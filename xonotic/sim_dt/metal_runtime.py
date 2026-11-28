@@ -136,6 +136,11 @@ def _load_mesh_graph_lib() -> ctypes.CDLL:
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_double),
     ]
     lib.mesh_graph_run_fused.restype = ctypes.c_double
+    lib.mesh_sample_ortho_noise_f32.argtypes = [
+        ctypes.c_uint64, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_void_p,
+    ]
+    lib.mesh_sample_ortho_noise_f32.restype = None
     _CACHED_LIB = lib
     return lib
 

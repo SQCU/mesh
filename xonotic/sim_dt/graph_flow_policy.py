@@ -283,6 +283,10 @@ def _tau_embed(tau: torch.Tensor) -> torch.Tensor:
     )
 
 
+_ORTHO_NOISE_FN = None
+_ORTHO_SEED_CTR = 1
+
+
 def sample_orthogonal_team_bot_noise(
     E_base: int,
     G: int,
@@ -300,39 +304,65 @@ def sample_orthogonal_team_bot_noise(
 
     Team-shared component probes Strategy (coherent team-wide allocation across branches);
     per-bot component probes Tactic (individual bot deviations within the team).
-    Gram-Schmidt orthogonalization across g=0..G-1 guarantees distinct plural branches from the same savestate.
+    Gram-Schmidt / Cholesky orthogonalization across g=0..G-1 guarantees distinct plural branches from the same savestate.
     """
+    global _ORTHO_NOISE_FN, _ORTHO_SEED_CTR
     dev = torch.device(device)
     B = int(E_base)
     G = max(1, int(G))
+    K_eff = max(1, int(K))
+
+    if dev.type == "cpu":
+        if _ORTHO_NOISE_FN is None:
+            from .metal_runtime import _load_mesh_graph_lib
+            _ORTHO_NOISE_FN = _load_mesh_graph_lib().mesh_sample_ortho_noise_f32
+        if generator is not None:
+            r2 = torch.randint(0, 0x7FFFFFFF, (2,), generator=generator, dtype=torch.int64)
+            seed = (int(r2[0].item()) & 0xFFFFFFFF) | ((int(r2[1].item()) & 0xFFFFFFFF) << 31)
+        else:
+            _ORTHO_SEED_CTR += 1
+            seed = (_ORTHO_SEED_CTR * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+        pt_i64 = p_team.reshape(B * G, N)
+        if pt_i64.device.type != "cpu" or pt_i64.dtype != torch.int64 or not pt_i64.is_contiguous():
+            pt_i64 = pt_i64.to(device="cpu", dtype=torch.int64).contiguous()
+        out = torch.empty((B * G, N, d_e), dtype=torch.float32)
+        _ORTHO_NOISE_FN(
+            seed, B, G, int(N), int(d_e), K_eff,
+            pt_i64.data_ptr(), float(team_corr), float(sigma), out.data_ptr(),
+        )
+        return out
 
     def _ortho_group(raw: torch.Tensor) -> torch.Tensor:
-        # raw: [B, G, S, d_e] -> orthogonalize across G along last dim (keeping variance = 1)
         if G <= 1:
             return raw
         if G == 2:
-            # Exact antithetic pair!
             return torch.stack((raw[:, 0], -raw[:, 0]), dim=1)
-        # Modified Gram-Schmidt across G vectors in R^{d_e} (for G <= d_e), preserving unit per-coord variance
-        x = raw.clone()
-        out_list = []
-        for g in range(G):
-            v = x[:, g]  # [B, S, d_e]
-            for prev in out_list:
-                dot = (v * prev).sum(dim=-1, keepdim=True)
-                denom = prev.square().sum(dim=-1, keepdim=True).clamp_min(1e-6)
-                v = v - (dot / denom) * prev
-            norm = v.square().mean(dim=-1, keepdim=True).clamp_min(1e-6).sqrt()
-            out_list.append(v / norm)
-        return torch.stack(out_list, dim=1)
+        B_, G_, S_, D_ = raw.shape
+        if G_ <= D_:
+            X = raw.transpose(1, 2).reshape(B_ * S_, G_, D_)
+            Gram = (X.unsqueeze(2) * X.unsqueeze(1)).sum(dim=-1)
+            Gram.diagonal(dim1=-2, dim2=-1).add_(1e-6)
+            L = torch.linalg.cholesky(Gram)
+            Q = torch.linalg.solve_triangular(L, X, upper=False) * math.sqrt(float(D_))
+            return Q.reshape(B_, S_, G_, D_).transpose(1, 2)
+        outs = []
+        for s0 in range(0, G_, D_):
+            s1 = min(G_, s0 + D_)
+            g_c = s1 - s0
+            X = raw[:, s0:s1].transpose(1, 2).reshape(B_ * S_, g_c, D_)
+            Gram = (X.unsqueeze(2) * X.unsqueeze(1)).sum(dim=-1)
+            Gram.diagonal(dim1=-2, dim2=-1).add_(1e-6)
+            L = torch.linalg.cholesky(Gram)
+            Q = torch.linalg.solve_triangular(L, X, upper=False) * math.sqrt(float(D_))
+            outs.append(Q.reshape(B_, S_, g_c, D_).transpose(1, 2))
+        return torch.cat(outs, dim=1)
 
-    z_team = torch.randn((B, G, max(1, K), d_e), generator=generator, device=dev, dtype=torch.float32)
+    z_team = torch.randn((B, G, K_eff, d_e), generator=generator, device=dev, dtype=torch.float32)
     z_bot = torch.randn((B, G, N, d_e), generator=generator, device=dev, dtype=torch.float32)
     z_team = _ortho_group(z_team)
     z_bot = _ortho_group(z_bot)
 
-    # Gather each bot's team noise using p_team [B*G, N] (1-based team IDs)
-    t0 = (p_team.reshape(B, G, N).to(device=dev, dtype=torch.int64) - 1).clamp(0, max(1, K) - 1)
+    t0 = (p_team.reshape(B, G, N).to(device=dev, dtype=torch.int64) - 1).clamp(0, K_eff - 1)
     zt_bot = torch.gather(z_team, 2, t0.unsqueeze(-1).expand(B, G, N, d_e))
 
     a_t = math.sqrt(max(0.0, min(1.0, float(team_corr))))

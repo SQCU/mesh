@@ -369,9 +369,12 @@ class GraphFlowRolloutPool:
         if K == 2:
             seats.append(str(self.rng.choice(cands, p=w)))
         else:
-            seats.append("default" if float(self.rng.random()) < 0.45 else str(self.rng.choice(cands, p=w)))
-            for _ in range(K - 2):
-                seats.append(str(self.rng.choice(cands, p=w)))
+            opp = str(self.rng.choice(cands, p=w))
+            if K >= 4 and opp != "default" and float(self.rng.random()) < 0.45:
+                seats.append("default")
+                seats.extend([opp] * (K - 2))
+            else:
+                seats.extend([opp] * (K - 1))
         return seats
 
     @torch.no_grad()
@@ -513,15 +516,21 @@ class GraphFlowRolloutPool:
             else:
                 for arm, t_list in arm_to_teams.items():
                     mask = torch.zeros((E, N), dtype=torch.bool)
+                    tm_mask = 0
                     for tid in t_list:
                         mask = mask | (p_team == tid)
+                        if 1 <= tid <= 32:
+                            tm_mask |= (1 << (tid - 1))
                     if arm == "default":
                         continue  # u = 0 => exact unmodified stock HavocBot!
                     cpol = slot._get_pol(arm)
                     if cpol is None:
                         continue
                     eps_cur = eps_main if arm == train_arm else None
-                    res = cpol.sample_velocity(obs_c, nav_c, carts_c, teams_c, acc_c, geo=slot.geo, eps=eps_cur)
+                    res = cpol.sample_velocity(
+                        obs_c, nav_c, carts_c, teams_c, acc_c, geo=slot.geo, eps=eps_cur,
+                        team_mask=(tm_mask if tm_mask != 0 else 0xFFFFFFFF),
+                    )
                     u_vel = torch.where(mask.unsqueeze(-1), res["u_vel"], u_vel)
                     has_vel = has_vel | mask
                     if arm == train_arm:
@@ -796,22 +805,35 @@ class GraphFlowRolloutPool:
             u_vel = torch.zeros((E, N, A_dim), dtype=torch.float32)
             has_vel = torch.zeros((E, N), dtype=torch.bool)
             active_masks_t: dict[str, torch.Tensor] = {}
+            shared_eps_by_key: dict[tuple[int, float], torch.Tensor] = {}
 
             for arm, t_list in arm_to_teams.items():
-                mask = torch.zeros((E, N), dtype=torch.bool)
-                for tid in t_list:
-                    mask = mask | (p_team == tid)
+                if len(t_list) == 1:
+                    mask = (p_team == t_list[0])
+                else:
+                    mask = torch.zeros((E, N), dtype=torch.bool)
+                    for tid in t_list:
+                        mask = mask | (p_team == tid)
                 if arm == "default":
                     continue
                 cpol = pol_map.get(arm)
                 if cpol is None:
                     continue
+                tm_mask = 0
+                for tid in t_list:
+                    if 1 <= tid <= 32:
+                        tm_mask |= (1 << (tid - 1))
                 eps_cur = None
                 if arm in buf_amask:
-                    eps_raw = sample_orthogonal_team_bot_noise(
-                        B, G, N, cpol.d_e, p_team, K,
-                        team_corr=self.team_corr, sigma=float(cpol.cfg.sigma_base), generator=slot.noise_gen,
-                    )
+                    ekey = (int(cpol.d_e), float(cpol.cfg.sigma_base))
+                    eps_raw = shared_eps_by_key.get(ekey)
+                    if eps_raw is None:
+                        # Teams across arms are strictly disjoint, so one shared draw is i.i.d. per arm!
+                        eps_raw = sample_orthogonal_team_bot_noise(
+                            B, G, N, cpol.d_e, p_team, K,
+                            team_corr=self.team_corr, sigma=float(cpol.cfg.sigma_base), generator=slot.noise_gen,
+                        )
+                        shared_eps_by_key[ekey] = eps_raw
                     rho_a = max(0.0, min(0.95, float(getattr(cpol.cfg, "ou_rho", 0.0))))
                     if rho_a > 0.0 and q_ou_arms[arm] is not None:
                         q_ou_arms[arm] = rho_a * q_ou_arms[arm] + math.sqrt(max(0.0, 1.0 - rho_a * rho_a)) * eps_raw
@@ -819,7 +841,10 @@ class GraphFlowRolloutPool:
                     else:
                         q_ou_arms[arm] = eps_raw
                         eps_cur = eps_raw
-                res = cpol.sample_velocity(obs_c, nav_c, carts_c, teams_c, acc_c, geo=slot.geo, eps=eps_cur)
+                res = cpol.sample_velocity(
+                    obs_c, nav_c, carts_c, teams_c, acc_c, geo=slot.geo, eps=eps_cur,
+                    team_mask=(tm_mask if tm_mask != 0 else 0xFFFFFFFF),
+                )
                 u_vel = torch.where(mask.unsqueeze(-1), res["u_vel"], u_vel)
                 has_vel = has_vel | mask
                 if arm in buf_amask:
@@ -1109,6 +1134,11 @@ class GraphFlowTrainer:
         # Exact Off-Policy Paired-Noise Flow-Transport Importance Sampling + V-trace when stale!
         staleness = max(0, int(self.policy_version) - int(batch.policy_version))
         live_env_ids = (valid_g_ids[:, None] * G + torch.arange(G)[None, :]).reshape(-1)
+        t0_all_i64 = (torch.round(batch.obs[:, :, 1].float()) - 1.0).clamp(0.0, float(max(1, K) - 1)).to(torch.int64)
+        t0_all_f32 = t0_all_i64.float()
+        am_all_f32 = batch.actor_mask.float()
+        wm_all_f32 = batch.wm_in.float()
+        act_all_f32 = batch.active_env.float().view(M_tot, 1).expand(M_tot, N).contiguous()
         adv_use = batch.adv
         ret_use = batch.gae_ret
         rho_live: torch.Tensor | None = None
@@ -1119,30 +1149,38 @@ class GraphFlowTrainer:
             cp = self._get_eval_pol(mb_envs, N, Wn, J, K, batch.nav_kern)
             u_cur = torch.zeros_like(batch.u_vel)
             v_cur = torch.zeros((M_tot, N), dtype=torch.float32)
-            for s0 in range(0, M_tot, mb_envs):
-                s1 = min(M_tot, s0 + mb_envs)
-                nb = s1 - s0
+            is_ids = torch.nonzero(batch.active_env, as_tuple=False).squeeze(-1)
+            n_is = int(is_ids.numel())
+            tm_mask = 0
+            for t_v in torch.unique(t0_all_i64[batch.actor_mask]).tolist():
+                if 0 <= t_v < 32:
+                    tm_mask |= (1 << int(t_v))
+            if tm_mask == 0:
+                tm_mask = 0xFFFFFFFF
+            for s0 in range(0, n_is, mb_envs):
+                s1 = min(n_is, s0 + mb_envs)
+                cur_ids = is_ids[s0:s1]
+                nb = int(cur_ids.numel())
                 if nb == mb_envs:
-                    ob_c, nv_c, ct_c, tm_c, ac_c = batch.obs[s0:s1], batch.nav[s0:s1], batch.carts[s0:s1], batch.teams[s0:s1], batch.acc[s0:s1]
-                    ep_c = batch.eps[s0:s1].float()
+                    ob_c, nv_c, ct_c, tm_c, ac_c = batch.obs[cur_ids], batch.nav[cur_ids], batch.carts[cur_ids], batch.teams[cur_ids], batch.acc[cur_ids]
+                    ep_c = batch.eps[cur_ids].float()
                 else:
                     pad = mb_envs - nb
-                    ob_c = torch.cat((batch.obs[s0:s1], batch.obs[s0:s0 + 1].expand(pad, -1, -1)), dim=0)
-                    nv_c = torch.cat((batch.nav[s0:s1], batch.nav[s0:s0 + 1].expand(pad, -1, -1)), dim=0)
-                    ct_c = torch.cat((batch.carts[s0:s1], batch.carts[s0:s0 + 1].expand(pad, -1, -1)), dim=0)
-                    tm_c = torch.cat((batch.teams[s0:s1], batch.teams[s0:s0 + 1].expand(pad, -1, -1)), dim=0)
-                    ac_c = torch.cat((batch.acc[s0:s1], batch.acc[s0:s0 + 1].expand(pad, -1, -1)), dim=0)
-                    ep_c = torch.cat((batch.eps[s0:s1].float(), batch.eps[s0:s0 + 1].float().expand(pad, -1, -1)), dim=0)
-                res_is = cp.sample_velocity(ob_c, nv_c, ct_c, tm_c, ac_c, geo=batch.geo, eps=ep_c)
-                u_cur[s0:s1] = res_is["u_vel"][:nb]
-                v_cur[s0:s1] = torch.where(batch.wm_in[s0:s1], res_is["value_winnie"][:nb], res_is["value_lou"][:nb])
+                    ob_c = torch.cat((batch.obs[cur_ids], batch.obs[cur_ids[:1]].expand(pad, -1, -1)), dim=0)
+                    nv_c = torch.cat((batch.nav[cur_ids], batch.nav[cur_ids[:1]].expand(pad, -1, -1)), dim=0)
+                    ct_c = torch.cat((batch.carts[cur_ids], batch.carts[cur_ids[:1]].expand(pad, -1, -1)), dim=0)
+                    tm_c = torch.cat((batch.teams[cur_ids], batch.teams[cur_ids[:1]].expand(pad, -1, -1)), dim=0)
+                    ac_c = torch.cat((batch.acc[cur_ids], batch.acc[cur_ids[:1]].expand(pad, -1, -1)), dim=0)
+                    ep_c = torch.cat((batch.eps[cur_ids].float(), batch.eps[cur_ids[:1]].float().expand(pad, -1, -1)), dim=0)
+                res_is = cp.sample_velocity(ob_c, nv_c, ct_c, tm_c, ac_c, geo=batch.geo, eps=ep_c, team_mask=tm_mask)
+                u_cur[cur_ids] = res_is["u_vel"][:nb]
+                v_cur[cur_ids] = torch.where(batch.wm_in[cur_ids], res_is["value_winnie"][:nb], res_is["value_lou"][:nb])
 
-            t0_all = (torch.round(batch.obs[:, :, 1].float()) - 1.0).clamp(0.0, float(max(1, K) - 1)).to(torch.int64)
-            own_all = (Wn + t0_all).unsqueeze(-1)
+            own_all = (Wn + t0_all_i64).unsqueeze(-1)
             du_sq = (batch.u_vel.float() - u_cur).scatter(-1, own_all, 0.0).square().mean(dim=-1)
             rho_all = torch.exp(-du_sq / max(2.0 * float(is_sigma) * float(is_sigma), 1e-4)).clamp(0.05, 1.0)
             rho_live = rho_all[live_env_ids]
-            am_l = batch.actor_mask[live_env_ids].float()
+            am_l = am_all_f32[live_env_ids]
             am_s = am_l.sum().clamp_min(1.0)
             is_mean_rho = float((rho_live * am_l).sum().item() / am_s.item())
             is_ess_frac = float(((rho_live * am_l).sum().square() / ((rho_live.square() * am_l).sum().clamp_min(1e-8) * am_s)).item())
@@ -1172,18 +1210,17 @@ class GraphFlowTrainer:
                     vt_adv[t_i] = cur_diff
                     nxt_diff = cur_diff
                 ret_use = (val_3 + vt_adv).reshape(M_tot, N)
-                am_all_f = batch.actor_mask.float()
-                am_all_s = am_all_f.sum().clamp_min(1.0)
+                am_all_s = am_all_f32.sum().clamp_min(1.0)
                 va_f = vt_adv.reshape(M_tot, N)
-                vm = (va_f * am_all_f).sum() / am_all_s
-                vs = (((va_f - vm).square() * am_all_f).sum() / am_all_s).clamp_min(1e-6).sqrt()
+                vm = (va_f * am_all_f32).sum() / am_all_s
+                vs = (((va_f - vm).square() * am_all_f32).sum() / am_all_s).clamp_min(1e-6).sqrt()
                 va_norm = (va_f - vm) / vs
                 # Preserve GRPO group ordering + V-trace off-policy temporal credit assignment!
                 adv_use = 0.5 * batch.adv + 0.5 * va_norm
 
         # Solve ESS-targeted Boltzmann weights ONCE vectorized over ALL live groups (faster + lower-variance!)
         adv_c = adv_use.clamp(-lcfg.adv_clip, lcfg.adv_clip)
-        t0_live = (torch.round(batch.obs[live_env_ids, :, 1].float()) - 1.0).clamp(0.0, float(max(1, K) - 1)).to(torch.int64)
+        t0_live = t0_all_i64[live_env_ids]
         own_idx = (Wn + t0_live).unsqueeze(-1)
         u_sq_live = batch.u_vel[live_env_ids].float().scatter(-1, own_idx, 0.0).square().mean(dim=-1)
         gf_cfg = self.model.cfg
@@ -1200,7 +1237,7 @@ class GraphFlowTrainer:
             group_size=G,
         )
         if rho_live is not None:
-            am_l = batch.actor_mask[live_env_ids].float()
+            am_l = am_all_f32[live_env_ids]
             am_s = am_l.sum().clamp_min(1.0)
             w_is = (w_live * rho_live) * am_l
             w_live = w_is / (w_is.sum() / am_s).clamp_min(1e-6)
@@ -1231,8 +1268,8 @@ class GraphFlowTrainer:
                 sd = tr.microbatch_fwd_bwd(
                     batch.obs[idx], batch.nav[idx], batch.carts[idx], batch.teams[idx], batch.acc[idx],
                     batch.u_vel[idx], adv_c[idx], ret_use[idx], batch.obs_drho[idx],
-                    batch.actor_mask[idx], batch.wm_in[idx],
-                    active_env=batch.active_env[idx],
+                    am_all_f32[idx], wm_all_f32[idx],
+                    active_env=act_all_f32[idx],
                     w_boltz=w_boltz_all[idx],
                     ess_frac_in=batch_ess,
                     alpha_in=batch_alpha,
@@ -1240,6 +1277,7 @@ class GraphFlowTrainer:
                     dyn_coef=float(lcfg.dyn_weight),
                     grad_scale=1.0 / float(max(1, win_size)),
                     group_size=G,
+                    t0_in=t0_all_f32[idx],
                 )
                 in_accum += 1
                 if in_accum >= win_size or (mi + 1) >= len(mb_starts):

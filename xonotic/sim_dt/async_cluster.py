@@ -1733,15 +1733,11 @@ def run_rdma_dp_concurrent(args: argparse.Namespace) -> None:
             if rot == 3:
                 return ["exp_1", "main_snap"]
             return ["main", str(seat_rng.choice(cands, p=w))]
-        seats = ["main", "exp_0", "exp_1"]
-        for s_i in range(3, K):
-            if s_i == 3 and float(seat_rng.random()) < 0.45:
-                seats.append("default")
-            elif s_i == 4 and float(seat_rng.random()) < 0.55:
-                seats.append("main_snap")
-            else:
-                seats.append(str(seat_rng.choice(cands, p=w)))
-        return seats
+        exp_j = "exp_0" if (it % 2 == 0) else "exp_1"
+        opp = "main_snap" if float(seat_rng.random()) < 0.45 else str(seat_rng.choice(cands, p=w))
+        if K >= 5 and opp != "default" and float(seat_rng.random()) < 0.40:
+            return ["main", exp_j, "default"] + [opp] * (K - 3)
+        return ["main", exp_j] + [opp] * (K - 2)
 
     def _respawn_exploiter(j: int, seed_val: int) -> None:
         arm = f"exp_{j}"
@@ -2213,16 +2209,16 @@ class AsyncDiLoCoHub:
                             "loss_vel": meta.get("loss_vel", 0.0), "grad_snr": meta.get("grad_snr", 0.0),
                             "is_rho": meta.get("is_rho", 1.0),
                         })
+                        snap_known = int(meta.get("snap_ver", -1))
+                        send_snap = (self.snap_ver != snap_known)
                         resp_meta = json.dumps({
                             "v_hub": vh, "tau": tau, "snap_ver": self.snap_ver,
+                            "has_snap": send_snap,
                             "archive": list(self.exp_order[-12:]),
                         }).encode("utf-8")
-                        blob = (
-                            _flat_f32_to_bf16_bytes(self.theta_global)
-                            + _flat_f32_to_bf16_bytes(self.ema_fast)
-                            + _flat_f32_to_bf16_bytes(self.ema_slow)
-                            + _flat_f32_to_bf16_bytes(self.main_snap)
-                        )
+                        blob = _flat_f32_to_bf16_bytes(self.theta_global)
+                        if send_snap:
+                            blob = blob + _flat_f32_to_bf16_bytes(self.main_snap)
                     resp = struct.pack("!I", len(resp_meta)) + resp_meta + blob
                     _send_all(conn, struct.pack("!I", len(resp)) + resp)
 
@@ -2330,15 +2326,25 @@ class AsyncDiLoCoClient:
         rlen = struct.unpack("!I", _recv_exact(self.sock, 4))[0]
         return _recv_exact(self.sock, rlen) if rlen > 0 else b""
 
-    def sync_main(self, rank: int, v_anchor: int, delta_f32: torch.Tensor, stats: dict[str, Any]) -> tuple[dict[str, Any], list[torch.Tensor]]:
-        meta = json.dumps({"rank": rank, "v_anchor": v_anchor, **stats}).encode("utf-8")
+    def sync_main(
+        self,
+        rank: int,
+        v_anchor: int,
+        delta_f32: torch.Tensor,
+        stats: dict[str, Any],
+        *,
+        snap_ver: int = -1,
+    ) -> tuple[dict[str, Any], list[torch.Tensor]]:
+        meta = json.dumps({"rank": rank, "v_anchor": v_anchor, "snap_ver": int(snap_ver), **stats}).encode("utf-8")
         payload = struct.pack("!I", len(meta)) + meta + _flat_f32_to_bf16_bytes(delta_f32)
         resp = self._call(DILOCO_RPC_SYNC, payload)
         mlen = struct.unpack("!I", resp[:4])[0]
         rmeta = json.loads(resp[4 : 4 + mlen].decode("utf-8"))
         blob = resp[4 + mlen :]
         stride = self.n_params * 2
-        tensors = [_unpack_bf16_bytes_to_flat_f32(blob[i * stride : (i + 1) * stride], self.n_params) for i in range(4)]
+        tensors = [_unpack_bf16_bytes_to_flat_f32(blob[:stride], self.n_params)]
+        if rmeta.get("has_snap", False) and len(blob) >= 2 * stride:
+            tensors.append(_unpack_bf16_bytes_to_flat_f32(blob[stride : 2 * stride], self.n_params))
         return rmeta, tensors
 
     def push_exploiter(self, rank: int, flat_f32: torch.Tensor, wr: float) -> str:
@@ -2559,11 +2565,14 @@ def run_async_diloco(args: argparse.Namespace) -> None:
     anchor_flat = torch.empty((n_one,), dtype=torch.float32)
     cur_flat = torch.empty((n_one,), dtype=torch.float32)
     learners["main"].opt.export_master_flat_(anchor_flat)
+    ema_fast_flat = anchor_flat.clone()
+    ema_slow_flat = anchor_flat.clone()
+    local_snap_ver = 0
     v_anchor = 0
     known_archive: set[str] = set()
     pfsp_pool = ["default", "main_init", "main_snap", "ema_fast", "ema_slow", "main", "exp_0", "exp_1"]
     pfsp_wr = {a: float(cfg.league.pfsp_default_winrate) for a in pfsp_pool}
-    replay_bufs: dict[str, deque[GraphFlowBatch]] = {a: deque(maxlen=3) for a in ("main", "exp_0", "exp_1")}
+    replay_bufs: dict[str, deque[GraphFlowBatch]] = {"main": deque(maxlen=3)}
 
     total_iters = int(cfg.sim_dt.iterations)
     h_inner = max(1, int(getattr(args, "diloco_inner_steps", 4)))
@@ -2579,19 +2588,24 @@ def run_async_diloco(args: argparse.Namespace) -> None:
         cands = sorted(set(pfsp_pool))
         w = np.asarray([(1.0 - max(0.05, min(0.95, pfsp_wr.get(a, 0.5)))) ** lg.pfsp_power for a in cands], dtype=np.float64)
         w = np.maximum(w, 1e-4); w /= w.sum()
+        exp_j = "exp_0" if ((it + rank) % 2 == 0) else "exp_1"
+        opp = str(rng.choice(cands, p=w))
         if K == 2:
             if it % 3 == 0:
-                seats = ["main", str(rng.choice(cands, p=w))]
+                seats = ["main", opp]
             elif it % 3 == 1:
                 seats = ["exp_0", "main_snap"]
             else:
                 seats = ["exp_1", "main_snap"]
         elif K == 3:
-            seats = ["main", "exp_0" if (it % 2 == 0) else "exp_1", "main_snap"]
+            opp3 = "main_snap" if float(rng.random()) < 0.50 else opp
+            seats = ["main", exp_j, opp3]
         else:
-            seats = ["main", "exp_0", "exp_1", "main_snap"]
-            while len(seats) < K:
-                seats.append(str(rng.choice(cands, p=w)))
+            opp_k = "main_snap" if float(rng.random()) < 0.40 else opp
+            if K >= 5 and opp_k != "default" and float(rng.random()) < 0.35:
+                seats = ["main", exp_j, "default"] + [opp_k] * (K - 3)
+            else:
+                seats = ["main", exp_j] + [opp_k] * (K - 2)
         rng.shuffle(seats)
         return seats
 
@@ -2643,13 +2657,13 @@ def run_async_diloco(args: argparse.Namespace) -> None:
                 b = batches[arm]
                 u_on = learners[arm].update(b, epochs=int(cfg.sim_dt.ppo_epochs), use_is=True)
                 upds[arm] = u_on
-                # Mix 1 recent off-policy replay batch with exact Paired-Noise Flow IS + V-trace!
-                if replay_mix > 0 and len(replay_bufs[arm]) > 0:
-                    rb_idx = int(rng.integers(0, len(replay_bufs[arm])))
-                    u_off = learners[arm].update(replay_bufs[arm][rb_idx], epochs=1, use_is=True)
-                    is_rhos.append(float(u_off.get("is_mean_rho", 1.0)))
-                replay_bufs[arm].append(b)
+                # Mix 1 recent off-policy replay batch with exact Paired-Noise Flow IS + V-trace ONLY for main!
                 if arm == "main":
+                    if replay_mix > 0 and len(replay_bufs["main"]) > 0:
+                        rb_idx = int(rng.integers(0, len(replay_bufs["main"])))
+                        u_off = learners["main"].update(replay_bufs["main"][rb_idx], epochs=1, use_is=True)
+                        is_rhos.append(float(u_off.get("is_mean_rho", 1.0)))
+                    replay_bufs["main"].append(b)
                     for opp, wr in b.opp_wr_obs.items():
                         pfsp_wr[opp] = 0.85 * pfsp_wr.get(opp, 0.5) + 0.15 * float(wr)
             upd_wall = time.perf_counter() - t_upd
@@ -2670,6 +2684,7 @@ def run_async_diloco(args: argparse.Namespace) -> None:
                         "grad_snr": upds.get("main", {}).get("grad_snr", 0.0),
                         "is_rho": round(mean_is_rho, 4),
                     },
+                    snap_ver=local_snap_ver,
                 )
                 sync_ms = (time.perf_counter() - t_s0) * 1000.0
                 tot_sync_ms += sync_ms
@@ -2678,15 +2693,24 @@ def run_async_diloco(args: argparse.Namespace) -> None:
                 since_sync_sim = 0.0
                 v_anchor = int(rmeta["v_hub"])
                 tau_hub = int(rmeta["tau"])
-                # Load fresh global weights, EMAs, and main_snap without touching GPU optimizer buffers!
-                learners["main"].opt.load_master_flat_(pulled[0], scale=1.0)
-                anchor_flat.copy_(pulled[0])
-                _load_flat_into_model_(pulled[1], ema_fast)
-                _load_flat_into_model_(pulled[2], ema_slow)
-                _load_flat_into_model_(pulled[3], main_snap)
+                # Load fresh global weights, compute bias-corrected local EMAs in 0.2ms, and reload snap only on change!
+                theta_flat = pulled[0]
+                learners["main"].opt.load_master_flat_(theta_flat, scale=1.0)
+                anchor_flat.copy_(theta_flat)
+                df_loc = min(0.80, float(max(0, n_syncs - 1)) / float(n_syncs + 1))
+                ds_loc = min(0.92, float(max(0, n_syncs - 1)) / float(n_syncs + 2))
+                ema_fast_flat.mul_(df_loc).add_(theta_flat, alpha=1.0 - df_loc)
+                ema_slow_flat.mul_(ds_loc).add_(theta_flat, alpha=1.0 - ds_loc)
+                _project_flat_graph_flow_(ema_fast_flat, main_model)
+                _project_flat_graph_flow_(ema_slow_flat, main_model)
+                _load_flat_into_model_(ema_fast_flat, ema_fast)
+                _load_flat_into_model_(ema_slow_flat, ema_slow)
                 pool.sync_variant_("ema_fast", ema_fast)
                 pool.sync_variant_("ema_slow", ema_slow)
-                pool.sync_variant_("main_snap", main_snap)
+                if rmeta.get("has_snap", False) and len(pulled) >= 2:
+                    _load_flat_into_model_(pulled[1], main_snap)
+                    pool.sync_variant_("main_snap", main_snap)
+                    local_snap_ver = int(rmeta.get("snap_ver", local_snap_ver))
 
                 # Pull any newly promoted frozen exploiters discovered asynchronously by peer Studios!
                 for ename in rmeta.get("archive", []):

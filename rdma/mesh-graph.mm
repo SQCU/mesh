@@ -6,6 +6,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
 #include <arpa/inet.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -4928,6 +4929,125 @@ void mesh_graph_destroy(mesh_graph_t *g) {
   }
   if (g->listen_fd >= 0) { close(g->listen_fd); g->listen_fd = -1; }
   delete g;
+}
+
+static inline void philox_randn4_cpu(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3,
+                                     uint32_t k0, uint32_t k1, float out[4]) {
+  constexpr uint32_t M0 = 0xD2511F53u, M1 = 0xCD9E8D57u;
+  constexpr uint32_t W0 = 0x9E3779B9u, W1 = 0xBB67AE85u;
+  for (int r = 0; r < 10; r++) {
+    const uint64_t p0 = static_cast<uint64_t>(M0) * static_cast<uint64_t>(c0);
+    const uint64_t p1 = static_cast<uint64_t>(M1) * static_cast<uint64_t>(c2);
+    const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32), lo0 = static_cast<uint32_t>(p0);
+    const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32), lo1 = static_cast<uint32_t>(p1);
+    c0 = hi1 ^ c1 ^ k0;
+    c1 = lo1;
+    c2 = hi0 ^ c3 ^ k1;
+    c3 = lo0;
+    k0 += W0;
+    k1 += W1;
+  }
+  constexpr float kInv2p32 = 2.3283064365386963e-10f;
+  constexpr float kTwoPiInv2p32 = 6.283185307179586f * kInv2p32;
+  const float u0 = (static_cast<float>(c0) + 0.5f) * kInv2p32;
+  const float a0 = static_cast<float>(c1) * kTwoPiInv2p32;
+  const float u1 = (static_cast<float>(c2) + 0.5f) * kInv2p32;
+  const float a1 = static_cast<float>(c3) * kTwoPiInv2p32;
+  const float r0 = sqrtf(-2.0f * logf(u0));
+  const float r1 = sqrtf(-2.0f * logf(u1));
+  out[0] = r0 * cosf(a0);
+  out[1] = r0 * sinf(a0);
+  out[2] = r1 * cosf(a1);
+  out[3] = r1 * sinf(a1);
+}
+
+static inline void ortho_tile_cpu(float *X, int32_t G, int32_t d_e) {
+  if (G <= 1) return;
+  if (G == 2) {
+    for (int32_t d = 0; d < d_e; d++) X[d_e + d] = -X[d];
+    return;
+  }
+  const float inv_de = 1.0f / static_cast<float>(d_e);
+  for (int32_t s0 = 0; s0 < G; s0 += d_e) {
+    const int32_t g_c = std::min(G - s0, d_e);
+    for (int32_t g = 0; g < g_c; g++) {
+      float *v = X + static_cast<size_t>(s0 + g) * d_e;
+      for (int pass = 0; pass < 2; pass++) {
+        for (int32_t p = 0; p < g; p++) {
+          const float *prev = X + static_cast<size_t>(s0 + p) * d_e;
+          float dot = 0.0f, den = 0.0f;
+          for (int32_t d = 0; d < d_e; d++) {
+            dot += v[d] * prev[d];
+            den += prev[d] * prev[d];
+          }
+          const float coef = dot / fmaxf(den, 1e-6f);
+          for (int32_t d = 0; d < d_e; d++) v[d] -= coef * prev[d];
+        }
+      }
+      float sq = 0.0f;
+      for (int32_t d = 0; d < d_e; d++) sq += v[d] * v[d];
+      const float inv_nrm = 1.0f / sqrtf(fmaxf(sq * inv_de, 1e-6f));
+      for (int32_t d = 0; d < d_e; d++) v[d] *= inv_nrm;
+    }
+  }
+}
+
+void mesh_sample_ortho_noise_f32(uint64_t seed, int32_t B, int32_t G, int32_t N, int32_t d_e,
+                                 int32_t K, const int64_t *p_team, float team_corr, float sigma,
+                                 float *out_eps) {
+  if (B <= 0 || G <= 0 || N <= 0 || d_e <= 0 || !p_team || !out_eps) return;
+  const int32_t K_eff = std::max<int32_t>(1, K);
+  const float tc = fmaxf(0.0f, fminf(1.0f, team_corr));
+  const float a_t = sigma * sqrtf(tc);
+  const float a_b = sigma * sqrtf(fmaxf(0.0f, 1.0f - tc));
+  const uint32_t s_lo = static_cast<uint32_t>(seed & 0xFFFFFFFFull);
+  const uint32_t s_hi = static_cast<uint32_t>(seed >> 32);
+
+  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+  dispatch_apply(static_cast<size_t>(B), q, ^(size_t b_idx) {
+    const int32_t b = static_cast<int32_t>(b_idx);
+    const int32_t tot = G * d_e;
+    const size_t zt_elems = static_cast<size_t>(K_eff) * static_cast<size_t>(tot);
+    float zt_stack[8192];
+    std::vector<float> zt_heap;
+    float *zt_b = (zt_elems <= 8192) ? zt_stack : (zt_heap.resize(zt_elems), zt_heap.data());
+
+    float zb_stack[4096];
+    std::vector<float> zb_heap;
+    float *tile = (static_cast<size_t>(tot) <= 4096) ? zb_stack : (zb_heap.resize(static_cast<size_t>(tot)), zb_heap.data());
+
+    for (int32_t k = 0; k < K_eff; k++) {
+      float *tk = zt_b + static_cast<size_t>(k) * static_cast<size_t>(tot);
+      const uint32_t bk = static_cast<uint32_t>(b * K_eff + k);
+      for (int32_t i = 0; i < tot; i += 4) {
+        float r4[4];
+        philox_randn4_cpu(bk, static_cast<uint32_t>(i), s_lo, s_hi, 0x1B873593u, 0xE6546B64u, r4);
+        const int32_t rem = std::min(4, tot - i);
+        for (int32_t j = 0; j < rem; j++) tk[i + j] = r4[j];
+      }
+      ortho_tile_cpu(tk, G, d_e);
+    }
+
+    for (int32_t n = 0; n < N; n++) {
+      const uint32_t bn = static_cast<uint32_t>(b * N + n);
+      for (int32_t i = 0; i < tot; i += 4) {
+        float r4[4];
+        philox_randn4_cpu(bn, static_cast<uint32_t>(i), s_lo, s_hi, 0x9E3779B9u, 0x85EBCA6Bu, r4);
+        const int32_t rem = std::min(4, tot - i);
+        for (int32_t j = 0; j < rem; j++) tile[i + j] = r4[j];
+      }
+      ortho_tile_cpu(tile, G, d_e);
+      for (int32_t g = 0; g < G; g++) {
+        const size_t bg = static_cast<size_t>(b) * G + static_cast<size_t>(g);
+        const int64_t tid_raw = p_team[bg * N + n];
+        const int32_t t0 = static_cast<int32_t>(std::clamp<int64_t>(tid_raw - 1, 0, static_cast<int64_t>(K_eff - 1)));
+        const float *zt = zt_b + (static_cast<size_t>(t0) * G + static_cast<size_t>(g)) * d_e;
+        const float *zb = tile + static_cast<size_t>(g) * d_e;
+        float *dst = out_eps + (bg * N + n) * d_e;
+        for (int32_t d = 0; d < d_e; d++) dst[d] = a_t * zt[d] + a_b * zb[d];
+      }
+    }
+  });
 }
 
 } // extern "C"

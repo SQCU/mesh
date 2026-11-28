@@ -14,6 +14,31 @@ inline float gf_safe_tanh(float x) {
   return tanh(clamp(x, -20.0f, 20.0f));
 }
 
+inline uint4 gf_philox4x32(uint4 ctr, uint2 key) {
+  const uint M0 = 0xD2511F53u, M1 = 0xCD9E8D57u;
+  const uint W0 = 0x9E3779B9u, W1 = 0xBB67AE85u;
+  for (uint r = 0u; r < 10u; r++) {
+    const uint hi0 = mulhi(M0, ctr.x), lo0 = M0 * ctr.x;
+    const uint hi1 = mulhi(M1, ctr.z), lo1 = M1 * ctr.z;
+    ctr = uint4(hi1 ^ ctr.y ^ key.x, lo1, hi0 ^ ctr.w ^ key.y, lo0);
+    key.x += W0;
+    key.y += W1;
+  }
+  return ctr;
+}
+
+inline float4 gf_randn4(uint4 ctr, uint2 key) {
+  const uint4 u = gf_philox4x32(ctr, key);
+  const float inv2p32 = 2.3283064365386963e-10f;
+  const float u0 = (float(u.x) + 0.5f) * inv2p32;
+  const float a0 = float(u.y) * (6.283185307179586f * inv2p32);
+  const float u1 = (float(u.z) + 0.5f) * inv2p32;
+  const float a1 = float(u.w) * (6.283185307179586f * inv2p32);
+  const float r0 = sqrt(-2.0f * log(u0));
+  const float r1 = sqrt(-2.0f * log(u1));
+  return float4(r0 * cos(a0), r0 * sin(a0), r1 * cos(a1), r1 * sin(a1));
+}
+
 inline void gf_atomic_add_f32(device float* ptr, float val) {
   device atomic_uint* a = reinterpret_cast<device atomic_uint*>(ptr);
   uint old_u = atomic_load_explicit(a, memory_order_relaxed);
@@ -1632,6 +1657,11 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
   const float u_clip = hp[3], inv_silu = hp[4];
   const float eps_n = max(hp[5], 1e-4f), eps_u = max(hp[6], 1e-6f);
   const float out_scale = hp[7];
+  const uint seed_lo = as_type<uint>(hp[8]);
+  const uint seed_hi = as_type<uint>(hp[9]);
+  const float rng_sigma = hp[10];
+  const uint tm_raw = as_type<uint>(hp[11]);
+  const uint tm_mask = (tm_raw != 0u) ? tm_raw : 0xFFFFFFFFu;
 
   const device float* W1 = fj_params;                       // [128, 104]
   const device float* b1 = W1 + 128u * 104u;                // [128]
@@ -1669,7 +1699,8 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
     val_out[en_idx * 2ul + 0u] = val_g * float(val_raw[vb + 0u]) + val_b0;
     val_out[en_idx * 2ul + 1u] = val_g * float(val_raw[vb + 1u]) + val_b1;
   }
-  if (out_scale == 0.0f) {
+  const bool team_skip = (t0 < 32u) && (((tm_mask >> t0) & 1u) == 0u);
+  if (out_scale == 0.0f || team_skip) {
     u_lat_out[en_idx * 32ul + lane] = 0.0f;
     for (uint a = lane; a < A_dim; a += 32u) u_vel_out[en_idx * A_dim + a] = 0.0f;
     return;
@@ -1696,7 +1727,9 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
     bgu[q] = ac;
   }
 
-  float z = eps_in[en_idx * 32ul + lane];
+  float z = (seed_lo != 0u || seed_hi != 0u)
+      ? (rng_sigma * gf_randn4(uint4(uint(en_idx), lane, seed_lo, seed_hi), uint2(0xA511E9B3u, 0x63D83595u)).x)
+      : eps_in[en_idx * 32ul + lane];
   const float h = 1.0f / float(S_heun);
   const float v_max = 3.0f;
   const float inv_vmax = 1.0f / v_max;
@@ -1871,7 +1904,7 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
     const device float* B_H [[buffer(2)]],         // [E, A_dim, 32]
     const device float* G_inv [[buffer(3)]],       // [E, 32, 32]
     const device float* u_targ [[buffer(4)]],      // [E*N, A_dim]
-    const device float* eps_train [[buffer(5)]],   // [4*E*N, 32]
+    device float* eps_train [[buffer(5)]],         // [4*E*N, 32]
     const device int* ent_meta [[buffer(6)]],      // [E*(M_ent + K)]
     const device float* taus [[buffer(7)]],        // [4]
     device float* u_lat_out [[buffer(8)]],         // [E*N, 32]
@@ -1939,12 +1972,21 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
   const float cf1 = cv1 * c_inv;
 
   // Pack 4 unbiased CFM rows [t = 0..3] (each lane writes 4 cols: lane, lane+32, lane+64, lane+96!)
+  const uint seed_lo = as_type<uint>(taus[4]);
+  const uint seed_hi = as_type<uint>(taus[5]);
+  const bool use_gpu_rng = (seed_lo != 0u || seed_hi != 0u);
+  const float rng_sigma = taus[6];
+  const float4 g4 = use_gpu_rng
+      ? (rng_sigma * gf_randn4(uint4(uint(en_idx), lane, seed_lo, seed_hi), uint2(0x9E3779B9u, 0x85EBCA6Bu)))
+      : float4(0.0f);
   for (uint t = 0u; t < 4u; t++) {
     const ulong row = ulong(t) * EN + en_idx;
     const float tau_v = taus[t];
     float te[8];
     gf_tau_embed(tau_v, te);
-    const float zt_v = (1.0f - tau_v) * ul + tau_v * eps_train[row * 32ul + lane];
+    const float ep_v = use_gpu_rng ? g4[t] : eps_train[row * 32ul + lane];
+    if (use_gpu_rng) eps_train[row * 32ul + lane] = ep_v;
+    const float zt_v = (1.0f - tau_v) * ul + tau_v * ep_v;
     z_t_out[row * 32ul + lane] = zt_v;
     const float z_sc = rsqrt(1.0f + simd_sum(zt_v * zt_v) * (0.25f / 32.0f));
     device bfloat* out_r = inp_fj_out + row * 128ul;

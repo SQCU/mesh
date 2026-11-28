@@ -79,6 +79,12 @@ MG_OP_MHC_MIX = 65
 MG_OP_MHC_MIX_BWD = 66
 
 
+def _as_cpu(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    if t.device.type == "cpu" and t.dtype == dtype:
+        return t
+    return t.detach().to(device="cpu", dtype=dtype)
+
+
 def _pad_rows_bf16(w: torch.Tensor, rows_pad: int) -> torch.Tensor:
     if w.shape[0] == rows_pad:
         return w.contiguous()
@@ -705,6 +711,8 @@ class CompiledGraphFlowPolicy:
         self.eps_view = _ptr_to_torch_f32(self.lib.mesh_graph_buffer_ptr(self.g, self.buf_eps), (E, N, 32))
         self.geo_ncfg_view = _ptr_to_torch_f32(self.lib.mesh_graph_buffer_ptr(self.g, self.buf_geo_ncfg), (16,))
         self.hp_view = _ptr_to_torch_f32(self.lib.mesh_graph_buffer_ptr(self.g, self.buf_hp), (16,))
+        self.hp_u32 = self.hp_view.numpy().view(np.uint32)
+        self._rng_counter = ((id(self) * 2654435761) & 0xFFFFFFFF) | 1
         self.u_vel_view = _ptr_to_torch_f32(self.lib.mesh_graph_buffer_ptr(self.g, self.buf_u_vel), (E, N, A_dim))
         self.u_lat_view = _ptr_to_torch_f32(self.lib.mesh_graph_buffer_ptr(self.g, self.buf_u_lat), (E, N, 32))
         self.val_view = _ptr_to_torch_f32(self.lib.mesh_graph_buffer_ptr(self.g, self.buf_val), (E, N, 2))
@@ -745,21 +753,30 @@ class CompiledGraphFlowPolicy:
         eps: torch.Tensor | None = None,
         output_scale: float = 1.0,
         deterministic: bool = False,
+        team_mask: int = 0xFFFFFFFF,
     ) -> dict[str, torch.Tensor]:
         self.set_geo(geo)
         self.hp_view[:8].copy_(self.bank.hp_view[:8])
         self.hp_view[7] = float(output_scale)
-        self.obs_view.copy_(obs.detach().to(device="cpu", dtype=torch.bfloat16))
-        self.nav_view.copy_(nav.detach().to(device="cpu", dtype=torch.bfloat16))
-        self.carts_view.copy_(carts.detach().to(device="cpu", dtype=torch.bfloat16))
-        self.teams_view.copy_(teams.detach().to(device="cpu", dtype=torch.bfloat16))
-        self.acc_view.copy_(acc.detach().to(device="cpu", dtype=torch.float32))
+        self.hp_u32[11] = int(team_mask) & 0xFFFFFFFF
+        self.obs_view.copy_(_as_cpu(obs, torch.bfloat16))
+        self.nav_view.copy_(_as_cpu(nav, torch.bfloat16))
+        self.carts_view.copy_(_as_cpu(carts, torch.bfloat16))
+        self.teams_view.copy_(_as_cpu(teams, torch.bfloat16))
+        self.acc_view.copy_(_as_cpu(acc, torch.float32))
         if eps is not None:
-            self.eps_view.copy_(eps.detach().to(device="cpu", dtype=torch.float32))
+            self.hp_u32[8] = 0
+            self.hp_u32[9] = 0
+            self.eps_view.copy_(_as_cpu(eps, torch.float32))
         elif deterministic:
+            self.hp_u32[8] = 0
+            self.hp_u32[9] = 0
             self.eps_view.zero_()
         else:
-            self.eps_view.normal_(0.0, float(self.cfg.sigma_base))
+            self._rng_counter = (self._rng_counter + 1) & 0xFFFFFFFFFFFFFFFF
+            self.hp_u32[8] = (self._rng_counter & 0xFFFFFFFF) or 1
+            self.hp_u32[9] = (self._rng_counter >> 32) & 0xFFFFFFFF
+            self.hp_view[10] = float(self.cfg.sigma_base)
 
         wall = ctypes.c_double(0.0)
         self.lib.mesh_graph_run(self.g, 1, 0, None, 0, ctypes.byref(wall))
@@ -1377,7 +1394,10 @@ class CompiledGraphFlowTrainer:
         self.targ_f_view = _ptr_to_torch_f32(self.lib.mesh_graph_buffer_ptr(self.g, self.buf_targ_f), (E, N, 6))
         self.geo_ncfg_view = _ptr_to_torch_f32(self.lib.mesh_graph_buffer_ptr(self.g, self.buf_geo_ncfg), (16,))
         self.lcfg_view = _ptr_to_torch_f32(self.lib.mesh_graph_buffer_ptr(self.g, self.buf_lcfg), (24,))
-        self.taus_view = _ptr_to_torch_f32(self.lib.mesh_graph_buffer_ptr(self.g, self.buf_taus), (4,))
+        self.lcfg_np = self.lcfg_view.numpy()
+        self.taus_view = _ptr_to_torch_f32(self.lib.mesh_graph_buffer_ptr(self.g, self.buf_taus), (8,))
+        self.taus_u32 = self.taus_view.numpy().view(np.uint32)
+        self._rng_counter = ((id(self) * 2654435761) & 0xFFFFFFFF) | 1
         self.sc_grads_view = self.bank.sc_grads_view
         self.diag_view = _ptr_to_torch_f32(self.lib.mesh_graph_buffer_ptr(self.g, self.buf_diag), (16,))
         self._gw_views = self.bank.gw_views
@@ -1434,6 +1454,7 @@ class CompiledGraphFlowTrainer:
         group_size: int = 1,
         noise: torch.Tensor | None = None,
         taus: torch.Tensor | None = None,
+        t0_in: torch.Tensor | None = None,
     ) -> dict[str, float]:
         B_cur = int(obs.shape[0])
         assert B_cur <= self.E
@@ -1443,57 +1464,60 @@ class CompiledGraphFlowTrainer:
         if active_env is None:
             act_src = torch.ones((B_cur, self.N), dtype=torch.float32)
         elif active_env.ndim == 1:
-            act_src = active_env.detach().to(device="cpu", dtype=torch.float32).view(B_cur, 1).expand(B_cur, self.N)
+            act_src = _as_cpu(active_env, torch.float32).view(B_cur, 1).expand(B_cur, self.N)
         else:
-            act_src = active_env.detach().to(device="cpu", dtype=torch.float32)
+            act_src = _as_cpu(active_env, torch.float32)
+
+        am_src = _as_cpu(actor_mask, torch.float32)
+        wm_src = _as_cpu(wm_in, torch.float32)
+        u_t_src = _as_cpu(u_target, torch.float32)
+        adv_src = _as_cpu(adv, torch.float32)
+        ret_src = _as_cpu(gae_ret, torch.float32)
+        drho_src = _as_cpu(obs_drho, torch.float32)
+        if t0_in is not None:
+            t0_src = _as_cpu(t0_in, torch.float32)
+        else:
+            t0_src = (torch.round(_as_cpu(obs[:, :, 1], torch.float32)) - 1.0).clamp(0.0, float(max(1, self.K) - 1))
 
         if B_cur == self.E:
-            self.obs_view.copy_(obs.detach().to(device="cpu", dtype=torch.bfloat16))
-            self.nav_view.copy_(nav.detach().to(device="cpu", dtype=torch.bfloat16))
-            self.carts_view.copy_(carts.detach().to(device="cpu", dtype=torch.bfloat16))
-            self.teams_view.copy_(teams.detach().to(device="cpu", dtype=torch.bfloat16))
-            self.acc_view.copy_(acc.detach().to(device="cpu", dtype=torch.float32))
-            u_t_cpu = u_target.detach().to(device="cpu", dtype=torch.float32)
-            self.u_targ_view.copy_(u_t_cpu)
-            am_cpu = actor_mask.detach().to(device="cpu", dtype=torch.float32)
-            act_cpu = act_src
-            wm_cpu = wm_in.detach().to(device="cpu", dtype=torch.float32)
-            adv_cpu = adv.detach().to(device="cpu", dtype=torch.float32)
-            ret_cpu = gae_ret.detach().to(device="cpu", dtype=torch.float32)
-            drho_cpu = obs_drho.detach().to(device="cpu", dtype=torch.float32)
-            t0_cpu = (torch.round(obs[:, :, 1].detach().to(device="cpu", dtype=torch.float32)) - 1.0).clamp(0.0, float(max(1, self.K) - 1))
+            self.obs_view.copy_(_as_cpu(obs, torch.bfloat16))
+            self.nav_view.copy_(_as_cpu(nav, torch.bfloat16))
+            self.carts_view.copy_(_as_cpu(carts, torch.bfloat16))
+            self.teams_view.copy_(_as_cpu(teams, torch.bfloat16))
+            self.acc_view.copy_(_as_cpu(acc, torch.float32))
+            self.u_targ_view.copy_(u_t_src)
+            self.targ_f_view[:, :, 1].copy_(ret_src)
+            self.targ_f_view[:, :, 2].copy_(drho_src)
+            self.targ_f_view[:, :, 3].copy_(act_src)
+            self.targ_f_view[:, :, 4].copy_(wm_src)
+            self.targ_f_view[:, :, 5].copy_(t0_src)
         else:
             self.obs_view.zero_(); self.nav_view.zero_(); self.carts_view.zero_(); self.teams_view.zero_()
-            self.acc_view.zero_(); self.u_targ_view.zero_()
-            self.obs_view[:B_cur].copy_(obs.detach().to(device="cpu", dtype=torch.bfloat16))
-            self.nav_view[:B_cur].copy_(nav.detach().to(device="cpu", dtype=torch.bfloat16))
-            self.carts_view[:B_cur].copy_(carts.detach().to(device="cpu", dtype=torch.bfloat16))
-            self.teams_view[:B_cur].copy_(teams.detach().to(device="cpu", dtype=torch.bfloat16))
-            self.acc_view[:B_cur].copy_(acc.detach().to(device="cpu", dtype=torch.float32))
-            u_t_cpu = torch.zeros((self.E, self.N, self.A_dim), dtype=torch.float32)
-            u_t_cpu[:B_cur].copy_(u_target.detach().to(device="cpu", dtype=torch.float32))
-            self.u_targ_view.copy_(u_t_cpu)
-            am_cpu = torch.zeros((self.E, self.N), dtype=torch.float32); am_cpu[:B_cur].copy_(actor_mask.detach().to(device="cpu", dtype=torch.float32))
-            act_cpu = torch.zeros((self.E, self.N), dtype=torch.float32); act_cpu[:B_cur].copy_(act_src)
-            wm_cpu = torch.zeros((self.E, self.N), dtype=torch.float32); wm_cpu[:B_cur].copy_(wm_in.detach().to(device="cpu", dtype=torch.float32))
-            adv_cpu = torch.zeros((self.E, self.N), dtype=torch.float32); adv_cpu[:B_cur].copy_(adv.detach().to(device="cpu", dtype=torch.float32))
-            ret_cpu = torch.zeros((self.E, self.N), dtype=torch.float32); ret_cpu[:B_cur].copy_(gae_ret.detach().to(device="cpu", dtype=torch.float32))
-            drho_cpu = torch.zeros((self.E, self.N), dtype=torch.float32); drho_cpu[:B_cur].copy_(obs_drho.detach().to(device="cpu", dtype=torch.float32))
-            t0_cpu = torch.zeros((self.E, self.N), dtype=torch.float32)
-            t0_cpu[:B_cur].copy_((torch.round(obs[:, :, 1].detach().to(device="cpu", dtype=torch.float32)) - 1.0).clamp(0.0, float(max(1, self.K) - 1)))
+            self.acc_view.zero_(); self.u_targ_view.zero_(); self.targ_f_view.zero_()
+            self.obs_view[:B_cur].copy_(_as_cpu(obs, torch.bfloat16))
+            self.nav_view[:B_cur].copy_(_as_cpu(nav, torch.bfloat16))
+            self.carts_view[:B_cur].copy_(_as_cpu(carts, torch.bfloat16))
+            self.teams_view[:B_cur].copy_(_as_cpu(teams, torch.bfloat16))
+            self.acc_view[:B_cur].copy_(_as_cpu(acc, torch.float32))
+            self.u_targ_view[:B_cur].copy_(u_t_src)
+            self.targ_f_view[:B_cur, :, 1].copy_(ret_src)
+            self.targ_f_view[:B_cur, :, 2].copy_(drho_src)
+            self.targ_f_view[:B_cur, :, 3].copy_(act_src)
+            self.targ_f_view[:B_cur, :, 4].copy_(wm_src)
+            self.targ_f_view[:B_cur, :, 5].copy_(t0_src)
 
         if w_boltz is not None:
-            w_valid = w_boltz.detach().to(device="cpu", dtype=torch.float32)
+            w_valid = _as_cpu(w_boltz, torch.float32)
             ess_frac = float(0.55 if ess_frac_in is None else ess_frac_in)
             mean_alpha = float(1.0 if alpha_in is None else alpha_in)
         else:
-            own_idx = (self.W_nav + t0_cpu[:B_cur].to(torch.int64)).unsqueeze(-1)
-            u_masked_valid = u_t_cpu[:B_cur].scatter(-1, own_idx, 0.0)
+            own_idx = (self.W_nav + t0_src.to(torch.int64)).unsqueeze(-1)
+            u_masked_valid = u_t_src.scatter(-1, own_idx, 0.0)
             u_sq_valid = u_masked_valid.square().mean(dim=-1)
             g_eff = group_size if (group_size > 1 and B_cur % group_size == 0) else 1
             w_valid, ess_frac, mean_alpha = compute_ess_boltzmann_weights(
-                adv_cpu[:B_cur],
-                am_cpu[:B_cur],
+                adv_src,
+                am_src,
                 u_sq_mean=u_sq_valid,
                 zero_anchor_lambda=cfg.zero_anchor_lambda,
                 ess_target=cfg.ess_target,
@@ -1505,44 +1529,40 @@ class CompiledGraphFlowTrainer:
             )
 
         if B_cur == self.E:
-            w_norm = w_valid
+            self.targ_f_view[:, :, 0].copy_(w_valid)
         else:
-            w_norm = torch.zeros((self.E, self.N), dtype=torch.float32)
-            w_norm[:B_cur].copy_(w_valid)
+            self.targ_f_view[:B_cur, :, 0].copy_(w_valid)
 
-        am_sum = max(float(am_cpu[:B_cur].sum().item()), 1.0)
-        act_v = act_cpu[:B_cur]
-        wm_sum = max(float((wm_cpu[:B_cur] * act_v).sum().item()), 1.0)
-        lm_sum = max(float(((1.0 - wm_cpu[:B_cur]) * act_v).sum().item()), 1.0)
-        act_sum = max(float(act_v.sum().item()), 1.0)
-
-        self.targ_f_view[:, :, 0].copy_(w_norm)
-        self.targ_f_view[:, :, 1].copy_(ret_cpu)
-        self.targ_f_view[:, :, 2].copy_(drho_cpu)
-        self.targ_f_view[:, :, 3].copy_(act_cpu)
-        self.targ_f_view[:, :, 4].copy_(wm_cpu)
-        self.targ_f_view[:, :, 5].copy_(t0_cpu)
+        am_sum = max(float(am_src.sum().item()), 1.0)
+        wm_sum = max(float((wm_src * act_src).sum().item()), 1.0)
+        lm_sum = max(float(((1.0 - wm_src) * act_src).sum().item()), 1.0)
+        act_sum = max(float(act_src.sum().item()), 1.0)
 
         if noise is not None:
-            self.eps_tr_view[:, :B_cur].copy_(noise.detach().to(device="cpu", dtype=torch.float32))
+            self.taus_u32[4] = 0
+            self.taus_u32[5] = 0
+            self.eps_tr_view[:, :B_cur].copy_(_as_cpu(noise, torch.float32))
         else:
-            self.eps_tr_view.normal_(0.0, float(cfg.sigma_base))
+            self._rng_counter = (self._rng_counter + 1) & 0xFFFFFFFFFFFFFFFF
+            self.taus_u32[4] = (self._rng_counter & 0xFFFFFFFF) or 1
+            self.taus_u32[5] = (self._rng_counter >> 32) & 0xFFFFFFFF
+            self.taus_view[6] = float(cfg.sigma_base)
 
         if taus is None:
             taus_cpu = ((torch.arange(4, dtype=torch.float32) + torch.rand(4, dtype=torch.float32)) * 0.25).clamp(0.02, 0.98)
         else:
-            taus_cpu = taus.detach().to(device="cpu", dtype=torch.float32).view(4)
-        self.taus_view.copy_(taus_cpu)
+            taus_cpu = _as_cpu(taus, torch.float32).view(4)
+        self.taus_view[:4].copy_(taus_cpu)
 
         lg = self.bank.lcfg_gains_view
-        self.lcfg_view[:20].copy_(torch.tensor([
-            float(taus_cpu[0]), float(taus_cpu[1]), float(taus_cpu[2]), float(taus_cpu[3]),
-            0.0, 0.0, float(value_coef), float(dyn_coef),
-            1.0 / am_sum, 1.0 / wm_sum, 1.0 / lm_sum, 1.0 / act_sum,
-            float(lg[0].item()), float(lg[1].item()), float(lg[2].item()),
-            float(lg[3].item()), float(lg[4].item()), float(grad_scale), float(self.nc.mp_unit_vec_eps),
-            float(B_cur),
-        ], dtype=torch.float32))
+        t0_f, t1_f, t2_f, t3_f = taus_cpu.tolist()
+        lg0, lg1, lg2, lg3, lg4 = lg[:5].tolist()
+        lnp = self.lcfg_np
+        lnp[0] = t0_f; lnp[1] = t1_f; lnp[2] = t2_f; lnp[3] = t3_f
+        lnp[4] = 0.0; lnp[5] = 0.0; lnp[6] = float(value_coef); lnp[7] = float(dyn_coef)
+        lnp[8] = 1.0 / am_sum; lnp[9] = 1.0 / wm_sum; lnp[10] = 1.0 / lm_sum; lnp[11] = 1.0 / act_sum
+        lnp[12] = lg0; lnp[13] = lg1; lnp[14] = lg2; lnp[15] = lg3; lnp[16] = lg4
+        lnp[17] = float(grad_scale); lnp[18] = float(self.nc.mp_unit_vec_eps); lnp[19] = float(B_cur)
 
         wall = ctypes.c_double(0.0)
         self.lib.mesh_graph_run(self.g, 1, 0, None, 0, ctypes.byref(wall))

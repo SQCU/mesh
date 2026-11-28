@@ -160,6 +160,11 @@ void          mesh_graph_wait_step(void *cb_token);
 void          mesh_graph_barrier(mesh_graph_t *g);
 uint32_t      mesh_graph_node_id(mesh_graph_t *g);
 
+/* Multi-threaded Philox4x32 + Modified Gram-Schmidt orthogonalized team+bot noise [B*G, N, d_e]. */
+void          mesh_sample_ortho_noise_f32(uint64_t seed, int32_t B, int32_t G, int32_t N, int32_t d_e,
+                                          int32_t K, const int64_t *p_team, float team_corr, float sigma,
+                                          float *out_eps);
+
 #ifdef __cplusplus
 }
 #endif
