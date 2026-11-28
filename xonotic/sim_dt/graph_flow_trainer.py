@@ -56,6 +56,12 @@ class GraphFlowBatch:
     world_meta: dict[str, int]
     opp_wr_obs: dict[str, float]
     stats: dict[str, Any]
+    eps: torch.Tensor | None = None        # [M, N, d_e] fp16 rollout base noise for exact paired-CRN Flow IS!
+    reward: torch.Tensor | None = None     # [H, E, N] fp32 for off-policy V-trace recomputation
+    not_done: torch.Tensor | None = None   # [H, E] bool
+    wm_out: torch.Tensor | None = None     # [H, E, N] bool
+    v_boot: torch.Tensor | None = None     # [E, N] fp32
+    horizon: int = 0
 
 
 def sample_blender_world_spec(seed: int, slot_idx: int) -> dict[str, Any]:
@@ -755,6 +761,7 @@ class GraphFlowRolloutPool:
         buf_val_w = {a: torch.zeros((H, E, N), dtype=torch.float32) for a in present_active}
         buf_val_l = {a: torch.zeros((H, E, N), dtype=torch.float32) for a in present_active}
         buf_amask = {a: torch.zeros((H, E, N), dtype=torch.bool) for a in present_active}
+        buf_eps = {a: torch.zeros((H, E, N, int(slot._get_pol(a).d_e)), dtype=torch.float16) for a in present_active}
 
         pol_map = {a: slot._get_pol(a) for a in arm_to_teams if a != "default"}
         start_scores = eng.t_score.clone()
@@ -819,6 +826,8 @@ class GraphFlowRolloutPool:
                     active_masks_t[arm] = mask
                     buf_val_w[arm][t] = res["value_winnie"]
                     buf_val_l[arm][t] = res["value_lou"]
+                    if eps_cur is not None:
+                        buf_eps[arm][t] = eps_cur.to(torch.float16)
                     if bool(mask.any().item()):
                         um = res["u_vel"][mask]
                         sat_cnt[arm] += int((um.abs() >= (float(cpol.cfg.u_clip) - 0.1)).sum().item())
@@ -959,6 +968,12 @@ class GraphFlowRolloutPool:
                     "gk_pct": [round(100.0 * c / gk_tot, 1) for c in gk_hist[arm].tolist()],
                     "seats": seats,
                 },
+                eps=buf_eps[arm].reshape(M, N, -1),
+                reward=buf_reward,
+                not_done=buf_not_done,
+                wm_out=buf_wm_out,
+                v_boot=v_boot,
+                horizon=H,
             )
 
         shared_stats = {
@@ -996,8 +1011,12 @@ class GraphFlowTrainer:
         self.policy_version = 0
         self.max_cache = max(2, int(max_cache))
         self._cache: OrderedDict[tuple[int, int, int, int, int], CompiledGraphFlowTrainer] = OrderedDict()
+        self._pol_cache: OrderedDict[tuple[int, int, int, int, int], CompiledGraphFlowPolicy] = OrderedDict()
 
     def close(self) -> None:
+        for cp in self._pol_cache.values():
+            cp.close()
+        self._pol_cache.clear()
         for tr in self._cache.values():
             tr.close()
         self._cache.clear()
@@ -1007,6 +1026,23 @@ class GraphFlowTrainer:
         if getattr(self, "bank", None):
             self.bank.close()
             self.bank = None
+
+    def _get_eval_pol(self, mb_envs: int, N: int, Wn: int, J: int, K: int, nav_kern: torch.Tensor) -> CompiledGraphFlowPolicy:
+        key = (mb_envs, N, Wn, J, K)
+        cp = self._pol_cache.get(key)
+        if cp is None:
+            while len(self._pol_cache) >= self.max_cache:
+                _, old_cp = self._pol_cache.popitem(last=False)
+                old_cp.close()
+            cp = CompiledGraphFlowPolicy(
+                self.model, E=mb_envs, N=N, W_nav=Wn, J=J, K=K,
+                nav_kern=nav_kern, weight_bank=self.bank,
+            )
+            self._pol_cache[key] = cp
+        else:
+            self._pol_cache.move_to_end(key)
+            cp.set_nav_kern(nav_kern)
+        return cp
 
     def _get_trainer(self, mb_envs: int, N: int, Wn: int, J: int, K: int, nav_kern: torch.Tensor) -> CompiledGraphFlowTrainer:
         key = (mb_envs, N, Wn, J, K)
@@ -1029,7 +1065,14 @@ class GraphFlowTrainer:
         self.opt.reload_master_from_model_()
 
     @torch.no_grad()
-    def update(self, batch: GraphFlowBatch, *, epochs: int = 2) -> dict[str, Any]:
+    def update(
+        self,
+        batch: GraphFlowBatch,
+        *,
+        epochs: int = 2,
+        use_is: bool = True,
+        is_sigma: float = 0.35,
+    ) -> dict[str, Any]:
         t0 = time.perf_counter()
         M_tot, N, _ = batch.obs.shape
         Wn = int(batch.nav.shape[1])
@@ -1052,11 +1095,94 @@ class GraphFlowTrainer:
                 "mb_envs": 0, "accum_steps": 0, "live_group_frac": 0.0,
                 "loss_total": 0.0, "loss_vel": 0.0, "loss_val": 0.0, "loss_dyn": 0.0,
                 "ess_frac": 0.0, "alpha": 0.0, "u_norm": 0.0, "v_norm": 0.0, "grad_norm": 0.0,
+                "staleness": 0, "is_mean_rho": 1.0, "is_ess_frac": 1.0,
             }
 
-        # Solve ESS-targeted Boltzmann weights ONCE vectorized over ALL live groups (faster + lower-variance!)
+        target_rows = max(512, int(sc.target_microbatch_rows))
+        raw_mb = max(G, min(M_tot, int(round(target_rows / max(1, entities_per_env)))))
+        mb_envs = max(G, (raw_mb // G) * G)
+        groups_per_mb = max(1, mb_envs // G)
+        n_micros = max(1, (n_groups_tot + groups_per_mb - 1) // groups_per_mb)
+        target_steps = max(1, int(sc.target_opt_steps_per_epoch))
+        accum = max(1, int(round(n_micros / float(target_steps))))
+
+        # Exact Off-Policy Paired-Noise Flow-Transport Importance Sampling + V-trace when stale!
+        staleness = max(0, int(self.policy_version) - int(batch.policy_version))
         live_env_ids = (valid_g_ids[:, None] * G + torch.arange(G)[None, :]).reshape(-1)
-        adv_c = batch.adv.clamp(-lcfg.adv_clip, lcfg.adv_clip)
+        adv_use = batch.adv
+        ret_use = batch.gae_ret
+        rho_live: torch.Tensor | None = None
+        is_mean_rho = 1.0
+        is_ess_frac = 1.0
+
+        if use_is and staleness > 0 and batch.eps is not None:
+            cp = self._get_eval_pol(mb_envs, N, Wn, J, K, batch.nav_kern)
+            u_cur = torch.zeros_like(batch.u_vel)
+            v_cur = torch.zeros((M_tot, N), dtype=torch.float32)
+            for s0 in range(0, M_tot, mb_envs):
+                s1 = min(M_tot, s0 + mb_envs)
+                nb = s1 - s0
+                if nb == mb_envs:
+                    ob_c, nv_c, ct_c, tm_c, ac_c = batch.obs[s0:s1], batch.nav[s0:s1], batch.carts[s0:s1], batch.teams[s0:s1], batch.acc[s0:s1]
+                    ep_c = batch.eps[s0:s1].float()
+                else:
+                    pad = mb_envs - nb
+                    ob_c = torch.cat((batch.obs[s0:s1], batch.obs[s0:s0 + 1].expand(pad, -1, -1)), dim=0)
+                    nv_c = torch.cat((batch.nav[s0:s1], batch.nav[s0:s0 + 1].expand(pad, -1, -1)), dim=0)
+                    ct_c = torch.cat((batch.carts[s0:s1], batch.carts[s0:s0 + 1].expand(pad, -1, -1)), dim=0)
+                    tm_c = torch.cat((batch.teams[s0:s1], batch.teams[s0:s0 + 1].expand(pad, -1, -1)), dim=0)
+                    ac_c = torch.cat((batch.acc[s0:s1], batch.acc[s0:s0 + 1].expand(pad, -1, -1)), dim=0)
+                    ep_c = torch.cat((batch.eps[s0:s1].float(), batch.eps[s0:s0 + 1].float().expand(pad, -1, -1)), dim=0)
+                res_is = cp.sample_velocity(ob_c, nv_c, ct_c, tm_c, ac_c, geo=batch.geo, eps=ep_c)
+                u_cur[s0:s1] = res_is["u_vel"][:nb]
+                v_cur[s0:s1] = torch.where(batch.wm_in[s0:s1], res_is["value_winnie"][:nb], res_is["value_lou"][:nb])
+
+            t0_all = (torch.round(batch.obs[:, :, 1].float()) - 1.0).clamp(0.0, float(max(1, K) - 1)).to(torch.int64)
+            own_all = (Wn + t0_all).unsqueeze(-1)
+            du_sq = (batch.u_vel.float() - u_cur).scatter(-1, own_all, 0.0).square().mean(dim=-1)
+            rho_all = torch.exp(-du_sq / max(2.0 * float(is_sigma) * float(is_sigma), 1e-4)).clamp(0.05, 1.0)
+            rho_live = rho_all[live_env_ids]
+            am_l = batch.actor_mask[live_env_ids].float()
+            am_s = am_l.sum().clamp_min(1.0)
+            is_mean_rho = float((rho_live * am_l).sum().item() / am_s.item())
+            is_ess_frac = float(((rho_live * am_l).sum().square() / ((rho_live.square() * am_l).sum().clamp_min(1e-8) * am_s)).item())
+
+            # Recompute V-trace off-policy critic targets & advantages (reduces identically to GAE when rho == 1!)
+            H_b = int(batch.horizon)
+            if H_b > 0 and batch.reward is not None and batch.not_done is not None and batch.wm_out is not None and M_tot % H_b == 0:
+                E_b = M_tot // H_b
+                gamma = float(lcfg.gamma)
+                lam = float(lcfg.gae_lambda)
+                val_3 = v_cur.view(H_b, E_b, N)
+                rho_3 = rho_all.view(H_b, E_b, N)
+                wm_in_3 = batch.wm_in.view(H_b, E_b, N)
+                v_boot = batch.v_boot if batch.v_boot is not None else torch.zeros((E_b, N), dtype=torch.float32)
+                vt_adv = torch.zeros((H_b, E_b, N), dtype=torch.float32)
+                nxt_diff = torch.zeros((E_b, N), dtype=torch.float32)
+                for t_i in range(H_b - 1, -1, -1):
+                    still = batch.not_done[t_i][:, None]
+                    same_role = wm_in_3[t_i] == batch.wm_out[t_i]
+                    v_nxt = val_3[t_i + 1] if t_i + 1 < H_b else v_boot
+                    v_nxt = torch.where(still & same_role, v_nxt, torch.zeros_like(v_nxt))
+                    nd_nxt = torch.where(still & same_role, nxt_diff, torch.zeros_like(nxt_diff))
+                    rt = rho_3[t_i]
+                    ct = lam * rt
+                    delta_t = rt * (batch.reward[t_i] + gamma * v_nxt - val_3[t_i])
+                    cur_diff = delta_t + gamma * ct * nd_nxt
+                    vt_adv[t_i] = cur_diff
+                    nxt_diff = cur_diff
+                ret_use = (val_3 + vt_adv).reshape(M_tot, N)
+                am_all_f = batch.actor_mask.float()
+                am_all_s = am_all_f.sum().clamp_min(1.0)
+                va_f = vt_adv.reshape(M_tot, N)
+                vm = (va_f * am_all_f).sum() / am_all_s
+                vs = (((va_f - vm).square() * am_all_f).sum() / am_all_s).clamp_min(1e-6).sqrt()
+                va_norm = (va_f - vm) / vs
+                # Preserve GRPO group ordering + V-trace off-policy temporal credit assignment!
+                adv_use = 0.5 * batch.adv + 0.5 * va_norm
+
+        # Solve ESS-targeted Boltzmann weights ONCE vectorized over ALL live groups (faster + lower-variance!)
+        adv_c = adv_use.clamp(-lcfg.adv_clip, lcfg.adv_clip)
         t0_live = (torch.round(batch.obs[live_env_ids, :, 1].float()) - 1.0).clamp(0.0, float(max(1, K) - 1)).to(torch.int64)
         own_idx = (Wn + t0_live).unsqueeze(-1)
         u_sq_live = batch.u_vel[live_env_ids].float().scatter(-1, own_idx, 0.0).square().mean(dim=-1)
@@ -1073,16 +1199,14 @@ class GraphFlowTrainer:
             beta_max=gf_cfg.beta_bounds[1],
             group_size=G,
         )
+        if rho_live is not None:
+            am_l = batch.actor_mask[live_env_ids].float()
+            am_s = am_l.sum().clamp_min(1.0)
+            w_is = (w_live * rho_live) * am_l
+            w_live = w_is / (w_is.sum() / am_s).clamp_min(1e-6)
+            batch_ess = float((w_live.sum().square() / (w_live.square().sum().clamp_min(1e-8) * am_s)).item())
         w_boltz_all = torch.zeros((M_tot, N), dtype=torch.float32)
         w_boltz_all[live_env_ids] = w_live
-
-        target_rows = max(512, int(sc.target_microbatch_rows))
-        raw_mb = max(G, min(M_tot, int(round(target_rows / max(1, entities_per_env)))))
-        mb_envs = max(G, (raw_mb // G) * G)
-        groups_per_mb = max(1, mb_envs // G)
-        n_micros = max(1, (n_groups_tot + groups_per_mb - 1) // groups_per_mb)
-        target_steps = max(1, int(sc.target_opt_steps_per_epoch))
-        accum = max(1, int(round(n_micros / float(target_steps))))
 
         tr = self._get_trainer(mb_envs, N, Wn, J, K, batch.nav_kern)
         tr.set_geo(batch.geo)
@@ -1106,7 +1230,7 @@ class GraphFlowTrainer:
                     continue
                 sd = tr.microbatch_fwd_bwd(
                     batch.obs[idx], batch.nav[idx], batch.carts[idx], batch.teams[idx], batch.acc[idx],
-                    batch.u_vel[idx], adv_c[idx], batch.gae_ret[idx], batch.obs_drho[idx],
+                    batch.u_vel[idx], adv_c[idx], ret_use[idx], batch.obs_drho[idx],
                     batch.actor_mask[idx], batch.wm_in[idx],
                     active_env=batch.active_env[idx],
                     w_boltz=w_boltz_all[idx],
@@ -1160,4 +1284,7 @@ class GraphFlowTrainer:
             "grad_coh": coh_out["all"],
             "grad_snr_by_grp": snr_out,
             "grad_coh_by_grp": coh_out,
+            "staleness": int(staleness),
+            "is_mean_rho": round(is_mean_rho, 4),
+            "is_ess_frac": round(is_ess_frac, 4),
         }

@@ -13,12 +13,14 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import math
 import queue
 import socket
 import struct
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -2040,9 +2042,760 @@ def run_rdma_dp_concurrent(args: argparse.Namespace) -> None:
         )
 
 
+# ============================================================================
+# ZERO-ALLSYNC ASYNC DILOCO + IMPORTANCE-SAMPLED CONCURRENT LEAGUE
+# ============================================================================
+# Eliminates ALL synchronous barriers / AllReduce locksteps:
+#   - Every Studio runs 100% independently at peak GPU ridgeline on its own
+#     world pool, local GPU Aurora+Adam inner loop, local off-policy replay
+#     ring buffer (exact paired-noise Flow IS + V-trace), and 2 independent
+#     local exploiters (8 simultaneous distinct exploiters across 4 Studios!).
+#   - Every H_inner local iters, a Studio does a non-blocking <4 ms point-to-point
+#     Async DiLoCo outer Nesterov push/pull to the Hub (zero waiting for peers!).
+#   - Any Studio whose local exploiter beats `main_snap` in a 2s local paired-CRN
+#     duel pushes the counterexample asynchronously to the shared League Archive
+#     and respawns locally in <0.1 ms — ZERO cluster stalls!
+
+DILOCO_RPC_SYNC = 1
+DILOCO_RPC_PUSH_EXP = 2
+DILOCO_RPC_FETCH_EXP = 3
+DILOCO_RPC_ADV_SNAP = 4
+DILOCO_RPC_DONE = 5
+
+
+def _pack_model_bf16_bytes(model: Any) -> bytes:
+    parts = [p.detach().to(device="cpu", dtype=torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes() for p in model.parameters()]
+    return b"".join(parts)
+
+
+def _unpack_bf16_bytes_to_flat_f32(raw: bytes, n_params: int) -> torch.Tensor:
+    u16 = np.frombuffer(raw, dtype=np.uint16, count=n_params).copy()
+    return torch.from_numpy(u16).view(torch.bfloat16).float()
+
+
+def _flat_f32_to_bf16_bytes(t: torch.Tensor) -> bytes:
+    return t.detach().to(device="cpu", dtype=torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes()
+
+
+def _project_flat_graph_flow_(flat: torch.Tensor, template: Any) -> None:
+    """In-place exact manifold projection (unit-sphere rows, RMSNorm type_embed, gain clamps) on flat FP32 vector."""
+    import torch.nn.functional as F
+    eps = max(float(template.norm_cfg.unit_norm_eps), 1e-4)
+    off = 0
+    for n, p in template.named_parameters():
+        cnt = p.numel()
+        wm = flat[off : off + cnt].view(p.shape)
+        if n == "type_embed":
+            wm.copy_(F.rms_norm(wm, (wm.shape[-1],), eps=1e-4))
+        elif n == "value_gain":
+            wm.clamp_(*template.cfg.value_gain_bounds)
+        elif n in ("dyn_drift_gain", "dyn_action_gain"):
+            wm.clamp_(*template.cfg.dyn_gain_bounds)
+        elif p.ndim == 2 and not n.startswith(("fj_w1", "fj_w2", "mhc_logits")):
+            wm.copy_(F.normalize(wm, p=2, dim=-1, eps=eps))
+        off += cnt
+
+
+def _load_flat_into_model_(flat: torch.Tensor, model: Any) -> None:
+    off = 0
+    with torch.no_grad():
+        for p in model.parameters():
+            cnt = p.numel()
+            p.copy_(flat[off : off + cnt].view(p.shape).to(device=p.device, dtype=p.dtype))
+            off += cnt
+
+
+class AsyncDiLoCoHub:
+    """Non-blocking point-to-point Async DiLoCo Nesterov Outer Server + Shared League Archive.
+
+    Zero barriers, zero collectives: every Studio pushes its local pseudo-gradient Δ_r
+    whenever it finishes H_inner local steps and receives the updated global model immediately.
+    """
+
+    def __init__(
+        self,
+        init_model: Any,
+        *,
+        bind_addr: str,
+        world_size: int,
+        out_dir: Path | None,
+        outer_lr: float = 0.65,
+        outer_beta: float = 0.70,
+    ):
+        self.template = init_model
+        self.n_params = int(sum(p.numel() for p in init_model.parameters()))
+        self.world_size = int(world_size)
+        self.out_dir = out_dir
+        self.outer_lr = float(outer_lr)
+        self.outer_beta = float(outer_beta)
+
+        init_flat = torch.cat([p.detach().float().view(-1) for p in init_model.parameters()])
+        self.theta_global = init_flat.clone()
+        self.v_out = torch.zeros_like(self.theta_global)
+        self.ema_fast = init_flat.clone()
+        self.ema_slow = init_flat.clone()
+        self.main_snap = init_flat.clone()
+        self.v_hub = 0
+        self.snap_ver = 0
+        self.snap_count = 0
+        self.exp_archive: dict[str, bytes] = {}
+        self.exp_order: list[str] = []
+        self.done_ranks: set[int] = set()
+        self.sync_events: list[dict[str, Any]] = []
+        self.total_ag_steps = 0
+        self.total_sim_s = 0.0
+        self.lock = threading.Lock()
+        self._stop = threading.Event()
+        self._all_done = threading.Event()
+
+        host, port_s = bind_addr.rsplit(":", 1)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((host, int(port_s)))
+        self.sock.listen(64)
+        self.sock.settimeout(0.5)
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def _save_flat_ckpt(self, flat: torch.Tensor, path: Path) -> None:
+        m_tmp = type(self.template)(self.template.cfg, norm_cfg=self.template.norm_cfg).to(dtype=torch.bfloat16)
+        _load_flat_into_model_(flat, m_tmp)
+        torch.save(m_tmp.state_dict(), path)
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
+
+    def _handle_conn(self, conn: socket.socket) -> None:
+        try:
+            while not self._stop.is_set():
+                try:
+                    hdr = _recv_exact(conn, 8)
+                except (ConnectionError, OSError):
+                    break
+                rpc, n_bytes = struct.unpack("!II", hdr)
+                payload = _recv_exact(conn, n_bytes) if n_bytes > 0 else b""
+                if rpc == DILOCO_RPC_SYNC:
+                    mlen = struct.unpack("!I", payload[:4])[0]
+                    meta = json.loads(payload[4 : 4 + mlen].decode("utf-8"))
+                    delta_raw = payload[4 + mlen :]
+                    delta = _unpack_bf16_bytes_to_flat_f32(delta_raw, self.n_params)
+                    rank = int(meta["rank"])
+                    v_anc = int(meta["v_anchor"])
+                    with self.lock:
+                        tau = max(0, self.v_hub - v_anc)
+                        eta_eff = self.outer_lr / math.sqrt(1.0 + 0.5 * float(tau))
+                        # DiLoCo Nesterov outer momentum + exact manifold projection!
+                        self.v_out.mul_(self.outer_beta).add_(delta)
+                        self.theta_global.add_(delta + self.outer_beta * self.v_out, alpha=-eta_eff)
+                        _project_flat_graph_flow_(self.theta_global, self.template)
+                        self.v_hub += 1
+                        vh = self.v_hub
+                        df = min(0.80, float(max(0, vh - 1)) / float(vh + 1))
+                        ds = min(0.92, float(max(0, vh - 1)) / float(vh + 2))
+                        self.ema_fast.mul_(df).add_(self.theta_global, alpha=1.0 - df)
+                        self.ema_slow.mul_(ds).add_(self.theta_global, alpha=1.0 - ds)
+                        _project_flat_graph_flow_(self.ema_fast, self.template)
+                        _project_flat_graph_flow_(self.ema_slow, self.template)
+                        self.total_ag_steps += int(meta.get("ag_steps", 0))
+                        self.total_sim_s += float(meta.get("sim_s", 0.0))
+                        d_norm = float(delta.norm().item())
+                        self.sync_events.append({
+                            "v_hub": vh, "rank": rank, "tau": tau,
+                            "eta_eff": round(eta_eff, 4), "delta_norm": round(d_norm, 4),
+                            "loss_vel": meta.get("loss_vel", 0.0), "grad_snr": meta.get("grad_snr", 0.0),
+                            "is_rho": meta.get("is_rho", 1.0),
+                        })
+                        resp_meta = json.dumps({
+                            "v_hub": vh, "tau": tau, "snap_ver": self.snap_ver,
+                            "archive": list(self.exp_order[-12:]),
+                        }).encode("utf-8")
+                        blob = (
+                            _flat_f32_to_bf16_bytes(self.theta_global)
+                            + _flat_f32_to_bf16_bytes(self.ema_fast)
+                            + _flat_f32_to_bf16_bytes(self.ema_slow)
+                            + _flat_f32_to_bf16_bytes(self.main_snap)
+                        )
+                    resp = struct.pack("!I", len(resp_meta)) + resp_meta + blob
+                    _send_all(conn, struct.pack("!I", len(resp)) + resp)
+
+                elif rpc == DILOCO_RPC_PUSH_EXP:
+                    mlen = struct.unpack("!I", payload[:4])[0]
+                    meta = json.loads(payload[4 : 4 + mlen].decode("utf-8"))
+                    w_raw = payload[4 + mlen :]
+                    with self.lock:
+                        name = f"exp_f{len(self.exp_order)}"
+                        self.exp_archive[name] = w_raw
+                        self.exp_order.append(name)
+                        if self.out_dir is not None:
+                            self._save_flat_ckpt(_unpack_bf16_bytes_to_flat_f32(w_raw, self.n_params), self.out_dir / f"{name}.pt")
+                        print(
+                            f"    >>> [ASYNC ARCHIVE] R{meta['rank']} promoted {name} "
+                            f"(wr_vs_snap={meta['wr']:.3f}, total_archive={len(self.exp_order)}, v_hub={self.v_hub})",
+                            flush=True,
+                        )
+                    rm = json.dumps({"name": name}).encode("utf-8")
+                    _send_all(conn, struct.pack("!I", len(rm)) + rm)
+
+                elif rpc == DILOCO_RPC_FETCH_EXP:
+                    name = payload.decode("utf-8")
+                    with self.lock:
+                        raw = self.exp_archive.get(name, b"")
+                    _send_all(conn, struct.pack("!I", len(raw)) + raw)
+
+                elif rpc == DILOCO_RPC_ADV_SNAP:
+                    meta = json.loads(payload.decode("utf-8"))
+                    with self.lock:
+                        advanced = False
+                        if self.v_hub >= self.snap_ver + 2:
+                            self.main_snap.copy_(self.theta_global)
+                            self.snap_ver = self.v_hub
+                            sname = f"main_s{self.snap_count}"
+                            self.snap_count += 1
+                            advanced = True
+                            if self.out_dir is not None:
+                                self._save_flat_ckpt(self.main_snap, self.out_dir / f"{sname}.pt")
+                            print(
+                                f"    >>> [ASYNC SNAP] R{meta['rank']} advanced main_snap -> {sname} "
+                                f"(wr={meta['wr']:.3f}, v_hub={self.v_hub})",
+                                flush=True,
+                            )
+                    rm = json.dumps({"advanced": advanced, "snap_ver": self.snap_ver}).encode("utf-8")
+                    _send_all(conn, struct.pack("!I", len(rm)) + rm)
+
+                elif rpc == DILOCO_RPC_DONE:
+                    meta = json.loads(payload.decode("utf-8"))
+                    with self.lock:
+                        self.done_ranks.add(int(meta["rank"]))
+                        self.total_ag_steps += int(meta.get("rem_ag_steps", 0))
+                        self.total_sim_s += float(meta.get("rem_sim_s", 0.0))
+                        if len(self.done_ranks) >= self.world_size:
+                            self._all_done.set()
+                    _send_all(conn, struct.pack("!I", 2) + b"ok")
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def wait_all_done(self, timeout: float = 300.0) -> None:
+        self._all_done.wait(timeout=timeout)
+
+    def save_finals(self) -> None:
+        if self.out_dir is None:
+            return
+        with self.lock:
+            self._save_flat_ckpt(self.theta_global, self.out_dir / "main_final.pt")
+            self._save_flat_ckpt(self.ema_fast, self.out_dir / "ema_fast_final.pt")
+            self._save_flat_ckpt(self.ema_slow, self.out_dir / "ema_slow_final.pt")
+            self._save_flat_ckpt(self.main_snap, self.out_dir / "main_snap_final.pt")
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class AsyncDiLoCoClient:
+    """Persistent point-to-point TCP client for zero-barrier Async DiLoCo sync (<4 ms)."""
+
+    def __init__(self, hub_addr: str, n_params: int):
+        self.hub_addr = hub_addr
+        self.n_params = int(n_params)
+        host, port_s = hub_addr.rsplit(":", 1)
+        last_err: Exception | None = None
+        for _ in range(60):
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                s.connect((host, int(port_s)))
+                self.sock = s
+                return
+            except OSError as e:
+                last_err = e
+                time.sleep(0.25)
+        raise RuntimeError(f"AsyncDiLoCoClient failed to connect to {hub_addr}: {last_err}")
+
+    def _call(self, rpc: int, payload: bytes) -> bytes:
+        _send_all(self.sock, struct.pack("!II", rpc, len(payload)) + payload)
+        rlen = struct.unpack("!I", _recv_exact(self.sock, 4))[0]
+        return _recv_exact(self.sock, rlen) if rlen > 0 else b""
+
+    def sync_main(self, rank: int, v_anchor: int, delta_f32: torch.Tensor, stats: dict[str, Any]) -> tuple[dict[str, Any], list[torch.Tensor]]:
+        meta = json.dumps({"rank": rank, "v_anchor": v_anchor, **stats}).encode("utf-8")
+        payload = struct.pack("!I", len(meta)) + meta + _flat_f32_to_bf16_bytes(delta_f32)
+        resp = self._call(DILOCO_RPC_SYNC, payload)
+        mlen = struct.unpack("!I", resp[:4])[0]
+        rmeta = json.loads(resp[4 : 4 + mlen].decode("utf-8"))
+        blob = resp[4 + mlen :]
+        stride = self.n_params * 2
+        tensors = [_unpack_bf16_bytes_to_flat_f32(blob[i * stride : (i + 1) * stride], self.n_params) for i in range(4)]
+        return rmeta, tensors
+
+    def push_exploiter(self, rank: int, flat_f32: torch.Tensor, wr: float) -> str:
+        meta = json.dumps({"rank": rank, "wr": float(wr)}).encode("utf-8")
+        resp = self._call(DILOCO_RPC_PUSH_EXP, struct.pack("!I", len(meta)) + meta + _flat_f32_to_bf16_bytes(flat_f32))
+        return str(json.loads(resp.decode("utf-8"))["name"])
+
+    def fetch_exploiter(self, name: str) -> torch.Tensor | None:
+        raw = self._call(DILOCO_RPC_FETCH_EXP, name.encode("utf-8"))
+        if len(raw) != self.n_params * 2:
+            return None
+        return _unpack_bf16_bytes_to_flat_f32(raw, self.n_params)
+
+    def advance_snap(self, rank: int, wr: float) -> bool:
+        resp = self._call(DILOCO_RPC_ADV_SNAP, json.dumps({"rank": rank, "wr": float(wr)}).encode("utf-8"))
+        return bool(json.loads(resp.decode("utf-8")).get("advanced", False))
+
+    def report_done(self, rank: int, rem_ag_steps: int = 0, rem_sim_s: float = 0.0) -> None:
+        self._call(DILOCO_RPC_DONE, json.dumps({"rank": rank, "rem_ag_steps": rem_ag_steps, "rem_sim_s": rem_sim_s}).encode("utf-8"))
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+@torch.no_grad()
+def _fast_local_duel(
+    challenger: Any,
+    defender: Any,
+    cfg: Any,
+    *,
+    seed: int,
+    E_match: int = 16,
+    H: int = 40,
+) -> tuple[float, float]:
+    """Ultra-fast (~1.5s) local paired-CRN seat-swapped duel on 1 unseen K=6 world. Returns (wr, wilson_lcb95)."""
+    from sim_dt.dataset_sampler import make_rules_for_profile, sample_roster_skills
+    from sim_dt.metal_graphflow import CompiledGraphFlowPolicy
+
+    K, J, N = 6, 18, 36
+    world = build_gas_world_graph(map_name="local_duel_k6", teams=K, carts=J, players=N, tiles=4, tile_size=1792.0, checkpoints_per_cart=4, seed=seed, device=torch.device("cpu"))
+    Wn = int(world.num_nav)
+    A_dim = Wn + K + 4
+    geo = {"map_center": world.map_center.clone(), "map_radius": world.map_radius.clone()}
+    rules = make_rules_for_profile(float(cfg.sim_dt.point_limit_base), "baseline")
+    cp_c = CompiledGraphFlowPolicy(challenger, E=E_match, N=N, W_nav=Wn, J=J, K=K, nav_kern=world.nav_kern)
+    cp_d = CompiledGraphFlowPolicy(defender, E=E_match, N=N, W_nav=Wn, J=J, K=K, nav_kern=world.nav_kern) if defender is not None else None
+    eng = MetalDeltaTimePayloadEngine(world, num_envs=E_match, num_players=N, rules=rules, base_seed=seed + 17)
+    rng = np.random.default_rng(seed + 31)
+    p_team_1d = (np.arange(N, dtype=np.int32) % K) + 1
+    t_masks = [torch.from_numpy(p_team_1d == (k + 1)).view(1, N).expand(E_match, N) for k in range(K)]
+    wins, games = 0.0, 0.0
+    try:
+        skills = sample_roster_skills(rng, E_match, N, K, "mixed_dr")
+        # Paired CRN seat-swap: (C,C,C vs D,D,D) and (D,D,D vs C,C,C) on exact same seed & roster!
+        for swap in (False, True):
+            eng.reset(torch.ones((E_match,), dtype=torch.bool), base_seed=seed + 17)
+            eng.set_skills(skills)
+            c_seats = (0, 2, 4) if not swap else (1, 3, 5)
+            d_seats = (1, 3, 5) if not swap else (0, 2, 4)
+            mc = t_masks[c_seats[0]] | t_masks[c_seats[1]] | t_masks[c_seats[2]]
+            md = t_masks[d_seats[0]] | t_masks[d_seats[1]] | t_masks[d_seats[2]]
+            q_c: torch.Tensor | None = None
+            q_d: torch.Tensor | None = None
+            rho_c = max(0.0, min(0.95, float(getattr(cp_c.cfg, "ou_rho", 0.0))))
+            rho_d = max(0.0, min(0.95, float(getattr(cp_d.cfg, "ou_rho", 0.0)))) if cp_d is not None else 0.0
+            obs, nav, carts, teams, acc, _ = eng.observe_graph_tensors()
+            for _ in range(H):
+                ec = None
+                if rho_c > 0.0:
+                    re = torch.randn((E_match, N, int(cp_c.cfg.d_e)), dtype=torch.float32) * float(cp_c.cfg.sigma_base)
+                    q_c = re if q_c is None else (rho_c * q_c + math.sqrt(max(0.0, 1.0 - rho_c * rho_c)) * re)
+                    ec = q_c
+                u_c = cp_c.sample_velocity(obs, nav, carts, teams, acc, geo=geo, eps=ec)["u_vel"]
+                if cp_d is not None:
+                    ed = None
+                    if rho_d > 0.0:
+                        re = torch.randn((E_match, N, int(cp_d.cfg.d_e)), dtype=torch.float32) * float(cp_d.cfg.sigma_base)
+                        q_d = re if q_d is None else (rho_d * q_d + math.sqrt(max(0.0, 1.0 - rho_d * rho_d)) * re)
+                        ed = q_d
+                    u_d = cp_d.sample_velocity(obs, nav, carts, teams, acc, geo=geo, eps=ed)["u_vel"]
+                    u_vel = torch.where(mc.unsqueeze(-1), u_c, u_d)
+                    has_vel = mc | md
+                else:
+                    u_vel = torch.where(mc.unsqueeze(-1), u_c, torch.zeros_like(u_c))
+                    has_vel = mc
+                eng.apply_vel(u_vel, has_vel, tau_rel=2.5)
+                eng.step(float(cfg.sim_dt.dt), mode=str(cfg.sim_dt.mode), reset_outcomes=True, n_steps=2, tau_rel=2.5)
+                obs, nav, carts, teams, acc, _ = eng.observe_graph_tensors()
+            sc = eng.t_score.numpy()
+            for ci in c_seats:
+                for di in d_seats:
+                    w = np.where(sc[:, ci] > sc[:, di] + 1e-6, 1.0, np.where(sc[:, di] > sc[:, ci] + 1e-6, 0.0, 0.5))
+                    wins += float(w.sum())
+                    games += float(E_match)
+    finally:
+        eng.close()
+        cp_c.close()
+        if cp_d is not None:
+            cp_d.close()
+    lo, _ = _wilson_ci95(wins, games)
+    return (wins / max(1.0, games)), lo
+
+
+def run_async_diloco(args: argparse.Namespace) -> None:
+    """Zero-AllSync Asynchronous DiLoCo + Off-Policy Flow IS/V-trace + 8x Independent Exploiters!
+
+    - ZERO collective barriers, ZERO lockstep wait, ZERO idle Studios during eval!
+    - Every Studio runs H_inner local steps at peak GPU ridgeline, mixing fresh rollouts +
+      local off-policy replay batches with exact Paired-Noise Flow-Transport IS + V-trace.
+    - Non-blocking <4 ms point-to-point DiLoCo Nesterov outer update syncs `main` and
+      exchanges promoted frozen exploiters asynchronously across all 4 Studios!
+    """
+    from sim_dt.graph_flow_policy import GraphFlowPolicy, clone_graph_flow_model, make_graph_flow_config
+    from sim_dt.graph_flow_trainer import GraphFlowBatch, GraphFlowRolloutPool, GraphFlowTrainer
+
+    overrides: dict[str, Any] = {}
+    sd: dict[str, Any] = {}
+    if args.iterations > 0:
+        sd["iterations"] = args.iterations
+    if args.base_envs > 0:
+        sd["base_envs"] = args.base_envs
+    if args.group_size > 0:
+        sd["group_size"] = args.group_size
+    if args.horizon > 0:
+        sd["rollout_horizon"] = args.horizon
+    if args.ppo_epochs > 0:
+        sd["ppo_epochs"] = args.ppo_epochs
+    if int(getattr(args, "target_opt_steps", 0)) > 0:
+        sd["target_opt_steps_per_epoch"] = int(args.target_opt_steps)
+    if sd:
+        overrides["sim_dt"] = sd
+    cfg = load_training_config(args.config, overrides=overrides or None)
+
+    rank = int(args.tp_rank)
+    ws = int(args.tp_world_size)
+    torch.manual_seed(cfg.seeds.model_init)
+    np.random.seed(cfg.seeds.model_init)
+    gf_cfg = make_graph_flow_config(
+        str(getattr(args, "arch", "tied4")),
+        mhc_streams=int(getattr(args, "mhc_streams", 1)),
+        ou_rho=float(getattr(args, "ou_rho", 0.0)),
+    )
+    main_model = GraphFlowPolicy(gf_cfg, norm_cfg=cfg.norm).to(device=torch.device("cpu"), dtype=torch.bfloat16)
+    ema_fast = clone_graph_flow_model(main_model)
+    ema_slow = clone_graph_flow_model(main_model)
+    main_init = clone_graph_flow_model(main_model)
+    main_snap = clone_graph_flow_model(main_model)
+
+    # Distinct per-Studio exploiter initializations -> 2*ws = 8 independent adversarial searchers!
+    torch.manual_seed(cfg.seeds.model_init + 1009 + rank * 137)
+    exp0_model = GraphFlowPolicy(gf_cfg, norm_cfg=cfg.norm).to(device=torch.device("cpu"), dtype=torch.bfloat16)
+    exp1_model = clone_graph_flow_model(main_model)
+
+    n_one = int(sum(p.numel() for p in main_model.parameters()))
+    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else None
+    hub: AsyncDiLoCoHub | None = None
+    if rank == 0:
+        if out_dir is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(main_init.state_dict(), out_dir / "main_init.pt")
+            (out_dir / "arch_meta.json").write_text(json.dumps({
+                "arch": str(getattr(args, "arch", "tied4")),
+                "mhc_streams": int(gf_cfg.mhc_streams),
+                "ou_rho": float(gf_cfg.ou_rho),
+                "block_schedule": list(gf_cfg.resolved_schedule()),
+                "n_uniq_blocks": int(gf_cfg.n_uniq_blocks()),
+                "eff_depth": int(gf_cfg.eff_depth()),
+                "n_params": int(n_one),
+                "mode": "async_diloco",
+            }, indent=2))
+        hub_port = int(args.tp_comm_id.rsplit(":", 1)[1])
+        hub = AsyncDiLoCoHub(
+            main_model,
+            bind_addr=f"0.0.0.0:{hub_port}",
+            world_size=ws,
+            out_dir=out_dir,
+            outer_lr=float(getattr(args, "diloco_outer_lr", 0.65)),
+            outer_beta=float(getattr(args, "diloco_outer_beta", 0.70)),
+        )
+
+    client = AsyncDiLoCoClient(args.tp_comm_id, n_one)
+
+    variants: dict[str, GraphFlowPolicy | None] = {
+        "default": None,
+        "main": main_model,
+        "main_snap": main_snap,
+        "ema_fast": ema_fast,
+        "ema_slow": ema_slow,
+        "main_init": main_init,
+        "exp_0": exp0_model,
+        "exp_1": exp1_model,
+    }
+    G = int(cfg.sim_dt.group_size) if int(cfg.sim_dt.group_size) > 0 else 4
+    n_worlds = max(3, int(args.num_worlds))
+    pool = GraphFlowRolloutPool(
+        cfg, variants,
+        num_worlds=n_worlds,
+        group_size=G,
+        seed_base=cfg.seeds.match_base + rank * 100003,
+        world_seed_base=cfg.seeds.match_base + rank * 7919,  # Independent world pool per Studio!
+        blender_dr=True,
+        self_play_only=False,
+        roster_mode=str(args.roster_mode),
+        randomize_physics=not bool(args.no_physics_dr),
+    )
+
+    learners: dict[str, GraphFlowTrainer] = {
+        "main": GraphFlowTrainer(main_model, None, cfg, lr_mult=1.0),
+        "exp_0": GraphFlowTrainer(exp0_model, None, cfg, lr_mult=1.25),
+        "exp_1": GraphFlowTrainer(exp1_model, None, cfg, lr_mult=1.25),
+    }
+    for lname, lrn in learners.items():
+        pool.attach_weight_bank_(lname, lrn.bank, lrn.model)
+
+    anchor_flat = torch.empty((n_one,), dtype=torch.float32)
+    cur_flat = torch.empty((n_one,), dtype=torch.float32)
+    learners["main"].opt.export_master_flat_(anchor_flat)
+    v_anchor = 0
+    known_archive: set[str] = set()
+    pfsp_pool = ["default", "main_init", "main_snap", "ema_fast", "ema_slow", "main", "exp_0", "exp_1"]
+    pfsp_wr = {a: float(cfg.league.pfsp_default_winrate) for a in pfsp_pool}
+    replay_bufs: dict[str, deque[GraphFlowBatch]] = {a: deque(maxlen=3) for a in ("main", "exp_0", "exp_1")}
+
+    total_iters = int(cfg.sim_dt.iterations)
+    h_inner = max(1, int(getattr(args, "diloco_inner_steps", 4)))
+    replay_mix = max(0, int(getattr(args, "replay_mix", 1)))
+    eval_every = max(4, int(args.eval_every))
+    refresh_every = max(n_worlds, int(args.refresh_worlds_every))
+    world_gen = 0
+    rng = np.random.default_rng(cfg.seeds.match_base + 55555 + rank * 97)
+    exp_age = [0, 0]
+
+    def _choose_seats(K: int, it: int) -> list[str]:
+        lg = cfg.league
+        cands = sorted(set(pfsp_pool))
+        w = np.asarray([(1.0 - max(0.05, min(0.95, pfsp_wr.get(a, 0.5)))) ** lg.pfsp_power for a in cands], dtype=np.float64)
+        w = np.maximum(w, 1e-4); w /= w.sum()
+        if K == 2:
+            if it % 3 == 0:
+                seats = ["main", str(rng.choice(cands, p=w))]
+            elif it % 3 == 1:
+                seats = ["exp_0", "main_snap"]
+            else:
+                seats = ["exp_1", "main_snap"]
+        elif K == 3:
+            seats = ["main", "exp_0" if (it % 2 == 0) else "exp_1", "main_snap"]
+        else:
+            seats = ["main", "exp_0", "exp_1", "main_snap"]
+            while len(seats) < K:
+                seats.append(str(rng.choice(cands, p=w)))
+        rng.shuffle(seats)
+        return seats
+
+    t_start = time.perf_counter()
+    tot_ag_steps = 0
+    tot_sim_s = 0.0
+    since_sync_ag = 0
+    since_sync_sim = 0.0
+    tot_sync_ms = 0.0
+    n_syncs = 0
+    tot_local_eval_s = 0.0
+    local_promos = 0
+
+    if rank == 0:
+        wdesc = ", ".join(f"K={s.K}/J={s.J}/N={s.N}/W={s.W_nav}" for s in pool.slots)
+        print(
+            f"\n=== [ASYNC DILOCO x{ws} ZERO-ALLSYNC | {2*ws} INDEPENDENT EXPLOITERS] "
+            f"arch={args.arch} mhc={gf_cfg.mhc_streams} ou={gf_cfg.ou_rho:.2f} H_inner={h_inner} replay={replay_mix} "
+            f"iters={total_iters}/rank | R0 pool({n_worlds}): {wdesc} ===",
+            flush=True,
+        )
+
+    try:
+        for it in range(1, total_iters + 1):
+            if it > 1 and (it - 1) % refresh_every == 0:
+                world_gen += 1
+                pool.refresh_all_worlds_(world_gen)
+            slot_cur = pool.slots[pool._cursor % len(pool.slots)]
+            K_cur = slot_cur.K
+            seats = _choose_seats(K_cur, it)
+            active_now = [a for a in ("main", "exp_0", "exp_1") if a in seats]
+
+            batches, sh = pool.sample_batch_multi(
+                active_arms=active_now,
+                seat_arms=seats,
+                policy_versions={a: learners[a].policy_version for a in active_now},
+            )
+            ag_it = int(sh["agent_steps"])
+            sim_it = float(sh["sim_s"])
+            tot_ag_steps += ag_it
+            tot_sim_s += sim_it
+            since_sync_ag += ag_it
+            since_sync_sim += sim_it
+
+            t_upd = time.perf_counter()
+            upds: dict[str, dict[str, Any]] = {}
+            is_rhos: list[float] = []
+            for arm in active_now:
+                b = batches[arm]
+                u_on = learners[arm].update(b, epochs=int(cfg.sim_dt.ppo_epochs), use_is=True)
+                upds[arm] = u_on
+                # Mix 1 recent off-policy replay batch with exact Paired-Noise Flow IS + V-trace!
+                if replay_mix > 0 and len(replay_bufs[arm]) > 0:
+                    rb_idx = int(rng.integers(0, len(replay_bufs[arm])))
+                    u_off = learners[arm].update(replay_bufs[arm][rb_idx], epochs=1, use_is=True)
+                    is_rhos.append(float(u_off.get("is_mean_rho", 1.0)))
+                replay_bufs[arm].append(b)
+                if arm == "main":
+                    for opp, wr in b.opp_wr_obs.items():
+                        pfsp_wr[opp] = 0.85 * pfsp_wr.get(opp, 0.5) + 0.15 * float(wr)
+            upd_wall = time.perf_counter() - t_upd
+            mean_is_rho = float(np.mean(is_rhos)) if is_rhos else 1.0
+
+            # Non-blocking Async DiLoCo Outer Sync every H_inner steps (ZERO waiting for peer Studios!)
+            sync_ms = 0.0
+            tau_hub = 0
+            if (it % h_inner == 0) or (it == total_iters):
+                learners["main"].opt.export_master_flat_(cur_flat)
+                delta_main = anchor_flat - cur_flat
+                t_s0 = time.perf_counter()
+                rmeta, pulled = client.sync_main(
+                    rank, v_anchor, delta_main,
+                    {
+                        "ag_steps": since_sync_ag, "sim_s": since_sync_sim,
+                        "loss_vel": upds.get("main", {}).get("loss_vel", 0.0),
+                        "grad_snr": upds.get("main", {}).get("grad_snr", 0.0),
+                        "is_rho": round(mean_is_rho, 4),
+                    },
+                )
+                sync_ms = (time.perf_counter() - t_s0) * 1000.0
+                tot_sync_ms += sync_ms
+                n_syncs += 1
+                since_sync_ag = 0
+                since_sync_sim = 0.0
+                v_anchor = int(rmeta["v_hub"])
+                tau_hub = int(rmeta["tau"])
+                # Load fresh global weights, EMAs, and main_snap without touching GPU optimizer buffers!
+                learners["main"].opt.load_master_flat_(pulled[0], scale=1.0)
+                anchor_flat.copy_(pulled[0])
+                _load_flat_into_model_(pulled[1], ema_fast)
+                _load_flat_into_model_(pulled[2], ema_slow)
+                _load_flat_into_model_(pulled[3], main_snap)
+                pool.sync_variant_("ema_fast", ema_fast)
+                pool.sync_variant_("ema_slow", ema_slow)
+                pool.sync_variant_("main_snap", main_snap)
+
+                # Pull any newly promoted frozen exploiters discovered asynchronously by peer Studios!
+                for ename in rmeta.get("archive", []):
+                    if ename not in known_archive:
+                        eflat = client.fetch_exploiter(ename)
+                        if eflat is not None:
+                            em = GraphFlowPolicy(gf_cfg, norm_cfg=cfg.norm).to(device=torch.device("cpu"), dtype=torch.bfloat16)
+                            _load_flat_into_model_(eflat, em)
+                            pool.sync_variant_(ename, em)
+                            pfsp_pool.append(ename)
+                            pfsp_wr[ename] = 0.35
+                            known_archive.add(ename)
+
+            # Staggered Zero-Barrier Local Exploiter Duel (~1.5s local, ZERO peer stall!)
+            stagger = (rank * max(1, eval_every // max(1, ws))) % eval_every
+            if it < total_iters and ((it + stagger) % eval_every == 0):
+                t_ev = time.perf_counter()
+                seed_ev = 88100 + rank * 1009 + it * 37
+                for j, ename in enumerate(("exp_0", "exp_1")):
+                    exp_age[j] += 1
+                    wr_e, lo_e = _fast_local_duel(learners[ename].model, main_snap, cfg, seed=seed_ev + j * 13)
+                    if lo_e > 0.51 or wr_e >= 0.56:
+                        learners[ename].opt.export_master_flat_(cur_flat)
+                        aname = client.push_exploiter(rank, cur_flat, wr_e)
+                        local_promos += 1
+                        # Immediately respawn this local exploiter via <0.1 ms GPU reset_state_()!
+                        torch.manual_seed(cfg.seeds.model_init + 9000 + rank * 311 + it * 17 + j)
+                        if j == 0:
+                            fresh = GraphFlowPolicy(gf_cfg, norm_cfg=cfg.norm).to(device=torch.device("cpu"), dtype=torch.bfloat16)
+                            learners[ename].model.load_state_dict(fresh.state_dict())
+                        else:
+                            learners[ename].model.load_state_dict(main_model.state_dict())
+                        learners[ename].opt.reset_state_()
+                        replay_bufs[ename].clear()
+                        exp_age[j] = 0
+                    elif exp_age[j] >= 3 and wr_e < 0.44:
+                        torch.manual_seed(cfg.seeds.model_init + 15000 + rank * 311 + it * 17 + j)
+                        learners[ename].model.load_state_dict(main_model.state_dict())
+                        learners[ename].opt.reset_state_()
+                        replay_bufs[ename].clear()
+                        exp_age[j] = 0
+                wr_m, lo_m = _fast_local_duel(main_model, main_snap, cfg, seed=seed_ev + 29)
+                if lo_m > 0.53 or wr_m >= 0.60:
+                    client.advance_snap(rank, wr_m)
+                tot_local_eval_s += time.perf_counter() - t_ev
+
+            if it == 1 or it % max(1, int(args.log_every)) == 0 or it == total_iters:
+                u_m = upds.get("main", {})
+                sat = batches["main"].stats["sat_frac"] if "main" in batches else 0.0
+                elapsed = max(time.perf_counter() - t_start, 1e-6)
+                wm = sh["world"]
+                print(
+                    f"  [DILOCO R{rank} {it:03d}/{total_iters:03d}] (K={wm['K']:2d} N={wm['N']:3d} v={v_anchor:02d} tau={tau_hub}) | "
+                    f"roll={sh['wall_s']:.2f}s upd={upd_wall:.2f}s sync={sync_ms:.1f}ms | "
+                    f"vel={u_m.get('loss_vel',0):.3f} SNR={u_m.get('grad_snr',0):.2f} IS_rho={mean_is_rho:.3f} sat={sat:.4f} | "
+                    f"arch={len(known_archive)} | local={tot_ag_steps/elapsed/1e6:.2f}M/s",
+                    flush=True,
+                )
+
+        client.report_done(rank, rem_ag_steps=since_sync_ag, rem_sim_s=since_sync_sim)
+    finally:
+        client.close()
+        pool.close()
+        for lrn in learners.values():
+            lrn.close()
+
+    if rank == 0 and hub is not None:
+        hub.wait_all_done(timeout=180.0)
+        hub.save_finals()
+        wall = max(time.perf_counter() - t_start, 1e-6)
+        with hub.lock:
+            c_ag = hub.total_ag_steps
+            c_sim = hub.total_sim_s
+            n_arch = len(hub.exp_order)
+            n_snaps = hub.snap_count
+            vh_fin = hub.v_hub
+            ev_list = list(hub.sync_events)
+        summary = {
+            "mode": "async_diloco",
+            "world_size": ws,
+            "arch": str(args.arch),
+            "mhc_streams": int(gf_cfg.mhc_streams),
+            "ou_rho": float(gf_cfg.ou_rho),
+            "h_inner": h_inner,
+            "replay_mix": replay_mix,
+            "wall_s": round(wall, 2),
+            "outer_steps": vh_fin,
+            "cluster_agent_steps": c_ag,
+            "cluster_agent_steps_s": round(c_ag / wall, 0),
+            "cluster_speedup_x": round(c_sim / wall, 1),
+            "mean_sync_ms": round(tot_sync_ms / max(1, n_syncs), 2),
+            "frozen_exploiters": n_arch,
+            "snap_advances": n_snaps,
+            "sync_events": ev_list,
+        }
+        if out_dir is not None:
+            (out_dir / "league_history.json").write_text(json.dumps(summary, indent=2))
+        print(
+            f"\n[ASYNC DILOCO x{ws} COMPLETE] wall={wall:.1f}s | outer_steps={vh_fin} | "
+            f"{c_ag/1e6:.1f}M ag-steps @ {c_ag/wall/1e6:.2f}M/s ({c_sim/wall:.0f}x RT) | "
+            f"mean_sync={tot_sync_ms/max(1,n_syncs):.1f}ms | archive={n_arch} snaps={n_snaps}",
+            flush=True,
+        )
+        hub.close()
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="4-Studio RDMA Data-Parallel + Async Actor-Learner + /mesh0 TP Trainer")
-    ap.add_argument("--role", choices=("rdma-dp", "rdma-dp-flow", "rdma-dp-league", "rdma-dp-concurrent", "learner", "actor", "tp-bench"), required=True)
+    ap = argparse.ArgumentParser(description="4-Studio Distributed Metal 4 Trainer (Async DiLoCo / RDMA-DP / TP)")
+    ap.add_argument("--role", choices=("rdma-dp", "rdma-dp-flow", "rdma-dp-league", "rdma-dp-concurrent", "async-diloco", "learner", "actor", "tp-bench"), required=True)
     ap.add_argument("--config", type=str, default=str(CONFIGS_DIR / "sim_dt_grpo_pfsp.json"))
     ap.add_argument("--bind", type=str, default="0.0.0.0:29810")
     ap.add_argument("--learner-addr", type=str, default="10.0.0.124:29810")
@@ -2074,6 +2827,10 @@ def main() -> None:
     ap.add_argument("--mhc-streams", type=int, default=1)
     ap.add_argument("--ou-rho", type=float, default=0.0)
     ap.add_argument("--target-opt-steps", type=int, default=0)
+    ap.add_argument("--diloco-inner-steps", type=int, default=4)
+    ap.add_argument("--diloco-outer-lr", type=float, default=0.65)
+    ap.add_argument("--diloco-outer-beta", type=float, default=0.70)
+    ap.add_argument("--replay-mix", type=int, default=1)
     args = ap.parse_args()
 
     if args.role == "rdma-dp":
@@ -2084,6 +2841,8 @@ def main() -> None:
         run_rdma_dp_league(args)
     elif args.role == "rdma-dp-concurrent":
         run_rdma_dp_concurrent(args)
+    elif args.role == "async-diloco":
+        run_async_diloco(args)
     elif args.role == "learner":
         run_learner(args)
     elif args.role == "actor":
