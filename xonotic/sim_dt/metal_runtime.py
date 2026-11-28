@@ -153,6 +153,10 @@ def _load_mesh_graph_lib() -> ctypes.CDLL:
     lib.mesh_graph_node_id.restype = ctypes.c_uint32
     lib.mesh_graph_transient_bytes.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)]
     lib.mesh_graph_transient_bytes.restype = ctypes.c_uint64
+    lib.mesh_graph_stats.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)
+    ]
+    lib.mesh_graph_stats.restype = ctypes.c_uint32
     lib.mesh_graph_run.argtypes = [
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
         ctypes.POINTER(ctypes.c_int32), ctypes.c_uint32, ctypes.POINTER(ctypes.c_double),

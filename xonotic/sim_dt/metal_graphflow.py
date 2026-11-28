@@ -1750,8 +1750,8 @@ class CompiledGraphFlowOptimizer:
         self._n_uniq_blk = n_uniq_blk
         self._S_tot = S_tot
 
-        def add_b(nbytes: int) -> int:
-            return int(self.lib.mesh_graph_add_buffer(self.g, max(64, int(nbytes)), MG_BUF_STATE, None, -1, 0))
+        def add_b(nbytes: int, kind: int = MG_BUF_STATE) -> int:
+            return int(self.lib.mesh_graph_add_buffer(self.g, max(64, int(nbytes)), int(kind), None, -1, 0))
 
         def imp(src_id: int) -> int:
             return int(self.lib.mesh_graph_import_buffer(self.g, bank.g, src_id))
@@ -1774,16 +1774,6 @@ class CompiledGraphFlowOptimizer:
         self.b_step = add_b(16)
         self.b_diag = add_b(16)
         self.b_q_sum = add_b(8 * 4)
-
-        max_r_pad = _align(D, 64)
-        max_c_pad = _align(max(D, H), 64)
-        s_x = add_b(max_r_pad * max_c_pad * 2)
-        s_bx = add_b(max_r_pad * max_c_pad * 2)
-        s_a = add_b(max_r_pad * max_r_pad * 2)
-        s_a2 = add_b(max_r_pad * max_r_pad * 2)
-        s_b = add_b(max_r_pad * max_r_pad * 2)
-        s_geff = add_b(max(D, H) * D * 4)
-        s_dvec = add_b(max(D, H) * 4)
 
         # 2D Aurora Polar specs: (param_name, live_key, k_pad, row_off, do_unit, is_te, grp)
         self._p2d_specs: list[tuple[str, str, int, int, bool, bool, int]] = [
@@ -1914,7 +1904,7 @@ class CompiledGraphFlowOptimizer:
             u=(S_tot, self.GRP_CRITIC, 0, 0, 0, 0, 0, 4),
         ))
 
-        def emit_ns(r_pad: int, c_pad: int) -> None:
+        def emit_ns(s_x: int, s_bx: int, s_a: int, s_a2: int, s_b: int, r_pad: int, c_pad: int) -> None:
             for _ in range(ns_steps):
                 add_op(_make_op(MG_OP_LINEAR, in_bufs=(s_x, s_x), out_bufs=(s_a,), u=(r_pad, r_pad, c_pad)))
                 add_op(_make_op(MG_OP_LINEAR, in_bufs=(s_a, s_a), out_bufs=(s_a2,), u=(r_pad, r_pad, r_pad)))
@@ -1922,7 +1912,7 @@ class CompiledGraphFlowOptimizer:
                 add_op(_make_op(MG_OP_LINEAR_DX, in_bufs=(s_b, s_x), out_bufs=(s_bx,), u=(r_pad, c_pad, r_pad, 0)))
                 add_op(_make_op(MG_OP_OPT_NS_AXPBY, in_bufs=(s_x, s_bx), out_bufs=(s_x,), u=(r_pad * c_pad,), f=(ns_a, 1.0)))
 
-        # --- Pass 2: 2D Aurora Polar updates ---
+        # --- Pass 2: 2D Aurora Polar updates (per-matrix MG_BUF_TRANSIENT scratch -> ALL matrices run CONCURRENTLY!) ---
         for name, lkey, k_pad, row_off, do_unit, is_te, _ in self._p2d_specs:
             bm, be, bmom, bgp, _, (m, k), _ = self._bufs_2d[name]
             trans = m > k
@@ -1930,17 +1920,24 @@ class CompiledGraphFlowOptimizer:
             c_pad = _align(max(m, k), 64)
             use_d = trans and (pp_iters > 0)
             pflags = (1 if trans else 0) | (2 if use_d else 0)
+            s_x = add_b(r_pad * c_pad * 2, MG_BUF_TRANSIENT)
+            s_bx = add_b(r_pad * c_pad * 2, MG_BUF_TRANSIENT)
+            s_a = add_b(r_pad * r_pad * 2, MG_BUF_TRANSIENT)
+            s_a2 = add_b(r_pad * r_pad * 2, MG_BUF_TRANSIENT)
+            s_b = add_b(r_pad * r_pad * 2, MG_BUF_TRANSIENT)
+            s_geff = add_b(m * k * 4, MG_BUF_TRANSIENT)
+            s_dvec = add_b(max(m, k) * 4, MG_BUF_TRANSIENT) if use_d else -1
             add_op(_make_op(
                 MG_OP_OPT_MOM_PREP,
-                in_bufs=(bgp, self.b_norm_sq, self.b_cfg, s_dvec if use_d else -1),
+                in_bufs=(bgp, self.b_norm_sq, self.b_cfg, s_dvec),
                 out_bufs=(bmom, s_geff, s_x),
                 u=(m, k, r_pad, c_pad, pflags),
             ))
-            emit_ns(r_pad, c_pad)
+            emit_ns(s_x, s_bx, s_a, s_a2, s_b, r_pad, c_pad)
             if use_d:
                 for _ in range(pp_iters):
                     add_op(_make_op(MG_OP_OPT_AURORA_DREF, in_bufs=(s_x, s_geff, self.b_cfg), out_bufs=(s_dvec,), u=(m, k, r_pad, c_pad)))
-                    emit_ns(r_pad, c_pad)
+                    emit_ns(s_x, s_bx, s_a, s_a2, s_b, r_pad, c_pad)
             aflags = (1 if trans else 0) | (2 if do_unit else 0) | (4 if is_te else 0)
             add_op(_make_op(
                 MG_OP_OPT_APPLY_2D,

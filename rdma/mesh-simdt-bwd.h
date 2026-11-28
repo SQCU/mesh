@@ -656,6 +656,101 @@ inline float huber_grad(float diff, float beta) {
   d_gu[base + H + col] = bfloat(d_u);
 }
 
+inline float bwd_rad_sign64(uint idx) {
+  constexpr ulong MASK = 0x965a3c69a5c3695aul;
+  return ((MASK >> (idx & 63u)) & 1ul) ? 1.0f : -1.0f;
+}
+
+inline void bwd_fwht64_pair(thread float& a, thread float& b, uint lane) {
+  float s = a + b, d = a - b;
+  a = s; b = d;
+  #pragma unroll
+  for (uint mask = 1u; mask <= 16u; mask <<= 1u) {
+    float oa = simd_shuffle_xor(a, ushort(mask));
+    float ob = simd_shuffle_xor(b, ushort(mask));
+    bool hi = (lane & mask) != 0u;
+    a = hi ? (oa - a) : (a + oa);
+    b = hi ? (ob - b) : (b + ob);
+  }
+  a *= 0.125f;
+  b *= 0.125f;
+}
+
+// Fused mp_swiglu_bwd + Rademacher-FWHT-64 + per-row dynamic int8_t pack (1 TG = 128 th per row, H <= 1024, H%64==0)
+[[kernel]] void mg_mp_swiglu_bwd_i8(
+    const device bfloat* gu [[buffer(0)]],
+    const device bfloat* d_hid [[buffer(1)]],
+    device bfloat* d_gu [[buffer(2)]],
+    device int8_t* out_q [[buffer(3)]],
+    device float* out_s [[buffer(4)]],
+    constant uint* u [[buffer(5)]],  // [rows, H, rows_pad]
+    constant float* f [[buffer(6)]], // [inv_silu_scale]
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint rows = u[0], H = u[1], rows_pad = max(u[0], u[2]);
+  if (row >= rows_pad) return;
+  const uint n_blk = H >> 6u;
+  const ulong base = ulong(row) * (2ul * H);
+  device char2* q2 = reinterpret_cast<device char2*>(out_q + base);
+  if (row >= rows) {
+    if (tid == 0u) out_s[row] = 0.0f;
+    for (uint blk = sg; blk < n_blk; blk += 4u) {
+      const uint c0 = blk * 64u + lane * 2u;
+      d_gu[base + c0] = bfloat(0.0f);
+      d_gu[base + c0 + 1u] = bfloat(0.0f);
+      d_gu[base + H + c0] = bfloat(0.0f);
+      d_gu[base + H + c0 + 1u] = bfloat(0.0f);
+      q2[blk * 32u + lane] = char2(0, 0);
+      q2[(n_blk + blk) * 32u + lane] = char2(0, 0);
+    }
+    return;
+  }
+  const float inv_sc = f[0];
+  const ulong hbase = ulong(row) * ulong(H);
+  threadgroup float sg_max[4];
+  float rga[4], rgb[4], rua[4], rub[4];
+  float lmax = 0.0f;
+  uint ri = 0u;
+  for (uint blk = sg; blk < n_blk; blk += 4u, ri++) {
+    const uint c0 = blk * 64u + lane * 2u;
+    const float g0 = float(gu[base + c0]), up0 = float(gu[base + H + c0]), dh0 = float(d_hid[hbase + c0]);
+    const float g1 = float(gu[base + c0 + 1u]), up1 = float(gu[base + H + c0 + 1u]), dh1 = float(d_hid[hbase + c0 + 1u]);
+    const float sig0 = 1.0f / (1.0f + exp(-g0)), sig1 = 1.0f / (1.0f + exp(-g1));
+    float dg0 = float(bfloat(dh0 * up0 * inv_sc * sig0 * (1.0f + g0 * (1.0f - sig0))));
+    float dg1 = float(bfloat(dh1 * up1 * inv_sc * sig1 * (1.0f + g1 * (1.0f - sig1))));
+    float du0 = float(bfloat(dh0 * (g0 * sig0) * inv_sc));
+    float du1 = float(bfloat(dh1 * (g1 * sig1) * inv_sc));
+    d_gu[base + c0] = bfloat(dg0);
+    d_gu[base + c0 + 1u] = bfloat(dg1);
+    d_gu[base + H + c0] = bfloat(du0);
+    d_gu[base + H + c0 + 1u] = bfloat(du1);
+
+    const float s0 = bwd_rad_sign64(lane * 2u), s1 = bwd_rad_sign64(lane * 2u + 1u);
+    dg0 *= s0; dg1 *= s1; bwd_fwht64_pair(dg0, dg1, lane);
+    du0 *= s0; du1 *= s1; bwd_fwht64_pair(du0, du1, lane);
+    rga[ri] = dg0; rgb[ri] = dg1;
+    rua[ri] = du0; rub[ri] = du1;
+    lmax = max(lmax, max(max(fabs(dg0), fabs(dg1)), max(fabs(du0), fabs(du1))));
+  }
+  lmax = simd_max(lmax);
+  if (lane == 0u) sg_max[sg] = lmax;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float amax = max(max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3])), 1e-8f);
+  const float inv_s = 127.0f / amax;
+  if (tid == 0u) out_s[row] = amax / 127.0f;
+  ri = 0u;
+  for (uint blk = sg; blk < n_blk; blk += 4u, ri++) {
+    q2[blk * 32u + lane] = char2(
+        char(clamp(int(rint(rga[ri] * inv_s)), -127, 127)),
+        char(clamp(int(rint(rgb[ri] * inv_s)), -127, 127)));
+    q2[(n_blk + blk) * 32u + lane] = char2(
+        char(clamp(int(rint(rua[ri] * inv_s)), -127, 127)),
+        char(clamp(int(rint(rub[ri] * inv_s)), -127, 127)));
+  }
+}
+
 // ---- 7. MG_OP_CGT_BCAST_MERGE_BWD ----
 // 1 TG per env e, 256 threads.
 [[kernel]] void mg_cgt_bcast_merge_bwd(

@@ -2382,6 +2382,10 @@ struct mesh_graph {
   uint64_t transient_peak_bytes = 0;
   uint64_t bound_transient_gen = 0;
   id<MTLBuffer> active_transient = nil;
+  bool use_concurrent = false;
+  uint32_t fused_i8_count = 0;
+  std::vector<uint32_t> op_wave;
+  std::vector<std::vector<uint32_t>> waves;
   uint64_t step_gen = 0;
   int out_tok_buf_id = -1;
 };
@@ -3089,10 +3093,10 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
   }
 }
 
-// Encode the ENTIRE lowered FX graph into an existing MTLComputeCommandEncoder!
-static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uint32_t step_idx, uint32_t g_slot) {
-  for (const auto &op : g->ops) {
-    switch (op.kind) {
+// Encode a single lowered FX op into an existing MTLComputeCommandEncoder!
+static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const mesh_graph_op &op,
+                          uint32_t step_idx, uint32_t g_slot, bool concurrent) {
+  switch (op.kind) {
       case MG_OP_EMBEDDING: {
         const BufSlot &bt = g->bufs[op.in[0]], &bw = g->bufs[op.in[1]], &bo = g->bufs[op.out[0]];
         const uint32_t B = op.u[0], D = op.u[1];
@@ -3263,6 +3267,7 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
           [enc setBytes:u length:sizeof(u) atIndex:5];
           [enc setBytes:&sc length:sizeof(sc) atIndex:6];
           [enc dispatchThreadgroups:MTLSizeMake(h_q, B, splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
           const uint32_t cu[2] = {h_q, splits};
           [enc setComputePipelineState:get_pso(g, g->lib_core, D == 512u ? "mg_kv_sdpa_combine_512" : "mg_kv_sdpa_combine_256")];
@@ -3308,6 +3313,7 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
           mesh_graph_op lin_u = lin_g;
           lin_u.in[1] = op.in[2]; lin_u.out[0] = op.out[1];
           encode_linear_core(g, enc, lin_u, false, g_slot);
+          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
           // gelu/silu(out[0])
           const uint32_t tot = B * N;
           const uint32_t eu1[5] = {tot, act_kind == 1u ? MG_EW_SILU : MG_EW_GELU, 0, 0, 0};
@@ -3319,6 +3325,7 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
           [enc setBytes:eu1 length:sizeof(eu1) atIndex:3];
           [enc setBytes:&fz length:sizeof(fz) atIndex:4];
           [enc dispatchThreads:MTLSizeMake(tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(tot, 256), 1, 1)];
+          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
           // out[0] *= out[1]
           const BufSlot &bu = g->bufs[op.out[1]];
           const uint32_t eu2[5] = {tot, MG_EW_MUL, 0, 0, 0};
@@ -3351,6 +3358,7 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
           lin.in[0] = op.in[0]; lin.in[1] = op.in[1]; lin.out[0] = op.out[0];
           lin.u[0] = B; lin.u[1] = N; lin.u[2] = K;
           encode_linear_core(g, enc, lin, false, g_slot);
+          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
           const uint32_t tot = B * N;
           const uint32_t eu[5] = {tot, MG_EW_MUL_SLICE, N, stride, layer};
           const float fz = 0.0f;
@@ -3623,6 +3631,7 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
           [enc setBytes:op.f length:sizeof(op.f) atIndex:3];
           [enc dispatchThreadgroups:MTLSizeMake((M_tot + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
+        if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         // 2. Global Gram (associative 9KB SRAM for M_ent<=32, else hardware NAX batched KV + Out!)
         {
           if (M_ent <= 32u) {
@@ -3642,6 +3651,7 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
             [enc setBuffer:g->gram_kv_buf offset:0 atIndex:2];
             [enc setBytes:&gp length:sizeof(gp) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((R + 31u) / 32u, (D + 31u) / 32u, E) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:get_pso(g, g->lib_gemm, "cgt_gram_out_nax")];
             [enc setBuffer:br.mtl offset:br.off atIndex:0];
@@ -3933,13 +3943,26 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
       case MG_OP_MP_SWIGLU_BWD: {
         const BufSlot &bgu = g->bufs[op.in[0]], &bdh = g->bufs[op.in[1]], &bdgu = g->bufs[op.out[0]];
         const uint32_t H = op.u[1], rows_pad = std::max(op.u[0], op.u[2]);
-        [enc setComputePipelineState:get_pso(g, g->lib_simdt_bwd, "mg_mp_swiglu_bwd")];
-        [enc setBuffer:bgu.mtl offset:bgu.off atIndex:0];
-        [enc setBuffer:bdh.mtl offset:bdh.off atIndex:1];
-        [enc setBuffer:bdgu.mtl offset:bdgu.off atIndex:2];
-        [enc setBytes:op.u length:sizeof(op.u) atIndex:3];
-        [enc setBytes:op.f length:sizeof(op.f) atIndex:4];
-        [enc dispatchThreads:MTLSizeMake(H, rows_pad, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(H, 256), 1, 1)];
+        if (op.out[1] >= 0) {
+          const BufSlot &bq = g->bufs[op.out[1]], &bs = g->bufs[op.out[2]];
+          [enc setComputePipelineState:get_pso(g, g->lib_simdt_bwd, "mg_mp_swiglu_bwd_i8")];
+          [enc setBuffer:bgu.mtl offset:bgu.off atIndex:0];
+          [enc setBuffer:bdh.mtl offset:bdh.off atIndex:1];
+          [enc setBuffer:bdgu.mtl offset:bdgu.off atIndex:2];
+          [enc setBuffer:bq.mtl offset:bq.off atIndex:3];
+          [enc setBuffer:bs.mtl offset:bs.off atIndex:4];
+          [enc setBytes:op.u length:sizeof(op.u) atIndex:5];
+          [enc setBytes:op.f length:sizeof(op.f) atIndex:6];
+          [enc dispatchThreadgroups:MTLSizeMake(rows_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+          [enc setComputePipelineState:get_pso(g, g->lib_simdt_bwd, "mg_mp_swiglu_bwd")];
+          [enc setBuffer:bgu.mtl offset:bgu.off atIndex:0];
+          [enc setBuffer:bdh.mtl offset:bdh.off atIndex:1];
+          [enc setBuffer:bdgu.mtl offset:bdgu.off atIndex:2];
+          [enc setBytes:op.u length:sizeof(op.u) atIndex:3];
+          [enc setBytes:op.f length:sizeof(op.f) atIndex:4];
+          [enc dispatchThreads:MTLSizeMake(H, rows_pad, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(H, 256), 1, 1)];
+        }
         break;
       }
       case MG_OP_CGT_BCAST_BWD: {
@@ -4015,6 +4038,7 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
         // 2. Global Gram backward (associative SRAM for M_ent<=32, else hardware NAX batched dKV + dV + fused dR!)
         {
           if (M_ent <= 32u) {
+            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             const uint32_t ug[4] = {E, M_ent, D, R};
             [enc setComputePipelineState:get_pso(g, g->lib_simdt_bwd, "mg_cgt_global_gram_bwd_small")];
             [enc setBuffer:br.mtl offset:br.off atIndex:0];
@@ -4029,7 +4053,7 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
             const float inv_m = 1.0f / std::sqrt(float(std::max(1u, M_ent)));
             struct { int E, M_ent, D, R, accum; float inv_m; } gp0 = {int(E), int(M_ent), int(D), int(R), 0, inv_m};
             struct { int E, M_ent, D, R, accum; float inv_m; } gp1 = {int(E), int(M_ent), int(D), int(R), 1, inv_m};
-            // KV = (R^T @ V) * inv_m -> offset 0
+            // KV = (R^T @ V) * inv_m -> offset 0 (concurrent with team_pool_bwd and dKV!)
             [enc setComputePipelineState:get_pso(g, g->lib_gemm, "cgt_gram_kv_nax")];
             [enc setBuffer:br.mtl offset:br.off atIndex:0];
             [enc setBuffer:bv.mtl offset:bv.off atIndex:1];
@@ -4042,7 +4066,8 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
             [enc setBuffer:g->gram_kv_buf offset:one_kv atIndex:2];
             [enc setBytes:&gp0 length:sizeof(gp0) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((R + 31u) / 32u, (D + 31u) / 32u, E) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            // dV += R @ dKV
+            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            // dV += R @ dKV and dR = dOut @ KV^T + V @ dKV^T run concurrently!
             [enc setComputePipelineState:get_pso(g, g->lib_gemm, "cgt_gram_out_nax")];
             [enc setBuffer:br.mtl offset:br.off atIndex:0];
             [enc setBuffer:g->gram_kv_buf offset:one_kv atIndex:1];
@@ -4121,6 +4146,7 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
           [enc setBuffer:bs.mtl offset:bs.off atIndex:0];
           [enc setBytes:&M length:sizeof(M) atIndex:1];
           [enc dispatchThreads:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(M, 256u), 1, 1)];
+          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
           const MTLSize grid = MTLSizeMake((M + 63u) / 64u, K / 64u, 1);
           [enc setComputePipelineState:get_pso(g, g->lib_gemm, "fwht64_trans_amax_64x64")];
@@ -4128,6 +4154,7 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
           [enc setBuffer:bs.mtl offset:bs.off atIndex:1];
           [enc setBytes:op.u length:sizeof(op.u) atIndex:2];
           [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
           [enc setComputePipelineState:get_pso(g, g->lib_gemm, "fwht64_trans_quant_64x64")];
           [enc setBuffer:bsrc.mtl offset:bsrc.off atIndex:0];
@@ -4135,6 +4162,7 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
           [enc setBuffer:bs.mtl offset:bs.off atIndex:2];
           [enc setBytes:op.u length:sizeof(op.u) atIndex:3];
           [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
           [enc setComputePipelineState:get_pso(g, g->lib_gemm, "fwht64_trans_scale_div")];
           [enc setBuffer:bs.mtl offset:bs.off atIndex:0];
@@ -4641,6 +4669,7 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
         [enc setBytes:up length:sizeof(up) atIndex:5];
         [enc setBytes:op.f length:sizeof(op.f) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(E, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         // Stage 2: Parallel 4-bots/TG register Sherman-Morrison + inp_fj pack!
         [enc setComputePipelineState:get_pso(g, g->lib_graphflow, "mg_flow_jet_prep_bots")];
         [enc setBuffer:bcb.mtl offset:bcb.off atIndex:0];
@@ -4765,6 +4794,20 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
       }
       default:
         break;
+  }
+}
+
+static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uint32_t step_idx, uint32_t g_slot) {
+  if (g->use_concurrent && !g->waves.empty()) {
+    for (size_t wi = 0; wi < g->waves.size(); wi++) {
+      if (wi > 0u) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      for (uint32_t oi : g->waves[wi]) {
+        encode_one_op(g, enc, g->ops[oi], step_idx, g_slot, true);
+      }
+    }
+  } else {
+    for (const auto &op : g->ops) {
+      encode_one_op(g, enc, op, step_idx, g_slot, false);
     }
   }
 }
@@ -4774,6 +4817,8 @@ struct OpRW {
   int nr = 0;
   int w[16];
   int nw = 0;
+  int aw[6]; /* atomic-only writes (safe to run concurrently with other aw[] on same buf!) */
+  int naw = 0;
   bool uses_gram_scratch = false;
   bool uses_fj_scratch = false;
   bool uses_sdpa_scratch = false;
@@ -4801,9 +4846,28 @@ static inline void op_add_w(const mesh_graph *g, OpRW &rw, int id) {
   if (rw.nw < 16) rw.w[rw.nw++] = r;
 }
 
+static inline void op_add_aw(const mesh_graph *g, OpRW &rw, int id) {
+  const int r = resolve_root_buf(g, id);
+  if (r < 0) return;
+  /* Remove from r[] and w[] if already added generically, and mark atomic-only write! */
+  for (int i = 0; i < rw.nw; i++) {
+    if (rw.w[i] == r) { rw.w[i] = rw.w[--rw.nw]; break; }
+  }
+  for (int i = 0; i < rw.nr; i++) {
+    if (rw.r[i] == r) { rw.r[i] = rw.r[--rw.nr]; break; }
+  }
+  for (int i = 0; i < rw.naw; i++) if (rw.aw[i] == r) return;
+  if (rw.naw < 6) rw.aw[rw.naw++] = r;
+}
+
 static inline void op_add_rw(const mesh_graph *g, OpRW &rw, int id) {
   op_add_r(g, rw, id);
   op_add_w(g, rw, id);
+}
+
+static inline bool arr_has(const int *a, int n, int v) {
+  for (int i = 0; i < n; i++) if (a[i] == v) return true;
+  return false;
 }
 
 static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW &rw) {
@@ -4843,7 +4907,6 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       rw.uses_sdpa_scratch = true;
       break;
     case MG_OP_CGT_GRAM_STAGE1:
-      /* In-place mp_norm(v_raw) & mp_norm(r_raw) + internal gram_kv_buf when M_ent > 32 */
       op_add_w(g, rw, op.in[1]);
       op_add_w(g, rw, op.in[2]);
       if (op.u[1] + op.u[2] + op.u[3] > 32u) rw.uses_gram_scratch = true;
@@ -4868,17 +4931,17 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       break;
     case MG_OP_PLAN_LOSS_BWD:
       op_add_r(g, rw, static_cast<int>(op.u[4]));
-      op_add_rw(g, rw, static_cast<int>(op.u[5]));
-      op_add_rw(g, rw, static_cast<int>(op.u[6]));
+      op_add_aw(g, rw, static_cast<int>(op.u[5]));
+      op_add_aw(g, rw, static_cast<int>(op.u[6]));
       break;
     case MG_OP_BILINEAR_BWD:
-      op_add_w(g, rw, op.in[5]);
+      op_add_aw(g, rw, op.in[5]);
       break;
     case MG_OP_MP_NORM_BWD:
       if (op.u[2] != 0u) op_add_r(g, rw, op.out[0]);
       break;
     case MG_OP_MP_LERP_BWD:
-      if (op.out[2] >= 0) op_add_r(g, rw, op.out[2]);
+      if (op.out[2] >= 0) op_add_aw(g, rw, op.out[2]);
       if (op.u[5] != 0u) op_add_r(g, rw, op.out[0]);
       break;
     case MG_OP_CGT_STAGE1_BWD:
@@ -4886,29 +4949,29 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       op_add_r(g, rw, op.out[2]); /* bd_xg accumulates += */
       op_add_r(g, rw, static_cast<int>(op.u[4]));
       op_add_r(g, rw, static_cast<int>(op.u[5]));
-      op_add_rw(g, rw, static_cast<int>(op.u[6]));
-      op_add_rw(g, rw, static_cast<int>(op.u[7]));
+      op_add_aw(g, rw, static_cast<int>(op.u[6]));
+      op_add_aw(g, rw, static_cast<int>(op.u[7]));
       break;
     case MG_OP_PLAN_EMBED_BWD:
-      op_add_rw(g, rw, static_cast<int>(op.u[4]));
-      op_add_rw(g, rw, static_cast<int>(op.u[5]));
+      op_add_aw(g, rw, static_cast<int>(op.u[4]));
+      op_add_aw(g, rw, static_cast<int>(op.u[5]));
       break;
     case MG_OP_SIMDT_REWARD:
       op_add_r(g, rw, static_cast<int>(op.u[4]));
       op_add_r(g, rw, static_cast<int>(op.u[5]));
       break;
     case MG_OP_OPT_TANGENT_NORM:
-      op_add_r(g, rw, op.out[1]); /* atomic_add norm^2 */
+      op_add_aw(g, rw, op.out[1]); /* atomic_add norm^2 -> ALL 36 params run concurrently! */
       break;
     case MG_OP_OPT_MOM_PREP:
-      op_add_r(g, rw, op.out[0]); /* m = beta*m + g */
+      op_add_r(g, rw, op.out[0]);
       if (op.in[3] >= 0) op_add_w(g, rw, op.in[3]);
       break;
     case MG_OP_OPT_AURORA_DREF:
-      op_add_w(g, rw, op.in[0]); /* repacks X0 */
+      op_add_w(g, rw, op.in[0]);
       break;
     case MG_OP_OPT_APPLY_2D:
-      op_add_w(g, rw, op.in[2]); /* zeros gw */
+      op_add_w(g, rw, op.in[2]);
       op_add_r(g, rw, op.out[0]);
       if (op.out[1] >= 0) op_add_r(g, rw, op.out[1]);
       break;
@@ -4922,6 +4985,8 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
         op_add_w(g, rw, static_cast<int>(op.u[3]));
       } else if (mode == 1u) {
         op_add_w(g, rw, op.in[0]);
+        op_add_w(g, rw, op.in[1]); /* zeros norm_sq after all readers! */
+        op_add_w(g, rw, op.in[3]); /* increments step after all readers! */
         op_add_w(g, rw, op.in[4]);
         op_add_w(g, rw, op.in[5]);
         op_add_r(g, rw, op.out[0]);
@@ -4936,20 +5001,24 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
         op_add_w(g, rw, static_cast<int>(op.u[6]));
       } else if (mode == 3u) {
         op_add_w(g, rw, op.in[0]);
+        op_add_w(g, rw, op.in[1]); /* zeros norm_sq after all readers! */
+        op_add_w(g, rw, op.in[3]); /* increments step after all readers! */
         op_add_w(g, rw, op.in[4]);
         op_add_w(g, rw, op.in[5]);
         op_add_r(g, rw, op.out[0]);
         op_add_w(g, rw, static_cast<int>(op.u[4]));
         op_add_r(g, rw, static_cast<int>(op.u[5]));
         op_add_w(g, rw, static_cast<int>(op.u[6]));
+      } else if (mode == 4u) {
+        op_add_r(g, rw, op.out[0]);  /* g_sum += g_proj */
+        op_add_aw(g, rw, op.out[1]); /* atomic_add q_sum -> ALL 60+ GradSNR ops run in 1 wave! */
       }
       break;
     }
     case MG_OP_GRAPH_PRENORM:
-      op_add_w(g, rw, static_cast<int>(op.u[3])); /* bto */
-      op_add_r(g, rw, static_cast<int>(op.u[4])); /* bmeta (also written inside kernel!) */
-      op_add_w(g, rw, static_cast<int>(op.u[4]));
-      op_add_w(g, rw, static_cast<int>(op.u[5])); /* bnid */
+      op_add_w(g, rw, static_cast<int>(op.u[3]));
+      op_add_rw(g, rw, static_cast<int>(op.u[4]));
+      op_add_w(g, rw, static_cast<int>(op.u[5]));
       break;
     case MG_OP_GRAPH_EMBED_CAT:
       op_add_r(g, rw, static_cast<int>(op.u[4]));
@@ -4962,17 +5031,17 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       op_add_r(g, rw, static_cast<int>(op.u[4] >> 16));
       op_add_r(g, rw, static_cast<int>(op.u[5] & 0xFFFFu));
       op_add_w(g, rw, static_cast<int>(op.u[5] >> 16));
-      op_add_rw(g, rw, static_cast<int>(op.u[6] & 0xFFFFu));
-      op_add_rw(g, rw, static_cast<int>(op.u[6] >> 16));
+      op_add_aw(g, rw, static_cast<int>(op.u[6] & 0xFFFFu));
+      op_add_aw(g, rw, static_cast<int>(op.u[6] >> 16));
       op_add_rw(g, rw, static_cast<int>(op.u[7]));
       break;
     case MG_OP_NAV_GRAPH_MIX_BWD:
-      if (op.u[5] == 0u) op_add_r(g, rw, op.out[0]); /* accumulates into bd_xn */
-      if (op.out[2] >= 0) op_add_r(g, rw, op.out[2]); /* atomic_add sc_grads */
+      if (op.u[5] == 0u) op_add_r(g, rw, op.out[0]);
+      if (op.out[2] >= 0) op_add_aw(g, rw, op.out[2]);
       break;
     case MG_OP_DPP_GRAM_BWD:
-      if (op.u[6] == 0u) op_add_r(g, rw, op.out[0]); /* accumulates into bd_xm */
-      if (op.out[2] >= 0) op_add_r(g, rw, op.out[2]); /* atomic_add sc_grads */
+      if (op.u[6] == 0u) op_add_r(g, rw, op.out[0]);
+      if (op.out[2] >= 0) op_add_aw(g, rw, op.out[2]);
       break;
     case MG_OP_FLOW_JET_SAMPLE:
       op_add_r(g, rw, static_cast<int>(op.u[2] & 0xFFFFu));
@@ -4985,11 +5054,11 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       op_add_r(g, rw, static_cast<int>(op.u[3] & 0xFFFFu));
       op_add_r(g, rw, static_cast<int>(op.u[3] >> 16));
       op_add_r(g, rw, static_cast<int>(op.u[4] & 0xFFFFu));
-      op_add_w(g, rw, static_cast<int>(op.u[4] >> 16)); /* bzt written by prep! */
+      op_add_w(g, rw, static_cast<int>(op.u[4] >> 16));
       break;
     case MG_OP_FLOW_JET_LOSS_BWD:
-      op_add_rw(g, rw, static_cast<int>((op.u[1] >> 8) & 0xFFFu));
-      op_add_rw(g, rw, static_cast<int>((op.u[1] >> 20) & 0xFFFu));
+      op_add_aw(g, rw, static_cast<int>((op.u[1] >> 8) & 0xFFFu));
+      op_add_aw(g, rw, static_cast<int>((op.u[1] >> 20) & 0xFFFu));
       op_add_r(g, rw, static_cast<int>(op.u[2] & 0xFFFFu));
       op_add_r(g, rw, static_cast<int>(op.u[2] >> 16));
       op_add_r(g, rw, static_cast<int>(op.u[3] & 0xFFFFu));
@@ -4998,17 +5067,148 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       op_add_r(g, rw, static_cast<int>(op.u[4] >> 16));
       op_add_r(g, rw, static_cast<int>(op.u[5] & 0xFFFFu));
       op_add_r(g, rw, static_cast<int>(op.u[5] >> 16));
-      op_add_rw(g, rw, static_cast<int>(op.u[6] & 0xFFFFu));
-      op_add_rw(g, rw, static_cast<int>(op.u[6] >> 16));
+      op_add_aw(g, rw, static_cast<int>(op.u[6] & 0xFFFFu));
+      op_add_aw(g, rw, static_cast<int>(op.u[6] >> 16));
       op_add_w(g, rw, static_cast<int>(op.u[7] & 0xFFFFu));
-      op_add_rw(g, rw, static_cast<int>(op.u[7] >> 16));
+      op_add_aw(g, rw, static_cast<int>(op.u[7] >> 16));
       break;
     case MG_OP_MHC_MIX_BWD:
-      if (op.in[5] >= 0 && op.u[4] != 4u) op_add_w(g, rw, op.in[5]); /* atomic_add b_mhc_graw */
-      if (op.u[4] == 4u && op.out[0] >= 0) op_add_r(g, rw, op.out[0]); /* atomic_add sc_grads */
+      if (op.in[5] >= 0 && op.u[4] != 4u) op_add_aw(g, rw, op.in[5]);
+      if (op.u[4] == 4u && op.out[0] >= 0) op_add_aw(g, rw, op.out[0]);
       break;
     default:
       break;
+  }
+}
+
+// Peephole compiler pass: automatically fold (MP_NORM | MP_LERP | MP_SWIGLU_BWD) -> row-wise FWHT_PACK_I8!
+static void fuse_pack_i8_pass(mesh_graph *g) {
+  g->fused_i8_count = 0;
+  const size_t n = g->ops.size();
+  if (n < 2u) return;
+  std::vector<uint8_t> dead(n, 0);
+
+  for (size_t i = 0; i < n; i++) {
+    if (dead[i]) continue;
+    mesh_graph_op &p = g->ops[i];
+    if (p.out[0] < 0 || p.out[1] >= 0) continue;
+    uint32_t expected_K = 0;
+    if (p.kind == MG_OP_MP_NORM || p.kind == MG_OP_MP_LERP) {
+      const uint32_t D = p.u[1];
+      if (D == 0u || D > 512u || (D & 63u) != 0u) continue;
+      expected_K = D;
+    } else if (p.kind == MG_OP_MP_SWIGLU_BWD) {
+      const uint32_t H = p.u[1];
+      if (H == 0u || H > 1024u || (H & 63u) != 0u) continue;
+      expected_K = 2u * H;
+    } else {
+      continue;
+    }
+
+    const int p_out_root = resolve_root_buf(g, p.out[0]);
+    for (size_t j = i + 1u; j < n && j <= i + 6u; j++) {
+      if (dead[j]) continue;
+      const mesh_graph_op &q = g->ops[j];
+      if (q.kind == MG_OP_FWHT_PACK_I8 && q.u[2] == 0u && q.u[1] == expected_K &&
+          q.in[0] == p.out[0] && q.out[0] >= 0 && q.out[1] >= 0) {
+        const int bq_root = resolve_root_buf(g, q.out[0]);
+        const int bs_root = resolve_root_buf(g, q.out[1]);
+        bool safe = true;
+        for (size_t k = i + 1u; k < j; k++) {
+          if (dead[k]) continue;
+          OpRW krw{};
+          op_get_rw_buffers(g, g->ops[k], krw);
+          /* Safe to hoist pack into p iff no op k in (i,j) writes p.out[0] or touches bq/bs! */
+          if (arr_has(krw.w, krw.nw, p_out_root) || arr_has(krw.aw, krw.naw, p_out_root) ||
+              arr_has(krw.r, krw.nr, bq_root) || arr_has(krw.w, krw.nw, bq_root) || arr_has(krw.aw, krw.naw, bq_root) ||
+              arr_has(krw.r, krw.nr, bs_root) || arr_has(krw.w, krw.nw, bs_root) || arr_has(krw.aw, krw.naw, bs_root)) {
+            safe = false;
+            break;
+          }
+        }
+        if (safe) {
+          p.out[1] = q.out[0];
+          p.out[2] = q.out[1];
+          if (p.kind == MG_OP_MP_NORM) p.u[2] = std::max(p.u[0], q.u[0]);
+          else if (p.kind == MG_OP_MP_LERP) p.u[4] = std::max(p.u[0], q.u[0]);
+          else if (p.kind == MG_OP_MP_SWIGLU_BWD) p.u[2] = std::max(p.u[2], q.u[0]);
+          dead[j] = 1;
+          g->fused_i8_count++;
+        }
+        break;
+      }
+      OpRW jrw{};
+      op_get_rw_buffers(g, q, jrw);
+      if (arr_has(jrw.w, jrw.nw, p_out_root) || arr_has(jrw.aw, jrw.naw, p_out_root)) break;
+    }
+  }
+
+  if (g->fused_i8_count > 0u) {
+    std::vector<mesh_graph_op> kept;
+    kept.reserve(n - g->fused_i8_count);
+    for (size_t i = 0; i < n; i++) if (!dead[i]) kept.push_back(g->ops[i]);
+    g->ops.swap(kept);
+  }
+}
+
+// Static RAW/WAR/WAW hazard-DAG wave scheduler for MTLDispatchTypeConcurrent!
+static void build_concurrent_waves(mesh_graph *g) {
+  g->op_wave.clear();
+  g->waves.clear();
+  const size_t nops = g->ops.size();
+  const size_t nbufs = g->bufs.size();
+  g->use_concurrent = (g->crossings.empty() && nops > 0u);
+  if (!g->use_concurrent) return;
+
+  g->op_wave.assign(nops, 0u);
+  std::vector<int> last_w(nbufs, -1);   /* wave of most recent normal write to buf */
+  std::vector<int> last_aw(nbufs, -1);  /* wave of most recent atomic-only write to buf */
+  std::vector<int> last_r(nbufs, -1);   /* wave of most recent read of buf */
+  int last_gram = -1, last_fj = -1, last_sdpa = -1, last_bar = -1;
+  uint32_t max_w = 0;
+
+  for (size_t oi = 0; oi < nops; oi++) {
+    OpRW rw{};
+    op_get_rw_buffers(g, g->ops[oi], rw);
+    int w = (last_bar >= 0) ? (last_bar + 1) : 0;
+
+    for (int i = 0; i < rw.nr; i++) {
+      const int b = rw.r[i];
+      if (last_w[b] >= 0) w = std::max(w, last_w[b] + 1);   /* RAW vs normal write */
+      if (last_aw[b] >= 0) w = std::max(w, last_aw[b] + 1); /* RAW vs atomic write */
+    }
+    for (int i = 0; i < rw.nw; i++) {
+      const int b = rw.w[i];
+      if (last_w[b] >= 0) w = std::max(w, last_w[b] + 1);   /* WAW */
+      if (last_aw[b] >= 0) w = std::max(w, last_aw[b] + 1); /* WAW vs atomic write */
+      if (last_r[b] >= 0) w = std::max(w, last_r[b] + 1);   /* WAR */
+    }
+    for (int i = 0; i < rw.naw; i++) {
+      const int b = rw.aw[i];
+      if (last_w[b] >= 0) w = std::max(w, last_w[b] + 1);   /* WAW vs normal write (e.g. zero_f32) */
+      if (last_r[b] >= 0) w = std::max(w, last_r[b] + 1);   /* WAR */
+      /* Note: two atomic-only writes (last_aw[b]) CAN safely execute in the SAME wave! */
+    }
+    if (rw.uses_gram_scratch && last_gram >= 0) w = std::max(w, last_gram + 1);
+    if (rw.uses_fj_scratch && last_fj >= 0) w = std::max(w, last_fj + 1);
+    if (rw.uses_sdpa_scratch && last_sdpa >= 0) w = std::max(w, last_sdpa + 1);
+    if (rw.is_barrier) w = std::max<int>(w, static_cast<int>(max_w) + (oi > 0 ? 1 : 0));
+
+    g->op_wave[oi] = static_cast<uint32_t>(w);
+    if (static_cast<uint32_t>(w) > max_w) max_w = static_cast<uint32_t>(w);
+
+    for (int i = 0; i < rw.nr; i++) last_r[rw.r[i]] = std::max(last_r[rw.r[i]], w);
+    for (int i = 0; i < rw.nw; i++) last_w[rw.w[i]] = std::max(last_w[rw.w[i]], w);
+    for (int i = 0; i < rw.naw; i++) last_aw[rw.aw[i]] = std::max(last_aw[rw.aw[i]], w);
+    if (rw.uses_gram_scratch) last_gram = std::max(last_gram, w);
+    if (rw.uses_fj_scratch) last_fj = std::max(last_fj, w);
+    if (rw.uses_sdpa_scratch) last_sdpa = std::max(last_sdpa, w);
+    if (rw.is_barrier) last_bar = w;
+  }
+
+  g->waves.resize(static_cast<size_t>(max_w) + 1u);
+  for (size_t oi = 0; oi < nops; oi++) {
+    g->waves[g->op_wave[oi]].push_back(static_cast<uint32_t>(oi));
   }
 }
 
@@ -5023,19 +5223,28 @@ static void plan_transient_aliasing(mesh_graph *g) {
   for (size_t oi = 0; oi < nops; oi++) {
     OpRW rw{};
     op_get_rw_buffers(g, g->ops[oi], rw);
-    const int idx = static_cast<int>(oi);
+    /* Wave-level timestamps when concurrent so two ops in the same wave NEVER alias transient offsets! */
+    const int t = g->use_concurrent ? static_cast<int>(g->op_wave[oi]) : static_cast<int>(oi);
+    const int ord = static_cast<int>(oi);
     for (int i = 0; i < rw.nr; i++) {
       const int b = rw.r[i];
-      if (first_r[b] < 0) first_r[b] = idx;
-      if (first_u[b] < 0) first_u[b] = idx;
-      last_u[b] = idx;
+      if (first_r[b] < 0) first_r[b] = ord;
+      if (first_u[b] < 0 || t < first_u[b]) first_u[b] = t;
+      if (t > last_u[b]) last_u[b] = t;
       if (rw.has_crossing) touches_x[b] = 1;
     }
     for (int i = 0; i < rw.nw; i++) {
       const int b = rw.w[i];
-      if (first_w[b] < 0) first_w[b] = idx;
-      if (first_u[b] < 0) first_u[b] = idx;
-      last_u[b] = idx;
+      if (first_w[b] < 0) first_w[b] = ord;
+      if (first_u[b] < 0 || t < first_u[b]) first_u[b] = t;
+      if (t > last_u[b]) last_u[b] = t;
+      if (rw.has_crossing) touches_x[b] = 1;
+    }
+    for (int i = 0; i < rw.naw; i++) {
+      const int b = rw.aw[i];
+      if (first_w[b] < 0) first_w[b] = ord;
+      if (first_u[b] < 0 || t < first_u[b]) first_u[b] = t;
+      if (t > last_u[b]) last_u[b] = t;
       if (rw.has_crossing) touches_x[b] = 1;
     }
   }
@@ -5056,7 +5265,6 @@ static void plan_transient_aliasing(mesh_graph *g) {
     const uint64_t sz = ((std::max<uint64_t>(slot.nbytes, 64u) + 4095u) & ~static_cast<uint64_t>(4095u));
     raw_bytes += sz;
     if (slot.pinned || first_w[b] < 0 || (first_r[b] >= 0 && first_r[b] < first_w[b]) || touches_x[b]) {
-      /* Conservative fallback: dedicate own buffer if host-accessed, read-before-write, or crossing-bound. */
       if (!slot.mtl) {
         const size_t ab = std::max<size_t>(static_cast<size_t>(slot.nbytes), 64u);
         slot.mtl = [g->dev newBufferWithLength:ab options:MTLResourceStorageModeShared];
@@ -5111,7 +5319,6 @@ static void plan_transient_aliasing(mesh_graph *g) {
     g->bound_transient_gen = 0;
     bind_shared_transient(g);
   }
-  /* Patch any MG_BUF_VIEW children of pinned transient buffers too. */
   for (size_t i = 0; i < nbufs; i++) {
     BufSlot &b = g->bufs[i];
     if (b.kind == MG_BUF_VIEW && !b.mtl && b.root_buf >= 0 && static_cast<size_t>(b.root_buf) < nbufs) {
@@ -5127,7 +5334,9 @@ static id<MTLCommandBuffer> encode_step(mesh_graph *g, uint32_t step_idx) {
   bind_shared_transient(g);
   const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
   id<MTLCommandBuffer> cb = [g->q commandBufferWithUnretainedReferences];
-  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+  id<MTLComputeCommandEncoder> enc = g->use_concurrent
+      ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+      : [cb computeCommandEncoder];
   encode_ops_into(g, enc, step_idx, g_slot);
   [enc endEncoding];
   return cb;
@@ -5407,6 +5616,8 @@ int mesh_graph_compile(mesh_graph_t *g) {
         g->fj_ginv_bytes = max_ginv_bytes;
       }
     }
+    fuse_pack_i8_pass(g);
+    build_concurrent_waves(g);
     plan_transient_aliasing(g);
     return mesh_graph_barrier(g);
   }
@@ -5426,6 +5637,14 @@ uint64_t mesh_graph_transient_bytes(mesh_graph_t *g, uint64_t *out_raw_bytes) {
   }
   if (out_raw_bytes) *out_raw_bytes = g->transient_raw_bytes;
   return g->transient_peak_bytes;
+}
+
+uint32_t mesh_graph_stats(mesh_graph_t *g, uint32_t *out_ops, uint32_t *out_waves, uint32_t *out_fused_i8) {
+  if (!g) return 0;
+  if (out_ops) *out_ops = static_cast<uint32_t>(g->ops.size());
+  if (out_waves) *out_waves = static_cast<uint32_t>(g->waves.size());
+  if (out_fused_i8) *out_fused_i8 = g->fused_i8_count;
+  return g->use_concurrent ? 1u : 0u;
 }
 
 double mesh_graph_run(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps,
@@ -5487,8 +5706,11 @@ double mesh_graph_run_fused(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_ste
     bind_shared_transient(g);
     if (warm_steps > 0) {
       id<MTLCommandBuffer> wcb = [g->q commandBufferWithUnretainedReferences];
-      id<MTLComputeCommandEncoder> wenc = [wcb computeCommandEncoder];
+      id<MTLComputeCommandEncoder> wenc = g->use_concurrent
+          ? [wcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+          : [wcb computeCommandEncoder];
       for (uint32_t w = 0; w < warm_steps; w++) {
+        if (w > 0u && g->use_concurrent) [wenc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
         encode_ops_into(g, wenc, 0, g_slot);
       }
@@ -5498,8 +5720,11 @@ double mesh_graph_run_fused(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_ste
     }
     const uint64_t t0 = now_ns();
     id<MTLCommandBuffer> cb = [g->q commandBufferWithUnretainedReferences];
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = g->use_concurrent
+        ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+        : [cb computeCommandEncoder];
     for (uint32_t k = 0; k < n_steps; k++) {
+      if (k > 0u && g->use_concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
       const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
       encode_ops_into(g, enc, k, g_slot);
     }
