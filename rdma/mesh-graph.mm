@@ -2808,12 +2808,13 @@ static void worker_fn(mesh_graph *g) {
     }
     if (did) {
       g->active_until_ns.store(now_ns() + 25000000ull, std::memory_order_release);
-    } else if (now_ns() < g->active_until_ns.load(std::memory_order_relaxed)) {
+    } else if (g->db_encode_seq.load(std::memory_order_acquire) > rhead ||
+               now_ns() < g->active_until_ns.load(std::memory_order_relaxed)) {
       asm volatile("yield");
     } else {
       /* Zero-CPU park when no doorbells are pending (eliminates 40k syscalls/s idle spin!). */
       std::unique_lock<std::mutex> lk(g->worker_mu);
-      g->worker_cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+      g->worker_cv.wait(lk, [&]() {
         return g->stop_worker.load(std::memory_order_acquire) ||
                g->db_encode_seq.load(std::memory_order_acquire) > rhead;
       });
@@ -2838,6 +2839,9 @@ static uint32_t alloc_db(mesh_graph *g, uint32_t kind, uint32_t cid, uint32_t g_
   std::atomic_thread_fence(std::memory_order_release);
   out_seq = seq;
   g->active_until_ns.store(now_ns() + 25000000ull, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(g->worker_mu);
+  }
   g->worker_cv.notify_one();
   return slot;
 }
@@ -5137,14 +5141,15 @@ struct EpCtrlHdr {
 };
 static_assert(sizeof(EpCtrlHdr) <= 4096, "EpCtrlHdr fits 1 page");
 
-constexpr uint32_t kEpMagic    = 0x4D455031u; /* MEP1 */
-constexpr uint32_t kEpBindReq  = 1u;
-constexpr uint32_t kEpBindResp = 2u;
-constexpr uint32_t kEpBindAck  = 3u;
-constexpr uint32_t kEpCommit   = 4u;
-constexpr uint32_t kEpDone     = 5u;
-constexpr uint32_t kEpAnnounce = 6u;
-constexpr uint32_t kEpGone     = 7u;
+constexpr uint32_t kEpMagic     = 0x4D455031u; /* MEP1 */
+constexpr uint32_t kEpBindReq   = 1u;
+constexpr uint32_t kEpBindResp  = 2u;
+constexpr uint32_t kEpBindAck   = 3u;
+constexpr uint32_t kEpCommit    = 4u;
+constexpr uint32_t kEpDone      = 5u;
+constexpr uint32_t kEpAnnounce  = 6u;
+constexpr uint32_t kEpGone      = 7u;
+constexpr uint32_t kEpBindReady = 8u;
 
 struct mesh_ep {
   struct mesh_ctx ctx{};
@@ -5244,7 +5249,7 @@ static int ep_handle_bind_req(mesh_ep *ep, const EpCtrlHdr &req, uint32_t timeou
     int rc = mesh0_send_1page(&ep->ctx, req.src_node, dst_ack, &resp,
                               static_cast<uint32_t>(offsetof(EpCtrlHdr, indices) + cnt * sizeof(uint32_t)));
     if (rc != 0) return rc;
-    /* Wait for client BIND_ACK for chunk ch so multi-chunk tables never overwrite unread pages! */
+    /* Wait for sender BIND_ACK for chunk ch so multi-chunk tables never overwrite unread pages! */
     while (true) {
       struct mesh_entry_info ei{};
       if (mesh_entry(&ep->ctx, my_ctrl, &ei) == 0 && ei.data && ei.bytes >= offsetof(EpCtrlHdr, indices)) {
@@ -5255,11 +5260,22 @@ static int ep_handle_bind_req(mesh_ep *ep, const EpCtrlHdr &req, uint32_t timeou
           break;
         }
       }
-      if (now_ns() >= deadline) return -ETIMEDOUT;
+      if (now_ns() >= deadline) {
+        fprintf(stderr, "mesh_ep: bind_req timeout waiting BIND_ACK ch=%u/%u from node=%u slot=%u\n", ch, n_chunks, req.src_node, s);
+        return -ETIMEDOUT;
+      }
       usleep(20);
     }
   }
-  return 0;
+  /* Final BIND_READY handshake guarantees sender NEVER sends EP_COMMIT onto my_ctrl before last BIND_ACK is cleared! */
+  EpCtrlHdr rdy{};
+  rdy.magic = kEpMagic;
+  rdy.kind = kEpBindReady;
+  rdy.svc_hash = ep->svc_hash;
+  rdy.seq = req.seq;
+  rdy.src_node = ep->my_node;
+  rdy.src_slot = ep->my_slot;
+  return mesh0_send_1page(&ep->ctx, req.src_node, dst_ack, &rdy, offsetof(EpCtrlHdr, indices));
 }
 
 static void ep_broadcast_announce(mesh_ep *ep, uint32_t kind) {
@@ -5448,7 +5464,10 @@ int mesh_ep_send(mesh_ep_t *ep, uint32_t dst_node, uint32_t tag,
           }
         }
         const uint64_t now = now_ns();
-        if (now >= deadline) return -ETIMEDOUT;
+        if (now >= deadline) {
+          fprintf(stderr, "mesh_ep_send: timeout waiting BIND_RESP ch=%u/%u dst=%u ack_slot=%u\n", ch, expect_chunks, dst_node, ack_slot_idx);
+          return -ETIMEDOUT;
+        }
         if (!mesh0_node_is_alive(&ep->ctx, ep->my_node, dst_node)) return -EHOSTDOWN;
         if (ch == 0u && now >= next_rebind) {
           mesh0_send_1page(&ep->ctx, dst_node, dst_ctrl, &req, offsetof(EpCtrlHdr, indices));
@@ -5456,6 +5475,23 @@ int mesh_ep_send(mesh_ep_t *ep, uint32_t dst_node, uint32_t tag,
         }
         usleep(20);
       }
+    }
+    /* Wait for receiver's BIND_READY before writing EP_COMMIT onto dst_ctrl! */
+    while (true) {
+      struct mesh_entry_info ei{};
+      if (mesh_entry(&ep->ctx, ack_slot_idx, &ei) == 0 && ei.data && ei.bytes >= offsetof(EpCtrlHdr, indices)) {
+        const EpCtrlHdr *rp = static_cast<const EpCtrlHdr *>(ei.data);
+        if (rp->magic == kEpMagic && rp->kind == kEpBindReady && rp->svc_hash == ep->svc_hash && rp->seq == bseq) {
+          mesh_clear_indices(&ep->ctx, &ack_slot_idx, 1);
+          break;
+        }
+      }
+      if (now_ns() >= deadline) {
+        fprintf(stderr, "mesh_ep_send: timeout waiting BIND_READY dst=%u ack_slot=%u\n", dst_node, ack_slot_idx);
+        return -ETIMEDOUT;
+      }
+      if (!mesh0_node_is_alive(&ep->ctx, ep->my_node, dst_node)) return -EHOSTDOWN;
+      usleep(20);
     }
     ep->peer_land[dst_node] = std::move(table);
     it_pl = ep->peer_land.find(dst_node);
@@ -5512,6 +5548,8 @@ int mesh_ep_send(mesh_ep_t *ep, uint32_t dst_node, uint32_t tag,
       }
     }
     if (now_ns() >= deadline) {
+      fprintf(stderr, "mesh_ep_send: timeout waiting EP_DONE dst=%u tag=%u bytes=%u np=%u seq=%llu ack_slot=%u\n",
+              dst_node, tag, bytes, n_pages, (unsigned long long)seq, ack_slot_idx);
       ep->peer_land.erase(dst_node);
       return -ETIMEDOUT;
     }
@@ -5565,7 +5603,11 @@ int mesh_ep_recv(mesh_ep_t *ep, struct mesh_ep_msg *out_msg,
         for (uint32_t p = 0; p < np; p++) {
           struct mesh_entry_info pe{};
           while (mesh_entry(&ep->ctx, land[p], &pe) != 0 || !pe.data) {
-            if (now_ns() >= deadline) return -ETIMEDOUT;
+            if (now_ns() >= deadline) {
+              fprintf(stderr, "mesh_ep_recv: timeout waiting payload page %u/%u (idx=%u) from node=%u bytes=%u tag=%u\n",
+                      p, np, land[p], hdr.src_node, hdr.bytes, hdr.tag);
+              return -ETIMEDOUT;
+            }
             if (!mesh0_node_is_alive(&ep->ctx, ep->my_node, hdr.src_node)) return -EHOSTDOWN;
             asm volatile("yield");
           }
