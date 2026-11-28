@@ -160,6 +160,7 @@ void          mesh_graph_wait_step(void *cb_token);
 
 int           mesh_graph_barrier(mesh_graph_t *g);
 uint32_t      mesh_graph_node_id(mesh_graph_t *g);
+uint64_t      mesh_graph_transient_bytes(mesh_graph_t *g, uint64_t *out_raw_bytes);
 
 /* Zero-TCP /mesh0 point-to-point RDMA endpoint (one-sided BULK8 mesh_write + bounded liveness). */
 typedef struct mesh_ep mesh_ep_t;

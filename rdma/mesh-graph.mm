@@ -120,6 +120,10 @@ struct BufSlot {
   uint64_t nbytes = 0;
   int kind = MG_BUF_STATE;
   void *host_ptr = nullptr;
+  int root_buf = -1;
+  uint64_t view_off = 0;
+  bool pinned = false;
+  bool is_aliased = false;
 };
 
 struct CrossingSlot {
@@ -2374,6 +2378,10 @@ struct mesh_graph {
   size_t gram_kv_bytes = 0;
   id<MTLBuffer> fj_ginv_buf = nil;
   size_t fj_ginv_bytes = 0;
+  uint64_t transient_raw_bytes = 0;
+  uint64_t transient_peak_bytes = 0;
+  uint64_t bound_transient_gen = 0;
+  id<MTLBuffer> active_transient = nil;
   uint64_t step_gen = 0;
   int out_tok_buf_id = -1;
 };
@@ -2389,11 +2397,61 @@ struct SharedMetalCtx {
   id<MTLLibrary> lib_opt = nil;
   id<MTLLibrary> lib_graphflow = nil;
   std::unordered_map<std::string, id<MTLComputePipelineState>> psos;
+  id<MTLBuffer> transient_buf = nil;
+  size_t transient_bytes = 0;
+  uint64_t transient_gen = 0;
 };
 
 static SharedMetalCtx &shared_metal() {
   static SharedMetalCtx *ctx = new SharedMetalCtx();
   return *ctx;
+}
+
+static id<MTLBuffer> ensure_shared_transient(SharedMetalCtx &sc, size_t need_bytes, uint64_t *out_gen) {
+  std::lock_guard<std::mutex> lk(sc.mu);
+  if (need_bytes == 0u) {
+    if (out_gen) *out_gen = sc.transient_gen;
+    return sc.transient_buf;
+  }
+  if (!sc.transient_buf || need_bytes > sc.transient_bytes) {
+    const size_t gran = 4u * 1024u * 1024u;
+    const size_t alloc_sz = ((need_bytes + gran - 1u) / gran) * gran;
+    sc.transient_buf = [sc.dev newBufferWithLength:alloc_sz
+                                           options:MTLResourceStorageModeShared];
+    sc.transient_bytes = alloc_sz;
+    sc.transient_gen++;
+  }
+  if (out_gen) *out_gen = sc.transient_gen;
+  return sc.transient_buf;
+}
+
+static void bind_shared_transient(mesh_graph *g) {
+  if (!g || g->transient_peak_bytes == 0u) return;
+  SharedMetalCtx &sc = shared_metal();
+  uint64_t gen = 0;
+  id<MTLBuffer> tbuf = ensure_shared_transient(sc, static_cast<size_t>(g->transient_peak_bytes), &gen);
+  g->active_transient = tbuf;
+  if (g->bound_transient_gen == gen) return;
+  uint8_t *base_ptr = static_cast<uint8_t *>([tbuf contents]);
+  for (size_t i = 0; i < g->bufs.size(); i++) {
+    BufSlot &b = g->bufs[i];
+    if (b.is_aliased) {
+      b.mtl = tbuf;
+      b.host_ptr = base_ptr ? (base_ptr + b.off) : nullptr;
+    }
+  }
+  for (size_t i = 0; i < g->bufs.size(); i++) {
+    BufSlot &b = g->bufs[i];
+    if (b.kind == MG_BUF_VIEW && b.root_buf >= 0 && static_cast<size_t>(b.root_buf) < g->bufs.size()) {
+      const BufSlot &r = g->bufs[static_cast<size_t>(b.root_buf)];
+      if (r.is_aliased) {
+        b.mtl = tbuf;
+        b.off = r.off + static_cast<NSUInteger>(b.view_off);
+        b.host_ptr = r.host_ptr ? (static_cast<uint8_t *>(r.host_ptr) + b.view_off) : nullptr;
+      }
+    }
+  }
+  g->bound_transient_gen = gen;
 }
 
 static bool init_shared_metal(SharedMetalCtx &sc) {
@@ -4711,7 +4769,362 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
   }
 }
 
+struct OpRW {
+  int r[20];
+  int nr = 0;
+  int w[16];
+  int nw = 0;
+  bool uses_gram_scratch = false;
+  bool uses_fj_scratch = false;
+  bool uses_sdpa_scratch = false;
+  bool has_crossing = false;
+  bool is_barrier = false;
+};
+
+static inline int resolve_root_buf(const mesh_graph *g, int id) {
+  if (!g || id < 0 || static_cast<size_t>(id) >= g->bufs.size()) return -1;
+  const int r = g->bufs[static_cast<size_t>(id)].root_buf;
+  return (r >= 0 && static_cast<size_t>(r) < g->bufs.size()) ? r : id;
+}
+
+static inline void op_add_r(const mesh_graph *g, OpRW &rw, int id) {
+  const int r = resolve_root_buf(g, id);
+  if (r < 0) return;
+  for (int i = 0; i < rw.nr; i++) if (rw.r[i] == r) return;
+  if (rw.nr < 20) rw.r[rw.nr++] = r;
+}
+
+static inline void op_add_w(const mesh_graph *g, OpRW &rw, int id) {
+  const int r = resolve_root_buf(g, id);
+  if (r < 0) return;
+  for (int i = 0; i < rw.nw; i++) if (rw.w[i] == r) return;
+  if (rw.nw < 16) rw.w[rw.nw++] = r;
+}
+
+static inline void op_add_rw(const mesh_graph *g, OpRW &rw, int id) {
+  op_add_r(g, rw, id);
+  op_add_w(g, rw, id);
+}
+
+static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW &rw) {
+  rw = OpRW{};
+  for (int i = 0; i < 6; i++) if (op.in[i] >= 0) op_add_r(g, rw, op.in[i]);
+  for (int i = 0; i < 3; i++) if (op.out[i] >= 0) op_add_w(g, rw, op.out[i]);
+
+  switch (op.kind) {
+    case MG_OP_LINEAR_PUBLISH:
+    case MG_OP_CROSSING_SUM_NORM:
+    case MG_OP_ALLREDUCE:
+      rw.has_crossing = true;
+      rw.is_barrier = true;
+      break;
+    case MG_OP_VOCAB_ARGMAX:
+      rw.has_crossing = true;
+      rw.is_barrier = true;
+      if (op.in[1] >= 0) op_add_w(g, rw, op.in[1]);
+      if (op.in[2] >= 0) op_add_w(g, rw, op.in[2]);
+      break;
+    case MG_OP_SPEC_VERIFY_COMMIT:
+      rw.is_barrier = true;
+      op_add_w(g, rw, op.in[3]);
+      op_add_w(g, rw, op.in[4]);
+      op_add_w(g, rw, op.in[5]);
+      break;
+    case MG_OP_WRITE_TOK_SLOT:
+      op_add_w(g, rw, op.in[1]);
+      break;
+    case MG_OP_HEAD_NORM_ROPE:
+      if (op.u[5] == 1u) {
+        if (op.out[1] >= 0) op_add_r(g, rw, op.out[1]);
+        if (op.out[2] >= 0) op_add_r(g, rw, op.out[2]);
+      }
+      break;
+    case MG_OP_KV_SDPA_DECODE:
+      rw.uses_sdpa_scratch = true;
+      break;
+    case MG_OP_CGT_GRAM_STAGE1:
+      /* In-place mp_norm(v_raw) & mp_norm(r_raw) + internal gram_kv_buf when M_ent > 32 */
+      op_add_w(g, rw, op.in[1]);
+      op_add_w(g, rw, op.in[2]);
+      if (op.u[1] + op.u[2] + op.u[3] > 32u) rw.uses_gram_scratch = true;
+      break;
+    case MG_OP_SIMDT_STEP:
+      op_add_w(g, rw, op.in[1]);
+      break;
+    case MG_OP_SIMDT_OBS:
+      if (op.in[2] >= 0 && op.in[3] >= 0) {
+        op_add_w(g, rw, op.in[2]);
+        op_add_w(g, rw, op.in[3]);
+      }
+      break;
+    case MG_OP_LINEAR_DX:
+      if (op.u[3] != 0u) op_add_r(g, rw, op.out[0]);
+      break;
+    case MG_OP_LINEAR_DW:
+      op_add_r(g, rw, op.out[0]);
+      break;
+    case MG_OP_LINEAR_I8:
+      if (op.u[3] == 1u || op.u[3] == 3u) op_add_r(g, rw, op.out[0]);
+      break;
+    case MG_OP_PLAN_LOSS_BWD:
+      op_add_r(g, rw, static_cast<int>(op.u[4]));
+      op_add_rw(g, rw, static_cast<int>(op.u[5]));
+      op_add_rw(g, rw, static_cast<int>(op.u[6]));
+      break;
+    case MG_OP_BILINEAR_BWD:
+      op_add_w(g, rw, op.in[5]);
+      break;
+    case MG_OP_MP_NORM_BWD:
+      if (op.u[2] != 0u) op_add_r(g, rw, op.out[0]);
+      break;
+    case MG_OP_MP_LERP_BWD:
+      if (op.out[2] >= 0) op_add_r(g, rw, op.out[2]);
+      if (op.u[5] != 0u) op_add_r(g, rw, op.out[0]);
+      break;
+    case MG_OP_CGT_STAGE1_BWD:
+      rw.uses_gram_scratch = true;
+      op_add_r(g, rw, op.out[2]); /* bd_xg accumulates += */
+      op_add_r(g, rw, static_cast<int>(op.u[4]));
+      op_add_r(g, rw, static_cast<int>(op.u[5]));
+      op_add_rw(g, rw, static_cast<int>(op.u[6]));
+      op_add_rw(g, rw, static_cast<int>(op.u[7]));
+      break;
+    case MG_OP_PLAN_EMBED_BWD:
+      op_add_rw(g, rw, static_cast<int>(op.u[4]));
+      op_add_rw(g, rw, static_cast<int>(op.u[5]));
+      break;
+    case MG_OP_SIMDT_REWARD:
+      op_add_r(g, rw, static_cast<int>(op.u[4]));
+      op_add_r(g, rw, static_cast<int>(op.u[5]));
+      break;
+    case MG_OP_OPT_TANGENT_NORM:
+      op_add_r(g, rw, op.out[1]); /* atomic_add norm^2 */
+      break;
+    case MG_OP_OPT_MOM_PREP:
+      op_add_r(g, rw, op.out[0]); /* m = beta*m + g */
+      if (op.in[3] >= 0) op_add_w(g, rw, op.in[3]);
+      break;
+    case MG_OP_OPT_AURORA_DREF:
+      op_add_w(g, rw, op.in[0]); /* repacks X0 */
+      break;
+    case MG_OP_OPT_APPLY_2D:
+      op_add_w(g, rw, op.in[2]); /* zeros gw */
+      op_add_r(g, rw, op.out[0]);
+      if (op.out[1] >= 0) op_add_r(g, rw, op.out[1]);
+      break;
+    case MG_OP_OPT_APPLY_1D: {
+      const uint32_t mode = op.u[7];
+      if (mode == 0u) {
+        op_add_w(g, rw, op.in[4]);
+        op_add_w(g, rw, op.in[5]);
+        op_add_r(g, rw, op.out[0]);
+        op_add_r(g, rw, op.out[1]);
+        op_add_w(g, rw, static_cast<int>(op.u[3]));
+      } else if (mode == 1u) {
+        op_add_w(g, rw, op.in[0]);
+        op_add_w(g, rw, op.in[4]);
+        op_add_w(g, rw, op.in[5]);
+        op_add_r(g, rw, op.out[0]);
+        op_add_r(g, rw, op.out[1]);
+        op_add_w(g, rw, static_cast<int>(op.u[4]));
+        op_add_r(g, rw, static_cast<int>(op.u[5]));
+        op_add_w(g, rw, static_cast<int>(op.u[6]));
+      } else if (mode == 2u) {
+        op_add_w(g, rw, op.in[4]);
+        op_add_w(g, rw, op.in[5]);
+        op_add_r(g, rw, op.out[0]);
+        op_add_w(g, rw, static_cast<int>(op.u[6]));
+      } else if (mode == 3u) {
+        op_add_w(g, rw, op.in[0]);
+        op_add_w(g, rw, op.in[4]);
+        op_add_w(g, rw, op.in[5]);
+        op_add_r(g, rw, op.out[0]);
+        op_add_w(g, rw, static_cast<int>(op.u[4]));
+        op_add_r(g, rw, static_cast<int>(op.u[5]));
+        op_add_w(g, rw, static_cast<int>(op.u[6]));
+      }
+      break;
+    }
+    case MG_OP_GRAPH_PRENORM:
+      op_add_w(g, rw, static_cast<int>(op.u[3])); /* bto */
+      op_add_r(g, rw, static_cast<int>(op.u[4])); /* bmeta (also written inside kernel!) */
+      op_add_w(g, rw, static_cast<int>(op.u[4]));
+      op_add_w(g, rw, static_cast<int>(op.u[5])); /* bnid */
+      break;
+    case MG_OP_GRAPH_EMBED_CAT:
+      op_add_r(g, rw, static_cast<int>(op.u[4]));
+      op_add_r(g, rw, static_cast<int>(op.u[5]));
+      break;
+    case MG_OP_GRAPH_EMBED_BWD:
+      op_add_r(g, rw, static_cast<int>(op.u[3] & 0xFFFFu));
+      op_add_r(g, rw, static_cast<int>(op.u[3] >> 16));
+      op_add_r(g, rw, static_cast<int>(op.u[4] & 0xFFFFu));
+      op_add_r(g, rw, static_cast<int>(op.u[4] >> 16));
+      op_add_r(g, rw, static_cast<int>(op.u[5] & 0xFFFFu));
+      op_add_w(g, rw, static_cast<int>(op.u[5] >> 16));
+      op_add_rw(g, rw, static_cast<int>(op.u[6] & 0xFFFFu));
+      op_add_rw(g, rw, static_cast<int>(op.u[6] >> 16));
+      op_add_rw(g, rw, static_cast<int>(op.u[7]));
+      break;
+    case MG_OP_NAV_GRAPH_MIX_BWD:
+      if (op.u[5] == 0u) op_add_r(g, rw, op.out[0]); /* accumulates into bd_xn */
+      if (op.out[2] >= 0) op_add_r(g, rw, op.out[2]); /* atomic_add sc_grads */
+      break;
+    case MG_OP_DPP_GRAM_BWD:
+      if (op.u[6] == 0u) op_add_r(g, rw, op.out[0]); /* accumulates into bd_xm */
+      if (op.out[2] >= 0) op_add_r(g, rw, op.out[2]); /* atomic_add sc_grads */
+      break;
+    case MG_OP_FLOW_JET_SAMPLE:
+      op_add_r(g, rw, static_cast<int>(op.u[2] & 0xFFFFu));
+      op_add_r(g, rw, static_cast<int>(op.u[2] >> 16));
+      op_add_r(g, rw, static_cast<int>(op.u[3] & 0xFFFFu));
+      op_add_r(g, rw, static_cast<int>(op.u[3] >> 16));
+      break;
+    case MG_OP_FLOW_JET_PREP:
+      rw.uses_fj_scratch = true;
+      op_add_r(g, rw, static_cast<int>(op.u[3] & 0xFFFFu));
+      op_add_r(g, rw, static_cast<int>(op.u[3] >> 16));
+      op_add_r(g, rw, static_cast<int>(op.u[4] & 0xFFFFu));
+      op_add_w(g, rw, static_cast<int>(op.u[4] >> 16)); /* bzt written by prep! */
+      break;
+    case MG_OP_FLOW_JET_LOSS_BWD:
+      op_add_rw(g, rw, static_cast<int>((op.u[1] >> 8) & 0xFFFu));
+      op_add_rw(g, rw, static_cast<int>((op.u[1] >> 20) & 0xFFFu));
+      op_add_r(g, rw, static_cast<int>(op.u[2] & 0xFFFFu));
+      op_add_r(g, rw, static_cast<int>(op.u[2] >> 16));
+      op_add_r(g, rw, static_cast<int>(op.u[3] & 0xFFFFu));
+      op_add_r(g, rw, static_cast<int>(op.u[3] >> 16));
+      op_add_r(g, rw, static_cast<int>(op.u[4] & 0xFFFFu));
+      op_add_r(g, rw, static_cast<int>(op.u[4] >> 16));
+      op_add_r(g, rw, static_cast<int>(op.u[5] & 0xFFFFu));
+      op_add_r(g, rw, static_cast<int>(op.u[5] >> 16));
+      op_add_rw(g, rw, static_cast<int>(op.u[6] & 0xFFFFu));
+      op_add_rw(g, rw, static_cast<int>(op.u[6] >> 16));
+      op_add_w(g, rw, static_cast<int>(op.u[7] & 0xFFFFu));
+      op_add_rw(g, rw, static_cast<int>(op.u[7] >> 16));
+      break;
+    case MG_OP_MHC_MIX_BWD:
+      if (op.in[5] >= 0 && op.u[4] != 4u) op_add_w(g, rw, op.in[5]); /* atomic_add b_mhc_graw */
+      if (op.u[4] == 4u && op.out[0] >= 0) op_add_r(g, rw, op.out[0]); /* atomic_add sc_grads */
+      break;
+    default:
+      break;
+  }
+}
+
+static void plan_transient_aliasing(mesh_graph *g) {
+  const size_t nbufs = g->bufs.size();
+  const size_t nops = g->ops.size();
+  if (nbufs == 0u) return;
+
+  std::vector<int> first_w(nbufs, -1), first_r(nbufs, -1), first_u(nbufs, -1), last_u(nbufs, -1);
+  std::vector<uint8_t> touches_x(nbufs, 0);
+
+  for (size_t oi = 0; oi < nops; oi++) {
+    OpRW rw{};
+    op_get_rw_buffers(g, g->ops[oi], rw);
+    const int idx = static_cast<int>(oi);
+    for (int i = 0; i < rw.nr; i++) {
+      const int b = rw.r[i];
+      if (first_r[b] < 0) first_r[b] = idx;
+      if (first_u[b] < 0) first_u[b] = idx;
+      last_u[b] = idx;
+      if (rw.has_crossing) touches_x[b] = 1;
+    }
+    for (int i = 0; i < rw.nw; i++) {
+      const int b = rw.w[i];
+      if (first_w[b] < 0) first_w[b] = idx;
+      if (first_u[b] < 0) first_u[b] = idx;
+      last_u[b] = idx;
+      if (rw.has_crossing) touches_x[b] = 1;
+    }
+  }
+
+  struct LiveBuf {
+    int id;
+    uint64_t size;
+    int start;
+    int end;
+    uint64_t off;
+  };
+  std::vector<LiveBuf> live;
+  uint64_t raw_bytes = 0;
+
+  for (size_t b = 0; b < nbufs; b++) {
+    BufSlot &slot = g->bufs[b];
+    if (slot.kind != MG_BUF_TRANSIENT) continue;
+    const uint64_t sz = ((std::max<uint64_t>(slot.nbytes, 64u) + 4095u) & ~static_cast<uint64_t>(4095u));
+    raw_bytes += sz;
+    if (slot.pinned || first_w[b] < 0 || (first_r[b] >= 0 && first_r[b] < first_w[b]) || touches_x[b]) {
+      /* Conservative fallback: dedicate own buffer if host-accessed, read-before-write, or crossing-bound. */
+      if (!slot.mtl) {
+        const size_t ab = std::max<size_t>(static_cast<size_t>(slot.nbytes), 64u);
+        slot.mtl = [g->dev newBufferWithLength:ab options:MTLResourceStorageModeShared];
+        memset([slot.mtl contents], 0, ab);
+        slot.off = 0;
+        slot.host_ptr = [slot.mtl contents];
+      }
+      slot.pinned = true;
+      slot.is_aliased = false;
+      continue;
+    }
+    live.push_back(LiveBuf{static_cast<int>(b), sz, first_u[b], last_u[b], 0u});
+  }
+
+  std::sort(live.begin(), live.end(), [](const LiveBuf &a, const LiveBuf &b) {
+    if (a.size != b.size) return a.size > b.size;
+    return a.start < b.start;
+  });
+
+  std::vector<LiveBuf> placed;
+  placed.reserve(live.size());
+  uint64_t peak = 0;
+  std::vector<std::pair<uint64_t, uint64_t>> busy;
+
+  for (auto &item : live) {
+    busy.clear();
+    for (const auto &p : placed) {
+      if (p.start <= item.end && item.start <= p.end) {
+        busy.emplace_back(p.off, p.off + p.size);
+      }
+    }
+    std::sort(busy.begin(), busy.end());
+    uint64_t cand = 0;
+    for (const auto &iv : busy) {
+      if (cand + item.size <= iv.first) break;
+      if (iv.second > cand) cand = iv.second;
+    }
+    item.off = cand;
+    if (cand + item.size > peak) peak = cand + item.size;
+    placed.push_back(item);
+  }
+
+  g->transient_raw_bytes = raw_bytes;
+  g->transient_peak_bytes = peak;
+
+  for (const auto &p : placed) {
+    BufSlot &slot = g->bufs[static_cast<size_t>(p.id)];
+    slot.off = static_cast<NSUInteger>(p.off);
+    slot.is_aliased = true;
+  }
+  if (peak > 0u) {
+    g->bound_transient_gen = 0;
+    bind_shared_transient(g);
+  }
+  /* Patch any MG_BUF_VIEW children of pinned transient buffers too. */
+  for (size_t i = 0; i < nbufs; i++) {
+    BufSlot &b = g->bufs[i];
+    if (b.kind == MG_BUF_VIEW && !b.mtl && b.root_buf >= 0 && static_cast<size_t>(b.root_buf) < nbufs) {
+      const BufSlot &r = g->bufs[static_cast<size_t>(b.root_buf)];
+      b.mtl = r.mtl;
+      b.off = r.off + static_cast<NSUInteger>(b.view_off);
+      b.host_ptr = r.host_ptr ? (static_cast<uint8_t *>(r.host_ptr) + b.view_off) : nullptr;
+    }
+  }
+}
+
 static id<MTLCommandBuffer> encode_step(mesh_graph *g, uint32_t step_idx) {
+  bind_shared_transient(g);
   const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
   id<MTLCommandBuffer> cb = [g->q commandBufferWithUnretainedReferences];
   id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -4790,14 +5203,24 @@ mesh_graph_t *mesh_graph_create(int world_size, int rank, const char *comm_id, i
 int mesh_graph_add_buffer(mesh_graph_t *g, uint64_t nbytes, int kind,
                           const void *init_data, int parent_buf, uint64_t parent_off) {
   @autoreleasepool {
+    const int id = static_cast<int>(g->bufs.size());
     BufSlot b{};
     b.nbytes = nbytes;
     b.kind = kind;
+    b.root_buf = id;
+    b.view_off = 0;
     if (kind == MG_BUF_VIEW) {
       const BufSlot &p = g->bufs.at(static_cast<size_t>(parent_buf));
+      b.root_buf = (p.root_buf >= 0) ? p.root_buf : parent_buf;
+      b.view_off = p.view_off + parent_off;
       b.mtl = p.mtl;
       b.off = p.off + static_cast<NSUInteger>(parent_off);
       b.host_ptr = p.host_ptr ? (static_cast<uint8_t *>(p.host_ptr) + parent_off) : nullptr;
+    } else if (kind == MG_BUF_TRANSIENT) {
+      /* Deferred allocation: liveness-colored & aliased into shared transient arena during mesh_graph_compile! */
+      b.mtl = nil;
+      b.off = 0;
+      b.host_ptr = nullptr;
     } else {
       const size_t alloc_bytes = std::max<size_t>(static_cast<size_t>(nbytes), 64u);
       if (kind == MG_BUF_WEIGHT && init_data &&
@@ -4816,7 +5239,6 @@ int mesh_graph_add_buffer(mesh_graph_t *g, uint64_t nbytes, int kind,
       b.off = 0;
       b.host_ptr = [b.mtl contents];
     }
-    const int id = static_cast<int>(g->bufs.size());
     g->bufs.push_back(b);
     return id;
   }
@@ -4825,8 +5247,12 @@ int mesh_graph_add_buffer(mesh_graph_t *g, uint64_t nbytes, int kind,
 int mesh_graph_import_buffer(mesh_graph_t *g, mesh_graph_t *src_graph, int src_buf_id) {
   @autoreleasepool {
     if (!g || !src_graph || src_buf_id < 0 || static_cast<size_t>(src_buf_id) >= src_graph->bufs.size()) return -1;
-    BufSlot b = src_graph->bufs[static_cast<size_t>(src_buf_id)];
     const int id = static_cast<int>(g->bufs.size());
+    BufSlot b = src_graph->bufs[static_cast<size_t>(src_buf_id)];
+    b.root_buf = id;
+    b.view_off = 0;
+    b.is_aliased = false;
+    b.pinned = true;
     g->bufs.push_back(b);
     return id;
   }
@@ -4834,7 +5260,18 @@ int mesh_graph_import_buffer(mesh_graph_t *g, mesh_graph_t *src_graph, int src_b
 
 void *mesh_graph_buffer_ptr(mesh_graph_t *g, int buf_id) {
   if (!g || buf_id < 0 || static_cast<size_t>(buf_id) >= g->bufs.size()) return nullptr;
-  return g->bufs[static_cast<size_t>(buf_id)].host_ptr;
+  BufSlot &b = g->bufs[static_cast<size_t>(buf_id)];
+  if (b.kind == MG_BUF_TRANSIENT && !b.mtl) {
+    @autoreleasepool {
+      const size_t alloc_bytes = std::max<size_t>(static_cast<size_t>(b.nbytes), 64u);
+      b.mtl = [g->dev newBufferWithLength:alloc_bytes options:MTLResourceStorageModeShared];
+      memset([b.mtl contents], 0, alloc_bytes);
+      b.off = 0;
+      b.host_ptr = [b.mtl contents];
+      b.pinned = true;
+    }
+  }
+  return b.host_ptr;
 }
 
 int mesh_graph_add_crossing(mesh_graph_t *g, uint32_t n_elems, uint32_t esize,
@@ -4970,6 +5407,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
         g->fj_ginv_bytes = max_ginv_bytes;
       }
     }
+    plan_transient_aliasing(g);
     return mesh_graph_barrier(g);
   }
 }
@@ -4980,6 +5418,15 @@ int mesh_graph_barrier(mesh_graph_t *g) {
 }
 
 uint32_t mesh_graph_node_id(mesh_graph_t *g) { return g ? g->my_node : 0u; }
+
+uint64_t mesh_graph_transient_bytes(mesh_graph_t *g, uint64_t *out_raw_bytes) {
+  if (!g) {
+    if (out_raw_bytes) *out_raw_bytes = 0;
+    return 0;
+  }
+  if (out_raw_bytes) *out_raw_bytes = g->transient_raw_bytes;
+  return g->transient_peak_bytes;
+}
 
 double mesh_graph_run(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps,
                       int32_t *out_tokens, uint32_t out_tok_stride, double *out_wall_ms) {
@@ -5037,6 +5484,7 @@ double mesh_graph_run(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps,
 double mesh_graph_run_fused(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps, double *out_wall_ms) {
   if (!g || n_steps == 0) return 0.0;
   @autoreleasepool {
+    bind_shared_transient(g);
     if (warm_steps > 0) {
       id<MTLCommandBuffer> wcb = [g->q commandBufferWithUnretainedReferences];
       id<MTLComputeCommandEncoder> wenc = [wcb computeCommandEncoder];

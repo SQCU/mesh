@@ -25,6 +25,8 @@ from .graph_flow_policy import (
 )
 from .metal_runtime import (
     MG_BUF_STATE,
+    MG_BUF_TRANSIENT,
+    MG_BUF_VIEW,
     MG_BUF_WEIGHT,
     MG_OP_CGT_BCAST_BWD,
     MG_OP_CGT_BCAST_MERGE,
@@ -530,30 +532,30 @@ class CompiledGraphFlowPolicy:
         for key, (qb, sb) in self.bank.wq_bufs.items():
             wq[key] = (self._imp(qb), self._imp(sb))
 
-        b_obs_pre = self._add_buf(EN_pad * 128 * 2)
-        b_nav_pre = self._add_buf(EW_pad * 64 * 2)
-        b_cart_pre = self._add_buf(EJ_pad * 64 * 2)
-        b_team_pre = self._add_buf(EK_pad * 64 * 2)
-        b_obs_enc = self._add_buf(EN_pad * D * 2)
-        b_nav_enc = self._add_buf(EW_pad * D * 2)
-        b_cart_enc = self._add_buf(EJ_pad * D * 2)
-        b_team_enc = self._add_buf(EK_pad * D * 2)
+        b_obs_pre = self._add_buf(EN_pad * 128 * 2, MG_BUF_TRANSIENT)
+        b_nav_pre = self._add_buf(EW_pad * 64 * 2, MG_BUF_TRANSIENT)
+        b_cart_pre = self._add_buf(EJ_pad * 64 * 2, MG_BUF_TRANSIENT)
+        b_team_pre = self._add_buf(EK_pad * 64 * 2, MG_BUF_TRANSIENT)
+        b_obs_enc = self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT)
+        b_nav_enc = self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT)
+        b_cart_enc = self._add_buf(EJ_pad * D * 2, MG_BUF_TRANSIENT)
+        b_team_enc = self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT)
 
-        b_x = self._add_buf(EM_pad * D * 2)
-        b_xn = self._add_buf(EM_pad * D * 2)
-        b_xg = self._add_buf(EM_pad * D * 2)
-        b_xm = self._add_buf(EM_pad * D * 2)
-        b_xm2 = self._add_buf(EM_pad * D * 2)
-        b_tmp1 = self._add_buf(max(EM_pad * 2 * H, EW_pad * D, EN_pad * D) * 2)
-        b_tmp2 = self._add_buf(max(EM_pad * H, EW_pad * D, EN_pad * D) * 2)
-        b_tmp3 = self._add_buf(max(EM_pad * D, EW_pad * D, EN_pad * 64) * 2)
-        b_tmp4 = self._add_buf(max(EM_pad * D, EN_pad * D, EK_pad * D) * 2)
-        b_tmp5 = self._add_buf(max(EK_pad * D, EN_pad * 64) * 2)
-        b_tmp6 = self._add_buf(max(EK_pad * Rt, EK_pad * D, EW_pad * 64) * 2)
-        b_tmp7 = self._add_buf(max(EK_pad * Rt, EK_pad * D, EK_pad * 64) * 2)
-        b_tmp8 = self._add_buf(max(EK_pad * D, EN_pad * 64) * 2)
-        b_q = self._add_buf(EM_pad * max(D, H))
-        b_s = self._add_buf(EM_pad * 4)
+        b_x = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        b_xn = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        b_xg = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        b_xm = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        b_xm2 = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        b_tmp1 = self._add_buf(max(EM_pad * 2 * H, EW_pad * D, EN_pad * D) * 2, MG_BUF_TRANSIENT)
+        b_tmp2 = self._add_buf(max(EM_pad * H, EW_pad * D, EN_pad * D) * 2, MG_BUF_TRANSIENT)
+        b_tmp3 = self._add_buf(max(EM_pad * D, EW_pad * D, EN_pad * 64) * 2, MG_BUF_TRANSIENT)
+        b_tmp4 = self._add_buf(max(EM_pad * D, EN_pad * D, EK_pad * D) * 2, MG_BUF_TRANSIENT)
+        b_tmp5 = self._add_buf(max(EK_pad * D, EN_pad * 64) * 2, MG_BUF_TRANSIENT)
+        b_tmp6 = self._add_buf(max(EK_pad * Rt, EK_pad * D, EW_pad * 64) * 2, MG_BUF_TRANSIENT)
+        b_tmp7 = self._add_buf(max(EK_pad * Rt, EK_pad * D, EK_pad * 64) * 2, MG_BUF_TRANSIENT)
+        b_tmp8 = self._add_buf(max(EK_pad * D, EN_pad * 64) * 2, MG_BUF_TRANSIENT)
+        b_q = self._add_buf(EM_pad * max(D, H), MG_BUF_TRANSIENT)
+        b_s = self._add_buf(EM_pad * 4, MG_BUF_TRANSIENT)
 
         eps_n = float(self.nc.mp_norm_eps)
         eps_l = float(self.nc.mp_lerp_eps)
@@ -588,9 +590,9 @@ class CompiledGraphFlowPolicy:
         J_eff = Wn + J
         if self.mhc_streams > 1:
             S_mhc = self.mhc_streams
-            b_X_a = self._add_buf(S_mhc * EM_pad * D * 2)
-            b_X_b = self._add_buf(S_mhc * EM_pad * D * 2)
-            b_x_out = self._add_buf(EM_pad * D * 2)
+            b_X_a = self._add_buf(S_mhc * EM_pad * D * 2, MG_BUF_TRANSIENT)
+            b_X_b = self._add_buf(S_mhc * EM_pad * D * 2, MG_BUF_TRANSIENT)
+            b_x_out = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
             self._add_op(_make_op(MG_OP_MHC_MIX, in_bufs=(b_x,), out_bufs=(b_X_a,), u=(M_tot, EM_pad, D, S_mhc, 0, 0), f=(eps_n,)))
         for step in range(self.depth):
             bi = self.block_schedule[step]
@@ -923,15 +925,15 @@ class CompiledGraphFlowTrainer:
         for key, bid in self.bank.gw_bufs.items():
             gw[key] = self._imp(bid)
 
-        # Shared reusable INT8 quantization scratch (forward + dX row-wise + dW col-wise transposed!)
+        # Compiler-aliased INT8 quantization scratch (forward + dX row-wise + dW col-wise transposed!)
         max_rows_i8 = max(EM_pad, 2 * H, D)
         max_cols_i8 = max(EM_pad, 2 * H, D)
-        b_q = self._add_buf(EM_pad * max(2 * H, D))
-        b_s = self._add_buf(EM_pad * 4)
-        b_q_t1 = self._add_buf(max(2 * H, D) * EM_pad)
-        b_s_t1 = self._add_buf(max_rows_i8 * 4)
-        b_q_t2 = self._add_buf(max(H, D) * EM_pad)
-        b_s_t2 = self._add_buf(max_cols_i8 * 4)
+        b_q = self._add_buf(EM_pad * max(2 * H, D), MG_BUF_TRANSIENT)
+        b_s = self._add_buf(EM_pad * 4, MG_BUF_TRANSIENT)
+        b_q_t1 = self._add_buf(max(2 * H, D) * EM_pad, MG_BUF_TRANSIENT)
+        b_s_t1 = self._add_buf(max_rows_i8 * 4, MG_BUF_TRANSIENT)
+        b_q_t2 = self._add_buf(max(H, D) * EM_pad, MG_BUF_TRANSIENT)
+        b_s_t2 = self._add_buf(max_cols_i8 * 4, MG_BUF_TRANSIENT)
 
         def emit_i8_dx(b_dy: int, key: str, b_dx: int, M_p: int, K_in: int, N_out: int, accum: int) -> None:
             self._add_op(_make_op(MG_OP_FWHT_PACK_I8, in_bufs=(b_dy,), out_bufs=(b_q, b_s), u=(M_p, N_out, 0)))
@@ -948,16 +950,24 @@ class CompiledGraphFlowTrainer:
         inv_silu = 1.0 / float(self.nc.mp_silu_scale)
 
         # ======================== FORWARD PASS ========================
-        b_obs_pre = self._add_buf(EN_pad * 128 * 2)
-        b_nav_pre = self._add_buf(EW_pad * 64 * 2)
-        b_cart_pre = self._add_buf(EJ_pad * 64 * 2)
-        b_team_pre = self._add_buf(EK_pad * 64 * 2)
-        b_obs_enc = self._add_buf(EN_pad * D * 2)
-        b_nav_enc = self._add_buf(EW_pad * D * 2)
-        b_cart_enc = self._add_buf(EJ_pad * D * 2)
-        b_team_enc = self._add_buf(EK_pad * D * 2)
-        b_h_obs0 = self._add_buf(EN_pad * D * 2)
-        b_aff_raw = self._add_buf(EN_pad * D * 2)
+        b_obs_pre = self._add_buf(EN_pad * 128 * 2, MG_BUF_TRANSIENT)
+        b_nav_pre = self._add_buf(EW_pad * 64 * 2, MG_BUF_TRANSIENT)
+        b_cart_pre = self._add_buf(EJ_pad * 64 * 2, MG_BUF_TRANSIENT)
+        b_team_pre = self._add_buf(EK_pad * 64 * 2, MG_BUF_TRANSIENT)
+        b_obs_enc = self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT)
+        b_nav_enc = self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT)
+        b_cart_enc = self._add_buf(EJ_pad * D * 2, MG_BUF_TRANSIENT)
+        b_team_enc = self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT)
+        b_h_obs0 = self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT)
+        b_aff_raw = self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT)
+
+        def _zero_tail(buf_id: int, active_rows: int, pad_rows: int, cols: int) -> None:
+            if pad_rows <= active_rows:
+                return
+            byte_off = active_rows * cols * 2
+            n_bytes = (pad_rows - active_rows) * cols * 2
+            v = int(self.lib.mesh_graph_add_buffer(self.g, n_bytes, MG_BUF_VIEW, None, buf_id, byte_off))
+            self._add_op(_make_op(MG_OP_ZERO_F32, out_bufs=(v,), u=(n_bytes // 4,)))
 
         self._add_op(_make_op(
             MG_OP_GRAPH_PRENORM,
@@ -965,12 +975,16 @@ class CompiledGraphFlowTrainer:
             out_bufs=(b_obs_pre, b_nav_pre, b_cart_pre),
             u=(E | (N << 16), Wn | (J << 16), K | (A_dim << 16), b_team_pre, self.buf_ent_meta, self.buf_bot_nid),
         ))
+        _zero_tail(b_obs_pre, EN_tot, EN_pad, 128)
+        _zero_tail(b_nav_pre, E * Wn, EW_pad, 64)
+        _zero_tail(b_cart_pre, E * J, EJ_pad, 64)
+        _zero_tail(b_team_pre, K_tot, EK_pad, 64)
         self._add_op(_make_op(MG_OP_LINEAR, in_bufs=(b_obs_pre, w["enc_obs"]), out_bufs=(b_obs_enc,), u=(EN_pad, D, 128)))
         self._add_op(_make_op(MG_OP_LINEAR, in_bufs=(b_nav_pre, w["enc_nav"]), out_bufs=(b_nav_enc,), u=(EW_pad, D, 64)))
         self._add_op(_make_op(MG_OP_LINEAR, in_bufs=(b_cart_pre, w["enc_cart"]), out_bufs=(b_cart_enc,), u=(EJ_pad, D, 64)))
         self._add_op(_make_op(MG_OP_LINEAR, in_bufs=(b_team_pre, w["enc_team"]), out_bufs=(b_team_enc,), u=(EK_pad, D, 64)))
 
-        x_states = [self._add_buf(EM_pad * D * 2) for _ in range(self.depth + 1)]
+        x_states = [self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT) for _ in range(self.depth + 1)]
         self._add_op(_make_op(
             MG_OP_GRAPH_EMBED_CAT,
             in_bufs=(b_obs_enc, b_nav_enc, b_cart_enc, b_team_enc, w["type_embed"], self.buf_acc),
@@ -983,7 +997,7 @@ class CompiledGraphFlowTrainer:
         S_mhc = self.mhc_streams
         X_states: list[int] = []
         if S_mhc > 1:
-            X_states = [self._add_buf(S_mhc * EM_pad * D * 2) for _ in range(self.depth + 1)]
+            X_states = [self._add_buf(S_mhc * EM_pad * D * 2, MG_BUF_TRANSIENT) for _ in range(self.depth + 1)]
             self._add_op(_make_op(MG_OP_MHC_MIX, in_bufs=(x_states[0],), out_bufs=(X_states[0],), u=(M_tot, EM_pad, D, S_mhc, 0, 0), f=(eps_n,)))
 
         st_acts: list[dict[str, int]] = []
@@ -992,41 +1006,41 @@ class CompiledGraphFlowTrainer:
             p = f"b{bi}."
             sc0 = self._sc_blk_base + 6 * bi
             a = {
-                "x_in": self._add_buf(EM_pad * D * 2) if S_mhc > 1 else x_states[s],
-                "xn": self._add_buf(EM_pad * D * 2),
-                "x_nav": self._add_buf(EW_pad * D * 2),
-                "v_nav_raw": self._add_buf(EW_pad * D * 2),
-                "v_nav": self._add_buf(EW_pad * D * 2),
-                "nav_diff": self._add_buf(EW_pad * D * 2),
-                "nav_msg": self._add_buf(EW_pad * D * 2),
-                "xg": self._add_buf(EM_pad * D * 2),
-                "v_raw": self._add_buf(EM_pad * D * 2),
-                "v_norm": self._add_buf(EM_pad * D * 2),
-                "r_raw": self._add_buf(EM_pad * Rg * 2),
-                "r_norm": self._add_buf(EM_pad * Rg * 2),
-                "global_raw": self._add_buf(EM_pad * D * 2),
-                "t_in": self._add_buf(EK_pad * D * 2),
-                "qt_raw": self._add_buf(EK_pad * Rt * 2),
-                "kt_raw": self._add_buf(EK_pad * Rt * 2),
-                "vt_raw": self._add_buf(EK_pad * D * 2),
-                "t_mixed": self._add_buf(EK_pad * D * 2),
-                "t_mut_raw": self._add_buf(EK_pad * D * 2),
-                "t_mut": self._add_buf(EK_pad * D * 2),
-                "tb_raw": self._add_buf(EK_pad * D * 2),
-                "gram_in": self._add_buf(EM_pad * D * 2),
-                "gram_out_raw": self._add_buf(EM_pad * D * 2),
-                "x_mid": self._add_buf(EM_pad * D * 2),
-                "x_bot": self._add_buf(EN_pad * D * 2),
-                "dpp_b_raw": self._add_buf(EN_pad * 64 * 2),
-                "dpp_v_raw": self._add_buf(EN_pad * D * 2),
-                "dpp_v_norm": self._add_buf(EN_pad * D * 2),
-                "dpp_y": self._add_buf(EN_pad * D * 2),
-                "dpp_raw": self._add_buf(EN_pad * D * 2),
-                "x_mid2": self._add_buf(EM_pad * D * 2),
-                "gate_up": self._add_buf(EM_pad * 2 * H * 2),
-                "hid": self._add_buf(EM_pad * H * 2),
-                "ffn_raw": self._add_buf(EM_pad * D * 2),
-                "x_new": self._add_buf(EM_pad * D * 2),
+                "x_in": self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT) if S_mhc > 1 else x_states[s],
+                "xn": self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT),
+                "x_nav": self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT),
+                "v_nav_raw": self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT),
+                "v_nav": self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT),
+                "nav_diff": self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT),
+                "nav_msg": self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT),
+                "xg": self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT),
+                "v_raw": self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT),
+                "v_norm": self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT),
+                "r_raw": self._add_buf(EM_pad * Rg * 2, MG_BUF_TRANSIENT),
+                "r_norm": self._add_buf(EM_pad * Rg * 2, MG_BUF_TRANSIENT),
+                "global_raw": self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT),
+                "t_in": self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT),
+                "qt_raw": self._add_buf(EK_pad * Rt * 2, MG_BUF_TRANSIENT),
+                "kt_raw": self._add_buf(EK_pad * Rt * 2, MG_BUF_TRANSIENT),
+                "vt_raw": self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT),
+                "t_mixed": self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT),
+                "t_mut_raw": self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT),
+                "t_mut": self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT),
+                "tb_raw": self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT),
+                "gram_in": self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT),
+                "gram_out_raw": self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT),
+                "x_mid": self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT),
+                "x_bot": self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT),
+                "dpp_b_raw": self._add_buf(EN_pad * 64 * 2, MG_BUF_TRANSIENT),
+                "dpp_v_raw": self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT),
+                "dpp_v_norm": self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT),
+                "dpp_y": self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT),
+                "dpp_raw": self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT),
+                "x_mid2": self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT),
+                "gate_up": self._add_buf(EM_pad * 2 * H * 2, MG_BUF_TRANSIENT),
+                "hid": self._add_buf(EM_pad * H * 2, MG_BUF_TRANSIENT),
+                "ffn_raw": self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT),
+                "x_new": self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT),
             }
             st_acts.append(a)
 
@@ -1039,11 +1053,13 @@ class CompiledGraphFlowTrainer:
                     f=(eps_n,),
                 ))
             self._add_op(_make_op(MG_OP_MP_NORM, in_bufs=(a["x_in"],), out_bufs=(a["xn"],), u=(M_tot, D), f=(eps_n,)))
+            _zero_tail(a["xn"], M_tot, EM_pad, D)
             # Nav-graph mix (INT8@INT8 NAX matching CompiledGraphFlowPolicy bit-for-bit!)
             self._add_op(_make_op(MG_OP_NAV_GRAPH_MIX, in_bufs=(a["xn"],), out_bufs=(a["x_nav"],), u=(E, N, Wn, M_ent, D, 0, 0, EW_pad)))
             self._add_op(_make_op(MG_OP_FWHT_PACK_I8, in_bufs=(a["x_nav"],), out_bufs=(b_q, b_s), u=(EW_pad, D, 0)))
             self._add_op(_make_op(MG_OP_LINEAR_I8, in_bufs=(b_q, b_s, *wq[p + "nav_val_proj"]), out_bufs=(a["v_nav_raw"],), u=(EW_pad, D, D, 0)))
             self._add_op(_make_op(MG_OP_MP_NORM, in_bufs=(a["v_nav_raw"],), out_bufs=(a["v_nav"],), u=(E * Wn, D), f=(eps_n,)))
+            _zero_tail(a["v_nav"], E * Wn, EW_pad, D)
             self._add_op(_make_op(MG_OP_NAV_GRAPH_MIX, in_bufs=(a["v_nav"], -1, self.buf_nav_kern), out_bufs=(a["nav_diff"],), u=(E, N, Wn, M_ent, D, 1, 0, EW_pad)))
             self._add_op(_make_op(MG_OP_FWHT_PACK_I8, in_bufs=(a["nav_diff"],), out_bufs=(b_q, b_s), u=(EW_pad, D, 0)))
             self._add_op(_make_op(MG_OP_LINEAR_I8, in_bufs=(b_q, b_s, *wq[p + "nav_out_proj"]), out_bufs=(a["nav_msg"],), u=(EW_pad, D, D, 0)))
@@ -1056,17 +1072,22 @@ class CompiledGraphFlowTrainer:
             self._add_op(_make_op(MG_OP_MP_NORM, in_bufs=(a["v_raw"],), out_bufs=(a["v_norm"],), u=(M_tot, D), f=(eps_n,)))
             self._add_op(_make_op(MG_OP_MP_NORM, in_bufs=(a["r_raw"],), out_bufs=(a["r_norm"],), u=(M_tot, Rg), f=(eps_n,)))
             self._add_op(_make_op(MG_OP_CGT_GRAM_STAGE1, in_bufs=(a["xg"], a["v_norm"], a["r_norm"], w[p + "pool_score"], self.buf_ent_meta, self.buf_scalars), out_bufs=(a["global_raw"], a["t_in"]), u=(E, N, J_eff, K, D, Rg, sc0 + 1), f=(eps_n, eps_l)))
+            _zero_tail(a["t_in"], K_tot, EK_pad, D)
             self._add_op(_make_op(MG_OP_LINEAR, in_bufs=(a["t_in"], w[p + "team_metric"]), out_bufs=(a["qt_raw"],), u=(EK_pad, Rt, D)))
             self._add_op(_make_op(MG_OP_LINEAR, in_bufs=(a["t_in"], w[p + "rival_metric"]), out_bufs=(a["kt_raw"],), u=(EK_pad, Rt, D)))
             self._add_op(_make_op(MG_OP_LINEAR, in_bufs=(a["t_in"], w[p + "team_val_proj"]), out_bufs=(a["vt_raw"],), u=(EK_pad, D, D)))
             self._add_op(_make_op(MG_OP_CGT_TEAM_RIVAL, in_bufs=(a["qt_raw"], a["kt_raw"], a["vt_raw"]), out_bufs=(a["t_mixed"],), u=(E, K, D, Rt), f=(eps_n,)))
+            _zero_tail(a["t_mixed"], K_tot, EK_pad, D)
             self._add_op(_make_op(MG_OP_LINEAR, in_bufs=(a["t_mixed"], w[p + "team_mutate_proj"]), out_bufs=(a["t_mut_raw"],), u=(EK_pad, D, D)))
             self._add_op(_make_op(MG_OP_MP_LERP, in_bufs=(a["t_in"], a["t_mut_raw"], self.buf_scalars), out_bufs=(a["t_mut"],), u=(K_tot, D, sc0 + 2, 1), f=(eps_n, eps_l)))
+            _zero_tail(a["t_mut"], K_tot, EK_pad, D)
             self._add_op(_make_op(MG_OP_LINEAR, in_bufs=(a["t_mut"], w[p + "team_bcast_proj"]), out_bufs=(a["tb_raw"],), u=(EK_pad, D, D)))
             self._add_op(_make_op(MG_OP_CGT_BCAST_MERGE, in_bufs=(a["global_raw"], a["tb_raw"], self.buf_ent_meta), out_bufs=(a["gram_in"],), u=(E, M_ent, K, D), f=(eps_n,)))
+            _zero_tail(a["gram_in"], M_tot, EM_pad, D)
             self._add_op(_make_op(MG_OP_FWHT_PACK_I8, in_bufs=(a["gram_in"],), out_bufs=(b_q, b_s), u=(EM_pad, D, 0)))
             self._add_op(_make_op(MG_OP_LINEAR_I8, in_bufs=(b_q, b_s, *wq[p + "gram_out"]), out_bufs=(a["gram_out_raw"],), u=(EM_pad, D, D, 0)))
             self._add_op(_make_op(MG_OP_MP_LERP, in_bufs=(a["xg"], a["gram_out_raw"], self.buf_scalars), out_bufs=(a["x_mid"],), u=(M_tot, D, sc0 + 3, 1), f=(eps_n, eps_l)))
+            _zero_tail(a["x_mid"], M_tot, EM_pad, D)
 
             # Exact FP32 Per-Team DPP Diversity Kernel (INT8@INT8 NAX!)
             self._add_op(_make_op(MG_OP_DPP_GRAM, in_bufs=(a["x_mid"],), out_bufs=(a["x_bot"],), u=(E, N, M_ent, K, D, Rd, 0, EN_pad)))
@@ -1075,14 +1096,17 @@ class CompiledGraphFlowTrainer:
             self._add_op(_make_op(MG_OP_LINEAR_I8, in_bufs=(b_q, b_s, *wq[p + "dpp_v_proj"]), out_bufs=(a["dpp_v_raw"],), u=(EN_pad, D, D, 0)))
             self._add_op(_make_op(MG_OP_MP_NORM, in_bufs=(a["dpp_v_raw"],), out_bufs=(a["dpp_v_norm"],), u=(EN_tot, D), f=(eps_n,)))
             self._add_op(_make_op(MG_OP_DPP_GRAM, in_bufs=(a["dpp_b_raw"], a["dpp_v_norm"], self.buf_ent_meta), out_bufs=(a["dpp_y"],), u=(E, N, M_ent, K, D, Rd, 1, 0), f=(eps_n, eps_l)))
+            _zero_tail(a["dpp_y"], EN_tot, EN_pad, D)
             self._add_op(_make_op(MG_OP_FWHT_PACK_I8, in_bufs=(a["dpp_y"],), out_bufs=(b_q, b_s), u=(EN_pad, D, 0)))
             self._add_op(_make_op(MG_OP_LINEAR_I8, in_bufs=(b_q, b_s, *wq[p + "dpp_out_proj"]), out_bufs=(a["dpp_raw"],), u=(EN_pad, D, D, 0)))
             self._add_op(_make_op(MG_OP_DPP_GRAM, in_bufs=(a["x_mid"], a["dpp_raw"], -1, self.buf_scalars), out_bufs=(a["x_mid2"],), u=(E, N, M_ent, K, D, Rd, 2, sc0 + 4), f=(eps_n, eps_l)))
+            _zero_tail(a["x_mid2"], M_tot, EM_pad, D)
 
             # Wide FFN (INT8@INT8 NAX!)
             self._add_op(_make_op(MG_OP_FWHT_PACK_I8, in_bufs=(a["x_mid2"],), out_bufs=(b_q, b_s), u=(EM_pad, D, 0)))
             self._add_op(_make_op(MG_OP_LINEAR_I8, in_bufs=(b_q, b_s, *wq[p + "ffn_gate_up"]), out_bufs=(a["gate_up"],), u=(EM_pad, 2 * H, D, 0)))
             self._add_op(_make_op(MG_OP_MP_SWIGLU, in_bufs=(a["gate_up"],), out_bufs=(a["hid"], b_q, b_s), u=(M_tot, H, EM_pad, 1), f=(inv_silu,)))
+            _zero_tail(a["hid"], M_tot, EM_pad, H)
             self._add_op(_make_op(MG_OP_LINEAR_I8, in_bufs=(b_q, b_s, *wq[p + "ffn_down"]), out_bufs=(a["ffn_raw"],), u=(EM_pad, D, H, 0)))
             if S_mhc > 1:
                 self._add_op(_make_op(MG_OP_MP_LERP, in_bufs=(a["x_mid2"], a["ffn_raw"], self.buf_scalars), out_bufs=(a["x_new"],), u=(M_tot, D, sc0 + 5, 1), f=(eps_n, eps_l)))
@@ -1102,24 +1126,27 @@ class CompiledGraphFlowTrainer:
         if S_mhc > 1:
             self._add_op(_make_op(MG_OP_MHC_MIX, in_bufs=(X_states[self.depth],), out_bufs=(x_states[self.depth],), u=(M_tot, EM_pad, D, S_mhc, 3, 0), f=(eps_n,)))
 
-        # Final slice + head projections + Mealy-Jet NAX MLP!
-        b_hb = self._add_buf(EN_pad * D * 2)
-        b_hn = self._add_buf(EW_pad * D * 2)
-        b_ht = self._add_buf(EK_pad * D * 2)
-        b_cb = self._add_buf(EN_pad * 64 * 2)
-        b_ct = self._add_buf(EK_pad * 64 * 2)
-        b_bn = self._add_buf(EW_pad * 64 * 2)
-        b_bt = self._add_buf(EK_pad * 64 * 2)
-        b_vd = self._add_buf(EN_pad * 64 * 2)
-        b_BH = self._add_buf(E * A_dim * 32 * 4)
-        b_ul = self._add_buf(E * N * 32 * 4)
-        b_inp_fj = self._add_buf(M_fj_pad * 128 * 2)
-        b_zt = self._add_buf(4 * E * N * 32 * 4)
-        b_fj_gu = self._add_buf(M_fj_pad * 128 * 2)
-        b_fj_hid = self._add_buf(M_fj_pad * 64 * 2)
-        b_vj_raw = self._add_buf(M_fj_pad * 64 * 2)
+        # Final slice + head projections + Mealy-Jet NAX MLP (transient!)
+        b_hb = self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT)
+        b_hn = self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT)
+        b_ht = self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT)
+        b_cb = self._add_buf(EN_pad * 64 * 2, MG_BUF_TRANSIENT)
+        b_ct = self._add_buf(EK_pad * 64 * 2, MG_BUF_TRANSIENT)
+        b_bn = self._add_buf(EW_pad * 64 * 2, MG_BUF_TRANSIENT)
+        b_bt = self._add_buf(EK_pad * 64 * 2, MG_BUF_TRANSIENT)
+        b_vd = self._add_buf(EN_pad * 64 * 2, MG_BUF_TRANSIENT)
+        b_BH = self._add_buf(E * A_dim * 32 * 4, MG_BUF_TRANSIENT)
+        b_ul = self._add_buf(E * N * 32 * 4, MG_BUF_TRANSIENT)
+        b_inp_fj = self._add_buf(M_fj_pad * 128 * 2, MG_BUF_TRANSIENT)
+        b_zt = self._add_buf(4 * E * N * 32 * 4, MG_BUF_TRANSIENT)
+        b_fj_gu = self._add_buf(M_fj_pad * 128 * 2, MG_BUF_TRANSIENT)
+        b_fj_hid = self._add_buf(M_fj_pad * 64 * 2, MG_BUF_TRANSIENT)
+        b_vj_raw = self._add_buf(M_fj_pad * 64 * 2, MG_BUF_TRANSIENT)
 
         self._add_op(_make_op(MG_OP_GRAPH_SLICE_NORM, in_bufs=(x_states[self.depth],), out_bufs=(b_hb, b_hn, b_ht), u=(E, N, Wn, J, K, D), f=(eps_n,)))
+        _zero_tail(b_hb, EN_tot, EN_pad, D)
+        _zero_tail(b_hn, E * Wn, EW_pad, D)
+        _zero_tail(b_ht, K_tot, EK_pad, D)
         self._add_op(_make_op(MG_OP_LINEAR, in_bufs=(b_hb, w["flow_cond_bot"]), out_bufs=(b_cb,), u=(EN_pad, 64, D)))
         self._add_op(_make_op(MG_OP_LINEAR, in_bufs=(b_ht, w["flow_cond_team"]), out_bufs=(b_ct,), u=(EK_pad, 64, D)))
         self._add_op(_make_op(MG_OP_LINEAR, in_bufs=(b_hn, w["basis_nav_proj"]), out_bufs=(b_bn,), u=(EW_pad, 64, D)))
@@ -1134,60 +1161,62 @@ class CompiledGraphFlowTrainer:
             u=(E | (N << 16), Wn | (J << 8) | (K << 16), M_fj_pad, self.buf_eps_tr | (self.buf_ent_meta << 16), self.buf_taus | (b_zt << 16)),
             f=(eps_n, eps_u),
         ))
+        _zero_tail(b_inp_fj, M_fj, M_fj_pad, 128)
         self._add_op(_make_op(MG_OP_LINEAR, in_bufs=(b_inp_fj, w["fj_w1"]), out_bufs=(b_fj_gu,), u=(M_fj_pad, 128, 128)))
         self._add_op(_make_op(MG_OP_MP_SWIGLU, in_bufs=(b_fj_gu,), out_bufs=(b_fj_hid,), u=(M_fj, 64, M_fj_pad, 1), f=(inv_silu,)))
+        _zero_tail(b_fj_hid, M_fj, M_fj_pad, 64)
         self._add_op(_make_op(MG_OP_LINEAR, in_bufs=(b_fj_hid, w["fj_w2"]), out_bufs=(b_vj_raw,), u=(M_fj_pad, 64, 64)))
 
-        # ======================== BACKWARD PASS ========================
-        bd_vj = self._add_buf(M_fj_pad * 64 * 2)
-        bd_fj_hid = self._add_buf(M_fj_pad * 64 * 2)
-        bd_fj_gu = self._add_buf(M_fj_pad * 128 * 2)
-        bd_inp_fj = self._add_buf(M_fj_pad * 128 * 2)
-        bd_cb = self._add_buf(EN_pad * 64 * 2)
-        bd_ct = self._add_buf(EK_pad * 64 * 2)
-        bd_bn = self._add_buf(EW_pad * 64 * 2)
-        bd_bt = self._add_buf(EK_pad * 64 * 2)
-        bd_vd = self._add_buf(EN_pad * 64 * 2)
-        bd_hb = self._add_buf(EN_pad * D * 2)
-        bd_hn = self._add_buf(EW_pad * D * 2)
-        bd_ht = self._add_buf(EK_pad * D * 2)
+        # ======================== BACKWARD PASS (transient gradients!) ========================
+        bd_vj = self._add_buf(M_fj_pad * 64 * 2, MG_BUF_TRANSIENT)
+        bd_fj_hid = self._add_buf(M_fj_pad * 64 * 2, MG_BUF_TRANSIENT)
+        bd_fj_gu = self._add_buf(M_fj_pad * 128 * 2, MG_BUF_TRANSIENT)
+        bd_inp_fj = self._add_buf(M_fj_pad * 128 * 2, MG_BUF_TRANSIENT)
+        bd_cb = self._add_buf(EN_pad * 64 * 2, MG_BUF_TRANSIENT)
+        bd_ct = self._add_buf(EK_pad * 64 * 2, MG_BUF_TRANSIENT)
+        bd_bn = self._add_buf(EW_pad * 64 * 2, MG_BUF_TRANSIENT)
+        bd_bt = self._add_buf(EK_pad * 64 * 2, MG_BUF_TRANSIENT)
+        bd_vd = self._add_buf(EN_pad * 64 * 2, MG_BUF_TRANSIENT)
+        bd_hb = self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_hn = self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_ht = self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT)
 
-        bd_x = self._add_buf(EM_pad * D * 2)
-        bd_x_prev = self._add_buf(EM_pad * D * 2)
-        bd_x_new = self._add_buf(EM_pad * D * 2)
-        bd_xm2 = self._add_buf(EM_pad * D * 2)
-        bd_xm = self._add_buf(EM_pad * D * 2)
-        bd_xg = self._add_buf(EM_pad * D * 2)
-        bd_xn = self._add_buf(EM_pad * D * 2)
-        bd_ffn_raw = self._add_buf(EM_pad * D * 2)
-        bd_hid = self._add_buf(EM_pad * H * 2)
-        bd_gu = self._add_buf(EM_pad * 2 * H * 2)
-        bd_dpp_raw = self._add_buf(EN_pad * D * 2)
-        bd_dpp_y = self._add_buf(EN_pad * D * 2)
-        bd_dpp_b = self._add_buf(EN_pad * 64 * 2)
-        bd_dpp_vn = self._add_buf(EN_pad * D * 2)
-        bd_dpp_vr = self._add_buf(EN_pad * D * 2)
-        bd_x_bot = self._add_buf(EN_pad * D * 2)
-        bd_gram_out = self._add_buf(EM_pad * D * 2)
-        bd_gram_in = self._add_buf(EM_pad * D * 2)
-        bd_glob = self._add_buf(EM_pad * D * 2)
-        bd_tb = self._add_buf(EK_pad * D * 2)
-        bd_tmut = self._add_buf(EK_pad * D * 2)
-        bd_tmut_raw = self._add_buf(EK_pad * D * 2)
-        bd_tin = self._add_buf(EK_pad * D * 2)
-        bd_tmixed = self._add_buf(EK_pad * D * 2)
-        bd_qt = self._add_buf(EK_pad * Rt * 2)
-        bd_kt = self._add_buf(EK_pad * Rt * 2)
-        bd_vt = self._add_buf(EK_pad * D * 2)
-        bd_vnorm = self._add_buf(EM_pad * D * 2)
-        bd_rnorm = self._add_buf(EM_pad * Rg * 2)
-        bd_vraw = self._add_buf(EM_pad * D * 2)
-        bd_rraw = self._add_buf(EM_pad * Rg * 2)
-        bd_nav_msg = self._add_buf(EW_pad * D * 2)
-        bd_nav_diff = self._add_buf(EW_pad * D * 2)
-        bd_v_nav = self._add_buf(EW_pad * D * 2)
-        bd_v_nav_raw = self._add_buf(EW_pad * D * 2)
-        bd_x_nav = self._add_buf(EW_pad * D * 2)
+        bd_x = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_x_prev = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_x_new = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_xm2 = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_xm = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_xg = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_xn = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_ffn_raw = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_hid = self._add_buf(EM_pad * H * 2, MG_BUF_TRANSIENT)
+        bd_gu = self._add_buf(EM_pad * 2 * H * 2, MG_BUF_TRANSIENT)
+        bd_dpp_raw = self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_dpp_y = self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_dpp_b = self._add_buf(EN_pad * 64 * 2, MG_BUF_TRANSIENT)
+        bd_dpp_vn = self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_dpp_vr = self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_x_bot = self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_gram_out = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_gram_in = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_glob = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_tb = self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_tmut = self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_tmut_raw = self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_tin = self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_tmixed = self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_qt = self._add_buf(EK_pad * Rt * 2, MG_BUF_TRANSIENT)
+        bd_kt = self._add_buf(EK_pad * Rt * 2, MG_BUF_TRANSIENT)
+        bd_vt = self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_vnorm = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_rnorm = self._add_buf(EM_pad * Rg * 2, MG_BUF_TRANSIENT)
+        bd_vraw = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_rraw = self._add_buf(EM_pad * Rg * 2, MG_BUF_TRANSIENT)
+        bd_nav_msg = self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_nav_diff = self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_v_nav = self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_v_nav_raw = self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_x_nav = self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT)
 
         # 1. Loss & Mealy-Jet head backward
         self._add_op(_make_op(
@@ -1205,12 +1234,18 @@ class CompiledGraphFlowTrainer:
                 bd_vd | (gw["dyn_action_proj"] << 16),
             ),
         ))
+        _zero_tail(bd_vj, M_fj, M_fj_pad, 64)
+        _zero_tail(bd_bn, E * Wn, EW_pad, 64)
+        _zero_tail(bd_bt, K_tot, EK_pad, 64)
+        _zero_tail(bd_vd, EN_tot, EN_pad, 64)
         self._add_op(_make_op(MG_OP_LINEAR_DW, in_bufs=(bd_vj, b_fj_hid), out_bufs=(gw["fj_w2"],), u=(64, 64, M_fj_pad, 1)))
         self._add_op(_make_op(MG_OP_LINEAR_DX, in_bufs=(bd_vj, w["fj_w2"]), out_bufs=(bd_fj_hid,), u=(M_fj_pad, 64, 64, 0)))
         self._add_op(_make_op(MG_OP_MP_SWIGLU_BWD, in_bufs=(b_fj_gu, bd_fj_hid), out_bufs=(bd_fj_gu,), u=(M_fj, 64, M_fj_pad), f=(inv_silu,)))
         self._add_op(_make_op(MG_OP_LINEAR_DW, in_bufs=(bd_fj_gu, b_inp_fj), out_bufs=(gw["fj_w1"],), u=(128, 128, M_fj_pad, 1)))
         self._add_op(_make_op(MG_OP_LINEAR_DX, in_bufs=(bd_fj_gu, w["fj_w1"]), out_bufs=(bd_inp_fj,), u=(M_fj_pad, 128, 128, 0)))
         self._add_op(_make_op(MG_OP_FLOW_COND_BWD, in_bufs=(b_cb, b_ct, bd_inp_fj, self.buf_ent_meta), out_bufs=(bd_cb, bd_ct), u=(E, N, M_ent, K), f=(eps_n,)))
+        _zero_tail(bd_cb, EN_tot, EN_pad, 64)
+        _zero_tail(bd_ct, K_tot, EK_pad, 64)
 
         # 2. Head linear dW & dX -> bd_hb, bd_hn, bd_ht
         self._add_op(_make_op(MG_OP_LINEAR_DW, in_bufs=(bd_cb, b_hb), out_bufs=(gw["flow_cond_bot"],), u=(64, D, EN_pad, 1)))
@@ -1230,11 +1265,11 @@ class CompiledGraphFlowTrainer:
         # 3. Reverse loop through depth blocks (ALL 10 wide linears dX + dW on M5 INT8@INT8 NAX!)
         cur_dx, nxt_dx = bd_x, bd_x_prev
         if S_mhc > 1:
-            b_mhc_graw = self._add_buf(self.depth * 24 * 4)
-            bd_X_cur = self._add_buf(S_mhc * EM_pad * D * 2)
-            bd_X_nxt = self._add_buf(S_mhc * EM_pad * D * 2)
-            bd_X_post = self._add_buf(S_mhc * EM_pad * D * 2)
-            bd_xin_post = self._add_buf(EM_pad * D * 2)
+            b_mhc_graw = self._add_buf(self.depth * 24 * 4, MG_BUF_TRANSIENT)
+            bd_X_cur = self._add_buf(S_mhc * EM_pad * D * 2, MG_BUF_TRANSIENT)
+            bd_X_nxt = self._add_buf(S_mhc * EM_pad * D * 2, MG_BUF_TRANSIENT)
+            bd_X_post = self._add_buf(S_mhc * EM_pad * D * 2, MG_BUF_TRANSIENT)
+            bd_xin_post = self._add_buf(EM_pad * D * 2, MG_BUF_TRANSIENT)
             self._add_op(_make_op(MG_OP_ZERO_F32, out_bufs=(b_mhc_graw,), u=(self.depth * 24,)))
             self._add_op(_make_op(
                 MG_OP_MHC_MIX_BWD,
@@ -1275,9 +1310,11 @@ class CompiledGraphFlowTrainer:
 
             # DPP bwd -> bd_xm (INT8@INT8 NAX dX + dW!)
             self._add_op(_make_op(MG_OP_DPP_GRAM_BWD, in_bufs=(a["x_mid"], a["dpp_raw"], bd_xm2, -1, self.buf_scalars), out_bufs=(bd_xm, bd_dpp_raw, self.buf_sc_grads), u=(E, N, M_ent, K, D, Rd, 2, (sc0 + 4) | ((sg0 + 4) << 16)), f=(eps_n, eps_l)))
+            _zero_tail(bd_dpp_raw, EN_tot, EN_pad, D)
             emit_i8_dw(bd_dpp_raw, a["dpp_y"], p + "dpp_out_proj", D, D, EN_pad)
             emit_i8_dx(bd_dpp_raw, p + "dpp_out_proj", bd_dpp_y, EN_pad, D, D, 0)
             self._add_op(_make_op(MG_OP_DPP_GRAM_BWD, in_bufs=(a["dpp_b_raw"], a["dpp_v_norm"], bd_dpp_y, self.buf_ent_meta), out_bufs=(bd_dpp_b, bd_dpp_vn), u=(E, N, M_ent, K, D, Rd, 1, 0), f=(eps_n, eps_l)))
+            _zero_tail(bd_dpp_b, EN_tot, EN_pad, 64)
             self._add_op(_make_op(MG_OP_MP_NORM_BWD, in_bufs=(a["dpp_v_raw"], bd_dpp_vn), out_bufs=(bd_dpp_vr,), u=(EN_tot, D, 0, EN_pad), f=(eps_n,)))
             emit_i8_dw(bd_dpp_b, a["x_bot"], p + "dpp_b_proj", 64, D, EN_pad, reuse_x_t=False)
             emit_i8_dw(bd_dpp_vr, a["x_bot"], p + "dpp_v_proj", D, D, EN_pad, reuse_x_t=True)
@@ -1296,6 +1333,9 @@ class CompiledGraphFlowTrainer:
             self._add_op(_make_op(MG_OP_LINEAR_DW, in_bufs=(bd_tmut_raw, a["t_mixed"]), out_bufs=(gw[p + "team_mutate_proj"],), u=(D, D, EK_pad, 1)))
             self._add_op(_make_op(MG_OP_LINEAR_DX, in_bufs=(bd_tmut_raw, w[p + "team_mutate_proj"]), out_bufs=(bd_tmixed,), u=(EK_pad, D, D, 0)))
             self._add_op(_make_op(MG_OP_CGT_RIVAL_BWD, in_bufs=(a["qt_raw"], a["kt_raw"], a["vt_raw"], bd_tmixed), out_bufs=(bd_qt, bd_kt, bd_vt), u=(E, K, D, Rt), f=(eps_n,)))
+            _zero_tail(bd_qt, K_tot, EK_pad, Rt)
+            _zero_tail(bd_kt, K_tot, EK_pad, Rt)
+            _zero_tail(bd_vt, K_tot, EK_pad, D)
             self._add_op(_make_op(MG_OP_LINEAR_DW, in_bufs=(bd_qt, a["t_in"]), out_bufs=(gw[p + "team_metric"],), u=(Rt, D, EK_pad, 1)))
             self._add_op(_make_op(MG_OP_LINEAR_DW, in_bufs=(bd_kt, a["t_in"]), out_bufs=(gw[p + "rival_metric"],), u=(Rt, D, EK_pad, 1)))
             self._add_op(_make_op(MG_OP_LINEAR_DW, in_bufs=(bd_vt, a["t_in"]), out_bufs=(gw[p + "team_val_proj"],), u=(D, D, EK_pad, 1)))
@@ -1318,6 +1358,7 @@ class CompiledGraphFlowTrainer:
 
             # Nav-graph mix bwd -> bd_xn (INT8@INT8 NAX dX + dW!)
             self._add_op(_make_op(MG_OP_NAV_GRAPH_MIX_BWD, in_bufs=(a["xn"], a["nav_msg"], bd_xg, -1, self.buf_bot_nid, self.buf_scalars), out_bufs=(bd_xn, bd_nav_msg, self.buf_sc_grads), u=(E, N, Wn, M_ent, D, 2, (sc0 + 0) | ((sg0 + 0) << 16), EM_pad), f=(eps_n, eps_l)))
+            _zero_tail(bd_nav_msg, E * Wn, EW_pad, D)
             emit_i8_dw(bd_nav_msg, a["nav_diff"], p + "nav_out_proj", D, D, EW_pad)
             emit_i8_dx(bd_nav_msg, p + "nav_out_proj", bd_nav_diff, EW_pad, D, D, 0)
             self._add_op(_make_op(MG_OP_NAV_GRAPH_MIX_BWD, in_bufs=(bd_nav_diff, -1, -1, self.buf_nav_kern), out_bufs=(bd_v_nav,), u=(E, N, Wn, M_ent, D, 1, 0, EW_pad)))
@@ -1357,11 +1398,11 @@ class CompiledGraphFlowTrainer:
             ))
 
         # 4. Encoder backward
-        bd_obs_enc = self._add_buf(EN_pad * D * 2)
-        bd_nav_enc = self._add_buf(EW_pad * D * 2)
-        bd_cart_enc = self._add_buf(EJ_pad * D * 2)
-        bd_team_enc = self._add_buf(EK_pad * D * 2)
-        bd_h_scr = self._add_buf(E * (Wn + K) * D * 4)
+        bd_obs_enc = self._add_buf(EN_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_nav_enc = self._add_buf(EW_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_cart_enc = self._add_buf(EJ_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_team_enc = self._add_buf(EK_pad * D * 2, MG_BUF_TRANSIENT)
+        bd_h_scr = self._add_buf(E * (Wn + K) * D * 4, MG_BUF_TRANSIENT)
         self._add_op(_make_op(
             MG_OP_GRAPH_EMBED_BWD,
             in_bufs=(b_obs_enc, b_nav_enc, b_cart_enc, b_team_enc, w["type_embed"], cur_dx),
@@ -1378,6 +1419,10 @@ class CompiledGraphFlowTrainer:
             ),
             f=(eps_n, eps_l),
         ))
+        _zero_tail(bd_obs_enc, EN_tot, EN_pad, D)
+        _zero_tail(bd_nav_enc, E * Wn, EW_pad, D)
+        _zero_tail(bd_cart_enc, E * J, EJ_pad, D)
+        _zero_tail(bd_team_enc, K_tot, EK_pad, D)
         self._add_op(_make_op(MG_OP_LINEAR_DW, in_bufs=(bd_obs_enc, b_obs_pre), out_bufs=(gw["enc_obs"],), u=(D, 128, EN_pad, 1)))
         self._add_op(_make_op(MG_OP_LINEAR_DW, in_bufs=(bd_nav_enc, b_nav_pre), out_bufs=(gw["enc_nav"],), u=(D, 64, EW_pad, 1)))
         self._add_op(_make_op(MG_OP_LINEAR_DW, in_bufs=(bd_cart_enc, b_cart_pre), out_bufs=(gw["enc_cart"],), u=(D, 64, EJ_pad, 1)))
