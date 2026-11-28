@@ -13,10 +13,11 @@ extern "C" {
    token during multi-step autoregressive decode. */
 
 enum mesh_graph_buf_kind {
-  MG_BUF_WEIGHT = 0, /* static parameter/constant (borrowed zero-copy if 16 KiB aligned, else 1x upload) */
-  MG_BUF_ARENA  = 1, /* static shared Metal activation arena (sub-allocated via MG_BUF_VIEW) */
-  MG_BUF_STATE  = 2, /* persistent input/output/KV-cache buffer (host-accessible zero-copy view) */
-  MG_BUF_VIEW   = 3  /* zero-copy view into parent buffer at parent_offset (access by view) */
+  MG_BUF_WEIGHT    = 0, /* static parameter/constant (borrowed zero-copy if 16 KiB aligned, else 1x upload) */
+  MG_BUF_ARENA     = 1, /* static shared Metal activation arena (sub-allocated via MG_BUF_VIEW) */
+  MG_BUF_STATE     = 2, /* persistent input/output/KV-cache buffer (host-accessible zero-copy view) */
+  MG_BUF_VIEW      = 3, /* zero-copy view into parent buffer at parent_offset (access by view) */
+  MG_BUF_TRANSIENT = 4  /* compiler-aliased transient intermediate (lifetime-colored into shared MTLHeap) */
 };
 
 enum mesh_graph_dtype {
@@ -157,8 +158,41 @@ double        mesh_graph_run_fused(mesh_graph_t *g, uint32_t n_steps, uint32_t w
 void         *mesh_graph_submit_step(mesh_graph_t *g, uint32_t step_idx);
 void          mesh_graph_wait_step(void *cb_token);
 
-void          mesh_graph_barrier(mesh_graph_t *g);
+int           mesh_graph_barrier(mesh_graph_t *g);
 uint32_t      mesh_graph_node_id(mesh_graph_t *g);
+
+/* Zero-TCP /mesh0 point-to-point RDMA endpoint (one-sided BULK8 mesh_write + bounded liveness). */
+typedef struct mesh_ep mesh_ep_t;
+
+struct mesh_ep_cfg {
+  uint32_t max_msg_bytes; /* max payload bytes per message (e.g. 16 MiB) */
+  uint32_t timeout_ms;    /* default bounded wait timeout in ms (e.g. 5000) */
+  uint32_t is_server;     /* 1 = service hub inbox, 0 = client inbox (enables same-node loopback!) */
+  uint32_t slot_hint;     /* sender slot 0..7 (e.g. rank); 0xFFFFFFFF = auto from node_id */
+};
+
+struct mesh_ep_msg {
+  uint64_t seq;
+  uint32_t src_node;
+  uint32_t tag;
+  uint32_t bytes;
+  uint32_t flags;
+};
+
+mesh_ep_t    *mesh_ep_open(const char *service_name, const struct mesh_ep_cfg *cfg);
+void          mesh_ep_close(mesh_ep_t *ep);
+int           mesh_ep_local_node(mesh_ep_t *ep, uint32_t *out_node);
+int           mesh_ep_discover(mesh_ep_t *ep, uint32_t *out_nodes, uint32_t cap, uint32_t *out_count);
+int           mesh_ep_find_server(mesh_ep_t *ep, uint32_t *out_server_node, uint32_t timeout_ms);
+int           mesh_ep_peer_alive(mesh_ep_t *ep, uint32_t node_id);
+int           mesh_ep_send(mesh_ep_t *ep, uint32_t dst_node, uint32_t tag,
+                           const void *data, uint32_t bytes, uint32_t timeout_ms);
+int           mesh_ep_recv(mesh_ep_t *ep, struct mesh_ep_msg *out_msg,
+                           void *out_buf, uint32_t out_cap, uint32_t timeout_ms);
+int           mesh_ep_rpc(mesh_ep_t *ep, uint32_t dst_node, uint32_t tag,
+                          const void *req_data, uint32_t req_bytes,
+                          void *resp_buf, uint32_t resp_cap,
+                          struct mesh_ep_msg *out_resp, uint32_t timeout_ms);
 
 /* Multi-threaded Philox4x32 + Modified Gram-Schmidt orthogonalized team+bot noise [B*G, N, d_e]. */
 void          mesh_sample_ortho_noise_f32(uint64_t seed, int32_t B, int32_t G, int32_t N, int32_t d_e,

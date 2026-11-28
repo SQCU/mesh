@@ -5,18 +5,16 @@
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
-#include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -71,26 +69,49 @@ inline uint64_t hdr_data_off(const struct hdr *m) { return *(const uint64_t *)((
 inline uint64_t hdr_length(const struct hdr *m) { return *(const uint64_t *)((const uint8_t *)m + 96); }
 inline uint64_t now_ns() { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 
-int send_all(int fd, const void *buf, size_t n) {
-  const uint8_t *p = static_cast<const uint8_t *>(buf);
-  while (n) {
-    ssize_t k = send(fd, p, n, 0);
-    if (k <= 0) return -1;
-    p += k;
-    n -= static_cast<size_t>(k);
+constexpr uint32_t kSvcSlotBase  = MESH_TABLE - 8192u; /* 128 service buckets x 32 slots for mesh_ep_* */
+constexpr uint32_t kBootSlotBase = MESH_TABLE - 4096u; /* 128 comm_id buckets x 32 slots for /mesh0 rendezvous */
+
+inline uint64_t fnv1a64(const char *s) {
+  uint64_t h = 14695981039346656037ull;
+  if (!s) return h;
+  while (*s) {
+    h ^= static_cast<uint8_t>(*s++);
+    h *= 1099511628211ull;
   }
-  return 0;
+  return h;
 }
 
-int recv_all(int fd, void *buf, size_t n) {
-  uint8_t *p = static_cast<uint8_t *>(buf);
-  while (n) {
-    ssize_t k = recv(fd, p, n, 0);
-    if (k <= 0) return -1;
-    p += k;
-    n -= static_cast<size_t>(k);
+inline uint32_t mesh0_page_index(const struct mesh_ctx *ctx, const void *ptr) {
+  const uint8_t *base = reinterpret_cast<const uint8_t *>(ctx->M) + hdr_data_off(ctx->M);
+  return static_cast<uint32_t>((reinterpret_cast<const uint8_t *>(ptr) - base) / MESH_PAGE_BYTES);
+}
+
+static bool mesh0_node_is_alive(struct mesh_ctx *ctx, uint32_t self_node, uint32_t target_node) {
+  if (target_node == self_node) return true;
+  struct mesh_reach reach[8] = {};
+  const uint32_t nr = mesh_nodes_reached(ctx->M, reach, 8);
+  for (uint32_t i = 0; i < nr; i++) {
+    if (reach[i].node == target_node) return true;
   }
-  return 0;
+  return false;
+}
+
+static int mesh0_send_1page(struct mesh_ctx *ctx, uint32_t dst_node, uint32_t dst_index,
+                            const void *payload, uint32_t bytes) {
+  if (bytes > MESH_PAGE_BYTES) return -EINVAL;
+  uint32_t page = MESH_PAGE_NONE;
+  if (mesh_alloc(ctx, 1, 1, nullptr, &page) != 0 || page == MESH_PAGE_NONE) return -ENOMEM;
+  void *dst = mesh_page_ptr(ctx, page);
+  if (bytes) memcpy(dst, payload, bytes);
+  struct mesh_xfer x{};
+  x.src_page = page;
+  x.bytes = bytes;
+  x.dst_node = dst_node;
+  x.dst_index = dst_index;
+  int rc = mesh_write(ctx, &x, 1);
+  mesh_release(ctx, page);
+  return rc == 0 ? 0 : -rc;
 }
 
 struct BufSlot {
@@ -2308,8 +2329,10 @@ struct mesh_graph {
   int default_wire = MG_WIRE_AUTO;
   struct mesh_ctx ctx{};
   bool attached = false;
-  int listen_fd = -1;
-  int peer_fd[kMaxRanks] = {-1, -1, -1, -1, -1, -1, -1, -1};
+  uint64_t comm_hash = 0;
+  uint32_t boot_base = kBootSlotBase;
+  uint32_t boot_ag_seq = 0;
+  uint32_t boot_bar_seq = 0;
   uint32_t my_node = 0;
   uint32_t nodes[kMaxRanks] = {};
 
@@ -2331,11 +2354,15 @@ struct mesh_graph {
   Doorbell *db = nullptr;
   id<MTLBuffer> counter_buf = nil; // [0..4095]: pub_done (64x64B), [4096..8191]: ret_done
 
-  uint64_t db_encode_seq = 0;
+  std::atomic<uint64_t> db_encode_seq{0};
   std::atomic<uint64_t> pub_head{0};
   std::atomic<uint64_t> ret_head{0};
   std::atomic<uint64_t> active_until_ns{0};
+  std::atomic<uint64_t> metal_submitted{0};
+  std::atomic<uint64_t> metal_completed{0};
   std::atomic<bool> stop_worker{false};
+  std::mutex worker_mu;
+  std::condition_variable worker_cv;
   std::thread worker;
 
   std::vector<BufSlot> bufs;
@@ -2444,85 +2471,222 @@ static id<MTLComputePipelineState> get_pso(mesh_graph *g, id<MTLLibrary> lib, co
   }
 }
 
-static int bootstrap_allgather(mesh_graph *g, const void *sendbuf, void *recvbuf, size_t nbytes) {
-  if (g->world_size <= 1) {
-    memcpy(recvbuf, sendbuf, nbytes);
-    return 0;
+struct BootJoinMsg {
+  uint32_t magic;
+  uint32_t rank;
+  uint64_t comm_hash;
+  uint32_t node_id;
+  uint32_t pad;
+};
+
+struct BootAgMsg {
+  uint32_t magic;
+  uint32_t seq;
+  uint64_t comm_hash;
+  uint32_t rank;
+  uint32_t chunk_idx;
+  uint32_t n_chunks;
+  uint32_t n_bytes;
+  uint8_t  data[4064];
+};
+static_assert(sizeof(BootAgMsg) == 4096, "BootAgMsg fits 1 page");
+
+struct BootAckMsg {
+  uint32_t magic;
+  uint32_t seq;
+  uint64_t comm_hash;
+  uint32_t from_rank;
+  uint32_t chunk_idx;
+};
+
+constexpr uint32_t kBootJoinMagic = 0x4D474A4Eu; /* MGJN */
+constexpr uint32_t kBootAgMagic   = 0x4D474147u; /* MGAG */
+constexpr uint32_t kBootAckMagic  = 0x4D47414Bu; /* MGAK */
+constexpr uint32_t kBootBarMagic  = 0x4D474252u; /* MGBR */
+
+static int mesh0_bootstrap_join(mesh_graph *g, const char *comm_id, uint32_t timeout_ms = 20000u) {
+  if (g->world_size <= 1) return 0;
+  const char *cid = (comm_id && *comm_id) ? comm_id : "default";
+  g->comm_hash = fnv1a64(cid);
+  g->boot_base = kBootSlotBase + static_cast<uint32_t>((g->comm_hash % 128ull) * 32ull);
+
+  /* Clear our local boot slots [0..31] before announcing so stale runs cannot confuse us. */
+  uint32_t clear_idx[32];
+  for (uint32_t i = 0; i < 32u; i++) clear_idx[i] = g->boot_base + i;
+  mesh_clear_indices(&g->ctx, clear_idx, 32u);
+
+  BootJoinMsg jm{};
+  jm.magic = kBootJoinMagic;
+  jm.rank = static_cast<uint32_t>(g->rank);
+  jm.comm_hash = g->comm_hash;
+  jm.node_id = g->my_node;
+
+  bool seen[kMaxRanks] = {};
+  seen[g->rank] = true;
+  g->nodes[g->rank] = g->my_node;
+  int n_seen = 1;
+
+  const uint64_t deadline = now_ns() + static_cast<uint64_t>(timeout_ms) * 1000000ull;
+  uint64_t next_bcast = 0;
+  while (n_seen < g->world_size) {
+    const uint64_t now = now_ns();
+    if (now >= deadline) {
+      fprintf(stderr, "mesh-graph: /mesh0 bootstrap timeout (%d/%d ranks joined on '%s')\n", n_seen, g->world_size, cid);
+      return -ETIMEDOUT;
+    }
+    if (now >= next_bcast) {
+      struct mesh_reach reach[8] = {};
+      const uint32_t nr = mesh_nodes_reached(g->ctx.M, reach, 8);
+      for (uint32_t i = 0; i < nr; i++) {
+        mesh0_send_1page(&g->ctx, reach[i].node, g->boot_base + static_cast<uint32_t>(g->rank), &jm, sizeof(jm));
+      }
+      next_bcast = now + 20000000ull; /* re-announce every 20 ms until all peers arrive */
+    }
+    for (int r = 0; r < g->world_size; r++) {
+      if (seen[r]) continue;
+      struct mesh_entry_info ei{};
+      if (mesh_entry(&g->ctx, g->boot_base + static_cast<uint32_t>(r), &ei) == 0 &&
+          ei.data && ei.bytes >= sizeof(BootJoinMsg)) {
+        const BootJoinMsg *rm = static_cast<const BootJoinMsg *>(ei.data);
+        if (rm->magic == kBootJoinMagic && rm->comm_hash == g->comm_hash && rm->rank == static_cast<uint32_t>(r)) {
+          g->nodes[r] = rm->node_id;
+          seen[r] = true;
+          n_seen++;
+        }
+      }
+    }
+    if (n_seen < g->world_size) usleep(200);
   }
-  uint8_t *rb = static_cast<uint8_t *>(recvbuf);
-  if (g->rank == 0) {
-    memcpy(rb, sendbuf, nbytes);
-    for (int r = 1; r < g->world_size; r++) {
-      if (recv_all(g->peer_fd[r], rb + static_cast<size_t>(r) * nbytes, nbytes) != 0) return -1;
-    }
-    for (int r = 1; r < g->world_size; r++) {
-      if (send_all(g->peer_fd[r], rb, static_cast<size_t>(g->world_size) * nbytes) != 0) return -1;
-    }
-  } else {
-    if (send_all(g->peer_fd[0], sendbuf, nbytes) != 0) return -1;
-    if (recv_all(g->peer_fd[0], rb, static_cast<size_t>(g->world_size) * nbytes) != 0) return -1;
+  /* Final confirmation broadcast so late joiners receive our JOIN too. */
+  for (int r = 0; r < g->world_size; r++) {
+    if (r == g->rank) continue;
+    mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + static_cast<uint32_t>(g->rank), &jm, sizeof(jm));
   }
   return 0;
 }
 
-static int bootstrap_connect(mesh_graph *g, const char *comm_id) {
-  if (g->world_size <= 1) return 0;
-  std::string host = "127.0.0.1";
-  int port = 29700;
-  if (comm_id && *comm_id) {
-    std::string s(comm_id);
-    auto col = s.rfind(':');
-    if (col != std::string::npos) {
-      host = s.substr(0, col);
-      port = std::stoi(s.substr(col + 1));
-    }
+static int mesh0_barrier_impl(mesh_graph *g, uint32_t timeout_ms = 15000u) {
+  if (!g || g->world_size <= 1) return 0;
+  const uint32_t seq = ++g->boot_bar_seq;
+  BootAckMsg bm{};
+  bm.magic = kBootBarMagic;
+  bm.seq = seq;
+  bm.comm_hash = g->comm_hash;
+  bm.from_rank = static_cast<uint32_t>(g->rank);
+  bm.chunk_idx = 0;
+
+  for (int r = 0; r < g->world_size; r++) {
+    if (r == g->rank) continue;
+    if (!mesh0_node_is_alive(&g->ctx, g->my_node, g->nodes[r])) return -EHOSTDOWN;
+    int rc = mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + 24u + static_cast<uint32_t>(g->rank), &bm, sizeof(bm));
+    if (rc != 0) return rc;
   }
-  if (g->rank == 0) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    int yes = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || listen(fd, 32) != 0) {
-      close(fd);
-      return -1;
-    }
-    g->listen_fd = fd;
-    for (int k = 1; k < g->world_size; k++) {
-      int cfd = accept(fd, nullptr, nullptr);
-      if (cfd < 0) return -1;
-      int one = 1;
-      setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-      uint32_t pr = 0;
-      if (recv_all(cfd, &pr, sizeof(pr)) != 0 || pr == 0 || pr >= static_cast<uint32_t>(g->world_size)) {
-        close(cfd);
-        return -1;
+
+  bool got[kMaxRanks] = {};
+  got[g->rank] = true;
+  int n_got = 1;
+  const uint64_t deadline = now_ns() + static_cast<uint64_t>(timeout_ms) * 1000000ull;
+  uint64_t next_health = now_ns() + 250000000ull;
+  while (n_got < g->world_size) {
+    for (int r = 0; r < g->world_size; r++) {
+      if (got[r]) continue;
+      const uint32_t idx = g->boot_base + 24u + static_cast<uint32_t>(r);
+      struct mesh_entry_info ei{};
+      if (mesh_entry(&g->ctx, idx, &ei) == 0 && ei.data && ei.bytes >= sizeof(BootAckMsg)) {
+        const BootAckMsg *am = static_cast<const BootAckMsg *>(ei.data);
+        if (am->magic == kBootBarMagic && am->comm_hash == g->comm_hash && am->seq == seq && am->from_rank == static_cast<uint32_t>(r)) {
+          got[r] = true;
+          n_got++;
+        }
       }
-      g->peer_fd[pr] = cfd;
     }
-  } else {
-    addrinfo hints{}, *res = nullptr;
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    const std::string pstr = std::to_string(port);
-    if (getaddrinfo(host.c_str(), pstr.c_str(), &hints, &res) != 0 || !res) return -1;
-    int fd = -1;
-    for (int attempt = 0; attempt < 200; attempt++) {
-      fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-      if (fd >= 0 && connect(fd, res->ai_addr, res->ai_addrlen) == 0) break;
-      if (fd >= 0) { close(fd); fd = -1; }
-      usleep(25000);
+    if (n_got >= g->world_size) break;
+    const uint64_t now = now_ns();
+    if (now >= deadline) return -ETIMEDOUT;
+    if (now >= next_health) {
+      for (int r = 0; r < g->world_size; r++) {
+        if (!got[r] && !mesh0_node_is_alive(&g->ctx, g->my_node, g->nodes[r])) return -EHOSTDOWN;
+      }
+      next_health = now + 250000000ull;
     }
-    freeaddrinfo(res);
-    if (fd < 0) return -1;
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    uint32_t r = static_cast<uint32_t>(g->rank);
-    if (send_all(fd, &r, sizeof(r)) != 0) { close(fd); return -1; }
-    g->peer_fd[0] = fd;
+    usleep(50);
+  }
+  return 0;
+}
+
+static int mesh0_allgather(mesh_graph *g, const void *sendbuf, void *recvbuf, size_t nbytes, uint32_t timeout_ms = 20000u) {
+  if (g->world_size <= 1) {
+    memcpy(recvbuf, sendbuf, nbytes);
+    return 0;
+  }
+  const uint32_t seq = ++g->boot_ag_seq;
+  constexpr size_t kChunk = sizeof(BootAgMsg::data);
+  const uint32_t n_chunks = static_cast<uint32_t>((nbytes + kChunk - 1u) / kChunk);
+  const uint8_t *sb = static_cast<const uint8_t *>(sendbuf);
+  uint8_t *rb = static_cast<uint8_t *>(recvbuf);
+  memcpy(rb + static_cast<size_t>(g->rank) * nbytes, sb, nbytes);
+
+  const uint64_t deadline = now_ns() + static_cast<uint64_t>(timeout_ms) * 1000000ull;
+  for (uint32_t ch = 0; ch < n_chunks; ch++) {
+    const size_t off = static_cast<size_t>(ch) * kChunk;
+    const size_t nb = std::min(kChunk, nbytes - off);
+    BootAgMsg msg{};
+    msg.magic = kBootAgMagic;
+    msg.seq = seq;
+    msg.comm_hash = g->comm_hash;
+    msg.rank = static_cast<uint32_t>(g->rank);
+    msg.chunk_idx = ch;
+    msg.n_chunks = n_chunks;
+    msg.n_bytes = static_cast<uint32_t>(nb);
+    memcpy(msg.data, sb + off, nb);
+
+    for (int r = 0; r < g->world_size; r++) {
+      if (r == g->rank) continue;
+      if (!mesh0_node_is_alive(&g->ctx, g->my_node, g->nodes[r])) return -EHOSTDOWN;
+      int rc = mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + 8u + static_cast<uint32_t>(g->rank),
+                                &msg, static_cast<uint32_t>(offsetof(BootAgMsg, data) + nb));
+      if (rc != 0) return rc;
+    }
+
+    bool got_data[kMaxRanks] = {};
+    bool got_ack[kMaxRanks] = {};
+    got_data[g->rank] = true;
+    got_ack[g->rank] = true;
+    int n_data = 1, n_ack = 1;
+    while (n_data < g->world_size || n_ack < g->world_size) {
+      if (now_ns() >= deadline) return -ETIMEDOUT;
+      for (int r = 0; r < g->world_size; r++) {
+        if (!got_data[r]) {
+          const uint32_t didx = g->boot_base + 8u + static_cast<uint32_t>(r);
+          struct mesh_entry_info ei{};
+          if (mesh_entry(&g->ctx, didx, &ei) == 0 && ei.data && ei.bytes >= offsetof(BootAgMsg, data)) {
+            const BootAgMsg *dm = static_cast<const BootAgMsg *>(ei.data);
+            if (dm->magic == kBootAgMagic && dm->comm_hash == g->comm_hash &&
+                dm->seq == seq && dm->chunk_idx == ch && dm->rank == static_cast<uint32_t>(r)) {
+              const size_t cnb = std::min<size_t>(dm->n_bytes, nbytes - off);
+              memcpy(rb + static_cast<size_t>(r) * nbytes + off, dm->data, cnb);
+              got_data[r] = true;
+              n_data++;
+              BootAckMsg ack{kBootAckMagic, seq, g->comm_hash, static_cast<uint32_t>(g->rank), ch};
+              mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + 16u + static_cast<uint32_t>(g->rank), &ack, sizeof(ack));
+            }
+          }
+        }
+        if (!got_ack[r]) {
+          const uint32_t aidx = g->boot_base + 16u + static_cast<uint32_t>(r);
+          struct mesh_entry_info ei{};
+          if (mesh_entry(&g->ctx, aidx, &ei) == 0 && ei.data && ei.bytes >= sizeof(BootAckMsg)) {
+            const BootAckMsg *am = static_cast<const BootAckMsg *>(ei.data);
+            if (am->magic == kBootAckMagic && am->comm_hash == g->comm_hash &&
+                am->seq == seq && am->chunk_idx == ch && am->from_rank == static_cast<uint32_t>(r)) {
+              got_ack[r] = true;
+              n_ack++;
+            }
+          }
+        }
+      }
+      if (n_data < g->world_size || n_ack < g->world_size) usleep(25);
+    }
   }
   return 0;
 }
@@ -2647,14 +2811,19 @@ static void worker_fn(mesh_graph *g) {
     } else if (now_ns() < g->active_until_ns.load(std::memory_order_relaxed)) {
       asm volatile("yield");
     } else {
-      usleep(25);
+      /* Zero-CPU park when no doorbells are pending (eliminates 40k syscalls/s idle spin!). */
+      std::unique_lock<std::mutex> lk(g->worker_mu);
+      g->worker_cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+        return g->stop_worker.load(std::memory_order_acquire) ||
+               g->db_encode_seq.load(std::memory_order_acquire) > rhead;
+      });
     }
   }
 }
 
 static uint32_t alloc_db(mesh_graph *g, uint32_t kind, uint32_t cid, uint32_t g_slot,
                          uint32_t n_pages, uint32_t last_bytes, uint8_t red_op, uint64_t &out_seq) {
-  const uint64_t seq = ++g->db_encode_seq;
+  const uint64_t seq = g->db_encode_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
   while (seq - g->ret_head.load(std::memory_order_acquire) >= kDbRingSize - 4) usleep(10);
   const uint32_t slot = static_cast<uint32_t>((seq - 1) & kDbRingMask);
   Doorbell &d = g->db[slot];
@@ -2669,6 +2838,7 @@ static uint32_t alloc_db(mesh_graph *g, uint32_t kind, uint32_t cid, uint32_t g_
   std::atomic_thread_fence(std::memory_order_release);
   out_seq = seq;
   g->active_until_ns.store(now_ns() + 25000000ull, std::memory_order_release);
+  g->worker_cv.notify_one();
   return slot;
 }
 
@@ -4549,108 +4719,113 @@ static id<MTLCommandBuffer> encode_step(mesh_graph *g, uint32_t step_idx) {
 extern "C" {
 
 mesh_graph_t *mesh_graph_create(int world_size, int rank, const char *comm_id, int default_wire_mode) {
-  auto *g = new mesh_graph();
-  g->world_size = world_size < 1 ? 1 : world_size;
-  g->rank = rank;
-  g->default_wire = default_wire_mode;
+  @autoreleasepool {
+    auto *g = new mesh_graph();
+    g->world_size = world_size < 1 ? 1 : world_size;
+    g->rank = rank;
+    g->default_wire = default_wire_mode;
 
-  SharedMetalCtx &sc = shared_metal();
-  if (!init_shared_metal(sc)) {
-    delete g;
-    return nullptr;
-  }
-  g->dev = sc.dev;
-  g->q = sc.q;
-  g->lib_core = sc.lib_core;
-  g->lib_gemm = sc.lib_gemm;
-  g->lib_simdt = sc.lib_simdt;
-  g->lib_simdt_bwd = sc.lib_simdt_bwd;
-  g->lib_opt = sc.lib_opt;
-  g->lib_graphflow = sc.lib_graphflow;
-
-  if (g->world_size > 1) {
-    if (mesh_attach(&g->ctx) != 0) {
-      fprintf(stderr, "mesh-graph: mesh_attach(/mesh0) failed\n");
+    SharedMetalCtx &sc = shared_metal();
+    if (!init_shared_metal(sc)) {
       delete g;
       return nullptr;
     }
-    g->attached = true;
-    g->my_node = hdr_node(g->ctx.M);
-    if (bootstrap_connect(g, comm_id) != 0 || bootstrap_allgather(g, &g->my_node, g->nodes, sizeof(uint32_t)) != 0) {
-      fprintf(stderr, "mesh-graph: bootstrap failed\n");
-      mesh_graph_destroy(g);
-      return nullptr;
+    g->dev = sc.dev;
+    g->q = sc.q;
+    g->lib_core = sc.lib_core;
+    g->lib_gemm = sc.lib_gemm;
+    g->lib_simdt = sc.lib_simdt;
+    g->lib_simdt_bwd = sc.lib_simdt_bwd;
+    g->lib_opt = sc.lib_opt;
+    g->lib_graphflow = sc.lib_graphflow;
+
+    if (g->world_size > 1) {
+      if (mesh_attach(&g->ctx) != 0) {
+        fprintf(stderr, "mesh-graph: mesh_attach(/mesh0) failed\n");
+        delete g;
+        return nullptr;
+      }
+      g->attached = true;
+      g->my_node = hdr_node(g->ctx.M);
+      if (mesh0_bootstrap_join(g, comm_id, 20000u) != 0) {
+        fprintf(stderr, "mesh-graph: /mesh0 bootstrap failed\n");
+        mesh_graph_destroy(g);
+        return nullptr;
+      }
+      const uintptr_t t_addr = reinterpret_cast<uintptr_t>(g->ctx.M) + static_cast<uintptr_t>(hdr_table_off(g->ctx.M));
+      const uintptr_t t_aln = t_addr & ~static_cast<uintptr_t>(16383u);
+      const size_t t_bytes = ((static_cast<size_t>(hdr_entries(g->ctx.M)) * 8u + (t_addr - t_aln) + 16383u) & ~static_cast<size_t>(16383u));
+      g->table_bias = static_cast<NSUInteger>(t_addr - t_aln);
+      g->table_buf = [g->dev newBufferWithBytesNoCopy:reinterpret_cast<void *>(t_aln)
+                                              length:t_bytes
+                                             options:MTLResourceStorageModeShared
+                                         deallocator:nil];
+
+      const uintptr_t d_addr = reinterpret_cast<uintptr_t>(g->ctx.M) + static_cast<uintptr_t>(hdr_data_off(g->ctx.M));
+      const uintptr_t d_aln = d_addr & ~static_cast<uintptr_t>(16383u);
+      const uintptr_t d_end = reinterpret_cast<uintptr_t>(g->ctx.M) + static_cast<uintptr_t>(hdr_length(g->ctx.M));
+      const size_t d_bytes = (d_end > d_aln) ? (static_cast<size_t>(d_end - d_aln) & ~static_cast<size_t>(16383u)) : 0u;
+      g->arena_bias = static_cast<NSUInteger>(d_addr - d_aln);
+      g->arena_buf = [g->dev newBufferWithBytesNoCopy:reinterpret_cast<void *>(d_aln)
+                                              length:d_bytes
+                                             options:MTLResourceStorageModeShared
+                                         deallocator:nil];
+
+      g->db_buf = [g->dev newBufferWithLength:kDbRingSize * sizeof(Doorbell) options:MTLResourceStorageModeShared];
+      g->db = static_cast<Doorbell *>([g->db_buf contents]);
+      memset(g->db, 0, kDbRingSize * sizeof(Doorbell));
+      g->counter_buf = [g->dev newBufferWithLength:8192 options:MTLResourceStorageModeShared];
+      memset([g->counter_buf contents], 0, 8192);
+      g->stop_worker.store(false);
+      g->worker = std::thread(worker_fn, g);
     }
-    const uintptr_t t_addr = reinterpret_cast<uintptr_t>(g->ctx.M) + static_cast<uintptr_t>(hdr_table_off(g->ctx.M));
-    const uintptr_t t_aln = t_addr & ~static_cast<uintptr_t>(16383u);
-    const size_t t_bytes = ((static_cast<size_t>(hdr_entries(g->ctx.M)) * 8u + (t_addr - t_aln) + 16383u) & ~static_cast<size_t>(16383u));
-    g->table_bias = static_cast<NSUInteger>(t_addr - t_aln);
-    g->table_buf = [g->dev newBufferWithBytesNoCopy:reinterpret_cast<void *>(t_aln)
-                                            length:t_bytes
-                                           options:MTLResourceStorageModeShared
-                                       deallocator:nil];
-
-    const uintptr_t d_addr = reinterpret_cast<uintptr_t>(g->ctx.M) + static_cast<uintptr_t>(hdr_data_off(g->ctx.M));
-    const uintptr_t d_aln = d_addr & ~static_cast<uintptr_t>(16383u);
-    const uintptr_t d_end = reinterpret_cast<uintptr_t>(g->ctx.M) + static_cast<uintptr_t>(hdr_length(g->ctx.M));
-    const size_t d_bytes = (d_end > d_aln) ? (static_cast<size_t>(d_end - d_aln) & ~static_cast<size_t>(16383u)) : 0u;
-    g->arena_bias = static_cast<NSUInteger>(d_addr - d_aln);
-    g->arena_buf = [g->dev newBufferWithBytesNoCopy:reinterpret_cast<void *>(d_aln)
-                                            length:d_bytes
-                                           options:MTLResourceStorageModeShared
-                                       deallocator:nil];
-
-    g->db_buf = [g->dev newBufferWithLength:kDbRingSize * sizeof(Doorbell) options:MTLResourceStorageModeShared];
-    g->db = static_cast<Doorbell *>([g->db_buf contents]);
-    memset(g->db, 0, kDbRingSize * sizeof(Doorbell));
-    g->counter_buf = [g->dev newBufferWithLength:8192 options:MTLResourceStorageModeShared];
-    memset([g->counter_buf contents], 0, 8192);
-    g->stop_worker.store(false);
-    g->worker = std::thread(worker_fn, g);
+    return g;
   }
-  return g;
 }
 
 int mesh_graph_add_buffer(mesh_graph_t *g, uint64_t nbytes, int kind,
                           const void *init_data, int parent_buf, uint64_t parent_off) {
-  BufSlot b{};
-  b.nbytes = nbytes;
-  b.kind = kind;
-  if (kind == MG_BUF_VIEW) {
-    const BufSlot &p = g->bufs.at(static_cast<size_t>(parent_buf));
-    b.mtl = p.mtl;
-    b.off = p.off + static_cast<NSUInteger>(parent_off);
-    b.host_ptr = p.host_ptr ? (static_cast<uint8_t *>(p.host_ptr) + parent_off) : nullptr;
-  } else {
-    const size_t alloc_bytes = std::max<size_t>(static_cast<size_t>(nbytes), 64u);
-    // Zero-copy borrow if 16 KiB-aligned weight pointer & 16 KiB multiple length; else single shared upload!
-    if (kind == MG_BUF_WEIGHT && init_data &&
-        (reinterpret_cast<uintptr_t>(init_data) & 16383u) == 0 &&
-        (alloc_bytes & 16383u) == 0) {
-      b.mtl = [g->dev newBufferWithBytesNoCopy:const_cast<void *>(init_data)
-                                        length:alloc_bytes
-                                       options:MTLResourceStorageModeShared
-                                   deallocator:nil];
+  @autoreleasepool {
+    BufSlot b{};
+    b.nbytes = nbytes;
+    b.kind = kind;
+    if (kind == MG_BUF_VIEW) {
+      const BufSlot &p = g->bufs.at(static_cast<size_t>(parent_buf));
+      b.mtl = p.mtl;
+      b.off = p.off + static_cast<NSUInteger>(parent_off);
+      b.host_ptr = p.host_ptr ? (static_cast<uint8_t *>(p.host_ptr) + parent_off) : nullptr;
+    } else {
+      const size_t alloc_bytes = std::max<size_t>(static_cast<size_t>(nbytes), 64u);
+      if (kind == MG_BUF_WEIGHT && init_data &&
+          (reinterpret_cast<uintptr_t>(init_data) & 16383u) == 0 &&
+          (alloc_bytes & 16383u) == 0) {
+        b.mtl = [g->dev newBufferWithBytesNoCopy:const_cast<void *>(init_data)
+                                          length:alloc_bytes
+                                         options:MTLResourceStorageModeShared
+                                     deallocator:nil];
+      }
+      if (!b.mtl) {
+        b.mtl = [g->dev newBufferWithLength:alloc_bytes options:MTLResourceStorageModeShared];
+        if (init_data && nbytes) memcpy([b.mtl contents], init_data, static_cast<size_t>(nbytes));
+        else memset([b.mtl contents], 0, alloc_bytes);
+      }
+      b.off = 0;
+      b.host_ptr = [b.mtl contents];
     }
-    if (!b.mtl) {
-      b.mtl = [g->dev newBufferWithLength:alloc_bytes options:MTLResourceStorageModeShared];
-      if (init_data && nbytes) memcpy([b.mtl contents], init_data, static_cast<size_t>(nbytes));
-      else memset([b.mtl contents], 0, alloc_bytes);
-    }
-    b.off = 0;
-    b.host_ptr = [b.mtl contents];
+    const int id = static_cast<int>(g->bufs.size());
+    g->bufs.push_back(b);
+    return id;
   }
-  const int id = static_cast<int>(g->bufs.size());
-  g->bufs.push_back(b);
-  return id;
 }
 
 int mesh_graph_import_buffer(mesh_graph_t *g, mesh_graph_t *src_graph, int src_buf_id) {
-  if (!g || !src_graph || src_buf_id < 0 || static_cast<size_t>(src_buf_id) >= src_graph->bufs.size()) return -1;
-  BufSlot b = src_graph->bufs[static_cast<size_t>(src_buf_id)];
-  const int id = static_cast<int>(g->bufs.size());
-  g->bufs.push_back(b);
-  return id;
+  @autoreleasepool {
+    if (!g || !src_graph || src_buf_id < 0 || static_cast<size_t>(src_buf_id) >= src_graph->bufs.size()) return -1;
+    BufSlot b = src_graph->bufs[static_cast<size_t>(src_buf_id)];
+    const int id = static_cast<int>(g->bufs.size());
+    g->bufs.push_back(b);
+    return id;
+  }
 }
 
 void *mesh_graph_buffer_ptr(mesh_graph_t *g, int buf_id) {
@@ -4711,97 +4886,93 @@ int mesh_graph_add_op(mesh_graph_t *g, const struct mesh_graph_op *op) {
 
 int mesh_graph_compile(mesh_graph_t *g) {
   if (!g) return -1;
-  // Pre-allocate Split-K SDPA scratch ONCE before any unretained command buffer encodes!
-  size_t max_sdpa = 0;
-  for (const auto &op : g->ops) {
-    if (op.kind != MG_OP_KV_SDPA_DECODE) continue;
-    const uint32_t bh = op.u[0] * op.u[1], D = op.u[3], max_seq = op.u[4];
-    const uint32_t splits = (max_seq >= 1024u && bh <= 32u) ? std::min<uint32_t>(32u, std::max<uint32_t>(1u, 64u / bh))
-                          : ((max_seq >= 512u && bh <= 8u) ? std::min<uint32_t>(16u, std::max<uint32_t>(1u, 32u / bh)) : 1u);
-    if (splits > 1u) {
-      const size_t need = static_cast<size_t>(bh) * splits * (D + 2u) * sizeof(float);
-      if (need > max_sdpa) max_sdpa = need;
-    }
-  }
-  if (max_sdpa > 0) {
-    g->sdpa_scratch = [g->dev newBufferWithLength:max_sdpa options:MTLResourceStorageModePrivate];
-    g->sdpa_scratch_bytes = max_sdpa;
-  }
-  if (g->world_size > 1 && !g->crossings.empty()) {
-    // Allocate contiguous TX pages + W[] landing indices for ALL crossings in ONE batch + ONE TCP allgather!
-    uint32_t total_tx_pages = 0;
-    uint32_t total_land_idx = 0;
-    for (auto &c : g->crossings) {
-      c.total_src_pages = kGenSlots * c.pages_per_frame;
-      total_tx_pages += c.total_src_pages;
-      const bool is_gather = c.is_argmax || (c.wire_mode == MG_WIRE_GATHER || c.wire_mode == MG_WIRE_HAD8_GATHER);
-      c.land_per_gen = is_gather ? (static_cast<uint32_t>(g->world_size) * c.pages_per_frame) : c.pages_per_frame;
-      total_land_idx += kGenSlots * c.land_per_gen;
-    }
-    void *tx_base = nullptr;
-    if (mesh_alloc_contiguous(&g->ctx, total_tx_pages, nullptr, &tx_base) != 0) return -1;
-    uint32_t p_cur = static_cast<uint32_t>(
-        (reinterpret_cast<uint8_t *>(tx_base) - (reinterpret_cast<uint8_t *>(g->ctx.M) + hdr_data_off(g->ctx.M))) / MESH_PAGE_BYTES);
-
-    std::vector<uint32_t> my_all_land(total_land_idx, 0);
-    if (mesh_alloc(&g->ctx, total_land_idx, 0, my_all_land.data(), nullptr) != 0) return -1;
-    mesh_clear_indices(&g->ctx, my_all_land.data(), total_land_idx);
-
-    std::vector<uint32_t> gathered(static_cast<size_t>(g->world_size) * total_land_idx, 0);
-    if (bootstrap_allgather(g, my_all_land.data(), gathered.data(), total_land_idx * sizeof(uint32_t)) != 0) return -1;
-
-    uint32_t l_off = 0;
-    for (auto &c : g->crossings) {
-      c.src_base_page = p_cur;
-      p_cur += c.total_src_pages;
-      const uint32_t cnt = kGenSlots * c.land_per_gen;
-      for (int r = 0; r < g->world_size; r++) {
-        const uint32_t *base = gathered.data() + static_cast<size_t>(r) * total_land_idx + l_off;
-        c.land[r].assign(base, base + cnt);
-      }
-      c.land_buf = [g->dev newBufferWithBytes:c.land[g->rank].data()
-                                       length:cnt * sizeof(uint32_t)
-                                      options:MTLResourceStorageModeShared];
-      l_off += cnt;
-    }
-  }
-  // Pre-allocate gram_kv_buf & fj_ginv_buf once at compile time (never reallocate inside unretained CB!)
-  {
-    size_t max_gram_bytes = 0;
-    size_t max_ginv_bytes = 0;
+  @autoreleasepool {
+    size_t max_sdpa = 0;
     for (const auto &op : g->ops) {
-      if (op.kind == MG_OP_CGT_GRAM_STAGE1) {
-        const size_t need = static_cast<size_t>(op.u[0]) * op.u[5] * op.u[4] * 2u;
-        if (need > max_gram_bytes) max_gram_bytes = need;
-      } else if (op.kind == MG_OP_CGT_STAGE1_BWD) {
-        const size_t E_b = op.u[0] & 0xFFFFu;
-        const size_t D_b = op.u[2] & 0xFFFFu;
-        const size_t R_b = op.u[2] >> 16;
-        const size_t need = 2u * E_b * R_b * D_b * 2u;
-        if (need > max_gram_bytes) max_gram_bytes = need;
-      } else if (op.kind == MG_OP_FLOW_JET_PREP) {
-        const size_t E_f = op.u[0] & 0xFFFFu;
-        const size_t need = E_f * 1024u * 4u;
-        if (need > max_ginv_bytes) max_ginv_bytes = need;
+      if (op.kind != MG_OP_KV_SDPA_DECODE) continue;
+      const uint32_t bh = op.u[0] * op.u[1], D = op.u[3], max_seq = op.u[4];
+      const uint32_t splits = (max_seq >= 1024u && bh <= 32u) ? std::min<uint32_t>(32u, std::max<uint32_t>(1u, 64u / bh))
+                            : ((max_seq >= 512u && bh <= 8u) ? std::min<uint32_t>(16u, std::max<uint32_t>(1u, 32u / bh)) : 1u);
+      if (splits > 1u) {
+        const size_t need = static_cast<size_t>(bh) * splits * (D + 2u) * sizeof(float);
+        if (need > max_sdpa) max_sdpa = need;
       }
     }
-    if (max_gram_bytes > g->gram_kv_bytes) {
-      g->gram_kv_buf = [g->dev newBufferWithLength:max_gram_bytes options:MTLResourceStorageModePrivate];
-      g->gram_kv_bytes = max_gram_bytes;
+    if (max_sdpa > 0) {
+      g->sdpa_scratch = [g->dev newBufferWithLength:max_sdpa options:MTLResourceStorageModePrivate];
+      g->sdpa_scratch_bytes = max_sdpa;
     }
-    if (max_ginv_bytes > g->fj_ginv_bytes) {
-      g->fj_ginv_buf = [g->dev newBufferWithLength:max_ginv_bytes options:MTLResourceStorageModePrivate];
-      g->fj_ginv_bytes = max_ginv_bytes;
+    if (g->world_size > 1 && !g->crossings.empty()) {
+      uint32_t total_tx_pages = 0;
+      uint32_t total_land_idx = 0;
+      for (auto &c : g->crossings) {
+        c.total_src_pages = kGenSlots * c.pages_per_frame;
+        total_tx_pages += c.total_src_pages;
+        const bool is_gather = c.is_argmax || (c.wire_mode == MG_WIRE_GATHER || c.wire_mode == MG_WIRE_HAD8_GATHER);
+        c.land_per_gen = is_gather ? (static_cast<uint32_t>(g->world_size) * c.pages_per_frame) : c.pages_per_frame;
+        total_land_idx += kGenSlots * c.land_per_gen;
+      }
+      void *tx_base = nullptr;
+      if (mesh_alloc_contiguous(&g->ctx, total_tx_pages, nullptr, &tx_base) != 0) return -1;
+      uint32_t p_cur = mesh0_page_index(&g->ctx, tx_base);
+
+      std::vector<uint32_t> my_all_land(total_land_idx, 0);
+      if (mesh_alloc(&g->ctx, total_land_idx, 0, my_all_land.data(), nullptr) != 0) return -1;
+      mesh_clear_indices(&g->ctx, my_all_land.data(), total_land_idx);
+
+      std::vector<uint32_t> gathered(static_cast<size_t>(g->world_size) * total_land_idx, 0);
+      if (mesh0_allgather(g, my_all_land.data(), gathered.data(), total_land_idx * sizeof(uint32_t)) != 0) return -1;
+
+      uint32_t l_off = 0;
+      for (auto &c : g->crossings) {
+        c.src_base_page = p_cur;
+        p_cur += c.total_src_pages;
+        const uint32_t cnt = kGenSlots * c.land_per_gen;
+        for (int r = 0; r < g->world_size; r++) {
+          const uint32_t *base = gathered.data() + static_cast<size_t>(r) * total_land_idx + l_off;
+          c.land[r].assign(base, base + cnt);
+        }
+        c.land_buf = [g->dev newBufferWithBytes:c.land[g->rank].data()
+                                         length:cnt * sizeof(uint32_t)
+                                        options:MTLResourceStorageModeShared];
+        l_off += cnt;
+      }
     }
+    {
+      size_t max_gram_bytes = 0;
+      size_t max_ginv_bytes = 0;
+      for (const auto &op : g->ops) {
+        if (op.kind == MG_OP_CGT_GRAM_STAGE1) {
+          const size_t need = static_cast<size_t>(op.u[0]) * op.u[5] * op.u[4] * 2u;
+          if (need > max_gram_bytes) max_gram_bytes = need;
+        } else if (op.kind == MG_OP_CGT_STAGE1_BWD) {
+          const size_t E_b = op.u[0] & 0xFFFFu;
+          const size_t D_b = op.u[2] & 0xFFFFu;
+          const size_t R_b = op.u[2] >> 16;
+          const size_t need = 2u * E_b * R_b * D_b * 2u;
+          if (need > max_gram_bytes) max_gram_bytes = need;
+        } else if (op.kind == MG_OP_FLOW_JET_PREP) {
+          const size_t E_f = op.u[0] & 0xFFFFu;
+          const size_t need = E_f * 1024u * 4u;
+          if (need > max_ginv_bytes) max_ginv_bytes = need;
+        }
+      }
+      if (max_gram_bytes > g->gram_kv_bytes) {
+        g->gram_kv_buf = [g->dev newBufferWithLength:max_gram_bytes options:MTLResourceStorageModePrivate];
+        g->gram_kv_bytes = max_gram_bytes;
+      }
+      if (max_ginv_bytes > g->fj_ginv_bytes) {
+        g->fj_ginv_buf = [g->dev newBufferWithLength:max_ginv_bytes options:MTLResourceStorageModePrivate];
+        g->fj_ginv_bytes = max_ginv_bytes;
+      }
+    }
+    return mesh_graph_barrier(g);
   }
-  mesh_graph_barrier(g);
-  return 0;
 }
 
-void mesh_graph_barrier(mesh_graph_t *g) {
-  if (!g || g->world_size <= 1) return;
-  uint32_t v = 1, out[kMaxRanks] = {};
-  bootstrap_allgather(g, &v, out, sizeof(v));
+int mesh_graph_barrier(mesh_graph_t *g) {
+  if (!g || g->world_size <= 1) return 0;
+  return mesh0_barrier_impl(g, 15000u);
 }
 
 uint32_t mesh_graph_node_id(mesh_graph_t *g) { return g ? g->my_node : 0u; }
@@ -4816,11 +4987,14 @@ double mesh_graph_run(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps,
       [cb waitUntilCompleted];
     }
     if (g->world_size > 1) {
-      while (g->ret_head.load(std::memory_order_acquire) < g->db_encode_seq) usleep(5);
-      mesh_graph_barrier(g);
+      while (g->ret_head.load(std::memory_order_acquire) < g->db_encode_seq.load(std::memory_order_acquire)) usleep(5);
+      if (mesh_graph_barrier(g) != 0) {
+        fprintf(stderr, "mesh-graph: /mesh0 barrier failed in mesh_graph_run\n");
+        if (out_wall_ms) *out_wall_ms = -1.0;
+        return -1.0;
+      }
     }
 
-    // Pipelined single-CB execution: encode step k+1 while step k runs on GPU (ZERO Python per op/token!).
     std::vector<double> done_ns;
     done_ns.reserve(n_steps + 1);
     const uint64_t t0 = now_ns();
@@ -4890,6 +5064,10 @@ void *mesh_graph_submit_step(mesh_graph_t *g, uint32_t step_idx) {
   if (!g) return nullptr;
   @autoreleasepool {
     id<MTLCommandBuffer> cb = encode_step(g, step_idx);
+    g->metal_submitted.fetch_add(1, std::memory_order_acq_rel);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+      g->metal_completed.fetch_add(1, std::memory_order_release);
+    }];
     [cb commit];
     return (__bridge_retained void *)cb;
   }
@@ -4905,30 +5083,532 @@ void mesh_graph_wait_step(void *cb_token) {
 
 void mesh_graph_destroy(mesh_graph_t *g) {
   if (!g) return;
-  if (g->worker.joinable()) {
-    while (g->ret_head.load(std::memory_order_acquire) < g->db_encode_seq) usleep(10);
-    mesh_graph_barrier(g);
-    g->stop_worker.store(true, std::memory_order_release);
-    g->worker.join();
-  }
-  if (g->attached) {
-    for (auto &c : g->crossings) {
-      if (c.src_base_page != MESH_PAGE_NONE) {
-        for (uint32_t k = 0; k < c.total_src_pages; k++) mesh_release(&g->ctx, c.src_base_page + k);
+  @autoreleasepool {
+    /* Drain all in-flight async Metal CBs before freeing unretained MTLBuffers (fixes submit_step UAF!). */
+    while (g->metal_completed.load(std::memory_order_acquire) < g->metal_submitted.load(std::memory_order_acquire)) {
+      usleep(50);
+    }
+    if (g->worker.joinable()) {
+      /* Never block on a peer barrier during teardown (eliminates AB-BA multi-communicator deadlocks!). */
+      const uint64_t drain_end = now_ns() + 500000000ull;
+      while (g->ret_head.load(std::memory_order_acquire) < g->db_encode_seq.load(std::memory_order_acquire) &&
+             now_ns() < drain_end) {
+        usleep(50);
       }
-      if (!c.land[g->rank].empty()) {
-        mesh_clear_indices(&g->ctx, c.land[g->rank].data(), static_cast<uint32_t>(c.land[g->rank].size()));
-        mesh_free_indices(&g->ctx, c.land[g->rank].data(), static_cast<uint32_t>(c.land[g->rank].size()));
+      g->stop_worker.store(true, std::memory_order_release);
+      g->worker_cv.notify_all();
+      g->worker.join();
+    }
+    if (g->attached) {
+      for (auto &c : g->crossings) {
+        if (c.src_base_page != MESH_PAGE_NONE) {
+          for (uint32_t k = 0; k < c.total_src_pages; k++) mesh_release(&g->ctx, c.src_base_page + k);
+        }
+        if (!c.land[g->rank].empty()) {
+          mesh_clear_indices(&g->ctx, c.land[g->rank].data(), static_cast<uint32_t>(c.land[g->rank].size()));
+          mesh_free_indices(&g->ctx, c.land[g->rank].data(), static_cast<uint32_t>(c.land[g->rank].size()));
+        }
+      }
+      mesh_detach(&g->ctx);
+      g->attached = false;
+    }
+    delete g;
+  }
+}
+
+// ============================================================================
+// ZERO-TCP /mesh0 POINT-TO-POINT RDMA ENDPOINT (mesh_ep_*)
+//   One-sided BULK8 mesh_write over /mesh0 TB5 RDMA + cached per-peer W[] landing
+//   tables + bounded peer liveness (zero TCP sockets, zero AllSync barriers!).
+// ============================================================================
+struct EpCtrlHdr {
+  uint32_t magic;
+  uint32_t kind;        /* 1=BIND_REQ, 2=BIND_RESP, 3=BIND_ACK, 4=COMMIT, 5=DONE */
+  uint64_t svc_hash;
+  uint64_t seq;
+  uint32_t src_node;
+  uint32_t src_slot;    /* 0..7 */
+  uint32_t tag;
+  uint32_t bytes;
+  uint32_t n_pages;
+  uint32_t chunk_idx;
+  uint32_t n_chunks;
+  uint32_t indices[1000]; /* used only for BIND_RESP (fits cleanly inside 4096 B!) */
+};
+static_assert(sizeof(EpCtrlHdr) <= 4096, "EpCtrlHdr fits 1 page");
+
+constexpr uint32_t kEpMagic    = 0x4D455031u; /* MEP1 */
+constexpr uint32_t kEpBindReq  = 1u;
+constexpr uint32_t kEpBindResp = 2u;
+constexpr uint32_t kEpBindAck  = 3u;
+constexpr uint32_t kEpCommit   = 4u;
+constexpr uint32_t kEpDone     = 5u;
+constexpr uint32_t kEpAnnounce = 6u;
+constexpr uint32_t kEpGone     = 7u;
+
+struct mesh_ep {
+  struct mesh_ctx ctx{};
+  bool attached = false;
+  uint32_t my_node = 0;
+  uint64_t svc_hash = 0;
+  uint32_t svc_base = kSvcSlotBase;
+  uint32_t is_server = 0;
+  uint32_t my_slot = 0; /* 0..7 */
+  uint32_t max_pages = 4096;
+  uint32_t default_timeout_ms = 5000;
+
+  void *tx_base = nullptr;
+  uint32_t tx_base_page = MESH_PAGE_NONE;
+  uint64_t tx_seq = 0;
+  uint32_t rx_cursor = 0;
+
+  /* Local RX landing indices we own and hand out to peer slot s (0..7) on BIND_REQ. */
+  std::vector<uint32_t> rx_land[kMaxRanks];
+  uint64_t rx_last_seq[kMaxRanks] = {};
+
+  /* Remote RX landing indices learned from dst_node (cached per dst_node for zero-handshake BULK8 sends!). */
+  std::unordered_map<uint32_t, std::vector<uint32_t>> peer_land;
+  std::unordered_map<uint32_t, uint32_t> peer_slot_map;
+  std::mutex send_mu;
+};
+
+static inline uint32_t ep_rx_ctrl_slot(const mesh_ep *ep, uint32_t sender_slot) {
+  return ep->svc_base + (ep->is_server ? 0u : 16u) + (sender_slot & 7u);
+}
+static inline uint32_t ep_rx_ack_slot(const mesh_ep *ep, uint32_t peer_slot) {
+  return ep->svc_base + (ep->is_server ? 8u : 24u) + (peer_slot & 7u);
+}
+static inline uint32_t ep_dst_ctrl_slot(const mesh_ep *ep, uint32_t my_slot) {
+  /* Client (is_server==0) writes to Server ctrl (0..7); Server (is_server==1) writes to Client ctrl (16..23)! */
+  return ep->svc_base + (ep->is_server ? 16u : 0u) + (my_slot & 7u);
+}
+static inline uint32_t ep_dst_ack_slot(const mesh_ep *ep, uint32_t my_slot) {
+  return ep->svc_base + (ep->is_server ? 24u : 8u) + (my_slot & 7u);
+}
+static inline uint32_t ep_announce_slot(const mesh_ep *ep) { return ep->svc_base + 31u; }
+
+static uint32_t ep_auto_slot(const struct mesh_ctx *ctx, uint32_t node_id, uint32_t hint) {
+  if (hint < kMaxRanks) return hint;
+  struct mesh_reach reach[8] = {};
+  const uint32_t nr = mesh_nodes_reached(ctx->M, reach, 8);
+  std::vector<uint32_t> ns;
+  ns.push_back(node_id);
+  for (uint32_t i = 0; i < nr; i++) ns.push_back(reach[i].node);
+  std::sort(ns.begin(), ns.end());
+  ns.erase(std::unique(ns.begin(), ns.end()), ns.end());
+  for (uint32_t i = 0; i < static_cast<uint32_t>(ns.size()); i++) {
+    if (ns[i] == node_id) return i & 7u;
+  }
+  return ((node_id * 2654435761u) >> 29) & 7u;
+}
+
+static int ep_handle_bind_req(mesh_ep *ep, const EpCtrlHdr &req, uint32_t timeout_ms) {
+  const uint32_t s = req.src_slot & 7u;
+  const uint32_t want = std::min<uint32_t>(std::max<uint32_t>(1u, req.n_pages), ep->max_pages);
+  ep->peer_land.erase(req.src_node);
+  if (ep->rx_land[s].size() < want) {
+    if (!ep->rx_land[s].empty()) {
+      mesh_clear_indices(&ep->ctx, ep->rx_land[s].data(), static_cast<uint32_t>(ep->rx_land[s].size()));
+      mesh_free_indices(&ep->ctx, ep->rx_land[s].data(), static_cast<uint32_t>(ep->rx_land[s].size()));
+      ep->rx_land[s].clear();
+    }
+    ep->rx_land[s].resize(ep->max_pages, 0u);
+    if (mesh_alloc(&ep->ctx, ep->max_pages, 0, ep->rx_land[s].data(), nullptr) != 0) {
+      ep->rx_land[s].clear();
+      return -ENOMEM;
+    }
+  }
+  mesh_clear_indices(&ep->ctx, ep->rx_land[s].data(), static_cast<uint32_t>(ep->rx_land[s].size()));
+  ep->peer_slot_map[req.src_node] = s;
+  const uint32_t total = static_cast<uint32_t>(ep->rx_land[s].size());
+  const uint32_t n_chunks = (total + 999u) / 1000u;
+  const uint32_t dst_ack = ep->is_server ? ep_dst_ack_slot(ep, 0u) : ep_dst_ack_slot(ep, ep->my_slot);
+  const uint32_t my_ctrl = ep_rx_ctrl_slot(ep, s);
+  const uint64_t deadline = now_ns() + static_cast<uint64_t>(timeout_ms) * 1000000ull;
+
+  for (uint32_t ch = 0; ch < n_chunks; ch++) {
+    const uint32_t off = ch * 1000u;
+    const uint32_t cnt = std::min<uint32_t>(1000u, total - off);
+    EpCtrlHdr resp{};
+    resp.magic = kEpMagic;
+    resp.kind = kEpBindResp;
+    resp.svc_hash = ep->svc_hash;
+    resp.seq = req.seq;
+    resp.src_node = ep->my_node;
+    resp.src_slot = ep->my_slot;
+    resp.n_pages = total;
+    resp.chunk_idx = ch;
+    resp.n_chunks = n_chunks;
+    resp.bytes = cnt;
+    memcpy(resp.indices, ep->rx_land[s].data() + off, cnt * sizeof(uint32_t));
+    int rc = mesh0_send_1page(&ep->ctx, req.src_node, dst_ack, &resp,
+                              static_cast<uint32_t>(offsetof(EpCtrlHdr, indices) + cnt * sizeof(uint32_t)));
+    if (rc != 0) return rc;
+    /* Wait for client BIND_ACK for chunk ch so multi-chunk tables never overwrite unread pages! */
+    while (true) {
+      struct mesh_entry_info ei{};
+      if (mesh_entry(&ep->ctx, my_ctrl, &ei) == 0 && ei.data && ei.bytes >= offsetof(EpCtrlHdr, indices)) {
+        const EpCtrlHdr *ak = static_cast<const EpCtrlHdr *>(ei.data);
+        if (ak->magic == kEpMagic && ak->kind == kEpBindAck && ak->svc_hash == ep->svc_hash &&
+            ak->seq == req.seq && ak->chunk_idx == ch) {
+          mesh_clear_indices(&ep->ctx, &my_ctrl, 1);
+          break;
+        }
+      }
+      if (now_ns() >= deadline) return -ETIMEDOUT;
+      usleep(20);
+    }
+  }
+  return 0;
+}
+
+static void ep_broadcast_announce(mesh_ep *ep, uint32_t kind) {
+  if (!ep || !ep->attached || !ep->is_server) return;
+  EpCtrlHdr ann{};
+  ann.magic = kEpMagic;
+  ann.kind = kind;
+  ann.svc_hash = ep->svc_hash;
+  ann.seq = now_ns();
+  ann.src_node = ep->my_node;
+  ann.src_slot = ep->my_slot;
+  const uint32_t aslot = ep_announce_slot(ep);
+  mesh0_send_1page(&ep->ctx, ep->my_node, aslot, &ann, offsetof(EpCtrlHdr, indices));
+  struct mesh_reach reach[8] = {};
+  const uint32_t nr = mesh_nodes_reached(ep->ctx.M, reach, 8);
+  for (uint32_t i = 0; i < nr; i++) {
+    mesh0_send_1page(&ep->ctx, reach[i].node, aslot, &ann, offsetof(EpCtrlHdr, indices));
+  }
+}
+
+mesh_ep_t *mesh_ep_open(const char *service_name, const struct mesh_ep_cfg *cfg) {
+  auto *ep = new mesh_ep();
+  if (mesh_attach(&ep->ctx) != 0) {
+    delete ep;
+    errno = ENODEV;
+    return nullptr;
+  }
+  ep->attached = true;
+  ep->my_node = hdr_node(ep->ctx.M);
+  const char *sname = (service_name && *service_name) ? service_name : "default";
+  ep->svc_hash = fnv1a64(sname);
+  ep->svc_base = kSvcSlotBase + static_cast<uint32_t>((ep->svc_hash % 128ull) * 32ull);
+  ep->is_server = (cfg && cfg->is_server) ? 1u : 0u;
+  ep->my_slot = ep->is_server ? 0u : ep_auto_slot(&ep->ctx, ep->my_node, cfg ? cfg->slot_hint : 0xFFFFFFFFu);
+  const uint32_t max_b = (cfg && cfg->max_msg_bytes > 0) ? cfg->max_msg_bytes : (16u * 1024u * 1024u);
+  ep->max_pages = std::max<uint32_t>(1u, (max_b + MESH_PAGE_BYTES - 1u) / MESH_PAGE_BYTES);
+  ep->default_timeout_ms = (cfg && cfg->timeout_ms > 0) ? cfg->timeout_ms : 5000u;
+
+  if (mesh_alloc_contiguous(&ep->ctx, ep->max_pages, nullptr, &ep->tx_base) != 0 || !ep->tx_base) {
+    mesh_detach(&ep->ctx);
+    delete ep;
+    errno = ENOMEM;
+    return nullptr;
+  }
+  ep->tx_base_page = mesh0_page_index(&ep->ctx, ep->tx_base);
+
+  uint32_t clear_idx[16];
+  uint32_t n_clear = 0;
+  for (uint32_t s = 0; s < kMaxRanks; s++) {
+    clear_idx[n_clear++] = ep_rx_ctrl_slot(ep, s);
+    const uint32_t a = ep_rx_ack_slot(ep, s);
+    /* Preserve slot 31 (kEpAnnounce) when opening a client so already-announced servers stay visible! */
+    if (ep->is_server || a != ep_announce_slot(ep)) clear_idx[n_clear++] = a;
+  }
+  mesh_clear_indices(&ep->ctx, clear_idx, n_clear);
+  if (ep->is_server) ep_broadcast_announce(ep, kEpAnnounce);
+  return ep;
+}
+
+void mesh_ep_close(mesh_ep_t *ep) {
+  if (!ep) return;
+  if (ep->attached) {
+    if (ep->is_server) ep_broadcast_announce(ep, kEpGone);
+    if (ep->tx_base_page != MESH_PAGE_NONE) {
+      for (uint32_t p = 0; p < ep->max_pages; p++) mesh_release(&ep->ctx, ep->tx_base_page + p);
+    }
+    for (uint32_t s = 0; s < kMaxRanks; s++) {
+      if (!ep->rx_land[s].empty()) {
+        mesh_clear_indices(&ep->ctx, ep->rx_land[s].data(), static_cast<uint32_t>(ep->rx_land[s].size()));
+        mesh_free_indices(&ep->ctx, ep->rx_land[s].data(), static_cast<uint32_t>(ep->rx_land[s].size()));
       }
     }
-    mesh_detach(&g->ctx);
-    g->attached = false;
+    mesh_detach(&ep->ctx);
+    ep->attached = false;
   }
-  for (int r = 0; r < kMaxRanks; r++) {
-    if (g->peer_fd[r] >= 0) { close(g->peer_fd[r]); g->peer_fd[r] = -1; }
+  delete ep;
+}
+
+int mesh_ep_local_node(mesh_ep_t *ep, uint32_t *out_node) {
+  if (!ep || !out_node) return -EINVAL;
+  *out_node = ep->my_node;
+  return 0;
+}
+
+int mesh_ep_discover(mesh_ep_t *ep, uint32_t *out_nodes, uint32_t cap, uint32_t *out_count) {
+  if (!ep || !out_nodes || !out_count) return -EINVAL;
+  struct mesh_reach reach[8] = {};
+  const uint32_t nr = mesh_nodes_reached(ep->ctx.M, reach, 8);
+  std::vector<uint32_t> ns;
+  ns.push_back(ep->my_node);
+  for (uint32_t i = 0; i < nr; i++) ns.push_back(reach[i].node);
+  std::sort(ns.begin(), ns.end());
+  ns.erase(std::unique(ns.begin(), ns.end()), ns.end());
+  const uint32_t n_copy = std::min<uint32_t>(cap, static_cast<uint32_t>(ns.size()));
+  for (uint32_t i = 0; i < n_copy; i++) out_nodes[i] = ns[i];
+  *out_count = n_copy;
+  return 0;
+}
+
+int mesh_ep_find_server(mesh_ep_t *ep, uint32_t *out_server_node, uint32_t timeout_ms) {
+  if (!ep || !out_server_node) return -EINVAL;
+  const uint32_t tmo = timeout_ms ? timeout_ms : ep->default_timeout_ms;
+  const uint64_t deadline = now_ns() + static_cast<uint64_t>(tmo) * 1000000ull;
+  const uint32_t aslot = ep_announce_slot(ep);
+  while (true) {
+    struct mesh_entry_info ei{};
+    if (mesh_entry(&ep->ctx, aslot, &ei) == 0 && ei.data && ei.bytes >= offsetof(EpCtrlHdr, indices)) {
+      const EpCtrlHdr *ann = static_cast<const EpCtrlHdr *>(ei.data);
+      if (ann->magic == kEpMagic && ann->kind == kEpAnnounce && ann->svc_hash == ep->svc_hash &&
+          mesh0_node_is_alive(&ep->ctx, ep->my_node, ann->src_node)) {
+        *out_server_node = ann->src_node;
+        return 0;
+      }
+    }
+    if (now_ns() >= deadline) return -ETIMEDOUT;
+    usleep(500);
   }
-  if (g->listen_fd >= 0) { close(g->listen_fd); g->listen_fd = -1; }
-  delete g;
+}
+
+int mesh_ep_peer_alive(mesh_ep_t *ep, uint32_t node_id) {
+  if (!ep) return 0;
+  return mesh0_node_is_alive(&ep->ctx, ep->my_node, node_id) ? 1 : 0;
+}
+
+int mesh_ep_send(mesh_ep_t *ep, uint32_t dst_node, uint32_t tag,
+                 const void *data, uint32_t bytes, uint32_t timeout_ms) {
+  if (!ep) return -EINVAL;
+  const uint32_t n_pages = (bytes == 0u) ? 0u : ((bytes + MESH_PAGE_BYTES - 1u) / MESH_PAGE_BYTES);
+  if (n_pages > ep->max_pages) return -EMSGSIZE;
+  if (!mesh0_node_is_alive(&ep->ctx, ep->my_node, dst_node)) return -EHOSTDOWN;
+  const uint32_t tmo = timeout_ms ? timeout_ms : ep->default_timeout_ms;
+
+  std::lock_guard<std::mutex> lk(ep->send_mu);
+  const uint64_t deadline = now_ns() + static_cast<uint64_t>(tmo) * 1000000ull;
+
+  /* 1. One-time bind per dst_node to cache receiver's pre-allocated W[] landing table. */
+  auto it_pl = ep->peer_land.find(dst_node);
+  if (it_pl == ep->peer_land.end() || it_pl->second.size() < n_pages) {
+    const uint64_t bseq = ++ep->tx_seq;
+    EpCtrlHdr req{};
+    req.magic = kEpMagic;
+    req.kind = kEpBindReq;
+    req.svc_hash = ep->svc_hash;
+    req.seq = bseq;
+    req.src_node = ep->my_node;
+    req.src_slot = ep->my_slot;
+    req.n_pages = ep->max_pages;
+    const uint32_t dst_ctrl = ep_dst_ctrl_slot(ep, ep->my_slot);
+    /* Server replies to client on client's rx_ack[0]; Client replies to server on server's rx_ack[peer_slot]. */
+    const uint32_t ack_slot_idx = ep->is_server
+        ? ep_rx_ack_slot(ep, ep->peer_slot_map.count(dst_node) ? ep->peer_slot_map[dst_node] : ep_auto_slot(&ep->ctx, dst_node, 0xFFFFFFFFu))
+        : ep_rx_ack_slot(ep, 0u);
+    mesh_clear_indices(&ep->ctx, &ack_slot_idx, 1);
+
+    int rc = mesh0_send_1page(&ep->ctx, dst_node, dst_ctrl, &req, offsetof(EpCtrlHdr, indices));
+    if (rc != 0) return rc;
+
+    std::vector<uint32_t> table;
+    uint32_t expect_chunks = 1u;
+    for (uint32_t ch = 0; ch < expect_chunks; ch++) {
+      uint64_t next_rebind = now_ns() + 50000000ull;
+      while (true) {
+        struct mesh_entry_info ei{};
+        if (mesh_entry(&ep->ctx, ack_slot_idx, &ei) == 0 && ei.data && ei.bytes >= offsetof(EpCtrlHdr, indices)) {
+          const EpCtrlHdr *rp = static_cast<const EpCtrlHdr *>(ei.data);
+          if (rp->magic == kEpMagic && rp->kind == kEpBindResp && rp->svc_hash == ep->svc_hash &&
+              rp->seq == bseq && rp->chunk_idx == ch) {
+            if (ch == 0u) {
+              expect_chunks = rp->n_chunks;
+              table.resize(rp->n_pages, 0u);
+            }
+            const uint32_t off = ch * 1000u;
+            const uint32_t cnt = std::min<uint32_t>(rp->bytes, static_cast<uint32_t>(table.size() - off));
+            memcpy(table.data() + off, rp->indices, cnt * sizeof(uint32_t));
+            mesh_clear_indices(&ep->ctx, &ack_slot_idx, 1);
+            EpCtrlHdr ack{};
+            ack.magic = kEpMagic;
+            ack.kind = kEpBindAck;
+            ack.svc_hash = ep->svc_hash;
+            ack.seq = bseq;
+            ack.src_node = ep->my_node;
+            ack.src_slot = ep->my_slot;
+            ack.chunk_idx = ch;
+            mesh0_send_1page(&ep->ctx, dst_node, dst_ctrl, &ack, offsetof(EpCtrlHdr, indices));
+            break;
+          }
+        }
+        const uint64_t now = now_ns();
+        if (now >= deadline) return -ETIMEDOUT;
+        if (!mesh0_node_is_alive(&ep->ctx, ep->my_node, dst_node)) return -EHOSTDOWN;
+        if (ch == 0u && now >= next_rebind) {
+          mesh0_send_1page(&ep->ctx, dst_node, dst_ctrl, &req, offsetof(EpCtrlHdr, indices));
+          next_rebind = now + 50000000ull;
+        }
+        usleep(20);
+      }
+    }
+    ep->peer_land[dst_node] = std::move(table);
+    it_pl = ep->peer_land.find(dst_node);
+  }
+
+  /* 2. Zero-handshake BULK8 one-sided RDMA payload write directly into receiver's W[] pages! */
+  const uint64_t seq = ++ep->tx_seq;
+  if (bytes > 0u) {
+    memcpy(ep->tx_base, data, bytes);
+    std::vector<struct mesh_xfer> xfers(n_pages);
+    const auto &land = it_pl->second;
+    for (uint32_t p = 0; p < n_pages; p++) {
+      const uint32_t nb = (p + 1u == n_pages) ? (bytes - p * MESH_PAGE_BYTES) : MESH_PAGE_BYTES;
+      xfers[p] = mesh_xfer{
+          .src_page = ep->tx_base_page + p,
+          .bytes = nb,
+          .dst_node = dst_node,
+          .dst_index = land[p],
+      };
+    }
+    int wrc = mesh_write(&ep->ctx, xfers.data(), n_pages);
+    if (wrc != 0) return -wrc;
+  }
+
+  /* 3. Send 1-page EP_COMMIT doorbell + wait for EP_DONE so landing indices are safely reusable. */
+  const uint32_t ack_slot_idx = ep->is_server
+      ? ep_rx_ack_slot(ep, ep->peer_slot_map.count(dst_node) ? ep->peer_slot_map[dst_node] : ep_auto_slot(&ep->ctx, dst_node, 0xFFFFFFFFu))
+      : ep_rx_ack_slot(ep, 0u);
+  mesh_clear_indices(&ep->ctx, &ack_slot_idx, 1);
+
+  EpCtrlHdr cm{};
+  cm.magic = kEpMagic;
+  cm.kind = kEpCommit;
+  cm.svc_hash = ep->svc_hash;
+  cm.seq = seq;
+  cm.src_node = ep->my_node;
+  cm.src_slot = ep->my_slot;
+  cm.tag = tag;
+  cm.bytes = bytes;
+  cm.n_pages = n_pages;
+  int crc = mesh0_send_1page(&ep->ctx, dst_node, ep_dst_ctrl_slot(ep, ep->my_slot), &cm, offsetof(EpCtrlHdr, indices));
+  if (crc != 0) {
+    ep->peer_land.erase(dst_node);
+    return crc;
+  }
+
+  while (true) {
+    struct mesh_entry_info ei{};
+    if (mesh_entry(&ep->ctx, ack_slot_idx, &ei) == 0 && ei.data && ei.bytes >= offsetof(EpCtrlHdr, indices)) {
+      const EpCtrlHdr *dn = static_cast<const EpCtrlHdr *>(ei.data);
+      if (dn->magic == kEpMagic && dn->kind == kEpDone && dn->svc_hash == ep->svc_hash && dn->seq == seq) {
+        mesh_clear_indices(&ep->ctx, &ack_slot_idx, 1);
+        return 0;
+      }
+    }
+    if (now_ns() >= deadline) {
+      ep->peer_land.erase(dst_node);
+      return -ETIMEDOUT;
+    }
+    if (!mesh0_node_is_alive(&ep->ctx, ep->my_node, dst_node)) {
+      ep->peer_land.erase(dst_node);
+      return -EHOSTDOWN;
+    }
+    usleep(15);
+  }
+}
+
+int mesh_ep_recv(mesh_ep_t *ep, struct mesh_ep_msg *out_msg,
+                 void *out_buf, uint32_t out_cap, uint32_t timeout_ms) {
+  if (!ep || !out_msg) return -EINVAL;
+  const uint32_t tmo = timeout_ms ? timeout_ms : ep->default_timeout_ms;
+  const uint64_t deadline = now_ns() + static_cast<uint64_t>(tmo) * 1000000ull;
+  uint64_t spin_until = now_ns() + 2000000ull; /* 2 ms low-latency spin, then sleep 50 us */
+  uint64_t next_ann = now_ns() + 500000000ull;
+
+  while (true) {
+    if (ep->is_server && now_ns() >= next_ann) {
+      ep_broadcast_announce(ep, kEpAnnounce);
+      next_ann = now_ns() + 500000000ull;
+    }
+    for (uint32_t k = 0; k < kMaxRanks; k++) {
+      const uint32_t s = (ep->rx_cursor + k) & 7u;
+      const uint32_t cidx = ep_rx_ctrl_slot(ep, s);
+      struct mesh_entry_info ei{};
+      if (mesh_entry(&ep->ctx, cidx, &ei) != 0 || !ei.data || ei.bytes < offsetof(EpCtrlHdr, indices)) continue;
+      EpCtrlHdr hdr{};
+      memcpy(&hdr, ei.data, offsetof(EpCtrlHdr, indices));
+      if (hdr.magic != kEpMagic || hdr.svc_hash != ep->svc_hash) continue;
+
+      if (hdr.kind == kEpBindReq) {
+        mesh_clear_indices(&ep->ctx, &cidx, 1);
+        ep_handle_bind_req(ep, hdr, tmo);
+        spin_until = now_ns() + 2000000ull;
+        continue;
+      }
+      if (hdr.kind == kEpCommit) {
+        mesh_clear_indices(&ep->ctx, &cidx, 1);
+        ep->rx_cursor = (s + 1u) & 7u;
+        ep->peer_slot_map[hdr.src_node] = hdr.src_slot & 7u;
+        const uint32_t np = hdr.n_pages;
+        const auto &land = ep->rx_land[hdr.src_slot & 7u];
+        if (np > land.size()) return -EPROTO;
+
+        /* Wait until all BULK8 payload pages have landed in W[land[0..np-1]]. */
+        uint8_t *dst = static_cast<uint8_t *>(out_buf);
+        const uint32_t copy_limit = std::min<uint32_t>(hdr.bytes, out_cap);
+        for (uint32_t p = 0; p < np; p++) {
+          struct mesh_entry_info pe{};
+          while (mesh_entry(&ep->ctx, land[p], &pe) != 0 || !pe.data) {
+            if (now_ns() >= deadline) return -ETIMEDOUT;
+            if (!mesh0_node_is_alive(&ep->ctx, ep->my_node, hdr.src_node)) return -EHOSTDOWN;
+            asm volatile("yield");
+          }
+          const uint32_t off = p * MESH_PAGE_BYTES;
+          if (dst && off < copy_limit) {
+            const uint32_t nb = std::min<uint32_t>(pe.bytes, copy_limit - off);
+            memcpy(dst + off, pe.data, nb);
+          }
+        }
+        if (np > 0u) mesh_clear_indices(&ep->ctx, land.data(), np);
+
+        EpCtrlHdr dn{};
+        dn.magic = kEpMagic;
+        dn.kind = kEpDone;
+        dn.svc_hash = ep->svc_hash;
+        dn.seq = hdr.seq;
+        dn.src_node = ep->my_node;
+        dn.src_slot = ep->my_slot;
+        const uint32_t dst_ack = ep->is_server ? ep_dst_ack_slot(ep, 0u) : ep_dst_ack_slot(ep, ep->my_slot);
+        mesh0_send_1page(&ep->ctx, hdr.src_node, dst_ack, &dn, offsetof(EpCtrlHdr, indices));
+
+        out_msg->seq = hdr.seq;
+        out_msg->src_node = hdr.src_node;
+        out_msg->tag = hdr.tag;
+        out_msg->bytes = hdr.bytes;
+        out_msg->flags = (hdr.bytes > out_cap) ? 1u : 0u;
+        return 0;
+      }
+    }
+    const uint64_t now = now_ns();
+    if (now >= deadline) return -ETIMEDOUT;
+    if (now < spin_until) asm volatile("yield");
+    else usleep(50);
+  }
+}
+
+int mesh_ep_rpc(mesh_ep_t *ep, uint32_t dst_node, uint32_t tag,
+                const void *req_data, uint32_t req_bytes,
+                void *resp_buf, uint32_t resp_cap,
+                struct mesh_ep_msg *out_resp, uint32_t timeout_ms) {
+  int rc = mesh_ep_send(ep, dst_node, tag, req_data, req_bytes, timeout_ms);
+  if (rc != 0) return rc;
+  return mesh_ep_recv(ep, out_resp, resp_buf, resp_cap, timeout_ms);
 }
 
 static inline void philox_randn4_cpu(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3,

@@ -73,7 +73,11 @@ install: $(IMAGES:%=.build/%)
 # the built images; never an installed image (the launchd job's binary and the libraries clients map)
 clean:
 	rm -rf $(IMAGES:%=.build/%) .build/mesh-install-state .build/route-forward.o
-.PHONY: all install clean
+graph: .build/libmesh-graph.dylib .build/libmesh.dylib
+	@for f in libmesh.dylib libmesh-graph.dylib; do \
+	  cmp -s .build/$$f $$f || { cp .build/$$f $$f.install && mv -f $$f.install $$f && echo "rdma/$$f installed"; }; \
+	done
+.PHONY: all install clean graph
 # _mesh_c: the headers as one Python module (mesh_c_build.py), for the interpreter that imports it, bound to the
 # installed libraries it loads (make install puts them in rdma/; this target installs nothing, so it never stops the
 # bridge: design/transport.md)

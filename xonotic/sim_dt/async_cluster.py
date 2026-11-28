@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""4-Studio Distributed Metal 4 Trainer:
-  1. `--role rdma-dp`: 4-Studio All-Compute Data-Parallel over live /mesh0 TB5 RDMA
-     (all 4 M5 Ultra Studios run PersistentMatchPool + AtemporalPPOTrainer on 256 GPU cores,
-     averaging the 2.96 MB weights via /mesh0 flat-DMA MG_OP_ALLREDUCE in <3 ms!).
-  2. `--role learner` / `--role actor`: Async Actor-Learner Split over LAN/TB5 TCP
-     (actors precompute obs_drho to halve wire payload, stream AtemporalBatch non-stop while
-     learner updates and pushes 2.96 MB BF16 weights asynchronously, logging approx_kl & staleness).
-  3. `--role tp-bench`: 4-Studio FFN Tensor Parallelism benchmark over live /mesh0 HAD8_GATHER.
+"""4-Studio Distributed Metal 4 Trainer over native /mesh0 TB5 RDMA (zero TCP/IP):
+  1. `--role async-diloco`: Zero-AllSync Asynchronous DiLoCo + 8x Independent Exploiters
+     over one-sided BULK8 /mesh0 TB5 RDMA (`mesh_ep_*`, <3 ms sync, zero TCP).
+  2. `--role rdma-dp*`: 4-Studio Data-Parallel over /mesh0 flat-DMA `MG_OP_ALLREDUCE`.
+  3. `--role learner` / `--role actor`: Async Actor-Learner Split over /mesh0 TB5 RDMA (`mesh_ep_*`).
+  4. `--role tp-bench`: 4-Studio FFN Tensor Parallelism benchmark over live /mesh0 HAD8_GATHER.
 """
 from __future__ import annotations
 
@@ -15,7 +13,6 @@ import ctypes
 import json
 import math
 import queue
-import socket
 import struct
 import sys
 import threading
@@ -39,6 +36,7 @@ from sim_dt.metal_runtime import (
     MG_OP_ALLREDUCE,
     MG_WIRE_HAD8_GATHER,
     CompiledPlanWally,
+    MeshEndpoint,
     MetalDeltaTimePayloadEngine,
     _load_mesh_graph_lib,
     _make_op,
@@ -58,40 +56,7 @@ MG_WIRE_HAD8 = 3
 MSG_WEIGHTS = 1
 MSG_BATCH = 2
 MSG_STOP = 3
-
-
-def _send_all(sock: socket.socket, data: bytes) -> None:
-    mv = memoryview(data)
-    while mv:
-        n = sock.send(mv)
-        if n <= 0:
-            raise ConnectionError("socket send closed")
-        mv = mv[n:]
-
-
-def _recv_exact(sock: socket.socket, nbytes: int) -> bytes:
-    buf = bytearray(nbytes)
-    mv = memoryview(buf)
-    got = 0
-    while got < nbytes:
-        n = sock.recv_into(mv[got:])
-        if n <= 0:
-            raise ConnectionError("socket recv closed")
-        got += n
-    return bytes(buf)
-
-
-def send_msg(sock: socket.socket, kind: int, payload: bytes) -> None:
-    _send_all(sock, struct.pack("<II", int(kind), len(payload)))
-    if payload:
-        _send_all(sock, payload)
-
-
-def recv_msg(sock: socket.socket) -> tuple[int, bytes]:
-    hdr = _recv_exact(sock, 8)
-    kind, length = struct.unpack("<II", hdr)
-    payload = _recv_exact(sock, length) if length > 0 else b""
-    return kind, payload
+MSG_HELLO = 4
 
 
 def serialize_batch(actor_id: int, batch: AtemporalBatch, lcfg: Any) -> bytes:
@@ -616,58 +581,63 @@ def run_learner(args: argparse.Namespace) -> None:
     trainer = AtemporalPPOTrainer(model, ema_model, cfg)
 
     batch_q: queue.Queue[tuple[int, AtemporalBatch]] = queue.Queue(maxsize=max(4, args.num_actors * 2))
-    actor_socks: list[tuple[socket.socket, threading.Lock]] = []
-    socks_lock = threading.Lock()
+    actor_nodes: set[int] = set()
+    nodes_lock = threading.Lock()
     stop_evt = threading.Event()
+
+    ep = MeshEndpoint(args.bind, is_server=True, max_msg_bytes=64 * 1024 * 1024, timeout_ms=5000)
+    print(f"[async-learner] /mesh0 service '{args.bind}' (node={ep.local_node}) waiting for {args.num_actors} actors (target_iters={cfg.sim_dt.iterations})...", flush=True)
 
     def broadcast_weights(ver: int, wbytes: bytes) -> None:
         payload = struct.pack("<I", int(ver)) + wbytes
-        with socks_lock:
-            targets = list(actor_socks)
-        for s, lk in targets:
+        with nodes_lock:
+            targets = list(actor_nodes)
+        for nid in targets:
             try:
-                with lk:
-                    send_msg(s, MSG_WEIGHTS, payload)
+                ep.send(nid, MSG_WEIGHTS, payload, timeout_ms=5000)
             except Exception as ex:
                 if not stop_evt.is_set():
-                    print(f"[async-learner] broadcast err: {ex}", file=sys.stderr, flush=True)
+                    print(f"[async-learner] broadcast err (node={nid}): {ex}", file=sys.stderr, flush=True)
 
-    def handle_actor(conn: socket.socket, lk: threading.Lock) -> None:
-        try:
-            w0 = struct.pack("<I", int(trainer.policy_version)) + trainer.export_weights_bytes()
-            with lk:
-                send_msg(conn, MSG_WEIGHTS, w0)
-            while not stop_evt.is_set():
-                kind, payload = recv_msg(conn)
-                if kind == MSG_BATCH:
-                    item = deserialize_batch(payload)
-                    while batch_q.full():
-                        try:
-                            batch_q.get_nowait()
-                        except queue.Empty:
-                            break
-                    batch_q.put(item)
-                elif kind == MSG_STOP:
-                    break
-        except Exception as ex:
-            if not stop_evt.is_set():
-                print(f"[async-learner] actor handler err: {ex}", file=sys.stderr, flush=True)
+    def rx_loop() -> None:
+        while not stop_evt.is_set():
+            try:
+                got = ep.recv(timeout_ms=250)
+            except Exception as ex:
+                if not stop_evt.is_set():
+                    print(f"[async-learner] recv err: {ex}", file=sys.stderr, flush=True)
+                continue
+            if got is None:
+                continue
+            src_node, kind, payload = got
+            if kind == MSG_HELLO:
+                with nodes_lock:
+                    actor_nodes.add(src_node)
+                w0 = struct.pack("<I", int(trainer.policy_version)) + trainer.export_weights_bytes()
+                try:
+                    ep.send(src_node, MSG_WEIGHTS, w0, timeout_ms=5000)
+                except Exception as ex:
+                    print(f"[async-learner] hello reply err: {ex}", file=sys.stderr, flush=True)
+                print(f"[async-learner] connected actor node={src_node} over /mesh0", flush=True)
+            elif kind == MSG_BATCH:
+                with nodes_lock:
+                    actor_nodes.add(src_node)
+                item = deserialize_batch(payload)
+                while batch_q.full():
+                    try:
+                        batch_q.get_nowait()
+                    except queue.Empty:
+                        break
+                batch_q.put(item)
+            elif kind == MSG_STOP:
+                with nodes_lock:
+                    actor_nodes.discard(src_node)
 
-    host, port_s = args.bind.rsplit(":", 1)
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind((host, int(port_s)))
-    srv.listen(16)
-    print(f"[async-learner] listening on {args.bind} waiting for {args.num_actors} actors (target_iters={cfg.sim_dt.iterations})...", flush=True)
+    rx_thr = threading.Thread(target=rx_loop, daemon=True)
+    rx_thr.start()
 
-    for _ in range(args.num_actors):
-        conn, addr = srv.accept()
-        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        lk = threading.Lock()
-        with socks_lock:
-            actor_socks.append((conn, lk))
-        threading.Thread(target=handle_actor, args=(conn, lk), daemon=True).start()
-        print(f"[async-learner] connected actor from {addr}", flush=True)
+    while len(actor_nodes) < int(args.num_actors):
+        time.sleep(0.05)
 
     total_iters = int(cfg.sim_dt.iterations)
     total_sim_s = 0.0
@@ -701,18 +671,14 @@ def run_learner(args: argparse.Namespace) -> None:
             )
     finally:
         stop_evt.set()
-        with socks_lock:
-            for s, lk in actor_socks:
+        with nodes_lock:
+            for nid in list(actor_nodes):
                 try:
-                    with lk:
-                        send_msg(s, MSG_STOP, b"")
+                    ep.send(nid, MSG_STOP, b"", timeout_ms=1000)
                 except Exception:
                     pass
-                try:
-                    s.close()
-                except Exception:
-                    pass
-        srv.close()
+        rx_thr.join(timeout=1.0)
+        ep.close()
         trainer.close()
 
     wall_s = time.perf_counter() - (t_start or time.perf_counter())
@@ -752,15 +718,9 @@ def run_actor(args: argparse.Namespace) -> None:
     pfsp_pool = ["default", *SCRIPTED_ANCHORS, "main_init", "main"]
     pfsp_wr = {a: float(cfg.league.pfsp_default_winrate) for a in pfsp_pool}
 
-    host, port_s = args.learner_addr.rsplit(":", 1)
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    for _ in range(50):
-        try:
-            sock.connect((host, int(port_s)))
-            break
-        except OSError:
-            time.sleep(0.2)
+    ep = MeshEndpoint(args.learner_addr, is_server=False, max_msg_bytes=64 * 1024 * 1024, timeout_ms=5000, slot_hint=int(args.actor_id))
+    learner_node = ep.find_server(timeout_ms=20000)
+    ep.send(learner_node, MSG_HELLO, struct.pack("<I", int(args.actor_id)), timeout_ms=5000)
 
     stop_evt = threading.Event()
     latest_w_lock = threading.Lock()
@@ -771,7 +731,10 @@ def run_actor(args: argparse.Namespace) -> None:
     def recv_loop() -> None:
         try:
             while not stop_evt.is_set():
-                kind, payload = recv_msg(sock)
+                got = ep.recv(timeout_ms=250)
+                if got is None:
+                    continue
+                _, kind, payload = got
                 if kind == MSG_WEIGHTS:
                     ver = struct.unpack_from("<I", payload, 0)[0]
                     with latest_w_lock:
@@ -792,7 +755,7 @@ def run_actor(args: argparse.Namespace) -> None:
                     blob = send_q.get(timeout=0.1)
                 except queue.Empty:
                     continue
-                send_msg(sock, MSG_BATCH, blob)
+                ep.send(learner_node, MSG_BATCH, blob, timeout_ms=10000)
         except Exception as ex:
             if not stop_evt.is_set():
                 print(f"[async-actor {args.actor_id}] send err: {ex}", file=sys.stderr, flush=True)
@@ -836,7 +799,7 @@ def run_actor(args: argparse.Namespace) -> None:
         stop_evt.set()
         pool.close()
         try:
-            sock.close()
+            ep.close()
         except Exception:
             pass
     print(f"[async-actor {args.actor_id}] done after sending {sent} batches (last ver={local_ver})", flush=True)
@@ -1628,8 +1591,7 @@ def run_rdma_dp_concurrent(args: argparse.Namespace) -> None:
     )
     ctrl_bcast: RDMAControlBroadcaster | None = None
     if ws > 1:
-        chost, cport_s = str(args.tp_comm_id).rsplit(":", 1)
-        ctrl_bcast = RDMAControlBroadcaster(ws, args.tp_rank, f"{chost}:{int(cport_s) + 1}", n_slots=16)
+        ctrl_bcast = RDMAControlBroadcaster(ws, args.tp_rank, f"{args.tp_comm_id}:ctrl", n_slots=16)
 
     learners: dict[str, GraphFlowTrainer] = {
         "main": GraphFlowTrainer(main_model, None, cfg, lr_mult=1.0),
@@ -2102,17 +2064,18 @@ def _load_flat_into_model_(flat: torch.Tensor, model: Any) -> None:
 
 
 class AsyncDiLoCoHub:
-    """Non-blocking point-to-point Async DiLoCo Nesterov Outer Server + Shared League Archive.
+    """Non-blocking point-to-point Async DiLoCo Nesterov Outer Server + Shared League Archive over /mesh0 TB5 RDMA.
 
-    Zero barriers, zero collectives: every Studio pushes its local pseudo-gradient Δ_r
-    whenever it finishes H_inner local steps and receives the updated global model immediately.
+    Zero TCP sockets, zero barriers, zero collectives: every Studio pushes its local pseudo-gradient Δ_r
+    via one-sided BULK8 /mesh0 RDMA (`mesh_ep_*`) whenever it finishes H_inner local steps and receives
+    the updated global model immediately (<3 ms over TB5).
     """
 
     def __init__(
         self,
         init_model: Any,
         *,
-        bind_addr: str,
+        service_name: str,
         world_size: int,
         out_dir: Path | None,
         outer_lr: float = 0.65,
@@ -2121,6 +2084,7 @@ class AsyncDiLoCoHub:
         self.template = init_model
         self.n_params = int(sum(p.numel() for p in init_model.parameters()))
         self.world_size = int(world_size)
+        self.service_name = str(service_name)
         self.out_dir = out_dir
         self.outer_lr = float(outer_lr)
         self.outer_beta = float(outer_beta)
@@ -2143,143 +2107,140 @@ class AsyncDiLoCoHub:
         self.lock = threading.Lock()
         self._stop = threading.Event()
         self._all_done = threading.Event()
+        self.ep: MeshEndpoint | None = None
+        self._thread: threading.Thread | None = None
 
-        host, port_s = bind_addr.rsplit(":", 1)
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind((host, int(port_s)))
-        self.sock.listen(64)
-        self.sock.settimeout(0.5)
-        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
-        self._thread.start()
+        if self.world_size > 1:
+            max_msg = max(32 * 1024 * 1024, self.n_params * 4 + 65536)
+            self.ep = MeshEndpoint(
+                self.service_name,
+                is_server=True,
+                max_msg_bytes=max_msg,
+                timeout_ms=10000,
+                slot_hint=0,
+            )
+            self._thread = threading.Thread(target=self._serve_loop, daemon=True)
+            self._thread.start()
 
     def _save_flat_ckpt(self, flat: torch.Tensor, path: Path) -> None:
         m_tmp = type(self.template)(self.template.cfg, norm_cfg=self.template.norm_cfg).to(dtype=torch.bfloat16)
         _load_flat_into_model_(flat, m_tmp)
         torch.save(m_tmp.state_dict(), path)
 
-    def _accept_loop(self) -> None:
+    def handle_rpc(self, rpc: int, payload: bytes) -> bytes:
+        if rpc == DILOCO_RPC_SYNC:
+            mlen = struct.unpack("!I", payload[:4])[0]
+            meta = json.loads(payload[4 : 4 + mlen].decode("utf-8"))
+            delta_raw = payload[4 + mlen :]
+            delta = _unpack_bf16_bytes_to_flat_f32(delta_raw, self.n_params)
+            rank = int(meta["rank"])
+            v_anc = int(meta["v_anchor"])
+            with self.lock:
+                tau = max(0, self.v_hub - v_anc)
+                eta_eff = self.outer_lr / math.sqrt(1.0 + 0.5 * float(tau))
+                self.v_out.mul_(self.outer_beta).add_(delta)
+                self.theta_global.add_(delta + self.outer_beta * self.v_out, alpha=-eta_eff)
+                _project_flat_graph_flow_(self.theta_global, self.template)
+                self.v_hub += 1
+                vh = self.v_hub
+                df = min(0.80, float(max(0, vh - 1)) / float(vh + 1))
+                ds = min(0.92, float(max(0, vh - 1)) / float(vh + 2))
+                self.ema_fast.mul_(df).add_(self.theta_global, alpha=1.0 - df)
+                self.ema_slow.mul_(ds).add_(self.theta_global, alpha=1.0 - ds)
+                _project_flat_graph_flow_(self.ema_fast, self.template)
+                _project_flat_graph_flow_(self.ema_slow, self.template)
+                self.total_ag_steps += int(meta.get("ag_steps", 0))
+                self.total_sim_s += float(meta.get("sim_s", 0.0))
+                d_norm = float(delta.norm().item())
+                self.sync_events.append({
+                    "v_hub": vh, "rank": rank, "tau": tau,
+                    "eta_eff": round(eta_eff, 4), "delta_norm": round(d_norm, 4),
+                    "loss_vel": meta.get("loss_vel", 0.0), "grad_snr": meta.get("grad_snr", 0.0),
+                    "is_rho": meta.get("is_rho", 1.0),
+                })
+                snap_known = int(meta.get("snap_ver", -1))
+                send_snap = (self.snap_ver != snap_known)
+                resp_meta = json.dumps({
+                    "v_hub": vh, "tau": tau, "snap_ver": self.snap_ver,
+                    "has_snap": send_snap,
+                    "archive": list(self.exp_order[-12:]),
+                }).encode("utf-8")
+                blob = _flat_f32_to_bf16_bytes(self.theta_global)
+                if send_snap:
+                    blob = blob + _flat_f32_to_bf16_bytes(self.main_snap)
+            return struct.pack("!I", len(resp_meta)) + resp_meta + blob
+
+        if rpc == DILOCO_RPC_PUSH_EXP:
+            mlen = struct.unpack("!I", payload[:4])[0]
+            meta = json.loads(payload[4 : 4 + mlen].decode("utf-8"))
+            w_raw = payload[4 + mlen :]
+            with self.lock:
+                name = f"exp_f{len(self.exp_order)}"
+                self.exp_archive[name] = w_raw
+                self.exp_order.append(name)
+                if self.out_dir is not None:
+                    self._save_flat_ckpt(_unpack_bf16_bytes_to_flat_f32(w_raw, self.n_params), self.out_dir / f"{name}.pt")
+                print(
+                    f"    >>> [ASYNC ARCHIVE] R{meta['rank']} promoted {name} "
+                    f"(wr_vs_snap={meta['wr']:.3f}, total_archive={len(self.exp_order)}, v_hub={self.v_hub})",
+                    flush=True,
+                )
+            return json.dumps({"name": name}).encode("utf-8")
+
+        if rpc == DILOCO_RPC_FETCH_EXP:
+            name = payload.decode("utf-8")
+            with self.lock:
+                return self.exp_archive.get(name, b"")
+
+        if rpc == DILOCO_RPC_ADV_SNAP:
+            meta = json.loads(payload.decode("utf-8"))
+            with self.lock:
+                advanced = False
+                if self.v_hub >= self.snap_ver + 2:
+                    self.main_snap.copy_(self.theta_global)
+                    self.snap_ver = self.v_hub
+                    sname = f"main_s{self.snap_count}"
+                    self.snap_count += 1
+                    advanced = True
+                    if self.out_dir is not None:
+                        self._save_flat_ckpt(self.main_snap, self.out_dir / f"{sname}.pt")
+                    print(
+                        f"    >>> [ASYNC SNAP] R{meta['rank']} advanced main_snap -> {sname} "
+                        f"(wr={meta['wr']:.3f}, v_hub={self.v_hub})",
+                        flush=True,
+                    )
+            return json.dumps({"advanced": advanced, "snap_ver": self.snap_ver}).encode("utf-8")
+
+        if rpc == DILOCO_RPC_DONE:
+            meta = json.loads(payload.decode("utf-8"))
+            with self.lock:
+                self.done_ranks.add(int(meta["rank"]))
+                self.total_ag_steps += int(meta.get("rem_ag_steps", 0))
+                self.total_sim_s += float(meta.get("rem_sim_s", 0.0))
+                if len(self.done_ranks) >= self.world_size:
+                    self._all_done.set()
+            return b"ok"
+
+        raise ValueError(f"Unknown AsyncDiLoCo RPC tag {rpc}")
+
+    def _serve_loop(self) -> None:
+        assert self.ep is not None
         while not self._stop.is_set():
             try:
-                conn, _ = self.sock.accept()
-            except socket.timeout:
+                got = self.ep.recv(timeout_ms=250)
+            except Exception as ex:
+                if not self._stop.is_set():
+                    print(f"[async-diloco-hub] /mesh0 recv err: {ex}", file=sys.stderr, flush=True)
                 continue
-            except OSError:
-                break
-            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
-
-    def _handle_conn(self, conn: socket.socket) -> None:
-        try:
-            while not self._stop.is_set():
-                try:
-                    hdr = _recv_exact(conn, 8)
-                except (ConnectionError, OSError):
-                    break
-                rpc, n_bytes = struct.unpack("!II", hdr)
-                payload = _recv_exact(conn, n_bytes) if n_bytes > 0 else b""
-                if rpc == DILOCO_RPC_SYNC:
-                    mlen = struct.unpack("!I", payload[:4])[0]
-                    meta = json.loads(payload[4 : 4 + mlen].decode("utf-8"))
-                    delta_raw = payload[4 + mlen :]
-                    delta = _unpack_bf16_bytes_to_flat_f32(delta_raw, self.n_params)
-                    rank = int(meta["rank"])
-                    v_anc = int(meta["v_anchor"])
-                    with self.lock:
-                        tau = max(0, self.v_hub - v_anc)
-                        eta_eff = self.outer_lr / math.sqrt(1.0 + 0.5 * float(tau))
-                        # DiLoCo Nesterov outer momentum + exact manifold projection!
-                        self.v_out.mul_(self.outer_beta).add_(delta)
-                        self.theta_global.add_(delta + self.outer_beta * self.v_out, alpha=-eta_eff)
-                        _project_flat_graph_flow_(self.theta_global, self.template)
-                        self.v_hub += 1
-                        vh = self.v_hub
-                        df = min(0.80, float(max(0, vh - 1)) / float(vh + 1))
-                        ds = min(0.92, float(max(0, vh - 1)) / float(vh + 2))
-                        self.ema_fast.mul_(df).add_(self.theta_global, alpha=1.0 - df)
-                        self.ema_slow.mul_(ds).add_(self.theta_global, alpha=1.0 - ds)
-                        _project_flat_graph_flow_(self.ema_fast, self.template)
-                        _project_flat_graph_flow_(self.ema_slow, self.template)
-                        self.total_ag_steps += int(meta.get("ag_steps", 0))
-                        self.total_sim_s += float(meta.get("sim_s", 0.0))
-                        d_norm = float(delta.norm().item())
-                        self.sync_events.append({
-                            "v_hub": vh, "rank": rank, "tau": tau,
-                            "eta_eff": round(eta_eff, 4), "delta_norm": round(d_norm, 4),
-                            "loss_vel": meta.get("loss_vel", 0.0), "grad_snr": meta.get("grad_snr", 0.0),
-                            "is_rho": meta.get("is_rho", 1.0),
-                        })
-                        snap_known = int(meta.get("snap_ver", -1))
-                        send_snap = (self.snap_ver != snap_known)
-                        resp_meta = json.dumps({
-                            "v_hub": vh, "tau": tau, "snap_ver": self.snap_ver,
-                            "has_snap": send_snap,
-                            "archive": list(self.exp_order[-12:]),
-                        }).encode("utf-8")
-                        blob = _flat_f32_to_bf16_bytes(self.theta_global)
-                        if send_snap:
-                            blob = blob + _flat_f32_to_bf16_bytes(self.main_snap)
-                    resp = struct.pack("!I", len(resp_meta)) + resp_meta + blob
-                    _send_all(conn, struct.pack("!I", len(resp)) + resp)
-
-                elif rpc == DILOCO_RPC_PUSH_EXP:
-                    mlen = struct.unpack("!I", payload[:4])[0]
-                    meta = json.loads(payload[4 : 4 + mlen].decode("utf-8"))
-                    w_raw = payload[4 + mlen :]
-                    with self.lock:
-                        name = f"exp_f{len(self.exp_order)}"
-                        self.exp_archive[name] = w_raw
-                        self.exp_order.append(name)
-                        if self.out_dir is not None:
-                            self._save_flat_ckpt(_unpack_bf16_bytes_to_flat_f32(w_raw, self.n_params), self.out_dir / f"{name}.pt")
-                        print(
-                            f"    >>> [ASYNC ARCHIVE] R{meta['rank']} promoted {name} "
-                            f"(wr_vs_snap={meta['wr']:.3f}, total_archive={len(self.exp_order)}, v_hub={self.v_hub})",
-                            flush=True,
-                        )
-                    rm = json.dumps({"name": name}).encode("utf-8")
-                    _send_all(conn, struct.pack("!I", len(rm)) + rm)
-
-                elif rpc == DILOCO_RPC_FETCH_EXP:
-                    name = payload.decode("utf-8")
-                    with self.lock:
-                        raw = self.exp_archive.get(name, b"")
-                    _send_all(conn, struct.pack("!I", len(raw)) + raw)
-
-                elif rpc == DILOCO_RPC_ADV_SNAP:
-                    meta = json.loads(payload.decode("utf-8"))
-                    with self.lock:
-                        advanced = False
-                        if self.v_hub >= self.snap_ver + 2:
-                            self.main_snap.copy_(self.theta_global)
-                            self.snap_ver = self.v_hub
-                            sname = f"main_s{self.snap_count}"
-                            self.snap_count += 1
-                            advanced = True
-                            if self.out_dir is not None:
-                                self._save_flat_ckpt(self.main_snap, self.out_dir / f"{sname}.pt")
-                            print(
-                                f"    >>> [ASYNC SNAP] R{meta['rank']} advanced main_snap -> {sname} "
-                                f"(wr={meta['wr']:.3f}, v_hub={self.v_hub})",
-                                flush=True,
-                            )
-                    rm = json.dumps({"advanced": advanced, "snap_ver": self.snap_ver}).encode("utf-8")
-                    _send_all(conn, struct.pack("!I", len(rm)) + rm)
-
-                elif rpc == DILOCO_RPC_DONE:
-                    meta = json.loads(payload.decode("utf-8"))
-                    with self.lock:
-                        self.done_ranks.add(int(meta["rank"]))
-                        self.total_ag_steps += int(meta.get("rem_ag_steps", 0))
-                        self.total_sim_s += float(meta.get("rem_sim_s", 0.0))
-                        if len(self.done_ranks) >= self.world_size:
-                            self._all_done.set()
-                    _send_all(conn, struct.pack("!I", 2) + b"ok")
-        finally:
+            if got is None:
+                continue
+            src_node, rpc, payload = got
             try:
-                conn.close()
-            except OSError:
-                pass
+                resp = self.handle_rpc(rpc, payload)
+                self.ep.send(src_node, rpc, resp, timeout_ms=10000)
+            except Exception as ex:
+                if not self._stop.is_set():
+                    print(f"[async-diloco-hub] /mesh0 rpc={rpc} src={src_node} err: {ex}", file=sys.stderr, flush=True)
 
     def wait_all_done(self, timeout: float = 300.0) -> None:
         self._all_done.wait(timeout=timeout)
@@ -2295,36 +2256,46 @@ class AsyncDiLoCoHub:
 
     def close(self) -> None:
         self._stop.set()
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+        if self.ep is not None:
+            self.ep.close()
+            self.ep = None
 
 
 class AsyncDiLoCoClient:
-    """Persistent point-to-point TCP client for zero-barrier Async DiLoCo sync (<4 ms)."""
+    """Zero-TCP /mesh0 TB5 RDMA client for zero-barrier Async DiLoCo sync (<3 ms)."""
 
-    def __init__(self, hub_addr: str, n_params: int):
-        self.hub_addr = hub_addr
+    def __init__(
+        self,
+        service_name: str,
+        n_params: int,
+        *,
+        rank: int = 0,
+        local_hub: AsyncDiLoCoHub | None = None,
+    ):
+        self.service_name = str(service_name)
         self.n_params = int(n_params)
-        host, port_s = hub_addr.rsplit(":", 1)
-        last_err: Exception | None = None
-        for _ in range(60):
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                s.connect((host, int(port_s)))
-                self.sock = s
-                return
-            except OSError as e:
-                last_err = e
-                time.sleep(0.25)
-        raise RuntimeError(f"AsyncDiLoCoClient failed to connect to {hub_addr}: {last_err}")
+        self.local_hub = local_hub
+        self.ep: MeshEndpoint | None = None
+        self.hub_node: int = 0
+        if self.local_hub is None:
+            max_msg = max(32 * 1024 * 1024, self.n_params * 4 + 65536)
+            self.ep = MeshEndpoint(
+                self.service_name,
+                is_server=False,
+                max_msg_bytes=max_msg,
+                timeout_ms=10000,
+                slot_hint=int(rank),
+            )
+            self.hub_node = self.ep.find_server(timeout_ms=20000)
 
     def _call(self, rpc: int, payload: bytes) -> bytes:
-        _send_all(self.sock, struct.pack("!II", rpc, len(payload)) + payload)
-        rlen = struct.unpack("!I", _recv_exact(self.sock, 4))[0]
-        return _recv_exact(self.sock, rlen) if rlen > 0 else b""
+        if self.local_hub is not None:
+            return self.local_hub.handle_rpc(rpc, payload)
+        assert self.ep is not None
+        _, _, resp = self.ep.rpc(self.hub_node, rpc, payload, timeout_ms=15000)
+        return resp
 
     def sync_main(
         self,
@@ -2366,10 +2337,9 @@ class AsyncDiLoCoClient:
         self._call(DILOCO_RPC_DONE, json.dumps({"rank": rank, "rem_ag_steps": rem_ag_steps, "rem_sim_s": rem_sim_s}).encode("utf-8"))
 
     def close(self) -> None:
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+        if self.ep is not None:
+            self.ep.close()
+            self.ep = None
 
 
 @torch.no_grad()
@@ -2518,17 +2488,16 @@ def run_async_diloco(args: argparse.Namespace) -> None:
                 "n_params": int(n_one),
                 "mode": "async_diloco",
             }, indent=2))
-        hub_port = int(args.tp_comm_id.rsplit(":", 1)[1])
         hub = AsyncDiLoCoHub(
             main_model,
-            bind_addr=f"0.0.0.0:{hub_port}",
+            service_name=args.tp_comm_id,
             world_size=ws,
             out_dir=out_dir,
             outer_lr=float(getattr(args, "diloco_outer_lr", 0.65)),
             outer_beta=float(getattr(args, "diloco_outer_beta", 0.70)),
         )
 
-    client = AsyncDiLoCoClient(args.tp_comm_id, n_one)
+    client = AsyncDiLoCoClient(args.tp_comm_id, n_one, rank=rank, local_hub=hub)
 
     variants: dict[str, GraphFlowPolicy | None] = {
         "default": None,
@@ -2821,8 +2790,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="4-Studio Distributed Metal 4 Trainer (Async DiLoCo / RDMA-DP / TP)")
     ap.add_argument("--role", choices=("rdma-dp", "rdma-dp-flow", "rdma-dp-league", "rdma-dp-concurrent", "async-diloco", "learner", "actor", "tp-bench"), required=True)
     ap.add_argument("--config", type=str, default=str(CONFIGS_DIR / "sim_dt_grpo_pfsp.json"))
-    ap.add_argument("--bind", type=str, default="0.0.0.0:29810")
-    ap.add_argument("--learner-addr", type=str, default="10.0.0.124:29810")
+    ap.add_argument("--bind", type=str, default="mesh-actor-learner")
+    ap.add_argument("--learner-addr", type=str, default="mesh-actor-learner")
     ap.add_argument("--num-actors", type=int, default=3)
     ap.add_argument("--actor-id", type=int, default=1)
     ap.add_argument("--num-worlds", type=int, default=4)
@@ -2844,7 +2813,7 @@ def main() -> None:
     ap.add_argument("--out-dir", type=str, default="")
     ap.add_argument("--tp-world-size", type=int, default=4)
     ap.add_argument("--tp-rank", type=int, default=0)
-    ap.add_argument("--tp-comm-id", type=str, default="10.0.0.124:29820")
+    ap.add_argument("--tp-comm-id", type=str, default="mesh-diloco")
     ap.add_argument("--tp-envs", type=int, default=256)
     ap.add_argument("--wire-mode", choices=("had8_gather", "gather", "f32"), default="had8_gather")
     ap.add_argument("--arch", choices=("tied4", "untied2", "untied3", "untied4", "untied6", "plc141", "plc1221"), default="tied4")

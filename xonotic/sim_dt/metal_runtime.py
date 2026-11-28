@@ -26,6 +26,7 @@ MG_BUF_WEIGHT = 0
 MG_BUF_ARENA = 1
 MG_BUF_STATE = 2
 MG_BUF_VIEW = 3
+MG_BUF_TRANSIENT = 4
 
 MG_DTYPE_BF16 = 0
 MG_DTYPE_F16 = 1
@@ -89,6 +90,25 @@ class MeshGraphOp(ctypes.Structure):
     ]
 
 
+class MeshEpCfg(ctypes.Structure):
+    _fields_ = [
+        ("max_msg_bytes", ctypes.c_uint32),
+        ("timeout_ms", ctypes.c_uint32),
+        ("is_server", ctypes.c_uint32),
+        ("slot_hint", ctypes.c_uint32),
+    ]
+
+
+class MeshEpMsg(ctypes.Structure):
+    _fields_ = [
+        ("seq", ctypes.c_uint64),
+        ("src_node", ctypes.c_uint32),
+        ("tag", ctypes.c_uint32),
+        ("bytes", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+    ]
+
+
 _CACHED_LIB: ctypes.CDLL | None = None
 
 
@@ -127,6 +147,10 @@ def _load_mesh_graph_lib() -> ctypes.CDLL:
     lib.mesh_graph_add_op.restype = ctypes.c_int
     lib.mesh_graph_compile.argtypes = [ctypes.c_void_p]
     lib.mesh_graph_compile.restype = ctypes.c_int
+    lib.mesh_graph_barrier.argtypes = [ctypes.c_void_p]
+    lib.mesh_graph_barrier.restype = ctypes.c_int
+    lib.mesh_graph_node_id.argtypes = [ctypes.c_void_p]
+    lib.mesh_graph_node_id.restype = ctypes.c_uint32
     lib.mesh_graph_run.argtypes = [
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
         ctypes.POINTER(ctypes.c_int32), ctypes.c_uint32, ctypes.POINTER(ctypes.c_double),
@@ -136,6 +160,37 @@ def _load_mesh_graph_lib() -> ctypes.CDLL:
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_double),
     ]
     lib.mesh_graph_run_fused.restype = ctypes.c_double
+    lib.mesh_ep_open.argtypes = [ctypes.c_char_p, ctypes.POINTER(MeshEpCfg)]
+    lib.mesh_ep_open.restype = ctypes.c_void_p
+    lib.mesh_ep_close.argtypes = [ctypes.c_void_p]
+    lib.mesh_ep_close.restype = None
+    lib.mesh_ep_local_node.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    lib.mesh_ep_local_node.restype = ctypes.c_int
+    lib.mesh_ep_discover.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)
+    ]
+    lib.mesh_ep_discover.restype = ctypes.c_int
+    lib.mesh_ep_find_server.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32]
+    lib.mesh_ep_find_server.restype = ctypes.c_int
+    lib.mesh_ep_peer_alive.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    lib.mesh_ep_peer_alive.restype = ctypes.c_int
+    lib.mesh_ep_send.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+    ]
+    lib.mesh_ep_send.restype = ctypes.c_int
+    lib.mesh_ep_recv.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(MeshEpMsg),
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+    ]
+    lib.mesh_ep_recv.restype = ctypes.c_int
+    lib.mesh_ep_rpc.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_uint32,
+        ctypes.POINTER(MeshEpMsg), ctypes.c_uint32,
+    ]
+    lib.mesh_ep_rpc.restype = ctypes.c_int
     lib.mesh_sample_ortho_noise_f32.argtypes = [
         ctypes.c_uint64, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
         ctypes.c_int32, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_void_p,
@@ -143,6 +198,116 @@ def _load_mesh_graph_lib() -> ctypes.CDLL:
     lib.mesh_sample_ortho_noise_f32.restype = None
     _CACHED_LIB = lib
     return lib
+
+
+class MeshEndpoint:
+    """Zero-TCP /mesh0 TB5 RDMA point-to-point endpoint (one-sided BULK8 mesh_write)."""
+
+    def __init__(
+        self,
+        service_name: str,
+        *,
+        is_server: bool = False,
+        max_msg_bytes: int = 32 * 1024 * 1024,
+        timeout_ms: int = 10000,
+        slot_hint: int = 0xFFFFFFFF,
+    ):
+        self.lib = _load_mesh_graph_lib()
+        self.service_name = str(service_name)
+        self.max_msg_bytes = int(max_msg_bytes)
+        cfg = MeshEpCfg(
+            max_msg_bytes=self.max_msg_bytes,
+            timeout_ms=int(timeout_ms),
+            is_server=1 if is_server else 0,
+            slot_hint=int(slot_hint) & 0xFFFFFFFF,
+        )
+        self.ep = self.lib.mesh_ep_open(self.service_name.encode("utf-8"), ctypes.byref(cfg))
+        if not self.ep:
+            raise OSError(
+                f"mesh_ep_open('{self.service_name}') failed: /mesh0 TB5 RDMA fabric unavailable "
+                "(no TCP fallback is permitted)"
+            )
+        nid = ctypes.c_uint32(0)
+        self.lib.mesh_ep_local_node(self.ep, ctypes.byref(nid))
+        self.local_node = int(nid.value)
+        self._rx_buf = (ctypes.c_uint8 * self.max_msg_bytes)()
+        self._rx_ptr = ctypes.addressof(self._rx_buf)
+
+    def discover(self) -> list[int]:
+        arr = (ctypes.c_uint32 * 8)()
+        cnt = ctypes.c_uint32(0)
+        rc = int(self.lib.mesh_ep_discover(self.ep, arr, 8, ctypes.byref(cnt)))
+        if rc != 0:
+            raise OSError(-rc, f"mesh_ep_discover failed ({rc})")
+        return [int(arr[i]) for i in range(int(cnt.value))]
+
+    def find_server(self, timeout_ms: int = 15000) -> int:
+        srv = ctypes.c_uint32(0)
+        rc = int(self.lib.mesh_ep_find_server(self.ep, ctypes.byref(srv), int(timeout_ms)))
+        if rc != 0:
+            raise TimeoutError(
+                f"mesh_ep_find_server('{self.service_name}') failed (rc={rc}) after {timeout_ms}ms"
+            )
+        return int(srv.value)
+
+    def peer_alive(self, node_id: int) -> bool:
+        return bool(self.lib.mesh_ep_peer_alive(self.ep, int(node_id)))
+
+    def send(self, dst_node: int, tag: int, data: bytes | bytearray | memoryview, timeout_ms: int = 0) -> None:
+        buf = data if isinstance(data, bytes) else bytes(data)
+        n = len(buf)
+        ptr = ctypes.cast(ctypes.c_char_p(buf), ctypes.c_void_p) if n > 0 else None
+        rc = int(self.lib.mesh_ep_send(self.ep, int(dst_node), int(tag), ptr, n, int(timeout_ms)))
+        if rc != 0:
+            raise OSError(-rc, f"mesh_ep_send(dst={dst_node}, tag={tag}, bytes={n}) failed (rc={rc})")
+
+    def recv(self, timeout_ms: int = 0) -> tuple[int, int, bytes] | None:
+        msg = MeshEpMsg()
+        rc = int(self.lib.mesh_ep_recv(self.ep, ctypes.byref(msg), self._rx_ptr, self.max_msg_bytes, int(timeout_ms)))
+        if rc == -60 or rc == -110:  # ETIMEDOUT on macOS (60) / Linux (110)
+            return None
+        if rc != 0:
+            raise OSError(-rc, f"mesh_ep_recv failed (rc={rc})")
+        n = int(msg.bytes)
+        if msg.flags & 1:
+            raise BufferError(f"mesh_ep_recv truncated: got {n} bytes > cap {self.max_msg_bytes}")
+        return int(msg.src_node), int(msg.tag), ctypes.string_at(self._rx_ptr, n)
+
+    def rpc(
+        self,
+        dst_node: int,
+        tag: int,
+        req: bytes | bytearray | memoryview,
+        timeout_ms: int = 0,
+    ) -> tuple[int, int, bytes]:
+        buf = req if isinstance(req, bytes) else bytes(req)
+        n = len(buf)
+        ptr = ctypes.cast(ctypes.c_char_p(buf), ctypes.c_void_p) if n > 0 else None
+        msg = MeshEpMsg()
+        rc = int(
+            self.lib.mesh_ep_rpc(
+                self.ep,
+                int(dst_node),
+                int(tag),
+                ptr,
+                n,
+                self._rx_ptr,
+                self.max_msg_bytes,
+                ctypes.byref(msg),
+                int(timeout_ms),
+            )
+        )
+        if rc != 0:
+            raise OSError(-rc, f"mesh_ep_rpc(dst={dst_node}, tag={tag}, bytes={n}) failed (rc={rc})")
+        rn = int(msg.bytes)
+        if msg.flags & 1:
+            raise BufferError(f"mesh_ep_rpc response truncated: got {rn} bytes > cap {self.max_msg_bytes}")
+        return int(msg.src_node), int(msg.tag), ctypes.string_at(self._rx_ptr, rn)
+
+    def close(self) -> None:
+        if getattr(self, "ep", None):
+            self.lib.mesh_ep_close(self.ep)
+            self.ep = None
 
 
 def _make_op(
