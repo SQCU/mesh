@@ -117,7 +117,17 @@ enum mesh_graph_op_kind {
   MG_OP_ROUTER_SUBSPACE_ALLREDUCE = 77, /* FP32RouterSubspaceCodec INT12 QR-subspace + FWHT-64 orthogonal allreduce */
   MG_OP_STOCHASTIC_SAMPLE_VERIFY = 78,  /* in-GPU Philox stochastic sampling + block/tree speculative verify */
   MG_OP_INKLING2_QKVR_PREP       = 82,  /* Inkling-2 Q/R scaled L2-clip (+ tau), K L2-clip, V weightless RMSNorm */
-  MG_OP_LOOP_GATE_NORM           = 83   /* Inkling-2 looped controller ((1-tanh(f))*dest + tanh(g)*msg) + RMSNorm */
+  MG_OP_LOOP_GATE_NORM           = 83,  /* Inkling-2 looped controller ((1-tanh(f))*dest + tanh(g)*msg) + RMSNorm */
+  MG_OP_MP_NORM_PAIR_CAT         = 84,  /* fused [mp_norm(a), mp_norm(b)] -> [T, 2*D] single-pass kernel */
+  MG_OP_MOE_GROUPED_WCODEC_PUBLISH = 85, /* MoE grouped wcodec with fused /mesh0 publish epilogue */
+  MG_OP_CROSSING_SUM_SCONV       = 86,  /* fused /mesh0 wait/sum -> static causal k=4 sconv_update */
+  /* Reserved cross-backend MeshIR opcodes (87..92, fail-closed until lowered on Metal): */
+  MG_OP_PARALLEL_FORK            = 87,  /* structured parallel branch fork delimiter */
+  MG_OP_PARALLEL_JOIN            = 88,  /* structured parallel branch join delimiter */
+  MG_OP_DUAL_CROSSING_NORM       = 89,  /* N-payload product-monoid collective + per-branch RMSNorm + tail */
+  MG_OP_ATTN_SPLIT_MERGE         = 90,  /* ALG_C1_LIFTED online-softmax merge over split-K transients */
+  MG_OP_MOE_ROUTE_BUCKET         = 91,  /* static-bounded (token, slot, expert, weight) bucket compaction */
+  MG_OP_QUANT_MATERIALIZE        = 92   /* explicit codec/domain materialization (e.g. tied lm_head) */
 };
 
 enum mesh_graph_ew_subop {
@@ -157,6 +167,8 @@ void         *mesh_graph_buffer_ptr(mesh_graph_t *g, int buf_id);
 
 int           mesh_graph_add_crossing(mesh_graph_t *g, uint32_t n_elems, uint32_t esize,
                                       int wire_mode, int is_argmax);
+int           mesh_graph_is_supported_op(uint32_t kind);
+int           mesh_graph_validate_op(const struct mesh_graph_op *op);
 int           mesh_graph_add_op(mesh_graph_t *g, const struct mesh_graph_op *op);
 int           mesh_graph_compile(mesh_graph_t *g);
 

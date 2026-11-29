@@ -63,6 +63,39 @@ class KernelScope(str, Enum):
     GRAD_COMM = "grad_comm"
 
 
+class KVViewMode(str, Enum):
+    """Distinguishes equal logical K==V from Gemma-4 shared-payload dual views."""
+
+    IDENTICAL = "identical"
+    SHARED_PAYLOAD_DUAL_VIEW = "shared_payload_dual_view"
+
+
+@dataclass(frozen=True)
+class KVViewSpec:
+    """Explicit logical K/V view contract over a single versioned KV payload.
+
+    In ``IDENTICAL`` mode, both logical K and V equal the unpacked stored tensor.
+    In ``SHARED_PAYLOAD_DUAL_VIEW`` mode (Gemma-4 ``keqv_had6`` / ``keqv_bs46``),
+    the stored payload is pre-RoPE ``U = v_norm(K_raw)``; logical ``V = U`` while
+    logical ``K = RoPE(RMSNorm(U, k_norm_weight))``.
+    """
+
+    mode: KVViewMode = KVViewMode.IDENTICAL
+    k_norm_eps: float = 1e-6
+    rope_theta: float = 1_000_000.0
+    has_k_norm: bool = False
+    has_k_rope: bool = False
+
+    def validate(self) -> None:
+        if self.mode == KVViewMode.SHARED_PAYLOAD_DUAL_VIEW and not (
+            self.has_k_norm or self.has_k_rope
+        ):
+            raise NoFeasiblePlanError(
+                "SHARED_PAYLOAD_DUAL_VIEW requires at least one K-only transform "
+                "(has_k_norm or has_k_rope)"
+            )
+
+
 class NumericsContract(str, Enum):
     BIT_EXACT = "bit_exact"
     BOUNDED_ROUNDING = "bounded_rounding"
@@ -74,6 +107,9 @@ class OrthoKind(str, Enum):
     NONE = "none"
     RADEMACHER_FWHT = "rademacher_fwht"
     PLAIN_FWHT = "plain_fwht"
+    PERM = "perm"
+    ROPE = "rope"
+    ROUTER_PROJ = "router_proj"
     ROTATION = "rotation"
 
 
@@ -88,6 +124,20 @@ class OrthoBasis:
     perm_id: str | None = None
     rad_sign_mask: int = 0
     norm_factor: float = 1.0
+
+    @property
+    def is_hadamard(self) -> bool:
+        return self.kind in (OrthoKind.RADEMACHER_FWHT, OrthoKind.PLAIN_FWHT)
+
+    @property
+    def commutes_with_scalar_norm(self) -> bool:
+        return self.kind in (
+            OrthoKind.NONE,
+            OrthoKind.RADEMACHER_FWHT,
+            OrthoKind.PLAIN_FWHT,
+            OrthoKind.PERM,
+            OrthoKind.ROTATION,
+        )
 
 
 IDENTITY_BASIS = OrthoBasis()

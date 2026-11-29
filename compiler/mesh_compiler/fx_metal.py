@@ -52,6 +52,7 @@ from .numerics_ir import (
     MG_OP_BLOCK_SPLIT_PACK,
     MG_OP_CONCAT,
     MG_OP_CROSSING_SUM_NORM,
+    MG_OP_CROSSING_SUM_SCONV,
     MG_OP_ELEMENTWISE,
     MG_OP_EMBEDDING,
     MG_OP_GATE_UP_ACT,
@@ -63,7 +64,9 @@ from .numerics_ir import (
     MG_OP_LINEAR_PUBLISH,
     MG_OP_LOOP_GATE_NORM,
     MG_OP_MOE_GROUPED_WCODEC,
+    MG_OP_MOE_GROUPED_WCODEC_PUBLISH,
     MG_OP_MP_NORM,
+    MG_OP_MP_NORM_PAIR_CAT,
     MG_OP_PAGED_MIXED_ATTENTION,
     MG_OP_PLE_GATE,
     MG_OP_RMS_NORM,
@@ -838,6 +841,109 @@ def _(
     return torch.empty((q.shape[0], int(h_q) * int(head_dim)), dtype=q.dtype, device=q.device)
 
 
+def _apply_half_rotated_rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Apply NeoX / Gemma-4 half-split RoPE to ``x`` of shape ``[H, T, D]``."""
+    d_rot = int(cos.shape[-1]) * 2
+    x_rot = x[..., :d_rot]
+    x_pass = x[..., d_rot:]
+    half = d_rot // 2
+    x1 = x_rot[..., :half]
+    x2 = x_rot[..., half:]
+    c = cos.unsqueeze(0).to(dtype=x.dtype, device=x.device)
+    s = sin.unsqueeze(0).to(dtype=x.dtype, device=x.device)
+    out_rot = torch.cat((x1 * c - x2 * s, x2 * c + x1 * s), dim=-1)
+    return torch.cat((out_rot, x_pass), dim=-1) if d_rot < x.shape[-1] else out_rot
+
+
+def paged_mixed_attention_dual_view_ref(
+    q: torch.Tensor,
+    kv_pool: torch.Tensor,
+    page_codecs: torch.Tensor,
+    page_offsets: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    h_q: int,
+    h_kv: int,
+    head_dim: int,
+    scale: float,
+    kv_view_spec: Any = None,
+    k_norm_weight: Optional[torch.Tensor] = None,
+    rope_cos: Optional[torch.Tensor] = None,
+    rope_sin: Optional[torch.Tensor] = None,
+    window: int = 0,
+    q_len: int = 1,
+) -> torch.Tensor:
+    """Reference paged attention distinguishing identical K==V from Gemma-4 dual views.
+
+    When ``kv_view_spec.mode == KVViewMode.SHARED_PAYLOAD_DUAL_VIEW``, each page slot
+    stores a single pre-RoPE payload ``U = v_norm(K_raw)``: logical ``V = U``, whereas
+    logical ``K = RoPE(RMSNorm(U, k_norm_weight))``. When ``KVViewMode.IDENTICAL``
+    (or ``kv_view_spec is None``), ``K = V = U``.
+    """
+    from .codec_registry import KVViewMode, KVViewSpec
+
+    spec = kv_view_spec if isinstance(kv_view_spec, KVViewSpec) else KVViewSpec()
+    spec.validate()
+    b_tot = int(q.shape[0])
+    ql = max(1, int(q_len))
+    q_3d = q.reshape(b_tot, int(h_q), int(head_dim)).float()
+    page_size = _infer_kv_page_size(page_offsets, page_codecs, int(h_kv), int(head_dim), True)
+    pool_u8 = kv_pool.view(torch.uint8).reshape(-1)
+    rep = max(1, int(h_q) // max(1, int(h_kv)))
+    outs: list[torch.Tensor] = []
+
+    for bi in range(b_tot):
+        stream = bi // ql
+        q_pos_off = bi % ql
+        seq_len = int(seq_lens[stream].item())
+        eff_len = max(1, min(seq_len, seq_len - (ql - 1 - q_pos_off))) if ql > 1 else max(1, seq_len)
+        start_t = max(0, eff_len - int(window)) if int(window) > 0 else 0
+        tok_positions = list(range(start_t, eff_len))
+
+        u_list: list[torch.Tensor] = []
+        for t in tok_positions:
+            log_page = t // page_size
+            slot_in_page = t % page_size
+            phys_page = int(block_table[stream, log_page].item())
+            codec = StorageCodec(int(page_codecs[phys_page].item()))
+            vec_b = _kv_vec_nbytes(int(h_kv), int(head_dim), codec)
+            base = int(page_offsets[phys_page].item()) + slot_in_page * vec_b
+            ut = _unpack_kv_vec_u8(pool_u8[base : base + vec_b], codec, int(h_kv), int(head_dim))
+            u_list.append(ut)
+
+        u_mat = torch.stack(u_list, dim=1)  # [h_kv, T, head_dim]
+        v_mat = u_mat
+        if spec.mode == KVViewMode.SHARED_PAYLOAD_DUAL_VIEW:
+            k_mat = u_mat
+            if spec.has_k_norm:
+                inv_rms = torch.rsqrt(k_mat.pow(2).mean(dim=-1, keepdim=True) + float(spec.k_norm_eps))
+                k_mat = k_mat * inv_rms
+                if k_norm_weight is not None:
+                    k_mat = k_mat * k_norm_weight.float().to(k_mat.device).view(1, 1, int(head_dim))
+            if spec.has_k_rope:
+                if rope_cos is None or rope_sin is None:
+                    raise ValueError("SHARED_PAYLOAD_DUAL_VIEW with has_k_rope=True requires rope_cos/rope_sin")
+                pos_idx = torch.tensor(tok_positions, dtype=torch.long, device=rope_cos.device)
+                k_mat = _apply_half_rotated_rope(k_mat, rope_cos[pos_idx].float(), rope_sin[pos_idx].float())
+        else:
+            k_mat = u_mat
+
+        if rep > 1:
+            k_mat = k_mat.repeat_interleave(rep, dim=0)
+            v_mat = v_mat.repeat_interleave(rep, dim=0)
+
+        scores = torch.einsum("hd,htd->ht", q_3d[bi], k_mat) * float(scale)
+        probs = torch.softmax(scores, dim=-1)
+        out_i = torch.einsum("ht,htd->hd", probs, v_mat).reshape(1, int(h_q) * int(head_dim))
+        outs.append(out_i.to(q.dtype))
+    return torch.cat(outs, dim=0)
+
+
 @torch.library.custom_op("mesh::sconv_update", mutates_args=("state",))
 def _mesh_sconv_update(
     x: torch.Tensor,
@@ -1549,8 +1655,118 @@ def _lower_fx_to_ir_internal(
     kept_weights: list[torch.Tensor] = []
     weight_bytes = 0
 
-    # 1. Bind placeholders (weights, buffers, constants, user inputs) as explicit Metal buffers.
+    # 0. General AOT Horizontal Linear Fusion pre-scan (M == 1 BF16 sibling linears sharing identical input x).
+    #    Packs each consistent weight tuple into ONE contiguous MG_BUF_WEIGHT (1.0x RAM, works with streaming
+    #    weight_loader) and exposes each original weight target as a zero-copy MG_BUF_VIEW for shared_buffers!
     nodes = list(gm.graph.nodes)
+    horiz_first_node: dict[fx.Node, tuple[str, list[fx.Node], int]] = {}  # first_lin -> (w_cat_name, [lin_nodes], K)
+    horiz_packed_group: dict[str, tuple[str, int]] = {}  # param_target -> (w_cat_name, byte_offset)
+    horiz_wcat_members: dict[str, list[tuple[str, int, int]]] = {}  # w_cat_name -> [(target, n_rows, byte_off)]
+    if not shared_buffers:
+        ph_by_name = {n.name: n for n in nodes if n.op == "placeholder"}
+        cands_by_x: dict[fx.Node, list[tuple[fx.Node, str, int, int]]] = {}
+        for n in nodes:
+            if not _is_linear_op(n):
+                continue
+            x_n, w_n = _linear_args(n)
+            if not (isinstance(x_n, fx.Node) and isinstance(w_n, fx.Node) and w_n.op == "placeholder"):
+                continue
+            if w_n.name not in input_kind_by_node:
+                continue
+            wk, wt = input_kind_by_node[w_n.name]
+            if wk not in (InputKind.PARAMETER, InputKind.CONSTANT_TENSOR):
+                continue
+            # Exclude linears that fuse into crossings or GeGLU/SwiGLU
+            u1 = _single_user_chain(n)
+            if u1 is not None and (
+                _is_op(u1, "mesh::all_reduce_sum", "c10d_functional::all_reduce")
+                or _is_gelu_op(u1)
+                or _is_silu_op(u1)
+            ):
+                continue
+            y_sh, y_dt = _node_shape_dtype(n)
+            w_sh, w_dt = _node_shape_dtype(w_n)
+            if y_dt != MG_DTYPE_BF16 or w_dt != MG_DTYPE_BF16 or len(w_sh) != 2:
+                continue
+            M = math.prod(y_sh[:-1]) if len(y_sh) > 1 else 1
+            if M != 1:
+                continue
+            cands_by_x.setdefault(x_n, []).append((n, wt, int(w_sh[0]), int(w_sh[1])))
+
+        # Ensure every parameter target participates in AT MOST ONE consistent weight-tuple across the graph
+        # (handles looped models where the same layer's (wq, wr, gate, sink) repeats across passes!)
+        wt_to_tuple: dict[str, tuple[str, ...]] = {}
+        bad_tuples: set[tuple[str, ...]] = set()
+        valid_groups: list[tuple[fx.Node, tuple[str, ...], list[tuple[fx.Node, str, int, int]]]] = []
+        for x_n, grp in cands_by_x.items():
+            if len(grp) < 2:
+                continue
+            K0 = grp[0][3]
+            if any(item[3] != K0 for item in grp):
+                continue
+            tot_N = sum(item[2] for item in grp)
+            if tot_N % 4 != 0:
+                continue
+            w_tup = tuple(item[1] for item in grp)
+            if len(set(w_tup)) != len(w_tup):
+                continue
+            conflict = False
+            for wt in w_tup:
+                prev_t = wt_to_tuple.get(wt)
+                if prev_t is not None and prev_t != w_tup:
+                    bad_tuples.add(prev_t)
+                    bad_tuples.add(w_tup)
+                    conflict = True
+            if not conflict:
+                for wt in w_tup:
+                    wt_to_tuple[wt] = w_tup
+                valid_groups.append((x_n, w_tup, grp))
+
+        wcat_name_by_tup: dict[tuple[str, ...], str] = {}
+        for x_n, w_tup, grp in valid_groups:
+            if w_tup in bad_tuples:
+                continue
+            wcat_nm = wcat_name_by_tup.get(w_tup)
+            if wcat_nm is None:
+                wcat_nm = f"__hlin_wcat_{len(wcat_name_by_tup)}"
+                wcat_name_by_tup[w_tup] = wcat_nm
+                K0 = grp[0][3]
+                boff = 0
+                members: list[tuple[str, int, int]] = []
+                for _, wt, n_rows, _ in grp:
+                    horiz_packed_group[wt] = (wcat_nm, boff)
+                    members.append((wt, n_rows, boff))
+                    boff += n_rows * K0 * 2
+                horiz_wcat_members[wcat_nm] = members
+            horiz_first_node[grp[0][0]] = (wcat_nm, [item[0] for item in grp], grp[0][3])
+
+        # Allocate each packed W_cat Metal buffer ONCE and populate zero-copy (1.0x RAM)
+        for wcat_nm, members in horiz_wcat_members.items():
+            K0 = sd[members[0][0]].shape[1] if members[0][0] in sd else consts[members[0][0]].shape[1]
+            tot_N = sum(m[1] for m in members)
+            tot_bytes = tot_N * K0 * 2
+            if lib is not None and handle:
+                wcat_bid = lib.mesh_graph_add_buffer(handle, tot_bytes, MG_BUF_WEIGHT, None, -1, 0)
+                base_ptr = lib.mesh_graph_buffer_ptr(handle, wcat_bid)
+                for wt, n_rows, boff in members:
+                    t_meta = sd[wt] if wt in sd else consts[wt]
+                    if weight_loader is not None and t_meta.device.type == "meta":
+                        t_src = weight_loader(wt).detach().cpu().contiguous()
+                    else:
+                        t_src = t_meta.detach().cpu().contiguous()
+                    nb = t_src.numel() * t_src.element_size()
+                    if base_ptr and nb:
+                        C.memmove(C.c_void_p(base_ptr + boff), C.c_void_p(t_src.data_ptr()), nb)
+                    del t_src
+            else:
+                wcat_bid = -1
+            weight_bytes += tot_bytes
+            vals[wcat_nm] = IRValue(
+                wcat_nm, (tot_N, K0), MG_DTYPE_BF16, tot_bytes, buf_id=wcat_bid,
+                buf_kind=MG_BUF_WEIGHT, is_persistent=True, domain=DataDomain.WEIGHT,
+            )
+
+    # 1. Bind placeholders (weights, buffers, constants, user inputs) as explicit Metal buffers.
     for node in nodes:
         if node.op != "placeholder":
             continue
@@ -1561,6 +1777,20 @@ def _lower_fx_to_ir_internal(
             t_meta = sd[target] if target in sd else consts[target]
             t_dt = torch.int32 if t_meta.dtype == torch.int64 else t_meta.dtype
             t_bytes = t_meta.numel() * t_dt.itemsize
+            if target in horiz_packed_group:
+                wcat_nm, boff = horiz_packed_group[target]
+                wcat_bid = vals[wcat_nm].buf_id
+                bid = (
+                    lib.mesh_graph_add_buffer(handle, t_bytes, MG_BUF_VIEW, None, wcat_bid, boff)
+                    if (lib is not None and handle and wcat_bid >= 0)
+                    else -1
+                )
+                vals[node.name] = IRValue(
+                    node.name, shape, mg_dt, t_bytes, buf_id=bid, buf_kind=MG_BUF_VIEW,
+                    is_persistent=True, domain=DataDomain.WEIGHT,
+                )
+                state_meta[target] = (bid, shape, t_dt)
+                continue
             if lib is not None and handle:
                 if shared_buffers and target in shared_buffers:
                     src_g, src_name = shared_buffers[target]
@@ -1729,6 +1959,26 @@ def _lower_fx_to_ir_internal(
                     f=[eps1, 0.0, 0.0, 0.0],
                     attrs={"wire_mode": wm_int},
                 ))
+        elif (
+            u2 is not None
+            and _is_op(u2, "mesh::sconv_update")
+            and u1 not in output_nodes
+            and len(u2.args) >= 5
+            and int(u2.args[3]) == 4
+            and not bool(u2.args[4])
+        ):
+            # Fuse /mesh0 all_reduce_sum -> static causal k=4 sconv_update!
+            _, w_n, st_n = u2.args[0], u2.args[1], u2.args[2]
+            consumed.add(u2)
+            ensure_val(u2)
+            ops.append(IRNode(
+                MG_OP_CROSSING_SUM_SCONV, yv.mg_dtype,
+                inputs=[prod_name, resolve(w_n), None, None],
+                outputs=[u2.name, resolve(st_n)],
+                u=[0, M, N, 1, wm_int, 0, 0, 0],
+                f=[0.0, 0.0, 0.0, 0.0],
+                attrs={"wire_mode": wm_int},
+            ))
         else:
             ensure_val(u1)
             ops.append(IRNode(
@@ -1881,6 +2131,31 @@ def _lower_fx_to_ir_internal(
                             ))
                             continue
 
+            # Check B3: Horizontally fused sibling BF16 linears sharing identical input x (M == 1)!
+            if node in horiz_first_node:
+                wcat_nm, grp_nodes, K = horiz_first_node[node]
+                tot_N = vals[wcat_nm].shape[0]
+                ycat_nm = f"{node.name}__hlin_out"
+                vals[ycat_nm] = IRValue(ycat_nm, (1, tot_N), MG_DTYPE_BF16, tot_N * 2)
+                ops.append(IRNode(
+                    MG_OP_LINEAR, MG_DTYPE_BF16,
+                    inputs=[resolve(x_n), wcat_nm],
+                    outputs=[ycat_nm],
+                    u=[1, tot_N, K, 0, 0, 0, 0, 0],
+                ))
+                byte_off = 0
+                for gn in grp_nodes:
+                    if gn is not node:
+                        consumed.add(gn)
+                    gsh, gdt = _node_shape_dtype(gn)
+                    gnbytes = _node_nbytes(gn)
+                    vals[gn.name] = IRValue(
+                        gn.name, gsh, gdt, gnbytes,
+                        alias_of=ycat_nm, alias_byte_off=byte_off,
+                    )
+                    byte_off += gnbytes
+                continue
+
             yv = ensure_val(node)
             M = math.prod(yv.shape[:-1])
             N = yv.shape[-1]
@@ -1993,6 +2268,25 @@ def _lower_fx_to_ir_internal(
             n_experts = vals[resolve(rw_n)].shape[0]
             inter_dim = vals[resolve(wgu_n)].shape[1] // 2
             r_flags = (1 if rb_n is not None else 0) | ((int(r_mode) & 1) << 1)
+            u1 = _single_user_chain(node)
+            if world_size > 1 and u1 is not None and _is_op(u1, "mesh::all_reduce_sum", "c10d_functional::all_reduce"):
+                consumed.add(u1)
+                cid_spec = (M * D, _dtype_itemsize(yv.mg_dtype), wm_int, 0)
+                ops.append(IRNode(
+                    MG_OP_MOE_GROUPED_WCODEC_PUBLISH, yv.mg_dtype,
+                    inputs=[
+                        resolve(x_n), resolve(rw_n), resolve(wgu_n), resolve_opt(sgu_n),
+                        resolve(wd_n), resolve_opt(sd_n), resolve_opt(rb_n),
+                        resolve_opt(mgu_n), resolve_opt(md_n),
+                    ],
+                    outputs=[node.name],
+                    u=[M, D, n_experts, int(top_k), int(codec_id), 0, r_flags, inter_dim],
+                    f=[0.0, float(route_scale), float(g_cap), float(u_cap)],
+                    crossing_spec=cid_spec,
+                    attrs={"codec": StorageCodec(int(codec_id)), "router_bias_buf": resolve_opt(rb_n)},
+                ))
+                _emit_crossing_tail(node.name, yv, M, D, u1)
+                continue
             ops.append(IRNode(
                 MG_OP_MOE_GROUPED_WCODEC, yv.mg_dtype,
                 inputs=[
@@ -2817,11 +3111,13 @@ def compile_fx_to_metal(
                 op.u[3] = cid
             elif op.kind == MG_OP_WCODEC_LINEAR_PUBLISH:
                 op.u[7] = cid
+            elif op.kind == MG_OP_MOE_GROUPED_WCODEC_PUBLISH:
+                op.u[5] = cid
             elif op.kind == MG_OP_VOCAB_ARGMAX:
                 op.u[3] = cid
             elif op.kind in (MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE):
                 op.u[0] = cid
-        elif op.kind in (MG_OP_CROSSING_SUM_NORM, MG_OP_ALLREDUCE) and op.crossing_spec is None and world_size > 1:
+        elif op.kind in (MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_ALLREDUCE) and op.crossing_spec is None and world_size > 1:
             op.u[0] = last_cid
 
         st = MeshGraphOpStruct()

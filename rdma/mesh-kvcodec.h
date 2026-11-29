@@ -1343,10 +1343,18 @@ inline void mg_decode_kv_block_to_smem(
   }
 
   bool use_sparse = (cfg.flags & MG_ATTN_FLAG_SPARSE_IDX) != 0u;
-  uint total_items = use_sparse ? cfg.sparse_len : seq_len;
+  uint w_start = 0u;
+  if (!use_sparse && cfg.sliding_window > 0u) {
+    int min_qpos = q_pos_reg[0];
+    for (uint qi = 1u; qi < q_cnt; ++qi) min_qpos = min(min_qpos, q_pos_reg[qi]);
+    int lo = min_qpos - int(cfg.sliding_window) + 1;
+    if (lo > 0) w_start = uint(lo);
+  }
+  uint w_end = use_sparse ? cfg.sparse_len : seq_len;
+  uint total_items = (w_end > w_start) ? (w_end - w_start) : 0u;
   uint items_per_split = (total_items + cfg.num_splits - 1u) / cfg.num_splits;
-  uint i_start = split_id * items_per_split;
-  uint i_end = min(i_start + items_per_split, total_items);
+  uint i_start = w_start + split_id * items_per_split;
+  uint i_end = min(i_start + items_per_split, w_end);
 
   bool k_eq_v = (cfg.flags & MG_ATTN_FLAG_K_EQ_V) != 0u;
   bool use_page_off = (cfg.flags & MG_ATTN_FLAG_PAGE_BYTE_OFF) != 0u;
@@ -1565,6 +1573,330 @@ inline void mg_decode_kv_block_to_smem(
       }
     }
   }
+}
+
+template <uint Q_TILE>
+static inline void mg_paged_mixed_flash_decode_split_d128_impl(
+    const device bfloat* Q,
+    const device uchar* k_pool,
+    const device uchar* v_pool,
+    const device int* block_table,
+    const device int* seq_lens,
+    const device uchar* page_codec_id,
+    const device ulong* page_byte_off,
+    const device uint* page_slot_bytes,
+    const device uchar* slot_bos_flags,
+    const device bfloat* rel_q,
+    const device bfloat* rel_logits_p,
+    const device int* q_positions,
+    const device int* sparse_indices,
+    const device uchar* rvq_remap,
+    const device half4* rvq_codebooks,
+    const device half4* rvq_mu,
+    device float* O_part,
+    device float* m_part,
+    device float* l_part,
+    threadgroup float* sm_k,
+    threadgroup float* sm_v,
+    threadgroup int* sm_kpos,
+    threadgroup uint* sm_codec,
+    threadgroup ulong* sm_k_off,
+    threadgroup ulong* sm_v_off,
+    constant MgMixedAttnDesc& cfg,
+    uint3 gid,
+    uint tid) {
+  uint kv_h = gid.x;
+  uint split_id = gid.y;
+  uint z = gid.z;
+  uint gqa = max(1u, cfg.n_q_heads / max(1u, cfg.n_kv_heads));
+  uint h_tiles = (gqa + 7u) >> 3u;
+  uint q_tiles = (cfg.q_len + Q_TILE - 1u) / Q_TILE;
+  uint b = z / (h_tiles * q_tiles);
+  uint rem = z - b * (h_tiles * q_tiles);
+  uint h_tile = rem / q_tiles;
+  uint q_tile = rem - h_tile * q_tiles;
+  if (b >= cfg.batch_size || kv_h >= cfg.n_kv_heads || split_id >= cfg.num_splits) return;
+
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint local_h = h_tile * 8u + sg;
+  bool head_active = (local_h < gqa);
+  uint qh = kv_h * gqa + min(local_h, gqa - 1u);
+  uint q_base = q_tile * Q_TILE;
+  uint q_cnt = min(Q_TILE, cfg.q_len - q_base);
+  uint seq_len = uint(max(seq_lens[b], 0));
+
+  float4 q_reg[Q_TILE];
+  float4 acc[Q_TILE];
+  float m_max[Q_TILE];
+  float l_sum[Q_TILE];
+  int q_pos_reg[Q_TILE];
+  float rq_reg[Q_TILE];
+
+  bool has_q_pos = (cfg.flags & MG_ATTN_FLAG_HAS_Q_POS) != 0u;
+  bool use_rel = (cfg.d_rel > 0u && cfg.rel_extent > 0u);
+  bool rel_clamp = (cfg.flags & MG_ATTN_FLAG_REL_CLAMP) != 0u;
+
+  #pragma clang loop unroll(full)
+  for (uint qi = 0u; qi < Q_TILE; ++qi) {
+    uint q_idx = q_base + min(qi, q_cnt - 1u);
+    q_pos_reg[qi] = has_q_pos
+        ? q_positions[b * cfg.q_len + q_idx]
+        : (int(seq_len) - int(cfg.q_len) + int(q_idx));
+    const device bfloat* qp = Q + (ulong(b * cfg.q_len + q_idx) * cfg.n_q_heads + qh) * 128ul;
+    q_reg[qi] = head_active
+        ? float4(float(qp[lane]), float(qp[lane + 32u]), float(qp[lane + 64u]), float(qp[lane + 96u]))
+        : float4(0.0f);
+    acc[qi] = float4(0.0f);
+    m_max[qi] = -INFINITY;
+    l_sum[qi] = 0.0f;
+    rq_reg[qi] = (use_rel && head_active && lane < cfg.d_rel)
+        ? float(rel_q[(ulong(b * cfg.q_len + q_idx) * cfg.n_q_heads + qh) * cfg.d_rel + lane])
+        : 0.0f;
+  }
+
+  bool use_sparse = (cfg.flags & MG_ATTN_FLAG_SPARSE_IDX) != 0u;
+  uint w_start = 0u;
+  if (!use_sparse && cfg.sliding_window > 0u) {
+    int min_qpos = q_pos_reg[0];
+    #pragma clang loop unroll(full)
+    for (uint qi = 1u; qi < Q_TILE; ++qi) {
+      if (qi < q_cnt) min_qpos = min(min_qpos, q_pos_reg[qi]);
+    }
+    int lo = min_qpos - int(cfg.sliding_window) + 1;
+    if (lo > 0) w_start = uint(lo);
+  }
+  uint w_end = use_sparse ? cfg.sparse_len : seq_len;
+  uint total_items = (w_end > w_start) ? (w_end - w_start) : 0u;
+  uint items_per_split = (total_items + cfg.num_splits - 1u) / cfg.num_splits;
+  uint i_start = w_start + split_id * items_per_split;
+  uint i_end = min(i_start + items_per_split, w_end);
+
+  bool k_eq_v = (cfg.flags & MG_ATTN_FLAG_K_EQ_V) != 0u;
+  bool use_page_off = (cfg.flags & MG_ATTN_FLAG_PAGE_BYTE_OFF) != 0u;
+  bool use_page_slot_b = (cfg.flags & MG_ATTN_FLAG_PAGE_SLOT_BYTES) != 0u;
+  bool use_slot_bos = (cfg.flags & MG_ATTN_FLAG_SLOT_BOS) != 0u;
+  bool rht_no_rht = (cfg.flags & MG_ATTN_FLAG_RHT_ZP_NO_RHT) != 0u;
+
+  const device int* btbl = block_table + ulong(b) * cfg.max_pages_per_seq;
+
+  for (uint t = i_start; t < i_end; t += 8u) {
+    uint cnt = min(8u, i_end - t);
+    if (sg == 0u && lane < cnt) {
+      int kpos = use_sparse ? sparse_indices[ulong(b) * cfg.sparse_stride + (t + lane)] : int(t + lane);
+      if (kpos < 0 || uint(kpos) >= seq_len) {
+        sm_kpos[lane] = -1;
+        sm_codec[lane] = MG_CODEC_BF16;
+        sm_k_off[lane] = 0ul;
+        sm_v_off[lane] = 0ul;
+      } else {
+        uint lp = uint(kpos) / cfg.page_size;
+        uint slot_in_p = uint(kpos) % cfg.page_size;
+        int pp_i = btbl[lp];
+        if (pp_i < 0) {
+          sm_kpos[lane] = -1;
+          sm_codec[lane] = MG_CODEC_BF16;
+          sm_k_off[lane] = 0ul;
+          sm_v_off[lane] = 0ul;
+        } else {
+          ulong pp = ulong(pp_i);
+          ulong phys_slot = pp * ulong(cfg.page_size) + ulong(slot_in_p);
+          uint codec = (use_slot_bos && slot_bos_flags[phys_slot] != 0u)
+              ? MG_CODEC_BF16 : uint(page_codec_id[pp]);
+          ulong poff = use_page_off ? page_byte_off[pp] : (pp * ulong(cfg.stride_page_bytes));
+          uint ks = use_page_slot_b ? page_slot_bytes[pp]
+              : ((cfg.stride_slot_bytes != 0u)
+                  ? cfg.stride_slot_bytes
+                  : mg_kv_codec_slot_bytes_dev(codec, 128u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, false));
+          uint vs = use_page_slot_b ? page_slot_bytes[pp]
+              : ((cfg.stride_slot_bytes != 0u)
+                  ? cfg.stride_slot_bytes
+                  : mg_kv_codec_slot_bytes_dev(codec, 128u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, true));
+          sm_kpos[lane] = kpos;
+          sm_codec[lane] = codec;
+          sm_k_off[lane] = poff + (ulong(kv_h) * cfg.page_size + slot_in_p) * ks;
+          sm_v_off[lane] = poff + (ulong(kv_h) * cfg.page_size + slot_in_p) * vs;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // All 8 simdgroups cooperatively decode up to 8 KV tokens (2 blocks of 64 per token) into TG-SRAM!
+    if (sg < cnt && sm_kpos[sg] >= 0) {
+      uint codec = sm_codec[sg];
+      const device uchar* kp = k_pool + sm_k_off[sg];
+      const device uchar* vp = v_pool + sm_v_off[sg];
+      threadgroup float* sk = sm_k + sg * 128u;
+      threadgroup float* sv = sm_v + sg * 128u;
+      if (codec == MG_CODEC_BF16) {
+        const device bfloat* kb = reinterpret_cast<const device bfloat*>(kp);
+        sk[lane]       = float(kb[lane]);
+        sk[lane + 32u] = float(kb[lane + 32u]);
+        sk[lane + 64u] = float(kb[lane + 64u]);
+        sk[lane + 96u] = float(kb[lane + 96u]);
+        if (!k_eq_v) {
+          const device bfloat* vb = reinterpret_cast<const device bfloat*>(vp);
+          sv[lane]       = float(vb[lane]);
+          sv[lane + 32u] = float(vb[lane + 32u]);
+          sv[lane + 64u] = float(vb[lane + 64u]);
+          sv[lane + 96u] = float(vb[lane + 96u]);
+        }
+      } else {
+        mg_decode_kv_block_to_smem(
+            kp, codec, 128u, 0u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, false, rht_no_rht,
+            rvq_remap, rvq_codebooks, rvq_mu, cfg.rvq_body_std, lane, sk);
+        mg_decode_kv_block_to_smem(
+            kp, codec, 128u, 1u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, false, rht_no_rht,
+            rvq_remap, rvq_codebooks, rvq_mu, cfg.rvq_body_std, lane, sk + 64u);
+        if (!k_eq_v) {
+          mg_decode_kv_block_to_smem(
+              vp, codec, 128u, 0u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, true, rht_no_rht,
+              rvq_remap, rvq_codebooks, rvq_mu, cfg.rvq_body_std, lane, sv);
+          mg_decode_kv_block_to_smem(
+              vp, codec, 128u, 1u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, true, rht_no_rht,
+              rvq_remap, rvq_codebooks, rvq_mu, cfg.rvq_body_std, lane, sv + 64u);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (head_active) {
+      for (uint ki = 0u; ki < cnt; ++ki) {
+        int kpos = sm_kpos[ki];
+        if (kpos < 0) continue;
+        const threadgroup float* sk = sm_k + ki * 128u;
+        const threadgroup float* sv = k_eq_v ? sk : (sm_v + ki * 128u);
+        float4 k_loc = float4(sk[lane], sk[lane + 32u], sk[lane + 64u], sk[lane + 96u]);
+        float4 v_loc = k_eq_v ? k_loc : float4(sv[lane], sv[lane + 32u], sv[lane + 64u], sv[lane + 96u]);
+
+        #pragma clang loop unroll(full)
+        for (uint qi = 0u; qi < Q_TILE; ++qi) {
+          if (qi >= q_cnt) continue;
+          int dist = q_pos_reg[qi] - kpos;
+          if (dist < 0) continue;
+          if (cfg.sliding_window > 0u && uint(dist) >= cfg.sliding_window) continue;
+
+          float qk_part = dot(q_reg[qi], k_loc);
+          float rel_part = 0.0f;
+          if (use_rel && lane < cfg.d_rel) {
+            bool in_rel = uint(dist) < cfg.rel_extent;
+            if (in_rel || rel_clamp) {
+              uint ridx = min(uint(dist), cfg.rel_extent - 1u);
+              rel_part = rq_reg[qi] * float(rel_logits_p[ulong(lane) * cfg.rel_extent + ridx]);
+            }
+          }
+          float score = simd_sum(qk_part * cfg.scale + rel_part);
+          if (cfg.logit_softcap > 0.0f) {
+            score = cfg.logit_softcap * tanh(score / cfg.logit_softcap);
+          }
+          float m_new = max(m_max[qi], score);
+          float alpha = exp(m_max[qi] - m_new);
+          float p = exp(score - m_new);
+          l_sum[qi] = l_sum[qi] * alpha + p;
+          acc[qi] = acc[qi] * alpha + p * v_loc;
+          m_max[qi] = m_new;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (head_active) {
+    #pragma clang loop unroll(full)
+    for (uint qi = 0u; qi < Q_TILE; ++qi) {
+      if (qi >= q_cnt) continue;
+      uint q_idx = q_base + qi;
+      ulong row_h = ulong(b * cfg.q_len + q_idx) * cfg.n_q_heads + qh;
+      ulong sidx = row_h * cfg.num_splits + split_id;
+      device float* op = O_part + sidx * 128ul;
+      op[lane]       = acc[qi].x;
+      op[lane + 32u] = acc[qi].y;
+      op[lane + 64u] = acc[qi].z;
+      op[lane + 96u] = acc[qi].w;
+      if (lane == 0u) {
+        m_part[sidx] = m_max[qi];
+        l_part[sidx] = l_sum[qi];
+      }
+    }
+  }
+}
+
+[[kernel]] void mg_paged_mixed_flash_decode_split_d128_q1(
+    const device bfloat* Q         [[buffer(0)]],
+    const device uchar* k_pool     [[buffer(1)]],
+    const device uchar* v_pool     [[buffer(2)]],
+    const device int* block_table  [[buffer(3)]],
+    const device int* seq_lens     [[buffer(4)]],
+    const device uchar* page_codec_id [[buffer(5)]],
+    const device ulong* page_byte_off [[buffer(6)]],
+    const device uint* page_slot_bytes [[buffer(7)]],
+    const device uchar* slot_bos_flags [[buffer(8)]],
+    const device bfloat* rel_q     [[buffer(9)]],
+    const device bfloat* rel_logits_p [[buffer(10)]],
+    const device int* q_positions  [[buffer(11)]],
+    const device int* sparse_indices [[buffer(12)]],
+    const device uchar* rvq_remap  [[buffer(13)]],
+    const device half4* rvq_codebooks [[buffer(14)]],
+    const device half4* rvq_mu     [[buffer(15)]],
+    const device half* rvq_adc_lut [[buffer(16)]],
+    const device float* rope_cos   [[buffer(17)]],
+    const device float* rope_sin   [[buffer(18)]],
+    device float* O_part           [[buffer(19)]],
+    device float* m_part           [[buffer(20)]],
+    device float* l_part           [[buffer(21)]],
+    constant MgMixedAttnDesc& cfg  [[buffer(22)]],
+    uint3 gid                      [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]]) {
+  (void)rvq_adc_lut; (void)rope_cos; (void)rope_sin;
+  threadgroup float sm_k[8 * 128];
+  threadgroup float sm_v[8 * 128];
+  threadgroup int sm_kpos[8];
+  threadgroup uint sm_codec[8];
+  threadgroup ulong sm_k_off[8];
+  threadgroup ulong sm_v_off[8];
+  mg_paged_mixed_flash_decode_split_d128_impl<1u>(
+      Q, k_pool, v_pool, block_table, seq_lens, page_codec_id, page_byte_off, page_slot_bytes,
+      slot_bos_flags, rel_q, rel_logits_p, q_positions, sparse_indices, rvq_remap, rvq_codebooks,
+      rvq_mu, O_part, m_part, l_part, sm_k, sm_v, sm_kpos, sm_codec, sm_k_off, sm_v_off, cfg, gid, tid);
+}
+
+[[kernel]] void mg_paged_mixed_flash_decode_split_d128_q4(
+    const device bfloat* Q         [[buffer(0)]],
+    const device uchar* k_pool     [[buffer(1)]],
+    const device uchar* v_pool     [[buffer(2)]],
+    const device int* block_table  [[buffer(3)]],
+    const device int* seq_lens     [[buffer(4)]],
+    const device uchar* page_codec_id [[buffer(5)]],
+    const device ulong* page_byte_off [[buffer(6)]],
+    const device uint* page_slot_bytes [[buffer(7)]],
+    const device uchar* slot_bos_flags [[buffer(8)]],
+    const device bfloat* rel_q     [[buffer(9)]],
+    const device bfloat* rel_logits_p [[buffer(10)]],
+    const device int* q_positions  [[buffer(11)]],
+    const device int* sparse_indices [[buffer(12)]],
+    const device uchar* rvq_remap  [[buffer(13)]],
+    const device half4* rvq_codebooks [[buffer(14)]],
+    const device half4* rvq_mu     [[buffer(15)]],
+    const device half* rvq_adc_lut [[buffer(16)]],
+    const device float* rope_cos   [[buffer(17)]],
+    const device float* rope_sin   [[buffer(18)]],
+    device float* O_part           [[buffer(19)]],
+    device float* m_part           [[buffer(20)]],
+    device float* l_part           [[buffer(21)]],
+    constant MgMixedAttnDesc& cfg  [[buffer(22)]],
+    uint3 gid                      [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]]) {
+  (void)rvq_adc_lut; (void)rope_cos; (void)rope_sin;
+  threadgroup float sm_k[8 * 128];
+  threadgroup float sm_v[8 * 128];
+  threadgroup int sm_kpos[8];
+  threadgroup uint sm_codec[8];
+  threadgroup ulong sm_k_off[8];
+  threadgroup ulong sm_v_off[8];
+  mg_paged_mixed_flash_decode_split_d128_impl<4u>(
+      Q, k_pool, v_pool, block_table, seq_lens, page_codec_id, page_byte_off, page_slot_bytes,
+      slot_bos_flags, rel_q, rel_logits_p, q_positions, sparse_indices, rvq_remap, rvq_codebooks,
+      rvq_mu, O_part, m_part, l_part, sm_k, sm_v, sm_kpos, sm_codec, sm_k_off, sm_v_off, cfg, gid, tid);
 }
 
 // Split-K online-softmax reducer with fused attn_sink + gate_attn sigmoid gate.
@@ -1807,9 +2139,10 @@ inline void mg_decode_kv_block_to_smem(
   state_io[sbase + 2u] = bfloat(s2);
 }
 
-// Exact Block Attention Residuals (AttnRes).
-// Grid: (T, 1, 1), TG: (256, 1, 1). Supports num_blocks + 1 <= 64, Q_streams <= 8.
-[[kernel]] void mg_attn_res_mix(
+// Exact Block Attention Residuals (AttnRes) — template-specialized, zero-spill, batched-barrier, vectorized.
+// Grid: (T, 1, 1), TG: (256, 1, 1). Supports num_blocks + 1 <= 64, Q_STREAMS in {1, 2, 3, 4, 8}.
+template <uint Q_STREAMS>
+[[kernel]] void mg_attn_res_mix_t(
     const device bfloat* stack_in     [[buffer(0)]], // [num_blocks, T, D]
     const device bfloat* last_in      [[buffer(1)]], // [T, D]
     const device bfloat* addend_in    [[buffer(2)]], // [T, D] (optional)
@@ -1824,48 +2157,93 @@ inline void mg_decode_kv_block_to_smem(
     uint sg                           [[simdgroup_index_in_threadgroup]]) {
   if (t >= cfg.T) return;
 
-  uint N = cfg.num_blocks + 1u;
-  uint Qs = min(cfg.Q_streams, 8u);
-  uint D = cfg.D;
-  bool has_addend = (cfg.flags & MG_ATTNRES_FLAG_HAS_ADDEND) != 0u;
-  bool has_nw = (cfg.flags & MG_ATTNRES_FLAG_HAS_NORM_WEIGHT) != 0u;
-  bool norm_vals = (cfg.flags & MG_ATTNRES_FLAG_NORM_VALUES) != 0u;
-  bool out_fp32 = (cfg.flags & MG_ATTNRES_FLAG_OUT_FP32) != 0u;
+  const uint N = min(cfg.num_blocks + 1u, 64u);
+  const uint Qs = min(cfg.Q_streams, Q_STREAMS);
+  const uint D = cfg.D;
+  const bool has_addend = (cfg.flags & MG_ATTNRES_FLAG_HAS_ADDEND) != 0u;
+  const bool has_nw = (cfg.flags & MG_ATTNRES_FLAG_HAS_NORM_WEIGHT) != 0u;
+  const bool norm_vals = (cfg.flags & MG_ATTNRES_FLAG_NORM_VALUES) != 0u;
+  const bool out_fp32 = (cfg.flags & MG_ATTNRES_FLAG_OUT_FP32) != 0u;
+  const bool vec4_ok = ((D & 3u) == 0u);
+  const uint D4 = D >> 2u;
 
   threadgroup float sm_inv_rms[64];
-  threadgroup float sm_probs[8 * 64];
-  threadgroup float sm_red[16];
-  threadgroup float sm_rstd[8];
+  threadgroup float sm_probs[Q_STREAMS * 64];
+  threadgroup float sm_rstd[Q_STREAMS];
+  // Batched Pass-1 reduction slots: [8 simdgroups][64] for ss and [Q_STREAMS][64][8] for qdot
+  threadgroup float sm_ss[64 * 8];
+  threadgroup float sm_qd[Q_STREAMS * 64 * 8];
 
-  // Pass 1: per-source inv_rms and logits [Qs, N]
+  // Pass 1: compute per-source ss and qdot[0..Q_STREAMS-1] with ZERO inner TG barriers!
   for (uint n = 0u; n < N; ++n) {
-    bool is_last = (n == cfg.num_blocks);
-    ulong sbase = is_last
-        ? (ulong(t) * D)
-        : ((ulong(n) * cfg.T + t) * D);
+    const bool is_last = (n == cfg.num_blocks);
+    const ulong sbase = is_last ? (ulong(t) * D) : ((ulong(n) * cfg.T + t) * D);
     float ss = 0.0f;
-    float qdot[8];
-    for (uint q = 0u; q < Qs; ++q) qdot[q] = 0.0f;
-    for (uint d = tid; d < D; d += 256u) {
-      float v = is_last
-          ? (float(last_in[sbase + d]) + (has_addend ? float(addend_in[sbase + d]) : 0.0f))
-          : float(stack_in[sbase + d]);
-      ss += v * v;
-      for (uint q = 0u; q < Qs; ++q) {
-        qdot[q] += query[ulong(q) * D + d] * v;
+    float qdot[Q_STREAMS];
+#pragma clang loop unroll(full)
+    for (uint q = 0u; q < Q_STREAMS; ++q) qdot[q] = 0.0f;
+
+    if (vec4_ok) {
+      const ulong sbase4 = sbase >> 2u;
+      const device vec<bfloat, 4>* src4 = reinterpret_cast<const device vec<bfloat, 4>*>(is_last ? last_in : stack_in) + sbase4;
+      const device vec<bfloat, 4>* add4 = reinterpret_cast<const device vec<bfloat, 4>*>(addend_in) + sbase4;
+      const device float4* q4 = reinterpret_cast<const device float4*>(query);
+      for (uint d4 = tid; d4 < D4; d4 += 256u) {
+        float4 vf = float4(src4[d4]);
+        if (is_last && has_addend) vf += float4(add4[d4]);
+        ss += dot(vf, vf);
+#pragma clang loop unroll(full)
+        for (uint q = 0u; q < Q_STREAMS; ++q) {
+          if (q < Qs) qdot[q] += dot(q4[ulong(q) * D4 + d4], vf);
+        }
+      }
+    } else {
+      for (uint d = tid; d < D; d += 256u) {
+        float v = is_last
+            ? (float(last_in[sbase + d]) + (has_addend ? float(addend_in[sbase + d]) : 0.0f))
+            : float(stack_in[sbase + d]);
+        ss += v * v;
+#pragma clang loop unroll(full)
+        for (uint q = 0u; q < Q_STREAMS; ++q) {
+          if (q < Qs) qdot[q] += query[ulong(q) * D + d] * v;
+        }
       }
     }
-    float mean_sq = mg_tg_sum_f32(ss, lane, sg, 8u, sm_red) / float(D);
-    float irms = rsqrt(mean_sq + cfg.eps);
-    if (tid == 0u) sm_inv_rms[n] = irms;
-    for (uint q = 0u; q < Qs; ++q) {
-      float lg = mg_tg_sum_f32(qdot[q], lane, sg, 8u, sm_red) * irms;
-      if (tid == 0u) sm_probs[q * 64u + n] = lg;
+
+    float ss_sg = simd_sum(ss);
+    if (lane == 0u) sm_ss[n * 8u + sg] = ss_sg;
+#pragma clang loop unroll(full)
+    for (uint q = 0u; q < Q_STREAMS; ++q) {
+      if (q < Qs) {
+        float qd_sg = simd_sum(qdot[q]);
+        if (lane == 0u) sm_qd[(q * 64u + n) * 8u + sg] = qd_sg;
+      }
+    }
+  }
+  // Single TG barrier finishes ALL N * (1 + Q_STREAMS) reductions at once!
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Reduce 8 simdgroup partials per n -> sm_inv_rms[n] and sm_probs[q * 64 + n]
+  if (tid < N) {
+    uint n = tid;
+    float s_tot = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint s = 0u; s < 8u; ++s) s_tot += sm_ss[n * 8u + s];
+    float irms = rsqrt(s_tot / float(D) + cfg.eps);
+    sm_inv_rms[n] = irms;
+#pragma clang loop unroll(full)
+    for (uint q = 0u; q < Q_STREAMS; ++q) {
+      if (q < Qs) {
+        float q_tot = 0.0f;
+#pragma clang loop unroll(full)
+        for (uint s = 0u; s < 8u; ++s) q_tot += sm_qd[(q * 64u + n) * 8u + s];
+        sm_probs[q * 64u + n] = q_tot * irms;
+      }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Softmax over N for each query stream q
+  // Softmax over N for each query stream q (pre-multiply norm_vals inv_rms into weights!)
   if (tid < Qs) {
     uint q = tid;
     float mx = -INFINITY;
@@ -1877,57 +2255,231 @@ inline void mg_decode_kv_block_to_smem(
       sm += e;
     }
     float inv_sm = 1.0f / max(sm, 1e-30f);
-    for (uint n = 0u; n < N; ++n) sm_probs[q * 64u + n] *= inv_sm;
+    for (uint n = 0u; n < N; ++n) {
+      float w = sm_probs[q * 64u + n] * inv_sm;
+      if (norm_vals) w *= sm_inv_rms[n];
+      sm_probs[q * 64u + n] = w;
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Pass 2: mix and optional post-RMSNorm
-  float mix_ss[8];
-  for (uint q = 0u; q < Qs; ++q) mix_ss[q] = 0.0f;
+  // Pass 2: single-pass mix + register-cached post-RMSNorm (zero Pass-3 re-reads for D <= 6144!)
+  if (vec4_ok && D4 <= 1536u) {
+    constexpr uint MAX_IT = 6u; // 6 * 256 * 4 = 6144 elements (covers Mini D=2304 in 3 iters & Small D=4608 in 5 iters!)
+    const uint n_it = (D4 + 255u) >> 8u;
+    const device vec<bfloat, 4>* stk4 = reinterpret_cast<const device vec<bfloat, 4>*>(stack_in);
+    const device vec<bfloat, 4>* lst4 = reinterpret_cast<const device vec<bfloat, 4>*>(last_in) + (ulong(t) * D4);
+    const device vec<bfloat, 4>* add4 = reinterpret_cast<const device vec<bfloat, 4>*>(addend_in) + (ulong(t) * D4);
+    const device vec<bfloat, 4>* nw4 = reinterpret_cast<const device vec<bfloat, 4>*>(norm_weight);
+    device vec<bfloat, 4>* obf4 = reinterpret_cast<device vec<bfloat, 4>*>(out_bf16);
+    device float4* of32_4 = reinterpret_cast<device float4*>(out_f32);
 
+    if (!has_nw) {
+      for (uint it = 0u; it < n_it; ++it) {
+        const uint d4 = tid + it * 256u;
+        if (d4 >= D4) break;
+        float4 acc[Q_STREAMS];
+#pragma clang loop unroll(full)
+        for (uint q = 0u; q < Q_STREAMS; ++q) acc[q] = float4(0.0f);
+        for (uint n = 0u; n < N; ++n) {
+          float4 vf = (n == cfg.num_blocks)
+              ? (float4(lst4[d4]) + (has_addend ? float4(add4[d4]) : float4(0.0f)))
+              : float4(stk4[(ulong(n) * cfg.T + t) * D4 + d4]);
+#pragma clang loop unroll(full)
+          for (uint q = 0u; q < Q_STREAMS; ++q) {
+            if (q < Qs) acc[q] += sm_probs[q * 64u + n] * vf;
+          }
+        }
+#pragma clang loop unroll(full)
+        for (uint q = 0u; q < Q_STREAMS; ++q) {
+          if (q < Qs) {
+            ulong o4 = (ulong(q) * cfg.T + t) * D4 + d4;
+            if (out_fp32) of32_4[o4] = acc[q];
+            else obf4[o4] = vec<bfloat, 4>(acc[q]);
+          }
+        }
+      }
+      return;
+    }
+
+    // has_nw == true: cache mixed vector in registers per q (only 24 floats/thread, ZERO spills & ZERO Pass-3!)
+    // For Q_STREAMS == 1 (89/120 calls), executes once; for Q_STREAMS == 3 (8 global calls), processes 1 stream at a time cleanly in registers.
+    if (Q_STREAMS == 1u) {
+      float4 reg[MAX_IT];
+      float mss = 0.0f;
+#pragma clang loop unroll(full)
+      for (uint it = 0u; it < MAX_IT; ++it) {
+        const uint d4 = tid + it * 256u;
+        if (d4 < D4) {
+          float4 a = float4(0.0f);
+          for (uint n = 0u; n < N; ++n) {
+            float4 vf = (n == cfg.num_blocks)
+                ? (float4(lst4[d4]) + (has_addend ? float4(add4[d4]) : float4(0.0f)))
+                : float4(stk4[(ulong(n) * cfg.T + t) * D4 + d4]);
+            a += sm_probs[n] * vf;
+          }
+          reg[it] = a;
+          mss += dot(a, a);
+        }
+      }
+      float mss_sg = simd_sum(mss);
+      if (lane == 0u) sm_ss[sg] = mss_sg;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid == 0u) {
+        float tot = 0.0f;
+#pragma clang loop unroll(full)
+        for (uint s = 0u; s < 8u; ++s) tot += sm_ss[s];
+        sm_rstd[0] = rsqrt(tot / float(D) + cfg.eps);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const float rstd = sm_rstd[0];
+#pragma clang loop unroll(full)
+      for (uint it = 0u; it < MAX_IT; ++it) {
+        const uint d4 = tid + it * 256u;
+        if (d4 < D4) {
+          float4 y = reg[it] * (rstd * float4(nw4[d4]));
+          ulong o4 = ulong(t) * D4 + d4;
+          if (out_fp32) of32_4[o4] = y;
+          else obf4[o4] = vec<bfloat, 4>(y);
+        }
+      }
+      return;
+    }
+
+    // Q_STREAMS > 1 with has_nw: compute all streams' mix_ss in one pass, cache in out_bf16/f32 or registers
+    float mix_ss[Q_STREAMS];
+#pragma clang loop unroll(full)
+    for (uint q = 0u; q < Q_STREAMS; ++q) mix_ss[q] = 0.0f;
+    for (uint it = 0u; it < n_it; ++it) {
+      const uint d4 = tid + it * 256u;
+      if (d4 >= D4) break;
+      float4 acc[Q_STREAMS];
+#pragma clang loop unroll(full)
+      for (uint q = 0u; q < Q_STREAMS; ++q) acc[q] = float4(0.0f);
+      for (uint n = 0u; n < N; ++n) {
+        float4 vf = (n == cfg.num_blocks)
+            ? (float4(lst4[d4]) + (has_addend ? float4(add4[d4]) : float4(0.0f)))
+            : float4(stk4[(ulong(n) * cfg.T + t) * D4 + d4]);
+#pragma clang loop unroll(full)
+        for (uint q = 0u; q < Q_STREAMS; ++q) {
+          if (q < Qs) acc[q] += sm_probs[q * 64u + n] * vf;
+        }
+      }
+#pragma clang loop unroll(full)
+      for (uint q = 0u; q < Q_STREAMS; ++q) {
+        if (q < Qs) {
+          mix_ss[q] += dot(acc[q], acc[q]);
+          ulong o4 = (ulong(q) * cfg.T + t) * D4 + d4;
+          if (out_fp32) of32_4[o4] = acc[q];
+          else obf4[o4] = vec<bfloat, 4>(acc[q]);
+        }
+      }
+    }
+#pragma clang loop unroll(full)
+    for (uint q = 0u; q < Q_STREAMS; ++q) {
+      if (q < Qs) {
+        float ms_sg = simd_sum(mix_ss[q]);
+        if (lane == 0u) sm_ss[q * 8u + sg] = ms_sg;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < Qs) {
+      float tot = 0.0f;
+#pragma clang loop unroll(full)
+      for (uint s = 0u; s < 8u; ++s) tot += sm_ss[tid * 8u + s];
+      sm_rstd[tid] = rsqrt(tot / float(D) + cfg.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint it = 0u; it < n_it; ++it) {
+      const uint d4 = tid + it * 256u;
+      if (d4 >= D4) break;
+#pragma clang loop unroll(full)
+      for (uint q = 0u; q < Q_STREAMS; ++q) {
+        if (q < Qs) {
+          ulong o4 = (ulong(q) * cfg.T + t) * D4 + d4;
+          float4 v = out_fp32 ? of32_4[o4] : float4(obf4[o4]);
+          float4 y = v * (sm_rstd[q] * float4(nw4[ulong(q) * D4 + d4]));
+          if (out_fp32) of32_4[o4] = y;
+          else obf4[o4] = vec<bfloat, 4>(y);
+        }
+      }
+    }
+    return;
+  }
+
+  // Generic scalar fallback (arbitrary D > 6144 or D % 4 != 0)
+  float mix_ss[Q_STREAMS];
+#pragma clang loop unroll(full)
+  for (uint q = 0u; q < Q_STREAMS; ++q) mix_ss[q] = 0.0f;
   if (has_nw) {
     for (uint d = tid; d < D; d += 256u) {
-      float acc[8];
-      for (uint q = 0u; q < Qs; ++q) acc[q] = 0.0f;
+      float acc[Q_STREAMS];
+#pragma clang loop unroll(full)
+      for (uint q = 0u; q < Q_STREAMS; ++q) acc[q] = 0.0f;
       for (uint n = 0u; n < N; ++n) {
         bool is_last = (n == cfg.num_blocks);
         ulong sbase = is_last ? (ulong(t) * D) : ((ulong(n) * cfg.T + t) * D);
         float v = is_last
             ? (float(last_in[sbase + d]) + (has_addend ? float(addend_in[sbase + d]) : 0.0f))
             : float(stack_in[sbase + d]);
-        if (norm_vals) v *= sm_inv_rms[n];
-        for (uint q = 0u; q < Qs; ++q) acc[q] += sm_probs[q * 64u + n] * v;
+#pragma clang loop unroll(full)
+        for (uint q = 0u; q < Q_STREAMS; ++q) {
+          if (q < Qs) acc[q] += sm_probs[q * 64u + n] * v;
+        }
       }
-      for (uint q = 0u; q < Qs; ++q) mix_ss[q] += acc[q] * acc[q];
+#pragma clang loop unroll(full)
+      for (uint q = 0u; q < Q_STREAMS; ++q) {
+        if (q < Qs) mix_ss[q] += acc[q] * acc[q];
+      }
     }
-    for (uint q = 0u; q < Qs; ++q) {
-      float ms = mg_tg_sum_f32(mix_ss[q], lane, sg, 8u, sm_red) / float(D);
-      if (tid == 0u) sm_rstd[q] = rsqrt(ms + cfg.eps);
+#pragma clang loop unroll(full)
+    for (uint q = 0u; q < Q_STREAMS; ++q) {
+      if (q < Qs) {
+        float ms_sg = simd_sum(mix_ss[q]);
+        if (lane == 0u) sm_ss[q * 8u + sg] = ms_sg;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < Qs) {
+      float tot = 0.0f;
+#pragma clang loop unroll(full)
+      for (uint s = 0u; s < 8u; ++s) tot += sm_ss[tid * 8u + s];
+      sm_rstd[tid] = rsqrt(tot / float(D) + cfg.eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-
   for (uint d = tid; d < D; d += 256u) {
-    float acc[8];
-    for (uint q = 0u; q < Qs; ++q) acc[q] = 0.0f;
+    float acc[Q_STREAMS];
+#pragma clang loop unroll(full)
+    for (uint q = 0u; q < Q_STREAMS; ++q) acc[q] = 0.0f;
     for (uint n = 0u; n < N; ++n) {
       bool is_last = (n == cfg.num_blocks);
       ulong sbase = is_last ? (ulong(t) * D) : ((ulong(n) * cfg.T + t) * D);
       float v = is_last
           ? (float(last_in[sbase + d]) + (has_addend ? float(addend_in[sbase + d]) : 0.0f))
           : float(stack_in[sbase + d]);
-      if (norm_vals) v *= sm_inv_rms[n];
-      for (uint q = 0u; q < Qs; ++q) acc[q] += sm_probs[q * 64u + n] * v;
+#pragma clang loop unroll(full)
+      for (uint q = 0u; q < Q_STREAMS; ++q) {
+        if (q < Qs) acc[q] += sm_probs[q * 64u + n] * v;
+      }
     }
-    for (uint q = 0u; q < Qs; ++q) {
-      float y = acc[q];
-      if (has_nw) y *= sm_rstd[q] * float(norm_weight[ulong(q) * D + d]);
-      ulong ooff = (ulong(q) * cfg.T + t) * D + d;
-      if (out_fp32) out_f32[ooff] = y;
-      else out_bf16[ooff] = bfloat(y);
+#pragma clang loop unroll(full)
+    for (uint q = 0u; q < Q_STREAMS; ++q) {
+      if (q < Qs) {
+        float y = acc[q];
+        if (has_nw) y *= sm_rstd[q] * float(norm_weight[ulong(q) * D + d]);
+        ulong ooff = (ulong(q) * cfg.T + t) * D + d;
+        if (out_fp32) out_f32[ooff] = y;
+        else out_bf16[ooff] = bfloat(y);
+      }
     }
   }
 }
+template [[host_name("mg_attn_res_mix_q1")]] [[kernel]] void mg_attn_res_mix_t<1u>(const device bfloat*, const device bfloat*, const device bfloat*, const device float*, const device bfloat*, device bfloat*, device float*, constant MgAttnResDesc&, uint, uint, uint, uint);
+template [[host_name("mg_attn_res_mix_q2")]] [[kernel]] void mg_attn_res_mix_t<2u>(const device bfloat*, const device bfloat*, const device bfloat*, const device float*, const device bfloat*, device bfloat*, device float*, constant MgAttnResDesc&, uint, uint, uint, uint);
+template [[host_name("mg_attn_res_mix_q3")]] [[kernel]] void mg_attn_res_mix_t<3u>(const device bfloat*, const device bfloat*, const device bfloat*, const device float*, const device bfloat*, device bfloat*, device float*, constant MgAttnResDesc&, uint, uint, uint, uint);
+template [[host_name("mg_attn_res_mix_q4")]] [[kernel]] void mg_attn_res_mix_t<4u>(const device bfloat*, const device bfloat*, const device bfloat*, const device float*, const device bfloat*, device bfloat*, device float*, constant MgAttnResDesc&, uint, uint, uint, uint);
+template [[host_name("mg_attn_res_mix")]] [[kernel]] void mg_attn_res_mix_t<8u>(const device bfloat*, const device bfloat*, const device bfloat*, const device float*, const device bfloat*, device bfloat*, device float*, constant MgAttnResDesc&, uint, uint, uint, uint);
 )MSL";
 
   // =========================================================================

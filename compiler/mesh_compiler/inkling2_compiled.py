@@ -480,6 +480,7 @@ class Inkling2CompiledStep(nn.Module):
         tap_visits: tuple[int, ...] = (),
         kv_share_visit: int = -1,
         return_sconv_inputs: bool = False,
+        vocab_parallel: bool = False,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -490,6 +491,15 @@ class Inkling2CompiledStep(nn.Module):
         self.tap_visits = tuple(int(v) for v in tap_visits)
         self.kv_share_visit = int(kv_share_visit)
         self.return_sconv_inputs = bool(return_sconv_inputs)
+        self.vocab_parallel = bool(vocab_parallel) and (world_size > 1)
+        if self.vocab_parallel:
+            v_total = cfg.vocab_size
+            v_base = v_total // world_size
+            self.vocab_start = rank * v_base
+            self.vocab_end = v_total if rank == world_size - 1 else (rank + 1) * v_base
+        else:
+            self.vocab_start = 0
+            self.vocab_end = cfg.padded_vocab_size
         self.block_size = cfg.n_layers_per_attn_res_block
 
         self.embed_tokens = nn.Parameter(
@@ -525,7 +535,7 @@ class Inkling2CompiledStep(nn.Module):
             self.message_queries = None
         self.norm_weight = nn.Parameter(torch.ones(1, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
         self.unembed_weight = nn.Parameter(
-            torch.zeros(cfg.padded_vocab_size, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+            torch.zeros(self.vocab_end - self.vocab_start, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
         )
 
     def forward(
@@ -697,12 +707,16 @@ class Inkling2CompiledStep(nn.Module):
             taps_by_visit[self.cfg.num_layer_visits] = final_hidden_all
         final_hidden = final_hidden_all[t_len - 1 : t_len] if (self.last_token_only and t_len > 1) else final_hidden_all
         logits = F.linear(final_hidden, self.unembed_weight)
-        cap = self.cfg.final_logit_softcapping
-        if cap > 0.0:
-            logits = torch.tanh(logits / cap) * cap
+        if self.vocab_parallel:
+            primary_out = torch.ops.mesh.vocab_argmax(logits, tok, seq_lens, self.vocab_start, False)
+        else:
+            cap = self.cfg.final_logit_softcapping
+            if cap > 0.0:
+                logits = torch.tanh(logits / cap) * cap
+            primary_out = logits
         if not self.tap_visits and self.kv_share_visit < 0 and not self.return_sconv_inputs:
-            return logits
-        outs: list[torch.Tensor] = [logits]
+            return primary_out
+        outs: list[torch.Tensor] = [primary_out]
         if self.tap_visits:
             outs.append(torch.cat([taps_by_visit[v] for v in self.tap_visits], dim=0))
         if self.kv_share_visit >= 0:
@@ -737,7 +751,10 @@ def load_inkling2_into_compiled(
         with safe_open(str(preshard), framework="pt", device="cpu") as f:
             for k in f.keys():
                 if k in sd:
-                    sd[k].copy_(f.get_tensor(k))
+                    t = f.get_tensor(k)
+                    if k == "unembed_weight" and model.vocab_parallel and t.shape[0] != sd[k].shape[0]:
+                        t = t[model.vocab_start : model.vocab_end]
+                    sd[k].copy_(t)
                     loaded += 1
         return loaded
 
@@ -789,7 +806,7 @@ def load_inkling2_into_compiled(
                 elif k == "model.llm.norm.weight":
                     model.norm_weight.data[0].copy_(t)
                 elif k == "model.llm.unembed.weight":
-                    model.unembed_weight.data.copy_(t)
+                    model.unembed_weight.data.copy_(t[model.vocab_start : model.vocab_end])
                 elif k == "model.llm.attn_res.output_query":
                     model.output_query.data.copy_(t.float().view(1, -1) * scale)
                 elif k == "model.llm.middle_cycle_cross_pass_queries":
@@ -979,6 +996,7 @@ def compile_inkling2_buckets(
     enable_draft_outputs: bool = False,
     tap_visits: tuple[int, ...] | None = None,
     kv_share_visit: int = -1,
+    vocab_parallel: bool = False,
 ) -> dict[str, Any]:
     """Build & compile zero-copy-shared Metal 4 buckets (`decode`, `prefill`, optional `verify`)."""
     if cfg is None:
@@ -1019,6 +1037,7 @@ def compile_inkling2_buckets(
                 tail_mxfp8_repack=tail_mxfp8_repack,
                 tap_visits=tap_visits,
                 kv_share_visit=kv_share_visit,
+                vocab_parallel=vocab_parallel,
             ).eval()
         loaded = 0
     else:
@@ -1030,6 +1049,7 @@ def compile_inkling2_buckets(
             tail_mxfp8_repack=tail_mxfp8_repack,
             tap_visits=tap_visits,
             kv_share_visit=kv_share_visit,
+            vocab_parallel=vocab_parallel,
         ).eval()
         loaded = 0
         if model_dir is not None and (Path(model_dir) / "config.json").exists():
@@ -1066,13 +1086,18 @@ def compile_inkling2_buckets(
         from safetensors import safe_open
         with safe_open(str(preshard), framework="pt", device="cpu") as sf:
             loaded = len(list(sf.keys()))
+            def _stream_load(k: str) -> torch.Tensor:
+                t = sf.get_tensor(k)
+                if k == "unembed_weight" and mod_dec.vocab_parallel and t.shape[0] != mod_dec.unembed_weight.shape[0]:
+                    return t[mod_dec.vocab_start : mod_dec.vocab_end].contiguous()
+                return t
             cg_dec = compile_fx_to_metal(
                 ep_dec,
                 world_size=world_size,
                 rank=rank,
                 comm_id=f"{comm_id}_dec",
                 wire_mode=wire_mode,
-                weight_loader=sf.get_tensor,
+                weight_loader=_stream_load,
                 kv_policy=kv_policy,
             )
     else:
@@ -1130,6 +1155,7 @@ def compile_inkling2_buckets(
                 tap_visits=tap_visits,
                 kv_share_visit=kv_share_visit,
                 return_sconv_inputs=enable_draft_outputs,
+                vocab_parallel=vocab_parallel,
             ).eval()
         meta_ver_inputs = tuple(t.to("meta") for t in _sample_inputs(verify_len))
         ep_ver = torch.export.export(mod_ver, meta_ver_inputs)
@@ -1158,6 +1184,7 @@ def compile_inkling2_buckets(
         "tap_visits": tuple(tap_visits),
         "kv_share_visit": kv_share_visit,
         "enable_draft_outputs": enable_draft_outputs,
+        "vocab_parallel": bool(vocab_parallel and world_size > 1),
     }
 
 
@@ -1201,7 +1228,8 @@ def run_inkling2_step(
             cg_pre.state_view("tau").copy_(compute_tau(cfg, positions))
             ms, _, _ = cg_pre.run(n_steps=1, warm_steps=0)
             total_ms += ms
-            last_logits = cg_pre.output_views()[0][0, : cfg.vocab_size].clone()
+            ov0 = cg_pre.output_views()[0]
+            last_logits = ov0.clone() if ov0.dtype == torch.int32 else ov0[0, : cfg.vocab_size].clone()
             pos += p_chunk
             idx += p_chunk
         else:
@@ -1212,7 +1240,8 @@ def run_inkling2_step(
             cg_dec.state_view("tau").copy_(compute_tau(cfg, [pos]))
             ms, _, _ = cg_dec.run(n_steps=1, warm_steps=0)
             total_ms += ms
-            last_logits = cg_dec.output_views()[0][0, : cfg.vocab_size].clone()
+            ov0 = cg_dec.output_views()[0]
+            last_logits = ov0.clone() if ov0.dtype == torch.int32 else ov0[0, : cfg.vocab_size].clone()
             pos += 1
             idx += 1
 

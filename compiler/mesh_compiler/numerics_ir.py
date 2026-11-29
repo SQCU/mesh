@@ -20,6 +20,8 @@ from .codec_registry import (
     ExecCodomain,
     ImplementationProfile,
     KernelScope,
+    KVViewMode,
+    KVViewSpec,
     NoFeasiblePlanError,
     NumericsContract,
     OrthoBasis,
@@ -92,6 +94,20 @@ MG_OP_LOOP_GATE_NORM = 83
 MG_OP_MP_NORM_PAIR_CAT = 84
 MG_OP_MOE_GROUPED_WCODEC_PUBLISH = 85
 MG_OP_CROSSING_SUM_SCONV = 86
+
+# Reserved cross-backend MeshIR opcodes (87..92, matching rdma/mesh-graph.h)
+MG_OP_PARALLEL_FORK = 87
+MG_OP_PARALLEL_JOIN = 88
+MG_OP_DUAL_CROSSING_NORM = 89
+MG_OP_ATTN_SPLIT_MERGE = 90
+MG_OP_MOE_ROUTE_BUCKET = 91
+MG_OP_QUANT_MATERIALIZE = 92
+
+# Wire Hadamard layout flags matching rdma/mesh-wcodec.h (mg_wire_had_flags)
+MG_WIRE_F32_SCALE = 1 << 0
+MG_WIRE_WRITE_F16 = 1 << 1
+MG_WIRE_USE_PAGE_TABLE = 1 << 2
+MG_WIRE_TRAILER_SCALE = 1 << 3
 
 MG_EW_ADD = 0
 MG_EW_MUL = 1
@@ -1449,6 +1465,13 @@ class IRValue:
     domain: DataDomain = DataDomain.RESIDUAL_ACT
     storage_codec: StorageCodec = StorageCodec.BF16
     in_hadamard_basis: bool = False
+    basis: OrthoBasis = IDENTITY_BASIS
+
+    def __post_init__(self) -> None:
+        if self.in_hadamard_basis and self.basis == IDENTITY_BASIS:
+            self.basis = RAD_FWHT64_BASIS
+        elif not self.in_hadamard_basis and self.basis.is_hadamard:
+            self.in_hadamard_basis = True
 
 
 @dataclass
@@ -1647,9 +1670,24 @@ class PassAutoBlockSplitLinear:
 
 
 class PassCancelOrthogonalTransforms:
-    """Eliminates redundant inv_fwht64 + fwd_fwht64 HBM roundtrips when a Hadamard-domain wire
-    unpack (MG_OP_ACT_WIRE_CODEC unpack HAD_* or MG_OP_CROSSING_SUM_NORM HAD8) feeds a HAD_*
-    WCODEC_LINEAR (directly or across a scalar/foldable RMSNorm), rewriting to MG_OP_WIRE_TO_WCODEC_ACT."""
+    """Eliminates redundant inv_fwht64 + fwd_fwht64 HBM roundtrips when a typed Hadamard-domain
+    wire packet feeds a matching HAD_* WCODEC_LINEAR consumer, rewriting to
+    MG_OP_WIRE_TO_WCODEC_ACT with an explicit out[1] scale buffer and verified OrthoBasis."""
+
+    _SUPPORTED_WIRE_SRC_CODECS = frozenset({
+        int(StorageCodec.HAD_INT4),
+        int(StorageCodec.HAD_INT6),
+        int(StorageCodec.HAD_INT8),
+    })
+
+    def __init__(
+        self,
+        *,
+        allow_folded_norm: bool = False,
+        emit_f16_output: bool = False,
+    ) -> None:
+        self.allow_folded_norm = allow_folded_norm
+        self.emit_f16_output = emit_f16_output
 
     def run(self, graph: MeshIRGraph) -> int:
         rewrites = 0
@@ -1668,40 +1706,68 @@ class PassCancelOrthogonalTransforms:
         def _consumer_codec(n: IRNode) -> int:
             return int(n.u[3]) if n.kind != MG_OP_MOE_GROUPED_WCODEC else int(n.u[4])
 
+        def _consumer_basis(n: IRNode) -> OrthoBasis:
+            explicit = n.attrs.get("ortho_basis")
+            if isinstance(explicit, OrthoBasis):
+                return explicit
+            return RAD_FWHT64_BASIS
+
+        def _wire_layout_flags(src_codec: int, node_attrs: dict[str, Any]) -> int:
+            if "wire_flags" in node_attrs:
+                return int(node_attrs["wire_flags"])
+            if src_codec == int(StorageCodec.HAD_INT8):
+                # Default HAD_INT8 wire blocks use dual-FP16 header scales unless trailer is declared.
+                return (
+                    (MG_WIRE_F32_SCALE | MG_WIRE_TRAILER_SCALE)
+                    if bool(node_attrs.get("trailer_scale", False))
+                    else 0
+                )
+            return MG_WIRE_F32_SCALE | MG_WIRE_TRAILER_SCALE
+
         for i, node in enumerate(graph.nodes):
             if i in removed:
                 continue
 
-            # Case 1: MG_OP_ACT_WIRE_CODEC(unpack, HAD_*) -> [optional scalar RMSNorm] -> HAD_* WCODEC_LINEAR
+            # Case 1: MG_OP_ACT_WIRE_CODEC(unpack, HAD_*) -> HAD_* WCODEC_LINEAR
             is_wire_unpack = (
                 node.kind == MG_OP_ACT_WIRE_CODEC
                 and int(node.u[0]) == 1  # u[0]==1 => unpack
-                and int(node.u[3]) in {int(c) for c in HADAMARD_CODECS}
+                and int(node.u[3]) in self._SUPPORTED_WIRE_SRC_CODECS
             )
-            # Case 2: MG_OP_CROSSING_SUM_NORM with HAD8 wire mode -> [optional scalar RMSNorm] -> HAD_* WCODEC_LINEAR
+            # Case 2: MG_OP_CROSSING_SUM_NORM ONLY when producer explicitly emits a typed wire packet!
+            # Unpacked BF16/F16 CROSSING_SUM_NORM outputs are NEVER wire packets.
             wire_mode = int(node.attrs.get("wire_mode", node.u[4]))
             is_had_crossing = (
                 node.kind == MG_OP_CROSSING_SUM_NORM
                 and wire_mode in (MG_WIRE_HAD8, MG_WIRE_HAD8_GATHER)
+                and bool(node.attrs.get("emits_wire_packet", False))
             )
 
             if not (is_wire_unpack or is_had_crossing):
                 continue
 
-            # Identify the output value produced in Hadamard/post-crossing domain.
+            # Identify the typed wire-packet source and unpacked logical output.
             if is_wire_unpack:
                 prod_out = node.outputs[0]
                 src_pkt = node.inputs[0]
                 src_codec = int(node.u[3])
                 M, K = int(node.u[1]), int(node.u[2])
             else:
-                # For CROSSING_SUM_NORM, out[1] (if present) is post-norm2, else out[0] is sum/res.
                 prod_out = node.outputs[1] if (len(node.outputs) > 1 and node.outputs[1] is not None) else node.outputs[0]
-                src_pkt = prod_out
-                src_codec = int(StorageCodec.HAD_INT8)
+                src_pkt = node.attrs.get("wire_packet_buf")
+                if not isinstance(src_pkt, str) or src_pkt not in graph.values:
+                    continue
+                src_codec = int(node.attrs.get("wire_packet_codec", StorageCodec.HAD_INT8))
+                if src_codec not in self._SUPPORTED_WIRE_SRC_CODECS:
+                    continue
                 M, K = int(node.u[1]), int(node.u[2])
 
-            if prod_out is None:
+            if prod_out is None or src_pkt is None or src_pkt not in graph.values:
+                continue
+
+            src_val = graph.values[src_pkt]
+            src_basis = src_val.basis if src_val.basis != IDENTITY_BASIS else RAD_FWHT64_BASIS
+            if not src_basis.is_hadamard:
                 continue
 
             users = [u for u in graph.users_of(prod_out) if u not in removed]
@@ -1716,8 +1782,12 @@ class PassCancelOrthogonalTransforms:
             target_idx = u_idx
             target_node = u_node
 
-            # Check foldable scalar RMSNorm in between: H_64 is orthogonal so ||H x||_2 = ||x||_2!
-            if u_node.kind == MG_OP_RMS_NORM and u_node.inputs[0] == prod_out:
+            # Only fold scalar RMSNorm when backend explicitly advertises folded-norm support.
+            if (
+                self.allow_folded_norm
+                and u_node.kind == MG_OP_RMS_NORM
+                and u_node.inputs[0] == prod_out
+            ):
                 w_inp = u_node.inputs[2] if len(u_node.inputs) > 2 else None
                 foldable = (w_inp is None) or bool(u_node.attrs.get("scalar_weight", False))
                 norm_out = u_node.outputs[0]
@@ -1733,45 +1803,88 @@ class PassCancelOrthogonalTransforms:
             if not _is_had_wcodec_consumer(target_node):
                 continue
 
+            # Require exact OrthoBasis equality (axis, block_size, origin, perm, rad_sign_mask, norm).
+            dst_basis = _consumer_basis(target_node)
+            if src_basis != dst_basis:
+                continue
+
             dst_codec = _consumer_codec(target_node)
             bridged_name = f"{prod_out}__wire_to_wcodec_{i}"
+            scale_name = f"{bridged_name}__scale"
             base_val = graph.values[prod_out]
             graph.values[bridged_name] = IRValue(
                 name=bridged_name,
                 shape=base_val.shape,
                 mg_dtype=base_val.mg_dtype,
-                nbytes=base_val.nbytes,
+                nbytes=M * K,
                 buf_kind=MG_BUF_TRANSIENT,
                 domain=DataDomain.RESIDUAL_ACT,
                 storage_codec=StorageCodec(dst_codec),
                 in_hadamard_basis=True,
+                basis=dst_basis,
             )
+            graph.values[scale_name] = IRValue(
+                name=scale_name,
+                shape=(M,),
+                mg_dtype=MG_DTYPE_F32,
+                nbytes=max(M, 1) * 4,
+                buf_kind=MG_BUF_TRANSIENT,
+                domain=DataDomain.RESIDUAL_ACT,
+                storage_codec=StorageCodec.BF16,
+                in_hadamard_basis=False,
+                basis=IDENTITY_BASIS,
+            )
+
+            wire_flags = _wire_layout_flags(src_codec, node.attrs)
+            bridge_outputs: list[str | None] = [bridged_name, scale_name]
+            consumer_input_name = bridged_name
+            consumer_flag_bits = 1  # skip_fwd_fwht=1
+            if self.emit_f16_output:
+                f16_name = f"{bridged_name}__f16"
+                graph.values[f16_name] = IRValue(
+                    name=f16_name,
+                    shape=base_val.shape,
+                    mg_dtype=MG_DTYPE_F16,
+                    nbytes=M * K * 2,
+                    buf_kind=MG_BUF_TRANSIENT,
+                    domain=DataDomain.RESIDUAL_ACT,
+                    storage_codec=StorageCodec(dst_codec),
+                    in_hadamard_basis=True,
+                    basis=dst_basis,
+                )
+                bridge_outputs.append(f16_name)
+                wire_flags |= MG_WIRE_WRITE_F16
+                consumer_input_name = f16_name
+                consumer_flag_bits = 3  # skip_fwd_fwht=1 | x_is_f16=2
 
             bridge_op = IRNode(
                 kind=MG_OP_WIRE_TO_WCODEC_ACT,
                 mg_dtype=base_val.mg_dtype,
                 inputs=[src_pkt, None, None],
-                outputs=[bridged_name],
-                u=[M, K, src_codec, dst_codec, 1 if norm_idx is not None else 0, 0, 0, 0],
+                outputs=bridge_outputs,
+                u=[M, K, src_codec, dst_codec, 1 if norm_idx is not None else 0, 0, wire_flags, 0],
                 f=[eps, scalar_gain, 0.0, 0.0],
-                attrs={"cancelled_fwht_pair": True, "folded_scalar_rmsnorm": norm_idx is not None},
+                attrs={
+                    "cancelled_fwht_pair": True,
+                    "folded_scalar_rmsnorm": norm_idx is not None,
+                    "ortho_basis": dst_basis,
+                    "scale_output": scale_name,
+                },
             )
 
             if is_wire_unpack:
-                # Replace the unpack op directly with MG_OP_WIRE_TO_WCODEC_ACT (0 inv_fwht64!).
                 replacements[i] = [bridge_op]
             else:
-                # Keep crossing_sum_norm (marking u[5]=1 -> keep Hadamard basis output) and emit bridge op.
                 node.u[5] = 1
                 replacements[i] = [node, bridge_op]
 
             if norm_idx is not None:
                 removed.add(norm_idx)
 
-            # Rewire consumer input[0] to bridged_name and set skip_fwd_fwht=1 | x_is_f16=2 in u[6]!
-            target_node.inputs[0] = bridged_name
-            target_node.u[6] = int(target_node.u[6]) | 3
+            target_node.inputs[0] = consumer_input_name
+            target_node.u[6] = int(target_node.u[6]) | consumer_flag_bits
             target_node.attrs["skip_fwd_fwht"] = True
+            target_node.attrs["act_scale_buf"] = scale_name
             rewrites += 1
 
         if rewrites > 0:
