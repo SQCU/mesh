@@ -23,6 +23,7 @@ from .sm120_assembler import AssembledCubin
 from .sm120_kernels import (
     build_fused_add_rmsnorm_bf16_cubin,
     build_skinny_gemv_bf16_cubin,
+    build_skinny_gemv_bf16_m1_coop_cubin,
     build_tp2_p2p_ar_rmsnorm_bf16_cubin,
 )
 
@@ -313,6 +314,7 @@ def preload_sm120_kernels(device: torch.device | int | None = None) -> None:
         dev_idx = int(device)
     _KERNEL_CACHE.get_or_load(build_fused_add_rmsnorm_bf16_cubin(), dev_idx)
     _KERNEL_CACHE.get_or_load(build_tp2_p2p_ar_rmsnorm_bf16_cubin(), dev_idx)
+    _KERNEL_CACHE.get_or_load(build_skinny_gemv_bf16_m1_coop_cubin(), dev_idx)
     for m_unroll in (1, 2, 3, 4):
         _KERNEL_CACHE.get_or_load(build_skinny_gemv_bf16_cubin(m_unroll), dev_idx)
 
@@ -452,6 +454,7 @@ def skinny_gemv_bf16(
 
     if (
         1 <= m <= 4
+        and not (m == 4 and (128 < n < 512 or n > 4096))
         and is_sm120_cuda_device(x.device)
         and (k % 8) == 0
         and _is_raw_bf16_launchable(x, expected_device=x.device)
@@ -459,6 +462,21 @@ def skinny_gemv_bf16(
     ):
         x2 = x.reshape(m, k)
         out_y = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+        if m == 1 and n <= 512 and k >= 512:
+            _KERNEL_CACHE.launch(
+                build_skinny_gemv_bf16_m1_coop_cubin(),
+                x.device.index,
+                grid=(n, 1, 1),
+                block=(128, 1, 1),
+                param_values={
+                    "p_x": x2.data_ptr(),
+                    "p_w": weight.data_ptr(),
+                    "p_y": out_y.data_ptr(),
+                    "k_vecs": k // 8,
+                    "k_bytes": k * 2,
+                },
+            )
+            return out_y.reshape(out_shape)
         grid_x = (n + 3) // 4
         _KERNEL_CACHE.launch(
             build_skinny_gemv_bf16_cubin(m),

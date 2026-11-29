@@ -339,6 +339,98 @@ def build_skinny_gemv_bf16_cubin(m_unroll: int = 1) -> AssembledCubin:
 
 
 @lru_cache(maxsize=4)
+def build_skinny_gemv_bf16_m1_coop_cubin() -> AssembledCubin:
+    """Kernel 2b: 4-warp cooperative K-split M=1 BF16 GEMV for small-N projections (e.g. routers).
+
+    Computes Y[1, N] = X[1, K] @ W[N, K]^T with 1 CTA (4 warps = 128 threads) per
+    output row, achieving 4x higher SM occupancy and 4x shorter K-loop on N <= 512.
+    Grid: (N, 1, 1), Block: (128, 1, 1).
+    """
+    prog = SasserProgram(
+        name="sass_skinny_gemv_bf16_m1_coop",
+        params=[
+            KernelParam("p_x", "u64"),
+            KernelParam("p_w", "u64"),
+            KernelParam("p_y", "u64"),
+            KernelParam("k_vecs", "u32"),  # K // 8
+            KernelParam("k_bytes", "u32"),  # K * 2
+        ],
+        user_smem_bytes=16,  # 4 warp partial FP32 sums
+        required_block_dim=(128, 1, 1),
+    )
+
+    prog.emit(insn_ldcu(6, SM120_DESC_CBANK_OFFSET, width=MemWidth.B64))
+    prog.emit(insn_s2r(0, SpecialReg.TID_X))  # R0 = tid (0..127)
+    prog.emit(insn_s2r(1, SpecialReg.CTAID_X))  # R1 = n_idx (0..N-1)
+    prog.emit(insn_ldc(2, prog.cbank_off("k_vecs")))  # R2 = K // 8
+    prog.emit(insn_ldc(3, prog.cbank_off("k_bytes")))  # R3 = K * 2
+
+    # W cursor: R4:R5 = p_w + n_idx * k_bytes + tid * 16
+    prog.emit(insn_ldc(4, prog.cbank_off("p_w"), width=MemWidth.B64))
+    prog.emit(insn_imad_wide_u32_reg(4, 1, 3, 4))
+    prog.emit(insn_imad_wide_u32_imm(4, 0, 16, 4))
+
+    # X cursor: R6:R7 = p_x + tid * 16
+    prog.emit(insn_ldc(6, prog.cbank_off("p_x"), width=MemWidth.B64))
+    prog.emit(insn_imad_wide_u32_imm(6, 0, 16, 6))
+
+    prog.emit(insn_mov_reg(24, 0))  # R24 = k_vec = tid
+    prog.emit(insn_mov_imm(25, 0))  # R25 = acc (0.0f)
+
+    prog.emit(insn_bssy("coop_reconv"))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 24, 2))
+    prog.emit(insn_bra("coop_reduce", pred=0))
+
+    prog.label("coop_loop")
+    prog.emit(insn_ldg_e(16, 4, 6, width=MemWidth.B128))  # R16..R19 = W[8]
+    prog.emit(insn_ldg_e(20, 6, 6, width=MemWidth.B128))  # R20..R23 = X[8]
+    for k in range(4):
+        prog.emit(insn_prmt_imm(26, 16 + k, 0x1044, RZ))
+        prog.emit(insn_prmt_imm(27, 16 + k, 0x3244, RZ))
+        prog.emit(insn_prmt_imm(28, 20 + k, 0x1044, RZ))
+        prog.emit(insn_prmt_imm(29, 20 + k, 0x3244, RZ))
+        prog.emit(insn_ffma(25, 28, 26, 25))
+        prog.emit(insn_ffma(25, 29, 27, 25))
+
+    prog.emit(insn_iadd64_imm(4, 4, 2048))  # 128 * 16 bytes
+    prog.emit(insn_iadd64_imm(6, 6, 2048))
+    prog.emit(insn_iadd_imm(24, 24, 128))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 24, 2))
+    prog.emit(insn_bra("coop_loop", pred=0))
+
+    prog.label("coop_reduce")
+    prog.emit(insn_bsync())
+    prog.label("coop_reconv")
+    _emit_warp_reduce_sum(prog, 25, 29)
+
+    prog.emit(insn_shf_r_u32(30, 0, 5))  # R30 = warp_id (0..3)
+    prog.emit(insn_lop3_and_imm(31, 0, 0x1F))  # R31 = lane_id
+    prog.emit(insn_isetp_u32_imm(2, CmpOp.EQ, 31, 0))  # P2 = (lane_id == 0)
+
+    prog.emit(insn_s2ur(5, SpecialReg.CGA_CTA_ID))
+    prog.emit(insn_umov_imm(4, SM120_RESERVED_SMEM_BYTES))
+    prog.emit(insn_ulea(4, 5, 4, 0x18))  # UR4 = smem base
+    prog.emit(insn_lea_ur(31, 30, 4, 2))  # R31 = UR4 + warp_id * 4
+    prog.emit(insn_sts_reg(31, 25, pred=2))
+    prog.emit(insn_bar_sync(0))
+
+    prog.emit(insn_isetp_u32_imm(1, CmpOp.NE, 0, 0))  # P1 = (tid != 0)
+    prog.emit(insn_exit(pred=1))
+
+    prog.emit(insn_lds_ur(16, 4, width=MemWidth.B128))
+    prog.emit(insn_fadd(16, 16, 17))
+    prog.emit(insn_fadd(18, 18, 19))
+    prog.emit(insn_fadd(25, 16, 18))
+
+    prog.emit(insn_ldc(10, prog.cbank_off("p_y"), width=MemWidth.B64))
+    prog.emit(insn_imad_wide_u32_imm(10, 1, 2, 10))  # &Y[0, n_idx]
+    prog.emit(insn_f2fp_bf16_pack(29, RZ, 25))
+    prog.emit(insn_stg_e(10, 29, 6, width=MemWidth.U16))
+    prog.emit(insn_exit())
+    return prog.assemble()
+
+
+@lru_cache(maxsize=4)
 def build_tp2_p2p_ar_rmsnorm_bf16_cubin() -> AssembledCubin:
     """Kernel 3: Fused TP=2 P2P peer-buffer reduce + residual add + RMSNorm (BF16).
 
