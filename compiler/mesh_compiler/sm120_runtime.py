@@ -114,6 +114,12 @@ def _get_libcuda() -> ctypes.CDLL:
         lib.cuLaunchKernel.restype = ctypes.c_int
         lib.cuGetErrorName.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
         lib.cuGetErrorName.restype = ctypes.c_int
+        lib.cuMemsetD8_v2.argtypes = [
+            ctypes.c_uint64,
+            ctypes.c_ubyte,
+            ctypes.c_size_t,
+        ]
+        lib.cuMemsetD8_v2.restype = ctypes.c_int
         _LIBCUDA = lib
     return _LIBCUDA
 
@@ -882,12 +888,8 @@ def block_split_gemv_bf16(
         dynamic_max_tiled_m is not None
         and x.is_contiguous()
         and block_split_tiled_shape_supported(k_total, k_fp4, k_fp8, k_hp, out_features)
-        and (
-            (1 <= m <= dynamic_max_tiled_m and mid_codec_id == -1)
-            or select_block_split_tc_profile(
-                m, out_features, k_fp4, k_fp8, k_hp, mid_codec_id
-            ) is not None
-        )
+        and 1 <= m <= min(dynamic_max_tiled_m, 8)
+        and mid_codec_id == -1
     ):
         return block_split_tiled_bf16(*args)
     return torch.ops.sm120.block_split_linear(*args)
@@ -2367,17 +2369,30 @@ def _maybe_get_dual_p2p_workspace(
         group._sm120_sasser_dual_p2p_ws = False
         return None
     try:
-        slot_bytes = max(int(payload_bytes), 4 * 1024 * 1024)
+        pg = getattr(group, "cpu_group", None) or getattr(ca, "group", None)
+        slot_bytes = max(int(payload_bytes), 8 * 1024 * 1024)
         # Rank-owned uncached 64B flags: [pub0, pub1, retire0, retire1]
-        flags_ptrs = ca.create_shared_buffer(64, group=group, uncached=True)
+        flags_ptrs = ca.create_shared_buffer(64, group=pg, uncached=True)
         # Peer-accessible 2-slot ping-pong staging buffers for (h1, h2)
-        h1_ptrs = ca.create_shared_buffer(2 * slot_bytes, group=group)
-        h2_ptrs = ca.create_shared_buffer(2 * slot_bytes, group=group)
+        h1_ptrs = ca.create_shared_buffer(2 * slot_bytes, group=pg)
+        h2_ptrs = ca.create_shared_buffer(2 * slot_bytes, group=pg)
+        rank = int(ca.rank)
         local_gen = torch.zeros((1,), dtype=torch.int32, device=dev)
-        # Zero rank's own flag segment before peers ever observe it.
-        torch.cuda.synchronize(dev)
+        # Explicitly zero rank's own 64B flag segment and barrier before peers observe it.
+        with torch.cuda.device(dev):
+            _check_cu(
+                _get_libcuda().cuMemsetD8_v2(
+                    ctypes.c_uint64(int(flags_ptrs[rank])),
+                    ctypes.c_ubyte(0),
+                    ctypes.c_size_t(64),
+                ),
+                "cuMemsetD8_v2(dual_p2p_flags)",
+            )
+            torch.cuda.synchronize(dev)
+        if pg is not None and torch.distributed.is_initialized():
+            torch.distributed.barrier(group=pg)
         ws = _DualP2PGroupWorkspace(
-            rank=int(ca.rank),
+            rank=rank,
             dev_idx=int(dev.index),
             slot_bytes=slot_bytes,
             local_gen=local_gen,
@@ -2387,7 +2402,15 @@ def _maybe_get_dual_p2p_workspace(
         )
         group._sm120_sasser_dual_p2p_ws = ws
         return ws
-    except Exception:
+    except Exception as exc:
+        import warnings
+
+        warnings.warn(
+            f"SM120 dual-P2P spin-poll workspace init failed; falling back to "
+            f"packed group AllReduce + SASS chain: {exc!r}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         group._sm120_sasser_dual_p2p_ws = False
         return None
 

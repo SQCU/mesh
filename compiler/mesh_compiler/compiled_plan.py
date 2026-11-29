@@ -205,7 +205,7 @@ class ScopedWorkspaceOwner:
             buf = self._buffers.get(key)
             if buf is None or int(buf.numel()) < plan.total_bytes:
                 alloc_bytes = max(int(plan.total_bytes), 0)
-                buf = torch.zeros((alloc_bytes,), dtype=torch.uint8, device=dev)
+                buf = torch.empty((alloc_bytes,), dtype=torch.uint8, device=dev)
                 self._buffers[key] = buf
             return buf[: plan.total_bytes]
 

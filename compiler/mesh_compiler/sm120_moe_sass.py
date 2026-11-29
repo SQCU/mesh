@@ -1273,6 +1273,8 @@ class MoeNvfp4CompiledPlan(CompiledOpPlan):
     i: int
     topk: int
     m_post_max: int
+    simd_max_m: int = 4
+    grouped_max_m: int | None = None
 
     @property
     def prepare_input_dtypes(self) -> tuple[str, ...]:
@@ -1280,11 +1282,16 @@ class MoeNvfp4CompiledPlan(CompiledOpPlan):
         return MoeExecCodomain.SIMD_GEMV.accepted_input_dtypes
 
     def select(self, m_post: int, *, sass_supported: bool = True) -> MoeExecCodomain:
-        if not sass_supported or not 1 <= m_post <= self.m_post_max:
+        if not sass_supported or m_post < 1:
             return MoeExecCodomain.MPP_FP4
-        if m_post <= 4:
+        if m_post <= self.simd_max_m:
             return MoeExecCodomain.SIMD_GEMV
-        return MoeExecCodomain.GROUPED_SMALL_ME
+        eff_grouped = (
+            self.m_post_max if self.grouped_max_m is None else self.grouped_max_m
+        )
+        if m_post <= eff_grouped:
+            return MoeExecCodomain.GROUPED_SMALL_ME
+        return MoeExecCodomain.MPP_FP4
 
     def verify(self) -> None:
         _verify_shard(self.shard, self.global_experts, self.expert_map)
@@ -1295,6 +1302,11 @@ class MoeNvfp4CompiledPlan(CompiledOpPlan):
         if not (
             _supported_moe_shape(self.h, self.i, self.topk)
             and 1 <= self.m_post_max <= MOE_SASS_MAX_POST_ROWS
+            and 0 <= self.simd_max_m <= MOE_SASS_MAX_POST_ROWS
+            and (
+                self.grouped_max_m is None
+                or 0 <= self.grouped_max_m <= self.m_post_max
+            )
         ):
             raise NoFeasiblePlanError("Unsupported grouped NVFP4 MoE capacity")
         if self.workspace_plan != _grouped_workspace_plan(
@@ -1345,6 +1357,8 @@ def build_moe_nvfp4_compiled_plan(
     global_experts: int,
     expert_map: torch.Tensor | tuple[int, ...] | None,
     m_post_max: int = MOE_SASS_MAX_POST_ROWS,
+    simd_max_m: int = 4,
+    grouped_max_m: int | None = None,
     contract: WorkloadContract = _MOE_NUMERICS_CONTRACT,
 ) -> MoeNvfp4CompiledPlan:
     """Bind the post-dispatch shape and EP map to a verified Entry B plan."""
@@ -1547,6 +1561,8 @@ def build_moe_nvfp4_compiled_plan(
         i=i,
         topk=topk,
         m_post_max=m_post_max,
+        simd_max_m=simd_max_m,
+        grouped_max_m=grouped_max_m,
     )
     plan.verify()
     return plan
