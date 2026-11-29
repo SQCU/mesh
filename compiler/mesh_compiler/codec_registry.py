@@ -54,6 +54,8 @@ class ExecCodomain(IntEnum):
 
 class DataDomain(str, Enum):
     WEIGHT = "weight"
+    LM_HEAD_PROJ = "lm_head_proj"
+    EMBED_LOOKUP = "embed_lookup"
     RESIDUAL_ACT = "residual_act"
     KV_HOT = "kv_hot"
     KV_COLD = "kv_cold"
@@ -317,6 +319,9 @@ class EquivalenceWitness:
     achieved_snr_db: float = 52.0
     eps_kl: float = 0.0
     cast_points: tuple[str, ...] = ()
+    avg_bpe: float | None = None
+    max_row_l2_err: float | None = None
+    max_abs_err_per_softcap: float | None = None
 
 
 @dataclass(frozen=True)
@@ -708,6 +713,21 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
                 stratum="gemma4_26b", snr_db=28.0, source_provenance="bf16"
             ),
         ),
+    ),
+    "sm120_sass_block_split_tiled_v1": ImplementationProfile(
+        recipe_id="sm120_sass_block_split_tiled_v1",
+        target="sm120_rtx5090",
+        backend_kind="sm120_literal_sass",
+        scope=KernelScope.LINEAR_GEMM,
+        admitted_pairs=(
+            ("nvfp4_w_v1", ExecCodomain.SIMD_GEMV),
+            ("bf16", ExecCodomain.SIMD_GEMV),
+        ),
+        accepted_input_dtypes=("bf16",),
+        m_range=(1, 16),
+        supports_softcap=True,
+        cudagraph_safe=True,
+        cost=CostParams(peak_tflops=104.8, bw_gBps=1792.0, alpha_us=1.8),
     ),
     "sm120_sass_moe_grouped_me8_v1": ImplementationProfile(
         recipe_id="sm120_sass_moe_grouped_me8_v1",
