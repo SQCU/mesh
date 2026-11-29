@@ -5606,7 +5606,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBuffer:scr offset:off_mid_act atIndex:5];
           [enc setBytes:&mp0 length:sizeof(mp0) atIndex:6];
           [enc setBytes:&top_k length:sizeof(top_k) atIndex:7];
-          [enc dispatchThreadgroups:MTLSizeMake((inter_dim + 3u) / 4u, top_k, M)
+          const uint32_t gu_rptg = (codec == MG_CODEC_NVFP4) ? 8u : 4u;
+          [enc dispatchThreadgroups:MTLSizeMake((inter_dim + gu_rptg - 1u) / gu_rptg, top_k, M)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
           if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -5883,7 +5884,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const uint32_t max_pages = static_cast<uint32_t>(std::max<uint64_t>(1u, bbt.nbytes / (B * sizeof(int32_t))));
         const uint32_t max_vis = (window > 0u) ? std::min<uint32_t>(window, max_pages * page_sz) : (max_pages * page_sz);
         const uint32_t num_splits = (B_tot <= 8u && max_vis > 256u)
-            ? ((h_kv <= 2u) ? 32u : 16u)
+            ? ((h_kv <= 2u) ? 16u : 8u)
             : 4u;
 
         MgMixedAttnDesc d{};
@@ -5912,9 +5913,6 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
 
         const uint32_t gqa = std::max<uint32_t>(1u, h_q / std::max<uint32_t>(1u, h_kv));
         const bool use_d128_fast = (D == 128u) && !(d.flags & (MG_ATTN_FLAG_RVQ_ADC_LUT | MG_ATTN_FLAG_KEQV_ROPE));
-        if (use_d128_fast && q_len == 1u && !(d.flags & MG_ATTN_FLAG_SPARSE_IDX)) {
-          d.flags |= MG_ATTN_FLAG_FAST_SINGLE_PASS;
-        }
         const uint32_t q_tile_sz = (use_d128_fast && q_len == 1u) ? 1u : 4u;
         const uint32_t gz = ((gqa + 7u) / 8u) * ((q_len + q_tile_sz - 1u) / q_tile_sz);
         const NSUInteger v_pool_off = k_eq_v ? bpool.off : (bpool.off + static_cast<NSUInteger>(bpool.nbytes / 2u));
@@ -6251,8 +6249,47 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
   if (g->use_concurrent && !g->waves.empty()) {
     for (size_t wi = 0; wi < g->waves.size(); wi++) {
       if (wi > 0u) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      bool has_ctrl_up = false;
       for (uint32_t oi : g->waves[wi]) {
-        encode_one_op(g, enc, g->ops[oi], step_idx, g_slot, true);
+        const auto &op = g->ops[oi];
+        if (op.kind == MG_OP_CTRL_UP_GATE_NORM) {
+          has_ctrl_up = true;
+          const BufSlot &bd = g->bufs[op.in[0]], &bm = g->bufs[op.in[1]], &bh = g->bufs[op.in[2]], &bw = g->bufs[op.in[3]];
+          const uint32_t D = op.u[1], R = op.u[2], slot = op.u[3] & 15u;
+          const uint32_t n_groups = (D + 63u) / 64u;
+          const uint32_t cu1[2] = {D, R};
+          const NSUInteger slot_off = static_cast<NSUInteger>(slot) * 32768u;
+          [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ctrl_up_gate_bf16")];
+          [enc setBuffer:bd.mtl offset:bd.off atIndex:0];
+          [enc setBuffer:bm.mtl offset:bm.off atIndex:1];
+          [enc setBuffer:bh.mtl offset:bh.off atIndex:2];
+          [enc setBuffer:bw.mtl offset:bw.off atIndex:3];
+          [enc setBuffer:g->ctrl_scratch offset:slot_off atIndex:4];
+          [enc setBytes:cu1 length:sizeof(cu1) atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake(n_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+          encode_one_op(g, enc, op, step_idx, g_slot, true);
+        }
+      }
+      if (has_ctrl_up) {
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        for (uint32_t oi : g->waves[wi]) {
+          const auto &op = g->ops[oi];
+          if (op.kind == MG_OP_CTRL_UP_GATE_NORM) {
+            const BufSlot &bnw = g->bufs[op.in[4]], &bo = g->bufs[op.out[0]];
+            const uint32_t D = op.u[1], slot = op.u[3] & 15u;
+            const uint32_t cu2[2] = {D, (D + 63u) / 64u};
+            const float eps = (op.f[0] > 0.0f) ? op.f[0] : 1e-6f;
+            const NSUInteger slot_off = static_cast<NSUInteger>(slot) * 32768u;
+            [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ctrl_norm_finish_bf16")];
+            [enc setBuffer:g->ctrl_scratch offset:slot_off atIndex:0];
+            [enc setBuffer:bnw.mtl offset:bnw.off atIndex:1];
+            [enc setBuffer:bo.mtl offset:bo.off atIndex:2];
+            [enc setBytes:cu2 length:sizeof(cu2) atIndex:3];
+            [enc setBytes:&eps length:sizeof(eps) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          }
+        }
       }
     }
   } else {

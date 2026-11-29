@@ -2220,7 +2220,9 @@ inline void mg_wc_ring_pub(device ulong* db, uint slot, ulong seq) {
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 group [[threadgroup_position_in_grid]]) {
-  const uint n = group.x * 4u + sg;
+  const uint sub = lane >> 4u;
+  const uint kl = lane & 15u;
+  const uint n = group.x * 8u + sg * 2u + sub;
   const uint slot = group.y;
   const uint tok = group.z;
   const uint N = p.N;
@@ -2246,16 +2248,16 @@ inline void mg_wc_ring_pub(device ulong* db, uint slot, ulong seq) {
 
   float acc_g = 0.0f;
   float acc_u = 0.0f;
-  for (uint blk = lane; blk < uint(n_blk16); blk += 32u) {
+  for (uint blk = kl; blk < uint(n_blk16); blk += 16u) {
     const device vec<bfloat, 4>* xp4 = X_tok4 + (blk << 2u);
     float dg = mg_nvfp4_dot16_bf16(wg_row[blk], xp4);
     float du = mg_nvfp4_dot16_bf16(wu_row[blk], xp4);
     acc_g = fma(dg, mg_e4m3_decode(sg_row[blk]), acc_g);
     acc_u = fma(du, mg_e4m3_decode(su_row[blk]), acc_u);
   }
-  float g = simd_sum(acc_g) * rsc;
-  float u = simd_sum(acc_u) * rsc;
-  if (lane == 0u) {
+  float g = mg_sub16_sum(acc_g) * rsc;
+  float u = mg_sub16_sum(acc_u) * rsc;
+  if (kl == 0u) {
     float sig_g = 1.0f / (1.0f + exp(-g));
     if (p.gate_softcap > 0.0f) g = p.gate_softcap * mg_tanh_safe(g / p.gate_softcap);
     if (p.up_softcap > 0.0f) u = p.up_softcap * mg_tanh_safe(u / p.up_softcap);
