@@ -31,8 +31,13 @@ from .sm120_block_split_sass import (
 from .sm120_glue_sass import (
     GLUE_MAX_H,
     GLUE_THREADS_PER_CTA,
+    build_dual_p2p_ar_norm_post_ffn_bf16_cubin,
+    build_dual_p2p_ar_norm_post_ffn_spin_bf16_cubin,
     build_post_ffn_fused_chain_bf16_cubin,
+    build_stage_dual_p2p_slot_bf16_cubin,
+    build_tp2_p2p_ar_rmsnorm_legacy_spin_bf16_cubin,
     build_tp2_p2p_ar_rmsnorm_spin_bf16_cubin,
+    dual_p2p_smem_bytes,
     post_ffn_chain_smem_bytes,
 )
 from .sm120_kernels import (
@@ -257,8 +262,8 @@ class Sm120KernelCache:
                     raise
                 loaded = LoadedKernel(
                     assembled=assembled,
-                    module_handle=int(mod.value),
-                    func_handle=int(fn.value),
+                    module_handle=int(mod.value or 0),
+                    func_handle=int(fn.value or 0),
                     cubin_ref=assembled.cubin,
                 )
                 self._cache[key] = loaded
@@ -338,7 +343,11 @@ def preload_sm120_kernels(device: torch.device | int | None = None) -> None:
         dev_idx = int(device)
     _KERNEL_CACHE.get_or_load(build_fused_add_rmsnorm_bf16_cubin(), dev_idx)
     _KERNEL_CACHE.get_or_load(build_tp2_p2p_ar_rmsnorm_bf16_cubin(), dev_idx)
+    _KERNEL_CACHE.get_or_load(build_tp2_p2p_ar_rmsnorm_legacy_spin_bf16_cubin(), dev_idx)
     _KERNEL_CACHE.get_or_load(build_tp2_p2p_ar_rmsnorm_spin_bf16_cubin(), dev_idx)
+    _KERNEL_CACHE.get_or_load(build_dual_p2p_ar_norm_post_ffn_bf16_cubin(), dev_idx)
+    _KERNEL_CACHE.get_or_load(build_dual_p2p_ar_norm_post_ffn_spin_bf16_cubin(), dev_idx)
+    _KERNEL_CACHE.get_or_load(build_stage_dual_p2p_slot_bf16_cubin(), dev_idx)
     _KERNEL_CACHE.get_or_load(build_skinny_gemv_bf16_m1_coop_cubin(), dev_idx)
     for m_unroll in (1, 2, 3, 4):
         _KERNEL_CACHE.get_or_load(build_skinny_gemv_bf16_cubin(m_unroll), dev_idx)
@@ -984,6 +993,73 @@ def _(
     return torch.empty(x.shape, dtype=torch.bfloat16, device=x.device)
 
 
+def _ref_post_ffn_chain(
+    h1: torch.Tensor,
+    h2: torch.Tensor,
+    residual: torch.Tensor,
+    w_post: torch.Tensor,
+    layer_scalar: torch.Tensor,
+    w_next: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    has_scalar = layer_scalar.numel() > 0
+    has_next = w_next.numel() > 0
+    s = (h1.float() + h2.float()).to(h1.dtype)
+    sf = s.float()
+    y_norm = (
+        sf
+        * torch.rsqrt(sf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+        * w_post.float()
+    )
+    y_sum = y_norm + residual.float()
+    if has_scalar:
+        y_sum = y_sum * layer_scalar.float()
+    out_res = y_sum.to(h1.dtype).contiguous()
+    if has_next:
+        rf = out_res.float()
+        out_next = (
+            rf
+            * torch.rsqrt(rf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+            * w_next.float()
+        ).to(h1.dtype).contiguous()
+    else:
+        out_next = torch.empty((0,), dtype=h1.dtype, device=h1.device)
+    return out_res, out_next
+
+
+def _ref_dual_p2p_ar_norm_post_ffn(
+    h1_local: torch.Tensor,
+    h1_peer: torch.Tensor,
+    h2_local: torch.Tensor,
+    h2_peer: torch.Tensor,
+    residual: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w_post: torch.Tensor,
+    layer_scalar: torch.Tensor,
+    w_next: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    dev = residual.device
+    p1 = h1_peer.to(dev) if h1_peer.device != dev else h1_peer
+    p2 = h2_peer.to(dev) if h2_peer.device != dev else h2_peer
+    x1 = (h1_local.float() + p1.float()).to(residual.dtype)
+    x2 = (h2_local.float() + p2.float()).to(residual.dtype)
+    x1f = x1.float()
+    x2f = x2.float()
+    n1 = (
+        x1f
+        * torch.rsqrt(x1f.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+        * w1.float()
+    ).to(residual.dtype)
+    n2 = (
+        x2f
+        * torch.rsqrt(x2f.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+        * w2.float()
+    ).to(residual.dtype)
+    return _ref_post_ffn_chain(n1, n2, residual, w_post, layer_scalar, w_next, eps)
+
+
 @torch.library.custom_op("vllm_sasser::post_ffn_fused_chain_bf16", mutates_args=())
 def post_ffn_fused_chain_bf16(
     h1: torch.Tensor,
@@ -999,6 +1075,7 @@ def post_ffn_fused_chain_bf16(
     h_dim = int(orig_shape[-1])
     m = math.prod(int(s) for s in orig_shape[:-1]) if len(orig_shape) > 1 else 1
     has_next = w_next.numel() > 0
+    has_scalar = layer_scalar.numel() > 0
     if m == 0 or h_dim == 0:
         out_res = torch.empty(orig_shape, dtype=h1.dtype, device=h1.device)
         out_next = (
@@ -1008,6 +1085,14 @@ def post_ffn_fused_chain_bf16(
         )
         return out_res, out_next
 
+    scalar_ok = (not has_scalar) or (
+        layer_scalar.is_cuda
+        and layer_scalar.device == h1.device
+        and layer_scalar.dtype in (torch.bfloat16, torch.float32)
+        and layer_scalar.numel() == 1
+        and not layer_scalar.is_neg()
+        and not layer_scalar.is_conj()
+    )
     if (
         is_sm120_cuda_device(h1.device)
         and (h_dim % 8) == 0
@@ -1019,12 +1104,7 @@ def post_ffn_fused_chain_bf16(
         and _is_raw_bf16_launchable(h2, expected_device=h1.device)
         and _is_raw_bf16_launchable(residual, expected_device=h1.device)
         and _is_raw_bf16_launchable(w_post, expected_device=h1.device)
-        and layer_scalar.is_cuda
-        and layer_scalar.device == h1.device
-        and layer_scalar.dtype == torch.bfloat16
-        and layer_scalar.numel() == 1
-        and not layer_scalar.is_neg()
-        and not layer_scalar.is_conj()
+        and scalar_ok
         and (
             not has_next
             or (
@@ -1050,7 +1130,7 @@ def post_ffn_fused_chain_bf16(
                 "p_h2": h2.data_ptr(),
                 "p_res": residual.data_ptr(),
                 "p_w_post": w_post.data_ptr(),
-                "p_scalar": layer_scalar.data_ptr(),
+                "p_scalar": layer_scalar.data_ptr() if has_scalar else 0,
                 "p_w_next": w_next.data_ptr() if has_next else 0,
                 "p_out_res": out_res.data_ptr(),
                 "p_out_next": out_next.data_ptr() if has_next else 0,
@@ -1058,7 +1138,10 @@ def post_ffn_fused_chain_bf16(
                 "eps_bits": _f32_bits(eps),
                 "inv_h_bits": _f32_bits(1.0 / float(h_dim)),
                 "has_next_norm": 1 if has_next else 0,
-                "scalar_is_bf16": 1,
+                "has_scalar": 1 if has_scalar else 0,
+                "scalar_is_bf16": (
+                    1 if (has_scalar and layer_scalar.dtype == torch.bfloat16) else 0
+                ),
             },
             smem_bytes=post_ffn_chain_smem_bytes(h_dim),
         )
@@ -1067,25 +1150,7 @@ def post_ffn_fused_chain_bf16(
             out_next.reshape(orig_shape) if has_next else out_next,
         )
 
-    # Portable PyTorch reference fallback (always contiguous BF16 matching fake contract)
-    s = (h1.float() + h2.float()).to(h1.dtype)
-    sf = s.float()
-    y_norm = (
-        sf * torch.rsqrt(sf.pow(2).mean(dim=-1, keepdim=True) + float(eps)) * w_post.float()
-    ).to(h1.dtype)
-    out_res = (
-        ((y_norm.float() + residual.float()) * layer_scalar.float())
-        .to(h1.dtype)
-        .contiguous()
-    )
-    if has_next:
-        rf = out_res.float()
-        out_next = (
-            rf * torch.rsqrt(rf.pow(2).mean(dim=-1, keepdim=True) + float(eps)) * w_next.float()
-        ).to(h1.dtype).contiguous()
-    else:
-        out_next = torch.empty((0,), dtype=h1.dtype, device=h1.device)
-    return out_res, out_next
+    return _ref_post_ffn_chain(h1, h2, residual, w_post, layer_scalar, w_next, eps)
 
 
 @post_ffn_fused_chain_bf16.register_fake
@@ -1107,6 +1172,35 @@ def _(
     return out_res, out_next
 
 
+def _is_valid_int32_flag(t: torch.Tensor, *, expected_device: torch.device, min_numel: int) -> bool:
+    return (
+        t.is_cuda
+        and t.device == expected_device
+        and t.dtype == torch.int32
+        and t.is_contiguous()
+        and t.numel() >= min_numel
+        and (t.data_ptr() % 4) == 0
+    )
+
+
+def _resolve_slot_tensors(
+    local_t: torch.Tensor,
+    peer_t: torch.Tensor,
+    residual: torch.Tensor,
+) -> tuple[bool, int]:
+    """Validate single-slot (M, H) or ping-pong 2-slot (2, M, H) staging shapes."""
+    if local_t.shape == peer_t.shape == residual.shape:
+        return True, 0
+    if (
+        local_t.ndim >= 2
+        and local_t.shape == peer_t.shape
+        and int(local_t.shape[0]) == 2
+        and tuple(local_t.shape[1:]) == tuple(residual.shape)
+    ):
+        return True, int(residual.numel()) * 2
+    return False, 0
+
+
 @torch.library.custom_op(
     "vllm_sasser::tp2_p2p_ar_rmsnorm_spin_bf16", mutates_args=("peer_flag",)
 )
@@ -1120,15 +1214,15 @@ def tp2_p2p_ar_rmsnorm_spin_bf16(
     eps: float,
     epoch: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Hardware spin-poll TP=2 P2P AllReduce + Residual Add + RMSNorm (BF16).
+    """Legacy scalar-epoch spin-poll TP=2 P2P AllReduce + Residual Add + RMSNorm (BF16).
 
-    Requires monotonically increasing ``epoch`` per invocation; rejects CUDA graph
-    capture because a constant captured epoch cannot distinguish consecutive replays.
+    Rejects CUDA graph capture; prefer ``tp2_p2p_ar_rmsnorm_monotonic_spin_bf16`` for graphs.
     """
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             "tp2_p2p_ar_rmsnorm_spin_bf16 uses a static epoch value and must not be "
-            "captured into a replayed CUDA graph; use tp2_p2p_ar_rmsnorm_bf16 instead."
+            "captured into a replayed CUDA graph; use "
+            "tp2_p2p_ar_rmsnorm_monotonic_spin_bf16 instead."
         )
     orig_shape = local_x.shape
     h_dim = int(orig_shape[-1])
@@ -1158,18 +1252,8 @@ def tp2_p2p_ar_rmsnorm_spin_bf16(
         and _is_raw_bf16_launchable(peer_x, expected_device=peer_x.device)
         and _is_raw_bf16_launchable(residual, expected_device=local_x.device)
         and _is_raw_bf16_launchable(weight, expected_device=local_x.device)
-        and local_flag.is_cuda
-        and local_flag.device == local_x.device
-        and local_flag.dtype == torch.int32
-        and local_flag.is_contiguous()
-        and local_flag.numel() >= 1
-        and (local_flag.data_ptr() % 4) == 0
-        and peer_flag.is_cuda
-        and peer_flag.device == peer_x.device
-        and peer_flag.dtype == torch.int32
-        and peer_flag.is_contiguous()
-        and peer_flag.numel() >= 1
-        and (peer_flag.data_ptr() % 4) == 0
+        and _is_valid_int32_flag(local_flag, expected_device=local_x.device, min_numel=1)
+        and _is_valid_int32_flag(peer_flag, expected_device=peer_x.device, min_numel=1)
         and epoch > 0
     ):
         raise ValueError(
@@ -1178,7 +1262,7 @@ def tp2_p2p_ar_rmsnorm_spin_bf16(
         )
 
     _KERNEL_CACHE.launch(
-        build_tp2_p2p_ar_rmsnorm_spin_bf16_cubin(),
+        build_tp2_p2p_ar_rmsnorm_legacy_spin_bf16_cubin(),
         local_x.device.index,
         grid=(m, 1, 1),
         block=(GLUE_THREADS_PER_CTA, 1, 1),
@@ -1216,3 +1300,722 @@ def _(
         torch.empty(local_x.shape, dtype=torch.bfloat16, device=local_x.device),
         torch.empty(local_x.shape, dtype=torch.bfloat16, device=local_x.device),
     )
+
+
+@torch.library.custom_op(
+    "vllm_sasser::tp2_p2p_ar_rmsnorm_monotonic_spin_bf16",
+    mutates_args=("local_gen", "peer_pub_flag", "peer_retire_flag"),
+)
+def tp2_p2p_ar_rmsnorm_monotonic_spin_bf16(
+    local_x: torch.Tensor,
+    peer_x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    local_gen: torch.Tensor,
+    local_pub_flag: torch.Tensor,
+    peer_pub_flag: torch.Tensor,
+    local_retire_flag: torch.Tensor,
+    peer_retire_flag: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Replay-safe device-monotonic N_SLOTS=2 spin-poll TP=2 P2P AR + RMSNorm."""
+    orig_shape = residual.shape
+    h_dim = int(orig_shape[-1])
+    m = math.prod(int(s) for s in orig_shape[:-1]) if len(orig_shape) > 1 else 1
+    out_norm = torch.empty((m, h_dim), dtype=torch.bfloat16, device=residual.device)
+    out_res = torch.empty((m, h_dim), dtype=torch.bfloat16, device=residual.device)
+    if m == 0 or h_dim == 0:
+        return out_norm.reshape(orig_shape), out_res.reshape(orig_shape)
+
+    shape_ok, slot_stride_bytes = _resolve_slot_tensors(local_x, peer_x, residual)
+    same_device = local_x.device == peer_x.device
+    can_p2p = same_device or (
+        local_x.is_cuda
+        and peer_x.is_cuda
+        and enable_p2p_peer_access(
+            local_x.device.index, peer_x.device.index, bidirectional=True
+        )
+    )
+    if not (
+        can_p2p
+        and shape_ok
+        and is_sm120_cuda_device(residual.device)
+        and (h_dim % 8) == 0
+        and h_dim <= GLUE_MAX_H
+        and weight.ndim == 1
+        and int(weight.shape[0]) == h_dim
+        and _is_raw_bf16_launchable(local_x, expected_device=residual.device)
+        and _is_raw_bf16_launchable(peer_x, expected_device=peer_x.device)
+        and _is_raw_bf16_launchable(residual, expected_device=residual.device)
+        and _is_raw_bf16_launchable(weight, expected_device=residual.device)
+        and _is_valid_int32_flag(local_gen, expected_device=residual.device, min_numel=1)
+        and _is_valid_int32_flag(local_pub_flag, expected_device=residual.device, min_numel=2)
+        and _is_valid_int32_flag(peer_pub_flag, expected_device=peer_x.device, min_numel=2)
+        and _is_valid_int32_flag(
+            local_retire_flag, expected_device=residual.device, min_numel=2
+        )
+        and _is_valid_int32_flag(
+            peer_retire_flag, expected_device=peer_x.device, min_numel=2
+        )
+    ):
+        raise ValueError(
+            "tp2_p2p_ar_rmsnorm_monotonic_spin_bf16 requires SM120 P2P-enabled "
+            "contiguous 16B-aligned BF16 tensors with H%8==0, H<=8192, int32 "
+            "local_gen[1], and N_SLOTS=2 pub/retire flags."
+        )
+
+    cubin = build_tp2_p2p_ar_rmsnorm_spin_bf16_cubin()
+    dev_idx = residual.device.index
+    stream_ptr = int(torch.cuda.current_stream(dev_idx).cuda_stream)
+    base_params = {
+        "p_local": local_x.data_ptr(),
+        "p_peer": peer_x.data_ptr(),
+        "p_res": residual.data_ptr(),
+        "p_weight": weight.data_ptr(),
+        "p_norm_out": out_norm.data_ptr(),
+        "p_res_out": out_res.data_ptr(),
+        "p_local_gen": local_gen.data_ptr(),
+        "p_local_pub_flag": local_pub_flag.data_ptr(),
+        "p_peer_pub_flag": peer_pub_flag.data_ptr(),
+        "p_local_retire_flag": local_retire_flag.data_ptr(),
+        "p_peer_retire_flag": peer_retire_flag.data_ptr(),
+        "h_dim": h_dim,
+        "eps_bits": _f32_bits(eps),
+        "inv_h_bits": _f32_bits(1.0 / float(h_dim)),
+        "slot_stride_bytes": slot_stride_bytes,
+    }
+    smem = post_ffn_chain_smem_bytes(h_dim)
+    phases = ((1, 7),) if m == 1 else ((1, 1), (m, 2), (1, 4))
+    for grid_m, pmask in phases:
+        _KERNEL_CACHE.launch(
+            cubin,
+            dev_idx,
+            grid=(grid_m, 1, 1),
+            block=(GLUE_THREADS_PER_CTA, 1, 1),
+            param_values={**base_params, "phase_mask": pmask},
+            stream_ptr=stream_ptr,
+            smem_bytes=smem,
+        )
+    return out_norm.reshape(orig_shape), out_res.reshape(orig_shape)
+
+
+@tp2_p2p_ar_rmsnorm_monotonic_spin_bf16.register_fake
+def _(
+    local_x: torch.Tensor,
+    peer_x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    local_gen: torch.Tensor,
+    local_pub_flag: torch.Tensor,
+    peer_pub_flag: torch.Tensor,
+    local_retire_flag: torch.Tensor,
+    peer_retire_flag: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty(residual.shape, dtype=torch.bfloat16, device=residual.device),
+        torch.empty(residual.shape, dtype=torch.bfloat16, device=residual.device),
+    )
+
+
+@torch.library.custom_op("vllm_sasser::dual_p2p_ar_norm_post_ffn_bf16", mutates_args=())
+def dual_p2p_ar_norm_post_ffn_bf16(
+    h1_local: torch.Tensor,
+    h1_peer: torch.Tensor,
+    h2_local: torch.Tensor,
+    h2_peer: torch.Tensor,
+    residual: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w_post: torch.Tensor,
+    layer_scalar: torch.Tensor,
+    w_next: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stage 4a: Event-based dual-payload TP=2 P2P AR + dual RMSNorm + post-FFN chain."""
+    orig_shape = residual.shape
+    h_dim = int(orig_shape[-1])
+    m = math.prod(int(s) for s in orig_shape[:-1]) if len(orig_shape) > 1 else 1
+    has_next = w_next.numel() > 0
+    has_scalar = layer_scalar.numel() > 0
+    if m == 0 or h_dim == 0:
+        out_res = torch.empty(orig_shape, dtype=residual.dtype, device=residual.device)
+        out_next = (
+            torch.empty(orig_shape, dtype=residual.dtype, device=residual.device)
+            if has_next
+            else torch.empty((0,), dtype=residual.dtype, device=residual.device)
+        )
+        return out_res, out_next
+
+    dev = residual.device
+    peer_dev = h1_peer.device
+    same_device = dev == peer_dev and dev == h2_peer.device
+    can_p2p = same_device or (
+        h1_local.is_cuda
+        and h1_peer.is_cuda
+        and h2_peer.is_cuda
+        and peer_dev == h2_peer.device
+        and enable_p2p_peer_access(dev.index, peer_dev.index, bidirectional=False)
+    )
+    scalar_ok = (not has_scalar) or (
+        layer_scalar.is_cuda
+        and layer_scalar.device == dev
+        and layer_scalar.dtype in (torch.bfloat16, torch.float32)
+        and layer_scalar.numel() == 1
+        and not layer_scalar.is_neg()
+        and not layer_scalar.is_conj()
+    )
+    if (
+        can_p2p
+        and is_sm120_cuda_device(dev)
+        and (h_dim % 8) == 0
+        and h_dim <= GLUE_MAX_H
+        and h1_local.shape == h1_peer.shape == h2_local.shape == h2_peer.shape == orig_shape
+        and w1.ndim == 1
+        and w2.ndim == 1
+        and w_post.ndim == 1
+        and int(w1.shape[0]) == h_dim
+        and int(w2.shape[0]) == h_dim
+        and int(w_post.shape[0]) == h_dim
+        and _is_raw_bf16_launchable(h1_local, expected_device=dev)
+        and _is_raw_bf16_launchable(h2_local, expected_device=dev)
+        and _is_raw_bf16_launchable(h1_peer, expected_device=peer_dev)
+        and _is_raw_bf16_launchable(h2_peer, expected_device=peer_dev)
+        and _is_raw_bf16_launchable(residual, expected_device=dev)
+        and _is_raw_bf16_launchable(w1, expected_device=dev)
+        and _is_raw_bf16_launchable(w2, expected_device=dev)
+        and _is_raw_bf16_launchable(w_post, expected_device=dev)
+        and scalar_ok
+        and (
+            not has_next
+            or (
+                w_next.ndim == 1
+                and int(w_next.shape[0]) == h_dim
+                and _is_raw_bf16_launchable(w_next, expected_device=dev)
+            )
+        )
+    ):
+        out_res = torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
+        out_next = (
+            torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
+            if has_next
+            else torch.empty((0,), dtype=torch.bfloat16, device=dev)
+        )
+        local_stream = torch.cuda.current_stream(dev.index)
+        peer_stream = None
+        if not same_device:
+            peer_stream = torch.cuda.current_stream(peer_dev.index)
+            ready_evt = torch.cuda.Event()
+            ready_evt.record(peer_stream)
+            local_stream.wait_event(ready_evt)
+
+        _KERNEL_CACHE.launch(
+            build_dual_p2p_ar_norm_post_ffn_bf16_cubin(),
+            dev.index,
+            grid=(m, 1, 1),
+            block=(GLUE_THREADS_PER_CTA, 1, 1),
+            param_values={
+                "p_h1_local": h1_local.data_ptr(),
+                "p_h1_peer": h1_peer.data_ptr(),
+                "p_h2_local": h2_local.data_ptr(),
+                "p_h2_peer": h2_peer.data_ptr(),
+                "p_res": residual.data_ptr(),
+                "p_w1": w1.data_ptr(),
+                "p_w2": w2.data_ptr(),
+                "p_w_post": w_post.data_ptr(),
+                "p_scalar": layer_scalar.data_ptr() if has_scalar else 0,
+                "p_w_next": w_next.data_ptr() if has_next else 0,
+                "p_out_res": out_res.data_ptr(),
+                "p_out_next": out_next.data_ptr() if has_next else 0,
+                "h_dim": h_dim,
+                "eps_bits": _f32_bits(eps),
+                "inv_h_bits": _f32_bits(1.0 / float(h_dim)),
+                "has_next_norm": 1 if has_next else 0,
+                "has_scalar": 1 if has_scalar else 0,
+                "scalar_is_bf16": (
+                    1 if (has_scalar and layer_scalar.dtype == torch.bfloat16) else 0
+                ),
+            },
+            stream_ptr=int(local_stream.cuda_stream),
+            smem_bytes=dual_p2p_smem_bytes(h_dim),
+        )
+
+        if peer_stream is not None:
+            h1_peer.record_stream(local_stream)
+            h2_peer.record_stream(local_stream)
+            done_evt = torch.cuda.Event()
+            done_evt.record(local_stream)
+            peer_stream.wait_event(done_evt)
+
+        return (
+            out_res.reshape(orig_shape),
+            out_next.reshape(orig_shape) if has_next else out_next,
+        )
+
+    return _ref_dual_p2p_ar_norm_post_ffn(
+        h1_local,
+        h1_peer,
+        h2_local,
+        h2_peer,
+        residual,
+        w1,
+        w2,
+        w_post,
+        layer_scalar,
+        w_next,
+        eps,
+    )
+
+
+@dual_p2p_ar_norm_post_ffn_bf16.register_fake
+def _(
+    h1_local: torch.Tensor,
+    h1_peer: torch.Tensor,
+    h2_local: torch.Tensor,
+    h2_peer: torch.Tensor,
+    residual: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w_post: torch.Tensor,
+    layer_scalar: torch.Tensor,
+    w_next: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out_res = torch.empty(residual.shape, dtype=residual.dtype, device=residual.device)
+    out_next = (
+        torch.empty(residual.shape, dtype=residual.dtype, device=residual.device)
+        if w_next.numel() > 0
+        else torch.empty((0,), dtype=residual.dtype, device=residual.device)
+    )
+    return out_res, out_next
+
+
+@torch.library.custom_op(
+    "vllm_sasser::dual_p2p_ar_norm_post_ffn_spin_bf16",
+    mutates_args=("local_gen", "peer_pub_flag", "peer_retire_flag"),
+)
+def dual_p2p_ar_norm_post_ffn_spin_bf16(
+    h1_local: torch.Tensor,
+    h1_peer: torch.Tensor,
+    h2_local: torch.Tensor,
+    h2_peer: torch.Tensor,
+    residual: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w_post: torch.Tensor,
+    layer_scalar: torch.Tensor,
+    w_next: torch.Tensor,
+    local_gen: torch.Tensor,
+    local_pub_flag: torch.Tensor,
+    peer_pub_flag: torch.Tensor,
+    local_retire_flag: torch.Tensor,
+    peer_retire_flag: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stage 4b: Replay-safe device-monotonic N_SLOTS=2 spin-poll dual P2P + post-FFN."""
+    orig_shape = residual.shape
+    h_dim = int(orig_shape[-1])
+    m = math.prod(int(s) for s in orig_shape[:-1]) if len(orig_shape) > 1 else 1
+    has_next = w_next.numel() > 0
+    has_scalar = layer_scalar.numel() > 0
+    if m == 0 or h_dim == 0:
+        out_res = torch.empty(orig_shape, dtype=residual.dtype, device=residual.device)
+        out_next = (
+            torch.empty(orig_shape, dtype=residual.dtype, device=residual.device)
+            if has_next
+            else torch.empty((0,), dtype=residual.dtype, device=residual.device)
+        )
+        return out_res, out_next
+
+    s1_ok, slot_stride_1 = _resolve_slot_tensors(h1_local, h1_peer, residual)
+    s2_ok, slot_stride_2 = _resolve_slot_tensors(h2_local, h2_peer, residual)
+    dev = residual.device
+    peer_dev = h1_peer.device
+    same_device = dev == peer_dev and dev == h2_peer.device
+    can_p2p = same_device or (
+        h1_local.is_cuda
+        and h1_peer.is_cuda
+        and h2_peer.is_cuda
+        and peer_dev == h2_peer.device
+        and enable_p2p_peer_access(dev.index, peer_dev.index, bidirectional=True)
+    )
+    scalar_ok = (not has_scalar) or (
+        layer_scalar.is_cuda
+        and layer_scalar.device == dev
+        and layer_scalar.dtype in (torch.bfloat16, torch.float32)
+        and layer_scalar.numel() == 1
+        and not layer_scalar.is_neg()
+        and not layer_scalar.is_conj()
+    )
+    if not (
+        can_p2p
+        and s1_ok
+        and s2_ok
+        and slot_stride_1 == slot_stride_2
+        and is_sm120_cuda_device(dev)
+        and (h_dim % 8) == 0
+        and h_dim <= GLUE_MAX_H
+        and w1.ndim == 1
+        and w2.ndim == 1
+        and w_post.ndim == 1
+        and int(w1.shape[0]) == h_dim
+        and int(w2.shape[0]) == h_dim
+        and int(w_post.shape[0]) == h_dim
+        and _is_raw_bf16_launchable(h1_local, expected_device=dev)
+        and _is_raw_bf16_launchable(h2_local, expected_device=dev)
+        and _is_raw_bf16_launchable(h1_peer, expected_device=peer_dev)
+        and _is_raw_bf16_launchable(h2_peer, expected_device=peer_dev)
+        and _is_raw_bf16_launchable(residual, expected_device=dev)
+        and _is_raw_bf16_launchable(w1, expected_device=dev)
+        and _is_raw_bf16_launchable(w2, expected_device=dev)
+        and _is_raw_bf16_launchable(w_post, expected_device=dev)
+        and scalar_ok
+        and _is_valid_int32_flag(local_gen, expected_device=dev, min_numel=1)
+        and _is_valid_int32_flag(local_pub_flag, expected_device=dev, min_numel=2)
+        and _is_valid_int32_flag(peer_pub_flag, expected_device=peer_dev, min_numel=2)
+        and _is_valid_int32_flag(local_retire_flag, expected_device=dev, min_numel=2)
+        and _is_valid_int32_flag(peer_retire_flag, expected_device=peer_dev, min_numel=2)
+        and (
+            not has_next
+            or (
+                w_next.ndim == 1
+                and int(w_next.shape[0]) == h_dim
+                and _is_raw_bf16_launchable(w_next, expected_device=dev)
+            )
+        )
+    ):
+        raise ValueError(
+            "dual_p2p_ar_norm_post_ffn_spin_bf16 requires SM120 P2P-enabled "
+            "contiguous 16B-aligned BF16 tensors with H%8==0, H<=8192, int32 "
+            "local_gen[1], and N_SLOTS=2 pub/retire flags."
+        )
+
+    out_res = torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
+    out_next = (
+        torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
+        if has_next
+        else torch.empty((0,), dtype=torch.bfloat16, device=dev)
+    )
+    cubin = build_dual_p2p_ar_norm_post_ffn_spin_bf16_cubin()
+    stream_ptr = int(torch.cuda.current_stream(dev.index).cuda_stream)
+    base_params = {
+        "p_h1_local": h1_local.data_ptr(),
+        "p_h1_peer": h1_peer.data_ptr(),
+        "p_h2_local": h2_local.data_ptr(),
+        "p_h2_peer": h2_peer.data_ptr(),
+        "p_res": residual.data_ptr(),
+        "p_w1": w1.data_ptr(),
+        "p_w2": w2.data_ptr(),
+        "p_w_post": w_post.data_ptr(),
+        "p_scalar": layer_scalar.data_ptr() if has_scalar else 0,
+        "p_w_next": w_next.data_ptr() if has_next else 0,
+        "p_out_res": out_res.data_ptr(),
+        "p_out_next": out_next.data_ptr() if has_next else 0,
+        "p_local_gen": local_gen.data_ptr(),
+        "p_local_pub_flag": local_pub_flag.data_ptr(),
+        "p_peer_pub_flag": peer_pub_flag.data_ptr(),
+        "p_local_retire_flag": local_retire_flag.data_ptr(),
+        "p_peer_retire_flag": peer_retire_flag.data_ptr(),
+        "h_dim": h_dim,
+        "eps_bits": _f32_bits(eps),
+        "inv_h_bits": _f32_bits(1.0 / float(h_dim)),
+        "has_next_norm": 1 if has_next else 0,
+        "has_scalar": 1 if has_scalar else 0,
+        "scalar_is_bf16": (
+            1 if (has_scalar and layer_scalar.dtype == torch.bfloat16) else 0
+        ),
+        "slot_stride_bytes": slot_stride_1,
+    }
+    smem = dual_p2p_smem_bytes(h_dim)
+    phases = ((1, 7),) if m == 1 else ((1, 1), (m, 2), (1, 4))
+    for grid_m, pmask in phases:
+        _KERNEL_CACHE.launch(
+            cubin,
+            dev.index,
+            grid=(grid_m, 1, 1),
+            block=(GLUE_THREADS_PER_CTA, 1, 1),
+            param_values={**base_params, "phase_mask": pmask},
+            stream_ptr=stream_ptr,
+            smem_bytes=smem,
+        )
+    return (
+        out_res.reshape(orig_shape),
+        out_next.reshape(orig_shape) if has_next else out_next,
+    )
+
+
+@dual_p2p_ar_norm_post_ffn_spin_bf16.register_fake
+def _(
+    h1_local: torch.Tensor,
+    h1_peer: torch.Tensor,
+    h2_local: torch.Tensor,
+    h2_peer: torch.Tensor,
+    residual: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w_post: torch.Tensor,
+    layer_scalar: torch.Tensor,
+    w_next: torch.Tensor,
+    local_gen: torch.Tensor,
+    local_pub_flag: torch.Tensor,
+    peer_pub_flag: torch.Tensor,
+    local_retire_flag: torch.Tensor,
+    peer_retire_flag: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out_res = torch.empty(residual.shape, dtype=residual.dtype, device=residual.device)
+    out_next = (
+        torch.empty(residual.shape, dtype=residual.dtype, device=residual.device)
+        if w_next.numel() > 0
+        else torch.empty((0,), dtype=residual.dtype, device=residual.device)
+    )
+    return out_res, out_next
+
+
+@dataclass
+class _DualP2PGroupWorkspace:
+    rank: int
+    dev_idx: int
+    slot_bytes: int
+    local_gen: torch.Tensor
+    flags_ptrs: list[int]
+    h1_stage_ptrs: list[int]
+    h2_stage_ptrs: list[int]
+
+
+def _maybe_get_dual_p2p_workspace(
+    group: Any, dev: torch.device, payload_bytes: int
+) -> _DualP2PGroupWorkspace | None:
+    ws = getattr(group, "_sm120_sasser_dual_p2p_ws", None)
+    if ws is False:
+        return None
+    if ws is not None:
+        return ws if payload_bytes <= ws.slot_bytes else None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    dc = getattr(group, "device_communicator", None)
+    ca = getattr(dc, "ca_comm", None) if dc is not None else None
+    if (
+        ca is None
+        or getattr(ca, "disabled", True)
+        or getattr(group, "world_size", 0) != 2
+        or not is_sm120_cuda_device(dev)
+    ):
+        group._sm120_sasser_dual_p2p_ws = False
+        return None
+    try:
+        slot_bytes = max(int(payload_bytes), 4 * 1024 * 1024)
+        # Rank-owned uncached 64B flags: [pub0, pub1, retire0, retire1]
+        flags_ptrs = ca.create_shared_buffer(64, group=group, uncached=True)
+        # Peer-accessible 2-slot ping-pong staging buffers for (h1, h2)
+        h1_ptrs = ca.create_shared_buffer(2 * slot_bytes, group=group)
+        h2_ptrs = ca.create_shared_buffer(2 * slot_bytes, group=group)
+        local_gen = torch.zeros((1,), dtype=torch.int32, device=dev)
+        # Zero rank's own flag segment before peers ever observe it.
+        torch.cuda.synchronize(dev)
+        ws = _DualP2PGroupWorkspace(
+            rank=int(ca.rank),
+            dev_idx=int(dev.index),
+            slot_bytes=slot_bytes,
+            local_gen=local_gen,
+            flags_ptrs=[int(p) for p in flags_ptrs],
+            h1_stage_ptrs=[int(p) for p in h1_ptrs],
+            h2_stage_ptrs=[int(p) for p in h2_ptrs],
+        )
+        group._sm120_sasser_dual_p2p_ws = ws
+        return ws
+    except Exception:
+        group._sm120_sasser_dual_p2p_ws = False
+        return None
+
+
+def _rms_norm_bf16(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    xf = x.float()
+    return (
+        xf
+        * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+        * weight.float()
+    ).to(x.dtype)
+
+
+@torch.library.custom_op("vllm_sasser::tp2_group_dual_p2p_ar_norm_post_ffn_bf16", mutates_args=())
+def tp2_group_dual_p2p_ar_norm_post_ffn_bf16(
+    h1: torch.Tensor,
+    h2: torch.Tensor,
+    residual: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w_post: torch.Tensor,
+    layer_scalar: torch.Tensor,
+    w_next: torch.Tensor,
+    eps: float,
+    group_name: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Product-monoid dual collective coalescing + dual RMSNorm + post-FFN chain.
+
+    On TP=2 SM120 with CustomAllreduce P2P enabled, executes Stage 4b hardware
+    device-monotonic N_SLOTS=2 spin-poll dual P2P + fused post-FFN SASS. Otherwise
+    coalesces the two collectives into one packed ``group._all_reduce_out_place``
+    followed by per-branch RMSNorm and ``post_ffn_fused_chain_bf16``.
+    """
+    from vllm.distributed import parallel_state
+
+    group_ref = parallel_state._groups.get(group_name)
+    group = group_ref() if group_ref is not None else None
+    if group is None:
+        raise ValueError(f"Group {group_name} is not found or destroyed.")
+
+    orig_shape = residual.shape
+    h_dim = int(orig_shape[-1])
+    m = math.prod(int(s) for s in orig_shape[:-1]) if len(orig_shape) > 1 else 1
+    has_next = w_next.numel() > 0
+    has_scalar = layer_scalar.numel() > 0
+    if m == 0 or h_dim == 0:
+        out_res = torch.empty(orig_shape, dtype=residual.dtype, device=residual.device)
+        out_next = (
+            torch.empty(orig_shape, dtype=residual.dtype, device=residual.device)
+            if has_next
+            else torch.empty((0,), dtype=residual.dtype, device=residual.device)
+        )
+        return out_res, out_next
+
+    dev = residual.device
+    payload_bytes = m * h_dim * 2
+    scalar_ok = (not has_scalar) or (
+        layer_scalar.is_cuda
+        and layer_scalar.device == dev
+        and layer_scalar.dtype in (torch.bfloat16, torch.float32)
+        and layer_scalar.numel() == 1
+        and not layer_scalar.is_neg()
+        and not layer_scalar.is_conj()
+    )
+    can_sass_spin = (
+        is_sm120_cuda_device(dev)
+        and (h_dim % 8) == 0
+        and h_dim <= GLUE_MAX_H
+        and h1.shape == h2.shape == orig_shape
+        and _is_raw_bf16_launchable(h1, expected_device=dev)
+        and _is_raw_bf16_launchable(h2, expected_device=dev)
+        and _is_raw_bf16_launchable(residual, expected_device=dev)
+        and _is_raw_bf16_launchable(w1, expected_device=dev)
+        and _is_raw_bf16_launchable(w2, expected_device=dev)
+        and _is_raw_bf16_launchable(w_post, expected_device=dev)
+        and scalar_ok
+        and (
+            not has_next
+            or (
+                w_next.ndim == 1
+                and int(w_next.shape[0]) == h_dim
+                and _is_raw_bf16_launchable(w_next, expected_device=dev)
+            )
+        )
+    )
+    ws = (
+        _maybe_get_dual_p2p_workspace(group, dev, payload_bytes)
+        if can_sass_spin
+        else None
+    )
+    if ws is not None:
+        rank = ws.rank
+        peer = 1 - rank
+        stream_ptr = int(torch.cuda.current_stream(dev.index).cuda_stream)
+        _KERNEL_CACHE.launch(
+            build_stage_dual_p2p_slot_bf16_cubin(),
+            dev.index,
+            grid=(m, 1, 1),
+            block=(GLUE_THREADS_PER_CTA, 1, 1),
+            param_values={
+                "p_h1_src": h1.data_ptr(),
+                "p_h2_src": h2.data_ptr(),
+                "p_h1_dst": ws.h1_stage_ptrs[rank],
+                "p_h2_dst": ws.h2_stage_ptrs[rank],
+                "p_local_gen": ws.local_gen.data_ptr(),
+                "h_bytes": h_dim * 2,
+                "slot_stride_bytes": payload_bytes,
+            },
+            stream_ptr=stream_ptr,
+        )
+        out_res = torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
+        out_next = (
+            torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
+            if has_next
+            else torch.empty((0,), dtype=torch.bfloat16, device=dev)
+        )
+        cubin = build_dual_p2p_ar_norm_post_ffn_spin_bf16_cubin()
+        base_params = {
+            "p_h1_local": ws.h1_stage_ptrs[rank],
+            "p_h1_peer": ws.h1_stage_ptrs[peer],
+            "p_h2_local": ws.h2_stage_ptrs[rank],
+            "p_h2_peer": ws.h2_stage_ptrs[peer],
+            "p_res": residual.data_ptr(),
+            "p_w1": w1.data_ptr(),
+            "p_w2": w2.data_ptr(),
+            "p_w_post": w_post.data_ptr(),
+            "p_scalar": layer_scalar.data_ptr() if has_scalar else 0,
+            "p_w_next": w_next.data_ptr() if has_next else 0,
+            "p_out_res": out_res.data_ptr(),
+            "p_out_next": out_next.data_ptr() if has_next else 0,
+            "p_local_gen": ws.local_gen.data_ptr(),
+            "p_local_pub_flag": ws.flags_ptrs[rank],
+            "p_peer_pub_flag": ws.flags_ptrs[peer],
+            "p_local_retire_flag": ws.flags_ptrs[rank] + 8,
+            "p_peer_retire_flag": ws.flags_ptrs[peer] + 8,
+            "h_dim": h_dim,
+            "eps_bits": _f32_bits(eps),
+            "inv_h_bits": _f32_bits(1.0 / float(h_dim)),
+            "has_next_norm": 1 if has_next else 0,
+            "has_scalar": 1 if has_scalar else 0,
+            "scalar_is_bf16": (
+                1 if (has_scalar and layer_scalar.dtype == torch.bfloat16) else 0
+            ),
+            "slot_stride_bytes": payload_bytes,
+        }
+        smem = dual_p2p_smem_bytes(h_dim)
+        phases = ((1, 7),) if m == 1 else ((1, 1), (m, 2), (1, 4))
+        for grid_m, pmask in phases:
+            _KERNEL_CACHE.launch(
+                cubin,
+                dev.index,
+                grid=(grid_m, 1, 1),
+                block=(GLUE_THREADS_PER_CTA, 1, 1),
+                param_values={**base_params, "phase_mask": pmask},
+                stream_ptr=stream_ptr,
+                smem_bytes=smem,
+            )
+        return (
+            out_res.reshape(orig_shape),
+            out_next.reshape(orig_shape) if has_next else out_next,
+        )
+
+    # Generic fallback across any world_size / communicator: 1 packed collective + SASS chain
+    if group.world_size == 1:
+        h1_ar, h2_ar = h1, h2
+    else:
+        packed = torch.cat((h1, h2), dim=-1)
+        packed_ar = group._all_reduce_out_place(packed)
+        h1_ar, h2_ar = packed_ar.split(h_dim, dim=-1)
+    n1 = _rms_norm_bf16(h1_ar, w1, eps).contiguous()
+    n2 = _rms_norm_bf16(h2_ar, w2, eps).contiguous()
+    return post_ffn_fused_chain_bf16(n1, n2, residual, w_post, layer_scalar, w_next, eps)
+
+
+@tp2_group_dual_p2p_ar_norm_post_ffn_bf16.register_fake
+def _(
+    h1: torch.Tensor,
+    h2: torch.Tensor,
+    residual: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w_post: torch.Tensor,
+    layer_scalar: torch.Tensor,
+    w_next: torch.Tensor,
+    eps: float,
+    group_name: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out_res = torch.empty(residual.shape, dtype=residual.dtype, device=residual.device)
+    out_next = (
+        torch.empty(residual.shape, dtype=residual.dtype, device=residual.device)
+        if w_next.numel() > 0
+        else torch.empty((0,), dtype=residual.dtype, device=residual.device)
+    )
+    return out_res, out_next

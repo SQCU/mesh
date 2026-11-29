@@ -24,8 +24,11 @@ import torch.fx as fx
 
 from .compiled_plan import ScopedWorkspacePlan, WorkspaceSlotSpec
 from .numerics_ir import (
+    ALG_C0_COMM,
     AS5KernelSpec,
+    CollectiveEffect,
     DataDomain,
+    EffectSpec,
     EquivalenceWitness,
     ExecCodomain,
     IRNode,
@@ -40,8 +43,10 @@ from .numerics_ir import (
     MG_DTYPE_I32,
     MG_DTYPE_U32,
     MG_EW_ADD,
-    MG_EW_COPY,
+    MG_EW_MUL,
+    MG_EW_SCALE,
     MG_OP_ALLREDUCE,
+    MG_OP_DUAL_CROSSING_NORM,
     MG_OP_ELEMENTWISE,
     MG_OP_LINEAR,
     MG_OP_PARALLEL_FORK,
@@ -56,10 +61,14 @@ from .numerics_ir import (
     PassSelectExecCodomain,
     SM120_RTX5090_REGISTRY,
     StorageCodec,
+    _effective_collective_for_node,
 )
 from .sm120_block_split_sass import BLOCK_SPLIT_SASS_MAX_K
+from .sm120_glue_sass import GLUE_MAX_H
 from .sm120_runtime import (
     block_split_gemv_bf16,
+    dual_p2p_ar_norm_post_ffn_bf16,
+    dual_p2p_ar_norm_post_ffn_spin_bf16,
     fused_add_rmsnorm_bf16,
     is_sm120_cuda_device,
     moe_nvfp4_geglu_bf16,
@@ -67,7 +76,9 @@ from .sm120_runtime import (
     post_ffn_fused_chain_bf16,
     preload_sm120_kernels,
     skinny_gemv_bf16,
+    tp2_group_dual_p2p_ar_norm_post_ffn_bf16,
     tp2_p2p_ar_rmsnorm_bf16,
+    tp2_p2p_ar_rmsnorm_monotonic_spin_bf16,
     tp2_p2p_ar_rmsnorm_spin_bf16,
 )
 
@@ -77,6 +88,8 @@ SM120_OP_SKINNY_GEMV_BF16 = 1002
 SM120_OP_P2P_AR_ADD_RMS_NORM = 1003
 SM120_OP_OPAQUE_USE = 1004
 SM120_OP_BLOCK_SPLIT_GEMV = 1005
+SM120_OP_DUAL_P2P_AR_NORM_POST_FFN = 1006
+SM120_OP_POST_FFN_CHAIN = 1007
 
 
 class LoweringTarget(str, Enum):
@@ -95,6 +108,8 @@ class SasserCompileConfig:
     enable_skinny_gemv: bool = True
     enable_tp2_p2p_ar_rmsnorm: bool = True
     enable_block_split_gemv: bool = True
+    enable_dual_p2p_post_ffn: bool = True
+    enable_post_ffn_chain: bool = True
     max_skinny_gemv_m: int = 4
     min_skinny_gemv_k: int = 64
     max_skinny_gemv_n: int = 16384
@@ -133,6 +148,8 @@ class SasserLoweringReport:
     matched_skinny_gemv: int = 0
     matched_p2p_ar_rmsnorm: int = 0
     matched_block_split_gemv: int = 0
+    matched_dual_p2p_post_ffn: int = 0
+    matched_post_ffn_chain: int = 0
     cancelled_redundant_ops: int = 0
     pass_log: tuple[str, ...] = ()
     arena_plan: ArenaSlotPlan = field(default_factory=ArenaSlotPlan)
@@ -146,6 +163,8 @@ class SasserLoweringReport:
             + self.matched_skinny_gemv
             + self.matched_p2p_ar_rmsnorm
             + self.matched_block_split_gemv
+            + self.matched_dual_p2p_post_ffn
+            + self.matched_post_ffn_chain
         )
 
 
@@ -155,6 +174,12 @@ _FUNCTIONAL_ADD_TARGETS = frozenset({
     "aten::add",
     "torch.add",
     "operator.add",
+})
+_FUNCTIONAL_MUL_TARGETS = frozenset({
+    "aten::mul.Tensor",
+    "aten::mul",
+    "torch.mul",
+    "operator.mul",
 })
 _FUNCTIONAL_RMS_NORM_TARGETS = frozenset({
     "vllm_ir::rms_norm.default",
@@ -181,6 +206,10 @@ _FUNCTIONAL_MM_TARGETS = frozenset({
 _EXPLICIT_P2P_REDUCE_TARGETS = frozenset({
     "vllm_sasser::p2p_peer_reduce.default",
     "vllm_sasser::p2p_peer_reduce",
+})
+_VLLM_ALLREDUCE_TARGETS = frozenset({
+    "vllm::all_reduce.default",
+    "vllm::all_reduce",
 })
 _BLOCK_SPLIT_LINEAR_TARGETS = frozenset({
     "sm120::block_split_linear.default",
@@ -215,8 +244,12 @@ def _torch_to_mg_dtype(dt: torch.dtype | None) -> int:
 def _target_name(target: Any) -> str:
     if target is operator.add:
         return "operator.add"
+    if target is operator.mul:
+        return "operator.mul"
     if target is torch.add:
         return "torch.add"
+    if target is torch.mul:
+        return "torch.mul"
     if target is torch.nn.functional.linear:
         return "aten::linear.default"
     if isinstance(target, str):
@@ -374,6 +407,87 @@ def _collect_fx_node_inputs(obj: Any, out: list[str]) -> None:
     elif isinstance(obj, dict):
         for x in obj.values():
             _collect_fx_node_inputs(x, out)
+
+
+def _resolve_fx_comm_group(
+    fx_node: fx.Node, group_name: str
+) -> tuple[tuple[int, ...], int | None]:
+    """Resolve communicator ranks and live group object identity for an AllReduce node."""
+    meta_ranks = fx_node.meta.get("group_ranks", fx_node.meta.get("comm_ranks"))
+    ranks: tuple[int, ...] = (
+        tuple(int(r) for r in meta_ranks) if meta_ranks is not None else ()
+    )
+    inst_id: int | None = None
+    if group_name:
+        try:
+            from vllm.distributed import parallel_state as _ps
+
+            gref = _ps._groups.get(group_name)
+            grp = gref() if gref is not None else None
+            if grp is not None:
+                inst_id = id(grp)
+                if not ranks:
+                    raw_r = getattr(grp, "ranks", ())
+                    ranks = tuple(int(r) for r in raw_r)
+        except Exception:
+            pass
+    return ranks, inst_id
+
+
+def _trace_branch_nodes(
+    start_val: str, prod_in_region: dict[str, int], nodes: list[IRNode]
+) -> set[int]:
+    seen: set[int] = set()
+    stack: list[int] = []
+    start_idx = prod_in_region.get(start_val)
+    if start_idx is not None:
+        stack.append(start_idx)
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        for inp in nodes[cur].inputs:
+            if inp is None:
+                continue
+            p_idx = prod_in_region.get(inp)
+            if p_idx is not None and p_idx not in seen:
+                stack.append(p_idx)
+    return seen
+
+
+def _assign_fork_branch_ids(graph: MeshIRGraph) -> None:
+    """Propagate disjoint branch_id={1,2} inside unlabelled FORK..JOIN pairs."""
+    fork_pairs, enclosing_fork = graph._fork_structure()
+    for f_idx, j_idx, reg_id in fork_pairs:
+        j_node = graph.nodes[j_idx]
+        if len(j_node.inputs) != 2:
+            continue
+        in1, in2 = j_node.inputs[0], j_node.inputs[1]
+        if in1 is None or in2 is None:
+            continue
+        prod_in_region: dict[str, int] = {}
+        for k in range(f_idx + 1, j_idx):
+            for out_nm in graph.nodes[k].outputs:
+                if out_nm is not None:
+                    prod_in_region[out_nm] = k
+
+        b1 = _trace_branch_nodes(in1, prod_in_region, graph.nodes)
+        b2 = _trace_branch_nodes(in2, prod_in_region, graph.nodes)
+        for k in range(f_idx + 1, j_idx):
+            if enclosing_fork.get(k) != f_idx:
+                continue
+            node = graph.nodes[k]
+            if node.branch_id != 0:
+                continue
+            if k in b1 and k not in b2:
+                node.branch_id = 1
+                if node.region_id == 0 and reg_id != 0:
+                    node.region_id = reg_id
+            elif k in b2 and k not in b1:
+                node.branch_id = 2
+                if node.region_id == 0 and reg_id != 0:
+                    node.region_id = reg_id
 
 
 # ---- Direct FX Graph -> MeshIRGraph Lifter ----
@@ -543,6 +657,94 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                     )
                     matched = True
 
+        # 1b. Exact functional elementwise mul / scalar mul (layer_scalar / scaling)
+        elif _is_exact_target(fx_node, _FUNCTIONAL_MUL_TARGETS):
+            if len(fx_node.args) == 2 and not fx_node.kwargs:
+                raw0, raw1 = fx_node.args[0], fx_node.args[1]
+                const1 = _extract_const_float(raw1)
+                const0 = _extract_const_float(raw0)
+                if isinstance(raw0, fx.Node) and isinstance(raw1, fx.Node):
+                    s0, dt0, dev0, r0 = _node_meta_info_sym(raw0)
+                    s1, dt1, dev1, r1 = _node_meta_info_sym(raw1)
+                    if s0 is not None and s1 is not None and dev0 == dev1:
+                        same_shape = _shapes_structurally_equal(r0, r1) and dt0 == dt1
+                        s1_scalar = all(d == 1 for d in s1) and dt1 in (
+                            torch.bfloat16,
+                            torch.float32,
+                        )
+                        s0_scalar = all(d == 1 for d in s0) and dt0 in (
+                            torch.bfloat16,
+                            torch.float32,
+                        )
+                        if same_shape or s1_scalar or s0_scalar:
+                            x_nd, sc_nd = (raw1, raw0) if (s0_scalar and not s1_scalar) else (raw0, raw1)
+                            out_dt = dt or (dt1 if (s0_scalar and not s1_scalar) else dt0)
+                            nodes.append(
+                                IRNode(
+                                    kind=MG_OP_ELEMENTWISE,
+                                    mg_dtype=_torch_to_mg_dtype(out_dt),
+                                    inputs=[x_nd.name, sc_nd.name],
+                                    outputs=[fx_node.name],
+                                    u=[0, MG_EW_MUL, 0, 0, 0, 0, 0, 0],
+                                    region_id=cur_region,
+                                    branch_id=cur_branch,
+                                    attrs={
+                                        "fx_node": fx_node.name,
+                                        "torch_dtype": out_dt,
+                                        "device": dev0,
+                                        "shape": shape or s0,
+                                        "is_scalar_broadcast": bool(
+                                            (s1_scalar or s0_scalar) and not same_shape
+                                        ),
+                                    },
+                                )
+                            )
+                            matched = True
+                elif isinstance(raw0, fx.Node) and const1 is not None:
+                    s0, dt0, dev0, _ = _node_meta_info_sym(raw0)
+                    if s0 is not None:
+                        nodes.append(
+                            IRNode(
+                                kind=MG_OP_ELEMENTWISE,
+                                mg_dtype=_torch_to_mg_dtype(dt or dt0),
+                                inputs=[raw0.name],
+                                outputs=[fx_node.name],
+                                u=[0, MG_EW_SCALE, 0, 0, 0, 0, 0, 0],
+                                f=[const1, 0.0, 0.0, 0.0],
+                                region_id=cur_region,
+                                branch_id=cur_branch,
+                                attrs={
+                                    "fx_node": fx_node.name,
+                                    "torch_dtype": dt or dt0,
+                                    "device": dev0,
+                                    "shape": s0,
+                                },
+                            )
+                        )
+                        matched = True
+                elif isinstance(raw1, fx.Node) and const0 is not None:
+                    s1, dt1, dev1, _ = _node_meta_info_sym(raw1)
+                    if s1 is not None:
+                        nodes.append(
+                            IRNode(
+                                kind=MG_OP_ELEMENTWISE,
+                                mg_dtype=_torch_to_mg_dtype(dt or dt1),
+                                inputs=[raw1.name],
+                                outputs=[fx_node.name],
+                                u=[0, MG_EW_SCALE, 0, 0, 0, 0, 0, 0],
+                                f=[const0, 0.0, 0.0, 0.0],
+                                region_id=cur_region,
+                                branch_id=cur_branch,
+                                attrs={
+                                    "fx_node": fx_node.name,
+                                    "torch_dtype": dt or dt1,
+                                    "device": dev1,
+                                    "shape": s1,
+                                },
+                            )
+                        )
+                        matched = True
+
         # 2. Exact functional RMSNorm (variance_size is None, constant eps, concrete 1D weight)
         elif _is_exact_target(fx_node, _FUNCTIONAL_RMS_NORM_TARGETS):
             var_sz = fx_node.kwargs.get("variance_size")
@@ -711,7 +913,7 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                     )
                     matched = True
 
-        # 5. Explicit 2-buffer TP2 P2P peer reduce contract ONLY (never generic vllm::all_reduce)
+        # 5. Explicit 2-buffer TP2 P2P peer reduce contract OR vllm::all_reduce collective
         elif _is_exact_target(fx_node, _EXPLICIT_P2P_REDUCE_TARGETS):
             if (
                 len(fx_node.args) == 2
@@ -727,6 +929,10 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                     and _shapes_structurally_equal(l_raw, p_raw)
                     and l_dt == p_dt
                 ):
+                    gname = str(fx_node.meta.get("group_name", "tp"))
+                    ranks, inst_id = _resolve_fx_comm_group(fx_node, gname)
+                    if not ranks:
+                        ranks = (0, 1)
                     nodes.append(
                         IRNode(
                             kind=MG_OP_ALLREDUCE,
@@ -735,12 +941,74 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                             outputs=[fx_node.name],
                             region_id=cur_region,
                             branch_id=cur_branch,
+                            effects=EffectSpec(
+                                reads=(l_arg.name, p_arg.name),
+                                writes=(fx_node.name,),
+                                collective=CollectiveEffect(
+                                    kind="allreduce",
+                                    alg_class=ALG_C0_COMM,
+                                    red_op=0,
+                                    group_ranks=ranks,
+                                    group_name=gname,
+                                    payload_count=1,
+                                    sync_mode="event",
+                                ),
+                            ),
                             attrs={
                                 "fx_node": fx_node.name,
                                 "torch_dtype": l_dt,
                                 "device": l_dev,
                                 "shape": l_sh,
                                 "explicit_tp2_p2p": True,
+                                "group_name": gname,
+                                "group_ranks": ranks,
+                                "instantiated_group_id": inst_id,
+                            },
+                        )
+                    )
+                    matched = True
+
+        elif _is_exact_target(fx_node, _VLLM_ALLREDUCE_TARGETS):
+            t_arg = fx_node.args[0] if len(fx_node.args) >= 1 else None
+            g_arg = (
+                fx_node.args[1]
+                if len(fx_node.args) >= 2
+                else fx_node.kwargs.get("group_name")
+            )
+            if isinstance(t_arg, fx.Node) and isinstance(g_arg, str) and g_arg:
+                t_sh, t_dt, t_dev, _ = _node_meta_info_sym(t_arg)
+                if t_sh is not None:
+                    ranks, inst_id = _resolve_fx_comm_group(fx_node, g_arg)
+                    nodes.append(
+                        IRNode(
+                            kind=MG_OP_ALLREDUCE,
+                            mg_dtype=_torch_to_mg_dtype(t_dt),
+                            inputs=[t_arg.name],
+                            outputs=[fx_node.name],
+                            region_id=cur_region,
+                            branch_id=cur_branch,
+                            effects=EffectSpec(
+                                reads=(t_arg.name,),
+                                writes=(fx_node.name,),
+                                collective=CollectiveEffect(
+                                    kind="allreduce",
+                                    alg_class=ALG_C0_COMM,
+                                    red_op=0,
+                                    group_ranks=ranks,
+                                    group_name=g_arg,
+                                    payload_count=1,
+                                    sync_mode="group",
+                                ),
+                            ),
+                            attrs={
+                                "fx_node": fx_node.name,
+                                "torch_dtype": t_dt,
+                                "device": t_dev,
+                                "shape": t_sh,
+                                "explicit_tp2_p2p": False,
+                                "group_name": g_arg,
+                                "group_ranks": ranks,
+                                "instantiated_group_id": inst_id,
                             },
                         )
                     )
@@ -817,10 +1085,276 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                 )
             )
 
-    return MeshIRGraph(nodes=nodes, values=values), fx_map
+    ir_graph = MeshIRGraph(nodes=nodes, values=values)
+    _assign_fork_branch_ids(ir_graph)
+    return ir_graph, fx_map
 
 
 # ---- Composable SM120 IR Passes ----
+
+
+@dataclass(frozen=True)
+class _PostFfnChainMatch:
+    sum_idx: int
+    norm_post_idx: int
+    res_add_idx: int
+    h1_in: str
+    h2_in: str
+    res_in: str
+    w_post_in: str
+    mul_idx: int | None
+    scalar_in: str | None
+    final_idx: int
+    final_out: str
+    next_norm_idx: int | None
+    w_next_in: str | None
+    next_out: str | None
+    h_dim: int
+    m_rows: int
+    eps: float
+    torch_dtype: Any
+    device: Any
+    region_id: int
+    branch_id: int
+    is_parallel_join: bool
+
+
+def _is_scalar_one_elem(graph: MeshIRGraph, val_name: str, mul_node: IRNode) -> bool:
+    if mul_node.attrs.get("is_scalar_broadcast"):
+        return True
+    v = graph.values.get(val_name)
+    if v is None:
+        return False
+    return len(v.shape) == 0 or all(d == 1 for d in v.shape)
+
+
+def _match_post_ffn_chain_from_sum(
+    graph: MeshIRGraph,
+    sum_idx: int,
+    removed: set[int],
+) -> _PostFfnChainMatch | None:
+    """Match sum/join(h1, h2) -> RMSNorm(w_post) -> + res [-> * scalar] [-> next_norm]."""
+    sum_node = graph.nodes[sum_idx]
+    if sum_idx in removed or len(sum_node.inputs) != 2 or not sum_node.outputs:
+        return None
+    is_pjoin = sum_node.kind == MG_OP_PARALLEL_JOIN
+    if not is_pjoin and not (
+        sum_node.kind == MG_OP_ELEMENTWISE and int(sum_node.u[1]) == MG_EW_ADD
+    ):
+        return None
+    h1_in, h2_in = sum_node.inputs[0], sum_node.inputs[1]
+    sum_out = sum_node.outputs[0]
+    if h1_in is None or h2_in is None or sum_out is None:
+        return None
+    sum_val = graph.values.get(sum_out)
+    if sum_val is not None and sum_val.is_persistent:
+        return None
+
+    sum_users = [u for u in graph.users_of(sum_out) if u not in removed]
+    if len(sum_users) != 1:
+        return None
+    norm_post_idx = sum_users[0]
+    norm_post = graph.nodes[norm_post_idx]
+    if (
+        norm_post.kind != MG_OP_RMS_NORM
+        or norm_post.mg_dtype != MG_DTYPE_BF16
+        or len(norm_post.inputs) < 3
+        or norm_post.inputs[0] != sum_out
+        or norm_post.inputs[2] is None
+        or not norm_post.outputs
+        or norm_post.outputs[0] is None
+    ):
+        return None
+    m_rows = int(norm_post.u[0])
+    h_dim = int(norm_post.u[1])
+    if h_dim <= 0 or (h_dim % 8) != 0 or h_dim > GLUE_MAX_H:
+        return None
+    eps = float(norm_post.f[0])
+    norm_post_out = norm_post.outputs[0]
+    np_val = graph.values.get(norm_post_out)
+    if np_val is not None and np_val.is_persistent:
+        return None
+
+    np_users = [u for u in graph.users_of(norm_post_out) if u not in removed]
+    if len(np_users) != 1:
+        return None
+    res_add_idx = np_users[0]
+    res_add = graph.nodes[res_add_idx]
+    if (
+        res_add.kind != MG_OP_ELEMENTWISE
+        or int(res_add.u[1]) != MG_EW_ADD
+        or res_add.mg_dtype != MG_DTYPE_BF16
+        or len(res_add.inputs) != 2
+        or norm_post_out not in res_add.inputs
+        or not res_add.outputs
+        or res_add.outputs[0] is None
+    ):
+        return None
+    res_in = res_add.inputs[1] if res_add.inputs[0] == norm_post_out else res_add.inputs[0]
+    if res_in is None or res_in == norm_post_out:
+        return None
+
+    res_add_out = res_add.outputs[0]
+    mul_idx: int | None = None
+    scalar_in: str | None = None
+    final_idx = res_add_idx
+    final_out = res_add_out
+
+    ra_val = graph.values.get(res_add_out)
+    ra_users = [u for u in graph.users_of(res_add_out) if u not in removed]
+    if len(ra_users) == 1 and (ra_val is None or not ra_val.is_persistent):
+        m_idx = ra_users[0]
+        m_node = graph.nodes[m_idx]
+        if (
+            m_node.kind == MG_OP_ELEMENTWISE
+            and int(m_node.u[1]) in (MG_EW_MUL, MG_EW_SCALE)
+            and m_node.mg_dtype == MG_DTYPE_BF16
+            and len(m_node.inputs) == 2
+            and res_add_out in m_node.inputs
+            and m_node.outputs
+            and m_node.outputs[0] is not None
+        ):
+            sc_cand = (
+                m_node.inputs[1] if m_node.inputs[0] == res_add_out else m_node.inputs[0]
+            )
+            if (
+                sc_cand is not None
+                and sc_cand != res_add_out
+                and _is_scalar_one_elem(graph, sc_cand, m_node)
+            ):
+                mul_idx = m_idx
+                scalar_in = sc_cand
+                final_idx = m_idx
+                final_out = m_node.outputs[0]
+
+    # Optional Layer L+1 input_layernorm (explicitly allows additional users of final_out
+    # such as TARGET_LAYERS capture and Layer L+1 residual connection!).
+    next_norm_idx: int | None = None
+    w_next_in: str | None = None
+    next_out: str | None = None
+    final_users = [u for u in graph.users_of(final_out) if u not in removed]
+    next_cands = sorted(
+        u
+        for u in final_users
+        if graph.nodes[u].kind == MG_OP_RMS_NORM
+        and graph.nodes[u].mg_dtype == MG_DTYPE_BF16
+        and len(graph.nodes[u].inputs) >= 3
+        and graph.nodes[u].inputs[0] == final_out
+        and graph.nodes[u].inputs[2] is not None
+        and int(graph.nodes[u].u[1]) == h_dim
+        and abs(float(graph.nodes[u].f[0]) - eps) <= 1e-12
+        and graph.nodes[u].outputs
+        and graph.nodes[u].outputs[0] is not None
+        and u > final_idx
+    )
+    if next_cands:
+        nn_idx = next_cands[0]
+        nn_node = graph.nodes[nn_idx]
+        next_norm_idx = nn_idx
+        w_next_in = nn_node.inputs[2]
+        next_out = nn_node.outputs[0]
+
+    return _PostFfnChainMatch(
+        sum_idx=sum_idx,
+        norm_post_idx=norm_post_idx,
+        res_add_idx=res_add_idx,
+        h1_in=h1_in,
+        h2_in=h2_in,
+        res_in=res_in,
+        w_post_in=norm_post.inputs[2],
+        mul_idx=mul_idx,
+        scalar_in=scalar_in,
+        final_idx=final_idx,
+        final_out=final_out,
+        next_norm_idx=next_norm_idx,
+        w_next_in=w_next_in,
+        next_out=next_out,
+        h_dim=h_dim,
+        m_rows=m_rows,
+        eps=eps,
+        torch_dtype=norm_post.attrs.get("torch_dtype", torch.bfloat16),
+        device=norm_post.attrs.get("device"),
+        region_id=sum_node.region_id,
+        branch_id=sum_node.branch_id,
+        is_parallel_join=is_pjoin,
+    )
+
+
+def _is_norm_of_allreduce(graph: MeshIRGraph, val_name: str, removed: set[int]) -> bool:
+    n_idx = graph.producer_of(val_name)
+    if n_idx is None or n_idx in removed:
+        return False
+    n_node = graph.nodes[n_idx]
+    if n_node.kind != MG_OP_RMS_NORM or not n_node.inputs or n_node.inputs[0] is None:
+        return False
+    a_idx = graph.producer_of(n_node.inputs[0])
+    if a_idx is None or a_idx in removed:
+        return False
+    return _effective_collective_for_node(graph.nodes[a_idx]) is not None
+
+
+def _build_post_ffn_chain_ir_node(
+    graph: MeshIRGraph, match: _PostFfnChainMatch
+) -> IRNode:
+    sum_node = graph.nodes[match.sum_idx]
+    norm_post = graph.nodes[match.norm_post_idx]
+    res_add = graph.nodes[match.res_add_idx]
+    mul_node = graph.nodes[match.mul_idx] if match.mul_idx is not None else None
+    next_norm = (
+        graph.nodes[match.next_norm_idx] if match.next_norm_idx is not None else None
+    )
+    outputs: list[str | None] = (
+        [match.final_out, match.next_out]
+        if match.next_out is not None
+        else [match.final_out]
+    )
+    cast_pts = ["crossing_sum_bf16", "post_ffn_res_fp32_to_bf16"]
+    if match.scalar_in is not None:
+        cast_pts = ["crossing_sum_bf16", "post_ffn_res_scalar_fp32_to_bf16"]
+    if match.next_out is not None:
+        cast_pts.append("next_input_norm_bf16")
+    return IRNode(
+        kind=SM120_OP_POST_FFN_CHAIN,
+        mg_dtype=MG_DTYPE_BF16,
+        inputs=[
+            match.h1_in,
+            match.h2_in,
+            match.res_in,
+            norm_post.inputs[2],
+            match.scalar_in,
+            match.w_next_in,
+        ],
+        outputs=outputs,
+        u=[match.m_rows, match.h_dim, 0, 0, 0, 0, 0, 0],
+        f=[match.eps, 0.0, 0.0, 0.0],
+        region_id=match.region_id,
+        branch_id=match.branch_id,
+        numerics=NumericsContract.BOUNDED_ROUNDING,
+        cert=LoweringCertificate(
+            node_idx=0,
+            witnesses=(
+                EquivalenceWitness(
+                    kind="bounded_rounding",
+                    rule="post_ffn_fp32_contract",
+                    cast_points=tuple(cast_pts),
+                ),
+            ),
+            uniform_barrier_ok=True,
+            alignment_ok=True,
+        ),
+        attrs={
+            "fx_sum_node": sum_node.attrs.get("fx_node"),
+            "fx_norm_post_node": norm_post.attrs.get("fx_node"),
+            "fx_res_add_node": res_add.attrs.get("fx_node"),
+            "fx_mul_node": mul_node.attrs.get("fx_node") if mul_node is not None else None,
+            "fx_final_node": (mul_node or res_add).attrs.get("fx_node"),
+            "fx_next_norm_node": (
+                next_norm.attrs.get("fx_node") if next_norm is not None else None
+            ),
+            "torch_dtype": match.torch_dtype,
+            "device": match.device,
+        },
+    )
 
 
 class PassMatchStereotypicalPatterns:
@@ -892,10 +1426,59 @@ class PassMatchStereotypicalPatterns:
                 removed.add(add_idx)
                 rewrites += 1
 
+        # Pass D: Standalone Post-FFN + Next-Input-Norm chain (non-FORK..JOIN and non-dual-AR)
+        # Matches before Pass B so add(h1, h2) -> post_ffn_norm -> + res -> ... isn't
+        # prematurely split into a bare fused_add_rmsnorm! Dual-AR chains are preserved for
+        # PassCoalesceParallelCollectivesAndNorms after PassBuildPartialOrderAndEffects.
+        deferred_dual_ar_sums: set[int] = set()
+        if self.config.enable_post_ffn_chain or self.config.enable_dual_p2p_post_ffn:
+            for i, node in enumerate(graph.nodes):
+                if i in removed:
+                    continue
+                is_add_join = node.kind == MG_OP_PARALLEL_JOIN or (
+                    node.kind == MG_OP_ELEMENTWISE and int(node.u[1]) == MG_EW_ADD
+                )
+                if is_add_join and len(node.inputs) == 2:
+                    h1_n, h2_n = node.inputs[0], node.inputs[1]
+                    if (
+                        node.kind == MG_OP_PARALLEL_JOIN
+                        or (
+                            h1_n is not None
+                            and h2_n is not None
+                            and self.config.enable_dual_p2p_post_ffn
+                            and _is_norm_of_allreduce(graph, h1_n, removed)
+                            and _is_norm_of_allreduce(graph, h2_n, removed)
+                        )
+                    ):
+                        deferred_dual_ar_sums.add(i)
+                        d_match = _match_post_ffn_chain_from_sum(graph, i, removed)
+                        if d_match is not None:
+                            deferred_dual_ar_sums.add(d_match.res_add_idx)
+                        continue
+                    if not self.config.enable_post_ffn_chain:
+                        continue
+                    match = _match_post_ffn_chain_from_sum(graph, i, removed)
+                    if match is None:
+                        continue
+                    fused_chain = _build_post_ffn_chain_ir_node(graph, match)
+                    replacements[match.final_idx] = fused_chain
+                    removed.update((match.sum_idx, match.norm_post_idx, match.res_add_idx))
+                    if match.mul_idx is not None:
+                        removed.add(match.mul_idx)
+                    if match.next_norm_idx is not None:
+                        removed.add(match.next_norm_idx)
+                    removed.discard(match.final_idx)
+                    rewrites += 1
+
         # Pass B: Residual ADD + earliest RMSNorm (supports fan-out like Gemma-4 pre_ffn_1 + pre_ffn_2)
         if self.config.enable_fused_add_rmsnorm:
             for i, node in enumerate(graph.nodes):
-                if i in removed or node.kind != MG_OP_ELEMENTWISE or int(node.u[1]) != MG_EW_ADD:
+                if (
+                    i in removed
+                    or i in deferred_dual_ar_sums
+                    or node.kind != MG_OP_ELEMENTWISE
+                    or int(node.u[1]) != MG_EW_ADD
+                ):
                     continue
                 add_out = node.outputs[0]
                 if add_out is None:
@@ -969,6 +1552,484 @@ class PassMatchStereotypicalPatterns:
         return rewrites
 
 
+class PassCoalesceParallelCollectivesAndNorms:
+    """Product-monoid collective coalescing + dual RMSNorm + post-FFN+next-norm fusion.
+
+    Runs immediately after ``PassBuildPartialOrderAndEffects``:
+      1. Detects ``MG_OP_PARALLEL_FORK .. MG_OP_PARALLEL_JOIN`` or traceable sibling
+         ``mlp || moe`` branches ending in independent ``ALG_C0_COMM`` AllReduces.
+      2. Verifies identical instantiated communicator groups, Mazurkiewicz independence
+         (``graph.are_independent``), and non-escaping intermediate observers between
+         ``ar1`` and ``ar2``.
+      3. Rewrites the 2 collectives + dual branch RMSNorms + join/post-FFN chain into
+         ONE ``MG_OP_DUAL_CROSSING_NORM`` carrying ``EquivalenceWitness`` (``weak_bisim``
+         and ``bounded_rounding``) and ``LoweringCertificate(uniform_barrier_ok=True, ...)``.
+      4. Optionally collapses unmatched ``MG_OP_PARALLEL_JOIN`` post-FFN chains into
+         ``SM120_OP_POST_FFN_CHAIN``.
+    """
+
+    def __init__(self, config: SasserCompileConfig | None = None) -> None:
+        self.config = config or SasserCompileConfig()
+
+    @staticmethod
+    def _comm_groups_identical(ar1: IRNode, ar2: IRNode) -> tuple[bool, CollectiveEffect | None]:
+        from .numerics_ir import _effective_collective_for_node
+
+        c1 = _effective_collective_for_node(ar1)
+        c2 = _effective_collective_for_node(ar2)
+        if c1 is None or c2 is None:
+            return False, None
+        if (
+            c1.alg_class != ALG_C0_COMM
+            or c2.alg_class != ALG_C0_COMM
+            or c1.kind != "allreduce"
+            or c2.kind != "allreduce"
+            or c1.red_op != c2.red_op
+        ):
+            return False, None
+        exp1 = bool(ar1.attrs.get("explicit_tp2_p2p"))
+        exp2 = bool(ar2.attrs.get("explicit_tp2_p2p"))
+        if exp1 != exp2:
+            return False, None
+        if c1.group_name != c2.group_name:
+            return False, None
+        if (not exp1) and not c1.group_name:
+            return False, None
+        if (c1.group_ranks or c2.group_ranks) and c1.group_ranks != c2.group_ranks:
+            return False, None
+        if exp1 and c1.group_ranks and len(c1.group_ranks) != 2:
+            return False, None
+        if exp1 and ar1.attrs.get("device") != ar2.attrs.get("device"):
+            return False, None
+        id1 = ar1.attrs.get("instantiated_group_id")
+        id2 = ar2.attrs.get("instantiated_group_id")
+        if (id1 is not None or id2 is not None) and id1 != id2:
+            return False, None
+        if not exp1 and c1.group_name:
+            try:
+                from vllm.distributed import parallel_state as _ps
+
+                if c1.group_name in _ps._groups:
+                    grp = _ps._groups[c1.group_name]()
+                    if grp is None:
+                        return False, None
+            except Exception:
+                pass
+        return True, c1
+
+    @staticmethod
+    def _has_intervening_or_escaping_observer(
+        graph: MeshIRGraph,
+        *,
+        a1_idx: int,
+        a2_idx: int,
+        n1_idx: int,
+        n2_idx: int,
+        ar1_out: str,
+        ar2_out: str,
+        n1_out: str,
+        n2_out: str,
+        sum_idx: int,
+    ) -> bool:
+        from .numerics_ir import _effective_collective_for_node
+
+        lo = min(a1_idx, a2_idx)
+        hi = max(a1_idx, a2_idx)
+        later_ar = hi
+        later_norm = n2_idx if hi == a2_idx else n1_idx
+        protected_outs = {ar1_out, ar2_out, n1_out, n2_out}
+        # Collect pure second-branch values consumed internally before later_ar/later_norm.
+        allowed_mid_consumers = {later_ar, later_norm, sum_idx}
+        for k in range(lo + 1, hi):
+            node = graph.nodes[k]
+            if k in (n1_idx, n2_idx):
+                continue
+            if _effective_collective_for_node(node) is not None:
+                return True
+            if (node.effects.fence_scope or "NONE").upper() != "NONE":
+                return True
+            if node.effects.mutates:
+                return True
+            # Observer reading earlier collective result before coalesced barrier
+            if any(r in protected_outs for r in list(node.inputs) + list(node.effects.reads) if r):
+                return True
+            # Ensure no intermediate produced between ar1 and ar2 escapes outside [lo, hi] / sum
+            for out_nm in list(node.outputs) + list(node.effects.writes):
+                if out_nm is None:
+                    continue
+                val = graph.values.get(out_nm)
+                if val is not None and val.is_persistent:
+                    return True
+                for u in graph.users_of(out_nm):
+                    if u not in allowed_mid_consumers and not (lo < u < hi):
+                        return True
+        return False
+
+    def run(self, graph: MeshIRGraph) -> int:
+        _assign_fork_branch_ids(graph)
+        if not graph.preds or len(graph.preds) != len(graph.nodes):
+            graph.build_partial_order()
+        fork_pairs, enclosing_fork = graph._fork_structure()
+        fork_by_join = {j_idx: (f_idx, reg_id) for f_idx, j_idx, reg_id in fork_pairs}
+
+        rewrites = 0
+        removed: set[int] = set()
+        replacements: dict[int, IRNode] = {}
+        dissolved_forks: list[tuple[int, int, int]] = []
+
+        if self.config.enable_dual_p2p_post_ffn:
+            for sum_idx, sum_node in enumerate(graph.nodes):
+                if sum_idx in removed:
+                    continue
+                match = _match_post_ffn_chain_from_sum(graph, sum_idx, removed)
+                if match is None:
+                    continue
+                n1_idx = graph.producer_of(match.h1_in)
+                n2_idx = graph.producer_of(match.h2_in)
+                if (
+                    n1_idx is None
+                    or n2_idx is None
+                    or n1_idx == n2_idx
+                    or n1_idx in removed
+                    or n2_idx in removed
+                ):
+                    continue
+                n1 = graph.nodes[n1_idx]
+                n2 = graph.nodes[n2_idx]
+                if (
+                    n1.kind != MG_OP_RMS_NORM
+                    or n2.kind != MG_OP_RMS_NORM
+                    or n1.mg_dtype != MG_DTYPE_BF16
+                    or n2.mg_dtype != MG_DTYPE_BF16
+                    or not n1.inputs
+                    or not n2.inputs
+                    or n1.inputs[0] is None
+                    or n2.inputs[0] is None
+                    or n1.inputs[2] is None
+                    or n2.inputs[2] is None
+                    or int(n1.u[1]) != match.h_dim
+                    or int(n2.u[1]) != match.h_dim
+                    or abs(float(n1.f[0]) - match.eps) > 1e-12
+                    or abs(float(n2.f[0]) - match.eps) > 1e-12
+                ):
+                    continue
+                n1_users = [u for u in graph.users_of(match.h1_in) if u not in removed]
+                n2_users = [u for u in graph.users_of(match.h2_in) if u not in removed]
+                if n1_users != [sum_idx] or n2_users != [sum_idx]:
+                    continue
+                for vname in (match.h1_in, match.h2_in):
+                    vobj = graph.values.get(vname)
+                    if vobj is not None and vobj.is_persistent:
+                        n1_idx = -1
+                        break
+                if n1_idx < 0:
+                    continue
+
+                ar1_out = n1.inputs[0]
+                ar2_out = n2.inputs[0]
+                a1_idx = graph.producer_of(ar1_out)
+                a2_idx = graph.producer_of(ar2_out)
+                if (
+                    a1_idx is None
+                    or a2_idx is None
+                    or a1_idx == a2_idx
+                    or a1_idx in removed
+                    or a2_idx in removed
+                ):
+                    continue
+                ar1 = graph.nodes[a1_idx]
+                ar2 = graph.nodes[a2_idx]
+                if (
+                    [u for u in graph.users_of(ar1_out) if u not in removed] != [n1_idx]
+                    or [u for u in graph.users_of(ar2_out) if u not in removed] != [n2_idx]
+                ):
+                    continue
+                if any(
+                    graph.values.get(nm) is not None and graph.values[nm].is_persistent
+                    for nm in (ar1_out, ar2_out)
+                ):
+                    continue
+
+                same_group, coll = self._comm_groups_identical(ar1, ar2)
+                if not same_group or coll is None:
+                    continue
+
+                # Proven Mazurkiewicz independence (strict fork branches or sibling non-collective DAG)
+                in_explicit_fork = sum_idx in fork_by_join
+                if in_explicit_fork:
+                    fork_idx, fork_reg = fork_by_join[sum_idx]
+                    if (
+                        enclosing_fork.get(a1_idx) != fork_idx
+                        or enclosing_fork.get(a2_idx) != fork_idx
+                        or ar1.branch_id == 0
+                        or ar2.branch_id == 0
+                        or ar1.branch_id == ar2.branch_id
+                    ):
+                        continue
+                    indep_ok = graph.are_independent(a1_idx, a2_idx) and graph.are_independent(
+                        n1_idx, n2_idx
+                    )
+                else:
+                    indep_ok = graph.are_independent(
+                        a1_idx, a2_idx, allow_shared_collective=True
+                    ) and graph.are_independent(
+                        n1_idx, n2_idx, allow_shared_collective=True
+                    )
+                if not indep_ok:
+                    continue
+
+                if self._has_intervening_or_escaping_observer(
+                    graph,
+                    a1_idx=a1_idx,
+                    a2_idx=a2_idx,
+                    n1_idx=n1_idx,
+                    n2_idx=n2_idx,
+                    ar1_out=ar1_out,
+                    ar2_out=ar2_out,
+                    n1_out=match.h1_in,
+                    n2_out=match.h2_in,
+                    sum_idx=sum_idx,
+                ):
+                    continue
+
+                is_explicit_p2p = bool(ar1.attrs.get("explicit_tp2_p2p"))
+                if len(ar1.inputs) < (2 if is_explicit_p2p else 1) or len(ar2.inputs) < (
+                    2 if is_explicit_p2p else 1
+                ):
+                    continue
+                h1_local = ar1.inputs[0]
+                h1_peer = ar1.inputs[1] if is_explicit_p2p else None
+                h2_local = ar2.inputs[0]
+                h2_peer = ar2.inputs[1] if is_explicit_p2p else None
+                if h1_local is None or h2_local is None:
+                    continue
+                if is_explicit_p2p and (h1_peer is None or h2_peer is None):
+                    continue
+
+                norm_post = graph.nodes[match.norm_post_idx]
+                res_add = graph.nodes[match.res_add_idx]
+                mul_node = graph.nodes[match.mul_idx] if match.mul_idx is not None else None
+                next_norm = (
+                    graph.nodes[match.next_norm_idx]
+                    if match.next_norm_idx is not None
+                    else None
+                )
+                cast_pts = [
+                    "ar_sum_bf16",
+                    "branch_rms_norm_bf16",
+                    "crossing_sum_bf16",
+                    "post_ffn_res_fp32_to_bf16",
+                ]
+                if match.scalar_in is not None:
+                    cast_pts[-1] = "post_ffn_res_scalar_fp32_to_bf16"
+                if match.next_out is not None:
+                    cast_pts.append("next_input_norm_bf16")
+
+                reads_tup = tuple(
+                    x
+                    for x in (
+                        h1_local,
+                        h1_peer,
+                        h2_local,
+                        h2_peer,
+                        match.res_in,
+                        n1.inputs[2],
+                        n2.inputs[2],
+                        match.w_post_in,
+                        match.scalar_in,
+                        match.w_next_in,
+                    )
+                    if x is not None
+                )
+                outputs: list[str | None] = (
+                    [match.final_out, match.next_out]
+                    if match.next_out is not None
+                    else [match.final_out]
+                )
+                writes_tup = tuple(x for x in outputs if x is not None)
+                sync_cert = {
+                    "protocol": "publish_acquire_consume_retire",
+                    "n_slots": 2,
+                    "generation_cmp": "eq",
+                    "group_name": coll.group_name,
+                    "group_ranks": list(coll.group_ranks),
+                    "coalesced_collectives": 2,
+                    "explicit_tp2_p2p": is_explicit_p2p,
+                    "retire_verified": True,
+                    "sync_mode": "event" if is_explicit_p2p else "spin_retire",
+                }
+                coalesced_coll = CollectiveEffect(
+                    kind="allreduce",
+                    alg_class=ALG_C0_COMM,
+                    red_op=coll.red_op,
+                    group_ranks=coll.group_ranks,
+                    group_name=coll.group_name,
+                    payload_count=2,
+                    sync_mode="event" if is_explicit_p2p else "spin_retire",
+                )
+                cert = LoweringCertificate(
+                    node_idx=0,
+                    witnesses=(
+                        EquivalenceWitness(
+                            kind="weak_bisim",
+                            rule="product_monoid_ar_coalesce",
+                            achieved_snr_db=52.0,
+                            eps_kl=0.0,
+                        ),
+                        EquivalenceWitness(
+                            kind="bounded_rounding",
+                            rule="post_ffn_fp32_contract",
+                            achieved_snr_db=52.0,
+                            eps_kl=0.0,
+                            cast_points=tuple(cast_pts),
+                        ),
+                    ),
+                    uniform_barrier_ok=True,
+                    p2p_sync_cert=sync_cert,
+                    alignment_ok=True,
+                )
+
+                fork_fx_name = None
+                if in_explicit_fork:
+                    fork_idx, fork_reg = fork_by_join[sum_idx]
+                    fork_fx_name = graph.nodes[fork_idx].attrs.get("fx_node")
+                    dissolved_forks.append((fork_idx, sum_idx, fork_reg))
+                    removed.add(fork_idx)
+
+                fused = IRNode(
+                    kind=MG_OP_DUAL_CROSSING_NORM,
+                    mg_dtype=MG_DTYPE_BF16,
+                    inputs=[
+                        h1_local,
+                        h1_peer,
+                        h2_local,
+                        h2_peer,
+                        match.res_in,
+                        n1.inputs[2],
+                        n2.inputs[2],
+                        match.w_post_in,
+                        match.scalar_in,
+                        match.w_next_in,
+                    ],
+                    outputs=outputs,
+                    u=[
+                        match.m_rows,
+                        match.h_dim,
+                        2,
+                        int(is_explicit_p2p),
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                    f=[match.eps, 0.0, 0.0, 0.0],
+                    region_id=0,
+                    branch_id=0,
+                    effects=EffectSpec(
+                        reads=reads_tup,
+                        writes=writes_tup,
+                        collective=coalesced_coll,
+                    ),
+                    numerics=NumericsContract.BOUNDED_ROUNDING,
+                    cert=cert,
+                    attrs={
+                        "sm120_op": SM120_OP_DUAL_P2P_AR_NORM_POST_FFN,
+                        "explicit_tp2_p2p": is_explicit_p2p,
+                        "group_name": coll.group_name,
+                        "group_ranks": coll.group_ranks,
+                        "payload_count": 2,
+                        "sync_mode": sync_cert["sync_mode"],
+                        "fx_fork_node": fork_fx_name,
+                        "fx_ar1_node": ar1.attrs.get("fx_node"),
+                        "fx_ar2_node": ar2.attrs.get("fx_node"),
+                        "fx_n1_node": n1.attrs.get("fx_node"),
+                        "fx_n2_node": n2.attrs.get("fx_node"),
+                        "fx_sum_node": sum_node.attrs.get("fx_node"),
+                        "fx_norm_post_node": norm_post.attrs.get("fx_node"),
+                        "fx_res_add_node": res_add.attrs.get("fx_node"),
+                        "fx_mul_node": (
+                            mul_node.attrs.get("fx_node")
+                            if mul_node is not None
+                            else None
+                        ),
+                        "fx_final_node": (mul_node or res_add).attrs.get("fx_node"),
+                        "fx_next_norm_node": (
+                            next_norm.attrs.get("fx_node")
+                            if next_norm is not None
+                            else None
+                        ),
+                        "torch_dtype": match.torch_dtype,
+                        "device": match.device,
+                    },
+                )
+                replacements[match.final_idx] = fused
+                removed.update((a1_idx, a2_idx, n1_idx, n2_idx, sum_idx, match.norm_post_idx, match.res_add_idx))
+                if match.mul_idx is not None:
+                    removed.add(match.mul_idx)
+                if match.next_norm_idx is not None:
+                    removed.add(match.next_norm_idx)
+                removed.discard(match.final_idx)
+                rewrites += 1
+
+        # Fallback: collapse unmatched non-collective PARALLEL_JOIN chains (e.g. TP=1)
+        if self.config.enable_post_ffn_chain:
+            for sum_idx, sum_node in enumerate(graph.nodes):
+                if sum_idx in removed or sum_node.kind != MG_OP_PARALLEL_JOIN:
+                    continue
+                match = _match_post_ffn_chain_from_sum(graph, sum_idx, removed)
+                if match is None:
+                    continue
+                if _is_norm_of_allreduce(graph, match.h1_in, removed) or _is_norm_of_allreduce(
+                    graph, match.h2_in, removed
+                ):
+                    continue
+                fork_fx_name = None
+                if sum_idx in fork_by_join:
+                    fork_idx, fork_reg = fork_by_join[sum_idx]
+                    fork_fx_name = graph.nodes[fork_idx].attrs.get("fx_node")
+                    dissolved_forks.append((fork_idx, sum_idx, fork_reg))
+                    removed.add(fork_idx)
+                fused_chain = _build_post_ffn_chain_ir_node(graph, match)
+                fused_chain.attrs["fx_fork_node"] = fork_fx_name
+                replacements[match.final_idx] = fused_chain
+                removed.update((match.sum_idx, match.norm_post_idx, match.res_add_idx))
+                if match.mul_idx is not None:
+                    removed.add(match.mul_idx)
+                if match.next_norm_idx is not None:
+                    removed.add(match.next_norm_idx)
+                removed.discard(match.final_idx)
+                rewrites += 1
+
+        if removed or replacements:
+            # Resolve dissolved fork value aliases (fork_out -> fork_in) cleanly
+            fork_remaps: list[tuple[str, str]] = []
+            dissolved_indices = {f for f, _j, _r in dissolved_forks}
+            dissolved_spans = [(f, j) for f, j, _r in dissolved_forks]
+            for f_idx in dissolved_indices:
+                fn = graph.nodes[f_idx]
+                if fn.outputs and fn.outputs[0] is not None and fn.inputs and fn.inputs[0] is not None:
+                    fork_remaps.append((fn.outputs[0], fn.inputs[0]))
+
+            new_nodes: list[IRNode] = []
+            for i, n in enumerate(graph.nodes):
+                if i in removed:
+                    continue
+                rep = replacements.get(i, n)
+                if any(f < i < j for f, j in dissolved_spans):
+                    rep.region_id = 0
+                    rep.branch_id = 0
+                new_nodes.append(rep)
+            graph.nodes = new_nodes
+            for old_nm, new_nm in fork_remaps:
+                graph.replace_all_uses(old_nm, new_nm)
+            graph.preds = {}
+
+        graph.pass_log.append(
+            f"PassCoalesceParallelCollectivesAndNorms(rewrites={rewrites})"
+        )
+        return rewrites
+
+
 class PassCancelRedundantCastsAndFills:
     """Eliminates dead pure zero-fills in IR telemetry without altering live FX operands."""
 
@@ -1029,6 +2090,30 @@ class PassSelectSm120Lowering:
                     self.config.enable_tp2_p2p_ar_rmsnorm
                     and node.mg_dtype == MG_DTYPE_BF16
                     and h > 0
+                    and (h % 8) == 0
+                ):
+                    node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
+                    selected += 1
+                else:
+                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+            elif node.kind in (MG_OP_DUAL_CROSSING_NORM, SM120_OP_DUAL_P2P_AR_NORM_POST_FFN):
+                h = int(node.u[1])
+                if (
+                    self.config.enable_dual_p2p_post_ffn
+                    and node.mg_dtype == MG_DTYPE_BF16
+                    and 0 < h <= GLUE_MAX_H
+                    and (h % 8) == 0
+                ):
+                    node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
+                    selected += 1
+                else:
+                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+            elif node.kind == SM120_OP_POST_FFN_CHAIN:
+                h = int(node.u[1])
+                if (
+                    self.config.enable_post_ffn_chain
+                    and node.mg_dtype == MG_DTYPE_BF16
+                    and 0 < h <= GLUE_MAX_H
                     and (h % 8) == 0
                 ):
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
@@ -1259,6 +2344,9 @@ def run_sm120_ir_pipeline(
     PassSelectSm120Lowering(cfg).run(graph)
     PassHoistTransientBuffers().run(graph)
     PassBuildPartialOrderAndEffects().run(graph)
+    PassCoalesceParallelCollectivesAndNorms(cfg).run(graph)
+    PassSelectSm120Lowering(cfg).run(graph)
+    PassBuildPartialOrderAndEffects().run(graph)
     arena_plan = PassPlanTransientArena().run(graph)
     return graph, arena_plan
 
@@ -1277,6 +2365,60 @@ def _has_mutation_between(
         if _is_potentially_mutating(graph_nodes[idx]):
             return True
     return False
+
+
+def _choose_post_ffn_insertion_point(
+    graph_nodes: list[fx.Node],
+    order: dict[fx.Node, int],
+    *,
+    earliest_src: fx.Node,
+    replaced_chain: tuple[fx.Node, ...],
+    final_fx: fx.Node,
+    next_norm_fx: fx.Node | None,
+    base_inputs: tuple[fx.Node, ...],
+    w_next_fx: fx.Node | None,
+) -> tuple[fx.Node | None, bool]:
+    """Choose safe FX insertion point for post-FFN / dual-P2P fusion.
+
+    Prefers inserting before ``final_fx`` when ``w_next_fx`` precedes it so raw
+    ``final_fx`` fanout (such as ``TARGET_LAYERS`` capture between Layer L and
+    Layer L+1 ``input_layernorm``) survives cleanly without use-before-def.
+    """
+    start_idx = order[earliest_src]
+    final_idx = order[final_fx]
+    if start_idx >= final_idx:
+        return None, False
+    final_val = final_fx.meta.get("val")
+    if isinstance(final_val, torch.Tensor):
+        try:
+            if not bool(final_val.is_contiguous()):
+                return None, False
+        except Exception:
+            return None, False
+    chain_set = set(replaced_chain)
+    if any(inp in chain_set for inp in base_inputs):
+        return None, False
+
+    if next_norm_fx is not None and w_next_fx is not None:
+        next_idx = order[next_norm_fx]
+        if (
+            next_idx > final_idx
+            and w_next_fx not in chain_set
+            and not _has_mutation_between(graph_nodes, start_idx, next_idx)
+        ):
+            all_inputs = (*base_inputs, w_next_fx)
+            if all(order[inp] < final_idx for inp in all_inputs):
+                return final_fx, True
+            if all(order[inp] < next_idx for inp in all_inputs) and all(
+                order[u] > next_idx for u in final_fx.users if u is not next_norm_fx
+            ):
+                return next_norm_fx, True
+
+    if all(order[inp] < final_idx for inp in base_inputs) and not _has_mutation_between(
+        graph_nodes, start_idx, final_idx
+    ):
+        return final_fx, False
+    return None, False
 
 
 def _can_safely_fuse_at_norm(
@@ -1323,6 +2465,15 @@ def _can_safely_fuse_at_norm(
 # ---- Direct FX Graph Rewriter (Zero PyTorch Inductor on Hot Path) ----
 
 
+def _make_empty_bf16_node(
+    graph: fx.Graph, ref_fx: fx.Node, val_like: torch.Tensor | None
+) -> fx.Node:
+    node = graph.call_function(torch.ops.aten.new_empty.default, args=(ref_fx, (0,)))
+    if isinstance(val_like, torch.Tensor):
+        node.meta["val"] = val_like.new_empty((0,))
+    return node
+
+
 def lower_fx_graph_to_sm120_sass(
     graph: fx.Graph,
     config: SasserCompileConfig | None = None,
@@ -1342,6 +2493,8 @@ def lower_fx_graph_to_sm120_sass(
     matched_gemv = 0
     matched_p2p = 0
     matched_block_split = 0
+    matched_dual_p2p = 0
+    matched_post_ffn = 0
     replaced_nodes: list[fx.Node] = []
 
     for ir_node in ir_graph.nodes:
@@ -1351,7 +2504,304 @@ def lower_fx_graph_to_sm120_sass(
         graph_nodes = list(graph.nodes)
         order = _fx_node_order(graph)
 
-        if ir_node.kind == SM120_OP_P2P_AR_ADD_RMS_NORM:
+        if ir_node.kind in (MG_OP_DUAL_CROSSING_NORM, SM120_OP_DUAL_P2P_AR_NORM_POST_FFN):
+            ar1_fx = fx_map.get(str(ir_node.attrs.get("fx_ar1_node")))
+            ar2_fx = fx_map.get(str(ir_node.attrs.get("fx_ar2_node")))
+            n1_fx = fx_map.get(str(ir_node.attrs.get("fx_n1_node")))
+            n2_fx = fx_map.get(str(ir_node.attrs.get("fx_n2_node")))
+            sum_fx = fx_map.get(str(ir_node.attrs.get("fx_sum_node")))
+            norm_post_fx = fx_map.get(str(ir_node.attrs.get("fx_norm_post_node")))
+            res_add_fx = fx_map.get(str(ir_node.attrs.get("fx_res_add_node")))
+            mul_name = ir_node.attrs.get("fx_mul_node")
+            mul_fx = fx_map.get(str(mul_name)) if mul_name is not None else None
+            final_fx = mul_fx if mul_fx is not None else res_add_fx
+            next_name = ir_node.attrs.get("fx_next_norm_node")
+            next_norm_fx = fx_map.get(str(next_name)) if next_name is not None else None
+            req_nodes = (ar1_fx, ar2_fx, n1_fx, n2_fx, sum_fx, norm_post_fx, res_add_fx, final_fx)
+            if any(x is None or x not in order for x in req_nodes):
+                continue
+            assert (
+                ar1_fx is not None
+                and ar2_fx is not None
+                and n1_fx is not None
+                and n2_fx is not None
+                and sum_fx is not None
+                and norm_post_fx is not None
+                and res_add_fx is not None
+                and final_fx is not None
+            )
+            if (
+                list(ar1_fx.users.keys()) != [n1_fx]
+                or list(ar2_fx.users.keys()) != [n2_fx]
+                or list(n1_fx.users.keys()) != [sum_fx]
+                or list(n2_fx.users.keys()) != [sum_fx]
+                or list(sum_fx.users.keys()) != [norm_post_fx]
+                or list(norm_post_fx.users.keys()) != [res_add_fx]
+            ):
+                continue
+            if mul_fx is not None and list(res_add_fx.users.keys()) != [mul_fx]:
+                continue
+
+            is_explicit_p2p = bool(ir_node.attrs.get("explicit_tp2_p2p"))
+            h1_fx = live_fx[str(ir_node.inputs[0])]
+            h2_fx = live_fx[str(ir_node.inputs[2])]
+            res_fx = live_fx[str(ir_node.inputs[4])]
+            w1_fx = live_fx[str(ir_node.inputs[5])]
+            w2_fx = live_fx[str(ir_node.inputs[6])]
+            w_post_fx = live_fx[str(ir_node.inputs[7])]
+            scalar_fx = (
+                live_fx[str(ir_node.inputs[8])]
+                if len(ir_node.inputs) > 8 and ir_node.inputs[8] is not None
+                else None
+            )
+            w_next_fx = (
+                live_fx[str(ir_node.inputs[9])]
+                if len(ir_node.inputs) > 9 and ir_node.inputs[9] is not None
+                else None
+            )
+            base_inputs_list = [h1_fx, h2_fx, res_fx, w1_fx, w2_fx, w_post_fx]
+            if is_explicit_p2p:
+                h1_peer_fx = live_fx[str(ir_node.inputs[1])]
+                h2_peer_fx = live_fx[str(ir_node.inputs[3])]
+                p1_val = h1_peer_fx.meta.get("val")
+                p2_val = h2_peer_fx.meta.get("val")
+                if (
+                    isinstance(p1_val, torch.Tensor)
+                    and isinstance(p2_val, torch.Tensor)
+                    and p1_val.device != p2_val.device
+                ):
+                    continue
+                base_inputs_list.extend([h1_peer_fx, h2_peer_fx])
+            if scalar_fx is not None:
+                base_inputs_list.append(scalar_fx)
+
+            earliest = ar1_fx if order[ar1_fx] < order[ar2_fx] else ar2_fx
+            chain_nodes = [
+                ar1_fx,
+                ar2_fx,
+                n1_fx,
+                n2_fx,
+                sum_fx,
+                norm_post_fx,
+                res_add_fx,
+            ]
+            if mul_fx is not None:
+                chain_nodes.append(mul_fx)
+            if next_norm_fx is not None and next_norm_fx in order:
+                chain_nodes.append(next_norm_fx)
+            else:
+                next_norm_fx = None
+
+            insert_at, use_next = _choose_post_ffn_insertion_point(
+                graph_nodes,
+                order,
+                earliest_src=earliest,
+                replaced_chain=tuple(chain_nodes),
+                final_fx=final_fx,
+                next_norm_fx=next_norm_fx,
+                base_inputs=tuple(base_inputs_list),
+                w_next_fx=w_next_fx,
+            )
+            if insert_at is None:
+                continue
+
+            eps = float(ir_node.f[0])
+            final_val = final_fx.meta.get("val")
+            next_val = next_norm_fx.meta.get("val") if (use_next and next_norm_fx is not None) else None
+            with graph.inserting_before(insert_at):
+                eff_scalar = (
+                    scalar_fx
+                    if scalar_fx is not None
+                    else _make_empty_bf16_node(
+                        graph, res_fx, final_val if isinstance(final_val, torch.Tensor) else None
+                    )
+                )
+                eff_w_next = (
+                    w_next_fx
+                    if (use_next and w_next_fx is not None)
+                    else _make_empty_bf16_node(
+                        graph, res_fx, final_val if isinstance(final_val, torch.Tensor) else None
+                    )
+                )
+                if is_explicit_p2p:
+                    fused_call = graph.call_function(
+                        torch.ops.vllm_sasser.dual_p2p_ar_norm_post_ffn_bf16.default,
+                        args=(
+                            h1_fx,
+                            h1_peer_fx,
+                            h2_fx,
+                            h2_peer_fx,
+                            res_fx,
+                            w1_fx,
+                            w2_fx,
+                            w_post_fx,
+                            eff_scalar,
+                            eff_w_next,
+                            eps,
+                        ),
+                    )
+                else:
+                    group_name = str(ir_node.attrs.get("group_name", ""))
+                    fused_call = graph.call_function(
+                        torch.ops.vllm_sasser.tp2_group_dual_p2p_ar_norm_post_ffn_bf16.default,
+                        args=(
+                            h1_fx,
+                            h2_fx,
+                            res_fx,
+                            w1_fx,
+                            w2_fx,
+                            w_post_fx,
+                            eff_scalar,
+                            eff_w_next,
+                            eps,
+                            group_name,
+                        ),
+                    )
+                out_hidden = graph.call_function(operator.getitem, args=(fused_call, 0))
+                out_next = (
+                    graph.call_function(operator.getitem, args=(fused_call, 1))
+                    if use_next and next_norm_fx is not None
+                    else None
+                )
+                if isinstance(final_val, torch.Tensor):
+                    empty_next_val = final_val.new_empty((0,))
+                    fused_call.meta["val"] = (
+                        final_val,
+                        next_val if isinstance(next_val, torch.Tensor) else empty_next_val,
+                    )
+                    out_hidden.meta["val"] = final_val
+                    if out_next is not None and isinstance(next_val, torch.Tensor):
+                        out_next.meta["val"] = next_val
+            final_fx.replace_all_uses_with(out_hidden)
+            live_fx[final_fx.name] = out_hidden
+            if use_next and next_norm_fx is not None and out_next is not None:
+                next_norm_fx.replace_all_uses_with(out_next)
+                live_fx[next_norm_fx.name] = out_next
+                replaced_nodes.append(next_norm_fx)
+            if mul_fx is not None:
+                replaced_nodes.append(mul_fx)
+            replaced_nodes.extend([res_add_fx, norm_post_fx, sum_fx, n2_fx, n1_fx, ar2_fx, ar1_fx])
+            matched_dual_p2p += 1
+
+        elif ir_node.kind == SM120_OP_POST_FFN_CHAIN:
+            sum_fx = fx_map.get(str(ir_node.attrs.get("fx_sum_node")))
+            norm_post_fx = fx_map.get(str(ir_node.attrs.get("fx_norm_post_node")))
+            res_add_fx = fx_map.get(str(ir_node.attrs.get("fx_res_add_node")))
+            mul_name = ir_node.attrs.get("fx_mul_node")
+            mul_fx = fx_map.get(str(mul_name)) if mul_name is not None else None
+            final_fx = mul_fx if mul_fx is not None else res_add_fx
+            next_name = ir_node.attrs.get("fx_next_norm_node")
+            next_norm_fx = fx_map.get(str(next_name)) if next_name is not None else None
+            if (
+                sum_fx is None
+                or norm_post_fx is None
+                or res_add_fx is None
+                or final_fx is None
+                or any(x not in order for x in (sum_fx, norm_post_fx, res_add_fx, final_fx))
+            ):
+                continue
+            if (
+                list(sum_fx.users.keys()) != [norm_post_fx]
+                or list(norm_post_fx.users.keys()) != [res_add_fx]
+            ):
+                continue
+            if mul_fx is not None and list(res_add_fx.users.keys()) != [mul_fx]:
+                continue
+            h1_fx = live_fx[str(ir_node.inputs[0])]
+            h2_fx = live_fx[str(ir_node.inputs[1])]
+            res_fx = live_fx[str(ir_node.inputs[2])]
+            w_post_fx = live_fx[str(ir_node.inputs[3])]
+            scalar_fx = (
+                live_fx[str(ir_node.inputs[4])]
+                if len(ir_node.inputs) > 4 and ir_node.inputs[4] is not None
+                else None
+            )
+            w_next_fx = (
+                live_fx[str(ir_node.inputs[5])]
+                if len(ir_node.inputs) > 5 and ir_node.inputs[5] is not None
+                else None
+            )
+            base_inputs = [h1_fx, h2_fx, res_fx, w_post_fx]
+            if scalar_fx is not None:
+                base_inputs.append(scalar_fx)
+            chain_nodes = [sum_fx, norm_post_fx, res_add_fx]
+            if mul_fx is not None:
+                chain_nodes.append(mul_fx)
+            if next_norm_fx is not None and next_norm_fx in order:
+                chain_nodes.append(next_norm_fx)
+            else:
+                next_norm_fx = None
+
+            insert_at, use_next = _choose_post_ffn_insertion_point(
+                graph_nodes,
+                order,
+                earliest_src=sum_fx,
+                replaced_chain=tuple(chain_nodes),
+                final_fx=final_fx,
+                next_norm_fx=next_norm_fx,
+                base_inputs=tuple(base_inputs),
+                w_next_fx=w_next_fx,
+            )
+            if insert_at is None:
+                continue
+
+            eps = float(ir_node.f[0])
+            final_val = final_fx.meta.get("val")
+            next_val = next_norm_fx.meta.get("val") if (use_next and next_norm_fx is not None) else None
+            with graph.inserting_before(insert_at):
+                eff_scalar = (
+                    scalar_fx
+                    if scalar_fx is not None
+                    else _make_empty_bf16_node(
+                        graph, res_fx, final_val if isinstance(final_val, torch.Tensor) else None
+                    )
+                )
+                eff_w_next = (
+                    w_next_fx
+                    if (use_next and w_next_fx is not None)
+                    else _make_empty_bf16_node(
+                        graph, res_fx, final_val if isinstance(final_val, torch.Tensor) else None
+                    )
+                )
+                fused_call = graph.call_function(
+                    torch.ops.vllm_sasser.post_ffn_fused_chain_bf16.default,
+                    args=(
+                        h1_fx,
+                        h2_fx,
+                        res_fx,
+                        w_post_fx,
+                        eff_scalar,
+                        eff_w_next,
+                        eps,
+                    ),
+                )
+                out_hidden = graph.call_function(operator.getitem, args=(fused_call, 0))
+                out_next = (
+                    graph.call_function(operator.getitem, args=(fused_call, 1))
+                    if use_next and next_norm_fx is not None
+                    else None
+                )
+                if isinstance(final_val, torch.Tensor):
+                    empty_next_val = final_val.new_empty((0,))
+                    fused_call.meta["val"] = (
+                        final_val,
+                        next_val if isinstance(next_val, torch.Tensor) else empty_next_val,
+                    )
+                    out_hidden.meta["val"] = final_val
+                    if out_next is not None and isinstance(next_val, torch.Tensor):
+                        out_next.meta["val"] = next_val
+            final_fx.replace_all_uses_with(out_hidden)
+            live_fx[final_fx.name] = out_hidden
+            if use_next and next_norm_fx is not None and out_next is not None:
+                next_norm_fx.replace_all_uses_with(out_next)
+                live_fx[next_norm_fx.name] = out_next
+                replaced_nodes.append(next_norm_fx)
+            if mul_fx is not None:
+                replaced_nodes.append(mul_fx)
+            replaced_nodes.extend([res_add_fx, norm_post_fx, sum_fx])
+            matched_post_ffn += 1
+
+        elif ir_node.kind == SM120_OP_P2P_AR_ADD_RMS_NORM:
             ar_name = str(ir_node.attrs.get("fx_ar_node"))
             add_name = str(ir_node.attrs.get("fx_add_node"))
             norm_name = str(ir_node.attrs.get("fx_norm_node"))
@@ -1506,6 +2956,17 @@ def lower_fx_graph_to_sm120_sass(
             replaced_nodes.append(bs_fx)
             matched_block_split += 1
 
+    # Strip pure mesh::parallel_fork identity markers once IR lowering finishes
+    for fx_n in list(graph.nodes):
+        if (
+            fx_n.op == "call_function"
+            and _target_name(fx_n.target) in ("mesh::parallel_fork.default", "mesh::parallel_fork")
+            and len(fx_n.args) == 1
+            and isinstance(fx_n.args[0], fx.Node)
+        ):
+            fx_n.replace_all_uses_with(fx_n.args[0])
+            replaced_nodes.append(fx_n)
+
     # Selectively erase ONLY our replaced nodes that now have zero users (never touch unrelated ops!)
     if replaced_nodes:
         for old_node in replaced_nodes:
@@ -1513,11 +2974,15 @@ def lower_fx_graph_to_sm120_sass(
                 graph.erase_node(old_node)
         graph.lint()
 
-    if (
-        cfg.preload_kernels
-        and (matched_add_rms + matched_gemv + matched_p2p + matched_block_split) > 0
-        and is_sm120_cuda_device()
-    ):
+    total_matched = (
+        matched_add_rms
+        + matched_gemv
+        + matched_p2p
+        + matched_block_split
+        + matched_dual_p2p
+        + matched_post_ffn
+    )
+    if cfg.preload_kernels and total_matched > 0 and is_sm120_cuda_device():
         preload_sm120_kernels()
 
     return SasserLoweringReport(
@@ -1528,6 +2993,8 @@ def lower_fx_graph_to_sm120_sass(
         matched_skinny_gemv=matched_gemv,
         matched_p2p_ar_rmsnorm=matched_p2p,
         matched_block_split_gemv=matched_block_split,
+        matched_dual_p2p_post_ffn=matched_dual_p2p,
+        matched_post_ffn_chain=matched_post_ffn,
         pass_log=tuple(ir_graph.pass_log),
         arena_plan=arena_plan,
         workspace_scope_id=(
@@ -1552,14 +3019,18 @@ def compile_fx_cuda_sass(
 __all__ = [
     "ArenaSlotPlan",
     "LoweringTarget",
+    "MG_OP_DUAL_CROSSING_NORM",
     "PassBuildPartialOrderAndEffects",
     "PassCancelRedundantCastsAndFills",
+    "PassCoalesceParallelCollectivesAndNorms",
     "PassMatchStereotypicalPatterns",
     "PassPlanTransientArena",
     "PassSelectSm120Lowering",
     "SM120_OP_BLOCK_SPLIT_GEMV",
+    "SM120_OP_DUAL_P2P_AR_NORM_POST_FFN",
     "SM120_OP_FUSED_ADD_RMS_NORM",
     "SM120_OP_P2P_AR_ADD_RMS_NORM",
+    "SM120_OP_POST_FFN_CHAIN",
     "SM120_OP_SKINNY_GEMV_BF16",
     "SasserCompileConfig",
     "SasserLoweringReport",
@@ -1567,6 +3038,8 @@ __all__ = [
     "WorkspaceSlotSpec",
     "block_split_gemv_bf16",
     "compile_fx_cuda_sass",
+    "dual_p2p_ar_norm_post_ffn_bf16",
+    "dual_p2p_ar_norm_post_ffn_spin_bf16",
     "fused_add_rmsnorm_bf16",
     "lift_fx_to_mesh_ir",
     "lower_fx_graph_to_sm120_sass",
@@ -1575,6 +3048,8 @@ __all__ = [
     "post_ffn_fused_chain_bf16",
     "run_sm120_ir_pipeline",
     "skinny_gemv_bf16",
+    "tp2_group_dual_p2p_ar_norm_post_ffn_bf16",
     "tp2_p2p_ar_rmsnorm_bf16",
+    "tp2_p2p_ar_rmsnorm_monotonic_spin_bf16",
     "tp2_p2p_ar_rmsnorm_spin_bf16",
 ]

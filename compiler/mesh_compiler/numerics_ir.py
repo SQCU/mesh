@@ -1634,6 +1634,7 @@ class MeshIRGraph:
         adj_preds: dict[int, set[int]] = {i: set() for i in range(n_nodes)}
         if n_nodes == 0:
             self.preds = {}
+            self._non_collective_preds = {}
             return self.preds
 
         # 1. SSA def-use & RAW/WAR/WAW root-buffer hazards (via alias_of closure)
@@ -1703,27 +1704,49 @@ class MeshIRGraph:
                 ):
                     adj_preds[q].add(f)
 
+        self._non_collective_preds = {k: frozenset(v) for k, v in adj_preds.items()}
+
         # 4. Ordered collectives on the same group_name / overlapping group_ranks
+        # Sibling branches inside the same PARALLEL_FORK remain unordered w.r.t.
+        # shared-group collectives so product-monoid coalescing can prove
+        # Mazurkiewicz independence and coalesce them into MG_OP_DUAL_CROSSING_NORM.
         prev_collectives: list[tuple[int, CollectiveEffect]] = []
         for j in range(n_nodes):
             c_j = _effective_collective_for_node(self.nodes[j])
             if c_j is None:
                 continue
             for i, c_i in prev_collectives:
-                if _collectives_share_communicator(c_i, c_j):
+                if _collectives_share_communicator(
+                    c_i, c_j
+                ) and not self._are_sibling_fork_branches(i, j, enclosing_fork):
                     adj_preds[j].add(i)
             prev_collectives.append((j, c_j))
 
         self.preds = {k: frozenset(v) for k, v in adj_preds.items()}
         return self.preds
 
+    def _are_sibling_fork_branches(
+        self, a: int, b: int, enclosing_fork: dict[int, int | None]
+    ) -> bool:
+        enc_a = enclosing_fork.get(a)
+        enc_b = enclosing_fork.get(b)
+        if enc_a is None or enc_a != enc_b:
+            return False
+        ba = self.nodes[a].branch_id
+        bb = self.nodes[b].branch_id
+        return ba != 0 and bb != 0 and ba != bb
+
     def _ensure_preds(self) -> dict[int, frozenset[int]]:
         if not self.preds or len(self.preds) != len(self.nodes):
             return self.build_partial_order()
         return self.preds
 
-    def _transitive_preds(self) -> dict[int, frozenset[int]]:
+    def _transitive_preds(
+        self, *, use_non_collective: bool = False
+    ) -> dict[int, frozenset[int]]:
         preds = self._ensure_preds()
+        if use_non_collective and len(self._non_collective_preds) == len(self.nodes):
+            preds = self._non_collective_preds
         memo: dict[int, frozenset[int]] = {}
 
         def _reach(node_idx: int, visiting: set[int]) -> frozenset[int]:
@@ -1744,14 +1767,16 @@ class MeshIRGraph:
             _reach(i, set())
         return memo
 
-    def are_independent(self, a: int, b: int) -> bool:
+    def are_independent(
+        self, a: int, b: int, *, allow_shared_collective: bool = False
+    ) -> bool:
         """Return True iff `a` and `b` are unordered, write-disjoint, and sync-disjoint."""
         n_nodes = len(self.nodes)
         if not (0 <= a < n_nodes and 0 <= b < n_nodes):
             raise IndexError(f"Node index out of range: a={a}, b={b}, n={n_nodes}")
         if a == b:
             return False
-        closure = self._transitive_preds()
+        closure = self._transitive_preds(use_non_collective=allow_shared_collective)
         if a in closure[b] or b in closure[a]:
             return False
 
@@ -1769,8 +1794,15 @@ class MeshIRGraph:
 
         ca = _effective_collective_for_node(self.nodes[a])
         cb = _effective_collective_for_node(self.nodes[b])
-        if ca is not None and cb is not None and _collectives_share_communicator(ca, cb):
-            return False
+        if (
+            not allow_shared_collective
+            and ca is not None
+            and cb is not None
+            and _collectives_share_communicator(ca, cb)
+        ):
+            _, enclosing_fork = self._fork_structure()
+            if not self._are_sibling_fork_branches(a, b, enclosing_fork):
+                return False
         return True
 
     def _value_birth_and_deaths(
