@@ -83,6 +83,7 @@ class SasserCompileConfig:
     max_skinny_gemv_m: int = 4
     min_skinny_gemv_k: int = 64
     max_skinny_gemv_n: int = 16384
+    allow_symbolic_batch: bool = True
     require_sm120_device: bool = False
     preload_kernels: bool = False
     registry: tuple[AS5KernelSpec, ...] = SM120_RTX5090_REGISTRY
@@ -214,26 +215,64 @@ def _node_meta_info(
     node: fx.Node,
 ) -> tuple[tuple[int, ...] | None, torch.dtype | None, torch.device | None]:
     """Extract concrete integer shape, dtype, and device safely without specializing SymInts."""
+    dims_sym, dt, dev, _ = _node_meta_info_sym(node)
+    if dims_sym is None or any(d is None for d in dims_sym):
+        return None, dt, dev
+    return tuple(int(d) for d in dims_sym if d is not None), dt, dev
+
+
+def _node_meta_info_sym(
+    node: fx.Node,
+) -> tuple[
+    tuple[int | None, ...] | None,
+    torch.dtype | None,
+    torch.device | None,
+    tuple[Any, ...] | None,
+]:
+    """Extract shape preserving concrete ints while marking SymInts as None."""
     val = node.meta.get("val")
     if isinstance(val, torch.Tensor):
-        dims: list[int] = []
-        for s in val.shape:
-            if isinstance(s, int) and not isinstance(s, bool):
-                dims.append(s)
-            else:
-                # Symbolic SymInt: never call int() (avoids GuardOnDataDependentSymNode)
-                return None, val.dtype, val.device
-        return tuple(dims), val.dtype, val.device
+        raw = tuple(val.shape)
+        dims = tuple(
+            int(s) if (isinstance(s, int) and not isinstance(s, bool)) else None
+            for s in raw
+        )
+        return dims, val.dtype, val.device, raw
     tm = node.meta.get("tensor_meta")
     if tm is not None and hasattr(tm, "shape"):
-        dims = []
-        for s in tm.shape:
-            if isinstance(s, int) and not isinstance(s, bool):
-                dims.append(s)
-            else:
-                return None, getattr(tm, "dtype", None), getattr(tm, "device", None)
-        return tuple(dims), getattr(tm, "dtype", None), getattr(tm, "device", None)
-    return None, None, None
+        raw = tuple(tm.shape)
+        dims = tuple(
+            int(s) if (isinstance(s, int) and not isinstance(s, bool)) else None
+            for s in raw
+        )
+        return dims, getattr(tm, "dtype", None), getattr(tm, "device", None), raw
+    return None, None, None, None
+
+
+def _leading_m_from_dims(dims: tuple[int | None, ...]) -> int:
+    """Return concrete leading rows M, or -1 if any leading dim is symbolic."""
+    if len(dims) <= 1:
+        return 1
+    lead = dims[:-1]
+    if any(d is None for d in lead):
+        return -1
+    return math.prod(int(d) for d in lead if d is not None)
+
+
+def _shapes_structurally_equal(
+    raw_a: tuple[Any, ...] | None, raw_b: tuple[Any, ...] | None
+) -> bool:
+    if raw_a is None or raw_b is None or len(raw_a) != len(raw_b):
+        return False
+    for a, b in zip(raw_a, raw_b):
+        if a is b:
+            continue
+        if isinstance(a, int) and isinstance(b, int):
+            if a != b:
+                return False
+        elif str(a) != str(b):
+            return False
+    return True
 
 
 def _shape_nbytes(shape: tuple[int, ...] | None, dt: torch.dtype | None) -> int:
@@ -268,6 +307,16 @@ def _extract_2d_transpose_source(node: fx.Node) -> fx.Node | None:
                 nd1 = d1 if d1 >= 0 else d1 + 2
                 if {nd0, nd1} == {0, 1}:
                     return src
+    if tn in ("aten::permute.default", "aten::permute") and len(node.args) >= 2:
+        src, dims = node.args[0], node.args[1]
+        if isinstance(src, fx.Node) and isinstance(dims, (list, tuple)) and len(dims) == 2:
+            if all(isinstance(d, int) for d in dims):
+                sh, _, _ = _node_meta_info(src)
+                if sh is not None and len(sh) == 2:
+                    nd0 = dims[0] if dims[0] >= 0 else dims[0] + 2
+                    nd1 = dims[1] if dims[1] >= 0 else dims[1] + 2
+                    if (nd0, nd1) == (1, 0):
+                        return src
     return None
 
 
@@ -365,7 +414,7 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
 
         matched = False
 
-        # 1. Exact functional elementwise add (alpha == 1, equal concrete shapes, same device)
+        # 1. Exact functional elementwise add (alpha == 1, structurally equal shapes, same device)
         if _is_exact_target(fx_node, _FUNCTIONAL_ADD_TARGETS):
             alpha = fx_node.kwargs.get("alpha", 1)
             if (
@@ -375,9 +424,14 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                 and isinstance(fx_node.args[1], fx.Node)
             ):
                 a0, a1 = fx_node.args[0], fx_node.args[1]
-                s0, dt0, dev0 = _node_meta_info(a0)
-                s1, dt1, dev1 = _node_meta_info(a1)
-                if s0 is not None and s0 == s1 and dt0 == dt1 and dev0 == dev1:
+                s0, dt0, dev0, r0 = _node_meta_info_sym(a0)
+                s1, dt1, dev1, r1 = _node_meta_info_sym(a1)
+                if (
+                    s0 is not None
+                    and _shapes_structurally_equal(r0, r1)
+                    and dt0 == dt1
+                    and dev0 == dev1
+                ):
                     nodes.append(
                         IRNode(
                             kind=MG_OP_ELEMENTWISE,
@@ -395,7 +449,7 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                     )
                     matched = True
 
-        # 2. Exact functional RMSNorm (variance_size is None, constant eps, 1D weight)
+        # 2. Exact functional RMSNorm (variance_size is None, constant eps, concrete 1D weight)
         elif _is_exact_target(fx_node, _FUNCTIONAL_RMS_NORM_TARGETS):
             var_sz = fx_node.kwargs.get("variance_size")
             if len(fx_node.args) >= 4:
@@ -414,19 +468,20 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                     and isinstance(x_arg, fx.Node)
                     and isinstance(w_arg, fx.Node)
                 ):
-                    x_sh, x_dt, x_dev = _node_meta_info(x_arg)
+                    x_sh, x_dt, x_dev, _ = _node_meta_info_sym(x_arg)
                     w_sh, w_dt, w_dev = _node_meta_info(w_arg)
                     if (
                         x_sh is not None
                         and w_sh is not None
                         and len(x_sh) >= 1
+                        and x_sh[-1] is not None
                         and len(w_sh) == 1
                         and w_sh[0] == x_sh[-1]
                         and x_dt == w_dt
                         and x_dev == w_dev
                     ):
-                        h = x_sh[-1]
-                        m = math.prod(x_sh[:-1]) if len(x_sh) > 1 else 1
+                        h = int(x_sh[-1])
+                        m = _leading_m_from_dims(x_sh)
                         nodes.append(
                             IRNode(
                                 kind=MG_OP_RMS_NORM,
@@ -464,21 +519,22 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                     and isinstance(res_arg, fx.Node)
                     and isinstance(w_arg, fx.Node)
                 ):
-                    x_sh, x_dt, x_dev = _node_meta_info(x_arg)
-                    r_sh, r_dt, r_dev = _node_meta_info(res_arg)
+                    x_sh, x_dt, x_dev, x_raw = _node_meta_info_sym(x_arg)
+                    r_sh, r_dt, r_dev, r_raw = _node_meta_info_sym(res_arg)
                     w_sh, w_dt, w_dev = _node_meta_info(w_arg)
                     if (
                         x_sh is not None
-                        and x_sh == r_sh
+                        and _shapes_structurally_equal(x_raw, r_raw)
                         and w_sh is not None
                         and len(x_sh) >= 1
+                        and x_sh[-1] is not None
                         and len(w_sh) == 1
                         and w_sh[0] == x_sh[-1]
                         and x_dt == r_dt == w_dt
                         and x_dev == r_dev == w_dev
                     ):
-                        h = x_sh[-1]
-                        m = math.prod(x_sh[:-1]) if len(x_sh) > 1 else 1
+                        h = int(x_sh[-1])
+                        m = _leading_m_from_dims(x_sh)
                         nodes.append(
                             IRNode(
                                 kind=SM120_OP_FUSED_ADD_RMS_NORM,
@@ -514,18 +570,19 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                     w_arg = _extract_2d_transpose_source(w_raw)
                     via_mm_t = w_arg is not None
             if w_arg is not None and isinstance(x_arg, fx.Node):
-                x_sh, x_dt, x_dev = _node_meta_info(x_arg)
+                x_sh, x_dt, x_dev, _ = _node_meta_info_sym(x_arg)
                 w_sh, w_dt, w_dev = _node_meta_info(w_arg)
                 if (
                     x_sh is not None
                     and w_sh is not None
                     and len(x_sh) >= 1
+                    and x_sh[-1] is not None
                     and len(w_sh) == 2
                     and x_sh[-1] == w_sh[1]
                     and x_dt == w_dt
                     and x_dev == w_dev
                 ):
-                    m = math.prod(x_sh[:-1]) if len(x_sh) > 1 else 1
+                    m = _leading_m_from_dims(x_sh)
                     n_out, k_in = w_sh[0], w_sh[1]
                     nodes.append(
                         IRNode(
@@ -563,9 +620,13 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                 and isinstance(fx_node.args[1], fx.Node)
             ):
                 l_arg, p_arg = fx_node.args[0], fx_node.args[1]
-                l_sh, l_dt, l_dev = _node_meta_info(l_arg)
-                p_sh, p_dt, _p_dev = _node_meta_info(p_arg)
-                if l_sh is not None and l_sh == p_sh and l_dt == p_dt:
+                l_sh, l_dt, l_dev, l_raw = _node_meta_info_sym(l_arg)
+                p_sh, p_dt, _p_dev, p_raw = _node_meta_info_sym(p_arg)
+                if (
+                    l_sh is not None
+                    and _shapes_structurally_equal(l_raw, p_raw)
+                    and l_dt == p_dt
+                ):
                     nodes.append(
                         IRNode(
                             kind=MG_OP_ALLREDUCE,
@@ -639,13 +700,16 @@ class PassMatchStereotypicalPatterns:
                 if res_in is None or add_out is None:
                     continue
                 add_users = [u for u in graph.users_of(add_out) if u not in removed]
-                norm_cands = [u for u in add_users if graph.nodes[u].kind == MG_OP_RMS_NORM]
-                if len(norm_cands) != 1:
+                norm_cands = sorted(
+                    u
+                    for u in add_users
+                    if graph.nodes[u].kind == MG_OP_RMS_NORM
+                    and graph.nodes[u].inputs[0] == add_out
+                )
+                if not norm_cands:
                     continue
                 norm_idx = norm_cands[0]
                 norm_node = graph.nodes[norm_idx]
-                if norm_node.inputs[0] != add_out:
-                    continue
 
                 fused = IRNode(
                     kind=SM120_OP_P2P_AR_ADD_RMS_NORM,
@@ -667,7 +731,7 @@ class PassMatchStereotypicalPatterns:
                 removed.add(add_idx)
                 rewrites += 1
 
-        # Pass B: Residual ADD + RMSNorm
+        # Pass B: Residual ADD + earliest RMSNorm (supports fan-out like Gemma-4 pre_ffn_1 + pre_ffn_2)
         if self.config.enable_fused_add_rmsnorm:
             for i, node in enumerate(graph.nodes):
                 if i in removed or node.kind != MG_OP_ELEMENTWISE or int(node.u[1]) != MG_EW_ADD:
@@ -676,13 +740,16 @@ class PassMatchStereotypicalPatterns:
                 if add_out is None:
                     continue
                 users = [u for u in graph.users_of(add_out) if u not in removed]
-                norm_cands = [u for u in users if graph.nodes[u].kind == MG_OP_RMS_NORM]
-                if len(norm_cands) != 1:
+                norm_cands = sorted(
+                    u
+                    for u in users
+                    if graph.nodes[u].kind == MG_OP_RMS_NORM
+                    and graph.nodes[u].inputs[0] == add_out
+                )
+                if not norm_cands:
                     continue
                 norm_idx = norm_cands[0]
                 norm_node = graph.nodes[norm_idx]
-                if norm_node.inputs[0] != add_out:
-                    continue
 
                 fused = IRNode(
                     kind=SM120_OP_FUSED_ADD_RMS_NORM,
@@ -702,14 +769,19 @@ class PassMatchStereotypicalPatterns:
                 removed.add(i)
                 rewrites += 1
 
-        # Pass C: Small-M skinny BF16 GEMV
+        # Pass C: Small-M skinny BF16 GEMV (concrete M<=max or symbolic M with runtime dispatch)
         if self.config.enable_skinny_gemv:
             for i, node in enumerate(graph.nodes):
                 if i in removed or node.kind != MG_OP_LINEAR:
                     continue
                 m, n_out, k_in = int(node.u[0]), int(node.u[1]), int(node.u[2])
+                m_ok = (1 <= m <= self.config.max_skinny_gemv_m) or (
+                    m == -1
+                    and self.config.allow_symbolic_batch
+                    and self.config.max_skinny_gemv_m >= 4
+                )
                 if (
-                    1 <= m <= self.config.max_skinny_gemv_m
+                    m_ok
                     and k_in >= self.config.min_skinny_gemv_k
                     and (k_in % 8) == 0
                     and 0 < n_out <= self.config.max_skinny_gemv_n
@@ -800,11 +872,17 @@ class PassSelectSm120Lowering:
                     node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
             elif node.kind == SM120_OP_SKINNY_GEMV_BF16:
                 m, n_out, k_in = int(node.u[0]), int(node.u[1]), int(node.u[2])
-                pred_us = bf16_spec.linear_time_us(m, n_out, k_in)
+                pred_m = m if m > 0 else 1
+                pred_us = bf16_spec.linear_time_us(pred_m, n_out, k_in)
                 node.attrs["predicted_us"] = round(pred_us, 3)
+                m_ok = (1 <= m <= self.config.max_skinny_gemv_m) or (
+                    m == -1
+                    and self.config.allow_symbolic_batch
+                    and self.config.max_skinny_gemv_m >= 4
+                )
                 if (
                     self.config.enable_skinny_gemv
-                    and 1 <= m <= self.config.max_skinny_gemv_m
+                    and m_ok
                     and (k_in % 8) == 0
                     and k_in >= self.config.min_skinny_gemv_k
                 ):
@@ -937,6 +1015,17 @@ def _can_safely_fuse_at_norm(
     norm_idx = order[norm_fx]
     if start_idx >= norm_idx:
         return False
+    # Reject self-referential weight/input (e.g. rms_norm(add, add)) that would cycle on replace
+    if add_fx in fused_inputs or earliest_src in fused_inputs:
+        return False
+    # Preserve residual memory layout: fused kernel produces contiguous residual
+    add_val = add_fx.meta.get("val")
+    if isinstance(add_val, torch.Tensor):
+        try:
+            if not bool(add_val.is_contiguous()):
+                return False
+        except Exception:
+            return False
     # All inputs to the fused op must strictly precede norm_fx
     if any(order[inp] >= norm_idx for inp in fused_inputs):
         return False

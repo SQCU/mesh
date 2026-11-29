@@ -476,6 +476,9 @@ def skinny_gemv_bf16(
         )
         return out_y.reshape(out_shape)
 
+    if x.is_cuda and x.dtype == weight.dtype == torch.bfloat16:
+        return torch.nn.functional.linear(x.reshape(m, k), weight).reshape(out_shape)
+
     return (
         torch.nn.functional.linear(x.reshape(m, k).float(), weight.float())
         .to(x.dtype)
