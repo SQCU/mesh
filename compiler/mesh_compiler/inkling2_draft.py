@@ -85,7 +85,7 @@ class FoldedMarkovHead(nn.Module):
 
     @torch.no_grad()
     def fold(self, lm_head_weight: torch.Tensor) -> None:
-        acc_dt = torch.float32 if lm_head_weight.device.type == "mps" else torch.float64
+        acc_dt = torch.float32
         proj = self.hidden_out.weight.to(acc_dt)
         bias = self.hidden_out.bias.to(acc_dt)
         v_rows = lm_head_weight.shape[0]
@@ -1126,8 +1126,16 @@ class Inkling2SpeculativeRunner:
             assert self.draft is not None, "rank 0 requires a draft module"
             cg_dec = bundle["decode"]
             self.embed_w = cg_dec.state_view("embed_tokens")  # zero-copy CPU lookup saves 1.85 GiB on Small
-            self.embed_norm_w = cg_dec.state_view("embed_norm_weight").to(self.draft_device)
-            self.unembed_w = cg_dec.state_view("unembed_weight").to(self.draft_device)
+            self.embed_norm_w = (
+                cg_dec.state_view("embed_norm_weight")
+                if self.draft_device.type == "cpu"
+                else cg_dec.state_view("embed_norm_weight").to(self.draft_device)
+            )
+            self.unembed_w = (
+                cg_dec.state_view("unembed_weight")
+                if self.draft_device.type == "cpu"
+                else cg_dec.state_view("unembed_weight").to(self.draft_device)
+            )
             if self.draft.markov_head is not None:
                 self.draft.markov_head.fold(self.unembed_w[: self.cfg.vocab_size])
 
@@ -1533,6 +1541,7 @@ def _main() -> None:
     ap = argparse.ArgumentParser(description="Compiled Metal 4 Inkling-2 Speculative Runner (DSpark / DFly2 + Async Online Training)")
     ap.add_argument("--model", required=True)
     ap.add_argument("--draft", choices=["dspark", "dfly2"], default="dspark")
+    ap.add_argument("--draft-device", choices=["mps", "cpu"], default="mps")
     ap.add_argument("--online-train", action="store_true")
     ap.add_argument("--warm-start", action="store_true")
     ap.add_argument("--tail-nvfp4", action="store_true")
@@ -1577,15 +1586,15 @@ def _main() -> None:
     trainer: AsyncOnlineDFly2Trainer | None = None
     if args.tp_rank == 0:
         if args.draft == "dspark":
-            draft = Inkling2NativeDSparkDraft.from_model_dir(args.model, device="mps")
+            draft = Inkling2NativeDSparkDraft.from_model_dir(args.model, device=args.draft_device)
         else:
             n_kv_loc = int(bundle["decode"]._state_meta["k_conv_states"][1][1]) // bundle["config"].head_dim
             dcfg = DFly2DraftConfig.from_target_config(bundle["config"], n_kv_local=n_kv_loc)
-            draft = Inkling2DFly2Draft(dcfg).to("mps").eval()
+            draft = Inkling2DFly2Draft(dcfg).to(args.draft_device).eval()
             if args.warm_start:
                 draft.warm_start_from_compiled_target(bundle)
 
-    runner = Inkling2SpeculativeRunner(bundle, draft, draft_device="mps", coord=coord)
+    runner = Inkling2SpeculativeRunner(bundle, draft, draft_device=args.draft_device, coord=coord)
     if args.tp_rank == 0 and args.draft == "dfly2" and args.online_train:
         assert isinstance(draft, Inkling2DFly2Draft)
         assert runner.embed_w is not None and runner.embed_norm_w is not None and runner.unembed_w is not None
@@ -1596,7 +1605,7 @@ def _main() -> None:
             runner.unembed_w,
             lr=args.lr,
             publish_every=args.publish_every,
-            device="mps",
+            device=args.draft_device,
         )
         runner.online_trainer = trainer
         trainer.start()
