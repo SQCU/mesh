@@ -1728,7 +1728,13 @@ def _lower_fx_to_ir_internal(
                 ordered = [by_wt[wt] for wt in ctup]
                 tot_N = sum(it[2] for it in ordered)
                 if tot_N % 4 != 0:
-                    continue
+                    # Drop tiny non-multiple-of-4 tails (e.g. 6-row attn_sink_proj at TP=4) so the
+                    # remaining aligned projections (wq, wr, gate) still fuse cleanly!
+                    ordered = [it for it in ordered if (it[2] % 4) == 0]
+                    if len(ordered) < 2:
+                        continue
+                    ctup = tuple(it[1] for it in ordered)
+                    tot_N = sum(it[2] for it in ordered)
                 wcat_nm = wcat_name_by_tup.get(ctup)
                 if wcat_nm is None:
                     wcat_nm = f"__hlin_wcat_{len(wcat_name_by_tup)}"
