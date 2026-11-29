@@ -5140,8 +5140,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                       (codec == MG_CODEC_NVFP4 ? (has_meta_gu ? MG_MOE_NVFP4_GLOBAL_SCALE : MG_MOE_NVFP4_DEFAULT_SCALE) : 0u);
           mp0.x_dtype = 0u; mp0.out_dtype = 0u;
           mp0.gate_softcap = op.f[2]; mp0.up_softcap = op.f[3];
-          [enc setComputePipelineState:get_pso(g, g->lib_wcodec,
-              (codec == MG_CODEC_NVFP4) ? "mg_moe_decode_nvfp4_gate_up_swiglu" : "mg_moe_decode_gate_up_swiglu")];
+          const char *gu_fn = (codec == MG_CODEC_NVFP4) ? "mg_moe_decode_nvfp4_gate_up_swiglu"
+                            : (codec == MG_CODEC_MXFP8) ? "mg_moe_decode_mxfp8_gate_up_swiglu"
+                                                        : "mg_moe_decode_gate_up_swiglu";
+          [enc setComputePipelineState:get_pso(g, g->lib_wcodec, gu_fn)];
           [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
           [enc setBuffer:scr offset:off_texp atIndex:1];
           [enc setBuffer:bwgu.mtl offset:bwgu.off atIndex:2];
@@ -5162,8 +5164,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                       (codec == MG_CODEC_NVFP4 ? (has_meta_d ? MG_MOE_NVFP4_GLOBAL_SCALE : MG_MOE_NVFP4_DEFAULT_SCALE) : 0u);
           mp1.x_dtype = 0u; mp1.out_dtype = 0u;
           mp1.gate_softcap = 0.0f; mp1.up_softcap = 0.0f;
-          [enc setComputePipelineState:get_pso(g, g->lib_wcodec,
-              (codec == MG_CODEC_NVFP4) ? "mg_moe_decode_nvfp4_down_combine" : "mg_moe_decode_down_combine")];
+          const char *dn_fn = (codec == MG_CODEC_NVFP4) ? "mg_moe_decode_nvfp4_down_combine"
+                            : (codec == MG_CODEC_MXFP8) ? "mg_moe_decode_mxfp8_down_combine"
+                                                        : "mg_moe_decode_down_combine";
+          [enc setComputePipelineState:get_pso(g, g->lib_wcodec, dn_fn)];
           [enc setBuffer:scr offset:off_mid_act atIndex:0];
           [enc setBuffer:scr offset:off_texp atIndex:1];
           [enc setBuffer:scr offset:off_tw atIndex:2];

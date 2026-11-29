@@ -2050,6 +2050,100 @@ inline float mg_nvfp4_dot8_bf16(uint w8, const device bfloat* xp) {
   }
 }
 
+inline float mg_mxfp8_dot4_bf16(uchar4 w4, const device bfloat* xp) {
+  float4 x = float4(xp[0], xp[1], xp[2], xp[3]);
+  float4 w = float4(mg_e4m3_decode(w4.x), mg_e4m3_decode(w4.y),
+                    mg_e4m3_decode(w4.z), mg_e4m3_decode(w4.w));
+  return dot(x, w);
+}
+
+[[kernel]] void mg_moe_decode_mxfp8_gate_up_swiglu(
+    const device bfloat* X [[buffer(0)]],
+    const device uint* tok_experts [[buffer(1)]],
+    const device uchar* w_data_all [[buffer(2)]],
+    const device uchar* w_scale_all [[buffer(3)]],
+    const device float* w_meta_all [[buffer(4)]],
+    device bfloat* Y [[buffer(5)]],
+    constant MgMoeGemmParams& p [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 group [[threadgroup_position_in_grid]]) {
+  (void)w_meta_all;
+  const uint n = group.x * 4u + sg;
+  const uint slot = group.y;
+  const uint N = p.N;
+  const uint K = p.K;
+  if (n >= N) return;
+
+  const uint e = tok_experts[slot];
+  const ulong row_w_u4 = ulong(K >> 2u);
+  const ulong row_s_u8 = ulong(K >> 5u);
+  const device uchar4* w_base = (const device uchar4*)(w_data_all + ulong(e) * p.expert_w_data_stride);
+  const device uchar* s_base = w_scale_all + ulong(e) * p.expert_w_scale_stride;
+  const device uchar4* wg_row = w_base + ulong(n) * row_w_u4;
+  const device uchar* sg_row = s_base + ulong(n) * row_s_u8;
+  const device uchar4* wu_row = w_base + ulong(N + n) * row_w_u4;
+  const device uchar* su_row = s_base + ulong(N + n) * row_s_u8;
+
+  float acc_g = 0.0f;
+  float acc_u = 0.0f;
+  for (uint k0 = lane * 4u; k0 < K; k0 += 128u) {
+    const uint idx_u4 = k0 >> 2u;
+    const uint idx_s = k0 >> 5u;
+    const device bfloat* xp = X + k0;
+    acc_g = fma(mg_mxfp8_dot4_bf16(wg_row[idx_u4], xp), mg_e8m0_decode(sg_row[idx_s]), acc_g);
+    acc_u = fma(mg_mxfp8_dot4_bf16(wu_row[idx_u4], xp), mg_e8m0_decode(su_row[idx_s]), acc_u);
+  }
+  float g = simd_sum(acc_g);
+  float u = simd_sum(acc_u);
+  if (lane == 0u) {
+    float sig_g = 1.0f / (1.0f + exp(-g));
+    if (p.gate_softcap > 0.0f) g = p.gate_softcap * mg_tanh_safe(g / p.gate_softcap);
+    if (p.up_softcap > 0.0f) u = p.up_softcap * mg_tanh_safe(u / p.up_softcap);
+    Y[ulong(slot) * ulong(N) + ulong(n)] = bfloat((g * sig_g) * u);
+  }
+}
+
+[[kernel]] void mg_moe_decode_mxfp8_down_combine(
+    const device bfloat* mid_act [[buffer(0)]],
+    const device uint* tok_experts [[buffer(1)]],
+    const device float* tok_weights [[buffer(2)]],
+    const device uchar* w_data_all [[buffer(3)]],
+    const device uchar* w_scale_all [[buffer(4)]],
+    const device float* w_meta_all [[buffer(5)]],
+    device bfloat* out [[buffer(6)]],
+    constant MgMoeGemmParams& p [[buffer(7)]],
+    constant uint& top_k [[buffer(8)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint group_x [[threadgroup_position_in_grid]]) {
+  (void)w_meta_all;
+  const uint d = group_x * 4u + sg;
+  const uint D = p.N;
+  const uint K = p.K;
+  if (d >= D) return;
+
+  const ulong row_w_u4 = ulong(K >> 2u);
+  const ulong row_s_u8 = ulong(K >> 5u);
+  float y_acc = 0.0f;
+
+  for (uint slot = 0u; slot < top_k; slot++) {
+    const uint e = tok_experts[slot];
+    const float rw = tok_weights[slot];
+    const device uchar4* wd_row = (const device uchar4*)(w_data_all + ulong(e) * p.expert_w_data_stride) + ulong(d) * row_w_u4;
+    const device uchar* sd_row = w_scale_all + ulong(e) * p.expert_w_scale_stride + ulong(d) * row_s_u8;
+    const device bfloat* x_row = mid_act + ulong(slot) * ulong(K);
+    float acc = 0.0f;
+    for (uint k0 = lane * 4u; k0 < K; k0 += 128u) {
+      acc = fma(mg_mxfp8_dot4_bf16(wd_row[k0 >> 2u], x_row + k0), mg_e8m0_decode(sd_row[k0 >> 5u]), acc);
+    }
+    y_acc += rw * simd_sum(acc);
+  }
+  if (lane == 0u) {
+    out[d] = bfloat(y_acc);
+  }
+}
+
 [[kernel]] void mg_moe_decode_gate_up_swiglu(
     const device uchar* X [[buffer(0)]],
     const device uint* tok_experts [[buffer(1)]],
