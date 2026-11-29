@@ -20,20 +20,12 @@ from enum import Enum
 from typing import Any
 
 import torch
-import torch.fx as fx
+from torch import fx
 
+from .codec_registry import RAD_FWHT64_BASIS, OrthoBasis, ShardSpec, from_abi_id
 from .compiled_plan import ScopedWorkspacePlan, WorkspaceSlotSpec
 from .numerics_ir import (
     ALG_C0_COMM,
-    AS5KernelSpec,
-    CollectiveEffect,
-    DataDomain,
-    EffectSpec,
-    EquivalenceWitness,
-    ExecCodomain,
-    IRNode,
-    IRValue,
-    LoweringCertificate,
     MG_BUF_ARENA,
     MG_BUF_TRANSIENT,
     MG_BUF_WEIGHT,
@@ -46,27 +38,44 @@ from .numerics_ir import (
     MG_EW_MUL,
     MG_EW_SCALE,
     MG_OP_ALLREDUCE,
+    MG_OP_BLOCK_SPLIT_PACK,
     MG_OP_DUAL_CROSSING_NORM,
     MG_OP_ELEMENTWISE,
     MG_OP_LINEAR,
     MG_OP_PARALLEL_FORK,
     MG_OP_PARALLEL_JOIN,
     MG_OP_RMS_NORM,
+    SM120_RTX5090_REGISTRY,
+    AS5BlockSplitPlan,
+    AS5KernelSpec,
+    CollectiveEffect,
+    DataDomain,
+    EffectSpec,
+    EquivalenceWitness,
+    ExecCodomain,
+    IRNode,
+    IRValue,
+    LoweringCertificate,
     MemScope,
     MeshIRGraph,
     NumericsContract,
+    PassAutoBlockSplitLinear,
     PassBuildPartialOrderAndEffects,
     PassCancelOrthogonalTransforms,
     PassHoistTransientBuffers,
     PassSelectExecCodomain,
-    SM120_RTX5090_REGISTRY,
     StorageCodec,
     _effective_collective_for_node,
 )
 from .sm120_block_split_sass import BLOCK_SPLIT_SASS_MAX_K
 from .sm120_glue_sass import GLUE_MAX_H
 from .sm120_runtime import (
+    BLOCK_SPLIT_TILED_MAX_M,
+    TILED_BLOCK_SPLIT,
     block_split_gemv_bf16,
+    block_split_tiled_bf16,
+    block_split_tiled_shape_supported,
+    block_split_wire_packet_bytes,
     dual_p2p_ar_norm_post_ffn_bf16,
     dual_p2p_ar_norm_post_ffn_spin_bf16,
     fused_add_rmsnorm_bf16,
@@ -75,11 +84,13 @@ from .sm120_runtime import (
     p2p_peer_reduce,
     post_ffn_fused_chain_bf16,
     preload_sm120_kernels,
+    select_block_split_tc_profile,
     skinny_gemv_bf16,
     tp2_group_dual_p2p_ar_norm_post_ffn_bf16,
     tp2_p2p_ar_rmsnorm_bf16,
     tp2_p2p_ar_rmsnorm_monotonic_spin_bf16,
     tp2_p2p_ar_rmsnorm_spin_bf16,
+    valid_block_split_softcap,
 )
 
 # SM120-private IR op kinds (non-colliding with native mesh-graph.h opcodes 1..999)
@@ -90,6 +101,7 @@ SM120_OP_OPAQUE_USE = 1004
 SM120_OP_BLOCK_SPLIT_GEMV = 1005
 SM120_OP_DUAL_P2P_AR_NORM_POST_FFN = 1006
 SM120_OP_POST_FFN_CHAIN = 1007
+SM120_OP_BLOCK_SPLIT_TILED = 1008
 
 
 class LoweringTarget(str, Enum):
@@ -97,6 +109,7 @@ class LoweringTarget(str, Enum):
 
     SM120_LITERAL_SASS = "sm120_literal_sass"
     CUSTOM_CUDA = "custom_cuda"
+    SM120_CERTIFIED_TC_CUDA = "sm120_certified_tc_cuda"
     PYTORCH_FALLBACK = "pytorch_fallback"
 
 
@@ -117,12 +130,15 @@ class SasserCompileConfig:
     require_sm120_device: bool = False
     preload_kernels: bool = False
     registry: tuple[AS5KernelSpec, ...] = SM120_RTX5090_REGISTRY
+    max_block_split_tiled_m: int = BLOCK_SPLIT_TILED_MAX_M
 
     def __post_init__(self) -> None:
         if not self.registry:
             raise ValueError("SasserCompileConfig.registry must be non-empty")
         if not any(s.codec == StorageCodec.BF16 for s in self.registry):
             raise ValueError("SasserCompileConfig.registry must include a StorageCodec.BF16 entry")
+        if not 0 <= self.max_block_split_tiled_m <= BLOCK_SPLIT_TILED_MAX_M:
+            raise ValueError("max_block_split_tiled_m must be between 0 and 16")
 
 
 @dataclass
@@ -155,6 +171,7 @@ class SasserLoweringReport:
     arena_plan: ArenaSlotPlan = field(default_factory=ArenaSlotPlan)
     workspace_scope_id: str | None = None
     certificates: tuple[LoweringCertificate, ...] = ()
+    matched_block_split_tiled: int = 0
 
     @property
     def total_matches(self) -> int:
@@ -163,6 +180,7 @@ class SasserLoweringReport:
             + self.matched_skinny_gemv
             + self.matched_p2p_ar_rmsnorm
             + self.matched_block_split_gemv
+            + self.matched_block_split_tiled
             + self.matched_dual_p2p_post_ffn
             + self.matched_post_ffn_chain
         )
@@ -326,6 +344,128 @@ def _leading_m_from_dims(dims: tuple[int | None, ...]) -> int:
     if any(d is None for d in lead):
         return -1
     return math.prod(int(d) for d in lead if d is not None)
+
+
+def verify_block_split_wire_basis(
+    upstream: OrthoBasis,
+    expected: OrthoBasis,
+    *,
+    permutation: tuple[int, ...],
+    upstream_shard: ShardSpec,
+    block_split_shard: ShardSpec,
+    tier_start: int = 0,
+    tier_size: int | None = None,
+) -> bool:
+    """Prove that the tier is the same ordered slice of complete wire H64 blocks."""
+    k = len(permutation)
+    size = k if tier_size is None else tier_size
+    shard = block_split_shard
+    end = tier_start + size
+    return (
+        upstream == expected
+        and expected.is_hadamard
+        and expected.axis == -1
+        and expected.block_size == 64
+        and upstream_shard == shard
+        and shard.axis == -1
+        and 0 <= shard.tp_rank < shard.tp_size
+        and 0 <= shard.ep_rank < shard.ep_size
+        and shard.local_start >= 0
+        and shard.local_count == k
+        and 0 <= tier_start < end <= k
+        and size % 64 == 0
+        and (shard.local_start + tier_start - expected.block_origin) % 64 == 0
+        and set(permutation) == set(range(k))
+        and permutation[tier_start:end] == tuple(range(tier_start, end))
+    )
+
+
+@dataclass(frozen=True)
+class BlockSplitWireInput:
+    """Typed producer packet for the consumer's mid interval in its logical shard."""
+
+    packet: fx.Node
+    codec_id: int
+    basis: OrthoBasis
+    shard: ShardSpec
+    tier_start: int
+    tier_size: int
+
+
+def _block_split_wire_input(
+    node: fx.Node, x: fx.Node, m: int, k: int, k_fp4: int, k_mid: int
+) -> BlockSplitWireInput | None:
+    wire = node.meta.get("block_split_wire")
+    shard = x.meta.get("shard")
+    perm_node = node.args[1]
+    assert isinstance(perm_node, fx.Node)
+    indices = perm_node.meta.get("block_split_perm_indices")
+    if (
+        not isinstance(wire, BlockSplitWireInput)
+        or wire.codec_id not in (1, 2, 3)
+        or (wire.tier_start, wire.tier_size) != (k_fp4, k_mid)
+        or not isinstance(shard, ShardSpec)
+        or not isinstance(indices, tuple)
+        or len(indices) != k
+        or wire.packet not in node.graph.nodes
+        or node <= wire.packet
+        or not verify_block_split_wire_basis(
+            wire.basis,
+            RAD_FWHT64_BASIS,
+            permutation=indices,
+            upstream_shard=wire.shard,
+            block_split_shard=shard,
+            tier_start=k_fp4,
+            tier_size=k_mid,
+        )
+    ):
+        return None
+    shape, dtype, device = _node_meta_info(wire.packet)
+    _, _, x_device = _node_meta_info(x)
+    if (
+        shape is None
+        or dtype != torch.uint8
+        or device != x_device
+        or math.prod(shape) != m * block_split_wire_packet_bytes(k_mid, wire.codec_id)
+    ):
+        return None
+    return wire
+
+
+def _block_split_tiled_fx_buffers_ok(
+    args: list[fx.Node], k_fp4: int, k_mid: int, k_hp: int, mid_codec_id: int
+) -> bool:
+    dtypes: dict[int, tuple[torch.dtype, ...]] = {
+        0: (torch.bfloat16,),
+        1: (torch.int32,),
+        10: (torch.bfloat16,),
+    }
+    if k_fp4:
+        dtypes.update(
+            {
+                2: (torch.uint8,),
+                3: (torch.uint8, torch.float8_e4m3fn),
+                4: (torch.float32,),
+            }
+        )
+    if k_mid:
+        if mid_codec_id == -1:
+            dtypes.update({5: (torch.float8_e4m3fn,), 6: (torch.float32,)})
+        elif mid_codec_id >= 0:
+            dtypes.update({7: (torch.uint8,), 8: (torch.float16,)})
+    if k_hp:
+        dtypes[9] = (torch.bfloat16,)
+    for i, supported in dtypes.items():
+        arg = args[i]
+        shape, dtype, _ = _node_meta_info(arg)
+        val = arg.meta.get("val")
+        if i == 10 and shape is not None and math.prod(shape) == 0:
+            continue
+        if (dtype is not None and dtype not in supported) or (
+            isinstance(val, torch.Tensor) and not val.is_contiguous()
+        ):
+            return False
+    return True
 
 
 def _shapes_structurally_equal(
@@ -1014,16 +1154,22 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                     )
                     matched = True
 
-        # 6. Multi-precision BlockSplit linear (sm120::block_split_linear -> literal-SASS GEMV M=1..4)
+        # 6. Prepacked multi-precision BlockSplit linear.
         elif _is_exact_target(fx_node, _BLOCK_SPLIT_LINEAR_TARGETS):
             if (
-                len(fx_node.args) == 16
+                len(fx_node.args) in (16, 17)
                 and not fx_node.kwargs
-                and isinstance(fx_node.args[0], fx.Node)
+                and all(isinstance(arg, fx.Node) for arg in fx_node.args[:11])
                 and all(isinstance(fx_node.args[i], int) for i in range(11, 16))
+                and (
+                    len(fx_node.args) == 16
+                    or isinstance(fx_node.args[16], (float, int))
+                )
             ):
                 x_arg = fx_node.args[0]
+                assert isinstance(x_arg, fx.Node)
                 x_sh, x_dt, x_dev, _ = _node_meta_info_sym(x_arg)
+                softcap = float(fx_node.args[16]) if len(fx_node.args) == 17 else 0.0
                 k_fp4, k_fp8, k_hp, mid_codec_id, out_features = (
                     int(fx_node.args[11]),
                     int(fx_node.args[12]),
@@ -1036,11 +1182,23 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                     and len(x_sh) >= 1
                     and x_sh[-1] is not None
                     and x_dt == torch.bfloat16
+                    and valid_block_split_softcap(softcap)
                 ):
                     k_total = int(x_sh[-1])
                     m = _leading_m_from_dims(x_sh)
-                    bs_inps: list[str] = []
-                    _collect_fx_node_inputs(fx_node.args[:11], bs_inps)
+                    tensor_args = [
+                        arg for arg in fx_node.args[:11] if isinstance(arg, fx.Node)
+                    ]
+                    bs_inps = [arg.name for arg in tensor_args]
+                    wire = (
+                        _block_split_wire_input(
+                            fx_node, x_arg, m, k_total, k_fp4, k_fp8
+                        )
+                        if mid_codec_id >= 0
+                        else None
+                    )
+                    if wire is not None:
+                        bs_inps.append(wire.packet.name)
                     nodes.append(
                         IRNode(
                             kind=SM120_OP_BLOCK_SPLIT_GEMV,
@@ -1057,6 +1215,7 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                                 mid_codec_id,
                                 0,
                             ],
+                            f=[softcap, 0.0, 0.0, 0.0],
                             region_id=cur_region,
                             branch_id=cur_branch,
                             attrs={
@@ -1064,6 +1223,15 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                                 "torch_dtype": x_dt,
                                 "device": x_dev,
                                 "shape": x_sh,
+                                "tiled_buffers_ok": _block_split_tiled_fx_buffers_ok(
+                                    tensor_args, k_fp4, k_fp8, k_hp, mid_codec_id
+                                ),
+                                "wire": wire,
+                                "skip_fwd_fwht": wire is not None,
+                                "activation_shard": x_arg.meta.get("shard"),
+                                "perm_indices": tensor_args[1].meta.get(
+                                    "block_split_perm_indices", ()
+                                ),
                             },
                         )
                     )
@@ -2057,6 +2225,78 @@ class PassCancelRedundantCastsAndFills:
         return cancelled
 
 
+def _plan_prepacked_block_split(
+    graph: MeshIRGraph, config: SasserCompileConfig
+) -> None:
+    """Run MeshIR tier planning for FX calls whose calibrated weights are already packed."""
+    planner = PassAutoBlockSplitLinear(registry=config.registry)
+    rewrites = 0
+    for node in graph.nodes:
+        if node.kind != SM120_OP_BLOCK_SPLIT_GEMV:
+            continue
+        _, n, k, k_fp4, k_mid, k_hp, mid_codec_id, _ = node.u
+        if not block_split_tiled_shape_supported(k, k_fp4, k_mid, k_hp, n):
+            continue
+        # FP8 rowwise preparation stages BF16 before quantization. Its physical
+        # weight layout is carried by the FX ABI, separately from this pack view.
+        mid_codec = StorageCodec.BF16
+        if k_mid and mid_codec_id >= 0:
+            try:
+                codec = from_abi_id(mid_codec_id, "sm120_wcodec_cu").storage_codec
+            except ValueError:
+                continue
+            if codec is None:
+                continue
+            mid_codec = codec
+        x_name = node.inputs[0]
+        assert x_name is not None
+        act = graph.values[x_name]
+        shard = node.attrs.get("activation_shard")
+        tp_size, tp_rank = (
+            (shard.tp_size, shard.tp_rank) if isinstance(shard, ShardSpec) else (1, 0)
+        )
+        plan = AS5BlockSplitPlan(
+            k_total=k * tp_size,
+            k_local=k,
+            k_bulk=k_fp4,
+            k_mid=k_mid,
+            k_hp=k_hp,
+            bulk_codec=StorageCodec.NVFP4,
+            mid_codec=mid_codec,
+            hp_codec=StorageCodec.BF16,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            perm_indices=node.attrs.get("perm_indices", ()),
+            predicted_us=0.0,
+            predicted_snr_db=0.0,
+        )
+        inputs = node.inputs
+        logical = replace(
+            node,
+            kind=MG_OP_LINEAR,
+            attrs={
+                "block_split": True,
+                "block_split_plan": plan,
+                "perm_buf": inputs[1],
+                "w_bulk_buf": inputs[2],
+                "s_bulk_buf": inputs[3],
+                "w_mid_buf": inputs[7] if mid_codec_id >= 0 else inputs[5],
+                "s_mid_buf": inputs[8] if mid_codec_id >= 0 else inputs[6],
+                "w_hp_buf": inputs[9],
+                "softcap": node.f[0],
+            },
+        )
+        # The logical pack and GEMMs are realized by one certified runtime op;
+        # their virtual intermediates must never enter the FX allocation plan.
+        transient = MeshIRGraph([logical], {act.name: act})
+        rewrites += planner.run(transient)
+        pack = transient.nodes[0]
+        if pack.kind == MG_OP_BLOCK_SPLIT_PACK:
+            node.attrs["block_split_plan"] = pack.attrs["block_split_plan"]
+            node.u[2:6] = pack.u[1:5]
+    graph.pass_log.append(f"PassAutoBlockSplitLinear(rewrites={rewrites})")
+
+
 class PassSelectSm120Lowering:
     """Roofline/shape-driven lowering target selector for SM120 literal SASS vs fallback."""
 
@@ -2140,32 +2380,95 @@ class PassSelectSm120Lowering:
                     selected += 1
                 else:
                     node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
-            elif node.kind == SM120_OP_BLOCK_SPLIT_GEMV:
-                m = int(node.u[0])
-                k_total, k_fp4, k_fp8, k_hp, mid_codec_id = (
-                    int(node.u[2]),
-                    int(node.u[3]),
-                    int(node.u[4]),
-                    int(node.u[5]),
-                    int(node.u[6]),
-                )
-                m_ok = (1 <= m <= 4) or (m == -1 and self.config.allow_symbolic_batch)
+            elif node.kind in (SM120_OP_BLOCK_SPLIT_GEMV, SM120_OP_BLOCK_SPLIT_TILED):
+                m, n, k, k_fp4, k_mid, k_hp, mid_codec_id, _ = node.u
+                plan = node.attrs.get("block_split_plan")
+                node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+                if not self.config.enable_block_split_gemv or plan is None:
+                    continue
+                symbolic_m = m == -1 and self.config.allow_symbolic_batch
                 if (
-                    self.config.enable_block_split_gemv
-                    and m_ok
+                    symbolic_m
+                    and node.f[0] == 0.0
+                    and node.attrs["tiled_buffers_ok"]
+                    and (
+                        mid_codec_id == -1
+                        or select_block_split_tc_profile(
+                            BLOCK_SPLIT_TILED_MAX_M + 1,
+                            n,
+                            k_fp4,
+                            k_mid,
+                            k_hp,
+                            mid_codec_id,
+                        )
+                        is not None
+                    )
+                ):
+                    node.kind = SM120_OP_BLOCK_SPLIT_TILED
+                    node.attrs["dynamic_max_tiled_m"] = (
+                        self.config.max_block_split_tiled_m
+                    )
+                    node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
+                    node.numerics = NumericsContract.APPROX_VARIANT
+                elif (
+                    (1 <= m <= 4 or symbolic_m)
                     and mid_codec_id == -1
-                    and k_total <= BLOCK_SPLIT_SASS_MAX_K
-                    and (k_fp4 % 64) == 0
-                    and (k_fp8 % 16) == 0
-                    and (k_hp % 8) == 0
-                    and (k_fp4 + k_fp8 + k_hp) == k_total
+                    and k <= BLOCK_SPLIT_SASS_MAX_K
+                    and k_hp % 8 == 0
+                    and node.f[0] == 0.0
                 ):
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
-                    selected += 1
-                else:
-                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+                elif node.attrs["tiled_buffers_ok"]:
+                    profile = select_block_split_tc_profile(
+                        m, n, k_fp4, k_mid, k_hp, mid_codec_id
+                    )
+                    if profile is not None:
+                        node.kind = SM120_OP_BLOCK_SPLIT_TILED
+                        node.attrs["implementation_profile"] = profile
+                        node.attrs["lowering_target"] = (
+                            LoweringTarget.SM120_CERTIFIED_TC_CUDA
+                        )
+                        node.cert = LoweringCertificate(
+                            node_idx=-1,
+                            workspace_scope_id=profile.recipe_id,
+                            witnesses=(
+                                EquivalenceWitness(
+                                    kind="bounded_rounding",
+                                    rule="sm120_block_split_tc_wire"
+                                    if node.attrs["skip_fwd_fwht"]
+                                    else "sm120_block_split_tc",
+                                    achieved_snr_db=0.0,
+                                    cast_points=("tier_bf16",),
+                                ),
+                            ),
+                        )
+                    elif (
+                        1 <= m <= self.config.max_block_split_tiled_m
+                        and mid_codec_id == -1
+                    ):
+                        node.kind = SM120_OP_BLOCK_SPLIT_TILED
+                        node.attrs["lowering_target"] = (
+                            LoweringTarget.SM120_LITERAL_SASS
+                        )
+                        node.numerics = NumericsContract.APPROX_VARIANT
+                        node.cert = LoweringCertificate(
+                            node_idx=-1,
+                            witnesses=(
+                                EquivalenceWitness(
+                                    kind="approx_variant",
+                                    rule="sm120_block_split_tiled_w4a16_w8a16",
+                                    achieved_snr_db=0.0,
+                                    cast_points=("fwht_bf16", "output_bf16"),
+                                ),
+                            ),
+                        )
+                selected += (
+                    node.attrs["lowering_target"] != LoweringTarget.PYTORCH_FALLBACK
+                )
             else:
-                node.attrs.setdefault("lowering_target", LoweringTarget.PYTORCH_FALLBACK)
+                node.attrs.setdefault(
+                    "lowering_target", LoweringTarget.PYTORCH_FALLBACK
+                )
 
         graph.pass_log.append(f"PassSelectSm120Lowering(selected={selected})")
         return selected
@@ -2312,7 +2615,7 @@ class PassPlanTransientArena:
                 node.cert = replace(
                     node.cert,
                     node_idx=idx,
-                    workspace_scope_id=scope_id,
+                    workspace_scope_id=node.cert.workspace_scope_id or scope_id,
                 )
 
         plan = ArenaSlotPlan(
@@ -2338,6 +2641,7 @@ def run_sm120_ir_pipeline(
     """Execute the complete feed-forward SM120 IR pass pipeline."""
     cfg = config or SasserCompileConfig()
     PassMatchStereotypicalPatterns(cfg).run(graph)
+    _plan_prepacked_block_split(graph, cfg)
     PassCancelOrthogonalTransforms().run(graph)
     PassCancelRedundantCastsAndFills().run(graph)
     PassSelectExecCodomain().run(graph)
@@ -2493,12 +2797,15 @@ def lower_fx_graph_to_sm120_sass(
     matched_gemv = 0
     matched_p2p = 0
     matched_block_split = 0
+    matched_block_split_tiled = 0
     matched_dual_p2p = 0
     matched_post_ffn = 0
     replaced_nodes: list[fx.Node] = []
 
     for ir_node in ir_graph.nodes:
-        if ir_node.attrs.get("lowering_target") != LoweringTarget.SM120_LITERAL_SASS:
+        if ir_node.attrs.get("lowering_target") not in (
+            LoweringTarget.SM120_LITERAL_SASS, LoweringTarget.SM120_CERTIFIED_TC_CUDA
+        ):
             continue
 
         graph_nodes = list(graph.nodes)
@@ -2935,26 +3242,42 @@ def lower_fx_graph_to_sm120_sass(
                 replaced_nodes.append(orig_t_fx)
             matched_gemv += 1
 
-        elif ir_node.kind == SM120_OP_BLOCK_SPLIT_GEMV:
+        elif ir_node.kind in (SM120_OP_BLOCK_SPLIT_GEMV, SM120_OP_BLOCK_SPLIT_TILED):
             bs_name = str(ir_node.attrs.get("fx_node"))
             bs_fx = fx_map.get(bs_name)
             if bs_fx is None:
                 continue
             new_args = tuple(
                 live_fx.get(arg.name, arg) if isinstance(arg, fx.Node) else arg
-                for arg in bs_fx.args
+                for arg in bs_fx.args[:16]
             )
+            tiled = ir_node.kind == SM120_OP_BLOCK_SPLIT_TILED
+            target = torch.ops.vllm_sasser.block_split_gemv_bf16.default
+            kwargs = {}
+            if "dynamic_max_tiled_m" in ir_node.attrs:
+                kwargs["dynamic_max_tiled_m"] = ir_node.attrs["dynamic_max_tiled_m"]
+            elif tiled:
+                target = torch.ops.vllm_sasser.block_split_tiled_bf16.default
+                new_args += (ir_node.f[0],)
+                wire = ir_node.attrs["wire"]
+                if wire is not None:
+                    new_args += (
+                        live_fx.get(wire.packet.name, wire.packet),
+                        wire.codec_id,
+                    )
             with graph.inserting_before(bs_fx):
-                sass_call = graph.call_function(
-                    torch.ops.vllm_sasser.block_split_gemv_bf16.default,
-                    args=new_args,
-                )
-                if "val" in bs_fx.meta:
-                    sass_call.meta["val"] = bs_fx.meta["val"]
+                sass_call = graph.call_function(target, args=new_args, kwargs=kwargs)
+                sass_call.meta = bs_fx.meta.copy()
+                sass_call.meta["lowering_certificate"] = ir_node.cert
+                if "implementation_profile" in ir_node.attrs:
+                    sass_call.meta["implementation_profile"] = ir_node.attrs[
+                        "implementation_profile"
+                    ]
             bs_fx.replace_all_uses_with(sass_call)
             live_fx[bs_name] = sass_call
             replaced_nodes.append(bs_fx)
-            matched_block_split += 1
+            matched_block_split_tiled += int(tiled)
+            matched_block_split += int(not tiled)
 
     # Strip pure mesh::parallel_fork identity markers once IR lowering finishes
     for fx_n in list(graph.nodes):
@@ -2979,6 +3302,7 @@ def lower_fx_graph_to_sm120_sass(
         + matched_gemv
         + matched_p2p
         + matched_block_split
+        + matched_block_split_tiled
         + matched_dual_p2p
         + matched_post_ffn
     )
@@ -2993,6 +3317,7 @@ def lower_fx_graph_to_sm120_sass(
         matched_skinny_gemv=matched_gemv,
         matched_p2p_ar_rmsnorm=matched_p2p,
         matched_block_split_gemv=matched_block_split,
+        matched_block_split_tiled=matched_block_split_tiled,
         matched_dual_p2p_post_ffn=matched_dual_p2p,
         matched_post_ffn_chain=matched_post_ffn,
         pass_log=tuple(ir_graph.pass_log),
@@ -3017,26 +3342,30 @@ def compile_fx_cuda_sass(
 
 
 __all__ = [
-    "ArenaSlotPlan",
-    "LoweringTarget",
     "MG_OP_DUAL_CROSSING_NORM",
+    "SM120_OP_BLOCK_SPLIT_GEMV",
+    "SM120_OP_BLOCK_SPLIT_TILED",
+    "SM120_OP_DUAL_P2P_AR_NORM_POST_FFN",
+    "SM120_OP_FUSED_ADD_RMS_NORM",
+    "SM120_OP_P2P_AR_ADD_RMS_NORM",
+    "SM120_OP_POST_FFN_CHAIN",
+    "SM120_OP_SKINNY_GEMV_BF16",
+    "TILED_BLOCK_SPLIT",
+    "ArenaSlotPlan",
+    "BlockSplitWireInput",
+    "LoweringTarget",
     "PassBuildPartialOrderAndEffects",
     "PassCancelRedundantCastsAndFills",
     "PassCoalesceParallelCollectivesAndNorms",
     "PassMatchStereotypicalPatterns",
     "PassPlanTransientArena",
     "PassSelectSm120Lowering",
-    "SM120_OP_BLOCK_SPLIT_GEMV",
-    "SM120_OP_DUAL_P2P_AR_NORM_POST_FFN",
-    "SM120_OP_FUSED_ADD_RMS_NORM",
-    "SM120_OP_P2P_AR_ADD_RMS_NORM",
-    "SM120_OP_POST_FFN_CHAIN",
-    "SM120_OP_SKINNY_GEMV_BF16",
     "SasserCompileConfig",
     "SasserLoweringReport",
     "ScopedWorkspacePlan",
     "WorkspaceSlotSpec",
     "block_split_gemv_bf16",
+    "block_split_tiled_bf16",
     "compile_fx_cuda_sass",
     "dual_p2p_ar_norm_post_ffn_bf16",
     "dual_p2p_ar_norm_post_ffn_spin_bf16",
@@ -3052,4 +3381,5 @@ __all__ = [
     "tp2_p2p_ar_rmsnorm_bf16",
     "tp2_p2p_ar_rmsnorm_monotonic_spin_bf16",
     "tp2_p2p_ar_rmsnorm_spin_bf16",
+    "verify_block_split_wire_basis",
 ]

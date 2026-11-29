@@ -56,6 +56,12 @@ from mesh_compiler.sm120_runtime import (
     tp2_p2p_ar_rmsnorm_monotonic_spin_bf16,
 )
 
+try:
+    import vllm.distributed.parallel_state  # noqa: F401
+    import vllm.model_executor.layers.parallel_branch  # noqa: F401
+except Exception:
+    pass
+
 # Register mesh/vllm custom ops on torch.ops if running standalone without vLLM init.
 if not hasattr(torch.ops, "mesh") or not hasattr(torch.ops.mesh, "rms_norm"):
 

@@ -16,17 +16,32 @@ import math
 import struct
 import threading
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import torch
 
+from .codec_registry import (
+    IMPLEMENTATION_PROFILES,
+    RAD_FWHT64_BASIS,
+    CostParams,
+    ExecCodomain,
+    ImplementationProfile,
+    KernelScope,
+    NoFeasiblePlanError,
+    from_abi_id,
+)
+from .compiled_plan import ScopedWorkspaceOwner, ScopedWorkspacePlan, WorkspaceSlotSpec
 from .sm120_assembler import AssembledCubin
 from .sm120_block_split_sass import (
     BLOCK_SPLIT_SASS_MAX_K,
     BLOCK_SPLIT_THREADS_PER_CTA,
+    BLOCK_SPLIT_TILED_ROWS,
+    BLOCK_SPLIT_TILED_WARPS,
     BLOCK_SPLIT_WARPS_PER_CTA,
     block_split_smem_row_bytes,
     build_block_split_gemv_bf16_cubin,
+    build_block_split_tiled_sass_cubin,
 )
 from .sm120_glue_sass import (
     GLUE_MAX_H,
@@ -352,6 +367,11 @@ def preload_sm120_kernels(device: torch.device | int | None = None) -> None:
     for m_unroll in (1, 2, 3, 4):
         _KERNEL_CACHE.get_or_load(build_skinny_gemv_bf16_cubin(m_unroll), dev_idx)
         _KERNEL_CACHE.get_or_load(build_block_split_gemv_bf16_cubin(m_unroll), dev_idx)
+    for rows in BLOCK_SPLIT_TILED_ROWS:
+        for softcap in (0.0, 1.0):
+            _KERNEL_CACHE.get_or_load(
+                build_block_split_tiled_sass_cubin(rows, softcap), dev_idx
+            )
     _KERNEL_CACHE.get_or_load(build_moe_nvfp4_fc1_geglu_cubin(), dev_idx)
     _KERNEL_CACHE.get_or_load(build_moe_nvfp4_fc2_reduce_cubin(), dev_idx)
     _KERNEL_CACHE.get_or_load(build_post_ffn_fused_chain_bf16_cubin(), dev_idx)
@@ -668,30 +688,22 @@ def _f32_bits(val: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(val)))[0]
 
 
-@torch.library.custom_op("vllm_sasser::block_split_gemv_bf16", mutates_args=())
-def block_split_gemv_bf16(
-    x: torch.Tensor,
+def _block_split_buffers_ok(
+    x2d: torch.Tensor,
     perm: torch.Tensor,
     w_fp4: torch.Tensor,
     w_fp4_sf: torch.Tensor,
     w_fp4_inv_gscale: torch.Tensor,
     w_fp8: torch.Tensor,
     w_fp8_scale: torch.Tensor,
-    w_mid_codec_data: torch.Tensor,
-    w_mid_codec_scale: torch.Tensor,
     w_hp: torch.Tensor,
     bias: torch.Tensor,
     k_fp4: int,
     k_fp8: int,
     k_hp: int,
-    mid_codec_id: int,
     out_features: int,
-) -> torch.Tensor:
-    """Single-launch SM120 literal-SASS BlockSplit GEMV (M=1..4) with CUTLASS fallback."""
-    orig_shape = x.shape[:-1]
-    k_total = int(x.shape[-1])
-    x2d = x.reshape(-1, k_total)
-    m = int(x2d.shape[0])
+) -> bool:
+    k_total = x2d.shape[-1]
     dev = x2d.device
     fp4_ok = (
         k_fp4 == 0
@@ -756,6 +768,41 @@ def block_split_gemv_bf16(
         and (perm.data_ptr() % 8) == 0
         and perm.numel() == k_total
     )
+    return (
+        _is_raw_bf16_launchable(x2d, expected_device=dev, align_bytes=2)
+        and perm_ok
+        and fp4_ok
+        and fp8_ok
+        and hp_ok
+        and bias_ok
+    )
+
+
+@torch.library.custom_op("vllm_sasser::block_split_gemv_bf16", mutates_args=())
+def block_split_gemv_bf16(
+    x: torch.Tensor,
+    perm: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_fp4_sf: torch.Tensor,
+    w_fp4_inv_gscale: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_fp8_scale: torch.Tensor,
+    w_mid_codec_data: torch.Tensor,
+    w_mid_codec_scale: torch.Tensor,
+    w_hp: torch.Tensor,
+    bias: torch.Tensor,
+    k_fp4: int,
+    k_fp8: int,
+    k_hp: int,
+    mid_codec_id: int,
+    out_features: int,
+    dynamic_max_tiled_m: int | None = None,
+) -> torch.Tensor:
+    """Single-launch SM120 literal-SASS BlockSplit GEMV (M=1..4) with CUTLASS fallback."""
+    orig_shape = x.shape[:-1]
+    k_total = int(x.shape[-1])
+    x2d = x.reshape(-1, k_total)
+    m = int(x2d.shape[0])
     if (
         1 <= m <= 4
         and mid_codec_id == -1
@@ -764,13 +811,22 @@ def block_split_gemv_bf16(
         and (k_fp8 % 16) == 0
         and (k_hp % 8) == 0
         and (k_fp4 + k_fp8 + k_hp) == k_total
-        and is_sm120_cuda_device(dev)
-        and _is_raw_bf16_launchable(x2d, expected_device=dev, align_bytes=2)
-        and perm_ok
-        and fp4_ok
-        and fp8_ok
-        and hp_ok
-        and bias_ok
+        and is_sm120_cuda_device(x2d.device)
+        and _block_split_buffers_ok(
+            x2d,
+            perm,
+            w_fp4,
+            w_fp4_sf,
+            w_fp4_inv_gscale,
+            w_fp8,
+            w_fp8_scale,
+            w_hp,
+            bias,
+            k_fp4,
+            k_fp8,
+            k_hp,
+            out_features,
+        )
     ):
         y = torch.empty((m, out_features), dtype=torch.bfloat16, device=x2d.device)
         grid_x = (out_features + BLOCK_SPLIT_WARPS_PER_CTA - 1) // BLOCK_SPLIT_WARPS_PER_CTA
@@ -804,7 +860,7 @@ def block_split_gemv_bf16(
         )
         return y.reshape(*orig_shape, out_features)
 
-    return torch.ops.sm120.block_split_linear(
+    args = (
         x,
         perm,
         w_fp4,
@@ -822,6 +878,19 @@ def block_split_gemv_bf16(
         mid_codec_id,
         out_features,
     )
+    if (
+        dynamic_max_tiled_m is not None
+        and x.is_contiguous()
+        and block_split_tiled_shape_supported(k_total, k_fp4, k_fp8, k_hp, out_features)
+        and (
+            (1 <= m <= dynamic_max_tiled_m and mid_codec_id == -1)
+            or select_block_split_tc_profile(
+                m, out_features, k_fp4, k_fp8, k_hp, mid_codec_id
+            ) is not None
+        )
+    ):
+        return block_split_tiled_bf16(*args)
+    return torch.ops.sm120.block_split_linear(*args)
 
 
 @block_split_gemv_bf16.register_fake
@@ -842,6 +911,500 @@ def _(
     k_hp: int,
     mid_codec_id: int,
     out_features: int,
+    dynamic_max_tiled_m: int | None = None,
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], out_features), dtype=torch.bfloat16)
+
+
+BLOCK_SPLIT_TILED_MAX_M = 16
+BLOCK_SPLIT_TC_MAX_M = 48
+BLOCK_SPLIT_MAX_N = 262144
+
+_TC_WCODEC_PROFILE = IMPLEMENTATION_PROFILES["sm120_tc_wcodec_gemm_s8_v1"]
+TILED_BLOCK_SPLIT = ImplementationProfile(
+    recipe_id="sm120_tc_block_split_tiled_v1",
+    target="sm120_rtx5090",
+    backend_kind="sm120_certified_tc_cuda",
+    scope=KernelScope.LINEAR_GEMM,
+    admitted_pairs=(
+        ("nvfp4_w_v1", ExecCodomain.MPP_F16),
+        ("fp8_e4m3fn_rowwise", ExecCodomain.MPP_F16),
+        ("bf16", ExecCodomain.MPP_F16),
+        *_TC_WCODEC_PROFILE.admitted_pairs,
+    ),
+    accepted_input_dtypes=("bf16",),
+    m_range=(BLOCK_SPLIT_TILED_MAX_M + 1, BLOCK_SPLIT_TC_MAX_M),
+    supports_softcap=True,
+    cudagraph_safe=True,
+    cost=CostParams(peak_tflops=190.0, bw_gBps=1790.0, alpha_us=3.5),
+)
+
+
+def block_split_tiled_shape_supported(
+    k: int, k_fp4: int, k_mid: int, k_hp: int, n: int
+) -> bool:
+    return (
+        0 < k <= (1 << 31) - 256
+        and 0 < n <= BLOCK_SPLIT_MAX_N
+        and min(k_fp4, k_mid, k_hp) >= 0
+        and k == k_fp4 + k_mid + k_hp
+        and k_fp4 % 64 == k_mid % 16 == 0
+    )
+
+
+def select_block_split_tc_profile(
+    m: int, n: int, k_fp4: int, k_mid: int, k_hp: int, mid_codec_id: int
+) -> ImplementationProfile | None:
+    """Admit only geometries and codec/codomain pairs served by the native ABI."""
+    m_lo, m_hi = TILED_BLOCK_SPLIT.m_range
+    if not m_lo <= m <= m_hi or (k_fp4 and n % 32) or (k_mid and n % 16) or k_hp % 8:
+        return None
+    if mid_codec_id == -1:
+        return TILED_BLOCK_SPLIT
+    if not 0 < k_mid <= 12224 or k_mid % 64 or mid_codec_id < 0:
+        return None
+    try:
+        definition = from_abi_id(mid_codec_id, "sm120_wcodec_cu")
+    except ValueError:
+        return None
+    pair = (definition.canonical_id, ExecCodomain.MPP_I8)
+    return TILED_BLOCK_SPLIT if pair in _TC_WCODEC_PROFILE.admitted_pairs else None
+
+
+@lru_cache(maxsize=128)
+def _block_split_tc_workspace(
+    m: int, n: int, k_fp4: int, k_mid: int, k_hp: int, wcodec: bool, softcap: bool
+) -> ScopedWorkspacePlan:
+    sizes = {
+        "bulk": m * k_fp4 // 2,
+        "bulk_scale": 128 * k_fp4 // 16,
+        "mid": m * k_mid * 2,
+        "mid_quant": m * k_mid,
+        "mid_scale": m * 4 if k_mid else 0,
+        "mid_amax": m * 4 if k_mid and not wcodec else 0,
+        "hp": m * k_hp * 2,
+        "mid_output": m * n * 2 if k_fp4 and k_mid and not wcodec else 0,
+        "softcap": m * n * 4 if softcap else 0,
+    }
+    offset = 0
+    slots: list[WorkspaceSlotSpec] = []
+    for name, size in sizes.items():
+        if size:
+            offset = (offset + 255) & ~255
+            slots.append(
+                WorkspaceSlotSpec(len(slots), offset, size, value_names=(name,))
+            )
+            offset += size
+    return ScopedWorkspacePlan(
+        scope_id=TILED_BLOCK_SPLIT.recipe_id,
+        stream_key="current",
+        capture_safe=True,
+        total_bytes=offset,
+        slots=tuple(slots),
+    )
+
+
+def block_split_wire_packet_bytes(k_mid: int, wire_codec_id: int) -> int:
+    definition = from_abi_id(wire_codec_id, "sm120_wcodec_wire_cu")
+    return k_mid // definition.block_elems * definition.block_bytes
+
+
+def _run_block_split_tc(
+    x: torch.Tensor,
+    perm: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_fp4_sf: torch.Tensor,
+    w_fp4_inv_gscale: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_fp8_scale: torch.Tensor,
+    w_mid_codec_data: torch.Tensor,
+    w_mid_codec_scale: torch.Tensor,
+    w_hp: torch.Tensor,
+    bias: torch.Tensor,
+    k_fp4: int,
+    k_mid: int,
+    k_hp: int,
+    mid_codec_id: int,
+    y: torch.Tensor,
+    softcap: float,
+    wire_packet: torch.Tensor | None,
+    wire_codec_id: int,
+) -> None:
+    from vllm.v1.attention.ops.sm120_block_matmul import _get_split_lib, _get_wcodec_lib
+
+    m, k = x.shape
+    n = y.shape[1]
+    wcodec = mid_codec_id >= 0
+    plan = _block_split_tc_workspace(m, n, k_fp4, k_mid, k_hp, wcodec, softcap > 0)
+    owner = ScopedWorkspaceOwner()
+    views = owner.slot_views(
+        plan, device=x.device, stream_key=owner.default_stream_key(x.device)
+    )
+    scratch = {slot.value_names[0]: views[slot.slot_id] for slot in plan.slots}
+
+    def ptr(name: str) -> int:
+        return scratch[name].data_ptr() if name in scratch else 0
+
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    if wire_packet is None or k_fp4 or k_hp:
+        lib = _get_split_lib()
+        args = (
+            ptr("mid"),
+            0 if wcodec else ptr("mid_quant"),
+            0,
+            ptr("hp"),
+            ptr("mid_amax"),
+            ptr("mid_scale"),
+            m,
+            k,
+            k_fp4,
+            k_mid,
+            k_hp,
+            stream,
+        )
+        if k_fp4:
+            rc = lib.sm120_block_split_rowwise_direct_fp4_bf16(
+                x.data_ptr(),
+                perm.data_ptr(),
+                ptr("bulk"),
+                ptr("bulk_scale"),
+                w_fp4_inv_gscale.data_ptr(),
+                *args,
+            )
+        else:
+            rc = lib.sm120_block_split_rowwise_bf16(
+                x.data_ptr(), perm.data_ptr(), 0, *args
+            )
+        if rc:
+            raise RuntimeError(f"SM120 BlockSplit preparation failed (rc={rc})")
+
+    if k_fp4:
+        torch.ops._C.cutlass_scaled_fp4_mm(
+            y,
+            scratch["bulk"].view(m, k_fp4 // 2),
+            w_fp4,
+            scratch["bulk_scale"].view(torch.float8_e4m3fn).view(128, k_fp4 // 16),
+            w_fp4_sf.view(torch.float8_e4m3fn).view(-1, k_fp4 // 16),
+            w_fp4_inv_gscale.view(-1)[1:2],
+        )
+
+    if wcodec:
+        wlib = _get_wcodec_lib()
+        if wire_packet is None:
+            rc = wlib.sm120_act_fwht64_quant_s8_bf16(
+                ptr("mid"),
+                ptr("mid_quant"),
+                ptr("mid_scale"),
+                m,
+                k_mid,
+                stream,
+            )
+        else:
+            rc = wlib.sm120_wire_had64_pkt_to_s8(
+                wire_codec_id,
+                wire_packet.data_ptr(),
+                ptr("mid_quant"),
+                ptr("mid_scale"),
+                m,
+                k_mid,
+                stream,
+            )
+        if rc:
+            raise RuntimeError(f"SM120 BlockSplit mid quantization failed (rc={rc})")
+        rc = wlib.sm120_wcodec_gemm_s8(
+            mid_codec_id,
+            int(k_fp4 > 0),
+            ptr("mid_quant"),
+            ptr("mid_scale"),
+            w_mid_codec_data.data_ptr(),
+            w_mid_codec_scale.data_ptr(),
+            y.data_ptr(),
+            m,
+            n,
+            k_mid,
+            stream,
+        )
+        if rc:
+            raise RuntimeError(f"SM120 BlockSplit wcodec GEMM failed (rc={rc})")
+    elif k_mid:
+        y_mid = scratch["mid_output"].view(torch.bfloat16).view(m, n) if k_fp4 else y
+        torch.ops.aten._scaled_mm.out(
+            scratch["mid_quant"].view(torch.float8_e4m3fn).view(m, k_mid),
+            w_fp8.t(),
+            scratch["mid_scale"].view(torch.float32).view(m, 1),
+            w_fp8_scale.view(1, n),
+            out_dtype=torch.bfloat16,
+            out=y_mid,
+        )
+        if k_fp4:
+            y.add_(y_mid)
+
+    if k_hp:
+        hp = scratch["hp"].view(torch.bfloat16).view(m, k_hp)
+        if k_fp4 or k_mid:
+            torch.addmm(y, hp, w_hp.t(), out=y)
+        else:
+            torch.mm(hp, w_hp.t(), out=y)
+    if bias.numel():
+        y.add_(bias.view(n))
+    if softcap:
+        scores = scratch["softcap"].view(torch.float32).view(m, n)
+        scores.copy_(y)
+        scores.div_(softcap).tanh_().mul_(softcap)
+        y.copy_(scores)
+
+
+def _ref_block_split_tiled(
+    x: torch.Tensor,
+    perm: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_fp4_sf: torch.Tensor,
+    w_fp4_inv_gscale: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_fp8_scale: torch.Tensor,
+    w_hp: torch.Tensor,
+    bias: torch.Tensor,
+    k_fp4: int,
+    k_mid: int,
+    k_hp: int,
+    n: int,
+    softcap: float,
+) -> torch.Tensor:
+    act = x.index_select(-1, perm.long()).float()
+    y = act.new_zeros((*act.shape[:-1], n))
+    if k_fp4:
+        mask = RAD_FWHT64_BASIS.rad_sign_mask
+        signs = act.new_tensor([1 - 2 * ((mask >> i) & 1) for i in range(64)])
+        bulk = act[..., :k_fp4].unflatten(-1, (-1, 64)) * signs
+        for stride in (1, 2, 4, 8, 16, 32):
+            lo, hi = bulk.reshape(*bulk.shape[:-1], -1, 2, stride).unbind(-2)
+            bulk = torch.stack((lo + hi, lo - hi), dim=-2).flatten(-3)
+        bulk = (bulk.flatten(-2) * 0.125).to(torch.bfloat16).float()
+
+        lut = act.new_tensor(
+            [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6]
+        )
+        weights = lut[torch.stack((w_fp4 & 15, w_fp4 >> 4), dim=-1).long()].flatten(1)
+        rows = torch.arange(n)[:, None]
+        blocks = torch.arange(k_fp4 // 64)[None, :]
+        sf_offset = ((rows // 128) * (k_fp4 // 64) + blocks) * 512
+        sf_offset += (rows % 32) * 16 + ((rows % 128) // 32) * 4
+        sf_bytes = w_fp4_sf.view(torch.uint8).flatten()
+        sf = sf_bytes[sf_offset[..., None] + torch.arange(4)]
+        sf = (
+            sf.view(torch.float8_e4m3fn).float().flatten(1).repeat_interleave(16, dim=1)
+        )
+        y.add_((bulk @ (weights * sf).t()) * w_fp4_inv_gscale.flatten()[:2].prod())
+    if k_mid:
+        mid = act[..., k_fp4 : k_fp4 + k_mid] @ w_fp8.float().t()
+        y.add_(mid * w_fp8_scale.reshape(n))
+    if k_hp:
+        y.add_(act[..., -k_hp:] @ w_hp.float().t())
+    if bias.numel():
+        y.add_(bias.reshape(n))
+    if softcap:
+        y.div_(softcap).tanh_().mul_(softcap)
+    return y.to(torch.bfloat16)
+
+
+@torch.library.custom_op("vllm_sasser::block_split_tiled_bf16", mutates_args=())
+def block_split_tiled_bf16(
+    x: torch.Tensor,
+    perm: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_fp4_sf: torch.Tensor,
+    w_fp4_inv_gscale: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_fp8_scale: torch.Tensor,
+    w_mid_codec_data: torch.Tensor,
+    w_mid_codec_scale: torch.Tensor,
+    w_hp: torch.Tensor,
+    bias: torch.Tensor,
+    k_fp4: int,
+    k_fp8: int,
+    k_hp: int,
+    mid_codec_id: int,
+    out_features: int,
+    softcap: float = 0.0,
+    wire_packet: torch.Tensor | None = None,
+    wire_codec_id: int = 0,
+) -> torch.Tensor:
+    """Run literal SASS at M<=16 and the scoped tensor-core recipe at M=17..48."""
+    k = x.shape[-1]
+    m = math.prod(x.shape[:-1])
+    tc_profile = select_block_split_tc_profile(
+        m, out_features, k_fp4, k_fp8, k_hp, mid_codec_id
+    )
+    if (
+        x.dtype != torch.bfloat16
+        or not 1 <= m <= BLOCK_SPLIT_TC_MAX_M
+        or not block_split_tiled_shape_supported(k, k_fp4, k_fp8, k_hp, out_features)
+        or not valid_block_split_softcap(softcap)
+    ):
+        raise NoFeasiblePlanError(
+            "Unsupported tiled BlockSplit shape, dtype or softcap"
+        )
+    if x.device.type == "cpu" and mid_codec_id == -1 and wire_packet is None:
+        return _ref_block_split_tiled(
+            x,
+            perm,
+            w_fp4,
+            w_fp4_sf,
+            w_fp4_inv_gscale,
+            w_fp8,
+            w_fp8_scale,
+            w_hp,
+            bias,
+            k_fp4,
+            k_fp8,
+            k_hp,
+            out_features,
+            softcap,
+        )
+    if not x.is_contiguous() or not is_sm120_cuda_device(x.device):
+        raise NoFeasiblePlanError(
+            "Tiled BlockSplit requires contiguous SM120 BF16 input"
+        )
+    if bias.numel() and tuple(bias.shape) not in ((out_features,), (1, out_features)):
+        raise NoFeasiblePlanError("Tiled BlockSplit requires a per-column bias")
+    x2d = x.view(m, k)
+    if not _block_split_buffers_ok(
+        x2d,
+        perm,
+        w_fp4,
+        w_fp4_sf,
+        w_fp4_inv_gscale,
+        w_fp8,
+        w_fp8_scale,
+        w_hp,
+        bias,
+        k_fp4,
+        k_fp8 if mid_codec_id == -1 else 0,
+        k_hp,
+        out_features,
+    ):
+        raise NoFeasiblePlanError("Unsupported tiled BlockSplit buffer layout")
+    if wire_packet is not None and (
+        mid_codec_id < 0
+        or wire_codec_id not in (1, 2, 3)
+        or wire_packet.dtype != torch.uint8
+        or wire_packet.device != x.device
+        or not wire_packet.is_contiguous()
+        or wire_packet.data_ptr() % 4
+        or wire_packet.numel()
+        != m * block_split_wire_packet_bytes(k_fp8, wire_codec_id)
+    ):
+        raise NoFeasiblePlanError("Unsupported tiled BlockSplit wire packet layout")
+    if m <= BLOCK_SPLIT_TILED_MAX_M:
+        if mid_codec_id != -1:
+            raise NoFeasiblePlanError("Tiled BlockSplit SASS requires an FP8 mid tier")
+        rows = next(r for r in BLOCK_SPLIT_TILED_ROWS if r >= min(8, m))
+        cubin = build_block_split_tiled_sass_cubin(rows, float(softcap > 0))
+        y = x.new_empty((m, out_features))
+        params: dict[str, int | float] = {
+            "p_x": x.data_ptr(),
+            "p_perm": perm.data_ptr(),
+            "p_y": y.data_ptr(),
+            "p_w_fp4": w_fp4.data_ptr(),
+            "p_w_fp4_sf": w_fp4_sf.data_ptr(),
+            "p_w_fp4_inv_gscale": w_fp4_inv_gscale.data_ptr(),
+            "p_w_fp8": w_fp8.data_ptr(),
+            "p_w_fp8_scale": w_fp8_scale.data_ptr(),
+            "p_w_hp": w_hp.data_ptr(),
+            "p_bias": bias.data_ptr(),
+            "n_out": out_features,
+            "k_fp4": k_fp4,
+            "k_fp8": k_fp8,
+            "k_hp": k_hp,
+            "k_total": k,
+            "m": m,
+            "has_bias": int(bias.numel() > 0),
+        }
+        if softcap:
+            params.update(softcap=softcap, inv_softcap=1.0 / softcap)
+        device_index = x.device.index
+        assert device_index is not None
+        _KERNEL_CACHE.launch(
+            cubin,
+            device_index,
+            grid=(
+                (out_features + BLOCK_SPLIT_TILED_WARPS - 1) // BLOCK_SPLIT_TILED_WARPS,
+                (m + rows - 1) // rows,
+                1,
+            ),
+            block=(BLOCK_SPLIT_TILED_WARPS * 32, 1, 1),
+            param_values=params,
+        )
+    else:
+        if tc_profile is None:
+            raise NoFeasiblePlanError(
+                "No certified SM120 tensor-core BlockSplit recipe"
+            )
+        if mid_codec_id >= 0:
+            payload = (32, 0, 48, 64)[mid_codec_id]
+            blocks = k_fp8 // 64
+            if (
+                w_mid_codec_data.dtype != torch.uint8
+                or w_mid_codec_data.shape != (out_features, blocks, payload)
+                or w_mid_codec_scale.dtype != torch.float16
+                or w_mid_codec_scale.shape != (out_features, blocks)
+                or any(
+                    t.device != x.device or not t.is_contiguous() or t.data_ptr() % 4
+                    for t in (w_mid_codec_data, w_mid_codec_scale)
+                )
+            ):
+                raise NoFeasiblePlanError("Unsupported SM120 wcodec weight layout")
+        y = x.new_empty((m, out_features))
+        with torch.cuda.device(x.device):
+            _run_block_split_tc(
+                x2d,
+                perm,
+                w_fp4,
+                w_fp4_sf,
+                w_fp4_inv_gscale,
+                w_fp8,
+                w_fp8_scale,
+                w_mid_codec_data,
+                w_mid_codec_scale,
+                w_hp,
+                bias,
+                k_fp4,
+                k_fp8,
+                k_hp,
+                mid_codec_id,
+                y,
+                softcap,
+                wire_packet,
+                wire_codec_id,
+            )
+    return y.view(*x.shape[:-1], out_features)
+
+
+def valid_block_split_softcap(softcap: float) -> bool:
+    return softcap == 0.0 or 2.0**-126 <= softcap <= 2.0**127
+
+
+@block_split_tiled_bf16.register_fake
+def _(
+    x: torch.Tensor,
+    perm: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_fp4_sf: torch.Tensor,
+    w_fp4_inv_gscale: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_fp8_scale: torch.Tensor,
+    w_mid_codec_data: torch.Tensor,
+    w_mid_codec_scale: torch.Tensor,
+    w_hp: torch.Tensor,
+    bias: torch.Tensor,
+    k_fp4: int,
+    k_fp8: int,
+    k_hp: int,
+    mid_codec_id: int,
+    out_features: int,
+    softcap: float = 0.0,
+    wire_packet: torch.Tensor | None = None,
+    wire_codec_id: int = 0,
 ) -> torch.Tensor:
     return x.new_empty((*x.shape[:-1], out_features), dtype=torch.bfloat16)
 

@@ -9,7 +9,7 @@ grouped_gemm2 + finalize_reduce) into TWO pure-Python emitted SM120 ELF64 cubins
   1. ``sass_moe_nvfp4_fc1_geglu``:
      - Grid: ``(ceil(I / 8), topk, M)``, Block: ``(256, 1, 1)`` (8 warps/CTA).
      - Dynamic SMEM: ``align64(H) * 2`` bytes (e.g. 5,632 B for Gemma-4 H=2816).
-     - Immediately exits on remote experts (EP filtering via ``local_e = global_e - ep_start``).
+     - Exits on remote experts (EP filtering via ``local_e = global_e - ep_start``).
      - Cooperatively caches ``X[m, 0..H-1]`` BF16 in SMEM once per CTA.
      - Each warp computes BOTH ``up[i]`` (``w13`` row ``i``) and ``gate[i]``
        (``w13`` row ``i + I``, matching FlashInfer's ``reorder_w1w3_to_w3w1`` layout)
@@ -31,10 +31,48 @@ grouped_gemm2 + finalize_reduce) into TWO pure-Python emitted SM120 ELF64 cubins
 from __future__ import annotations
 
 import struct
+from dataclasses import dataclass
+from enum import Enum
 from functools import lru_cache
 
+import torch
+
+from .codec_registry import (
+    DataDomain,
+    EffectSpec,
+    EquivalenceWitness,
+    ExecCodomain,
+    LoweringCertificate,
+    MemScope,
+    NoFeasiblePlanError,
+    NumericsContract,
+    ShardSpec,
+    StorageCodec,
+    WorkloadContract,
+)
+from .compiled_plan import (
+    CompiledOpPlan,
+    ScopedWorkspaceOwner,
+    ScopedWorkspacePlan,
+    WorkspaceSlotSpec,
+)
+from .numerics_ir import (
+    MG_BUF_TRANSIENT,
+    MG_BUF_WEIGHT,
+    MG_DTYPE_BF16,
+    MG_DTYPE_F32,
+    MG_DTYPE_I32,
+    MG_OP_ELEMENTWISE,
+    MG_OP_MOE_GROUPED_WCODEC,
+    MG_OP_MOE_ROUTE_BUCKET,
+    MG_OP_QUANT_MATERIALIZE,
+    IRNode,
+    IRValue,
+    MeshIRGraph,
+)
 from .sm120_assembler import AssembledCubin, KernelParam, SasserProgram
 from .sm120_isa import (
+    PT,
     RZ,
     SM120_DESC_CBANK_OFFSET,
     SM120_RESERVED_SMEM_BYTES,
@@ -206,7 +244,7 @@ def build_moe_nvfp4_fc1_geglu_cubin() -> AssembledCubin:
     # UR4 = dynamic smem base, UR6:UR7 = global descriptor
     # R0 = tid, R1 = ctaid.x, R2 = warp_id, R3 = lane
     # R4 = i_idx, R5 = h_dim, R6 = i_dim, R7 = topk
-    # R8 = slot (m * topk + k), R9 = local_e, R10 = m_idx, R11 = num_k_tiles (h_dim >> 6)
+    # R8 = slot (m * topk + k), R9 = local_e, R10 = m_idx, R11 = h_dim >> 6
     # R12 = acc_up, R13 = acc_gate
     # R16..R19 = X SMEM LDS.128 (8 BF16s)
     # R20..R23 = w_up, sf_up, w_gate, sf_gate
@@ -232,7 +270,8 @@ def build_moe_nvfp4_fc1_geglu_cubin() -> AssembledCubin:
     prog.emit(insn_ldc(41, prog.cbank_off("ep_start")))
     prog.emit(insn_iadd_reg(9, 9, 41, neg_b=True))  # R9 = local_e = global_e - ep_start
     prog.emit(insn_ldc(42, prog.cbank_off("num_local_experts")))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 9, 42))  # unsigned GE catches negative too!
+    # Unsigned GE also catches negative local expert IDs.
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 9, 42))
     prog.emit(insn_exit(pred=0))
 
     prog.emit(insn_shf_r_u32(2, 0, 5))  # R2 = warp_id (0..7)
@@ -499,7 +538,7 @@ def build_moe_nvfp4_fc2_reduce_cubin() -> AssembledCubin:
     # UR4 = dynamic smem base, UR6:UR7 = global descriptor
     # R0 = tid, R1 = ctaid.x, R2 = warp_id, R3 = lane
     # R4 = h_idx, R5 = h_dim, R6 = i_dim, R7 = topk
-    # R8 = k_iter (0..topk-1), R9 = m_idx, R10 = slot (m*topk + k), R11 = num_k_tiles (I >> 6)
+    # R8 = k_iter, R9 = m_idx, R10 = slot (m * topk + k), R11 = I >> 6
     # R12 = acc_out (across all local experts), R13 = acc_k (current expert)
     # R14 = local_e, R15 = h_sf_row_off (constant for this warp across all experts!)
     # R16..R19 = SMEM inter LDS.128
@@ -707,11 +746,1176 @@ def build_moe_nvfp4_fc2_reduce_cubin() -> AssembledCubin:
     return prog.assemble()
 
 
+MOE_SASS_MAX_POST_ROWS = 96
+_MOE_TILE_ROWS = 8
+_MOE_TILE_WORDS = 2 + _MOE_TILE_ROWS
+_MOE_PANEL_K = 2048
+_MOE_MAX_TOPK = 64
+_MOE_MAX_LOCAL_EXPERTS = 4096
+
+
+def _emit_smem_base(prog: SasserProgram) -> None:
+    prog.emit(insn_s2ur(5, SpecialReg.CGA_CTA_ID))
+    prog.emit(insn_umov_imm(4, SM120_RESERVED_SMEM_BYTES))
+    prog.emit(insn_ulea(4, 5, 4, 0x18))
+
+
+@lru_cache(maxsize=1)
+def build_moe_route_bucket_cubin() -> AssembledCubin:
+    """Pack tiles in first-slot order, preserving every original slot index."""
+    prog = SasserProgram(
+        name="sass_moe_route_bucket",
+        params=[
+            KernelParam("p_ids", "u64"),
+            KernelParam("p_tiles", "u64"),
+            KernelParam("p_num_tiles", "u64"),
+            KernelParam("num_slots", "u32"),
+            KernelParam("ep_start", "u32"),
+            KernelParam("num_experts", "u32"),
+        ],
+        required_block_dim=(MOE_SASS_THREADS_PER_CTA, 1, 1),
+    )
+    prog.emit(insn_ldcu(6, SM120_DESC_CBANK_OFFSET, width=MemWidth.B64))
+    _emit_smem_base(prog)
+    prog.emit(insn_s2r(0, SpecialReg.TID_X))
+    prog.emit(insn_ldc(1, prog.cbank_off("num_slots")))
+    prog.emit(insn_ldc(2, prog.cbank_off("num_experts")))
+    prog.emit(insn_ldc(3, prog.cbank_off("ep_start")))
+    prog.emit(insn_ldc(16, prog.cbank_off("p_ids"), width=MemWidth.B64))
+    prog.emit(insn_imad_imm(4, 1, 4, RZ))
+    prog.emit(insn_lea_ur(4, 4, 4, 0))
+
+    # Shared layout: flattened IDs, then one packed (tile + 1, count) per expert.
+    for label, bound in (("init_ids", 1), ("init_heads", 2)):
+        prog.emit(insn_mov_reg(5, 0))
+        prog.emit(insn_bssy(f"{label}_reconv"))
+        prog.label(label)
+        prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 5, bound))
+        prog.emit(insn_bra(f"{label}_done", pred=0))
+        prog.emit(insn_imad_imm(6, 5, 4, 4 if bound == 2 else RZ))
+        if bound == 1:
+            prog.emit(insn_imad_wide_u32_imm(18, 5, 4, 16))
+            prog.emit(insn_ldg_e(7, 18, 6, width=MemWidth.B32))
+            prog.emit(insn_lea_ur(6, 6, 4, 0))
+        prog.emit(insn_sts_reg(6, 7 if bound == 1 else RZ))
+        prog.emit(insn_iadd_imm(5, 5, MOE_SASS_THREADS_PER_CTA))
+        prog.emit(insn_bra(label))
+        prog.label(f"{label}_done")
+        prog.emit(insn_bsync())
+        prog.label(f"{label}_reconv")
+    prog.emit(insn_bar_sync(0))
+    prog.emit(insn_isetp_u32_imm(0, CmpOp.NE, 0, 0))
+    prog.emit(insn_exit(pred=0))
+
+    prog.emit(insn_mov_imm(5, 0))  # slot
+    prog.emit(insn_mov_imm(8, 0))  # active tiles
+    prog.emit(insn_ldc(20, prog.cbank_off("p_tiles"), width=MemWidth.B64))
+    prog.label("bucket_next_slot")
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 5, 1))
+    prog.emit(insn_bra("bucket_done", pred=0))
+    prog.emit(insn_imad_imm(6, 5, 4, RZ))
+    prog.emit(insn_lea_ur(6, 6, 4, 0))
+    prog.emit(insn_lds_reg(7, 6))
+    prog.emit(insn_iadd_reg(7, 7, 3, neg_b=True))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 7, 2))
+    prog.emit(insn_bra("bucket_skip", pred=0))
+    prog.emit(insn_imad_imm(9, 7, 4, 4))
+    prog.emit(insn_lds_reg(10, 9))
+    prog.emit(insn_lop3_and_imm(11, 10, 15))
+    prog.emit(insn_isetp_u32_imm(0, CmpOp.EQ, 10, 0))
+    prog.emit(insn_bra("bucket_new_tile", pred=0))
+    prog.emit(insn_isetp_u32_imm(0, CmpOp.EQ, 11, _MOE_TILE_ROWS))
+    prog.emit(insn_bra("bucket_new_tile", pred=0))
+    prog.emit(insn_shf_r_u32(12, 10, 4))
+    prog.emit(insn_iadd_imm(12, 12, -1))
+    prog.emit(insn_imad_wide_u32_imm(22, 12, 4 * _MOE_TILE_WORDS, 20))
+    prog.emit(insn_bra("bucket_append"))
+    prog.label("bucket_new_tile")
+    prog.emit(insn_mov_reg(12, 8))
+    prog.emit(insn_iadd_imm(8, 8, 1))
+    prog.emit(insn_mov_imm(11, 0))
+    prog.emit(insn_imad_wide_u32_imm(22, 12, 4 * _MOE_TILE_WORDS, 20))
+    prog.emit(insn_stg_e(22, 7, 6, width=MemWidth.B32))
+    prog.label("bucket_append")
+    prog.emit(insn_imad_wide_u32_imm(24, 11, 4, 22))
+    prog.emit(insn_stg_e(24, 5, 6, width=MemWidth.B32, offset=8))
+    prog.emit(insn_iadd_imm(11, 11, 1))
+    prog.emit(insn_stg_e(22, 11, 6, width=MemWidth.B32, offset=4))
+    prog.emit(insn_iadd_imm(12, 12, 1))
+    prog.emit(insn_imad_imm(10, 12, 16, 11))
+    prog.emit(insn_sts_reg(9, 10))
+    prog.label("bucket_skip")
+    prog.emit(insn_iadd_imm(5, 5, 1))
+    prog.emit(insn_bra("bucket_next_slot"))
+
+    prog.label("bucket_done")
+    prog.emit(insn_ldc(22, prog.cbank_off("p_num_tiles"), width=MemWidth.B64))
+    prog.emit(insn_stg_e(22, 8, 6, width=MemWidth.B32))
+    prog.emit(insn_exit())
+    return prog.assemble()
+
+
+def _emit_grouped_weight_decode(prog: SasserProgram, row: int, pairs: int) -> None:
+    """Decode packed weights and one CUTLASS scale into registers shared by slots."""
+    packed, scales = 16 + 2 * row, 17 + 2 * row
+    scale, weights = 42 + row, 48 + 8 * row
+    prog.emit(
+        insn_ldg_e(
+            packed, 32 + 4 * row, 6, width=MemWidth.B32 if pairs == 4 else MemWidth.U8
+        )
+    )
+    prog.emit(insn_ldg_e(scales, 34 + 4 * row, 6, width=MemWidth.B32))
+    prog.emit(insn_f2fp_f16_e4m3(40, scales, hi_half=False))
+    prog.emit(insn_f2fp_f16_e4m3(41, scales, hi_half=True))
+    prog.emit(insn_fsel(40, 41, 40, 3))
+    prog.emit(insn_hadd2_f32_cvt(41, 40, hi_half=False))
+    prog.emit(insn_hadd2_f32_cvt(scale, 40, hi_half=True))
+    prog.emit(insn_fsel(scale, scale, 41, 4))
+    for pair in range(pairs):
+        source = packed
+        if pair:
+            prog.emit(insn_shf_r_u32(40, packed, 8 * pair))
+            source = 40
+        prog.emit(insn_f2fp_f16_e2m1(41, source))
+        prog.emit(insn_hadd2_f32_cvt(weights + 2 * pair, 41, hi_half=False))
+        prog.emit(insn_hadd2_f32_cvt(weights + 2 * pair + 1, 41, hi_half=True))
+
+
+def _emit_grouped_panel_dot(prog: SasserProgram, *, fc1: bool, pairs: int) -> None:
+    label = f"dot_{pairs}x"
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 11, 10))
+    prog.emit(insn_bra(f"{label}_done", pred=0))
+
+    # Recompute packed weight, scale and SMEM cursors for this section of the panel.
+    prog.emit(insn_shf_r_u32(13, 1, 3) if pairs == 4 else insn_mov_imm(13, 0))
+    prog.emit(insn_iadd_reg(14, 11, 13))
+    prog.emit(insn_imad_imm(13, 1, pairs, RZ))
+    prog.emit(insn_imad_imm(13, 11, 32, 13))
+    for row in range(2 if fc1 else 1):
+        prog.emit(insn_imad_wide_u32_imm(32 + 4 * row, 13, 1, 24 + 4 * row))
+        prog.emit(insn_imad_wide_u32_imm(34 + 4 * row, 14, 512, 26 + 4 * row))
+    prog.emit(insn_iadd_reg(15, 11, 8, neg_b=True))
+    prog.emit(insn_imad_imm(15, 15, 128, RZ))
+    prog.emit(insn_imad_imm(15, 1, 4 * pairs, 15))
+    prog.emit(insn_lea_ur(15, 15, 4, 0))
+    prog.emit(insn_shf_r_u32(13, 1, 1 if pairs == 4 else 3))
+    prog.emit(insn_lop3_and_imm(13, 13, 3))
+    prog.emit(insn_isetp_u32_imm(3, CmpOp.GE, 13, 2))
+    prog.emit(insn_lop3_and_imm(13, 13, 1))
+    prog.emit(insn_isetp_u32_imm(4, CmpOp.NE, 13, 0))
+
+    prog.label(label)
+    for row in range(2 if fc1 else 1):
+        _emit_grouped_weight_decode(prog, row, pairs)
+    prog.emit(insn_mov_reg(19, 15))
+    for slot in range(_MOE_TILE_ROWS):
+        if slot:
+            prog.emit(insn_isetp_u32_imm(0, CmpOp.LE, 3, slot))
+            prog.emit(insn_bra(f"{label}_advance", pred=0))
+            prog.emit(insn_iadd_reg(19, 19, 7))
+        prog.emit(
+            insn_lds_reg(20, 19, width=MemWidth.B128 if pairs == 4 else MemWidth.B32)
+        )
+        prog.emit(insn_mov_imm(44, 0))
+        if fc1:
+            prog.emit(insn_mov_imm(45, 0))
+        for pair in range(pairs):
+            prog.emit(insn_prmt_imm(46, 20 + pair, 0x1044, RZ))
+            prog.emit(insn_prmt_imm(47, 20 + pair, 0x3244, RZ))
+            for row in range(2 if fc1 else 1):
+                w, dot = 48 + 8 * row + 2 * pair, 44 + row
+                if pairs == 1:
+                    prog.emit(insn_fmul(dot, 46, w))
+                else:
+                    prog.emit(insn_ffma(dot, 46, w, dot))
+                prog.emit(insn_ffma(dot, 47, w + 1, dot))
+        for row in range(2 if fc1 else 1):
+            acc = 80 + 8 * row + slot
+            prog.emit(insn_ffma(acc, 44 + row, 42 + row, acc))
+    prog.label(f"{label}_advance")
+    for row in range(2 if fc1 else 1):
+        prog.emit(insn_iadd64_imm(32 + 4 * row, 32 + 4 * row, 32 * pairs))
+        prog.emit(insn_iadd64_imm(34 + 4 * row, 34 + 4 * row, 512 * pairs))
+    prog.emit(insn_iadd_imm(15, 15, 128 * pairs))
+    prog.emit(insn_iadd_imm(11, 11, pairs))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 11, 10))
+    prog.emit(insn_bra(label, pred=0))
+    prog.label(f"{label}_done")
+
+
+def _build_moe_nvfp4_grouped_cubin(*, fc1: bool) -> AssembledCubin:
+    ptrs = ["p_in", "p_out", "p_tiles", "p_num_tiles", "p_w", "p_sf"]
+    if fc1:
+        ptrs += ["p_alpha", "p_gscale"]
+    prog = SasserProgram(
+        name="sass_moe_nvfp4_grouped_fc1_geglu"
+        if fc1
+        else "sass_moe_nvfp4_grouped_fc2",
+        params=[KernelParam(name, "u64") for name in ptrs]
+        + [
+            KernelParam("in_dim", "u32"),
+            KernelParam("out_dim", "u32"),
+            KernelParam("sf_expert_stride", "u32"),
+            KernelParam("slot_div_magic", "u32"),
+        ],
+        required_block_dim=(MOE_SASS_THREADS_PER_CTA, 1, 1),
+    )
+    # R0..7: thread, lane, output row, tile count, expert, input/output dim, divisor.
+    # R8..15: panel bounds and dot cursors. R24..39: weight/scale bases and cursors.
+    # R64..79: slots and input rows; R80..95: per-slot FP32 accumulators.
+    prog.emit(insn_ldcu(6, SM120_DESC_CBANK_OFFSET, width=MemWidth.B64))
+    prog.emit(insn_s2r(16, SpecialReg.CTAID_Y))
+    prog.emit(insn_ldc(40, prog.cbank_off("p_num_tiles"), width=MemWidth.B64))
+    prog.emit(insn_ldg_e(17, 40, 6, width=MemWidth.B32))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 16, 17))
+    prog.emit(insn_exit(pred=0))
+
+    prog.emit(insn_ldc(40, prog.cbank_off("p_tiles"), width=MemWidth.B64))
+    prog.emit(insn_imad_wide_u32_imm(40, 16, 4 * _MOE_TILE_WORDS, 40))
+    prog.emit(insn_ldg_e(4, 40, 6, width=MemWidth.B32))
+    prog.emit(insn_ldg_e(3, 40, 6, width=MemWidth.B32, offset=4))
+    prog.emit(insn_ldc(7, prog.cbank_off("slot_div_magic")))
+    prog.emit(insn_isetp_u32_imm(1, CmpOp.EQ, 7, 0))
+    for slot in range(_MOE_TILE_ROWS):
+        prog.emit(insn_isetp_u32_imm(0, CmpOp.LE, 3, slot))
+        prog.emit(insn_bra("slots_loaded", pred=0))
+        prog.emit(insn_ldg_e(64 + slot, 40, 6, width=MemWidth.B32, offset=8 + 4 * slot))
+        if fc1:
+            prog.emit(insn_imad_wide_u32_reg(16, 64 + slot, 7, pred=1, neg=True))
+            prog.emit(insn_mov_reg(72 + slot, 17, pred=1, neg=True))
+        prog.emit(insn_mov_reg(72 + slot, 64 + slot, pred=1 if fc1 else PT))
+        prog.emit(insn_mov_imm(80 + slot, 0))
+        if fc1:
+            prog.emit(insn_mov_imm(88 + slot, 0))
+    prog.label("slots_loaded")
+
+    _emit_smem_base(prog)
+    prog.emit(insn_s2r(0, SpecialReg.TID_X))
+    prog.emit(insn_lop3_and_imm(1, 0, 31))
+    prog.emit(insn_s2r(16, SpecialReg.CTAID_X))
+    prog.emit(insn_shf_r_u32(2, 0, 5))
+    prog.emit(insn_imad_imm(2, 16, MOE_SASS_WARPS_PER_CTA, 2))
+    prog.emit(insn_ldc(5, prog.cbank_off("in_dim")))
+    prog.emit(insn_ldc(6, prog.cbank_off("out_dim")))
+
+    # Each warp owns a row, and supported dimensions have whole CTAs of rows.
+    prog.emit(insn_shf_r_u32(16, 5, 1))
+    prog.emit(insn_shf_r_u32(17, 5, 6))
+    prog.emit(insn_imad_imm(18, 6, 2 if fc1 else 1, RZ))
+    prog.emit(insn_ldc(40, prog.cbank_off("p_w"), width=MemWidth.B64))
+    prog.emit(insn_ldc(32, prog.cbank_off("p_sf"), width=MemWidth.B64))
+    prog.emit(insn_ldc(19, prog.cbank_off("sf_expert_stride")))
+    prog.emit(insn_imad_wide_u32_reg(32, 4, 19, 32))
+    for row in range(2 if fc1 else 1):
+        prog.emit(insn_iadd_reg(19, 2, 6 if row else RZ))
+        prog.emit(insn_imad_reg(20, 4, 18, 19))
+        prog.emit(insn_imad_wide_u32_reg(24 + 4 * row, 20, 16, 40))
+        _emit_cutlass_sf_row_offset(prog, 19, 17, 20, 21)
+        prog.emit(insn_imad_wide_u32_imm(26 + 4 * row, 20, 1, 32))
+
+    prog.emit(insn_mov_imm(7, _MOE_PANEL_K))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 5, 7))
+    prog.emit(insn_mov_reg(7, 5, pred=0))
+    prog.emit(insn_imad_imm(7, 7, 2, RZ))
+    prog.emit(insn_mov_imm(8, 0))
+    prog.label("panel")
+    prog.emit(insn_iadd_imm(12, 8, _MOE_PANEL_K // 64))
+    prog.emit(insn_shf_r_u32(17, 5, 6))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GT, 12, 17))
+    prog.emit(insn_mov_reg(12, 17, pred=0))
+    prog.emit(insn_iadd_reg(19, 12, 8, neg_b=True))
+    prog.emit(insn_imad_imm(19, 19, 128, RZ))
+    prog.emit(insn_imad_imm(16, 0, 16, RZ))
+    prog.emit(insn_ldc(32, prog.cbank_off("p_in"), width=MemWidth.B64))
+    prog.emit(insn_imad_imm(17, 5, 2, RZ))
+    prog.emit(insn_imad_imm(18, 8, 128, 16))
+    prog.emit(insn_lea_ur(16, 16, 4, 0))
+
+    prog.emit(insn_bssy("panel_copy_reconv"))
+    prog.emit(insn_imad_imm(20, 0, 16, RZ))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 20, 19))
+    prog.emit(insn_bra("panel_copy_done", pred=0))
+    for slot in range(_MOE_TILE_ROWS):
+        prog.emit(insn_isetp_u32_imm(0, CmpOp.LE, 3, slot))
+        prog.emit(insn_bra("panel_copy_done", pred=0))
+        prog.emit(insn_imad_wide_u32_reg(40, 72 + slot, 17, 32))
+        prog.emit(insn_imad_wide_u32_imm(40, 18, 1, 40))
+        prog.emit(insn_ldg_e(20, 40, 6, width=MemWidth.B128))
+        prog.emit(insn_sts_reg(16, 20, width=MemWidth.B128))
+        if slot + 1 < _MOE_TILE_ROWS:
+            prog.emit(insn_iadd_reg(16, 16, 7))
+    prog.label("panel_copy_done")
+    prog.emit(insn_bsync())
+    prog.label("panel_copy_reconv")
+    prog.emit(insn_bar_sync(0))
+
+    prog.emit(insn_mov_reg(11, 8))
+    prog.emit(insn_lop3_and_imm(10, 12, 0xFFFFFFFC))
+    _emit_grouped_panel_dot(prog, fc1=fc1, pairs=4)
+    prog.emit(insn_mov_reg(10, 12))
+    _emit_grouped_panel_dot(prog, fc1=fc1, pairs=1)
+    prog.emit(insn_shf_r_u32(17, 5, 6))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 12, 17))
+    prog.emit(insn_bra("epilogue", pred=0))
+    prog.emit(insn_bar_sync(0))
+    prog.emit(insn_mov_reg(8, 12))
+    prog.emit(insn_bra("panel"))
+
+    prog.label("epilogue")
+    prog.emit(insn_ldc(32, prog.cbank_off("p_out"), width=MemWidth.B64))
+    if fc1:
+        for ptr, reg in (("p_alpha", 18), ("p_gscale", 19)):
+            prog.emit(insn_ldc(40, prog.cbank_off(ptr), width=MemWidth.B64))
+            prog.emit(insn_imad_wide_u32_imm(40, 4, 4, 40))
+            prog.emit(insn_ldg_e(reg, 40, 6, width=MemWidth.B32))
+        prog.emit(insn_fmul(19, 18, 19))
+    prog.emit(insn_isetp_u32_imm(1, CmpOp.EQ, 1, 0))
+    for slot in range(_MOE_TILE_ROWS):
+        prog.emit(insn_isetp_u32_imm(0, CmpOp.LE, 3, slot))
+        prog.emit(insn_exit(pred=0))
+        up, gate = 80 + slot, 88 + slot
+        _emit_warp_reduce_sum(prog, up, 45)
+        if fc1:
+            _emit_warp_reduce_sum(prog, gate, 45)
+            prog.emit(insn_fmul(up, up, 19))
+            prog.emit(insn_fmul(gate, gate, 19))
+            prog.emit(insn_fmul(45, gate, gate))
+            prog.emit(insn_fmul(45, 45, gate))
+            prog.emit(insn_mov_imm(46, _F32_GELU_C0))
+            prog.emit(insn_ffma(45, 45, 46, gate))
+            prog.emit(insn_fmul_imm(45, 45, _F32_GELU_C1))
+            prog.emit(insn_mufu_tanh(45, 45))
+            prog.emit(insn_mov_imm(46, _F32_ONE))
+            prog.emit(insn_fadd(45, 45, 46))
+            prog.emit(insn_fmul_imm(46, gate, _F32_HALF))
+            prog.emit(insn_fmul(45, 46, 45))
+            prog.emit(insn_fmul(45, 45, up))
+            prog.emit(insn_f2fp_bf16_pack(up, RZ, 45))
+        prog.emit(insn_imad_reg(16, 64 + slot, 6, 2))
+        prog.emit(insn_imad_wide_u32_imm(40, 16, 2 if fc1 else 4, 32))
+        prog.emit(
+            insn_stg_e(40, up, 6, width=MemWidth.U16 if fc1 else MemWidth.B32, pred=1)
+        )
+    prog.emit(insn_exit())
+    return prog.assemble()
+
+
+@lru_cache(maxsize=1)
+def build_moe_nvfp4_grouped_fc1_geglu_cubin() -> AssembledCubin:
+    return _build_moe_nvfp4_grouped_cubin(fc1=True)
+
+
+@lru_cache(maxsize=1)
+def build_moe_nvfp4_grouped_fc2_cubin() -> AssembledCubin:
+    return _build_moe_nvfp4_grouped_cubin(fc1=False)
+
+
+@lru_cache(maxsize=1)
+def build_moe_nvfp4_slot_combine_cubin() -> AssembledCubin:
+    """Read only current local slots and reduce them in ascending top-k order."""
+    prog = SasserProgram(
+        name="sass_moe_nvfp4_slot_combine",
+        params=[
+            KernelParam(name, "u64")
+            for name in (
+                "p_ids",
+                "p_weights",
+                "p_slots",
+                "p_alpha",
+                "p_gscale",
+                "p_out",
+            )
+        ]
+        + [
+            KernelParam(name, "u32")
+            for name in ("h", "topk", "ep_start", "num_experts")
+        ],
+        required_block_dim=(128, 1, 1),
+    )
+    prog.emit(insn_ldcu(6, SM120_DESC_CBANK_OFFSET, width=MemWidth.B64))
+    prog.emit(insn_s2r(0, SpecialReg.TID_X))
+    prog.emit(insn_s2r(1, SpecialReg.CTAID_X))
+    prog.emit(insn_s2r(2, SpecialReg.CTAID_Y))
+    prog.emit(insn_imad_imm(0, 1, 128, 0))
+    prog.emit(insn_ldc(3, prog.cbank_off("h")))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 0, 3))
+    prog.emit(insn_exit(pred=0))
+    prog.emit(insn_ldc(4, prog.cbank_off("topk")))
+    prog.emit(insn_ldc(5, prog.cbank_off("ep_start")))
+    prog.emit(insn_ldc(6, prog.cbank_off("num_experts")))
+    prog.emit(insn_imad_reg(7, 2, 4, RZ))
+    for idx, ptr in enumerate(
+        ("p_ids", "p_weights", "p_slots", "p_alpha", "p_gscale", "p_out")
+    ):
+        prog.emit(insn_ldc(16 + 2 * idx, prog.cbank_off(ptr), width=MemWidth.B64))
+    prog.emit(insn_mov_imm(8, 0))  # k
+    prog.emit(insn_mov_imm(9, 0))  # accumulator
+    prog.label("combine_slot")
+    prog.emit(insn_imad_wide_u32_imm(28, 7, 4, 16))
+    prog.emit(insn_ldg_e(10, 28, 6, width=MemWidth.B32))
+    prog.emit(insn_iadd_reg(10, 10, 5, neg_b=True))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 10, 6))
+    prog.emit(insn_bra("combine_next", pred=0))
+    prog.emit(insn_imad_wide_u32_imm(28, 10, 4, 22))
+    prog.emit(insn_imad_wide_u32_imm(30, 10, 4, 24))
+    prog.emit(insn_ldg_e(11, 28, 6, width=MemWidth.B32))
+    prog.emit(insn_ldg_e(12, 30, 6, width=MemWidth.B32))
+    prog.emit(insn_imad_wide_u32_imm(28, 7, 4, 18))
+    prog.emit(insn_imad_reg(14, 7, 3, 0))
+    prog.emit(insn_imad_wide_u32_imm(30, 14, 4, 20))
+    prog.emit(insn_ldg_e(13, 28, 6, width=MemWidth.B32))
+    prog.emit(insn_ldg_e(14, 30, 6, width=MemWidth.B32))
+    prog.emit(insn_fmul(11, 11, 12))
+    prog.emit(insn_fmul(11, 11, 13))
+    prog.emit(insn_ffma(9, 14, 11, 9))
+    prog.label("combine_next")
+    prog.emit(insn_iadd_imm(8, 8, 1))
+    prog.emit(insn_iadd_imm(7, 7, 1))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 8, 4))
+    prog.emit(insn_bra("combine_slot", pred=0))
+    prog.emit(insn_imad_reg(7, 2, 3, 0))
+    prog.emit(insn_imad_wide_u32_imm(28, 7, 2, 26))
+    prog.emit(insn_f2fp_bf16_pack(9, RZ, 9))
+    prog.emit(insn_stg_e(28, 9, 6, width=MemWidth.U16))
+    prog.emit(insn_exit())
+    return prog.assemble()
+
+
+def _verify_shard(
+    shard: ShardSpec, global_experts: int, expert_map: tuple[int, ...] | None
+) -> None:
+    if not (
+        shard.ep_size >= 1
+        and 0 <= shard.ep_rank < shard.ep_size
+        and 0 <= shard.local_count <= _MOE_MAX_LOCAL_EXPERTS
+        and 0 < global_experts <= 2**31 - 1
+    ):
+        raise NoFeasiblePlanError("Invalid MoE EP shard")
+    if not 0 <= shard.tp_rank < shard.tp_size:
+        raise NoFeasiblePlanError("Invalid MoE TP shard")
+    base, remainder = divmod(global_experts, shard.ep_size)
+    if shard.local_start != shard.ep_rank * base + min(
+        shard.ep_rank, remainder
+    ) or shard.local_count != base + (shard.ep_rank < remainder):
+        raise NoFeasiblePlanError("MoE EP shard does not match contiguous placement")
+    if expert_map is None:
+        if shard.ep_size != 1:
+            raise NoFeasiblePlanError("Expert map is required for sharded MoE")
+        return
+    start, count = shard.local_start, shard.local_count
+    if len(expert_map) != global_experts or any(
+        local != (e - start if start <= e < start + count else -1)
+        for e, local in enumerate(expert_map)
+    ):
+        raise NoFeasiblePlanError(
+            "MoE expert map does not match the contiguous EP shard"
+        )
+
+
+def _supported_moe_shape(h: int, i: int, topk: int) -> bool:
+    return (
+        0 < h <= MOE_SASS_MAX_DIM
+        and 0 < i <= MOE_SASS_MAX_DIM
+        and h % 64 == 0
+        and i % 64 == 0
+        and 1 <= topk <= _MOE_MAX_TOPK
+    )
+
+
+class MoeExecCodomain(str, Enum):
+    """Entry B execution regimes. The shared codec ABI only names SIMD_GEMV."""
+
+    SIMD_GEMV = "SIMD_GEMV"
+    GROUPED_SMALL_ME = "GROUPED_SMALL_ME"
+    MPP_FP4 = "MPP_FP4"
+
+    @property
+    def accepted_input_dtypes(self) -> tuple[str, ...]:
+        return ("nvfp4",) if self is MoeExecCodomain.MPP_FP4 else ("bf16",)
+
+    @property
+    def numerics_variant(self) -> str:
+        return "W4A4" if self is MoeExecCodomain.MPP_FP4 else "W4A16"
+
+
+@lru_cache(maxsize=32)
+def _grouped_workspace_plan(
+    m_post_max: int, topk: int, h: int, i: int
+) -> ScopedWorkspacePlan:
+    cap = m_post_max * topk
+    slots: list[WorkspaceSlotSpec] = []
+    offset = 0
+    for name, nbytes in (
+        ("tiles", cap * _MOE_TILE_WORDS * 4),
+        ("num_active_tiles", 4),
+        ("inter", cap * i * 2),
+        ("fc2_slots", cap * h * 4),
+    ):
+        offset = (offset + 255) // 256 * 256
+        slots.append(WorkspaceSlotSpec(len(slots), offset, nbytes, value_names=(name,)))
+        offset += nbytes
+    return ScopedWorkspacePlan(
+        scope_id="sm120_grouped_moe_nvfp4",
+        stream_key="invocation",
+        capture_safe=True,
+        total_bytes=offset,
+        slots=tuple(slots),
+        escaped_values=("output",),
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class MoeNvfp4CompiledPlan(CompiledOpPlan):
+    shard: ShardSpec
+    global_experts: int
+    expert_map: tuple[int, ...] | None
+    h: int
+    i: int
+    topk: int
+    m_post_max: int
+
+    @property
+    def prepare_input_dtypes(self) -> tuple[str, ...]:
+        # The prepare/finalize adapter carries BF16 through local dispatch.
+        return MoeExecCodomain.SIMD_GEMV.accepted_input_dtypes
+
+    def select(self, m_post: int, *, sass_supported: bool = True) -> MoeExecCodomain:
+        if not sass_supported or not 1 <= m_post <= self.m_post_max:
+            return MoeExecCodomain.MPP_FP4
+        if m_post <= 4:
+            return MoeExecCodomain.SIMD_GEMV
+        return MoeExecCodomain.GROUPED_SMALL_ME
+
+    def verify(self) -> None:
+        _verify_shard(self.shard, self.global_experts, self.expert_map)
+        if self.contract.numerics is not NumericsContract.APPROX_VARIANT:
+            raise NoFeasiblePlanError(
+                "MoE W4A16 / W4A4 dispatch requires APPROX_VARIANT"
+            )
+        if not (
+            _supported_moe_shape(self.h, self.i, self.topk)
+            and 1 <= self.m_post_max <= MOE_SASS_MAX_POST_ROWS
+        ):
+            raise NoFeasiblePlanError("Unsupported grouped NVFP4 MoE capacity")
+        if self.workspace_plan != _grouped_workspace_plan(
+            self.m_post_max, self.topk, self.h, self.i
+        ):
+            raise NoFeasiblePlanError(
+                "MoE workspace does not match its verified capacity"
+            )
+        if any(
+            self.ir_graph.values[name].shard != self.shard for name in ("w13", "w2")
+        ):
+            raise NoFeasiblePlanError("MoE weights do not match the verified EP shard")
+        regimes = set()
+        for node in self.ir_graph.nodes:
+            try:
+                regime = MoeExecCodomain(node.attrs["dispatch_regime"])
+            except (KeyError, ValueError) as exc:
+                raise NoFeasiblePlanError("Invalid MoE dispatch regime") from exc
+            dtypes = (
+                ("bf16",)
+                if node.kind == MG_OP_QUANT_MATERIALIZE
+                else regime.accepted_input_dtypes
+            )
+            if (
+                node.attrs.get("accepted_input_dtypes") != dtypes
+                or node.attrs.get("numerics_variant") != regime.numerics_variant
+                or node.attrs.get("global_experts") != self.global_experts
+            ):
+                raise NoFeasiblePlanError("Invalid MoE dispatch input contract")
+            regimes.add(regime)
+        if regimes != set(MoeExecCodomain):
+            raise NoFeasiblePlanError("MoE plan must declare three dispatch regimes")
+        super().verify()
+
+
+_MOE_NUMERICS_CONTRACT = WorkloadContract(
+    numerics=NumericsContract.APPROX_VARIANT,
+    mandatory_features=("cudagraph_safe",),
+)
+
+
+def build_moe_nvfp4_compiled_plan(
+    *,
+    h: int,
+    i: int,
+    topk: int,
+    shard: ShardSpec,
+    global_experts: int,
+    expert_map: torch.Tensor | tuple[int, ...] | None,
+    m_post_max: int = MOE_SASS_MAX_POST_ROWS,
+    contract: WorkloadContract = _MOE_NUMERICS_CONTRACT,
+) -> MoeNvfp4CompiledPlan:
+    """Bind the post-dispatch shape and EP map to a verified Entry B plan."""
+    if isinstance(expert_map, torch.Tensor):
+        if expert_map.shape != (global_experts,) or expert_map.dtype not in (
+            torch.int32,
+            torch.int64,
+        ):
+            raise NoFeasiblePlanError(
+                "Expected a one-dimensional integer MoE expert map"
+            )
+        expert_map = tuple(expert_map.tolist())
+
+    cap = m_post_max * topk
+    workspace = _grouped_workspace_plan(m_post_max, topk, h, i)
+    local = shard.local_count
+    values: dict[str, IRValue] = {}
+    for name, shape, width, dtype in (
+        ("x", (m_post_max, h), 2, MG_DTYPE_BF16),
+        ("topk_ids", (m_post_max, topk), 4, MG_DTYPE_I32),
+        ("topk_weights", (m_post_max, topk), 4, MG_DTYPE_F32),
+        ("tiles", (cap, _MOE_TILE_WORDS), 4, MG_DTYPE_I32),
+        ("num_active_tiles", (1,), 4, MG_DTYPE_I32),
+        ("inter", (m_post_max, topk, i), 2, MG_DTYPE_BF16),
+        ("fc2_slots", (m_post_max, topk, h), 4, MG_DTYPE_F32),
+        ("output", (m_post_max, h), 2, MG_DTYPE_BF16),
+    ):
+        nbytes = width
+        for dim in shape:
+            nbytes *= dim
+        values[name] = IRValue(name, shape, dtype, nbytes)
+    for slot in workspace.slots:
+        value = values[slot.value_names[0]]
+        value.buf_kind = MG_BUF_TRANSIENT
+        value.mem_scope = MemScope.TRANSIENT_ARENA
+
+    for name, rows, cols in (("w13", i * 2, h), ("w2", h, i)):
+        values[name] = IRValue(
+            name,
+            (local, rows, cols),
+            MG_DTYPE_BF16,
+            local * rows * cols // 2,
+            buf_kind=MG_BUF_WEIGHT,
+            is_persistent=True,
+            domain=DataDomain.WEIGHT,
+            storage_codec=StorageCodec.NVFP4,
+            shard=shard,
+        )
+        scales_shape = (local, (rows + 127) // 128 * 128, cols // 16)
+        values[f"{name}_sf"] = IRValue(
+            f"{name}_sf",
+            scales_shape,
+            MG_DTYPE_F32,
+            scales_shape[0] * scales_shape[1] * scales_shape[2],
+            buf_kind=MG_BUF_WEIGHT,
+            is_persistent=True,
+            shard=shard,
+        )
+    for name in ("g1", "a1", "g2", "a2"):
+        values[name] = IRValue(
+            name, (local,), MG_DTYPE_F32, local * 4, is_persistent=True, shard=shard
+        )
+    values["packed_x"] = IRValue(
+        "packed_x",
+        (m_post_max, h),
+        MG_DTYPE_BF16,
+        m_post_max * h // 2,
+        storage_codec=StorageCodec.NVFP4,
+    )
+    values["input_sf"] = IRValue(
+        "input_sf", (m_post_max, h // 16), MG_DTYPE_F32, m_post_max * h // 16
+    )
+
+    simd, grouped, mpp = MoeExecCodomain
+    weights1 = ["w13", "w13_sf", "g1", "a1"]
+    weights2 = ["w2", "w2_sf", "g2", "a2"]
+    routes = ["topk_ids", "topk_weights"]
+    tiles = ["tiles", "num_active_tiles"]
+    bounded = NumericsContract.BOUNDED_ROUNDING
+    approximate = NumericsContract.APPROX_VARIANT
+    nodes: list[IRNode] = []
+    certs: list[LoweringCertificate] = []
+    for regime, kind, inputs, outputs, numerics, rule, casts in (
+        (
+            simd,
+            MG_OP_MOE_GROUPED_WCODEC,
+            ["x", *routes, *weights1, *weights2],
+            ["output"],
+            bounded,
+            "Stage 2 per-slot GEMV",
+            ("inter:bf16", "output:bf16"),
+        ),
+        (
+            grouped,
+            MG_OP_MOE_ROUTE_BUCKET,
+            ["topk_ids"],
+            tiles,
+            NumericsContract.BIT_EXACT,
+            "Stable chunking of local (token, topk_slot)",
+            (),
+        ),
+        (
+            grouped,
+            MG_OP_MOE_GROUPED_WCODEC,
+            ["x", *tiles, *weights1],
+            ["inter"],
+            bounded,
+            "Grouped FC1 with FP32 tanh GeGLU",
+            ("inter:bf16",),
+        ),
+        (
+            grouped,
+            MG_OP_MOE_GROUPED_WCODEC,
+            ["inter", *tiles, "w2", "w2_sf"],
+            ["fc2_slots"],
+            bounded,
+            "Grouped FC2 with FP32 slot outputs",
+            (),
+        ),
+        (
+            grouped,
+            MG_OP_ELEMENTWISE,
+            ["fc2_slots", *routes, "g2", "a2"],
+            ["output"],
+            bounded,
+            "Ascending top-k FP32 weighted FFMA",
+            ("output:bf16",),
+        ),
+        (
+            mpp,
+            MG_OP_QUANT_MATERIALIZE,
+            ["x", "a1"],
+            ["packed_x", "input_sf"],
+            approximate,
+            "Explicit W4A4 first-activation materialization",
+            ("x:nvfp4",),
+        ),
+        (
+            mpp,
+            MG_OP_MOE_GROUPED_WCODEC,
+            ["packed_x", "input_sf", *routes, *weights1, *weights2],
+            ["output"],
+            approximate,
+            "FlashInfer CUTLASS W4A4",
+            ("inter:nvfp4", "output:bf16"),
+        ),
+    ):
+        attrs: dict[str, object] = {
+            "dispatch_regime": regime.value,
+            "global_experts": global_experts,
+            "accepted_input_dtypes": (
+                ("bf16",)
+                if kind == MG_OP_QUANT_MATERIALIZE
+                else regime.accepted_input_dtypes
+            ),
+            "numerics_variant": regime.numerics_variant,
+        }
+        if kind == MG_OP_MOE_GROUPED_WCODEC and regime != mpp:
+            attrs.update(codec_id="nvfp4_w_v1", exec_codomain=ExecCodomain.SIMD_GEMV)
+        witness = EquivalenceWitness(
+            "approx_variant"
+            if numerics == approximate
+            else "bounded_rounding"
+            if numerics == bounded
+            else "weak_bisim",
+            rule,
+            achieved_snr_db=0.0,
+            cast_points=casts,
+        )
+        cert = LoweringCertificate(
+            len(nodes), (witness,), workspace_scope_id=workspace.scope_id
+        )
+        nodes.append(
+            IRNode(
+                kind,
+                MG_DTYPE_BF16,
+                list(inputs),
+                list(outputs),
+                attrs=attrs,
+                branch_id=(simd, grouped, mpp).index(regime) + 1,
+                effects=EffectSpec(reads=tuple(inputs), writes=tuple(outputs)),
+                numerics=numerics,
+                cert=cert,
+            )
+        )
+        certs.append(cert)
+
+    plan = MoeNvfp4CompiledPlan(
+        op_kind="moe_nvfp4_geglu",
+        target="sm120_rtx5090",
+        profile_id="sm120_sass_moe_grouped_me8_v1",
+        contract=contract,
+        ir_graph=MeshIRGraph(nodes, values),
+        workspace_plan=workspace,
+        certificates=tuple(certs),
+        shard=shard,
+        global_experts=global_experts,
+        expert_map=expert_map,
+        h=h,
+        i=i,
+        topk=topk,
+        m_post_max=m_post_max,
+    )
+    plan.verify()
+    return plan
+
+
+def moe_route_bucket_reference(
+    topk_ids: torch.Tensor, ep_start: int, num_local_experts: int
+) -> list[tuple[int, list[int]]]:
+    """Return the device bucket's active prefix as (expert, flattened slots)."""
+    tiles: list[tuple[int, list[int]]] = []
+    latest: dict[int, list[int]] = {}
+    for slot, expert in enumerate(topk_ids.flatten().tolist()):
+        local = expert - ep_start
+        if not 0 <= local < num_local_experts:
+            continue
+        slots = latest.get(local)
+        if slots is None or len(slots) == _MOE_TILE_ROWS:
+            slots = []
+            latest[local] = slots
+            tiles.append((local, slots))
+        slots.append(slot)
+    return tiles
+
+
+def _decode_nvfp4(w: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
+    experts, rows, packed_k = w.shape
+    k_tiles = packed_k // 32
+    lut = torch.tensor(
+        (
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            6.0,
+            -0.0,
+            -0.5,
+            -1.0,
+            -1.5,
+            -2.0,
+            -3.0,
+            -4.0,
+            -6.0,
+        ),
+        dtype=torch.float32,
+        device=w.device,
+    )
+    nibbles = torch.stack((w & 15, w >> 4), dim=-1).flatten(-2).long()
+    scales = (
+        sf.view(torch.float8_e4m3fn)
+        .float()
+        .reshape(experts, sf.shape[1] // 128, k_tiles, 32, 4, 4)
+        .permute(0, 1, 4, 3, 2, 5)
+        .reshape(experts, sf.shape[1], k_tiles * 4)
+    )
+    return (lut[nibbles].unflatten(-1, (-1, 16)) * scales[:, :rows, :, None]).flatten(
+        -2
+    )
+
+
+def _grouped_moe_reference(
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    w13: torch.Tensor,
+    w13_sf: torch.Tensor,
+    g1: torch.Tensor,
+    a1: torch.Tensor,
+    w2: torch.Tensor,
+    w2_sf: torch.Tensor,
+    g2: torch.Tensor,
+    a2: torch.Tensor,
+    ep_start: int,
+    locals_count: int,
+) -> torch.Tensor:
+    m, h = x.shape
+    topk = ids.shape[1]
+    fc2_slots = torch.zeros((m * topk, h), dtype=torch.float32, device=x.device)
+    tiles = moe_route_bucket_reference(ids, ep_start, locals_count)
+    decoded: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    for expert, slots in tiles:
+        if expert not in decoded:
+            decoded[expert] = (
+                _decode_nvfp4(w13[expert : expert + 1], w13_sf[expert : expert + 1])[0],
+                _decode_nvfp4(w2[expert : expert + 1], w2_sf[expert : expert + 1])[0],
+            )
+        up_gate_w, down_w = decoded[expert]
+        rows = x[[slot // topk for slot in slots]].float()
+        up, gate = ((rows @ up_gate_w.T) * (g1[expert] * a1[expert])).chunk(2, dim=-1)
+        inter = (torch.nn.functional.gelu(gate, approximate="tanh") * up).bfloat16()
+        fc2_slots[slots] = inter.float() @ down_w.T
+
+    output = torch.zeros((m, h), dtype=torch.float32, device=x.device)
+    if locals_count:
+        local = ids.long() - ep_start
+        valid = (local >= 0) & (local < locals_count)
+        s2 = (g2 * a2)[local.clamp(0, locals_count - 1)]
+        weighted_scale = torch.where(valid, s2 * weights.float(), 0.0)
+        for k in range(topk):
+            output = torch.addcmul(
+                output, fc2_slots[k::topk], weighted_scale[:, k, None]
+            )
+    return output.bfloat16()
+
+
+def moe_nvfp4_weights_supported(
+    h: int,
+    i: int,
+    topk: int,
+    locals_count: int,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    w13_sf: torch.Tensor,
+    w2_sf: torch.Tensor,
+    scales: tuple[torch.Tensor, ...],
+) -> bool:
+    """Check packed FlashInfer weight and scale layouts from tensor metadata."""
+    return (
+        _supported_moe_shape(h, i, topk)
+        and 0 <= locals_count <= _MOE_MAX_LOCAL_EXPERTS
+        and w13.shape == (locals_count, 2 * i, h // 2)
+        and w2.shape == (locals_count, h, i // 2)
+        and w13_sf.shape == (locals_count, (2 * i + 127) // 128 * 128, h // 16)
+        and w2_sf.shape == (locals_count, (h + 127) // 128 * 128, i // 16)
+        and w13.dtype == w2.dtype == torch.uint8
+        and w13_sf.dtype in (torch.uint8, torch.float8_e4m3fn)
+        and w2_sf.dtype in (torch.uint8, torch.float8_e4m3fn)
+        and all(t.dtype == torch.float32 and t.shape == (locals_count,) for t in scales)
+        and all(
+            t.device == w13.device and t.is_contiguous() and not t.is_neg()
+            for t in (w13, w2, w13_sf, w2_sf, *scales)
+        )
+        and all(
+            t.storage_offset() * t.element_size() % 4 == 0
+            for t in (w13, w2, w13_sf, w2_sf)
+        )
+    )
+
+
+_GROUPED_KERNELS = (
+    build_moe_route_bucket_cubin,
+    build_moe_nvfp4_grouped_fc1_geglu_cubin,
+    build_moe_nvfp4_grouped_fc2_cubin,
+    build_moe_nvfp4_slot_combine_cubin,
+)
+
+
+def preload_moe_nvfp4_kernels(device: torch.device) -> None:
+    """Load both Entry B SASS regimes into this device context before capture."""
+    from .sm120_runtime import _KERNEL_CACHE
+
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    for build in (
+        build_moe_nvfp4_fc1_geglu_cubin,
+        build_moe_nvfp4_fc2_reduce_cubin,
+        *_GROUPED_KERNELS,
+    ):
+        _KERNEL_CACHE.get_or_load(build(), index)
+
+
+@torch.library.custom_op("vllm_sasser::moe_nvfp4_grouped_geglu_bf16", mutates_args=())
+def moe_nvfp4_grouped_geglu_bf16(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13: torch.Tensor,
+    w13_sf: torch.Tensor,
+    g1_alphas: torch.Tensor,
+    a1_gscale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_sf: torch.Tensor,
+    g2_alphas: torch.Tensor,
+    a2_gscale: torch.Tensor,
+    ep_start: int,
+    num_local_experts: int,
+    m_post_max: int = MOE_SASS_MAX_POST_ROWS,
+) -> torch.Tensor:
+    """Run bounded grouped W4A16 MoE with replay-owned scratch and FP32 combine."""
+    if x.ndim != 2 or topk_ids.ndim != 2 or w13.ndim != 3:
+        raise ValueError(
+            "Expected two-dimensional inputs/routes and three-dimensional w13"
+        )
+    m, h = x.shape
+    topk = topk_ids.shape[1]
+    i = w13.shape[1] // 2
+    dev = x.device
+    if not (
+        0 <= m <= m_post_max <= MOE_SASS_MAX_POST_ROWS
+        and m_post_max >= 1
+        and 0 <= ep_start <= 2**31 - 1 - num_local_experts
+        and x.dtype == torch.bfloat16
+        and topk_ids.dtype in (torch.int32, torch.int64)
+        and topk_weights.is_floating_point()
+        and topk_ids.shape == topk_weights.shape == (m, topk)
+        and dev == topk_ids.device == topk_weights.device == w13.device
+        and moe_nvfp4_weights_supported(
+            h,
+            i,
+            topk,
+            num_local_experts,
+            w13,
+            w2,
+            w13_sf,
+            w2_sf,
+            (g1_alphas, a1_gscale, g2_alphas, a2_gscale),
+        )
+    ):
+        raise ValueError("Unsupported grouped NVFP4 MoE operands or capacity")
+    if dev.type == "cpu":
+        return _grouped_moe_reference(
+            x,
+            topk_ids,
+            topk_weights,
+            w13,
+            w13_sf,
+            g1_alphas,
+            a1_gscale,
+            w2,
+            w2_sf,
+            g2_alphas,
+            a2_gscale,
+            ep_start,
+            num_local_experts,
+        )
+
+    from .sm120_runtime import _KERNEL_CACHE, is_sm120_cuda_device
+
+    index = dev.index
+    if index is None or not is_sm120_cuda_device(dev):
+        raise ValueError("Grouped NVFP4 MoE CUDA execution requires SM120")
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
+    if m == 0:
+        return out
+
+    x = x.resolve_neg().contiguous()
+    if x.data_ptr() % 16:
+        x = x.clone()
+    # Range-filter int64 before narrowing so a remote ID cannot wrap into this shard.
+    if topk_ids.dtype == torch.int64:
+        in_range = (topk_ids >= ep_start) & (topk_ids < ep_start + num_local_experts)
+        topk_ids = torch.where(in_range, topk_ids, -1).to(torch.int32)
+    topk_ids = topk_ids.resolve_neg().contiguous()
+    topk_weights = topk_weights.float().resolve_neg().contiguous()
+
+    # Each invocation owns its arena. During capture the graph allocator handles
+    # lifetime/reuse, including independent graphs captured on the same stream.
+    workspace = _grouped_workspace_plan(m_post_max, topk, h, i)
+    tiles, num_tiles, inter, fc2_slots = (
+        ScopedWorkspaceOwner().slot_views(workspace, device=dev).values()
+    )
+    stream = int(torch.cuda.current_stream(dev).cuda_stream)
+    total_slots = m * topk
+    route = dict(
+        p_ids=topk_ids.data_ptr(),
+        p_tiles=tiles.data_ptr(),
+        p_num_tiles=num_tiles.data_ptr(),
+        num_slots=total_slots,
+        ep_start=ep_start,
+        num_experts=num_local_experts,
+    )
+    _KERNEL_CACHE.launch(
+        build_moe_route_bucket_cubin(),
+        index,
+        (1, 1, 1),
+        (MOE_SASS_THREADS_PER_CTA, 1, 1),
+        route,
+        stream_ptr=stream,
+        smem_bytes=(total_slots + num_local_experts) * 4,
+    )
+    # For 1 < topk <= 64 and slot < 96 * topk, mulhi by ceil(2**32/topk)
+    # gives exact floor division. Zero selects identity when topk is one.
+    div_magic = ((1 << 32) + topk - 1) // topk if topk > 1 else 0
+    tile_params = dict(p_tiles=tiles.data_ptr(), p_num_tiles=num_tiles.data_ptr())
+    for build, src, dst, w, sf, in_dim, out_dim, extra in (
+        (
+            build_moe_nvfp4_grouped_fc1_geglu_cubin,
+            x,
+            inter,
+            w13,
+            w13_sf,
+            h,
+            i,
+            dict(p_alpha=g1_alphas.data_ptr(), p_gscale=a1_gscale.data_ptr()),
+        ),
+        (build_moe_nvfp4_grouped_fc2_cubin, inter, fc2_slots, w2, w2_sf, i, h, {}),
+    ):
+        _KERNEL_CACHE.launch(
+            build(),
+            index,
+            (out_dim // MOE_SASS_WARPS_PER_CTA, total_slots, 1),
+            (MOE_SASS_THREADS_PER_CTA, 1, 1),
+            dict(
+                **tile_params,
+                **extra,
+                p_in=src.data_ptr(),
+                p_out=dst.data_ptr(),
+                p_w=w.data_ptr(),
+                p_sf=sf.data_ptr(),
+                in_dim=in_dim,
+                out_dim=out_dim,
+                sf_expert_stride=sf.stride(0),
+                slot_div_magic=div_magic,
+            ),
+            stream_ptr=stream,
+            smem_bytes=min(in_dim, _MOE_PANEL_K) * _MOE_TILE_ROWS * 2,
+        )
+    _KERNEL_CACHE.launch(
+        build_moe_nvfp4_slot_combine_cubin(),
+        index,
+        ((h + 127) // 128, m, 1),
+        (128, 1, 1),
+        dict(
+            p_ids=topk_ids.data_ptr(),
+            p_weights=topk_weights.data_ptr(),
+            p_slots=fc2_slots.data_ptr(),
+            p_alpha=g2_alphas.data_ptr(),
+            p_gscale=a2_gscale.data_ptr(),
+            p_out=out.data_ptr(),
+            h=h,
+            topk=topk,
+            ep_start=ep_start,
+            num_experts=num_local_experts,
+        ),
+        stream_ptr=stream,
+    )
+    return out
+
+
+@moe_nvfp4_grouped_geglu_bf16.register_fake
+def _(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13: torch.Tensor,
+    w13_sf: torch.Tensor,
+    g1_alphas: torch.Tensor,
+    a1_gscale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_sf: torch.Tensor,
+    g2_alphas: torch.Tensor,
+    a2_gscale: torch.Tensor,
+    ep_start: int,
+    num_local_experts: int,
+    m_post_max: int = MOE_SASS_MAX_POST_ROWS,
+) -> torch.Tensor:
+    return torch.empty_like(
+        x, dtype=torch.bfloat16, memory_format=torch.contiguous_format
+    )
+
+
 __all__ = [
     "MOE_SASS_MAX_DIM",
+    "MOE_SASS_MAX_POST_ROWS",
     "MOE_SASS_THREADS_PER_CTA",
     "MOE_SASS_WARPS_PER_CTA",
+    "MoeExecCodomain",
+    "MoeNvfp4CompiledPlan",
+    "build_moe_nvfp4_compiled_plan",
     "build_moe_nvfp4_fc1_geglu_cubin",
     "build_moe_nvfp4_fc2_reduce_cubin",
+    "build_moe_nvfp4_grouped_fc1_geglu_cubin",
+    "build_moe_nvfp4_grouped_fc2_cubin",
+    "build_moe_nvfp4_slot_combine_cubin",
+    "build_moe_route_bucket_cubin",
+    "moe_nvfp4_grouped_geglu_bf16",
+    "moe_nvfp4_weights_supported",
+    "moe_route_bucket_reference",
     "moe_sass_smem_bytes",
+    "preload_moe_nvfp4_kernels",
 ]

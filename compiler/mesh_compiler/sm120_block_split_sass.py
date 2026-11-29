@@ -30,7 +30,6 @@ from functools import lru_cache
 
 from .sm120_assembler import AssembledCubin, KernelParam, SasserProgram
 from .sm120_isa import (
-    PT,
     RZ,
     SM120_DESC_CBANK_OFFSET,
     SM120_RESERVED_SMEM_BYTES,
@@ -68,6 +67,7 @@ from .sm120_isa import (
     insn_lop3_and_imm,
     insn_mov_imm,
     insn_mov_reg,
+    insn_mufu_tanh,
     insn_prmt_imm,
     insn_s2r,
     insn_s2ur,
@@ -706,10 +706,327 @@ def build_block_split_gemv_bf16_cubin(m_unroll: int = 1) -> AssembledCubin:
     return prog.assemble()
 
 
+BLOCK_SPLIT_K_TILE = 256
+BLOCK_SPLIT_TILED_WARPS = BLOCK_SPLIT_K_TILE // 64
+BLOCK_SPLIT_TILED_ROWS = (1, 2, 4, 8)
+
+
+def _emit_tiled_stage(prog: SasserProgram, m_tile: int, tier: str) -> None:
+    """Stage four 64-element blocks, with one warp assigned to each block."""
+    prog.emit(insn_imad_imm(40, 2, 64, RZ))  # Local column of this warp's block
+    prog.emit(insn_imad_imm(40, 3, 2, 40))
+    prog.emit(insn_iadd_reg(41, 40, 8))  # Column relative to this tier
+    prog.emit(insn_isetp_u32_reg(5, CmpOp.LT, 41, 7))
+    if tier == "hp":
+        prog.emit(insn_iadd_imm(42, 41, 1))
+        prog.emit(insn_isetp_u32_reg(6, CmpOp.LT, 42, 7))
+    prog.emit(insn_iadd_reg(41, 41, 9))  # Column in the full permutation
+    prog.emit(insn_imad_wide_u32_imm(32, 41, 4, 50))
+    if tier == "hp":
+        prog.emit(insn_ldg_e(20, 32, 6, width=MemWidth.B32, pred=5))
+        prog.emit(insn_ldg_e(21, 32, 6, width=MemWidth.B32, offset=4, pred=6))
+    else:
+        prog.emit(insn_ldg_e(20, 32, 6, width=MemWidth.B64, pred=5))
+    prog.emit(insn_imad_imm(44, 40, 2, RZ))
+    prog.emit(insn_lea_ur(44, 44, 4, 0))
+    prog.emit(insn_mov_reg(34, 52))
+    prog.emit(insn_mov_reg(35, 53))
+    for row in range(m_tile):
+        # A valid FP4 pair always belongs to a full warp.
+        prog.emit(insn_mov_imm(22, 0))
+        prog.emit(insn_mov_imm(23, 0))
+        prog.emit(insn_imad_wide_u32_imm(32, 20, 2, 34))
+        prog.emit(insn_ldg_e(22, 32, 6, width=MemWidth.U16, pred=5))
+        prog.emit(insn_imad_wide_u32_imm(32, 21, 2, 34))
+        prog.emit(
+            insn_ldg_e(23, 32, 6, width=MemWidth.U16, pred=6 if tier == "hp" else 5)
+        )
+        prog.emit(insn_prmt_imm(22, 22, 0x1044, RZ))
+        prog.emit(insn_prmt_imm(23, 23, 0x1044, RZ))
+        if tier == "fp4":
+            prog.emit(insn_fmul(22, 22, 10))
+            prog.emit(insn_fmul(23, 23, 11))
+            _emit_fwht64_warp_pair(prog, 22, 23, 3, 24, 25, 26, 27, 45)
+        prog.emit(insn_f2fp_bf16_pack(24, 23, 22))
+        prog.emit(insn_sts_reg(44, 24, width=MemWidth.B32, offset=row * 512))
+        if row + 1 < m_tile:
+            # Reuse the last valid activation for rows that never store output.
+            prog.emit(insn_iadd_imm(41, 55, row + 1))
+            prog.emit(insn_isetp_u32_reg(1, CmpOp.LT, 41, 56))
+            prog.emit(insn_imad_wide_u32_imm(34, 54, 1, 34, pred=1))
+
+
+def _emit_tiled_dot(
+    prog: SasserProgram, m_tile: int, tier: str, elems: int, offset: int
+) -> None:
+    """Load and decode a vector per lane, then reuse it across the row tile."""
+    label = f"{tier}_{elems}x_{offset}"
+    prog.emit(insn_imad_imm(40, 3, elems, RZ))
+    if offset:
+        prog.emit(insn_iadd_imm(40, 40, offset))
+    prog.emit(insn_iadd_reg(41, 8, 40))
+    prog.emit(insn_bssy(f"{label}_joined"))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 4, 5))
+    prog.emit(insn_bra(f"{label}_done", pred=0))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 41, 7))
+    prog.emit(insn_bra(f"{label}_done", pred=0))
+    if tier == "fp4":
+        prog.emit(insn_shf_r_u32(42, 41, 1))
+        prog.emit(insn_imad_wide_u32_imm(32, 42, 1, 60))
+        prog.emit(insn_ldg_e(20, 32, 6, width=MemWidth.B32))
+        prog.emit(insn_shf_r_u32(42, 41, 6))
+        prog.emit(insn_imad_wide_u32_imm(32, 42, 512, 62))
+        prog.emit(insn_shf_r_u32(42, 41, 4))
+        prog.emit(insn_lop3_and_imm(42, 42, 3))
+        prog.emit(insn_imad_wide_u32_imm(32, 42, 1, 32))
+        prog.emit(insn_ldg_e(21, 32, 6, width=MemWidth.U8))
+        prog.emit(insn_f2fp_f16_e4m3(22, 21))
+        prog.emit(insn_hadd2_f32_cvt(47, 22))
+        for pair in range(4):
+            src = 20
+            if pair:
+                prog.emit(insn_shf_r_u32(21, 20, pair * 8))
+                src = 21
+            prog.emit(insn_f2fp_f16_e2m1(22, src))
+            for half in range(2):
+                w = 24 + pair * 2 + half
+                prog.emit(insn_hadd2_f32_cvt(w, 22, hi_half=bool(half)))
+                prog.emit(insn_fmul(w, w, 47))
+    elif tier == "fp8":
+        prog.emit(insn_imad_wide_u32_imm(32, 41, 1, 60))
+        prog.emit(insn_ldg_e(20, 32, 6, width=MemWidth.B32))
+        for pair in range(2):
+            prog.emit(insn_f2fp_f16_e4m3(22, 20, hi_half=bool(pair)))
+            prog.emit(insn_hadd2_f32_cvt(24 + 2 * pair, 22))
+            prog.emit(insn_hadd2_f32_cvt(25 + 2 * pair, 22, hi_half=True))
+    elif elems == 8:
+        prog.emit(insn_imad_wide_u32_imm(32, 41, 2, 60))
+        prog.emit(insn_ldg_e(20, 32, 6, width=MemWidth.B128))
+        for pair in range(4):
+            prog.emit(insn_prmt_imm(24 + 2 * pair, 20 + pair, 0x1044, RZ))
+            prog.emit(insn_prmt_imm(25 + 2 * pair, 20 + pair, 0x3244, RZ))
+    else:
+        prog.emit(insn_imad_wide_u32_imm(32, 41, 2, 60))
+        prog.emit(insn_ldg_e(20, 32, 6, width=MemWidth.U16))
+        prog.emit(insn_iadd_imm(42, 41, 1))
+        prog.emit(insn_isetp_u32_reg(5, CmpOp.LT, 42, 7))
+        prog.emit(insn_mov_imm(21, 0))
+        prog.emit(insn_ldg_e(21, 32, 6, width=MemWidth.U16, offset=2, pred=5))
+        prog.emit(insn_prmt_imm(24, 20, 0x1044, RZ))
+        prog.emit(insn_prmt_imm(25, 21, 0x1044, RZ))
+
+    prog.emit(insn_imad_imm(44, 40, 2, RZ))
+    prog.emit(insn_lea_ur(44, 44, 4, 0))
+    load_width = {2: MemWidth.B32, 4: MemWidth.B64, 8: MemWidth.B128}[elems]
+    for row in range(m_tile):
+        acc = (12 if tier == "hp" else 64) + row
+        prog.emit(
+            insn_lds_reg(
+                20,
+                44,
+                width=load_width,
+                offset=row * 512,
+            )
+        )
+        for pair in range(elems // 2):
+            prog.emit(insn_prmt_imm(42, 20 + pair, 0x1044, RZ))
+            prog.emit(insn_prmt_imm(43, 20 + pair, 0x3244, RZ))
+            prog.emit(insn_ffma(acc, 42, 24 + pair * 2, acc))
+            prog.emit(insn_ffma(acc, 43, 25 + pair * 2, acc))
+    prog.label(f"{label}_done")
+    prog.emit(insn_bsync())
+    prog.label(f"{label}_joined")
+
+
+@lru_cache(maxsize=16)
+def build_block_split_tiled_sass_cubin(
+    m_tile: int = 8, softcap: float = 0.0
+) -> AssembledCubin:
+    """Emit a 256-column SMEM tile and reuse each weight across up to eight rows.
+
+    The positive-softcap variant takes the cap and its inverse at launch. Both
+    CTA barriers execute for all four warps, including the output-column tail.
+    """
+    if m_tile not in BLOCK_SPLIT_TILED_ROWS:
+        raise ValueError(f"Unsupported BlockSplit row tile {m_tile}")
+    capped = softcap > 0.0
+    pointers = (
+        "x",
+        "perm",
+        "w_fp4",
+        "w_fp4_sf",
+        "w_fp4_inv_gscale",
+        "w_fp8",
+        "w_fp8_scale",
+        "w_hp",
+        "bias",
+        "y",
+    )
+    prog = SasserProgram(
+        name=f"sass_block_split_tiled_m{m_tile}" + ("_softcap" if capped else ""),
+        params=[
+            *(KernelParam(f"p_{name}", "u64") for name in pointers),
+            *(
+                KernelParam(name, "u32")
+                for name in (
+                    "n_out",
+                    "k_fp4",
+                    "k_fp8",
+                    "k_hp",
+                    "k_total",
+                    "m",
+                    "has_bias",
+                )
+            ),
+            *(
+                [KernelParam("softcap", "f32"), KernelParam("inv_softcap", "f32")]
+                if capped
+                else []
+            ),
+        ],
+        user_smem_bytes=BLOCK_SPLIT_K_TILE * 2 * m_tile,
+        required_block_dim=(BLOCK_SPLIT_TILED_WARPS * 32, 1, 1),
+    )
+    # R2..R11: warp/lane, output, dimensions, tile cursor, signs.
+    # R12..R19: accumulated result. R64..R71: current low-precision tier.
+    # R50..R63: persistent pointers, row stride/extent, and current weight base.
+    prog.emit(insn_ldcu(6, SM120_DESC_CBANK_OFFSET, width=MemWidth.B64))
+    prog.emit(insn_s2r(0, SpecialReg.TID_X))
+    prog.emit(insn_shf_r_u32(2, 0, 5))
+    prog.emit(insn_lop3_and_imm(3, 0, 31))
+    prog.emit(insn_s2r(1, SpecialReg.CTAID_X))
+    prog.emit(insn_imad_imm(4, 1, BLOCK_SPLIT_TILED_WARPS, 2))
+    prog.emit(insn_ldc(5, prog.cbank_off("n_out")))
+    prog.emit(insn_mov_imm(9, 0))
+    prog.emit(insn_ldc(50, prog.cbank_off("p_perm"), width=MemWidth.B64))
+    prog.emit(insn_ldc(52, prog.cbank_off("p_x"), width=MemWidth.B64))
+    prog.emit(insn_ldc(54, prog.cbank_off("k_total")))
+    prog.emit(insn_imad_imm(54, 54, 2, RZ))
+    prog.emit(insn_s2r(55, SpecialReg.CTAID_Y))
+    prog.emit(insn_imad_imm(55, 55, m_tile, RZ))
+    prog.emit(insn_ldc(56, prog.cbank_off("m")))
+    prog.emit(insn_imad_wide_u32_reg(52, 55, 54, 52))
+    prog.emit(insn_s2ur(5, SpecialReg.CGA_CTA_ID))
+    prog.emit(insn_umov_imm(4, SM120_RESERVED_SMEM_BYTES))
+    prog.emit(insn_ulea(4, 5, 4, 0x18))
+    for row in range(m_tile):
+        prog.emit(insn_mov_imm(12 + row, 0))
+
+    for tier, elems in (("fp4", 8), ("fp8", 4), ("hp", 8)):
+        prog.emit(insn_ldc(7, prog.cbank_off(f"k_{tier}")))
+        prog.emit(insn_isetp_u32_imm(0, CmpOp.EQ, 7, 0))
+        prog.emit(insn_bra(f"{tier}_end", pred=0))
+        prog.emit(insn_ldc(60, prog.cbank_off(f"p_w_{tier}"), width=MemWidth.B64))
+        if tier == "fp4":
+            prog.emit(insn_shf_r_u32(40, 7, 1))
+            prog.emit(insn_imad_wide_u32_reg(60, 4, 40, 60))
+            # CUTLASS 128x4 scale swizzle: one 512-byte tile per 64 columns.
+            prog.emit(insn_shf_r_u32(41, 4, 7))
+            prog.emit(insn_imad_imm(41, 41, 8, RZ))
+            prog.emit(insn_ldc(62, prog.cbank_off("p_w_fp4_sf"), width=MemWidth.B64))
+            prog.emit(insn_imad_wide_u32_reg(62, 41, 7, 62))
+            prog.emit(insn_lop3_and_imm(42, 4, 31))
+            prog.emit(insn_imad_imm(41, 42, 16, RZ))
+            prog.emit(insn_lop3_and_imm(42, 4, 127))
+            prog.emit(insn_shf_r_u32(42, 42, 5))
+            prog.emit(insn_imad_imm(41, 42, 4, 41))
+            prog.emit(insn_imad_wide_u32_imm(62, 41, 1, 62))
+            _emit_extract_rad_signs(prog, 3, 10, 11, 40, 41, 42, 43)
+        else:
+            prog.emit(insn_imad_imm(40, 7, 2 if tier == "hp" else 1, RZ))
+            prog.emit(insn_imad_wide_u32_reg(60, 4, 40, 60))
+        if tier != "hp":
+            for row in range(m_tile):
+                prog.emit(insn_mov_imm(64 + row, 0))
+
+        prog.emit(insn_mov_imm(8, 0))
+        prog.label(f"{tier}_tile")
+        _emit_tiled_stage(prog, m_tile, tier)
+        prog.emit(insn_bar_sync(0))
+        if tier == "hp":
+            prog.emit(insn_lop3_and_imm(40, 7, 7))
+            prog.emit(insn_isetp_u32_imm(0, CmpOp.NE, 40, 0))
+            prog.emit(insn_bra("hp_unaligned_dot", pred=0))
+        for offset in range(0, BLOCK_SPLIT_K_TILE, elems * 32):
+            _emit_tiled_dot(prog, m_tile, tier, elems, offset)
+        if tier == "hp":
+            prog.emit(insn_bra("hp_tile_barrier"))
+            prog.label("hp_unaligned_dot")
+            for offset in range(0, BLOCK_SPLIT_K_TILE, 64):
+                _emit_tiled_dot(prog, m_tile, tier, 2, offset)
+            prog.label("hp_tile_barrier")
+        prog.emit(insn_bar_sync(0))
+        prog.emit(insn_iadd_imm(8, 8, BLOCK_SPLIT_K_TILE))
+        prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 8, 7))
+        prog.emit(insn_bra(f"{tier}_tile", pred=0))
+
+        if tier != "hp":
+            prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 4, 5))
+            prog.emit(insn_bra(f"{tier}_end", pred=0))
+            if tier == "fp4":
+                prog.emit(
+                    insn_ldc(
+                        32, prog.cbank_off("p_w_fp4_inv_gscale"), width=MemWidth.B64
+                    )
+                )
+                prog.emit(insn_ldg_e(20, 32, 6, width=MemWidth.B64))
+                prog.emit(insn_fmul(47, 20, 21))
+            else:
+                prog.emit(
+                    insn_ldc(32, prog.cbank_off("p_w_fp8_scale"), width=MemWidth.B64)
+                )
+                prog.emit(insn_imad_wide_u32_imm(32, 4, 4, 32))
+                prog.emit(insn_ldg_e(47, 32, 6, width=MemWidth.B32))
+            for row in range(m_tile):
+                prog.emit(insn_ffma(12 + row, 64 + row, 47, 12 + row))
+        prog.label(f"{tier}_end")
+        prog.emit(insn_iadd_reg(9, 9, 7))
+
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 4, 5))
+    prog.emit(insn_exit(pred=0))
+    for row in range(m_tile):
+        _emit_warp_reduce_sum(prog, 12 + row, 42)
+    prog.emit(insn_isetp_u32_imm(0, CmpOp.NE, 3, 0))
+    prog.emit(insn_exit(pred=0))
+    prog.emit(insn_mov_imm(43, 0))
+    prog.emit(insn_ldc(40, prog.cbank_off("has_bias")))
+    prog.emit(insn_isetp_u32_imm(0, CmpOp.EQ, 40, 0))
+    prog.emit(insn_bra("output", pred=0))
+    prog.emit(insn_ldc(32, prog.cbank_off("p_bias"), width=MemWidth.B64))
+    prog.emit(insn_imad_wide_u32_imm(32, 4, 2, 32))
+    prog.emit(insn_ldg_e(43, 32, 6, width=MemWidth.U16))
+    prog.emit(insn_prmt_imm(43, 43, 0x1044, RZ))
+    prog.label("output")
+    if capped:
+        prog.emit(insn_ldc(46, prog.cbank_off("inv_softcap")))
+        prog.emit(insn_ldc(47, prog.cbank_off("softcap")))
+    prog.emit(insn_ldc(32, prog.cbank_off("p_y"), width=MemWidth.B64))
+    prog.emit(insn_imad_imm(40, 5, 2, RZ))
+    prog.emit(insn_imad_wide_u32_reg(32, 55, 40, 32))
+    prog.emit(insn_imad_wide_u32_imm(32, 4, 2, 32))
+    for row in range(m_tile):
+        acc = 12 + row
+        prog.emit(insn_fadd(acc, acc, 43))
+        if capped:
+            prog.emit(insn_fmul(acc, acc, 46))
+            prog.emit(insn_mufu_tanh(acc, acc))
+            prog.emit(insn_fmul(acc, acc, 47))
+        prog.emit(insn_iadd_imm(41, 55, row))
+        prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 41, 56))
+        prog.emit(insn_f2fp_bf16_pack(42, RZ, acc))
+        prog.emit(insn_stg_e(32, 42, 6, width=MemWidth.U16, pred=0))
+        if row + 1 < m_tile:
+            prog.emit(insn_imad_wide_u32_imm(32, 5, 2, 32))
+
+    prog.emit(insn_exit())
+    return prog.assemble()
+
+
 __all__ = [
     "BLOCK_SPLIT_SASS_MAX_K",
     "BLOCK_SPLIT_THREADS_PER_CTA",
     "BLOCK_SPLIT_WARPS_PER_CTA",
     "block_split_smem_row_bytes",
     "build_block_split_gemv_bf16_cubin",
+    "build_block_split_tiled_sass_cubin",
 ]
