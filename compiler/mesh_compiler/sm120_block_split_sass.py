@@ -573,32 +573,46 @@ def build_block_split_gemv_bf16_cubin(m_unroll: int = 1) -> AssembledCubin:
     prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 40, 41))
     prog.emit(insn_bra("fp8_loop_128", pred=0))
 
-    # Optional 64-elem tail (if k_fp8 & 64)
+    # Optional general FP8 tail (0 < k_fp8 - j < 128, any multiple of 16; handles TP-sharded row-parallel!)
     prog.label("fp8_tail")
     prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 40, 7))
     prog.emit(insn_bra("fp8_scale_row", pred=0))
 
-    prog.emit(insn_imad_imm(42, 3, 2, 40))  # j + lane*2
+    prog.emit(insn_imad_imm(42, 3, 4, 40))  # R42 = j + lane*4
+    prog.emit(insn_bssy("fp8_tail_reconv"))
+    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 42, 7))
+    prog.emit(insn_bra("fp8_tail_done", pred=0))
+
     prog.emit(insn_imad_wide_u32_imm(38, 42, 1, 32))
-    prog.emit(insn_iadd_reg(43, 6, 40))  # k_fp4 + j
+    prog.emit(insn_iadd_reg(43, 6, 42))  # k_fp4 + j + lane*4
     prog.emit(insn_imad_imm(43, 43, 2, RZ))
-    prog.emit(insn_imad_imm(43, 3, 4, 43))
     prog.emit(insn_lea_ur(44, 43, 4, 0))
 
-    prog.emit(insn_ldg_e(20, 38, 6, width=MemWidth.U16))
+    prog.emit(insn_ldg_e(20, 38, 6, width=MemWidth.B32))
     prog.emit(insn_f2fp_f16_e4m3(22, 20, hi_half=False))
+    prog.emit(insn_f2fp_f16_e4m3(23, 20, hi_half=True))
     prog.emit(insn_hadd2_f32_cvt(24, 22, hi_half=False))
     prog.emit(insn_hadd2_f32_cvt(25, 22, hi_half=True))
+    prog.emit(insn_hadd2_f32_cvt(26, 23, hi_half=False))
+    prog.emit(insn_hadd2_f32_cvt(27, 23, hi_half=True))
 
     prog.emit(insn_mov_reg(49, 44))
     for m in range(m_unroll):
-        prog.emit(insn_lds_reg(20, 49, width=MemWidth.B32, offset=0))
+        prog.emit(insn_lds_reg(20, 49, width=MemWidth.B64, offset=0))
         prog.emit(insn_prmt_imm(42, 20, 0x1044, RZ))
         prog.emit(insn_prmt_imm(43, 20, 0x3244, RZ))
         prog.emit(insn_ffma(accs8[m], 42, 24, accs8[m]))
         prog.emit(insn_ffma(accs8[m], 43, 25, accs8[m]))
+        prog.emit(insn_prmt_imm(42, 21, 0x1044, RZ))
+        prog.emit(insn_prmt_imm(43, 21, 0x3244, RZ))
+        prog.emit(insn_ffma(accs8[m], 42, 26, accs8[m]))
+        prog.emit(insn_ffma(accs8[m], 43, 27, accs8[m]))
         if m + 1 < m_unroll:
             prog.emit(insn_iadd_reg(49, 49, 48))
+
+    prog.label("fp8_tail_done")
+    prog.emit(insn_bsync())
+    prog.label("fp8_tail_reconv")
 
     # Scale FP8 partial dot by per-row w_fp8_scale[n_idx] and fold into accs[m]
     prog.label("fp8_scale_row")

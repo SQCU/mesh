@@ -972,7 +972,7 @@ class PassSelectSm120Lowering:
                     and mid_codec_id == -1
                     and k_total <= BLOCK_SPLIT_SASS_MAX_K
                     and (k_fp4 % 64) == 0
-                    and (k_fp8 % 64) == 0
+                    and (k_fp8 % 16) == 0
                     and (k_hp % 8) == 0
                     and (k_fp4 + k_fp8 + k_hp) == k_total
                 ):
