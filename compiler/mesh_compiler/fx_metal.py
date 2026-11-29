@@ -2408,32 +2408,52 @@ def _lower_fx_to_ir_internal(
             ))
             continue
 
-        # ---- Pattern G4: Concat along dim 0 or last dim (aten::cat([a, b], dim=...)) ----
+        # ---- Pattern G4: Concat along dim 0 or last dim (aten::cat([a, b, ...], dim=...)) ----
         if _is_op(node, "aten::cat"):
-            tensors_arg = node.args[0]
-            if len(tensors_arg) != 2:
-                raise NotImplementedError(f"aten::cat supports 2 inputs, got {len(tensors_arg)}")
-            a_n, b_n = tensors_arg[0], tensors_arg[1]
-            a_sh, _ = _node_shape_dtype(a_n)
-            b_sh, _ = _node_shape_dtype(b_n)
+            tensors_arg = list(node.args[0])
+            if len(tensors_arg) == 0:
+                raise ValueError("aten::cat requires at least 1 input")
             ov = ensure_val(node)
             cat_dim = int(node.args[1]) if len(node.args) > 1 else 0
             if cat_dim < 0:
                 cat_dim += len(ov.shape)
-            if cat_dim == 0:
-                M = 1
-                K0 = math.prod(a_sh)
-                K1 = math.prod(b_sh)
-            else:
-                M = math.prod(ov.shape[:-1])
-                K0 = a_sh[-1]
-                K1 = b_sh[-1]
-            ops.append(IRNode(
-                MG_OP_CONCAT, ov.mg_dtype,
-                inputs=[resolve(a_n), resolve(b_n)],
-                outputs=[node.name],
-                u=[M, K0, K1, 0, 0, 0, 0, 0],
-            ))
+            if len(tensors_arg) == 1:
+                alias_map[node.name] = resolve(tensors_arg[0])
+                continue
+            # Balanced binary tree of MG_OP_CONCAT for N >= 2 inputs
+            items = [(resolve(t_n), _node_shape_dtype(t_n)[0]) for t_n in tensors_arg]
+            tmp_idx = 0
+            while len(items) > 1:
+                nxt = []
+                for pi in range(0, len(items), 2):
+                    if pi + 1 >= len(items):
+                        nxt.append(items[pi])
+                        continue
+                    (an, ash), (bn, bsh) = items[pi], items[pi + 1]
+                    is_final = (len(items) == 2 and pi == 0)
+                    out_nm = node.name if is_final else f"{node.name}__cat_{tmp_idx}"
+                    tmp_idx += 1
+                    merged_sh = list(ash)
+                    merged_sh[cat_dim] = ash[cat_dim] + bsh[cat_dim]
+                    merged_sh_t = tuple(merged_sh)
+                    if not is_final:
+                        vals[out_nm] = IRValue(out_nm, merged_sh_t, ov.mg_dtype, math.prod(merged_sh_t) * _dtype_itemsize(ov.mg_dtype))
+                    if cat_dim == 0:
+                        M = 1
+                        K0 = math.prod(ash)
+                        K1 = math.prod(bsh)
+                    else:
+                        M = math.prod(merged_sh_t[:-1])
+                        K0 = ash[-1]
+                        K1 = bsh[-1]
+                    ops.append(IRNode(
+                        MG_OP_CONCAT, ov.mg_dtype,
+                        inputs=[an, bn],
+                        outputs=[out_nm],
+                        u=[M, K0, K1, 0, 0, 0, 0, 0],
+                    ))
+                    nxt.append((out_nm, merged_sh_t))
+                items = nxt
             continue
 
         # ---- Pattern H: Standalone AllReduce & Router-Subspace AllReduce ----

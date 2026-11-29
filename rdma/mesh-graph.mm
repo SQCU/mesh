@@ -5129,8 +5129,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                              codec == MG_CODEC_HAD_INT6 || codec == MG_CODEC_HAD_INT8 ||
                              codec == MG_CODEC_LUT4_16);
         const bool is_lut = (codec == MG_CODEC_LUT4_16 || codec == MG_CODEC_TURBOQUANT_4B);
-        if (M == 1u && !is_lut) {
-          // Fast M=1 decode SIMD GEMV path: 1 simdgroup per output row, zero barriers, fused down+combine!
+        if (M <= 16u && !is_lut) {
+          // Fast small-batch (M <= 16: decode, verify B=8, chunked prefill) SIMD-GEMV MoE path!
           mg_moe_gemm_params mp0{};
           mp0.expert_w_data_stride = static_cast<uint64_t>(2u * inter_dim) * (D / 64u) * blk_bytes;
           mp0.expert_w_scale_stride = static_cast<uint64_t>(2u * inter_dim) * (D / 64u) * scl_bytes;
@@ -5151,7 +5151,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBuffer:bmgu.mtl offset:bmgu.off atIndex:4];
           [enc setBuffer:scr offset:off_mid_act atIndex:5];
           [enc setBytes:&mp0 length:sizeof(mp0) atIndex:6];
-          [enc dispatchThreadgroups:MTLSizeMake((inter_dim + 3u) / 4u, top_k, 1)
+          [enc setBytes:&top_k length:sizeof(top_k) atIndex:7];
+          [enc dispatchThreadgroups:MTLSizeMake((inter_dim + 3u) / 4u, top_k, M)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
           if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -5177,7 +5178,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBuffer:by.mtl offset:by.off atIndex:6];
           [enc setBytes:&mp1 length:sizeof(mp1) atIndex:7];
           [enc setBytes:&top_k length:sizeof(top_k) atIndex:8];
-          [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, 1, 1)
+          [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, M, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
           break;
         }

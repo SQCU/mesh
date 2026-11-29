@@ -1959,16 +1959,19 @@ inline float mg_nvfp4_dot8_bf16(uint w8, const device bfloat* xp) {
     const device float* w_meta_all [[buffer(4)]],
     device bfloat* Y [[buffer(5)]],
     constant MgMoeGemmParams& p [[buffer(6)]],
+    constant uint& top_k [[buffer(7)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
-    uint2 group [[threadgroup_position_in_grid]]) {
+    uint3 group [[threadgroup_position_in_grid]]) {
   const uint n = group.x * 4u + sg;
   const uint slot = group.y;
+  const uint tok = group.z;
   const uint N = p.N;
   const uint K = p.K;
   if (n >= N) return;
 
-  const uint e = tok_experts[slot];
+  const uint gslot = tok * top_k + slot;
+  const uint e = tok_experts[gslot];
   const float rsc = ((p.flags & MG_MOE_NVFP4_DEFAULT_SCALE) != 0u)
                         ? (1.0f / 64.0f)
                         : (((p.flags & MG_MOE_NVFP4_GLOBAL_SCALE) != 0u)
@@ -1983,13 +1986,14 @@ inline float mg_nvfp4_dot8_bf16(uint w8, const device bfloat* xp) {
   const device uchar* sg_row = s_base + ulong(n) * row_s_u8;
   const device uint* wu_row = w_base + ulong(N + n) * row_w_u32;
   const device uchar* su_row = s_base + ulong(N + n) * row_s_u8;
+  const device bfloat* X_tok = X + ulong(tok) * ulong(K);
 
   float acc_g = 0.0f;
   float acc_u = 0.0f;
   for (uint k0 = lane * 8u; k0 < K; k0 += 256u) {
     const uint idx_u32 = k0 >> 3u;
     const uint idx_s = k0 >> 4u;
-    const device bfloat* xp = X + k0;
+    const device bfloat* xp = X_tok + k0;
     float dg = mg_nvfp4_dot8_bf16(wg_row[idx_u32], xp);
     float du = mg_nvfp4_dot8_bf16(wu_row[idx_u32], xp);
     acc_g = fma(dg, mg_e4m3_decode(sg_row[idx_s]), acc_g);
@@ -2001,7 +2005,7 @@ inline float mg_nvfp4_dot8_bf16(uint w8, const device bfloat* xp) {
     float sig_g = 1.0f / (1.0f + exp(-g));
     if (p.gate_softcap > 0.0f) g = p.gate_softcap * mg_tanh_safe(g / p.gate_softcap);
     if (p.up_softcap > 0.0f) u = p.up_softcap * mg_tanh_safe(u / p.up_softcap);
-    Y[ulong(slot) * ulong(N) + ulong(n)] = bfloat((g * sig_g) * u);
+    Y[ulong(gslot) * ulong(N) + ulong(n)] = bfloat((g * sig_g) * u);
   }
 }
 
@@ -2017,8 +2021,9 @@ inline float mg_nvfp4_dot8_bf16(uint w8, const device bfloat* xp) {
     constant uint& top_k [[buffer(8)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
-    uint group_x [[threadgroup_position_in_grid]]) {
-  const uint d = group_x * 4u + sg;
+    uint2 group [[threadgroup_position_in_grid]]) {
+  const uint d = group.x * 4u + sg;
+  const uint tok = group.y;
   const uint D = p.N;
   const uint K = p.K;
   if (d >= D) return;
@@ -2028,8 +2033,9 @@ inline float mg_nvfp4_dot8_bf16(uint w8, const device bfloat* xp) {
   float y_acc = 0.0f;
 
   for (uint slot = 0u; slot < top_k; slot++) {
-    const uint e = tok_experts[slot];
-    const float rw = tok_weights[slot];
+    const uint gslot = tok * top_k + slot;
+    const uint e = tok_experts[gslot];
+    const float rw = tok_weights[gslot];
     const float rsc = ((p.flags & MG_MOE_NVFP4_DEFAULT_SCALE) != 0u)
                           ? (1.0f / 64.0f)
                           : (((p.flags & MG_MOE_NVFP4_GLOBAL_SCALE) != 0u)
@@ -2037,7 +2043,7 @@ inline float mg_nvfp4_dot8_bf16(uint w8, const device bfloat* xp) {
                                  : w_meta_all[ulong(e) * (p.expert_w_meta_stride >> 2u) + d]);
     const device uint* wd_row = (const device uint*)(w_data_all + ulong(e) * p.expert_w_data_stride) + ulong(d) * row_w_u32;
     const device uchar* sd_row = w_scale_all + ulong(e) * p.expert_w_scale_stride + ulong(d) * row_s_u8;
-    const device bfloat* x_row = mid_act + ulong(slot) * ulong(K);
+    const device bfloat* x_row = mid_act + ulong(gslot) * ulong(K);
     float acc = 0.0f;
     for (uint k0 = lane * 8u; k0 < K; k0 += 256u) {
       float dd = mg_nvfp4_dot8_bf16(wd_row[k0 >> 3u], x_row + k0);
@@ -2046,7 +2052,7 @@ inline float mg_nvfp4_dot8_bf16(uint w8, const device bfloat* xp) {
     y_acc += (rw * rsc) * simd_sum(acc);
   }
   if (lane == 0u) {
-    out[d] = bfloat(y_acc);
+    out[ulong(tok) * ulong(D) + ulong(d)] = bfloat(y_acc);
   }
 }
 
@@ -2065,17 +2071,20 @@ inline float mg_mxfp8_dot4_bf16(uchar4 w4, const device bfloat* xp) {
     const device float* w_meta_all [[buffer(4)]],
     device bfloat* Y [[buffer(5)]],
     constant MgMoeGemmParams& p [[buffer(6)]],
+    constant uint& top_k [[buffer(7)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
-    uint2 group [[threadgroup_position_in_grid]]) {
+    uint3 group [[threadgroup_position_in_grid]]) {
   (void)w_meta_all;
   const uint n = group.x * 4u + sg;
   const uint slot = group.y;
+  const uint tok = group.z;
   const uint N = p.N;
   const uint K = p.K;
   if (n >= N) return;
 
-  const uint e = tok_experts[slot];
+  const uint gslot = tok * top_k + slot;
+  const uint e = tok_experts[gslot];
   const ulong row_w_u4 = ulong(K >> 2u);
   const ulong row_s_u8 = ulong(K >> 5u);
   const device uchar4* w_base = (const device uchar4*)(w_data_all + ulong(e) * p.expert_w_data_stride);
@@ -2084,13 +2093,14 @@ inline float mg_mxfp8_dot4_bf16(uchar4 w4, const device bfloat* xp) {
   const device uchar* sg_row = s_base + ulong(n) * row_s_u8;
   const device uchar4* wu_row = w_base + ulong(N + n) * row_w_u4;
   const device uchar* su_row = s_base + ulong(N + n) * row_s_u8;
+  const device bfloat* X_tok = X + ulong(tok) * ulong(K);
 
   float acc_g = 0.0f;
   float acc_u = 0.0f;
   for (uint k0 = lane * 4u; k0 < K; k0 += 128u) {
     const uint idx_u4 = k0 >> 2u;
     const uint idx_s = k0 >> 5u;
-    const device bfloat* xp = X + k0;
+    const device bfloat* xp = X_tok + k0;
     acc_g = fma(mg_mxfp8_dot4_bf16(wg_row[idx_u4], xp), mg_e8m0_decode(sg_row[idx_s]), acc_g);
     acc_u = fma(mg_mxfp8_dot4_bf16(wu_row[idx_u4], xp), mg_e8m0_decode(su_row[idx_s]), acc_u);
   }
@@ -2100,7 +2110,7 @@ inline float mg_mxfp8_dot4_bf16(uchar4 w4, const device bfloat* xp) {
     float sig_g = 1.0f / (1.0f + exp(-g));
     if (p.gate_softcap > 0.0f) g = p.gate_softcap * mg_tanh_safe(g / p.gate_softcap);
     if (p.up_softcap > 0.0f) u = p.up_softcap * mg_tanh_safe(u / p.up_softcap);
-    Y[ulong(slot) * ulong(N) + ulong(n)] = bfloat((g * sig_g) * u);
+    Y[ulong(gslot) * ulong(N) + ulong(n)] = bfloat((g * sig_g) * u);
   }
 }
 
@@ -2116,9 +2126,10 @@ inline float mg_mxfp8_dot4_bf16(uchar4 w4, const device bfloat* xp) {
     constant uint& top_k [[buffer(8)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
-    uint group_x [[threadgroup_position_in_grid]]) {
+    uint2 group [[threadgroup_position_in_grid]]) {
   (void)w_meta_all;
-  const uint d = group_x * 4u + sg;
+  const uint d = group.x * 4u + sg;
+  const uint tok = group.y;
   const uint D = p.N;
   const uint K = p.K;
   if (d >= D) return;
@@ -2128,11 +2139,12 @@ inline float mg_mxfp8_dot4_bf16(uchar4 w4, const device bfloat* xp) {
   float y_acc = 0.0f;
 
   for (uint slot = 0u; slot < top_k; slot++) {
-    const uint e = tok_experts[slot];
-    const float rw = tok_weights[slot];
+    const uint gslot = tok * top_k + slot;
+    const uint e = tok_experts[gslot];
+    const float rw = tok_weights[gslot];
     const device uchar4* wd_row = (const device uchar4*)(w_data_all + ulong(e) * p.expert_w_data_stride) + ulong(d) * row_w_u4;
     const device uchar* sd_row = w_scale_all + ulong(e) * p.expert_w_scale_stride + ulong(d) * row_s_u8;
-    const device bfloat* x_row = mid_act + ulong(slot) * ulong(K);
+    const device bfloat* x_row = mid_act + ulong(gslot) * ulong(K);
     float acc = 0.0f;
     for (uint k0 = lane * 4u; k0 < K; k0 += 128u) {
       acc = fma(mg_mxfp8_dot4_bf16(wd_row[k0 >> 2u], x_row + k0), mg_e8m0_decode(sd_row[k0 >> 5u]), acc);
@@ -2140,7 +2152,7 @@ inline float mg_mxfp8_dot4_bf16(uchar4 w4, const device bfloat* xp) {
     y_acc += rw * simd_sum(acc);
   }
   if (lane == 0u) {
-    out[d] = bfloat(y_acc);
+    out[ulong(tok) * ulong(D) + ulong(d)] = bfloat(y_acc);
   }
 }
 
@@ -2152,16 +2164,19 @@ inline float mg_mxfp8_dot4_bf16(uchar4 w4, const device bfloat* xp) {
     const device uchar* w_meta_all [[buffer(4)]],
     device uchar* Y [[buffer(5)]],
     constant MgMoeGemmParams& p [[buffer(6)]],
+    constant uint& top_k [[buffer(7)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
-    uint2 group [[threadgroup_position_in_grid]]) {
+    uint3 group [[threadgroup_position_in_grid]]) {
   const uint n = group.x * 4u + sg;
   const uint slot = group.y;
+  const uint tok = group.z;
   const uint N = p.N;
   const uint K = p.K;
   if (n >= N) return;
 
-  const uint e = tok_experts[slot];
+  const uint gslot = tok * top_k + slot;
+  const uint e = tok_experts[gslot];
   const bool rot_x = (p.flags & MG_MOE_ROTATE_X) != 0u;
   const bool fused_geglu = (p.flags & MG_MOE_FUSED_GEGLU) != 0u;
   const uint gemm_flags = ((p.flags & MG_MOE_NVFP4_GLOBAL_SCALE) ? MG_GEMM_NVFP4_GLOBAL_SCALE : 0u) |
@@ -2169,14 +2184,15 @@ inline float mg_mxfp8_dot4_bf16(uchar4 w4, const device bfloat* xp) {
   const device uchar* w_data = w_data_all + ulong(e) * p.expert_w_data_stride;
   const device uchar* w_scale = w_scale_all + ulong(e) * p.expert_w_scale_stride;
   const device uchar* w_meta = w_meta_all + ulong(e) * p.expert_w_meta_stride;
+  const ulong x_tok_off = ulong(tok) * ulong(K);
 
   const uint kb_total = (K + 63u) >> 6u;
   float acc_g = 0.0f;
   float acc_u = 0.0f;
   for (uint kb = 0u; kb < kb_total; kb++) {
     const uint k0 = kb * 64u + lane * 2u;
-    float xa = (k0 < K) ? mg_load_typed(X, ulong(k0), p.x_dtype) : 0.0f;
-    float xb = (k0 + 1u < K) ? mg_load_typed(X, ulong(k0 + 1u), p.x_dtype) : 0.0f;
+    float xa = (k0 < K) ? mg_load_typed(X, x_tok_off + ulong(k0), p.x_dtype) : 0.0f;
+    float xb = (k0 + 1u < K) ? mg_load_typed(X, x_tok_off + ulong(k0 + 1u), p.x_dtype) : 0.0f;
     if (rot_x) {
       mg_rad_fwht64_simd(xa, xb, lane, true, false);
     }
@@ -2201,7 +2217,7 @@ inline float mg_mxfp8_dot4_bf16(uchar4 w4, const device bfloat* xp) {
     if (p.gate_softcap > 0.0f) g = p.gate_softcap * mg_tanh_safe(g / p.gate_softcap);
     if (p.up_softcap > 0.0f) u = p.up_softcap * mg_tanh_safe(u / p.up_softcap);
     float act = fused_geglu ? mg_gelu_approx(g) : (g * sig_g);
-    mg_store_typed(Y, ulong(slot) * ulong(N) + ulong(n), act * u, p.out_dtype);
+    mg_store_typed(Y, ulong(gslot) * ulong(N) + ulong(n), act * u, p.out_dtype);
   }
 }
 
@@ -2217,8 +2233,9 @@ inline float mg_mxfp8_dot4_bf16(uchar4 w4, const device bfloat* xp) {
     constant uint& top_k [[buffer(8)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
-    uint group_x [[threadgroup_position_in_grid]]) {
-  const uint d = group_x * 4u + sg;
+    uint2 group [[threadgroup_position_in_grid]]) {
+  const uint d = group.x * 4u + sg;
+  const uint tok = group.y;
   const uint D = p.N;
   const uint K = p.K;
   if (d >= D) return;
@@ -2230,12 +2247,13 @@ inline float mg_mxfp8_dot4_bf16(uchar4 w4, const device bfloat* xp) {
   float y_acc = 0.0f;
 
   for (uint slot = 0u; slot < top_k; slot++) {
-    const uint e = tok_experts[slot];
-    const float rw = tok_weights[slot];
+    const uint gslot = tok * top_k + slot;
+    const uint e = tok_experts[gslot];
+    const float rw = tok_weights[gslot];
     const device uchar* w_data = w_data_all + ulong(e) * p.expert_w_data_stride;
     const device uchar* w_scale = w_scale_all + ulong(e) * p.expert_w_scale_stride;
     const device uchar* w_meta = w_meta_all + ulong(e) * p.expert_w_meta_stride;
-    const ulong x_row = ulong(slot) * ulong(K);
+    const ulong x_row = ulong(gslot) * ulong(K);
     float acc = 0.0f;
     for (uint kb = 0u; kb < kb_total; kb++) {
       const uint k0 = kb * 64u + lane * 2u;
@@ -2254,7 +2272,7 @@ inline float mg_mxfp8_dot4_bf16(uchar4 w4, const device bfloat* xp) {
     y_acc += rw * simd_sum(acc);
   }
   if (lane == 0u) {
-    mg_store_typed(out, ulong(d), y_acc, p.out_dtype);
+    mg_store_typed(out, ulong(tok) * ulong(D) + ulong(d), y_acc, p.out_dtype);
   }
 }
 

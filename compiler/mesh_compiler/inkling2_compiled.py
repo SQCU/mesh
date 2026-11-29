@@ -248,7 +248,8 @@ class _CompiledAttention(nn.Module):
         block_table: torch.Tensor,
         seq_lens: torch.Tensor,
         q_len: int,
-    ) -> torch.Tensor:
+        return_aux: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         q_raw = F.linear(x_q, self.wq_du)
         k_raw = F.linear(x_k, self.wk_dv)
         v_raw = F.linear(x_v, self.wv_dv)
@@ -331,6 +332,8 @@ class _CompiledAttention(nn.Module):
         out = F.linear(attn_g, self.wo_ud)
         if self.world_size > 1:
             out = torch.ops.mesh.all_reduce_sum(out)
+        if return_aux:
+            return out, k_out, v_out, k_raw, v_raw
         return out
 
 
@@ -474,6 +477,9 @@ class Inkling2CompiledStep(nn.Module):
         rank: int = 0,
         last_token_only: bool = True,
         tail_mxfp8_repack: StorageCodec | None = None,
+        tap_visits: tuple[int, ...] = (),
+        kv_share_visit: int = -1,
+        return_sconv_inputs: bool = False,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -481,6 +487,9 @@ class Inkling2CompiledStep(nn.Module):
         self.rank = rank
         self.last_token_only = last_token_only
         self.tail_mxfp8_repack = tail_mxfp8_repack
+        self.tap_visits = tuple(int(v) for v in tap_visits)
+        self.kv_share_visit = int(kv_share_visit)
+        self.return_sconv_inputs = bool(return_sconv_inputs)
         self.block_size = cfg.n_layers_per_attn_res_block
 
         self.embed_tokens = nn.Parameter(
@@ -548,6 +557,15 @@ class Inkling2CompiledStep(nn.Module):
         bank_last: torch.Tensor | None = None
 
         core_start = self.cfg.loop_core_start
+        tap_set = set(self.tap_visits)
+        taps_by_visit: dict[int, torch.Tensor] = {}
+        kv_share_k: torch.Tensor | None = None
+        kv_share_v: torch.Tensor | None = None
+        k_sconv_ins: list[torch.Tensor] = []
+        v_sconv_ins: list[torch.Tensor] = []
+        attn_sconv_ins: list[torch.Tensor] = []
+        mlp_sconv_ins: list[torch.Tensor] = []
+
         for visit_idx, (lid, pass_idx) in enumerate(self.cfg.visits):
             layer = self.layers[lid]
             looped = pass_idx > 0
@@ -566,6 +584,9 @@ class Inkling2CompiledStep(nn.Module):
                     bank_last = partial
                     stack_t = prelude_stack_t
                     partial = prelude_partial
+
+            if visit_idx in tap_set:
+                taps_by_visit[visit_idx] = partial
 
             messages: torch.Tensor | None = None
             if stack_t is None and lid == 0:
@@ -602,7 +623,8 @@ class Inkling2CompiledStep(nn.Module):
                     else:
                         x_q, x_k, x_v = mixed[0], mixed[1], mixed[2]
 
-            attn_raw = layer.attn(
+            need_attn_aux = (visit_idx == self.kv_share_visit) or self.return_sconv_inputs
+            attn_res_v = layer.attn(
                 x_q,
                 x_k,
                 x_v,
@@ -616,7 +638,19 @@ class Inkling2CompiledStep(nn.Module):
                 block_table,
                 seq_lens,
                 t_len,
+                return_aux=need_attn_aux,
             )
+            if need_attn_aux:
+                attn_raw, k_out_v, v_out_v, k_raw_v, v_raw_v = attn_res_v
+                if visit_idx == self.kv_share_visit:
+                    kv_share_k = k_out_v
+                    kv_share_v = v_out_v
+                if self.return_sconv_inputs:
+                    k_sconv_ins.append(k_raw_v)
+                    v_sconv_ins.append(v_raw_v)
+                    attn_sconv_ins.append(attn_raw)
+            else:
+                attn_raw = attn_res_v
             attn_out = torch.ops.mesh.sconv_update(
                 attn_raw, layer.attn_sconv_weight, attn_conv_states[visit_idx], self.cfg.sconv_kernel_size, False
             )
@@ -644,6 +678,8 @@ class Inkling2CompiledStep(nn.Module):
                 )[0]
 
             mlp_raw = layer.mlp(mlp_in)
+            if self.return_sconv_inputs:
+                mlp_sconv_ins.append(mlp_raw)
             mlp_out = torch.ops.mesh.sconv_update(
                 mlp_raw, layer.mlp_sconv_weight, mlp_conv_states[visit_idx], self.cfg.sconv_kernel_size, False
             )
@@ -654,16 +690,31 @@ class Inkling2CompiledStep(nn.Module):
             else:
                 partial = partial + attn_out + mlp_out
 
-        final_hidden = torch.ops.mesh.attn_res_mix_q(
+        final_hidden_all = torch.ops.mesh.attn_res_mix_q(
             stack_t, partial, None, self.output_query, self.norm_weight, eps, norm_v
         )[0]
-        if self.last_token_only and t_len > 1:
-            final_hidden = final_hidden[t_len - 1 : t_len]
+        if self.cfg.num_layer_visits in tap_set:
+            taps_by_visit[self.cfg.num_layer_visits] = final_hidden_all
+        final_hidden = final_hidden_all[t_len - 1 : t_len] if (self.last_token_only and t_len > 1) else final_hidden_all
         logits = F.linear(final_hidden, self.unembed_weight)
         cap = self.cfg.final_logit_softcapping
         if cap > 0.0:
             logits = torch.tanh(logits / cap) * cap
-        return logits
+        if not self.tap_visits and self.kv_share_visit < 0 and not self.return_sconv_inputs:
+            return logits
+        outs: list[torch.Tensor] = [logits]
+        if self.tap_visits:
+            outs.append(torch.cat([taps_by_visit[v] for v in self.tap_visits], dim=0))
+        if self.kv_share_visit >= 0:
+            assert kv_share_k is not None and kv_share_v is not None
+            outs.append(kv_share_k)
+            outs.append(kv_share_v)
+        if self.return_sconv_inputs:
+            outs.append(torch.cat(k_sconv_ins, dim=0))
+            outs.append(torch.cat(v_sconv_ins, dim=0))
+            outs.append(torch.cat(attn_sconv_ins, dim=0))
+            outs.append(torch.cat(mlp_sconv_ins, dim=0))
+        return tuple(outs)
 
 
 @torch.no_grad()
@@ -925,6 +976,9 @@ def compile_inkling2_buckets(
     kv_policy: MixedKVPolicy | None = None,
     uniform_kv_codec: StorageCodec | None = None,
     tail_mxfp8_repack: StorageCodec | None = None,
+    enable_draft_outputs: bool = False,
+    tap_visits: tuple[int, ...] | None = None,
+    kv_share_visit: int = -1,
 ) -> dict[str, Any]:
     """Build & compile zero-copy-shared Metal 4 buckets (`decode`, `prefill`, optional `verify`)."""
     if cfg is None:
@@ -932,6 +986,16 @@ def compile_inkling2_buckets(
             cfg = Inkling2CompiledConfig.from_checkpoint_dir(model_dir)
         else:
             cfg = Inkling2CompiledConfig.mini()
+
+    if enable_draft_outputs:
+        if tap_visits is None:
+            tap_visits = (5, 23, 41, 48) if cfg.is_looped else (5, 11, 17, 23, 29, 35, 41, 48)
+        if kv_share_visit < 0:
+            kv_share_visit = 41
+        if verify_len <= 1:
+            verify_len = 8
+    else:
+        tap_visits = tuple(tap_visits) if tap_visits is not None else ()
 
     max_pages = max(2, (max_seq_len + page_size - 1) // page_size)
     n_kv_local = cfg.num_key_value_heads // world_size
@@ -948,12 +1012,24 @@ def compile_inkling2_buckets(
     if use_streaming_meta:
         with torch.device("meta"):
             mod_dec = Inkling2CompiledStep(
-                cfg, world_size=world_size, rank=rank, last_token_only=True, tail_mxfp8_repack=tail_mxfp8_repack
+                cfg,
+                world_size=world_size,
+                rank=rank,
+                last_token_only=True,
+                tail_mxfp8_repack=tail_mxfp8_repack,
+                tap_visits=tap_visits,
+                kv_share_visit=kv_share_visit,
             ).eval()
         loaded = 0
     else:
         mod_dec = Inkling2CompiledStep(
-            cfg, world_size=world_size, rank=rank, last_token_only=True, tail_mxfp8_repack=tail_mxfp8_repack
+            cfg,
+            world_size=world_size,
+            rank=rank,
+            last_token_only=True,
+            tail_mxfp8_repack=tail_mxfp8_repack,
+            tap_visits=tap_visits,
+            kv_share_visit=kv_share_visit,
         ).eval()
         loaded = 0
         if model_dir is not None and (Path(model_dir) / "config.json").exists():
@@ -1044,17 +1120,19 @@ def compile_inkling2_buckets(
 
     cg_verify: CompiledFXMetal | None = None
     if verify_len > 1:
-        if use_streaming_meta:
-            with torch.device("meta"):
-                mod_ver = Inkling2CompiledStep(
-                    cfg, world_size=world_size, rank=rank, last_token_only=False, tail_mxfp8_repack=tail_mxfp8_repack
-                ).eval()
-        else:
+        with torch.device("meta"):
             mod_ver = Inkling2CompiledStep(
-                cfg, world_size=world_size, rank=rank, last_token_only=False, tail_mxfp8_repack=tail_mxfp8_repack
+                cfg,
+                world_size=world_size,
+                rank=rank,
+                last_token_only=False,
+                tail_mxfp8_repack=tail_mxfp8_repack,
+                tap_visits=tap_visits,
+                kv_share_visit=kv_share_visit,
+                return_sconv_inputs=enable_draft_outputs,
             ).eval()
-            mod_ver.load_state_dict(mod_dec.state_dict(), strict=True)
-        ep_ver = torch.export.export(mod_ver, _sample_inputs(verify_len))
+        meta_ver_inputs = tuple(t.to("meta") for t in _sample_inputs(verify_len))
+        ep_ver = torch.export.export(mod_ver, meta_ver_inputs)
         cg_verify = compile_fx_to_metal(
             ep_ver,
             world_size=world_size,
@@ -1077,6 +1155,9 @@ def compile_inkling2_buckets(
         "page_size": page_size,
         "page_bytes_per_side": page_bytes_per_side,
         "kv_policy": kv_policy,
+        "tap_visits": tuple(tap_visits),
+        "kv_share_visit": kv_share_visit,
+        "enable_draft_outputs": enable_draft_outputs,
     }
 
 
