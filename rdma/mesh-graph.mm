@@ -6422,7 +6422,8 @@ static void build_concurrent_waves(mesh_graph *g) {
   g->waves.clear();
   const size_t nops = g->ops.size();
   const size_t nbufs = g->bufs.size();
-  g->use_concurrent = (nops > 0u);
+  const char *ser_env = getenv("MESH_GRAPH_SERIAL");
+  g->use_concurrent = (nops > 0u) && !(ser_env && ser_env[0] == '1');
   if (!g->use_concurrent) return;
 
   g->op_wave.assign(nops, 0u);
@@ -7109,6 +7110,73 @@ double mesh_graph_run(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps,
     if (out_tokens && g->out_tok_buf_id >= 0 && out_tok_stride > 0) {
       const void *src = mesh_graph_buffer_ptr(g, g->out_tok_buf_id);
       if (src) memcpy(out_tokens, src, static_cast<size_t>(n_steps) * out_tok_stride * sizeof(int32_t));
+    }
+
+    const char *prof_env = getenv("MESH_GRAPH_PROFILE");
+    if (prof_env && prof_env[0] == '1') {
+      id<MTLCounterSet> tsSet = nil;
+      for (id<MTLCounterSet> cs in g->dev.counterSets) {
+        if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { tsSet = cs; break; }
+      }
+      if (tsSet != nil) {
+        const size_t n_items = (g->use_concurrent && !g->waves.empty()) ? g->waves.size() : g->ops.size();
+        MTLCounterSampleBufferDescriptor *csd = [[MTLCounterSampleBufferDescriptor alloc] init];
+        csd.counterSet = tsSet;
+        csd.storageMode = MTLStorageModeShared;
+        csd.sampleCount = n_items + 1u;
+        NSError *csErr = nil;
+        id<MTLCounterSampleBuffer> csb = [g->dev newCounterSampleBufferWithDescriptor:csd error:&csErr];
+        if (csb != nil) {
+          bind_shared_transient(g);
+          const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
+          id<MTLCommandBuffer> pcb = [g->q commandBufferWithUnretainedReferences];
+          id<MTLComputeCommandEncoder> penc = g->use_concurrent
+              ? [pcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+              : [pcb computeCommandEncoder];
+          if (g->use_concurrent && !g->waves.empty()) {
+            for (size_t wi = 0; wi < g->waves.size(); wi++) {
+              if (wi > 0u) [penc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+              [penc sampleCountersInBuffer:csb atSampleIndex:wi withBarrier:NO];
+              for (uint32_t oi : g->waves[wi]) encode_one_op(g, penc, g->ops[oi], 0, g_slot, true);
+            }
+          } else {
+            for (size_t oi = 0; oi < g->ops.size(); oi++) {
+              [penc sampleCountersInBuffer:csb atSampleIndex:oi withBarrier:NO];
+              encode_one_op(g, penc, g->ops[oi], 0, g_slot, false);
+            }
+          }
+          [penc sampleCountersInBuffer:csb atSampleIndex:n_items withBarrier:NO];
+          [penc endEncoding];
+          [pcb commit];
+          [pcb waitUntilCompleted];
+          if (g->rank == 0) {
+            NSData *raw = [csb resolveCounterRange:NSMakeRange(0, n_items + 1u)];
+            if (raw && raw.length >= (n_items + 1u) * sizeof(uint64_t)) {
+              const uint64_t *ts = static_cast<const uint64_t *>(raw.bytes);
+              double kind_ms[128] = {0.0};
+              uint32_t kind_cnt[128] = {0};
+              double tot_ms = 0.0;
+              for (size_t i = 0; i < n_items; i++) {
+                const uint64_t a = ts[i], b = ts[i + 1];
+                if (a == MTLCounterErrorValue || b == MTLCounterErrorValue || b < a) continue;
+                const double dt_ms = static_cast<double>(b - a) * 1e-6;
+                tot_ms += dt_ms;
+                uint32_t rep_kind = (g->use_concurrent && !g->waves.empty())
+                    ? g->ops[g->waves[i][0]].kind : g->ops[i].kind;
+                if (rep_kind < 128u) { kind_ms[rep_kind] += dt_ms; kind_cnt[rep_kind]++; }
+              }
+              fprintf(stderr, "[MESH_GRAPH_PROFILE] items=%zu sum_ms=%.3f cb_gpu_ms=%.3f\n",
+                      n_items, tot_ms, (pcb.GPUEndTime - pcb.GPUStartTime) * 1e3);
+              for (uint32_t k = 0; k < 128u; k++) {
+                if (kind_cnt[k] > 0) {
+                  fprintf(stderr, "  kind=%2u waves=%4u total=%7.3f ms avg=%6.2f us\n",
+                          k, kind_cnt[k], kind_ms[k], (kind_ms[k] * 1e3) / kind_cnt[k]);
+                }
+              }
+            }
+          }
+        }
+      }
     }
 
     const double wall_ms = (done_ns.back() - done_ns.front()) * 1e-6;

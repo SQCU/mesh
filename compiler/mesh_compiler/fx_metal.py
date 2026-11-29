@@ -1693,52 +1693,57 @@ def _lower_fx_to_ir_internal(
                 continue
             cands_by_x.setdefault(x_n, []).append((n, wt, int(w_sh[0]), int(w_sh[1])))
 
-        # Ensure every parameter target participates in AT MOST ONE consistent weight-tuple across the graph
-        # (handles looped models where the same layer's (wq, wr, gate, sink) repeats across passes!)
-        wt_to_tuple: dict[str, tuple[str, ...]] = {}
-        bad_tuples: set[tuple[str, ...]] = set()
-        valid_groups: list[tuple[fx.Node, tuple[str, ...], list[tuple[fx.Node, str, int, int]]]] = []
+        # Partition weights by exact co-occurrence equivalence class so looped layers
+        # (where pass 0 shares x_q==x_k==x_v across 6 linears, while pass 1/2 shares x_q across 4 linears)
+        # still fuse the invariant subset (e.g. wq_du, wr_du, gate_attn, attn_sink_proj) across ALL passes!
+        wt_use_xs: dict[str, set[fx.Node]] = {}
+        wt_K: dict[str, int] = {}
         for x_n, grp in cands_by_x.items():
-            if len(grp) < 2:
+            for _, wt, _, k_in in grp:
+                wt_use_xs.setdefault(wt, set()).add(x_n)
+                wt_K[wt] = k_in
+        sig_to_wts: dict[tuple[frozenset[fx.Node], int], list[str]] = {}
+        for wt, xs in wt_use_xs.items():
+            sig_to_wts.setdefault((frozenset(xs), wt_K[wt]), []).append(wt)
+        wt_to_class: dict[str, tuple[str, ...]] = {}
+        for (_, _), wts in sig_to_wts.items():
+            if len(wts) < 2:
                 continue
-            K0 = grp[0][3]
-            if any(item[3] != K0 for item in grp):
-                continue
-            tot_N = sum(item[2] for item in grp)
-            if tot_N % 4 != 0:
-                continue
-            w_tup = tuple(item[1] for item in grp)
-            if len(set(w_tup)) != len(w_tup):
-                continue
-            conflict = False
-            for wt in w_tup:
-                prev_t = wt_to_tuple.get(wt)
-                if prev_t is not None and prev_t != w_tup:
-                    bad_tuples.add(prev_t)
-                    bad_tuples.add(w_tup)
-                    conflict = True
-            if not conflict:
-                for wt in w_tup:
-                    wt_to_tuple[wt] = w_tup
-                valid_groups.append((x_n, w_tup, grp))
+            ctup = tuple(wts)
+            for wt in ctup:
+                wt_to_class[wt] = ctup
 
         wcat_name_by_tup: dict[tuple[str, ...], str] = {}
-        for x_n, w_tup, grp in valid_groups:
-            if w_tup in bad_tuples:
-                continue
-            wcat_nm = wcat_name_by_tup.get(w_tup)
-            if wcat_nm is None:
-                wcat_nm = f"__hlin_wcat_{len(wcat_name_by_tup)}"
-                wcat_name_by_tup[w_tup] = wcat_nm
-                K0 = grp[0][3]
-                boff = 0
-                members: list[tuple[str, int, int]] = []
-                for _, wt, n_rows, _ in grp:
-                    horiz_packed_group[wt] = (wcat_nm, boff)
-                    members.append((wt, n_rows, boff))
-                    boff += n_rows * K0 * 2
-                horiz_wcat_members[wcat_nm] = members
-            horiz_first_node[grp[0][0]] = (wcat_nm, [item[0] for item in grp], grp[0][3])
+        for x_n, grp in cands_by_x.items():
+            by_cls: dict[tuple[str, ...], list[tuple[fx.Node, str, int, int]]] = {}
+            for item in grp:
+                ctup = wt_to_class.get(item[1])
+                if ctup is not None:
+                    by_cls.setdefault(ctup, []).append(item)
+            for ctup, sub_grp in by_cls.items():
+                if len(sub_grp) != len(ctup):
+                    continue
+                # Preserve canonical order of ctup so W_cat matches across all occurrences
+                by_wt = {it[1]: it for it in sub_grp}
+                ordered = [by_wt[wt] for wt in ctup]
+                tot_N = sum(it[2] for it in ordered)
+                if tot_N % 4 != 0:
+                    continue
+                wcat_nm = wcat_name_by_tup.get(ctup)
+                if wcat_nm is None:
+                    wcat_nm = f"__hlin_wcat_{len(wcat_name_by_tup)}"
+                    wcat_name_by_tup[ctup] = wcat_nm
+                    K0 = ordered[0][3]
+                    boff = 0
+                    members: list[tuple[str, int, int]] = []
+                    for _, wt, n_rows, _ in ordered:
+                        horiz_packed_group[wt] = (wcat_nm, boff)
+                        members.append((wt, n_rows, boff))
+                        boff += n_rows * K0 * 2
+                    horiz_wcat_members[wcat_nm] = members
+                # Anchor on the EARLIEST node in FX graph order so inputs are already defined
+                first_node = min((it[0] for it in ordered), key=lambda nd: nodes.index(nd))
+                horiz_first_node[first_node] = (wcat_nm, [it[0] for it in ordered], ordered[0][3])
 
         # Allocate each packed W_cat Metal buffer ONCE and populate zero-copy (1.0x RAM)
         for wcat_nm, members in horiz_wcat_members.items():
