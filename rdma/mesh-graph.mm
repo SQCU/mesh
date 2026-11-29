@@ -5128,6 +5128,56 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const bool is_had = (codec == MG_CODEC_HAD_INT4 || codec == MG_CODEC_SEL2_HAD_INT4 ||
                              codec == MG_CODEC_HAD_INT6 || codec == MG_CODEC_HAD_INT8 ||
                              codec == MG_CODEC_LUT4_16);
+        const bool is_lut = (codec == MG_CODEC_LUT4_16 || codec == MG_CODEC_TURBOQUANT_4B);
+        if (M == 1u && !is_lut) {
+          // Fast M=1 decode SIMD GEMV path: 1 simdgroup per output row, zero barriers, fused down+combine!
+          mg_moe_gemm_params mp0{};
+          mp0.expert_w_data_stride = static_cast<uint64_t>(2u * inter_dim) * (D / 64u) * blk_bytes;
+          mp0.expert_w_scale_stride = static_cast<uint64_t>(2u * inter_dim) * (D / 64u) * scl_bytes;
+          mp0.expert_w_meta_stride = (codec == MG_CODEC_NVFP4 && has_meta_gu) ? sizeof(float) : 0u;
+          mp0.N = inter_dim; mp0.K = D; mp0.codec = codec;
+          mp0.flags = MG_MOE_FUSED_SWIGLU | (is_had ? MG_MOE_ROTATE_X : 0u) |
+                      (codec == MG_CODEC_NVFP4 ? (has_meta_gu ? MG_MOE_NVFP4_GLOBAL_SCALE : MG_MOE_NVFP4_DEFAULT_SCALE) : 0u);
+          mp0.x_dtype = 0u; mp0.out_dtype = 0u;
+          mp0.gate_softcap = op.f[2]; mp0.up_softcap = op.f[3];
+          [enc setComputePipelineState:get_pso(g, g->lib_wcodec,
+              (codec == MG_CODEC_NVFP4) ? "mg_moe_decode_nvfp4_gate_up_swiglu" : "mg_moe_decode_gate_up_swiglu")];
+          [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+          [enc setBuffer:scr offset:off_texp atIndex:1];
+          [enc setBuffer:bwgu.mtl offset:bwgu.off atIndex:2];
+          [enc setBuffer:bsgu.mtl offset:bsgu.off atIndex:3];
+          [enc setBuffer:bmgu.mtl offset:bmgu.off atIndex:4];
+          [enc setBuffer:scr offset:off_mid_act atIndex:5];
+          [enc setBytes:&mp0 length:sizeof(mp0) atIndex:6];
+          [enc dispatchThreadgroups:MTLSizeMake((inter_dim + 3u) / 4u, top_k, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+          mg_moe_gemm_params mp1{};
+          mp1.expert_w_data_stride = static_cast<uint64_t>(D) * (inter_dim / 64u) * blk_bytes;
+          mp1.expert_w_scale_stride = static_cast<uint64_t>(D) * (inter_dim / 64u) * scl_bytes;
+          mp1.expert_w_meta_stride = (codec == MG_CODEC_NVFP4 && has_meta_d) ? sizeof(float) : 0u;
+          mp1.N = D; mp1.K = inter_dim; mp1.codec = codec;
+          mp1.flags = (is_had ? MG_MOE_ROTATE_X : 0u) |
+                      (codec == MG_CODEC_NVFP4 ? (has_meta_d ? MG_MOE_NVFP4_GLOBAL_SCALE : MG_MOE_NVFP4_DEFAULT_SCALE) : 0u);
+          mp1.x_dtype = 0u; mp1.out_dtype = 0u;
+          mp1.gate_softcap = 0.0f; mp1.up_softcap = 0.0f;
+          [enc setComputePipelineState:get_pso(g, g->lib_wcodec,
+              (codec == MG_CODEC_NVFP4) ? "mg_moe_decode_nvfp4_down_combine" : "mg_moe_decode_down_combine")];
+          [enc setBuffer:scr offset:off_mid_act atIndex:0];
+          [enc setBuffer:scr offset:off_texp atIndex:1];
+          [enc setBuffer:scr offset:off_tw atIndex:2];
+          [enc setBuffer:bwd.mtl offset:bwd.off atIndex:3];
+          [enc setBuffer:bsd.mtl offset:bsd.off atIndex:4];
+          [enc setBuffer:bmd.mtl offset:bmd.off atIndex:5];
+          [enc setBuffer:by.mtl offset:by.off atIndex:6];
+          [enc setBytes:&mp1 length:sizeof(mp1) atIndex:7];
+          [enc setBytes:&top_k length:sizeof(top_k) atIndex:8];
+          [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          break;
+        }
+
         mg_moe_gemm_params mp0{};
         mp0.expert_w_data_stride = static_cast<uint64_t>(2u * inter_dim) * (D / 64u) * blk_bytes;
         mp0.expert_w_scale_stride = static_cast<uint64_t>(2u * inter_dim) * (D / 64u) * scl_bytes;
