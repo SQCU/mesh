@@ -2516,7 +2516,7 @@ class PassCSEAndFuseNormPairCat:
                 if not (n.kind == MG_OP_MP_NORM and n.outputs and n.outputs[0] not in used)
             ]
 
-        # 4. Fuse MG_OP_MP_NORM_PAIR_CAT(dest, msg) -> MG_OP_LINEAR(pair, W_down) into MG_OP_CTRL_PAIR_DOWN (M==1)
+        # 4. Fuse MG_OP_MP_NORM_PAIR_CAT(dest, msg) -> MG_OP_LINEAR(pair, W_down) into MG_OP_CTRL_PAIR_DOWN (M<=16)
         use_cnt: dict[str, int] = {}
         for node in graph.nodes:
             for inp in node.inputs:
@@ -2545,18 +2545,18 @@ class PassCSEAndFuseNormPairCat:
             M, R, K = int(node.u[0]), int(node.u[1]), int(node.u[2])
             D = int(pn.u[1])
             if (
-                M == 1 and int(pn.u[0]) == 1 and K == 2 * D and (D % 4 == 0)
+                1 <= M <= 16 and int(pn.u[0]) == M and K == 2 * D and (D % 4 == 0)
                 and R <= 128 and node.mg_dtype == MG_DTYPE_BF16 and pn.mg_dtype == MG_DTYPE_BF16
             ):
                 node.kind = MG_OP_CTRL_PAIR_DOWN
                 node.inputs = [pn.inputs[0], pn.inputs[1], node.inputs[1]]
-                node.u = [1, R, D, 0, 0, 0, 0, 0]
+                node.u = [M, R, D, 0, 0, 0, 0, 0]
                 node.f = [float(pn.f[0]), 0.0, 0.0, 0.0]
                 dead_idx.add(pi)
                 ctrl_down_fused += 1
 
-        # 5. Fuse MG_OP_LINEAR(h, W_gf) -> MG_OP_LOOP_GATE_NORM(dest, msg, gain_alias, forget_alias, nw)
-        #    into MG_OP_CTRL_UP_GATE_NORM(dest, msg, h, W_gf, nw) for M==1!
+        # 5. Fuse controller up-projections -> MG_OP_LOOP_GATE_NORM into MG_OP_CTRL_UP_GATE_NORM for M<=16!
+        #    Supports BOTH horizontally-packed W_gf (M==1) AND separate (W_gain, W_forget) (M=1..16).
         lin_prod: dict[str, int] = {}
         for i, node in enumerate(graph.nodes):
             if i not in dead_idx and node.kind == MG_OP_LINEAR and node.outputs and node.outputs[0] is not None:
@@ -2567,29 +2567,47 @@ class PassCSEAndFuseNormPairCat:
             if node.kind != MG_OP_LOOP_GATE_NORM or len(node.inputs) < 5 or not node.outputs:
                 continue
             dest_nm, msg_nm, g_nm, f_nm, nw_nm = node.inputs[:5]
-            if g_nm not in graph.values or f_nm not in graph.values:
-                continue
-            gv, fv = graph.values[g_nm], graph.values[f_nm]
-            if gv.alias_of is None or gv.alias_of != fv.alias_of:
-                continue
-            gf_nm = gv.alias_of
-            if gf_nm not in lin_prod or use_cnt.get(gf_nm, 0) != 2:
-                continue
-            li = lin_prod[gf_nm]
-            ln = graph.nodes[li]
             M, D = int(node.u[0]), int(node.u[1])
-            lM, lN, lK = int(ln.u[0]), int(ln.u[1]), int(ln.u[2])
+            if not (1 <= M <= 16 and (D % 4 == 0) and D <= 7680 and node.mg_dtype == MG_DTYPE_BF16):
+                continue
+            if g_nm in graph.values and f_nm in graph.values:
+                gv, fv = graph.values[g_nm], graph.values[f_nm]
+                if gv.alias_of is not None and gv.alias_of == fv.alias_of:
+                    gf_nm = gv.alias_of
+                    if gf_nm in lin_prod and use_cnt.get(gf_nm, 0) == 2:
+                        li = lin_prod[gf_nm]
+                        ln = graph.nodes[li]
+                        lM, lN, lK = int(ln.u[0]), int(ln.u[1]), int(ln.u[2])
+                        if (
+                            lM == 1 and lM == M and lN == 2 * D and lK <= 64 and (lK % 4 == 0)
+                            and gv.alias_byte_off == 0 and fv.alias_byte_off == D * 2
+                            and ln.mg_dtype == MG_DTYPE_BF16
+                        ):
+                            node.kind = MG_OP_CTRL_UP_GATE_NORM
+                            node.inputs = [dest_nm, msg_nm, ln.inputs[0], ln.inputs[1], ln.inputs[1], nw_nm]
+                            node.u = [M, D, lK, ctrl_up_fused & 15, 1, 0, 0, 0]
+                            dead_idx.add(li)
+                            ctrl_up_fused += 1
+                            continue
             if (
-                M == 1 and lM == 1 and lN == 2 * D and (D % 4 == 0) and D <= 7680
-                and lK <= 64 and (lK % 4 == 0)
-                and gv.alias_byte_off == 0 and fv.alias_byte_off == D * 2
-                and node.mg_dtype == MG_DTYPE_BF16 and ln.mg_dtype == MG_DTYPE_BF16
+                g_nm in lin_prod and f_nm in lin_prod
+                and use_cnt.get(g_nm, 0) == 1 and use_cnt.get(f_nm, 0) == 1
             ):
-                node.kind = MG_OP_CTRL_UP_GATE_NORM
-                node.inputs = [dest_nm, msg_nm, ln.inputs[0], ln.inputs[1], nw_nm]
-                node.u = [1, D, lK, ctrl_up_fused & 15, 0, 0, 0, 0]
-                dead_idx.add(li)
-                ctrl_up_fused += 1
+                gi, fi = lin_prod[g_nm], lin_prod[f_nm]
+                gn, fn = graph.nodes[gi], graph.nodes[fi]
+                if (
+                    gn.inputs[0] == fn.inputs[0]
+                    and int(gn.u[0]) == M and int(fn.u[0]) == M
+                    and int(gn.u[1]) == D and int(fn.u[1]) == D
+                    and int(gn.u[2]) == int(fn.u[2]) and int(gn.u[2]) <= 64 and (int(gn.u[2]) % 4 == 0)
+                    and gn.mg_dtype == MG_DTYPE_BF16 and fn.mg_dtype == MG_DTYPE_BF16
+                ):
+                    node.kind = MG_OP_CTRL_UP_GATE_NORM
+                    node.inputs = [dest_nm, msg_nm, gn.inputs[0], gn.inputs[1], fn.inputs[1], nw_nm]
+                    node.u = [M, D, int(gn.u[2]), ctrl_up_fused & 15, 0, 0, 0, 0]
+                    dead_idx.add(gi)
+                    dead_idx.add(fi)
+                    ctrl_up_fused += 1
 
         if dead_idx:
             graph.nodes = [n for i, n in enumerate(graph.nodes) if i not in dead_idx]

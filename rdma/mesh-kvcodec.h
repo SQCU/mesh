@@ -1033,6 +1033,30 @@ inline void mg_store_vec_codec(
 
   threadgroup float sm_red[16];
   const device bfloat* k_src = k_in + (ulong(tok) * cfg.n_kv_heads + kv_h) * cfg.head_dim;
+  const bool block_indep = (codec == MG_CODEC_BF16 || codec == MG_CODEC_HAD_INT4 || codec == MG_CODEC_HAD_INT6 ||
+                            codec == MG_CODEC_HAD_INT8 || codec == MG_CODEC_SEL2_HAD_INT4 ||
+                            codec == MG_CODEC_SEL2_HAD_INT6 || codec == MG_CODEC_BS46);
+  if (block_indep && !k_eq_v && cfg.head_dim == 128u) {
+    // Parallel K (sg=0,1) + V (sg=2,3) simultaneous encode with ZERO TG barriers!
+    if (sg < 2u) {
+      mg_store_vec_codec(
+          k_src, k_pool + dst_off, codec, 128u,
+          cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, false, rht_no_rht, sg, lane, sm_red);
+    } else if (sg < 4u) {
+      uint v_slot_stride = ((cfg.flags & MG_KV_FLAG_PAGE_SLOT_BYTES) != 0u)
+          ? page_slot_bytes[phys_page]
+          : ((cfg.stride_slot_bytes != 0u)
+              ? cfg.stride_slot_bytes
+              : mg_kv_codec_slot_bytes_dev(codec, 128u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, true));
+      ulong v_head_stride = ulong(cfg.page_size) * ulong(v_slot_stride);
+      ulong v_dst_off = page_off + ulong(kv_h) * v_head_stride + slot_in_page * ulong(v_slot_stride);
+      const device bfloat* v_src = v_in + (ulong(tok) * cfg.n_kv_heads + kv_h) * 128ul;
+      mg_store_vec_codec(
+          v_src, v_pool + v_dst_off, codec, 128u,
+          cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, true, rht_no_rht, sg - 2u, lane, sm_red);
+    }
+    return;
+  }
   mg_store_vec_codec(
       k_src, k_pool + dst_off, codec, cfg.head_dim,
       cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, false, rht_no_rht, sg, lane, sm_red);
@@ -1944,6 +1968,49 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
       sm_k, sm_v, sm_kpos, sm_codec, sm_k_off, sm_v_off, cfg, gid, tid);
 }
 
+[[kernel]] void mg_paged_mixed_flash_decode_split_d128_q8(
+    const device bfloat* Q         [[buffer(0)]],
+    const device uchar* k_pool     [[buffer(1)]],
+    const device uchar* v_pool     [[buffer(2)]],
+    const device int* block_table  [[buffer(3)]],
+    const device int* seq_lens     [[buffer(4)]],
+    const device uchar* page_codec_id [[buffer(5)]],
+    const device ulong* page_byte_off [[buffer(6)]],
+    const device uint* page_slot_bytes [[buffer(7)]],
+    const device uchar* slot_bos_flags [[buffer(8)]],
+    const device bfloat* rel_q     [[buffer(9)]],
+    const device bfloat* rel_logits_p [[buffer(10)]],
+    const device int* q_positions  [[buffer(11)]],
+    const device int* sparse_indices [[buffer(12)]],
+    const device uchar* rvq_remap  [[buffer(13)]],
+    const device half4* rvq_codebooks [[buffer(14)]],
+    const device half4* rvq_mu     [[buffer(15)]],
+    const device half* rvq_adc_lut [[buffer(16)]],
+    const device float* rope_cos   [[buffer(17)]],
+    const device float* rope_sin   [[buffer(18)]],
+    device float* O_part           [[buffer(19)]],
+    device float* m_part           [[buffer(20)]],
+    device float* l_part           [[buffer(21)]],
+    constant MgMixedAttnDesc& cfg  [[buffer(22)]],
+    const device float* attn_sink  [[buffer(23)]],
+    const device bfloat* gate_attn [[buffer(24)]],
+    device bfloat* out_bf16        [[buffer(25)]],
+    uint3 gid                      [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]]) {
+  (void)rvq_adc_lut; (void)rope_cos; (void)rope_sin;
+  threadgroup float sm_k[8 * 128];
+  threadgroup float sm_v[8 * 128];
+  threadgroup int sm_kpos[8];
+  threadgroup uint sm_codec[8];
+  threadgroup ulong sm_k_off[8];
+  threadgroup ulong sm_v_off[8];
+  mg_paged_mixed_flash_decode_split_d128_impl<8u>(
+      Q, k_pool, v_pool, block_table, seq_lens, page_codec_id, page_byte_off, page_slot_bytes,
+      slot_bos_flags, rel_q, rel_logits_p, q_positions, sparse_indices, rvq_remap, rvq_codebooks,
+      rvq_mu, O_part, m_part, l_part, attn_sink, gate_attn, out_bf16,
+      sm_k, sm_v, sm_kpos, sm_codec, sm_k_off, sm_v_off, cfg, gid, tid);
+}
+
 // Split-K online-softmax reducer with fused attn_sink + gate_attn sigmoid gate.
 // Grid: (B * q_len * n_q_heads, 1, 1), TG: (256, 1, 1)
 [[kernel]] void mg_paged_mixed_flash_reduce(
@@ -2111,6 +2178,82 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
     }
   }
 }
+
+// Single-pass 1-simdgroup (TG=32) register-cached Q/K/V/R prep for head_dim==128 & d_rel<=32!
+// Zero TG barriers and 1x DRAM read of each head.
+[[kernel]] void mg_inkling2_qkvr_prep_d128(
+    const device bfloat* q_in      [[buffer(0)]],
+    const device bfloat* k_in      [[buffer(1)]],
+    const device bfloat* v_in      [[buffer(2)]],
+    const device bfloat* r_in      [[buffer(3)]],
+    const device bfloat* q_scale   [[buffer(4)]],
+    const device bfloat* r_scale   [[buffer(5)]],
+    const device float* tau        [[buffer(6)]],
+    device bfloat* q_out           [[buffer(7)]],
+    device bfloat* k_out           [[buffer(8)]],
+    device bfloat* v_out           [[buffer(9)]],
+    device bfloat* r_out           [[buffer(10)]],
+    constant MgInkling2PrepDesc& c [[buffer(11)]],
+    uint tgid                      [[threadgroup_position_in_grid]],
+    uint lane                      [[thread_index_in_simdgroup]]) {
+  uint stride_t = c.n_q_heads + 2u * c.n_kv_heads + ((c.d_rel > 0u) ? c.n_q_heads : 0u);
+  uint t = tgid / stride_t;
+  uint idx = tgid % stride_t;
+  if (t >= c.T) return;
+  float tau_t = (c.has_tau != 0u) ? tau[t] : 1.0f;
+
+  if (idx < c.n_q_heads) {
+    uint h = idx;
+    ulong base4 = (ulong(t) * c.n_q_heads + h) * 32ul;
+    const device vec<bfloat, 4>* q4 = reinterpret_cast<const device vec<bfloat, 4>*>(q_in) + base4;
+    const device vec<bfloat, 4>* s4 = reinterpret_cast<const device vec<bfloat, 4>*>(q_scale) + ulong(h) * 32ul;
+    device vec<bfloat, 4>* o4 = reinterpret_cast<device vec<bfloat, 4>*>(q_out) + base4;
+    float4 v = float4(q4[lane]) * float4(s4[lane]);
+    float norm = sqrt(simd_sum(dot(v, v)));
+    float clip = min(c.qk_clip_thresh / (norm + c.eps), 1.0f);
+    float4 y = v * clip;
+    if (c.has_tau != 0u) y = float4(vec<bfloat, 4>(y)) * tau_t;
+    o4[lane] = vec<bfloat, 4>(y);
+    return;
+  }
+  idx -= c.n_q_heads;
+  if (idx < c.n_kv_heads) {
+    uint h = idx;
+    ulong base4 = (ulong(t) * c.n_kv_heads + h) * 32ul;
+    const device vec<bfloat, 4>* k4 = reinterpret_cast<const device vec<bfloat, 4>*>(k_in) + base4;
+    device vec<bfloat, 4>* o4 = reinterpret_cast<device vec<bfloat, 4>*>(k_out) + base4;
+    float4 v = float4(k4[lane]);
+    float norm = sqrt(simd_sum(dot(v, v)));
+    float clip = min(c.qk_clip_thresh / (norm + c.eps), 1.0f);
+    o4[lane] = vec<bfloat, 4>(v * clip);
+    return;
+  }
+  idx -= c.n_kv_heads;
+  if (idx < c.n_kv_heads) {
+    uint h = idx;
+    ulong base4 = (ulong(t) * c.n_kv_heads + h) * 32ul;
+    const device vec<bfloat, 4>* v4 = reinterpret_cast<const device vec<bfloat, 4>*>(v_in) + base4;
+    device vec<bfloat, 4>* o4 = reinterpret_cast<device vec<bfloat, 4>*>(v_out) + base4;
+    float4 v = float4(v4[lane]);
+    float rstd = rsqrt(simd_sum(dot(v, v)) / 128.0f + c.eps);
+    o4[lane] = vec<bfloat, 4>(v * rstd);
+    return;
+  }
+  idx -= c.n_kv_heads;
+  if (c.d_rel > 0u && idx < c.n_q_heads) {
+    uint h = idx;
+    ulong base = (ulong(t) * c.n_q_heads + h) * c.d_rel;
+    const device bfloat* sc = r_scale + ulong(h) * c.d_rel;
+    float v = (lane < c.d_rel) ? (float(r_in[base + lane]) * float(sc[lane])) : 0.0f;
+    float norm = sqrt(simd_sum(v * v));
+    float clip = min(c.rel_clip_thresh / (norm + c.eps), 1.0f);
+    if (lane < c.d_rel) {
+      float y = v * clip;
+      if (c.has_tau != 0u) y = float(bfloat(y)) * tau_t;
+      r_out[base + lane] = bfloat(y);
+    }
+  }
+}
 )MSL";
 
   // =========================================================================
@@ -2189,6 +2332,85 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
   state_io[sbase + 0u] = bfloat(s0);
   state_io[sbase + 1u] = bfloat(s1);
   state_io[sbase + 2u] = bfloat(s2);
+}
+
+// Vectorized 4-channel-per-thread stateful causal short-conv (k=4), C % 4 == 0 and head_dim % 4 == 0!
+// Coalesced vec<bfloat, 4> x_in/y_out, coalesced 3x bfloat4 state_io [B, C, 3], 4x fewer dyn_w loads!
+[[kernel]] void mg_sconv_update_vec4(
+    const device bfloat* x_in      [[buffer(0)]],
+    const device bfloat* static_w  [[buffer(1)]],
+    const device bfloat* dyn_w     [[buffer(2)]],
+    device bfloat* state_io        [[buffer(3)]],
+    device bfloat* y_out           [[buffer(4)]],
+    constant MgSconvDesc& cfg      [[buffer(5)]],
+    uint gid                       [[thread_position_in_grid]]) {
+  const uint C4 = cfg.C >> 2u;
+  if (gid >= cfg.B * C4) return;
+  const uint b = gid / C4;
+  const uint c4 = gid % C4;
+  const bool is_dyn = (cfg.flags & MG_SCONV_FLAG_DYNAMIC) != 0u;
+  const bool k_major = (cfg.flags & MG_SCONV_FLAG_STATIC_K_MAJOR) != 0u;
+  const bool no_res = (cfg.flags & MG_SCONV_FLAG_NO_RESIDUAL) != 0u;
+
+  float4 sw0, sw1, sw2, sw3;
+  if (k_major) {
+    const device vec<bfloat, 4>* sw4 = reinterpret_cast<const device vec<bfloat, 4>*>(static_w);
+    sw0 = float4(sw4[0u * C4 + c4]);
+    sw1 = float4(sw4[1u * C4 + c4]);
+    sw2 = float4(sw4[2u * C4 + c4]);
+    sw3 = float4(sw4[3u * C4 + c4]);
+  } else {
+    const device vec<bfloat, 4>* sw4 = reinterpret_cast<const device vec<bfloat, 4>*>(static_w) + ulong(c4) * 4ul;
+    float4 w0 = float4(sw4[0]);
+    float4 w1 = float4(sw4[1]);
+    float4 w2 = float4(sw4[2]);
+    float4 w3 = float4(sw4[3]);
+    sw0 = float4(w0.x, w1.x, w2.x, w3.x);
+    sw1 = float4(w0.y, w1.y, w2.y, w3.y);
+    sw2 = float4(w0.z, w1.z, w2.z, w3.z);
+    sw3 = float4(w0.w, w1.w, w2.w, w3.w);
+  }
+
+  float inv_norm = cfg.inv_norm;
+  if (inv_norm <= 0.0f) {
+    inv_norm = no_res ? 1.0f : (is_dyn ? rsqrt(9.0f) : rsqrt(5.0f));
+  }
+
+  device vec<bfloat, 4>* st4 = reinterpret_cast<device vec<bfloat, 4>*>(state_io) + (ulong(b) * C4 + c4) * 3ul;
+  float4 p0 = float4(st4[0]); // [c0.s0, c0.s1, c0.s2, c1.s0]
+  float4 p1 = float4(st4[1]); // [c1.s1, c1.s2, c2.s0, c2.s1]
+  float4 p2 = float4(st4[2]); // [c2.s2, c3.s0, c3.s1, c3.s2]
+  float4 s0 = float4(p0.x, p0.w, p1.z, p2.y);
+  float4 s1 = float4(p0.y, p1.x, p1.w, p2.z);
+  float4 s2 = float4(p0.z, p1.y, p2.x, p2.w);
+
+  const uint h_dyn = max(cfg.H_dyn, 1u);
+  const uint head_dim4 = max(C4 / h_dyn, 1u);
+  const uint dh = min(c4 / head_dim4, h_dyn - 1u);
+
+  const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(x_in);
+  device vec<bfloat, 4>* y4 = reinterpret_cast<device vec<bfloat, 4>*>(y_out);
+  const device vec<bfloat, 4>* dw4 = reinterpret_cast<const device vec<bfloat, 4>*>(dyn_w);
+
+  for (uint t = 0u; t < cfg.T; ++t) {
+    const ulong xoff4 = (ulong(b) * cfg.T + t) * C4 + c4;
+    float4 xt = float4(x4[xoff4]);
+    float4 acc = no_res ? float4(0.0f) : xt;
+    if (!is_dyn) {
+      acc += sw0 * s0 + sw1 * s1 + sw2 * s2 + sw3 * xt;
+    } else {
+      float4 dw = float4(dw4[(ulong(b) * cfg.T + t) * h_dyn + dh]);
+      acc += (sw0 + dw.x) * xt + (sw1 + dw.y) * s2 + (sw2 + dw.z) * s1 + (sw3 + dw.w) * s0;
+    }
+    y4[xoff4] = vec<bfloat, 4>(acc * inv_norm);
+    s0 = s1;
+    s1 = s2;
+    s2 = xt;
+  }
+
+  st4[0] = vec<bfloat, 4>(float4(s0.x, s1.x, s2.x, s0.y));
+  st4[1] = vec<bfloat, 4>(float4(s1.y, s2.y, s0.z, s1.z));
+  st4[2] = vec<bfloat, 4>(float4(s2.z, s0.w, s1.w, s2.w));
 }
 
 // Exact Block Attention Residuals (AttnRes) — template-specialized, zero-spill, batched-barrier, vectorized.
@@ -2580,8 +2802,7 @@ template <uint Q_STREAMS>
   threadgroup float sm_rstd[Q_STREAMS];
   threadgroup float sm_post[32];
 
-  // Cache all N <= 10 source bfloat4 vectors in registers (max 20 regs)!
-  vec<bfloat, 4> v_cache[10];
+  // Pass 1: single L1/L2-warmed scan (zero stack spills, register-cached query!)
   for (uint n = 0u; n < N; ++n) {
     float4 vf = float4(0.0f);
     if (active) {
@@ -2590,7 +2811,6 @@ template <uint Q_STREAMS>
       } else {
         vf = float4(stk4[(ulong(n) * cfg.T + t) * D4 + tid]);
       }
-      v_cache[n] = vec<bfloat, 4>(vf);
     }
     float ss_sg = simd_sum(dot(vf, vf));
     if (lane == 0u) sm_ss[n * 32u + sg] = ss_sg;
@@ -2641,7 +2861,7 @@ template <uint Q_STREAMS>
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Pass 2: mix directly from register-cached v_cache[0..N-1] (ZERO DRAM re-reads!)
+  // Pass 2: L1/L2-resident mix + fused post-RMSNorm (zero Pass-3 re-reads, zero stack spills!)
   const device vec<bfloat, 4>* nw4 = reinterpret_cast<const device vec<bfloat, 4>*>(norm_weight);
   device vec<bfloat, 4>* obf4 = reinterpret_cast<device vec<bfloat, 4>*>(out_bf16);
   device float4* of32_4 = reinterpret_cast<device float4*>(out_f32);
@@ -2651,7 +2871,9 @@ template <uint Q_STREAMS>
   for (uint q = 0u; q < Q_STREAMS; ++q) acc[q] = float4(0.0f);
   if (active) {
     for (uint n = 0u; n < N; ++n) {
-      float4 vf = float4(v_cache[n]);
+      float4 vf = (n == cfg.num_blocks)
+          ? (float4(lst4[tid]) + (has_addend ? float4(add4[tid]) : float4(0.0f)))
+          : float4(stk4[(ulong(n) * cfg.T + t) * D4 + tid]);
 #pragma clang loop unroll(full)
       for (uint q = 0u; q < Q_STREAMS; ++q) {
         if (q < Qs) acc[q] += sm_probs[q * 10u + n] * vf;
@@ -2701,6 +2923,189 @@ template [[host_name("mg_attn_res_mix_fast_q1")]] [[kernel]] void mg_attn_res_mi
 template [[host_name("mg_attn_res_mix_fast_q2")]] [[kernel]] void mg_attn_res_mix_fast_t<2u>(const device bfloat*, const device bfloat*, const device bfloat*, const device float*, const device bfloat*, device bfloat*, device float*, constant MgAttnResDesc&, uint, uint, uint, uint, uint);
 template [[host_name("mg_attn_res_mix_fast_q3")]] [[kernel]] void mg_attn_res_mix_fast_t<3u>(const device bfloat*, const device bfloat*, const device bfloat*, const device float*, const device bfloat*, device bfloat*, device float*, constant MgAttnResDesc&, uint, uint, uint, uint, uint);
 template [[host_name("mg_attn_res_mix_fast_q4")]] [[kernel]] void mg_attn_res_mix_fast_t<4u>(const device bfloat*, const device bfloat*, const device bfloat*, const device float*, const device bfloat*, device bfloat*, device float*, constant MgAttnResDesc&, uint, uint, uint, uint, uint);
+
+// Single-pass 2x-bfloat4 register-cached AttnRes mix for 4096 < D <= 8192 (e.g. 594B Small D=4608, D4=1152 -> TG=576)!
+// Handles ALL T >= 1 (B=1, B=8 verify, B=16 prefill) with 1x stack load, 1x query load, ZERO Pass-2 DRAM re-reads!
+template <uint Q_STREAMS>
+[[kernel]] void mg_attn_res_mix_fast2_t(
+    const device bfloat* stack_in     [[buffer(0)]],
+    const device bfloat* last_in      [[buffer(1)]],
+    const device bfloat* addend_in    [[buffer(2)]],
+    const device float* query         [[buffer(3)]],
+    const device bfloat* norm_weight  [[buffer(4)]],
+    device bfloat* out_bf16           [[buffer(5)]],
+    device float* out_f32             [[buffer(6)]],
+    constant MgAttnResDesc& cfg       [[buffer(7)]],
+    uint t                            [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint tg_sz                        [[threads_per_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint n_sg                         [[simdgroups_per_threadgroup]]) {
+  if (t >= cfg.T) return;
+  const uint N = min(cfg.num_blocks + 1u, 10u);
+  const uint Qs = min(cfg.Q_streams, Q_STREAMS);
+  const uint D = cfg.D;
+  const uint D4 = D >> 2u;
+  const bool has_addend = (cfg.flags & MG_ATTNRES_FLAG_HAS_ADDEND) != 0u;
+  const bool has_nw = (cfg.flags & MG_ATTNRES_FLAG_HAS_NORM_WEIGHT) != 0u;
+  const bool norm_vals = (cfg.flags & MG_ATTNRES_FLAG_NORM_VALUES) != 0u;
+  const bool out_fp32 = (cfg.flags & MG_ATTNRES_FLAG_OUT_FP32) != 0u;
+  const uint i0 = tid;
+  const uint i1 = tid + tg_sz;
+  const bool a0 = (i0 < D4);
+  const bool a1 = (i1 < D4);
+
+  const device float4* q4 = reinterpret_cast<const device float4*>(query);
+  float4 qr0[Q_STREAMS], qr1[Q_STREAMS];
+#pragma clang loop unroll(full)
+  for (uint q = 0u; q < Q_STREAMS; ++q) {
+    qr0[q] = (a0 && q < Qs) ? q4[ulong(q) * D4 + i0] : float4(0.0f);
+    qr1[q] = (a1 && q < Qs) ? q4[ulong(q) * D4 + i1] : float4(0.0f);
+  }
+
+  const device vec<bfloat, 4>* stk4 = reinterpret_cast<const device vec<bfloat, 4>*>(stack_in);
+  const device vec<bfloat, 4>* lst4 = reinterpret_cast<const device vec<bfloat, 4>*>(last_in) + ulong(t) * D4;
+  const device vec<bfloat, 4>* add4 = reinterpret_cast<const device vec<bfloat, 4>*>(addend_in) + ulong(t) * D4;
+
+  threadgroup float sm_inv_rms[10];
+  threadgroup float sm_probs[Q_STREAMS * 10];
+  threadgroup float sm_ss[10 * 32];
+  threadgroup float sm_qd[Q_STREAMS * 10 * 32];
+  threadgroup float sm_rstd[Q_STREAMS];
+  threadgroup float sm_post[32];
+
+  // Zero-spill Pass 1 (register-cached query, L1/L2-warmed stack scan, <=40 regs/thread -> 1024 max TG!)
+  for (uint n = 0u; n < N; ++n) {
+    float4 v0 = float4(0.0f), v1 = float4(0.0f);
+    if (n == cfg.num_blocks) {
+      if (a0) v0 = float4(lst4[i0]) + (has_addend ? float4(add4[i0]) : float4(0.0f));
+      if (a1) v1 = float4(lst4[i1]) + (has_addend ? float4(add4[i1]) : float4(0.0f));
+    } else {
+      const ulong sbase = (ulong(n) * cfg.T + t) * D4;
+      if (a0) v0 = float4(stk4[sbase + i0]);
+      if (a1) v1 = float4(stk4[sbase + i1]);
+    }
+    float ss_sg = simd_sum(dot(v0, v0) + dot(v1, v1));
+    if (lane == 0u) sm_ss[n * 32u + sg] = ss_sg;
+#pragma clang loop unroll(full)
+    for (uint q = 0u; q < Q_STREAMS; ++q) {
+      if (q < Qs) {
+        float qd_sg = simd_sum(dot(qr0[q], v0) + dot(qr1[q], v1));
+        if (lane == 0u) sm_qd[(q * 10u + n) * 32u + sg] = qd_sg;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid < N) {
+    uint n = tid;
+    float s_tot = 0.0f;
+    for (uint s = 0u; s < n_sg; ++s) s_tot += sm_ss[n * 32u + s];
+    float irms = rsqrt(s_tot / float(D) + cfg.eps);
+    sm_inv_rms[n] = irms;
+#pragma clang loop unroll(full)
+    for (uint q = 0u; q < Q_STREAMS; ++q) {
+      if (q < Qs) {
+        float q_tot = 0.0f;
+        for (uint s = 0u; s < n_sg; ++s) q_tot += sm_qd[(q * 10u + n) * 32u + s];
+        sm_probs[q * 10u + n] = q_tot * irms;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid < Qs) {
+    uint q = tid;
+    float mx = -INFINITY;
+    for (uint n = 0u; n < N; ++n) mx = max(mx, sm_probs[q * 10u + n]);
+    float sm = 0.0f;
+    for (uint n = 0u; n < N; ++n) {
+      float e = exp(sm_probs[q * 10u + n] - mx);
+      sm_probs[q * 10u + n] = e;
+      sm += e;
+    }
+    float inv_sm = 1.0f / max(sm, 1e-30f);
+    for (uint n = 0u; n < N; ++n) {
+      float w = sm_probs[q * 10u + n] * inv_sm;
+      if (norm_vals) w *= sm_inv_rms[n];
+      sm_probs[q * 10u + n] = w;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const device vec<bfloat, 4>* nw4 = reinterpret_cast<const device vec<bfloat, 4>*>(norm_weight);
+  device vec<bfloat, 4>* obf4 = reinterpret_cast<device vec<bfloat, 4>*>(out_bf16);
+  device float4* of32_4 = reinterpret_cast<device float4*>(out_f32);
+
+  float4 acc0[Q_STREAMS], acc1[Q_STREAMS];
+#pragma clang loop unroll(full)
+  for (uint q = 0u; q < Q_STREAMS; ++q) { acc0[q] = float4(0.0f); acc1[q] = float4(0.0f); }
+  for (uint n = 0u; n < N; ++n) {
+    float4 v0 = float4(0.0f), v1 = float4(0.0f);
+    if (n == cfg.num_blocks) {
+      if (a0) v0 = float4(lst4[i0]) + (has_addend ? float4(add4[i0]) : float4(0.0f));
+      if (a1) v1 = float4(lst4[i1]) + (has_addend ? float4(add4[i1]) : float4(0.0f));
+    } else {
+      const ulong sbase = (ulong(n) * cfg.T + t) * D4;
+      if (a0) v0 = float4(stk4[sbase + i0]);
+      if (a1) v1 = float4(stk4[sbase + i1]);
+    }
+#pragma clang loop unroll(full)
+    for (uint q = 0u; q < Q_STREAMS; ++q) {
+      if (q < Qs) {
+        float w = sm_probs[q * 10u + n];
+        acc0[q] += w * v0;
+        acc1[q] += w * v1;
+      }
+    }
+  }
+
+  if (!has_nw) {
+#pragma clang loop unroll(full)
+    for (uint q = 0u; q < Q_STREAMS; ++q) {
+      if (q < Qs) {
+        ulong ob = (ulong(q) * cfg.T + t) * D4;
+        if (a0) { if (out_fp32) of32_4[ob + i0] = acc0[q]; else obf4[ob + i0] = vec<bfloat, 4>(acc0[q]); }
+        if (a1) { if (out_fp32) of32_4[ob + i1] = acc1[q]; else obf4[ob + i1] = vec<bfloat, 4>(acc1[q]); }
+      }
+    }
+    return;
+  }
+
+#pragma clang loop unroll(full)
+  for (uint q = 0u; q < Q_STREAMS; ++q) {
+    if (q < Qs) {
+      float mss = (a0 ? dot(acc0[q], acc0[q]) : 0.0f) + (a1 ? dot(acc1[q], acc1[q]) : 0.0f);
+      float sg_s = simd_sum(mss);
+      if (lane == 0u) sm_post[sg] = sg_s;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint s = 0u; s < n_sg; ++s) tot += sm_post[s];
+        sm_rstd[q] = rsqrt(tot / float(D) + cfg.eps);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      float rs = sm_rstd[q];
+      ulong ob = (ulong(q) * cfg.T + t) * D4;
+      ulong nwb = ulong(q) * D4;
+      if (a0) {
+        float4 ov = acc0[q] * rs * float4(nw4[nwb + i0]);
+        if (out_fp32) of32_4[ob + i0] = ov; else obf4[ob + i0] = vec<bfloat, 4>(ov);
+      }
+      if (a1) {
+        float4 ov = acc1[q] * rs * float4(nw4[nwb + i1]);
+        if (out_fp32) of32_4[ob + i1] = ov; else obf4[ob + i1] = vec<bfloat, 4>(ov);
+      }
+      if (q + 1u < Qs) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+template [[host_name("mg_attn_res_mix_fast2_q1")]] [[kernel]] void mg_attn_res_mix_fast2_t<1u>(const device bfloat*, const device bfloat*, const device bfloat*, const device float*, const device bfloat*, device bfloat*, device float*, constant MgAttnResDesc&, uint, uint, uint, uint, uint, uint);
+template [[host_name("mg_attn_res_mix_fast2_q2")]] [[kernel]] void mg_attn_res_mix_fast2_t<2u>(const device bfloat*, const device bfloat*, const device bfloat*, const device float*, const device bfloat*, device bfloat*, device float*, constant MgAttnResDesc&, uint, uint, uint, uint, uint, uint);
+template [[host_name("mg_attn_res_mix_fast2_q3")]] [[kernel]] void mg_attn_res_mix_fast2_t<3u>(const device bfloat*, const device bfloat*, const device bfloat*, const device float*, const device bfloat*, device bfloat*, device float*, constant MgAttnResDesc&, uint, uint, uint, uint, uint, uint);
+template [[host_name("mg_attn_res_mix_fast2_q4")]] [[kernel]] void mg_attn_res_mix_fast2_t<4u>(const device bfloat*, const device bfloat*, const device bfloat*, const device float*, const device bfloat*, device bfloat*, device float*, constant MgAttnResDesc&, uint, uint, uint, uint, uint, uint);
 )MSL";
 
   // =========================================================================
