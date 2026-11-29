@@ -694,7 +694,6 @@ class Inkling2DFly2Draft(nn.Module):
         k_exp = k_all.repeat_interleave(gqa, dim=2)
         v_exp = v_all.repeat_interleave(gqa, dim=2)
 
-        rel_tbl = torch.einsum("nbhd,de->nbhe", r.float(), self.rel_logits_proj.float())
         dist = blk_positions.long().unsqueeze(2) - p_all.long().unsqueeze(1)
         anchor_pos = blk_positions[:, :1]
         ctx_valid = p_c.unsqueeze(1) < anchor_pos.unsqueeze(2)
@@ -703,9 +702,10 @@ class Inkling2DFly2Draft(nn.Module):
 
         in_rel = (dist >= 0) & (dist < self.cfg.rel_extent)
         rel_idx = dist.clamp(0, self.cfg.rel_extent - 1)
-        rel_bias = torch.gather(
-            rel_tbl, 3, rel_idx.unsqueeze(2).expand(n_blk, b_size, self.cfg.num_heads, m_ctx + b_size)
-        )
+        # MPS-safe relative bias lookup: avoid 4D expanded gather_backward assertion on MPSGraph
+        # rel_proj_sel: [N_blk, B, M+B, d_rel] via embedding lookup on rel_logits_proj^T [rel_extent, d_rel]
+        rel_emb = F.embedding(rel_idx, self.rel_logits_proj.t().float())  # [N_blk, B, M+B, d_rel]
+        rel_bias = torch.einsum("nbhd,nbsd->nbhs", r.float(), rel_emb)
         rel_bias = torch.where(in_rel.unsqueeze(2), rel_bias, torch.zeros_like(rel_bias))
 
         scores = torch.einsum("nbhd,nshd->nhbs", q.float(), k_exp.float()) * self.scaling + rel_bias.permute(0, 2, 1, 3)
@@ -897,8 +897,9 @@ class AsyncOnlineDFly2Trainer:
         h_out, conf, idx_scores = self.train_draft.forward_block_parallel(
             anchor_emb, tap_states, blk_pos_d, ctx_k, ctx_v, ctx_pos
         )
+        # Keep frozen lm_w in BF16 (avoids 1.8-3.7 GiB FP32 copy & MPS 32-bit scratch overflow!)
         h_sup = h_out[:, 1:, :].reshape(n_blk * (b_size - 1), cfg.hidden_size)
-        raw_lg = F.linear(h_sup.float(), self.lm_w.float())
+        raw_lg = F.linear(h_sup.to(self.lm_w.dtype), self.lm_w).float()
         cap = cfg.final_logit_softcapping
         lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
         log_p = F.log_softmax(lg, dim=-1)
@@ -928,8 +929,8 @@ class AsyncOnlineDFly2Trainer:
             m_losses = []
             for k in range(b_size - 1):
                 state, delta_h = mh.step_hidden_delta(state, prev, h_out[:, k + 1, :], f_rnn)
-                h_corr = (h_out[:, k + 1, :].float() + delta_h.float()).to(h_out.dtype)
-                m_raw = F.linear(h_corr.float(), self.lm_w.float())
+                h_corr = (h_out[:, k + 1, :].float() + delta_h.float()).to(self.lm_w.dtype)
+                m_raw = F.linear(h_corr, self.lm_w).float()
                 m_lg = cap * torch.tanh(m_raw / cap) if cap > 0.0 else m_raw
                 m_lp = F.log_softmax(m_lg, dim=-1)
                 if t_ids is not None and t_pr is not None:
@@ -1245,16 +1246,19 @@ class Inkling2SpeculativeRunner:
             # 3. Exact greedy or lossless stochastic rejection sampling across slots 0..B-2
             accepted = 0
             bonus_tok = 0
-            for k in range(ver_len - 1):
-                lg_k = ver_logits[k].float()
-                if temperature <= 0.0:
-                    tgt_k = int(lg_k.argmax().item())
-                    if tgt_k == draft_ids[k]:
+            if temperature <= 0.0:
+                tgt_all = ver_logits.argmax(dim=-1).tolist()
+                for k in range(ver_len - 1):
+                    if tgt_all[k] == draft_ids[k]:
                         accepted += 1
                     else:
-                        bonus_tok = tgt_k
+                        bonus_tok = int(tgt_all[k])
                         break
                 else:
+                    bonus_tok = int(tgt_all[ver_len - 1])
+            else:
+                for k in range(ver_len - 1):
+                    lg_k = ver_logits[k].float()
                     p_tgt = torch.softmax(lg_k / temperature, dim=-1)
                     q_k = float(draft_probs[k].item())
                     p_k = float(p_tgt[draft_ids[k]].item())
@@ -1266,13 +1270,9 @@ class Inkling2SpeculativeRunner:
                         s = float(p_res.sum().item())
                         bonus_tok = int(torch.multinomial(p_res / s if s > 1e-8 else p_tgt, 1).item())
                         break
-            else:
-                lg_last = ver_logits[ver_len - 1].float()
-                bonus_tok = (
-                    int(lg_last.argmax().item())
-                    if temperature <= 0.0
-                    else int(torch.multinomial(torch.softmax(lg_last / temperature, dim=-1), 1).item())
-                )
+                else:
+                    lg_last = ver_logits[ver_len - 1].float()
+                    bonus_tok = int(torch.multinomial(torch.softmax(lg_last / temperature, dim=-1), 1).item())
 
             # 4. Exact 0.05 ms sconv rollback (if accepted < ver_len - 1)
             if accepted < ver_len - 1:
@@ -1284,10 +1284,10 @@ class Inkling2SpeculativeRunner:
             commit_k = ver_k[:n_commit]
             commit_v = ver_v[:n_commit]
 
-            # Harvest on-policy top-k target probabilities for online DFly2 training
+            # Harvest on-policy top-k target probabilities for online DFly2 training (fast topk before softmax!)
             if self.online_trainer is not None:
-                p_all = torch.softmax(ver_logits[:n_commit].float(), dim=-1)
-                tp_c, ti_c = torch.topk(p_all, k=self.harvest_topk, dim=-1)
+                tv, ti_c = torch.topk(ver_logits[:n_commit], k=self.harvest_topk, dim=-1)
+                tp_c = torch.softmax(tv.float(), dim=-1)
                 all_topk_ids.append(ti_c.to(torch.int32).cpu())
                 all_topk_probs.append(tp_c.to(torch.bfloat16).cpu())
 

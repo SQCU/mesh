@@ -519,7 +519,7 @@ template [[host_name("mg_write_pub_f32")]] [[kernel]] void mg_write_pub<float>(d
 }
 
 // ---- 5. Fused Crossing Sum + RMSNorm + Residual [+ RMSNorm2] (and local RMSNorm / AddNorm) ----
-template <typename T>
+template <typename T, uint READS = 4>
 [[kernel]] void mg_sum_norm(const device ulong* W [[buffer(0)]], const device uchar* arena [[buffer(1)]],
     const device uint* land_idx [[buffer(2)]], device const T* own [[buffer(3)]],
     device const T* residual [[buffer(4)]], device const T* w1 [[buffer(5)]], device const T* w2 [[buffer(6)]],
@@ -536,7 +536,6 @@ template <typename T>
   const bool pure_sum = (flags & 4u) != 0u;
   const bool do_wait = (ranks > 1u);
   const T by = scaled ? scalar[0] : T(1.0f);
-  constexpr uint READS = 4;
   const ulong base = ulong(row) * dim;
   const uint k0 = i * READS;
 
@@ -554,14 +553,14 @@ template <typename T>
   const uint pg1 = uint(((base + dim) * wire_eb - 1ul) >> 12);
   const uint npg = pg1 - pg0 + 1u;
 
-  threadgroup uint tg_phys[32];
+  threadgroup uint tg_phys[64];
   if (do_wait) {
     if (wmode == 2u) {
       const uint total_polls = ranks * npg;
       for (uint idx = i; idx < total_polls; idx += 32u) {
         const uint q = idx / npg;
         const uint po = idx % npg;
-        tg_phys[q * 4u + po] = (q == me) ? 0xffffffffu : mesh_poll_land(W, land_idx[lbase + q * ppf + pg0 + po], 0u);
+        tg_phys[q * 8u + po] = (q == me) ? 0xffffffffu : mesh_poll_land(W, land_idx[lbase + q * ppf + pg0 + po], 0u);
       }
     } else {
       if (i < npg) tg_phys[i] = mesh_poll_land(W, land_idx[lbase + pg0 + i], ranks - 1u);
@@ -571,44 +570,54 @@ template <typename T>
   }
 
   typedef typename four<T>::type V;
-  float s[READS] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float s[READS];
+  for (uint e = 0; e < READS; e++) s[e] = 0.0f;
   if (k0 < dim) {
     if (!do_wait) {
       for (uint e = 0; e < READS; e++) s[e] = mine[e];
     } else if (wmode == 2u) {
-      const ulong boff = (base + k0) * sizeof(T);
-      const uint po = uint(boff >> 12) - pg0;
-      const uint in_pg = uint(boff & 4095u);
-      for (uint q = 0; q < ranks; q++) {
-        if (q == me) {
-          for (uint e = 0; e < READS; e++) s[e] += mine[e];
-        } else {
-          const uint phys = tg_phys[q * 4u + po];
-          if (phys != 0xffffffffu) {
-            const vec<T, 4> got = as_type<vec<T, 4>>(mesh_sys_read<V>(arena + ulong(phys) * 4096ul + in_pg, 0));
-            for (uint e = 0; e < READS; e++) s[e] += float(got[e]);
+      for (uint c = 0; c < READS; c += 4u) {
+        if (k0 + c >= dim) break;
+        const ulong boff = (base + k0 + c) * sizeof(T);
+        const uint po = uint(boff >> 12) - pg0;
+        const uint in_pg = uint(boff & 4095u);
+        for (uint q = 0; q < ranks; q++) {
+          if (q == me) {
+            for (uint e = 0; e < 4u; e++) s[c + e] += mine[c + e];
+          } else {
+            const uint phys = tg_phys[q * 8u + po];
+            if (phys != 0xffffffffu) {
+              const vec<T, 4> got = as_type<vec<T, 4>>(mesh_sys_read<V>(arena + ulong(phys) * 4096ul + in_pg, 0));
+              for (uint e = 0; e < 4u; e++) s[c + e] += float(got[e]);
+            }
           }
         }
       }
     } else if (wmode == 1u) {
-      const ulong boff = (base + k0) * 4ul;
-      const uint po = uint(boff >> 12) - pg0;
-      const uint in_pg = uint(boff & 4095u);
-      const uint phys = tg_phys[po];
-      for (uint e = 0; e < READS; e++) s[e] = mine[e];
-      if (phys != 0xffffffffu) {
-        const float4 got = as_type<float4>(mesh_sys_read<uint4>(arena + ulong(phys) * 4096ul + in_pg, 0));
-        for (uint e = 0; e < READS; e++) s[e] += got[e];
+      for (uint c = 0; c < READS; c += 4u) {
+        if (k0 + c >= dim) break;
+        const ulong boff = (base + k0 + c) * 4ul;
+        const uint po = uint(boff >> 12) - pg0;
+        const uint in_pg = uint(boff & 4095u);
+        const uint phys = tg_phys[po];
+        for (uint e = 0; e < 4u; e++) s[c + e] = mine[c + e];
+        if (phys != 0xffffffffu) {
+          const float4 got = as_type<float4>(mesh_sys_read<uint4>(arena + ulong(phys) * 4096ul + in_pg, 0));
+          for (uint e = 0; e < 4u; e++) s[c + e] += got[e];
+        }
       }
     } else {
-      const ulong boff = (base + k0) * sizeof(T);
-      const uint po = uint(boff >> 12) - pg0;
-      const uint in_pg = uint(boff & 4095u);
-      const uint phys = tg_phys[po];
-      for (uint e = 0; e < READS; e++) s[e] = mine[e];
-      if (phys != 0xffffffffu) {
-        const vec<T, 4> got = as_type<vec<T, 4>>(mesh_sys_read<V>(arena + ulong(phys) * 4096ul + in_pg, 0));
-        for (uint e = 0; e < READS; e++) s[e] += float(got[e]);
+      for (uint c = 0; c < READS; c += 4u) {
+        if (k0 + c >= dim) break;
+        const ulong boff = (base + k0 + c) * sizeof(T);
+        const uint po = uint(boff >> 12) - pg0;
+        const uint in_pg = uint(boff & 4095u);
+        const uint phys = tg_phys[po];
+        for (uint e = 0; e < 4u; e++) s[c + e] = mine[c + e];
+        if (phys != 0xffffffffu) {
+          const vec<T, 4> got = as_type<vec<T, 4>>(mesh_sys_read<V>(arena + ulong(phys) * 4096ul + in_pg, 0));
+          for (uint e = 0; e < 4u; e++) s[c + e] += float(got[e]);
+        }
       }
     }
   }
@@ -670,8 +679,10 @@ template <typename T>
     }
   }
 }
-template [[host_name("mg_sum_norm_bf16")]] [[kernel]] void mg_sum_norm<bfloat>(const device ulong*, const device uchar*, const device uint*, device const bfloat*, device const bfloat*, device const bfloat*, device const bfloat*, device bfloat*, device bfloat*, device const bfloat*, device ulong*, device atomic_uint*, constant uint*, constant float&, uint, uint, uint, uint, uint);
-template [[host_name("mg_sum_norm_f32")]] [[kernel]] void mg_sum_norm<float>(const device ulong*, const device uchar*, const device uint*, device const float*, device const float*, device const float*, device const float*, device float*, device float*, device const float*, device ulong*, device atomic_uint*, constant uint*, constant float&, uint, uint, uint, uint, uint);
+template [[host_name("mg_sum_norm_bf16")]] [[kernel]] void mg_sum_norm<bfloat, 4>(const device ulong*, const device uchar*, const device uint*, device const bfloat*, device const bfloat*, device const bfloat*, device const bfloat*, device bfloat*, device bfloat*, device const bfloat*, device ulong*, device atomic_uint*, constant uint*, constant float&, uint, uint, uint, uint, uint);
+template [[host_name("mg_sum_norm_f32")]] [[kernel]] void mg_sum_norm<float, 4>(const device ulong*, const device uchar*, const device uint*, device const float*, device const float*, device const float*, device const float*, device float*, device float*, device const float*, device ulong*, device atomic_uint*, constant uint*, constant float&, uint, uint, uint, uint, uint);
+template [[host_name("mg_sum_norm_bf16_w8")]] [[kernel]] void mg_sum_norm<bfloat, 8>(const device ulong*, const device uchar*, const device uint*, device const bfloat*, device const bfloat*, device const bfloat*, device const bfloat*, device bfloat*, device bfloat*, device const bfloat*, device ulong*, device atomic_uint*, constant uint*, constant float&, uint, uint, uint, uint, uint);
+template [[host_name("mg_sum_norm_f32_w8")]] [[kernel]] void mg_sum_norm<float, 8>(const device ulong*, const device uchar*, const device uint*, device const float*, device const float*, device const float*, device const float*, device float*, device float*, device const float*, device ulong*, device atomic_uint*, constant uint*, constant float&, uint, uint, uint, uint, uint);
 
 // GF(2)^6 FWHT-64 had_int8 consumer (in-switch wmode==3 or zero-CPU-touch linear Hadamard gather wmode==4).
 [[kernel]] void mg_sum_norm_had8_bf16(const device ulong* W [[buffer(0)]], const device uchar* arena [[buffer(1)]],
@@ -3263,7 +3274,11 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBytes:&eps length:sizeof(eps) atIndex:13];
           [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake((dim / 64u) * 32u, 1, 1)];
         } else {
-          [enc setComputePipelineState:get_pso(g, g->lib_core, op.dtype == MG_DTYPE_F32 ? "mg_sum_norm_f32" : "mg_sum_norm_bf16")];
+          const bool w8 = (dim > 4096u);
+          const char *kname = op.dtype == MG_DTYPE_F32
+                                  ? (w8 ? "mg_sum_norm_f32_w8" : "mg_sum_norm_f32")
+                                  : (w8 ? "mg_sum_norm_bf16_w8" : "mg_sum_norm_bf16");
+          [enc setComputePipelineState:get_pso(g, g->lib_core, kname)];
           [enc setBuffer:(has_net ? g->table_buf : by.mtl) offset:(has_net ? g->table_bias : 0) atIndex:0];
           [enc setBuffer:(has_net ? g->arena_buf : by.mtl) offset:(has_net ? g->arena_bias : 0) atIndex:1];
           [enc setBuffer:(has_net ? c->land_buf : by.mtl) offset:0 atIndex:2];
@@ -3278,7 +3293,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBuffer:(has_net ? g->counter_buf : by.mtl) offset:(has_net ? rdone_off : 0) atIndex:11];
           [enc setBytes:cfg length:sizeof(cfg) atIndex:12];
           [enc setBytes:&eps length:sizeof(eps) atIndex:13];
-          const NSUInteger width = (((dim + 3u) / 4u + 31u) / 32u) * 32u;
+          const uint32_t rpt = w8 ? 8u : 4u;
+          const NSUInteger width = (((dim + rpt - 1u) / rpt + 31u) / 32u) * 32u;
           [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
         }
         break;
@@ -3298,7 +3314,11 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const uint32_t flags = (op.in[1] >= 0 ? 1u : 0u) | (op.in[2] >= 0 ? 2u : 0u);
         const uint32_t cfg[13] = {rows * dim, 1u, 0u, dim, twice, scaled, 0u, 1u, 0u, 0u, 0u, 0u, flags};
         const float eps = op.f[0];
-        [enc setComputePipelineState:get_pso(g, g->lib_core, op.dtype == MG_DTYPE_F32 ? "mg_sum_norm_f32" : "mg_sum_norm_bf16")];
+        const bool w8 = (dim > 4096u);
+        const char *kname = op.dtype == MG_DTYPE_F32
+                                ? (w8 ? "mg_sum_norm_f32_w8" : "mg_sum_norm_f32")
+                                : (w8 ? "mg_sum_norm_bf16_w8" : "mg_sum_norm_bf16");
+        [enc setComputePipelineState:get_pso(g, g->lib_core, kname)];
         [enc setBuffer:bp.mtl offset:bp.off atIndex:0];
         [enc setBuffer:bp.mtl offset:bp.off atIndex:1];
         [enc setBuffer:bp.mtl offset:bp.off atIndex:2];
@@ -3313,7 +3333,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         [enc setBuffer:bp.mtl offset:bp.off atIndex:11];
         [enc setBytes:cfg length:sizeof(cfg) atIndex:12];
         [enc setBytes:&eps length:sizeof(eps) atIndex:13];
-        const NSUInteger width = (((dim + 3u) / 4u + 31u) / 32u) * 32u;
+        const uint32_t rpt = w8 ? 8u : 4u;
+        const NSUInteger width = (((dim + rpt - 1u) / rpt + 31u) / 32u) * 32u;
         [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
         break;
       }
