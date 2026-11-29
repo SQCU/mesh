@@ -1,0 +1,1202 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .fx_metal import CompiledFXMetal, compile_fx_to_metal
+from .numerics_ir import MixedKVPolicy, StorageCodec
+
+
+@dataclass
+class Inkling2CompiledConfig:
+    model_type: str = "inkling2_loop"
+    vocab_size: int = 200058
+    padded_vocab_size: int = 201024
+    hidden_size: int = 2304
+    num_hidden_layers: int = 24
+    num_attention_heads: int = 24
+    num_key_value_heads: int = 8
+    head_dim: int = 128
+    d_rel: int = 16
+    rel_extent: int = 1024
+    local_layer_ids: tuple[int, ...] = tuple(i for i in range(24) if (i % 6) != 5)
+    sliding_window_size: int = 1024
+    sconv_kernel_size: int = 4
+    rms_norm_eps: float = 1e-6
+    log_scaling_n_floor: int | None = 8192
+    log_scaling_alpha: float = 0.1
+    qk_l2_clip_threshold: float = 22.627416997969522
+    rel_l2_clip_threshold: float = 8.0
+    n_layers_per_attn_res_block: int = 6
+    attn_res_normalize_values: bool = True
+    final_logit_softcapping: float = 30.0
+    n_routed_experts: int = 128
+    num_experts_per_tok: int = 8
+    intermediate_size: int = 1152
+    mlp_gate_softcap: float = 4.0
+    mlp_up_softcap: float = 25.0
+    route_scale: float = 8.0
+    loop_core_start: int = 6
+    loop_core_end: int = 18
+    loop_num_passes: int = 3
+    loop_gate_rank: int = 64
+    mxfp8_layers: tuple[int, ...] = (20, 21, 22, 23)
+
+    @property
+    def is_looped(self) -> bool:
+        return self.loop_num_passes > 1 and self.loop_core_end > self.loop_core_start
+
+    @property
+    def visits(self) -> list[tuple[int, int]]:
+        if not self.is_looped:
+            return [(i, 0) for i in range(self.num_hidden_layers)]
+        core = range(self.loop_core_start, self.loop_core_end)
+        v = [(i, 0) for i in range(core.start)]
+        v += [(i, p) for p in range(self.loop_num_passes) for i in core]
+        v += [(i, 0) for i in range(core.stop, self.num_hidden_layers)]
+        return v
+
+    @property
+    def num_layer_visits(self) -> int:
+        return len(self.visits)
+
+    @classmethod
+    def mini(cls) -> Inkling2CompiledConfig:
+        return cls()
+
+    @classmethod
+    def small(cls) -> Inkling2CompiledConfig:
+        return cls(
+            model_type="inkling2",
+            hidden_size=4608,
+            num_hidden_layers=48,
+            num_attention_heads=48,
+            num_key_value_heads=8,
+            head_dim=128,
+            local_layer_ids=tuple(i for i in range(48) if (i % 6) != 5),
+            log_scaling_n_floor=128000,
+            n_routed_experts=384,
+            intermediate_size=2304,
+            loop_core_start=0,
+            loop_core_end=0,
+            loop_num_passes=1,
+            loop_gate_rank=0,
+            mxfp8_layers=tuple(range(40, 48)),
+        )
+
+    @classmethod
+    def from_checkpoint_dir(cls, model_dir: str | Path) -> Inkling2CompiledConfig:
+        model_dir = Path(model_dir)
+        raw = json.loads((model_dir / "config.json").read_text())
+        tc = raw.get("text_config", raw)
+        n_l = int(tc["num_hidden_layers"])
+        mxfp8_layers: tuple[int, ...] = ()
+        qpath = model_dir / "hf_quant_config.json"
+        if qpath.exists():
+            qtext = qpath.read_text()
+            if "MXFP8" in qtext or "mxfp8" in qtext:
+                mxfp8_layers = tuple(range(n_l - (4 if n_l == 24 else 8), n_l))
+        lc = tc.get("loop_config") or {}
+        return cls(
+            model_type=raw.get("model_type", "inkling2_loop" if lc else "inkling2"),
+            vocab_size=int(tc.get("unpadded_vocab_size") or tc["vocab_size"]),
+            padded_vocab_size=int(tc["vocab_size"]),
+            hidden_size=int(tc["hidden_size"]),
+            num_hidden_layers=n_l,
+            num_attention_heads=int(tc["num_attention_heads"]),
+            num_key_value_heads=int(tc["num_key_value_heads"]),
+            head_dim=int(tc["head_dim"]),
+            d_rel=int(tc.get("d_rel", 16)),
+            rel_extent=int(tc.get("rel_extent", 1024)),
+            local_layer_ids=tuple(int(x) for x in tc.get("local_layer_ids", [])),
+            sliding_window_size=int(tc.get("sliding_window_size", 1024)),
+            sconv_kernel_size=int(tc.get("sconv_kernel_size", 4)),
+            rms_norm_eps=float(tc.get("rms_norm_eps", 1e-6)),
+            log_scaling_n_floor=tc.get("log_scaling_n_floor"),
+            log_scaling_alpha=float(tc.get("log_scaling_alpha", 0.1)),
+            qk_l2_clip_threshold=float(tc.get("qk_l2_clip_threshold", 22.627416997969522)),
+            rel_l2_clip_threshold=float(tc.get("rel_l2_clip_threshold", 8.0)),
+            n_layers_per_attn_res_block=int(tc.get("n_layers_per_attn_res_block", 6)),
+            attn_res_normalize_values=bool(tc.get("attn_res_normalize_values", True)),
+            final_logit_softcapping=float(tc.get("final_logit_softcapping", 30.0)),
+            n_routed_experts=int(tc["n_routed_experts"]),
+            num_experts_per_tok=int(tc.get("num_experts_per_tok", 8)),
+            intermediate_size=int(tc["intermediate_size"]),
+            mlp_gate_softcap=float(tc.get("mlp_gate_softcap", 4.0)),
+            mlp_up_softcap=float(tc.get("mlp_up_softcap", 25.0)),
+            route_scale=float(tc.get("route_scale", 8.0)),
+            loop_core_start=int(lc.get("core_start", 0)),
+            loop_core_end=int(lc.get("core_end", 0)),
+            loop_num_passes=int(lc.get("num_passes", 1)),
+            loop_gate_rank=int(lc.get("gate_rank", 0)),
+            mxfp8_layers=mxfp8_layers,
+        )
+
+
+class _CompiledController(nn.Module):
+    def __init__(self, hidden_size: int, gate_rank: int) -> None:
+        super().__init__()
+        self.down_weight = nn.Parameter(
+            torch.zeros(gate_rank, 2 * hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.gain_weight = nn.Parameter(
+            torch.zeros(hidden_size, gate_rank, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.forget_weight = nn.Parameter(
+            torch.zeros(hidden_size, gate_rank, dtype=torch.bfloat16), requires_grad=False
+        )
+
+    def forward(self, dest: torch.Tensor, msg: torch.Tensor, norm_w: torch.Tensor, eps: float) -> torch.Tensor:
+        d_n = torch.ops.mesh.mp_norm(dest, eps)
+        m_n = torch.ops.mesh.mp_norm(msg, eps)
+        pair = torch.cat([d_n, m_n], dim=-1)
+        h = F.linear(pair, self.down_weight)
+        gain = F.linear(h, self.gain_weight)
+        forget = F.linear(h, self.forget_weight)
+        return torch.ops.mesh.loop_gate_norm(dest, msg, gain, forget, norm_w, eps)
+
+
+class _CompiledAttention(nn.Module):
+    def __init__(
+        self,
+        cfg: Inkling2CompiledConfig,
+        is_local: bool,
+        world_size: int = 1,
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.is_local = is_local
+        self.world_size = world_size
+        self.n_q_local = cfg.num_attention_heads // world_size
+        self.n_kv_local = cfg.num_key_value_heads // world_size
+        self.head_dim = cfg.head_dim
+        self.d_rel = cfg.d_rel
+        self.rel_extent = cfg.sliding_window_size if is_local else cfg.rel_extent
+        self.window = cfg.sliding_window_size if is_local else 0
+        self.scale = cfg.head_dim ** -0.5
+
+        q_dim = self.n_q_local * self.head_dim
+        kv_dim = self.n_kv_local * self.head_dim
+        r_dim = self.n_q_local * self.d_rel
+        w_k = cfg.sconv_kernel_size
+
+        self.wq_du = nn.Parameter(torch.zeros(q_dim, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
+        self.wk_dv = nn.Parameter(torch.zeros(kv_dim, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
+        self.wv_dv = nn.Parameter(torch.zeros(kv_dim, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
+        self.wr_du = nn.Parameter(torch.zeros(r_dim, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
+        self.gate_attn = nn.Parameter(torch.zeros(q_dim, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
+        self.attn_sink_proj = nn.Parameter(
+            torch.zeros(self.n_q_local, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.wo_ud = nn.Parameter(torch.zeros(cfg.hidden_size, q_dim, dtype=torch.bfloat16), requires_grad=False)
+        self.q_scale = nn.Parameter(
+            torch.ones(self.n_q_local, self.head_dim, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.r_scale = nn.Parameter(
+            torch.ones(self.n_q_local, self.d_rel, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.rel_logits_proj = nn.Parameter(
+            torch.zeros(self.d_rel, self.rel_extent, dtype=torch.bfloat16), requires_grad=False
+        )
+
+        if is_local:
+            self.k_sconv_weight = nn.Parameter(
+                torch.zeros(kv_dim, w_k, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.v_sconv_weight = nn.Parameter(
+                torch.zeros(kv_dim, w_k, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.k_sconv_static_w = None
+            self.k_sconv_weight_proj = None
+            self.v_sconv_static_w = None
+            self.v_sconv_weight_proj = None
+        else:
+            self.k_sconv_weight = None
+            self.v_sconv_weight = None
+            self.k_sconv_static_w = nn.Parameter(
+                torch.zeros(w_k, kv_dim, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.k_sconv_weight_proj = nn.Parameter(
+                torch.zeros(self.n_kv_local * w_k, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.v_sconv_static_w = nn.Parameter(
+                torch.zeros(w_k, kv_dim, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.v_sconv_weight_proj = nn.Parameter(
+                torch.zeros(self.n_kv_local * w_k, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+            )
+
+    def forward(
+        self,
+        x_q: torch.Tensor,
+        x_k: torch.Tensor,
+        x_v: torch.Tensor,
+        tau: torch.Tensor,
+        kv_pool_v: torch.Tensor,
+        k_conv_v: torch.Tensor,
+        v_conv_v: torch.Tensor,
+        page_codecs: torch.Tensor,
+        page_offsets: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        block_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        q_len: int,
+    ) -> torch.Tensor:
+        q_raw = F.linear(x_q, self.wq_du)
+        k_raw = F.linear(x_k, self.wk_dv)
+        v_raw = F.linear(x_v, self.wv_dv)
+        r_raw = F.linear(x_q, self.wr_du)
+        gate = F.linear(x_q, self.gate_attn)
+        sinks = F.linear(x_q, self.attn_sink_proj)
+
+        if self.is_local:
+            assert self.k_sconv_weight is not None and self.v_sconv_weight is not None
+            k_c = torch.ops.mesh.sconv_update(k_raw, self.k_sconv_weight, k_conv_v, self.cfg.sconv_kernel_size, False)
+            v_c = torch.ops.mesh.sconv_update(v_raw, self.v_sconv_weight, v_conv_v, self.cfg.sconv_kernel_size, False)
+            tau_eff = None
+        else:
+            assert (
+                self.k_sconv_static_w is not None
+                and self.k_sconv_weight_proj is not None
+                and self.v_sconv_static_w is not None
+                and self.v_sconv_weight_proj is not None
+            )
+            k_dyn = F.linear(x_k, self.k_sconv_weight_proj)
+            v_dyn = F.linear(x_v, self.v_sconv_weight_proj)
+            inv_n = (2 * self.cfg.sconv_kernel_size + 1) ** -0.5
+            k_c = torch.ops.mesh.sconv_dynamic_update(
+                k_raw, self.k_sconv_static_w, k_dyn, k_conv_v, self.n_kv_local, inv_n
+            )
+            v_c = torch.ops.mesh.sconv_dynamic_update(
+                v_raw, self.v_sconv_static_w, v_dyn, v_conv_v, self.n_kv_local, inv_n
+            )
+            tau_eff = tau
+
+        q_out, k_out, v_out, r_out = torch.ops.mesh.inkling2_qkvr_prep(
+            q_raw,
+            k_c,
+            v_c,
+            r_raw,
+            self.q_scale,
+            self.r_scale,
+            tau_eff,
+            self.n_q_local,
+            self.n_kv_local,
+            self.head_dim,
+            self.d_rel,
+            self.cfg.qk_l2_clip_threshold,
+            self.cfg.rel_l2_clip_threshold,
+            self.cfg.rms_norm_eps,
+        )
+        torch.ops.mesh.kv_compressed_store(
+            k_out,
+            v_out,
+            kv_pool_v,
+            page_codecs,
+            page_offsets,
+            slot_mapping,
+            None,
+            self.head_dim,
+            False,
+        )
+        attn_g = torch.ops.mesh.paged_mixed_attention(
+            q_out,
+            r_out,
+            kv_pool_v,
+            page_codecs,
+            page_offsets,
+            block_table,
+            seq_lens,
+            self.rel_logits_proj,
+            sinks,
+            gate,
+            None,
+            self.n_q_local,
+            self.n_kv_local,
+            self.head_dim,
+            self.d_rel,
+            self.rel_extent,
+            self.window,
+            self.scale,
+            q_len,
+            False,
+        )
+        out = F.linear(attn_g, self.wo_ud)
+        if self.world_size > 1:
+            out = torch.ops.mesh.all_reduce_sum(out)
+        return out
+
+
+class _CompiledMoE(nn.Module):
+    def __init__(
+        self,
+        cfg: Inkling2CompiledConfig,
+        codec: StorageCodec,
+        world_size: int = 1,
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.codec = codec
+        self.world_size = world_size
+        self.n_experts = cfg.n_routed_experts
+        self.inter_local = cfg.intermediate_size // world_size
+        d = cfg.hidden_size
+
+        self.gate_weight = nn.Parameter(torch.zeros(self.n_experts, d, dtype=torch.bfloat16), requires_grad=False)
+        self.gate_bias = nn.Parameter(torch.zeros(self.n_experts, dtype=torch.float32), requires_grad=False)
+
+        if codec == StorageCodec.NVFP4:
+            self.w13_data = nn.Parameter(
+                torch.zeros(self.n_experts, 2 * self.inter_local, d // 2, dtype=torch.uint8), requires_grad=False
+            )
+            self.w13_scale = nn.Parameter(
+                torch.zeros(self.n_experts, 2 * self.inter_local, d // 16, dtype=torch.uint8), requires_grad=False
+            )
+            self.w13_meta = nn.Parameter(torch.ones(self.n_experts, dtype=torch.float32), requires_grad=False)
+            self.w2_data = nn.Parameter(
+                torch.zeros(self.n_experts, d, self.inter_local // 2, dtype=torch.uint8), requires_grad=False
+            )
+            self.w2_scale = nn.Parameter(
+                torch.zeros(self.n_experts, d, self.inter_local // 16, dtype=torch.uint8), requires_grad=False
+            )
+            self.w2_meta = nn.Parameter(torch.ones(self.n_experts, dtype=torch.float32), requires_grad=False)
+        elif codec == StorageCodec.MXFP8:
+            self.w13_data = nn.Parameter(
+                torch.zeros(self.n_experts, 2 * self.inter_local, d, dtype=torch.uint8), requires_grad=False
+            )
+            self.w13_scale = nn.Parameter(
+                torch.zeros(self.n_experts, 2 * self.inter_local, d // 32, dtype=torch.uint8), requires_grad=False
+            )
+            self.w13_meta = None
+            self.w2_data = nn.Parameter(
+                torch.zeros(self.n_experts, d, self.inter_local, dtype=torch.uint8), requires_grad=False
+            )
+            self.w2_scale = nn.Parameter(
+                torch.zeros(self.n_experts, d, self.inter_local // 32, dtype=torch.uint8), requires_grad=False
+            )
+            self.w2_meta = None
+        elif codec == StorageCodec.HAD_INT6:
+            self.w13_data = nn.Parameter(
+                torch.zeros(self.n_experts, 2 * self.inter_local, (d // 64) * 48, dtype=torch.uint8), requires_grad=False
+            )
+            self.w13_scale = nn.Parameter(
+                torch.zeros(self.n_experts, 2 * self.inter_local, (d // 64) * 2, dtype=torch.uint8), requires_grad=False
+            )
+            self.w13_meta = None
+            self.w2_data = nn.Parameter(
+                torch.zeros(self.n_experts, d, (self.inter_local // 64) * 48, dtype=torch.uint8), requires_grad=False
+            )
+            self.w2_scale = nn.Parameter(
+                torch.zeros(self.n_experts, d, (self.inter_local // 64) * 2, dtype=torch.uint8), requires_grad=False
+            )
+            self.w2_meta = None
+        else:
+            raise ValueError(f"Unsupported Inkling-2 MoE codec: {codec}")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = torch.ops.mesh.inkling2_moe_wcodec(
+            x,
+            self.gate_weight,
+            self.gate_bias,
+            self.w13_data,
+            self.w13_scale,
+            self.w13_meta,
+            self.w2_data,
+            self.w2_scale,
+            self.w2_meta,
+            self.cfg.num_experts_per_tok,
+            self.cfg.route_scale,
+            int(self.codec),
+            1,
+            self.cfg.mlp_gate_softcap,
+            self.cfg.mlp_up_softcap,
+        )
+        if self.world_size > 1:
+            y = torch.ops.mesh.all_reduce_sum(y)
+        return y
+
+
+class _CompiledDecoderLayer(nn.Module):
+    def __init__(
+        self,
+        cfg: Inkling2CompiledConfig,
+        layer_id: int,
+        is_loop_core: bool,
+        world_size: int = 1,
+        tail_mxfp8_repack: StorageCodec | None = None,
+    ) -> None:
+        super().__init__()
+        self.layer_id = layer_id
+        self.is_local = layer_id in set(cfg.local_layer_ids)
+        self.is_loop_core = is_loop_core
+        self.attn = _CompiledAttention(cfg, self.is_local, world_size=world_size)
+        num_in = 1 if self.is_local else 3
+        self.attn_norm_weight = nn.Parameter(
+            torch.ones(num_in, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.mlp_norm_weight = nn.Parameter(
+            torch.ones(1, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        if layer_id in set(cfg.mxfp8_layers):
+            codec = tail_mxfp8_repack if tail_mxfp8_repack is not None else StorageCodec.MXFP8
+        else:
+            codec = StorageCodec.NVFP4
+        self.mlp = _CompiledMoE(cfg, codec=codec, world_size=world_size)
+        self.attn_sconv_weight = nn.Parameter(
+            torch.zeros(cfg.hidden_size, cfg.sconv_kernel_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.mlp_sconv_weight = nn.Parameter(
+            torch.zeros(cfg.hidden_size, cfg.sconv_kernel_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        if is_loop_core:
+            self.controllers = nn.ModuleDict(
+                {s: _CompiledController(cfg.hidden_size, cfg.loop_gate_rank) for s in ("attn", "k", "v", "mlp")}
+            )
+        else:
+            self.controllers = None
+
+
+class Inkling2CompiledStep(nn.Module):
+    """Exportable fixed-T Inkling-2-Mini (looped) / Inkling-2-Small (unlooped) graph."""
+
+    def __init__(
+        self,
+        cfg: Inkling2CompiledConfig,
+        *,
+        world_size: int = 1,
+        rank: int = 0,
+        last_token_only: bool = True,
+        tail_mxfp8_repack: StorageCodec | None = None,
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.world_size = world_size
+        self.rank = rank
+        self.last_token_only = last_token_only
+        self.tail_mxfp8_repack = tail_mxfp8_repack
+        self.block_size = cfg.n_layers_per_attn_res_block
+
+        self.embed_tokens = nn.Parameter(
+            torch.zeros(cfg.padded_vocab_size, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.embed_norm_weight = nn.Parameter(
+            torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        core = range(cfg.loop_core_start, cfg.loop_core_end) if cfg.is_looped else range(0)
+        self.layers = nn.ModuleList(
+            _CompiledDecoderLayer(cfg, i, i in core, world_size=world_size, tail_mxfp8_repack=tail_mxfp8_repack)
+            for i in range(cfg.num_hidden_layers)
+        )
+        local_set = set(cfg.local_layer_ids)
+        self.attn_queries = nn.ParameterList(
+            nn.Parameter(
+                torch.zeros((1, cfg.hidden_size) if i in local_set else (3, cfg.hidden_size), dtype=torch.float32),
+                requires_grad=False,
+            )
+            for i in range(1, cfg.num_hidden_layers)
+        )
+        self.mlp_queries = nn.ParameterList(
+            nn.Parameter(torch.zeros(1, cfg.hidden_size, dtype=torch.float32), requires_grad=False)
+            for _ in range(cfg.num_hidden_layers)
+        )
+        self.output_query = nn.Parameter(torch.zeros(1, cfg.hidden_size, dtype=torch.float32), requires_grad=False)
+        if cfg.is_looped:
+            self.message_queries = nn.ParameterList(
+                nn.Parameter(torch.zeros(4, cfg.hidden_size, dtype=torch.float32), requires_grad=False)
+                for _ in range(len(core))
+            )
+        else:
+            self.message_queries = None
+        self.norm_weight = nn.Parameter(torch.ones(1, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
+        self.unembed_weight = nn.Parameter(
+            torch.zeros(cfg.padded_vocab_size, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+
+    def forward(
+        self,
+        tok: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        block_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        tau: torch.Tensor,
+        page_codecs: torch.Tensor,
+        page_offsets: torch.Tensor,
+        kv_pools: torch.Tensor,
+        k_conv_states: torch.Tensor,
+        v_conv_states: torch.Tensor,
+        attn_conv_states: torch.Tensor,
+        mlp_conv_states: torch.Tensor,
+    ) -> torch.Tensor:
+        t_len = int(tok.shape[0])
+        eps = self.cfg.rms_norm_eps
+        norm_v = self.cfg.attn_res_normalize_values
+        h0 = torch.ops.mesh.rms_norm(F.embedding(tok, self.embed_tokens), self.embed_norm_weight, eps)
+
+        stack_t: torch.Tensor | None = None
+        partial = h0
+        prelude_stack_len = 0
+        prelude_stack_t: torch.Tensor | None = None
+        prelude_partial: torch.Tensor | None = None
+        bank_blocks: torch.Tensor | None = None
+        bank_last: torch.Tensor | None = None
+
+        core_start = self.cfg.loop_core_start
+        for visit_idx, (lid, pass_idx) in enumerate(self.cfg.visits):
+            layer = self.layers[lid]
+            looped = pass_idx > 0
+            if self.cfg.is_looped and lid == core_start:
+                if not looped:
+                    prelude_stack_len = 0 if stack_t is None else int(stack_t.shape[0])
+                    prelude_stack_t = stack_t
+                    prelude_partial = partial
+                else:
+                    assert stack_t is not None and prelude_partial is not None
+                    n_s = int(stack_t.shape[0])
+                    if n_s > prelude_stack_len + 1:
+                        bank_blocks = stack_t[prelude_stack_len + 1 : n_s]
+                    else:
+                        bank_blocks = None
+                    bank_last = partial
+                    stack_t = prelude_stack_t
+                    partial = prelude_partial
+
+            messages: torch.Tensor | None = None
+            if stack_t is None and lid == 0:
+                if layer.is_local:
+                    a0 = torch.ops.mesh.rms_norm(partial, layer.attn_norm_weight[0], eps)
+                    x_q, x_k, x_v = a0, a0, a0
+                else:
+                    x_q = torch.ops.mesh.rms_norm(partial, layer.attn_norm_weight[0], eps)
+                    x_k = torch.ops.mesh.rms_norm(partial, layer.attn_norm_weight[1], eps)
+                    x_v = torch.ops.mesh.rms_norm(partial, layer.attn_norm_weight[2], eps)
+            else:
+                q_attn = self.attn_queries[lid - 1]
+                if looped:
+                    assert bank_last is not None and layer.controllers is not None and self.message_queries is not None
+                    dest_mix = torch.ops.mesh.attn_res_mix_q(stack_t, partial, None, q_attn, None, eps, norm_v)
+                    mq = self.message_queries[lid - core_start]
+                    messages = torch.ops.mesh.attn_res_mix_q(bank_blocks, bank_last, None, mq, None, eps, True)
+                    d0 = dest_mix[0]
+                    d1 = d0 if layer.is_local else dest_mix[1]
+                    d2 = d0 if layer.is_local else dest_mix[2]
+                    w0 = layer.attn_norm_weight[0]
+                    w1 = w0 if layer.is_local else layer.attn_norm_weight[1]
+                    w2 = w0 if layer.is_local else layer.attn_norm_weight[2]
+                    x_q = layer.controllers["attn"](d0, messages[0], w0, eps)
+                    x_k = layer.controllers["k"](d1, messages[1], w1, eps)
+                    x_v = layer.controllers["v"](d2, messages[2], w2, eps)
+                else:
+                    mixed = torch.ops.mesh.attn_res_mix_q(
+                        stack_t, partial, None, q_attn, layer.attn_norm_weight, eps, norm_v
+                    )
+                    if layer.is_local:
+                        x_q = mixed[0]
+                        x_k, x_v = x_q, x_q
+                    else:
+                        x_q, x_k, x_v = mixed[0], mixed[1], mixed[2]
+
+            attn_raw = layer.attn(
+                x_q,
+                x_k,
+                x_v,
+                tau,
+                kv_pools[visit_idx],
+                k_conv_states[visit_idx],
+                v_conv_states[visit_idx],
+                page_codecs,
+                page_offsets,
+                slot_mapping,
+                block_table,
+                seq_lens,
+                t_len,
+            )
+            attn_out = torch.ops.mesh.sconv_update(
+                attn_raw, layer.attn_sconv_weight, attn_conv_states[visit_idx], self.cfg.sconv_kernel_size, False
+            )
+
+            first_in_block = (lid % self.block_size) == 0
+            q_mlp = self.mlp_queries[lid]
+            if first_in_block:
+                next_stack = partial.unsqueeze(0) if stack_t is None else torch.cat([stack_t, partial.unsqueeze(0)], dim=0)
+                mlp_stack_t = next_stack
+                mlp_last = attn_out
+                mlp_add = None
+            else:
+                next_stack = stack_t
+                mlp_stack_t = stack_t
+                mlp_last = partial
+                mlp_add = attn_out
+
+            if looped and messages is not None:
+                assert layer.controllers is not None
+                mlp_dest = torch.ops.mesh.attn_res_mix_q(mlp_stack_t, mlp_last, mlp_add, q_mlp, None, eps, norm_v)[0]
+                mlp_in = layer.controllers["mlp"](mlp_dest, messages[3], layer.mlp_norm_weight[0], eps)
+            else:
+                mlp_in = torch.ops.mesh.attn_res_mix_q(
+                    mlp_stack_t, mlp_last, mlp_add, q_mlp, layer.mlp_norm_weight, eps, norm_v
+                )[0]
+
+            mlp_raw = layer.mlp(mlp_in)
+            mlp_out = torch.ops.mesh.sconv_update(
+                mlp_raw, layer.mlp_sconv_weight, mlp_conv_states[visit_idx], self.cfg.sconv_kernel_size, False
+            )
+
+            if first_in_block:
+                stack_t = next_stack
+                partial = attn_out + mlp_out
+            else:
+                partial = partial + attn_out + mlp_out
+
+        final_hidden = torch.ops.mesh.attn_res_mix_q(
+            stack_t, partial, None, self.output_query, self.norm_weight, eps, norm_v
+        )[0]
+        if self.last_token_only and t_len > 1:
+            final_hidden = final_hidden[t_len - 1 : t_len]
+        logits = F.linear(final_hidden, self.unembed_weight)
+        cap = self.cfg.final_logit_softcapping
+        if cap > 0.0:
+            logits = torch.tanh(logits / cap) * cap
+        return logits
+
+
+@torch.no_grad()
+def load_inkling2_into_compiled(
+    model: Inkling2CompiledStep,
+    model_dir: str | Path,
+) -> int:
+    """Zero-blowup streaming HF safetensors loader with TP sharding & native NVFP4/MXFP8.
+
+    If `<model_dir>/rank_{rank}_of_{world_size}.safetensors` exists, loads the pre-sharded
+    rank checkpoint directly (zero extra I/O or repacking).
+    """
+    from safetensors import safe_open
+
+    model_dir = Path(model_dir)
+    preshard = model_dir / f"rank_{model.rank}_of_{model.world_size}.safetensors"
+    if preshard.exists():
+        sd = model.state_dict()
+        loaded = 0
+        with safe_open(str(preshard), framework="pt", device="cpu") as f:
+            for k in f.keys():
+                if k in sd:
+                    sd[k].copy_(f.get_tensor(k))
+                    loaded += 1
+        return loaded
+
+    cfg = model.cfg
+    W = model.world_size
+    r = model.rank
+    scale = cfg.hidden_size ** -0.5
+
+    idx_path = model_dir / "model.safetensors.index.json"
+    if idx_path.exists():
+        wm = json.loads(idx_path.read_text())["weight_map"]
+        shard_files = sorted(set(wm.values()))
+    else:
+        shard_files = sorted(
+            p.name for p in model_dir.glob("model*.safetensors") if p.name != "mtp.safetensors"
+        )
+
+    hq_loc = cfg.num_attention_heads // W
+    hkv_loc = cfg.num_key_value_heads // W
+    q0, q1 = r * hq_loc * cfg.head_dim, (r + 1) * hq_loc * cfg.head_dim
+    kv0, kv1 = r * hkv_loc * cfg.head_dim, (r + 1) * hkv_loc * cfg.head_dim
+    r0, r1 = r * hq_loc * cfg.d_rel, (r + 1) * hq_loc * cfg.d_rel
+    hq0, hq1 = r * hq_loc, (r + 1) * hq_loc
+    wk = cfg.sconv_kernel_size
+    wp0, wp1 = r * hkv_loc * wk, (r + 1) * hkv_loc * wk
+    inter_loc = cfg.intermediate_size // W
+    i0, i1 = r * inter_loc, (r + 1) * inter_loc
+
+    # Stash NVFP4 amax + outer_denom per layer until both arrive
+    nvfp4_amax: dict[tuple[int, str], torch.Tensor] = {}
+    nvfp4_denom: dict[tuple[int, str], torch.Tensor] = {}
+    mxfp8_repack_w: dict[tuple[int, str], torch.Tensor] = {}
+    mxfp8_repack_s: dict[tuple[int, str], torch.Tensor] = {}
+    mxfp8_set = set(cfg.mxfp8_layers)
+    cross_q: torch.Tensor | None = None
+    cross_kv: torch.Tensor | None = None
+
+    loaded = 0
+    for sf in shard_files:
+        with safe_open(str(model_dir / sf), framework="pt", device="cpu") as f:
+            for k in list(f.keys()):
+                if k.startswith("model.visual."):
+                    continue
+                t = f.get_tensor(k)
+                if k == "model.llm.embed.weight":
+                    model.embed_tokens.data.copy_(t)
+                elif k == "model.llm.embed_norm.weight":
+                    model.embed_norm_weight.data.copy_(t)
+                elif k == "model.llm.norm.weight":
+                    model.norm_weight.data[0].copy_(t)
+                elif k == "model.llm.unembed.weight":
+                    model.unembed_weight.data.copy_(t)
+                elif k == "model.llm.attn_res.output_query":
+                    model.output_query.data.copy_(t.float().view(1, -1) * scale)
+                elif k == "model.llm.middle_cycle_cross_pass_queries":
+                    cross_q = t.float()
+                elif k == "model.llm.middle_cycle_cross_pass_kv_queries":
+                    cross_kv = t.float()
+                elif k.startswith("model.llm.attn_res.attn_queries."):
+                    qi = int(k.split(".")[-1])
+                    model.attn_queries[qi].data.copy_(t.float().view(model.attn_queries[qi].shape) * scale)
+                elif k.startswith("model.llm.attn_res.mlp_queries."):
+                    qi = int(k.split(".")[-1])
+                    model.mlp_queries[qi].data.copy_(t.float().view(model.mlp_queries[qi].shape) * scale)
+                elif k.startswith("model.llm.layers."):
+                    parts = k.split(".")
+                    lid = int(parts[3])
+                    rest = ".".join(parts[4:])
+                    layer = model.layers[lid]
+                    if rest in ("attn_norm.weight", "q_input_norm.weight"):
+                        layer.attn_norm_weight.data[0].copy_(t)
+                    elif rest == "k_input_norm.weight":
+                        layer.attn_norm_weight.data[1].copy_(t)
+                    elif rest == "v_input_norm.weight":
+                        layer.attn_norm_weight.data[2].copy_(t)
+                    elif rest == "mlp_norm.weight":
+                        layer.mlp_norm_weight.data[0].copy_(t)
+                    elif rest == "attn_sconv.weight":
+                        layer.attn_sconv_weight.data.copy_(t.squeeze(1))
+                    elif rest == "mlp_sconv.weight":
+                        layer.mlp_sconv_weight.data.copy_(t.squeeze(1))
+                    elif rest.startswith("attn."):
+                        sub = rest[5:]
+                        a = layer.attn
+                        if sub == "wq_du.weight":
+                            a.wq_du.data.copy_(t[q0:q1])
+                        elif sub == "wk_dv.weight":
+                            a.wk_dv.data.copy_(t[kv0:kv1])
+                        elif sub == "wv_dv.weight":
+                            a.wv_dv.data.copy_(t[kv0:kv1])
+                        elif sub == "wr_du.weight":
+                            a.wr_du.data.copy_(t[r0:r1])
+                        elif sub == "gate_attn.weight":
+                            a.gate_attn.data.copy_(t[q0:q1])
+                        elif sub == "attn_sink_proj.weight":
+                            a.attn_sink_proj.data.copy_(t[hq0:hq1])
+                        elif sub == "wo_ud.weight":
+                            a.wo_ud.data.copy_(t[:, q0:q1])
+                        elif sub == "q_l2_clip.scale":
+                            a.q_scale.data.copy_(t[hq0:hq1])
+                        elif sub == "rel_l2_clip.scale":
+                            a.r_scale.data.copy_(t[hq0:hq1])
+                        elif sub == "rel_logits_proj.proj":
+                            a.rel_logits_proj.data.copy_(t)
+                        elif sub == "k_sconv.weight" and a.k_sconv_weight is not None:
+                            a.k_sconv_weight.data.copy_(t.squeeze(1)[kv0:kv1])
+                        elif sub == "v_sconv.weight" and a.v_sconv_weight is not None:
+                            a.v_sconv_weight.data.copy_(t.squeeze(1)[kv0:kv1])
+                        elif sub == "k_sconv.static_w" and a.k_sconv_static_w is not None:
+                            a.k_sconv_static_w.data.copy_(t[:, kv0:kv1])
+                        elif sub == "k_sconv.weight_proj" and a.k_sconv_weight_proj is not None:
+                            a.k_sconv_weight_proj.data.copy_(t[wp0:wp1])
+                        elif sub == "v_sconv.static_w" and a.v_sconv_static_w is not None:
+                            a.v_sconv_static_w.data.copy_(t[:, kv0:kv1])
+                        elif sub == "v_sconv.weight_proj" and a.v_sconv_weight_proj is not None:
+                            a.v_sconv_weight_proj.data.copy_(t[wp0:wp1])
+                    elif rest.startswith("controllers.") and layer.controllers is not None:
+                        _, sname, pname = rest.split(".")
+                        getattr(layer.controllers[sname], pname).data.copy_(t)
+                    elif rest.startswith("mlp."):
+                        sub = rest[4:]
+                        m = layer.mlp
+                        if sub == "gate.weight":
+                            m.gate_weight.data.copy_(t)
+                        elif sub == "gate.bias":
+                            m.gate_bias.data.copy_(t.float())
+                        elif sub == "experts.w13_weight":
+                            raw = t.view(torch.uint8)
+                            gw = raw[:, 0::2, :][:, i0:i1, :]
+                            uw = raw[:, 1::2, :][:, i0:i1, :]
+                            cat_w = torch.cat([gw, uw], dim=1)
+                            if lid in mxfp8_set and m.codec != StorageCodec.MXFP8:
+                                mxfp8_repack_w[(lid, "w13")] = cat_w.contiguous()
+                            else:
+                                m.w13_data.data.copy_(cat_w)
+                        elif sub == "experts.w13_weight_scale":
+                            raw = t.view(torch.uint8)
+                            gs = raw[:, 0::2, :][:, i0:i1, :]
+                            us = raw[:, 1::2, :][:, i0:i1, :]
+                            cat_s = torch.cat([gs, us], dim=1)
+                            if lid in mxfp8_set and m.codec != StorageCodec.MXFP8:
+                                mxfp8_repack_s[(lid, "w13")] = cat_s.contiguous()
+                            else:
+                                m.w13_scale.data.copy_(cat_s)
+                        elif sub == "experts.w13_weight_amax":
+                            nvfp4_amax[(lid, "w13")] = t.float()
+                        elif sub == "experts.w13_weight_outer_scale_denominator":
+                            nvfp4_denom[(lid, "w13")] = t.float()
+                        elif sub == "experts.w2_weight":
+                            raw = t.view(torch.uint8)
+                            if lid in mxfp8_set and m.codec != StorageCodec.MXFP8:
+                                mxfp8_repack_w[(lid, "w2")] = raw[:, :, i0:i1].contiguous()
+                            elif m.codec == StorageCodec.NVFP4:
+                                m.w2_data.data.copy_(raw[:, :, i0 // 2 : i1 // 2])
+                            else:
+                                m.w2_data.data.copy_(raw[:, :, i0:i1])
+                        elif sub == "experts.w2_weight_scale":
+                            raw = t.view(torch.uint8)
+                            if lid in mxfp8_set and m.codec != StorageCodec.MXFP8:
+                                mxfp8_repack_s[(lid, "w2")] = raw[:, :, i0 // 32 : i1 // 32].contiguous()
+                            else:
+                                div = 16 if m.codec == StorageCodec.NVFP4 else 32
+                                m.w2_scale.data.copy_(raw[:, :, i0 // div : i1 // div])
+                        elif sub == "experts.w2_weight_amax":
+                            nvfp4_amax[(lid, "w2")] = t.float()
+                        elif sub == "experts.w2_weight_outer_scale_denominator":
+                            nvfp4_denom[(lid, "w2")] = t.float()
+                else:
+                    continue
+                loaded += 1
+
+    if cfg.is_looped and model.message_queries is not None and cross_q is not None and cross_kv is not None:
+        q = cross_q.view(-1, 2, cfg.hidden_size)
+        kv = cross_kv.view(-1, 2, cfg.hidden_size)
+        for ci in range(len(model.message_queries)):
+            stacked = torch.stack((q[ci, 0], kv[ci, 0], kv[ci, 1], q[ci, 1]), dim=0) * scale
+            model.message_queries[ci].data.copy_(stacked)
+
+    for (lid, which), amax_t in nvfp4_amax.items():
+        denom_t = nvfp4_denom.get((lid, which))
+        if denom_t is None:
+            continue
+        outer = (amax_t / denom_t.clamp_min(1e-12)).reshape(-1)
+        m = model.layers[lid].mlp
+        if which == "w13" and m.w13_meta is not None:
+            m.w13_meta.data.copy_(outer)
+        elif which == "w2" and m.w2_meta is not None:
+            m.w2_meta.data.copy_(outer)
+
+    if mxfp8_repack_w:
+        import ctypes as C
+        from .fx_metal import load_libmesh_graph
+
+        lib = load_libmesh_graph()
+        lib.mesh_graph_wcodec_pack.argtypes = [
+            C.c_void_p, C.c_uint32, C.c_uint32, C.c_uint32,
+            C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p, C.c_uint32,
+        ]
+        lib.mesh_graph_wcodec_pack.restype = C.c_int
+        fp8_lut = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float().nan_to_num(0.0)
+        for (lid, which), w_u8 in mxfp8_repack_w.items():
+            s_u8 = mxfp8_repack_s[(lid, which)]
+            m = model.layers[lid].mlp
+            dst_d = m.w13_data.data if which == "w13" else m.w2_data.data
+            dst_s = m.w13_scale.data if which == "w13" else m.w2_scale.data
+            dst_m = m.w13_meta.data if which == "w13" else m.w2_meta.data
+            E_n, n_out, k_in = w_u8.shape
+            meta_tmp = torch.zeros(max(16, n_out), dtype=torch.float32)
+            for eid in range(E_n):
+                sc_f = torch.pow(2.0, (s_u8[eid].to(torch.int32) - 127).float())
+                w_bf16 = (fp8_lut[w_u8[eid].long()].view(n_out, -1, 32) * sc_f.unsqueeze(-1)).reshape(n_out, k_in).to(torch.bfloat16).contiguous()
+                rc = lib.mesh_graph_wcodec_pack(
+                    None, int(m.codec), n_out, k_in,
+                    w_bf16.data_ptr(), dst_d[eid].data_ptr(), dst_s[eid].data_ptr(), meta_tmp.data_ptr(), 0,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"mesh_graph_wcodec_pack failed rc={rc} on layer {lid} {which} expert {eid}")
+                if dst_m is not None:
+                    dst_m[eid] = meta_tmp[0]
+
+    return loaded
+
+
+def compile_inkling2_buckets(
+    model_dir: str | Path | None = None,
+    *,
+    cfg: Inkling2CompiledConfig | None = None,
+    world_size: int = 1,
+    rank: int = 0,
+    max_seq_len: int = 2048,
+    page_size: int = 16,
+    prefill_chunk: int = 16,
+    verify_len: int = 0,
+    comm_id: str = "inkling2",
+    wire_mode: str = "gather",
+    kv_policy: MixedKVPolicy | None = None,
+    uniform_kv_codec: StorageCodec | None = None,
+    tail_mxfp8_repack: StorageCodec | None = None,
+) -> dict[str, Any]:
+    """Build & compile zero-copy-shared Metal 4 buckets (`decode`, `prefill`, optional `verify`)."""
+    if cfg is None:
+        if model_dir is not None and (Path(model_dir) / "config.json").exists():
+            cfg = Inkling2CompiledConfig.from_checkpoint_dir(model_dir)
+        else:
+            cfg = Inkling2CompiledConfig.mini()
+
+    max_pages = max(2, (max_seq_len + page_size - 1) // page_size)
+    n_kv_local = cfg.num_key_value_heads // world_size
+    page_bytes_per_side = page_size * n_kv_local * cfg.head_dim * 2
+    pool_bytes_per_visit = 2 * max_pages * page_bytes_per_side
+
+    mod_dec = Inkling2CompiledStep(
+        cfg, world_size=world_size, rank=rank, last_token_only=True, tail_mxfp8_repack=tail_mxfp8_repack
+    ).eval()
+    loaded = 0
+    if model_dir is not None and (Path(model_dir) / "config.json").exists():
+        loaded = load_inkling2_into_compiled(mod_dec, model_dir)
+
+    if kv_policy is None:
+        kv_policy = MixedKVPolicy.from_pareto(
+            kv_len=max_seq_len,
+            n_q=cfg.num_attention_heads // world_size,
+            n_kv=n_kv_local,
+            head_dim=cfg.head_dim,
+        )
+
+    def _sample_inputs(t_len: int) -> tuple[torch.Tensor, ...]:
+        return (
+            torch.zeros((t_len,), dtype=torch.int32),
+            torch.arange(t_len, dtype=torch.int64),
+            torch.arange(max_pages, dtype=torch.int32).unsqueeze(0),
+            torch.tensor([t_len], dtype=torch.int32),
+            torch.ones((t_len,), dtype=torch.float32),
+            torch.zeros((max_pages,), dtype=torch.uint8),
+            torch.arange(max_pages, dtype=torch.int64) * page_bytes_per_side,
+            torch.zeros((cfg.num_layer_visits, pool_bytes_per_visit), dtype=torch.uint8),
+            torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16),
+            torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16),
+            torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16),
+            torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16),
+        )
+
+    ep_dec = torch.export.export(mod_dec, _sample_inputs(1))
+    cg_dec = compile_fx_to_metal(
+        ep_dec,
+        world_size=world_size,
+        rank=rank,
+        comm_id=f"{comm_id}_dec",
+        wire_mode=wire_mode,
+        kv_policy=kv_policy,
+    )
+
+    # Initialize shared page tables and mixed KV codecs in decode graph's Metal state buffers
+    bt_view = cg_dec.state_view("block_table")
+    bt_view.copy_(torch.arange(max_pages, dtype=torch.int32).unsqueeze(0))
+    po_view = cg_dec.state_view("page_offsets")
+    po_view.copy_(torch.arange(max_pages, dtype=torch.int64) * page_bytes_per_side)
+    pc_view = cg_dec.state_view("page_codecs")
+    if uniform_kv_codec is not None:
+        pc_view.fill_(int(uniform_kv_codec))
+    else:
+        for p in range(max_pages):
+            c = kv_policy.codec_for_page(p, max_pages, has_bos=(p == 0))
+            # Map RVQ_27B to HAD_INT4 unless AOT codebooks are attached
+            if c == StorageCodec.RVQ_27B:
+                c = StorageCodec.HAD_INT4
+            pc_view[p] = int(c)
+
+    # Zero-copy share ALL weights + persistent KV/sconv/page-table state buffers into prefill & verify buckets!
+    per_step_inputs = {"tok", "slot_mapping", "seq_lens", "tau"}
+    share_map = {k: (cg_dec, k) for k in cg_dec._state_meta if k not in per_step_inputs}
+
+    cg_prefill: CompiledFXMetal | None = None
+    if prefill_chunk > 1:
+        ep_pre = torch.export.export(mod_dec, _sample_inputs(prefill_chunk))
+        cg_prefill = compile_fx_to_metal(
+            ep_pre,
+            world_size=world_size,
+            rank=rank,
+            comm_id=f"{comm_id}_pre",
+            wire_mode=wire_mode,
+            shared_buffers=share_map,
+            kv_policy=kv_policy,
+        )
+
+    cg_verify: CompiledFXMetal | None = None
+    if verify_len > 1:
+        mod_ver = Inkling2CompiledStep(cfg, world_size=world_size, rank=rank, last_token_only=False).eval()
+        mod_ver.load_state_dict(mod_dec.state_dict(), strict=True)
+        ep_ver = torch.export.export(mod_ver, _sample_inputs(verify_len))
+        cg_verify = compile_fx_to_metal(
+            ep_ver,
+            world_size=world_size,
+            rank=rank,
+            comm_id=f"{comm_id}_ver",
+            wire_mode=wire_mode,
+            shared_buffers=share_map,
+            kv_policy=kv_policy,
+        )
+
+    return {
+        "config": cfg,
+        "loaded_tensors": loaded,
+        "decode": cg_dec,
+        "prefill": cg_prefill,
+        "verify": cg_verify,
+        "prefill_chunk": prefill_chunk,
+        "verify_len": verify_len,
+        "max_seq_len": max_seq_len,
+        "page_size": page_size,
+        "page_bytes_per_side": page_bytes_per_side,
+        "kv_policy": kv_policy,
+    }
+
+
+def reset_inkling2_state(bundle: dict[str, Any]) -> None:
+    cg_dec: CompiledFXMetal = bundle["decode"]
+    for nm in ("k_conv_states", "v_conv_states", "attn_conv_states", "mlp_conv_states"):
+        cg_dec.state_view(nm).zero_()
+
+
+def compute_tau(cfg: Inkling2CompiledConfig, positions: list[int]) -> torch.Tensor:
+    if cfg.log_scaling_n_floor is None:
+        return torch.ones((len(positions),), dtype=torch.float32)
+    n_floor = float(cfg.log_scaling_n_floor)
+    vals = [1.0 + cfg.log_scaling_alpha * math.log(max(1.0, (p + 1.0) / n_floor)) for p in positions]
+    return torch.tensor(vals, dtype=torch.float32)
+
+
+def run_inkling2_step(
+    bundle: dict[str, Any],
+    token_ids: list[int],
+    start_pos: int,
+) -> tuple[torch.Tensor, float]:
+    """Run one compiled prefill or decode step; returns `(logits[vocab_size], steady_ms)`."""
+    cfg: Inkling2CompiledConfig = bundle["config"]
+    cg_pre: CompiledFXMetal | None = bundle.get("prefill")
+    cg_dec: CompiledFXMetal = bundle["decode"]
+    p_chunk = int(bundle.get("prefill_chunk", 1))
+    pos = int(start_pos)
+    idx = 0
+    total_ms = 0.0
+    last_logits: torch.Tensor | None = None
+
+    while idx < len(token_ids):
+        rem = len(token_ids) - idx
+        if cg_pre is not None and p_chunk > 1 and rem >= p_chunk:
+            chunk = token_ids[idx : idx + p_chunk]
+            positions = list(range(pos, pos + p_chunk))
+            cg_pre.state_view("tok").copy_(torch.tensor(chunk, dtype=torch.int32))
+            cg_pre.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
+            cg_pre.state_view("seq_lens").fill_(pos + p_chunk)
+            cg_pre.state_view("tau").copy_(compute_tau(cfg, positions))
+            ms, _, _ = cg_pre.run(n_steps=1, warm_steps=0)
+            total_ms += ms
+            last_logits = cg_pre.output_views()[0][0, : cfg.vocab_size].clone()
+            pos += p_chunk
+            idx += p_chunk
+        else:
+            tok_i = int(token_ids[idx])
+            cg_dec.state_view("tok").fill_(tok_i)
+            cg_dec.state_view("slot_mapping").fill_(pos)
+            cg_dec.state_view("seq_lens").fill_(pos + 1)
+            cg_dec.state_view("tau").copy_(compute_tau(cfg, [pos]))
+            ms, _, _ = cg_dec.run(n_steps=1, warm_steps=0)
+            total_ms += ms
+            last_logits = cg_dec.output_views()[0][0, : cfg.vocab_size].clone()
+            pos += 1
+            idx += 1
+
+    assert last_logits is not None
+    return last_logits, total_ms
+
+
+def save_inkling2_rank_shard(
+    model_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    world_size: int = 4,
+    rank: int = 0,
+    tail_mxfp8_repack: StorageCodec | None = StorageCodec.NVFP4,
+) -> Path:
+    """Load one TP rank shard from a full HF checkpoint and save as a single rank safetensors."""
+    from safetensors.torch import save_file
+
+    model_dir = Path(model_dir)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg = Inkling2CompiledConfig.from_checkpoint_dir(model_dir)
+    mod = Inkling2CompiledStep(
+        cfg, world_size=world_size, rank=rank, last_token_only=True, tail_mxfp8_repack=tail_mxfp8_repack
+    ).eval()
+    load_inkling2_into_compiled(mod, model_dir)
+    out_path = out_dir / f"rank_{rank}_of_{world_size}.safetensors"
+    tensors = {k: v.detach().cpu().contiguous() for k, v in mod.state_dict().items()}
+    save_file(tensors, str(out_path))
+    for meta_name in ("config.json", "hf_quant_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "special_tokens_map.json"):
+        src_m = model_dir / meta_name
+        dst_m = out_dir / meta_name
+        if src_m.exists() and not dst_m.exists():
+            dst_m.write_bytes(src_m.read_bytes())
+    return out_path
+
+
+if __name__ == "__main__":
+    import argparse
+    import time
+
+    ap = argparse.ArgumentParser(description="Compile and run Inkling-2 over Metal 4 + /mesh0 RDMA")
+    ap.add_argument("--model-dir", required=True)
+    ap.add_argument("--world-size", type=int, default=1)
+    ap.add_argument("--rank", type=int, default=0)
+    ap.add_argument("--comm-id", default="inkling2_live")
+    ap.add_argument("--wire-mode", default="gather")
+    ap.add_argument("--max-seq-len", type=int, default=512)
+    ap.add_argument("--prefill-chunk", type=int, default=8)
+    ap.add_argument("--prompt", default="The capital of France is")
+    ap.add_argument("--max-tokens", type=int, default=24)
+    ap.add_argument("--uniform-bf16-kv", action="store_true")
+    ap.add_argument("--tail-repack", choices=["none", "nvfp4", "had_int6"], default="none")
+    ap.add_argument("--save-shard-dir", default="")
+    args = ap.parse_args()
+
+    repack_map = {"none": None, "nvfp4": StorageCodec.NVFP4, "had_int6": StorageCodec.HAD_INT6}
+    repack = repack_map[args.tail_repack]
+
+    if args.save_shard_dir:
+        t0 = time.perf_counter()
+        out_p = save_inkling2_rank_shard(
+            args.model_dir, args.save_shard_dir,
+            world_size=args.world_size, rank=args.rank, tail_mxfp8_repack=repack,
+        )
+        print(f"[rank {args.rank}/{args.world_size}] saved {out_p} ({out_p.stat().st_size / (1024**3):.2f} GiB) in {time.perf_counter() - t0:.1f}s", flush=True)
+        raise SystemExit(0)
+
+    from transformers import AutoTokenizer
+
+    t0 = time.perf_counter()
+    tok = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=True)
+    bundle = compile_inkling2_buckets(
+        args.model_dir,
+        world_size=args.world_size,
+        rank=args.rank,
+        max_seq_len=args.max_seq_len,
+        page_size=16,
+        prefill_chunk=args.prefill_chunk,
+        comm_id=args.comm_id,
+        wire_mode=args.wire_mode,
+        uniform_kv_codec=StorageCodec.BF16 if args.uniform_bf16_kv else None,
+        tail_mxfp8_repack=repack,
+    )
+    t_compile = time.perf_counter() - t0
+    print(f"[rank {args.rank}/{args.world_size}] compiled in {t_compile:.2f}s (stats={bundle['decode'].stats})", flush=True)
+
+    prompt_ids = tok.encode(args.prompt)
+    reset_inkling2_state(bundle)
+    lg0, ms_pre = run_inkling2_step(bundle, prompt_ids, start_pos=0)
+    gen_ids = [int(lg0.argmax().item())]
+    pos = len(prompt_ids)
+    times = []
+    for _ in range(max(0, args.max_tokens - 1)):
+        lg, ms = run_inkling2_step(bundle, [gen_ids[-1]], start_pos=pos)
+        times.append(ms)
+        gen_ids.append(int(lg.argmax().item()))
+        pos += 1
+    med_ms = sorted(times)[len(times) // 2] if times else 0.0
+    if args.rank == 0:
+        print(f"[rank 0] prefill({len(prompt_ids)} toks)={ms_pre:.2f} ms, decode_median={med_ms:.2f} ms/tok ({1000.0 / max(med_ms, 1e-6):.2f} tok/s)", flush=True)
+        print(f"[rank 0] text={tok.decode(gen_ids)!r}", flush=True)
+    if bundle.get("prefill") is not None:
+        bundle["prefill"].close()
+    bundle["decode"].close()
+

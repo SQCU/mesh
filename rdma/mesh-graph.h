@@ -103,7 +103,21 @@ enum mesh_graph_op_kind {
   MG_OP_FLOW_JET_LOSS_BWD = 63, /* Advantage-Weighted Boltzmann Flow + Jet + Winnie/Lou + Dyn loss & bwd */
   MG_OP_FLOW_COND_BWD     = 64, /* reduce d_inp_fj[:,40:104] -> d_c_bot, d_c_team */
   MG_OP_MHC_MIX           = 65, /* S-stream Manifold Hyper-Connection (mHC) init/pre/post/collapse */
-  MG_OP_MHC_MIX_BWD       = 66  /* exact analytical backward of MG_OP_MHC_MIX + 5-step Sinkhorn-Knopp */
+  MG_OP_MHC_MIX_BWD       = 66, /* exact analytical backward of MG_OP_MHC_MIX + 5-step Sinkhorn-Knopp */
+  MG_OP_WCODEC_LINEAR            = 67, /* SRAM-amortized compressed-weight GEMM/GEMV (MPP i8/f16 NAX + SIMD GEMV) */
+  MG_OP_WCODEC_LINEAR_PUBLISH    = 68, /* SRAM-amortized compressed-weight GEMM/GEMV + fused /mesh0 publish */
+  MG_OP_BLOCK_SPLIT_PACK         = 69, /* 1-pass row-independent permute + Rademacher-FWHT-64 + multi-tier pack */
+  MG_OP_MOE_GROUPED_WCODEC       = 70, /* indirect-dispatch ragged MoE route_compact + grouped wcodec + scatter */
+  MG_OP_ACT_WIRE_CODEC           = 71, /* FP32-native streaming wire pack/unpack-sum (had_int4/6/8, sel2_had_int4/6) */
+  MG_OP_WIRE_TO_WCODEC_ACT       = 72, /* direct Hadamard wire packet -> wcodec GEMM operand (cancels inv+fwd FWHT) */
+  MG_OP_KV_COMPRESSED_STORE      = 73, /* heterogeneous per-page compressed KV store + exact BOS bypass */
+  MG_OP_PAGED_MIXED_ATTENTION    = 74, /* amortized paged Split-K FlashDecode across mixed-codec KV pages + modifiers */
+  MG_OP_SCONV_UPDATE             = 75, /* stateful causal depthwise short-conv (k=4, static/dynamic) */
+  MG_OP_ATTN_RES_MIX             = 76, /* Block Attention Residuals normalized-value weighted reduction */
+  MG_OP_ROUTER_SUBSPACE_ALLREDUCE = 77, /* FP32RouterSubspaceCodec INT12 QR-subspace + FWHT-64 orthogonal allreduce */
+  MG_OP_STOCHASTIC_SAMPLE_VERIFY = 78,  /* in-GPU Philox stochastic sampling + block/tree speculative verify */
+  MG_OP_INKLING2_QKVR_PREP       = 82,  /* Inkling-2 Q/R scaled L2-clip (+ tau), K L2-clip, V weightless RMSNorm */
+  MG_OP_LOOP_GATE_NORM           = 83   /* Inkling-2 looped controller ((1-tanh(f))*dest + tanh(g)*msg) + RMSNorm */
 };
 
 enum mesh_graph_ew_subop {
@@ -116,15 +130,17 @@ enum mesh_graph_ew_subop {
   MG_EW_RELU      = 6, /* out = max(a, 0) */
   MG_EW_COPY      = 7, /* out = a */
   MG_EW_MUL_SLICE = 8, /* out[b,d] = gelu_approx(a[b,d]) * b_full[b, layer_off + d] */
-  MG_EW_RES_SCALE = 9  /* out = (a + b) * scalar_buf[0] */
+  MG_EW_RES_SCALE = 9, /* out = (a + b) * scalar_buf[0] */
+  MG_EW_TANH      = 10, /* out = tanh(a) */
+  MG_EW_SOFTCAP   = 11  /* out = tanh(a / f0) * f0 */
 };
 
-/* Explicit 96-byte flat instruction descriptor (zero heap allocations inside execution loop). */
+/* Explicit flat instruction descriptor (zero heap allocations inside execution loop). */
 struct mesh_graph_op {
   uint32_t kind;        /* enum mesh_graph_op_kind */
   uint32_t dtype;       /* enum mesh_graph_dtype */
-  int32_t  in[6];       /* input buffer IDs (-1 = unused) */
-  int32_t  out[3];      /* output buffer IDs (-1 = unused) */
+  int32_t  in[12];      /* input buffer IDs (-1 = unused) */
+  int32_t  out[4];      /* output buffer IDs (-1 = unused) */
   uint32_t u[8];        /* integer shape / config params */
   float    f[4];        /* float params (eps, scale, rope_base_log2, etc.) */
 };
@@ -162,6 +178,11 @@ int           mesh_graph_barrier(mesh_graph_t *g);
 uint32_t      mesh_graph_node_id(mesh_graph_t *g);
 uint64_t      mesh_graph_transient_bytes(mesh_graph_t *g, uint64_t *out_raw_bytes);
 uint32_t      mesh_graph_stats(mesh_graph_t *g, uint32_t *out_ops, uint32_t *out_waves, uint32_t *out_fused_i8);
+
+/* GPU offline/load-time weight compression using Metal 4 mg_wcodec_pack_bf16 (zero-copy shared buffers). */
+int           mesh_graph_wcodec_pack(mesh_graph_t *g, uint32_t codec, uint32_t N, uint32_t K,
+                                     const void *w_src, void *w_data_out, void *w_scale_out,
+                                     void *w_meta_inout, uint32_t flags);
 
 /* Zero-TCP /mesh0 point-to-point RDMA endpoint (one-sided BULK8 mesh_write + bounded liveness). */
 typedef struct mesh_ep mesh_ep_t;
