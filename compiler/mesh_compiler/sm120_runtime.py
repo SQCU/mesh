@@ -889,9 +889,9 @@ def block_split_gemv_bf16(
     if (
         dynamic_max_tiled_m is not None
         and x.is_contiguous()
+        and k_total > BLOCK_SPLIT_SASS_MAX_K
         and block_split_tiled_shape_supported(k_total, k_fp4, k_fp8, k_hp, out_features)
         and 1 <= m <= min(dynamic_max_tiled_m, 8)
-        and out_features * k_total <= 9_000_000
         and mid_codec_id == -1
     ):
         return block_split_tiled_bf16(*args)
