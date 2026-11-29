@@ -1174,7 +1174,7 @@ def _ref_block_split_tiled(
     y = act.new_zeros((*act.shape[:-1], n))
     if k_fp4:
         mask = RAD_FWHT64_BASIS.rad_sign_mask
-        signs = act.new_tensor([1 - 2 * ((mask >> i) & 1) for i in range(64)])
+        signs = act.new_tensor([2 * ((mask >> i) & 1) - 1 for i in range(64)])
         bulk = act[..., :k_fp4].unflatten(-1, (-1, 64)) * signs
         for stride in (1, 2, 4, 8, 16, 32):
             lo, hi = bulk.reshape(*bulk.shape[:-1], -1, 2, stride).unbind(-2)

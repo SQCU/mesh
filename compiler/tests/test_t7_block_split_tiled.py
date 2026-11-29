@@ -66,7 +66,9 @@ def test_cpu_tiled_matches_dense_decoded_tiers(m: int, k: int, softcap: float) -
 
     i = range(64)
     hadamard = torch.tensor([[(-1.0) ** ((a & b).bit_count()) for b in i] for a in i])
-    sign = torch.tensor([(-1.0) ** ((0x965A3C69A5C3695A >> j) & 1) for j in i])
+    sign = torch.tensor(
+        [2.0 * ((0x965A3C69A5C3695A >> j) & 1) - 1.0 for j in i]
+    )
     acts = x[:, perm].float()
     bulk_act = (
         ((acts[:, :k_fp4].reshape(m, -1, 64) * sign) @ (hadamard / 8))

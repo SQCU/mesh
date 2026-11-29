@@ -51,7 +51,7 @@ def _decode_weights(packed: PackedLMHead) -> torch.Tensor:
         / 8
     )
     signs = torch.tensor(
-        [(-1) ** ((RAD_FWHT64_BASIS.rad_sign_mask >> i) & 1) for i in indices],
+        [2 * ((RAD_FWHT64_BASIS.rad_sign_mask >> i) & 1) - 1 for i in indices],
         dtype=torch.float64,
     )
     bulk = ((bulk.reshape(n, -1, 64) @ hadamard) * signs).reshape(n, k_fp4)

@@ -165,7 +165,7 @@ def pack_lm_head_block_split(
     # E[w^4] ranks by both energy and kurtosis; stable ties preserve column order.
     perm = fourth_moment.argsort(stable=True)
     signs = source.new_tensor(
-        [1 - 2 * ((RAD_FWHT64_BASIS.rad_sign_mask >> i) & 1) for i in range(64)],
+        [2 * ((RAD_FWHT64_BASIS.rad_sign_mask >> i) & 1) - 1 for i in range(64)],
         dtype=torch.float64,
     )
     fp4_levels = source.new_tensor(_FP4_MAGNITUDES, dtype=torch.float64)
