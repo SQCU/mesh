@@ -306,8 +306,22 @@ inline float silu_fn(float x) { return x / (1.0f + metal::fast::exp(-x)); }
   const device bfloat* xr = x + ulong(m) * K;
   const device bfloat* wr = W + ulong(n) * K;
   float acc = 0.0f;
-  for (uint k = lane; k < K; k += 32u) acc += float(xr[k]) * float(wr[k]);
-  for (ushort off = 16; off >= 1; off >>= 1) acc += simd_shuffle_down(acc, off);
+  if ((K & 7u) == 0u) {
+    const uint K4 = K >> 2u;
+    const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(xr);
+    const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(wr);
+    for (uint k = lane * 2u; k < K4; k += 64u) {
+      acc += dot(float4(x4[k]), float4(w4[k])) + dot(float4(x4[k + 1u]), float4(w4[k + 1u]));
+    }
+  } else if ((K & 3u) == 0u) {
+    const uint K4 = K >> 2u;
+    const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(xr);
+    const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(wr);
+    for (uint k = lane; k < K4; k += 32u) acc += dot(float4(x4[k]), float4(w4[k]));
+  } else {
+    for (uint k = lane; k < K; k += 32u) acc += float(xr[k]) * float(wr[k]);
+  }
+  acc = simd_sum(acc);
   if (lane == 0) y[ulong(m) * N + n] = bfloat(acc);
 }
 
@@ -1564,8 +1578,12 @@ inline void best_reduce(thread float& v, thread uint& at, uint lane, uint sg, ui
   device const bfloat* row = lg + ulong(b) * V;
   float v = -INFINITY; uint at = 0xffffffffu;
   for (uint k = k0 + i * 4; k < k1; k += nt * 4) {
-    const vec<bfloat, 4> x = *(device const vec<bfloat, 4>*)(row + k);
-    for (uint e = 0; e < 4; e++) best_of(v, at, float(x[e]), k + e);
+    if (k + 4u <= k1) {
+      const vec<bfloat, 4> x = *(device const vec<bfloat, 4>*)(row + k);
+      for (uint e = 0; e < 4; e++) best_of(v, at, float(x[e]), k + e);
+    } else {
+      for (uint e = 0; k + e < k1; e++) best_of(v, at, float(row[k + e]), k + e);
+    }
   }
   threadgroup float tv[32]; threadgroup uint ti[32];
   best_reduce(v, at, lane, sg, (nt + 31) / 32, tv, ti);
