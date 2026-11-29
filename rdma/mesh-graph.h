@@ -127,7 +127,9 @@ enum mesh_graph_op_kind {
   MG_OP_DUAL_CROSSING_NORM       = 89,  /* N-payload product-monoid collective + per-branch RMSNorm + tail */
   MG_OP_ATTN_SPLIT_MERGE         = 90,  /* ALG_C1_LIFTED online-softmax merge over split-K transients */
   MG_OP_MOE_ROUTE_BUCKET         = 91,  /* static-bounded (token, slot, expert, weight) bucket compaction */
-  MG_OP_QUANT_MATERIALIZE        = 92   /* explicit codec/domain materialization (e.g. tied lm_head) */
+  MG_OP_QUANT_MATERIALIZE        = 92,  /* explicit codec/domain materialization (e.g. tied lm_head) */
+  MG_OP_CTRL_PAIR_DOWN           = 93,  /* fused [mp_norm(dest), mp_norm(msg)] @ W_down^T -> h */
+  MG_OP_CTRL_UP_GATE_NORM        = 94   /* fused h @ [W_g; W_f]^T -> ((1-tanh(f))*dest + tanh(g)*msg) + RMSNorm */
 };
 
 enum mesh_graph_ew_subop {

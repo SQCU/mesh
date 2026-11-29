@@ -1481,7 +1481,13 @@ def _collectives_share_communicator(c1: CollectiveEffect, c2: CollectiveEffect) 
 def _effective_collective_for_node(node: IRNode) -> CollectiveEffect | None:
     if node.effects.collective is not None:
         return node.effects.collective
-    if node.kind in (MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, 1003):
+    if node.kind in (
+        MG_OP_ALLREDUCE,
+        MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
+        MG_OP_DUAL_CROSSING_NORM,
+        1003,
+        1006,
+    ):
         ranks = tuple(int(r) for r in node.attrs.get("group_ranks", ()))
         if not ranks and node.attrs.get("explicit_tp2_p2p"):
             ranks = (0, 1)
@@ -1494,7 +1500,12 @@ def _effective_collective_for_node(node: IRNode) -> CollectiveEffect | None:
             red_op=int(node.attrs.get("red_op", 0)),
             group_ranks=ranks,
             group_name=gname,
-            payload_count=int(node.attrs.get("payload_count", 1)),
+            payload_count=int(
+                node.attrs.get(
+                    "payload_count",
+                    2 if node.kind in (MG_OP_DUAL_CROSSING_NORM, 1006) else 1,
+                )
+            ),
             sync_mode=str(node.attrs.get("sync_mode", "event")),
         )
     return None
@@ -1555,6 +1566,9 @@ class MeshIRGraph:
     values: dict[str, IRValue]
     pass_log: list[str] = field(default_factory=list)
     preds: dict[int, frozenset[int]] = field(default_factory=dict)
+    _non_collective_preds: dict[int, frozenset[int]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def _root_buffer_name(self, val_name: str) -> str:
         cur = val_name

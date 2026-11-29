@@ -2078,6 +2078,136 @@ inline void mg_wc_ring_pub(device ulong* db, uint slot, ulong seq) {
   }
 }
 
+// High-occupancy fused multi-TG router GEMV + atomic-last-TG top-k for M==1!
+// Eliminates the separate Stage-1 launch and full-GPU barrier completely.
+// Grid: (E/2, 1, 1), TG: (128, 1, 1) (4 simdgroups = 2 rows/TG, 2 simdgroups K-split per row)
+[[kernel]] void mg_moe_route_gemv_topk_multi(
+    const device bfloat* x          [[buffer(0)]], // [1, D]
+    const device bfloat* router_w   [[buffer(1)]], // [E, D]
+    const device float* bias        [[buffer(2)]], // [E]
+    volatile coherent(system) device float* logits_f32 [[buffer(3)]], // [E] scratch
+    device uint* tok_experts        [[buffer(4)]], // [top_k]
+    device float* tok_weights       [[buffer(5)]], // [top_k]
+    device atomic_uint* done_cnt    [[buffer(6)]], // [1]
+    constant MgMoeRouteParams& p    [[buffer(7)]],
+    constant uint& D                [[buffer(8)]],
+    uint tg                         [[threadgroup_position_in_grid]],
+    uint groups                     [[threadgroups_per_grid]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint sg                         [[simdgroup_index_in_threadgroup]],
+    uint lane                       [[thread_index_in_simdgroup]]) {
+  const uint E = min(p.E, 512u);
+  const uint D4 = D >> 2u;
+  const uint row_in_tg = sg >> 1u;
+  const uint k_half = sg & 1u;
+  const uint e = tg * 2u + row_in_tg;
+  threadgroup float red[4];
+
+  if (e < E) {
+    const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(x);
+    const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(router_w + ulong(e) * D);
+    float acc = 0.0f;
+    for (uint k4 = k_half * 32u + lane; k4 < D4; k4 += 64u) {
+      acc += dot(float4(x4[k4]), float4(w4[k4]));
+    }
+    float s = simd_sum(acc);
+    if (lane == 0u) red[sg] = s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    uint e0 = tg * 2u;
+    if (e0 < E) logits_f32[e0] = red[0] + red[1];
+    if (e0 + 1u < E) logits_f32[e0 + 1u] = red[2] + red[3];
+  }
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, static_cast<thread_scope>(3));
+  threadgroup_barrier(mem_flags::mem_device);
+  threadgroup bool is_last;
+  if (tid == 0u) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, static_cast<thread_scope>(3));
+    is_last = (atomic_fetch_add_explicit(done_cnt, 1u, memory_order_relaxed) == groups - 1u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!is_last) return;
+  if (tid == 0u) atomic_store_explicit(done_cnt, 0u, memory_order_relaxed);
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, static_cast<thread_scope>(3));
+
+  if (sg == 0u) {
+    const uint top_k = min(p.top_k, 16u);
+    const bool has_bias = (p.flags & MG_MOE_ROUTE_HAS_BIAS) != 0u;
+    const bool renorm = (p.flags & MG_MOE_ROUTE_RENORM_TOPK) != 0u;
+    const uint n_chunks = (E + 31u) >> 5u;
+
+    float lg[16], prob[16], sel[16];
+    float lmax = -1e30f;
+    for (uint r = 0u; r < n_chunks; r++) {
+      uint ee = r * 32u + lane;
+      float v = -1e30f;
+      if (ee < E) {
+        float raw = logits_f32[ee];
+        v = mg_is_finite_f32(raw) ? clamp(raw, -1e10f, 1e10f) : -1e10f;
+      }
+      lg[r] = v;
+      lmax = max(lmax, v);
+    }
+    if (p.router_mode == 0u) {
+      float gmax = simd_max(lmax);
+      float lsum = 0.0f;
+      for (uint r = 0u; r < n_chunks; r++) {
+        uint ee = r * 32u + lane;
+        float ev = (ee < E) ? exp(lg[r] - gmax) : 0.0f;
+        prob[r] = ev;
+        lsum += ev;
+      }
+      float inv_sum = 1.0f / max(simd_sum(lsum), 1e-12f);
+      for (uint r = 0u; r < n_chunks; r++) {
+        uint ee = r * 32u + lane;
+        prob[r] *= inv_sum;
+        float bv = (ee < E && has_bias) ? mg_sanitize_f32(bias[ee]) : 0.0f;
+        sel[r] = (ee < E) ? (prob[r] + bv) : -INFINITY;
+      }
+    } else {
+      for (uint r = 0u; r < n_chunks; r++) {
+        uint ee = r * 32u + lane;
+        float pv = (ee < E) ? (1.0f / (1.0f + exp(-clamp(lg[r], -20.0f, 20.0f)))) : 0.0f;
+        prob[r] = pv;
+        float bv = (ee < E && has_bias) ? mg_sanitize_f32(bias[ee]) : 0.0f;
+        sel[r] = (ee < E) ? (pv + bv) : -INFINITY;
+      }
+    }
+    uint picked_e[16];
+    float picked_w[16];
+    float w_sum = 0.0f;
+    for (uint k = 0u; k < top_k; k++) {
+      float best_s = -INFINITY;
+      uint best_e = 0xFFFFFFFFu;
+      uint best_r = 0u;
+      for (uint r = 0u; r < n_chunks; r++) {
+        uint ee = r * 32u + lane;
+        if (ee < E && sel[r] > best_s) {
+          best_s = sel[r]; best_e = ee; best_r = r;
+        }
+      }
+      float gmax_s = simd_max(best_s);
+      uint cand_e = (best_s == gmax_s) ? best_e : 0xFFFFFFFFu;
+      uint win_e = simd_min(cand_e);
+      float win_p_loc = (best_e == win_e) ? prob[best_r] : 0.0f;
+      float win_p = (win_e < E) ? simd_shuffle(win_p_loc, ushort(win_e & 31u)) : 0.0f;
+      if (best_e == win_e) sel[best_r] = -INFINITY;
+      if (win_e >= E) { win_e = k; win_p = 0.0f; }
+      picked_e[k] = win_e;
+      picked_w[k] = win_p;
+      w_sum += win_p;
+    }
+    if (lane == 0u) {
+      float scale = (renorm ? (1.0f / max(w_sum, 1e-8f)) : 1.0f) * p.route_scale;
+      for (uint k = 0u; k < top_k; k++) {
+        tok_experts[k] = picked_e[k];
+        tok_weights[k] = picked_w[k] * scale;
+      }
+    }
+  }
+}
+
 [[kernel]] void mg_moe_decode_nvfp4_gate_up_swiglu(
     const device bfloat* X [[buffer(0)]],
     const device uint* tok_experts [[buffer(1)]],
