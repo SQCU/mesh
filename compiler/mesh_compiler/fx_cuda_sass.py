@@ -49,13 +49,18 @@ from .numerics_ir import (
     PassSelectExecCodomain,
     StorageCodec,
 )
+from .sm120_block_split_sass import BLOCK_SPLIT_SASS_MAX_K
 from .sm120_runtime import (
+    block_split_gemv_bf16,
     fused_add_rmsnorm_bf16,
     is_sm120_cuda_device,
+    moe_nvfp4_geglu_bf16,
     p2p_peer_reduce,
+    post_ffn_fused_chain_bf16,
     preload_sm120_kernels,
     skinny_gemv_bf16,
     tp2_p2p_ar_rmsnorm_bf16,
+    tp2_p2p_ar_rmsnorm_spin_bf16,
 )
 
 # SM120-private IR op kinds (non-colliding with native mesh-graph.h opcodes 1..999)
@@ -63,6 +68,7 @@ SM120_OP_FUSED_ADD_RMS_NORM = 1001
 SM120_OP_SKINNY_GEMV_BF16 = 1002
 SM120_OP_P2P_AR_ADD_RMS_NORM = 1003
 SM120_OP_OPAQUE_USE = 1004
+SM120_OP_BLOCK_SPLIT_GEMV = 1005
 
 
 class LoweringTarget(str, Enum):
@@ -80,6 +86,7 @@ class SasserCompileConfig:
     enable_fused_add_rmsnorm: bool = True
     enable_skinny_gemv: bool = True
     enable_tp2_p2p_ar_rmsnorm: bool = True
+    enable_block_split_gemv: bool = True
     max_skinny_gemv_m: int = 4
     min_skinny_gemv_k: int = 64
     max_skinny_gemv_n: int = 16384
@@ -116,6 +123,7 @@ class SasserLoweringReport:
     matched_add_rmsnorm: int = 0
     matched_skinny_gemv: int = 0
     matched_p2p_ar_rmsnorm: int = 0
+    matched_block_split_gemv: int = 0
     cancelled_redundant_ops: int = 0
     pass_log: tuple[str, ...] = ()
     arena_plan: ArenaSlotPlan = field(default_factory=ArenaSlotPlan)
@@ -126,6 +134,7 @@ class SasserLoweringReport:
             self.matched_add_rmsnorm
             + self.matched_skinny_gemv
             + self.matched_p2p_ar_rmsnorm
+            + self.matched_block_split_gemv
         )
 
 
@@ -161,6 +170,10 @@ _FUNCTIONAL_MM_TARGETS = frozenset({
 _EXPLICIT_P2P_REDUCE_TARGETS = frozenset({
     "vllm_sasser::p2p_peer_reduce.default",
     "vllm_sasser::p2p_peer_reduce",
+})
+_BLOCK_SPLIT_LINEAR_TARGETS = frozenset({
+    "sm120::block_split_linear.default",
+    "sm120::block_split_linear",
 })
 
 
@@ -644,6 +657,59 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                     )
                     matched = True
 
+        # 6. Multi-precision BlockSplit linear (sm120::block_split_linear -> literal-SASS GEMV M=1..4)
+        elif _is_exact_target(fx_node, _BLOCK_SPLIT_LINEAR_TARGETS):
+            if (
+                len(fx_node.args) == 16
+                and not fx_node.kwargs
+                and isinstance(fx_node.args[0], fx.Node)
+                and all(isinstance(fx_node.args[i], int) for i in range(11, 16))
+            ):
+                x_arg = fx_node.args[0]
+                x_sh, x_dt, x_dev, _ = _node_meta_info_sym(x_arg)
+                k_fp4, k_fp8, k_hp, mid_codec_id, out_features = (
+                    int(fx_node.args[11]),
+                    int(fx_node.args[12]),
+                    int(fx_node.args[13]),
+                    int(fx_node.args[14]),
+                    int(fx_node.args[15]),
+                )
+                if (
+                    x_sh is not None
+                    and len(x_sh) >= 1
+                    and x_sh[-1] is not None
+                    and x_dt == torch.bfloat16
+                ):
+                    k_total = int(x_sh[-1])
+                    m = _leading_m_from_dims(x_sh)
+                    inps: list[str] = []
+                    _collect_fx_node_inputs(fx_node.args[:11], inps)
+                    nodes.append(
+                        IRNode(
+                            kind=SM120_OP_BLOCK_SPLIT_GEMV,
+                            mg_dtype=MG_DTYPE_BF16,
+                            inputs=inps,
+                            outputs=[fx_node.name],
+                            u=[
+                                m,
+                                out_features,
+                                k_total,
+                                k_fp4,
+                                k_fp8,
+                                k_hp,
+                                mid_codec_id,
+                                0,
+                            ],
+                            attrs={
+                                "fx_node": fx_node.name,
+                                "torch_dtype": x_dt,
+                                "device": x_dev,
+                                "shape": x_sh,
+                            },
+                        )
+                    )
+                    matched = True
+
         if not matched:
             inps = []
             _collect_fx_node_inputs(fx_node.args, inps)
@@ -890,6 +956,30 @@ class PassSelectSm120Lowering:
                     selected += 1
                 else:
                     node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+            elif node.kind == SM120_OP_BLOCK_SPLIT_GEMV:
+                m = int(node.u[0])
+                k_total, k_fp4, k_fp8, k_hp, mid_codec_id = (
+                    int(node.u[2]),
+                    int(node.u[3]),
+                    int(node.u[4]),
+                    int(node.u[5]),
+                    int(node.u[6]),
+                )
+                m_ok = (1 <= m <= 4) or (m == -1 and self.config.allow_symbolic_batch)
+                if (
+                    self.config.enable_block_split_gemv
+                    and m_ok
+                    and mid_codec_id == -1
+                    and k_total <= BLOCK_SPLIT_SASS_MAX_K
+                    and (k_fp4 % 64) == 0
+                    and (k_fp8 % 64) == 0
+                    and (k_hp % 8) == 0
+                    and (k_fp4 + k_fp8 + k_hp) == k_total
+                ):
+                    node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
+                    selected += 1
+                else:
+                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
             else:
                 node.attrs.setdefault("lowering_target", LoweringTarget.PYTORCH_FALLBACK)
 
@@ -1063,6 +1153,7 @@ def lower_fx_graph_to_sm120_sass(
     matched_add_rms = 0
     matched_gemv = 0
     matched_p2p = 0
+    matched_block_split = 0
     replaced_nodes: list[fx.Node] = []
 
     for ir_node in ir_graph.nodes:
@@ -1206,6 +1297,27 @@ def lower_fx_graph_to_sm120_sass(
                 replaced_nodes.append(orig_t_fx)
             matched_gemv += 1
 
+        elif ir_node.kind == SM120_OP_BLOCK_SPLIT_GEMV:
+            bs_name = str(ir_node.attrs.get("fx_node"))
+            bs_fx = fx_map.get(bs_name)
+            if bs_fx is None:
+                continue
+            new_args = tuple(
+                live_fx.get(arg.name, arg) if isinstance(arg, fx.Node) else arg
+                for arg in bs_fx.args
+            )
+            with graph.inserting_before(bs_fx):
+                sass_call = graph.call_function(
+                    torch.ops.vllm_sasser.block_split_gemv_bf16.default,
+                    args=new_args,
+                )
+                if "val" in bs_fx.meta:
+                    sass_call.meta["val"] = bs_fx.meta["val"]
+            bs_fx.replace_all_uses_with(sass_call)
+            live_fx[bs_name] = sass_call
+            replaced_nodes.append(bs_fx)
+            matched_block_split += 1
+
     # Selectively erase ONLY our replaced nodes that now have zero users (never touch unrelated ops!)
     if replaced_nodes:
         for old_node in replaced_nodes:
@@ -1215,7 +1327,7 @@ def lower_fx_graph_to_sm120_sass(
 
     if (
         cfg.preload_kernels
-        and (matched_add_rms + matched_gemv + matched_p2p) > 0
+        and (matched_add_rms + matched_gemv + matched_p2p + matched_block_split) > 0
         and is_sm120_cuda_device()
     ):
         preload_sm120_kernels()
@@ -1227,6 +1339,7 @@ def lower_fx_graph_to_sm120_sass(
         matched_add_rmsnorm=matched_add_rms,
         matched_skinny_gemv=matched_gemv,
         matched_p2p_ar_rmsnorm=matched_p2p,
+        matched_block_split_gemv=matched_block_split,
         pass_log=tuple(ir_graph.pass_log),
         arena_plan=arena_plan,
     )
@@ -1249,17 +1362,22 @@ __all__ = [
     "PassMatchStereotypicalPatterns",
     "PassPlanTransientArena",
     "PassSelectSm120Lowering",
+    "SM120_OP_BLOCK_SPLIT_GEMV",
     "SM120_OP_FUSED_ADD_RMS_NORM",
     "SM120_OP_P2P_AR_ADD_RMS_NORM",
     "SM120_OP_SKINNY_GEMV_BF16",
     "SasserCompileConfig",
     "SasserLoweringReport",
+    "block_split_gemv_bf16",
     "compile_fx_cuda_sass",
     "fused_add_rmsnorm_bf16",
     "lift_fx_to_mesh_ir",
     "lower_fx_graph_to_sm120_sass",
+    "moe_nvfp4_geglu_bf16",
     "p2p_peer_reduce",
+    "post_ffn_fused_chain_bf16",
     "run_sm120_ir_pipeline",
     "skinny_gemv_bf16",
     "tp2_p2p_ar_rmsnorm_bf16",
+    "tp2_p2p_ar_rmsnorm_spin_bf16",
 ]

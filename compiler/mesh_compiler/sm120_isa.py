@@ -49,6 +49,7 @@ class CmpOp(IntEnum):
 class MemWidth(IntEnum):
     """Width selector for LDG.E / STG.E / LDS / STS."""
 
+    U8 = 1
     U16 = 2
     B32 = 4
     B64 = 8
@@ -157,9 +158,9 @@ class SchedCtrl:
             raise ValueError(f"wait_mask out of range 0..0x3f: {self.wait_mask}")
         # SM120 TABLES_opex encoding constraint (empirically verified via nvdisasm):
         # opex = ((0 if yield else 1) << 4) | stall; 0x10 (stall=0, no-yield) and
-        # 0x1d..0x1f (stall>=13, no-yield) are undefined, so stall==0 or stall>=13
-        # MUST use yield=True (bit 45 = 0).
-        eff_yield = self.yield_hint or (self.stall == 0) or (self.stall >= 13)
+        # 0x1c..0x1f (stall>=12, no-yield on TABLES_opex_4 e.g. IMAD.WIDE) are
+        # undefined, so stall==0 or stall>=12 MUST use yield=True (bit 45 = 0).
+        eff_yield = self.yield_hint or (self.stall == 0) or (self.stall >= 12)
         return (
             ((self.stall & 0xF) << 41)
             | ((0 if eff_yield else 1) << 45)
@@ -454,15 +455,24 @@ def insn_ldcu(ud: int, cbank_off: int, *, width: MemWidth = MemWidth.B32) -> Enc
     )
 
 
-def insn_iadd_reg(rd: int, ra: int, rb: int, pred: int = PT, neg: bool = False) -> EncodedInsn:
+def insn_iadd_reg(
+    rd: int,
+    ra: int,
+    rb: int,
+    *,
+    neg_b: bool = False,
+    pred: int = PT,
+    neg: bool = False,
+) -> EncodedInsn:
     _check_reg(rd, allow_rz=False, name="Rd")
     _check_reg(ra, allow_rz=True, name="Ra")
     _check_reg(rb, allow_rz=True, name="Rb")
     gp = guard_pred(pred, neg)
-    lo = 0x235 | (gp << 12) | (rd << 16) | (ra << 24) | (rb << 32)
+    lo = 0x235 | (gp << 12) | (rd << 16) | (ra << 24) | (rb << 32) | ((1 if neg_b else 0) << 63)
     hi_base = 0x078E0000
+    b_s = f"-R{rb}" if neg_b else f"R{rb}"
     return EncodedInsn(
-        mnemonic=f"IADD R{rd}, R{ra}, R{rb}",
+        mnemonic=f"IADD R{rd}, R{ra}, {b_s}",
         lo=lo,
         hi_base=hi_base,
         latency_class=LatencyClass.FIXED_SHORT,
@@ -769,15 +779,24 @@ def insn_prmt_imm(
     )
 
 
-def insn_fadd(rd: int, ra: int, rb: int, pred: int = PT, neg: bool = False) -> EncodedInsn:
+def insn_fadd(
+    rd: int,
+    ra: int,
+    rb: int,
+    *,
+    neg_b: bool = False,
+    pred: int = PT,
+    neg: bool = False,
+) -> EncodedInsn:
     _check_reg(rd, allow_rz=False, name="Rd")
     _check_reg(ra, allow_rz=True, name="Ra")
     _check_reg(rb, allow_rz=True, name="Rb")
     gp = guard_pred(pred, neg)
-    lo = 0x221 | (gp << 12) | (rd << 16) | (ra << 24) | (rb << 32)
+    lo = 0x221 | (gp << 12) | (rd << 16) | (ra << 24) | (rb << 32) | ((1 if neg_b else 0) << 63)
     hi_base = 0x00000000
+    b_s = f"-R{rb}" if neg_b else f"R{rb}"
     return EncodedInsn(
-        mnemonic=f"FADD R{rd}, R{ra}, R{rb}",
+        mnemonic=f"FADD R{rd}, R{ra}, {b_s}",
         lo=lo,
         hi_base=hi_base,
         latency_class=LatencyClass.FIXED_FP,
@@ -942,7 +961,9 @@ def insn_ldg_e(
     """LDG.E[.<width>][.STRONG.SYS] Rd, desc[UR_desc][R_addr.64 + offset]."""
     _check_reg(r_addr64, allow_rz=False, align=2, count=2, name="R_addr")
     _check_ureg(u_desc64, allow_urz=False, align=2, count=2, name="UR_desc")
-    if width == MemWidth.U16:
+    if width == MemWidth.U8:
+        nregs, hi_w, suffix = 1, 0x0C1E1100, ".U8"
+    elif width == MemWidth.U16:
         nregs, hi_w, suffix = 1, 0x0C1E1500, ".U16"
     elif width == MemWidth.B32:
         nregs, hi_w, suffix = 1, 0x0C1E1900, ""
@@ -982,13 +1003,16 @@ def insn_stg_e(
     *,
     width: MemWidth = MemWidth.B128,
     offset: int = 0,
+    strong_sys: bool = False,
     pred: int = PT,
     neg: bool = False,
 ) -> EncodedInsn:
-    """STG.E[.<width>] desc[UR_desc][R_addr.64 + offset], R_val."""
+    """STG.E[.<width>][.STRONG.SYS] desc[UR_desc][R_addr.64 + offset], R_val."""
     _check_reg(r_addr64, allow_rz=False, align=2, count=2, name="R_addr")
     _check_ureg(u_desc64, allow_urz=False, align=2, count=2, name="UR_desc")
-    if width == MemWidth.U16:
+    if width == MemWidth.U8:
+        nregs, hi_w, suffix = 1, 0x0C101100, ".U8"
+    elif width == MemWidth.U16:
         nregs, hi_w, suffix = 1, 0x0C101500, ".U16"
     elif width == MemWidth.B32:
         nregs, hi_w, suffix = 1, 0x0C101900, ""
@@ -1001,13 +1025,16 @@ def insn_stg_e(
     _check_reg(r_val, allow_rz=False, align=nregs, count=nregs, name="R_val")
     if not (-(1 << 23) <= offset < (1 << 23)):
         raise ValueError(f"STG offset out of 24-bit signed range: {offset}")
+    if strong_sys:
+        hi_w |= 0x00014000
     gp = guard_pred(pred, neg)
     imm24 = offset & 0xFFFFFF
     lo = 0x986 | (gp << 12) | (r_addr64 << 24) | ((r_val & 0xFF) << 32) | (imm24 << 40)
     hi_base = hi_w | (u_desc64 & 0xFF)
+    scope_s = ".STRONG.SYS" if strong_sys else ""
     off_s = f"+0x{offset:x}" if offset else ""
     return EncodedInsn(
-        mnemonic=f"STG.E{suffix} desc[UR{u_desc64}][R{r_addr64}.64{off_s}], R{r_val}",
+        mnemonic=f"STG.E{suffix}{scope_s} desc[UR{u_desc64}][R{r_addr64}.64{off_s}], R{r_val}",
         lo=lo,
         hi_base=hi_base,
         latency_class=LatencyClass.VAR_MEM_ST,
@@ -1018,21 +1045,432 @@ def insn_stg_e(
     )
 
 
-def insn_sts_reg(r_addr: int, r_val: int, pred: int = PT, neg: bool = False) -> EncodedInsn:
-    """STS [R_addr], R_val (32-bit shared store)."""
+def insn_sts_reg(
+    r_addr: int,
+    r_val: int,
+    *,
+    width: MemWidth = MemWidth.B32,
+    offset: int = 0,
+    pred: int = PT,
+    neg: bool = False,
+) -> EncodedInsn:
+    """STS / STS.64 / STS.128 [R_addr + offset], R_val."""
     _check_reg(r_addr, allow_rz=False, name="R_addr")
-    _check_reg(r_val, allow_rz=True, name="R_val")
+    if width == MemWidth.B32:
+        nregs, hi_w, suffix = 1, 0x00000800, ""
+    elif width == MemWidth.B64:
+        nregs, hi_w, suffix = 2, 0x00000A00, ".64"
+    elif width == MemWidth.B128:
+        nregs, hi_w, suffix = 4, 0x00000C00, ".128"
+    else:
+        raise ValueError(f"Unsupported STS width: {width}")
+    _check_reg(r_val, allow_rz=(nregs == 1), align=nregs, count=nregs, name="R_val")
+    if not (-(1 << 23) <= offset < (1 << 23)):
+        raise ValueError(f"STS offset out of 24-bit signed range: {offset}")
     gp = guard_pred(pred, neg)
-    lo = 0x388 | (gp << 12) | (r_addr << 24) | (r_val << 32)
-    hi_base = 0x00000800
+    imm24 = offset & 0xFFFFFF
+    lo = 0x388 | (gp << 12) | (r_addr << 24) | (r_val << 32) | (imm24 << 40)
+    off_s = f"+0x{offset:x}" if offset else ""
     return EncodedInsn(
-        mnemonic=f"STS [R{r_addr}], R{r_val}",
+        mnemonic=f"STS{suffix} [R{r_addr}{off_s}], R{r_val}",
         lo=lo,
-        hi_base=hi_base,
+        hi_base=hi_w,
         latency_class=LatencyClass.VAR_MEM_ST,
-        reads_r=_reg_tuple(r_addr, 1) + _reg_tuple(r_val, 1),
+        reads_r=_reg_tuple(r_addr, 1) + _reg_tuple(r_val, nregs),
         reads_p=_pred_reads(gp),
         pred_guard=gp,
+    )
+
+
+def insn_lds_reg(
+    rd: int,
+    r_addr: int,
+    *,
+    width: MemWidth = MemWidth.B32,
+    offset: int = 0,
+    pred: int = PT,
+    neg: bool = False,
+) -> EncodedInsn:
+    """LDS / LDS.64 / LDS.128 Rd, [R_addr + offset]."""
+    _check_reg(r_addr, allow_rz=False, name="R_addr")
+    if width == MemWidth.B32:
+        nregs, hi_w, suffix = 1, 0x00000800, ""
+    elif width == MemWidth.B64:
+        nregs, hi_w, suffix = 2, 0x00000A00, ".64"
+    elif width == MemWidth.B128:
+        nregs, hi_w, suffix = 4, 0x00000C00, ".128"
+    else:
+        raise ValueError(f"Unsupported LDS width: {width}")
+    _check_reg(rd, allow_rz=False, align=nregs, count=nregs, name="Rd")
+    if not (-(1 << 23) <= offset < (1 << 23)):
+        raise ValueError(f"LDS offset out of 24-bit signed range: {offset}")
+    gp = guard_pred(pred, neg)
+    imm24 = offset & 0xFFFFFF
+    lo = 0x984 | (gp << 12) | (rd << 16) | (r_addr << 24) | (imm24 << 40)
+    off_s = f"+0x{offset:x}" if offset else ""
+    return EncodedInsn(
+        mnemonic=f"LDS{suffix} R{rd}, [R{r_addr}{off_s}]",
+        lo=lo,
+        hi_base=hi_w,
+        latency_class=LatencyClass.VAR_MEM_LD,
+        reads_r=_reg_tuple(r_addr, 1),
+        writes_r=_reg_tuple(rd, nregs),
+        reads_p=_pred_reads(gp),
+        pred_guard=gp,
+    )
+
+
+def insn_lds_reg_ur(
+    rd: int,
+    r_addr: int,
+    u_addr: int,
+    *,
+    width: MemWidth = MemWidth.B128,
+    offset: int = 0,
+    pred: int = PT,
+    neg: bool = False,
+) -> EncodedInsn:
+    """LDS / LDS.64 / LDS.128 Rd, [R_addr + UR_addr + offset]."""
+    _check_reg(r_addr, allow_rz=True, name="R_addr")
+    _check_ureg(u_addr, allow_urz=False, name="UR_addr")
+    if width == MemWidth.B32:
+        nregs, hi_w, suffix = 1, 0x08000800, ""
+    elif width == MemWidth.B64:
+        nregs, hi_w, suffix = 2, 0x08000A00, ".64"
+    elif width == MemWidth.B128:
+        nregs, hi_w, suffix = 4, 0x08000C00, ".128"
+    else:
+        raise ValueError(f"Unsupported LDS width: {width}")
+    _check_reg(rd, allow_rz=False, align=nregs, count=nregs, name="Rd")
+    if not (-(1 << 23) <= offset < (1 << 23)):
+        raise ValueError(f"LDS offset out of 24-bit signed range: {offset}")
+    gp = guard_pred(pred, neg)
+    imm24 = offset & 0xFFFFFF
+    lo = (
+        0x984
+        | (gp << 12)
+        | (rd << 16)
+        | (r_addr << 24)
+        | ((u_addr & 0xFF) << 32)
+        | (imm24 << 40)
+    )
+    off_s = f"+0x{offset:x}" if offset else ""
+    return EncodedInsn(
+        mnemonic=f"LDS{suffix} R{rd}, [R{r_addr}+UR{u_addr}{off_s}]",
+        lo=lo,
+        hi_base=hi_w,
+        latency_class=LatencyClass.VAR_MEM_LD,
+        reads_r=_reg_tuple(r_addr, 1),
+        reads_ur=(u_addr,),
+        writes_r=_reg_tuple(rd, nregs),
+        reads_p=_pred_reads(gp),
+        pred_guard=gp,
+    )
+
+
+# ---- Additional Tier-1 SM120 Instructions (Empirically Verified via ptxas/nvdisasm) ----
+
+
+def insn_lop3_reg(
+    rd: int,
+    ra: int,
+    rb: int,
+    rc: int,
+    lut: int,
+    pred: int = PT,
+    neg: bool = False,
+) -> EncodedInsn:
+    """LOP3.LUT Rd, Ra, Rb, Rc, lut, !PT (3-input bitwise LUT)."""
+    _check_reg(rd, allow_rz=False, name="Rd")
+    _check_reg(ra, allow_rz=True, name="Ra")
+    _check_reg(rb, allow_rz=True, name="Rb")
+    _check_reg(rc, allow_rz=True, name="Rc")
+    gp = guard_pred(pred, neg)
+    lo = 0x212 | (gp << 12) | (rd << 16) | (ra << 24) | (rb << 32)
+    hi_base = 0x078E0000 | ((lut & 0xFF) << 8) | (rc & 0xFF)
+    return EncodedInsn(
+        mnemonic=f"LOP3.LUT R{rd}, R{ra}, R{rb}, R{rc}, 0x{lut & 0xff:02x}, !PT",
+        lo=lo,
+        hi_base=hi_base,
+        latency_class=LatencyClass.FIXED_SHORT,
+        reads_r=_reg_tuple(ra, 1) + _reg_tuple(rb, 1) + _reg_tuple(rc, 1),
+        writes_r=(rd,),
+        reads_p=_pred_reads(gp),
+        pred_guard=gp,
+    )
+
+
+def insn_lop3_imm(
+    rd: int,
+    ra: int,
+    imm32: int,
+    rc: int,
+    lut: int,
+    pred: int = PT,
+    neg: bool = False,
+) -> EncodedInsn:
+    """LOP3.LUT Rd, Ra, imm32, Rc, lut, !PT."""
+    _check_reg(rd, allow_rz=False, name="Rd")
+    _check_reg(ra, allow_rz=True, name="Ra")
+    _check_reg(rc, allow_rz=True, name="Rc")
+    gp = guard_pred(pred, neg)
+    lo = 0x812 | (gp << 12) | (rd << 16) | (ra << 24) | ((imm32 & 0xFFFFFFFF) << 32)
+    hi_base = 0x078E0000 | ((lut & 0xFF) << 8) | (rc & 0xFF)
+    return EncodedInsn(
+        mnemonic=f"LOP3.LUT R{rd}, R{ra}, 0x{imm32 & 0xffffffff:x}, R{rc}, 0x{lut & 0xff:02x}, !PT",
+        lo=lo,
+        hi_base=hi_base,
+        latency_class=LatencyClass.FIXED_SHORT,
+        reads_r=_reg_tuple(ra, 1) + _reg_tuple(rc, 1),
+        writes_r=(rd,),
+        reads_p=_pred_reads(gp),
+        pred_guard=gp,
+    )
+
+
+def insn_fmnmx(
+    rd: int,
+    ra: int,
+    rb: int,
+    *,
+    is_max: bool = True,
+    pred: int = PT,
+    neg: bool = False,
+) -> EncodedInsn:
+    """FMNMX Rd, Ra, Rb, !PT (max) / PT (min)."""
+    _check_reg(rd, allow_rz=False, name="Rd")
+    _check_reg(ra, allow_rz=True, name="Ra")
+    _check_reg(rb, allow_rz=True, name="Rb")
+    gp = guard_pred(pred, neg)
+    lo = 0x209 | (gp << 12) | (rd << 16) | (ra << 24) | (rb << 32)
+    hi_base = 0x07800000 if is_max else 0x03800000
+    return EncodedInsn(
+        mnemonic=f"FMNMX R{rd}, R{ra}, R{rb}, {'!PT' if is_max else 'PT'}",
+        lo=lo,
+        hi_base=hi_base,
+        latency_class=LatencyClass.FIXED_FP,
+        reads_r=_reg_tuple(ra, 1) + _reg_tuple(rb, 1),
+        writes_r=(rd,),
+        reads_p=_pred_reads(gp),
+        pred_guard=gp,
+    )
+
+
+def insn_fsel(
+    rd: int,
+    ra: int,
+    rb: int,
+    pred_src: int,
+    *,
+    neg_p: bool = False,
+    pred: int = PT,
+    neg: bool = False,
+) -> EncodedInsn:
+    """FSEL Rd, Ra, Rb, [!]Psel (returns Ra if [!]Psel else Rb)."""
+    _check_reg(rd, allow_rz=False, name="Rd")
+    _check_reg(ra, allow_rz=True, name="Ra")
+    _check_reg(rb, allow_rz=True, name="Rb")
+    ps = guard_pred(pred_src, neg_p)
+    gp = guard_pred(pred, neg)
+    lo = 0x208 | (gp << 12) | (rd << 16) | (ra << 24) | (rb << 32)
+    hi_base = (ps & 0xF) << 23
+    return EncodedInsn(
+        mnemonic=f"FSEL R{rd}, R{ra}, R{rb}, {'!' if neg_p else ''}P{pred_src}",
+        lo=lo,
+        hi_base=hi_base,
+        latency_class=LatencyClass.FIXED_FP,
+        reads_r=_reg_tuple(ra, 1) + _reg_tuple(rb, 1),
+        writes_r=(rd,),
+        reads_p=_pred_reads(gp) + _pred_reads(ps),
+        pred_guard=gp,
+    )
+
+
+def insn_fsetp_reg(
+    pd: int,
+    cmp_op: CmpOp,
+    ra: int,
+    rb: int,
+    *,
+    pred: int = PT,
+    neg: bool = False,
+) -> EncodedInsn:
+    """FSETP.<cmp>.AND Pd, PT, Ra, Rb, PT."""
+    _check_pred_dst(pd)
+    _check_reg(ra, allow_rz=True, name="Ra")
+    _check_reg(rb, allow_rz=True, name="Rb")
+    gp = guard_pred(pred, neg)
+    lo = 0x20B | (gp << 12) | (ra << 24) | (rb << 32)
+    hi_base = 0x03F00000 | ((int(cmp_op) & 0x7) << 12) | ((pd & 0x7) << 17)
+    return EncodedInsn(
+        mnemonic=f"FSETP.{cmp_op.name}.AND P{pd}, PT, R{ra}, R{rb}, PT",
+        lo=lo,
+        hi_base=hi_base,
+        latency_class=LatencyClass.FIXED_FP,
+        reads_r=_reg_tuple(ra, 1) + _reg_tuple(rb, 1),
+        writes_p=(pd,) if pd != PT else (),
+        reads_p=_pred_reads(gp),
+        pred_guard=gp,
+    )
+
+
+def _insn_mufu(
+    sub_name: str, hi_op: int, rd: int, rs: int, pred: int = PT, neg: bool = False
+) -> EncodedInsn:
+    _check_reg(rd, allow_rz=False, name="Rd")
+    _check_reg(rs, allow_rz=True, name="Rs")
+    gp = guard_pred(pred, neg)
+    lo = 0x308 | (gp << 12) | (rd << 16) | (rs << 32)
+    return EncodedInsn(
+        mnemonic=f"MUFU.{sub_name} R{rd}, R{rs}",
+        lo=lo,
+        hi_base=hi_op,
+        latency_class=LatencyClass.VAR_SPECIAL,
+        reads_r=_reg_tuple(rs, 1),
+        writes_r=(rd,),
+        reads_p=_pred_reads(gp),
+        pred_guard=gp,
+    )
+
+
+def insn_mufu_ex2(rd: int, rs: int, pred: int = PT, neg: bool = False) -> EncodedInsn:
+    """MUFU.EX2 Rd, Rs -> approx 2^Rs."""
+    return _insn_mufu("EX2", 0x00000800, rd, rs, pred=pred, neg=neg)
+
+
+def insn_mufu_rcp(rd: int, rs: int, pred: int = PT, neg: bool = False) -> EncodedInsn:
+    """MUFU.RCP Rd, Rs -> approx 1/Rs."""
+    return _insn_mufu("RCP", 0x00001000, rd, rs, pred=pred, neg=neg)
+
+
+def insn_mufu_tanh(rd: int, rs: int, pred: int = PT, neg: bool = False) -> EncodedInsn:
+    """MUFU.TANH Rd, Rs -> approx tanh(Rs) (native SM120 hardware SFU)."""
+    return _insn_mufu("TANH", 0x00002400, rd, rs, pred=pred, neg=neg)
+
+
+def insn_f2fp_f16_e2m1(rd: int, rb: int, pred: int = PT, neg: bool = False) -> EncodedInsn:
+    """F2FP.F16.E2M1.UNPACK_B Rd, Rb -> unpacks low 2 E2M1 nibbles to FP16x2 in Rd."""
+    _check_reg(rd, allow_rz=False, name="Rd")
+    _check_reg(rb, allow_rz=True, name="Rb")
+    gp = guard_pred(pred, neg)
+    lo = 0x23E | (gp << 12) | (rd << 16) | (RZ << 24) | (rb << 32)
+    hi_base = 0x020402FF
+    return EncodedInsn(
+        mnemonic=f"F2FP.F16.E2M1.UNPACK_B R{rd}, R{rb}",
+        lo=lo,
+        hi_base=hi_base,
+        latency_class=LatencyClass.FIXED_FP,
+        reads_r=_reg_tuple(rb, 1),
+        writes_r=(rd,),
+        reads_p=_pred_reads(gp),
+        pred_guard=gp,
+    )
+
+
+def insn_f2fp_f16_e4m3(
+    rd: int, rb: int, *, hi_half: bool = False, pred: int = PT, neg: bool = False
+) -> EncodedInsn:
+    """F2FP.F16.E4M3.UNPACK_B Rd, Rb[.H1] -> unpacks 2 E4M3 FP8 bytes to FP16x2 in Rd."""
+    _check_reg(rd, allow_rz=False, name="Rd")
+    _check_reg(rb, allow_rz=True, name="Rb")
+    gp = guard_pred(pred, neg)
+    lo = 0x23E | (gp << 12) | (rd << 16) | (RZ << 24) | (rb << 32)
+    hi_base = 0x030006FF if hi_half else 0x020006FF
+    suf = ".H1" if hi_half else ""
+    return EncodedInsn(
+        mnemonic=f"F2FP.F16.E4M3.UNPACK_B R{rd}, R{rb}{suf}",
+        lo=lo,
+        hi_base=hi_base,
+        latency_class=LatencyClass.FIXED_FP,
+        reads_r=_reg_tuple(rb, 1),
+        writes_r=(rd,),
+        reads_p=_pred_reads(gp),
+        pred_guard=gp,
+    )
+
+
+def insn_hadd2_f32_cvt(
+    rd: int, rb: int, *, hi_half: bool = False, pred: int = PT, neg: bool = False
+) -> EncodedInsn:
+    """HADD2.F32 Rd, -RZ, Rb.H0_H0 / .H1_H1 -> single-cycle FP16 half -> FP32."""
+    _check_reg(rd, allow_rz=False, name="Rd")
+    _check_reg(rb, allow_rz=True, name="Rb")
+    gp = guard_pred(pred, neg)
+    half_bits = (0x3 << 60) if hi_half else (0x2 << 60)
+    lo = half_bits | 0x230 | (gp << 12) | (rd << 16) | (RZ << 24) | (rb << 32)
+    hi_base = 0x00004100
+    suf = ".H1_H1" if hi_half else ".H0_H0"
+    return EncodedInsn(
+        mnemonic=f"HADD2.F32 R{rd}, -RZ, R{rb}{suf}",
+        lo=lo,
+        hi_base=hi_base,
+        latency_class=LatencyClass.FIXED_FP,
+        reads_r=_reg_tuple(rb, 1),
+        writes_r=(rd,),
+        reads_p=_pred_reads(gp),
+        pred_guard=gp,
+    )
+
+
+def insn_shfl_idx(
+    rd: int,
+    ra: int,
+    r_lane: int,
+    clamp: int = 0x1F,
+    pred: int = PT,
+    neg: bool = False,
+) -> EncodedInsn:
+    """SHFL.IDX PT, Rd, Ra, R_lane, clamp."""
+    _check_reg(rd, allow_rz=False, name="Rd")
+    _check_reg(ra, allow_rz=True, name="Ra")
+    _check_reg(r_lane, allow_rz=True, name="R_lane")
+    if not (0 <= clamp <= 31):
+        raise ValueError(f"Invalid SHFL.IDX clamp={clamp}")
+    gp = guard_pred(pred, neg)
+    lo = 0x589 | (gp << 12) | (rd << 16) | (ra << 24) | (r_lane << 32) | ((clamp & 0x1F) << 40)
+    hi_base = 0x000E0000
+    return EncodedInsn(
+        mnemonic=f"SHFL.IDX PT, R{rd}, R{ra}, R{r_lane}, 0x{clamp:x}",
+        lo=lo,
+        hi_base=hi_base,
+        latency_class=LatencyClass.VAR_SPECIAL,
+        reads_r=_reg_tuple(ra, 1) + _reg_tuple(r_lane, 1),
+        writes_r=(rd,),
+        reads_p=_pred_reads(gp),
+        pred_guard=gp,
+    )
+
+
+def insn_membar_sys(*, all_sys: bool = False) -> EncodedInsn:
+    """MEMBAR.SC.SYS or MEMBAR.ALL.SYS (system-scope PCIe P2P ordering fence)."""
+    return EncodedInsn(
+        mnemonic="MEMBAR.ALL.SYS" if all_sys else "MEMBAR.SC.SYS",
+        lo=0x0000000000007992,
+        hi_base=0x0000B000 if all_sys else 0x00003000,
+        latency_class=LatencyClass.BARRIER,
+        sched=SchedCtrl(stall=6),
+    )
+
+
+def insn_cctl_ivall() -> EncodedInsn:
+    """CCTL.IVALL (invalidate L1 data cache for system-scope P2P visibility)."""
+    return EncodedInsn(
+        mnemonic="CCTL.IVALL",
+        lo=0x00000000FF00798F,
+        hi_base=0x02000000,
+        latency_class=LatencyClass.BARRIER,
+        sched=SchedCtrl(stall=6),
+    )
+
+
+def insn_nanosleep(cycles: int = 32) -> EncodedInsn:
+    """NANOSLEEP imm (low-power warp backoff for P2P spin-poll barriers)."""
+    return EncodedInsn(
+        mnemonic=f"NANOSLEEP 0x{cycles & 0xffffffff:x}",
+        lo=0x795D | ((cycles & 0xFFFFFFFF) << 32),
+        hi_base=0x03800000,
+        latency_class=LatencyClass.CONTROL,
+        sched=SchedCtrl(stall=5),
     )
 
 
