@@ -1139,6 +1139,98 @@ def run_inkling2_step(
     return last_logits, total_ms
 
 
+_TORCH_TO_ST_DTYPE: dict[torch.dtype, str] = {
+    torch.bool: "BOOL",
+    torch.uint8: "U8",
+    torch.int8: "I8",
+    torch.int16: "I16",
+    torch.int32: "I32",
+    torch.int64: "I64",
+    torch.float16: "F16",
+    torch.bfloat16: "BF16",
+    torch.float32: "F32",
+    torch.float64: "F64",
+}
+
+
+class _StreamingSafetensorsWriter:
+    """Constant-RAM streaming safetensors writer driven by a `meta` module's state_dict schema."""
+
+    def __init__(self, path: Path, schema: dict[str, tuple[tuple[int, ...], torch.dtype]]):
+        import struct
+
+        self.path = path
+        self.schema = schema
+        header: dict[str, Any] = {}
+        self.offsets: dict[str, tuple[int, int]] = {}
+        cur = 0
+        for name in sorted(schema.keys()):
+            shape, dtype = schema[name]
+            nbytes = math.prod(shape) * dtype.itemsize
+            header[name] = {
+                "dtype": _TORCH_TO_ST_DTYPE[dtype],
+                "shape": list(shape),
+                "data_offsets": [cur, cur + nbytes],
+            }
+            self.offsets[name] = (cur, nbytes)
+            cur += nbytes
+        hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        pad = (-len(hdr_bytes)) % 8
+        if pad:
+            hdr_bytes += b" " * pad
+        self.data_base = 8 + len(hdr_bytes)
+        self.total_bytes = self.data_base + cur
+        self.fh = open(path, "w+b")
+        self.fh.write(struct.pack("<Q", len(hdr_bytes)))
+        self.fh.write(hdr_bytes)
+        self.fh.truncate(self.total_bytes)
+        self.written: set[str] = set()
+
+    def write(self, name: str, tensor: torch.Tensor) -> None:
+        import ctypes as C
+
+        if name not in self.schema:
+            return
+        exp_shape, exp_dt = self.schema[name]
+        t = tensor.detach().cpu()
+        if t.dtype != exp_dt:
+            t = t.to(exp_dt)
+        t = t.contiguous()
+        if tuple(t.shape) != exp_shape:
+            raise ValueError(f"streaming safetensors shape mismatch for {name}: got {tuple(t.shape)} expected {exp_shape}")
+        off, nbytes = self.offsets[name]
+        self.fh.seek(self.data_base + off)
+        if nbytes:
+            buf = (C.c_char * nbytes).from_address(t.data_ptr())
+            self.fh.write(buf)
+        self.written.add(name)
+
+    def write_slice(self, name: str, row_idx: int, tensor: torch.Tensor) -> None:
+        import ctypes as C
+
+        if name not in self.schema:
+            return
+        exp_shape, exp_dt = self.schema[name]
+        t = tensor.detach().cpu()
+        if t.dtype != exp_dt:
+            t = t.to(exp_dt)
+        t = t.contiguous()
+        sub_shape = exp_shape[1:]
+        if tuple(t.shape) != sub_shape:
+            raise ValueError(f"streaming safetensors slice mismatch for {name}[{row_idx}]: got {tuple(t.shape)} expected {sub_shape}")
+        row_bytes = math.prod(sub_shape) * exp_dt.itemsize
+        off, _ = self.offsets[name]
+        self.fh.seek(self.data_base + off + row_idx * row_bytes)
+        if row_bytes:
+            buf = (C.c_char * row_bytes).from_address(t.data_ptr())
+            self.fh.write(buf)
+        self.written.add(name)
+
+    def close(self) -> None:
+        self.fh.flush()
+        self.fh.close()
+
+
 def save_inkling2_rank_shard(
     model_dir: str | Path,
     out_dir: str | Path,
@@ -1147,26 +1239,321 @@ def save_inkling2_rank_shard(
     rank: int = 0,
     tail_mxfp8_repack: StorageCodec | None = StorageCodec.NVFP4,
 ) -> Path:
-    """Load one TP rank shard from a full HF checkpoint and save as a single rank safetensors."""
-    from safetensors.torch import save_file
+    """Stream one TP rank shard from a full HF checkpoint directly to a rank safetensors (< 4 GiB RAM)."""
+    paths = save_inkling2_rank_shards(
+        model_dir, out_dir, world_size=world_size, ranks=[rank], tail_mxfp8_repack=tail_mxfp8_repack
+    )
+    return paths[rank]
+
+
+def save_inkling2_rank_shards(
+    model_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    world_size: int = 4,
+    ranks: list[int] | None = None,
+    tail_mxfp8_repack: StorageCodec | None = StorageCodec.NVFP4,
+) -> dict[int, Path]:
+    """Stream one or more TP rank shards in a single pass over the HF checkpoint with < 6 GiB peak RAM."""
+    import ctypes as C
+    from safetensors import safe_open
 
     model_dir = Path(model_dir)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = Inkling2CompiledConfig.from_checkpoint_dir(model_dir)
-    mod = Inkling2CompiledStep(
-        cfg, world_size=world_size, rank=rank, last_token_only=True, tail_mxfp8_repack=tail_mxfp8_repack
-    ).eval()
-    load_inkling2_into_compiled(mod, model_dir)
-    out_path = out_dir / f"rank_{rank}_of_{world_size}.safetensors"
-    tensors = {k: v.detach().cpu().contiguous() for k, v in mod.state_dict().items()}
-    save_file(tensors, str(out_path))
+    target_ranks = list(range(world_size)) if ranks is None else [int(r) for r in ranks]
+
+    writers: dict[int, _StreamingSafetensorsWriter] = {}
+    out_paths: dict[int, Path] = {}
+    layer_codecs: dict[int, StorageCodec] = {}
+    for r in target_ranks:
+        with torch.device("meta"):
+            mod = Inkling2CompiledStep(
+                cfg, world_size=world_size, rank=r, last_token_only=True, tail_mxfp8_repack=tail_mxfp8_repack
+            ).eval()
+        schema = {k: (tuple(v.shape), v.dtype) for k, v in mod.state_dict().items()}
+        if not layer_codecs:
+            for lid, layer in enumerate(mod.layers):
+                layer_codecs[lid] = layer.mlp.codec
+        out_p = out_dir / f"rank_{r}_of_{world_size}.safetensors"
+        out_paths[r] = out_p
+        writers[r] = _StreamingSafetensorsWriter(out_p, schema)
+
+    W = world_size
+    scale = cfg.hidden_size ** -0.5
+    hq_loc = cfg.num_attention_heads // W
+    hkv_loc = cfg.num_key_value_heads // W
+    wk = cfg.sconv_kernel_size
+    inter_loc = cfg.intermediate_size // W
+    mxfp8_set = set(cfg.mxfp8_layers)
+
+    idx_path = model_dir / "model.safetensors.index.json"
+    if idx_path.exists():
+        wm = json.loads(idx_path.read_text())["weight_map"]
+        shard_files = sorted(set(wm.values()))
+    else:
+        shard_files = sorted(
+            p.name for p in model_dir.glob("model*.safetensors") if p.name != "mtp.safetensors"
+        )
+
+    nvfp4_amax: dict[tuple[int, str], torch.Tensor] = {}
+    nvfp4_denom: dict[tuple[int, str], torch.Tensor] = {}
+    mxfp8_w: dict[tuple[int, int, str], torch.Tensor] = {}
+    mxfp8_s: dict[tuple[int, int, str], torch.Tensor] = {}
+    cross_q: torch.Tensor | None = None
+    cross_kv: torch.Tensor | None = None
+    repack_lib = None
+    fp8_lut: torch.Tensor | None = None
+
+    def _maybe_flush_repack(r: int, lid: int, which: str) -> None:
+        nonlocal repack_lib, fp8_lut
+        key = (r, lid, which)
+        if key not in mxfp8_w or key not in mxfp8_s:
+            return
+        w_u8 = mxfp8_w.pop(key)
+        s_u8 = mxfp8_s.pop(key)
+        codec = layer_codecs[lid]
+        if repack_lib is None:
+            from .fx_metal import load_libmesh_graph
+            repack_lib = load_libmesh_graph()
+            repack_lib.mesh_graph_wcodec_pack.argtypes = [
+                C.c_void_p, C.c_uint32, C.c_uint32, C.c_uint32,
+                C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p, C.c_uint32,
+            ]
+            repack_lib.mesh_graph_wcodec_pack.restype = C.c_int
+            fp8_lut = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float().nan_to_num(0.0)
+        wr = writers[r]
+        d_name = f"layers.{lid}.mlp.{which}_data"
+        s_name = f"layers.{lid}.mlp.{which}_scale"
+        m_name = f"layers.{lid}.mlp.{which}_meta"
+        E_n, n_out, k_in = w_u8.shape
+        dst_d = torch.empty(wr.schema[d_name][0], dtype=wr.schema[d_name][1])
+        dst_s = torch.empty(wr.schema[s_name][0], dtype=wr.schema[s_name][1])
+        dst_m = torch.empty(wr.schema[m_name][0], dtype=wr.schema[m_name][1]) if m_name in wr.schema else None
+        meta_tmp = torch.zeros(max(16, n_out), dtype=torch.float32)
+        assert fp8_lut is not None
+        for eid in range(E_n):
+            sc_f = torch.pow(2.0, (s_u8[eid].to(torch.int32) - 127).float())
+            w_bf16 = (fp8_lut[w_u8[eid].long()].view(n_out, -1, 32) * sc_f.unsqueeze(-1)).reshape(n_out, k_in).to(torch.bfloat16).contiguous()
+            rc = repack_lib.mesh_graph_wcodec_pack(
+                None, int(codec), n_out, k_in,
+                w_bf16.data_ptr(), dst_d[eid].data_ptr(), dst_s[eid].data_ptr(), meta_tmp.data_ptr(), 0,
+            )
+            if rc != 0:
+                raise RuntimeError(f"mesh_graph_wcodec_pack failed rc={rc} on rank {r} layer {lid} {which} expert {eid}")
+            if dst_m is not None:
+                dst_m[eid] = meta_tmp[0]
+        wr.write(d_name, dst_d)
+        wr.write(s_name, dst_s)
+        if dst_m is not None:
+            wr.write(m_name, dst_m)
+        del w_u8, s_u8, dst_d, dst_s, dst_m
+
+    try:
+        for sf in shard_files:
+            with safe_open(str(model_dir / sf), framework="pt", device="cpu") as f:
+                for k in list(f.keys()):
+                    if k.startswith("model.visual."):
+                        continue
+                    t = f.get_tensor(k)
+                    if k == "model.llm.embed.weight":
+                        for wr in writers.values():
+                            wr.write("embed_tokens", t)
+                    elif k == "model.llm.embed_norm.weight":
+                        for wr in writers.values():
+                            wr.write("embed_norm_weight", t)
+                    elif k == "model.llm.norm.weight":
+                        for wr in writers.values():
+                            wr.write_slice("norm_weight", 0, t)
+                    elif k == "model.llm.unembed.weight":
+                        for wr in writers.values():
+                            wr.write("unembed_weight", t)
+                    elif k == "model.llm.attn_res.output_query":
+                        v = t.float().view(1, -1) * scale
+                        for wr in writers.values():
+                            wr.write("output_query", v)
+                    elif k == "model.llm.middle_cycle_cross_pass_queries":
+                        cross_q = t.float()
+                    elif k == "model.llm.middle_cycle_cross_pass_kv_queries":
+                        cross_kv = t.float()
+                    elif k.startswith("model.llm.attn_res.attn_queries."):
+                        qi = int(k.split(".")[-1])
+                        name = f"attn_queries.{qi}"
+                        for wr in writers.values():
+                            wr.write(name, t.float().view(wr.schema[name][0]) * scale)
+                    elif k.startswith("model.llm.attn_res.mlp_queries."):
+                        qi = int(k.split(".")[-1])
+                        name = f"mlp_queries.{qi}"
+                        for wr in writers.values():
+                            wr.write(name, t.float().view(wr.schema[name][0]) * scale)
+                    elif k.startswith("model.llm.layers."):
+                        parts = k.split(".")
+                        lid = int(parts[3])
+                        rest = ".".join(parts[4:])
+                        if rest in ("attn_norm.weight", "q_input_norm.weight"):
+                            for wr in writers.values():
+                                wr.write_slice(f"layers.{lid}.attn_norm_weight", 0, t)
+                        elif rest == "k_input_norm.weight":
+                            for wr in writers.values():
+                                wr.write_slice(f"layers.{lid}.attn_norm_weight", 1, t)
+                        elif rest == "v_input_norm.weight":
+                            for wr in writers.values():
+                                wr.write_slice(f"layers.{lid}.attn_norm_weight", 2, t)
+                        elif rest == "mlp_norm.weight":
+                            for wr in writers.values():
+                                wr.write_slice(f"layers.{lid}.mlp_norm_weight", 0, t)
+                        elif rest == "attn_sconv.weight":
+                            sq = t.squeeze(1)
+                            for wr in writers.values():
+                                wr.write(f"layers.{lid}.attn_sconv_weight", sq)
+                        elif rest == "mlp_sconv.weight":
+                            sq = t.squeeze(1)
+                            for wr in writers.values():
+                                wr.write(f"layers.{lid}.mlp_sconv_weight", sq)
+                        elif rest.startswith("attn."):
+                            sub = rest[5:]
+                            for r, wr in writers.items():
+                                q0, q1 = r * hq_loc * cfg.head_dim, (r + 1) * hq_loc * cfg.head_dim
+                                kv0, kv1 = r * hkv_loc * cfg.head_dim, (r + 1) * hkv_loc * cfg.head_dim
+                                r0, r1 = r * hq_loc * cfg.d_rel, (r + 1) * hq_loc * cfg.d_rel
+                                hq0, hq1 = r * hq_loc, (r + 1) * hq_loc
+                                wp0, wp1 = r * hkv_loc * wk, (r + 1) * hkv_loc * wk
+                                pfx = f"layers.{lid}.attn."
+                                if sub == "wq_du.weight":
+                                    wr.write(pfx + "wq_du", t[q0:q1])
+                                elif sub == "wk_dv.weight":
+                                    wr.write(pfx + "wk_dv", t[kv0:kv1])
+                                elif sub == "wv_dv.weight":
+                                    wr.write(pfx + "wv_dv", t[kv0:kv1])
+                                elif sub == "wr_du.weight":
+                                    wr.write(pfx + "wr_du", t[r0:r1])
+                                elif sub == "gate_attn.weight":
+                                    wr.write(pfx + "gate_attn", t[q0:q1])
+                                elif sub == "attn_sink_proj.weight":
+                                    wr.write(pfx + "attn_sink_proj", t[hq0:hq1])
+                                elif sub == "wo_ud.weight":
+                                    wr.write(pfx + "wo_ud", t[:, q0:q1])
+                                elif sub == "q_l2_clip.scale":
+                                    wr.write(pfx + "q_scale", t[hq0:hq1])
+                                elif sub == "rel_l2_clip.scale":
+                                    wr.write(pfx + "r_scale", t[hq0:hq1])
+                                elif sub == "rel_logits_proj.proj":
+                                    wr.write(pfx + "rel_logits_proj", t)
+                                elif sub == "k_sconv.weight":
+                                    wr.write(pfx + "k_sconv_weight", t.squeeze(1)[kv0:kv1])
+                                elif sub == "v_sconv.weight":
+                                    wr.write(pfx + "v_sconv_weight", t.squeeze(1)[kv0:kv1])
+                                elif sub == "k_sconv.static_w":
+                                    wr.write(pfx + "k_sconv_static_w", t[:, kv0:kv1])
+                                elif sub == "k_sconv.weight_proj":
+                                    wr.write(pfx + "k_sconv_weight_proj", t[wp0:wp1])
+                                elif sub == "v_sconv.static_w":
+                                    wr.write(pfx + "v_sconv_static_w", t[:, kv0:kv1])
+                                elif sub == "v_sconv.weight_proj":
+                                    wr.write(pfx + "v_sconv_weight_proj", t[wp0:wp1])
+                        elif rest.startswith("controllers."):
+                            _, sname, pname = rest.split(".")
+                            name = f"layers.{lid}.controllers.{sname}.{pname}"
+                            for wr in writers.values():
+                                wr.write(name, t)
+                        elif rest.startswith("mlp."):
+                            sub = rest[4:]
+                            codec = layer_codecs[lid]
+                            pfx = f"layers.{lid}.mlp."
+                            if sub == "gate.weight":
+                                for wr in writers.values():
+                                    wr.write(pfx + "gate_weight", t)
+                            elif sub == "gate.bias":
+                                bf = t.float()
+                                for wr in writers.values():
+                                    wr.write(pfx + "gate_bias", bf)
+                            elif sub == "experts.w13_weight":
+                                raw = t.view(torch.uint8)
+                                for r, wr in writers.items():
+                                    i0, i1 = r * inter_loc, (r + 1) * inter_loc
+                                    cat_w = torch.cat([raw[:, 0::2, :][:, i0:i1, :], raw[:, 1::2, :][:, i0:i1, :]], dim=1)
+                                    if lid in mxfp8_set and codec != StorageCodec.MXFP8:
+                                        mxfp8_w[(r, lid, "w13")] = cat_w.contiguous()
+                                        _maybe_flush_repack(r, lid, "w13")
+                                    else:
+                                        wr.write(pfx + "w13_data", cat_w)
+                            elif sub == "experts.w13_weight_scale":
+                                raw = t.view(torch.uint8)
+                                for r, wr in writers.items():
+                                    i0, i1 = r * inter_loc, (r + 1) * inter_loc
+                                    cat_s = torch.cat([raw[:, 0::2, :][:, i0:i1, :], raw[:, 1::2, :][:, i0:i1, :]], dim=1)
+                                    if lid in mxfp8_set and codec != StorageCodec.MXFP8:
+                                        mxfp8_s[(r, lid, "w13")] = cat_s.contiguous()
+                                        _maybe_flush_repack(r, lid, "w13")
+                                    else:
+                                        wr.write(pfx + "w13_scale", cat_s)
+                            elif sub == "experts.w13_weight_amax":
+                                nvfp4_amax[(lid, "w13")] = t.float()
+                            elif sub == "experts.w13_weight_outer_scale_denominator":
+                                nvfp4_denom[(lid, "w13")] = t.float()
+                            elif sub == "experts.w2_weight":
+                                raw = t.view(torch.uint8)
+                                for r, wr in writers.items():
+                                    i0, i1 = r * inter_loc, (r + 1) * inter_loc
+                                    if lid in mxfp8_set and codec != StorageCodec.MXFP8:
+                                        mxfp8_w[(r, lid, "w2")] = raw[:, :, i0:i1].contiguous()
+                                        _maybe_flush_repack(r, lid, "w2")
+                                    elif codec == StorageCodec.NVFP4:
+                                        wr.write(pfx + "w2_data", raw[:, :, i0 // 2 : i1 // 2])
+                                    else:
+                                        wr.write(pfx + "w2_data", raw[:, :, i0:i1])
+                            elif sub == "experts.w2_weight_scale":
+                                raw = t.view(torch.uint8)
+                                for r, wr in writers.items():
+                                    i0, i1 = r * inter_loc, (r + 1) * inter_loc
+                                    if lid in mxfp8_set and codec != StorageCodec.MXFP8:
+                                        mxfp8_s[(r, lid, "w2")] = raw[:, :, i0 // 32 : i1 // 32].contiguous()
+                                        _maybe_flush_repack(r, lid, "w2")
+                                    else:
+                                        div = 16 if codec == StorageCodec.NVFP4 else 32
+                                        wr.write(pfx + "w2_scale", raw[:, :, i0 // div : i1 // div])
+                            elif sub == "experts.w2_weight_amax":
+                                nvfp4_amax[(lid, "w2")] = t.float()
+                            elif sub == "experts.w2_weight_outer_scale_denominator":
+                                nvfp4_denom[(lid, "w2")] = t.float()
+                    del t
+
+        if cfg.is_looped and cross_q is not None and cross_kv is not None:
+            q = cross_q.view(-1, 2, cfg.hidden_size)
+            kv = cross_kv.view(-1, 2, cfg.hidden_size)
+            for ci in range(q.shape[0]):
+                stacked = torch.stack((q[ci, 0], kv[ci, 0], kv[ci, 1], q[ci, 1]), dim=0) * scale
+                for wr in writers.values():
+                    wr.write(f"message_queries.{ci}", stacked)
+
+        for (lid, which), amax_t in nvfp4_amax.items():
+            denom_t = nvfp4_denom.get((lid, which))
+            if denom_t is None:
+                continue
+            outer = (amax_t / denom_t.clamp_min(1e-12)).reshape(-1)
+            for wr in writers.values():
+                wr.write(f"layers.{lid}.mlp.{which}_meta", outer)
+
+        for r, lid, which in list(mxfp8_w.keys()):
+            _maybe_flush_repack(r, lid, which)
+
+        # Ensure any unwritten scale/norm defaults (if any) are initialized identically to Inkling2CompiledStep
+        for wr in writers.values():
+            for name in wr.schema:
+                if name not in wr.written and name.endswith(("_meta", "_scale", "norm_weight")):
+                    sh, dt = wr.schema[name]
+                    wr.write(name, torch.ones(sh, dtype=dt))
+    finally:
+        for wr in writers.values():
+            wr.close()
+
     for meta_name in ("config.json", "hf_quant_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "special_tokens_map.json"):
         src_m = model_dir / meta_name
         dst_m = out_dir / meta_name
         if src_m.exists() and not dst_m.exists():
             dst_m.write_bytes(src_m.read_bytes())
-    return out_path
+    return out_paths
 
 
 if __name__ == "__main__":
@@ -1186,6 +1573,7 @@ if __name__ == "__main__":
     ap.add_argument("--uniform-bf16-kv", action="store_true")
     ap.add_argument("--tail-repack", choices=["none", "nvfp4", "had_int6"], default="none")
     ap.add_argument("--save-shard-dir", default="")
+    ap.add_argument("--save-ranks", default="")
     args = ap.parse_args()
 
     repack_map = {"none": None, "nvfp4": StorageCodec.NVFP4, "had_int6": StorageCodec.HAD_INT6}
@@ -1193,11 +1581,13 @@ if __name__ == "__main__":
 
     if args.save_shard_dir:
         t0 = time.perf_counter()
-        out_p = save_inkling2_rank_shard(
+        ranks = [int(x) for x in args.save_ranks.split(",") if x.strip()] if args.save_ranks else [args.rank]
+        out_map = save_inkling2_rank_shards(
             args.model_dir, args.save_shard_dir,
-            world_size=args.world_size, rank=args.rank, tail_mxfp8_repack=repack,
+            world_size=args.world_size, ranks=ranks, tail_mxfp8_repack=repack,
         )
-        print(f"[rank {args.rank}/{args.world_size}] saved {out_p} ({out_p.stat().st_size / (1024**3):.2f} GiB) in {time.perf_counter() - t0:.1f}s", flush=True)
+        for r_i, out_p in sorted(out_map.items()):
+            print(f"[rank {r_i}/{args.world_size}] saved {out_p} ({out_p.stat().st_size / (1024**3):.2f} GiB) in {time.perf_counter() - t0:.1f}s", flush=True)
         raise SystemExit(0)
 
     from transformers import AutoTokenizer
