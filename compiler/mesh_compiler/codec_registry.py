@@ -510,9 +510,7 @@ def validate_abi_tables(
 def resolve_abi_id(canonical_id: str, namespace: str) -> int:
     """Translate a canonical codec ID to its integer ABI enum in `namespace`."""
     if namespace not in ABI_NAMESPACES:
-        raise ValueError(
-            f"Unknown ABI namespace {namespace!r}; valid={ABI_NAMESPACES}"
-        )
+        raise ValueError(f"Unknown ABI namespace {namespace!r}; valid={ABI_NAMESPACES}")
     defn = CODEC_DEFINITIONS.get(canonical_id)
     if defn is None:
         raise ValueError(f"Unknown canonical codec {canonical_id!r}")
@@ -526,9 +524,7 @@ def resolve_abi_id(canonical_id: str, namespace: str) -> int:
 def from_abi_id(abi_id: int, namespace: str) -> CodecDefinition:
     """Resolve an integer ABI ID in `namespace` back to its `CodecDefinition`."""
     if namespace not in ABI_NAMESPACES:
-        raise ValueError(
-            f"Unknown ABI namespace {namespace!r}; valid={ABI_NAMESPACES}"
-        )
+        raise ValueError(f"Unknown ABI namespace {namespace!r}; valid={ABI_NAMESPACES}")
     matches = [
         defn
         for defn in CODEC_DEFINITIONS.values()
@@ -536,13 +532,9 @@ def from_abi_id(abi_id: int, namespace: str) -> CodecDefinition:
     ]
     if len(matches) > 1:
         ids = [m.canonical_id for m in matches]
-        raise ValueError(
-            f"Ambiguous ABI id {abi_id} in namespace {namespace!r}: {ids}"
-        )
+        raise ValueError(f"Ambiguous ABI id {abi_id} in namespace {namespace!r}: {ids}")
     if not matches:
-        raise ValueError(
-            f"Unknown ABI id {abi_id} in namespace {namespace!r}"
-        )
+        raise ValueError(f"Unknown ABI id {abi_id} in namespace {namespace!r}")
     return matches[0]
 
 
