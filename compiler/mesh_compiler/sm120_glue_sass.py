@@ -674,6 +674,7 @@ def _emit_dual_p2p_norm_post_ffn_compute(
     *,
     has_slot_offset: bool,
     done_label: str,
+    has_peer: bool = True,
 ) -> None:
     """Shared dual-payload P2P AR + dual RMSNorm + post-FFN + scalar + next-norm body."""
     if has_slot_offset:
@@ -708,18 +709,21 @@ def _emit_dual_p2p_norm_post_ffn_compute(
     prog.emit(insn_mov_imm(8, 0))
     prog.emit(insn_mov_imm(9, 0))
     prog.emit(insn_ldc(32, prog.cbank_off("p_h1_local"), width=MemWidth.B64))
-    prog.emit(insn_ldc(34, prog.cbank_off("p_h1_peer"), width=MemWidth.B64))
     prog.emit(insn_ldc(36, prog.cbank_off("p_h2_local"), width=MemWidth.B64))
-    prog.emit(insn_ldc(38, prog.cbank_off("p_h2_peer"), width=MemWidth.B64))
+    if has_peer:
+        prog.emit(insn_ldc(34, prog.cbank_off("p_h1_peer"), width=MemWidth.B64))
+        prog.emit(insn_ldc(38, prog.cbank_off("p_h2_peer"), width=MemWidth.B64))
     if has_slot_offset:
         prog.emit(insn_imad_wide_u32_reg(32, 53, 57, 32))
-        prog.emit(insn_imad_wide_u32_reg(34, 53, 57, 34))
         prog.emit(insn_imad_wide_u32_reg(36, 53, 57, 36))
-        prog.emit(insn_imad_wide_u32_reg(38, 53, 57, 38))
+        if has_peer:
+            prog.emit(insn_imad_wide_u32_reg(34, 53, 57, 34))
+            prog.emit(insn_imad_wide_u32_reg(38, 53, 57, 38))
     prog.emit(insn_imad_wide_u32_reg(32, 1, 4, 32))
-    prog.emit(insn_imad_wide_u32_reg(34, 1, 4, 34))
     prog.emit(insn_imad_wide_u32_reg(36, 1, 4, 36))
-    prog.emit(insn_imad_wide_u32_reg(38, 1, 4, 38))
+    if has_peer:
+        prog.emit(insn_imad_wide_u32_reg(34, 1, 4, 34))
+        prog.emit(insn_imad_wide_u32_reg(38, 1, 4, 38))
 
     prog.emit(insn_imad_imm(11, 0, 16, RZ))
     prog.emit(insn_bssy("dp1_reconv"))
@@ -727,38 +731,41 @@ def _emit_dual_p2p_norm_post_ffn_compute(
     prog.emit(insn_bra("dp1_done", pred=0))
 
     prog.label("dp1_loop")
-    prog.emit(insn_imad_wide_u32_imm(50, 11, 1, 34))
-    prog.emit(insn_ldg_e(20, 50, 6, width=MemWidth.B128, strong_sys=True))
-    prog.emit(insn_imad_wide_u32_imm(50, 11, 1, 38))
-    prog.emit(insn_ldg_e(28, 50, 6, width=MemWidth.B128, strong_sys=True))
+    if has_peer:
+        prog.emit(insn_imad_wide_u32_imm(50, 11, 1, 34))
+        prog.emit(insn_ldg_e(20, 50, 6, width=MemWidth.B128, strong_sys=True))
+        prog.emit(insn_imad_wide_u32_imm(50, 11, 1, 38))
+        prog.emit(insn_ldg_e(28, 50, 6, width=MemWidth.B128, strong_sys=True))
     prog.emit(insn_imad_wide_u32_imm(50, 11, 1, 32))
     prog.emit(insn_ldg_e(16, 50, 6, width=MemWidth.B128))
     prog.emit(insn_imad_wide_u32_imm(50, 11, 1, 36))
     prog.emit(insn_ldg_e(24, 50, 6, width=MemWidth.B128))
 
     for k in range(4):
-        # Branch 1 AR + BF16 pack + sum_sq_1
+        # Branch 1 (optional AR + BF16 pack) + sum_sq_1
         prog.emit(insn_prmt_imm(40, 16 + k, 0x1044, RZ))
         prog.emit(insn_prmt_imm(41, 16 + k, 0x3244, RZ))
-        prog.emit(insn_prmt_imm(42, 20 + k, 0x1044, RZ))
-        prog.emit(insn_prmt_imm(43, 20 + k, 0x3244, RZ))
-        prog.emit(insn_fadd(40, 40, 42))
-        prog.emit(insn_fadd(41, 41, 43))
-        prog.emit(insn_f2fp_bf16_pack(16 + k, 41, 40))
-        prog.emit(insn_prmt_imm(40, 16 + k, 0x1044, RZ))
-        prog.emit(insn_prmt_imm(41, 16 + k, 0x3244, RZ))
+        if has_peer:
+            prog.emit(insn_prmt_imm(42, 20 + k, 0x1044, RZ))
+            prog.emit(insn_prmt_imm(43, 20 + k, 0x3244, RZ))
+            prog.emit(insn_fadd(40, 40, 42))
+            prog.emit(insn_fadd(41, 41, 43))
+            prog.emit(insn_f2fp_bf16_pack(16 + k, 41, 40))
+            prog.emit(insn_prmt_imm(40, 16 + k, 0x1044, RZ))
+            prog.emit(insn_prmt_imm(41, 16 + k, 0x3244, RZ))
         prog.emit(insn_ffma(8, 40, 40, 8))
         prog.emit(insn_ffma(8, 41, 41, 8))
-        # Branch 2 AR + BF16 pack + sum_sq_2
+        # Branch 2 (optional AR + BF16 pack) + sum_sq_2
         prog.emit(insn_prmt_imm(40, 24 + k, 0x1044, RZ))
         prog.emit(insn_prmt_imm(41, 24 + k, 0x3244, RZ))
-        prog.emit(insn_prmt_imm(42, 28 + k, 0x1044, RZ))
-        prog.emit(insn_prmt_imm(43, 28 + k, 0x3244, RZ))
-        prog.emit(insn_fadd(40, 40, 42))
-        prog.emit(insn_fadd(41, 41, 43))
-        prog.emit(insn_f2fp_bf16_pack(24 + k, 41, 40))
-        prog.emit(insn_prmt_imm(40, 24 + k, 0x1044, RZ))
-        prog.emit(insn_prmt_imm(41, 24 + k, 0x3244, RZ))
+        if has_peer:
+            prog.emit(insn_prmt_imm(42, 28 + k, 0x1044, RZ))
+            prog.emit(insn_prmt_imm(43, 28 + k, 0x3244, RZ))
+            prog.emit(insn_fadd(40, 40, 42))
+            prog.emit(insn_fadd(41, 41, 43))
+            prog.emit(insn_f2fp_bf16_pack(24 + k, 41, 40))
+            prog.emit(insn_prmt_imm(40, 24 + k, 0x1044, RZ))
+            prog.emit(insn_prmt_imm(41, 24 + k, 0x3244, RZ))
         prog.emit(insn_ffma(9, 40, 40, 9))
         prog.emit(insn_ffma(9, 41, 41, 9))
 
@@ -996,6 +1003,44 @@ def build_dual_p2p_ar_norm_post_ffn_bf16_cubin() -> AssembledCubin:
 
 
 @lru_cache(maxsize=2)
+def build_dual_norm_post_ffn_bf16_cubin() -> AssembledCubin:
+    """Single-launch Dual RMSNorm + Post-FFN + Scalar + Next Input Norm (already-reduced BF16).
+
+    Grid: (M, 1, 1), Block: (128, 1, 1), Dynamic SMEM: dual_p2p_smem_bytes(H).
+    """
+    prog = SasserProgram(
+        name="sass_dual_norm_post_ffn_bf16",
+        params=[
+            KernelParam("p_h1_local", "u64"),
+            KernelParam("p_h2_local", "u64"),
+            KernelParam("p_res", "u64"),
+            KernelParam("p_w1", "u64"),
+            KernelParam("p_w2", "u64"),
+            KernelParam("p_w_post", "u64"),
+            KernelParam("p_scalar", "u64"),
+            KernelParam("p_w_next", "u64"),
+            KernelParam("p_out_res", "u64"),
+            KernelParam("p_out_next", "u64"),
+            KernelParam("h_dim", "u32"),
+            KernelParam("eps_bits", "u32"),
+            KernelParam("inv_h_bits", "u32"),
+            KernelParam("has_next_norm", "u32"),
+            KernelParam("has_scalar", "u32"),
+            KernelParam("scalar_is_bf16", "u32"),
+        ],
+        user_smem_bytes=0,
+        required_block_dim=(GLUE_THREADS_PER_CTA, 1, 1),
+    )
+    _emit_common_glue_prologue(prog)
+    _emit_dual_p2p_norm_post_ffn_compute(
+        prog, has_slot_offset=False, done_label="dual_local_done", has_peer=False
+    )
+    prog.label("dual_local_done")
+    prog.emit(insn_exit())
+    return prog.assemble()
+
+
+@lru_cache(maxsize=2)
 def build_dual_p2p_ar_norm_post_ffn_spin_bf16_cubin() -> AssembledCubin:
     """Stage 4b: Replay-safe device-monotonic N_SLOTS=2 spin-poll dual P2P + post-FFN.
 
@@ -1115,6 +1160,7 @@ def build_stage_dual_p2p_slot_bf16_cubin() -> AssembledCubin:
 __all__ = [
     "GLUE_MAX_H",
     "GLUE_THREADS_PER_CTA",
+    "build_dual_norm_post_ffn_bf16_cubin",
     "build_dual_p2p_ar_norm_post_ffn_bf16_cubin",
     "build_dual_p2p_ar_norm_post_ffn_spin_bf16_cubin",
     "build_post_ffn_fused_chain_bf16_cubin",

@@ -46,6 +46,7 @@ from .sm120_block_split_sass import (
 from .sm120_glue_sass import (
     GLUE_MAX_H,
     GLUE_THREADS_PER_CTA,
+    build_dual_norm_post_ffn_bf16_cubin,
     build_dual_p2p_ar_norm_post_ffn_bf16_cubin,
     build_dual_p2p_ar_norm_post_ffn_spin_bf16_cubin,
     build_post_ffn_fused_chain_bf16_cubin,
@@ -366,6 +367,7 @@ def preload_sm120_kernels(device: torch.device | int | None = None) -> None:
     _KERNEL_CACHE.get_or_load(build_tp2_p2p_ar_rmsnorm_bf16_cubin(), dev_idx)
     _KERNEL_CACHE.get_or_load(build_tp2_p2p_ar_rmsnorm_legacy_spin_bf16_cubin(), dev_idx)
     _KERNEL_CACHE.get_or_load(build_tp2_p2p_ar_rmsnorm_spin_bf16_cubin(), dev_idx)
+    _KERNEL_CACHE.get_or_load(build_dual_norm_post_ffn_bf16_cubin(), dev_idx)
     _KERNEL_CACHE.get_or_load(build_dual_p2p_ar_norm_post_ffn_bf16_cubin(), dev_idx)
     _KERNEL_CACHE.get_or_load(build_dual_p2p_ar_norm_post_ffn_spin_bf16_cubin(), dev_idx)
     _KERNEL_CACHE.get_or_load(build_stage_dual_p2p_slot_bf16_cubin(), dev_idx)
@@ -889,6 +891,7 @@ def block_split_gemv_bf16(
         and x.is_contiguous()
         and block_split_tiled_shape_supported(k_total, k_fp4, k_fp8, k_hp, out_features)
         and 1 <= m <= min(dynamic_max_tiled_m, 8)
+        and out_features * k_total <= 9_000_000
         and mid_codec_id == -1
     ):
         return block_split_tiled_bf16(*args)
@@ -2498,7 +2501,7 @@ def tp2_group_dual_p2p_ar_norm_post_ffn_bf16(
     )
     ws = (
         _maybe_get_dual_p2p_workspace(group, dev, payload_bytes)
-        if can_sass_spin
+        if (can_sass_spin and m == 1)
         else None
     )
     if ws is not None:
@@ -2555,31 +2558,72 @@ def tp2_group_dual_p2p_ar_norm_post_ffn_bf16(
                 1 if (has_scalar and layer_scalar.dtype == torch.bfloat16) else 0
             ),
             "slot_stride_bytes": payload_bytes,
+            "phase_mask": 7,
         }
         smem = dual_p2p_smem_bytes(h_dim)
-        phases = ((1, 7),) if m == 1 else ((1, 1), (m, 2), (1, 4))
-        for grid_m, pmask in phases:
-            _KERNEL_CACHE.launch(
-                cubin,
-                dev.index,
-                grid=(grid_m, 1, 1),
-                block=(GLUE_THREADS_PER_CTA, 1, 1),
-                param_values={**base_params, "phase_mask": pmask},
-                stream_ptr=stream_ptr,
-                smem_bytes=smem,
-            )
+        _KERNEL_CACHE.launch(
+            cubin,
+            dev.index,
+            grid=(1, 1, 1),
+            block=(GLUE_THREADS_PER_CTA, 1, 1),
+            param_values=base_params,
+            stream_ptr=stream_ptr,
+            smem_bytes=smem,
+        )
         return (
             out_res.reshape(orig_shape),
             out_next.reshape(orig_shape) if has_next else out_next,
         )
 
-    # Generic fallback across any world_size / communicator: 1 packed collective + SASS chain
+    # Coalesced packed collective (cuts AR barriers in half) + single-launch SM120 dual-norm+post-FFN SASS.
     if group.world_size == 1:
         h1_ar, h2_ar = h1, h2
     else:
-        packed = torch.cat((h1, h2), dim=-1)
+        packed = torch.stack((h1, h2), dim=0)
         packed_ar = group._all_reduce_out_place(packed)
-        h1_ar, h2_ar = packed_ar.split(h_dim, dim=-1)
+        h1_ar, h2_ar = packed_ar[0], packed_ar[1]
+
+    if can_sass_spin and _is_raw_bf16_launchable(h1_ar, expected_device=dev) and _is_raw_bf16_launchable(h2_ar, expected_device=dev):
+        stream_ptr = int(torch.cuda.current_stream(dev.index).cuda_stream)
+        out_res = torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
+        out_next = (
+            torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
+            if has_next
+            else torch.empty((0,), dtype=torch.bfloat16, device=dev)
+        )
+        _KERNEL_CACHE.launch(
+            build_dual_norm_post_ffn_bf16_cubin(),
+            dev.index,
+            grid=(m, 1, 1),
+            block=(GLUE_THREADS_PER_CTA, 1, 1),
+            param_values={
+                "p_h1_local": h1_ar.data_ptr(),
+                "p_h2_local": h2_ar.data_ptr(),
+                "p_res": residual.data_ptr(),
+                "p_w1": w1.data_ptr(),
+                "p_w2": w2.data_ptr(),
+                "p_w_post": w_post.data_ptr(),
+                "p_scalar": layer_scalar.data_ptr() if has_scalar else 0,
+                "p_w_next": w_next.data_ptr() if has_next else 0,
+                "p_out_res": out_res.data_ptr(),
+                "p_out_next": out_next.data_ptr() if has_next else 0,
+                "h_dim": h_dim,
+                "eps_bits": _f32_bits(eps),
+                "inv_h_bits": _f32_bits(1.0 / float(h_dim)),
+                "has_next_norm": 1 if has_next else 0,
+                "has_scalar": 1 if has_scalar else 0,
+                "scalar_is_bf16": (
+                    1 if (has_scalar and layer_scalar.dtype == torch.bfloat16) else 0
+                ),
+            },
+            stream_ptr=stream_ptr,
+            smem_bytes=dual_p2p_smem_bytes(h_dim),
+        )
+        return (
+            out_res.reshape(orig_shape),
+            out_next.reshape(orig_shape) if has_next else out_next,
+        )
+
     n1 = _rms_norm_bf16(h1_ar, w1, eps).contiguous()
     n2 = _rms_norm_bf16(h2_ar, w2, eps).contiguous()
     return post_ffn_fused_chain_bf16(n1, n2, residual, w_post, layer_scalar, w_next, eps)
