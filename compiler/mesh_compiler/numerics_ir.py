@@ -4,9 +4,36 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum, IntEnum
 import math
 from typing import Any, Callable
+
+from .codec_registry import (
+    ABI_NAMESPACES,
+    CODEC_DEFINITIONS,
+    IDENTITY_BASIS,
+    IMPLEMENTATION_PROFILES,
+    RAD_FWHT64_BASIS,
+    STORAGE_CODEC_TO_CANONICAL,
+    CodecDefinition,
+    CostParams,
+    DataDomain,
+    ExecCodomain,
+    ImplementationProfile,
+    KernelScope,
+    NoFeasiblePlanError,
+    NumericsContract,
+    OrthoBasis,
+    OrthoKind,
+    QualityEvidence,
+    StorageCodec,
+    WorkloadContract,
+    admit_codec_pair,
+    admit_storage_codec_pair,
+    from_abi_id,
+    resolve_abi_id,
+    validate_abi_tables,
+    verify_named_abi_table,
+)
 
 # ---- Buffer, dtype, wire, and op constants matching rdma/mesh-graph.h ----
 MG_BUF_WEIGHT = 0
@@ -59,9 +86,12 @@ MG_OP_ATTN_RES_MIX = 76
 MG_OP_ROUTER_SUBSPACE_ALLREDUCE = 77
 MG_OP_STOCHASTIC_SAMPLE_VERIFY = 78
 
-# Inkling-2 specialized Metal 4 ops (82..83)
+# Inkling-2 specialized Metal 4 ops (82..86)
 MG_OP_INKLING2_QKVR_PREP = 82
 MG_OP_LOOP_GATE_NORM = 83
+MG_OP_MP_NORM_PAIR_CAT = 84
+MG_OP_MOE_GROUPED_WCODEC_PUBLISH = 85
+MG_OP_CROSSING_SUM_SCONV = 86
 
 MG_EW_ADD = 0
 MG_EW_MUL = 1
@@ -78,39 +108,7 @@ MG_EW_SOFTCAP = 11
 
 
 # ---- Shared Codec, Execution Codomain, and Data Domain Enums ----
-class StorageCodec(IntEnum):
-    BF16 = 0
-    HAD_INT4 = 1
-    SEL2_HAD_INT4 = 2
-    HAD_INT6 = 3
-    HAD_INT8 = 4
-    LUT4_16 = 5
-    NVFP4 = 6
-    MXFP8 = 7
-    RVQ_27B = 8
-    BS46 = 9
-    TURBOQUANT_4B = 10
-    INT4_RHT_ZP = 11
-    SEL2_HAD_INT6 = 12
-    ROUTER_SUBSPACE_4B = 13
-    ROUTER_SUBSPACE_6B = 14
-
-
-class ExecCodomain(IntEnum):
-    AUTO = 0
-    SIMD_GEMV = 1
-    MPP_I8 = 2
-    MPP_F16 = 3
-    ADC_LUT = 4
-
-
-class DataDomain(str, Enum):
-    WEIGHT = "weight"
-    RESIDUAL_ACT = "residual_act"
-    KV_HOT = "kv_hot"
-    KV_COLD = "kv_cold"
-    ROUTER_ACT = "router_act"
-    WIRE_COMM = "wire_comm"
+# Re-exported from .codec_registry (canonical 3-record authority).
 
 
 HADAMARD_CODECS: frozenset[StorageCodec] = frozenset({
@@ -203,6 +201,7 @@ class AS5KernelSpec:
     requires_aot: bool = False
     hdr_bytes_fixed: float = 0.0
     supports_had_passthrough: bool = False
+    fp32_native: bool = False
 
     def kl_for_domain(self, domain: DataDomain) -> float:
         if domain == DataDomain.WEIGHT:
@@ -372,6 +371,7 @@ def _scale_registry(
                 requires_aot=s.requires_aot,
                 hdr_bytes_fixed=s.hdr_bytes_fixed,
                 supports_had_passthrough=s.supports_had_passthrough,
+                fp32_native=s.fp32_native,
             )
         )
     return tuple(out)
@@ -746,8 +746,9 @@ AS5_M4_PRO_REGISTRY: tuple[AS5KernelSpec, ...] = _scale_registry(
 )
 
 # NVIDIA RTX 5090 (Blackwell sm_120a): 1792 GB/s GDDR7, 170 SMs.
-# Calibrated explicitly for direct SM120 literal-SASS kernels (BF16 bandwidth-bound
-# fused norms and FP32-accumulated SIMD_GEMV scalar-FFMA kernels).
+# Calibrated explicitly for SM120 literal-SASS kernels and certified TC/wcodec kernels.
+# Note: wcodec_* entries routed through `_wcodec_linear_op` cast inputs to BF16 (`fp32_native=False`),
+# and SEL2_HAD_INT4 admits MPP_F16 / SIMD_GEMV only (NOT MPP_I8, where sm120_wcodec_gemm_s8 returns -1).
 SM120_RTX5090_REGISTRY: tuple[AS5KernelSpec, ...] = (
     AS5KernelSpec(
         name="sm120_rtx5090_bf16_sass",
@@ -774,6 +775,244 @@ SM120_RTX5090_REGISTRY: tuple[AS5KernelSpec, ...] = (
         kl_router=0.0,
         snr_db=52.0,
         requires_aot=False,
+        fp32_native=False,
+    ),
+    AS5KernelSpec(
+        name="sm120_rtx5090_had_int4",
+        codec=StorageCodec.HAD_INT4,
+        exec_codomain=ExecCodomain.MPP_I8,
+        domains=(DataDomain.WEIGHT, DataDomain.WIRE_COMM),
+        bpe_storage=4.25,
+        bpe_act=8.00,
+        peak_tflops=241.2,
+        bw_gbs=1790.0,
+        enc_gbs=1340.0,
+        dec_gbs=1650.0,
+        alpha_enc_us=1.3,
+        alpha_dec_us=1.3,
+        alpha_launch_us=2.2,
+        kl_weight=0.00550,
+        kl_act=0.01200,
+        kl_kv=0.00480,
+        kl_router=0.03500,
+        snr_db=19.4,
+        requires_aot=False,
+        supports_had_passthrough=True,
+        fp32_native=False,
+    ),
+    AS5KernelSpec(
+        name="sm120_rtx5090_sel2_had_int4",
+        codec=StorageCodec.SEL2_HAD_INT4,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.WEIGHT, DataDomain.WIRE_COMM),
+        bpe_storage=5.00,
+        bpe_act=16.00,
+        peak_tflops=80.5,
+        bw_gbs=1790.0,
+        enc_gbs=1340.0,
+        dec_gbs=1200.0,
+        alpha_enc_us=1.8,
+        alpha_dec_us=1.5,
+        alpha_launch_us=2.5,
+        kl_weight=0.00320,
+        kl_act=0.00650,
+        kl_kv=0.00240,
+        kl_router=0.02000,
+        snr_db=22.8,
+        requires_aot=False,
+        supports_had_passthrough=True,
+        fp32_native=False,
+    ),
+    AS5KernelSpec(
+        name="sm120_rtx5090_had_int6",
+        codec=StorageCodec.HAD_INT6,
+        exec_codomain=ExecCodomain.MPP_I8,
+        domains=(
+            DataDomain.WEIGHT,
+            DataDomain.KV_HOT,
+            DataDomain.KV_COLD,
+            DataDomain.WIRE_COMM,
+        ),
+        bpe_storage=6.25,
+        bpe_act=8.00,
+        peak_tflops=196.7,
+        bw_gbs=1790.0,
+        enc_gbs=1340.0,
+        dec_gbs=1550.0,
+        alpha_enc_us=1.3,
+        alpha_dec_us=1.3,
+        alpha_launch_us=2.2,
+        kl_weight=0.00100,
+        kl_act=0.00420,
+        kl_kv=0.00150,
+        kl_router=0.01200,
+        snr_db=31.9,
+        requires_aot=False,
+        supports_had_passthrough=True,
+        fp32_native=False,
+    ),
+    AS5KernelSpec(
+        name="sm120_rtx5090_had_int8",
+        codec=StorageCodec.HAD_INT8,
+        exec_codomain=ExecCodomain.MPP_I8,
+        domains=(
+            DataDomain.WEIGHT,
+            DataDomain.RESIDUAL_ACT,
+            DataDomain.KV_HOT,
+            DataDomain.KV_COLD,
+            DataDomain.WIRE_COMM,
+        ),
+        bpe_storage=8.25,
+        bpe_act=8.00,
+        peak_tflops=342.7,
+        bw_gbs=1790.0,
+        enc_gbs=1340.0,
+        dec_gbs=1790.0,
+        alpha_enc_us=1.3,
+        alpha_dec_us=1.3,
+        alpha_launch_us=2.2,
+        kl_weight=0.00030,
+        kl_act=0.00103,
+        kl_kv=0.00083,
+        kl_router=0.00450,
+        snr_db=39.7,
+        requires_aot=False,
+        supports_had_passthrough=True,
+        fp32_native=False,
+    ),
+    AS5KernelSpec(
+        name="sm120_rtx5090_nvfp4",
+        codec=StorageCodec.NVFP4,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.WEIGHT,),
+        bpe_storage=4.50,
+        bpe_act=4.50,
+        peak_tflops=1040.2,
+        bw_gbs=1790.0,
+        enc_gbs=1050.0,
+        dec_gbs=1790.0,
+        alpha_enc_us=2.0,
+        alpha_dec_us=1.5,
+        alpha_launch_us=3.5,
+        kl_weight=0.00450,
+        kl_act=0.00800,
+        kl_kv=0.00420,
+        kl_router=0.02500,
+        snr_db=22.5,
+        requires_aot=False,
+        supports_had_passthrough=True,
+        fp32_native=True,
+    ),
+    AS5KernelSpec(
+        name="sm120_rtx5090_lut4_16",
+        codec=StorageCodec.LUT4_16,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.WEIGHT,),
+        bpe_storage=4.25,
+        bpe_act=8.00,
+        peak_tflops=231.7,
+        bw_gbs=1790.0,
+        enc_gbs=1340.0,
+        dec_gbs=1700.0,
+        alpha_enc_us=2.0,
+        alpha_dec_us=1.5,
+        alpha_launch_us=2.2,
+        kl_weight=0.00460,
+        kl_act=0.03000,
+        kl_kv=0.01176,
+        kl_router=0.04000,
+        snr_db=19.9,
+        requires_aot=True,
+        fp32_native=False,
+    ),
+    AS5KernelSpec(
+        name="sm120_rtx5090_mxfp8",
+        codec=StorageCodec.MXFP8,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.WEIGHT, DataDomain.RESIDUAL_ACT, DataDomain.KV_HOT),
+        bpe_storage=8.25,
+        bpe_act=8.00,
+        peak_tflops=422.8,
+        bw_gbs=1790.0,
+        enc_gbs=1050.0,
+        dec_gbs=1790.0,
+        alpha_enc_us=1.5,
+        alpha_dec_us=1.5,
+        alpha_launch_us=3.5,
+        kl_weight=0.00060,
+        kl_act=0.00120,
+        kl_kv=0.00080,
+        kl_router=0.00350,
+        snr_db=34.0,
+        requires_aot=False,
+        fp32_native=True,
+    ),
+    AS5KernelSpec(
+        name="sm120_rtx5090_bs46",
+        codec=StorageCodec.BS46,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.KV_COLD,),
+        bpe_storage=5.25,
+        bpe_act=16.00,
+        peak_tflops=185.0,
+        bw_gbs=1790.0,
+        enc_gbs=820.0,
+        dec_gbs=1400.0,
+        alpha_enc_us=2.0,
+        alpha_dec_us=2.0,
+        alpha_launch_us=2.4,
+        kl_weight=0.00110,
+        kl_act=0.00300,
+        kl_kv=0.00160,
+        kl_router=0.01500,
+        snr_db=27.5,
+        requires_aot=False,
+        supports_had_passthrough=True,
+        fp32_native=False,
+    ),
+    AS5KernelSpec(
+        name="sm120_rtx5090_router_subspace_4b",
+        codec=StorageCodec.ROUTER_SUBSPACE_4B,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.ROUTER_ACT, DataDomain.WIRE_COMM),
+        bpe_storage=5.06,
+        bpe_act=5.06,
+        peak_tflops=104.8,
+        bw_gbs=1790.0,
+        enc_gbs=760.0,
+        dec_gbs=880.0,
+        alpha_enc_us=2.5,
+        alpha_dec_us=2.5,
+        alpha_launch_us=2.5,
+        kl_weight=0.00500,
+        kl_act=0.00010,
+        kl_kv=0.00600,
+        kl_router=0.0,
+        snr_db=28.0,
+        requires_aot=False,
+        fp32_native=True,
+    ),
+    AS5KernelSpec(
+        name="sm120_rtx5090_router_subspace_6b",
+        codec=StorageCodec.ROUTER_SUBSPACE_6B,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.ROUTER_ACT, DataDomain.WIRE_COMM),
+        bpe_storage=7.06,
+        bpe_act=7.06,
+        peak_tflops=104.8,
+        bw_gbs=1790.0,
+        enc_gbs=720.0,
+        dec_gbs=840.0,
+        alpha_enc_us=2.5,
+        alpha_dec_us=2.5,
+        alpha_launch_us=2.5,
+        kl_weight=0.00120,
+        kl_act=0.00001,
+        kl_kv=0.00150,
+        kl_router=0.0,
+        snr_db=36.0,
+        requires_aot=False,
+        fp32_native=True,
     ),
 )
 
@@ -791,15 +1030,43 @@ def resolve_exec_codomain(
     m: int,
     *,
     is_qk_dot: bool = False,
+    target: str | None = None,
 ) -> ExecCodomain:
-    """Resolve ExecCodomain.AUTO using exact M5 hardware roofline rules."""
+    """Resolve ExecCodomain.AUTO using exact hardware roofline & admission rules."""
     if is_qk_dot and codec == StorageCodec.RVQ_27B:
-        return ExecCodomain.ADC_LUT
-    if m <= 8:
-        return ExecCodomain.SIMD_GEMV
-    if codec in MPP_I8_CODECS:
-        return ExecCodomain.MPP_I8
-    return ExecCodomain.MPP_F16
+        ec = ExecCodomain.ADC_LUT
+    elif m <= 8:
+        ec = ExecCodomain.SIMD_GEMV
+    elif codec in MPP_I8_CODECS:
+        ec = ExecCodomain.MPP_I8
+    else:
+        ec = ExecCodomain.MPP_F16
+    if target is not None:
+        admit_storage_codec_pair(codec, ec, target=target)
+    return ec
+
+
+def resolve_exec_codomain_checked(
+    codec: StorageCodec,
+    exec_codomain: ExecCodomain,
+    m: int,
+    *,
+    is_qk_dot: bool = False,
+    target: str = "sm120_rtx5090",
+    require_fp32_native: bool = False,
+) -> ExecCodomain:
+    """Resolve `AUTO` or validate an explicit `(StorageCodec, ExecCodomain)` pair."""
+    if exec_codomain == ExecCodomain.AUTO:
+        ec = resolve_exec_codomain(codec, m, is_qk_dot=is_qk_dot)
+    else:
+        ec = exec_codomain
+    admit_storage_codec_pair(
+        codec,
+        ec,
+        target=target,
+        require_fp32_native=require_fp32_native,
+    )
+    return ec
 
 
 @dataclass(frozen=True)
@@ -847,8 +1114,10 @@ def select_as5_codec(
     registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
     skip_had_enc: bool = False,
     pipelined: bool = True,
+    fail_closed: bool = False,
+    contract: WorkloadContract | None = None,
 ) -> AS5CodecSelection:
-    """Closed-form Pareto selector choosing domain-specialized codecs for Apple Silicon M5.
+    """Closed-form Pareto selector choosing domain-specialized codecs.
 
     Explicitly separates RESIDUAL_ACT / WIRE_COMM, KV_HOT, KV_COLD, WEIGHT, and ROUTER_ACT:
       - ROUTER_ACT: preserves exact FP32 router subspace (ROUTER_SUBSPACE_4B / 6B, kl_router=0).
@@ -858,6 +1127,14 @@ def select_as5_codec(
       - WEIGHT: minimizes linear GEMV/MPP roofline latency (HAD_INT4 / LUT4_16 / NVFP4 / HAD_INT6 / HAD_INT8).
       - RESIDUAL_ACT / WIRE_COMM: optimizes encode + wire + decode on link_gbps with async slack_us.
     """
+    eff_fail_closed = fail_closed or (
+        contract is not None
+        and not contract.allow_degraded_fallback
+        and not contract.allow_bf16_auto
+    )
+    require_fp32_native = (
+        contract is not None and "fp32_native" in contract.mandatory_features
+    )
     eff_allow_aot = allow_aot and (domain in (DataDomain.WEIGHT, DataDomain.KV_COLD))
     cands = [
         c
@@ -865,6 +1142,7 @@ def select_as5_codec(
         if domain in c.domains
         and c.kl_for_domain(domain) <= max_kl
         and (eff_allow_aot or not c.requires_aot)
+        and (not require_fp32_native or c.fp32_native)
     ]
     # For ROUTER_ACT, prefer subspace-preserving codecs unless payload is tiny (<= 16 KiB BF16).
     if domain == DataDomain.ROUTER_ACT:
@@ -877,8 +1155,17 @@ def select_as5_codec(
                 cands = subspace_cands
 
     if not cands:
-        # Always fall back to lossless BF16 (never fail by withholding).
+        if eff_fail_closed:
+            raise NoFeasiblePlanError(
+                f"No feasible codec for domain={domain.value}, max_kl={max_kl}, "
+                f"allow_aot={allow_aot}, require_fp32_native={require_fp32_native}"
+            )
+        # Legacy backwards-compatible fallback when fail_closed=False.
         cands = [c for c in registry if c.codec == StorageCodec.BF16]
+        if not cands:
+            raise NoFeasiblePlanError(
+                f"No feasible codec and no BF16 entry in registry for domain={domain.value}"
+            )
 
     def _score(c: AS5KernelSpec) -> float:
         return c.time_us(
@@ -937,13 +1224,21 @@ class AS5BlockSplitPlan:
 def _find_codec_spec(
     codec: StorageCodec,
     registry: tuple[AS5KernelSpec, ...],
+    *,
+    fail_closed: bool = False,
 ) -> AS5KernelSpec:
     for s in registry:
         if s.codec == codec:
             return s
+    if fail_closed:
+        raise NoFeasiblePlanError(
+            f"StorageCodec.{codec.name} is not available in target hardware registry"
+        )
     for s in registry:
         if s.codec == StorageCodec.BF16:
             return s
+    if not registry:
+        raise NoFeasiblePlanError("Hardware registry is empty")
     return registry[0]
 
 
@@ -962,12 +1257,17 @@ def solve_as5_block_split(
     align_bulk: int = 64,
     align_mid: int = 64,
     registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+    fail_closed: bool = False,
+    contract: WorkloadContract | None = None,
 ) -> AS5BlockSplitPlan:
     """Solve optimal [K_bulk | K_mid | K_hp] column partition with TP-safe upward alignment.
 
     Remainder channels are ALWAYS promoted upward (bulk -> mid -> hp), never demoted to a
     lower-precision tier, guaranteeing SNR >= min_snr_db and identical tier alignment across TP ranks.
     """
+    eff_fail_closed = fail_closed or (
+        contract is not None and not contract.allow_degraded_fallback
+    )
     tp = max(1, int(tp_size))
     rank = max(0, min(int(tp_rank), tp - 1))
     kt = int(k_total)
@@ -997,9 +1297,9 @@ def solve_as5_block_split(
     for i, e in enumerate(energies_desc):
         pref[i + 1] = pref[i] + e
 
-    spec_bulk = _find_codec_spec(bulk_codec, registry)
-    spec_mid = _find_codec_spec(mid_codec, registry)
-    spec_hp = _find_codec_spec(hp_codec, registry)
+    spec_bulk = _find_codec_spec(bulk_codec, registry, fail_closed=eff_fail_closed)
+    spec_mid = _find_codec_spec(mid_codec, registry, fail_closed=eff_fail_closed)
+    spec_hp = _find_codec_spec(hp_codec, registry, fail_closed=eff_fail_closed)
 
     eps_bulk = 10.0 ** (-spec_bulk.snr_db / 10.0)
     eps_mid = 10.0 ** (-spec_mid.snr_db / 10.0)
@@ -1046,7 +1346,12 @@ def solve_as5_block_split(
                 best_tuple = (t_us, k_bulk, k_mid, k_hp, snr)
 
     if best_tuple is None:
-        # Fallback: promote all local channels to HP (exact BF16) — always feasible, never demotes.
+        if eff_fail_closed:
+            raise NoFeasiblePlanError(
+                f"No feasible BlockSplit partition satisfies min_snr_db={min_snr_db} "
+                f"for k_local={k_local} (hp_codec={hp_codec.name}, snr={spec_hp.snr_db})"
+            )
+        # Legacy fallback: promote all local channels to HP (exact BF16).
         t_hp = spec_hp.linear_time_us(m, n, k_local)
         best_tuple = (t_hp, 0, 0, k_local, spec_hp.snr_db)
 
@@ -1566,6 +1871,34 @@ class PassFuseSoftcapAndActivations:
                     changed = True
                     continue
 
+        # Pattern 4: Collapse 3-op decomposed softcap (SCALE(1/cap) -> TANH -> SCALE(cap)) into 1 MG_EW_SOFTCAP on ANY producer!
+        for i, u1 in enumerate(graph.nodes):
+            if i in removed or u1.kind != MG_OP_ELEMENTWISE or int(u1.u[1]) != MG_EW_SCALE or float(u1.f[0]) <= 0.0:
+                continue
+            o1 = u1.outputs[0]
+            u2_list = [u for u in graph.users_of(o1) if u not in removed] if o1 is not None else []
+            if len(u2_list) != 1:
+                continue
+            u2_idx = u2_list[0]
+            u2 = graph.nodes[u2_idx]
+            if u2.kind != MG_OP_ELEMENTWISE or int(u2.u[1]) != MG_EW_TANH:
+                continue
+            o2 = u2.outputs[0]
+            u3_list = [u for u in graph.users_of(o2) if u not in removed] if o2 is not None else []
+            if len(u3_list) != 1:
+                continue
+            u3_idx = u3_list[0]
+            u3 = graph.nodes[u3_idx]
+            if u3.kind != MG_OP_ELEMENTWISE or int(u3.u[1]) != MG_EW_SCALE:
+                continue
+            cap = float(u3.f[0])
+            if cap > 0.0 and abs(float(u1.f[0]) * cap - 1.0) < 1e-3:
+                u1.u[1] = MG_EW_SOFTCAP
+                u1.f[0] = cap
+                u1.outputs[0] = u3.outputs[0]
+                removed.update((u2_idx, u3_idx))
+                rewrites += 1
+
         if removed:
             graph.nodes = [n for i, n in enumerate(graph.nodes) if i not in removed]
 
@@ -1573,30 +1906,119 @@ class PassFuseSoftcapAndActivations:
         return rewrites
 
 
+class PassCSEAndFuseNormPairCat:
+    """General AOT pass:
+    1) CSE identical pure MG_OP_MP_NORM(x, eps) ops (eliminating duplicate destination norms).
+    2) Fuse MG_OP_MP_NORM(a, eps) + MG_OP_MP_NORM(b, eps) + MG_OP_CONCAT(na, nb) along last dim
+       into a single-pass MG_OP_MP_NORM_PAIR_CAT(a, b, eps), pruning dead unary norms."""
+
+    def run(self, graph: MeshIRGraph) -> int:
+        cse_hits = 0
+        fused_pairs = 0
+
+        # 1. Pure CSE for MG_OP_MP_NORM(x, eps)
+        seen_mp: dict[tuple[str, float, int], str] = {}
+        dead: set[int] = set()
+        for i, node in enumerate(graph.nodes):
+            # Invalidate cache if any op writes a buffer
+            for out_nm in node.outputs:
+                if out_nm is not None:
+                    seen_mp = {k: v for k, v in seen_mp.items() if k[0] != out_nm}
+            if node.kind == MG_OP_MP_NORM and node.inputs and node.inputs[0] is not None and node.outputs and node.outputs[0] is not None:
+                key = (node.inputs[0], round(float(node.f[0]), 12), int(node.mg_dtype))
+                prev = seen_mp.get(key)
+                if prev is not None:
+                    graph.replace_all_uses(node.outputs[0], prev)
+                    dead.add(i)
+                    cse_hits += 1
+                else:
+                    seen_mp[key] = node.outputs[0]
+        if dead:
+            graph.nodes = [n for i, n in enumerate(graph.nodes) if i not in dead]
+
+        # 2. Fuse MG_OP_CONCAT(mp_norm(a), mp_norm(b)) -> MG_OP_MP_NORM_PAIR_CAT(a, b)
+        mp_prod: dict[str, int] = {}
+        for i, node in enumerate(graph.nodes):
+            if node.kind == MG_OP_MP_NORM and node.outputs and node.outputs[0] is not None:
+                mp_prod[node.outputs[0]] = i
+
+        for i, node in enumerate(graph.nodes):
+            if node.kind != MG_OP_CONCAT or len(node.inputs) < 2:
+                continue
+            a_nm, b_nm = node.inputs[0], node.inputs[1]
+            if a_nm not in mp_prod or b_nm not in mp_prod:
+                continue
+            pa = graph.nodes[mp_prod[a_nm]]
+            pb = graph.nodes[mp_prod[b_nm]]
+            # Match same (rows, dim, eps, dtype) and concat K0 == K1 == dim
+            if (
+                pa.mg_dtype == pb.mg_dtype == node.mg_dtype == MG_DTYPE_BF16
+                and int(pa.u[0]) == int(pb.u[0]) == int(node.u[0])
+                and int(pa.u[1]) == int(pb.u[1]) == int(node.u[1]) == int(node.u[2])
+                and abs(float(pa.f[0]) - float(pb.f[0])) < 1e-12
+            ):
+                node.kind = MG_OP_MP_NORM_PAIR_CAT
+                node.inputs = [pa.inputs[0], pb.inputs[0]]
+                node.u = [int(pa.u[0]), int(pa.u[1]), 0, 0, 0, 0, 0, 0]
+                node.f = [float(pa.f[0]), 0.0, 0.0, 0.0]
+                fused_pairs += 1
+
+        # 3. Dead-code eliminate any MG_OP_MP_NORM whose output now has 0 users
+        if fused_pairs > 0:
+            used: set[str] = set()
+            for node in graph.nodes:
+                for inp in node.inputs:
+                    if inp is not None:
+                        used.add(inp)
+            graph.nodes = [
+                n for n in graph.nodes
+                if not (n.kind == MG_OP_MP_NORM and n.outputs and n.outputs[0] not in used)
+            ]
+
+        graph.pass_log.append(f"PassCSEAndFuseNormPairCat(cse={cse_hits}, fused={fused_pairs})")
+        return cse_hits + fused_pairs
+
+
 class PassSelectExecCodomain:
     """Resolves ExecCodomain.AUTO -> SIMD_GEMV (M<=8), MPP_I8 (exact int4/6/8, M>8),
-    MPP_F16 (NVFP4/MXFP8/LUT4/RVQ/SEL2/BS46, M>8), or ADC_LUT (RVQ Q.K^T)."""
+    MPP_F16 (NVFP4/MXFP8/LUT4/RVQ/SEL2/BS46, M>8), or ADC_LUT (RVQ Q.K^T),
+    and enforces target implementation profile admission when target is specified."""
+
+    def __init__(self, *, target: str | None = None) -> None:
+        self.target = target
 
     def run(self, graph: MeshIRGraph) -> int:
         resolved = 0
         for node in graph.nodes:
+            target = node.attrs.get("target", self.target)
             if node.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
-                if int(node.u[4]) == int(ExecCodomain.AUTO):
-                    m = int(node.u[0])
-                    codec = StorageCodec(int(node.u[3]))
-                    ec = resolve_exec_codomain(codec, m, is_qk_dot=bool(node.attrs.get("is_qk_dot", False)))
+                m = int(node.u[0])
+                codec = StorageCodec(int(node.u[3]))
+                cur_ec = ExecCodomain(int(node.u[4]))
+                if cur_ec == ExecCodomain.AUTO:
+                    ec = resolve_exec_codomain(
+                        codec,
+                        m,
+                        is_qk_dot=bool(node.attrs.get("is_qk_dot", False)),
+                        target=target,
+                    )
                     node.u[4] = int(ec)
                     node.attrs["exec_codomain"] = ec
                     resolved += 1
+                elif target is not None:
+                    admit_storage_codec_pair(codec, cur_ec, target=target)
             elif node.kind == MG_OP_MOE_GROUPED_WCODEC:
-                if int(node.u[5]) == int(ExecCodomain.AUTO):
+                m = int(node.u[0])
+                codec = StorageCodec(int(node.u[4]))
+                cur_ec = ExecCodomain(int(node.u[5]))
+                if cur_ec == ExecCodomain.AUTO:
                     # Effective rows per active expert = M * top_k / max(1, active_experts) -> use M
-                    m = int(node.u[0])
-                    codec = StorageCodec(int(node.u[4]))
-                    ec = resolve_exec_codomain(codec, m)
+                    ec = resolve_exec_codomain(codec, m, target=target)
                     node.u[5] = int(ec)
                     node.attrs["exec_codomain"] = ec
                     resolved += 1
+                elif target is not None:
+                    admit_storage_codec_pair(codec, cur_ec, target=target)
             elif node.kind == MG_OP_PAGED_MIXED_ATTENTION:
                 if int(node.u[7]) == int(ExecCodomain.AUTO):
                     cold_c = node.attrs.get("cold_codec", StorageCodec.BF16)
@@ -1663,6 +2085,7 @@ def run_numerics_ir_pipeline(
         registry=registry,
     ).run(graph)
     PassCancelOrthogonalTransforms().run(graph)
+    PassCSEAndFuseNormPairCat().run(graph)
     PassFuseSoftcapAndActivations().run(graph)
     PassSelectExecCodomain().run(graph)
     if enable_transient_heap:
