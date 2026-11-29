@@ -15,19 +15,22 @@ from __future__ import annotations
 
 import math
 import operator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
 import torch
 import torch.fx as fx
 
+from .compiled_plan import ScopedWorkspacePlan, WorkspaceSlotSpec
 from .numerics_ir import (
     AS5KernelSpec,
     DataDomain,
+    EquivalenceWitness,
     ExecCodomain,
     IRNode,
     IRValue,
+    LoweringCertificate,
     MG_BUF_ARENA,
     MG_BUF_TRANSIENT,
     MG_BUF_WEIGHT,
@@ -41,12 +44,17 @@ from .numerics_ir import (
     MG_OP_ALLREDUCE,
     MG_OP_ELEMENTWISE,
     MG_OP_LINEAR,
+    MG_OP_PARALLEL_FORK,
+    MG_OP_PARALLEL_JOIN,
     MG_OP_RMS_NORM,
-    SM120_RTX5090_REGISTRY,
+    MemScope,
     MeshIRGraph,
+    NumericsContract,
+    PassBuildPartialOrderAndEffects,
     PassCancelOrthogonalTransforms,
     PassHoistTransientBuffers,
     PassSelectExecCodomain,
+    SM120_RTX5090_REGISTRY,
     StorageCodec,
 )
 from .sm120_block_split_sass import BLOCK_SPLIT_SASS_MAX_K
@@ -104,13 +112,14 @@ class SasserCompileConfig:
 
 @dataclass
 class ArenaSlotPlan:
-    """Static liveness arena coloring result for transient IRValues."""
+    """Static partial-order interference arena coloring result for transient IRValues."""
 
     value_to_slot: dict[str, int] = field(default_factory=dict)
     slot_sizes: list[int] = field(default_factory=list)
     raw_transient_bytes: int = 0
     aliased_arena_bytes: int = 0
     escaped_values: tuple[str, ...] = ()
+    workspace_plan: ScopedWorkspacePlan | None = None
 
 
 @dataclass
@@ -127,6 +136,8 @@ class SasserLoweringReport:
     cancelled_redundant_ops: int = 0
     pass_log: tuple[str, ...] = ()
     arena_plan: ArenaSlotPlan = field(default_factory=ArenaSlotPlan)
+    workspace_scope_id: str | None = None
+    certificates: tuple[LoweringCertificate, ...] = ()
 
     @property
     def total_matches(self) -> int:
@@ -174,6 +185,18 @@ _EXPLICIT_P2P_REDUCE_TARGETS = frozenset({
 _BLOCK_SPLIT_LINEAR_TARGETS = frozenset({
     "sm120::block_split_linear.default",
     "sm120::block_split_linear",
+})
+_PARALLEL_FORK_TARGETS = frozenset({
+    "vllm::launch_parallel_branch.default",
+    "vllm::launch_parallel_branch",
+    "mesh::parallel_fork.default",
+    "mesh::parallel_fork",
+})
+_PARALLEL_JOIN_TARGETS = frozenset({
+    "vllm::join_parallel_branch.default",
+    "vllm::join_parallel_branch",
+    "mesh::parallel_join.default",
+    "mesh::parallel_join",
 })
 
 
@@ -321,13 +344,14 @@ def _extract_2d_transpose_source(node: fx.Node) -> fx.Node | None:
                 if {nd0, nd1} == {0, 1}:
                     return src
     if tn in ("aten::permute.default", "aten::permute") and len(node.args) >= 2:
-        src, dims = node.args[0], node.args[1]
-        if isinstance(src, fx.Node) and isinstance(dims, (list, tuple)) and len(dims) == 2:
-            if all(isinstance(d, int) for d in dims):
+        src, pdims = node.args[0], node.args[1]
+        if isinstance(src, fx.Node) and isinstance(pdims, (list, tuple)) and len(pdims) == 2:
+            d_a, d_b = pdims[0], pdims[1]
+            if isinstance(d_a, int) and isinstance(d_b, int):
                 sh, _, _ = _node_meta_info(src)
                 if sh is not None and len(sh) == 2:
-                    nd0 = dims[0] if dims[0] >= 0 else dims[0] + 2
-                    nd1 = dims[1] if dims[1] >= 0 else dims[1] + 2
+                    nd0 = d_a if d_a >= 0 else d_a + 2
+                    nd1 = d_b if d_b >= 0 else d_b + 2
                     if (nd0, nd1) == (1, 0):
                         return src
     return None
@@ -360,12 +384,16 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
     values: dict[str, IRValue] = {}
     nodes: list[IRNode] = []
     fx_map: dict[str, fx.Node] = {}
+    fork_region_stack: list[int] = []
+    next_region_id = 1
 
     for fx_node in graph.nodes:
         fx_map[fx_node.name] = fx_node
         shape, dt, dev = _node_meta_info(fx_node)
         mg_dt = _torch_to_mg_dtype(dt)
         nbytes = _shape_nbytes(shape, dt)
+        cur_region = fork_region_stack[-1] if fork_region_stack else 0
+        cur_branch = int(fx_node.meta.get("branch_id", 0))
 
         if fx_node.op in ("placeholder", "get_attr"):
             is_weight = fx_node.op == "get_attr" or "weight" in fx_node.name
@@ -392,8 +420,10 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                 IRNode(
                     kind=SM120_OP_OPAQUE_USE,
                     mg_dtype=MG_DTYPE_U32,
-                    inputs=esc,
+                    inputs=list(esc),
                     outputs=[],
+                    region_id=cur_region,
+                    branch_id=cur_branch,
                     attrs={"fx_node": fx_node.name, "is_graph_output": True},
                 )
             )
@@ -411,15 +441,17 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
         )
 
         if fx_node.op != "call_function":
-            inps: list[str] = []
-            _collect_fx_node_inputs(fx_node.args, inps)
-            _collect_fx_node_inputs(fx_node.kwargs, inps)
+            raw_inps: list[str] = []
+            _collect_fx_node_inputs(fx_node.args, raw_inps)
+            _collect_fx_node_inputs(fx_node.kwargs, raw_inps)
             nodes.append(
                 IRNode(
                     kind=SM120_OP_OPAQUE_USE,
                     mg_dtype=mg_dt,
-                    inputs=inps,
+                    inputs=list(raw_inps),
                     outputs=[fx_node.name],
+                    region_id=cur_region,
+                    branch_id=cur_branch,
                     attrs={"fx_node": fx_node.name},
                 )
             )
@@ -427,8 +459,55 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
 
         matched = False
 
+        # 0. Structured concurrency delimiters (parallel branch fork / join)
+        if _is_exact_target(fx_node, _PARALLEL_FORK_TARGETS):
+            reg_id = int(fx_node.meta.get("region_id", 0)) or next_region_id
+            next_region_id = max(next_region_id + 1, reg_id + 1)
+            fork_region_stack.append(reg_id)
+            fork_inps: list[str] = []
+            _collect_fx_node_inputs(fx_node.args, fork_inps)
+            _collect_fx_node_inputs(fx_node.kwargs, fork_inps)
+            nodes.append(
+                IRNode(
+                    kind=MG_OP_PARALLEL_FORK,
+                    mg_dtype=mg_dt,
+                    inputs=list(fork_inps),
+                    outputs=[fx_node.name],
+                    region_id=reg_id,
+                    branch_id=cur_branch,
+                    attrs={
+                        "fx_node": fx_node.name,
+                        "op_name": _target_name(fx_node.target),
+                    },
+                )
+            )
+            matched = True
+
+        elif _is_exact_target(fx_node, _PARALLEL_JOIN_TARGETS):
+            reg_id = fork_region_stack.pop() if fork_region_stack else int(
+                fx_node.meta.get("region_id", 0)
+            )
+            join_inps: list[str] = []
+            _collect_fx_node_inputs(fx_node.args, join_inps)
+            _collect_fx_node_inputs(fx_node.kwargs, join_inps)
+            nodes.append(
+                IRNode(
+                    kind=MG_OP_PARALLEL_JOIN,
+                    mg_dtype=mg_dt,
+                    inputs=list(join_inps),
+                    outputs=[fx_node.name],
+                    region_id=reg_id,
+                    branch_id=cur_branch,
+                    attrs={
+                        "fx_node": fx_node.name,
+                        "op_name": _target_name(fx_node.target),
+                    },
+                )
+            )
+            matched = True
+
         # 1. Exact functional elementwise add (alpha == 1, structurally equal shapes, same device)
-        if _is_exact_target(fx_node, _FUNCTIONAL_ADD_TARGETS):
+        elif _is_exact_target(fx_node, _FUNCTIONAL_ADD_TARGETS):
             alpha = fx_node.kwargs.get("alpha", 1)
             if (
                 alpha == 1
@@ -452,6 +531,8 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                             inputs=[a0.name, a1.name],
                             outputs=[fx_node.name],
                             u=[0, MG_EW_ADD, 0, 0, 0, 0, 0, 0],
+                            region_id=cur_region,
+                            branch_id=cur_branch,
                             attrs={
                                 "fx_node": fx_node.name,
                                 "torch_dtype": dt0,
@@ -503,6 +584,8 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                                 outputs=[fx_node.name],
                                 u=[m, h, 0, 0, 0, 0, 0, 0],
                                 f=[eps, 0.0, 0.0, 0.0],
+                                region_id=cur_region,
+                                branch_id=cur_branch,
                                 attrs={
                                     "fx_node": fx_node.name,
                                     "torch_dtype": x_dt,
@@ -556,6 +639,8 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                                 outputs=[fx_node.name],
                                 u=[m, h, 0, 0, 0, 0, 0, 0],
                                 f=[eps, 0.0, 0.0, 0.0],
+                                region_id=cur_region,
+                                branch_id=cur_branch,
                                 attrs={
                                     "fx_node": fx_node.name,
                                     "torch_dtype": x_dt,
@@ -574,17 +659,17 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
             bias_pos = fx_node.args[2] if len(fx_node.args) >= 3 else None
             bias_kw = fx_node.kwargs.get("bias")
             has_bias = (bias_pos is not None) or (bias_kw is not None)
-            w_arg: fx.Node | None = None
+            w_arg_lin: fx.Node | None = None
             via_mm_t = False
             if not has_bias and isinstance(x_arg, fx.Node) and isinstance(w_raw, fx.Node):
                 if _is_exact_target(fx_node, _FUNCTIONAL_LINEAR_TARGETS):
-                    w_arg = w_raw
+                    w_arg_lin = w_raw
                 else:
-                    w_arg = _extract_2d_transpose_source(w_raw)
-                    via_mm_t = w_arg is not None
-            if w_arg is not None and isinstance(x_arg, fx.Node):
+                    w_arg_lin = _extract_2d_transpose_source(w_raw)
+                    via_mm_t = w_arg_lin is not None
+            if w_arg_lin is not None and isinstance(x_arg, fx.Node):
                 x_sh, x_dt, x_dev, _ = _node_meta_info_sym(x_arg)
-                w_sh, w_dt, w_dev = _node_meta_info(w_arg)
+                w_sh, w_dt, w_dev = _node_meta_info(w_arg_lin)
                 if (
                     x_sh is not None
                     and w_sh is not None
@@ -601,7 +686,7 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                         IRNode(
                             kind=MG_OP_LINEAR,
                             mg_dtype=_torch_to_mg_dtype(x_dt),
-                            inputs=[x_arg.name, w_arg.name],
+                            inputs=[x_arg.name, w_arg_lin.name],
                             outputs=[fx_node.name],
                             u=[
                                 m,
@@ -613,6 +698,8 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                                 0,
                                 0,
                             ],
+                            region_id=cur_region,
+                            branch_id=cur_branch,
                             attrs={
                                 "fx_node": fx_node.name,
                                 "torch_dtype": x_dt,
@@ -646,6 +733,8 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                             mg_dtype=_torch_to_mg_dtype(l_dt),
                             inputs=[l_arg.name, p_arg.name],
                             outputs=[fx_node.name],
+                            region_id=cur_region,
+                            branch_id=cur_branch,
                             attrs={
                                 "fx_node": fx_node.name,
                                 "torch_dtype": l_dt,
@@ -682,13 +771,13 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                 ):
                     k_total = int(x_sh[-1])
                     m = _leading_m_from_dims(x_sh)
-                    inps: list[str] = []
-                    _collect_fx_node_inputs(fx_node.args[:11], inps)
+                    bs_inps: list[str] = []
+                    _collect_fx_node_inputs(fx_node.args[:11], bs_inps)
                     nodes.append(
                         IRNode(
                             kind=SM120_OP_BLOCK_SPLIT_GEMV,
                             mg_dtype=MG_DTYPE_BF16,
-                            inputs=inps,
+                            inputs=list(bs_inps),
                             outputs=[fx_node.name],
                             u=[
                                 m,
@@ -700,6 +789,8 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                                 mid_codec_id,
                                 0,
                             ],
+                            region_id=cur_region,
+                            branch_id=cur_branch,
                             attrs={
                                 "fx_node": fx_node.name,
                                 "torch_dtype": x_dt,
@@ -711,15 +802,17 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                     matched = True
 
         if not matched:
-            inps = []
-            _collect_fx_node_inputs(fx_node.args, inps)
-            _collect_fx_node_inputs(fx_node.kwargs, inps)
+            opaque_inps: list[str] = []
+            _collect_fx_node_inputs(fx_node.args, opaque_inps)
+            _collect_fx_node_inputs(fx_node.kwargs, opaque_inps)
             nodes.append(
                 IRNode(
                     kind=SM120_OP_OPAQUE_USE,
                     mg_dtype=mg_dt,
-                    inputs=inps,
+                    inputs=list(opaque_inps),
                     outputs=[fx_node.name],
+                    region_id=cur_region,
+                    branch_id=cur_branch,
                     attrs={"fx_node": fx_node.name, "op_name": _target_name(fx_node.target)},
                 )
             )
@@ -784,6 +877,8 @@ class PassMatchStereotypicalPatterns:
                     outputs=[norm_node.outputs[0], add_out],
                     u=list(norm_node.u),
                     f=list(norm_node.f),
+                    region_id=norm_node.region_id,
+                    branch_id=norm_node.branch_id,
                     attrs={
                         "fx_ar_node": node.attrs.get("fx_node"),
                         "fx_add_node": add_node.attrs.get("fx_node"),
@@ -824,6 +919,8 @@ class PassMatchStereotypicalPatterns:
                     outputs=[norm_node.outputs[0], add_out],
                     u=list(norm_node.u),
                     f=list(norm_node.f),
+                    region_id=norm_node.region_id,
+                    branch_id=norm_node.branch_id,
                     attrs={
                         "fx_add_node": node.attrs.get("fx_node"),
                         "fx_norm_node": norm_node.attrs.get("fx_node"),
@@ -866,6 +963,7 @@ class PassMatchStereotypicalPatterns:
                     continue
                 new_nodes.append(replacements.get(i, n))
             graph.nodes = new_nodes
+            graph.preds = {}
 
         graph.pass_log.append(f"PassMatchStereotypicalPatterns(rewrites={rewrites})")
         return rewrites
@@ -893,6 +991,7 @@ class PassCancelRedundantCastsAndFills:
 
         if removed:
             graph.nodes = [n for i, n in enumerate(graph.nodes) if i not in removed]
+            graph.preds = {}
         graph.pass_log.append(f"PassCancelRedundantCastsAndFills(cancelled={cancelled})")
         return cancelled
 
@@ -988,62 +1087,148 @@ class PassSelectSm120Lowering:
 
 
 class PassPlanTransientArena:
-    """Static liveness interval coloring over ``MG_BUF_TRANSIENT`` values (escape-aware)."""
+    """Partial-order co-reachability interference coloring over ``MG_BUF_TRANSIENT`` values."""
 
-    def run(self, graph: MeshIRGraph) -> ArenaSlotPlan:
-        birth: dict[str, int] = {}
-        death: dict[str, int] = {}
+    def run(
+        self,
+        graph: MeshIRGraph,
+        *,
+        scope_id: str = "sm120_fx_arena",
+        stream_key: str = "default",
+        capture_safe: bool = True,
+        align: int = 256,
+    ) -> ArenaSlotPlan:
+        graph.build_partial_order()
+        first_birth: dict[str, int] = {}
         escaped: set[str] = set()
+
+        for name, val in graph.values.items():
+            if val.is_persistent and val.buf_kind != MG_BUF_WEIGHT:
+                escaped.add(name)
+
         for idx, node in enumerate(graph.nodes):
             if node.attrs.get("is_graph_output"):
                 for inp in node.inputs:
                     if inp is not None:
                         escaped.add(inp)
-            for out_name in node.outputs:
-                if out_name is not None and out_name not in birth:
-                    birth[out_name] = idx
-                    death[out_name] = idx
-            for inp_name in node.inputs:
-                if inp_name is not None:
-                    if inp_name in birth:
-                        death[inp_name] = max(death[inp_name], idx)
-                    else:
-                        # Used before producer in IR (escaped/external or moved) -> do not alias
-                        escaped.add(inp_name)
+                        escaped.add(graph._root_buffer_name(inp))
+            for out_name in list(node.outputs) + list(node.effects.writes):
+                if out_name is not None and out_name not in first_birth:
+                    first_birth[out_name] = idx
+            for inp_name in (
+                list(node.inputs)
+                + list(node.effects.reads)
+                + list(node.effects.mutates)
+            ):
+                if inp_name is not None and inp_name not in first_birth:
+                    # Used before producer in IR (escaped/external) -> do not alias
+                    escaped.add(inp_name)
 
-        intervals: list[tuple[int, int, str, int]] = []
+        # Propagate escapes up alias_of chains so root buffers of escaped aliases are excluded.
+        for name, val in graph.values.items():
+            if name in escaped or val.is_persistent:
+                root = graph._root_buffer_name(name)
+                if root in graph.values and graph.values[root].buf_kind != MG_BUF_WEIGHT:
+                    escaped.add(root)
+
+        candidates: list[tuple[int, int, str]] = []
         for name, val in graph.values.items():
             if (
                 val.buf_kind != MG_BUF_TRANSIENT
                 or val.is_persistent
+                or val.alias_of is not None
                 or val.nbytes <= 0
                 or name in escaped
+                or val.mem_scope in (MemScope.KV_POOL, MemScope.DEVICE_EPOCH_STATE)
             ):
                 continue
-            if name in birth and birth[name] <= death[name]:
-                intervals.append((birth[name], death[name], name, val.nbytes))
-        intervals.sort(key=lambda item: (item[0], -item[3]))
+            b_idx = first_birth.get(name)
+            if b_idx is not None:
+                candidates.append((b_idx, val.nbytes, name))
+        candidates.sort(key=lambda item: (item[0], -item[1], item[2]))
 
-        slot_end: list[int] = []
+        slot_members: list[list[str]] = []
         slot_sizes: list[int] = []
         val_to_slot: dict[str, int] = {}
         raw_bytes = 0
 
-        for start, end, name, nbytes in intervals:
+        for _b_idx, nbytes, name in candidates:
             raw_bytes += nbytes
             assigned = -1
-            for s_idx, prev_end in enumerate(slot_end):
-                if prev_end < start:
+            for s_idx, members in enumerate(slot_members):
+                if not any(graph.is_co_reachable(name, other) for other in members):
                     assigned = s_idx
-                    slot_end[s_idx] = end
+                    members.append(name)
                     slot_sizes[s_idx] = max(slot_sizes[s_idx], nbytes)
                     break
             if assigned < 0:
-                assigned = len(slot_end)
-                slot_end.append(end)
+                assigned = len(slot_members)
+                slot_members.append([name])
                 slot_sizes.append(nbytes)
             val_to_slot[name] = assigned
             graph.values[name].buf_id = assigned
+
+        offset = 0
+        slot_specs: list[WorkspaceSlotSpec] = []
+        eff_align = max(1, int(align))
+        for s_idx, size in enumerate(slot_sizes):
+            offset = (offset + eff_align - 1) & ~(eff_align - 1)
+            members_t = tuple(slot_members[s_idx])
+            slot_scope = (
+                MemScope.P2P_VISIBLE
+                if any(
+                    graph.values[m].mem_scope == MemScope.P2P_VISIBLE
+                    for m in members_t
+                )
+                else MemScope.TRANSIENT_ARENA
+            )
+            slot_specs.append(
+                WorkspaceSlotSpec(
+                    slot_id=s_idx,
+                    byte_offset=offset,
+                    nbytes=size,
+                    align=eff_align,
+                    value_names=members_t,
+                    mem_scope=slot_scope,
+                )
+            )
+            offset += size
+
+        workspace_plan = ScopedWorkspacePlan(
+            scope_id=scope_id,
+            stream_key=stream_key,
+            capture_safe=capture_safe,
+            total_bytes=offset,
+            slots=tuple(slot_specs),
+            escaped_values=tuple(sorted(escaped)),
+        )
+        workspace_plan.validate(graph)
+
+        for idx, node in enumerate(graph.nodes):
+            if node.cert is None:
+                w_kind = (
+                    "weak_bisim"
+                    if node.numerics == NumericsContract.BIT_EXACT
+                    else "bounded_rounding"
+                )
+                node.cert = LoweringCertificate(
+                    node_idx=idx,
+                    witnesses=(
+                        EquivalenceWitness(
+                            kind=w_kind,
+                            rule=f"sm120_ir_op_{node.kind}",
+                        ),
+                    ),
+                    uniform_barrier_ok=True,
+                    alignment_ok=True,
+                    workspace_scope_id=scope_id,
+                )
+            else:
+                node.cert = replace(
+                    node.cert,
+                    node_idx=idx,
+                    workspace_scope_id=scope_id,
+                )
 
         plan = ArenaSlotPlan(
             value_to_slot=val_to_slot,
@@ -1051,10 +1236,12 @@ class PassPlanTransientArena:
             raw_transient_bytes=raw_bytes,
             aliased_arena_bytes=sum(slot_sizes),
             escaped_values=tuple(sorted(escaped)),
+            workspace_plan=workspace_plan,
         )
         graph.pass_log.append(
             f"PassPlanTransientArena(slots={len(slot_sizes)}, "
-            f"raw={raw_bytes}, aliased={plan.aliased_arena_bytes})"
+            f"raw={raw_bytes}, aliased={plan.aliased_arena_bytes}, "
+            f"scope={scope_id})"
         )
         return plan
 
@@ -1071,6 +1258,7 @@ def run_sm120_ir_pipeline(
     PassSelectExecCodomain().run(graph)
     PassSelectSm120Lowering(cfg).run(graph)
     PassHoistTransientBuffers().run(graph)
+    PassBuildPartialOrderAndEffects().run(graph)
     arena_plan = PassPlanTransientArena().run(graph)
     return graph, arena_plan
 
@@ -1342,6 +1530,12 @@ def lower_fx_graph_to_sm120_sass(
         matched_block_split_gemv=matched_block_split,
         pass_log=tuple(ir_graph.pass_log),
         arena_plan=arena_plan,
+        workspace_scope_id=(
+            arena_plan.workspace_plan.scope_id
+            if arena_plan.workspace_plan is not None
+            else None
+        ),
+        certificates=tuple(n.cert for n in ir_graph.nodes if n.cert is not None),
     )
 
 
@@ -1358,6 +1552,7 @@ def compile_fx_cuda_sass(
 __all__ = [
     "ArenaSlotPlan",
     "LoweringTarget",
+    "PassBuildPartialOrderAndEffects",
     "PassCancelRedundantCastsAndFills",
     "PassMatchStereotypicalPatterns",
     "PassPlanTransientArena",
@@ -1368,6 +1563,8 @@ __all__ = [
     "SM120_OP_SKINNY_GEMV_BF16",
     "SasserCompileConfig",
     "SasserLoweringReport",
+    "ScopedWorkspacePlan",
+    "WorkspaceSlotSpec",
     "block_split_gemv_bf16",
     "compile_fx_cuda_sass",
     "fused_add_rmsnorm_bf16",

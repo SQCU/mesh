@@ -9,24 +9,35 @@ from typing import Any, Callable
 
 from .codec_registry import (
     ABI_NAMESPACES,
+    ALG_C0_COMM,
+    ALG_C1_LIFTED,
+    ALG_C2_INTERVAL,
+    ALG_NONE,
     CODEC_DEFINITIONS,
     IDENTITY_BASIS,
     IMPLEMENTATION_PROFILES,
     RAD_FWHT64_BASIS,
     STORAGE_CODEC_TO_CANONICAL,
     CodecDefinition,
+    CollectiveEffect,
     CostParams,
     DataDomain,
+    EffectSpec,
+    EquivalenceWitness,
     ExecCodomain,
     ImplementationProfile,
     KernelScope,
     KVViewMode,
     KVViewSpec,
+    LoweringCertificate,
+    MemScope,
     NoFeasiblePlanError,
+    NumericalProvenance,
     NumericsContract,
     OrthoBasis,
     OrthoKind,
     QualityEvidence,
+    ShardSpec,
     StorageCodec,
     WorkloadContract,
     admit_codec_pair,
@@ -94,6 +105,8 @@ MG_OP_LOOP_GATE_NORM = 83
 MG_OP_MP_NORM_PAIR_CAT = 84
 MG_OP_MOE_GROUPED_WCODEC_PUBLISH = 85
 MG_OP_CROSSING_SUM_SCONV = 86
+MG_OP_CTRL_PAIR_DOWN = 93
+MG_OP_CTRL_UP_GATE_NORM = 94
 
 # Reserved cross-backend MeshIR opcodes (87..92, matching rdma/mesh-graph.h)
 MG_OP_PARALLEL_FORK = 87
@@ -1451,6 +1464,42 @@ class MixedKVPolicy:
 
 
 # ---- Explicit Mesh IR Data Structures ----
+_GLOBAL_FENCE_SCOPES = frozenset({"SYSTEM", "ALL", "GLOBAL", "BARRIER"})
+
+
+def _collectives_share_communicator(c1: CollectiveEffect, c2: CollectiveEffect) -> bool:
+    """Return True iff two CollectiveEffects operate on overlapping communicators."""
+    if c1.group_name and c2.group_name:
+        return c1.group_name == c2.group_name
+    if c1.group_ranks and c2.group_ranks:
+        return bool(set(c1.group_ranks) & set(c2.group_ranks))
+    return (not c1.group_name and not c1.group_ranks) or (
+        not c2.group_name and not c2.group_ranks
+    )
+
+
+def _effective_collective_for_node(node: IRNode) -> CollectiveEffect | None:
+    if node.effects.collective is not None:
+        return node.effects.collective
+    if node.kind in (MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, 1003):
+        ranks = tuple(int(r) for r in node.attrs.get("group_ranks", ()))
+        if not ranks and node.attrs.get("explicit_tp2_p2p"):
+            ranks = (0, 1)
+        gname = str(
+            node.attrs.get("group_name", "tp" if node.attrs.get("explicit_tp2_p2p") else "")
+        )
+        return CollectiveEffect(
+            kind="allreduce",
+            alg_class=ALG_C0_COMM,
+            red_op=int(node.attrs.get("red_op", 0)),
+            group_ranks=ranks,
+            group_name=gname,
+            payload_count=int(node.attrs.get("payload_count", 1)),
+            sync_mode=str(node.attrs.get("sync_mode", "event")),
+        )
+    return None
+
+
 @dataclass
 class IRValue:
     name: str
@@ -1466,12 +1515,21 @@ class IRValue:
     storage_codec: StorageCodec = StorageCodec.BF16
     in_hadamard_basis: bool = False
     basis: OrthoBasis = IDENTITY_BASIS
+    shard: ShardSpec | None = None
+    mem_scope: MemScope = MemScope.LOCAL_HBM
+    tied_param_id: str | None = None
+    provenance: NumericalProvenance | None = None
+    codec_id: str = "bf16"
 
     def __post_init__(self) -> None:
         if self.in_hadamard_basis and self.basis == IDENTITY_BASIS:
             self.basis = RAD_FWHT64_BASIS
         elif not self.in_hadamard_basis and self.basis.is_hadamard:
             self.in_hadamard_basis = True
+        if self.codec_id == "bf16" and self.storage_codec != StorageCodec.BF16:
+            self.codec_id = STORAGE_CODEC_TO_CANONICAL.get(
+                self.storage_codec, self.codec_id
+            )
 
 
 @dataclass
@@ -1484,6 +1542,11 @@ class IRNode:
     f: list[float] = field(default_factory=lambda: [0.0] * 4)
     crossing_spec: tuple[int, int, int, int] | None = None
     attrs: dict[str, Any] = field(default_factory=dict)
+    region_id: int = 0
+    branch_id: int = 0
+    effects: EffectSpec = field(default_factory=EffectSpec)
+    numerics: NumericsContract = NumericsContract.BIT_EXACT
+    cert: LoweringCertificate | None = None
 
 
 @dataclass
@@ -1491,6 +1554,323 @@ class MeshIRGraph:
     nodes: list[IRNode]
     values: dict[str, IRValue]
     pass_log: list[str] = field(default_factory=list)
+    preds: dict[int, frozenset[int]] = field(default_factory=dict)
+
+    def _root_buffer_name(self, val_name: str) -> str:
+        cur = val_name
+        seen: set[str] = set()
+        while cur not in seen:
+            seen.add(cur)
+            val = self.values.get(cur)
+            if val is None or val.alias_of is None:
+                return cur
+            cur = val.alias_of
+        return val_name
+
+    def _node_rw_roots(self, idx: int) -> tuple[set[str], set[str]]:
+        node = self.nodes[idx]
+        reads = [x for x in node.inputs if x is not None] + [
+            x for x in node.effects.reads if x
+        ]
+        writes = [x for x in node.outputs if x is not None] + [
+            x for x in node.effects.writes if x
+        ]
+        mutates = [x for x in node.effects.mutates if x]
+        read_roots = {self._root_buffer_name(x) for x in reads + mutates}
+        write_roots = {self._root_buffer_name(x) for x in writes + mutates}
+        return read_roots, write_roots
+
+    def _fork_structure(
+        self,
+    ) -> tuple[list[tuple[int, int, int]], dict[int, int | None]]:
+        stack: list[tuple[int, int]] = []
+        fork_pairs: list[tuple[int, int, int]] = []
+        enclosing_fork: dict[int, int | None] = {}
+        for i, node in enumerate(self.nodes):
+            if node.kind == MG_OP_PARALLEL_FORK:
+                enclosing_fork[i] = stack[-1][0] if stack else None
+                stack.append((i, node.region_id))
+            elif node.kind == MG_OP_PARALLEL_JOIN:
+                matched_pos: int | None = None
+                if stack:
+                    if node.region_id != 0:
+                        for pos in range(len(stack) - 1, -1, -1):
+                            if stack[pos][1] == node.region_id:
+                                matched_pos = pos
+                                break
+                    if matched_pos is None:
+                        matched_pos = len(stack) - 1
+                if matched_pos is not None:
+                    f_idx, f_reg = stack.pop(matched_pos)
+                    fork_pairs.append((f_idx, i, f_reg))
+                enclosing_fork[i] = stack[-1][0] if stack else None
+            else:
+                enc: int | None = stack[-1][0] if stack else None
+                if node.region_id != 0 and stack:
+                    for f_idx, f_reg in reversed(stack):
+                        if f_reg == node.region_id:
+                            enc = f_idx
+                            break
+                enclosing_fork[i] = enc
+        return fork_pairs, enclosing_fork
+
+    def build_partial_order(self) -> dict[int, frozenset[int]]:
+        """Build exact root-alias-aware causal partial order over nodes."""
+        n_nodes = len(self.nodes)
+        adj_preds: dict[int, set[int]] = {i: set() for i in range(n_nodes)}
+        if n_nodes == 0:
+            self.preds = {}
+            return self.preds
+
+        # 1. SSA def-use & RAW/WAR/WAW root-buffer hazards (via alias_of closure)
+        last_writer: dict[str, int] = {}
+        readers_since_write: dict[str, list[int]] = {}
+        for j in range(n_nodes):
+            read_roots, write_roots = self._node_rw_roots(j)
+            for r in read_roots:
+                lw = last_writer.get(r)
+                if lw is not None and lw != j:
+                    adj_preds[j].add(lw)
+            for r in write_roots:
+                lw = last_writer.get(r)
+                if lw is not None and lw != j:
+                    adj_preds[j].add(lw)
+                for rd in readers_since_write.get(r, ()):
+                    if rd != j:
+                        adj_preds[j].add(rd)
+            for r in read_roots - write_roots:
+                readers_since_write.setdefault(r, []).append(j)
+            for r in write_roots:
+                last_writer[r] = j
+                readers_since_write[r] = []
+
+        # 2. Structured concurrency delimiters (MG_OP_PARALLEL_FORK / MG_OP_PARALLEL_JOIN)
+        fork_pairs, enclosing_fork = self._fork_structure()
+        for f_idx, j_idx, _f_reg in fork_pairs:
+            for k in range(f_idx + 1, j_idx):
+                if enclosing_fork.get(k) == f_idx:
+                    adj_preds[k].add(f_idx)
+                    adj_preds[j_idx].add(k)
+            adj_preds[j_idx].add(f_idx)
+
+            parent_f = enclosing_fork.get(f_idx)
+            parent_b = self.nodes[f_idx].branch_id
+            for p in range(f_idx):
+                if enclosing_fork.get(p) == parent_f and (
+                    parent_f is None
+                    or parent_b == 0
+                    or self.nodes[p].branch_id in (0, parent_b)
+                ):
+                    adj_preds[f_idx].add(p)
+            for q in range(j_idx + 1, n_nodes):
+                if enclosing_fork.get(q) == parent_f and (
+                    parent_f is None
+                    or parent_b == 0
+                    or self.nodes[q].branch_id in (0, parent_b)
+                ):
+                    adj_preds[q].add(j_idx)
+
+        # 3. Fences (fence_scope != "NONE")
+        for f in range(n_nodes):
+            f_scope = (self.nodes[f].effects.fence_scope or "NONE").upper()
+            if f_scope == "NONE":
+                continue
+            enc_f = enclosing_fork.get(f)
+            b_f = self.nodes[f].branch_id
+            is_global = enc_f is None or b_f == 0 or f_scope in _GLOBAL_FENCE_SCOPES
+            for p in range(f):
+                if enclosing_fork.get(p) == enc_f and (
+                    is_global or self.nodes[p].branch_id in (0, b_f)
+                ):
+                    adj_preds[f].add(p)
+            for q in range(f + 1, n_nodes):
+                if enclosing_fork.get(q) == enc_f and (
+                    is_global or self.nodes[q].branch_id in (0, b_f)
+                ):
+                    adj_preds[q].add(f)
+
+        # 4. Ordered collectives on the same group_name / overlapping group_ranks
+        prev_collectives: list[tuple[int, CollectiveEffect]] = []
+        for j in range(n_nodes):
+            c_j = _effective_collective_for_node(self.nodes[j])
+            if c_j is None:
+                continue
+            for i, c_i in prev_collectives:
+                if _collectives_share_communicator(c_i, c_j):
+                    adj_preds[j].add(i)
+            prev_collectives.append((j, c_j))
+
+        self.preds = {k: frozenset(v) for k, v in adj_preds.items()}
+        return self.preds
+
+    def _ensure_preds(self) -> dict[int, frozenset[int]]:
+        if not self.preds or len(self.preds) != len(self.nodes):
+            return self.build_partial_order()
+        return self.preds
+
+    def _transitive_preds(self) -> dict[int, frozenset[int]]:
+        preds = self._ensure_preds()
+        memo: dict[int, frozenset[int]] = {}
+
+        def _reach(node_idx: int, visiting: set[int]) -> frozenset[int]:
+            if node_idx in memo:
+                return memo[node_idx]
+            if node_idx in visiting:
+                return frozenset()
+            visiting.add(node_idx)
+            acc: set[int] = set(preds.get(node_idx, ()))
+            for p in list(acc):
+                acc.update(_reach(p, visiting))
+            visiting.remove(node_idx)
+            res = frozenset(acc)
+            memo[node_idx] = res
+            return res
+
+        for i in range(len(self.nodes)):
+            _reach(i, set())
+        return memo
+
+    def are_independent(self, a: int, b: int) -> bool:
+        """Return True iff `a` and `b` are unordered, write-disjoint, and sync-disjoint."""
+        n_nodes = len(self.nodes)
+        if not (0 <= a < n_nodes and 0 <= b < n_nodes):
+            raise IndexError(f"Node index out of range: a={a}, b={b}, n={n_nodes}")
+        if a == b:
+            return False
+        closure = self._transitive_preds()
+        if a in closure[b] or b in closure[a]:
+            return False
+
+        ra, wa = self._node_rw_roots(a)
+        rb, wb = self._node_rw_roots(b)
+        if (wa & (rb | wb)) or (wb & (ra | wa)):
+            return False
+
+        fa = (self.nodes[a].effects.fence_scope or "NONE").upper()
+        fb = (self.nodes[b].effects.fence_scope or "NONE").upper()
+        if fa != "NONE" and fb != "NONE":
+            return False
+        if fa in _GLOBAL_FENCE_SCOPES or fb in _GLOBAL_FENCE_SCOPES:
+            return False
+
+        ca = _effective_collective_for_node(self.nodes[a])
+        cb = _effective_collective_for_node(self.nodes[b])
+        if ca is not None and cb is not None and _collectives_share_communicator(ca, cb):
+            return False
+        return True
+
+    def _value_birth_and_deaths(
+        self,
+        val_name: str,
+        closure: dict[int, frozenset[int]],
+        fork_pairs: list[tuple[int, int, int]],
+    ) -> tuple[int | None, set[int], bool]:
+        root_target = self._root_buffer_name(val_name)
+        birth: int | None = None
+        deaths: set[int] = set()
+        never_dies = False
+
+        val_obj = self.values.get(val_name)
+        if val_obj is not None and val_obj.is_persistent:
+            never_dies = True
+
+        for idx, node in enumerate(self.nodes):
+            writes = [x for x in node.outputs if x is not None] + [
+                x for x in node.effects.writes if x
+            ]
+            reads = [x for x in node.inputs if x is not None] + [
+                x for x in node.effects.reads if x
+            ]
+            mutates = [x for x in node.effects.mutates if x]
+
+            writes_val = any(
+                x == val_name or self._root_buffer_name(x) == root_target
+                for x in writes + mutates
+            )
+            reads_val = any(
+                x == val_name or self._root_buffer_name(x) == root_target
+                for x in reads + mutates
+            )
+
+            if writes_val:
+                if birth is None:
+                    birth = idx
+                deaths.add(idx)
+            if reads_val:
+                deaths.add(idx)
+                if node.attrs.get("is_graph_output"):
+                    never_dies = True
+
+        if val_obj is not None and val_obj.mem_scope == MemScope.P2P_VISIBLE and not never_dies:
+            if birth is not None and not deaths:
+                deaths.add(birth)
+            # 1) Extend to enclosing JOIN if born or used inside any FORK..JOIN region
+            enclosing_joins = [
+                j_idx
+                for f_idx, j_idx, _ in fork_pairs
+                if any(f_idx < d < j_idx for d in deaths)
+            ]
+            if enclosing_joins:
+                for j_idx in enclosing_joins:
+                    deaths.add(j_idx)
+            else:
+                # 2) Otherwise extend to earliest Retire/fence following all base deaths
+                retire_cands: list[int] = []
+                for idx, node in enumerate(self.nodes):
+                    is_retire = (
+                        node.kind == MG_OP_PARALLEL_JOIN
+                        or (node.effects.fence_scope or "NONE").upper() != "NONE"
+                        or bool(node.attrs.get("p2p_retire"))
+                        or bool(node.attrs.get("retire"))
+                    )
+                    if not is_retire:
+                        continue
+                    if deaths and all(
+                        d == idx or d in closure.get(idx, frozenset())
+                        for d in deaths
+                    ):
+                        retire_cands.append(idx)
+                if not retire_cands:
+                    never_dies = True
+                else:
+                    minimal_retires = {
+                        r
+                        for r in retire_cands
+                        if not any(
+                            other != r and other in closure.get(r, frozenset())
+                            for other in retire_cands
+                        )
+                    }
+                    deaths = minimal_retires
+
+        return birth, deaths, never_dies
+
+    def is_co_reachable(self, val_a: str, val_b: str) -> bool:
+        """Exact partial-order interference: `not (death(a) < birth(b) or death(b) < birth(a))`."""
+        if val_a == val_b:
+            return True
+        closure = self._transitive_preds()
+        fork_pairs, _ = self._fork_structure()
+        birth_a, deaths_a, never_a = self._value_birth_and_deaths(
+            val_a, closure, fork_pairs
+        )
+        birth_b, deaths_b, never_b = self._value_birth_and_deaths(
+            val_b, closure, fork_pairs
+        )
+
+        a_before_b = (
+            not never_a
+            and birth_b is not None
+            and bool(deaths_a)
+            and all(d in closure.get(birth_b, frozenset()) for d in deaths_a)
+        )
+        b_before_a = (
+            not never_b
+            and birth_a is not None
+            and bool(deaths_b)
+            and all(d in closure.get(birth_a, frozenset()) for d in deaths_b)
+        )
+        return not (a_before_b or b_before_a)
 
     def users_of(self, val_name: str) -> list[int]:
         return [i for i, n in enumerate(self.nodes) if val_name in n.inputs]
@@ -1926,6 +2306,8 @@ class PassFuseSoftcapAndActivations:
 
             changed = True
             while changed:
+                if cur_out is None:
+                    break
                 changed = False
                 users = [u for u in graph.users_of(cur_out) if u not in removed]
                 if len(users) != 1:
@@ -2088,8 +2470,90 @@ class PassCSEAndFuseNormPairCat:
                 if not (n.kind == MG_OP_MP_NORM and n.outputs and n.outputs[0] not in used)
             ]
 
-        graph.pass_log.append(f"PassCSEAndFuseNormPairCat(cse={cse_hits}, fused={fused_pairs})")
-        return cse_hits + fused_pairs
+        # 4. Fuse MG_OP_MP_NORM_PAIR_CAT(dest, msg) -> MG_OP_LINEAR(pair, W_down) into MG_OP_CTRL_PAIR_DOWN (M==1)
+        use_cnt: dict[str, int] = {}
+        for node in graph.nodes:
+            for inp in node.inputs:
+                if inp is not None:
+                    use_cnt[inp] = use_cnt.get(inp, 0) + 1
+                    if inp in graph.values:
+                        base = graph.values[inp].alias_of
+                        if base is not None:
+                            use_cnt[base] = use_cnt.get(base, 0) + 1
+
+        pair_prod: dict[str, int] = {}
+        for i, node in enumerate(graph.nodes):
+            if node.kind == MG_OP_MP_NORM_PAIR_CAT and node.outputs and node.outputs[0] is not None:
+                pair_prod[node.outputs[0]] = i
+
+        ctrl_down_fused = 0
+        dead_idx: set[int] = set()
+        for i, node in enumerate(graph.nodes):
+            if node.kind != MG_OP_LINEAR or len(node.inputs) < 2 or not node.outputs:
+                continue
+            p_nm = node.inputs[0]
+            if p_nm not in pair_prod or use_cnt.get(p_nm, 0) != 1:
+                continue
+            pi = pair_prod[p_nm]
+            pn = graph.nodes[pi]
+            M, R, K = int(node.u[0]), int(node.u[1]), int(node.u[2])
+            D = int(pn.u[1])
+            if (
+                M == 1 and int(pn.u[0]) == 1 and K == 2 * D and (D % 4 == 0)
+                and R <= 128 and node.mg_dtype == MG_DTYPE_BF16 and pn.mg_dtype == MG_DTYPE_BF16
+            ):
+                node.kind = MG_OP_CTRL_PAIR_DOWN
+                node.inputs = [pn.inputs[0], pn.inputs[1], node.inputs[1]]
+                node.u = [1, R, D, 0, 0, 0, 0, 0]
+                node.f = [float(pn.f[0]), 0.0, 0.0, 0.0]
+                dead_idx.add(pi)
+                ctrl_down_fused += 1
+
+        # 5. Fuse MG_OP_LINEAR(h, W_gf) -> MG_OP_LOOP_GATE_NORM(dest, msg, gain_alias, forget_alias, nw)
+        #    into MG_OP_CTRL_UP_GATE_NORM(dest, msg, h, W_gf, nw) for M==1!
+        lin_prod: dict[str, int] = {}
+        for i, node in enumerate(graph.nodes):
+            if i not in dead_idx and node.kind == MG_OP_LINEAR and node.outputs and node.outputs[0] is not None:
+                lin_prod[node.outputs[0]] = i
+
+        ctrl_up_fused = 0
+        for i, node in enumerate(graph.nodes):
+            if node.kind != MG_OP_LOOP_GATE_NORM or len(node.inputs) < 5 or not node.outputs:
+                continue
+            dest_nm, msg_nm, g_nm, f_nm, nw_nm = node.inputs[:5]
+            if g_nm not in graph.values or f_nm not in graph.values:
+                continue
+            gv, fv = graph.values[g_nm], graph.values[f_nm]
+            if gv.alias_of is None or gv.alias_of != fv.alias_of:
+                continue
+            gf_nm = gv.alias_of
+            if gf_nm not in lin_prod or use_cnt.get(gf_nm, 0) != 2:
+                continue
+            li = lin_prod[gf_nm]
+            ln = graph.nodes[li]
+            M, D = int(node.u[0]), int(node.u[1])
+            lM, lN, lK = int(ln.u[0]), int(ln.u[1]), int(ln.u[2])
+            if (
+                M == 1 and lM == 1 and lN == 2 * D and (D % 4 == 0) and D <= 7680
+                and lK <= 64 and (lK % 4 == 0)
+                and gv.alias_byte_off == 0 and fv.alias_byte_off == D * 2
+                and node.mg_dtype == MG_DTYPE_BF16 and ln.mg_dtype == MG_DTYPE_BF16
+            ):
+                node.kind = MG_OP_CTRL_UP_GATE_NORM
+                node.inputs = [dest_nm, msg_nm, ln.inputs[0], ln.inputs[1], nw_nm]
+                node.u = [1, D, lK, ctrl_up_fused & 15, 0, 0, 0, 0]
+                dead_idx.add(li)
+                ctrl_up_fused += 1
+
+        if dead_idx:
+            graph.nodes = [n for i, n in enumerate(graph.nodes) if i not in dead_idx]
+
+        total = cse_hits + fused_pairs + ctrl_down_fused + ctrl_up_fused
+        graph.pass_log.append(
+            f"PassCSEAndFuseNormPairCat(cse={cse_hits}, fused={fused_pairs}, "
+            f"ctrl_down={ctrl_down_fused}, ctrl_up={ctrl_up_fused})"
+        )
+        return total
 
 
 class PassSelectExecCodomain:
@@ -2144,6 +2608,38 @@ class PassSelectExecCodomain:
         return resolved
 
 
+class PassBuildPartialOrderAndEffects:
+    """Infers missing EffectSpecs on IR nodes and computes the causal partial order."""
+
+    def run(self, graph: MeshIRGraph) -> int:
+        for node in graph.nodes:
+            if node.effects == EffectSpec():
+                reads = tuple(x for x in node.inputs if x is not None)
+                writes = tuple(x for x in node.outputs if x is not None)
+                mutates = tuple(str(x) for x in node.attrs.get("mutates", ()) if x)
+                fence = str(
+                    node.attrs.get(
+                        "fence_scope",
+                        "P2P_RETIRE" if node.attrs.get("p2p_retire") else "NONE",
+                    )
+                )
+                coll = _effective_collective_for_node(node)
+                if reads or writes or mutates or fence != "NONE" or coll is not None:
+                    node.effects = EffectSpec(
+                        reads=reads,
+                        writes=writes,
+                        mutates=mutates,
+                        fence_scope=fence,
+                        collective=coll,
+                    )
+        preds = graph.build_partial_order()
+        edges = sum(len(p) for p in preds.values())
+        graph.pass_log.append(
+            f"PassBuildPartialOrderAndEffects(nodes={len(graph.nodes)}, edges={edges})"
+        )
+        return edges
+
+
 class PassHoistTransientBuffers:
     """Marks all non-persistent intermediate activations as MG_BUF_TRANSIENT so libmesh-graph.dylib's
     wave-aware plan_transient_aliasing packs them onto a shared MTLHeap safely under MTLDispatchTypeConcurrent."""
@@ -2173,6 +2669,8 @@ class PassHoistTransientBuffers:
             if name not in referenced:
                 continue
             val.buf_kind = MG_BUF_TRANSIENT
+            if val.mem_scope == MemScope.LOCAL_HBM:
+                val.mem_scope = MemScope.TRANSIENT_ARENA
             hoisted += 1
 
         graph.pass_log.append(f"PassHoistTransientBuffers(hoisted={hoisted})")
@@ -2203,4 +2701,15 @@ def run_numerics_ir_pipeline(
     PassSelectExecCodomain().run(graph)
     if enable_transient_heap:
         PassHoistTransientBuffers().run(graph)
+    PassBuildPartialOrderAndEffects().run(graph)
     return graph
+
+
+from .compiled_plan import (  # noqa: E402, F401
+    CompiledOpPlan,
+    EntrypointKind,
+    ScopedWorkspaceOwner,
+    ScopedWorkspacePlan,
+    WorkspaceSlotSpec,
+    build_compiled_op_plan,
+)

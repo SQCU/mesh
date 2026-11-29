@@ -13,6 +13,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 from types import MappingProxyType
+from typing import Any
+
+# Algebraic collective classes matching rdma/mesh-call.h & algebra.py
+ALG_NONE = 0
+ALG_C0_COMM = 1
+ALG_C1_LIFTED = 2
+ALG_C2_INTERVAL = 3
 
 
 class NoFeasiblePlanError(RuntimeError):
@@ -237,6 +244,91 @@ class WorkloadContract:
     mandatory_features: tuple[str, ...] = ()
     allow_bf16_auto: bool = False
     allow_degraded_fallback: bool = False
+
+
+class MemScope(str, Enum):
+    """Explicit memory scope / visibility domain for MeshIR values and slots."""
+
+    LOCAL_HBM = "local_hbm"
+    TRANSIENT_ARENA = "transient_arena"
+    KV_POOL = "kv_pool"
+    P2P_VISIBLE = "p2p_visible"
+    DEVICE_EPOCH_STATE = "device_epoch_state"
+
+
+@dataclass(frozen=True)
+class ShardSpec:
+    """Tensor/expert sharding layout for an IR value."""
+
+    tp_size: int = 1
+    tp_rank: int = 0
+    ep_size: int = 1
+    ep_rank: int = 0
+    axis: int = -1
+    local_start: int = 0
+    local_count: int = 0
+
+
+@dataclass(frozen=True)
+class NumericalProvenance:
+    """Tracks whether an IR value/weight originates from true FP32 or BF16 downcast."""
+
+    source_dtype: str = "bf16"
+    has_bf16_downcast: bool = True
+    artifact_digest: str = ""
+    evidence_id: str = ""
+
+    @property
+    def is_fp32_true(self) -> bool:
+        """True iff originating directly from FP32 with zero BF16 downcast."""
+        return self.source_dtype == "fp32" and not self.has_bf16_downcast
+
+
+@dataclass(frozen=True)
+class CollectiveEffect:
+    """Structured collective side-effect descriptor attached to an IR node."""
+
+    kind: str
+    alg_class: int = ALG_C0_COMM
+    red_op: int | str = 0
+    group_ranks: tuple[int, ...] = ()
+    group_name: str = ""
+    payload_count: int = 1
+    sync_mode: str = "event"
+
+
+@dataclass(frozen=True)
+class EffectSpec:
+    """Memory read/write/mutation, fence, and collective effect signature."""
+
+    reads: tuple[str, ...] = ()
+    writes: tuple[str, ...] = ()
+    mutates: tuple[str, ...] = ()
+    fence_scope: str = "NONE"
+    collective: CollectiveEffect | None = None
+
+
+@dataclass(frozen=True)
+class EquivalenceWitness:
+    """Formal equivalence or numerical-refinement witness for a rewrite."""
+
+    kind: str
+    rule: str
+    achieved_snr_db: float = 52.0
+    eps_kl: float = 0.0
+    cast_points: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class LoweringCertificate:
+    """Verifiable per-node lowering certificate emitted by MeshIR passes."""
+
+    node_idx: int
+    witnesses: tuple[EquivalenceWitness, ...] = ()
+    uniform_barrier_ok: bool = True
+    p2p_sync_cert: dict[str, Any] | None = None
+    alignment_ok: bool = True
+    workspace_scope_id: str | None = None
 
 
 ABI_NAMESPACES: tuple[str, ...] = (
