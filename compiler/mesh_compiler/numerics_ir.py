@@ -1,0 +1,1670 @@
+# Numerics IR, Apple Silicon M5 Roofline/Pareto Codec Selector, and IR Optimization Passes.
+# Shared codec & execution codomain algebra matching C++ rdma/mesh-wcodec.h, mesh-kvcodec.h,
+# and rdma/mesh-graph.h (MG_BUF_TRANSIENT=4, MG_OP_WCODEC_LINEAR=67 .. MG_OP_STOCHASTIC_SAMPLE_VERIFY=78).
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum, IntEnum
+import math
+from typing import Any, Callable
+
+# ---- Buffer, dtype, wire, and op constants matching rdma/mesh-graph.h ----
+MG_BUF_WEIGHT = 0
+MG_BUF_ARENA = 1
+MG_BUF_STATE = 2
+MG_BUF_VIEW = 3
+MG_BUF_TRANSIENT = 4
+
+MG_DTYPE_BF16 = 0
+MG_DTYPE_F16 = 1
+MG_DTYPE_F32 = 2
+MG_DTYPE_I32 = 3
+MG_DTYPE_U32 = 4
+
+MG_WIRE_BF16 = 0
+MG_WIRE_F32 = 1
+MG_WIRE_GATHER = 2
+MG_WIRE_HAD8 = 3
+MG_WIRE_HAD8_GATHER = 4
+MG_WIRE_AUTO = 5
+
+MG_OP_EMBEDDING = 1
+MG_OP_LINEAR = 2
+MG_OP_LINEAR_PUBLISH = 3
+MG_OP_CROSSING_SUM_NORM = 4
+MG_OP_RMS_NORM = 5
+MG_OP_HEAD_NORM_ROPE = 6
+MG_OP_KV_SDPA_DECODE = 7
+MG_OP_GATE_UP_ACT = 8
+MG_OP_PLE_GATE = 9
+MG_OP_ELEMENTWISE = 10
+MG_OP_VOCAB_ARGMAX = 11
+MG_OP_ALLREDUCE = 12
+MG_OP_CONCAT = 13
+MG_OP_SPEC_VERIFY_COMMIT = 14
+MG_OP_WRITE_TOK_SLOT = 15
+MG_OP_MP_NORM = 18
+
+# New SRAM-amortized weight/KV/wire/routing/speculation ops (67..78)
+MG_OP_WCODEC_LINEAR = 67
+MG_OP_WCODEC_LINEAR_PUBLISH = 68
+MG_OP_BLOCK_SPLIT_PACK = 69
+MG_OP_MOE_GROUPED_WCODEC = 70
+MG_OP_ACT_WIRE_CODEC = 71
+MG_OP_WIRE_TO_WCODEC_ACT = 72
+MG_OP_KV_COMPRESSED_STORE = 73
+MG_OP_PAGED_MIXED_ATTENTION = 74
+MG_OP_SCONV_UPDATE = 75
+MG_OP_ATTN_RES_MIX = 76
+MG_OP_ROUTER_SUBSPACE_ALLREDUCE = 77
+MG_OP_STOCHASTIC_SAMPLE_VERIFY = 78
+
+# Inkling-2 specialized Metal 4 ops (82..83)
+MG_OP_INKLING2_QKVR_PREP = 82
+MG_OP_LOOP_GATE_NORM = 83
+
+MG_EW_ADD = 0
+MG_EW_MUL = 1
+MG_EW_SCALE = 2
+MG_EW_ADD_SCALE = 3
+MG_EW_GELU = 4
+MG_EW_SILU = 5
+MG_EW_RELU = 6
+MG_EW_COPY = 7
+MG_EW_MUL_SLICE = 8
+MG_EW_RES_SCALE = 9
+MG_EW_TANH = 10
+MG_EW_SOFTCAP = 11
+
+
+# ---- Shared Codec, Execution Codomain, and Data Domain Enums ----
+class StorageCodec(IntEnum):
+    BF16 = 0
+    HAD_INT4 = 1
+    SEL2_HAD_INT4 = 2
+    HAD_INT6 = 3
+    HAD_INT8 = 4
+    LUT4_16 = 5
+    NVFP4 = 6
+    MXFP8 = 7
+    RVQ_27B = 8
+    BS46 = 9
+    TURBOQUANT_4B = 10
+    INT4_RHT_ZP = 11
+    SEL2_HAD_INT6 = 12
+    ROUTER_SUBSPACE_4B = 13
+    ROUTER_SUBSPACE_6B = 14
+
+
+class ExecCodomain(IntEnum):
+    AUTO = 0
+    SIMD_GEMV = 1
+    MPP_I8 = 2
+    MPP_F16 = 3
+    ADC_LUT = 4
+
+
+class DataDomain(str, Enum):
+    WEIGHT = "weight"
+    RESIDUAL_ACT = "residual_act"
+    KV_HOT = "kv_hot"
+    KV_COLD = "kv_cold"
+    ROUTER_ACT = "router_act"
+    WIRE_COMM = "wire_comm"
+
+
+HADAMARD_CODECS: frozenset[StorageCodec] = frozenset({
+    StorageCodec.HAD_INT4,
+    StorageCodec.SEL2_HAD_INT4,
+    StorageCodec.HAD_INT6,
+    StorageCodec.HAD_INT8,
+    StorageCodec.BS46,
+    StorageCodec.INT4_RHT_ZP,
+    StorageCodec.SEL2_HAD_INT6,
+})
+
+MPP_I8_CODECS: frozenset[StorageCodec] = frozenset({
+    StorageCodec.HAD_INT4,
+    StorageCodec.HAD_INT6,
+    StorageCodec.HAD_INT8,
+})
+
+MPP_F16_CODECS: frozenset[StorageCodec] = frozenset({
+    StorageCodec.BF16,
+    StorageCodec.SEL2_HAD_INT4,
+    StorageCodec.LUT4_16,
+    StorageCodec.NVFP4,
+    StorageCodec.MXFP8,
+    StorageCodec.RVQ_27B,
+    StorageCodec.BS46,
+    StorageCodec.TURBOQUANT_4B,
+    StorageCodec.INT4_RHT_ZP,
+    StorageCodec.SEL2_HAD_INT6,
+})
+
+CODEC_BPE: dict[StorageCodec, float] = {
+    StorageCodec.BF16: 16.00,
+    StorageCodec.HAD_INT4: 4.25,
+    StorageCodec.SEL2_HAD_INT4: 5.00,
+    StorageCodec.HAD_INT6: 6.25,
+    StorageCodec.HAD_INT8: 8.25,
+    StorageCodec.LUT4_16: 4.00,
+    StorageCodec.NVFP4: 4.50,
+    StorageCodec.MXFP8: 8.25,
+    StorageCodec.RVQ_27B: 3.75,
+    StorageCodec.BS46: 5.25,
+    StorageCodec.TURBOQUANT_4B: 4.25,
+    StorageCodec.INT4_RHT_ZP: 4.50,
+    StorageCodec.SEL2_HAD_INT6: 7.00,
+    StorageCodec.ROUTER_SUBSPACE_4B: 5.00,
+    StorageCodec.ROUTER_SUBSPACE_6B: 7.00,
+}
+
+CODEC_SNR_DB: dict[StorageCodec, float] = {
+    StorageCodec.BF16: 52.0,
+    StorageCodec.HAD_INT4: 19.4,
+    StorageCodec.SEL2_HAD_INT4: 22.8,
+    StorageCodec.HAD_INT6: 31.9,
+    StorageCodec.HAD_INT8: 39.7,
+    StorageCodec.LUT4_16: 21.0,
+    StorageCodec.NVFP4: 22.5,
+    StorageCodec.MXFP8: 34.0,
+    StorageCodec.RVQ_27B: 18.8,
+    StorageCodec.BS46: 27.5,
+    StorageCodec.TURBOQUANT_4B: 21.8,
+    StorageCodec.INT4_RHT_ZP: 22.0,
+    StorageCodec.SEL2_HAD_INT6: 34.5,
+    StorageCodec.ROUTER_SUBSPACE_4B: 23.0,
+    StorageCodec.ROUTER_SUBSPACE_6B: 33.0,
+}
+
+
+# ---- Calibrated Apple Silicon M5 (M5 Ultra / M5 Max / M4 Pro) Hardware Roofline ----
+@dataclass(frozen=True)
+class AS5KernelSpec:
+    name: str
+    codec: StorageCodec
+    exec_codomain: ExecCodomain
+    domains: tuple[DataDomain, ...]
+    bpe_storage: float
+    bpe_act: float
+    peak_tflops: float
+    bw_gbs: float
+    enc_gbs: float
+    dec_gbs: float
+    alpha_enc_us: float
+    alpha_dec_us: float
+    alpha_launch_us: float
+    kl_weight: float
+    kl_act: float
+    kl_kv: float
+    kl_router: float
+    snr_db: float
+    requires_aot: bool = False
+    hdr_bytes_fixed: float = 0.0
+    supports_had_passthrough: bool = False
+
+    def kl_for_domain(self, domain: DataDomain) -> float:
+        if domain == DataDomain.WEIGHT:
+            return self.kl_weight
+        if domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
+            return self.kl_kv
+        if domain == DataDomain.ROUTER_ACT:
+            return self.kl_router
+        return self.kl_act
+
+    def linear_time_us(
+        self,
+        m: int,
+        n: int,
+        k: int,
+        *,
+        slack_us: float = 0.0,
+        skip_had_enc: bool = False,
+    ) -> float:
+        flops = 2.0 * float(m) * float(n) * float(k)
+        # Small-M SIMD_GEMV is bandwidth-bound; large-M uses NAX MPP.
+        eff_tf = self.peak_tflops if m > 8 else min(self.peak_tflops, max(4.0, self.peak_tflops * 0.25))
+        t_comp = (flops / (eff_tf * 1e12)) * 1e6 if eff_tf > 0.0 else 1e9
+        w_bytes = float(n) * float(k) * (self.bpe_storage / 8.0)
+        a_bytes = float(m) * float(k) * (self.bpe_act / 8.0)
+        o_bytes = float(m) * float(n) * 2.0
+        t_mem = ((w_bytes + a_bytes + o_bytes) / (self.bw_gbs * 1e9)) * 1e6
+        # Fused register/SRAM-amortized weight unpack eliminates BF16 HBM writeback present in standalone dec_gbs.
+        fused_dec_gbs = self.dec_gbs * (1.0 + self.bpe_storage / 16.0)
+        t_dec = ((w_bytes / (fused_dec_gbs * 1e9)) * 1e6) if fused_dec_gbs > 0.0 else 0.0
+        if skip_had_enc and self.supports_had_passthrough:
+            t_enc = 0.0
+        elif self.enc_gbs > 0.0 and not self.requires_aot and self.bpe_act < 16.0:
+            a_bf16_bytes = float(m) * float(k) * 2.0
+            t_enc = self.alpha_enc_us + (a_bf16_bytes / (self.enc_gbs * 1e9)) * 1e6
+        else:
+            t_enc = 0.0
+        exposed_enc = max(0.0, t_enc - slack_us)
+        return self.alpha_launch_us + exposed_enc + max(t_comp, t_mem, t_dec)
+
+    def kv_time_us(
+        self,
+        bs: int,
+        q_len: int,
+        kv_len: int,
+        n_q: int,
+        n_kv: int,
+        head_dim: int,
+        *,
+        is_hot: bool = False,
+        slack_us: float = 0.0,
+    ) -> float:
+        flops = 4.0 * float(bs) * float(n_q) * float(q_len) * float(kv_len) * float(head_dim)
+        t_comp = (flops / (self.peak_tflops * 1e12)) * 1e6 if self.peak_tflops > 0.0 else 1e9
+        q_tiles = max(1, (q_len + 3) // 4) if q_len > 1 else 1
+        # K and V both stored (factor 2) unless K=V; fused SRAM/ADC_LUT decode avoids BF16 HBM writeback.
+        kv_elems = 2.0 * float(bs) * float(n_kv) * float(kv_len) * float(head_dim)
+        kv_bytes = kv_elems * (self.bpe_storage / 8.0) * q_tiles
+        qo_bytes = 2.0 * float(bs) * float(n_q) * float(q_len) * float(head_dim) * 2.0
+        t_mem = ((kv_bytes + qo_bytes) / (self.bw_gbs * 1e9)) * 1e6
+        fused_dec_gbs = self.dec_gbs * (1.0 + self.bpe_storage / 16.0)
+        t_dec = ((kv_bytes / (fused_dec_gbs * 1e9)) * 1e6) if fused_dec_gbs > 0.0 else 0.0
+        # Hot KV pays online write-encode cost for newly appended tokens; cold KV amortizes encode across many decode steps.
+        if is_hot and self.enc_gbs > 0.0:
+            new_kv_bf16 = 2.0 * float(bs) * float(n_kv) * float(max(1, q_len)) * float(head_dim) * 2.0
+            t_enc = self.alpha_enc_us + (new_kv_bf16 / (self.enc_gbs * 1e9)) * 1e6
+        else:
+            t_enc = 0.0
+        exposed_enc = max(0.0, t_enc - slack_us)
+        return self.alpha_launch_us + exposed_enc + max(t_comp, t_mem, t_dec)
+
+    def comm_time_us(
+        self,
+        n_elems: int,
+        link_gbps: float,
+        *,
+        slack_us: float = 0.0,
+        pipelined: bool = True,
+    ) -> float:
+        bf16_bytes = float(n_elems) * 2.0
+        t_enc = (
+            (self.alpha_enc_us + (bf16_bytes / (self.enc_gbs * 1e9)) * 1e6)
+            if self.enc_gbs > 0.0
+            else 0.0
+        )
+        t_dec = (
+            (self.alpha_dec_us + (bf16_bytes / (self.dec_gbs * 1e9)) * 1e6)
+            if self.dec_gbs > 0.0
+            else 0.0
+        )
+        wire_bytes = self.hdr_bytes_fixed + bf16_bytes * (self.bpe_storage / 16.0)
+        # link_gbps is in Gbps (gigabits/sec) -> bytes/us = (link_gbps * 1e9 / 8) / 1e6 = link_gbps * 125.0
+        t_wire = wire_bytes / (max(link_gbps, 1.0) * 125.0)
+        exposed_enc = max(0.0, t_enc - slack_us)
+        if pipelined:
+            return exposed_enc + max(t_wire, t_dec)
+        return exposed_enc + t_wire + t_dec
+
+    def time_us(
+        self,
+        domain: DataDomain,
+        shape: tuple[int, ...],
+        *,
+        link_gbps: float = 80.0,
+        slack_us: float = 0.0,
+        skip_had_enc: bool = False,
+        pipelined: bool = True,
+    ) -> float:
+        if domain == DataDomain.WEIGHT:
+            if len(shape) == 3:
+                m, n, k = int(shape[0]), int(shape[1]), int(shape[2])
+            elif len(shape) == 2:
+                m, n, k = 1, int(shape[0]), int(shape[1])
+            else:
+                raise ValueError(f"WEIGHT domain expects (M, N, K) or (N, K), got {shape}")
+            return self.linear_time_us(m, n, k, slack_us=slack_us, skip_had_enc=skip_had_enc)
+        if domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
+            if len(shape) == 6:
+                bs, q_len, kv_len, n_q, n_kv, head_dim = (int(x) for x in shape)
+            elif len(shape) == 4:
+                bs, kv_len, n_kv, head_dim = (int(x) for x in shape)
+                q_len, n_q = 1, n_kv * 4
+            elif len(shape) == 2:
+                kv_len, head_dim = int(shape[0]), int(shape[1])
+                bs, q_len, n_q, n_kv = 1, 1, 16, 4
+            else:
+                raise ValueError(f"KV domain expects 6-, 4-, or 2-tuple shape, got {shape}")
+            return self.kv_time_us(
+                bs, q_len, kv_len, n_q, n_kv, head_dim,
+                is_hot=(domain == DataDomain.KV_HOT),
+                slack_us=slack_us,
+            )
+        n_elems = math.prod(int(x) for x in shape)
+        return self.comm_time_us(n_elems, link_gbps, slack_us=slack_us, pipelined=pipelined)
+
+
+def _scale_registry(
+    base: tuple[AS5KernelSpec, ...],
+    *,
+    name_prefix: str,
+    bw_gbs: float,
+    compute_scale: float,
+    codec_scale: float,
+) -> tuple[AS5KernelSpec, ...]:
+    out: list[AS5KernelSpec] = []
+    for s in base:
+        out.append(
+            AS5KernelSpec(
+                name=f"{name_prefix}_{s.name}",
+                codec=s.codec,
+                exec_codomain=s.exec_codomain,
+                domains=s.domains,
+                bpe_storage=s.bpe_storage,
+                bpe_act=s.bpe_act,
+                peak_tflops=round(s.peak_tflops * compute_scale, 2),
+                bw_gbs=bw_gbs,
+                enc_gbs=round(s.enc_gbs * codec_scale, 2) if s.enc_gbs > 0.0 else 0.0,
+                dec_gbs=round(s.dec_gbs * codec_scale, 2) if s.dec_gbs > 0.0 else 0.0,
+                alpha_enc_us=s.alpha_enc_us,
+                alpha_dec_us=s.alpha_dec_us,
+                alpha_launch_us=s.alpha_launch_us,
+                kl_weight=s.kl_weight,
+                kl_act=s.kl_act,
+                kl_kv=s.kl_kv,
+                kl_router=s.kl_router,
+                snr_db=s.snr_db,
+                requires_aot=s.requires_aot,
+                hdr_bytes_fixed=s.hdr_bytes_fixed,
+                supports_had_passthrough=s.supports_had_passthrough,
+            )
+        )
+    return tuple(out)
+
+
+# Measured Apple M5 Max baseline (40-core NAX GPU, 546 GB/s unified memory).
+# Direct measurements from metal-microbench/had_int8_metal/pareto_codec_selector.h:
+#   had_int8:         enc 238.3 GB/s, dec 262.1 GB/s, kl_act 0.00103, kl_kv 0.00083
+#   had_int6_pk:      enc 117.4 GB/s, dec 231.9 GB/s, kl_act 0.00420, kl_kv 0.00150
+#   rvq4_lut2s:       enc   2.0 GB/s, dec 551.8 GB/s, kl_act 0.03000, kl_kv 0.01176
+#   kalomaze_27b_adc: enc   2.0 GB/s, dec 810.3 GB/s, kl_act 0.02500, kl_kv 0.00633
+AS5_M5_MAX_REGISTRY: tuple[AS5KernelSpec, ...] = (
+    AS5KernelSpec(
+        name="bf16",
+        codec=StorageCodec.BF16,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(
+            DataDomain.WEIGHT,
+            DataDomain.RESIDUAL_ACT,
+            DataDomain.KV_HOT,
+            DataDomain.KV_COLD,
+            DataDomain.ROUTER_ACT,
+            DataDomain.WIRE_COMM,
+        ),
+        bpe_storage=16.00,
+        bpe_act=16.00,
+        peak_tflops=54.0,
+        bw_gbs=546.0,
+        enc_gbs=0.0,
+        dec_gbs=0.0,
+        alpha_enc_us=0.0,
+        alpha_dec_us=0.0,
+        alpha_launch_us=2.0,
+        kl_weight=0.0,
+        kl_act=0.0,
+        kl_kv=0.0,
+        kl_router=0.0,
+        snr_db=52.0,
+        requires_aot=False,
+    ),
+    AS5KernelSpec(
+        name="had_int8",
+        codec=StorageCodec.HAD_INT8,
+        exec_codomain=ExecCodomain.MPP_I8,
+        domains=(
+            DataDomain.WEIGHT,
+            DataDomain.RESIDUAL_ACT,
+            DataDomain.KV_HOT,
+            DataDomain.KV_COLD,
+            DataDomain.WIRE_COMM,
+        ),
+        bpe_storage=8.25,
+        bpe_act=8.25,
+        peak_tflops=92.0,
+        bw_gbs=546.0,
+        enc_gbs=238.3,
+        dec_gbs=262.1,
+        alpha_enc_us=3.0,
+        alpha_dec_us=3.0,
+        alpha_launch_us=2.2,
+        kl_weight=0.00030,
+        kl_act=0.00103,
+        kl_kv=0.00083,
+        kl_router=0.00450,
+        snr_db=39.7,
+        requires_aot=False,
+        supports_had_passthrough=True,
+    ),
+    AS5KernelSpec(
+        name="had_int6_pk",
+        codec=StorageCodec.HAD_INT6,
+        exec_codomain=ExecCodomain.MPP_I8,
+        domains=(
+            DataDomain.WEIGHT,
+            DataDomain.RESIDUAL_ACT,
+            DataDomain.KV_HOT,
+            DataDomain.KV_COLD,
+            DataDomain.WIRE_COMM,
+        ),
+        bpe_storage=6.25,
+        bpe_act=8.00,
+        peak_tflops=78.0,
+        bw_gbs=546.0,
+        enc_gbs=117.4,
+        dec_gbs=231.9,
+        alpha_enc_us=3.0,
+        alpha_dec_us=3.0,
+        alpha_launch_us=2.2,
+        kl_weight=0.00100,
+        kl_act=0.00420,
+        kl_kv=0.00150,
+        kl_router=0.01200,
+        snr_db=31.9,
+        requires_aot=False,
+        supports_had_passthrough=True,
+    ),
+    AS5KernelSpec(
+        name="had_int4_pk",
+        codec=StorageCodec.HAD_INT4,
+        exec_codomain=ExecCodomain.MPP_I8,
+        domains=(DataDomain.WEIGHT, DataDomain.KV_COLD),
+        bpe_storage=4.25,
+        bpe_act=8.00,
+        peak_tflops=86.0,
+        bw_gbs=546.0,
+        enc_gbs=148.0,
+        dec_gbs=380.0,
+        alpha_enc_us=3.0,
+        alpha_dec_us=2.5,
+        alpha_launch_us=2.2,
+        kl_weight=0.00450,
+        kl_act=0.01200,
+        kl_kv=0.00480,
+        kl_router=0.03500,
+        snr_db=19.4,
+        requires_aot=False,
+        supports_had_passthrough=True,
+    ),
+    AS5KernelSpec(
+        name="sel2_had_int4",
+        codec=StorageCodec.SEL2_HAD_INT4,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.WEIGHT, DataDomain.KV_COLD),
+        bpe_storage=5.00,
+        bpe_act=16.00,
+        peak_tflops=52.0,
+        bw_gbs=546.0,
+        enc_gbs=120.0,
+        dec_gbs=295.0,
+        alpha_enc_us=3.5,
+        alpha_dec_us=3.0,
+        alpha_launch_us=2.4,
+        kl_weight=0.00220,
+        kl_act=0.00650,
+        kl_kv=0.00240,
+        kl_router=0.02000,
+        snr_db=22.8,
+        requires_aot=False,
+        supports_had_passthrough=True,
+    ),
+    AS5KernelSpec(
+        name="sel2_had_int6",
+        codec=StorageCodec.SEL2_HAD_INT6,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.WEIGHT, DataDomain.KV_HOT, DataDomain.KV_COLD),
+        bpe_storage=7.00,
+        bpe_act=16.00,
+        peak_tflops=50.0,
+        bw_gbs=546.0,
+        enc_gbs=105.0,
+        dec_gbs=225.0,
+        alpha_enc_us=3.5,
+        alpha_dec_us=3.0,
+        alpha_launch_us=2.4,
+        kl_weight=0.00055,
+        kl_act=0.00180,
+        kl_kv=0.00095,
+        kl_router=0.00600,
+        snr_db=34.5,
+        requires_aot=False,
+        supports_had_passthrough=True,
+    ),
+    AS5KernelSpec(
+        name="lut4_16_rvq2s",
+        codec=StorageCodec.LUT4_16,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.WEIGHT, DataDomain.KV_COLD),
+        bpe_storage=4.00,
+        bpe_act=16.00,
+        peak_tflops=54.0,
+        bw_gbs=546.0,
+        enc_gbs=2.0,
+        dec_gbs=551.8,
+        alpha_enc_us=12.0,
+        alpha_dec_us=5.0,
+        alpha_launch_us=2.4,
+        kl_weight=0.00320,
+        kl_act=0.03000,
+        kl_kv=0.01176,
+        kl_router=0.04000,
+        snr_db=21.0,
+        requires_aot=True,
+    ),
+    AS5KernelSpec(
+        name="nvfp4",
+        codec=StorageCodec.NVFP4,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.WEIGHT,),
+        bpe_storage=4.50,
+        bpe_act=16.00,
+        peak_tflops=54.0,
+        bw_gbs=546.0,
+        enc_gbs=185.0,
+        dec_gbs=410.0,
+        alpha_enc_us=3.0,
+        alpha_dec_us=2.5,
+        alpha_launch_us=2.2,
+        kl_weight=0.00350,
+        kl_act=0.00800,
+        kl_kv=0.00420,
+        kl_router=0.02500,
+        snr_db=22.5,
+        requires_aot=False,
+    ),
+    AS5KernelSpec(
+        name="mxfp8",
+        codec=StorageCodec.MXFP8,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.WEIGHT, DataDomain.RESIDUAL_ACT, DataDomain.KV_HOT),
+        bpe_storage=8.25,
+        bpe_act=16.00,
+        peak_tflops=54.0,
+        bw_gbs=546.0,
+        enc_gbs=245.0,
+        dec_gbs=295.0,
+        alpha_enc_us=2.5,
+        alpha_dec_us=2.5,
+        alpha_launch_us=2.1,
+        kl_weight=0.00045,
+        kl_act=0.00120,
+        kl_kv=0.00080,
+        kl_router=0.00350,
+        snr_db=34.0,
+        requires_aot=False,
+    ),
+    AS5KernelSpec(
+        name="kalomaze_27b_adc",
+        codec=StorageCodec.RVQ_27B,
+        exec_codomain=ExecCodomain.ADC_LUT,
+        domains=(DataDomain.KV_COLD,),
+        bpe_storage=3.75,
+        bpe_act=16.00,
+        peak_tflops=54.0,
+        bw_gbs=546.0,
+        enc_gbs=2.0,
+        dec_gbs=810.3,
+        alpha_enc_us=14.0,
+        alpha_dec_us=6.0,
+        alpha_launch_us=2.6,
+        kl_weight=0.02500,
+        kl_act=0.02500,
+        kl_kv=0.00633,
+        kl_router=0.05000,
+        snr_db=18.8,
+        requires_aot=True,
+    ),
+    AS5KernelSpec(
+        name="bs46",
+        codec=StorageCodec.BS46,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.WEIGHT, DataDomain.KV_COLD),
+        bpe_storage=5.25,
+        bpe_act=16.00,
+        peak_tflops=52.0,
+        bw_gbs=546.0,
+        enc_gbs=112.0,
+        dec_gbs=310.0,
+        alpha_enc_us=3.5,
+        alpha_dec_us=3.0,
+        alpha_launch_us=2.4,
+        kl_weight=0.00110,
+        kl_act=0.00300,
+        kl_kv=0.00160,
+        kl_router=0.01500,
+        snr_db=27.5,
+        requires_aot=False,
+        supports_had_passthrough=True,
+    ),
+    AS5KernelSpec(
+        name="turboquant_4b",
+        codec=StorageCodec.TURBOQUANT_4B,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.KV_COLD,),
+        bpe_storage=4.25,
+        bpe_act=16.00,
+        peak_tflops=54.0,
+        bw_gbs=546.0,
+        enc_gbs=95.0,
+        dec_gbs=440.0,
+        alpha_enc_us=4.0,
+        alpha_dec_us=3.5,
+        alpha_launch_us=2.4,
+        kl_weight=0.00400,
+        kl_act=0.01400,
+        kl_kv=0.00320,
+        kl_router=0.03000,
+        snr_db=21.8,
+        requires_aot=False,
+    ),
+    AS5KernelSpec(
+        name="int4_rht_zp",
+        codec=StorageCodec.INT4_RHT_ZP,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.WEIGHT, DataDomain.KV_HOT, DataDomain.KV_COLD),
+        bpe_storage=4.50,
+        bpe_act=16.00,
+        peak_tflops=52.0,
+        bw_gbs=546.0,
+        enc_gbs=128.0,
+        dec_gbs=390.0,
+        alpha_enc_us=3.5,
+        alpha_dec_us=3.0,
+        alpha_launch_us=2.4,
+        kl_weight=0.00340,
+        kl_act=0.00950,
+        kl_kv=0.00280,
+        kl_router=0.02500,
+        snr_db=22.0,
+        requires_aot=False,
+        supports_had_passthrough=True,
+    ),
+    AS5KernelSpec(
+        name="router_subspace_4b",
+        codec=StorageCodec.ROUTER_SUBSPACE_4B,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.ROUTER_ACT,),
+        bpe_storage=5.00,
+        bpe_act=5.00,
+        peak_tflops=54.0,
+        bw_gbs=546.0,
+        enc_gbs=165.0,
+        dec_gbs=215.0,
+        alpha_enc_us=3.2,
+        alpha_dec_us=3.0,
+        alpha_launch_us=2.2,
+        kl_weight=0.00500,
+        kl_act=0.00750,
+        kl_kv=0.00500,
+        kl_router=0.0,  # Exact FP32 router subspace projection -> KL=0 on routing logits!
+        snr_db=23.0,
+        requires_aot=False,
+    ),
+    AS5KernelSpec(
+        name="router_subspace_6b",
+        codec=StorageCodec.ROUTER_SUBSPACE_6B,
+        exec_codomain=ExecCodomain.MPP_F16,
+        domains=(DataDomain.ROUTER_ACT,),
+        bpe_storage=7.00,
+        bpe_act=7.00,
+        peak_tflops=54.0,
+        bw_gbs=546.0,
+        enc_gbs=145.0,
+        dec_gbs=205.0,
+        alpha_enc_us=3.2,
+        alpha_dec_us=3.0,
+        alpha_launch_us=2.2,
+        kl_weight=0.00120,
+        kl_act=0.00220,
+        kl_kv=0.00150,
+        kl_router=0.0,  # Exact FP32 router subspace projection -> KL=0 on routing logits!
+        snr_db=33.0,
+        requires_aot=False,
+    ),
+)
+
+# Apple M5 Ultra: 800 GB/s unified memory, 80-core NAX (2.0x compute, 1.465x BW/codec throughput).
+AS5_M5_ULTRA_REGISTRY: tuple[AS5KernelSpec, ...] = _scale_registry(
+    AS5_M5_MAX_REGISTRY,
+    name_prefix="m5ultra",
+    bw_gbs=800.0,
+    compute_scale=2.0,
+    codec_scale=800.0 / 546.0,
+)
+
+# Apple M4 Pro: 273 GB/s unified memory, 20-core GPU (0.45x compute, 0.50x BW/codec throughput).
+AS5_M4_PRO_REGISTRY: tuple[AS5KernelSpec, ...] = _scale_registry(
+    AS5_M5_MAX_REGISTRY,
+    name_prefix="m4pro",
+    bw_gbs=273.0,
+    compute_scale=0.45,
+    codec_scale=0.50,
+)
+
+# NVIDIA RTX 5090 (Blackwell sm_120a): 1792 GB/s GDDR7, 170 SMs.
+# Calibrated explicitly for direct SM120 literal-SASS kernels (BF16 bandwidth-bound
+# fused norms and FP32-accumulated SIMD_GEMV scalar-FFMA kernels).
+SM120_RTX5090_REGISTRY: tuple[AS5KernelSpec, ...] = (
+    AS5KernelSpec(
+        name="sm120_rtx5090_bf16_sass",
+        codec=StorageCodec.BF16,
+        exec_codomain=ExecCodomain.SIMD_GEMV,
+        domains=(
+            DataDomain.WEIGHT,
+            DataDomain.RESIDUAL_ACT,
+            DataDomain.ROUTER_ACT,
+            DataDomain.WIRE_COMM,
+        ),
+        bpe_storage=16.00,
+        bpe_act=16.00,
+        peak_tflops=104.8,  # FP32 FMA peak on RTX 5090 (170 SMs * 128 CUDA cores * 2 * 2.41 GHz)
+        bw_gbs=1792.0,  # GDDR7 peak bandwidth
+        enc_gbs=0.0,
+        dec_gbs=0.0,
+        alpha_enc_us=0.0,
+        alpha_dec_us=0.0,
+        alpha_launch_us=1.8,
+        kl_weight=0.0,
+        kl_act=0.0,
+        kl_kv=0.0,
+        kl_router=0.0,
+        snr_db=52.0,
+        requires_aot=False,
+    ),
+)
+
+AS5_HARDWARE_REGISTRIES: dict[str, tuple[AS5KernelSpec, ...]] = {
+    "m5_ultra": AS5_M5_ULTRA_REGISTRY,
+    "m5_max": AS5_M5_MAX_REGISTRY,
+    "m4_pro": AS5_M4_PRO_REGISTRY,
+    "sm120_rtx5090": SM120_RTX5090_REGISTRY,
+}
+HARDWARE_REGISTRIES = AS5_HARDWARE_REGISTRIES
+
+
+def resolve_exec_codomain(
+    codec: StorageCodec,
+    m: int,
+    *,
+    is_qk_dot: bool = False,
+) -> ExecCodomain:
+    """Resolve ExecCodomain.AUTO using exact M5 hardware roofline rules."""
+    if is_qk_dot and codec == StorageCodec.RVQ_27B:
+        return ExecCodomain.ADC_LUT
+    if m <= 8:
+        return ExecCodomain.SIMD_GEMV
+    if codec in MPP_I8_CODECS:
+        return ExecCodomain.MPP_I8
+    return ExecCodomain.MPP_F16
+
+
+@dataclass(frozen=True)
+class AS5CodecSelection:
+    spec: AS5KernelSpec
+    codec: StorageCodec
+    exec_codomain: ExecCodomain
+    predicted_us: float
+    kl: float
+    bpe: float
+    domain: DataDomain
+    pareto_frontier: tuple[str, ...] = ()
+
+
+def prune_as5_pareto(
+    candidates: list[AS5KernelSpec],
+    score_fn: Callable[[AS5KernelSpec], float],
+    domain: DataDomain,
+) -> list[AS5KernelSpec]:
+    """Exact Pareto-undominated subset minimizing (latency_us, kl_for_domain, bpe_storage)."""
+    pts = [(c, float(score_fn(c)), c.kl_for_domain(domain), c.bpe_storage) for c in candidates]
+    hull: list[AS5KernelSpec] = []
+    for i, (ci, ti, ki, bi) in enumerate(pts):
+        dominated = False
+        for j, (cj, tj, kj, bj) in enumerate(pts):
+            if i == j:
+                continue
+            if tj <= ti and kj <= ki and bj <= bi and (tj < ti or kj < ki or bj < bi):
+                dominated = True
+                break
+        if not dominated:
+            hull.append(ci)
+    hull.sort(key=lambda c: float(score_fn(c)))
+    return hull
+
+
+def select_as5_codec(
+    domain: DataDomain,
+    shape: tuple[int, ...],
+    link_gbps: float = 80.0,
+    max_kl: float = 0.005,
+    slack_us: float = 0.0,
+    allow_aot: bool = True,
+    *,
+    registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+    skip_had_enc: bool = False,
+    pipelined: bool = True,
+) -> AS5CodecSelection:
+    """Closed-form Pareto selector choosing domain-specialized codecs for Apple Silicon M5.
+
+    Explicitly separates RESIDUAL_ACT / WIRE_COMM, KV_HOT, KV_COLD, WEIGHT, and ROUTER_ACT:
+      - ROUTER_ACT: preserves exact FP32 router subspace (ROUTER_SUBSPACE_4B / 6B, kl_router=0).
+      - KV_HOT: rejects offline AOT codecs; favors fast online-encodable HAD_INT8 / HAD_INT6 / BF16.
+      - KV_COLD: exploits SRAM-amortized ADC_LUT (RVQ_27B at 810.3 GB/s M5 Max / 1187 GB/s M5 Ultra)
+                 or TURBOQUANT_4B / HAD_INT6 depending on max_kl and allow_aot.
+      - WEIGHT: minimizes linear GEMV/MPP roofline latency (HAD_INT4 / LUT4_16 / NVFP4 / HAD_INT6 / HAD_INT8).
+      - RESIDUAL_ACT / WIRE_COMM: optimizes encode + wire + decode on link_gbps with async slack_us.
+    """
+    eff_allow_aot = allow_aot and (domain in (DataDomain.WEIGHT, DataDomain.KV_COLD))
+    cands = [
+        c
+        for c in registry
+        if domain in c.domains
+        and c.kl_for_domain(domain) <= max_kl
+        and (eff_allow_aot or not c.requires_aot)
+    ]
+    # For ROUTER_ACT, prefer subspace-preserving codecs unless payload is tiny (<= 16 KiB BF16).
+    if domain == DataDomain.ROUTER_ACT:
+        n_elems = math.prod(int(x) for x in shape)
+        if n_elems * 2 > 16384:
+            subspace_cands = [
+                c for c in cands if c.codec in (StorageCodec.ROUTER_SUBSPACE_4B, StorageCodec.ROUTER_SUBSPACE_6B)
+            ]
+            if subspace_cands:
+                cands = subspace_cands
+
+    if not cands:
+        # Always fall back to lossless BF16 (never fail by withholding).
+        cands = [c for c in registry if c.codec == StorageCodec.BF16]
+
+    def _score(c: AS5KernelSpec) -> float:
+        return c.time_us(
+            domain,
+            shape,
+            link_gbps=link_gbps,
+            slack_us=slack_us,
+            skip_had_enc=skip_had_enc,
+            pipelined=pipelined,
+        )
+
+    frontier = prune_as5_pareto(cands, _score, domain)
+    best = min(cands, key=lambda c: (_score(c), c.kl_for_domain(domain), c.bpe_storage))
+    t_best = _score(best)
+
+    if domain == DataDomain.WEIGHT:
+        m = int(shape[0]) if len(shape) == 3 else 1
+        ec = resolve_exec_codomain(best.codec, m)
+    elif domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
+        ec = ExecCodomain.ADC_LUT if best.codec == StorageCodec.RVQ_27B else best.exec_codomain
+    else:
+        ec = best.exec_codomain
+
+    return AS5CodecSelection(
+        spec=best,
+        codec=best.codec,
+        exec_codomain=ec,
+        predicted_us=round(t_best, 3),
+        kl=best.kl_for_domain(domain),
+        bpe=best.bpe_storage,
+        domain=domain,
+        pareto_frontier=tuple(c.name for c in frontier),
+    )
+
+
+# ---- TP-Safe BlockSplit Column Partition Solver ----
+@dataclass(frozen=True)
+class AS5BlockSplitPlan:
+    """TP-safe [K_bulk | K_mid | K_hp] column partition with upward-only remainder alignment."""
+
+    k_total: int
+    k_local: int
+    k_bulk: int
+    k_mid: int
+    k_hp: int
+    bulk_codec: StorageCodec
+    mid_codec: StorageCodec
+    hp_codec: StorageCodec
+    tp_size: int
+    tp_rank: int
+    perm_indices: tuple[int, ...]
+    predicted_us: float
+    predicted_snr_db: float
+
+
+def _find_codec_spec(
+    codec: StorageCodec,
+    registry: tuple[AS5KernelSpec, ...],
+) -> AS5KernelSpec:
+    for s in registry:
+        if s.codec == codec:
+            return s
+    for s in registry:
+        if s.codec == StorageCodec.BF16:
+            return s
+    return registry[0]
+
+
+def solve_as5_block_split(
+    channel_norms: list[float] | tuple[float, ...] | None,
+    k_total: int,
+    min_snr_db: float = 28.0,
+    tp_size: int = 1,
+    tp_rank: int = 0,
+    *,
+    m: int = 1,
+    n: int = 4096,
+    bulk_codec: StorageCodec = StorageCodec.HAD_INT4,
+    mid_codec: StorageCodec = StorageCodec.HAD_INT6,
+    hp_codec: StorageCodec = StorageCodec.BF16,
+    align_bulk: int = 64,
+    align_mid: int = 64,
+    registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+) -> AS5BlockSplitPlan:
+    """Solve optimal [K_bulk | K_mid | K_hp] column partition with TP-safe upward alignment.
+
+    Remainder channels are ALWAYS promoted upward (bulk -> mid -> hp), never demoted to a
+    lower-precision tier, guaranteeing SNR >= min_snr_db and identical tier alignment across TP ranks.
+    """
+    tp = max(1, int(tp_size))
+    rank = max(0, min(int(tp_rank), tp - 1))
+    kt = int(k_total)
+    if kt <= 0:
+        raise ValueError(f"k_total must be positive, got {kt}")
+
+    if channel_norms is None:
+        # Heavy-tailed Zipf outlier distribution matching LLM down_proj / gate_up_proj activations.
+        norms = [math.sqrt(10.0 / ((i + 1) ** 1.15)) for i in range(kt)]
+    else:
+        norms = [float(x) for x in channel_norms]
+        if len(norms) != kt:
+            raise ValueError(f"channel_norms length {len(norms)} != k_total {kt}")
+
+    # Shard channels across TP ranks (contiguous rank slices) so each rank partitions its exact local K.
+    base_k = kt // tp
+    rem_k = kt % tp
+    start_k = rank * base_k + min(rank, rem_k)
+    k_local = base_k + (1 if rank < rem_k else 0)
+    local_norms = norms[start_k : start_k + k_local]
+
+    # Sort local channels descending by energy (norm^2) so highest-energy outliers go to HP.
+    ranked_desc = sorted(range(k_local), key=lambda idx: local_norms[idx] * local_norms[idx], reverse=True)
+    energies_desc = [local_norms[i] * local_norms[i] for i in ranked_desc]
+    tot_e = max(sum(energies_desc), 1e-12)
+    pref = [0.0] * (k_local + 1)
+    for i, e in enumerate(energies_desc):
+        pref[i + 1] = pref[i] + e
+
+    spec_bulk = _find_codec_spec(bulk_codec, registry)
+    spec_mid = _find_codec_spec(mid_codec, registry)
+    spec_hp = _find_codec_spec(hp_codec, registry)
+
+    eps_bulk = 10.0 ** (-spec_bulk.snr_db / 10.0)
+    eps_mid = 10.0 ** (-spec_mid.snr_db / 10.0)
+    eps_hp = 10.0 ** (-spec_hp.snr_db / 10.0)
+
+    # TP-safe upward alignment: bulk is floored to align_bulk (excess promoted to mid);
+    # mid is floored to align_mid (excess promoted to hp -> NEVER demotes a channel!).
+    best_tuple: tuple[float, int, int, int, float] | None = None
+    hp_cands = sorted(set([0, 16, 32, 64, 128, 256, 512, k_local] + [x for x in range(0, k_local + 1, align_mid)]))
+
+    for raw_hp in hp_cands:
+        if raw_hp > k_local:
+            continue
+        rem_after_hp = k_local - raw_hp
+        # Bulk candidates aligned to align_bulk; any remainder promotes upward into mid/hp!
+        max_bulk = (rem_after_hp // align_bulk) * align_bulk
+        for k_bulk in range(0, max_bulk + 1, align_bulk):
+            rem_mid_hp = k_local - k_bulk
+            raw_mid = rem_mid_hp - raw_hp
+            if raw_mid < 0:
+                continue
+            # Promote any non-align_mid remainder upward from mid into hp!
+            k_mid = (raw_mid // align_mid) * align_mid
+            k_hp = k_local - k_bulk - k_mid
+
+            e_hp = pref[k_hp]
+            e_mid = pref[k_hp + k_mid] - e_hp
+            e_bulk = tot_e - pref[k_hp + k_mid]
+            noise = e_hp * eps_hp + e_mid * eps_mid + e_bulk * eps_bulk
+            snr = 10.0 * math.log10(tot_e / max(noise, 1e-30))
+            if snr < min_snr_db:
+                continue
+
+            active_tiers = int(k_bulk > 0) + int(k_mid > 0) + int(k_hp > 0)
+            t_us = 1.8 if active_tiers > 1 else 0.0  # MG_OP_BLOCK_SPLIT_PACK overhead
+            if k_bulk > 0:
+                t_us += spec_bulk.linear_time_us(m, n, k_bulk)
+            if k_mid > 0:
+                t_us += spec_mid.linear_time_us(m, n, k_mid)
+            if k_hp > 0:
+                t_us += spec_hp.linear_time_us(m, n, k_hp)
+
+            if best_tuple is None or t_us < best_tuple[0]:
+                best_tuple = (t_us, k_bulk, k_mid, k_hp, snr)
+
+    if best_tuple is None:
+        # Fallback: promote all local channels to HP (exact BF16) — always feasible, never demotes.
+        t_hp = spec_hp.linear_time_us(m, n, k_local)
+        best_tuple = (t_hp, 0, 0, k_local, spec_hp.snr_db)
+
+    t_best, k_bulk, k_mid, k_hp, snr_best = best_tuple
+    # Build permutation in [K_bulk | K_mid | K_hp] layout:
+    # ranked_desc has [highest-energy HP | mid | lowest-energy bulk].
+    hp_cols = ranked_desc[:k_hp]
+    mid_cols = ranked_desc[k_hp : k_hp + k_mid]
+    bulk_cols = ranked_desc[k_hp + k_mid :]
+    perm = tuple(bulk_cols + mid_cols + hp_cols)
+
+    return AS5BlockSplitPlan(
+        k_total=kt,
+        k_local=k_local,
+        k_bulk=k_bulk,
+        k_mid=k_mid,
+        k_hp=k_hp,
+        bulk_codec=bulk_codec,
+        mid_codec=mid_codec,
+        hp_codec=hp_codec,
+        tp_size=tp,
+        tp_rank=rank,
+        perm_indices=perm,
+        predicted_us=round(t_best, 3),
+        predicted_snr_db=round(snr_best, 2),
+    )
+
+
+# ---- Heterogeneous Mixed-Precision Paged KV Policy ----
+@dataclass(frozen=True)
+class MixedKVPolicy:
+    bos_codec: StorageCodec = StorageCodec.BF16
+    hot_codec: StorageCodec = StorageCodec.HAD_INT8
+    cold_codec: StorageCodec = StorageCodec.RVQ_27B
+    hot_window_pages: int = 8
+    column_split_hi_blocks: int = 1
+
+    def codec_for_page(self, page_idx: int, total_pages: int, *, has_bos: bool = False) -> StorageCodec:
+        if has_bos or page_idx == 0:
+            return self.bos_codec
+        if total_pages - page_idx <= self.hot_window_pages:
+            return self.hot_codec
+        return self.cold_codec
+
+    @classmethod
+    def from_pareto(
+        cls,
+        *,
+        kv_len: int = 8192,
+        n_q: int = 24,
+        n_kv: int = 8,
+        head_dim: int = 128,
+        max_kl_hot: float = 0.0015,
+        max_kl_cold: float = 0.0080,
+        allow_aot: bool = True,
+        hot_window_pages: int = 8,
+        column_split_hi_blocks: int = 1,
+        registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+    ) -> MixedKVPolicy:
+        hot_sel = select_as5_codec(
+            DataDomain.KV_HOT,
+            (1, 1, min(kv_len, hot_window_pages * 16), n_q, n_kv, head_dim),
+            max_kl=max_kl_hot,
+            allow_aot=False,
+            registry=registry,
+        )
+        cold_sel = select_as5_codec(
+            DataDomain.KV_COLD,
+            (1, 1, kv_len, n_q, n_kv, head_dim),
+            max_kl=max_kl_cold,
+            allow_aot=allow_aot,
+            registry=registry,
+        )
+        return cls(
+            bos_codec=StorageCodec.BF16,
+            hot_codec=hot_sel.codec,
+            cold_codec=cold_sel.codec,
+            hot_window_pages=hot_window_pages,
+            column_split_hi_blocks=column_split_hi_blocks,
+        )
+
+
+# ---- Explicit Mesh IR Data Structures ----
+@dataclass
+class IRValue:
+    name: str
+    shape: tuple[int, ...]
+    mg_dtype: int
+    nbytes: int
+    buf_id: int = -1
+    buf_kind: int = MG_BUF_ARENA
+    is_persistent: bool = False
+    alias_of: str | None = None
+    alias_byte_off: int = 0
+    domain: DataDomain = DataDomain.RESIDUAL_ACT
+    storage_codec: StorageCodec = StorageCodec.BF16
+    in_hadamard_basis: bool = False
+
+
+@dataclass
+class IRNode:
+    kind: int
+    mg_dtype: int
+    inputs: list[str | None]
+    outputs: list[str | None]
+    u: list[int] = field(default_factory=lambda: [0] * 8)
+    f: list[float] = field(default_factory=lambda: [0.0] * 4)
+    crossing_spec: tuple[int, int, int, int] | None = None
+    attrs: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class MeshIRGraph:
+    nodes: list[IRNode]
+    values: dict[str, IRValue]
+    pass_log: list[str] = field(default_factory=list)
+
+    def users_of(self, val_name: str) -> list[int]:
+        return [i for i, n in enumerate(self.nodes) if val_name in n.inputs]
+
+    def producer_of(self, val_name: str) -> int | None:
+        for i, n in enumerate(self.nodes):
+            if val_name in n.outputs:
+                return i
+        return None
+
+    def replace_all_uses(self, old_name: str, new_name: str) -> None:
+        for n in self.nodes:
+            for idx, inp in enumerate(n.inputs):
+                if inp == old_name:
+                    n.inputs[idx] = new_name
+
+
+def _mg_dtype_itemsize(mg_dt: int) -> int:
+    return 2 if mg_dt in (MG_DTYPE_BF16, MG_DTYPE_F16) else 4
+
+
+# ---- Explicit IR Mutation & Optimization Passes ----
+class PassAutoBlockSplitLinear:
+    """Rewrites high-kurtosis / policy-annotated linear ops into MG_OP_BLOCK_SPLIT_PACK
+    + 1..3 accumulating MG_OP_WCODEC_LINEAR ops with Pareto-selected (StorageCodec, ExecCodomain)
+    and accum_out=1 on tiers 1 and 2."""
+
+    def __init__(
+        self,
+        *,
+        kurtosis_threshold: float = 12.0,
+        min_snr_db: float = 28.0,
+        tp_size: int = 1,
+        tp_rank: int = 0,
+        registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+    ) -> None:
+        self.kurtosis_threshold = kurtosis_threshold
+        self.min_snr_db = min_snr_db
+        self.tp_size = tp_size
+        self.tp_rank = tp_rank
+        self.registry = registry
+
+    def run(self, graph: MeshIRGraph) -> int:
+        new_nodes: list[IRNode] = []
+        rewrites = 0
+        for idx, node in enumerate(graph.nodes):
+            is_candidate = node.kind in (MG_OP_LINEAR, MG_OP_WCODEC_LINEAR)
+            kurtosis = float(node.attrs.get("kurtosis", 0.0))
+            explicit_bs = bool(node.attrs.get("block_split", False))
+            has_norms = node.attrs.get("channel_norms") is not None
+            if not (is_candidate and (explicit_bs or has_norms or kurtosis >= self.kurtosis_threshold)):
+                new_nodes.append(node)
+                continue
+
+            x_name = node.inputs[0]
+            out_name = node.outputs[0]
+            if x_name is None or out_name is None:
+                new_nodes.append(node)
+                continue
+
+            M, N, K = int(node.u[0]), int(node.u[1]), int(node.u[2])
+            plan: AS5BlockSplitPlan | None = node.attrs.get("block_split_plan")
+            if plan is None:
+                bulk_c = StorageCodec(int(node.attrs.get("bulk_codec", StorageCodec.HAD_INT4)))
+                mid_c = StorageCodec(int(node.attrs.get("mid_codec", StorageCodec.HAD_INT6)))
+                hp_c = StorageCodec(int(node.attrs.get("hp_codec", StorageCodec.BF16)))
+                plan = solve_as5_block_split(
+                    node.attrs.get("channel_norms"),
+                    K,
+                    min_snr_db=float(node.attrs.get("min_snr_db", self.min_snr_db)),
+                    tp_size=int(node.attrs.get("tp_size", self.tp_size)),
+                    tp_rank=int(node.attrs.get("tp_rank", self.tp_rank)),
+                    m=M,
+                    n=N,
+                    bulk_codec=bulk_c,
+                    mid_codec=mid_c,
+                    hp_codec=hp_c,
+                    registry=self.registry,
+                )
+
+            x_val = graph.values[x_name]
+            esize = _mg_dtype_itemsize(x_val.mg_dtype)
+            perm_name = node.attrs.get("perm_buf")
+
+            # Allocate packed tier activation buffers [M, k_tier].
+            tier_defs: list[tuple[str, int, StorageCodec, str | None, str | None]] = [
+                ("bulk", plan.k_bulk, plan.bulk_codec, node.attrs.get("w_bulk_buf"), node.attrs.get("s_bulk_buf")),
+                ("mid", plan.k_mid, plan.mid_codec, node.attrs.get("w_mid_buf"), node.attrs.get("s_mid_buf")),
+                ("hp", plan.k_hp, plan.hp_codec, node.attrs.get("w_hp_buf"), node.attrs.get("s_hp_buf")),
+            ]
+
+            pack_outs: list[str | None] = [None, None, None]
+            active_tiers: list[tuple[str, int, StorageCodec, str | None, str | None]] = []
+            for ti, (tlabel, k_tier, codec_tier, w_buf, s_buf) in enumerate(tier_defs):
+                if k_tier <= 0:
+                    continue
+                act_name = f"{out_name}__bs_{tlabel}_x_{idx}"
+                graph.values[act_name] = IRValue(
+                    name=act_name,
+                    shape=(M, k_tier),
+                    mg_dtype=x_val.mg_dtype,
+                    nbytes=M * k_tier * esize,
+                    buf_kind=MG_BUF_TRANSIENT,
+                    domain=DataDomain.RESIDUAL_ACT,
+                    storage_codec=codec_tier,
+                    in_hadamard_basis=(codec_tier in HADAMARD_CODECS),
+                )
+                pack_outs[ti] = act_name
+                # Default fallback to original weight buffer if tier-specific weights were not pre-split.
+                eff_w = w_buf if w_buf is not None else (node.inputs[1] if len(node.inputs) > 1 else None)
+                eff_s = s_buf if s_buf is not None else (node.inputs[2] if len(node.inputs) > 2 else None)
+                active_tiers.append((act_name, k_tier, codec_tier, eff_w, eff_s))
+
+            if not active_tiers:
+                new_nodes.append(node)
+                continue
+
+            new_nodes.append(
+                IRNode(
+                    kind=MG_OP_BLOCK_SPLIT_PACK,
+                    mg_dtype=x_val.mg_dtype,
+                    inputs=[x_name, perm_name],
+                    outputs=pack_outs,
+                    u=[
+                        M,
+                        plan.k_local,
+                        plan.k_bulk,
+                        plan.k_mid,
+                        plan.k_hp,
+                        int(plan.bulk_codec),
+                        int(plan.mid_codec),
+                        int(plan.hp_codec),
+                    ],
+                    f=[0.0, 0.0, 0.0, 0.0],
+                    attrs={"block_split_plan": plan},
+                )
+            )
+
+            softcap = float(node.f[0]) if node.kind == MG_OP_WCODEC_LINEAR else float(node.attrs.get("softcap", 0.0))
+            scale = float(node.f[1]) if node.kind == MG_OP_WCODEC_LINEAR else float(node.attrs.get("scale", 0.0))
+
+            for t_idx, (act_name, k_tier, codec_tier, w_buf, s_buf) in enumerate(active_tiers):
+                accum_out = 1 if t_idx > 0 else 0
+                is_last = t_idx == (len(active_tiers) - 1)
+                ec = resolve_exec_codomain(codec_tier, M)
+                new_nodes.append(
+                    IRNode(
+                        kind=MG_OP_WCODEC_LINEAR,
+                        mg_dtype=node.mg_dtype,
+                        inputs=[act_name, w_buf, s_buf, None, out_name if accum_out else None],
+                        outputs=[out_name],
+                        u=[
+                            M,
+                            N,
+                            k_tier,
+                            int(codec_tier),
+                            int(ec),
+                            accum_out,
+                            (1 if codec_tier in HADAMARD_CODECS else 0) | (2 if codec_tier != StorageCodec.BF16 else 0),
+                            0,
+                        ],
+                        # Apply epilogue softcap/scale only on the final accumulating tier!
+                        f=[softcap if is_last else 0.0, scale if is_last else 0.0, 0.0, 0.0],
+                        attrs={
+                            "codec": codec_tier,
+                            "exec_codomain": ec,
+                            "tier_index": t_idx,
+                            "from_block_split": True,
+                        },
+                    )
+                )
+            rewrites += 1
+
+        graph.nodes = new_nodes
+        graph.pass_log.append(f"PassAutoBlockSplitLinear(rewrites={rewrites})")
+        return rewrites
+
+
+class PassCancelOrthogonalTransforms:
+    """Eliminates redundant inv_fwht64 + fwd_fwht64 HBM roundtrips when a Hadamard-domain wire
+    unpack (MG_OP_ACT_WIRE_CODEC unpack HAD_* or MG_OP_CROSSING_SUM_NORM HAD8) feeds a HAD_*
+    WCODEC_LINEAR (directly or across a scalar/foldable RMSNorm), rewriting to MG_OP_WIRE_TO_WCODEC_ACT."""
+
+    def run(self, graph: MeshIRGraph) -> int:
+        rewrites = 0
+        removed: set[int] = set()
+        replacements: dict[int, list[IRNode]] = {}
+
+        def _is_had_wcodec_consumer(n: IRNode) -> bool:
+            if n.kind not in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_MOE_GROUPED_WCODEC):
+                return False
+            codec_id = int(n.u[3]) if n.kind != MG_OP_MOE_GROUPED_WCODEC else int(n.u[4])
+            try:
+                return StorageCodec(codec_id) in HADAMARD_CODECS
+            except ValueError:
+                return False
+
+        def _consumer_codec(n: IRNode) -> int:
+            return int(n.u[3]) if n.kind != MG_OP_MOE_GROUPED_WCODEC else int(n.u[4])
+
+        for i, node in enumerate(graph.nodes):
+            if i in removed:
+                continue
+
+            # Case 1: MG_OP_ACT_WIRE_CODEC(unpack, HAD_*) -> [optional scalar RMSNorm] -> HAD_* WCODEC_LINEAR
+            is_wire_unpack = (
+                node.kind == MG_OP_ACT_WIRE_CODEC
+                and int(node.u[0]) == 1  # u[0]==1 => unpack
+                and int(node.u[3]) in {int(c) for c in HADAMARD_CODECS}
+            )
+            # Case 2: MG_OP_CROSSING_SUM_NORM with HAD8 wire mode -> [optional scalar RMSNorm] -> HAD_* WCODEC_LINEAR
+            wire_mode = int(node.attrs.get("wire_mode", node.u[4]))
+            is_had_crossing = (
+                node.kind == MG_OP_CROSSING_SUM_NORM
+                and wire_mode in (MG_WIRE_HAD8, MG_WIRE_HAD8_GATHER)
+            )
+
+            if not (is_wire_unpack or is_had_crossing):
+                continue
+
+            # Identify the output value produced in Hadamard/post-crossing domain.
+            if is_wire_unpack:
+                prod_out = node.outputs[0]
+                src_pkt = node.inputs[0]
+                src_codec = int(node.u[3])
+                M, K = int(node.u[1]), int(node.u[2])
+            else:
+                # For CROSSING_SUM_NORM, out[1] (if present) is post-norm2, else out[0] is sum/res.
+                prod_out = node.outputs[1] if (len(node.outputs) > 1 and node.outputs[1] is not None) else node.outputs[0]
+                src_pkt = prod_out
+                src_codec = int(StorageCodec.HAD_INT8)
+                M, K = int(node.u[1]), int(node.u[2])
+
+            if prod_out is None:
+                continue
+
+            users = [u for u in graph.users_of(prod_out) if u not in removed]
+            if len(users) != 1:
+                continue
+            u_idx = users[0]
+            u_node = graph.nodes[u_idx]
+
+            norm_idx: int | None = None
+            eps = 0.0
+            scalar_gain = 1.0
+            target_idx = u_idx
+            target_node = u_node
+
+            # Check foldable scalar RMSNorm in between: H_64 is orthogonal so ||H x||_2 = ||x||_2!
+            if u_node.kind == MG_OP_RMS_NORM and u_node.inputs[0] == prod_out:
+                w_inp = u_node.inputs[2] if len(u_node.inputs) > 2 else None
+                foldable = (w_inp is None) or bool(u_node.attrs.get("scalar_weight", False))
+                norm_out = u_node.outputs[0]
+                if foldable and norm_out is not None:
+                    norm_users = [nu for nu in graph.users_of(norm_out) if nu not in removed]
+                    if len(norm_users) == 1 and _is_had_wcodec_consumer(graph.nodes[norm_users[0]]):
+                        norm_idx = u_idx
+                        eps = float(u_node.f[0])
+                        scalar_gain = float(u_node.attrs.get("scalar_gain", 1.0))
+                        target_idx = norm_users[0]
+                        target_node = graph.nodes[target_idx]
+
+            if not _is_had_wcodec_consumer(target_node):
+                continue
+
+            dst_codec = _consumer_codec(target_node)
+            bridged_name = f"{prod_out}__wire_to_wcodec_{i}"
+            base_val = graph.values[prod_out]
+            graph.values[bridged_name] = IRValue(
+                name=bridged_name,
+                shape=base_val.shape,
+                mg_dtype=base_val.mg_dtype,
+                nbytes=base_val.nbytes,
+                buf_kind=MG_BUF_TRANSIENT,
+                domain=DataDomain.RESIDUAL_ACT,
+                storage_codec=StorageCodec(dst_codec),
+                in_hadamard_basis=True,
+            )
+
+            bridge_op = IRNode(
+                kind=MG_OP_WIRE_TO_WCODEC_ACT,
+                mg_dtype=base_val.mg_dtype,
+                inputs=[src_pkt, None, None],
+                outputs=[bridged_name],
+                u=[M, K, src_codec, dst_codec, 1 if norm_idx is not None else 0, 0, 0, 0],
+                f=[eps, scalar_gain, 0.0, 0.0],
+                attrs={"cancelled_fwht_pair": True, "folded_scalar_rmsnorm": norm_idx is not None},
+            )
+
+            if is_wire_unpack:
+                # Replace the unpack op directly with MG_OP_WIRE_TO_WCODEC_ACT (0 inv_fwht64!).
+                replacements[i] = [bridge_op]
+            else:
+                # Keep crossing_sum_norm (marking u[5]=1 -> keep Hadamard basis output) and emit bridge op.
+                node.u[5] = 1
+                replacements[i] = [node, bridge_op]
+
+            if norm_idx is not None:
+                removed.add(norm_idx)
+
+            # Rewire consumer input[0] to bridged_name and set skip_fwd_fwht=1 | x_is_f16=2 in u[6]!
+            target_node.inputs[0] = bridged_name
+            target_node.u[6] = int(target_node.u[6]) | 3
+            target_node.attrs["skip_fwd_fwht"] = True
+            rewrites += 1
+
+        if rewrites > 0:
+            out_nodes: list[IRNode] = []
+            for i, n in enumerate(graph.nodes):
+                if i in removed:
+                    continue
+                if i in replacements:
+                    out_nodes.extend(replacements[i])
+                else:
+                    out_nodes.append(n)
+            graph.nodes = out_nodes
+
+        graph.pass_log.append(f"PassCancelOrthogonalTransforms(rewrites={rewrites})")
+        return rewrites
+
+
+class PassFuseSoftcapAndActivations:
+    """Folds trailing tanh(x / cap) * cap softcapping and scalar mul directly into
+    MG_OP_WCODEC_LINEAR / MG_OP_WCODEC_LINEAR_PUBLISH / MG_OP_MOE_GROUPED_WCODEC epilogue
+    parameters (f[0]=softcap, f[1]=scale)."""
+
+    _FUSABLE_PRODUCERS = frozenset({
+        MG_OP_WCODEC_LINEAR,
+        MG_OP_WCODEC_LINEAR_PUBLISH,
+        MG_OP_MOE_GROUPED_WCODEC,
+    })
+
+    def run(self, graph: MeshIRGraph) -> int:
+        rewrites = 0
+        removed: set[int] = set()
+
+        for i, node in enumerate(graph.nodes):
+            if i in removed or node.kind not in self._FUSABLE_PRODUCERS:
+                continue
+            cur_out = node.outputs[0]
+            if cur_out is None:
+                continue
+
+            changed = True
+            while changed:
+                changed = False
+                users = [u for u in graph.users_of(cur_out) if u not in removed]
+                if len(users) != 1:
+                    break
+                u1_idx = users[0]
+                u1 = graph.nodes[u1_idx]
+                if u1.kind != MG_OP_ELEMENTWISE:
+                    break
+
+                sub1 = int(u1.u[1])
+                # Pattern 1: Explicit MG_EW_SOFTCAP (f[0] = cap)
+                if sub1 == MG_EW_SOFTCAP and node.f[0] == 0.0 and u1.f[0] > 0.0:
+                    node.f[0] = float(u1.f[0])
+                    final_out = u1.outputs[0]
+                    node.outputs[0] = final_out
+                    removed.add(u1_idx)
+                    cur_out = final_out
+                    rewrites += 1
+                    changed = True
+                    continue
+
+                # Pattern 2: 3-op decomposed softcap: SCALE(1/cap) -> TANH -> SCALE(cap)
+                if sub1 == MG_EW_SCALE and node.f[0] == 0.0 and u1.f[0] > 0.0:
+                    o1 = u1.outputs[0]
+                    u2_list = [u for u in graph.users_of(o1) if u not in removed] if o1 is not None else []
+                    if len(u2_list) == 1:
+                        u2_idx = u2_list[0]
+                        u2 = graph.nodes[u2_idx]
+                        if u2.kind == MG_OP_ELEMENTWISE and int(u2.u[1]) == MG_EW_TANH:
+                            o2 = u2.outputs[0]
+                            u3_list = [u for u in graph.users_of(o2) if u not in removed] if o2 is not None else []
+                            if len(u3_list) == 1:
+                                u3_idx = u3_list[0]
+                                u3 = graph.nodes[u3_idx]
+                                if u3.kind == MG_OP_ELEMENTWISE and int(u3.u[1]) == MG_EW_SCALE:
+                                    cap = float(u3.f[0])
+                                    if cap > 0.0 and abs(float(u1.f[0]) * cap - 1.0) < 1e-3:
+                                        node.f[0] = cap
+                                        final_out = u3.outputs[0]
+                                        node.outputs[0] = final_out
+                                        removed.update((u1_idx, u2_idx, u3_idx))
+                                        cur_out = final_out
+                                        rewrites += 1
+                                        changed = True
+                                        continue
+
+                # Pattern 3: Trailing scalar mul (MG_EW_SCALE) -> fold into f[1] (scale)
+                if sub1 == MG_EW_SCALE:
+                    s_val = float(u1.f[0])
+                    node.f[1] = (float(node.f[1]) * s_val) if node.f[1] != 0.0 else s_val
+                    final_out = u1.outputs[0]
+                    node.outputs[0] = final_out
+                    removed.add(u1_idx)
+                    cur_out = final_out
+                    rewrites += 1
+                    changed = True
+                    continue
+
+        if removed:
+            graph.nodes = [n for i, n in enumerate(graph.nodes) if i not in removed]
+
+        graph.pass_log.append(f"PassFuseSoftcapAndActivations(rewrites={rewrites})")
+        return rewrites
+
+
+class PassSelectExecCodomain:
+    """Resolves ExecCodomain.AUTO -> SIMD_GEMV (M<=8), MPP_I8 (exact int4/6/8, M>8),
+    MPP_F16 (NVFP4/MXFP8/LUT4/RVQ/SEL2/BS46, M>8), or ADC_LUT (RVQ Q.K^T)."""
+
+    def run(self, graph: MeshIRGraph) -> int:
+        resolved = 0
+        for node in graph.nodes:
+            if node.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+                if int(node.u[4]) == int(ExecCodomain.AUTO):
+                    m = int(node.u[0])
+                    codec = StorageCodec(int(node.u[3]))
+                    ec = resolve_exec_codomain(codec, m, is_qk_dot=bool(node.attrs.get("is_qk_dot", False)))
+                    node.u[4] = int(ec)
+                    node.attrs["exec_codomain"] = ec
+                    resolved += 1
+            elif node.kind == MG_OP_MOE_GROUPED_WCODEC:
+                if int(node.u[5]) == int(ExecCodomain.AUTO):
+                    # Effective rows per active expert = M * top_k / max(1, active_experts) -> use M
+                    m = int(node.u[0])
+                    codec = StorageCodec(int(node.u[4]))
+                    ec = resolve_exec_codomain(codec, m)
+                    node.u[5] = int(ec)
+                    node.attrs["exec_codomain"] = ec
+                    resolved += 1
+            elif node.kind == MG_OP_PAGED_MIXED_ATTENTION:
+                if int(node.u[7]) == int(ExecCodomain.AUTO):
+                    cold_c = node.attrs.get("cold_codec", StorageCodec.BF16)
+                    ec = ExecCodomain.ADC_LUT if cold_c == StorageCodec.RVQ_27B else ExecCodomain.MPP_F16
+                    node.u[7] = int(ec)
+                    node.attrs["exec_codomain"] = ec
+                    resolved += 1
+
+        graph.pass_log.append(f"PassSelectExecCodomain(resolved={resolved})")
+        return resolved
+
+
+class PassHoistTransientBuffers:
+    """Marks all non-persistent intermediate activations as MG_BUF_TRANSIENT so libmesh-graph.dylib's
+    wave-aware plan_transient_aliasing packs them onto a shared MTLHeap safely under MTLDispatchTypeConcurrent."""
+
+    def run(self, graph: MeshIRGraph) -> int:
+        referenced: set[str] = set()
+        for node in graph.nodes:
+            for nm in node.inputs:
+                if nm is not None:
+                    referenced.add(nm)
+            for nm in node.outputs:
+                if nm is not None:
+                    referenced.add(nm)
+
+        has_child_alias: set[str] = set()
+        for val in graph.values.values():
+            cur = val.alias_of
+            while cur is not None:
+                has_child_alias.add(cur)
+                pv = graph.values.get(cur)
+                cur = pv.alias_of if pv is not None else None
+
+        hoisted = 0
+        for name, val in graph.values.items():
+            if val.is_persistent or val.alias_of is not None or name in has_child_alias:
+                continue
+            if name not in referenced:
+                continue
+            val.buf_kind = MG_BUF_TRANSIENT
+            hoisted += 1
+
+        graph.pass_log.append(f"PassHoistTransientBuffers(hoisted={hoisted})")
+        return hoisted
+
+
+def run_numerics_ir_pipeline(
+    graph: MeshIRGraph,
+    *,
+    enable_transient_heap: bool = True,
+    kurtosis_threshold: float = 12.0,
+    min_snr_db: float = 28.0,
+    tp_size: int = 1,
+    tp_rank: int = 0,
+    registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+) -> MeshIRGraph:
+    """Run the complete 5-stage numerics IR optimization pipeline in canonical order."""
+    PassAutoBlockSplitLinear(
+        kurtosis_threshold=kurtosis_threshold,
+        min_snr_db=min_snr_db,
+        tp_size=tp_size,
+        tp_rank=tp_rank,
+        registry=registry,
+    ).run(graph)
+    PassCancelOrthogonalTransforms().run(graph)
+    PassFuseSoftcapAndActivations().run(graph)
+    PassSelectExecCodomain().run(graph)
+    if enable_transient_heap:
+        PassHoistTransientBuffers().run(graph)
+    return graph
