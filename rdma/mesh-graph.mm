@@ -7130,47 +7130,57 @@ double mesh_graph_run(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps,
           bind_shared_transient(g);
           const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
           id<MTLCommandBuffer> pcb = [g->q commandBufferWithUnretainedReferences];
-          id<MTLComputeCommandEncoder> penc = g->use_concurrent
-              ? [pcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
-              : [pcb computeCommandEncoder];
-          if (g->use_concurrent && !g->waves.empty()) {
-            for (size_t wi = 0; wi < g->waves.size(); wi++) {
-              if (wi > 0u) [penc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-              [penc sampleCountersInBuffer:csb atSampleIndex:wi withBarrier:NO];
-              for (uint32_t oi : g->waves[wi]) encode_one_op(g, penc, g->ops[oi], 0, g_slot, true);
-            }
-          } else {
-            for (size_t oi = 0; oi < g->ops.size(); oi++) {
-              [penc sampleCountersInBuffer:csb atSampleIndex:oi withBarrier:NO];
-              encode_one_op(g, penc, g->ops[oi], 0, g_slot, false);
-            }
-          }
-          [penc sampleCountersInBuffer:csb atSampleIndex:n_items withBarrier:NO];
-          [penc endEncoding];
-          [pcb commit];
-          [pcb waitUntilCompleted];
-          if (g->rank == 0) {
-            NSData *raw = [csb resolveCounterRange:NSMakeRange(0, n_items + 1u)];
-            if (raw && raw.length >= (n_items + 1u) * sizeof(uint64_t)) {
-              const uint64_t *ts = static_cast<const uint64_t *>(raw.bytes);
-              double kind_ms[128] = {0.0};
-              uint32_t kind_cnt[128] = {0};
-              double tot_ms = 0.0;
-              for (size_t i = 0; i < n_items; i++) {
-                const uint64_t a = ts[i], b = ts[i + 1];
-                if (a == MTLCounterErrorValue || b == MTLCounterErrorValue || b < a) continue;
-                const double dt_ms = static_cast<double>(b - a) * 1e-6;
-                tot_ms += dt_ms;
-                uint32_t rep_kind = (g->use_concurrent && !g->waves.empty())
-                    ? g->ops[g->waves[i][0]].kind : g->ops[i].kind;
-                if (rep_kind < 128u) { kind_ms[rep_kind] += dt_ms; kind_cnt[rep_kind]++; }
+          csd.sampleCount = n_items * 2u;
+          csb = [g->dev newCounterSampleBufferWithDescriptor:csd error:&csErr];
+          if (csb != nil) {
+            if (g->use_concurrent && !g->waves.empty()) {
+              for (size_t wi = 0; wi < g->waves.size(); wi++) {
+                MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
+                cpd.dispatchType = MTLDispatchTypeConcurrent;
+                cpd.sampleBufferAttachments[0].sampleBuffer = csb;
+                cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = wi * 2u;
+                cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = wi * 2u + 1u;
+                id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoderWithDescriptor:cpd];
+                for (uint32_t oi : g->waves[wi]) encode_one_op(g, penc, g->ops[oi], 0, g_slot, true);
+                [penc endEncoding];
               }
-              fprintf(stderr, "[MESH_GRAPH_PROFILE] items=%zu sum_ms=%.3f cb_gpu_ms=%.3f\n",
-                      n_items, tot_ms, (pcb.GPUEndTime - pcb.GPUStartTime) * 1e3);
-              for (uint32_t k = 0; k < 128u; k++) {
-                if (kind_cnt[k] > 0) {
-                  fprintf(stderr, "  kind=%2u waves=%4u total=%7.3f ms avg=%6.2f us\n",
-                          k, kind_cnt[k], kind_ms[k], (kind_ms[k] * 1e3) / kind_cnt[k]);
+            } else {
+              for (size_t oi = 0; oi < g->ops.size(); oi++) {
+                MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
+                cpd.dispatchType = MTLDispatchTypeSerial;
+                cpd.sampleBufferAttachments[0].sampleBuffer = csb;
+                cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = oi * 2u;
+                cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = oi * 2u + 1u;
+                id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoderWithDescriptor:cpd];
+                encode_one_op(g, penc, g->ops[oi], 0, g_slot, false);
+                [penc endEncoding];
+              }
+            }
+            [pcb commit];
+            [pcb waitUntilCompleted];
+            if (g->rank == 0) {
+              NSData *raw = [csb resolveCounterRange:NSMakeRange(0, n_items * 2u)];
+              if (raw && raw.length >= n_items * 2u * sizeof(uint64_t)) {
+                const uint64_t *ts = static_cast<const uint64_t *>(raw.bytes);
+                double kind_ms[128] = {0.0};
+                uint32_t kind_cnt[128] = {0};
+                double tot_ms = 0.0;
+                for (size_t i = 0; i < n_items; i++) {
+                  const uint64_t a = ts[i * 2u], b = ts[i * 2u + 1u];
+                  if (a == MTLCounterErrorValue || b == MTLCounterErrorValue || b < a) continue;
+                  const double dt_ms = static_cast<double>(b - a) * 1e-6;
+                  tot_ms += dt_ms;
+                  uint32_t rep_kind = (g->use_concurrent && !g->waves.empty())
+                      ? g->ops[g->waves[i][0]].kind : g->ops[i].kind;
+                  if (rep_kind < 128u) { kind_ms[rep_kind] += dt_ms; kind_cnt[rep_kind]++; }
+                }
+                fprintf(stderr, "[MESH_GRAPH_PROFILE] items=%zu sum_ms=%.3f cb_gpu_ms=%.3f\n",
+                        n_items, tot_ms, (pcb.GPUEndTime - pcb.GPUStartTime) * 1e3);
+                for (uint32_t k = 0; k < 128u; k++) {
+                  if (kind_cnt[k] > 0) {
+                    fprintf(stderr, "  kind=%2u waves=%4u total=%7.3f ms avg=%6.2f us\n",
+                            k, kind_cnt[k], kind_ms[k], (kind_ms[k] * 1e3) / kind_cnt[k]);
+                  }
                 }
               }
             }
