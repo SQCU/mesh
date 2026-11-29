@@ -6174,7 +6174,12 @@ mesh_graph_t *mesh_graph_create(int world_size, int rank, const char *comm_id, i
       }
       g->attached = true;
       g->my_node = hdr_node(g->ctx.M);
-      if (mesh0_bootstrap_join(g, comm_id, 20000u) != 0) {
+      uint32_t boot_timeout_ms = 120000u;
+      if (const char *env_to = getenv("MESH_BOOTSTRAP_TIMEOUT_MS")) {
+        const long v = strtol(env_to, nullptr, 10);
+        if (v >= 1000 && v <= 600000) boot_timeout_ms = static_cast<uint32_t>(v);
+      }
+      if (mesh0_bootstrap_join(g, comm_id, boot_timeout_ms) != 0) {
         fprintf(stderr, "mesh-graph: /mesh0 bootstrap failed\n");
         mesh_graph_destroy(g);
         return nullptr;

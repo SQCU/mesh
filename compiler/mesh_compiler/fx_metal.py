@@ -1519,6 +1519,7 @@ def _lower_fx_to_ir_internal(
     wm_int: int = MG_WIRE_AUTO,
     max_decode_steps: int = 128,
     shared_buffers: dict[str, tuple[CompiledFXMetal, str]] | None = None,
+    weight_loader: Any | None = None,
     lib: C.CDLL | None = None,
     handle: int = 0,
     hardware: str = "m5_ultra",
@@ -1557,20 +1558,32 @@ def _lower_fx_to_ir_internal(
         nbytes = _node_nbytes(node)
         kind, target = input_kind_by_node[node.name]
         if kind in (InputKind.PARAMETER, InputKind.CONSTANT_TENSOR):
-            t = sd[target] if target in sd else consts[target]
-            t_bytes = t.numel() * t.element_size()
+            t_meta = sd[target] if target in sd else consts[target]
+            t_dt = torch.int32 if t_meta.dtype == torch.int64 else t_meta.dtype
+            t_bytes = t_meta.numel() * t_dt.itemsize
             if lib is not None and handle:
-                t = t.detach().cpu().contiguous()
-                if t.dtype == torch.int64:
-                    t = t.to(torch.int32)
-                kept_weights.append(t)
-                t_bytes = t.numel() * t.element_size()
                 if shared_buffers and target in shared_buffers:
                     src_g, src_name = shared_buffers[target]
                     src_bid = src_g._state_meta[src_name][0]
                     bid = lib.mesh_graph_import_buffer(handle, src_g._handle, src_bid)
+                elif weight_loader is not None and t_meta.device.type == "meta":
+                    t_loaded = weight_loader(target).detach().cpu().contiguous()
+                    if t_loaded.dtype == torch.int64:
+                        t_loaded = t_loaded.to(torch.int32)
+                    t_bytes = t_loaded.numel() * t_loaded.element_size()
+                    bid = lib.mesh_graph_add_buffer(handle, t_bytes, MG_BUF_WEIGHT, None, -1, 0)
+                    dst_ptr = lib.mesh_graph_buffer_ptr(handle, bid)
+                    if dst_ptr and t_bytes:
+                        C.memmove(dst_ptr, C.c_void_p(t_loaded.data_ptr()), t_bytes)
+                    del t_loaded
                 else:
+                    t = t_meta.detach().cpu().contiguous()
+                    if t.dtype == torch.int64:
+                        t = t.to(torch.int32)
+                    t_bytes = t.numel() * t.element_size()
                     bid = lib.mesh_graph_add_buffer(handle, t_bytes, MG_BUF_WEIGHT, C.c_void_p(t.data_ptr()), -1, 0)
+                    if (t.data_ptr() & 16383) == 0 and (t_bytes & 16383) == 0:
+                        kept_weights.append(t)
             else:
                 bid = -1
             weight_bytes += t_bytes
@@ -1578,25 +1591,35 @@ def _lower_fx_to_ir_internal(
                 node.name, shape, mg_dt, t_bytes, buf_id=bid, buf_kind=MG_BUF_WEIGHT,
                 is_persistent=True, domain=DataDomain.WEIGHT,
             )
-            state_meta[target] = (bid, shape, t.dtype)
+            state_meta[target] = (bid, shape, t_dt)
         elif kind == InputKind.BUFFER:
-            t = sd[target]
+            t_meta = sd[target]
             keep_i64 = (
                 target in ("slot_mapping", "page_offsets")
                 or any(_is_op(u, "mesh::kv_compressed_store", "mesh::paged_mixed_attention") for u in node.users)
             )
-            t_dt = torch.int32 if (t.dtype == torch.int64 and not keep_i64) else t.dtype
-            t_bytes = t.numel() * t_dt.itemsize
+            t_dt = torch.int32 if (t_meta.dtype == torch.int64 and not keep_i64) else t_meta.dtype
+            t_bytes = t_meta.numel() * t_dt.itemsize
             if lib is not None and handle:
-                t = t.detach().cpu().contiguous()
-                if t.dtype == torch.int64 and not keep_i64:
-                    t = t.to(torch.int32)
-                t_bytes = t.numel() * t.element_size()
                 if shared_buffers and target in shared_buffers:
                     src_g, src_name = shared_buffers[target]
                     src_bid = src_g._state_meta[src_name][0]
                     bid = lib.mesh_graph_import_buffer(handle, src_g._handle, src_bid)
+                elif weight_loader is not None and t_meta.device.type == "meta":
+                    t_loaded = weight_loader(target).detach().cpu().contiguous()
+                    if t_loaded.dtype == torch.int64 and not keep_i64:
+                        t_loaded = t_loaded.to(torch.int32)
+                    t_bytes = t_loaded.numel() * t_loaded.element_size()
+                    bid = lib.mesh_graph_add_buffer(handle, t_bytes, MG_BUF_STATE, None, -1, 0)
+                    dst_ptr = lib.mesh_graph_buffer_ptr(handle, bid)
+                    if dst_ptr and t_bytes:
+                        C.memmove(dst_ptr, C.c_void_p(t_loaded.data_ptr()), t_bytes)
+                    del t_loaded
                 else:
+                    t = t_meta.detach().cpu().contiguous()
+                    if t.dtype == torch.int64 and not keep_i64:
+                        t = t.to(torch.int32)
+                    t_bytes = t.numel() * t.element_size()
                     bid = lib.mesh_graph_add_buffer(handle, t_bytes, MG_BUF_STATE, C.c_void_p(t.data_ptr()), -1, 0)
             else:
                 bid = -1
@@ -2595,6 +2618,7 @@ def compile_fx_to_metal(
     wire_mode: str | None = None,
     max_decode_steps: int = 128,
     shared_buffers: dict[str, tuple[CompiledFXMetal, str]] | None = None,
+    weight_loader: Any | None = None,
     lib_path: str | pathlib.Path | None = None,
     hardware: str = "m5_ultra",
     enable_ir_passes: bool = True,
@@ -2616,6 +2640,7 @@ def compile_fx_to_metal(
         wm_int=wm_int,
         max_decode_steps=max_decode_steps,
         shared_buffers=shared_buffers,
+        weight_loader=weight_loader,
         lib=lib,
         handle=handle,
         hardware=hardware,

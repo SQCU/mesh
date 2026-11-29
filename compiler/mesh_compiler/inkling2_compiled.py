@@ -938,12 +938,26 @@ def compile_inkling2_buckets(
     page_bytes_per_side = page_size * n_kv_local * cfg.head_dim * 2
     pool_bytes_per_visit = 2 * max_pages * page_bytes_per_side
 
-    mod_dec = Inkling2CompiledStep(
-        cfg, world_size=world_size, rank=rank, last_token_only=True, tail_mxfp8_repack=tail_mxfp8_repack
-    ).eval()
-    loaded = 0
-    if model_dir is not None and (Path(model_dir) / "config.json").exists():
-        loaded = load_inkling2_into_compiled(mod_dec, model_dir)
+    preshard = (
+        Path(model_dir) / f"rank_{rank}_of_{world_size}.safetensors"
+        if model_dir is not None
+        else None
+    )
+    use_streaming_meta = preshard is not None and preshard.exists()
+
+    if use_streaming_meta:
+        with torch.device("meta"):
+            mod_dec = Inkling2CompiledStep(
+                cfg, world_size=world_size, rank=rank, last_token_only=True, tail_mxfp8_repack=tail_mxfp8_repack
+            ).eval()
+        loaded = 0
+    else:
+        mod_dec = Inkling2CompiledStep(
+            cfg, world_size=world_size, rank=rank, last_token_only=True, tail_mxfp8_repack=tail_mxfp8_repack
+        ).eval()
+        loaded = 0
+        if model_dir is not None and (Path(model_dir) / "config.json").exists():
+            loaded = load_inkling2_into_compiled(mod_dec, model_dir)
 
     if kv_policy is None:
         kv_policy = MixedKVPolicy.from_pareto(
@@ -953,31 +967,47 @@ def compile_inkling2_buckets(
             head_dim=cfg.head_dim,
         )
 
+    inp_dev = "meta" if use_streaming_meta else "cpu"
+
     def _sample_inputs(t_len: int) -> tuple[torch.Tensor, ...]:
         return (
-            torch.zeros((t_len,), dtype=torch.int32),
-            torch.arange(t_len, dtype=torch.int64),
-            torch.arange(max_pages, dtype=torch.int32).unsqueeze(0),
-            torch.tensor([t_len], dtype=torch.int32),
-            torch.ones((t_len,), dtype=torch.float32),
-            torch.zeros((max_pages,), dtype=torch.uint8),
-            torch.arange(max_pages, dtype=torch.int64) * page_bytes_per_side,
-            torch.zeros((cfg.num_layer_visits, pool_bytes_per_visit), dtype=torch.uint8),
-            torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16),
-            torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16),
-            torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16),
-            torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16),
+            torch.zeros((t_len,), dtype=torch.int32, device=inp_dev),
+            torch.arange(t_len, dtype=torch.int64, device=inp_dev),
+            torch.arange(max_pages, dtype=torch.int32, device=inp_dev).unsqueeze(0),
+            torch.tensor([t_len], dtype=torch.int32, device=inp_dev),
+            torch.ones((t_len,), dtype=torch.float32, device=inp_dev),
+            torch.zeros((max_pages,), dtype=torch.uint8, device=inp_dev),
+            torch.arange(max_pages, dtype=torch.int64, device=inp_dev) * page_bytes_per_side,
+            torch.zeros((cfg.num_layer_visits, pool_bytes_per_visit), dtype=torch.uint8, device=inp_dev),
+            torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16, device=inp_dev),
+            torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16, device=inp_dev),
+            torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16, device=inp_dev),
+            torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16, device=inp_dev),
         )
 
     ep_dec = torch.export.export(mod_dec, _sample_inputs(1))
-    cg_dec = compile_fx_to_metal(
-        ep_dec,
-        world_size=world_size,
-        rank=rank,
-        comm_id=f"{comm_id}_dec",
-        wire_mode=wire_mode,
-        kv_policy=kv_policy,
-    )
+    if use_streaming_meta:
+        from safetensors import safe_open
+        with safe_open(str(preshard), framework="pt", device="cpu") as sf:
+            loaded = len(list(sf.keys()))
+            cg_dec = compile_fx_to_metal(
+                ep_dec,
+                world_size=world_size,
+                rank=rank,
+                comm_id=f"{comm_id}_dec",
+                wire_mode=wire_mode,
+                weight_loader=sf.get_tensor,
+                kv_policy=kv_policy,
+            )
+    else:
+        cg_dec = compile_fx_to_metal(
+            ep_dec,
+            world_size=world_size,
+            rank=rank,
+            comm_id=f"{comm_id}_dec",
+            wire_mode=wire_mode,
+            kv_policy=kv_policy,
+        )
 
     # Initialize shared page tables and mixed KV codecs in decode graph's Metal state buffers
     bt_view = cg_dec.state_view("block_table")
@@ -1014,8 +1044,16 @@ def compile_inkling2_buckets(
 
     cg_verify: CompiledFXMetal | None = None
     if verify_len > 1:
-        mod_ver = Inkling2CompiledStep(cfg, world_size=world_size, rank=rank, last_token_only=False).eval()
-        mod_ver.load_state_dict(mod_dec.state_dict(), strict=True)
+        if use_streaming_meta:
+            with torch.device("meta"):
+                mod_ver = Inkling2CompiledStep(
+                    cfg, world_size=world_size, rank=rank, last_token_only=False, tail_mxfp8_repack=tail_mxfp8_repack
+                ).eval()
+        else:
+            mod_ver = Inkling2CompiledStep(
+                cfg, world_size=world_size, rank=rank, last_token_only=False, tail_mxfp8_repack=tail_mxfp8_repack
+            ).eval()
+            mod_ver.load_state_dict(mod_dec.state_dict(), strict=True)
         ep_ver = torch.export.export(mod_ver, _sample_inputs(verify_len))
         cg_verify = compile_fx_to_metal(
             ep_ver,

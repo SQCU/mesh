@@ -1,0 +1,2 @@
+purpose = "A Mac Studio (M5 Ultra, 96 GiB, headless) configured for compiled Metal 4 workloads whose weights live in ordinary MTLResourceStorageModeShared memory beside /mesh0 (e.g. Inkling-2-Small TP=4 at 82.70 GiB/rank with NVFP4 tail repacking). A 2 GiB /mesh0 region holds the node's page table and RDMA crossing arena (96 crossings < 32 MiB) while leaving ~90 GiB unified RAM for weights, mixed-codec KV cache, and macOS."
+region_gib = 2
