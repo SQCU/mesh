@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import gc
 import json
 import math
 import os
@@ -847,6 +848,8 @@ class _CompiledDSparkBlockStep(nn.Module):
         fold_int8: bool = True,
         tree_lanes: int = 3,
         return_top8_probs: bool = True,
+        shared_embed: torch.Tensor | None = None,
+        shared_unembed: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -883,10 +886,13 @@ class _CompiledDSparkBlockStep(nn.Module):
             self.vocab_start = 0
             self.vocab_end = cfg.padded_vocab_size
 
-        self.embed_tokens = nn.Parameter(
-            torch.zeros(cfg.padded_vocab_size, cfg.hidden_size, dtype=torch.bfloat16),
-            requires_grad=False,
-        )
+        if shared_embed is not None and tuple(shared_embed.shape) == (cfg.padded_vocab_size, cfg.hidden_size):
+            self.embed_tokens = nn.Parameter(shared_embed, requires_grad=False)
+        else:
+            self.embed_tokens = nn.Parameter(
+                torch.zeros(cfg.padded_vocab_size, cfg.hidden_size, dtype=torch.bfloat16),
+                requires_grad=False,
+            )
         self.embed_norm_weight = nn.Parameter(
             torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
         )
@@ -908,10 +914,14 @@ class _CompiledDSparkBlockStep(nn.Module):
         )
         self.norm = nn.Parameter(torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
         if self.include_unembed:
-            self.unembed_weight = nn.Parameter(
-                torch.zeros(self.vocab_end - self.vocab_start, cfg.hidden_size, dtype=torch.bfloat16),
-                requires_grad=False,
-            )
+            want_u_shape = (self.vocab_end - self.vocab_start, cfg.hidden_size)
+            if shared_unembed is not None and tuple(shared_unembed.shape) == want_u_shape:
+                self.unembed_weight = nn.Parameter(shared_unembed, requires_grad=False)
+            else:
+                self.unembed_weight = nn.Parameter(
+                    torch.zeros(*want_u_shape, dtype=torch.bfloat16),
+                    requires_grad=False,
+                )
         else:
             self.unembed_weight = None
         if self.enable_markov_metal:
@@ -1886,6 +1896,14 @@ def compile_inkling2_mtp_drafter(
         codec=codec,
         fuse_alpha=fuse_alpha,
     ).eval()
+    _shared_emb_view: torch.Tensor | None = None
+    _shared_unemb_view: torch.Tensor | None = None
+    if target_bundle is not None:
+        _cg_tgt0 = target_bundle["decode"]
+        if "embed_tokens" in _cg_tgt0._state_meta:
+            _shared_emb_view = _cg_tgt0.state_view("embed_tokens")
+        if include_unembed and "unembed_weight" in _cg_tgt0._state_meta:
+            _shared_unemb_view = _cg_tgt0.state_view("unembed_weight")
     mod_blk = _CompiledDSparkBlockStep(
         cfg,
         max_seq=max_seq,
@@ -1901,6 +1919,8 @@ def compile_inkling2_mtp_drafter(
         fold_int8=fold_int8,
         tree_lanes=tree_lanes,
         return_top8_probs=return_top8_probs,
+        shared_embed=_shared_emb_view,
+        shared_unembed=_shared_unemb_view,
     ).eval()
 
     with torch.no_grad():
@@ -2272,10 +2292,12 @@ def compile_inkling2_mtp_drafter(
         )
 
     rnn_b_init = (
-        tensors["markov_head.rnn_proj.bias"].to(torch.bfloat16)
+        tensors["markov_head.rnn_proj.bias"].to(torch.bfloat16).clone()
         if eff_fanout_batch > 0
         else None
     )
+    del tensors
+    gc.collect()
     (
         cg_ctx,
         cg_ctx_chunk,
@@ -2286,6 +2308,11 @@ def compile_inkling2_mtp_drafter(
         kv_share_view,
         _tgt_shared,
     ) = _compile_for_global_seq(max_seq, mod_ctx, mod_blk, rnn_b_tensor=rnn_b_init)
+    blk_vocab_parallel = mod_blk.vocab_parallel
+    blk_vocab_start = mod_blk.vocab_start
+    blk_vocab_end = mod_blk.vocab_end
+    del mod_ctx, mod_blk, rnn_b_init
+    gc.collect()
 
     grow_gen = [0]
 
@@ -2384,9 +2411,9 @@ def compile_inkling2_mtp_drafter(
         weight_codec=codec,
         local_ring_cap=local_ring_cap,
         grow_kv_fn=_grow_kv_fn,
-        vocab_parallel=mod_blk.vocab_parallel,
-        vocab_start=mod_blk.vocab_start,
-        vocab_end=mod_blk.vocab_end,
+        vocab_parallel=blk_vocab_parallel,
+        vocab_start=blk_vocab_start,
+        vocab_end=blk_vocab_end,
         include_unembed=include_unembed,
         kv_share_view=kv_share_view,
         markov_on_metal=use_markov_metal,
