@@ -159,6 +159,170 @@ __device__ __forceinline__ void copy_dual_u8_grid_strided(
     }
 }
 
+__device__ __forceinline__ void copy_smem_to_global_burst(
+    uint8_t* __restrict__ dst,
+    const uint8_t* __restrict__ smem,
+    int64_t nbytes) {
+    // smem is alignas(16).
+    const int64_t tid = static_cast<int64_t>(threadIdx.x);
+    const int64_t stride = static_cast<int64_t>(blockDim.x);
+    if ((reinterpret_cast<std::uintptr_t>(dst) & 15ULL) == 0ULL) {
+        const int64_t nvec = nbytes >> 4;
+        const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(smem);
+        uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
+        for (int64_t i = tid; i < nvec; i += stride) {
+            d4[i] = s4[i];
+        }
+        int64_t tail = nvec << 4;
+        if (tail < nbytes) {
+            const int64_t nwords = (nbytes - tail) >> 2;
+            const uint32_t* __restrict__ s32 =
+                reinterpret_cast<const uint32_t*>(smem + tail);
+            uint32_t* __restrict__ d32 =
+                reinterpret_cast<uint32_t*>(dst + tail);
+            for (int64_t i = tid; i < nwords; i += stride) {
+                d32[i] = s32[i];
+            }
+            tail += nwords << 2;
+            for (int64_t i = tail + tid; i < nbytes; i += stride) {
+                dst[i] = smem[i];
+            }
+        }
+        return;
+    }
+    if ((reinterpret_cast<std::uintptr_t>(dst) & 3ULL) == 0ULL) {
+        const int64_t nwords = nbytes >> 2;
+        const uint32_t* __restrict__ s32 =
+            reinterpret_cast<const uint32_t*>(smem);
+        uint32_t* __restrict__ d32 = reinterpret_cast<uint32_t*>(dst);
+        for (int64_t i = tid; i < nwords; i += stride) {
+            d32[i] = s32[i];
+        }
+        const int64_t tail = nwords << 2;
+        for (int64_t i = tail + tid; i < nbytes; i += stride) {
+            dst[i] = smem[i];
+        }
+        return;
+    }
+    for (int64_t i = tid; i < nbytes; i += stride) {
+        dst[i] = smem[i];
+    }
+}
+
+__device__ __forceinline__ void copy_global_to_smem_burst(
+    uint8_t* __restrict__ smem,
+    const uint8_t* __restrict__ src,
+    int64_t nbytes) {
+    // smem is alignas(16).
+    const int64_t tid = static_cast<int64_t>(threadIdx.x);
+    const int64_t stride = static_cast<int64_t>(blockDim.x);
+    if ((reinterpret_cast<std::uintptr_t>(src) & 15ULL) == 0ULL) {
+        const int64_t nvec = nbytes >> 4;
+        const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(src);
+        uint4* __restrict__ d4 = reinterpret_cast<uint4*>(smem);
+        for (int64_t i = tid; i < nvec; i += stride) {
+            d4[i] = s4[i];
+        }
+        int64_t tail = nvec << 4;
+        if (tail < nbytes) {
+            const int64_t nwords = (nbytes - tail) >> 2;
+            const uint32_t* __restrict__ s32 =
+                reinterpret_cast<const uint32_t*>(src + tail);
+            uint32_t* __restrict__ d32 =
+                reinterpret_cast<uint32_t*>(smem + tail);
+            for (int64_t i = tid; i < nwords; i += stride) {
+                d32[i] = s32[i];
+            }
+            tail += nwords << 2;
+            for (int64_t i = tail + tid; i < nbytes; i += stride) {
+                smem[i] = src[i];
+            }
+        }
+        return;
+    }
+    if ((reinterpret_cast<std::uintptr_t>(src) & 3ULL) == 0ULL) {
+        const int64_t nwords = nbytes >> 2;
+        const uint32_t* __restrict__ s32 =
+            reinterpret_cast<const uint32_t*>(src);
+        uint32_t* __restrict__ d32 = reinterpret_cast<uint32_t*>(smem);
+        for (int64_t i = tid; i < nwords; i += stride) {
+            d32[i] = s32[i];
+        }
+        const int64_t tail = nwords << 2;
+        for (int64_t i = tail + tid; i < nbytes; i += stride) {
+            smem[i] = src[i];
+        }
+        return;
+    }
+    for (int64_t i = tid; i < nbytes; i += stride) {
+        smem[i] = src[i];
+    }
+}
+
+__device__ __forceinline__ void gather_push_rows_u8_grid_strided(
+    const uint8_t* __restrict__ src,
+    uint8_t* __restrict__ peer_dst,
+    int64_t row_bytes,
+    const int32_t* __restrict__ peer_indices,
+    int64_t p_self,
+    int64_t m_local,
+    int64_t tid,
+    int64_t stride) {
+    if (p_self <= 0 || row_bytes <= 0 || src == nullptr ||
+        peer_dst == nullptr || peer_indices == nullptr) {
+        return;
+    }
+    const std::uintptr_t align_mask =
+        reinterpret_cast<std::uintptr_t>(src) |
+        reinterpret_cast<std::uintptr_t>(peer_dst);
+
+    if ((align_mask & 15ULL) == 0ULL && (row_bytes & 15LL) == 0LL) {
+        const int64_t nvec_row = row_bytes >> 4;
+        const int64_t total_vecs = p_self * nvec_row;
+        for (int64_t idx = tid; idx < total_vecs; idx += stride) {
+            const int64_t r = idx / nvec_row;
+            const int64_t c = idx - r * nvec_row;
+            const int64_t src_row = static_cast<int64_t>(peer_indices[r]);
+            if (src_row >= 0 && src_row < m_local) {
+                const uint4* __restrict__ s4 =
+                    reinterpret_cast<const uint4*>(src + src_row * row_bytes);
+                uint4* __restrict__ d4 =
+                    reinterpret_cast<uint4*>(peer_dst + r * row_bytes);
+                d4[c] = s4[c];
+            }
+        }
+        return;
+    }
+
+    if ((align_mask & 3ULL) == 0ULL && (row_bytes & 3LL) == 0LL) {
+        const int64_t nwords_row = row_bytes >> 2;
+        const int64_t total_words = p_self * nwords_row;
+        for (int64_t idx = tid; idx < total_words; idx += stride) {
+            const int64_t r = idx / nwords_row;
+            const int64_t c = idx - r * nwords_row;
+            const int64_t src_row = static_cast<int64_t>(peer_indices[r]);
+            if (src_row >= 0 && src_row < m_local) {
+                const uint32_t* __restrict__ s32 =
+                    reinterpret_cast<const uint32_t*>(src + src_row * row_bytes);
+                uint32_t* __restrict__ d32 =
+                    reinterpret_cast<uint32_t*>(peer_dst + r * row_bytes);
+                d32[c] = s32[c];
+            }
+        }
+        return;
+    }
+
+    const int64_t total_bytes = p_self * row_bytes;
+    for (int64_t idx = tid; idx < total_bytes; idx += stride) {
+        const int64_t r = idx / row_bytes;
+        const int64_t c = idx - r * row_bytes;
+        const int64_t src_row = static_cast<int64_t>(peer_indices[r]);
+        if (src_row >= 0 && src_row < m_local) {
+            peer_dst[r * row_bytes + c] = src[src_row * row_bytes + c];
+        }
+    }
+}
+
 __device__ __forceinline__ void signal_peer_last_cta(
     const uint32_t* __restrict__ dev_seq,
     uint32_t* __restrict__ dev_done,
@@ -248,27 +412,6 @@ __device__ __forceinline__ __half u16_to_half(uint16_t bits) {
     return __ushort_as_half(static_cast<unsigned short>(bits));
 }
 
-__device__ __forceinline__ void write_u32_p2p(uint8_t* ptr, uint32_t val) {
-    if ((reinterpret_cast<std::uintptr_t>(ptr) & 3ULL) == 0ULL) {
-        *reinterpret_cast<uint32_t*>(ptr) = val;
-    } else {
-        ptr[0] = static_cast<uint8_t>(val & 0xFFU);
-        ptr[1] = static_cast<uint8_t>((val >> 8U) & 0xFFU);
-        ptr[2] = static_cast<uint8_t>((val >> 16U) & 0xFFU);
-        ptr[3] = static_cast<uint8_t>((val >> 24U) & 0xFFU);
-    }
-}
-
-__device__ __forceinline__ uint32_t read_u32_p2p(const uint8_t* ptr) {
-    if ((reinterpret_cast<std::uintptr_t>(ptr) & 3ULL) == 0ULL) {
-        return *reinterpret_cast<const uint32_t*>(ptr);
-    }
-    return static_cast<uint32_t>(ptr[0]) |
-           (static_cast<uint32_t>(ptr[1]) << 8U) |
-           (static_cast<uint32_t>(ptr[2]) << 16U) |
-           (static_cast<uint32_t>(ptr[3]) << 24U);
-}
-
 __device__ __forceinline__ void load_bf16_pair(
     const __nv_bfloat16* __restrict__ row_ptr,
     int64_t row_elems,
@@ -295,42 +438,196 @@ __device__ __forceinline__ void load_bf16_pair(
 }
 
 __device__ __forceinline__ void store_bf16_add_pair(
-    __nv_bfloat16* __restrict__ out_row,
+    __nv_bfloat16* out_row,
     const __nv_bfloat16* local_row,
     int64_t row_elems,
     int64_t col0,
     float a,
     float b) {
     if (col0 + 1LL < row_elems) {
-        float base_a = 0.0f;
-        float base_b = 0.0f;
+        const __nv_bfloat162 dec2 = __floats2bfloat162_rn(a, b);
         if (local_row != nullptr) {
-            if ((reinterpret_cast<std::uintptr_t>(local_row + col0) & 3ULL) ==
-                0ULL) {
-                const float2 f2 = __bfloat1622float2(
-                    *reinterpret_cast<const __nv_bfloat162*>(local_row + col0));
-                base_a = f2.x;
-                base_b = f2.y;
-            } else {
-                base_a = __bfloat162float(local_row[col0]);
-                base_b = __bfloat162float(local_row[col0 + 1LL]);
+            const bool out_aligned =
+                (reinterpret_cast<std::uintptr_t>(out_row + col0) & 3ULL) ==
+                0ULL;
+            const bool loc_aligned =
+                (reinterpret_cast<std::uintptr_t>(local_row + col0) & 3ULL) ==
+                0ULL;
+            if (out_aligned && loc_aligned) {
+                const __nv_bfloat162 base2 =
+                    *reinterpret_cast<const __nv_bfloat162*>(local_row + col0);
+                *reinterpret_cast<__nv_bfloat162*>(out_row + col0) =
+                    bf162_add(base2, dec2);
+                return;
             }
+            const __nv_bfloat162 base2 =
+                __halves2bfloat162(local_row[col0], local_row[col0 + 1LL]);
+            const __nv_bfloat162 sum2 = bf162_add(base2, dec2);
+            out_row[col0] = __low2bfloat16(sum2);
+            out_row[col0 + 1LL] = __high2bfloat16(sum2);
+            return;
         }
-        const float out_a = base_a + a;
-        const float out_b = base_b + b;
         if ((reinterpret_cast<std::uintptr_t>(out_row + col0) & 3ULL) == 0ULL) {
-            *reinterpret_cast<__nv_bfloat162*>(out_row + col0) =
-                __floats2bfloat162_rn(out_a, out_b);
+            *reinterpret_cast<__nv_bfloat162*>(out_row + col0) = dec2;
         } else {
-            out_row[col0] = __float2bfloat16_rn(out_a);
-            out_row[col0 + 1LL] = __float2bfloat16_rn(out_b);
+            out_row[col0] = __low2bfloat16(dec2);
+            out_row[col0 + 1LL] = __high2bfloat16(dec2);
         }
         return;
     }
     if (col0 < row_elems) {
-        const float base_a =
-            (local_row != nullptr) ? __bfloat162float(local_row[col0]) : 0.0f;
-        out_row[col0] = __float2bfloat16_rn(base_a + a);
+        const __nv_bfloat16 dec = __float2bfloat16_rn(a);
+        out_row[col0] = (local_row != nullptr)
+                            ? bf16_add(local_row[col0], dec)
+                            : dec;
+    }
+}
+
+__device__ __forceinline__ void decode_had8_warp_block(
+    const uint8_t* __restrict__ src_blk,
+    unsigned int lane,
+    float& a,
+    float& b) {
+    // src_blk is inside 16B-aligned SMEM tile with 68B stride (4B aligned).
+    const uint16_t scale_bits = static_cast<uint16_t>(
+        *reinterpret_cast<const uint32_t*>(src_blk + 64) & 0xFFFFU);
+    const float scale_f = __half2float(u16_to_half(scale_bits));
+    const uint16_t pair_u16 =
+        *reinterpret_cast<const uint16_t*>(src_blk + lane * 2U);
+    const int8_t qa = static_cast<int8_t>(pair_u16 & 0xFFU);
+    const int8_t qb = static_cast<int8_t>(pair_u16 >> 8U);
+    a = static_cast<float>(qa) * scale_f;
+    b = static_cast<float>(qb) * scale_f;
+    fwht64_warp_pair(a, b, lane);
+}
+
+__device__ __forceinline__ void decode_had6_pk_warp_block(
+    const uint8_t* __restrict__ src_blk,
+    unsigned int lane,
+    float& a,
+    float& b) {
+    // src_blk is inside 16B-aligned SMEM tile with 52B stride (4B aligned).
+    const unsigned int g = lane >> 3U;
+    const unsigned int sub = lane & 7U;
+    const uint16_t scale_bits = static_cast<uint16_t>(
+        *reinterpret_cast<const uint32_t*>(src_blk + 48) & 0xFFFFU);
+    const float scale_f = __half2float(u16_to_half(scale_bits));
+
+    const uint32_t* __restrict__ words =
+        reinterpret_cast<const uint32_t*>(src_blk);
+    const uint32_t w0 = words[g * 3U + 0U];
+    const uint32_t w1 = words[g * 3U + 1U];
+    const uint32_t w2 = words[g * 3U + 2U];
+
+    uint32_t u12 = 0U;
+    switch (sub) {
+        case 0U:
+            u12 = w0 & 0xFFFU;
+            break;
+        case 1U:
+            u12 = (w0 >> 12U) & 0xFFFU;
+            break;
+        case 2U:
+            u12 = (w0 >> 24U) | ((w1 & 0xFU) << 8U);
+            break;
+        case 3U:
+            u12 = (w1 >> 4U) & 0xFFFU;
+            break;
+        case 4U:
+            u12 = (w1 >> 16U) & 0xFFFU;
+            break;
+        case 5U:
+            u12 = (w1 >> 28U) | ((w2 & 0xFFU) << 4U);
+            break;
+        case 6U:
+            u12 = (w2 >> 8U) & 0xFFFU;
+            break;
+        default:
+            u12 = (w2 >> 20U) & 0xFFFU;
+            break;
+    }
+    a = static_cast<float>(static_cast<int32_t>(u12 & 63U) - 31) * scale_f;
+    b = static_cast<float>(static_cast<int32_t>((u12 >> 6U) & 63U) - 31) *
+        scale_f;
+    fwht64_warp_pair(a, b, lane);
+}
+
+template <int64_t kBlockBytes, bool kIsHad8, bool kScatterAdd>
+__device__ __forceinline__ void combine_decode_had_impl(
+    __nv_bfloat16* output,
+    const __nv_bfloat16* local_partial,
+    const uint8_t* __restrict__ peer_received,
+    const int32_t* __restrict__ peer_indices,
+    int64_t num_rows,
+    int64_t row_elems) {
+    alignas(16) __shared__ uint8_t smem_tile[8 * kBlockBytes];
+    if (num_rows <= 0 || row_elems <= 0) {
+        return;
+    }
+    const int64_t blocks_per_row =
+        (row_elems + kHadBlockElems - 1) / kHadBlockElems;
+    const int64_t total_blocks = num_rows * blocks_per_row;
+    const int64_t total_tiles = (total_blocks + 7LL) >> 3;
+    const int64_t warp_in_cta = static_cast<int64_t>(threadIdx.x >> 5);
+    const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
+
+    for (int64_t tile = static_cast<int64_t>(blockIdx.x); tile < total_tiles;
+         tile += static_cast<int64_t>(gridDim.x)) {
+        const int64_t tile_blk0 = tile << 3;
+        const int64_t rem = total_blocks - tile_blk0;
+        const int64_t tile_blocks = (rem < 8LL) ? rem : 8LL;
+
+        copy_global_to_smem_burst(
+            smem_tile,
+            peer_received + tile_blk0 * kBlockBytes,
+            tile_blocks * kBlockBytes);
+        __syncthreads();
+
+        if (warp_in_cta < tile_blocks) {
+            const int64_t blk = tile_blk0 + warp_in_cta;
+            const int64_t row = blk / blocks_per_row;
+            const int64_t blk_in_row = blk - row * blocks_per_row;
+            const int64_t col0 =
+                blk_in_row * kHadBlockElems + static_cast<int64_t>(lane) * 2LL;
+            const uint8_t* src_blk = smem_tile + warp_in_cta * kBlockBytes;
+
+            if (kScatterAdd) {
+                const int64_t dst_row =
+                    static_cast<int64_t>(peer_indices[row]);
+                if (dst_row >= 0) {
+                    float a = 0.0f;
+                    float b = 0.0f;
+                    if (kIsHad8) {
+                        decode_had8_warp_block(src_blk, lane, a, b);
+                    } else {
+                        decode_had6_pk_warp_block(src_blk, lane, a, b);
+                    }
+                    __nv_bfloat16* out_row = output + dst_row * row_elems;
+                    store_bf16_add_pair(
+                        out_row, out_row, row_elems, col0, a, b);
+                }
+            } else {
+                float a = 0.0f;
+                float b = 0.0f;
+                if (kIsHad8) {
+                    decode_had8_warp_block(src_blk, lane, a, b);
+                } else {
+                    decode_had6_pk_warp_block(src_blk, lane, a, b);
+                }
+                const __nv_bfloat16* local_row =
+                    (local_partial != nullptr)
+                        ? (local_partial + row * row_elems)
+                        : nullptr;
+                store_bf16_add_pair(
+                    output + row * row_elems,
+                    local_row,
+                    row_elems,
+                    col0,
+                    a,
+                    b);
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -468,6 +765,85 @@ __global__ void sm120_ep_ipc_combine_add_bf16_kernel(
     }
 }
 
+__global__ void sm120_ep_ipc_dispatch_gather_push_4_kernel(
+    const uint8_t* __restrict__ src0,
+    uint8_t* local0,
+    uint8_t* __restrict__ peer0,
+    int64_t rb0,
+    const uint8_t* __restrict__ src1,
+    uint8_t* local1,
+    uint8_t* __restrict__ peer1,
+    int64_t rb1,
+    const uint8_t* __restrict__ src2,
+    uint8_t* local2,
+    uint8_t* __restrict__ peer2,
+    int64_t rb2,
+    const uint8_t* __restrict__ src3,
+    uint8_t* local3,
+    uint8_t* __restrict__ peer3,
+    int64_t rb3,
+    const int32_t* __restrict__ peer_indices,
+    const int32_t* __restrict__ dev_peer_count,
+    int64_t* __restrict__ peer_count_dst,
+    int64_t m_local,
+    const uint32_t* __restrict__ dev_seq,
+    uint32_t* __restrict__ dev_done,
+    uint32_t* __restrict__ peer_flag) {
+    const int64_t tid =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+
+    int64_t p_self = 0;
+    if (dev_peer_count != nullptr && m_local > 0) {
+        const int64_t raw = static_cast<int64_t>(*dev_peer_count);
+        p_self = (raw < 0) ? 0 : ((raw > m_local) ? m_local : raw);
+    }
+
+    if (m_local > 0) {
+        if (rb0 > 0) {
+            copy_dual_u8_grid_strided(
+                src0, local0, nullptr, m_local * rb0, tid, stride);
+            gather_push_rows_u8_grid_strided(
+                src0, peer0, rb0, peer_indices, p_self, m_local, tid, stride);
+        }
+        if (rb1 > 0) {
+            copy_dual_u8_grid_strided(
+                src1, local1, nullptr, m_local * rb1, tid, stride);
+            gather_push_rows_u8_grid_strided(
+                src1, peer1, rb1, peer_indices, p_self, m_local, tid, stride);
+        }
+        if (rb2 > 0) {
+            copy_dual_u8_grid_strided(
+                src2, local2, nullptr, m_local * rb2, tid, stride);
+            gather_push_rows_u8_grid_strided(
+                src2, peer2, rb2, peer_indices, p_self, m_local, tid, stride);
+        }
+        if (rb3 > 0) {
+            copy_dual_u8_grid_strided(
+                src3, local3, nullptr, m_local * rb3, tid, stride);
+            gather_push_rows_u8_grid_strided(
+                src3, peer3, rb3, peer_indices, p_self, m_local, tid, stride);
+        }
+    }
+
+    if (peer_flag != nullptr && dev_seq != nullptr && dev_done != nullptr) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence_system();
+            const uint32_t target = (*dev_seq) + 1U;
+            const uint32_t prev = atomicAdd(dev_done, 1U);
+            if (prev == static_cast<uint32_t>(gridDim.x - 1)) {
+                *dev_done = 0U;
+                if (peer_count_dst != nullptr) {
+                    *peer_count_dst = p_self;
+                }
+                __threadfence_system();
+                st_release_sys_u32(peer_flag, target);
+            }
+        }
+    }
+}
+
 __global__ void sm120_ep_ipc_combine_push_had8_kernel(
     const __nv_bfloat16* __restrict__ src,
     uint8_t* __restrict__ peer_dst,
@@ -476,103 +852,95 @@ __global__ void sm120_ep_ipc_combine_push_had8_kernel(
     const uint32_t* __restrict__ dev_seq,
     uint32_t* __restrict__ dev_done,
     uint32_t* __restrict__ peer_flag) {
+    alignas(16) __shared__ uint8_t smem_tile[8 * kHad8BlockBytes];
     if (num_rows > 0 && row_elems > 0) {
         const int64_t blocks_per_row =
             (row_elems + kHadBlockElems - 1) / kHadBlockElems;
         const int64_t total_blocks = num_rows * blocks_per_row;
-        const int64_t warp_id =
-            (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-        const int64_t total_warps =
-            (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
+        const int64_t total_tiles = (total_blocks + 7LL) >> 3;
+        const int64_t warp_in_cta = static_cast<int64_t>(threadIdx.x >> 5);
         const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
 
-        for (int64_t blk = warp_id; blk < total_blocks; blk += total_warps) {
-            const int64_t row = blk / blocks_per_row;
-            const int64_t blk_in_row = blk - row * blocks_per_row;
-            const int64_t col0 =
-                blk_in_row * kHadBlockElems + static_cast<int64_t>(lane) * 2LL;
+        for (int64_t tile = static_cast<int64_t>(blockIdx.x);
+             tile < total_tiles; tile += static_cast<int64_t>(gridDim.x)) {
+            const int64_t tile_blk0 = tile << 3;
+            const int64_t rem = total_blocks - tile_blk0;
+            const int64_t tile_blocks = (rem < 8LL) ? rem : 8LL;
 
-            float a = 0.0f;
-            float b = 0.0f;
-            load_bf16_pair(src + row * row_elems, row_elems, col0, a, b);
-            fwht64_warp_pair(a, b, lane);
+            if (warp_in_cta < tile_blocks) {
+                const int64_t blk = tile_blk0 + warp_in_cta;
+                const int64_t row = blk / blocks_per_row;
+                const int64_t blk_in_row = blk - row * blocks_per_row;
+                const int64_t col0 = blk_in_row * kHadBlockElems +
+                                     static_cast<int64_t>(lane) * 2LL;
 
-            const float amax = warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
-            const float raw_scale =
-                (amax > 0.0f) ? fminf(amax * (1.0f / 127.0f), 65504.0f) : 0.0f;
-            const __half scale_h = __float2half_rn(raw_scale);
-            const float scale_f = __half2float(scale_h);
-            const float inv_s = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
+                float a = 0.0f;
+                float b = 0.0f;
+                load_bf16_pair(src + row * row_elems, row_elems, col0, a, b);
+                fwht64_warp_pair(a, b, lane);
 
-            int qa = __float2int_rn(a * inv_s);
-            int qb = __float2int_rn(b * inv_s);
-            qa = qa < -127 ? -127 : (qa > 127 ? 127 : qa);
-            qb = qb < -127 ? -127 : (qb > 127 ? 127 : qb);
+                const float amax = warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
+                const float raw_scale =
+                    (amax > 0.0f) ? fminf(amax * (1.0f / 127.0f), 65504.0f)
+                                  : 0.0f;
+                const __half scale_h = __float2half_rn(raw_scale);
+                const float scale_f = __half2float(scale_h);
+                const float inv_s = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
 
-            const uint32_t pair16 =
-                static_cast<uint32_t>(
-                    static_cast<uint8_t>(static_cast<int8_t>(qa))) |
-                (static_cast<uint32_t>(
-                     static_cast<uint8_t>(static_cast<int8_t>(qb)))
-                 << 8U);
-            const uint32_t other16 =
-                __shfl_xor_sync(0xFFFFFFFFU, pair16, 1);
+                int qa = __float2int_rn(a * inv_s);
+                int qb = __float2int_rn(b * inv_s);
+                qa = qa < -127 ? -127 : (qa > 127 ? 127 : qa);
+                qb = qb < -127 ? -127 : (qb > 127 ? 127 : qb);
 
-            uint8_t* dst_blk = peer_dst + blk * kHad8BlockBytes;
-            if ((lane & 1U) == 0U) {
-                const uint32_t word32 = pair16 | (other16 << 16U);
-                write_u32_p2p(
-                    dst_blk + static_cast<int64_t>(lane) * 2LL, word32);
+                const uint32_t pair16 =
+                    static_cast<uint32_t>(
+                        static_cast<uint8_t>(static_cast<int8_t>(qa))) |
+                    (static_cast<uint32_t>(
+                         static_cast<uint8_t>(static_cast<int8_t>(qb)))
+                     << 8U);
+                const uint32_t other16 =
+                    __shfl_xor_sync(0xFFFFFFFFU, pair16, 1);
+
+                uint8_t* dst_blk = smem_tile + warp_in_cta * kHad8BlockBytes;
+                if ((lane & 1U) == 0U) {
+                    *reinterpret_cast<uint32_t*>(
+                        dst_blk + static_cast<int64_t>(lane) * 2LL) =
+                        pair16 | (other16 << 16U);
+                }
+                if (lane == 0U) {
+                    *reinterpret_cast<uint32_t*>(dst_blk + 64) =
+                        static_cast<uint32_t>(half_to_u16(scale_h));
+                }
             }
-            if (lane == 0U) {
-                write_u32_p2p(
-                    dst_blk + 64, static_cast<uint32_t>(half_to_u16(scale_h)));
-            }
+            __syncthreads();
+            copy_smem_to_global_burst(
+                peer_dst + tile_blk0 * kHad8BlockBytes,
+                smem_tile,
+                tile_blocks * kHad8BlockBytes);
+            __syncthreads();
         }
     }
     signal_peer_last_cta(dev_seq, dev_done, peer_flag);
 }
 
 __global__ void sm120_ep_ipc_combine_add_had8_kernel(
-    __nv_bfloat16* __restrict__ output,
+    __nv_bfloat16* output,
     const __nv_bfloat16* local_partial,
     const uint8_t* __restrict__ peer_received,
     int64_t num_rows,
     int64_t row_elems) {
-    if (num_rows <= 0 || row_elems <= 0) {
-        return;
-    }
-    const int64_t blocks_per_row =
-        (row_elems + kHadBlockElems - 1) / kHadBlockElems;
-    const int64_t total_blocks = num_rows * blocks_per_row;
-    const int64_t warp_id =
-        (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-    const int64_t total_warps =
-        (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
-    const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
+    combine_decode_had_impl<kHad8BlockBytes, true, false>(
+        output, local_partial, peer_received, nullptr, num_rows, row_elems);
+}
 
-    for (int64_t blk = warp_id; blk < total_blocks; blk += total_warps) {
-        const uint8_t* src_blk = peer_received + blk * kHad8BlockBytes;
-        const uint16_t scale_bits =
-            static_cast<uint16_t>(read_u32_p2p(src_blk + 64) & 0xFFFFU);
-        const float scale_f = __half2float(u16_to_half(scale_bits));
-
-        const int8_t qa = static_cast<int8_t>(src_blk[lane * 2U]);
-        const int8_t qb = static_cast<int8_t>(src_blk[lane * 2U + 1U]);
-        float a = static_cast<float>(qa) * scale_f;
-        float b = static_cast<float>(qb) * scale_f;
-        fwht64_warp_pair(a, b, lane);
-
-        const int64_t row = blk / blocks_per_row;
-        const int64_t blk_in_row = blk - row * blocks_per_row;
-        const int64_t col0 =
-            blk_in_row * kHadBlockElems + static_cast<int64_t>(lane) * 2LL;
-        const __nv_bfloat16* local_row =
-            (local_partial != nullptr) ? (local_partial + row * row_elems)
-                                       : nullptr;
-        store_bf16_add_pair(
-            output + row * row_elems, local_row, row_elems, col0, a, b);
-    }
+__global__ void sm120_ep_ipc_combine_scatter_add_had8_kernel(
+    __nv_bfloat16* output,
+    const uint8_t* __restrict__ peer_received,
+    const int32_t* __restrict__ peer_indices,
+    int64_t m_recv,
+    int64_t row_elems) {
+    combine_decode_had_impl<kHad8BlockBytes, true, true>(
+        output, nullptr, peer_received, peer_indices, m_recv, row_elems);
 }
 
 __global__ void sm120_ep_ipc_combine_push_had6_pk_kernel(
@@ -583,155 +951,107 @@ __global__ void sm120_ep_ipc_combine_push_had6_pk_kernel(
     const uint32_t* __restrict__ dev_seq,
     uint32_t* __restrict__ dev_done,
     uint32_t* __restrict__ peer_flag) {
+    alignas(16) __shared__ uint8_t smem_tile[8 * kHad6PkBlockBytes];
     if (num_rows > 0 && row_elems > 0) {
         const int64_t blocks_per_row =
             (row_elems + kHadBlockElems - 1) / kHadBlockElems;
         const int64_t total_blocks = num_rows * blocks_per_row;
-        const int64_t warp_id =
-            (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-        const int64_t total_warps =
-            (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
+        const int64_t total_tiles = (total_blocks + 7LL) >> 3;
+        const int64_t warp_in_cta = static_cast<int64_t>(threadIdx.x >> 5);
         const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
         const unsigned int g = lane >> 3U;
         const unsigned int sub = lane & 7U;
         const int b0 = static_cast<int>(g << 3U);
 
-        for (int64_t blk = warp_id; blk < total_blocks; blk += total_warps) {
-            const int64_t row = blk / blocks_per_row;
-            const int64_t blk_in_row = blk - row * blocks_per_row;
-            const int64_t col0 =
-                blk_in_row * kHadBlockElems + static_cast<int64_t>(lane) * 2LL;
+        for (int64_t tile = static_cast<int64_t>(blockIdx.x);
+             tile < total_tiles; tile += static_cast<int64_t>(gridDim.x)) {
+            const int64_t tile_blk0 = tile << 3;
+            const int64_t rem = total_blocks - tile_blk0;
+            const int64_t tile_blocks = (rem < 8LL) ? rem : 8LL;
 
-            float a = 0.0f;
-            float b = 0.0f;
-            load_bf16_pair(src + row * row_elems, row_elems, col0, a, b);
-            fwht64_warp_pair(a, b, lane);
+            if (warp_in_cta < tile_blocks) {
+                const int64_t blk = tile_blk0 + warp_in_cta;
+                const int64_t row = blk / blocks_per_row;
+                const int64_t blk_in_row = blk - row * blocks_per_row;
+                const int64_t col0 = blk_in_row * kHadBlockElems +
+                                     static_cast<int64_t>(lane) * 2LL;
 
-            const float amax = warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
-            const float raw_scale =
-                (amax > 0.0f) ? fminf(amax * (1.0f / 31.0f), 65504.0f) : 0.0f;
-            const __half scale_h = __float2half_rn(raw_scale);
-            const float scale_f = __half2float(scale_h);
-            const float inv_s = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
+                float a = 0.0f;
+                float b = 0.0f;
+                load_bf16_pair(src + row * row_elems, row_elems, col0, a, b);
+                fwht64_warp_pair(a, b, lane);
 
-            int qa = __float2int_rn(a * inv_s);
-            int qb = __float2int_rn(b * inv_s);
-            qa = qa < -31 ? -31 : (qa > 31 ? 31 : qa);
-            qb = qb < -31 ? -31 : (qb > 31 ? 31 : qb);
-            const uint32_t ua = static_cast<uint32_t>(qa + 31);
-            const uint32_t ub = static_cast<uint32_t>(qb + 31);
-            const uint32_t u12 = (ua & 63U) | ((ub & 63U) << 6U);
+                const float amax = warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
+                const float raw_scale =
+                    (amax > 0.0f) ? fminf(amax * (1.0f / 31.0f), 65504.0f)
+                                  : 0.0f;
+                const __half scale_h = __float2half_rn(raw_scale);
+                const float scale_f = __half2float(scale_h);
+                const float inv_s = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
 
-            const uint32_t v0 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 0);
-            const uint32_t v1 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 1);
-            const uint32_t v2 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 2);
-            const uint32_t v3 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 3);
-            const uint32_t v4 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 4);
-            const uint32_t v5 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 5);
-            const uint32_t v6 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 6);
-            const uint32_t v7 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 7);
+                int qa = __float2int_rn(a * inv_s);
+                int qb = __float2int_rn(b * inv_s);
+                qa = qa < -31 ? -31 : (qa > 31 ? 31 : qa);
+                qb = qb < -31 ? -31 : (qb > 31 ? 31 : qb);
+                const uint32_t ua = static_cast<uint32_t>(qa + 31);
+                const uint32_t ub = static_cast<uint32_t>(qb + 31);
+                const uint32_t u12 = (ua & 63U) | ((ub & 63U) << 6U);
 
-            uint8_t* dst_blk = peer_dst + blk * kHad6PkBlockBytes;
-            if (sub == 0U) {
-                write_u32_p2p(
-                    dst_blk + static_cast<int64_t>(g * 3U + 0U) * 4LL,
-                    v0 | (v1 << 12U) | ((v2 & 0xFFU) << 24U));
-            } else if (sub == 1U) {
-                write_u32_p2p(
-                    dst_blk + static_cast<int64_t>(g * 3U + 1U) * 4LL,
-                    (v2 >> 8U) | (v3 << 4U) | (v4 << 16U) |
-                        ((v5 & 0xFU) << 28U));
-            } else if (sub == 2U) {
-                write_u32_p2p(
-                    dst_blk + static_cast<int64_t>(g * 3U + 2U) * 4LL,
-                    (v5 >> 4U) | (v6 << 8U) | (v7 << 20U));
+                const uint32_t v0 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 0);
+                const uint32_t v1 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 1);
+                const uint32_t v2 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 2);
+                const uint32_t v3 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 3);
+                const uint32_t v4 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 4);
+                const uint32_t v5 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 5);
+                const uint32_t v6 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 6);
+                const uint32_t v7 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 7);
+
+                uint8_t* dst_blk = smem_tile + warp_in_cta * kHad6PkBlockBytes;
+                uint32_t* words = reinterpret_cast<uint32_t*>(dst_blk);
+                if (sub == 0U) {
+                    words[g * 3U + 0U] =
+                        v0 | (v1 << 12U) | ((v2 & 0xFFU) << 24U);
+                } else if (sub == 1U) {
+                    words[g * 3U + 1U] = (v2 >> 8U) | (v3 << 4U) | (v4 << 16U) |
+                                         ((v5 & 0xFU) << 28U);
+                } else if (sub == 2U) {
+                    words[g * 3U + 2U] =
+                        (v5 >> 4U) | (v6 << 8U) | (v7 << 20U);
+                }
+                if (lane == 0U) {
+                    *reinterpret_cast<uint32_t*>(dst_blk + 48) =
+                        static_cast<uint32_t>(half_to_u16(scale_h));
+                }
             }
-            if (lane == 0U) {
-                write_u32_p2p(
-                    dst_blk + 48, static_cast<uint32_t>(half_to_u16(scale_h)));
-            }
+            __syncthreads();
+            copy_smem_to_global_burst(
+                peer_dst + tile_blk0 * kHad6PkBlockBytes,
+                smem_tile,
+                tile_blocks * kHad6PkBlockBytes);
+            __syncthreads();
         }
     }
     signal_peer_last_cta(dev_seq, dev_done, peer_flag);
 }
 
 __global__ void sm120_ep_ipc_combine_add_had6_pk_kernel(
-    __nv_bfloat16* __restrict__ output,
+    __nv_bfloat16* output,
     const __nv_bfloat16* local_partial,
     const uint8_t* __restrict__ peer_received,
     int64_t num_rows,
     int64_t row_elems) {
-    if (num_rows <= 0 || row_elems <= 0) {
-        return;
-    }
-    const int64_t blocks_per_row =
-        (row_elems + kHadBlockElems - 1) / kHadBlockElems;
-    const int64_t total_blocks = num_rows * blocks_per_row;
-    const int64_t warp_id =
-        (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-    const int64_t total_warps =
-        (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
-    const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
-    const unsigned int g = lane >> 3U;
-    const unsigned int sub = lane & 7U;
+    combine_decode_had_impl<kHad6PkBlockBytes, false, false>(
+        output, local_partial, peer_received, nullptr, num_rows, row_elems);
+}
 
-    for (int64_t blk = warp_id; blk < total_blocks; blk += total_warps) {
-        const uint8_t* src_blk = peer_received + blk * kHad6PkBlockBytes;
-        const uint16_t scale_bits =
-            static_cast<uint16_t>(read_u32_p2p(src_blk + 48) & 0xFFFFU);
-        const float scale_f = __half2float(u16_to_half(scale_bits));
-
-        const uint32_t w0 =
-            read_u32_p2p(src_blk + static_cast<int64_t>(g * 3U + 0U) * 4LL);
-        const uint32_t w1 =
-            read_u32_p2p(src_blk + static_cast<int64_t>(g * 3U + 1U) * 4LL);
-        const uint32_t w2 =
-            read_u32_p2p(src_blk + static_cast<int64_t>(g * 3U + 2U) * 4LL);
-
-        uint32_t u12 = 0U;
-        switch (sub) {
-            case 0U:
-                u12 = w0 & 0xFFFU;
-                break;
-            case 1U:
-                u12 = (w0 >> 12U) & 0xFFFU;
-                break;
-            case 2U:
-                u12 = (w0 >> 24U) | ((w1 & 0xFU) << 8U);
-                break;
-            case 3U:
-                u12 = (w1 >> 4U) & 0xFFFU;
-                break;
-            case 4U:
-                u12 = (w1 >> 16U) & 0xFFFU;
-                break;
-            case 5U:
-                u12 = (w1 >> 28U) | ((w2 & 0xFFU) << 4U);
-                break;
-            case 6U:
-                u12 = (w2 >> 8U) & 0xFFFU;
-                break;
-            default:
-                u12 = (w2 >> 20U) & 0xFFFU;
-                break;
-        }
-        float a = static_cast<float>(static_cast<int32_t>(u12 & 63U) - 31) *
-                  scale_f;
-        float b =
-            static_cast<float>(static_cast<int32_t>((u12 >> 6U) & 63U) - 31) *
-            scale_f;
-        fwht64_warp_pair(a, b, lane);
-
-        const int64_t row = blk / blocks_per_row;
-        const int64_t blk_in_row = blk - row * blocks_per_row;
-        const int64_t col0 =
-            blk_in_row * kHadBlockElems + static_cast<int64_t>(lane) * 2LL;
-        const __nv_bfloat16* local_row =
-            (local_partial != nullptr) ? (local_partial + row * row_elems)
-                                       : nullptr;
-        store_bf16_add_pair(
-            output + row * row_elems, local_row, row_elems, col0, a, b);
-    }
+__global__ void sm120_ep_ipc_combine_scatter_add_had6_pk_kernel(
+    __nv_bfloat16* output,
+    const uint8_t* __restrict__ peer_received,
+    const int32_t* __restrict__ peer_indices,
+    int64_t m_recv,
+    int64_t row_elems) {
+    combine_decode_had_impl<kHad6PkBlockBytes, false, true>(
+        output, nullptr, peer_received, peer_indices, m_recv, row_elems);
 }
 
 __global__ void sm120_ep_ipc_compact_peer_mask_kernel(
@@ -872,6 +1192,19 @@ __global__ void sm120_ep_ipc_scatter_add_bf16_kernel(
     }
 }
 
+__host__ __forceinline__ cudaError_t launch_wait_if_needed(
+    const void* local_flag,
+    void* dev_seq,
+    cudaStream_t stream) {
+    if (local_flag != nullptr && dev_seq != nullptr) {
+        sm120_ep_ipc_wait_and_bump_kernel<<<1, 1, 0, stream>>>(
+            reinterpret_cast<const uint32_t*>(local_flag),
+            reinterpret_cast<uint32_t*>(dev_seq));
+        return cudaGetLastError();
+    }
+    return cudaSuccess;
+}
+
 }  // namespace
 
 extern "C" {
@@ -963,6 +1296,68 @@ int sm120_ep_ipc_dispatch_push_4(
     return static_cast<int>(cudaGetLastError());
 }
 
+int sm120_ep_ipc_dispatch_gather_push_4(
+    const void* src0,
+    void* local_dst0,
+    void* peer_dst0,
+    int64_t row_bytes0,
+    const void* src1,
+    void* local_dst1,
+    void* peer_dst1,
+    int64_t row_bytes1,
+    const void* src2,
+    void* local_dst2,
+    void* peer_dst2,
+    int64_t row_bytes2,
+    const void* src3,
+    void* local_dst3,
+    void* peer_dst3,
+    int64_t row_bytes3,
+    const void* peer_indices,
+    const void* dev_peer_count,
+    void* peer_count_dst,
+    int64_t m_local,
+    const void* dev_seq,
+    void* dev_done,
+    void* peer_flag,
+    cudaStream_t stream) {
+    const int64_t sum_rb = (row_bytes0 > 0 ? row_bytes0 : 0) +
+                           (row_bytes1 > 0 ? row_bytes1 : 0) +
+                           (row_bytes2 > 0 ? row_bytes2 : 0) +
+                           (row_bytes3 > 0 ? row_bytes3 : 0);
+    const int64_t total_bytes = (m_local > 0) ? (m_local * sum_rb) : 0;
+    const int grid = choose_copy_grid(total_bytes);
+    sm120_ep_ipc_dispatch_gather_push_4_kernel<<<
+        grid,
+        kBlockThreads,
+        0,
+        stream>>>(
+        reinterpret_cast<const uint8_t*>(src0),
+        reinterpret_cast<uint8_t*>(local_dst0),
+        reinterpret_cast<uint8_t*>(peer_dst0),
+        row_bytes0,
+        reinterpret_cast<const uint8_t*>(src1),
+        reinterpret_cast<uint8_t*>(local_dst1),
+        reinterpret_cast<uint8_t*>(peer_dst1),
+        row_bytes1,
+        reinterpret_cast<const uint8_t*>(src2),
+        reinterpret_cast<uint8_t*>(local_dst2),
+        reinterpret_cast<uint8_t*>(peer_dst2),
+        row_bytes2,
+        reinterpret_cast<const uint8_t*>(src3),
+        reinterpret_cast<uint8_t*>(local_dst3),
+        reinterpret_cast<uint8_t*>(peer_dst3),
+        row_bytes3,
+        reinterpret_cast<const int32_t*>(peer_indices),
+        reinterpret_cast<const int32_t*>(dev_peer_count),
+        reinterpret_cast<int64_t*>(peer_count_dst),
+        m_local,
+        reinterpret_cast<const uint32_t*>(dev_seq),
+        reinterpret_cast<uint32_t*>(dev_done),
+        reinterpret_cast<uint32_t*>(peer_flag));
+    return static_cast<int>(cudaGetLastError());
+}
+
 int sm120_ep_ipc_wait_and_bump(
     void* local_flag,
     void* dev_seq,
@@ -1044,14 +1439,10 @@ int sm120_ep_ipc_combine_wait_add_had8(
     void* local_flag,
     void* dev_seq,
     cudaStream_t stream) {
-    if (local_flag != nullptr && dev_seq != nullptr) {
-        sm120_ep_ipc_wait_and_bump_kernel<<<1, 1, 0, stream>>>(
-            reinterpret_cast<const uint32_t*>(local_flag),
-            reinterpret_cast<uint32_t*>(dev_seq));
-        const cudaError_t wait_err = cudaGetLastError();
-        if (wait_err != cudaSuccess) {
-            return static_cast<int>(wait_err);
-        }
+    const cudaError_t wait_err =
+        launch_wait_if_needed(local_flag, dev_seq, stream);
+    if (wait_err != cudaSuccess) {
+        return static_cast<int>(wait_err);
     }
     if (num_rows <= 0 || row_elems <= 0) {
         return static_cast<int>(cudaSuccess);
@@ -1064,6 +1455,39 @@ int sm120_ep_ipc_combine_wait_add_had8(
         reinterpret_cast<const __nv_bfloat16*>(local_partial),
         reinterpret_cast<const uint8_t*>(peer_received),
         num_rows,
+        row_elems);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int sm120_ep_ipc_combine_wait_scatter_add_had8(
+    void* output,
+    const void* peer_received,
+    const void* peer_indices,
+    int64_t m_recv,
+    int64_t row_elems,
+    const void* local_flag,
+    void* dev_seq,
+    cudaStream_t stream) {
+    const cudaError_t wait_err =
+        launch_wait_if_needed(local_flag, dev_seq, stream);
+    if (wait_err != cudaSuccess) {
+        return static_cast<int>(wait_err);
+    }
+    if (m_recv <= 0 || row_elems <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const int64_t total_blocks =
+        m_recv * ((row_elems + kHadBlockElems - 1) / kHadBlockElems);
+    const int grid = choose_warp_grid(total_blocks);
+    sm120_ep_ipc_combine_scatter_add_had8_kernel<<<
+        grid,
+        kBlockThreads,
+        0,
+        stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(output),
+        reinterpret_cast<const uint8_t*>(peer_received),
+        reinterpret_cast<const int32_t*>(peer_indices),
+        m_recv,
         row_elems);
     return static_cast<int>(cudaGetLastError());
 }
@@ -1102,14 +1526,10 @@ int sm120_ep_ipc_combine_wait_add_had6_pk(
     void* local_flag,
     void* dev_seq,
     cudaStream_t stream) {
-    if (local_flag != nullptr && dev_seq != nullptr) {
-        sm120_ep_ipc_wait_and_bump_kernel<<<1, 1, 0, stream>>>(
-            reinterpret_cast<const uint32_t*>(local_flag),
-            reinterpret_cast<uint32_t*>(dev_seq));
-        const cudaError_t wait_err = cudaGetLastError();
-        if (wait_err != cudaSuccess) {
-            return static_cast<int>(wait_err);
-        }
+    const cudaError_t wait_err =
+        launch_wait_if_needed(local_flag, dev_seq, stream);
+    if (wait_err != cudaSuccess) {
+        return static_cast<int>(wait_err);
     }
     if (num_rows <= 0 || row_elems <= 0) {
         return static_cast<int>(cudaSuccess);
@@ -1122,6 +1542,39 @@ int sm120_ep_ipc_combine_wait_add_had6_pk(
         reinterpret_cast<const __nv_bfloat16*>(local_partial),
         reinterpret_cast<const uint8_t*>(peer_received),
         num_rows,
+        row_elems);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int sm120_ep_ipc_combine_wait_scatter_add_had6_pk(
+    void* output,
+    const void* peer_received,
+    const void* peer_indices,
+    int64_t m_recv,
+    int64_t row_elems,
+    const void* local_flag,
+    void* dev_seq,
+    cudaStream_t stream) {
+    const cudaError_t wait_err =
+        launch_wait_if_needed(local_flag, dev_seq, stream);
+    if (wait_err != cudaSuccess) {
+        return static_cast<int>(wait_err);
+    }
+    if (m_recv <= 0 || row_elems <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const int64_t total_blocks =
+        m_recv * ((row_elems + kHadBlockElems - 1) / kHadBlockElems);
+    const int grid = choose_warp_grid(total_blocks);
+    sm120_ep_ipc_combine_scatter_add_had6_pk_kernel<<<
+        grid,
+        kBlockThreads,
+        0,
+        stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(output),
+        reinterpret_cast<const uint8_t*>(peer_received),
+        reinterpret_cast<const int32_t*>(peer_indices),
+        m_recv,
         row_elems);
     return static_cast<int>(cudaGetLastError());
 }
