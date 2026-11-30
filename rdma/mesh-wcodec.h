@@ -46,7 +46,9 @@ enum mg_block_split_flags : uint32_t {
   MG_BS_MID_I8 = 1u << 5,
   MG_BS_MID_F16 = 1u << 6,
   MG_BS_HP_F32 = 1u << 7,
-  MG_BS_BULK_NO_FWHT = 1u << 8
+  MG_BS_BULK_NO_FWHT = 1u << 8,
+  MG_BS_BULK_BF16 = 1u << 9,
+  MG_BS_MID_BF16 = 1u << 10
 };
 
 enum mg_wire_had_flags : uint32_t {
@@ -244,6 +246,8 @@ constant uint MG_BS_MID_I8 = 1u << 5;
 constant uint MG_BS_MID_F16 = 1u << 6;
 constant uint MG_BS_HP_F32 = 1u << 7;
 constant uint MG_BS_BULK_NO_FWHT = 1u << 8;
+constant uint MG_BS_BULK_BF16 = 1u << 9;
+constant uint MG_BS_MID_BF16 = 1u << 10;
 
 constant uint MG_WIRE_F32_SCALE = 1u << 0;
 constant uint MG_WIRE_WRITE_F16 = 1u << 1;
@@ -814,10 +818,12 @@ void mg_block_split_pack_bf16(
   const bool has_perm = (p.flags & MG_BS_HAS_PERM) != 0u;
   const bool bulk_i8 = (p.flags & MG_BS_BULK_I8) != 0u;
   const bool bulk_f16 = (p.flags & MG_BS_BULK_F16) != 0u;
+  const bool bulk_bf16 = (p.flags & MG_BS_BULK_BF16) != 0u;
   const bool bulk_fwht = (p.flags & MG_BS_BULK_NO_FWHT) == 0u;
   const bool mid_fwht = (p.flags & MG_BS_MID_FWHT) != 0u;
   const bool mid_i8 = (p.flags & MG_BS_MID_I8) != 0u;
   const bool mid_f16 = (p.flags & MG_BS_MID_F16) != 0u;
+  const bool mid_bf16 = (p.flags & MG_BS_MID_BF16) != 0u;
   const uint hp_dt = (p.flags & MG_BS_HP_F32) ? 2u : 0u;
 
   const ulong row_in_base = ulong(row) * ulong(p.K);
@@ -836,7 +842,12 @@ void mg_block_split_pack_bf16(
       if (bulk_fwht) {
         mg_rad_fwht64_simd(a, b, lane, true, false);
       }
-      if (bulk_f16) {
+      if (bulk_bf16) {
+        ulong dst = ulong(row) * ulong(p.K_bulk) + c0;
+        device bfloat* ob = reinterpret_cast<device bfloat*>(out_bulk_f16);
+        ob[dst] = bfloat(a);
+        ob[dst + 1u] = bfloat(b);
+      } else if (bulk_f16) {
         ulong dst = ulong(row) * ulong(p.K_bulk) + c0;
         out_bulk_f16[dst] = half(a);
         out_bulk_f16[dst + 1u] = half(b);
@@ -903,7 +914,12 @@ void mg_block_split_pack_bf16(
         float a = mg_sanitize_f32(mg_load_typed(x_in, row_in_base + src0, in_dt));
         float b = mg_sanitize_f32(mg_load_typed(x_in, row_in_base + src1, in_dt));
         mg_rad_fwht64_simd(a, b, lane, true, false);
-        if (mid_f16) {
+        if (mid_bf16) {
+          ulong dst = ulong(row) * ulong(p.K_mid) + j0;
+          device bfloat* om = reinterpret_cast<device bfloat*>(out_mid_f16);
+          om[dst] = bfloat(a);
+          om[dst + 1u] = bfloat(b);
+        } else if (mid_f16) {
           ulong dst = ulong(row) * ulong(p.K_mid) + j0;
           out_mid_f16[dst] = half(a);
           out_mid_f16[dst + 1u] = half(b);
@@ -922,7 +938,9 @@ void mg_block_split_pack_bf16(
         uint col = base_mid + j;
         uint src = has_perm ? uint(perm[col]) : col;
         float v = mg_sanitize_f32(mg_load_typed(x_in, row_in_base + src, in_dt));
-        if (mid_f16) {
+        if (mid_bf16) {
+          reinterpret_cast<device bfloat*>(out_mid_f16)[ulong(row) * ulong(p.K_mid) + j] = bfloat(v);
+        } else if (mid_f16) {
           out_mid_f16[ulong(row) * ulong(p.K_mid) + j] = half(v);
         }
         if (mid_i8) {
@@ -3910,6 +3928,157 @@ void mg_wcodec_nvfp4_gemm_sram_bf16_mpp(
                 Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
                 acc_f[i] * rsc, p.accum_out, p.softcap, p.out_dtype);
           }
+        }
+      }
+    }
+  }
+}
+
+// 9e. 16-lane sub-warp MXFP8 Dense GEMV (M = 1..4, K % 32 == 0, BF16 IO)
+[[kernel]] void mg_wcodec_mxfp8_gemv_bf16(
+    const device bfloat* X [[buffer(0)]],
+    const device uchar* w_data [[buffer(1)]],
+    const device uchar* w_scale [[buffer(2)]],
+    device bfloat* Y [[buffer(3)]],
+    constant MgWcodecGemmParams& p [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sg_per_tg [[simdgroups_per_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]) {
+  const uint sub = lane >> 4u;
+  const uint kl = lane & 15u;
+  const uint n = group * (sg_per_tg * 2u) + sg * 2u + sub;
+  const uint M = p.M, N = p.N, K = p.K;
+  if (n >= N) return;
+
+  const ulong n_blk32 = ulong(K >> 5u);
+  const device uchar4* w4_row = reinterpret_cast<const device uchar4*>(w_data) + ulong(n) * (n_blk32 << 3u);
+  const device uchar* s_row = w_scale + ulong(n) * n_blk32;
+
+  if (M == 1u) {
+    const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(X);
+    float acc = 0.0f;
+    for (uint blk = kl; blk < uint(n_blk32); blk += 16u) {
+      const float sc = mg_e8m0_decode(s_row[blk]);
+      const uint b8 = blk << 3u;
+      float loc = 0.0f;
+      MG_UNROLL for (uint j = 0u; j < 8u; ++j) {
+        uchar4 qw = w4_row[b8 + j];
+        float4 fw = float4(mg_e4m3_decode(qw.x), mg_e4m3_decode(qw.y), mg_e4m3_decode(qw.z), mg_e4m3_decode(qw.w));
+        loc += dot(fw, float4(x4[b8 + j]));
+      }
+      acc = fma(loc, sc, acc);
+    }
+    float v = mg_sub16_sum(acc);
+    if (kl == 0u) {
+      if (p.accum_out != 0u) v += float(Y[n]);
+      if (p.softcap > 0.0f) v = p.softcap * mg_tanh_safe(v / p.softcap);
+      Y[n] = bfloat(v);
+    }
+    return;
+  }
+
+  for (uint m0 = 0u; m0 < M; m0 += 4u) {
+    const uint nm = min(4u, M - m0);
+    const device vec<bfloat, 4>* x0 = reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0) * ulong(K));
+    const device vec<bfloat, 4>* x1 = (nm > 1u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 1u) * ulong(K)) : x0;
+    const device vec<bfloat, 4>* x2 = (nm > 2u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 2u) * ulong(K)) : x0;
+    const device vec<bfloat, 4>* x3 = (nm > 3u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 3u) * ulong(K)) : x0;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint blk = kl; blk < uint(n_blk32); blk += 16u) {
+      const float sc = mg_e8m0_decode(s_row[blk]);
+      const uint b8 = blk << 3u;
+      float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
+      MG_UNROLL for (uint j = 0u; j < 8u; ++j) {
+        uchar4 qw = w4_row[b8 + j];
+        float4 fw = float4(mg_e4m3_decode(qw.x), mg_e4m3_decode(qw.y), mg_e4m3_decode(qw.z), mg_e4m3_decode(qw.w));
+        l0 += dot(fw, float4(x0[b8 + j]));
+        if (nm > 1u) l1 += dot(fw, float4(x1[b8 + j]));
+        if (nm > 2u) l2 += dot(fw, float4(x2[b8 + j]));
+        if (nm > 3u) l3 += dot(fw, float4(x3[b8 + j]));
+      }
+      a0 = fma(l0, sc, a0);
+      if (nm > 1u) a1 = fma(l1, sc, a1);
+      if (nm > 2u) a2 = fma(l2, sc, a2);
+      if (nm > 3u) a3 = fma(l3, sc, a3);
+    }
+    float acc[4] = {a0, a1, a2, a3};
+    MG_UNROLL for (uint k = 0u; k < 4u; ++k) {
+      if (k < nm) {
+        float v = mg_sub16_sum(acc[k]);
+        if (kl == 0u) {
+          ulong at = ulong(m0 + k) * ulong(N) + ulong(n);
+          if (p.accum_out != 0u) v += float(Y[at]);
+          if (p.softcap > 0.0f) v = p.softcap * mg_tanh_safe(v / p.softcap);
+          Y[at] = bfloat(v);
+        }
+      }
+    }
+  }
+}
+
+// 9f. 16-lane sub-warp BF16 Dense GEMV (M = 1..4, K % 16 == 0, BF16 IO)
+[[kernel]] void mg_wcodec_bf16_gemv_bf16(
+    const device bfloat* X [[buffer(0)]],
+    const device bfloat* W [[buffer(1)]],
+    device bfloat* Y [[buffer(2)]],
+    constant MgWcodecGemmParams& p [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sg_per_tg [[simdgroups_per_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]) {
+  const uint sub = lane >> 4u;
+  const uint kl = lane & 15u;
+  const uint n = group * (sg_per_tg * 2u) + sg * 2u + sub;
+  const uint M = p.M, N = p.N, K = p.K;
+  if (n >= N) return;
+
+  const ulong n_blk16 = ulong(K >> 4u);
+  const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(W) + ulong(n) * (n_blk16 << 2u);
+
+  if (M == 1u) {
+    const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(X);
+    float acc = 0.0f;
+    for (uint blk = kl; blk < uint(n_blk16); blk += 16u) {
+      const uint b4 = blk << 2u;
+      acc += dot(float4(w4[b4]), float4(x4[b4]))
+           + dot(float4(w4[b4 + 1u]), float4(x4[b4 + 1u]))
+           + dot(float4(w4[b4 + 2u]), float4(x4[b4 + 2u]))
+           + dot(float4(w4[b4 + 3u]), float4(x4[b4 + 3u]));
+    }
+    float v = mg_sub16_sum(acc);
+    if (kl == 0u) {
+      if (p.accum_out != 0u) v += float(Y[n]);
+      if (p.softcap > 0.0f) v = p.softcap * mg_tanh_safe(v / p.softcap);
+      Y[n] = bfloat(v);
+    }
+    return;
+  }
+
+  for (uint m0 = 0u; m0 < M; m0 += 4u) {
+    const uint nm = min(4u, M - m0);
+    const device vec<bfloat, 4>* x0 = reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0) * ulong(K));
+    const device vec<bfloat, 4>* x1 = (nm > 1u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 1u) * ulong(K)) : x0;
+    const device vec<bfloat, 4>* x2 = (nm > 2u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 2u) * ulong(K)) : x0;
+    const device vec<bfloat, 4>* x3 = (nm > 3u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 3u) * ulong(K)) : x0;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint blk = kl; blk < uint(n_blk16); blk += 16u) {
+      const uint b4 = blk << 2u;
+      float4 f0 = float4(w4[b4]), f1 = float4(w4[b4 + 1u]), f2 = float4(w4[b4 + 2u]), f3 = float4(w4[b4 + 3u]);
+      a0 += dot(f0, float4(x0[b4])) + dot(f1, float4(x0[b4 + 1u])) + dot(f2, float4(x0[b4 + 2u])) + dot(f3, float4(x0[b4 + 3u]));
+      if (nm > 1u) a1 += dot(f0, float4(x1[b4])) + dot(f1, float4(x1[b4 + 1u])) + dot(f2, float4(x1[b4 + 2u])) + dot(f3, float4(x1[b4 + 3u]));
+      if (nm > 2u) a2 += dot(f0, float4(x2[b4])) + dot(f1, float4(x2[b4 + 1u])) + dot(f2, float4(x2[b4 + 2u])) + dot(f3, float4(x2[b4 + 3u]));
+      if (nm > 3u) a3 += dot(f0, float4(x3[b4])) + dot(f1, float4(x3[b4 + 1u])) + dot(f2, float4(x3[b4 + 2u])) + dot(f3, float4(x3[b4 + 3u]));
+    }
+    float acc[4] = {a0, a1, a2, a3};
+    MG_UNROLL for (uint k = 0u; k < 4u; ++k) {
+      if (k < nm) {
+        float v = mg_sub16_sum(acc[k]);
+        if (kl == 0u) {
+          ulong at = ulong(m0 + k) * ulong(N) + ulong(n);
+          if (p.accum_out != 0u) v += float(Y[at]);
+          if (p.softcap > 0.0f) v = p.softcap * mg_tanh_safe(v / p.softcap);
+          Y[at] = bfloat(v);
         }
       }
     }

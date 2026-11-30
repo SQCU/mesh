@@ -2005,15 +2005,15 @@ class PassAutoBlockSplitLinear:
             perm_name = node.attrs.get("perm_buf")
 
             # Allocate packed tier activation buffers [M, k_tier].
-            tier_defs: list[tuple[str, int, StorageCodec, str | None, str | None]] = [
-                ("bulk", plan.k_bulk, plan.bulk_codec, node.attrs.get("w_bulk_buf"), node.attrs.get("s_bulk_buf")),
-                ("mid", plan.k_mid, plan.mid_codec, node.attrs.get("w_mid_buf"), node.attrs.get("s_mid_buf")),
-                ("hp", plan.k_hp, plan.hp_codec, node.attrs.get("w_hp_buf"), node.attrs.get("s_hp_buf")),
+            tier_defs: list[tuple[str, int, StorageCodec, str | None, str | None, str | None]] = [
+                ("bulk", plan.k_bulk, plan.bulk_codec, node.attrs.get("w_bulk_buf"), node.attrs.get("s_bulk_buf"), node.attrs.get("w_bulk_meta_buf")),
+                ("mid", plan.k_mid, plan.mid_codec, node.attrs.get("w_mid_buf"), node.attrs.get("s_mid_buf"), node.attrs.get("w_mid_meta_buf")),
+                ("hp", plan.k_hp, plan.hp_codec, node.attrs.get("w_hp_buf"), node.attrs.get("s_hp_buf"), None),
             ]
 
             pack_outs: list[str | None] = [None, None, None]
-            active_tiers: list[tuple[str, int, StorageCodec, str | None, str | None]] = []
-            for ti, (tlabel, k_tier, codec_tier, w_buf, s_buf) in enumerate(tier_defs):
+            active_tiers: list[tuple[str, int, StorageCodec, str | None, str | None, str | None]] = []
+            for ti, (tlabel, k_tier, codec_tier, w_buf, s_buf, m_buf) in enumerate(tier_defs):
                 if k_tier <= 0:
                     continue
                 act_name = f"{out_name}__bs_{tlabel}_x_{idx}"
@@ -2031,7 +2031,7 @@ class PassAutoBlockSplitLinear:
                 # Default fallback to original weight buffer if tier-specific weights were not pre-split.
                 eff_w = w_buf if w_buf is not None else (node.inputs[1] if len(node.inputs) > 1 else None)
                 eff_s = s_buf if s_buf is not None else (node.inputs[2] if len(node.inputs) > 2 else None)
-                active_tiers.append((act_name, k_tier, codec_tier, eff_w, eff_s))
+                active_tiers.append((act_name, k_tier, codec_tier, eff_w, eff_s, m_buf))
 
             if not active_tiers:
                 new_nodes.append(node)
@@ -2061,7 +2061,8 @@ class PassAutoBlockSplitLinear:
             softcap = float(node.f[0]) if node.kind == MG_OP_WCODEC_LINEAR else float(node.attrs.get("softcap", 0.0))
             scale = float(node.f[1]) if node.kind == MG_OP_WCODEC_LINEAR else float(node.attrs.get("scale", 0.0))
 
-            for t_idx, (act_name, k_tier, codec_tier, w_buf, s_buf) in enumerate(active_tiers):
+            _bf16_act_codecs = (StorageCodec.BF16, StorageCodec.NVFP4, StorageCodec.MXFP8)
+            for t_idx, (act_name, k_tier, codec_tier, w_buf, s_buf, m_buf) in enumerate(active_tiers):
                 accum_out = 1 if t_idx > 0 else 0
                 is_last = t_idx == (len(active_tiers) - 1)
                 ec = resolve_exec_codomain(codec_tier, M)
@@ -2069,7 +2070,7 @@ class PassAutoBlockSplitLinear:
                     IRNode(
                         kind=MG_OP_WCODEC_LINEAR,
                         mg_dtype=node.mg_dtype,
-                        inputs=[act_name, w_buf, s_buf, None, out_name if accum_out else None],
+                        inputs=[act_name, w_buf, s_buf, m_buf, out_name if accum_out else None],
                         outputs=[out_name],
                         u=[
                             M,
@@ -2078,7 +2079,7 @@ class PassAutoBlockSplitLinear:
                             int(codec_tier),
                             int(ec),
                             accum_out,
-                            (1 if codec_tier in HADAMARD_CODECS else 0) | (2 if codec_tier != StorageCodec.BF16 else 0),
+                            (1 if codec_tier in HADAMARD_CODECS else 0) | (2 if codec_tier not in _bf16_act_codecs else 0),
                             0,
                         ],
                         # Apply epilogue softcap/scale only on the final accumulating tier!

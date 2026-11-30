@@ -50,7 +50,9 @@ enum mg_mixed_attn_flags : uint32_t {
   MG_ATTN_FLAG_REL_CLAMP     = 1u << 11,
   MG_ATTN_FLAG_PAGE_SLOT_BYTES = 1u << 12,
   MG_ATTN_FLAG_SINK_BF16     = 1u << 13,
-  MG_ATTN_FLAG_FAST_SINGLE_PASS = 1u << 14
+  MG_ATTN_FLAG_FAST_SINGLE_PASS = 1u << 14,
+  MG_ATTN_FLAG_ORTHO_CANCELLED  = 1u << 15,
+  MG_ATTN_FLAG_KEQV_K_NORM      = 1u << 16
 };
 
 enum mg_sconv_flags : uint32_t {
@@ -124,7 +126,7 @@ struct MgMixedAttnDesc {
   float    scale;
   float    logit_softcap;
   float    rvq_body_std;
-  uint32_t _pad0;
+  float    k_norm_eps;
 };
 
 struct MgInkling2PrepDesc {
@@ -287,6 +289,8 @@ constant uint MG_ATTN_FLAG_REL_CLAMP       = 1u << 11;
 constant uint MG_ATTN_FLAG_PAGE_SLOT_BYTES = 1u << 12;
 constant uint MG_ATTN_FLAG_SINK_BF16       = 1u << 13;
 constant uint MG_ATTN_FLAG_FAST_SINGLE_PASS = 1u << 14;
+constant uint MG_ATTN_FLAG_ORTHO_CANCELLED  = 1u << 15;
+constant uint MG_ATTN_FLAG_KEQV_K_NORM      = 1u << 16;
 
 constant uint MG_SCONV_FLAG_DYNAMIC        = 1u << 0;
 constant uint MG_SCONV_FLAG_STATIC_K_MAJOR = 1u << 1;
@@ -364,7 +368,7 @@ struct MgMixedAttnDesc {
   float scale;
   float logit_softcap;
   float rvq_body_std;
-  uint  _pad0;
+  float k_norm_eps;
 };
 
 struct MgInkling2PrepDesc {
@@ -1126,6 +1130,7 @@ inline void mg_decode_kv_block_to_smem(
     uint bs46_hi_mask,
     bool is_val,
     bool rht_no_rht,
+    bool ortho_cancelled,
     const device uchar* rvq_remap,
     const device half4* rvq_codebooks,
     const device half4* rvq_mu,
@@ -1135,15 +1140,22 @@ inline void mg_decode_kv_block_to_smem(
   uint n_blks = D >> 6u;
   if (codec_id == MG_CODEC_BF16) {
     uint base = blk * 64u + lane * 2u;
-    sm_dst[lane * 2u] = float(mg_load_bf16_unaligned(slot_ptr + base * 2u));
-    sm_dst[lane * 2u + 1u] = float(mg_load_bf16_unaligned(slot_ptr + (base + 1u) * 2u));
+    float a = float(mg_load_bf16_unaligned(slot_ptr + base * 2u));
+    float b = float(mg_load_bf16_unaligned(slot_ptr + (base + 1u) * 2u));
+    if (ortho_cancelled) {
+      mg_fwht64_simd_pair(a, b, lane);
+    }
+    sm_dst[lane * 2u] = a;
+    sm_dst[lane * 2u + 1u] = b;
     return;
   }
   if (codec_id == MG_CODEC_HAD_INT8) {
     float s = float(mg_load_f16_unaligned(slot_ptr + n_blks * 64u + blk * 2u));
     float a = float(char(slot_ptr[blk * 64u + lane * 2u])) * s;
     float b = float(char(slot_ptr[blk * 64u + lane * 2u + 1u])) * s;
-    mg_fwht64_simd_pair(a, b, lane);
+    if (!ortho_cancelled) {
+      mg_fwht64_simd_pair(a, b, lane);
+    }
     sm_dst[lane * 2u] = a;
     sm_dst[lane * 2u + 1u] = b;
     return;
@@ -1152,7 +1164,9 @@ inline void mg_decode_kv_block_to_smem(
     float s = float(mg_load_f16_unaligned(slot_ptr + n_blks * 48u + blk * 2u));
     float a, b;
     mg_unpack_int6_pair_u8(slot_ptr + blk * 48u, lane, s, a, b);
-    mg_fwht64_simd_pair(a, b, lane);
+    if (!ortho_cancelled) {
+      mg_fwht64_simd_pair(a, b, lane);
+    }
     sm_dst[lane * 2u] = a;
     sm_dst[lane * 2u + 1u] = b;
     return;
@@ -1162,7 +1176,9 @@ inline void mg_decode_kv_block_to_smem(
     uchar byte = slot_ptr[blk * 32u + lane];
     float a = float(int(byte & 0xFu) - 8) * s;
     float b = float(int((byte >> 4u) & 0xFu) - 8) * s;
-    mg_fwht64_simd_pair(a, b, lane);
+    if (!ortho_cancelled) {
+      mg_fwht64_simd_pair(a, b, lane);
+    }
     sm_dst[lane * 2u] = a;
     sm_dst[lane * 2u + 1u] = b;
     return;
@@ -1179,6 +1195,9 @@ inline void mg_decode_kv_block_to_smem(
     a *= mg_rad_sign(ia);
     b *= mg_rad_sign(ib);
     mg_add_top2_meta(bp + 36u, ia, ib, a, b);
+    if (ortho_cancelled) {
+      mg_fwht64_simd_pair(a, b, lane);
+    }
     sm_dst[ia] = a;
     sm_dst[ib] = b;
     return;
@@ -1194,6 +1213,9 @@ inline void mg_decode_kv_block_to_smem(
     a *= mg_rad_sign(ia);
     b *= mg_rad_sign(ib);
     mg_add_top2_meta(bp + 52u, ia, ib, a, b);
+    if (ortho_cancelled) {
+      mg_fwht64_simd_pair(a, b, lane);
+    }
     sm_dst[ia] = a;
     sm_dst[ib] = b;
     return;
@@ -1215,26 +1237,34 @@ inline void mg_decode_kv_block_to_smem(
       a = float(int(byte & 0xFu) - 8) * s;
       b = float(int((byte >> 4u) & 0xFu) - 8) * s;
     }
-    mg_fwht64_simd_pair(a, b, lane);
+    if (!ortho_cancelled) {
+      mg_fwht64_simd_pair(a, b, lane);
+    }
     sm_dst[lane * 2u] = a;
     sm_dst[lane * 2u + 1u] = b;
     return;
   }
   if (codec_id == MG_CODEC_TURBOQUANT_4B) {
     uchar byte = slot_ptr[blk * 32u + lane];
+    float a, b;
     if (!is_val) {
       float s = float(mg_load_f16_unaligned(slot_ptr + n_blks * 32u + blk * 2u));
-      float a = MG_LLOYD_MAX_G16[byte & 0xFu] * s;
-      float b = MG_LLOYD_MAX_G16[(byte >> 4u) & 0xFu] * s;
+      a = MG_LLOYD_MAX_G16[byte & 0xFu] * s;
+      b = MG_LLOYD_MAX_G16[(byte >> 4u) & 0xFu] * s;
       mg_fwht64_simd_pair(a, b, lane);
-      sm_dst[lane * 2u] = a * mg_rad_sign(lane * 2u);
-      sm_dst[lane * 2u + 1u] = b * mg_rad_sign(lane * 2u + 1u);
+      a *= mg_rad_sign(lane * 2u);
+      b *= mg_rad_sign(lane * 2u + 1u);
     } else {
       float s = float(mg_load_f16_unaligned(slot_ptr + (D >> 1u)));
       float mn = float(mg_load_f16_unaligned(slot_ptr + (D >> 1u) + 2u));
-      sm_dst[lane * 2u] = float(byte & 0xFu) * s + mn;
-      sm_dst[lane * 2u + 1u] = float((byte >> 4u) & 0xFu) * s + mn;
+      a = float(byte & 0xFu) * s + mn;
+      b = float((byte >> 4u) & 0xFu) * s + mn;
     }
+    if (ortho_cancelled) {
+      mg_fwht64_simd_pair(a, b, lane);
+    }
+    sm_dst[lane * 2u] = a;
+    sm_dst[lane * 2u + 1u] = b;
     return;
   }
   if (codec_id == MG_CODEC_INT4_RHT_ZP) {
@@ -1248,6 +1278,9 @@ inline void mg_decode_kv_block_to_smem(
       mg_fwht64_simd_pair(a, b, lane);
       a *= mg_rad_sign(lane * 2u);
       b *= mg_rad_sign(lane * 2u + 1u);
+    }
+    if (ortho_cancelled) {
+      mg_fwht64_simd_pair(a, b, lane);
     }
     sm_dst[lane * 2u] = a;
     sm_dst[lane * 2u + 1u] = b;
@@ -1312,6 +1345,7 @@ inline void mg_decode_kv_block_to_smem(
     device float* m_part               [[buffer(20)]],
     device float* l_part               [[buffer(21)]],
     constant MgMixedAttnDesc& cfg      [[buffer(22)]],
+    const device bfloat* k_norm_w      [[buffer(23)]],
     uint3 tgid                         [[threadgroup_position_in_grid]],
     uint lane                          [[thread_index_in_simdgroup]],
     uint sg                            [[simdgroup_index_in_threadgroup]]) {
@@ -1337,7 +1371,18 @@ inline void mg_decode_kv_block_to_smem(
   uint n_blks = D >> 6u;
   uint seq_len = uint(max(seq_lens[b], 0));
 
-  bfloat q_reg[4][16];
+  bool k_eq_v = (cfg.flags & MG_ATTN_FLAG_K_EQ_V) != 0u;
+  bool use_page_off = (cfg.flags & MG_ATTN_FLAG_PAGE_BYTE_OFF) != 0u;
+  bool use_page_slot_b = (cfg.flags & MG_ATTN_FLAG_PAGE_SLOT_BYTES) != 0u;
+  bool use_slot_bos = (cfg.flags & MG_ATTN_FLAG_SLOT_BOS) != 0u;
+  bool use_keqv_rope = (cfg.flags & MG_ATTN_FLAG_KEQV_ROPE) != 0u;
+  bool use_keqv_k_norm = (cfg.flags & MG_ATTN_FLAG_KEQV_K_NORM) != 0u;
+  bool use_rvq_adc = (cfg.flags & MG_ATTN_FLAG_RVQ_ADC_LUT) != 0u;
+  bool rht_no_rht = (cfg.flags & MG_ATTN_FLAG_RHT_ZP_NO_RHT) != 0u;
+  bool ortho_cancelled = ((cfg.flags & MG_ATTN_FLAG_ORTHO_CANCELLED) != 0u) &&
+      !use_keqv_rope && !use_keqv_k_norm && !use_rvq_adc && ((D & 63u) == 0u);
+
+  float q_reg[4][16];
   float acc[4][16];
   float m_max[4];
   float l_sum[4];
@@ -1356,8 +1401,17 @@ inline void mg_decode_kv_block_to_smem(
     const device bfloat* qp = Q + (ulong(b * cfg.q_len + q_idx) * cfg.n_q_heads + qh) * D;
     for (uint i = 0u; i < 16u; ++i) {
       uint d = lane + i * 32u;
-      q_reg[qi][i] = (head_active && d < D) ? qp[d] : bfloat(0.0f);
+      q_reg[qi][i] = (head_active && d < D) ? float(qp[d]) : 0.0f;
       acc[qi][i] = 0.0f;
+    }
+    if (ortho_cancelled && head_active) {
+      for (uint blk = 0u; blk < n_blks; ++blk) {
+        float qa = q_reg[qi][blk * 2u];
+        float qb = q_reg[qi][blk * 2u + 1u];
+        mg_fwht64_simd_pair(qa, qb, lane);
+        q_reg[qi][blk * 2u] = qa;
+        q_reg[qi][blk * 2u + 1u] = qb;
+      }
     }
     m_max[qi] = -INFINITY;
     l_sum[qi] = 0.0f;
@@ -1381,14 +1435,6 @@ inline void mg_decode_kv_block_to_smem(
   uint items_per_split = (total_items + cfg.num_splits - 1u) / cfg.num_splits;
   uint i_start = w_start + split_id * items_per_split;
   uint i_end = min(i_start + items_per_split, w_end);
-
-  bool k_eq_v = (cfg.flags & MG_ATTN_FLAG_K_EQ_V) != 0u;
-  bool use_page_off = (cfg.flags & MG_ATTN_FLAG_PAGE_BYTE_OFF) != 0u;
-  bool use_page_slot_b = (cfg.flags & MG_ATTN_FLAG_PAGE_SLOT_BYTES) != 0u;
-  bool use_slot_bos = (cfg.flags & MG_ATTN_FLAG_SLOT_BOS) != 0u;
-  bool use_keqv_rope = (cfg.flags & MG_ATTN_FLAG_KEQV_ROPE) != 0u;
-  bool use_rvq_adc = (cfg.flags & MG_ATTN_FLAG_RVQ_ADC_LUT) != 0u;
-  bool rht_no_rht = (cfg.flags & MG_ATTN_FLAG_RHT_ZP_NO_RHT) != 0u;
 
   threadgroup float sm_k[2 * 512];
   threadgroup float sm_v[2 * 512];
@@ -1452,21 +1498,21 @@ inline void mg_decode_kv_block_to_smem(
       if (!rvq_adc_skip_k) {
         mg_decode_kv_block_to_smem(
             k_pool + sm_k_off[ki], codec, D, blk,
-            cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, false, rht_no_rht,
+            cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, false, rht_no_rht, ortho_cancelled,
             rvq_remap, rvq_codebooks, rvq_mu, cfg.rvq_body_std,
             lane, sm_k + ki * D + blk * 64u);
       }
       if (!k_eq_v) {
         mg_decode_kv_block_to_smem(
             v_pool + sm_v_off[ki], codec, D, blk,
-            cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, true, rht_no_rht,
+            cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, true, rht_no_rht, ortho_cancelled,
             rvq_remap, rvq_codebooks, rvq_mu, cfg.rvq_body_std,
             lane, sm_v + ki * D + blk * 64u);
       } else if (rvq_adc_skip_k) {
         // k_eq_v + RVQ_27B ADC: K used ADC LUT, decode shared V into sm_v
         mg_decode_kv_block_to_smem(
             k_pool + sm_k_off[ki], codec, D, blk,
-            cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, true, rht_no_rht,
+            cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, true, rht_no_rht, ortho_cancelled,
             rvq_remap, rvq_codebooks, rvq_mu, cfg.rvq_body_std,
             lane, sm_v + ki * D + blk * 64u);
       }
@@ -1493,11 +1539,22 @@ inline void mg_decode_kv_block_to_smem(
             k_loc[i] = kv;
             v_loc[i] = k_eq_v ? kv : ((d < D) ? kv_v_ptr[d] : 0.0f);
           }
+          if (k_eq_v && use_keqv_k_norm) {
+            float ss = 0.0f;
+            for (uint i = 0u; i < d_iters; ++i) {
+              uint d = lane + i * 32u;
+              if (d < D) ss += k_loc[i] * k_loc[i];
+            }
+            float inv_rms = rsqrt(simd_sum(ss) / float(D) + cfg.k_norm_eps);
+            for (uint i = 0u; i < d_iters; ++i) {
+              uint d = lane + i * 32u;
+              if (d < D) k_loc[i] = k_loc[i] * inv_rms * float(k_norm_w[d]);
+            }
+          }
           if (k_eq_v && use_keqv_rope && cfg.rope_half_dim > 0u) {
-            uint rhd = cfg.rope_half_dim; // e.g. 64 for Gemma-4 hd=512 (0..63 <-> 256..319 or 0..63 <-> 64..127)
-            uint half_d = D >> 1u;
+            uint rhd = cfg.rope_half_dim;
             uint r_iters = (rhd + 31u) >> 5u;
-            uint h_off_iters = half_d >> 5u;
+            uint h_off_iters = rhd >> 5u;
             for (uint ri = 0u; ri < r_iters; ++ri) {
               uint rd = lane + ri * 32u;
               if (rd < rhd && (ri + h_off_iters) < d_iters) {
@@ -1665,6 +1722,8 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
   bool has_q_pos = (cfg.flags & MG_ATTN_FLAG_HAS_Q_POS) != 0u;
   bool use_rel = (cfg.d_rel > 0u && cfg.rel_extent > 0u);
   bool rel_clamp = (cfg.flags & MG_ATTN_FLAG_REL_CLAMP) != 0u;
+  bool ortho_cancelled = ((cfg.flags & MG_ATTN_FLAG_ORTHO_CANCELLED) != 0u) &&
+      ((cfg.flags & (MG_ATTN_FLAG_KEQV_ROPE | MG_ATTN_FLAG_KEQV_K_NORM | MG_ATTN_FLAG_RVQ_ADC_LUT)) == 0u);
 
   #pragma clang loop unroll(full)
   for (uint qi = 0u; qi < Q_TILE; ++qi) {
@@ -1676,6 +1735,14 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
     q_reg[qi] = head_active
         ? float4(float(qp[lane]), float(qp[lane + 32u]), float(qp[lane + 64u]), float(qp[lane + 96u]))
         : float4(0.0f);
+    if (ortho_cancelled && head_active) {
+      float qa = q_reg[qi].x, qb = q_reg[qi].y;
+      mg_fwht64_simd_pair(qa, qb, lane);
+      q_reg[qi].x = qa; q_reg[qi].y = qb;
+      float qc = q_reg[qi].z, qd = q_reg[qi].w;
+      mg_fwht64_simd_pair(qc, qd, lane);
+      q_reg[qi].z = qc; q_reg[qi].w = qd;
+    }
     acc[qi] = float4(0.0f);
     m_max[qi] = -INFINITY;
     l_sum[qi] = 0.0f;
@@ -1759,7 +1826,7 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
       const device uchar* vp = v_pool + sm_v_off[sg];
       threadgroup float* sk = sm_k + sg * 128u;
       threadgroup float* sv = sm_v + sg * 128u;
-      if (codec == MG_CODEC_BF16) {
+      if (codec == MG_CODEC_BF16 && !ortho_cancelled) {
         const device bfloat* kb = reinterpret_cast<const device bfloat*>(kp);
         sk[lane]       = float(kb[lane]);
         sk[lane + 32u] = float(kb[lane + 32u]);
@@ -1774,17 +1841,17 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
         }
       } else {
         mg_decode_kv_block_to_smem(
-            kp, codec, 128u, 0u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, false, rht_no_rht,
+            kp, codec, 128u, 0u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, false, rht_no_rht, ortho_cancelled,
             rvq_remap, rvq_codebooks, rvq_mu, cfg.rvq_body_std, lane, sk);
         mg_decode_kv_block_to_smem(
-            kp, codec, 128u, 1u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, false, rht_no_rht,
+            kp, codec, 128u, 1u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, false, rht_no_rht, ortho_cancelled,
             rvq_remap, rvq_codebooks, rvq_mu, cfg.rvq_body_std, lane, sk + 64u);
         if (!k_eq_v) {
           mg_decode_kv_block_to_smem(
-              vp, codec, 128u, 0u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, true, rht_no_rht,
+              vp, codec, 128u, 0u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, true, rht_no_rht, ortho_cancelled,
               rvq_remap, rvq_codebooks, rvq_mu, cfg.rvq_body_std, lane, sv);
           mg_decode_kv_block_to_smem(
-              vp, codec, 128u, 1u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, true, rht_no_rht,
+              vp, codec, 128u, 1u, cfg.bs46_n_hi_blocks, cfg.bs46_hi_block_mask, true, rht_no_rht, ortho_cancelled,
               rvq_remap, rvq_codebooks, rvq_mu, cfg.rvq_body_std, lane, sv + 64u);
         }
       }
@@ -1849,6 +1916,14 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
       }
       float inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
       float4 ov = acc[0] * inv_denom;
+      if (ortho_cancelled) {
+        float oa = ov.x, ob = ov.y;
+        mg_fwht64_simd_pair(oa, ob, lane);
+        ov.x = oa; ov.y = ob;
+        float oc = ov.z, od = ov.w;
+        mg_fwht64_simd_pair(oc, od, lane);
+        ov.z = oc; ov.w = od;
+      }
       device bfloat* dst = out_bf16 + row_h * 128ul;
       if ((cfg.flags & MG_ATTN_FLAG_GATE_ATTN) != 0u) {
         const device bfloat* gptr = gate_attn + row_h * 128ul;
@@ -2023,7 +2098,9 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
     constant MgMixedAttnDesc& cfg  [[buffer(6)]],
     const device int* seq_lens     [[buffer(7)]],
     uint row                       [[threadgroup_position_in_grid]],
-    uint tid                       [[thread_index_in_threadgroup]]) {
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]]) {
   uint total_rows = cfg.batch_size * cfg.q_len * cfg.n_q_heads;
   if (row >= total_rows) return;
   if ((cfg.flags & MG_ATTN_FLAG_FAST_SINGLE_PASS) != 0u) {
@@ -2065,21 +2142,52 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
 
   device bfloat* dst = out_bf16 + ulong(row) * D;
   const device bfloat* gptr = gate_attn + ulong(row) * D;
-  for (uint d = tid; d < D; d += 256u) {
-    float acc = 0.0f;
-    for (uint s = 0u; s < S; ++s) {
-      float ms = m_part[sbase + s];
-      float ls = l_part[sbase + s];
-      if (ls > 0.0f && isfinite(ms)) {
-        acc += O_part[(sbase + s) * D + d] * exp(ms - m_tot);
+  bool ortho_cancelled = ((cfg.flags & MG_ATTN_FLAG_ORTHO_CANCELLED) != 0u) &&
+      ((cfg.flags & (MG_ATTN_FLAG_KEQV_ROPE | MG_ATTN_FLAG_KEQV_K_NORM | MG_ATTN_FLAG_RVQ_ADC_LUT)) == 0u) &&
+      ((D & 63u) == 0u);
+  if (ortho_cancelled) {
+    uint n_blks = D >> 6u;
+    for (uint blk = sg; blk < n_blks; blk += 8u) {
+      uint d0 = blk * 64u + lane;
+      uint d1 = d0 + 32u;
+      float acc0 = 0.0f;
+      float acc1 = 0.0f;
+      for (uint s = 0u; s < S; ++s) {
+        float ms = m_part[sbase + s];
+        float ls = l_part[sbase + s];
+        if (ls > 0.0f && isfinite(ms)) {
+          float w = exp(ms - m_tot);
+          acc0 += O_part[(sbase + s) * D + d0] * w;
+          acc1 += O_part[(sbase + s) * D + d1] * w;
+        }
       }
+      float y0 = acc0 * inv_denom;
+      float y1 = acc1 * inv_denom;
+      mg_fwht64_simd_pair(y0, y1, lane);
+      if (use_gate) {
+        y0 *= 1.0f / (1.0f + exp(-float(gptr[d0])));
+        y1 *= 1.0f / (1.0f + exp(-float(gptr[d1])));
+      }
+      dst[d0] = bfloat(y0);
+      dst[d1] = bfloat(y1);
     }
-    float y = acc * inv_denom;
-    if (use_gate) {
-      float gv = float(gptr[d]);
-      y *= 1.0f / (1.0f + exp(-gv));
+  } else {
+    for (uint d = tid; d < D; d += 256u) {
+      float acc = 0.0f;
+      for (uint s = 0u; s < S; ++s) {
+        float ms = m_part[sbase + s];
+        float ls = l_part[sbase + s];
+        if (ls > 0.0f && isfinite(ms)) {
+          acc += O_part[(sbase + s) * D + d] * exp(ms - m_tot);
+        }
+      }
+      float y = acc * inv_denom;
+      if (use_gate) {
+        float gv = float(gptr[d]);
+        y *= 1.0f / (1.0f + exp(-gv));
+      }
+      dst[d] = bfloat(y);
     }
-    dst[d] = bfloat(y);
   }
 }
 

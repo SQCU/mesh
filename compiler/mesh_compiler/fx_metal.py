@@ -179,35 +179,45 @@ def _mesh_head_norm_rope_kv(
 ) -> torch.Tensor:
     B_tot = qkv.shape[0]
     ql = max(1, int(q_len))
-    q_raw = qkv[:, : h_q * head_dim].reshape(B_tot, h_q, head_dim)
-    qf = q_raw.float()
-    q_norm = (qf * torch.rsqrt(qf.pow(2).mean(-1, keepdim=True) + eps)).to(qkv.dtype) * w_q
+    rm = int(rope_mode) & 0x7F
+    no_v_norm = (int(rope_mode) & 0x80) != 0
     p0 = int(pos.item())
     half = head_dim // 2
-    if rope_mode == 1:
+    if rm == 1:
         inv_f = torch.pow(rope_base, -torch.arange(half, device=qkv.device, dtype=torch.float32) / half)
     else:
         inv_f = 1.0 / freqs.float()
 
     def apply_rope_pos(t, p_val):
+        if rm == 0:
+            return t
         theta = float(p_val) * inv_f
         c, s = torch.cos(theta), torch.sin(theta)
         tf = t.float()
         a, b = tf[..., :half], tf[..., half:]
         return torch.cat([a * c - b * s, a * s + b * c], dim=-1).to(t.dtype)
 
-    if ql == 1:
-        q_out = apply_rope_pos(q_norm, p0)
+    if h_q > 0:
+        q_raw = qkv[:, : h_q * head_dim].reshape(B_tot, h_q, head_dim)
+        qf = q_raw.float()
+        q_norm = (qf * torch.rsqrt(qf.pow(2).mean(-1, keepdim=True) + eps)).to(qkv.dtype) * w_q
+        if ql == 1:
+            q_out = apply_rope_pos(q_norm, p0)
+        else:
+            q_list = [apply_rope_pos(q_norm[bi : bi + 1], p0 + (bi % ql)) for bi in range(B_tot)]
+            q_out = torch.cat(q_list, dim=0)
     else:
-        q_list = [apply_rope_pos(q_norm[bi : bi + 1], p0 + (bi % ql)) for bi in range(B_tot)]
-        q_out = torch.cat(q_list, dim=0)
+        q_out = torch.empty((B_tot, 1, head_dim), dtype=qkv.dtype, device=qkv.device)
     if h_kv > 0:
         k_raw = qkv[:, h_q * head_dim : (h_q + h_kv) * head_dim].reshape(B_tot, h_kv, head_dim)
         v_raw = qkv[:, (h_q + h_kv) * head_dim :].reshape(B_tot, h_kv, head_dim)
         kf = k_raw.float()
         k_norm = (kf * torch.rsqrt(kf.pow(2).mean(-1, keepdim=True) + eps)).to(qkv.dtype) * w_k
-        vf = v_raw.float()
-        v_norm = (vf * torch.rsqrt(vf.pow(2).mean(-1, keepdim=True) + eps)).to(qkv.dtype)
+        if no_v_norm:
+            v_norm = v_raw
+        else:
+            vf = v_raw.float()
+            v_norm = (vf * torch.rsqrt(vf.pow(2).mean(-1, keepdim=True) + eps)).to(qkv.dtype)
         for bi in range(B_tot):
             stream = bi // ql
             p_val = p0 + (bi % ql)
@@ -219,7 +229,7 @@ def _mesh_head_norm_rope_kv(
 
 @_mesh_head_norm_rope_kv.register_fake
 def _(qkv, w_q, w_k, pos, freqs, h_q, h_kv, head_dim, rope_mode, rope_base, max_seq, window, eps, k_cache, v_cache, q_len=1):
-    return torch.empty((qkv.shape[0], h_q, head_dim), dtype=qkv.dtype, device=qkv.device)
+    return torch.empty((qkv.shape[0], max(1, int(h_q)), head_dim), dtype=qkv.dtype, device=qkv.device)
 
 
 @torch.library.custom_op("mesh::kv_sdpa_decode", mutates_args=())
@@ -482,7 +492,11 @@ def _dequant_wcodec_2d(
         return w_f
 
     if codec == StorageCodec.MXFP8:
-        w_f = w_payload.float().reshape(n_out, k_in)
+        if w_payload.dtype == torch.uint8:
+            w_f = w_payload.view(torch.float8_e4m3fn).float().reshape(n_out, k_in)
+            w_f = torch.where(torch.isnan(w_f), torch.zeros_like(w_f), w_f)
+        else:
+            w_f = w_payload.float().reshape(n_out, k_in)
         if w_scale is not None and w_scale.numel() > 0:
             if w_scale.dtype == torch.uint8:
                 s_e8m0 = torch.pow(2.0, (w_scale.to(torch.int32) - 127).float())
@@ -668,6 +682,7 @@ def _mesh_block_split_linear(
     bulk_codec: int,
     mid_codec: int,
     softcap: float,
+    w_bulk_meta: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     x_p = x.index_select(-1, perm.long()) if (perm is not None and perm.numel() > 0) else x
     # Derive N_out from the first non-empty weight tier
@@ -679,7 +694,10 @@ def _mesh_block_split_linear(
     acc = torch.zeros((*x.shape[:-1], n_out), dtype=torch.float32, device=x.device)
     off = 0
     if k_bulk > 0 and w_bulk is not None and w_bulk.numel() > 0:
-        wb = _dequant_wcodec_2d(w_bulk, s_bulk, None, bulk_codec, n_out, k_bulk)
+        eff_meta = w_bulk_meta
+        if eff_meta is None and int(bulk_codec) == int(StorageCodec.NVFP4):
+            eff_meta = torch.tensor([1.0 / 64.0], dtype=torch.float32, device=x.device)
+        wb = _dequant_wcodec_2d(w_bulk, s_bulk, eff_meta, bulk_codec, n_out, k_bulk)
         acc = acc + torch.nn.functional.linear(x_p[..., off : off + k_bulk].float(), wb)
         off += k_bulk
     if k_mid > 0 and w_mid is not None and w_mid.numel() > 0:
@@ -692,7 +710,7 @@ def _mesh_block_split_linear(
 
 
 @_mesh_block_split_linear.register_fake
-def _(x, perm, w_bulk, s_bulk, w_mid, s_mid, w_hp, k_bulk, k_mid, k_hp, bulk_codec, mid_codec, softcap):
+def _(x, perm, w_bulk, s_bulk, w_mid, s_mid, w_hp, k_bulk, k_mid, k_hp, bulk_codec, mid_codec, softcap, w_bulk_meta=None):
     n_out = 0
     for wt in (w_hp, w_mid, w_bulk):
         if wt is not None and wt.ndim >= 1 and wt.shape[0] > 0:
@@ -2563,6 +2581,7 @@ def _lower_fx_to_ir_internal(
         # ---- Pattern B4: Mixed-Tier BlockSplit Linear -> lowered by PassAutoBlockSplitLinear ----
         if _is_op(node, "mesh::block_split_linear"):
             (x_n, perm_n, wb_n, sb_n, wm_n, sm_n, wh_n, k_bulk, k_mid, k_hp, bulk_c, mid_c, softcap) = node.args[:13]
+            wb_meta_n = node.args[13] if len(node.args) > 13 else node.kwargs.get("w_bulk_meta", None)
             yv = ensure_val(node)
             M = math.prod(yv.shape[:-1])
             N = yv.shape[-1]
@@ -2594,6 +2613,7 @@ def _lower_fx_to_ir_internal(
                     "perm_buf": resolve_opt(perm_n),
                     "w_bulk_buf": resolve_opt(wb_n),
                     "s_bulk_buf": resolve_opt(sb_n),
+                    "w_bulk_meta_buf": resolve_opt(wb_meta_n),
                     "w_mid_buf": resolve_opt(wm_n),
                     "s_mid_buf": resolve_opt(sm_n),
                     "w_hp_buf": resolve_opt(wh_n),
@@ -3248,12 +3268,14 @@ def _lower_fx_to_ir_internal(
 
         raise NotImplementedError(f"Unsupported FX node in mesh-graph Metal lowering: {node.name} ({node.target})")
 
-    # Mark graph outputs as persistent before IR passes so PassHoistTransientBuffers never marks them transient!
+    # Mark graph outputs (and any alias ancestors) as persistent before IR passes so PassHoistTransientBuffers never marks them transient!
     for on in output_nodes:
         rn_name = resolve(on)
-        if rn_name in vals:
-            vals[rn_name].is_persistent = True
-            vals[rn_name].buf_kind = MG_BUF_STATE
+        cur_nm: str | None = rn_name
+        while cur_nm is not None and cur_nm in vals:
+            vals[cur_nm].is_persistent = True
+            vals[cur_nm].buf_kind = MG_BUF_STATE
+            cur_nm = vals[cur_nm].alias_of
 
     ir_graph = MeshIRGraph(nodes=ops, values=vals)
     if enable_ir_passes:
@@ -3367,18 +3389,29 @@ def compile_fx_to_metal(
         return cur
 
     # 3. Assign persistent state buffers to graph outputs (so callers can read them zero-copy!)
+    def _ensure_output_buf(nm: str) -> int:
+        tv = vals[nm]
+        if tv.buf_id >= 0:
+            return tv.buf_id
+        if tv.alias_of is not None:
+            pbid = _ensure_output_buf(tv.alias_of)
+            tv.buf_id = lib.mesh_graph_add_buffer(handle, tv.nbytes, MG_BUF_VIEW, None, pbid, tv.alias_byte_off)
+            tv.buf_kind = MG_BUF_VIEW
+            tv.is_persistent = True
+            return tv.buf_id
+        tv.buf_id = lib.mesh_graph_add_buffer(handle, tv.nbytes, MG_BUF_STATE, None, -1, 0)
+        tv.buf_kind = MG_BUF_STATE
+        tv.is_persistent = True
+        return tv.buf_id
+
     output_meta: list[tuple[str, int, tuple[int, ...], torch.dtype]] = []
     for on in output_nodes:
         rn_name = resolve_name(on.name)
         tv = vals[rn_name]
         val_t = on.meta["val"]
         dt = torch.int32 if val_t.dtype == torch.int64 else val_t.dtype
-        if tv.buf_id < 0:
-            bid = lib.mesh_graph_add_buffer(handle, tv.nbytes, MG_BUF_STATE, None, -1, 0)
-            tv.buf_id = bid
-            tv.buf_kind = MG_BUF_STATE
-            tv.is_persistent = True
-        output_meta.append((on.name, tv.buf_id, tv.shape, dt))
+        bid = _ensure_output_buf(rn_name)
+        output_meta.append((on.name, bid, tv.shape, dt))
 
     # 4. Allocate transient intermediates via MG_BUF_TRANSIENT (wave-aware MTLHeap in libmesh-graph.dylib)
     #    or legacy static liveness interval coloring into MG_BUF_ARENA when enable_transient_heap=False.
