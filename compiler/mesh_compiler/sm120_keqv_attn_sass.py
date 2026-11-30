@@ -660,6 +660,7 @@ def build_keqv_had6_compiled_plan(
     contract: WorkloadContract | None = None,
     target: str = KEQV_DEFAULT_TARGET,
     profile_id: str = KEQV_DEFAULT_PROFILE_ID,
+    codec_id: str = "keqv_had6_v1",
     scope_id: str = "keqv_had6_split_ws",
     stream_key: str = "default",
     digest: str = "",
@@ -715,9 +716,18 @@ def build_keqv_had6_compiled_plan(
         )
     )
 
+    is_bs46 = codec_id == "keqv_bs46_v1"
+    slot_bytes = 304 if is_bs46 else 400
+    sc = StorageCodec.BS46 if is_bs46 else StorageCodec.HAD_INT6
+    ksym = (
+        "sm120_keqv_bs46_paged_attn_split"
+        if is_bs46
+        else "sm120_keqv_had6_paged_attn_amortized"
+    )
     gqa = num_heads // num_kv_heads
     merge_cubin = build_keqv_online_softmax_merge_bf16_cubin()
-    eff_digest = digest or f"keqv_had6:{merge_cubin.cubin_sha256[:16]}"
+    tag = "keqv_bs46" if is_bs46 else "keqv_had6"
+    eff_digest = digest or f"{tag}:{merge_cubin.cubin_sha256[:16]}"
 
     seg_o_bytes = int(max_batch) * int(num_heads) * int(max_splits) * int(head_dim) * 4
     seg_m_bytes = int(max_batch) * int(num_heads) * int(max_splits) * 4
@@ -774,15 +784,15 @@ def build_keqv_had6_compiled_plan(
         ),
         "kv_cache": IRValue(
             "kv_cache",
-            (1, num_kv_heads, 1, 400),
+            (1, num_kv_heads, 1, slot_bytes),
             MG_DTYPE_BF16,
-            num_kv_heads * 400,
+            num_kv_heads * slot_bytes,
             is_persistent=True,
             domain=DataDomain.KV_HOT,
-            storage_codec=StorageCodec.HAD_INT6,
+            storage_codec=sc,
             basis=RAD_FWHT64_BASIS,
             mem_scope=MemScope.KV_POOL,
-            codec_id="keqv_had6_v1",
+            codec_id=codec_id,
         ),
         "k_norm_w": IRValue(
             "k_norm_w",
@@ -863,7 +873,7 @@ def build_keqv_had6_compiled_plan(
             num_kv_heads,
             head_dim,
             max_splits,
-            int(StorageCodec.HAD_INT6),
+            int(sc),
             int(ExecCodomain.MPP_F16),
             int(ExecCodomain.MPP_F16),
         ],
@@ -879,8 +889,8 @@ def build_keqv_had6_compiled_plan(
         ),
         numerics=NumericsContract.APPROX_VARIANT,
         attrs={
-            "codec_id": "keqv_had6_v1",
-            "storage_codec": StorageCodec.HAD_INT6.name,
+            "codec_id": codec_id,
+            "storage_codec": sc.name,
             "exec_codomain": int(ExecCodomain.MPP_F16),
             "ortho_basis": RAD_FWHT64_BASIS,
             "kv_view_mode": view.mode.value,
@@ -894,7 +904,7 @@ def build_keqv_had6_compiled_plan(
             "tile_q_schedule": (4, 8),
             "gqa": gqa,
             "profile_id": profile_id,
-            "kernel_symbol": "sm120_keqv_had6_paged_attn_amortized",
+            "kernel_symbol": ksym,
         },
         cert=LoweringCertificate(
             node_idx=0,

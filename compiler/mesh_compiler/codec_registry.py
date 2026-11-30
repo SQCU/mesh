@@ -900,7 +900,10 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
         target="sm120_rtx5090",
         backend_kind="sm120_certified_tc_cuda",
         scope=KernelScope.ATTN_GLOBAL,
-        admitted_pairs=(("keqv_had6_v1", ExecCodomain.MPP_F16),),
+        admitted_pairs=(
+            ("keqv_had6_v1", ExecCodomain.MPP_F16),
+            ("keqv_bs46_v1", ExecCodomain.MPP_F16),
+        ),
         accepted_input_dtypes=("bf16",),
         m_range=(1, 65536),
         supports_softcap=True,

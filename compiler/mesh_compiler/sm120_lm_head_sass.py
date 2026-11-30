@@ -290,10 +290,15 @@ class LMHeadCompiledPlan(CompiledOpPlan):
     tier_widths: tuple[int, int, int]
     softcap_mode: SoftcapMode = "fp32_fused_mufu"
     require_sub_byte: bool = True
+    max_m_override: int | None = None
 
     @property
     def max_m(self) -> int:
-        return BLOCK_SPLIT_TILED_MAX_M
+        return (
+            self.max_m_override
+            if self.max_m_override is not None
+            else BLOCK_SPLIT_TILED_MAX_M
+        )
 
     def verify(self) -> None:
         if (
@@ -389,6 +394,7 @@ def build_lm_head_compiled_plan(
     tied_param_id: str | None = None,
     require_sub_byte: bool = True,
     require_truth_relative_refinement: bool = False,
+    max_m: int | None = None,
 ) -> LMHeadCompiledPlan:
     """Build and verify the standalone Entry B plan for one vocabulary shard."""
     n, k = packed_head.shape
@@ -489,6 +495,7 @@ def build_lm_head_compiled_plan(
         tier_widths=packed_head.tier_widths,
         softcap_mode=softcap_mode,
         require_sub_byte=require_sub_byte,
+        max_m_override=max_m,
     )
     plan.verify()
     return plan
@@ -525,6 +532,43 @@ def run_lm_head_compiled_plan(
         )
     fused_cap = softcap if plan.softcap_mode == "fp32_fused_mufu" else 0.0
     empty = packed_head.inv_scale_fp4[:0]
+    m_rows = math.prod(hidden_states.shape[:-1])
+    k_fp4, k_fp8, k_hp = plan.tier_widths
+    use_tc_large_vocab = (
+        hidden_states.is_cuda
+        and (n > 32768 or m_rows > BLOCK_SPLIT_TILED_MAX_M)
+        and hasattr(torch.ops, "sm120")
+        and hasattr(torch.ops.sm120, "block_split_linear")
+    )
+    if use_tc_large_vocab:
+        sf_2d = (
+            packed_head.sf_fp4.view(torch.float8_e4m3fn).view(-1, k_fp4 // 16)
+            if k_fp4 > 0
+            else packed_head.sf_fp4
+        )
+        s_fp8_2d = packed_head.s_fp8.view(1, n) if k_fp8 > 0 else packed_head.s_fp8
+        logits = torch.ops.sm120.block_split_linear(
+            hidden_states.contiguous(),
+            packed_head.perm,
+            packed_head.w_fp4,
+            sf_2d,
+            packed_head.inv_scale_fp4,
+            packed_head.w_fp8,
+            s_fp8_2d,
+            empty,
+            empty,
+            packed_head.w_hp,
+            empty,
+            k_fp4,
+            k_fp8,
+            k_hp,
+            -1,
+            n,
+        )
+        if softcap:
+            return (exact_softcap or _exact_bf16_softcap)(logits, softcap)
+        return logits
+
     logits = block_split_tiled_bf16(
         hidden_states.contiguous(),
         packed_head.perm,
