@@ -106,7 +106,8 @@ def _top_indices_excluding(row: torch.Tensor, count: int, exclude: int = -1) -> 
 class SaguaroChain:
     tok: list[int]
     q_tok_log: list[float]
-    raw_logits: torch.Tensor  # [K + 1, V]
+    raw_logits: torch.Tensor  # [K + 1, V] (or empty when top_ids is populated in greedy Metal 4 mode)
+    top_ids: torch.Tensor | None = None  # [K + 1, 8] int32 fast GPU top-8 candidates
 
 
 @dataclass
@@ -142,15 +143,30 @@ class SaguaroSpecCache:
         self.cand = torch.zeros((self.N,), dtype=torch.int32)
         self.tok = torch.zeros((self.N, self.K), dtype=torch.int32)
         self.q_tok = torch.zeros((self.N, self.K), dtype=torch.float32)
-        self.raw_logits = torch.zeros((self.N, self.K + 1, self.vocab_size), dtype=cfg.cache_dtype)
+        self.top_ids = torch.zeros((self.N, self.K + 1, 8), dtype=torch.int32)
+        self.has_top_ids = False
+        self.raw_logits = (
+            torch.empty((0,), dtype=cfg.cache_dtype)
+            if cfg.temperature <= 0.0
+            else torch.zeros((self.N, self.K + 1, self.vocab_size), dtype=cfg.cache_dtype)
+        )
         self.valid = False
 
+    def _ensure_raw_logits(self, dtype: torch.dtype) -> torch.Tensor:
+        if self.raw_logits.numel() == 0:
+            self.raw_logits = torch.zeros((self.N, self.K + 1, self.vocab_size), dtype=dtype)
+        return self.raw_logits
+
     def select_candidates(self, chain: SaguaroChain) -> None:
-        """Populate cand[0..N-1] from chain.raw_logits with Sec. 4.1.1 sent-token exclusion."""
+        """Populate cand[0..N-1] from chain.top_ids or chain.raw_logits with Sec. 4.1.1 sent-token exclusion."""
         offset = 0
         for k, fk in enumerate(self.F):
             excl = int(chain.tok[k]) if k < self.K else -1
-            cands = _top_indices_excluding(chain.raw_logits[k], fk, exclude=excl)
+            if chain.top_ids is not None and k < int(chain.top_ids.shape[0]):
+                row_ids = [int(x) for x in chain.top_ids[k].tolist() if int(x) >= 0 and int(x) != excl]
+                cands = row_ids[:fk]
+            else:
+                cands = _top_indices_excluding(chain.raw_logits[k], fk, exclude=excl)
             for f in range(fk):
                 self.cand[offset + f] = int(cands[f]) if f < len(cands) else 0
             offset += fk
@@ -165,10 +181,18 @@ class SaguaroSpecCache:
         return None
 
     def extract_chain(self, slot: int) -> SaguaroChain:
+        if self.has_top_ids and self.raw_logits.numel() == 0:
+            return SaguaroChain(
+                tok=[int(x) for x in self.tok[slot].tolist()],
+                q_tok_log=[float(x) for x in self.q_tok[slot].tolist()],
+                raw_logits=torch.empty((0,), dtype=torch.float32),
+                top_ids=self.top_ids[slot].clone(),
+            )
         return SaguaroChain(
             tok=[int(x) for x in self.tok[slot].tolist()],
             q_tok_log=[float(x) for x in self.q_tok[slot].tolist()],
             raw_logits=self.raw_logits[slot].float().clone(),
+            top_ids=self.top_ids[slot].clone() if self.has_top_ids else None,
         )
 
 
@@ -222,7 +246,8 @@ class SaguaroDrafter:
         work_hists = [list(h) for h in histories]
         for t in range(k + 1):
             rows = self.draft_logits_batch(work_hists, context_hint=context_hint)
-            cache.raw_logits[:, t, :].copy_(rows.to(cache.raw_logits.dtype))
+            rl = cache._ensure_raw_logits(cfg.cache_dtype)
+            rl[:, t, :].copy_(rows.to(rl.dtype))
             if t == k:
                 break
             for i in range(n):
@@ -288,12 +313,32 @@ class CompiledMetalMTPDrafterAdapter(SaguaroDrafter):
         anchor_pos: int,
     ) -> SaguaroChain:
         anchor_tok = int(prefix[-1])
+        # Fast single-CB Metal 4 path for greedy Saguaro (zero CPU Markov, zero 200K vocab copy!)
+        if self.drafter.markov_on_metal and cfg.temperature <= 0.0 and (cfg.sigma_f == 0 or cfg.sigma_c >= 1.0):
+            with self._lock:
+                toks, top8 = self.drafter.propose_block_with_top8(anchor_tok, anchor_pos)
+            n_spec = int(top8.shape[0])
+            top_pad = torch.zeros((k + 1, 8), dtype=torch.int32)
+            take = min(k + 1, n_spec)
+            top_pad[:take].copy_(top8[:take])
+            if take < k + 1:
+                top_pad[take:].copy_(top8[n_spec - 1 : n_spec].expand(k + 1 - take, -1))
+            tok_out = toks[:k]
+            while len(tok_out) < k:
+                tok_out.append(int(top8[-1, 0].item()))
+            return SaguaroChain(
+                tok=tok_out,
+                q_tok_log=[0.0] * k,
+                raw_logits=torch.empty((0,), dtype=torch.float32),
+                top_ids=top_pad,
+            )
+
         # Request k+1 raw rows: 0..k-1 for chain tokens, row k for all-accept bonus prediction
         with self._lock:
             h_slots, base_logits = self.drafter._run_block_once(anchor_tok, anchor_pos)
             per_pass = self.drafter.eff_block_size - 1
             raw_rows: list[torch.Tensor] = []
-            toks: list[int] = []
+            toks_l: list[int] = []
             q_logs: list[float] = []
 
             if self.drafter.markov_head is not None:
@@ -308,13 +353,12 @@ class CompiledMetalMTPDrafterAdapter(SaguaroDrafter):
                     raw_rows.append(raw_lg)
                     if j < k:
                         tok_j, lq_j = _sample_proposal_row(raw_lg, cfg=cfg, rng=rng)
-                        toks.append(tok_j)
+                        toks_l.append(tok_j)
                         q_logs.append(lq_j)
                         prev = torch.tensor([tok_j], dtype=torch.long)
                 if len(raw_rows) < k + 1:
-                    # 1 extra pass anchored at last drafted token for all-accept bonus row
-                    last_anc = toks[-1] if toks else anchor_tok
-                    h2, bl2 = self.drafter._run_block_once(last_anc, anchor_pos + len(toks))
+                    last_anc = toks_l[-1] if toks_l else anchor_tok
+                    h2, bl2 = self.drafter._run_block_once(last_anc, anchor_pos + len(toks_l))
                     state2 = torch.zeros((1, self.drafter.markov_head.markov_rank), dtype=h2.dtype)
                     _, bias2 = self.drafter.markov_head.step_folded_bias(
                         state2, torch.tensor([last_anc], dtype=torch.long), h2[0:1], f_rnn
@@ -327,14 +371,14 @@ class CompiledMetalMTPDrafterAdapter(SaguaroDrafter):
                     raw_rows.append(raw_lg)
                     if j < k:
                         tok_j, lq_j = _sample_proposal_row(raw_lg, cfg=cfg, rng=rng)
-                        toks.append(tok_j)
+                        toks_l.append(tok_j)
                         q_logs.append(lq_j)
                 if len(raw_rows) < k + 1:
-                    last_anc = toks[-1] if toks else anchor_tok
-                    _, bl2 = self.drafter._run_block_once(last_anc, anchor_pos + len(toks))
+                    last_anc = toks_l[-1] if toks_l else anchor_tok
+                    _, bl2 = self.drafter._run_block_once(last_anc, anchor_pos + len(toks_l))
                     raw_rows.append(bl2[0].float())
 
-        return SaguaroChain(tok=toks[:k], q_tok_log=q_logs[:k], raw_logits=torch.stack(raw_rows[: k + 1], dim=0))
+        return SaguaroChain(tok=toks_l[:k], q_tok_log=q_logs[:k], raw_logits=torch.stack(raw_rows[: k + 1], dim=0))
 
     @torch.no_grad()
     def draft_chain(
@@ -360,12 +404,32 @@ class CompiledMetalMTPDrafterAdapter(SaguaroDrafter):
         context_hint: Any = None,
     ) -> None:
         base_pos = int(context_hint) if isinstance(context_hint, int) else 0
+        # Batched Metal 4 fan-out path: 1x NAX unembed + 1x fused Markov chain across ALL N anchors!
+        if self.drafter.markov_on_metal and cfg.temperature <= 0.0 and (cfg.sigma_f == 0 or cfg.sigma_c >= 1.0):
+            anchors = [int(h[-1]) for h in histories]
+            positions = [max(base_pos, len(h) - 1) for h in histories]
+            with self._lock:
+                toks_b, top8_b, _ = self.drafter.propose_fanout_batch(anchors, positions)
+            n_spec = int(toks_b.shape[1])
+            k_take = min(cache.K, n_spec)
+            cache.tok[:, :k_take].copy_(toks_b[:, :k_take])
+            if k_take < cache.K:
+                cache.tok[:, k_take:].copy_(toks_b[:, n_spec - 1 : n_spec].expand(-1, cache.K - k_take))
+            cache.q_tok.zero_()
+            t_take = min(cache.K + 1, n_spec)
+            cache.top_ids[:, :t_take, :].copy_(top8_b[:, :t_take, :])
+            if t_take < cache.K + 1:
+                cache.top_ids[:, t_take:, :].copy_(top8_b[:, n_spec - 1 : n_spec, :].expand(-1, cache.K + 1 - t_take, -1))
+            cache.has_top_ids = True
+            return
+
+        rl = cache._ensure_raw_logits(cfg.cache_dtype)
         for i, hist in enumerate(histories):
             anc_pos = max(base_pos, len(hist) - 1)
             ch = self._draft_one_chain(hist, cache.K, cfg=cfg, rng=rng, anchor_pos=anc_pos)
             cache.tok[i].copy_(torch.tensor(ch.tok, dtype=torch.int32))
             cache.q_tok[i].copy_(torch.tensor(ch.q_tok_log, dtype=torch.float32))
-            cache.raw_logits[i].copy_(ch.raw_logits.to(cache.raw_logits.dtype))
+            rl[i].copy_(ch.raw_logits.to(rl.dtype))
 
 
 class CompiledMetalARDrafterAdapter(SaguaroDrafter):
@@ -768,7 +832,7 @@ class Inkling2MetalVerifier(MetalVerifierAdapter):
             )
         n_commit = 1 + n_acc
         if self.mtp_drafter is not None and taps is not None:
-            self.mtp_drafter.append_context(taps[:, :n_commit, :], start_pos=start_pos)
+            self.mtp_drafter.append_context(taps[:, :n_commit, :], start_pos=start_pos, layout="nth")
         return start_pos + n_commit
 
 

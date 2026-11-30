@@ -4084,6 +4084,577 @@ void mg_wcodec_nvfp4_gemm_sram_bf16_mpp(
     }
   }
 }
+
+// 9g. Metal 4 MPP NAX MXFP8 SRAM-Decompress GEMM (M >= 5, K % 64 == 0, BF16 X)
+// Template params: SN*KS == 4. Grid: ((M+TSM-1)/TSM, (N+SN*32-1)/(SN*32), 1), TG: (128, 1, 1).
+template <int TSM, int SN, int KS>
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_wcodec_mxfp8_nax_t(
+    const device bfloat* X [[buffer(0)]],
+    const device uchar* w_data [[buffer(1)]],
+    const device uchar* w_scale [[buffer(2)]],
+    device uchar* Y [[buffer(3)]],
+    constant MgWcodecGemmParams& p [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint2 group [[threadgroup_position_in_grid]]) {
+  constexpr int TSN = 32;
+  constexpr int BK = 64;
+  const uint M = p.M, N = p.N, K = p.K;
+  const uint k_group = sg_id / uint(SN);
+  const uint sn_idx = sg_id % uint(SN);
+  const uint m_off = group.x * uint(TSM);
+  const uint n_off = (group.y * uint(SN) + sn_idx) * uint(TSN);
+  const bool in_bounds = (m_off < M && n_off < N);
+  const int s_rows = in_bounds ? int(M - m_off) : 1;
+  const int s_cols = in_bounds ? int(N - n_off) : 1;
+
+  threadgroup union {
+    bfloat sm_w[4][32 * 64];
+    float partials[(KS > 1 ? KS - 1 : 1) * SN * TSM * 32];
+  } sh;
+  threadgroup bfloat* my_w = sh.sm_w[sg_id];
+
+  using ext_t = metal::dextents<int32_t, 2>;
+  using str_t = metal::array<int32_t, 2>;
+  using dev_x_t = metal::tensor<device bfloat, ext_t, metal::tensor_inline>;
+  using tg_w_t = metal::tensor<threadgroup bfloat, ext_t, metal::tensor_inline>;
+
+  dev_x_t tA((device bfloat*)(X + (in_bounds ? ulong(m_off) * ulong(K) : 0ul)), ext_t(int(K), s_rows), str_t{1, int(K)});
+  tg_w_t tB(my_w, ext_t(BK, TSN), str_t{1, BK});
+  auto a_chunk = [&](int k) { return tA.template slice<BK, TSM>(k, 0); };
+  auto b_chunk = [&]() { return tB.template slice<BK, TSN>(0, 0); };
+  using a_t = decltype(a_chunk(0));
+  using b_t = decltype(b_chunk());
+
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      TSM, TSN, BK, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto acc_f = op.template get_destination_cooperative_tensor<a_t, b_t, float>();
+  MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) acc_f[i] = 0.0f;
+
+  const ulong row_w4 = ulong(K >> 2u);
+  const ulong row_s = ulong(K >> 5u);
+  const device uchar4* w_u4 = reinterpret_cast<const device uchar4*>(w_data);
+  const uint r_base = lane >> 2u;   // 0..7
+  const uint b_loc = lane & 3u;     // 0..3 (each covers 16 elements = 4 uchar4)
+  const uint kb_total = K >> 6u;
+
+  for (uint kb = k_group; kb < kb_total; kb += uint(KS)) {
+    const ulong k4_off = ulong(kb) * 16ul + ulong(b_loc) * 4ul;
+    const ulong ks_off = ulong(kb) * 2ul + ulong(b_loc >> 1u);
+    MG_UNROLL for (uint rr = 0u; rr < 32u; rr += 8u) {
+      const uint r = rr + r_base;
+      const uint n_glob = n_off + r;
+      threadgroup vec<bfloat, 4>* d4 = reinterpret_cast<threadgroup vec<bfloat, 4>*>(my_w + r * 64u + b_loc * 16u);
+      if (n_glob < N) {
+        const float sc = mg_e8m0_decode(w_scale[ulong(n_glob) * row_s + ks_off]);
+        const ulong base4 = ulong(n_glob) * row_w4 + k4_off;
+        MG_UNROLL for (uint j = 0u; j < 4u; ++j) {
+          uchar4 qw = w_u4[base4 + j];
+          float4 fw = float4(mg_e4m3_decode(qw.x), mg_e4m3_decode(qw.y), mg_e4m3_decode(qw.z), mg_e4m3_decode(qw.w)) * sc;
+          d4[j] = vec<bfloat, 4>(fw);
+        }
+      } else {
+        d4[0] = vec<bfloat, 4>(0); d4[1] = vec<bfloat, 4>(0);
+        d4[2] = vec<bfloat, 4>(0); d4[3] = vec<bfloat, 4>(0);
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (in_bounds) {
+      auto ta = a_chunk(int(kb * 64u));
+      auto tb = b_chunk();
+      op.run(ta, tb, acc_f);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (KS > 1) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    using tg_p_t = metal::tensor<threadgroup float, ext_t, metal::tensor_inline>;
+    constexpr int kBlockSize = TSM * TSN;
+    if (k_group > 0u) {
+      tg_p_t tP(sh.partials + ((k_group - 1u) * uint(SN) + sn_idx) * uint(kBlockSize), ext_t(TSN, TSM), str_t{1, TSN});
+      acc_f.store(tP);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_group == 0u) {
+      for (int g = 0; g < KS - 1; ++g) {
+        tg_p_t tP(sh.partials + (uint(g) * uint(SN) + sn_idx) * uint(kBlockSize), ext_t(TSN, TSM), str_t{1, TSN});
+        auto part = op.template get_destination_cooperative_tensor<a_t, b_t, float>();
+        part.load(tP);
+        MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) acc_f[i] += part[i];
+      }
+    }
+  }
+
+  if (k_group == 0u && in_bounds) {
+    if (p.out_dtype == 0u && p.accum_out == 0u && p.softcap <= 0.0f &&
+        (m_off + uint(TSM) <= M) && (n_off + uint(TSN) <= N)) {
+      auto Dout = op.template get_destination_cooperative_tensor<a_t, b_t, bfloat>();
+      MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) Dout[i] = bfloat(acc_f[i]);
+      dev_x_t tD(reinterpret_cast<device bfloat*>(Y) + ulong(m_off) * ulong(N) + ulong(n_off), ext_t(s_cols, s_rows), str_t{1, int(N)});
+      auto d = tD.template slice<TSN, TSM>(0, 0);
+      Dout.store(d);
+    } else {
+      MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) {
+        if (acc_f.is_valid_element(i)) {
+          auto idx = acc_f.get_multidimensional_index(i);
+          uint r_glob = m_off + uint(idx[1]);
+          uint c_glob = n_off + uint(idx[0]);
+          if (r_glob < M && c_glob < N) {
+            mg_apply_out_epilogue(
+                Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
+                acc_f[i], p.accum_out, p.softcap, p.out_dtype);
+          }
+        }
+      }
+    }
+  }
+}
+
+template [[host_name("mg_wcodec_mxfp8_nax_16_1_4")]] [[kernel]]
+void mg_wcodec_mxfp8_nax_t<16, 1, 4>(
+    const device bfloat*, const device uchar*, const device uchar*,
+    device uchar*, constant MgWcodecGemmParams&, uint, uint, uint2);
+
+template [[host_name("mg_wcodec_mxfp8_nax_32_1_4")]] [[kernel]]
+void mg_wcodec_mxfp8_nax_t<32, 1, 4>(
+    const device bfloat*, const device uchar*, const device uchar*,
+    device uchar*, constant MgWcodecGemmParams&, uint, uint, uint2);
+
+// 9h. Metal 4 MPP NAX BF16 GEMM with accum_out + softcap (M >= 5, K % 64 == 0, BF16 X)
+template <int TSM, int SN, int KS>
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_wcodec_bf16_nax_t(
+    const device bfloat* X [[buffer(0)]],
+    const device bfloat* W [[buffer(1)]],
+    device uchar* Y [[buffer(2)]],
+    constant MgWcodecGemmParams& p [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint2 group [[threadgroup_position_in_grid]]) {
+  constexpr int TSN = 32;
+  constexpr int BK = 64;
+  const uint M = p.M, N = p.N, K = p.K;
+  const uint k_group = sg_id / uint(SN);
+  const uint sn_idx = sg_id % uint(SN);
+  const uint m_off = group.x * uint(TSM);
+  const uint n_off = (group.y * uint(SN) + sn_idx) * uint(TSN);
+  const bool in_bounds = (m_off < M && n_off < N);
+  const int s_rows = in_bounds ? int(M - m_off) : 1;
+  const int s_cols = in_bounds ? int(N - n_off) : 1;
+
+  threadgroup union {
+    bfloat sm_w[4][32 * 64];
+    float partials[(KS > 1 ? KS - 1 : 1) * SN * TSM * 32];
+  } sh;
+  threadgroup bfloat* my_w = sh.sm_w[sg_id];
+
+  using ext_t = metal::dextents<int32_t, 2>;
+  using str_t = metal::array<int32_t, 2>;
+  using dev_x_t = metal::tensor<device bfloat, ext_t, metal::tensor_inline>;
+  using tg_w_t = metal::tensor<threadgroup bfloat, ext_t, metal::tensor_inline>;
+
+  dev_x_t tA((device bfloat*)(X + (in_bounds ? ulong(m_off) * ulong(K) : 0ul)), ext_t(int(K), s_rows), str_t{1, int(K)});
+  tg_w_t tB(my_w, ext_t(BK, TSN), str_t{1, BK});
+  auto a_chunk = [&](int k) { return tA.template slice<BK, TSM>(k, 0); };
+  auto b_chunk = [&]() { return tB.template slice<BK, TSN>(0, 0); };
+  using a_t = decltype(a_chunk(0));
+  using b_t = decltype(b_chunk());
+
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      TSM, TSN, BK, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto acc_f = op.template get_destination_cooperative_tensor<a_t, b_t, float>();
+  MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) acc_f[i] = 0.0f;
+
+  const ulong row_w4 = ulong(K >> 2u);
+  const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(W);
+  const uint r_base = lane >> 2u;
+  const uint b_loc = lane & 3u;
+  const uint kb_total = K >> 6u;
+
+  for (uint kb = k_group; kb < kb_total; kb += uint(KS)) {
+    const ulong k4_off = ulong(kb) * 16ul + ulong(b_loc) * 4ul;
+    MG_UNROLL for (uint rr = 0u; rr < 32u; rr += 8u) {
+      const uint r = rr + r_base;
+      const uint n_glob = n_off + r;
+      threadgroup vec<bfloat, 4>* d4 = reinterpret_cast<threadgroup vec<bfloat, 4>*>(my_w + r * 64u + b_loc * 16u);
+      if (n_glob < N) {
+        const ulong base4 = ulong(n_glob) * row_w4 + k4_off;
+        d4[0] = w4[base4];
+        d4[1] = w4[base4 + 1u];
+        d4[2] = w4[base4 + 2u];
+        d4[3] = w4[base4 + 3u];
+      } else {
+        d4[0] = vec<bfloat, 4>(0); d4[1] = vec<bfloat, 4>(0);
+        d4[2] = vec<bfloat, 4>(0); d4[3] = vec<bfloat, 4>(0);
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (in_bounds) {
+      auto ta = a_chunk(int(kb * 64u));
+      auto tb = b_chunk();
+      op.run(ta, tb, acc_f);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (KS > 1) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    using tg_p_t = metal::tensor<threadgroup float, ext_t, metal::tensor_inline>;
+    constexpr int kBlockSize = TSM * TSN;
+    if (k_group > 0u) {
+      tg_p_t tP(sh.partials + ((k_group - 1u) * uint(SN) + sn_idx) * uint(kBlockSize), ext_t(TSN, TSM), str_t{1, TSN});
+      acc_f.store(tP);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_group == 0u) {
+      for (int g = 0; g < KS - 1; ++g) {
+        tg_p_t tP(sh.partials + (uint(g) * uint(SN) + sn_idx) * uint(kBlockSize), ext_t(TSN, TSM), str_t{1, TSN});
+        auto part = op.template get_destination_cooperative_tensor<a_t, b_t, float>();
+        part.load(tP);
+        MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) acc_f[i] += part[i];
+      }
+    }
+  }
+
+  if (k_group == 0u && in_bounds) {
+    if (p.out_dtype == 0u && p.accum_out == 0u && p.softcap <= 0.0f &&
+        (m_off + uint(TSM) <= M) && (n_off + uint(TSN) <= N)) {
+      auto Dout = op.template get_destination_cooperative_tensor<a_t, b_t, bfloat>();
+      MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) Dout[i] = bfloat(acc_f[i]);
+      dev_x_t tD(reinterpret_cast<device bfloat*>(Y) + ulong(m_off) * ulong(N) + ulong(n_off), ext_t(s_cols, s_rows), str_t{1, int(N)});
+      auto d = tD.template slice<TSN, TSM>(0, 0);
+      Dout.store(d);
+    } else {
+      MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) {
+        if (acc_f.is_valid_element(i)) {
+          auto idx = acc_f.get_multidimensional_index(i);
+          uint r_glob = m_off + uint(idx[1]);
+          uint c_glob = n_off + uint(idx[0]);
+          if (r_glob < M && c_glob < N) {
+            mg_apply_out_epilogue(
+                Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
+                acc_f[i], p.accum_out, p.softcap, p.out_dtype);
+          }
+        }
+      }
+    }
+  }
+}
+
+template [[host_name("mg_wcodec_bf16_nax_16_1_4")]] [[kernel]]
+void mg_wcodec_bf16_nax_t<16, 1, 4>(
+    const device bfloat*, const device bfloat*,
+    device uchar*, constant MgWcodecGemmParams&, uint, uint, uint2);
+
+template [[host_name("mg_wcodec_bf16_nax_32_1_4")]] [[kernel]]
+void mg_wcodec_bf16_nax_t<32, 1, 4>(
+    const device bfloat*, const device bfloat*,
+    device uchar*, constant MgWcodecGemmParams&, uint, uint, uint2);
+
+// ============================================================================
+// 10. Fused Metal 4 DSpark Markov Recurrent Head + Folded Vocab Bias + Top-8
+// ============================================================================
+
+struct MgMarkovParams {
+  uint B_fan;
+  uint n_spec;
+  uint V;
+  uint R;
+  uint step;
+  uint P_v;
+  uint write_logits;
+  float softcap;
+};
+
+inline float mg_round_bf16_f32(float x) {
+  return float(bfloat(x));
+}
+
+// 10a. RNN step: [state, markov_w1[prev]] @ rnn_w_step^T + ctx_proj -> new_state, latent
+// Grid: (B_fan, 1, 1), TG: (256, 1, 1) (supports R <= 256, R % 4 == 0)
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_markov_rnn_step(
+    const device bfloat* ctx_proj [[buffer(0)]],
+    const device int* anchor_tok [[buffer(1)]],
+    const device bfloat* markov_w1 [[buffer(2)]],
+    const device bfloat* rnn_w_step [[buffer(3)]],
+    device bfloat* state_buf [[buffer(4)]],
+    device bfloat* latent_buf [[buffer(5)]],
+    device int* prev_tok [[buffer(6)]],
+    constant MgMarkovParams& p [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint b [[threadgroup_position_in_grid]]) {
+  const uint R = p.R;
+  if (b >= p.B_fan || tid >= R) return;
+  threadgroup bfloat sm_in[512];
+
+  const int tok = (p.step == 0u) ? anchor_tok[b] : prev_tok[b];
+  if (p.step == 0u && tid == 0u) prev_tok[b] = tok;
+
+  const bfloat st_val = (p.step == 0u) ? bfloat(0.0f) : state_buf[ulong(b) * ulong(R) + tid];
+  sm_in[tid] = st_val;
+  sm_in[R + tid] = markov_w1[ulong(max(tok, 0)) * ulong(R) + tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint K2 = 2u * R;
+  const uint K2_4 = K2 >> 2u;
+  const threadgroup vec<bfloat, 4>* in4 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_in);
+  const device vec<bfloat, 4>* w4_0 = reinterpret_cast<const device vec<bfloat, 4>*>(rnn_w_step + ulong(tid) * ulong(K2));
+  const device vec<bfloat, 4>* w4_1 = reinterpret_cast<const device vec<bfloat, 4>*>(rnn_w_step + ulong(R + tid) * ulong(K2));
+  const device vec<bfloat, 4>* w4_2 = reinterpret_cast<const device vec<bfloat, 4>*>(rnn_w_step + ulong(2u * R + tid) * ulong(K2));
+
+  const ulong ctx_base = (ulong(b) * ulong(p.n_spec) + ulong(p.step)) * ulong(3u * R);
+  float r0 = float(ctx_proj[ctx_base + tid]);
+  float r1 = float(ctx_proj[ctx_base + R + tid]);
+  float r2 = float(ctx_proj[ctx_base + 2u * R + tid]);
+
+  for (uint j = 0u; j < K2_4; ++j) {
+    float4 xv = float4(in4[j]);
+    r0 += dot(xv, float4(w4_0[j]));
+    r1 += dot(xv, float4(w4_1[j]));
+    r2 += dot(xv, float4(w4_2[j]));
+  }
+
+  float g_in = mg_round_bf16_f32(r0);
+  float c_in = mg_round_bf16_f32(r1);
+  float o_in = mg_round_bf16_f32(r2);
+  float gate = mg_round_bf16_f32(1.0f / (1.0f + exp(-g_in)));
+  float cand = mg_round_bf16_f32(mg_tanh_safe(c_in));
+  float keep = mg_round_bf16_f32(gate * float(st_val));
+  float upd = mg_round_bf16_f32(mg_round_bf16_f32(1.0f - gate) * cand);
+  state_buf[ulong(b) * ulong(R) + tid] = bfloat(keep + upd);
+  latent_buf[ulong(b) * ulong(R) + tid] = bfloat(mg_tanh_safe(o_in));
+}
+
+// 10b. Fused folded vocab bias + base_logits + top-8 partial reduction (1x fold_weight DRAM read across B_fan <= 8!)
+// Grid: (P_v, 1, 1) where P_v = ceil(V / 256), TG: (128, 1, 1)
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_markov_fold_bias_topk_parts(
+    const device bfloat* base_logits [[buffer(0)]],
+    const device bfloat* latent_buf [[buffer(1)]],
+    const device bfloat* fold_weight [[buffer(2)]],
+    const device bfloat* fold_bias [[buffer(3)]],
+    device float* part_val [[buffer(4)]],
+    device int* part_idx [[buffer(5)]],
+    device bfloat* out_logits [[buffer(6)]],
+    constant MgMarkovParams& p [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]) {
+  const uint B_fan = min(p.B_fan, 8u);
+  const uint R = p.R;
+  const uint V = p.V;
+
+  threadgroup bfloat sm_lat[8][256];
+  threadgroup float sm_tval[8][8][8];
+  threadgroup int sm_tidx[8][8][8];
+
+  for (uint b = 0u; b < B_fan; ++b) {
+    for (uint c = tid; c < R; c += 128u) {
+      sm_lat[b][c] = latent_buf[ulong(b) * ulong(R) + c];
+    }
+  }
+  const uint sw = sg * 2u + (lane >> 4u);
+  const uint kl = lane & 15u;
+  if (kl == 0u) {
+    for (uint b = 0u; b < B_fan; ++b) {
+      MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
+        sm_tval[b][sw][k] = -1e30f;
+        sm_tidx[b][sw][k] = -1;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const ulong row_w4 = ulong(R >> 2u);
+  const uint n_blk16 = R >> 4u;
+  const uint v_tg0 = group * 256u;
+
+  for (uint it = 0u; it < 32u; ++it) {
+    const uint v = v_tg0 + it * 8u + sw;
+    if (v >= V) continue;
+
+    const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(fold_weight) + ulong(v) * row_w4;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint blk = kl; blk < n_blk16; blk += 16u) {
+      const uint b4 = blk << 2u;
+      float4 f0 = float4(w4[b4]);
+      float4 f1 = float4(w4[b4 + 1u]);
+      float4 f2 = float4(w4[b4 + 2u]);
+      float4 f3 = float4(w4[b4 + 3u]);
+      for (uint b = 0u; b < B_fan; ++b) {
+        const threadgroup vec<bfloat, 4>* l4 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[b]);
+        acc[b] += dot(f0, float4(l4[b4]))
+                + dot(f1, float4(l4[b4 + 1u]))
+                + dot(f2, float4(l4[b4 + 2u]))
+                + dot(f3, float4(l4[b4 + 3u]));
+      }
+    }
+
+    const float fb = (kl == 0u) ? float(fold_bias[v]) : 0.0f;
+    for (uint b = 0u; b < B_fan; ++b) {
+      float dv = mg_sub16_sum(acc[b]);
+      if (kl == 0u) {
+        const ulong loff = (ulong(b) * ulong(p.n_spec) + ulong(p.step)) * ulong(V) + ulong(v);
+        float sc = float(base_logits[loff]) + fb + dv;
+        if (!mg_is_finite_f32(sc)) sc = -1e30f;
+        if (p.write_logits != 0u) {
+          float wv = (p.softcap > 0.0f) ? (p.softcap * mg_tanh_safe(sc / p.softcap)) : sc;
+          out_logits[loff] = bfloat(wv);
+        }
+        if (sc > sm_tval[b][sw][7]) {
+          int pos_i = 7;
+          while (pos_i > 0 && sc > sm_tval[b][sw][pos_i - 1]) {
+            sm_tval[b][sw][pos_i] = sm_tval[b][sw][pos_i - 1];
+            sm_tidx[b][sw][pos_i] = sm_tidx[b][sw][pos_i - 1];
+            --pos_i;
+          }
+          sm_tval[b][sw][pos_i] = sc;
+          sm_tidx[b][sw][pos_i] = int(v);
+        }
+      }
+    }
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < B_fan) {
+    const uint b = tid;
+    float mv[8];
+    int mi[8];
+    MG_UNROLL for (uint k = 0u; k < 8u; ++k) { mv[k] = -1e30f; mi[k] = -1; }
+    for (uint s = 0u; s < 8u; ++s) {
+      for (uint k = 0u; k < 8u; ++k) {
+        float sv = sm_tval[b][s][k];
+        int si = sm_tidx[b][s][k];
+        if (si >= 0 && sv > mv[7]) {
+          int pos_i = 7;
+          while (pos_i > 0 && sv > mv[pos_i - 1]) {
+            mv[pos_i] = mv[pos_i - 1];
+            mi[pos_i] = mi[pos_i - 1];
+            --pos_i;
+          }
+          mv[pos_i] = sv;
+          mi[pos_i] = si;
+        }
+      }
+    }
+    const ulong dst = (ulong(b) * ulong(p.P_v) + ulong(group)) * 8ul;
+    MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
+      part_val[dst + k] = mv[k];
+      part_idx[dst + k] = mi[k];
+    }
+  }
+}
+
+// 10c. Finalize global top-8 + write out_tokens[b, step] & prev_tok[b]
+// Grid: (B_fan, 1, 1), TG: (256, 1, 1)
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_markov_topk_finish(
+    const device float* part_val [[buffer(0)]],
+    const device int* part_idx [[buffer(1)]],
+    device int* out_tokens [[buffer(2)]],
+    device int* out_top_ids [[buffer(3)]],
+    device int* prev_tok [[buffer(4)]],
+    constant MgMarkovParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint b [[threadgroup_position_in_grid]]) {
+  if (b >= p.B_fan) return;
+  threadgroup float sm_v[256][8];
+  threadgroup int sm_i[256][8];
+
+  float lv[8];
+  int li[8];
+  MG_UNROLL for (uint k = 0u; k < 8u; ++k) { lv[k] = -1e30f; li[k] = -1; }
+
+  const ulong base = ulong(b) * ulong(p.P_v) * 8ul;
+  for (uint g = tid; g < p.P_v; g += 256u) {
+    const ulong off = base + ulong(g) * 8ul;
+    MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
+      float sv = part_val[off + k];
+      int si = part_idx[off + k];
+      if (si >= 0 && sv > lv[7]) {
+        int pos_i = 7;
+        while (pos_i > 0 && sv > lv[pos_i - 1]) {
+          lv[pos_i] = lv[pos_i - 1];
+          li[pos_i] = li[pos_i - 1];
+          --pos_i;
+        }
+        lv[pos_i] = sv;
+        li[pos_i] = si;
+      }
+    }
+  }
+
+  MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
+    sm_v[tid][k] = lv[k];
+    sm_i[tid][k] = li[k];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Stage 1: 8 threads merge 32 slots each
+  if (tid < 8u) {
+    float mv[8];
+    int mi[8];
+    MG_UNROLL for (uint k = 0u; k < 8u; ++k) { mv[k] = -1e30f; mi[k] = -1; }
+    for (uint s = tid * 32u; s < (tid + 1u) * 32u; ++s) {
+      for (uint k = 0u; k < 8u; ++k) {
+        float sv = sm_v[s][k];
+        int si = sm_i[s][k];
+        if (si >= 0 && sv > mv[7]) {
+          int pos_i = 7;
+          while (pos_i > 0 && sv > mv[pos_i - 1]) {
+            mv[pos_i] = mv[pos_i - 1];
+            mi[pos_i] = mi[pos_i - 1];
+            --pos_i;
+          }
+          mv[pos_i] = sv;
+          mi[pos_i] = si;
+        }
+      }
+    }
+    MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
+      sm_v[tid][k] = mv[k];
+      sm_i[tid][k] = mi[k];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Stage 2: thread 0 merges 8 lists -> global top-8
+  if (tid == 0u) {
+    float mv[8];
+    int mi[8];
+    MG_UNROLL for (uint k = 0u; k < 8u; ++k) { mv[k] = -1e30f; mi[k] = 0; }
+    for (uint s = 0u; s < 8u; ++s) {
+      for (uint k = 0u; k < 8u; ++k) {
+        float sv = sm_v[s][k];
+        int si = sm_i[s][k];
+        if (si >= 0 && sv > mv[7]) {
+          int pos_i = 7;
+          while (pos_i > 0 && sv > mv[pos_i - 1]) {
+            mv[pos_i] = mv[pos_i - 1];
+            mi[pos_i] = mi[pos_i - 1];
+            --pos_i;
+          }
+          mv[pos_i] = sv;
+          mi[pos_i] = si;
+        }
+      }
+    }
+    const ulong slot = ulong(b) * ulong(p.n_spec) + ulong(p.step);
+    out_tokens[slot] = mi[0];
+    prev_tok[b] = mi[0];
+    MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
+      out_top_ids[slot * 8ul + k] = mi[k];
+    }
+  }
+}
 )MSL";
 }
 

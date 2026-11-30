@@ -110,6 +110,7 @@ MG_OP_CTRL_PAIR_DOWN = 93
 MG_OP_CTRL_UP_GATE_NORM = 94
 MG_OP_EP_RDMA_DISPATCH = 95
 MG_OP_EP_RDMA_COMBINE = 96
+MG_OP_MARKOV_CHAIN = 97
 
 # Reserved cross-backend MeshIR opcodes (87..92, matching rdma/mesh-graph.h)
 MG_OP_PARALLEL_FORK = 87

@@ -87,15 +87,17 @@ class FoldedMarkovHead(nn.Module):
         self.fold_bias: torch.Tensor | None = None
 
     @torch.no_grad()
-    def fold(self, lm_head_weight: torch.Tensor) -> None:
-        acc_dt = torch.float32
+    def fold(self, lm_head_weight: torch.Tensor, *, valid_vocab_size: int | None = None) -> None:
+        acc_dt = torch.float64
         proj = self.hidden_out.weight.to(acc_dt)
         bias = self.hidden_out.bias.to(acc_dt)
         v_rows = lm_head_weight.shape[0]
-        fw = lm_head_weight.new_empty((v_rows, self.markov_rank))
-        fb = lm_head_weight.new_empty((v_rows,))
-        for start in range(0, v_rows, 4096):
-            sl = slice(start, start + 4096)
+        v_valid = v_rows if valid_vocab_size is None else min(v_rows, int(valid_vocab_size))
+        fw = lm_head_weight.new_zeros((v_rows, self.markov_rank))
+        fb = lm_head_weight.new_full((v_rows,), -1e4)
+        for start in range(0, v_valid, 4096):
+            end = min(start + 4096, v_valid)
+            sl = slice(start, end)
             hw = lm_head_weight[sl].to(acc_dt)
             fw[sl] = (hw @ proj).to(lm_head_weight.dtype)
             fb[sl] = (hw @ bias).to(lm_head_weight.dtype)
@@ -757,15 +759,20 @@ class _CompiledDSparkBlockStep(nn.Module):
         rank: int = 0,
         vocab_parallel: bool = False,
         include_unembed: bool = True,
+        enable_markov_metal: bool = False,
+        write_markov_logits: bool = False,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.max_seq = int(max_seq)
         self.eff_block_size = int(eff_block_size)
+        self.n_spec = self.eff_block_size - 1
         self.world_size = int(world_size)
         self.rank = int(rank)
         self.vocab_parallel = bool(vocab_parallel) and (self.world_size > 1)
         self.include_unembed = bool(include_unembed)
+        self.enable_markov_metal = bool(enable_markov_metal) and self.include_unembed and not self.vocab_parallel
+        self.write_markov_logits = bool(write_markov_logits)
         if self.vocab_parallel:
             v_total = cfg.vocab_size
             v_base = v_total // self.world_size
@@ -794,6 +801,34 @@ class _CompiledDSparkBlockStep(nn.Module):
             )
         else:
             self.unembed_weight = None
+        if self.enable_markov_metal:
+            rk = int(cfg.markov_rank)
+            v_rows = self.vocab_end - self.vocab_start
+            self.markov_w1 = nn.Parameter(
+                torch.zeros(cfg.padded_vocab_size, rk, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.rnn_w_ctx = nn.Parameter(
+                torch.zeros(3 * rk, 2 * cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.rnn_b_rows = nn.Parameter(
+                torch.zeros(self.n_spec, 3 * rk, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.rnn_w_step = nn.Parameter(
+                torch.zeros(3 * rk, 2 * rk, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.fold_weight = nn.Parameter(
+                torch.zeros(v_rows, rk, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.fold_bias = nn.Parameter(
+                torch.full((v_rows,), -1e4, dtype=torch.bfloat16), requires_grad=False
+            )
+        else:
+            self.markov_w1 = None
+            self.rnn_w_ctx = None
+            self.rnn_b_rows = None
+            self.rnn_w_step = None
+            self.fold_weight = None
+            self.fold_bias = None
         self.register_buffer("dummy_freqs", torch.ones(cfg.head_dim // 2, dtype=torch.float32))
 
     def forward(
@@ -803,7 +838,8 @@ class _CompiledDSparkBlockStep(nn.Module):
         kv_end_pos: torch.Tensor,
         k_caches: torch.Tensor,
         v_caches: torch.Tensor,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        f_rnn: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         eps = self.cfg.rms_norm_eps
         emb0 = torch.ops.mesh.rms_norm(F.embedding(anchor_tok, self.embed_tokens), self.embed_norm_weight, eps)
         x = torch.cat([emb0, self.mask_embed_block], dim=0)
@@ -849,11 +885,112 @@ class _CompiledDSparkBlockStep(nn.Module):
             x = x + layer.down_proj(mlp_mid)
         h_out = torch.ops.mesh.rms_norm(x, self.norm, eps)
         h_slots = h_out[1:]
+        if self.enable_markov_metal:
+            assert (
+                self.unembed_weight is not None
+                and self.markov_w1 is not None
+                and self.rnn_w_ctx is not None
+                and self.rnn_b_rows is not None
+                and self.rnn_w_step is not None
+                and self.fold_weight is not None
+                and self.fold_bias is not None
+                and f_rnn is not None
+            )
+            base_logits = F.linear(h_slots, self.unembed_weight)
+            f_rep = torch.cat([f_rnn] * self.n_spec, dim=0)
+            ctx_in = torch.cat([h_slots, f_rep], dim=-1)
+            ctx_proj = F.linear(ctx_in, self.rnn_w_ctx) + self.rnn_b_rows
+            out_toks, out_top8, out_lg = torch.ops.mesh.dspark_markov_chain(
+                base_logits,
+                ctx_proj,
+                anchor_tok,
+                self.markov_w1,
+                self.rnn_w_step,
+                self.fold_weight,
+                self.fold_bias,
+                1,
+                self.n_spec,
+                self.write_markov_logits,
+                float(self.cfg.final_logit_softcapping),
+            )
+            if self.write_markov_logits:
+                return out_toks, out_top8, out_lg
+            return out_toks, out_top8, h_slots
         if self.include_unembed:
             assert self.unembed_weight is not None
             base_logits = F.linear(h_slots, self.unembed_weight)
             return h_slots, base_logits
         return h_slots
+
+
+class _CompiledDSparkBatchHeadStep(nn.Module):
+    """Batched Metal 4 unembed + fused Markov chain for Saguaro/SSD fan-out (`B_fan` anchors at once)."""
+
+    def __init__(
+        self,
+        cfg: Inkling2MTPConfig,
+        *,
+        b_fan: int,
+        n_spec: int,
+        write_logits: bool = False,
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.b_fan = int(b_fan)
+        self.n_spec = int(n_spec)
+        self.write_logits = bool(write_logits)
+        rk = int(cfg.markov_rank)
+        v_rows = cfg.padded_vocab_size
+
+        self.unembed_weight = nn.Parameter(
+            torch.zeros(v_rows, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.markov_w1 = nn.Parameter(
+            torch.zeros(v_rows, rk, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.rnn_w_ctx = nn.Parameter(
+            torch.zeros(3 * rk, 2 * cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.rnn_b_rows = nn.Parameter(
+            torch.zeros(self.b_fan * self.n_spec, 3 * rk, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.rnn_w_step = nn.Parameter(
+            torch.zeros(3 * rk, 2 * rk, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.fold_weight = nn.Parameter(
+            torch.zeros(v_rows, rk, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.fold_bias = nn.Parameter(
+            torch.full((v_rows,), -1e4, dtype=torch.bfloat16), requires_grad=False
+        )
+
+    def forward(
+        self,
+        h_slots: torch.Tensor,
+        anchor_toks: torch.Tensor,
+        f_rnn: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        m_tot = self.b_fan * self.n_spec
+        base_logits = F.linear(h_slots, self.unembed_weight)
+        f_rep = torch.cat([f_rnn] * m_tot, dim=0)
+        ctx_in = torch.cat([h_slots, f_rep], dim=-1)
+        ctx_proj = F.linear(ctx_in, self.rnn_w_ctx) + self.rnn_b_rows
+        out_toks, out_top8, out_lg = torch.ops.mesh.dspark_markov_chain(
+            base_logits,
+            ctx_proj,
+            anchor_toks,
+            self.markov_w1,
+            self.rnn_w_step,
+            self.fold_weight,
+            self.fold_bias,
+            self.b_fan,
+            self.n_spec,
+            self.write_logits,
+            float(self.cfg.final_logit_softcapping),
+        )
+        if self.write_logits:
+            return out_toks, out_top8, out_lg
+        return out_toks, out_top8
 
 
 def _load_mtp_tensors(
@@ -892,6 +1029,12 @@ class Inkling2MTPDrafter:
         vocab_end: int = 0,
         include_unembed: bool = True,
         kv_share_view: torch.Tensor | None = None,
+        markov_on_metal: bool = False,
+        write_markov_logits: bool = False,
+        backbone_step: CompiledFXMetal | None = None,
+        fanout_head_step: CompiledFXMetal | None = None,
+        fanout_batch: int = 0,
+        fanout_write_logits: bool = False,
     ) -> None:
         self.cfg = cfg
         self.ctx_step = ctx_step
@@ -907,6 +1050,12 @@ class Inkling2MTPDrafter:
         self.vocab_end = int(vocab_end) if vocab_end > 0 else cfg.vocab_size
         self.include_unembed = bool(include_unembed)
         self.kv_share_view = kv_share_view
+        self.markov_on_metal = bool(markov_on_metal)
+        self.write_markov_logits = bool(write_markov_logits)
+        self.backbone_step = backbone_step
+        self.fanout_head_step = fanout_head_step
+        self.fanout_batch = int(fanout_batch)
+        self.fanout_write_logits = bool(fanout_write_logits)
         self.tap_visits = cfg.target_layer_ids
         self.kv_share_visit = cfg.kv_share_visit
         self.ctx_len = 0
@@ -921,12 +1070,16 @@ class Inkling2MTPDrafter:
     def truncate_cache(self, new_len: int) -> None:
         self.ctx_len = max(0, min(int(new_len), self.ctx_len))
 
-    def _normalize_taps(self, tap_states: torch.Tensor) -> torch.Tensor:
+    def _normalize_taps(self, tap_states: torch.Tensor, layout: str = "auto") -> torch.Tensor:
         n_taps = len(self.cfg.target_layer_ids)
         if tap_states.ndim == 2:
             t_len = tap_states.shape[0] // n_taps
             return tap_states.view(n_taps, t_len, self.cfg.hidden_size)
         if tap_states.ndim == 3:
+            if layout == "nth":
+                return tap_states
+            if layout == "tnh":
+                return tap_states.transpose(0, 1).contiguous()
             if tap_states.shape[0] == n_taps and tap_states.shape[1] != n_taps:
                 return tap_states
             if tap_states.shape[1] == n_taps:
@@ -935,8 +1088,10 @@ class Inkling2MTPDrafter:
         raise ValueError(f"Unexpected tap_states shape: {tuple(tap_states.shape)}")
 
     @torch.no_grad()
-    def append_context(self, tap_states: torch.Tensor, start_pos: int | None = None) -> float:
-        taps_nth = self._normalize_taps(tap_states).to(dtype=torch.bfloat16, device="cpu").contiguous()
+    def append_context(
+        self, tap_states: torch.Tensor, start_pos: int | None = None, *, layout: str = "auto"
+    ) -> float:
+        taps_nth = self._normalize_taps(tap_states, layout=layout).to(dtype=torch.bfloat16, device="cpu").contiguous()
         t_len = int(taps_nth.shape[1])
         if t_len == 0:
             return 0.0
@@ -970,6 +1125,8 @@ class Inkling2MTPDrafter:
         self.block_step.state_view("anchor_tok").fill_(int(anchor_token_id))
         self.block_step.state_view("pos").fill_(int(anchor_pos))
         self.block_step.state_view("kv_end_pos").fill_(int(anchor_pos) + self.eff_block_size - 1)
+        if self.markov_on_metal:
+            self.block_step.state_view("f_rnn").copy_(self.last_f_rnn)
         return self.block_step.submit_step(step_idx=step_idx)
 
     def wait_block(self, cb_handle: int) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -978,6 +1135,22 @@ class Inkling2MTPDrafter:
         if self.include_unembed:
             return outs[0], outs[1]
         return outs[0], None
+
+    def _run_block_metal_markov(
+        self,
+        anchor_token_id: int,
+        anchor_pos: int,
+    ) -> tuple[list[int], torch.Tensor, torch.Tensor]:
+        self.block_step.state_view("anchor_tok").fill_(int(anchor_token_id))
+        self.block_step.state_view("pos").fill_(int(anchor_pos))
+        self.block_step.state_view("kv_end_pos").fill_(int(anchor_pos) + self.eff_block_size - 1)
+        self.block_step.state_view("f_rnn").copy_(self.last_f_rnn)
+        self.block_step.run(n_steps=1, warm_steps=0)
+        outs = self.block_step.output_views()
+        toks = [int(t) for t in outs[0][0].tolist()]
+        top8 = outs[1][0].clone()
+        third = outs[2].clone()
+        return toks, top8, third
 
     def _run_block_once(
         self,
@@ -988,8 +1161,22 @@ class Inkling2MTPDrafter:
         self.block_step.state_view("anchor_tok").fill_(int(anchor_token_id))
         self.block_step.state_view("pos").fill_(int(anchor_pos))
         self.block_step.state_view("kv_end_pos").fill_(int(anchor_pos) + self.eff_block_size - 1)
+        if self.markov_on_metal:
+            self.block_step.state_view("f_rnn").copy_(self.last_f_rnn)
         self.block_step.run(n_steps=1, warm_steps=0)
         outs = self.block_step.output_views()
+        if self.markov_on_metal:
+            if self.write_markov_logits:
+                # outs = (out_toks, out_top8, out_lg)
+                out_lg = outs[2][0, :, : self.cfg.vocab_size].clone()
+                return torch.empty((self.eff_block_size - 1, self.cfg.hidden_size), dtype=torch.bfloat16), out_lg
+            h_slots = outs[2].clone()
+            if lm_head_weight is not None:
+                lm_w = lm_head_weight[: self.cfg.vocab_size].to(dtype=h_slots.dtype, device=h_slots.device)
+            else:
+                lm_w = self.block_step.state_view("unembed_weight")[: self.cfg.vocab_size]
+            base_logits = F.linear(h_slots, lm_w)
+            return h_slots, base_logits
         h_slots = outs[0].clone()
         if self.include_unembed:
             base_logits = outs[1][:, : self.cfg.vocab_size].clone() if not self.vocab_parallel else outs[1].clone()
@@ -1009,7 +1196,74 @@ class Inkling2MTPDrafter:
             lm_w = uw[: self.cfg.vocab_size] if not self.vocab_parallel else uw
         else:
             raise ValueError("Cannot fold Markov head without unembed_weight")
-        self.markov_head.fold(lm_w.cpu())
+        self.markov_head.fold(lm_w.cpu(), valid_vocab_size=self.cfg.vocab_size)
+
+    @torch.no_grad()
+    def propose_block_with_top8(
+        self,
+        anchor_token_id: int,
+        anchor_pos: int,
+    ) -> tuple[list[int], torch.Tensor]:
+        """Single-CB Metal 4 greedy DSpark+Markov draft returning (tokens[K], top8[K, 8]) with zero vocab readback."""
+        assert self.markov_on_metal, "propose_block_with_top8 requires markov_on_metal=True"
+        toks, top8, _ = self._run_block_metal_markov(anchor_token_id, anchor_pos)
+        return toks, top8
+
+    @torch.no_grad()
+    def propose_fanout_batch(
+        self,
+        anchors: list[int],
+        positions: list[int],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Batched Metal 4 Saguaro fan-out: per-anchor backbone + ONE shared NAX unembed & Markov chain!"""
+        n_req = len(anchors)
+        n_spec = self.eff_block_size - 1
+        assert n_req == len(positions)
+        if self.backbone_step is None or self.fanout_head_step is None or self.fanout_batch <= 0:
+            # Fallback to fast single-CB Metal Markov per anchor
+            toks_all = torch.zeros((n_req, n_spec), dtype=torch.int32)
+            top8_all = torch.zeros((n_req, n_spec, 8), dtype=torch.int32)
+            lg_list: list[torch.Tensor] = []
+            for i in range(n_req):
+                ti, tp8, third = self._run_block_metal_markov(anchors[i], positions[i])
+                toks_all[i].copy_(torch.tensor(ti, dtype=torch.int32))
+                top8_all[i].copy_(tp8)
+                if self.write_markov_logits:
+                    lg_list.append(third[0, :, : self.cfg.vocab_size].clone())
+            return toks_all, top8_all, (torch.stack(lg_list, dim=0) if lg_list else None)
+
+        bf = self.fanout_batch
+        toks_out = torch.zeros((n_req, n_spec), dtype=torch.int32)
+        top8_out = torch.zeros((n_req, n_spec, 8), dtype=torch.int32)
+        lg_chunks: list[torch.Tensor] = []
+
+        bb = self.backbone_step
+        fh = self.fanout_head_step
+        h_buf = fh.state_view("h_slots").view(bf, n_spec, self.cfg.hidden_size)
+        a_buf = fh.state_view("anchor_toks")
+        fh.state_view("f_rnn").copy_(self.last_f_rnn)
+
+        for start in range(0, n_req, bf):
+            cnt = min(bf, n_req - start)
+            for j in range(cnt):
+                anc = int(anchors[start + j])
+                apos = int(positions[start + j])
+                bb.state_view("anchor_tok").fill_(anc)
+                bb.state_view("pos").fill_(apos)
+                bb.state_view("kv_end_pos").fill_(apos + self.eff_block_size - 1)
+                bb.run(n_steps=1, warm_steps=0)
+                h_buf[j].copy_(bb.output_views()[0])
+                a_buf[j] = anc
+            for j in range(cnt, bf):
+                a_buf[j] = int(anchors[start + cnt - 1])
+            fh.run(n_steps=1, warm_steps=0)
+            fouts = fh.output_views()
+            toks_out[start : start + cnt].copy_(fouts[0][:cnt])
+            top8_out[start : start + cnt].copy_(fouts[1][:cnt])
+            if self.fanout_write_logits and len(fouts) > 2:
+                lg_chunks.append(fouts[2][:cnt, :, : self.cfg.vocab_size].clone())
+
+        return toks_out, top8_out, (torch.cat(lg_chunks, dim=0) if lg_chunks else None)
 
     @torch.no_grad()
     def propose_block(
@@ -1031,7 +1285,20 @@ class Inkling2MTPDrafter:
         per_pass = self.eff_block_size - 1
         cap = self.cfg.final_logit_softcapping
 
-        draft_ids: list[int] = []
+        # Ultra-fast single-CB Metal 4 path: zero CPU Markov matmul, zero CPU argmax, zero vocab readback!
+        if self.markov_on_metal and temperature <= 0.0 and not return_raw_logits:
+            draft_ids: list[int] = []
+            cur_anchor = int(anchor_token_id)
+            cur_pos = int(anchor_pos)
+            while len(draft_ids) < k_req:
+                need = min(per_pass, k_req - len(draft_ids))
+                toks, _, _ = self._run_block_metal_markov(cur_anchor, cur_pos)
+                draft_ids.extend(toks[:need])
+                cur_anchor = draft_ids[-1]
+                cur_pos += need
+            return draft_ids, torch.ones((len(draft_ids),), dtype=torch.float32)
+
+        draft_ids = []
         draft_probs_list: list[float] = []
         raw_rows: list[torch.Tensor] = []
 
@@ -1040,7 +1307,7 @@ class Inkling2MTPDrafter:
         while len(draft_ids) < k_req:
             need = min(per_pass, k_req - len(draft_ids))
             h_slots, base_logits = self._run_block_once(cur_anchor, cur_pos, lm_head_weight=lm_head_weight)
-            if self.markov_head is not None:
+            if self.markov_head is not None and not (self.markov_on_metal and self.write_markov_logits):
                 self._ensure_markov_folded(lm_head_weight=lm_head_weight)
                 f_rnn = self.last_f_rnn
                 state = torch.zeros((1, self.markov_head.markov_rank), dtype=h_slots.dtype)
@@ -1085,6 +1352,10 @@ class Inkling2MTPDrafter:
         return draft_ids, draft_probs
 
     def close(self) -> None:
+        if self.fanout_head_step is not None:
+            self.fanout_head_step.close()
+        if self.backbone_step is not None:
+            self.backbone_step.close()
         if self.ctx_chunk_step is not None:
             self.ctx_chunk_step.close()
         self.block_step.close()
@@ -1111,6 +1382,10 @@ def compile_inkling2_mtp_drafter(
     include_unembed: bool = True,
     enable_markov: bool = True,
     fold_markov: bool = True,
+    enable_markov_metal: bool = True,
+    write_markov_logits: bool = False,
+    fanout_batch: int = 0,
+    fanout_write_logits: bool = False,
     comm_id: str = "ink2_mtp",
     wire_mode: str = "gather",
     lib_path: str | Path | None = None,
@@ -1134,6 +1409,34 @@ def compile_inkling2_mtp_drafter(
     fuse_w = tensors["fuse_weight"].float()
     fuse_alpha = torch.softmax(fuse_w, dim=-1).tolist()
 
+    use_markov_metal = bool(enable_markov and enable_markov_metal and include_unembed and not (vocab_parallel and world_size > 1))
+
+    # Build & fold Markov head upfront in fp64 so Metal buffers receive exact folded weights at compile time!
+    markov_head: FoldedMarkovHead | None = None
+    if enable_markov:
+        markov_head = FoldedMarkovHead(cfg.hidden_size, cfg.padded_vocab_size, cfg.markov_rank, cfg.rms_norm_eps).eval()
+        with torch.no_grad():
+            markov_head.dflare_norm.data.copy_(tensors["markov_head.dflare_norm.weight"].to(torch.bfloat16))
+            markov_head.hidden_out.weight.data.copy_(tensors["markov_head.hidden_out.weight"].to(torch.bfloat16))
+            markov_head.hidden_out.bias.data.copy_(tensors["markov_head.hidden_out.bias"].to(torch.bfloat16))
+            markov_head.markov_w1.weight.data.copy_(tensors["markov_head.markov_w1.weight"].to(torch.bfloat16))
+            markov_head.rnn_proj.weight.data.copy_(tensors["markov_head.rnn_proj.weight"].to(torch.bfloat16))
+            markov_head.rnn_proj.bias.data.copy_(tensors["markov_head.rnn_proj.bias"].to(torch.bfloat16))
+        if fold_markov or use_markov_metal:
+            lm_src = None
+            if target_bundle is not None and "unembed_weight" in target_bundle["decode"]._state_meta:
+                lm_src = target_bundle["decode"].state_view("unembed_weight")
+            elif unembed_weight is not None:
+                lm_src = unembed_weight
+            if lm_src is not None:
+                if use_markov_metal:
+                    # Pad to padded_vocab_size with -1e4 bias on padding rows so block_step zero-copy shares unembed_weight!
+                    markov_head.fold(lm_src, valid_vocab_size=cfg.vocab_size)
+                else:
+                    markov_head.fold(lm_src[: cfg.vocab_size], valid_vocab_size=cfg.vocab_size)
+            elif use_markov_metal:
+                use_markov_metal = False
+
     mod_ctx = _CompiledDSparkCtxStep(
         cfg,
         max_seq=max_seq,
@@ -1150,6 +1453,8 @@ def compile_inkling2_mtp_drafter(
         rank=rank,
         vocab_parallel=vocab_parallel,
         include_unembed=include_unembed,
+        enable_markov_metal=use_markov_metal,
+        write_markov_logits=write_markov_logits,
     ).eval()
 
     with torch.no_grad():
@@ -1187,6 +1492,30 @@ def compile_inkling2_mtp_drafter(
             bl.gate_proj.load_bf16(tensors[pfx + "mlp.gate_proj.weight"])
             bl.up_proj.load_bf16(tensors[pfx + "mlp.up_proj.weight"])
             bl.down_proj.load_bf16(tensors[pfx + "mlp.down_proj.weight"])
+
+        if use_markov_metal:
+            assert (
+                markov_head is not None
+                and markov_head.fold_weight is not None
+                and markov_head.fold_bias is not None
+                and mod_blk.markov_w1 is not None
+                and mod_blk.rnn_w_ctx is not None
+                and mod_blk.rnn_b_rows is not None
+                and mod_blk.rnn_w_step is not None
+                and mod_blk.fold_weight is not None
+                and mod_blk.fold_bias is not None
+            )
+            rk = int(cfg.markov_rank)
+            rnn_w = tensors["markov_head.rnn_proj.weight"].to(torch.bfloat16)
+            rnn_b = tensors["markov_head.rnn_proj.bias"].to(torch.bfloat16)
+            mod_blk.markov_w1.data.copy_(tensors["markov_head.markov_w1.weight"].to(torch.bfloat16))
+            mod_blk.rnn_w_step.data.copy_(rnn_w[:, : 2 * rk].contiguous())
+            mod_blk.rnn_w_ctx.data.copy_(rnn_w[:, 2 * rk :].contiguous())
+            mod_blk.rnn_b_rows.data.copy_(rnn_b.unsqueeze(0).expand(eff_block_size - 1, -1).contiguous())
+            fw = markov_head.fold_weight
+            fb = markov_head.fold_bias
+            mod_blk.fold_weight.data[: fw.shape[0]].copy_(fw)
+            mod_blk.fold_bias.data[: fb.shape[0]].copy_(fb)
 
         if target_bundle is None:
             if embed_weight is not None:
@@ -1255,13 +1584,15 @@ def compile_inkling2_mtp_drafter(
             if 0 <= cfg.kv_share_visit < kv_all.shape[0]:
                 kv_share_view = kv_all[cfg.kv_share_visit]
 
-    blk_inputs = (
+    blk_inputs: tuple[torch.Tensor, ...] = (
         torch.zeros((1,), dtype=torch.int32),
         torch.zeros((1,), dtype=torch.int32),
         torch.tensor([eff_block_size - 1], dtype=torch.int32),
         torch.zeros(kv_shape, dtype=torch.bfloat16),
         torch.zeros(kv_shape, dtype=torch.bfloat16),
     )
+    if use_markov_metal:
+        blk_inputs = blk_inputs + (torch.zeros((1, cfg.hidden_size), dtype=torch.bfloat16),)
     ep_blk = torch.export.export(mod_blk, blk_inputs)
     cg_blk = compile_fx_to_metal(
         ep_blk,
@@ -1273,25 +1604,67 @@ def compile_inkling2_mtp_drafter(
         lib_path=lib_path,
     )
 
-    markov_head: FoldedMarkovHead | None = None
-    if enable_markov:
-        markov_head = FoldedMarkovHead(cfg.hidden_size, cfg.padded_vocab_size, cfg.markov_rank, cfg.rms_norm_eps).eval()
+    cg_bb: CompiledFXMetal | None = None
+    cg_fhead: CompiledFXMetal | None = None
+    eff_fanout_batch = int(fanout_batch) if (use_markov_metal and int(fanout_batch) > 0) else 0
+    if eff_fanout_batch > 0:
+        # 1. Zero-copy backbone-only graph (shares all 3 DSpark layers + embed + KV caches with cg_blk!)
+        mod_bb = _CompiledDSparkBlockStep(
+            cfg,
+            max_seq=max_seq,
+            eff_block_size=eff_block_size,
+            codec=codec,
+            world_size=1,
+            rank=0,
+            vocab_parallel=False,
+            include_unembed=False,
+            enable_markov_metal=False,
+        ).eval()
+        bb_inputs = blk_inputs[:5]
+        ep_bb = torch.export.export(mod_bb, bb_inputs)
+        bb_share: dict[str, tuple[CompiledFXMetal, str]] = {
+            k: (cg_blk, k) for k in cg_blk._state_meta if k not in ("anchor_tok", "pos", "kv_end_pos", "f_rnn")
+        }
+        cg_bb = compile_fx_to_metal(
+            ep_bb,
+            world_size=1,
+            rank=0,
+            comm_id=f"{comm_id}_bb",
+            wire_mode=wire_mode,
+            shared_buffers=bb_share,
+            lib_path=lib_path,
+        )
+
+        # 2. Zero-copy batched NAX unembed + fused Markov chain graph (B_fan anchors in ONE CB!)
+        n_spec = eff_block_size - 1
+        mod_fh = _CompiledDSparkBatchHeadStep(
+            cfg,
+            b_fan=eff_fanout_batch,
+            n_spec=n_spec,
+            write_logits=fanout_write_logits,
+        ).eval()
         with torch.no_grad():
-            markov_head.dflare_norm.data.copy_(tensors["markov_head.dflare_norm.weight"].to(torch.bfloat16))
-            markov_head.hidden_out.weight.data.copy_(tensors["markov_head.hidden_out.weight"].to(torch.bfloat16))
-            markov_head.hidden_out.bias.data.copy_(tensors["markov_head.hidden_out.bias"].to(torch.bfloat16))
-            markov_head.markov_w1.weight.data.copy_(tensors["markov_head.markov_w1.weight"].to(torch.bfloat16))
-            markov_head.rnn_proj.weight.data.copy_(tensors["markov_head.rnn_proj.weight"].to(torch.bfloat16))
-            markov_head.rnn_proj.bias.data.copy_(tensors["markov_head.rnn_proj.bias"].to(torch.bfloat16))
-        if fold_markov:
-            lm_src = None
-            if include_unembed and "unembed_weight" in cg_blk._state_meta:
-                uw = cg_blk.state_view("unembed_weight")
-                lm_src = uw[: cfg.vocab_size] if not mod_blk.vocab_parallel else uw
-            elif unembed_weight is not None:
-                lm_src = unembed_weight[: cfg.vocab_size]
-            if lm_src is not None:
-                markov_head.fold(lm_src)
+            rnn_b = tensors["markov_head.rnn_proj.bias"].to(torch.bfloat16)
+            mod_fh.rnn_b_rows.data.copy_(rnn_b.unsqueeze(0).expand(eff_fanout_batch * n_spec, -1).contiguous())
+        fh_inputs = (
+            torch.zeros((eff_fanout_batch * n_spec, cfg.hidden_size), dtype=torch.bfloat16),
+            torch.zeros((eff_fanout_batch,), dtype=torch.int32),
+            torch.zeros((1, cfg.hidden_size), dtype=torch.bfloat16),
+        )
+        ep_fh = torch.export.export(mod_fh, fh_inputs)
+        fh_share: dict[str, tuple[CompiledFXMetal, str]] = {}
+        for nm in ("unembed_weight", "markov_w1", "rnn_w_ctx", "rnn_w_step", "fold_weight", "fold_bias"):
+            if nm in cg_blk._state_meta:
+                fh_share[nm] = (cg_blk, nm)
+        cg_fhead = compile_fx_to_metal(
+            ep_fh,
+            world_size=1,
+            rank=0,
+            comm_id=f"{comm_id}_fhead{eff_fanout_batch}",
+            wire_mode=wire_mode,
+            shared_buffers=fh_share,
+            lib_path=lib_path,
+        )
 
     return Inkling2MTPDrafter(
         cfg,
@@ -1308,6 +1681,12 @@ def compile_inkling2_mtp_drafter(
         vocab_end=mod_blk.vocab_end,
         include_unembed=include_unembed,
         kv_share_view=kv_share_view,
+        markov_on_metal=use_markov_metal,
+        write_markov_logits=write_markov_logits,
+        backbone_step=cg_bb,
+        fanout_head_step=cg_fhead,
+        fanout_batch=eff_fanout_batch,
+        fanout_write_logits=fanout_write_logits,
     )
 
 
@@ -2183,7 +2562,7 @@ class Inkling2SpeculativeRunner:
             if self.is_compiled_mtp:
                 assert isinstance(self.draft, Inkling2MTPDrafter)
                 self.draft.reset_cache()
-                self.draft.append_context(pre_taps, start_pos=0)
+                self.draft.append_context(pre_taps, start_pos=0, layout="tnh")
                 ctx_k_dev = None
                 ctx_v_dev = None
             elif not self.is_dfly2:
@@ -2358,7 +2737,7 @@ class Inkling2SpeculativeRunner:
             try:
                 if self.is_compiled_mtp:
                     assert isinstance(self.draft, Inkling2MTPDrafter)
-                    self.draft.append_context(commit_taps, start_pos=pos)
+                    self.draft.append_context(commit_taps, start_pos=pos, layout="tnh")
                 elif not self.is_dfly2:
                     assert isinstance(self.draft, Inkling2NativeDSparkDraft)
                     self.draft.append_context(

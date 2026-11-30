@@ -69,6 +69,7 @@ from .numerics_ir import (
     MG_OP_EMBEDDING,
     MG_OP_EP_RDMA_COMBINE,
     MG_OP_EP_RDMA_DISPATCH,
+    MG_OP_MARKOV_CHAIN,
     MG_OP_GATE_UP_ACT,
     MG_OP_HEAD_NORM_ROPE,
     MG_OP_INKLING2_QKVR_PREP,
@@ -1301,6 +1302,75 @@ def _mesh_sconv_dynamic_update(
 @_mesh_sconv_dynamic_update.register_fake
 def _(x, static_w, dyn_w, state, h_dyn, inv_norm):
     return torch.empty_like(x)
+
+
+@torch.library.custom_op("mesh::dspark_markov_chain", mutates_args=())
+def _mesh_dspark_markov_chain(
+    base_logits: torch.Tensor,
+    ctx_proj: torch.Tensor,
+    anchor_tok: torch.Tensor,
+    markov_w1: torch.Tensor,
+    rnn_w_step: torch.Tensor,
+    fold_weight: torch.Tensor,
+    fold_bias: torch.Tensor,
+    b_fan: int,
+    n_spec: int,
+    write_logits: bool,
+    softcap: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    bf = int(b_fan)
+    ns = int(n_spec)
+    v_sz = int(fold_weight.shape[0])
+    rk = int(fold_weight.shape[1])
+    blg = base_logits.view(bf, ns, v_sz)
+    cpr = ctx_proj.view(bf, ns, 3 * rk)
+    out_toks = torch.empty((bf, ns), dtype=torch.int32, device=base_logits.device)
+    out_top8 = torch.empty((bf, ns, 8), dtype=torch.int32, device=base_logits.device)
+    out_lg = (
+        torch.empty((bf, ns, v_sz), dtype=torch.bfloat16, device=base_logits.device)
+        if write_logits
+        else torch.empty((1,), dtype=torch.bfloat16, device=base_logits.device)
+    )
+    state = torch.zeros((bf, rk), dtype=torch.bfloat16, device=base_logits.device)
+    prev = anchor_tok.view(bf).to(torch.long)
+    for s in range(ns):
+        w1 = torch.nn.functional.embedding(prev.clamp(min=0), markov_w1)
+        inp = torch.cat([state, w1], dim=-1)
+        raw = cpr[:, s, :].float() + torch.nn.functional.linear(inp.float(), rnn_w_step.float())
+        r0 = raw[:, :rk].to(torch.bfloat16).float()
+        r1 = raw[:, rk : 2 * rk].to(torch.bfloat16).float()
+        r2 = raw[:, 2 * rk :].to(torch.bfloat16).float()
+        gate = torch.sigmoid(r0).to(torch.bfloat16).float()
+        cand = torch.tanh(r1).to(torch.bfloat16).float()
+        keep = (gate * state.float()).to(torch.bfloat16).float()
+        upd = ((1.0 - gate).to(torch.bfloat16).float() * cand).to(torch.bfloat16).float()
+        state = (keep + upd).to(torch.bfloat16)
+        lat = torch.tanh(r2).to(torch.bfloat16)
+        bias = torch.nn.functional.linear(lat.float(), fold_weight.float(), fold_bias.float())
+        sc = blg[:, s, :].float() + bias
+        if write_logits:
+            wv = (float(softcap) * torch.tanh(sc / float(softcap))) if float(softcap) > 0.0 else sc
+            out_lg[:, s, :] = wv.to(torch.bfloat16)
+        ti = torch.topk(sc, k=min(8, v_sz), dim=-1).indices.to(torch.int32)
+        out_top8[:, s, : ti.shape[-1]] = ti
+        out_toks[:, s] = ti[:, 0]
+        prev = ti[:, 0].to(torch.long)
+    return out_toks, out_top8, out_lg
+
+
+@_mesh_dspark_markov_chain.register_fake
+def _(base_logits, ctx_proj, anchor_tok, markov_w1, rnn_w_step, fold_weight, fold_bias, b_fan, n_spec, write_logits, softcap):
+    bf = int(b_fan)
+    ns = int(n_spec)
+    v_sz = int(fold_weight.shape[0])
+    out_toks = torch.empty((bf, ns), dtype=torch.int32, device=base_logits.device)
+    out_top8 = torch.empty((bf, ns, 8), dtype=torch.int32, device=base_logits.device)
+    out_lg = (
+        torch.empty((bf, ns, v_sz), dtype=torch.bfloat16, device=base_logits.device)
+        if write_logits
+        else torch.empty((1,), dtype=torch.bfloat16, device=base_logits.device)
+    )
+    return out_toks, out_top8, out_lg
 
 
 @torch.library.custom_op("mesh::attn_res_mix_q", mutates_args=())
@@ -3081,6 +3151,58 @@ def _lower_fx_to_ir_internal(
                 outputs=[tok_name, hid_name],
                 u=[k_spec, V, D, int(top_k), seed_u64 & 0xFFFFFFFF, (seed_u64 >> 32) & 0xFFFFFFFF, s_stride, 0],
                 f=[float(temp), float(top_p), 0.0, 0.0],
+            ))
+            continue
+
+        # ---- Pattern G2c: Fused DSpark Markov RNN + Folded Vocab Bias + Top-8/Argmax ----
+        if _is_op(node, "mesh::dspark_markov_chain"):
+            (blg_n, ctx_n, anc_n, w1_n, rnn_n, fw_n, fb_n, b_fan, n_spec, write_lg, softcap) = node.args[:11]
+            bf = int(b_fan)
+            ns = int(n_spec)
+            fw_v = vals[resolve(fw_n)]
+            v_sz = int(fw_v.shape[0])
+            rk = int(fw_v.shape[1])
+            w_lg = bool(write_lg)
+            gi_tok, gi_top, gi_lg = None, None, None
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    idx_u = int(uu.args[1])
+                    if idx_u == 0:
+                        gi_tok = uu
+                    elif idx_u == 1:
+                        gi_top = uu
+                    elif idx_u == 2:
+                        gi_lg = uu
+            tok_name = gi_tok.name if gi_tok is not None else f"{node.name}__tok"
+            top_name = gi_top.name if gi_top is not None else f"{node.name}__top8"
+            lg_name = gi_lg.name if gi_lg is not None else f"{node.name}__logits"
+            if gi_tok is not None:
+                consumed.add(gi_tok)
+                ensure_val(gi_tok)
+            else:
+                vals[tok_name] = IRValue(tok_name, (bf, ns), MG_DTYPE_I32, bf * ns * 4)
+            if gi_top is not None:
+                consumed.add(gi_top)
+                ensure_val(gi_top)
+            else:
+                vals[top_name] = IRValue(top_name, (bf, ns, 8), MG_DTYPE_I32, bf * ns * 32)
+            out_list = [tok_name, top_name]
+            if w_lg:
+                if gi_lg is not None:
+                    consumed.add(gi_lg)
+                    ensure_val(gi_lg)
+                else:
+                    vals[lg_name] = IRValue(lg_name, (bf, ns, v_sz), MG_DTYPE_BF16, bf * ns * v_sz * 2)
+                out_list.append(lg_name)
+            elif gi_lg is not None:
+                consumed.add(gi_lg)
+                ensure_val(gi_lg)
+            ops.append(IRNode(
+                MG_OP_MARKOV_CHAIN, MG_DTYPE_BF16,
+                inputs=[resolve(blg_n), resolve(ctx_n), resolve(anc_n), resolve(w1_n), resolve(rnn_n), resolve(fw_n), resolve(fb_n)],
+                outputs=out_list,
+                u=[bf, ns, v_sz, rk, 1 if w_lg else 0, 0, 0, 0],
+                f=[float(softcap), 0.0, 0.0, 0.0],
             ))
             continue
 

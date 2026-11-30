@@ -136,7 +136,8 @@ enum mesh_graph_op_kind {
      at in/out[1:3]. in[3] is the two-slot packet ring, in[4] the shared doorbell.
      Optional in[5] is an immutable u32 count per EP rank (sum <= total token rows). */
   MG_OP_EP_RDMA_DISPATCH         = 95,
-  MG_OP_EP_RDMA_COMBINE          = 96
+  MG_OP_EP_RDMA_COMBINE          = 96,
+  MG_OP_MARKOV_CHAIN             = 97  /* fused DSpark recurrent Markov RNN + folded vocab bias + top-8/argmax */
 };
 
 enum mesh_graph_ew_subop {
