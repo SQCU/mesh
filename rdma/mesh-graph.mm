@@ -5463,6 +5463,35 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           break;
         }
 
+        // Fast-path 2b: Specialized 16-lane sub-warp MXFP8 GEMV (M <= 4, K % 32 == 0, BF16 IO)
+        if (codec == MG_CODEC_MXFP8 && M <= 4u && (K % 32u == 0u) && x_dt == 0u && out_dt == 0u && !do_pub) {
+          const uint32_t sg_tg = (N <= 8192u) ? 2u : 4u;
+          const uint32_t rows_tg = sg_tg * 2u;
+          [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_mxfp8_gemv_bf16")];
+          [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+          [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
+          [enc setBuffer:bs.mtl offset:bs.off atIndex:2];
+          [enc setBuffer:by.mtl offset:by.off atIndex:3];
+          [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+          [enc dispatchThreadgroups:MTLSizeMake((N + rows_tg - 1u) / rows_tg, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(sg_tg * 32u, 1, 1)];
+          break;
+        }
+
+        // Fast-path 2c: Specialized 16-lane sub-warp BF16 GEMV (M <= 4, K % 16 == 0, BF16 IO)
+        if (codec == MG_CODEC_BF16 && M <= 4u && (K % 16u == 0u) && x_dt == 0u && out_dt == 0u && !do_pub) {
+          const uint32_t sg_tg = (N <= 8192u) ? 2u : 4u;
+          const uint32_t rows_tg = sg_tg * 2u;
+          [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_bf16_gemv_bf16")];
+          [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+          [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
+          [enc setBuffer:by.mtl offset:by.off atIndex:2];
+          [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake((N + rows_tg - 1u) / rows_tg, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(sg_tg * 32u, 1, 1)];
+          break;
+        }
+
         // Fast-path 3: Metal 4 MPP NAX NVFP4 SRAM-Decompress GEMM (M >= 5, K % 64 == 0, BF16 X)
         // Small/medium M (5..64): zero-TG-barrier KS=4 NAX; High M (>64): 64x64 2x-weight-reuse NAX!
         if (codec == MG_CODEC_NVFP4 && M >= 5u && (K % 64u == 0u) && x_dt == 0u) {
@@ -5575,6 +5604,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const bool mid_had = (mid_c == MG_CODEC_HAD_INT4 || mid_c == MG_CODEC_SEL2_HAD_INT4 ||
                               mid_c == MG_CODEC_HAD_INT6 || mid_c == MG_CODEC_HAD_INT8 ||
                               mid_c == MG_CODEC_LUT4_16);
+        const bool bulk_bf16 = (bulk_c == MG_CODEC_NVFP4 || bulk_c == MG_CODEC_MXFP8);
+        const bool mid_bf16 = (mid_c == MG_CODEC_NVFP4 || mid_c == MG_CODEC_MXFP8);
         mg_block_split_params bp{};
         bp.M = M;
         bp.K = K;
@@ -5583,9 +5614,9 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         bp.K_hp = K_hp;
         bp.flags = (op.in[1] >= 0 ? MG_BS_HAS_PERM : 0u) |
                    (op.dtype == MG_DTYPE_F32 ? (MG_BS_IN_F32 | MG_BS_HP_F32) : 0u) |
-                   (K_bulk > 0u ? MG_BS_BULK_F16 : 0u) |
+                   (K_bulk > 0u ? (bulk_bf16 ? MG_BS_BULK_BF16 : MG_BS_BULK_F16) : 0u) |
                    (bulk_had ? 0u : MG_BS_BULK_NO_FWHT) |
-                   (K_mid > 0u ? MG_BS_MID_F16 : 0u) |
+                   (K_mid > 0u ? (mid_bf16 ? MG_BS_MID_BF16 : MG_BS_MID_F16) : 0u) |
                    (mid_had ? MG_BS_MID_FWHT : 0u);
         [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_block_split_pack_bf16")];
         [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
@@ -6061,13 +6092,14 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &bpool = g->bufs[op.out[0]];
         const uint32_t n_tok = op.u[0], h_kv = op.u[1], D = op.u[2], k_eq_v = op.u[3];
         const uint32_t page_sz = op.u[4] ? op.u[4] : 16u;
+        const bool compact_slots = (op.u[5] & 1u) != 0u;
         MgKvStoreDesc d{};
         d.num_tokens = n_tok;
         d.n_kv_heads = h_kv;
         d.head_dim = D;
         d.page_size = page_sz;
-        d.stride_slot_bytes = D * 2u;
-        d.stride_page_bytes = page_sz * h_kv * d.stride_slot_bytes;
+        d.stride_slot_bytes = compact_slots ? 0u : (D * 2u);
+        d.stride_page_bytes = page_sz * h_kv * (D * 2u);
         d.bs46_n_hi_blocks = std::min<uint32_t>(2u, D / 64u);
         d.flags = (k_eq_v ? MG_KV_FLAG_K_EQ_V : 0u) | MG_KV_FLAG_PAGE_BYTE_OFF |
                   (op.in[5] >= 0 ? MG_KV_FLAG_HAS_BOS_MASK : 0u);
@@ -6099,6 +6131,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &bgate = (op.in[8] >= 0 ? g->bufs[op.in[8]] : bq);
         const BufSlot &bsink = (op.in[9] >= 0 ? g->bufs[op.in[9]] : bq);
         const BufSlot &bqpos = (op.in[10] >= 0 ? g->bufs[op.in[10]] : bsl);
+        const BufSlot &bknorm = (op.in[11] >= 0 ? g->bufs[op.in[11]] : bq);
         const BufSlot &bo = g->bufs[op.out[0]];
         const uint32_t B_tot = op.u[0], h_q = op.u[1], h_kv = op.u[2], D = op.u[3];
         const uint32_t d_rel = op.u[4], rel_ext = op.u[5];
@@ -6107,8 +6140,13 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const uint32_t q_len = std::max<uint32_t>(1u, (packed >> 16) & 0x7FFFu);
         const uint32_t k_eq_v = (packed >> 31) & 1u;
         const uint32_t aflags = op.u[7];
+        const bool compact_slots = (aflags & 8u) != 0u;
+        const bool ortho_cancelled = (aflags & 32u) != 0u;
+        const bool keqv_rope = (aflags & 64u) != 0u;
+        const bool keqv_k_norm = (aflags & 128u) != 0u;
         const uint32_t B = std::max<uint32_t>(1u, B_tot / q_len);
         const uint32_t page_sz = ((aflags >> 8) & 0xFFu) ? ((aflags >> 8) & 0xFFu) : 16u;
+        const uint32_t rope_half_dim = (aflags >> 16) & 0xFFFFu;
         const uint32_t max_pages = static_cast<uint32_t>(std::max<uint64_t>(1u, bbt.nbytes / (B * sizeof(int32_t))));
         const uint32_t max_vis = (window > 0u) ? std::min<uint32_t>(window, max_pages * page_sz) : (max_pages * page_sz);
         const uint32_t num_splits = (B_tot <= 8u && max_vis > 256u)
@@ -6119,19 +6157,24 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         d.batch_size = B; d.q_len = q_len; d.n_q_heads = h_q; d.n_kv_heads = h_kv;
         d.head_dim = D; d.page_size = page_sz; d.max_pages_per_seq = max_pages;
         d.num_splits = num_splits;
-        d.stride_slot_bytes = D * 2u;
-        d.stride_page_bytes = page_sz * h_kv * d.stride_slot_bytes;
+        d.stride_slot_bytes = compact_slots ? 0u : (D * 2u);
+        d.stride_page_bytes = page_sz * h_kv * (D * 2u);
         d.bs46_n_hi_blocks = std::min<uint32_t>(2u, D / 64u);
         d.sliding_window = window; d.d_rel = d_rel; d.rel_extent = rel_ext;
+        d.rope_half_dim = rope_half_dim;
         d.flags = (k_eq_v ? MG_ATTN_FLAG_K_EQ_V : 0u) | MG_ATTN_FLAG_PAGE_BYTE_OFF |
                   ((aflags & 1u) ? MG_ATTN_FLAG_REL_CLAMP : 0u) |
                   ((op.in[9] >= 0 && (aflags & 2u)) ? MG_ATTN_FLAG_SINK_PER_TOK : 0u) |
                   ((op.in[9] >= 0 && (aflags & 4u)) ? MG_ATTN_FLAG_SINK_PER_HEAD : 0u) |
                   ((op.in[9] >= 0 && (aflags & 16u)) ? MG_ATTN_FLAG_SINK_BF16 : 0u) |
                   ((op.in[8] >= 0) ? MG_ATTN_FLAG_GATE_ATTN : 0u) |
-                  ((op.in[10] >= 0) ? MG_ATTN_FLAG_HAS_Q_POS : 0u);
+                  ((op.in[10] >= 0) ? MG_ATTN_FLAG_HAS_Q_POS : 0u) |
+                  (ortho_cancelled ? MG_ATTN_FLAG_ORTHO_CANCELLED : 0u) |
+                  (keqv_rope ? MG_ATTN_FLAG_KEQV_ROPE : 0u) |
+                  ((keqv_k_norm && op.in[11] >= 0) ? MG_ATTN_FLAG_KEQV_K_NORM : 0u);
         d.scale = (op.f[0] > 0.0f) ? op.f[0] : (1.0f / std::sqrt(static_cast<float>(D)));
         d.logit_softcap = op.f[1];
+        d.k_norm_eps = (op.f[2] > 0.0f) ? op.f[2] : 1e-6f;
 
         const size_t n_part = static_cast<size_t>(B_tot) * h_q * num_splits;
         const size_t off_o = 0;
@@ -6140,10 +6183,12 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         id<MTLBuffer> scr = g->wcodec_scratch;
 
         const uint32_t gqa = std::max<uint32_t>(1u, h_q / std::max<uint32_t>(1u, h_kv));
-        const bool use_d128_fast = (D == 128u) && !(d.flags & (MG_ATTN_FLAG_RVQ_ADC_LUT | MG_ATTN_FLAG_KEQV_ROPE));
+        const bool use_d128_fast = (D == 128u) && !(d.flags & (MG_ATTN_FLAG_RVQ_ADC_LUT | MG_ATTN_FLAG_KEQV_ROPE | MG_ATTN_FLAG_KEQV_K_NORM));
         const uint32_t q_tile_sz = use_d128_fast ? ((q_len == 1u) ? 1u : ((q_len > 4u) ? 8u : 4u)) : 4u;
         const uint32_t gz = ((gqa + 7u) / 8u) * ((q_len + q_tile_sz - 1u) / q_tile_sz);
         const NSUInteger v_pool_off = k_eq_v ? bpool.off : (bpool.off + static_cast<NSUInteger>(bpool.nbytes / 2u));
+        const BufSlot &brcos = (keqv_rope && op.in[6] >= 0) ? brelq : bq;
+        const BufSlot &brsin = (keqv_rope && op.in[7] >= 0) ? brelp : bq;
         const char *split_kname = use_d128_fast
             ? ((q_len == 1u) ? "mg_paged_mixed_flash_decode_split_d128_q1"
              : (q_len > 4u)  ? "mg_paged_mixed_flash_decode_split_d128_q8"
@@ -6163,8 +6208,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         [enc setBuffer:brelp.mtl offset:brelp.off atIndex:10];
         [enc setBuffer:bqpos.mtl offset:bqpos.off atIndex:11];
         [enc setBuffer:bsl.mtl offset:bsl.off atIndex:12];
-        [enc setBuffer:bq.mtl offset:bq.off atIndex:13];
-        [enc setBuffer:bq.mtl offset:bq.off atIndex:14];
+        [enc setBuffer:brcos.mtl offset:brcos.off atIndex:13];
+        [enc setBuffer:brsin.mtl offset:brsin.off atIndex:14];
         [enc setBuffer:bq.mtl offset:bq.off atIndex:15];
         [enc setBuffer:bq.mtl offset:bq.off atIndex:16];
         [enc setBuffer:bq.mtl offset:bq.off atIndex:17];
@@ -6177,6 +6222,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBuffer:bsink.mtl offset:bsink.off atIndex:23];
           [enc setBuffer:bgate.mtl offset:bgate.off atIndex:24];
           [enc setBuffer:bo.mtl offset:bo.off atIndex:25];
+        } else {
+          [enc setBuffer:bknorm.mtl offset:bknorm.off atIndex:23];
         }
         [enc dispatchThreadgroups:MTLSizeMake(B * h_kv, num_splits, gz) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];

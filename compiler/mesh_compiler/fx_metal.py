@@ -465,7 +465,11 @@ def _dequant_wcodec_2d(
         return w_f
 
     if codec == StorageCodec.MXFP8:
-        w_f = w_payload.float().reshape(n_out, k_in)
+        if w_payload.dtype == torch.uint8:
+            w_f = w_payload.view(torch.float8_e4m3fn).float().reshape(n_out, k_in)
+            w_f = torch.where(torch.isnan(w_f), torch.zeros_like(w_f), w_f)
+        else:
+            w_f = w_payload.float().reshape(n_out, k_in)
         if w_scale is not None and w_scale.numel() > 0:
             if w_scale.dtype == torch.uint8:
                 s_e8m0 = torch.pow(2.0, (w_scale.to(torch.int32) - 127).float())
@@ -651,6 +655,7 @@ def _mesh_block_split_linear(
     bulk_codec: int,
     mid_codec: int,
     softcap: float,
+    w_bulk_meta: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     x_p = x.index_select(-1, perm.long()) if (perm is not None and perm.numel() > 0) else x
     # Derive N_out from the first non-empty weight tier
@@ -662,7 +667,10 @@ def _mesh_block_split_linear(
     acc = torch.zeros((*x.shape[:-1], n_out), dtype=torch.float32, device=x.device)
     off = 0
     if k_bulk > 0 and w_bulk is not None and w_bulk.numel() > 0:
-        wb = _dequant_wcodec_2d(w_bulk, s_bulk, None, bulk_codec, n_out, k_bulk)
+        eff_meta = w_bulk_meta
+        if eff_meta is None and int(bulk_codec) == int(StorageCodec.NVFP4):
+            eff_meta = torch.tensor([1.0 / 64.0], dtype=torch.float32, device=x.device)
+        wb = _dequant_wcodec_2d(w_bulk, s_bulk, eff_meta, bulk_codec, n_out, k_bulk)
         acc = acc + torch.nn.functional.linear(x_p[..., off : off + k_bulk].float(), wb)
         off += k_bulk
     if k_mid > 0 and w_mid is not None and w_mid.numel() > 0:
@@ -675,7 +683,7 @@ def _mesh_block_split_linear(
 
 
 @_mesh_block_split_linear.register_fake
-def _(x, perm, w_bulk, s_bulk, w_mid, s_mid, w_hp, k_bulk, k_mid, k_hp, bulk_codec, mid_codec, softcap):
+def _(x, perm, w_bulk, s_bulk, w_mid, s_mid, w_hp, k_bulk, k_mid, k_hp, bulk_codec, mid_codec, softcap, w_bulk_meta=None):
     n_out = 0
     for wt in (w_hp, w_mid, w_bulk):
         if wt is not None and wt.ndim >= 1 and wt.shape[0] > 0:
@@ -2303,6 +2311,7 @@ def _lower_fx_to_ir_internal(
         # ---- Pattern B4: Mixed-Tier BlockSplit Linear -> lowered by PassAutoBlockSplitLinear ----
         if _is_op(node, "mesh::block_split_linear"):
             (x_n, perm_n, wb_n, sb_n, wm_n, sm_n, wh_n, k_bulk, k_mid, k_hp, bulk_c, mid_c, softcap) = node.args[:13]
+            wb_meta_n = node.args[13] if len(node.args) > 13 else node.kwargs.get("w_bulk_meta", None)
             yv = ensure_val(node)
             M = math.prod(yv.shape[:-1])
             N = yv.shape[-1]
@@ -2334,6 +2343,7 @@ def _lower_fx_to_ir_internal(
                     "perm_buf": resolve_opt(perm_n),
                     "w_bulk_buf": resolve_opt(wb_n),
                     "s_bulk_buf": resolve_opt(sb_n),
+                    "w_bulk_meta_buf": resolve_opt(wb_meta_n),
                     "w_mid_buf": resolve_opt(wm_n),
                     "s_mid_buf": resolve_opt(sm_n),
                     "w_hp_buf": resolve_opt(wh_n),
