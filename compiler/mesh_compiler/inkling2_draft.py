@@ -3284,7 +3284,7 @@ class Inkling2SpeculativeRunner:
             return int(cg._state_meta[nm][0]) if nm in cg._state_meta else -1
 
         def _obid(cg: CompiledFXMetal, idx: int) -> int:
-            return int(cg._output_meta[idx][0]) if idx < len(cg._output_meta) else -1
+            return int(cg._output_meta[idx][1]) if idx < len(cg._output_meta) else -1
 
         cfg_s = _MeshSpecSessionCfg()
         cfg_s.cg_dec = cg_dec._handle
