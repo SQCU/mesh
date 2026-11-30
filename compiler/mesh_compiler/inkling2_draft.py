@@ -2708,6 +2708,9 @@ class Inkling2SpeculativeRunner:
             "adaptive_k": self.adaptive_k.snapshot(),
         }
 
+        pending_taps: list[torch.Tensor] = []
+        pending_start_pos: int | None = None
+
         while len(generated) < max_new_tokens and not hit_eos:
             rem = max_new_tokens - len(generated)
             if fixed_k is not None:
@@ -2719,7 +2722,7 @@ class Inkling2SpeculativeRunner:
             else:
                 k_draft = self.adaptive_k.choose_draft_k(rem)
 
-            # 1. Stage 1: draft `k_draft` tokens (or skip straight to M=1 AR decode when k_draft == 0!)
+            # 1. Stage 1: flush any deferred AR taps in one batched ctx_chunk pass & draft `k_draft` tokens
             step_draft_ms = 0.0
             draft_ids: list[int] = []
             draft_probs = torch.empty((0,), dtype=torch.float32)
@@ -2732,6 +2735,28 @@ class Inkling2SpeculativeRunner:
                     self.online_trainer._serving_want_mps.set()
                     lock_ctx.acquire()
                 try:
+                    if pending_taps:
+                        flush_taps = torch.cat(pending_taps, dim=0)
+                        assert pending_start_pos is not None
+                        if self.is_compiled_mtp:
+                            assert isinstance(self.draft, Inkling2MTPDrafter)
+                            self.draft.append_context(flush_taps, start_pos=pending_start_pos, layout="tnh")
+                        elif not self.is_dfly2:
+                            assert isinstance(self.draft, Inkling2NativeDSparkDraft)
+                            self.draft.append_context(
+                                flush_taps.to(self.draft_device),
+                                torch.arange(
+                                    pending_start_pos,
+                                    pending_start_pos + flush_taps.shape[0],
+                                    device=self.draft_device,
+                                    dtype=torch.long,
+                                ),
+                            )
+                        last_tap = flush_taps[-1:].to(self.draft_device)
+                        pending_taps.clear()
+                        pending_start_pos = None
+
+                    td_prop = time.perf_counter()
                     if self.is_compiled_mtp:
                         assert isinstance(self.draft, Inkling2MTPDrafter)
                         if self.draft.markov_on_metal and temperature <= 0.0:
@@ -2784,8 +2809,8 @@ class Inkling2SpeculativeRunner:
                         lock_ctx.release()
                         assert self.online_trainer is not None
                         self.online_trainer._serving_want_mps.clear()
-                step_draft_ms = (time.perf_counter() - td0) * 1000.0
-                total_draft_ms += step_draft_ms
+                step_draft_ms = (time.perf_counter() - td_prop) * 1000.0
+                total_draft_ms += (time.perf_counter() - td0) * 1000.0
 
             # 2. Stage 2: confidence-gated verify bucket selection (`k_verify <= k_draft`)
             if fixed_k is not None:
@@ -2800,7 +2825,7 @@ class Inkling2SpeculativeRunner:
                 self.coord.bcast_ints([0, pos, step_ver_len] + block_toks + pad, hdr_len)
 
             if step_ver_len <= 1:
-                # Direct M=1 AR decode bucket (zero extra MoE experts, zero sconv rollback!)
+                # Direct M=1 AR decode bucket (zero extra MoE experts, zero sconv rollback, zero draft ctx call!)
                 cg_dec.state_view("tok").fill_(int(anchor_tok))
                 cg_dec.state_view("slot_mapping").fill_(pos)
                 cg_dec.state_view("seq_lens").fill_(pos + 1)
@@ -2808,15 +2833,22 @@ class Inkling2SpeculativeRunner:
                 ms_v, _, _ = cg_dec.run(n_steps=1, warm_steps=0)
                 total_verify_ms += ms_v
                 verify_steps += 1
-                ver_logits, ver_taps, ver_k, ver_v, _ = self._unpack_outputs(
-                    cg_dec.output_views(), 1, has_sconv=False
-                )
+                dec_outs = cg_dec.output_views()
+                lg_view = dec_outs[0][0, : self.cfg.vocab_size]
                 accepted = 0
                 bonus_tok = (
-                    int(ver_logits[0].argmax().item())
+                    int(lg_view.argmax().item())
                     if temperature <= 0.0
-                    else int(torch.multinomial(torch.softmax(ver_logits[0].float() / temperature, dim=-1), 1).item())
+                    else int(torch.multinomial(torch.softmax(lg_view.float() / temperature, dim=-1), 1).item())
                 )
+                ver_logits = lg_view.unsqueeze(0)
+                ver_taps = dec_outs[1].view(self.n_taps, 1, self.cfg.hidden_size).transpose(0, 1).contiguous().clone()
+                if self.online_trainer is not None or self.is_dfly2:
+                    ver_k = dec_outs[2].view(1, self.n_kv_local, self.cfg.head_dim).clone()
+                    ver_v = dec_outs[3].view(1, self.n_kv_local, self.cfg.head_dim).clone()
+                else:
+                    ver_k = torch.empty((0,), dtype=torch.bfloat16)
+                    ver_v = torch.empty((0,), dtype=torch.bfloat16)
             else:
                 cg_ver = self.verify_buckets[step_ver_len]
                 pre_sconv = (
@@ -2887,46 +2919,43 @@ class Inkling2SpeculativeRunner:
             n_commit = 1 + accepted
             commit_toks = block_toks[:n_commit]
             commit_taps = ver_taps[:n_commit]
-            commit_k = ver_k[:n_commit]
-            commit_v = ver_v[:n_commit]
 
             if self.online_trainer is not None:
+                commit_k = ver_k[:n_commit]
+                commit_v = ver_v[:n_commit]
                 tv, ti_c = torch.topk(ver_logits[:n_commit], k=self.harvest_topk, dim=-1)
                 tp_c = torch.softmax(tv.float(), dim=-1)
                 all_topk_ids.append(ti_c.to(torch.int32).cpu())
                 all_topk_probs.append(tp_c.to(torch.bfloat16).cpu())
+                all_toks.extend(commit_toks)
+                all_taps.append(commit_taps)
+                all_k.append(commit_k)
+                all_v.append(commit_v)
 
-            all_toks.extend(commit_toks)
-            all_taps.append(commit_taps)
-            all_k.append(commit_k)
-            all_v.append(commit_v)
-
-            if lock_ctx is not None:
-                assert self.online_trainer is not None
-                self.online_trainer._serving_want_mps.set()
-                lock_ctx.acquire()
-            try:
-                if self.is_compiled_mtp:
-                    assert isinstance(self.draft, Inkling2MTPDrafter)
-                    self.draft.append_context(commit_taps, start_pos=pos, layout="tnh")
-                elif not self.is_dfly2:
-                    assert isinstance(self.draft, Inkling2NativeDSparkDraft)
-                    self.draft.append_context(
-                        commit_taps.to(self.draft_device),
-                        torch.arange(pos, pos + n_commit, device=self.draft_device, dtype=torch.long),
-                    )
-                else:
+            if self.is_dfly2:
+                commit_k = ver_k[:n_commit]
+                commit_v = ver_v[:n_commit]
+                if lock_ctx is not None:
+                    assert self.online_trainer is not None
+                    self.online_trainer._serving_want_mps.set()
+                    lock_ctx.acquire()
+                try:
                     assert ctx_k_dev is not None and ctx_v_dev is not None
                     ctx_k_dev = torch.cat([ctx_k_dev, commit_k.to(self.draft_device)], dim=0)
                     ctx_v_dev = torch.cat([ctx_v_dev, commit_v.to(self.draft_device)], dim=0)
-                last_tap = commit_taps[-1:].to(self.draft_device)
-                if self.draft_device.type == "mps":
-                    torch.mps.synchronize()
-            finally:
-                if lock_ctx is not None:
-                    lock_ctx.release()
-                    assert self.online_trainer is not None
-                    self.online_trainer._serving_want_mps.clear()
+                    last_tap = commit_taps[-1:].to(self.draft_device)
+                    if self.draft_device.type == "mps":
+                        torch.mps.synchronize()
+                finally:
+                    if lock_ctx is not None:
+                        lock_ctx.release()
+                        assert self.online_trainer is not None
+                        self.online_trainer._serving_want_mps.clear()
+            else:
+                # Defer tap ingestion so AR streaks cost 0 ms of drafter compute & flush in one batched ctx_chunk pass!
+                if pending_start_pos is None:
+                    pending_start_pos = pos
+                pending_taps.append(commit_taps)
 
             step_new: list[int] = []
             for tid in (draft_ids[:accepted] + [bonus_tok]):

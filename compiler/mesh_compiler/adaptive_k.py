@@ -155,19 +155,19 @@ class AdaptiveKController:
         self.latency_ema = float(latency_ema)
         self.conf_blend = float(conf_blend)
 
-        # Live latency estimators (initialized from physics prior, calibrated on first real observations)
+        # Live latency estimators (rolling median of last 5 samples = immune to cold Metal spikes!)
         self._ar_ms: float = float(init_ar_ms)
-        self._ar_measured: bool = False
+        self._ar_win: list[float] = []
         self._ver_ms: dict[int, float] = {
             k: float(init_ar_ms) * self.bw_model.verify_cost_ratio(k + 1) for k in self.draft_ks
         }
-        self._ver_measured: dict[int, bool] = {k: False for k in self.draft_ks}
+        self._ver_win: dict[int, list[float]] = {k: [] for k in self.draft_ks}
         self._draft_bb_ms: float = float(init_draft_bb_ms)
         self._markov_step_ms: float = float(init_markov_step_ms)
         self._draft_ms: dict[int, float] = {
             k: float(init_draft_bb_ms) + float(k) * float(init_markov_step_ms) for k in self.draft_ks
         }
-        self._draft_measured: dict[int, bool] = {k: False for k in self.draft_ks}
+        self._draft_win: dict[int, list[float]] = {k: [] for k in self.draft_ks}
 
         self.state = AdaptiveKState()
         for k in self.available_ks:
@@ -181,9 +181,35 @@ class AdaptiveKController:
             self.state.k_histogram[k] = 0
             self.state.k_draft_histogram[k] = 0
         if not keep_latency_calibration:
-            self._ar_measured = False
-            self._ver_measured = {k: False for k in self.draft_ks}
-            self._draft_measured = {k: False for k in self.draft_ks}
+            self._ar_win.clear()
+            self._ver_win = {k: [] for k in self.draft_ks}
+            self._draft_win = {k: [] for k in self.draft_ks}
+
+    @staticmethod
+    def _robust_stat(win: list[float]) -> float:
+        s = sorted(win)
+        if len(s) == 2:
+            # First two observations often contain 1 cold Metal compile/page-in spike -> take min!
+            return s[0]
+        return s[len(s) // 2]
+
+    def _enforce_monotone_latencies(self) -> None:
+        # Physically smaller batch M (smaller K) never costs more DRAM than larger K; clamp cold outliers.
+        # Pass 1 (backward): cap smaller K at larger K if larger K is measured and faster
+        for i in range(len(self.draft_ks) - 2, -1, -1):
+            k_lo, k_hi = self.draft_ks[i], self.draft_ks[i + 1]
+            if self._ver_win[k_hi] and self._ver_ms[k_lo] > self._ver_ms[k_hi]:
+                ratio = self.bw_model.verify_cost_ratio(k_lo + 1) / max(self.bw_model.verify_cost_ratio(k_hi + 1), 1e-6)
+                self._ver_ms[k_lo] = self._ver_ms[k_hi] * min(1.0, ratio)
+            if self._draft_win[k_hi] and self._draft_ms[k_lo] > self._draft_ms[k_hi]:
+                self._draft_ms[k_lo] = self._draft_ms[k_hi] * (
+                    self.bw_model.draft_step_bytes(k_lo) / max(self.bw_model.draft_step_bytes(k_hi), 1.0)
+                )
+        # Pass 2 (forward): ensure verify(K) >= ar_ms
+        if self._ar_win:
+            for k in self.draft_ks:
+                if self._ver_ms[k] < self._ar_ms:
+                    self._ver_ms[k] = self._ar_ms * self.bw_model.verify_cost_ratio(k + 1)
 
     @staticmethod
     def expected_tokens_geometric(alpha: float, k: int) -> float:
@@ -309,66 +335,59 @@ class AdaptiveKController:
         )
         st.ar_dram_bytes += float(emitted) * self.bw_model.target_step_bytes_per_rank(1)
 
-        lam = self.latency_ema
         if k_verify == 0:
             st.ar_streak += 1
             if verify_ms > 0.0:
-                if not self._ar_measured:
-                    self._ar_ms = float(verify_ms)
-                    self._ar_measured = True
-                    # Re-anchor any unmeasured verify buckets to the true measured AR latency
-                    for kb in self.draft_ks:
-                        if not self._ver_measured[kb]:
-                            self._ver_ms[kb] = self._ar_ms * self.bw_model.verify_cost_ratio(kb + 1)
-                else:
-                    self._ar_ms = (1.0 - lam) * self._ar_ms + lam * float(verify_ms)
+                self._ar_win.append(float(verify_ms))
+                if len(self._ar_win) > 7:
+                    self._ar_win.pop(0)
+                self._ar_ms = self._robust_stat(self._ar_win)
+                for kb in self.draft_ks:
+                    if not self._ver_win[kb]:
+                        self._ver_ms[kb] = self._ar_ms * self.bw_model.verify_cost_ratio(kb + 1)
+                self._enforce_monotone_latencies()
             return
 
         st.ar_streak = 0
         st.total_accepted += max(0, int(accepted))
         st.total_proposed += max(1, int(k_verify))
 
-        # Fast discounted geometric MLE update for per-token acceptance alpha:
-        # In a truncated geometric trial of length k_verify with `accepted` matches:
-        # - if accepted == k_verify: k_verify successes, 0 failures -> obs_trials = k_verify
-        # - if accepted < k_verify:  accepted successes, 1 failure  -> obs_trials = accepted + 1
         obs_succ = float(max(0, int(accepted)))
         obs_trials = float(k_verify) if accepted >= k_verify else float(accepted + 1)
         d = self.ema_decay
         st.obs_accepted = d * st.obs_accepted + obs_succ
         st.obs_proposed = d * st.obs_proposed + obs_trials
-        # Light Beta(0.5, 0.5) smoothing avoids collapsing to 0.0 or 1.0 on a single step
         st.alpha_ema = min(max((st.obs_accepted + 0.35) / (st.obs_proposed + 0.70), 0.05), 0.96)
 
         if verify_ms > 0.0:
-            if not self._ver_measured.get(k_verify, False):
-                self._ver_ms[k_verify] = float(verify_ms)
-                self._ver_measured[k_verify] = True
-                if not self._ar_measured:
-                    self._ar_ms = float(verify_ms) / max(self.bw_model.verify_cost_ratio(k_verify + 1), 1.0)
-                    for kb in self.draft_ks:
-                        if not self._ver_measured[kb]:
-                            self._ver_ms[kb] = self._ar_ms * self.bw_model.verify_cost_ratio(kb + 1)
-            else:
-                self._ver_ms[k_verify] = (1.0 - lam) * self._ver_ms[k_verify] + lam * float(verify_ms)
+            w_v = self._ver_win[k_verify]
+            w_v.append(float(verify_ms))
+            if len(w_v) > 7:
+                w_v.pop(0)
+            self._ver_ms[k_verify] = self._robust_stat(w_v)
+            if not self._ar_win:
+                self._ar_ms = self._ver_ms[k_verify] / max(self.bw_model.verify_cost_ratio(k_verify + 1), 1.0)
+                for kb in self.draft_ks:
+                    if not self._ver_win[kb]:
+                        self._ver_ms[kb] = self._ar_ms * self.bw_model.verify_cost_ratio(kb + 1)
 
         if k_draft > 0 and draft_ms > 0.0:
-            if not self._draft_measured.get(k_draft, False):
-                self._draft_ms[k_draft] = float(draft_ms)
-                self._draft_measured[k_draft] = True
-                # Estimate backbone vs per-Markov-step split when we see >= 2 distinct draft Ks
-                measured_ks = sorted(kb for kb, ok in self._draft_measured.items() if ok)
-                if len(measured_ks) >= 2:
-                    k0, k1 = measured_ks[0], measured_ks[-1]
-                    slope = max(0.05, (self._draft_ms[k1] - self._draft_ms[k0]) / float(k1 - k0))
-                    bb = max(0.2, self._draft_ms[k0] - slope * float(k0))
-                    self._markov_step_ms = slope
-                    self._draft_bb_ms = bb
-                    for kb in self.draft_ks:
-                        if not self._draft_measured[kb]:
-                            self._draft_ms[kb] = bb + slope * float(kb)
-            else:
-                self._draft_ms[k_draft] = (1.0 - lam) * self._draft_ms[k_draft] + lam * float(draft_ms)
+            w_d = self._draft_win[k_draft]
+            w_d.append(float(draft_ms))
+            if len(w_d) > 7:
+                w_d.pop(0)
+            self._draft_ms[k_draft] = self._robust_stat(w_d)
+            measured_ks = sorted(kb for kb, win in self._draft_win.items() if win)
+            if len(measured_ks) >= 2:
+                k0, k1 = measured_ks[0], measured_ks[-1]
+                slope = max(0.05, (self._draft_ms[k1] - self._draft_ms[k0]) / float(k1 - k0))
+                bb = max(0.2, self._draft_ms[k0] - slope * float(k0))
+                self._markov_step_ms = slope
+                self._draft_bb_ms = bb
+                for kb in self.draft_ks:
+                    if not self._draft_win[kb]:
+                        self._draft_ms[kb] = bb + slope * float(kb)
+        self._enforce_monotone_latencies()
 
     def snapshot(self) -> dict[str, Any]:
         st = self.state
