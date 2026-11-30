@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for P1: PlacementSpec, ReductionState, TensorType & Resharding Lattice."""
+
+from __future__ import annotations
+
+import pytest
+from mesh_compiler.algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_NONE
+from mesh_compiler.codec_registry import IDENTITY_BASIS, RAD_FWHT64_BASIS, MemScope
+from mesh_compiler.placement_ir import (
+    CollectiveKind,
+    DeviceMesh,
+    OpAlgebraicKind,
+    PlacementSpec,
+    PlacementTypeError,
+    ReductionState,
+    TensorType,
+    TypedIRNode,
+    TypedLayerGraph,
+    derive_reshard_path,
+    type_check_graph,
+)
+
+
+def test_rtx5090_cluster_mesh_and_type_validation() -> None:
+    mesh = DeviceMesh.rtx5090_cluster(nodes=2, gpus_per_node=2)
+    assert mesh.world_size == 4
+    assert mesh.axis("node").size == 2
+    assert mesh.axis("gpu").size == 2
+    assert mesh.axis("gpu").bw_gBps > mesh.axis("node").bw_gBps
+
+    # Reject same axis used as both shard and pending partial
+    bad = TensorType(
+        shape=("B", 2816),
+        placement=PlacementSpec.shard(1, "gpu"),
+        reduction=ReductionState.partial_sum("gpu"),
+    )
+    with pytest.raises(PlacementTypeError, match="both sharded and pending-partial"):
+        bad.validate(mesh)
+
+    # Reject unknown codec or mismatched ortho basis
+    bad_basis = TensorType(
+        shape=("B", 1, 512),
+        storage_codec="keqv_bs46_v1",
+        ortho_basis=IDENTITY_BASIS,
+        mem_scope=MemScope.KV_POOL,
+    )
+    with pytest.raises(PlacementTypeError, match="ortho_basis"):
+        bad_basis.validate(mesh)
+
+    good_kv = TensorType(
+        shape=("B", 1, 512),
+        placement=PlacementSpec.shard("kv_seq", "gpu"),
+        storage_codec="keqv_bs46_v1",
+        ortho_basis=RAD_FWHT64_BASIS,
+        mem_scope=MemScope.KV_POOL,
+    )
+    good_kv.validate(mesh)
+
+
+def test_tp2_row_parallel_forces_allreduce_while_tp1_dense_emits_zero_collectives() -> None:
+    mesh = DeviceMesh.rtx5090_cluster(nodes=2, gpus_per_node=2)
+
+    # Case A: TP=2 RowParallel o_proj outputs Partial(C0, sum, gpu) -> RMSNorm requires Concrete
+    o_partial = TensorType(
+        shape=("B", 2816),
+        placement=PlacementSpec.replicated(),
+        reduction=ReductionState.partial_sum("gpu"),
+    )
+    rms_in = TensorType(
+        shape=("B", 2816),
+        placement=PlacementSpec.replicated(),
+        reduction=ReductionState.concrete(),
+    )
+    g_tp2 = TypedLayerGraph(
+        name="tp2_o_to_rms",
+        input_types={"o_out": o_partial},
+        nodes=(
+            TypedIRNode(
+                name="rms",
+                op_kind=OpAlgebraicKind.ROW_REDUCE_NONLINEAR,
+                inputs=("o_out",),
+                output="normed",
+                in_types=(rms_in,),
+                out_type=rms_in,
+            ),
+        ),
+    )
+    edges_tp2 = type_check_graph(g_tp2, mesh)
+    morphs = edges_tp2[("o_out", "rms:in0")]
+    assert len(morphs) == 1
+    assert morphs[0].kind == CollectiveKind.ALL_REDUCE
+    assert morphs[0].axes == ("gpu",)
+    assert morphs[0].alg_class == ALG_C0_COMM
+    assert morphs[0].estimate_comm_us(mesh, 48 * 2816 * 2) > 0.0
+
+    # Case B: TP=1 Dense Replicated outputs Concrete -> ZERO collectives!
+    o_rep = TensorType(
+        shape=("B", 2816),
+        placement=PlacementSpec.shard(0, "node", "gpu"),
+        reduction=ReductionState.concrete(),
+    )
+    g_tp1 = TypedLayerGraph(
+        name="tp1_o_to_rms",
+        input_types={"o_out": o_rep},
+        nodes=(
+            TypedIRNode(
+                name="rms",
+                op_kind=OpAlgebraicKind.ROW_REDUCE_NONLINEAR,
+                inputs=("o_out",),
+                output="normed",
+                in_types=(o_rep,),
+                out_type=o_rep,
+            ),
+        ),
+    )
+    edges_tp1 = type_check_graph(g_tp1, mesh)
+    assert edges_tp1[("o_out", "rms:in0")] == ()
+
+    # Case C: Passing unreduced Partial directly into RMSNorm input type MUST fail closed!
+    g_illegal = TypedLayerGraph(
+        name="illegal_partial_rms",
+        input_types={"o_out": o_partial},
+        nodes=(
+            TypedIRNode(
+                name="rms",
+                op_kind=OpAlgebraicKind.ROW_REDUCE_NONLINEAR,
+                inputs=("o_out",),
+                output="normed",
+                in_types=(o_partial,),
+                out_type=rms_in,
+            ),
+        ),
+    )
+    with pytest.raises(PlacementTypeError, match="unreduced Partial"):
+        type_check_graph(g_illegal, mesh)
+
+
+def test_cp_attention_c1_lifted_and_ep_alltoall_wire_codec_scaling() -> None:
+    mesh = DeviceMesh.rtx5090_cluster(nodes=2, gpus_per_node=2)
+
+    # Hierarchical CP attention emits Partial(ALG_C1_LIFTED, online_softmax, (node, gpu))
+    cp_partial = TensorType(
+        shape=("B", 16, 512),
+        placement=PlacementSpec.replicated(),
+        reduction=ReductionState.partial_online_softmax("node", "gpu"),
+    )
+    cp_concrete = TensorType(
+        shape=("B", 16, 512),
+        placement=PlacementSpec.replicated(),
+        reduction=ReductionState.concrete(),
+    )
+    cp_morphs = derive_reshard_path(cp_partial, cp_concrete, mesh)
+    assert len(cp_morphs) == 1
+    assert cp_morphs[0].kind == CollectiveKind.HIER_SOFTMAX_REDUCE
+    assert cp_morphs[0].alg_class == ALG_C1_LIFTED
+    t_intra = derive_reshard_path(
+        TensorType(("B", 16, 512), reduction=ReductionState.partial_online_softmax("gpu")),
+        cp_concrete,
+        mesh,
+    )[0].estimate_comm_us(mesh, 48 * 16 * 512 * 2)
+    t_hier = cp_morphs[0].estimate_comm_us(mesh, 48 * 16 * 512 * 2)
+    assert t_hier > t_intra > 0.0
+
+    # Resident EP=4 AllToAll with sel_top2_had_int4_wire_v1 is strictly faster than BF16
+    tok_dp = TensorType(("B", 2816), placement=PlacementSpec.shard(0, "node", "gpu"))
+    tok_ep = TensorType(("B", 2816), placement=PlacementSpec.shard("expert", "node", "gpu"))
+    m_bf16 = derive_reshard_path(tok_dp, tok_ep, mesh, wire_codec="bf16", top_k=8)
+    m_had4 = derive_reshard_path(
+        tok_dp, tok_ep, mesh, wire_codec="sel_top2_had_int4_wire_v1", top_k=8
+    )
+    assert m_bf16[0].kind == CollectiveKind.ALL_TO_ALL_DISPATCH
+    assert m_had4[0].estimate_comm_us(mesh, 64 * 2816 * 2) < m_bf16[0].estimate_comm_us(
+        mesh, 64 * 2816 * 2
+    )
+
+    # ReduceScatter selected automatically when Partial(C0) targets a sharded dim!
+    rs = derive_reshard_path(
+        TensorType(("B", 2816), reduction=ReductionState.partial_sum("gpu")),
+        TensorType(("B", 2816), placement=PlacementSpec.shard(0, "gpu")),
+        mesh,
+    )
+    assert len(rs) == 1 and rs[0].kind == CollectiveKind.REDUCE_SCATTER
+    assert rs[0].alg_class == ALG_C0_COMM

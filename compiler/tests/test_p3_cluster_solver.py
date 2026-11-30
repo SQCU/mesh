@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit & Pareto Verification Tests for P3: Joint Cluster Solver & ClusterPlan."""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+from mesh_compiler.cluster_solver import (
+    QualityBudgetContract,
+    pareto_frontier,
+    solve_cluster_plans,
+)
+from mesh_compiler.codec_registry import NoFeasiblePlanError
+from mesh_compiler.placement_ir import CollectiveKind, DeviceMesh
+from mesh_compiler.vram_capacity import ModelWeightSpec, WorkloadRegime
+
+
+def test_p3_solver_reproduces_silicon_crossovers_and_discovers_scaling_thesis() -> None:
+    model = ModelWeightSpec.gemma4_26b_a4b_nvfp4()
+    mesh = DeviceMesh.rtx5090_cluster(nodes=2, gpus_per_node=2, gpu_memory_utilization=0.88)
+
+    # 1. Interactive single-stream latency (ctx=149, BS=2 cluster = BS=1/node):
+    #    TP>=2 must beat TP=1 on tok/s/stream, and <8 bpe lm_head + sw_had6/sw_had4 must beat BF16+FP8!
+    t0 = time.perf_counter()
+    r_lat = (WorkloadRegime("lat_bs1", ctx_len=149, batch_seqs=2, query_tokens_per_seq=1),)
+    plans_lat = solve_cluster_plans(model, mesh, r_lat)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 250.0, f"AOT solver too slow: {elapsed_ms:.1f} ms"
+
+    best_lat = plans_lat[0]
+    best_lat.verify()
+    assert best_lat.tenancy.tp_dense >= 2
+    assert best_lat.tenancy.lm_head_codec == "lm_head_bs_lt8_v1"
+    assert best_lat.tenancy.sliding_kv_codec in ("sw_had6_v1", "sw_had4_v1")
+
+    # 2. Shared-KV continued-prefill verification (ctx=2813, BS=128 cluster = 32/GPU, B_tree=64):
+    #    TP=1 Dense (zero TP AllReduces!) must strictly beat TP=2, EP=2 on ver_tok/s/GPU!
+    r_verify = (
+        WorkloadRegime(
+            "shared_verify",
+            ctx_len=2813,
+            batch_seqs=128,
+            query_tokens_per_seq=64,
+            shared_prefix_frac=0.98,
+        ),
+    )
+    plans_ver = solve_cluster_plans(model, mesh, r_verify)
+    best_ver = plans_ver[0]
+    best_ver.verify()
+    assert best_ver.tenancy.tp_dense == 1, f"Expected TP=1 dense winner, got {best_ver.label}"
+
+    # Verify best TP=1 plan strictly beats best TP=2, EP=2 plan on ver_tok/s/GPU
+    best_tp2_ver = next(p for p in plans_ver if p.assignment.label == "DP2_x_TP2_EP2")
+    assert best_ver.metric("shared_verify").tok_s_gpu > best_tp2_ver.metric("shared_verify").tok_s_gpu
+
+    # 3. High-concurrency independent long-context decode (ctx=2813, BS=256 cluster = 64/GPU):
+    #    Pure DP=4 (TP=1, EP=1) MUST be rejected by the coupled VRAM constraint!
+    #    TP=1 Dense + Resident EP (zero TP ARs + sharded experts!) or TP=2 EP=2 sw4 MUST fit & win!
+    r_hi_bs = (
+        WorkloadRegime("high_bs_256", ctx_len=2813, batch_seqs=256, query_tokens_per_seq=1),
+    )
+    plans_hi = solve_cluster_plans(model, mesh, r_hi_bs)
+    assert all(p.assignment.label != "DP4_TP1_EP1" for p in plans_hi), (
+        "Pure DP=4 should be eliminated by coupled VRAM constraint at BS=64/GPU ctx=2813"
+    )
+    best_hi = plans_hi[0]
+    best_hi.verify()
+    assert best_hi.tenancy.ep_size >= 2
+
+    # 4. Multi-regime joint optimization (high-BS independent decode + shared-KV verify):
+    #    The solver should automatically discover TP=1 Dense + Resident EP (zero TP AllReduces!)
+    r_joint = (
+        WorkloadRegime("decode_192", ctx_len=2813, batch_seqs=192, priority_weight=1.0),
+        WorkloadRegime(
+            "verify_128",
+            ctx_len=2813,
+            batch_seqs=128,
+            query_tokens_per_seq=64,
+            shared_prefix_frac=0.98,
+            priority_weight=0.5,
+        ),
+    )
+    plans_joint = solve_cluster_plans(model, mesh, r_joint)
+    best_joint = plans_joint[0]
+    best_joint.verify()
+    assert best_joint.tenancy.tp_dense == 1 and best_joint.tenancy.ep_size >= 2
+    # Confirm zero ALL_REDUCE collectives were emitted in best_joint (only EP AllToAll!)
+    all_kinds = {
+        m.kind
+        for _, _, ms in (*best_joint.sliding_edges, *best_joint.global_edges)
+        for m in ms
+    }
+    assert CollectiveKind.ALL_REDUCE not in all_kinds
+    assert CollectiveKind.ALL_TO_ALL_DISPATCH in all_kinds
+    assert CollectiveKind.ALL_TO_ALL_COMBINE in all_kinds
+
+    # 5. Pareto frontier on (tok/s/GPU, tok/s/stream) is non-empty and sorted
+    pf = pareto_frontier(plans_joint, "decode_192")
+    assert len(pf) >= 1
+    assert [p.metric("decode_192").tok_s_gpu for p in pf] == sorted(
+        p.metric("decode_192").tok_s_gpu for p in pf
+    )
+
+
+def test_p3_solver_quality_contract_and_fail_closed_vram() -> None:
+    model = ModelWeightSpec.gemma4_26b_a4b_nvfp4()
+    mesh = DeviceMesh.rtx5090_cluster(nodes=2, gpus_per_node=2, gpu_memory_utilization=0.88)
+
+    # Tight quality contract (>= 30 dB sliding KV, >= 27 dB global KV) MUST reject sw_had4 & kalomaze
+    # and automatically select sw_had6 (32.0 dB > FP8's 28.4 dB!) + keqv_bs46/keqv_had6!
+    tight_q = QualityBudgetContract(
+        max_total_kl=0.005,
+        min_sliding_kv_snr_db=30.0,
+        min_global_kv_snr_db=27.0,
+    )
+    plans_tight = solve_cluster_plans(
+        model,
+        mesh,
+        (WorkloadRegime("decode_96", ctx_len=2813, batch_seqs=96),),
+        quality_contract=tight_q,
+    )
+    assert all(p.tenancy.sliding_kv_codec == "sw_had6_v1" for p in plans_tight)
+    assert all(p.tenancy.global_kv_codec in ("keqv_bs46_v1", "keqv_had6_v1") for p in plans_tight)
+
+    # Impossible VRAM regime MUST fail closed with NoFeasiblePlanError (never silent fallback!)
+    impossible = (WorkloadRegime("impossible_10M", ctx_len=131072, batch_seqs=512),)
+    with pytest.raises(NoFeasiblePlanError):
+        solve_cluster_plans(model, mesh, impossible)

@@ -59,6 +59,46 @@ class TopologyGraph:
             links.append(DirectedLink(v, u, 1, cable_gbs, latency_us))
         return cls(nodes, links)
 
+    @classmethod
+    def rtx5090_cluster(
+        cls,
+        nodes: int = 2,
+        gpus_per_node: int = 2,
+        *,
+        pcie_gbs: float = 50.0,
+        pcie_latency_us: float = 3.5,
+        fabric_gbs: float = 3.04,
+        fabric_latency_us: float = 12.0,
+    ) -> "TopologyGraph":
+        """Measured N-node x G-GPU RTX 5090 cluster (PCIe Gen5 intra-node + SM120-Fabric inter-node)."""
+        ranks = tuple(range(nodes * gpus_per_node))
+        links: list[DirectedLink] = []
+        for n in range(nodes):
+            base = n * gpus_per_node
+            for i in range(gpus_per_node):
+                for j in range(gpus_per_node):
+                    if i != j:
+                        links.append(
+                            DirectedLink(base + i, base + j, 1, pcie_gbs, pcie_latency_us)
+                        )
+        # Full-mesh inter-node multipath SM120-Fabric (copper0 MTU 9000 + usb4_dma0 -> 24.35 Gbps = 3.04 GB/s)
+        for n1 in range(nodes):
+            for n2 in range(nodes):
+                if n1 == n2:
+                    continue
+                per_gpu_bw = fabric_gbs / max(1, gpus_per_node)
+                for g in range(gpus_per_node):
+                    links.append(
+                        DirectedLink(
+                            n1 * gpus_per_node + g,
+                            n2 * gpus_per_node + g,
+                            2,
+                            per_gpu_bw,
+                            fabric_latency_us,
+                        )
+                    )
+        return cls(ranks, links)
+
     def hop_distances(self) -> dict[tuple, int]:
         dist = {}
         for s in self.nodes:
