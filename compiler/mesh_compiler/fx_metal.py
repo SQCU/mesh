@@ -395,6 +395,38 @@ def _unpack_int6_signed(u8: torch.Tensor, n_out: int, k_in: int) -> torch.Tensor
     return vals.float().reshape(n_out, k_in)
 
 
+def quantize_nvfp4_2d(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack [N, K] (K % 16 == 0) float/bf16 weight -> (w_data[N, K//2] u8, w_scale[N, K//16] u8 E4M3FN, w_meta[1] f32)."""
+    wf = w.detach().float().contiguous()
+    n_out, k_in = wf.shape
+    assert k_in % 16 == 0, f"NVFP4 requires K % 16 == 0, got {k_in}"
+    amax = float(wf.abs().amax().item())
+    rsc = max(amax / (6.0 * 448.0), 1e-12)
+    blocks = wf.reshape(n_out, k_in // 16, 16)
+    sb_amax = blocks.abs().amax(dim=-1)
+    sf_f = (sb_amax * (1.0 / 6.0) / rsc).clamp(0.0, 448.0)
+    sf_e4m3 = sf_f.to(torch.float8_e4m3fn)
+    sf_u8 = sf_e4m3.view(torch.uint8).contiguous()
+    sf_val = sf_e4m3.float() * rsc
+    inv_q = torch.where(sf_val > 0.0, 1.0 / sf_val, torch.zeros_like(sf_val)).unsqueeze(-1)
+    q_in = blocks * inv_q
+    av = q_in.abs()
+    sign = (q_in < 0).to(torch.uint8) << 3
+    mag = (
+        (av > 0.25).to(torch.uint8)
+        + (av >= 0.75).to(torch.uint8)
+        + (av > 1.25).to(torch.uint8)
+        + (av >= 1.75).to(torch.uint8)
+        + (av > 2.5).to(torch.uint8)
+        + (av >= 3.5).to(torch.uint8)
+        + (av > 5.0).to(torch.uint8)
+    )
+    nib = (sign | mag).reshape(n_out, k_in // 2, 2)
+    w_data = (nib[..., 0] | (nib[..., 1] << 4)).contiguous()
+    w_meta = torch.tensor([rsc], dtype=torch.float32, device=w.device)
+    return w_data, sf_u8, w_meta
+
+
 def _dequant_wcodec_2d(
     w_payload: torch.Tensor,
     w_scale: Optional[torch.Tensor],
@@ -417,9 +449,17 @@ def _dequant_wcodec_2d(
             w_f = torch.stack((lo, hi), dim=-1).reshape(-1)[: n_out * k_in].reshape(n_out, k_in)
         else:
             w_f = w_payload.float().reshape(n_out, k_in)
-        w_f = _apply_scale_broadcast(w_f, w_scale)
+        if w_scale is not None and w_scale.dtype == torch.uint8:
+            sc_f = w_scale.view(torch.float8_e4m3fn).float()
+            sc_f = torch.where(torch.isnan(sc_f), torch.zeros_like(sc_f), sc_f)
+            w_f = _apply_scale_broadcast(w_f, sc_f)
+        else:
+            w_f = _apply_scale_broadcast(w_f, w_scale)
         if w_meta is not None and w_meta.numel() >= 2:
-            w_f = w_f * (w_meta.float().reshape(-1)[0] / w_meta.float().reshape(-1)[1].clamp_min(1e-12))
+            if w_meta.numel() == n_out:
+                w_f = w_f * w_meta.float().reshape(n_out, 1)
+            else:
+                w_f = w_f * (w_meta.float().reshape(-1)[0] / w_meta.float().reshape(-1)[1].clamp_min(1e-12))
         elif w_meta is not None and w_meta.numel() == 1:
             w_f = w_f * w_meta.float().reshape(1, 1)
         return w_f
@@ -2179,7 +2219,7 @@ def _lower_fx_to_ir_internal(
             ))
             continue
 
-        # ---- Pattern B3: SRAM-Amortized Weight-Codec Linear (with optional AllReduce Publish fusion!) ----
+        # ---- Pattern B3: SRAM-Amortized Weight-Codec Linear (with AllReduce Publish & Gate+Up Act fusion!) ----
         if _is_op(node, "mesh::wcodec_linear"):
             (x_n, wp_n, ws_n, wm_n, codec_id, exec_cd, n_out, k_in, acc_n, softcap) = node.args[:10]
             yv = ensure_val(node)
@@ -2200,15 +2240,64 @@ def _lower_fx_to_ir_internal(
                     attrs={"codec": StorageCodec(int(codec_id))},
                 ))
                 _emit_crossing_tail(node.name, yv, M, N, u1)
-            else:
-                ops.append(IRNode(
-                    MG_OP_WCODEC_LINEAR, yv.mg_dtype,
-                    inputs=[resolve(x_n), resolve(wp_n), resolve_opt(ws_n), resolve_opt(wm_n), resolve_opt(acc_n)],
-                    outputs=[node.name],
-                    u=[M, N, K, int(codec_id), int(exec_cd), 1 if acc_n is not None else 0, 0, 0],
-                    f=[float(softcap), 0.0, 0.0, 0.0],
-                    attrs={"codec": StorageCodec(int(codec_id))},
-                ))
+                continue
+
+            # Fused NVFP4 Gate+Up GeGLU/SwiGLU for M <= 8: mul(act(wcodec_linear(x, wg)), wcodec_linear(x, wu))
+            if (
+                int(codec_id) == int(StorageCodec.NVFP4)
+                and M <= 8
+                and (K % 16 == 0)
+                and acc_n is None
+                and float(softcap) == 0.0
+                and yv.mg_dtype == MG_DTYPE_BF16
+            ):
+                act_node = u1
+                if act_node is not None and _is_cast_op(act_node):
+                    act_node = _single_user_chain(act_node)
+                if act_node is not None and (_is_gelu_op(act_node) or _is_silu_op(act_node)):
+                    act_mode = 2 if _is_silu_op(act_node) else 1
+                    after_act = _single_user_chain(act_node)
+                    if after_act is not None and _is_cast_op(after_act):
+                        after_act = _single_user_chain(after_act)
+                    if after_act is not None and _is_op(after_act, "aten::mul"):
+                        other = after_act.args[1] if _unwrap_cast(after_act.args[0]) is act_node else after_act.args[0]
+                        other_u = _unwrap_cast(other)
+                        if isinstance(other_u, fx.Node) and _is_op(other_u, "mesh::wcodec_linear"):
+                            (ox_n, owp_n, ows_n, owm_n, ocodec_id, _oec, on_out, ok_in, oacc_n, osc) = other_u.args[:10]
+                            if (
+                                resolve(ox_n) == resolve(x_n)
+                                and int(ocodec_id) == int(StorageCodec.NVFP4)
+                                and int(on_out) == N
+                                and int(ok_in) == K
+                                and oacc_n is None
+                                and float(osc) == 0.0
+                            ):
+                                for cn in (u1, act_node, _single_user_chain(act_node), other, other_u, after_act):
+                                    if isinstance(cn, fx.Node) and cn is not node:
+                                        consumed.add(cn)
+                                ov = ensure_val(after_act)
+                                ops.append(IRNode(
+                                    MG_OP_WCODEC_LINEAR, ov.mg_dtype,
+                                    inputs=[
+                                        resolve(x_n),
+                                        resolve(wp_n), resolve_opt(ws_n), resolve_opt(wm_n),
+                                        resolve(owp_n), resolve_opt(ows_n), resolve_opt(owm_n),
+                                    ],
+                                    outputs=[after_act.name],
+                                    u=[M, N, K, int(codec_id), int(exec_cd), 0, act_mode << 2, 0],
+                                    f=[0.0, 0.0, 0.0, 0.0],
+                                    attrs={"codec": StorageCodec.NVFP4},
+                                ))
+                                continue
+
+            ops.append(IRNode(
+                MG_OP_WCODEC_LINEAR, yv.mg_dtype,
+                inputs=[resolve(x_n), resolve(wp_n), resolve_opt(ws_n), resolve_opt(wm_n), resolve_opt(acc_n)],
+                outputs=[node.name],
+                u=[M, N, K, int(codec_id), int(exec_cd), 1 if acc_n is not None else 0, 0, 0],
+                f=[float(softcap), 0.0, 0.0, 0.0],
+                attrs={"codec": StorageCodec(int(codec_id))},
+            ))
             continue
 
         # ---- Pattern B4: Mixed-Tier BlockSplit Linear -> lowered by PassAutoBlockSplitLinear ----

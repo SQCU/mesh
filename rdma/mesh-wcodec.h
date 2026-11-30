@@ -3241,6 +3241,387 @@ inline void mg_nvfp4_decode16_scaled(uint2 w16, float s, thread float4& f0, thre
     mg_wc_ring_pub(db, cfg[3], seq);
   }
 }
+
+// =========================================================================
+// 9. Specialized High-Throughput NVFP4 Dense Kernels (GEMV, Fused Publish,
+//    Fused Gate+Up+GeGLU/SwiGLU, and Metal 4 MPP NAX Prefill GEMM!)
+// =========================================================================
+
+// 9a. 16-lane sub-warp NVFP4 Dense GEMV (M = 1..8, BF16 IO, 8 rows/TG, K % 16 == 0)
+// Grid: ((N + 7)/8, 1, 1), TG: (128, 1, 1)
+[[kernel]] void mg_wcodec_nvfp4_gemv_bf16(
+    const device bfloat* X [[buffer(0)]],
+    const device uchar* w_data [[buffer(1)]],
+    const device uchar* w_scale [[buffer(2)]],
+    const device float* w_meta [[buffer(3)]],
+    device bfloat* Y [[buffer(4)]],
+    constant MgWcodecGemmParams& p [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]) {
+  const uint sub = lane >> 4u;
+  const uint kl = lane & 15u;
+  const uint n = group * 8u + sg * 2u + sub;
+  const uint M = p.M, N = p.N, K = p.K;
+  if (n >= N) return;
+
+  const float rsc = ((p.flags & MG_GEMM_NVFP4_DEFAULT_SCALE) != 0u)
+                        ? (1.0f / 64.0f)
+                        : (((p.flags & MG_GEMM_NVFP4_GLOBAL_SCALE) != 0u) ? w_meta[0] : w_meta[n]);
+  const ulong n_blk16 = ulong(K >> 4u);
+  const device uint2* w_row = reinterpret_cast<const device uint2*>(w_data) + ulong(n) * n_blk16;
+  const device uchar* s_row = w_scale + ulong(n) * n_blk16;
+
+  if (M == 1u) {
+    const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(X);
+    float acc = 0.0f;
+    for (uint blk = kl; blk < uint(n_blk16); blk += 16u) {
+      acc = fma(mg_nvfp4_dot16_bf16(w_row[blk], x4 + (blk << 2u)), mg_e4m3_decode(s_row[blk]), acc);
+    }
+    float v = mg_sub16_sum(acc) * rsc;
+    if (kl == 0u) {
+      if (p.accum_out != 0u) v += float(Y[n]);
+      if (p.softcap > 0.0f) v = p.softcap * mg_tanh_safe(v / p.softcap);
+      Y[n] = bfloat(v);
+    }
+    return;
+  }
+
+  for (uint m0 = 0u; m0 < M; m0 += 4u) {
+    const uint nm = min(4u, M - m0);
+    const device vec<bfloat, 4>* x0 = reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0) * ulong(K));
+    const device vec<bfloat, 4>* x1 = (nm > 1u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 1u) * ulong(K)) : x0;
+    const device vec<bfloat, 4>* x2 = (nm > 2u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 2u) * ulong(K)) : x0;
+    const device vec<bfloat, 4>* x3 = (nm > 3u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 3u) * ulong(K)) : x0;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint blk = kl; blk < uint(n_blk16); blk += 16u) {
+      const uint b4 = blk << 2u;
+      float4 f0, f1, f2, f3;
+      mg_nvfp4_decode16_scaled(w_row[blk], mg_e4m3_decode(s_row[blk]), f0, f1, f2, f3);
+      a0 += dot(f0, float4(x0[b4])) + dot(f1, float4(x0[b4 + 1u])) + dot(f2, float4(x0[b4 + 2u])) + dot(f3, float4(x0[b4 + 3u]));
+      if (nm > 1u) a1 += dot(f0, float4(x1[b4])) + dot(f1, float4(x1[b4 + 1u])) + dot(f2, float4(x1[b4 + 2u])) + dot(f3, float4(x1[b4 + 3u]));
+      if (nm > 2u) a2 += dot(f0, float4(x2[b4])) + dot(f1, float4(x2[b4 + 1u])) + dot(f2, float4(x2[b4 + 2u])) + dot(f3, float4(x2[b4 + 3u]));
+      if (nm > 3u) a3 += dot(f0, float4(x3[b4])) + dot(f1, float4(x3[b4 + 1u])) + dot(f2, float4(x3[b4 + 2u])) + dot(f3, float4(x3[b4 + 3u]));
+    }
+    float acc[4] = {a0, a1, a2, a3};
+#pragma clang loop unroll(full)
+    for (uint k = 0u; k < 4u; ++k) {
+      if (k < nm) {
+        float v = mg_sub16_sum(acc[k]) * rsc;
+        if (kl == 0u) {
+          ulong at = ulong(m0 + k) * ulong(N) + ulong(n);
+          if (p.accum_out != 0u) v += float(Y[at]);
+          if (p.softcap > 0.0f) v = p.softcap * mg_tanh_safe(v / p.softcap);
+          Y[at] = bfloat(v);
+        }
+      }
+    }
+  }
+}
+
+// 9b. 16-lane sub-warp NVFP4 Dense GEMV + Fused /mesh0 Arena Publish (M = 1..8, BF16 IO, 8 rows/TG)
+// Grid: ((N + 7)/8, 1, 1), TG: (128, 1, 1)
+[[kernel]] void mg_wcodec_nvfp4_gemv_publish_bf16(
+    const device bfloat* X [[buffer(0)]],
+    const device uchar* w_data [[buffer(1)]],
+    const device uchar* w_scale [[buffer(2)]],
+    const device float* w_meta [[buffer(3)]],
+    device bfloat* Y [[buffer(4)]],
+    constant MgWcodecGemmParams& p [[buffer(5)]],
+    device uchar* send [[buffer(6)]],
+    device ulong* db [[buffer(7)]],
+    device atomic_uint* done [[buffer(8)]],
+    constant uint* pub_cfg [[buffer(9)]], // db_slot, seq_lo, seq_hi, wmode
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]],
+    uint groups [[threadgroups_per_grid]]) {
+  const uint sub = lane >> 4u;
+  const uint kl = lane & 15u;
+  const uint n = group * 8u + sg * 2u + sub;
+  const uint M = p.M, N = p.N, K = p.K;
+  const uint wmode = pub_cfg[3];
+
+  if (n < N) {
+    const float rsc = ((p.flags & MG_GEMM_NVFP4_DEFAULT_SCALE) != 0u)
+                          ? (1.0f / 64.0f)
+                          : (((p.flags & MG_GEMM_NVFP4_GLOBAL_SCALE) != 0u) ? w_meta[0] : w_meta[n]);
+    const ulong n_blk16 = ulong(K >> 4u);
+    const device uint2* w_row = reinterpret_cast<const device uint2*>(w_data) + ulong(n) * n_blk16;
+    const device uchar* s_row = w_scale + ulong(n) * n_blk16;
+
+    if (M == 1u) {
+      const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(X);
+      float acc = 0.0f;
+      for (uint blk = kl; blk < uint(n_blk16); blk += 16u) {
+        acc = fma(mg_nvfp4_dot16_bf16(w_row[blk], x4 + (blk << 2u)), mg_e4m3_decode(s_row[blk]), acc);
+      }
+      float v = mg_sub16_sum(acc) * rsc;
+      if (kl == 0u) {
+        if (p.accum_out != 0u) v += float(Y[n]);
+        if (p.softcap > 0.0f) v = p.softcap * mg_tanh_safe(v / p.softcap);
+        bfloat bv = bfloat(v);
+        Y[n] = bv;
+        if (wmode == 1u) mg_wc_sys_write<float>(send, ulong(n), float(bv));
+        else if (wmode < 3u) mg_wc_sys_write<bfloat>(send, ulong(n), bv);
+      }
+    } else {
+      for (uint m0 = 0u; m0 < M; m0 += 4u) {
+        const uint nm = min(4u, M - m0);
+        const device vec<bfloat, 4>* x0 = reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0) * ulong(K));
+        const device vec<bfloat, 4>* x1 = (nm > 1u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 1u) * ulong(K)) : x0;
+        const device vec<bfloat, 4>* x2 = (nm > 2u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 2u) * ulong(K)) : x0;
+        const device vec<bfloat, 4>* x3 = (nm > 3u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 3u) * ulong(K)) : x0;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint blk = kl; blk < uint(n_blk16); blk += 16u) {
+          const uint b4 = blk << 2u;
+          float4 f0, f1, f2, f3;
+          mg_nvfp4_decode16_scaled(w_row[blk], mg_e4m3_decode(s_row[blk]), f0, f1, f2, f3);
+          a0 += dot(f0, float4(x0[b4])) + dot(f1, float4(x0[b4 + 1u])) + dot(f2, float4(x0[b4 + 2u])) + dot(f3, float4(x0[b4 + 3u]));
+          if (nm > 1u) a1 += dot(f0, float4(x1[b4])) + dot(f1, float4(x1[b4 + 1u])) + dot(f2, float4(x1[b4 + 2u])) + dot(f3, float4(x1[b4 + 3u]));
+          if (nm > 2u) a2 += dot(f0, float4(x2[b4])) + dot(f1, float4(x2[b4 + 1u])) + dot(f2, float4(x2[b4 + 2u])) + dot(f3, float4(x2[b4 + 3u]));
+          if (nm > 3u) a3 += dot(f0, float4(x3[b4])) + dot(f1, float4(x3[b4 + 1u])) + dot(f2, float4(x3[b4 + 2u])) + dot(f3, float4(x3[b4 + 3u]));
+        }
+        float acc[4] = {a0, a1, a2, a3};
+#pragma clang loop unroll(full)
+        for (uint k = 0u; k < 4u; ++k) {
+          if (k < nm) {
+            float v = mg_sub16_sum(acc[k]) * rsc;
+            if (kl == 0u) {
+              ulong at = ulong(m0 + k) * ulong(N) + ulong(n);
+              if (p.accum_out != 0u) v += float(Y[at]);
+              if (p.softcap > 0.0f) v = p.softcap * mg_tanh_safe(v / p.softcap);
+              bfloat bv = bfloat(v);
+              Y[at] = bv;
+              if (wmode == 1u) mg_wc_sys_write<float>(send, at, float(bv));
+              else if (wmode < 3u) mg_wc_sys_write<bfloat>(send, at, bv);
+            }
+          }
+        }
+      }
+    }
+  }
+  if (wmode >= 3u) return;
+  mg_wc_sys_fence();
+  threadgroup_barrier(mem_flags::mem_device);
+  threadgroup bool last;
+  if (tid == 0u) {
+    mg_wc_sys_fence();
+    last = atomic_fetch_add_explicit(done, 1u, memory_order_relaxed) == (groups - 1u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (last && tid == 0u) {
+    atomic_store_explicit(done, 0u, memory_order_relaxed);
+    ulong seq = ulong(pub_cfg[1]) | (ulong(pub_cfg[2]) << 32);
+    mg_wc_ring_pub(db, pub_cfg[0], seq);
+  }
+}
+
+// 9c. Fused NVFP4 Gate + Up + GeGLU/SwiGLU (M = 1..8, BF16 IO, 8 rows/TG, K % 16 == 0)
+// Reads X once, computes act(Wg @ x) * (Wu @ x) in registers! act_mode: 1=GeGLU, 2=SwiGLU.
+// Grid: ((N + 7)/8, 1, 1), TG: (128, 1, 1)
+[[kernel]] void mg_wcodec_nvfp4_gate_up_act_bf16(
+    const device bfloat* X [[buffer(0)]],
+    const device uchar* wg_data [[buffer(1)]],
+    const device uchar* wg_scale [[buffer(2)]],
+    const device float* wg_meta [[buffer(3)]],
+    const device uchar* wu_data [[buffer(4)]],
+    const device uchar* wu_scale [[buffer(5)]],
+    const device float* wu_meta [[buffer(6)]],
+    device bfloat* Y [[buffer(7)]],
+    constant MgWcodecGemmParams& p [[buffer(8)]],
+    constant uint& act_mode [[buffer(9)]], // 1=GeGLU, 2=SwiGLU
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]) {
+  const uint sub = lane >> 4u;
+  const uint kl = lane & 15u;
+  const uint n = group * 8u + sg * 2u + sub;
+  const uint M = p.M, N = p.N, K = p.K;
+  if (n >= N) return;
+
+  const float rsc_g = ((p.flags & MG_GEMM_NVFP4_DEFAULT_SCALE) != 0u)
+                          ? (1.0f / 64.0f)
+                          : (((p.flags & MG_GEMM_NVFP4_GLOBAL_SCALE) != 0u) ? wg_meta[0] : wg_meta[n]);
+  const float rsc_u = ((p.flags & MG_GEMM_NVFP4_DEFAULT_SCALE) != 0u)
+                          ? (1.0f / 64.0f)
+                          : (((p.flags & MG_GEMM_NVFP4_GLOBAL_SCALE) != 0u) ? wu_meta[0] : wu_meta[n]);
+  const ulong n_blk16 = ulong(K >> 4u);
+  const device uint2* wg_row = reinterpret_cast<const device uint2*>(wg_data) + ulong(n) * n_blk16;
+  const device uchar* sg_row = wg_scale + ulong(n) * n_blk16;
+  const device uint2* wu_row = reinterpret_cast<const device uint2*>(wu_data) + ulong(n) * n_blk16;
+  const device uchar* su_row = wu_scale + ulong(n) * n_blk16;
+
+  if (M == 1u) {
+    const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(X);
+    float ag = 0.0f, au = 0.0f;
+    for (uint blk = kl; blk < uint(n_blk16); blk += 16u) {
+      const device vec<bfloat, 4>* xp = x4 + (blk << 2u);
+      ag = fma(mg_nvfp4_dot16_bf16(wg_row[blk], xp), mg_e4m3_decode(sg_row[blk]), ag);
+      au = fma(mg_nvfp4_dot16_bf16(wu_row[blk], xp), mg_e4m3_decode(su_row[blk]), au);
+    }
+    float g = mg_sub16_sum(ag) * rsc_g;
+    float u = mg_sub16_sum(au) * rsc_u;
+    if (kl == 0u) {
+      float a = (act_mode == 2u) ? (g / (1.0f + exp(-g))) : mg_gelu_approx(g);
+      Y[n] = bfloat(a * u);
+    }
+    return;
+  }
+
+  for (uint m0 = 0u; m0 < M; m0 += 4u) {
+    const uint nm = min(4u, M - m0);
+    const device vec<bfloat, 4>* x0 = reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0) * ulong(K));
+    const device vec<bfloat, 4>* x1 = (nm > 1u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 1u) * ulong(K)) : x0;
+    const device vec<bfloat, 4>* x2 = (nm > 2u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 2u) * ulong(K)) : x0;
+    const device vec<bfloat, 4>* x3 = (nm > 3u) ? reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m0 + 3u) * ulong(K)) : x0;
+    float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+    float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+    for (uint blk = kl; blk < uint(n_blk16); blk += 16u) {
+      const uint b4 = blk << 2u;
+      float4 f0, f1, f2, f3;
+      mg_nvfp4_decode16_scaled(wg_row[blk], mg_e4m3_decode(sg_row[blk]), f0, f1, f2, f3);
+      ag0 += dot(f0, float4(x0[b4])) + dot(f1, float4(x0[b4 + 1u])) + dot(f2, float4(x0[b4 + 2u])) + dot(f3, float4(x0[b4 + 3u]));
+      if (nm > 1u) ag1 += dot(f0, float4(x1[b4])) + dot(f1, float4(x1[b4 + 1u])) + dot(f2, float4(x1[b4 + 2u])) + dot(f3, float4(x1[b4 + 3u]));
+      if (nm > 2u) ag2 += dot(f0, float4(x2[b4])) + dot(f1, float4(x2[b4 + 1u])) + dot(f2, float4(x2[b4 + 2u])) + dot(f3, float4(x2[b4 + 3u]));
+      if (nm > 3u) ag3 += dot(f0, float4(x3[b4])) + dot(f1, float4(x3[b4 + 1u])) + dot(f2, float4(x3[b4 + 2u])) + dot(f3, float4(x3[b4 + 3u]));
+
+      mg_nvfp4_decode16_scaled(wu_row[blk], mg_e4m3_decode(su_row[blk]), f0, f1, f2, f3);
+      au0 += dot(f0, float4(x0[b4])) + dot(f1, float4(x0[b4 + 1u])) + dot(f2, float4(x0[b4 + 2u])) + dot(f3, float4(x0[b4 + 3u]));
+      if (nm > 1u) au1 += dot(f0, float4(x1[b4])) + dot(f1, float4(x1[b4 + 1u])) + dot(f2, float4(x1[b4 + 2u])) + dot(f3, float4(x1[b4 + 3u]));
+      if (nm > 2u) au2 += dot(f0, float4(x2[b4])) + dot(f1, float4(x2[b4 + 1u])) + dot(f2, float4(x2[b4 + 2u])) + dot(f3, float4(x2[b4 + 3u]));
+      if (nm > 3u) au3 += dot(f0, float4(x3[b4])) + dot(f1, float4(x3[b4 + 1u])) + dot(f2, float4(x3[b4 + 2u])) + dot(f3, float4(x3[b4 + 3u]));
+    }
+    float ag[4] = {ag0, ag1, ag2, ag3};
+    float au[4] = {au0, au1, au2, au3};
+#pragma clang loop unroll(full)
+    for (uint k = 0u; k < 4u; ++k) {
+      if (k < nm) {
+        float g = mg_sub16_sum(ag[k]) * rsc_g;
+        float u = mg_sub16_sum(au[k]) * rsc_u;
+        if (kl == 0u) {
+          float a = (act_mode == 2u) ? (g / (1.0f + exp(-g))) : mg_gelu_approx(g);
+          Y[ulong(m0 + k) * ulong(N) + ulong(n)] = bfloat(a * u);
+        }
+      }
+    }
+  }
+}
+
+// 9d. Metal 4 MPP NAX NVFP4 SRAM-Decompress GEMM (M > 8, K % 64 == 0, BF16 IO)
+// 128 threads decode 64x64 NVFP4 tile (2 uint2 blocks/thread, 0 branches!) directly into TG bfloat SRAM,
+// then execute hardware 32x32x64 matmul2d MMA!
+// Grid: ((M + 63)/64, (N + 63)/64, 1), TG: (128, 1, 1)
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_wcodec_nvfp4_gemm_sram_bf16_mpp(
+    const device bfloat* X [[buffer(0)]],
+    const device uchar* w_data [[buffer(1)]],
+    const device uchar* w_scale [[buffer(2)]],
+    const device float* w_meta [[buffer(3)]],
+    device uchar* Y [[buffer(4)]],
+    constant MgWcodecGemmParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 group [[threadgroup_position_in_grid]]) {
+  const uint M = p.M, N = p.N, K = p.K;
+  const uint row_tg = group.x * 64u;
+  const uint col_tg = group.y * 64u;
+  if (row_tg >= M || col_tg >= N) return;
+
+  threadgroup bfloat sm_w[64 * 64];
+
+  const uint sg_r = (sg >> 1u) * 32u;
+  const uint sg_c = (sg & 1u) * 32u;
+  const uint row = row_tg + sg_r;
+  const uint col = col_tg + sg_c;
+  const bool in_b = (row < M && col < N);
+
+  using ext_t = metal::dextents<int32_t, 2>;
+  using str_t = metal::array<int32_t, 2>;
+  using dev_x_t = metal::tensor<device bfloat, ext_t, metal::tensor_inline>;
+  using tg_w_t = metal::tensor<threadgroup bfloat, ext_t, metal::tensor_inline>;
+
+  dev_x_t tA((device bfloat*)X, ext_t(int(K), int(M)), str_t{1, int(K)});
+  tg_w_t tB(sm_w, ext_t(64, 64), str_t{1, 64});
+  auto a_slice = [&](int k) { return tA.template slice<64, 32>(k, in_b ? int(row) : 0); };
+  auto b_slice = [&]() { return tB.template slice<64, 32>(0, int(sg_c)); };
+  using a_t = decltype(a_slice(0));
+  using b_t = decltype(b_slice());
+
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 64, false, true, false,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto acc_f = op.template get_destination_cooperative_tensor<a_t, b_t, float>();
+  MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) acc_f[i] = 0.0f;
+
+  const ulong n_blk16 = ulong(K >> 4u);
+  const device uint2* w_u2 = reinterpret_cast<const device uint2*>(w_data);
+  const uint r_lo = tid >> 2u;   // 0..31
+  const uint b_loc = tid & 3u;   // 0..3 (16-elem subblock within 64-col tile)
+  const uint r_hi = r_lo + 32u;  // 32..63
+  const uint n_lo = col_tg + r_lo;
+  const uint n_hi = col_tg + r_hi;
+  const uint kb_total = K >> 6u;
+
+  for (uint kb = 0u; kb < kb_total; ++kb) {
+    const ulong blk_k = ulong(kb) * 4ul + ulong(b_loc);
+    {
+      threadgroup vec<bfloat, 4>* d4 = reinterpret_cast<threadgroup vec<bfloat, 4>*>(sm_w + r_lo * 64u + b_loc * 16u);
+      if (n_lo < N) {
+        const ulong idx = ulong(n_lo) * n_blk16 + blk_k;
+        float4 f0, f1, f2, f3;
+        mg_nvfp4_decode16_scaled(w_u2[idx], mg_e4m3_decode(w_scale[idx]), f0, f1, f2, f3);
+        d4[0] = vec<bfloat, 4>(f0); d4[1] = vec<bfloat, 4>(f1);
+        d4[2] = vec<bfloat, 4>(f2); d4[3] = vec<bfloat, 4>(f3);
+      } else {
+        d4[0] = vec<bfloat, 4>(0); d4[1] = vec<bfloat, 4>(0);
+        d4[2] = vec<bfloat, 4>(0); d4[3] = vec<bfloat, 4>(0);
+      }
+    }
+    {
+      threadgroup vec<bfloat, 4>* d4 = reinterpret_cast<threadgroup vec<bfloat, 4>*>(sm_w + r_hi * 64u + b_loc * 16u);
+      if (n_hi < N) {
+        const ulong idx = ulong(n_hi) * n_blk16 + blk_k;
+        float4 f0, f1, f2, f3;
+        mg_nvfp4_decode16_scaled(w_u2[idx], mg_e4m3_decode(w_scale[idx]), f0, f1, f2, f3);
+        d4[0] = vec<bfloat, 4>(f0); d4[1] = vec<bfloat, 4>(f1);
+        d4[2] = vec<bfloat, 4>(f2); d4[3] = vec<bfloat, 4>(f3);
+      } else {
+        d4[0] = vec<bfloat, 4>(0); d4[1] = vec<bfloat, 4>(0);
+        d4[2] = vec<bfloat, 4>(0); d4[3] = vec<bfloat, 4>(0);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (in_b) {
+      auto ta = a_slice(int(kb * 64u));
+      auto tb = b_slice();
+      op.run(ta, tb, acc_f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (in_b) {
+    const bool def_sc = (p.flags & MG_GEMM_NVFP4_DEFAULT_SCALE) != 0u;
+    const bool glb_sc = (p.flags & MG_GEMM_NVFP4_GLOBAL_SCALE) != 0u;
+    const float g_rsc = def_sc ? (1.0f / 64.0f) : (glb_sc ? w_meta[0] : 1.0f);
+    MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) {
+      if (acc_f.is_valid_element(i)) {
+        auto idx = acc_f.get_multidimensional_index(i);
+        uint r_glob = row + uint(idx[1]);
+        uint c_glob = col + uint(idx[0]);
+        if (r_glob < M && c_glob < N) {
+          float rsc = (def_sc || glb_sc) ? g_rsc : w_meta[c_glob];
+          mg_apply_out_epilogue(
+              Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
+              acc_f[i] * rsc, p.accum_out, p.softcap, p.out_dtype);
+        }
+      }
+    }
+  }
+}
 )MSL";
 }
 

@@ -1,8 +1,6 @@
 # End-to-end torch.export FX -> Single Pre-Encoded Native Metal Command Buffer Gemma-4-E2B Runner.
-# Loads real google/gemma-4-E2B-it BF16 safetensors, builds a standard torch.nn.Module decode graph,
-# captures it with torch.export.export(), lowers the FX graph via compiler/mesh_compiler/fx_metal.py
-# into libmesh-graph.dylib (1 MTLCommandBuffer/step, 0 Python dispatch per op or per token!),
-# verifies exact numerical/token parity against PyTorch eager, and measures TP=1/2/4 decode tempo.
+# Supports BF16 & NVFP4 weight codecs, 1-push (35-crossing) & 2-push (70-crossing) TP,
+# heterogeneous per-rank TP splits (e.g. TP_SPLITS=7,1), and zero-copy shared MPP NAX prefill + decode!
 from __future__ import annotations
 
 import json
@@ -22,7 +20,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from mesh_compiler.fx_metal import compile_fx_to_metal
+from mesh_compiler.fx_metal import compile_fx_to_metal, quantize_nvfp4_2d
+from mesh_compiler.numerics_ir import ExecCodomain, StorageCodec
 
 
 def find_gemma4_snapshot() -> pathlib.Path:
@@ -36,6 +35,23 @@ def find_gemma4_snapshot() -> pathlib.Path:
     raise FileNotFoundError(f"Could not find google/gemma-4-E2B-it model.safetensors under {hub}")
 
 
+def _partition_range(total: int, splits: list[float], rank: int, align: int = 1) -> tuple[int, int]:
+    """Partition `total` across `len(splits)` ranks proportional to `splits`, aligned to `align`."""
+    w_sum = sum(splits)
+    starts = [0]
+    acc = 0.0
+    for r in range(len(splits) - 1):
+        acc += splits[r]
+        raw = int(round(total * (acc / w_sum)))
+        if align > 1:
+            raw = max(align, min(total - align * (len(splits) - 1 - r), (raw // align) * align))
+        else:
+            raw = max(starts[-1] + 1, min(total - (len(splits) - 1 - r), raw))
+        starts.append(raw)
+    starts.append(total)
+    return starts[rank], starts[rank + 1]
+
+
 def _proportional_freqs(head_dim: int, base: float, factor: float) -> torch.Tensor:
     rope_angles = int(factor * head_dim / 2)
     inv_freq_rotated = 1.0 / (base ** (torch.arange(0, 2 * rope_angles, 2, dtype=torch.float32) / head_dim))
@@ -44,9 +60,42 @@ def _proportional_freqs(head_dim: int, base: float, factor: float) -> torch.Tens
         inv_freq = torch.cat([inv_freq_rotated, torch.zeros(pad, dtype=torch.float32)])
     else:
         inv_freq = inv_freq_rotated
-    # Store 1 / inv_freq (huge sentinel where inv_freq == 0 so 1/freqs == 0 -> no rotation!)
     freqs = torch.where(inv_freq > 0, 1.0 / inv_freq, torch.full_like(inv_freq, 1e30))
     return freqs.contiguous()
+
+
+class _CodecLinear(nn.Module):
+    """Exportable BF16 or NVFP4 linear layer lowered directly to MG_OP_LINEAR or MG_OP_WCODEC_LINEAR."""
+
+    def __init__(self, w: torch.Tensor, codec: str, meta_only: bool = False) -> None:
+        super().__init__()
+        self.n_out, self.k_in = int(w.shape[0]), int(w.shape[1])
+        use_nvfp4 = (codec == "nvfp4") and (self.k_in % 16 == 0)
+        self.codec = "nvfp4" if use_nvfp4 else "bf16"
+        if use_nvfp4:
+            if meta_only:
+                self.w_data = nn.Parameter(torch.empty((self.n_out, self.k_in // 2), dtype=torch.uint8, device="meta"), requires_grad=False)
+                self.w_scale = nn.Parameter(torch.empty((self.n_out, self.k_in // 16), dtype=torch.uint8, device="meta"), requires_grad=False)
+                self.w_meta = nn.Parameter(torch.empty((1,), dtype=torch.float32, device="meta"), requires_grad=False)
+            else:
+                wd, ws, wm = quantize_nvfp4_2d(w)
+                self.w_data = nn.Parameter(wd, requires_grad=False)
+                self.w_scale = nn.Parameter(ws, requires_grad=False)
+                self.w_meta = nn.Parameter(wm, requires_grad=False)
+        else:
+            if meta_only:
+                self.weight = nn.Parameter(torch.empty((self.n_out, self.k_in), dtype=w.dtype, device="meta"), requires_grad=False)
+            else:
+                self.weight = nn.Parameter(w.contiguous(), requires_grad=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.codec == "nvfp4":
+            return torch.ops.mesh.wcodec_linear(
+                x, self.w_data, self.w_scale, self.w_meta,
+                int(StorageCodec.NVFP4), int(ExecCodomain.AUTO),
+                self.n_out, self.k_in, None, 0.0,
+            )
+        return F.linear(x, self.weight)
 
 
 class Gemma4LayerFX(nn.Module):
@@ -56,10 +105,15 @@ class Gemma4LayerFX(nn.Module):
         cfg: dict,
         tp_rank: int,
         tp_size: int,
+        tp_splits: list[float],
         weights: dict[str, torch.Tensor],
         kv_source_idx: int,
         max_seq_sliding: int,
         max_seq_full: int,
+        weight_codec: str = "bf16",
+        attn_replicated: bool = False,
+        q_len: int = 1,
+        meta_only: bool = False,
     ):
         super().__init__()
         self.layer_idx = layer_idx
@@ -68,12 +122,13 @@ class Gemma4LayerFX(nn.Module):
         self.has_kv = layer_idx < cfg["num_hidden_layers"] - cfg["num_kv_shared_layers"]
         self.kv_source_idx = kv_source_idx
         self.head_dim = cfg["head_dim"] if self.is_sliding else cfg["global_head_dim"]
-        self.n_heads = cfg["num_attention_heads"] // tp_size
         self.n_kv_heads = cfg["num_key_value_heads"]
         self.eps = float(cfg["rms_norm_eps"])
         self.window = int(cfg["sliding_window"]) if self.is_sliding else 0
         self.max_seq = max_seq_sliding if self.is_sliding else max_seq_full
         self.tp_size = tp_size
+        self.attn_replicated = attn_replicated or (tp_size == 1)
+        self.q_len = q_len
 
         rp = cfg["rope_parameters"][self.layer_type]
         self.rope_base = float(rp["rope_theta"])
@@ -85,40 +140,51 @@ class Gemma4LayerFX(nn.Module):
             self.register_buffer("rope_freqs", torch.ones(self.head_dim // 2, dtype=torch.float32))
 
         p = f"model.language_model.layers.{layer_idx}."
-        # Shard Q/O heads and MLP gate/up/down across TP ranks
+        total_q_heads = int(cfg["num_attention_heads"])
         wq_full = weights[p + "self_attn.q_proj.weight"]
-        hq = wq_full.shape[0] // tp_size
-        wq = wq_full[tp_rank * hq : (tp_rank + 1) * hq].contiguous()
         wo_full = weights[p + "self_attn.o_proj.weight"]
-        wo = wo_full[:, tp_rank * hq : (tp_rank + 1) * hq].contiguous()
+        if self.attn_replicated:
+            self.n_heads = total_q_heads
+            wq = wq_full.contiguous()
+            wo = wo_full.contiguous()
+        else:
+            h0, h1 = _partition_range(total_q_heads, tp_splits, tp_rank, align=1)
+            self.n_heads = h1 - h0
+            wq = wq_full[h0 * self.head_dim : h1 * self.head_dim].contiguous()
+            wo = wo_full[:, h0 * self.head_dim : h1 * self.head_dim].contiguous()
 
         if self.has_kv:
-            wk = weights[p + "self_attn.k_proj.weight"].contiguous()
-            wv = weights[p + "self_attn.v_proj.weight"].contiguous()
-            self.qkv_weight = nn.Parameter(torch.cat([wq, wk, wv], dim=0).contiguous(), requires_grad=False)
-            self.k_norm_w = nn.Parameter(weights[p + "self_attn.k_norm.weight"].contiguous(), requires_grad=False)
+            wk = weights[p + "self_attn.k_proj.weight"]
+            wv = weights[p + "self_attn.v_proj.weight"]
+            qkv_w = torch.empty((wq.shape[0] + wk.shape[0] + wv.shape[0], wq.shape[1]), dtype=wq.dtype, device="meta") if meta_only else torch.cat([wq, wk, wv], dim=0).contiguous()
+            self.k_norm_w = nn.Parameter(weights[p + "self_attn.k_norm.weight"].to("meta") if meta_only else weights[p + "self_attn.k_norm.weight"].contiguous(), requires_grad=False)
         else:
-            self.qkv_weight = nn.Parameter(wq, requires_grad=False)
-            self.k_norm_w = nn.Parameter(weights[p + "self_attn.q_norm.weight"].contiguous(), requires_grad=False)
+            qkv_w = wq
+            self.k_norm_w = nn.Parameter(weights[p + "self_attn.q_norm.weight"].to("meta") if meta_only else weights[p + "self_attn.q_norm.weight"].contiguous(), requires_grad=False)
 
-        self.q_norm_w = nn.Parameter(weights[p + "self_attn.q_norm.weight"].contiguous(), requires_grad=False)
-        self.o_weight = nn.Parameter(wo, requires_grad=False)
-        self.post_attn_ln_w = nn.Parameter(weights[p + "post_attention_layernorm.weight"].contiguous(), requires_grad=False)
-        self.pre_ff_ln_w = nn.Parameter(weights[p + "pre_feedforward_layernorm.weight"].contiguous(), requires_grad=False)
+        self.qkv_proj = _CodecLinear(qkv_w, weight_codec, meta_only=meta_only)
+        self.q_norm_w = nn.Parameter(weights[p + "self_attn.q_norm.weight"].to("meta") if meta_only else weights[p + "self_attn.q_norm.weight"].contiguous(), requires_grad=False)
+        self.o_proj = _CodecLinear(wo, weight_codec, meta_only=meta_only)
+        self.post_attn_ln_w = nn.Parameter(weights[p + "post_attention_layernorm.weight"].to("meta") if meta_only else weights[p + "post_attention_layernorm.weight"].contiguous(), requires_grad=False)
+        self.pre_ff_ln_w = nn.Parameter(weights[p + "pre_feedforward_layernorm.weight"].to("meta") if meta_only else weights[p + "pre_feedforward_layernorm.weight"].contiguous(), requires_grad=False)
 
         wg_full = weights[p + "mlp.gate_proj.weight"]
         wu_full = weights[p + "mlp.up_proj.weight"]
         wd_full = weights[p + "mlp.down_proj.weight"]
-        im = wg_full.shape[0] // tp_size
-        self.gate_weight = nn.Parameter(wg_full[tp_rank * im : (tp_rank + 1) * im].contiguous(), requires_grad=False)
-        self.up_weight = nn.Parameter(wu_full[tp_rank * im : (tp_rank + 1) * im].contiguous(), requires_grad=False)
-        self.down_weight = nn.Parameter(wd_full[:, tp_rank * im : (tp_rank + 1) * im].contiguous(), requires_grad=False)
-        self.post_ff_ln_w = nn.Parameter(weights[p + "post_feedforward_layernorm.weight"].contiguous(), requires_grad=False)
+        im_tot = int(wg_full.shape[0])
+        if tp_size > 1:
+            im0, im1 = _partition_range(im_tot, tp_splits, tp_rank, align=64)
+        else:
+            im0, im1 = 0, im_tot
+        self.gate_proj = _CodecLinear(wg_full[im0:im1], weight_codec, meta_only=meta_only)
+        self.up_proj = _CodecLinear(wu_full[im0:im1], weight_codec, meta_only=meta_only)
+        self.down_proj = _CodecLinear(wd_full[:, im0:im1], weight_codec, meta_only=meta_only)
+        self.post_ff_ln_w = nn.Parameter(weights[p + "post_feedforward_layernorm.weight"].to("meta") if meta_only else weights[p + "post_feedforward_layernorm.weight"].contiguous(), requires_grad=False)
 
-        self.ple_gate_w = nn.Parameter(weights[p + "per_layer_input_gate.weight"].contiguous(), requires_grad=False)
-        self.ple_proj_w = nn.Parameter(weights[p + "per_layer_projection.weight"].contiguous(), requires_grad=False)
-        self.post_ple_ln_w = nn.Parameter(weights[p + "post_per_layer_input_norm.weight"].contiguous(), requires_grad=False)
-        self.layer_scalar = nn.Parameter(weights[p + "layer_scalar"].contiguous(), requires_grad=False)
+        self.ple_gate_w = nn.Parameter(weights[p + "per_layer_input_gate.weight"].to("meta") if meta_only else weights[p + "per_layer_input_gate.weight"].contiguous(), requires_grad=False)
+        self.ple_proj = _CodecLinear(weights[p + "per_layer_projection.weight"], weight_codec, meta_only=meta_only)
+        self.post_ple_ln_w = nn.Parameter(weights[p + "post_per_layer_input_norm.weight"].to("meta") if meta_only else weights[p + "post_per_layer_input_norm.weight"].contiguous(), requires_grad=False)
+        self.layer_scalar = nn.Parameter(weights[p + "layer_scalar"].to("meta") if meta_only else weights[p + "layer_scalar"].contiguous(), requires_grad=False)
 
     def forward(
         self,
@@ -130,40 +196,39 @@ class Gemma4LayerFX(nn.Module):
         v_cache: torch.Tensor,
         next_ln_w: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        qkv = F.linear(xn, self.qkv_weight)
+        qkv = self.qkv_proj(xn)
         h_kv = self.n_kv_heads if self.has_kv else 0
         q = torch.ops.mesh.head_norm_rope_kv(
             qkv, self.q_norm_w, self.k_norm_w, pos, self.rope_freqs,
             self.n_heads, h_kv, self.head_dim, self.rope_mode, self.rope_base,
-            self.max_seq, self.window, self.eps, k_cache, v_cache,
+            self.max_seq, self.window, self.eps, k_cache, v_cache, self.q_len,
         )
         attn_out = torch.ops.mesh.kv_sdpa_decode(
             q, k_cache, v_cache, pos, self.n_heads, self.n_kv_heads,
-            self.head_dim, self.max_seq, self.window, 1.0,
+            self.head_dim, self.max_seq, self.window, 1.0, self.q_len,
         )
-        y = F.linear(attn_out, self.o_weight)
-        if self.tp_size > 1:
+        y = self.o_proj(attn_out)
+        if not self.attn_replicated:
             y = torch.ops.mesh.all_reduce_sum(y)
         h = h + torch.ops.mesh.rms_norm(y, self.post_attn_ln_w, self.eps)
         hf = torch.ops.mesh.rms_norm(h, self.pre_ff_ln_w, self.eps)
 
-        # Standard PyTorch GeGLU (automatically fused by fx_metal into MG_OP_GATE_UP_ACT!)
-        act = F.gelu(F.linear(hf, self.gate_weight), approximate="tanh") * F.linear(hf, self.up_weight)
-        yd = F.linear(act, self.down_weight)
+        # GeGLU (automatically fused into MG_OP_GATE_UP_ACT for BF16 or mg_wcodec_nvfp4_gate_up_act_bf16 for NVFP4!)
+        act = F.gelu(self.gate_proj(hf), approximate="tanh") * self.up_proj(hf)
+        yd = self.down_proj(act)
         if self.tp_size > 1:
             yd = torch.ops.mesh.all_reduce_sum(yd)
         h = h + torch.ops.mesh.rms_norm(yd, self.post_ff_ln_w, self.eps)
 
-        # Per-layer input gate + projection + fused AddNorm (with next layer's input_layernorm!)
         pg = torch.ops.mesh.ple_gate(h, self.ple_gate_w, pli, self.layer_idx)
-        pp = F.linear(pg, self.ple_proj_w)
+        pp = self.ple_proj(pg)
         h = (h + torch.ops.mesh.rms_norm(pp, self.post_ple_ln_w, self.eps)) * self.layer_scalar
         xn_next = torch.ops.mesh.rms_norm(h, next_ln_w, self.eps)
         return h, xn_next
 
 
 class Gemma4DecodeFX(nn.Module):
-    """Complete 35-layer Gemma-4-E2B autoregressive decode step exported via torch.export.export()."""
+    """Complete 35-layer Gemma-4-E2B decode or causal prefill step exported via torch.export.export()."""
 
     def __init__(
         self,
@@ -173,13 +238,25 @@ class Gemma4DecodeFX(nn.Module):
         weights: dict[str, torch.Tensor],
         batch_size: int,
         ctx_len: int,
+        *,
         update_inplace: bool = True,
+        weight_codec: str = "bf16",
+        lm_head_codec: str | None = None,
+        attn_replicated: bool = False,
+        tp_splits: list[float] | None = None,
+        q_len: int = 1,
+        last_token_only: bool = False,
+        meta_only: bool = False,
     ):
         super().__init__()
         self.cfg = cfg
         self.tp_rank = tp_rank
         self.tp_size = tp_size
-        self.B = batch_size
+        self.tp_splits = list(tp_splits) if tp_splits is not None else [1.0] * tp_size
+        self.q_len = int(q_len)
+        self.B = int(batch_size) * self.q_len
+        self.n_streams = int(batch_size)
+        self.last_token_only = bool(last_token_only)
         self.D = int(cfg["hidden_size"])
         self.L = int(cfg["num_hidden_layers"])
         self.D_pli = int(cfg["hidden_size_per_layer_input"])
@@ -190,25 +267,31 @@ class Gemma4DecodeFX(nn.Module):
         self.ple_in_scale = 1.0 / math.sqrt(2.0)
         self.update_inplace = update_inplace
 
-        max_seq_sliding = int(cfg["sliding_window"])
-        max_seq_full = max(ctx_len + 64, 512)
+        max_seq_full = max(ctx_len + 256, 2048)
+        max_seq_sliding = max_seq_full
         self.max_seq_sliding = max_seq_sliding
         self.max_seq_full = max_seq_full
 
-        self.embed_w = nn.Parameter(weights["model.language_model.embed_tokens.weight"].contiguous(), requires_grad=False)
-        self.embed_pli_w = nn.Parameter(weights["model.language_model.embed_tokens_per_layer.weight"].contiguous(), requires_grad=False)
-        self.pli_model_proj_w = nn.Parameter(weights["model.language_model.per_layer_model_projection.weight"].contiguous(), requires_grad=False)
-        self.pli_proj_norm_w = nn.Parameter(weights["model.language_model.per_layer_projection_norm.weight"].contiguous(), requires_grad=False)
-        self.layer0_ln_w = nn.Parameter(weights["model.language_model.layers.0.input_layernorm.weight"].contiguous(), requires_grad=False)
-        self.final_ln_w = nn.Parameter(weights["model.language_model.norm.weight"].contiguous(), requires_grad=False)
+        def _p(t: torch.Tensor) -> nn.Parameter:
+            return nn.Parameter(t.to("meta") if meta_only else t.contiguous(), requires_grad=False)
 
-        # Vocabulary-parallel unembed shard (tied with embed_tokens)
-        V = self.embed_w.shape[0]
-        vs = V // tp_size
-        self.vocab_offset = tp_rank * vs
-        self.unembed_w = nn.Parameter(self.embed_w[tp_rank * vs : (tp_rank + 1) * vs].contiguous(), requires_grad=False)
+        self.embed_w = _p(weights["model.language_model.embed_tokens.weight"])
+        self.embed_pli_w = _p(weights["model.language_model.embed_tokens_per_layer.weight"])
+        self.pli_model_proj = _CodecLinear(weights["model.language_model.per_layer_model_projection.weight"], weight_codec, meta_only=meta_only)
+        self.pli_proj_norm_w = _p(weights["model.language_model.per_layer_projection_norm.weight"])
+        self.layer0_ln_w = _p(weights["model.language_model.layers.0.input_layernorm.weight"])
+        self.final_ln_w = _p(weights["model.language_model.norm.weight"])
 
-        # Resolve KV sharing: layers 0..(L - shared - 1) own KV; remaining layers share last matching type
+        # Vocabulary-parallel unembed shard (supports heterogeneous splits, 64-aligned)
+        V = int(weights["model.language_model.embed_tokens.weight"].shape[0])
+        if tp_size > 1:
+            v0, v1 = _partition_range(V, self.tp_splits, tp_rank, align=64)
+        else:
+            v0, v1 = 0, V
+        self.vocab_offset = v0
+        lm_c = lm_head_codec if lm_head_codec is not None else weight_codec
+        self.unembed_proj = _CodecLinear(weights["model.language_model.embed_tokens.weight"][v0:v1], lm_c, meta_only=meta_only)
+
         n_own = self.L - int(cfg["num_kv_shared_layers"])
         last_by_type: dict[str, int] = {}
         kv_source: list[int] = []
@@ -221,25 +304,28 @@ class Gemma4DecodeFX(nn.Module):
                 kv_source.append(last_by_type[lt])
         self.kv_source = kv_source
 
-        # Persistent KV cache buffers owned by layers 0..n_own-1
         n_kv = int(cfg["num_key_value_heads"])
+        dev = "meta" if meta_only else "cpu"
         for i in range(n_own):
             is_sl = cfg["layer_types"][i] == "sliding_attention"
             hd = int(cfg["head_dim"]) if is_sl else int(cfg["global_head_dim"])
             ms = max_seq_sliding if is_sl else max_seq_full
-            self.register_buffer(f"k_cache_{i}", torch.zeros((batch_size, n_kv, ms, hd), dtype=torch.bfloat16))
-            self.register_buffer(f"v_cache_{i}", torch.zeros((batch_size, n_kv, ms, hd), dtype=torch.bfloat16))
+            self.register_buffer(f"k_cache_{i}", torch.zeros((self.n_streams, n_kv, ms, hd), dtype=torch.bfloat16, device=dev))
+            self.register_buffer(f"v_cache_{i}", torch.zeros((self.n_streams, n_kv, ms, hd), dtype=torch.bfloat16, device=dev))
 
         self.layers = nn.ModuleList([
-            Gemma4LayerFX(i, cfg, tp_rank, tp_size, weights, kv_source[i], max_seq_sliding, max_seq_full)
+            Gemma4LayerFX(
+                i, cfg, tp_rank, tp_size, self.tp_splits, weights, kv_source[i],
+                max_seq_sliding, max_seq_full,
+                weight_codec=weight_codec, attn_replicated=attn_replicated, q_len=self.q_len, meta_only=meta_only,
+            )
             for i in range(self.L)
         ])
         self.next_ln_weights = nn.ParameterList([
-            nn.Parameter(
-                weights[f"model.language_model.layers.{i + 1}.input_layernorm.weight"].contiguous()
+            _p(
+                weights[f"model.language_model.layers.{i + 1}.input_layernorm.weight"]
                 if i + 1 < self.L
-                else weights["model.language_model.norm.weight"].contiguous(),
-                requires_grad=False,
+                else weights["model.language_model.norm.weight"]
             )
             for i in range(self.L)
         ])
@@ -247,7 +333,7 @@ class Gemma4DecodeFX(nn.Module):
     def forward(self, tok: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         h = F.embedding(tok, self.embed_w) * self.embed_scale
         pli_emb = F.embedding(tok, self.embed_pli_w) * self.ple_embed_scale
-        pli_proj = F.linear(h, self.pli_model_proj_w) * self.ple_proj_scale
+        pli_proj = self.pli_model_proj(h) * self.ple_proj_scale
         pli_proj = torch.ops.mesh.rms_norm(
             pli_proj.reshape(self.B * self.L, self.D_pli), self.pli_proj_norm_w, self.eps
         ).reshape(self.B, self.L, self.D_pli)
@@ -260,8 +346,10 @@ class Gemma4DecodeFX(nn.Module):
             vc = getattr(self, f"v_cache_{src}")
             h, xn = layer(h, xn, pli, pos, kc, vc, self.next_ln_weights[i])
 
-        logits = F.linear(xn, self.unembed_w)
-        next_tok = torch.ops.mesh.vocab_argmax(logits, tok, pos, self.vocab_offset, self.update_inplace)
+        xn_out = xn[self.B - 1 : self.B] if (self.last_token_only and self.B > 1) else xn
+        logits = self.unembed_proj(xn_out)
+        tok_upd = tok[self.B - 1 : self.B] if (self.last_token_only and self.B > 1) else tok
+        next_tok = torch.ops.mesh.vocab_argmax(logits, tok_upd, pos, self.vocab_offset, self.update_inplace)
         return next_tok
 
 
@@ -280,8 +368,17 @@ def main():
     world = int(os.environ.get("WORLD_SIZE", "1"))
     comm_id = os.environ.get("NCCL_COMM_ID", "127.0.0.1:29700")
     wire = os.environ.get("MESH_FX_WIRE", "auto")
-    bs_list = [int(x) for x in os.environ.get("BS", "1,2,4,8,16,32,64,128").split(",")]
+    weight_codec = os.environ.get("WEIGHT_CODEC", "bf16").lower()
+    lm_head_codec = os.environ.get("LM_HEAD_CODEC", weight_codec).lower()
+    attn_repl = os.environ.get("ATTN_REPL", "0") == "1"
+    tp_splits_env = os.environ.get("TP_SPLITS", "").strip()
+    tp_splits = [float(x) for x in tp_splits_env.split(",")] if tp_splits_env else [1.0] * world
+    assert len(tp_splits) == world, f"TP_SPLITS len {len(tp_splits)} != WORLD_SIZE {world}"
+
+    bs_list = [int(x) for x in os.environ.get("BS", "1,2,4,8,16,32,64,128").split(",") if x.strip()]
     ctx_len = int(os.environ.get("CTX", "128"))
+    prefill_len = int(os.environ.get("PREFILL_LEN", "0"))
+    prefill_chunk = int(os.environ.get("PREFILL_CHUNK", "256"))
     n_steps = int(os.environ.get("STEPS", "24"))
     warm_steps = int(os.environ.get("WARM", "3"))
     check_eager = os.environ.get("CHECK_EAGER", "0") == "1"
@@ -291,16 +388,26 @@ def main():
     cfg, weights = load_text_weights(snap)
     t_load = (time.perf_counter() - t_load0) * 1e3
     if rank == 0:
-        print(f"Loaded {len(weights)} Gemma-4-E2B BF16 tensors in {t_load:.0f} ms (world={world}, wire={wire}, ctx={ctx_len})", flush=True)
+        print(
+            f"Loaded {len(weights)} Gemma-4-E2B tensors in {t_load:.0f} ms "
+            f"(world={world}, splits={tp_splits}, codec={weight_codec}/{lm_head_codec}, "
+            f"attn_repl={attn_repl}, wire={wire}, ctx={ctx_len}, prefill={prefill_len}/{prefill_chunk})",
+            flush=True,
+        )
 
     for B in bs_list:
-        t0 = time.perf_counter()
-        mod = Gemma4DecodeFX(cfg, rank, world, weights, batch_size=B, ctx_len=ctx_len, update_inplace=True)
+        eff_ctx = max(ctx_len, prefill_len)
+        t_pack0 = time.perf_counter()
+        mod = Gemma4DecodeFX(
+            cfg, rank, world, weights, batch_size=B, ctx_len=eff_ctx,
+            update_inplace=True, weight_codec=weight_codec, lm_head_codec=lm_head_codec,
+            attn_replicated=attn_repl, tp_splits=tp_splits,
+        )
         mod.eval()
+        t_pack = (time.perf_counter() - t_pack0) * 1e3
 
-        # Fill KV caches deterministically when ctx_len > 0 (unit-variance RMS-scaled like real normed K/V)
         n_own = cfg["num_hidden_layers"] - cfg["num_kv_shared_layers"]
-        if ctx_len > 0:
+        if ctx_len > 0 and prefill_len == 0:
             gen = torch.Generator().manual_seed(1234)
             for i in range(n_own):
                 kc = getattr(mod, f"k_cache_{i}")
@@ -314,10 +421,9 @@ def main():
         ex_tok = torch.tensor([2 if b == 0 else (5 + b) for b in range(B)], dtype=torch.int32)
         ex_pos = torch.tensor([ctx_len], dtype=torch.int32)
 
-        # Optional multi-step PyTorch eager autoregressive parity check (TP=1)
         eager_toks = None
         check_steps = int(os.environ.get("CHECK_STEPS", "8"))
-        if check_eager and world == 1:
+        if check_eager and world == 1 and prefill_len == 0:
             t_in = ex_tok.clone()
             p_in = ex_pos.clone()
             saved_kv = []
@@ -334,32 +440,79 @@ def main():
                 getattr(mod, f"k_cache_{i}").copy_(saved_kv[i][0])
                 getattr(mod, f"v_cache_{i}").copy_(saved_kv[i][1])
 
-        # 1. Export via torch.export.export()!
         t_exp0 = time.perf_counter()
         exported = torch.export.export(mod, (ex_tok, ex_pos))
         t_exp = (time.perf_counter() - t_exp0) * 1e3
 
-        # 2. Lower FX Graph -> ONE single pre-encoded native Metal CB via libmesh-graph.dylib!
         t_comp0 = time.perf_counter()
         compiled = compile_fx_to_metal(
             exported,
             world_size=world,
             rank=rank,
-            comm_id=comm_id,
+            comm_id=f"{comm_id}_b{B}",
             wire_mode=wire,
             max_decode_steps=max(n_steps, check_steps, 4),
         )
         t_comp = (time.perf_counter() - t_comp0) * 1e3
 
-        # Initialize runtime input state views (zero-copy!)
+        # Optional zero-copy shared prefill bucket (B == 1) -> LiteRT 1024-prefill + 256-decode protocol!
+        prefill_ms = None
+        prefill_tok_s = None
+        prefill_last_tok = None
+        if prefill_len > 0 and B == 1:
+            assert prefill_len % prefill_chunk == 0, f"PREFILL_LEN {prefill_len} must be multiple of PREFILL_CHUNK {prefill_chunk}"
+            with torch.device("meta"):
+                mod_pre = Gemma4DecodeFX(
+                    cfg, rank, world, weights, batch_size=1, ctx_len=eff_ctx,
+                    update_inplace=False, weight_codec=weight_codec, lm_head_codec=lm_head_codec,
+                    attn_replicated=attn_repl, tp_splits=tp_splits,
+                    q_len=prefill_chunk, last_token_only=True, meta_only=True,
+                ).eval()
+            ex_ptok = torch.zeros((prefill_chunk,), dtype=torch.int32, device="meta")
+            ex_ppos = torch.zeros((1,), dtype=torch.int32, device="meta")
+            exp_pre = torch.export.export(mod_pre, (ex_ptok, ex_ppos))
+            share_map = {k: (compiled, k) for k in compiled._state_meta if k not in ("tok", "pos")}
+            compiled_pre = compile_fx_to_metal(
+                exp_pre,
+                world_size=world,
+                rank=rank,
+                comm_id=f"{comm_id}_pre{prefill_chunk}",
+                wire_mode=wire,
+                shared_buffers=share_map,
+                max_decode_steps=1,
+            )
+            prompt_toks = torch.tensor([2] + [(100 + i * 7) % 10000 for i in range(prefill_len - 1)], dtype=torch.int32)
+            # Warmup 1 full prefill pass (also validates multi-chunk zero-copy KV write)
+            n_chunks = prefill_len // prefill_chunk
+            for ci in range(n_chunks):
+                compiled_pre.state_view("tok").copy_(prompt_toks[ci * prefill_chunk : (ci + 1) * prefill_chunk])
+                compiled_pre.state_view("pos").fill_(ci * prefill_chunk)
+                compiled_pre.run(n_steps=1, warm_steps=0)
+            # Timed steady prefill (median of 3 full 1024-token prefills)
+            pre_runs = []
+            for _ in range(3):
+                t_p0 = time.perf_counter()
+                for ci in range(n_chunks):
+                    compiled_pre.state_view("tok").copy_(prompt_toks[ci * prefill_chunk : (ci + 1) * prefill_chunk])
+                    compiled_pre.state_view("pos").fill_(ci * prefill_chunk)
+                    compiled_pre.run(n_steps=1, warm_steps=0)
+                pre_runs.append((time.perf_counter() - t_p0) * 1e3)
+            pre_runs.sort()
+            prefill_ms = pre_runs[1]
+            prefill_tok_s = prefill_len * 1e3 / prefill_ms
+            prefill_last_tok = int(compiled_pre.output_views()[0][0].item())
+            compiled_pre.close()
+            # Start decode directly from prefill's output token & KV position!
+            ex_tok = torch.tensor([prefill_last_tok], dtype=torch.int32)
+            ex_pos = torch.tensor([prefill_len], dtype=torch.int32)
+
         tok_view = compiled.state_view("tok")
         pos_view = compiled.state_view("pos")
         tok_view.copy_(ex_tok)
         pos_view.copy_(ex_pos)
 
-        # Optional exact multi-step autoregressive parity check before benchmark warmup advances pos
         metal_check_toks = None
-        if check_eager and world == 1:
+        if check_eager and world == 1 and prefill_len == 0:
             _, _, metal_check_toks = compiled.run(n_steps=check_steps, warm_steps=0, out_tok_stride=B)
             tok_view.copy_(ex_tok)
             pos_view.copy_(ex_pos)
@@ -367,7 +520,6 @@ def main():
                 compiled.state_view(f"k_cache_{i}").copy_(getattr(mod, f"k_cache_{i}"))
                 compiled.state_view(f"v_cache_{i}").copy_(getattr(mod, f"v_cache_{i}"))
 
-        # 3. Run multi-token autoregressive decode in pure C++/Metal (ZERO Python dispatch per token!)
         steady_ms, wall_ms, gen_toks = compiled.run(n_steps=n_steps, warm_steps=warm_steps, out_tok_stride=B)
         ms_step = wall_ms / n_steps
         a_tok_s = B * 1e3 / steady_ms
@@ -376,13 +528,18 @@ def main():
         rec = {
             "engine": "torch.export->libmesh-graph",
             "TP": world,
+            "splits": tp_splits,
+            "codec": f"{weight_codec}/{lm_head_codec}",
+            "attn_repl": attn_repl,
             "B": B,
-            "L": ctx_len,
+            "L": eff_ctx,
             "wire": wire,
             "fx_nodes": compiled.stats.fx_nodes,
             "fused_ops": compiled.stats.fused_ops,
             "crossings": compiled.stats.crossings,
+            "weight_mb": round(compiled.stats.weight_bytes / 1e6, 1),
             "arena_mb": round(compiled.stats.arena_bytes / 1e6, 2),
+            "pack_ms": round(t_pack, 0),
             "export_ms": round(t_exp, 1),
             "compile_ms": round(t_comp, 1),
             "steady_ms": round(steady_ms, 3),
@@ -391,6 +548,11 @@ def main():
             "a_tok_s": round(a_tok_s, 1),
             "toks_b0": [gen_toks[s * B] for s in range(min(n_steps, 8))],
         }
+        if prefill_ms is not None:
+            rec["prefill_len"] = prefill_len
+            rec["prefill_chunk"] = prefill_chunk
+            rec["prefill_ms"] = round(prefill_ms, 2)
+            rec["prefill_tok_s"] = round(prefill_tok_s, 1)
         if eager_toks is not None and metal_check_toks is not None:
             rec["eager_b0"] = [eager_toks[s * B] for s in range(check_steps)]
             rec["metal_b0"] = [metal_check_toks[s * B] for s in range(check_steps)]

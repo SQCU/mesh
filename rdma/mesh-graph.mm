@@ -5368,12 +5368,14 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const uint32_t accum_out = op.u[5];
         const uint32_t skip_fwd_fwht = (op.u[6] & 1u);
         const bool x_is_f16_flag = ((op.u[6] & 2u) != 0u);
+        const uint32_t act_mode = (op.u[6] >> 2u) & 3u; // 1=GeGLU, 2=SwiGLU (in[4..6]=wu/su/mu)
         const bool is_had = (codec == MG_CODEC_HAD_INT4 || codec == MG_CODEC_SEL2_HAD_INT4 ||
                              codec == MG_CODEC_HAD_INT6 || codec == MG_CODEC_HAD_INT8 ||
                              codec == MG_CODEC_LUT4_16 || codec == MG_CODEC_SEL2_HAD_INT6 ||
                              codec == MG_CODEC_ROUTER_SUBSPACE_4B || codec == MG_CODEC_ROUTER_SUBSPACE_6B);
         const uint32_t out_dt = (op.dtype == MG_DTYPE_F32) ? 2u : (op.dtype == MG_DTYPE_F16 ? 1u : 0u);
-        const uint32_t x_dt = (op.in[5] >= 0) ? 3u : (x_is_f16_flag ? 1u : out_dt);
+        const uint32_t x_dt = (act_mode == 0u && op.in[5] >= 0) ? 3u : (x_is_f16_flag ? 1u : out_dt);
+        const bool nvfp4_global = (codec == MG_CODEC_NVFP4 && op.in[3] >= 0 && bm.nbytes == sizeof(float));
 
         mg_wcodec_gemm_params gp{};
         gp.M = M;
@@ -5384,8 +5386,92 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         gp.x_dtype = x_dt;
         gp.out_dtype = out_dt;
         gp.flags = ((is_had && !skip_fwd_fwht && x_dt != 3u) ? MG_GEMM_ROTATE_X : 0u) |
-                   ((codec == MG_CODEC_NVFP4 && op.in[3] < 0) ? MG_GEMM_NVFP4_DEFAULT_SCALE : 0u);
+                   ((codec == MG_CODEC_NVFP4 && op.in[3] < 0) ? MG_GEMM_NVFP4_DEFAULT_SCALE : 0u) |
+                   (nvfp4_global ? MG_GEMM_NVFP4_GLOBAL_SCALE : 0u);
         gp.softcap = op.f[0];
+
+        const bool do_pub = (op.kind == MG_OP_WCODEC_LINEAR_PUBLISH && g->world_size > 1);
+        const uint32_t cid = op.u[7];
+        CrossingSlot *c = do_pub ? &g->crossings[cid] : nullptr;
+        const bool is_had8 = do_pub && (c->wire_mode == MG_WIRE_HAD8 || c->wire_mode == MG_WIRE_HAD8_GATHER);
+
+        // Fast-path 1: Fused NVFP4 Gate+Up+GeGLU/SwiGLU (M <= 8, BF16 IO, K % 16 == 0)
+        if (act_mode != 0u && codec == MG_CODEC_NVFP4 && M <= 8u && (K % 16u == 0u) && x_dt == 0u && out_dt == 0u) {
+          const BufSlot &bwu = g->bufs[op.in[4]];
+          const BufSlot &bsu = (op.in[5] >= 0 ? g->bufs[op.in[5]] : bwu);
+          const BufSlot &bmu = (op.in[6] >= 0 ? g->bufs[op.in[6]] : bwu);
+          [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_nvfp4_gate_up_act_bf16")];
+          [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+          [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
+          [enc setBuffer:bs.mtl offset:bs.off atIndex:2];
+          [enc setBuffer:bm.mtl offset:bm.off atIndex:3];
+          [enc setBuffer:bwu.mtl offset:bwu.off atIndex:4];
+          [enc setBuffer:bsu.mtl offset:bsu.off atIndex:5];
+          [enc setBuffer:bmu.mtl offset:bmu.off atIndex:6];
+          [enc setBuffer:by.mtl offset:by.off atIndex:7];
+          [enc setBytes:&gp length:sizeof(gp) atIndex:8];
+          [enc setBytes:&act_mode length:sizeof(act_mode) atIndex:9];
+          [enc dispatchThreadgroups:MTLSizeMake((N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          break;
+        }
+
+        // Fast-path 2: Specialized 16-lane sub-warp NVFP4 GEMV (+ fused /mesh0 publish!) for M <= 8
+        if (codec == MG_CODEC_NVFP4 && M <= 8u && (K % 16u == 0u) && x_dt == 0u && out_dt == 0u) {
+          if (do_pub && !is_had8) {
+            uint64_t seq = 0;
+            const uint32_t kind = (c->wire_mode == MG_WIRE_GATHER) ? DB_GATHER : DB_REDUCE;
+            const uint32_t db_slot = alloc_db(g, kind, cid, g_slot, c->pages_per_frame, c->last_page_bytes, c->red_op, seq);
+            c->active_db_slot = db_slot;
+            c->active_db_seq = seq;
+            const NSUInteger send_off = g->arena_bias + static_cast<NSUInteger>(c->src_base_page + g_slot * c->pages_per_frame) * MESH_PAGE_BYTES;
+            const NSUInteger done_off = static_cast<NSUInteger>(cid & 63u) * 64u;
+            const uint32_t pcfg[4] = {db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), static_cast<uint32_t>(c->wire_mode)};
+            [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_nvfp4_gemv_publish_bf16")];
+            [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+            [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
+            [enc setBuffer:bs.mtl offset:bs.off atIndex:2];
+            [enc setBuffer:bm.mtl offset:bm.off atIndex:3];
+            [enc setBuffer:by.mtl offset:by.off atIndex:4];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+            [enc setBuffer:g->arena_buf offset:send_off atIndex:6];
+            [enc setBuffer:g->db_buf offset:0 atIndex:7];
+            [enc setBuffer:g->counter_buf offset:done_off atIndex:8];
+            [enc setBytes:pcfg length:sizeof(pcfg) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            break;
+          }
+          [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_nvfp4_gemv_bf16")];
+          [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+          [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
+          [enc setBuffer:bs.mtl offset:bs.off atIndex:2];
+          [enc setBuffer:bm.mtl offset:bm.off atIndex:3];
+          [enc setBuffer:by.mtl offset:by.off atIndex:4];
+          [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake((N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          if (do_pub) {
+            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
+          }
+          break;
+        }
+
+        // Fast-path 3: Dedicated Metal 4 MPP NAX NVFP4 SRAM-Decompress GEMM (M > 8, K % 64 == 0, BF16 X)
+        if (codec == MG_CODEC_NVFP4 && M > 8u && (K % 64u == 0u) && x_dt == 0u) {
+          [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_nvfp4_gemm_sram_bf16_mpp")];
+          [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+          [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
+          [enc setBuffer:bs.mtl offset:bs.off atIndex:2];
+          [enc setBuffer:bm.mtl offset:bm.off atIndex:3];
+          [enc setBuffer:by.mtl offset:by.off atIndex:4];
+          [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake((M + 63u) / 64u, (N + 63u) / 64u, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          if (do_pub) {
+            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
+          }
+          break;
+        }
 
         if (exec_cd == MG_EXEC_SIMD_GEMV || M <= 8u) {
           const BufSlot &bsx = (op.in[5] >= 0 ? g->bufs[op.in[5]] : bx);
@@ -6716,11 +6802,11 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       break;
     case MG_OP_WCODEC_LINEAR:
       if (op.u[5] != 0u && op.out[0] >= 0) op_add_r(g, rw, op.out[0]);
-      rw.uses_wcodec_scratch = true;
+      if (op.u[3] != MG_CODEC_NVFP4 && op.u[3] != MG_CODEC_MXFP8) rw.uses_wcodec_scratch = true;
       break;
     case MG_OP_WCODEC_LINEAR_PUBLISH:
       if (op.u[5] != 0u && op.out[0] >= 0) op_add_r(g, rw, op.out[0]);
-      rw.uses_wcodec_scratch = true;
+      if (op.u[3] != MG_CODEC_NVFP4 && op.u[3] != MG_CODEC_MXFP8) rw.uses_wcodec_scratch = true;
       rw.has_crossing = true;
       break;
     case MG_OP_BLOCK_SPLIT_PACK:
