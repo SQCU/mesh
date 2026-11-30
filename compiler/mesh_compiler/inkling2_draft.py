@@ -2311,6 +2311,9 @@ def compile_inkling2_mtp_drafter(
     blk_vocab_parallel = mod_blk.vocab_parallel
     blk_vocab_start = mod_blk.vocab_start
     blk_vocab_end = mod_blk.vocab_end
+    blk_tree_lanes = mod_blk.tree_lanes
+    blk_fold_int8 = mod_blk.fold_int8
+    blk_return_top8_probs = mod_blk.return_top8_probs
     del mod_ctx, mod_blk, rnn_b_init
     gc.collect()
 
@@ -2423,9 +2426,9 @@ def compile_inkling2_mtp_drafter(
         fanout_batch=eff_fanout_batch,
         fanout_write_logits=fanout_write_logits,
         batched_fanout_step=cg_bfan,
-        tree_lanes=mod_blk.tree_lanes,
-        fold_int8=mod_blk.fold_int8,
-        return_top8_probs=mod_blk.return_top8_probs,
+        tree_lanes=blk_tree_lanes,
+        fold_int8=blk_fold_int8,
+        return_top8_probs=blk_return_top8_probs,
     )
 
 
