@@ -244,3 +244,114 @@ def test_no_implicit_kv_proof_or_terminal_softcap_commutation():
     assert (
         result.edge_morphisms["logits", "cap:in0"][0].kind == CollectiveKind.ALL_GATHER
     )
+
+
+def test_p4_commute_quant_before_dispatch_positive_and_fail_closed() -> None:
+    mesh = DeviceMesh.rtx5090_cluster(nodes=1, gpus_per_node=2)
+    dp_in = TensorType(("B", 2816), placement=PlacementSpec.shard(0, "gpu"))
+    routed = TensorType(("B", 2816), placement=PlacementSpec.shard("expert", "gpu"))
+
+    # 1. Positive NVFP4 commutation across EP dispatch (W4A4 MPP_FP4 regime)
+    moe_ok = TypedIRNode(
+        name="moe_w4a4",
+        op_kind=OpAlgebraicKind.MOE_BLOCK,
+        inputs=("x",),
+        output="y",
+        in_types=(routed,),
+        out_type=routed,
+        attrs={"input_quant_dtype": "nvfp4", "regime_accepts_nvfp4": True},
+    )
+    res = run_weak_bisim_rewrites(
+        TypedLayerGraph("moe_commute", {"x": dp_in}, (moe_ok,)), mesh
+    )
+    rewritten = res.graph.nodes[0]
+    assert rewritten.attrs["quant_commuted_before_dispatch"] is True
+    assert rewritten.attrs["dispatch_wire_codec"] == "nvfp4_wire_v1"
+    assert rewritten.attrs["dispatch_bytes_per_elem"] == pytest.approx(0.5625)
+    assert rewritten.attrs["post_dispatch_quant_eliminated"] is True
+    assert rewritten.wire_codec == "nvfp4_wire_v1"
+    assert res.applied_rules == ("commute_quant_before_dispatch:moe_w4a4",)
+    assert len(res.witnesses) == 1
+    w = res.witnesses[0]
+    assert w.kind == "weak_bisim"
+    assert w.rule == "commute_quant_before_dispatch:moe_w4a4:nvfp4"
+    assert w.achieved_snr_db == 60.0
+    assert w.eps_kl == 0.0
+    assert w.cast_points == ("moe_w4a4.pre_dispatch_nvfp4_quant",)
+    disp_morphs = res.edge_morphisms[("x", "moe_w4a4:in0")]
+    assert len(disp_morphs) == 1
+    assert disp_morphs[0].kind == CollectiveKind.ALL_TO_ALL_DISPATCH
+    assert disp_morphs[0].wire_codec == "nvfp4_wire_v1"
+    assert disp_morphs[0].wire_ratio() == pytest.approx(0.5625 / 2.0)
+
+    # Fixed-point idempotency: running a second time emits 0 new witnesses
+    res2 = run_weak_bisim_rewrites(res.graph, mesh)
+    assert res2.graph == res.graph
+    assert res2.witnesses == ()
+
+    # 2. Fail-closed: W4A16 BF16 regime (regime_accepts_nvfp4=False) NEVER commutes
+    moe_bf16 = TypedIRNode(
+        name="moe_w4a16",
+        op_kind=OpAlgebraicKind.MOE_BLOCK,
+        inputs=("x",),
+        output="y",
+        in_types=(routed,),
+        out_type=routed,
+        attrs={"input_quant_dtype": "nvfp4", "regime_accepts_nvfp4": False},
+    )
+    res_bf16 = run_weak_bisim_rewrites(
+        TypedLayerGraph("moe_bf16", {"x": dp_in}, (moe_bf16,)), mesh
+    )
+    assert not res_bf16.graph.nodes[0].attrs.get("quant_commuted_before_dispatch")
+    assert res_bf16.witnesses == ()
+    assert res_bf16.edge_morphisms[("x", "moe_w4a16:in0")][0].wire_codec == "bf16"
+
+    # 3. Fail-closed: cross_row_input_op=True NEVER commutes
+    moe_xrow = TypedIRNode(
+        name="moe_xrow",
+        op_kind=OpAlgebraicKind.MOE_BLOCK,
+        inputs=("x",),
+        output="y",
+        in_types=(routed,),
+        out_type=routed,
+        attrs={"input_quant_dtype": "nvfp4", "cross_row_input_op": True},
+    )
+    res_xrow = run_weak_bisim_rewrites(
+        TypedLayerGraph("moe_xrow", {"x": dp_in}, (moe_xrow,)), mesh
+    )
+    assert not res_xrow.graph.nodes[0].attrs.get("quant_commuted_before_dispatch")
+    assert res_xrow.witnesses == ()
+
+    # 4. Fail-closed: hidden dim not divisible by 16 NEVER commutes
+    odd_in = TensorType(("B", 2810), placement=PlacementSpec.shard(0, "gpu"))
+    odd_routed = TensorType(("B", 2810), placement=PlacementSpec.shard("expert", "gpu"))
+    moe_odd = TypedIRNode(
+        name="moe_odd",
+        op_kind=OpAlgebraicKind.MOE_BLOCK,
+        inputs=("x",),
+        output="y",
+        in_types=(odd_routed,),
+        out_type=odd_routed,
+        attrs={"input_quant_dtype": "nvfp4"},
+    )
+    res_odd = run_weak_bisim_rewrites(
+        TypedLayerGraph("moe_odd", {"x": odd_in}, (moe_odd,)), mesh
+    )
+    assert not res_odd.graph.nodes[0].attrs.get("quant_commuted_before_dispatch")
+    assert res_odd.witnesses == ()
+
+    # 5. Explicit ep_dispatch=True node commutes too
+    ep_node = TypedIRNode(
+        name="ep_disp",
+        op_kind=OpAlgebraicKind.ROW_LOCAL_NONLINEAR,
+        inputs=("x",),
+        output="y",
+        in_types=(routed,),
+        out_type=routed,
+        attrs={"ep_dispatch": True, "input_quant_dtype": "nvfp4"},
+    )
+    res_ep = run_weak_bisim_rewrites(
+        TypedLayerGraph("ep_disp", {"x": dp_in}, (ep_node,)), mesh
+    )
+    assert res_ep.graph.nodes[0].attrs["quant_commuted_before_dispatch"] is True
+    assert res_ep.graph.nodes[0].attrs["dispatch_wire_codec"] == "nvfp4_wire_v1"

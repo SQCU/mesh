@@ -1281,6 +1281,15 @@ class MoeNvfp4CompiledPlan(CompiledOpPlan):
         # The prepare/finalize adapter carries BF16 through local dispatch.
         return MoeExecCodomain.SIMD_GEMV.accepted_input_dtypes
 
+    def dispatch_carrier_for_m_post(
+        self, m_post: int, *, sass_supported: bool = True
+    ) -> str:
+        """Return pre-dispatch wire carrier (`"bf16"` or `"nvfp4"`) for ``m_post``."""
+        regime = self.select(m_post, sass_supported=sass_supported)
+        if "bf16" in regime.accepted_input_dtypes:
+            return "bf16"
+        return "nvfp4"
+
     def select(self, m_post: int, *, sass_supported: bool = True) -> MoeExecCodomain:
         if not sass_supported or m_post < 1:
             return MoeExecCodomain.MPP_FP4

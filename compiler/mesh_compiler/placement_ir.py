@@ -512,8 +512,19 @@ class ReshardMorphism:
             elif self.kind == CollectiveKind.HIER_SOFTMAX_REDUCE:
                 # Lifted ALG_C1_LIFTED tree reduction of (o, m, l): log2(p) hops
                 rounds = max(1, math.ceil(math.log2(p)))
-                wire_b = logical_bytes * 1.015 * frac  # +1.5% for FP32 (m, l) scalars
-                total_us += (ax.latency_us + 1.5) * rounds + wire_b / (ax.bw_gBps * 1e3)
+                wire_b = (
+                    logical_bytes * (rho + 0.015) * frac
+                )  # +1.5% for FP32 (m, l) scalars
+                codec_us = (
+                    0.0
+                    if self.wire_codec == "bf16"
+                    else (2.5 + logical_bytes * frac / 1.4e6)
+                )
+                total_us += (
+                    (ax.latency_us + 1.5) * rounds
+                    + wire_b / (ax.bw_gBps * 1e3)
+                    + codec_us
+                )
             elif self.kind in (
                 CollectiveKind.ALL_TO_ALL_DISPATCH,
                 CollectiveKind.ALL_TO_ALL_COMBINE,
@@ -538,7 +549,7 @@ class ReshardMorphism:
                     continue
                 codec_us = (
                     0.0
-                    if self.wire_codec == "bf16"
+                    if self.wire_codec in ("bf16", "nvfp4_wire_v1")
                     else (2.5 + logical_bytes * axis_peers / 1.4e6)
                 )
                 total_us += (

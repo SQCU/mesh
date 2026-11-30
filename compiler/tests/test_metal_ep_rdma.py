@@ -18,20 +18,29 @@ from mesh_compiler.codec_registry import (
 )
 from mesh_compiler.compiled_plan import EntrypointKind, ScopedWorkspaceOwner
 from mesh_compiler.metal_ep_rdma import (
+    METAL_CP_OP_KIND,
     METAL_EP_BACKEND,
     METAL_EP_GROUP_NAME,
     METAL_EP_OP_KIND,
     METAL_EP_TRANSPORT,
     METAL_RDMA_PAGE_BYTES,
+    MG_OP_HIER_SOFTMAX_REDUCE,
+    MG_WIRE_NVFP4_PK,
     MetalEpRdmaError,
+    MetalEpRdmaPlanError,
     MetalRdmaEpSimulator,
     build_metal_ep_rdma_compiled_plan,
+    build_metal_ep_rdma_descriptor,
+    build_metal_hier_softmax_compiled_plan,
     compute_bundle_digest,
     compute_snr_db,
     decode_wire_packet,
     emit_metal_ep_rdma_ops,
+    emit_metal_hier_softmax_descriptor,
     encode_wire_packet,
     fwht64,
+    get_metal_wire_codec_spec,
+    load_metal_graph_lib,
     verify_metal_bundle_attestation,
 )
 from mesh_compiler.numerics_ir import (
@@ -752,3 +761,133 @@ def test_graph_solver_concurrent_metal_rdma_ep_lowering() -> None:
     assert fork_evs[0].branches == ("mlp_down", "moe")
     assert spec.ring_schedule.direct_ring is True
     assert spec.ring_schedule.total_hops == 4
+
+
+def test_load_metal_graph_lib_and_fail_closed(tmp_path: Path) -> None:
+    lib = load_metal_graph_lib()
+    assert lib.mesh_graph_is_supported_op(MG_OP_HIER_SOFTMAX_REDUCE) == 1
+    assert hasattr(lib, "mg_graph_add_hier_softmax_reduce")
+    assert hasattr(lib, "mg_cp_softmax_merge_local")
+    assert hasattr(lib, "mg_wire_codec_roundtrip_local")
+
+    missing = tmp_path / "does_not_exist.dylib"
+    with pytest.raises(MetalEpRdmaPlanError, match="Missing compiled Metal 4"):
+        load_metal_graph_lib(missing)
+
+
+def test_nvfp4_wire_v1_byte_budget_descriptor_and_attestation() -> None:
+    spec = get_metal_wire_codec_spec("nvfp4_wire_v1")
+    assert spec.wire_mode == MG_WIRE_NVFP4_PK
+    assert spec.block_elems == 16
+    assert spec.block_bytes == 9
+    assert spec.bpe == pytest.approx(4.5)
+    assert spec.bytes_per_elem == pytest.approx(0.5625)
+    assert spec.compression_ratio == pytest.approx(16.0 / 4.5)
+
+    gen = torch.Generator().manual_seed(99)
+    rows, hidden = 16, 256
+    x = torch.randn((rows, hidden), dtype=torch.bfloat16, generator=gen)
+    pkt = encode_wire_packet(x, "nvfp4_wire_v1")
+    expected_bytes = rows * hidden * 9 // 16
+    assert int(pkt.numel()) == expected_bytes
+    assert int(pkt.numel()) / (rows * hidden) == pytest.approx(0.5625)
+    assert (rows * hidden * 2) / int(pkt.numel()) == pytest.approx(16.0 / 4.5)
+
+    dec = decode_wire_packet(pkt, "nvfp4_wire_v1", rows, hidden)
+    assert dec.shape == (rows, hidden)
+    assert compute_snr_db(x, dec) > 16.0
+
+    # CompiledOpPlan + unified MetalEpRdmaDescriptor + bundle attestation
+    plan = build_metal_ep_rdma_compiled_plan(
+        max_tokens=128,
+        hidden_dim=2816,
+        topk=8,
+        ep_size=2,
+        wire_codec="nvfp4_wire_v1",
+    )
+    plan.verify()
+    desc = build_metal_ep_rdma_descriptor(
+        plan, concurrent_groups=(("mlp_down", "moe"),)
+    )
+    assert desc.wire_codec == "nvfp4_wire_v1"
+    assert desc.wire_mode == MG_WIRE_NVFP4_PK
+    assert desc.bytes_per_elem == pytest.approx(0.5625)
+    assert desc.wire_compression_ratio == pytest.approx(16.0 / 4.5)
+    assert desc.ep_lowering is not None
+    assert desc.ep_lowering.dispatch_crossing.n_elems == 128 * (2816 // 16) * 9
+
+    bundle = _make_signed_metal_bundle(
+        world_size=2, ep_size=2, wire_codec="nvfp4_wire_v1"
+    )
+    att = verify_metal_bundle_attestation(
+        bundle,
+        transport=METAL_EP_TRANSPORT,
+        world_size=2,
+        wire_mode=MG_WIRE_NVFP4_PK,
+    )
+    assert att["normalized_wire_codec"] == "nvfp4_wire_v1"
+
+    # Simulator end-to-end wire ratio parity for NVFP4
+    sim = MetalRdmaEpSimulator(
+        ep_size=2,
+        wire_codec="nvfp4_wire_v1",
+        max_tokens=32,
+        hidden_dim=256,
+        topk=2,
+        num_experts=8,
+        seed=13,
+    )
+    xs = [
+        torch.randn((4, 256), dtype=torch.bfloat16, generator=gen),
+        torch.randn((4, 256), dtype=torch.bfloat16, generator=gen),
+    ]
+    ws = [torch.softmax(torch.rand((4, 2), generator=gen), dim=-1) for _ in range(2)]
+    ids = [
+        torch.randint(0, 8, (4, 2), dtype=torch.int64, generator=gen) for _ in range(2)
+    ]
+    sim_res = sim.run_layers(xs, ws, ids, num_layers=2, residual=True)
+    for res in sim_res:
+        assert res.accounting.compression_ratio == pytest.approx(16.0 / 4.5)
+
+
+@pytest.mark.parametrize(
+    ("wire_codec", "is_lse_base_on_e"),
+    (
+        ("bf16", True),
+        ("had_int6_pk", False),
+        ("nvfp4_wire_v1", True),
+    ),
+)
+def test_metal_hier_softmax_compiled_plan_and_descriptor(
+    wire_codec: str, is_lse_base_on_e: bool
+) -> None:
+    topo = TopologyGraph.cluster_5node()
+    plan = build_metal_hier_softmax_compiled_plan(
+        rows=128,
+        head_dim=256,
+        cp_size=2,
+        wire_codec=wire_codec,
+        is_lse_base_on_e=is_lse_base_on_e,
+        concurrent=True,
+    )
+    plan.verify()
+    assert plan.op_kind == METAL_CP_OP_KIND
+
+    hs_desc = emit_metal_hier_softmax_descriptor(
+        plan,
+        concurrent_groups=(("attn_local", "hier_softmax_reduce"),),
+        topology=topo,
+    )
+    assert hs_desc.opcode == MG_OP_HIER_SOFTMAX_REDUCE
+    assert hs_desc.rows == 128
+    assert hs_desc.head_dim == 256
+    assert hs_desc.is_lse_base_on_e is is_lse_base_on_e
+    assert hs_desc.concurrent is True
+    assert hs_desc.ring_schedule.direct_ring is True
+    assert any(ev.kind == "concurrent_fork" for ev in hs_desc.shared_events)
+
+    unified = build_metal_ep_rdma_descriptor(plan, topology=topo)
+    assert unified.op_kind == METAL_CP_OP_KIND
+    assert unified.opcode == MG_OP_HIER_SOFTMAX_REDUCE
+    assert unified.hier_softmax is not None
+    assert unified.ep_lowering is None

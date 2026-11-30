@@ -745,3 +745,159 @@ def test_bucket_peak_capacity_must_include_the_largest_kv_history():
         solve(
             g, mesh, (short, long), quality_contract=LOSSLESS, vram_budget_bytes=budget
         )
+
+
+def test_symmetric_dispatch_combine_codecs_and_nvfp4_commutation():
+    x = TensorType(("B", 2816), PlacementSpec.shard(0, "gpu"))
+    # 1. NVFP4 MoE with regime_accepts_nvfp4=True commutes dispatch to nvfp4_wire_v1
+    #    (0.5625 B/elem, 3.556x, 0 extra KL) even under LOSSLESS quality budget!
+    g_nvfp4 = TypedLayerGraph(
+        "moe_nvfp4",
+        {"x": x},
+        (
+            op(
+                "moe",
+                Op.MOE_BLOCK,
+                ("x",),
+                x,
+                num_experts=128,
+                top_k=8,
+                weight_bytes=1 << 30,
+                input_quant_dtype="nvfp4",
+                regime_accepts_nvfp4=True,
+            ),
+        ),
+    )
+    g_bf16 = TypedLayerGraph(
+        "moe_bf16",
+        {"x": x},
+        (
+            op(
+                "moe",
+                Op.MOE_BLOCK,
+                ("x",),
+                x,
+                num_experts=128,
+                top_k=8,
+                weight_bytes=1 << 30,
+                input_quant_dtype="nvfp4",
+                regime_accepts_nvfp4=False,
+            ),
+        ),
+    )
+    big = WorkloadRegime("large", 128, 256)
+    r_nv = solve(g_nvfp4, big, ipc=True, budget=900 << 20, quality=LOSSLESS)
+    r_bf = solve(g_bf16, big, ipc=True, budget=900 << 20, quality=LOSSLESS)
+
+    disp_nv = [
+        m
+        for p in r_nv.edge_morphisms.values()
+        for m in p
+        if m.kind == CK.ALL_TO_ALL_DISPATCH
+    ]
+    comb_nv = [
+        m
+        for p in r_nv.edge_morphisms.values()
+        for m in p
+        if m.kind == CK.ALL_TO_ALL_COMBINE
+    ]
+    assert len(disp_nv) == 1 and disp_nv[0].wire_codec == "nvfp4_wire_v1"
+    assert len(comb_nv) == 1 and comb_nv[0].wire_codec == "bf16"
+    assert r_nv.total_kl == 0.0
+    assert "commute_quant_before_dispatch:moe" in r_nv.applied_bisim_rules
+    assert r_nv.critical_path_ms < r_bf.critical_path_ms
+    assert indexed(r_nv)["moe"].attrs["quant_commuted_before_dispatch"] is True
+    assert indexed(r_nv)["moe"].attrs["dispatch_bytes_per_elem"] == pytest.approx(
+        0.5625
+    )
+
+    # Fail-closed W4A16 BF16 refuses nvfp4_wire_v1 on dispatch
+    disp_bf = [
+        m
+        for p in r_bf.edge_morphisms.values()
+        for m in p
+        if m.kind == CK.ALL_TO_ALL_DISPATCH
+    ]
+    assert len(disp_bf) == 1 and disp_bf[0].wire_codec == "bf16"
+    assert not indexed(r_bf)["moe"].attrs.get("quant_commuted_before_dispatch", False)
+
+    # 2. With experimental wire codecs + quality budget, dispatch uses nvfp4_wire_v1
+    #    while combine selects compressed wire codec (e.g. had_int6 / router_subspace)
+    r_nv_comp = solve(
+        g_nvfp4,
+        big,
+        ipc=True,
+        budget=900 << 20,
+        quality=QualityBudgetContract(),
+        allow_experimental_wire_codecs=True,
+    )
+    disp_c = [
+        m
+        for p in r_nv_comp.edge_morphisms.values()
+        for m in p
+        if m.kind == CK.ALL_TO_ALL_DISPATCH
+    ]
+    comb_c = [
+        m
+        for p in r_nv_comp.edge_morphisms.values()
+        for m in p
+        if m.kind == CK.ALL_TO_ALL_COMBINE
+    ]
+    assert disp_c[0].wire_codec == "nvfp4_wire_v1"
+    assert comb_c[0].wire_codec != "bf16"
+    assert r_nv_comp.critical_path_ms < r_nv.critical_path_ms
+
+    # 3. Bucketed crossover via nvfp4_dispatch_min_m_post=96:
+    #    small bucket (BS=32 <= 96) stays BF16; large bucket (BS=256 > 96) commutes!
+    g_bucket = TypedLayerGraph(
+        "moe_bucket",
+        {"x": x},
+        (
+            op(
+                "moe",
+                Op.MOE_BLOCK,
+                ("x",),
+                x,
+                num_experts=128,
+                top_k=8,
+                weight_bytes=1 << 30,
+                input_quant_dtype="nvfp4",
+                nvfp4_dispatch_min_m_post=96,
+            ),
+        ),
+    )
+    sol = graph_solver.solve_bucketed_ir_graph(
+        g_bucket,
+        MESH,
+        (WorkloadRegime("small", 128, 32), WorkloadRegime("large", 128, 256)),
+        capabilities=RuntimeCapabilityMatrix(allow_mesh_ipc_p2p=True),
+        quality_contract=LOSSLESS,
+        vram_budget_bytes=900 << 20,
+    )
+    small_disp = [
+        m
+        for p in sol.buckets["small"].edge_morphisms.values()
+        for m in p
+        if m.kind == CK.ALL_TO_ALL_DISPATCH
+    ]
+    large_disp = [
+        m
+        for p in sol.buckets["large"].edge_morphisms.values()
+        for m in p
+        if m.kind == CK.ALL_TO_ALL_DISPATCH
+    ]
+    assert small_disp[0].wire_codec == "bf16"
+    assert large_disp[0].wire_codec == "nvfp4_wire_v1"
+
+    # 4. Verify codec byte-per-elem ratios across nvfp4_wire_v1, had_int6_wire_v1,
+    #    had_int8_wire_v1, and bf16.
+    assert CODEC_DEFINITIONS["nvfp4_wire_v1"].avg_bpe_payload / 8.0 == pytest.approx(
+        0.5625
+    )
+    assert CODEC_DEFINITIONS["had_int6_wire_v1"].avg_bpe_payload / 8.0 == pytest.approx(
+        0.8125
+    )
+    assert CODEC_DEFINITIONS["had_int8_wire_v1"].avg_bpe_payload / 8.0 == pytest.approx(
+        1.0625
+    )
+    assert CODEC_DEFINITIONS["bf16"].avg_bpe_payload / 8.0 == pytest.approx(2.0)

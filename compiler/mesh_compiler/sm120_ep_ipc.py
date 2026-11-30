@@ -73,6 +73,8 @@ _SUPPORTED_WIRE_CODECS = frozenset(
 )
 _COMPRESSED_WIRE_CODECS = frozenset({"had_int8", "had_int6_pk"})
 DEFAULT_MIN_COMPRESS_BYTES = 512 * 1024
+DEFAULT_NVFP4_DISPATCH_MIN_M_POST = 96
+DEFAULT_DISPATCH_HAD6_MIN_M = 16
 _HAD_BLOCK_ELEMS = 64
 _HAD8_BLOCK_BYTES = 68
 _HAD6_PK_BLOCK_BYTES = 52
@@ -548,6 +550,37 @@ def _bind_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
         c_vp,
     ]
     lib.sm120_ep_ipc_scatter_add_bf16.restype = c_rc
+
+    lib.sm120_ep_ipc_dispatch_push_had6_pk.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i64,
+        c_i64,
+        c_i64,
+        c_i64,
+        c_vp,
+        c_vp,
+        c_vp,
+    ]
+    lib.sm120_ep_ipc_dispatch_push_had6_pk.restype = c_rc
+
+    lib.sm120_ep_ipc_dispatch_wait_decode_had6_pk.argtypes = [
+        c_vp,
+        c_vp,
+        c_i64,
+        c_i64,
+        c_vp,
+        c_vp,
+        c_vp,
+    ]
+    lib.sm120_ep_ipc_dispatch_wait_decode_had6_pk.restype = c_rc
     return lib
 
 
@@ -1116,6 +1149,8 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
         max_tokens: int = 8192,
         max_hidden_bytes: int = 16384,
         enable_peer_compaction: bool | None = None,
+        nvfp4_dispatch_min_m_post: int = DEFAULT_NVFP4_DISPATCH_MIN_M_POST,
+        dispatch_had6_min_m: int = DEFAULT_DISPATCH_HAD6_MIN_M,
         lib_path: str | Path | None = None,
         _cpu_sim_state: dict[str, Any] | None = None,
     ) -> None:
@@ -1136,6 +1171,24 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
                 "enable_peer_compaction must be a bool or None, got "
                 f"{enable_peer_compaction!r}"
             )
+        if (
+            isinstance(nvfp4_dispatch_min_m_post, bool)
+            or not isinstance(nvfp4_dispatch_min_m_post, int)
+            or nvfp4_dispatch_min_m_post < 0
+        ):
+            raise EpIpcPlanError(
+                "nvfp4_dispatch_min_m_post must be a non-negative int, got "
+                f"{nvfp4_dispatch_min_m_post!r}"
+            )
+        if (
+            isinstance(dispatch_had6_min_m, bool)
+            or not isinstance(dispatch_had6_min_m, int)
+            or dispatch_had6_min_m < 0
+        ):
+            raise EpIpcPlanError(
+                "dispatch_had6_min_m must be a non-negative int, got "
+                f"{dispatch_had6_min_m!r}"
+            )
 
         self.ep_size = int(ep_size)
         self.wire_codec = str(wire_codec)
@@ -1144,9 +1197,14 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
         self.max_tokens = int(max_tokens)
         self.max_hidden_bytes = int(max_hidden_bytes)
         self.enable_peer_compaction: bool | None = enable_peer_compaction
+        self.nvfp4_dispatch_min_m_post = int(nvfp4_dispatch_min_m_post)
+        self.dispatch_had6_min_m = int(dispatch_had6_min_m)
         self._destroyed = False
         self._active_compaction: _CompactionContext | None = None
         self.last_dispatch_wire_bytes: int = 0
+        self.last_dispatch_bf16_baseline_bytes: int = 0
+        self.last_dispatch_codec_used: str = "bf16"
+        self.last_dispatch_quant_commuted: bool = False
         self.last_combine_wire_bytes: int = 0
         self.last_combine_bf16_baseline_bytes: int = 0
         self.last_combine_codec_used: str = "bf16"
@@ -1366,6 +1424,8 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
         bundle_digest: str = "",
         dp_world_size: int = 2,
         enable_peer_compaction: bool | None = None,
+        nvfp4_dispatch_min_m_post: int = DEFAULT_NVFP4_DISPATCH_MIN_M_POST,
+        dispatch_had6_min_m: int = DEFAULT_DISPATCH_HAD6_MIN_M,
         sizes_provider: Callable[[int], list[int]] | None = None,
     ) -> tuple[MeshIpcP2pEpAll2AllManager, MeshIpcP2pEpAll2AllManager]:
         """Construct a paired two-rank CPU-simulated IPC arena for unit tests."""
@@ -1397,6 +1457,8 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
             max_tokens=max_tokens,
             max_hidden_bytes=max_hidden_bytes,
             enable_peer_compaction=enable_peer_compaction,
+            nvfp4_dispatch_min_m_post=nvfp4_dispatch_min_m_post,
+            dispatch_had6_min_m=dispatch_had6_min_m,
             _cpu_sim_state={
                 "rank": 0,
                 "dp_world_size": dp_world_size,
@@ -1416,6 +1478,8 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
             max_tokens=max_tokens,
             max_hidden_bytes=max_hidden_bytes,
             enable_peer_compaction=enable_peer_compaction,
+            nvfp4_dispatch_min_m_post=nvfp4_dispatch_min_m_post,
+            dispatch_had6_min_m=dispatch_had6_min_m,
             _cpu_sim_state={
                 "rank": 1,
                 "dp_world_size": dp_world_size,
@@ -1813,6 +1877,8 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
             )
 
         self.last_dispatch_wire_bytes = p_self * row_bytes_sum
+        self.last_dispatch_bf16_baseline_bytes = p_self * row_bytes_sum
+        self.last_dispatch_codec_used = "bf16"
         self.last_peer_tokens_sent = p_self
         self.last_peer_tokens_received = p_peer
         self._active_compaction = _CompactionContext(
@@ -1889,6 +1955,8 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
             [(tc, wo, wb, so) for tc, wo, wb, so, _, _ in prepared]
         )
         self.last_dispatch_wire_bytes = wire_bytes
+        self.last_dispatch_bf16_baseline_bytes = wire_bytes
+        self.last_dispatch_codec_used = "bf16"
         self.last_peer_tokens_sent = num_local_tokens
         self.last_peer_tokens_received = sizes[self.peer_rank]
 
@@ -1899,6 +1967,262 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
             raw = self._local_dispatch_buf[seg_off : seg_off + seg_total_bytes]
             views.append(raw.view(dtype).reshape((total_m, *tail)))
         return views
+
+    def should_commute_nvfp4_before_dispatch(
+        self,
+        a1: torch.Tensor,
+        quant_config: Any,
+        *,
+        defer_input_quant: bool,
+        is_sequence_parallel: bool,
+        num_experts: int | None = None,
+    ) -> bool:
+        """Rank-symmetric gate for ``PassCommuteQuantBeforeDispatch`` (zero sync).
+
+        Uses exact synchronized global DP sizes ``sum(sizes)`` so both ranks
+        always make identical pre-dispatch quantization decisions even under
+        skewed per-rank token counts.
+        """
+        if not defer_input_quant:
+            return False
+        if quant_config is None or not bool(
+            getattr(quant_config, "use_nvfp4_w4a4", False)
+        ):
+            return False
+        if (
+            a1.ndim != 2
+            or a1.dtype != torch.bfloat16
+            or int(a1.shape[1]) <= 0
+            or (int(a1.shape[1]) % 16) != 0
+        ):
+            return False
+        sizes = self._get_sizes(int(a1.shape[0]), is_sequence_parallel)
+        m_post = sizes[0] + sizes[1]
+        threshold = self.nvfp4_dispatch_min_m_post
+        if (
+            num_experts is not None
+            and num_experts >= 32
+            and threshold == DEFAULT_NVFP4_DISPATCH_MIN_M_POST
+        ):
+            # Sparse MoE compiled plan uses SIMD_GEMV (m_post <= 4) then MPP_FP4.
+            threshold = 4
+        return threshold < m_post <= self.max_tokens
+
+    def _gather_segments_had6_pk(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        *,
+        sizes: list[int],
+        hs_seg_off: int,
+        t1_seg_off: int,
+        t2_seg_off: int,
+        wire_off: int,
+    ) -> list[torch.Tensor]:
+        self._ensure_alive()
+        self._active_compaction = None
+        m_local = sizes[self.rank]
+        m_peer = sizes[self.peer_rank]
+        total_m = sizes[0] + sizes[1]
+        my_row_off = 0 if self.rank == 0 else sizes[0]
+        peer_row_off = sizes[0] if self.rank == 0 else 0
+
+        for t in (hidden_states, topk_weights, topk_ids):
+            if t.device != self.device:
+                raise EpIpcPlanError(
+                    f"Tensor device {t.device} != manager device {self.device}"
+                )
+            if int(t.shape[0]) != m_local:
+                raise EpIpcPlanError(
+                    f"All dispatched tensors must share dim 0={m_local}, "
+                    f"got {tuple(t.shape)}"
+                )
+
+        hs_c = hidden_states.contiguous()
+        t1_c = topk_weights.contiguous()
+        t2_c = topk_ids.contiguous()
+        hs_tail = tuple(int(d) for d in hs_c.shape[1:])
+        t1_tail = tuple(int(d) for d in t1_c.shape[1:])
+        t2_tail = tuple(int(d) for d in t2_c.shape[1:])
+        row_elems = math.prod(hs_tail)
+        hs_row_bytes = row_elems * 2
+        t1_row_bytes = math.prod(t1_tail) * t1_c.element_size()
+        t2_row_bytes = math.prod(t2_tail) * t2_c.element_size()
+        wire_row_bytes = _wire_row_bytes(row_elems, "had_int6_pk")
+
+        local_hs_write_off = hs_seg_off + my_row_off * hs_row_bytes
+        local_peer_hs_off = hs_seg_off + peer_row_off * hs_row_bytes
+        t1_write_off = t1_seg_off + my_row_off * t1_row_bytes
+        t2_write_off = t2_seg_off + my_row_off * t2_row_bytes
+        t1_bytes = m_local * t1_row_bytes
+        t2_bytes = m_local * t2_row_bytes
+        push_wire_bytes = m_local * wire_row_bytes
+        recv_wire_bytes = m_peer * wire_row_bytes
+
+        if self._backend == "cpu_sim":
+            if m_local > 0 and hs_row_bytes > 0:
+                self._local_dispatch_buf[
+                    local_hs_write_off : local_hs_write_off + m_local * hs_row_bytes
+                ].copy_(hs_c.view(torch.uint8).reshape(-1))
+                pkt = encode_combine_fwht64(
+                    hs_c.reshape(m_local, row_elems), "had_int6_pk"
+                )
+                self._peer_dispatch_buf[
+                    wire_off : wire_off + int(pkt.numel())
+                ].copy_(pkt)
+            if t1_bytes > 0:
+                t1_u8 = t1_c.view(torch.uint8).reshape(-1)
+                self._local_dispatch_buf[
+                    t1_write_off : t1_write_off + t1_bytes
+                ].copy_(t1_u8)
+                self._peer_dispatch_buf[
+                    t1_write_off : t1_write_off + t1_bytes
+                ].copy_(t1_u8)
+            if t2_bytes > 0:
+                t2_u8 = t2_c.view(torch.uint8).reshape(-1)
+                self._local_dispatch_buf[
+                    t2_write_off : t2_write_off + t2_bytes
+                ].copy_(t2_u8)
+                self._peer_dispatch_buf[
+                    t2_write_off : t2_write_off + t2_bytes
+                ].copy_(t2_u8)
+            self._sim_barrier_exchange(
+                self._sim_dispatch_cond,
+                flag_offset=self._layout.dispatch_flag_offset,
+                seq_slot=0,
+                label="dispatch",
+            )
+            if m_peer > 0 and row_elems > 0:
+                decoded = decode_combine_fwht64(
+                    self._local_dispatch_buf[wire_off : wire_off + recv_wire_bytes],
+                    "had_int6_pk",
+                    m_peer,
+                    row_elems,
+                    out_dtype=torch.bfloat16,
+                )
+                self._local_dispatch_buf[
+                    local_peer_hs_off : local_peer_hs_off + m_peer * hs_row_bytes
+                ].copy_(decoded.view(torch.uint8).reshape(-1))
+        else:
+            assert self._lib is not None
+            stream = self._cuda_stream_ptr()
+            rc = self._lib.sm120_ep_ipc_dispatch_push_had6_pk(
+                ctypes.c_void_p(int(hs_c.data_ptr()) if m_local > 0 else 0),
+                ctypes.c_void_p(
+                    self._local_dispatch_ptr + local_hs_write_off if m_local > 0 else 0
+                ),
+                ctypes.c_void_p(
+                    self._peer_dispatch_ptr + wire_off if m_local > 0 else 0
+                ),
+                ctypes.c_void_p(int(t1_c.data_ptr()) if t1_bytes > 0 else 0),
+                ctypes.c_void_p(
+                    self._local_dispatch_ptr + t1_write_off if t1_bytes > 0 else 0
+                ),
+                ctypes.c_void_p(
+                    self._peer_dispatch_ptr + t1_write_off if t1_bytes > 0 else 0
+                ),
+                ctypes.c_void_p(int(t2_c.data_ptr()) if t2_bytes > 0 else 0),
+                ctypes.c_void_p(
+                    self._local_dispatch_ptr + t2_write_off if t2_bytes > 0 else 0
+                ),
+                ctypes.c_void_p(
+                    self._peer_dispatch_ptr + t2_write_off if t2_bytes > 0 else 0
+                ),
+                ctypes.c_int64(m_local),
+                ctypes.c_int64(row_elems),
+                ctypes.c_int64(t1_bytes),
+                ctypes.c_int64(t2_bytes),
+                ctypes.c_void_p(self._peer_dispatch_flag_ptr),
+                ctypes.c_void_p(self._dev_dispatch_seq_ptr),
+                stream,
+            )
+            _check_cuda_rc(rc, "sm120_ep_ipc_dispatch_push_had6_pk")
+
+            rc = self._lib.sm120_ep_ipc_dispatch_wait_decode_had6_pk(
+                ctypes.c_void_p(
+                    self._local_dispatch_ptr + local_peer_hs_off if m_peer > 0 else 0
+                ),
+                ctypes.c_void_p(
+                    self._local_dispatch_ptr + wire_off if m_peer > 0 else 0
+                ),
+                ctypes.c_int64(m_peer),
+                ctypes.c_int64(row_elems),
+                ctypes.c_void_p(self._local_dispatch_flag_ptr),
+                ctypes.c_void_p(self._dev_dispatch_seq_ptr),
+                stream,
+            )
+            _check_cuda_rc(rc, "sm120_ep_ipc_dispatch_wait_decode_had6_pk")
+
+        self.last_dispatch_wire_bytes = push_wire_bytes + t1_bytes + t2_bytes
+        self.last_dispatch_bf16_baseline_bytes = (
+            m_local * hs_row_bytes + t1_bytes + t2_bytes
+        )
+        self.last_dispatch_codec_used = "had_int6_pk"
+        self.last_peer_tokens_sent = m_local
+        self.last_peer_tokens_received = m_peer
+
+        hs_view = (
+            self._local_dispatch_buf[hs_seg_off : hs_seg_off + total_m * hs_row_bytes]
+            .view(torch.bfloat16)
+            .reshape((total_m, *hs_tail))
+        )
+        t1_view = (
+            self._local_dispatch_buf[t1_seg_off : t1_seg_off + total_m * t1_row_bytes]
+            .view(t1_c.dtype)
+            .reshape((total_m, *t1_tail))
+        )
+        t2_view = (
+            self._local_dispatch_buf[t2_seg_off : t2_seg_off + total_m * t2_row_bytes]
+            .view(t2_c.dtype)
+            .reshape((total_m, *t2_tail))
+        )
+        return [hs_view, t1_view, t2_view]
+
+    def _try_had6_dispatch_layout(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        *,
+        is_sequence_parallel: bool,
+        extra_tensors: list[torch.Tensor] | None,
+    ) -> tuple[list[int], int, int, int, int] | None:
+        if extra_tensors is not None:
+            return None
+        if _normalize_wire_codec(self.wire_codec) != "had_int6_pk":
+            return None
+        if hidden_states.dtype != torch.bfloat16 or hidden_states.ndim < 2:
+            return None
+        row_elems = math.prod(int(d) for d in hidden_states.shape[1:])
+        if row_elems <= 0 or (row_elems % _HAD_BLOCK_ELEMS) != 0:
+            return None
+        num_local_tokens = int(hidden_states.shape[0])
+        sizes = self._get_sizes(num_local_tokens, is_sequence_parallel)
+        if sizes[self.rank] != num_local_tokens:
+            return None
+        if min(sizes) < self.dispatch_had6_min_m or min(sizes) <= 0:
+            return None
+        total_m = sizes[0] + sizes[1]
+        if total_m > self.max_tokens:
+            return None
+        hs_row_bytes = row_elems * 2
+        t1_row_bytes = (
+            math.prod(int(d) for d in topk_weights.shape[1:])
+            * topk_weights.element_size()
+        )
+        t2_row_bytes = (
+            math.prod(int(d) for d in topk_ids.shape[1:]) * topk_ids.element_size()
+        )
+        wire_row_bytes = _wire_row_bytes(row_elems, "had_int6_pk")
+        hs_seg_off = 0
+        t1_seg_off = _align_up(total_m * hs_row_bytes, _ARENA_ALIGN_BYTES)
+        t2_seg_off = _align_up(t1_seg_off + total_m * t1_row_bytes, _ARENA_ALIGN_BYTES)
+        wire_off = _align_up(t2_seg_off + total_m * t2_row_bytes, _ARENA_ALIGN_BYTES)
+        wire_need = wire_off + max(sizes) * wire_row_bytes
+        if wire_need > self.dispatch_capacity_bytes:
+            return None
+        return sizes, hs_seg_off, t1_seg_off, t2_seg_off, wire_off
 
     def dispatch_router_logits(
         self,
@@ -1984,9 +2308,29 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
                 is_sequence_parallel=is_sequence_parallel,
             )
         else:
-            gathered = self._gather_segments(
-                tensors, is_sequence_parallel=is_sequence_parallel
+            had6_layout = self._try_had6_dispatch_layout(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                is_sequence_parallel=is_sequence_parallel,
+                extra_tensors=extra_tensors,
             )
+            if had6_layout is not None:
+                sizes, hs_seg_off, t1_seg_off, t2_seg_off, wire_off = had6_layout
+                gathered = self._gather_segments_had6_pk(
+                    hidden_states,
+                    topk_weights,
+                    topk_ids,
+                    sizes=sizes,
+                    hs_seg_off=hs_seg_off,
+                    t1_seg_off=t1_seg_off,
+                    t2_seg_off=t2_seg_off,
+                    wire_off=wire_off,
+                )
+            else:
+                gathered = self._gather_segments(
+                    tensors, is_sequence_parallel=is_sequence_parallel
+                )
         if extra_tensors is not None:
             return gathered[0], gathered[1], gathered[2], gathered[3:]
         return gathered[0], gathered[1], gathered[2]
@@ -2433,15 +2777,33 @@ def _make_prepare_finalize_instance(
                 quant_config: Any,
                 defer_input_quant: bool = False,
             ) -> mk.PrepareMonolithicResultType:
-                a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
-                    a1, quant_config, defer_input_quant
+                commute_nvfp4 = (
+                    self.all2all_manager.should_commute_nvfp4_before_dispatch(
+                        a1,
+                        quant_config,
+                        defer_input_quant=defer_input_quant,
+                        is_sequence_parallel=self.is_sequence_parallel,
+                    )
                 )
+                eff_defer = False if commute_nvfp4 else defer_input_quant
+                a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
+                    a1, quant_config, eff_defer
+                )
+                if scales is not None:
+                    scales = [s.contiguous() for s in scales]
                 res = self.all2all_manager.dispatch_router_logits(
                     a1q,
                     router_logits,
                     is_sequence_parallel=self.is_sequence_parallel,
                     extra_tensors=scales,
                 )
+                self.all2all_manager.last_dispatch_quant_commuted = commute_nvfp4
+                if commute_nvfp4 and a1q.dtype == torch.uint8:
+                    self.all2all_manager.last_dispatch_codec_used = "nvfp4_wire_v1"
+                    self.all2all_manager.last_dispatch_bf16_baseline_bytes = (
+                        int(a1.shape[0]) * int(a1.shape[1]) * 2
+                        + int(router_logits.numel()) * router_logits.element_size()
+                    )
                 if scales is None:
                     a1q_out, logits_out = res  # type: ignore[misc]
                     a1q_scale = a1q_scale_orig
@@ -2482,7 +2844,6 @@ def _make_prepare_finalize_instance(
             quant_config: Any,
             defer_input_quant: bool = False,
         ) -> mk.PrepareResultType:
-            del num_experts
             if apply_router_weight_on_input:
                 if topk_ids.size(1) != 1:
                     raise ValueError(
@@ -2490,9 +2851,19 @@ def _make_prepare_finalize_instance(
                     )
                 a1 = a1 * topk_weights.to(a1.dtype)
 
-            a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
-                a1, quant_config, defer_input_quant
+            commute_nvfp4 = self.all2all_manager.should_commute_nvfp4_before_dispatch(
+                a1,
+                quant_config,
+                defer_input_quant=defer_input_quant,
+                is_sequence_parallel=self.is_sequence_parallel,
+                num_experts=num_experts,
             )
+            eff_defer = False if commute_nvfp4 else defer_input_quant
+            a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
+                a1, quant_config, eff_defer
+            )
+            if scales is not None:
+                scales = [s.contiguous() for s in scales]
             lora_ctx = self._lora_context
             local_lora = None
             if lora_ctx is not None:
@@ -2518,6 +2889,14 @@ def _make_prepare_finalize_instance(
                 extra_tensors=extra_tensors,
                 expert_map=expert_map,
             )
+            self.all2all_manager.last_dispatch_quant_commuted = commute_nvfp4
+            if commute_nvfp4 and a1q.dtype == torch.uint8:
+                self.all2all_manager.last_dispatch_codec_used = "nvfp4_wire_v1"
+                self.all2all_manager.last_dispatch_bf16_baseline_bytes = (
+                    int(a1.shape[0]) * int(a1.shape[1]) * 2
+                    + int(topk_weights.numel()) * topk_weights.element_size()
+                    + int(topk_ids.numel()) * topk_ids.element_size()
+                )
             if extra_tensors is None:
                 a1q_out, weights_out, ids_out = res  # type: ignore[misc]
                 a1q_scale = a1q_scale_orig
@@ -2571,6 +2950,8 @@ def build_all2all_manager(
     max_tokens: int = 16384,
     max_hidden_bytes: int = 8192,
     enable_peer_compaction: bool | None = None,
+    nvfp4_dispatch_min_m_post: int = DEFAULT_NVFP4_DISPATCH_MIN_M_POST,
+    dispatch_had6_min_m: int = DEFAULT_DISPATCH_HAD6_MIN_M,
 ) -> MeshIpcP2pEpAll2AllManager:
     """vLLM P6 provider entrypoint constructing ``MeshIpcP2pEpAll2AllManager``."""
     return MeshIpcP2pEpAll2AllManager(
@@ -2585,6 +2966,8 @@ def build_all2all_manager(
         max_tokens=max_tokens,
         max_hidden_bytes=max_hidden_bytes,
         enable_peer_compaction=enable_peer_compaction,
+        nvfp4_dispatch_min_m_post=nvfp4_dispatch_min_m_post,
+        dispatch_had6_min_m=dispatch_had6_min_m,
     )
 
 
@@ -2661,7 +3044,9 @@ def build_moe_prepare_finalize(
 
 
 __all__ = [
+    "DEFAULT_DISPATCH_HAD6_MIN_M",
     "DEFAULT_MIN_COMPRESS_BYTES",
+    "DEFAULT_NVFP4_DISPATCH_MIN_M_POST",
     "EpIpcPlanError",
     "MeshIpcP2pEpAll2AllManager",
     "build_all2all_manager",

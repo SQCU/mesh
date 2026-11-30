@@ -35,7 +35,8 @@ enum mesh_graph_wire_mode {
   MG_WIRE_HAD8       = 3, /* MESH_RED_SUM_HAD_I8 in-switch NEON */
   MG_WIRE_HAD8_GATHER = 4, /* Steiner-multicast had_int8 + linear Hadamard-domain GPU sum (0 CPU touch) */
   MG_WIRE_AUTO       = 5, /* Pareto auto: gather for <= 2 pages, had8g for > 2 pages */
-  MG_WIRE_HAD6_PK    = 6  /* gather 52-byte packed FWHT-64 packets (128/52 compression) */
+  MG_WIRE_HAD6_PK    = 6, /* gather 52-byte packed FWHT-64 packets (128/52 compression) */
+  MG_WIRE_NVFP4_PK   = 7  /* gather 9-byte/16-elem NVFP4 packets (0.5B E2M1 + 0.0625B E4M3 = 0.5625 B/elem, 3.56x) */
 };
 
 enum mesh_graph_op_kind {
@@ -137,7 +138,14 @@ enum mesh_graph_op_kind {
      Optional in[5] is an immutable u32 count per EP rank (sum <= total token rows). */
   MG_OP_EP_RDMA_DISPATCH         = 95,
   MG_OP_EP_RDMA_COMBINE          = 96,
-  MG_OP_MARKOV_CHAIN             = 97  /* fused DSpark recurrent Markov RNN + folded vocab bias + top-8/argmax */
+  MG_OP_MARKOV_CHAIN             = 97, /* fused DSpark recurrent Markov RNN + folded vocab bias + top-8/argmax */
+  /* Hierarchical CP online-softmax merge (ALG_C1_LIFTED / RED_ONLINE_SOFTMAX_F32):
+     in[0]=local_o [rows, head_dim] bf16, in[1]=local_lse [rows] f32,
+     in[2]=peer_o (bf16 or packed wire bytes), in[3]=peer_lse [rows] f32,
+     optional in[4]=ring_buf, in[5]=doorbell_buf for /mesh0 CP ring transport.
+     out[0]=out_o [rows, head_dim] bf16, out[1]=out_lse [rows] f32.
+     u = {rows, head_dim, wire_mode, is_lse_base_on_e, concurrent, crossing_id, cp_size, 0}. */
+  MG_OP_HIER_SOFTMAX_REDUCE      = 98
 };
 
 enum mesh_graph_ew_subop {
@@ -166,6 +174,7 @@ struct mesh_graph_op {
 };
 
 typedef struct mesh_graph mesh_graph_t;
+typedef struct mesh_graph mg_graph_t;
 
 mesh_graph_t *mesh_graph_create(int world_size, int rank, const char *comm_id, int default_wire_mode);
 void          mesh_graph_destroy(mesh_graph_t *g);
@@ -180,6 +189,50 @@ int           mesh_graph_add_crossing(mesh_graph_t *g, uint32_t n_elems, uint32_
 int           mesh_graph_is_supported_op(uint32_t kind);
 int           mesh_graph_validate_op(const struct mesh_graph_op *op);
 int           mesh_graph_add_op(mesh_graph_t *g, const struct mesh_graph_op *op);
+int           mesh_graph_add_ep_rdma_dispatch(
+                  mesh_graph_t *g, uint32_t crossing_id, uint32_t max_tokens, uint32_t hidden_dim,
+                  uint32_t topk, uint32_t wire_mode, uint32_t concurrent, uint32_t ep_size,
+                  int32_t in_a1q, int32_t in_topk_weights, int32_t in_topk_ids,
+                  int32_t ring_buf, int32_t doorbell_buf, int32_t rank_tokens_buf,
+                  int32_t out_a1q, int32_t out_topk_weights, int32_t out_topk_ids);
+int           mesh_graph_add_ep_rdma_combine(
+                  mesh_graph_t *g, uint32_t crossing_id, uint32_t max_tokens, uint32_t hidden_dim,
+                  uint32_t topk, uint32_t wire_mode, uint32_t concurrent, uint32_t ep_size,
+                  int32_t in_partial, int32_t ring_buf, int32_t doorbell_buf, int32_t rank_tokens_buf,
+                  int32_t out_combined);
+int           mesh_graph_add_hier_softmax_reduce(
+                  mesh_graph_t *g, uint32_t rows, uint32_t head_dim, uint32_t wire_mode,
+                  uint32_t is_lse_base_on_e, uint32_t concurrent, uint32_t crossing_id, uint32_t cp_size,
+                  int32_t in_local_o, int32_t in_local_lse, int32_t in_peer_o, int32_t in_peer_lse,
+                  int32_t ring_buf, int32_t doorbell_buf,
+                  int32_t out_o, int32_t out_lse);
+int           mg_graph_add_ep_rdma_dispatch(
+                  mg_graph_t *g, uint32_t crossing_id, uint32_t max_tokens, uint32_t hidden_dim,
+                  uint32_t topk, uint32_t wire_mode, uint32_t concurrent, uint32_t ep_size,
+                  int32_t in_a1q, int32_t in_topk_weights, int32_t in_topk_ids,
+                  int32_t ring_buf, int32_t doorbell_buf, int32_t rank_tokens_buf,
+                  int32_t out_a1q, int32_t out_topk_weights, int32_t out_topk_ids);
+int           mg_graph_add_ep_rdma_combine(
+                  mg_graph_t *g, uint32_t crossing_id, uint32_t max_tokens, uint32_t hidden_dim,
+                  uint32_t topk, uint32_t wire_mode, uint32_t concurrent, uint32_t ep_size,
+                  int32_t in_partial, int32_t ring_buf, int32_t doorbell_buf, int32_t rank_tokens_buf,
+                  int32_t out_combined);
+int           mg_graph_add_hier_softmax_reduce(
+                  mg_graph_t *g, uint32_t rows, uint32_t head_dim, uint32_t wire_mode,
+                  uint32_t is_lse_base_on_e, uint32_t concurrent, uint32_t crossing_id, uint32_t cp_size,
+                  int32_t in_local_o, int32_t in_local_lse, int32_t in_peer_o, int32_t in_peer_lse,
+                  int32_t ring_buf, int32_t doorbell_buf,
+                  int32_t out_o, int32_t out_lse);
+int           mg_cp_softmax_merge_local(
+                  mesh_graph_t *g, uint32_t rows, uint32_t head_dim, uint32_t wire_mode,
+                  uint32_t is_lse_base_on_e,
+                  const void *local_o_bf16, const float *local_lse_f32,
+                  const void *peer_o_wire, const float *peer_lse_f32,
+                  void *out_o_bf16, float *out_lse_f32, double *out_gpu_ms);
+int           mg_wire_codec_roundtrip_local(
+                  mesh_graph_t *g, uint32_t rows, uint32_t hidden_dim, uint32_t wire_mode,
+                  const void *src_bf16, void *wire_out, uint64_t wire_cap_bytes,
+                  void *dst_bf16, uint64_t *out_wire_bytes, double *out_gpu_ms);
 int           mesh_graph_compile(mesh_graph_t *g);
 
 /* Execute the compiled FX graph `n_steps` times in pure C++/Metal (1 single MTLCommandBuffer per step,

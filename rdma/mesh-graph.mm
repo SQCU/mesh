@@ -131,13 +131,28 @@ struct BufSlot {
 };
 
 inline bool packed_wire(int mode) {
-  return mode == MG_WIRE_HAD8 || mode == MG_WIRE_HAD8_GATHER || mode == MG_WIRE_HAD6_PK;
+  return mode == MG_WIRE_HAD8 || mode == MG_WIRE_HAD8_GATHER || mode == MG_WIRE_HAD6_PK ||
+         mode == MG_WIRE_NVFP4_PK;
 }
 inline bool gather_wire(int mode) {
-  return mode == MG_WIRE_GATHER || mode == MG_WIRE_HAD8_GATHER || mode == MG_WIRE_HAD6_PK;
+  return mode == MG_WIRE_GATHER || mode == MG_WIRE_HAD8_GATHER || mode == MG_WIRE_HAD6_PK ||
+         mode == MG_WIRE_NVFP4_PK;
 }
 inline bool ep_opcode(uint32_t kind) {
   return kind == MG_OP_EP_RDMA_DISPATCH || kind == MG_OP_EP_RDMA_COMBINE;
+}
+inline bool hier_softmax_wire_valid(uint32_t mode) {
+  return mode == MG_WIRE_BF16 || mode == MG_WIRE_GATHER || mode == MG_WIRE_HAD8_GATHER ||
+         mode == MG_WIRE_HAD6_PK || mode == MG_WIRE_NVFP4_PK;
+}
+inline uint64_t hier_softmax_peer_row_bytes(uint32_t head_dim, uint32_t wire_mode) {
+  if (wire_mode == MG_WIRE_BF16 || wire_mode == MG_WIRE_GATHER) {
+    return uint64_t(head_dim) * 2ull;
+  }
+  const uint64_t blocks64 = (uint64_t(head_dim) + 63ull) / 64ull;
+  const uint64_t blk_bytes =
+      (wire_mode == MG_WIRE_NVFP4_PK) ? 36ull : ((wire_mode == MG_WIRE_HAD6_PK) ? 52ull : 68ull);
+  return blocks64 * blk_bytes;
 }
 struct CrossingSlot {
   uint32_t n_elems = 0;
@@ -329,6 +344,111 @@ inline float2 ep_had_coeff(const device uchar *src, uint mode, uint lane) {
   }
   return float2(((const device char2 *)src)[lane]) * ((const device float *)(src + 64))[0];
 }
+inline float ep_subblock16_max(float v) {
+  v = max(v, simd_shuffle_xor(v, ushort(4u)));
+  v = max(v, simd_shuffle_xor(v, ushort(2u)));
+  v = max(v, simd_shuffle_xor(v, ushort(1u)));
+  return v;
+}
+inline float ep_e2m1_decode(uint nib) {
+  uint mag2 = (0xC8643210u >> ((nib & 7u) << 2u)) & 0xFu;
+  float v = float(mag2) * 0.5f;
+  return (nib & 8u) ? -v : v;
+}
+inline uint ep_e2m1_encode(float v) {
+  if (!isfinite(v)) v = 0.0f;
+  uint sign = (as_type<uint>(v) >> 28u) & 8u;
+  float av = fabs(v);
+  uint mag = 0u;
+  if (av > 0.25f) mag = 1u;
+  if (av >= 0.75f) mag = 2u;
+  if (av > 1.25f) mag = 3u;
+  if (av >= 1.75f) mag = 4u;
+  if (av > 2.5f) mag = 5u;
+  if (av >= 3.5f) mag = 6u;
+  if (av > 5.0f) mag = 7u;
+  return sign | mag;
+}
+inline float ep_e4m3_decode(uchar b) {
+  uint u = uint(b);
+  uint sign = (u & 0x80u) << 24u;
+  uint exp = (u >> 3u) & 0xFu;
+  uint man = u & 0x7u;
+  if (exp == 0u) {
+    float v = float(man) * (1.0f / 512.0f);
+    return sign ? -v : v;
+  }
+  if (exp == 15u && man == 7u) return 0.0f;
+  uint fbits = sign | ((exp + 120u) << 23u) | (man << 20u);
+  return as_type<float>(fbits);
+}
+inline uchar ep_e4m3_encode(float v) {
+  if (!isfinite(v)) v = 0.0f;
+  uint sign = (as_type<uint>(v) >> 24u) & 0x80u;
+  float av = clamp(fabs(v), 0.0f, 448.0f);
+  if (av < (1.0f / 64.0f)) {
+    uint man = uint(clamp(int(rint(av * 512.0f)), 0, 8));
+    if (man == 8u) return uchar(sign | (1u << 3u));
+    return uchar(sign | man);
+  }
+  uint fb = as_type<uint>(av);
+  int exp = int((fb >> 23u) & 0xFFu) - 120;
+  uint man23 = fb & 0x7FFFFFu;
+  uint man = man23 >> 20u;
+  uint rem = man23 & 0xFFFFFu;
+  if (rem > 0x80000u || (rem == 0x80000u && (man & 1u) != 0u)) {
+    man++;
+    if (man == 8u) {
+      man = 0u;
+      exp++;
+    }
+  }
+  if (exp >= 15 && man >= 6u) {
+    exp = 15;
+    man = 6u;
+  }
+  return uchar(sign | (uint(exp) << 3u) | man);
+}
+// Block-16 NVFP4 wire packet: 9 bytes per 16 elems ([8B E2M1 data, 1B E4M3 scale]) -> 36B / 64 elems (0.5625 B/elem).
+inline void ep_pack_nvfp4(device uchar *dst, float a, float b, uint lane) {
+  float sb_amax = ep_subblock16_max(max(fabs(a), fabs(b)));
+  uchar sf_u8 = ep_e4m3_encode(clamp(sb_amax * (1.0f / 6.0f), 0.0f, 448.0f));
+  float sf_val = ep_e4m3_decode(sf_u8);
+  float inv_q = (sf_val > 0.0f) ? (1.0f / sf_val) : 0.0f;
+  uint fa = ep_e2m1_encode(a * inv_q);
+  uint fb = ep_e2m1_encode(b * inv_q);
+  uint sb = lane >> 3u;
+  uint sl = lane & 7u;
+  mesh_sys_write<uchar>(dst, ulong(sb * 9u + sl), uchar((fa & 0xFu) | ((fb & 0xFu) << 4u)));
+  if (sl == 0u) {
+    mesh_sys_write<uchar>(dst, ulong(sb * 9u + 8u), sf_u8);
+  }
+}
+inline float2 ep_nvfp4_decode(const device uchar *src, uint lane) {
+  uint sb = lane >> 3u;
+  uint sl = lane & 7u;
+  uchar pk = mesh_sys_read<uchar>(src, ulong(sb * 9u + sl));
+  float sf_val = ep_e4m3_decode(mesh_sys_read<uchar>(src, ulong(sb * 9u + 8u)));
+  return float2(ep_e2m1_decode(uint(pk) & 0xFu), ep_e2m1_decode((uint(pk) >> 4u) & 0xFu)) * sf_val;
+}
+kernel void mg_nvfp4_gather_sum(const device ulong *table [[buffer(0)]], const device uchar *arena [[buffer(1)]],
+                                const device uint *land [[buffer(2)]], const device bfloat2 *own [[buffer(3)]],
+                                device bfloat2 *out [[buffer(4)]], constant uint4 &cfg [[buffer(5)]],
+                                uint block [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+  float2 sum = 0.0f;
+  for (uint rank = 0; rank < cfg.x; ++rank) {
+    if (rank == cfg.y) continue;
+    uint index = land[cfg.w + rank * cfg.z + block / 113u];
+    uint phys = simd_broadcast_first(lane == 0 ? mesh_poll_land(table, index, 0) : 0u);
+    if (phys != 0xffffffffu) {
+      const device uchar *packet = arena + ulong(phys) * 4096ul + (block % 113u) * 36u;
+      sum += ep_nvfp4_decode(packet, lane);
+    }
+  }
+  uint pair = block * 32u + lane;
+  out[pair] = bfloat2(float2(own[pair]) + sum);
+}
 kernel void mg_had6_gather_sum(const device ulong *table [[buffer(0)]], const device uchar *arena [[buffer(1)]],
                                const device uint *land [[buffer(2)]], const device bfloat2 *own [[buffer(3)]],
                                device bfloat2 *out [[buffer(4)]], constant uint4 &cfg [[buffer(5)]],
@@ -370,6 +490,9 @@ kernel void mg_ep_pack(device const bfloat *x [[buffer(0)]], device const ushort
   if (c.mode == 2u) {
     if (k < c.dim) ((device bfloat *)dst)[k] = x[off];
     if (k + 1 < c.dim) ((device bfloat *)dst)[k + 1] = x[off + 1];
+  } else if (c.mode == 7u) {
+    ep_pack_nvfp4(dst + group.x * 36u, k < c.dim ? float(x[off]) : 0.0f,
+                  k + 1 < c.dim ? float(x[off + 1]) : 0.0f, lane);
   } else {
     ep_pack_had(dst + group.x * (c.mode == 6u ? 52u : 68u), k < c.dim ? float(x[off]) : 0.0f,
                 k + 1 < c.dim ? float(x[off + 1]) : 0.0f, c.mode, lane);
@@ -439,6 +562,9 @@ kernel void mg_ep_unpack(device const uchar *ring [[buffer(0)]], device const bf
     if (c.mode == 2u) {
       if (k < c.dim) sum.x += float(((const device bfloat *)packet)[k]);
       if (k + 1 < c.dim) sum.y += float(((const device bfloat *)packet)[k + 1]);
+    } else if (c.mode == 7u) {
+      float2 v = ep_nvfp4_decode(packet + group.x * 36u, lane);
+      sum += float2(float(bfloat(v.x)), float(bfloat(v.y)));
     } else {
       float2 v = ep_had_coeff(packet + group.x * (c.mode == 6u ? 52u : 68u), c.mode, lane);
       float a = v.x, b = v.y;
@@ -456,6 +582,121 @@ kernel void mg_ep_unpack(device const uchar *ring [[buffer(0)]], device const bf
   ulong off = ulong(row) * c.dim + k;
   if (k < c.dim) y[off] = bfloat(sum.x);
   if (k + 1 < c.dim) y[off + 1] = bfloat(sum.y);
+}
+// ALG_C1_LIFTED (RED_ONLINE_SOFTMAX_F32) empty-partition-safe online-softmax merge.
+// Supports uncompressed bf16 peer_o (wire_mode 0/2) and in-shader HAD8 (4), HAD6_PK (6), NVFP4_PK (7) decode.
+struct HierSoftmaxConfig {
+  uint rows;
+  uint head_dim;
+  uint wire_mode;
+  uint is_lse_base_on_e;
+  uint row_bytes;
+  uint write_lse;
+};
+kernel void mg_hier_softmax_reduce(
+    device const bfloat *local_o [[buffer(0)]],
+    device const float *local_lse [[buffer(1)]],
+    device const uchar *peer_o [[buffer(2)]],
+    device const float *peer_lse [[buffer(3)]],
+    device bfloat *out_o [[buffer(4)]],
+    device float *out_lse [[buffer(5)]],
+    constant HierSoftmaxConfig &c [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = group.y;
+  if (row >= c.rows) return;
+  const float la = local_lse[row];
+  const float lb = peer_lse[row];
+  const bool va = isfinite(la);
+  const bool vb = isfinite(lb);
+  float alpha = 0.0f;
+  float beta = 0.0f;
+  float lse_out = -INFINITY;
+  if (va && vb) {
+    const float m = max(la, lb);
+    const float da = la - m;
+    const float db = lb - m;
+    const float wa = c.is_lse_base_on_e ? metal::precise::exp(da) : metal::precise::exp2(da);
+    const float wb = c.is_lse_base_on_e ? metal::precise::exp(db) : metal::precise::exp2(db);
+    const float z = wa + wb;
+    const float inv_z = 1.0f / z;
+    alpha = wa * inv_z;
+    beta = wb * inv_z;
+    lse_out = m + (c.is_lse_base_on_e ? metal::precise::log(z) : metal::precise::log2(z));
+  } else if (va) {
+    alpha = 1.0f;
+    lse_out = la;
+  } else if (vb) {
+    beta = 1.0f;
+    lse_out = lb;
+  }
+  if (c.write_lse && group.x == 0u && lane == 0u) {
+    out_lse[row] = lse_out;
+  }
+  const uint k = group.x * 64u + lane * 2u;
+  const ulong off = ulong(row) * c.head_dim + k;
+  const float oa0 = (va && k < c.head_dim) ? float(local_o[off]) : 0.0f;
+  const float oa1 = (va && k + 1u < c.head_dim) ? float(local_o[off + 1u]) : 0.0f;
+  float ob0 = 0.0f;
+  float ob1 = 0.0f;
+  if (vb) {
+    const device uchar *prow = peer_o + ulong(row) * c.row_bytes;
+    if (c.wire_mode == 0u || c.wire_mode == 2u) {
+      const device bfloat *pb = (const device bfloat *)prow;
+      if (k < c.head_dim) ob0 = float(pb[k]);
+      if (k + 1u < c.head_dim) ob1 = float(pb[k + 1u]);
+    } else if (c.wire_mode == 7u) {
+      float2 pv = ep_nvfp4_decode(prow + ulong(group.x) * 36ul, lane);
+      ob0 = pv.x;
+      ob1 = pv.y;
+    } else {
+      const uint blk_b = (c.wire_mode == 6u) ? 52u : 68u;
+      float2 pv = ep_had_coeff(prow + ulong(group.x) * blk_b, c.wire_mode, lane);
+      float a = pv.x;
+      float b = pv.y;
+      fwht64_simd_pair(a, b, lane);
+      ob0 = a;
+      ob1 = b;
+    }
+  }
+  float y0 = 0.0f;
+  float y1 = 0.0f;
+  if (va && vb) {
+    y0 = alpha * oa0 + beta * ob0;
+    y1 = alpha * oa1 + beta * ob1;
+  } else if (va) {
+    y0 = oa0;
+    y1 = oa1;
+  } else if (vb) {
+    y0 = ob0;
+    y1 = ob1;
+  }
+  if (k < c.head_dim) out_o[off] = bfloat(y0);
+  if (k + 1u < c.head_dim) out_o[off + 1u] = bfloat(y1);
+}
+kernel void mg_hier_softmax_lse_update(
+    device const float *local_lse [[buffer(0)]],
+    device const float *peer_lse [[buffer(1)]],
+    device float *out_lse [[buffer(2)]],
+    constant HierSoftmaxConfig &c [[buffer(3)]],
+    uint row [[thread_position_in_grid]]) {
+  if (row >= c.rows) return;
+  const float la = local_lse[row];
+  const float lb = peer_lse[row];
+  const bool va = isfinite(la);
+  const bool vb = isfinite(lb);
+  float lse_out = -INFINITY;
+  if (va && vb) {
+    const float m = max(la, lb);
+    const float wa = c.is_lse_base_on_e ? metal::precise::exp(la - m) : metal::precise::exp2(la - m);
+    const float wb = c.is_lse_base_on_e ? metal::precise::exp(lb - m) : metal::precise::exp2(lb - m);
+    lse_out = m + (c.is_lse_base_on_e ? metal::precise::log(wa + wb) : metal::precise::log2(wa + wb));
+  } else if (va) {
+    lse_out = la;
+  } else if (vb) {
+    lse_out = lb;
+  }
+  out_lse[row] = lse_out;
 }
 
 inline float gelu_approx(float gv) {
@@ -699,6 +940,8 @@ template [[host_name("mg_write_pub_f32")]] [[kernel]] void mg_write_pub<float>(d
     float b = float(x[base + lane * 2u + 1u]);
     if (cfg[4] == 6u) {
       ep_pack_had(send + ulong(blk / 78u) * 4096ul + ulong(blk % 78u) * 52ul, a, b, 6u, lane);
+    } else if (cfg[4] == 7u) {
+      ep_pack_nvfp4(send + ulong(blk / 113u) * 4096ul + ulong(blk % 113u) * 36ul, a, b, lane);
     } else {
       fwht64_simd_pair(a, b, lane);
       const bool upper = (lane >= 16u);
@@ -3830,7 +4073,10 @@ struct EpConfig {
 static uint64_t ep_row_bytes(const mesh_graph_op &op) {
   const uint64_t dim = op.u[2];
   const uint64_t act =
-      op.u[4] == MG_WIRE_GATHER ? 2 * dim : ((dim + 63) / 64) * (op.u[4] == MG_WIRE_HAD6_PK ? 52 : 68);
+      op.u[4] == MG_WIRE_GATHER
+          ? 2 * dim
+          : ((dim + 63) / 64) *
+                (op.u[4] == MG_WIRE_NVFP4_PK ? 36 : (op.u[4] == MG_WIRE_HAD6_PK ? 52 : 68));
   return act + (op.kind == MG_OP_EP_RDMA_DISPATCH ? uint64_t(op.u[3]) * 12 : 0);
 }
 
@@ -3924,6 +4170,103 @@ static void encode_ep(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const mes
   }
 }
 
+struct HierSoftmaxConfig {
+  uint32_t rows;
+  uint32_t head_dim;
+  uint32_t wire_mode;
+  uint32_t is_lse_base_on_e;
+  uint32_t row_bytes;
+  uint32_t write_lse;
+};
+
+static void encode_hier_softmax(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const mesh_graph_op &op,
+                                uint32_t g_slot, bool publish_only, bool event_wait) {
+  const uint32_t rows = op.u[0];
+  const uint32_t head_dim = op.u[1];
+  const uint32_t wire_mode = op.u[2];
+  const uint32_t is_lse_base_on_e = op.u[3];
+  const uint32_t cid = op.u[5];
+  const bool has_ring = (cid != 0xFFFFFFFFu && g->world_size > 1 && cid < g->crossings.size());
+
+  if (publish_only) {
+    if (!has_ring) return;
+    CrossingSlot &c = g->crossings[cid];
+    c.active_db_slot = alloc_db(g, DB_GATHER, cid, g_slot, c.pages_per_frame, c.last_page_bytes,
+                                c.red_op, c.active_db_seq, event_wait);
+    if (op.in[5] >= 0) {
+      const uint64_t args[] = {c.active_db_slot, c.active_db_seq};
+      const uint32_t retire = 0u;
+      const BufSlot &epochs = g->bufs[op.in[5]];
+      [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ep_doorbell")];
+      [enc setBuffer:g->db_buf offset:0 atIndex:0];
+      [enc setBytes:args length:sizeof(args) atIndex:1];
+      [enc setBytes:&retire length:sizeof(retire) atIndex:2];
+      [enc setBuffer:epochs.mtl offset:epochs.off atIndex:3];
+      [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    }
+    return;
+  }
+
+  const BufSlot &blo = g->bufs[op.in[0]];
+  const BufSlot &bll = g->bufs[op.in[1]];
+  const BufSlot &bpo = g->bufs[op.in[2]];
+  const BufSlot &bpl = g->bufs[op.in[3]];
+  const BufSlot &boo = g->bufs[op.out[0]];
+  const BufSlot &bol = g->bufs[op.out[1]];
+
+  const uint32_t blocks = (head_dim + 63u) / 64u;
+  auto root_of = [&](int id) -> int {
+    if (id < 0 || static_cast<size_t>(id) >= g->bufs.size()) return -1;
+    const int r = g->bufs[static_cast<size_t>(id)].root_buf;
+    return (r >= 0 && static_cast<size_t>(r) < g->bufs.size()) ? r : id;
+  };
+  const bool lse_aliases =
+      (blocks > 1u) && (root_of(op.out[1]) == root_of(op.in[1]) || root_of(op.out[1]) == root_of(op.in[3]));
+  HierSoftmaxConfig cfg{
+      rows,
+      head_dim,
+      wire_mode,
+      is_lse_base_on_e,
+      static_cast<uint32_t>(hier_softmax_peer_row_bytes(head_dim, wire_mode)),
+      lse_aliases ? 0u : 1u,
+  };
+
+  [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_hier_softmax_reduce")];
+  [enc setBuffer:blo.mtl offset:blo.off atIndex:0];
+  [enc setBuffer:bll.mtl offset:bll.off atIndex:1];
+  [enc setBuffer:bpo.mtl offset:bpo.off atIndex:2];
+  [enc setBuffer:bpl.mtl offset:bpl.off atIndex:3];
+  [enc setBuffer:boo.mtl offset:boo.off atIndex:4];
+  [enc setBuffer:bol.mtl offset:bol.off atIndex:5];
+  [enc setBytes:&cfg length:sizeof(cfg) atIndex:6];
+  [enc dispatchThreadgroups:MTLSizeMake(blocks, rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+  if (lse_aliases) {
+    id<MTLResource> res = bol.mtl;
+    [enc memoryBarrierWithResources:&res count:1];
+    [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_hier_softmax_lse_update")];
+    [enc setBuffer:bll.mtl offset:bll.off atIndex:0];
+    [enc setBuffer:bpl.mtl offset:bpl.off atIndex:1];
+    [enc setBuffer:bol.mtl offset:bol.off atIndex:2];
+    [enc setBytes:&cfg length:sizeof(cfg) atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(rows, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(rows, 256u), 1, 1)];
+  }
+
+  if (has_ring && op.in[5] >= 0) {
+    CrossingSlot &c = g->crossings[cid];
+    const uint64_t args[] = {c.active_db_slot, c.active_db_seq};
+    const uint32_t retire = 1u;
+    const BufSlot &epochs = g->bufs[op.in[5]];
+    [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ep_doorbell")];
+    [enc setBuffer:g->db_buf offset:0 atIndex:0];
+    [enc setBytes:args length:sizeof(args) atIndex:1];
+    [enc setBytes:&retire length:sizeof(retire) atIndex:2];
+    [enc setBuffer:epochs.mtl offset:epochs.off + 64 atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+  }
+}
+
 // Encode a single lowered FX op into an existing MTLComputeCommandEncoder!
 static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const mesh_graph_op &op,
                           uint32_t step_idx, uint32_t g_slot, bool concurrent) {
@@ -3932,6 +4275,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
       case MG_OP_EP_RDMA_COMBINE:
         encode_ep(g, enc, op, g_slot, true, false);
         encode_ep(g, enc, op, g_slot, false, false);
+        break;
+      case MG_OP_HIER_SOFTMAX_REDUCE:
+        encode_hier_softmax(g, enc, op, g_slot, true, false);
+        encode_hier_softmax(g, enc, op, g_slot, false, false);
         break;
       case MG_OP_EMBEDDING: {
         const BufSlot &bt = g->bufs[op.in[0]], &bw = g->bufs[op.in[1]], &bo = g->bufs[op.out[0]];
@@ -3979,10 +4326,11 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
           if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
-        if (has_net && c->wire_mode == MG_WIRE_HAD6_PK) {
+        if (has_net && (c->wire_mode == MG_WIRE_HAD6_PK || c->wire_mode == MG_WIRE_NVFP4_PK)) {
           const uint32_t args[] = {uint32_t(g->world_size), uint32_t(g->rank),
                                    c->pages_per_frame, g_slot*c->land_per_gen};
-          [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_had6_gather_sum")];
+          const char *kname = (c->wire_mode == MG_WIRE_NVFP4_PK) ? "mg_nvfp4_gather_sum" : "mg_had6_gather_sum";
+          [enc setComputePipelineState:get_pso(g, g->lib_core, kname)];
           [enc setBuffer:g->table_buf offset:g->table_bias atIndex:0];
           [enc setBuffer:g->arena_buf offset:g->arena_bias atIndex:1];
           [enc setBuffer:c->land_buf offset:0 atIndex:2];
@@ -7011,6 +7359,7 @@ static void encode_ops_into(mesh_graph *g, id<MTLCommandBuffer> cb, id<MTLComput
     for (size_t wi = 0; wi < g->waves.size(); wi++) {
       if (wi > 0u) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
       const mesh_graph_op *pending_ep = nullptr;
+      const mesh_graph_op *pending_cp = nullptr;
       for (uint32_t oi : g->waves[wi]) {
         const auto &op = g->ops[oi];
         if (ep_opcode(op.kind) && op.u[5] && g->world_size > 1) {
@@ -7018,11 +7367,16 @@ static void encode_ops_into(mesh_graph *g, id<MTLCommandBuffer> cb, id<MTLComput
           encode_ep(g, enc, op, g_slot, true, true);
           break;
         }
+        if (op.kind == MG_OP_HIER_SOFTMAX_REDUCE && op.u[4] && op.u[5] != 0xFFFFFFFFu && g->world_size > 1) {
+          pending_cp = &op;
+          encode_hier_softmax(g, enc, op, g_slot, true, true);
+          break;
+        }
       }
       bool has_ctrl_up = false;
       for (uint32_t oi : g->waves[wi]) {
         const auto &op = g->ops[oi];
-        if (&op == pending_ep) continue;
+        if (&op == pending_ep || &op == pending_cp) continue;
         if (op.kind == MG_OP_CTRL_UP_GATE_NORM) {
           has_ctrl_up = true;
           const BufSlot &bd = g->bufs[op.in[0]], &bm = g->bufs[op.in[1]], &bh = g->bufs[op.in[2]];
@@ -7070,6 +7424,13 @@ static void encode_ops_into(mesh_graph *g, id<MTLCommandBuffer> cb, id<MTLComput
         [cb encodeWaitForEvent:c.ready value:c.active_db_seq];
         enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         encode_ep(g, enc, *pending_ep, g_slot, false, false);
+      }
+      if (pending_cp) {
+        CrossingSlot &c = g->crossings[pending_cp->u[5]];
+        [enc endEncoding];
+        [cb encodeWaitForEvent:c.ready value:c.active_db_seq];
+        enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        encode_hier_softmax(g, enc, *pending_cp, g_slot, false, false);
       }
     }
   } else {
@@ -7150,6 +7511,14 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       rw.is_barrier = !op.u[5];
       op_add_rw(g, rw, op.in[3]);
       op_add_rw(g, rw, op.in[4]);
+      break;
+    case MG_OP_HIER_SOFTMAX_REDUCE:
+      if (op.u[5] != 0xFFFFFFFFu) {
+        rw.has_crossing = true;
+        rw.is_barrier = !op.u[4];
+      }
+      if (op.in[4] >= 0) op_add_rw(g, rw, op.in[4]);
+      if (op.in[5] >= 0) op_add_rw(g, rw, op.in[5]);
       break;
     case MG_OP_LINEAR_PUBLISH:
     case MG_OP_CROSSING_SUM_NORM:
@@ -7834,8 +8203,8 @@ int mesh_graph_add_crossing(mesh_graph_t *g, uint32_t n_elems, uint32_t esize,
   c.esize = esize;
   c.is_argmax = is_argmax;
   int wm = (wire_mode < 0) ? g->default_wire : wire_mode;
-  if (wm < MG_WIRE_BF16 || wm > MG_WIRE_HAD6_PK) return -EINVAL;
-  if (wm == MG_WIRE_HAD6_PK && (is_argmax || esize != 2 || n_elems % 64u)) return -EINVAL;
+  if (wm < MG_WIRE_BF16 || wm > MG_WIRE_NVFP4_PK) return -EINVAL;
+  if ((wm == MG_WIRE_HAD6_PK || wm == MG_WIRE_NVFP4_PK) && (is_argmax || esize != 2 || n_elems % 64u)) return -EINVAL;
   if (is_argmax) {
     c.wire_mode = MG_WIRE_GATHER;
     c.pages_per_frame = 1;
@@ -7854,6 +8223,10 @@ int mesh_graph_add_crossing(mesh_graph_t *g, uint32_t n_elems, uint32_t esize,
       const uint32_t blocks = n_elems / MESH_HAD_I6_BLK_ELEMS;
       c.pages_per_frame = 1u + (blocks - 1u) / MESH_HAD_I6_BLKS_PAGE;
       c.last_page_bytes = (1u + (blocks - 1u) % MESH_HAD_I6_BLKS_PAGE) * MESH_HAD_I6_BLK_BYTES;
+    } else if (wm == MG_WIRE_NVFP4_PK) {
+      const uint32_t blocks = n_elems / 64u;
+      c.pages_per_frame = 1u + (blocks - 1u) / 113u;
+      c.last_page_bytes = (1u + (blocks - 1u) % 113u) * 36u;
     } else if (wm == MG_WIRE_HAD8 || wm == MG_WIRE_HAD8_GATHER) {
       c.red_op = MESH_RED_SUM_HAD_I8;
       const uint32_t n_blks = n_elems / 64u;
@@ -7882,7 +8255,7 @@ int mesh_graph_is_supported_op(uint32_t kind) {
   return ((kind >= MG_OP_EMBEDDING && kind <= MG_OP_STOCHASTIC_SAMPLE_VERIFY) ||
           (kind >= MG_OP_INKLING2_QKVR_PREP && kind <= MG_OP_CROSSING_SUM_SCONV) ||
           kind == MG_OP_CTRL_PAIR_DOWN || kind == MG_OP_CTRL_UP_GATE_NORM || ep_opcode(kind) ||
-          kind == MG_OP_MARKOV_CHAIN)
+          kind == MG_OP_MARKOV_CHAIN || kind == MG_OP_HIER_SOFTMAX_REDUCE)
              ? 1
              : 0;
 }
@@ -7901,6 +8274,15 @@ int mesh_graph_validate_op(const struct mesh_graph_op *op) {
         ep_row_bytes(*op) > UINT32_MAX || op->u[2] > UINT32_MAX-63u) return -EINVAL;
     if (op->kind == MG_OP_EP_RDMA_DISPATCH &&
         (op->in[1] < 0 || op->in[2] < 0 || op->out[1] < 0 || op->out[2] < 0)) return -EINVAL;
+  }
+  if (op->kind == MG_OP_HIER_SOFTMAX_REDUCE) {
+    if (op->dtype != MG_DTYPE_BF16 || op->in[0] < 0 || op->in[1] < 0 || op->in[2] < 0 ||
+        op->in[3] < 0 || op->out[0] < 0 || op->out[1] < 0 ||
+        op->u[0] == 0u || op->u[1] == 0u || !hier_softmax_wire_valid(op->u[2]) ||
+        op->u[3] > 1u || op->u[4] > 1u || op->u[1] > UINT32_MAX - 63u ||
+        hier_softmax_peer_row_bytes(op->u[1], op->u[2]) > UINT32_MAX) {
+      return -EINVAL;
+    }
   }
   if (op->kind == MG_OP_WIRE_TO_WCODEC_ACT) {
     if (op->in[0] < 0 || op->out[0] < 0 || op->out[1] < 0) {
@@ -8009,8 +8391,300 @@ int mesh_graph_add_op(mesh_graph_t *g, const struct mesh_graph_op *op) {
     c.last_page_bytes = 1 + (frame-1)%MESH_PAGE_BYTES;
     c.red_op = MESH_RED_SUM_BF16;
   }
+  if (op->kind == MG_OP_HIER_SOFTMAX_REDUCE) {
+    for (int id : op->in)
+      if (id >= 0 && static_cast<size_t>(id) >= g->bufs.size()) return -EINVAL;
+    for (int id : op->out)
+      if (id >= 0 && static_cast<size_t>(id) >= g->bufs.size()) return -EINVAL;
+    const uint64_t rows = op->u[0];
+    const uint64_t hd = op->u[1];
+    const uint64_t o_bytes = rows * hd * 2ull;
+    const uint64_t lse_bytes = rows * 4ull;
+    const uint64_t peer_o_bytes = rows * hier_softmax_peer_row_bytes(op->u[1], op->u[2]);
+    if (g->bufs[op->in[0]].nbytes < o_bytes || g->bufs[op->in[1]].nbytes < lse_bytes ||
+        g->bufs[op->in[2]].nbytes < peer_o_bytes || g->bufs[op->in[3]].nbytes < lse_bytes ||
+        g->bufs[op->out[0]].nbytes < o_bytes || g->bufs[op->out[1]].nbytes < lse_bytes) {
+      return -EINVAL;
+    }
+    if (op->u[5] != 0xFFFFFFFFu) {
+      if (op->u[5] >= g->crossings.size()) return -EINVAL;
+      auto &c = g->crossings[op->u[5]];
+      if (op->u[4] && g->world_size > 1 && !c.ready) {
+        c.ready = [g->dev newSharedEvent];
+        if (!c.ready) return -ENOMEM;
+      }
+    }
+  }
   g->ops.push_back(*op);
   return static_cast<int>(g->ops.size()) - 1;
+}
+
+int mesh_graph_add_ep_rdma_dispatch(
+    mesh_graph_t *g, uint32_t crossing_id, uint32_t max_tokens, uint32_t hidden_dim,
+    uint32_t topk, uint32_t wire_mode, uint32_t concurrent, uint32_t ep_size,
+    int32_t in_a1q, int32_t in_topk_weights, int32_t in_topk_ids,
+    int32_t ring_buf, int32_t doorbell_buf, int32_t rank_tokens_buf,
+    int32_t out_a1q, int32_t out_topk_weights, int32_t out_topk_ids) {
+  struct mesh_graph_op op{};
+  op.kind = MG_OP_EP_RDMA_DISPATCH;
+  op.dtype = MG_DTYPE_BF16;
+  for (int i = 0; i < 12; ++i) op.in[i] = -1;
+  for (int i = 0; i < 4; ++i) op.out[i] = -1;
+  op.in[0] = in_a1q;
+  op.in[1] = in_topk_weights;
+  op.in[2] = in_topk_ids;
+  op.in[3] = ring_buf;
+  op.in[4] = doorbell_buf;
+  op.in[5] = rank_tokens_buf;
+  op.out[0] = out_a1q;
+  op.out[1] = out_topk_weights;
+  op.out[2] = out_topk_ids;
+  op.u[0] = crossing_id;
+  op.u[1] = max_tokens;
+  op.u[2] = hidden_dim;
+  op.u[3] = topk;
+  op.u[4] = wire_mode;
+  op.u[5] = concurrent;
+  op.u[6] = ep_size;
+  return mesh_graph_add_op(g, &op);
+}
+
+int mesh_graph_add_ep_rdma_combine(
+    mesh_graph_t *g, uint32_t crossing_id, uint32_t max_tokens, uint32_t hidden_dim,
+    uint32_t topk, uint32_t wire_mode, uint32_t concurrent, uint32_t ep_size,
+    int32_t in_partial, int32_t ring_buf, int32_t doorbell_buf, int32_t rank_tokens_buf,
+    int32_t out_combined) {
+  struct mesh_graph_op op{};
+  op.kind = MG_OP_EP_RDMA_COMBINE;
+  op.dtype = MG_DTYPE_BF16;
+  for (int i = 0; i < 12; ++i) op.in[i] = -1;
+  for (int i = 0; i < 4; ++i) op.out[i] = -1;
+  op.in[0] = in_partial;
+  op.in[3] = ring_buf;
+  op.in[4] = doorbell_buf;
+  op.in[5] = rank_tokens_buf;
+  op.out[0] = out_combined;
+  op.u[0] = crossing_id;
+  op.u[1] = max_tokens;
+  op.u[2] = hidden_dim;
+  op.u[3] = topk;
+  op.u[4] = wire_mode;
+  op.u[5] = concurrent;
+  op.u[6] = ep_size;
+  return mesh_graph_add_op(g, &op);
+}
+
+int mesh_graph_add_hier_softmax_reduce(
+    mesh_graph_t *g, uint32_t rows, uint32_t head_dim, uint32_t wire_mode,
+    uint32_t is_lse_base_on_e, uint32_t concurrent, uint32_t crossing_id, uint32_t cp_size,
+    int32_t in_local_o, int32_t in_local_lse, int32_t in_peer_o, int32_t in_peer_lse,
+    int32_t ring_buf, int32_t doorbell_buf,
+    int32_t out_o, int32_t out_lse) {
+  struct mesh_graph_op op{};
+  op.kind = MG_OP_HIER_SOFTMAX_REDUCE;
+  op.dtype = MG_DTYPE_BF16;
+  for (int i = 0; i < 12; ++i) op.in[i] = -1;
+  for (int i = 0; i < 4; ++i) op.out[i] = -1;
+  op.in[0] = in_local_o;
+  op.in[1] = in_local_lse;
+  op.in[2] = in_peer_o;
+  op.in[3] = in_peer_lse;
+  op.in[4] = ring_buf;
+  op.in[5] = doorbell_buf;
+  op.out[0] = out_o;
+  op.out[1] = out_lse;
+  op.u[0] = rows;
+  op.u[1] = head_dim;
+  op.u[2] = wire_mode;
+  op.u[3] = is_lse_base_on_e;
+  op.u[4] = concurrent;
+  op.u[5] = crossing_id;
+  op.u[6] = cp_size ? cp_size : 1u;
+  return mesh_graph_add_op(g, &op);
+}
+
+int mg_graph_add_ep_rdma_dispatch(
+    mg_graph_t *g, uint32_t crossing_id, uint32_t max_tokens, uint32_t hidden_dim,
+    uint32_t topk, uint32_t wire_mode, uint32_t concurrent, uint32_t ep_size,
+    int32_t in_a1q, int32_t in_topk_weights, int32_t in_topk_ids,
+    int32_t ring_buf, int32_t doorbell_buf, int32_t rank_tokens_buf,
+    int32_t out_a1q, int32_t out_topk_weights, int32_t out_topk_ids) {
+  return mesh_graph_add_ep_rdma_dispatch(
+      g, crossing_id, max_tokens, hidden_dim, topk, wire_mode, concurrent, ep_size,
+      in_a1q, in_topk_weights, in_topk_ids, ring_buf, doorbell_buf, rank_tokens_buf,
+      out_a1q, out_topk_weights, out_topk_ids);
+}
+
+int mg_graph_add_ep_rdma_combine(
+    mg_graph_t *g, uint32_t crossing_id, uint32_t max_tokens, uint32_t hidden_dim,
+    uint32_t topk, uint32_t wire_mode, uint32_t concurrent, uint32_t ep_size,
+    int32_t in_partial, int32_t ring_buf, int32_t doorbell_buf, int32_t rank_tokens_buf,
+    int32_t out_combined) {
+  return mesh_graph_add_ep_rdma_combine(
+      g, crossing_id, max_tokens, hidden_dim, topk, wire_mode, concurrent, ep_size,
+      in_partial, ring_buf, doorbell_buf, rank_tokens_buf, out_combined);
+}
+
+int mg_graph_add_hier_softmax_reduce(
+    mg_graph_t *g, uint32_t rows, uint32_t head_dim, uint32_t wire_mode,
+    uint32_t is_lse_base_on_e, uint32_t concurrent, uint32_t crossing_id, uint32_t cp_size,
+    int32_t in_local_o, int32_t in_local_lse, int32_t in_peer_o, int32_t in_peer_lse,
+    int32_t ring_buf, int32_t doorbell_buf,
+    int32_t out_o, int32_t out_lse) {
+  return mesh_graph_add_hier_softmax_reduce(
+      g, rows, head_dim, wire_mode, is_lse_base_on_e, concurrent, crossing_id, cp_size,
+      in_local_o, in_local_lse, in_peer_o, in_peer_lse, ring_buf, doorbell_buf, out_o, out_lse);
+}
+
+int mg_cp_softmax_merge_local(
+    mesh_graph_t *g, uint32_t rows, uint32_t head_dim, uint32_t wire_mode,
+    uint32_t is_lse_base_on_e,
+    const void *local_o_bf16, const float *local_lse_f32,
+    const void *peer_o_wire, const float *peer_lse_f32,
+    void *out_o_bf16, float *out_lse_f32, double *out_gpu_ms) {
+  if (!rows || !head_dim || !hier_softmax_wire_valid(wire_mode) || is_lse_base_on_e > 1u ||
+      !local_o_bf16 || !local_lse_f32 || !peer_o_wire || !peer_lse_f32 ||
+      !out_o_bf16 || !out_lse_f32 || head_dim > UINT32_MAX - 63u) {
+    return -EINVAL;
+  }
+  @autoreleasepool {
+    SharedMetalCtx &sc = shared_metal();
+    if (!init_shared_metal(sc)) return -EIO;
+    id<MTLDevice> dev = g ? g->dev : sc.dev;
+    id<MTLCommandQueue> q = g ? g->q : sc.q;
+    id<MTLLibrary> lib = g ? g->lib_core : sc.lib_core;
+
+    id<MTLComputePipelineState> pso = nil;
+    if (g) {
+      pso = get_pso(g, lib, "mg_hier_softmax_reduce");
+    } else {
+      NSError *err = nil;
+      id<MTLFunction> fn = [lib newFunctionWithName:@"mg_hier_softmax_reduce"];
+      if (!fn) return -ENOENT;
+      pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    }
+    if (!pso) return -EIO;
+
+    const uint64_t o_bytes = uint64_t(rows) * head_dim * 2ull;
+    const uint64_t lse_bytes = uint64_t(rows) * 4ull;
+    const uint64_t peer_row_b = hier_softmax_peer_row_bytes(head_dim, wire_mode);
+    const uint64_t peer_o_bytes = uint64_t(rows) * peer_row_b;
+
+    id<MTLBuffer> b_lo = [dev newBufferWithBytes:local_o_bf16 length:o_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_ll = [dev newBufferWithBytes:local_lse_f32 length:lse_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_po = [dev newBufferWithBytes:peer_o_wire length:peer_o_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_pl = [dev newBufferWithBytes:peer_lse_f32 length:lse_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_oo = [dev newBufferWithLength:o_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_ol = [dev newBufferWithLength:lse_bytes options:MTLResourceStorageModeShared];
+    if (!b_lo || !b_ll || !b_po || !b_pl || !b_oo || !b_ol) return -ENOMEM;
+
+    HierSoftmaxConfig cfg{rows, head_dim, wire_mode, is_lse_base_on_e, static_cast<uint32_t>(peer_row_b), 1u};
+    const uint32_t blocks = (head_dim + 63u) / 64u;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:b_lo offset:0 atIndex:0];
+    [enc setBuffer:b_ll offset:0 atIndex:1];
+    [enc setBuffer:b_po offset:0 atIndex:2];
+    [enc setBuffer:b_pl offset:0 atIndex:3];
+    [enc setBuffer:b_oo offset:0 atIndex:4];
+    [enc setBuffer:b_ol offset:0 atIndex:5];
+    [enc setBytes:&cfg length:sizeof(cfg) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(blocks, rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (out_gpu_ms) {
+      *out_gpu_ms = (cb.GPUEndTime > cb.GPUStartTime) ? (cb.GPUEndTime - cb.GPUStartTime) * 1e3 : 0.0;
+    }
+    memcpy(out_o_bf16, [b_oo contents], o_bytes);
+    memcpy(out_lse_f32, [b_ol contents], lse_bytes);
+    return 0;
+  }
+}
+
+int mg_wire_codec_roundtrip_local(
+    mesh_graph_t *g, uint32_t rows, uint32_t hidden_dim, uint32_t wire_mode,
+    const void *src_bf16, void *wire_out, uint64_t wire_cap_bytes,
+    void *dst_bf16, uint64_t *out_wire_bytes, double *out_gpu_ms) {
+  if (!rows || !hidden_dim || !gather_wire(static_cast<int>(wire_mode)) ||
+      !src_bf16 || !dst_bf16 || hidden_dim > UINT32_MAX - 63u) {
+    return -EINVAL;
+  }
+  @autoreleasepool {
+    SharedMetalCtx &sc = shared_metal();
+    if (!init_shared_metal(sc)) return -EIO;
+    id<MTLDevice> dev = g ? g->dev : sc.dev;
+    id<MTLCommandQueue> q = g ? g->q : sc.q;
+    id<MTLLibrary> lib = g ? g->lib_core : sc.lib_core;
+
+    id<MTLComputePipelineState> pso_pack = nil;
+    id<MTLComputePipelineState> pso_unpack = nil;
+    if (g) {
+      pso_pack = get_pso(g, lib, "mg_ep_pack");
+      pso_unpack = get_pso(g, lib, "mg_ep_unpack");
+    } else {
+      NSError *err = nil;
+      id<MTLFunction> fn_p = [lib newFunctionWithName:@"mg_ep_pack"];
+      id<MTLFunction> fn_u = [lib newFunctionWithName:@"mg_ep_unpack"];
+      if (!fn_p || !fn_u) return -ENOENT;
+      pso_pack = [dev newComputePipelineStateWithFunction:fn_p error:&err];
+      pso_unpack = [dev newComputePipelineStateWithFunction:fn_u error:&err];
+    }
+    if (!pso_pack || !pso_unpack) return -EIO;
+
+    const uint64_t row_b = hier_softmax_peer_row_bytes(hidden_dim, wire_mode);
+    const uint64_t wire_bytes = uint64_t(rows) * row_b;
+    const uint64_t act_bytes = uint64_t(rows) * hidden_dim * 2ull;
+    if (wire_out && wire_cap_bytes < wire_bytes) return -EINVAL;
+
+    id<MTLBuffer> b_src = [dev newBufferWithBytes:src_bf16 length:act_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_ring = [dev newBufferWithLength:std::max<uint64_t>(wire_bytes, 64ull) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_dst = [dev newBufferWithLength:act_bytes options:MTLResourceStorageModeShared];
+    if (!b_src || !b_ring || !b_dst) return -ENOMEM;
+
+    EpConfig cfg{};
+    cfg.dim = hidden_dim;
+    cfg.topk = 0u;
+    cfg.mode = wire_mode;
+    cfg.ranks = 1u;
+    cfg.me = 0u;
+    cfg.combine = 0u;
+    cfg.row_bytes = static_cast<uint32_t>(row_b);
+    cfg.offsets[0] = 0u;
+    cfg.offsets[1] = rows;
+
+    const uint32_t blocks = (hidden_dim + 63u) / 64u;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso_pack];
+    [enc setBuffer:b_src offset:0 atIndex:0];
+    [enc setBuffer:b_src offset:0 atIndex:1];
+    [enc setBuffer:b_src offset:0 atIndex:2];
+    [enc setBuffer:b_ring offset:0 atIndex:3];
+    [enc setBytes:&cfg length:sizeof(cfg) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(blocks, rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    id<MTLResource> res = b_ring;
+    [enc memoryBarrierWithResources:&res count:1];
+    [enc setComputePipelineState:pso_unpack];
+    [enc setBuffer:b_ring offset:0 atIndex:0];
+    [enc setBuffer:b_src offset:0 atIndex:1];
+    [enc setBuffer:b_dst offset:0 atIndex:2];
+    [enc setBuffer:b_dst offset:0 atIndex:3];
+    [enc setBuffer:b_dst offset:0 atIndex:4];
+    [enc setBytes:&cfg length:sizeof(cfg) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(blocks, rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (out_gpu_ms) {
+      *out_gpu_ms = (cb.GPUEndTime > cb.GPUStartTime) ? (cb.GPUEndTime - cb.GPUStartTime) * 1e3 : 0.0;
+    }
+    if (out_wire_bytes) *out_wire_bytes = wire_bytes;
+    if (wire_out) memcpy(wire_out, [b_ring contents], wire_bytes);
+    memcpy(dst_bf16, [b_dst contents], act_bytes);
+    return 0;
+  }
 }
 
 int mesh_graph_compile(mesh_graph_t *g) {
@@ -8018,6 +8692,11 @@ int mesh_graph_compile(mesh_graph_t *g) {
   @autoreleasepool {
     if (std::any_of(g->ops.begin(), g->ops.end(), [](const auto &op) { return ep_opcode(op.kind); })) {
       for (const char *name : {"mg_ep_pack", "mg_ep_unpack", "mg_ep_send_pages", "mg_ep_land", "mg_ep_doorbell"})
+        if (!get_pso(g, g->lib_core, name)) return -EIO;
+    }
+    if (std::any_of(g->ops.begin(), g->ops.end(),
+                    [](const auto &op) { return op.kind == MG_OP_HIER_SOFTMAX_REDUCE; })) {
+      for (const char *name : {"mg_hier_softmax_reduce", "mg_hier_softmax_lse_update"})
         if (!get_pso(g, g->lib_core, name)) return -EIO;
     }
     size_t max_sdpa = 0;
@@ -8039,7 +8718,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
       uint32_t total_tx_pages = 0;
       uint32_t total_land_idx = 0;
       for (auto &c : g->crossings) {
-        if (!c.ep_crossing && c.wire_mode == MG_WIRE_HAD6_PK) {
+        if (!c.ep_crossing && (c.wire_mode == MG_WIRE_HAD6_PK || c.wire_mode == MG_WIRE_NVFP4_PK)) {
           c.decoded_sum = [g->dev newBufferWithLength:NSUInteger(c.n_elems)*2 options:MTLResourceStorageModePrivate];
           if (!c.decoded_sum) return -ENOMEM;
         }

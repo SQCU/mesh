@@ -802,6 +802,8 @@ def test_bind_lib_symbols_and_capture_skips_compaction(
         sm120_ep_ipc_combine_wait_scatter_add_had6_pk=SimpleNamespace(),
         sm120_ep_ipc_compact_peer_mask=SimpleNamespace(),
         sm120_ep_ipc_scatter_add_bf16=SimpleNamespace(),
+        sm120_ep_ipc_dispatch_push_had6_pk=SimpleNamespace(),
+        sm120_ep_ipc_dispatch_wait_decode_had6_pk=SimpleNamespace(),
     )
     _bind_lib_symbols(dummy)  # type: ignore[arg-type]
     assert len(dummy.sm120_ep_ipc_dispatch_gather_push_4.argtypes) == 24
@@ -813,6 +815,8 @@ def test_bind_lib_symbols_and_capture_skips_compaction(
     assert len(dummy.sm120_ep_ipc_combine_wait_scatter_add_had6_pk.argtypes) == 8
     assert len(dummy.sm120_ep_ipc_compact_peer_mask.argtypes) == 9
     assert len(dummy.sm120_ep_ipc_scatter_add_bf16.argtypes) == 6
+    assert len(dummy.sm120_ep_ipc_dispatch_push_had6_pk.argtypes) == 16
+    assert len(dummy.sm120_ep_ipc_dispatch_wait_decode_had6_pk.argtypes) == 7
 
     # Simulate CUDA stream capture check bypassing compaction cleanly
     mgr0, mgr1 = MeshIpcP2pEpAll2AllManager.create_cpu_pair(
@@ -1281,3 +1285,273 @@ def test_enable_peer_compaction_auto_gating_and_explicit_overrides(
     mgr_on1.destroy()
     mgr_off0.destroy()
     mgr_off1.destroy()
+
+
+@pytest.mark.parametrize("use_monolithic", (False, True))
+def test_prepare_commutes_nvfp4_quant_before_dispatch_and_rank_symmetric_gating(
+    use_monolithic: bool,
+) -> None:
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEQuantConfig,
+        FusedMoEQuantDesc,
+    )
+
+    hidden = 256
+    num_experts = 16
+    topk = 4
+    # Skewed ranks: m0=20 <= 96 and m1=80 <= 96, but sum(sizes)=100 > 96!
+    # Both ranks MUST agree to commute NVFP4 quant before dispatch.
+    skewed_large = [20, 80]
+    skewed_small = [20, 40]  # sum=60 <= 96 -> both stay BF16!
+    active_sizes = list(skewed_large)
+
+    mgr0, mgr1 = MeshIpcP2pEpAll2AllManager.create_cpu_pair(
+        max_tokens=256,
+        max_hidden_bytes=hidden * 2,
+        dp_world_size=2,
+        nvfp4_dispatch_min_m_post=96,
+        sizes_provider=lambda _n: list(active_sizes),
+    )
+    moe_cfg = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(ep_size=2, is_sequence_parallel=False)
+    )
+    pf0 = build_moe_prepare_finalize(moe_cfg, None, None, mgr0, use_monolithic)
+    pf1 = build_moe_prepare_finalize(moe_cfg, None, None, mgr1, use_monolithic)
+
+    packed_prog = SimpleNamespace(
+        pack=lambda a: (
+            a.view(torch.uint8)[:, : hidden // 2].contiguous(),
+            [a.view(torch.uint8)[:, : hidden // 16].contiguous()],
+        ),
+        prepare_scales=lambda scales: scales[0].view(torch.float8_e4m3fn),
+    )
+    nvfp4_desc = FusedMoEQuantDesc(dtype="nvfp4")
+    qcfg_nvfp4 = FusedMoEQuantConfig(
+        _a1=nvfp4_desc,
+        _a2=nvfp4_desc,
+        _w1=nvfp4_desc,
+        _w2=nvfp4_desc,
+        activation_program=packed_prog,
+    )
+    assert qcfg_nvfp4.use_nvfp4_w4a4 is True
+
+    gen = torch.Generator().manual_seed(2027 + int(use_monolithic))
+    m0, m1 = skewed_large
+    x0 = torch.randn((m0, hidden), dtype=torch.bfloat16, generator=gen)
+    x1 = torch.randn((m1, hidden), dtype=torch.bfloat16, generator=gen)
+
+    if use_monolithic:
+        rl0 = torch.randn((m0, num_experts), dtype=torch.float32, generator=gen)
+        rl1 = torch.randn((m1, num_experts), dtype=torch.float32, generator=gen)
+        r0, r1 = _run_two_ranks(
+            lambda: pf0.prepare(x0, rl0, qcfg_nvfp4, defer_input_quant=True),
+            lambda: pf1.prepare(x1, rl1, qcfg_nvfp4, defer_input_quant=True),
+        )
+        a0_out, s0_out, _ = r0
+        a1_out, s1_out, _ = r1
+    else:
+        tw0 = torch.rand((m0, topk), dtype=torch.float32, generator=gen)
+        tw1 = torch.rand((m1, topk), dtype=torch.float32, generator=gen)
+        ti0 = torch.randint(0, num_experts, (m0, topk), dtype=torch.int64)
+        ti1 = torch.randint(0, num_experts, (m1, topk), dtype=torch.int64)
+        r0, r1 = _run_two_ranks(
+            lambda: pf0.prepare(
+                x0, tw0, ti0, num_experts, None, False, qcfg_nvfp4, True
+            ),
+            lambda: pf1.prepare(
+                x1, tw1, ti1, num_experts, None, False, qcfg_nvfp4, True
+            ),
+        )
+        a0_out, s0_out = r0[0], r0[1]
+        a1_out, s1_out = r1[0], r1[1]
+
+    exp_a = torch.cat(
+        [
+            x0.view(torch.uint8)[:, : hidden // 2],
+            x1.view(torch.uint8)[:, : hidden // 2],
+        ],
+        dim=0,
+    )
+    exp_s = torch.cat(
+        [
+            x0.view(torch.uint8)[:, : hidden // 16],
+            x1.view(torch.uint8)[:, : hidden // 16],
+        ],
+        dim=0,
+    )
+    for mgr, a_out, s_out in ((mgr0, a0_out, s0_out), (mgr1, a1_out, s1_out)):
+        assert mgr.last_dispatch_quant_commuted is True
+        assert mgr.last_dispatch_codec_used == "nvfp4_wire_v1"
+        assert a_out.dtype == torch.uint8
+        assert torch.equal(a_out, exp_a)
+        assert s_out is not None
+        assert torch.equal(s_out.view(torch.uint8), exp_s)
+        assert mgr.last_dispatch_wire_bytes < mgr.last_dispatch_bf16_baseline_bytes
+
+    # Below threshold (sum(sizes)=60 <= 96): both ranks stay BF16!
+    active_sizes[:] = skewed_small
+    sm0, sm1 = skewed_small
+    sx0 = torch.randn((sm0, hidden), dtype=torch.bfloat16, generator=gen)
+    sx1 = torch.randn((sm1, hidden), dtype=torch.bfloat16, generator=gen)
+    if use_monolithic:
+        srl0 = torch.randn((sm0, num_experts), dtype=torch.float32, generator=gen)
+        srl1 = torch.randn((sm1, num_experts), dtype=torch.float32, generator=gen)
+        sr0, sr1 = _run_two_ranks(
+            lambda: pf0.prepare(sx0, srl0, qcfg_nvfp4, defer_input_quant=True),
+            lambda: pf1.prepare(sx1, srl1, qcfg_nvfp4, defer_input_quant=True),
+        )
+        sa0, ss0 = sr0[0], sr0[1]
+        sa1, ss1 = sr1[0], sr1[1]
+    else:
+        stw0 = torch.rand((sm0, topk), dtype=torch.float32, generator=gen)
+        stw1 = torch.rand((sm1, topk), dtype=torch.float32, generator=gen)
+        sti0 = torch.randint(0, num_experts, (sm0, topk), dtype=torch.int64)
+        sti1 = torch.randint(0, num_experts, (sm1, topk), dtype=torch.int64)
+        sr0, sr1 = _run_two_ranks(
+            lambda: pf0.prepare(
+                sx0, stw0, sti0, num_experts, None, False, qcfg_nvfp4, True
+            ),
+            lambda: pf1.prepare(
+                sx1, stw1, sti1, num_experts, None, False, qcfg_nvfp4, True
+            ),
+        )
+        sa0, ss0 = sr0[0], sr0[1]
+        sa1, ss1 = sr1[0], sr1[1]
+
+    exp_bf = torch.cat([sx0, sx1], dim=0)
+    for mgr, a_out, s_out in ((mgr0, sa0, ss0), (mgr1, sa1, ss1)):
+        assert mgr.last_dispatch_quant_commuted is False
+        assert mgr.last_dispatch_codec_used == "bf16"
+        assert a_out.dtype == torch.bfloat16
+        assert s_out is None
+        assert torch.equal(a_out, exp_bf)
+
+    mgr0.destroy()
+    mgr1.destroy()
+
+
+def test_had6_pk_bf16_dispatch_threshold_snr_and_cuda_zero_alloc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hidden = 512
+    topk = 8
+    active_sizes = [8, 8]
+    mgr0, mgr1 = MeshIpcP2pEpAll2AllManager.create_cpu_pair(
+        max_tokens=128,
+        max_hidden_bytes=hidden * 2,
+        dp_world_size=2,
+        wire_codec="had_int6_pk",
+        dispatch_had6_min_m=16,
+        sizes_provider=lambda _n: list(active_sizes),
+    )
+    gen = torch.Generator().manual_seed(3031)
+
+    # 1. Below dispatch_had6_min_m (min(sizes)=8 < 16): bit-exact BF16 dispatch
+    x0_s = torch.randn((8, hidden), dtype=torch.bfloat16, generator=gen)
+    x1_s = torch.randn((8, hidden), dtype=torch.bfloat16, generator=gen)
+    w0_s = torch.rand((8, topk), dtype=torch.float32, generator=gen)
+    w1_s = torch.rand((8, topk), dtype=torch.float32, generator=gen)
+    i0_s = torch.randint(0, 16, (8, topk), dtype=torch.int64, generator=gen)
+    i1_s = torch.randint(0, 16, (8, topk), dtype=torch.int64, generator=gen)
+    d0_s, d1_s = _run_two_ranks(
+        partial(mgr0.dispatch, x0_s, w0_s, i0_s),
+        partial(mgr1.dispatch, x1_s, w1_s, i1_s),
+    )
+    assert mgr0.last_dispatch_codec_used == "bf16"
+    assert mgr1.last_dispatch_codec_used == "bf16"
+    assert torch.equal(d0_s[0], torch.cat([x0_s, x1_s], dim=0))
+    assert torch.equal(d1_s[0], torch.cat([x0_s, x1_s], dim=0))
+
+    # 2. Above dispatch_had6_min_m (skewed [32, 24], min=24 >= 16): had_int6_pk!
+    active_sizes[:] = [32, 24]
+    x0_m = torch.randn((32, hidden), dtype=torch.bfloat16, generator=gen)
+    x1_m = torch.randn((24, hidden), dtype=torch.bfloat16, generator=gen)
+    w0_m = torch.rand((32, topk), dtype=torch.float32, generator=gen)
+    w1_m = torch.rand((24, topk), dtype=torch.float32, generator=gen)
+    i0_m = torch.randint(0, 16, (32, topk), dtype=torch.int64, generator=gen)
+    i1_m = torch.randint(0, 16, (24, topk), dtype=torch.int64, generator=gen)
+    d0_m, d1_m = _run_two_ranks(
+        partial(mgr0.dispatch, x0_m, w0_m, i0_m),
+        partial(mgr1.dispatch, x1_m, w1_m, i1_m),
+    )
+    assert mgr0.last_dispatch_codec_used == "had_int6_pk"
+    assert mgr1.last_dispatch_codec_used == "had_int6_pk"
+    # Local rows are exact BF16; peer rows are FWHT-64 6-bit decoded (>28 dB SNR)
+    assert torch.equal(d0_m[0][:32], x0_m)
+    assert _compute_snr_db(x1_m, d0_m[0][32:]) > 28.0
+    assert torch.equal(d1_m[0][32:], x1_m)
+    assert _compute_snr_db(x0_m, d1_m[0][:32]) > 28.0
+    # Metadata (topk_weights & topk_ids) remain bit-exact
+    assert torch.equal(d0_m[1], torch.cat([w0_m, w1_m], dim=0))
+    assert torch.equal(d0_m[2], torch.cat([i0_m, i1_m], dim=0))
+    assert torch.equal(d1_m[1], torch.cat([w0_m, w1_m], dim=0))
+    assert torch.equal(d1_m[2], torch.cat([i0_m, i1_m], dim=0))
+    # Verify wire compression (~2.46x on hidden states)
+    meta_bytes_r0 = 32 * (topk * 4 + topk * 8)
+    hs_wire_r0 = mgr0.last_dispatch_wire_bytes - meta_bytes_r0
+    hs_bf16_r0 = 32 * hidden * 2
+    assert (hs_bf16_r0 / hs_wire_r0) == pytest.approx(128.0 / 52.0, rel=1e-4)
+
+    # 3. Verify CUDA had6_pk dispatch path makes ZERO dynamic allocations
+    mgr0._backend = "cuda"  # type: ignore[assignment]
+    local_base = int(mgr0.symm_arena.data_ptr())
+    peer_base = int(mgr0.peer_arena.data_ptr())
+    ctrl_base = int(mgr0.ctrl_local.data_ptr())
+    mgr0._local_dispatch_ptr = local_base + mgr0._layout.dispatch_offset
+    mgr0._peer_dispatch_ptr = peer_base + mgr0._layout.dispatch_offset
+    mgr0._local_dispatch_flag_ptr = local_base + mgr0._layout.dispatch_flag_offset
+    mgr0._peer_dispatch_flag_ptr = peer_base + mgr0._layout.dispatch_flag_offset
+    mgr0._dev_dispatch_seq_ptr = ctrl_base
+    monkeypatch.setattr(mgr0, "_cuda_stream_ptr", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+
+    calls: list[str] = []
+    push_args: list[tuple[int | None, ...]] = []
+    wait_args: list[tuple[int | None, ...]] = []
+
+    def _push_had6(*args) -> int:
+        calls.append("dispatch_push_had6_pk")
+        push_args.append(tuple(getattr(a, "value", a) for a in args))
+        return 0
+
+    def _wait_had6(*args) -> int:
+        calls.append("dispatch_wait_decode_had6_pk")
+        wait_args.append(tuple(getattr(a, "value", a) for a in args))
+        return 0
+
+    mgr0._lib = SimpleNamespace(  # type: ignore[assignment]
+        sm120_ep_ipc_dispatch_push_had6_pk=_push_had6,
+        sm120_ep_ipc_dispatch_wait_decode_had6_pk=_wait_had6,
+    )
+
+    empty_calls: list[Any] = []
+    cat_calls: list[Any] = []
+    orig_empty = torch.empty
+    orig_cat = torch.cat
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda *a, **kw: (empty_calls.append(a), orig_empty(*a, **kw))[1],
+    )
+    monkeypatch.setattr(
+        torch,
+        "cat",
+        lambda *a, **kw: (cat_calls.append(a), orig_cat(*a, **kw))[1],
+    )
+
+    c_hs, c_w, c_i = mgr0.dispatch(x0_m, w0_m, i0_m)
+    assert empty_calls == []
+    assert cat_calls == []
+    assert calls == ["dispatch_push_had6_pk", "dispatch_wait_decode_had6_pk"]
+    assert c_hs.shape == (56, hidden)
+    assert c_w.shape == (56, topk)
+    assert c_i.shape == (56, topk)
+    disp_lo = mgr0._local_dispatch_ptr
+    disp_hi = disp_lo + mgr0.dispatch_capacity_bytes
+    for tv in (c_hs, c_w, c_i):
+        assert disp_lo <= int(tv.data_ptr()) < disp_hi
+    # Peer wire dst & src offsets are 256B-aligned
+    assert (push_args[0][2] - mgr0._peer_dispatch_ptr) % 256 == 0
+    assert (wait_args[0][1] - mgr0._local_dispatch_ptr) % 256 == 0
+    mgr0.destroy()
+    mgr1.destroy()

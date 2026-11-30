@@ -18,9 +18,11 @@ Provides Apple Silicon M5 Ultra / Studio cluster (EP=2 and EP=4) support for:
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import math
+import os
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -31,6 +33,7 @@ from typing import Any
 
 import torch
 
+from .algebra import ALG_C1_LIFTED, RED_ONLINE_SOFTMAX_F32
 from .codec import CODEC_BF16, CODEC_HAD_INT6_PK, CODEC_HAD_INT8
 from .codec_registry import (
     ALG_C0_COMM,
@@ -64,8 +67,10 @@ from .numerics_ir import (
     MG_DTYPE_U32,
     MG_OP_ACT_WIRE_CODEC,
     MG_OP_ALLREDUCE,
+    MG_OP_EP_RDMA_DISPATCH,
     MG_WIRE_BF16,
     MG_WIRE_GATHER,
+    MG_WIRE_HAD6_PK,
     MG_WIRE_HAD8,
     MG_WIRE_HAD8_GATHER,
     IRNode,
@@ -79,9 +84,37 @@ METAL_EP_BACKEND = "metal_rdma_ep"
 METAL_EP_TRANSPORT = "/mesh0"
 METAL_EP_GROUP_NAME = "metal_rdma_ep"
 METAL_EP_OP_KIND = "metal_rdma_ep_all2all"
+METAL_CP_OP_KIND = "hier_softmax_reduce"
+METAL_CP_GROUP_NAME = "metal_rdma_cp_softmax"
 METAL_EP_DEFAULT_TARGET = "m5_ultra"
 METAL_EP_DEFAULT_PROFILE_ID = "m5_ultra_metal_msl_v1"
 SUPPORTED_EP_SIZES: tuple[int, ...] = (2, 4)
+
+MG_WIRE_NVFP4_PK = 7
+MG_OP_HIER_SOFTMAX_REDUCE = 98
+CODEC_NVFP4_PK = 11
+
+_NVFP4_E2M1_LUT: tuple[float, ...] = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+)
+
+_LIB_LOCK = threading.Lock()
+_LIB_CACHE: dict[Path, ctypes.CDLL] = {}
 
 _PING_PONG_SLOTS = 2
 _SIM_WAIT_TIMEOUT_S = 10.0
@@ -107,6 +140,179 @@ class MetalEpRdmaError(NoFeasiblePlanError, ValueError):
     """Fail-closed exception compatible with NoFeasiblePlanError and ValueError."""
 
 
+MetalEpRdmaPlanError = MetalEpRdmaError
+
+
+class MeshGraphOpStruct(ctypes.Structure):
+    """Exact ctypes mirror of ``struct mesh_graph_op`` in ``rdma/mesh-graph.h``."""
+
+    _fields_ = [
+        ("kind", ctypes.c_uint32),
+        ("dtype", ctypes.c_uint32),
+        ("in_buf", ctypes.c_int32 * 12),
+        ("out_buf", ctypes.c_int32 * 4),
+        ("u", ctypes.c_uint32 * 8),
+        ("f", ctypes.c_float * 4),
+    ]
+
+
+def _candidate_metal_graph_lib_paths(
+    lib_path: str | Path | None = None,
+) -> list[Path]:
+    if lib_path is not None:
+        return [Path(lib_path)]
+    cands: list[Path] = []
+    env_path = os.environ.get("MESH_GRAPH_LIB")
+    if env_path:
+        cands.append(Path(env_path))
+    repo_root = Path(__file__).resolve().parents[2]
+    cands.append(repo_root / "rdma" / ".build" / "libmesh-graph.dylib")
+    cands.append(repo_root / "rdma" / "libmesh-graph.dylib")
+    return cands
+
+
+def _bind_metal_graph_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
+    c_vp = ctypes.c_void_p
+    c_i32 = ctypes.c_int32
+    c_u32 = ctypes.c_uint32
+    c_u64 = ctypes.c_uint64
+    c_dbl = ctypes.c_double
+    p_op = ctypes.POINTER(MeshGraphOpStruct)
+
+    c_int = ctypes.c_int
+    specs: tuple[tuple[str, list[Any], Any], ...] = (
+        ("mesh_graph_create", [c_int, c_int, ctypes.c_char_p, c_int], c_vp),
+        ("mesh_graph_destroy", [c_vp], None),
+        ("mesh_graph_add_buffer", [c_vp, c_u64, c_int, c_vp, c_int, c_u64], c_int),
+        ("mesh_graph_import_buffer", [c_vp, c_vp, c_int], c_int),
+        ("mesh_graph_buffer_ptr", [c_vp, c_int], c_vp),
+        ("mesh_graph_add_crossing", [c_vp, c_u32, c_u32, c_int, c_int], c_int),
+        ("mesh_graph_is_supported_op", [c_u32], c_int),
+        ("mesh_graph_validate_op", [p_op], c_int),
+        ("mesh_graph_add_op", [c_vp, p_op], c_int),
+        (
+            "mesh_graph_add_ep_rdma_dispatch",
+            [c_vp, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32] + [c_i32] * 9,
+            ctypes.c_int,
+        ),
+        (
+            "mesh_graph_add_ep_rdma_combine",
+            [c_vp, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32] + [c_i32] * 5,
+            ctypes.c_int,
+        ),
+        (
+            "mesh_graph_add_hier_softmax_reduce",
+            [c_vp, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32] + [c_i32] * 8,
+            ctypes.c_int,
+        ),
+        (
+            "mg_graph_add_ep_rdma_dispatch",
+            [c_vp, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32] + [c_i32] * 9,
+            ctypes.c_int,
+        ),
+        (
+            "mg_graph_add_ep_rdma_combine",
+            [c_vp, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32] + [c_i32] * 5,
+            ctypes.c_int,
+        ),
+        (
+            "mg_graph_add_hier_softmax_reduce",
+            [c_vp, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32, c_u32] + [c_i32] * 8,
+            ctypes.c_int,
+        ),
+        (
+            "mg_cp_softmax_merge_local",
+            [
+                c_vp,
+                c_u32,
+                c_u32,
+                c_u32,
+                c_u32,
+                c_vp,
+                ctypes.POINTER(ctypes.c_float),
+                c_vp,
+                ctypes.POINTER(ctypes.c_float),
+                c_vp,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(c_dbl),
+            ],
+            ctypes.c_int,
+        ),
+        (
+            "mg_wire_codec_roundtrip_local",
+            [
+                c_vp,
+                c_u32,
+                c_u32,
+                c_u32,
+                c_vp,
+                c_vp,
+                c_u64,
+                c_vp,
+                ctypes.POINTER(c_u64),
+                ctypes.POINTER(c_dbl),
+            ],
+            ctypes.c_int,
+        ),
+        ("mesh_graph_compile", [c_vp], ctypes.c_int),
+        (
+            "mesh_graph_run",
+            [c_vp, c_u32, c_u32, ctypes.POINTER(c_i32), c_u32, ctypes.POINTER(c_dbl)],
+            c_dbl,
+        ),
+        ("mesh_graph_run_fused", [c_vp, c_u32, c_u32, ctypes.POINTER(c_dbl)], c_dbl),
+        ("mesh_graph_submit_step", [c_vp, c_u32], c_vp),
+        ("mesh_graph_wait_step", [c_vp], None),
+        ("mesh_graph_barrier", [c_vp], ctypes.c_int),
+        ("mesh_graph_node_id", [c_vp], c_u32),
+        ("mesh_graph_transient_bytes", [c_vp, ctypes.POINTER(c_u64)], c_u64),
+        (
+            "mesh_graph_stats",
+            [c_vp, ctypes.POINTER(c_u32), ctypes.POINTER(c_u32), ctypes.POINTER(c_u32)],
+            c_u32,
+        ),
+    )
+
+    missing: list[str] = []
+    for sym, argtypes, restype in specs:
+        fn = getattr(lib, sym, None)
+        if fn is None:
+            missing.append(sym)
+            continue
+        fn.argtypes = argtypes
+        fn.restype = restype
+    if missing:
+        raise MetalEpRdmaPlanError(
+            f"libmesh-graph.dylib is missing required C-ABI symbols: {missing}"
+        )
+    return lib
+
+
+def load_metal_graph_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:
+    """Locate, load, and bind ``libmesh-graph.dylib``, failing closed if absent."""
+    candidates = _candidate_metal_graph_lib_paths(lib_path)
+    chosen = next((p.resolve() for p in candidates if p.is_file()), None)
+    if chosen is None:
+        searched = ", ".join(str(p) for p in candidates)
+        raise MetalEpRdmaPlanError(
+            "Missing compiled Metal 4 graph library libmesh-graph.dylib; "
+            f"searched [{searched}]. Build with "
+            "`make -C rdma .build/libmesh-graph.dylib`."
+        )
+    with _LIB_LOCK:
+        cached = _LIB_CACHE.get(chosen)
+        if cached is None:
+            try:
+                raw_lib = ctypes.CDLL(str(chosen))
+            except OSError as exc:
+                raise MetalEpRdmaPlanError(
+                    f"Failed to load Metal 4 graph library {chosen}: {exc}"
+                ) from exc
+            cached = _bind_metal_graph_symbols(raw_lib)
+            _LIB_CACHE[chosen] = cached
+        return cached
+
+
 @dataclass(frozen=True)
 class MetalWireCodecSpec:
     """Physical layout, ABI IDs, and quality specs for a Metal /mesh0 wire codec."""
@@ -126,6 +332,10 @@ class MetalWireCodecSpec:
     @property
     def compression_ratio(self) -> float:
         return 16.0 / self.bpe
+
+    @property
+    def bytes_per_elem(self) -> float:
+        return self.bpe / 8.0
 
 
 METAL_WIRE_CODEC_SPECS: dict[str, MetalWireCodecSpec] = {
@@ -168,6 +378,19 @@ METAL_WIRE_CODEC_SPECS: dict[str, MetalWireCodecSpec] = {
         snr_db=32.5,
         lossless=False,
     ),
+    "nvfp4_wire_v1": MetalWireCodecSpec(
+        name="nvfp4_wire_v1",
+        canonical_id="nvfp4_wire_v1",
+        storage_codec=StorageCodec.NVFP4,
+        wire_codec_id=CODEC_NVFP4_PK,
+        wire_mode=MG_WIRE_NVFP4_PK,
+        bpe=4.5,
+        block_elems=16,
+        block_bytes=9,
+        kl_ref=0.00850,
+        snr_db=19.5,
+        lossless=False,
+    ),
 }
 
 SUPPORTED_WIRE_CODECS: frozenset[str] = frozenset(METAL_WIRE_CODEC_SPECS.keys())
@@ -178,6 +401,9 @@ _CANONICAL_TO_WIRE_NAME: dict[str, str] = {
     "had_int8_wire_v1": "had_int8",
     "had_int6_pk": "had_int6_pk",
     "had_int6_wire_v1": "had_int6_pk",
+    "nvfp4_wire_v1": "nvfp4_wire_v1",
+    "nvfp4_pk": "nvfp4_wire_v1",
+    "nvfp4": "nvfp4_wire_v1",
 }
 
 _RUNTIME_WIRE_MODE_ALIASES: dict[str, frozenset[str | int]] = {
@@ -193,7 +419,10 @@ _RUNTIME_WIRE_MODE_ALIASES: dict[str, frozenset[str | int]] = {
         }
     ),
     "had_int6_pk": frozenset(
-        {"had_int6_pk", "had_int6_wire_v1", "had6", "had6g"}
+        {"had_int6_pk", "had_int6_wire_v1", "had6", "had6g", MG_WIRE_HAD6_PK}
+    ),
+    "nvfp4_wire_v1": frozenset(
+        {"nvfp4_wire_v1", "nvfp4_pk", "nvfp4", MG_WIRE_NVFP4_PK}
     ),
 }
 
@@ -270,6 +499,11 @@ def _resolve_admitted_node_codec(
             ("had_int8_w66b64_v1", ExecCodomain.MPP_I8),
             ("had_int8_w66b64_v1", ExecCodomain.SIMD_GEMV),
         )
+    elif spec.name == "nvfp4_wire_v1":
+        cands = (
+            ("nvfp4_w_v1", ExecCodomain.SIMD_GEMV),
+            ("nvfp4_w_v1", ExecCodomain.MPP_F16),
+        )
     else:
         cands = (
             ("had_int6_wire_v1", ExecCodomain.MPP_I8),
@@ -307,6 +541,8 @@ def _compute_metal_arena_layout(
     spec: MetalWireCodecSpec,
 ) -> _MetalArenaLayout:
     act_row_bytes = _wire_row_bytes(hidden_dim, spec)
+    if spec.name == "nvfp4_wire_v1":
+        act_row_bytes = max(act_row_bytes, (_align_up(hidden_dim, 64) // 64) * 36)
     # Routing metadata per token: topk f32 weights + topk i64 ids + u32 token header
     meta_row_bytes = topk * 4 + topk * 8 + 4
     dispatch_slot_raw = max_tokens * (act_row_bytes + meta_row_bytes)
@@ -817,6 +1053,48 @@ class MetalRdmaEpLoweringSpec:
     plan_digest: str
 
 
+@dataclass(frozen=True)
+class MetalHierSoftmaxDescriptor:
+    """Compiler lowering descriptor for ``MG_OP_HIER_SOFTMAX_REDUCE`` on Metal 4."""
+
+    rows: int
+    head_dim: int
+    wire_codec: str
+    wire_mode: int
+    is_lse_base_on_e: bool
+    cp_size: int
+    concurrent: bool
+    peer_row_bytes: int
+    wire_compression_ratio: float
+    transport: str
+    page_align_bytes: int
+    ping_pong_slots: int
+    buffers: tuple[MetalRdmaBufferSpec, ...]
+    crossing: MetalRdmaCrossingSpec
+    shared_events: tuple[MetalSharedEventEdge, ...]
+    ring_schedule: MetalRdmaRingSchedule
+    plan_digest: str
+    op_kind: str = METAL_CP_OP_KIND
+    opcode: int = MG_OP_HIER_SOFTMAX_REDUCE
+
+
+@dataclass(frozen=True)
+class MetalEpRdmaDescriptor:
+    """Unified Metal 4 /mesh0 RDMA compiler descriptor (EP dispatch/combine & CP)."""
+
+    op_kind: str
+    opcode: int
+    wire_codec: str
+    wire_mode: int
+    bytes_per_elem: float
+    wire_compression_ratio: float
+    transport: str
+    shared_events: tuple[MetalSharedEventEdge, ...]
+    plan_digest: str
+    ep_lowering: MetalRdmaEpLoweringSpec | None = None
+    hier_softmax: MetalHierSoftmaxDescriptor | None = None
+
+
 def _select_topology_nodes(
     topology: TopologyGraph, ep_size: int, ranks: Sequence[Any] | None
 ) -> tuple[Any, ...]:
@@ -1134,6 +1412,462 @@ def emit_metal_ep_rdma_ops(
     )
 
 
+def _native_wire_mode_for_spec(spec: MetalWireCodecSpec) -> int:
+    if spec.name == "bf16":
+        return MG_WIRE_GATHER
+    if spec.name == "had_int8":
+        return MG_WIRE_HAD8_GATHER
+    if spec.name == "had_int6_pk":
+        return MG_WIRE_HAD6_PK
+    return MG_WIRE_NVFP4_PK
+
+
+def _native_peer_row_bytes(head_dim: int, spec: MetalWireCodecSpec) -> int:
+    if spec.name == "bf16":
+        return head_dim * 2
+    blocks64 = _align_up(head_dim, 64) // 64
+    if spec.name == "had_int8":
+        return blocks64 * 68
+    if spec.name == "had_int6_pk":
+        return blocks64 * 52
+    return blocks64 * 36
+
+
+def build_metal_hier_softmax_compiled_plan(
+    *,
+    rows: int = 256,
+    head_dim: int = 128,
+    cp_size: int = 2,
+    wire_codec: str = "bf16",
+    is_lse_base_on_e: bool = True,
+    concurrent: bool = True,
+    scope_id: str = METAL_CP_GROUP_NAME,
+    stream_key: str = "cp_tb5_rdma",
+    target: str = METAL_EP_DEFAULT_TARGET,
+    profile_id: str | None = None,
+    digest: str = "",
+) -> CompiledOpPlan:
+    """Build and verify an Entry-B ``CompiledOpPlan`` for ``hier_softmax_reduce``.
+
+    Encodes empty-partition-safe ``ALG_C1_LIFTED`` (``RED_ONLINE_SOFTMAX_F32``)
+    online-softmax merge on Metal 4 ``/mesh0`` with 16 KiB-aligned 2-slot
+    ping-pong ``P2P_VISIBLE`` staging and ``MTLSharedEvent`` overlap certs.
+    """
+    _validate_positive_int(rows, "rows")
+    _validate_positive_int(head_dim, "head_dim")
+    _validate_positive_int(cp_size, "cp_size")
+    if isinstance(is_lse_base_on_e, int) and not isinstance(is_lse_base_on_e, bool):
+        is_lse_base_on_e = bool(is_lse_base_on_e)
+    spec = get_metal_wire_codec_spec(wire_codec)
+    eff_profile = (
+        profile_id if profile_id is not None else _default_profile_for_target(target)
+    )
+    native_wm = _native_wire_mode_for_spec(spec)
+    peer_row_b = _native_peer_row_bytes(head_dim, spec)
+    o_slot_bytes = _align_up(rows * peer_row_b, METAL_RDMA_PAGE_BYTES)
+    lse_slot_bytes = _align_up(rows * 4, METAL_RDMA_PAGE_BYTES)
+    cp_o_bytes = _PING_PONG_SLOTS * o_slot_bytes
+    cp_lse_bytes = _PING_PONG_SLOTS * lse_slot_bytes
+    doorbell_bytes = METAL_RDMA_PAGE_BYTES
+    total_bytes = cp_o_bytes + cp_lse_bytes + doorbell_bytes
+
+    slots = (
+        WorkspaceSlotSpec(
+            slot_id=0,
+            byte_offset=0,
+            nbytes=cp_o_bytes,
+            align=METAL_RDMA_PAGE_BYTES,
+            value_names=("cp_o_buf",),
+            mem_scope=MemScope.P2P_VISIBLE,
+        ),
+        WorkspaceSlotSpec(
+            slot_id=1,
+            byte_offset=cp_o_bytes,
+            nbytes=cp_lse_bytes,
+            align=METAL_RDMA_PAGE_BYTES,
+            value_names=("cp_lse_buf",),
+            mem_scope=MemScope.P2P_VISIBLE,
+        ),
+        WorkspaceSlotSpec(
+            slot_id=2,
+            byte_offset=cp_o_bytes + cp_lse_bytes,
+            nbytes=doorbell_bytes,
+            align=METAL_RDMA_PAGE_BYTES,
+            value_names=("doorbell_buf",),
+            mem_scope=MemScope.P2P_VISIBLE,
+        ),
+    )
+    escaped = ("local_o", "local_lse", "peer_o", "peer_lse", "out_o", "out_lse")
+    workspace_plan = ScopedWorkspacePlan(
+        scope_id=scope_id,
+        stream_key=stream_key,
+        capture_safe=False,
+        total_bytes=total_bytes,
+        slots=slots,
+        escaped_values=escaped,
+    )
+
+    o_bytes = rows * head_dim * 2
+    lse_bytes = rows * 4
+    values: dict[str, IRValue] = {
+        "local_o": IRValue(
+            "local_o",
+            (rows, head_dim),
+            MG_DTYPE_BF16,
+            o_bytes,
+            is_persistent=True,
+            domain=DataDomain.RESIDUAL_ACT,
+            mem_scope=MemScope.LOCAL_HBM,
+        ),
+        "local_lse": IRValue(
+            "local_lse",
+            (rows,),
+            MG_DTYPE_F32,
+            lse_bytes,
+            is_persistent=True,
+            domain=DataDomain.RESIDUAL_ACT,
+            mem_scope=MemScope.LOCAL_HBM,
+        ),
+        "peer_o": IRValue(
+            "peer_o",
+            (rows, peer_row_b),
+            MG_DTYPE_U32,
+            rows * peer_row_b,
+            is_persistent=True,
+            domain=DataDomain.WIRE_COMM,
+            storage_codec=spec.storage_codec,
+            mem_scope=MemScope.LOCAL_HBM,
+            codec_id=spec.canonical_id,
+        ),
+        "peer_lse": IRValue(
+            "peer_lse",
+            (rows,),
+            MG_DTYPE_F32,
+            lse_bytes,
+            is_persistent=True,
+            domain=DataDomain.WIRE_COMM,
+            mem_scope=MemScope.LOCAL_HBM,
+        ),
+        "cp_o_buf": IRValue(
+            "cp_o_buf",
+            (cp_o_bytes,),
+            MG_DTYPE_U32,
+            cp_o_bytes,
+            buf_kind=MG_BUF_TRANSIENT,
+            domain=DataDomain.WIRE_COMM,
+            storage_codec=spec.storage_codec,
+            mem_scope=MemScope.P2P_VISIBLE,
+            codec_id=spec.canonical_id,
+        ),
+        "cp_lse_buf": IRValue(
+            "cp_lse_buf",
+            (cp_lse_bytes // 4,),
+            MG_DTYPE_F32,
+            cp_lse_bytes,
+            buf_kind=MG_BUF_TRANSIENT,
+            domain=DataDomain.WIRE_COMM,
+            mem_scope=MemScope.P2P_VISIBLE,
+        ),
+        "doorbell_buf": IRValue(
+            "doorbell_buf",
+            (doorbell_bytes // 4,),
+            MG_DTYPE_U32,
+            doorbell_bytes,
+            buf_kind=MG_BUF_TRANSIENT,
+            domain=DataDomain.WIRE_COMM,
+            mem_scope=MemScope.P2P_VISIBLE,
+        ),
+        "out_o": IRValue(
+            "out_o",
+            (rows, head_dim),
+            MG_DTYPE_BF16,
+            o_bytes,
+            is_persistent=True,
+            domain=DataDomain.RESIDUAL_ACT,
+            mem_scope=MemScope.LOCAL_HBM,
+        ),
+        "out_lse": IRValue(
+            "out_lse",
+            (rows,),
+            MG_DTYPE_F32,
+            lse_bytes,
+            is_persistent=True,
+            domain=DataDomain.RESIDUAL_ACT,
+            mem_scope=MemScope.LOCAL_HBM,
+        ),
+    }
+
+    node_numerics = (
+        NumericsContract.BIT_EXACT
+        if spec.lossless
+        else NumericsContract.APPROX_VARIANT
+    )
+    witness = EquivalenceWitness(
+        kind="weak_bisim" if spec.lossless else "approx_variant",
+        rule="unify_c1_lifted_softmax_tree",
+        achieved_snr_db=spec.snr_db,
+        eps_kl=spec.kl_ref,
+        avg_bpe=spec.bpe,
+    )
+    admitted_cid, admitted_ec = _resolve_admitted_node_codec(spec, target)
+    sync_cert = {
+        "uniform_barrier_ok": True,
+        "rank_pairing_ok": True,
+        "sync_mode": _SYNC_MODE,
+        "retire_verified": True,
+        "comm_group": METAL_CP_GROUP_NAME,
+        "transport": METAL_EP_TRANSPORT,
+        "scope": "mtl_shared_event_mesh0_doorbell",
+        "ping_pong_slots": _PING_PONG_SLOTS,
+        "page_align_bytes": METAL_RDMA_PAGE_BYTES,
+    }
+    eff_kw = {"engine": "tb5_rdma"} if hasattr(EffectSpec(), "engine") else {}
+    node = IRNode(
+        kind=MG_OP_HIER_SOFTMAX_REDUCE,
+        mg_dtype=MG_DTYPE_BF16,
+        inputs=["local_o", "local_lse", "peer_o", "peer_lse"],
+        outputs=["out_o", "out_lse"],
+        u=[
+            rows,
+            head_dim,
+            native_wm,
+            1 if is_lse_base_on_e else 0,
+            1 if concurrent else 0,
+            0xFFFFFFFF,
+            cp_size,
+            0,
+        ],
+        effects=EffectSpec(
+            reads=("local_o", "local_lse", "peer_o", "peer_lse"),
+            writes=("out_o", "out_lse"),
+            mutates=("cp_o_buf", "cp_lse_buf", "doorbell_buf"),
+            collective=CollectiveEffect(
+                kind=METAL_CP_OP_KIND,
+                alg_class=ALG_C1_LIFTED,
+                red_op=RED_ONLINE_SOFTMAX_F32,
+                group_ranks=tuple(range(cp_size)),
+                group_name=f"{METAL_CP_GROUP_NAME}_{cp_size}",
+                payload_count=2,
+                sync_mode=_SYNC_MODE,
+            ),
+            **eff_kw,
+        ),
+        numerics=node_numerics,
+        attrs={
+            "codec_id": admitted_cid,
+            "exec_codomain": int(admitted_ec),
+            "wire_codec": spec.name,
+            "canonical_wire_codec": spec.canonical_id,
+            "wire_codec_id": spec.wire_codec_id,
+            "storage_codec_id": int(spec.storage_codec),
+            "wire_mode": native_wm,
+            "wire_bpe": spec.bpe,
+            "wire_compression_ratio": spec.compression_ratio,
+            "transport": METAL_EP_TRANSPORT,
+            "rows": rows,
+            "head_dim": head_dim,
+            "cp_size": cp_size,
+            "is_lse_base_on_e": bool(is_lse_base_on_e),
+            "concurrent": bool(concurrent),
+            "peer_row_bytes": peer_row_b,
+            "page_align_bytes": METAL_RDMA_PAGE_BYTES,
+            "features": ("metal_4", "mesh0_rdma", "mtl_shared_event", "alg_c1_lifted"),
+        },
+    )
+    cert = LoweringCertificate(
+        node_idx=0,
+        witnesses=(witness,),
+        uniform_barrier_ok=True,
+        p2p_sync_cert=dict(sync_cert),
+        alignment_ok=True,
+        workspace_scope_id=scope_id,
+    )
+    ir_graph = MeshIRGraph(nodes=[node], values=values)
+    contract = WorkloadContract(numerics=node_numerics)
+    base_tag = "ln" if is_lse_base_on_e else "log2"
+    eff_digest = (
+        digest
+        or f"metal_cp{cp_size}_{spec.name}_r{rows}_d{head_dim}_{base_tag}"
+    )
+    return build_compiled_op_plan(
+        op_kind=METAL_CP_OP_KIND,
+        target=target,
+        contract=contract,
+        profile_id=eff_profile,
+        ir_graph=ir_graph,
+        workspace_plan=workspace_plan,
+        witnesses=(witness,),
+        digest=eff_digest,
+        certificates=(cert,),
+    )
+
+
+def emit_metal_hier_softmax_descriptor(
+    plan: CompiledOpPlan,
+    *,
+    concurrent_groups: tuple[tuple[str, ...], ...] = (),
+    topology: TopologyGraph | None = None,
+    ranks: Sequence[Any] | None = None,
+) -> MetalHierSoftmaxDescriptor:
+    """Emit a ``MetalHierSoftmaxDescriptor`` from a verified CP softmax plan."""
+    plan.verify()
+    if plan.op_kind != METAL_CP_OP_KIND:
+        raise MetalEpRdmaPlanError(
+            f"Expected op_kind={METAL_CP_OP_KIND!r}, got {plan.op_kind!r}"
+        )
+    node = plan.ir_graph.nodes[0]
+    rows = _validate_positive_int(int(node.attrs.get("rows", 0)), "rows")
+    head_dim = _validate_positive_int(int(node.attrs.get("head_dim", 0)), "head_dim")
+    cp_size = _validate_positive_int(int(node.attrs.get("cp_size", 0)), "cp_size")
+    wire_codec = str(node.attrs.get("wire_codec", ""))
+    spec = get_metal_wire_codec_spec(wire_codec)
+    is_lse_base_on_e = bool(node.attrs.get("is_lse_base_on_e", True))
+    concurrent = bool(node.attrs.get("concurrent", True))
+    native_wm = _native_wire_mode_for_spec(spec)
+    peer_row_b = _native_peer_row_bytes(head_dim, spec)
+
+    buffers: list[MetalRdmaBufferSpec] = []
+    for slot in plan.workspace_plan.slots:
+        name = slot.value_names[0] if slot.value_names else f"slot_{slot.slot_id}"
+        pp_slots = 1 if name == "doorbell_buf" else _PING_PONG_SLOTS
+        buffers.append(
+            MetalRdmaBufferSpec(
+                name=name,
+                slot_id=slot.slot_id,
+                byte_offset=slot.byte_offset,
+                nbytes=slot.nbytes,
+                align=METAL_RDMA_PAGE_BYTES,
+                buf_kind=MG_BUF_STATE,
+                storage_mode="shared_rdma_pinned",
+                mem_scope=slot.mem_scope.value,
+                ping_pong_slots=pp_slots,
+            )
+        )
+
+    crossing = _build_crossing_spec("hier_softmax", rows, head_dim, spec)
+    shared_events: list[MetalSharedEventEdge] = [
+        MetalSharedEventEdge(
+            name="cp_softmax_ready_event",
+            kind="rdma_ready",
+            producer_op="cp_ring_peer_transfer",
+            consumer_op="hier_softmax_reduce",
+            producer_engine="tb5_rdma",
+            consumer_engine="gpu_nax",
+            signal_value_expr="cp_step + 1",
+            ping_pong_slot_rule="cp_step & 1",
+            branches=("hier_softmax_reduce",),
+            engines=("tb5_rdma", "gpu_nax"),
+        ),
+    ]
+    for idx, grp in enumerate(concurrent_groups):
+        clean_grp = tuple(str(op) for op in grp if op)
+        if len(clean_grp) < 2:
+            continue
+        summary = " || ".join(clean_grp)
+        shared_events.append(
+            MetalSharedEventEdge(
+                name=f"cp_concurrent_fork_event_{idx}",
+                kind="concurrent_fork",
+                producer_op="pre_cp_barrier",
+                consumer_op=f"fork({summary})",
+                producer_engine="gpu_nax",
+                consumer_engine="gpu_nax || tb5_rdma",
+                signal_value_expr=f"cp_fork_epoch_{idx}",
+                ping_pong_slot_rule="cp_step & 1",
+                branches=clean_grp,
+                engines=("gpu_nax", "tb5_rdma"),
+            )
+        )
+        shared_events.append(
+            MetalSharedEventEdge(
+                name=f"cp_concurrent_join_event_{idx}",
+                kind="concurrent_join",
+                producer_op=summary,
+                consumer_op="post_cp_softmax_join",
+                producer_engine="gpu_nax || tb5_rdma",
+                consumer_engine="gpu_nax",
+                signal_value_expr=f"cp_join_epoch_{idx}",
+                ping_pong_slot_rule="cp_step & 1",
+                branches=clean_grp,
+                engines=("gpu_nax", "tb5_rdma"),
+            )
+        )
+
+    ring_schedule = _build_ring_schedule(cp_size, topology, ranks)
+    has_fork = any(e.kind == "concurrent_fork" for e in shared_events)
+    return MetalHierSoftmaxDescriptor(
+        rows=rows,
+        head_dim=head_dim,
+        wire_codec=spec.name,
+        wire_mode=native_wm,
+        is_lse_base_on_e=is_lse_base_on_e,
+        cp_size=cp_size,
+        concurrent=concurrent or has_fork,
+        peer_row_bytes=peer_row_b,
+        wire_compression_ratio=spec.compression_ratio,
+        transport=METAL_EP_TRANSPORT,
+        page_align_bytes=METAL_RDMA_PAGE_BYTES,
+        ping_pong_slots=_PING_PONG_SLOTS,
+        buffers=tuple(buffers),
+        crossing=crossing,
+        shared_events=tuple(shared_events),
+        ring_schedule=ring_schedule,
+        plan_digest=plan.plan_digest(),
+    )
+
+
+def build_metal_ep_rdma_descriptor(
+    plan: CompiledOpPlan,
+    *,
+    concurrent_groups: tuple[tuple[str, ...], ...] = (),
+    topology: TopologyGraph | None = None,
+    ranks: Sequence[Any] | None = None,
+) -> MetalEpRdmaDescriptor:
+    """Build a unified ``MetalEpRdmaDescriptor`` for EP or CP softmax plans."""
+    plan.verify()
+    if plan.op_kind == METAL_CP_OP_KIND:
+        hs = emit_metal_hier_softmax_descriptor(
+            plan,
+            concurrent_groups=concurrent_groups,
+            topology=topology,
+            ranks=ranks,
+        )
+        spec = get_metal_wire_codec_spec(hs.wire_codec)
+        return MetalEpRdmaDescriptor(
+            op_kind=METAL_CP_OP_KIND,
+            opcode=MG_OP_HIER_SOFTMAX_REDUCE,
+            wire_codec=spec.name,
+            wire_mode=hs.wire_mode,
+            bytes_per_elem=spec.bytes_per_elem,
+            wire_compression_ratio=spec.compression_ratio,
+            transport=hs.transport,
+            shared_events=hs.shared_events,
+            plan_digest=hs.plan_digest,
+            ep_lowering=None,
+            hier_softmax=hs,
+        )
+    ep = emit_metal_ep_rdma_ops(
+        plan,
+        concurrent_groups=concurrent_groups,
+        topology=topology,
+        ranks=ranks,
+    )
+    spec = get_metal_wire_codec_spec(ep.wire_codec)
+    return MetalEpRdmaDescriptor(
+        op_kind=METAL_EP_OP_KIND,
+        opcode=MG_OP_EP_RDMA_DISPATCH,
+        wire_codec=spec.name,
+        wire_mode=_native_wire_mode_for_spec(spec),
+        bytes_per_elem=spec.bytes_per_elem,
+        wire_compression_ratio=spec.compression_ratio,
+        transport=ep.transport,
+        shared_events=ep.shared_events,
+        plan_digest=ep.plan_digest,
+        ep_lowering=ep,
+        hier_softmax=None,
+    )
+
+
 def compute_bundle_digest(bundle: Mapping[str, Any]) -> str:
     """Compute canonical ``mesh_cluster_plan_bundle_v1`` SHA-256[:16] digest."""
     without_digest = {k: v for k, v in bundle.items() if k != "bundle_digest"}
@@ -1306,6 +2040,14 @@ def verify_metal_bundle_attestation(
                 f"mesh.world_size={bundle_world} < parallelism.ep_size={ep_size}"
             )
 
+    cp_size_raw = par.get("cp_size", 1)
+    cp_size = _validate_positive_int(cp_size_raw, "parallelism.cp_size")
+    if cp_size > 1 and transport != METAL_EP_TRANSPORT:
+        raise MetalEpRdmaError(
+            f"cp_size={cp_size} hier_softmax_reduce requires "
+            f"transport={METAL_EP_TRANSPORT!r}; refusing {transport!r}"
+        )
+
     codecs = bundle.get("codecs")
     if not isinstance(codecs, Mapping) or "wire_codec" not in codecs:
         raise MetalEpRdmaError(f"Malformed bundle codecs section: {codecs!r}")
@@ -1327,6 +2069,7 @@ def verify_metal_bundle_attestation(
         "label": bundle.get("label"),
         "world_size": bundle_world,
         "ep_size": ep_size,
+        "cp_size": cp_size,
         "ep_backend": ep_backend,
         "transport": transport,
         "wire_codec": wire_codec,
@@ -1374,6 +2117,36 @@ def encode_wire_packet(x: torch.Tensor, wire_codec: str) -> torch.Tensor:
 
     if spec.name == "bf16":
         return x.to(torch.bfloat16).contiguous().view(torch.uint8).reshape(-1)
+
+    if spec.name == "nvfp4_wire_v1":
+        k_pad = _align_up(cols, 16)
+        xf = x.float()
+        if k_pad != cols:
+            xf = torch.nn.functional.pad(xf, (0, k_pad - cols))
+        n_sb = k_pad // 16
+        blocks = xf.reshape(rows, n_sb, 16)
+        sb_amax = blocks.abs().amax(dim=-1)
+        sf_e4m3 = (sb_amax * (1.0 / 6.0)).clamp(0.0, 448.0).to(torch.float8_e4m3fn)
+        sf_u8 = sf_e4m3.view(torch.uint8).unsqueeze(-1)
+        sf_val = sf_e4m3.float()
+        inv_q = torch.where(
+            sf_val > 0.0, 1.0 / sf_val.clamp_min(1e-38), torch.zeros_like(sf_val)
+        ).unsqueeze(-1)
+        q_in = blocks * inv_q
+        av = q_in.abs()
+        sign = (q_in < 0).to(torch.uint8) << 3
+        mag = (
+            (av > 0.25).to(torch.uint8)
+            + (av >= 0.75).to(torch.uint8)
+            + (av > 1.25).to(torch.uint8)
+            + (av >= 1.75).to(torch.uint8)
+            + (av > 2.5).to(torch.uint8)
+            + (av >= 3.5).to(torch.uint8)
+            + (av > 5.0).to(torch.uint8)
+        )
+        nib = (sign | mag).reshape(rows, n_sb, 8, 2)
+        data_u8 = nib[..., 0] | (nib[..., 1] << 4)
+        return torch.cat((data_u8, sf_u8), dim=-1).contiguous().reshape(-1)
 
     rot = fwht64(x)
     n_blocks = rot.shape[-1] // 64
@@ -1434,6 +2207,26 @@ def decode_wire_packet(
             .reshape(rows, cols)
             .to(out_dtype)
         )
+
+    if spec.name == "nvfp4_wire_v1":
+        k_pad = _align_up(cols, 16)
+        n_sb = k_pad // 16
+        need = rows * n_sb * 9
+        if int(packet.numel()) < need:
+            raise MetalEpRdmaError(
+                f"Truncated nvfp4_wire_v1 wire packet: {int(packet.numel())} < {need}"
+            )
+        blk = packet[:need].contiguous().reshape(rows, n_sb, 9)
+        data = blk[..., :8]
+        sf_f = blk[..., 8:9].contiguous().view(torch.float8_e4m3fn).float()
+        sf_f = torch.where(torch.isnan(sf_f), torch.zeros_like(sf_f), sf_f)
+        lut = torch.tensor(
+            _NVFP4_E2M1_LUT, device=packet.device, dtype=torch.float32
+        )
+        lo = lut[(data & 0x0F).long()]
+        hi = lut[((data >> 4) & 0x0F).long()]
+        vals = torch.stack((lo, hi), dim=-1).reshape(rows, n_sb, 16) * sf_f
+        return vals.reshape(rows, k_pad)[..., :cols].to(out_dtype)
 
     k_pad = _align_up(cols, 64)
     n_blocks = k_pad // 64
@@ -2064,6 +2857,9 @@ class MetalRdmaEpSimulator:
 
 
 __all__ = [
+    "CODEC_NVFP4_PK",
+    "METAL_CP_GROUP_NAME",
+    "METAL_CP_OP_KIND",
     "METAL_EP_BACKEND",
     "METAL_EP_DEFAULT_PROFILE_ID",
     "METAL_EP_DEFAULT_TARGET",
@@ -2072,9 +2868,15 @@ __all__ = [
     "METAL_EP_TRANSPORT",
     "METAL_RDMA_PAGE_BYTES",
     "METAL_WIRE_CODEC_SPECS",
+    "MG_OP_HIER_SOFTMAX_REDUCE",
+    "MG_WIRE_NVFP4_PK",
     "SUPPORTED_EP_SIZES",
     "SUPPORTED_WIRE_CODECS",
+    "MeshGraphOpStruct",
+    "MetalEpRdmaDescriptor",
     "MetalEpRdmaError",
+    "MetalEpRdmaPlanError",
+    "MetalHierSoftmaxDescriptor",
     "MetalRdmaBufferSpec",
     "MetalRdmaCrossingSpec",
     "MetalRdmaEpLayerResult",
@@ -2086,12 +2888,16 @@ __all__ = [
     "MetalWireCodecSpec",
     "WireByteAccounting",
     "build_metal_ep_rdma_compiled_plan",
+    "build_metal_ep_rdma_descriptor",
+    "build_metal_hier_softmax_compiled_plan",
     "compute_bundle_digest",
     "compute_snr_db",
     "decode_wire_packet",
     "emit_metal_ep_rdma_ops",
+    "emit_metal_hier_softmax_descriptor",
     "encode_wire_packet",
     "fwht64",
     "get_metal_wire_codec_spec",
+    "load_metal_graph_lib",
     "verify_metal_bundle_attestation",
 ]

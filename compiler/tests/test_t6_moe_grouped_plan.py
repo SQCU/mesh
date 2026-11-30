@@ -64,6 +64,12 @@ def test_verified_plan_regimes_ep_and_workspace_isolation() -> None:
     assert plan.select(5) is plan.select(96) is MoeExecCodomain.GROUPED_SMALL_ME
     fallback = plan.select(97)
     assert fallback is plan.select(5, sass_supported=False) is MoeExecCodomain.MPP_FP4
+    assert plan.prepare_input_dtypes == ("bf16",)
+    assert plan.dispatch_carrier_for_m_post(1) == "bf16"
+    assert plan.dispatch_carrier_for_m_post(4) == "bf16"
+    assert plan.dispatch_carrier_for_m_post(96) == "bf16"
+    assert plan.dispatch_carrier_for_m_post(97) == "nvfp4"
+    assert plan.dispatch_carrier_for_m_post(8, sass_supported=False) == "nvfp4"
     assert fallback.accepted_input_dtypes == ("nvfp4",)
     assert plan.select(5).accepted_input_dtypes == ("bf16",)
     assert (fallback.numerics_variant, plan.select(5).numerics_variant) == (

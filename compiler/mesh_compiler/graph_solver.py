@@ -439,16 +439,24 @@ def _sizes(n, choice, mesh, regime, quality, gathered_batch, resident_ep_axes):
                     get_metal_wire_codec_spec,
                 )
 
+                metal_wire = a.get("combine_wire_codec", n.wire_codec)
                 work += _compute_metal_arena_layout(
                     max_tokens=group_rows,
                     hidden_dim=width,
                     topk=n.top_k,
                     ep_size=ep,
-                    spec=get_metal_wire_codec_spec(n.wire_codec),
+                    spec=get_metal_wire_codec_spec(metal_wire),
                 ).total_bytes
             else:
+                disp_wire = a.get("dispatch_wire_codec", n.wire_codec)
+                comb_wire = a.get("combine_wire_codec", n.wire_codec)
                 work += ipc_peer_workspace(
-                    rows, ep, n.wire_codec, width, n.top_k
+                    rows,
+                    ep,
+                    comb_wire,
+                    width,
+                    n.top_k,
+                    dispatch_wire_codec=disp_wire,
                 ).total_bytes
         else:
             group_rows = rows
@@ -546,6 +554,39 @@ class _Block:
     bf16_partial: bool
 
 
+def _moe_regime_accepts_nvfp4(n, c, mesh, regime):
+    if "regime_accepts_nvfp4" in n.attrs:
+        return bool(n.attrs["regime_accepts_nvfp4"])
+    min_m = n.attrs.get("nvfp4_dispatch_min_m_post")
+    if min_m is None:
+        return True
+    outer = tuple(ax for ax in c.dp if ax not in c.ep)
+    group_rows = (
+        ceil(regime.batch_seqs * mesh.max_share_for_axes(outer))
+        * regime.query_tokens_per_seq
+    )
+    return group_rows > int(min_m)
+
+
+def _will_commute_nvfp4(n, c, mesh, regime):
+    if not c.ep and n.attrs.get("ep_dispatch") is not True:
+        return False
+    if n.attrs.get("ep_dispatch") is False:
+        return False
+    if n.attrs.get("input_quant_dtype") != "nvfp4":
+        return False
+    if not _moe_regime_accepts_nvfp4(n, c, mesh, regime):
+        return False
+    if bool(n.attrs.get("cross_row_input_op", False)):
+        return False
+    return not (
+        n.in_types
+        and n.in_types[0].shape
+        and isinstance(n.in_types[0].shape[-1], int)
+        and n.in_types[0].shape[-1] % 16 != 0
+    )
+
+
 def _block(
     n,
     c,
@@ -558,10 +599,26 @@ def _block(
     ids,
     consumed,
     resident_ep_axes,
+    combine_wire=None,
 ):
+    eff_combine_wire = wire if combine_wire is None else combine_wire
     *operand_names, expert_output, combine_name, use_name = ids
     attrs = dict(n.attrs)
     attrs.update(tp_axes=c.tp, dp_axes=c.dp, ep_axes=c.ep, ep_backend=c.backend)
+    if n.op_kind == Op.MOE_BLOCK:
+        if not c.ep:
+            attrs["ep_dispatch"] = False
+        else:
+            attrs.setdefault("ep_dispatch", True)
+            if (
+                "nvfp4_dispatch_min_m_post" in attrs
+                and "regime_accepts_nvfp4" not in n.attrs
+            ):
+                attrs["regime_accepts_nvfp4"] = _moe_regime_accepts_nvfp4(
+                    n, c, mesh, regime
+                )
+        attrs["dispatch_wire_codec"] = wire
+        attrs["combine_wire_codec"] = eff_combine_wire
     if n.op_kind == Op.PAGED_ATTENTION:
         view = attrs.get("kv_view", n.out_type.kv_view)
         if view is not None:
@@ -609,17 +666,19 @@ def _block(
         combine = _identity(
             combine_name, op.output, n.output, _typed(n.out_type, owners)
         )
-        nodes.append(replace(combine, top_k=op.top_k, wire_codec=wire))
+        nodes.append(replace(combine, top_k=op.top_k, wire_codec=eff_combine_wire))
     else:
         nodes.append(op)
     graph = TypedLayerGraph(n.name, env, tuple(nodes))
     rules = witnesses = ()
-    if n.op_kind in (Op.PAGED_ATTENTION, Op.RESIDUAL_ADD) or (
-        n.attrs.get("elementwise_op") == "softcap"
+    if (
+        n.op_kind in (Op.PAGED_ATTENTION, Op.RESIDUAL_ADD, Op.MOE_BLOCK)
+        or n.attrs.get("elementwise_op") == "softcap"
+        or n.attrs.get("ep_dispatch") is True
     ):
         # This use stands for the known suffix of the DAG. It makes P4's
         # observability check identical to the one on the complete graph.
-        proof_type = op.out_type
+        proof_type = nodes[-1].out_type
         if n.op_kind == Op.PAGED_ATTENTION:
             # P4 reads the cache view from the type. A cache internal to the
             # attention op can carry the same view in its attrs.
@@ -629,7 +688,7 @@ def _block(
         with_uses = (*nodes, use) if consumed else tuple(nodes)
         result = run_weak_bisim_rewrites(replace(graph, nodes=with_uses), mesh)
         nodes = list(result.graph.nodes[:-1] if consumed else result.graph.nodes)
-        if proof_type != op.out_type:
+        if n.op_kind == Op.PAGED_ATTENTION and proof_type != op.out_type:
             nodes = [replace(nodes[0], out_type=op.out_type)]
         edges = {
             key: path
@@ -998,20 +1057,31 @@ def solve_ir_graph(
                     and c.ep != resident_ep_axes
                 ):
                     continue
-                for wire, codec in CODEC_DEFINITIONS.items():
-                    if not capabilities.admits_wire(c.backend, wire):
-                        continue
-                    if (
-                        wire != "bf16"
-                        and codec.snr_db < quality_contract.min_wire_snr_db
-                    ):
-                        continue
-                    options.append((c, wire))
+                admitted_wires = [
+                    wire
+                    for wire, codec in CODEC_DEFINITIONS.items()
+                    if capabilities.admits_wire(c.backend, wire)
+                    and (
+                        wire == "bf16"
+                        or codec.snr_db >= quality_contract.min_wire_snr_db
+                    )
+                ]
+                if c.backend in _ROUTED and n.op_kind == Op.MOE_BLOCK:
+                    if _will_commute_nvfp4(n, c, mesh, regime):
+                        for cw in admitted_wires:
+                            options.append((c, "bf16", cw))
+                    else:
+                        for dw in admitted_wires:
+                            for cw in admitted_wires:
+                                options.append((c, dw, cw))
+                else:
+                    for wire in admitted_wires:
+                        options.append((c, wire, wire))
             for label in labels:
                 sources = tuple(label.live[v][:2] for v in n.inputs)
                 if sources not in cache:
                     blocks = []
-                    for c, wire in options:
+                    for c, wire, combine_wire in options:
                         with suppress(PlacementTypeError):
                             blocks.append(
                                 _block(
@@ -1026,6 +1096,7 @@ def solve_ir_graph(
                                     ids,
                                     n.output in last,
                                     resident_ep_axes,
+                                    combine_wire=combine_wire,
                                 )
                             )
                     cache[sources] = blocks

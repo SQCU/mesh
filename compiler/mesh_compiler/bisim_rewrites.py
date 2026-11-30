@@ -20,6 +20,13 @@ certificates for every rewrite applied:
   4. ``PassUnifyLiftedSoftmaxTree`` (``ALG_C1_LIFTED`` associativity):
      unifies intra-GPU SM Split-K and inter-GPU CP online-softmax `(m, l, o)` merges
      into a single hierarchical ``HIER_SOFTMAX_REDUCE`` tree (empty-partition safe).
+  5. ``PassCommuteQuantBeforeDispatch``:
+     ``QUANT_NVFP4(EP_DISPATCH(X)) = EP_DISPATCH(QUANT_NVFP4(X))`` —
+     commutes block-16 row-local NVFP4 quantization across row-permutation EP
+     dispatch (`3.556x` wire reduction, `0.5625 B/elem`), eliminating redundant
+     post-dispatch quantization. Fail-closed when the execution regime requires
+     BF16 (e.g. W4A16 ``SIMD_GEMV`` / ``GROUPED_SMALL_ME``) or cross-row input
+     ops are present.
 """
 
 from __future__ import annotations
@@ -313,6 +320,73 @@ def _rewrite_unify_lifted_softmax_tree(
     return replace(graph, nodes=tuple(new_nodes)), witnesses, rules
 
 
+def _rewrite_commute_quant_before_dispatch(
+    graph: TypedLayerGraph,
+) -> tuple[TypedLayerGraph, list[EquivalenceWitness], list[str]]:
+    """Commute block-16 row-local NVFP4 quantization before row-permutation EP dispatch.
+
+    ``QUANT_NVFP4(EP_DISPATCH(X)) = EP_DISPATCH(QUANT_NVFP4(X))`` reduces dispatch
+    wire traffic by ``3.556x`` (``0.5625 B/elem`` vs ``2.0 B/elem`` BF16) and
+    eliminates redundant post-dispatch quantization.
+
+    Fail-closed: never commutes when ``regime_accepts_nvfp4`` is ``False`` (e.g.
+    W4A16 BF16 ``SIMD_GEMV`` / ``GROUPED_SMALL_ME``), when ``cross_row_input_op``
+    is ``True``, or when a statically known feature width is not divisible by 16.
+    """
+    new_nodes: list[TypedIRNode] = []
+    witnesses: list[EquivalenceWitness] = []
+    rules: list[str] = []
+
+    for node in graph.nodes:
+        is_dispatch_node = (
+            node.op_kind == OpAlgebraicKind.MOE_BLOCK
+            and node.attrs.get("ep_dispatch", True) is not False
+        ) or node.attrs.get("ep_dispatch") is True
+
+        if (
+            is_dispatch_node
+            and node.attrs.get("input_quant_dtype") == "nvfp4"
+            and not node.attrs.get("quant_commuted_before_dispatch", False)
+            and bool(node.attrs.get("regime_accepts_nvfp4", True))
+            and not bool(node.attrs.get("cross_row_input_op", False))
+        ):
+            # Block-16 NVFP4 quantization requires feature width divisible by 16.
+            if (
+                node.in_types
+                and node.in_types[0].shape
+                and isinstance(node.in_types[0].shape[-1], int)
+                and node.in_types[0].shape[-1] % 16 != 0
+            ):
+                new_nodes.append(node)
+                continue
+
+            new_attrs = dict(node.attrs)
+            new_attrs["quant_commuted_before_dispatch"] = True
+            new_attrs["dispatch_wire_codec"] = "nvfp4_wire_v1"
+            new_attrs["dispatch_bytes_per_elem"] = 0.5625
+            new_attrs["post_dispatch_quant_eliminated"] = True
+            new_nodes.append(
+                replace(node, wire_codec="nvfp4_wire_v1", attrs=new_attrs)
+            )
+            witnesses.append(
+                EquivalenceWitness(
+                    kind="weak_bisim",
+                    rule=f"commute_quant_before_dispatch:{node.name}:nvfp4",
+                    achieved_snr_db=60.0,
+                    eps_kl=0.0,
+                    cast_points=(f"{node.name}.pre_dispatch_nvfp4_quant",),
+                )
+            )
+            rules.append(f"commute_quant_before_dispatch:{node.name}")
+            continue
+        new_nodes.append(node)
+
+    return replace(graph, nodes=tuple(new_nodes)), witnesses, rules
+
+
+PassCommuteQuantBeforeDispatch = _rewrite_commute_quant_before_dispatch
+
+
 def run_weak_bisim_rewrites(
     graph: TypedLayerGraph,
     mesh: DeviceMesh,
@@ -333,6 +407,7 @@ def run_weak_bisim_rewrites(
         _rewrite_coalesce_linear_allreduce,
         _rewrite_commute_softcap_before_gather,
         _rewrite_unify_lifted_softmax_tree,
+        _rewrite_commute_quant_before_dispatch,
     )
 
     for iters in range(1, max_iterations + 1):

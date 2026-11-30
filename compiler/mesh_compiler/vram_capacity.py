@@ -131,20 +131,36 @@ class TenancyConfig:
 
 
 def ipc_peer_workspace(
-    max_tokens: int, ep_size: int, wire_codec: str, hidden: int = 2816, top_k: int = 8
+    max_tokens: int,
+    ep_size: int,
+    wire_codec: str,
+    hidden: int = 2816,
+    top_k: int = 8,
+    *,
+    dispatch_wire_codec: str | None = None,
 ) -> ScopedWorkspacePlan:
     """Per-owner receive windows. A peer writes each routed token at most once."""
-    codec = CODEC_DEFINITIONS[wire_codec]
-    row_bytes = (
-        (hidden + codec.block_elems - 1) // codec.block_elems * codec.block_bytes
+    combine_codec = CODEC_DEFINITIONS[wire_codec]
+    disp_codec = CODEC_DEFINITIONS[
+        wire_codec if dispatch_wire_codec is None else dispatch_wire_codec
+    ]
+    disp_row_bytes = (
+        (hidden + disp_codec.block_elems - 1)
+        // disp_codec.block_elems
+        * disp_codec.block_bytes
+    )
+    combine_row_bytes = (
+        (hidden + combine_codec.block_elems - 1)
+        // combine_codec.block_elems
+        * combine_codec.block_bytes
     )
     peer_rows = max_tokens * (ep_size - 1)
     offset = 0
     slots = []
     # Dispatch rows carry source indices, expert IDs and FP32 routing weights.
     for name, stride in (
-        ("dispatch", row_bytes + 4 + 8 * top_k),
-        ("combine", row_bytes),
+        ("dispatch", disp_row_bytes + 4 + 8 * top_k),
+        ("combine", combine_row_bytes),
     ):
         size = peer_rows * stride
         offset = (offset + 255) // 256 * 256

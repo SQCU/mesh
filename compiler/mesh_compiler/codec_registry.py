@@ -658,6 +658,19 @@ CODEC_DEFINITIONS: dict[str, CodecDefinition] = {
         kl_ref=0.00001,
         snr_db=36.0,
     ),
+    "nvfp4_wire_v1": CodecDefinition(
+        canonical_id="nvfp4_wire_v1",
+        family="quant_commuted_wire",
+        avg_bpe_payload=4.50,
+        block_elems=16,
+        block_bytes=9,
+        k_align=16,
+        basis=IDENTITY_BASIS,
+        abi_ids=MappingProxyType({}),
+        storage_codec=StorageCodec.NVFP4,
+        kl_ref=0.0,
+        snr_db=60.0,
+    ),
 }
 
 

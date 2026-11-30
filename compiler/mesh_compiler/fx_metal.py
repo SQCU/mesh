@@ -4,6 +4,7 @@
 # and access by view (zero-copy MG_BUF_VIEW reshapes, zero-copy torch.frombuffer state views, zero-copy /mesh0 W[]/P[]).
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 import ctypes as C
 from dataclasses import dataclass, field, replace
 import json
@@ -21,10 +22,18 @@ from .cluster_solver import RuntimeCapabilityMatrix
 from .metal_ep_rdma import (
     METAL_EP_BACKEND,
     METAL_EP_TRANSPORT,
+    MG_OP_HIER_SOFTMAX_REDUCE,
+    MG_WIRE_NVFP4_PK,
+    MeshGraphOpStruct,
     MetalEpRdmaError,
+    MetalEpRdmaPlanError,
+    MetalHierSoftmaxDescriptor,
     MetalRdmaEpLoweringSpec,
+    MetalSharedEventEdge,
     build_metal_ep_rdma_compiled_plan,
     emit_metal_ep_rdma_ops,
+    emit_metal_hier_softmax_descriptor,
+    load_metal_graph_lib,
     verify_metal_bundle_attestation,
 )
 from .numerics_ir import (
@@ -121,19 +130,11 @@ WIRE_MODE_MAP = {
     "had8g": MG_WIRE_HAD8_GATHER,
     "had_int8": MG_WIRE_HAD8_GATHER,
     "had_int6_pk": MG_WIRE_HAD6_PK,
+    "nvfp4_wire_v1": MG_WIRE_NVFP4_PK,
+    "nvfp4_pk": MG_WIRE_NVFP4_PK,
+    "nvfp4": MG_WIRE_NVFP4_PK,
     "auto": MG_WIRE_AUTO,
 }
-
-
-class MeshGraphOpStruct(C.Structure):
-    _fields_ = [
-        ("kind", C.c_uint32),
-        ("dtype", C.c_uint32),
-        ("in_buf", C.c_int32 * 12),
-        ("out_buf", C.c_int32 * 4),
-        ("u", C.c_uint32 * 8),
-        ("f", C.c_float * 4),
-    ]
 
 
 # ---- Custom PyTorch Ops (exportable via torch.export.export AND executable eagerly in PyTorch!) ----
@@ -1493,52 +1494,7 @@ def _(logits, draft_tokens, hidden, pos_buf, anchor_pos_buf, stats_buf, seed, te
 
 # ---- Native library loader ----
 def load_libmesh_graph(path: str | pathlib.Path | None = None) -> C.CDLL:
-    if path is None:
-        here = pathlib.Path(__file__).resolve().parents[2] / "rdma" / ".build" / "libmesh-graph.dylib"
-        alt = pathlib.Path(__file__).resolve().parents[2] / "rdma" / "libmesh-graph.dylib"
-        path = here if here.exists() else alt
-    lib = C.CDLL(str(path))
-    lib.mesh_graph_create.argtypes = [C.c_int, C.c_int, C.c_char_p, C.c_int]
-    lib.mesh_graph_create.restype = C.c_void_p
-    lib.mesh_graph_destroy.argtypes = [C.c_void_p]
-    lib.mesh_graph_destroy.restype = None
-    lib.mesh_graph_add_buffer.argtypes = [C.c_void_p, C.c_uint64, C.c_int, C.c_void_p, C.c_int, C.c_uint64]
-    lib.mesh_graph_add_buffer.restype = C.c_int
-    lib.mesh_graph_import_buffer.argtypes = [C.c_void_p, C.c_void_p, C.c_int]
-    lib.mesh_graph_import_buffer.restype = C.c_int
-    lib.mesh_graph_buffer_ptr.argtypes = [C.c_void_p, C.c_int]
-    lib.mesh_graph_buffer_ptr.restype = C.c_void_p
-    lib.mesh_graph_add_crossing.argtypes = [C.c_void_p, C.c_uint32, C.c_uint32, C.c_int, C.c_int]
-    lib.mesh_graph_add_crossing.restype = C.c_int
-    lib.mesh_graph_is_supported_op.argtypes = [C.c_uint32]
-    lib.mesh_graph_is_supported_op.restype = C.c_int
-    lib.mesh_graph_validate_op.argtypes = [C.POINTER(MeshGraphOpStruct)]
-    lib.mesh_graph_validate_op.restype = C.c_int
-    lib.mesh_graph_add_op.argtypes = [C.c_void_p, C.POINTER(MeshGraphOpStruct)]
-    lib.mesh_graph_add_op.restype = C.c_int
-    lib.mesh_graph_compile.argtypes = [C.c_void_p]
-    lib.mesh_graph_compile.restype = C.c_int
-    lib.mesh_graph_run.argtypes = [
-        C.c_void_p, C.c_uint32, C.c_uint32, C.POINTER(C.c_int32), C.c_uint32, C.POINTER(C.c_double)
-    ]
-    lib.mesh_graph_run.restype = C.c_double
-    lib.mesh_graph_submit_step.argtypes = [C.c_void_p, C.c_uint32]
-    lib.mesh_graph_submit_step.restype = C.c_void_p
-    lib.mesh_graph_wait_step.argtypes = [C.c_void_p]
-    lib.mesh_graph_wait_step.restype = None
-    lib.mesh_graph_barrier.argtypes = [C.c_void_p]
-    lib.mesh_graph_barrier.restype = C.c_int
-    lib.mesh_graph_node_id.argtypes = [C.c_void_p]
-    lib.mesh_graph_node_id.restype = C.c_uint32
-    if hasattr(lib, "mesh_graph_transient_bytes"):
-        lib.mesh_graph_transient_bytes.argtypes = [C.c_void_p, C.POINTER(C.c_uint64)]
-        lib.mesh_graph_transient_bytes.restype = C.c_uint64
-    if hasattr(lib, "mesh_graph_stats"):
-        lib.mesh_graph_stats.argtypes = [
-            C.c_void_p, C.POINTER(C.c_uint32), C.POINTER(C.c_uint32), C.POINTER(C.c_uint32)
-        ]
-        lib.mesh_graph_stats.restype = C.c_uint32
-    return lib
+    return load_metal_graph_lib(path)
 
 
 @dataclass(frozen=True)
@@ -1560,6 +1516,14 @@ def _native_ep_spec(spec, max_tokens, hidden_dim, topk):
                 n_elems=crossing.n_elems // 52 * 64,
                 esize=2,
                 wire_mode=MG_WIRE_HAD6_PK,
+            )
+        elif spec.wire_codec == "nvfp4_wire_v1" and crossing.esize == 1:
+            width_pad64 = ((hidden_dim + 63) // 64) * 64
+            crossing = replace(
+                crossing,
+                n_elems=max_tokens * width_pad64,
+                esize=2,
+                wire_mode=MG_WIRE_NVFP4_PK,
             )
         crossings[name] = crossing
     return MetalGraphEpSpec(
@@ -1630,6 +1594,7 @@ def lower_metal_ep_rdma_plan_to_graph(
         "bf16": MG_WIRE_GATHER,
         "had_int8": MG_WIRE_HAD8_GATHER,
         "had_int6_pk": MG_WIRE_HAD6_PK,
+        "nvfp4_wire_v1": MG_WIRE_NVFP4_PK,
     }.get(spec.wire_codec)
     if spec.transport != METAL_EP_TRANSPORT or mode is None:
         raise MetalEpRdmaError("Expected /mesh0 and an admitted EP wire codec")
@@ -1724,6 +1689,531 @@ def lower_metal_ep_rdma_plan_to_graph(
         checked(lib.mesh_graph_add_op(graph_handle, C.byref(st)), "add_op")
         ops.append(st)
     return NativeMetalEp(spec, ids, tuple(ops))
+
+
+@dataclass(frozen=True)
+class NativeMetalHierSoftmax:
+    spec: MetalHierSoftmaxDescriptor
+    buffers: dict[str, int]
+    op: MeshGraphOpStruct
+
+
+def lower_metal_hier_softmax_to_graph(
+    graph_handle,
+    plan_or_desc,
+    *,
+    concurrent_groups=(),
+    topology=None,
+    world_size: int = 1,
+    buffers: Mapping[str, int] | None = None,
+    lib=None,
+) -> NativeMetalHierSoftmax:
+    """Append ``MG_OP_HIER_SOFTMAX_REDUCE`` to an uncompiled ``mesh_graph_t``."""
+    if isinstance(plan_or_desc, MetalHierSoftmaxDescriptor):
+        if concurrent_groups or topology is not None:
+            raise ValueError("Descriptor already binds topology and events")
+        spec = plan_or_desc
+    else:
+        spec = emit_metal_hier_softmax_descriptor(
+            plan_or_desc,
+            concurrent_groups=concurrent_groups,
+            topology=topology,
+        )
+    if spec.transport != METAL_EP_TRANSPORT:
+        raise MetalEpRdmaPlanError(
+            f"MG_OP_HIER_SOFTMAX_REDUCE requires {METAL_EP_TRANSPORT!r}, "
+            f"got {spec.transport!r}"
+        )
+    if not graph_handle:
+        raise ValueError("Expected a live mesh_graph handle")
+
+    lib = lib or load_libmesh_graph()
+    ids = dict(buffers or {})
+
+    def checked(result: int, operation: str) -> int:
+        if result < 0:
+            raise MetalEpRdmaPlanError(f"{operation} failed with rc={result}")
+        return result
+
+    def allocate(name: str, args: tuple[Any, ...]) -> None:
+        if name not in ids:
+            ids[name] = checked(
+                lib.mesh_graph_add_buffer(graph_handle, *args),
+                f"add_buffer({name})",
+            )
+
+    for slot in spec.buffers:
+        allocate(slot.name, slot.as_mesh_graph_add_buffer_args())
+
+    o_bytes = spec.rows * spec.head_dim * 2
+    lse_bytes = spec.rows * 4
+    peer_o_bytes = spec.rows * spec.peer_row_bytes
+    for name, nbytes in (
+        ("local_o", o_bytes),
+        ("local_lse", lse_bytes),
+        ("peer_o", peer_o_bytes),
+        ("peer_lse", lse_bytes),
+        ("out_o", o_bytes),
+        ("out_lse", lse_bytes),
+    ):
+        allocate(name, (nbytes, MG_BUF_STATE, None, -1, 0))
+
+    cid = 0xFFFFFFFF
+    if world_size > 1:
+        width = (
+            spec.head_dim
+            if spec.wire_codec == "bf16"
+            else ((spec.head_dim + 63) // 64) * 64
+        )
+        cid = checked(
+            lib.mesh_graph_add_crossing(
+                graph_handle,
+                spec.rows * width,
+                2,
+                spec.wire_mode,
+                0,
+            ),
+            "add_crossing(hier_softmax)",
+        )
+
+    concurrent = 1 if spec.concurrent else 0
+    ring_id = ids.get("cp_o_buf", -1)
+    db_id = ids.get("doorbell_buf", -1)
+    st = MeshGraphOpStruct()
+    st.kind = MG_OP_HIER_SOFTMAX_REDUCE
+    st.dtype = MG_DTYPE_BF16
+    st.in_buf[:] = [-1] * len(st.in_buf)
+    st.out_buf[:] = [-1] * len(st.out_buf)
+    st.in_buf[:6] = [
+        ids["local_o"],
+        ids["local_lse"],
+        ids["peer_o"],
+        ids["peer_lse"],
+        ring_id,
+        db_id,
+    ]
+    st.out_buf[:2] = [ids["out_o"], ids["out_lse"]]
+    st.u[:7] = (
+        spec.rows,
+        spec.head_dim,
+        spec.wire_mode,
+        1 if spec.is_lse_base_on_e else 0,
+        concurrent,
+        cid,
+        spec.cp_size,
+    )
+    if hasattr(lib, "mesh_graph_add_hier_softmax_reduce"):
+        checked(
+            lib.mesh_graph_add_hier_softmax_reduce(
+                graph_handle,
+                spec.rows,
+                spec.head_dim,
+                spec.wire_mode,
+                1 if spec.is_lse_base_on_e else 0,
+                concurrent,
+                cid,
+                spec.cp_size,
+                ids["local_o"],
+                ids["local_lse"],
+                ids["peer_o"],
+                ids["peer_lse"],
+                ring_id,
+                db_id,
+                ids["out_o"],
+                ids["out_lse"],
+            ),
+            "add_hier_softmax_reduce",
+        )
+    else:
+        checked(lib.mesh_graph_add_op(graph_handle, C.byref(st)), "add_op")
+    return NativeMetalHierSoftmax(spec, ids, st)
+
+
+@dataclass(frozen=True)
+class MetalFXLoweringResult:
+    """Compiler lowering payload consumed directly by ``MetalGraphProgram``.
+
+    Collects lowered Metal 4 ``/mesh0`` RDMA EP specs (``EP_RDMA_DISPATCH`` +
+    ``EP_RDMA_COMBINE``), hierarchical CP online-softmax merge descriptors
+    (``HIER_SOFTMAX_REDUCE``), and ``MTLSharedEvent`` ``gpu_nax || tb5_rdma``
+    overlap edges into one graph-level lowering unit.
+    """
+
+    ep_specs: tuple[MetalGraphEpSpec, ...] = ()
+    hier_softmax_specs: tuple[MetalHierSoftmaxDescriptor, ...] = ()
+    shared_events: tuple[MetalSharedEventEdge, ...] = ()
+    world_size: int = 1
+    rank: int = 0
+    comm_id: str = ""
+    transport: str = METAL_EP_TRANSPORT
+    wire_codec: str = "bf16"
+    plan_digest: str = ""
+    bundle_or_path: Mapping[str, Any] | str | pathlib.Path | None = None
+    expected_file_sha256: str | None = None
+    require_attestation: bool = False
+
+
+def build_metal_fx_lowering_result(
+    *,
+    ep_plans: Sequence[Any] = (),
+    hier_softmax_plans: Sequence[Any] = (),
+    concurrent_groups: tuple[tuple[str, ...], ...] = (),
+    topology=None,
+    world_size: int = 1,
+    rank: int = 0,
+    comm_id: str = "",
+    transport: str = METAL_EP_TRANSPORT,
+    wire_codec: str | None = None,
+    bundle_or_path: Mapping[str, Any] | str | pathlib.Path | None = None,
+    expected_file_sha256: str | None = None,
+    require_attestation: bool = False,
+) -> MetalFXLoweringResult:
+    """Lower solved EP and CP ``CompiledOpPlan``s into a ``MetalFXLoweringResult``."""
+    ep_specs: list[MetalGraphEpSpec] = []
+    hs_specs: list[MetalHierSoftmaxDescriptor] = []
+    events: list[MetalSharedEventEdge] = []
+    digests: list[str] = []
+
+    for ep_item in ep_plans:
+        if isinstance(ep_item, MetalGraphEpSpec):
+            spec = ep_item
+        else:
+            spec = _metal_graph_ep_spec(ep_item, concurrent_groups, topology)
+        ep_specs.append(spec)
+        events.extend(spec.shared_events)
+        digests.append(spec.plan_digest)
+
+    for hs_item in hier_softmax_plans:
+        if isinstance(hs_item, MetalHierSoftmaxDescriptor):
+            hs = hs_item
+        else:
+            hs = emit_metal_hier_softmax_descriptor(
+                hs_item,
+                concurrent_groups=concurrent_groups,
+                topology=topology,
+            )
+        hs_specs.append(hs)
+        events.extend(hs.shared_events)
+        digests.append(hs.plan_digest)
+
+    eff_wire = wire_codec
+    if eff_wire is None:
+        if ep_specs:
+            eff_wire = ep_specs[0].wire_codec
+        elif hs_specs:
+            eff_wire = hs_specs[0].wire_codec
+        else:
+            eff_wire = "bf16"
+
+    return MetalFXLoweringResult(
+        ep_specs=tuple(ep_specs),
+        hier_softmax_specs=tuple(hs_specs),
+        shared_events=tuple(events),
+        world_size=world_size,
+        rank=rank,
+        comm_id=comm_id,
+        transport=transport,
+        wire_codec=eff_wire,
+        plan_digest="|".join(d for d in digests if d),
+        bundle_or_path=bundle_or_path,
+        expected_file_sha256=expected_file_sha256,
+        require_attestation=require_attestation,
+    )
+
+
+class MetalGraphProgram:
+    """Single compiler-lowered Metal 4 executable over ``libmesh-graph.dylib``.
+
+    Consumes a ``MetalFXLoweringResult`` containing ``EP_RDMA_DISPATCH``,
+    ``EP_RDMA_COMBINE``, ``HIER_SOFTMAX_REDUCE``, and ``MTLSharedEvent``
+    ``gpu_nax || tb5_rdma`` overlap descriptors, verifies attestation
+    fail-closed before opening any Metal graph, compiles all ops into ONE
+    ``mesh_graph_t`` handle, and executes directly on Apple Silicon Metal 4.
+    """
+
+    def __init__(
+        self,
+        lowering: MetalFXLoweringResult,
+        *,
+        lib_path: str | pathlib.Path | None = None,
+        bundle_or_path: Mapping[str, Any] | str | pathlib.Path | None = None,
+        expected_file_sha256: str | None = None,
+        require_attestation: bool | None = None,
+        attestation_world_size: int | None = None,
+        rank_tokens: Sequence[int] | None = None,
+        emit_local_experts: Callable[[int, dict[str, int]], None] | None = None,
+        lib: C.CDLL | None = None,
+    ) -> None:
+        if not isinstance(lowering, MetalFXLoweringResult):
+            raise MetalEpRdmaPlanError(
+                "MetalGraphProgram requires a MetalFXLoweringResult, "
+                f"got {type(lowering).__name__}"
+            )
+        if lowering.transport != METAL_EP_TRANSPORT:
+            raise MetalEpRdmaPlanError(
+                f"MetalGraphProgram requires transport={METAL_EP_TRANSPORT!r}, "
+                f"refusing {lowering.transport!r}"
+            )
+        if not lowering.ep_specs and not lowering.hier_softmax_specs:
+            raise MetalEpRdmaPlanError(
+                "MetalFXLoweringResult must contain at least one EP or "
+                "HIER_SOFTMAX_REDUCE op"
+            )
+
+        eff_bundle = (
+            bundle_or_path
+            if bundle_or_path is not None
+            else lowering.bundle_or_path
+        )
+        eff_sha = (
+            expected_file_sha256
+            if expected_file_sha256 is not None
+            else lowering.expected_file_sha256
+        )
+        eff_req = (
+            lowering.require_attestation
+            if require_attestation is None
+            else bool(require_attestation)
+        )
+
+        self.attestation: dict[str, Any] | None = None
+        if eff_bundle is not None:
+            req_backend = METAL_EP_BACKEND if lowering.ep_specs else None
+            self.attestation = verify_metal_bundle_attestation(
+                eff_bundle,
+                expected_file_sha256=eff_sha,
+                transport=lowering.transport,
+                world_size=attestation_world_size,
+                wire_mode=lowering.wire_codec,
+                require_ep_backend=req_backend,
+            )
+        elif eff_req:
+            raise MetalEpRdmaPlanError(
+                "MetalGraphProgram require_attestation=True requires a signed "
+                "mesh_cluster_plan_bundle_v1 bundle"
+            )
+
+        wm_int = WIRE_MODE_MAP.get(lowering.wire_codec)
+        if wm_int is None:
+            raise MetalEpRdmaPlanError(
+                f"Unsupported wire_codec={lowering.wire_codec!r} for MetalGraphProgram"
+            )
+
+        self.lowering = lowering
+        self._lib = lib if lib is not None else load_metal_graph_lib(lib_path)
+        self._handle = self._lib.mesh_graph_create(
+            int(lowering.world_size),
+            int(lowering.rank),
+            lowering.comm_id.encode("utf-8"),
+            int(wm_int),
+        )
+        if not self._handle:
+            raise MetalEpRdmaPlanError("mesh_graph_create failed")
+
+        self.ep_bindings: list[NativeMetalEp] = []
+        self.hier_softmax_bindings: list[NativeMetalHierSoftmax] = []
+        self._buffer_meta: dict[str, tuple[int, tuple[int, ...], torch.dtype]] = {}
+        self._output_names: list[str] = []
+
+        try:
+            for idx, ep_spec in enumerate(lowering.ep_specs):
+                native_ep = lower_metal_ep_rdma_plan_to_graph(
+                    self._handle,
+                    ep_spec,
+                    wire_codec=ep_spec.wire_codec,
+                    rank_tokens=rank_tokens,
+                    emit_local_experts=emit_local_experts,
+                    lib=self._lib,
+                )
+                self.ep_bindings.append(native_ep)
+                pfx = "" if len(lowering.ep_specs) == 1 else f"ep{idx}."
+                m_tok = ep_spec.max_tokens
+                hid = ep_spec.hidden_dim
+                tk = ep_spec.topk
+                for nm, sh, dt in (
+                    ("a1q", (m_tok, hid), torch.bfloat16),
+                    ("dispatched_a1q", (m_tok, hid), torch.bfloat16),
+                    ("topk_weights", (m_tok, tk), torch.float32),
+                    ("dispatched_topk_weights", (m_tok, tk), torch.float32),
+                    ("topk_ids", (m_tok, tk), torch.int64),
+                    ("dispatched_topk_ids", (m_tok, tk), torch.int64),
+                    ("partial_out", (m_tok, hid), torch.bfloat16),
+                    ("combined_out", (m_tok, hid), torch.bfloat16),
+                ):
+                    self._buffer_meta[f"{pfx}{nm}"] = (
+                        native_ep.buffers[nm],
+                        sh,
+                        dt,
+                    )
+                self._output_names.extend(
+                    [
+                        f"{pfx}dispatched_a1q",
+                        f"{pfx}dispatched_topk_weights",
+                        f"{pfx}dispatched_topk_ids",
+                        f"{pfx}combined_out",
+                    ]
+                )
+
+            for idx, hs_spec in enumerate(lowering.hier_softmax_specs):
+                native_hs = lower_metal_hier_softmax_to_graph(
+                    self._handle,
+                    hs_spec,
+                    world_size=lowering.world_size,
+                    lib=self._lib,
+                )
+                self.hier_softmax_bindings.append(native_hs)
+                pfx = "" if len(lowering.hier_softmax_specs) == 1 else f"cp{idx}."
+                r_cnt = hs_spec.rows
+                hd = hs_spec.head_dim
+                peer_dt = (
+                    torch.bfloat16
+                    if hs_spec.wire_codec == "bf16"
+                    else torch.uint8
+                )
+                peer_sh = (
+                    (r_cnt, hd)
+                    if hs_spec.wire_codec == "bf16"
+                    else (r_cnt * hs_spec.peer_row_bytes,)
+                )
+                for nm, sh, dt in (
+                    ("local_o", (r_cnt, hd), torch.bfloat16),
+                    ("local_lse", (r_cnt,), torch.float32),
+                    ("peer_o", peer_sh, peer_dt),
+                    ("peer_lse", (r_cnt,), torch.float32),
+                    ("out_o", (r_cnt, hd), torch.bfloat16),
+                    ("out_lse", (r_cnt,), torch.float32),
+                ):
+                    self._buffer_meta[f"{pfx}{nm}"] = (
+                        native_hs.buffers[nm],
+                        sh,
+                        dt,
+                    )
+                self._output_names.extend([f"{pfx}out_o", f"{pfx}out_lse"])
+
+            rc = self._lib.mesh_graph_compile(self._handle)
+            if rc != 0:
+                raise MetalEpRdmaPlanError(f"mesh_graph_compile failed with rc={rc}")
+        except Exception:
+            self.close()
+            raise
+
+    @property
+    def handle(self) -> int:
+        return int(self._handle)
+
+    @property
+    def buffer_names(self) -> tuple[str, ...]:
+        return tuple(self._buffer_meta.keys())
+
+    def tensor(self, name: str) -> torch.Tensor:
+        """Zero-copy ``torch.Tensor`` view over a shared Metal 4 graph buffer."""
+        if not self._handle:
+            raise MetalEpRdmaPlanError("MetalGraphProgram has been closed")
+        if name not in self._buffer_meta:
+            raise KeyError(
+                f"Unknown buffer {name!r}; available={sorted(self._buffer_meta)}"
+            )
+        buf_id, shape, dtype = self._buffer_meta[name]
+        ptr = self._lib.mesh_graph_buffer_ptr(self._handle, buf_id)
+        if not ptr:
+            raise MetalEpRdmaPlanError(
+                f"mesh_graph_buffer_ptr returned NULL for {name!r} (id={buf_id})"
+            )
+        nbytes = math.prod(shape) * dtype.itemsize
+        raw = (C.c_byte * nbytes).from_address(ptr)
+        return torch.frombuffer(raw, dtype=dtype, count=math.prod(shape)).reshape(shape)
+
+    def run(self, n_steps: int = 1, warm_steps: int = 0) -> tuple[float, float]:
+        """Run the compiled Metal 4 graph via ``mesh_graph_run``.
+
+        Returns ``(steady_ms_per_step, total_wall_ms)``.
+        """
+        if not self._handle:
+            raise MetalEpRdmaPlanError("MetalGraphProgram has been closed")
+        wall = C.c_double(0.0)
+        steady_ms = float(
+            self._lib.mesh_graph_run(
+                self._handle,
+                int(n_steps),
+                int(warm_steps),
+                None,
+                0,
+                C.byref(wall),
+            )
+        )
+        return steady_ms, float(wall.value)
+
+    def submit_step(self, step_idx: int = 0) -> int:
+        if not self._handle:
+            raise MetalEpRdmaPlanError("MetalGraphProgram has been closed")
+        cb = int(self._lib.mesh_graph_submit_step(self._handle, int(step_idx)))
+        if not cb:
+            raise MetalEpRdmaPlanError("mesh_graph_submit_step returned NULL")
+        return cb
+
+    def wait_step(self, cb_handle: int) -> None:
+        self._lib.mesh_graph_wait_step(C.c_void_p(cb_handle))
+
+    def execute(
+        self,
+        inputs: Mapping[str, torch.Tensor] | None = None,
+        *,
+        n_steps: int = 1,
+        warm_steps: int = 0,
+    ) -> dict[str, torch.Tensor]:
+        """Populate inputs, run the compiled Metal 4 graph, and return output views."""
+        if inputs is not None:
+            for name, src in inputs.items():
+                dst = self.tensor(name)
+                if src.dtype == dst.dtype and tuple(src.shape) == tuple(dst.shape):
+                    dst.copy_(src)
+                elif dst.dtype == torch.uint8:
+                    raw = src.contiguous().view(torch.uint8).reshape(-1)
+                    if int(raw.numel()) > int(dst.numel()):
+                        raise MetalEpRdmaPlanError(
+                            f"Input {name!r} byte length {int(raw.numel())} > "
+                            f"buffer capacity {int(dst.numel())}"
+                        )
+                    dst[: int(raw.numel())].copy_(raw)
+                else:
+                    dst.copy_(src.to(dst.dtype).reshape(dst.shape))
+        self.run(n_steps=n_steps, warm_steps=warm_steps)
+        return {name: self.tensor(name) for name in self._output_names}
+
+    def stats(self) -> dict[str, int]:
+        if not self._handle:
+            raise MetalEpRdmaPlanError("MetalGraphProgram has been closed")
+        n_ops = C.c_uint32(0)
+        n_waves = C.c_uint32(0)
+        n_i8 = C.c_uint32(0)
+        conc = int(
+            self._lib.mesh_graph_stats(
+                self._handle,
+                C.byref(n_ops),
+                C.byref(n_waves),
+                C.byref(n_i8),
+            )
+        )
+        return {
+            "ops": int(n_ops.value),
+            "waves": int(n_waves.value),
+            "fused_i8": int(n_i8.value),
+            "concurrent": conc,
+        }
+
+    def close(self) -> None:
+        if getattr(self, "_handle", 0):
+            self._lib.mesh_graph_destroy(self._handle)
+            self._handle = 0
+
+    def __enter__(self) -> MetalGraphProgram:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
 
 
 @dataclass(frozen=True)

@@ -9,8 +9,13 @@ emission and full-SDPA equivalence verification.
 
 from __future__ import annotations
 
+import ctypes
 import math
+import threading
 from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -46,7 +51,16 @@ from .numerics_ir import (
 
 CP_DEFAULT_TARGET = "sm120_rtx5090"
 CP_DEFAULT_PROFILE_ID = "sm120_act_wire_comm_v1"
+DEFAULT_CP_MIN_COMPRESS_BYTES = 64 * 1024
 _ALIGN_BYTES = 256
+_CP_IPC_SUPPORTED_SIZE = 2
+_CP_WIRE_ALIASES = {"had_int6_wire_v1": "had_int6_pk"}
+_CP_SUPPORTED_WIRE_CODECS = frozenset({"bf16", "had_int6_pk", *_CP_WIRE_ALIASES})
+_CP_SIM_WAIT_TIMEOUT_S = 5.0
+_CP_NUM_SLOTS = 2
+_CP_FLAG_BYTES = 256
+
+CpSoftmaxCompiledPlan = CompiledOpPlan
 
 
 class CpSoftmaxPlanError(NoFeasiblePlanError, ValueError):
@@ -723,13 +737,779 @@ def cp_attention_reference_and_reduce(
     return cp_out, ref_out
 
 
+def _normalize_cp_wire_codec(wire_codec: str) -> str:
+    return _CP_WIRE_ALIASES.get(wire_codec, wire_codec)
+
+
+def _validate_cp_reducer_options(
+    *,
+    cp_size: int,
+    num_heads: int,
+    head_dim: int,
+    max_batch: int,
+    wire_codec: str,
+    min_compress_bytes: int,
+) -> str:
+    if isinstance(cp_size, bool) or int(cp_size) != _CP_IPC_SUPPORTED_SIZE:
+        raise CpSoftmaxPlanError(
+            f"MeshIpcCpSoftmaxReducer requires cp_size={_CP_IPC_SUPPORTED_SIZE}, "
+            f"got {cp_size!r}"
+        )
+    _validate_positive_int(num_heads, "num_heads")
+    _validate_positive_int(head_dim, "head_dim")
+    _validate_positive_int(max_batch, "max_batch")
+    if wire_codec not in _CP_SUPPORTED_WIRE_CODECS:
+        raise CpSoftmaxPlanError(
+            f"Unsupported wire_codec={wire_codec!r} for MeshIpcCpSoftmaxReducer; "
+            f"expected one of {sorted(_CP_SUPPORTED_WIRE_CODECS)}"
+        )
+    norm_codec = _normalize_cp_wire_codec(wire_codec)
+    if norm_codec == "had_int6_pk" and (int(head_dim) % 64) != 0:
+        raise CpSoftmaxPlanError(
+            f"CP softmax had_int6_pk requires head_dim % 64 == 0, got {head_dim}"
+        )
+    if (
+        isinstance(min_compress_bytes, bool)
+        or not isinstance(min_compress_bytes, int)
+        or min_compress_bytes < 0
+    ):
+        raise CpSoftmaxPlanError(
+            "min_compress_bytes must be a non-negative int, got "
+            f"{min_compress_bytes!r}"
+        )
+    return norm_codec
+
+
+def _bind_cp_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
+    c_vp = ctypes.c_void_p
+    c_i32 = ctypes.c_int32
+    c_i64 = ctypes.c_int64
+    c_rc = ctypes.c_int
+
+    lib.sm120_cp_softmax_p2p_push_bf16.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i64,
+        c_i64,
+        c_i32,
+        c_vp,
+        c_vp,
+        c_vp,
+    ]
+    lib.sm120_cp_softmax_p2p_push_bf16.restype = c_rc
+
+    lib.sm120_cp_softmax_p2p_wait_merge_bf16.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i64,
+        c_i64,
+        c_i32,
+        c_vp,
+        c_vp,
+        c_vp,
+    ]
+    lib.sm120_cp_softmax_p2p_wait_merge_bf16.restype = c_rc
+
+    lib.sm120_cp_softmax_p2p_push_had6_pk.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i64,
+        c_i64,
+        c_i32,
+        c_vp,
+        c_vp,
+        c_vp,
+    ]
+    lib.sm120_cp_softmax_p2p_push_had6_pk.restype = c_rc
+
+    lib.sm120_cp_softmax_p2p_wait_merge_had6_pk.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i64,
+        c_i64,
+        c_i32,
+        c_vp,
+        c_vp,
+        c_vp,
+    ]
+    lib.sm120_cp_softmax_p2p_wait_merge_had6_pk.restype = c_rc
+    return lib
+
+
+def merge_lse_pair(
+    local_o: torch.Tensor,
+    local_lse: torch.Tensor,
+    peer_o: torch.Tensor,
+    peer_lse: torch.Tensor,
+    *,
+    is_lse_base_on_e: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Empty-partition-safe FP32 LSE-weighted merge of two CP=2 rank partials.
+
+    Matches ``cp_softmax_compute_weights`` in ``csrc/sm120_ep_ipc.cu`` and
+    vLLM's ``cp_lse_ag_out_rs`` / ``cp_lse_ag_out_ar`` exact semantics,
+    preventing ``(-inf) - (-inf)`` and dead-partition ``0 * NaN`` propagation.
+    """
+    if local_o.shape != peer_o.shape or local_lse.shape != peer_lse.shape:
+        raise CpSoftmaxPlanError(
+            f"Mismatched CP partial shapes: o=({tuple(local_o.shape)}, "
+            f"{tuple(peer_o.shape)}), lse=({tuple(local_lse.shape)}, "
+            f"{tuple(peer_lse.shape)})"
+        )
+    if local_lse.shape != local_o.shape[:-1]:
+        raise CpSoftmaxPlanError(
+            f"lse shape {tuple(local_lse.shape)} incompatible with o shape "
+            f"{tuple(local_o.shape)}"
+        )
+
+    out_dtype = local_o.dtype
+    raw_a = local_lse.float()
+    raw_b = peer_lse.float()
+    valid_a = torch.isfinite(raw_a)
+    valid_b = torch.isfinite(raw_b)
+    both_valid = valid_a & valid_b
+    only_a = valid_a & (~valid_b)
+    only_b = (~valid_a) & valid_b
+
+    ln2 = math.log(2.0)
+    log2_e = 1.0 / ln2
+    la = raw_a if is_lse_base_on_e else (raw_a * ln2)
+    lb = raw_b if is_lse_base_on_e else (raw_b * ln2)
+
+    neg_inf = torch.full_like(la, -math.inf)
+    zeros_s = torch.zeros_like(la)
+    la_safe = torch.where(both_valid, la, zeros_s)
+    lb_safe = torch.where(both_valid, lb, zeros_s)
+    m_max = torch.maximum(la_safe, lb_safe)
+    wa_both = torch.exp(la_safe - m_max)
+    wb_both = torch.exp(lb_safe - m_max)
+    denom = wa_both + wb_both
+    inv_d = torch.where(denom > 0.0, 1.0 / denom.clamp_min(1e-30), zeros_s)
+    lse_both_e = m_max + torch.log(denom.clamp_min(1e-30))
+    lse_both = lse_both_e if is_lse_base_on_e else (lse_both_e * log2_e)
+
+    wa_norm = torch.where(
+        both_valid,
+        wa_both * inv_d,
+        torch.where(only_a, torch.ones_like(la), zeros_s),
+    )
+    wb_norm = torch.where(
+        both_valid,
+        wb_both * inv_d,
+        torch.where(only_b, torch.ones_like(lb), zeros_s),
+    )
+    merged_lse = torch.where(
+        both_valid,
+        lse_both,
+        torch.where(only_a, raw_a, torch.where(only_b, raw_b, neg_inf)),
+    )
+
+    oa_f = local_o.float()
+    ob_f = peer_o.float()
+    oa = torch.where(valid_a.unsqueeze(-1), oa_f, torch.zeros_like(oa_f))
+    ob = torch.where(valid_b.unsqueeze(-1), ob_f, torch.zeros_like(ob_f))
+    out_f32 = wa_norm.unsqueeze(-1) * oa + wb_norm.unsqueeze(-1) * ob
+    return out_f32.to(out_dtype), merged_lse
+
+
+@dataclass(frozen=True)
+class _CpArenaLayout:
+    slot_stride_bytes: int
+    o_slot_bytes: int
+    lse_slot_offset_in_slot: int
+    lse_slot_bytes: int
+    flags_offset: int
+    total_bytes: int
+
+
+def _compute_cp_arena_layout(
+    *, max_rows: int, head_dim: int, wire_codec: str
+) -> _CpArenaLayout:
+    from .sm120_ep_ipc import _wire_row_bytes
+
+    bf16_row_bytes = int(head_dim) * 4  # headroom for FP32 CPU sim & BF16 CUDA
+    wire_row_bytes = _wire_row_bytes(head_dim, wire_codec)
+    o_slot_bytes = _align_up(max_rows * max(bf16_row_bytes, wire_row_bytes))
+    lse_slot_bytes = _align_up(max_rows * 4)
+    slot_stride = o_slot_bytes + lse_slot_bytes
+    flags_offset = _CP_NUM_SLOTS * slot_stride
+    total_bytes = flags_offset + _CP_FLAG_BYTES
+    return _CpArenaLayout(
+        slot_stride_bytes=slot_stride,
+        o_slot_bytes=o_slot_bytes,
+        lse_slot_offset_in_slot=o_slot_bytes,
+        lse_slot_bytes=lse_slot_bytes,
+        flags_offset=flags_offset,
+        total_bytes=total_bytes,
+    )
+
+
+class MeshIpcCpSoftmaxReducer:
+    """Zero-sync SM120 CUDA-IPC P2P ``HIER_SOFTMAX_REDUCE`` (CP=2) reducer.
+
+    Uses ping-pong symmetric memory slots with system-scope PTX release/acquire
+    sequence flags so consecutive CP attention layers execute without host
+    synchronization and remain 100% CUDA-graph capturable.
+    """
+
+    def __init__(
+        self,
+        device_group: Any = None,
+        *,
+        cp_size: int = 2,
+        num_heads: int = 16,
+        head_dim: int = 256,
+        max_batch: int = 8192,
+        wire_codec: str = "bf16",
+        min_compress_bytes: int = DEFAULT_CP_MIN_COMPRESS_BYTES,
+        bundle_digest: str = "",
+        device: torch.device | str | None = None,
+        lib_path: str | Path | None = None,
+        compiled_plan: CpSoftmaxCompiledPlan | None = None,
+        _cpu_sim_state: dict[str, Any] | None = None,
+    ) -> None:
+        norm_codec = _validate_cp_reducer_options(
+            cp_size=cp_size,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            max_batch=max_batch,
+            wire_codec=wire_codec,
+            min_compress_bytes=min_compress_bytes,
+        )
+        self.cp_size = int(cp_size)
+        self.num_heads = int(num_heads)
+        self.head_dim = int(head_dim)
+        self.max_batch = int(max_batch)
+        self.max_rows = self.max_batch * self.num_heads
+        self.wire_codec = norm_codec
+        self.min_compress_bytes = int(min_compress_bytes)
+        self.bundle_digest = str(bundle_digest)
+        self.compiled_plan = (
+            compiled_plan
+            if compiled_plan is not None
+            else build_cp_softmax_compiled_plan(
+                cp_size=self.cp_size,
+                num_heads=self.num_heads,
+                head_dim=self.head_dim,
+                max_batch=self.max_batch,
+            )
+        )
+        self._layout = _compute_cp_arena_layout(
+            max_rows=self.max_rows,
+            head_dim=self.head_dim,
+            wire_codec=self.wire_codec,
+        )
+        self.total_arena_bytes = self._layout.total_bytes
+        self._destroyed = False
+        self._slot_parity = 0
+        self.last_wire_codec_used: str = "bf16"
+        self.last_wire_bytes: int = 0
+        self.last_bf16_baseline_bytes: int = 0
+
+        if _cpu_sim_state is not None:
+            self._init_cpu_sim(_cpu_sim_state)
+            return
+
+        if device_group is None:
+            raise CpSoftmaxPlanError(
+                "MeshIpcCpSoftmaxReducer requires a valid CUDA device_group "
+                "when not initialized via create_cpu_pair()"
+            )
+        self.device_group = device_group
+        dev = (
+            torch.device(device)
+            if device is not None
+            else torch.device("cuda", torch.cuda.current_device())
+        )
+        if dev.type != "cuda":
+            raise CpSoftmaxPlanError(
+                f"MeshIpcCpSoftmaxReducer requires a CUDA device, got {dev}"
+            )
+        self.device = dev
+        self._backend = "cuda"
+        self._init_cuda_backend(lib_path=lib_path)
+
+    def _init_cpu_sim(self, sim: dict[str, Any]) -> None:
+        self.device_group = None
+        self.rank = int(sim["rank"])
+        self.world_size = _CP_IPC_SUPPORTED_SIZE
+        self.peer_rank = 1 - self.rank
+        self.device = torch.device("cpu")
+        self._backend = "cpu_sim"
+        self._lib = None
+        self.symm_arena: torch.Tensor | None = sim["local_arena"]
+        self.peer_arena: torch.Tensor | None = sim["peer_arena"]
+        self.handle = None
+        self.ctrl_local: torch.Tensor | None = torch.zeros(
+            (4,), dtype=torch.uint32, device="cpu"
+        )
+        self._sim_cond: threading.Condition = sim["cond"]
+
+    def _init_cuda_backend(self, *, lib_path: str | Path | None) -> None:
+        import torch.distributed as dist
+        import torch.distributed._symmetric_memory as symm_mem
+
+        from .sm120_ep_ipc import _enable_p2p_peer, load_sm120_ep_ipc_lib
+
+        self.rank = int(dist.get_rank(self.device_group))
+        self.world_size = int(dist.get_world_size(self.device_group))
+        if self.world_size != _CP_IPC_SUPPORTED_SIZE:
+            raise CpSoftmaxPlanError(
+                f"MeshIpcCpSoftmaxReducer requires group world_size=2, "
+                f"got {self.world_size}"
+            )
+        self.peer_rank = 1 - self.rank
+
+        self._lib = _bind_cp_lib_symbols(load_sm120_ep_ipc_lib(lib_path))
+
+        local_idx = (
+            torch.cuda.current_device()
+            if self.device.index is None
+            else int(self.device.index)
+        )
+        peer_idx_t = torch.tensor([local_idx], dtype=torch.int32, device=self.device)
+        gathered_idx = [torch.empty_like(peer_idx_t) for _ in range(2)]
+        dist.all_gather(gathered_idx, peer_idx_t, group=self.device_group)
+        _enable_p2p_peer(local_idx, int(gathered_idx[self.peer_rank].item()))
+
+        self.symm_arena = symm_mem.empty(
+            (self.total_arena_bytes,), dtype=torch.uint8, device=self.device
+        )
+        self.handle = symm_mem.rendezvous(
+            self.symm_arena, self.device_group.group_name
+        )
+        self.peer_arena = self.handle.get_buffer(
+            self.peer_rank, self.symm_arena.shape, torch.uint8
+        )
+        self.symm_arena[self._layout.flags_offset :].zero_()
+        self.ctrl_local = torch.zeros((4,), dtype=torch.uint32, device=self.device)
+        self.handle.barrier()
+
+        local_base = int(self.symm_arena.data_ptr())
+        peer_base = int(self.peer_arena.data_ptr())
+        self._local_base_ptr = local_base
+        self._peer_base_ptr = peer_base
+        self._local_flag_ptr = local_base + self._layout.flags_offset
+        self._peer_flag_ptr = peer_base + self._layout.flags_offset
+        self._dev_seq_ptr = int(self.ctrl_local.data_ptr())
+
+    @classmethod
+    def create_cpu_pair(
+        cls,
+        *,
+        num_heads: int = 16,
+        head_dim: int = 256,
+        max_batch: int = 1024,
+        wire_codec: str = "bf16",
+        min_compress_bytes: int = DEFAULT_CP_MIN_COMPRESS_BYTES,
+        bundle_digest: str = "",
+    ) -> tuple[MeshIpcCpSoftmaxReducer, MeshIpcCpSoftmaxReducer]:
+        """Construct a paired two-rank CPU-simulated CP=2 softmax reducer."""
+        norm_codec = _validate_cp_reducer_options(
+            cp_size=2,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            max_batch=max_batch,
+            wire_codec=wire_codec,
+            min_compress_bytes=min_compress_bytes,
+        )
+        plan = build_cp_softmax_compiled_plan(
+            cp_size=2,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            max_batch=max_batch,
+        )
+        layout = _compute_cp_arena_layout(
+            max_rows=max_batch * num_heads,
+            head_dim=head_dim,
+            wire_codec=norm_codec,
+        )
+        arena0 = torch.zeros((layout.total_bytes,), dtype=torch.uint8, device="cpu")
+        arena1 = torch.zeros((layout.total_bytes,), dtype=torch.uint8, device="cpu")
+        cond = threading.Condition()
+
+        r0 = cls(
+            cp_size=2,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            max_batch=max_batch,
+            wire_codec=norm_codec,
+            min_compress_bytes=min_compress_bytes,
+            bundle_digest=bundle_digest,
+            compiled_plan=plan,
+            _cpu_sim_state={
+                "rank": 0,
+                "local_arena": arena0,
+                "peer_arena": arena1,
+                "cond": cond,
+            },
+        )
+        r1 = cls(
+            cp_size=2,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            max_batch=max_batch,
+            wire_codec=norm_codec,
+            min_compress_bytes=min_compress_bytes,
+            bundle_digest=bundle_digest,
+            compiled_plan=plan,
+            _cpu_sim_state={
+                "rank": 1,
+                "local_arena": arena1,
+                "peer_arena": arena0,
+                "cond": cond,
+            },
+        )
+        return r0, r1
+
+    def _ensure_alive(self) -> None:
+        if self._destroyed:
+            raise RuntimeError("MeshIpcCpSoftmaxReducer has been destroyed")
+
+    def _select_codec(
+        self, num_rows: int, head_dim: int, dtype: torch.dtype
+    ) -> str:
+        bf16_bytes = num_rows * head_dim * 2
+        if (
+            self.wire_codec == "had_int6_pk"
+            and dtype == torch.bfloat16
+            and num_rows > 0
+            and head_dim > 0
+            and (head_dim % 64) == 0
+            and bf16_bytes >= self.min_compress_bytes
+        ):
+            return "had_int6_pk"
+        return "bf16"
+
+    def _sim_barrier_exchange(self) -> None:
+        assert self.ctrl_local is not None
+        assert self.symm_arena is not None and self.peer_arena is not None
+        flag_off = self._layout.flags_offset
+        target = int(self.ctrl_local[0].item()) + 1
+        peer_flag = self.peer_arena[flag_off : flag_off + 4].view(torch.uint32)
+        local_flag = self.symm_arena[flag_off : flag_off + 4].view(torch.uint32)
+        with self._sim_cond:
+            peer_flag[0] = target
+            self._sim_cond.notify_all()
+            ok = self._sim_cond.wait_for(
+                lambda: int(local_flag[0].item()) >= target,
+                timeout=_CP_SIM_WAIT_TIMEOUT_S,
+            )
+            if not ok:
+                raise TimeoutError(
+                    f"CP rank {self.rank} timed out waiting on cp_flag={target}"
+                )
+        self.ctrl_local[0] = target
+
+    def combine(
+        self,
+        cp_attn_out: torch.Tensor,
+        cp_attn_lse: torch.Tensor,
+        *,
+        reduce_scatter_heads: bool = False,
+        return_lse: bool = False,
+        is_lse_base_on_e: bool = True,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Exchange and merge CP=2 attention outputs ``[B, H, D]`` and LSE ``[B, H]``.
+
+        Matches vLLM's ``cp_lse_ag_out_ar`` (``reduce_scatter_heads=False``) and
+        ``cp_lse_ag_out_rs`` (``reduce_scatter_heads=True``).
+        """
+        self._ensure_alive()
+        if cp_attn_out.ndim != 3:
+            raise CpSoftmaxPlanError(
+                f"cp_attn_out must be 3D [B, H, D], got {tuple(cp_attn_out.shape)}"
+            )
+        if cp_attn_lse.ndim != 2 or cp_attn_lse.shape != cp_attn_out.shape[:2]:
+            raise CpSoftmaxPlanError(
+                "cp_attn_lse must be 2D [B, H] matching "
+                f"{tuple(cp_attn_out.shape[:2])}, got {tuple(cp_attn_lse.shape)}"
+            )
+        if cp_attn_out.device != self.device or cp_attn_lse.device != self.device:
+            raise CpSoftmaxPlanError(
+                f"CP softmax tensors must live on {self.device}, got "
+                f"{cp_attn_out.device} and {cp_attn_lse.device}"
+            )
+
+        batch, num_heads, head_dim = (int(d) for d in cp_attn_out.shape)
+        if reduce_scatter_heads:
+            if (num_heads % self.cp_size) != 0:
+                raise CpSoftmaxPlanError(
+                    f"reduce_scatter_heads=True requires num_heads ({num_heads}) "
+                    f"divisible by cp_size ({self.cp_size})"
+                )
+            h_out = num_heads // self.cp_size
+            my_h0 = self.rank * h_out
+            peer_h0 = self.peer_rank * h_out
+            local_o = cp_attn_out[:, my_h0 : my_h0 + h_out, :].contiguous()
+            local_lse = (
+                cp_attn_lse[:, my_h0 : my_h0 + h_out].float().contiguous()
+            )
+            push_o = cp_attn_out[:, peer_h0 : peer_h0 + h_out, :].contiguous()
+            push_lse = (
+                cp_attn_lse[:, peer_h0 : peer_h0 + h_out].float().contiguous()
+            )
+        else:
+            h_out = num_heads
+            local_o = cp_attn_out.contiguous()
+            local_lse = cp_attn_lse.float().contiguous()
+            push_o = local_o
+            push_lse = local_lse
+
+        num_rows = batch * h_out
+        if num_rows > self.max_rows:
+            raise CpSoftmaxPlanError(
+                f"CP softmax rows {num_rows} exceeds arena max_rows={self.max_rows}"
+            )
+        if head_dim > self.head_dim:
+            raise CpSoftmaxPlanError(
+                f"CP softmax head_dim {head_dim} exceeds arena head_dim={self.head_dim}"
+            )
+
+        from .sm120_ep_ipc import (
+            _wire_row_bytes,
+            decode_combine_fwht64,
+            encode_combine_fwht64,
+        )
+
+        codec = self._select_codec(num_rows, head_dim, local_o.dtype)
+        o_elem_bytes = local_o.element_size()
+        o_raw_bytes = num_rows * head_dim * o_elem_bytes
+        o_wire_bytes = (
+            num_rows * _wire_row_bytes(head_dim, "had_int6_pk")
+            if codec == "had_int6_pk"
+            else o_raw_bytes
+        )
+        lse_bytes = num_rows * 4
+
+        slot_off = self._slot_parity * self._layout.slot_stride_bytes
+        self._slot_parity ^= 1
+        o_off = slot_off
+        lse_off = slot_off + self._layout.lse_slot_offset_in_slot
+
+        self.last_wire_codec_used = codec
+        self.last_wire_bytes = o_wire_bytes + lse_bytes
+        self.last_bf16_baseline_bytes = num_rows * head_dim * 2 + lse_bytes
+
+        if self._backend == "cpu_sim":
+            assert self.symm_arena is not None and self.peer_arena is not None
+            if num_rows > 0 and head_dim > 0:
+                if codec == "had_int6_pk":
+                    pkt = encode_combine_fwht64(
+                        push_o.reshape(num_rows, head_dim), "had_int6_pk"
+                    )
+                    self.peer_arena[o_off : o_off + int(pkt.numel())].copy_(pkt)
+                else:
+                    self.peer_arena[o_off : o_off + o_raw_bytes].copy_(
+                        push_o.view(torch.uint8).reshape(-1)
+                    )
+                self.peer_arena[lse_off : lse_off + lse_bytes].copy_(
+                    push_lse.view(torch.uint8).reshape(-1)
+                )
+            self._sim_barrier_exchange()
+
+            if num_rows == 0 or head_dim == 0:
+                out_o = torch.empty(
+                    (batch, h_out, head_dim), dtype=local_o.dtype, device=self.device
+                )
+                out_lse = torch.empty(
+                    (batch, h_out), dtype=torch.float32, device=self.device
+                )
+                return (out_o, out_lse) if return_lse else out_o
+
+            peer_lse = (
+                self.symm_arena[lse_off : lse_off + lse_bytes]
+                .view(torch.float32)
+                .reshape((batch, h_out))
+            )
+            if codec == "had_int6_pk":
+                peer_o = decode_combine_fwht64(
+                    self.symm_arena[o_off : o_off + o_wire_bytes],
+                    "had_int6_pk",
+                    num_rows,
+                    head_dim,
+                    out_dtype=local_o.dtype,
+                ).reshape((batch, h_out, head_dim))
+            else:
+                peer_o = (
+                    self.symm_arena[o_off : o_off + o_raw_bytes]
+                    .view(local_o.dtype)
+                    .reshape((batch, h_out, head_dim))
+                )
+            out_o, out_lse = merge_lse_pair(
+                local_o,
+                local_lse,
+                peer_o,
+                peer_lse,
+                is_lse_base_on_e=is_lse_base_on_e,
+            )
+            return (out_o, out_lse) if return_lse else out_o
+
+        if local_o.dtype != torch.bfloat16:
+            raise CpSoftmaxPlanError(
+                f"CUDA MeshIpcCpSoftmaxReducer requires bfloat16 attention output, "
+                f"got {local_o.dtype}"
+            )
+        assert self._lib is not None
+        from .sm120_ep_ipc import _check_cuda_rc
+
+        stream = ctypes.c_void_p(
+            int(torch.cuda.current_stream(self.device).cuda_stream)
+        )
+        out_o = torch.empty(
+            (batch, h_out, head_dim), dtype=torch.bfloat16, device=self.device
+        )
+        out_lse = (
+            torch.empty((batch, h_out), dtype=torch.float32, device=self.device)
+            if return_lse
+            else None
+        )
+        out_lse_ptr = int(out_lse.data_ptr()) if out_lse is not None else 0
+        base_e_flag = 1 if is_lse_base_on_e else 0
+
+        if codec == "had_int6_pk":
+            rc = self._lib.sm120_cp_softmax_p2p_push_had6_pk(
+                ctypes.c_void_p(int(push_o.data_ptr()) if num_rows > 0 else 0),
+                ctypes.c_void_p(int(push_lse.data_ptr()) if num_rows > 0 else 0),
+                ctypes.c_void_p(self._peer_base_ptr + o_off),
+                ctypes.c_void_p(self._peer_base_ptr + lse_off),
+                ctypes.c_int64(num_rows),
+                ctypes.c_int64(head_dim),
+                ctypes.c_int32(base_e_flag),
+                ctypes.c_void_p(self._peer_flag_ptr),
+                ctypes.c_void_p(self._dev_seq_ptr),
+                stream,
+            )
+            _check_cuda_rc(rc, "sm120_cp_softmax_p2p_push_had6_pk")
+            rc = self._lib.sm120_cp_softmax_p2p_wait_merge_had6_pk(
+                ctypes.c_void_p(int(local_o.data_ptr()) if num_rows > 0 else 0),
+                ctypes.c_void_p(int(local_lse.data_ptr()) if num_rows > 0 else 0),
+                ctypes.c_void_p(self._local_base_ptr + o_off),
+                ctypes.c_void_p(self._local_base_ptr + lse_off),
+                ctypes.c_void_p(int(out_o.data_ptr()) if num_rows > 0 else 0),
+                ctypes.c_void_p(out_lse_ptr),
+                ctypes.c_int64(num_rows),
+                ctypes.c_int64(head_dim),
+                ctypes.c_int32(base_e_flag),
+                ctypes.c_void_p(self._local_flag_ptr),
+                ctypes.c_void_p(self._dev_seq_ptr),
+                stream,
+            )
+            _check_cuda_rc(rc, "sm120_cp_softmax_p2p_wait_merge_had6_pk")
+        else:
+            rc = self._lib.sm120_cp_softmax_p2p_push_bf16(
+                ctypes.c_void_p(int(push_o.data_ptr()) if num_rows > 0 else 0),
+                ctypes.c_void_p(int(push_lse.data_ptr()) if num_rows > 0 else 0),
+                ctypes.c_void_p(self._peer_base_ptr + o_off),
+                ctypes.c_void_p(self._peer_base_ptr + lse_off),
+                ctypes.c_int64(num_rows),
+                ctypes.c_int64(head_dim),
+                ctypes.c_int32(base_e_flag),
+                ctypes.c_void_p(self._peer_flag_ptr),
+                ctypes.c_void_p(self._dev_seq_ptr),
+                stream,
+            )
+            _check_cuda_rc(rc, "sm120_cp_softmax_p2p_push_bf16")
+            rc = self._lib.sm120_cp_softmax_p2p_wait_merge_bf16(
+                ctypes.c_void_p(int(local_o.data_ptr()) if num_rows > 0 else 0),
+                ctypes.c_void_p(int(local_lse.data_ptr()) if num_rows > 0 else 0),
+                ctypes.c_void_p(self._local_base_ptr + o_off),
+                ctypes.c_void_p(self._local_base_ptr + lse_off),
+                ctypes.c_void_p(int(out_o.data_ptr()) if num_rows > 0 else 0),
+                ctypes.c_void_p(out_lse_ptr),
+                ctypes.c_int64(num_rows),
+                ctypes.c_int64(head_dim),
+                ctypes.c_int32(base_e_flag),
+                ctypes.c_void_p(self._local_flag_ptr),
+                ctypes.c_void_p(self._dev_seq_ptr),
+                stream,
+            )
+            _check_cuda_rc(rc, "sm120_cp_softmax_p2p_wait_merge_bf16")
+
+        if return_lse:
+            assert out_lse is not None
+            return out_o, out_lse
+        return out_o
+
+    def destroy(self) -> None:
+        self._destroyed = True
+        self.symm_arena = None
+        self.peer_arena = None
+        self.handle = None
+        self.ctrl_local = None
+
+
+def build_cp_softmax_reducer(
+    device_group: Any = None,
+    *,
+    cp_size: int = 2,
+    num_heads: int = 16,
+    head_dim: int = 256,
+    max_batch: int = 8192,
+    wire_codec: str = "bf16",
+    min_compress_bytes: int = DEFAULT_CP_MIN_COMPRESS_BYTES,
+    bundle_digest: str = "",
+    device: torch.device | str | None = None,
+    lib_path: str | Path | None = None,
+) -> MeshIpcCpSoftmaxReducer:
+    """Compiler entrypoint constructing a plan-attested ``MeshIpcCpSoftmaxReducer``.
+
+    Mirrors ``sm120_ep_ipc.build_all2all_manager`` with fail-closed validation
+    and Entry-B ``CpSoftmaxCompiledPlan`` attestation.
+    """
+    norm_codec = _validate_cp_reducer_options(
+        cp_size=cp_size,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        max_batch=max_batch,
+        wire_codec=wire_codec,
+        min_compress_bytes=min_compress_bytes,
+    )
+    plan = build_cp_softmax_compiled_plan(
+        cp_size=cp_size,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        max_batch=max_batch,
+    )
+    return MeshIpcCpSoftmaxReducer(
+        device_group=device_group,
+        cp_size=cp_size,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        max_batch=max_batch,
+        wire_codec=norm_codec,
+        min_compress_bytes=min_compress_bytes,
+        bundle_digest=bundle_digest,
+        device=device,
+        lib_path=lib_path,
+        compiled_plan=plan,
+    )
+
+
 __all__ = [
     "CP_DEFAULT_PROFILE_ID",
     "CP_DEFAULT_TARGET",
+    "DEFAULT_CP_MIN_COMPRESS_BYTES",
+    "CpSoftmaxCompiledPlan",
     "CpSoftmaxPlanError",
+    "MeshIpcCpSoftmaxReducer",
     "build_cp_softmax_compiled_plan",
+    "build_cp_softmax_reducer",
     "compute_cp_chunk_partials",
     "cp_attention_reference_and_reduce",
     "hier_softmax_reduce_tree",
     "merge_lifted_softmax_pair",
+    "merge_lse_pair",
 ]
