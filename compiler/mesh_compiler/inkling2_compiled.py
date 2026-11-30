@@ -169,13 +169,16 @@ class _CompiledAttention(nn.Module):
         cfg: Inkling2CompiledConfig,
         is_local: bool,
         world_size: int = 1,
+        attn_replicated: bool = False,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.is_local = is_local
         self.world_size = world_size
-        self.n_q_local = cfg.num_attention_heads // world_size
-        self.n_kv_local = cfg.num_key_value_heads // world_size
+        self.attn_replicated = bool(attn_replicated) or (world_size == 1)
+        attn_ws = 1 if self.attn_replicated else world_size
+        self.n_q_local = cfg.num_attention_heads // attn_ws
+        self.n_kv_local = cfg.num_key_value_heads // attn_ws
         self.head_dim = cfg.head_dim
         self.d_rel = cfg.d_rel
         self.rel_extent = cfg.sliding_window_size if is_local else cfg.rel_extent
@@ -330,7 +333,7 @@ class _CompiledAttention(nn.Module):
             False,
         )
         out = F.linear(attn_g, self.wo_ud)
-        if self.world_size > 1:
+        if self.world_size > 1 and not self.attn_replicated:
             out = torch.ops.mesh.all_reduce_sum(out)
         if return_aux:
             return out, k_out, v_out, k_raw, v_raw
@@ -434,12 +437,13 @@ class _CompiledDecoderLayer(nn.Module):
         is_loop_core: bool,
         world_size: int = 1,
         tail_mxfp8_repack: StorageCodec | None = None,
+        attn_replicated: bool = False,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
         self.is_local = layer_id in set(cfg.local_layer_ids)
         self.is_loop_core = is_loop_core
-        self.attn = _CompiledAttention(cfg, self.is_local, world_size=world_size)
+        self.attn = _CompiledAttention(cfg, self.is_local, world_size=world_size, attn_replicated=attn_replicated)
         num_in = 1 if self.is_local else 3
         self.attn_norm_weight = nn.Parameter(
             torch.ones(num_in, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
@@ -481,6 +485,7 @@ class Inkling2CompiledStep(nn.Module):
         kv_share_visit: int = -1,
         return_sconv_inputs: bool = False,
         vocab_parallel: bool = False,
+        attn_replicated: bool = False,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -492,6 +497,7 @@ class Inkling2CompiledStep(nn.Module):
         self.kv_share_visit = int(kv_share_visit)
         self.return_sconv_inputs = bool(return_sconv_inputs)
         self.vocab_parallel = bool(vocab_parallel) and (world_size > 1)
+        self.attn_replicated = bool(attn_replicated) and (world_size > 1)
         if self.vocab_parallel:
             v_total = cfg.vocab_size
             v_base = v_total // world_size
@@ -510,7 +516,10 @@ class Inkling2CompiledStep(nn.Module):
         )
         core = range(cfg.loop_core_start, cfg.loop_core_end) if cfg.is_looped else range(0)
         self.layers = nn.ModuleList(
-            _CompiledDecoderLayer(cfg, i, i in core, world_size=world_size, tail_mxfp8_repack=tail_mxfp8_repack)
+            _CompiledDecoderLayer(
+                cfg, i, i in core, world_size=world_size, tail_mxfp8_repack=tail_mxfp8_repack,
+                attn_replicated=self.attn_replicated,
+            )
             for i in range(cfg.num_hidden_layers)
         )
         local_set = set(cfg.local_layer_ids)
@@ -745,7 +754,7 @@ def load_inkling2_into_compiled(
 
     model_dir = Path(model_dir)
     preshard = model_dir / f"rank_{model.rank}_of_{model.world_size}.safetensors"
-    if preshard.exists():
+    if preshard.exists() and not model.attn_replicated:
         sd = model.state_dict()
         loaded = 0
         with safe_open(str(preshard), framework="pt", device="cpu") as f:
@@ -761,6 +770,8 @@ def load_inkling2_into_compiled(
     cfg = model.cfg
     W = model.world_size
     r = model.rank
+    attn_ws = 1 if model.attn_replicated else W
+    attn_r = 0 if model.attn_replicated else r
     scale = cfg.hidden_size ** -0.5
 
     idx_path = model_dir / "model.safetensors.index.json"
@@ -772,14 +783,14 @@ def load_inkling2_into_compiled(
             p.name for p in model_dir.glob("model*.safetensors") if p.name != "mtp.safetensors"
         )
 
-    hq_loc = cfg.num_attention_heads // W
-    hkv_loc = cfg.num_key_value_heads // W
-    q0, q1 = r * hq_loc * cfg.head_dim, (r + 1) * hq_loc * cfg.head_dim
-    kv0, kv1 = r * hkv_loc * cfg.head_dim, (r + 1) * hkv_loc * cfg.head_dim
-    r0, r1 = r * hq_loc * cfg.d_rel, (r + 1) * hq_loc * cfg.d_rel
-    hq0, hq1 = r * hq_loc, (r + 1) * hq_loc
+    hq_loc = cfg.num_attention_heads // attn_ws
+    hkv_loc = cfg.num_key_value_heads // attn_ws
+    q0, q1 = attn_r * hq_loc * cfg.head_dim, (attn_r + 1) * hq_loc * cfg.head_dim
+    kv0, kv1 = attn_r * hkv_loc * cfg.head_dim, (attn_r + 1) * hkv_loc * cfg.head_dim
+    r0, r1 = attn_r * hq_loc * cfg.d_rel, (attn_r + 1) * hq_loc * cfg.d_rel
+    hq0, hq1 = attn_r * hq_loc, (attn_r + 1) * hq_loc
     wk = cfg.sconv_kernel_size
-    wp0, wp1 = r * hkv_loc * wk, (r + 1) * hkv_loc * wk
+    wp0, wp1 = attn_r * hkv_loc * wk, (attn_r + 1) * hkv_loc * wk
     inter_loc = cfg.intermediate_size // W
     i0, i1 = r * inter_loc, (r + 1) * inter_loc
 
@@ -997,6 +1008,7 @@ def compile_inkling2_buckets(
     tap_visits: tuple[int, ...] | None = None,
     kv_share_visit: int = -1,
     vocab_parallel: bool = False,
+    attn_replicated: bool = False,
 ) -> dict[str, Any]:
     """Build & compile zero-copy-shared Metal 4 buckets (`decode`, `prefill`, optional `verify`)."""
     if cfg is None:
@@ -1015,8 +1027,10 @@ def compile_inkling2_buckets(
     else:
         tap_visits = tuple(tap_visits) if tap_visits is not None else ()
 
+    eff_attn_repl = bool(attn_replicated) and (world_size > 1)
+    attn_ws = 1 if eff_attn_repl else world_size
     max_pages = max(2, (max_seq_len + page_size - 1) // page_size)
-    n_kv_local = cfg.num_key_value_heads // world_size
+    n_kv_local = cfg.num_key_value_heads // attn_ws
     page_bytes_per_side = page_size * n_kv_local * cfg.head_dim * 2
     pool_bytes_per_visit = 2 * max_pages * page_bytes_per_side
 
@@ -1025,7 +1039,7 @@ def compile_inkling2_buckets(
         if model_dir is not None
         else None
     )
-    use_streaming_meta = preshard is not None and preshard.exists()
+    use_streaming_meta = preshard is not None and preshard.exists() and not eff_attn_repl
 
     if use_streaming_meta:
         with torch.device("meta"):
@@ -1038,6 +1052,7 @@ def compile_inkling2_buckets(
                 tap_visits=tap_visits,
                 kv_share_visit=kv_share_visit,
                 vocab_parallel=vocab_parallel,
+                attn_replicated=eff_attn_repl,
             ).eval()
         loaded = 0
     else:
@@ -1050,6 +1065,7 @@ def compile_inkling2_buckets(
             tap_visits=tap_visits,
             kv_share_visit=kv_share_visit,
             vocab_parallel=vocab_parallel,
+            attn_replicated=eff_attn_repl,
         ).eval()
         loaded = 0
         if model_dir is not None and (Path(model_dir) / "config.json").exists():
@@ -1058,7 +1074,7 @@ def compile_inkling2_buckets(
     if kv_policy is None:
         kv_policy = MixedKVPolicy.from_pareto(
             kv_len=max_seq_len,
-            n_q=cfg.num_attention_heads // world_size,
+            n_q=cfg.num_attention_heads // attn_ws,
             n_kv=n_kv_local,
             head_dim=cfg.head_dim,
         )
@@ -1156,6 +1172,7 @@ def compile_inkling2_buckets(
                 kv_share_visit=kv_share_visit,
                 return_sconv_inputs=enable_draft_outputs,
                 vocab_parallel=vocab_parallel,
+                attn_replicated=eff_attn_repl,
             ).eval()
         meta_ver_inputs = tuple(t.to("meta") for t in _sample_inputs(verify_len))
         ep_ver = torch.export.export(mod_ver, meta_ver_inputs)
@@ -1185,6 +1202,7 @@ def compile_inkling2_buckets(
         "kv_share_visit": kv_share_visit,
         "enable_draft_outputs": enable_draft_outputs,
         "vocab_parallel": bool(vocab_parallel and world_size > 1),
+        "attn_replicated": eff_attn_repl,
     }
 
 

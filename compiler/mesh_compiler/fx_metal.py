@@ -2242,10 +2242,10 @@ def _lower_fx_to_ir_internal(
                 _emit_crossing_tail(node.name, yv, M, N, u1)
                 continue
 
-            # Fused NVFP4 Gate+Up GeGLU/SwiGLU for M <= 8: mul(act(wcodec_linear(x, wg)), wcodec_linear(x, wu))
+            # Fused NVFP4 Gate+Up GeGLU/SwiGLU for M <= 4: mul(act(wcodec_linear(x, wg)), wcodec_linear(x, wu))
             if (
                 int(codec_id) == int(StorageCodec.NVFP4)
-                and M <= 8
+                and M <= 4
                 and (K % 16 == 0)
                 and acc_n is None
                 and float(softcap) == 0.0
@@ -2459,40 +2459,55 @@ def _lower_fx_to_ir_internal(
             ))
             continue
 
-        # ---- Pattern C: RMSNorm / Fused AddNorm(p, res, w1, scalar, w2, eps) ----
+        # ---- Pattern C: RMSNorm / Fused AddNorm(p, res, w1, [scalar], [w2], eps) ----
         rn = _resolve_rms_norm_weight(node)
         if rn is not None:
             px_n, w1_n, eps1 = rn
             u1 = _single_user_chain(node)
-            if u1 is not None and _is_op(u1, "aten::add"):
+            if u1 is not None and _is_op(u1, "aten::add") and isinstance(u1.args[0], fx.Node) and isinstance(u1.args[1], fx.Node):
                 res_n = u1.args[1] if u1.args[0] is node else u1.args[0]
+                h_node = u1
+                scal_n = None
                 u2 = _single_user_chain(u1)
-                if u2 is not None and _is_op(u2, "aten::mul") and isinstance(u2.args[1], fx.Node):
-                    scal_n = u2.args[1] if u2.args[0] is u1 else u2.args[0]
-                    w2_node = None
-                    w2_n = None
-                    for uu in list(u2.users):
-                        rn2 = _resolve_rms_norm_weight(uu)
-                        if rn2 is not None and abs(rn2[2] - eps1) < 1e-9:
-                            w2_node = uu
-                            w2_n = rn2[1]
-                            break
+                if u2 is not None and _is_op(u2, "aten::mul") and isinstance(u2.args[0], fx.Node) and isinstance(u2.args[1], fx.Node):
+                    cand_s = u2.args[1] if u2.args[0] is u1 else u2.args[0]
+                    sv = vals.get(resolve(cand_s))
+                    if sv is not None and math.prod(sv.shape) == 1:
+                        scal_n = cand_s
+                        h_node = u2
+                w2_node = None
+                w2_n = None
+                for uu in list(h_node.users):
+                    rn2 = _resolve_rms_norm_weight(uu)
+                    if rn2 is not None and abs(rn2[2] - eps1) < 1e-9:
+                        w2_node = uu
+                        w2_n = rn2[1]
+                        break
+                ov = ensure_val(h_node)
+                rv = vals.get(resolve(res_n))
+                if rv is not None and rv.shape == ov.shape and rv.mg_dtype == ov.mg_dtype:
+                    consumed.add(u1)
+                    if h_node is not u1:
+                        consumed.add(h_node)
                     if w2_node is not None:
-                        consumed.add(u1)
-                        consumed.add(u2)
                         consumed.add(w2_node)
-                        ov = ensure_val(u2)
                         ensure_val(w2_node)
-                        rows = math.prod(ov.shape[:-1])
-                        dim = ov.shape[-1]
-                        ops.append(IRNode(
-                            MG_OP_RMS_NORM, ov.mg_dtype,
-                            inputs=[resolve(px_n), resolve(res_n), resolve(w1_n), resolve(scal_n), resolve(w2_n)],
-                            outputs=[u2.name, w2_node.name],
-                            u=[rows, dim, 0, 0, 0, 0, 0, 0],
-                            f=[eps1, 0.0, 0.0, 0.0],
-                        ))
-                        continue
+                    rows = math.prod(ov.shape[:-1])
+                    dim = ov.shape[-1]
+                    ops.append(IRNode(
+                        MG_OP_RMS_NORM, ov.mg_dtype,
+                        inputs=[
+                            resolve(px_n),
+                            resolve(res_n),
+                            resolve(w1_n) if w1_n is not None else None,
+                            resolve(scal_n) if scal_n is not None else None,
+                            resolve(w2_n) if (w2_node is not None and w2_n is not None) else None,
+                        ],
+                        outputs=[h_node.name, w2_node.name if w2_node is not None else None],
+                        u=[rows, dim, 0, 0, 0, 0, 0, 0],
+                        f=[eps1, 0.0, 0.0, 0.0],
+                    ))
+                    continue
             ov = ensure_val(node)
             rows = math.prod(ov.shape[:-1])
             dim = ov.shape[-1]

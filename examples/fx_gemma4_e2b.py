@@ -472,12 +472,13 @@ def main():
             ex_ppos = torch.zeros((1,), dtype=torch.int32, device="meta")
             exp_pre = torch.export.export(mod_pre, (ex_ptok, ex_ppos))
             share_map = {k: (compiled, k) for k in compiled._state_meta if k not in ("tok", "pos")}
+            pre_wire = os.environ.get("MESH_FX_PREFILL_WIRE", "auto" if (wire == "gather" and prefill_chunk >= 128) else wire)
             compiled_pre = compile_fx_to_metal(
                 exp_pre,
                 world_size=world,
                 rank=rank,
                 comm_id=f"{comm_id}_pre{prefill_chunk}",
-                wire_mode=wire,
+                wire_mode=pre_wire,
                 shared_buffers=share_map,
                 max_decode_steps=1,
             )

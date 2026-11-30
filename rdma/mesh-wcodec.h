@@ -3244,11 +3244,153 @@ inline void mg_nvfp4_decode16_scaled(uint2 w16, float s, thread float4& f0, thre
 
 // =========================================================================
 // 9. Specialized High-Throughput NVFP4 Dense Kernels (GEMV, Fused Publish,
-//    Fused Gate+Up+GeGLU/SwiGLU, and Metal 4 MPP NAX Prefill GEMM!)
+//    Fused Gate+Up+GeGLU/SwiGLU, and Zero-TG-Barrier Metal 4 MPP NAX GEMM!)
 // =========================================================================
 
-// 9a. 16-lane sub-warp NVFP4 Dense GEMV (M = 1..8, BF16 IO, 8 rows/TG, K % 16 == 0)
-// Grid: ((N + 7)/8, 1, 1), TG: (128, 1, 1)
+// 9a0. 32-lane full-simdgroup NVFP4 Dense GEMV (M == 1, K % 512 == 0, adaptive sg_per_tg)
+// Grid: ((N + sg_per_tg - 1) / sg_per_tg, 1, 1), TG: (64 or 128, 1, 1)
+[[kernel]] void mg_wcodec_nvfp4_gemv_32l_bf16(
+    const device bfloat* X [[buffer(0)]],
+    const device uchar* w_data [[buffer(1)]],
+    const device uchar* w_scale [[buffer(2)]],
+    const device float* w_meta [[buffer(3)]],
+    device bfloat* Y [[buffer(4)]],
+    constant MgWcodecGemmParams& p [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sg_per_tg [[simdgroups_per_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]) {
+  const uint n = group * sg_per_tg + sg;
+  const uint N = p.N, K = p.K;
+  if (n >= N) return;
+
+  const float rsc = ((p.flags & MG_GEMM_NVFP4_DEFAULT_SCALE) != 0u)
+                        ? (1.0f / 64.0f)
+                        : (((p.flags & MG_GEMM_NVFP4_GLOBAL_SCALE) != 0u) ? w_meta[0] : w_meta[n]);
+  const ulong n_blk16 = ulong(K >> 4u);
+  const device uint2* w_row = reinterpret_cast<const device uint2*>(w_data) + ulong(n) * n_blk16;
+  const device uchar* s_row = w_scale + ulong(n) * n_blk16;
+  const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(X);
+  float acc = 0.0f;
+  for (uint blk = lane; blk < uint(n_blk16); blk += 32u) {
+    acc = fma(mg_nvfp4_dot16_bf16(w_row[blk], x4 + (blk << 2u)), mg_e4m3_decode(s_row[blk]), acc);
+  }
+  float v = simd_sum(acc) * rsc;
+  if (lane == 0u) {
+    if (p.accum_out != 0u) v += float(Y[n]);
+    if (p.softcap > 0.0f) v = p.softcap * mg_tanh_safe(v / p.softcap);
+    Y[n] = bfloat(v);
+  }
+}
+
+// 9b0. 32-lane full-simdgroup NVFP4 Dense GEMV + Fused /mesh0 Publish (M == 1, K % 512 == 0)
+[[kernel]] void mg_wcodec_nvfp4_gemv_32l_publish_bf16(
+    const device bfloat* X [[buffer(0)]],
+    const device uchar* w_data [[buffer(1)]],
+    const device uchar* w_scale [[buffer(2)]],
+    const device float* w_meta [[buffer(3)]],
+    device bfloat* Y [[buffer(4)]],
+    constant MgWcodecGemmParams& p [[buffer(5)]],
+    device uchar* send [[buffer(6)]],
+    device ulong* db [[buffer(7)]],
+    device atomic_uint* done [[buffer(8)]],
+    constant uint* pub_cfg [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sg_per_tg [[simdgroups_per_threadgroup]],
+    uint group [[threadgroup_position_in_grid]],
+    uint groups [[threadgroups_per_grid]]) {
+  const uint n = group * sg_per_tg + sg;
+  const uint N = p.N, K = p.K;
+  const uint wmode = pub_cfg[3];
+
+  if (n < N) {
+    const float rsc = ((p.flags & MG_GEMM_NVFP4_DEFAULT_SCALE) != 0u)
+                          ? (1.0f / 64.0f)
+                          : (((p.flags & MG_GEMM_NVFP4_GLOBAL_SCALE) != 0u) ? w_meta[0] : w_meta[n]);
+    const ulong n_blk16 = ulong(K >> 4u);
+    const device uint2* w_row = reinterpret_cast<const device uint2*>(w_data) + ulong(n) * n_blk16;
+    const device uchar* s_row = w_scale + ulong(n) * n_blk16;
+    const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(X);
+    float acc = 0.0f;
+    for (uint blk = lane; blk < uint(n_blk16); blk += 32u) {
+      acc = fma(mg_nvfp4_dot16_bf16(w_row[blk], x4 + (blk << 2u)), mg_e4m3_decode(s_row[blk]), acc);
+    }
+    float v = simd_sum(acc) * rsc;
+    if (lane == 0u) {
+      if (p.accum_out != 0u) v += float(Y[n]);
+      if (p.softcap > 0.0f) v = p.softcap * mg_tanh_safe(v / p.softcap);
+      bfloat bv = bfloat(v);
+      Y[n] = bv;
+      if (wmode == 1u) mg_wc_sys_write<float>(send, ulong(n), float(bv));
+      else if (wmode < 3u) mg_wc_sys_write<bfloat>(send, ulong(n), bv);
+    }
+  }
+  if (wmode >= 3u) return;
+  mg_wc_sys_fence();
+  threadgroup_barrier(mem_flags::mem_device);
+  threadgroup bool last;
+  if (tid == 0u) {
+    mg_wc_sys_fence();
+    last = atomic_fetch_add_explicit(done, 1u, memory_order_relaxed) == (groups - 1u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (last && tid == 0u) {
+    atomic_store_explicit(done, 0u, memory_order_relaxed);
+    ulong seq = ulong(pub_cfg[1]) | (ulong(pub_cfg[2]) << 32);
+    mg_wc_ring_pub(db, pub_cfg[0], seq);
+  }
+}
+
+// 9c0. 32-lane full-simdgroup Fused NVFP4 Gate + Up + GeGLU/SwiGLU (M == 1, K % 512 == 0)
+[[kernel]] void mg_wcodec_nvfp4_gate_up_act_32l_bf16(
+    const device bfloat* X [[buffer(0)]],
+    const device uchar* wg_data [[buffer(1)]],
+    const device uchar* wg_scale [[buffer(2)]],
+    const device float* wg_meta [[buffer(3)]],
+    const device uchar* wu_data [[buffer(4)]],
+    const device uchar* wu_scale [[buffer(5)]],
+    const device float* wu_meta [[buffer(6)]],
+    device bfloat* Y [[buffer(7)]],
+    constant MgWcodecGemmParams& p [[buffer(8)]],
+    constant uint& act_mode [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sg_per_tg [[simdgroups_per_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]) {
+  const uint n = group * sg_per_tg + sg;
+  const uint N = p.N, K = p.K;
+  if (n >= N) return;
+
+  const float rsc_g = ((p.flags & MG_GEMM_NVFP4_DEFAULT_SCALE) != 0u)
+                          ? (1.0f / 64.0f)
+                          : (((p.flags & MG_GEMM_NVFP4_GLOBAL_SCALE) != 0u) ? wg_meta[0] : wg_meta[n]);
+  const float rsc_u = ((p.flags & MG_GEMM_NVFP4_DEFAULT_SCALE) != 0u)
+                          ? (1.0f / 64.0f)
+                          : (((p.flags & MG_GEMM_NVFP4_GLOBAL_SCALE) != 0u) ? wu_meta[0] : wu_meta[n]);
+  const ulong n_blk16 = ulong(K >> 4u);
+  const device uint2* wg_row = reinterpret_cast<const device uint2*>(wg_data) + ulong(n) * n_blk16;
+  const device uchar* sg_row = wg_scale + ulong(n) * n_blk16;
+  const device uint2* wu_row = reinterpret_cast<const device uint2*>(wu_data) + ulong(n) * n_blk16;
+  const device uchar* su_row = wu_scale + ulong(n) * n_blk16;
+  const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(X);
+  float ag = 0.0f, au = 0.0f;
+  for (uint blk = lane; blk < uint(n_blk16); blk += 32u) {
+    const device vec<bfloat, 4>* xp = x4 + (blk << 2u);
+    ag = fma(mg_nvfp4_dot16_bf16(wg_row[blk], xp), mg_e4m3_decode(sg_row[blk]), ag);
+    au = fma(mg_nvfp4_dot16_bf16(wu_row[blk], xp), mg_e4m3_decode(su_row[blk]), au);
+  }
+  float g = simd_sum(ag) * rsc_g;
+  float u = simd_sum(au) * rsc_u;
+  if (lane == 0u) {
+    float a = (act_mode == 2u) ? (g / (1.0f + exp(-g))) : mg_gelu_approx(g);
+    Y[n] = bfloat(a * u);
+  }
+}
+
+// 9a. 16-lane sub-warp NVFP4 Dense GEMV (M = 1..4 or K < 512, adaptive sg_per_tg)
+// Grid: ((N + sg_per_tg*2 - 1)/(sg_per_tg*2), 1, 1), TG: (64 or 128, 1, 1)
 [[kernel]] void mg_wcodec_nvfp4_gemv_bf16(
     const device bfloat* X [[buffer(0)]],
     const device uchar* w_data [[buffer(1)]],
@@ -3258,10 +3400,11 @@ inline void mg_nvfp4_decode16_scaled(uint2 w16, float s, thread float4& f0, thre
     constant MgWcodecGemmParams& p [[buffer(5)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
+    uint sg_per_tg [[simdgroups_per_threadgroup]],
     uint group [[threadgroup_position_in_grid]]) {
   const uint sub = lane >> 4u;
   const uint kl = lane & 15u;
-  const uint n = group * 8u + sg * 2u + sub;
+  const uint n = group * (sg_per_tg * 2u) + sg * 2u + sub;
   const uint M = p.M, N = p.N, K = p.K;
   if (n >= N) return;
 
@@ -3319,8 +3462,7 @@ inline void mg_nvfp4_decode16_scaled(uint2 w16, float s, thread float4& f0, thre
   }
 }
 
-// 9b. 16-lane sub-warp NVFP4 Dense GEMV + Fused /mesh0 Arena Publish (M = 1..8, BF16 IO, 8 rows/TG)
-// Grid: ((N + 7)/8, 1, 1), TG: (128, 1, 1)
+// 9b. 16-lane sub-warp NVFP4 Dense GEMV + Fused /mesh0 Arena Publish (M = 1..4 or K < 512)
 [[kernel]] void mg_wcodec_nvfp4_gemv_publish_bf16(
     const device bfloat* X [[buffer(0)]],
     const device uchar* w_data [[buffer(1)]],
@@ -3331,15 +3473,16 @@ inline void mg_nvfp4_decode16_scaled(uint2 w16, float s, thread float4& f0, thre
     device uchar* send [[buffer(6)]],
     device ulong* db [[buffer(7)]],
     device atomic_uint* done [[buffer(8)]],
-    constant uint* pub_cfg [[buffer(9)]], // db_slot, seq_lo, seq_hi, wmode
+    constant uint* pub_cfg [[buffer(9)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
+    uint sg_per_tg [[simdgroups_per_threadgroup]],
     uint group [[threadgroup_position_in_grid]],
     uint groups [[threadgroups_per_grid]]) {
   const uint sub = lane >> 4u;
   const uint kl = lane & 15u;
-  const uint n = group * 8u + sg * 2u + sub;
+  const uint n = group * (sg_per_tg * 2u) + sg * 2u + sub;
   const uint M = p.M, N = p.N, K = p.K;
   const uint wmode = pub_cfg[3];
 
@@ -3418,9 +3561,7 @@ inline void mg_nvfp4_decode16_scaled(uint2 w16, float s, thread float4& f0, thre
   }
 }
 
-// 9c. Fused NVFP4 Gate + Up + GeGLU/SwiGLU (M = 1..8, BF16 IO, 8 rows/TG, K % 16 == 0)
-// Reads X once, computes act(Wg @ x) * (Wu @ x) in registers! act_mode: 1=GeGLU, 2=SwiGLU.
-// Grid: ((N + 7)/8, 1, 1), TG: (128, 1, 1)
+// 9c. Fused NVFP4 Gate + Up + GeGLU/SwiGLU (M = 1..4, BF16 IO, adaptive sg_per_tg)
 [[kernel]] void mg_wcodec_nvfp4_gate_up_act_bf16(
     const device bfloat* X [[buffer(0)]],
     const device uchar* wg_data [[buffer(1)]],
@@ -3431,13 +3572,14 @@ inline void mg_nvfp4_decode16_scaled(uint2 w16, float s, thread float4& f0, thre
     const device float* wu_meta [[buffer(6)]],
     device bfloat* Y [[buffer(7)]],
     constant MgWcodecGemmParams& p [[buffer(8)]],
-    constant uint& act_mode [[buffer(9)]], // 1=GeGLU, 2=SwiGLU
+    constant uint& act_mode [[buffer(9)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
+    uint sg_per_tg [[simdgroups_per_threadgroup]],
     uint group [[threadgroup_position_in_grid]]) {
   const uint sub = lane >> 4u;
   const uint kl = lane & 15u;
-  const uint n = group * 8u + sg * 2u + sub;
+  const uint n = group * (sg_per_tg * 2u) + sg * 2u + sub;
   const uint M = p.M, N = p.N, K = p.K;
   if (n >= N) return;
 
@@ -3509,9 +3651,151 @@ inline void mg_nvfp4_decode16_scaled(uint2 w16, float s, thread float4& f0, thre
   }
 }
 
-// 9d. Metal 4 MPP NAX NVFP4 SRAM-Decompress GEMM (M > 8, K % 64 == 0, BF16 IO)
-// 128 threads decode 64x64 NVFP4 tile (2 uint2 blocks/thread, 0 branches!) directly into TG bfloat SRAM,
-// then execute hardware 32x32x64 matmul2d MMA!
+// 9d. Zero-TG-Barrier Metal 4 MPP NAX NVFP4 SRAM-Decompress GEMM (M >= 5, K % 64 == 0, BF16 X)
+// 4 simdgroups (128 threads), EACH simdgroup owns its private 32x64 bfloat SRAM tile (16 KB total,
+// ZERO threadgroup_barrier inside the K loop, hardware reduced_precision=true NAX, KS-split partial sum!).
+// Template params: SN*KS == 4. Grid: ((M+TSM-1)/TSM, (N+SN*32-1)/(SN*32), 1), TG: (128, 1, 1).
+template <int TSM, int SN, int KS>
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_wcodec_nvfp4_nax_t(
+    const device bfloat* X [[buffer(0)]],
+    const device uchar* w_data [[buffer(1)]],
+    const device uchar* w_scale [[buffer(2)]],
+    const device float* w_meta [[buffer(3)]],
+    device uchar* Y [[buffer(4)]],
+    constant MgWcodecGemmParams& p [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint2 group [[threadgroup_position_in_grid]]) {
+  constexpr int TSN = 32;
+  constexpr int BK = 64;
+  const uint M = p.M, N = p.N, K = p.K;
+  const uint k_group = sg_id / uint(SN);
+  const uint sn_idx = sg_id % uint(SN);
+  const uint m_off = group.x * uint(TSM);
+  const uint n_off = (group.y * uint(SN) + sn_idx) * uint(TSN);
+  const bool in_bounds = (m_off < M && n_off < N);
+  const int s_rows = in_bounds ? int(M - m_off) : 1;
+  const int s_cols = in_bounds ? int(N - n_off) : 1;
+
+  threadgroup union {
+    bfloat sm_w[4][32 * 64];
+    float partials[(KS > 1 ? KS - 1 : 1) * SN * TSM * 32];
+  } sh;
+  threadgroup bfloat* my_w = sh.sm_w[sg_id];
+
+  using ext_t = metal::dextents<int32_t, 2>;
+  using str_t = metal::array<int32_t, 2>;
+  using dev_x_t = metal::tensor<device bfloat, ext_t, metal::tensor_inline>;
+  using tg_w_t = metal::tensor<threadgroup bfloat, ext_t, metal::tensor_inline>;
+
+  dev_x_t tA((device bfloat*)(X + (in_bounds ? ulong(m_off) * ulong(K) : 0ul)), ext_t(int(K), s_rows), str_t{1, int(K)});
+  tg_w_t tB(my_w, ext_t(BK, TSN), str_t{1, BK});
+  auto a_chunk = [&](int k) { return tA.template slice<BK, TSM>(k, 0); };
+  auto b_chunk = [&]() { return tB.template slice<BK, TSN>(0, 0); };
+  using a_t = decltype(a_chunk(0));
+  using b_t = decltype(b_chunk());
+
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      TSM, TSN, BK, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto acc_f = op.template get_destination_cooperative_tensor<a_t, b_t, float>();
+  MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) acc_f[i] = 0.0f;
+
+  const ulong n_blk16 = ulong(K >> 4u);
+  const device uint2* w_u2 = reinterpret_cast<const device uint2*>(w_data);
+  const uint r_base = lane >> 2u;   // 0..7
+  const uint b_loc = lane & 3u;     // 0..3
+  const uint kb_total = K >> 6u;
+
+  for (uint kb = k_group; kb < kb_total; kb += uint(KS)) {
+    const ulong blk_k = ulong(kb) * 4ul + ulong(b_loc);
+    MG_UNROLL for (uint rr = 0u; rr < 32u; rr += 8u) {
+      const uint r = rr + r_base;
+      const uint n_glob = n_off + r;
+      threadgroup vec<bfloat, 4>* d4 = reinterpret_cast<threadgroup vec<bfloat, 4>*>(my_w + r * 64u + b_loc * 16u);
+      if (n_glob < N) {
+        const ulong idx = ulong(n_glob) * n_blk16 + blk_k;
+        float4 f0, f1, f2, f3;
+        mg_nvfp4_decode16_scaled(w_u2[idx], mg_e4m3_decode(w_scale[idx]), f0, f1, f2, f3);
+        d4[0] = vec<bfloat, 4>(f0); d4[1] = vec<bfloat, 4>(f1);
+        d4[2] = vec<bfloat, 4>(f2); d4[3] = vec<bfloat, 4>(f3);
+      } else {
+        d4[0] = vec<bfloat, 4>(0); d4[1] = vec<bfloat, 4>(0);
+        d4[2] = vec<bfloat, 4>(0); d4[3] = vec<bfloat, 4>(0);
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (in_bounds) {
+      auto ta = a_chunk(int(kb * 64u));
+      auto tb = b_chunk();
+      op.run(ta, tb, acc_f);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (KS > 1) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    using tg_p_t = metal::tensor<threadgroup float, ext_t, metal::tensor_inline>;
+    constexpr int kBlockSize = TSM * TSN;
+    if (k_group > 0u) {
+      tg_p_t tP(sh.partials + ((k_group - 1u) * uint(SN) + sn_idx) * uint(kBlockSize), ext_t(TSN, TSM), str_t{1, TSN});
+      acc_f.store(tP);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_group == 0u) {
+      for (int g = 0; g < KS - 1; ++g) {
+        tg_p_t tP(sh.partials + (uint(g) * uint(SN) + sn_idx) * uint(kBlockSize), ext_t(TSN, TSM), str_t{1, TSN});
+        auto part = op.template get_destination_cooperative_tensor<a_t, b_t, float>();
+        part.load(tP);
+        MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) acc_f[i] += part[i];
+      }
+    }
+  }
+
+  if (k_group == 0u && in_bounds) {
+    const bool def_sc = (p.flags & MG_GEMM_NVFP4_DEFAULT_SCALE) != 0u;
+    const bool glb_sc = (p.flags & MG_GEMM_NVFP4_GLOBAL_SCALE) != 0u;
+    const float g_rsc = def_sc ? (1.0f / 64.0f) : (glb_sc ? w_meta[0] : 1.0f);
+    if (p.out_dtype == 0u && p.accum_out == 0u && p.softcap <= 0.0f && (def_sc || glb_sc) &&
+        (m_off + uint(TSM) <= M) && (n_off + uint(TSN) <= N)) {
+      auto Dout = op.template get_destination_cooperative_tensor<a_t, b_t, bfloat>();
+      MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) Dout[i] = bfloat(acc_f[i] * g_rsc);
+      dev_x_t tD(reinterpret_cast<device bfloat*>(Y) + ulong(m_off) * ulong(N) + ulong(n_off), ext_t(s_cols, s_rows), str_t{1, int(N)});
+      auto d = tD.template slice<TSN, TSM>(0, 0);
+      Dout.store(d);
+    } else {
+      MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) {
+        if (acc_f.is_valid_element(i)) {
+          auto idx = acc_f.get_multidimensional_index(i);
+          uint r_glob = m_off + uint(idx[1]);
+          uint c_glob = n_off + uint(idx[0]);
+          if (r_glob < M && c_glob < N) {
+            float rsc = (def_sc || glb_sc) ? g_rsc : w_meta[c_glob];
+            mg_apply_out_epilogue(
+                Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
+                acc_f[i] * rsc, p.accum_out, p.softcap, p.out_dtype);
+          }
+        }
+      }
+    }
+  }
+}
+
+template [[host_name("mg_wcodec_nvfp4_nax_16_1_4")]] [[kernel]]
+void mg_wcodec_nvfp4_nax_t<16, 1, 4>(
+    const device bfloat*, const device uchar*, const device uchar*, const device float*,
+    device uchar*, constant MgWcodecGemmParams&, uint, uint, uint2);
+
+template [[host_name("mg_wcodec_nvfp4_nax_32_1_4")]] [[kernel]]
+void mg_wcodec_nvfp4_nax_t<32, 1, 4>(
+    const device bfloat*, const device uchar*, const device uchar*, const device float*,
+    device uchar*, constant MgWcodecGemmParams&, uint, uint, uint2);
+
+// 9e. High-M (M > 64) 64x64x64 Metal 4 MPP NAX NVFP4 SRAM-Decompress GEMM (2x weight decode reuse across M!)
+// 128 threads decode 64x64 NVFP4 tile into 8 KB TG SRAM (max occupancy!), 4 simdgroups run 32x32x64
+// hardware reduced_precision=true NAX MMA + vectorized Dout.store!
 // Grid: ((M + 63)/64, (N + 63)/64, 1), TG: (128, 1, 1)
 [[kernel, max_total_threads_per_threadgroup(128)]]
 void mg_wcodec_nvfp4_gemm_sram_bf16_mpp(
@@ -3550,7 +3834,7 @@ void mg_wcodec_nvfp4_gemm_sram_bf16_mpp(
   using b_t = decltype(b_slice());
 
   constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-      32, 32, 64, false, true, false,
+      32, 32, 64, false, true, true,
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
   mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
   auto acc_f = op.template get_destination_cooperative_tensor<a_t, b_t, float>();
@@ -3558,9 +3842,9 @@ void mg_wcodec_nvfp4_gemm_sram_bf16_mpp(
 
   const ulong n_blk16 = ulong(K >> 4u);
   const device uint2* w_u2 = reinterpret_cast<const device uint2*>(w_data);
-  const uint r_lo = tid >> 2u;   // 0..31
-  const uint b_loc = tid & 3u;   // 0..3 (16-elem subblock within 64-col tile)
-  const uint r_hi = r_lo + 32u;  // 32..63
+  const uint r_lo = tid >> 2u;
+  const uint b_loc = tid & 3u;
+  const uint r_hi = r_lo + 32u;
   const uint n_lo = col_tg + r_lo;
   const uint n_hi = col_tg + r_hi;
   const uint kb_total = K >> 6u;
@@ -3607,16 +3891,25 @@ void mg_wcodec_nvfp4_gemm_sram_bf16_mpp(
     const bool def_sc = (p.flags & MG_GEMM_NVFP4_DEFAULT_SCALE) != 0u;
     const bool glb_sc = (p.flags & MG_GEMM_NVFP4_GLOBAL_SCALE) != 0u;
     const float g_rsc = def_sc ? (1.0f / 64.0f) : (glb_sc ? w_meta[0] : 1.0f);
-    MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) {
-      if (acc_f.is_valid_element(i)) {
-        auto idx = acc_f.get_multidimensional_index(i);
-        uint r_glob = row + uint(idx[1]);
-        uint c_glob = col + uint(idx[0]);
-        if (r_glob < M && c_glob < N) {
-          float rsc = (def_sc || glb_sc) ? g_rsc : w_meta[c_glob];
-          mg_apply_out_epilogue(
-              Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
-              acc_f[i] * rsc, p.accum_out, p.softcap, p.out_dtype);
+    if (p.out_dtype == 0u && p.accum_out == 0u && p.softcap <= 0.0f && (def_sc || glb_sc) &&
+        (row + 32u <= M) && (col + 32u <= N)) {
+      auto Dout = op.template get_destination_cooperative_tensor<a_t, b_t, bfloat>();
+      MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) Dout[i] = bfloat(acc_f[i] * g_rsc);
+      dev_x_t tD(reinterpret_cast<device bfloat*>(Y) + ulong(row) * ulong(N) + ulong(col), ext_t(32, 32), str_t{1, int(N)});
+      auto d = tD.template slice<32, 32>(0, 0);
+      Dout.store(d);
+    } else {
+      MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) {
+        if (acc_f.is_valid_element(i)) {
+          auto idx = acc_f.get_multidimensional_index(i);
+          uint r_glob = row + uint(idx[1]);
+          uint c_glob = col + uint(idx[0]);
+          if (r_glob < M && c_glob < N) {
+            float rsc = (def_sc || glb_sc) ? g_rsc : w_meta[c_glob];
+            mg_apply_out_epilogue(
+                Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
+                acc_f[i] * rsc, p.accum_out, p.softcap, p.out_dtype);
+          }
         }
       }
     }
