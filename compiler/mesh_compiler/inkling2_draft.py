@@ -3300,7 +3300,6 @@ class Inkling2SpeculativeRunner:
         cfg_s.dec_buf_mlp_conv = _sbid(cg_dec, "mlp_conv_states")
 
         cfg_s.num_buckets = len(self.verify_lens)
-        base_ver_b = max(bw_model.verify_bytes(1), 1.0)
         for bi, vl in enumerate(self.verify_lens[:4]):
             cg_v = self.verify_buckets[vl]
             bk = cfg_s.buckets[bi]
@@ -3318,7 +3317,7 @@ class Inkling2SpeculativeRunner:
             bk.buf_temp = _sbid(cg_v, "temp_buf")
             bk.buf_out_acc_slots = _obid(cg_v, 1)
             bk.buf_out_taps = _obid(cg_v, 2)
-            cfg_s.ak_verify_ratio[bi] = float(bw_model.verify_bytes(int(vl)) / base_ver_b)
+            cfg_s.ak_verify_ratio[bi] = float(bw_model.verify_cost_ratio(int(vl)))
 
         if self.rank == 0 and isinstance(self.draft, Inkling2MTPDrafter):
             c1 = self.draft.ctx_step
