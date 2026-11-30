@@ -6,6 +6,7 @@ from collections import deque
 from dataclasses import dataclass, field
 import json
 import math
+import os
 from pathlib import Path
 import socket
 import struct
@@ -17,11 +18,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .fx_metal import CompiledFXMetal, compile_fx_to_metal, quantize_nvfp4_2d
 from .inkling2_compiled import (
     Inkling2CompiledConfig,
     compute_tau,
     reset_inkling2_state,
 )
+from .numerics_ir import ExecCodomain, StorageCodec
 
 
 def _rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float = 1e-6) -> torch.Tensor:
@@ -295,12 +298,16 @@ class Inkling2NativeDSparkDraft(nn.Module):
         mdir = Path(model_dir)
         raw_cfg = json.loads((mdir / "config.json").read_text())
         mtp_cfg = raw_cfg["mtp_config"]
-        llm = raw_cfg.get("llm_config", raw_cfg)
+        tc = raw_cfg.get("text_config", raw_cfg.get("llm_config", raw_cfg))
+        v_unpad = int(tc.get("unpadded_vocab_size") or tc.get("vocab_size", 200058))
+        v_pad = int(tc.get("padded_vocab_size") or tc.get("vocab_size", 201024))
+        if v_pad < v_unpad:
+            v_pad = v_unpad
         draft = cls(
             mtp_cfg,
-            vocab_size=int(llm.get("vocab_size", 200058)),
-            padded_vocab_size=int(llm.get("padded_vocab_size", 201024)),
-            final_logit_softcapping=float(llm.get("final_logit_softcapping", 30.0)),
+            vocab_size=v_unpad,
+            padded_vocab_size=v_pad,
+            final_logit_softcapping=float(tc.get("final_logit_softcapping", 30.0)),
         ).to(device).eval()
         draft.load_mtp_safetensors(mdir / "mtp.safetensors", device=device)
         return draft
@@ -444,6 +451,864 @@ class Inkling2NativeDSparkDraft(nn.Module):
             draft_probs[k] = pr[tok_k]
             prev = torch.tensor([tok_k], device=device, dtype=torch.long)
         return draft_ids, draft_probs
+
+
+@dataclass
+class Inkling2MTPConfig:
+    hidden_size: int = 2304
+    num_hidden_layers: int = 3
+    num_attention_heads: int = 24
+    num_key_value_heads: int = 8
+    head_dim: int = 128
+    intermediate_size: int = 9216
+    rms_norm_eps: float = 1e-6
+    rope_theta: float = 1_000_000.0
+    local_layer_ids: tuple[int, ...] = (0, 2)
+    sliding_window_size: int = 1024
+    block_size: int = 8
+    markov_rank: int = 256
+    markov_head_type: str = "rnn_hidden"
+    target_layer_ids: tuple[int, ...] = (5, 23, 41, 48)
+    vocab_size: int = 200058
+    padded_vocab_size: int = 201024
+    final_logit_softcapping: float = 30.0
+    kv_share_visit: int = 41
+
+    @classmethod
+    def mini(cls) -> Inkling2MTPConfig:
+        return cls()
+
+    @classmethod
+    def small(cls) -> Inkling2MTPConfig:
+        return cls(
+            hidden_size=4608,
+            num_hidden_layers=5,
+            num_attention_heads=48,
+            num_key_value_heads=8,
+            head_dim=128,
+            intermediate_size=18432,
+            local_layer_ids=(0, 1, 3, 4),
+            sliding_window_size=1024,
+            block_size=8,
+            markov_rank=256,
+            markov_head_type="rnn_hidden",
+            target_layer_ids=(5, 11, 17, 23, 29, 35, 41, 48),
+            vocab_size=200058,
+            padded_vocab_size=201024,
+            final_logit_softcapping=30.0,
+            kv_share_visit=41,
+        )
+
+    @classmethod
+    def from_dicts(
+        cls, mtp_cfg: dict[str, Any], text_cfg: dict[str, Any] | None = None
+    ) -> Inkling2MTPConfig:
+        tc = text_cfg or {}
+        v_unpad = int(tc.get("unpadded_vocab_size") or tc.get("vocab_size", 200058))
+        v_pad = int(tc.get("padded_vocab_size") or tc.get("vocab_size", 201024))
+        if v_pad < v_unpad:
+            v_pad = v_unpad
+        return cls(
+            hidden_size=int(mtp_cfg["hidden_size"]),
+            num_hidden_layers=int(mtp_cfg["num_hidden_layers"]),
+            num_attention_heads=int(mtp_cfg["num_attention_heads"]),
+            num_key_value_heads=int(mtp_cfg["num_key_value_heads"]),
+            head_dim=int(mtp_cfg["head_dim"]),
+            intermediate_size=int(mtp_cfg["intermediate_size"]),
+            rms_norm_eps=float(mtp_cfg.get("rms_norm_eps", 1e-6)),
+            rope_theta=float(mtp_cfg.get("rope_theta", 1_000_000.0)),
+            local_layer_ids=tuple(int(x) for x in mtp_cfg.get("local_layer_ids", [])),
+            sliding_window_size=int(mtp_cfg.get("sliding_window_size", 1024)),
+            block_size=int(mtp_cfg.get("block_size", 8)),
+            markov_rank=int(mtp_cfg.get("markov_rank", 256)),
+            markov_head_type=str(mtp_cfg.get("markov_head_type", "rnn_hidden")),
+            target_layer_ids=tuple(int(x) for x in mtp_cfg["target_layer_ids"]),
+            vocab_size=v_unpad,
+            padded_vocab_size=v_pad,
+            final_logit_softcapping=float(tc.get("final_logit_softcapping", 30.0)),
+            kv_share_visit=int(mtp_cfg.get("kv_share_visit", 41)),
+        )
+
+    @classmethod
+    def from_model_dir(cls, model_dir: str | Path) -> Inkling2MTPConfig:
+        raw = json.loads((Path(model_dir) / "config.json").read_text())
+        tc = raw.get("text_config", raw.get("llm_config", raw))
+        return cls.from_dicts(raw["mtp_config"], tc)
+
+    def to_mtp_dict(self) -> dict[str, Any]:
+        return {
+            "hidden_size": self.hidden_size,
+            "num_hidden_layers": self.num_hidden_layers,
+            "num_attention_heads": self.num_attention_heads,
+            "num_key_value_heads": self.num_key_value_heads,
+            "head_dim": self.head_dim,
+            "intermediate_size": self.intermediate_size,
+            "rms_norm_eps": self.rms_norm_eps,
+            "rope_theta": self.rope_theta,
+            "local_layer_ids": list(self.local_layer_ids),
+            "sliding_window_size": self.sliding_window_size,
+            "block_size": self.block_size,
+            "markov_rank": self.markov_rank,
+            "markov_head_type": self.markov_head_type,
+            "target_layer_ids": list(self.target_layer_ids),
+        }
+
+
+def _parse_mtp_weight_codec(weight_codec: str | StorageCodec | None) -> StorageCodec:
+    if weight_codec is None:
+        raw = os.environ.get("WEIGHT_CODEC", "bf16").strip().lower()
+    elif isinstance(weight_codec, StorageCodec):
+        return weight_codec
+    else:
+        raw = str(weight_codec).strip().lower()
+    if raw in ("nvfp4", "fp4"):
+        return StorageCodec.NVFP4
+    if raw in ("bf16", "", "none"):
+        return StorageCodec.BF16
+    raise ValueError(f"Unsupported MTP weight_codec: {weight_codec!r} (expected 'bf16' or 'nvfp4')")
+
+
+class _MTPCompiledLinear(nn.Module):
+    def __init__(self, in_features: int, out_features: int, codec: StorageCodec = StorageCodec.BF16) -> None:
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        if codec == StorageCodec.NVFP4 and (self.in_features % 16) == 0:
+            self.codec = StorageCodec.NVFP4
+            self.weight = None
+            self.w_data = nn.Parameter(
+                torch.zeros(self.out_features, self.in_features // 2, dtype=torch.uint8), requires_grad=False
+            )
+            self.w_scale = nn.Parameter(
+                torch.zeros(self.out_features, self.in_features // 16, dtype=torch.uint8), requires_grad=False
+            )
+            self.w_meta = nn.Parameter(torch.ones(1, dtype=torch.float32), requires_grad=False)
+        else:
+            self.codec = StorageCodec.BF16
+            self.weight = nn.Parameter(
+                torch.zeros(self.out_features, self.in_features, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.w_data = None
+            self.w_scale = None
+            self.w_meta = None
+
+    @torch.no_grad()
+    def load_bf16(self, w: torch.Tensor) -> None:
+        if self.codec == StorageCodec.NVFP4:
+            assert self.w_data is not None and self.w_scale is not None and self.w_meta is not None
+            wd, ws, wm = quantize_nvfp4_2d(w)
+            self.w_data.data.copy_(wd)
+            self.w_scale.data.copy_(ws)
+            self.w_meta.data.copy_(wm)
+        else:
+            assert self.weight is not None
+            self.weight.data.copy_(w.to(torch.bfloat16))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.codec == StorageCodec.NVFP4:
+            assert self.w_data is not None and self.w_scale is not None and self.w_meta is not None
+            return torch.ops.mesh.wcodec_linear(
+                x,
+                self.w_data,
+                self.w_scale,
+                self.w_meta,
+                int(StorageCodec.NVFP4),
+                int(ExecCodomain.AUTO),
+                self.out_features,
+                self.in_features,
+                None,
+                0.0,
+            )
+        assert self.weight is not None
+        return F.linear(x, self.weight)
+
+
+class _CompiledDSparkCtxLayer(nn.Module):
+    def __init__(self, cfg: Inkling2MTPConfig, is_local: bool, codec: StorageCodec) -> None:
+        super().__init__()
+        self.is_local = is_local
+        self.num_kv_heads = cfg.num_key_value_heads
+        self.head_dim = cfg.head_dim
+        self.eps = cfg.rms_norm_eps
+        self.rope_theta = cfg.rope_theta
+        self.sliding_window = cfg.sliding_window_size
+        kv_dim = cfg.num_key_value_heads * cfg.head_dim
+        self.dflare_norm = nn.Parameter(torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
+        self.kv_proj_ctx = _MTPCompiledLinear(cfg.hidden_size, 2 * kv_dim, codec=codec)
+        self.k_norm_ctx = nn.Parameter(torch.ones(cfg.head_dim, dtype=torch.bfloat16), requires_grad=False)
+
+
+class _CompiledDSparkCtxStep(nn.Module):
+    """Exportable Metal 4 context-KV projection step for official DSpark `mtp.safetensors`."""
+
+    def __init__(
+        self,
+        cfg: Inkling2MTPConfig,
+        *,
+        max_seq: int,
+        eff_block_size: int,
+        codec: StorageCodec = StorageCodec.BF16,
+        fuse_alpha: list[list[float]] | None = None,
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.max_seq = int(max_seq)
+        self.eff_block_size = int(eff_block_size)
+        self.n_taps = len(cfg.target_layer_ids)
+        local_set = set(cfg.local_layer_ids)
+        self.layers = nn.ModuleList(
+            _CompiledDSparkCtxLayer(cfg, i in local_set, codec=codec) for i in range(cfg.num_hidden_layers)
+        )
+        self.markov_dflare_norm = nn.Parameter(torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
+        self.register_buffer("dummy_freqs", torch.ones(cfg.head_dim // 2, dtype=torch.float32))
+        if fuse_alpha is None:
+            uni = 1.0 / max(1, self.n_taps)
+            self.fuse_alpha = [[uni] * self.n_taps for _ in range(cfg.num_hidden_layers + 1)]
+        else:
+            self.fuse_alpha = [[float(v) for v in row] for row in fuse_alpha]
+
+    def _mix_taps(self, tap_states: torch.Tensor, row: int, norm_w: torch.Tensor) -> torch.Tensor:
+        w = self.fuse_alpha[row]
+        acc = tap_states[0] * w[0]
+        for t in range(1, self.n_taps):
+            acc = acc + (tap_states[t] * w[t])
+        return torch.ops.mesh.rms_norm(acc, norm_w, self.cfg.rms_norm_eps)
+
+    def _mix_last_tap(self, tap_states: torch.Tensor, row: int, norm_w: torch.Tensor, t_ctx: int) -> torch.Tensor:
+        w = self.fuse_alpha[row]
+        if t_ctx == 1:
+            return self._mix_taps(tap_states, row, norm_w)
+        acc = tap_states[0][t_ctx - 1 : t_ctx] * w[0]
+        for t in range(1, self.n_taps):
+            acc = acc + (tap_states[t][t_ctx - 1 : t_ctx] * w[t])
+        return torch.ops.mesh.rms_norm(acc, norm_w, self.cfg.rms_norm_eps)
+
+    def forward(
+        self,
+        tap_states: torch.Tensor,
+        ctx_pos: torch.Tensor,
+        k_caches: torch.Tensor,
+        v_caches: torch.Tensor,
+    ) -> torch.Tensor:
+        t_ctx = int(tap_states.shape[1])
+        for i, layer in enumerate(self.layers):
+            ctx_h = self._mix_taps(tap_states, i, layer.dflare_norm)
+            kv_ctx = layer.kv_proj_ctx(ctx_h)
+            eff_win = (layer.sliding_window + self.eff_block_size) if layer.is_local else 0
+            torch.ops.mesh.head_norm_rope_kv(
+                kv_ctx,
+                layer.k_norm_ctx,
+                layer.k_norm_ctx,
+                ctx_pos,
+                self.dummy_freqs,
+                0,
+                layer.num_kv_heads,
+                layer.head_dim,
+                1 | 0x80,
+                layer.rope_theta,
+                self.max_seq,
+                eff_win,
+                layer.eps,
+                k_caches[i],
+                v_caches[i],
+                t_ctx,
+            )
+        return self._mix_last_tap(tap_states, self.cfg.num_hidden_layers, self.markov_dflare_norm, t_ctx)
+
+
+class _CompiledDSparkBlockLayer(nn.Module):
+    def __init__(self, cfg: Inkling2MTPConfig, is_local: bool, codec: StorageCodec) -> None:
+        super().__init__()
+        self.is_local = is_local
+        self.num_heads = cfg.num_attention_heads
+        self.num_kv_heads = cfg.num_key_value_heads
+        self.head_dim = cfg.head_dim
+        self.eps = cfg.rms_norm_eps
+        self.rope_theta = cfg.rope_theta
+        self.sliding_window = cfg.sliding_window_size
+        self.scaling = cfg.head_dim**-0.5
+
+        q_dim = cfg.num_attention_heads * cfg.head_dim
+        kv_dim = cfg.num_key_value_heads * cfg.head_dim
+        self.input_layernorm = nn.Parameter(torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
+        self.post_attention_layernorm = nn.Parameter(
+            torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.qkv_proj = _MTPCompiledLinear(cfg.hidden_size, q_dim + 2 * kv_dim, codec=codec)
+        self.q_norm = nn.Parameter(torch.ones(cfg.head_dim, dtype=torch.bfloat16), requires_grad=False)
+        self.k_norm = nn.Parameter(torch.ones(cfg.head_dim, dtype=torch.bfloat16), requires_grad=False)
+        self.o_proj = _MTPCompiledLinear(q_dim, cfg.hidden_size, codec=codec)
+        self.gate_proj = _MTPCompiledLinear(cfg.hidden_size, cfg.intermediate_size, codec=codec)
+        self.up_proj = _MTPCompiledLinear(cfg.hidden_size, cfg.intermediate_size, codec=codec)
+        self.down_proj = _MTPCompiledLinear(cfg.intermediate_size, cfg.hidden_size, codec=codec)
+
+
+class _CompiledDSparkBlockStep(nn.Module):
+    """Exportable single-CB Metal 4 DSpark block-parallel draft graph (B=block_size)."""
+
+    def __init__(
+        self,
+        cfg: Inkling2MTPConfig,
+        *,
+        max_seq: int,
+        eff_block_size: int,
+        codec: StorageCodec = StorageCodec.BF16,
+        world_size: int = 1,
+        rank: int = 0,
+        vocab_parallel: bool = False,
+        include_unembed: bool = True,
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.max_seq = int(max_seq)
+        self.eff_block_size = int(eff_block_size)
+        self.world_size = int(world_size)
+        self.rank = int(rank)
+        self.vocab_parallel = bool(vocab_parallel) and (self.world_size > 1)
+        self.include_unembed = bool(include_unembed)
+        if self.vocab_parallel:
+            v_total = cfg.vocab_size
+            v_base = v_total // self.world_size
+            self.vocab_start = self.rank * v_base
+            self.vocab_end = v_total if self.rank == self.world_size - 1 else (self.rank + 1) * v_base
+        else:
+            self.vocab_start = 0
+            self.vocab_end = cfg.padded_vocab_size
+
+        self.embed_tokens = nn.Parameter(
+            torch.zeros(cfg.padded_vocab_size, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.embed_norm_weight = nn.Parameter(torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
+        self.mask_embed_block = nn.Parameter(
+            torch.zeros(self.eff_block_size - 1, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        local_set = set(cfg.local_layer_ids)
+        self.layers = nn.ModuleList(
+            _CompiledDSparkBlockLayer(cfg, i in local_set, codec=codec) for i in range(cfg.num_hidden_layers)
+        )
+        self.norm = nn.Parameter(torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
+        if self.include_unembed:
+            self.unembed_weight = nn.Parameter(
+                torch.zeros(self.vocab_end - self.vocab_start, cfg.hidden_size, dtype=torch.bfloat16),
+                requires_grad=False,
+            )
+        else:
+            self.unembed_weight = None
+        self.register_buffer("dummy_freqs", torch.ones(cfg.head_dim // 2, dtype=torch.float32))
+
+    def forward(
+        self,
+        anchor_tok: torch.Tensor,
+        pos: torch.Tensor,
+        kv_end_pos: torch.Tensor,
+        k_caches: torch.Tensor,
+        v_caches: torch.Tensor,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        eps = self.cfg.rms_norm_eps
+        emb0 = torch.ops.mesh.rms_norm(F.embedding(anchor_tok, self.embed_tokens), self.embed_norm_weight, eps)
+        x = torch.cat([emb0, self.mask_embed_block], dim=0)
+        for i, layer in enumerate(self.layers):
+            h = torch.ops.mesh.rms_norm(x, layer.input_layernorm, eps)
+            qkv = layer.qkv_proj(h)
+            eff_win = (layer.sliding_window + self.eff_block_size) if layer.is_local else 0
+            q = torch.ops.mesh.head_norm_rope_kv(
+                qkv,
+                layer.q_norm,
+                layer.k_norm,
+                pos,
+                self.dummy_freqs,
+                layer.num_heads,
+                layer.num_kv_heads,
+                layer.head_dim,
+                1 | 0x80,
+                layer.rope_theta,
+                self.max_seq,
+                eff_win,
+                eps,
+                k_caches[i],
+                v_caches[i],
+                self.eff_block_size,
+            )
+            attn = torch.ops.mesh.kv_sdpa_decode(
+                q,
+                k_caches[i],
+                v_caches[i],
+                kv_end_pos,
+                layer.num_heads,
+                layer.num_kv_heads,
+                layer.head_dim,
+                self.max_seq,
+                eff_win,
+                layer.scaling,
+                self.eff_block_size,
+                True,
+            )
+            x = x + layer.o_proj(attn)
+            h2 = torch.ops.mesh.rms_norm(x, layer.post_attention_layernorm, eps)
+            mlp_mid = F.silu(layer.gate_proj(h2)) * layer.up_proj(h2)
+            x = x + layer.down_proj(mlp_mid)
+        h_out = torch.ops.mesh.rms_norm(x, self.norm, eps)
+        h_slots = h_out[1:]
+        if self.include_unembed:
+            assert self.unembed_weight is not None
+            base_logits = F.linear(h_slots, self.unembed_weight)
+            return h_slots, base_logits
+        return h_slots
+
+
+def _load_mtp_tensors(
+    mtp_path: str | Path | None = None,
+    mtp_state_dict: dict[str, torch.Tensor] | None = None,
+) -> dict[str, torch.Tensor]:
+    if mtp_state_dict is not None:
+        return {k: v.detach().cpu() for k, v in mtp_state_dict.items()}
+    assert mtp_path is not None, "Either mtp_path or mtp_state_dict must be provided"
+    from safetensors import safe_open
+
+    tensors: dict[str, torch.Tensor] = {}
+    with safe_open(str(mtp_path), framework="pt", device="cpu") as f:
+        for k in f.keys():
+            tensors[k] = f.get_tensor(k)
+    return tensors
+
+
+class Inkling2MTPDrafter:
+    """Compiled Metal 4 DSpark `mtp.safetensors` drafter (single pre-encoded CB per draft block)."""
+
+    def __init__(
+        self,
+        cfg: Inkling2MTPConfig,
+        *,
+        ctx_step: CompiledFXMetal,
+        ctx_chunk_step: CompiledFXMetal | None,
+        block_step: CompiledFXMetal,
+        markov_head: FoldedMarkovHead | None,
+        max_seq: int,
+        eff_block_size: int,
+        ctx_chunk: int,
+        weight_codec: StorageCodec,
+        vocab_parallel: bool = False,
+        vocab_start: int = 0,
+        vocab_end: int = 0,
+        include_unembed: bool = True,
+        kv_share_view: torch.Tensor | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.ctx_step = ctx_step
+        self.ctx_chunk_step = ctx_chunk_step
+        self.block_step = block_step
+        self.markov_head = markov_head
+        self.max_seq = int(max_seq)
+        self.eff_block_size = int(eff_block_size)
+        self.ctx_chunk = int(ctx_chunk)
+        self.weight_codec = weight_codec
+        self.vocab_parallel = bool(vocab_parallel)
+        self.vocab_start = int(vocab_start)
+        self.vocab_end = int(vocab_end) if vocab_end > 0 else cfg.vocab_size
+        self.include_unembed = bool(include_unembed)
+        self.kv_share_view = kv_share_view
+        self.tap_visits = cfg.target_layer_ids
+        self.kv_share_visit = cfg.kv_share_visit
+        self.ctx_len = 0
+        self.last_f_rnn = torch.zeros((1, cfg.hidden_size), dtype=torch.bfloat16)
+
+    def reset_cache(self) -> None:
+        self.ctx_step.state_view("k_caches").zero_()
+        self.ctx_step.state_view("v_caches").zero_()
+        self.ctx_len = 0
+        self.last_f_rnn.zero_()
+
+    def truncate_cache(self, new_len: int) -> None:
+        self.ctx_len = max(0, min(int(new_len), self.ctx_len))
+
+    def _normalize_taps(self, tap_states: torch.Tensor) -> torch.Tensor:
+        n_taps = len(self.cfg.target_layer_ids)
+        if tap_states.ndim == 2:
+            t_len = tap_states.shape[0] // n_taps
+            return tap_states.view(n_taps, t_len, self.cfg.hidden_size)
+        if tap_states.ndim == 3:
+            if tap_states.shape[0] == n_taps and tap_states.shape[1] != n_taps:
+                return tap_states
+            if tap_states.shape[1] == n_taps:
+                return tap_states.transpose(0, 1).contiguous()
+            return tap_states
+        raise ValueError(f"Unexpected tap_states shape: {tuple(tap_states.shape)}")
+
+    @torch.no_grad()
+    def append_context(self, tap_states: torch.Tensor, start_pos: int | None = None) -> float:
+        taps_nth = self._normalize_taps(tap_states).to(dtype=torch.bfloat16, device="cpu").contiguous()
+        t_len = int(taps_nth.shape[1])
+        if t_len == 0:
+            return 0.0
+        pos = self.ctx_len if start_pos is None else int(start_pos)
+        idx = 0
+        total_ms = 0.0
+        while idx < t_len:
+            rem = t_len - idx
+            if self.ctx_chunk_step is not None and self.ctx_chunk > 1 and rem >= self.ctx_chunk:
+                sl = taps_nth[:, idx : idx + self.ctx_chunk, :].contiguous()
+                self.ctx_chunk_step.state_view("tap_states").copy_(sl)
+                self.ctx_chunk_step.state_view("ctx_pos").fill_(pos)
+                ms, _, _ = self.ctx_chunk_step.run(n_steps=1, warm_steps=0)
+                self.last_f_rnn.copy_(self.ctx_chunk_step.output_views()[0])
+                total_ms += ms
+                pos += self.ctx_chunk
+                idx += self.ctx_chunk
+            else:
+                sl = taps_nth[:, idx : idx + 1, :].contiguous()
+                self.ctx_step.state_view("tap_states").copy_(sl)
+                self.ctx_step.state_view("ctx_pos").fill_(pos)
+                ms, _, _ = self.ctx_step.run(n_steps=1, warm_steps=0)
+                self.last_f_rnn.copy_(self.ctx_step.output_views()[0])
+                total_ms += ms
+                pos += 1
+                idx += 1
+        self.ctx_len = pos
+        return total_ms
+
+    def submit_block(self, anchor_token_id: int, anchor_pos: int, step_idx: int = 0) -> int:
+        self.block_step.state_view("anchor_tok").fill_(int(anchor_token_id))
+        self.block_step.state_view("pos").fill_(int(anchor_pos))
+        self.block_step.state_view("kv_end_pos").fill_(int(anchor_pos) + self.eff_block_size - 1)
+        return self.block_step.submit_step(step_idx=step_idx)
+
+    def wait_block(self, cb_handle: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+        self.block_step.wait_step(cb_handle)
+        outs = self.block_step.output_views()
+        if self.include_unembed:
+            return outs[0], outs[1]
+        return outs[0], None
+
+    def _run_block_once(
+        self,
+        anchor_token_id: int,
+        anchor_pos: int,
+        lm_head_weight: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.block_step.state_view("anchor_tok").fill_(int(anchor_token_id))
+        self.block_step.state_view("pos").fill_(int(anchor_pos))
+        self.block_step.state_view("kv_end_pos").fill_(int(anchor_pos) + self.eff_block_size - 1)
+        self.block_step.run(n_steps=1, warm_steps=0)
+        outs = self.block_step.output_views()
+        h_slots = outs[0].clone()
+        if self.include_unembed:
+            base_logits = outs[1][:, : self.cfg.vocab_size].clone() if not self.vocab_parallel else outs[1].clone()
+        else:
+            assert lm_head_weight is not None, "lm_head_weight required when include_unembed=False"
+            lm_w = lm_head_weight[: self.cfg.vocab_size].to(dtype=h_slots.dtype, device=h_slots.device)
+            base_logits = F.linear(h_slots, lm_w)
+        return h_slots, base_logits
+
+    def _ensure_markov_folded(self, lm_head_weight: torch.Tensor | None = None) -> None:
+        if self.markov_head is None or self.markov_head.fold_weight is not None:
+            return
+        if lm_head_weight is not None:
+            lm_w = lm_head_weight[: self.cfg.vocab_size]
+        elif self.include_unembed and "unembed_weight" in self.block_step._state_meta:
+            uw = self.block_step.state_view("unembed_weight")
+            lm_w = uw[: self.cfg.vocab_size] if not self.vocab_parallel else uw
+        else:
+            raise ValueError("Cannot fold Markov head without unembed_weight")
+        self.markov_head.fold(lm_w.cpu())
+
+    @torch.no_grad()
+    def propose_block(
+        self,
+        anchor_token_id: int,
+        anchor_pos: int,
+        last_tap_state: torch.Tensor | None = None,
+        embed_weight: torch.Tensor | None = None,
+        embed_norm_weight: torch.Tensor | None = None,
+        lm_head_weight: torch.Tensor | None = None,
+        *,
+        num_tokens: int | None = None,
+        temperature: float = 0.0,
+        return_raw_logits: bool = False,
+        generator: torch.Generator | None = None,
+    ) -> tuple[list[int], torch.Tensor] | tuple[list[int], torch.Tensor, torch.Tensor]:
+        del last_tap_state, embed_weight, embed_norm_weight
+        k_req = (self.eff_block_size - 1) if num_tokens is None else max(1, int(num_tokens))
+        per_pass = self.eff_block_size - 1
+        cap = self.cfg.final_logit_softcapping
+
+        draft_ids: list[int] = []
+        draft_probs_list: list[float] = []
+        raw_rows: list[torch.Tensor] = []
+
+        cur_anchor = int(anchor_token_id)
+        cur_pos = int(anchor_pos)
+        while len(draft_ids) < k_req:
+            need = min(per_pass, k_req - len(draft_ids))
+            h_slots, base_logits = self._run_block_once(cur_anchor, cur_pos, lm_head_weight=lm_head_weight)
+            if self.markov_head is not None:
+                self._ensure_markov_folded(lm_head_weight=lm_head_weight)
+                f_rnn = self.last_f_rnn
+                state = torch.zeros((1, self.markov_head.markov_rank), dtype=h_slots.dtype)
+                prev = torch.tensor([cur_anchor], dtype=torch.long)
+                for k in range(need):
+                    state, bias = self.markov_head.step_folded_bias(state, prev, h_slots[k : k + 1], f_rnn)
+                    raw_lg = base_logits[k].float() + bias[0].float()
+                    if return_raw_logits:
+                        raw_rows.append(raw_lg)
+                    if temperature <= 0.0:
+                        tok_k = int(raw_lg.argmax(dim=-1).item())
+                        draft_ids.append(tok_k)
+                        draft_probs_list.append(1.0)
+                    else:
+                        lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
+                        pr = torch.softmax(lg / temperature, dim=-1)
+                        tok_k = int(torch.multinomial(pr, 1, generator=generator).item())
+                        draft_ids.append(tok_k)
+                        draft_probs_list.append(float(pr[tok_k].item()))
+                    prev = torch.tensor([tok_k], dtype=torch.long)
+            else:
+                for k in range(need):
+                    raw_lg = base_logits[k].float()
+                    if return_raw_logits:
+                        raw_rows.append(raw_lg)
+                    if temperature <= 0.0:
+                        tok_k = int(raw_lg.argmax(dim=-1).item())
+                        draft_ids.append(tok_k)
+                        draft_probs_list.append(1.0)
+                    else:
+                        lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
+                        pr = torch.softmax(lg / temperature, dim=-1)
+                        tok_k = int(torch.multinomial(pr, 1, generator=generator).item())
+                        draft_ids.append(tok_k)
+                        draft_probs_list.append(float(pr[tok_k].item()))
+            cur_anchor = draft_ids[-1]
+            cur_pos += need
+
+        draft_probs = torch.tensor(draft_probs_list, dtype=torch.float32)
+        if return_raw_logits:
+            return draft_ids, draft_probs, torch.stack(raw_rows, dim=0)
+        return draft_ids, draft_probs
+
+    def close(self) -> None:
+        if self.ctx_chunk_step is not None:
+            self.ctx_chunk_step.close()
+        self.block_step.close()
+        self.ctx_step.close()
+
+
+def compile_inkling2_mtp_drafter(
+    model_dir: str | Path | None = None,
+    *,
+    cfg: Inkling2MTPConfig | None = None,
+    mtp_state_dict: dict[str, torch.Tensor] | None = None,
+    target_bundle: dict[str, Any] | None = None,
+    embed_weight: torch.Tensor | None = None,
+    embed_norm_weight: torch.Tensor | None = None,
+    unembed_weight: torch.Tensor | None = None,
+    max_seq_len: int = 2048,
+    block_size: int | None = None,
+    num_draft_tokens: int | None = None,
+    ctx_chunk: int = 8,
+    weight_codec: str | StorageCodec | None = None,
+    world_size: int = 1,
+    rank: int = 0,
+    vocab_parallel: bool = False,
+    include_unembed: bool = True,
+    enable_markov: bool = True,
+    fold_markov: bool = True,
+    comm_id: str = "ink2_mtp",
+    wire_mode: str = "gather",
+    lib_path: str | Path | None = None,
+) -> Inkling2MTPDrafter:
+    """Export & compile the official DSpark `mtp.safetensors` drafter into single-CB Metal 4 graphs."""
+    if cfg is None:
+        assert model_dir is not None, "Either model_dir or cfg must be provided"
+        cfg = Inkling2MTPConfig.from_model_dir(model_dir)
+    codec = _parse_mtp_weight_codec(weight_codec)
+
+    mtp_path = (Path(model_dir) / "mtp.safetensors") if (model_dir is not None and mtp_state_dict is None) else None
+    tensors = _load_mtp_tensors(mtp_path=mtp_path, mtp_state_dict=mtp_state_dict)
+
+    base_block = cfg.block_size if block_size is None else int(block_size)
+    if num_draft_tokens is not None:
+        eff_block_size = max(base_block, int(num_draft_tokens) + 1)
+    else:
+        eff_block_size = max(2, base_block)
+    max_seq = max(int(max_seq_len) + eff_block_size, eff_block_size + 16)
+
+    fuse_w = tensors["fuse_weight"].float()
+    fuse_alpha = torch.softmax(fuse_w, dim=-1).tolist()
+
+    mod_ctx = _CompiledDSparkCtxStep(
+        cfg,
+        max_seq=max_seq,
+        eff_block_size=eff_block_size,
+        codec=codec,
+        fuse_alpha=fuse_alpha,
+    ).eval()
+    mod_blk = _CompiledDSparkBlockStep(
+        cfg,
+        max_seq=max_seq,
+        eff_block_size=eff_block_size,
+        codec=codec,
+        world_size=world_size,
+        rank=rank,
+        vocab_parallel=vocab_parallel,
+        include_unembed=include_unembed,
+    ).eval()
+
+    with torch.no_grad():
+        mod_blk.mask_embed_block.data.copy_(
+            tensors["mask_embed"].to(torch.bfloat16).unsqueeze(0).expand(eff_block_size - 1, -1).contiguous()
+        )
+        mod_blk.norm.data.copy_(tensors["norm.weight"].to(torch.bfloat16))
+        mod_ctx.markov_dflare_norm.data.copy_(tensors["markov_head.dflare_norm.weight"].to(torch.bfloat16))
+
+        for i in range(cfg.num_hidden_layers):
+            pfx = f"layers.{i}."
+            cl = mod_ctx.layers[i]
+            bl = mod_blk.layers[i]
+            cl.dflare_norm.data.copy_(tensors[pfx + "dflare_norm.weight"].to(torch.bfloat16))
+            cl.k_norm_ctx.data.copy_(tensors[pfx + "self_attn.k_norm_ctx.weight"].to(torch.bfloat16))
+            kv_ctx_w = torch.cat(
+                [tensors[pfx + "self_attn.k_proj_ctx.weight"], tensors[pfx + "self_attn.v_proj_ctx.weight"]], dim=0
+            ).contiguous()
+            cl.kv_proj_ctx.load_bf16(kv_ctx_w)
+
+            bl.input_layernorm.data.copy_(tensors[pfx + "input_layernorm.weight"].to(torch.bfloat16))
+            bl.post_attention_layernorm.data.copy_(tensors[pfx + "post_attention_layernorm.weight"].to(torch.bfloat16))
+            bl.q_norm.data.copy_(tensors[pfx + "self_attn.q_norm.weight"].to(torch.bfloat16))
+            bl.k_norm.data.copy_(tensors[pfx + "self_attn.k_norm.weight"].to(torch.bfloat16))
+            qkv_w = torch.cat(
+                [
+                    tensors[pfx + "self_attn.q_proj.weight"],
+                    tensors[pfx + "self_attn.k_proj.weight"],
+                    tensors[pfx + "self_attn.v_proj.weight"],
+                ],
+                dim=0,
+            ).contiguous()
+            bl.qkv_proj.load_bf16(qkv_w)
+            bl.o_proj.load_bf16(tensors[pfx + "self_attn.o_proj.weight"])
+            bl.gate_proj.load_bf16(tensors[pfx + "mlp.gate_proj.weight"])
+            bl.up_proj.load_bf16(tensors[pfx + "mlp.up_proj.weight"])
+            bl.down_proj.load_bf16(tensors[pfx + "mlp.down_proj.weight"])
+
+        if target_bundle is None:
+            if embed_weight is not None:
+                mod_blk.embed_tokens.data[: embed_weight.shape[0]].copy_(embed_weight.to(torch.bfloat16))
+            if embed_norm_weight is not None:
+                mod_blk.embed_norm_weight.data.copy_(embed_norm_weight.to(torch.bfloat16))
+            if include_unembed and unembed_weight is not None:
+                assert mod_blk.unembed_weight is not None
+                uw = unembed_weight[mod_blk.vocab_start : mod_blk.vocab_end] if mod_blk.vocab_parallel else unembed_weight
+                mod_blk.unembed_weight.data[: uw.shape[0]].copy_(uw.to(torch.bfloat16))
+
+    n_taps = len(cfg.target_layer_ids)
+    kv_shape = (cfg.num_hidden_layers, 1, cfg.num_key_value_heads, max_seq, cfg.head_dim)
+
+    def _ctx_inputs(t_ctx: int) -> tuple[torch.Tensor, ...]:
+        return (
+            torch.zeros((n_taps, t_ctx, cfg.hidden_size), dtype=torch.bfloat16),
+            torch.zeros((1,), dtype=torch.int32),
+            torch.zeros(kv_shape, dtype=torch.bfloat16),
+            torch.zeros(kv_shape, dtype=torch.bfloat16),
+        )
+
+    ep_ctx = torch.export.export(mod_ctx, _ctx_inputs(1))
+    cg_ctx = compile_fx_to_metal(
+        ep_ctx,
+        world_size=1,
+        rank=0,
+        comm_id=f"{comm_id}_ctx1",
+        wire_mode=wire_mode,
+        lib_path=lib_path,
+    )
+
+    cg_ctx_chunk: CompiledFXMetal | None = None
+    if ctx_chunk > 1:
+        ep_ctx_c = torch.export.export(mod_ctx, _ctx_inputs(int(ctx_chunk)))
+        ctx_share = {k: (cg_ctx, k) for k in cg_ctx._state_meta if k not in ("tap_states", "ctx_pos")}
+        cg_ctx_chunk = compile_fx_to_metal(
+            ep_ctx_c,
+            world_size=1,
+            rank=0,
+            comm_id=f"{comm_id}_ctxc",
+            wire_mode=wire_mode,
+            shared_buffers=ctx_share,
+            lib_path=lib_path,
+        )
+
+    blk_share: dict[str, tuple[CompiledFXMetal, str]] = {
+        "k_caches": (cg_ctx, "k_caches"),
+        "v_caches": (cg_ctx, "v_caches"),
+    }
+    kv_share_view: torch.Tensor | None = None
+    if target_bundle is not None:
+        cg_tgt = target_bundle["decode"]
+        for nm in ("embed_tokens", "embed_norm_weight"):
+            if nm in cg_tgt._state_meta:
+                tgt_shape = cg_tgt._state_meta[nm][1]
+                cur_shape = tuple(getattr(mod_blk, nm).shape)
+                if tgt_shape == cur_shape:
+                    blk_share[nm] = (cg_tgt, nm)
+        if include_unembed and "unembed_weight" in cg_tgt._state_meta:
+            assert mod_blk.unembed_weight is not None
+            if cg_tgt._state_meta["unembed_weight"][1] == tuple(mod_blk.unembed_weight.shape):
+                blk_share["unembed_weight"] = (cg_tgt, "unembed_weight")
+        if "kv_pools" in cg_tgt._state_meta:
+            kv_all = cg_tgt.state_view("kv_pools")
+            if 0 <= cfg.kv_share_visit < kv_all.shape[0]:
+                kv_share_view = kv_all[cfg.kv_share_visit]
+
+    blk_inputs = (
+        torch.zeros((1,), dtype=torch.int32),
+        torch.zeros((1,), dtype=torch.int32),
+        torch.tensor([eff_block_size - 1], dtype=torch.int32),
+        torch.zeros(kv_shape, dtype=torch.bfloat16),
+        torch.zeros(kv_shape, dtype=torch.bfloat16),
+    )
+    ep_blk = torch.export.export(mod_blk, blk_inputs)
+    cg_blk = compile_fx_to_metal(
+        ep_blk,
+        world_size=1,
+        rank=0,
+        comm_id=f"{comm_id}_blk",
+        wire_mode=wire_mode,
+        shared_buffers=blk_share,
+        lib_path=lib_path,
+    )
+
+    markov_head: FoldedMarkovHead | None = None
+    if enable_markov:
+        markov_head = FoldedMarkovHead(cfg.hidden_size, cfg.padded_vocab_size, cfg.markov_rank, cfg.rms_norm_eps).eval()
+        with torch.no_grad():
+            markov_head.dflare_norm.data.copy_(tensors["markov_head.dflare_norm.weight"].to(torch.bfloat16))
+            markov_head.hidden_out.weight.data.copy_(tensors["markov_head.hidden_out.weight"].to(torch.bfloat16))
+            markov_head.hidden_out.bias.data.copy_(tensors["markov_head.hidden_out.bias"].to(torch.bfloat16))
+            markov_head.markov_w1.weight.data.copy_(tensors["markov_head.markov_w1.weight"].to(torch.bfloat16))
+            markov_head.rnn_proj.weight.data.copy_(tensors["markov_head.rnn_proj.weight"].to(torch.bfloat16))
+            markov_head.rnn_proj.bias.data.copy_(tensors["markov_head.rnn_proj.bias"].to(torch.bfloat16))
+        if fold_markov:
+            lm_src = None
+            if include_unembed and "unembed_weight" in cg_blk._state_meta:
+                uw = cg_blk.state_view("unembed_weight")
+                lm_src = uw[: cfg.vocab_size] if not mod_blk.vocab_parallel else uw
+            elif unembed_weight is not None:
+                lm_src = unembed_weight[: cfg.vocab_size]
+            if lm_src is not None:
+                markov_head.fold(lm_src)
+
+    return Inkling2MTPDrafter(
+        cfg,
+        ctx_step=cg_ctx,
+        ctx_chunk_step=cg_ctx_chunk,
+        block_step=cg_blk,
+        markov_head=markov_head,
+        max_seq=max_seq,
+        eff_block_size=eff_block_size,
+        ctx_chunk=ctx_chunk,
+        weight_codec=codec,
+        vocab_parallel=mod_blk.vocab_parallel,
+        vocab_start=mod_blk.vocab_start,
+        vocab_end=mod_blk.vocab_end,
+        include_unembed=include_unembed,
+        kv_share_view=kv_share_view,
+    )
 
 
 @dataclass
@@ -1097,7 +1962,7 @@ class Inkling2SpeculativeRunner:
     def __init__(
         self,
         bundle: dict[str, Any],
-        draft: Inkling2NativeDSparkDraft | Inkling2DFly2Draft | None,
+        draft: Inkling2NativeDSparkDraft | Inkling2MTPDrafter | Inkling2DFly2Draft | None,
         *,
         draft_device: str | torch.device = "mps",
         online_trainer: AsyncOnlineDFly2Trainer | None = None,
@@ -1113,7 +1978,8 @@ class Inkling2SpeculativeRunner:
         self.world_size = coord.world_size if coord is not None else 1
         self.draft = draft
         self.is_dfly2 = isinstance(draft, Inkling2DFly2Draft)
-        self.draft_device = torch.device(draft_device)
+        self.is_compiled_mtp = isinstance(draft, Inkling2MTPDrafter)
+        self.draft_device = torch.device("cpu") if self.is_compiled_mtp else torch.device(draft_device)
         self.online_trainer = online_trainer if self.rank == 0 else None
         self.harvest_topk = harvest_topk
         self.n_taps = len(bundle["tap_visits"])
@@ -1136,7 +2002,7 @@ class Inkling2SpeculativeRunner:
                 if self.draft_device.type == "cpu"
                 else cg_dec.state_view("unembed_weight").to(self.draft_device)
             )
-            if self.draft.markov_head is not None:
+            if self.draft.markov_head is not None and self.draft.markov_head.fold_weight is None:
                 self.draft.markov_head.fold(self.unembed_w[: self.cfg.vocab_size])
 
     def _unpack_outputs(
@@ -1314,7 +2180,13 @@ class Inkling2SpeculativeRunner:
             self.online_trainer._serving_want_mps.set()
             lock_ctx.acquire()
         try:
-            if not self.is_dfly2:
+            if self.is_compiled_mtp:
+                assert isinstance(self.draft, Inkling2MTPDrafter)
+                self.draft.reset_cache()
+                self.draft.append_context(pre_taps, start_pos=0)
+                ctx_k_dev = None
+                ctx_v_dev = None
+            elif not self.is_dfly2:
                 assert isinstance(self.draft, Inkling2NativeDSparkDraft)
                 self.draft.reset_cache()
                 self.draft.append_context(
@@ -1353,7 +2225,15 @@ class Inkling2SpeculativeRunner:
                 self.online_trainer._serving_want_mps.set()
                 lock_ctx.acquire()
             try:
-                if self.is_dfly2:
+                if self.is_compiled_mtp:
+                    assert isinstance(self.draft, Inkling2MTPDrafter)
+                    draft_ids, draft_probs = self.draft.propose_block(
+                        anchor_tok,
+                        pos,
+                        num_tokens=ver_len - 1,
+                        temperature=temperature,
+                    )
+                elif self.is_dfly2:
                     assert isinstance(self.draft, Inkling2DFly2Draft)
                     assert ctx_k_dev is not None and ctx_v_dev is not None
                     ctx_pos = torch.arange(ctx_k_dev.shape[0], device=self.draft_device, dtype=torch.long)
@@ -1476,7 +2356,10 @@ class Inkling2SpeculativeRunner:
                 self.online_trainer._serving_want_mps.set()
                 lock_ctx.acquire()
             try:
-                if not self.is_dfly2:
+                if self.is_compiled_mtp:
+                    assert isinstance(self.draft, Inkling2MTPDrafter)
+                    self.draft.append_context(commit_taps, start_pos=pos)
+                elif not self.is_dfly2:
                     assert isinstance(self.draft, Inkling2NativeDSparkDraft)
                     self.draft.append_context(
                         commit_taps.to(self.draft_device),
@@ -1540,7 +2423,8 @@ def _main() -> None:
 
     ap = argparse.ArgumentParser(description="Compiled Metal 4 Inkling-2 Speculative Runner (DSpark / DFly2 + Async Online Training)")
     ap.add_argument("--model", required=True)
-    ap.add_argument("--draft", choices=["dspark", "dfly2"], default="dspark")
+    ap.add_argument("--draft", choices=["dspark", "dspark-metal", "dfly2"], default="dspark-metal")
+    ap.add_argument("--mtp-codec", choices=["bf16", "nvfp4"], default=None)
     ap.add_argument("--draft-device", choices=["mps", "cpu"], default="mps")
     ap.add_argument("--online-train", action="store_true")
     ap.add_argument("--warm-start", action="store_true")
@@ -1582,10 +2466,18 @@ def _main() -> None:
         else None
     )
 
-    draft: Inkling2NativeDSparkDraft | Inkling2DFly2Draft | None = None
+    draft: Inkling2NativeDSparkDraft | Inkling2MTPDrafter | Inkling2DFly2Draft | None = None
     trainer: AsyncOnlineDFly2Trainer | None = None
     if args.tp_rank == 0:
-        if args.draft == "dspark":
+        if args.draft == "dspark-metal":
+            draft = compile_inkling2_mtp_drafter(
+                args.model,
+                target_bundle=bundle,
+                max_seq_len=args.max_seq_len,
+                num_draft_tokens=args.verify_len - 1,
+                weight_codec=args.mtp_codec,
+            )
+        elif args.draft == "dspark":
             draft = Inkling2NativeDSparkDraft.from_model_dir(args.model, device=args.draft_device)
         else:
             n_kv_loc = int(bundle["decode"]._state_meta["k_conv_states"][1][1]) // bundle["config"].head_dim

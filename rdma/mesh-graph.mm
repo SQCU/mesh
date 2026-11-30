@@ -874,7 +874,8 @@ template [[host_name("mg_sum_norm_f32_w8")]] [[kernel]] void mg_sum_norm<float, 
     constant float* f [[buffer(9)]], // eps, base_log2
     uint i [[thread_index_in_threadgroup]], uint tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  const uint h0 = p[0], h1 = p[1], h2 = p[2], D = p[3], rope = p[4] & 0xffu;
+  const uint h0 = p[0], h1 = p[1], h2 = p[2], D = p[3], rope = p[4] & 0x7fu;
+  const bool no_v_norm = (p[4] & 0x80u) != 0u;
   const uint q_len = (p[4] >> 8) ? (p[4] >> 8) : 1u;
   const uint S = p[5], max_seq = p[6], window = p[7];
   const float eps = f[0], base_log2 = f[1];
@@ -894,6 +895,10 @@ template [[host_name("mg_sum_norm_f32_w8")]] [[kernel]] void mg_sum_norm<float, 
 
   constexpr uint READS = 4;
   const uint k0 = i * READS;
+  if (seg == 2u && no_v_norm) {
+    for (uint e = 0; e < READS; e++) y[k0 + e] = xr[k0 + e];
+    return;
+  }
   float v[READS], acc = 0.0f;
   for (uint e = 0; e < READS; e++) { v[e] = float(xr[k0 + e]); acc += v[e] * v[e]; }
   threadgroup float sums[32];
@@ -1002,6 +1007,7 @@ template <uint D>
     }
   }
 }
+template [[host_name("mg_kv_sdpa_decode_128")]] [[kernel]] void mg_kv_sdpa_decode<128>(const device bfloat*, const device bfloat*, const device bfloat*, device bfloat*, const device int*, constant uint*, constant float&, uint2, uint, uint);
 template [[host_name("mg_kv_sdpa_decode_256")]] [[kernel]] void mg_kv_sdpa_decode<256>(const device bfloat*, const device bfloat*, const device bfloat*, device bfloat*, const device int*, constant uint*, constant float&, uint2, uint, uint);
 template [[host_name("mg_kv_sdpa_decode_512")]] [[kernel]] void mg_kv_sdpa_decode<512>(const device bfloat*, const device bfloat*, const device bfloat*, device bfloat*, const device int*, constant uint*, constant float&, uint2, uint, uint);
 
@@ -1092,6 +1098,7 @@ template <uint D>
     }
   }
 }
+template [[host_name("mg_kv_sdpa_splitk_128")]] [[kernel]] void mg_kv_sdpa_splitk<128>(const device bfloat*, const device bfloat*, const device bfloat*, device float*, const device int*, constant uint*, constant float&, uint3, uint, uint);
 template [[host_name("mg_kv_sdpa_splitk_256")]] [[kernel]] void mg_kv_sdpa_splitk<256>(const device bfloat*, const device bfloat*, const device bfloat*, device float*, const device int*, constant uint*, constant float&, uint3, uint, uint);
 template [[host_name("mg_kv_sdpa_splitk_512")]] [[kernel]] void mg_kv_sdpa_splitk<512>(const device bfloat*, const device bfloat*, const device bfloat*, device float*, const device int*, constant uint*, constant float&, uint3, uint, uint);
 
@@ -1124,6 +1131,7 @@ template <uint D>
   device bfloat* dst = Out + (ulong(b) * h_q + qh) * D + k0;
   for (uint e = 0; e < 4u; e++) dst[e] = bfloat(acc[e] * inv_l);
 }
+template [[host_name("mg_kv_sdpa_combine_128")]] [[kernel]] void mg_kv_sdpa_combine<128>(const device float*, device bfloat*, constant uint*, uint2, uint);
 template [[host_name("mg_kv_sdpa_combine_256")]] [[kernel]] void mg_kv_sdpa_combine<256>(const device float*, device bfloat*, constant uint*, uint2, uint);
 template [[host_name("mg_kv_sdpa_combine_512")]] [[kernel]] void mg_kv_sdpa_combine<512>(const device float*, device bfloat*, constant uint*, uint2, uint);
 
@@ -3810,7 +3818,9 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                               : ((eff_len >= 384u && max_seq >= 512u && bh <= 8u) ? std::min<uint32_t>(16u, std::max<uint32_t>(1u, 32u / bh)) : 1u);
         if (splits > 1u && g->sdpa_scratch) {
           const uint32_t u[8] = {B, h_q, h_kv, max_seq, window, splits, q_len, shared_b0};
-          [enc setComputePipelineState:get_pso(g, g->lib_core, D == 512u ? "mg_kv_sdpa_splitk_512" : "mg_kv_sdpa_splitk_256")];
+          const char *sk_kn = (D == 128u) ? "mg_kv_sdpa_splitk_128" : (D == 512u ? "mg_kv_sdpa_splitk_512" : "mg_kv_sdpa_splitk_256");
+          const char *cb_kn = (D == 128u) ? "mg_kv_sdpa_combine_128" : (D == 512u ? "mg_kv_sdpa_combine_512" : "mg_kv_sdpa_combine_256");
+          [enc setComputePipelineState:get_pso(g, g->lib_core, sk_kn)];
           [enc setBuffer:bq.mtl offset:bq.off atIndex:0];
           [enc setBuffer:bk.mtl offset:bk.off atIndex:1];
           [enc setBuffer:bv.mtl offset:bv.off atIndex:2];
@@ -3822,14 +3832,15 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
           const uint32_t cu[2] = {h_q, splits};
-          [enc setComputePipelineState:get_pso(g, g->lib_core, D == 512u ? "mg_kv_sdpa_combine_512" : "mg_kv_sdpa_combine_256")];
+          [enc setComputePipelineState:get_pso(g, g->lib_core, cb_kn)];
           [enc setBuffer:g->sdpa_scratch offset:0 atIndex:0];
           [enc setBuffer:bo.mtl offset:bo.off atIndex:1];
           [enc setBytes:cu length:sizeof(cu) atIndex:2];
           [enc dispatchThreadgroups:MTLSizeMake(h_q, B, 1) threadsPerThreadgroup:MTLSizeMake(D / 4u, 1, 1)];
         } else {
           const uint32_t u[7] = {B, h_q, h_kv, max_seq, window, q_len, shared_b0};
-          [enc setComputePipelineState:get_pso(g, g->lib_core, D == 512u ? "mg_kv_sdpa_decode_512" : "mg_kv_sdpa_decode_256")];
+          const char *dec_kn = (D == 128u) ? "mg_kv_sdpa_decode_128" : (D == 512u ? "mg_kv_sdpa_decode_512" : "mg_kv_sdpa_decode_256");
+          [enc setComputePipelineState:get_pso(g, g->lib_core, dec_kn)];
           [enc setBuffer:bq.mtl offset:bq.off atIndex:0];
           [enc setBuffer:bk.mtl offset:bk.off atIndex:1];
           [enc setBuffer:bv.mtl offset:bv.off atIndex:2];
