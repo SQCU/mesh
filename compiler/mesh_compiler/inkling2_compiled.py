@@ -1866,6 +1866,7 @@ def compile_inkling2_buckets(
                 shared_buffers=ver_share,
                 kv_policy=kv_policy,
                 shared_page_table_from=page_table_owner,
+                page_table_reserve_bytes=(4 * 1024 * 1024) if (enable_draft_outputs and first_ver_cg is None) else 0,
             )
             if cg_v.stats.page_table_bytes > page_table_owner.stats.page_table_bytes:
                 page_table_owner = cg_v

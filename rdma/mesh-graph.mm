@@ -4589,7 +4589,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const uint32_t eff_len = (window > 0u) ? std::min<uint32_t>(approx_len, window) : approx_len;
         const uint32_t splits = (eff_len >= 384u && max_seq >= 1024u && bh <= 32u) ? std::min<uint32_t>(32u, std::max<uint32_t>(1u, 64u / bh))
                               : ((eff_len >= 384u && max_seq >= 512u && bh <= 8u) ? std::min<uint32_t>(16u, std::max<uint32_t>(1u, 32u / bh)) : 1u);
-        if (splits > 1u && g->sdpa_scratch) {
+        const bool has_pt_sdpa = (op.in[11] >= 0);
+        id<MTLBuffer> sdpa_buf = has_pt_sdpa ? g->bufs[op.in[11]].mtl : g->sdpa_scratch;
+        const NSUInteger sdpa_off = has_pt_sdpa ? g->bufs[op.in[11]].off : 0;
+        if (splits > 1u && sdpa_buf) {
           const uint32_t u[8] = {B, h_q, h_kv, max_seq, window, splits, q_len, shared_b0};
           const char *sk_kn = (D == 128u) ? "mg_kv_sdpa_splitk_128" : (D == 512u ? "mg_kv_sdpa_splitk_512" : "mg_kv_sdpa_splitk_256");
           const char *cb_kn = (D == 128u) ? "mg_kv_sdpa_combine_128" : (D == 512u ? "mg_kv_sdpa_combine_512" : "mg_kv_sdpa_combine_256");
@@ -4597,7 +4600,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBuffer:bq.mtl offset:bq.off atIndex:0];
           [enc setBuffer:bk.mtl offset:bk.off atIndex:1];
           [enc setBuffer:bv.mtl offset:bv.off atIndex:2];
-          [enc setBuffer:g->sdpa_scratch offset:0 atIndex:3];
+          [enc setBuffer:sdpa_buf offset:sdpa_off atIndex:3];
           [enc setBuffer:bpos.mtl offset:bpos.off atIndex:4];
           [enc setBytes:u length:sizeof(u) atIndex:5];
           [enc setBytes:&sc length:sizeof(sc) atIndex:6];
@@ -4606,7 +4609,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
 
           const uint32_t cu[2] = {h_q, splits};
           [enc setComputePipelineState:get_pso(g, g->lib_core, cb_kn)];
-          [enc setBuffer:g->sdpa_scratch offset:0 atIndex:0];
+          [enc setBuffer:sdpa_buf offset:sdpa_off atIndex:0];
           [enc setBuffer:bo.mtl offset:bo.off atIndex:1];
           [enc setBytes:cu length:sizeof(cu) atIndex:2];
           [enc dispatchThreadgroups:MTLSizeMake(h_q, B, 1) threadsPerThreadgroup:MTLSizeMake(D / 4u, 1, 1)];
@@ -7878,7 +7881,8 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       }
       break;
     case MG_OP_KV_SDPA_DECODE:
-      rw.uses_sdpa_scratch = true;
+      if (op.in[11] < 0) rw.uses_sdpa_scratch = true;
+      else op_add_rw(g, rw, op.in[11]);
       break;
     case MG_OP_CGT_GRAM_STAGE1:
       op_add_w(g, rw, op.in[1]);
@@ -8095,7 +8099,6 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
     case MG_OP_STOCHASTIC_SAMPLE_VERIFY:
       if (op.in[11] < 0) rw.uses_wcodec_scratch = true;
       else op_add_rw(g, rw, op.in[11]);
-      rw.is_barrier = true;
       if (op.in[1] >= 0) op_add_w(g, rw, op.in[1]);
       if (op.in[3] >= 0) op_add_w(g, rw, op.in[3]);
       if (op.in[4] >= 0) op_add_w(g, rw, op.in[4]);
@@ -8110,9 +8113,7 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       break;
     case MG_OP_TRANSPOSE:
     case MG_OP_GATHER_ROWS:
-      break;
     case MG_OP_WEIGHT_RING_FETCH:
-      if (op.u[4] != 0u) rw.has_crossing = true;
       break;
     default:
       break;
@@ -8227,28 +8228,26 @@ static void build_concurrent_waves(mesh_graph *g) {
     return best;
   };
   auto record_rw = [](std::vector<RangeWave> &v, uint64_t lo, uint64_t hi, int w) {
-    for (auto &rw : v) {
-      if (rw.lo == lo && rw.hi == hi) {
-        if (w > rw.wave) rw.wave = w;
-        return;
+    // Exact byte-range hazard tracking with zero full-root collapse (critical for single MG_BUF_PAGETABLE!).
+    // Prune any older interval strictly subsumed by [lo, hi] at wave <= w.
+    size_t write_i = 0;
+    bool updated = false;
+    for (size_t i = 0; i < v.size(); ++i) {
+      if (v[i].lo == lo && v[i].hi == hi) {
+        if (w > v[i].wave) v[i].wave = w;
+        v[write_i++] = v[i];
+        updated = true;
+      } else if (v[i].lo >= lo && v[i].hi <= hi && v[i].wave <= w) {
+        continue;
+      } else {
+        v[write_i++] = v[i];
       }
     }
-    if (v.size() >= 64u) {
-      // Collapse to full-root range if an extreme number of distinct slices touch one root
-      uint64_t mlo = lo, mhi = hi;
-      int mw = w;
-      for (const auto &rw : v) {
-        if (rw.lo < mlo) mlo = rw.lo;
-        if (rw.hi > mhi) mhi = rw.hi;
-        if (rw.wave > mw) mw = rw.wave;
-      }
-      v.clear();
-      v.push_back(RangeWave{mlo, mhi, mw});
-      return;
-    }
-    v.push_back(RangeWave{lo, hi, w});
+    v.resize(write_i);
+    if (!updated) v.push_back(RangeWave{lo, hi, w});
   };
   int last_gram = -1, last_fj = -1, last_sdpa = -1, last_wcodec = -1, last_cross = -1, last_bar = -1;
+  std::unordered_map<uint32_t, int> last_ring_slot;
   uint32_t max_w = 0;
 
   for (size_t oi = 0; oi < nops; oi++) {
@@ -8321,6 +8320,10 @@ static void build_concurrent_waves(mesh_graph *g) {
     if (rw.uses_sdpa_scratch && last_sdpa >= 0) w = std::max(w, last_sdpa + 1);
     if (rw.uses_wcodec_scratch && last_wcodec >= 0) w = std::max(w, last_wcodec + 1);
     if (rw.has_crossing && last_cross >= 0) w = std::max(w, last_cross + 1);
+    if (op.kind == MG_OP_WEIGHT_RING_FETCH && op.u[4] != 0u) {
+      auto it = last_ring_slot.find(op.u[3]);
+      if (it != last_ring_slot.end()) w = std::max(w, it->second + 1);
+    }
     if (rw.is_barrier) w = std::max<int>(w, static_cast<int>(max_w) + (oi > 0 ? 1 : 0));
 
     g->op_wave[oi] = static_cast<uint32_t>(w);
@@ -8334,6 +8337,9 @@ static void build_concurrent_waves(mesh_graph *g) {
     if (rw.uses_sdpa_scratch) last_sdpa = std::max(last_sdpa, w);
     if (rw.uses_wcodec_scratch) last_wcodec = std::max(last_wcodec, w);
     if (rw.has_crossing) last_cross = std::max(last_cross, w);
+    if (op.kind == MG_OP_WEIGHT_RING_FETCH && op.u[4] != 0u) {
+      last_ring_slot[op.u[3]] = std::max(last_ring_slot[op.u[3]], w);
+    }
     if (rw.is_barrier) last_bar = w;
   }
 
@@ -9226,7 +9232,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
     }
     size_t max_sdpa = 0;
     for (const auto &op : g->ops) {
-      if (op.kind != MG_OP_KV_SDPA_DECODE) continue;
+      if (op.kind != MG_OP_KV_SDPA_DECODE || op.in[11] >= 0) continue;
       const uint32_t bh = op.u[0] * op.u[1], D = op.u[3], max_seq = op.u[4];
       const uint32_t splits = (max_seq >= 1024u && bh <= 32u) ? std::min<uint32_t>(32u, std::max<uint32_t>(1u, 64u / bh))
                             : ((max_seq >= 512u && bh <= 8u) ? std::min<uint32_t>(16u, std::max<uint32_t>(1u, 32u / bh)) : 1u);

@@ -2035,6 +2035,11 @@ def compile_inkling2_mtp_drafter(
             if (target_bundle is not None and isinstance(target_bundle, dict))
             else None
         )
+        ver_concurrent: tuple[CompiledFXMetal, ...] = (
+            (target_bundle["verify"],)
+            if (target_bundle is not None and isinstance(target_bundle, dict) and target_bundle.get("verify") is not None)
+            else ()
+        )
 
         ep_ctx = torch.export.export(ctx_mod, _ctx_inputs(1))
         cg_ctx_out = compile_fx_to_metal(
@@ -2045,6 +2050,7 @@ def compile_inkling2_mtp_drafter(
             wire_mode=wire_mode,
             lib_path=lib_path,
             shared_page_table_from=pt_owner,
+            concurrent_with=ver_concurrent,
         )
         if pt_owner is None or cg_ctx_out.stats.page_table_bytes > pt_owner.stats.page_table_bytes:
             pt_owner = cg_ctx_out
@@ -2066,6 +2072,7 @@ def compile_inkling2_mtp_drafter(
                 shared_buffers=ctx_share,
                 lib_path=lib_path,
                 shared_page_table_from=pt_owner,
+                concurrent_with=ver_concurrent,
             )
             if cg_ctx_chunk_out.stats.page_table_bytes > pt_owner.stats.page_table_bytes:
                 pt_owner = cg_ctx_chunk_out
@@ -2124,6 +2131,7 @@ def compile_inkling2_mtp_drafter(
             shared_buffers=blk_share,
             lib_path=lib_path,
             shared_page_table_from=pt_owner,
+            concurrent_with=ver_concurrent,
         )
         if pt_owner is None or cg_blk_out.stats.page_table_bytes > pt_owner.stats.page_table_bytes:
             pt_owner = cg_blk_out

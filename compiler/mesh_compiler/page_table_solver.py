@@ -22,6 +22,7 @@ from .numerics_ir import (
     MG_BUF_PAGETABLE,
     MG_BUF_VIEW,
     MG_DTYPE_U32,
+    MG_OP_KV_SDPA_DECODE,
     MG_OP_MARKOV_CHAIN,
     MG_OP_MOE_GROUPED_WCODEC,
     MG_OP_MOE_GROUPED_WCODEC_PUBLISH,
@@ -160,6 +161,17 @@ def op_scratch_nbytes(op: IRNode) -> int:
         max_sp = 32 if int(op.u[2]) <= 2 else 16
         n_part = int(op.u[0]) * int(op.u[1]) * max_sp
         return _aln256(n_part * int(op.u[3]) * 4) + _aln256(n_part * 4) * 2
+    if op.kind == MG_OP_KV_SDPA_DECODE:
+        bh = int(op.u[0]) * int(op.u[1])
+        D = int(op.u[3])
+        max_seq = int(op.u[4])
+        if max_seq >= 1024 and bh <= 32:
+            splits = min(32, max(1, 64 // max(bh, 1)))
+        elif max_seq >= 512 and bh <= 8:
+            splits = min(16, max(1, 32 // max(bh, 1)))
+        else:
+            splits = 1
+        return _aln256(bh * splits * (D + 2) * 4) if splits > 1 else 0
     if op.kind == MG_OP_STOCHASTIC_SAMPLE_VERIFY:
         return 4096
     if op.kind == MG_OP_MARKOV_CHAIN:

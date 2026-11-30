@@ -2479,6 +2479,7 @@ class FXCompileStats:
     crossing_alloc_pages: int = 0
     crossing_raw_pages: int = 0
     shared_page_table: bool = False
+    page_table_base_bytes: int = 0
 
 
 class CompiledFXMetal:
@@ -4283,6 +4284,8 @@ def compile_fx_to_metal(
     ring_transfers: tuple[RingWeightTransfer, ...] = (),
     shared_page_table_from: CompiledFXMetal | None = None,
     absorb_kv_buffers: tuple[str, ...] = (),
+    page_table_reserve_bytes: int = 0,
+    concurrent_with: tuple[CompiledFXMetal, ...] = (),
 ) -> CompiledFXMetal:
     """Compile a torch.export.ExportedProgram end-to-end into ONE single native Metal command buffer."""
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
@@ -4374,6 +4377,7 @@ def compile_fx_to_metal(
     alias_nodes: list[str] = []
 
     used_shared_pt = False
+    pt_base_bytes = 0
     if unified_page_table:
         pt_plan = solve_unified_page_table(
             ir_graph,
@@ -4384,19 +4388,29 @@ def compile_fx_to_metal(
         )
         ops = ir_graph.nodes
         if pt_plan.total_pages > 0:
+            pb = int(pt_plan.page_bytes)
+            for peer_cg in concurrent_with:
+                if peer_cg is None:
+                    continue
+                peer_end = int(peer_cg.stats.page_table_base_bytes) + int(peer_cg.stats.page_table_bytes)
+                peer_end = ((peer_end + pb - 1) // pb) * pb
+                if peer_end > pt_base_bytes:
+                    pt_base_bytes = peer_end
             src_pt_bytes = (
                 int(lib.mesh_graph_page_table_bytes(shared_page_table_from._handle))
                 if shared_page_table_from is not None
                 else 0
             )
-            if shared_page_table_from is not None and src_pt_bytes >= pt_plan.total_bytes:
+            if shared_page_table_from is not None and src_pt_bytes >= (pt_base_bytes + pt_plan.total_bytes):
                 pt_bid = lib.mesh_graph_import_page_table_pool(handle, shared_page_table_from._handle)
                 used_shared_pt = pt_bid >= 0
             else:
+                pt_base_bytes = 0
+                extra_pages = (max(0, int(page_table_reserve_bytes)) + pb - 1) // pb
                 pt_bid = lib.mesh_graph_set_page_table_pool(
                     handle,
-                    int(pt_plan.total_pages),
-                    int(pt_plan.page_bytes),
+                    int(pt_plan.total_pages) + extra_pages,
+                    pb,
                     1 if use_mesh0_page_table else 0,
                 )
             if pt_bid < 0:
@@ -4405,10 +4419,10 @@ def compile_fx_to_metal(
             for nm, ent in pt_plan.entries.items():
                 tv = vals[nm]
                 tv.buf_id = lib.mesh_graph_add_buffer(
-                    handle, tv.nbytes, MG_BUF_VIEW, None, pt_bid, ent.byte_offset
+                    handle, tv.nbytes, MG_BUF_VIEW, None, pt_bid, pt_base_bytes + ent.byte_offset
                 )
                 tv.buf_kind = MG_BUF_VIEW
-            arena_bytes = 0 if used_shared_pt else pt_plan.total_bytes
+            arena_bytes = 0 if used_shared_pt else int(lib.mesh_graph_page_table_bytes(handle))
             transient_count = len(pt_plan.entries)
             transient_raw_bytes = pt_plan.raw_bytes
         for op in ops:
@@ -4593,6 +4607,7 @@ def compile_fx_to_metal(
         crossing_alloc_pages=alloc_c_pages,
         crossing_raw_pages=int(raw_c_pages.value),
         shared_page_table=used_shared_pt,
+        page_table_base_bytes=pt_base_bytes,
     )
     return CompiledFXMetal(
         lib,
