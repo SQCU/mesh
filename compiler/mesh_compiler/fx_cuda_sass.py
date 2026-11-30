@@ -2839,7 +2839,10 @@ def _ensure_parallel_branch_ops() -> None:
 
 def _fx_node_target_label(fx_node: fx.Node, graph: fx.Graph) -> str:
     if fx_node.op == "call_function":
-        return _target_name(fx_node.target).lower()
+        tname = _target_name(fx_node.target).lower()
+        if "auto_functionalized" in tname and fx_node.args:
+            return f"{tname}:{_target_name(fx_node.args[0]).lower()}"
+        return tname
     if fx_node.op == "call_module":
         mod_type = ""
         owning = getattr(graph, "owning_module", None)
@@ -2919,9 +2922,28 @@ def _is_dense_mlp_fx_or_ir(
     )
 
 
+def _is_auto_functionalized_fx(fx_node: fx.Node) -> bool:
+    return (
+        fx_node.op == "call_function"
+        and "auto_functionalized" in _target_name(fx_node.target).lower()
+    )
+
+
+def _is_scalar_or_sym_node(fx_node: fx.Node) -> bool:
+    val = fx_node.meta.get("val")
+    if isinstance(val, (int, float, bool, torch.SymInt, torch.SymFloat)):
+        return True
+    if isinstance(val, torch.Tensor):
+        return val.ndim < 2
+    tname = _target_name(fx_node.target).lower() if fx_node.op == "call_function" else ""
+    return "sym_size" in tname or "sym_stride" in tname
+
+
 def _has_mutating_effect_or_fence(
     fx_node: fx.Node, ir_graph: MeshIRGraph, fx_to_ir_idx: dict[str, int]
 ) -> bool:
+    if _is_auto_functionalized_fx(fx_node):
+        return False
     if _is_potentially_mutating(fx_node):
         return True
     ir_idx = fx_to_ir_idx.get(fx_node.name)
@@ -3011,12 +3033,6 @@ def lower_disjoint_parallel_branches(graph: fx.Graph) -> int:
         }
         if not nodes_0 or not nodes_1:
             continue
-        if any(
-            n.name not in fx_to_ir_idx
-            or _has_mutating_effect_or_fence(n, ir_graph, fx_to_ir_idx)
-            for n in nodes_0 | nodes_1
-        ):
-            continue
 
         coll_0 = any(
             _is_collective_fx_or_ir(n, ir_graph, fx_to_ir_idx, graph)
@@ -3048,6 +3064,16 @@ def lower_disjoint_parallel_branches(graph: fx.Graph) -> int:
         else:
             continue
 
+        if any(
+            _has_mutating_effect_or_fence(n, ir_graph, fx_to_ir_idx)
+            for n in branch_a_nodes
+        ) or any(
+            _has_mutating_effect_or_fence(n, ir_graph, fx_to_ir_idx)
+            and not _is_moe_or_router_fx_node(n, graph)
+            for n in branch_b_nodes
+        ):
+            continue
+
         if _has_escaping_users(branch_a_nodes, add_node) or _has_escaping_users(
             branch_b_nodes, add_node
         ):
@@ -3059,6 +3085,7 @@ def lower_disjoint_parallel_branches(graph: fx.Graph) -> int:
             for inp in n.all_input_nodes
             if inp not in branch_a_nodes
             and inp.op != "get_attr"
+            and not _is_scalar_or_sym_node(inp)
             and inp in reach[branch_b_out]
         }
         shared_b_inputs = {
@@ -3067,14 +3094,15 @@ def lower_disjoint_parallel_branches(graph: fx.Graph) -> int:
             for inp in n.all_input_nodes
             if inp not in branch_b_nodes
             and inp.op != "get_attr"
+            and not _is_scalar_or_sym_node(inp)
             and inp in reach[branch_a_out]
         }
         if len(shared_a_inputs) != 1 or shared_a_inputs != shared_b_inputs:
             continue
         residual = next(iter(shared_a_inputs))
 
-        a_ir_idxs = [fx_to_ir_idx[n.name] for n in branch_a_nodes]
-        b_ir_idxs = [fx_to_ir_idx[n.name] for n in branch_b_nodes]
+        a_ir_idxs = [fx_to_ir_idx[n.name] for n in branch_a_nodes if n.name in fx_to_ir_idx]
+        b_ir_idxs = [fx_to_ir_idx[n.name] for n in branch_b_nodes if n.name in fx_to_ir_idx]
         if any(
             not ir_graph.are_independent(ia, ib)
             for ia in a_ir_idxs
