@@ -417,3 +417,331 @@ def test_kv_view_controls_codec_admission_and_basis_cancellation(dual_view):
     attrs = indexed(r)["read"].attrs
     assert attrs["kv_codec"] == "keqv_had6_v1"
     assert attrs.get("ortho_cancelled", False) != dual_view
+
+
+def test_exclusive_engines_price_the_critical_path():
+    def parallel(engine):
+        return TypedLayerGraph(
+            "overlap",
+            {"x": H},
+            (
+                op(
+                    "compute",
+                    Op.ROW_LOCAL_NONLINEAR,
+                    ("x",),
+                    activation_bytes_per_token=0,
+                    launch_us=300,
+                    effects=EffectSpec(engine="gpu_nax"),
+                ),
+                op(
+                    "transfer",
+                    Op.ROW_LOCAL_NONLINEAR,
+                    ("x",),
+                    activation_bytes_per_token=0,
+                    launch_us=500,
+                    effects=EffectSpec(engine=engine),
+                ),
+            ),
+        )
+
+    overlap = solve(parallel("tb5_rdma"))
+    serial = solve(parallel("gpu_nax"))
+    assert overlap.concurrent_groups == (("compute", "transfer"),)
+    assert overlap.critical_path_ms == pytest.approx(0.5)
+    assert not serial.concurrent_groups
+    assert serial.critical_path_ms == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize(
+    "nodes,link_gbs,wire",
+    [(2, 29.5, "had_int8"), (2, 16.0, "had_int6_pk"), (5, None, None)],
+)
+def test_metal_bucketed_attention_transport_and_push_adapter(nodes, link_gbs, wire):
+    from mesh_compiler.push_mode_solver import (
+        LayerAttnSpec,
+        attention_layer_graph,
+        solve_bucket_push_plan,
+        solve_bucket_push_plan_via_graph_solver,
+    )
+    from mesh_compiler.topology import TopologyGraph
+
+    mesh = (
+        DeviceMesh.from_topology(TopologyGraph.cluster_5node(), shares=(3, 3, 2, 2, 1))
+        if nodes == 5
+        else DeviceMesh.m5_ultra_cluster(nodes, link_gbs=link_gbs)
+    )
+    spec = LayerAttnSpec(0, 1280, 10, 5, 128, weight_bytes_per_param=0.5625)
+    g = attention_layer_graph(spec)
+    t = g.input_types["hidden"]
+    sh = replace(t, placement=PlacementSpec.shard(0, "node"))
+    g = replace(
+        g,
+        nodes=(
+            *g.nodes,
+            op(
+                "dense_mlp",
+                Op.CONTRACTION,
+                ("projected",),
+                sh,
+                (t,),
+                flops_per_token=80e6,
+            ),
+            op(
+                "moe_rdma",
+                Op.MOE_BLOCK,
+                ("projected",),
+                sh,
+                (t,),
+                weight_bytes=1 << 30,
+                num_experts=100,
+                top_k=4,
+                flops_per_token=180e6,
+            ),
+            op("join", Op.RESIDUAL_ADD, ("dense_mlp", "moe_rdma"), sh),
+        ),
+        outputs=("join",),
+    )
+    decode = WorkloadRegime("decode", 128, 1)
+    prefill = WorkloadRegime("prefill", 8192, 1, 1024)
+    caps = RuntimeCapabilityMatrix(allow_metal_rdma_ep=True)
+    solution = graph_solver.solve_bucketed_ir_graph(
+        g, mesh, (decode, prefill), capabilities=caps, vram_budget_bytes=900 << 20
+    )
+    assert solution.resident_ep_axes == ("node",)
+    for regime, one_push in [(decode, True), (prefill, False)]:
+        result = solution.buckets[regime.name]
+        assert (not indexed(result)["attention.0"].attrs["tp_axes"]) == one_push
+        assert type_check_graph(result.lowered_graph, mesh) == result.edge_morphisms
+        args = {
+            "world_size": mesh.world_size,
+            "M": regime.query_tokens_per_seq,
+            "seq_len": regime.ctx_len,
+            "tp_splits": mesh.rank_shares,
+        }
+        adapter = solve_bucket_push_plan_via_graph_solver(
+            [spec], topology=mesh.topology, **args
+        )
+        legacy = solve_bucket_push_plan(regime.name, [spec], **args)
+        assert adapter.layer_1push == legacy.layer_1push == (one_push,)
+        assert adapter.total_piecewise_us == min(
+            adapter.total_1push_us, adapter.total_2push_us
+        )
+    large = solution.buckets["prefill"]
+    moe = indexed(large)["moe_rdma"]
+    if wire is None:
+        # The sparse backend implements EP2 and EP4. Five-way expert ownership
+        # uses the generic BF16 collective over the five-node link map.
+        assert moe.attrs["ep_backend"] == "ag_rs_bf16"
+        return
+    assert moe.attrs["ep_backend"] == "metal_rdma_ep"
+    # At 29.5 GB/s HAD8's faster encoder wins. On the slower TB5 link the
+    # 6-bit payload saves enough wire time to cover the slower encoder.
+    assert moe.wire_codec == wire
+    assert moe.attrs["effects"].engine == "tb5_rdma"
+    assert indexed(large)["dense_mlp"].attrs["effects"].engine == "gpu_nax"
+    assert ("dense_mlp", "moe_rdma") in large.concurrent_groups
+    routed = [
+        m.wire_codec
+        for p in large.edge_morphisms.values()
+        for m in p
+        if m.kind in (CK.ALL_TO_ALL_DISPATCH, CK.ALL_TO_ALL_COMBINE)
+    ]
+    assert routed == [moe.wire_codec] * 2
+    assert large.total_kl == pytest.approx(
+        2
+        * QualityBudgetContract().w_wire_comm
+        * CODEC_DEFINITIONS[moe.wire_codec].kl_ref
+    )
+    for capability in (
+        RuntimeCapabilityMatrix(),
+        replace(caps, metal_wire_codecs=("bf16",)),
+    ):
+        other = solve_ir_graph(
+            g,
+            mesh,
+            prefill,
+            capability,
+            QualityBudgetContract(),
+            900 << 20,
+            resident_ep_axes=("node",),
+        )
+        bank = indexed(other)["moe_rdma"]
+        assert bank.wire_codec == "bf16"
+        if not capability.allow_metal_rdma_ep:
+            assert bank.attrs["ep_backend"] != "metal_rdma_ep"
+        assert large.critical_path_ms < other.critical_path_ms
+
+
+def test_sm120_buckets_use_slices_of_one_dense_replica_and_resident_experts():
+    from mesh_compiler.vram_capacity import ModelWeightSpec
+
+    w = ModelWeightSpec.gemma4_26b_a4b_nvfp4()
+    h = TensorType(("B", 2816))
+    up = w.dense_attn_mlp_bytes // 2
+    g = TypedLayerGraph(
+        "dense-experts",
+        {"x": h},
+        (
+            op(
+                "up",
+                Op.CONTRACTION,
+                ("x",),
+                h,
+                weight_bytes=up,
+                flops_per_token=2.2e9,
+                peak_tflops=200,
+            ),
+            op(
+                "down",
+                Op.CONTRACTION,
+                ("up",),
+                h,
+                weight_bytes=w.dense_attn_mlp_bytes - up,
+                flops_per_token=2.2e9,
+                peak_tflops=200,
+            ),
+            op("norm", Op.ROW_REDUCE_NONLINEAR, ("down",), h),
+            op(
+                "bank",
+                Op.MOE_BLOCK,
+                ("norm",),
+                h,
+                weight_bytes=w.expert_moe_bytes,
+                num_experts=128,
+                top_k=8,
+                flops_per_token=4e9,
+                peak_tflops=200,
+            ),
+            op(
+                "score",
+                Op.CONTRACTION,
+                ("bank",),
+                TensorType(("B", 1)),
+                (h,),
+                flops_per_token=5e7,
+            ),
+        ),
+    )
+    regimes = (WorkloadRegime("single", 128, 1), WorkloadRegime("batch", 128, 64))
+    caps = RuntimeCapabilityMatrix(allow_mesh_ipc_p2p=True, allow_metal_rdma_ep=True)
+    sol = graph_solver.solve_bucketed_ir_graph(
+        g, MESH, regimes, capabilities=caps, vram_budget_bytes=10 << 30
+    )
+    assert sol.resident_ep_axes == ("gpu",)
+    expected = w.dense_attn_mlp_bytes + (w.expert_moe_bytes + 1) // 2
+    assert sol.resident_weight_bytes == expected
+    for name, r in sol.buckets.items():
+        nodes = indexed(r)
+        assert nodes["bank"].attrs["ep_axes"] == ("gpu",)
+        assert (
+            sum(nodes[n].attrs["resident_weight_bytes"] for n in ("up", "down", "bank"))
+            == expected
+        )
+        for dense in ("up", "down"):
+            assert nodes[dense].attrs["tp_axes" if name == "single" else "dp_axes"] == (
+                "gpu",
+            )
+        if name == "single":
+            assert nodes["bank"].attrs["ep_backend"] == "ag_rs_bf16"
+            assert r.peak_vram_bytes == expected
+        else:
+            assert nodes["bank"].attrs["ep_backend"] == "mesh_ipc_p2p"
+            assert {CK.ALL_TO_ALL_DISPATCH, CK.ALL_TO_ALL_COMBINE} <= set(kinds(r))
+            assert expected < r.peak_vram_bytes == sol.peak_vram_bytes
+    with pytest.raises(NoFeasiblePlanError):
+        graph_solver.solve_bucketed_ir_graph(
+            g, MESH, regimes, capabilities=caps, vram_budget_bytes=expected - 1
+        )
+
+
+@pytest.mark.parametrize(
+    "kind,attrs,us",
+    [
+        (Op.CONTRACTION, {"flops_per_token": 90e6}, 1),
+        (Op.CONTRACTION, {"flops_per_token": 22e6, "weight_codec": "nvfp4"}, 1),
+        (Op.PAGED_ATTENTION, {"flops_per_token": 14e6}, 1),
+        (Op.CONTRACTION, {"weight_bytes": 494_000}, 1),
+    ],
+)
+def test_m5_roofline_prices_compute_sdpa_and_weight_reads(kind, attrs, us):
+    mesh = DeviceMesh.m5_ultra_cluster(1)
+    g = TypedLayerGraph(
+        "kernel",
+        {"x": H},
+        (op("kernel", kind, ("x",), activation_bytes_per_token=0, **attrs),),
+    )
+    sol = solve_ir_graph(
+        g,
+        mesh,
+        WorkloadRegime("one", 1, 1),
+        RuntimeCapabilityMatrix(),
+        LOSSLESS,
+        1 << 30,
+    )
+    assert sol.critical_path_ms * 1000 == pytest.approx(us)
+
+
+def test_heterogeneous_straggler_controls_tp_work_and_resident_allocation():
+    from mesh_compiler.topology import TopologyGraph
+
+    topo = TopologyGraph.cluster_5node()
+    shards = TensorType(("B", 1000), PlacementSpec.shard(1, "node"))
+    g = TypedLayerGraph(
+        "linear",
+        {"x": H},
+        (
+            op(
+                "linear",
+                Op.CONTRACTION,
+                ("x",),
+                shards,
+                (H,),
+                weight_bytes=99_000,
+                flops_per_token=90e9,
+                activation_bytes_per_token=0,
+            ),
+        ),
+    )
+    for shares, expected in [(None, 1 / 5), ((4, 3, 2, 1, 1), 4 / 11)]:
+        mesh = DeviceMesh.from_topology(topo, shares=shares)
+        result = solve_ir_graph(
+            g,
+            mesh,
+            WorkloadRegime("single", 1, 1),
+            RuntimeCapabilityMatrix(),
+            LOSSLESS,
+            1 << 30,
+        )
+        assert result.critical_path_ms == pytest.approx(expected)
+        assert result.peak_vram_bytes == round(99_000 * expected)
+
+
+def test_bucket_peak_capacity_must_include_the_largest_kv_history():
+    mesh = DeviceMesh.m5_ultra_cluster(1)
+    g = TypedLayerGraph(
+        "cache",
+        {"x": H},
+        (
+            op(
+                "attention",
+                Op.PAGED_ATTENTION,
+                ("x",),
+                kv_bytes_per_token=256,
+                weight_bytes=512,
+            ),
+        ),
+    )
+    short = WorkloadRegime("short", 16, 1)
+    long = WorkloadRegime("long", 1024, 1)
+    solve = graph_solver.solve_bucketed_ir_graph
+    sol = solve(
+        g, mesh, (short, long), quality_contract=LOSSLESS, vram_budget_bytes=1 << 20
+    )
+    assert sol.resident_weight_bytes == 512
+    budget = sol.peak_vram_bytes - 1
+    assert sol.buckets["short"].peak_vram_bytes < budget
+    assert sol.buckets["long"].peak_vram_bytes == 512 + 1025 * 256
+    with pytest.raises(NoFeasiblePlanError):
+        solve(
+            g, mesh, (short, long), quality_contract=LOSSLESS, vram_budget_bytes=budget
+        )

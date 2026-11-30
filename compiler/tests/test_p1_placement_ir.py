@@ -251,3 +251,63 @@ def test_expert_routing_preserves_and_converts_independent_batch_axes():
         assert cost == pytest.approx(
             axis.latency_us * 1.2 + 65536 / (1000 * axis.bw_gBps)
         )
+
+
+def test_tb5_cost_uses_physical_routes_and_heterogeneous_groups():
+    from mesh_compiler.placement_ir import MeshAxis, ReshardMorphism
+    from mesh_compiler.topology import TopologyGraph
+
+    pair = DeviceMesh.m5_ultra_cluster()
+    ar = ReshardMorphism(CollectiveKind.ALL_REDUCE, ("node",))
+    assert ar.estimate_comm_us(pair, 29_500) == pytest.approx(17)
+    assert pair.max_share_for_axes(("node",)) == 0.5
+    assert pair.hardware_profile.mem_bw_gbs == 760
+
+    topo = TopologyGraph.cluster_5node()
+    mesh = DeviceMesh.from_topology(
+        topo, shares={"A": 3, "B": 3, "C": 2, "D": 2, "M": 1}
+    )
+    assert mesh.max_share_for_axes(()) == 1
+    assert mesh.max_share_for_axes(("node",)) == pytest.approx(3 / 11)
+    # Two physical hops for the furthest endpoints, six tree rounds for five ranks.
+    base = ar.estimate_comm_us(mesh, 0)
+    assert base == pytest.approx(6 * (16 + 1.5))
+    assert ar.estimate_comm_us(mesh, 1e6) - base == pytest.approx(
+        1e6 * (2 * 4 / 5) / (1000 * topo.bottleneck_rate_gbs())
+    )
+    ring = DeviceMesh.m5_ultra_cluster(4)
+    assert ring.world_size == 4
+    assert ar.estimate_comm_us(ring, 0) == 4 * 32
+    rectangular = replace(
+        ring,
+        axes=(
+            MeshAxis("x", 2, "tb5_rdma", 20, 16),
+            MeshAxis("y", 2, "tb5_rdma", 20, 16),
+        ),
+        rank_shares=(1, 3, 5, 7),
+    )
+    assert rectangular.max_share_for_axes(("x",)) == pytest.approx(5 / 6)
+    assert rectangular.max_share_for_axes(("y",)) == pytest.approx(3 / 4)
+    assert rectangular.max_share_for_axes(("x", "y")) == 7 / 16
+
+
+def test_effect_conflicts_across_engines_groups_and_write_targets():
+    from mesh_compiler.codec_registry import (
+        CollectiveEffect,
+        EffectSpec,
+        effects_conflict,
+    )
+
+    compute = EffectSpec(engine="gpu_nax", mutates=("cache",))
+    rdma = EffectSpec(engine="tb5_rdma", writes=("recv",))
+    assert not effects_conflict(compute, rdma)
+    assert effects_conflict(compute, replace(rdma, engine="gpu_nax"))
+    assert effects_conflict(compute, replace(rdma, writes=("cache",)))
+    assert not effects_conflict(EffectSpec(), EffectSpec())
+    comm = CollectiveEffect("dispatch", group_name="experts")
+    assert effects_conflict(
+        replace(compute, collective=comm),
+        replace(rdma, collective=replace(comm, kind="combine")),
+    )
+    unnamed = EffectSpec(collective=CollectiveEffect("reduce"))
+    assert not effects_conflict(unnamed, unnamed)

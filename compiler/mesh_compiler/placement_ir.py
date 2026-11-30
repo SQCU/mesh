@@ -12,8 +12,11 @@ Implements Sections 2 & 3 of ``design/SPEC-aot-placement-collective-bisimulation
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from functools import cached_property
+from itertools import product
 from typing import Any
 
 from .algebra import (
@@ -25,6 +28,7 @@ from .algebra import (
     RED_ONLINE_SOFTMAX_F32,
     RED_SUM_F32,
 )
+from .codec import M5_CODEC_TABLE, codec_time_us
 from .codec_registry import (
     CODEC_DEFINITIONS,
     IDENTITY_BASIS,
@@ -34,7 +38,8 @@ from .codec_registry import (
     NoFeasiblePlanError,
     OrthoBasis,
 )
-from .topology import TopologyGraph
+from .push_mode_solver import M5_ULTRA, HardwareProfile
+from .topology import DirectedLink, TopologyGraph
 
 
 class PlacementTypeError(NoFeasiblePlanError):
@@ -67,7 +72,7 @@ class DeviceMesh:
     """Hierarchical device mesh bound to a physical ``TopologyGraph``."""
 
     axes: tuple[MeshAxis, ...]
-    topology: TopologyGraph
+    topology: TopologyGraph | None
     vram_bytes_per_rank: int
     hbm_bw_gBps: float
     peak_tflops: tuple[tuple[ExecCodomain, float], ...] = (
@@ -76,6 +81,133 @@ class DeviceMesh:
         (ExecCodomain.SIMD_GEMV, 105.0),
         (ExecCodomain.ADC_LUT, 185.0),
     )
+    hardware_profile: HardwareProfile | None = None
+    rank_shares: tuple[float, ...] | None = None
+
+    def __post_init__(self):
+        if self.rank_shares is not None and (
+            len(self.rank_shares) != self.world_size
+            or any(not math.isfinite(s) or s <= 0 for s in self.rank_shares)
+        ):
+            raise ValueError("rank_shares requires one positive finite weight per rank")
+
+    def _rank_groups(self, axes):
+        groups = {}
+        fixed = [i for i, ax in enumerate(self.axes) if ax.name not in axes]
+        coords = product(*(range(ax.size) for ax in self.axes))
+        for rank, coord in enumerate(coords):
+            groups.setdefault(tuple(coord[i] for i in fixed), []).append(rank)
+        return groups.values()
+
+    def max_share_for_axes(self, axes: tuple[str, ...]) -> float:
+        """Largest normalized rank share within any participating subgroup."""
+        if self.rank_shares is None or not axes:
+            return 1.0 / self.group_size(axes)
+        groups = (
+            [self.rank_shares[r] for r in group] for group in self._rank_groups(axes)
+        )
+        return max(max(group) / sum(group) for group in groups)
+
+    @cached_property
+    def communication_axes(self) -> dict[str, MeshAxis]:
+        """Directional bottleneck and hop latency of the slowest axis group."""
+        topo = self.topology
+        axes = self.axis_map
+        if topo is None or self.world_size == 1:
+            return axes
+        # Shortest propagation latency for each directed pair (Floyd-Warshall).
+        delay = {(u, u): 0.0 for u in topo.nodes}
+        for link in topo.links:
+            pair = (link.src, link.dst)
+            delay[pair] = min(delay.get(pair, math.inf), link.latency_us)
+        for k, u, v in product(topo.nodes, repeat=3):
+            delay[u, v] = min(
+                delay.get((u, v), math.inf),
+                delay.get((u, k), math.inf) + delay.get((k, v), math.inf),
+            )
+        for ax in self.axes:
+            if ax.size == 1:
+                continue
+            groups = [
+                tuple(topo.nodes[r] for r in group)
+                for group in self._rank_groups((ax.name,))
+            ]
+            # Short physical propagation times exclude endpoint launch latency.
+            endpoint = 0.0
+            rate = min(topo.bottleneck_rate_gbs(g) for g in groups)
+            if ax.domain == "tb5_rdma":
+                hop = min((link.latency_us for link in topo.links), default=0)
+                endpoint = max(0.0, ax.latency_us - hop)
+            else:
+                # SM120 axis calibrations include aggregate fabric bandwidth.
+                rate = min(ax.bw_gBps, rate)
+            axes[ax.name] = replace(
+                ax,
+                bw_gBps=rate,
+                latency_us=endpoint
+                + max(delay[u, v] for g in groups for u, v in product(g, repeat=2)),
+            )
+        return axes
+
+    @classmethod
+    def from_topology(
+        cls,
+        topology: TopologyGraph,
+        *,
+        hardware_profile=M5_ULTRA,
+        vram_bytes_per_rank=256 * 1024**3,
+        shares=None,
+    ) -> DeviceMesh:
+        """One Studio per rank, in topology.nodes order."""
+        hw = hardware_profile
+        axis = MeshAxis(
+            "node",
+            len(topology.nodes),
+            "tb5_rdma",
+            topology.bottleneck_rate_gbs(),
+            hw.crossing_base_us,
+        )
+        if isinstance(shares, Mapping):
+            shares = tuple(shares[r] for r in topology.nodes)
+        return cls(
+            (axis,),
+            topology,
+            vram_bytes_per_rank,
+            hw.mem_bw_gbs,
+            peak_tflops=((ExecCodomain.MPP_F16, hw.peak_tflops),),
+            hardware_profile=hw,
+            rank_shares=None if shares is None else tuple(shares),
+        )
+
+    @classmethod
+    def m5_ultra_cluster(
+        cls,
+        nodes=2,
+        *,
+        topology=None,
+        vram_bytes_per_rank=256 * 1024**3,
+        shares=None,
+        hardware_profile=M5_ULTRA,
+        link_gbs=29.5,
+    ) -> DeviceMesh:
+        """Homogeneous Studio ring with 29.5 GB/s links, or an explicit map."""
+        if topology is None:
+            ranks = tuple(range(nodes))
+            peers = {(u, (u + d) % nodes) for u in ranks for d in (-1, 1)}
+            topology = TopologyGraph(
+                ranks,
+                [
+                    DirectedLink(u, v, 3, link_gbs, hardware_profile.crossing_base_us)
+                    for u, v in sorted(peers)
+                    if u != v
+                ],
+            )
+        return cls.from_topology(
+            topology,
+            vram_bytes_per_rank=vram_bytes_per_rank,
+            shares=shares,
+            hardware_profile=hardware_profile,
+        )
 
     @property
     def world_size(self) -> int:
@@ -106,7 +238,7 @@ class DeviceMesh:
         for cd, tf in self.peak_tflops:
             if cd == codomain:
                 return tf
-        return 209.0
+        return self.hardware_profile.peak_tflops if self.hardware_profile else 209.0
 
     @classmethod
     def rtx5090_cluster(
@@ -337,7 +469,9 @@ class ReshardMorphism:
             if self.kind == CollectiveKind.LOCAL_SLICE:
                 return 0.0
             # Local register/SMEM codec or FWHT cost (~1.4 TB/s on SM120)
-            return 1.0 + (logical_bytes / (mesh.hbm_bw_gBps * 0.78 * 1e3))
+            hw = mesh.hardware_profile
+            bw = hw.mem_bw_gbs if hw else mesh.hbm_bw_gBps
+            return 1.0 + (logical_bytes / (bw * 0.78 * 1e3))
 
         if not self.axes:
             return 0.0
@@ -345,7 +479,7 @@ class ReshardMorphism:
         # Order axes fastest-first (intra-node before inter-node) for hierarchical
         # reduction!
         ordered_axes = sorted(
-            (mesh.axis(a) for a in self.axes), key=lambda ax: -ax.bw_gBps
+            (mesh.communication_axes[a] for a in self.axes), key=lambda ax: -ax.bw_gBps
         )
         rho = self.wire_ratio()
         total_us = 0.0
@@ -388,6 +522,20 @@ class ReshardMorphism:
                 peers = min(self.top_k, group_size - 1)
                 axis_peers = peers * inner_size * (p - 1) / (group_size - 1)
                 wire_b = logical_bytes * rho * axis_peers
+                if ax.domain == "tb5_rdma" and self.wire_codec in (
+                    "bf16",
+                    "had_int8",
+                    "had_int6_pk",
+                ):
+                    codec = next(c for c in M5_CODEC_TABLE if c.name == self.wire_codec)
+                    total_us += codec_time_us(
+                        codec,
+                        math.ceil(logical_bytes * axis_peers),
+                        ax.bw_gBps * 8,
+                        rtt_us=ax.latency_us,
+                    )
+                    inner_size *= p
+                    continue
                 codec_us = (
                     0.0
                     if self.wire_codec == "bf16"
@@ -570,6 +718,7 @@ class OpAlgebraicKind(str, Enum):
     ROW_LOCAL_NONLINEAR = "row_local_nonlinear"
     ROW_REDUCE_NONLINEAR = "row_reduce_nonlinear"
     PAGED_ATTENTION = "paged_attention"
+    ATTENTION_BLOCK = "attention_block"  # Q/K/V, SDPA, row-parallel O
     MOE_BLOCK = "moe_block"
     KV_STORE_SEAL = "kv_store_seal"
 

@@ -20,7 +20,7 @@ from collections import defaultdict
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from itertools import product
-from math import isfinite, prod
+from math import ceil, isfinite, prod
 
 from .bisim_rewrites import run_weak_bisim_rewrites
 from .cluster_solver import (
@@ -35,8 +35,8 @@ from .codec_registry import (
     EquivalenceWitness,
     ExecCodomain,
     NoFeasiblePlanError,
+    effects_conflict,
 )
-from .numerics_ir import _collectives_share_communicator
 from .placement_ir import (
     CollectiveKind,
     DeviceMesh,
@@ -52,12 +52,14 @@ from .placement_ir import (
 from .placement_ir import (
     OpAlgebraicKind as Op,
 )
+from .push_mode_solver import HardwareProfile, _attention_cost
 from .vram_capacity import WorkloadRegime, ipc_peer_workspace
 
 Strata = tuple[tuple[str, int, TypedLayerGraph], ...]
 Edges = dict[tuple[str, str], tuple[ReshardMorphism, ...]]
 _CONCRETE = ReductionState.concrete()
 _REPL = PlacementSpec.replicated()
+_ROUTED = ("mesh_ipc_p2p", "metal_rdma_ep")
 
 
 @dataclass(frozen=True)
@@ -274,7 +276,17 @@ def _kv_codecs(n, q):
 def _choices(n, axes, mesh, caps, quality):
     k, arity = n.op_kind, len(n.inputs)
     rank = len(n.out_type.shape)
-    if k in (Op.CONTRACTION, Op.PAGED_ATTENTION):
+    if k == Op.ATTENTION_BLOCK:
+        spec = n.attrs["attention_spec"]
+        for parts in _partition(axes, ("head",)):
+            tp = parts["head"]
+            if spec.n_q_heads >= mesh.group_size(tp) and (
+                "attention_tp_axes" not in n.attrs or tp == n.attrs["attention_tp_axes"]
+            ):
+                yield _Choice(
+                    (_REPL,) * arity, _REPL, ReductionState.partial_sum(*tp), tp=tp
+                )
+    elif k in (Op.CONTRACTION, Op.PAGED_ATTENTION):
         roles = ("batch", "column", "row") if k == Op.CONTRACTION else ("batch", "head")
         for parts in _partition(axes, roles):
             dp = parts["batch"]
@@ -327,7 +339,7 @@ def _choices(n, axes, mesh, caps, quality):
             assign = AxisAssignment("", (), ep, (), dp)
             p = PlacementSpec.shard(0, *outer)
             for backend in caps.backends(assign, mesh):
-                if backend == "mesh_ipc_p2p":
+                if backend in _ROUTED:
                     if not arity:
                         continue
                     routed = _placement(((0, outer), ("expert", ep)))
@@ -364,31 +376,80 @@ def _ceil_div(x, y):
     return (x + y - 1) // y
 
 
-def _sizes(n, choice, mesh, regime, quality, gathered_batch):
+def _sizes(n, choice, mesh, regime, quality, gathered_batch, resident_ep_axes):
     a = n.attrs
-    tp, ep, dp = (mesh.group_size(x) for x in (choice.tp, choice.ep, choice.dp))
-    seqs = _ceil_div(regime.batch_seqs, dp)
+    tp, ep = mesh.group_size(choice.tp), mesh.group_size(choice.ep)
+    share = mesh.max_share_for_axes
+    tp_share = share(choice.tp)
+    seqs = ceil(regime.batch_seqs * share(choice.dp))
     rows = seqs * regime.query_tokens_per_seq
-    weights = _ceil_div(a.get("weight_bytes", 0), ep * tp)
+    full_weights = a.get("weight_bytes", 0)
+    weights = ceil(full_weights * share(choice.ep + choice.tp))
     work = a.get("workspace_bytes", 0)
+    hw = mesh.hardware_profile
+    if n.op_kind == Op.ATTENTION_BLOCK:
+        spec = a["attention_spec"]
+        if hw is None:
+            rate = mesh.peak_tflops_for(ExecCodomain.MPP_F16)
+            axis = mesh.axes[0]
+            hw = HardwareProfile(
+                "sm120",
+                mesh.hbm_bw_gBps,
+                rate,
+                rate,
+                rate,
+                axis.latency_us,
+                axis.bw_gBps,
+                weight_bw_eff=1,
+                kv_bw_eff=1,
+            )
+        kv_share = tp_share if spec.n_kv_heads % tp == 0 else 1.0
+        # Each sequence reads its own KV history. M is the number of query rows.
+        weights, kv, us, full_weights = _attention_cost(
+            spec,
+            rows,
+            regime.ctx_len,
+            hw,
+            tp_share,
+            kv_share,
+            sequences=seqs,
+            shared_prefix_frac=regime.shared_prefix_frac,
+        )
+        if resident_ep_axes is not None:
+            weights = full_weights
+        return ceil(weights) + ceil(kv) + work, 0.0, us / 1000, ceil(weights)
     active_weights = weights
-    flops = a.get("flops_per_token", 0) * rows / tp
+    flops = a.get("flops_per_token", 0) * rows * tp_share
     if n.op_kind == Op.MOE_BLOCK:
         experts = a.get("num_experts")
-        local_share = 1 / ep
+        local_share = share(choice.ep)
         if experts is not None:
-            local_experts = _ceil_div(experts, ep)
+            local_experts = ceil(experts * local_share)
             local_share = local_experts / experts
             weights = _ceil_div(a.get("weight_bytes", 0) * local_experts, experts)
-        if choice.backend == "mesh_ipc_p2p":
-            outer = dp // ep
+        if choice.backend in _ROUTED:
+            outer = tuple(ax for ax in choice.dp if ax not in choice.ep)
             group_rows = (
-                _ceil_div(regime.batch_seqs, outer) * regime.query_tokens_per_seq
+                ceil(regime.batch_seqs * share(outer)) * regime.query_tokens_per_seq
             )
             width = prod(_extent(d, regime, a) for d in n.in_types[0].shape[1:])
-            work += ipc_peer_workspace(
-                rows, ep, n.wire_codec, width, n.top_k
-            ).total_bytes
+            if choice.backend == "metal_rdma_ep":
+                from .metal_ep_rdma import (
+                    _compute_metal_arena_layout,
+                    get_metal_wire_codec_spec,
+                )
+
+                work += _compute_metal_arena_layout(
+                    max_tokens=group_rows,
+                    hidden_dim=width,
+                    topk=n.top_k,
+                    ep_size=ep,
+                    spec=get_metal_wire_codec_spec(n.wire_codec),
+                ).total_bytes
+            else:
+                work += ipc_peer_workspace(
+                    rows, ep, n.wire_codec, width, n.top_k
+                ).total_bytes
         else:
             group_rows = rows
         fraction = (
@@ -408,7 +469,7 @@ def _sizes(n, choice, mesh, regime, quality, gathered_batch):
         )
         slots = shared + seqs * (window - shared + regime.query_tokens_per_seq)
         # Pack each local KV vector separately, including its final partial block.
-        local_elements = _ceil_div(a.get("kv_bytes_per_token", 0), 2 * tp)
+        local_elements = ceil(a.get("kv_bytes_per_token", 0) * tp_share / 2)
         width = a.get("kv_head_dim")
         if width is None and len(n.out_type.shape) > 2:
             width = _extent(n.out_type.shape[-1], regime, a)
@@ -426,32 +487,48 @@ def _sizes(n, choice, mesh, regime, quality, gathered_batch):
             traffic += rotations * local_elements * 4
         global_kv = a.get("is_global", a.get("kv_view", n.out_type.kv_view) is not None)
         kl = c.kl_ref * (quality.w_global_kv if global_kv else quality.w_sliding_kv)
-    bw = a.get("hbm_bw_gBps", mesh.hbm_bw_gBps)
-    rate = a.get("peak_tflops", mesh.peak_tflops_for(ExecCodomain.MPP_F16))
+    bw = a.get("hbm_bw_gBps", hw.mem_bw_gbs if hw else mesh.hbm_bw_gBps)
+    rate = mesh.peak_tflops_for(ExecCodomain.MPP_F16)
+    if hw:
+        compressed = a.get("weight_codec", "").startswith("nvfp4") or (
+            a.get("weight_bytes_per_param", 2) < 1
+        )
+        rate = hw.nvfp4_tflops if compressed else hw.peak_tflops
+        if n.op_kind == Op.PAGED_ATTENTION:
+            rate = hw.sdpa_tflops
+            if "flops_per_token" not in a:
+                width = prod(_extent(d, regime, a) for d in n.out_type.shape[1:])
+                flops = 4 * rows * window * width * tp_share
+    rate = a.get("peak_tflops", rate)
     # Elementwise activation traffic is partitioned along every local tensor dim.
     elems = prod(_extent(d, regime, a) for d in n.out_type.shape)
-    factor = n.out_type.placement.total_shard_factor(mesh)
+    local_share = share(n.out_type.placement.all_sharded_axes())
     if n.op_kind in (Op.RESIDUAL_ADD, Op.ROW_LOCAL_NONLINEAR, Op.ROW_REDUCE_NONLINEAR):
         flops = (
             a.get("flops_per_token", 0)
             * regime.batch_seqs
             * regime.query_tokens_per_seq
-            / factor
+            * local_share
         )
     activation = a.get("activation_bytes_per_token")
     if activation is None:
         activation = (
             0
             if a.get("elementwise_op") == "identity"
-            else (2 * _ceil_div(elems, factor))
+            else (2 * ceil(elems * local_share))
         )
     else:
-        activation *= regime.batch_seqs * regime.query_tokens_per_seq / factor
+        activation *= regime.batch_seqs * regime.query_tokens_per_seq * local_share
+    if hw:
+        active_weights /= hw.weight_bw_eff
+        traffic /= hw.kv_bw_eff
     ms = (
         max((active_weights + traffic + activation) / (bw * 1e6), flops / (rate * 1e9))
         + a.get("launch_us", 0) / 1000
     )
-    return weights + kv + work, kl, ms
+    if resident_ep_axes is not None and n.op_kind != Op.MOE_BLOCK:
+        weights = full_weights
+    return weights + kv + work, kl, ms, weights
 
 
 @dataclass
@@ -463,11 +540,25 @@ class _Block:
     vram: int
     kl: float
     times: tuple[float, ...]
-    edge_costs: dict[tuple[str, str], tuple[tuple[tuple[str, ...], float], ...]]
+    edge_costs: dict[
+        tuple[str, str], tuple[tuple[tuple[str, ...], str, float, str], ...]
+    ]
     bf16_partial: bool
 
 
-def _block(n, c, wire, boundary, sources, mesh, regime, quality, ids, consumed):
+def _block(
+    n,
+    c,
+    wire,
+    boundary,
+    sources,
+    mesh,
+    regime,
+    quality,
+    ids,
+    consumed,
+    resident_ep_axes,
+):
     *operand_names, expert_output, combine_name, use_name = ids
     attrs = dict(n.attrs)
     attrs.update(tp_axes=c.tp, dp_axes=c.dp, ep_axes=c.ep, ep_backend=c.backend)
@@ -505,7 +596,7 @@ def _block(n, c, wire, boundary, sources, mesh, regime, quality, ids, consumed):
         raise PlacementTypeError("Uneven feature partition")
     env = {v: t for v, (t, _) in zip(n.inputs, sources)}
     nodes = []
-    if c.backend == "mesh_ipc_p2p":
+    if c.backend in _ROUTED:
         # Sparse dispatch and combine have a token owner on every EP coordinate.
         # Materialize that ownership through P1 on both sides of the expert op.
         owners = PlacementSpec.shard(0, *c.dp)
@@ -571,44 +662,84 @@ def _block(n, c, wire, boundary, sources, mesh, regime, quality, ids, consumed):
     costs = {}
     times = []
     vram = kl = 0
+    metal = any(ax.domain == "tb5_rdma" for ax in mesh.axes)
     for i, part in enumerate(nodes):
         for j, v in enumerate(part.inputs):
             key = (v, f"{part.name}:in{j}")
             t = types[v]
             payload = prod(_extent(d, regime, attrs) for d in t.shape) * 2
-            local = payload / t.placement.total_shard_factor(mesh)
+            sharded = set(t.placement.all_sharded_axes())
+            local = payload * mesh.max_share_for_axes(tuple(sharded))
             steps = []
             for morph in edges[key]:
-                size = mesh.group_size(morph.axes)
                 if morph.kind == CollectiveKind.ALL_GATHER:
-                    local *= size
+                    sharded.difference_update(morph.axes)
+                    local = payload * mesh.max_share_for_axes(tuple(sharded))
                 if morph.kind == CollectiveKind.LOCAL_SLICE:
-                    local /= size
+                    sharded.update(morph.axes)
+                    local = payload * mesh.max_share_for_axes(tuple(sharded))
                     continue
                 if bf16_only[v] and morph.wire_codec != "bf16":
                     raise PlacementTypeError("AG/RS partial requires BF16 discharge")
                 event_ms = morph.estimate_comm_us(mesh, local) / 1000
+                if not isfinite(event_ms):
+                    raise PlacementTypeError(f"Unreachable collective on {morph.axes}")
                 # P3's measured host launch time for a PyNccl AG/RS call.
-                if (
-                    c.backend == "ag_rs_bf16"
-                    and morph.kind == CollectiveKind.ALL_GATHER
-                ) or (bf16_only[v] and morph.kind == CollectiveKind.REDUCE_SCATTER):
+                if not metal and (
+                    (
+                        c.backend == "ag_rs_bf16"
+                        and morph.kind == CollectiveKind.ALL_GATHER
+                    )
+                    or (bf16_only[v] and morph.kind == CollectiveKind.REDUCE_SCATTER)
+                ):
                     event_ms += 0.008
-                steps.append((tuple(sorted(morph.axes)), event_ms))
+                routed = morph.kind in (
+                    CollectiveKind.ALL_TO_ALL_DISPATCH,
+                    CollectiveKind.ALL_TO_ALL_COMBINE,
+                )
+                engine = ""
+                if any(mesh.axis(ax).domain == "tb5_rdma" for ax in morph.axes):
+                    engine = "tb5_rdma"
+                elif c.backend == "mesh_ipc_p2p" and routed:
+                    engine = "ipc_p2p"
+                owner = n.name if routed and c.backend in _ROUTED else ""
+                steps.append((tuple(sorted(morph.axes)), engine, event_ms, owner))
                 kl += quality.w_wire_comm * CODEC_DEFINITIONS[morph.wire_codec].kl_ref
                 if morph.kind == CollectiveKind.REDUCE_SCATTER:
-                    local /= size
+                    sharded.update(morph.axes)
+                    local = payload * mesh.max_share_for_axes(tuple(sharded))
             costs[key] = tuple(steps)
         if part.name == n.name:
             gathered = c.backend == "ag_rs_bf16" and any(
                 set(t.placement.axes_for(0)).intersection(c.ep) for t, _ in sources
             )
-            mem, err, duration = _sizes(part, c, mesh, regime, quality, gathered)
+            mem, err, duration, weights = _sizes(
+                part, c, mesh, regime, quality, gathered, resident_ep_axes
+            )
+            part_attrs = {**part.attrs, "resident_weight_bytes": weights}
+            if resident_ep_axes is not None and weights:
+                part_attrs["resident_weight_placement"] = (
+                    PlacementSpec.shard("expert", *resident_ep_axes)
+                    if part.op_kind == Op.MOE_BLOCK
+                    else _REPL
+                )
+            part = replace(part, attrs=part_attrs)
             vram += mem
             kl += err
         else:
             duration = 0.0
-        effect = part.attrs.get("effects", part.attrs.get("effect_spec", EffectSpec()))
+        effect = part.attrs.get("effects", part.attrs.get("effect_spec"))
+        if effect is None:
+            engine = "default"
+            if part.name == n.name and c.backend in _ROUTED:
+                engine = "tb5_rdma" if c.backend == "metal_rdma_ep" else "ipc_p2p"
+            elif part.op_kind in (
+                Op.CONTRACTION,
+                Op.ATTENTION_BLOCK,
+                Op.PAGED_ATTENTION,
+            ) or (metal and part.op_kind == Op.MOE_BLOCK):
+                engine = "gpu_nax" if metal else "gpu_compute"
+            effect = EffectSpec(engine=engine)
         group = part.attrs.get("comm_group")
         if group:
             effect = replace(
@@ -659,6 +790,7 @@ class _Label:
     parent: _Label | None = None
     block: _Block | None = None
     intervals: tuple[tuple[str, float, float], ...] = ()
+    transfers: tuple[tuple[str, float, float], ...] = ()
 
 
 def _communicator_ready(clocks, comm):
@@ -667,7 +799,9 @@ def _communicator_ready(clocks, comm):
             end
             for other, end in clocks.items()
             if isinstance(other, CollectiveEffect)
-            and _collectives_share_communicator(other, comm)
+            and effects_conflict(
+                EffectSpec(collective=other), EffectSpec(collective=comm)
+            )
         ),
         default=0.0,
     )
@@ -678,15 +812,25 @@ def _advance(prev, block, output, live_after, effect_names):
     live = prev.live.copy()
     critical = prev.critical
     intervals = []
+    transfers = []
     floor = clocks.get(("fence",), 0.0)
     for n, duration in zip(block.nodes, block.times):
         ready = floor
         for i, v in enumerate(n.inputs):
             end = max(floor, live[v][2], clocks.get(("write", v), 0.0))
-            for axes, ms in block.edge_costs[v, f"{n.name}:in{i}"]:
+            for axes, engine, ms, owner in block.edge_costs[v, f"{n.name}:in{i}"]:
                 comm = CollectiveEffect(kind="collective", group_name=_axis_group(axes))
-                end = max(end, _communicator_ready(clocks, comm)) + ms
+                start = max(
+                    end,
+                    _communicator_ready(clocks, comm),
+                    clocks.get(("engine", engine), 0.0),
+                )
+                end = start + ms
+                if owner:
+                    transfers.append((owner, start, end))
                 clocks[comm] = end
+                if engine:
+                    clocks["engine", engine] = end
             ready = max(ready, end)
         e = n.attrs["effects"]
         reads = set(e.reads) | (set(n.inputs) & effect_names)
@@ -694,6 +838,10 @@ def _advance(prev, block, output, live_after, effect_names):
         wait = [("write", v) for v in reads | writes]
         wait.extend(("read", v) for v in writes)
         advance = [("write", v) for v in writes]
+        if e.engine not in ("", "default"):
+            engine = ("engine", e.engine)
+            wait.append(engine)
+            advance.append(engine)
         if e.collective:
             ready = max(ready, _communicator_ready(clocks, e.collective))
             advance.append(e.collective)
@@ -720,6 +868,7 @@ def _advance(prev, block, output, live_after, effect_names):
         prev,
         block,
         tuple(intervals),
+        tuple(transfers),
     )
 
 
@@ -737,7 +886,7 @@ def _overlap(intervals):
     # Maximal simultaneous sets of positive-duration operators in the ASAP schedule.
     groups = set()
     for start in sorted({s for _, s, f in intervals if s < f}):
-        active = tuple(n for n, s, f in intervals if s <= start < f)
+        active = tuple(dict.fromkeys(n for n, s, f in intervals if s <= start < f))
         if len(active) > 1:
             groups.add(active)
     return tuple(sorted(g for g in groups if not any(set(g) < set(h) for h in groups)))
@@ -750,6 +899,8 @@ def solve_ir_graph(
     capabilities: RuntimeCapabilityMatrix,
     quality_contract: QualityBudgetContract,
     vram_budget_bytes: int,
+    *,
+    resident_ep_axes: tuple[str, ...] | None = None,
 ) -> SolvedIRGraph:
     """Minimize rewritten DAG makespan, breaking ties by resident HBM then KL.
 
@@ -841,6 +992,12 @@ def solve_ir_graph(
                 else _choices(n, axes, mesh, capabilities, quality_contract)
             )
             for c in choices:
+                if (
+                    resident_ep_axes is not None
+                    and n.op_kind == Op.MOE_BLOCK
+                    and c.ep != resident_ep_axes
+                ):
+                    continue
                 for wire, codec in CODEC_DEFINITIONS.items():
                     if not capabilities.admits_wire(c.backend, wire):
                         continue
@@ -868,6 +1025,7 @@ def solve_ir_graph(
                                     quality_contract,
                                     ids,
                                     n.output in last,
+                                    resident_ep_axes,
                                 )
                             )
                     cache[sources] = blocks
@@ -895,15 +1053,16 @@ def solve_ir_graph(
     trail = []
     cursor = best
     while cursor.block is not None:
-        trail.append((cursor.block, cursor.intervals))
+        trail.append((cursor.block, cursor.intervals, cursor.transfers))
         cursor = cursor.parent
     trail.reverse()
     rules, witnesses, nodes, intervals = [], [], [], []
     edges = {}
-    for block, schedule in trail:
+    for block, schedule, transfers in trail:
         rules.extend(block.rules)
         witnesses.extend(block.witnesses)
         edges.update(block.paths)
+        intervals.extend(transfers)
         for n, (name, start, end) in zip(block.nodes, schedule):
             nodes.append(
                 replace(n, attrs={**n.attrs, "start_ms": start, "end_ms": end})
@@ -926,3 +1085,83 @@ def solve_ir_graph(
         explored,
         pruned,
     )
+
+
+@dataclass(frozen=True)
+class BucketedIRSolution:
+    """One resident layout, with independently compiled schedules keyed by bucket."""
+
+    resident_ep_axes: tuple[str, ...]
+    buckets: dict[str, SolvedIRGraph]
+    peak_vram_bytes: int
+    weighted_objective_ms: float
+
+    @property
+    def resident_weight_bytes(self) -> int:
+        bucket = next(iter(self.buckets.values()))
+        return sum(
+            n.attrs.get("resident_weight_bytes", 0) for n in bucket.lowered_graph.nodes
+        )
+
+
+def solve_bucketed_ir_graph(
+    graph: TypedLayerGraph | Strata,
+    mesh: DeviceMesh,
+    regimes,
+    *,
+    vram_budget_bytes: int,
+    capabilities: RuntimeCapabilityMatrix | None = None,
+    quality_contract: QualityBudgetContract | None = None,
+    resident_ep_axes: tuple[str, ...] | None = None,
+) -> BucketedIRSolution:
+    """Replicate dense weights and choose one expert partition across all buckets.
+
+    TP may read a local slice of resident dense weights. EP placement fixes expert
+    ownership while each bucket may select its own transport, wire format and DP.
+    Minimize priority-weighted makespan, breaking ties by the largest bucket's HBM.
+    """
+    regimes = tuple(regimes)
+    capabilities = capabilities or RuntimeCapabilityMatrix()
+    quality_contract = quality_contract or QualityBudgetContract()
+    if not regimes or len({r.name for r in regimes}) != len(regimes):
+        raise ValueError("Expected nonempty regimes with distinct bucket names")
+    if any(not isfinite(r.priority_weight) or r.priority_weight < 0 for r in regimes):
+        raise ValueError("Bucket priorities must be finite and nonnegative")
+    axes = tuple(a.name for a in mesh.axes if a.size > 1)
+    if resident_ep_axes is None:
+        tenancies = (p["expert"] for p in _partition(axes, ("expert",)))
+    else:
+        if not set(resident_ep_axes) <= set(axes):
+            raise PlacementTypeError(f"Unknown resident EP axes {resident_ep_axes}")
+        tenancies = (resident_ep_axes,)
+    best = None
+    for ep in tenancies:
+        try:
+            buckets = {
+                r.name: solve_ir_graph(
+                    graph,
+                    mesh,
+                    r,
+                    capabilities,
+                    quality_contract,
+                    vram_budget_bytes,
+                    resident_ep_axes=ep,
+                )
+                for r in regimes
+            }
+        except PlacementTypeError:
+            raise
+        except NoFeasiblePlanError:
+            continue
+        peak = max(b.peak_vram_bytes for b in buckets.values())
+        objective = sum(
+            r.priority_weight * buckets[r.name].critical_path_ms for r in regimes
+        )
+        if best is None or (objective, peak) < (
+            best.weighted_objective_ms,
+            best.peak_vram_bytes,
+        ):
+            best = BucketedIRSolution(ep, buckets, peak, objective)
+    if best is None:
+        raise NoFeasiblePlanError("No resident weight tenancy fits all buckets")
+    return best

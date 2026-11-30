@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, IntEnum
 from types import MappingProxyType
 from typing import Any
@@ -308,6 +308,21 @@ class EffectSpec:
     mutates: tuple[str, ...] = ()
     fence_scope: str = "NONE"
     collective: CollectiveEffect | None = None
+    engine: str = "default"
+
+
+def effects_conflict(a: EffectSpec, b: EffectSpec) -> bool:
+    """Exclusive effect resources, independent of SSA and read dependencies."""
+    if {*a.writes, *a.mutates}.intersection(b.writes + b.mutates):
+        return True
+    if a.engine not in ("", "default") and a.engine == b.engine:
+        return True
+    x, y = a.collective, b.collective
+    if x is None or y is None:
+        return False
+    if x.group_name and y.group_name:
+        return x.group_name == y.group_name
+    return bool(x.group_ranks and set(x.group_ranks) == set(y.group_ranks))
 
 
 @dataclass(frozen=True)
@@ -644,6 +659,19 @@ CODEC_DEFINITIONS: dict[str, CodecDefinition] = {
         snr_db=36.0,
     ),
 }
+
+
+# Metal transport names describe the same payload blocks under a separate ABI.
+for metal_name, canonical in (
+    ("had_int8", "had_int8_wire_v1"),
+    ("had_int6_pk", "had_int6_wire_v1"),
+):
+    CODEC_DEFINITIONS[metal_name] = replace(
+        CODEC_DEFINITIONS[canonical],
+        canonical_id=metal_name,
+        family="metal_activation_wire",
+        abi_ids=MappingProxyType({}),
+    )
 
 
 def validate_abi_tables(

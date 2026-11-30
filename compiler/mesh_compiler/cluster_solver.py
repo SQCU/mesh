@@ -142,12 +142,23 @@ class RuntimeCapabilityMatrix:
 
     allow_mesh_ipc_p2p: bool = False
     allow_experimental_wire_codecs: bool = False
+    allow_metal_rdma_ep: bool = False
+    metal_wire_codecs: tuple[str, ...] = ("bf16", "had_int8", "had_int6_pk")
 
     def backends(self, assign: AxisAssignment, mesh: DeviceMesh) -> tuple[str, ...]:
         if mesh.group_size(assign.cp_axes) != 1:
             return ()
         if mesh.group_size(assign.ep_axes) == 1:
             return ("none",)
+        if (
+            self.allow_metal_rdma_ep
+            and set(assign.ep_axes).issubset(assign.dp_axes)
+            and all(mesh.axis(a).domain == "tb5_rdma" for a in assign.ep_axes)
+        ):
+            from .metal_ep_rdma import SUPPORTED_EP_SIZES
+
+            if mesh.group_size(assign.ep_axes) in SUPPORTED_EP_SIZES:
+                return ("ag_rs_bf16", "metal_rdma_ep")
         if (
             self.allow_mesh_ipc_p2p
             and set(assign.ep_axes).issubset(assign.dp_axes)
@@ -161,6 +172,15 @@ class RuntimeCapabilityMatrix:
 
     def admits_wire(self, backend: str, wire: str) -> bool:
         codec = CODEC_DEFINITIONS.get(wire)
+        if backend == "metal_rdma_ep":
+            return (
+                self.allow_metal_rdma_ep
+                and wire in self.metal_wire_codecs
+                and (
+                    wire == "bf16"
+                    or (codec is not None and codec.family == "metal_activation_wire")
+                )
+            )
         return wire == "bf16" or (
             self.allow_experimental_wire_codecs
             and backend != "ag_rs_bf16"
