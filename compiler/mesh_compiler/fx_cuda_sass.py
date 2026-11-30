@@ -13,6 +13,7 @@ Zero PyTorch Inductor involvement and zero ``os.environ`` side channels.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import operator
 from dataclasses import dataclass, field, replace
@@ -123,6 +124,7 @@ class SasserCompileConfig:
     enable_block_split_gemv: bool = True
     enable_dual_p2p_post_ffn: bool = True
     enable_post_ffn_chain: bool = True
+    enable_parallel_branch_overlap: bool = False
     max_skinny_gemv_m: int = 4
     min_skinny_gemv_k: int = 64
     max_skinny_gemv_n: int = 16384
@@ -172,6 +174,7 @@ class SasserLoweringReport:
     workspace_scope_id: str | None = None
     certificates: tuple[LoweringCertificate, ...] = ()
     matched_block_split_tiled: int = 0
+    matched_parallel_branch_overlap: int = 0
 
     @property
     def total_matches(self) -> int:
@@ -183,6 +186,7 @@ class SasserLoweringReport:
             + self.matched_block_split_tiled
             + self.matched_dual_p2p_post_ffn
             + self.matched_post_ffn_chain
+            + self.matched_parallel_branch_overlap
         )
 
 
@@ -2778,6 +2782,354 @@ def _make_empty_bf16_node(
     return node
 
 
+_COLLECTIVE_SUBSTRINGS = (
+    "all_reduce",
+    "allreduce",
+    "all_gather",
+    "allgather",
+    "reduce_scatter",
+    "reducescatter",
+    "all_to_all",
+    "alltoall",
+    "p2p_peer_reduce",
+    "c10d",
+    "collective",
+    "nccl",
+)
+
+
+def _ensure_parallel_branch_ops() -> None:
+    """Register ``mesh::parallel_fork`` and ``mesh::parallel_join`` if absent."""
+    has_fork = hasattr(torch.ops, "mesh") and hasattr(
+        torch.ops.mesh, "parallel_fork"
+    )
+    has_join = hasattr(torch.ops, "mesh") and hasattr(
+        torch.ops.mesh, "parallel_join"
+    )
+    if has_fork and has_join:
+        return
+    with contextlib.suppress(Exception):
+        import vllm.model_executor.layers.parallel_branch  # noqa: F401
+    if not (
+        hasattr(torch.ops, "mesh") and hasattr(torch.ops.mesh, "parallel_fork")
+    ):
+
+        @torch.library.custom_op("mesh::parallel_fork", mutates_args=())
+        def _mesh_parallel_fork(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        @_mesh_parallel_fork.register_fake
+        def _(x: torch.Tensor) -> torch.Tensor:
+            return torch.empty_like(x)
+
+    if not (
+        hasattr(torch.ops, "mesh") and hasattr(torch.ops.mesh, "parallel_join")
+    ):
+
+        @torch.library.custom_op("mesh::parallel_join", mutates_args=())
+        def _mesh_parallel_join(
+            h1: torch.Tensor, h2: torch.Tensor
+        ) -> torch.Tensor:
+            return h1 + h2
+
+        @_mesh_parallel_join.register_fake
+        def _(h1: torch.Tensor, h2: torch.Tensor) -> torch.Tensor:
+            return torch.empty_like(h1)
+
+
+def _fx_node_target_label(fx_node: fx.Node, graph: fx.Graph) -> str:
+    if fx_node.op == "call_function":
+        return _target_name(fx_node.target).lower()
+    if fx_node.op == "call_module":
+        mod_type = ""
+        owning = getattr(graph, "owning_module", None)
+        if owning is not None:
+            try:
+                sub = owning.get_submodule(str(fx_node.target))
+                mod_type = type(sub).__name__.lower()
+            except Exception:
+                mod_type = ""
+        return f"{fx_node.target}.{mod_type}".lower()
+    return str(fx_node.target).lower()
+
+
+def _is_collective_op_name(name: str) -> bool:
+    if name in _VLLM_ALLREDUCE_TARGETS or name in _EXPLICIT_P2P_REDUCE_TARGETS:
+        return True
+    nl = name.lower()
+    return any(tok in nl for tok in _COLLECTIVE_SUBSTRINGS)
+
+
+def _is_collective_fx_or_ir(
+    fx_node: fx.Node,
+    ir_graph: MeshIRGraph,
+    fx_to_ir_idx: dict[str, int],
+    graph: fx.Graph,
+) -> bool:
+    ir_idx = fx_to_ir_idx.get(fx_node.name)
+    if ir_idx is not None:
+        ir_n = ir_graph.nodes[ir_idx]
+        if (
+            ir_n.effects.collective is not None
+            or _effective_collective_for_node(ir_n) is not None
+        ):
+            return True
+    if fx_node.op == "call_function":
+        return _is_collective_op_name(_target_name(fx_node.target))
+    return _is_collective_op_name(_fx_node_target_label(fx_node, graph))
+
+
+def _is_moe_or_router_fx_node(fx_node: fx.Node, graph: fx.Graph) -> bool:
+    lbl = _fx_node_target_label(fx_node, graph)
+    return "moe" in lbl or "router" in lbl
+
+
+def _is_dense_mlp_fx_or_ir(
+    fx_node: fx.Node,
+    ir_graph: MeshIRGraph,
+    fx_to_ir_idx: dict[str, int],
+    graph: fx.Graph,
+) -> bool:
+    ir_idx = fx_to_ir_idx.get(fx_node.name)
+    if ir_idx is not None and ir_graph.nodes[ir_idx].kind in (
+        MG_OP_LINEAR,
+        SM120_OP_SKINNY_GEMV_BF16,
+        SM120_OP_BLOCK_SPLIT_GEMV,
+        SM120_OP_BLOCK_SPLIT_TILED,
+    ):
+        return True
+    if fx_node.op == "call_function" and _is_exact_target(
+        fx_node,
+        _FUNCTIONAL_LINEAR_TARGETS
+        | _FUNCTIONAL_MM_TARGETS
+        | _BLOCK_SPLIT_LINEAR_TARGETS,
+    ):
+        return True
+    lbl = _fx_node_target_label(fx_node, graph)
+    return any(
+        tok in lbl
+        for tok in (
+            "linear",
+            "mlp",
+            "addmm",
+            "bmm",
+            "wcodec_linear",
+            "block_split_linear",
+        )
+    )
+
+
+def _has_mutating_effect_or_fence(
+    fx_node: fx.Node, ir_graph: MeshIRGraph, fx_to_ir_idx: dict[str, int]
+) -> bool:
+    if _is_potentially_mutating(fx_node):
+        return True
+    ir_idx = fx_to_ir_idx.get(fx_node.name)
+    if ir_idx is None:
+        return False
+    ir_n = ir_graph.nodes[ir_idx]
+    if ir_n.effects.mutates:
+        return True
+    return (ir_n.effects.fence_scope or "NONE").upper() != "NONE"
+
+
+def _compute_fx_reach(graph: fx.Graph) -> dict[fx.Node, set[fx.Node]]:
+    reach: dict[fx.Node, set[fx.Node]] = {}
+    for node in graph.nodes:
+        deps: set[fx.Node] = {node}
+        for inp in node.all_input_nodes:
+            deps.update(reach.get(inp, (inp,)))
+        reach[node] = deps
+    return reach
+
+
+def _has_escaping_users(
+    branch_nodes: set[fx.Node], join_node: fx.Node
+) -> bool:
+    allowed = branch_nodes | {join_node}
+    return any(u not in allowed for n in branch_nodes for u in n.users)
+
+
+def lower_disjoint_parallel_branches(graph: fx.Graph) -> int:
+    """Rewrite disjoint ``dense_mlp || moe`` FX diamonds to ``parallel_fork/join``.
+
+    Scans for pure-math diamonds ``residual -> [Branch A: local dense MLP/norm
+    ops with zero collective/MoE ops] + [Branch B: MoE/router ops]`` rejoining at
+    ``add(branch_a_out, branch_b_out)``. Disjointness is verified through
+    ``MeshIRGraph`` ``EffectSpec`` and partial-order independence before
+    inserting ``torch.ops.mesh.parallel_fork`` and ``torch.ops.mesh.parallel_join``.
+
+    Args:
+        graph: PyTorch FX graph to analyze and rewrite in place.
+
+    Returns:
+        Number of diamond branch pairs lowered onto ``parallel_fork`` /
+        ``parallel_join``.
+    """
+    if any(_is_exact_target(n, _PARALLEL_FORK_TARGETS) for n in graph.nodes):
+        return 0
+
+    ir_graph, _fx_map = lift_fx_to_mesh_ir(graph)
+    PassBuildPartialOrderAndEffects().run(ir_graph)
+    fx_to_ir_idx = {
+        str(ir_n.attrs["fx_node"]): idx
+        for idx, ir_n in enumerate(ir_graph.nodes)
+        if "fx_node" in ir_n.attrs
+    }
+
+    order = _fx_node_order(graph)
+    reach = _compute_fx_reach(graph)
+    rewrites = 0
+
+    for add_node in list(graph.nodes):
+        if (
+            add_node.graph is not graph
+            or not _is_exact_target(add_node, _FUNCTIONAL_ADD_TARGETS)
+            or add_node.kwargs.get("alpha", 1) != 1
+            or len(add_node.args) != 2
+        ):
+            continue
+        arg0, arg1 = add_node.args[0], add_node.args[1]
+        if not isinstance(arg0, fx.Node) or not isinstance(arg1, fx.Node):
+            continue
+        s0, dt0, dev0, r0 = _node_meta_info_sym(arg0)
+        s1, dt1, dev1, r1 = _node_meta_info_sym(arg1)
+        if s0 is not None and s1 is not None and not (
+            _shapes_structurally_equal(r0, r1) and dt0 == dt1 and dev0 == dev1
+        ):
+            continue
+
+        nodes_0 = {
+            n
+            for n in reach[arg0] - reach[arg1]
+            if n.op not in ("placeholder", "get_attr")
+        }
+        nodes_1 = {
+            n
+            for n in reach[arg1] - reach[arg0]
+            if n.op not in ("placeholder", "get_attr")
+        }
+        if not nodes_0 or not nodes_1:
+            continue
+        if any(
+            n.name not in fx_to_ir_idx
+            or _has_mutating_effect_or_fence(n, ir_graph, fx_to_ir_idx)
+            for n in nodes_0 | nodes_1
+        ):
+            continue
+
+        coll_0 = any(
+            _is_collective_fx_or_ir(n, ir_graph, fx_to_ir_idx, graph)
+            for n in nodes_0
+        )
+        coll_1 = any(
+            _is_collective_fx_or_ir(n, ir_graph, fx_to_ir_idx, graph)
+            for n in nodes_1
+        )
+        moe_0 = any(_is_moe_or_router_fx_node(n, graph) for n in nodes_0)
+        moe_1 = any(_is_moe_or_router_fx_node(n, graph) for n in nodes_1)
+        dense_0 = any(
+            _is_dense_mlp_fx_or_ir(n, ir_graph, fx_to_ir_idx, graph)
+            for n in nodes_0
+        )
+        dense_1 = any(
+            _is_dense_mlp_fx_or_ir(n, ir_graph, fx_to_ir_idx, graph)
+            for n in nodes_1
+        )
+
+        side0_dense = dense_0 and not coll_0 and not moe_0
+        side1_dense = dense_1 and not coll_1 and not moe_1
+        if side0_dense and moe_1 and not moe_0:
+            branch_a_nodes, branch_a_out = nodes_0, arg0
+            branch_b_nodes, branch_b_out = nodes_1, arg1
+        elif side1_dense and moe_0 and not moe_1:
+            branch_a_nodes, branch_a_out = nodes_1, arg1
+            branch_b_nodes, branch_b_out = nodes_0, arg0
+        else:
+            continue
+
+        if _has_escaping_users(branch_a_nodes, add_node) or _has_escaping_users(
+            branch_b_nodes, add_node
+        ):
+            continue
+
+        shared_a_inputs = {
+            inp
+            for n in branch_a_nodes
+            for inp in n.all_input_nodes
+            if inp not in branch_a_nodes
+            and inp.op != "get_attr"
+            and inp in reach[branch_b_out]
+        }
+        shared_b_inputs = {
+            inp
+            for n in branch_b_nodes
+            for inp in n.all_input_nodes
+            if inp not in branch_b_nodes
+            and inp.op != "get_attr"
+            and inp in reach[branch_a_out]
+        }
+        if len(shared_a_inputs) != 1 or shared_a_inputs != shared_b_inputs:
+            continue
+        residual = next(iter(shared_a_inputs))
+
+        a_ir_idxs = [fx_to_ir_idx[n.name] for n in branch_a_nodes]
+        b_ir_idxs = [fx_to_ir_idx[n.name] for n in branch_b_nodes]
+        if any(
+            not ir_graph.are_independent(ia, ib)
+            for ia in a_ir_idxs
+            for ib in b_ir_idxs
+        ):
+            continue
+
+        _ensure_parallel_branch_ops()
+        earliest_all = min(
+            branch_a_nodes | branch_b_nodes, key=lambda n: order[n]
+        )
+        if order[residual] < order[earliest_all]:
+            fork_anchor = earliest_all
+        else:
+            res_users = [
+                n
+                for n in branch_a_nodes | branch_b_nodes
+                if residual in n.all_input_nodes
+            ]
+            fork_anchor = min(res_users, key=lambda n: order[n])
+
+        with graph.inserting_before(fork_anchor):
+            forked = graph.call_function(
+                torch.ops.mesh.parallel_fork.default, args=(residual,)
+            )
+            if "val" in residual.meta:
+                forked.meta["val"] = residual.meta["val"]
+            if "tensor_meta" in residual.meta:
+                forked.meta["tensor_meta"] = residual.meta["tensor_meta"]
+
+        for n in branch_a_nodes:
+            n.replace_input_with(residual, forked)
+
+        with graph.inserting_before(add_node):
+            joined = graph.call_function(
+                torch.ops.mesh.parallel_join.default,
+                args=(branch_a_out, branch_b_out),
+            )
+            if "val" in add_node.meta:
+                joined.meta["val"] = add_node.meta["val"]
+            if "tensor_meta" in add_node.meta:
+                joined.meta["tensor_meta"] = add_node.meta["tensor_meta"]
+
+        add_node.replace_all_uses_with(joined)
+        graph.erase_node(add_node)
+        rewrites += 1
+
+        order = _fx_node_order(graph)
+        reach = _compute_fx_reach(graph)
+
+    if rewrites > 0:
+        graph.lint()
+    return rewrites
+
+
 def lower_fx_graph_to_sm120_sass(
     graph: fx.Graph,
     config: SasserCompileConfig | None = None,
@@ -2785,6 +3137,12 @@ def lower_fx_graph_to_sm120_sass(
     """Lift ``fx.Graph`` -> ``MeshIRGraph``, run SM120 passes, and rewrite matched subgraphs safely."""
     cfg = config or SasserCompileConfig()
     fx_before = len(list(graph.nodes))
+
+    matched_parallel_overlap = 0
+    if cfg.enable_parallel_branch_overlap and not any(
+        _is_exact_target(n, _PARALLEL_FORK_TARGETS) for n in graph.nodes
+    ):
+        matched_parallel_overlap = lower_disjoint_parallel_branches(graph)
 
     ir_graph, fx_map = lift_fx_to_mesh_ir(graph)
     ir_graph, arena_plan = run_sm120_ir_pipeline(ir_graph, cfg)
@@ -3305,6 +3663,7 @@ def lower_fx_graph_to_sm120_sass(
         + matched_block_split_tiled
         + matched_dual_p2p
         + matched_post_ffn
+        + matched_parallel_overlap
     )
     if cfg.preload_kernels and total_matched > 0 and is_sm120_cuda_device():
         preload_sm120_kernels()
@@ -3320,6 +3679,7 @@ def lower_fx_graph_to_sm120_sass(
         matched_block_split_tiled=matched_block_split_tiled,
         matched_dual_p2p_post_ffn=matched_dual_p2p,
         matched_post_ffn_chain=matched_post_ffn,
+        matched_parallel_branch_overlap=matched_parallel_overlap,
         pass_log=tuple(ir_graph.pass_log),
         arena_plan=arena_plan,
         workspace_scope_id=(
@@ -3371,6 +3731,7 @@ __all__ = [
     "dual_p2p_ar_norm_post_ffn_spin_bf16",
     "fused_add_rmsnorm_bf16",
     "lift_fx_to_mesh_ir",
+    "lower_disjoint_parallel_branches",
     "lower_fx_graph_to_sm120_sass",
     "moe_nvfp4_geglu_bf16",
     "p2p_peer_reduce",

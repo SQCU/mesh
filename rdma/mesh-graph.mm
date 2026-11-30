@@ -61,7 +61,8 @@ struct alignas(64) Doorbell {
   uint32_t n_pages;
   uint32_t last_bytes;
   uint32_t red_op;
-  uint32_t pad[6];
+  uint32_t concurrent_engine;
+  uint32_t pad[5];
 };
 static_assert(sizeof(Doorbell) == 64, "Doorbell cache line");
 
@@ -129,6 +130,15 @@ struct BufSlot {
   bool is_aliased = false;
 };
 
+inline bool packed_wire(int mode) {
+  return mode == MG_WIRE_HAD8 || mode == MG_WIRE_HAD8_GATHER || mode == MG_WIRE_HAD6_PK;
+}
+inline bool gather_wire(int mode) {
+  return mode == MG_WIRE_GATHER || mode == MG_WIRE_HAD8_GATHER || mode == MG_WIRE_HAD6_PK;
+}
+inline bool ep_opcode(uint32_t kind) {
+  return kind == MG_OP_EP_RDMA_DISPATCH || kind == MG_OP_EP_RDMA_COMBINE;
+}
 struct CrossingSlot {
   uint32_t n_elems = 0;
   uint32_t esize = 2;
@@ -139,6 +149,12 @@ struct CrossingSlot {
   uint32_t last_page_bytes = 4096;
   uint32_t src_base_page = MESH_PAGE_NONE;
   uint32_t total_src_pages = 0;
+  uint32_t tx_frames = 1;
+  uint32_t ep_offsets[5] = {};  // EP2/EP4 static row ownership
+  bool ep_crossing = false;
+  bool ep_reduce = false;
+  id<MTLBuffer> decoded_sum = nil;
+  id<MTLSharedEvent> ready = nil;
   uint32_t land_per_gen = 0; // pages_per_frame (reduce) or world*pages_per_frame (gather) or world (argmax)
   std::vector<uint32_t> land[kMaxRanks]; // [rank][kGenSlots * land_per_gen]
   id<MTLBuffer> land_buf = nil;
@@ -278,6 +294,170 @@ inline void fwht64_simd_pair(thread float& a, thread float& b, uint lane) {
   a *= 0.125f;
   b *= 0.125f;
 }
+// EP packet layout matches encode_wire_packet: coefficients followed by scale.
+inline void ep_pack_had(device uchar *dst, float a, float b, uint mode, uint lane) {
+  fwht64_simd_pair(a, b, lane);
+  float peak = simd_max(max(fabs(a), fabs(b)));
+  if (mode == 6u) {
+    half scale = half(min(peak / 31.0f, 65504.0f));
+    float denom = max(float(scale), 1e-12f);
+    uint lo = uint(clamp(rint(a / denom), -31.0f, 31.0f) + 31.0f);
+    uint hi = uint(clamp(rint(b / denom), -31.0f, 31.0f) + 31.0f);
+    uint pair = lo | (hi << 6);
+    uint next = simd_shuffle_xor(pair, 1u);
+    if ((lane & 1u) == 0u) {
+      uint word = pair | (next << 12);
+      uint off = (lane / 2u) * 3u;
+      for (uint i = 0; i < 3u; ++i)
+        mesh_sys_write<uchar>(dst, off + i, uchar(word >> (8u * i)));
+    }
+    if (lane == 0) mesh_sys_write<half2>(dst + 48, 0, half2(scale, 0));
+  } else {
+    float scale = peak / 127.0f;
+    float denom = max(scale, 1e-12f);
+    ((device char2 *)dst)[lane] = char2(clamp(rint(float2(a, b) / denom), -127.0f, 127.0f));
+    if (lane == 0) ((device float *)(dst + 64))[0] = scale;
+  }
+}
+inline float2 ep_had_coeff(const device uchar *src, uint mode, uint lane) {
+  if (mode == 6u) {
+    uint off = (lane / 2u) * 3u;
+    uint word = uint(mesh_sys_read<uchar>(src, off)) | (uint(mesh_sys_read<uchar>(src, off + 1)) << 8) |
+                (uint(mesh_sys_read<uchar>(src, off + 2)) << 16);
+    uint pair = word >> (12u * (lane & 1u));
+    return float2(int(pair & 63u) - 31, int((pair >> 6) & 63u) - 31) * float(mesh_sys_read<half>(src + 48, 0));
+  }
+  return float2(((const device char2 *)src)[lane]) * ((const device float *)(src + 64))[0];
+}
+kernel void mg_had6_gather_sum(const device ulong *table [[buffer(0)]], const device uchar *arena [[buffer(1)]],
+                               const device uint *land [[buffer(2)]], const device bfloat2 *own [[buffer(3)]],
+                               device bfloat2 *out [[buffer(4)]], constant uint4 &cfg [[buffer(5)]],
+                               uint block [[threadgroup_position_in_grid]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+  float2 coeff = 0.0f;
+  for (uint rank = 0; rank < cfg.x; ++rank) {
+    if (rank == cfg.y) continue;
+    uint index = land[cfg.w + rank * cfg.z + block / 78u];
+    uint phys = simd_broadcast_first(lane == 0 ? mesh_poll_land(table, index, 0) : 0u);
+    if (phys != 0xffffffffu) {
+      const device uchar *packet = arena + ulong(phys) * 4096ul + (block % 78u) * 52u;
+      coeff += ep_had_coeff(packet, 6u, lane);
+    }
+  }
+  float a = coeff.x, b = coeff.y;
+  fwht64_simd_pair(a, b, lane);
+  uint pair = block * 32u + lane;
+  out[pair] = bfloat2(float2(own[pair]) + float2(a, b));
+}
+kernel void mg_crossing_retire(device ulong *db [[buffer(0)]], constant ulong2 &args [[buffer(1)]]) {
+  mesh_ring_ret(db, uint(args.x), args.y);
+}
+// The rank offsets bind row ownership for this bucket. Router metadata follows
+// the activation in each dispatch row, so a single doorbell publishes all three operands.
+struct EpConfig {
+  uint dim, topk, mode, ranks, me, combine, row_bytes;
+  uint pages, land_base, reduced, offsets[5];
+};
+kernel void mg_ep_pack(device const bfloat *x [[buffer(0)]], device const ushort *weights [[buffer(1)]],
+                       device const ushort *ids [[buffer(2)]], device uchar *ring [[buffer(3)]],
+                       constant EpConfig &c [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+  uint row = group.y;
+  uint global_row = c.combine ? row : c.offsets[c.me] + row;
+  device uchar *dst = ring + ulong(global_row) * c.row_bytes;
+  uint k = group.x * 64u + lane * 2u;
+  ulong off = ulong(row) * c.dim + k;
+  if (c.mode == 2u) {
+    if (k < c.dim) ((device bfloat *)dst)[k] = x[off];
+    if (k + 1 < c.dim) ((device bfloat *)dst)[k + 1] = x[off + 1];
+  } else {
+    ep_pack_had(dst + group.x * (c.mode == 6u ? 52u : 68u), k < c.dim ? float(x[off]) : 0.0f,
+                k + 1 < c.dim ? float(x[off + 1]) : 0.0f, c.mode, lane);
+  }
+  if (!c.combine && group.x == 0) {
+    device ushort *meta = (device ushort *)(dst + c.row_bytes - 12u * c.topk);
+    for (uint j = lane; j < 2u * c.topk; j += 32u)
+      meta[j] = weights[ulong(row) * 2u * c.topk + j];
+    for (uint j = lane; j < 4u * c.topk; j += 32u)
+      meta[2u * c.topk + j] = ids[ulong(row) * 4u * c.topk + j];
+  }
+}
+kernel void mg_ep_send_pages(device const ushort *ring [[buffer(0)]], device ushort *tx [[buffer(1)]],
+                             constant EpConfig &c [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+  uint r = c.combine ? gid.y : c.me;
+  uint first = c.offsets[r], count = c.offsets[r + 1u] - first;
+  if (gid.x < ulong(count) * c.row_bytes / 2u)
+    mesh_sys_write<ushort>((device uchar *)tx, ulong(gid.y) * c.pages * 2048ul + gid.x,
+                           ring[ulong(first) * c.row_bytes / 2u + gid.x]);
+}
+kernel void mg_ep_doorbell(device ulong *db [[buffer(0)]], constant ulong2 &args [[buffer(1)]],
+                           constant uint &retire [[buffer(2)]], device ulong *epoch [[buffer(3)]]) {
+  epoch[0] = args.y;
+  if (retire)
+    mesh_ring_ret(db, uint(args.x), args.y);
+  else
+    mesh_ring_pub(db, uint(args.x), args.y);
+}
+kernel void mg_ep_land(const device ulong *table [[buffer(0)]], const device uchar *arena [[buffer(1)]],
+                       const device uint *indices [[buffer(2)]], device uchar *ring [[buffer(3)]],
+                       constant EpConfig &c [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                       uint i [[thread_index_in_threadgroup]]) {
+  uint src = group.y, page = group.x;
+  if (src == c.me) return;
+  uint r = c.combine ? c.me : src;
+  uint first = c.offsets[r], count = c.offsets[r + 1u] - first;
+  ulong pos = ulong(page) * 4096ul, bytes = ulong(count) * c.row_bytes;
+  if (pos >= bytes) return;
+  uint index = indices[c.land_base + (c.reduced ? 0 : src * c.pages) + page];
+  threadgroup uint physical_page[1];
+  if (i == 0) physical_page[0] = mesh_poll_land(table, index, c.reduced);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint phys = physical_page[0];
+  if (phys == 0xffffffffu) return;
+  ulong slice = c.combine ? ulong(src - uint(src > c.me)) * count : first;
+  for (uint j = i * 2u; j < 4096u && pos + j < bytes; j += 256u) {
+    ((device ushort *)(ring + slice * c.row_bytes + pos))[j / 2] =
+        mesh_sys_read<ushort>(arena + ulong(phys) * 4096ul, j / 2);
+  }
+}
+kernel void mg_ep_unpack(device const uchar *ring [[buffer(0)]], device const bfloat *own [[buffer(1)]],
+                         device bfloat *y [[buffer(2)]], device ushort *weights [[buffer(3)]],
+                         device ushort *ids [[buffer(4)]], constant EpConfig &c [[buffer(5)]],
+                         uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  uint row = group.y, k = group.x * 64u + lane * 2u;
+  uint first = c.offsets[c.me], count = c.offsets[c.me + 1u] - first;
+  float2 sum = 0;
+  for (uint src = 0; src < (c.combine ? c.ranks : 1u); ++src) {
+    if (c.combine && src == c.me) {
+      ulong off = ulong(first + row) * c.dim + k;
+      if (k < c.dim) sum.x += float(own[off]);
+      if (k + 1 < c.dim) sum.y += float(own[off + 1]);
+      continue;
+    }
+    ulong idx = row + (c.combine ? ulong(src - uint(src > c.me)) * count : 0ul);
+    const device uchar *packet = ring + idx * c.row_bytes;
+    if (c.mode == 2u) {
+      if (k < c.dim) sum.x += float(((const device bfloat *)packet)[k]);
+      if (k + 1 < c.dim) sum.y += float(((const device bfloat *)packet)[k + 1]);
+    } else {
+      float2 v = ep_had_coeff(packet + group.x * (c.mode == 6u ? 52u : 68u), c.mode, lane);
+      float a = v.x, b = v.y;
+      fwht64_simd_pair(a, b, lane);
+      sum += float2(float(bfloat(a)), float(bfloat(b)));
+    }
+    if (!c.combine && group.x == 0) {
+      const device ushort *meta = (const device ushort *)(packet + c.row_bytes - 12u * c.topk);
+      for (uint j = lane; j < 2u * c.topk; j += 32u)
+        weights[ulong(row) * 2u * c.topk + j] = meta[j];
+      for (uint j = lane; j < 4u * c.topk; j += 32u)
+        ids[ulong(row) * 4u * c.topk + j] = meta[2u * c.topk + j];
+    }
+  }
+  ulong off = ulong(row) * c.dim + k;
+  if (k < c.dim) y[off] = bfloat(sum.x);
+  if (k + 1 < c.dim) y[off + 1] = bfloat(sum.y);
+}
+
 inline float gelu_approx(float gv) {
   return 0.5f * gv * (1.0f + metal::precise::tanh(0.7978845608028654f * (gv + 0.044715f * gv * gv * gv)));
 }
@@ -450,7 +630,7 @@ template <uint B, uint SG, uint S, uint ROWS, uint VEC, uint UNROLL>
     last = atomic_fetch_add_explicit(done, 1u, memory_order_relaxed) == groups - 1u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (last && i == 0) {
+  if (i == 0 && last) {
     atomic_store_explicit(done, 0u, memory_order_relaxed);
     ulong seq = ulong(dims[3]) | (ulong(dims[4]) << 32);
     mesh_ring_pub(db, dims[2], seq);
@@ -497,7 +677,7 @@ template <typename T>
     last = atomic_fetch_add_explicit(done, 1u, memory_order_relaxed) == groups - 1u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (last && i == 0) {
+  if (i == 0 && last) {
     atomic_store_explicit(done, 0u, memory_order_relaxed);
     ulong seq = ulong(cfg[2]) | (ulong(cfg[3]) << 32);
     mesh_ring_pub(db, cfg[1], seq);
@@ -517,22 +697,26 @@ template [[host_name("mg_write_pub_f32")]] [[kernel]] void mg_write_pub<float>(d
     const ulong base = ulong(blk) * 64ul;
     float a = float(x[base + lane * 2u]);
     float b = float(x[base + lane * 2u + 1u]);
-    fwht64_simd_pair(a, b, lane);
-    const bool upper = (lane >= 16u);
-    const float ab = max(fabs(a), fabs(b));
-    const float amax_lo = simd_max(upper ? 0.0f : ab);
-    const float amax_hi = simd_max(upper ? ab : 0.0f);
-    const half sh_lo = (amax_lo > 0.0f) ? half(max(amax_lo * (1.0f / 127.0f), 6.103515625e-5f)) : half(0.0f);
-    const half sh_hi = (amax_hi > 0.0f) ? half(max(amax_hi * (1.0f / 127.0f), 6.103515625e-5f)) : half(0.0f);
-    const float sc = float(upper ? sh_hi : sh_lo);
-    const float inv_s = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    const ulong dst_off = ulong(blk / 60u) * 4096ul + ulong(blk % 60u) * 68ul;
-    if (lane == 0u) {
-      mesh_sys_write<half>(send + dst_off, 0, sh_lo);
-      mesh_sys_write<half>(send + dst_off, 1, sh_hi);
+    if (cfg[4] == 6u) {
+      ep_pack_had(send + ulong(blk / 78u) * 4096ul + ulong(blk % 78u) * 52ul, a, b, 6u, lane);
+    } else {
+      fwht64_simd_pair(a, b, lane);
+      const bool upper = (lane >= 16u);
+      const float ab = max(fabs(a), fabs(b));
+      const float amax_lo = simd_max(upper ? 0.0f : ab);
+      const float amax_hi = simd_max(upper ? ab : 0.0f);
+      const half sh_lo = (amax_lo > 0.0f) ? half(max(amax_lo * (1.0f / 127.0f), 6.103515625e-5f)) : half(0.0f);
+      const half sh_hi = (amax_hi > 0.0f) ? half(max(amax_hi * (1.0f / 127.0f), 6.103515625e-5f)) : half(0.0f);
+      const float sc = float(upper ? sh_hi : sh_lo);
+      const float inv_s = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+      const ulong dst_off = ulong(blk / 60u) * 4096ul + ulong(blk % 60u) * 68ul;
+      if (lane == 0u) {
+        mesh_sys_write<half>(send + dst_off, 0, sh_lo);
+        mesh_sys_write<half>(send + dst_off, 1, sh_hi);
+      }
+      mesh_sys_write<char>(send + dst_off + 4ul, lane * 2u, char(clamp(int(rint(a * inv_s)), -127, 127)));
+      mesh_sys_write<char>(send + dst_off + 4ul, lane * 2u + 1u, char(clamp(int(rint(b * inv_s)), -127, 127)));
     }
-    mesh_sys_write<char>(send + dst_off + 4ul, lane * 2u, char(clamp(int(rint(a * inv_s)), -127, 127)));
-    mesh_sys_write<char>(send + dst_off + 4ul, lane * 2u + 1u, char(clamp(int(rint(b * inv_s)), -127, 127)));
   }
   mesh_sys_fence();
   threadgroup_barrier(mem_flags::mem_device);
@@ -542,7 +726,7 @@ template [[host_name("mg_write_pub_f32")]] [[kernel]] void mg_write_pub<float>(d
     last = atomic_fetch_add_explicit(done, 1u, memory_order_relaxed) == groups - 1u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (last && i == 0) {
+  if (i == 0 && last) {
     atomic_store_explicit(done, 0u, memory_order_relaxed);
     ulong seq = ulong(cfg[2]) | (ulong(cfg[3]) << 32);
     mesh_ring_pub(db, cfg[1], seq);
@@ -723,7 +907,7 @@ template <typename T, uint READS = 4>
       last = atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (last && i == 0) {
+    if (i == 0 && last) {
       atomic_store_explicit(rdone, 0u, memory_order_relaxed);
       ulong seq = ulong(cfg[10]) | (ulong(cfg[11]) << 32);
       mesh_ring_ret(db, cfg[9], seq);
@@ -857,7 +1041,7 @@ template [[host_name("mg_sum_norm_f32_w8")]] [[kernel]] void mg_sum_norm<float, 
       last = atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (last && i == 0) {
+    if (i == 0 && last) {
       atomic_store_explicit(rdone, 0u, memory_order_relaxed);
       ulong seq = ulong(cfg[10]) | (ulong(cfg[11]) << 32);
       mesh_ring_ret(db, cfg[9], seq);
@@ -2942,6 +3126,10 @@ static bool init_shared_metal(SharedMetalCtx &sc) {
   if (sc.dev && sc.q && sc.lib_core && sc.lib_gemm && sc.lib_simdt && sc.lib_simdt_bwd && sc.lib_opt &&
       sc.lib_graphflow && sc.lib_wcodec && sc.lib_kvcodec) return true;
   sc.dev = MTLCreateSystemDefaultDevice();
+  if (!sc.dev) {
+    fprintf(stderr, "mesh-graph: no Metal device available\n");
+    return false;
+  }
   sc.q = [sc.dev newCommandQueue];
   NSError *err = nil;
   NSString *src_core = [NSString stringWithUTF8String:build_core_msl().c_str()];
@@ -3253,7 +3441,7 @@ static void submit_db(mesh_graph *g, const Doorbell &d) {
   static thread_local std::vector<struct mesh_red_xfer> rxfers;
   static thread_local std::vector<struct mesh_xfer> xfers;
   const uint32_t ppf = d.n_pages;
-  const uint32_t src0 = c.src_base_page + d.g_slot * ppf;
+  const uint32_t src0 = c.src_base_page + d.g_slot * ppf * c.tx_frames;
 
   if (d.kind == DB_REDUCE) {
     rxfers.clear();
@@ -3264,7 +3452,7 @@ static void submit_db(mesh_graph *g, const Doorbell &d) {
       const uint32_t *dland = c.land[r].data() + idx_off;
       for (uint32_t p = 0; p < ppf; p++) {
         rxfers.push_back(mesh_red_xfer{
-            .src_page = src0 + p,
+            .src_page = src0 + (c.tx_frames > 1 ? r * ppf : 0u) + p,
             .bytes = (p + 1u == ppf) ? d.last_bytes : MESH_PAGE_BYTES,
             .dst_node = dst_node,
             .dst_index = dland[p],
@@ -3287,7 +3475,7 @@ static void submit_db(mesh_graph *g, const Doorbell &d) {
         const uint32_t *dland = c.land[r].data() + frame_off + p;
         for (uint32_t k = 0; k < 8u; k++) {
           xfers.push_back(mesh_xfer{
-              .src_page = src0 + p + k,
+              .src_page = src0 + (c.tx_frames > 1 ? r * ppf : 0u) + p + k,
               .bytes = (p + k + 1u == ppf) ? d.last_bytes : MESH_PAGE_BYTES,
               .dst_node = dst_node,
               .dst_index = dland[k],
@@ -3302,7 +3490,7 @@ static void submit_db(mesh_graph *g, const Doorbell &d) {
         const uint32_t dst_node = g->nodes[r];
         const uint32_t *dland = c.land[r].data() + frame_off;
         xfers.push_back(mesh_xfer{
-            .src_page = src0 + p,
+            .src_page = src0 + (c.tx_frames > 1 ? r * ppf : 0u) + p,
             .bytes = nb,
             .dst_node = dst_node,
             .dst_index = dland[p],
@@ -3335,7 +3523,8 @@ static void retire_db(mesh_graph *g, const Doorbell &d) {
 }
 
 static void worker_fn(mesh_graph *g) {
-  uint64_t phead = 0, rhead = 0;
+  uint64_t phead = 0, rhead = 0, event_head = 0;
+  uint32_t next_page = 0;
   while (!g->stop_worker.load(std::memory_order_acquire)) {
     bool did = false;
     for (;;) {
@@ -3348,6 +3537,26 @@ static void worker_fn(mesh_graph *g) {
       } else {
         break;
       }
+    }
+    // Progress pending receives alongside publication and retirement. No GPU
+    // compute thread is occupied waiting for its concurrent RDMA branch.
+    while (event_head < phead) {
+      const Doorbell &d = g->db[event_head & kDbRingMask];
+      if (d.concurrent_engine) {
+        const CrossingSlot &c = g->crossings[d.cid];
+        const uint32_t *land = c.land[g->rank].data() + d.g_slot * c.land_per_gen;
+        for (; next_page < c.land_per_gen; ++next_page) {
+          if (!c.ep_reduce && next_page / c.pages_per_frame == static_cast<uint32_t>(g->rank)) continue;
+          struct mesh_entry_info entry{};
+          mesh_entry(&g->ctx, land[next_page], &entry);
+          if (!entry.data) break;
+        }
+        if (next_page < c.land_per_gen) break;
+        next_page = 0;
+        c.ready.signaledValue = event_head + 1;
+      }
+      ++event_head;
+      did = true;
     }
     for (;;) {
       Doorbell &rd = g->db[rhead & kDbRingMask];
@@ -3377,13 +3586,14 @@ static void worker_fn(mesh_graph *g) {
 }
 
 static uint32_t alloc_db(mesh_graph *g, uint32_t kind, uint32_t cid, uint32_t g_slot,
-                         uint32_t n_pages, uint32_t last_bytes, uint8_t red_op, uint64_t &out_seq) {
+                         uint32_t n_pages, uint32_t last_bytes, uint8_t red_op, uint64_t &out_seq, bool concurrent_engine = false) {
   const uint64_t seq = g->db_encode_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
   while (seq - g->ret_head.load(std::memory_order_acquire) >= kDbRingSize - 4) usleep(10);
   const uint32_t slot = static_cast<uint32_t>((seq - 1) & kDbRingMask);
   Doorbell &d = g->db[slot];
   d.pub_seq.store(0, std::memory_order_relaxed);
   d.ret_seq.store(0, std::memory_order_relaxed);
+  d.concurrent_engine = concurrent_engine;
   d.kind = kind;
   d.cid = cid;
   d.g_slot = g_slot;
@@ -3408,10 +3618,10 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
   CrossingSlot *c = do_pub ? &g->crossings[op.u[3]] : nullptr;
   uint32_t db_slot = 0;
   uint64_t seq = 0;
-  const bool is_had8 = do_pub && (c->wire_mode == MG_WIRE_HAD8 || c->wire_mode == MG_WIRE_HAD8_GATHER);
-  const uint32_t wmode = do_pub ? (is_had8 ? 3u : static_cast<uint32_t>(c->wire_mode)) : 3u;
+  const bool is_packed = do_pub && packed_wire(c->wire_mode);
+  const uint32_t wmode = do_pub ? (is_packed ? 3u : static_cast<uint32_t>(c->wire_mode)) : 3u;
 
-  if (do_pub && !is_had8) {
+  if (do_pub && !is_packed) {
     const uint32_t kind = (c->wire_mode == MG_WIRE_GATHER) ? DB_GATHER : DB_REDUCE;
     db_slot = alloc_db(g, kind, op.u[3], g_slot, c->pages_per_frame, c->last_page_bytes, c->red_op, seq);
     c->active_db_slot = db_slot;
@@ -3436,7 +3646,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
     }
     // 1. M=1,2: M5-Ultra tuned tiled_rows (gemv_rows / gemv_publish)
     if (M <= 2 && K % 32 == 0) {
-      const char *kbase = (do_pub && !is_had8) ? "gemv_publish" : "gemv_rows";
+      const char *kbase = (do_pub && !is_packed) ? "gemv_publish" : "gemv_rows";
       const Launch l = launch_for(static_cast<uint32_t>(g->world_size), kbase, N, K);
       const uint32_t rows_per_tg = (l.sg / l.s) * l.rows;
       if (N % rows_per_tg == 0 && K % (l.s * l.vec) == 0) {
@@ -3445,7 +3655,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
         [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
         [enc setBuffer:by.mtl offset:by.off atIndex:2];
-        if (do_pub && !is_had8) {
+        if (do_pub && !is_packed) {
           [enc setBuffer:g->arena_buf offset:send_off atIndex:3];
           [enc setBuffer:g->db_buf offset:0 atIndex:4];
           [enc setBuffer:g->counter_buf offset:done_off atIndex:5];
@@ -3464,7 +3674,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       const int passes = static_cast<int>((M + 7) / 8);
       const int nv = static_cast<int>((M + passes - 1) / passes);
       const int kl = (passes == 1) ? 32 : 16;
-      const std::string kn = std::string((do_pub && !is_had8) ? "gemm_publish_wide_" : "gemm_rows_wide_") +
+      const std::string kn = std::string((do_pub && !is_packed) ? "gemm_publish_wide_" : "gemm_rows_wide_") +
                              std::to_string(nv) + "_" + std::to_string(kl);
       id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, kn);
       [enc setComputePipelineState:pso];
@@ -3473,7 +3683,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       [enc setBuffer:by.mtl offset:by.off atIndex:3];
       const int dims[5] = {static_cast<int>(K), static_cast<int>(N), static_cast<int>(M), static_cast<int>(K), static_cast<int>(K)};
       [enc setBytes:dims length:sizeof(dims) atIndex:4];
-      if (do_pub && !is_had8) {
+      if (do_pub && !is_packed) {
         [enc setBuffer:g->arena_buf offset:send_off atIndex:5];
         [enc setBuffer:g->db_buf offset:0 atIndex:6];
         [enc setBuffer:g->counter_buf offset:done_off atIndex:7];
@@ -3511,7 +3721,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         sm = (um == 2 && N > 64 && M > 64) ? std::min<int>(8, (static_cast<int>(M) + 31) / 32) : 1;
         ks = (sm == 1) ? 4 : 1 + 4 / sm;
       }
-      const std::string kn = std::string((do_pub && !is_had8) ? "gemm_publish_nax_" : "gemm_rows_nax_") +
+      const std::string kn = std::string((do_pub && !is_packed) ? "gemm_publish_nax_" : "gemm_rows_nax_") +
                              std::to_string(um) + "_" + std::to_string(sm) + "_" + std::to_string(ks);
       id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, kn);
       const int tsm = 16 * um;
@@ -3525,7 +3735,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
       [enc setBuffer:by.mtl offset:by.off atIndex:3];
       [enc setBytes:params length:sizeof(params) atIndex:4];
-      if (do_pub && !is_had8) {
+      if (do_pub && !is_packed) {
         [enc setBuffer:g->arena_buf offset:send_off atIndex:5];
         [enc setBuffer:g->db_buf offset:0 atIndex:6];
         [enc setBuffer:g->counter_buf offset:done_off atIndex:7];
@@ -3546,7 +3756,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
   const uint32_t u[3] = {M, N, K};
   [enc setBytes:u length:sizeof(u) atIndex:3];
   [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-  if (do_pub && !is_had8) {
+  if (do_pub && !is_packed) {
     if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     id<MTLComputePipelineState> ppub = get_pso(g, g->lib_core, op.dtype == MG_DTYPE_F32 ? "mg_write_pub_f32" : "mg_write_pub_bf16");
     [enc setComputePipelineState:ppub];
@@ -3565,7 +3775,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
 static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const BufSlot &bx,
                                 uint32_t cid, uint32_t g_slot, uint32_t dtype) {
   CrossingSlot &c = g->crossings[cid];
-  const bool is_gather = (c.wire_mode == MG_WIRE_GATHER || c.wire_mode == MG_WIRE_HAD8_GATHER);
+  const bool is_gather = gather_wire(c.wire_mode);
   uint64_t seq = 0;
   const uint32_t db_slot = alloc_db(g, is_gather ? DB_GATHER : DB_REDUCE, cid, g_slot,
                                     c.pages_per_frame, c.last_page_bytes, c.red_op, seq);
@@ -3573,7 +3783,7 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
   c.active_db_seq = seq;
   const NSUInteger send_off = g->arena_bias + static_cast<NSUInteger>(c.src_base_page + g_slot * c.pages_per_frame) * MESH_PAGE_BYTES;
   const NSUInteger done_off = static_cast<NSUInteger>(cid & 63u) * 64u;
-  if (c.wire_mode == MG_WIRE_HAD8 || c.wire_mode == MG_WIRE_HAD8_GATHER) {
+  if (packed_wire(c.wire_mode)) {
     const uint32_t n_blks = c.n_elems / 64u;
     const uint32_t tgs = (n_blks + 3u) / 4u;
     [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_had8_pub_bf16")];
@@ -3581,7 +3791,7 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:g->arena_buf offset:send_off atIndex:1];
     [enc setBuffer:g->db_buf offset:0 atIndex:2];
     [enc setBuffer:g->counter_buf offset:done_off atIndex:3];
-    const uint32_t cfg[4] = {n_blks, db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32)};
+    const uint32_t cfg[5] = {n_blks, db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), static_cast<uint32_t>(c.wire_mode)};
     [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
   } else {
@@ -3598,10 +3808,116 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
   }
 }
 
+struct EpConfig {
+  uint32_t dim, topk, mode, ranks, me, combine, row_bytes, pages, land_base, reduced, offsets[5];
+};
+
+static uint64_t ep_row_bytes(const mesh_graph_op &op) {
+  const uint64_t dim = op.u[2];
+  const uint64_t act =
+      op.u[4] == MG_WIRE_GATHER ? 2 * dim : ((dim + 63) / 64) * (op.u[4] == MG_WIRE_HAD6_PK ? 52 : 68);
+  return act + (op.kind == MG_OP_EP_RDMA_DISPATCH ? uint64_t(op.u[3]) * 12 : 0);
+}
+
+static void encode_ep(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const mesh_graph_op &op, uint32_t slot,
+                      bool publish, bool event_wait) {
+  CrossingSlot &c = g->crossings[op.u[0]];
+  const uint32_t ranks = g->world_size, me = g->rank, rows = c.ep_offsets[ranks];
+  const bool combine = op.kind == MG_OP_EP_RDMA_COMBINE;
+  const uint32_t local = c.ep_offsets[me + 1] - c.ep_offsets[me];
+  EpConfig cfg{op.u[2],
+               op.u[3],
+               op.u[4],
+               ranks,
+               me,
+               combine,
+               static_cast<uint32_t>(ep_row_bytes(op)),
+               c.pages_per_frame,
+               slot * c.land_per_gen,
+               c.ep_reduce,
+               {}};
+  std::copy_n(c.ep_offsets, ranks + 1, cfg.offsets);
+  const BufSlot &ring = g->bufs[op.in[3]], &x = g->bufs[op.in[0]];
+  const NSUInteger ring_off = ring.off + (slot % 2) * (ring.nbytes / 2);
+  auto bind = [&](int id, NSUInteger index) {
+    const BufSlot &buf = id >= 0 ? g->bufs[id] : x;
+    [enc setBuffer:buf.mtl offset:buf.off atIndex:index];
+  };
+  auto fence = [&]() {
+    id<MTLResource> resource = ring.mtl;
+    [enc memoryBarrierWithResources:&resource count:1];
+  };
+  auto bell = [&](uint32_t retire) {
+    const uint64_t args[] = {c.active_db_slot, c.active_db_seq};
+    const BufSlot &epochs = g->bufs[op.in[4]];
+    [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ep_doorbell")];
+    [enc setBuffer:g->db_buf offset:0 atIndex:0];
+    [enc setBytes:args length:sizeof(args) atIndex:1];
+    [enc setBytes:&retire length:sizeof(retire) atIndex:2];
+    [enc setBuffer:epochs.mtl offset:epochs.off + 64 * (2 * combine + retire) atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+  };
+  const uint32_t blocks = (cfg.dim + 63u) / 64u;
+  if (publish) {
+    const uint32_t n = combine ? rows : local;
+    if (n && !(combine && ranks == 1)) {
+      [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ep_pack")];
+      bind(op.in[0], 0);
+      bind(op.in[1], 1);
+      bind(op.in[2], 2);
+      [enc setBuffer:ring.mtl offset:ring_off atIndex:3];
+      [enc setBytes:&cfg length:sizeof(cfg) atIndex:4];
+      [enc dispatchThreadgroups:MTLSizeMake(blocks, n, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      fence();
+    }
+    if (ranks == 1) return;
+    c.active_db_slot = alloc_db(g, c.ep_reduce ? DB_REDUCE : DB_GATHER, op.u[0], slot, cfg.pages, c.last_page_bytes,
+                                c.red_op, c.active_db_seq, event_wait);
+    const NSUInteger tx =
+        g->arena_bias + (c.src_base_page + NSUInteger(slot) * cfg.pages * c.tx_frames) * MESH_PAGE_BYTES;
+    [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ep_send_pages")];
+    [enc setBuffer:ring.mtl offset:ring_off atIndex:0];
+    [enc setBuffer:g->arena_buf offset:tx atIndex:1];
+    [enc setBytes:&cfg length:sizeof(cfg) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(NSUInteger(cfg.pages) * (MESH_PAGE_BYTES / 2), c.tx_frames, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    bell(0);
+    return;
+  }
+  if (ranks > 1) {
+    [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ep_land")];
+    [enc setBuffer:g->table_buf offset:g->table_bias atIndex:0];
+    [enc setBuffer:g->arena_buf offset:g->arena_bias atIndex:1];
+    [enc setBuffer:c.land_buf offset:0 atIndex:2];
+    [enc setBuffer:ring.mtl offset:ring_off atIndex:3];
+    [enc setBytes:&cfg length:sizeof(cfg) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(cfg.pages, ranks, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    fence();
+    bell(1);
+  }
+  const uint32_t n = combine ? local : rows;
+  if (n) {
+    [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ep_unpack")];
+    [enc setBuffer:ring.mtl offset:ring_off atIndex:0];
+    bind(op.in[0], 1);
+    bind(op.out[0], 2);
+    bind(op.out[1], 3);
+    bind(op.out[2], 4);
+    [enc setBytes:&cfg length:sizeof(cfg) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(blocks, n, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  }
+}
+
 // Encode a single lowered FX op into an existing MTLComputeCommandEncoder!
 static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const mesh_graph_op &op,
                           uint32_t step_idx, uint32_t g_slot, bool concurrent) {
   switch (op.kind) {
+      case MG_OP_EP_RDMA_DISPATCH:
+      case MG_OP_EP_RDMA_COMBINE:
+        encode_ep(g, enc, op, g_slot, true, false);
+        encode_ep(g, enc, op, g_slot, false, false);
+        break;
       case MG_OP_EMBEDDING: {
         const BufSlot &bt = g->bufs[op.in[0]], &bw = g->bufs[op.in[1]], &bo = g->bufs[op.out[0]];
         const uint32_t B = op.u[0], D = op.u[1];
@@ -3634,31 +3950,53 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const bool fused_sconv_1tok = is_sconv && (rows == 1u) && (op.dtype == MG_DTYPE_BF16);
         const uint32_t flags = fused_sconv_1tok ? 8u
                              : (is_allred || is_sconv ? 4u : ((op.in[1] >= 0 ? 1u : 0u) | (op.in[2] >= 0 ? 2u : 0u)));
-        const BufSlot &by = g->bufs[op.in[0]];
+        BufSlot by = g->bufs[op.in[0]];
         const BufSlot &bh = g->bufs[op.out[0]];
         const BufSlot &bn = (is_sconv ? g->bufs[op.out[1]] : (twice ? g->bufs[op.out[1]] : bh));
         const BufSlot &bres = (op.in[1] >= 0 ? g->bufs[op.in[1]] : by);
         const BufSlot &bw1 = (is_sconv ? g->bufs[op.in[1]] : (op.in[2] >= 0 ? g->bufs[op.in[2]] : by));
         const BufSlot &bw2 = (twice ? g->bufs[op.in[3]] : bw1);
 
-        const bool has_net = (g->world_size > 1);
+        bool has_net = (g->world_size > 1);
         CrossingSlot *c = has_net ? &g->crossings[cid] : nullptr;
-        const bool is_had8 = has_net && (c->wire_mode == MG_WIRE_HAD8 || c->wire_mode == MG_WIRE_HAD8_GATHER);
-        if (has_net && (!published || is_had8)) {
+        bool is_packed = has_net && packed_wire(c->wire_mode);
+        if (has_net && (!published || is_packed)) {
           encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
           if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        if (has_net && c->wire_mode == MG_WIRE_HAD6_PK) {
+          const uint32_t args[] = {uint32_t(g->world_size), uint32_t(g->rank),
+                                   c->pages_per_frame, g_slot*c->land_per_gen};
+          [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_had6_gather_sum")];
+          [enc setBuffer:g->table_buf offset:g->table_bias atIndex:0];
+          [enc setBuffer:g->arena_buf offset:g->arena_bias atIndex:1];
+          [enc setBuffer:c->land_buf offset:0 atIndex:2];
+          [enc setBuffer:by.mtl offset:by.off atIndex:3];
+          [enc setBuffer:(is_allred ? bh.mtl : c->decoded_sum) offset:(is_allred ? bh.off : 0) atIndex:4];
+          [enc setBytes:args length:sizeof(args) atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake(c->n_elems/64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+          const uint64_t retire[] = {c->active_db_slot, c->active_db_seq};
+          [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_crossing_retire")];
+          [enc setBuffer:g->db_buf offset:0 atIndex:0];
+          [enc setBytes:retire length:sizeof(retire) atIndex:1];
+          [enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+          if (is_allred) break;
+          by.mtl = c->decoded_sum;
+          by.off = 0;
+          has_net = is_packed = false;
         }
         const uint32_t wmode = has_net ? static_cast<uint32_t>(c->wire_mode) : 0u;
         const uint32_t ppf = has_net ? c->pages_per_frame : 1u;
         const uint32_t lbase = has_net ? (g_slot * c->land_per_gen) : 0u;
         const uint32_t dbs = has_net ? c->active_db_slot : 0u;
         const uint64_t seq = has_net ? c->active_db_seq : 0u;
-        const uint32_t cfg[13] = {rows * dim, static_cast<uint32_t>(g->world_size), static_cast<uint32_t>(g->rank),
+        const uint32_t cfg[13] = {rows * dim, has_net ? static_cast<uint32_t>(g->world_size) : 1u, static_cast<uint32_t>(g->rank),
                                   dim, twice, 0u, wmode, ppf, lbase, dbs, static_cast<uint32_t>(seq),
                                   static_cast<uint32_t>(seq >> 32), flags};
         const float eps = op.f[0];
         const NSUInteger rdone_off = 4096u + static_cast<NSUInteger>(cid & 63u) * 64u;
-        if (is_had8) {
+        if (is_packed) {
           // For HAD8 + sconv: sum into bh (or scratch), then run mg_sconv_update if is_sconv
           uint32_t hcfg[13];
           memcpy(hcfg, cfg, sizeof(hcfg));
@@ -4425,7 +4763,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &bq = g->bufs[op.in[0]], &bk = g->bufs[op.in[1]], &bdl = g->bufs[op.in[2]];
         const BufSlot &bmeta = g->bufs[op.in[3]], &bsc = g->bufs[op.in[4]], &bscg = g->bufs[op.in[5]];
         const BufSlot &bdq = g->bufs[op.out[0]], &bdk = g->bufs[op.out[1]];
-        const uint32_t E = op.u[0], N = op.u[1], C = op.u[2], D = op.u[3];
+        const uint32_t E = op.u[0], C = op.u[2];
         const uint32_t EN_pad = static_cast<uint32_t>(op.f[3]);
         const uint32_t EC_pad = ((E * C + 63u) / 64u) * 64u;
         {
@@ -5393,7 +5731,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const bool do_pub = (op.kind == MG_OP_WCODEC_LINEAR_PUBLISH && g->world_size > 1);
         const uint32_t cid = op.u[7];
         CrossingSlot *c = do_pub ? &g->crossings[cid] : nullptr;
-        const bool is_had8 = do_pub && (c->wire_mode == MG_WIRE_HAD8 || c->wire_mode == MG_WIRE_HAD8_GATHER);
+        const bool is_packed = do_pub && packed_wire(c->wire_mode);
 
         // Fast-path 1: Fused NVFP4 Gate+Up+GeGLU/SwiGLU (M <= 4, BF16 IO, K % 16 == 0)
         if (act_mode != 0u && codec == MG_CODEC_NVFP4 && M <= 4u && (K % 16u == 0u) && x_dt == 0u && out_dt == 0u) {
@@ -5425,7 +5763,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           const bool use_32l = (M == 1u && (K % 512u == 0u));
           const uint32_t sg_tg = (N <= 8192u) ? 2u : 4u;
           const uint32_t rows_tg = use_32l ? sg_tg : (sg_tg * 2u);
-          if (do_pub && !is_had8) {
+          if (do_pub && !is_packed) {
             uint64_t seq = 0;
             const uint32_t kind = (c->wire_mode == MG_WIRE_GATHER) ? DB_GATHER : DB_REDUCE;
             const uint32_t db_slot = alloc_db(g, kind, cid, g_slot, c->pages_per_frame, c->last_page_bytes, c->red_op, seq);
@@ -5480,7 +5818,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBytes:&gp length:sizeof(gp) atIndex:5];
           [enc dispatchThreadgroups:MTLSizeMake((M + tsm - 1u) / tsm, (N + tsn_tg - 1u) / tsn_tg, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-          if (do_pub && !is_had8) {
+          if (do_pub && !is_packed) {
             if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
           }
@@ -5555,7 +5893,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc dispatchThreadgroups:MTLSizeMake((M + 63u) / 64u, (N + 63u) / 64u, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
-        if (do_pub && !is_had8) {
+        if (do_pub && !is_packed) {
           if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
           encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
         }
@@ -5762,7 +6100,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           mp1.gate_softcap = 0.0f; mp1.up_softcap = 0.0f;
 
           CrossingSlot *c = do_pub ? &g->crossings[cid] : nullptr;
-          const bool is_had8 = do_pub && (c->wire_mode == MG_WIRE_HAD8 || c->wire_mode == MG_WIRE_HAD8_GATHER);
+          const bool is_packed = do_pub && packed_wire(c->wire_mode);
 
           if (use_grouped_smallm) {
             // Stage 2: Expert-grouped gate_up + SwiGLU (1x DRAM weight read per unique expert!)
@@ -5802,7 +6140,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // Stage 4: L2-resident weighted combine + optional fused /mesh0 publish!
-            const bool fuse_pub = do_pub && !is_had8;
+            const bool fuse_pub = do_pub && !is_packed;
             uint32_t db_slot = 0u, wmode = 3u;
             uint64_t seq = 0u;
             NSUInteger send_off = 0u, done_off = 0u;
@@ -5826,10 +6164,6 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBytes:rcfg length:sizeof(rcfg) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, M, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            if (do_pub && is_had8) {
-              if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-              encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
-            }
             break;
           }
 
@@ -5852,7 +6186,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
           // Stage 3: 16-lane sub-warp down_combine (+ optional fused /mesh0 publish!)
-          const bool can_fuse_pub = do_pub && !is_had8 && (codec == MG_CODEC_NVFP4 || codec == MG_CODEC_MXFP8);
+          const bool can_fuse_pub = do_pub && !is_packed && (codec == MG_CODEC_NVFP4 || codec == MG_CODEC_MXFP8);
           if (can_fuse_pub) {
             uint64_t seq = 0;
             const uint32_t kind = (c->wire_mode == MG_WIRE_GATHER) ? DB_GATHER : DB_REDUCE;
@@ -5898,7 +6232,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBytes:&top_k length:sizeof(top_k) atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(is_sub8 ? ((D + 7u) / 8u) : ((D + 3u) / 4u), M, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            if (do_pub && !is_had8) {
+            if (do_pub && !is_packed) {
               if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
               encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
             }
@@ -5990,8 +6324,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         if (do_pub) {
           CrossingSlot *c = &g->crossings[cid];
-          const bool is_had8 = (c->wire_mode == MG_WIRE_HAD8 || c->wire_mode == MG_WIRE_HAD8_GATHER);
-          if (!is_had8) {
+          const bool is_packed = packed_wire(c->wire_mode);
+          if (!is_packed) {
             if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
           }
@@ -6490,13 +6824,23 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
   }
 }
 
-static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uint32_t step_idx, uint32_t g_slot) {
+static void encode_ops_into(mesh_graph *g, id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> __strong &enc, uint32_t step_idx, uint32_t g_slot) {
   if (g->use_concurrent && !g->waves.empty()) {
     for (size_t wi = 0; wi < g->waves.size(); wi++) {
       if (wi > 0u) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      const mesh_graph_op *pending_ep = nullptr;
+      for (uint32_t oi : g->waves[wi]) {
+        const auto &op = g->ops[oi];
+        if (ep_opcode(op.kind) && op.u[5] && g->world_size > 1) {
+          pending_ep = &op;
+          encode_ep(g, enc, op, g_slot, true, true);
+          break;
+        }
+      }
       bool has_ctrl_up = false;
       for (uint32_t oi : g->waves[wi]) {
         const auto &op = g->ops[oi];
+        if (&op == pending_ep) continue;
         if (op.kind == MG_OP_CTRL_UP_GATE_NORM) {
           has_ctrl_up = true;
           const BufSlot &bd = g->bufs[op.in[0]], &bm = g->bufs[op.in[1]], &bh = g->bufs[op.in[2]];
@@ -6537,6 +6881,13 @@ static void encode_ops_into(mesh_graph *g, id<MTLComputeCommandEncoder> enc, uin
             [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
           }
         }
+      }
+      if (pending_ep) {
+        CrossingSlot &c = g->crossings[pending_ep->u[0]];
+        [enc endEncoding];
+        [cb encodeWaitForEvent:c.ready value:c.active_db_seq];
+        enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        encode_ep(g, enc, *pending_ep, g_slot, false, false);
       }
     }
   } else {
@@ -6611,6 +6962,13 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
   for (int i = 0; i < 4; i++) if (op.out[i] >= 0) op_add_w(g, rw, op.out[i]);
 
   switch (op.kind) {
+    case MG_OP_EP_RDMA_DISPATCH:
+    case MG_OP_EP_RDMA_COMBINE:
+      rw.has_crossing = true;
+      rw.is_barrier = !op.u[5];
+      op_add_rw(g, rw, op.in[3]);
+      op_add_rw(g, rw, op.in[4]);
+      break;
     case MG_OP_LINEAR_PUBLISH:
     case MG_OP_CROSSING_SUM_NORM:
     case MG_OP_ALLREDUCE:
@@ -7127,7 +7485,7 @@ static id<MTLCommandBuffer> encode_step(mesh_graph *g, uint32_t step_idx) {
   id<MTLComputeCommandEncoder> enc = g->use_concurrent
       ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
       : [cb computeCommandEncoder];
-  encode_ops_into(g, enc, step_idx, g_slot);
+  encode_ops_into(g, cb, enc, step_idx, g_slot);
   [enc endEncoding];
   return cb;
 }
@@ -7240,11 +7598,13 @@ int mesh_graph_add_buffer(mesh_graph_t *g, uint64_t nbytes, int kind,
       }
       if (!b.mtl) {
         b.mtl = [g->dev newBufferWithLength:alloc_bytes options:MTLResourceStorageModeShared];
+        if (!b.mtl) return -ENOMEM;
         if (init_data && nbytes) memcpy([b.mtl contents], init_data, static_cast<size_t>(nbytes));
         else memset([b.mtl contents], 0, alloc_bytes);
       }
       b.off = 0;
       b.host_ptr = [b.mtl contents];
+      b.pinned = kind == MG_BUF_STATE;  // persistent shared allocation, never lifetime-colored
     }
     g->bufs.push_back(b);
     return id;
@@ -7283,11 +7643,14 @@ void *mesh_graph_buffer_ptr(mesh_graph_t *g, int buf_id) {
 
 int mesh_graph_add_crossing(mesh_graph_t *g, uint32_t n_elems, uint32_t esize,
                             int wire_mode, int is_argmax) {
+  if (!g || !n_elems || !esize) return -EINVAL;
   CrossingSlot c{};
   c.n_elems = n_elems;
   c.esize = esize;
   c.is_argmax = is_argmax;
   int wm = (wire_mode < 0) ? g->default_wire : wire_mode;
+  if (wm < MG_WIRE_BF16 || wm > MG_WIRE_HAD6_PK) return -EINVAL;
+  if (wm == MG_WIRE_HAD6_PK && (is_argmax || esize != 2 || n_elems % 64u)) return -EINVAL;
   if (is_argmax) {
     c.wire_mode = MG_WIRE_GATHER;
     c.pages_per_frame = 1;
@@ -7302,7 +7665,11 @@ int mesh_graph_add_crossing(mesh_graph_t *g, uint32_t n_elems, uint32_t esize,
       wm = MG_WIRE_GATHER;
     }
     c.wire_mode = wm;
-    if (wm == MG_WIRE_HAD8 || wm == MG_WIRE_HAD8_GATHER) {
+    if (wm == MG_WIRE_HAD6_PK) {
+      const uint32_t blocks = n_elems / MESH_HAD_I6_BLK_ELEMS;
+      c.pages_per_frame = 1u + (blocks - 1u) / MESH_HAD_I6_BLKS_PAGE;
+      c.last_page_bytes = (1u + (blocks - 1u) % MESH_HAD_I6_BLKS_PAGE) * MESH_HAD_I6_BLK_BYTES;
+    } else if (wm == MG_WIRE_HAD8 || wm == MG_WIRE_HAD8_GATHER) {
       c.red_op = MESH_RED_SUM_HAD_I8;
       const uint32_t n_blks = n_elems / 64u;
       c.pages_per_frame = (n_blks + 59u) / 60u;
@@ -7329,7 +7696,7 @@ int mesh_graph_add_crossing(mesh_graph_t *g, uint32_t n_elems, uint32_t esize,
 int mesh_graph_is_supported_op(uint32_t kind) {
   return ((kind >= MG_OP_EMBEDDING && kind <= MG_OP_STOCHASTIC_SAMPLE_VERIFY) ||
           (kind >= MG_OP_INKLING2_QKVR_PREP && kind <= MG_OP_CROSSING_SUM_SCONV) ||
-          kind == MG_OP_CTRL_PAIR_DOWN || kind == MG_OP_CTRL_UP_GATE_NORM)
+          kind == MG_OP_CTRL_PAIR_DOWN || kind == MG_OP_CTRL_UP_GATE_NORM || ep_opcode(kind))
              ? 1
              : 0;
 }
@@ -7339,6 +7706,15 @@ int mesh_graph_validate_op(const struct mesh_graph_op *op) {
   if (!mesh_graph_is_supported_op(op->kind)) {
     fprintf(stderr, "mesh_graph_validate_op: unsupported or unimplemented opcode %u\n", op->kind);
     return -ENOTSUP;
+  }
+  if (ep_opcode(op->kind)) {
+    if (op->dtype != MG_DTYPE_BF16 || op->in[0] < 0 || op->out[0] < 0 ||
+        op->in[3] < 0 || op->in[4] < 0 || op->u[0] > INT32_MAX ||
+        !op->u[1] || !op->u[2] || !op->u[3] || !gather_wire(op->u[4]) ||
+        op->u[5] > 1 || (op->u[6] != 2 && op->u[6] != 4) ||
+        ep_row_bytes(*op) > UINT32_MAX || op->u[2] > UINT32_MAX-63u) return -EINVAL;
+    if (op->kind == MG_OP_EP_RDMA_DISPATCH &&
+        (op->in[1] < 0 || op->in[2] < 0 || op->out[1] < 0 || op->out[2] < 0)) return -EINVAL;
   }
   if (op->kind == MG_OP_WIRE_TO_WCODEC_ACT) {
     if (op->in[0] < 0 || op->out[0] < 0 || op->out[1] < 0) {
@@ -7383,6 +7759,70 @@ int mesh_graph_add_op(mesh_graph_t *g, const struct mesh_graph_op *op) {
   if (!g || !op) return -EINVAL;
   const int rc = mesh_graph_validate_op(op);
   if (rc < 0) return rc;
+  if (ep_opcode(op->kind)) {
+    for (int id : op->in)
+      if (id >= 0 && static_cast<size_t>(id) >= g->bufs.size()) return -EINVAL;
+    for (int id : op->out)
+      if (id >= 0 && static_cast<size_t>(id) >= g->bufs.size()) return -EINVAL;
+    if (op->u[0] >= g->crossings.size() || (g->world_size != 1 && int(op->u[6]) != g->world_size))
+      return -EINVAL;
+    auto &c = g->crossings[op->u[0]];
+    const uint64_t rows = op->u[1], dim = op->u[2], topk = op->u[3], ranks = g->world_size;
+    const uint64_t width = op->u[4] == MG_WIRE_GATHER ? dim : (dim+63)/64*64;
+    if (c.wire_mode != int(op->u[4]) || c.is_argmax || c.esize != 2 ||
+        c.n_elems != rows*width || g->rank < 0 || uint64_t(g->rank) >= ranks) return -EINVAL;
+    const bool combine = op->kind == MG_OP_EP_RDMA_COMBINE;
+    // A supplied immutable row-count vector can bind ragged or empty shards.
+    // Single-rank replay owns the whole active batch, including EP2/EP4 plans.
+    const uint32_t *counts = nullptr;
+    if (op->in[5] >= 0) {
+      const auto &b = g->bufs[op->in[5]];
+      if (b.kind != MG_BUF_WEIGHT || !b.host_ptr || b.nbytes != op->u[6]*sizeof(uint32_t)) return -EINVAL;
+      counts = static_cast<const uint32_t *>(b.host_ptr);
+    }
+    uint32_t offsets[5] = {};
+    uint64_t total = 0, largest = 0;
+    for (uint32_t r = 0; r < op->u[6]; ++r) {
+      const uint64_t n = counts ? counts[r] : rows/op->u[6] + (r < rows%op->u[6]);
+      total += n;
+      if (total > rows) return -EINVAL;
+      offsets[r+1] = static_cast<uint32_t>(total);
+      largest = std::max(largest, n);
+    }
+    if (ranks == 1) {
+      offsets[1] = static_cast<uint32_t>(total);
+      largest = total;
+    }
+    const uint64_t local = offsets[g->rank+1] - offsets[g->rank];
+    const uint64_t rb = ep_row_bytes(*op), frame = std::max<uint64_t>(2, largest*rb);
+    if (frame > UINT32_MAX) return -EOVERFLOW;
+    const auto fits = [&](int id, uint64_t bytes) {
+      if (id < 0 || static_cast<size_t>(id) >= g->bufs.size()) return false;
+      const auto &b = g->bufs[id];
+      return b.nbytes >= bytes && (b.kind == MG_BUF_TRANSIENT ||
+          (b.kind == MG_BUF_STATE && b.pinned && b.mtl.storageMode == MTLStorageModeShared));
+    };
+    if (!fits(op->in[0], (combine ? rows : local)*dim*2) ||
+        !fits(op->out[0], (combine ? local : rows)*dim*2) ||
+        !fits(op->in[3], 2*rb*std::max(rows,combine ? local*(ranks-1) : rows)) ||
+        !fits(op->in[4],256)) return -EINVAL;
+    if (!combine && (!fits(op->in[1],local*topk*4) || !fits(op->in[2],local*topk*8) ||
+                     !fits(op->out[1],rows*topk*4) || !fits(op->out[2],rows*topk*8))) return -EINVAL;
+    const auto &ring = g->bufs[op->in[3]];
+    if (ring.nbytes % (2u*16384u) || g->bufs[op->in[4]].nbytes % 16384u) return -EINVAL;
+    if (c.ep_crossing) return -EINVAL;
+    if (op->u[5] && ranks > 1) {
+      c.ready = [g->dev newSharedEvent];
+      if (!c.ready) return -ENOMEM;
+    }
+    std::copy_n(offsets, ranks+1, c.ep_offsets);
+    c.ep_crossing = true;
+    c.tx_frames = combine ? ranks : 1;
+    c.ep_reduce = combine && ranks == 2 && c.wire_mode == MG_WIRE_GATHER;
+    c.pages_per_frame = 1 + (frame-1)/MESH_PAGE_BYTES;
+    c.last_page_bytes = 1 + (frame-1)%MESH_PAGE_BYTES;
+    c.red_op = MESH_RED_SUM_BF16;
+  }
   g->ops.push_back(*op);
   return static_cast<int>(g->ops.size()) - 1;
 }
@@ -7390,6 +7830,10 @@ int mesh_graph_add_op(mesh_graph_t *g, const struct mesh_graph_op *op) {
 int mesh_graph_compile(mesh_graph_t *g) {
   if (!g) return -1;
   @autoreleasepool {
+    if (std::any_of(g->ops.begin(), g->ops.end(), [](const auto &op) { return ep_opcode(op.kind); })) {
+      for (const char *name : {"mg_ep_pack", "mg_ep_unpack", "mg_ep_send_pages", "mg_ep_land", "mg_ep_doorbell"})
+        if (!get_pso(g, g->lib_core, name)) return -EIO;
+    }
     size_t max_sdpa = 0;
     for (const auto &op : g->ops) {
       if (op.kind != MG_OP_KV_SDPA_DECODE) continue;
@@ -7409,9 +7853,13 @@ int mesh_graph_compile(mesh_graph_t *g) {
       uint32_t total_tx_pages = 0;
       uint32_t total_land_idx = 0;
       for (auto &c : g->crossings) {
-        c.total_src_pages = kGenSlots * c.pages_per_frame;
+        if (!c.ep_crossing && c.wire_mode == MG_WIRE_HAD6_PK) {
+          c.decoded_sum = [g->dev newBufferWithLength:NSUInteger(c.n_elems)*2 options:MTLResourceStorageModePrivate];
+          if (!c.decoded_sum) return -ENOMEM;
+        }
+        c.total_src_pages = kGenSlots * c.pages_per_frame * c.tx_frames;
         total_tx_pages += c.total_src_pages;
-        const bool is_gather = c.is_argmax || (c.wire_mode == MG_WIRE_GATHER || c.wire_mode == MG_WIRE_HAD8_GATHER);
+        const bool is_gather = c.is_argmax || (gather_wire(c.wire_mode) && !c.ep_reduce);
         c.land_per_gen = is_gather ? (static_cast<uint32_t>(g->world_size) * c.pages_per_frame) : c.pages_per_frame;
         total_land_idx += kGenSlots * c.land_per_gen;
       }
@@ -7740,7 +8188,7 @@ double mesh_graph_run_fused(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_ste
       for (uint32_t w = 0; w < warm_steps; w++) {
         if (w > 0u && g->use_concurrent) [wenc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
-        encode_ops_into(g, wenc, 0, g_slot);
+        encode_ops_into(g, wcb, wenc, 0, g_slot);
       }
       [wenc endEncoding];
       [wcb commit];
@@ -7754,7 +8202,7 @@ double mesh_graph_run_fused(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_ste
     for (uint32_t k = 0; k < n_steps; k++) {
       if (k > 0u && g->use_concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
       const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
-      encode_ops_into(g, enc, k, g_slot);
+      encode_ops_into(g, cb, enc, k, g_slot);
     }
     [enc endEncoding];
     [cb commit];

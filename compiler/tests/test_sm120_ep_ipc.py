@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -10,9 +11,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
 from mesh_compiler import sm120_ep_ipc
 from mesh_compiler.codec_registry import (
     EffectSpec,
+    ExecCodomain,
     MemScope,
     NoFeasiblePlanError,
     NumericsContract,
@@ -26,11 +29,17 @@ from mesh_compiler.numerics_ir import (
     MeshIRGraph,
 )
 from mesh_compiler.sm120_ep_ipc import (
+    DEFAULT_MIN_COMPRESS_BYTES,
     EpIpcPlanError,
     MeshIpcP2pEpAll2AllManager,
+    _bind_lib_symbols,
     build_all2all_manager,
     build_ep_ipc_compiled_plan,
     build_moe_prepare_finalize,
+    compact_peer_mask_cpu,
+    decode_combine_fwht64,
+    encode_combine_fwht64,
+    fwht64_orthonormal,
     load_sm120_ep_ipc_lib,
 )
 
@@ -377,7 +386,9 @@ def test_fail_closed_invalid_ep_size_wire_codec_capacity_and_missing_lib(
 
 
 def test_cuda_source_contract_contains_system_scope_ptx() -> None:
-    cu_path = Path(sm120_ep_ipc.__file__).resolve().parent / "csrc" / "sm120_ep_ipc.cu"
+    cu_path = (
+        Path(sm120_ep_ipc.__file__).resolve().parent / "csrc" / "sm120_ep_ipc.cu"
+    )
     src = cu_path.read_text()
     for token in (
         "__threadfence_system",
@@ -385,10 +396,485 @@ def test_cuda_source_contract_contains_system_scope_ptx() -> None:
         "ld.acquire.sys.global.u32",
         "nanosleep.u32",
         "__hadd2",
+        "__shfl_xor_sync",
+        "__ballot_sync",
+        "__shfl_up_sync",
+        "fwht64_warp_pair",
+        "sm120_ep_ipc_copy_u8",
         "sm120_ep_ipc_push_u8",
         "sm120_ep_ipc_dispatch_push_4",
         "sm120_ep_ipc_wait_and_bump",
         "sm120_ep_ipc_combine_push_bf16",
         "sm120_ep_ipc_combine_add_bf16",
+        "sm120_ep_ipc_combine_push_had8",
+        "sm120_ep_ipc_combine_wait_add_had8",
+        "sm120_ep_ipc_combine_push_had6_pk",
+        "sm120_ep_ipc_combine_wait_add_had6_pk",
+        "sm120_ep_ipc_compact_peer_mask",
+        "sm120_ep_ipc_scatter_add_bf16",
     ):
         assert token in src
+
+
+def _compute_snr_db(ref: torch.Tensor, approx: torch.Tensor) -> float:
+    rf = ref.float()
+    af = approx.float()
+    sig = float(rf.pow(2).sum().item())
+    err = float((rf - af).pow(2).sum().item())
+    if err == 0.0:
+        return math.inf
+    return 10.0 * math.log10(max(sig, 1e-30) / err)
+
+
+def _sim_ep2_local_moe(
+    rank: int,
+    x_all: torch.Tensor,
+    w_all: torch.Tensor,
+    ids_all: torch.Tensor,
+    expert_map: torch.Tensor,
+    expert_weights: torch.Tensor,
+) -> torch.Tensor:
+    m_tot, hidden = x_all.shape
+    acc = torch.zeros((m_tot, hidden), dtype=torch.float32)
+    ids_i64 = ids_all.to(torch.int64)
+    w_f32 = w_all.to(torch.float32)
+    for eid in range(int(expert_map.numel())):
+        if int(expert_map[eid].item()) < 0:
+            continue
+        mask = ids_i64 == eid
+        if not bool(mask.any().item()):
+            continue
+        tok_idx, slot_idx = torch.nonzero(mask, as_tuple=True)
+        y_e = (x_all[tok_idx].float() @ expert_weights[eid].t()).to(
+            torch.bfloat16
+        ).float()
+        acc.index_add_(0, tok_idx, y_e * w_f32[tok_idx, slot_idx].unsqueeze(-1))
+    return acc.to(torch.bfloat16)
+
+
+@pytest.mark.parametrize(
+    ("wire_codec", "expected_cid", "expected_ratio"),
+    (
+        ("had_int8", "had_int8_wire_v1", 16.0 / 8.5),
+        ("had_int6_pk", "had_int6_wire_v1", 16.0 / 6.5),
+    ),
+)
+def test_build_ep_ipc_compiled_plan_compressed_codecs(
+    wire_codec: str, expected_cid: str, expected_ratio: float
+) -> None:
+    plan = build_ep_ipc_compiled_plan(
+        max_tokens=512,
+        hidden_dim=2816,
+        topk=8,
+        wire_codec=wire_codec,
+    )
+    plan.verify()
+    assert plan.contract.numerics is NumericsContract.APPROX_VARIANT
+    dispatch_node, combine_node = plan.ir_graph.nodes
+    assert dispatch_node.numerics is NumericsContract.BIT_EXACT
+    assert combine_node.numerics is NumericsContract.APPROX_VARIANT
+    assert combine_node.attrs["codec_id"] == expected_cid
+    assert combine_node.attrs["exec_codomain"] == int(ExecCodomain.MPP_I8)
+    assert combine_node.attrs["min_compress_bytes"] == DEFAULT_MIN_COMPRESS_BYTES
+    assert combine_node.attrs["wire_compression_ratio"] == pytest.approx(
+        expected_ratio
+    )
+
+
+def test_fwht64_orthonormal_roundtrip_and_packet_sizes() -> None:
+    gen = torch.Generator().manual_seed(77)
+    x = torch.randn((4, 256), dtype=torch.bfloat16, generator=gen)
+    rot = fwht64_orthonormal(x)
+    rec = fwht64_orthonormal(rot)
+    assert torch.allclose(rec, x.float(), atol=1e-5, rtol=1e-5)
+
+    pkt8 = encode_combine_fwht64(x, "had_int8")
+    assert pkt8.numel() == 4 * (256 // 64) * 68
+    dec8 = decode_combine_fwht64(pkt8, "had_int8", 4, 256)
+    assert _compute_snr_db(x, dec8) > 38.0
+
+    pkt6 = encode_combine_fwht64(x, "had_int6_pk")
+    assert pkt6.numel() == 4 * (256 // 64) * 52
+    dec6 = decode_combine_fwht64(pkt6, "had_int6_pk", 4, 256)
+    assert _compute_snr_db(x, dec6) > 28.0
+
+
+@pytest.mark.parametrize(
+    ("wire_codec", "min_snr_db", "expected_ratio"),
+    (
+        ("had_int8", 38.0, 128.0 / 68.0),
+        ("had_int6_pk", 28.0, 128.0 / 52.0),
+    ),
+)
+def test_cpu_sim_compressed_fwht64_combine_and_decode_threshold(
+    wire_codec: str, min_snr_db: float, expected_ratio: float
+) -> None:
+    hidden = 2048  # 128 * 2048 * 2 = 524,288 B == 512 KiB
+    m_prefill = 128
+    m_decode = 32  # 32 * 2048 * 2 = 131,072 B < 512 KiB -> direct BF16
+
+    mgr0, mgr1 = MeshIpcP2pEpAll2AllManager.create_cpu_pair(
+        max_tokens=2 * m_prefill,
+        max_hidden_bytes=hidden * 2,
+        dp_world_size=2,
+        wire_codec=wire_codec,
+        min_compress_bytes=512 * 1024,
+        sizes_provider=lambda m: [m, m],
+    )
+    gen = torch.Generator().manual_seed(2026 + len(wire_codec))
+
+    # 1. Decode below min_compress_bytes -> bit-exact BF16 path
+    p0_dec = torch.randn((2 * m_decode, hidden), dtype=torch.bfloat16, generator=gen)
+    p1_dec = torch.randn((2 * m_decode, hidden), dtype=torch.bfloat16, generator=gen)
+    o0_dec = torch.empty((m_decode, hidden), dtype=torch.bfloat16)
+    o1_dec = torch.empty((m_decode, hidden), dtype=torch.bfloat16)
+    _run_two_ranks(
+        partial(mgr0.combine_into_output, p0_dec, o0_dec),
+        partial(mgr1.combine_into_output, p1_dec, o1_dec),
+    )
+    assert mgr0.last_combine_codec_used == "bf16"
+    assert mgr1.last_combine_codec_used == "bf16"
+    assert mgr0.last_combine_wire_bytes == m_decode * hidden * 2
+    assert torch.equal(o0_dec, p0_dec[:m_decode] + p1_dec[:m_decode])
+    assert torch.equal(o1_dec, p0_dec[m_decode:] + p1_dec[m_decode:])
+
+    # 2. Prefill >= min_compress_bytes -> compressed FWHT-64 combine
+    p0_pre = torch.randn((2 * m_prefill, hidden), dtype=torch.bfloat16, generator=gen)
+    p1_pre = torch.randn((2 * m_prefill, hidden), dtype=torch.bfloat16, generator=gen)
+    o0_pre = torch.empty((m_prefill, hidden), dtype=torch.bfloat16)
+    o1_pre = torch.empty((m_prefill, hidden), dtype=torch.bfloat16)
+    _run_two_ranks(
+        partial(mgr0.combine_into_output, p0_pre, o0_pre),
+        partial(mgr1.combine_into_output, p1_pre, o1_pre),
+    )
+    assert mgr0.last_combine_codec_used == wire_codec
+    assert mgr1.last_combine_codec_used == wire_codec
+    ratio0 = (
+        mgr0.last_combine_bf16_baseline_bytes / mgr0.last_combine_wire_bytes
+    )
+    assert ratio0 == pytest.approx(expected_ratio, rel=1e-4)
+
+    ref0 = (p0_pre[:m_prefill].float() + p1_pre[:m_prefill].float()).to(
+        torch.bfloat16
+    )
+    ref1 = (p0_pre[m_prefill:].float() + p1_pre[m_prefill:].float()).to(
+        torch.bfloat16
+    )
+    assert _compute_snr_db(ref0, o0_pre) > min_snr_db
+    assert _compute_snr_db(ref1, o1_pre) > min_snr_db
+
+
+def test_cpu_sim_token_routed_peer_compaction_local_and_mixed() -> None:
+    hidden = 256
+    topk = 2
+    num_experts = 8
+    emap0 = torch.tensor([0, 1, 2, 3, -1, -1, -1, -1], dtype=torch.int32)
+    emap1 = torch.tensor([-1, -1, -1, -1, 0, 1, 2, 3], dtype=torch.int32)
+
+    gen = torch.Generator().manual_seed(314)
+    expert_weights = torch.randn(
+        (num_experts, hidden, hidden), dtype=torch.float32, generator=gen
+    ) / math.sqrt(hidden)
+
+    # Case A: 100% local-only tokens on both ranks -> 0 peer bytes sent!
+    mgr0, mgr1 = MeshIpcP2pEpAll2AllManager.create_cpu_pair(
+        max_tokens=32,
+        max_hidden_bytes=hidden * 2,
+        dp_world_size=2,
+        sizes_provider=lambda _m: [6, 6],
+    )
+    x0 = torch.randn((6, hidden), dtype=torch.bfloat16, generator=gen)
+    x1 = torch.randn((6, hidden), dtype=torch.bfloat16, generator=gen)
+    w0 = torch.rand((6, topk), dtype=torch.float32, generator=gen)
+    w1 = torch.rand((6, topk), dtype=torch.float32, generator=gen)
+    ids0_local = torch.randint(0, 4, (6, topk), dtype=torch.int64, generator=gen)
+    ids1_local = torch.randint(4, 8, (6, topk), dtype=torch.int64, generator=gen)
+
+    d0, d1 = _run_two_ranks(
+        partial(mgr0.dispatch, x0, w0, ids0_local, expert_map=emap0),
+        partial(mgr1.dispatch, x1, w1, ids1_local, expert_map=emap1),
+    )
+    assert mgr0.last_dispatch_wire_bytes == 0
+    assert mgr1.last_dispatch_wire_bytes == 0
+    assert mgr0.last_peer_tokens_sent == 0
+    assert mgr1.last_peer_tokens_sent == 0
+    assert d0[0].shape[0] == 6
+    assert d1[0].shape[0] == 6
+
+    part0 = _sim_ep2_local_moe(0, d0[0], d0[1], d0[2], emap0, expert_weights)
+    part1 = _sim_ep2_local_moe(1, d1[0], d1[1], d1[2], emap1, expert_weights)
+    out0 = torch.empty_like(x0)
+    out1 = torch.empty_like(x1)
+    _run_two_ranks(
+        partial(mgr0.combine_into_output, part0, out0),
+        partial(mgr1.combine_into_output, part1, out1),
+    )
+    assert mgr0.last_combine_wire_bytes == 0
+    assert mgr1.last_combine_wire_bytes == 0
+    assert torch.equal(out0, part0)
+    assert torch.equal(out1, part1)
+
+    # Case B: Mixed local + peer + hybrid tokens -> bit-exact match vs uncompacted!
+    mgr_ref0, mgr_ref1 = MeshIpcP2pEpAll2AllManager.create_cpu_pair(
+        max_tokens=32,
+        max_hidden_bytes=hidden * 2,
+        dp_world_size=2,
+        sizes_provider=lambda _m: [8, 6],
+    )
+    mgr_cmp0, mgr_cmp1 = MeshIpcP2pEpAll2AllManager.create_cpu_pair(
+        max_tokens=32,
+        max_hidden_bytes=hidden * 2,
+        dp_world_size=2,
+        sizes_provider=lambda _m: [8, 6],
+    )
+    xm0 = torch.randn((8, hidden), dtype=torch.bfloat16, generator=gen)
+    xm1 = torch.randn((6, hidden), dtype=torch.bfloat16, generator=gen)
+    wm0 = torch.rand((8, topk), dtype=torch.float32, generator=gen)
+    wm1 = torch.rand((6, topk), dtype=torch.float32, generator=gen)
+    # Rank 0: rows 0,2,5,7 local-only; rows 1,4 peer-only; rows 3,6 mixed
+    ids_m0 = torch.tensor(
+        [
+            [0, 1],
+            [4, 5],
+            [2, 3],
+            [0, 6],
+            [7, 4],
+            [1, 1],
+            [5, 2],
+            [3, 0],
+        ],
+        dtype=torch.int64,
+    )
+    # Rank 1: rows 0,3,5 local-only; rows 1,2,4 peer/mixed
+    ids_m1 = torch.tensor(
+        [
+            [4, 5],
+            [0, 4],
+            [1, 2],
+            [6, 7],
+            [7, 3],
+            [5, 6],
+        ],
+        dtype=torch.int64,
+    )
+    assert torch.equal(
+        compact_peer_mask_cpu(ids_m0, emap0),
+        torch.tensor([1, 3, 4, 6], dtype=torch.int32),
+    )
+    assert torch.equal(
+        compact_peer_mask_cpu(ids_m1, emap1),
+        torch.tensor([1, 2, 4], dtype=torch.int32),
+    )
+
+    # Uncompacted reference
+    rd0, rd1 = _run_two_ranks(
+        partial(mgr_ref0.dispatch, xm0, wm0, ids_m0),
+        partial(mgr_ref1.dispatch, xm1, wm1, ids_m1),
+    )
+    rp0 = _sim_ep2_local_moe(0, rd0[0], rd0[1], rd0[2], emap0, expert_weights)
+    rp1 = _sim_ep2_local_moe(1, rd1[0], rd1[1], rd1[2], emap1, expert_weights)
+    ref_out0 = torch.empty_like(xm0)
+    ref_out1 = torch.empty_like(xm1)
+    _run_two_ranks(
+        partial(mgr_ref0.combine_into_output, rp0, ref_out0),
+        partial(mgr_ref1.combine_into_output, rp1, ref_out1),
+    )
+
+    # Compacted execution
+    cd0, cd1 = _run_two_ranks(
+        partial(mgr_cmp0.dispatch, xm0, wm0, ids_m0, expert_map=emap0),
+        partial(mgr_cmp1.dispatch, xm1, wm1, ids_m1, expert_map=emap1),
+    )
+    assert mgr_cmp0.last_peer_tokens_sent == 4
+    assert mgr_cmp1.last_peer_tokens_sent == 3
+    assert mgr_cmp0.last_dispatch_wire_bytes < mgr_ref0.last_dispatch_wire_bytes
+    assert mgr_cmp1.last_dispatch_wire_bytes < mgr_ref1.last_dispatch_wire_bytes
+    assert cd0[0].shape[0] == 8 + 3
+    assert cd1[0].shape[0] == 6 + 4
+
+    cp0 = _sim_ep2_local_moe(0, cd0[0], cd0[1], cd0[2], emap0, expert_weights)
+    cp1 = _sim_ep2_local_moe(1, cd1[0], cd1[1], cd1[2], emap1, expert_weights)
+    cmp_out0 = torch.empty_like(xm0)
+    cmp_out1 = torch.empty_like(xm1)
+    _run_two_ranks(
+        partial(mgr_cmp0.combine_into_output, cp0, cmp_out0),
+        partial(mgr_cmp1.combine_into_output, cp1, cmp_out1),
+    )
+    assert mgr_cmp0.last_combine_wire_bytes == 3 * hidden * 2
+    assert mgr_cmp1.last_combine_wire_bytes == 4 * hidden * 2
+    assert torch.equal(cmp_out0, ref_out0)
+    assert torch.equal(cmp_out1, ref_out1)
+
+
+def test_cpu_sim_compaction_with_compressed_had6_pk_combine() -> None:
+    hidden = 2048
+    m_local = 192
+    topk = 2
+    emap0 = torch.tensor([0, 1, -1, -1], dtype=torch.int32)
+    emap1 = torch.tensor([-1, -1, 0, 1], dtype=torch.int32)
+    mgr0, mgr1 = MeshIpcP2pEpAll2AllManager.create_cpu_pair(
+        max_tokens=2 * m_local,
+        max_hidden_bytes=hidden * 2,
+        dp_world_size=2,
+        wire_codec="had_int6_pk",
+        min_compress_bytes=512 * 1024,
+        sizes_provider=lambda _m: [m_local, m_local],
+    )
+    gen = torch.Generator().manual_seed(909)
+    x0 = torch.randn((m_local, hidden), dtype=torch.bfloat16, generator=gen)
+    x1 = torch.randn((m_local, hidden), dtype=torch.bfloat16, generator=gen)
+    w0 = torch.rand((m_local, topk), dtype=torch.float32, generator=gen)
+    w1 = torch.rand((m_local, topk), dtype=torch.float32, generator=gen)
+    # 160 peer-routed tokens -> 160 * 2048 * 2 = 640 KiB >= 512 KiB
+    ids0 = torch.zeros((m_local, topk), dtype=torch.int64)
+    ids0[:160, 0] = 2
+    ids1 = torch.full((m_local, topk), 2, dtype=torch.int64)
+    ids1[:160, 0] = 0
+
+    d0, _d1 = _run_two_ranks(
+        partial(mgr0.dispatch, x0, w0, ids0, expert_map=emap0),
+        partial(mgr1.dispatch, x1, w1, ids1, expert_map=emap1),
+    )
+    assert mgr0.last_peer_tokens_sent == 160
+    assert mgr1.last_peer_tokens_sent == 160
+    assert d0[0].shape[0] == m_local + 160
+
+    part0 = torch.randn((m_local + 160, hidden), dtype=torch.bfloat16, generator=gen)
+    part1 = torch.randn((m_local + 160, hidden), dtype=torch.bfloat16, generator=gen)
+    out0 = torch.empty_like(x0)
+    out1 = torch.empty_like(x1)
+    _run_two_ranks(
+        partial(mgr0.combine_into_output, part0, out0),
+        partial(mgr1.combine_into_output, part1, out1),
+    )
+    assert mgr0.last_combine_codec_used == "had_int6_pk"
+    assert mgr1.last_combine_codec_used == "had_int6_pk"
+    ratio = mgr0.last_combine_bf16_baseline_bytes / mgr0.last_combine_wire_bytes
+    assert ratio == pytest.approx(128.0 / 52.0, rel=1e-4)
+
+    ref0 = part0[:m_local].clone()
+    ref0[:160] = (ref0[:160].float() + part1[m_local:].float()).to(torch.bfloat16)
+    ref1 = part1[:m_local].clone()
+    ref1[:160] = (ref1[:160].float() + part0[m_local:].float()).to(torch.bfloat16)
+    assert _compute_snr_db(ref0, out0) > 28.0
+    assert _compute_snr_db(ref1, out1) > 28.0
+
+
+def test_bind_lib_symbols_and_capture_skips_compaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dummy = SimpleNamespace(
+        sm120_ep_ipc_copy_u8=SimpleNamespace(),
+        sm120_ep_ipc_push_u8=SimpleNamespace(),
+        sm120_ep_ipc_dispatch_push_4=SimpleNamespace(),
+        sm120_ep_ipc_wait_and_bump=SimpleNamespace(),
+        sm120_ep_ipc_combine_push_bf16=SimpleNamespace(),
+        sm120_ep_ipc_combine_add_bf16=SimpleNamespace(),
+        sm120_ep_ipc_combine_push_had8=SimpleNamespace(),
+        sm120_ep_ipc_combine_wait_add_had8=SimpleNamespace(),
+        sm120_ep_ipc_combine_push_had6_pk=SimpleNamespace(),
+        sm120_ep_ipc_combine_wait_add_had6_pk=SimpleNamespace(),
+        sm120_ep_ipc_compact_peer_mask=SimpleNamespace(),
+        sm120_ep_ipc_scatter_add_bf16=SimpleNamespace(),
+    )
+    _bind_lib_symbols(dummy)  # type: ignore[arg-type]
+    assert len(dummy.sm120_ep_ipc_combine_push_had8.argtypes) == 8
+    assert len(dummy.sm120_ep_ipc_combine_wait_add_had8.argtypes) == 8
+    assert len(dummy.sm120_ep_ipc_combine_push_had6_pk.argtypes) == 8
+    assert len(dummy.sm120_ep_ipc_combine_wait_add_had6_pk.argtypes) == 8
+    assert len(dummy.sm120_ep_ipc_compact_peer_mask.argtypes) == 9
+    assert len(dummy.sm120_ep_ipc_scatter_add_bf16.argtypes) == 6
+
+    # Simulate CUDA stream capture check bypassing compaction cleanly
+    mgr0, mgr1 = MeshIpcP2pEpAll2AllManager.create_cpu_pair(
+        max_tokens=16, max_hidden_bytes=256, sizes_provider=lambda _m: [4, 4]
+    )
+    mgr0._backend = "cuda"  # type: ignore[assignment]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    called: list[str] = []
+    monkeypatch.setattr(
+        mgr0,
+        "_gather_segments",
+        lambda tensors, *, is_sequence_parallel: (
+            called.append("fixed") or list(tensors)
+        ),
+    )
+    monkeypatch.setattr(
+        mgr0,
+        "_gather_segments_compacted",
+        lambda *_a, **_kw: called.append("compacted") or [],
+    )
+    emap = torch.tensor([0, 1, -1, -1], dtype=torch.int32)
+    mgr0.dispatch(
+        torch.zeros((4, 128), dtype=torch.bfloat16),
+        torch.zeros((4, 2), dtype=torch.float32),
+        torch.full((4, 2), 2, dtype=torch.int64),
+        expert_map=emap,
+    )
+    assert called == ["fixed"]
+    mgr0.destroy()
+    mgr1.destroy()
+
+
+def test_prepare_finalize_modular_passes_expert_map_compaction() -> None:
+    hidden = 128
+    num_experts = 8
+    topk = 2
+    emap0 = torch.tensor([0, 1, 2, 3, -1, -1, -1, -1], dtype=torch.int32)
+    emap1 = torch.tensor([-1, -1, -1, -1, 0, 1, 2, 3], dtype=torch.int32)
+
+    mgr0, mgr1 = MeshIpcP2pEpAll2AllManager.create_cpu_pair(
+        max_tokens=16,
+        max_hidden_bytes=1024,
+        dp_world_size=2,
+        sizes_provider=lambda _n: [4, 4],
+    )
+    moe_cfg = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(ep_size=2, is_sequence_parallel=False)
+    )
+    pf0 = build_moe_prepare_finalize(moe_cfg, None, None, mgr0, False)
+    pf1 = build_moe_prepare_finalize(moe_cfg, None, None, mgr1, False)
+
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEQuantConfig,
+        FusedMoEQuantDesc,
+    )
+    from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+        TopKWeightAndReduceNoOP,
+    )
+
+    unquant_desc = FusedMoEQuantDesc(dtype=None)
+    qcfg = FusedMoEQuantConfig(
+        _a1=unquant_desc, _a2=unquant_desc, _w1=unquant_desc, _w2=unquant_desc
+    )
+    gen = torch.Generator().manual_seed(515)
+    x0 = torch.randn((4, hidden), dtype=torch.bfloat16, generator=gen)
+    x1 = torch.randn((4, hidden), dtype=torch.bfloat16, generator=gen)
+    tw0 = torch.rand((4, topk), dtype=torch.float32, generator=gen)
+    tw1 = torch.rand((4, topk), dtype=torch.float32, generator=gen)
+    # 1 peer token on rank 0 (row 2), 0 peer tokens on rank 1
+    ti0 = torch.tensor([[0, 1], [2, 3], [4, 0], [1, 2]], dtype=torch.int64)
+    ti1 = torch.tensor([[4, 5], [6, 7], [5, 6], [7, 4]], dtype=torch.int64)
+
+    p0, p1 = _run_two_ranks(
+        lambda: pf0.prepare(x0, tw0, ti0, num_experts, emap0, False, qcfg, True),
+        lambda: pf1.prepare(x1, tw1, ti1, num_experts, emap1, False, qcfg, True),
+    )
+    assert mgr0.last_peer_tokens_sent == 1
+    assert mgr1.last_peer_tokens_sent == 0
+    assert p0[0].shape[0] == 4
+    assert p1[0].shape[0] == 5
+
+    fused0 = torch.randn((4, hidden), dtype=torch.bfloat16, generator=gen)
+    fused1 = torch.randn((5, hidden), dtype=torch.bfloat16, generator=gen)
+    out0 = torch.empty_like(x0)
+    out1 = torch.empty_like(x1)
+    reducer = TopKWeightAndReduceNoOP()
+    _run_two_ranks(
+        lambda: pf0.finalize(out0, fused0, p0[4], p0[3], False, reducer),
+        lambda: pf1.finalize(out1, fused1, p1[4], p1[3], False, reducer),
+    )
+    exp0 = fused0.clone()
+    exp0[2] = exp0[2] + fused1[4]
+    assert torch.equal(out0, exp0)
+    assert torch.equal(out1, fused1[:4])

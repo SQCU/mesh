@@ -115,12 +115,18 @@ class TenancyConfig:
         if not self.ep_backend:
             backend = "none" if self.ep_size == 1 else "ag_rs_bf16"
             object.__setattr__(self, "ep_backend", backend)
-        legal = ("none",) if self.ep_size == 1 else ("ag_rs_bf16", "mesh_ipc_p2p")
+        legal = (
+            ("none",)
+            if self.ep_size == 1
+            else ("ag_rs_bf16", "mesh_ipc_p2p", "metal_rdma_ep")
+        )
         if self.ep_backend not in legal:
             raise PlacementTypeError(f"Invalid {self.ep_backend=} for {self.ep_size=}")
         if self.ipc_workspace is not None:
-            if self.ep_backend != "mesh_ipc_p2p":
-                raise PlacementTypeError("IPC workspace requires the IPC backend")
+            if self.ep_backend not in ("mesh_ipc_p2p", "metal_rdma_ep"):
+                raise PlacementTypeError(
+                    "IPC/RDMA workspace requires mesh_ipc_p2p or metal_rdma_ep"
+                )
             self.ipc_workspace.validate()
 
 

@@ -29,7 +29,7 @@ from .cluster_solver import (
     solve_cluster_plans,
 )
 from .codec_registry import CODEC_DEFINITIONS, EquivalenceWitness
-from .compiled_plan import EntrypointKind
+from .compiled_plan import CompiledOpPlan, EntrypointKind, ScopedWorkspacePlan
 from .placement_ir import (
     DeviceMesh,
     OpAlgebraicKind,
@@ -64,6 +64,7 @@ class LiftedStratum:
     rewrite: RewriteResult
     entry_refs: tuple[EntrypointRef, ...]
     workspace_bytes: int
+    workspace_slots: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -144,6 +145,7 @@ class LiftedModelGraph:
                     "layer_count": s.layer_count,
                     "applied_bisim_rules": list(s.rewrite.applied_rules),
                     "workspace_bytes": s.workspace_bytes,
+                    "workspace_slots": list(s.workspace_slots),
                     "entry_refs": [
                         {
                             "node": r.node_name,
@@ -282,6 +284,41 @@ def _build_lm_head_stratum_graph(plan: ClusterPlan) -> TypedLayerGraph:
     )
 
 
+def _serialize_workspace_slots(
+    node_name: str, ws_plan: ScopedWorkspacePlan
+) -> tuple[dict[str, Any], ...]:
+    return tuple(
+        {
+            "node": node_name,
+            "scope_id": ws_plan.scope_id,
+            "stream_key": ws_plan.stream_key,
+            "slot_id": slot.slot_id,
+            "name": (
+                slot.value_names[0] if slot.value_names else f"slot_{slot.slot_id}"
+            ),
+            "value_names": list(slot.value_names),
+            "byte_offset": slot.byte_offset,
+            "nbytes": slot.nbytes,
+            "align": slot.align,
+            "mem_scope": slot.mem_scope.value,
+        }
+        for slot in ws_plan.slots
+    )
+
+
+def _infer_ep_ipc_max_tokens(tenancy: Any, wire_codec: str) -> int:
+    ws = tenancy.ipc_workspace
+    if ws is None:
+        return 8192
+    combine_slot = next((s for s in ws.slots if "combine" in s.value_names), None)
+    if combine_slot is None or wire_codec not in CODEC_DEFINITIONS:
+        return 8192
+    codec = CODEC_DEFINITIONS[wire_codec]
+    row_bytes = (2816 + codec.block_elems - 1) // codec.block_elems * codec.block_bytes
+    denom = max(1, tenancy.ep_size - 1) * max(1, row_bytes)
+    return max(1, combine_slot.nbytes // denom)
+
+
 def lift_cluster_plan(
     model: ModelWeightSpec,
     plan: ClusterPlan,
@@ -306,10 +343,41 @@ def lift_cluster_plan(
     )
     keqv_plan.verify()
 
+    ep_plan: CompiledOpPlan | None = None
+    if plan.ep_backend == "mesh_ipc_p2p" and tenancy.ep_size == 2:
+        from .sm120_ep_ipc import build_ep_ipc_compiled_plan
+
+        ep_plan = build_ep_ipc_compiled_plan(
+            max_tokens=_infer_ep_ipc_max_tokens(tenancy, plan.wire_codec),
+            hidden_dim=2816,
+            topk=8,
+            ep_size=tenancy.ep_size,
+            wire_codec=plan.wire_codec,
+        )
+        ep_plan.verify()
+    elif plan.ep_backend == "metal_rdma_ep" and tenancy.ep_size in (2, 4):
+        from .metal_ep_rdma import build_metal_ep_rdma_compiled_plan
+
+        metal_wire = {
+            "had_int8_wire_v1": "had_int8",
+            "had_int6_wire_v1": "had_int6_pk",
+        }.get(plan.wire_codec, plan.wire_codec)
+        ep_plan = build_metal_ep_rdma_compiled_plan(
+            hidden_dim=2816,
+            topk=8,
+            ep_size=tenancy.ep_size,
+            wire_codec=metal_wire,
+        )
+        ep_plan.verify()
+
     strata: list[LiftedStratum] = []
     all_witnesses: list[EquivalenceWitness] = list(plan.witnesses)
 
-    peer_bytes = tenancy.ipc_workspace.total_bytes if tenancy.ipc_workspace else 0
+    peer_bytes = (
+        ep_plan.workspace_plan.total_bytes
+        if ep_plan is not None
+        else (tenancy.ipc_workspace.total_bytes if tenancy.ipc_workspace else 0)
+    )
     for s_name, layer_cnt, is_gl in (
         ("sliding_layers", model.num_sliding_layers, False),
         ("global_keqv_layers", model.num_global_layers, True),
@@ -319,6 +387,7 @@ def lift_cluster_plan(
         )
         rw = run_weak_bisim_rewrites(raw_g, mesh)
         refs: list[EntrypointRef] = []
+        stratum_slots: list[dict[str, Any]] = []
         ws_bytes = 0
         for node in rw.graph.nodes:
             if node.op_kind == OpAlgebraicKind.PAGED_ATTENTION:
@@ -338,22 +407,40 @@ def lift_cluster_plan(
                         w_b,
                     )
                 )
+                if is_gl:
+                    stratum_slots.extend(
+                        _serialize_workspace_slots(node.name, keqv_plan.workspace_plan)
+                    )
                 ws_bytes = max(ws_bytes, w_b)
             elif node.op_kind == OpAlgebraicKind.MOE_BLOCK:
-                w_b = 16 * 1024 * 1024
-                refs.append(
-                    EntrypointRef(
-                        node.name,
-                        EntrypointKind.COMPILED_OP_PLAN,
-                        f"moe_ep{tenancy.ep_size}",
-                        (
-                            f"moe:ep{tenancy.ep_size}:{plan.ep_backend}:"
-                            f"w={plan.wire_codec}"
-                        ),
-                        w_b + peer_bytes,
+                if ep_plan is not None:
+                    refs.append(
+                        EntrypointRef(
+                            node.name,
+                            EntrypointKind.COMPILED_OP_PLAN,
+                            ep_plan.op_kind,
+                            ep_plan.plan_digest(),
+                            ep_plan.workspace_plan.total_bytes,
+                        )
                     )
-                )
-                ws_bytes = max(ws_bytes, w_b)
+                    stratum_slots.extend(
+                        _serialize_workspace_slots(node.name, ep_plan.workspace_plan)
+                    )
+                else:
+                    w_b = 16 * 1024 * 1024
+                    refs.append(
+                        EntrypointRef(
+                            node.name,
+                            EntrypointKind.COMPILED_OP_PLAN,
+                            f"moe_ep{tenancy.ep_size}",
+                            (
+                                f"moe:ep{tenancy.ep_size}:{plan.ep_backend}:"
+                                f"w={plan.wire_codec}"
+                            ),
+                            w_b + peer_bytes,
+                        )
+                    )
+                    ws_bytes = max(ws_bytes, w_b)
             else:
                 refs.append(
                     EntrypointRef(
@@ -366,7 +453,14 @@ def lift_cluster_plan(
                 )
         # Peer handles stay bound while attention reuses the transient arena.
         strata.append(
-            LiftedStratum(s_name, layer_cnt, rw, tuple(refs), ws_bytes + peer_bytes)
+            LiftedStratum(
+                s_name,
+                layer_cnt,
+                rw,
+                tuple(refs),
+                ws_bytes + peer_bytes,
+                tuple(stratum_slots),
+            )
         )
 
     # LM Head stratum (Entry B <8 bpe TC head + Tier-1 commuted SoftCap)
@@ -414,6 +508,25 @@ def _lift_fx_operands(fx_node: Any) -> tuple[tuple[str, ...], tuple, dict]:
     return tuple(names), args, kwargs
 
 
+def _resolve_fx_op_name(target: Any) -> tuple[str, str, str]:
+    schema = getattr(target, "_schema", None)
+    if schema is not None:
+        full = str(schema.name)
+        if "::" in full:
+            ns, op = full.split("::", 1)
+            return ns.lower(), op.lower(), full.lower()
+        return "", full.lower(), full.lower()
+    qname = getattr(target, "_qualified_op_name", None)
+    if isinstance(qname, str) and "::" in qname:
+        ns, op = qname.split("::", 1)
+        return ns.lower(), op.lower(), qname.lower()
+    raw = str(getattr(target, "__name__", str(target))).lower()
+    if "::" in raw:
+        ns, op = raw.split("::", 1)
+        return ns, op, raw
+    return "", raw, raw
+
+
 def lift_fx_graph_module(
     gm: Any,
     mesh: DeviceMesh,
@@ -425,7 +538,10 @@ def lift_fx_graph_module(
     """Lift a live PyTorch ``fx.GraphModule`` into a coarse ``TypedLayerGraph``.
 
     Recognizes FX nodes for linear/mm, rms_norm, add (residual), softcap,
-    ``unified_attention_with_output`` (Entry B), and ``fused_moe`` (Entry B).
+    ``unified_attention_with_output`` (Entry B), ``fused_moe`` (Entry B), and
+    canonical ``mesh::*`` custom ops (``wcodec_linear``, ``block_split_linear``,
+    ``moe_routed_wcodec``, ``paged_mixed_attention``,
+    ``router_subspace_allreduce``, ``parallel_fork``, ``parallel_join``).
     """
     dp_place = (
         PlacementSpec.shard(0, *dp_axes) if dp_axes else PlacementSpec.replicated()
@@ -462,23 +578,30 @@ def lift_fx_graph_module(
             target = fx_node.target
             if fx_node.op == "call_module":
                 target = type(gm.get_submodule(target))
-            schema = getattr(target, "_schema", None)
-            op = (
-                schema.name.split("::")[-1]
-                if schema
-                else getattr(target, "__name__", str(target))
-            ).lower()
+            op_ns, op, canonical_op = _resolve_fx_op_name(target)
             in_names, args, kwargs = _lift_fx_operands(fx_node)
-            if "attention" in op:
+            if op == "paged_mixed_attention" or "attention" in op or "sdpa" in op:
                 op_k = OpAlgebraicKind.PAGED_ATTENTION
-            elif "moe" in op:
+            elif op == "kv_compressed_store":
+                op_k = OpAlgebraicKind.KV_STORE_SEAL
+            elif op == "moe_routed_wcodec" or "moe" in op:
                 op_k = OpAlgebraicKind.MOE_BLOCK
-            elif "norm" in op or "softmax" in op:
+            elif (
+                op in ("router_subspace_allreduce", "all_reduce_sum", "all_reduce")
+                or "norm" in op
+                or "softmax" in op
+            ):
                 op_k = OpAlgebraicKind.ROW_REDUCE_NONLINEAR
-            elif op.endswith("linear") or op in {"mm", "bmm", "matmul", "addmm"}:
+            elif (
+                op in ("wcodec_linear", "block_split_linear")
+                or op.endswith("linear")
+                or op in {"mm", "bmm", "matmul", "addmm"}
+            ):
                 op_k = OpAlgebraicKind.CONTRACTION
-            elif op in {"add", "__add__", "iadd"}:
+            elif op in {"add", "__add__", "iadd", "parallel_join"}:
                 op_k = OpAlgebraicKind.RESIDUAL_ADD
+            elif op == "parallel_fork":
+                op_k = OpAlgebraicKind.ROW_LOCAL_NONLINEAR
             else:
                 op_k = OpAlgebraicKind.ROW_LOCAL_NONLINEAR
 
@@ -497,6 +620,32 @@ def lift_fx_graph_module(
                     layout = replace(
                         layout, reduction=ReductionState.partial_sum(*tp_axes)
                     )
+            node_attrs: dict[str, Any] = {
+                "target": op,
+                "args": args,
+                "kwargs": kwargs,
+            }
+            if op_ns:
+                node_attrs["namespace"] = op_ns
+            if "::" in canonical_op:
+                node_attrs["canonical_op"] = canonical_op
+            if op == "parallel_fork":
+                node_attrs["is_parallel_fork"] = True
+            elif op == "parallel_join":
+                node_attrs["is_parallel_join"] = True
+            elif op in ("router_subspace_allreduce", "all_reduce_sum", "all_reduce"):
+                node_attrs["is_collective"] = True
+
+            top_k_val = 8
+            if op == "moe_routed_wcodec":
+                raw_k = (
+                    fx_node.kwargs.get("top_k")
+                    if "top_k" in fx_node.kwargs
+                    else (fx_node.args[7] if len(fx_node.args) > 7 else 8)
+                )
+                if isinstance(raw_k, int) and not isinstance(raw_k, bool):
+                    top_k_val = raw_k
+
             nodes.append(
                 TypedIRNode(
                     name=fx_node.name,
@@ -508,7 +657,8 @@ def lift_fx_graph_module(
                         for n in in_names
                     ),
                     out_type=layout,
-                    attrs={"target": op, "args": args, "kwargs": kwargs},
+                    top_k=top_k_val,
+                    attrs=node_attrs,
                 )
             )
             values[fx_node.name] = layout

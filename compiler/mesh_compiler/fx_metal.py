@@ -5,7 +5,8 @@
 from __future__ import annotations
 
 import ctypes as C
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import json
 import math
 import os
 import pathlib
@@ -15,6 +16,17 @@ import torch
 import torch.fx as fx
 from torch.export.graph_signature import InputKind
 
+from . import graph_solver
+from .cluster_solver import RuntimeCapabilityMatrix
+from .metal_ep_rdma import (
+    METAL_EP_BACKEND,
+    METAL_EP_TRANSPORT,
+    MetalEpRdmaError,
+    MetalRdmaEpLoweringSpec,
+    build_metal_ep_rdma_compiled_plan,
+    emit_metal_ep_rdma_ops,
+    verify_metal_bundle_attestation,
+)
 from .numerics_ir import (
     AS5_HARDWARE_REGISTRIES,
     AS5_M5_ULTRA_REGISTRY,
@@ -55,6 +67,8 @@ from .numerics_ir import (
     MG_OP_CROSSING_SUM_SCONV,
     MG_OP_ELEMENTWISE,
     MG_OP_EMBEDDING,
+    MG_OP_EP_RDMA_COMBINE,
+    MG_OP_EP_RDMA_DISPATCH,
     MG_OP_GATE_UP_ACT,
     MG_OP_HEAD_NORM_ROPE,
     MG_OP_INKLING2_QKVR_PREP,
@@ -83,6 +97,7 @@ from .numerics_ir import (
     MG_WIRE_BF16,
     MG_WIRE_F32,
     MG_WIRE_GATHER,
+    MG_WIRE_HAD6_PK,
     MG_WIRE_HAD8,
     MG_WIRE_HAD8_GATHER,
     MeshIRGraph,
@@ -103,6 +118,8 @@ WIRE_MODE_MAP = {
     "gather": MG_WIRE_GATHER,
     "had8": MG_WIRE_HAD8,
     "had8g": MG_WIRE_HAD8_GATHER,
+    "had_int8": MG_WIRE_HAD8_GATHER,
+    "had_int6_pk": MG_WIRE_HAD6_PK,
     "auto": MG_WIRE_AUTO,
 }
 
@@ -1405,6 +1422,10 @@ def load_libmesh_graph(path: str | pathlib.Path | None = None) -> C.CDLL:
     lib.mesh_graph_buffer_ptr.restype = C.c_void_p
     lib.mesh_graph_add_crossing.argtypes = [C.c_void_p, C.c_uint32, C.c_uint32, C.c_int, C.c_int]
     lib.mesh_graph_add_crossing.restype = C.c_int
+    lib.mesh_graph_is_supported_op.argtypes = [C.c_uint32]
+    lib.mesh_graph_is_supported_op.restype = C.c_int
+    lib.mesh_graph_validate_op.argtypes = [C.POINTER(MeshGraphOpStruct)]
+    lib.mesh_graph_validate_op.restype = C.c_int
     lib.mesh_graph_add_op.argtypes = [C.c_void_p, C.POINTER(MeshGraphOpStruct)]
     lib.mesh_graph_add_op.restype = C.c_int
     lib.mesh_graph_compile.argtypes = [C.c_void_p]
@@ -1430,6 +1451,245 @@ def load_libmesh_graph(path: str | pathlib.Path | None = None) -> C.CDLL:
         ]
         lib.mesh_graph_stats.restype = C.c_uint32
     return lib
+
+
+@dataclass(frozen=True)
+class MetalGraphEpSpec(MetalRdmaEpLoweringSpec):
+    """Native crossings use logical BF16 elements, including per-row FWHT padding."""
+
+    max_tokens: int
+    hidden_dim: int
+    topk: int
+
+
+def _native_ep_spec(spec, max_tokens, hidden_dim, topk):
+    crossings = {}
+    for name in ("dispatch_crossing", "combine_crossing"):
+        crossing = getattr(spec, name)
+        if spec.wire_codec == "had_int6_pk" and crossing.esize == 1:
+            crossing = replace(
+                crossing,
+                n_elems=crossing.n_elems // 52 * 64,
+                esize=2,
+                wire_mode=MG_WIRE_HAD6_PK,
+            )
+        crossings[name] = crossing
+    return MetalGraphEpSpec(
+        **vars(replace(spec, **crossings)),
+        max_tokens=max_tokens,
+        hidden_dim=hidden_dim,
+        topk=topk,
+    )
+
+
+def _metal_graph_ep_spec(plan, concurrent_groups, topology):
+    spec = emit_metal_ep_rdma_ops(
+        plan, concurrent_groups=concurrent_groups, topology=topology
+    )
+    attrs = plan.ir_graph.nodes[0].attrs
+    return _native_ep_spec(
+        spec, attrs["max_tokens"], attrs["hidden_dim"], attrs["topk"]
+    )
+
+
+@dataclass(frozen=True)
+class NativeMetalEp:
+    spec: MetalGraphEpSpec
+    buffers: dict[str, int]
+    ops: tuple[MeshGraphOpStruct, ...]
+
+
+def lower_metal_ep_rdma_plan_to_graph(
+    graph_handle,
+    plan,
+    *,
+    concurrent_groups=(),
+    topology=None,
+    wire_codec=None,
+    operand_shape=None,
+    rank_tokens=None,
+    buffers=None,
+    emit_local_experts=None,
+    lib=None,
+) -> NativeMetalEp:
+    """Append dispatch and combine to an uncompiled graph.
+
+    Supply existing tensor buffer IDs by plan name, or use the returned shared
+    buffers. The optional expert emitter receives these IDs between the two ops
+    and writes partial_out. rank_tokens binds contiguous, possibly empty token
+    shards. By default the bucket divides its capacity evenly, assigning the
+    remainder to the lowest ranks. An upstream lowering spec
+    without tensor shapes also needs operand_shape=(max_tokens, hidden_dim, topk).
+    """
+    if isinstance(plan, MetalRdmaEpLoweringSpec):
+        if concurrent_groups or topology is not None:
+            raise ValueError("The supplied spec already binds topology and events")
+        if isinstance(plan, MetalGraphEpSpec):
+            spec = plan
+        elif operand_shape is not None:
+            spec = _native_ep_spec(plan, *operand_shape)
+        else:
+            raise ValueError("The crossing descriptor needs operand_shape")
+    else:
+        spec = _metal_graph_ep_spec(plan, concurrent_groups, topology)
+    if wire_codec is not None and wire_codec != spec.wire_codec:
+        raise MetalEpRdmaError(
+            f"Runtime wire_codec={wire_codec!r} mismatches plan {spec.wire_codec!r}"
+        )
+    if not graph_handle:
+        raise ValueError("Expected a live mesh_graph handle")
+    mode = {
+        "bf16": MG_WIRE_GATHER,
+        "had_int8": MG_WIRE_HAD8_GATHER,
+        "had_int6_pk": MG_WIRE_HAD6_PK,
+    }.get(spec.wire_codec)
+    if spec.transport != METAL_EP_TRANSPORT or mode is None:
+        raise MetalEpRdmaError("Expected /mesh0 and an admitted EP wire codec")
+    width = spec.hidden_dim
+    if spec.wire_codec != "bf16":
+        width = (width + 63) // 64 * 64
+    for crossing in (spec.dispatch_crossing, spec.combine_crossing):
+        if (
+            min(spec.max_tokens, spec.hidden_dim, spec.topk) <= 0
+            or crossing.wire_codec != spec.wire_codec
+            or crossing.wire_mode != mode
+            or crossing.n_elems != spec.max_tokens * width
+            or crossing.n_elems > 0xFFFFFFFF
+            or spec.topk > 0xFFFFFFFF // 12
+        ):
+            raise MetalEpRdmaError("EP operand shape does not fit the native crossing")
+    lib = lib or load_libmesh_graph()
+    ids = dict(buffers or {})
+
+    def checked(result, operation):
+        if result < 0:
+            raise MetalEpRdmaError(f"{operation} failed with rc={result}")
+        return result
+
+    def allocate(name, args):
+        if name not in ids:
+            ids[name] = checked(
+                lib.mesh_graph_add_buffer(graph_handle, *args), f"add_buffer({name})"
+            )
+
+    if rank_tokens is not None:
+        counts = tuple(rank_tokens)
+        if (
+            len(counts) != spec.ep_size
+            or any(type(n) is not int or n < 0 for n in counts)
+            or sum(counts) > spec.max_tokens
+        ):
+            raise MetalEpRdmaError(
+                "rank_tokens must fit the EP group and token capacity"
+            )
+        raw = (C.c_uint32 * len(counts))(*counts)
+        if "rank_tokens" in ids:
+            raise ValueError("Supply rank_tokens as counts or a buffer ID")
+        allocate("rank_tokens", (C.sizeof(raw), MG_BUF_WEIGHT, raw, -1, 0))
+    for slot in spec.buffers:
+        allocate(slot.name, slot.as_mesh_graph_add_buffer_args())
+    for name, width in (
+        ("a1q", spec.hidden_dim * 2),
+        ("dispatched_a1q", spec.hidden_dim * 2),
+        ("topk_weights", spec.topk * 4),
+        ("dispatched_topk_weights", spec.topk * 4),
+        ("topk_ids", spec.topk * 8),
+        ("dispatched_topk_ids", spec.topk * 8),
+        ("partial_out", spec.hidden_dim * 2),
+        ("combined_out", spec.hidden_dim * 2),
+    ):
+        allocate(name, (spec.max_tokens * width, MG_BUF_STATE, None, -1, 0))
+
+    concurrent = any(e.kind == "concurrent_fork" for e in spec.shared_events)
+    ops = []
+    for crossing in (spec.dispatch_crossing, spec.combine_crossing):
+        dispatch = crossing.phase == "dispatch"
+        if not dispatch and emit_local_experts is not None:
+            emit_local_experts(graph_handle, ids)
+        args = crossing.as_mesh_graph_add_crossing_args()
+        cid = checked(lib.mesh_graph_add_crossing(graph_handle, *args), "add_crossing")
+        st = MeshGraphOpStruct()
+        st.kind = MG_OP_EP_RDMA_DISPATCH if dispatch else MG_OP_EP_RDMA_COMBINE
+        st.dtype = MG_DTYPE_BF16
+        st.in_buf[:] = [-1] * len(st.in_buf)
+        st.out_buf[:] = [-1] * len(st.out_buf)
+        if dispatch:
+            st.in_buf[:3] = [ids[k] for k in ("a1q", "topk_weights", "topk_ids")]
+            st.out_buf[:3] = [
+                ids["dispatched_a1q"],
+                ids["dispatched_topk_weights"],
+                ids["dispatched_topk_ids"],
+            ]
+        else:
+            st.in_buf[0], st.out_buf[0] = ids["partial_out"], ids["combined_out"]
+        st.in_buf[3:5] = [ids[f"{crossing.phase}_buf"], ids["doorbell_buf"]]
+        st.in_buf[5] = ids.get("rank_tokens", -1)
+        st.u[:7] = (
+            cid,
+            spec.max_tokens,
+            spec.hidden_dim,
+            spec.topk,
+            crossing.wire_mode,
+            concurrent,
+            spec.ep_size,
+        )
+        checked(lib.mesh_graph_add_op(graph_handle, C.byref(st)), "add_op")
+        ops.append(st)
+    return NativeMetalEp(spec, ids, tuple(ops))
+
+
+@dataclass(frozen=True)
+class BucketedMetalPlan(graph_solver.BucketedIRSolution):
+    ep_lowerings: dict[str, dict[str, MetalGraphEpSpec]]
+
+
+def compile_bucketed_metal_plan(
+    graph,
+    mesh,
+    regimes,
+    *,
+    vram_budget_bytes=None,
+    capabilities=None,
+    quality_contract=None,
+    resident_ep_axes=None,
+) -> BucketedMetalPlan:
+    """Realize each solver-selected Metal EP node at its bucket's token extent."""
+    regimes = tuple(regimes)
+    solution = graph_solver.solve_bucketed_ir_graph(
+        graph,
+        mesh,
+        regimes,
+        vram_budget_bytes=(
+            mesh.vram_bytes_per_rank if vram_budget_bytes is None else vram_budget_bytes
+        ),
+        capabilities=capabilities or RuntimeCapabilityMatrix(allow_metal_rdma_ep=True),
+        quality_contract=quality_contract,
+        resident_ep_axes=resident_ep_axes,
+    )
+    specs = {}
+    for regime in regimes:
+        solved = solution.buckets[regime.name]
+        specs[regime.name] = bucket = {}
+        for node in solved.lowered_graph.nodes:
+            if node.attrs.get("ep_backend") != METAL_EP_BACKEND:
+                continue
+            ep = node.attrs["ep_axes"]
+            outer = tuple(a for a in node.attrs["dp_axes"] if a not in ep)
+            rows = math.ceil(regime.batch_seqs * mesh.max_share_for_axes(outer))
+            width = math.prod(
+                graph_solver._extent(d, regime, node.attrs)
+                for d in node.in_types[0].shape[1:]
+            )
+            plan = build_metal_ep_rdma_compiled_plan(
+                max_tokens=rows * regime.query_tokens_per_seq,
+                hidden_dim=width,
+                topk=node.top_k,
+                ep_size=mesh.group_size(ep),
+                wire_codec=node.wire_codec,
+            )
+            groups = tuple(g for g in solved.concurrent_groups if node.name in g)
+            bucket[node.name] = _metal_graph_ep_spec(plan, groups, mesh.topology)
+    return BucketedMetalPlan(**vars(solution), ep_lowerings=specs)
 
 
 def _torch_to_mg_dtype(dt: torch.dtype) -> int:
@@ -3045,6 +3305,8 @@ def compile_fx_to_metal(
     rank: int = 0,
     comm_id: str = "",
     wire_mode: str | None = None,
+    cluster_plan_bundle_path: str | None = None,
+    transport: str = METAL_EP_TRANSPORT,
     max_decode_steps: int = 128,
     shared_buffers: dict[str, tuple[CompiledFXMetal, str]] | None = None,
     weight_loader: Any | None = None,
@@ -3056,6 +3318,24 @@ def compile_fx_to_metal(
 ) -> CompiledFXMetal:
     """Compile a torch.export.ExportedProgram end-to-end into ONE single native Metal command buffer."""
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
+    if cluster_plan_bundle_path is not None:
+        try:
+            bundle = json.loads(pathlib.Path(cluster_plan_bundle_path).read_bytes())
+        except (OSError, ValueError) as exc:
+            raise MetalEpRdmaError(f"Unable to read Metal plan bundle: {exc}") from exc
+        attestation = verify_metal_bundle_attestation(
+            bundle,
+            world_size=world_size,
+            transport=transport,
+            wire_mode=None if wm_str == "auto" else wm_str,
+        )
+        for section in (bundle, bundle["mesh"], bundle["parallelism"]):
+            if section.get("transport", transport) != transport:
+                raise MetalEpRdmaError("Bundle transport must match /mesh0")
+        if wm_str == "auto" or wm_str not in WIRE_MODE_MAP:
+            wm_str = attestation["normalized_wire_codec"]
+    elif transport != METAL_EP_TRANSPORT:
+        raise MetalEpRdmaError("Metal RDMA graphs require /mesh0 transport")
     wm_int = WIRE_MODE_MAP[wm_str]
     lib = load_libmesh_graph(lib_path)
     handle = lib.mesh_graph_create(int(world_size), int(rank), comm_id.encode("utf-8"), int(wm_int))
@@ -3220,6 +3500,9 @@ def compile_fx_to_metal(
         if op.crossing_spec is not None and world_size > 1:
             n_el, esz, wm, is_arg = op.crossing_spec
             cid = lib.mesh_graph_add_crossing(handle, int(n_el), int(esz), int(wm), int(is_arg))
+            if cid < 0:
+                lib.mesh_graph_destroy(handle)
+                raise RuntimeError(f"mesh_graph_add_crossing failed with rc={cid}")
             last_cid = cid
             crossing_count += 1
             if op.kind == MG_OP_LINEAR_PUBLISH:
@@ -3246,7 +3529,10 @@ def compile_fx_to_metal(
             st.u[k] = op.u[k]
         for k in range(4):
             st.f[k] = op.f[k]
-        lib.mesh_graph_add_op(handle, C.byref(st))
+        rc = lib.mesh_graph_add_op(handle, C.byref(st))
+        if rc < 0:
+            lib.mesh_graph_destroy(handle)
+            raise RuntimeError(f"mesh_graph_add_op({op.kind}) failed with rc={rc}")
 
     rc = lib.mesh_graph_compile(handle)
     if rc != 0:
