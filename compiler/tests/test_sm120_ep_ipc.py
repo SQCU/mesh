@@ -369,12 +369,17 @@ def test_fail_closed_invalid_ep_size_wire_codec_capacity_and_missing_lib(
         build_moe_prepare_finalize(
             None, None, None, mgr0, False, bundle_digest="1111222233334444"
         )
+    # Exceeding staging window max_tokens fails closed during CUDA graph capture
+    # (eager execution transparently strip-mines across tile_rows).
+    mgr0._backend = "cuda"  # type: ignore[assignment]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     with pytest.raises(EpIpcPlanError, match="max_tokens"):
         mgr0.dispatch(
             torch.zeros((3, 16), dtype=torch.bfloat16),
             torch.zeros((3, 2), dtype=torch.float32),
             torch.zeros((3, 2), dtype=torch.int64),
         )
+    mgr0._backend = "cpu_sim"  # type: ignore[assignment]
 
     for bad_flag in ("auto", 1, 0):
         with pytest.raises((EpIpcPlanError, NoFeasiblePlanError, ValueError)):
@@ -1555,3 +1560,236 @@ def test_had6_pk_bf16_dispatch_threshold_snr_and_cuda_zero_alloc(
     assert (wait_args[0][1] - mgr0._local_dispatch_ptr) % 256 == 0
     mgr0.destroy()
     mgr1.destroy()
+
+
+@pytest.mark.parametrize("wire_codec", ["bf16", "had_int6_pk", "had_int8"])
+def test_ep_ipc_strip_mines_beyond_tile_window(wire_codec: str) -> None:
+    """Eager dispatch+combine strip-mines total_m > tile_rows bit-identically."""
+    torch.manual_seed(20261130)
+    sizes = [13, 11]
+    total_m = sum(sizes)
+    tile_rows = 8
+    hidden = 128
+    topk = 4
+    # Threshold between 1 chunk (4 rows) and full rank tensor (11 rows) to verify
+    # codec selection uses logical tensor bytes, not per-chunk bytes.
+    min_compress = 6 * hidden * 2
+
+    x0 = torch.randn((sizes[0], hidden), dtype=torch.bfloat16)
+    x1 = torch.randn((sizes[1], hidden), dtype=torch.bfloat16)
+    w0 = torch.rand((sizes[0], topk), dtype=torch.float32)
+    w1 = torch.rand((sizes[1], topk), dtype=torch.float32)
+    i0 = torch.randint(0, 8, (sizes[0], topk), dtype=torch.int64)
+    i1 = torch.randint(0, 8, (sizes[1], topk), dtype=torch.int64)
+    emap0 = torch.tensor([0, 1, 2, 3, -1, -1, -1, -1], dtype=torch.int32)
+    emap1 = torch.tensor([-1, -1, -1, -1, 0, 1, 2, 3], dtype=torch.int32)
+
+    # Single-shot reference (tile_rows >= total_m)
+    ref0, ref1 = MeshIpcP2pEpAll2AllManager.create_cpu_pair(
+        ep_size=2,
+        wire_codec=wire_codec,
+        min_compress_bytes=min_compress,
+        max_tokens=total_m + 8,
+        max_hidden_bytes=hidden * 2,
+        dp_world_size=2,
+        enable_peer_compaction=False,
+        dispatch_had6_min_m=1,
+        sizes_provider=lambda _n: list(sizes),
+    )
+    # Strip-mined manager (tile_rows = 8 -> total_m = 24 = 3x tile_rows)
+    sm0, sm1 = MeshIpcP2pEpAll2AllManager.create_cpu_pair(
+        ep_size=2,
+        wire_codec=wire_codec,
+        min_compress_bytes=min_compress,
+        max_tokens=tile_rows,
+        max_hidden_bytes=hidden * 2,
+        dp_world_size=2,
+        enable_peer_compaction=True,  # Must be disabled on strip-mined chunks
+        dispatch_had6_min_m=1,
+        sizes_provider=lambda _n: list(sizes),
+    )
+    assert sm0.tile_rows == tile_rows
+
+    (r_hs0, r_w0, r_i0), (r_hs1, r_w1, r_i1) = _run_two_ranks(
+        lambda: ref0.dispatch(x0, w0, i0),
+        lambda: ref1.dispatch(x1, w1, i1),
+    )
+    (s_hs0, s_w0, s_i0), (s_hs1, s_w1, s_i1) = _run_two_ranks(
+        lambda: sm0.dispatch(x0, w0, i0, expert_map=emap0),
+        lambda: sm1.dispatch(x1, w1, i1, expert_map=emap1),
+    )
+    assert sm0._active_compaction is None
+    assert sm1._active_compaction is None
+    assert torch.equal(s_hs0, r_hs0)
+    assert torch.equal(s_hs1, r_hs1)
+    assert torch.equal(s_w0, r_w0)
+    assert torch.equal(s_w1, r_w1)
+    assert torch.equal(s_i0, r_i0)
+    assert torch.equal(s_i1, r_i1)
+    assert sm0.last_dispatch_codec_used == ref0.last_dispatch_codec_used
+    assert sm1.last_dispatch_codec_used == ref1.last_dispatch_codec_used
+
+    # Combine parity across asymmetric (13, 11) partials
+    moe_out0 = torch.randn((total_m, hidden), dtype=torch.bfloat16)
+    moe_out1 = torch.randn((total_m, hidden), dtype=torch.bfloat16)
+    rc0, rc1 = _run_two_ranks(
+        lambda: ref0.combine(moe_out0),
+        lambda: ref1.combine(moe_out1),
+    )
+    sc0, sc1 = _run_two_ranks(
+        lambda: sm0.combine(moe_out0),
+        lambda: sm1.combine(moe_out1),
+    )
+    assert torch.equal(sc0, rc0)
+    assert torch.equal(sc1, rc1)
+    assert sm0.last_combine_codec_used == ref0.last_combine_codec_used
+    assert sm1.last_combine_codec_used == ref1.last_combine_codec_used
+    assert sm0.last_combine_wire_bytes == ref0.last_combine_wire_bytes
+    assert sm1.last_combine_wire_bytes == ref1.last_combine_wire_bytes
+
+    for m in (ref0, ref1, sm0, sm1):
+        m.destroy()
+
+
+def test_build_all2all_manager_hidden_size_and_default_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """build_all2all_manager defaults to 16384B and scales with hidden_size."""
+    captured: list[dict[str, Any]] = []
+
+    def _fake_init(self, *args, **kwargs):
+        captured.append(kwargs)
+
+    monkeypatch.setattr(MeshIpcP2pEpAll2AllManager, "__init__", _fake_init)
+    build_all2all_manager(None, None, None, None)
+    assert captured[-1]["max_hidden_bytes"] == 16384
+
+    build_all2all_manager(None, None, None, None, hidden_size=8192)
+    assert captured[-1]["max_hidden_bytes"] == 16384
+
+    build_all2all_manager(None, None, None, None, hidden_size=12288)
+    assert captured[-1]["max_hidden_bytes"] == 24576
+
+
+def test_sm120_kv_codec_lib_grid_y_bounded() -> None:
+    """Static contract: no unbounded seq_len/num_tiles in CUDA grid.y."""
+    cu_path = Path("/Users/mdot/sm120-chudlets/fabric/src/sm120_kv_codec_lib.cu")
+    if not cu_path.exists():
+        pytest.skip("sm120-chudlets checkout not present")
+    src = cu_path.read_text()
+    assert "dim3 grid(num_reqs * n_kv_heads, max_seq_len);" not in src
+    assert "dim3 grid(B_draft * G4_H_KV, num_tiles);" not in src
+    assert "(max_q_len + TILE_Q - 1) / TILE_Q);" not in src
+    assert "for (int pos = blockIdx.y; pos < slen; pos += gridDim.y)" in src
+    assert "for (int tile = blockIdx.y; tile < num_tiles; tile += gridDim.y)" in src
+    assert (
+        "for (int q0 = blockIdx.y * TILE_Q; q0 < q_len; q0 += gridDim.y * TILE_Q)"
+        in src
+    )
+
+
+def test_inkling2_mtp_hybrid_ring_and_dynamic_kv_growth() -> None:
+    """Local layers stay O(sliding_window); global layers grow without 2048 wall."""
+    from mesh_compiler.inkling2_draft import (
+        Inkling2MTPConfig,
+        Inkling2MTPDrafter,
+        _resolve_mtp_kv_capacities,
+    )
+
+    cfg = Inkling2MTPConfig.from_dicts(
+        {
+            "hidden_size": 128,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "intermediate_size": 256,
+            "local_layer_ids": [0, 2],
+            "sliding_window_size": 1024,
+            "block_size": 8,
+            "target_layer_ids": [1, 2],
+        },
+        {"vocab_size": 1000, "max_position_embeddings": 131072},
+    )
+    assert cfg.model_max_length == 131072
+    local_cap, global_cap = _resolve_mtp_kv_capacities(cfg, eff_block_size=8)
+    assert local_cap == 1024 + 8
+    assert global_cap == 8192 + 8
+
+    # Synthetic drafter verifying on-demand dynamic growth past initial max_seq
+    class _FakeGraph:
+        def __init__(self, max_seq: int) -> None:
+            self.closed = False
+            self._state_meta = {
+                "k_caches": (0, (1, 1, 2, max_seq, 32)),
+                "v_caches": (0, (1, 1, 2, max_seq, 32)),
+                "k_local_caches": (0, (2, 1, 2, local_cap, 32)),
+                "v_local_caches": (0, (2, 1, 2, local_cap, 32)),
+            }
+            self._bufs = {
+                k: torch.zeros(shape, dtype=torch.bfloat16)
+                for k, (_, shape) in self._state_meta.items()
+            }
+
+        def state_view(self, name: str) -> torch.Tensor:
+            return self._bufs[name]
+
+        def close(self) -> None:
+            self.closed = True
+
+    grows: list[int] = []
+
+    def _grow(new_max: int, old: Inkling2MTPDrafter):
+        grows.append(new_max)
+        ng = _FakeGraph(new_max)
+        ng.state_view("k_caches")[:, :, :, : old.max_seq, :].copy_(
+            old.ctx_step.state_view("k_caches")
+        )
+        return ng, None, _FakeGraph(new_max), None, None
+
+    g0_ctx = _FakeGraph(64)
+    g0_blk = _FakeGraph(64)
+    g0_ctx.state_view("k_caches")[0, 0, 0, 10, 0] = 3.5
+    drafter = Inkling2MTPDrafter(
+        cfg,
+        ctx_step=g0_ctx,  # type: ignore[arg-type]
+        ctx_chunk_step=None,
+        block_step=g0_blk,  # type: ignore[arg-type]
+        markov_head=None,
+        max_seq=64,
+        eff_block_size=8,
+        ctx_chunk=1,
+        weight_codec=None,  # type: ignore[arg-type]
+        local_ring_cap=local_cap,
+        grow_kv_fn=_grow,
+    )
+    assert drafter.n_local_layers == 2
+    assert drafter.n_global_layers == 1
+    drafter.ensure_kv_capacity(3000)
+    assert drafter.max_seq >= 3008
+    assert grows == [3008]
+    assert g0_ctx.closed and g0_blk.closed
+    assert float(drafter.ctx_step.state_view("k_caches")[0, 0, 0, 10, 0]) == 3.5
+
+    # Local-only config needs zero growth at arbitrary sequence lengths
+    cfg_local_only = Inkling2MTPConfig(
+        num_hidden_layers=2,
+        local_layer_ids=(0, 1),
+        sliding_window_size=64,
+    )
+    g_loc = _FakeGraph(1)
+    d_loc = Inkling2MTPDrafter(
+        cfg_local_only,
+        ctx_step=g_loc,  # type: ignore[arg-type]
+        ctx_chunk_step=None,
+        block_step=g_loc,  # type: ignore[arg-type]
+        markov_head=None,
+        max_seq=1,
+        eff_block_size=8,
+        ctx_chunk=1,
+        weight_codec=None,  # type: ignore[arg-type]
+        local_ring_cap=72,
+        grow_kv_fn=None,
+    )
+    d_loc.ensure_kv_capacity(1_000_000)
+    assert d_loc.max_seq == 1

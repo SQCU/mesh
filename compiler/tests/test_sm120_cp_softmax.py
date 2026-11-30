@@ -612,3 +612,119 @@ def test_mesh_ipc_cp_softmax_reducer_had6_pk_wire_and_cuda_bindings(
 
     r0.destroy()
     r1.destroy()
+
+
+@pytest.mark.parametrize("wire_codec", ["bf16", "had_int6_pk"])
+@pytest.mark.parametrize("reduce_scatter_heads", [False, True])
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_cp_softmax_strip_mines_beyond_tile_window(
+    wire_codec: str,
+    reduce_scatter_heads: bool,
+    return_lse: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B > tile_batch strip-mines bit-identically across AR/RS, return_lse, -inf."""
+    torch.manual_seed(20261130)
+    tile_batch = 4
+    batch = 11
+    num_heads = 8
+    head_dim = 128
+    h_out = num_heads // 2 if reduce_scatter_heads else num_heads
+    # Threshold between 1 tile (4 * h_out rows) and full batch (11 * h_out rows)
+    # so had_int6_pk must be decided on logical batch size, not per-tile size.
+    min_compress = 6 * h_out * head_dim * 2
+
+    o0 = torch.randn((batch, num_heads, head_dim), dtype=torch.bfloat16)
+    o1 = torch.randn((batch, num_heads, head_dim), dtype=torch.bfloat16)
+    lse0 = torch.randn((batch, num_heads), dtype=torch.float32) * 2.0 + 1.0
+    lse1 = torch.randn((batch, num_heads), dtype=torch.float32) * 2.0 + 1.0
+
+    # Inject empty -inf partitions across chunk boundaries + poisoned outputs
+    lse0[0, :] = -math.inf
+    o0[0, :, :] = float("nan")
+    lse0[5, :] = -math.inf
+    lse1[3, :] = -math.inf
+    o1[3, :, :] = float("nan")
+    lse1[9, :] = -math.inf
+    lse0[10, :] = -math.inf
+    lse1[10, :] = -math.inf
+
+    ref0, ref1 = MeshIpcCpSoftmaxReducer.create_cpu_pair(
+        num_heads=num_heads,
+        head_dim=head_dim,
+        max_batch=batch + 4,
+        wire_codec=wire_codec,
+        min_compress_bytes=min_compress,
+    )
+    sm0, sm1 = MeshIpcCpSoftmaxReducer.create_cpu_pair(
+        num_heads=num_heads,
+        head_dim=head_dim,
+        max_batch=tile_batch,
+        wire_codec=wire_codec,
+        min_compress_bytes=min_compress,
+    )
+    assert sm0.tile_batch == tile_batch
+
+    ref_res0, ref_res1 = _run_two_cp_ranks(
+        lambda: ref0.combine(
+            o0,
+            lse0,
+            reduce_scatter_heads=reduce_scatter_heads,
+            return_lse=return_lse,
+        ),
+        lambda: ref1.combine(
+            o1,
+            lse1,
+            reduce_scatter_heads=reduce_scatter_heads,
+            return_lse=return_lse,
+        ),
+    )
+    sm_res0, sm_res1 = _run_two_cp_ranks(
+        lambda: sm0.combine(
+            o0,
+            lse0,
+            reduce_scatter_heads=reduce_scatter_heads,
+            return_lse=return_lse,
+        ),
+        lambda: sm1.combine(
+            o1,
+            lse1,
+            reduce_scatter_heads=reduce_scatter_heads,
+            return_lse=return_lse,
+        ),
+    )
+
+    if return_lse:
+        assert isinstance(ref_res0, tuple) and isinstance(sm_res0, tuple)
+        assert isinstance(ref_res1, tuple) and isinstance(sm_res1, tuple)
+        assert torch.equal(sm_res0[0], ref_res0[0])
+        assert torch.equal(sm_res1[0], ref_res1[0])
+        assert torch.equal(sm_res0[1], ref_res0[1])
+        assert torch.equal(sm_res1[1], ref_res1[1])
+        assert not torch.isnan(sm_res0[0]).any()
+        assert not torch.isnan(sm_res1[0]).any()
+        assert torch.isneginf(sm_res0[1][10]).all()
+        assert torch.isneginf(sm_res1[1][10]).all()
+    else:
+        assert isinstance(ref_res0, torch.Tensor) and isinstance(sm_res0, torch.Tensor)
+        assert isinstance(ref_res1, torch.Tensor) and isinstance(sm_res1, torch.Tensor)
+        assert torch.equal(sm_res0, ref_res0)
+        assert torch.equal(sm_res1, ref_res1)
+        assert not torch.isnan(sm_res0).any()
+        assert not torch.isnan(sm_res1).any()
+        assert (sm_res0[10] == 0).all()
+        assert (sm_res1[10] == 0).all()
+
+    assert sm0.last_wire_codec_used == ref0.last_wire_codec_used == wire_codec
+    assert sm1.last_wire_codec_used == ref1.last_wire_codec_used == wire_codec
+    assert sm0.last_wire_bytes == ref0.last_wire_bytes
+    assert sm1.last_wire_bytes == ref1.last_wire_bytes
+
+    # CUDA graph capture still fails closed when B > tile_batch
+    sm0._backend = "cuda"
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(CpSoftmaxPlanError, match="CUDA graph capture"):
+        sm0.combine(o0, lse0, reduce_scatter_heads=reduce_scatter_heads)
+
+    for r in (ref0, ref1, sm0, sm1):
+        r.destroy()

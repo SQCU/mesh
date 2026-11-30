@@ -992,6 +992,7 @@ class MeshIpcCpSoftmaxReducer:
         self.num_heads = int(num_heads)
         self.head_dim = int(head_dim)
         self.max_batch = int(max_batch)
+        self.tile_batch = self.max_batch
         self.max_rows = self.max_batch * self.num_heads
         self.wire_codec = norm_codec
         self.min_compress_bytes = int(min_compress_bytes)
@@ -1213,43 +1214,15 @@ class MeshIpcCpSoftmaxReducer:
                 )
         self.ctrl_local[0] = target
 
-    def combine(
+    def _prepare_rank_slices(
         self,
         cp_attn_out: torch.Tensor,
         cp_attn_lse: torch.Tensor,
         *,
-        reduce_scatter_heads: bool = False,
-        return_lse: bool = False,
-        is_lse_base_on_e: bool = True,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Exchange and merge CP=2 attention outputs ``[B, H, D]`` and LSE ``[B, H]``.
-
-        Matches vLLM's ``cp_lse_ag_out_ar`` (``reduce_scatter_heads=False``) and
-        ``cp_lse_ag_out_rs`` (``reduce_scatter_heads=True``).
-        """
-        self._ensure_alive()
-        if cp_attn_out.ndim != 3:
-            raise CpSoftmaxPlanError(
-                f"cp_attn_out must be 3D [B, H, D], got {tuple(cp_attn_out.shape)}"
-            )
-        if cp_attn_lse.ndim != 2 or cp_attn_lse.shape != cp_attn_out.shape[:2]:
-            raise CpSoftmaxPlanError(
-                "cp_attn_lse must be 2D [B, H] matching "
-                f"{tuple(cp_attn_out.shape[:2])}, got {tuple(cp_attn_lse.shape)}"
-            )
-        if cp_attn_out.device != self.device or cp_attn_lse.device != self.device:
-            raise CpSoftmaxPlanError(
-                f"CP softmax tensors must live on {self.device}, got "
-                f"{cp_attn_out.device} and {cp_attn_lse.device}"
-            )
-
-        batch, num_heads, head_dim = (int(d) for d in cp_attn_out.shape)
+        reduce_scatter_heads: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        num_heads = int(cp_attn_out.shape[1])
         if reduce_scatter_heads:
-            if (num_heads % self.cp_size) != 0:
-                raise CpSoftmaxPlanError(
-                    f"reduce_scatter_heads=True requires num_heads ({num_heads}) "
-                    f"divisible by cp_size ({self.cp_size})"
-                )
             h_out = num_heads // self.cp_size
             my_h0 = self.rank * h_out
             peer_h0 = self.peer_rank * h_out
@@ -1267,24 +1240,29 @@ class MeshIpcCpSoftmaxReducer:
             local_lse = cp_attn_lse.float().contiguous()
             push_o = local_o
             push_lse = local_lse
+        return local_o, local_lse, push_o, push_lse, h_out
 
-        num_rows = batch * h_out
-        if num_rows > self.max_rows:
-            raise CpSoftmaxPlanError(
-                f"CP softmax rows {num_rows} exceeds arena max_rows={self.max_rows}"
-            )
-        if head_dim > self.head_dim:
-            raise CpSoftmaxPlanError(
-                f"CP softmax head_dim {head_dim} exceeds arena head_dim={self.head_dim}"
-            )
-
+    def _combine_single_tile(
+        self,
+        *,
+        local_o: torch.Tensor,
+        local_lse: torch.Tensor,
+        push_o: torch.Tensor,
+        push_lse: torch.Tensor,
+        batch: int,
+        h_out: int,
+        head_dim: int,
+        codec: str,
+        return_lse: bool,
+        is_lse_base_on_e: bool,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         from .sm120_ep_ipc import (
             _wire_row_bytes,
             decode_combine_fwht64,
             encode_combine_fwht64,
         )
 
-        codec = self._select_codec(num_rows, head_dim, local_o.dtype)
+        num_rows = batch * h_out
         o_elem_bytes = local_o.element_size()
         o_raw_bytes = num_rows * head_dim * o_elem_bytes
         o_wire_bytes = (
@@ -1438,6 +1416,140 @@ class MeshIpcCpSoftmaxReducer:
             )
             _check_cuda_rc(rc, "sm120_cp_softmax_p2p_wait_merge_bf16")
 
+        if return_lse:
+            assert out_lse is not None
+            return out_o, out_lse
+        return out_o
+
+    def combine(
+        self,
+        cp_attn_out: torch.Tensor,
+        cp_attn_lse: torch.Tensor,
+        *,
+        reduce_scatter_heads: bool = False,
+        return_lse: bool = False,
+        is_lse_base_on_e: bool = True,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Exchange and merge CP=2 attention outputs ``[B, H, D]`` and LSE ``[B, H]``.
+
+        Matches vLLM's ``cp_lse_ag_out_ar`` (``reduce_scatter_heads=False``) and
+        ``cp_lse_ag_out_rs`` (``reduce_scatter_heads=True``). ``self.max_batch``
+        (``tile_batch``) is the bounded 2-slot ping-pong staging window; eager
+        batches with ``B > tile_batch`` transparently strip-mine along dim 0.
+        """
+        self._ensure_alive()
+        if cp_attn_out.ndim != 3:
+            raise CpSoftmaxPlanError(
+                f"cp_attn_out must be 3D [B, H, D], got {tuple(cp_attn_out.shape)}"
+            )
+        if cp_attn_lse.ndim != 2 or cp_attn_lse.shape != cp_attn_out.shape[:2]:
+            raise CpSoftmaxPlanError(
+                "cp_attn_lse must be 2D [B, H] matching "
+                f"{tuple(cp_attn_out.shape[:2])}, got {tuple(cp_attn_lse.shape)}"
+            )
+        if cp_attn_out.device != self.device or cp_attn_lse.device != self.device:
+            raise CpSoftmaxPlanError(
+                f"CP softmax tensors must live on {self.device}, got "
+                f"{cp_attn_out.device} and {cp_attn_lse.device}"
+            )
+
+        batch, num_heads, head_dim = (int(d) for d in cp_attn_out.shape)
+        if reduce_scatter_heads:
+            if (num_heads % self.cp_size) != 0:
+                raise CpSoftmaxPlanError(
+                    f"reduce_scatter_heads=True requires num_heads ({num_heads}) "
+                    f"divisible by cp_size ({self.cp_size})"
+                )
+            h_out = num_heads // self.cp_size
+        else:
+            h_out = num_heads
+
+        if head_dim > self.head_dim:
+            raise CpSoftmaxPlanError(
+                f"CP softmax head_dim {head_dim} exceeds arena head_dim={self.head_dim}"
+            )
+
+        num_rows = batch * h_out
+        codec = self._select_codec(num_rows, head_dim, cp_attn_out.dtype)
+
+        if batch <= self.max_batch and num_rows <= self.max_rows:
+            local_o, local_lse, push_o, push_lse, h_out = self._prepare_rank_slices(
+                cp_attn_out,
+                cp_attn_lse,
+                reduce_scatter_heads=reduce_scatter_heads,
+            )
+            return self._combine_single_tile(
+                local_o=local_o,
+                local_lse=local_lse,
+                push_o=push_o,
+                push_lse=push_lse,
+                batch=batch,
+                h_out=h_out,
+                head_dim=head_dim,
+                codec=codec,
+                return_lse=return_lse,
+                is_lse_base_on_e=is_lse_base_on_e,
+            )
+
+        if self._backend == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise CpSoftmaxPlanError(
+                f"CP softmax batch={batch} (rows={num_rows}) exceeds staging "
+                f"tile_batch={self.max_batch} (max_rows={self.max_rows}) "
+                "during CUDA graph capture"
+            )
+        if self._backend == "cuda" and cp_attn_out.dtype != torch.bfloat16:
+            raise CpSoftmaxPlanError(
+                f"CUDA MeshIpcCpSoftmaxReducer requires bfloat16 attention output, "
+                f"got {cp_attn_out.dtype}"
+            )
+        if h_out > self.max_rows:
+            raise CpSoftmaxPlanError(
+                f"CP softmax heads_out={h_out} exceeds arena max_rows={self.max_rows}"
+            )
+
+        tile_batch = max(1, min(self.max_batch, self.max_rows // max(1, h_out)))
+        out_o = torch.empty(
+            (batch, h_out, head_dim), dtype=cp_attn_out.dtype, device=self.device
+        )
+        out_lse = (
+            torch.empty((batch, h_out), dtype=torch.float32, device=self.device)
+            if return_lse
+            else None
+        )
+        total_wire_bytes = 0
+        total_bf16_bytes = 0
+        for s in range(0, batch, tile_batch):
+            e = min(s + tile_batch, batch)
+            local_o, local_lse, push_o, push_lse, _ = self._prepare_rank_slices(
+                cp_attn_out[s:e],
+                cp_attn_lse[s:e],
+                reduce_scatter_heads=reduce_scatter_heads,
+            )
+            tile_res = self._combine_single_tile(
+                local_o=local_o,
+                local_lse=local_lse,
+                push_o=push_o,
+                push_lse=push_lse,
+                batch=e - s,
+                h_out=h_out,
+                head_dim=head_dim,
+                codec=codec,
+                return_lse=return_lse,
+                is_lse_base_on_e=is_lse_base_on_e,
+            )
+            total_wire_bytes += self.last_wire_bytes
+            total_bf16_bytes += self.last_bf16_baseline_bytes
+            if return_lse:
+                assert isinstance(tile_res, tuple) and out_lse is not None
+                out_o[s:e].copy_(tile_res[0])
+                out_lse[s:e].copy_(tile_res[1])
+            else:
+                assert isinstance(tile_res, torch.Tensor)
+                out_o[s:e].copy_(tile_res)
+
+        self.last_wire_codec_used = codec
+        self.last_wire_bytes = total_wire_bytes
+        self.last_bf16_baseline_bytes = total_bf16_bytes
         if return_lse:
             assert out_lse is not None
             return out_o, out_lse

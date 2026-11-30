@@ -1195,6 +1195,7 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
         self.min_compress_bytes = int(min_compress_bytes)
         self.bundle_digest = str(bundle_digest)
         self.max_tokens = int(max_tokens)
+        self.tile_rows = self.max_tokens
         self.max_hidden_bytes = int(max_hidden_bytes)
         self.enable_peer_compaction: bool | None = enable_peer_compaction
         self.nvfp4_dispatch_min_m_post = int(nvfp4_dispatch_min_m_post)
@@ -1896,6 +1897,159 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
             views.append(raw.view(dtype).reshape((total_out_rows, *tail)))
         return views
 
+    @staticmethod
+    def _build_strip_mine_chunks(
+        sizes: list[int], max_tile_total: int
+    ) -> list[tuple[int, int, int, int]]:
+        """Partition ``sizes=[m0, m1]`` into synchronized ``(s0, e0, s1, e1)`` tiles.
+
+        Every tile satisfies ``(e0 - s0) + (e1 - s1) <= max_tile_total``, and
+        both ranks derive the exact same tile schedule from ``sizes``.
+        """
+        m0, m1 = int(sizes[0]), int(sizes[1])
+        if max_tile_total >= 2:
+            chunk_cap = max_tile_total // 2
+            n_chunks = max(
+                1,
+                (m0 + chunk_cap - 1) // chunk_cap,
+                (m1 + chunk_cap - 1) // chunk_cap,
+            )
+            chunks: list[tuple[int, int, int, int]] = []
+            for k in range(n_chunks):
+                s0 = min(k * chunk_cap, m0)
+                e0 = min(s0 + chunk_cap, m0)
+                s1 = min(k * chunk_cap, m1)
+                e1 = min(s1 + chunk_cap, m1)
+                chunks.append((s0, e0, s1, e1))
+            return chunks
+        chunks = [(i, i + 1, 0, 0) for i in range(m0)]
+        chunks.extend((m0, m0, j, j + 1) for j in range(m1))
+        return chunks or [(0, 0, 0, 0)]
+
+    def _retire_dispatch_chunk(self) -> None:
+        """Retire local reads of ``_local_dispatch_buf`` before the next chunk."""
+        self._run_dispatch_push_and_wait([])
+
+    def _retire_combine_chunk(self) -> None:
+        """Retire local reads of ``_local_combine_buf`` before the next chunk."""
+        if self._backend == "cpu_sim":
+            self._sim_barrier_exchange(
+                self._sim_combine_cond,
+                flag_offset=self._layout.combine_flag_offset,
+                seq_slot=2,
+                label="combine",
+            )
+            return
+        assert self._lib is not None
+        stream = self._cuda_stream_ptr()
+        rc = self._lib.sm120_ep_ipc_combine_push_bf16(
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(self._peer_combine_ptr),
+            ctypes.c_int64(0),
+            ctypes.c_void_p(self._dev_combine_seq_ptr),
+            ctypes.c_void_p(self._dev_combine_done_ptr),
+            ctypes.c_void_p(self._peer_combine_flag_ptr),
+            stream,
+        )
+        _check_cuda_rc(rc, "sm120_ep_ipc_combine_push_bf16(retire)")
+        rc = self._lib.sm120_ep_ipc_wait_and_bump(
+            ctypes.c_void_p(self._local_combine_flag_ptr),
+            ctypes.c_void_p(self._dev_combine_seq_ptr),
+            stream,
+        )
+        _check_cuda_rc(rc, "sm120_ep_ipc_wait_and_bump(combine_retire)")
+
+    def _gather_segments_strip_mined(
+        self,
+        tensors: list[torch.Tensor],
+        *,
+        sizes: list[int],
+    ) -> list[torch.Tensor]:
+        """Strip-mine eager dispatch across bounded ``tile_rows`` staging windows."""
+        total_m = sizes[0] + sizes[1]
+        tails = [tuple(int(d) for d in t.shape[1:]) for t in tensors]
+        row_bytes_list = [
+            math.prod(tail) * t.element_size() for t, tail in zip(tensors, tails)
+        ]
+        row_bytes_sum = sum(row_bytes_list)
+        max_tile_total = self.max_tokens
+        if row_bytes_sum > 0:
+
+            def _chunk_layout_bytes(n_rows: int) -> int:
+                return sum(
+                    _align_up(n_rows * rb, _ARENA_ALIGN_BYTES)
+                    for rb in row_bytes_list
+                )
+
+            if _chunk_layout_bytes(max_tile_total) > self.dispatch_capacity_bytes:
+                align_pad = len(tensors) * _ARENA_ALIGN_BYTES
+                avail = self.dispatch_capacity_bytes - align_pad
+                approx = max(1, avail // row_bytes_sum) if avail > 0 else 1
+                max_tile_total = min(max_tile_total, approx)
+                while (
+                    max_tile_total > 0
+                    and _chunk_layout_bytes(max_tile_total)
+                    > self.dispatch_capacity_bytes
+                ):
+                    max_tile_total -= 1
+                if max_tile_total <= 0:
+                    raise EpIpcPlanError(
+                        f"Single dispatch row ({row_bytes_sum} bytes) exceeds "
+                        f"arena capacity {self.dispatch_capacity_bytes} bytes"
+                    )
+
+        chunks = self._build_strip_mine_chunks(sizes, max_tile_total)
+        outputs = [
+            torch.empty((total_m, *tail), dtype=t.dtype, device=self.device)
+            for t, tail in zip(tensors, tails)
+        ]
+        total_wire_bytes = 0
+        for chunk_idx, (s0, e0, s1, e1) in enumerate(chunks):
+            c0 = e0 - s0
+            c1 = e1 - s1
+            c_tot = c0 + c1
+            my_s, my_e = (s0, e0) if self.rank == 0 else (s1, e1)
+            my_c = my_e - my_s
+            my_row_offset = 0 if self.rank == 0 else c0
+
+            prepared: list[
+                tuple[torch.Tensor, int, int, int, tuple[int, ...], torch.dtype]
+            ] = []
+            cur_off = 0
+            for t, tail, row_bytes in zip(tensors, tails, row_bytes_list):
+                tc = t[my_s:my_e].contiguous()
+                seg_total_bytes = c_tot * row_bytes
+                seg_off = cur_off
+                cur_off = _align_up(seg_off + seg_total_bytes, _ARENA_ALIGN_BYTES)
+                write_off = seg_off + my_row_offset * row_bytes
+                write_bytes = my_c * row_bytes
+                prepared.append((tc, write_off, write_bytes, seg_off, tail, tc.dtype))
+                total_wire_bytes += write_bytes
+
+            self._run_dispatch_push_and_wait(
+                [(tc, wo, wb, so) for tc, wo, wb, so, _, _ in prepared]
+            )
+            for idx, (_tc, _wo, _wb, seg_off, tail, dtype) in enumerate(prepared):
+                row_bytes = row_bytes_list[idx]
+                seg_total_bytes = c_tot * row_bytes
+                raw = self._local_dispatch_buf[seg_off : seg_off + seg_total_bytes]
+                view = raw.view(dtype).reshape((c_tot, *tail))
+                if c0 > 0:
+                    outputs[idx][s0:e0].copy_(view[:c0])
+                if c1 > 0:
+                    outputs[idx][sizes[0] + s1 : sizes[0] + e1].copy_(
+                        view[c0 : c0 + c1]
+                    )
+            if chunk_idx + 1 < len(chunks):
+                self._retire_dispatch_chunk()
+
+        self.last_dispatch_wire_bytes = total_wire_bytes
+        self.last_dispatch_bf16_baseline_bytes = total_wire_bytes
+        self.last_dispatch_codec_used = "bf16"
+        self.last_peer_tokens_sent = sizes[self.rank]
+        self.last_peer_tokens_received = sizes[self.peer_rank]
+        return outputs
+
     def _gather_segments(
         self,
         tensors: list[torch.Tensor],
@@ -1912,18 +2066,8 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
                 f"expected sizes[{self.rank}]={sizes[self.rank]}"
             )
         total_m = sizes[0] + sizes[1]
-        if total_m > self.max_tokens:
-            raise EpIpcPlanError(
-                f"Total dispatched tokens {total_m} exceeds arena "
-                f"max_tokens={self.max_tokens}"
-            )
         my_row_offset = 0 if self.rank == 0 else sizes[0]
 
-        prepared: list[
-            tuple[torch.Tensor, int, int, int, tuple[int, ...], torch.dtype]
-        ] = []
-        cur_off = 0
-        wire_bytes = 0
         for t in tensors:
             if t.device != self.device:
                 raise EpIpcPlanError(
@@ -1934,6 +2078,21 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
                     f"All dispatched tensors must share dim 0={num_local_tokens}, "
                     f"got {tuple(t.shape)}"
                 )
+
+        if total_m > self.max_tokens:
+            if self._backend == "cuda" and torch.cuda.is_current_stream_capturing():
+                raise EpIpcPlanError(
+                    f"Total dispatched tokens {total_m} exceeds arena "
+                    f"max_tokens={self.max_tokens} during CUDA graph capture"
+                )
+            return self._gather_segments_strip_mined(tensors, sizes=sizes)
+
+        prepared: list[
+            tuple[torch.Tensor, int, int, int, tuple[int, ...], torch.dtype]
+        ] = []
+        cur_off = 0
+        wire_bytes = 0
+        for t in tensors:
             tc = t.contiguous()
             tail = tuple(int(d) for d in tc.shape[1:])
             row_bytes = math.prod(tail) * tc.element_size()
@@ -1946,10 +2105,12 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
             wire_bytes += write_bytes
 
         if cur_off > self.dispatch_capacity_bytes:
-            raise EpIpcPlanError(
-                f"Dispatch payload {cur_off} bytes exceeds arena capacity "
-                f"{self.dispatch_capacity_bytes} bytes"
-            )
+            if self._backend == "cuda" and torch.cuda.is_current_stream_capturing():
+                raise EpIpcPlanError(
+                    f"Dispatch payload {cur_off} bytes exceeds arena capacity "
+                    f"{self.dispatch_capacity_bytes} bytes during CUDA graph capture"
+                )
+            return self._gather_segments_strip_mined(tensors, sizes=sizes)
 
         self._run_dispatch_push_and_wait(
             [(tc, wo, wb, so) for tc, wo, wb, so, _, _ in prepared]
@@ -2006,7 +2167,7 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
         ):
             # Sparse MoE compiled plan uses SIMD_GEMV (m_post <= 4) then MPP_FP4.
             threshold = 4
-        return threshold < m_post <= self.max_tokens
+        return m_post > threshold
 
     def _gather_segments_had6_pk(
         self,
@@ -2266,6 +2427,136 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
         expected_local_only = (1.0 / self.ep_size) ** int(topk_ids.shape[1])
         return expected_local_only >= 0.15
 
+    def _try_had6_strip_mine_tile_total(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        *,
+        sizes: list[int],
+        extra_tensors: list[torch.Tensor] | None,
+    ) -> int | None:
+        if extra_tensors is not None:
+            return None
+        if _normalize_wire_codec(self.wire_codec) != "had_int6_pk":
+            return None
+        if hidden_states.dtype != torch.bfloat16 or hidden_states.ndim < 2:
+            return None
+        row_elems = math.prod(int(d) for d in hidden_states.shape[1:])
+        if row_elems <= 0 or (row_elems % _HAD_BLOCK_ELEMS) != 0:
+            return None
+        if sizes[self.rank] != int(hidden_states.shape[0]):
+            return None
+        if min(sizes) < self.dispatch_had6_min_m or min(sizes) <= 0:
+            return None
+        hs_row_bytes = row_elems * 2
+        t1_row_bytes = (
+            math.prod(int(d) for d in topk_weights.shape[1:])
+            * topk_weights.element_size()
+        )
+        t2_row_bytes = (
+            math.prod(int(d) for d in topk_ids.shape[1:]) * topk_ids.element_size()
+        )
+        wire_row_bytes = _wire_row_bytes(row_elems, "had_int6_pk")
+
+        def _need_bytes(tile_total: int) -> int:
+            per_rank = max(1, tile_total // 2) if tile_total >= 2 else 1
+            t1_off = _align_up(tile_total * hs_row_bytes, _ARENA_ALIGN_BYTES)
+            t2_off = _align_up(t1_off + tile_total * t1_row_bytes, _ARENA_ALIGN_BYTES)
+            w_off = _align_up(t2_off + tile_total * t2_row_bytes, _ARENA_ALIGN_BYTES)
+            return w_off + per_rank * wire_row_bytes
+
+        tile_total = self.max_tokens
+        if _need_bytes(tile_total) > self.dispatch_capacity_bytes:
+            per_tok = hs_row_bytes + t1_row_bytes + t2_row_bytes + wire_row_bytes
+            avail = self.dispatch_capacity_bytes - 3 * _ARENA_ALIGN_BYTES
+            approx = max(1, avail // max(1, per_tok)) if avail > 0 else 1
+            tile_total = min(tile_total, approx)
+            while (
+                tile_total > 0
+                and _need_bytes(tile_total) > self.dispatch_capacity_bytes
+            ):
+                tile_total -= 1
+        return tile_total if tile_total >= 1 else None
+
+    def _gather_segments_had6_pk_strip_mined(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        *,
+        sizes: list[int],
+        max_tile_total: int,
+    ) -> list[torch.Tensor]:
+        total_m = sizes[0] + sizes[1]
+        tensors = (hidden_states, topk_weights, topk_ids)
+        for t in tensors:
+            if t.device != self.device:
+                raise EpIpcPlanError(
+                    f"Tensor device {t.device} != manager device {self.device}"
+                )
+            if int(t.shape[0]) != sizes[self.rank]:
+                raise EpIpcPlanError(
+                    f"All dispatched tensors must share dim 0={sizes[self.rank]}, "
+                    f"got {tuple(t.shape)}"
+                )
+        row_elems = math.prod(int(d) for d in hidden_states.shape[1:])
+        hs_row_bytes = row_elems * 2
+        t1_row_bytes = (
+            math.prod(int(d) for d in topk_weights.shape[1:])
+            * topk_weights.element_size()
+        )
+        t2_row_bytes = (
+            math.prod(int(d) for d in topk_ids.shape[1:]) * topk_ids.element_size()
+        )
+
+        chunks = self._build_strip_mine_chunks(sizes, max_tile_total)
+        outputs = [
+            torch.empty((total_m, *t.shape[1:]), dtype=t.dtype, device=self.device)
+            for t in tensors
+        ]
+        total_wire_bytes = 0
+        total_bf16_bytes = 0
+        for chunk_idx, (s0, e0, s1, e1) in enumerate(chunks):
+            c0 = e0 - s0
+            c1 = e1 - s1
+            c_tot = c0 + c1
+            my_s, my_e = (s0, e0) if self.rank == 0 else (s1, e1)
+            hs_seg_off = 0
+            t1_seg_off = _align_up(c_tot * hs_row_bytes, _ARENA_ALIGN_BYTES)
+            t2_seg_off = _align_up(
+                t1_seg_off + c_tot * t1_row_bytes, _ARENA_ALIGN_BYTES
+            )
+            wire_off = _align_up(t2_seg_off + c_tot * t2_row_bytes, _ARENA_ALIGN_BYTES)
+            chunk_views = self._gather_segments_had6_pk(
+                hidden_states[my_s:my_e],
+                topk_weights[my_s:my_e],
+                topk_ids[my_s:my_e],
+                sizes=[c0, c1],
+                hs_seg_off=hs_seg_off,
+                t1_seg_off=t1_seg_off,
+                t2_seg_off=t2_seg_off,
+                wire_off=wire_off,
+            )
+            total_wire_bytes += self.last_dispatch_wire_bytes
+            total_bf16_bytes += self.last_dispatch_bf16_baseline_bytes
+            for idx, view in enumerate(chunk_views):
+                if c0 > 0:
+                    outputs[idx][s0:e0].copy_(view[:c0])
+                if c1 > 0:
+                    outputs[idx][sizes[0] + s1 : sizes[0] + e1].copy_(
+                        view[c0 : c0 + c1]
+                    )
+            if chunk_idx + 1 < len(chunks):
+                self._retire_dispatch_chunk()
+
+        self.last_dispatch_wire_bytes = total_wire_bytes
+        self.last_dispatch_bf16_baseline_bytes = total_bf16_bytes
+        self.last_dispatch_codec_used = "had_int6_pk"
+        self.last_peer_tokens_sent = sizes[self.rank]
+        self.last_peer_tokens_received = sizes[self.peer_rank]
+        return outputs
+
     def dispatch(
         self,
         hidden_states: torch.Tensor,
@@ -2286,6 +2577,41 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
         is_capturing = (
             self._backend == "cuda" and torch.cuda.is_current_stream_capturing()
         )
+        num_local_tokens = int(hidden_states.shape[0])
+        sizes = self._get_sizes(num_local_tokens, is_sequence_parallel)
+        total_m = sizes[0] + sizes[1]
+        if total_m > self.max_tokens:
+            if is_capturing:
+                raise EpIpcPlanError(
+                    f"Total dispatched tokens {total_m} exceeds arena "
+                    f"max_tokens={self.max_tokens} during CUDA graph capture"
+                )
+            # Disable peer compaction on strip-mined dispatches so combine
+            # operates over exact synchronized per-rank chunk ranges.
+            self._active_compaction = None
+            had6_tile = self._try_had6_strip_mine_tile_total(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                sizes=sizes,
+                extra_tensors=extra_tensors,
+            )
+            if had6_tile is not None:
+                gathered = self._gather_segments_had6_pk_strip_mined(
+                    hidden_states,
+                    topk_weights,
+                    topk_ids,
+                    sizes=sizes,
+                    max_tile_total=had6_tile,
+                )
+            else:
+                gathered = self._gather_segments(
+                    tensors, is_sequence_parallel=is_sequence_parallel
+                )
+            if extra_tensors is not None:
+                return gathered[0], gathered[1], gathered[2], gathered[3:]
+            return gathered[0], gathered[1], gathered[2]
+
         is_profiling = False
         if self._backend == "cuda":
             try:
@@ -2658,7 +2984,12 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
             if (m_recv > 0 and row_elems > 0)
             else 0
         )
-        if (
+        needs_strip_mine = comp is None and (
+            total_m > self.max_tokens
+            or push_wire_bytes > self.combine_capacity_bytes
+            or recv_wire_bytes > self.combine_capacity_bytes
+        )
+        if not needs_strip_mine and (
             push_wire_bytes > self.combine_capacity_bytes
             or recv_wire_bytes > self.combine_capacity_bytes
         ):
@@ -2685,7 +3016,97 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
             if output.is_contiguous()
             else torch.empty_like(output, memory_format=torch.contiguous_format)
         )
-        if self._backend == "cpu_sim":
+        if needs_strip_mine:
+            if self._backend == "cuda" and torch.cuda.is_current_stream_capturing():
+                raise EpIpcPlanError(
+                    f"Combine total_m={total_m} / payload "
+                    f"({push_wire_bytes}, {recv_wire_bytes}) bytes exceeds arena "
+                    f"staging window max_tokens={self.max_tokens} / "
+                    f"{self.combine_capacity_bytes} bytes during CUDA graph capture"
+                )
+            push_row_wire = (
+                _wire_row_bytes(row_elems, push_codec) if row_elems > 0 else 0
+            )
+            recv_row_wire = (
+                _wire_row_bytes(row_elems, recv_codec) if row_elems > 0 else 0
+            )
+            # Symmetric across ranks: {push_codec, recv_codec} is rank-invariant.
+            max_row_wire = max(push_row_wire, recv_row_wire, row_bytes)
+            if max_row_wire > self.combine_capacity_bytes:
+                raise EpIpcPlanError(
+                    f"Single combine row ({max_row_wire} bytes) exceeds arena "
+                    f"capacity {self.combine_capacity_bytes} bytes"
+                )
+            row_cap = max(1, self.max_tokens // self.world_size)
+            byte_cap = (
+                self.combine_capacity_bytes // max_row_wire
+                if max_row_wire > 0
+                else row_cap
+            )
+            chunk_cap = max(1, min(row_cap, byte_cap))
+            n_chunks = max(
+                1,
+                (sizes[0] + chunk_cap - 1) // chunk_cap,
+                (sizes[1] + chunk_cap - 1) // chunk_cap,
+            )
+            for k in range(n_chunks):
+                s0 = min(k * chunk_cap, sizes[0])
+                e0 = min(s0 + chunk_cap, sizes[0])
+                s1 = min(k * chunk_cap, sizes[1])
+                e1 = min(s1 + chunk_cap, sizes[1])
+                if self.rank == 0:
+                    my_s, my_e = s0, e0
+                    peer_s, peer_e = s1, e1
+                else:
+                    my_s, my_e = s1, e1
+                    peer_s, peer_e = s0, e0
+                c_local = my_e - my_s
+                c_push = peer_e - peer_s
+                c_recv = c_local
+                lp_k = local_partial[my_s:my_e]
+                ps_k = peer_slice[peer_s:peer_e]
+                out_k = out_target[my_s:my_e]
+                c_push_bf16 = c_push * row_bytes
+                c_recv_bf16 = c_recv * row_bytes
+                c_push_wire = c_push * push_row_wire if c_push > 0 else 0
+                c_recv_wire = c_recv * recv_row_wire if c_recv > 0 else 0
+                if self._backend == "cpu_sim":
+                    self._combine_cpu_sim(
+                        comp=None,
+                        local_partial=lp_k,
+                        peer_slice=ps_k,
+                        out_target=out_k,
+                        m_local=c_local,
+                        m_push=c_push,
+                        m_recv=c_recv,
+                        row_elems=row_elems,
+                        push_codec=push_codec,
+                        recv_codec=recv_codec,
+                        push_wire_bytes=c_push_wire,
+                        recv_wire_bytes=c_recv_wire,
+                        recv_bf16_bytes=c_recv_bf16,
+                        hs_dtype=hs_c.dtype,
+                    )
+                else:
+                    self._combine_cuda(
+                        comp=None,
+                        local_partial=lp_k,
+                        peer_slice=ps_k,
+                        out_target=out_k,
+                        m_local=c_local,
+                        m_push=c_push,
+                        m_recv=c_recv,
+                        row_elems=row_elems,
+                        push_codec=push_codec,
+                        recv_codec=recv_codec,
+                        push_wire_bytes=c_push_wire,
+                        push_bf16_bytes=c_push_bf16,
+                        recv_bf16_bytes=c_recv_bf16,
+                        hs_dtype=hs_c.dtype,
+                    )
+                if k + 1 < n_chunks:
+                    self._retire_combine_chunk()
+        elif self._backend == "cpu_sim":
             self._combine_cpu_sim(
                 comp=comp,
                 local_partial=local_partial,
@@ -2948,12 +3369,38 @@ def build_all2all_manager(
     min_compress_bytes: int = DEFAULT_MIN_COMPRESS_BYTES,
     bundle_digest: str = "",
     max_tokens: int = 16384,
-    max_hidden_bytes: int = 8192,
+    max_hidden_bytes: int | None = None,
+    hidden_size: int | None = None,
     enable_peer_compaction: bool | None = None,
     nvfp4_dispatch_min_m_post: int = DEFAULT_NVFP4_DISPATCH_MIN_M_POST,
     dispatch_had6_min_m: int = DEFAULT_DISPATCH_HAD6_MIN_M,
 ) -> MeshIpcP2pEpAll2AllManager:
-    """vLLM P6 provider entrypoint constructing ``MeshIpcP2pEpAll2AllManager``."""
+    """vLLM P6 provider entrypoint constructing ``MeshIpcP2pEpAll2AllManager``.
+
+    ``max_tokens`` configures the bounded IPC staging tile window (``tile_rows``),
+    NOT a hard logical token ceiling: eager steps exceeding ``tile_rows``
+    transparently strip-mine across synchronized row tiles.
+    """
+    if hidden_size is not None:
+        if isinstance(hidden_size, bool) or not isinstance(hidden_size, int) or (
+            hidden_size <= 0
+        ):
+            raise EpIpcPlanError(
+                f"hidden_size must be a positive int, got {hidden_size!r}"
+            )
+        derived_hidden_bytes = max(
+            16384, _align_up(int(hidden_size) * 2, _ARENA_ALIGN_BYTES)
+        )
+        if max_hidden_bytes is None:
+            eff_max_hidden_bytes = derived_hidden_bytes
+        elif max_hidden_bytes > 0:
+            eff_max_hidden_bytes = max(int(max_hidden_bytes), derived_hidden_bytes)
+        else:
+            eff_max_hidden_bytes = int(max_hidden_bytes)
+    else:
+        eff_max_hidden_bytes = (
+            16384 if max_hidden_bytes is None else int(max_hidden_bytes)
+        )
     return MeshIpcP2pEpAll2AllManager(
         cpu_group=cpu_group,
         device_group=device_group,
@@ -2964,7 +3411,7 @@ def build_all2all_manager(
         min_compress_bytes=min_compress_bytes,
         bundle_digest=bundle_digest,
         max_tokens=max_tokens,
-        max_hidden_bytes=max_hidden_bytes,
+        max_hidden_bytes=eff_max_hidden_bytes,
         enable_peer_compaction=enable_peer_compaction,
         nvfp4_dispatch_min_m_post=nvfp4_dispatch_min_m_post,
         dispatch_had6_min_m=dispatch_had6_min_m,

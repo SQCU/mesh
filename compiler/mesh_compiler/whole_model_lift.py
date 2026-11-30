@@ -307,6 +307,12 @@ def _serialize_workspace_slots(
 
 
 def _infer_ep_ipc_max_tokens(tenancy: Any, wire_codec: str) -> int:
+    """Infer the bounded IPC staging tile window (``tile_rows``) from workspace bytes.
+
+    This is strictly a physical staging tile window for single-shot IPC /
+    CUDA-graph capture, NOT a logical ``max_model_len`` or prefill token
+    ceiling; eager steps exceeding this window transparently strip-mine.
+    """
     ws = tenancy.ipc_workspace
     if ws is None:
         return 8192
