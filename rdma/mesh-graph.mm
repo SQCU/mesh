@@ -3344,7 +3344,7 @@ static int mesh0_barrier_impl(mesh_graph *g, uint32_t timeout_ms = 15000u) {
       struct mesh_entry_info ei{};
       if (mesh_entry(&g->ctx, idx, &ei) == 0 && ei.data && ei.bytes >= sizeof(BootAckMsg)) {
         const BootAckMsg *am = static_cast<const BootAckMsg *>(ei.data);
-        if (am->magic == kBootBarMagic && am->comm_hash == g->comm_hash && am->seq == seq && am->from_rank == static_cast<uint32_t>(r)) {
+        if (am->magic == kBootBarMagic && am->comm_hash == g->comm_hash && am->seq >= seq && am->from_rank == static_cast<uint32_t>(r)) {
           got[r] = true;
           n_got++;
         }
@@ -3355,7 +3355,10 @@ static int mesh0_barrier_impl(mesh_graph *g, uint32_t timeout_ms = 15000u) {
     if (now >= deadline) return -ETIMEDOUT;
     if (now >= next_health) {
       for (int r = 0; r < g->world_size; r++) {
-        if (!got[r] && !mesh0_node_is_alive(&g->ctx, g->my_node, g->nodes[r])) return -EHOSTDOWN;
+        if (!got[r]) {
+          if (!mesh0_node_is_alive(&g->ctx, g->my_node, g->nodes[r])) return -EHOSTDOWN;
+          mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + 24u + static_cast<uint32_t>(g->rank), &bm, sizeof(bm));
+        }
       }
       next_health = now + 250000000ull;
     }
@@ -8155,7 +8158,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
     fuse_pack_i8_pass(g);
     build_concurrent_waves(g);
     plan_transient_aliasing(g);
-    return mesh_graph_barrier(g);
+    return mesh0_barrier_impl(g, 120000u);
   }
 }
 
