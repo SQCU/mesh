@@ -64,7 +64,13 @@ except ImportError:  # pragma: no cover - standalone mesh_compiler test environm
     _VllmAll2AllManagerBase = object  # type: ignore[misc, assignment]
 
 _SUPPORTED_EP_SIZE = 2
-_SUPPORTED_WIRE_CODECS = frozenset({"bf16", "had_int8", "had_int6_pk"})
+_WIRE_CODEC_ALIASES = {
+    "had_int8_wire_v1": "had_int8",
+    "had_int6_wire_v1": "had_int6_pk",
+}
+_SUPPORTED_WIRE_CODECS = frozenset(
+    {"bf16", "had_int8", "had_int6_pk", *_WIRE_CODEC_ALIASES}
+)
 _COMPRESSED_WIRE_CODECS = frozenset({"had_int8", "had_int6_pk"})
 DEFAULT_MIN_COMPRESS_BYTES = 512 * 1024
 _HAD_BLOCK_ELEMS = 64
@@ -123,7 +129,12 @@ def _validate_ep_ipc_options(
         )
 
 
+def _normalize_wire_codec(wire_codec: str) -> str:
+    return _WIRE_CODEC_ALIASES.get(wire_codec, wire_codec)
+
+
 def _wire_block_bytes(wire_codec: str) -> int:
+    wire_codec = _normalize_wire_codec(wire_codec)
     if wire_codec == "had_int8":
         return _HAD8_BLOCK_BYTES
     if wire_codec == "had_int6_pk":
@@ -132,6 +143,7 @@ def _wire_block_bytes(wire_codec: str) -> int:
 
 
 def _wire_row_bytes(row_elems: int, wire_codec: str) -> int:
+    wire_codec = _normalize_wire_codec(wire_codec)
     if row_elems <= 0:
         return 0
     if wire_codec == "bf16":
@@ -872,7 +884,8 @@ def build_ep_ipc_compiled_plan(
         achieved_snr_db=52.0,
         eps_kl=0.0,
     )
-    if wire_codec == "bf16":
+    norm_wire = _normalize_wire_codec(wire_codec)
+    if norm_wire == "bf16":
         combine_witness = dispatch_witness
         combine_numerics = NumericsContract.BIT_EXACT
         combine_codec_id = "bf16"
@@ -890,7 +903,7 @@ def build_ep_ipc_compiled_plan(
                 6.5,
                 _HAD6_PK_BLOCK_BYTES,
             ),
-        }[wire_codec]
+        }[norm_wire]
         cid, snr_db, eps_kl, bpe, blk_bytes = codec_meta
         combine_witness = EquivalenceWitness(
             kind="approx_variant",
@@ -1782,7 +1795,15 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
         is_capturing = (
             self._backend == "cuda" and torch.cuda.is_current_stream_capturing()
         )
-        if expert_map is not None and not is_capturing:
+        is_profiling = False
+        if self._backend == "cuda":
+            try:
+                from vllm.forward_context import get_forward_context
+
+                is_profiling = get_forward_context().attn_metadata is None
+            except Exception:
+                is_profiling = False
+        if expert_map is not None and not is_capturing and not is_profiling:
             gathered = self._gather_segments_compacted(
                 tensors, topk_ids=topk_ids, expert_map=expert_map
             )
@@ -1797,13 +1818,14 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
     def _select_combine_codec(
         self, bf16_bytes: int, dtype: torch.dtype
     ) -> str:
+        norm = _normalize_wire_codec(self.wire_codec)
         if (
-            self.wire_codec in _COMPRESSED_WIRE_CODECS
+            norm in _COMPRESSED_WIRE_CODECS
             and dtype == torch.bfloat16
             and bf16_bytes > 0
             and bf16_bytes >= self.min_compress_bytes
         ):
-            return self.wire_codec
+            return norm
         return "bf16"
 
     def combine(
@@ -2420,7 +2442,9 @@ def build_moe_prepare_finalize(
             "build_moe_prepare_finalize requires a MeshIpcP2pEpAll2AllManager "
             f"instance, got {type(all2all_manager).__name__}"
         )
-    if all2all_manager.ep_size != ep_size or all2all_manager.wire_codec != wire_codec:
+    if all2all_manager.ep_size != ep_size or _normalize_wire_codec(
+        all2all_manager.wire_codec
+    ) != _normalize_wire_codec(wire_codec):
         raise EpIpcPlanError(
             f"EP/wire mismatch between prepare_finalize (ep={ep_size}, "
             f"wire={wire_codec!r}) and manager (ep={all2all_manager.ep_size}, "
