@@ -453,7 +453,7 @@ static int ws_bootstrap(struct mesh_wstream *ws, uint32_t timeout_ms) {
       ws_send_1page(&ws->ctx, ws->nodes[r], ws->boot_base + 16u + (uint32_t)r, &ic, (uint32_t)sizeof(ic));
     }
 
-    /* Receive all peers' landing index chunks */
+    /* Receive all peers' landing index chunks (periodically resending Phase-2 config until chunk 0 arrives). */
     for (int r = 0; r < ws->world_size; r++) {
       if (r == ws->source_rank) continue;
       ws->peer_recv_idx[r] = (uint32_t *)calloc(total_pages, sizeof(uint32_t));
@@ -461,13 +461,28 @@ static int ws_bootstrap(struct mesh_wstream *ws, uint32_t timeout_ms) {
         free(src_ctrl_idx);
         return -ENOMEM;
       }
+      struct ws_idx_chunk cfg;
+      memset(&cfg, 0, sizeof(cfg));
+      cfg.magic = WS_IDX_MAGIC;
+      cfg.rank = (uint32_t)r;
+      cfg.chunk_id = ws->n_slots;
+      cfg.count = n_chunks;
+      cfg.session_hash = ws->session_hash;
+      for (uint32_t s = 0; s < ws->n_slots; s++) cfg.idx[s] = ws->src_ack_idx[r][s];
+      for (uint32_t c = 0; c < n_chunks; c++) cfg.idx[ws->n_slots + c] = src_ctrl_idx[(size_t)r * n_chunks + c];
+      uint64_t next_resend = ws_now_ns() + 50000000ull;
       for (uint32_t c = 0; c < n_chunks; c++) {
         const uint32_t cidx = src_ctrl_idx[(size_t)r * n_chunks + c];
         struct mesh_entry_info ei;
         for (;;) {
-          if (ws_now_ns() >= deadline) {
+          const uint64_t now = ws_now_ns();
+          if (now >= deadline) {
             free(src_ctrl_idx);
             return -ETIMEDOUT;
+          }
+          if (c == 0u && now >= next_resend) {
+            ws_send_1page(&ws->ctx, ws->nodes[r], ws->boot_base + 16u + (uint32_t)r, &cfg, (uint32_t)sizeof(cfg));
+            next_resend = now + 50000000ull;
           }
           if (mesh_entry(&ws->ctx, cidx, &ei) == 0 && ei.data && ei.bytes >= sizeof(struct ws_idx_chunk)) {
             const struct ws_idx_chunk *rc = (const struct ws_idx_chunk *)ei.data;
@@ -590,7 +605,10 @@ mesh_wstream_t *mesh_wstream_open(
 int mesh_wstream_flush(mesh_wstream_t *ws) {
   if (!ws || ws->world_size <= 1) return 0;
   if (ws->rank == ws->source_rank) {
-    for (uint32_t s = 0; s < ws->n_slots; s++) ws_wait_slot_all_peers(ws, s);
+    for (uint32_t s = 0; s < ws->n_slots; s++) {
+      ws_wait_slot_all_peers(ws, s);
+      for (int r = 0; r < ws->world_size; r++) ws->src_slot_peer_gen[s][r] = 0ull;
+    }
   }
   return 0;
 }
@@ -599,6 +617,9 @@ void mesh_wstream_close(mesh_wstream_t *ws) {
   if (!ws) return;
   if (ws->attached) {
     mesh_wstream_flush(ws);
+    uint32_t clear_boot[32];
+    for (uint32_t i = 0; i < 32u; i++) clear_boot[i] = ws->boot_base + i;
+    mesh_clear_indices(&ws->ctx, clear_boot, 32u);
     if (ws->n_threads > 1u && ws->workers[1].ws == ws) {
       ws->job_kind = WS_JOB_STOP;
       atomic_fetch_add_explicit(&ws->job_seq, 1ull, memory_order_release);
