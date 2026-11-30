@@ -10774,10 +10774,10 @@ static inline void spec_flush_taps(mesh_spec_session *s, uint32_t start_pos, uin
     }
     *static_cast<int32_t *>(cg->bufs[s->cfg.ctxc_buf_pos].host_ptr) = static_cast<int32_t>(cur);
     run_graph_fast_cb(cg, 0);
-    // Last token's f_rnn -> draft_blk.f_rnn
+    // ctx_chunk_step output[0] is already the last token's f_rnn [1, H] at offset 0!
     if (s->cfg.cg_draft_blk && s->cfg.ctxc_buf_f_rnn >= 0 && s->cfg.blk_buf_f_rnn >= 0) {
-      const uint16_t *fr_src = static_cast<const uint16_t *>(cg->bufs[s->cfg.ctxc_buf_f_rnn].host_ptr) + static_cast<size_t>(chunk - 1u) * H;
-      memcpy(s->cfg.cg_draft_blk->bufs[s->cfg.blk_buf_f_rnn].host_ptr, fr_src, static_cast<size_t>(H) * sizeof(uint16_t));
+      memcpy(s->cfg.cg_draft_blk->bufs[s->cfg.blk_buf_f_rnn].host_ptr,
+             cg->bufs[s->cfg.ctxc_buf_f_rnn].host_ptr, static_cast<size_t>(H) * sizeof(uint16_t));
     }
     cur += chunk;
   }
