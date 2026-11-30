@@ -841,6 +841,7 @@ class _CompiledDSparkBlockStep(nn.Module):
         v_caches: torch.Tensor,
         f_rnn: torch.Tensor | None = None,
         active_k: torch.Tensor | None = None,
+        temp_buf: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         eps = self.cfg.rms_norm_eps
         emb0 = torch.ops.mesh.rms_norm(F.embedding(anchor_tok, self.embed_tokens), self.embed_norm_weight, eps)
@@ -915,6 +916,9 @@ class _CompiledDSparkBlockStep(nn.Module):
                 self.write_markov_logits,
                 float(self.cfg.final_logit_softcapping),
                 active_k,
+                temp_buf,
+                0.0,
+                1337,
             )
             if self.write_markov_logits:
                 return out_toks, out_top8, out_lg, out_conf
@@ -1102,26 +1106,33 @@ class Inkling2MTPDrafter:
         pos = self.ctx_len if start_pos is None else int(start_pos)
         idx = 0
         total_ms = 0.0
+        f_rnn_dst = (
+            self.block_step.state_view("f_rnn")
+            if (self.markov_on_metal and "f_rnn" in self.block_step._state_meta)
+            else self.last_f_rnn
+        )
         while idx < t_len:
             rem = t_len - idx
             if self.ctx_chunk_step is not None and self.ctx_chunk > 1 and rem >= self.ctx_chunk:
-                sl = taps_nth[:, idx : idx + self.ctx_chunk, :].contiguous()
+                sl = taps_nth[:, idx : idx + self.ctx_chunk, :]
                 self.ctx_chunk_step.state_view("tap_states").copy_(sl)
                 self.ctx_chunk_step.state_view("ctx_pos").fill_(pos)
                 ms, _, _ = self.ctx_chunk_step.run(n_steps=1, warm_steps=0)
-                self.last_f_rnn.copy_(self.ctx_chunk_step.output_views()[0])
+                f_rnn_dst.copy_(self.ctx_chunk_step.output_views()[0])
                 total_ms += ms
                 pos += self.ctx_chunk
                 idx += self.ctx_chunk
             else:
-                sl = taps_nth[:, idx : idx + 1, :].contiguous()
+                sl = taps_nth[:, idx : idx + 1, :]
                 self.ctx_step.state_view("tap_states").copy_(sl)
                 self.ctx_step.state_view("ctx_pos").fill_(pos)
                 ms, _, _ = self.ctx_step.run(n_steps=1, warm_steps=0)
-                self.last_f_rnn.copy_(self.ctx_step.output_views()[0])
+                f_rnn_dst.copy_(self.ctx_step.output_views()[0])
                 total_ms += ms
                 pos += 1
                 idx += 1
+        if f_rnn_dst is not self.last_f_rnn and self.fanout_head_step is not None:
+            self.last_f_rnn.copy_(f_rnn_dst)
         self.ctx_len = pos
         return total_ms
 
@@ -1129,8 +1140,6 @@ class Inkling2MTPDrafter:
         self.block_step.state_view("anchor_tok").fill_(int(anchor_token_id))
         self.block_step.state_view("pos").fill_(int(anchor_pos))
         self.block_step.state_view("kv_end_pos").fill_(int(anchor_pos) + self.eff_block_size - 1)
-        if self.markov_on_metal:
-            self.block_step.state_view("f_rnn").copy_(self.last_f_rnn)
         return self.block_step.submit_step(step_idx=step_idx)
 
     def wait_block(self, cb_handle: int) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -1145,20 +1154,25 @@ class Inkling2MTPDrafter:
         anchor_token_id: int,
         anchor_pos: int,
         active_k: int | None = None,
-    ) -> tuple[list[int], torch.Tensor, torch.Tensor, list[float]]:
+        *,
+        temperature: float = 0.0,
+        need_top8: bool = True,
+        need_third: bool = True,
+    ) -> tuple[list[int], torch.Tensor | None, torch.Tensor | None, list[float]]:
         max_k = self.eff_block_size - 1
         k_run = max(1, min(int(active_k), max_k)) if active_k is not None else max_k
         self.block_step.state_view("anchor_tok").fill_(int(anchor_token_id))
         self.block_step.state_view("pos").fill_(int(anchor_pos))
         self.block_step.state_view("kv_end_pos").fill_(int(anchor_pos) + max_k)
-        self.block_step.state_view("f_rnn").copy_(self.last_f_rnn)
         if "active_k" in self.block_step._state_meta:
             self.block_step.state_view("active_k").fill_(int(k_run))
+        if "temp_buf" in self.block_step._state_meta:
+            self.block_step.state_view("temp_buf").fill_(float(max(0.0, temperature)))
         self.block_step.run(n_steps=1, warm_steps=0)
         outs = self.block_step.output_views()
         toks = [int(t) for t in outs[0][0, :k_run].tolist()]
-        top8 = outs[1][0, :k_run].clone()
-        third = outs[2].clone()
+        top8 = outs[1][0, :k_run].clone() if need_top8 else None
+        third = outs[2].clone() if need_third else None
         confs = [float(c) for c in outs[3][0, :k_run].tolist()] if len(outs) > 3 else [0.7] * k_run
         return toks, top8, third, confs
 
@@ -1229,10 +1243,19 @@ class Inkling2MTPDrafter:
         anchor_token_id: int,
         anchor_pos: int,
         active_k: int,
+        *,
+        temperature: float = 0.0,
     ) -> tuple[list[int], list[float]]:
-        """Single-CB Metal 4 Adaptive-K draft: runs only `active_k` Markov steps and returns (tokens, top8_confs)."""
+        """Single-CB Metal 4 Adaptive-K draft: runs only `active_k` Markov steps (greedy or Philox stochastic) with zero clones."""
         assert self.markov_on_metal, "propose_block_adaptive requires markov_on_metal=True"
-        toks, _, _, confs = self._run_block_metal_markov(anchor_token_id, anchor_pos, active_k=active_k)
+        toks, _, _, confs = self._run_block_metal_markov(
+            anchor_token_id,
+            anchor_pos,
+            active_k=active_k,
+            temperature=temperature,
+            need_top8=False,
+            need_third=False,
+        )
         return toks, confs
 
     @torch.no_grad()
@@ -1311,18 +1334,27 @@ class Inkling2MTPDrafter:
         per_pass = self.eff_block_size - 1
         cap = self.cfg.final_logit_softcapping
 
-        # Ultra-fast single-CB Metal 4 path: zero CPU Markov matmul, zero CPU argmax, zero vocab readback!
-        if self.markov_on_metal and temperature <= 0.0 and not return_raw_logits:
+        # Ultra-fast single-CB Metal 4 path (greedy AND Philox stochastic): zero CPU Markov matmul, zero vocab readback!
+        if self.markov_on_metal and not return_raw_logits and (temperature <= 0.0 or "temp_buf" in self.block_step._state_meta):
             draft_ids: list[int] = []
+            draft_ps: list[float] = []
             cur_anchor = int(anchor_token_id)
             cur_pos = int(anchor_pos)
             while len(draft_ids) < k_req:
                 need = min(per_pass, k_req - len(draft_ids))
-                toks, _, _, _ = self._run_block_metal_markov(cur_anchor, cur_pos, active_k=need)
+                toks, _, _, confs = self._run_block_metal_markov(
+                    cur_anchor,
+                    cur_pos,
+                    active_k=need,
+                    temperature=temperature,
+                    need_top8=False,
+                    need_third=False,
+                )
                 draft_ids.extend(toks[:need])
+                draft_ps.extend(confs[:need] if temperature > 0.0 else [1.0] * need)
                 cur_anchor = draft_ids[-1]
                 cur_pos += need
-            return draft_ids, torch.ones((len(draft_ids),), dtype=torch.float32)
+            return draft_ids, torch.tensor(draft_ps, dtype=torch.float32)
 
         draft_ids = []
         draft_probs_list: list[float] = []
@@ -1621,6 +1653,7 @@ def compile_inkling2_mtp_drafter(
         blk_inputs = blk_inputs + (
             torch.zeros((1, cfg.hidden_size), dtype=torch.bfloat16),
             torch.tensor([eff_block_size - 1], dtype=torch.int32),
+            torch.zeros((1,), dtype=torch.float32),
         )
     ep_blk = torch.export.export(mod_blk, blk_inputs)
     cg_blk = compile_fx_to_metal(
@@ -1652,7 +1685,7 @@ def compile_inkling2_mtp_drafter(
         bb_inputs = blk_inputs[:5]
         ep_bb = torch.export.export(mod_bb, bb_inputs)
         bb_share: dict[str, tuple[CompiledFXMetal, str]] = {
-            k: (cg_blk, k) for k in cg_blk._state_meta if k not in ("anchor_tok", "pos", "kv_end_pos", "f_rnn", "active_k")
+            k: (cg_blk, k) for k in cg_blk._state_meta if k not in ("anchor_tok", "pos", "kv_end_pos", "f_rnn", "active_k", "temp_buf")
         }
         cg_bb = compile_fx_to_metal(
             ep_bb,
@@ -2397,8 +2430,20 @@ class Inkling2SpeculativeRunner:
         if not vb and bundle.get("verify") is not None:
             vb[int(bundle["verify_len"])] = bundle["verify"]
         self.verify_buckets: dict[int, CompiledFXMetal] = {int(k): v for k, v in sorted(vb.items())}
+        self.sconv_commit_buckets: dict[int, CompiledFXMetal] = {
+            int(k): v for k, v in (bundle.get("sconv_commit_buckets") or {}).items()
+        }
+        self.gpu_tau: bool = bool(bundle.get("gpu_tau", False))
         self.verify_lens: tuple[int, ...] = tuple(sorted(self.verify_buckets.keys()))
         self.max_verify_len: int = max(self.verify_lens)
+        self._tap_ring: torch.Tensor | None = (
+            torch.empty(
+                (self.n_taps, int(bundle.get("max_seq_len", 2048)), self.cfg.hidden_size),
+                dtype=torch.bfloat16,
+            )
+            if (self.rank == 0 and self.is_compiled_mtp and self.online_trainer is None)
+            else None
+        )
 
         bw_model = MoEBandwidthModel.from_inkling2_config(
             self.cfg,
@@ -2457,6 +2502,7 @@ class Inkling2SpeculativeRunner:
         v_list: list[torch.Tensor] = []
         last_logits: torch.Tensor | None = None
 
+        use_ring = self._tap_ring is not None
         while idx < len(prompt_ids):
             rem = len(prompt_ids) - idx
             if cg_pre is not None and p_chunk > 1 and rem >= p_chunk:
@@ -2465,13 +2511,22 @@ class Inkling2SpeculativeRunner:
                 cg_pre.state_view("tok").copy_(torch.tensor(chunk, dtype=torch.int32))
                 cg_pre.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
                 cg_pre.state_view("seq_lens").fill_(pos + p_chunk)
-                cg_pre.state_view("tau").copy_(compute_tau(self.cfg, positions))
+                if not self.gpu_tau:
+                    cg_pre.state_view("tau").copy_(compute_tau(self.cfg, positions))
                 ms, _, _ = cg_pre.run(n_steps=1, warm_steps=0)
-                lg, tp, kk, vv, _ = self._unpack_outputs(cg_pre.output_views(), p_chunk, has_sconv=False)
-                last_logits = lg[0]
-                taps_list.append(tp)
-                k_list.append(kk)
-                v_list.append(vv)
+                if use_ring:
+                    assert self._tap_ring is not None
+                    pouts = cg_pre.output_views()
+                    last_logits = pouts[0][0, : self.cfg.vocab_size]
+                    self._tap_ring[:, pos : pos + p_chunk, :].copy_(
+                        pouts[1].view(self.n_taps, p_chunk, self.cfg.hidden_size)
+                    )
+                else:
+                    lg, tp, kk, vv, _ = self._unpack_outputs(cg_pre.output_views(), p_chunk, has_sconv=False)
+                    last_logits = lg[0]
+                    taps_list.append(tp)
+                    k_list.append(kk)
+                    v_list.append(vv)
                 total_ms += ms
                 pos += p_chunk
                 idx += p_chunk
@@ -2480,18 +2535,36 @@ class Inkling2SpeculativeRunner:
                 cg_dec.state_view("tok").fill_(tok_i)
                 cg_dec.state_view("slot_mapping").fill_(pos)
                 cg_dec.state_view("seq_lens").fill_(pos + 1)
-                cg_dec.state_view("tau").copy_(compute_tau(self.cfg, [pos]))
+                if not self.gpu_tau:
+                    cg_dec.state_view("tau").copy_(compute_tau(self.cfg, [pos]))
                 ms, _, _ = cg_dec.run(n_steps=1, warm_steps=0)
-                lg, tp, kk, vv, _ = self._unpack_outputs(cg_dec.output_views(), 1, has_sconv=False)
-                last_logits = lg[0]
-                taps_list.append(tp)
-                k_list.append(kk)
-                v_list.append(vv)
+                if use_ring:
+                    assert self._tap_ring is not None
+                    douts = cg_dec.output_views()
+                    last_logits = douts[0][0, : self.cfg.vocab_size]
+                    self._tap_ring[:, pos : pos + 1, :].copy_(
+                        douts[1].view(self.n_taps, 1, self.cfg.hidden_size)
+                    )
+                else:
+                    lg, tp, kk, vv, _ = self._unpack_outputs(cg_dec.output_views(), 1, has_sconv=False)
+                    last_logits = lg[0]
+                    taps_list.append(tp)
+                    k_list.append(kk)
+                    v_list.append(vv)
                 total_ms += ms
                 pos += 1
                 idx += 1
 
         assert last_logits is not None
+        if use_ring:
+            assert self._tap_ring is not None
+            return (
+                last_logits,
+                self._tap_ring[:, :pos, :],
+                torch.empty((0,), dtype=torch.bfloat16),
+                torch.empty((0,), dtype=torch.bfloat16),
+                total_ms,
+            )
         return (
             last_logits,
             torch.cat(taps_list, dim=0),
@@ -2555,31 +2628,43 @@ class Inkling2SpeculativeRunner:
                     cg_dec.state_view("tok").fill_(int(block_toks[0]))
                     cg_dec.state_view("slot_mapping").fill_(pos)
                     cg_dec.state_view("seq_lens").fill_(pos + 1)
-                    cg_dec.state_view("tau").copy_(compute_tau(self.cfg, [pos]))
+                    if not self.gpu_tau:
+                        cg_dec.state_view("tau").copy_(compute_tau(self.cfg, [pos]))
                     ms_v, _, _ = cg_dec.run(n_steps=1, warm_steps=0)
                     total_verify_ms += ms_v
                     verify_steps += 1
                     continue
                 cg_ver = self.verify_buckets[step_ver_len]
+                cg_cm = self.sconv_commit_buckets.get(step_ver_len)
                 pre_sconv = (
-                    cg_dec.state_view("k_conv_states").clone(),
-                    cg_dec.state_view("v_conv_states").clone(),
-                    cg_dec.state_view("attn_conv_states").clone(),
-                    cg_dec.state_view("mlp_conv_states").clone(),
+                    None
+                    if cg_cm is not None
+                    else (
+                        cg_dec.state_view("k_conv_states").clone(),
+                        cg_dec.state_view("v_conv_states").clone(),
+                        cg_dec.state_view("attn_conv_states").clone(),
+                        cg_dec.state_view("mlp_conv_states").clone(),
+                    )
                 )
                 positions = list(range(pos, pos + step_ver_len))
                 cg_ver.state_view("tok").copy_(torch.tensor(block_toks, dtype=torch.int32))
                 cg_ver.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
                 cg_ver.state_view("seq_lens").fill_(pos + step_ver_len)
-                cg_ver.state_view("tau").copy_(compute_tau(self.cfg, positions))
+                if not self.gpu_tau:
+                    cg_ver.state_view("tau").copy_(compute_tau(self.cfg, positions))
                 ms_v, _, _ = cg_ver.run(n_steps=1, warm_steps=0)
                 total_verify_ms += ms_v
                 verify_steps += 1
-                _, _, _, _, sconv_ins = self._unpack_outputs(cg_ver.output_views(), step_ver_len, has_sconv=True)
-                assert sconv_ins is not None
                 accepted = self.coord.bcast_ints(None, 1)[0]
                 if accepted < step_ver_len - 1:
-                    self._rollback_sconv(cg_dec, pre_sconv, sconv_ins, accepted, step_ver_len, n_visits)
+                    if cg_cm is not None:
+                        cg_cm.state_view("accept_buf").fill_(int(accepted))
+                        cg_cm.run(n_steps=1, warm_steps=0)
+                    else:
+                        assert pre_sconv is not None
+                        _, _, _, _, sconv_ins = self._unpack_outputs(cg_ver.output_views(), step_ver_len, has_sconv=True)
+                        assert sconv_ins is not None
+                        self._rollback_sconv(cg_dec, pre_sconv, sconv_ins, accepted, step_ver_len, n_visits)
             wall_ms = (time.perf_counter() - t_gen0) * 1000.0
             yield {
                 "new_tokens": [],
@@ -2609,17 +2694,20 @@ class Inkling2SpeculativeRunner:
             else int(torch.multinomial(torch.softmax(lg0.float() / temperature, dim=-1), 1).item())
         )
 
-        # Track context KV (for DFly2) or DSpark KV cache
-        all_toks = list(prompt_ids)
-        all_taps = [pre_taps]
-        all_k = [pre_k]
-        all_v = [pre_v]
-        all_topk_ids: list[torch.Tensor] = [torch.zeros((len(prompt_ids), self.harvest_topk), dtype=torch.int32)]
-        all_topk_probs: list[torch.Tensor] = [torch.zeros((len(prompt_ids), self.harvest_topk), dtype=torch.bfloat16)]
-        tv0, ti0 = torch.topk(lg0, k=self.harvest_topk)
-        tp0 = torch.softmax(tv0.float(), dim=-1)
-        all_topk_ids[0][-1] = ti0.to(torch.int32).cpu()
-        all_topk_probs[0][-1] = tp0.to(torch.bfloat16).cpu()
+        # Track context KV / harvest trajectories only when online_trainer is active
+        all_toks = list(prompt_ids) if self.online_trainer is not None else []
+        all_taps = [pre_taps] if self.online_trainer is not None else []
+        all_k = [pre_k] if self.online_trainer is not None else []
+        all_v = [pre_v] if self.online_trainer is not None else []
+        all_topk_ids: list[torch.Tensor] = []
+        all_topk_probs: list[torch.Tensor] = []
+        if self.online_trainer is not None:
+            all_topk_ids = [torch.zeros((len(prompt_ids), self.harvest_topk), dtype=torch.int32)]
+            all_topk_probs = [torch.zeros((len(prompt_ids), self.harvest_topk), dtype=torch.bfloat16)]
+            tv0, ti0 = torch.topk(lg0, k=self.harvest_topk)
+            tp0 = torch.softmax(tv0.float(), dim=-1)
+            all_topk_ids[0][-1] = ti0.to(torch.int32).cpu()
+            all_topk_probs[0][-1] = tp0.to(torch.bfloat16).cpu()
 
         if lock_ctx is not None:
             assert self.online_trainer is not None
@@ -2629,7 +2717,11 @@ class Inkling2SpeculativeRunner:
             if self.is_compiled_mtp:
                 assert isinstance(self.draft, Inkling2MTPDrafter)
                 self.draft.reset_cache()
-                self.draft.append_context(pre_taps, start_pos=0, layout="tnh")
+                self.draft.append_context(
+                    pre_taps,
+                    start_pos=0,
+                    layout=("nth" if self._tap_ring is not None else "tnh"),
+                )
                 ctx_k_dev = None
                 ctx_v_dev = None
             elif not self.is_dfly2:
@@ -2644,7 +2736,11 @@ class Inkling2SpeculativeRunner:
             else:
                 ctx_k_dev = pre_k.to(self.draft_device)
                 ctx_v_dev = pre_v.to(self.draft_device)
-            last_tap = pre_taps[-1:].to(self.draft_device)
+            last_tap = (
+                torch.empty((0,), dtype=torch.bfloat16)
+                if self._tap_ring is not None
+                else pre_taps[-1:].to(self.draft_device)
+            )
             if self.draft_device.type == "mps":
                 torch.mps.synchronize()
         finally:
@@ -2710,6 +2806,8 @@ class Inkling2SpeculativeRunner:
 
         pending_taps: list[torch.Tensor] = []
         pending_start_pos: int | None = None
+        pending_end_pos: int = 0
+        use_tap_ring = self._tap_ring is not None
 
         while len(generated) < max_new_tokens and not hit_eos:
             rem = max_new_tokens - len(generated)
@@ -2735,7 +2833,16 @@ class Inkling2SpeculativeRunner:
                     self.online_trainer._serving_want_mps.set()
                     lock_ctx.acquire()
                 try:
-                    if pending_taps:
+                    if use_tap_ring and pending_start_pos is not None and pending_end_pos > pending_start_pos:
+                        assert self._tap_ring is not None and isinstance(self.draft, Inkling2MTPDrafter)
+                        self.draft.append_context(
+                            self._tap_ring[:, pending_start_pos:pending_end_pos, :],
+                            start_pos=pending_start_pos,
+                            layout="nth",
+                        )
+                        pending_start_pos = None
+                        pending_end_pos = 0
+                    elif pending_taps:
                         flush_taps = torch.cat(pending_taps, dim=0)
                         assert pending_start_pos is not None
                         if self.is_compiled_mtp:
@@ -2759,11 +2866,17 @@ class Inkling2SpeculativeRunner:
                     td_prop = time.perf_counter()
                     if self.is_compiled_mtp:
                         assert isinstance(self.draft, Inkling2MTPDrafter)
-                        if self.draft.markov_on_metal and temperature <= 0.0:
+                        if self.draft.markov_on_metal and (
+                            temperature <= 0.0 or "temp_buf" in self.draft.block_step._state_meta
+                        ):
                             draft_ids, draft_confs = self.draft.propose_block_adaptive(
-                                anchor_tok, pos, active_k=k_draft
+                                anchor_tok, pos, active_k=k_draft, temperature=temperature
                             )
-                            draft_probs = torch.ones((len(draft_ids),), dtype=torch.float32)
+                            draft_probs = (
+                                torch.tensor(draft_confs, dtype=torch.float32)
+                                if temperature > 0.0
+                                else torch.ones((len(draft_ids),), dtype=torch.float32)
+                            )
                         else:
                             draft_ids, draft_probs = self.draft.propose_block(
                                 anchor_tok, pos, num_tokens=k_draft, temperature=temperature
@@ -2824,12 +2937,15 @@ class Inkling2SpeculativeRunner:
                 pad = [0] * (max_ver_len - step_ver_len)
                 self.coord.bcast_ints([0, pos, step_ver_len] + block_toks + pad, hdr_len)
 
+            ver_taps_nth: torch.Tensor | None = None
+            ver_taps: torch.Tensor | None = None
             if step_ver_len <= 1:
                 # Direct M=1 AR decode bucket (zero extra MoE experts, zero sconv rollback, zero draft ctx call!)
                 cg_dec.state_view("tok").fill_(int(anchor_tok))
                 cg_dec.state_view("slot_mapping").fill_(pos)
                 cg_dec.state_view("seq_lens").fill_(pos + 1)
-                cg_dec.state_view("tau").copy_(compute_tau(self.cfg, [pos]))
+                if not self.gpu_tau:
+                    cg_dec.state_view("tau").copy_(compute_tau(self.cfg, [pos]))
                 ms_v, _, _ = cg_dec.run(n_steps=1, warm_steps=0)
                 total_verify_ms += ms_v
                 verify_steps += 1
@@ -2842,7 +2958,10 @@ class Inkling2SpeculativeRunner:
                     else int(torch.multinomial(torch.softmax(lg_view.float() / temperature, dim=-1), 1).item())
                 )
                 ver_logits = lg_view.unsqueeze(0)
-                ver_taps = dec_outs[1].view(self.n_taps, 1, self.cfg.hidden_size).transpose(0, 1).contiguous().clone()
+                if use_tap_ring:
+                    ver_taps_nth = dec_outs[1].view(self.n_taps, 1, self.cfg.hidden_size)
+                else:
+                    ver_taps = dec_outs[1].view(self.n_taps, 1, self.cfg.hidden_size).transpose(0, 1).contiguous().clone()
                 if self.online_trainer is not None or self.is_dfly2:
                     ver_k = dec_outs[2].view(1, self.n_kv_local, self.cfg.head_dim).clone()
                     ver_v = dec_outs[3].view(1, self.n_kv_local, self.cfg.head_dim).clone()
@@ -2851,25 +2970,39 @@ class Inkling2SpeculativeRunner:
                     ver_v = torch.empty((0,), dtype=torch.bfloat16)
             else:
                 cg_ver = self.verify_buckets[step_ver_len]
+                cg_cm = self.sconv_commit_buckets.get(step_ver_len)
                 pre_sconv = (
-                    cg_dec.state_view("k_conv_states").clone(),
-                    cg_dec.state_view("v_conv_states").clone(),
-                    cg_dec.state_view("attn_conv_states").clone(),
-                    cg_dec.state_view("mlp_conv_states").clone(),
+                    None
+                    if cg_cm is not None
+                    else (
+                        cg_dec.state_view("k_conv_states").clone(),
+                        cg_dec.state_view("v_conv_states").clone(),
+                        cg_dec.state_view("attn_conv_states").clone(),
+                        cg_dec.state_view("mlp_conv_states").clone(),
+                    )
                 )
                 positions = list(range(pos, pos + step_ver_len))
                 cg_ver.state_view("tok").copy_(torch.tensor(block_toks, dtype=torch.int32))
                 cg_ver.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
                 cg_ver.state_view("seq_lens").fill_(pos + step_ver_len)
-                cg_ver.state_view("tau").copy_(compute_tau(self.cfg, positions))
+                if not self.gpu_tau:
+                    cg_ver.state_view("tau").copy_(compute_tau(self.cfg, positions))
                 ms_v, _, _ = cg_ver.run(n_steps=1, warm_steps=0)
                 total_verify_ms += ms_v
                 verify_steps += 1
 
-                ver_logits, ver_taps, ver_k, ver_v, sconv_ins = self._unpack_outputs(
-                    cg_ver.output_views(), step_ver_len, has_sconv=True
-                )
-                assert sconv_ins is not None
+                ver_outs = cg_ver.output_views()
+                if use_tap_ring and cg_cm is not None:
+                    # Zero-clone fast path: read logits & [n_taps, step_ver_len, D] taps directly from Metal views!
+                    ver_logits = ver_outs[0][:, : self.cfg.vocab_size]
+                    ver_taps_nth = ver_outs[1].view(self.n_taps, step_ver_len, self.cfg.hidden_size)
+                    ver_k = torch.empty((0,), dtype=torch.bfloat16)
+                    ver_v = torch.empty((0,), dtype=torch.bfloat16)
+                    sconv_ins = None
+                else:
+                    ver_logits, ver_taps, ver_k, ver_v, sconv_ins = self._unpack_outputs(
+                        ver_outs, step_ver_len, has_sconv=(cg_cm is None)
+                    )
 
                 # Exact greedy or lossless stochastic rejection sampling across slots 0..k_verify-1
                 accepted = 0
@@ -2906,7 +3039,12 @@ class Inkling2SpeculativeRunner:
                     self.coord.bcast_ints([accepted], 1)
 
                 if accepted < k_verify:
-                    self._rollback_sconv(cg_dec, pre_sconv, sconv_ins, accepted, step_ver_len, n_visits)
+                    if cg_cm is not None:
+                        cg_cm.state_view("accept_buf").fill_(int(accepted))
+                        cg_cm.run(n_steps=1, warm_steps=0)
+                    else:
+                        assert pre_sconv is not None and sconv_ins is not None
+                        self._rollback_sconv(cg_dec, pre_sconv, sconv_ins, accepted, step_ver_len, n_visits)
 
             self.adaptive_k.observe(
                 k_draft=k_draft,
@@ -2918,9 +3056,10 @@ class Inkling2SpeculativeRunner:
 
             n_commit = 1 + accepted
             commit_toks = block_toks[:n_commit]
-            commit_taps = ver_taps[:n_commit]
 
             if self.online_trainer is not None:
+                assert ver_taps is not None
+                commit_taps = ver_taps[:n_commit]
                 commit_k = ver_k[:n_commit]
                 commit_v = ver_v[:n_commit]
                 tv, ti_c = torch.topk(ver_logits[:n_commit], k=self.harvest_topk, dim=-1)
@@ -2933,6 +3072,8 @@ class Inkling2SpeculativeRunner:
                 all_v.append(commit_v)
 
             if self.is_dfly2:
+                assert ver_taps is not None
+                commit_taps = ver_taps[:n_commit]
                 commit_k = ver_k[:n_commit]
                 commit_v = ver_v[:n_commit]
                 if lock_ctx is not None:
@@ -2951,8 +3092,17 @@ class Inkling2SpeculativeRunner:
                         lock_ctx.release()
                         assert self.online_trainer is not None
                         self.online_trainer._serving_want_mps.clear()
+            elif use_tap_ring:
+                # Zero-transpose, zero-list, zero-cat direct ring write in native [n_taps, t, D] layout!
+                assert self._tap_ring is not None and ver_taps_nth is not None
+                if pending_start_pos is None:
+                    pending_start_pos = pos
+                self._tap_ring[:, pos : pos + n_commit, :].copy_(ver_taps_nth[:, :n_commit, :])
+                pending_end_pos = pos + n_commit
             else:
                 # Defer tap ingestion so AR streaks cost 0 ms of drafter compute & flush in one batched ctx_chunk pass!
+                assert ver_taps is not None
+                commit_taps = ver_taps[:n_commit]
                 if pending_start_pos is None:
                     pending_start_pos = pos
                 pending_taps.append(commit_taps)

@@ -77,12 +77,23 @@ from .numerics_ir import (
     MeshIRGraph,
     MixedKVPolicy,
     PassBuildPartialOrderAndEffects,
+    PassBridgeTypedBisimRewrites,
+    PassCollapseAppendAndCopyBisim,
     PassHoistTransientBuffers,
     resolve_exec_codomain,
     resolve_exec_codomain_checked,
     run_numerics_ir_pipeline,
     select_as5_codec,
     solve_as5_block_split,
+)
+
+from .page_table_solver import (
+    AllocClass,
+    PageTableEntry,
+    RingWeightTransfer,
+    UnifiedPageTablePlan,
+    solve_ring_weight_pingpong,
+    solve_unified_page_table,
 )
 
 __all__ = [
@@ -136,7 +147,15 @@ __all__ = [
     "OrthoBasis",
     "OrthoKind",
     "PassBuildPartialOrderAndEffects",
+    "PassBridgeTypedBisimRewrites",
+    "PassCollapseAppendAndCopyBisim",
     "PassHoistTransientBuffers",
+    "AllocClass",
+    "PageTableEntry",
+    "RingWeightTransfer",
+    "UnifiedPageTablePlan",
+    "solve_ring_weight_pingpong",
+    "solve_unified_page_table",
     "QualityEvidence",
     "RAD_FWHT64_BASIS",
     "SM120_RTX5090_REGISTRY",

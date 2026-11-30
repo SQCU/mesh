@@ -4370,7 +4370,29 @@ struct MgMarkovParams {
   uint P_v;
   uint write_logits;
   float softcap;
+  float temperature;
+  uint seed_lo;
+  uint seed_hi;
+  uint step_counter;
 };
+
+inline float mg_markov_philox_u01(uint seed_lo, uint seed_hi, uint step_c, uint lane_c) {
+  uint c0 = step_c, c1 = lane_c, c2 = 0u, c3 = 0u;
+  uint k0 = seed_lo, k1 = seed_hi;
+  for (uint r = 0u; r < 10u; ++r) {
+    ulong p0 = ulong(0xD2511F53u) * ulong(c0);
+    ulong p1 = ulong(0xCD9E8D57u) * ulong(c2);
+    uint hi0 = uint(p0 >> 32), lo0 = uint(p0);
+    uint hi1 = uint(p1 >> 32), lo1 = uint(p1);
+    c0 = hi1 ^ c1 ^ k0;
+    c1 = lo1;
+    c2 = hi0 ^ c3 ^ k1;
+    c3 = lo0;
+    k0 += 0x9E3779B9u;
+    k1 += 0xBB67AE85u;
+  }
+  return float(c0 >> 8) * (1.0f / 16777216.0f);
+}
 
 inline float mg_round_bf16_f32(float x) {
   return float(bfloat(x));
@@ -4709,18 +4731,42 @@ void mg_markov_topk_finish(
       }
     }
     const ulong slot = ulong(b) * ulong(p.n_spec) + ulong(p.step);
-    out_tokens[slot] = mi[0];
-    prev_tok[b] = mi[0];
     MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
       out_top_ids[slot * 8ul + k] = mi[k];
     }
-    if ((p.write_logits & 2u) != 0u) {
+    int chosen_tok = mi[0];
+    float chosen_prob = 1.0f;
+    if (p.temperature > 0.0f) {
+      const float inv_t = 1.0f / p.temperature;
+      const float m0 = mv[0];
+      float w[8];
+      float z = 0.0f;
+      MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
+        w[k] = (mv[k] > -1e20f) ? exp((mv[k] - m0) * inv_t) : 0.0f;
+        z += w[k];
+      }
+      const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+      const float u = mg_markov_philox_u01(p.seed_lo, p.seed_hi, p.step_counter, p.step * 8u + b);
+      float cdf = 0.0f;
+      uint pick = 0u;
+      MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
+        cdf += w[k] * inv_z;
+        if (u <= cdf) { pick = k; break; }
+      }
+      chosen_tok = mi[pick];
+      chosen_prob = w[pick] * inv_z;
+    } else if ((p.write_logits & 2u) != 0u) {
       float z = 0.0f;
       const float m0 = mv[0];
       MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
         if (mv[k] > -1e20f) z += exp(mv[k] - m0);
       }
-      out_conf[slot] = (z > 0.0f) ? (1.0f / z) : 0.0f;
+      chosen_prob = (z > 0.0f) ? (1.0f / z) : 0.0f;
+    }
+    out_tokens[slot] = chosen_tok;
+    prev_tok[b] = chosen_tok;
+    if ((p.write_logits & 2u) != 0u) {
+      out_conf[slot] = chosen_prob;
     }
   }
 }

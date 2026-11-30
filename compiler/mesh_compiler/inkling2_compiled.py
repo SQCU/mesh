@@ -286,6 +286,12 @@ class _CompiledAttention(nn.Module):
             )
             tau_eff = tau
 
+        tau_n_floor = 0.0
+        tau_alpha = 0.0
+        if not self.is_local and self.cfg.log_scaling_n_floor is not None:
+            tau_eff = slot_mapping
+            tau_n_floor = float(self.cfg.log_scaling_n_floor)
+            tau_alpha = float(self.cfg.log_scaling_alpha)
         q_out, k_out, v_out, r_out = torch.ops.mesh.inkling2_qkvr_prep(
             q_raw,
             k_c,
@@ -301,6 +307,8 @@ class _CompiledAttention(nn.Module):
             self.cfg.qk_l2_clip_threshold,
             self.cfg.rel_l2_clip_threshold,
             self.cfg.rms_norm_eps,
+            tau_n_floor,
+            tau_alpha,
         )
         torch.ops.mesh.kv_compressed_store(
             k_out,
@@ -571,8 +579,20 @@ class Inkling2CompiledStep(nn.Module):
         v_conv_states: torch.Tensor,
         attn_conv_states: torch.Tensor,
         mlp_conv_states: torch.Tensor,
+        pre_k_conv: torch.Tensor | None = None,
+        pre_v_conv: torch.Tensor | None = None,
+        pre_attn_conv: torch.Tensor | None = None,
+        pre_mlp_conv: torch.Tensor | None = None,
     ) -> torch.Tensor:
         t_len = int(tok.shape[0])
+        if pre_k_conv is not None and pre_v_conv is not None and pre_attn_conv is not None and pre_mlp_conv is not None:
+            n_vis = int(self.cfg.num_layer_visits)
+            kv_c = int(k_conv_states.shape[1])
+            h_c = int(attn_conv_states.shape[1])
+            torch.ops.mesh.sconv_commit(pre_k_conv, None, None, k_conv_states, n_vis, kv_c, t_len, 0)
+            torch.ops.mesh.sconv_commit(pre_v_conv, None, None, v_conv_states, n_vis, kv_c, t_len, 0)
+            torch.ops.mesh.sconv_commit(pre_attn_conv, None, None, attn_conv_states, n_vis, h_c, t_len, 0)
+            torch.ops.mesh.sconv_commit(pre_mlp_conv, None, None, mlp_conv_states, n_vis, h_c, t_len, 0)
         eps = self.cfg.rms_norm_eps
         norm_v = self.cfg.attn_res_normalize_values
         h0 = torch.ops.mesh.rms_norm(F.embedding(tok, self.embed_tokens), self.embed_norm_weight, eps)
@@ -748,6 +768,197 @@ class Inkling2CompiledStep(nn.Module):
             outs.append(torch.cat(attn_sconv_ins, dim=0))
             outs.append(torch.cat(mlp_sconv_ins, dim=0))
         return tuple(outs)
+
+
+class Inkling2BatchedDecodeStep(Inkling2CompiledStep):
+    """Zero-copy-shared batched decode step (`B > 1, q_len = 1`) for continuous batching.
+
+    Shares 100% of model weights and paged `kv_pools` / `page_codecs` / `page_offsets`
+    zero-copy with the `decode` bucket while giving each batch slot its own row in
+    `block_table[B, max_pages]`, `seq_lens[B]`, and per-slot causal SConv ring states
+    `[num_layer_visits, B, D, 3]`.
+    """
+
+    def __init__(self, cfg: Inkling2CompiledConfig, batch_size: int, **kw: Any) -> None:
+        super().__init__(cfg, last_token_only=False, **kw)
+        self.batch_size = int(batch_size)
+
+    def forward(
+        self,
+        tok: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        block_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        tau: torch.Tensor,
+        page_codecs: torch.Tensor,
+        page_offsets: torch.Tensor,
+        kv_pools: torch.Tensor,
+        k_conv_states: torch.Tensor,
+        v_conv_states: torch.Tensor,
+        attn_conv_states: torch.Tensor,
+        mlp_conv_states: torch.Tensor,
+    ) -> torch.Tensor:
+        eps = self.cfg.rms_norm_eps
+        norm_v = self.cfg.attn_res_normalize_values
+        h0 = torch.ops.mesh.rms_norm(F.embedding(tok, self.embed_tokens), self.embed_norm_weight, eps)
+
+        stack_t: torch.Tensor | None = None
+        partial = h0
+        prelude_stack_len = 0
+        prelude_stack_t: torch.Tensor | None = None
+        prelude_partial: torch.Tensor | None = None
+        bank_blocks: torch.Tensor | None = None
+        bank_last: torch.Tensor | None = None
+        core_start = self.cfg.loop_core_start
+
+        for visit_idx, (lid, pass_idx) in enumerate(self.cfg.visits):
+            layer = self.layers[lid]
+            looped = pass_idx > 0
+            if self.cfg.is_looped and lid == core_start:
+                if not looped:
+                    prelude_stack_len = 0 if stack_t is None else int(stack_t.shape[0])
+                    prelude_stack_t = stack_t
+                    prelude_partial = partial
+                else:
+                    assert stack_t is not None and prelude_partial is not None
+                    n_s = int(stack_t.shape[0])
+                    bank_blocks = stack_t[prelude_stack_len + 1 : n_s] if n_s > prelude_stack_len + 1 else None
+                    bank_last = partial
+                    stack_t = prelude_stack_t
+                    partial = prelude_partial
+
+            messages: torch.Tensor | None = None
+            if stack_t is None and lid == 0:
+                if layer.is_local:
+                    a0 = torch.ops.mesh.rms_norm(partial, layer.attn_norm_weight[0], eps)
+                    x_q, x_k, x_v = a0, a0, a0
+                else:
+                    x_q = torch.ops.mesh.rms_norm(partial, layer.attn_norm_weight[0], eps)
+                    x_k = torch.ops.mesh.rms_norm(partial, layer.attn_norm_weight[1], eps)
+                    x_v = torch.ops.mesh.rms_norm(partial, layer.attn_norm_weight[2], eps)
+            else:
+                q_attn = self.attn_queries[lid - 1]
+                if looped:
+                    assert bank_last is not None and layer.controllers is not None and self.message_queries is not None
+                    dest_mix = torch.ops.mesh.attn_res_mix_q(stack_t, partial, None, q_attn, None, eps, norm_v)
+                    mq = self.message_queries[lid - core_start]
+                    messages = torch.ops.mesh.attn_res_mix_q(bank_blocks, bank_last, None, mq, None, eps, True)
+                    d0 = dest_mix[0]
+                    d1 = d0 if layer.is_local else dest_mix[1]
+                    d2 = d0 if layer.is_local else dest_mix[2]
+                    w0 = layer.attn_norm_weight[0]
+                    w1 = w0 if layer.is_local else layer.attn_norm_weight[1]
+                    w2 = w0 if layer.is_local else layer.attn_norm_weight[2]
+                    x_q = layer.controllers["attn"](d0, messages[0], w0, eps)
+                    x_k = layer.controllers["k"](d1, messages[1], w1, eps)
+                    x_v = layer.controllers["v"](d2, messages[2], w2, eps)
+                else:
+                    mixed = torch.ops.mesh.attn_res_mix_q(
+                        stack_t, partial, None, q_attn, layer.attn_norm_weight, eps, norm_v
+                    )
+                    if layer.is_local:
+                        x_q = mixed[0]
+                        x_k, x_v = x_q, x_q
+                    else:
+                        x_q, x_k, x_v = mixed[0], mixed[1], mixed[2]
+
+            a = layer.attn
+            q_raw = F.linear(x_q, a.wq_du)
+            k_raw = F.linear(x_k, a.wk_dv)
+            v_raw = F.linear(x_v, a.wv_dv)
+            r_raw = F.linear(x_q, a.wr_du)
+            gate = F.linear(x_q, a.gate_attn)
+            sinks = F.linear(x_q, a.attn_sink_proj)
+
+            kv_dim_local = a.n_kv_local * a.head_dim
+            kc_in = k_conv_states[visit_idx][:, :kv_dim_local] if int(k_conv_states.shape[2]) != kv_dim_local else k_conv_states[visit_idx]
+            vc_in = v_conv_states[visit_idx][:, :kv_dim_local] if int(v_conv_states.shape[2]) != kv_dim_local else v_conv_states[visit_idx]
+            if a.is_local:
+                assert a.k_sconv_weight is not None and a.v_sconv_weight is not None
+                k_c = torch.ops.mesh.sconv_update(
+                    k_raw.unsqueeze(1), a.k_sconv_weight, kc_in, self.cfg.sconv_kernel_size, False
+                ).squeeze(1)
+                v_c = torch.ops.mesh.sconv_update(
+                    v_raw.unsqueeze(1), a.v_sconv_weight, vc_in, self.cfg.sconv_kernel_size, False
+                ).squeeze(1)
+                tau_eff = None
+            else:
+                assert (
+                    a.k_sconv_static_w is not None
+                    and a.k_sconv_weight_proj is not None
+                    and a.v_sconv_static_w is not None
+                    and a.v_sconv_weight_proj is not None
+                )
+                k_dyn = F.linear(x_k, a.k_sconv_weight_proj)
+                v_dyn = F.linear(x_v, a.v_sconv_weight_proj)
+                inv_n = (2 * self.cfg.sconv_kernel_size + 1) ** -0.5
+                k_c = torch.ops.mesh.sconv_dynamic_update(
+                    k_raw.unsqueeze(1), a.k_sconv_static_w, k_dyn, kc_in, a.n_kv_local, inv_n
+                ).squeeze(1)
+                v_c = torch.ops.mesh.sconv_dynamic_update(
+                    v_raw.unsqueeze(1), a.v_sconv_static_w, v_dyn, vc_in, a.n_kv_local, inv_n
+                ).squeeze(1)
+                tau_eff = tau
+
+            q_out, k_out, v_out, r_out = torch.ops.mesh.inkling2_qkvr_prep(
+                q_raw, k_c, v_c, r_raw, a.q_scale, a.r_scale, tau_eff,
+                a.n_q_local, a.n_kv_local, a.head_dim, a.d_rel,
+                self.cfg.qk_l2_clip_threshold, self.cfg.rel_l2_clip_threshold, self.cfg.rms_norm_eps,
+            )
+            torch.ops.mesh.kv_compressed_store(
+                k_out, v_out, kv_pools[visit_idx], page_codecs, page_offsets, slot_mapping, None, a.head_dim, False
+            )
+            attn_g = torch.ops.mesh.paged_mixed_attention(
+                q_out, r_out, kv_pools[visit_idx], page_codecs, page_offsets,
+                block_table, seq_lens, a.rel_logits_proj, sinks, gate, None,
+                a.n_q_local, a.n_kv_local, a.head_dim, a.d_rel, a.rel_extent, a.window, a.scale,
+                1, False,
+            )
+            attn_raw = F.linear(attn_g, a.wo_ud)
+            if self.world_size > 1 and not a.attn_replicated:
+                attn_raw = torch.ops.mesh.all_reduce_sum(attn_raw)
+            attn_out = torch.ops.mesh.sconv_update(
+                attn_raw.unsqueeze(1), layer.attn_sconv_weight, attn_conv_states[visit_idx], self.cfg.sconv_kernel_size, False
+            ).squeeze(1)
+
+            first_in_block = (lid % self.block_size) == 0
+            q_mlp = self.mlp_queries[lid]
+            if first_in_block:
+                next_stack = partial.unsqueeze(0) if stack_t is None else torch.cat([stack_t, partial.unsqueeze(0)], dim=0)
+                mlp_stack_t, mlp_last, mlp_add = next_stack, attn_out, None
+            else:
+                next_stack, mlp_stack_t, mlp_last, mlp_add = stack_t, stack_t, partial, attn_out
+
+            if looped and messages is not None:
+                assert layer.controllers is not None
+                mlp_dest = torch.ops.mesh.attn_res_mix_q(mlp_stack_t, mlp_last, mlp_add, q_mlp, None, eps, norm_v)[0]
+                mlp_in = layer.controllers["mlp"](mlp_dest, messages[3], layer.mlp_norm_weight[0], eps)
+            else:
+                mlp_in = torch.ops.mesh.attn_res_mix_q(
+                    mlp_stack_t, mlp_last, mlp_add, q_mlp, layer.mlp_norm_weight, eps, norm_v
+                )[0]
+
+            mlp_raw = layer.mlp(mlp_in)
+            mlp_out = torch.ops.mesh.sconv_update(
+                mlp_raw.unsqueeze(1), layer.mlp_sconv_weight, mlp_conv_states[visit_idx], self.cfg.sconv_kernel_size, False
+            ).squeeze(1)
+
+            if first_in_block:
+                stack_t = next_stack
+                partial = attn_out + mlp_out
+            else:
+                partial = partial + attn_out + mlp_out
+
+        final_hidden = torch.ops.mesh.attn_res_mix_q(
+            stack_t, partial, None, self.output_query, self.norm_weight, eps, norm_v
+        )[0]
+        logits = F.linear(final_hidden, self.unembed_weight)
+        if self.vocab_parallel:
+            return torch.ops.mesh.vocab_argmax(logits, tok, seq_lens, self.vocab_start, False)
+        cap = self.cfg.final_logit_softcapping
+        if cap > 0.0:
+            logits = torch.tanh(logits / cap) * cap
+        return logits
 
 
 @torch.no_grad()
@@ -1285,6 +1496,7 @@ def compile_inkling2_buckets(
     prefill_chunk: int = 16,
     verify_len: int = 0,
     verify_lens: tuple[int, ...] | list[int] | None = None,
+    batch_sizes: tuple[int, ...] | list[int] | None = None,
     comm_id: str = "inkling2",
     wire_mode: str = "gather",
     kv_policy: MixedKVPolicy | None = None,
@@ -1506,7 +1718,38 @@ def compile_inkling2_buckets(
         )
 
     verify_buckets: dict[int, CompiledFXMetal] = {}
+    sconv_commit_buckets: dict[int, CompiledFXMetal] = {}
     if eff_verify_lens:
+        class _SconvCommitStep(nn.Module):
+            def __init__(self, n_vis: int, kv_c: int, h_c: int, t_len_sc: int) -> None:
+                super().__init__()
+                self.n_vis = int(n_vis)
+                self.kv_c = int(kv_c)
+                self.h_c = int(h_c)
+                self.t_len_sc = int(t_len_sc)
+
+            def forward(
+                self,
+                accept_buf: torch.Tensor,
+                pre_k_conv: torch.Tensor,
+                pre_v_conv: torch.Tensor,
+                pre_attn_conv: torch.Tensor,
+                pre_mlp_conv: torch.Tensor,
+                k_sconv_ins: torch.Tensor,
+                v_sconv_ins: torch.Tensor,
+                attn_sconv_ins: torch.Tensor,
+                mlp_sconv_ins: torch.Tensor,
+                k_conv_states: torch.Tensor,
+                v_conv_states: torch.Tensor,
+                attn_conv_states: torch.Tensor,
+                mlp_conv_states: torch.Tensor,
+            ) -> torch.Tensor:
+                torch.ops.mesh.sconv_commit(pre_k_conv, k_sconv_ins, accept_buf, k_conv_states, self.n_vis, self.kv_c, self.t_len_sc, 1)
+                torch.ops.mesh.sconv_commit(pre_v_conv, v_sconv_ins, accept_buf, v_conv_states, self.n_vis, self.kv_c, self.t_len_sc, 1)
+                torch.ops.mesh.sconv_commit(pre_attn_conv, attn_sconv_ins, accept_buf, attn_conv_states, self.n_vis, self.h_c, self.t_len_sc, 1)
+                torch.ops.mesh.sconv_commit(pre_mlp_conv, mlp_sconv_ins, accept_buf, mlp_conv_states, self.n_vis, self.h_c, self.t_len_sc, 1)
+                return accept_buf
+
         with torch.device("meta"):
             mod_ver = Inkling2CompiledStep(
                 cfg,
@@ -1520,19 +1763,127 @@ def compile_inkling2_buckets(
                 vocab_parallel=vocab_parallel,
                 attn_replicated=layer_1push,
             ).eval()
+        first_ver_cg: CompiledFXMetal | None = None
         for vl in eff_verify_lens:
-            meta_ver_inputs = tuple(t.to("meta") for t in _sample_inputs(vl))
+            base_meta_in = tuple(t.to("meta") for t in _sample_inputs(vl))
+            ver_share = dict(share_map)
+            if enable_draft_outputs:
+                pre_meta = (
+                    torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16, device="meta"),
+                    torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16, device="meta"),
+                    torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16, device="meta"),
+                    torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16, device="meta"),
+                )
+                meta_ver_inputs = base_meta_in + pre_meta
+                if first_ver_cg is not None:
+                    for pnm in ("pre_k_conv", "pre_v_conv", "pre_attn_conv", "pre_mlp_conv"):
+                        ver_share[pnm] = (first_ver_cg, pnm)
+            else:
+                meta_ver_inputs = base_meta_in
             ep_ver = torch.export.export(mod_ver, meta_ver_inputs)
-            verify_buckets[vl] = compile_fx_to_metal(
+            cg_v = compile_fx_to_metal(
                 ep_ver,
                 world_size=world_size,
                 rank=rank,
                 comm_id=f"{comm_id}_ver{vl}",
                 wire_mode=wire_mode,
-                shared_buffers=share_map,
+                shared_buffers=ver_share,
                 kv_policy=kv_policy,
             )
+            verify_buckets[vl] = cg_v
+            if first_ver_cg is None:
+                first_ver_cg = cg_v
+            if enable_draft_outputs:
+                n_out = len(cg_v._output_meta)
+                cg_v.expose_output_as_state(n_out - 4, "k_sconv_ins")
+                cg_v.expose_output_as_state(n_out - 3, "v_sconv_ins")
+                cg_v.expose_output_as_state(n_out - 2, "attn_sconv_ins")
+                cg_v.expose_output_as_state(n_out - 1, "mlp_sconv_ins")
+                mod_cm = _SconvCommitStep(cfg.num_layer_visits, n_kv_local * cfg.head_dim, cfg.hidden_size, vl).eval()
+                cm_in = (
+                    torch.zeros((1,), dtype=torch.int32),
+                    torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16),
+                    torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16),
+                    torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16),
+                    torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16),
+                    torch.zeros((cfg.num_layer_visits * vl, n_kv_local * cfg.head_dim), dtype=torch.bfloat16),
+                    torch.zeros((cfg.num_layer_visits * vl, n_kv_local * cfg.head_dim), dtype=torch.bfloat16),
+                    torch.zeros((cfg.num_layer_visits * vl, cfg.hidden_size), dtype=torch.bfloat16),
+                    torch.zeros((cfg.num_layer_visits * vl, cfg.hidden_size), dtype=torch.bfloat16),
+                    torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16),
+                    torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16),
+                    torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16),
+                    torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16),
+                )
+                cm_share = {
+                    "pre_k_conv": (cg_v, "pre_k_conv"),
+                    "pre_v_conv": (cg_v, "pre_v_conv"),
+                    "pre_attn_conv": (cg_v, "pre_attn_conv"),
+                    "pre_mlp_conv": (cg_v, "pre_mlp_conv"),
+                    "k_sconv_ins": (cg_v, "k_sconv_ins"),
+                    "v_sconv_ins": (cg_v, "v_sconv_ins"),
+                    "attn_sconv_ins": (cg_v, "attn_sconv_ins"),
+                    "mlp_sconv_ins": (cg_v, "mlp_sconv_ins"),
+                    "k_conv_states": (cg_dec, "k_conv_states"),
+                    "v_conv_states": (cg_dec, "v_conv_states"),
+                    "attn_conv_states": (cg_dec, "attn_conv_states"),
+                    "mlp_conv_states": (cg_dec, "mlp_conv_states"),
+                }
+                ep_cm = torch.export.export(mod_cm, cm_in)
+                sconv_commit_buckets[vl] = compile_fx_to_metal(
+                    ep_cm,
+                    world_size=1,
+                    rank=0,
+                    comm_id=f"{comm_id}_scommit{vl}",
+                    wire_mode=wire_mode,
+                    shared_buffers=cm_share,
+                )
     cg_verify: CompiledFXMetal | None = verify_buckets[max_verify_len] if max_verify_len in verify_buckets else None
+
+    eff_batch_sizes = tuple(sorted({int(b) for b in (batch_sizes or ()) if int(b) >= 2}))
+    batch_decode_buckets: dict[int, CompiledFXMetal] = {}
+    if eff_batch_sizes:
+        per_step_batch = {
+            "tok", "slot_mapping", "block_table", "seq_lens", "tau",
+            "k_conv_states", "v_conv_states", "attn_conv_states", "mlp_conv_states",
+        }
+        share_map_batch = {k: (cg_dec, k) for k in cg_dec._state_meta if k not in per_step_batch}
+        kv_dim_local_max = n_kv_local * cfg.head_dim
+        for bsz in eff_batch_sizes:
+            with torch.device("meta"):
+                mod_b = Inkling2BatchedDecodeStep(
+                    cfg,
+                    batch_size=bsz,
+                    world_size=world_size,
+                    rank=rank,
+                    tail_mxfp8_repack=tail_mxfp8_repack,
+                    vocab_parallel=vocab_parallel,
+                    attn_replicated=layer_1push,
+                ).eval()
+            meta_b_in = (
+                torch.zeros((bsz,), dtype=torch.int32, device="meta"),
+                torch.zeros((bsz,), dtype=torch.int64, device="meta"),
+                torch.zeros((bsz, max_pages), dtype=torch.int32, device="meta"),
+                torch.ones((bsz,), dtype=torch.int32, device="meta"),
+                torch.ones((bsz,), dtype=torch.float32, device="meta"),
+                torch.zeros((max_pages,), dtype=torch.uint8, device="meta"),
+                torch.arange(max_pages, dtype=torch.int64, device="meta") * page_bytes_per_side,
+                torch.zeros((cfg.num_layer_visits, pool_bytes_per_visit), dtype=torch.uint8, device="meta"),
+                torch.zeros((cfg.num_layer_visits, bsz, kv_dim_local_max, 3), dtype=torch.bfloat16, device="meta"),
+                torch.zeros((cfg.num_layer_visits, bsz, kv_dim_local_max, 3), dtype=torch.bfloat16, device="meta"),
+                torch.zeros((cfg.num_layer_visits, bsz, cfg.hidden_size, 3), dtype=torch.bfloat16, device="meta"),
+                torch.zeros((cfg.num_layer_visits, bsz, cfg.hidden_size, 3), dtype=torch.bfloat16, device="meta"),
+            )
+            ep_b = torch.export.export(mod_b, meta_b_in)
+            batch_decode_buckets[bsz] = compile_fx_to_metal(
+                ep_b,
+                world_size=world_size,
+                rank=rank,
+                comm_id=f"{comm_id}_b{bsz}",
+                wire_mode=wire_mode,
+                shared_buffers=share_map_batch,
+                kv_policy=kv_policy,
+            )
 
     return {
         "config": cfg,
@@ -1541,6 +1892,10 @@ def compile_inkling2_buckets(
         "prefill": cg_prefill,
         "verify": cg_verify,
         "verify_buckets": verify_buckets,
+        "sconv_commit_buckets": sconv_commit_buckets,
+        "gpu_tau": True,
+        "batch_decode_buckets": batch_decode_buckets,
+        "batch_sizes": eff_batch_sizes,
         "prefill_chunk": prefill_chunk,
         "verify_len": max_verify_len,
         "verify_lens": eff_verify_lens,
@@ -1588,6 +1943,7 @@ def run_inkling2_step(
     total_ms = 0.0
     last_logits: torch.Tensor | None = None
 
+    gpu_tau = bool(bundle.get("gpu_tau", False))
     while idx < len(token_ids):
         rem = len(token_ids) - idx
         if cg_pre is not None and p_chunk > 1 and rem >= p_chunk:
@@ -1596,11 +1952,12 @@ def run_inkling2_step(
             cg_pre.state_view("tok").copy_(torch.tensor(chunk, dtype=torch.int32))
             cg_pre.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
             cg_pre.state_view("seq_lens").fill_(pos + p_chunk)
-            cg_pre.state_view("tau").copy_(compute_tau(cfg, positions))
+            if not gpu_tau:
+                cg_pre.state_view("tau").copy_(compute_tau(cfg, positions))
             ms, _, _ = cg_pre.run(n_steps=1, warm_steps=0)
             total_ms += ms
             ov0 = cg_pre.output_views()[0]
-            last_logits = ov0.clone() if ov0.dtype == torch.int32 else ov0[0, : cfg.vocab_size].clone()
+            last_logits = ov0 if ov0.dtype == torch.int32 else ov0[0, : cfg.vocab_size]
             pos += p_chunk
             idx += p_chunk
         else:
@@ -1608,11 +1965,12 @@ def run_inkling2_step(
             cg_dec.state_view("tok").fill_(tok_i)
             cg_dec.state_view("slot_mapping").fill_(pos)
             cg_dec.state_view("seq_lens").fill_(pos + 1)
-            cg_dec.state_view("tau").copy_(compute_tau(cfg, [pos]))
+            if not gpu_tau:
+                cg_dec.state_view("tau").copy_(compute_tau(cfg, [pos]))
             ms, _, _ = cg_dec.run(n_steps=1, warm_steps=0)
             total_ms += ms
             ov0 = cg_dec.output_views()[0]
-            last_logits = ov0.clone() if ov0.dtype == torch.int32 else ov0[0, : cfg.vocab_size].clone()
+            last_logits = ov0 if ov0.dtype == torch.int32 else ov0[0, : cfg.vocab_size]
             pos += 1
             idx += 1
 

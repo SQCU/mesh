@@ -17,7 +17,8 @@ enum mesh_graph_buf_kind {
   MG_BUF_ARENA     = 1, /* static shared Metal activation arena (sub-allocated via MG_BUF_VIEW) */
   MG_BUF_STATE     = 2, /* persistent input/output/KV-cache buffer (host-accessible zero-copy view) */
   MG_BUF_VIEW      = 3, /* zero-copy view into parent buffer at parent_offset (access by view) */
-  MG_BUF_TRANSIENT = 4  /* compiler-aliased transient intermediate (lifetime-colored into shared MTLHeap) */
+  MG_BUF_TRANSIENT = 4, /* compiler-aliased transient intermediate (lifetime-colored into shared MTLHeap) */
+  MG_BUF_PAGETABLE = 5  /* unified single page-table physical pool (shared by transients, scratch, crossings, & ring weights) */
 };
 
 enum mesh_graph_dtype {
@@ -145,7 +146,11 @@ enum mesh_graph_op_kind {
      optional in[4]=ring_buf, in[5]=doorbell_buf for /mesh0 CP ring transport.
      out[0]=out_o [rows, head_dim] bf16, out[1]=out_lse [rows] f32.
      u = {rows, head_dim, wire_mode, is_lse_base_on_e, concurrent, crossing_id, cp_size, 0}. */
-  MG_OP_HIER_SOFTMAX_REDUCE      = 98
+  MG_OP_HIER_SOFTMAX_REDUCE      = 98,
+  MG_OP_SCONV_COMMIT             = 99, /* GPU sconv state snapshot (u3=0) & linear/tree rollback commit (u3=1/2) */
+  MG_OP_TRANSPOSE                = 100, /* coalesced 3D [A,B,C] -> [B,A,C] layout transpose */
+  MG_OP_GATHER_ROWS              = 101, /* dim-0 indexed row gather out[i,:] = src[idx[i],:] */
+  MG_OP_WEIGHT_RING_FETCH        = 102  /* unified page-table ring weight fetch (donor -> dst packed page slot) */
 };
 
 enum mesh_graph_ew_subop {
@@ -182,6 +187,9 @@ void          mesh_graph_destroy(mesh_graph_t *g);
 int           mesh_graph_add_buffer(mesh_graph_t *g, uint64_t nbytes, int kind,
                                     const void *init_data, int parent_buf, uint64_t parent_off);
 int           mesh_graph_import_buffer(mesh_graph_t *g, mesh_graph_t *src_graph, int src_buf_id);
+int           mesh_graph_set_page_table_pool(mesh_graph_t *g, uint64_t total_pages,
+                                             uint32_t page_bytes, int use_mesh0_rdma);
+uint64_t      mesh_graph_page_table_bytes(mesh_graph_t *g);
 void         *mesh_graph_buffer_ptr(mesh_graph_t *g, int buf_id);
 
 int           mesh_graph_add_crossing(mesh_graph_t *g, uint32_t n_elems, uint32_t esize,

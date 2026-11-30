@@ -54,6 +54,7 @@ MG_BUF_ARENA = 1
 MG_BUF_STATE = 2
 MG_BUF_VIEW = 3
 MG_BUF_TRANSIENT = 4
+MG_BUF_PAGETABLE = 5
 
 MG_DTYPE_BF16 = 0
 MG_DTYPE_F16 = 1
@@ -111,6 +112,11 @@ MG_OP_CTRL_UP_GATE_NORM = 94
 MG_OP_EP_RDMA_DISPATCH = 95
 MG_OP_EP_RDMA_COMBINE = 96
 MG_OP_MARKOV_CHAIN = 97
+MG_OP_HIER_SOFTMAX_REDUCE = 98
+MG_OP_SCONV_COMMIT = 99
+MG_OP_TRANSPOSE = 100
+MG_OP_GATHER_ROWS = 101
+MG_OP_WEIGHT_RING_FETCH = 102
 
 # Reserved cross-backend MeshIR opcodes (87..92, matching rdma/mesh-graph.h)
 MG_OP_PARALLEL_FORK = 87
@@ -2709,6 +2715,414 @@ class PassBuildPartialOrderAndEffects:
         return edges
 
 
+class PassCollapseAppendAndCopyBisim:
+    """Pass 1: Weak-bisimulation elision of read-only MG_EW_COPY and destination-passing
+    collapse of dim-0 MG_OP_CONCAT trees & growing prefix append chains (e.g. AttnRes stack_t,
+    taps_cat, sconv_ins). Rewrites repeated concat copies into zero-copy MG_BUF_VIEW slices of
+    one contiguous root buffer."""
+
+    _MUTATING_OPS = frozenset({
+        MG_OP_SCONV_UPDATE,
+        MG_OP_CROSSING_SUM_SCONV,
+        MG_OP_SCONV_COMMIT,
+        MG_OP_KV_COMPRESSED_STORE,
+        MG_OP_HEAD_NORM_ROPE,
+        MG_OP_SPEC_VERIFY_COMMIT,
+        MG_OP_STOCHASTIC_SAMPLE_VERIFY,
+        MG_OP_WRITE_TOK_SLOT,
+        MG_OP_VOCAB_ARGMAX,
+    })
+
+    def run(self, graph: MeshIRGraph) -> int:
+        total_rewrites = 0
+        total_rewrites += self._elide_readonly_copies(graph)
+        total_rewrites += self._collapse_dim0_concats(graph)
+        graph.pass_log.append(f"PassCollapseAppendAndCopyBisim(rewrites={total_rewrites})")
+        return total_rewrites
+
+    def _mutated_roots(self, graph: MeshIRGraph) -> set[str]:
+        def _root(nm: str) -> str:
+            cur = nm
+            while cur in graph.values and graph.values[cur].alias_of is not None:
+                cur = graph.values[cur].alias_of  # type: ignore[assignment]
+            return cur
+
+        muts: set[str] = set()
+        for node in graph.nodes:
+            if node.kind in self._MUTATING_OPS:
+                for nm in node.outputs:
+                    if nm is not None:
+                        muts.add(_root(nm))
+                if node.kind in (MG_OP_SPEC_VERIFY_COMMIT, MG_OP_STOCHASTIC_SAMPLE_VERIFY, MG_OP_WRITE_TOK_SLOT, MG_OP_VOCAB_ARGMAX):
+                    for nm in node.inputs:
+                        if nm is not None:
+                            muts.add(_root(nm))
+            if node.effects is not None:
+                for nm in node.effects.mutates:
+                    muts.add(_root(nm))
+        return muts
+
+    def _elide_readonly_copies(self, graph: MeshIRGraph) -> int:
+        muts = self._mutated_roots(graph)
+
+        def _root(nm: str) -> str:
+            cur = nm
+            while cur in graph.values and graph.values[cur].alias_of is not None:
+                cur = graph.values[cur].alias_of  # type: ignore[assignment]
+            return cur
+
+        has_child: set[str] = set()
+        for v in graph.values.values():
+            if v.alias_of is not None:
+                has_child.add(v.alias_of)
+
+        repl: dict[str, str] = {}
+        new_nodes: list[IRNode] = []
+        elided = 0
+        for node in graph.nodes:
+            # Rewrite inputs using already-elided copies
+            for i, nm in enumerate(node.inputs):
+                if nm is not None and nm in repl:
+                    node.inputs[i] = repl[nm]
+            if (
+                node.kind == MG_OP_ELEMENTWISE
+                and len(node.u) >= 2
+                and node.u[1] == MG_EW_COPY
+                and node.inputs
+                and node.inputs[0] is not None
+                and node.outputs
+                and node.outputs[0] is not None
+            ):
+                src = node.inputs[0]
+                dst = node.outputs[0]
+                sv = graph.values.get(src)
+                dv = graph.values.get(dst)
+                if (
+                    sv is not None
+                    and dv is not None
+                    and not dv.is_persistent
+                    and dv.alias_of is None
+                    and dst not in has_child
+                    and _root(src) not in muts
+                    and _root(dst) not in muts
+                    and sv.nbytes == dv.nbytes
+                    and sv.mg_dtype == dv.mg_dtype
+                ):
+                    repl[dst] = src
+                    elided += 1
+                    continue
+            new_nodes.append(node)
+        if elided:
+            graph.nodes = new_nodes
+        return elided
+
+    def _collapse_dim0_concats(self, graph: MeshIRGraph) -> int:
+        muts = self._mutated_roots(graph)
+
+        def _root(nm: str) -> str:
+            cur = nm
+            while cur in graph.values and graph.values[cur].alias_of is not None:
+                cur = graph.values[cur].alias_of  # type: ignore[assignment]
+            return cur
+
+        # Map value -> producer node index & count of writers
+        prod_idx: dict[str, int] = {}
+        write_cnt: dict[str, int] = {}
+        for i, nd in enumerate(graph.nodes):
+            for o in nd.outputs:
+                if o is not None:
+                    prod_idx[o] = i
+                    write_cnt[o] = write_cnt.get(o, 0) + 1
+
+        # Identify dim-0 MG_OP_CONCAT nodes (M == 1, 2 inputs, 1 output)
+        def _is_dim0_concat(nd: IRNode) -> bool:
+            return (
+                nd.kind == MG_OP_CONCAT
+                and len(nd.u) >= 3
+                and nd.u[0] == 1
+                and len(nd.inputs) >= 2
+                and nd.inputs[0] is not None
+                and nd.inputs[1] is not None
+                and len(nd.outputs) >= 1
+                and nd.outputs[0] is not None
+            )
+
+        concat_by_out: dict[str, int] = {}
+        concat_child_used_by_concat: set[str] = set()
+        for i, nd in enumerate(graph.nodes):
+            if _is_dim0_concat(nd):
+                out_nm = nd.outputs[0]
+                assert out_nm is not None
+                concat_by_out[out_nm] = i
+        for i, nd in enumerate(graph.nodes):
+            if _is_dim0_concat(nd):
+                a, b = nd.inputs[0], nd.inputs[1]
+                if a in concat_by_out:
+                    concat_child_used_by_concat.add(a)  # type: ignore[arg-type]
+                if b in concat_by_out:
+                    concat_child_used_by_concat.add(b)  # type: ignore[arg-type]
+
+        # Root concats are maximal dim-0 concat outputs not fed as input into another dim-0 concat
+        root_concats = [nm for nm in concat_by_out if nm not in concat_child_used_by_concat]
+        if not root_concats:
+            return 0
+
+        has_child_alias: set[str] = set()
+        for v in graph.values.values():
+            if v.alias_of is not None:
+                has_child_alias.add(v.alias_of)
+
+        # Track non-concat uses of intermediate concat nodes (e.g. stack_k read by attn_res_mix)
+        non_concat_users: dict[str, list[int]] = {}
+        for i, nd in enumerate(graph.nodes):
+            if _is_dim0_concat(nd):
+                continue
+            for inp in nd.inputs:
+                if inp is not None and inp in concat_by_out:
+                    non_concat_users.setdefault(inp, []).append(i)
+
+        dead_ops: set[int] = set()
+        insert_after: dict[int, list[IRNode]] = {}
+        redirected_leaves: set[str] = set()
+        collapsed = 0
+        copy_seq = 0
+
+        for root_nm in root_concats:
+            root_val = graph.values.get(root_nm)
+            if root_val is None or root_val.alias_of is not None or _root(root_nm) in muts:
+                continue
+
+            # Flatten binary concat tree into ordered leaves and track every intermediate node's byte span
+            leaves: list[tuple[str, int, int]] = []  # (leaf_name, byte_off, nbytes)
+            inter_spans: list[tuple[str, int, int]] = []  # (inter_concat_name, byte_off, nbytes)
+            tree_ops: list[int] = []
+            valid_tree = True
+            seen_nodes: set[str] = set()
+
+            def _flatten(nm: str, base_off: int) -> int:
+                nonlocal valid_tree
+                if not valid_tree or nm in seen_nodes:
+                    valid_tree = False
+                    return 0
+                v = graph.values.get(nm)
+                if v is None:
+                    valid_tree = False
+                    return 0
+                if nm in concat_by_out:
+                    ci = concat_by_out[nm]
+                    if ci in dead_ops:
+                        valid_tree = False
+                        return 0
+                    seen_nodes.add(nm)
+                    tree_ops.append(ci)
+                    cnd = graph.nodes[ci]
+                    a, b = cnd.inputs[0], cnd.inputs[1]
+                    assert a is not None and b is not None
+                    nb_a = _flatten(a, base_off)
+                    nb_b = _flatten(b, base_off + nb_a)
+                    tot = nb_a + nb_b
+                    if tot != v.nbytes:
+                        valid_tree = False
+                        return 0
+                    if nm != root_nm:
+                        inter_spans.append((nm, base_off, tot))
+                    return tot
+                leaves.append((nm, base_off, v.nbytes))
+                return v.nbytes
+
+            total_nb = _flatten(root_nm, 0)
+            if not valid_tree or total_nb != root_val.nbytes or len(leaves) < 2:
+                continue
+            # Ensure no intermediate concat node is itself a persistent graph output (only root_nm may be)
+            if any(graph.values[inm].is_persistent for inm, _, _ in inter_spans):
+                continue
+
+            # Rewrite intermediate concat nodes (e.g. stack_0..stack_{B-2}) into zero-copy prefix views of root_nm!
+            for inm, boff, nb in inter_spans:
+                iv = graph.values[inm]
+                iv.alias_of = root_nm
+                iv.alias_byte_off = boff
+                iv.buf_kind = MG_BUF_VIEW
+
+            # Redirect each eligible leaf's producer directly into MG_BUF_VIEW(root_nm, boff),
+            # or emit a single flat 1x MG_EW_COPY into view(root_nm, boff) when leaf is shared/persistent.
+            leaf_counts: dict[str, int] = {}
+            for lnm, _, _ in leaves:
+                leaf_counts[lnm] = leaf_counts.get(lnm, 0) + 1
+
+            # Also prevent redirecting a leaf if any op after leaf's producer would write before root_nm exists
+            # (root_nm is allocated for the full span of all views; only verify leaf is single-def & unaliased).
+            for lnm, boff, nb in leaves:
+                lv = graph.values[lnm]
+                pi = prod_idx.get(lnm, -1)
+                pnode = graph.nodes[pi] if pi >= 0 else None
+                can_redirect = (
+                    pnode is not None
+                    and write_cnt.get(lnm, 0) == 1
+                    and leaf_counts[lnm] == 1
+                    and lnm not in redirected_leaves
+                    and not lv.is_persistent
+                    and lv.alias_of is None
+                    and lnm not in has_child_alias
+                    and _root(lnm) not in muts
+                    and pnode.kind not in self._MUTATING_OPS
+                    and pnode.kind not in (MG_OP_CONCAT, MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM)
+                    and (boff % 16) == 0
+                )
+                if can_redirect:
+                    lv.alias_of = root_nm
+                    lv.alias_byte_off = boff
+                    lv.buf_kind = MG_BUF_VIEW
+                    redirected_leaves.add(lnm)
+                else:
+                    # Emit ONE flat 1x MG_EW_COPY right after leaf is produced (or at op 0 if placeholder)
+                    copy_seq += 1
+                    vnm = f"{root_nm}__dp_slot_{copy_seq}"
+                    graph.values[vnm] = IRValue(
+                        vnm,
+                        lv.shape,
+                        lv.mg_dtype,
+                        nb,
+                        buf_kind=MG_BUF_VIEW,
+                        alias_of=root_nm,
+                        alias_byte_off=boff,
+                    )
+                    n_el = math.prod(lv.shape) if lv.shape else (nb // max(1, 2 if lv.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F16) else 4))
+                    cp_op = IRNode(
+                        MG_OP_ELEMENTWISE,
+                        lv.mg_dtype,
+                        inputs=[lnm, None],
+                        outputs=[vnm],
+                        u=[n_el, MG_EW_COPY, 0, 0, 0, 0, 0, 0],
+                    )
+                    anchor = pi if pi >= 0 else prod_idx.get(_root(lnm), -1)
+                    insert_after.setdefault(anchor, []).append(cp_op)
+
+            for ci in tree_ops:
+                dead_ops.add(ci)
+            collapsed += len(tree_ops)
+
+        if collapsed > 0:
+            new_nodes: list[IRNode] = []
+            if -1 in insert_after:
+                new_nodes.extend(insert_after[-1])
+            for i, nd in enumerate(graph.nodes):
+                if i not in dead_ops:
+                    new_nodes.append(nd)
+                if i in insert_after:
+                    new_nodes.extend(insert_after[i])
+            graph.nodes = new_nodes
+        return collapsed
+
+
+class PassBridgeTypedBisimRewrites:
+    """Pass 2A: Bridges Tier-1 weak_bisim rewrites (bisim_rewrites.py) directly onto MeshIRGraph:
+      1. CoalesceLinearAllReduce: AR(A) + AR(B) -> AR(A + B) when two standalone MG_OP_ALLREDUCE
+         outputs meet at MG_EW_ADD with no other consumers.
+      2. CommuteSoftcapBeforeArgmax: elides monotone MG_EW_SOFTCAP immediately preceding
+         MG_OP_VOCAB_ARGMAX when the softcapped logits have no other consumer."""
+
+    def run(self, graph: MeshIRGraph) -> int:
+        applied = 0
+        # Build consumer counts
+        use_cnt: dict[str, int] = {}
+        prod: dict[str, int] = {}
+        for i, nd in enumerate(graph.nodes):
+            for inp in nd.inputs:
+                if inp is not None:
+                    use_cnt[inp] = use_cnt.get(inp, 0) + 1
+            for o in nd.outputs:
+                if o is not None:
+                    prod[o] = i
+
+        dead: set[int] = set()
+        insert_after: dict[int, list[IRNode]] = {}
+
+        # Rule 1: AR(A) + AR(B) -> AR(A + B)
+        for i, nd in enumerate(graph.nodes):
+            if (
+                nd.kind == MG_OP_ELEMENTWISE
+                and len(nd.u) >= 2
+                and nd.u[1] == MG_EW_ADD
+                and len(nd.inputs) >= 2
+                and nd.inputs[0] is not None
+                and nd.inputs[1] is not None
+                and nd.outputs
+                and nd.outputs[0] is not None
+            ):
+                a_nm, b_nm = nd.inputs[0], nd.inputs[1]
+                pa = prod.get(a_nm, -1)
+                pb = prod.get(b_nm, -1)
+                if (
+                    pa >= 0
+                    and pb >= 0
+                    and pa != pb
+                    and pa not in dead
+                    and pb not in dead
+                    and graph.nodes[pa].kind == MG_OP_ALLREDUCE
+                    and graph.nodes[pb].kind == MG_OP_ALLREDUCE
+                    and use_cnt.get(a_nm, 0) == 1
+                    and use_cnt.get(b_nm, 0) == 1
+                    and not graph.values[a_nm].is_persistent
+                    and not graph.values[b_nm].is_persistent
+                ):
+                    na = graph.nodes[pa]
+                    nb = graph.nodes[pb]
+                    if na.inputs[0] is not None and nb.inputs[0] is not None and na.crossing_spec == nb.crossing_spec:
+                        out_nm = nd.outputs[0]
+                        sum_nm = f"{out_nm}__pre_ar_sum"
+                        ov = graph.values[out_nm]
+                        graph.values[sum_nm] = IRValue(sum_nm, ov.shape, ov.mg_dtype, ov.nbytes)
+                        nd.inputs[0] = na.inputs[0]
+                        nd.inputs[1] = nb.inputs[0]
+                        nd.outputs[0] = sum_nm
+                        ar_node = IRNode(
+                            MG_OP_ALLREDUCE,
+                            ov.mg_dtype,
+                            inputs=[sum_nm, None, None, None],
+                            outputs=[out_nm, None],
+                            u=list(na.u),
+                            crossing_spec=na.crossing_spec,
+                            attrs={**na.attrs, "bisim_witness": "coalesce_linear_allreduce"},
+                        )
+                        dead.add(pa)
+                        dead.add(pb)
+                        insert_after.setdefault(i, []).append(ar_node)
+                        applied += 1
+
+        # Rule 2: Elide monotone MG_EW_SOFTCAP feeding only MG_OP_VOCAB_ARGMAX (argmax(cap*tanh(x/cap)) == argmax(x))
+        for i, nd in enumerate(graph.nodes):
+            if nd.kind == MG_OP_VOCAB_ARGMAX and nd.inputs and nd.inputs[0] is not None:
+                src = nd.inputs[0]
+                ps = prod.get(src, -1)
+                if (
+                    ps >= 0
+                    and ps not in dead
+                    and graph.nodes[ps].kind == MG_OP_ELEMENTWISE
+                    and len(graph.nodes[ps].u) >= 2
+                    and graph.nodes[ps].u[1] == MG_EW_SOFTCAP
+                    and use_cnt.get(src, 0) == 1
+                    and not graph.values[src].is_persistent
+                    and graph.nodes[ps].inputs[0] is not None
+                ):
+                    nd.inputs[0] = graph.nodes[ps].inputs[0]
+                    nd.attrs["bisim_witness"] = "elide_monotone_softcap_before_argmax"
+                    dead.add(ps)
+                    applied += 1
+
+        if applied > 0:
+            new_nodes: list[IRNode] = []
+            for i, nd in enumerate(graph.nodes):
+                if i not in dead:
+                    new_nodes.append(nd)
+                if i in insert_after:
+                    new_nodes.extend(insert_after[i])
+            graph.nodes = new_nodes
+
+        graph.pass_log.append(f"PassBridgeTypedBisimRewrites(applied={applied})")
+        return applied
+
+
 class PassHoistTransientBuffers:
     """Marks all non-persistent intermediate activations as MG_BUF_TRANSIENT so libmesh-graph.dylib's
     wave-aware plan_transient_aliasing packs them onto a shared MTLHeap safely under MTLDispatchTypeConcurrent."""
@@ -2767,6 +3181,8 @@ def run_numerics_ir_pipeline(
     PassCancelOrthogonalTransforms().run(graph)
     PassCSEAndFuseNormPairCat().run(graph)
     PassFuseSoftcapAndActivations().run(graph)
+    PassCollapseAppendAndCopyBisim().run(graph)
+    PassBridgeTypedBisimRewrites().run(graph)
     PassSelectExecCodomain().run(graph)
     if enable_transient_heap:
         PassHoistTransientBuffers().run(graph)

@@ -185,6 +185,8 @@ def _bind_metal_graph_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
         ("mesh_graph_destroy", [c_vp], None),
         ("mesh_graph_add_buffer", [c_vp, c_u64, c_int, c_vp, c_int, c_u64], c_int),
         ("mesh_graph_import_buffer", [c_vp, c_vp, c_int], c_int),
+        ("mesh_graph_set_page_table_pool", [c_vp, c_u64, c_u32, c_int], c_int),
+        ("mesh_graph_page_table_bytes", [c_vp], c_u64),
         ("mesh_graph_buffer_ptr", [c_vp, c_int], c_vp),
         ("mesh_graph_add_crossing", [c_vp, c_u32, c_u32, c_int, c_int], c_int),
         ("mesh_graph_is_supported_op", [c_u32], c_int),

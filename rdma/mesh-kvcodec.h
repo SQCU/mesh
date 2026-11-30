@@ -139,7 +139,32 @@ struct MgInkling2PrepDesc {
   float    qk_clip_thresh;
   float    rel_clip_thresh;
   float    eps;
+  float    tau_n_floor;
+  float    tau_alpha;
   uint32_t _pad0;
+};
+
+struct MgSconvCommitDesc {
+  uint32_t n_visits;
+  uint32_t C;
+  uint32_t T;
+  uint32_t mode;
+  uint32_t accept_scalar;
+  uint32_t _pad0;
+};
+
+struct MgTransposeDesc {
+  uint32_t A;
+  uint32_t B;
+  uint32_t C;
+  uint32_t elem_bytes;
+};
+
+struct MgGatherRowsDesc {
+  uint32_t M;
+  uint32_t N;
+  uint32_t D;
+  uint32_t elem_bytes;
 };
 
 struct MgSconvDesc {
@@ -381,7 +406,32 @@ struct MgInkling2PrepDesc {
   float qk_clip_thresh;
   float rel_clip_thresh;
   float eps;
+  float tau_n_floor;
+  float tau_alpha;
   uint  _pad0;
+};
+
+struct MgSconvCommitDesc {
+  uint n_visits;
+  uint C;
+  uint T;
+  uint mode;
+  uint accept_scalar;
+  uint _pad0;
+};
+
+struct MgTransposeDesc {
+  uint A;
+  uint B;
+  uint C;
+  uint elem_bytes;
+};
+
+struct MgGatherRowsDesc {
+  uint M;
+  uint N;
+  uint D;
+  uint elem_bytes;
 };
 
 struct MgSconvDesc {
@@ -2216,7 +2266,14 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
   if (t >= c.T) return;
 
   threadgroup float sm_red[16];
-  float tau_t = (c.has_tau != 0u) ? tau[t] : 1.0f;
+  float tau_t = 1.0f;
+  if (c.has_tau == 1u) {
+    tau_t = tau[t];
+  } else if (c.has_tau == 2u) {
+    const device long* slots = reinterpret_cast<const device long*>(tau);
+    float ratio = max(1.0f, float(slots[t] + 1l) / max(c.tau_n_floor, 1.0f));
+    tau_t = 1.0f + c.tau_alpha * log(ratio);
+  }
 
   if (idx < c.n_q_heads) {
     uint h = idx;
@@ -2308,7 +2365,14 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
   uint t = tgid / stride_t;
   uint idx = tgid % stride_t;
   if (t >= c.T) return;
-  float tau_t = (c.has_tau != 0u) ? tau[t] : 1.0f;
+  float tau_t = 1.0f;
+  if (c.has_tau == 1u) {
+    tau_t = tau[t];
+  } else if (c.has_tau == 2u) {
+    const device long* slots = reinterpret_cast<const device long*>(tau);
+    float ratio = max(1.0f, float(slots[t] + 1l) / max(c.tau_n_floor, 1.0f));
+    tau_t = 1.0f + c.tau_alpha * log(ratio);
+  }
 
   if (idx < c.n_q_heads) {
     uint h = idx;
@@ -4192,6 +4256,93 @@ inline float mg_load_logit(const device uchar* buf, ulong idx, bool is_f32) {
     anchor_pos_buf[0] = p0 + int(n_acc);
     out_anchor_tok[0] = t_star;
     draft_tok[0] = t_star;
+  }
+}
+
+[[kernel]] void mg_sconv_snapshot(
+    const device bfloat* state_in  [[buffer(0)]],
+    device bfloat* pre_out         [[buffer(1)]],
+    constant MgSconvCommitDesc& d  [[buffer(2)]],
+    uint gid                       [[thread_position_in_grid]]) {
+  const ulong total = ulong(d.n_visits) * ulong(d.C) * 3ul;
+  if (ulong(gid) >= total) return;
+  pre_out[gid] = state_in[gid];
+}
+
+[[kernel]] void mg_sconv_commit(
+    const device bfloat* pre_state [[buffer(0)]],
+    const device bfloat* x_hist    [[buffer(1)]],
+    const device int* ctrl_buf     [[buffer(2)]],
+    device bfloat* state_io        [[buffer(3)]],
+    constant MgSconvCommitDesc& d  [[buffer(4)]],
+    uint gid                       [[thread_position_in_grid]]) {
+  const ulong total = ulong(d.n_visits) * ulong(d.C);
+  if (ulong(gid) >= total) return;
+  const uint v = uint(ulong(gid) / ulong(d.C));
+  const uint c = uint(ulong(gid) % ulong(d.C));
+  const ulong sbase = (ulong(v) * ulong(d.C) + ulong(c)) * 3ul;
+  const ulong xbase = ulong(v) * ulong(d.T) * ulong(d.C) + ulong(c);
+
+  int slots[3];
+  if (d.mode == 2u) {
+    slots[0] = ctrl_buf[0];
+    slots[1] = ctrl_buf[1];
+    slots[2] = ctrl_buf[2];
+  } else {
+    const int acc = (d.mode == 1u) ? ctrl_buf[0] : int(d.accept_scalar);
+    if (acc >= int(d.T) - 1) return;
+    slots[0] = acc - 2;
+    slots[1] = acc - 1;
+    slots[2] = acc;
+  }
+  for (uint k = 0u; k < 3u; ++k) {
+    int s = slots[k];
+    bfloat val;
+    if (s < 0) {
+      int pi = clamp(3 + s, 0, 2);
+      val = pre_state[sbase + uint(pi)];
+    } else {
+      uint ti = min(uint(s), d.T - 1u);
+      val = x_hist[xbase + ulong(ti) * ulong(d.C)];
+    }
+    state_io[sbase + k] = val;
+  }
+}
+
+[[kernel]] void mg_transpose_abc_bac(
+    const device uchar* src        [[buffer(0)]],
+    device uchar* dst              [[buffer(1)]],
+    constant MgTransposeDesc& d    [[buffer(2)]],
+    uint gid                       [[thread_position_in_grid]]) {
+  const ulong total = ulong(d.A) * ulong(d.B) * ulong(d.C);
+  if (ulong(gid) >= total) return;
+  const uint c = uint(ulong(gid) % ulong(d.C));
+  const ulong ab = ulong(gid) / ulong(d.C);
+  const uint b = uint(ab % ulong(d.B));
+  const uint a = uint(ab / ulong(d.B));
+  const ulong soff = ((ulong(a) * ulong(d.B) + ulong(b)) * ulong(d.C) + ulong(c)) * ulong(d.elem_bytes);
+  const ulong doff = ((ulong(b) * ulong(d.A) + ulong(a)) * ulong(d.C) + ulong(c)) * ulong(d.elem_bytes);
+  for (uint k = 0u; k < d.elem_bytes; ++k) {
+    dst[doff + k] = src[soff + k];
+  }
+}
+
+[[kernel]] void mg_gather_rows(
+    const device uchar* src        [[buffer(0)]],
+    const device int* idx          [[buffer(1)]],
+    device uchar* dst              [[buffer(2)]],
+    constant MgGatherRowsDesc& d   [[buffer(3)]],
+    uint gid                       [[thread_position_in_grid]]) {
+  const ulong row_bytes = ulong(d.D) * ulong(d.elem_bytes);
+  const ulong total = ulong(d.M) * ulong(d.D);
+  if (ulong(gid) >= total) return;
+  const uint m = uint(ulong(gid) / ulong(d.D));
+  const uint col = uint(ulong(gid) % ulong(d.D));
+  const int r = clamp(idx[m], 0, int(d.N) - 1);
+  const ulong soff = ulong(uint(r)) * row_bytes + ulong(col) * ulong(d.elem_bytes);
+  const ulong doff = ulong(m) * row_bytes + ulong(col) * ulong(d.elem_bytes);
+  for (uint k = 0u; k < d.elem_bytes; ++k) {
+    dst[doff + k] = src[soff + k];
   }
 }
 )MSL";
