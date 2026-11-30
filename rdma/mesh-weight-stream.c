@@ -139,7 +139,9 @@ struct mesh_wstream {
 
 static int ws_send_1page(struct mesh_ctx *ctx, uint32_t dst_node, uint32_t dst_idx, const void *payload, uint32_t nbytes) {
   uint32_t pg = MESH_PAGE_NONE;
-  if (mesh_alloc(ctx, 1u, 1, NULL, &pg) != 0 || pg == MESH_PAGE_NONE) return -ENOMEM;
+  while (mesh_alloc(ctx, 1u, 1, NULL, &pg) != 0 || pg == MESH_PAGE_NONE) {
+    ws_cpu_relax();
+  }
   memcpy(mesh_page_ptr(ctx, pg), payload, nbytes);
   struct mesh_xfer x = {
       .src_page = pg,
@@ -147,7 +149,10 @@ static int ws_send_1page(struct mesh_ctx *ctx, uint32_t dst_node, uint32_t dst_i
       .dst_node = dst_node,
       .dst_index = dst_idx,
   };
-  int rc = mesh_write(ctx, &x, 1u);
+  int rc;
+  while ((rc = mesh_write(ctx, &x, 1u)) == ENOMEM) {
+    ws_cpu_relax();
+  }
   mesh_release(ctx, pg);
   return rc ? -rc : 0;
 }
@@ -160,9 +165,11 @@ static void ws_run_send_bcast(struct mesh_wstream *ws, uint32_t tid) {
   if (p0 >= p1) return;
   const uint32_t cnt = p1 - p0;
   const uint32_t slot_off = ws->job_slot * ws->slot_pages;
-  const int n_peers = ws->world_size - 1;
-  const uint32_t batch = 128u;
-  struct mesh_xfer xf[128u * WS_MAX_RANKS];
+  const uint32_t n_peers = (uint32_t)(ws->world_size - 1);
+  if (n_peers == 0u) return;
+  /* Cap each mesh_write call at <= MESH_DESC_FLUSH (240) so every call is 1-desc atomic on ENOMEM retry! */
+  const uint32_t batch = (MESH_DESC_FLUSH / n_peers) ? (MESH_DESC_FLUSH / n_peers) : 1u;
+  struct mesh_xfer xf[MESH_DESC_FLUSH];
 
   for (uint32_t off = 0; off < cnt; off += batch) {
     const uint32_t n = (cnt - off < batch) ? (cnt - off) : batch;
@@ -188,8 +195,11 @@ static void ws_run_send_bcast(struct mesh_wstream *ws, uint32_t tid) {
         };
       }
     }
-    if (nx && n_peers > 0) {
-      int rc = mesh_write(&ws->ctx, xf, nx);
+    if (nx) {
+      int rc;
+      while ((rc = mesh_write(&ws->ctx, xf, nx)) == ENOMEM) {
+        ws_cpu_relax();
+      }
       if (rc != 0) atomic_store_explicit(&ws->job_err, rc, memory_order_release);
     }
   }
@@ -206,11 +216,11 @@ static void ws_run_send_scatter(struct mesh_wstream *ws, uint32_t tid) {
   const uint32_t p1 = (max_p * (tid + 1u)) / nt;
   if (p0 >= p1) return;
 
-  /* Interleave writes across peers so all TB5 links stay saturated in parallel! */
-  const uint32_t batch = 64u;
-  struct mesh_xfer xf[64u * WS_MAX_RANKS];
   const uint32_t n_peers = (uint32_t)(ws->world_size - 1);
-  const uint32_t per_peer_cap = ws->slot_pages / (n_peers ? n_peers : 1u);
+  if (n_peers == 0u) return;
+  const uint32_t batch = (MESH_DESC_FLUSH / n_peers) ? (MESH_DESC_FLUSH / n_peers) : 1u;
+  struct mesh_xfer xf[MESH_DESC_FLUSH];
+  const uint32_t per_peer_cap = ws->slot_pages / n_peers;
 
   for (uint32_t cur = p0; cur < p1; cur += batch) {
     const uint32_t lim = (cur + batch < p1) ? (cur + batch) : p1;
@@ -236,7 +246,10 @@ static void ws_run_send_scatter(struct mesh_wstream *ws, uint32_t tid) {
       }
     }
     if (nx) {
-      int rc = mesh_write(&ws->ctx, xf, nx);
+      int rc;
+      while ((rc = mesh_write(&ws->ctx, xf, nx)) == ENOMEM) {
+        ws_cpu_relax();
+      }
       if (rc != 0) atomic_store_explicit(&ws->job_err, rc, memory_order_release);
     }
   }
