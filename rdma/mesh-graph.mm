@@ -3703,8 +3703,9 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
           threadsPerThreadgroup:MTLSizeMake(32 * (kl / 8), 1, 1)];
       return;
     }
-    // 3. M>=16 aligned (M==16 || M%32==0, N%32==0, K%64==0): Metal 4 MPP NAX tensor ops!
-    if ((M == 16 || (M >= 32 && M % 32 == 0)) && N % 32 == 0 && K % 64 == 0) {
+    // 3. M>=16, N%32==0, K%64==0: Metal 4 MPP NAX tensor ops (arbitrary M>=16 for non-publish / packed)!
+    const bool nax_m_ok = (!do_pub || is_packed) ? (M >= 16) : (M == 16 || (M >= 32 && M % 32 == 0));
+    if (nax_m_ok && N % 32 == 0 && K % 64 == 0) {
       if (!do_pub && M >= 128 && M % 64 == 0 && N >= 64 && N % 64 == 0) {
         id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, "gemm_rows_nax_2_2_2_2_1");
         const int tm = static_cast<int>(M) / 64;
@@ -3725,6 +3726,9 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       if (M > 128) {
         sm = (M % 128 == 0) ? 4 : ((M % 64 == 0) ? 2 : 1);
         ks = 1;
+      } else if ((!do_pub || is_packed) && M > 32 && M <= 64 && N >= 64) {
+        sm = 2;
+        ks = 3;
       } else {
         sm = (um == 2 && N > 64 && M > 64) ? std::min<int>(8, (static_cast<int>(M) + 31) / 32) : 1;
         ks = (sm == 1) ? 4 : 1 + 4 / sm;
