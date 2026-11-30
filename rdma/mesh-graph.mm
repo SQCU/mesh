@@ -7193,8 +7193,16 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &botok = g->bufs[op.out[0]];
         const BufSlot &botop = g->bufs[op.out[1]];
         const bool has_out_lg = (op.u[4] != 0u && op.out[2] >= 0);
+        const bool has_out_conf = (op.out[3] >= 0);
         const BufSlot &bolg = has_out_lg ? g->bufs[op.out[2]] : bblg;
+        const BufSlot &bconf = has_out_conf ? g->bufs[op.out[3]] : bblg;
         const uint32_t B_tot = op.u[0], n_spec = op.u[1], V = op.u[2], R = op.u[3];
+        uint32_t k_run = n_spec;
+        if (op.in[7] >= 0 && g->bufs[op.in[7]].host_ptr) {
+          const int32_t rk = *reinterpret_cast<const int32_t *>(g->bufs[op.in[7]].host_ptr);
+          if (rk >= 1 && static_cast<uint32_t>(rk) < n_spec) k_run = static_cast<uint32_t>(rk);
+        }
+        const uint32_t op_flags = (has_out_lg ? 1u : 0u) | (has_out_conf ? 2u : 0u);
         const uint32_t P_v = (V + 255u) / 256u;
         const float softcap = op.f[0];
 
@@ -7220,9 +7228,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           const NSUInteger tok_off = botok.off + static_cast<NSUInteger>(b0) * n_spec * 4u;
           const NSUInteger top_off = botop.off + static_cast<NSUInteger>(b0) * n_spec * 8u * 4u;
           const NSUInteger olg_off = has_out_lg ? (bolg.off + static_cast<NSUInteger>(b0) * n_spec * V * 2u) : blg_off;
+          const NSUInteger conf_off = has_out_conf ? (bconf.off + static_cast<NSUInteger>(b0) * n_spec * 4u) : 0;
 
-          for (uint32_t s = 0u; s < n_spec; ++s) {
-            MgMarkovHostParams mp{nb, n_spec, V, R, s, P_v, has_out_lg ? 1u : 0u, softcap};
+          for (uint32_t s = 0u; s < k_run; ++s) {
+            MgMarkovHostParams mp{nb, n_spec, V, R, s, P_v, op_flags, softcap};
             [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_markov_rnn_step")];
             [enc setBuffer:bctx.mtl offset:ctx_off atIndex:0];
             [enc setBuffer:banc.mtl offset:anc_off atIndex:1];
@@ -7254,8 +7263,9 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBuffer:botop.mtl offset:top_off atIndex:3];
             [enc setBuffer:scr offset:off_prev atIndex:4];
             [enc setBytes:&mp length:sizeof(mp) atIndex:5];
+            [enc setBuffer:bconf.mtl offset:conf_off atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(nb, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            if (concurrent && (s + 1u < n_spec || b0 + 8u < B_tot)) {
+            if (concurrent && (s + 1u < k_run || b0 + 8u < B_tot)) {
               [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
           }

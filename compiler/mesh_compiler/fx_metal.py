@@ -1318,15 +1318,22 @@ def _mesh_dspark_markov_chain(
     n_spec: int,
     write_logits: bool,
     softcap: float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    active_k: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bf = int(b_fan)
     ns = int(n_spec)
+    k_run = ns
+    if active_k is not None and active_k.numel() > 0:
+        rk = int(active_k.view(-1)[0].item())
+        if 1 <= rk < ns:
+            k_run = rk
     v_sz = int(fold_weight.shape[0])
     rk = int(fold_weight.shape[1])
     blg = base_logits.view(bf, ns, v_sz)
     cpr = ctx_proj.view(bf, ns, 3 * rk)
-    out_toks = torch.empty((bf, ns), dtype=torch.int32, device=base_logits.device)
-    out_top8 = torch.empty((bf, ns, 8), dtype=torch.int32, device=base_logits.device)
+    out_toks = torch.zeros((bf, ns), dtype=torch.int32, device=base_logits.device)
+    out_top8 = torch.zeros((bf, ns, 8), dtype=torch.int32, device=base_logits.device)
+    out_conf = torch.zeros((bf, ns), dtype=torch.float32, device=base_logits.device)
     out_lg = (
         torch.empty((bf, ns, v_sz), dtype=torch.bfloat16, device=base_logits.device)
         if write_logits
@@ -1334,7 +1341,7 @@ def _mesh_dspark_markov_chain(
     )
     state = torch.zeros((bf, rk), dtype=torch.bfloat16, device=base_logits.device)
     prev = anchor_tok.view(bf).to(torch.long)
-    for s in range(ns):
+    for s in range(k_run):
         w1 = torch.nn.functional.embedding(prev.clamp(min=0), markov_w1)
         inp = torch.cat([state, w1], dim=-1)
         raw = cpr[:, s, :].float() + torch.nn.functional.linear(inp.float(), rnn_w_step.float())
@@ -1352,15 +1359,18 @@ def _mesh_dspark_markov_chain(
         if write_logits:
             wv = (float(softcap) * torch.tanh(sc / float(softcap))) if float(softcap) > 0.0 else sc
             out_lg[:, s, :] = wv.to(torch.bfloat16)
-        ti = torch.topk(sc, k=min(8, v_sz), dim=-1).indices.to(torch.int32)
+        tv, ti = torch.topk(sc, k=min(8, v_sz), dim=-1)
+        ti = ti.to(torch.int32)
         out_top8[:, s, : ti.shape[-1]] = ti
         out_toks[:, s] = ti[:, 0]
+        z = torch.exp(tv - tv[:, :1]).sum(dim=-1).clamp_min(1e-12)
+        out_conf[:, s] = 1.0 / z
         prev = ti[:, 0].to(torch.long)
-    return out_toks, out_top8, out_lg
+    return out_toks, out_top8, out_lg, out_conf
 
 
 @_mesh_dspark_markov_chain.register_fake
-def _(base_logits, ctx_proj, anchor_tok, markov_w1, rnn_w_step, fold_weight, fold_bias, b_fan, n_spec, write_logits, softcap):
+def _(base_logits, ctx_proj, anchor_tok, markov_w1, rnn_w_step, fold_weight, fold_bias, b_fan, n_spec, write_logits, softcap, active_k=None):
     bf = int(b_fan)
     ns = int(n_spec)
     v_sz = int(fold_weight.shape[0])
@@ -1371,7 +1381,8 @@ def _(base_logits, ctx_proj, anchor_tok, markov_w1, rnn_w_step, fold_weight, fol
         if write_logits
         else torch.empty((1,), dtype=torch.bfloat16, device=base_logits.device)
     )
-    return out_toks, out_top8, out_lg
+    out_conf = torch.empty((bf, ns), dtype=torch.float32, device=base_logits.device)
+    return out_toks, out_top8, out_lg, out_conf
 
 
 @torch.library.custom_op("mesh::attn_res_mix_q", mutates_args=())
@@ -3647,13 +3658,14 @@ def _lower_fx_to_ir_internal(
         # ---- Pattern G2c: Fused DSpark Markov RNN + Folded Vocab Bias + Top-8/Argmax ----
         if _is_op(node, "mesh::dspark_markov_chain"):
             (blg_n, ctx_n, anc_n, w1_n, rnn_n, fw_n, fb_n, b_fan, n_spec, write_lg, softcap) = node.args[:11]
+            ak_n = node.args[11] if len(node.args) > 11 else node.kwargs.get("active_k", None)
             bf = int(b_fan)
             ns = int(n_spec)
             fw_v = vals[resolve(fw_n)]
             v_sz = int(fw_v.shape[0])
             rk = int(fw_v.shape[1])
             w_lg = bool(write_lg)
-            gi_tok, gi_top, gi_lg = None, None, None
+            gi_tok, gi_top, gi_lg, gi_conf = None, None, None, None
             for uu in list(node.users):
                 if uu.op == "call_function" and "getitem" in _target_name(uu.target):
                     idx_u = int(uu.args[1])
@@ -3663,9 +3675,12 @@ def _lower_fx_to_ir_internal(
                         gi_top = uu
                     elif idx_u == 2:
                         gi_lg = uu
+                    elif idx_u == 3:
+                        gi_conf = uu
             tok_name = gi_tok.name if gi_tok is not None else f"{node.name}__tok"
             top_name = gi_top.name if gi_top is not None else f"{node.name}__top8"
             lg_name = gi_lg.name if gi_lg is not None else f"{node.name}__logits"
+            conf_name = gi_conf.name if gi_conf is not None else f"{node.name}__conf"
             if gi_tok is not None:
                 consumed.add(gi_tok)
                 ensure_val(gi_tok)
@@ -3676,20 +3691,30 @@ def _lower_fx_to_ir_internal(
                 ensure_val(gi_top)
             else:
                 vals[top_name] = IRValue(top_name, (bf, ns, 8), MG_DTYPE_I32, bf * ns * 32)
-            out_list = [tok_name, top_name]
             if w_lg:
                 if gi_lg is not None:
                     consumed.add(gi_lg)
                     ensure_val(gi_lg)
                 else:
                     vals[lg_name] = IRValue(lg_name, (bf, ns, v_sz), MG_DTYPE_BF16, bf * ns * v_sz * 2)
-                out_list.append(lg_name)
-            elif gi_lg is not None:
-                consumed.add(gi_lg)
-                ensure_val(gi_lg)
+            else:
+                if gi_lg is not None:
+                    consumed.add(gi_lg)
+                    ensure_val(gi_lg)
+                else:
+                    vals[lg_name] = IRValue(lg_name, (1,), MG_DTYPE_BF16, 2)
+            if gi_conf is not None:
+                consumed.add(gi_conf)
+                ensure_val(gi_conf)
+            else:
+                vals[conf_name] = IRValue(conf_name, (bf, ns), MG_DTYPE_F32, bf * ns * 4)
+            out_list = [tok_name, top_name, lg_name, conf_name]
+            in_list = [resolve(blg_n), resolve(ctx_n), resolve(anc_n), resolve(w1_n), resolve(rnn_n), resolve(fw_n), resolve(fb_n)]
+            if ak_n is not None:
+                in_list.append(resolve(ak_n))
             ops.append(IRNode(
                 MG_OP_MARKOV_CHAIN, MG_DTYPE_BF16,
-                inputs=[resolve(blg_n), resolve(ctx_n), resolve(anc_n), resolve(w1_n), resolve(rnn_n), resolve(fw_n), resolve(fb_n)],
+                inputs=in_list,
                 outputs=out_list,
                 u=[bf, ns, v_sz, rk, 1 if w_lg else 0, 0, 0, 0],
                 f=[float(softcap), 0.0, 0.0, 0.0],

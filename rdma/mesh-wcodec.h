@@ -4498,7 +4498,7 @@ void mg_markov_fold_bias_topk_parts(
         const ulong loff = lg_base + ulong(v);
         float sc = float(base_logits[loff]) + float(fold_bias[v]) + dv;
         if (!mg_is_finite_f32(sc)) sc = -1e30f;
-        if (p.write_logits != 0u) {
+        if ((p.write_logits & 1u) != 0u) {
           float wv = (p.softcap > 0.0f) ? (p.softcap * mg_tanh_safe(sc / p.softcap)) : sc;
           out_logits[loff] = bfloat(wv);
         }
@@ -4563,7 +4563,7 @@ void mg_markov_fold_bias_topk_parts(
             const ulong loff = (ulong(b) * ulong(p.n_spec) + ulong(p.step)) * ulong(V) + ulong(v);
             float sc = float(base_logits[loff]) + fb + dv_arr[b];
             if (!mg_is_finite_f32(sc)) sc = -1e30f;
-            if (p.write_logits != 0u) {
+            if ((p.write_logits & 1u) != 0u) {
               float wv = (p.softcap > 0.0f) ? (p.softcap * mg_tanh_safe(sc / p.softcap)) : sc;
               out_logits[loff] = bfloat(wv);
             }
@@ -4623,6 +4623,7 @@ void mg_markov_topk_finish(
     device int* out_top_ids [[buffer(3)]],
     device int* prev_tok [[buffer(4)]],
     constant MgMarkovParams& p [[buffer(5)]],
+    device float* out_conf [[buffer(6)]],
     uint tid [[thread_index_in_threadgroup]],
     uint b [[threadgroup_position_in_grid]]) {
   if (b >= p.B_fan) return;
@@ -4712,6 +4713,14 @@ void mg_markov_topk_finish(
     prev_tok[b] = mi[0];
     MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
       out_top_ids[slot * 8ul + k] = mi[k];
+    }
+    if ((p.write_logits & 2u) != 0u) {
+      float z = 0.0f;
+      const float m0 = mv[0];
+      MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
+        if (mv[k] > -1e20f) z += exp(mv[k] - m0);
+      }
+      out_conf[slot] = (z > 0.0f) ? (1.0f / z) : 0.0f;
     }
   }
 }

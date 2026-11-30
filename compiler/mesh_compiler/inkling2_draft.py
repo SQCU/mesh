@@ -12,12 +12,13 @@ import socket
 import struct
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .adaptive_k import AdaptiveKController, MoEBandwidthModel
 from .fx_metal import CompiledFXMetal, compile_fx_to_metal, quantize_nvfp4_2d
 from .inkling2_compiled import (
     Inkling2CompiledConfig,
@@ -839,6 +840,7 @@ class _CompiledDSparkBlockStep(nn.Module):
         k_caches: torch.Tensor,
         v_caches: torch.Tensor,
         f_rnn: torch.Tensor | None = None,
+        active_k: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         eps = self.cfg.rms_norm_eps
         emb0 = torch.ops.mesh.rms_norm(F.embedding(anchor_tok, self.embed_tokens), self.embed_norm_weight, eps)
@@ -900,7 +902,7 @@ class _CompiledDSparkBlockStep(nn.Module):
             f_rep = torch.cat([f_rnn] * self.n_spec, dim=0)
             ctx_in = torch.cat([h_slots, f_rep], dim=-1)
             ctx_proj = F.linear(ctx_in, self.rnn_w_ctx) + self.rnn_b_rows
-            out_toks, out_top8, out_lg = torch.ops.mesh.dspark_markov_chain(
+            out_toks, out_top8, out_lg, out_conf = torch.ops.mesh.dspark_markov_chain(
                 base_logits,
                 ctx_proj,
                 anchor_tok,
@@ -912,10 +914,11 @@ class _CompiledDSparkBlockStep(nn.Module):
                 self.n_spec,
                 self.write_markov_logits,
                 float(self.cfg.final_logit_softcapping),
+                active_k,
             )
             if self.write_markov_logits:
-                return out_toks, out_top8, out_lg
-            return out_toks, out_top8, h_slots
+                return out_toks, out_top8, out_lg, out_conf
+            return out_toks, out_top8, h_slots, out_conf
         if self.include_unembed:
             assert self.unembed_weight is not None
             base_logits = F.linear(h_slots, self.unembed_weight)
@@ -975,7 +978,7 @@ class _CompiledDSparkBatchHeadStep(nn.Module):
         f_rep = torch.cat([f_rnn] * m_tot, dim=0)
         ctx_in = torch.cat([h_slots, f_rep], dim=-1)
         ctx_proj = F.linear(ctx_in, self.rnn_w_ctx) + self.rnn_b_rows
-        out_toks, out_top8, out_lg = torch.ops.mesh.dspark_markov_chain(
+        out_toks, out_top8, out_lg, _out_conf = torch.ops.mesh.dspark_markov_chain(
             base_logits,
             ctx_proj,
             anchor_toks,
@@ -987,6 +990,7 @@ class _CompiledDSparkBatchHeadStep(nn.Module):
             self.n_spec,
             self.write_logits,
             float(self.cfg.final_logit_softcapping),
+            None,
         )
         if self.write_logits:
             return out_toks, out_top8, out_lg
@@ -1140,17 +1144,23 @@ class Inkling2MTPDrafter:
         self,
         anchor_token_id: int,
         anchor_pos: int,
-    ) -> tuple[list[int], torch.Tensor, torch.Tensor]:
+        active_k: int | None = None,
+    ) -> tuple[list[int], torch.Tensor, torch.Tensor, list[float]]:
+        max_k = self.eff_block_size - 1
+        k_run = max(1, min(int(active_k), max_k)) if active_k is not None else max_k
         self.block_step.state_view("anchor_tok").fill_(int(anchor_token_id))
         self.block_step.state_view("pos").fill_(int(anchor_pos))
-        self.block_step.state_view("kv_end_pos").fill_(int(anchor_pos) + self.eff_block_size - 1)
+        self.block_step.state_view("kv_end_pos").fill_(int(anchor_pos) + max_k)
         self.block_step.state_view("f_rnn").copy_(self.last_f_rnn)
+        if "active_k" in self.block_step._state_meta:
+            self.block_step.state_view("active_k").fill_(int(k_run))
         self.block_step.run(n_steps=1, warm_steps=0)
         outs = self.block_step.output_views()
-        toks = [int(t) for t in outs[0][0].tolist()]
-        top8 = outs[1][0].clone()
+        toks = [int(t) for t in outs[0][0, :k_run].tolist()]
+        top8 = outs[1][0, :k_run].clone()
         third = outs[2].clone()
-        return toks, top8, third
+        confs = [float(c) for c in outs[3][0, :k_run].tolist()] if len(outs) > 3 else [0.7] * k_run
+        return toks, top8, third, confs
 
     def _run_block_once(
         self,
@@ -1163,6 +1173,8 @@ class Inkling2MTPDrafter:
         self.block_step.state_view("kv_end_pos").fill_(int(anchor_pos) + self.eff_block_size - 1)
         if self.markov_on_metal:
             self.block_step.state_view("f_rnn").copy_(self.last_f_rnn)
+            if "active_k" in self.block_step._state_meta:
+                self.block_step.state_view("active_k").fill_(int(self.eff_block_size - 1))
         self.block_step.run(n_steps=1, warm_steps=0)
         outs = self.block_step.output_views()
         if self.markov_on_metal:
@@ -1203,11 +1215,25 @@ class Inkling2MTPDrafter:
         self,
         anchor_token_id: int,
         anchor_pos: int,
+        *,
+        active_k: int | None = None,
     ) -> tuple[list[int], torch.Tensor]:
         """Single-CB Metal 4 greedy DSpark+Markov draft returning (tokens[K], top8[K, 8]) with zero vocab readback."""
         assert self.markov_on_metal, "propose_block_with_top8 requires markov_on_metal=True"
-        toks, top8, _ = self._run_block_metal_markov(anchor_token_id, anchor_pos)
+        toks, top8, _, _ = self._run_block_metal_markov(anchor_token_id, anchor_pos, active_k=active_k)
         return toks, top8
+
+    @torch.no_grad()
+    def propose_block_adaptive(
+        self,
+        anchor_token_id: int,
+        anchor_pos: int,
+        active_k: int,
+    ) -> tuple[list[int], list[float]]:
+        """Single-CB Metal 4 Adaptive-K draft: runs only `active_k` Markov steps and returns (tokens, top8_confs)."""
+        assert self.markov_on_metal, "propose_block_adaptive requires markov_on_metal=True"
+        toks, _, _, confs = self._run_block_metal_markov(anchor_token_id, anchor_pos, active_k=active_k)
+        return toks, confs
 
     @torch.no_grad()
     def propose_fanout_batch(
@@ -1225,7 +1251,7 @@ class Inkling2MTPDrafter:
             top8_all = torch.zeros((n_req, n_spec, 8), dtype=torch.int32)
             lg_list: list[torch.Tensor] = []
             for i in range(n_req):
-                ti, tp8, third = self._run_block_metal_markov(anchors[i], positions[i])
+                ti, tp8, third, _ = self._run_block_metal_markov(anchors[i], positions[i])
                 toks_all[i].copy_(torch.tensor(ti, dtype=torch.int32))
                 top8_all[i].copy_(tp8)
                 if self.write_markov_logits:
@@ -1292,7 +1318,7 @@ class Inkling2MTPDrafter:
             cur_pos = int(anchor_pos)
             while len(draft_ids) < k_req:
                 need = min(per_pass, k_req - len(draft_ids))
-                toks, _, _ = self._run_block_metal_markov(cur_anchor, cur_pos)
+                toks, _, _, _ = self._run_block_metal_markov(cur_anchor, cur_pos, active_k=need)
                 draft_ids.extend(toks[:need])
                 cur_anchor = draft_ids[-1]
                 cur_pos += need
@@ -1592,7 +1618,10 @@ def compile_inkling2_mtp_drafter(
         torch.zeros(kv_shape, dtype=torch.bfloat16),
     )
     if use_markov_metal:
-        blk_inputs = blk_inputs + (torch.zeros((1, cfg.hidden_size), dtype=torch.bfloat16),)
+        blk_inputs = blk_inputs + (
+            torch.zeros((1, cfg.hidden_size), dtype=torch.bfloat16),
+            torch.tensor([eff_block_size - 1], dtype=torch.int32),
+        )
     ep_blk = torch.export.export(mod_blk, blk_inputs)
     cg_blk = compile_fx_to_metal(
         ep_blk,
@@ -1623,7 +1652,7 @@ def compile_inkling2_mtp_drafter(
         bb_inputs = blk_inputs[:5]
         ep_bb = torch.export.export(mod_bb, bb_inputs)
         bb_share: dict[str, tuple[CompiledFXMetal, str]] = {
-            k: (cg_blk, k) for k in cg_blk._state_meta if k not in ("anchor_tok", "pos", "kv_end_pos", "f_rnn")
+            k: (cg_blk, k) for k in cg_blk._state_meta if k not in ("anchor_tok", "pos", "kv_end_pos", "f_rnn", "active_k")
         }
         cg_bb = compile_fx_to_metal(
             ep_bb,
@@ -2336,7 +2365,7 @@ class DistributedSpecCoord:
 
 
 class Inkling2SpeculativeRunner:
-    """Speculative decode runner pairing compiled Metal 4 Inkling-2 target + DSpark or DFly2 draft + optional online training."""
+    """Speculative decode runner pairing compiled Metal 4 Inkling-2 target + DSpark/DFly2 draft + mandatory Adaptive-K."""
 
     def __init__(
         self,
@@ -2349,7 +2378,7 @@ class Inkling2SpeculativeRunner:
         coord: DistributedSpecCoord | None = None,
     ) -> None:
         assert bundle.get("enable_draft_outputs"), "compile_inkling2_buckets must be called with enable_draft_outputs=True"
-        assert bundle.get("verify") is not None, "bundle must include compiled verify bucket"
+        assert bundle.get("verify") is not None or bundle.get("verify_buckets"), "bundle must include compiled verify bucket(s)"
         self.bundle = bundle
         self.cfg: Inkling2CompiledConfig = bundle["config"]
         self.coord = coord
@@ -2363,6 +2392,25 @@ class Inkling2SpeculativeRunner:
         self.harvest_topk = harvest_topk
         self.n_taps = len(bundle["tap_visits"])
         self.n_kv_local = int(bundle["decode"]._state_meta["k_conv_states"][1][1]) // self.cfg.head_dim
+
+        vb = dict(bundle.get("verify_buckets") or {})
+        if not vb and bundle.get("verify") is not None:
+            vb[int(bundle["verify_len"])] = bundle["verify"]
+        self.verify_buckets: dict[int, CompiledFXMetal] = {int(k): v for k, v in sorted(vb.items())}
+        self.verify_lens: tuple[int, ...] = tuple(sorted(self.verify_buckets.keys()))
+        self.max_verify_len: int = max(self.verify_lens)
+
+        bw_model = MoEBandwidthModel.from_inkling2_config(
+            self.cfg,
+            tp_size=self.world_size,
+            draft_cfg=(getattr(draft, "cfg", None) if draft is not None else None),
+            draft_weight_codec=(str(getattr(draft, "weight_codec", "nvfp4")) if draft is not None else "nvfp4"),
+        )
+        self.adaptive_k = AdaptiveKController(
+            self.verify_lens,
+            bw_model,
+            allow_ar_bypass=True,
+        )
 
         self.embed_w: torch.Tensor | None = None
         self.embed_norm_w: torch.Tensor | None = None
@@ -2472,18 +2520,21 @@ class Inkling2SpeculativeRunner:
             cg_dec.state_view(nm).copy_(hist[:, :, a0:a1].contiguous())
 
     @torch.no_grad()
-    def generate(
+    def stream_generate(
         self,
         prompt_ids: list[int],
         *,
         max_new_tokens: int = 64,
         temperature: float = 0.0,
-    ) -> dict[str, Any]:
+        eos_token_ids: set[int] | tuple[int, ...] | None = None,
+        fixed_k: int | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream compiled Metal 4 Inkling-2 speculative decoding with mandatory Adaptive-K."""
         reset_inkling2_state(self.bundle)
         cg_dec = self.bundle["decode"]
-        cg_ver = self.bundle["verify"]
-        ver_len = int(self.bundle["verify_len"])
+        max_ver_len = self.max_verify_len
         n_visits = self.cfg.num_layer_visits
+        eos_set = set(int(x) for x in eos_token_ids) if eos_token_ids else set()
 
         # All ranks run prefill in lockstep over /mesh0
         lg0, pre_taps, pre_k, pre_v, prefill_ms = self._run_prefill_with_taps(prompt_ids)
@@ -2493,33 +2544,45 @@ class Inkling2SpeculativeRunner:
             total_verify_ms = 0.0
             verify_steps = 0
             t_gen0 = time.perf_counter()
+            hdr_len = 3 + max_ver_len
             while True:
-                hdr = self.coord.bcast_ints(None, 2 + ver_len)
-                done, pos = hdr[0], hdr[1]
+                hdr = self.coord.bcast_ints(None, hdr_len)
+                done, pos, step_ver_len = hdr[0], hdr[1], hdr[2]
                 if done:
                     break
-                block_toks = hdr[2:]
+                block_toks = hdr[3 : 3 + step_ver_len]
+                if step_ver_len <= 1:
+                    cg_dec.state_view("tok").fill_(int(block_toks[0]))
+                    cg_dec.state_view("slot_mapping").fill_(pos)
+                    cg_dec.state_view("seq_lens").fill_(pos + 1)
+                    cg_dec.state_view("tau").copy_(compute_tau(self.cfg, [pos]))
+                    ms_v, _, _ = cg_dec.run(n_steps=1, warm_steps=0)
+                    total_verify_ms += ms_v
+                    verify_steps += 1
+                    continue
+                cg_ver = self.verify_buckets[step_ver_len]
                 pre_sconv = (
                     cg_dec.state_view("k_conv_states").clone(),
                     cg_dec.state_view("v_conv_states").clone(),
                     cg_dec.state_view("attn_conv_states").clone(),
                     cg_dec.state_view("mlp_conv_states").clone(),
                 )
-                positions = list(range(pos, pos + ver_len))
+                positions = list(range(pos, pos + step_ver_len))
                 cg_ver.state_view("tok").copy_(torch.tensor(block_toks, dtype=torch.int32))
                 cg_ver.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
-                cg_ver.state_view("seq_lens").fill_(pos + ver_len)
+                cg_ver.state_view("seq_lens").fill_(pos + step_ver_len)
                 cg_ver.state_view("tau").copy_(compute_tau(self.cfg, positions))
                 ms_v, _, _ = cg_ver.run(n_steps=1, warm_steps=0)
                 total_verify_ms += ms_v
                 verify_steps += 1
-                _, _, _, _, sconv_ins = self._unpack_outputs(cg_ver.output_views(), ver_len, has_sconv=True)
+                _, _, _, _, sconv_ins = self._unpack_outputs(cg_ver.output_views(), step_ver_len, has_sconv=True)
                 assert sconv_ins is not None
                 accepted = self.coord.bcast_ints(None, 1)[0]
-                if accepted < ver_len - 1:
-                    self._rollback_sconv(cg_dec, pre_sconv, sconv_ins, accepted, ver_len, n_visits)
+                if accepted < step_ver_len - 1:
+                    self._rollback_sconv(cg_dec, pre_sconv, sconv_ins, accepted, step_ver_len, n_visits)
             wall_ms = (time.perf_counter() - t_gen0) * 1000.0
-            return {
+            yield {
+                "new_tokens": [],
                 "tokens": [],
                 "prefill_ms": prefill_ms,
                 "decode_wall_ms": wall_ms,
@@ -2529,11 +2592,16 @@ class Inkling2SpeculativeRunner:
                 "mean_accept_tau": 0.0,
                 "tokens_per_step": 0.0,
                 "tok_per_s": 0.0,
+                "finished": True,
+                "finish_reason": "stop",
+                "adaptive_k": None,
             }
+            return
 
         assert self.draft is not None
         assert self.embed_w is not None and self.embed_norm_w is not None and self.unembed_w is not None
         lock_ctx = self.online_trainer._mps_lock if self.online_trainer is not None else None
+        self.adaptive_k.reset_sequence(keep_latency_calibration=True)
 
         first_tok = (
             int(lg0.argmax().item())
@@ -2548,7 +2616,6 @@ class Inkling2SpeculativeRunner:
         all_v = [pre_v]
         all_topk_ids: list[torch.Tensor] = [torch.zeros((len(prompt_ids), self.harvest_topk), dtype=torch.int32)]
         all_topk_probs: list[torch.Tensor] = [torch.zeros((len(prompt_ids), self.harvest_topk), dtype=torch.bfloat16)]
-        # Populate last prompt position's real teacher top-k from lg0
         tv0, ti0 = torch.topk(lg0, k=self.harvest_topk)
         tp0 = torch.softmax(tv0.float(), dim=-1)
         all_topk_ids[0][-1] = ti0.to(torch.int32).cpu()
@@ -2589,6 +2656,7 @@ class Inkling2SpeculativeRunner:
         generated = [first_tok]
         anchor_tok = first_tok
         pos = len(prompt_ids)
+        hdr_len = 3 + max_ver_len
 
         total_draft_ms = 0.0
         total_verify_ms = 0.0
@@ -2596,121 +2664,225 @@ class Inkling2SpeculativeRunner:
         verify_steps = 0
         t_gen0 = time.perf_counter()
 
-        while len(generated) < max_new_tokens:
-            # 1. Draft B-1 tokens on MPS (serialize PyTorch MPSStream access; overlaps freely with libmesh-graph Metal 4!)
-            td0 = time.perf_counter()
-            if lock_ctx is not None:
-                assert self.online_trainer is not None
-                self.online_trainer._serving_want_mps.set()
-                lock_ctx.acquire()
-            try:
-                if self.is_compiled_mtp:
-                    assert isinstance(self.draft, Inkling2MTPDrafter)
-                    draft_ids, draft_probs = self.draft.propose_block(
-                        anchor_tok,
-                        pos,
-                        num_tokens=ver_len - 1,
-                        temperature=temperature,
-                    )
-                elif self.is_dfly2:
-                    assert isinstance(self.draft, Inkling2DFly2Draft)
-                    assert ctx_k_dev is not None and ctx_v_dev is not None
-                    ctx_pos = torch.arange(ctx_k_dev.shape[0], device=self.draft_device, dtype=torch.long)
-                    draft_ids, draft_probs = self.draft.propose_block(
-                        anchor_tok,
-                        pos,
-                        last_tap,
-                        ctx_k_dev,
-                        ctx_v_dev,
-                        ctx_pos,
-                        self.embed_w,
-                        self.embed_norm_w,
-                        self.unembed_w,
-                        temperature=temperature,
-                    )
-                else:
-                    assert isinstance(self.draft, Inkling2NativeDSparkDraft)
-                    draft_ids, draft_probs = self.draft.propose_block(
-                        anchor_tok,
-                        pos,
-                        last_tap,
-                        self.embed_w,
-                        self.embed_norm_w,
-                        self.unembed_w,
-                        temperature=temperature,
-                    )
-            finally:
-                if self.draft_device.type == "mps":
-                    torch.mps.synchronize()
-                if lock_ctx is not None:
-                    lock_ctx.release()
-                    assert self.online_trainer is not None
-                    self.online_trainer._serving_want_mps.clear()
-            total_draft_ms += (time.perf_counter() - td0) * 1000.0
-
-            # 2. Broadcast verify block to TP peers & snapshot 4 tiny sconv states before compiled verify(B=8)
-            block_toks = [anchor_tok] + draft_ids[: ver_len - 1]
+        hit_eos = first_tok in eos_set
+        if hit_eos or len(generated) >= max_new_tokens:
             if self.coord is not None and self.world_size > 1:
-                self.coord.bcast_ints([0, pos] + block_toks, 2 + ver_len)
+                self.coord.bcast_ints([1, 0, 0] + [0] * max_ver_len, hdr_len)
+            wall_ms = (time.perf_counter() - t_gen0) * 1000.0
+            yield {
+                "new_tokens": [first_tok],
+                "tokens": generated[:max_new_tokens],
+                "prefill_ms": prefill_ms,
+                "decode_wall_ms": wall_ms,
+                "draft_ms": 0.0,
+                "verify_ms": 0.0,
+                "verify_steps": 0,
+                "mean_accept_tau": 0.0,
+                "tokens_per_step": 1.0,
+                "tok_per_s": len(generated) / max(wall_ms / 1000.0, 1e-6),
+                "step_k_draft": 0,
+                "step_k_verify": 0,
+                "step_accepted": 0,
+                "finished": True,
+                "finish_reason": "stop" if hit_eos else "length",
+                "adaptive_k": self.adaptive_k.snapshot(),
+            }
+            return
 
-            pre_sconv = (
-                cg_dec.state_view("k_conv_states").clone(),
-                cg_dec.state_view("v_conv_states").clone(),
-                cg_dec.state_view("attn_conv_states").clone(),
-                cg_dec.state_view("mlp_conv_states").clone(),
-            )
+        yield {
+            "new_tokens": [first_tok],
+            "tokens": list(generated),
+            "prefill_ms": prefill_ms,
+            "decode_wall_ms": 0.0,
+            "draft_ms": 0.0,
+            "verify_ms": 0.0,
+            "verify_steps": 0,
+            "mean_accept_tau": 0.0,
+            "tokens_per_step": 1.0,
+            "tok_per_s": 0.0,
+            "step_k_draft": 0,
+            "step_k_verify": 0,
+            "step_accepted": 0,
+            "finished": False,
+            "finish_reason": None,
+            "adaptive_k": self.adaptive_k.snapshot(),
+        }
 
-            positions = list(range(pos, pos + ver_len))
-            cg_ver.state_view("tok").copy_(torch.tensor(block_toks, dtype=torch.int32))
-            cg_ver.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
-            cg_ver.state_view("seq_lens").fill_(pos + ver_len)
-            cg_ver.state_view("tau").copy_(compute_tau(self.cfg, positions))
-            ms_v, _, _ = cg_ver.run(n_steps=1, warm_steps=0)
-            total_verify_ms += ms_v
-            verify_steps += 1
-
-            ver_logits, ver_taps, ver_k, ver_v, sconv_ins = self._unpack_outputs(
-                cg_ver.output_views(), ver_len, has_sconv=True
-            )
-            assert sconv_ins is not None
-
-            # 3. Exact greedy or lossless stochastic rejection sampling across slots 0..B-2
-            accepted = 0
-            bonus_tok = 0
-            if temperature <= 0.0:
-                tgt_all = ver_logits.argmax(dim=-1).tolist()
-                for k in range(ver_len - 1):
-                    if tgt_all[k] == draft_ids[k]:
-                        accepted += 1
-                    else:
-                        bonus_tok = int(tgt_all[k])
-                        break
+        while len(generated) < max_new_tokens and not hit_eos:
+            rem = max_new_tokens - len(generated)
+            if fixed_k is not None:
+                fk = int(fixed_k)
+                if fk <= 0:
+                    k_draft = 0
                 else:
-                    bonus_tok = int(tgt_all[ver_len - 1])
+                    k_draft = fk if (fk + 1) in self.verify_buckets else (max_ver_len - 1)
             else:
-                for k in range(ver_len - 1):
-                    lg_k = ver_logits[k].float()
-                    p_tgt = torch.softmax(lg_k / temperature, dim=-1)
-                    q_k = float(draft_probs[k].item())
-                    p_k = float(p_tgt[draft_ids[k]].item())
-                    if float(torch.rand(1).item()) < min(1.0, p_k / max(q_k, 1e-8)):
-                        accepted += 1
+                k_draft = self.adaptive_k.choose_draft_k(rem)
+
+            # 1. Stage 1: draft `k_draft` tokens (or skip straight to M=1 AR decode when k_draft == 0!)
+            step_draft_ms = 0.0
+            draft_ids: list[int] = []
+            draft_probs = torch.empty((0,), dtype=torch.float32)
+            draft_confs: list[float] | None = None
+
+            if k_draft > 0:
+                td0 = time.perf_counter()
+                if lock_ctx is not None:
+                    assert self.online_trainer is not None
+                    self.online_trainer._serving_want_mps.set()
+                    lock_ctx.acquire()
+                try:
+                    if self.is_compiled_mtp:
+                        assert isinstance(self.draft, Inkling2MTPDrafter)
+                        if self.draft.markov_on_metal and temperature <= 0.0:
+                            draft_ids, draft_confs = self.draft.propose_block_adaptive(
+                                anchor_tok, pos, active_k=k_draft
+                            )
+                            draft_probs = torch.ones((len(draft_ids),), dtype=torch.float32)
+                        else:
+                            draft_ids, draft_probs = self.draft.propose_block(
+                                anchor_tok, pos, num_tokens=k_draft, temperature=temperature
+                            )
+                            draft_confs = [float(p) for p in draft_probs.tolist()]
+                    elif self.is_dfly2:
+                        assert isinstance(self.draft, Inkling2DFly2Draft)
+                        assert ctx_k_dev is not None and ctx_v_dev is not None
+                        ctx_pos = torch.arange(ctx_k_dev.shape[0], device=self.draft_device, dtype=torch.long)
+                        draft_ids, draft_probs = self.draft.propose_block(
+                            anchor_tok,
+                            pos,
+                            last_tap,
+                            ctx_k_dev,
+                            ctx_v_dev,
+                            ctx_pos,
+                            self.embed_w,
+                            self.embed_norm_w,
+                            self.unembed_w,
+                            temperature=temperature,
+                        )
+                        draft_ids = draft_ids[:k_draft]
+                        draft_probs = draft_probs[:k_draft]
+                        draft_confs = [float(p) for p in draft_probs.tolist()]
                     else:
-                        p_res = p_tgt.clone()
-                        p_res[draft_ids[k]] = max(0.0, p_k - q_k)
-                        s = float(p_res.sum().item())
-                        bonus_tok = int(torch.multinomial(p_res / s if s > 1e-8 else p_tgt, 1).item())
-                        break
-                else:
-                    lg_last = ver_logits[ver_len - 1].float()
-                    bonus_tok = int(torch.multinomial(torch.softmax(lg_last / temperature, dim=-1), 1).item())
+                        assert isinstance(self.draft, Inkling2NativeDSparkDraft)
+                        draft_ids, draft_probs = self.draft.propose_block(
+                            anchor_tok,
+                            pos,
+                            last_tap,
+                            self.embed_w,
+                            self.embed_norm_w,
+                            self.unembed_w,
+                            temperature=temperature,
+                        )
+                        draft_ids = draft_ids[:k_draft]
+                        draft_probs = draft_probs[:k_draft]
+                        draft_confs = [float(p) for p in draft_probs.tolist()]
+                finally:
+                    if self.draft_device.type == "mps":
+                        torch.mps.synchronize()
+                    if lock_ctx is not None:
+                        lock_ctx.release()
+                        assert self.online_trainer is not None
+                        self.online_trainer._serving_want_mps.clear()
+                step_draft_ms = (time.perf_counter() - td0) * 1000.0
+                total_draft_ms += step_draft_ms
 
+            # 2. Stage 2: confidence-gated verify bucket selection (`k_verify <= k_draft`)
+            if fixed_k is not None:
+                k_verify = k_draft
+            else:
+                k_verify = self.adaptive_k.choose_verify_k(k_draft, draft_confs, rem)
+            step_ver_len = 1 if k_verify <= 0 else (k_verify + 1)
+
+            block_toks = [anchor_tok] + (draft_ids[:k_verify] if k_verify > 0 else [])
             if self.coord is not None and self.world_size > 1:
-                self.coord.bcast_ints([accepted], 1)
+                pad = [0] * (max_ver_len - step_ver_len)
+                self.coord.bcast_ints([0, pos, step_ver_len] + block_toks + pad, hdr_len)
 
-            # 4. Exact 0.05 ms sconv rollback (if accepted < ver_len - 1)
-            if accepted < ver_len - 1:
-                self._rollback_sconv(cg_dec, pre_sconv, sconv_ins, accepted, ver_len, n_visits)
+            if step_ver_len <= 1:
+                # Direct M=1 AR decode bucket (zero extra MoE experts, zero sconv rollback!)
+                cg_dec.state_view("tok").fill_(int(anchor_tok))
+                cg_dec.state_view("slot_mapping").fill_(pos)
+                cg_dec.state_view("seq_lens").fill_(pos + 1)
+                cg_dec.state_view("tau").copy_(compute_tau(self.cfg, [pos]))
+                ms_v, _, _ = cg_dec.run(n_steps=1, warm_steps=0)
+                total_verify_ms += ms_v
+                verify_steps += 1
+                ver_logits, ver_taps, ver_k, ver_v, _ = self._unpack_outputs(
+                    cg_dec.output_views(), 1, has_sconv=False
+                )
+                accepted = 0
+                bonus_tok = (
+                    int(ver_logits[0].argmax().item())
+                    if temperature <= 0.0
+                    else int(torch.multinomial(torch.softmax(ver_logits[0].float() / temperature, dim=-1), 1).item())
+                )
+            else:
+                cg_ver = self.verify_buckets[step_ver_len]
+                pre_sconv = (
+                    cg_dec.state_view("k_conv_states").clone(),
+                    cg_dec.state_view("v_conv_states").clone(),
+                    cg_dec.state_view("attn_conv_states").clone(),
+                    cg_dec.state_view("mlp_conv_states").clone(),
+                )
+                positions = list(range(pos, pos + step_ver_len))
+                cg_ver.state_view("tok").copy_(torch.tensor(block_toks, dtype=torch.int32))
+                cg_ver.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
+                cg_ver.state_view("seq_lens").fill_(pos + step_ver_len)
+                cg_ver.state_view("tau").copy_(compute_tau(self.cfg, positions))
+                ms_v, _, _ = cg_ver.run(n_steps=1, warm_steps=0)
+                total_verify_ms += ms_v
+                verify_steps += 1
+
+                ver_logits, ver_taps, ver_k, ver_v, sconv_ins = self._unpack_outputs(
+                    cg_ver.output_views(), step_ver_len, has_sconv=True
+                )
+                assert sconv_ins is not None
+
+                # Exact greedy or lossless stochastic rejection sampling across slots 0..k_verify-1
+                accepted = 0
+                bonus_tok = 0
+                if temperature <= 0.0:
+                    tgt_all = ver_logits.argmax(dim=-1).tolist()
+                    for k_i in range(k_verify):
+                        if tgt_all[k_i] == draft_ids[k_i]:
+                            accepted += 1
+                        else:
+                            bonus_tok = int(tgt_all[k_i])
+                            break
+                    else:
+                        bonus_tok = int(tgt_all[k_verify])
+                else:
+                    for k_i in range(k_verify):
+                        lg_k = ver_logits[k_i].float()
+                        p_tgt = torch.softmax(lg_k / temperature, dim=-1)
+                        q_k = float(draft_probs[k_i].item())
+                        p_k = float(p_tgt[draft_ids[k_i]].item())
+                        if float(torch.rand(1).item()) < min(1.0, p_k / max(q_k, 1e-8)):
+                            accepted += 1
+                        else:
+                            p_res = p_tgt.clone()
+                            p_res[draft_ids[k_i]] = max(0.0, p_k - q_k)
+                            s_val = float(p_res.sum().item())
+                            bonus_tok = int(torch.multinomial(p_res / s_val if s_val > 1e-8 else p_tgt, 1).item())
+                            break
+                    else:
+                        lg_last = ver_logits[k_verify].float()
+                        bonus_tok = int(torch.multinomial(torch.softmax(lg_last / temperature, dim=-1), 1).item())
+
+                if self.coord is not None and self.world_size > 1:
+                    self.coord.bcast_ints([accepted], 1)
+
+                if accepted < k_verify:
+                    self._rollback_sconv(cg_dec, pre_sconv, sconv_ins, accepted, step_ver_len, n_visits)
+
+            self.adaptive_k.observe(
+                k_draft=k_draft,
+                k_verify=k_verify,
+                accepted=accepted,
+                draft_ms=step_draft_ms,
+                verify_ms=ms_v,
+            )
 
             n_commit = 1 + accepted
             commit_toks = block_toks[:n_commit]
@@ -2718,7 +2890,6 @@ class Inkling2SpeculativeRunner:
             commit_k = ver_k[:n_commit]
             commit_v = ver_v[:n_commit]
 
-            # Harvest on-policy top-k target probabilities for online DFly2 training (fast topk before softmax!)
             if self.online_trainer is not None:
                 tv, ti_c = torch.topk(ver_logits[:n_commit], k=self.harvest_topk, dim=-1)
                 tp_c = torch.softmax(tv.float(), dim=-1)
@@ -2757,41 +2928,77 @@ class Inkling2SpeculativeRunner:
                     assert self.online_trainer is not None
                     self.online_trainer._serving_want_mps.clear()
 
-            generated.extend(draft_ids[:accepted])
-            if len(generated) < max_new_tokens:
-                generated.append(bonus_tok)
+            step_new: list[int] = []
+            for tid in (draft_ids[:accepted] + [bonus_tok]):
+                if len(generated) >= max_new_tokens:
+                    break
+                generated.append(int(tid))
+                step_new.append(int(tid))
+                if int(tid) in eos_set:
+                    hit_eos = True
+                    break
+
             total_accepted += accepted
             pos += n_commit
             anchor_tok = bonus_tok
 
-        if self.coord is not None and self.world_size > 1:
-            self.coord.bcast_ints([1, 0] + [0] * ver_len, 2 + ver_len)
+            done_now = hit_eos or len(generated) >= max_new_tokens
+            if done_now:
+                if self.coord is not None and self.world_size > 1:
+                    self.coord.bcast_ints([1, 0, 0] + [0] * max_ver_len, hdr_len)
+                if self.online_trainer is not None and len(all_toks) > self.draft.cfg.block_size + 2:
+                    traj = OnlineTrajectory(
+                        tokens=torch.tensor(all_toks, dtype=torch.long),
+                        taps=torch.cat(all_taps, dim=0),
+                        ctx_k=torch.cat(all_k, dim=0),
+                        ctx_v=torch.cat(all_v, dim=0),
+                        topk_ids=torch.cat(all_topk_ids, dim=0),
+                        topk_probs=torch.cat(all_topk_probs, dim=0),
+                    )
+                    self.online_trainer.push_trajectory(traj)
 
-        wall_ms = (time.perf_counter() - t_gen0) * 1000.0
-        if self.online_trainer is not None and len(all_toks) > self.draft.cfg.block_size + 2:
-            traj = OnlineTrajectory(
-                tokens=torch.tensor(all_toks, dtype=torch.long),
-                taps=torch.cat(all_taps, dim=0),
-                ctx_k=torch.cat(all_k, dim=0),
-                ctx_v=torch.cat(all_v, dim=0),
-                topk_ids=torch.cat(all_topk_ids, dim=0),
-                topk_probs=torch.cat(all_topk_probs, dim=0),
-            )
-            self.online_trainer.push_trajectory(traj)
+            wall_ms = (time.perf_counter() - t_gen0) * 1000.0
+            mean_tau = total_accepted / max(verify_steps, 1)
+            yield {
+                "new_tokens": step_new,
+                "tokens": generated[:max_new_tokens],
+                "prefill_ms": prefill_ms,
+                "decode_wall_ms": wall_ms,
+                "draft_ms": total_draft_ms,
+                "verify_ms": total_verify_ms,
+                "verify_steps": verify_steps,
+                "mean_accept_tau": mean_tau,
+                "tokens_per_step": 1.0 + mean_tau,
+                "tok_per_s": len(generated[:max_new_tokens]) / max(wall_ms / 1000.0, 1e-6),
+                "step_k_draft": k_draft,
+                "step_k_verify": k_verify,
+                "step_accepted": accepted,
+                "finished": done_now,
+                "finish_reason": ("stop" if hit_eos else "length") if done_now else None,
+                "adaptive_k": self.adaptive_k.snapshot(),
+            }
 
-        gen_toks = generated[:max_new_tokens]
-        mean_tau = total_accepted / max(verify_steps, 1)
-        return {
-            "tokens": gen_toks,
-            "prefill_ms": prefill_ms,
-            "decode_wall_ms": wall_ms,
-            "draft_ms": total_draft_ms,
-            "verify_ms": total_verify_ms,
-            "verify_steps": verify_steps,
-            "mean_accept_tau": mean_tau,
-            "tokens_per_step": 1.0 + mean_tau,
-            "tok_per_s": len(gen_toks) / max(wall_ms / 1000.0, 1e-6),
-        }
+    @torch.no_grad()
+    def generate(
+        self,
+        prompt_ids: list[int],
+        *,
+        max_new_tokens: int = 64,
+        temperature: float = 0.0,
+        eos_token_ids: set[int] | tuple[int, ...] | None = None,
+        fixed_k: int | None = None,
+    ) -> dict[str, Any]:
+        last: dict[str, Any] | None = None
+        for chunk in self.stream_generate(
+            prompt_ids,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            eos_token_ids=eos_token_ids,
+            fixed_k=fixed_k,
+        ):
+            last = chunk
+        assert last is not None
+        return last
 
 
 def _main() -> None:

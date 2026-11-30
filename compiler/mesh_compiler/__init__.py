@@ -3,6 +3,11 @@
 
 from __future__ import annotations
 
+from .adaptive_k import (
+    AdaptiveKController,
+    AdaptiveKState,
+    MoEBandwidthModel,
+)
 from .codec_registry import (
     ABI_NAMESPACES,
     ALG_C0_COMM,
@@ -82,6 +87,9 @@ from .numerics_ir import (
 
 __all__ = [
     "ABI_NAMESPACES",
+    "AdaptiveKController",
+    "AdaptiveKState",
+    "MoEBandwidthModel",
     "ALG_C0_COMM",
     "ALG_C1_LIFTED",
     "ALG_C2_INTERVAL",

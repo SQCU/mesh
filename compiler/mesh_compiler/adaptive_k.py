@@ -1,0 +1,410 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class MoEBandwidthModel:
+    """Analytical per-rank DRAM byte model for MoE verify + DSpark Markov drafting."""
+
+    num_layer_visits: int
+    hidden_size: int
+    n_routed_experts: int
+    num_experts_per_tok: int
+    intermediate_size: int
+    vocab_size: int
+    tp_size: int = 1
+    expert_bytes_per_param: float = 0.5625  # NVFP4 (4.5 bpe incl. block scales)
+    dense_bytes_per_param: float = 2.0  # BF16 attention + norms
+    markov_rank: int = 256
+    draft_num_layers: int = 2
+    draft_intermediate_size: int = 0
+    draft_bytes_per_param: float = 0.5625
+    routing_correlation: float = 0.35  # adjacent tokens share hot experts in real language
+
+    @classmethod
+    def from_inkling2_config(
+        cls,
+        cfg: Any,
+        *,
+        tp_size: int = 1,
+        draft_cfg: Any | None = None,
+        draft_weight_codec: str = "nvfp4",
+    ) -> "MoEBandwidthModel":
+        d_layers = int(getattr(draft_cfg, "num_hidden_layers", 2)) if draft_cfg is not None else 2
+        d_inter = (
+            int(getattr(draft_cfg, "intermediate_size", int(cfg.hidden_size) * 4))
+            if draft_cfg is not None
+            else int(cfg.hidden_size) * 4
+        )
+        m_rank = int(getattr(draft_cfg, "markov_rank", 256)) if draft_cfg is not None else 256
+        d_bpp = 2.0 if str(draft_weight_codec).lower() == "bf16" else 0.5625
+        return cls(
+            num_layer_visits=int(getattr(cfg, "num_layer_visits", getattr(cfg, "num_hidden_layers", 48))),
+            hidden_size=int(cfg.hidden_size),
+            n_routed_experts=int(getattr(cfg, "n_routed_experts", 1)),
+            num_experts_per_tok=int(getattr(cfg, "num_experts_per_tok", 1)),
+            intermediate_size=int(getattr(cfg, "intermediate_size", int(cfg.hidden_size) * 4)),
+            vocab_size=int(getattr(cfg, "padded_vocab_size", getattr(cfg, "vocab_size", 201024))),
+            tp_size=max(1, int(tp_size)),
+            markov_rank=m_rank,
+            draft_num_layers=d_layers,
+            draft_intermediate_size=d_inter,
+            draft_bytes_per_param=d_bpp,
+        )
+
+    def expected_unique_experts(self, batch_m: int) -> float:
+        m = max(1, int(batch_m))
+        e = max(1, int(self.n_routed_experts))
+        tk = min(e, max(1, int(self.num_experts_per_tok)))
+        if e <= 1 or tk >= e:
+            return float(e)
+        m_eff = 1.0 + (1.0 - min(max(self.routing_correlation, 0.0), 0.9)) * float(m - 1)
+        return float(e) * (1.0 - (1.0 - float(tk) / float(e)) ** m_eff)
+
+    def target_step_bytes_per_rank(self, batch_m: int) -> float:
+        m = max(1, int(batch_m))
+        h = float(self.hidden_size)
+        l_vis = float(self.num_layer_visits)
+        inter = float(self.intermediate_size)
+        # Attention QKV + O projections per visit (~3.5 * H^2) sharded by TP
+        attn_bytes = (l_vis * 3.5 * h * h * self.dense_bytes_per_param) / float(self.tp_size)
+        # Active routed MoE experts (gate+up+down = 3 * H * inter) sharded by TP
+        uniq_e = self.expected_unique_experts(m)
+        moe_bytes = (l_vis * uniq_e * 3.0 * h * inter * self.expert_bytes_per_param) / float(self.tp_size)
+        # Unembed head (replicated BF16 on rank 0)
+        unembed_bytes = float(self.vocab_size) * h * 2.0
+        return attn_bytes + moe_bytes + unembed_bytes
+
+    def draft_step_bytes(self, k: int) -> float:
+        kk = max(0, int(k))
+        if kk <= 0:
+            return 0.0
+        h = float(self.hidden_size)
+        inter = float(self.draft_intermediate_size or (4 * self.hidden_size))
+        bb_bytes = float(self.draft_num_layers) * (4.0 * h * h + 3.0 * h * inter) * self.draft_bytes_per_param
+        unembed_bytes = float(self.vocab_size) * h * 2.0
+        markov_step_bytes = float(self.vocab_size) * float(self.markov_rank) * 2.0
+        return bb_bytes + unembed_bytes + float(kk) * markov_step_bytes
+
+    def total_step_bytes_per_rank(self, k: int) -> float:
+        kk = max(0, int(k))
+        return self.target_step_bytes_per_rank(kk + 1) + self.draft_step_bytes(kk)
+
+    def verify_cost_ratio(self, batch_m: int) -> float:
+        b1 = max(self.target_step_bytes_per_rank(1), 1.0)
+        return self.target_step_bytes_per_rank(batch_m) / b1
+
+
+@dataclass
+class AdaptiveKState:
+    alpha_ema: float = 0.68
+    obs_accepted: float = 2.04
+    obs_proposed: float = 3.0
+    ar_streak: int = 0
+    total_steps: int = 0
+    total_tokens_emitted: int = 0
+    total_accepted: int = 0
+    total_proposed: int = 0
+    total_dram_bytes: float = 0.0
+    fixed_kmax_dram_bytes: float = 0.0
+    ar_dram_bytes: float = 0.0
+    k_histogram: dict[int, int] = field(default_factory=dict)
+    k_draft_histogram: dict[int, int] = field(default_factory=dict)
+
+
+class AdaptiveKController:
+    """Closed-form bandwidth/throughput-optimal Adaptive-K controller for Metal 4 speculative decode.
+
+    Always-on runtime controller choosing:
+      1. Pre-draft `k_draft` in `{0} U {v - 1 for v in verify_lens}` maximizing expected
+         tokens/sec (equivalently tokens per DRAM GB) under live EMA acceptance and per-bucket
+         verify/draft latencies. `k_draft == 0` bypasses drafting and runs the `M=1` AR bucket
+         directly with periodic probing so recovery on phase transitions is immediate.
+      2. Post-draft `k_verify <= k_draft` using per-position top-8 conditional softmax confidences
+         emitted in-register by `MG_OP_MARKOV_CHAIN`, immediately downshifting to a smaller MoE
+         verify bucket (`M=3` or `M=5`) on uncertain tokens.
+    """
+
+    def __init__(
+        self,
+        verify_lens: tuple[int, ...] | list[int],
+        bw_model: MoEBandwidthModel,
+        *,
+        allow_ar_bypass: bool = True,
+        probe_interval: int = 6,
+        ema_decay: float = 0.72,
+        latency_ema: float = 0.30,
+        conf_blend: float = 0.45,
+        init_ar_ms: float = 12.5,
+        init_draft_bb_ms: float = 1.6,
+        init_markov_step_ms: float = 0.28,
+    ) -> None:
+        ks = sorted({int(v) - 1 for v in verify_lens if int(v) > 1})
+        if not ks:
+            raise ValueError("AdaptiveKController requires at least one verify_len > 1")
+        self.draft_ks: tuple[int, ...] = tuple(ks)
+        self.k_min: int = self.draft_ks[0]
+        self.k_max: int = self.draft_ks[-1]
+        self.available_ks: tuple[int, ...] = ((0,) + self.draft_ks) if allow_ar_bypass else self.draft_ks
+        self.bw_model = bw_model
+        self.allow_ar_bypass = bool(allow_ar_bypass)
+        self.probe_interval = max(2, int(probe_interval))
+        self.ema_decay = float(ema_decay)
+        self.latency_ema = float(latency_ema)
+        self.conf_blend = float(conf_blend)
+
+        # Live latency estimators (initialized from physics prior, calibrated on first real observations)
+        self._ar_ms: float = float(init_ar_ms)
+        self._ar_measured: bool = False
+        self._ver_ms: dict[int, float] = {
+            k: float(init_ar_ms) * self.bw_model.verify_cost_ratio(k + 1) for k in self.draft_ks
+        }
+        self._ver_measured: dict[int, bool] = {k: False for k in self.draft_ks}
+        self._draft_bb_ms: float = float(init_draft_bb_ms)
+        self._markov_step_ms: float = float(init_markov_step_ms)
+        self._draft_ms: dict[int, float] = {
+            k: float(init_draft_bb_ms) + float(k) * float(init_markov_step_ms) for k in self.draft_ks
+        }
+        self._draft_measured: dict[int, bool] = {k: False for k in self.draft_ks}
+
+        self.state = AdaptiveKState()
+        for k in self.available_ks:
+            self.state.k_histogram[k] = 0
+            self.state.k_draft_histogram[k] = 0
+
+    def reset_sequence(self, *, keep_latency_calibration: bool = True) -> None:
+        """Reset per-sequence acceptance state while preserving hardware latency calibration."""
+        self.state = AdaptiveKState()
+        for k in self.available_ks:
+            self.state.k_histogram[k] = 0
+            self.state.k_draft_histogram[k] = 0
+        if not keep_latency_calibration:
+            self._ar_measured = False
+            self._ver_measured = {k: False for k in self.draft_ks}
+            self._draft_measured = {k: False for k in self.draft_ks}
+
+    @staticmethod
+    def expected_tokens_geometric(alpha: float, k: int) -> float:
+        if k <= 0:
+            return 1.0
+        a = min(max(float(alpha), 1e-4), 0.999)
+        if abs(1.0 - a) < 1e-6:
+            return float(k + 1)
+        return (1.0 - a ** (k + 1)) / (1.0 - a)
+
+    def _est_verify_ms(self, k: int) -> float:
+        if k <= 0:
+            return self._ar_ms
+        return self._ver_ms.get(k, self._ar_ms * self.bw_model.verify_cost_ratio(k + 1))
+
+    def _est_draft_ms(self, k: int) -> float:
+        if k <= 0:
+            return 0.0
+        return self._draft_ms.get(k, self._draft_bb_ms + float(k) * self._markov_step_ms)
+
+    def choose_draft_k(self, remaining_tokens: int) -> int:
+        """Stage 1: choose pre-draft K (0 => direct M=1 AR decode; >0 => Metal-4 active_k)."""
+        rem = max(1, int(remaining_tokens))
+        if rem <= 1:
+            return 0 if self.allow_ar_bypass else self.k_min
+
+        # Periodic probe when bypassed to AR so we immediately recover when text becomes predictable
+        if self.allow_ar_bypass and self.state.ar_streak >= self.probe_interval:
+            self.state.ar_streak = 0
+            return min(self.k_min, rem - 1) if (min(self.k_min, rem - 1) in self.draft_ks) else self.k_min
+
+        # First step of a fresh sequence: probe k_max (or mid bucket) to seed acceptance & latency
+        if self.state.total_steps == 0:
+            cands0 = [k for k in self.draft_ks if k <= rem - 1]
+            if cands0:
+                return cands0[-1]
+            return self.k_min
+
+        alpha = self.state.alpha_ema
+        best_k = 0 if self.allow_ar_bypass else self.k_min
+        best_tps = -1.0
+
+        for k in self.available_ks:
+            if k > 0 and rem <= 2 and k > self.k_min:
+                continue
+            e_tok = min(float(rem), self.expected_tokens_geometric(alpha, k))
+            step_ms = self._est_draft_ms(k) + self._est_verify_ms(k)
+            tps = e_tok / max(step_ms, 1e-3)
+            if tps > best_tps:
+                best_tps = tps
+                best_k = k
+        return best_k
+
+    def choose_verify_k(
+        self,
+        k_draft: int,
+        step_confidences: list[float] | tuple[float, ...] | None,
+        remaining_tokens: int,
+    ) -> int:
+        """Stage 2: confidence-gated verify bucket selection (`k_verify <= k_draft`)."""
+        if k_draft <= 0:
+            return 0
+        cands = [k for k in self.draft_ks if k <= k_draft]
+        if not cands:
+            return self.k_min
+        if len(cands) == 1 or not step_confidences:
+            return cands[-1]
+
+        alpha = self.state.alpha_ema
+        rem = max(1, int(remaining_tokens))
+        w = self.conf_blend
+
+        # Calibrated per-position acceptance probability p_j from top-8 softmax confidence & EMA alpha
+        ps: list[float] = []
+        for j in range(k_draft):
+            cj = float(step_confidences[j]) if j < len(step_confidences) else alpha
+            cj = min(max(cj, 0.02), 0.995)
+            pj = min(max((1.0 - w) * alpha + w * cj, 0.04), 0.995)
+            ps.append(pj)
+
+        best_k = cands[-1]
+        best_tps = -1.0
+        for k in cands:
+            surv = 1.0
+            e_tok = 1.0
+            for j in range(k):
+                surv *= ps[j]
+                e_tok += surv
+            e_tok = min(float(rem), e_tok)
+            tps = e_tok / max(self._est_verify_ms(k), 1e-3)
+            if tps > best_tps:
+                best_tps = tps
+                best_k = k
+        return best_k
+
+    def observe(
+        self,
+        *,
+        k_draft: int,
+        k_verify: int,
+        accepted: int,
+        draft_ms: float,
+        verify_ms: float,
+    ) -> None:
+        """Update live latency EMAs, acceptance EMA, and exact DRAM bandwidth counters."""
+        st = self.state
+        st.total_steps += 1
+        emitted = 1 + max(0, int(accepted)) if k_verify > 0 else 1
+        st.total_tokens_emitted += emitted
+        st.k_histogram[k_verify] = st.k_histogram.get(k_verify, 0) + 1
+        st.k_draft_histogram[k_draft] = st.k_draft_histogram.get(k_draft, 0) + 1
+
+        # Exact DRAM bytes accounting for this step vs fixed K_max vs AR
+        step_bytes = self.bw_model.target_step_bytes_per_rank(k_verify + 1) + self.bw_model.draft_step_bytes(k_draft)
+        st.total_dram_bytes += step_bytes
+        # Counterfactual fixed-K_max step bytes scaled by same emitted tokens if k_verify < k_max
+        kmax_e = self.expected_tokens_geometric(st.alpha_ema, self.k_max)
+        cur_e = self.expected_tokens_geometric(st.alpha_ema, k_verify)
+        st.fixed_kmax_dram_bytes += (
+            self.bw_model.total_step_bytes_per_rank(self.k_max) * (float(emitted) / max(kmax_e, 1.0))
+            if k_verify != self.k_max
+            else self.bw_model.total_step_bytes_per_rank(self.k_max)
+        )
+        st.ar_dram_bytes += float(emitted) * self.bw_model.target_step_bytes_per_rank(1)
+
+        lam = self.latency_ema
+        if k_verify == 0:
+            st.ar_streak += 1
+            if verify_ms > 0.0:
+                if not self._ar_measured:
+                    self._ar_ms = float(verify_ms)
+                    self._ar_measured = True
+                    # Re-anchor any unmeasured verify buckets to the true measured AR latency
+                    for kb in self.draft_ks:
+                        if not self._ver_measured[kb]:
+                            self._ver_ms[kb] = self._ar_ms * self.bw_model.verify_cost_ratio(kb + 1)
+                else:
+                    self._ar_ms = (1.0 - lam) * self._ar_ms + lam * float(verify_ms)
+            return
+
+        st.ar_streak = 0
+        st.total_accepted += max(0, int(accepted))
+        st.total_proposed += max(1, int(k_verify))
+
+        # Fast discounted geometric MLE update for per-token acceptance alpha:
+        # In a truncated geometric trial of length k_verify with `accepted` matches:
+        # - if accepted == k_verify: k_verify successes, 0 failures -> obs_trials = k_verify
+        # - if accepted < k_verify:  accepted successes, 1 failure  -> obs_trials = accepted + 1
+        obs_succ = float(max(0, int(accepted)))
+        obs_trials = float(k_verify) if accepted >= k_verify else float(accepted + 1)
+        d = self.ema_decay
+        st.obs_accepted = d * st.obs_accepted + obs_succ
+        st.obs_proposed = d * st.obs_proposed + obs_trials
+        # Light Beta(0.5, 0.5) smoothing avoids collapsing to 0.0 or 1.0 on a single step
+        st.alpha_ema = min(max((st.obs_accepted + 0.35) / (st.obs_proposed + 0.70), 0.05), 0.96)
+
+        if verify_ms > 0.0:
+            if not self._ver_measured.get(k_verify, False):
+                self._ver_ms[k_verify] = float(verify_ms)
+                self._ver_measured[k_verify] = True
+                if not self._ar_measured:
+                    self._ar_ms = float(verify_ms) / max(self.bw_model.verify_cost_ratio(k_verify + 1), 1.0)
+                    for kb in self.draft_ks:
+                        if not self._ver_measured[kb]:
+                            self._ver_ms[kb] = self._ar_ms * self.bw_model.verify_cost_ratio(kb + 1)
+            else:
+                self._ver_ms[k_verify] = (1.0 - lam) * self._ver_ms[k_verify] + lam * float(verify_ms)
+
+        if k_draft > 0 and draft_ms > 0.0:
+            if not self._draft_measured.get(k_draft, False):
+                self._draft_ms[k_draft] = float(draft_ms)
+                self._draft_measured[k_draft] = True
+                # Estimate backbone vs per-Markov-step split when we see >= 2 distinct draft Ks
+                measured_ks = sorted(kb for kb, ok in self._draft_measured.items() if ok)
+                if len(measured_ks) >= 2:
+                    k0, k1 = measured_ks[0], measured_ks[-1]
+                    slope = max(0.05, (self._draft_ms[k1] - self._draft_ms[k0]) / float(k1 - k0))
+                    bb = max(0.2, self._draft_ms[k0] - slope * float(k0))
+                    self._markov_step_ms = slope
+                    self._draft_bb_ms = bb
+                    for kb in self.draft_ks:
+                        if not self._draft_measured[kb]:
+                            self._draft_ms[kb] = bb + slope * float(kb)
+            else:
+                self._draft_ms[k_draft] = (1.0 - lam) * self._draft_ms[k_draft] + lam * float(draft_ms)
+
+    def snapshot(self) -> dict[str, Any]:
+        st = self.state
+        n_steps = max(1, st.total_steps)
+        n_toks = max(1, st.total_tokens_emitted)
+        mean_k = sum(k * cnt for k, cnt in st.k_histogram.items()) / float(n_steps)
+        dram_gb = st.total_dram_bytes / 1e9
+        dram_gb_per_tok = dram_gb / float(n_toks)
+        fixed_gb_per_tok = (st.fixed_kmax_dram_bytes / 1e9) / float(n_toks)
+        ar_gb_per_tok = (st.ar_dram_bytes / 1e9) / float(n_toks)
+        bw_saved_vs_fixed = (
+            100.0 * (1.0 - st.total_dram_bytes / st.fixed_kmax_dram_bytes)
+            if st.fixed_kmax_dram_bytes > 0.0
+            else 0.0
+        )
+        bw_saved_vs_ar = (
+            100.0 * (1.0 - st.total_dram_bytes / st.ar_dram_bytes)
+            if st.ar_dram_bytes > 0.0
+            else 0.0
+        )
+        bucket_ms: dict[int, float] = {0: round(self._ar_ms, 3)}
+        for k in self.draft_ks:
+            bucket_ms[k] = round(self._ver_ms[k], 3)
+        return {
+            "enabled": True,
+            "available_ks": list(self.available_ks),
+            "k_histogram": {int(k): int(v) for k, v in sorted(st.k_histogram.items())},
+            "k_draft_histogram": {int(k): int(v) for k, v in sorted(st.k_draft_histogram.items())},
+            "mean_k": round(mean_k, 3),
+            "alpha_ema": round(st.alpha_ema, 4),
+            "bucket_verify_ms": bucket_ms,
+            "bucket_draft_ms": {int(k): round(self._draft_ms[k], 3) for k in self.draft_ks},
+            "dram_gb_total": round(dram_gb, 3),
+            "dram_gb_per_tok": round(dram_gb_per_tok, 4),
+            "fixed_kmax_dram_gb_per_tok": round(fixed_gb_per_tok, 4),
+            "ar_dram_gb_per_tok": round(ar_gb_per_tok, 4),
+            "dram_bw_saved_vs_fixed_pct": round(bw_saved_vs_fixed, 2),
+            "dram_bw_saved_vs_ar_pct": round(bw_saved_vs_ar, 2),
+        }

@@ -1262,6 +1262,18 @@ def stream_inkling2_into_compiled(
     return loaded, ws.stats()
 
 
+def default_verify_ladder(max_verify_len: int) -> tuple[int, ...]:
+    """Default zero-copy-shared Adaptive-K verify bucket ladder for MoE & dense targets."""
+    mv = int(max_verify_len)
+    if mv < 2:
+        return ()
+    if mv >= 8:
+        return tuple(sorted({3, 5, mv}))
+    if mv >= 5:
+        return tuple(sorted({3, mv}))
+    return (mv,)
+
+
 def compile_inkling2_buckets(
     model_dir: str | Path | None = None,
     *,
@@ -1272,6 +1284,7 @@ def compile_inkling2_buckets(
     page_size: int = 16,
     prefill_chunk: int = 16,
     verify_len: int = 0,
+    verify_lens: tuple[int, ...] | list[int] | None = None,
     comm_id: str = "inkling2",
     wire_mode: str = "gather",
     kv_policy: MixedKVPolicy | None = None,
@@ -1326,15 +1339,23 @@ def compile_inkling2_buckets(
             tap_visits = (5, 23, 41, 48) if cfg.is_looped else (5, 11, 17, 23, 29, 35, 41, 48)
         if kv_share_visit < 0:
             kv_share_visit = 41
-        if verify_len <= 1:
+        if verify_lens is None and verify_len <= 1:
             verify_len = 8
     else:
         tap_visits = tuple(tap_visits) if tap_visits is not None else ()
 
+    if verify_lens is not None:
+        eff_verify_lens = tuple(sorted({int(v) for v in verify_lens if int(v) > 1}))
+    elif verify_len > 1:
+        eff_verify_lens = default_verify_ladder(verify_len)
+    else:
+        eff_verify_lens = ()
+    max_verify_len = max(eff_verify_lens) if eff_verify_lens else int(verify_len)
+
     if isinstance(attn_replicated, str) and attn_replicated.lower() == "auto":
         ispecs = inkling2_attn_specs(cfg)
         pl = solve_bucket_push_plan(
-            "decode", ispecs, world_size=world_size, M=max(1, verify_len), seq_len=max_seq_len, hw=HardwareProfile.m5_ultra()
+            "decode", ispecs, world_size=world_size, M=max(1, max_verify_len), seq_len=max_seq_len, hw=HardwareProfile.m5_ultra()
         )
         layer_1push = list(pl.layer_1push)
         push_mode_summary = pl.summary_mode
@@ -1484,8 +1505,8 @@ def compile_inkling2_buckets(
             kv_policy=kv_policy,
         )
 
-    cg_verify: CompiledFXMetal | None = None
-    if verify_len > 1:
+    verify_buckets: dict[int, CompiledFXMetal] = {}
+    if eff_verify_lens:
         with torch.device("meta"):
             mod_ver = Inkling2CompiledStep(
                 cfg,
@@ -1499,17 +1520,19 @@ def compile_inkling2_buckets(
                 vocab_parallel=vocab_parallel,
                 attn_replicated=layer_1push,
             ).eval()
-        meta_ver_inputs = tuple(t.to("meta") for t in _sample_inputs(verify_len))
-        ep_ver = torch.export.export(mod_ver, meta_ver_inputs)
-        cg_verify = compile_fx_to_metal(
-            ep_ver,
-            world_size=world_size,
-            rank=rank,
-            comm_id=f"{comm_id}_ver",
-            wire_mode=wire_mode,
-            shared_buffers=share_map,
-            kv_policy=kv_policy,
-        )
+        for vl in eff_verify_lens:
+            meta_ver_inputs = tuple(t.to("meta") for t in _sample_inputs(vl))
+            ep_ver = torch.export.export(mod_ver, meta_ver_inputs)
+            verify_buckets[vl] = compile_fx_to_metal(
+                ep_ver,
+                world_size=world_size,
+                rank=rank,
+                comm_id=f"{comm_id}_ver{vl}",
+                wire_mode=wire_mode,
+                shared_buffers=share_map,
+                kv_policy=kv_policy,
+            )
+    cg_verify: CompiledFXMetal | None = verify_buckets[max_verify_len] if max_verify_len in verify_buckets else None
 
     return {
         "config": cfg,
@@ -1517,8 +1540,10 @@ def compile_inkling2_buckets(
         "decode": cg_dec,
         "prefill": cg_prefill,
         "verify": cg_verify,
+        "verify_buckets": verify_buckets,
         "prefill_chunk": prefill_chunk,
-        "verify_len": verify_len,
+        "verify_len": max_verify_len,
+        "verify_lens": eff_verify_lens,
         "max_seq_len": max_seq_len,
         "page_size": page_size,
         "page_bytes_per_side": page_bytes_per_side,
