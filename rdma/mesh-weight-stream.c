@@ -99,8 +99,10 @@ struct mesh_wstream {
   uint32_t n_slots;
   uint32_t n_threads;
 
-  /* Source-side pinned ring pages [n_slots * slot_pages] & per-peer landing/ack tables */
-  uint32_t *src_pages;
+  /* Source-side 8-page-aligned contiguous pinned ring slab [n_slots * slot_pages] & per-peer landing/ack tables */
+  uint32_t src_alloc_base;
+  uint32_t src_alloc_pages;
+  uint32_t src_base;
   uint32_t *peer_recv_idx[WS_MAX_RANKS];
   uint32_t src_ack_idx[WS_MAX_RANKS][WS_MAX_SLOTS];
   uint64_t slot_last_gen[WS_MAX_RANKS][WS_MAX_SLOTS];
@@ -160,48 +162,53 @@ static int ws_send_1page(struct mesh_ctx *ctx, uint32_t dst_node, uint32_t dst_i
 static void ws_run_send_bcast(struct mesh_wstream *ws, uint32_t tid) {
   const uint32_t nt = ws->n_threads;
   const uint32_t total = ws->job_pages;
-  const uint32_t p0 = (total * tid) / nt;
-  const uint32_t p1 = (total * (tid + 1u)) / nt;
-  if (p0 >= p1) return;
-  const uint32_t cnt = p1 - p0;
+  const uint32_t nblk = (total + 7u) / 8u;
+  const uint32_t b0 = (nblk * tid) / nt;
+  const uint32_t b1 = (nblk * (tid + 1u)) / nt;
+  if (b0 >= b1) return;
   const uint32_t slot_off = ws->job_slot * ws->slot_pages;
   const uint32_t n_peers = (uint32_t)(ws->world_size - 1);
   if (n_peers == 0u) return;
-  /* Cap each mesh_write call at <= MESH_DESC_FLUSH (240) so every call is 1-desc atomic on ENOMEM retry! */
-  const uint32_t batch = (MESH_DESC_FLUSH / n_peers) ? (MESH_DESC_FLUSH / n_peers) : 1u;
   struct mesh_xfer xf[MESH_DESC_FLUSH];
+  uint32_t nx = 0;
 
-  for (uint32_t off = 0; off < cnt; off += batch) {
-    const uint32_t n = (cnt - off < batch) ? (cnt - off) : batch;
-    uint32_t nx = 0;
-    for (uint32_t i = 0; i < n; i++) {
-      const uint32_t p = p0 + off + i;
-      const uint32_t bytes = (p + 1u == total) ? ws->job_last_bytes : MESH_PAGE_BYTES;
-      uint32_t spg;
-      if (ws->job_kind == WS_JOB_SEND_PINNED) {
-        spg = ws->job_base_page + p;
-      } else {
-        spg = ws->src_pages[slot_off + p];
-        memcpy(mesh_page_ptr(&ws->ctx, spg), ws->job_src + (size_t)p * MESH_PAGE_BYTES, bytes);
-      }
-      for (int r = 0; r < ws->world_size; r++) {
-        if (r == ws->source_rank) continue;
-        const uint32_t rslot_off = ws->job_peer_slot[r] * ws->slot_pages;
+  for (uint32_t b = b0; b < b1; b++) {
+    const uint32_t p = b * 8u;
+    const uint32_t cnt_p = (total - p < 8u) ? (total - p) : 8u;
+    if (nx + cnt_p * n_peers > MESH_DESC_FLUSH) {
+      int rc;
+      while ((rc = mesh_write(&ws->ctx, xf, nx)) == ENOMEM) ws_cpu_relax();
+      if (rc != 0) atomic_store_explicit(&ws->job_err, rc, memory_order_release);
+      nx = 0;
+    }
+    const uint32_t spg0 = (ws->job_kind == WS_JOB_SEND_PINNED) ? (ws->job_base_page + p) : (ws->src_base + slot_off + p);
+    if (ws->job_kind != WS_JOB_SEND_PINNED) {
+      const size_t cp = (p + cnt_p == total)
+          ? ((size_t)(cnt_p - 1u) * MESH_PAGE_BYTES + ws->job_last_bytes)
+          : ((size_t)cnt_p * MESH_PAGE_BYTES);
+      memcpy(mesh_page_ptr(&ws->ctx, spg0), ws->job_src + (size_t)p * MESH_PAGE_BYTES, cp);
+    }
+    /* Emit 8 consecutive pages per peer back-to-back so mesh-flow triggers BULK8 (32 KiB zero-copy DMA)
+       AND hardware Steiner-tree SAME_DATA multicast across peers sharing a cable! */
+    for (int r = 0; r < ws->world_size; r++) {
+      if (r == ws->source_rank) continue;
+      const uint32_t rslot_off = ws->job_peer_slot[r] * ws->slot_pages;
+      for (uint32_t k = 0; k < cnt_p; k++) {
+        const uint32_t pk = p + k;
+        const uint32_t bytes = (pk + 1u == total) ? ws->job_last_bytes : MESH_PAGE_BYTES;
         xf[nx++] = (struct mesh_xfer){
-            .src_page = spg,
+            .src_page = spg0 + k,
             .bytes = bytes,
             .dst_node = ws->nodes[r],
-            .dst_index = ws->peer_recv_idx[r][rslot_off + p],
+            .dst_index = ws->peer_recv_idx[r][rslot_off + pk],
         };
       }
     }
-    if (nx) {
-      int rc;
-      while ((rc = mesh_write(&ws->ctx, xf, nx)) == ENOMEM) {
-        ws_cpu_relax();
-      }
-      if (rc != 0) atomic_store_explicit(&ws->job_err, rc, memory_order_release);
-    }
+  }
+  if (nx) {
+    int rc;
+    while ((rc = mesh_write(&ws->ctx, xf, nx)) == ENOMEM) ws_cpu_relax();
+    if (rc != 0) atomic_store_explicit(&ws->job_err, rc, memory_order_release);
   }
 }
 
@@ -212,46 +219,56 @@ static void ws_run_send_scatter(struct mesh_wstream *ws, uint32_t tid) {
   for (int r = 0; r < ws->world_size; r++) {
     if (r != ws->source_rank && ws->job_sc_pages[r] > max_p) max_p = ws->job_sc_pages[r];
   }
-  const uint32_t p0 = (max_p * tid) / nt;
-  const uint32_t p1 = (max_p * (tid + 1u)) / nt;
-  if (p0 >= p1) return;
+  const uint32_t nblk = (max_p + 7u) / 8u;
+  const uint32_t b0 = (nblk * tid) / nt;
+  const uint32_t b1 = (nblk * (tid + 1u)) / nt;
+  if (b0 >= b1) return;
 
   const uint32_t n_peers = (uint32_t)(ws->world_size - 1);
   if (n_peers == 0u) return;
-  const uint32_t batch = (MESH_DESC_FLUSH / n_peers) ? (MESH_DESC_FLUSH / n_peers) : 1u;
+  const uint32_t per_peer_raw = ws->slot_pages / n_peers;
+  const uint32_t per_peer_cap = (per_peer_raw >= 8u) ? (per_peer_raw & ~7u) : per_peer_raw;
   struct mesh_xfer xf[MESH_DESC_FLUSH];
-  const uint32_t per_peer_cap = ws->slot_pages / n_peers;
+  uint32_t nx = 0;
 
-  for (uint32_t cur = p0; cur < p1; cur += batch) {
-    const uint32_t lim = (cur + batch < p1) ? (cur + batch) : p1;
-    uint32_t nx = 0;
-    for (uint32_t p = cur; p < lim; p++) {
-      uint32_t peer_ord = 0;
-      for (int r = 0; r < ws->world_size; r++) {
-        if (r == ws->source_rank) continue;
-        const uint32_t rp = ws->job_sc_pages[r];
-        if (p < rp) {
-          const uint32_t bytes = (p + 1u == rp) ? ws->job_sc_last_bytes[r] : MESH_PAGE_BYTES;
-          const uint32_t spg = ws->src_pages[slot_off + peer_ord * per_peer_cap + p];
-          memcpy(mesh_page_ptr(&ws->ctx, spg), ws->job_sc_src[r] + (size_t)p * MESH_PAGE_BYTES, bytes);
-          const uint32_t rslot_off = ws->job_peer_slot[r] * ws->slot_pages;
+  for (uint32_t b = b0; b < b1; b++) {
+    const uint32_t p = b * 8u;
+    uint32_t peer_ord = 0;
+    for (int r = 0; r < ws->world_size; r++) {
+      if (r == ws->source_rank) continue;
+      const uint32_t rp = ws->job_sc_pages[r];
+      if (p < rp) {
+        const uint32_t cnt_p = (rp - p < 8u) ? (rp - p) : 8u;
+        if (nx + cnt_p > MESH_DESC_FLUSH) {
+          int rc;
+          while ((rc = mesh_write(&ws->ctx, xf, nx)) == ENOMEM) ws_cpu_relax();
+          if (rc != 0) atomic_store_explicit(&ws->job_err, rc, memory_order_release);
+          nx = 0;
+        }
+        const uint32_t spg0 = ws->src_base + slot_off + peer_ord * per_peer_cap + p;
+        const size_t cp = (p + cnt_p == rp)
+            ? ((size_t)(cnt_p - 1u) * MESH_PAGE_BYTES + ws->job_sc_last_bytes[r])
+            : ((size_t)cnt_p * MESH_PAGE_BYTES);
+        memcpy(mesh_page_ptr(&ws->ctx, spg0), ws->job_sc_src[r] + (size_t)p * MESH_PAGE_BYTES, cp);
+        const uint32_t rslot_off = ws->job_peer_slot[r] * ws->slot_pages;
+        for (uint32_t k = 0; k < cnt_p; k++) {
+          const uint32_t pk = p + k;
+          const uint32_t bytes = (pk + 1u == rp) ? ws->job_sc_last_bytes[r] : MESH_PAGE_BYTES;
           xf[nx++] = (struct mesh_xfer){
-              .src_page = spg,
+              .src_page = spg0 + k,
               .bytes = bytes,
               .dst_node = ws->nodes[r],
-              .dst_index = ws->peer_recv_idx[r][rslot_off + p],
+              .dst_index = ws->peer_recv_idx[r][rslot_off + pk],
           };
         }
-        peer_ord++;
       }
+      peer_ord++;
     }
-    if (nx) {
-      int rc;
-      while ((rc = mesh_write(&ws->ctx, xf, nx)) == ENOMEM) {
-        ws_cpu_relax();
-      }
-      if (rc != 0) atomic_store_explicit(&ws->job_err, rc, memory_order_release);
-    }
+  }
+  if (nx) {
+    int rc;
+    while ((rc = mesh_write(&ws->ctx, xf, nx)) == ENOMEM) ws_cpu_relax();
+    if (rc != 0) atomic_store_explicit(&ws->job_err, rc, memory_order_release);
   }
 }
 
@@ -267,8 +284,18 @@ static void ws_run_recv_slot(struct mesh_wstream *ws, uint32_t tid) {
   for (uint32_t p = p0; p < p1; p++) {
     const uint32_t idx = ridx[p];
     struct mesh_entry_info ei;
+    uint64_t t_wait = 0;
+    int warned = 0;
     for (;;) {
       if (mesh_entry(&ws->ctx, idx, &ei) == 0 && ei.data != NULL) break;
+      if (!warned) {
+        if (!t_wait) t_wait = ws_now_ns();
+        else if (ws_now_ns() - t_wait > 5000000000ull) {
+          fprintf(stderr, "[wstream r=%d] recv stall slot=%u gen=%llu p=%u/%u idx=%u\n",
+                  ws->rank, ws->job_slot, (unsigned long long)ws->chunk_gen, p, total, idx);
+          warned = 1;
+        }
+      }
       ws_cpu_relax();
     }
     const uint32_t expect = (p + 1u == total) ? ws->job_last_bytes : MESH_PAGE_BYTES;
@@ -550,7 +577,7 @@ mesh_wstream_t *mesh_wstream_open(
   ws->world_size = world_size;
   ws->rank = rank;
   ws->source_rank = source_rank;
-  ws->slot_pages = slot_pages ? slot_pages : 2048u;
+  ws->slot_pages = slot_pages ? ((slot_pages + 7u) & ~7u) : 2048u;
   ws->n_slots = (n_slots >= 2u && n_slots <= WS_MAX_SLOTS) ? n_slots : 4u;
   ws->n_threads = (n_threads >= 1u && n_threads <= WS_MAX_THREADS) ? n_threads : 4u;
   ws->session_hash = ws_fnv1a64((session_id && *session_id) ? session_id : "wstream");
@@ -567,11 +594,17 @@ mesh_wstream_t *mesh_wstream_open(
 
   const uint32_t total_pages = ws->n_slots * ws->slot_pages;
   if (rank == source_rank) {
-    ws->src_pages = (uint32_t *)calloc(total_pages, sizeof(uint32_t));
-    if (!ws->src_pages || mesh_alloc(&ws->ctx, total_pages, 1, NULL, ws->src_pages) != 0) {
+    void *base = NULL;
+    const uint32_t alloc_n = total_pages + 8u;
+    if (mesh_alloc_contiguous(&ws->ctx, alloc_n, NULL, &base) != 0) {
       mesh_wstream_close(ws);
       return NULL;
     }
+    const uintptr_t data_base = (uintptr_t)ws->ctx.M + (uintptr_t)ws->ctx.M->data_off;
+    const uint32_t raw_base = (uint32_t)(((uintptr_t)base - data_base) / MESH_PAGE_BYTES);
+    ws->src_alloc_base = raw_base;
+    ws->src_alloc_pages = alloc_n;
+    ws->src_base = (raw_base + 7u) & ~7u;
   } else {
     ws->my_recv_idx = (uint32_t *)calloc(total_pages, sizeof(uint32_t));
     if (!ws->my_recv_idx || mesh_alloc(&ws->ctx, total_pages, 0, ws->my_recv_idx, NULL) != 0) {
@@ -628,10 +661,9 @@ void mesh_wstream_close(mesh_wstream_t *ws) {
       }
     }
     const uint32_t total_pages = ws->n_slots * ws->slot_pages;
-    if (ws->src_pages) {
-      for (uint32_t i = 0; i < total_pages; i++) {
-        if (ws->src_pages[i] != MESH_PAGE_NONE) mesh_release(&ws->ctx, ws->src_pages[i]);
-      }
+    if (ws->src_alloc_pages) {
+      mesh_page_release_run(ws->ctx.M, ws->src_alloc_base, ws->src_alloc_pages);
+      ws->src_alloc_pages = 0;
     }
     if (ws->my_recv_idx) {
       mesh_free_indices(&ws->ctx, ws->my_recv_idx, total_pages);
@@ -646,7 +678,6 @@ void mesh_wstream_close(mesh_wstream_t *ws) {
     }
     mesh_detach(&ws->ctx);
   }
-  free(ws->src_pages);
   free(ws->my_recv_idx);
   for (int r = 0; r < ws->world_size; r++) free(ws->peer_recv_idx[r]);
   free(ws);
@@ -775,7 +806,8 @@ int mesh_wstream_scatter(
   }
 
   const uint32_t n_peers = (uint32_t)(ws->world_size - 1);
-  const uint32_t per_peer_pages = ws->slot_pages / (n_peers ? n_peers : 1u);
+  const uint32_t per_peer_raw = ws->slot_pages / (n_peers ? n_peers : 1u);
+  const uint32_t per_peer_pages = (per_peer_raw >= 8u) ? (per_peer_raw & ~7u) : per_peer_raw;
   const size_t chunk_max = (size_t)per_peer_pages * MESH_PAGE_BYTES;
 
   if (ws->rank == ws->source_rank) {

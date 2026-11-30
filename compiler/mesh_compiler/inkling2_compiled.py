@@ -1297,28 +1297,24 @@ def compile_inkling2_buckets(
 
     if cfg is None:
         if ws_client is not None:
+            from dataclasses import asdict
             cfg_buf = torch.zeros((16384,), dtype=torch.uint8)
             if ws_client.is_source:
                 if model_dir is not None and (Path(model_dir) / "config.json").exists():
-                    raw_cfg = (Path(model_dir) / "config.json").read_bytes()
                     cfg = Inkling2CompiledConfig.from_checkpoint_dir(model_dir)
                 else:
                     cfg = Inkling2CompiledConfig.mini()
-                    raw_cfg = b""
+                raw_cfg = json.dumps(asdict(cfg)).encode("utf-8")
                 cfg_buf[:4].view(torch.int32)[0] = len(raw_cfg)
-                if raw_cfg:
-                    cfg_buf[4 : 4 + len(raw_cfg)].copy_(torch.frombuffer(bytearray(raw_cfg), dtype=torch.uint8))
+                cfg_buf[4 : 4 + len(raw_cfg)].copy_(torch.frombuffer(bytearray(raw_cfg), dtype=torch.uint8))
             ws_client.bcast_tensor(cfg_buf if ws_client.is_source else None, cfg_buf)
             ws_client.flush()
             if not ws_client.is_source:
                 clen = int(cfg_buf[:4].view(torch.int32)[0].item())
-                if clen > 0:
-                    import tempfile
-                    with tempfile.TemporaryDirectory() as td:
-                        (Path(td) / "config.json").write_bytes(bytes(cfg_buf[4 : 4 + clen].tolist()))
-                        cfg = Inkling2CompiledConfig.from_checkpoint_dir(td)
-                else:
-                    cfg = Inkling2CompiledConfig.mini()
+                d = json.loads(bytes(cfg_buf[4 : 4 + clen].tolist()).decode("utf-8"))
+                d["local_layer_ids"] = tuple(d["local_layer_ids"])
+                d["mxfp8_layers"] = tuple(d["mxfp8_layers"])
+                cfg = Inkling2CompiledConfig(**d)
         elif model_dir is not None and (Path(model_dir) / "config.json").exists():
             cfg = Inkling2CompiledConfig.from_checkpoint_dir(model_dir)
         else:
