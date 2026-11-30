@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""P1: First-class distributed PlacementSpec, ReductionState, TensorType & Resharding Lattice.
+"""P1: Distributed tensor types and the resharding lattice.
 
 Implements Sections 2 & 3 of ``design/SPEC-aot-placement-collective-bisimulation.md``:
   - ``MeshAxis`` / ``DeviceMesh`` mapped onto ``TopologyGraph`` physical links
-  - ``PlacementSpec`` x ``ReductionState`` x ``StorageCodec`` x ``OrthoBasis`` x ``MemScope``
+  - Placement, reduction state, storage codec, basis and memory scope
   - Closed resharding morphism lattice (collectives as typed coercions)
   - Hierarchical intra/inter-node communication cost model
   - Fail-closed ``type_check_graph`` over coarse typed layer graphs
@@ -11,9 +11,9 @@ Implements Sections 2 & 3 of ``design/SPEC-aot-placement-collective-bisimulation
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from enum import Enum
 import math
+from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import Any
 
 from .algebra import (
@@ -47,7 +47,7 @@ class MeshAxis:
 
     name: str
     size: int
-    domain: str  # "sm_local" | "intra_node_pcie" | "intra_node_nvlink" | "inter_node_fabric"
+    domain: str
     bw_gBps: float
     latency_us: float
 
@@ -120,7 +120,7 @@ class DeviceMesh:
         pcie_latency_us: float = 3.5,
         fabric_gbs: float = 3.04,
         fabric_latency_us: float = 12.0,
-    ) -> "DeviceMesh":
+    ) -> DeviceMesh:
         """Canonical RTX 5090 cluster mesh (e.g. ws-1 + ws-2 = 2x2 = 4 GPUs)."""
         topo = TopologyGraph.rtx5090_cluster(
             nodes=nodes,
@@ -184,11 +184,11 @@ class PlacementSpec:
     dim_map: tuple[tuple[int | str, tuple[str, ...]], ...] = ()
 
     @staticmethod
-    def replicated() -> "PlacementSpec":
+    def replicated() -> PlacementSpec:
         return PlacementSpec(())
 
     @staticmethod
-    def shard(dim: int | str, *axes: str) -> "PlacementSpec":
+    def shard(dim: int | str, *axes: str) -> PlacementSpec:
         clean = tuple(a for a in axes if a)
         if not clean:
             return PlacementSpec(())
@@ -222,18 +222,18 @@ class ReductionState:
     pending_axes: tuple[str, ...] = ()
 
     @staticmethod
-    def concrete() -> "ReductionState":
+    def concrete() -> ReductionState:
         return ReductionState(ALG_NONE, RED_NONE, ())
 
     @staticmethod
-    def partial_sum(*axes: str) -> "ReductionState":
+    def partial_sum(*axes: str) -> ReductionState:
         clean = tuple(a for a in axes if a)
         if not clean:
             return ReductionState.concrete()
         return ReductionState(ALG_C0_COMM, RED_SUM_F32, clean)
 
     @staticmethod
-    def partial_online_softmax(*axes: str) -> "ReductionState":
+    def partial_online_softmax(*axes: str) -> ReductionState:
         clean = tuple(a for a in axes if a)
         if not clean:
             return ReductionState.concrete()
@@ -257,7 +257,7 @@ class TensorType:
     kv_view: KVViewSpec | None = None
 
     def validate(self, mesh: DeviceMesh) -> None:
-        """Fail-closed well-formedness check against ``mesh`` and ``CODEC_DEFINITIONS``."""
+        """Check mesh axes, reduction state and registered codec basis."""
         seen: set[str] = set()
         for dim, axes in self.placement.dim_map:
             for a in axes:
@@ -286,7 +286,7 @@ class TensorType:
                 f"Unknown storage_codec {self.storage_codec!r} not in CODEC_DEFINITIONS"
             )
         cdef = CODEC_DEFINITIONS[self.storage_codec]
-        if cdef.basis != self.ortho_basis and cdef.basis != IDENTITY_BASIS:
+        if cdef.basis != self.ortho_basis:
             raise PlacementTypeError(
                 f"storage_codec {self.storage_codec!r} requires ortho_basis "
                 f"{cdef.basis}, got {self.ortho_basis}"
@@ -318,6 +318,9 @@ class ReshardMorphism:
     wire_codec: str = "bf16"
     top_k: int = 1  # used for MoE AllToAllDispatch / AllToAllCombine
 
+    token_axes: tuple[str, ...] = ()
+    red_op: int = RED_NONE
+
     def wire_ratio(self) -> float:
         cdef = CODEC_DEFINITIONS.get(self.wire_codec)
         if cdef is None:
@@ -325,7 +328,7 @@ class ReshardMorphism:
         return cdef.avg_bpe_payload / 16.0  # relative to BF16 (16 bpe)
 
     def estimate_comm_us(self, mesh: DeviceMesh, logical_bytes: float) -> float:
-        """Hierarchical communication latency (us) over ``mesh`` without double-routing."""
+        """Estimate communication latency in microseconds across mesh axes."""
         if self.kind in (
             CollectiveKind.LOCAL_SLICE,
             CollectiveKind.CODEC_TRANSCODE,
@@ -339,13 +342,17 @@ class ReshardMorphism:
         if not self.axes:
             return 0.0
 
-        # Order axes fastest-first (intra-node before inter-node) for hierarchical reduction!
+        # Order axes fastest-first (intra-node before inter-node) for hierarchical
+        # reduction!
         ordered_axes = sorted(
             (mesh.axis(a) for a in self.axes), key=lambda ax: -ax.bw_gBps
         )
         rho = self.wire_ratio()
         total_us = 0.0
 
+        # Peer destinations partition by their furthest differing mesh axis.
+        group_size = mesh.group_size(self.axes)
+        inner_size = 1
         for ax in ordered_axes:
             p = ax.size
             if p <= 1:
@@ -353,21 +360,24 @@ class ReshardMorphism:
             frac = (p - 1) / p
             if self.kind == CollectiveKind.ALL_REDUCE:
                 # p=2 direct P2P or Rabenseifner RS+AG (2*(p-1)/p)
-                rounds = 1 if p == 2 else 2 * int(math.ceil(math.log2(p)))
+                rounds = 1 if p == 2 else 2 * math.ceil(math.log2(p))
                 wire_b = logical_bytes * rho * (1.0 if p == 2 else 2.0 * frac)
-                codec_us = 0.0 if self.wire_codec == "bf16" else (2.0 + logical_bytes / 1.4e6)
-                total_us += ax.latency_us * rounds + wire_b / (ax.bw_gBps * 1e3) + codec_us
-            elif self.kind == CollectiveKind.REDUCE_SCATTER:
-                rounds = max(1, int(math.ceil(math.log2(p))))
-                wire_b = logical_bytes * rho * frac
-                total_us += ax.latency_us * rounds + wire_b / (ax.bw_gBps * 1e3)
-            elif self.kind == CollectiveKind.ALL_GATHER:
-                rounds = max(1, int(math.ceil(math.log2(p))))
+                codec_us = (
+                    0.0 if self.wire_codec == "bf16" else (2.0 + logical_bytes / 1.4e6)
+                )
+                total_us += (
+                    ax.latency_us * rounds + wire_b / (ax.bw_gBps * 1e3) + codec_us
+                )
+            elif (
+                self.kind == CollectiveKind.REDUCE_SCATTER
+                or self.kind == CollectiveKind.ALL_GATHER
+            ):
+                rounds = max(1, math.ceil(math.log2(p)))
                 wire_b = logical_bytes * rho * frac
                 total_us += ax.latency_us * rounds + wire_b / (ax.bw_gBps * 1e3)
             elif self.kind == CollectiveKind.HIER_SOFTMAX_REDUCE:
                 # Lifted ALG_C1_LIFTED tree reduction of (o, m, l): log2(p) hops
-                rounds = max(1, int(math.ceil(math.log2(p))))
+                rounds = max(1, math.ceil(math.log2(p)))
                 wire_b = logical_bytes * 1.015 * frac  # +1.5% for FP32 (m, l) scalars
                 total_us += (ax.latency_us + 1.5) * rounds + wire_b / (ax.bw_gBps * 1e3)
             elif self.kind in (
@@ -375,11 +385,20 @@ class ReshardMorphism:
                 CollectiveKind.ALL_TO_ALL_COMBINE,
             ):
                 # Sparse top-k routed tokens across EP ranks
-                wire_b = logical_bytes * float(self.top_k) * rho * frac
-                codec_us = 0.0 if self.wire_codec == "bf16" else (2.5 + logical_bytes * self.top_k / 1.4e6)
-                total_us += (ax.latency_us * 1.2) + wire_b / (ax.bw_gBps * 1e3) + codec_us
+                peers = min(self.top_k, group_size - 1)
+                axis_peers = peers * inner_size * (p - 1) / (group_size - 1)
+                wire_b = logical_bytes * rho * axis_peers
+                codec_us = (
+                    0.0
+                    if self.wire_codec == "bf16"
+                    else (2.5 + logical_bytes * axis_peers / 1.4e6)
+                )
+                total_us += (
+                    (ax.latency_us * 1.2) + wire_b / (ax.bw_gBps * 1e3) + codec_us
+                )
             else:
                 raise PlacementTypeError(f"Unsupported CollectiveKind {self.kind}")
+            inner_size *= p
         return total_us
 
 
@@ -397,23 +416,43 @@ def derive_reshard_path(
     """
     src.validate(mesh)
     dst.validate(mesh)
+    if src.shape != dst.shape:
+        raise PlacementTypeError(f"Resharding changes shape {src.shape} -> {dst.shape}")
+    if src.mem_scope != dst.mem_scope:
+        raise PlacementTypeError("Resharding cannot change mem_scope")
+    if src.storage_codec != dst.storage_codec or src.ortho_basis != dst.ortho_basis:
+        raise PlacementTypeError("Changing codec or ortho_basis needs an explicit cast")
+    if src.kv_view != dst.kv_view:
+        raise PlacementTypeError("Resharding cannot change the logical KV view")
     path: list[ReshardMorphism] = []
 
-    # 1. Handle reduction discharge if src has pending partial axes not preserved by dst.
+    # 1. Handle reduction discharge if src has pending partial axes not preserved by
+    # dst.
     src_p = set(src.reduction.pending_axes)
     dst_p = set(dst.reduction.pending_axes)
     if dst_p - src_p:
         raise PlacementTypeError(
             f"Resharding cannot fabricate new pending partial axes {dst_p - src_p}"
         )
+    if dst_p and (
+        src.reduction.red_op != dst.reduction.red_op
+        or src.reduction.alg_class != dst.reduction.alg_class
+    ):
+        raise PlacementTypeError(
+            "Retained partial axes require the same red_op and algebra"
+        )
     to_reduce = tuple(a for a in src.reduction.pending_axes if a not in dst_p)
     reduced_into_shard_axes: set[str] = set()
     if to_reduce:
         if src.reduction.alg_class == ALG_C0_COMM:
-            # Check if dst shards some dim along these exact axes -> 1-phase ReduceScatter!
+            # Check if dst shards some dim along these exact axes -> 1-phase
+            # ReduceScatter!
             rs_dim = None
             for dim, d_axes in dst.placement.dim_map:
-                if set(d_axes) == set(to_reduce) and dim not in dict(src.placement.dim_map):
+                if (
+                    dim != "expert"
+                    and d_axes == src.placement.axes_for(dim) + to_reduce
+                ):
                     rs_dim = dim
                     break
             if rs_dim is not None:
@@ -423,6 +462,7 @@ def derive_reshard_path(
                         axes=to_reduce,
                         dim=rs_dim,
                         alg_class=ALG_C0_COMM,
+                        red_op=src.reduction.red_op,
                         wire_codec=wire_codec,
                     )
                 )
@@ -433,6 +473,7 @@ def derive_reshard_path(
                         CollectiveKind.ALL_REDUCE,
                         axes=to_reduce,
                         alg_class=ALG_C0_COMM,
+                        red_op=src.reduction.red_op,
                         wire_codec=wire_codec,
                     )
                 )
@@ -442,6 +483,7 @@ def derive_reshard_path(
                     CollectiveKind.HIER_SOFTMAX_REDUCE,
                     axes=to_reduce,
                     alg_class=ALG_C1_LIFTED,
+                    red_op=src.reduction.red_op,
                     wire_codec="bf16",
                 )
             )
@@ -451,88 +493,79 @@ def derive_reshard_path(
                     CollectiveKind.ALL_REDUCE,
                     axes=to_reduce,
                     alg_class=ALG_C2_INTERVAL,
+                    red_op=src.reduction.red_op,
                     wire_codec="bf16",
                 )
             )
         else:
             raise PlacementTypeError(
-                f"Cannot discharge pending axes {to_reduce} with alg_class={src.reduction.alg_class}"
+                f"Cannot discharge {to_reduce} with algebra {src.reduction.alg_class}"
             )
 
     # 2. Handle placement transitions (dim sharding / expert routing).
     src_dims = dict(src.placement.dim_map)
     dst_dims = dict(dst.placement.dim_map)
 
-    # Special case: Expert dispatch / combine (token-sharded or replicated <-> expert-sharded)
-    src_exp = src_dims.get("expert", ())
-    dst_exp = dst_dims.get("expert", ())
-    if not src_exp and dst_exp:
-        path.append(
-            ReshardMorphism(
-                CollectiveKind.ALL_TO_ALL_DISPATCH,
-                axes=dst_exp,
-                dim="expert",
-                wire_codec=wire_codec,
-                top_k=top_k,
-            )
-        )
-    elif src_exp and not dst_exp:
+    src_exp = src_dims.pop("expert", ())
+    dst_exp = dst_dims.pop("expert", ())
+    if src_exp and dst_exp and src_exp != dst_exp:
+        raise PlacementTypeError("Changing expert groups requires an explicit reroute")
+    # A dispatch consumes batch shards on its own EP axes. Combine returns
+    # those tokens to their original owners. Other batch axes are independent.
+    if src_exp and not dst_exp:
+        token_axes = tuple(a for a in dst_dims.get(0, ()) if a in src_exp)
         path.append(
             ReshardMorphism(
                 CollectiveKind.ALL_TO_ALL_COMBINE,
-                axes=src_exp,
-                dim="expert",
+                src_exp,
+                "expert",
                 wire_codec=wire_codec,
                 top_k=top_k,
+                token_axes=token_axes,
             )
         )
-    else:
-        # Standard tensor-dim sharding transitions
-        all_dims = list(dict.fromkeys([*src_dims.keys(), *dst_dims.keys()]))
-        for d in all_dims:
-            if d == "expert":
-                continue
-            sa = src_dims.get(d, ())
-            da = dst_dims.get(d, ())
-            if sa == da:
-                continue
-            if set(da).issubset(reduced_into_shard_axes) and not sa:
-                continue
-            # Unshard axes present in src but not dst -> AllGather
-            unshard = tuple(a for a in sa if a not in da)
-            if unshard:
-                path.append(
-                    ReshardMorphism(
-                        CollectiveKind.ALL_GATHER,
-                        axes=unshard,
-                        dim=d,
-                        wire_codec=wire_codec,
-                    )
+    slices = []
+    for dim in dict.fromkeys((*src_dims, *dst_dims)):
+        sa = src_dims.get(dim, ())
+        da = dst_dims.get(dim, ())
+        # Keep the common outer partition. An inner shard cannot remain in
+        # place when an outer shard is removed or the axis order changes.
+        prefix = 0
+        while prefix < min(len(sa), len(da)) and sa[prefix] == da[prefix]:
+            prefix += 1
+        gather = tuple(a for a in sa[prefix:] if dim != 0 or a not in dst_exp)
+        if gather:
+            path.append(
+                ReshardMorphism(
+                    CollectiveKind.ALL_GATHER, gather, dim, wire_codec=wire_codec
                 )
-            # Newly sharded axes present in dst but not src -> LocalSlice (zero wire)
-            new_shard = tuple(a for a in da if a not in sa and a not in reduced_into_shard_axes)
-            if new_shard:
-                path.append(
-                    ReshardMorphism(
-                        CollectiveKind.LOCAL_SLICE,
-                        axes=new_shard,
-                        dim=d,
-                    )
-                )
-
-    # 3. Basis / codec coercion if needed
-    if src.ortho_basis != dst.ortho_basis:
-        path.append(ReshardMorphism(CollectiveKind.BASIS_TRANSFORM))
-    if src.storage_codec != dst.storage_codec:
-        path.append(
-            ReshardMorphism(CollectiveKind.CODEC_TRANSCODE, wire_codec=dst.storage_codec)
+            )
+        shard = tuple(
+            a
+            for a in da[prefix:]
+            if a not in reduced_into_shard_axes and (dim != 0 or a not in src_exp)
         )
-
+        if shard:
+            slices.append(ReshardMorphism(CollectiveKind.LOCAL_SLICE, shard, dim))
+    path.extend(slices)
+    if dst_exp and not src_exp:
+        token_axes = tuple(a for a in src_dims.get(0, ()) if a in dst_exp)
+        path.append(
+            ReshardMorphism(
+                CollectiveKind.ALL_TO_ALL_DISPATCH,
+                dst_exp,
+                "expert",
+                wire_codec=wire_codec,
+                top_k=top_k,
+                token_axes=token_axes,
+            )
+        )
     return tuple(path)
 
 
 class OpAlgebraicKind(str, Enum):
     CONTRACTION = "contraction"
+    RANK_ZERO_INJECT = "rank_zero_inject"
     RESIDUAL_ADD = "residual_add"
     ROW_LOCAL_NONLINEAR = "row_local_nonlinear"
     ROW_REDUCE_NONLINEAR = "row_reduce_nonlinear"
@@ -559,17 +592,18 @@ class TypedIRNode:
 
 @dataclass(frozen=True)
 class TypedLayerGraph:
-    """Typed coarse graph of one canonical stratum (e.g. sliding layer / global layer)."""
+    """Typed graph of one canonical stratum."""
 
     name: str
     input_types: dict[str, TensorType]
     nodes: tuple[TypedIRNode, ...]
+    outputs: tuple[str, ...] = ()
 
 
 def type_check_graph(
     graph: TypedLayerGraph, mesh: DeviceMesh
 ) -> dict[tuple[str, str], tuple[ReshardMorphism, ...]]:
-    """Fail-closed type check of ``graph`` over ``mesh``; returns edge resharding map."""
+    """Type-check the graph and return the resharding path for each edge."""
     env: dict[str, TensorType] = {}
     for vname, vtype in graph.input_types.items():
         vtype.validate(mesh)
@@ -584,22 +618,41 @@ def type_check_graph(
             )
         node.out_type.validate(mesh)
 
+        if node.op_kind == OpAlgebraicKind.RANK_ZERO_INJECT:
+            red = node.out_type.reduction
+            if (
+                not red.is_partial
+                or red.red_op != RED_SUM_F32
+                or red.alg_class != ALG_C0_COMM
+                or node.attrs.get("axes") != red.pending_axes
+                or node.in_types
+                != (replace(node.out_type, reduction=ReductionState.concrete()),)
+            ):
+                raise PlacementTypeError(
+                    "Rank-zero injection requires a replicated SUM operand"
+                )
+
         # Enforce algebraic contract on non-linear operators!
         if node.op_kind in (
             OpAlgebraicKind.ROW_LOCAL_NONLINEAR,
             OpAlgebraicKind.ROW_REDUCE_NONLINEAR,
         ):
             for req_t in node.in_types:
-                if req_t.reduction.is_partial and not node.allow_partial_input:
+                if req_t.reduction.is_partial and (
+                    node.op_kind == OpAlgebraicKind.ROW_REDUCE_NONLINEAR
+                    or not node.allow_partial_input
+                ):
                     raise PlacementTypeError(
                         f"Node {node.name!r} ({node.op_kind.value}) cannot consume "
-                        f"unreduced Partial input {req_t.reduction} without fused reducer"
+                        f"unreduced Partial input {req_t.reduction}"
                     )
             if node.op_kind == OpAlgebraicKind.ROW_REDUCE_NONLINEAR:
                 # Last dim (-1) is reduced by RMSNorm/Softmax and cannot be sharded!
                 for req_t in node.in_types:
                     last_dim = len(req_t.shape) - 1
-                    if req_t.placement.axes_for(last_dim) or req_t.placement.axes_for(-1):
+                    if req_t.placement.axes_for(last_dim) or req_t.placement.axes_for(
+                        -1
+                    ):
                         raise PlacementTypeError(
                             f"Node {node.name!r} ({node.op_kind.value}) cannot shard "
                             f"reduced hidden dim {last_dim} in {req_t.placement}"

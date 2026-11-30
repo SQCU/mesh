@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .algebra import ALG_C0_COMM, ALG_C1_LIFTED
+from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, RED_SUM_F32
 from .codec_registry import (
     CODEC_DEFINITIONS,
     IDENTITY_BASIS,
@@ -75,7 +75,10 @@ def _rewrite_cancel_orthogonal_kv(
             if (
                 cdef is not None
                 and cdef.basis != IDENTITY_BASIS
-                and (kv_view is None or kv_view.mode == KVViewMode.IDENTICAL)
+                and (
+                    (kv_view is not None and kv_view.mode == KVViewMode.IDENTICAL)
+                    or (kv_view is None and node.attrs.get("independent_kv") is True)
+                )
             ):
                 new_attrs = dict(node.attrs)
                 new_attrs["ortho_cancelled"] = True
@@ -86,7 +89,9 @@ def _rewrite_cancel_orthogonal_kv(
                 witnesses.append(
                     EquivalenceWitness(
                         kind="weak_bisim",
-                        rule=f"cancel_orthogonal_kv:{node.name}:{cdef.basis.kind.value}",
+                        rule=(
+                            f"cancel_orthogonal_kv:{node.name}:{cdef.basis.kind.value}"
+                        ),
                         achieved_snr_db=60.0,
                         eps_kl=0.0,
                         cast_points=(
@@ -120,35 +125,57 @@ def _rewrite_coalesce_linear_allreduce(
     witnesses: list[EquivalenceWitness] = []
     rules: list[str] = []
 
+    consumed = {v for n in graph.nodes for v in n.inputs} - set(graph.outputs)
     for node in graph.nodes:
         if (
             node.op_kind == OpAlgebraicKind.RESIDUAL_ADD
             and len(node.inputs) == 2
+            and node.output in consumed
+            and node.in_types == (node.out_type, node.out_type)
             and not node.out_type.reduction.is_partial
         ):
-            t0 = prod_types.get(node.inputs[0])
-            t1 = prod_types.get(node.inputs[1])
+            inputs = list(node.inputs)
+            types = [prod_types[v] for v in inputs]
+            partials = [t for t in types if t.reduction.is_partial]
             if (
-                t0 is not None
-                and t1 is not None
-                and t0.reduction.is_partial
-                and t1.reduction.is_partial
-                and t0.reduction.alg_class == ALG_C0_COMM
-                and t0.reduction == t1.reduction
-                and t0.placement == t1.placement
-                and t0.placement == node.out_type.placement
-            ):
-                shared_red = t0.reduction
-                new_in_types = (
-                    replace(node.in_types[0], reduction=shared_red),
-                    replace(node.in_types[1], reduction=shared_red),
+                partials
+                and partials[0].reduction.alg_class == ALG_C0_COMM
+                and partials[0].reduction.red_op == RED_SUM_F32
+                and all(t == partials[0] for t in partials)
+                and all(
+                    replace(t, reduction=node.out_type.reduction) == node.out_type
+                    for t in types
                 )
-                new_out_type = replace(node.out_type, reduction=shared_red)
+            ):
+                new_out_type = partials[0]
+                shared_red = new_out_type.reduction
+                # Replicated residuals contribute on the zero coordinate of the
+                # pending axes only. Make the operation explicit in the IR.
+                for i, t in enumerate(types):
+                    if not t.reduction.is_partial:
+                        value = f"{node.name}_rank_zero_{i}"
+                        while value in prod_types:
+                            value += "_"
+                        new_nodes.append(
+                            TypedIRNode(
+                                value,
+                                OpAlgebraicKind.RANK_ZERO_INJECT,
+                                (inputs[i],),
+                                value,
+                                (t,),
+                                new_out_type,
+                                attrs={"axes": shared_red.pending_axes},
+                            )
+                        )
+                        prod_types[value] = new_out_type
+                        inputs[i] = value
+                new_in_types = (new_out_type, new_out_type)
                 new_attrs = dict(node.attrs)
                 new_attrs["coalesced_linear_allreduce_axes"] = shared_red.pending_axes
                 new_nodes.append(
                     replace(
                         node,
+                        inputs=tuple(inputs),
                         in_types=new_in_types,
                         out_type=new_out_type,
                         allow_partial_input=True,
@@ -159,7 +186,10 @@ def _rewrite_coalesce_linear_allreduce(
                 witnesses.append(
                     EquivalenceWitness(
                         kind="weak_bisim",
-                        rule=f"coalesce_linear_allreduce:{node.name}:{shared_red.pending_axes}",
+                        rule=(
+                            f"coalesce_linear_allreduce:{node.name}:"
+                            f"{shared_red.pending_axes}"
+                        ),
                         achieved_snr_db=60.0,
                         eps_kl=0.0,
                         cast_points=(f"{node.name}.sum_before_ar",),
@@ -190,9 +220,11 @@ def _rewrite_commute_softcap_before_gather(
     witnesses: list[EquivalenceWitness] = []
     rules: list[str] = []
 
+    consumed = {v for n in graph.nodes for v in n.inputs} - set(graph.outputs)
     for node in graph.nodes:
         if (
             node.op_kind == OpAlgebraicKind.ROW_LOCAL_NONLINEAR
+            and node.output in consumed
             and len(node.inputs) == 1
             and node.attrs.get("elementwise_op") == "softcap"
             and not node.attrs.get("commuted_before_gather", False)
@@ -202,9 +234,13 @@ def _rewrite_commute_softcap_before_gather(
             if (
                 src_t is not None
                 and not src_t.reduction.is_partial
-                and src_t.placement.dim_map != ()
-                and req_t.placement.dim_map == ()
-                and node.out_type.placement.dim_map == ()
+                and node.out_type == req_t
+                and src_t.placement != req_t.placement
+                and all(isinstance(d, int) for d, _ in src_t.placement.dim_map)
+                and all(
+                    src_t.placement.axes_for(d)[: len(axes)] == axes
+                    for d, axes in req_t.placement.dim_map
+                )
             ):
                 new_in = replace(req_t, placement=src_t.placement)
                 new_out = replace(node.out_type, placement=src_t.placement)
@@ -261,7 +297,10 @@ def _rewrite_unify_lifted_softmax_tree(
             witnesses.append(
                 EquivalenceWitness(
                     kind="weak_bisim",
-                    rule=f"unify_c1_lifted_softmax_tree:{node.name}:{node.out_type.reduction.pending_axes}",
+                    rule=(
+                        f"unify_c1_lifted_softmax_tree:{node.name}:"
+                        f"{node.out_type.reduction.pending_axes}"
+                    ),
                     achieved_snr_db=60.0,
                     eps_kl=0.0,
                     cast_points=(f"{node.name}.c1_lifted_tree",),

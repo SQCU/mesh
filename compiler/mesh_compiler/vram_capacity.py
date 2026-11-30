@@ -14,19 +14,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .codec_registry import CODEC_DEFINITIONS
+from .codec_registry import CODEC_DEFINITIONS, MemScope
+from .compiled_plan import ScopedWorkspacePlan, WorkspaceSlotSpec
 from .placement_ir import DeviceMesh, PlacementTypeError
 
 
 @dataclass(frozen=True)
 class ModelWeightSpec:
-    """Logical (unsharded, rank-1) weight byte footprint partitioned by tenancy class."""
+    """Unsharded parameter bytes by tenancy class."""
 
     model_id: str
-    dense_attn_mlp_bytes: int      # QKV/O/dense-FFN projections across all layers
-    expert_moe_bytes: int          # all routed MoE expert weights across all layers
-    embed_and_head_bytes: int      # tied BF16 embed_tokens + vocab projections
-    non_sharded_misc_bytes: int    # norms, routers, vision/audio encoder, CUDA runtime ctx
+    dense_attn_mlp_bytes: int  # QKV/O/dense-FFN projections across all layers
+    expert_moe_bytes: int  # all routed MoE expert weights across all layers
+    embed_and_head_bytes: int  # tied BF16 embed_tokens + vocab projections
+    non_sharded_misc_bytes: (
+        int  # norms, routers, vision/audio encoder, CUDA runtime ctx
+    )
     num_sliding_layers: int
     num_global_layers: int
     sliding_kv_heads: int
@@ -35,13 +38,15 @@ class ModelWeightSpec:
     global_head_dim: int
     sliding_window: int
     kv_block_size: int = 16
-    hybrid_kv_group_count: int = 6  # vLLM hybrid page allocator group count (5 SW + 1 Global)
+    hybrid_kv_group_count: int = (
+        6  # vLLM hybrid page allocator group count (5 SW + 1 Global)
+    )
     activation_peak_bytes: int = int(0.99 * (1024**3))
     cudagraph_pool_bytes: int = int(3.49 * (1024**3))
     runtime_headroom_bytes: int = int(0.55 * (1024**3))
 
     @classmethod
-    def gemma4_26b_a4b_nvfp4(cls) -> "ModelWeightSpec":
+    def gemma4_26b_a4b_nvfp4(cls) -> ModelWeightSpec:
         """Measured Gemma-4-26B-A4B-NVFP4 weight tenancy on RTX 5090 silicon.
 
         Exact two-point decomposition from live ws-1 gpu_worker.py logs:
@@ -82,9 +87,11 @@ class WorkloadRegime:
 
     name: str
     ctx_len: int
-    batch_seqs: int               # total cluster-wide concurrent sequences
+    batch_seqs: int  # total cluster-wide concurrent sequences
     query_tokens_per_seq: int = 1  # 1 = AR decode; B_tree > 1 = continued prefill
-    shared_prefix_frac: float = 0.0  # 0.0 = independent streams; ~0.95 = shared-KV tree verify
+    shared_prefix_frac: float = (
+        0.0  # 0.0 = independent streams; ~0.95 = shared-KV tree verify
+    )
     priority_weight: float = 1.0
     latency_sla_ms: float | None = None
 
@@ -93,14 +100,59 @@ class WorkloadRegime:
 class TenancyConfig:
     """Physical sharding factors & persisted codecs determining per-rank VRAM."""
 
-    tp_dense: int = 1                 # shard factor on dense attn/MLP & embed
-    ep_size: int = 1                  # shard factor on MoE experts
-    cp_size: int = 1                  # shard factor on KV sequence length
-    dp_size: int = 1                  # number of independent data-parallel replicas
+    tp_dense: int = 1  # shard factor on dense attn/MLP & embed
+    ep_size: int = 1  # shard factor on MoE experts
+    cp_size: int = 1  # shard factor on KV sequence length
+    dp_size: int = 1  # number of independent data-parallel replicas
     sliding_kv_codec: str = "sw_had6_v1"
     global_kv_codec: str = "keqv_bs46_v1"
     lm_head_codec: str = "lm_head_bs_lt8_v1"
-    workspace_bytes: int = 128 * 1024 * 1024  # ScopedWorkspacePlan + peer buffers
+    workspace_bytes: int = 128 * 1024 * 1024
+    ep_backend: str = ""
+    ipc_workspace: ScopedWorkspacePlan | None = None
+
+    def __post_init__(self) -> None:
+        if not self.ep_backend:
+            backend = "none" if self.ep_size == 1 else "ag_rs_bf16"
+            object.__setattr__(self, "ep_backend", backend)
+        legal = ("none",) if self.ep_size == 1 else ("ag_rs_bf16", "mesh_ipc_p2p")
+        if self.ep_backend not in legal:
+            raise PlacementTypeError(f"Invalid {self.ep_backend=} for {self.ep_size=}")
+        if self.ipc_workspace is not None:
+            if self.ep_backend != "mesh_ipc_p2p":
+                raise PlacementTypeError("IPC workspace requires the IPC backend")
+            self.ipc_workspace.validate()
+
+
+def ipc_peer_workspace(
+    max_tokens: int, ep_size: int, wire_codec: str, hidden: int = 2816, top_k: int = 8
+) -> ScopedWorkspacePlan:
+    """Per-owner receive windows. A peer writes each routed token at most once."""
+    codec = CODEC_DEFINITIONS[wire_codec]
+    row_bytes = (
+        (hidden + codec.block_elems - 1) // codec.block_elems * codec.block_bytes
+    )
+    peer_rows = max_tokens * (ep_size - 1)
+    offset = 0
+    slots = []
+    # Dispatch rows carry source indices, expert IDs and FP32 routing weights.
+    for name, stride in (
+        ("dispatch", row_bytes + 4 + 8 * top_k),
+        ("combine", row_bytes),
+    ):
+        size = peer_rows * stride
+        offset = (offset + 255) // 256 * 256
+        slots.append(
+            WorkspaceSlotSpec(
+                len(slots),
+                offset,
+                size,
+                value_names=(name,),
+                mem_scope=MemScope.P2P_VISIBLE,
+            )
+        )
+        offset += size
+    return ScopedWorkspacePlan("ep_peer_windows", "moe", True, offset, tuple(slots))
 
 
 @dataclass(frozen=True)
@@ -109,11 +161,11 @@ class VRAMBreakdown:
 
     weights_bytes: int
     detached_head_bytes: int
-    non_weight_fixed_bytes: int       # activations + cudagraph + workspaces + headroom
-    kv_required_bytes: int            # KV needed for the requested WorkloadRegime
-    kv_available_bytes: int           # remaining HBM budget for KV cache
+    non_weight_fixed_bytes: int  # activations + cudagraph + workspaces + headroom
+    kv_required_bytes: int  # KV needed for the requested WorkloadRegime
+    kv_available_bytes: int  # remaining HBM budget for KV cache
     kv_bytes_per_token_per_rank: float
-    max_kv_tokens_per_replica: int    # total tokens storable in KV cache per DP replica
+    max_kv_tokens_per_replica: int  # total tokens storable in KV cache per DP replica
     max_concurrent_seqs_per_replica: float
     fits: bool
     vram_budget_bytes: int
@@ -146,7 +198,7 @@ def kv_slot_bytes_per_head(codec_id: str, head_dim: int, *, is_keqv: bool) -> in
             return head_dim * 4  # K + V BF16
     cdef = CODEC_DEFINITIONS[codec_id]
     n_vecs = 1 if is_keqv else 2
-    return int(round(n_vecs * head_dim * cdef.avg_bpe_payload / 8.0))
+    return round(n_vecs * head_dim * cdef.avg_bpe_payload / 8.0)
 
 
 def compute_vram_breakdown(
@@ -158,14 +210,20 @@ def compute_vram_breakdown(
     unified_hybrid_page_sizing: bool = True,
 ) -> VRAMBreakdown:
     """Compute coupled per-rank HBM footprint and verify capacity feasibility."""
-    if tenancy.tp_dense < 1 or tenancy.ep_size < 1 or tenancy.cp_size < 1 or tenancy.dp_size < 1:
+    if (
+        tenancy.tp_dense < 1
+        or tenancy.ep_size < 1
+        or tenancy.cp_size < 1
+        or tenancy.dp_size < 1
+    ):
         raise PlacementTypeError(f"All sharding factors must be >= 1, got {tenancy}")
 
     # 1. Weight bytes per rank
     dense_b = model.dense_attn_mlp_bytes // tenancy.tp_dense
     expert_b = model.expert_moe_bytes // tenancy.ep_size
     embed_b = model.embed_and_head_bytes // tenancy.tp_dense
-    # Detached <8 bpe lm_head adds a small compressed copy alongside tied BF16 embed_tokens
+    # Detached <8 bpe lm_head adds a small compressed copy alongside tied BF16
+    # embed_tokens
     if tenancy.lm_head_codec == "lm_head_bs_lt8_v1":
         detached_head_b = int(
             (model.embed_and_head_bytes // tenancy.tp_dense) * (5.89 / 16.0)
@@ -192,50 +250,61 @@ def compute_vram_breakdown(
         # vLLM aligns hybrid page sizes to max(sw_page, gl_page) across the 6 groups
         # (5 sliding groups of 5 layers + 1 global group of 5 layers).
         eff_layer_b = max(sw_layer_b_per_tok, gl_layer_b_per_tok)
-        total_layers = model.num_sliding_layers + model.num_global_layers
-        kv_b_per_tok_replica = float(total_layers * eff_layer_b)
-    else:
-        kv_b_per_tok_replica = float(
-            model.num_sliding_layers * sw_layer_b_per_tok
-            + model.num_global_layers * gl_layer_b_per_tok
-        )
+        sw_layer_b_per_tok = gl_layer_b_per_tok = eff_layer_b
+    sw_bytes = model.num_sliding_layers * sw_layer_b_per_tok
+    gl_bytes = model.num_global_layers * gl_layer_b_per_tok
+    if tenancy.global_kv_codec == "keqv_kalomaze_v1":
+        gl_bytes += model.num_global_layers * gl_h_local * 304
+    kv_b_per_tok_rank = (sw_bytes + gl_bytes) / tenancy.cp_size
 
-    # Kalomaze allocates a companion KV_HOT (304 B) buffer on the 5 global layers
-    kalo_hot_extra_frac = (
-        (model.num_global_layers * gl_h_local * 304) / max(1.0, kv_b_per_tok_replica)
-        if tenancy.global_kv_codec == "keqv_kalomaze_v1"
-        else 0.0
-    )
-    kv_b_per_tok_rank = (kv_b_per_tok_replica * (1.0 + kalo_hot_extra_frac)) / tenancy.cp_size
-
-    # 3. Fixed non-weight runtime overhead (activations + CUDA graphs + workspaces + headroom)
+    # 3. Fixed non-weight runtime overhead (activations + CUDA graphs + workspaces +
+    # headroom)
     # Unsharded TP=1 captures ~0.63 GiB more activation/CUDA-graph scratch than TP>=2
     tp1_cg_extra = int(0.63 * (1024**3)) if tenancy.tp_dense == 1 else 0
+    bs_per_replica = max(
+        1, (regime.batch_seqs + tenancy.dp_size - 1) // tenancy.dp_size
+    )
+    ep_overhead = 0
+    if tenancy.ep_backend == "ag_rs_bf16" and tenancy.tp_dense == 1:
+        ep_overhead = int(2.92 * 1024**3)
+    if tenancy.ep_backend == "mesh_ipc_p2p":
+        workspace = tenancy.ipc_workspace or ipc_peer_workspace(
+            bs_per_replica * regime.query_tokens_per_seq, tenancy.ep_size, "bf16"
+        )
+        ep_overhead = workspace.total_bytes
     fixed_b = (
-        model.activation_peak_bytes
+        ep_overhead
+        + model.activation_peak_bytes
         + model.cudagraph_pool_bytes
         + tp1_cg_extra
         + tenancy.workspace_bytes
         + model.runtime_headroom_bytes
     )
 
-    kv_avail_b = max(0, mesh.vram_bytes_per_rank - weights_b - detached_head_b - fixed_b)
-    # Note: a DP replica spans (cp_size) ranks along sequence axis -> total replica KV capacity
+    kv_avail_b = max(
+        0, mesh.vram_bytes_per_rank - weights_b - detached_head_b - fixed_b
+    )
+    # Note: a DP replica spans (cp_size) ranks along sequence axis -> total replica KV
+    # capacity
     # is kv_avail_b / kv_b_per_tok_rank tokens!
     max_kv_toks = int(kv_avail_b // max(1.0, kv_b_per_tok_rank))
 
     # 4. Active KV tokens required by ``regime`` on each DP replica
-    bs_per_replica = max(1, (regime.batch_seqs + tenancy.dp_size - 1) // tenancy.dp_size)
-    # Sliding-window layers only persist min(ctx, SW) tokens if eviction enabled;
-    # vLLM allocates logical seq_len blocks across groups, reduced by shared_prefix_frac.
     shared_len = int(regime.ctx_len * max(0.0, min(1.0, regime.shared_prefix_frac)))
-    unique_len = (regime.ctx_len - shared_len) + regime.query_tokens_per_seq
-    active_toks_replica = shared_len + bs_per_replica * unique_len
-    kv_req_b = int(round(active_toks_replica * kv_b_per_tok_rank))
-
+    eff_sw_len = min(regime.ctx_len, model.sliding_window)
+    shared_sw = max(0, shared_len - (regime.ctx_len - eff_sw_len))
+    query = regime.query_tokens_per_seq
+    shared_bytes = shared_sw * sw_bytes + shared_len * gl_bytes
+    per_seq_bytes = (eff_sw_len - shared_sw + query) * sw_bytes + (
+        regime.ctx_len - shared_len + query
+    ) * gl_bytes
+    active_bytes = shared_bytes + bs_per_replica * per_seq_bytes
+    kv_req_b = (active_bytes + tenancy.cp_size - 1) // tenancy.cp_size
     total_used_b = weights_b + detached_head_b + fixed_b + kv_req_b
     fits = total_used_b <= mesh.vram_bytes_per_rank
-    max_conc = max_kv_toks / max(1, regime.ctx_len)
+    max_conc = max(0, kv_avail_b * tenancy.cp_size - shared_bytes) / max(
+        1, per_seq_bytes
+    )
 
     return VRAMBreakdown(
         weights_bytes=weights_b,

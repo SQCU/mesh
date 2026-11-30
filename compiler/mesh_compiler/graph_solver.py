@@ -1,0 +1,928 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exact frontier search over a coarse SSA graph on a device mesh.
+
+Weights and workspace are per-operator resident allocations. weight_bytes and
+kv_bytes_per_token describe the unpartitioned weight and BF16 KV storage.
+flops_per_token counts active work (including selected experts). B denotes the
+active token rows; other symbolic extents can be supplied in shape_bindings.
+The objective is predicted latency under the mesh roofline and P1 link model.
+
+The search is exponential in frontier width in the worst case. A label retains
+the availability of every live value and effect resource: makespan alone is
+insufficient for dominance at a fork. P4's forward rewrites need only the
+producer types and whether an output is consumed, so a transition normalizes
+the next operator before its cost or its boundary type enters the frontier.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
+from itertools import product
+from math import isfinite, prod
+
+from .bisim_rewrites import run_weak_bisim_rewrites
+from .cluster_solver import (
+    AxisAssignment,
+    QualityBudgetContract,
+    RuntimeCapabilityMatrix,
+)
+from .codec_registry import (
+    CODEC_DEFINITIONS,
+    CollectiveEffect,
+    EffectSpec,
+    EquivalenceWitness,
+    ExecCodomain,
+    NoFeasiblePlanError,
+)
+from .numerics_ir import _collectives_share_communicator
+from .placement_ir import (
+    CollectiveKind,
+    DeviceMesh,
+    PlacementSpec,
+    PlacementTypeError,
+    ReductionState,
+    ReshardMorphism,
+    TensorType,
+    TypedIRNode,
+    TypedLayerGraph,
+    type_check_graph,
+)
+from .placement_ir import (
+    OpAlgebraicKind as Op,
+)
+from .vram_capacity import WorkloadRegime, ipc_peer_workspace
+
+Strata = tuple[tuple[str, int, TypedLayerGraph], ...]
+Edges = dict[tuple[str, str], tuple[ReshardMorphism, ...]]
+_CONCRETE = ReductionState.concrete()
+_REPL = PlacementSpec.replicated()
+
+
+@dataclass(frozen=True)
+class SolvedIRGraph:
+    input_graph: TypedLayerGraph | Strata
+    lowered_graph: TypedLayerGraph
+    edge_morphisms: Edges
+    concurrent_groups: tuple[tuple[str, ...], ...]
+    critical_path_ms: float
+    peak_vram_bytes: int
+    total_kl: float
+    applied_bisim_rules: tuple[str, ...]
+    witnesses: tuple[EquivalenceWitness, ...]
+    search_states_explored: int
+    pruned_states: int
+
+
+def _ordered(graph):
+    producers = set(graph.input_types)
+    names = set()
+    for n in graph.nodes:
+        if n.output in producers or n.name in names:
+            raise PlacementTypeError(f"Duplicate SSA definition or node name: {n.name}")
+        producers.add(n.output)
+        names.add(n.name)
+    pending = list(graph.nodes)
+    available = set(graph.input_types)
+    while pending:
+        for i, n in enumerate(pending):
+            if available.issuperset(n.inputs):
+                yield n
+                available.add(n.output)
+                pending.pop(i)
+                break
+        else:
+            raise PlacementTypeError(f"Undefined operand or cycle at {pending[0].name}")
+    if not available.issuperset(graph.outputs):
+        raise PlacementTypeError("Undefined graph output")
+
+
+def _identity(name: str, src: str, dst: str, typ: TensorType) -> TypedIRNode:
+    return TypedIRNode(
+        name,
+        Op.ROW_LOCAL_NONLINEAR,
+        (src,),
+        dst,
+        (typ,),
+        typ,
+        allow_partial_input=typ.reduction.is_partial,
+        attrs={"elementwise_op": "identity"},
+    )
+
+
+def _prepare(graph, prefix, barrier):
+    nodes = tuple(_ordered(graph))
+    inputs = {prefix + k: t for k, t in graph.input_types.items()}
+    types = graph.input_types | {n.output: n.out_type for n in nodes}
+    used = {v for n in nodes for v in n.inputs}
+    outputs = graph.outputs or tuple(n.output for n in nodes if n.output not in used)
+    taken = set(types) | {n.name for n in nodes}
+
+    def fresh(name):
+        while name in taken:
+            name += "_"
+        taken.add(name)
+        return prefix + name
+
+    # Public results retain their declared types, including observable
+    # intermediate results. Internal consumers still see the uncoerced value.
+    values = {v: prefix + v for v in types}
+    for v in outputs:
+        if v not in graph.input_types:
+            values[v] = fresh(v + ".internal")
+    bindings = {}
+    for n in nodes:
+        for symbol, extent in n.attrs.get("shape_bindings", {}).items():
+            if symbol in bindings and bindings[symbol] != extent:
+                raise PlacementTypeError(f"Inconsistent extent for {symbol}")
+            bindings[symbol] = extent
+    steps = []
+    for n in nodes:
+        if not n.in_types:
+            n = replace(n, in_types=tuple(types[v] for v in n.inputs))
+        attrs = dict(n.attrs)
+        effect = attrs.get("effects", attrs.get("effect_spec"))
+        if effect is not None:
+            attrs["effects"] = replace(
+                effect,
+                **{
+                    field: tuple(values.get(v, v) for v in getattr(effect, field))
+                    for field in ("reads", "writes", "mutates")
+                },
+            )
+        n = replace(n, attrs=attrs)
+        if len(n.inputs) != len(n.in_types):
+            raise PlacementTypeError(f"Operand arity mismatch on {n.name}")
+        steps.append(
+            (
+                replace(
+                    n,
+                    name=prefix + n.name,
+                    inputs=tuple(values[v] for v in n.inputs),
+                    output=values[n.output],
+                ),
+                False,
+            )
+        )
+    for v in dict.fromkeys(outputs):
+        if v not in graph.input_types:
+            steps.append(
+                (_identity(fresh(v + ".return"), values[v], prefix + v, types[v]), True)
+            )
+    if barrier and outputs:
+        v = outputs[-1]
+        name = fresh("stratum.end")
+        end = _identity(name, prefix + v, name, types[v])
+        steps.append(
+            (
+                replace(
+                    end,
+                    attrs={**end.attrs, "effects": EffectSpec(fence_scope="GLOBAL")},
+                ),
+                True,
+            )
+        )
+    if bindings:
+        steps = [
+            (replace(n, attrs={**n.attrs, "shape_bindings": bindings}), fixed)
+            for n, fixed in steps
+        ]
+    return inputs, steps, tuple(prefix + v for v in outputs), fresh
+
+
+def _partition(axes, roles):
+    """Assign each physical axis independently to one role or to replication."""
+    for assignment in product((None, *roles), repeat=len(axes)):
+        yield {
+            role: tuple(a for a, r in zip(axes, assignment) if r == role)
+            for role in roles
+        }
+
+
+def _placement(parts):
+    return PlacementSpec(tuple((dim, axes) for dim, axes in parts if axes))
+
+
+def _extent(dim, regime, attrs):
+    if isinstance(dim, int):
+        return dim
+    if dim in attrs.get("shape_bindings", {}):
+        return attrs["shape_bindings"][dim]
+    if dim in ("B", "M", "tokens"):
+        return regime.batch_seqs * regime.query_tokens_per_seq
+    raise PlacementTypeError(f"Unbound tensor dimension {dim!r}")
+
+
+def _has_batch(t):
+    return len(t.shape) > 1 or t.shape[:1] in (("B",), ("M",), ("tokens",))
+
+
+def _fits(t, mesh, regime, attrs):
+    if len(dict(t.placement.dim_map)) != len(t.placement.dim_map):
+        return False
+    for dim, axes in t.placement.dim_map:
+        if isinstance(dim, int):
+            if not -len(t.shape) <= dim < len(t.shape):
+                return False
+            # Token batches can be ragged. Feature partitions are equal-width.
+            if dim == 0 and _has_batch(t):
+                continue
+            if _extent(t.shape[dim], regime, attrs) % mesh.group_size(axes):
+                return False
+    return True
+
+
+def _typed(
+    t: TensorType, p: PlacementSpec, r: ReductionState = _CONCRETE
+) -> TensorType:
+    return replace(t, placement=p, reduction=r)
+
+
+@dataclass(frozen=True)
+class _Choice:
+    inputs: tuple[PlacementSpec, ...]
+    output: PlacementSpec
+    reduction: ReductionState = _CONCRETE
+    input_red: ReductionState = _CONCRETE
+    dp: tuple[str, ...] = ()
+    tp: tuple[str, ...] = ()
+    ep: tuple[str, ...] = ()
+    backend: str = "none"
+    kv: str = "bf16"
+
+
+def _kv_codecs(n, q):
+    shared = n.attrs.get("kv_view", n.out_type.kv_view) is not None
+    global_kv = n.attrs.get("is_global", shared)
+    floor = q.min_global_kv_snr_db if global_kv else q.min_sliding_kv_snr_db
+    for name, c in CODEC_DEFINITIONS.items():
+        if name != "bf16" and c.family != "kv_cache":
+            continue
+        # The registry distinguishes shared-payload and independent K/V layouts
+        # by their canonical prefixes. FP8 and raw BF16 support either view.
+        if name.startswith("keqv_") and not shared:
+            continue
+        if name.startswith("sw_") and (
+            shared or not n.attrs.get("independent_kv", True)
+        ):
+            continue
+        if c.snr_db >= floor:
+            yield name
+
+
+def _choices(n, axes, mesh, caps, quality):
+    k, arity = n.op_kind, len(n.inputs)
+    rank = len(n.out_type.shape)
+    if k in (Op.CONTRACTION, Op.PAGED_ATTENTION):
+        roles = ("batch", "column", "row") if k == Op.CONTRACTION else ("batch", "head")
+        for parts in _partition(axes, roles):
+            dp = parts["batch"]
+            p = PlacementSpec.shard(0, *dp)
+            if dp and not all(_has_batch(t) for t in (n.out_type, *n.in_types)):
+                continue
+            if k == Op.PAGED_ATTENTION:
+                tp = parts["head"]
+                dim = n.attrs.get("head_dim_index", 1)
+                h = _placement(((0, dp), (dim, tp)))
+                ins = tuple(h if len(t.shape) == rank else p for t in n.in_types)
+                heads = n.attrs.get("num_kv_heads")
+                if heads is not None and heads % mesh.group_size(tp):
+                    continue
+                for kv in _kv_codecs(n, quality):
+                    yield _Choice(ins, h, dp=dp, tp=tp, kv=kv)
+            else:
+                dim = n.attrs.get("output_feature_dim", max(0, rank - 1))
+                col, row = parts["column"], parts["row"]
+                if col and dim == 0 and _has_batch(n.out_type):
+                    continue
+                if row and (
+                    not arity
+                    or any(
+                        _has_batch(t)
+                        and n.attrs.get("input_contract_dim", len(t.shape) - 1) == 0
+                        for t in n.in_types
+                    )
+                ):
+                    continue
+                out = _placement(((0, dp), (dim, col)))
+                ins = tuple(
+                    _placement(
+                        (
+                            (0, dp),
+                            (n.attrs.get("input_contract_dim", len(t.shape) - 1), row),
+                        )
+                    )
+                    for t in n.in_types
+                )
+                yield _Choice(
+                    ins, out, ReductionState.partial_sum(*row), dp=dp, tp=col + row
+                )
+    elif k == Op.MOE_BLOCK:
+        for roles in _partition(axes, ("batch", "expert")):
+            outer, ep = roles.values()
+            if mesh.group_size(ep) > n.attrs.get("num_experts", float("inf")):
+                continue
+            dp = tuple(a for a in axes if a in (*outer, *ep))
+            assign = AxisAssignment("", (), ep, (), dp)
+            p = PlacementSpec.shard(0, *outer)
+            for backend in caps.backends(assign, mesh):
+                if backend == "mesh_ipc_p2p":
+                    if not arity:
+                        continue
+                    routed = _placement(((0, outer), ("expert", ep)))
+                    yield _Choice(
+                        (routed,) * arity, routed, dp=dp, ep=ep, backend=backend
+                    )
+                else:
+                    yield _Choice(
+                        (p,) * arity,
+                        p,
+                        ReductionState.partial_sum(*ep),
+                        dp=outer,
+                        ep=ep,
+                        backend=backend,
+                    )
+    elif k in (Op.RESIDUAL_ADD, Op.ROW_LOCAL_NONLINEAR, Op.ROW_REDUCE_NONLINEAR):
+        dims = tuple(range(rank - (k == Op.ROW_REDUCE_NONLINEAR)))
+        roles = (*dims, "sum") if k == Op.RESIDUAL_ADD else dims
+        for parts in _partition(axes, roles):
+            red = ReductionState.partial_sum(*parts.pop("sum", ()))
+            p = _placement(parts.items())
+            yield _Choice((p,) * arity, p, red, red, dp=p.axes_for(0))
+    elif k in (Op.KV_STORE_SEAL, Op.RANK_ZERO_INJECT):
+        yield _Choice(
+            tuple(t.placement for t in n.in_types),
+            n.out_type.placement,
+            n.out_type.reduction,
+        )
+    else:
+        raise PlacementTypeError(f"Unknown algebra {k!r}")
+
+
+def _ceil_div(x, y):
+    return (x + y - 1) // y
+
+
+def _sizes(n, choice, mesh, regime, quality, gathered_batch):
+    a = n.attrs
+    tp, ep, dp = (mesh.group_size(x) for x in (choice.tp, choice.ep, choice.dp))
+    seqs = _ceil_div(regime.batch_seqs, dp)
+    rows = seqs * regime.query_tokens_per_seq
+    weights = _ceil_div(a.get("weight_bytes", 0), ep * tp)
+    work = a.get("workspace_bytes", 0)
+    active_weights = weights
+    flops = a.get("flops_per_token", 0) * rows / tp
+    if n.op_kind == Op.MOE_BLOCK:
+        experts = a.get("num_experts")
+        local_share = 1 / ep
+        if experts is not None:
+            local_experts = _ceil_div(experts, ep)
+            local_share = local_experts / experts
+            weights = _ceil_div(a.get("weight_bytes", 0) * local_experts, experts)
+        if choice.backend == "mesh_ipc_p2p":
+            outer = dp // ep
+            group_rows = (
+                _ceil_div(regime.batch_seqs, outer) * regime.query_tokens_per_seq
+            )
+            width = prod(_extent(d, regime, a) for d in n.in_types[0].shape[1:])
+            work += ipc_peer_workspace(
+                rows, ep, n.wire_codec, width, n.top_k
+            ).total_bytes
+        else:
+            group_rows = rows
+        fraction = (
+            1 - (1 - n.top_k / experts) ** group_rows if experts is not None else 1.0
+        )
+        active_weights = weights * fraction
+        compute_rows = group_rows if gathered_batch else group_rows * local_share
+        flops = a.get("flops_per_token", 0) * compute_rows
+    kv = traffic = kl = 0
+    if n.op_kind == Op.PAGED_ATTENTION or a.get("kv_bytes_per_token", 0):
+        kv_codec = a.get("kv_codec", n.out_type.storage_codec)
+        c = CODEC_DEFINITIONS[kv_codec]
+        window = min(a.get("sliding_window", regime.ctx_len), regime.ctx_len)
+        shared = max(
+            0,
+            int(regime.ctx_len * regime.shared_prefix_frac) - (regime.ctx_len - window),
+        )
+        slots = shared + seqs * (window - shared + regime.query_tokens_per_seq)
+        # Pack each local KV vector separately, including its final partial block.
+        local_elements = _ceil_div(a.get("kv_bytes_per_token", 0), 2 * tp)
+        width = a.get("kv_head_dim")
+        if width is None and len(n.out_type.shape) > 2:
+            width = _extent(n.out_type.shape[-1], regime, a)
+        width = width or max(1, local_elements)
+        vectors, tail = divmod(local_elements, width)
+        blocks = vectors * _ceil_div(width, c.block_elems) + _ceil_div(
+            tail, c.block_elems
+        )
+        slot = blocks * c.block_bytes
+        kv = slots * slot
+        traffic = kv
+        if c.basis != CODEC_DEFINITIONS["bf16"].basis:
+            # P4 moves inverse transforms from every cache row to query/output rows.
+            rotations = 2 * rows if a.get("ortho_cancelled") else seqs * window
+            traffic += rotations * local_elements * 4
+        global_kv = a.get("is_global", a.get("kv_view", n.out_type.kv_view) is not None)
+        kl = c.kl_ref * (quality.w_global_kv if global_kv else quality.w_sliding_kv)
+    bw = a.get("hbm_bw_gBps", mesh.hbm_bw_gBps)
+    rate = a.get("peak_tflops", mesh.peak_tflops_for(ExecCodomain.MPP_F16))
+    # Elementwise activation traffic is partitioned along every local tensor dim.
+    elems = prod(_extent(d, regime, a) for d in n.out_type.shape)
+    factor = n.out_type.placement.total_shard_factor(mesh)
+    if n.op_kind in (Op.RESIDUAL_ADD, Op.ROW_LOCAL_NONLINEAR, Op.ROW_REDUCE_NONLINEAR):
+        flops = (
+            a.get("flops_per_token", 0)
+            * regime.batch_seqs
+            * regime.query_tokens_per_seq
+            / factor
+        )
+    activation = a.get("activation_bytes_per_token")
+    if activation is None:
+        activation = (
+            0
+            if a.get("elementwise_op") == "identity"
+            else (2 * _ceil_div(elems, factor))
+        )
+    else:
+        activation *= regime.batch_seqs * regime.query_tokens_per_seq / factor
+    ms = (
+        max((active_weights + traffic + activation) / (bw * 1e6), flops / (rate * 1e9))
+        + a.get("launch_us", 0) / 1000
+    )
+    return weights + kv + work, kl, ms
+
+
+@dataclass
+class _Block:
+    nodes: tuple[TypedIRNode, ...]
+    paths: Edges
+    rules: tuple[str, ...]
+    witnesses: tuple[EquivalenceWitness, ...]
+    vram: int
+    kl: float
+    times: tuple[float, ...]
+    edge_costs: dict[tuple[str, str], tuple[tuple[tuple[str, ...], float], ...]]
+    bf16_partial: bool
+
+
+def _block(n, c, wire, boundary, sources, mesh, regime, quality, ids, consumed):
+    *operand_names, expert_output, combine_name, use_name = ids
+    attrs = dict(n.attrs)
+    attrs.update(tp_axes=c.tp, dp_axes=c.dp, ep_axes=c.ep, ep_backend=c.backend)
+    if n.op_kind == Op.PAGED_ATTENTION:
+        view = attrs.get("kv_view", n.out_type.kv_view)
+        if view is not None:
+            view.validate()
+            if n.out_type.kv_view is not None and n.out_type.kv_view != view:
+                raise PlacementTypeError("Inconsistent KV view")
+            attrs["independent_kv"] = False
+        attrs.update(
+            kv_codec=c.kv,
+            storage_codec=c.kv,
+            kv_basis=CODEC_DEFINITIONS[c.kv].basis.kind.value,
+        )
+    ins = tuple(_typed(t, p, c.input_red) for t, p in zip(n.in_types, c.inputs))
+    out = _typed(n.out_type, c.output, c.reduction)
+    op = replace(
+        n,
+        in_types=ins,
+        out_type=out,
+        attrs=attrs,
+        wire_codec=wire,
+        allow_partial_input=c.input_red.is_partial,
+        top_k=attrs.get("top_k", n.top_k),
+    )
+    if boundary or n.op_kind in (Op.KV_STORE_SEAL, Op.RANK_ZERO_INJECT):
+        op = replace(
+            op,
+            in_types=n.in_types,
+            out_type=n.out_type,
+            allow_partial_input=n.allow_partial_input,
+        )
+    if not all(_fits(t, mesh, regime, attrs) for t in (*op.in_types, op.out_type)):
+        raise PlacementTypeError("Uneven feature partition")
+    env = {v: t for v, (t, _) in zip(n.inputs, sources)}
+    nodes = []
+    if c.backend == "mesh_ipc_p2p":
+        # Sparse dispatch and combine have a token owner on every EP coordinate.
+        # Materialize that ownership through P1 on both sides of the expert op.
+        owners = PlacementSpec.shard(0, *c.dp)
+        for i, (v, t) in enumerate(zip(n.inputs, n.in_types)):
+            nodes.append(
+                _identity(operand_names[i], v, operand_names[i], _typed(t, owners))
+            )
+        op = replace(op, inputs=tuple(k.output for k in nodes), output=expert_output)
+        nodes.append(op)
+        combine = _identity(
+            combine_name, op.output, n.output, _typed(n.out_type, owners)
+        )
+        nodes.append(replace(combine, top_k=op.top_k, wire_codec=wire))
+    else:
+        nodes.append(op)
+    graph = TypedLayerGraph(n.name, env, tuple(nodes))
+    rules = witnesses = ()
+    if n.op_kind in (Op.PAGED_ATTENTION, Op.RESIDUAL_ADD) or (
+        n.attrs.get("elementwise_op") == "softcap"
+    ):
+        # This use stands for the known suffix of the DAG. It makes P4's
+        # observability check identical to the one on the complete graph.
+        proof_type = op.out_type
+        if n.op_kind == Op.PAGED_ATTENTION:
+            # P4 reads the cache view from the type. A cache internal to the
+            # attention op can carry the same view in its attrs.
+            proof_type = replace(proof_type, kv_view=view)
+            nodes = [replace(op, out_type=proof_type)]
+        use = _identity(use_name, n.output, use_name, proof_type)
+        with_uses = (*nodes, use) if consumed else tuple(nodes)
+        result = run_weak_bisim_rewrites(replace(graph, nodes=with_uses), mesh)
+        nodes = list(result.graph.nodes[:-1] if consumed else result.graph.nodes)
+        if proof_type != op.out_type:
+            nodes = [replace(nodes[0], out_type=op.out_type)]
+        edges = {
+            key: path
+            for key, path in result.edge_morphisms.items()
+            if key != (n.output, use.name + ":in0")
+        }
+        rules, witnesses = result.applied_rules, result.witnesses
+        # P4 allocates rank-zero injections inside its graph's SSA namespace.
+        # Move them into slots reserved against all names in the full graph.
+        rename = {
+            part.output: operand_names[i]
+            for i, part in enumerate(nodes)
+            if part.op_kind == Op.RANK_ZERO_INJECT
+        }
+        if rename:
+            nodes = [
+                replace(
+                    part,
+                    name=rename.get(part.name, part.name),
+                    output=rename.get(part.output, part.output),
+                    inputs=tuple(rename.get(v, v) for v in part.inputs),
+                )
+                for part in nodes
+            ]
+            edges = type_check_graph(replace(graph, nodes=tuple(nodes)), mesh)
+    else:
+        edges = type_check_graph(graph, mesh)
+    types = dict(env)
+    bf16_only = dict(zip(n.inputs, (restricted for _, restricted in sources)))
+    costs = {}
+    times = []
+    vram = kl = 0
+    for i, part in enumerate(nodes):
+        for j, v in enumerate(part.inputs):
+            key = (v, f"{part.name}:in{j}")
+            t = types[v]
+            payload = prod(_extent(d, regime, attrs) for d in t.shape) * 2
+            local = payload / t.placement.total_shard_factor(mesh)
+            steps = []
+            for morph in edges[key]:
+                size = mesh.group_size(morph.axes)
+                if morph.kind == CollectiveKind.ALL_GATHER:
+                    local *= size
+                if morph.kind == CollectiveKind.LOCAL_SLICE:
+                    local /= size
+                    continue
+                if bf16_only[v] and morph.wire_codec != "bf16":
+                    raise PlacementTypeError("AG/RS partial requires BF16 discharge")
+                event_ms = morph.estimate_comm_us(mesh, local) / 1000
+                # P3's measured host launch time for a PyNccl AG/RS call.
+                if (
+                    c.backend == "ag_rs_bf16"
+                    and morph.kind == CollectiveKind.ALL_GATHER
+                ) or (bf16_only[v] and morph.kind == CollectiveKind.REDUCE_SCATTER):
+                    event_ms += 0.008
+                steps.append((tuple(sorted(morph.axes)), event_ms))
+                kl += quality.w_wire_comm * CODEC_DEFINITIONS[morph.wire_codec].kl_ref
+                if morph.kind == CollectiveKind.REDUCE_SCATTER:
+                    local /= size
+            costs[key] = tuple(steps)
+        if part.name == n.name:
+            gathered = c.backend == "ag_rs_bf16" and any(
+                set(t.placement.axes_for(0)).intersection(c.ep) for t, _ in sources
+            )
+            mem, err, duration = _sizes(part, c, mesh, regime, quality, gathered)
+            vram += mem
+            kl += err
+        else:
+            duration = 0.0
+        effect = part.attrs.get("effects", part.attrs.get("effect_spec", EffectSpec()))
+        group = part.attrs.get("comm_group")
+        if group:
+            effect = replace(
+                effect,
+                collective=CollectiveEffect(kind=part.op_kind.value, group_name=group),
+            )
+        elif c.ep and part.name == n.name and effect.collective is None:
+            effect = replace(
+                effect,
+                collective=CollectiveEffect(
+                    kind=c.backend, group_name=_axis_group(c.ep)
+                ),
+            )
+        times.append(duration)
+        nodes[i] = replace(part, attrs={**part.attrs, "effects": effect})
+        types[part.output] = part.out_type
+        bf16_only[part.output] = part.out_type.reduction.is_partial and (
+            c.backend == "ag_rs_bf16"
+            or any(
+                t.reduction.is_partial and bf16_only[v]
+                for v, t in zip(part.inputs, part.in_types)
+            )
+        )
+    return _Block(
+        tuple(nodes),
+        edges,
+        rules,
+        witnesses,
+        vram,
+        kl,
+        tuple(times),
+        costs,
+        bf16_only[n.output],
+    )
+
+
+def _axis_group(axes):
+    return "mesh:" + repr(tuple(sorted(axes)))
+
+
+@dataclass
+class _Label:
+    live: dict[str, tuple[TensorType, bool, float]] = field(default_factory=dict)
+    clocks: dict = field(default_factory=dict)
+    critical: float = 0.0
+    vram: int = 0
+    kl: float = 0.0
+    parent: _Label | None = None
+    block: _Block | None = None
+    intervals: tuple[tuple[str, float, float], ...] = ()
+
+
+def _communicator_ready(clocks, comm):
+    return max(
+        (
+            end
+            for other, end in clocks.items()
+            if isinstance(other, CollectiveEffect)
+            and _collectives_share_communicator(other, comm)
+        ),
+        default=0.0,
+    )
+
+
+def _advance(prev, block, output, live_after, effect_names):
+    clocks = prev.clocks.copy()
+    live = prev.live.copy()
+    critical = prev.critical
+    intervals = []
+    floor = clocks.get(("fence",), 0.0)
+    for n, duration in zip(block.nodes, block.times):
+        ready = floor
+        for i, v in enumerate(n.inputs):
+            end = max(floor, live[v][2], clocks.get(("write", v), 0.0))
+            for axes, ms in block.edge_costs[v, f"{n.name}:in{i}"]:
+                comm = CollectiveEffect(kind="collective", group_name=_axis_group(axes))
+                end = max(end, _communicator_ready(clocks, comm)) + ms
+                clocks[comm] = end
+            ready = max(ready, end)
+        e = n.attrs["effects"]
+        reads = set(e.reads) | (set(n.inputs) & effect_names)
+        writes = {*e.mutates, *e.writes} | ({n.output} & effect_names)
+        wait = [("write", v) for v in reads | writes]
+        wait.extend(("read", v) for v in writes)
+        advance = [("write", v) for v in writes]
+        if e.collective:
+            ready = max(ready, _communicator_ready(clocks, e.collective))
+            advance.append(e.collective)
+        if (e.fence_scope or "NONE").upper() != "NONE":
+            ready = max(ready, critical)
+            advance.append(("fence",))
+        start = max([ready, *(clocks.get(k, 0.0) for k in wait)])
+        finish = start + duration
+        for key in advance:
+            clocks[key] = finish
+        for v in reads - writes:
+            key = ("read", v)
+            clocks[key] = max(clocks.get(key, 0.0), finish)
+        critical = max(critical, finish)
+        floor = clocks.get(("fence",), 0.0)
+        intervals.append((n.name, start, finish))
+        live[n.output] = (n.out_type, n.output == output and block.bf16_partial, finish)
+    return _Label(
+        {v: live[v] for v in live_after},
+        clocks,
+        critical,
+        prev.vram + block.vram,
+        prev.kl + block.kl,
+        prev,
+        block,
+        tuple(intervals),
+    )
+
+
+def _dominates(a: _Label, b: _Label) -> bool:
+    return (
+        a.critical <= b.critical
+        and a.vram <= b.vram
+        and a.kl <= b.kl
+        and all(a.live[k][2] <= v[2] for k, v in b.live.items())
+        and all(v <= b.clocks.get(k, 0.0) for k, v in a.clocks.items())
+    )
+
+
+def _overlap(intervals):
+    # Maximal simultaneous sets of positive-duration operators in the ASAP schedule.
+    groups = set()
+    for start in sorted({s for _, s, f in intervals if s < f}):
+        active = tuple(n for n, s, f in intervals if s <= start < f)
+        if len(active) > 1:
+            groups.add(active)
+    return tuple(sorted(g for g in groups if not any(set(g) < set(h) for h in groups)))
+
+
+def solve_ir_graph(
+    graph: TypedLayerGraph | Strata,
+    mesh: DeviceMesh,
+    regime: WorkloadRegime,
+    capabilities: RuntimeCapabilityMatrix,
+    quality_contract: QualityBudgetContract,
+    vram_budget_bytes: int,
+) -> SolvedIRGraph:
+    """Minimize rewritten DAG makespan, breaking ties by resident HBM then KL.
+
+    Strata are sequential invocations with distinct resident weights. Each
+    occurrence is optimized under the same joint capacity and quality budget.
+    Inputs and observable outputs are ABI boundaries. DP uses ragged batches.
+    """
+    if (
+        regime.batch_seqs < 1
+        or regime.query_tokens_per_seq < 1
+        or regime.ctx_len < 0
+        or not 0 <= regime.shared_prefix_frac <= 1
+    ):
+        raise ValueError("Invalid workload dimensions")
+    if (
+        min(
+            quality_contract.w_global_kv,
+            quality_contract.w_sliding_kv,
+            quality_contract.w_wire_comm,
+        )
+        < 0
+    ):
+        raise ValueError("Quality sensitivities must be nonnegative")
+    if isinstance(graph, TypedLayerGraph):
+        stages = [(graph, "")]
+    else:
+        if any(count < 1 for _, count, _ in graph):
+            raise ValueError("Stratum multiplicities must be positive")
+        stages = [
+            (g, f"{i}/{name}/{j}/")
+            for i, (name, count, g) in enumerate(graph)
+            for j in range(count)
+        ]
+    axes = tuple(a.name for a in mesh.axes if a.size > 1)
+    labels = [_Label()]
+    explored = pruned = 0
+    budget = min(vram_budget_bytes, mesh.vram_bytes_per_rank)
+    if not (budget >= 0 and quality_contract.max_total_kl >= 0):
+        raise NoFeasiblePlanError("Negative capacity or quality budget")
+    public_inputs = {}
+    public_outputs = []
+    for stage, (g, prefix) in enumerate(stages):
+        inputs, steps, outputs, fresh = _prepare(g, prefix, stage + 1 < len(stages))
+        public_inputs.update(inputs)
+        public_outputs.extend(outputs)
+        effect_names = set()
+        last = {}
+        for i, (n, _) in enumerate(steps):
+            for t in (n.out_type, *n.in_types):
+                t.validate(mesh)
+            for v in n.inputs:
+                last[v] = i
+            e = n.attrs.get("effects", n.attrs.get("effect_spec", EffectSpec()))
+            effect_names.update((*e.reads, *e.writes, *e.mutates))
+            if n.op_kind == Op.MOE_BLOCK:
+                k = n.attrs.get("top_k", n.top_k)
+                if not 1 <= k <= n.attrs.get("num_experts", max(1, k)):
+                    raise PlacementTypeError(f"Invalid expert routing on {n.name}")
+            for key in (
+                "weight_bytes",
+                "workspace_bytes",
+                "kv_bytes_per_token",
+                "flops_per_token",
+                "activation_bytes_per_token",
+                "launch_us",
+            ):
+                val = n.attrs.get(key, 0)
+                if val < 0 or not isfinite(val):
+                    raise ValueError(f"Invalid {key} on {n.name}")
+        for t in inputs.values():
+            t.validate(mesh)
+        for label in labels:
+            label.live = {v: (t, False, label.critical) for v, t in inputs.items()}
+            label.clocks = {("fence",): label.critical}
+        defined = list(inputs)
+        for i, (n, fixed) in enumerate(steps):
+            defined.append(n.output)
+            live_after = tuple(v for v in defined if last.get(v, -1) > i)
+            ids = tuple(
+                fresh(f"{n.name.removeprefix(prefix)}.edge{j}")
+                for j in range(len(n.inputs) + 3)
+            )
+            cache = {}
+            frontier = defaultdict(list)
+            options = []
+            choices = (
+                [_Choice((), _REPL)]
+                if fixed
+                else _choices(n, axes, mesh, capabilities, quality_contract)
+            )
+            for c in choices:
+                for wire, codec in CODEC_DEFINITIONS.items():
+                    if not capabilities.admits_wire(c.backend, wire):
+                        continue
+                    if (
+                        wire != "bf16"
+                        and codec.snr_db < quality_contract.min_wire_snr_db
+                    ):
+                        continue
+                    options.append((c, wire))
+            for label in labels:
+                sources = tuple(label.live[v][:2] for v in n.inputs)
+                if sources not in cache:
+                    blocks = []
+                    for c, wire in options:
+                        with suppress(PlacementTypeError):
+                            blocks.append(
+                                _block(
+                                    n,
+                                    c,
+                                    wire,
+                                    fixed,
+                                    sources,
+                                    mesh,
+                                    regime,
+                                    quality_contract,
+                                    ids,
+                                    n.output in last,
+                                )
+                            )
+                    cache[sources] = blocks
+                for block in cache[sources]:
+                    explored += 1
+                    if (
+                        label.vram + block.vram > budget
+                        or label.kl + block.kl > quality_contract.max_total_kl
+                    ):
+                        pruned += 1
+                        continue
+                    nxt = _advance(label, block, n.output, live_after, effect_names)
+                    key = tuple(v[:2] for v in nxt.live.values())
+                    bucket = frontier[key]
+                    if any(_dominates(old, nxt) for old in bucket):
+                        pruned += 1
+                        continue
+                    kept = [old for old in bucket if not _dominates(nxt, old)]
+                    pruned += len(bucket) - len(kept)
+                    frontier[key] = [*kept, nxt]
+            labels = [label for bucket in frontier.values() for label in bucket]
+            if not labels:
+                raise NoFeasiblePlanError(f"No feasible placement at {n.name}")
+    best = min(labels, key=lambda p: (p.critical, p.vram, p.kl))
+    trail = []
+    cursor = best
+    while cursor.block is not None:
+        trail.append((cursor.block, cursor.intervals))
+        cursor = cursor.parent
+    trail.reverse()
+    rules, witnesses, nodes, intervals = [], [], [], []
+    edges = {}
+    for block, schedule in trail:
+        rules.extend(block.rules)
+        witnesses.extend(block.witnesses)
+        edges.update(block.paths)
+        for n, (name, start, end) in zip(block.nodes, schedule):
+            nodes.append(
+                replace(n, attrs={**n.attrs, "start_ms": start, "end_ms": end})
+            )
+            intervals.append((name, start, end))
+    name = graph.name if isinstance(graph, TypedLayerGraph) else "strata"
+    lowered = TypedLayerGraph(name, public_inputs, tuple(nodes), tuple(public_outputs))
+    if type_check_graph(lowered, mesh) != edges:
+        raise PlacementTypeError("Reconstructed path differs from frontier witness")
+    return SolvedIRGraph(
+        graph,
+        lowered,
+        edges,
+        _overlap(intervals),
+        best.critical,
+        best.vram,
+        best.kl,
+        tuple(rules),
+        tuple(witnesses),
+        explored,
+        pruned,
+    )

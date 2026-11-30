@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+import pytest
+from mesh_compiler.algebra import RED_MAX_F32
 from mesh_compiler.bisim_rewrites import run_weak_bisim_rewrites
 from mesh_compiler.codec_registry import KVViewMode, KVViewSpec
 from mesh_compiler.placement_ir import (
@@ -95,7 +99,7 @@ def test_p4_orthogonal_cancel_and_softcap_commute_and_c1_lifted_unification() ->
                 output="sw_o",
                 in_types=(rep,),
                 out_type=TensorType(("B", 8, 256)),
-                attrs={"kv_codec": "sw_had6_v1"},
+                attrs={"kv_codec": "sw_had6_v1", "independent_kv": True},
             ),
             TypedIRNode(
                 name="gl_attn_cp",
@@ -172,3 +176,71 @@ def test_p4_orthogonal_cancel_and_softcap_commute_and_c1_lifted_unification() ->
         == CollectiveKind.ALL_GATHER
     )
     assert len(res.witnesses) == 3
+
+
+@pytest.mark.parametrize("concrete_index", [None, 0, 1])
+def test_residual_rank_zero_and_terminal_contract(concrete_index):
+    mesh = DeviceMesh.rtx5090_cluster(nodes=1)
+    t = TensorType((4,))
+    partial = replace(t, reduction=ReductionState.partial_sum("gpu"))
+    inputs = {"a": partial, "b": partial}
+    if concrete_index is not None:
+        inputs[("a", "b")[concrete_index]] = t
+    add = TypedIRNode("add", OpAlgebraicKind.RESIDUAL_ADD, ("a", "b"), "s", (t, t), t)
+    norm = TypedIRNode(
+        "norm", OpAlgebraicKind.ROW_REDUCE_NONLINEAR, ("s",), "out", (t,), t
+    )
+    g = TypedLayerGraph("residual", inputs, (add, norm))
+    rw = run_weak_bisim_rewrites(g, mesh)
+    assert rw.edge_morphisms["s", "norm:in0"][0].kind == CollectiveKind.ALL_REDUCE
+    injections = [
+        n for n in rw.graph.nodes if n.op_kind == OpAlgebraicKind.RANK_ZERO_INJECT
+    ]
+    if concrete_index is None:
+        assert not injections
+    else:
+        (inject,) = injections
+        assert inject.inputs == (("a", "b")[concrete_index],)
+        assert inject.attrs["axes"] == ("gpu",)
+        assert rw.graph.nodes[-2].inputs[concrete_index] == inject.output
+    for terminal in (replace(g, nodes=(add,)), replace(g, outputs=("s", "out"))):
+        assert run_weak_bisim_rewrites(terminal, mesh).graph == terminal
+
+    maximum = replace(t, reduction=replace(partial.reduction, red_op=RED_MAX_F32))
+    max_graph = replace(g, input_types={"a": maximum, "b": maximum})
+    result = run_weak_bisim_rewrites(max_graph, mesh)
+    assert result.graph == max_graph
+    assert not result.witnesses
+    assert all(
+        ms[0].red_op == RED_MAX_F32 for ms in result.edge_morphisms.values() if ms
+    )
+
+
+def test_no_implicit_kv_proof_or_terminal_softcap_commutation():
+    mesh = DeviceMesh.rtx5090_cluster(nodes=1)
+    t = TensorType((4,))
+    attn = TypedIRNode(
+        "attention",
+        OpAlgebraicKind.PAGED_ATTENTION,
+        ("x",),
+        "o",
+        (t,),
+        t,
+        attrs={"kv_codec": "sw_had6_v1"},
+    )
+    logits = replace(t, placement=PlacementSpec.shard(0, "gpu"))
+    cap = TypedIRNode(
+        "cap",
+        OpAlgebraicKind.ROW_LOCAL_NONLINEAR,
+        ("logits",),
+        "y",
+        (t,),
+        t,
+        attrs={"elementwise_op": "softcap"},
+    )
+    g = TypedLayerGraph("terminal", {"x": t, "logits": logits}, (attn, cap))
+    result = run_weak_bisim_rewrites(g, mesh)
+    assert result.graph == g and not result.witnesses
+    assert (
+        result.edge_morphisms["logits", "cap:in0"][0].kind == CollectiveKind.ALL_GATHER
+    )

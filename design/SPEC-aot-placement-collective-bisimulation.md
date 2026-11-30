@@ -305,9 +305,39 @@ We decompose delivery into 6 self-contained, independently testable tickets in e
 
 ---
 
-## 8. Immediate First-Pass Execution Order
+### 7.1 Immediate First-Pass Execution Order
 
 Start with **`P1` → `P2` → `P3`** entirely inside `mesh/compiler/mesh_compiler/` (pure Python, zero runtime churn, ~950 LOC total, `< 1 s` test runtime):
 1. `P1` establishes the formal `TensorType` + resharding morphism lattice and physical 4× RTX 5090 `TopologyGraph`.
 2. `P2` locks the coupled VRAM/KV-capacity model against our exact measured silicon KV capacities (`248.7K`, `365.7K`, `48.0K`, `32.6K`).
 3. `P3` runs the exact joint solver on Gemma-4-26B and prints the complete Pareto table — verifying our compiler independently derives the exact scaling thesis (`TP=1 Dense + Resident EP + Hierarchical Reduction CP + Persisted Codecs`) *before* we wire `P4`–`P6` into `vllm`.
+
+## 8. Strict Compiler-Owned Boundary & Fail-Closed Capability Contract
+
+Model definitions such as `gemma4.py` express pure tensor math. Stream forks,
+`parallel_branch_overlap`, AgRs selection and IPC handling belong outside them.
+
+vLLM executes the admitted program. It exposes weights, the KV arena, streams
+and peer IPC handles through generic `all2all_manager_program`,
+`moe_prepare_finalize_program` and `SasserFXPass` hooks. P6 recomputes the
+16-hex SHA-256 digest of the entire canonical JSON payload with only
+`bundle_digest` omitted, then checks the attested plan against runtime resources
+and capabilities before execution. Any mismatch fails admission.
+
+`mesh_compiler` owns all collective lowering, including CUDA-IPC P2P
+`ALL_TO_ALL_DISPATCH` and `ALL_TO_ALL_COMBINE`. It schedules concurrent streams
+through `EffectSpec`, accounts for VRAM through `ScopedWorkspacePlan`, and
+admits backend, wire format and context-parallel combinations through the
+`RuntimeCapabilityMatrix` before costing. The production capability set uses
+CP=1 and BF16 wire. EP=1 selects `none`, and EP>1 selects `ag_rs_bf16`.
+A runtime advertising local peer IPC may also admit `mesh_ipc_p2p`.
+
+For the RTX 5090 estimate, TP1 DP+EP AG/RS reserves the additional 2.92 GiB
+observed on ws-1 and incurs 0.66 ms of step synchronization. Each EP group
+gathers its DP participants' padded token rows. IPC reserves its aligned
+dispatch and combine windows for the largest admitted regime. Its projected
+latency assumes that the runtime executes the compiler's independent dense
+FFN and routed MoE branches concurrently. The roofline assigns 60% of dense
+projection time to the FFN. Effective grouped-MoE rates of 19.5 TFLOP/s for
+decode and 33/20 TFLOP/s for TP1/sharded continued prefill model the
+end-to-end rates in §1.1. IPC timings are predictions pending silicon measurement.

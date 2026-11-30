@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -24,10 +24,11 @@ from .bisim_rewrites import RewriteResult, run_weak_bisim_rewrites
 from .cluster_solver import (
     ClusterPlan,
     QualityBudgetContract,
+    RuntimeCapabilityMatrix,
     build_typed_layer_graph,
     solve_cluster_plans,
 )
-from .codec_registry import EquivalenceWitness
+from .codec_registry import CODEC_DEFINITIONS, EquivalenceWitness
 from .compiled_plan import EntrypointKind
 from .placement_ir import (
     DeviceMesh,
@@ -37,6 +38,7 @@ from .placement_ir import (
     TensorType,
     TypedIRNode,
     TypedLayerGraph,
+    type_check_graph,
 )
 from .sm120_keqv_attn_sass import build_keqv_had6_compiled_plan
 from .vram_capacity import ModelWeightSpec, WorkloadRegime
@@ -73,7 +75,10 @@ class LiftedModelGraph:
     strata: tuple[LiftedStratum, ...]
     total_workspace_bytes: int
     total_witnesses: tuple[EquivalenceWitness, ...]
-    bundle_digest: str
+
+    @property
+    def bundle_digest(self) -> str:
+        return self.to_bundle_dict()["bundle_digest"]
 
     def to_bundle_dict(self) -> dict[str, Any]:
         """Serialize into the canonical JSON ``ClusterPlanBundle`` for vLLM P6."""
@@ -85,9 +90,8 @@ class LiftedModelGraph:
         lm_mode = (
             "block_split_lt8" if tenancy.lm_head_codec == "lm_head_bs_lt8_v1" else "off"
         )
-        return {
+        payload = {
             "bundle_version": "mesh_cluster_plan_bundle_v1",
-            "bundle_digest": self.bundle_digest,
             "plan_digest": self.cluster_plan.digest,
             "model_id": self.model_id,
             "label": self.cluster_plan.label,
@@ -108,6 +112,7 @@ class LiftedModelGraph:
             "parallelism": {
                 "tp_dense": tenancy.tp_dense,
                 "ep_size": tenancy.ep_size,
+                "ep_backend": tenancy.ep_backend,
                 "cp_size": tenancy.cp_size,
                 "dp_size": tenancy.dp_size,
                 "enable_expert_parallel": tenancy.ep_size > 1,
@@ -120,6 +125,9 @@ class LiftedModelGraph:
                 "sliding_kv_codec": tenancy.sliding_kv_codec,
                 "global_kv_codec": tenancy.global_kv_codec,
                 "lm_head_codec": tenancy.lm_head_codec,
+                "lm_head_target_bpe": CODEC_DEFINITIONS[
+                    tenancy.lm_head_codec
+                ].avg_bpe_payload,
                 "wire_codec": self.cluster_plan.wire_codec,
                 "vllm_kv_cache_dtype": vllm_kv_dtype,
                 "vllm_lm_head_block_split_mode": lm_mode,
@@ -179,6 +187,10 @@ class LiftedModelGraph:
             ],
             "total_workspace_bytes": self.total_workspace_bytes,
         }
+
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        payload["bundle_digest"] = hashlib.sha256(raw).hexdigest()[:16]
+        return payload
 
     def save_bundle(self, path: str | Path) -> Path:
         p = Path(path)
@@ -297,6 +309,7 @@ def lift_cluster_plan(
     strata: list[LiftedStratum] = []
     all_witnesses: list[EquivalenceWitness] = list(plan.witnesses)
 
+    peer_bytes = tenancy.ipc_workspace.total_bytes if tenancy.ipc_workspace else 0
     for s_name, layer_cnt, is_gl in (
         ("sliding_layers", model.num_sliding_layers, False),
         ("global_keqv_layers", model.num_global_layers, True),
@@ -305,7 +318,6 @@ def lift_cluster_plan(
             plan.assignment, tenancy, plan.wire_codec, is_global_layer=is_gl
         )
         rw = run_weak_bisim_rewrites(raw_g, mesh)
-        all_witnesses.extend(rw.witnesses)
         refs: list[EntrypointRef] = []
         ws_bytes = 0
         for node in rw.graph.nodes:
@@ -316,9 +328,7 @@ def lift_cluster_plan(
                     else f"sw:{tenancy.sliding_kv_codec}"
                 )
                 w_b = keqv_plan.workspace_plan.total_bytes if is_gl else 8 * 1024 * 1024
-                kv_cid = (
-                    tenancy.global_kv_codec if is_gl else tenancy.sliding_kv_codec
-                )
+                kv_cid = tenancy.global_kv_codec if is_gl else tenancy.sliding_kv_codec
                 refs.append(
                     EntrypointRef(
                         node.name,
@@ -336,8 +346,11 @@ def lift_cluster_plan(
                         node.name,
                         EntrypointKind.COMPILED_OP_PLAN,
                         f"moe_ep{tenancy.ep_size}",
-                        f"moe:ep{tenancy.ep_size}:w={plan.wire_codec}",
-                        w_b,
+                        (
+                            f"moe:ep{tenancy.ep_size}:{plan.ep_backend}:"
+                            f"w={plan.wire_codec}"
+                        ),
+                        w_b + peer_bytes,
                     )
                 )
                 ws_bytes = max(ws_bytes, w_b)
@@ -351,7 +364,10 @@ def lift_cluster_plan(
                         0,
                     )
                 )
-        strata.append(LiftedStratum(s_name, layer_cnt, rw, tuple(refs), ws_bytes))
+        # Peer handles stay bound while attention reuses the transient arena.
+        strata.append(
+            LiftedStratum(s_name, layer_cnt, rw, tuple(refs), ws_bytes + peer_bytes)
+        )
 
     # LM Head stratum (Entry B <8 bpe TC head + Tier-1 commuted SoftCap)
     lm_raw = _build_lm_head_stratum_graph(plan)
@@ -376,26 +392,26 @@ def lift_cluster_plan(
 
     # Scoped workspaces are shared across sequential layers -> max over strata!
     total_ws = max((s.workspace_bytes for s in strata), default=0)
-    dig_src = json.dumps(
-        {
-            "plan": plan.digest,
-            "strata": [
-                (s.name, list(s.rewrite.applied_rules), s.workspace_bytes)
-                for s in strata
-            ],
-        },
-        sort_keys=True,
-    ).encode()
-    bundle_digest = hashlib.sha256(dig_src).hexdigest()[:16]
-
     return LiftedModelGraph(
         model_id=model.model_id,
         cluster_plan=plan,
         strata=tuple(strata),
         total_workspace_bytes=total_ws,
         total_witnesses=tuple(all_witnesses),
-        bundle_digest=bundle_digest,
     )
+
+
+def _lift_fx_operands(fx_node: Any) -> tuple[tuple[str, ...], tuple, dict]:
+    from torch.fx.node import map_arg
+
+    names: list[str] = []
+
+    def ref(node):
+        names.append(node.name)
+        return node.name
+
+    args, kwargs = map_arg((fx_node.args, fx_node.kwargs), ref)
+    return tuple(names), args, kwargs
 
 
 def lift_fx_graph_module(
@@ -414,54 +430,91 @@ def lift_fx_graph_module(
     dp_place = (
         PlacementSpec.shard(0, *dp_axes) if dp_axes else PlacementSpec.replicated()
     )
-    base_t = TensorType(shape=("B", 2816), placement=dp_place)
     input_types: dict[str, TensorType] = {}
+    values: dict[str, TensorType] = {}
     nodes: list[TypedIRNode] = []
+    outputs: tuple[str, ...] = ()
 
     for fx_node in gm.graph.nodes:
-        if fx_node.op == "placeholder":
-            input_types[fx_node.name] = base_t
-        elif fx_node.op in ("call_function", "call_module", "call_method"):
-            t_str = str(fx_node.target).lower()
-            in_names = tuple(
-                a.name for a in fx_node.args if hasattr(a, "op") and a.name
+        meta = fx_node.meta
+        val = meta.get("val")
+        layout = meta.get("tensor_type")
+        if layout is None:
+            shape = getattr(
+                val, "shape", getattr(meta.get("tensor_meta"), "shape", None)
             )
-            if not in_names:
-                continue
-            if "attention" in t_str:
+            dims = (
+                tuple(d if isinstance(d, int) else str(d) for d in shape)
+                if shape is not None
+                else ("B", 2816)
+            )
+            layout = (
+                TensorType(dims)
+                if fx_node.op == "get_attr"
+                else TensorType(dims, placement=dp_place)
+            )
+        if fx_node.op in ("placeholder", "get_attr"):
+            input_types[fx_node.name] = layout
+            values[fx_node.name] = layout
+        elif fx_node.op == "output":
+            outputs = tuple(arg.name for arg in fx_node.all_input_nodes)
+        elif fx_node.op in ("call_function", "call_module", "call_method"):
+            target = fx_node.target
+            if fx_node.op == "call_module":
+                target = type(gm.get_submodule(target))
+            schema = getattr(target, "_schema", None)
+            op = (
+                schema.name.split("::")[-1]
+                if schema
+                else getattr(target, "__name__", str(target))
+            ).lower()
+            in_names, args, kwargs = _lift_fx_operands(fx_node)
+            if "attention" in op:
                 op_k = OpAlgebraicKind.PAGED_ATTENTION
-            elif "moe" in t_str:
+            elif "moe" in op:
                 op_k = OpAlgebraicKind.MOE_BLOCK
-            elif "norm" in t_str or "softmax" in t_str:
+            elif "norm" in op or "softmax" in op:
                 op_k = OpAlgebraicKind.ROW_REDUCE_NONLINEAR
-            elif "add" in t_str:
-                op_k = OpAlgebraicKind.RESIDUAL_ADD
-            elif "linear" in t_str or "mm" in t_str:
+            elif op.endswith("linear") or op in {"mm", "bmm", "matmul", "addmm"}:
                 op_k = OpAlgebraicKind.CONTRACTION
+            elif op in {"add", "__add__", "iadd"}:
+                op_k = OpAlgebraicKind.RESIDUAL_ADD
             else:
                 op_k = OpAlgebraicKind.ROW_LOCAL_NONLINEAR
-            out_red = (
-                ReductionState.partial_sum(*tp_axes)
-                if (
-                    op_k == OpAlgebraicKind.CONTRACTION
-                    and tp_axes
-                    and "o_proj" in fx_node.name
+
+            # A row-parallel annotation describes the contracted K dimension.
+            # Unannotated matrix multiplication alone implies no TP reduction.
+            if op_k == OpAlgebraicKind.CONTRACTION and "tensor_type" not in meta:
+                style = meta.get("parallel_style")
+                is_row = (
+                    style == "row"
+                    if style is not None
+                    else "rowparallellinear" in op
+                    or "o_proj" in op
+                    or "o_proj" in str(fx_node.target).split(".")
                 )
-                else ReductionState.concrete()
-            )
+                if is_row:
+                    layout = replace(
+                        layout, reduction=ReductionState.partial_sum(*tp_axes)
+                    )
             nodes.append(
                 TypedIRNode(
                     name=fx_node.name,
                     op_kind=op_k,
-                    inputs=in_names,
+                    inputs=tuple(in_names),
                     output=fx_node.name,
-                    in_types=tuple(base_t for _ in in_names),
-                    out_type=TensorType(
-                        shape=("B", 2816), placement=dp_place, reduction=out_red
+                    in_types=tuple(
+                        replace(values[n], reduction=ReductionState.concrete())
+                        for n in in_names
                     ),
+                    out_type=layout,
+                    attrs={"target": op, "args": args, "kwargs": kwargs},
                 )
             )
-    return TypedLayerGraph(name=name, input_types=input_types, nodes=tuple(nodes))
+            values[fx_node.name] = layout
+    graph = TypedLayerGraph(name, input_types, tuple(nodes), outputs)
+    type_check_graph(graph, mesh)
+    return graph
 
 
 def compile_and_lift_model(
@@ -470,7 +523,14 @@ def compile_and_lift_model(
     regimes: tuple[WorkloadRegime, ...],
     *,
     quality_contract: QualityBudgetContract | None = None,
+    capabilities: RuntimeCapabilityMatrix | None = None,
 ) -> LiftedModelGraph:
     """End-to-end AOT pipeline: P3 solve -> P5 lift -> P4 weak_bisim -> bundle."""
-    plans = solve_cluster_plans(model, mesh, regimes, quality_contract=quality_contract)
+    plans = solve_cluster_plans(
+        model,
+        mesh,
+        regimes,
+        quality_contract=quality_contract,
+        capabilities=capabilities,
+    )
     return lift_cluster_plan(model, plans[0])

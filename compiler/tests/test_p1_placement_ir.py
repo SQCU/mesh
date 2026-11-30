@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
-from mesh_compiler.algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_NONE
+from mesh_compiler.algebra import ALG_C0_COMM, ALG_C1_LIFTED, RED_MAX_F32
 from mesh_compiler.codec_registry import IDENTITY_BASIS, RAD_FWHT64_BASIS, MemScope
 from mesh_compiler.placement_ir import (
     CollectiveKind,
@@ -57,10 +59,13 @@ def test_rtx5090_cluster_mesh_and_type_validation() -> None:
     good_kv.validate(mesh)
 
 
-def test_tp2_row_parallel_forces_allreduce_while_tp1_dense_emits_zero_collectives() -> None:
+def test_tp2_row_parallel_forces_allreduce_while_tp1_dense_emits_zero_collectives() -> (
+    None
+):
     mesh = DeviceMesh.rtx5090_cluster(nodes=2, gpus_per_node=2)
 
-    # Case A: TP=2 RowParallel o_proj outputs Partial(C0, sum, gpu) -> RMSNorm requires Concrete
+    # Case A: TP=2 RowParallel o_proj outputs Partial(C0, sum, gpu) -> RMSNorm requires
+    # Concrete
     o_partial = TensorType(
         shape=("B", 2816),
         placement=PlacementSpec.replicated(),
@@ -116,7 +121,8 @@ def test_tp2_row_parallel_forces_allreduce_while_tp1_dense_emits_zero_collective
     edges_tp1 = type_check_graph(g_tp1, mesh)
     assert edges_tp1[("o_out", "rms:in0")] == ()
 
-    # Case C: Passing unreduced Partial directly into RMSNorm input type MUST fail closed!
+    # Case C: Passing unreduced Partial directly into RMSNorm input type MUST fail
+    # closed!
     g_illegal = TypedLayerGraph(
         name="illegal_partial_rms",
         input_types={"o_out": o_partial},
@@ -126,6 +132,7 @@ def test_tp2_row_parallel_forces_allreduce_while_tp1_dense_emits_zero_collective
                 op_kind=OpAlgebraicKind.ROW_REDUCE_NONLINEAR,
                 inputs=("o_out",),
                 output="normed",
+                allow_partial_input=True,
                 in_types=(o_partial,),
                 out_type=rms_in,
             ),
@@ -138,7 +145,8 @@ def test_tp2_row_parallel_forces_allreduce_while_tp1_dense_emits_zero_collective
 def test_cp_attention_c1_lifted_and_ep_alltoall_wire_codec_scaling() -> None:
     mesh = DeviceMesh.rtx5090_cluster(nodes=2, gpus_per_node=2)
 
-    # Hierarchical CP attention emits Partial(ALG_C1_LIFTED, online_softmax, (node, gpu))
+    # Hierarchical CP attention emits Partial(ALG_C1_LIFTED, online_softmax, (node,
+    # gpu))
     cp_partial = TensorType(
         shape=("B", 16, 512),
         placement=PlacementSpec.replicated(),
@@ -154,7 +162,9 @@ def test_cp_attention_c1_lifted_and_ep_alltoall_wire_codec_scaling() -> None:
     assert cp_morphs[0].kind == CollectiveKind.HIER_SOFTMAX_REDUCE
     assert cp_morphs[0].alg_class == ALG_C1_LIFTED
     t_intra = derive_reshard_path(
-        TensorType(("B", 16, 512), reduction=ReductionState.partial_online_softmax("gpu")),
+        TensorType(
+            ("B", 16, 512), reduction=ReductionState.partial_online_softmax("gpu")
+        ),
         cp_concrete,
         mesh,
     )[0].estimate_comm_us(mesh, 48 * 16 * 512 * 2)
@@ -163,7 +173,9 @@ def test_cp_attention_c1_lifted_and_ep_alltoall_wire_codec_scaling() -> None:
 
     # Resident EP=4 AllToAll with sel_top2_had_int4_wire_v1 is strictly faster than BF16
     tok_dp = TensorType(("B", 2816), placement=PlacementSpec.shard(0, "node", "gpu"))
-    tok_ep = TensorType(("B", 2816), placement=PlacementSpec.shard("expert", "node", "gpu"))
+    tok_ep = TensorType(
+        ("B", 2816), placement=PlacementSpec.shard("expert", "node", "gpu")
+    )
     m_bf16 = derive_reshard_path(tok_dp, tok_ep, mesh, wire_codec="bf16", top_k=8)
     m_had4 = derive_reshard_path(
         tok_dp, tok_ep, mesh, wire_codec="sel_top2_had_int4_wire_v1", top_k=8
@@ -181,3 +193,61 @@ def test_cp_attention_c1_lifted_and_ep_alltoall_wire_codec_scaling() -> None:
     )
     assert len(rs) == 1 and rs[0].kind == CollectiveKind.REDUCE_SCATTER
     assert rs[0].alg_class == ALG_C0_COMM
+
+
+def test_resharding_requires_compatible_product_types():
+    mesh = DeviceMesh.rtx5090_cluster()
+    src = TensorType((2,))
+    for dst in (
+        TensorType((300,)),
+        replace(src, mem_scope=MemScope.KV_POOL),
+        replace(src, storage_codec="kv_fp8_v1"),
+        replace(src, storage_codec="keqv_bs46_v1", ortho_basis=RAD_FWHT64_BASIS),
+        replace(src, ortho_basis=RAD_FWHT64_BASIS),
+    ):
+        with pytest.raises(PlacementTypeError):
+            derive_reshard_path(src, dst, mesh)
+
+    pending = replace(src, reduction=ReductionState.partial_sum("node", "gpu"))
+    dst = replace(src, reduction=ReductionState(ALG_C0_COMM, RED_MAX_F32, ("gpu",)))
+    with pytest.raises(PlacementTypeError, match="red_op"):
+        derive_reshard_path(pending, dst, mesh)
+
+
+def test_expert_routing_preserves_and_converts_independent_batch_axes():
+    mesh = DeviceMesh.rtx5090_cluster()
+    batch = TensorType(("B", 8), PlacementSpec.shard(0, "node", "gpu"))
+    experts = replace(batch, placement=PlacementSpec.shard("expert", "gpu"))
+    gather, dispatch = derive_reshard_path(batch, experts, mesh)
+    assert (gather.kind, gather.dim, gather.axes) == (
+        CollectiveKind.ALL_GATHER,
+        0,
+        ("node",),
+    )
+    assert (dispatch.kind, dispatch.token_axes) == (
+        CollectiveKind.ALL_TO_ALL_DISPATCH,
+        ("gpu",),
+    )
+    combine, shard = derive_reshard_path(experts, batch, mesh)
+    assert (combine.kind, combine.token_axes) == (
+        CollectiveKind.ALL_TO_ALL_COMBINE,
+        ("gpu",),
+    )
+    assert (shard.kind, shard.dim, shard.axes) == (
+        CollectiveKind.LOCAL_SLICE,
+        0,
+        ("node",),
+    )
+
+    grouped = replace(
+        experts, placement=PlacementSpec(((0, ("node",)), ("expert", ("gpu",))))
+    )
+    assert derive_reshard_path(batch, grouped, mesh) == (dispatch,)
+    assert derive_reshard_path(grouped, batch, mesh) == (combine,)
+    for m in (dispatch, combine):
+        cost = m.estimate_comm_us(mesh, 65536)
+        assert cost == replace(m, top_k=1).estimate_comm_us(mesh, 65536)
+        axis = mesh.axis("gpu")
+        assert cost == pytest.approx(
+            axis.latency_us * 1.2 + 65536 / (1000 * axis.bw_gBps)
+        )

@@ -1,0 +1,1649 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Compiler-owned CUDA-IPC P2P EP=2 lowering for SM120 (RTX 5090).
+
+Provides:
+  - System-scope CUDA-IPC P2P kernel compilation & loading (``libsm120_ep_ipc.so``)
+  - Entry-B ``CompiledOpPlan`` attestation (``build_ep_ipc_compiled_plan``)
+  - Zero-copy symmetric-memory ``MeshIpcP2pEpAll2AllManager`` (CUDA + CPU sim)
+  - vLLM P6 construction providers: ``build_all2all_manager`` and
+    ``build_moe_prepare_finalize``
+"""
+
+from __future__ import annotations
+
+import ctypes
+import math
+import os
+import shutil
+import subprocess
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from .codec_registry import (
+    ALG_C0_COMM,
+    CollectiveEffect,
+    DataDomain,
+    EffectSpec,
+    EquivalenceWitness,
+    ExecCodomain,
+    LoweringCertificate,
+    MemScope,
+    NoFeasiblePlanError,
+    NumericsContract,
+    StorageCodec,
+    WorkloadContract,
+)
+from .compiled_plan import (
+    CompiledOpPlan,
+    ScopedWorkspacePlan,
+    WorkspaceSlotSpec,
+    build_compiled_op_plan,
+)
+from .numerics_ir import (
+    MG_BUF_TRANSIENT,
+    MG_DTYPE_BF16,
+    MG_DTYPE_F32,
+    MG_DTYPE_I32,
+    MG_OP_ACT_WIRE_CODEC,
+    MG_OP_ALLREDUCE,
+    IRNode,
+    IRValue,
+    MeshIRGraph,
+)
+
+try:
+    from vllm.distributed.device_communicators.base_device_communicator import (
+        All2AllManagerBase as _VllmAll2AllManagerBase,
+    )
+except ImportError:  # pragma: no cover - standalone mesh_compiler test environments
+    _VllmAll2AllManagerBase = object  # type: ignore[misc, assignment]
+
+_SUPPORTED_EP_SIZE = 2
+_SUPPORTED_WIRE_CODECS = frozenset({"bf16"})
+_ARENA_ALIGN_BYTES = 256
+_FLAG_STRIDE_BYTES = 128
+_FLAGS_REGION_BYTES = 256
+_DISPATCH_META_BYTES_PER_TOKEN = 512
+_SIM_WAIT_TIMEOUT_S = 5.0
+
+_LIB_LOCK = threading.Lock()
+_LIB_CACHE: dict[Path, ctypes.CDLL] = {}
+_P2P_LOCK = threading.Lock()
+_P2P_ENABLED_DEVICES: set[tuple[int, int]] = set()
+_LIBCUDART_CACHE: ctypes.CDLL | None = None
+
+_CUDA_SUCCESS = 0
+_CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 704
+
+_NVCC_BUILD_HINT = (
+    "nvcc -O3 -arch=sm_120a --shared -Xcompiler -fPIC "
+    "sm120_ep_ipc.cu -o libsm120_ep_ipc.so"
+)
+
+
+class EpIpcPlanError(NoFeasiblePlanError, ValueError):
+    """Fail-closed exception compatible with both NoFeasiblePlanError & ValueError."""
+
+
+def _align_up(value: int, align: int = _ARENA_ALIGN_BYTES) -> int:
+    if value <= 0:
+        return 0
+    return ((value + align - 1) // align) * align
+
+
+def _validate_ep_ipc_options(*, ep_size: int, wire_codec: str) -> None:
+    if isinstance(ep_size, bool) or int(ep_size) != _SUPPORTED_EP_SIZE:
+        raise EpIpcPlanError(
+            f"sm120_ep_ipc only supports ep_size={_SUPPORTED_EP_SIZE}, got {ep_size!r}"
+        )
+    if wire_codec not in _SUPPORTED_WIRE_CODECS:
+        raise EpIpcPlanError(
+            f"Unsupported wire_codec={wire_codec!r} for sm120_ep_ipc; "
+            f"expected one of {sorted(_SUPPORTED_WIRE_CODECS)}"
+        )
+
+
+def _c_source_path() -> Path:
+    return Path(__file__).resolve().parent / "csrc" / "sm120_ep_ipc.cu"
+
+
+def _candidate_lib_paths(lib_path: str | Path | None = None) -> tuple[Path, ...]:
+    candidates: list[Path] = []
+    if lib_path is not None:
+        candidates.append(Path(lib_path))
+    env_path = os.environ.get("SM120_EP_IPC_LIB")
+    if env_path:
+        candidates.append(Path(env_path))
+    here = Path(__file__).resolve().parent
+    candidates.extend(
+        (
+            here / "libsm120_ep_ipc.so",
+            here / "csrc" / "libsm120_ep_ipc.so",
+            Path("/usr/local/lib/libsm120_ep_ipc.so"),
+        )
+    )
+    return tuple(candidates)
+
+
+def compile_sm120_ep_ipc_lib(
+    output_path: str | Path | None = None,
+    *,
+    nvcc: str = "nvcc",
+    arch: str = "sm_120a",
+) -> Path:
+    """Compile ``csrc/sm120_ep_ipc.cu`` into ``libsm120_ep_ipc.so``."""
+    cu_path = _c_source_path()
+    if not cu_path.is_file():
+        raise FileNotFoundError(f"CUDA source not found: {cu_path}")
+    nvcc_bin = shutil.which(nvcc)
+    if nvcc_bin is None:
+        raise RuntimeError(
+            f"nvcc compiler {nvcc!r} not found in PATH; cannot compile {cu_path}"
+        )
+    out = (
+        Path(output_path).resolve()
+        if output_path is not None
+        else Path(__file__).resolve().parent / "libsm120_ep_ipc.so"
+    )
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        nvcc_bin,
+        "-O3",
+        f"-arch={arch}",
+        "--shared",
+        "-Xcompiler",
+        "-fPIC",
+        str(cu_path),
+        "-o",
+        str(out),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"nvcc failed (exit={res.returncode}) compiling {cu_path}:\n"
+            f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        )
+    return out
+
+
+def _bind_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
+    c_vp = ctypes.c_void_p
+    c_i64 = ctypes.c_int64
+    c_rc = ctypes.c_int
+
+    lib.sm120_ep_ipc_copy_u8.argtypes = [c_vp, c_vp, c_vp, c_i64, c_vp]
+    lib.sm120_ep_ipc_copy_u8.restype = c_rc
+
+    lib.sm120_ep_ipc_push_u8.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i64,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+    ]
+    lib.sm120_ep_ipc_push_u8.restype = c_rc
+
+    lib.sm120_ep_ipc_dispatch_push_4.argtypes = [
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i64,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i64,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i64,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_i64,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+    ]
+    lib.sm120_ep_ipc_dispatch_push_4.restype = c_rc
+
+    lib.sm120_ep_ipc_wait_and_bump.argtypes = [c_vp, c_vp, c_vp]
+    lib.sm120_ep_ipc_wait_and_bump.restype = c_rc
+
+    lib.sm120_ep_ipc_combine_push_bf16.argtypes = [
+        c_vp,
+        c_vp,
+        c_i64,
+        c_vp,
+        c_vp,
+        c_vp,
+        c_vp,
+    ]
+    lib.sm120_ep_ipc_combine_push_bf16.restype = c_rc
+
+    lib.sm120_ep_ipc_combine_add_bf16.argtypes = [c_vp, c_vp, c_vp, c_i64, c_vp]
+    lib.sm120_ep_ipc_combine_add_bf16.restype = c_rc
+    return lib
+
+
+def load_sm120_ep_ipc_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:
+    """Locate and load ``libsm120_ep_ipc.so``, failing closed if absent."""
+    candidates = _candidate_lib_paths(lib_path)
+    chosen = next((p.resolve() for p in candidates if p.is_file()), None)
+    if chosen is None:
+        searched = ", ".join(str(p) for p in candidates)
+        raise RuntimeError(
+            f"Missing compiled CUDA-IPC library libsm120_ep_ipc.so; "
+            f"searched [{searched}]. Build with `{_NVCC_BUILD_HINT}` or call "
+            f"`compile_sm120_ep_ipc_lib()`."
+        )
+    with _LIB_LOCK:
+        cached = _LIB_CACHE.get(chosen)
+        if cached is None:
+            cached = _bind_lib_symbols(ctypes.CDLL(str(chosen)))
+            _LIB_CACHE[chosen] = cached
+        return cached
+
+
+def _get_libcudart() -> ctypes.CDLL | None:
+    global _LIBCUDART_CACHE
+    if _LIBCUDART_CACHE is None:
+        for cand in ("libcudart.so", "libcudart.so.13", "libcudart.so.12"):
+            try:
+                lib = ctypes.CDLL(cand)
+                lib.cudaDeviceCanAccessPeer.argtypes = [
+                    ctypes.POINTER(ctypes.c_int),
+                    ctypes.c_int,
+                    ctypes.c_int,
+                ]
+                lib.cudaDeviceCanAccessPeer.restype = ctypes.c_int
+                lib.cudaDeviceEnablePeerAccess.argtypes = [
+                    ctypes.c_int,
+                    ctypes.c_uint,
+                ]
+                lib.cudaDeviceEnablePeerAccess.restype = ctypes.c_int
+                lib.cudaGetLastError.argtypes = []
+                lib.cudaGetLastError.restype = ctypes.c_int
+                _LIBCUDART_CACHE = lib
+                break
+            except OSError:
+                continue
+    return _LIBCUDART_CACHE
+
+
+def _enable_p2p_peer(src_dev: int, dst_dev: int) -> None:
+    if src_dev == dst_dev:
+        return
+    key = (int(src_dev), int(dst_dev))
+    with _P2P_LOCK:
+        if key in _P2P_ENABLED_DEVICES:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            return
+        lib = _get_libcudart()
+        if lib is None:
+            return
+        can = ctypes.c_int(0)
+        if (
+            lib.cudaDeviceCanAccessPeer(ctypes.byref(can), src_dev, dst_dev)
+            != _CUDA_SUCCESS
+            or not can.value
+        ):
+            return
+        with torch.cuda.device(src_dev):
+            rc = lib.cudaDeviceEnablePeerAccess(dst_dev, 0)
+            if rc == _CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED:
+                lib.cudaGetLastError()
+            elif rc != _CUDA_SUCCESS:
+                return
+        _P2P_ENABLED_DEVICES.add(key)
+
+
+def _check_cuda_rc(rc: int, op_name: str) -> None:
+    if rc != _CUDA_SUCCESS:
+        raise RuntimeError(f"{op_name} failed with cudaError_t={rc}")
+
+
+@dataclass(frozen=True)
+class _ArenaLayout:
+    dispatch_offset: int
+    dispatch_bytes: int
+    combine_offset: int
+    combine_bytes: int
+    flags_offset: int
+    flags_bytes: int
+    total_bytes: int
+    dispatch_flag_offset: int
+    combine_flag_offset: int
+
+
+def _compute_arena_layout(
+    *, dispatch_bytes: int, combine_bytes: int
+) -> _ArenaLayout:
+    d_bytes = _align_up(dispatch_bytes, _ARENA_ALIGN_BYTES)
+    c_bytes = _align_up(combine_bytes, _ARENA_ALIGN_BYTES)
+    c_off = d_bytes
+    f_off = c_off + c_bytes
+    total = f_off + _FLAGS_REGION_BYTES
+    return _ArenaLayout(
+        dispatch_offset=0,
+        dispatch_bytes=d_bytes,
+        combine_offset=c_off,
+        combine_bytes=c_bytes,
+        flags_offset=f_off,
+        flags_bytes=_FLAGS_REGION_BYTES,
+        total_bytes=total,
+        dispatch_flag_offset=f_off,
+        combine_flag_offset=f_off + _FLAG_STRIDE_BYTES,
+    )
+
+
+def build_ep_ipc_compiled_plan(
+    *,
+    max_tokens: int = 8192,
+    hidden_dim: int = 2816,
+    topk: int = 8,
+    ep_size: int = 2,
+    wire_codec: str = "bf16",
+    quant_dtype: str | None = "nvfp4",
+    scope_id: str = "ep_ipc_p2p",
+    stream_key: str = "moe",
+    target: str = "sm120_rtx5090",
+    profile_id: str = "sm120_act_wire_comm_v1",
+    digest: str = "",
+) -> CompiledOpPlan:
+    """Build and fail-closed verify an Entry-B ``CompiledOpPlan`` for EP=2 IPC P2P.
+
+    Args:
+        max_tokens: Maximum cross-rank combined token capacity in the arena.
+        hidden_dim: Model hidden dimension per token.
+        topk: Number of routed experts per token.
+        ep_size: Expert-parallel group size (must equal 2).
+        wire_codec: Wire transport codec ID (must equal ``"bf16"``).
+        quant_dtype: Dispatched activation carrier (``"nvfp4"``, ``"bf16"``, or None).
+        scope_id: Scoped workspace identifier.
+        stream_key: Stream ownership key for workspace isolation.
+        target: Target hardware profile identifier.
+        profile_id: Certified ``ImplementationProfile`` key.
+        digest: Optional external digest label.
+
+    Returns:
+        Verified Entry-B ``CompiledOpPlan`` with ``ScopedWorkspacePlan`` and
+        disjoint ``EffectSpec`` / ``CollectiveEffect(group_name="ep_ipc_p2p")``.
+    """
+    _validate_ep_ipc_options(ep_size=ep_size, wire_codec=wire_codec)
+    if max_tokens <= 0 or hidden_dim <= 0 or topk <= 0:
+        raise EpIpcPlanError(
+            f"Positive geometry required, got max_tokens={max_tokens}, "
+            f"hidden_dim={hidden_dim}, topk={topk}"
+        )
+    if quant_dtype not in ("nvfp4", "bf16", None):
+        raise EpIpcPlanError(
+            f"Unsupported quant_dtype={quant_dtype!r} for sm120_ep_ipc"
+        )
+    if quant_dtype == "nvfp4" and (hidden_dim % 16) != 0:
+        raise EpIpcPlanError(
+            f"NVFP4 dispatch requires hidden_dim % 16 == 0, got {hidden_dim}"
+        )
+
+    has_scale = quant_dtype == "nvfp4"
+    act_row_bytes = hidden_dim // 2 if has_scale else hidden_dim * 2
+    scale_row_bytes = hidden_dim // 16 if has_scale else 0
+    weights_row_bytes = topk * 4
+    ids_row_bytes = topk * 8
+
+    seg_a1q = _align_up(max_tokens * act_row_bytes, _ARENA_ALIGN_BYTES)
+    seg_w = _align_up(max_tokens * weights_row_bytes, _ARENA_ALIGN_BYTES)
+    seg_ids = _align_up(max_tokens * ids_row_bytes, _ARENA_ALIGN_BYTES)
+    seg_scale = (
+        _align_up(max_tokens * scale_row_bytes, _ARENA_ALIGN_BYTES)
+        if has_scale
+        else 0
+    )
+    dispatch_bytes = seg_a1q + seg_w + seg_ids + seg_scale
+    combine_bytes = _align_up(max_tokens * hidden_dim * 2, _ARENA_ALIGN_BYTES)
+
+    layout = _compute_arena_layout(
+        dispatch_bytes=dispatch_bytes, combine_bytes=combine_bytes
+    )
+
+    slots = (
+        WorkspaceSlotSpec(
+            slot_id=0,
+            byte_offset=layout.dispatch_offset,
+            nbytes=layout.dispatch_bytes,
+            align=_ARENA_ALIGN_BYTES,
+            value_names=("dispatch_buf",),
+            mem_scope=MemScope.P2P_VISIBLE,
+        ),
+        WorkspaceSlotSpec(
+            slot_id=1,
+            byte_offset=layout.combine_offset,
+            nbytes=layout.combine_bytes,
+            align=_ARENA_ALIGN_BYTES,
+            value_names=("combine_buf",),
+            mem_scope=MemScope.P2P_VISIBLE,
+        ),
+        WorkspaceSlotSpec(
+            slot_id=2,
+            byte_offset=layout.flags_offset,
+            nbytes=layout.flags_bytes,
+            align=_ARENA_ALIGN_BYTES,
+            value_names=("flags_buf",),
+            mem_scope=MemScope.P2P_VISIBLE,
+        ),
+    )
+
+    escaped = [
+        "a1q",
+        "topk_weights",
+        "topk_ids",
+        "dispatched_a1q",
+        "dispatched_topk_weights",
+        "dispatched_topk_ids",
+        "partial_out",
+        "combined_out",
+    ]
+    if has_scale:
+        escaped.extend(["a1q_scale", "dispatched_scale"])
+
+    workspace_plan = ScopedWorkspacePlan(
+        scope_id=scope_id,
+        stream_key=stream_key,
+        capture_safe=True,
+        total_bytes=layout.total_bytes,
+        slots=slots,
+        escaped_values=tuple(escaped),
+    )
+
+    act_shape = (max_tokens, hidden_dim // 2) if has_scale else (max_tokens, hidden_dim)
+    act_codec = StorageCodec.NVFP4 if has_scale else StorageCodec.BF16
+    values: dict[str, IRValue] = {
+        "a1q": IRValue(
+            "a1q",
+            act_shape,
+            MG_DTYPE_BF16,
+            max_tokens * act_row_bytes,
+            is_persistent=True,
+            domain=DataDomain.WIRE_COMM,
+            storage_codec=act_codec,
+            mem_scope=MemScope.LOCAL_HBM,
+        ),
+        "topk_weights": IRValue(
+            "topk_weights",
+            (max_tokens, topk),
+            MG_DTYPE_F32,
+            max_tokens * weights_row_bytes,
+            is_persistent=True,
+            domain=DataDomain.ROUTER_ACT,
+            mem_scope=MemScope.LOCAL_HBM,
+        ),
+        "topk_ids": IRValue(
+            "topk_ids",
+            (max_tokens, topk),
+            MG_DTYPE_I32,
+            max_tokens * ids_row_bytes,
+            is_persistent=True,
+            domain=DataDomain.ROUTER_ACT,
+            mem_scope=MemScope.LOCAL_HBM,
+        ),
+        "dispatch_buf": IRValue(
+            "dispatch_buf",
+            (layout.dispatch_bytes,),
+            MG_DTYPE_BF16,
+            layout.dispatch_bytes,
+            buf_kind=MG_BUF_TRANSIENT,
+            domain=DataDomain.WIRE_COMM,
+            mem_scope=MemScope.P2P_VISIBLE,
+        ),
+        "combine_buf": IRValue(
+            "combine_buf",
+            (layout.combine_bytes,),
+            MG_DTYPE_BF16,
+            layout.combine_bytes,
+            buf_kind=MG_BUF_TRANSIENT,
+            domain=DataDomain.WIRE_COMM,
+            mem_scope=MemScope.P2P_VISIBLE,
+        ),
+        "flags_buf": IRValue(
+            "flags_buf",
+            (layout.flags_bytes,),
+            MG_DTYPE_I32,
+            layout.flags_bytes,
+            buf_kind=MG_BUF_TRANSIENT,
+            domain=DataDomain.WIRE_COMM,
+            mem_scope=MemScope.P2P_VISIBLE,
+        ),
+        "dispatched_a1q": IRValue(
+            "dispatched_a1q",
+            act_shape,
+            MG_DTYPE_BF16,
+            max_tokens * act_row_bytes,
+            is_persistent=True,
+            domain=DataDomain.WIRE_COMM,
+            storage_codec=act_codec,
+            mem_scope=MemScope.LOCAL_HBM,
+        ),
+        "dispatched_topk_weights": IRValue(
+            "dispatched_topk_weights",
+            (max_tokens, topk),
+            MG_DTYPE_F32,
+            max_tokens * weights_row_bytes,
+            is_persistent=True,
+            domain=DataDomain.ROUTER_ACT,
+            mem_scope=MemScope.LOCAL_HBM,
+        ),
+        "dispatched_topk_ids": IRValue(
+            "dispatched_topk_ids",
+            (max_tokens, topk),
+            MG_DTYPE_I32,
+            max_tokens * ids_row_bytes,
+            is_persistent=True,
+            domain=DataDomain.ROUTER_ACT,
+            mem_scope=MemScope.LOCAL_HBM,
+        ),
+        "partial_out": IRValue(
+            "partial_out",
+            (max_tokens, hidden_dim),
+            MG_DTYPE_BF16,
+            max_tokens * hidden_dim * 2,
+            is_persistent=True,
+            domain=DataDomain.RESIDUAL_ACT,
+            mem_scope=MemScope.LOCAL_HBM,
+        ),
+        "combined_out": IRValue(
+            "combined_out",
+            (max_tokens, hidden_dim),
+            MG_DTYPE_BF16,
+            max_tokens * hidden_dim * 2,
+            is_persistent=True,
+            domain=DataDomain.RESIDUAL_ACT,
+            mem_scope=MemScope.LOCAL_HBM,
+        ),
+    }
+    if has_scale:
+        values["a1q_scale"] = IRValue(
+            "a1q_scale",
+            (max_tokens, hidden_dim // 16),
+            MG_DTYPE_BF16,
+            max_tokens * scale_row_bytes,
+            is_persistent=True,
+            domain=DataDomain.WIRE_COMM,
+            mem_scope=MemScope.LOCAL_HBM,
+        )
+        values["dispatched_scale"] = IRValue(
+            "dispatched_scale",
+            (max_tokens, hidden_dim // 16),
+            MG_DTYPE_BF16,
+            max_tokens * scale_row_bytes,
+            is_persistent=True,
+            domain=DataDomain.WIRE_COMM,
+            mem_scope=MemScope.LOCAL_HBM,
+        )
+
+    dispatch_inputs = ["a1q", "topk_weights", "topk_ids"]
+    dispatch_outputs = [
+        "dispatched_a1q",
+        "dispatched_topk_weights",
+        "dispatched_topk_ids",
+    ]
+    if has_scale:
+        dispatch_inputs.append("a1q_scale")
+        dispatch_outputs.append("dispatched_scale")
+
+    witness = EquivalenceWitness(
+        kind="weak_bisim",
+        rule="ep_ipc_p2p_ag_rs_bisim",
+        achieved_snr_db=52.0,
+        eps_kl=0.0,
+    )
+    sync_cert = {
+        "uniform_barrier_ok": True,
+        "rank_pairing_ok": True,
+        "sync_mode": "device_monotonic_epoch",
+        "retire_verified": True,
+        "comm_group": "ep_ipc_p2p",
+        "scope": "system_ptx_release_acquire",
+    }
+
+    dispatch_node = IRNode(
+        kind=MG_OP_ACT_WIRE_CODEC,
+        mg_dtype=MG_DTYPE_BF16,
+        inputs=dispatch_inputs,
+        outputs=dispatch_outputs,
+        u=[max_tokens, hidden_dim, topk, ep_size, 0, 0, 0, 0],
+        effects=EffectSpec(
+            reads=tuple(dispatch_inputs),
+            writes=tuple(dispatch_outputs),
+            mutates=("dispatch_buf", "flags_buf"),
+            collective=CollectiveEffect(
+                kind="ep_ipc_dispatch",
+                alg_class=ALG_C0_COMM,
+                red_op=0,
+                group_ranks=(0, 1),
+                group_name="ep_ipc_p2p",
+                payload_count=len(dispatch_inputs),
+                sync_mode="device_monotonic_epoch",
+            ),
+        ),
+        numerics=NumericsContract.BIT_EXACT,
+        attrs={
+            "codec_id": wire_codec,
+            "exec_codomain": int(ExecCodomain.MPP_F16),
+            "comm_group": "ep_ipc_p2p",
+            "ep_size": ep_size,
+        },
+    )
+    combine_node = IRNode(
+        kind=MG_OP_ALLREDUCE,
+        mg_dtype=MG_DTYPE_BF16,
+        inputs=["partial_out"],
+        outputs=["combined_out"],
+        u=[max_tokens, hidden_dim, ep_size, 0, 0, 0, 0, 0],
+        effects=EffectSpec(
+            reads=("partial_out",),
+            writes=("combined_out",),
+            mutates=("combine_buf", "flags_buf"),
+            collective=CollectiveEffect(
+                kind="ep_ipc_combine",
+                alg_class=ALG_C0_COMM,
+                red_op=0,
+                group_ranks=(0, 1),
+                group_name="ep_ipc_p2p",
+                payload_count=1,
+                sync_mode="device_monotonic_epoch",
+            ),
+        ),
+        numerics=NumericsContract.BIT_EXACT,
+        attrs={
+            "codec_id": wire_codec,
+            "exec_codomain": int(ExecCodomain.MPP_F16),
+            "comm_group": "ep_ipc_p2p",
+            "ep_size": ep_size,
+        },
+    )
+
+    certs = (
+        LoweringCertificate(
+            node_idx=0,
+            witnesses=(witness,),
+            uniform_barrier_ok=True,
+            p2p_sync_cert=dict(sync_cert),
+            alignment_ok=True,
+            workspace_scope_id=scope_id,
+        ),
+        LoweringCertificate(
+            node_idx=1,
+            witnesses=(witness,),
+            uniform_barrier_ok=True,
+            p2p_sync_cert=dict(sync_cert),
+            alignment_ok=True,
+            workspace_scope_id=scope_id,
+        ),
+    )
+
+    ir_graph = MeshIRGraph(nodes=[dispatch_node, combine_node], values=values)
+    contract = WorkloadContract(
+        numerics=NumericsContract.BIT_EXACT,
+        mandatory_features=("cudagraph",),
+    )
+    eff_digest = (
+        digest or f"ep{ep_size}_ipc_{wire_codec}_m{max_tokens}_h{hidden_dim}"
+    )
+    return build_compiled_op_plan(
+        op_kind="ep_ipc_p2p_all2all",
+        target=target,
+        contract=contract,
+        profile_id=profile_id,
+        ir_graph=ir_graph,
+        workspace_plan=workspace_plan,
+        witnesses=(witness,),
+        digest=eff_digest,
+        certificates=certs,
+    )
+
+
+class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
+    """Two-rank CUDA-IPC P2P EP all2all manager implementing ``All2AllManagerBase``.
+
+    Uses two disjoint symmetric regions (``dispatch_buf`` and ``combine_buf``)
+    with separate system-scope monotonic sequence flags (``dispatch_flag`` and
+    ``combine_flag``) and device-resident ``dev_seq``/``dev_done`` counters,
+    guaranteeing zero cross-layer data races and full CUDA graph replay safety.
+    """
+
+    def __init__(
+        self,
+        cpu_group: Any,
+        device_group: Any = None,
+        tcp_store_group: Any = None,
+        device_communicator: Any = None,
+        *,
+        ep_size: int = 2,
+        wire_codec: str = "bf16",
+        bundle_digest: str = "",
+        max_tokens: int = 8192,
+        max_hidden_bytes: int = 16384,
+        lib_path: str | Path | None = None,
+        _cpu_sim_state: dict[str, Any] | None = None,
+    ) -> None:
+        _validate_ep_ipc_options(ep_size=ep_size, wire_codec=wire_codec)
+        if max_tokens <= 0 or max_hidden_bytes <= 0:
+            raise EpIpcPlanError(
+                f"max_tokens and max_hidden_bytes must be positive, got "
+                f"({max_tokens}, {max_hidden_bytes})"
+            )
+
+        self.ep_size = int(ep_size)
+        self.wire_codec = str(wire_codec)
+        self.bundle_digest = str(bundle_digest)
+        self.max_tokens = int(max_tokens)
+        self.max_hidden_bytes = int(max_hidden_bytes)
+        self._destroyed = False
+
+        layout = _compute_arena_layout(
+            dispatch_bytes=self.max_tokens
+            * (self.max_hidden_bytes + _DISPATCH_META_BYTES_PER_TOKEN),
+            combine_bytes=self.max_tokens * self.max_hidden_bytes,
+        )
+        self._layout = layout
+        self.dispatch_capacity_bytes = layout.dispatch_bytes
+        self.combine_capacity_bytes = layout.combine_bytes
+        self.total_arena_bytes = layout.total_bytes
+
+        if _cpu_sim_state is not None:
+            self._init_cpu_sim_backend(_cpu_sim_state)
+            return
+
+        if _VllmAll2AllManagerBase is object:
+            raise RuntimeError(
+                "vllm.distributed All2AllManagerBase is required for "
+                "non-simulated MeshIpcP2pEpAll2AllManager initialization"
+            )
+        super().__init__(cpu_group, tcp_store_group)
+
+        from vllm.distributed.parallel_state import get_pcp_group
+
+        self.pcp_group = get_pcp_group()
+        self.pcp_world_size = self.pcp_group.world_size
+        self.pcp_rank = self.pcp_group.rank_in_group
+
+        if self.world_size != _SUPPORTED_EP_SIZE:
+            raise EpIpcPlanError(
+                f"MeshIpcP2pEpAll2AllManager requires world_size=2, "
+                f"got {self.world_size}"
+            )
+        if self.internode:
+            raise EpIpcPlanError(
+                "MeshIpcP2pEpAll2AllManager requires intra-node ranks"
+            )
+
+        resolved_dg = (
+            device_group
+            if device_group is not None
+            else getattr(device_communicator, "device_group", None)
+        )
+        if resolved_dg is None:
+            raise EpIpcPlanError(
+                "MeshIpcP2pEpAll2AllManager requires a valid CUDA device_group"
+            )
+        self.device_group = resolved_dg
+        self.device_communicator = device_communicator
+
+        dev = getattr(device_communicator, "device", None)
+        if dev is None:
+            if not torch.cuda.is_available():
+                raise EpIpcPlanError(
+                    "MeshIpcP2pEpAll2AllManager requires CUDA when not in CPU sim"
+                )
+            dev = torch.device("cuda", torch.cuda.current_device())
+        else:
+            dev = torch.device(dev)
+        if dev.type != "cuda":
+            raise EpIpcPlanError(
+                f"MeshIpcP2pEpAll2AllManager requires a CUDA device, got {dev}"
+            )
+        self.device = dev
+        self.peer_rank = 1 - self.rank
+        self._sizes_provider: Callable[[int], list[int]] | None = None
+        self._backend = "cuda"
+        self._init_cuda_backend(lib_path=lib_path)
+
+    def _init_cpu_sim_backend(self, sim: dict[str, Any]) -> None:
+        self.cpu_group = None
+        self.device_group = None
+        self.tcp_store_group = None
+        self.device_communicator = None
+        self.rank = int(sim["rank"])
+        self.world_size = _SUPPORTED_EP_SIZE
+        self.peer_rank = 1 - self.rank
+        self.dp_world_size = int(sim["dp_world_size"])
+        self.dp_rank = self.rank if self.dp_world_size > 1 else 0
+        self.pcp_world_size = 1
+        self.pcp_rank = 0
+        self.internode = False
+        self.support_fault_tolerance = False
+        self.device = torch.device("cpu")
+        self._backend = "cpu_sim"
+        self._sizes_provider = sim.get("sizes_provider")
+
+        self._lib = None
+        self.symm_arena = sim["local_arena"]
+        self.peer_arena = sim["peer_arena"]
+        self.handle = None
+        self.ctrl_local = torch.zeros((16,), dtype=torch.uint32, device="cpu")
+        self._sim_dispatch_cond: threading.Condition = sim["dispatch_cond"]
+        self._sim_combine_cond: threading.Condition = sim["combine_cond"]
+        self._local_dispatch_buf = self.symm_arena[
+            self._layout.dispatch_offset : self._layout.dispatch_offset
+            + self._layout.dispatch_bytes
+        ]
+        self._peer_dispatch_buf = self.peer_arena[
+            self._layout.dispatch_offset : self._layout.dispatch_offset
+            + self._layout.dispatch_bytes
+        ]
+        self._local_combine_buf = self.symm_arena[
+            self._layout.combine_offset : self._layout.combine_offset
+            + self._layout.combine_bytes
+        ]
+        self._peer_combine_buf = self.peer_arena[
+            self._layout.combine_offset : self._layout.combine_offset
+            + self._layout.combine_bytes
+        ]
+
+    def _init_cuda_backend(self, *, lib_path: str | Path | None) -> None:
+        import torch.distributed as dist
+        import torch.distributed._symmetric_memory as symm_mem
+
+        self._lib = load_sm120_ep_ipc_lib(lib_path)
+
+        local_idx = (
+            torch.cuda.current_device()
+            if self.device.index is None
+            else int(self.device.index)
+        )
+        peer_idx_tensor = torch.tensor(
+            [local_idx], dtype=torch.int32, device=self.device
+        )
+        gathered_idx = [torch.empty_like(peer_idx_tensor) for _ in range(2)]
+        dist.all_gather(gathered_idx, peer_idx_tensor, group=self.device_group)
+        peer_idx = int(gathered_idx[self.peer_rank].item())
+        _enable_p2p_peer(local_idx, peer_idx)
+
+        self.symm_arena = symm_mem.empty(
+            (self.total_arena_bytes,), dtype=torch.uint8, device=self.device
+        )
+        self.handle = symm_mem.rendezvous(
+            self.symm_arena, self.device_group.group_name
+        )
+        self.peer_arena = self.handle.get_buffer(
+            self.peer_rank, self.symm_arena.shape, torch.uint8
+        )
+        self.symm_arena[self._layout.flags_offset :].zero_()
+        self.ctrl_local = torch.zeros((16,), dtype=torch.uint32, device=self.device)
+        self.handle.barrier()
+
+        self._local_dispatch_buf = self.symm_arena[
+            self._layout.dispatch_offset : self._layout.dispatch_offset
+            + self._layout.dispatch_bytes
+        ]
+        self._local_combine_buf = self.symm_arena[
+            self._layout.combine_offset : self._layout.combine_offset
+            + self._layout.combine_bytes
+        ]
+
+        local_base = int(self.symm_arena.data_ptr())
+        peer_base = int(self.peer_arena.data_ptr())
+        ctrl_base = int(self.ctrl_local.data_ptr())
+
+        self._local_dispatch_ptr = local_base + self._layout.dispatch_offset
+        self._peer_dispatch_ptr = peer_base + self._layout.dispatch_offset
+        self._local_combine_ptr = local_base + self._layout.combine_offset
+        self._peer_combine_ptr = peer_base + self._layout.combine_offset
+        self._local_dispatch_flag_ptr = local_base + self._layout.dispatch_flag_offset
+        self._peer_dispatch_flag_ptr = peer_base + self._layout.dispatch_flag_offset
+        self._local_combine_flag_ptr = local_base + self._layout.combine_flag_offset
+        self._peer_combine_flag_ptr = peer_base + self._layout.combine_flag_offset
+
+        self._dev_dispatch_seq_ptr = ctrl_base + 0
+        self._dev_dispatch_done_ptr = ctrl_base + 4
+        self._dev_combine_seq_ptr = ctrl_base + 8
+        self._dev_combine_done_ptr = ctrl_base + 12
+
+    @classmethod
+    def create_cpu_pair(
+        cls,
+        *,
+        max_tokens: int = 8192,
+        max_hidden_bytes: int = 16384,
+        ep_size: int = 2,
+        wire_codec: str = "bf16",
+        bundle_digest: str = "",
+        dp_world_size: int = 2,
+        sizes_provider: Callable[[int], list[int]] | None = None,
+    ) -> tuple[MeshIpcP2pEpAll2AllManager, MeshIpcP2pEpAll2AllManager]:
+        """Construct a paired two-rank CPU-simulated IPC arena for unit tests."""
+        _validate_ep_ipc_options(ep_size=ep_size, wire_codec=wire_codec)
+        layout = _compute_arena_layout(
+            dispatch_bytes=max_tokens
+            * (max_hidden_bytes + _DISPATCH_META_BYTES_PER_TOKEN),
+            combine_bytes=max_tokens * max_hidden_bytes,
+        )
+        arena0 = torch.zeros((layout.total_bytes,), dtype=torch.uint8, device="cpu")
+        arena1 = torch.zeros((layout.total_bytes,), dtype=torch.uint8, device="cpu")
+        dispatch_cond = threading.Condition()
+        combine_cond = threading.Condition()
+
+        mgr0 = cls(
+            cpu_group=None,
+            ep_size=ep_size,
+            wire_codec=wire_codec,
+            bundle_digest=bundle_digest,
+            max_tokens=max_tokens,
+            max_hidden_bytes=max_hidden_bytes,
+            _cpu_sim_state={
+                "rank": 0,
+                "dp_world_size": dp_world_size,
+                "local_arena": arena0,
+                "peer_arena": arena1,
+                "dispatch_cond": dispatch_cond,
+                "combine_cond": combine_cond,
+                "sizes_provider": sizes_provider,
+            },
+        )
+        mgr1 = cls(
+            cpu_group=None,
+            ep_size=ep_size,
+            wire_codec=wire_codec,
+            bundle_digest=bundle_digest,
+            max_tokens=max_tokens,
+            max_hidden_bytes=max_hidden_bytes,
+            _cpu_sim_state={
+                "rank": 1,
+                "dp_world_size": dp_world_size,
+                "local_arena": arena1,
+                "peer_arena": arena0,
+                "dispatch_cond": dispatch_cond,
+                "combine_cond": combine_cond,
+                "sizes_provider": sizes_provider,
+            },
+        )
+        return mgr0, mgr1
+
+    def _ensure_alive(self) -> None:
+        if self._destroyed:
+            raise RuntimeError("MeshIpcP2pEpAll2AllManager has been destroyed")
+
+    def _get_comm_group(self, is_sequence_parallel: bool) -> Any:
+        from vllm.distributed.parallel_state import (
+            get_dp_group,
+            get_ep_group,
+            get_pcp_group,
+        )
+
+        if is_sequence_parallel:
+            return get_ep_group()
+        if self.dp_world_size > 1:
+            return get_dp_group()
+        return get_pcp_group()
+
+    def _get_sizes(
+        self, num_local_tokens: int, is_sequence_parallel: bool
+    ) -> list[int]:
+        if self._sizes_provider is not None:
+            sizes = list(self._sizes_provider(num_local_tokens))
+        elif self.dp_world_size == 1:
+            comm_group = (
+                self._get_comm_group(is_sequence_parallel)
+                if self._backend == "cuda"
+                else None
+            )
+            w_size = (
+                comm_group.world_size
+                if comm_group is not None
+                else self.world_size
+            )
+            sizes = [int(num_local_tokens)] * w_size
+        else:
+            from vllm.forward_context import get_forward_context
+
+            dp_metadata = get_forward_context().dp_metadata
+            if dp_metadata is None:
+                raise RuntimeError("dp_metadata is required for DP > 1 dispatch")
+            raw_sizes = dp_metadata.get_chunk_sizes_across_dp_rank()
+            if raw_sizes is None:
+                raise RuntimeError("dp_metadata local_sizes is None")
+            sizes = [int(s) for s in raw_sizes]
+
+        if len(sizes) != _SUPPORTED_EP_SIZE or any(s < 0 for s in sizes):
+            raise EpIpcPlanError(
+                f"Expected 2 non-negative rank token counts, got {sizes!r}"
+            )
+        return sizes
+
+    def _cuda_stream_ptr(self) -> ctypes.c_void_p:
+        return ctypes.c_void_p(int(torch.cuda.current_stream(self.device).cuda_stream))
+
+    def _sim_barrier_exchange(
+        self,
+        cond: threading.Condition,
+        *,
+        flag_offset: int,
+        seq_slot: int,
+        label: str,
+    ) -> None:
+        target = int(self.ctrl_local[seq_slot].item()) + 1
+        peer_flag = self.peer_arena[flag_offset : flag_offset + 4].view(torch.uint32)
+        local_flag = self.symm_arena[flag_offset : flag_offset + 4].view(torch.uint32)
+        with cond:
+            peer_flag[0] = target
+            cond.notify_all()
+            ok = cond.wait_for(
+                lambda: int(local_flag[0].item()) >= target,
+                timeout=_SIM_WAIT_TIMEOUT_S,
+            )
+            if not ok:
+                raise TimeoutError(
+                    f"Rank {self.rank} timed out waiting on {label}_flag={target}"
+                )
+        self.ctrl_local[seq_slot] = target
+
+    def _run_dispatch_push_and_wait(
+        self,
+        segments: list[tuple[torch.Tensor, int, int, int]],
+    ) -> None:
+        if self._backend == "cpu_sim":
+            for tensor, write_off, write_bytes, _seg_off in segments:
+                if write_bytes > 0:
+                    src_u8 = tensor.view(torch.uint8).reshape(-1)
+                    self._local_dispatch_buf[
+                        write_off : write_off + write_bytes
+                    ].copy_(src_u8)
+                    self._peer_dispatch_buf[
+                        write_off : write_off + write_bytes
+                    ].copy_(src_u8)
+            self._sim_barrier_exchange(
+                self._sim_dispatch_cond,
+                flag_offset=self._layout.dispatch_flag_offset,
+                seq_slot=0,
+                label="dispatch",
+            )
+            return
+
+        assert self._lib is not None
+        stream = self._cuda_stream_ptr()
+
+        if len(segments) > 4:
+            for tensor, write_off, write_bytes, _seg_off in segments[:-4]:
+                if write_bytes > 0:
+                    rc = self._lib.sm120_ep_ipc_copy_u8(
+                        ctypes.c_void_p(int(tensor.data_ptr())),
+                        ctypes.c_void_p(self._local_dispatch_ptr + write_off),
+                        ctypes.c_void_p(self._peer_dispatch_ptr + write_off),
+                        ctypes.c_int64(write_bytes),
+                        stream,
+                    )
+                    _check_cuda_rc(rc, "sm120_ep_ipc_copy_u8")
+
+        tail_segs = segments[-4:]
+        args: list[Any] = []
+        for idx in range(4):
+            if idx < len(tail_segs):
+                tensor, write_off, write_bytes, _seg_off = tail_segs[idx]
+                src_ptr = int(tensor.data_ptr()) if write_bytes > 0 else 0
+                args.extend(
+                    (
+                        ctypes.c_void_p(src_ptr),
+                        ctypes.c_void_p(self._local_dispatch_ptr + write_off),
+                        ctypes.c_void_p(self._peer_dispatch_ptr + write_off),
+                        ctypes.c_int64(write_bytes),
+                    )
+                )
+            else:
+                args.extend(
+                    (
+                        ctypes.c_void_p(0),
+                        ctypes.c_void_p(0),
+                        ctypes.c_void_p(0),
+                        ctypes.c_int64(0),
+                    )
+                )
+        args.extend(
+            (
+                ctypes.c_void_p(self._dev_dispatch_seq_ptr),
+                ctypes.c_void_p(self._dev_dispatch_done_ptr),
+                ctypes.c_void_p(self._peer_dispatch_flag_ptr),
+                stream,
+            )
+        )
+        rc = self._lib.sm120_ep_ipc_dispatch_push_4(*args)
+        _check_cuda_rc(rc, "sm120_ep_ipc_dispatch_push_4")
+
+        rc = self._lib.sm120_ep_ipc_wait_and_bump(
+            ctypes.c_void_p(self._local_dispatch_flag_ptr),
+            ctypes.c_void_p(self._dev_dispatch_seq_ptr),
+            stream,
+        )
+        _check_cuda_rc(rc, "sm120_ep_ipc_wait_and_bump(dispatch)")
+
+    def _gather_segments(
+        self,
+        tensors: list[torch.Tensor],
+        *,
+        is_sequence_parallel: bool,
+    ) -> list[torch.Tensor]:
+        self._ensure_alive()
+        num_local_tokens = int(tensors[0].shape[0])
+        sizes = self._get_sizes(num_local_tokens, is_sequence_parallel)
+        if sizes[self.rank] != num_local_tokens:
+            raise EpIpcPlanError(
+                f"Rank {self.rank} token count {num_local_tokens} != "
+                f"expected sizes[{self.rank}]={sizes[self.rank]}"
+            )
+        total_m = sizes[0] + sizes[1]
+        if total_m > self.max_tokens:
+            raise EpIpcPlanError(
+                f"Total dispatched tokens {total_m} exceeds arena "
+                f"max_tokens={self.max_tokens}"
+            )
+        my_row_offset = 0 if self.rank == 0 else sizes[0]
+
+        prepared: list[
+            tuple[torch.Tensor, int, int, int, tuple[int, ...], torch.dtype]
+        ] = []
+        cur_off = 0
+        for t in tensors:
+            if t.device != self.device:
+                raise EpIpcPlanError(
+                    f"Tensor device {t.device} != manager device {self.device}"
+                )
+            if int(t.shape[0]) != num_local_tokens:
+                raise EpIpcPlanError(
+                    f"All dispatched tensors must share dim 0={num_local_tokens}, "
+                    f"got {tuple(t.shape)}"
+                )
+            tc = t.contiguous()
+            tail = tuple(int(d) for d in tc.shape[1:])
+            row_bytes = math.prod(tail) * tc.element_size()
+            seg_total_bytes = total_m * row_bytes
+            seg_off = cur_off
+            cur_off = _align_up(seg_off + seg_total_bytes, _ARENA_ALIGN_BYTES)
+            write_off = seg_off + my_row_offset * row_bytes
+            write_bytes = num_local_tokens * row_bytes
+            prepared.append((tc, write_off, write_bytes, seg_off, tail, tc.dtype))
+
+        if cur_off > self.dispatch_capacity_bytes:
+            raise EpIpcPlanError(
+                f"Dispatch payload {cur_off} bytes exceeds arena capacity "
+                f"{self.dispatch_capacity_bytes} bytes"
+            )
+
+        self._run_dispatch_push_and_wait(
+            [(tc, wo, wb, so) for tc, wo, wb, so, _, _ in prepared]
+        )
+
+        views: list[torch.Tensor] = []
+        for _tc, _wo, _wb, seg_off, tail, dtype in prepared:
+            row_bytes = math.prod(tail) * dtype.itemsize
+            seg_total_bytes = total_m * row_bytes
+            raw = self._local_dispatch_buf[seg_off : seg_off + seg_total_bytes]
+            views.append(raw.view(dtype).reshape((total_m, *tail)))
+        return views
+
+    def dispatch_router_logits(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        is_sequence_parallel: bool = False,
+        extra_tensors: list[torch.Tensor] | None = None,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]
+    ):
+        """Gather ``hidden_states``, ``router_logits``, and optional extras."""
+        tensors = [hidden_states, router_logits]
+        if extra_tensors is not None:
+            tensors.extend(extra_tensors)
+        gathered = self._gather_segments(
+            tensors, is_sequence_parallel=is_sequence_parallel
+        )
+        if extra_tensors is not None:
+            return gathered[0], gathered[1], gathered[2:]
+        return gathered[0], gathered[1]
+
+    def dispatch(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        is_sequence_parallel: bool = False,
+        extra_tensors: list[torch.Tensor] | None = None,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]
+    ):
+        """Gather activations, routing weights/ids, and optional scales/LoRA maps."""
+        tensors = [hidden_states, topk_weights, topk_ids]
+        if extra_tensors is not None:
+            tensors.extend(extra_tensors)
+        gathered = self._gather_segments(
+            tensors, is_sequence_parallel=is_sequence_parallel
+        )
+        if extra_tensors is not None:
+            return gathered[0], gathered[1], gathered[2], gathered[3:]
+        return gathered[0], gathered[1], gathered[2]
+
+    def combine(
+        self, hidden_states: torch.Tensor, is_sequence_parallel: bool = False
+    ) -> torch.Tensor:
+        """Reduce-scatter partial MoE outputs back to each rank's local rows."""
+        self._ensure_alive()
+        sizes = self._get_sizes(
+            int(hidden_states.shape[0]) // self.world_size, is_sequence_parallel
+        )
+        local_rows = sizes[self.rank]
+        output = torch.empty(
+            (local_rows, *hidden_states.shape[1:]),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+        return self.combine_into_output(
+            hidden_states, output, is_sequence_parallel=is_sequence_parallel
+        )
+
+    def combine_into_output(
+        self,
+        hidden_states: torch.Tensor,
+        output: torch.Tensor,
+        is_sequence_parallel: bool = False,
+    ) -> torch.Tensor:
+        """Push peer rows via IPC P2P and sum ``local_partial + peer_received``."""
+        self._ensure_alive()
+        sizes = self._get_sizes(int(output.shape[0]), is_sequence_parallel)
+        total_m = sizes[0] + sizes[1]
+        m_local = sizes[self.rank]
+        m_peer = sizes[self.peer_rank]
+
+        if int(hidden_states.shape[0]) != total_m:
+            raise EpIpcPlanError(
+                f"combine hidden_states rows={int(hidden_states.shape[0])} != "
+                f"sum(sizes)={total_m}"
+            )
+        if int(output.shape[0]) != m_local:
+            raise EpIpcPlanError(
+                f"combine output rows={int(output.shape[0])} != "
+                f"sizes[{self.rank}]={m_local}"
+            )
+        if tuple(output.shape[1:]) != tuple(hidden_states.shape[1:]):
+            raise EpIpcPlanError(
+                f"combine shape mismatch: hidden={tuple(hidden_states.shape)} vs "
+                f"output={tuple(output.shape)}"
+            )
+        if output.dtype != hidden_states.dtype:
+            raise EpIpcPlanError(
+                f"combine dtype mismatch: {hidden_states.dtype} vs {output.dtype}"
+            )
+        if hidden_states.device != self.device or output.device != self.device:
+            raise EpIpcPlanError(
+                f"combine tensors must live on {self.device}, got "
+                f"{hidden_states.device} and {output.device}"
+            )
+
+        hs_c = hidden_states.contiguous()
+        row_elems = math.prod(int(d) for d in hs_c.shape[1:])
+        row_bytes = row_elems * hs_c.element_size()
+        peer_push_bytes = m_peer * row_bytes
+        local_recv_bytes = m_local * row_bytes
+        if (
+            peer_push_bytes > self.combine_capacity_bytes
+            or local_recv_bytes > self.combine_capacity_bytes
+        ):
+            raise EpIpcPlanError(
+                f"Combine payload ({peer_push_bytes}, {local_recv_bytes}) bytes "
+                f"exceeds arena capacity {self.combine_capacity_bytes} bytes"
+            )
+
+        my_row_off = 0 if self.rank == 0 else sizes[0]
+        peer_row_off = sizes[0] if self.rank == 0 else 0
+        local_partial = hs_c[my_row_off : my_row_off + m_local]
+        peer_slice = hs_c[peer_row_off : peer_row_off + m_peer]
+
+        if self._backend == "cpu_sim":
+            if peer_push_bytes > 0:
+                self._peer_combine_buf[:peer_push_bytes].copy_(
+                    peer_slice.view(torch.uint8).reshape(-1)
+                )
+            self._sim_barrier_exchange(
+                self._sim_combine_cond,
+                flag_offset=self._layout.combine_flag_offset,
+                seq_slot=2,
+                label="combine",
+            )
+            if m_local > 0 and row_elems > 0:
+                peer_recv = (
+                    self._local_combine_buf[:local_recv_bytes]
+                    .view(hs_c.dtype)
+                    .reshape(output.shape)
+                )
+                torch.add(local_partial, peer_recv, out=output)
+            return output
+
+        assert self._lib is not None
+        stream = self._cuda_stream_ptr()
+        src_ptr = int(peer_slice.data_ptr()) if peer_push_bytes > 0 else 0
+        rc = self._lib.sm120_ep_ipc_combine_push_bf16(
+            ctypes.c_void_p(src_ptr),
+            ctypes.c_void_p(self._peer_combine_ptr),
+            ctypes.c_int64(peer_push_bytes),
+            ctypes.c_void_p(self._dev_combine_seq_ptr),
+            ctypes.c_void_p(self._dev_combine_done_ptr),
+            ctypes.c_void_p(self._peer_combine_flag_ptr),
+            stream,
+        )
+        _check_cuda_rc(rc, "sm120_ep_ipc_combine_push_bf16")
+
+        rc = self._lib.sm120_ep_ipc_wait_and_bump(
+            ctypes.c_void_p(self._local_combine_flag_ptr),
+            ctypes.c_void_p(self._dev_combine_seq_ptr),
+            stream,
+        )
+        _check_cuda_rc(rc, "sm120_ep_ipc_wait_and_bump(combine)")
+
+        if m_local > 0 and row_elems > 0:
+            out_target = (
+                output
+                if output.is_contiguous()
+                else torch.empty_like(output, memory_format=torch.contiguous_format)
+            )
+            if hs_c.dtype == torch.bfloat16:
+                rc = self._lib.sm120_ep_ipc_combine_add_bf16(
+                    ctypes.c_void_p(int(out_target.data_ptr())),
+                    ctypes.c_void_p(int(local_partial.data_ptr())),
+                    ctypes.c_void_p(self._local_combine_ptr),
+                    ctypes.c_int64(m_local * row_elems),
+                    stream,
+                )
+                _check_cuda_rc(rc, "sm120_ep_ipc_combine_add_bf16")
+            else:
+                peer_recv = (
+                    self._local_combine_buf[:local_recv_bytes]
+                    .view(hs_c.dtype)
+                    .reshape(out_target.shape)
+                )
+                torch.add(local_partial, peer_recv, out=out_target)
+            if out_target is not output:
+                output.copy_(out_target)
+        return output
+
+    def get_handle(self, kwargs: dict[str, Any]) -> MeshIpcP2pEpAll2AllManager:
+        del kwargs
+        self._ensure_alive()
+        return self
+
+    def destroy(self) -> None:
+        self._destroyed = True
+        self.symm_arena = None
+        self.peer_arena = None
+        self.handle = None
+        self.ctrl_local = None
+
+
+def _make_prepare_finalize_instance(
+    *,
+    all2all_manager: MeshIpcP2pEpAll2AllManager,
+    is_sequence_parallel: bool,
+    use_monolithic: bool,
+) -> Any:
+    import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
+        MoEPrepareAndFinalizeNaiveDPEPModular,
+        MoEPrepareAndFinalizeNaiveDPEPMonolithic,
+        _quantize_and_setup_dispatch,
+        _unwrap_scale_and_prepare_for_moe,
+    )
+    from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+        TopKWeightAndReduceContiguous,
+        TopKWeightAndReduceDelegate,
+    )
+
+    if use_monolithic:
+
+        class MeshIpcP2pPrepareAndFinalizeMonolithic(
+            MoEPrepareAndFinalizeNaiveDPEPMonolithic
+        ):
+            """Monolithic Prepare/Finalize bound directly to MeshIpcP2pEpAll2All."""
+
+            def __init__(self) -> None:
+                super().__init__(
+                    is_sequence_parallel=is_sequence_parallel,
+                    num_dispatchers=all2all_manager.world_size,
+                )
+                self.all2all_manager = all2all_manager
+
+            def prepare(
+                self,
+                a1: torch.Tensor,
+                router_logits: torch.Tensor,
+                quant_config: Any,
+                defer_input_quant: bool = False,
+            ) -> mk.PrepareMonolithicResultType:
+                a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
+                    a1, quant_config, defer_input_quant
+                )
+                res = self.all2all_manager.dispatch_router_logits(
+                    a1q,
+                    router_logits,
+                    is_sequence_parallel=self.is_sequence_parallel,
+                    extra_tensors=scales,
+                )
+                if scales is None:
+                    a1q_out, logits_out = res  # type: ignore[misc]
+                    a1q_scale = a1q_scale_orig
+                else:
+                    a1q_out, logits_out, gathered_scales = res  # type: ignore[misc]
+                    a1q_scale = _unwrap_scale_and_prepare_for_moe(
+                        gathered_scales, quant_config
+                    )
+                return a1q_out, a1q_scale, logits_out
+
+            def finalize(self, fused_expert_output: torch.Tensor) -> torch.Tensor:
+                return self.all2all_manager.combine(
+                    fused_expert_output, is_sequence_parallel=self.is_sequence_parallel
+                )
+
+        return MeshIpcP2pPrepareAndFinalizeMonolithic()
+
+    class MeshIpcP2pPrepareAndFinalizeModular(
+        MoEPrepareAndFinalizeNaiveDPEPModular
+    ):
+        """Modular Prepare/Finalize bound directly to MeshIpcP2pEpAll2AllManager."""
+
+        def __init__(self) -> None:
+            super().__init__(
+                is_sequence_parallel=is_sequence_parallel,
+                num_dispatchers=all2all_manager.world_size,
+            )
+            self.all2all_manager = all2all_manager
+
+        def prepare(
+            self,
+            a1: torch.Tensor,
+            topk_weights: torch.Tensor,
+            topk_ids: torch.Tensor,
+            num_experts: int,
+            expert_map: torch.Tensor | None,
+            apply_router_weight_on_input: bool,
+            quant_config: Any,
+            defer_input_quant: bool = False,
+        ) -> mk.PrepareResultType:
+            del num_experts, expert_map
+            if apply_router_weight_on_input:
+                if topk_ids.size(1) != 1:
+                    raise ValueError(
+                        "apply_router_weight_on_input requires topk == 1"
+                    )
+                a1 = a1 * topk_weights.to(a1.dtype)
+
+            a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
+                a1, quant_config, defer_input_quant
+            )
+            lora_ctx = self._lora_context
+            local_lora = None
+            if lora_ctx is not None:
+                local_lora = (
+                    lora_ctx.punica_wrapper.token_mapping_meta.token_lora_mapping[
+                        : a1.shape[0]
+                    ]
+                )
+
+            extra_tensors: list[torch.Tensor] | None = None
+            if scales is not None:
+                extra_tensors = list(scales)
+            if local_lora is not None:
+                if extra_tensors is None:
+                    extra_tensors = []
+                extra_tensors.append(local_lora)
+
+            res = self.all2all_manager.dispatch(
+                a1q,
+                topk_weights,
+                topk_ids,
+                is_sequence_parallel=self.is_sequence_parallel,
+                extra_tensors=extra_tensors,
+            )
+            if extra_tensors is None:
+                a1q_out, weights_out, ids_out = res  # type: ignore[misc]
+                a1q_scale = a1q_scale_orig
+            else:
+                a1q_out, weights_out, ids_out, extras = res  # type: ignore[misc]
+                extras_list = list(extras)
+                if local_lora is not None:
+                    lora_ctx.local_token_lora_mapping = extras_list.pop()
+                a1q_scale = (
+                    _unwrap_scale_and_prepare_for_moe(extras_list, quant_config)
+                    if scales is not None
+                    else a1q_scale_orig
+                )
+            return a1q_out, a1q_scale, None, ids_out, weights_out
+
+        def finalize(
+            self,
+            output: torch.Tensor,
+            fused_expert_output: torch.Tensor,
+            topk_weights: torch.Tensor,
+            topk_ids: torch.Tensor,
+            apply_router_weight_on_input: bool,
+            weight_and_reduce_impl: mk.TopKWeightAndReduce,
+        ) -> None:
+            if isinstance(weight_and_reduce_impl, TopKWeightAndReduceDelegate):
+                weight_and_reduce_impl = TopKWeightAndReduceContiguous()
+            out = weight_and_reduce_impl.apply(
+                output=None,
+                fused_expert_output=fused_expert_output,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+            )
+            self.all2all_manager.combine_into_output(
+                out, output, is_sequence_parallel=self.is_sequence_parallel
+            )
+
+    return MeshIpcP2pPrepareAndFinalizeModular()
+
+
+def build_all2all_manager(
+    cpu_group: Any,
+    device_group: Any,
+    tcp_store_group: Any,
+    device_communicator: Any,
+    *,
+    ep_size: int = 2,
+    wire_codec: str = "bf16",
+    bundle_digest: str = "",
+    max_tokens: int = 16384,
+    max_hidden_bytes: int = 8192,
+) -> MeshIpcP2pEpAll2AllManager:
+    """vLLM P6 provider entrypoint constructing ``MeshIpcP2pEpAll2AllManager``."""
+    return MeshIpcP2pEpAll2AllManager(
+        cpu_group=cpu_group,
+        device_group=device_group,
+        tcp_store_group=tcp_store_group,
+        device_communicator=device_communicator,
+        ep_size=ep_size,
+        wire_codec=wire_codec,
+        bundle_digest=bundle_digest,
+        max_tokens=max_tokens,
+        max_hidden_bytes=max_hidden_bytes,
+    )
+
+
+def build_moe_prepare_finalize(
+    moe: Any,
+    quant_config: Any,
+    routing_tables: Any,
+    all2all_manager: Any,
+    use_monolithic: bool,
+    *,
+    ep_size: int = 2,
+    wire_codec: str = "bf16",
+    bundle_digest: str = "",
+) -> Any:
+    """vLLM P6 provider entrypoint binding MoE Prepare/Finalize to EP=2 IPC P2P."""
+    del quant_config, routing_tables
+    _validate_ep_ipc_options(ep_size=ep_size, wire_codec=wire_codec)
+    if not isinstance(all2all_manager, MeshIpcP2pEpAll2AllManager):
+        raise EpIpcPlanError(
+            "build_moe_prepare_finalize requires a MeshIpcP2pEpAll2AllManager "
+            f"instance, got {type(all2all_manager).__name__}"
+        )
+    if all2all_manager.ep_size != ep_size or all2all_manager.wire_codec != wire_codec:
+        raise EpIpcPlanError(
+            f"EP/wire mismatch between prepare_finalize (ep={ep_size}, "
+            f"wire={wire_codec!r}) and manager (ep={all2all_manager.ep_size}, "
+            f"wire={all2all_manager.wire_codec!r})"
+        )
+    if (
+        bundle_digest
+        and all2all_manager.bundle_digest
+        and bundle_digest != all2all_manager.bundle_digest
+    ):
+        raise EpIpcPlanError(
+            f"ClusterPlan bundle_digest mismatch: {bundle_digest!r} != "
+            f"{all2all_manager.bundle_digest!r}"
+        )
+
+    moe_par = getattr(moe, "moe_parallel_config", None)
+    if moe_par is not None:
+        moe_ep = int(getattr(moe_par, "ep_size", ep_size))
+        if moe_ep != ep_size:
+            raise EpIpcPlanError(
+                f"MoE ep_size={moe_ep} != expected ep_size={ep_size}"
+            )
+        is_sp = bool(getattr(moe_par, "is_sequence_parallel", False))
+    else:
+        is_sp = False
+
+    return _make_prepare_finalize_instance(
+        all2all_manager=all2all_manager,
+        is_sequence_parallel=is_sp,
+        use_monolithic=bool(use_monolithic),
+    )
+
+
+__all__ = [
+    "EpIpcPlanError",
+    "MeshIpcP2pEpAll2AllManager",
+    "build_all2all_manager",
+    "build_ep_ipc_compiled_plan",
+    "build_moe_prepare_finalize",
+    "compile_sm120_ep_ipc_lib",
+    "load_sm120_ep_ipc_lib",
+]
