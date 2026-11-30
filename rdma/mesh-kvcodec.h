@@ -298,7 +298,7 @@ struct MgSpecTreePlanDesc {
   uint32_t b_lanes;
   uint32_t k_max;
   uint32_t k_draft;
-  uint32_t k_verify_lin;
+  int32_t  k_verify_lin;    // >= 0: fixed linear k; < 0: compute Adaptive-K choose_verify_k ON GPU!
   uint32_t rem;
   uint32_t bucket_mask;     // bit v set if verify_v exists (e.g. (1<<3)|(1<<5)|(1<<8))
   uint32_t enable_tree;
@@ -307,6 +307,10 @@ struct MgSpecTreePlanDesc {
   float    branch_p1_thresh;
   float    branch_p2_min;
   float    flat_p12_thresh;
+  float    ema_dec_ms;
+  uint32_t num_buckets;
+  uint32_t bucket_vl[4];
+  float    bucket_ver_ms[4];
 };
 
 struct MgKvTreeCompactDesc {
@@ -590,7 +594,7 @@ struct MgSpecTreePlanDesc {
   uint  b_lanes;
   uint  k_max;
   uint  k_draft;
-  uint  k_verify_lin;
+  int   k_verify_lin;
   uint  rem;
   uint  bucket_mask;
   uint  enable_tree;
@@ -599,6 +603,10 @@ struct MgSpecTreePlanDesc {
   float branch_p1_thresh;
   float branch_p2_min;
   float flat_p12_thresh;
+  float ema_dec_ms;
+  uint  num_buckets;
+  uint  bucket_vl[4];
+  float bucket_ver_ms[4];
 };
 
 struct MgKvTreeCompactDesc {
@@ -4697,7 +4705,31 @@ inline float mg_load_logit(const device uchar* buf, ulong idx, bool is_f32) {
   }
 
   if (!built_tree) {
-    uint kv = min(d.k_verify_lin, d.k_draft);
+    uint kv = 0u;
+    if (d.k_verify_lin >= 0) {
+      kv = min(uint(d.k_verify_lin), d.k_draft);
+    } else {
+      // Adaptive-K choose_verify_k directly ON GPU inside draft_blk's SINGLE CB!
+      float best_rate = 1.0f / max(d.ema_dec_ms, 0.1f);
+      uint best_k = 0u;
+      for (uint bi = 0u; bi < d.num_buckets && bi < 4u; ++bi) {
+        uint k = d.bucket_vl[bi] - 1u;
+        if (k > d.k_draft || k >= d.rem) continue;
+        float etok = 1.0f;
+        float prod = 1.0f;
+        for (uint j = 0u; j < k; ++j) {
+          float p = clamp(tree_probs[j * 8u], 0.01f, 0.995f);
+          prod *= p;
+          etok += prod;
+        }
+        float rate = etok / max(d.bucket_ver_ms[bi], 0.1f);
+        if (rate > best_rate) {
+          best_rate = rate;
+          best_k = k;
+        }
+      }
+      kv = best_k;
+    }
     uint vl = (kv == 0u) ? 1u : (kv + 1u);
     ctrl->step_ver_len = int(vl);
     ctrl->k_verify = int(kv);

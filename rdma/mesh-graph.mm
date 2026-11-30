@@ -10995,7 +10995,7 @@ int mesh_spec_session_generate(mesh_spec_session_t *s,
               *static_cast<float *>(blk->bufs[s->cfg.blk_buf_temp].host_ptr) = std::max(0.0f, temperature);
             }
 
-            // First run draft_blk (single CB); if fixed_k >= 0 we fuse mg_spec_tree_plan into the SAME CB!
+            // Single-CB draft_blk + GPU Adaptive-K choose_verify_k + GPU mg_spec_tree_plan (ZERO second CB!)
             bind_shared_transient(blk);
             const uint32_t g_slot = static_cast<uint32_t>((blk->step_gen++) % kGenSlots);
             id<MTLCommandBuffer> dcb = [blk->q commandBufferWithUnretainedReferences];
@@ -11003,76 +11003,41 @@ int mesh_spec_session_generate(mesh_spec_session_t *s,
                 ? [dcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
                 : [dcb computeCommandEncoder];
             encode_ops_into(blk, dcb, denc, 0, g_slot);
-            if (fixed_k >= 0) {
-              if (blk->use_concurrent) [denc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-              MgSpecTreePlanDesc tpd{};
-              tpd.anchor_tok = anchor_tok;
-              tpd.pos = static_cast<int32_t>(pos);
-              tpd.b_lanes = s->cfg.draft_tree_lanes;
-              tpd.k_max = s->cfg.draft_k_max;
-              tpd.k_draft = k_draft;
-              tpd.k_verify_lin = k_draft;
-              tpd.rem = rem;
-              tpd.bucket_mask = s->bucket_mask;
-              tpd.enable_tree = enable_tree ? 1u : 0u;
-              tpd.use_in_cb = 1u;
-              tpd.temperature = std::max(0.0f, temperature);
-              tpd.branch_p1_thresh = 0.85f;
-              tpd.branch_p2_min = 0.08f;
-              tpd.flat_p12_thresh = 0.88f;
-              const BufSlot &btoks = blk->bufs[s->cfg.blk_buf_out_toks];
-              const BufSlot &btop8 = blk->bufs[s->cfg.blk_buf_out_top8];
-              const BufSlot &bprobs = blk->bufs[s->cfg.blk_buf_out_probs];
-              [denc setComputePipelineState:get_pso(dec, dec->lib_kvcodec, "mg_spec_tree_plan")];
-              [denc setBuffer:btoks.mtl offset:btoks.off atIndex:0];
-              [denc setBuffer:btop8.mtl offset:btop8.off atIndex:1];
-              [denc setBuffer:bprobs.mtl offset:bprobs.off atIndex:2];
-              [denc setBuffer:s->ctrl_buf offset:0 atIndex:3];
-              [denc setBytes:&tpd length:sizeof(tpd) atIndex:4];
-              [denc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            if (blk->use_concurrent) [denc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            MgSpecTreePlanDesc tpd{};
+            tpd.anchor_tok = anchor_tok;
+            tpd.pos = static_cast<int32_t>(pos);
+            tpd.b_lanes = s->cfg.draft_tree_lanes;
+            tpd.k_max = s->cfg.draft_k_max;
+            tpd.k_draft = k_draft;
+            tpd.k_verify_lin = (fixed_k >= 0) ? static_cast<int32_t>(k_draft) : -1;
+            tpd.rem = rem;
+            tpd.bucket_mask = s->bucket_mask;
+            tpd.enable_tree = enable_tree ? 1u : 0u;
+            tpd.use_in_cb = 1u;
+            tpd.temperature = std::max(0.0f, temperature);
+            tpd.branch_p1_thresh = 0.85f;
+            tpd.branch_p2_min = 0.08f;
+            tpd.flat_p12_thresh = 0.88f;
+            tpd.ema_dec_ms = static_cast<float>(s->ak.ema_dec_ms);
+            tpd.num_buckets = s->ak.num_buckets;
+            for (uint32_t bi = 0; bi < s->ak.num_buckets && bi < 4u; ++bi) {
+              tpd.bucket_vl[bi] = s->ak.ver_lens[bi];
+              tpd.bucket_ver_ms[bi] = static_cast<float>(s->ak.est_verify_ms(s->ak.ver_lens[bi] - 1u));
             }
+            const BufSlot &btoks = blk->bufs[s->cfg.blk_buf_out_toks];
+            const BufSlot &btop8 = blk->bufs[s->cfg.blk_buf_out_top8];
+            const BufSlot &bprobs = blk->bufs[s->cfg.blk_buf_out_probs];
+            [denc setComputePipelineState:get_pso(dec, dec->lib_kvcodec, "mg_spec_tree_plan")];
+            [denc setBuffer:btoks.mtl offset:btoks.off atIndex:0];
+            [denc setBuffer:btop8.mtl offset:btop8.off atIndex:1];
+            [denc setBuffer:bprobs.mtl offset:bprobs.off atIndex:2];
+            [denc setBuffer:s->ctrl_buf offset:0 atIndex:3];
+            [denc setBytes:&tpd length:sizeof(tpd) atIndex:4];
+            [denc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
             [denc endEncoding];
             [dcb commit];
             [dcb waitUntilCompleted];
-
-            if (fixed_k < 0) {
-              // Adaptive-K picks k_verify_lin from draft_confs, then runs GPU mg_spec_tree_plan (or linear fill)
-              const float *probs_ptr = static_cast<const float *>(blk->bufs[s->cfg.blk_buf_out_probs].host_ptr);
-              float confs[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-              for (uint32_t j = 0; j < k_draft && j < 8u; ++j) confs[j] = probs_ptr[j * 8u];
-              const uint32_t kv_lin = s->ak.choose_verify_k(k_draft, confs, rem);
-
-              id<MTLCommandBuffer> pcb = [blk->q commandBufferWithUnretainedReferences];
-              id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
-              MgSpecTreePlanDesc tpd{};
-              tpd.anchor_tok = anchor_tok;
-              tpd.pos = static_cast<int32_t>(pos);
-              tpd.b_lanes = s->cfg.draft_tree_lanes;
-              tpd.k_max = s->cfg.draft_k_max;
-              tpd.k_draft = k_draft;
-              tpd.k_verify_lin = kv_lin;
-              tpd.rem = rem;
-              tpd.bucket_mask = s->bucket_mask;
-              tpd.enable_tree = enable_tree ? 1u : 0u;
-              tpd.use_in_cb = 1u;
-              tpd.temperature = std::max(0.0f, temperature);
-              tpd.branch_p1_thresh = 0.85f;
-              tpd.branch_p2_min = 0.08f;
-              tpd.flat_p12_thresh = 0.88f;
-              const BufSlot &btoks = blk->bufs[s->cfg.blk_buf_out_toks];
-              const BufSlot &btop8 = blk->bufs[s->cfg.blk_buf_out_top8];
-              const BufSlot &bprobs = blk->bufs[s->cfg.blk_buf_out_probs];
-              [penc setComputePipelineState:get_pso(dec, dec->lib_kvcodec, "mg_spec_tree_plan")];
-              [penc setBuffer:btoks.mtl offset:btoks.off atIndex:0];
-              [penc setBuffer:btop8.mtl offset:btop8.off atIndex:1];
-              [penc setBuffer:bprobs.mtl offset:bprobs.off atIndex:2];
-              [penc setBuffer:s->ctrl_buf offset:0 atIndex:3];
-              [penc setBytes:&tpd length:sizeof(tpd) atIndex:4];
-              [penc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-              [penc endEncoding];
-              [pcb commit];
-              [pcb waitUntilCompleted];
-            }
             step_draft_ms = (now_ns() - td_prop) * 1e-6;
             total_draft_ms += (now_ns() - td0) * 1e-6;
             if ((ctrl->flags & 2u) != 0u) tree_steps++;
