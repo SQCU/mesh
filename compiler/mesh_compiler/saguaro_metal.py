@@ -33,13 +33,33 @@ class SaguaroConfig:
 
 
 def saguaro_fanout_allocation(budget: int, k: int, a_p: float = 0.7, r: float = 0.5) -> list[int]:
-    """Saguaro Theorem 12 geometric fan-out allocation F_0..F_K."""
+    """Saguaro Theorem 12 geometric fan-out allocation F_0..F_K summing to `budget`."""
+    b = max(0, int(budget))
+    n = int(k) + 1
+    if b == 0:
+        return [0] * n
     a = min(max(float(a_p), 1e-6), 1.0 - 1e-6)
     rr = max(float(r), 0.0)
     w = [a ** (j / (1.0 + rr)) for j in range(k)]
     w.append((a ** (k / (1.0 + rr))) * ((1.0 - a) ** (-1.0 / (1.0 + rr))))
-    f0 = float(budget) / sum(w)
-    return [max(1, int(round(f0 * wi))) for wi in w]
+    if b < n:
+        alloc = [0] * n
+        for idx in sorted(range(n), key=lambda j: w[j], reverse=True)[:b]:
+            alloc[idx] = 1
+        return alloc
+    tot_w = sum(w)
+    exact = [float(b) * wi / tot_w for wi in w]
+    alloc = [max(1, int(math.floor(x))) for x in exact]
+    while sum(alloc) > b:
+        cand = [j for j in range(n) if alloc[j] > 1]
+        if not cand:
+            break
+        drop = min(cand, key=lambda j: exact[j] - alloc[j])
+        alloc[drop] -= 1
+    while sum(alloc) < b:
+        add = max(range(n), key=lambda j: exact[j] - alloc[j])
+        alloc[add] += 1
+    return alloc
 
 
 def _mix_seed(a: int, b: int, c: int) -> int:
