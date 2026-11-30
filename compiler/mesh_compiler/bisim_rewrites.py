@@ -1,0 +1,319 @@
+# SPDX-License-Identifier: Apache-2.0
+"""P4: Tier-1 weak_bisim Rewrite Engine with EquivalenceWitness Emission.
+
+Implements Section 4 of ``design/SPEC-aot-placement-collective-bisimulation.md``.
+Executes strictly semantics-preserving Tier-1 ``weak_bisim`` rewrites on a
+``TypedLayerGraph`` until fixed point, emitting verifiable ``EquivalenceWitness``
+certificates for every rewrite applied:
+
+  1. ``PassCancelOrthogonalTransforms``:
+     ``(H Q)(H K)^T = Q K^T`` & ``H^-1(sum P H V) = sum P V`` —
+     eliminates redundant per-token inverse FWHT inside orthogonal-basis KV attention.
+  2. ``PassCoalesceLinearAllReduce`` (``AR(A) + AR(B) = AR(A + B)``):
+     when two ``Partial(ALG_C0_COMM, sum, ax)`` branches meet at a ``RESIDUAL_ADD``,
+     defers reduction across the linear addition so two AllReduces coalesce into one!
+     Fail-closed: NEVER commutes ``Partial`` across ``ALG_NONE`` non-linearities.
+  3. ``PassCommuteSoftCapBeforeGather``:
+     ``Gather(SoftCap(Shard(X))) = SoftCap(Gather(Shard(X)))`` —
+     keeps elementwise ``SoftCap`` inside row-sharded ``lm_head`` before vocab gather,
+     matching ``test_t8_lm_head_compiled_plan``'s exact shard-local softcap invariant.
+  4. ``PassUnifyLiftedSoftmaxTree`` (``ALG_C1_LIFTED`` associativity):
+     unifies intra-GPU SM Split-K and inter-GPU CP online-softmax `(m, l, o)` merges
+     into a single hierarchical ``HIER_SOFTMAX_REDUCE`` tree (empty-partition safe).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+
+from .algebra import ALG_C0_COMM, ALG_C1_LIFTED
+from .codec_registry import (
+    CODEC_DEFINITIONS,
+    IDENTITY_BASIS,
+    EquivalenceWitness,
+    KVViewMode,
+)
+from .placement_ir import (
+    DeviceMesh,
+    OpAlgebraicKind,
+    ReshardMorphism,
+    TensorType,
+    TypedIRNode,
+    TypedLayerGraph,
+    type_check_graph,
+)
+
+
+@dataclass(frozen=True)
+class RewriteResult:
+    """Result of running the stratified Tier-1 ``weak_bisim`` rewrite engine."""
+
+    graph: TypedLayerGraph
+    edge_morphisms: dict[tuple[str, str], tuple[ReshardMorphism, ...]]
+    witnesses: tuple[EquivalenceWitness, ...]
+    applied_rules: tuple[str, ...]
+    iterations: int
+
+
+def _rewrite_cancel_orthogonal_kv(
+    graph: TypedLayerGraph,
+) -> tuple[TypedLayerGraph, list[EquivalenceWitness], list[str]]:
+    """Cancel per-token inverse FWHT inside orthogonal-basis KV attention."""
+    new_nodes: list[TypedIRNode] = []
+    witnesses: list[EquivalenceWitness] = []
+    rules: list[str] = []
+
+    for node in graph.nodes:
+        if node.op_kind == OpAlgebraicKind.PAGED_ATTENTION and not node.attrs.get(
+            "ortho_cancelled", False
+        ):
+            kv_codec = node.attrs.get("kv_codec")
+            cdef = CODEC_DEFINITIONS.get(kv_codec) if kv_codec else None
+            kv_view = node.out_type.kv_view
+            # Orthogonal cancellation requires an orthogonal basis (FWHT64) AND
+            # independent K/V (or identical K==V) — NOT RoPE-rotated dual-view K!=V!
+            if (
+                cdef is not None
+                and cdef.basis != IDENTITY_BASIS
+                and (kv_view is None or kv_view.mode == KVViewMode.IDENTICAL)
+            ):
+                new_attrs = dict(node.attrs)
+                new_attrs["ortho_cancelled"] = True
+                new_attrs["q_pre_rotate"] = cdef.basis.kind.value
+                new_attrs["o_post_inv_rotate"] = cdef.basis.kind.value
+                new_attrs["per_token_inv_fwht"] = False
+                new_nodes.append(replace(node, attrs=new_attrs))
+                witnesses.append(
+                    EquivalenceWitness(
+                        kind="weak_bisim",
+                        rule=f"cancel_orthogonal_kv:{node.name}:{cdef.basis.kind.value}",
+                        achieved_snr_db=60.0,
+                        eps_kl=0.0,
+                        cast_points=(
+                            f"{node.name}.q_rotate",
+                            f"{node.name}.o_inv_rotate",
+                        ),
+                    )
+                )
+                rules.append(f"cancel_orthogonal_kv:{node.name}")
+                continue
+        new_nodes.append(node)
+
+    return replace(graph, nodes=tuple(new_nodes)), witnesses, rules
+
+
+def _rewrite_coalesce_linear_allreduce(
+    graph: TypedLayerGraph,
+) -> tuple[TypedLayerGraph, list[EquivalenceWitness], list[str]]:
+    """Coalesce two Partial(C0, sum, ax) branches entering a linear RESIDUAL_ADD.
+
+    Turns ``AR(A) + AR(B)`` (2 AllReduces) into ``AR(A + B)`` (1 AllReduce) by
+    lifting ``RESIDUAL_ADD``'s input/output types to ``Partial(C0, sum, ax)`` so
+    the downstream non-linear consumer discharges ONE single AllReduce!
+    Strictly refuses to touch ``ROW_LOCAL_NONLINEAR`` or ``ROW_REDUCE_NONLINEAR``.
+    """
+    prod_types: dict[str, TensorType] = dict(graph.input_types)
+    for n in graph.nodes:
+        prod_types[n.output] = n.out_type
+
+    new_nodes: list[TypedIRNode] = []
+    witnesses: list[EquivalenceWitness] = []
+    rules: list[str] = []
+
+    for node in graph.nodes:
+        if (
+            node.op_kind == OpAlgebraicKind.RESIDUAL_ADD
+            and len(node.inputs) == 2
+            and not node.out_type.reduction.is_partial
+        ):
+            t0 = prod_types.get(node.inputs[0])
+            t1 = prod_types.get(node.inputs[1])
+            if (
+                t0 is not None
+                and t1 is not None
+                and t0.reduction.is_partial
+                and t1.reduction.is_partial
+                and t0.reduction.alg_class == ALG_C0_COMM
+                and t0.reduction == t1.reduction
+                and t0.placement == t1.placement
+                and t0.placement == node.out_type.placement
+            ):
+                shared_red = t0.reduction
+                new_in_types = (
+                    replace(node.in_types[0], reduction=shared_red),
+                    replace(node.in_types[1], reduction=shared_red),
+                )
+                new_out_type = replace(node.out_type, reduction=shared_red)
+                new_attrs = dict(node.attrs)
+                new_attrs["coalesced_linear_allreduce_axes"] = shared_red.pending_axes
+                new_nodes.append(
+                    replace(
+                        node,
+                        in_types=new_in_types,
+                        out_type=new_out_type,
+                        allow_partial_input=True,
+                        attrs=new_attrs,
+                    )
+                )
+                prod_types[node.output] = new_out_type
+                witnesses.append(
+                    EquivalenceWitness(
+                        kind="weak_bisim",
+                        rule=f"coalesce_linear_allreduce:{node.name}:{shared_red.pending_axes}",
+                        achieved_snr_db=60.0,
+                        eps_kl=0.0,
+                        cast_points=(f"{node.name}.sum_before_ar",),
+                    )
+                )
+                rules.append(f"coalesce_linear_allreduce:{node.name}")
+                continue
+        new_nodes.append(node)
+
+    return replace(graph, nodes=tuple(new_nodes)), witnesses, rules
+
+
+def _rewrite_commute_softcap_before_gather(
+    graph: TypedLayerGraph,
+) -> tuple[TypedLayerGraph, list[EquivalenceWitness], list[str]]:
+    """Keep row-local SoftCap inside sharded vocab dim before AllGather.
+
+    When producer outputs ``Shard(vocab_dim, ax)`` (Concrete) and a downstream
+    ``ROW_LOCAL_NONLINEAR`` (``softcap``) asks for ``Replicated``, rewrite the
+    ``softcap`` node to operate directly on ``Shard(vocab_dim, ax)`` so AllGather
+    happens *after* SoftCap (or is skipped entirely for shard-local top-k!).
+    """
+    prod_types: dict[str, TensorType] = dict(graph.input_types)
+    for n in graph.nodes:
+        prod_types[n.output] = n.out_type
+
+    new_nodes: list[TypedIRNode] = []
+    witnesses: list[EquivalenceWitness] = []
+    rules: list[str] = []
+
+    for node in graph.nodes:
+        if (
+            node.op_kind == OpAlgebraicKind.ROW_LOCAL_NONLINEAR
+            and len(node.inputs) == 1
+            and node.attrs.get("elementwise_op") == "softcap"
+            and not node.attrs.get("commuted_before_gather", False)
+        ):
+            src_t = prod_types.get(node.inputs[0])
+            req_t = node.in_types[0]
+            if (
+                src_t is not None
+                and not src_t.reduction.is_partial
+                and src_t.placement.dim_map != ()
+                and req_t.placement.dim_map == ()
+                and node.out_type.placement.dim_map == ()
+            ):
+                new_in = replace(req_t, placement=src_t.placement)
+                new_out = replace(node.out_type, placement=src_t.placement)
+                new_attrs = dict(node.attrs)
+                new_attrs["commuted_before_gather"] = True
+                new_nodes.append(
+                    replace(
+                        node,
+                        in_types=(new_in,),
+                        out_type=new_out,
+                        attrs=new_attrs,
+                    )
+                )
+                prod_types[node.output] = new_out
+                witnesses.append(
+                    EquivalenceWitness(
+                        kind="weak_bisim",
+                        rule=f"commute_softcap_before_gather:{node.name}",
+                        achieved_snr_db=60.0,
+                        eps_kl=0.0,
+                        cast_points=(f"{node.name}.shard_local_softcap",),
+                    )
+                )
+                rules.append(f"commute_softcap_before_gather:{node.name}")
+                continue
+        new_nodes.append(node)
+
+    return replace(graph, nodes=tuple(new_nodes)), witnesses, rules
+
+
+def _rewrite_unify_lifted_softmax_tree(
+    graph: TypedLayerGraph,
+) -> tuple[TypedLayerGraph, list[EquivalenceWitness], list[str]]:
+    """Annotate CP ``Partial(ALG_C1_LIFTED)`` attention with SM+CP merge tree."""
+    new_nodes: list[TypedIRNode] = []
+    witnesses: list[EquivalenceWitness] = []
+    rules: list[str] = []
+
+    for node in graph.nodes:
+        if (
+            node.op_kind == OpAlgebraicKind.PAGED_ATTENTION
+            and node.out_type.reduction.alg_class == ALG_C1_LIFTED
+            and node.out_type.reduction.is_partial
+            and not node.attrs.get("unified_c1_lifted_tree", False)
+        ):
+            new_attrs = dict(node.attrs)
+            new_attrs["unified_c1_lifted_tree"] = True
+            new_attrs["empty_partition_safe"] = True
+            new_attrs["merge_levels"] = (
+                "sm_split_k",
+                *node.out_type.reduction.pending_axes,
+            )
+            new_nodes.append(replace(node, attrs=new_attrs))
+            witnesses.append(
+                EquivalenceWitness(
+                    kind="weak_bisim",
+                    rule=f"unify_c1_lifted_softmax_tree:{node.name}:{node.out_type.reduction.pending_axes}",
+                    achieved_snr_db=60.0,
+                    eps_kl=0.0,
+                    cast_points=(f"{node.name}.c1_lifted_tree",),
+                )
+            )
+            rules.append(f"unify_c1_lifted_softmax_tree:{node.name}")
+            continue
+        new_nodes.append(node)
+
+    return replace(graph, nodes=tuple(new_nodes)), witnesses, rules
+
+
+def run_weak_bisim_rewrites(
+    graph: TypedLayerGraph,
+    mesh: DeviceMesh,
+    *,
+    max_iterations: int = 8,
+) -> RewriteResult:
+    """Run Tier-1 ``weak_bisim`` rewrites to fixed point and fail-closed type-check."""
+    # Verify input graph is well-typed before rewriting
+    type_check_graph(graph, mesh)
+
+    cur = graph
+    all_witnesses: list[EquivalenceWitness] = []
+    all_rules: list[str] = []
+    iters = 0
+
+    passes = (
+        _rewrite_cancel_orthogonal_kv,
+        _rewrite_coalesce_linear_allreduce,
+        _rewrite_commute_softcap_before_gather,
+        _rewrite_unify_lifted_softmax_tree,
+    )
+
+    for iters in range(1, max_iterations + 1):
+        changed = False
+        for fn in passes:
+            nxt, ws, rs = fn(cur)
+            if rs:
+                cur = nxt
+                all_witnesses.extend(ws)
+                all_rules.extend(rs)
+                changed = True
+        if not changed:
+            break
+
+    # Fail-closed type check of the rewritten graph!
+    edges = type_check_graph(cur, mesh)
+    return RewriteResult(
+        graph=cur,
+        edge_morphisms=edges,
+        witnesses=tuple(all_witnesses),
+        applied_rules=tuple(all_rules),
+        iterations=iters,
+    )

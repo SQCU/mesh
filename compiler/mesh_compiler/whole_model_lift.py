@@ -1,0 +1,476 @@
+# SPDX-License-Identifier: Apache-2.0
+"""P5: Unified Entry-A (FXSubgraph) + Entry-B (CompiledOpPlan) Whole-Model Lifter.
+
+Implements Section 7 (P5) of ``design/SPEC-aot-placement-collective-bisimulation.md``:
+  - Lifts either a ``torch.fx.GraphModule`` (splitting at opaque Entry-B ops like
+    ``unified_attention_with_output`` / ``fused_moe``) OR a solved ``ClusterPlan``
+    into a unified ``LiftedModelGraph`` across all model strata (sliding layers,
+    global ``k_eq_v`` layers, and tied/detached ``lm_head``).
+  - Applies P4 ``run_weak_bisim_rewrites`` to every stratum, preserving Entry-A/B
+    boundaries, ``EffectSpec``, and ``ScopedWorkspacePlan`` byte accounting.
+  - Emits a portable, SHA-256 content-addressed JSON ``ClusterPlanBundle`` consumed
+    by P6 (``vllm/compilation/cluster_plan_realizer.py``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .bisim_rewrites import RewriteResult, run_weak_bisim_rewrites
+from .cluster_solver import (
+    ClusterPlan,
+    QualityBudgetContract,
+    build_typed_layer_graph,
+    solve_cluster_plans,
+)
+from .codec_registry import EquivalenceWitness
+from .compiled_plan import EntrypointKind
+from .placement_ir import (
+    DeviceMesh,
+    OpAlgebraicKind,
+    PlacementSpec,
+    ReductionState,
+    TensorType,
+    TypedIRNode,
+    TypedLayerGraph,
+)
+from .sm120_keqv_attn_sass import build_keqv_had6_compiled_plan
+from .vram_capacity import ModelWeightSpec, WorkloadRegime
+
+
+@dataclass(frozen=True)
+class EntrypointRef:
+    """Binds a coarse ``TypedIRNode`` to its Entry-A FX or Entry-B Plan owner."""
+
+    node_name: str
+    entrypoint: EntrypointKind
+    op_kind: str
+    plan_digest: str
+    workspace_bytes: int
+
+
+@dataclass(frozen=True)
+class LiftedStratum:
+    """One rewritten canonical stratum (e.g. 25x sliding, 5x global, 1x lm_head)."""
+
+    name: str
+    layer_count: int
+    rewrite: RewriteResult
+    entry_refs: tuple[EntrypointRef, ...]
+    workspace_bytes: int
+
+
+@dataclass(frozen=True)
+class LiftedModelGraph:
+    """Whole-model unified Entry-A + Entry-B graph ready for P6 runtime realization."""
+
+    model_id: str
+    cluster_plan: ClusterPlan
+    strata: tuple[LiftedStratum, ...]
+    total_workspace_bytes: int
+    total_witnesses: tuple[EquivalenceWitness, ...]
+    bundle_digest: str
+
+    def to_bundle_dict(self) -> dict[str, Any]:
+        """Serialize into the canonical JSON ``ClusterPlanBundle`` for vLLM P6."""
+        tenancy = self.cluster_plan.tenancy
+        # Map canonical KV codec pair -> vLLM kv_cache_dtype string
+        vllm_kv_dtype = resolve_vllm_kv_cache_dtype(
+            tenancy.global_kv_codec, tenancy.sliding_kv_codec
+        )
+        lm_mode = (
+            "block_split_lt8" if tenancy.lm_head_codec == "lm_head_bs_lt8_v1" else "off"
+        )
+        return {
+            "bundle_version": "mesh_cluster_plan_bundle_v1",
+            "bundle_digest": self.bundle_digest,
+            "plan_digest": self.cluster_plan.digest,
+            "model_id": self.model_id,
+            "label": self.cluster_plan.label,
+            "mesh": {
+                "world_size": self.cluster_plan.mesh.world_size,
+                "axes": [
+                    {
+                        "name": ax.name,
+                        "size": ax.size,
+                        "domain": ax.domain,
+                        "bw_gBps": ax.bw_gBps,
+                        "latency_us": ax.latency_us,
+                    }
+                    for ax in self.cluster_plan.mesh.axes
+                ],
+                "vram_bytes_per_rank": self.cluster_plan.mesh.vram_bytes_per_rank,
+            },
+            "parallelism": {
+                "tp_dense": tenancy.tp_dense,
+                "ep_size": tenancy.ep_size,
+                "cp_size": tenancy.cp_size,
+                "dp_size": tenancy.dp_size,
+                "enable_expert_parallel": tenancy.ep_size > 1,
+                "tp_axes": list(self.cluster_plan.assignment.tp_axes),
+                "ep_axes": list(self.cluster_plan.assignment.ep_axes),
+                "cp_axes": list(self.cluster_plan.assignment.cp_axes),
+                "dp_axes": list(self.cluster_plan.assignment.dp_axes),
+            },
+            "codecs": {
+                "sliding_kv_codec": tenancy.sliding_kv_codec,
+                "global_kv_codec": tenancy.global_kv_codec,
+                "lm_head_codec": tenancy.lm_head_codec,
+                "wire_codec": self.cluster_plan.wire_codec,
+                "vllm_kv_cache_dtype": vllm_kv_dtype,
+                "vllm_lm_head_block_split_mode": lm_mode,
+            },
+            "quality": {
+                "total_weighted_kl": self.cluster_plan.quality_report.total_weighted_kl,
+                "max_total_kl": self.cluster_plan.quality_report.max_total_kl,
+                "min_snr_margin_db": self.cluster_plan.quality_report.min_snr_margin_db,
+                "passes": self.cluster_plan.quality_report.passes,
+            },
+            "strata": [
+                {
+                    "name": s.name,
+                    "layer_count": s.layer_count,
+                    "applied_bisim_rules": list(s.rewrite.applied_rules),
+                    "workspace_bytes": s.workspace_bytes,
+                    "entry_refs": [
+                        {
+                            "node": r.node_name,
+                            "entrypoint": r.entrypoint.value,
+                            "op_kind": r.op_kind,
+                            "plan_digest": r.plan_digest,
+                            "workspace_bytes": r.workspace_bytes,
+                        }
+                        for r in s.entry_refs
+                    ],
+                    "collectives": [
+                        {
+                            "src": u,
+                            "dst": v,
+                            "morphisms": [
+                                {
+                                    "kind": m.kind.value,
+                                    "axes": list(m.axes),
+                                    "wire_codec": m.wire_codec,
+                                }
+                                for m in ms
+                            ],
+                        }
+                        for (u, v), ms in s.rewrite.edge_morphisms.items()
+                        if ms
+                    ],
+                }
+                for s in self.strata
+            ],
+            "regimes": [
+                {
+                    "name": rm.regime_name,
+                    "step_ms": round(rm.step_ms, 3),
+                    "tok_s_stream": round(rm.tok_s_stream, 1),
+                    "tok_s_gpu": round(rm.tok_s_gpu, 1),
+                    "collectives_per_step": rm.collectives_per_step,
+                    "max_kv_tokens_per_replica": rm.vram.max_kv_tokens_per_replica,
+                    "fits": rm.vram.fits,
+                }
+                for rm in self.cluster_plan.regime_metrics
+            ],
+            "total_workspace_bytes": self.total_workspace_bytes,
+        }
+
+    def save_bundle(self, path: str | Path) -> Path:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(self.to_bundle_dict(), indent=2, sort_keys=True))
+        return p
+
+
+def resolve_vllm_kv_cache_dtype(global_kv_codec: str, sliding_kv_codec: str) -> str:
+    """Map canonical (global, sliding) KV codec IDs to vLLM ``--kv-cache-dtype``."""
+    if global_kv_codec == "keqv_kalomaze_v1":
+        return "keqv_kalomaze"
+    if global_kv_codec == "keqv_bs46_v1":
+        if sliding_kv_codec == "sw_had6_v1":
+            return "keqv_bs46_sw6"
+        if sliding_kv_codec == "sw_had4_v1":
+            return "keqv_bs46_sw4"
+        return "keqv_bs46"
+    if global_kv_codec == "keqv_had6_v1":
+        return "keqv_had6"
+    return "fp8_e4m3"
+
+
+def _build_lm_head_stratum_graph(plan: ClusterPlan) -> TypedLayerGraph:
+    """Build the coarse typed graph for the LM head + SoftCap + sampling stratum."""
+    assign = plan.assignment
+    dp_place = (
+        PlacementSpec.shard(0, *assign.dp_axes)
+        if assign.dp_axes
+        else PlacementSpec.replicated()
+    )
+    tp_axes = assign.tp_axes
+    x_t = TensorType(shape=("B", 2816), placement=dp_place)
+    vocab_shard_place = (
+        PlacementSpec(
+            tuple(
+                x
+                for x in (
+                    (0, assign.dp_axes) if assign.dp_axes else None,
+                    (1, tp_axes),
+                )
+                if x is not None
+            )
+        )
+        if tp_axes
+        else dp_place
+    )
+    logits_shard_t = TensorType(
+        shape=("B", 262144),
+        placement=vocab_shard_place,
+        reduction=ReductionState.concrete(),
+    )
+    logits_rep_t = TensorType(
+        shape=("B", 262144),
+        placement=dp_place,
+        reduction=ReductionState.concrete(),
+    )
+    return TypedLayerGraph(
+        name=f"{assign.label}_lm_head",
+        input_types={"hidden": x_t},
+        nodes=(
+            TypedIRNode(
+                name="lm_head_proj",
+                op_kind=OpAlgebraicKind.CONTRACTION,
+                inputs=("hidden",),
+                output="logits_raw",
+                in_types=(x_t,),
+                out_type=logits_shard_t,
+                attrs={"weight_codec": plan.tenancy.lm_head_codec},
+            ),
+            TypedIRNode(
+                name="lm_softcap",
+                op_kind=OpAlgebraicKind.ROW_LOCAL_NONLINEAR,
+                inputs=("logits_raw",),
+                output="logits_cap",
+                in_types=(logits_rep_t,),
+                out_type=logits_rep_t,
+                attrs={"elementwise_op": "softcap", "cap": 30.0},
+            ),
+            TypedIRNode(
+                name="vocab_sample",
+                op_kind=OpAlgebraicKind.ROW_REDUCE_NONLINEAR,
+                inputs=("logits_cap",),
+                output="next_token",
+                in_types=(logits_rep_t,),
+                out_type=logits_rep_t,
+            ),
+        ),
+    )
+
+
+def lift_cluster_plan(
+    model: ModelWeightSpec,
+    plan: ClusterPlan,
+) -> LiftedModelGraph:
+    """Lift a certified ``ClusterPlan`` into an Entry-A + Entry-B model graph."""
+    plan.verify()
+    mesh = plan.mesh
+    tenancy = plan.tenancy
+
+    # Build a verified Entry-B CompiledOpPlan for the global k_eq_v attention stratum
+    gl_codec_for_plan = (
+        "keqv_had6_v1" if tenancy.global_kv_codec == "keqv_had6_v1" else "keqv_bs46_v1"
+    )
+    keqv_plan = build_keqv_had6_compiled_plan(
+        num_heads=16 // tenancy.tp_dense,
+        num_kv_heads=max(1, model.global_kv_heads // tenancy.tp_dense),
+        head_dim=model.global_head_dim,
+        max_batch=128,
+        max_splits=8,
+        codec_id=gl_codec_for_plan,
+        scope_id=f"lifted_{gl_codec_for_plan}",
+    )
+    keqv_plan.verify()
+
+    strata: list[LiftedStratum] = []
+    all_witnesses: list[EquivalenceWitness] = list(plan.witnesses)
+
+    for s_name, layer_cnt, is_gl in (
+        ("sliding_layers", model.num_sliding_layers, False),
+        ("global_keqv_layers", model.num_global_layers, True),
+    ):
+        raw_g = build_typed_layer_graph(
+            plan.assignment, tenancy, plan.wire_codec, is_global_layer=is_gl
+        )
+        rw = run_weak_bisim_rewrites(raw_g, mesh)
+        all_witnesses.extend(rw.witnesses)
+        refs: list[EntrypointRef] = []
+        ws_bytes = 0
+        for node in rw.graph.nodes:
+            if node.op_kind == OpAlgebraicKind.PAGED_ATTENTION:
+                p_dig = (
+                    keqv_plan.plan_digest()
+                    if is_gl
+                    else f"sw:{tenancy.sliding_kv_codec}"
+                )
+                w_b = keqv_plan.workspace_plan.total_bytes if is_gl else 8 * 1024 * 1024
+                kv_cid = (
+                    tenancy.global_kv_codec if is_gl else tenancy.sliding_kv_codec
+                )
+                refs.append(
+                    EntrypointRef(
+                        node.name,
+                        EntrypointKind.COMPILED_OP_PLAN,
+                        f"attn_{kv_cid}",
+                        p_dig,
+                        w_b,
+                    )
+                )
+                ws_bytes = max(ws_bytes, w_b)
+            elif node.op_kind == OpAlgebraicKind.MOE_BLOCK:
+                w_b = 16 * 1024 * 1024
+                refs.append(
+                    EntrypointRef(
+                        node.name,
+                        EntrypointKind.COMPILED_OP_PLAN,
+                        f"moe_ep{tenancy.ep_size}",
+                        f"moe:ep{tenancy.ep_size}:w={plan.wire_codec}",
+                        w_b,
+                    )
+                )
+                ws_bytes = max(ws_bytes, w_b)
+            else:
+                refs.append(
+                    EntrypointRef(
+                        node.name,
+                        EntrypointKind.FX_SUBGRAPH,
+                        node.op_kind.value,
+                        f"fx:{node.name}",
+                        0,
+                    )
+                )
+        strata.append(LiftedStratum(s_name, layer_cnt, rw, tuple(refs), ws_bytes))
+
+    # LM Head stratum (Entry B <8 bpe TC head + Tier-1 commuted SoftCap)
+    lm_raw = _build_lm_head_stratum_graph(plan)
+    lm_rw = run_weak_bisim_rewrites(lm_raw, mesh)
+    all_witnesses.extend(lm_rw.witnesses)
+    lm_refs = (
+        EntrypointRef(
+            "lm_head_proj",
+            EntrypointKind.COMPILED_OP_PLAN,
+            f"lm_head:{tenancy.lm_head_codec}",
+            f"t8:{tenancy.lm_head_codec}:tp{tenancy.tp_dense}",
+            0,
+        ),
+        EntrypointRef(
+            "lm_softcap", EntrypointKind.FX_SUBGRAPH, "softcap", "fx:softcap", 0
+        ),
+        EntrypointRef(
+            "vocab_sample", EntrypointKind.FX_SUBGRAPH, "vocab_sample", "fx:sample", 0
+        ),
+    )
+    strata.append(LiftedStratum("lm_head", 1, lm_rw, lm_refs, 0))
+
+    # Scoped workspaces are shared across sequential layers -> max over strata!
+    total_ws = max((s.workspace_bytes for s in strata), default=0)
+    dig_src = json.dumps(
+        {
+            "plan": plan.digest,
+            "strata": [
+                (s.name, list(s.rewrite.applied_rules), s.workspace_bytes)
+                for s in strata
+            ],
+        },
+        sort_keys=True,
+    ).encode()
+    bundle_digest = hashlib.sha256(dig_src).hexdigest()[:16]
+
+    return LiftedModelGraph(
+        model_id=model.model_id,
+        cluster_plan=plan,
+        strata=tuple(strata),
+        total_workspace_bytes=total_ws,
+        total_witnesses=tuple(all_witnesses),
+        bundle_digest=bundle_digest,
+    )
+
+
+def lift_fx_graph_module(
+    gm: Any,
+    mesh: DeviceMesh,
+    *,
+    name: str = "fx_lifted",
+    dp_axes: tuple[str, ...] = (),
+    tp_axes: tuple[str, ...] = (),
+) -> TypedLayerGraph:
+    """Lift a live PyTorch ``fx.GraphModule`` into a coarse ``TypedLayerGraph``.
+
+    Recognizes FX nodes for linear/mm, rms_norm, add (residual), softcap,
+    ``unified_attention_with_output`` (Entry B), and ``fused_moe`` (Entry B).
+    """
+    dp_place = (
+        PlacementSpec.shard(0, *dp_axes) if dp_axes else PlacementSpec.replicated()
+    )
+    base_t = TensorType(shape=("B", 2816), placement=dp_place)
+    input_types: dict[str, TensorType] = {}
+    nodes: list[TypedIRNode] = []
+
+    for fx_node in gm.graph.nodes:
+        if fx_node.op == "placeholder":
+            input_types[fx_node.name] = base_t
+        elif fx_node.op in ("call_function", "call_module", "call_method"):
+            t_str = str(fx_node.target).lower()
+            in_names = tuple(
+                a.name for a in fx_node.args if hasattr(a, "op") and a.name
+            )
+            if not in_names:
+                continue
+            if "attention" in t_str:
+                op_k = OpAlgebraicKind.PAGED_ATTENTION
+            elif "moe" in t_str:
+                op_k = OpAlgebraicKind.MOE_BLOCK
+            elif "norm" in t_str or "softmax" in t_str:
+                op_k = OpAlgebraicKind.ROW_REDUCE_NONLINEAR
+            elif "add" in t_str:
+                op_k = OpAlgebraicKind.RESIDUAL_ADD
+            elif "linear" in t_str or "mm" in t_str:
+                op_k = OpAlgebraicKind.CONTRACTION
+            else:
+                op_k = OpAlgebraicKind.ROW_LOCAL_NONLINEAR
+            out_red = (
+                ReductionState.partial_sum(*tp_axes)
+                if (
+                    op_k == OpAlgebraicKind.CONTRACTION
+                    and tp_axes
+                    and "o_proj" in fx_node.name
+                )
+                else ReductionState.concrete()
+            )
+            nodes.append(
+                TypedIRNode(
+                    name=fx_node.name,
+                    op_kind=op_k,
+                    inputs=in_names,
+                    output=fx_node.name,
+                    in_types=tuple(base_t for _ in in_names),
+                    out_type=TensorType(
+                        shape=("B", 2816), placement=dp_place, reduction=out_red
+                    ),
+                )
+            )
+    return TypedLayerGraph(name=name, input_types=input_types, nodes=tuple(nodes))
+
+
+def compile_and_lift_model(
+    model: ModelWeightSpec,
+    mesh: DeviceMesh,
+    regimes: tuple[WorkloadRegime, ...],
+    *,
+    quality_contract: QualityBudgetContract | None = None,
+) -> LiftedModelGraph:
+    """End-to-end AOT pipeline: P3 solve -> P5 lift -> P4 weak_bisim -> bundle."""
+    plans = solve_cluster_plans(model, mesh, regimes, quality_contract=quality_contract)
+    return lift_cluster_plan(model, plans[0])
