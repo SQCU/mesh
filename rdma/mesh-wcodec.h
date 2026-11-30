@@ -4477,47 +4477,107 @@ void mg_markov_fold_bias_topk_parts(
   const uint n_blk16 = R >> 4u;
   const uint v_tg0 = group * 256u;
 
-  for (uint it = 0u; it < 32u; ++it) {
-    const uint v = v_tg0 + it * 8u + sw;
-    if (v >= V) continue;
-
-    const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(fold_weight) + ulong(v) * row_w4;
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint blk = kl; blk < n_blk16; blk += 16u) {
-      const uint b4 = blk << 2u;
-      float4 f0 = float4(w4[b4]);
-      float4 f1 = float4(w4[b4 + 1u]);
-      float4 f2 = float4(w4[b4 + 2u]);
-      float4 f3 = float4(w4[b4 + 3u]);
-      for (uint b = 0u; b < B_fan; ++b) {
-        const threadgroup vec<bfloat, 4>* l4 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[b]);
-        acc[b] += dot(f0, float4(l4[b4]))
-                + dot(f1, float4(l4[b4 + 1u]))
-                + dot(f2, float4(l4[b4 + 2u]))
-                + dot(f3, float4(l4[b4 + 3u]));
-      }
-    }
-
-    const float fb = (kl == 0u) ? float(fold_bias[v]) : 0.0f;
-    for (uint b = 0u; b < B_fan; ++b) {
-      float dv = mg_sub16_sum(acc[b]);
+  if (B_fan == 1u && n_blk16 == 16u) {
+    const uint b4 = kl << 2u;
+    const threadgroup vec<bfloat, 4>* l4 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[0]);
+    const float4 lx0 = float4(l4[b4]);
+    const float4 lx1 = float4(l4[b4 + 1u]);
+    const float4 lx2 = float4(l4[b4 + 2u]);
+    const float4 lx3 = float4(l4[b4 + 3u]);
+    const ulong lg_base = ulong(p.step) * ulong(V);
+    for (uint it = 0u; it < 32u; ++it) {
+      const uint v = v_tg0 + it * 8u + sw;
+      if (v >= V) continue;
+      const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(fold_weight) + ulong(v) * row_w4;
+      float acc = dot(float4(w4[b4]), lx0)
+                + dot(float4(w4[b4 + 1u]), lx1)
+                + dot(float4(w4[b4 + 2u]), lx2)
+                + dot(float4(w4[b4 + 3u]), lx3);
+      float dv = mg_sub16_sum(acc);
       if (kl == 0u) {
-        const ulong loff = (ulong(b) * ulong(p.n_spec) + ulong(p.step)) * ulong(V) + ulong(v);
-        float sc = float(base_logits[loff]) + fb + dv;
+        const ulong loff = lg_base + ulong(v);
+        float sc = float(base_logits[loff]) + float(fold_bias[v]) + dv;
         if (!mg_is_finite_f32(sc)) sc = -1e30f;
         if (p.write_logits != 0u) {
           float wv = (p.softcap > 0.0f) ? (p.softcap * mg_tanh_safe(sc / p.softcap)) : sc;
           out_logits[loff] = bfloat(wv);
         }
-        if (sc > sm_tval[b][sw][7]) {
+        if (sc > sm_tval[0][sw][7]) {
           int pos_i = 7;
-          while (pos_i > 0 && sc > sm_tval[b][sw][pos_i - 1]) {
-            sm_tval[b][sw][pos_i] = sm_tval[b][sw][pos_i - 1];
-            sm_tidx[b][sw][pos_i] = sm_tidx[b][sw][pos_i - 1];
+          while (pos_i > 0 && sc > sm_tval[0][sw][pos_i - 1]) {
+            sm_tval[0][sw][pos_i] = sm_tval[0][sw][pos_i - 1];
+            sm_tidx[0][sw][pos_i] = sm_tidx[0][sw][pos_i - 1];
             --pos_i;
           }
-          sm_tval[b][sw][pos_i] = sc;
-          sm_tidx[b][sw][pos_i] = int(v);
+          sm_tval[0][sw][pos_i] = sc;
+          sm_tidx[0][sw][pos_i] = int(v);
+        }
+      }
+    }
+  } else {
+    const threadgroup vec<bfloat, 4>* l0 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[0]);
+    const threadgroup vec<bfloat, 4>* l1 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[1]);
+    const threadgroup vec<bfloat, 4>* l2 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[2]);
+    const threadgroup vec<bfloat, 4>* l3 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[3]);
+    const threadgroup vec<bfloat, 4>* l4 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[4]);
+    const threadgroup vec<bfloat, 4>* l5 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[5]);
+    const threadgroup vec<bfloat, 4>* l6 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[6]);
+    const threadgroup vec<bfloat, 4>* l7 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[7]);
+
+    for (uint it = 0u; it < 32u; ++it) {
+      const uint v = v_tg0 + it * 8u + sw;
+      if (v >= V) continue;
+
+      const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(fold_weight) + ulong(v) * row_w4;
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+      for (uint blk = kl; blk < n_blk16; blk += 16u) {
+        const uint b4 = blk << 2u;
+        float4 f0 = float4(w4[b4]);
+        float4 f1 = float4(w4[b4 + 1u]);
+        float4 f2 = float4(w4[b4 + 2u]);
+        float4 f3 = float4(w4[b4 + 3u]);
+        a0 += dot(f0, float4(l0[b4])) + dot(f1, float4(l0[b4 + 1u])) + dot(f2, float4(l0[b4 + 2u])) + dot(f3, float4(l0[b4 + 3u]));
+        if (B_fan > 1u) a1 += dot(f0, float4(l1[b4])) + dot(f1, float4(l1[b4 + 1u])) + dot(f2, float4(l1[b4 + 2u])) + dot(f3, float4(l1[b4 + 3u]));
+        if (B_fan > 2u) a2 += dot(f0, float4(l2[b4])) + dot(f1, float4(l2[b4 + 1u])) + dot(f2, float4(l2[b4 + 2u])) + dot(f3, float4(l2[b4 + 3u]));
+        if (B_fan > 3u) a3 += dot(f0, float4(l3[b4])) + dot(f1, float4(l3[b4 + 1u])) + dot(f2, float4(l3[b4 + 2u])) + dot(f3, float4(l3[b4 + 3u]));
+        if (B_fan > 4u) a4 += dot(f0, float4(l4[b4])) + dot(f1, float4(l4[b4 + 1u])) + dot(f2, float4(l4[b4 + 2u])) + dot(f3, float4(l4[b4 + 3u]));
+        if (B_fan > 5u) a5 += dot(f0, float4(l5[b4])) + dot(f1, float4(l5[b4 + 1u])) + dot(f2, float4(l5[b4 + 2u])) + dot(f3, float4(l5[b4 + 3u]));
+        if (B_fan > 6u) a6 += dot(f0, float4(l6[b4])) + dot(f1, float4(l6[b4 + 1u])) + dot(f2, float4(l6[b4 + 2u])) + dot(f3, float4(l6[b4 + 3u]));
+        if (B_fan > 7u) a7 += dot(f0, float4(l7[b4])) + dot(f1, float4(l7[b4 + 1u])) + dot(f2, float4(l7[b4 + 2u])) + dot(f3, float4(l7[b4 + 3u]));
+      }
+
+      const float fb = (kl == 0u) ? float(fold_bias[v]) : 0.0f;
+      float dv_arr[8] = {
+          mg_sub16_sum(a0),
+          (B_fan > 1u) ? mg_sub16_sum(a1) : 0.0f,
+          (B_fan > 2u) ? mg_sub16_sum(a2) : 0.0f,
+          (B_fan > 3u) ? mg_sub16_sum(a3) : 0.0f,
+          (B_fan > 4u) ? mg_sub16_sum(a4) : 0.0f,
+          (B_fan > 5u) ? mg_sub16_sum(a5) : 0.0f,
+          (B_fan > 6u) ? mg_sub16_sum(a6) : 0.0f,
+          (B_fan > 7u) ? mg_sub16_sum(a7) : 0.0f,
+      };
+      if (kl == 0u) {
+        MG_UNROLL for (uint b = 0u; b < 8u; ++b) {
+          if (b < B_fan) {
+            const ulong loff = (ulong(b) * ulong(p.n_spec) + ulong(p.step)) * ulong(V) + ulong(v);
+            float sc = float(base_logits[loff]) + fb + dv_arr[b];
+            if (!mg_is_finite_f32(sc)) sc = -1e30f;
+            if (p.write_logits != 0u) {
+              float wv = (p.softcap > 0.0f) ? (p.softcap * mg_tanh_safe(sc / p.softcap)) : sc;
+              out_logits[loff] = bfloat(wv);
+            }
+            if (sc > sm_tval[b][sw][7]) {
+              int pos_i = 7;
+              while (pos_i > 0 && sc > sm_tval[b][sw][pos_i - 1]) {
+                sm_tval[b][sw][pos_i] = sm_tval[b][sw][pos_i - 1];
+                sm_tidx[b][sw][pos_i] = sm_tidx[b][sw][pos_i - 1];
+                --pos_i;
+              }
+              sm_tval[b][sw][pos_i] = sc;
+              sm_tidx[b][sw][pos_i] = int(v);
+            }
+          }
         }
       }
     }
