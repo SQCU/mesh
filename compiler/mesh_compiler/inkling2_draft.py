@@ -3172,10 +3172,39 @@ class Inkling2SpeculativeRunner:
         v_list: list[torch.Tensor] = []
         last_logits: torch.Tensor | None = None
 
+        prefill_family = self.bundle.get("prefill_family")
         use_ring = self._tap_ring is not None
         while idx < len(prompt_ids):
             rem = len(prompt_ids) - idx
-            if cg_pre is not None and p_chunk > 1 and rem >= p_chunk:
+            if prefill_family is not None and rem > 1:
+                step_len = min(rem, prefill_family.max_size)
+                cg_p = prefill_family.for_size(step_len)
+                chunk = prompt_ids[idx : idx + step_len]
+                positions = list(range(pos, pos + step_len))
+                cg_p.state_view("tok").copy_(torch.tensor(chunk, dtype=torch.int32))
+                cg_p.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
+                cg_p.state_view("seq_lens").fill_(pos + step_len)
+                if not self.gpu_tau and "tau" in cg_p._state_meta:
+                    cg_p.state_view("tau").copy_(compute_tau(self.cfg, positions))
+                ms, _, _ = cg_p.run(n_steps=1, warm_steps=0)
+                if use_ring:
+                    self._ensure_tap_ring_capacity(pos + step_len)
+                    assert self._tap_ring is not None
+                    pouts = cg_p.output_views()
+                    last_logits = pouts[0][0, : self.cfg.vocab_size]
+                    self._tap_ring[:, pos : pos + step_len, :].copy_(
+                        pouts[1].view(self.n_taps, step_len, self.cfg.hidden_size)
+                    )
+                else:
+                    lg, tp, kk, vv, _ = self._unpack_outputs(cg_p.output_views(), step_len, has_sconv=False)
+                    last_logits = lg[0]
+                    taps_list.append(tp)
+                    k_list.append(kk)
+                    v_list.append(vv)
+                total_ms += ms
+                pos += step_len
+                idx += step_len
+            elif cg_pre is not None and p_chunk > 1 and rem >= p_chunk:
                 chunk = prompt_ids[idx : idx + p_chunk]
                 positions = list(range(pos, pos + p_chunk))
                 cg_pre.state_view("tok").copy_(torch.tensor(chunk, dtype=torch.int32))
@@ -3405,13 +3434,22 @@ class Inkling2SpeculativeRunner:
             total_verify_ms = 0.0
             verify_steps = 0
             t_gen0 = time.perf_counter()
-            hdr_len = 3 + max_ver_len
+            hdr_len = 7 + 4 * max_ver_len
             while True:
                 hdr = self.coord.bcast_ints(None, hdr_len)
-                done, pos, step_ver_len = hdr[0], hdr[1], hdr[2]
+                done, pos, step_ver_len, step_flags, mask_lo_i32, mask_hi_i32, temp_i32 = hdr[:7]
                 if done:
                     break
-                block_toks = hdr[3 : 3 + step_ver_len]
+                use_in_cb_r = bool(step_flags & 1)
+                is_tree_r = bool(step_flags & 2)
+                off_h = 7
+                block_toks = hdr[off_h : off_h + step_ver_len]
+                off_h += max_ver_len
+                tree_parent_r = hdr[off_h : off_h + step_ver_len]
+                off_h += max_ver_len
+                tree_depths_r = hdr[off_h : off_h + step_ver_len]
+                off_h += max_ver_len
+                dprob_bits_r = hdr[off_h : off_h + step_ver_len]
                 if step_ver_len <= 1:
                     cg_dec.state_view("tok").fill_(int(block_toks[0]))
                     cg_dec.state_view("slot_mapping").fill_(pos)
@@ -3426,7 +3464,7 @@ class Inkling2SpeculativeRunner:
                 cg_cm = self.sconv_commit_buckets.get(step_ver_len)
                 pre_sconv = (
                     None
-                    if cg_cm is not None
+                    if (use_in_cb_r or cg_cm is not None)
                     else (
                         cg_dec.state_view("k_conv_states").clone(),
                         cg_dec.state_view("v_conv_states").clone(),
@@ -3440,28 +3478,75 @@ class Inkling2SpeculativeRunner:
                 cg_ver.state_view("seq_lens").fill_(pos + step_ver_len)
                 if "q_positions" in cg_ver._state_meta:
                     qp_r = cg_ver.state_view("q_positions")
-                    qp_r[:step_ver_len].copy_(torch.tensor(positions, dtype=torch.int32))
-                    qp_r[step_ver_len] = 0
-                    qp_r[step_ver_len + 1] = 0
-                if not self.gpu_tau:
-                    cg_ver.state_view("tau").copy_(compute_tau(self.cfg, positions))
-                ms_v, _, _ = cg_ver.run(n_steps=1, warm_steps=0)
-                total_verify_ms += ms_v
-                verify_steps += 1
-                accepted = self.coord.bcast_ints(None, 1)[0]
-                if accepted < step_ver_len - 1:
-                    if cg_cm is not None:
-                        ctrl_t = torch.tensor([accepted - 2, accepted - 1, accepted], dtype=torch.int32)
-                        if "ctrl_buf" in cg_cm._state_meta:
-                            cg_cm.state_view("ctrl_buf").copy_(ctrl_t)
-                        else:
-                            cg_cm.state_view("accept_buf").fill_(int(accepted))
-                        cg_cm.run(n_steps=1, warm_steps=0)
+                    if is_tree_r:
+                        qp_r[:step_ver_len].copy_(torch.tensor([pos + d for d in tree_depths_r], dtype=torch.int32))
+                        qp_r[step_ver_len] = int(mask_lo_i32)
+                        qp_r[step_ver_len + 1] = int(mask_hi_i32)
                     else:
-                        assert pre_sconv is not None
-                        _, _, _, _, sconv_ins = self._unpack_outputs(cg_ver.output_views(), step_ver_len, has_sconv=True)
-                        assert sconv_ins is not None
-                        self._rollback_sconv(cg_dec, pre_sconv, sconv_ins, accepted, step_ver_len, n_visits)
+                        qp_r[:step_ver_len].copy_(torch.tensor(positions, dtype=torch.int32))
+                        qp_r[step_ver_len] = 0
+                        qp_r[step_ver_len + 1] = 0
+                if "tree_parent" in cg_ver._state_meta:
+                    tp_r = cg_ver.state_view("tree_parent")
+                    if is_tree_r:
+                        tp_r.copy_(torch.tensor(tree_parent_r, dtype=torch.int32))
+                    else:
+                        tp_r.copy_(torch.arange(-1, step_ver_len - 1, dtype=torch.int32))
+                if not self.gpu_tau:
+                    tau_pos_r = [pos + d for d in tree_depths_r] if is_tree_r else positions
+                    cg_ver.state_view("tau").copy_(compute_tau(self.cfg, tau_pos_r))
+                if use_in_cb_r:
+                    cg_ver.state_view("pos_buf").fill_(int(pos))
+                    cg_ver.state_view("anchor_pos_buf").fill_(int(pos))
+                    if "temp_buf" in cg_ver._state_meta:
+                        temp_r = struct.unpack("!f", struct.pack("!i", int(temp_i32)))[0]
+                        cg_ver.state_view("temp_buf").fill_(float(max(0.0, temp_r)))
+                    if "draft_probs" in cg_ver._state_meta:
+                        dp_r = cg_ver.state_view("draft_probs")
+                        dp_vals = [struct.unpack("!f", struct.pack("!i", int(b)))[0] for b in dprob_bits_r]
+                        dp_r.fill_(1.0)
+                        n_dp = min(int(dp_r.numel()), len(dp_vals))
+                        if n_dp > 0:
+                            dp_r[:n_dp].copy_(torch.tensor(dp_vals[:n_dp], dtype=torch.float32))
+                    ms_v, _, _ = cg_ver.run(n_steps=1, warm_steps=0)
+                    total_verify_ms += ms_v
+                    verify_steps += 1
+                    if is_tree_r:
+                        st_row_r = cg_ver.state_view("stats_buf")[0]
+                        acc_r = int(st_row_r[0].item())
+                        ver_outs_r = cg_ver.output_views()
+                        acc_slots_r = [int(ver_outs_r[1][j].item()) for j in range(acc_r + 1)]
+                        if any(s != j for j, s in enumerate(acc_slots_r)):
+                            self._compact_kv_tree_slots(pos, acc_slots_r)
+                else:
+                    ms_v, _, _ = cg_ver.run(n_steps=1, warm_steps=0)
+                    total_verify_ms += ms_v
+                    verify_steps += 1
+                    acc_msg = self.coord.bcast_ints(None, 1 + max_ver_len)
+                    accepted = acc_msg[0]
+                    acc_slots_r = acc_msg[1 : 1 + accepted + 1]
+                    if is_tree_r and any(s != j for j, s in enumerate(acc_slots_r)):
+                        self._compact_kv_tree_slots(pos, acc_slots_r)
+                    if is_tree_r or accepted < step_ver_len - 1:
+                        if cg_cm is not None:
+                            ctrl_t = torch.tensor(
+                                [
+                                    acc_slots_r[accepted - 2] if accepted >= 2 else (accepted - 2),
+                                    acc_slots_r[accepted - 1] if accepted >= 1 else (accepted - 1),
+                                    acc_slots_r[accepted],
+                                ],
+                                dtype=torch.int32,
+                            )
+                            if "ctrl_buf" in cg_cm._state_meta:
+                                cg_cm.state_view("ctrl_buf").copy_(ctrl_t)
+                            else:
+                                cg_cm.state_view("accept_buf").fill_(int(accepted))
+                            cg_cm.run(n_steps=1, warm_steps=0)
+                        else:
+                            assert pre_sconv is not None
+                            _, _, _, _, sconv_ins = self._unpack_outputs(cg_ver.output_views(), step_ver_len, has_sconv=True)
+                            assert sconv_ins is not None
+                            self._rollback_sconv(cg_dec, pre_sconv, sconv_ins, accepted, step_ver_len, n_visits)
             wall_ms = (time.perf_counter() - t_gen0) * 1000.0
             yield {
                 "new_tokens": [],
@@ -3549,7 +3634,7 @@ class Inkling2SpeculativeRunner:
         generated = [first_tok]
         anchor_tok = first_tok
         pos = len(prompt_ids)
-        hdr_len = 3 + max_ver_len
+        hdr_len = 7 + 4 * max_ver_len
 
         total_draft_ms = 0.0
         total_verify_ms = 0.0
@@ -3562,7 +3647,7 @@ class Inkling2SpeculativeRunner:
         hit_eos = first_tok in eos_set
         if hit_eos or len(generated) >= max_new_tokens:
             if self.coord is not None and self.world_size > 1:
-                self.coord.bcast_ints([1, 0, 0] + [0] * max_ver_len, hdr_len)
+                self.coord.bcast_ints([1] + [0] * (hdr_len - 1), hdr_len)
             wall_ms = (time.perf_counter() - t_gen0) * 1000.0
             yield {
                 "new_tokens": [first_tok],
@@ -3671,7 +3756,7 @@ class Inkling2SpeculativeRunner:
                         if self.draft.markov_on_metal and (
                             temperature <= 0.0 or "temp_buf" in self.draft.block_step._state_meta
                         ):
-                            if enable_tree_spec and temperature <= 0.0 and self.draft.tree_lanes >= 2 and self.world_size == 1:
+                            if enable_tree_spec and temperature <= 0.0 and self.draft.tree_lanes >= 2:
                                 tree_toks_t, tree_top8_t, tree_probs_t = self.draft.propose_block_tree(
                                     anchor_tok, pos, active_k=k_draft, temperature=temperature
                                 )
@@ -3744,7 +3829,6 @@ class Inkling2SpeculativeRunner:
             if (
                 enable_tree_spec
                 and temperature <= 0.0
-                and self.world_size == 1
                 and k_draft >= 2
                 and tree_toks_t is not None
                 and tree_top8_t is not None
@@ -3779,9 +3863,36 @@ class Inkling2SpeculativeRunner:
                 step_ver_len = 1 if k_verify <= 0 else (k_verify + 1)
                 block_toks = [anchor_tok] + (draft_ids[:k_verify] if k_verify > 0 else [])
 
+            step_use_in_cb = (
+                step_ver_len > 1
+                and ("stats_buf" in self.verify_buckets[step_ver_len]._state_meta)
+                and (self.online_trainer is None)
+            )
             if self.coord is not None and self.world_size > 1:
-                pad = [0] * (max_ver_len - step_ver_len)
-                self.coord.bcast_ints([0, pos, step_ver_len] + block_toks + pad, hdr_len)
+                step_flags = (1 if step_use_in_cb else 0) | (2 if is_tree_step else 0)
+                mask_lo_i32 = int(tree_mask_lo if tree_mask_lo < 0x80000000 else tree_mask_lo - 0x100000000)
+                mask_hi_i32 = int(tree_mask_hi if tree_mask_hi < 0x80000000 else tree_mask_hi - 0x100000000)
+                temp_i32 = struct.unpack("!i", struct.pack("!f", float(max(0.0, temperature))))[0]
+                tok_pad = block_toks + [0] * (max_ver_len - step_ver_len)
+                if is_tree_step and tree_parent_list is not None and tree_depths_list is not None:
+                    tp_pad = tree_parent_list + [0] * (max_ver_len - step_ver_len)
+                    td_pad = tree_depths_list + [0] * (max_ver_len - step_ver_len)
+                else:
+                    tp_pad = list(range(-1, step_ver_len - 1)) + [0] * (max_ver_len - step_ver_len)
+                    td_pad = list(range(step_ver_len)) + [0] * (max_ver_len - step_ver_len)
+                dp_vals_0 = [1.0] * max_ver_len
+                if draft_probs.numel() > 0:
+                    for j_dp in range(min(max_ver_len, int(draft_probs.numel()))):
+                        dp_vals_0[j_dp] = float(draft_probs[j_dp].item())
+                dp_bits_0 = [struct.unpack("!i", struct.pack("!f", v))[0] for v in dp_vals_0]
+                self.coord.bcast_ints(
+                    [0, pos, step_ver_len, step_flags, mask_lo_i32, mask_hi_i32, temp_i32]
+                    + tok_pad
+                    + tp_pad
+                    + td_pad
+                    + dp_bits_0,
+                    hdr_len,
+                )
 
             ver_taps_nth: torch.Tensor | None = None
             ver_taps: torch.Tensor | None = None
@@ -3957,7 +4068,8 @@ class Inkling2SpeculativeRunner:
                             bonus_tok = int(torch.multinomial(torch.softmax(lg_last / temperature, dim=-1), 1).item())
 
                     if self.coord is not None and self.world_size > 1:
-                        self.coord.bcast_ints([accepted], 1)
+                        slots_pad = acc_slots + [0] * (max_ver_len - len(acc_slots))
+                        self.coord.bcast_ints([accepted] + slots_pad, 1 + max_ver_len)
 
                     if is_tree_step or accepted < k_verify:
                         if cg_cm is not None:
@@ -4061,7 +4173,7 @@ class Inkling2SpeculativeRunner:
             done_now = hit_eos or len(generated) >= max_new_tokens
             if done_now:
                 if self.coord is not None and self.world_size > 1:
-                    self.coord.bcast_ints([1, 0, 0] + [0] * max_ver_len, hdr_len)
+                    self.coord.bcast_ints([1] + [0] * (hdr_len - 1), hdr_len)
                 if self.online_trainer is not None and len(all_toks) > self.draft.cfg.block_size + 2:
                     traj = OnlineTrajectory(
                         tokens=torch.tensor(all_toks, dtype=torch.long),

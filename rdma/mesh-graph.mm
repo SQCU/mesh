@@ -24,6 +24,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "mesh-graph.h"
@@ -9790,13 +9791,45 @@ void mesh_graph_destroy(mesh_graph_t *g) {
       g->worker.join();
     }
     if (g->attached) {
+      std::unordered_set<uint32_t> released_pages;
+      std::unordered_set<uint32_t> released_land;
       for (auto &c : g->crossings) {
         if (c.src_base_page != MESH_PAGE_NONE) {
-          for (uint32_t k = 0; k < c.total_src_pages; k++) mesh_release(&g->ctx, c.src_base_page + k);
+          for (uint32_t k = 0; k < c.total_src_pages; k++) {
+            const uint32_t pg = c.src_base_page + k;
+            if (released_pages.insert(pg).second) mesh_release(&g->ctx, pg);
+          }
         }
         if (!c.land[g->rank].empty()) {
-          mesh_clear_indices(&g->ctx, c.land[g->rank].data(), static_cast<uint32_t>(c.land[g->rank].size()));
-          mesh_free_indices(&g->ctx, c.land[g->rank].data(), static_cast<uint32_t>(c.land[g->rank].size()));
+          std::vector<uint32_t> uniq_land;
+          uniq_land.reserve(c.land[g->rank].size());
+          for (uint32_t idx : c.land[g->rank]) {
+            if (released_land.insert(idx).second) uniq_land.push_back(idx);
+          }
+          if (!uniq_land.empty()) {
+            mesh_clear_indices(&g->ctx, uniq_land.data(), static_cast<uint32_t>(uniq_land.size()));
+            mesh_free_indices(&g->ctx, uniq_land.data(), static_cast<uint32_t>(uniq_land.size()));
+          }
+        }
+      }
+      for (auto &rw : g->ring_weights) {
+        if (rw.src_base_page != MESH_PAGE_NONE) {
+          const uint32_t cnt = kGenSlots * rw.pages_per_frame;
+          for (uint32_t k = 0; k < cnt; ++k) {
+            const uint32_t pg = rw.src_base_page + k;
+            if (released_pages.insert(pg).second) mesh_release(&g->ctx, pg);
+          }
+        }
+        if (!rw.land[g->rank].empty()) {
+          std::vector<uint32_t> uniq_land;
+          uniq_land.reserve(rw.land[g->rank].size());
+          for (uint32_t idx : rw.land[g->rank]) {
+            if (released_land.insert(idx).second) uniq_land.push_back(idx);
+          }
+          if (!uniq_land.empty()) {
+            mesh_clear_indices(&g->ctx, uniq_land.data(), static_cast<uint32_t>(uniq_land.size()));
+            mesh_free_indices(&g->ctx, uniq_land.data(), static_cast<uint32_t>(uniq_land.size()));
+          }
         }
       }
       mesh_detach(&g->ctx);
