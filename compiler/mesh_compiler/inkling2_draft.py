@@ -3245,8 +3245,8 @@ class Inkling2SpeculativeRunner:
         tree_probs: torch.Tensor,
         target_len: int,
         *,
-        branch_p1_thresh: float = 0.72,
-        branch_p2_min: float = 0.12,
+        branch_p1_thresh: float = 0.85,
+        branch_p2_min: float = 0.08,
     ) -> tuple[list[int], list[int], list[int], int, int, list[float]] | None:
         """Select optimal concentration-guided k-branch tree fitting inside `verify_{target_len}`."""
         b_lanes, k_steps = int(tree_toks.shape[0]), int(tree_toks.shape[1])
@@ -3745,9 +3745,9 @@ class Inkling2SpeculativeRunner:
             ):
                 p1_0 = float(tree_probs_t[0, 0, 0].item())
                 p2_0 = float(tree_probs_t[0, 0, 1].item())
-                if p1_0 < 0.72 and p2_0 >= 0.12:
+                if p1_0 < 0.85 and p2_0 >= 0.08:
                     # Pick largest affordable tree bucket (prefer 5 for moderate uncertainty, 8 for flat/bimodal)
-                    if (p1_0 + p2_0) < 0.78 and 8 in self.verify_buckets and k_draft >= 3:
+                    if (p1_0 + p2_0) < 0.88 and 8 in self.verify_buckets and k_draft >= 3:
                         cand_vl = 8
                     elif 5 in self.verify_buckets:
                         cand_vl = 5

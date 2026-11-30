@@ -7536,6 +7536,17 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBytes:&retire length:sizeof(retire) atIndex:2];
             [enc setBuffer:g->counter_buf offset:0 atIndex:3];
             [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            // Keep donor's local page-table output slot valid if donor also consumes op.out[0]!
+            if (nbytes > 0u && (bsrc.mtl != bdst.mtl || bsrc.off != bdst.off)) {
+              const uint32_t n_u32 = (nbytes + 3u) >> 2u;
+              MgTransposeDesc td{1u, 1u, n_u32, 4u};
+              [enc setComputePipelineState:get_pso(g, g->lib_kvcodec, "mg_transpose_abc_bac")];
+              [enc setBuffer:bsrc.mtl offset:bsrc.off atIndex:0];
+              [enc setBuffer:bdst.mtl offset:bdst.off atIndex:1];
+              [enc setBytes:&td length:sizeof(td) atIndex:2];
+              [enc dispatchThreads:MTLSizeMake(n_u32, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(n_u32, 256), 1, 1)];
+            }
           } else if (me == rw.dst_rank && phase != 1u) {
             uint64_t seq = 0;
             const uint32_t db_slot = alloc_db(g, DB_RING_WEIGHT, op.u[3], g_slot,
