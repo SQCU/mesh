@@ -4261,23 +4261,20 @@ def lower_fx_to_mesh_ir(
     return ir_graph
 
 
-def compile_fx_to_metal(
-    exported_program,
+def _emit_compiled_metal_from_ir(
+    lib,
+    handle,
+    ir_graph: MeshIRGraph,
+    output_specs: list[tuple[str, str, torch.dtype]],
+    alias_map: dict[str, str],
+    state_meta: dict[str, tuple[int, tuple[int, ...], torch.dtype]],
+    kept_weights: list[torch.Tensor],
+    weight_bytes: int,
+    fx_node_count: int,
+    horiz_packed_meta: dict[tuple[str, ...], tuple[int, int, int]],
     *,
     world_size: int = 1,
-    rank: int = 0,
-    comm_id: str = "",
-    wire_mode: str | None = None,
-    cluster_plan_bundle_path: str | None = None,
-    transport: str = METAL_EP_TRANSPORT,
-    max_decode_steps: int = 128,
-    shared_buffers: dict[str, tuple[CompiledFXMetal, str]] | None = None,
-    weight_loader: Any | None = None,
-    lib_path: str | pathlib.Path | None = None,
-    hardware: str = "m5_ultra",
-    enable_ir_passes: bool = True,
-    enable_transient_heap: bool = True,
-    kv_policy: MixedKVPolicy | None = None,
+    wm_str: str = "auto",
     unified_page_table: bool = True,
     page_table_page_bytes: int = 4096,
     use_mesh0_page_table: bool = False,
@@ -4287,47 +4284,7 @@ def compile_fx_to_metal(
     page_table_reserve_bytes: int = 0,
     concurrent_with: tuple[CompiledFXMetal, ...] = (),
 ) -> CompiledFXMetal:
-    """Compile a torch.export.ExportedProgram end-to-end into ONE single native Metal command buffer."""
-    wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
-    if cluster_plan_bundle_path is not None:
-        try:
-            bundle = json.loads(pathlib.Path(cluster_plan_bundle_path).read_bytes())
-        except (OSError, ValueError) as exc:
-            raise MetalEpRdmaError(f"Unable to read Metal plan bundle: {exc}") from exc
-        attestation = verify_metal_bundle_attestation(
-            bundle,
-            world_size=world_size,
-            transport=transport,
-            wire_mode=None if wm_str == "auto" else wm_str,
-        )
-        for section in (bundle, bundle["mesh"], bundle["parallelism"]):
-            if section.get("transport", transport) != transport:
-                raise MetalEpRdmaError("Bundle transport must match /mesh0")
-        if wm_str == "auto" or wm_str not in WIRE_MODE_MAP:
-            wm_str = attestation["normalized_wire_codec"]
-    elif transport != METAL_EP_TRANSPORT:
-        raise MetalEpRdmaError("Metal RDMA graphs require /mesh0 transport")
-    wm_int = WIRE_MODE_MAP[wm_str]
-    lib = load_libmesh_graph(lib_path)
-    handle = lib.mesh_graph_create(int(world_size), int(rank), comm_id.encode("utf-8"), int(wm_int))
-    if not handle:
-        raise RuntimeError("mesh_graph_create failed")
-
-    ir_graph, output_nodes, alias_map, state_meta, kept_weights, weight_bytes, fx_node_count, horiz_packed_meta = _lower_fx_to_ir_internal(
-        exported_program,
-        world_size=world_size,
-        rank=rank,
-        wm_int=wm_int,
-        max_decode_steps=max_decode_steps,
-        shared_buffers=shared_buffers,
-        weight_loader=weight_loader,
-        lib=lib,
-        handle=handle,
-        hardware=hardware,
-        enable_ir_passes=enable_ir_passes,
-        enable_transient_heap=enable_transient_heap,
-        kv_policy=kv_policy,
-    )
+    """Emit a native Metal command-buffer graph (`CompiledFXMetal`) from an optimized `MeshIRGraph`."""
     vals = ir_graph.values
     ops = ir_graph.nodes
 
@@ -4354,13 +4311,11 @@ def compile_fx_to_metal(
         return tv.buf_id
 
     output_meta: list[tuple[str, int, tuple[int, ...], torch.dtype]] = []
-    for on in output_nodes:
-        rn_name = resolve_name(on.name)
+    for on_name, raw_rn_name, dt in output_specs:
+        rn_name = resolve_name(raw_rn_name)
         tv = vals[rn_name]
-        val_t = on.meta["val"]
-        dt = torch.int32 if val_t.dtype == torch.int64 else val_t.dtype
         bid = _ensure_output_buf(rn_name)
-        output_meta.append((on.name, bid, tv.shape, dt))
+        output_meta.append((on_name, bid, tv.shape, dt))
 
     # 4. Unified Single Page-Table Packing Solver (replaces fragmented MG_BUF_ARENA + MG_BUF_TRANSIENT + wcodec_scratch!)
     transient_count = 0
@@ -4618,4 +4573,99 @@ def compile_fx_to_metal(
         stats,
         horiz_packed_meta=horiz_packed_meta,
         page_table_plan=pt_plan,
+    )
+
+
+def compile_fx_to_metal(
+    exported_program,
+    *,
+    world_size: int = 1,
+    rank: int = 0,
+    comm_id: str = "",
+    wire_mode: str | None = None,
+    cluster_plan_bundle_path: str | None = None,
+    transport: str = METAL_EP_TRANSPORT,
+    max_decode_steps: int = 128,
+    shared_buffers: dict[str, tuple[CompiledFXMetal, str]] | None = None,
+    weight_loader: Any | None = None,
+    lib_path: str | pathlib.Path | None = None,
+    hardware: str = "m5_ultra",
+    enable_ir_passes: bool = True,
+    enable_transient_heap: bool = True,
+    kv_policy: MixedKVPolicy | None = None,
+    unified_page_table: bool = True,
+    page_table_page_bytes: int = 4096,
+    use_mesh0_page_table: bool = False,
+    ring_transfers: tuple[RingWeightTransfer, ...] = (),
+    shared_page_table_from: CompiledFXMetal | None = None,
+    absorb_kv_buffers: tuple[str, ...] = (),
+    page_table_reserve_bytes: int = 0,
+    concurrent_with: tuple[CompiledFXMetal, ...] = (),
+) -> CompiledFXMetal:
+    """Compile a torch.export.ExportedProgram end-to-end into ONE single native Metal command buffer."""
+    wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
+    if cluster_plan_bundle_path is not None:
+        try:
+            bundle = json.loads(pathlib.Path(cluster_plan_bundle_path).read_bytes())
+        except (OSError, ValueError) as exc:
+            raise MetalEpRdmaError(f"Unable to read Metal plan bundle: {exc}") from exc
+        attestation = verify_metal_bundle_attestation(
+            bundle,
+            world_size=world_size,
+            transport=transport,
+            wire_mode=None if wm_str == "auto" else wm_str,
+        )
+        for section in (bundle, bundle["mesh"], bundle["parallelism"]):
+            if section.get("transport", transport) != transport:
+                raise MetalEpRdmaError("Bundle transport must match /mesh0")
+        if wm_str == "auto" or wm_str not in WIRE_MODE_MAP:
+            wm_str = attestation["normalized_wire_codec"]
+    elif transport != METAL_EP_TRANSPORT:
+        raise MetalEpRdmaError("Metal RDMA graphs require /mesh0 transport")
+    wm_int = WIRE_MODE_MAP[wm_str]
+    lib = load_libmesh_graph(lib_path)
+    handle = lib.mesh_graph_create(int(world_size), int(rank), comm_id.encode("utf-8"), int(wm_int))
+    if not handle:
+        raise RuntimeError("mesh_graph_create failed")
+
+    ir_graph, output_nodes, alias_map, state_meta, kept_weights, weight_bytes, fx_node_count, horiz_packed_meta = _lower_fx_to_ir_internal(
+        exported_program,
+        world_size=world_size,
+        rank=rank,
+        wm_int=wm_int,
+        max_decode_steps=max_decode_steps,
+        shared_buffers=shared_buffers,
+        weight_loader=weight_loader,
+        lib=lib,
+        handle=handle,
+        hardware=hardware,
+        enable_ir_passes=enable_ir_passes,
+        enable_transient_heap=enable_transient_heap,
+        kv_policy=kv_policy,
+    )
+    output_specs = [
+        (on.name, on.name, torch.int32 if on.meta["val"].dtype == torch.int64 else on.meta["val"].dtype)
+        for on in output_nodes
+    ]
+    return _emit_compiled_metal_from_ir(
+        lib,
+        handle,
+        ir_graph,
+        output_specs,
+        alias_map,
+        state_meta,
+        kept_weights,
+        weight_bytes,
+        fx_node_count,
+        horiz_packed_meta,
+        world_size=world_size,
+        wm_str=wm_str,
+        unified_page_table=unified_page_table,
+        page_table_page_bytes=page_table_page_bytes,
+        use_mesh0_page_table=use_mesh0_page_table,
+        ring_transfers=ring_transfers,
+        shared_page_table_from=shared_page_table_from,
+        absorb_kv_buffers=absorb_kv_buffers,
+        page_table_reserve_bytes=page_table_reserve_bytes,
+        concurrent_with=concurrent_with,
     )

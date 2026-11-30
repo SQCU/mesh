@@ -12,6 +12,7 @@ import torch.nn.functional as F
 
 from .fx_metal import CompiledFXMetal, compile_fx_to_metal
 from .numerics_ir import MixedKVPolicy, StorageCodec
+from .shape_family import CompiledShapeFamily, compile_symbolic_shape_family
 
 
 @dataclass
@@ -854,6 +855,8 @@ class Inkling2BatchedDecodeStep(Inkling2CompiledStep):
     ) -> torch.Tensor:
         eps = self.cfg.rms_norm_eps
         norm_v = self.cfg.attn_res_normalize_values
+        bsz = int(tok.shape[0])
+        bt_active = block_table[:bsz] if int(block_table.shape[0]) != bsz else block_table
         h0 = torch.ops.mesh.rms_norm(F.embedding(tok, self.embed_tokens), self.embed_norm_weight, eps)
 
         stack_t: torch.Tensor | None = None
@@ -925,8 +928,13 @@ class Inkling2BatchedDecodeStep(Inkling2CompiledStep):
             sinks = F.linear(x_q, a.attn_sink_proj)
 
             kv_dim_local = a.n_kv_local * a.head_dim
-            kc_in = k_conv_states[visit_idx][:, :kv_dim_local] if int(k_conv_states.shape[2]) != kv_dim_local else k_conv_states[visit_idx]
-            vc_in = v_conv_states[visit_idx][:, :kv_dim_local] if int(v_conv_states.shape[2]) != kv_dim_local else v_conv_states[visit_idx]
+            kc_v = k_conv_states[visit_idx]
+            vc_v = v_conv_states[visit_idx]
+            if int(kc_v.shape[0]) != bsz:
+                kc_v = kc_v[:bsz]
+                vc_v = vc_v[:bsz]
+            kc_in = kc_v[:, :kv_dim_local] if int(kc_v.shape[1]) != kv_dim_local else kc_v
+            vc_in = vc_v[:, :kv_dim_local] if int(vc_v.shape[1]) != kv_dim_local else vc_v
             if a.is_local:
                 assert a.k_sconv_weight is not None and a.v_sconv_weight is not None
                 k_c = torch.ops.mesh.sconv_update(
@@ -964,15 +972,18 @@ class Inkling2BatchedDecodeStep(Inkling2CompiledStep):
             )
             attn_g = torch.ops.mesh.paged_mixed_attention(
                 q_out, r_out, kv_pools[visit_idx], page_codecs, page_offsets,
-                block_table, seq_lens, a.rel_logits_proj, sinks, gate, None,
+                bt_active, seq_lens, a.rel_logits_proj, sinks, gate, None,
                 a.n_q_local, a.n_kv_local, a.head_dim, a.d_rel, a.rel_extent, a.window, a.scale,
                 1, False,
             )
             attn_raw = F.linear(attn_g, a.wo_ud)
             if self.world_size > 1 and not a.attn_replicated:
                 attn_raw = torch.ops.mesh.all_reduce_sum(attn_raw)
+            ac_v = attn_conv_states[visit_idx]
+            if int(ac_v.shape[0]) != bsz:
+                ac_v = ac_v[:bsz]
             attn_out = torch.ops.mesh.sconv_update(
-                attn_raw.unsqueeze(1), layer.attn_sconv_weight, attn_conv_states[visit_idx], self.cfg.sconv_kernel_size, False
+                attn_raw.unsqueeze(1), layer.attn_sconv_weight, ac_v, self.cfg.sconv_kernel_size, False
             ).squeeze(1)
 
             first_in_block = (lid % self.block_size) == 0
@@ -993,8 +1004,11 @@ class Inkling2BatchedDecodeStep(Inkling2CompiledStep):
                 )[0]
 
             mlp_raw = layer.mlp(mlp_in)
+            mc_v = mlp_conv_states[visit_idx]
+            if int(mc_v.shape[0]) != bsz:
+                mc_v = mc_v[:bsz]
             mlp_out = torch.ops.mesh.sconv_update(
-                mlp_raw.unsqueeze(1), layer.mlp_sconv_weight, mlp_conv_states[visit_idx], self.cfg.sconv_kernel_size, False
+                mlp_raw.unsqueeze(1), layer.mlp_sconv_weight, mc_v, self.cfg.sconv_kernel_size, False
             ).squeeze(1)
 
             if first_in_block:
@@ -1760,8 +1774,27 @@ def compile_inkling2_buckets(
     share_map = {k: (cg_dec, k) for k in cg_dec._state_meta if k not in per_step_inputs}
 
     cg_prefill: CompiledFXMetal | None = None
+    prefill_family: CompiledShapeFamily | None = None
     page_table_owner: CompiledFXMetal = cg_dec
-    if prefill_chunk > 1:
+    if prefill_chunk >= 3:
+        prefill_family = compile_symbolic_shape_family(
+            mod_dec,
+            _sample_inputs,
+            max_size=prefill_chunk,
+            min_size=1,
+            shared_buffers=share_map,
+            world_size=world_size,
+            rank=rank,
+            comm_id=f"{comm_id}_pre",
+            wire_mode=wire_mode,
+            kv_policy=kv_policy,
+            shared_page_table_from=page_table_owner,
+        )
+        prefill_family._cache[1] = cg_dec
+        cg_prefill = prefill_family.for_size(prefill_chunk)
+        if cg_prefill.stats.page_table_bytes > page_table_owner.stats.page_table_bytes:
+            page_table_owner = cg_prefill
+    elif prefill_chunk > 1:
         ep_pre = torch.export.export(mod_dec, _sample_inputs(prefill_chunk))
         cg_prefill = compile_fx_to_metal(
             ep_pre,
@@ -1931,52 +1964,100 @@ def compile_inkling2_buckets(
 
     eff_batch_sizes = tuple(sorted({int(b) for b in (batch_sizes or ()) if int(b) >= 2}))
     batch_decode_buckets: dict[int, CompiledFXMetal] = {}
+    batch_decode_family: CompiledShapeFamily | None = None
     if eff_batch_sizes:
+        max_bsz = max(eff_batch_sizes)
         per_step_batch = {
             "tok", "slot_mapping", "block_table", "seq_lens", "tau",
             "k_conv_states", "v_conv_states", "attn_conv_states", "mlp_conv_states",
         }
         share_map_batch = {k: (cg_dec, k) for k in cg_dec._state_meta if k not in per_step_batch}
         kv_dim_local_max = n_kv_local * cfg.head_dim
-        for bsz in sorted(eff_batch_sizes, reverse=True):
-            with torch.device("meta"):
-                mod_b = Inkling2BatchedDecodeStep(
-                    cfg,
-                    batch_size=bsz,
-                    world_size=world_size,
-                    rank=rank,
-                    tail_mxfp8_repack=tail_mxfp8_repack,
-                    vocab_parallel=vocab_parallel,
-                    attn_replicated=layer_1push,
-                ).eval()
-            meta_b_in = (
-                torch.zeros((bsz,), dtype=torch.int32, device="meta"),
-                torch.zeros((bsz,), dtype=torch.int64, device="meta"),
-                torch.zeros((bsz, max_pages), dtype=torch.int32, device="meta"),
-                torch.ones((bsz,), dtype=torch.int32, device="meta"),
-                torch.ones((bsz,), dtype=torch.float32, device="meta"),
+        with torch.device("meta"):
+            mod_b = Inkling2BatchedDecodeStep(
+                cfg,
+                batch_size=max_bsz,
+                world_size=world_size,
+                rank=rank,
+                tail_mxfp8_repack=tail_mxfp8_repack,
+                vocab_parallel=vocab_parallel,
+                attn_replicated=layer_1push,
+            ).eval()
+
+        def _batch_meta_inputs(b_active: int, b_backing: int = max_bsz) -> tuple[torch.Tensor, ...]:
+            return (
+                torch.zeros((b_active,), dtype=torch.int32, device="meta"),
+                torch.zeros((b_active,), dtype=torch.int64, device="meta"),
+                torch.zeros((b_backing, max_pages), dtype=torch.int32, device="meta"),
+                torch.ones((b_active,), dtype=torch.int32, device="meta"),
+                torch.ones((b_active,), dtype=torch.float32, device="meta"),
                 torch.zeros((max_pages,), dtype=torch.uint8, device="meta"),
                 torch.arange(max_pages, dtype=torch.int64, device="meta") * page_bytes_per_side,
                 torch.zeros((cfg.num_layer_visits, pool_bytes_per_visit), dtype=torch.uint8, device="meta"),
-                torch.zeros((cfg.num_layer_visits, bsz, kv_dim_local_max, 3), dtype=torch.bfloat16, device="meta"),
-                torch.zeros((cfg.num_layer_visits, bsz, kv_dim_local_max, 3), dtype=torch.bfloat16, device="meta"),
-                torch.zeros((cfg.num_layer_visits, bsz, cfg.hidden_size, 3), dtype=torch.bfloat16, device="meta"),
-                torch.zeros((cfg.num_layer_visits, bsz, cfg.hidden_size, 3), dtype=torch.bfloat16, device="meta"),
+                torch.zeros((cfg.num_layer_visits, b_backing, kv_dim_local_max, 3), dtype=torch.bfloat16, device="meta"),
+                torch.zeros((cfg.num_layer_visits, b_backing, kv_dim_local_max, 3), dtype=torch.bfloat16, device="meta"),
+                torch.zeros((cfg.num_layer_visits, b_backing, cfg.hidden_size, 3), dtype=torch.bfloat16, device="meta"),
+                torch.zeros((cfg.num_layer_visits, b_backing, cfg.hidden_size, 3), dtype=torch.bfloat16, device="meta"),
             )
-            ep_b = torch.export.export(mod_b, meta_b_in)
-            cg_b = compile_fx_to_metal(
-                ep_b,
+
+        # Compile max_bsz owner graph allocating ONE shared `[max_bsz, ...]` block_table + sconv bank
+        ep_bmax = torch.export.export(mod_b, _batch_meta_inputs(max_bsz, max_bsz))
+        cg_bmax = compile_fx_to_metal(
+            ep_bmax,
+            world_size=world_size,
+            rank=rank,
+            comm_id=f"{comm_id}_b{max_bsz}",
+            wire_mode=wire_mode,
+            shared_buffers=share_map_batch,
+            kv_policy=kv_policy,
+            shared_page_table_from=page_table_owner,
+        )
+        if cg_bmax.stats.page_table_bytes > page_table_owner.stats.page_table_bytes:
+            page_table_owner = cg_bmax
+        batch_decode_buckets[max_bsz] = cg_bmax
+
+        # Lift a zero-copy SymbolicShapeFamily for exact `B in [1 .. max_bsz]` sharing the SAME
+        # `block_table[max_bsz]` & `*_conv_states[visits, max_bsz]` buffers (zero copies on B transitions!)
+        if max_bsz >= 4:
+            shared_batch_state = dict(share_map_batch)
+            for snm in ("block_table", "k_conv_states", "v_conv_states", "attn_conv_states", "mlp_conv_states"):
+                shared_batch_state[snm] = (cg_bmax, snm)
+            probes_b = (3, 5) if max_bsz >= 6 else (2, 3)
+            batch_decode_family = compile_symbolic_shape_family(
+                mod_b,
+                lambda b_act: _batch_meta_inputs(b_act, max_bsz),
+                max_size=max_bsz,
+                min_size=1,
+                probe_sizes=probes_b,
+                shared_buffers=shared_batch_state,
                 world_size=world_size,
                 rank=rank,
-                comm_id=f"{comm_id}_b{bsz}",
+                comm_id=f"{comm_id}_b",
                 wire_mode=wire_mode,
-                shared_buffers=share_map_batch,
                 kv_policy=kv_policy,
                 shared_page_table_from=page_table_owner,
             )
-            if cg_b.stats.page_table_bytes > page_table_owner.stats.page_table_bytes:
-                page_table_owner = cg_b
-            batch_decode_buckets[bsz] = cg_b
+            batch_decode_family._cache[max_bsz] = cg_bmax
+            for bsz in eff_batch_sizes:
+                batch_decode_buckets[bsz] = batch_decode_family.for_size(bsz)
+        else:
+            for bsz in eff_batch_sizes:
+                if bsz == max_bsz:
+                    continue
+                ep_b = torch.export.export(mod_b, _batch_meta_inputs(bsz, max_bsz))
+                shared_batch_state = dict(share_map_batch)
+                for snm in ("block_table", "k_conv_states", "v_conv_states", "attn_conv_states", "mlp_conv_states"):
+                    shared_batch_state[snm] = (cg_bmax, snm)
+                batch_decode_buckets[bsz] = compile_fx_to_metal(
+                    ep_b,
+                    world_size=world_size,
+                    rank=rank,
+                    comm_id=f"{comm_id}_b{bsz}",
+                    wire_mode=wire_mode,
+                    shared_buffers=shared_batch_state,
+                    kv_policy=kv_policy,
+                    shared_page_table_from=page_table_owner,
+                )
         batch_decode_buckets = dict(sorted(batch_decode_buckets.items()))
 
     return {
@@ -1984,6 +2065,7 @@ def compile_inkling2_buckets(
         "loaded_tensors": loaded,
         "decode": cg_dec,
         "prefill": cg_prefill,
+        "prefill_family": prefill_family,
         "verify": cg_verify,
         "verify_buckets": verify_buckets,
         "sconv_commit_buckets": sconv_commit_buckets,
@@ -1991,7 +2073,9 @@ def compile_inkling2_buckets(
         "verify_in_cb": use_verify_in_cb,
         "gpu_tau": True,
         "batch_decode_buckets": batch_decode_buckets,
+        "batch_decode_family": batch_decode_family,
         "batch_sizes": eff_batch_sizes,
+        "max_batch_size": max(eff_batch_sizes) if eff_batch_sizes else 1,
         "prefill_chunk": prefill_chunk,
         "verify_len": max_verify_len,
         "verify_lens": eff_verify_lens,
@@ -2032,6 +2116,7 @@ def run_inkling2_step(
     """Run one compiled prefill or decode step; returns `(logits[vocab_size], steady_ms)`."""
     cfg: Inkling2CompiledConfig = bundle["config"]
     cg_pre: CompiledFXMetal | None = bundle.get("prefill")
+    prefill_family: CompiledShapeFamily | None = bundle.get("prefill_family")
     cg_dec: CompiledFXMetal = bundle["decode"]
     p_chunk = int(bundle.get("prefill_chunk", 1))
     pos = int(start_pos)
@@ -2042,13 +2127,29 @@ def run_inkling2_step(
     gpu_tau = bool(bundle.get("gpu_tau", False))
     while idx < len(token_ids):
         rem = len(token_ids) - idx
-        if cg_pre is not None and p_chunk > 1 and rem >= p_chunk:
+        if prefill_family is not None and rem > 1:
+            step_len = min(rem, prefill_family.max_size)
+            cg_p = prefill_family.for_size(step_len)
+            chunk = token_ids[idx : idx + step_len]
+            positions = list(range(pos, pos + step_len))
+            cg_p.state_view("tok").copy_(torch.tensor(chunk, dtype=torch.int32))
+            cg_p.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
+            cg_p.state_view("seq_lens").fill_(pos + step_len)
+            if not gpu_tau and "tau" in cg_p._state_meta:
+                cg_p.state_view("tau").copy_(compute_tau(cfg, positions))
+            ms, _, _ = cg_p.run(n_steps=1, warm_steps=0)
+            total_ms += ms
+            ov0 = cg_p.output_views()[0]
+            last_logits = ov0 if ov0.dtype == torch.int32 else ov0[0, : cfg.vocab_size]
+            pos += step_len
+            idx += step_len
+        elif cg_pre is not None and p_chunk > 1 and rem >= p_chunk:
             chunk = token_ids[idx : idx + p_chunk]
             positions = list(range(pos, pos + p_chunk))
             cg_pre.state_view("tok").copy_(torch.tensor(chunk, dtype=torch.int32))
             cg_pre.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
             cg_pre.state_view("seq_lens").fill_(pos + p_chunk)
-            if not gpu_tau:
+            if not gpu_tau and "tau" in cg_pre._state_meta:
                 cg_pre.state_view("tau").copy_(compute_tau(cfg, positions))
             ms, _, _ = cg_pre.run(n_steps=1, warm_steps=0)
             total_ms += ms
@@ -2061,7 +2162,7 @@ def run_inkling2_step(
             cg_dec.state_view("tok").fill_(tok_i)
             cg_dec.state_view("slot_mapping").fill_(pos)
             cg_dec.state_view("seq_lens").fill_(pos + 1)
-            if not gpu_tau:
+            if not gpu_tau and "tau" in cg_dec._state_meta:
                 cg_dec.state_view("tau").copy_(compute_tau(cfg, [pos]))
             ms, _, _ = cg_dec.run(n_steps=1, warm_steps=0)
             total_ms += ms

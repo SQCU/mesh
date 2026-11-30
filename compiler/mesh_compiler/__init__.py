@@ -96,6 +96,12 @@ from .page_table_solver import (
     solve_unified_page_table,
 )
 
+from .shape_family import (
+    CompiledShapeFamily,
+    SymAffine,
+    compile_symbolic_shape_family,
+)
+
 __all__ = [
     "ABI_NAMESPACES",
     "AdaptiveKController",
@@ -156,6 +162,9 @@ __all__ = [
     "UnifiedPageTablePlan",
     "solve_ring_weight_pingpong",
     "solve_unified_page_table",
+    "CompiledShapeFamily",
+    "SymAffine",
+    "compile_symbolic_shape_family",
     "QualityEvidence",
     "RAD_FWHT64_BASIS",
     "SM120_RTX5090_REGISTRY",
