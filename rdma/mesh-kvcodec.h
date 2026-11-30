@@ -52,7 +52,8 @@ enum mg_mixed_attn_flags : uint32_t {
   MG_ATTN_FLAG_SINK_BF16     = 1u << 13,
   MG_ATTN_FLAG_FAST_SINGLE_PASS = 1u << 14,
   MG_ATTN_FLAG_ORTHO_CANCELLED  = 1u << 15,
-  MG_ATTN_FLAG_KEQV_K_NORM      = 1u << 16
+  MG_ATTN_FLAG_KEQV_K_NORM      = 1u << 16,
+  MG_ATTN_FLAG_TREE_MASK        = 1u << 17
 };
 
 enum mg_sconv_flags : uint32_t {
@@ -85,7 +86,8 @@ enum mg_spec_verify_flags : uint32_t {
   MG_SPEC_FLAG_TREE            = 1u << 1,
   MG_SPEC_FLAG_FULL_DRAFT_PROB = 1u << 2,
   MG_SPEC_FLAG_FP32_LOGITS     = 1u << 3,
-  MG_SPEC_FLAG_UNIT_DRAFT_PROB = 1u << 4
+  MG_SPEC_FLAG_UNIT_DRAFT_PROB = 1u << 4,
+  MG_SPEC_FLAG_WRITE_SCONV_CTRL = 1u << 5
 };
 
 // ---- Host/Device Constant Descriptor Structs ----
@@ -127,6 +129,8 @@ struct MgMixedAttnDesc {
   float    logit_softcap;
   float    rvq_body_std;
   float    k_norm_eps;
+  uint32_t tree_mask_lo;
+  uint32_t tree_mask_hi;
 };
 
 struct MgInkling2PrepDesc {
@@ -174,6 +178,8 @@ struct MgSconvDesc {
   uint32_t H_dyn;
   uint32_t flags;
   float    inv_norm;
+  uint32_t tree_parent_packed;
+  uint32_t _pad_sc0;
 };
 
 struct MgAttnResDesc {
@@ -316,6 +322,7 @@ constant uint MG_ATTN_FLAG_SINK_BF16       = 1u << 13;
 constant uint MG_ATTN_FLAG_FAST_SINGLE_PASS = 1u << 14;
 constant uint MG_ATTN_FLAG_ORTHO_CANCELLED  = 1u << 15;
 constant uint MG_ATTN_FLAG_KEQV_K_NORM      = 1u << 16;
+constant uint MG_ATTN_FLAG_TREE_MASK        = 1u << 17;
 
 constant uint MG_SCONV_FLAG_DYNAMIC        = 1u << 0;
 constant uint MG_SCONV_FLAG_STATIC_K_MAJOR = 1u << 1;
@@ -339,6 +346,7 @@ constant uint MG_SPEC_FLAG_TREE            = 1u << 1;
 constant uint MG_SPEC_FLAG_FULL_DRAFT_PROB = 1u << 2;
 constant uint MG_SPEC_FLAG_FP32_LOGITS     = 1u << 3;
 constant uint MG_SPEC_FLAG_UNIT_DRAFT_PROB = 1u << 4;
+constant uint MG_SPEC_FLAG_WRITE_SCONV_CTRL = 1u << 5;
 
 constant ulong MG_RAD_MASK = 0x965a3c69a5c3695aul;
 
@@ -394,6 +402,8 @@ struct MgMixedAttnDesc {
   float logit_softcap;
   float rvq_body_std;
   float k_norm_eps;
+  uint  tree_mask_lo;
+  uint  tree_mask_hi;
 };
 
 struct MgInkling2PrepDesc {
@@ -441,6 +451,8 @@ struct MgSconvDesc {
   uint  H_dyn;
   uint  flags;
   float inv_norm;
+  uint  tree_parent_packed;
+  uint  _pad_sc0;
 };
 
 struct MgAttnResDesc {
@@ -1632,8 +1644,20 @@ inline void mg_decode_kv_block_to_smem(
           if (lane + 32u < vecs8) u27_1 = mg_unpack_27b(row_w, lane + 32u);
         }
 
+        const bool use_tree_mask = ((cfg.flags & MG_ATTN_FLAG_TREE_MASK) != 0u) && ((cfg.tree_mask_lo | cfg.tree_mask_hi) != 0u);
+        const ulong tree_mask = ulong(cfg.tree_mask_lo) | (ulong(cfg.tree_mask_hi) << 32ul);
+        const int prefix_len = int(seq_len) - int(cfg.q_len);
+        const int eff_kpos = (use_tree_mask && has_q_pos && kpos >= prefix_len && uint(kpos - prefix_len) < cfg.q_len)
+            ? q_positions[b * cfg.q_len + uint(kpos - prefix_len)]
+            : kpos;
+
         for (uint qi = 0u; qi < q_cnt; ++qi) {
-          int dist = q_pos_reg[qi] - kpos;
+          if (use_tree_mask && kpos >= prefix_len) {
+            uint k_slot = uint(kpos - prefix_len);
+            uint q_slot = q_base + qi;
+            if (k_slot >= 8u || q_slot >= 8u || ((tree_mask >> (q_slot * 8u + k_slot)) & 1ul) == 0ul) continue;
+          }
+          int dist = q_pos_reg[qi] - eff_kpos;
           if (dist < 0) continue;
           if (cfg.sliding_window > 0u && uint(dist) >= cfg.sliding_window) continue;
 
@@ -1917,10 +1941,22 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
         float4 k_loc = float4(sk[lane], sk[lane + 32u], sk[lane + 64u], sk[lane + 96u]);
         float4 v_loc = k_eq_v ? k_loc : float4(sv[lane], sv[lane + 32u], sv[lane + 64u], sv[lane + 96u]);
 
+        const bool use_tree_mask = ((cfg.flags & MG_ATTN_FLAG_TREE_MASK) != 0u) && ((cfg.tree_mask_lo | cfg.tree_mask_hi) != 0u);
+        const ulong tree_mask = ulong(cfg.tree_mask_lo) | (ulong(cfg.tree_mask_hi) << 32ul);
+        const int prefix_len = int(seq_len) - int(cfg.q_len);
+        const int eff_kpos = (use_tree_mask && has_q_pos && kpos >= prefix_len && uint(kpos - prefix_len) < cfg.q_len)
+            ? q_positions[b * cfg.q_len + uint(kpos - prefix_len)]
+            : kpos;
+
         #pragma clang loop unroll(full)
         for (uint qi = 0u; qi < Q_TILE; ++qi) {
           if (qi >= q_cnt) continue;
-          int dist = q_pos_reg[qi] - kpos;
+          if (use_tree_mask && kpos >= prefix_len) {
+            uint k_slot = uint(kpos - prefix_len);
+            uint q_slot = q_base + qi;
+            if (k_slot >= 8u || q_slot >= 8u || ((tree_mask >> (q_slot * 8u + k_slot)) & 1ul) == 0ul) continue;
+          }
+          int dist = q_pos_reg[qi] - eff_kpos;
           if (dist < 0) continue;
           if (cfg.sliding_window > 0u && uint(dist) >= cfg.sliding_window) continue;
 
@@ -2479,26 +2515,56 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
   uint head_dim = max(cfg.C / h_dyn, 1u);
   uint dh = min(c / head_dim, h_dyn - 1u);
 
-  for (uint t = 0u; t < cfg.T; ++t) {
-    ulong xoff = (ulong(b) * cfg.T + t) * cfg.C + c;
-    float xt = float(x_in[xoff]);
-    float acc = no_res ? 0.0f : xt;
-    if (!is_dyn) {
-      // Static: oldest tap first (sw0 * s0 + sw1 * s1 + sw2 * s2 + sw3 * xt)
-      acc += sw0 * s0 + sw1 * s1 + sw2 * s2 + sw3 * xt;
-    } else {
-      // Dynamic (newest tap first: lag=0 -> xt, lag=1 -> s2, lag=2 -> s1, lag=3 -> s0)
-      ulong doff = ((ulong(b) * cfg.T + t) * h_dyn + dh) * 4ul;
-      float d0 = float(dyn_w[doff + 0u]);
-      float d1 = float(dyn_w[doff + 1u]);
-      float d2 = float(dyn_w[doff + 2u]);
-      float d3 = float(dyn_w[doff + 3u]);
-      acc += (sw0 + d0) * xt + (sw1 + d1) * s2 + (sw2 + d2) * s1 + (sw3 + d3) * s0;
+  const uint tp_pk = cfg.tree_parent_packed;
+  if (tp_pk != 0u && cfg.T <= 8u) {
+    const float pre0 = s0, pre1 = s1, pre2 = s2;
+    float hist[8];
+    for (uint t = 0u; t < cfg.T; ++t) {
+      ulong xoff = (ulong(b) * cfg.T + t) * cfg.C + c;
+      float xt = float(x_in[xoff]);
+      hist[t] = xt;
+      int a1 = int((tp_pk >> (t * 4u)) & 0xFu) - 1;
+      int a2 = (a1 >= 0 && uint(a1) < t) ? (int((tp_pk >> (uint(a1) * 4u)) & 0xFu) - 1) : -1;
+      int a3 = (a2 >= 0 && uint(a2) < uint(a1)) ? (int((tp_pk >> (uint(a2) * 4u)) & 0xFu) - 1) : -1;
+      float t2 = (a1 >= 0) ? hist[uint(a1)] : pre2;
+      float t1 = (a1 >= 0) ? ((a2 >= 0) ? hist[uint(a2)] : pre2) : pre1;
+      float t0 = (a1 >= 0) ? ((a2 >= 0) ? ((a3 >= 0) ? hist[uint(a3)] : pre2) : pre1) : pre0;
+      float acc = no_res ? 0.0f : xt;
+      if (!is_dyn) {
+        acc += sw0 * t0 + sw1 * t1 + sw2 * t2 + sw3 * xt;
+      } else {
+        ulong doff = ((ulong(b) * cfg.T + t) * h_dyn + dh) * 4ul;
+        float d0 = float(dyn_w[doff + 0u]);
+        float d1 = float(dyn_w[doff + 1u]);
+        float d2 = float(dyn_w[doff + 2u]);
+        float d3 = float(dyn_w[doff + 3u]);
+        acc += (sw0 + d0) * xt + (sw1 + d1) * t2 + (sw2 + d2) * t1 + (sw3 + d3) * t0;
+      }
+      y_out[xoff] = bfloat(acc * inv_norm);
+      s0 = t1; s1 = t2; s2 = xt;
     }
-    y_out[xoff] = bfloat(acc * inv_norm);
-    s0 = s1;
-    s1 = s2;
-    s2 = xt;
+  } else {
+    for (uint t = 0u; t < cfg.T; ++t) {
+      ulong xoff = (ulong(b) * cfg.T + t) * cfg.C + c;
+      float xt = float(x_in[xoff]);
+      float acc = no_res ? 0.0f : xt;
+      if (!is_dyn) {
+        // Static: oldest tap first (sw0 * s0 + sw1 * s1 + sw2 * s2 + sw3 * xt)
+        acc += sw0 * s0 + sw1 * s1 + sw2 * s2 + sw3 * xt;
+      } else {
+        // Dynamic (newest tap first: lag=0 -> xt, lag=1 -> s2, lag=2 -> s1, lag=3 -> s0)
+        ulong doff = ((ulong(b) * cfg.T + t) * h_dyn + dh) * 4ul;
+        float d0 = float(dyn_w[doff + 0u]);
+        float d1 = float(dyn_w[doff + 1u]);
+        float d2 = float(dyn_w[doff + 2u]);
+        float d3 = float(dyn_w[doff + 3u]);
+        acc += (sw0 + d0) * xt + (sw1 + d1) * s2 + (sw2 + d2) * s1 + (sw3 + d3) * s0;
+      }
+      y_out[xoff] = bfloat(acc * inv_norm);
+      s0 = s1;
+      s1 = s2;
+      s2 = xt;
+    }
   }
 
   state_io[sbase + 0u] = bfloat(s0);
@@ -2564,20 +2630,46 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
   device vec<bfloat, 4>* y4 = reinterpret_cast<device vec<bfloat, 4>*>(y_out);
   const device vec<bfloat, 4>* dw4 = reinterpret_cast<const device vec<bfloat, 4>*>(dyn_w);
 
-  for (uint t = 0u; t < cfg.T; ++t) {
-    const ulong xoff4 = (ulong(b) * cfg.T + t) * C4 + c4;
-    float4 xt = float4(x4[xoff4]);
-    float4 acc = no_res ? float4(0.0f) : xt;
-    if (!is_dyn) {
-      acc += sw0 * s0 + sw1 * s1 + sw2 * s2 + sw3 * xt;
-    } else {
-      float4 dw = float4(dw4[(ulong(b) * cfg.T + t) * h_dyn + dh]);
-      acc += (sw0 + dw.x) * xt + (sw1 + dw.y) * s2 + (sw2 + dw.z) * s1 + (sw3 + dw.w) * s0;
+  const uint tp_pk = cfg.tree_parent_packed;
+  if (tp_pk != 0u && cfg.T <= 8u) {
+    const float4 pre0 = s0, pre1 = s1, pre2 = s2;
+    float4 hist[8];
+    for (uint t = 0u; t < cfg.T; ++t) {
+      const ulong xoff4 = (ulong(b) * cfg.T + t) * C4 + c4;
+      float4 xt = float4(x4[xoff4]);
+      hist[t] = xt;
+      int a1 = int((tp_pk >> (t * 4u)) & 0xFu) - 1;
+      int a2 = (a1 >= 0 && uint(a1) < t) ? (int((tp_pk >> (uint(a1) * 4u)) & 0xFu) - 1) : -1;
+      int a3 = (a2 >= 0 && uint(a2) < uint(a1)) ? (int((tp_pk >> (uint(a2) * 4u)) & 0xFu) - 1) : -1;
+      float4 t2 = (a1 >= 0) ? hist[uint(a1)] : pre2;
+      float4 t1 = (a1 >= 0) ? ((a2 >= 0) ? hist[uint(a2)] : pre2) : pre1;
+      float4 t0 = (a1 >= 0) ? ((a2 >= 0) ? ((a3 >= 0) ? hist[uint(a3)] : pre2) : pre1) : pre0;
+      float4 acc = no_res ? float4(0.0f) : xt;
+      if (!is_dyn) {
+        acc += sw0 * t0 + sw1 * t1 + sw2 * t2 + sw3 * xt;
+      } else {
+        float4 dw = float4(dw4[(ulong(b) * cfg.T + t) * h_dyn + dh]);
+        acc += (sw0 + dw.x) * xt + (sw1 + dw.y) * t2 + (sw2 + dw.z) * t1 + (sw3 + dw.w) * t0;
+      }
+      y4[xoff4] = vec<bfloat, 4>(acc * inv_norm);
+      s0 = t1; s1 = t2; s2 = xt;
     }
-    y4[xoff4] = vec<bfloat, 4>(acc * inv_norm);
-    s0 = s1;
-    s1 = s2;
-    s2 = xt;
+  } else {
+    for (uint t = 0u; t < cfg.T; ++t) {
+      const ulong xoff4 = (ulong(b) * cfg.T + t) * C4 + c4;
+      float4 xt = float4(x4[xoff4]);
+      float4 acc = no_res ? float4(0.0f) : xt;
+      if (!is_dyn) {
+        acc += sw0 * s0 + sw1 * s1 + sw2 * s2 + sw3 * xt;
+      } else {
+        float4 dw = float4(dw4[(ulong(b) * cfg.T + t) * h_dyn + dh]);
+        acc += (sw0 + dw.x) * xt + (sw1 + dw.y) * s2 + (sw2 + dw.z) * s1 + (sw3 + dw.w) * s0;
+      }
+      y4[xoff4] = vec<bfloat, 4>(acc * inv_norm);
+      s0 = s1;
+      s1 = s2;
+      s2 = xt;
+    }
   }
 
   st4[0] = vec<bfloat, 4>(float4(s0.x, s1.x, s2.x, s0.y));
@@ -4015,6 +4107,7 @@ inline float mg_load_logit(const device uchar* buf, ulong idx, bool is_f32) {
     device int* stats_out              [[buffer(10)]], // [steps, stats_stride]: [n_acc, t_star, acc_toks...]
     device int* out_accepted_slots     [[buffer(11)]], // [K + 1] accepted slot indices (for tree KV rollback)
     constant MgSpecVerifyDesc& cfg     [[buffer(12)]],
+    device int* out_sconv_ctrl         [[buffer(13)]], // [3] last-3 accepted slot indices (or -1/-2 for pre_state)
     uint tid                           [[thread_index_in_threadgroup]],
     uint lane                          [[thread_index_in_simdgroup]],
     uint sg                            [[simdgroup_index_in_threadgroup]]) {
@@ -4251,6 +4344,11 @@ inline float mg_load_logit(const device uchar* buf, ulong idx, bool is_f32) {
       for (uint j = 0u; j <= K; ++j) {
         out_accepted_slots[j] = (j <= n_acc && j < 64u) ? sm_acc_slots[j] : -1;
       }
+    }
+    if ((cfg.flags & MG_SPEC_FLAG_WRITE_SCONV_CTRL) != 0u) {
+      out_sconv_ctrl[0] = (n_acc >= 2u && n_acc < 64u) ? sm_acc_slots[n_acc - 2u] : (int(n_acc) - 2);
+      out_sconv_ctrl[1] = (n_acc >= 1u && n_acc < 64u) ? sm_acc_slots[n_acc - 1u] : (int(n_acc) - 1);
+      out_sconv_ctrl[2] = (n_acc < 64u) ? sm_acc_slots[n_acc] : int(last_slot);
     }
     pos_buf[0] = p0 + int(n_acc) + 1;
     anchor_pos_buf[0] = p0 + int(n_acc);

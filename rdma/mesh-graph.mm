@@ -50,6 +50,7 @@ enum DbKind : uint32_t {
   DB_REDUCE = 0,
   DB_GATHER = 1,
   DB_ARGMAX = 2,
+  DB_RING_WEIGHT = 3,
 };
 
 struct alignas(64) Doorbell {
@@ -172,6 +173,19 @@ struct CrossingSlot {
   id<MTLSharedEvent> ready = nil;
   uint32_t land_per_gen = 0; // pages_per_frame (reduce) or world*pages_per_frame (gather) or world (argmax)
   std::vector<uint32_t> land[kMaxRanks]; // [rank][kGenSlots * land_per_gen]
+  id<MTLBuffer> land_buf = nil;
+  uint32_t active_db_slot = 0;
+  uint64_t active_db_seq = 0;
+};
+
+struct RingWeightSlot {
+  uint32_t donor_rank = 0;
+  uint32_t dst_rank = 0;
+  uint32_t nbytes = 0;
+  uint32_t pages_per_frame = 1;
+  uint32_t last_page_bytes = 4096;
+  uint32_t src_base_page = MESH_PAGE_NONE;
+  std::vector<uint32_t> land[kMaxRanks];
   id<MTLBuffer> land_buf = nil;
   uint32_t active_db_slot = 0;
   uint64_t active_db_seq = 0;
@@ -520,6 +534,30 @@ kernel void mg_ep_doorbell(device ulong *db [[buffer(0)]], constant ulong2 &args
     mesh_ring_ret(db, uint(args.x), args.y);
   else
     mesh_ring_pub(db, uint(args.x), args.y);
+}
+kernel void mg_ring_weight_send(device const ushort *src [[buffer(0)]], device ushort *tx [[buffer(1)]],
+                                constant uint &n_u16 [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+  if (gid < n_u16) mesh_sys_write<ushort>((device uchar *)tx, gid, src[gid]);
+}
+kernel void mg_ring_weight_land(const device ulong *table [[buffer(0)]], const device uchar *arena [[buffer(1)]],
+                                const device uint *indices [[buffer(2)]], device uchar *dst [[buffer(3)]],
+                                constant uint4 &cfg [[buffer(4)]], uint group [[threadgroup_position_in_grid]],
+                                uint i [[thread_index_in_threadgroup]]) {
+  // cfg = {land_base, pages_per_frame, total_bytes, 0}
+  uint page = group;
+  if (page >= cfg.y) return;
+  ulong pos = ulong(page) * 4096ul;
+  ulong bytes = ulong(cfg.z);
+  if (pos >= bytes) return;
+  uint index = indices[cfg.x + page];
+  threadgroup uint physical_page[1];
+  if (i == 0) physical_page[0] = mesh_poll_land(table, index, 0u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint phys = physical_page[0];
+  if (phys == 0xffffffffu) return;
+  for (uint j = i * 2u; j < 4096u && pos + j < bytes; j += 256u) {
+    ((device ushort *)(dst + pos))[j / 2u] = mesh_sys_read<ushort>(arena + ulong(phys) * 4096ul, j / 2u);
+  }
 }
 kernel void mg_ep_land(const device ulong *table [[buffer(0)]], const device uchar *arena [[buffer(1)]],
                        const device uint *indices [[buffer(2)]], device uchar *ring [[buffer(3)]],
@@ -3281,6 +3319,9 @@ struct mesh_graph {
 
   std::vector<BufSlot> bufs;
   std::vector<CrossingSlot> crossings;
+  std::vector<RingWeightSlot> ring_weights;
+  uint32_t crossing_alloc_pages = 0;
+  uint32_t crossing_raw_pages = 0;
   std::vector<mesh_graph_op> ops;
   id<MTLBuffer> sdpa_scratch = nil;
   size_t sdpa_scratch_bytes = 0;
@@ -3696,6 +3737,27 @@ static void submit_db(mesh_graph *g, const Doorbell &d) {
   if (g->world_size <= 1) return;
   const uint32_t me = static_cast<uint32_t>(g->rank);
   const uint32_t nr = static_cast<uint32_t>(g->world_size);
+  if (d.kind == DB_RING_WEIGHT) {
+    if (d.cid >= g->ring_weights.size()) return;
+    const RingWeightSlot &rw = g->ring_weights[d.cid];
+    if (me != rw.donor_rank || rw.donor_rank == rw.dst_rank) return;
+    static thread_local std::vector<struct mesh_xfer> rw_xfers;
+    rw_xfers.clear();
+    const uint32_t ppf = rw.pages_per_frame;
+    const uint32_t src0 = rw.src_base_page + d.g_slot * ppf;
+    const uint32_t dst_node = g->nodes[rw.dst_rank];
+    const uint32_t *dland = rw.land[rw.dst_rank].data() + static_cast<size_t>(d.g_slot) * ppf;
+    for (uint32_t p = 0; p < ppf; ++p) {
+      rw_xfers.push_back(mesh_xfer{
+          .src_page = src0 + p,
+          .bytes = (p + 1u == ppf) ? rw.last_page_bytes : MESH_PAGE_BYTES,
+          .dst_node = dst_node,
+          .dst_index = dland[p],
+      });
+    }
+    if (!rw_xfers.empty()) mesh_write(&g->ctx, rw_xfers.data(), static_cast<uint32_t>(rw_xfers.size()));
+    return;
+  }
   const CrossingSlot &c = g->crossings[d.cid];
   static thread_local std::vector<struct mesh_red_xfer> rxfers;
   static thread_local std::vector<struct mesh_xfer> xfers;
@@ -3776,6 +3838,15 @@ static void submit_db(mesh_graph *g, const Doorbell &d) {
 static void retire_db(mesh_graph *g, const Doorbell &d) {
   if (g->world_size <= 1) return;
   const uint32_t me = static_cast<uint32_t>(g->rank);
+  if (d.kind == DB_RING_WEIGHT) {
+    if (d.cid >= g->ring_weights.size()) return;
+    const RingWeightSlot &rw = g->ring_weights[d.cid];
+    if (me == rw.dst_rank && !rw.land[me].empty()) {
+      const size_t off = static_cast<size_t>(d.g_slot) * rw.pages_per_frame;
+      mesh_clear_indices(&g->ctx, rw.land[me].data() + off, rw.pages_per_frame);
+    }
+    return;
+  }
   const CrossingSlot &c = g->crossings[d.cid];
   const size_t off = static_cast<size_t>(d.g_slot) * c.land_per_gen;
   mesh_clear_indices(&g->ctx, c.land[me].data() + off, c.land_per_gen);
@@ -3790,6 +3861,10 @@ static void worker_fn(mesh_graph *g) {
       Doorbell &pd = g->db[phead & kDbRingMask];
       if (pd.pub_seq.load(std::memory_order_acquire) == phead + 1) {
         submit_db(g, pd);
+        if (pd.kind == DB_RING_WEIGHT && pd.cid < g->ring_weights.size() &&
+            static_cast<uint32_t>(g->rank) != g->ring_weights[pd.cid].dst_rank) {
+          pd.ret_seq.store(phead + 1, std::memory_order_release);
+        }
         phead++;
         g->pub_head.store(phead, std::memory_order_release);
         did = true;
@@ -6918,6 +6993,19 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         d.scale = (op.f[0] > 0.0f) ? op.f[0] : (1.0f / std::sqrt(static_cast<float>(D)));
         d.logit_softcap = op.f[1];
         d.k_norm_eps = (op.f[2] > 0.0f) ? op.f[2] : 1e-6f;
+        d.tree_mask_lo = 0u;
+        d.tree_mask_hi = 0u;
+        if (op.in[10] >= 0 && bqpos.host_ptr && bqpos.nbytes >= static_cast<uint64_t>(B_tot + 2u) * 4u) {
+          const uint32_t *tm = reinterpret_cast<const uint32_t *>(bqpos.host_ptr) + B_tot;
+          if ((tm[0] | tm[1]) != 0u) {
+            d.tree_mask_lo = tm[0];
+            d.tree_mask_hi = tm[1];
+            d.flags |= MG_ATTN_FLAG_TREE_MASK;
+          } else {
+            // Tree-capable q_positions buffer with tree_mask==0 -> use fast causal seq_len - q_len + q_idx!
+            d.flags &= ~MG_ATTN_FLAG_HAS_Q_POS;
+          }
+        }
 
         const size_t n_part = static_cast<size_t>(B_tot) * h_q * num_splits;
         const bool has_pt_scr = (!keqv_k_norm && op.in[11] >= 0);
@@ -7000,6 +7088,20 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         d.flags = (op.u[4] ? MG_SCONV_FLAG_DYNAMIC : 0u) |
                   (op.u[6] ? MG_SCONV_FLAG_STATIC_K_MAJOR : 0u);
         d.inv_norm = (op.f[0] > 0.0f) ? op.f[0] : 0.0f;
+        d.tree_parent_packed = 0u;
+        if (op.in[3] >= 0 && d.T <= 8u && g->bufs[op.in[3]].host_ptr &&
+            g->bufs[op.in[3]].nbytes >= static_cast<uint64_t>(d.T) * 4u) {
+          const int32_t *tp = reinterpret_cast<const int32_t *>(g->bufs[op.in[3]].host_ptr);
+          bool is_linear = true;
+          uint32_t pk = 0u;
+          for (uint32_t t = 0u; t < d.T; ++t) {
+            int32_t pv = tp[t];
+            if (pv != static_cast<int32_t>(t) - 1) is_linear = false;
+            uint32_t nib = static_cast<uint32_t>(std::max<int32_t>(0, std::min<int32_t>(pv + 1, 15)));
+            pk |= (nib << (t * 4u));
+          }
+          if (!is_linear) d.tree_parent_packed = pk;
+        }
         const uint32_t hd = d.C / std::max<uint32_t>(d.H_dyn, 1u);
         const bool use_vec4_sc = ((d.C & 3u) == 0u) && ((hd & 3u) == 0u) && (d.C >= 4u);
         [enc setComputePipelineState:get_pso(g, g->lib_kvcodec, use_vec4_sc ? "mg_sconv_update_vec4" : "mg_sconv_update")];
@@ -7111,19 +7213,31 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &bpos = g->bufs[op.in[3]];
         const BufSlot &bapos = g->bufs[op.in[4]];
         const BufSlot &bstats = g->bufs[op.in[5]];
+        const bool has_tree = (op.in[6] >= 0);
+        const bool has_dprobs = (op.in[7] >= 0);
+        const BufSlot &btree = has_tree ? g->bufs[op.in[6]] : bdr;
+        const BufSlot &bdprobs = has_dprobs ? g->bufs[op.in[7]] : bdr;
         const BufSlot &botok = g->bufs[op.out[0]];
         const BufSlot &bohid = g->bufs[op.out[1]];
+        const bool has_acc_slots = (op.out[2] >= 0);
+        const bool has_sconv_ctrl = (op.out[3] >= 0);
+        const BufSlot &bacc_slots = has_acc_slots ? g->bufs[op.out[2]] : botok;
+        const BufSlot &bsconv_ctrl = has_sconv_ctrl ? g->bufs[op.out[3]] : botok;
         const uint32_t K_spec = op.u[0], V = op.u[1], D = op.u[2], top_k = op.u[3];
         const uint32_t seed_lo = op.u[4], seed_hi = op.u[5], s_stride = op.u[6];
+        float temp = op.f[0];
+        if (op.in[8] >= 0 && g->bufs[op.in[8]].host_ptr) {
+          temp = *reinterpret_cast<const float *>(g->bufs[op.in[8]].host_ptr);
+        }
         id<MTLBuffer> scr = (op.in[11] >= 0) ? g->bufs[op.in[11]].mtl : g->wcodec_scratch;
         const NSUInteger scr_base = (op.in[11] >= 0) ? g->bufs[op.in[11]].off : 0;
 
         // 1. Sample target tokens [K_spec + 1] via Philox4x32-10
         MgSampleDesc sd{};
         sd.B = K_spec + 1u; sd.V = V; sd.top_k = top_k;
-        sd.seed_lo = seed_lo; sd.seed_hi = seed_hi; sd.step_counter = step_idx;
+        sd.seed_lo = seed_lo; sd.seed_hi = seed_hi; sd.step_counter = static_cast<uint32_t>(g->step_gen) + step_idx;
         sd.flags = (op.dtype == MG_DTYPE_F32 ? MG_SAMPLE_FLAG_FP32_LOGITS : 0u);
-        sd.temperature = op.f[0]; sd.top_p = op.f[1];
+        sd.temperature = temp; sd.top_p = op.f[1];
         [enc setComputePipelineState:get_pso(g, g->lib_kvcodec, "mg_stochastic_sample")];
         [enc setBuffer:blg.mtl offset:blg.off atIndex:0];
         [enc setBuffer:scr offset:scr_base atIndex:1];
@@ -7133,27 +7247,32 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         [enc dispatchThreadgroups:MTLSizeMake(K_spec + 1u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // 2. Verify + commit pos_buf / anchor_pos_buf / hidden / stats
+        // 2. Verify + commit pos_buf / anchor_pos_buf / hidden / stats / sconv_ctrl
         MgSpecVerifyDesc vd{};
         vd.K = K_spec; vd.V = V; vd.D = D; vd.step_idx = step_idx;
         vd.stats_stride = s_stride; vd.seed_lo = seed_lo; vd.seed_hi = seed_hi;
-        vd.flags = (op.f[0] > 0.0f ? (MG_SPEC_FLAG_STOCHASTIC | MG_SPEC_FLAG_UNIT_DRAFT_PROB) : 0u) |
+        vd.flags = (temp > 0.0f ? (MG_SPEC_FLAG_STOCHASTIC | (has_dprobs ? 0u : MG_SPEC_FLAG_UNIT_DRAFT_PROB)) : 0u) |
+                   (has_tree ? MG_SPEC_FLAG_TREE : 0u) |
+                   (has_sconv_ctrl ? MG_SPEC_FLAG_WRITE_SCONV_CTRL : 0u) |
                    (op.dtype == MG_DTYPE_F32 ? MG_SPEC_FLAG_FP32_LOGITS : 0u);
-        vd.temperature = op.f[0];
+        vd.temperature = temp;
         [enc setComputePipelineState:get_pso(g, g->lib_kvcodec, "mg_spec_block_verify")];
         [enc setBuffer:scr offset:scr_base atIndex:0];
         [enc setBuffer:bdr.mtl offset:bdr.off atIndex:1];
         [enc setBuffer:blg.mtl offset:blg.off atIndex:2];
-        [enc setBuffer:scr offset:scr_base + 256 atIndex:3];
-        [enc setBuffer:bdr.mtl offset:bdr.off atIndex:4];
+        if (has_dprobs) [enc setBuffer:bdprobs.mtl offset:bdprobs.off atIndex:3];
+        else [enc setBuffer:scr offset:scr_base + 256 atIndex:3];
+        [enc setBuffer:btree.mtl offset:btree.off atIndex:4];
         [enc setBuffer:bhid.mtl offset:bhid.off atIndex:5];
         [enc setBuffer:bpos.mtl offset:bpos.off atIndex:6];
         [enc setBuffer:bapos.mtl offset:bapos.off atIndex:7];
         [enc setBuffer:botok.mtl offset:botok.off atIndex:8];
         [enc setBuffer:bohid.mtl offset:bohid.off atIndex:9];
         [enc setBuffer:bstats.mtl offset:bstats.off atIndex:10];
-        [enc setBuffer:scr offset:scr_base + 512 atIndex:11];
+        if (has_acc_slots) [enc setBuffer:bacc_slots.mtl offset:bacc_slots.off atIndex:11];
+        else [enc setBuffer:scr offset:scr_base + 512 atIndex:11];
         [enc setBytes:&vd length:sizeof(vd) atIndex:12];
+        [enc setBuffer:bsconv_ctrl.mtl offset:bsconv_ctrl.off atIndex:13];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         break;
       }
@@ -7206,17 +7325,23 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &bfb = g->bufs[op.in[6]];
         const BufSlot &botok = g->bufs[op.out[0]];
         const BufSlot &botop = g->bufs[op.out[1]];
-        const bool has_out_lg = (op.u[4] != 0u && op.out[2] >= 0);
+        const bool has_out_lg = ((op.u[4] & 1u) != 0u && op.out[2] >= 0);
         const bool has_out_conf = (op.out[3] >= 0);
+        const bool want_top8_probs = has_out_conf && ((op.u[4] & 2u) != 0u);
+        const bool use_fold_i8 = ((op.u[4] & 4u) != 0u && op.in[10] >= 0);
+        const bool has_tree_plan = (op.in[9] >= 0);
         const BufSlot &bolg = has_out_lg ? g->bufs[op.out[2]] : bblg;
         const BufSlot &bconf = has_out_conf ? g->bufs[op.out[3]] : bblg;
+        const BufSlot &btree = has_tree_plan ? g->bufs[op.in[9]] : banc;
+        const BufSlot &bfscale = use_fold_i8 ? g->bufs[op.in[10]] : bfb;
         const uint32_t B_tot = op.u[0], n_spec = op.u[1], V = op.u[2], R = op.u[3];
         uint32_t k_run = n_spec;
         if (op.in[7] >= 0 && g->bufs[op.in[7]].host_ptr) {
           const int32_t rk = *reinterpret_cast<const int32_t *>(g->bufs[op.in[7]].host_ptr);
           if (rk >= 1 && static_cast<uint32_t>(rk) < n_spec) k_run = static_cast<uint32_t>(rk);
         }
-        const uint32_t op_flags = (has_out_lg ? 1u : 0u) | (has_out_conf ? 2u : 0u);
+        const uint32_t op_flags = (has_out_lg ? 1u : 0u) | (has_out_conf ? 2u : 0u) |
+                                  (want_top8_probs ? 4u : 0u) | (has_tree_plan ? 8u : 0u);
         const uint32_t P_v = (V + 255u) / 256u;
         const float softcap = op.f[0];
         float temp = op.f[1];
@@ -7226,12 +7351,14 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
 
         auto aln256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
         const uint32_t B_chk = std::min<uint32_t>(B_tot, 8u);
-        const size_t scr_base = (op.in[11] >= 0) ? static_cast<size_t>(g->bufs[op.in[11]].off) : 0u;
-        const size_t off_state = scr_base;
-        const size_t off_lat   = aln256(off_state + static_cast<size_t>(B_chk) * R * 2u);
-        const size_t off_prev  = aln256(off_lat + static_cast<size_t>(B_chk) * R * 2u);
-        const size_t off_pval  = aln256(off_prev + static_cast<size_t>(B_chk) * 4u);
-        const size_t off_pidx  = aln256(off_pval + static_cast<size_t>(B_chk) * P_v * 8u * 4u);
+        const size_t scr_base  = (op.in[11] >= 0) ? static_cast<size_t>(g->bufs[op.in[11]].off) : 0u;
+        const size_t off_state0 = scr_base;
+        const size_t off_state1 = aln256(off_state0 + static_cast<size_t>(B_chk) * R * 2u);
+        const size_t off_lat    = aln256(off_state1 + static_cast<size_t>(B_chk) * R * 2u);
+        const size_t off_prev   = aln256(off_lat + static_cast<size_t>(B_chk) * R * 2u);
+        const size_t off_ptop8  = aln256(off_prev + static_cast<size_t>(B_chk) * 4u);
+        const size_t off_pval   = aln256(off_ptop8 + static_cast<size_t>(B_chk) * 8u * 4u);
+        const size_t off_pidx   = aln256(off_pval + static_cast<size_t>(B_chk) * P_v * 8u * 4u);
         id<MTLBuffer> scr = (op.in[11] >= 0) ? g->bufs[op.in[11]].mtl : g->wcodec_scratch;
 
         struct MgMarkovHostParams {
@@ -7249,23 +7376,31 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           const NSUInteger tok_off = botok.off + static_cast<NSUInteger>(b0) * n_spec * 4u;
           const NSUInteger top_off = botop.off + static_cast<NSUInteger>(b0) * n_spec * 8u * 4u;
           const NSUInteger olg_off = has_out_lg ? (bolg.off + static_cast<NSUInteger>(b0) * n_spec * V * 2u) : blg_off;
-          const NSUInteger conf_off = has_out_conf ? (bconf.off + static_cast<NSUInteger>(b0) * n_spec * 4u) : 0;
+          const NSUInteger conf_stride = want_top8_probs ? (static_cast<NSUInteger>(n_spec) * 8u * 4u)
+                                                         : (static_cast<NSUInteger>(n_spec) * 4u);
+          const NSUInteger conf_off = has_out_conf ? (bconf.off + static_cast<NSUInteger>(b0) * conf_stride) : 0;
 
           for (uint32_t s = 0u; s < k_run; ++s) {
+            const size_t st_in_off  = (s & 1u) ? off_state1 : off_state0;
+            const size_t st_out_off = (s & 1u) ? off_state0 : off_state1;
             MgMarkovHostParams mp{nb, n_spec, V, R, s, P_v, op_flags, softcap, temp, op.u[5], op.u[6], static_cast<uint32_t>(g->step_gen) + step_idx};
             [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_markov_rnn_step")];
             [enc setBuffer:bctx.mtl offset:ctx_off atIndex:0];
             [enc setBuffer:banc.mtl offset:anc_off atIndex:1];
             [enc setBuffer:bw1.mtl offset:bw1.off atIndex:2];
             [enc setBuffer:brnn.mtl offset:brnn.off atIndex:3];
-            [enc setBuffer:scr offset:off_state atIndex:4];
+            [enc setBuffer:scr offset:st_in_off atIndex:4];
             [enc setBuffer:scr offset:off_lat atIndex:5];
             [enc setBuffer:scr offset:off_prev atIndex:6];
             [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+            [enc setBuffer:btree.mtl offset:btree.off atIndex:8];
+            [enc setBuffer:scr offset:off_ptop8 atIndex:9];
+            [enc setBuffer:scr offset:st_out_off atIndex:10];
             [enc dispatchThreadgroups:MTLSizeMake(nb, 1, 1) threadsPerThreadgroup:MTLSizeMake(R, 1, 1)];
             if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_markov_fold_bias_topk_parts")];
+            [enc setComputePipelineState:get_pso(g, g->lib_wcodec,
+                use_fold_i8 ? "mg_markov_fold_bias_topk_parts_i8" : "mg_markov_fold_bias_topk_parts")];
             [enc setBuffer:bblg.mtl offset:blg_off atIndex:0];
             [enc setBuffer:scr offset:off_lat atIndex:1];
             [enc setBuffer:bfw.mtl offset:bfw.off atIndex:2];
@@ -7274,6 +7409,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBuffer:scr offset:off_pidx atIndex:5];
             [enc setBuffer:bolg.mtl offset:olg_off atIndex:6];
             [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+            if (use_fold_i8) [enc setBuffer:bfscale.mtl offset:bfscale.off atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(P_v, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -7285,6 +7421,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBuffer:scr offset:off_prev atIndex:4];
             [enc setBytes:&mp length:sizeof(mp) atIndex:5];
             [enc setBuffer:bconf.mtl offset:conf_off atIndex:6];
+            [enc setBuffer:scr offset:off_ptop8 atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(nb, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             if (concurrent && (s + 1u < k_run || b0 + 8u < B_tot)) {
               [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -7350,14 +7487,87 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         break;
       }
       case MG_OP_WEIGHT_RING_FETCH: {
-        // Unified single page-table ring weight fetch (local donor copy or /mesh0 ring landing read)
+        // Unified single page-table ring weight fetch: live one-sided /mesh0 BULK8 RDMA on world_size > 1,
+        // or local GPU page-table copy on world_size == 1 / self-donor.
         const BufSlot &bsrc = g->bufs[op.in[0]];
         const BufSlot &bdst = g->bufs[op.out[0]];
+        const bool use_rdma = (g->world_size > 1 && g->attached && op.u[4] != 0u &&
+                               op.u[3] < g->ring_weights.size());
+        if (use_rdma) {
+          RingWeightSlot &rw = g->ring_weights[op.u[3]];
+          const uint32_t me = static_cast<uint32_t>(g->rank);
+          const uint32_t phase = op.u[5]; // 0 = full, 1 = send only, 2 = land only
+          const uint32_t g_slot = static_cast<uint32_t>((g->step_gen + step_idx) % kGenSlots);
+          const uint32_t nbytes = static_cast<uint32_t>(std::min<uint64_t>(rw.nbytes, std::min<uint64_t>(bsrc.nbytes, bdst.nbytes)));
+          if (rw.donor_rank == rw.dst_rank) {
+            if (me == rw.dst_rank && phase != 1u && nbytes > 0u && (bsrc.mtl != bdst.mtl || bsrc.off != bdst.off)) {
+              const uint32_t n_u32 = (nbytes + 3u) >> 2u;
+              MgTransposeDesc td{1u, 1u, n_u32, 4u};
+              [enc setComputePipelineState:get_pso(g, g->lib_kvcodec, "mg_transpose_abc_bac")];
+              [enc setBuffer:bsrc.mtl offset:bsrc.off atIndex:0];
+              [enc setBuffer:bdst.mtl offset:bdst.off atIndex:1];
+              [enc setBytes:&td length:sizeof(td) atIndex:2];
+              [enc dispatchThreads:MTLSizeMake(n_u32, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(n_u32, 256), 1, 1)];
+            }
+            break;
+          }
+          if (me == rw.donor_rank && phase != 2u) {
+            uint64_t seq = 0;
+            const uint32_t db_slot = alloc_db(g, DB_RING_WEIGHT, op.u[3], g_slot,
+                                              rw.pages_per_frame, rw.last_page_bytes, 0, seq);
+            rw.active_db_slot = db_slot;
+            rw.active_db_seq = seq;
+            const NSUInteger tx_off = g->arena_bias +
+                static_cast<NSUInteger>(rw.src_base_page + g_slot * rw.pages_per_frame) * MESH_PAGE_BYTES;
+            const uint32_t n_u16 = (nbytes + 1u) >> 1u;
+            [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ring_weight_send")];
+            [enc setBuffer:bsrc.mtl offset:bsrc.off atIndex:0];
+            [enc setBuffer:g->arena_buf offset:tx_off atIndex:1];
+            [enc setBytes:&n_u16 length:sizeof(n_u16) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(n_u16, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(n_u16, 256), 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            const uint64_t args[2] = {db_slot, seq};
+            const uint32_t retire = 0u;
+            [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ep_doorbell")];
+            [enc setBuffer:g->db_buf offset:0 atIndex:0];
+            [enc setBytes:args length:sizeof(args) atIndex:1];
+            [enc setBytes:&retire length:sizeof(retire) atIndex:2];
+            [enc setBuffer:g->counter_buf offset:0 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+          } else if (me == rw.dst_rank && phase != 1u) {
+            uint64_t seq = 0;
+            const uint32_t db_slot = alloc_db(g, DB_RING_WEIGHT, op.u[3], g_slot,
+                                              rw.pages_per_frame, rw.last_page_bytes, 0, seq);
+            rw.active_db_slot = db_slot;
+            rw.active_db_seq = seq;
+            // Advance pub_seq immediately on dst_rank (submit_db is a no-op on non-donor).
+            g->db[db_slot].pub_seq.store(seq, std::memory_order_release);
+            const uint32_t lcfg[4] = {g_slot * rw.pages_per_frame, rw.pages_per_frame, nbytes, 0u};
+            [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ring_weight_land")];
+            [enc setBuffer:g->table_buf offset:g->table_bias atIndex:0];
+            [enc setBuffer:g->arena_buf offset:g->arena_bias atIndex:1];
+            [enc setBuffer:rw.land_buf offset:0 atIndex:2];
+            [enc setBuffer:bdst.mtl offset:bdst.off atIndex:3];
+            [enc setBytes:lcfg length:sizeof(lcfg) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(rw.pages_per_frame, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            const uint64_t args[2] = {db_slot, seq};
+            const uint32_t retire = 1u;
+            [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ep_doorbell")];
+            [enc setBuffer:g->db_buf offset:0 atIndex:0];
+            [enc setBytes:args length:sizeof(args) atIndex:1];
+            [enc setBytes:&retire length:sizeof(retire) atIndex:2];
+            [enc setBuffer:g->counter_buf offset:64 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+          }
+          break;
+        }
         const uint64_t nbytes = std::min<uint64_t>(bsrc.nbytes, bdst.nbytes);
         if (nbytes > 0u && (bsrc.mtl != bdst.mtl || bsrc.off != bdst.off)) {
           const uint32_t n_u32 = static_cast<uint32_t>((nbytes + 3u) >> 2u);
-          MgGatherRowsDesc d{1u, 1u, n_u32, 4u};
-          // Reuse coalesced 32-bit copy via mg_transpose_abc_bac with A=1, B=1, C=n_u32, elem_bytes=4
           MgTransposeDesc td{1u, 1u, n_u32, 4u};
           [enc setComputePipelineState:get_pso(g, g->lib_kvcodec, "mg_transpose_abc_bac")];
           [enc setBuffer:bsrc.mtl offset:bsrc.off atIndex:0];
@@ -7365,7 +7575,6 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBytes:&td length:sizeof(td) atIndex:2];
           [enc dispatchThreads:MTLSizeMake(n_u32, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(n_u32, 256), 1, 1)];
-          (void)d;
         }
         break;
       }
@@ -7890,7 +8099,9 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       break;
     case MG_OP_TRANSPOSE:
     case MG_OP_GATHER_ROWS:
+      break;
     case MG_OP_WEIGHT_RING_FETCH:
+      if (op.u[4] != 0u) rw.has_crossing = true;
       break;
     default:
       break;
@@ -8446,6 +8657,42 @@ uint64_t mesh_graph_page_table_bytes(mesh_graph_t *g) {
   return g ? g->page_table_bytes : 0u;
 }
 
+int mesh_graph_import_page_table_pool(mesh_graph_t *g, mesh_graph_t *src_graph) {
+  if (!g || !src_graph || !src_graph->page_table_buf || src_graph->page_table_bytes == 0u) return -EINVAL;
+  @autoreleasepool {
+    g->page_table_buf = src_graph->page_table_buf;
+    g->page_table_bytes = src_graph->page_table_bytes;
+    g->page_table_page_bytes = src_graph->page_table_page_bytes;
+    g->page_table_is_mesh0 = src_graph->page_table_is_mesh0;
+    g->page_table_mesh0_base = src_graph->page_table_mesh0_base;
+    return mesh_graph_add_buffer(g, g->page_table_bytes, MG_BUF_PAGETABLE, nullptr, -1, 0);
+  }
+}
+
+int mesh_graph_add_ring_weight_slot(mesh_graph_t *g, uint32_t donor_rank,
+                                    uint32_t dst_rank, uint32_t nbytes) {
+  if (!g || nbytes == 0u) return -EINVAL;
+  RingWeightSlot rw{};
+  rw.donor_rank = donor_rank;
+  rw.dst_rank = dst_rank;
+  rw.nbytes = nbytes;
+  rw.pages_per_frame = (nbytes + MESH_PAGE_BYTES - 1u) / MESH_PAGE_BYTES;
+  const uint32_t rem = nbytes % MESH_PAGE_BYTES;
+  rw.last_page_bytes = rem ? rem : MESH_PAGE_BYTES;
+  const int id = static_cast<int>(g->ring_weights.size());
+  g->ring_weights.push_back(std::move(rw));
+  return id;
+}
+
+uint32_t mesh_graph_crossing_pages(mesh_graph_t *g, uint32_t *out_raw_pages) {
+  if (!g) {
+    if (out_raw_pages) *out_raw_pages = 0;
+    return 0;
+  }
+  if (out_raw_pages) *out_raw_pages = g->crossing_raw_pages;
+  return g->crossing_alloc_pages;
+}
+
 void *mesh_graph_buffer_ptr(mesh_graph_t *g, int buf_id) {
   if (!g || buf_id < 0 || static_cast<size_t>(buf_id) >= g->bufs.size()) return nullptr;
   BufSlot &b = g->bufs[static_cast<size_t>(buf_id)];
@@ -8981,23 +9228,91 @@ int mesh_graph_compile(mesh_graph_t *g) {
       g->sdpa_scratch = [g->dev newBufferWithLength:max_sdpa options:MTLResourceStorageModePrivate];
       g->sdpa_scratch_bytes = max_sdpa;
     }
+    fuse_pack_i8_pass(g);
+    build_concurrent_waves(g);
     if (g->world_size > 1 && !g->crossings.empty()) {
-      uint32_t total_tx_pages = 0;
-      uint32_t total_land_idx = 0;
-      for (auto &c : g->crossings) {
-        if (!c.ep_crossing && (c.wire_mode == MG_WIRE_HAD6_PK || c.wire_mode == MG_WIRE_NVFP4_PK)) {
-          c.decoded_sum = [g->dev newBufferWithLength:NSUInteger(c.n_elems)*2 options:MTLResourceStorageModePrivate];
-          if (!c.decoded_sum) return -ENOMEM;
+      // Wave-interval-packed /mesh0 crossing pool: sequential crossings with matching shape
+      // share a ring of kCrossingRing physical TX + landing slabs (instead of 1 slab per layer).
+      constexpr uint32_t kCrossingRing = 8u;
+      struct PhysCrossingKey {
+        uint32_t ppf, tx_frames, land_per_gen, ep_flag, ded_id;
+        bool operator==(const PhysCrossingKey &o) const {
+          return ppf == o.ppf && tx_frames == o.tx_frames && land_per_gen == o.land_per_gen &&
+                 ep_flag == o.ep_flag && ded_id == o.ded_id;
         }
+      };
+      struct PhysCrossingSlab {
+        uint32_t total_src_pages = 0;
+        uint32_t land_per_gen = 0;
+        uint32_t src_base_page = MESH_PAGE_NONE;
+        uint32_t land_off = 0;
+        id<MTLBuffer> decoded_sum = nil;
+        uint32_t max_decoded_bytes = 0;
+      };
+      std::vector<PhysCrossingSlab> slabs;
+      std::vector<uint32_t> crossing_to_slab(g->crossings.size(), 0u);
+      // Group sequential non-EP crossings by (ppf, tx_frames, land_per_gen) into ring of size kCrossingRing
+      std::unordered_map<uint64_t, std::vector<uint32_t>> key_ring;
+      std::unordered_map<uint64_t, uint32_t> key_cursor;
+      uint32_t raw_tx_pages = 0, raw_land_idx = 0;
+      for (size_t ci = 0; ci < g->crossings.size(); ++ci) {
+        auto &c = g->crossings[ci];
         c.total_src_pages = kGenSlots * c.pages_per_frame * c.tx_frames;
-        total_tx_pages += c.total_src_pages;
         const bool is_gather = c.is_argmax || (gather_wire(c.wire_mode) && !c.ep_reduce);
         c.land_per_gen = is_gather ? (static_cast<uint32_t>(g->world_size) * c.pages_per_frame) : c.pages_per_frame;
-        total_land_idx += kGenSlots * c.land_per_gen;
+        raw_tx_pages += c.total_src_pages;
+        raw_land_idx += kGenSlots * c.land_per_gen;
+
+        const bool packable = !c.ep_crossing && !c.is_argmax;
+        uint32_t slab_idx = 0;
+        if (packable) {
+          const uint64_t key = (uint64_t(c.pages_per_frame) << 32) | (uint64_t(c.tx_frames) << 16) | uint64_t(c.land_per_gen);
+          auto &ring = key_ring[key];
+          uint32_t cur = key_cursor[key]++;
+          if (ring.size() < kCrossingRing) {
+            slab_idx = static_cast<uint32_t>(slabs.size());
+            PhysCrossingSlab s{};
+            s.total_src_pages = c.total_src_pages;
+            s.land_per_gen = c.land_per_gen;
+            slabs.push_back(s);
+            ring.push_back(slab_idx);
+          } else {
+            slab_idx = ring[cur % kCrossingRing];
+          }
+        } else {
+          slab_idx = static_cast<uint32_t>(slabs.size());
+          PhysCrossingSlab s{};
+          s.total_src_pages = c.total_src_pages;
+          s.land_per_gen = c.land_per_gen;
+          slabs.push_back(s);
+        }
+        if (!c.ep_crossing && (c.wire_mode == MG_WIRE_HAD6_PK || c.wire_mode == MG_WIRE_NVFP4_PK)) {
+          slabs[slab_idx].max_decoded_bytes = std::max<uint32_t>(slabs[slab_idx].max_decoded_bytes, c.n_elems * 2u);
+        }
+        crossing_to_slab[ci] = slab_idx;
       }
+
+      uint32_t total_tx_pages = 0;
+      uint32_t total_land_idx = 0;
+      for (auto &s : slabs) {
+        total_tx_pages += s.total_src_pages;
+        s.land_off = total_land_idx;
+        total_land_idx += kGenSlots * s.land_per_gen;
+        if (s.max_decoded_bytes > 0u) {
+          s.decoded_sum = [g->dev newBufferWithLength:NSUInteger(s.max_decoded_bytes) options:MTLResourceStorageModePrivate];
+          if (!s.decoded_sum) return -ENOMEM;
+        }
+      }
+      g->crossing_raw_pages = raw_tx_pages + raw_land_idx;
+      g->crossing_alloc_pages = total_tx_pages + total_land_idx;
+
       void *tx_base = nullptr;
       if (mesh_alloc_contiguous(&g->ctx, total_tx_pages, nullptr, &tx_base) != 0) return -1;
       uint32_t p_cur = mesh0_page_index(&g->ctx, tx_base);
+      for (auto &s : slabs) {
+        s.src_base_page = p_cur;
+        p_cur += s.total_src_pages;
+      }
 
       std::vector<uint32_t> my_all_land(total_land_idx, 0);
       if (mesh_alloc(&g->ctx, total_land_idx, 0, my_all_land.data(), nullptr) != 0) return -1;
@@ -9006,19 +9321,68 @@ int mesh_graph_compile(mesh_graph_t *g) {
       std::vector<uint32_t> gathered(static_cast<size_t>(g->world_size) * total_land_idx, 0);
       if (mesh0_allgather(g, my_all_land.data(), gathered.data(), total_land_idx * sizeof(uint32_t)) != 0) return -1;
 
-      uint32_t l_off = 0;
-      for (auto &c : g->crossings) {
-        c.src_base_page = p_cur;
-        p_cur += c.total_src_pages;
+      std::vector<id<MTLBuffer>> slab_land_bufs(slabs.size(), nil);
+      for (size_t si = 0; si < slabs.size(); ++si) {
+        const uint32_t cnt = kGenSlots * slabs[si].land_per_gen;
+        const uint32_t *my_base = gathered.data() + static_cast<size_t>(g->rank) * total_land_idx + slabs[si].land_off;
+        slab_land_bufs[si] = [g->dev newBufferWithBytes:my_base
+                                                length:cnt * sizeof(uint32_t)
+                                               options:MTLResourceStorageModeShared];
+      }
+
+      for (size_t ci = 0; ci < g->crossings.size(); ++ci) {
+        auto &c = g->crossings[ci];
+        const auto &s = slabs[crossing_to_slab[ci]];
+        c.src_base_page = s.src_base_page;
+        c.decoded_sum = s.decoded_sum;
+        c.land_buf = slab_land_bufs[crossing_to_slab[ci]];
         const uint32_t cnt = kGenSlots * c.land_per_gen;
         for (int r = 0; r < g->world_size; r++) {
-          const uint32_t *base = gathered.data() + static_cast<size_t>(r) * total_land_idx + l_off;
+          const uint32_t *base = gathered.data() + static_cast<size_t>(r) * total_land_idx + s.land_off;
           c.land[r].assign(base, base + cnt);
         }
-        c.land_buf = [g->dev newBufferWithBytes:c.land[g->rank].data()
-                                         length:cnt * sizeof(uint32_t)
-                                        options:MTLResourceStorageModeShared];
-        l_off += cnt;
+      }
+    }
+    if (g->world_size > 1 && g->attached && !g->ring_weights.empty()) {
+      for (const char *name : {"mg_ring_weight_send", "mg_ring_weight_land", "mg_ep_doorbell"})
+        if (!get_pso(g, g->lib_core, name)) return -EIO;
+      uint32_t my_tx_pages = 0;
+      uint32_t total_land_idx = 0;
+      const uint32_t me = static_cast<uint32_t>(g->rank);
+      for (auto &rw : g->ring_weights) {
+        if (rw.donor_rank == rw.dst_rank) continue;
+        if (me == rw.donor_rank) my_tx_pages += kGenSlots * rw.pages_per_frame;
+        total_land_idx += kGenSlots * rw.pages_per_frame;
+      }
+      uint32_t tx_cur = MESH_PAGE_NONE;
+      if (my_tx_pages > 0u) {
+        void *tx_base = nullptr;
+        if (mesh_alloc_contiguous(&g->ctx, my_tx_pages, nullptr, &tx_base) != 0) return -1;
+        tx_cur = mesh0_page_index(&g->ctx, tx_base);
+      }
+      if (total_land_idx > 0u) {
+        std::vector<uint32_t> my_land(total_land_idx, 0);
+        if (mesh_alloc(&g->ctx, total_land_idx, 0, my_land.data(), nullptr) != 0) return -1;
+        mesh_clear_indices(&g->ctx, my_land.data(), total_land_idx);
+        std::vector<uint32_t> gathered(static_cast<size_t>(g->world_size) * total_land_idx, 0);
+        if (mesh0_allgather(g, my_land.data(), gathered.data(), total_land_idx * sizeof(uint32_t)) != 0) return -1;
+        uint32_t l_off = 0;
+        for (auto &rw : g->ring_weights) {
+          if (rw.donor_rank == rw.dst_rank) continue;
+          const uint32_t cnt = kGenSlots * rw.pages_per_frame;
+          if (me == rw.donor_rank) {
+            rw.src_base_page = tx_cur;
+            tx_cur += cnt;
+          }
+          for (int r = 0; r < g->world_size; ++r) {
+            const uint32_t *base = gathered.data() + static_cast<size_t>(r) * total_land_idx + l_off;
+            rw.land[r].assign(base, base + cnt);
+          }
+          rw.land_buf = [g->dev newBufferWithBytes:rw.land[g->rank].data()
+                                            length:cnt * sizeof(uint32_t)
+                                           options:MTLResourceStorageModeShared];
+          l_off += cnt;
+        }
       }
     }
     {
@@ -9094,7 +9458,9 @@ int mesh_graph_compile(mesh_graph_t *g) {
           size_t off = 0;
           off = aln256(off + B_chk * R * 2u);
           off = aln256(off + B_chk * R * 2u);
+          off = aln256(off + B_chk * R * 2u);
           off = aln256(off + B_chk * 4u);
+          off = aln256(off + B_chk * 8u * 4u);
           off = aln256(off + B_chk * P_v * 8u * 4u);
           off = aln256(off + B_chk * P_v * 8u * 4u);
           if (off > max_wcodec_bytes) max_wcodec_bytes = off;
@@ -9105,8 +9471,6 @@ int mesh_graph_compile(mesh_graph_t *g) {
         g->wcodec_scratch_bytes = max_wcodec_bytes;
       }
     }
-    fuse_pack_i8_pass(g);
-    build_concurrent_waves(g);
     plan_transient_aliasing(g);
     return mesh0_barrier_impl(g, 120000u);
   }

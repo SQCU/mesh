@@ -841,6 +841,7 @@ def _mesh_paged_mixed_attention(
     scale: float,
     q_len: int,
     k_eq_v: bool,
+    q_positions: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     b_tot = int(q.shape[0])
     ql = max(1, int(q_len))
@@ -924,6 +925,7 @@ def _(
     q, rel_q, kv_pool, page_codecs, page_offsets, block_table, seq_lens,
     rel_table, attn_sink, gate_attn, sparse_idx,
     h_q, h_kv, head_dim, d_rel, rel_extent, window, scale, q_len, k_eq_v,
+    q_positions=None,
 ):
     return torch.empty((q.shape[0], int(h_q) * int(head_dim)), dtype=q.dtype, device=q.device)
 
@@ -1038,6 +1040,7 @@ def _mesh_sconv_update(
     state: torch.Tensor,
     kernel_size: int,
     is_dynamic: bool,
+    tree_parent: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     ks = max(1, int(kernel_size))
     squeezed = x.ndim == 2
@@ -1068,7 +1071,7 @@ def _mesh_sconv_update(
 
 
 @_mesh_sconv_update.register_fake
-def _(x, w_conv, state, kernel_size, is_dynamic):
+def _(x, w_conv, state, kernel_size, is_dynamic, tree_parent=None):
     return torch.empty_like(x)
 
 
@@ -1317,6 +1320,7 @@ def _mesh_sconv_dynamic_update(
     state: torch.Tensor,
     h_dyn: int,
     inv_norm: float,
+    tree_parent: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     squeezed = x.ndim == 2
     x3 = x.unsqueeze(0) if squeezed else x  # [B, T, C]
@@ -1345,7 +1349,7 @@ def _mesh_sconv_dynamic_update(
 
 
 @_mesh_sconv_dynamic_update.register_fake
-def _(x, static_w, dyn_w, state, h_dyn, inv_norm):
+def _(x, static_w, dyn_w, state, h_dyn, inv_norm, tree_parent=None):
     return torch.empty_like(x)
 
 
@@ -1366,6 +1370,9 @@ def _mesh_dspark_markov_chain(
     temp_buf: Optional[torch.Tensor] = None,
     temperature: float = 0.0,
     seed: int = 0,
+    tree_plan: Optional[torch.Tensor] = None,
+    fold_scale: Optional[torch.Tensor] = None,
+    return_top8_probs: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bf = int(b_fan)
     ns = int(n_spec)
@@ -1377,32 +1384,50 @@ def _mesh_dspark_markov_chain(
     eff_temp = float(temp_buf.view(-1)[0].item()) if (temp_buf is not None and temp_buf.numel() > 0) else float(temperature)
     v_sz = int(fold_weight.shape[0])
     rk = int(fold_weight.shape[1])
-    blg = base_logits.view(bf, ns, v_sz)
-    cpr = ctx_proj.view(bf, ns, 3 * rk)
+    blg = base_logits.view(1, ns, v_sz).expand(bf, ns, v_sz) if (tree_plan is not None and base_logits.numel() == ns * v_sz) else base_logits.view(bf, ns, v_sz)
+    cpr = ctx_proj.view(1, ns, 3 * rk).expand(bf, ns, 3 * rk) if (tree_plan is not None and ctx_proj.numel() == ns * 3 * rk) else ctx_proj.view(bf, ns, 3 * rk)
     out_toks = torch.zeros((bf, ns), dtype=torch.int32, device=base_logits.device)
     out_top8 = torch.zeros((bf, ns, 8), dtype=torch.int32, device=base_logits.device)
-    out_conf = torch.zeros((bf, ns), dtype=torch.float32, device=base_logits.device)
+    out_conf = (
+        torch.zeros((bf, ns, 8), dtype=torch.float32, device=base_logits.device)
+        if return_top8_probs
+        else torch.zeros((bf, ns), dtype=torch.float32, device=base_logits.device)
+    )
     out_lg = (
         torch.empty((bf, ns, v_sz), dtype=torch.bfloat16, device=base_logits.device)
         if write_logits
         else torch.empty((1,), dtype=torch.bfloat16, device=base_logits.device)
     )
+    fw_f = (
+        fold_weight.float() * fold_scale.float().unsqueeze(-1)
+        if fold_scale is not None
+        else fold_weight.float()
+    )
     state = torch.zeros((bf, rk), dtype=torch.bfloat16, device=base_logits.device)
-    prev = anchor_tok.view(bf).to(torch.long)
+    prev = anchor_tok.view(1).expand(bf).to(torch.long) if (tree_plan is not None and anchor_tok.numel() == 1) else anchor_tok.view(bf).to(torch.long)
+    prev_top8 = torch.zeros((bf, 8), dtype=torch.long, device=base_logits.device)
     for s in range(k_run):
+        if tree_plan is not None and s > 0:
+            tp = tree_plan[s]  # [bf, 2]
+            pb = tp[:, 0].clamp(0, bf - 1).to(torch.long)
+            tr = tp[:, 1].clamp(0, 7).to(torch.long)
+            st_in = state[pb]
+            prev = prev_top8[pb, tr]
+        else:
+            st_in = state
         w1 = torch.nn.functional.embedding(prev.clamp(min=0), markov_w1)
-        inp = torch.cat([state, w1], dim=-1)
+        inp = torch.cat([st_in, w1], dim=-1)
         raw = cpr[:, s, :].float() + torch.nn.functional.linear(inp.float(), rnn_w_step.float())
         r0 = raw[:, :rk].to(torch.bfloat16).float()
         r1 = raw[:, rk : 2 * rk].to(torch.bfloat16).float()
         r2 = raw[:, 2 * rk :].to(torch.bfloat16).float()
         gate = torch.sigmoid(r0).to(torch.bfloat16).float()
         cand = torch.tanh(r1).to(torch.bfloat16).float()
-        keep = (gate * state.float()).to(torch.bfloat16).float()
+        keep = (gate * st_in.float()).to(torch.bfloat16).float()
         upd = ((1.0 - gate).to(torch.bfloat16).float() * cand).to(torch.bfloat16).float()
         state = (keep + upd).to(torch.bfloat16)
         lat = torch.tanh(r2).to(torch.bfloat16)
-        bias = torch.nn.functional.linear(lat.float(), fold_weight.float(), fold_bias.float())
+        bias = torch.nn.functional.linear(lat.float(), fw_f, fold_bias.float())
         sc = blg[:, s, :].float() + bias
         if write_logits:
             wv = (float(softcap) * torch.tanh(sc / float(softcap))) if float(softcap) > 0.0 else sc
@@ -1410,23 +1435,30 @@ def _mesh_dspark_markov_chain(
         tv, ti = torch.topk(sc, k=min(8, v_sz), dim=-1)
         ti = ti.to(torch.int32)
         out_top8[:, s, : ti.shape[-1]] = ti
+        prev_top8[:, : ti.shape[-1]] = ti.to(torch.long)
+        inv_t = (1.0 / eff_temp) if eff_temp > 0.0 else 1.0
+        probs = torch.softmax((tv - tv[:, :1]) * inv_t, dim=-1)
         if eff_temp > 0.0:
-            probs = torch.softmax((tv - tv[:, :1]) / eff_temp, dim=-1)
             pick = torch.multinomial(probs, 1).squeeze(-1)
             chosen = ti.gather(1, pick.unsqueeze(-1)).squeeze(-1)
             out_toks[:, s] = chosen
-            out_conf[:, s] = probs.gather(1, pick.unsqueeze(-1)).squeeze(-1)
+            if return_top8_probs:
+                out_conf[:, s, : probs.shape[-1]] = probs
+            else:
+                out_conf[:, s] = probs.gather(1, pick.unsqueeze(-1)).squeeze(-1)
             prev = chosen.to(torch.long)
         else:
             out_toks[:, s] = ti[:, 0]
-            z = torch.exp(tv - tv[:, :1]).sum(dim=-1).clamp_min(1e-12)
-            out_conf[:, s] = 1.0 / z
+            if return_top8_probs:
+                out_conf[:, s, : probs.shape[-1]] = probs
+            else:
+                out_conf[:, s] = probs[:, 0]
             prev = ti[:, 0].to(torch.long)
     return out_toks, out_top8, out_lg, out_conf
 
 
 @_mesh_dspark_markov_chain.register_fake
-def _(base_logits, ctx_proj, anchor_tok, markov_w1, rnn_w_step, fold_weight, fold_bias, b_fan, n_spec, write_logits, softcap, active_k=None, temp_buf=None, temperature=0.0, seed=0):
+def _(base_logits, ctx_proj, anchor_tok, markov_w1, rnn_w_step, fold_weight, fold_bias, b_fan, n_spec, write_logits, softcap, active_k=None, temp_buf=None, temperature=0.0, seed=0, tree_plan=None, fold_scale=None, return_top8_probs=False):
     bf = int(b_fan)
     ns = int(n_spec)
     v_sz = int(fold_weight.shape[0])
@@ -1437,7 +1469,11 @@ def _(base_logits, ctx_proj, anchor_tok, markov_w1, rnn_w_step, fold_weight, fol
         if write_logits
         else torch.empty((1,), dtype=torch.bfloat16, device=base_logits.device)
     )
-    out_conf = torch.empty((bf, ns), dtype=torch.float32, device=base_logits.device)
+    out_conf = (
+        torch.empty((bf, ns, 8), dtype=torch.float32, device=base_logits.device)
+        if return_top8_probs
+        else torch.empty((bf, ns), dtype=torch.float32, device=base_logits.device)
+    )
     return out_toks, out_top8, out_lg, out_conf
 
 
@@ -1490,12 +1526,16 @@ def _mesh_stochastic_sample_verify(
     top_k: int,
     top_p: float,
     k_spec: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    tree_parent: Optional[torch.Tensor] = None,
+    draft_probs: Optional[torch.Tensor] = None,
+    temp_buf: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     ks = int(k_spec)
     p0 = int(pos_buf[0].item())
+    eff_temp = float(temp_buf.view(-1)[0].item()) if (temp_buf is not None and temp_buf.numel() > 0) else float(temperature)
 
     def _filtered_probs(row: torch.Tensor) -> torch.Tensor:
-        r = row.float() / max(float(temperature), 1e-6)
+        r = row.float() / max(eff_temp, 1e-6)
         if int(top_k) > 0 and int(top_k) < r.shape[-1]:
             vals, idxs = torch.topk(r, int(top_k), dim=-1)
             mask = torch.full_like(r, float("-inf"))
@@ -1512,50 +1552,88 @@ def _mesh_stochastic_sample_verify(
             probs = filtered / filtered.sum().clamp_min(1e-12)
         return probs
 
-    if float(temperature) <= 0.0:
+    acc_slots = [0]
+    acc_toks: list[int] = []
+    if eff_temp <= 0.0:
         targ_tok = logits.float().argmax(dim=-1).to(torch.int32)
-        n_acc = 0
-        while n_acc < ks and int(targ_tok[n_acc].item()) == int(draft_tokens[n_acc + 1].item()):
-            n_acc += 1
-        t_star = int(targ_tok[n_acc].item())
+        cur_slot = 0
+        if tree_parent is not None:
+            tp = [int(tree_parent[i].item()) for i in range(ks + 1)]
+            while len(acc_toks) < ks:
+                want = int(targ_tok[cur_slot].item())
+                matched = -1
+                for ch in range(cur_slot + 1, ks + 1):
+                    if tp[ch] == cur_slot and int(draft_tokens[ch].item()) == want:
+                        matched = ch
+                        break
+                if matched < 0:
+                    break
+                acc_toks.append(want)
+                cur_slot = matched
+                acc_slots.append(cur_slot)
+        else:
+            while len(acc_toks) < ks and int(targ_tok[cur_slot].item()) == int(draft_tokens[cur_slot + 1].item()):
+                acc_toks.append(int(draft_tokens[cur_slot + 1].item()))
+                cur_slot += 1
+                acc_slots.append(cur_slot)
+        n_acc = len(acc_toks)
+        t_star = int(targ_tok[cur_slot].item())
     else:
         gen = torch.Generator(device="cpu")
         gen.manual_seed((int(seed) ^ ((p0 + 1) * 0x9E3779B9)) & 0x7FFFFFFFFFFFFFFF)
-        n_acc = 0
+        cur_slot = 0
         t_star = 0
         rejected = False
         for i in range(ks):
-            probs = _filtered_probs(logits[i])
-            d_tok = int(draft_tokens[i + 1].item())
+            probs = _filtered_probs(logits[cur_slot])
+            d_tok = int(draft_tokens[cur_slot + 1].item())
+            q_val = float(draft_probs[i].item()) if draft_probs is not None else 1.0
             u_val = float(torch.rand((), generator=gen).item())
-            if u_val <= float(probs[d_tok].item()):
-                n_acc += 1
+            if u_val * q_val <= float(probs[d_tok].item()):
+                acc_toks.append(d_tok)
+                cur_slot += 1
+                acc_slots.append(cur_slot)
             else:
                 t_star = int(torch.multinomial(probs.cpu(), num_samples=1, generator=gen).item())
                 rejected = True
                 break
+        n_acc = len(acc_toks)
         if not rejected:
-            bonus_probs = _filtered_probs(logits[ks])
+            bonus_probs = _filtered_probs(logits[cur_slot])
             t_star = int(torch.multinomial(bonus_probs.cpu(), num_samples=1, generator=gen).item())
 
     stats_buf[0, 0] = n_acc
     stats_buf[0, 1] = t_star
     for i in range(ks):
         if stats_buf.shape[-1] > 2 + i:
-            stats_buf[0, 2 + i] = int(draft_tokens[i + 1].item())
+            stats_buf[0, 2 + i] = acc_toks[i] if i < n_acc else int(draft_tokens[i + 1].item())
     anchor_pos_buf[0] = p0 + n_acc
     pos_buf[0] = p0 + n_acc + 1
     draft_tokens[0] = t_star
     out_tok = torch.tensor([t_star], dtype=torch.int32, device=logits.device)
-    out_hid = hidden[n_acc : n_acc + 1].clone()
-    return out_tok, out_hid
+    out_hid = hidden[acc_slots[-1] : acc_slots[-1] + 1].clone()
+    out_acc = torch.full((ks + 1,), -1, dtype=torch.int32, device=logits.device)
+    for j, sv in enumerate(acc_slots):
+        out_acc[j] = sv
+    out_sc = torch.tensor(
+        [
+            acc_slots[n_acc - 2] if n_acc >= 2 else (n_acc - 2),
+            acc_slots[n_acc - 1] if n_acc >= 1 else (n_acc - 1),
+            acc_slots[n_acc],
+        ],
+        dtype=torch.int32,
+        device=logits.device,
+    )
+    return out_tok, out_hid, out_acc, out_sc
 
 
 @_mesh_stochastic_sample_verify.register_fake
-def _(logits, draft_tokens, hidden, pos_buf, anchor_pos_buf, stats_buf, seed, temperature, top_k, top_p, k_spec):
+def _(logits, draft_tokens, hidden, pos_buf, anchor_pos_buf, stats_buf, seed, temperature, top_k, top_p, k_spec, tree_parent=None, draft_probs=None, temp_buf=None):
     return (
         torch.empty((1,), dtype=torch.int32, device=logits.device),
         torch.empty((1, hidden.shape[-1]), dtype=hidden.dtype, device=hidden.device),
+        torch.empty((int(k_spec) + 1,), dtype=torch.int32, device=logits.device),
+        torch.empty((3,), dtype=torch.int32, device=logits.device),
     )
 
 
@@ -2398,6 +2476,9 @@ class FXCompileStats:
     page_table_pages: int = 0
     page_table_reuse_ratio: float = 1.0
     ring_weight_count: int = 0
+    crossing_alloc_pages: int = 0
+    crossing_raw_pages: int = 0
+    shared_page_table: bool = False
 
 
 class CompiledFXMetal:
@@ -3599,6 +3680,7 @@ def _lower_fx_to_ir_internal(
                 rt_n, sink_n, gate_n, sp_n,
                 h_q, h_kv, head_dim, d_rel, rel_extent, window, scale, q_len, k_eq_v,
             ) = node.args[:20]
+            qpos_n = node.args[20] if len(node.args) > 20 else node.kwargs.get("q_positions", None)
             ov = ensure_val(node)
             B_tot = ov.shape[0]
             packed_cfg = (int(window) & 0xFFFF) | ((max(1, int(q_len)) & 0x7FFF) << 16) | ((1 if k_eq_v else 0) << 31)
@@ -3618,7 +3700,7 @@ def _lower_fx_to_ir_internal(
                 inputs=[
                     resolve(q_n), resolve(pool_n), resolve(pc_n), resolve(po_n),
                     resolve(bt_n), resolve(sl_n), resolve_opt(rq_n), resolve_opt(rt_n),
-                    resolve_opt(gate_n), sink_res, None,
+                    resolve_opt(gate_n), sink_res, resolve_opt(qpos_n),
                 ],
                 outputs=[node.name],
                 u=[B_tot, int(h_q), int(h_kv), int(head_dim), int(d_rel), int(rel_extent), packed_cfg, aflags],
@@ -3638,6 +3720,7 @@ def _lower_fx_to_ir_internal(
         # ---- Pattern E3: Causal Short Depthwise Convolution Update (Inkling-2 SConv) ----
         if _is_op(node, "mesh::sconv_update"):
             (x_n, wc_n, st_n, ks, is_dyn) = node.args[:5]
+            tp_n = node.args[5] if len(node.args) > 5 else node.kwargs.get("tree_parent", None)
             ov = ensure_val(node)
             st_res = resolve(st_n)
             st_v = vals[st_res]
@@ -3649,9 +3732,10 @@ def _lower_fx_to_ir_internal(
                     B, T = ov.shape[0], 1
             else:
                 B, T, D = ov.shape[0], ov.shape[1], ov.shape[-1]
+            sc_ins: list[str | None] = [resolve(x_n), resolve(wc_n), None, resolve_opt(tp_n)]
             ops.append(IRNode(
                 MG_OP_SCONV_UPDATE, ov.mg_dtype,
-                inputs=[resolve(x_n), resolve(wc_n)],
+                inputs=sc_ins,
                 outputs=[node.name, st_res],
                 u=[B, T, D, int(ks), 1 if is_dyn else 0, D, 0, 0],
                 f=[0.0, 0.0, 0.0, 0.0],
@@ -3660,6 +3744,7 @@ def _lower_fx_to_ir_internal(
 
         if _is_op(node, "mesh::sconv_dynamic_update"):
             (x_n, sw_n, dw_n, st_n, h_dyn, inv_norm) = node.args[:6]
+            tp_n = node.args[6] if len(node.args) > 6 else node.kwargs.get("tree_parent", None)
             ov = ensure_val(node)
             st_res = resolve(st_n)
             if len(ov.shape) == 2:
@@ -3668,7 +3753,7 @@ def _lower_fx_to_ir_internal(
                 B, T, D = ov.shape[0], ov.shape[1], ov.shape[-1]
             ops.append(IRNode(
                 MG_OP_SCONV_UPDATE, ov.mg_dtype,
-                inputs=[resolve(x_n), resolve(sw_n), resolve(dw_n)],
+                inputs=[resolve(x_n), resolve(sw_n), resolve(dw_n), resolve_opt(tp_n)],
                 outputs=[node.name, st_res],
                 u=[B, T, D, 4, 1, int(h_dyn), 1, 0],
                 f=[float(inv_norm), 0.0, 0.0, 0.0],
@@ -3792,22 +3877,32 @@ def _lower_fx_to_ir_internal(
             ))
             continue
 
-        # ---- Pattern G2b: In-GPU Stochastic Speculative Sample + Verify ----
+        # ---- Pattern G2b: In-GPU Stochastic/Greedy Speculative Sample + Verify (Linear or Tree) ----
         if _is_op(node, "mesh::stochastic_sample_verify"):
             (lg_n, draft_n, hid_n, pos_n, apos_n, stats_n, seed, temp, top_k, top_p, k_spec) = node.args[:11]
+            tp_n = node.args[11] if len(node.args) > 11 else node.kwargs.get("tree_parent", None)
+            dp_n = node.args[12] if len(node.args) > 12 else node.kwargs.get("draft_probs", None)
+            tb_n = node.args[13] if len(node.args) > 13 else node.kwargs.get("temp_buf", None)
             k_spec = int(k_spec)
             V = vals[resolve(lg_n)].shape[-1]
             D = vals[resolve(hid_n)].shape[-1]
             s_stride = vals[resolve(stats_n)].shape[-1]
-            gi_tok, gi_hid = None, None
+            gi_tok, gi_hid, gi_acc, gi_sc = None, None, None, None
             for uu in list(node.users):
                 if uu.op == "call_function" and "getitem" in _target_name(uu.target):
-                    if int(uu.args[1]) == 0:
+                    idx_u = int(uu.args[1])
+                    if idx_u == 0:
                         gi_tok = uu
-                    elif int(uu.args[1]) == 1:
+                    elif idx_u == 1:
                         gi_hid = uu
+                    elif idx_u == 2:
+                        gi_acc = uu
+                    elif idx_u == 3:
+                        gi_sc = uu
             tok_name = gi_tok.name if gi_tok is not None else f"{node.name}__tok"
             hid_name = gi_hid.name if gi_hid is not None else f"{node.name}__hid"
+            acc_name = gi_acc.name if gi_acc is not None else f"{node.name}__acc_slots"
+            sc_name = gi_sc.name if gi_sc is not None else f"{node.name}__sconv_ctrl"
             if gi_tok is not None:
                 consumed.add(gi_tok)
                 ensure_val(gi_tok)
@@ -3818,29 +3913,47 @@ def _lower_fx_to_ir_internal(
                 ensure_val(gi_hid)
             else:
                 vals[hid_name] = IRValue(hid_name, (1, D), vals[resolve(hid_n)].mg_dtype, D * 2)
+            if gi_acc is not None:
+                consumed.add(gi_acc)
+                ensure_val(gi_acc)
+            else:
+                vals[acc_name] = IRValue(acc_name, (k_spec + 1,), MG_DTYPE_I32, (k_spec + 1) * 4)
+            if gi_sc is not None:
+                consumed.add(gi_sc)
+                ensure_val(gi_sc)
+            else:
+                vals[sc_name] = IRValue(sc_name, (3,), MG_DTYPE_I32, 12)
             seed_u64 = int(seed) & 0xFFFFFFFFFFFFFFFF
             ops.append(IRNode(
                 MG_OP_STOCHASTIC_SAMPLE_VERIFY, vals[resolve(hid_n)].mg_dtype,
-                inputs=[resolve(lg_n), resolve(draft_n), resolve(hid_n), resolve(pos_n), resolve(apos_n), resolve(stats_n)],
-                outputs=[tok_name, hid_name],
+                inputs=[
+                    resolve(lg_n), resolve(draft_n), resolve(hid_n),
+                    resolve(pos_n), resolve(apos_n), resolve(stats_n),
+                    resolve_opt(tp_n), resolve_opt(dp_n), resolve_opt(tb_n),
+                ],
+                outputs=[tok_name, hid_name, acc_name, sc_name],
                 u=[k_spec, V, D, int(top_k), seed_u64 & 0xFFFFFFFF, (seed_u64 >> 32) & 0xFFFFFFFF, s_stride, 0],
                 f=[float(temp), float(top_p), 0.0, 0.0],
             ))
             continue
 
-        # ---- Pattern G2c: Fused DSpark Markov RNN + Folded Vocab Bias + Top-8/Argmax/Philox ----
+        # ---- Pattern G2c: Fused DSpark Markov RNN + Folded Vocab Bias (BF16 or INT8) + Top-8/Tree/Philox ----
         if _is_op(node, "mesh::dspark_markov_chain"):
             (blg_n, ctx_n, anc_n, w1_n, rnn_n, fw_n, fb_n, b_fan, n_spec, write_lg, softcap) = node.args[:11]
             ak_n = node.args[11] if len(node.args) > 11 else node.kwargs.get("active_k", None)
             tb_n = node.args[12] if len(node.args) > 12 else node.kwargs.get("temp_buf", None)
             temp_val = float(node.args[13]) if len(node.args) > 13 else float(node.kwargs.get("temperature", 0.0))
             seed_val = int(node.args[14]) if len(node.args) > 14 else int(node.kwargs.get("seed", 0))
+            tp_n = node.args[15] if len(node.args) > 15 else node.kwargs.get("tree_plan", None)
+            fs_n = node.args[16] if len(node.args) > 16 else node.kwargs.get("fold_scale", None)
+            ret_top8_probs = bool(node.args[17]) if len(node.args) > 17 else bool(node.kwargs.get("return_top8_probs", False))
             bf = int(b_fan)
             ns = int(n_spec)
             fw_v = vals[resolve(fw_n)]
             v_sz = int(fw_v.shape[0])
             rk = int(fw_v.shape[1])
             w_lg = bool(write_lg)
+            use_i8 = fs_n is not None
             gi_tok, gi_top, gi_lg, gi_conf = None, None, None, None
             for uu in list(node.users):
                 if uu.op == "call_function" and "getitem" in _target_name(uu.target):
@@ -3883,17 +3996,22 @@ def _lower_fx_to_ir_internal(
                 consumed.add(gi_conf)
                 ensure_val(gi_conf)
             else:
-                vals[conf_name] = IRValue(conf_name, (bf, ns), MG_DTYPE_F32, bf * ns * 4)
+                if ret_top8_probs:
+                    vals[conf_name] = IRValue(conf_name, (bf, ns, 8), MG_DTYPE_F32, bf * ns * 32)
+                else:
+                    vals[conf_name] = IRValue(conf_name, (bf, ns), MG_DTYPE_F32, bf * ns * 4)
             out_list = [tok_name, top_name, lg_name, conf_name]
-            in_list: list[str | None] = [resolve(blg_n), resolve(ctx_n), resolve(anc_n), resolve(w1_n), resolve(rnn_n), resolve(fw_n), resolve(fb_n)]
-            in_list.append(resolve(ak_n) if ak_n is not None else None)
-            if tb_n is not None:
-                in_list.append(resolve(tb_n))
+            in_list: list[str | None] = [
+                resolve(blg_n), resolve(ctx_n), resolve(anc_n), resolve(w1_n),
+                resolve(rnn_n), resolve(fw_n), resolve(fb_n),
+                resolve_opt(ak_n), resolve_opt(tb_n), resolve_opt(tp_n), resolve_opt(fs_n),
+            ]
+            u4_flags = (1 if w_lg else 0) | (2 if ret_top8_probs else 0) | (4 if use_i8 else 0)
             ops.append(IRNode(
                 MG_OP_MARKOV_CHAIN, MG_DTYPE_BF16,
                 inputs=in_list,
                 outputs=out_list,
-                u=[bf, ns, v_sz, rk, 1 if w_lg else 0, seed_val & 0xFFFFFFFF, (seed_val >> 32) & 0xFFFFFFFF, 0],
+                u=[bf, ns, v_sz, rk, u4_flags, seed_val & 0xFFFFFFFF, (seed_val >> 32) & 0xFFFFFFFF, 0],
                 f=[float(softcap), temp_val, 0.0, 0.0],
             ))
             continue
@@ -4163,6 +4281,8 @@ def compile_fx_to_metal(
     page_table_page_bytes: int = 4096,
     use_mesh0_page_table: bool = False,
     ring_transfers: tuple[RingWeightTransfer, ...] = (),
+    shared_page_table_from: CompiledFXMetal | None = None,
+    absorb_kv_buffers: tuple[str, ...] = (),
 ) -> CompiledFXMetal:
     """Compile a torch.export.ExportedProgram end-to-end into ONE single native Metal command buffer."""
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
@@ -4253,31 +4373,42 @@ def compile_fx_to_metal(
 
     alias_nodes: list[str] = []
 
+    used_shared_pt = False
     if unified_page_table:
         pt_plan = solve_unified_page_table(
             ir_graph,
             page_bytes=int(page_table_page_bytes),
             pack_op_scratch=True,
             ring_transfers=ring_transfers,
+            absorb_kv_buffers=absorb_kv_buffers,
         )
         ops = ir_graph.nodes
         if pt_plan.total_pages > 0:
-            pt_bid = lib.mesh_graph_set_page_table_pool(
-                handle,
-                int(pt_plan.total_pages),
-                int(pt_plan.page_bytes),
-                1 if use_mesh0_page_table else 0,
+            src_pt_bytes = (
+                int(lib.mesh_graph_page_table_bytes(shared_page_table_from._handle))
+                if shared_page_table_from is not None
+                else 0
             )
+            if shared_page_table_from is not None and src_pt_bytes >= pt_plan.total_bytes:
+                pt_bid = lib.mesh_graph_import_page_table_pool(handle, shared_page_table_from._handle)
+                used_shared_pt = pt_bid >= 0
+            else:
+                pt_bid = lib.mesh_graph_set_page_table_pool(
+                    handle,
+                    int(pt_plan.total_pages),
+                    int(pt_plan.page_bytes),
+                    1 if use_mesh0_page_table else 0,
+                )
             if pt_bid < 0:
                 lib.mesh_graph_destroy(handle)
-                raise RuntimeError(f"mesh_graph_set_page_table_pool failed with rc={pt_bid}")
+                raise RuntimeError(f"page table pool setup failed with rc={pt_bid}")
             for nm, ent in pt_plan.entries.items():
                 tv = vals[nm]
                 tv.buf_id = lib.mesh_graph_add_buffer(
                     handle, tv.nbytes, MG_BUF_VIEW, None, pt_bid, ent.byte_offset
                 )
                 tv.buf_kind = MG_BUF_VIEW
-            arena_bytes = pt_plan.total_bytes
+            arena_bytes = 0 if used_shared_pt else pt_plan.total_bytes
             transient_count = len(pt_plan.entries)
             transient_raw_bytes = pt_plan.raw_bytes
         for op in ops:
@@ -4409,6 +4540,18 @@ def compile_fx_to_metal(
                 op.u[0] = cid
         elif op.kind in (MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_ALLREDUCE) and op.crossing_spec is None and world_size > 1:
             op.u[0] = last_cid
+        elif op.kind == MG_OP_WEIGHT_RING_FETCH and world_size > 1:
+            rt = op.attrs.get("ring_transfer")
+            if rt is not None and int(rt.donor_rank) != int(rt.dst_rank):
+                n_b = vals[op.outputs[0]].nbytes if op.outputs and op.outputs[0] is not None else int(rt.nbytes)
+                rw_id = lib.mesh_graph_add_ring_weight_slot(
+                    handle, int(rt.donor_rank), int(rt.dst_rank), int(n_b)
+                )
+                if rw_id < 0:
+                    lib.mesh_graph_destroy(handle)
+                    raise RuntimeError(f"mesh_graph_add_ring_weight_slot failed with rc={rw_id}")
+                op.u[3] = rw_id
+                op.u[4] = 1
 
         st = MeshGraphOpStruct()
         st.kind = op.kind
@@ -4431,6 +4574,8 @@ def compile_fx_to_metal(
         lib.mesh_graph_destroy(handle)
         raise RuntimeError(f"mesh_graph_compile failed with rc={rc}")
 
+    raw_c_pages = C.c_uint32(0)
+    alloc_c_pages = int(lib.mesh_graph_crossing_pages(handle, C.byref(raw_c_pages)))
     stats = FXCompileStats(
         fx_nodes=fx_node_count,
         fused_ops=len(ops),
@@ -4445,6 +4590,9 @@ def compile_fx_to_metal(
         page_table_pages=pt_plan.total_pages if pt_plan is not None else 0,
         page_table_reuse_ratio=pt_plan.reuse_ratio if pt_plan is not None else 1.0,
         ring_weight_count=len(pt_plan.ring_transfers) if pt_plan is not None else 0,
+        crossing_alloc_pages=alloc_c_pages,
+        crossing_raw_pages=int(raw_c_pages.value),
+        shared_page_table=used_shared_pt,
     )
     return CompiledFXMetal(
         lib,

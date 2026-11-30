@@ -169,7 +169,9 @@ def op_scratch_nbytes(op: IRNode) -> int:
         off = 0
         off = _aln256(off + B_chk * R * 2)
         off = _aln256(off + B_chk * R * 2)
+        off = _aln256(off + B_chk * R * 2)
         off = _aln256(off + B_chk * 4)
+        off = _aln256(off + B_chk * 8 * 4)
         off = _aln256(off + B_chk * P_v * 8 * 4)
         off = _aln256(off + B_chk * P_v * 8 * 4)
         return off
@@ -373,6 +375,7 @@ def solve_unified_page_table(
     page_bytes: int = 4096,
     pack_op_scratch: bool = True,
     ring_transfers: tuple[RingWeightTransfer, ...] = (),
+    absorb_kv_buffers: tuple[str, ...] = (),
 ) -> UnifiedPageTablePlan:
     """Pack ALL non-persistent activations, per-op scratch, and ring-offloaded weights into
     ONE single unified page table using Best-Fit Decreasing wave-interval coloring.
@@ -581,6 +584,29 @@ def solve_unified_page_table(
         entries[nm] = ent
         if best_start + pg_cnt > total_pages:
             total_pages = best_start + pg_cnt
+
+    # 4. Optionally absorb persistent KV cache pools into the SAME single page table (AllocClass.KV_CACHE)
+    for kv_nm in absorb_kv_buffers:
+        if kv_nm not in vals or kv_nm in entries:
+            continue
+        kv_v = vals[kv_nm]
+        kv_nb = max(1, kv_v.nbytes)
+        kv_pgs = (kv_nb + page_bytes - 1) // page_bytes
+        ent = PageTableEntry(
+            name=kv_nm,
+            alloc_class=AllocClass.KV_CACHE,
+            nbytes=kv_nb,
+            page_start=total_pages,
+            page_count=kv_pgs,
+            byte_offset=total_pages * page_bytes,
+            first_wave=0,
+            last_wave=max(0, num_waves - 1),
+            first_op=0,
+            last_op=max(0, len(graph.nodes) - 1),
+        )
+        entries[kv_nm] = ent
+        total_pages += kv_pgs
+        raw_bytes += kv_pgs * page_bytes
 
     plan = UnifiedPageTablePlan(
         page_bytes=page_bytes,

@@ -189,11 +189,15 @@ int           mesh_graph_add_buffer(mesh_graph_t *g, uint64_t nbytes, int kind,
 int           mesh_graph_import_buffer(mesh_graph_t *g, mesh_graph_t *src_graph, int src_buf_id);
 int           mesh_graph_set_page_table_pool(mesh_graph_t *g, uint64_t total_pages,
                                              uint32_t page_bytes, int use_mesh0_rdma);
+int           mesh_graph_import_page_table_pool(mesh_graph_t *g, mesh_graph_t *src_graph);
 uint64_t      mesh_graph_page_table_bytes(mesh_graph_t *g);
 void         *mesh_graph_buffer_ptr(mesh_graph_t *g, int buf_id);
 
 int           mesh_graph_add_crossing(mesh_graph_t *g, uint32_t n_elems, uint32_t esize,
                                       int wire_mode, int is_argmax);
+int           mesh_graph_add_ring_weight_slot(mesh_graph_t *g, uint32_t donor_rank,
+                                              uint32_t dst_rank, uint32_t nbytes);
+uint32_t      mesh_graph_crossing_pages(mesh_graph_t *g, uint32_t *out_raw_pages);
 int           mesh_graph_is_supported_op(uint32_t kind);
 int           mesh_graph_validate_op(const struct mesh_graph_op *op);
 int           mesh_graph_add_op(mesh_graph_t *g, const struct mesh_graph_op *op);

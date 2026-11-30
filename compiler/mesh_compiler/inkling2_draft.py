@@ -844,6 +844,9 @@ class _CompiledDSparkBlockStep(nn.Module):
         include_unembed: bool = True,
         enable_markov_metal: bool = False,
         write_markov_logits: bool = False,
+        fold_int8: bool = True,
+        tree_lanes: int = 3,
+        return_top8_probs: bool = True,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -866,6 +869,9 @@ class _CompiledDSparkBlockStep(nn.Module):
             bool(enable_markov_metal) and self.include_unembed and not self.vocab_parallel
         )
         self.write_markov_logits = bool(write_markov_logits)
+        self.fold_int8 = bool(fold_int8) and self.enable_markov_metal
+        self.tree_lanes = max(1, min(8, int(tree_lanes))) if (self.enable_markov_metal and not self.write_markov_logits) else 1
+        self.return_top8_probs = bool(return_top8_probs) and self.enable_markov_metal
         if self.vocab_parallel:
             v_total = cfg.vocab_size
             v_base = v_total // self.world_size
@@ -923,9 +929,18 @@ class _CompiledDSparkBlockStep(nn.Module):
             self.rnn_w_step = nn.Parameter(
                 torch.zeros(3 * rk, 2 * rk, dtype=torch.bfloat16), requires_grad=False
             )
-            self.fold_weight = nn.Parameter(
-                torch.zeros(v_rows, rk, dtype=torch.bfloat16), requires_grad=False
-            )
+            if self.fold_int8:
+                self.fold_weight = nn.Parameter(
+                    torch.zeros(v_rows, rk, dtype=torch.int8), requires_grad=False
+                )
+                self.fold_scale = nn.Parameter(
+                    torch.ones(v_rows, dtype=torch.float32), requires_grad=False
+                )
+            else:
+                self.fold_weight = nn.Parameter(
+                    torch.zeros(v_rows, rk, dtype=torch.bfloat16), requires_grad=False
+                )
+                self.fold_scale = None
             self.fold_bias = nn.Parameter(
                 torch.full((v_rows,), -1e4, dtype=torch.bfloat16), requires_grad=False
             )
@@ -935,8 +950,22 @@ class _CompiledDSparkBlockStep(nn.Module):
             self.rnn_b_rows = None
             self.rnn_w_step = None
             self.fold_weight = None
+            self.fold_scale = None
             self.fold_bias = None
         self.register_buffer("dummy_freqs", torch.ones(cfg.head_dim // 2, dtype=torch.float32))
+        if self.tree_lanes > 1:
+            tp = torch.zeros((self.n_spec, self.tree_lanes, 2), dtype=torch.int32)
+            for s in range(1, self.n_spec):
+                for b in range(self.tree_lanes):
+                    if s == 1:
+                        tp[s, b, 0] = 0
+                        tp[s, b, 1] = b
+                    else:
+                        tp[s, b, 0] = b
+                        tp[s, b, 1] = 0
+            self.register_buffer("default_tree_plan", tp)
+        else:
+            self.default_tree_plan = None
 
     def forward(
         self,
@@ -1036,7 +1065,7 @@ class _CompiledDSparkBlockStep(nn.Module):
                 self.rnn_w_step,
                 self.fold_weight,
                 self.fold_bias,
-                1,
+                self.tree_lanes,
                 self.n_spec,
                 self.write_markov_logits,
                 float(self.cfg.final_logit_softcapping),
@@ -1044,6 +1073,9 @@ class _CompiledDSparkBlockStep(nn.Module):
                 temp_buf,
                 0.0,
                 1337,
+                self.default_tree_plan,
+                self.fold_scale,
+                self.return_top8_probs,
             )
             if self.write_markov_logits:
                 return out_toks, out_top8, out_lg, out_conf
@@ -1065,12 +1097,14 @@ class _CompiledDSparkBatchHeadStep(nn.Module):
         b_fan: int,
         n_spec: int,
         write_logits: bool = False,
+        fold_int8: bool = True,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.b_fan = int(b_fan)
         self.n_spec = int(n_spec)
         self.write_logits = bool(write_logits)
+        self.fold_int8 = bool(fold_int8)
         rk = int(cfg.markov_rank)
         v_rows = cfg.padded_vocab_size
 
@@ -1089,9 +1123,18 @@ class _CompiledDSparkBatchHeadStep(nn.Module):
         self.rnn_w_step = nn.Parameter(
             torch.zeros(3 * rk, 2 * rk, dtype=torch.bfloat16), requires_grad=False
         )
-        self.fold_weight = nn.Parameter(
-            torch.zeros(v_rows, rk, dtype=torch.bfloat16), requires_grad=False
-        )
+        if self.fold_int8:
+            self.fold_weight = nn.Parameter(
+                torch.zeros(v_rows, rk, dtype=torch.int8), requires_grad=False
+            )
+            self.fold_scale = nn.Parameter(
+                torch.ones(v_rows, dtype=torch.float32), requires_grad=False
+            )
+        else:
+            self.fold_weight = nn.Parameter(
+                torch.zeros(v_rows, rk, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.fold_scale = None
         self.fold_bias = nn.Parameter(
             torch.full((v_rows,), -1e4, dtype=torch.bfloat16), requires_grad=False
         )
@@ -1120,10 +1163,57 @@ class _CompiledDSparkBatchHeadStep(nn.Module):
             self.write_logits,
             float(self.cfg.final_logit_softcapping),
             None,
+            None,
+            0.0,
+            1337,
+            None,
+            self.fold_scale,
+            False,
         )
         if self.write_logits:
             return out_toks, out_top8, out_lg
         return out_toks, out_top8
+
+
+class _CompiledDSparkBatchedFanoutStep(nn.Module):
+    """Single-CB batched Metal 4 Saguaro fan-out: unrolls B_fan backbones + ONE 1x-weight Markov head!"""
+
+    def __init__(
+        self,
+        backbone: _CompiledDSparkBlockStep,
+        head: _CompiledDSparkBatchHeadStep,
+    ) -> None:
+        super().__init__()
+        self.backbone = backbone
+        self.head = head
+        self.b_fan = int(head.b_fan)
+        self.n_spec = int(head.n_spec)
+
+    def forward(
+        self,
+        anchor_toks: torch.Tensor,
+        positions: torch.Tensor,
+        kv_end_positions: torch.Tensor,
+        k_caches: torch.Tensor,
+        v_caches: torch.Tensor,
+        k_local_caches: torch.Tensor,
+        v_local_caches: torch.Tensor,
+        f_rnn: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        h_list: list[torch.Tensor] = []
+        for j in range(self.b_fan):
+            h_j = self.backbone(
+                anchor_toks[j : j + 1],
+                positions[j : j + 1],
+                kv_end_positions[j : j + 1],
+                k_caches,
+                v_caches,
+                k_local_caches,
+                v_local_caches,
+            )
+            h_list.append(h_j)
+        h_all = torch.cat(h_list, dim=0)
+        return self.head(h_all, anchor_toks, f_rnn)
 
 
 def _load_mtp_tensors(
@@ -1182,6 +1272,10 @@ class Inkling2MTPDrafter:
         fanout_head_step: CompiledFXMetal | None = None,
         fanout_batch: int = 0,
         fanout_write_logits: bool = False,
+        batched_fanout_step: CompiledFXMetal | None = None,
+        tree_lanes: int = 1,
+        fold_int8: bool = False,
+        return_top8_probs: bool = False,
     ) -> None:
         self.cfg = cfg
         self.ctx_step = ctx_step
@@ -1215,8 +1309,12 @@ class Inkling2MTPDrafter:
         self.write_markov_logits = bool(write_markov_logits)
         self.backbone_step = backbone_step
         self.fanout_head_step = fanout_head_step
+        self.batched_fanout_step = batched_fanout_step
         self.fanout_batch = int(fanout_batch)
         self.fanout_write_logits = bool(fanout_write_logits)
+        self.tree_lanes = max(1, int(tree_lanes))
+        self.fold_int8 = bool(fold_int8)
+        self.return_top8_probs = bool(return_top8_probs)
         self.tap_visits = cfg.target_layer_ids
         self.kv_share_visit = cfg.kv_share_visit
         self.ctx_len = 0
@@ -1373,8 +1471,50 @@ class Inkling2MTPDrafter:
         toks = [int(t) for t in outs[0][0, :k_run].tolist()]
         top8 = outs[1][0, :k_run].clone() if need_top8 else None
         third = outs[2].clone() if need_third else None
-        confs = [float(c) for c in outs[3][0, :k_run].tolist()] if len(outs) > 3 else [0.7] * k_run
+        if len(outs) > 3:
+            c_raw = outs[3]
+            if c_raw.ndim == 3:
+                confs = [float(c) for c in c_raw[0, :k_run, 0].tolist()]
+            else:
+                confs = [float(c) for c in c_raw[0, :k_run].tolist()]
+        else:
+            confs = [0.7] * k_run
         return toks, top8, third, confs
+
+    @torch.no_grad()
+    def propose_block_tree(
+        self,
+        anchor_token_id: int,
+        anchor_pos: int,
+        active_k: int,
+        *,
+        temperature: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Single-CB Metal 4 multi-branch draft returning (toks[B_tree, K], top8[B_tree, K, 8], top_probs[B_tree, K, 8])."""
+        assert self.markov_on_metal, "propose_block_tree requires markov_on_metal=True"
+        max_k = self.eff_block_size - 1
+        self.ensure_kv_capacity(int(anchor_pos) + self.eff_block_size)
+        k_run = max(1, min(int(active_k), max_k))
+        self.block_step.state_view("anchor_tok").fill_(int(anchor_token_id))
+        self.block_step.state_view("pos").fill_(int(anchor_pos))
+        self.block_step.state_view("kv_end_pos").fill_(int(anchor_pos) + max_k)
+        if "active_k" in self.block_step._state_meta:
+            self.block_step.state_view("active_k").fill_(int(k_run))
+        if "temp_buf" in self.block_step._state_meta:
+            self.block_step.state_view("temp_buf").fill_(float(max(0.0, temperature)))
+        self.block_step.run(n_steps=1, warm_steps=0)
+        outs = self.block_step.output_views()
+        toks = outs[0][:, :k_run]
+        top8 = outs[1][:, :k_run]
+        if len(outs) > 3 and outs[3].ndim == 3:
+            top_probs = outs[3][:, :k_run]
+        else:
+            top_probs = torch.zeros((toks.shape[0], k_run, 8), dtype=torch.float32)
+            if len(outs) > 3:
+                top_probs[:, :, 0].copy_(outs[3][:, :k_run])
+            else:
+                top_probs[:, :, 0].fill_(0.7)
+        return toks, top8, top_probs
 
     def _run_block_once(
         self,
@@ -1488,6 +1628,32 @@ class Inkling2MTPDrafter:
         toks_out = torch.zeros((n_req, n_spec), dtype=torch.int32)
         top8_out = torch.zeros((n_req, n_spec, 8), dtype=torch.int32)
         lg_chunks: list[torch.Tensor] = []
+
+        if self.batched_fanout_step is not None:
+            bfan = self.batched_fanout_step
+            a_buf = bfan.state_view("anchor_toks")
+            p_buf = bfan.state_view("positions")
+            e_buf = bfan.state_view("kv_end_positions")
+            bfan.state_view("f_rnn").copy_(self.last_f_rnn)
+            for start in range(0, n_req, bf):
+                cnt = min(bf, n_req - start)
+                for j in range(cnt):
+                    anc = int(anchors[start + j])
+                    apos = int(positions[start + j])
+                    a_buf[j] = anc
+                    p_buf[j] = apos
+                    e_buf[j] = apos + self.eff_block_size - 1
+                for j in range(cnt, bf):
+                    a_buf[j] = a_buf[cnt - 1]
+                    p_buf[j] = p_buf[cnt - 1]
+                    e_buf[j] = e_buf[cnt - 1]
+                bfan.run(n_steps=1, warm_steps=0)
+                fouts = bfan.output_views()
+                toks_out[start : start + cnt].copy_(fouts[0][:cnt])
+                top8_out[start : start + cnt].copy_(fouts[1][:cnt])
+                if self.fanout_write_logits and len(fouts) > 2:
+                    lg_chunks.append(fouts[2][:cnt, :, : self.cfg.vocab_size].clone())
+            return toks_out, top8_out, (torch.cat(lg_chunks, dim=0) if lg_chunks else None)
 
         bb = self.backbone_step
         fh = self.fanout_head_step
@@ -1613,6 +1779,8 @@ class Inkling2MTPDrafter:
         return draft_ids, draft_probs
 
     def close(self) -> None:
+        if self.batched_fanout_step is not None:
+            self.batched_fanout_step.close()
         if self.fanout_head_step is not None:
             self.fanout_head_step.close()
         if self.backbone_step is not None:
@@ -1645,6 +1813,9 @@ def compile_inkling2_mtp_drafter(
     fold_markov: bool = True,
     enable_markov_metal: bool = True,
     write_markov_logits: bool = False,
+    fold_int8: bool = True,
+    tree_lanes: int = 3,
+    return_top8_probs: bool = True,
     fanout_batch: int = 0,
     fanout_write_logits: bool = False,
     comm_id: str = "ink2_mtp",
@@ -1727,6 +1898,9 @@ def compile_inkling2_mtp_drafter(
         include_unembed=include_unembed,
         enable_markov_metal=use_markov_metal,
         write_markov_logits=write_markov_logits,
+        fold_int8=fold_int8,
+        tree_lanes=tree_lanes,
+        return_top8_probs=return_top8_probs,
     ).eval()
 
     with torch.no_grad():
@@ -1786,7 +1960,14 @@ def compile_inkling2_mtp_drafter(
             mod_blk.rnn_b_rows.data.copy_(rnn_b.unsqueeze(0).expand(eff_block_size - 1, -1).contiguous())
             fw = markov_head.fold_weight
             fb = markov_head.fold_bias
-            mod_blk.fold_weight.data[: fw.shape[0]].copy_(fw)
+            if mod_blk.fold_int8 and mod_blk.fold_scale is not None:
+                fw_f = fw.float()
+                sc = (fw_f.abs().amax(dim=-1) / 127.0).clamp_min(1e-8)
+                fw_i8 = torch.round(fw_f / sc.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+                mod_blk.fold_weight.data[: fw.shape[0]].copy_(fw_i8)
+                mod_blk.fold_scale.data[: fw.shape[0]].copy_(sc)
+            else:
+                mod_blk.fold_weight.data[: fw.shape[0]].copy_(fw)
             mod_blk.fold_bias.data[: fb.shape[0]].copy_(fb)
 
         if target_bundle is None:
@@ -1849,6 +2030,12 @@ def compile_inkling2_mtp_drafter(
                 torch.zeros(local_kv_shape, dtype=torch.bfloat16),
             )
 
+        pt_owner: CompiledFXMetal | None = (
+            target_bundle.get("page_table_owner")
+            if (target_bundle is not None and isinstance(target_bundle, dict))
+            else None
+        )
+
         ep_ctx = torch.export.export(ctx_mod, _ctx_inputs(1))
         cg_ctx_out = compile_fx_to_metal(
             ep_ctx,
@@ -1857,7 +2044,10 @@ def compile_inkling2_mtp_drafter(
             comm_id=f"{cid}_ctx1",
             wire_mode=wire_mode,
             lib_path=lib_path,
+            shared_page_table_from=pt_owner,
         )
+        if pt_owner is None or cg_ctx_out.stats.page_table_bytes > pt_owner.stats.page_table_bytes:
+            pt_owner = cg_ctx_out
 
         cg_ctx_chunk_out: CompiledFXMetal | None = None
         if ctx_chunk > 1:
@@ -1875,7 +2065,10 @@ def compile_inkling2_mtp_drafter(
                 wire_mode=wire_mode,
                 shared_buffers=ctx_share,
                 lib_path=lib_path,
+                shared_page_table_from=pt_owner,
             )
+            if cg_ctx_chunk_out.stats.page_table_bytes > pt_owner.stats.page_table_bytes:
+                pt_owner = cg_ctx_chunk_out
 
         blk_share: dict[str, tuple[CompiledFXMetal, str]] = {
             "k_caches": (cg_ctx_out, "k_caches"),
@@ -1930,10 +2123,14 @@ def compile_inkling2_mtp_drafter(
             wire_mode=wire_mode,
             shared_buffers=blk_share,
             lib_path=lib_path,
+            shared_page_table_from=pt_owner,
         )
+        if pt_owner is None or cg_blk_out.stats.page_table_bytes > pt_owner.stats.page_table_bytes:
+            pt_owner = cg_blk_out
 
         cg_bb_out: CompiledFXMetal | None = None
         cg_fhead_out: CompiledFXMetal | None = None
+        cg_bfan_out: CompiledFXMetal | None = None
         if eff_fanout_batch > 0:
             mod_bb = _CompiledDSparkBlockStep(
                 cfg,
@@ -1970,6 +2167,7 @@ def compile_inkling2_mtp_drafter(
                 wire_mode=wire_mode,
                 shared_buffers=bb_share,
                 lib_path=lib_path,
+                shared_page_table_from=pt_owner,
             )
 
             n_spec = eff_block_size - 1
@@ -1978,6 +2176,7 @@ def compile_inkling2_mtp_drafter(
                 b_fan=eff_fanout_batch,
                 n_spec=n_spec,
                 write_logits=fanout_write_logits,
+                fold_int8=blk_mod.fold_int8,
             ).eval()
             if rnn_b_tensor is not None:
                 with torch.no_grad():
@@ -2001,6 +2200,7 @@ def compile_inkling2_mtp_drafter(
                 "rnn_w_ctx",
                 "rnn_w_step",
                 "fold_weight",
+                "fold_scale",
                 "fold_bias",
             ):
                 if nm in cg_blk_out._state_meta:
@@ -2013,6 +2213,44 @@ def compile_inkling2_mtp_drafter(
                 wire_mode=wire_mode,
                 shared_buffers=fh_share,
                 lib_path=lib_path,
+                shared_page_table_from=pt_owner,
+            )
+            # Single-CB batched B_fan backbone + head (zero Python loop, zero .copy_()!)
+            mod_bfan = _CompiledDSparkBatchedFanoutStep(mod_bb, mod_fh).eval()
+            bfan_inputs = (
+                torch.zeros((eff_fanout_batch,), dtype=torch.int32),
+                torch.zeros((eff_fanout_batch,), dtype=torch.int32),
+                torch.full((eff_fanout_batch,), eff_block_size - 1, dtype=torch.int32),
+                torch.zeros(global_kv_shape, dtype=torch.bfloat16),
+                torch.zeros(global_kv_shape, dtype=torch.bfloat16),
+                torch.zeros(local_kv_shape, dtype=torch.bfloat16),
+                torch.zeros(local_kv_shape, dtype=torch.bfloat16),
+                torch.zeros((1, cfg.hidden_size), dtype=torch.bfloat16),
+            )
+            ep_bfan = torch.export.export(mod_bfan, bfan_inputs)
+            bfan_share: dict[str, tuple[CompiledFXMetal, str]] = {
+                "k_caches": (cg_ctx_out, "k_caches"),
+                "v_caches": (cg_ctx_out, "v_caches"),
+                "k_local_caches": (cg_ctx_out, "k_local_caches"),
+                "v_local_caches": (cg_ctx_out, "v_local_caches"),
+            }
+            for k in cg_blk_out._state_meta:
+                if k not in ("anchor_tok", "pos", "kv_end_pos", "f_rnn", "active_k", "temp_buf", "k_caches", "v_caches", "k_local_caches", "v_local_caches"):
+                    bfan_share[f"backbone.{k}"] = (cg_blk_out, k)
+            for nm in ("unembed_weight", "markov_w1", "rnn_w_ctx", "rnn_w_step", "fold_weight", "fold_scale", "fold_bias"):
+                if nm in cg_blk_out._state_meta:
+                    bfan_share[f"head.{nm}"] = (cg_blk_out, nm)
+            if "rnn_b_rows" in cg_fhead_out._state_meta:
+                bfan_share["head.rnn_b_rows"] = (cg_fhead_out, "rnn_b_rows")
+            cg_bfan_out = compile_fx_to_metal(
+                ep_bfan,
+                world_size=1,
+                rank=0,
+                comm_id=f"{cid}_bfan{eff_fanout_batch}",
+                wire_mode=wire_mode,
+                shared_buffers=bfan_share,
+                lib_path=lib_path,
+                shared_page_table_from=pt_owner,
             )
         return (
             cg_ctx_out,
@@ -2020,6 +2258,7 @@ def compile_inkling2_mtp_drafter(
             cg_blk_out,
             cg_bb_out,
             cg_fhead_out,
+            cg_bfan_out,
             kv_share_v,
             tgt_shared_names,
         )
@@ -2035,6 +2274,7 @@ def compile_inkling2_mtp_drafter(
         cg_blk,
         cg_bb,
         cg_fhead,
+        cg_bfan,
         kv_share_view,
         _tgt_shared,
     ) = _compile_for_global_seq(max_seq, mod_ctx, mod_blk, rnn_b_tensor=rnn_b_init)
@@ -2071,6 +2311,9 @@ def compile_inkling2_mtp_drafter(
             include_unembed=include_unembed,
             enable_markov_metal=use_markov_metal,
             write_markov_logits=write_markov_logits,
+            fold_int8=fold_int8,
+            tree_lanes=tree_lanes,
+            return_top8_probs=return_top8_probs,
         ).eval()
         (
             new_ctx,
@@ -2078,6 +2321,7 @@ def compile_inkling2_mtp_drafter(
             new_blk,
             new_bb,
             new_fhead,
+            _new_bfan,
             _,
             tgt_shared_names,
         ) = _compile_for_global_seq(
@@ -2143,6 +2387,10 @@ def compile_inkling2_mtp_drafter(
         fanout_head_step=cg_fhead,
         fanout_batch=eff_fanout_batch,
         fanout_write_logits=fanout_write_logits,
+        batched_fanout_step=cg_bfan,
+        tree_lanes=mod_blk.tree_lanes,
+        fold_int8=mod_blk.fold_int8,
+        return_top8_probs=mod_blk.return_top8_probs,
     )
 
 
@@ -2828,6 +3076,8 @@ class Inkling2SpeculativeRunner:
             int(k): v for k, v in (bundle.get("sconv_commit_buckets") or {}).items()
         }
         self.gpu_tau: bool = bool(bundle.get("gpu_tau", False))
+        self.verify_in_cb: bool = bool(bundle.get("verify_in_cb", False))
+        self.page_size: int = int(bundle.get("page_size", 16))
         self.verify_lens: tuple[int, ...] = tuple(sorted(self.verify_buckets.keys()))
         self.max_verify_len: int = max(self.verify_lens)
         init_tap_cap = max(
@@ -2988,6 +3238,121 @@ class Inkling2SpeculativeRunner:
         )
 
     @staticmethod
+    def _build_concentration_tree(
+        anchor_tok: int,
+        tree_toks: torch.Tensor,
+        tree_top8: torch.Tensor,
+        tree_probs: torch.Tensor,
+        target_len: int,
+        *,
+        branch_p1_thresh: float = 0.72,
+        branch_p2_min: float = 0.12,
+    ) -> tuple[list[int], list[int], list[int], int, int, list[float]] | None:
+        """Select optimal concentration-guided k-branch tree fitting inside `verify_{target_len}`."""
+        b_lanes, k_steps = int(tree_toks.shape[0]), int(tree_toks.shape[1])
+        if target_len < 4 or b_lanes < 2 or k_steps < 2:
+            return None
+        p0 = tree_probs[0, 0]
+        p1_0 = float(p0[0].item())
+        p2_0 = float(p0[1].item())
+        if p1_0 >= branch_p1_thresh or p2_0 < branch_p2_min:
+            return None
+
+        import heapq
+
+        toks = [int(anchor_tok)]
+        parents = [-1]
+        depths = [0]
+        probs = [1.0]
+        # Candidate heap: (-cum_prob, depth, tie_id, tok_id, parent_slot, lane, step_idx)
+        heap: list[tuple[float, int, int, int, int, int, int]] = []
+        tie = 0
+        seen_children: dict[int, set[int]] = {0: set()}
+
+        def _push_cand(cum_p: float, depth: int, tok_id: int, p_slot: int, lane: int, step_idx: int) -> None:
+            nonlocal tie
+            if tok_id < 0 or cum_p <= 1e-4:
+                return
+            sc = seen_children.setdefault(p_slot, set())
+            if tok_id in sc:
+                return
+            sc.add(tok_id)
+            tie += 1
+            heapq.heappush(heap, (-cum_p, depth, tie, tok_id, p_slot, lane, step_idx))
+
+        # Seed depth-1 candidates from step 0 across top-3 ranks (matching lanes 0, 1, 2!)
+        for r in range(min(3, b_lanes)):
+            tk = int(tree_top8[0, 0, r].item())
+            pr = float(tree_probs[0, 0, r].item())
+            _push_cand(pr, 1, tk, 0, r, 0)
+        # Also allow rank-3 leaf if bimodal/flat
+        if float(tree_probs[0, 0, 3].item()) >= 0.08:
+            _push_cand(float(tree_probs[0, 0, 3].item()), 1, int(tree_top8[0, 0, 3].item()), 0, -1, 0)
+
+        while len(toks) < target_len and heap:
+            neg_cp, dp, _, tk, p_slot, lane, st_i = heapq.heappop(heap)
+            cur_slot = len(toks)
+            cum_p = -neg_cp
+            toks.append(tk)
+            parents.append(p_slot)
+            depths.append(dp)
+            probs.append(cum_p)
+            nxt_s = st_i + 1
+            if lane >= 0 and nxt_s < k_steps:
+                # Primary continuation along `lane`
+                nxt_tk0 = int(tree_top8[lane, nxt_s, 0].item())
+                nxt_p0 = float(tree_probs[lane, nxt_s, 0].item())
+                _push_cand(cum_p * nxt_p0, dp + 1, nxt_tk0, cur_slot, lane, nxt_s)
+                # Secondary leaf fork at next depth when uncertain
+                nxt_p1 = float(tree_probs[lane, nxt_s, 1].item())
+                if nxt_p1 >= 0.15:
+                    nxt_tk1 = int(tree_top8[lane, nxt_s, 1].item())
+                    _push_cand(cum_p * nxt_p1, dp + 1, nxt_tk1, cur_slot, -1, nxt_s)
+
+        if len(toks) < target_len:
+            return None
+        # Check if tree actually branched (otherwise linear causal mask is faster!)
+        if all(parents[i] == i - 1 for i in range(1, target_len)):
+            return None
+
+        mask_u64 = 0
+        for q in range(target_len):
+            cur = q
+            while cur >= 0:
+                mask_u64 |= 1 << (q * 8 + cur)
+                cur = parents[cur]
+        mask_lo = mask_u64 & 0xFFFFFFFF
+        mask_hi = (mask_u64 >> 32) & 0xFFFFFFFF
+        return toks, parents, depths, mask_lo, mask_hi, probs[1:]
+
+    def _compact_kv_tree_slots(self, pos: int, acc_slots: list[int]) -> None:
+        """Compact non-contiguous accepted tree KV slots `[pos + s_k]` down to contiguous `[pos + k]`."""
+        if all(s == k for k, s in enumerate(acc_slots)):
+            return
+        cg_dec = self.bundle["decode"]
+        kv_pools = cg_dec.state_view("kv_pools")  # [num_visits, 2 * max_pages * page_bytes_per_side]
+        ps = self.page_size
+        n_kv = self.n_kv_local
+        stride_slot = self.cfg.head_dim * 2
+        page_bytes = ps * n_kv * stride_slot
+        side_bytes = kv_pools.shape[1] // 2
+        for k in range(1, len(acc_slots)):
+            s = acc_slots[k]
+            if s == k:
+                continue
+            src_t = pos + s
+            dst_t = pos + k
+            sp, ss = src_t // ps, src_t % ps
+            dp, ds = dst_t // ps, dst_t % ps
+            for side_off in (0, side_bytes):
+                for h in range(n_kv):
+                    src_off = side_off + sp * page_bytes + (h * ps + ss) * stride_slot
+                    dst_off = side_off + dp * page_bytes + (h * ps + ds) * stride_slot
+                    kv_pools[:, dst_off : dst_off + stride_slot].copy_(
+                        kv_pools[:, src_off : src_off + stride_slot]
+                    )
+
+    @staticmethod
     def _rollback_sconv(
         cg_dec,
         pre_states: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
@@ -3015,6 +3380,7 @@ class Inkling2SpeculativeRunner:
         temperature: float = 0.0,
         eos_token_ids: set[int] | tuple[int, ...] | None = None,
         fixed_k: int | None = None,
+        enable_tree_spec: bool = True,
     ) -> Iterator[dict[str, Any]]:
         """Stream compiled Metal 4 Inkling-2 speculative decoding with mandatory Adaptive-K."""
         reset_inkling2_state(self.bundle)
@@ -3064,6 +3430,11 @@ class Inkling2SpeculativeRunner:
                 cg_ver.state_view("tok").copy_(torch.tensor(block_toks, dtype=torch.int32))
                 cg_ver.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
                 cg_ver.state_view("seq_lens").fill_(pos + step_ver_len)
+                if "q_positions" in cg_ver._state_meta:
+                    qp_r = cg_ver.state_view("q_positions")
+                    qp_r[:step_ver_len].copy_(torch.tensor(positions, dtype=torch.int32))
+                    qp_r[step_ver_len] = 0
+                    qp_r[step_ver_len + 1] = 0
                 if not self.gpu_tau:
                     cg_ver.state_view("tau").copy_(compute_tau(self.cfg, positions))
                 ms_v, _, _ = cg_ver.run(n_steps=1, warm_steps=0)
@@ -3072,7 +3443,11 @@ class Inkling2SpeculativeRunner:
                 accepted = self.coord.bcast_ints(None, 1)[0]
                 if accepted < step_ver_len - 1:
                     if cg_cm is not None:
-                        cg_cm.state_view("accept_buf").fill_(int(accepted))
+                        ctrl_t = torch.tensor([accepted - 2, accepted - 1, accepted], dtype=torch.int32)
+                        if "ctrl_buf" in cg_cm._state_meta:
+                            cg_cm.state_view("ctrl_buf").copy_(ctrl_t)
+                        else:
+                            cg_cm.state_view("accept_buf").fill_(int(accepted))
                         cg_cm.run(n_steps=1, warm_steps=0)
                     else:
                         assert pre_sconv is not None
@@ -3172,6 +3547,8 @@ class Inkling2SpeculativeRunner:
         total_verify_ms = 0.0
         total_accepted = 0
         verify_steps = 0
+        tree_steps = 0
+        tree_branch_wins = 0
         t_gen0 = time.perf_counter()
 
         hit_eos = first_tok in eos_set
@@ -3278,19 +3655,30 @@ class Inkling2SpeculativeRunner:
                         pending_start_pos = None
 
                     td_prop = time.perf_counter()
+                    tree_toks_t: torch.Tensor | None = None
+                    tree_top8_t: torch.Tensor | None = None
+                    tree_probs_t: torch.Tensor | None = None
                     if self.is_compiled_mtp:
                         assert isinstance(self.draft, Inkling2MTPDrafter)
                         if self.draft.markov_on_metal and (
                             temperature <= 0.0 or "temp_buf" in self.draft.block_step._state_meta
                         ):
-                            draft_ids, draft_confs = self.draft.propose_block_adaptive(
-                                anchor_tok, pos, active_k=k_draft, temperature=temperature
-                            )
-                            draft_probs = (
-                                torch.tensor(draft_confs, dtype=torch.float32)
-                                if temperature > 0.0
-                                else torch.ones((len(draft_ids),), dtype=torch.float32)
-                            )
+                            if enable_tree_spec and temperature <= 0.0 and self.draft.tree_lanes >= 2 and self.world_size == 1:
+                                tree_toks_t, tree_top8_t, tree_probs_t = self.draft.propose_block_tree(
+                                    anchor_tok, pos, active_k=k_draft, temperature=temperature
+                                )
+                                draft_ids = [int(t) for t in tree_toks_t[0, :k_draft].tolist()]
+                                draft_confs = [float(p) for p in tree_probs_t[0, :k_draft, 0].tolist()]
+                                draft_probs = torch.ones((len(draft_ids),), dtype=torch.float32)
+                            else:
+                                draft_ids, draft_confs = self.draft.propose_block_adaptive(
+                                    anchor_tok, pos, active_k=k_draft, temperature=temperature
+                                )
+                                draft_probs = (
+                                    torch.tensor(draft_confs, dtype=torch.float32)
+                                    if temperature > 0.0
+                                    else torch.ones((len(draft_ids),), dtype=torch.float32)
+                                )
                         else:
                             draft_ids, draft_probs = self.draft.propose_block(
                                 anchor_tok, pos, num_tokens=k_draft, temperature=temperature
@@ -3339,20 +3727,58 @@ class Inkling2SpeculativeRunner:
                 step_draft_ms = (time.perf_counter() - td_prop) * 1000.0
                 total_draft_ms += (time.perf_counter() - td0) * 1000.0
 
-            # 2. Stage 2: confidence-gated verify bucket selection (`k_verify <= k_draft`)
-            if fixed_k is not None:
-                k_verify = k_draft
-            else:
-                k_verify = self.adaptive_k.choose_verify_k(k_draft, draft_confs, rem)
-            step_ver_len = 1 if k_verify <= 0 else (k_verify + 1)
+            # 2. Stage 2: concentration-selected k-branch tree OR linear confidence-gated verify bucket
+            is_tree_step = False
+            tree_parent_list: list[int] | None = None
+            tree_depths_list: list[int] | None = None
+            tree_mask_lo = 0
+            tree_mask_hi = 0
+            if (
+                enable_tree_spec
+                and temperature <= 0.0
+                and self.world_size == 1
+                and k_draft >= 2
+                and tree_toks_t is not None
+                and tree_top8_t is not None
+                and tree_probs_t is not None
+                and rem >= 2
+            ):
+                p1_0 = float(tree_probs_t[0, 0, 0].item())
+                p2_0 = float(tree_probs_t[0, 0, 1].item())
+                if p1_0 < 0.72 and p2_0 >= 0.12:
+                    # Pick largest affordable tree bucket (prefer 5 for moderate uncertainty, 8 for flat/bimodal)
+                    if (p1_0 + p2_0) < 0.78 and 8 in self.verify_buckets and k_draft >= 3:
+                        cand_vl = 8
+                    elif 5 in self.verify_buckets:
+                        cand_vl = 5
+                    else:
+                        cand_vl = max_ver_len
+                    tree_spec = self._build_concentration_tree(
+                        anchor_tok, tree_toks_t, tree_top8_t, tree_probs_t, target_len=cand_vl
+                    )
+                    if tree_spec is not None:
+                        block_toks, tree_parent_list, tree_depths_list, tree_mask_lo, tree_mask_hi, _ = tree_spec
+                        step_ver_len = len(block_toks)
+                        k_verify = step_ver_len - 1
+                        is_tree_step = True
+                        tree_steps += 1
 
-            block_toks = [anchor_tok] + (draft_ids[:k_verify] if k_verify > 0 else [])
+            if not is_tree_step:
+                if fixed_k is not None:
+                    k_verify = k_draft
+                else:
+                    k_verify = self.adaptive_k.choose_verify_k(k_draft, draft_confs, rem)
+                step_ver_len = 1 if k_verify <= 0 else (k_verify + 1)
+                block_toks = [anchor_tok] + (draft_ids[:k_verify] if k_verify > 0 else [])
+
             if self.coord is not None and self.world_size > 1:
                 pad = [0] * (max_ver_len - step_ver_len)
                 self.coord.bcast_ints([0, pos, step_ver_len] + block_toks + pad, hdr_len)
 
             ver_taps_nth: torch.Tensor | None = None
             ver_taps: torch.Tensor | None = None
+            acc_slots: list[int] = [0]
+            acc_toks_step: list[int] = []
             if step_ver_len <= 1:
                 # Direct M=1 AR decode bucket (zero extra MoE experts, zero sconv rollback, zero draft ctx call!)
                 cg_dec.state_view("tok").fill_(int(anchor_tok))
@@ -3385,9 +3811,10 @@ class Inkling2SpeculativeRunner:
             else:
                 cg_ver = self.verify_buckets[step_ver_len]
                 cg_cm = self.sconv_commit_buckets.get(step_ver_len)
+                use_in_cb = ("stats_buf" in cg_ver._state_meta) and (self.online_trainer is None)
                 pre_sconv = (
                     None
-                    if cg_cm is not None
+                    if (use_in_cb or cg_cm is not None)
                     else (
                         cg_dec.state_view("k_conv_states").clone(),
                         cg_dec.state_view("v_conv_states").clone(),
@@ -3400,65 +3827,148 @@ class Inkling2SpeculativeRunner:
                 cg_ver.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
                 cg_ver.state_view("seq_lens").fill_(pos + step_ver_len)
                 if not self.gpu_tau:
-                    cg_ver.state_view("tau").copy_(compute_tau(self.cfg, positions))
-                ms_v, _, _ = cg_ver.run(n_steps=1, warm_steps=0)
-                total_verify_ms += ms_v
-                verify_steps += 1
+                    tau_pos = [pos + d for d in tree_depths_list] if is_tree_step and tree_depths_list is not None else positions
+                    cg_ver.state_view("tau").copy_(compute_tau(self.cfg, tau_pos))
+                if "q_positions" in cg_ver._state_meta:
+                    qp_v = cg_ver.state_view("q_positions")
+                    if is_tree_step and tree_depths_list is not None:
+                        qp_v[:step_ver_len].copy_(torch.tensor([pos + d for d in tree_depths_list], dtype=torch.int32))
+                        qp_v[step_ver_len] = int(tree_mask_lo if tree_mask_lo < 0x80000000 else tree_mask_lo - 0x100000000)
+                        qp_v[step_ver_len + 1] = int(tree_mask_hi if tree_mask_hi < 0x80000000 else tree_mask_hi - 0x100000000)
+                    else:
+                        qp_v[:step_ver_len].copy_(torch.tensor(positions, dtype=torch.int32))
+                        qp_v[step_ver_len] = 0
+                        qp_v[step_ver_len + 1] = 0
+                if "tree_parent" in cg_ver._state_meta:
+                    tp_v = cg_ver.state_view("tree_parent")
+                    if is_tree_step and tree_parent_list is not None:
+                        tp_v.copy_(torch.tensor(tree_parent_list, dtype=torch.int32))
+                    else:
+                        tp_v.copy_(torch.arange(-1, step_ver_len - 1, dtype=torch.int32))
 
-                ver_outs = cg_ver.output_views()
-                if use_tap_ring and cg_cm is not None:
-                    # Zero-clone fast path: read logits & [n_taps, step_ver_len, D] taps directly from Metal views!
-                    ver_logits = ver_outs[0][:, : self.cfg.vocab_size]
-                    ver_taps_nth = ver_outs[1].view(self.n_taps, step_ver_len, self.cfg.hidden_size)
+                if use_in_cb:
+                    cg_ver.state_view("pos_buf").fill_(int(pos))
+                    cg_ver.state_view("anchor_pos_buf").fill_(int(pos))
+                    if "temp_buf" in cg_ver._state_meta:
+                        cg_ver.state_view("temp_buf").fill_(float(max(0.0, temperature)))
+                    if "draft_probs" in cg_ver._state_meta:
+                        dp_v = cg_ver.state_view("draft_probs")
+                        dp_v.fill_(1.0)
+                        if draft_probs.numel() > 0:
+                            n_dp = min(int(dp_v.numel()), int(draft_probs.numel()))
+                            dp_v[:n_dp].copy_(draft_probs[:n_dp])
+                    ms_v, _, _ = cg_ver.run(n_steps=1, warm_steps=0)
+                    total_verify_ms += ms_v
+                    verify_steps += 1
+                    st_row = cg_ver.state_view("stats_buf")[0]
+                    accepted = int(st_row[0].item())
+                    bonus_tok = int(st_row[1].item())
+                    ver_outs = cg_ver.output_views()
+                    acc_slots = [int(ver_outs[1][j].item()) for j in range(accepted + 1)]
+                    acc_toks_step = [block_toks[s] for s in acc_slots[1:]]
+                    if is_tree_step and any(s != j for j, s in enumerate(acc_slots)):
+                        tree_branch_wins += 1
+                        self._compact_kv_tree_slots(pos, acc_slots)
+                    if use_tap_ring:
+                        ver_taps_nth = ver_outs[2].view(self.n_taps, step_ver_len, self.cfg.hidden_size)
+                    else:
+                        ver_taps = ver_outs[2].view(self.n_taps, step_ver_len, self.cfg.hidden_size).transpose(0, 1).contiguous().clone()
+                    ver_logits = torch.empty((0,), dtype=torch.bfloat16)
                     ver_k = torch.empty((0,), dtype=torch.bfloat16)
                     ver_v = torch.empty((0,), dtype=torch.bfloat16)
-                    sconv_ins = None
                 else:
-                    ver_logits, ver_taps, ver_k, ver_v, sconv_ins = self._unpack_outputs(
-                        ver_outs, step_ver_len, has_sconv=(cg_cm is None)
-                    )
+                    ms_v, _, _ = cg_ver.run(n_steps=1, warm_steps=0)
+                    total_verify_ms += ms_v
+                    verify_steps += 1
 
-                # Exact greedy or lossless stochastic rejection sampling across slots 0..k_verify-1
-                accepted = 0
-                bonus_tok = 0
-                if temperature <= 0.0:
-                    tgt_all = ver_logits.argmax(dim=-1).tolist()
-                    for k_i in range(k_verify):
-                        if tgt_all[k_i] == draft_ids[k_i]:
-                            accepted += 1
+                    ver_outs = cg_ver.output_views()
+                    if use_tap_ring and cg_cm is not None:
+                        ver_logits = ver_outs[0][:, : self.cfg.vocab_size]
+                        ver_taps_nth = ver_outs[1].view(self.n_taps, step_ver_len, self.cfg.hidden_size)
+                        ver_k = torch.empty((0,), dtype=torch.bfloat16)
+                        ver_v = torch.empty((0,), dtype=torch.bfloat16)
+                        sconv_ins = None
+                    else:
+                        ver_logits, ver_taps, ver_k, ver_v, sconv_ins = self._unpack_outputs(
+                            ver_outs, step_ver_len, has_sconv=(cg_cm is None)
+                        )
+
+                    accepted = 0
+                    bonus_tok = 0
+                    if temperature <= 0.0:
+                        tgt_all = ver_logits.argmax(dim=-1).tolist()
+                        if is_tree_step and tree_parent_list is not None:
+                            cur_s = 0
+                            acc_slots = [0]
+                            while accepted < k_verify:
+                                want = int(tgt_all[cur_s])
+                                matched = -1
+                                for ch in range(cur_s + 1, step_ver_len):
+                                    if tree_parent_list[ch] == cur_s and block_toks[ch] == want:
+                                        matched = ch
+                                        break
+                                if matched < 0:
+                                    break
+                                acc_toks_step.append(want)
+                                accepted += 1
+                                cur_s = matched
+                                acc_slots.append(cur_s)
+                            bonus_tok = int(tgt_all[cur_s])
+                            if any(s != j for j, s in enumerate(acc_slots)):
+                                tree_branch_wins += 1
+                                self._compact_kv_tree_slots(pos, acc_slots)
                         else:
-                            bonus_tok = int(tgt_all[k_i])
-                            break
+                            for k_i in range(k_verify):
+                                if tgt_all[k_i] == draft_ids[k_i]:
+                                    accepted += 1
+                                    acc_toks_step.append(draft_ids[k_i])
+                                    acc_slots.append(k_i + 1)
+                                else:
+                                    bonus_tok = int(tgt_all[k_i])
+                                    break
+                            else:
+                                bonus_tok = int(tgt_all[k_verify])
                     else:
-                        bonus_tok = int(tgt_all[k_verify])
-                else:
-                    for k_i in range(k_verify):
-                        lg_k = ver_logits[k_i].float()
-                        p_tgt = torch.softmax(lg_k / temperature, dim=-1)
-                        q_k = float(draft_probs[k_i].item())
-                        p_k = float(p_tgt[draft_ids[k_i]].item())
-                        if float(torch.rand(1).item()) < min(1.0, p_k / max(q_k, 1e-8)):
-                            accepted += 1
+                        for k_i in range(k_verify):
+                            lg_k = ver_logits[k_i].float()
+                            p_tgt = torch.softmax(lg_k / temperature, dim=-1)
+                            q_k = float(draft_probs[k_i].item())
+                            p_k = float(p_tgt[draft_ids[k_i]].item())
+                            if float(torch.rand(1).item()) < min(1.0, p_k / max(q_k, 1e-8)):
+                                accepted += 1
+                                acc_toks_step.append(draft_ids[k_i])
+                                acc_slots.append(k_i + 1)
+                            else:
+                                p_res = p_tgt.clone()
+                                p_res[draft_ids[k_i]] = max(0.0, p_k - q_k)
+                                s_val = float(p_res.sum().item())
+                                bonus_tok = int(torch.multinomial(p_res / s_val if s_val > 1e-8 else p_tgt, 1).item())
+                                break
                         else:
-                            p_res = p_tgt.clone()
-                            p_res[draft_ids[k_i]] = max(0.0, p_k - q_k)
-                            s_val = float(p_res.sum().item())
-                            bonus_tok = int(torch.multinomial(p_res / s_val if s_val > 1e-8 else p_tgt, 1).item())
-                            break
-                    else:
-                        lg_last = ver_logits[k_verify].float()
-                        bonus_tok = int(torch.multinomial(torch.softmax(lg_last / temperature, dim=-1), 1).item())
+                            lg_last = ver_logits[k_verify].float()
+                            bonus_tok = int(torch.multinomial(torch.softmax(lg_last / temperature, dim=-1), 1).item())
 
-                if self.coord is not None and self.world_size > 1:
-                    self.coord.bcast_ints([accepted], 1)
+                    if self.coord is not None and self.world_size > 1:
+                        self.coord.bcast_ints([accepted], 1)
 
-                if accepted < k_verify:
-                    if cg_cm is not None:
-                        cg_cm.state_view("accept_buf").fill_(int(accepted))
-                        cg_cm.run(n_steps=1, warm_steps=0)
-                    else:
-                        assert pre_sconv is not None and sconv_ins is not None
-                        self._rollback_sconv(cg_dec, pre_sconv, sconv_ins, accepted, step_ver_len, n_visits)
+                    if is_tree_step or accepted < k_verify:
+                        if cg_cm is not None:
+                            if "ctrl_buf" in cg_cm._state_meta:
+                                ctrl_t = torch.tensor(
+                                    [
+                                        acc_slots[accepted - 2] if accepted >= 2 else (accepted - 2),
+                                        acc_slots[accepted - 1] if accepted >= 1 else (accepted - 1),
+                                        acc_slots[accepted],
+                                    ],
+                                    dtype=torch.int32,
+                                )
+                                cg_cm.state_view("ctrl_buf").copy_(ctrl_t)
+                            else:
+                                cg_cm.state_view("accept_buf").fill_(int(accepted))
+                            cg_cm.run(n_steps=1, warm_steps=0)
+                        else:
+                            assert pre_sconv is not None and sconv_ins is not None
+                            self._rollback_sconv(cg_dec, pre_sconv, sconv_ins, accepted, step_ver_len, n_visits)
 
             self.adaptive_k.observe(
                 k_draft=k_draft,
@@ -3469,14 +3979,14 @@ class Inkling2SpeculativeRunner:
             )
 
             n_commit = 1 + accepted
-            commit_toks = block_toks[:n_commit]
+            commit_toks = [block_toks[s] for s in acc_slots]
 
             if self.online_trainer is not None:
                 assert ver_taps is not None
-                commit_taps = ver_taps[:n_commit]
-                commit_k = ver_k[:n_commit]
-                commit_v = ver_v[:n_commit]
-                tv, ti_c = torch.topk(ver_logits[:n_commit], k=self.harvest_topk, dim=-1)
+                commit_taps = ver_taps[acc_slots]
+                commit_k = ver_k[acc_slots]
+                commit_v = ver_v[acc_slots]
+                tv, ti_c = torch.topk(ver_logits[acc_slots], k=self.harvest_topk, dim=-1)
                 tp_c = torch.softmax(tv.float(), dim=-1)
                 all_topk_ids.append(ti_c.to(torch.int32).cpu())
                 all_topk_probs.append(tp_c.to(torch.bfloat16).cpu())
@@ -3487,9 +3997,9 @@ class Inkling2SpeculativeRunner:
 
             if self.is_dfly2:
                 assert ver_taps is not None
-                commit_taps = ver_taps[:n_commit]
-                commit_k = ver_k[:n_commit]
-                commit_v = ver_v[:n_commit]
+                commit_taps = ver_taps[acc_slots]
+                commit_k = ver_k[acc_slots]
+                commit_v = ver_v[acc_slots]
                 if lock_ctx is not None:
                     assert self.online_trainer is not None
                     self.online_trainer._serving_want_mps.set()
@@ -3512,18 +4022,22 @@ class Inkling2SpeculativeRunner:
                 assert self._tap_ring is not None and ver_taps_nth is not None
                 if pending_start_pos is None:
                     pending_start_pos = pos
-                self._tap_ring[:, pos : pos + n_commit, :].copy_(ver_taps_nth[:, :n_commit, :])
+                if all(s == j for j, s in enumerate(acc_slots)):
+                    self._tap_ring[:, pos : pos + n_commit, :].copy_(ver_taps_nth[:, :n_commit, :])
+                else:
+                    for j, s in enumerate(acc_slots):
+                        self._tap_ring[:, pos + j, :].copy_(ver_taps_nth[:, s, :])
                 pending_end_pos = pos + n_commit
             else:
                 # Defer tap ingestion so AR streaks cost 0 ms of drafter compute & flush in one batched ctx_chunk pass!
                 assert ver_taps is not None
-                commit_taps = ver_taps[:n_commit]
+                commit_taps = ver_taps[acc_slots]
                 if pending_start_pos is None:
                     pending_start_pos = pos
                 pending_taps.append(commit_taps)
 
             step_new: list[int] = []
-            for tid in (draft_ids[:accepted] + [bonus_tok]):
+            for tid in (acc_toks_step + [bonus_tok]):
                 if len(generated) >= max_new_tokens:
                     break
                 generated.append(int(tid))
@@ -3567,6 +4081,8 @@ class Inkling2SpeculativeRunner:
                 "step_k_draft": k_draft,
                 "step_k_verify": k_verify,
                 "step_accepted": accepted,
+                "tree_steps": tree_steps,
+                "tree_branch_wins": tree_branch_wins,
                 "finished": done_now,
                 "finish_reason": ("stop" if hit_eos else "length") if done_now else None,
                 "adaptive_k": self.adaptive_k.snapshot(),
@@ -3581,6 +4097,7 @@ class Inkling2SpeculativeRunner:
         temperature: float = 0.0,
         eos_token_ids: set[int] | tuple[int, ...] | None = None,
         fixed_k: int | None = None,
+        enable_tree_spec: bool = True,
     ) -> dict[str, Any]:
         last: dict[str, Any] | None = None
         for chunk in self.stream_generate(
@@ -3589,6 +4106,7 @@ class Inkling2SpeculativeRunner:
             temperature=temperature,
             eos_token_ids=eos_token_ids,
             fixed_k=fixed_k,
+            enable_tree_spec=enable_tree_spec,
         ):
             last = chunk
         assert last is not None

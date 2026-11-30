@@ -4399,6 +4399,9 @@ inline float mg_round_bf16_f32(float x) {
 }
 
 // 10a. RNN step: [state, markov_w1[prev]] @ rnn_w_step^T + ctx_proj -> new_state, latent
+// Supports optional multi-parent tree expansion (p.write_logits & 8u):
+//   tree_plan[step, b, 2] = (parent_lane, tok_rank) reading from prev_top8[parent_lane, tok_rank]
+//   and state_in[parent_lane, :], writing double-buffered state_out[b, :].
 // Grid: (B_fan, 1, 1), TG: (256, 1, 1) (supports R <= 256, R % 4 == 0)
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void mg_markov_rnn_step(
@@ -4410,16 +4413,33 @@ void mg_markov_rnn_step(
     device bfloat* latent_buf [[buffer(5)]],
     device int* prev_tok [[buffer(6)]],
     constant MgMarkovParams& p [[buffer(7)]],
+    const device int* tree_plan [[buffer(8)]],
+    const device int* prev_top8 [[buffer(9)]],
+    device bfloat* state_out [[buffer(10)]],
     uint tid [[thread_index_in_threadgroup]],
     uint b [[threadgroup_position_in_grid]]) {
   const uint R = p.R;
   if (b >= p.B_fan || tid >= R) return;
   threadgroup bfloat sm_in[512];
 
-  const int tok = (p.step == 0u) ? anchor_tok[b] : prev_tok[b];
-  if (p.step == 0u && tid == 0u) prev_tok[b] = tok;
+  const bool use_tree = ((p.write_logits & 8u) != 0u) && (p.step > 0u);
+  uint src_b = b;
+  int tok = 0;
+  if (p.step == 0u) {
+    tok = anchor_tok[((p.write_logits & 8u) != 0u) ? 0u : b];
+    if (tid == 0u) prev_tok[b] = tok;
+  } else if (use_tree) {
+    const uint poff = (p.step * p.B_fan + b) * 2u;
+    const int pb = clamp(tree_plan[poff], 0, int(p.B_fan) - 1);
+    const int tr = clamp(tree_plan[poff + 1u], 0, 7);
+    src_b = uint(pb);
+    tok = prev_top8[src_b * 8u + uint(tr)];
+    if (tid == 0u) prev_tok[b] = tok;
+  } else {
+    tok = prev_tok[b];
+  }
 
-  const bfloat st_val = (p.step == 0u) ? bfloat(0.0f) : state_buf[ulong(b) * ulong(R) + tid];
+  const bfloat st_val = (p.step == 0u) ? bfloat(0.0f) : state_buf[ulong(src_b) * ulong(R) + tid];
   sm_in[tid] = st_val;
   sm_in[R + tid] = markov_w1[ulong(max(tok, 0)) * ulong(R) + tid];
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4431,7 +4451,8 @@ void mg_markov_rnn_step(
   const device vec<bfloat, 4>* w4_1 = reinterpret_cast<const device vec<bfloat, 4>*>(rnn_w_step + ulong(R + tid) * ulong(K2));
   const device vec<bfloat, 4>* w4_2 = reinterpret_cast<const device vec<bfloat, 4>*>(rnn_w_step + ulong(2u * R + tid) * ulong(K2));
 
-  const ulong ctx_base = (ulong(b) * ulong(p.n_spec) + ulong(p.step)) * ulong(3u * R);
+  const ulong ctx_b = ((p.write_logits & 8u) != 0u) ? 0ul : ulong(b);
+  const ulong ctx_base = (ctx_b * ulong(p.n_spec) + ulong(p.step)) * ulong(3u * R);
   float r0 = float(ctx_proj[ctx_base + tid]);
   float r1 = float(ctx_proj[ctx_base + R + tid]);
   float r2 = float(ctx_proj[ctx_base + 2u * R + tid]);
@@ -4450,7 +4471,7 @@ void mg_markov_rnn_step(
   float cand = mg_round_bf16_f32(mg_tanh_safe(c_in));
   float keep = mg_round_bf16_f32(gate * float(st_val));
   float upd = mg_round_bf16_f32(mg_round_bf16_f32(1.0f - gate) * cand);
-  state_buf[ulong(b) * ulong(R) + tid] = bfloat(keep + upd);
+  state_out[ulong(b) * ulong(R) + tid] = bfloat(keep + upd);
   latent_buf[ulong(b) * ulong(R) + tid] = bfloat(mg_tanh_safe(o_in));
 }
 
@@ -4582,8 +4603,10 @@ void mg_markov_fold_bias_topk_parts(
       if (kl == 0u) {
         MG_UNROLL for (uint b = 0u; b < 8u; ++b) {
           if (b < B_fan) {
+            const ulong in_b = ((p.write_logits & 8u) != 0u) ? 0ul : ulong(b);
+            const ulong loff_in = (in_b * ulong(p.n_spec) + ulong(p.step)) * ulong(V) + ulong(v);
             const ulong loff = (ulong(b) * ulong(p.n_spec) + ulong(p.step)) * ulong(V) + ulong(v);
-            float sc = float(base_logits[loff]) + fb + dv_arr[b];
+            float sc = float(base_logits[loff_in]) + fb + dv_arr[b];
             if (!mg_is_finite_f32(sc)) sc = -1e30f;
             if ((p.write_logits & 1u) != 0u) {
               float wv = (p.softcap > 0.0f) ? (p.softcap * mg_tanh_safe(sc / p.softcap)) : sc;
@@ -4635,7 +4658,194 @@ void mg_markov_fold_bias_topk_parts(
   }
 }
 
-// 10c. Finalize global top-8 + write out_tokens[b, step] & prev_tok[b]
+// 10b-i8. INT8 per-row quantized folded vocab bias + base_logits + top-8 partial reduction
+// Halves fold_weight DRAM traffic (103 MB BF16 -> 51.5 MB INT8 + 0.8 MB scale) across B_fan <= 8!
+// Grid: (P_v, 1, 1) where P_v = ceil(V / 256), TG: (128, 1, 1)
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_markov_fold_bias_topk_parts_i8(
+    const device bfloat* base_logits [[buffer(0)]],
+    const device bfloat* latent_buf [[buffer(1)]],
+    const device char* fold_weight_i8 [[buffer(2)]],
+    const device bfloat* fold_bias [[buffer(3)]],
+    device float* part_val [[buffer(4)]],
+    device int* part_idx [[buffer(5)]],
+    device bfloat* out_logits [[buffer(6)]],
+    constant MgMarkovParams& p [[buffer(7)]],
+    const device float* fold_scale [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]) {
+  const uint B_fan = min(p.B_fan, 8u);
+  const uint R = p.R;
+  const uint V = p.V;
+
+  threadgroup bfloat sm_lat[8][256];
+  threadgroup float sm_tval[8][8][8];
+  threadgroup int sm_tidx[8][8][8];
+
+  for (uint b = 0u; b < B_fan; ++b) {
+    for (uint c = tid; c < R; c += 128u) {
+      sm_lat[b][c] = latent_buf[ulong(b) * ulong(R) + c];
+    }
+  }
+  const uint sw = sg * 2u + (lane >> 4u);
+  const uint kl = lane & 15u;
+  if (kl == 0u) {
+    for (uint b = 0u; b < B_fan; ++b) {
+      MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
+        sm_tval[b][sw][k] = -1e30f;
+        sm_tidx[b][sw][k] = -1;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const ulong row_w4 = ulong(R >> 2u);
+  const uint n_blk16 = R >> 4u;
+  const uint v_tg0 = group * 256u;
+
+  if (B_fan == 1u && n_blk16 == 16u) {
+    const uint b4 = kl << 2u;
+    const threadgroup vec<bfloat, 4>* l4 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[0]);
+    const float4 lx0 = float4(l4[b4]);
+    const float4 lx1 = float4(l4[b4 + 1u]);
+    const float4 lx2 = float4(l4[b4 + 2u]);
+    const float4 lx3 = float4(l4[b4 + 3u]);
+    const ulong lg_base = ulong(p.step) * ulong(V);
+    for (uint it = 0u; it < 32u; ++it) {
+      const uint v = v_tg0 + it * 8u + sw;
+      if (v >= V) continue;
+      const device char4* w4 = reinterpret_cast<const device char4*>(fold_weight_i8) + ulong(v) * row_w4;
+      float acc = dot(float4(w4[b4]), lx0)
+                + dot(float4(w4[b4 + 1u]), lx1)
+                + dot(float4(w4[b4 + 2u]), lx2)
+                + dot(float4(w4[b4 + 3u]), lx3);
+      float dv = mg_sub16_sum(acc);
+      if (kl == 0u) {
+        const ulong loff = lg_base + ulong(v);
+        float sc = float(base_logits[loff]) + float(fold_bias[v]) + dv * fold_scale[v];
+        if (!mg_is_finite_f32(sc)) sc = -1e30f;
+        if ((p.write_logits & 1u) != 0u) {
+          float wv = (p.softcap > 0.0f) ? (p.softcap * mg_tanh_safe(sc / p.softcap)) : sc;
+          out_logits[loff] = bfloat(wv);
+        }
+        if (sc > sm_tval[0][sw][7]) {
+          int pos_i = 7;
+          while (pos_i > 0 && sc > sm_tval[0][sw][pos_i - 1]) {
+            sm_tval[0][sw][pos_i] = sm_tval[0][sw][pos_i - 1];
+            sm_tidx[0][sw][pos_i] = sm_tidx[0][sw][pos_i - 1];
+            --pos_i;
+          }
+          sm_tval[0][sw][pos_i] = sc;
+          sm_tidx[0][sw][pos_i] = int(v);
+        }
+      }
+    }
+  } else {
+    const threadgroup vec<bfloat, 4>* l0 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[0]);
+    const threadgroup vec<bfloat, 4>* l1 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[1]);
+    const threadgroup vec<bfloat, 4>* l2 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[2]);
+    const threadgroup vec<bfloat, 4>* l3 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[3]);
+    const threadgroup vec<bfloat, 4>* l4 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[4]);
+    const threadgroup vec<bfloat, 4>* l5 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[5]);
+    const threadgroup vec<bfloat, 4>* l6 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[6]);
+    const threadgroup vec<bfloat, 4>* l7 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_lat[7]);
+
+    for (uint it = 0u; it < 32u; ++it) {
+      const uint v = v_tg0 + it * 8u + sw;
+      if (v >= V) continue;
+
+      const device char4* w4 = reinterpret_cast<const device char4*>(fold_weight_i8) + ulong(v) * row_w4;
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+      for (uint blk = kl; blk < n_blk16; blk += 16u) {
+        const uint b4 = blk << 2u;
+        float4 f0 = float4(w4[b4]);
+        float4 f1 = float4(w4[b4 + 1u]);
+        float4 f2 = float4(w4[b4 + 2u]);
+        float4 f3 = float4(w4[b4 + 3u]);
+        a0 += dot(f0, float4(l0[b4])) + dot(f1, float4(l0[b4 + 1u])) + dot(f2, float4(l0[b4 + 2u])) + dot(f3, float4(l0[b4 + 3u]));
+        if (B_fan > 1u) a1 += dot(f0, float4(l1[b4])) + dot(f1, float4(l1[b4 + 1u])) + dot(f2, float4(l1[b4 + 2u])) + dot(f3, float4(l1[b4 + 3u]));
+        if (B_fan > 2u) a2 += dot(f0, float4(l2[b4])) + dot(f1, float4(l2[b4 + 1u])) + dot(f2, float4(l2[b4 + 2u])) + dot(f3, float4(l2[b4 + 3u]));
+        if (B_fan > 3u) a3 += dot(f0, float4(l3[b4])) + dot(f1, float4(l3[b4 + 1u])) + dot(f2, float4(l3[b4 + 2u])) + dot(f3, float4(l3[b4 + 3u]));
+        if (B_fan > 4u) a4 += dot(f0, float4(l4[b4])) + dot(f1, float4(l4[b4 + 1u])) + dot(f2, float4(l4[b4 + 2u])) + dot(f3, float4(l4[b4 + 3u]));
+        if (B_fan > 5u) a5 += dot(f0, float4(l5[b4])) + dot(f1, float4(l5[b4 + 1u])) + dot(f2, float4(l5[b4 + 2u])) + dot(f3, float4(l5[b4 + 3u]));
+        if (B_fan > 6u) a6 += dot(f0, float4(l6[b4])) + dot(f1, float4(l6[b4 + 1u])) + dot(f2, float4(l6[b4 + 2u])) + dot(f3, float4(l6[b4 + 3u]));
+        if (B_fan > 7u) a7 += dot(f0, float4(l7[b4])) + dot(f1, float4(l7[b4 + 1u])) + dot(f2, float4(l7[b4 + 2u])) + dot(f3, float4(l7[b4 + 3u]));
+      }
+
+      const float fb = (kl == 0u) ? float(fold_bias[v]) : 0.0f;
+      const float fs = (kl == 0u) ? fold_scale[v] : 0.0f;
+      float dv_arr[8] = {
+          mg_sub16_sum(a0),
+          (B_fan > 1u) ? mg_sub16_sum(a1) : 0.0f,
+          (B_fan > 2u) ? mg_sub16_sum(a2) : 0.0f,
+          (B_fan > 3u) ? mg_sub16_sum(a3) : 0.0f,
+          (B_fan > 4u) ? mg_sub16_sum(a4) : 0.0f,
+          (B_fan > 5u) ? mg_sub16_sum(a5) : 0.0f,
+          (B_fan > 6u) ? mg_sub16_sum(a6) : 0.0f,
+          (B_fan > 7u) ? mg_sub16_sum(a7) : 0.0f,
+      };
+      if (kl == 0u) {
+        MG_UNROLL for (uint b = 0u; b < 8u; ++b) {
+          if (b < B_fan) {
+            const ulong in_b = ((p.write_logits & 8u) != 0u) ? 0ul : ulong(b);
+            const ulong loff_in = (in_b * ulong(p.n_spec) + ulong(p.step)) * ulong(V) + ulong(v);
+            const ulong loff = (ulong(b) * ulong(p.n_spec) + ulong(p.step)) * ulong(V) + ulong(v);
+            float sc = float(base_logits[loff_in]) + fb + dv_arr[b] * fs;
+            if (!mg_is_finite_f32(sc)) sc = -1e30f;
+            if ((p.write_logits & 1u) != 0u) {
+              float wv = (p.softcap > 0.0f) ? (p.softcap * mg_tanh_safe(sc / p.softcap)) : sc;
+              out_logits[loff] = bfloat(wv);
+            }
+            if (sc > sm_tval[b][sw][7]) {
+              int pos_i = 7;
+              while (pos_i > 0 && sc > sm_tval[b][sw][pos_i - 1]) {
+                sm_tval[b][sw][pos_i] = sm_tval[b][sw][pos_i - 1];
+                sm_tidx[b][sw][pos_i] = sm_tidx[b][sw][pos_i - 1];
+                --pos_i;
+              }
+              sm_tval[b][sw][pos_i] = sc;
+              sm_tidx[b][sw][pos_i] = int(v);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < B_fan) {
+    const uint b = tid;
+    float mv[8];
+    int mi[8];
+    MG_UNROLL for (uint k = 0u; k < 8u; ++k) { mv[k] = -1e30f; mi[k] = -1; }
+    for (uint s = 0u; s < 8u; ++s) {
+      for (uint k = 0u; k < 8u; ++k) {
+        float sv = sm_tval[b][s][k];
+        int si = sm_tidx[b][s][k];
+        if (si >= 0 && sv > mv[7]) {
+          int pos_i = 7;
+          while (pos_i > 0 && sv > mv[pos_i - 1]) {
+            mv[pos_i] = mv[pos_i - 1];
+            mi[pos_i] = mi[pos_i - 1];
+            --pos_i;
+          }
+          mv[pos_i] = sv;
+          mi[pos_i] = si;
+        }
+      }
+    }
+    const ulong dst = (ulong(b) * ulong(p.P_v) + ulong(group)) * 8ul;
+    MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
+      part_val[dst + k] = mv[k];
+      part_idx[dst + k] = mi[k];
+    }
+  }
+}
+
+// 10c. Finalize global top-8 + write out_tokens[b, step], prev_tok[b], prev_top8[b, 8],
+// and either out_conf[b, step] (write_logits & 2u) or full out_top_probs[b, step, 8] (write_logits & 4u).
 // Grid: (B_fan, 1, 1), TG: (256, 1, 1)
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void mg_markov_topk_finish(
@@ -4646,6 +4856,7 @@ void mg_markov_topk_finish(
     device int* prev_tok [[buffer(4)]],
     constant MgMarkovParams& p [[buffer(5)]],
     device float* out_conf [[buffer(6)]],
+    device int* prev_top8 [[buffer(7)]],
     uint tid [[thread_index_in_threadgroup]],
     uint b [[threadgroup_position_in_grid]]) {
   if (b >= p.B_fan) return;
@@ -4733,39 +4944,44 @@ void mg_markov_topk_finish(
     const ulong slot = ulong(b) * ulong(p.n_spec) + ulong(p.step);
     MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
       out_top_ids[slot * 8ul + k] = mi[k];
+      prev_top8[ulong(b) * 8ul + k] = mi[k];
     }
+    const bool want_top8_probs = (p.write_logits & 4u) != 0u;
+    const bool want_conf = (p.write_logits & 2u) != 0u;
     int chosen_tok = mi[0];
     float chosen_prob = 1.0f;
-    if (p.temperature > 0.0f) {
-      const float inv_t = 1.0f / p.temperature;
+    float probs[8];
+    if (p.temperature > 0.0f || want_top8_probs || want_conf) {
+      const float inv_t = (p.temperature > 0.0f) ? (1.0f / p.temperature) : 1.0f;
       const float m0 = mv[0];
-      float w[8];
       float z = 0.0f;
       MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
-        w[k] = (mv[k] > -1e20f) ? exp((mv[k] - m0) * inv_t) : 0.0f;
-        z += w[k];
+        probs[k] = (mv[k] > -1e20f) ? exp((mv[k] - m0) * inv_t) : 0.0f;
+        z += probs[k];
       }
       const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
-      const float u = mg_markov_philox_u01(p.seed_lo, p.seed_hi, p.step_counter, p.step * 8u + b);
-      float cdf = 0.0f;
-      uint pick = 0u;
-      MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
-        cdf += w[k] * inv_z;
-        if (u <= cdf) { pick = k; break; }
+      MG_UNROLL for (uint k = 0u; k < 8u; ++k) probs[k] *= inv_z;
+      if (p.temperature > 0.0f) {
+        const float u = mg_markov_philox_u01(p.seed_lo, p.seed_hi, p.step_counter, p.step * 8u + b);
+        float cdf = 0.0f;
+        uint pick = 0u;
+        MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
+          cdf += probs[k];
+          if (u <= cdf) { pick = k; break; }
+        }
+        chosen_tok = mi[pick];
+        chosen_prob = probs[pick];
+      } else {
+        chosen_prob = probs[0];
       }
-      chosen_tok = mi[pick];
-      chosen_prob = w[pick] * inv_z;
-    } else if ((p.write_logits & 2u) != 0u) {
-      float z = 0.0f;
-      const float m0 = mv[0];
-      MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
-        if (mv[k] > -1e20f) z += exp(mv[k] - m0);
-      }
-      chosen_prob = (z > 0.0f) ? (1.0f / z) : 0.0f;
     }
     out_tokens[slot] = chosen_tok;
     prev_tok[b] = chosen_tok;
-    if ((p.write_logits & 2u) != 0u) {
+    if (want_top8_probs) {
+      MG_UNROLL for (uint k = 0u; k < 8u; ++k) {
+        out_conf[slot * 8ul + k] = probs[k];
+      }
+    } else if (want_conf) {
       out_conf[slot] = chosen_prob;
     }
   }
