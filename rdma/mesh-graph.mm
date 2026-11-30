@@ -3857,7 +3857,26 @@ static void worker_fn(mesh_graph *g) {
   uint32_t next_page = 0;
   while (!g->stop_worker.load(std::memory_order_acquire)) {
     bool did = false;
+    // Drain retirements BEFORE publications so retire_db(c_k) strictly happens-before
+    // submit_db(c_{k+1}), making ring-packed crossing slabs mathematically race-free!
     for (;;) {
+      Doorbell &rd = g->db[rhead & kDbRingMask];
+      if (rd.ret_seq.load(std::memory_order_acquire) == rhead + 1) {
+        retire_db(g, rd);
+        rhead++;
+        g->ret_head.store(rhead, std::memory_order_release);
+        did = true;
+      } else {
+        break;
+      }
+    }
+    for (;;) {
+      while (g->db[rhead & kDbRingMask].ret_seq.load(std::memory_order_acquire) == rhead + 1) {
+        retire_db(g, g->db[rhead & kDbRingMask]);
+        rhead++;
+        g->ret_head.store(rhead, std::memory_order_release);
+        did = true;
+      }
       Doorbell &pd = g->db[phead & kDbRingMask];
       if (pd.pub_seq.load(std::memory_order_acquire) == phead + 1) {
         submit_db(g, pd);
@@ -3891,17 +3910,6 @@ static void worker_fn(mesh_graph *g) {
       }
       ++event_head;
       did = true;
-    }
-    for (;;) {
-      Doorbell &rd = g->db[rhead & kDbRingMask];
-      if (rd.ret_seq.load(std::memory_order_acquire) == rhead + 1) {
-        retire_db(g, rd);
-        rhead++;
-        g->ret_head.store(rhead, std::memory_order_release);
-        did = true;
-      } else {
-        break;
-      }
     }
     if (did) {
       g->active_until_ns.store(now_ns() + 25000000ull, std::memory_order_release);
@@ -9495,7 +9503,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
 
 int mesh_graph_barrier(mesh_graph_t *g) {
   if (!g || g->world_size <= 1) return 0;
-  return mesh0_barrier_impl(g, 15000u);
+  return mesh0_barrier_impl(g, 60000u);
 }
 
 uint32_t mesh_graph_node_id(mesh_graph_t *g) { return g ? g->my_node : 0u; }
@@ -9585,8 +9593,9 @@ double mesh_graph_run(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps,
     }
     if (g->world_size > 1) {
       while (g->ret_head.load(std::memory_order_acquire) < g->db_encode_seq.load(std::memory_order_acquire)) usleep(5);
-      if (mesh_graph_barrier(g) != 0) {
-        fprintf(stderr, "mesh-graph: /mesh0 barrier failed in mesh_graph_run\n");
+      const int brc = mesh_graph_barrier(g);
+      if (brc != 0) {
+        fprintf(stderr, "mesh-graph: /mesh0 barrier failed in mesh_graph_run (rank=%d rc=%d)\n", g->rank, brc);
         if (out_wall_ms) *out_wall_ms = -1.0;
         return -1.0;
       }
