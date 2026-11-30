@@ -7865,7 +7865,7 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       rw.has_crossing = true;
       break;
     case MG_OP_PAGED_MIXED_ATTENTION:
-      if ((op.u[7] & 256u) != 0u || op.in[11] < 0) rw.uses_wcodec_scratch = true;
+      if ((op.u[7] & 128u) != 0u || op.in[11] < 0) rw.uses_wcodec_scratch = true;
       else op_add_rw(g, rw, op.in[11]);
       break;
     case MG_OP_ROUTER_SUBSPACE_ALLREDUCE:
@@ -9074,7 +9074,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
           off = aln256(off + total_slots * D * 2u);
           if (off > max_wcodec_bytes) max_wcodec_bytes = off;
         } else if (op.kind == MG_OP_PAGED_MIXED_ATTENTION) {
-          if ((op.u[7] & 256u) == 0u && op.in[11] >= 0) continue;
+          if ((op.u[7] & 128u) == 0u && op.in[11] >= 0) continue;
           const size_t max_sp = (op.u[2] <= 2u) ? 32u : 16u;
           const size_t n_part = static_cast<size_t>(op.u[0]) * op.u[1] * max_sp;
           const size_t need = aln256(n_part * op.u[3] * 4u) + aln256(n_part * 4u) * 2u;

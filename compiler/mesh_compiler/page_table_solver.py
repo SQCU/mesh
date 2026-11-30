@@ -58,6 +58,8 @@ class PageTableEntry:
     last_wave: int
     donor_rank: int = -1
     prefetch_op_idx: int = -1
+    first_op: int = -1
+    last_op: int = -1
 
 
 @dataclass(frozen=True)
@@ -107,13 +109,21 @@ class UnifiedPageTablePlan:
                 raise RuntimeError(f"PageTableEntry {a.name!r} misaligned offset {a.byte_offset}")
             for j in range(i + 1, len(items)):
                 b = items[j]
-                if a.first_wave <= b.last_wave and b.first_wave <= a.last_wave:
+                if a.first_op >= 0 and b.first_op >= 0:
+                    disjoint = (
+                        (a.last_wave < b.first_wave and a.last_op < b.first_op)
+                        or (b.last_wave < a.first_wave and b.last_op < a.first_op)
+                    )
+                    overlaps = not disjoint
+                else:
+                    overlaps = a.first_wave <= b.last_wave and b.first_wave <= a.last_wave
+                if overlaps:
                     a_end = a.page_start + a.page_count
                     b_end = b.page_start + b.page_count
                     if a.page_start < b_end and b.page_start < a_end:
                         raise RuntimeError(
-                            f"PageTable collision between {a.name!r} (waves {a.first_wave}..{a.last_wave}, "
-                            f"pages {a.page_start}..{a_end}) and {b.name!r} (waves {b.first_wave}..{b.last_wave}, "
+                            f"PageTable collision between {a.name!r} (waves {a.first_wave}..{a.last_wave}, ops {a.first_op}..{a.last_op}, "
+                            f"pages {a.page_start}..{a_end}) and {b.name!r} (waves {b.first_wave}..{b.last_wave}, ops {b.first_op}..{b.last_op}, "
                             f"pages {b.page_start}..{b_end})"
                         )
 
@@ -144,7 +154,7 @@ def op_scratch_nbytes(op: IRNode) -> int:
         off = _aln256(off + total_slots * D * 2)
         return off
     if op.kind == MG_OP_PAGED_MIXED_ATTENTION:
-        if (int(op.u[7]) & 256) != 0:
+        if (int(op.u[7]) & 128) != 0:
             # keqv_k_norm occupies in[11]
             return 0
         max_sp = 32 if int(op.u[2]) <= 2 else 16
@@ -466,6 +476,8 @@ def solve_unified_page_table(
 
     first_w: dict[str, int] = {}
     last_w: dict[str, int] = {}
+    first_op: dict[str, int] = {}
+    last_op: dict[str, int] = {}
     for oi, nd in enumerate(graph.nodes):
         w = op_waves[oi]
         for nm in nd.outputs:
@@ -476,6 +488,10 @@ def solve_unified_page_table(
                 first_w[r] = w
             if r not in last_w or w > last_w[r]:
                 last_w[r] = w
+            if r not in first_op or oi < first_op[r]:
+                first_op[r] = oi
+            if r not in last_op or oi > last_op[r]:
+                last_op[r] = oi
         for nm in nd.inputs:
             if nm is None:
                 continue
@@ -484,9 +500,13 @@ def solve_unified_page_table(
                 first_w[r] = w
             if r not in last_w or w > last_w[r]:
                 last_w[r] = w
+            if r not in first_op or oi < first_op[r]:
+                first_op[r] = oi
+            if r not in last_op or oi > last_op[r]:
+                last_op[r] = oi
 
     # 4. Collect all packable root allocations (activations, op scratch, ring-pingpong weights)
-    pack_items: list[tuple[str, AllocClass, int, int, int, int, int]] = []
+    pack_items: list[tuple[str, AllocClass, int, int, int, int, int, int, int]] = []
     raw_bytes = 0
     for nm, tv in vals.items():
         if tv.is_persistent or tv.alias_of is not None or tv.buf_id >= 0:
@@ -509,19 +529,23 @@ def solve_unified_page_table(
             acls = AllocClass.ACTIVATION
             donor_r = -1
             pf_op = -1
-        pack_items.append((nm, acls, nb, pg_cnt, first_w[nm], last_w[nm], donor_r if donor_r >= 0 else pf_op))
+        pack_items.append((nm, acls, nb, pg_cnt, first_w[nm], last_w[nm], first_op[nm], last_op[nm], donor_r if donor_r >= 0 else pf_op))
 
     # Best-Fit Decreasing by page count (ties broken by earliest wave) — single unified page table!
-    pack_items.sort(key=lambda it: (-it[3], it[4], it[0]))
+    pack_items.sort(key=lambda it: (-it[3], it[4], it[6], it[0]))
 
     placed: list[PageTableEntry] = []
     entries: dict[str, PageTableEntry] = {}
     total_pages = 0
 
-    for nm, acls, nb, pg_cnt, fw, lw, _ in pack_items:
+    for nm, acls, nb, pg_cnt, fw, lw, fo, lo, _ in pack_items:
         busy: list[tuple[int, int]] = []
         for p in placed:
-            if p.first_wave <= lw and fw <= p.last_wave:
+            # Physical pages may only be reused when BOTH wave order AND sequential op-index order
+            # are strictly disjoint in the same direction (sound in both sequential & concurrent wave modes,
+            # and prevents mesh-graph.mm's sequential hazard builder from introducing false RAW clobbers).
+            disjoint = (p.last_wave < fw and p.last_op < fo) or (lw < p.first_wave and lo < p.first_op)
+            if not disjoint:
                 busy.append((p.page_start, p.page_start + p.page_count))
         busy.sort()
         # Find tightest gap >= pg_cnt (Best-Fit)
@@ -550,6 +574,8 @@ def solve_unified_page_table(
             last_wave=lw,
             donor_rank=rt.donor_rank if rt is not None else -1,
             prefetch_op_idx=rt.prefetch_op if rt is not None else -1,
+            first_op=fo,
+            last_op=lo,
         )
         placed.append(ent)
         entries[nm] = ent

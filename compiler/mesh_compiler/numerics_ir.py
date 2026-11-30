@@ -2848,7 +2848,7 @@ class PassCollapseAppendAndCopyBisim:
             )
 
         concat_by_out: dict[str, int] = {}
-        concat_child_used_by_concat: set[str] = set()
+        concat_child_use_cnt: dict[str, int] = {}
         for i, nd in enumerate(graph.nodes):
             if _is_dim0_concat(nd):
                 out_nm = nd.outputs[0]
@@ -2858,12 +2858,15 @@ class PassCollapseAppendAndCopyBisim:
             if _is_dim0_concat(nd):
                 a, b = nd.inputs[0], nd.inputs[1]
                 if a in concat_by_out:
-                    concat_child_used_by_concat.add(a)  # type: ignore[arg-type]
+                    concat_child_use_cnt[a] = concat_child_use_cnt.get(a, 0) + 1  # type: ignore[arg-type]
                 if b in concat_by_out:
-                    concat_child_used_by_concat.add(b)  # type: ignore[arg-type]
+                    concat_child_use_cnt[b] = concat_child_use_cnt.get(b, 0) + 1  # type: ignore[arg-type]
 
-        # Root concats are maximal dim-0 concat outputs not fed as input into another dim-0 concat
-        root_concats = [nm for nm in concat_by_out if nm not in concat_child_used_by_concat]
+        # Root concats are maximal dim-0 concats OR shared sub-concats (e.g. prelude_stack_t used by multiple loop passes)
+        root_concats = [
+            nm for nm in concat_by_out
+            if concat_child_use_cnt.get(nm, 0) != 1
+        ]
         if not root_concats:
             return 0
 
@@ -2908,7 +2911,7 @@ class PassCollapseAppendAndCopyBisim:
                 if v is None:
                     valid_tree = False
                     return 0
-                if nm in concat_by_out:
+                if nm in concat_by_out and (nm == root_nm or concat_child_use_cnt.get(nm, 0) == 1):
                     ci = concat_by_out[nm]
                     if ci in dead_ops:
                         valid_tree = False
