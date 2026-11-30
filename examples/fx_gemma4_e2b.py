@@ -22,6 +22,8 @@ from safetensors import safe_open
 
 from mesh_compiler.fx_metal import compile_fx_to_metal, quantize_nvfp4_2d
 from mesh_compiler.numerics_ir import ExecCodomain, StorageCodec
+from mesh_compiler.push_mode_solver import HardwareProfile, gemma4_attn_specs, solve_bucket_push_plan
+from mesh_compiler.weight_stream import MeshWeightStream
 
 
 def find_gemma4_snapshot() -> pathlib.Path:
@@ -242,11 +244,12 @@ class Gemma4DecodeFX(nn.Module):
         update_inplace: bool = True,
         weight_codec: str = "bf16",
         lm_head_codec: str | None = None,
-        attn_replicated: bool = False,
+        attn_replicated: bool | list[bool] = False,
         tp_splits: list[float] | None = None,
         q_len: int = 1,
         last_token_only: bool = False,
         meta_only: bool = False,
+        only_layers_real_attn: set[int] | None = None,
     ):
         super().__init__()
         self.cfg = cfg
@@ -313,11 +316,17 @@ class Gemma4DecodeFX(nn.Module):
             self.register_buffer(f"k_cache_{i}", torch.zeros((self.n_streams, n_kv, ms, hd), dtype=torch.bfloat16, device=dev))
             self.register_buffer(f"v_cache_{i}", torch.zeros((self.n_streams, n_kv, ms, hd), dtype=torch.bfloat16, device=dev))
 
+        if isinstance(attn_replicated, (list, tuple)):
+            self.layer_1push = [bool(x) or (tp_size == 1) for x in attn_replicated]
+        else:
+            self.layer_1push = [bool(attn_replicated) or (tp_size == 1)] * self.L
+        real_attn = only_layers_real_attn or set()
         self.layers = nn.ModuleList([
             Gemma4LayerFX(
                 i, cfg, tp_rank, tp_size, self.tp_splits, weights, kv_source[i],
                 max_seq_sliding, max_seq_full,
-                weight_codec=weight_codec, attn_replicated=attn_replicated, q_len=self.q_len, meta_only=meta_only,
+                weight_codec=weight_codec, attn_replicated=self.layer_1push[i], q_len=self.q_len,
+                meta_only=(meta_only and (i not in real_attn)),
             )
             for i in range(self.L)
         ])
@@ -363,6 +372,60 @@ def load_text_weights(snap: pathlib.Path) -> tuple[dict, dict[str, torch.Tensor]
     return cfg, weights
 
 
+def _stream_gemma4_mod_weights(
+    mod: Gemma4DecodeFX,
+    cfg: dict,
+    weights: dict[str, torch.Tensor] | None,
+    ws: MeshWeightStream,
+    tp_splits: list[float],
+    weight_codec: str,
+    lm_head_codec: str,
+    layer_1push: list[bool],
+) -> dict[str, float]:
+    """Stream every Gemma-4-E2B parameter from Client A (source_rank) to peers over /mesh0 TB5 RDMA."""
+    world = ws.world_size
+    if world <= 1:
+        return {"bytes_sent": 0, "bytes_recv": 0, "elapsed_ms": 0.0, "gb_s": 0.0}
+
+    # Client A builds all ranks' quantized/sliced parameter dicts once; peers hold empty CPU tensors!
+    rank_sds: list[dict[str, torch.Tensor]] | None = None
+    if ws.is_source:
+        assert weights is not None
+        rank_sds = []
+        for r in range(world):
+            if r == ws.rank:
+                rank_sds.append({k: p.data for k, p in mod.named_parameters()})
+            else:
+                mr = Gemma4DecodeFX(
+                    cfg, r, world, weights, batch_size=1, ctx_len=16,
+                    update_inplace=False, weight_codec=weight_codec, lm_head_codec=lm_head_codec,
+                    attn_replicated=layer_1push, tp_splits=tp_splits,
+                )
+                rank_sds.append({k: p.data for k, p in mr.named_parameters()})
+
+    for name, p in mod.named_parameters():
+        # Sharded across TP ranks: gate_proj, up_proj, down_proj, unembed_proj, and non-1push qkv/o
+        is_sharded = (
+            ".gate_proj." in name
+            or ".up_proj." in name
+            or ".down_proj." in name
+            or name.startswith("unembed_proj.")
+            or (
+                (".qkv_proj." in name or ".o_proj." in name)
+                and name.startswith("layers.")
+                and not layer_1push[int(name.split(".")[1])]
+            )
+        )
+        if is_sharded:
+            rts = [rank_sds[r][name] for r in range(world)] if rank_sds is not None else None
+            ws.scatter_tensors(rts, p.data)
+        else:
+            st = rank_sds[ws.source_rank][name] if rank_sds is not None else None
+            ws.bcast_tensor(st, p.data)
+    ws.flush()
+    return ws.stats()
+
+
 def main():
     rank = int(os.environ.get("RANK", "0"))
     world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -370,10 +433,12 @@ def main():
     wire = os.environ.get("MESH_FX_WIRE", "auto")
     weight_codec = os.environ.get("WEIGHT_CODEC", "bf16").lower()
     lm_head_codec = os.environ.get("LM_HEAD_CODEC", weight_codec).lower()
-    attn_repl = os.environ.get("ATTN_REPL", "0") == "1"
+    attn_repl_env = os.environ.get("ATTN_REPL", "auto").strip().lower()
     tp_splits_env = os.environ.get("TP_SPLITS", "").strip()
     tp_splits = [float(x) for x in tp_splits_env.split(",")] if tp_splits_env else [1.0] * world
     assert len(tp_splits) == world, f"TP_SPLITS len {len(tp_splits)} != WORLD_SIZE {world}"
+    stream_src_env = os.environ.get("WEIGHT_STREAM_SRC", "").strip()
+    stream_src = int(stream_src_env) if (stream_src_env and world > 1) else None
 
     bs_list = [int(x) for x in os.environ.get("BS", "1,2,4,8,16,32,64,128").split(",") if x.strip()]
     ctx_len = int(os.environ.get("CTX", "128"))
@@ -383,27 +448,124 @@ def main():
     warm_steps = int(os.environ.get("WARM", "3"))
     check_eager = os.environ.get("CHECK_EAGER", "0") == "1"
 
-    snap = find_gemma4_snapshot()
     t_load0 = time.perf_counter()
-    cfg, weights = load_text_weights(snap)
+    if stream_src is None or rank == stream_src:
+        snap = find_gemma4_snapshot()
+        cfg, weights = load_text_weights(snap)
+    else:
+        cfg, weights = None, None
+
+    ws_client: MeshWeightStream | None = None
+    if stream_src is not None:
+        ws_client = MeshWeightStream(world, rank, source_rank=stream_src, session_id=f"g4_{comm_id}")
+        cfg_buf = torch.zeros((16384,), dtype=torch.uint8)
+        if rank == stream_src:
+            raw_cfg = json.dumps(cfg).encode("utf-8")
+            cfg_buf[:4].view(torch.int32)[0] = len(raw_cfg)
+            cfg_buf[4 : 4 + len(raw_cfg)].copy_(torch.frombuffer(bytearray(raw_cfg), dtype=torch.uint8))
+        ws_client.bcast_tensor(cfg_buf if rank == stream_src else None, cfg_buf)
+        ws_client.flush()
+        if rank != stream_src:
+            clen = int(cfg_buf[:4].view(torch.int32)[0].item())
+            cfg = json.loads(bytes(cfg_buf[4 : 4 + clen].tolist()).decode("utf-8"))
+    assert cfg is not None
     t_load = (time.perf_counter() - t_load0) * 1e3
+
+    specs = gemma4_attn_specs(cfg, weight_codec)
+    hw = HardwareProfile.m5_ultra()
+
+    def _resolve_plan(bname: str, M: int, L: int):
+        if attn_repl_env in ("1", "true"):
+            return [True] * len(specs), "1-push"
+        if attn_repl_env in ("0", "false"):
+            return [False or (world == 1)] * len(specs), "2-push"
+        pl = solve_bucket_push_plan(
+            bname, specs, world_size=world, M=M, seq_len=L, tp_splits=tp_splits, hw=hw,
+            uniform_bucket=(attn_repl_env == "auto_uniform"),
+        )
+        return list(pl.layer_1push), pl.summary_mode
+
     if rank == 0:
         print(
-            f"Loaded {len(weights)} Gemma-4-E2B tensors in {t_load:.0f} ms "
+            f"Loaded Gemma-4-E2B config/weights in {t_load:.0f} ms "
             f"(world={world}, splits={tp_splits}, codec={weight_codec}/{lm_head_codec}, "
-            f"attn_repl={attn_repl}, wire={wire}, ctx={ctx_len}, prefill={prefill_len}/{prefill_chunk})",
+            f"attn_repl={attn_repl_env}, stream_src={stream_src}, wire={wire}, ctx={ctx_len}, prefill={prefill_len}/{prefill_chunk})",
             flush=True,
         )
 
     for B in bs_list:
         eff_ctx = max(ctx_len, prefill_len)
+        dec_1push, dec_mode = _resolve_plan(f"dec_b{B}", B, max(1, eff_ctx))
         t_pack0 = time.perf_counter()
-        mod = Gemma4DecodeFX(
-            cfg, rank, world, weights, batch_size=B, ctx_len=eff_ctx,
-            update_inplace=True, weight_codec=weight_codec, lm_head_codec=lm_head_codec,
-            attn_replicated=attn_repl, tp_splits=tp_splits,
-        )
-        mod.eval()
+        stream_stats = None
+        if ws_client is not None and rank != stream_src:
+            # Build empty CPU-allocated Gemma4DecodeFX structure (ZERO local NVMe reads!) and receive via /mesh0 RDMA!
+            dummy_w: dict[str, torch.Tensor] = {}
+            V = int(cfg["vocab_size"])
+            D = int(cfg["hidden_size"])
+            D_pli = int(cfg["hidden_size_per_layer_input"])
+            n_layers = int(cfg["num_hidden_layers"])
+            n_own = n_layers - int(cfg["num_kv_shared_layers"])
+            dummy_w["model.language_model.embed_tokens.weight"] = torch.empty((V, D), dtype=torch.bfloat16, device="meta")
+            dummy_w["model.language_model.embed_tokens_per_layer.weight"] = torch.empty((V, n_layers * D_pli), dtype=torch.bfloat16, device="meta")
+            dummy_w["model.language_model.per_layer_model_projection.weight"] = torch.empty((n_layers * D_pli, D), dtype=torch.bfloat16, device="meta")
+            dummy_w["model.language_model.per_layer_projection_norm.weight"] = torch.empty((D_pli,), dtype=torch.bfloat16, device="meta")
+            dummy_w["model.language_model.norm.weight"] = torch.empty((D,), dtype=torch.bfloat16, device="meta")
+            for li in range(n_layers):
+                p = f"model.language_model.layers.{li}."
+                is_sl = cfg["layer_types"][li] == "sliding_attention"
+                hd = int(cfg["head_dim"]) if is_sl else int(cfg["global_head_dim"])
+                nq = int(cfg["num_attention_heads"])
+                nkv = int(cfg["num_key_value_heads"])
+                im = int(cfg["intermediate_size"]) * (2 if (cfg.get("use_double_wide_mlp") and li >= n_own) else 1)
+                dummy_w[p + "input_layernorm.weight"] = torch.empty((D,), dtype=torch.bfloat16, device="meta")
+                dummy_w[p + "self_attn.q_proj.weight"] = torch.empty((nq * hd, D), dtype=torch.bfloat16, device="meta")
+                dummy_w[p + "self_attn.o_proj.weight"] = torch.empty((D, nq * hd), dtype=torch.bfloat16, device="meta")
+                if li < n_own:
+                    dummy_w[p + "self_attn.k_proj.weight"] = torch.empty((nkv * hd, D), dtype=torch.bfloat16, device="meta")
+                    dummy_w[p + "self_attn.v_proj.weight"] = torch.empty((nkv * hd, D), dtype=torch.bfloat16, device="meta")
+                    dummy_w[p + "self_attn.k_norm.weight"] = torch.empty((hd,), dtype=torch.bfloat16, device="meta")
+                dummy_w[p + "self_attn.q_norm.weight"] = torch.empty((hd,), dtype=torch.bfloat16, device="meta")
+                dummy_w[p + "post_attention_layernorm.weight"] = torch.empty((D,), dtype=torch.bfloat16, device="meta")
+                dummy_w[p + "pre_feedforward_layernorm.weight"] = torch.empty((D,), dtype=torch.bfloat16, device="meta")
+                dummy_w[p + "mlp.gate_proj.weight"] = torch.empty((im, D), dtype=torch.bfloat16, device="meta")
+                dummy_w[p + "mlp.up_proj.weight"] = torch.empty((im, D), dtype=torch.bfloat16, device="meta")
+                dummy_w[p + "mlp.down_proj.weight"] = torch.empty((D, im), dtype=torch.bfloat16, device="meta")
+                dummy_w[p + "post_feedforward_layernorm.weight"] = torch.empty((D,), dtype=torch.bfloat16, device="meta")
+                dummy_w[p + "per_layer_input_gate.weight"] = torch.empty((D_pli, D), dtype=torch.bfloat16, device="meta")
+                dummy_w[p + "per_layer_projection.weight"] = torch.empty((D, D_pli), dtype=torch.bfloat16, device="meta")
+                dummy_w[p + "post_per_layer_input_norm.weight"] = torch.empty((D,), dtype=torch.bfloat16, device="meta")
+                dummy_w[p + "layer_scalar"] = torch.empty((1,), dtype=torch.bfloat16, device="meta")
+            mod = Gemma4DecodeFX(
+                cfg, rank, world, dummy_w, batch_size=B, ctx_len=eff_ctx,
+                update_inplace=True, weight_codec=weight_codec, lm_head_codec=lm_head_codec,
+                attn_replicated=dec_1push, tp_splits=tp_splits, meta_only=True,
+            ).eval()
+            mod = mod.to_empty(device="cpu")
+            for bi in range(n_own):
+                getattr(mod, f"k_cache_{bi}").zero_()
+                getattr(mod, f"v_cache_{bi}").zero_()
+            for li in range(n_layers):
+                l = mod.layers[li]
+                rp = cfg["rope_parameters"][l.layer_type]
+                if rp.get("rope_type") == "proportional":
+                    l.rope_freqs.copy_(_proportional_freqs(l.head_dim, l.rope_base, float(rp["partial_rotary_factor"])))
+                else:
+                    l.rope_freqs.fill_(1.0)
+            stream_stats = _stream_gemma4_mod_weights(
+                mod, cfg, None, ws_client, tp_splits, weight_codec, lm_head_codec, dec_1push
+            )
+        else:
+            assert weights is not None
+            mod = Gemma4DecodeFX(
+                cfg, rank, world, weights, batch_size=B, ctx_len=eff_ctx,
+                update_inplace=True, weight_codec=weight_codec, lm_head_codec=lm_head_codec,
+                attn_replicated=dec_1push, tp_splits=tp_splits,
+            ).eval()
+            if ws_client is not None:
+                stream_stats = _stream_gemma4_mod_weights(
+                    mod, cfg, weights, ws_client, tp_splits, weight_codec, lm_head_codec, dec_1push
+                )
         t_pack = (time.perf_counter() - t_pack0) * 1e3
 
         n_own = cfg["num_hidden_layers"] - cfg["num_kv_shared_layers"]
@@ -455,23 +617,81 @@ def main():
         )
         t_comp = (time.perf_counter() - t_comp0) * 1e3
 
-        # Optional zero-copy shared prefill bucket (B == 1) -> LiteRT 1024-prefill + 256-decode protocol!
+        # Optional zero-copy shared prefill bucket (B == 1) -> AOT solver can pick 2-push/piecewise prefill + 1-push decode!
         prefill_ms = None
         prefill_tok_s = None
         prefill_last_tok = None
+        pre_mode = None
         if prefill_len > 0 and B == 1:
             assert prefill_len % prefill_chunk == 0, f"PREFILL_LEN {prefill_len} must be multiple of PREFILL_CHUNK {prefill_chunk}"
+            pre_1push, pre_mode = _resolve_plan(f"pre_{prefill_chunk}", prefill_chunk, max(prefill_chunk, eff_ctx))
+            flipped_layers = {i for i in range(len(specs)) if pre_1push[i] != dec_1push[i]}
+            src_w_for_pre = weights if weights is not None else dummy_w
             with torch.device("meta"):
                 mod_pre = Gemma4DecodeFX(
-                    cfg, rank, world, weights, batch_size=1, ctx_len=eff_ctx,
+                    cfg, rank, world, src_w_for_pre, batch_size=1, ctx_len=eff_ctx,
                     update_inplace=False, weight_codec=weight_codec, lm_head_codec=lm_head_codec,
-                    attn_replicated=attn_repl, tp_splits=tp_splits,
+                    attn_replicated=pre_1push, tp_splits=tp_splits,
                     q_len=prefill_chunk, last_token_only=True, meta_only=True,
                 ).eval()
             ex_ptok = torch.zeros((prefill_chunk,), dtype=torch.int32, device="meta")
             ex_ppos = torch.zeros((1,), dtype=torch.int32, device="meta")
             exp_pre = torch.export.export(mod_pre, (ex_ptok, ex_ppos))
-            share_map = {k: (compiled, k) for k in compiled._state_meta if k not in ("tok", "pos")}
+            # Zero-copy share EVERY buffer whose shape matches (100% of FFN, embed, ple, lm_head, KV caches,
+            # and all non-flipped attention layers); only materialize tiny flipped qkv/o tensors!
+            pre_sig_shapes = {}
+            for ispec in exp_pre.graph_signature.input_specs:
+                if ispec.target is not None:
+                    nd = next((n for n in exp_pre.graph.nodes if n.name == ispec.arg.name), None)
+                    if nd is not None and "val" in nd.meta:
+                        pre_sig_shapes[ispec.target] = tuple(nd.meta["val"].shape)
+            share_map = {}
+            for k, (_bid, sh, _dt) in compiled._state_meta.items():
+                if k in ("tok", "pos"):
+                    continue
+                if k in pre_sig_shapes and tuple(sh) == pre_sig_shapes[k]:
+                    share_map[k] = (compiled, k)
+            pre_loader = None
+            if flipped_layers:
+                flipped_sd: dict[str, torch.Tensor] = {}
+                for li in sorted(flipped_layers):
+                    if weights is not None:
+                        l_real = Gemma4LayerFX(
+                            li, cfg, rank, world, tp_splits, weights, mod.kv_source[li],
+                            mod.max_seq_sliding, mod.max_seq_full,
+                            weight_codec=weight_codec, attn_replicated=pre_1push[li], q_len=prefill_chunk, meta_only=False,
+                        )
+                        for sub_k, sub_p in l_real.named_parameters():
+                            if sub_k.startswith(("qkv_proj.", "o_proj.")):
+                                flipped_sd[f"layers.{li}.{sub_k}"] = sub_p.data
+                    elif ws_client is not None:
+                        l_meta = mod_pre.layers[li]
+                        for sub_k, sub_p in l_meta.named_parameters():
+                            if sub_k.startswith(("qkv_proj.", "o_proj.")):
+                                flipped_sd[f"layers.{li}.{sub_k}"] = torch.empty(sub_p.shape, dtype=sub_p.dtype)
+                if ws_client is not None:
+                    # Stream flipped qkv/o shards from Client A over /mesh0 RDMA!
+                    for li in sorted(flipped_layers):
+                        rank_l = None
+                        if ws_client.is_source:
+                            assert weights is not None
+                            rank_l = [
+                                dict(Gemma4LayerFX(
+                                    li, cfg, r, world, tp_splits, weights, mod.kv_source[li],
+                                    mod.max_seq_sliding, mod.max_seq_full,
+                                    weight_codec=weight_codec, attn_replicated=pre_1push[li], q_len=prefill_chunk, meta_only=False,
+                                ).named_parameters())
+                                for r in range(world)
+                            ]
+                        for sub_k in sorted(k for k in flipped_sd if k.startswith(f"layers.{li}.")):
+                            sk = sub_k[len(f"layers.{li}."):]
+                            if pre_1push[li]:
+                                ws_client.bcast_tensor(rank_l[ws_client.source_rank][sk].data if rank_l else None, flipped_sd[sub_k])
+                            else:
+                                ws_client.scatter_tensors([rank_l[r][sk].data for r in range(world)] if rank_l else None, flipped_sd[sub_k])
+                    ws_client.flush()
+                pre_loader = lambda name: flipped_sd[name]
+
             pre_wire = os.environ.get("MESH_FX_PREFILL_WIRE", "auto" if (wire == "gather" and prefill_chunk >= 128) else wire)
             compiled_pre = compile_fx_to_metal(
                 exp_pre,
@@ -480,6 +700,7 @@ def main():
                 comm_id=f"{comm_id}_pre{prefill_chunk}",
                 wire_mode=pre_wire,
                 shared_buffers=share_map,
+                weight_loader=pre_loader,
                 max_decode_steps=1,
             )
             prompt_toks = torch.tensor([2] + [(100 + i * 7) % 10000 for i in range(prefill_len - 1)], dtype=torch.int32)
@@ -531,7 +752,7 @@ def main():
             "TP": world,
             "splits": tp_splits,
             "codec": f"{weight_codec}/{lm_head_codec}",
-            "attn_repl": attn_repl,
+            "dec_mode": dec_mode,
             "B": B,
             "L": eff_ctx,
             "wire": wire,
@@ -549,7 +770,11 @@ def main():
             "a_tok_s": round(a_tok_s, 1),
             "toks_b0": [gen_toks[s * B] for s in range(min(n_steps, 8))],
         }
+        if stream_stats is not None:
+            rec["stream_gb_s"] = round(stream_stats["gb_s"], 2)
+            rec["stream_ms"] = round(stream_stats["elapsed_ms"], 1)
         if prefill_ms is not None:
+            rec["pre_mode"] = pre_mode
             rec["prefill_len"] = prefill_len
             rec["prefill_chunk"] = prefill_chunk
             rec["prefill_ms"] = round(prefill_ms, 2)
@@ -565,6 +790,9 @@ def main():
             print(json.dumps(rec), flush=True)
 
         compiled.close()
+
+    if ws_client is not None:
+        ws_client.close()
 
 
 if __name__ == "__main__":

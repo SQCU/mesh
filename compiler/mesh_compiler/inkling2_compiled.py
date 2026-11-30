@@ -260,10 +260,13 @@ class _CompiledAttention(nn.Module):
         gate = F.linear(x_q, self.gate_attn)
         sinks = F.linear(x_q, self.attn_sink_proj)
 
+        kv_dim_local = self.n_kv_local * self.head_dim
+        kc_in = k_conv_v[:kv_dim_local] if int(k_conv_v.shape[0]) != kv_dim_local else k_conv_v
+        vc_in = v_conv_v[:kv_dim_local] if int(v_conv_v.shape[0]) != kv_dim_local else v_conv_v
         if self.is_local:
             assert self.k_sconv_weight is not None and self.v_sconv_weight is not None
-            k_c = torch.ops.mesh.sconv_update(k_raw, self.k_sconv_weight, k_conv_v, self.cfg.sconv_kernel_size, False)
-            v_c = torch.ops.mesh.sconv_update(v_raw, self.v_sconv_weight, v_conv_v, self.cfg.sconv_kernel_size, False)
+            k_c = torch.ops.mesh.sconv_update(k_raw, self.k_sconv_weight, kc_in, self.cfg.sconv_kernel_size, False)
+            v_c = torch.ops.mesh.sconv_update(v_raw, self.v_sconv_weight, vc_in, self.cfg.sconv_kernel_size, False)
             tau_eff = None
         else:
             assert (
@@ -276,10 +279,10 @@ class _CompiledAttention(nn.Module):
             v_dyn = F.linear(x_v, self.v_sconv_weight_proj)
             inv_n = (2 * self.cfg.sconv_kernel_size + 1) ** -0.5
             k_c = torch.ops.mesh.sconv_dynamic_update(
-                k_raw, self.k_sconv_static_w, k_dyn, k_conv_v, self.n_kv_local, inv_n
+                k_raw, self.k_sconv_static_w, k_dyn, kc_in, self.n_kv_local, inv_n
             )
             v_c = torch.ops.mesh.sconv_dynamic_update(
-                v_raw, self.v_sconv_static_w, v_dyn, v_conv_v, self.n_kv_local, inv_n
+                v_raw, self.v_sconv_static_w, v_dyn, vc_in, self.n_kv_local, inv_n
             )
             tau_eff = tau
 
@@ -485,7 +488,7 @@ class Inkling2CompiledStep(nn.Module):
         kv_share_visit: int = -1,
         return_sconv_inputs: bool = False,
         vocab_parallel: bool = False,
-        attn_replicated: bool = False,
+        attn_replicated: bool | list[bool] | tuple[bool, ...] = False,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -497,7 +500,14 @@ class Inkling2CompiledStep(nn.Module):
         self.kv_share_visit = int(kv_share_visit)
         self.return_sconv_inputs = bool(return_sconv_inputs)
         self.vocab_parallel = bool(vocab_parallel) and (world_size > 1)
-        self.attn_replicated = bool(attn_replicated) and (world_size > 1)
+        if isinstance(attn_replicated, (list, tuple)):
+            self.layer_1push = tuple((bool(x) and world_size > 1) for x in attn_replicated)
+            assert len(self.layer_1push) == cfg.num_hidden_layers
+            self.attn_replicated = any(self.layer_1push)
+        else:
+            flag = bool(attn_replicated) and (world_size > 1)
+            self.layer_1push = tuple(flag for _ in range(cfg.num_hidden_layers))
+            self.attn_replicated = flag
         if self.vocab_parallel:
             v_total = cfg.vocab_size
             v_base = v_total // world_size
@@ -518,7 +528,7 @@ class Inkling2CompiledStep(nn.Module):
         self.layers = nn.ModuleList(
             _CompiledDecoderLayer(
                 cfg, i, i in core, world_size=world_size, tail_mxfp8_repack=tail_mxfp8_repack,
-                attn_replicated=self.attn_replicated,
+                attn_replicated=self.layer_1push[i],
             )
             for i in range(cfg.num_hidden_layers)
         )
@@ -850,38 +860,47 @@ def load_inkling2_into_compiled(
                     elif rest.startswith("attn."):
                         sub = rest[5:]
                         a = layer.attn
+                        a_ws = 1 if a.attn_replicated else W
+                        a_r = 0 if a.attn_replicated else r
+                        ahq = cfg.num_attention_heads // a_ws
+                        ahkv = cfg.num_key_value_heads // a_ws
+                        aq0, aq1 = a_r * ahq * cfg.head_dim, (a_r + 1) * ahq * cfg.head_dim
+                        akv0, akv1 = a_r * ahkv * cfg.head_dim, (a_r + 1) * ahkv * cfg.head_dim
+                        ar0, ar1 = a_r * ahq * cfg.d_rel, (a_r + 1) * ahq * cfg.d_rel
+                        ahq0, ahq1 = a_r * ahq, (a_r + 1) * ahq
+                        awp0, awp1 = a_r * ahkv * wk, (a_r + 1) * ahkv * wk
                         if sub == "wq_du.weight":
-                            a.wq_du.data.copy_(t[q0:q1])
+                            a.wq_du.data.copy_(t[aq0:aq1])
                         elif sub == "wk_dv.weight":
-                            a.wk_dv.data.copy_(t[kv0:kv1])
+                            a.wk_dv.data.copy_(t[akv0:akv1])
                         elif sub == "wv_dv.weight":
-                            a.wv_dv.data.copy_(t[kv0:kv1])
+                            a.wv_dv.data.copy_(t[akv0:akv1])
                         elif sub == "wr_du.weight":
-                            a.wr_du.data.copy_(t[r0:r1])
+                            a.wr_du.data.copy_(t[ar0:ar1])
                         elif sub == "gate_attn.weight":
-                            a.gate_attn.data.copy_(t[q0:q1])
+                            a.gate_attn.data.copy_(t[aq0:aq1])
                         elif sub == "attn_sink_proj.weight":
-                            a.attn_sink_proj.data.copy_(t[hq0:hq1])
+                            a.attn_sink_proj.data.copy_(t[ahq0:ahq1])
                         elif sub == "wo_ud.weight":
-                            a.wo_ud.data.copy_(t[:, q0:q1])
+                            a.wo_ud.data.copy_(t[:, aq0:aq1])
                         elif sub == "q_l2_clip.scale":
-                            a.q_scale.data.copy_(t[hq0:hq1])
+                            a.q_scale.data.copy_(t[ahq0:ahq1])
                         elif sub == "rel_l2_clip.scale":
-                            a.r_scale.data.copy_(t[hq0:hq1])
+                            a.r_scale.data.copy_(t[ahq0:ahq1])
                         elif sub == "rel_logits_proj.proj":
                             a.rel_logits_proj.data.copy_(t)
                         elif sub == "k_sconv.weight" and a.k_sconv_weight is not None:
-                            a.k_sconv_weight.data.copy_(t.squeeze(1)[kv0:kv1])
+                            a.k_sconv_weight.data.copy_(t.squeeze(1)[akv0:akv1])
                         elif sub == "v_sconv.weight" and a.v_sconv_weight is not None:
-                            a.v_sconv_weight.data.copy_(t.squeeze(1)[kv0:kv1])
+                            a.v_sconv_weight.data.copy_(t.squeeze(1)[akv0:akv1])
                         elif sub == "k_sconv.static_w" and a.k_sconv_static_w is not None:
-                            a.k_sconv_static_w.data.copy_(t[:, kv0:kv1])
+                            a.k_sconv_static_w.data.copy_(t[:, akv0:akv1])
                         elif sub == "k_sconv.weight_proj" and a.k_sconv_weight_proj is not None:
-                            a.k_sconv_weight_proj.data.copy_(t[wp0:wp1])
+                            a.k_sconv_weight_proj.data.copy_(t[awp0:awp1])
                         elif sub == "v_sconv.static_w" and a.v_sconv_static_w is not None:
-                            a.v_sconv_static_w.data.copy_(t[:, kv0:kv1])
+                            a.v_sconv_static_w.data.copy_(t[:, akv0:akv1])
                         elif sub == "v_sconv.weight_proj" and a.v_sconv_weight_proj is not None:
-                            a.v_sconv_weight_proj.data.copy_(t[wp0:wp1])
+                            a.v_sconv_weight_proj.data.copy_(t[awp0:awp1])
                     elif rest.startswith("controllers.") and layer.controllers is not None:
                         _, sname, pname = rest.split(".")
                         getattr(layer.controllers[sname], pname).data.copy_(t)
@@ -989,6 +1008,260 @@ def load_inkling2_into_compiled(
     return loaded
 
 
+def stream_inkling2_into_compiled(
+    model: Inkling2CompiledStep,
+    model_dir: str | Path | None,
+    ws: Any,
+) -> tuple[int, dict[str, float]]:
+    """Stream all Inkling-2 weights from Client A (`ws.source_rank`) to peers over /mesh0 TB5 RDMA.
+
+    Only Client A opens `model_dir` on NVMe; peers [B, C, D, ...] need zero local checkpoint files.
+    Uses broadcast for replicated parameters and parallel multi-link scatter for TP-sharded weights.
+    """
+    from safetensors import safe_open
+
+    cfg = model.cfg
+    W = model.world_size
+    loaded = 0
+
+    if ws.is_source:
+        assert model_dir is not None
+        mdir = Path(model_dir)
+        idx_path = mdir / "model.safetensors.index.json"
+        if idx_path.exists():
+            wm = json.loads(idx_path.read_text())["weight_map"]
+            shard_files = sorted(set(wm.values()))
+        else:
+            shard_files = sorted(p.name for p in mdir.glob("model*.safetensors") if p.name != "mtp.safetensors")
+
+        # Load full source tensors into CPU dict once on Client A (or per-rank models for clean slicing).
+        # Build all W rank shards cleanly using load_inkling2_into_compiled logic without extra copies:
+        # For Inkling-2-Mini (~18 GB total), slicing directly from safetensors -> streaming per param keeps RAM low!
+        raw_map: dict[str, tuple[Path, str]] = {}
+        for sf in shard_files:
+            sp = mdir / sf
+            with safe_open(str(sp), framework="pt", device="cpu") as f:
+                for k in f.keys():
+                    if not k.startswith("model.visual."):
+                        raw_map[k] = (sp, k)
+
+        # Open handles lazily (cache open safe_open handles for fast streaming)
+        open_handles: dict[Path, Any] = {}
+        def _get_raw(k: str) -> torch.Tensor:
+            sp, rk = raw_map[k]
+            h = open_handles.get(sp)
+            if h is None:
+                h = safe_open(str(sp), framework="pt", device="cpu")
+                open_handles[sp] = h
+            return h.get_tensor(rk)
+
+        scale = cfg.hidden_size ** -0.5
+        wk = cfg.sconv_kernel_size
+        inter_loc = cfg.intermediate_size // W
+        v_base = cfg.vocab_size // W
+
+        cross_q = _get_raw("model.llm.middle_cycle_cross_pass_queries").float() if (cfg.is_looped and "model.llm.middle_cycle_cross_pass_queries" in raw_map) else None
+        cross_kv = _get_raw("model.llm.middle_cycle_cross_pass_kv_queries").float() if (cfg.is_looped and "model.llm.middle_cycle_cross_pass_kv_queries" in raw_map) else None
+
+        try:
+            for name, p in model.named_parameters():
+                loaded += 1
+                if name == "embed_tokens":
+                    ws.bcast_tensor(_get_raw("model.llm.embed.weight"), p.data)
+                elif name == "embed_norm_weight":
+                    ws.bcast_tensor(_get_raw("model.llm.embed_norm.weight"), p.data)
+                elif name == "norm_weight":
+                    ws.bcast_tensor(_get_raw("model.llm.norm.weight").view(1, -1), p.data)
+                elif name == "output_query":
+                    ws.bcast_tensor(_get_raw("model.llm.attn_res.output_query").float().view(1, -1) * scale, p.data)
+                elif name == "unembed_weight":
+                    t = _get_raw("model.llm.unembed.weight")
+                    if model.vocab_parallel:
+                        shards = [
+                            t[r * v_base : (cfg.vocab_size if r == W - 1 else (r + 1) * v_base)].contiguous()
+                            for r in range(W)
+                        ]
+                        ws.scatter_tensors(shards, p.data)
+                    else:
+                        ws.bcast_tensor(t, p.data)
+                elif name.startswith("attn_queries."):
+                    qi = int(name.split(".")[1])
+                    t = _get_raw(f"model.llm.attn_res.attn_queries.{qi}").float().view(p.shape) * scale
+                    ws.bcast_tensor(t, p.data)
+                elif name.startswith("mlp_queries."):
+                    qi = int(name.split(".")[1])
+                    t = _get_raw(f"model.llm.attn_res.mlp_queries.{qi}").float().view(p.shape) * scale
+                    ws.bcast_tensor(t, p.data)
+                elif name.startswith("message_queries."):
+                    ci = int(name.split(".")[1])
+                    assert cross_q is not None and cross_kv is not None
+                    q = cross_q.view(-1, 2, cfg.hidden_size)
+                    kv = cross_kv.view(-1, 2, cfg.hidden_size)
+                    t = torch.stack((q[ci, 0], kv[ci, 0], kv[ci, 1], q[ci, 1]), dim=0) * scale
+                    ws.bcast_tensor(t, p.data)
+                elif name.startswith("layers."):
+                    parts = name.split(".")
+                    lid = int(parts[1])
+                    rest = ".".join(parts[2:])
+                    pfx = f"model.llm.layers.{lid}."
+                    layer = model.layers[lid]
+                    if rest == "attn_norm_weight":
+                        if layer.is_local:
+                            t = _get_raw(pfx + "attn_norm.weight").view(1, -1)
+                        else:
+                            t = torch.stack([
+                                _get_raw(pfx + "q_input_norm.weight"),
+                                _get_raw(pfx + "k_input_norm.weight"),
+                                _get_raw(pfx + "v_input_norm.weight"),
+                            ], dim=0)
+                        ws.bcast_tensor(t, p.data)
+                    elif rest == "mlp_norm_weight":
+                        ws.bcast_tensor(_get_raw(pfx + "mlp_norm.weight").view(1, -1), p.data)
+                    elif rest == "attn_sconv_weight":
+                        ws.bcast_tensor(_get_raw(pfx + "attn_sconv.weight").squeeze(1), p.data)
+                    elif rest == "mlp_sconv_weight":
+                        ws.bcast_tensor(_get_raw(pfx + "mlp_sconv.weight").squeeze(1), p.data)
+                    elif rest.startswith("controllers."):
+                        _, sname, pname = rest.split(".")
+                        ws.bcast_tensor(_get_raw(f"{pfx}controllers.{sname}.{pname}"), p.data)
+                    elif rest.startswith("attn."):
+                        sub = rest[5:]
+                        is_1p = layer.attn.attn_replicated
+                        a_ws = 1 if is_1p else W
+                        hq_l = cfg.num_attention_heads // a_ws
+                        hkv_l = cfg.num_key_value_heads // a_ws
+                        if sub == "rel_logits_proj":
+                            ws.bcast_tensor(_get_raw(pfx + "attn.rel_logits_proj.proj"), p.data)
+                        elif sub in ("wq_du", "gate_attn"):
+                            t = _get_raw(f"{pfx}attn.{sub}.weight")
+                            if is_1p:
+                                ws.bcast_tensor(t, p.data)
+                            else:
+                                ws.scatter_tensors([t[r * hq_l * cfg.head_dim : (r + 1) * hq_l * cfg.head_dim] for r in range(W)], p.data)
+                        elif sub in ("wk_dv", "wv_dv"):
+                            t = _get_raw(f"{pfx}attn.{sub}.weight")
+                            if is_1p:
+                                ws.bcast_tensor(t, p.data)
+                            else:
+                                ws.scatter_tensors([t[r * hkv_l * cfg.head_dim : (r + 1) * hkv_l * cfg.head_dim] for r in range(W)], p.data)
+                        elif sub == "wr_du":
+                            t = _get_raw(pfx + "attn.wr_du.weight")
+                            if is_1p:
+                                ws.bcast_tensor(t, p.data)
+                            else:
+                                ws.scatter_tensors([t[r * hq_l * cfg.d_rel : (r + 1) * hq_l * cfg.d_rel] for r in range(W)], p.data)
+                        elif sub == "attn_sink_proj":
+                            t = _get_raw(pfx + "attn.attn_sink_proj.weight")
+                            if is_1p:
+                                ws.bcast_tensor(t, p.data)
+                            else:
+                                ws.scatter_tensors([t[r * hq_l : (r + 1) * hq_l] for r in range(W)], p.data)
+                        elif sub == "wo_ud":
+                            t = _get_raw(pfx + "attn.wo_ud.weight")
+                            if is_1p:
+                                ws.bcast_tensor(t, p.data)
+                            else:
+                                ws.scatter_tensors([t[:, r * hq_l * cfg.head_dim : (r + 1) * hq_l * cfg.head_dim].contiguous() for r in range(W)], p.data)
+                        elif sub == "q_scale":
+                            t = _get_raw(pfx + "attn.q_l2_clip.scale")
+                            if is_1p:
+                                ws.bcast_tensor(t, p.data)
+                            else:
+                                ws.scatter_tensors([t[r * hq_l : (r + 1) * hq_l] for r in range(W)], p.data)
+                        elif sub == "r_scale":
+                            t = _get_raw(pfx + "attn.rel_l2_clip.scale")
+                            if is_1p:
+                                ws.bcast_tensor(t, p.data)
+                            else:
+                                ws.scatter_tensors([t[r * hq_l : (r + 1) * hq_l] for r in range(W)], p.data)
+                        elif sub in ("k_sconv_weight", "v_sconv_weight"):
+                            rk = "k_sconv.weight" if sub.startswith("k") else "v_sconv.weight"
+                            t = _get_raw(pfx + "attn." + rk).squeeze(1)
+                            if is_1p:
+                                ws.bcast_tensor(t, p.data)
+                            else:
+                                ws.scatter_tensors([t[r * hkv_l * cfg.head_dim : (r + 1) * hkv_l * cfg.head_dim] for r in range(W)], p.data)
+                        elif sub in ("k_sconv_static_w", "v_sconv_static_w"):
+                            rk = "k_sconv.static_w" if sub.startswith("k") else "v_sconv.static_w"
+                            t = _get_raw(pfx + "attn." + rk)
+                            if is_1p:
+                                ws.bcast_tensor(t, p.data)
+                            else:
+                                ws.scatter_tensors([t[:, r * hkv_l * cfg.head_dim : (r + 1) * hkv_l * cfg.head_dim].contiguous() for r in range(W)], p.data)
+                        elif sub in ("k_sconv_weight_proj", "v_sconv_weight_proj"):
+                            rk = "k_sconv.weight_proj" if sub.startswith("k") else "v_sconv.weight_proj"
+                            t = _get_raw(pfx + "attn." + rk)
+                            if is_1p:
+                                ws.bcast_tensor(t, p.data)
+                            else:
+                                ws.scatter_tensors([t[r * hkv_l * wk : (r + 1) * hkv_l * wk] for r in range(W)], p.data)
+                    elif rest.startswith("mlp."):
+                        sub = rest[4:]
+                        m = layer.mlp
+                        if sub == "gate_weight":
+                            ws.bcast_tensor(_get_raw(pfx + "mlp.gate.weight"), p.data)
+                        elif sub == "gate_bias":
+                            ws.bcast_tensor(_get_raw(pfx + "mlp.gate.bias").float(), p.data)
+                        elif sub == "w13_data":
+                            raw = _get_raw(pfx + "mlp.experts.w13_weight").view(torch.uint8)
+                            shards = [
+                                torch.cat([raw[:, 0::2, :][:, r * inter_loc : (r + 1) * inter_loc, :],
+                                           raw[:, 1::2, :][:, r * inter_loc : (r + 1) * inter_loc, :]], dim=1).contiguous()
+                                for r in range(W)
+                            ]
+                            ws.scatter_tensors(shards, p.data)
+                        elif sub == "w13_scale":
+                            raw = _get_raw(pfx + "mlp.experts.w13_weight_scale").view(torch.uint8)
+                            shards = [
+                                torch.cat([raw[:, 0::2, :][:, r * inter_loc : (r + 1) * inter_loc, :],
+                                           raw[:, 1::2, :][:, r * inter_loc : (r + 1) * inter_loc, :]], dim=1).contiguous()
+                                for r in range(W)
+                            ]
+                            ws.scatter_tensors(shards, p.data)
+                        elif sub == "w13_meta":
+                            amax = _get_raw(pfx + "mlp.experts.w13_weight_amax").float()
+                            den = _get_raw(pfx + "mlp.experts.w13_weight_outer_scale_denominator").float()
+                            ws.bcast_tensor((amax / den.clamp_min(1e-12)).reshape(-1), p.data)
+                        elif sub == "w2_data":
+                            raw = _get_raw(pfx + "mlp.experts.w2_weight").view(torch.uint8)
+                            div = 2 if m.codec == StorageCodec.NVFP4 else 1
+                            shards = [raw[:, :, (r * inter_loc) // div : ((r + 1) * inter_loc) // div].contiguous() for r in range(W)]
+                            ws.scatter_tensors(shards, p.data)
+                        elif sub == "w2_scale":
+                            raw = _get_raw(pfx + "mlp.experts.w2_weight_scale").view(torch.uint8)
+                            div = 16 if m.codec == StorageCodec.NVFP4 else 32
+                            shards = [raw[:, :, (r * inter_loc) // div : ((r + 1) * inter_loc) // div].contiguous() for r in range(W)]
+                            ws.scatter_tensors(shards, p.data)
+                        elif sub == "w2_meta":
+                            amax = _get_raw(pfx + "mlp.experts.w2_weight_amax").float()
+                            den = _get_raw(pfx + "mlp.experts.w2_weight_outer_scale_denominator").float()
+                            ws.bcast_tensor((amax / den.clamp_min(1e-12)).reshape(-1), p.data)
+        finally:
+            open_handles.clear()
+    else:
+        # Receivers [B, C, D]: ZERO local NVMe reads — receive every parameter in deterministic order via /mesh0 RDMA!
+        for name, p in model.named_parameters():
+            loaded += 1
+            is_sharded = False
+            if name == "unembed_weight" and model.vocab_parallel:
+                is_sharded = True
+            elif name.startswith("layers."):
+                parts = name.split(".")
+                lid = int(parts[1])
+                rest = ".".join(parts[2:])
+                if rest.startswith("attn.") and not rest.endswith("rel_logits_proj") and not model.layers[lid].attn.attn_replicated:
+                    is_sharded = True
+                elif rest in ("mlp.w13_data", "mlp.w13_scale", "mlp.w2_data", "mlp.w2_scale"):
+                    is_sharded = True
+            if is_sharded:
+                ws.scatter_tensors(None, p.data)
+            else:
+                ws.bcast_tensor(None, p.data)
+
+    ws.flush()
+    return loaded, ws.stats()
+
+
 def compile_inkling2_buckets(
     model_dir: str | Path | None = None,
     *,
@@ -1008,14 +1281,49 @@ def compile_inkling2_buckets(
     tap_visits: tuple[int, ...] | None = None,
     kv_share_visit: int = -1,
     vocab_parallel: bool = False,
-    attn_replicated: bool = False,
+    attn_replicated: bool | str | list[bool] | tuple[bool, ...] = False,
+    weight_stream_source: int | None = None,
 ) -> dict[str, Any]:
     """Build & compile zero-copy-shared Metal 4 buckets (`decode`, `prefill`, optional `verify`)."""
+    from .push_mode_solver import HardwareProfile, inkling2_attn_specs, solve_bucket_push_plan
+    from .weight_stream import MeshWeightStream
+
+    ws_client: MeshWeightStream | None = None
+    stream_stats: dict[str, float] | None = None
+    if weight_stream_source is not None and world_size > 1:
+        ws_client = MeshWeightStream(
+            world_size, rank, source_rank=int(weight_stream_source), session_id=f"ink_{comm_id}"
+        )
+
     if cfg is None:
-        if model_dir is not None and (Path(model_dir) / "config.json").exists():
+        if ws_client is not None:
+            cfg_buf = torch.zeros((16384,), dtype=torch.uint8)
+            if ws_client.is_source:
+                if model_dir is not None and (Path(model_dir) / "config.json").exists():
+                    raw_cfg = (Path(model_dir) / "config.json").read_bytes()
+                    cfg = Inkling2CompiledConfig.from_checkpoint_dir(model_dir)
+                else:
+                    cfg = Inkling2CompiledConfig.mini()
+                    raw_cfg = b""
+                cfg_buf[:4].view(torch.int32)[0] = len(raw_cfg)
+                if raw_cfg:
+                    cfg_buf[4 : 4 + len(raw_cfg)].copy_(torch.frombuffer(bytearray(raw_cfg), dtype=torch.uint8))
+            ws_client.bcast_tensor(cfg_buf if ws_client.is_source else None, cfg_buf)
+            ws_client.flush()
+            if not ws_client.is_source:
+                clen = int(cfg_buf[:4].view(torch.int32)[0].item())
+                if clen > 0:
+                    import tempfile
+                    with tempfile.TemporaryDirectory() as td:
+                        (Path(td) / "config.json").write_bytes(bytes(cfg_buf[4 : 4 + clen].tolist()))
+                        cfg = Inkling2CompiledConfig.from_checkpoint_dir(td)
+                else:
+                    cfg = Inkling2CompiledConfig.mini()
+        elif model_dir is not None and (Path(model_dir) / "config.json").exists():
             cfg = Inkling2CompiledConfig.from_checkpoint_dir(model_dir)
         else:
             cfg = Inkling2CompiledConfig.mini()
+    assert cfg is not None
 
     if enable_draft_outputs:
         if tap_visits is None:
@@ -1027,10 +1335,26 @@ def compile_inkling2_buckets(
     else:
         tap_visits = tuple(tap_visits) if tap_visits is not None else ()
 
-    eff_attn_repl = bool(attn_replicated) and (world_size > 1)
-    attn_ws = 1 if eff_attn_repl else world_size
+    if isinstance(attn_replicated, str) and attn_replicated.lower() == "auto":
+        ispecs = inkling2_attn_specs(cfg)
+        pl = solve_bucket_push_plan(
+            "decode", ispecs, world_size=world_size, M=max(1, verify_len), seq_len=max_seq_len, hw=HardwareProfile.m5_ultra()
+        )
+        layer_1push = list(pl.layer_1push)
+        push_mode_summary = pl.summary_mode
+    elif isinstance(attn_replicated, (list, tuple)):
+        layer_1push = [bool(x) and (world_size > 1) for x in attn_replicated]
+        n1 = sum(1 for x in layer_1push if x)
+        push_mode_summary = "1-push" if n1 == len(layer_1push) else ("2-push" if n1 == 0 else f"piecewise({n1}x1p+{len(layer_1push)-n1}x2p)")
+    else:
+        flag = bool(attn_replicated) and (world_size > 1)
+        layer_1push = [flag] * cfg.num_hidden_layers
+        push_mode_summary = "1-push" if flag else "2-push"
+
+    any_1push = any(layer_1push)
+    attn_ws_max = 1 if any_1push else world_size
     max_pages = max(2, (max_seq_len + page_size - 1) // page_size)
-    n_kv_local = cfg.num_key_value_heads // attn_ws
+    n_kv_local = cfg.num_key_value_heads // attn_ws_max
     page_bytes_per_side = page_size * n_kv_local * cfg.head_dim * 2
     pool_bytes_per_visit = 2 * max_pages * page_bytes_per_side
 
@@ -1039,7 +1363,9 @@ def compile_inkling2_buckets(
         if model_dir is not None
         else None
     )
-    use_streaming_meta = preshard is not None and preshard.exists() and not eff_attn_repl
+    use_streaming_meta = (
+        ws_client is None and preshard is not None and preshard.exists() and not any_1push
+    )
 
     if use_streaming_meta:
         with torch.device("meta"):
@@ -1052,7 +1378,7 @@ def compile_inkling2_buckets(
                 tap_visits=tap_visits,
                 kv_share_visit=kv_share_visit,
                 vocab_parallel=vocab_parallel,
-                attn_replicated=eff_attn_repl,
+                attn_replicated=layer_1push,
             ).eval()
         loaded = 0
     else:
@@ -1065,16 +1391,19 @@ def compile_inkling2_buckets(
             tap_visits=tap_visits,
             kv_share_visit=kv_share_visit,
             vocab_parallel=vocab_parallel,
-            attn_replicated=eff_attn_repl,
+            attn_replicated=layer_1push,
         ).eval()
         loaded = 0
-        if model_dir is not None and (Path(model_dir) / "config.json").exists():
+        if ws_client is not None:
+            loaded, stream_stats = stream_inkling2_into_compiled(mod_dec, model_dir, ws_client)
+            ws_client.close()
+        elif model_dir is not None and (Path(model_dir) / "config.json").exists():
             loaded = load_inkling2_into_compiled(mod_dec, model_dir)
 
     if kv_policy is None:
         kv_policy = MixedKVPolicy.from_pareto(
             kv_len=max_seq_len,
-            n_q=cfg.num_attention_heads // attn_ws,
+            n_q=cfg.num_attention_heads // attn_ws_max,
             n_kv=n_kv_local,
             head_dim=cfg.head_dim,
         )
@@ -1172,7 +1501,7 @@ def compile_inkling2_buckets(
                 kv_share_visit=kv_share_visit,
                 return_sconv_inputs=enable_draft_outputs,
                 vocab_parallel=vocab_parallel,
-                attn_replicated=eff_attn_repl,
+                attn_replicated=layer_1push,
             ).eval()
         meta_ver_inputs = tuple(t.to("meta") for t in _sample_inputs(verify_len))
         ep_ver = torch.export.export(mod_ver, meta_ver_inputs)
@@ -1202,7 +1531,10 @@ def compile_inkling2_buckets(
         "kv_share_visit": kv_share_visit,
         "enable_draft_outputs": enable_draft_outputs,
         "vocab_parallel": bool(vocab_parallel and world_size > 1),
-        "attn_replicated": eff_attn_repl,
+        "attn_replicated": any_1push,
+        "layer_1push": tuple(layer_1push),
+        "push_mode": push_mode_summary,
+        "stream_stats": stream_stats,
     }
 
 
