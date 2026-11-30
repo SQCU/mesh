@@ -2087,6 +2087,8 @@ def compile_inkling2_buckets(
         "kv_share_visit": kv_share_visit,
         "enable_draft_outputs": enable_draft_outputs,
         "vocab_parallel": bool(vocab_parallel and world_size > 1),
+        "rank": int(rank),
+        "world_size": int(world_size),
         "attn_replicated": any_1push,
         "layer_1push": tuple(layer_1push),
         "push_mode": push_mode_summary,

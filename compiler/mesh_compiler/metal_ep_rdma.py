@@ -271,11 +271,31 @@ def _bind_metal_graph_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
         ("mesh_graph_barrier", [c_vp], ctypes.c_int),
         ("mesh_graph_node_id", [c_vp], c_u32),
         ("mesh_graph_transient_bytes", [c_vp, ctypes.POINTER(c_u64)], c_u64),
+        ("mesh_graph_secondary_scratch_bytes", [c_vp], c_u64),
         (
             "mesh_graph_stats",
             [c_vp, ctypes.POINTER(c_u32), ctypes.POINTER(c_u32), ctypes.POINTER(c_u32)],
             c_u32,
         ),
+        ("mesh_spec_session_create", [c_vp], c_vp),
+        (
+            "mesh_spec_session_generate",
+            [
+                c_vp,
+                ctypes.POINTER(c_i32),
+                c_u32,
+                c_u32,
+                ctypes.c_float,
+                c_i32,
+                c_u32,
+                ctypes.POINTER(c_i32),
+                c_u32,
+                ctypes.POINTER(c_i32),
+                c_vp,
+            ],
+            ctypes.c_int,
+        ),
+        ("mesh_spec_session_destroy", [c_vp], None),
     )
 
     missing: list[str] = []

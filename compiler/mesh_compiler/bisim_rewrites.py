@@ -431,3 +431,181 @@ def run_weak_bisim_rewrites(
         applied_rules=tuple(all_rules),
         iterations=iters,
     )
+
+
+# ============================================================================
+# E-Graph Equality Saturation (Willsey et al. 2021, egg) over Algebraic &
+# Weak-Bisimulation Identities (wire bytes + spurious barrier minimization)
+# ============================================================================
+@dataclass(frozen=True)
+class ENode:
+    op: str
+    children: tuple[int, ...] = ()
+    payload: tuple[tuple[str, object], ...] = ()
+
+
+class EGraph:
+    """Compact hash-consed e-graph with congruence closure and cost-guided extraction."""
+
+    def __init__(self) -> None:
+        self._parent: list[int] = []
+        self._classes: dict[int, list[ENode]] = {}
+        self._hashcons: dict[ENode, int] = {}
+        self._witnesses: list[EquivalenceWitness] = []
+
+    def find(self, eid: int) -> int:
+        while self._parent[eid] != eid:
+            self._parent[eid] = self._parent[self._parent[eid]]
+            eid = self._parent[eid]
+        return eid
+
+    def _canonicalize(self, node: ENode) -> ENode:
+        return ENode(node.op, tuple(self.find(c) for c in node.children), node.payload)
+
+    def add(self, node: ENode) -> int:
+        cn = self._canonicalize(node)
+        if cn in self._hashcons:
+            return self.find(self._hashcons[cn])
+        eid = len(self._parent)
+        self._parent.append(eid)
+        self._classes[eid] = [cn]
+        self._hashcons[cn] = eid
+        return eid
+
+    def union(self, a: int, b: int, *, rule: str = "") -> int:
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return ra
+        if ra > rb:
+            ra, rb = rb, ra
+        self._parent[rb] = ra
+        self._classes[ra].extend(self._classes.pop(rb))
+        if rule:
+            self._witnesses.append(
+                EquivalenceWitness(kind="weak_bisim", rule=rule, achieved_snr_db=100.0, eps_kl=0.0)
+            )
+        return ra
+
+    def rebuild(self) -> None:
+        """Restore hashcons and congruence invariants until fixpoint."""
+        changed = True
+        while changed:
+            changed = False
+            new_hc: dict[ENode, int] = {}
+            merges: list[tuple[int, int]] = []
+            for cid in list(self._classes.keys()):
+                if self.find(cid) != cid:
+                    continue
+                dedup: list[ENode] = []
+                seen: set[ENode] = set()
+                for nd in self._classes[cid]:
+                    cn = self._canonicalize(nd)
+                    if cn in seen:
+                        continue
+                    seen.add(cn)
+                    dedup.append(cn)
+                    if cn in new_hc and self.find(new_hc[cn]) != cid:
+                        merges.append((new_hc[cn], cid))
+                    else:
+                        new_hc[cn] = cid
+                self._classes[cid] = dedup
+            self._hashcons = new_hc
+            for a, b in merges:
+                if self.find(a) != self.find(b):
+                    self.union(a, b)
+                    changed = True
+
+    def saturate_weak_bisim(self, *, max_iters: int = 8) -> int:
+        """Saturate algebraic monoid, orthogonal cancellation, quant commutation & tau-barrier rules."""
+        iters = 0
+        for iters in range(1, max_iters + 1):
+            pending: list[tuple[int, ENode, str]] = []
+            for cid in list(self._classes.keys()):
+                if self.find(cid) != cid:
+                    continue
+                for nd in list(self._classes[cid]):
+                    # 1. Orthogonal cancellation: H^-1(H(x)) == x
+                    if nd.op == "inv_fwht" and len(nd.children) == 1:
+                        for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                            if cnd.op == "fwht" and len(cnd.children) == 1:
+                                pending.append((cid, ENode("id", (cnd.children[0],)), "egraph:cancel_fwht"))
+                    # 2. Linear AllReduce distributivity (ALG_C0_COMM): Add(AR(a), AR(b)) == AR(Add(a, b))
+                    if nd.op == "add" and len(nd.children) == 2:
+                        la = [n for n in self._classes.get(self.find(nd.children[0]), ()) if n.op == "allreduce"]
+                        lb = [n for n in self._classes.get(self.find(nd.children[1]), ()) if n.op == "allreduce"]
+                        for na in la:
+                            for nb in lb:
+                                if na.payload == nb.payload and len(na.children) == 1 and len(nb.children) == 1:
+                                    s_id = self.add(ENode("add", (na.children[0], nb.children[0])))
+                                    pending.append((cid, ENode("allreduce", (s_id,), na.payload), "egraph:coalesce_ar"))
+                    # 3. Elementwise-Gather commutation: SoftCap(Gather(x)) == Gather(SoftCap(x))
+                    if nd.op == "softcap" and len(nd.children) == 1:
+                        for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                            if cnd.op == "allgather" and len(cnd.children) == 1:
+                                sc_id = self.add(ENode("softcap", (cnd.children[0],), nd.payload))
+                                pending.append((cid, ENode("allgather", (sc_id,), cnd.payload), "egraph:commute_softcap"))
+                    # 4. Row-local Quant-Dispatch commutation: Quant(Dispatch(x)) == Dispatch(Quant(x))
+                    if nd.op == "quant_nvfp4" and len(nd.children) == 1:
+                        for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                            if cnd.op == "ep_dispatch" and len(cnd.children) == 1:
+                                q_id = self.add(ENode("quant_nvfp4", (cnd.children[0],), nd.payload))
+                                pending.append((cid, ENode("ep_dispatch", (q_id,), cnd.payload), "egraph:commute_quant"))
+                    # 5. Weak-bisim tau-barrier elimination: SeqBarrier(a, b, disjoint=True) == Par(a, b)
+                    if nd.op == "seq_barrier" and len(nd.children) == 2:
+                        pdict = dict(nd.payload)
+                        if pdict.get("disjoint_extents") is True:
+                            pending.append((cid, ENode("par", nd.children), "egraph:elim_spurious_barrier"))
+            before = len(self._hashcons) + len(self._witnesses)
+            for cid, rhs, rule in pending:
+                if rhs.op == "id" and len(rhs.children) == 1:
+                    self.union(cid, rhs.children[0], rule=rule)
+                else:
+                    rid = self.add(rhs)
+                    self.union(cid, rid, rule=rule)
+            self.rebuild()
+            if len(self._hashcons) + len(self._witnesses) == before:
+                break
+        return iters
+
+    def extract(self, root_eid: int, cost_fn=None) -> tuple[float, ENode]:
+        """Bottom-up Bellman-Ford cost extraction over the saturated e-graph."""
+        if cost_fn is None:
+            def cost_fn(nd: ENode) -> float:
+                base = {
+                    "allreduce": 100.0,
+                    "allgather": 60.0,
+                    "ep_dispatch": 80.0,
+                    "seq_barrier": 50.0,
+                    "par": 0.5,
+                    "fwht": 12.0,
+                    "inv_fwht": 12.0,
+                    "quant_nvfp4": 8.0,
+                    "softcap": 4.0,
+                    "add": 2.0,
+                }.get(nd.op, 1.0)
+                if nd.op == "ep_dispatch":
+                    # Quantized dispatch moves 3.556x fewer bytes over wire
+                    for c in nd.children:
+                        if any(n.op == "quant_nvfp4" for n in self._classes.get(self.find(c), ())):
+                            base = 22.5
+                return base
+
+        best: dict[int, tuple[float, ENode]] = {}
+        for _ in range(len(self._classes) + 2):
+            changed = False
+            for cid, nodes in self._classes.items():
+                if self.find(cid) != cid:
+                    continue
+                for nd in nodes:
+                    if all(self.find(c) in best for c in nd.children):
+                        c_tot = cost_fn(nd) + sum(best[self.find(c)][0] for c in nd.children)
+                        if cid not in best or c_tot < best[cid][0]:
+                            best[cid] = (c_tot, nd)
+                            changed = True
+            if not changed:
+                break
+        return best[self.find(root_eid)]
+
+    @property
+    def witnesses(self) -> tuple[EquivalenceWitness, ...]:
+        return tuple(self._witnesses)

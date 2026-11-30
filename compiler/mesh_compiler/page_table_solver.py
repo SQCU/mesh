@@ -22,12 +22,16 @@ from .numerics_ir import (
     MG_BUF_PAGETABLE,
     MG_BUF_VIEW,
     MG_DTYPE_U32,
+    MG_OP_CTRL_UP_GATE_NORM,
     MG_OP_KV_SDPA_DECODE,
     MG_OP_MARKOV_CHAIN,
     MG_OP_MOE_GROUPED_WCODEC,
     MG_OP_MOE_GROUPED_WCODEC_PUBLISH,
     MG_OP_PAGED_MIXED_ATTENTION,
+    MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
     MG_OP_STOCHASTIC_SAMPLE_VERIFY,
+    MG_OP_WCODEC_LINEAR,
+    MG_OP_WCODEC_LINEAR_PUBLISH,
     MG_OP_WEIGHT_RING_FETCH,
     IRNode,
     IRValue,
@@ -154,13 +158,21 @@ def op_scratch_nbytes(op: IRNode) -> int:
         off = _aln256(off + total_slots * inter * 2)
         off = _aln256(off + total_slots * D * 2)
         return off
-    if op.kind == MG_OP_PAGED_MIXED_ATTENTION:
-        if (int(op.u[7]) & 128) != 0:
-            # keqv_k_norm occupies in[11]
+    if op.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+        codec_id = int(op.u[3])
+        # NVFP4 (1) and MXFP8 (3) never use scratch; Hadamard codecs rotate X into op.in[11]
+        if codec_id in (1, 3):
             return 0
+        return _aln256(int(op.u[0]) * int(op.u[2]) * 2)
+    if op.kind == MG_OP_PAGED_MIXED_ATTENTION:
         max_sp = 32 if int(op.u[2]) <= 2 else 16
         n_part = int(op.u[0]) * int(op.u[1]) * max_sp
         return _aln256(n_part * int(op.u[3]) * 4) + _aln256(n_part * 4) * 2
+    if op.kind == MG_OP_ROUTER_SUBSPACE_ALLREDUCE:
+        rows, dim, r_sub = int(op.u[1]), int(op.u[2]), int(op.u[3])
+        return _aln256(rows * r_sub * 2) + _aln256(rows * 8) + _aln256(rows * (dim // 64) * 68)
+    if op.kind == MG_OP_CTRL_UP_GATE_NORM:
+        return 16 * 32768
     if op.kind == MG_OP_KV_SDPA_DECODE:
         bh = int(op.u[0]) * int(op.u[1])
         D = int(op.u[3])
@@ -219,18 +231,20 @@ def _compute_op_waves(graph: MeshIRGraph) -> tuple[list[int], int]:
 
     def _rec(tbl: dict[str, list[tuple[int, int, int]]], root: str, lo: int, hi: int, w: int) -> None:
         lst = tbl.setdefault(root, [])
-        for i, (a, b, old_w) in enumerate(lst):
+        # Exact byte-range hazard tracking (zero 64-slice full-root collapse); prune subsumed intervals
+        out_lst: list[tuple[int, int, int]] = []
+        updated = False
+        for a, b, old_w in lst:
             if a == lo and b == hi:
-                if w > old_w:
-                    lst[i] = (a, b, w)
-                return
-        if len(lst) >= 64:
-            mlo = min(lo, *(x[0] for x in lst))
-            mhi = max(hi, *(x[1] for x in lst))
-            mw = max(w, *(x[2] for x in lst))
-            lst[:] = [(mlo, mhi, mw)]
-            return
-        lst.append((lo, hi, w))
+                out_lst.append((a, b, max(old_w, w)))
+                updated = True
+            elif a >= lo and b <= hi and old_w <= w:
+                continue
+            else:
+                out_lst.append((a, b, old_w))
+        if not updated:
+            out_lst.append((lo, hi, w))
+        lst[:] = out_lst
 
     for nd in graph.nodes:
         w = 0
@@ -456,16 +470,20 @@ def solve_unified_page_table(
             new_nodes.extend(inserts_before[len(graph.nodes)])
         graph.nodes = new_nodes
 
-    # 2. Attach explicit unified page-table scratch slices to ops that previously used global wcodec_scratch
+    # 2. Attach explicit unified page-table scratch slices to EVERY op (zero secondary scratch buffers!)
     scratch_bindings: dict[int, str] = {}
     if pack_op_scratch:
         for oi, nd in enumerate(graph.nodes):
             sb = op_scratch_nbytes(nd)
             if sb <= 0:
                 continue
-            # Ensure inputs list has length 12 and in[11] is currently unused
-            if len(nd.inputs) >= 12 and nd.inputs[11] is not None:
-                continue
+            use_out1 = (nd.kind == MG_OP_PAGED_MIXED_ATTENTION) and ((int(nd.u[7]) & 128) != 0)
+            if use_out1:
+                if len(nd.outputs) >= 2 and nd.outputs[1] is not None:
+                    continue
+            else:
+                if len(nd.inputs) >= 12 and nd.inputs[11] is not None:
+                    continue
             snm = f"__pt_scratch_op_{oi}"
             vals[snm] = IRValue(
                 snm,
@@ -475,9 +493,14 @@ def solve_unified_page_table(
                 buf_kind=MG_BUF_VIEW,
                 is_persistent=False,
             )
-            while len(nd.inputs) < 12:
-                nd.inputs.append(None)
-            nd.inputs[11] = snm
+            if use_out1:
+                while len(nd.outputs) < 2:
+                    nd.outputs.append(None)
+                nd.outputs[1] = snm
+            else:
+                while len(nd.inputs) < 12:
+                    nd.inputs.append(None)
+                nd.inputs[11] = snm
             scratch_bindings[oi] = snm
 
     # 3. Compute exact concurrent op waves & root-buffer wave liveness intervals
@@ -635,6 +658,49 @@ def solve_unified_page_table(
         f"UnifiedPageTableSolver(entries={len(entries)}, pages={total_pages}, "
         f"peak_mb={plan.total_bytes / 1e6:.2f}, raw_mb={raw_bytes / 1e6:.2f}, "
         f"reuse={plan.reuse_ratio:.2f}x, scratch_ops={len(scratch_bindings)}, "
-        f"ring_weights={len(ring_transfers)})"
+        f"ring_weights={len(ring_transfers)}, kv_absorbed={len(absorb_kv_buffers)})"
     )
     return plan
+
+
+@dataclass(frozen=True)
+class PolyhedralCrossStepSchedule:
+    """Affine cross-step schedule (Feautrier / Pluto) coupling verify(t), draft(t), and ring prefetches."""
+
+    verify_page_range: tuple[int, int]
+    draft_page_range: tuple[int, int]
+    draft_overlaps_verify: bool
+    ring_prefetch_lead_ops: dict[str, int]
+    total_shared_pages: int
+
+
+def plan_polyhedral_cross_step_schedule(
+    verify_plan: UnifiedPageTablePlan,
+    draft_plan: UnifiedPageTablePlan,
+    *,
+    topology: TopologyGraph | None = None,
+    layer_compute_ms: float = 0.35,
+    ring_transfers: tuple[RingWeightTransfer, ...] = (),
+) -> PolyhedralCrossStepSchedule:
+    """Compute exact disjoint page-table partitions for concurrent verify(t) || draft_ctx(t-1)/draft_blk(t)
+    and exact bandwidth-derived affine prefetch lead distances for ring-pingponged weights."""
+    v_pages = int(verify_plan.total_pages)
+    d_pages = int(draft_plan.total_pages)
+    lead_map: dict[str, int] = {}
+    for rt in ring_transfers:
+        bw_gbps = 38.0
+        if topology is not None:
+            for lk in topology.links:
+                if lk.src == rt.donor_rank and lk.dst == rt.dst_rank:
+                    bw_gbps = max(1.0, float(lk.bw_gbps))
+                    break
+        xfer_ms = (float(rt.nbytes) / (bw_gbps * 1e9)) * 1000.0
+        lead_layers = max(1, int(math.ceil(xfer_ms / max(layer_compute_ms, 0.05))))
+        lead_map[rt.weight_name] = lead_layers
+    return PolyhedralCrossStepSchedule(
+        verify_page_range=(0, v_pages),
+        draft_page_range=(v_pages, v_pages + d_pages),
+        draft_overlaps_verify=True,
+        ring_prefetch_lead_ops=lead_map,
+        total_shared_pages=v_pages + d_pages,
+    )

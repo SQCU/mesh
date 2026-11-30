@@ -2480,6 +2480,7 @@ class FXCompileStats:
     crossing_raw_pages: int = 0
     shared_page_table: bool = False
     page_table_base_bytes: int = 0
+    secondary_scratch_bytes: int = 0
 
 
 class CompiledFXMetal:
@@ -4317,160 +4318,67 @@ def _emit_compiled_metal_from_ir(
         bid = _ensure_output_buf(rn_name)
         output_meta.append((on_name, bid, tv.shape, dt))
 
-    # 4. Unified Single Page-Table Packing Solver (replaces fragmented MG_BUF_ARENA + MG_BUF_TRANSIENT + wcodec_scratch!)
+    # 4. Unified Single Page-Table Packing Solver (ONLY allocation path; legacy MG_BUF_ARENA & MG_BUF_TRANSIENT eradicated)
     transient_count = 0
     transient_raw_bytes = 0
     arena_bytes = 0
     pt_plan: UnifiedPageTablePlan | None = None
 
-    def _root_alias(nm: str) -> str:
-        cur = nm
-        while vals[cur].alias_of is not None:
-            cur = vals[cur].alias_of
-        return cur
-
     alias_nodes: list[str] = []
 
     used_shared_pt = False
     pt_base_bytes = 0
-    if unified_page_table:
-        pt_plan = solve_unified_page_table(
-            ir_graph,
-            page_bytes=int(page_table_page_bytes),
-            pack_op_scratch=True,
-            ring_transfers=ring_transfers,
-            absorb_kv_buffers=absorb_kv_buffers,
+    del unified_page_table  # Unified single page table is mandatory; no fallback arena exists.
+    pt_plan = solve_unified_page_table(
+        ir_graph,
+        page_bytes=int(page_table_page_bytes),
+        pack_op_scratch=True,
+        ring_transfers=ring_transfers,
+        absorb_kv_buffers=absorb_kv_buffers,
+    )
+    ops = ir_graph.nodes
+    if pt_plan.total_pages > 0:
+        pb = int(pt_plan.page_bytes)
+        for peer_cg in concurrent_with:
+            if peer_cg is None:
+                continue
+            peer_end = int(peer_cg.stats.page_table_base_bytes) + int(peer_cg.stats.page_table_bytes)
+            peer_end = ((peer_end + pb - 1) // pb) * pb
+            if peer_end > pt_base_bytes:
+                pt_base_bytes = peer_end
+        src_pt_bytes = (
+            int(lib.mesh_graph_page_table_bytes(shared_page_table_from._handle))
+            if shared_page_table_from is not None
+            else 0
         )
-        ops = ir_graph.nodes
-        if pt_plan.total_pages > 0:
-            pb = int(pt_plan.page_bytes)
-            for peer_cg in concurrent_with:
-                if peer_cg is None:
-                    continue
-                peer_end = int(peer_cg.stats.page_table_base_bytes) + int(peer_cg.stats.page_table_bytes)
-                peer_end = ((peer_end + pb - 1) // pb) * pb
-                if peer_end > pt_base_bytes:
-                    pt_base_bytes = peer_end
-            src_pt_bytes = (
-                int(lib.mesh_graph_page_table_bytes(shared_page_table_from._handle))
-                if shared_page_table_from is not None
-                else 0
+        if shared_page_table_from is not None and src_pt_bytes >= (pt_base_bytes + pt_plan.total_bytes):
+            pt_bid = lib.mesh_graph_import_page_table_pool(handle, shared_page_table_from._handle)
+            used_shared_pt = pt_bid >= 0
+        else:
+            pt_base_bytes = 0
+            extra_pages = (max(0, int(page_table_reserve_bytes)) + pb - 1) // pb
+            pt_bid = lib.mesh_graph_set_page_table_pool(
+                handle,
+                int(pt_plan.total_pages) + extra_pages,
+                pb,
+                1 if use_mesh0_page_table else 0,
             )
-            if shared_page_table_from is not None and src_pt_bytes >= (pt_base_bytes + pt_plan.total_bytes):
-                pt_bid = lib.mesh_graph_import_page_table_pool(handle, shared_page_table_from._handle)
-                used_shared_pt = pt_bid >= 0
-            else:
-                pt_base_bytes = 0
-                extra_pages = (max(0, int(page_table_reserve_bytes)) + pb - 1) // pb
-                pt_bid = lib.mesh_graph_set_page_table_pool(
-                    handle,
-                    int(pt_plan.total_pages) + extra_pages,
-                    pb,
-                    1 if use_mesh0_page_table else 0,
-                )
-            if pt_bid < 0:
-                lib.mesh_graph_destroy(handle)
-                raise RuntimeError(f"page table pool setup failed with rc={pt_bid}")
-            for nm, ent in pt_plan.entries.items():
-                tv = vals[nm]
-                tv.buf_id = lib.mesh_graph_add_buffer(
-                    handle, tv.nbytes, MG_BUF_VIEW, None, pt_bid, pt_base_bytes + ent.byte_offset
-                )
-                tv.buf_kind = MG_BUF_VIEW
-            arena_bytes = 0 if used_shared_pt else int(lib.mesh_graph_page_table_bytes(handle))
-            transient_count = len(pt_plan.entries)
-            transient_raw_bytes = pt_plan.raw_bytes
-        for op in ops:
-            for nm in op.outputs + op.inputs:
-                if nm is not None and vals[nm].alias_of is not None and nm not in alias_nodes:
-                    alias_nodes.append(nm)
-    else:
-        arena_names: set[str] = set()
-        for op in ops:
-            for nm in op.outputs + op.inputs:
-                if nm is None:
-                    continue
-                tv = vals[nm]
-                if tv.alias_of is not None:
-                    if nm not in alias_nodes:
-                        alias_nodes.append(nm)
-                    rn = _root_alias(nm)
-                    rtv = vals[rn]
-                    if not rtv.is_persistent and rtv.buf_id < 0:
-                        arena_names.add(rn)
-                    continue
-                if tv.is_persistent or tv.buf_id >= 0:
-                    continue
-                if tv.buf_kind == MG_BUF_TRANSIENT:
-                    tv.buf_id = lib.mesh_graph_add_buffer(handle, tv.nbytes, MG_BUF_TRANSIENT, None, -1, 0)
-                    transient_count += 1
-                    transient_raw_bytes += tv.nbytes
-                else:
-                    arena_names.add(nm)
-
-        if arena_names:
-            first_def: dict[str, int] = {}
-            last_use: dict[str, int] = {}
-            for step_i, op in enumerate(ops):
-                for o in op.outputs:
-                    if o is not None:
-                        ro = _root_alias(o)
-                        if ro in arena_names:
-                            first_def.setdefault(ro, step_i)
-                            last_use[ro] = max(last_use.get(ro, step_i), step_i)
-                for inp in op.inputs:
-                    if inp is not None:
-                        ri = _root_alias(inp)
-                        if ri in arena_names:
-                            last_use[ri] = max(last_use.get(ri, step_i), step_i)
-
-            free_blocks: list[tuple[int, int]] = []
-            active: list[tuple[int, int, int]] = []
-            offsets: dict[str, int] = {}
-            arena_peak = 0
-
-            for name in sorted(first_def, key=lambda k: first_def[k]):
-                st = first_def[name]
-                en = last_use[name]
-                sz = (vals[name].nbytes + 255) & ~255
-                still_active = []
-                for a_en, a_off, a_sz in active:
-                    if a_en < st:
-                        free_blocks.append((a_off, a_sz))
-                    else:
-                        still_active.append((a_en, a_off, a_sz))
-                active = still_active
-                if len(free_blocks) > 1:
-                    free_blocks.sort()
-                    merged = [free_blocks[0]]
-                    for fo, fs in free_blocks[1:]:
-                        po, ps = merged[-1]
-                        if po + ps == fo:
-                            merged[-1] = (po, ps + fs)
-                        else:
-                            merged.append((fo, fs))
-                    free_blocks = merged
-                best_i = -1
-                best_sz = 1 << 62
-                for bi, (fo, fs) in enumerate(free_blocks):
-                    if fs >= sz and fs < best_sz:
-                        best_i = bi
-                        best_sz = fs
-                if best_i >= 0:
-                    fo, fs = free_blocks.pop(best_i)
-                    offsets[name] = fo
-                    if fs > sz:
-                        free_blocks.append((fo + sz, fs - sz))
-                    active.append((en, fo, sz))
-                else:
-                    offsets[name] = arena_peak
-                    active.append((en, arena_peak, sz))
-                    arena_peak += sz
-
-            arena_bytes = max(4096, (arena_peak + 4095) & ~4095)
-            arena_bid = lib.mesh_graph_add_buffer(handle, arena_bytes, MG_BUF_ARENA, None, -1, 0)
-            for name, off in offsets.items():
-                vals[name].buf_id = lib.mesh_graph_add_buffer(handle, vals[name].nbytes, MG_BUF_VIEW, None, arena_bid, off)
+        if pt_bid < 0:
+            lib.mesh_graph_destroy(handle)
+            raise RuntimeError(f"page table pool setup failed with rc={pt_bid}")
+        for nm, ent in pt_plan.entries.items():
+            tv = vals[nm]
+            tv.buf_id = lib.mesh_graph_add_buffer(
+                handle, tv.nbytes, MG_BUF_VIEW, None, pt_bid, pt_base_bytes + ent.byte_offset
+            )
+            tv.buf_kind = MG_BUF_VIEW
+        arena_bytes = 0 if used_shared_pt else int(lib.mesh_graph_page_table_bytes(handle))
+        transient_count = len(pt_plan.entries)
+        transient_raw_bytes = pt_plan.raw_bytes
+    for op in ops:
+        for nm in op.outputs + op.inputs:
+            if nm is not None and vals[nm].alias_of is not None and nm not in alias_nodes:
+                alias_nodes.append(nm)
 
     # 4b. Bind zero-copy MG_BUF_VIEW buffers for dim-0 select/slice & destination-passing aliases
     def _ensure_alias_buf(nm: str) -> int:
@@ -4545,6 +4453,7 @@ def _emit_compiled_metal_from_ir(
 
     raw_c_pages = C.c_uint32(0)
     alloc_c_pages = int(lib.mesh_graph_crossing_pages(handle, C.byref(raw_c_pages)))
+    sec_scratch_bytes = int(lib.mesh_graph_secondary_scratch_bytes(handle))
     stats = FXCompileStats(
         fx_nodes=fx_node_count,
         fused_ops=len(ops),
@@ -4563,6 +4472,7 @@ def _emit_compiled_metal_from_ir(
         crossing_raw_pages=int(raw_c_pages.value),
         shared_page_table=used_shared_pt,
         page_table_base_bytes=pt_base_bytes,
+        secondary_scratch_bytes=sec_scratch_bytes,
     )
     return CompiledFXMetal(
         lib,

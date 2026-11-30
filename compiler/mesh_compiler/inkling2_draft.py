@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes as _C
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -3077,6 +3078,94 @@ class DistributedSpecCoord:
             self._sock = None
 
 
+class _MeshSpecBucketDesc(_C.Structure):
+    _fields_ = [
+        ("ver_len", _C.c_uint32),
+        ("cg_ver", _C.c_void_p),
+        ("buf_tok", _C.c_int32),
+        ("buf_slot_mapping", _C.c_int32),
+        ("buf_seq_lens", _C.c_int32),
+        ("buf_q_positions", _C.c_int32),
+        ("buf_tree_parent", _C.c_int32),
+        ("buf_pos", _C.c_int32),
+        ("buf_anchor_pos", _C.c_int32),
+        ("buf_stats", _C.c_int32),
+        ("buf_draft_probs", _C.c_int32),
+        ("buf_temp", _C.c_int32),
+        ("buf_out_acc_slots", _C.c_int32),
+        ("buf_out_taps", _C.c_int32),
+    ]
+
+
+class _MeshSpecSessionCfg(_C.Structure):
+    _fields_ = [
+        ("cg_dec", _C.c_void_p),
+        ("dec_buf_tok", _C.c_int32),
+        ("dec_buf_slot_mapping", _C.c_int32),
+        ("dec_buf_seq_lens", _C.c_int32),
+        ("dec_buf_out_logits", _C.c_int32),
+        ("dec_buf_out_taps", _C.c_int32),
+        ("dec_buf_kv_pools", _C.c_int32),
+        ("dec_buf_k_conv", _C.c_int32),
+        ("dec_buf_v_conv", _C.c_int32),
+        ("dec_buf_attn_conv", _C.c_int32),
+        ("dec_buf_mlp_conv", _C.c_int32),
+        ("num_buckets", _C.c_uint32),
+        ("buckets", _MeshSpecBucketDesc * 4),
+        ("cg_draft_ctx1", _C.c_void_p),
+        ("ctx1_buf_taps", _C.c_int32),
+        ("ctx1_buf_pos", _C.c_int32),
+        ("ctx1_buf_f_rnn", _C.c_int32),
+        ("cg_draft_ctxc", _C.c_void_p),
+        ("ctxc_buf_taps", _C.c_int32),
+        ("ctxc_buf_pos", _C.c_int32),
+        ("ctxc_buf_f_rnn", _C.c_int32),
+        ("draft_ctx_chunk", _C.c_uint32),
+        ("draft_ctx_k_global", _C.c_int32),
+        ("draft_ctx_v_global", _C.c_int32),
+        ("draft_ctx_k_local", _C.c_int32),
+        ("draft_ctx_v_local", _C.c_int32),
+        ("cg_draft_blk", _C.c_void_p),
+        ("blk_buf_anchor_tok", _C.c_int32),
+        ("blk_buf_pos", _C.c_int32),
+        ("blk_buf_kv_end_pos", _C.c_int32),
+        ("blk_buf_f_rnn", _C.c_int32),
+        ("blk_buf_active_k", _C.c_int32),
+        ("blk_buf_temp", _C.c_int32),
+        ("blk_buf_out_toks", _C.c_int32),
+        ("blk_buf_out_top8", _C.c_int32),
+        ("blk_buf_out_probs", _C.c_int32),
+        ("draft_tree_lanes", _C.c_uint32),
+        ("draft_k_max", _C.c_uint32),
+        ("vocab_size", _C.c_uint32),
+        ("hidden_size", _C.c_uint32),
+        ("n_taps", _C.c_uint32),
+        ("num_visits", _C.c_uint32),
+        ("page_size", _C.c_uint32),
+        ("n_kv_local", _C.c_uint32),
+        ("head_dim", _C.c_uint32),
+        ("max_seq_len", _C.c_uint32),
+        ("ak_verify_ratio", _C.c_float * 4),
+        ("ak_draft_base_ms", _C.c_float),
+        ("ak_draft_step_ms", _C.c_float),
+    ]
+
+
+class _MeshSpecGenStats(_C.Structure):
+    _fields_ = [
+        ("num_generated", _C.c_uint32),
+        ("verify_steps", _C.c_uint32),
+        ("total_accepted", _C.c_uint32),
+        ("tree_steps", _C.c_uint32),
+        ("tree_branch_wins", _C.c_uint32),
+        ("finish_reason", _C.c_uint32),
+        ("prefill_ms", _C.c_double),
+        ("decode_wall_ms", _C.c_double),
+        ("draft_ms", _C.c_double),
+        ("verify_ms", _C.c_double),
+    ]
+
+
 class Inkling2SpeculativeRunner:
     """Speculative decode runner pairing compiled Metal 4 Inkling-2 target + DSpark/DFly2 draft + mandatory Adaptive-K."""
 
@@ -3095,8 +3184,8 @@ class Inkling2SpeculativeRunner:
         self.bundle = bundle
         self.cfg: Inkling2CompiledConfig = bundle["config"]
         self.coord = coord
-        self.rank = coord.rank if coord is not None else 0
-        self.world_size = coord.world_size if coord is not None else 1
+        self.rank = coord.rank if coord is not None else int(bundle.get("rank", 0))
+        self.world_size = coord.world_size if coord is not None else int(bundle.get("world_size", 1))
         self.draft = draft
         self.is_dfly2 = isinstance(draft, Inkling2DFly2Draft)
         self.is_compiled_mtp = isinstance(draft, Inkling2MTPDrafter)
@@ -3162,6 +3251,133 @@ class Inkling2SpeculativeRunner:
             )
             if self.draft.markov_head is not None and self.draft.markov_head.fold_weight is None:
                 self.draft.markov_head.fold(self.unembed_w[: self.cfg.vocab_size])
+
+        # Create GIL-free native C++20/Metal/mesh0 speculative decode session (zero Python, zero TCP!)
+        self._native_session: int | None = None
+        self._native_lib: Any = None
+        self._native_max_seq: int = int(bundle.get("max_seq_len", 512))
+        if (
+            self.verify_in_cb
+            and self.online_trainer is None
+            and self.gpu_tau
+            and len(self.verify_buckets) <= 4
+            and (
+                self.rank > 0
+                or (
+                    self.is_compiled_mtp
+                    and isinstance(self.draft, Inkling2MTPDrafter)
+                    and self.draft.markov_on_metal
+                    and self.draft.return_top8_probs
+                    and len(self.draft.block_step._output_meta) > 3
+                )
+            )
+        ):
+            self._init_native_session(bw_model)
+
+    def _init_native_session(self, bw_model: MoEBandwidthModel) -> None:
+        cg_dec = self.bundle["decode"]
+        lib = cg_dec._lib
+        if not hasattr(lib, "mesh_spec_session_create"):
+            return
+
+        def _sbid(cg: CompiledFXMetal, nm: str) -> int:
+            return int(cg._state_meta[nm][0]) if nm in cg._state_meta else -1
+
+        def _obid(cg: CompiledFXMetal, idx: int) -> int:
+            return int(cg._output_meta[idx][0]) if idx < len(cg._output_meta) else -1
+
+        cfg_s = _MeshSpecSessionCfg()
+        cfg_s.cg_dec = cg_dec._handle
+        cfg_s.dec_buf_tok = _sbid(cg_dec, "tok")
+        cfg_s.dec_buf_slot_mapping = _sbid(cg_dec, "slot_mapping")
+        cfg_s.dec_buf_seq_lens = _sbid(cg_dec, "seq_lens")
+        cfg_s.dec_buf_out_logits = _obid(cg_dec, 0)
+        cfg_s.dec_buf_out_taps = _obid(cg_dec, 1)
+        cfg_s.dec_buf_kv_pools = _sbid(cg_dec, "kv_pools")
+        cfg_s.dec_buf_k_conv = _sbid(cg_dec, "k_conv_states")
+        cfg_s.dec_buf_v_conv = _sbid(cg_dec, "v_conv_states")
+        cfg_s.dec_buf_attn_conv = _sbid(cg_dec, "attn_conv_states")
+        cfg_s.dec_buf_mlp_conv = _sbid(cg_dec, "mlp_conv_states")
+
+        cfg_s.num_buckets = len(self.verify_lens)
+        base_ver_b = max(bw_model.verify_bytes(1), 1.0)
+        for bi, vl in enumerate(self.verify_lens[:4]):
+            cg_v = self.verify_buckets[vl]
+            bk = cfg_s.buckets[bi]
+            bk.ver_len = int(vl)
+            bk.cg_ver = cg_v._handle
+            bk.buf_tok = _sbid(cg_v, "tok")
+            bk.buf_slot_mapping = _sbid(cg_v, "slot_mapping")
+            bk.buf_seq_lens = _sbid(cg_v, "seq_lens")
+            bk.buf_q_positions = _sbid(cg_v, "q_positions")
+            bk.buf_tree_parent = _sbid(cg_v, "tree_parent")
+            bk.buf_pos = _sbid(cg_v, "pos_buf")
+            bk.buf_anchor_pos = _sbid(cg_v, "anchor_pos_buf")
+            bk.buf_stats = _sbid(cg_v, "stats_buf")
+            bk.buf_draft_probs = _sbid(cg_v, "draft_probs")
+            bk.buf_temp = _sbid(cg_v, "temp_buf")
+            bk.buf_out_acc_slots = _obid(cg_v, 1)
+            bk.buf_out_taps = _obid(cg_v, 2)
+            cfg_s.ak_verify_ratio[bi] = float(bw_model.verify_bytes(int(vl)) / base_ver_b)
+
+        if self.rank == 0 and isinstance(self.draft, Inkling2MTPDrafter):
+            c1 = self.draft.ctx_step
+            cc = self.draft.ctx_chunk_step
+            bl = self.draft.block_step
+            cfg_s.cg_draft_ctx1 = c1._handle
+            cfg_s.ctx1_buf_taps = _sbid(c1, "tap_states")
+            cfg_s.ctx1_buf_pos = _sbid(c1, "ctx_pos")
+            cfg_s.ctx1_buf_f_rnn = _obid(c1, 0)
+            cfg_s.draft_ctx_k_global = _sbid(c1, "k_caches")
+            cfg_s.draft_ctx_v_global = _sbid(c1, "v_caches")
+            cfg_s.draft_ctx_k_local = _sbid(c1, "k_local_caches")
+            cfg_s.draft_ctx_v_local = _sbid(c1, "v_local_caches")
+            if cc is not None:
+                cfg_s.cg_draft_ctxc = cc._handle
+                cfg_s.ctxc_buf_taps = _sbid(cc, "tap_states")
+                cfg_s.ctxc_buf_pos = _sbid(cc, "ctx_pos")
+                cfg_s.ctxc_buf_f_rnn = _obid(cc, 0)
+                cfg_s.draft_ctx_chunk = int(self.draft.ctx_chunk)
+            cfg_s.cg_draft_blk = bl._handle
+            cfg_s.blk_buf_anchor_tok = _sbid(bl, "anchor_tok")
+            cfg_s.blk_buf_pos = _sbid(bl, "pos")
+            cfg_s.blk_buf_kv_end_pos = _sbid(bl, "kv_end_pos")
+            cfg_s.blk_buf_f_rnn = _sbid(bl, "f_rnn")
+            cfg_s.blk_buf_active_k = _sbid(bl, "active_k")
+            cfg_s.blk_buf_temp = _sbid(bl, "temp_buf")
+            cfg_s.blk_buf_out_toks = _obid(bl, 0)
+            cfg_s.blk_buf_out_top8 = _obid(bl, 1)
+            cfg_s.blk_buf_out_probs = _obid(bl, 3)
+            cfg_s.draft_tree_lanes = int(self.draft.tree_lanes)
+            cfg_s.draft_k_max = int(self.draft.eff_block_size - 1)
+            self._native_max_seq = min(self._native_max_seq, int(self.draft.max_seq))
+
+        cfg_s.vocab_size = int(self.cfg.vocab_size)
+        cfg_s.hidden_size = int(self.cfg.hidden_size)
+        cfg_s.n_taps = int(self.n_taps)
+        cfg_s.num_visits = int(self.cfg.num_layer_visits)
+        cfg_s.page_size = int(self.page_size)
+        cfg_s.n_kv_local = int(self.n_kv_local)
+        cfg_s.head_dim = int(self.cfg.head_dim)
+        cfg_s.max_seq_len = int(self._native_max_seq)
+        cfg_s.ak_draft_base_ms = 2.0
+        cfg_s.ak_draft_step_ms = 0.22
+
+        sess = lib.mesh_spec_session_create(_C.byref(cfg_s))
+        if sess:
+            self._native_session = int(sess)
+            self._native_lib = lib
+
+    def close(self) -> None:
+        if self._native_session is not None and self._native_lib is not None:
+            self._native_lib.mesh_spec_session_destroy(_C.c_void_p(self._native_session))
+            self._native_session = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _ensure_tap_ring_capacity(self, required_len: int) -> None:
         if self._tap_ring is None:
@@ -4248,7 +4464,58 @@ class Inkling2SpeculativeRunner:
         eos_token_ids: set[int] | tuple[int, ...] | None = None,
         fixed_k: int | None = None,
         enable_tree_spec: bool = True,
+        use_native: bool = True,
     ) -> dict[str, Any]:
+        if (
+            use_native
+            and self._native_session is not None
+            and self._native_lib is not None
+            and temperature <= 0.0
+            and (len(prompt_ids) + int(max_new_tokens) + self.max_verify_len) <= self._native_max_seq
+        ):
+            n_p = len(prompt_ids)
+            p_arr = (_C.c_int32 * n_p)(*[int(x) for x in prompt_ids])
+            eos_list = [int(x) for x in eos_token_ids] if eos_token_ids else []
+            n_e = len(eos_list)
+            e_arr = (_C.c_int32 * max(1, n_e))(*eos_list) if n_e > 0 else None
+            out_arr = (_C.c_int32 * int(max_new_tokens))()
+            st = _MeshSpecGenStats()
+            rc = int(
+                self._native_lib.mesh_spec_session_generate(
+                    _C.c_void_p(self._native_session),
+                    p_arr,
+                    int(n_p),
+                    int(max_new_tokens),
+                    float(max(0.0, temperature)),
+                    -1 if fixed_k is None else int(fixed_k),
+                    1 if enable_tree_spec else 0,
+                    e_arr,
+                    int(n_e),
+                    out_arr,
+                    _C.byref(st),
+                )
+            )
+            if rc != 0:
+                raise RuntimeError(f"mesh_spec_session_generate failed with rc={rc}")
+            toks = [int(out_arr[i]) for i in range(int(st.num_generated))]
+            mean_tau = float(st.total_accepted) / max(int(st.verify_steps), 1)
+            return {
+                "new_tokens": toks,
+                "tokens": toks,
+                "prefill_ms": float(st.prefill_ms),
+                "decode_wall_ms": float(st.decode_wall_ms),
+                "draft_ms": float(st.draft_ms),
+                "verify_ms": float(st.verify_ms),
+                "verify_steps": int(st.verify_steps),
+                "mean_accept_tau": mean_tau,
+                "tokens_per_step": 1.0 + mean_tau,
+                "tok_per_s": len(toks) / max(float(st.decode_wall_ms) / 1000.0, 1e-6),
+                "tree_steps": int(st.tree_steps),
+                "tree_branch_wins": int(st.tree_branch_wins),
+                "finished": True,
+                "finish_reason": "stop" if int(st.finish_reason) == 1 else "length",
+                "native_gil_free": True,
+            }
         last: dict[str, Any] | None = None
         for chunk in self.stream_generate(
             prompt_ids,

@@ -275,6 +275,64 @@ static inline uint32_t mg_act_wire_block_bytes(uint32_t codec_id) {
   }
 }
 
+struct alignas(64) MgSpecCtrlPage {
+  int32_t  done;
+  int32_t  pos;
+  int32_t  step_ver_len;
+  uint32_t flags;        // bit 0 = use_in_cb, bit 1 = is_tree
+  uint32_t tree_mask_lo;
+  uint32_t tree_mask_hi;
+  float    temperature;
+  int32_t  k_verify;
+  int32_t  block_toks[8];
+  int32_t  tree_parent[8];
+  int32_t  tree_depths[8];
+  float    draft_probs[8];
+  int32_t  _pad[24];
+};
+static_assert(sizeof(MgSpecCtrlPage) == 256, "MgSpecCtrlPage must be 256 bytes");
+
+struct MgSpecTreePlanDesc {
+  int32_t  anchor_tok;
+  int32_t  pos;
+  uint32_t b_lanes;
+  uint32_t k_max;
+  uint32_t k_draft;
+  uint32_t k_verify_lin;
+  uint32_t rem;
+  uint32_t bucket_mask;     // bit v set if verify_v exists (e.g. (1<<3)|(1<<5)|(1<<8))
+  uint32_t enable_tree;
+  uint32_t use_in_cb;
+  float    temperature;
+  float    branch_p1_thresh;
+  float    branch_p2_min;
+  float    flat_p12_thresh;
+};
+
+struct MgKvTreeCompactDesc {
+  uint32_t num_visits;
+  uint32_t page_size;
+  uint32_t n_kv_local;
+  uint32_t stride_slot_bytes;
+  uint32_t page_bytes;
+  uint32_t side_bytes;
+  uint32_t pos;
+  uint32_t n_acc_plus_1;
+  int32_t  acc_slots[8];
+};
+
+struct MgTapRingCommitDesc {
+  uint32_t n_taps;
+  uint32_t ver_len;
+  uint32_t hidden_size;
+  uint32_t ring_cap;
+  uint32_t dst_pos;
+  uint32_t n_commit;
+  uint32_t _pad0;
+  uint32_t _pad1;
+  int32_t  acc_slots[8];
+};
+
 static inline std::string mesh_kvcodec_metal_source() {
   std::string s;
   s.reserve(56000);
@@ -508,6 +566,63 @@ struct MgSpecVerifyDesc {
   uint  flags;
   float temperature;
   uint  _pad0;
+};
+
+struct MgSpecCtrlPage {
+  int   done;
+  int   pos;
+  int   step_ver_len;
+  uint  flags;
+  uint  tree_mask_lo;
+  uint  tree_mask_hi;
+  float temperature;
+  int   k_verify;
+  int   block_toks[8];
+  int   tree_parent[8];
+  int   tree_depths[8];
+  float draft_probs[8];
+  int   _pad[24];
+};
+
+struct MgSpecTreePlanDesc {
+  int   anchor_tok;
+  int   pos;
+  uint  b_lanes;
+  uint  k_max;
+  uint  k_draft;
+  uint  k_verify_lin;
+  uint  rem;
+  uint  bucket_mask;
+  uint  enable_tree;
+  uint  use_in_cb;
+  float temperature;
+  float branch_p1_thresh;
+  float branch_p2_min;
+  float flat_p12_thresh;
+};
+
+struct MgKvTreeCompactDesc {
+  uint num_visits;
+  uint page_size;
+  uint n_kv_local;
+  uint stride_slot_bytes;
+  uint page_bytes;
+  uint side_bytes;
+  uint pos;
+  uint n_acc_plus_1;
+  int  acc_slots[8];
+};
+
+struct MgTapRingCommitDesc {
+  uint n_taps;
+  uint ver_len;
+  uint hidden_size;
+  uint ring_cap;
+  uint dst_pos;
+  uint n_commit;
+  uint _pad0;
+  uint _pad1;
+  int  acc_slots[8];
 };
 
 // ---- Shared SIMD, Math, Bit-Pack & PRNG Primitives ----
@@ -4442,6 +4557,202 @@ inline float mg_load_logit(const device uchar* buf, ulong idx, bool is_f32) {
   for (uint k = 0u; k < d.elem_bytes; ++k) {
     dst[doff + k] = src[soff + k];
   }
+}
+
+// GPU-driven reactive speculative tree & linear block planner (zero Python, zero host .item()!).
+[[kernel]] void mg_spec_tree_plan(
+    const device int* tree_toks         [[buffer(0)]], // [B_lanes, K_max]
+    const device int* tree_top8         [[buffer(1)]], // [B_lanes, K_max, 8]
+    const device float* tree_probs      [[buffer(2)]], // [B_lanes, K_max, 8]
+    device MgSpecCtrlPage* ctrl         [[buffer(3)]], // [1] 256B control page
+    constant MgSpecTreePlanDesc& d      [[buffer(4)]],
+    uint tid                            [[thread_position_in_grid]]) {
+  if (tid != 0u) return;
+
+  ctrl->done = 0;
+  ctrl->pos = d.pos;
+  ctrl->temperature = d.temperature;
+  ctrl->tree_mask_lo = 0u;
+  ctrl->tree_mask_hi = 0u;
+  for (uint i = 0u; i < 8u; ++i) {
+    ctrl->block_toks[i] = 0;
+    ctrl->tree_parent[i] = int(i) - 1;
+    ctrl->tree_depths[i] = int(i);
+    ctrl->draft_probs[i] = 1.0f;
+  }
+
+  bool built_tree = false;
+  if (d.enable_tree != 0u && d.temperature <= 0.0f && d.k_draft >= 2u && d.b_lanes >= 2u && d.rem >= 2u) {
+    float p1_0 = tree_probs[0];
+    float p2_0 = tree_probs[1];
+    if (p1_0 < d.branch_p1_thresh && p2_0 >= d.branch_p2_min) {
+      uint target_len = 0u;
+      if ((p1_0 + p2_0) < d.flat_p12_thresh && ((d.bucket_mask >> 8u) & 1u) != 0u && d.k_draft >= 3u) {
+        target_len = 8u;
+      } else if (((d.bucket_mask >> 5u) & 1u) != 0u) {
+        target_len = 5u;
+      } else if (((d.bucket_mask >> 8u) & 1u) != 0u) {
+        target_len = 8u;
+      }
+      if (target_len >= 4u) {
+        int toks[8];
+        int parents[8];
+        int depths[8];
+        toks[0] = d.anchor_tok;
+        parents[0] = -1;
+        depths[0] = 0;
+        uint n_toks = 1u;
+
+        // Candidate list (max 32 candidates; exact priority selection by max cum_p, min depth)
+        float c_prob[32];
+        int   c_depth[32];
+        int   c_tok[32];
+        int   c_parent[32];
+        int   c_lane[32];
+        int   c_step[32];
+        uint  c_used[32];
+        uint  n_cand = 0u;
+
+        auto push_c = [&](float cp, int dp, int tk, int ps, int ln, int st) {
+          if (tk < 0 || cp <= 1e-4f || n_cand >= 32u) return;
+          for (uint j = 0u; j < n_cand; ++j) {
+            if (c_parent[j] == ps && c_tok[j] == tk) return;
+          }
+          c_prob[n_cand] = cp;
+          c_depth[n_cand] = dp;
+          c_tok[n_cand] = tk;
+          c_parent[n_cand] = ps;
+          c_lane[n_cand] = ln;
+          c_step[n_cand] = st;
+          c_used[n_cand] = 0u;
+          n_cand++;
+        };
+
+        uint seed_r = min(3u, d.b_lanes);
+        for (uint r = 0u; r < seed_r; ++r) {
+          push_c(tree_probs[r], 1, tree_top8[r], 0, int(r), 0);
+        }
+        if (tree_probs[3] >= 0.08f) {
+          push_c(tree_probs[3], 1, tree_top8[3], 0, -1, 0);
+        }
+
+        while (n_toks < target_len) {
+          int best = -1;
+          for (uint j = 0u; j < n_cand; ++j) {
+            if (c_used[j] != 0u) continue;
+            if (best < 0 || c_prob[j] > c_prob[best] ||
+                (c_prob[j] == c_prob[best] && c_depth[j] < c_depth[best])) {
+              best = int(j);
+            }
+          }
+          if (best < 0) break;
+          c_used[best] = 1u;
+          uint cur_slot = n_toks++;
+          toks[cur_slot] = c_tok[best];
+          parents[cur_slot] = c_parent[best];
+          depths[cur_slot] = c_depth[best];
+          float cum_p = c_prob[best];
+          int ln = c_lane[best];
+          uint nxt_s = uint(c_step[best] + 1);
+          if (ln >= 0 && nxt_s < d.k_draft) {
+            uint base8 = (uint(ln) * d.k_max + nxt_s) * 8u;
+            float p_next0 = tree_probs[base8 + 0u];
+            int tok_next0 = tree_toks[uint(ln) * d.k_max + nxt_s];
+            push_c(cum_p * p_next0, depths[cur_slot] + 1, tok_next0, int(cur_slot), ln, int(nxt_s));
+            float p_next1 = tree_probs[base8 + 1u];
+            int tok_next1 = tree_top8[base8 + 1u];
+            if (p_next1 >= 0.12f && tok_next1 != tok_next0) {
+              push_c(cum_p * p_next1, depths[cur_slot] + 1, tok_next1, int(cur_slot), -1, int(nxt_s));
+            }
+          }
+        }
+
+        bool has_branch = false;
+        for (uint i = 0u; i < n_toks; ++i) {
+          if (parents[i] != int(i) - 1) has_branch = true;
+        }
+        if (n_toks == target_len && has_branch) {
+          uint mlo = 0u, mhi = 0u;
+          for (uint i = 0u; i < n_toks; ++i) {
+            ctrl->block_toks[i] = toks[i];
+            ctrl->tree_parent[i] = parents[i];
+            ctrl->tree_depths[i] = depths[i];
+            int cur = int(i);
+            while (cur >= 0) {
+              uint bit = i * 8u + uint(cur);
+              if (bit < 32u) mlo |= (1u << bit);
+              else mhi |= (1u << (bit - 32u));
+              cur = parents[cur];
+            }
+          }
+          ctrl->step_ver_len = int(n_toks);
+          ctrl->k_verify = int(n_toks) - 1;
+          ctrl->tree_mask_lo = mlo;
+          ctrl->tree_mask_hi = mhi;
+          ctrl->flags = (d.use_in_cb ? 1u : 0u) | 2u;
+          built_tree = true;
+        }
+      }
+    }
+  }
+
+  if (!built_tree) {
+    uint kv = min(d.k_verify_lin, d.k_draft);
+    uint vl = (kv == 0u) ? 1u : (kv + 1u);
+    ctrl->step_ver_len = int(vl);
+    ctrl->k_verify = int(kv);
+    ctrl->block_toks[0] = d.anchor_tok;
+    for (uint i = 0u; i < kv; ++i) {
+      ctrl->block_toks[i + 1u] = tree_toks[i];
+      ctrl->draft_probs[i] = (d.temperature > 0.0f) ? tree_probs[i * 8u] : 1.0f;
+    }
+    ctrl->flags = (vl > 1u && d.use_in_cb != 0u) ? 1u : 0u;
+  }
+}
+
+// GPU in-place KV cache compaction when a non-linear tree branch wins (zero host copy!).
+[[kernel]] void mg_kv_tree_compact(
+    device uchar* kv_pools              [[buffer(0)]], // [num_visits, 2 * side_bytes]
+    constant MgKvTreeCompactDesc& d     [[buffer(1)]],
+    uint3 gid                           [[thread_position_in_grid]]) {
+  // grid = (stride_slot_bytes / 4, n_kv_local * 2, num_visits)
+  uint w = gid.x;
+  uint w_count = d.stride_slot_bytes >> 2;
+  if (w >= w_count) return;
+  uint hs = gid.y;
+  uint side = hs / d.n_kv_local;
+  uint h = hs % d.n_kv_local;
+  uint vis = gid.z;
+  if (side >= 2u || vis >= d.num_visits) return;
+
+  ulong vbase = ulong(vis) * (ulong(d.side_bytes) * 2ul) + ulong(side) * ulong(d.side_bytes);
+  for (uint k = 1u; k < d.n_acc_plus_1; ++k) {
+    int s = d.acc_slots[k];
+    if (s == int(k) || s < 0) continue;
+    uint src_t = d.pos + uint(s);
+    uint dst_t = d.pos + k;
+    uint sp = src_t / d.page_size, ss = src_t % d.page_size;
+    uint dp = dst_t / d.page_size, ds = dst_t % d.page_size;
+    ulong soff = vbase + ulong(sp) * ulong(d.page_bytes) + ulong(h * d.page_size + ss) * ulong(d.stride_slot_bytes) + ulong(w) * 4ul;
+    ulong doff = vbase + ulong(dp) * ulong(d.page_bytes) + ulong(h * d.page_size + ds) * ulong(d.stride_slot_bytes) + ulong(w) * 4ul;
+    *reinterpret_cast<device uint*>(kv_pools + doff) = *reinterpret_cast<const device uint*>(kv_pools + soff);
+  }
+}
+
+// GPU zero-copy committed tap ring write in native [n_taps, ring_cap, D] BF16 layout!
+[[kernel]] void mg_tap_ring_commit(
+    const device ushort* ver_taps       [[buffer(0)]], // [n_taps, ver_len, D]
+    device ushort* tap_ring             [[buffer(1)]], // [n_taps, ring_cap, D]
+    constant MgTapRingCommitDesc& d     [[buffer(2)]],
+    uint3 gid                           [[thread_position_in_grid]]) {
+  uint col = gid.x;
+  uint j = gid.y;
+  uint tp = gid.z;
+  if (col >= d.hidden_size || j >= d.n_commit || tp >= d.n_taps) return;
+  uint s = uint(max(0, d.acc_slots[j]));
+  ulong soff = (ulong(tp) * ulong(d.ver_len) + ulong(s)) * ulong(d.hidden_size) + ulong(col);
+  ulong doff = (ulong(tp) * ulong(d.ring_cap) + ulong(d.dst_pos + j)) * ulong(d.hidden_size) + ulong(col);
+  tap_ring[doff] = ver_taps[soff];
 }
 )MSL";
 
