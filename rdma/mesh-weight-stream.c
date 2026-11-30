@@ -17,6 +17,7 @@
 #define WS_JOIN_MAGIC 0x57534a31u
 #define WS_IDX_MAGIC  0x57534931u
 #define WS_ACK_MAGIC  0x57534131u
+#define WS_NACK_MAGIC 0x57534e31u
 #define WS_IDX_PER_PAGE 960u
 
 static inline uint64_t ws_now_ns(void) {
@@ -65,6 +66,7 @@ struct ws_ack_msg {
   uint32_t magic;
   uint32_t slot;
   uint64_t gen;
+  uint32_t missing_p;
 };
 
 enum ws_job_kind {
@@ -106,12 +108,17 @@ struct mesh_wstream {
   uint32_t *peer_recv_idx[WS_MAX_RANKS];
   uint32_t src_ack_idx[WS_MAX_RANKS][WS_MAX_SLOTS];
   uint64_t slot_last_gen[WS_MAX_RANKS][WS_MAX_SLOTS];
+  uint32_t slot_re_spg[WS_MAX_RANKS][WS_MAX_SLOTS];
+  uint32_t slot_re_pages[WS_MAX_RANKS][WS_MAX_SLOTS];
+  uint32_t slot_re_last_b[WS_MAX_RANKS][WS_MAX_SLOTS];
   uint64_t src_slot_peer_gen[WS_MAX_SLOTS][WS_MAX_RANKS];
   uint64_t peer_gen[WS_MAX_RANKS];
 
   /* Receiver-side landing table [n_slots * slot_pages] & source ack targets */
   uint32_t *my_recv_idx;
   uint32_t dst_ack_idx[WS_MAX_SLOTS];
+  uint32_t last_ack_slot;
+  uint64_t last_ack_gen;
 
   /* Monotonic chunk generation counter across calls (receiver local + source ring) */
   uint64_t chunk_gen;
@@ -284,17 +291,30 @@ static void ws_run_recv_slot(struct mesh_wstream *ws, uint32_t tid) {
   for (uint32_t p = p0; p < p1; p++) {
     const uint32_t idx = ridx[p];
     struct mesh_entry_info ei;
-    uint64_t t_wait = 0;
-    int warned = 0;
+    uint64_t next_nack = 0;
     for (;;) {
       if (mesh_entry(&ws->ctx, idx, &ei) == 0 && ei.data != NULL) break;
-      if (!warned) {
-        if (!t_wait) t_wait = ws_now_ns();
-        else if (ws_now_ns() - t_wait > 5000000000ull) {
-          fprintf(stderr, "[wstream r=%d] recv stall slot=%u gen=%llu p=%u/%u idx=%u\n",
-                  ws->rank, ws->job_slot, (unsigned long long)ws->chunk_gen, p, total, idx);
-          warned = 1;
+      const uint64_t now = ws_now_ns();
+      if (!next_nack) {
+        next_nack = now + 40000000ull;
+      } else if (now >= next_nack) {
+        if (ws->last_ack_gen > 0ull) {
+          struct ws_ack_msg prev = {
+              .magic = WS_ACK_MAGIC,
+              .slot = ws->last_ack_slot,
+              .gen = ws->last_ack_gen,
+              .missing_p = 0u,
+          };
+          ws_send_1page(&ws->ctx, ws->nodes[ws->source_rank], ws->dst_ack_idx[ws->last_ack_slot], &prev, (uint32_t)sizeof(prev));
         }
+        struct ws_ack_msg nack = {
+            .magic = WS_NACK_MAGIC,
+            .slot = ws->job_slot,
+            .gen = ws->chunk_gen,
+            .missing_p = p,
+        };
+        ws_send_1page(&ws->ctx, ws->nodes[ws->source_rank], ws->dst_ack_idx[ws->job_slot], &nack, (uint32_t)sizeof(nack));
+        next_nack = now + 40000000ull;
       }
       ws_cpu_relax();
     }
@@ -302,7 +322,6 @@ static void ws_run_recv_slot(struct mesh_wstream *ws, uint32_t tid) {
     const uint32_t cp = (ei.bytes < expect) ? ei.bytes : expect;
     memcpy(ws->job_dst + (size_t)p * MESH_PAGE_BYTES, ei.data, cp);
   }
-  mesh_clear_indices(&ws->ctx, ridx + p0, p1 - p0);
 }
 
 static void ws_exec_job(struct mesh_wstream *ws, uint32_t tid) {
@@ -354,18 +373,72 @@ static int ws_dispatch(struct mesh_wstream *ws, int kind) {
   return atomic_load_explicit(&ws->job_err, memory_order_acquire);
 }
 
+static void ws_resend_peer_range(struct mesh_wstream *ws, int peer_rank, uint32_t slot, uint32_t start_p) {
+  const uint32_t total = ws->slot_re_pages[peer_rank][slot];
+  if (!total || start_p >= total) return;
+  const uint32_t spg0 = ws->slot_re_spg[peer_rank][slot];
+  const uint32_t last_b = ws->slot_re_last_b[peer_rank][slot];
+  const uint32_t rslot_off = slot * ws->slot_pages;
+  const uint32_t p0 = start_p & ~7u;
+  struct mesh_xfer xf[MESH_DESC_FLUSH];
+  uint32_t nx = 0;
+  for (uint32_t p = p0; p < total; p++) {
+    xf[nx++] = (struct mesh_xfer){
+        .src_page = spg0 + p,
+        .bytes = (p + 1u == total) ? last_b : MESH_PAGE_BYTES,
+        .dst_node = ws->nodes[peer_rank],
+        .dst_index = ws->peer_recv_idx[peer_rank][rslot_off + p],
+    };
+    if (nx == MESH_DESC_FLUSH) {
+      while (mesh_write(&ws->ctx, xf, nx) == ENOMEM) ws_cpu_relax();
+      nx = 0;
+    }
+  }
+  if (nx) {
+    while (mesh_write(&ws->ctx, xf, nx) == ENOMEM) ws_cpu_relax();
+  }
+}
+
 static void ws_wait_ack(struct mesh_wstream *ws, int peer_rank, uint32_t slot) {
   const uint64_t want = ws->slot_last_gen[peer_rank][slot];
   if (want == 0ull) return;
   const uint32_t aidx = ws->src_ack_idx[peer_rank][slot];
   struct mesh_entry_info ei;
+  uint64_t last_resend = 0;
   for (;;) {
     if (mesh_entry(&ws->ctx, aidx, &ei) == 0 && ei.data && ei.bytes >= sizeof(struct ws_ack_msg)) {
       const struct ws_ack_msg *am = (const struct ws_ack_msg *)ei.data;
       if (am->magic == WS_ACK_MAGIC && am->slot == slot && am->gen >= want) break;
+      if (am->magic == WS_NACK_MAGIC && am->gen > want) break;
+      if (am->magic == WS_NACK_MAGIC && am->slot == slot && am->gen == want) {
+        const uint32_t mp = am->missing_p;
+        mesh_clear_indices(&ws->ctx, &aidx, 1u);
+        const uint64_t now = ws_now_ns();
+        if (now - last_resend >= 20000000ull) {
+          ws_resend_peer_range(ws, peer_rank, slot, mp);
+          last_resend = now;
+        }
+      }
+    }
+    for (uint32_t s = 0; s < ws->n_slots; s++) {
+      if (s == slot) continue;
+      struct mesh_entry_info nei;
+      const uint32_t nidx = ws->src_ack_idx[peer_rank][s];
+      if (mesh_entry(&ws->ctx, nidx, &nei) == 0 && nei.data && nei.bytes >= sizeof(struct ws_ack_msg)) {
+        const struct ws_ack_msg *nam = (const struct ws_ack_msg *)nei.data;
+        if (nam->magic == WS_NACK_MAGIC && nam->gen > want) {
+          goto ack_done;
+        }
+        if (nam->magic == WS_NACK_MAGIC && nam->gen == ws->slot_last_gen[peer_rank][s] && nam->gen > 0ull) {
+          const uint32_t mp = nam->missing_p;
+          mesh_clear_indices(&ws->ctx, &nidx, 1u);
+          ws_resend_peer_range(ws, peer_rank, s, mp);
+        }
+      }
     }
     ws_cpu_relax();
   }
+ack_done:
   mesh_clear_indices(&ws->ctx, &aidx, 1u);
   ws->slot_last_gen[peer_rank][slot] = 0ull;
 }
@@ -642,6 +715,14 @@ int mesh_wstream_flush(mesh_wstream_t *ws) {
       ws_wait_slot_all_peers(ws, s);
       for (int r = 0; r < ws->world_size; r++) ws->src_slot_peer_gen[s][r] = 0ull;
     }
+  } else if (ws->last_ack_gen > 0ull) {
+    struct ws_ack_msg am = {
+        .magic = WS_ACK_MAGIC,
+        .slot = ws->last_ack_slot,
+        .gen = ws->last_ack_gen,
+        .missing_p = 0u,
+    };
+    ws_send_1page(&ws->ctx, ws->nodes[ws->source_rank], ws->dst_ack_idx[ws->last_ack_slot], &am, (uint32_t)sizeof(am));
   }
   return 0;
 }
@@ -750,9 +831,14 @@ static int ws_bcast_impl(mesh_wstream_t *ws, const void *src_buf, uint32_t base_
 
       int rc = ws_dispatch(ws, is_pinned ? WS_JOB_SEND_PINNED : WS_JOB_SEND_BCAST);
       if (rc != 0) return rc;
+      const uint32_t re_base = is_pinned ? ws->job_base_page : (ws->src_base + slot * ws->slot_pages);
       for (int r = 0; r < ws->world_size; r++) {
         if (r != ws->source_rank) {
-          ws->slot_last_gen[r][ws->job_peer_slot[r]] = pgen[r];
+          const uint32_t ps = ws->job_peer_slot[r];
+          ws->slot_last_gen[r][ps] = pgen[r];
+          ws->slot_re_spg[r][ps] = re_base;
+          ws->slot_re_pages[r][ps] = npages;
+          ws->slot_re_last_b[r][ps] = last_b;
           if (!is_pinned) ws->src_slot_peer_gen[slot][r] = pgen[r];
         }
       }
@@ -771,8 +857,11 @@ static int ws_bcast_impl(mesh_wstream_t *ws, const void *src_buf, uint32_t base_
       ws->job_last_bytes = last_b;
       ws->job_dst = (uint8_t *)dst_buf + off;
       ws_dispatch(ws, WS_JOB_RECV_SLOT);
+      mesh_clear_indices(&ws->ctx, ws->my_recv_idx + slot * ws->slot_pages, npages);
 
-      struct ws_ack_msg am = {.magic = WS_ACK_MAGIC, .slot = slot, .gen = gen};
+      struct ws_ack_msg am = {.magic = WS_ACK_MAGIC, .slot = slot, .gen = gen, .missing_p = 0u};
+      ws->last_ack_slot = slot;
+      ws->last_ack_gen = gen;
       ws_send_1page(&ws->ctx, ws->nodes[ws->source_rank], ws->dst_ack_idx[slot], &am, (uint32_t)sizeof(am));
       ws->bytes_recv += (uint64_t)cur;
     }
@@ -850,11 +939,18 @@ int mesh_wstream_scatter(
       ws->job_slot = slot;
       int rc = ws_dispatch(ws, WS_JOB_SEND_SCATTER);
       if (rc != 0) return rc;
+      uint32_t peer_ord = 0;
       for (int r = 0; r < ws->world_size; r++) {
-        if (r != ws->source_rank && ws->job_sc_pages[r] > 0u) {
-          ws->slot_last_gen[r][ws->job_peer_slot[r]] = pgen[r];
+        if (r == ws->source_rank) continue;
+        if (ws->job_sc_pages[r] > 0u) {
+          const uint32_t ps = ws->job_peer_slot[r];
+          ws->slot_last_gen[r][ps] = pgen[r];
+          ws->slot_re_spg[r][ps] = ws->src_base + slot * ws->slot_pages + peer_ord * per_peer_pages;
+          ws->slot_re_pages[r][ps] = ws->job_sc_pages[r];
+          ws->slot_re_last_b[r][ps] = ws->job_sc_last_bytes[r];
           ws->src_slot_peer_gen[slot][r] = pgen[r];
         }
+        peer_ord++;
       }
     }
   } else {
@@ -870,8 +966,11 @@ int mesh_wstream_scatter(
       ws->job_last_bytes = last_b;
       ws->job_dst = (uint8_t *)dst_buf + off;
       ws_dispatch(ws, WS_JOB_RECV_SLOT);
+      mesh_clear_indices(&ws->ctx, ws->my_recv_idx + slot * ws->slot_pages, npages);
 
-      struct ws_ack_msg am = {.magic = WS_ACK_MAGIC, .slot = slot, .gen = gen};
+      struct ws_ack_msg am = {.magic = WS_ACK_MAGIC, .slot = slot, .gen = gen, .missing_p = 0u};
+      ws->last_ack_slot = slot;
+      ws->last_ack_gen = gen;
       ws_send_1page(&ws->ctx, ws->nodes[ws->source_rank], ws->dst_ack_idx[slot], &am, (uint32_t)sizeof(am));
       ws->bytes_recv += (uint64_t)cur;
     }
