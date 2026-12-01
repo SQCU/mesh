@@ -8,6 +8,13 @@ from .adaptive_k import (
     AdaptiveKState,
     MoEBandwidthModel,
 )
+from .dtype_lint import (
+    DtypeLintFinding,
+    MeshCompilerDtypeWarning,
+    lint_fx_manual_dtype_casts,
+    lint_paths,
+    lint_python_source,
+)
 from .codec_registry import (
     ABI_NAMESPACES,
     ALG_C0_COMM,
@@ -80,6 +87,7 @@ from .numerics_ir import (
     PassBridgeTypedBisimRewrites,
     PassCollapseAppendAndCopyBisim,
     PassHoistTransientBuffers,
+    query_host_wired_headroom_bytes,
     resolve_exec_codomain,
     resolve_exec_codomain_checked,
     run_numerics_ir_pipeline,
@@ -124,6 +132,7 @@ __all__ = [
     "CompiledOpPlan",
     "CostParams",
     "DataDomain",
+    "DtypeLintFinding",
     "EffectSpec",
     "EntrypointKind",
     "EquivalenceWitness",
@@ -145,6 +154,7 @@ __all__ = [
     "MG_OP_PARALLEL_JOIN",
     "MG_OP_QUANT_MATERIALIZE",
     "MemScope",
+    "MeshCompilerDtypeWarning",
     "MeshIRGraph",
     "MixedKVPolicy",
     "NoFeasiblePlanError",
@@ -179,6 +189,10 @@ __all__ = [
     "admit_storage_codec_pair",
     "build_compiled_op_plan",
     "from_abi_id",
+    "lint_fx_manual_dtype_casts",
+    "lint_paths",
+    "lint_python_source",
+    "query_host_wired_headroom_bytes",
     "resolve_abi_id",
     "resolve_exec_codomain",
     "resolve_exec_codomain_checked",

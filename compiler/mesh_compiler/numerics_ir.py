@@ -1142,6 +1142,41 @@ def prune_as5_pareto(
     return hull
 
 
+def query_host_wired_headroom_bytes(
+    resident_weight_bytes: int,
+    *,
+    mesh0_arena_bytes: int = 2 * 1024 * 1024 * 1024,
+    safety_margin_bytes: int = 1536 * 1024 * 1024,
+) -> int | None:
+    """Query Apple Silicon Metal wired limit (`iogpu.wired_limit_mb`) minus resident bytes & OS margin.
+
+    Returns exact remaining wired GPU headroom in bytes on macOS, or None if unavailable.
+    Used by the closed-form codec solver to derive `max_bpe` automatically with zero hand-tuning.
+    """
+    import subprocess
+    import sys
+
+    if sys.platform != "darwin":
+        return None
+    for key, margin in (
+        ("iogpu.wired_limit_mb", int(safety_margin_bytes)),
+        ("iogpu.wired_lwm_mb", 0),
+    ):
+        try:
+            out = subprocess.check_output(
+                ["sysctl", "-n", key],
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            ).decode().strip()
+            mb = int(out)
+            if mb > 0:
+                limit_bytes = mb * 1024 * 1024
+                return max(0, limit_bytes - int(resident_weight_bytes) - int(mesh0_arena_bytes) - margin)
+        except Exception:
+            continue
+    return None
+
+
 def select_as5_codec(
     domain: DataDomain,
     shape: tuple[int, ...],
@@ -1150,20 +1185,23 @@ def select_as5_codec(
     slack_us: float = 0.0,
     allow_aot: bool = True,
     *,
+    min_snr_db: float | None = None,
+    max_bpe: float | None = None,
+    max_latency_us: float | None = None,
+    allowed_codecs: frozenset[StorageCodec] | None = None,
     registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
     skip_had_enc: bool = False,
     pipelined: bool = True,
     fail_closed: bool = False,
     contract: WorkloadContract | None = None,
 ) -> AS5CodecSelection:
-    """Closed-form Pareto selector choosing domain-specialized codecs.
+    """Closed-form Pareto selector choosing domain-specialized codecs from distortion, latency, & capacity bounds.
 
     Explicitly separates RESIDUAL_ACT / WIRE_COMM, KV_HOT, KV_COLD, WEIGHT, and ROUTER_ACT:
       - ROUTER_ACT: preserves exact FP32 router subspace (ROUTER_SUBSPACE_4B / 6B, kl_router=0).
       - KV_HOT: rejects offline AOT codecs; favors fast online-encodable HAD_INT8 / HAD_INT6 / BF16.
-      - KV_COLD: exploits SRAM-amortized ADC_LUT (RVQ_27B at 810.3 GB/s M5 Max / 1187 GB/s M5 Ultra)
-                 or TURBOQUANT_4B / HAD_INT6 depending on max_kl and allow_aot.
-      - WEIGHT: minimizes linear GEMV/MPP roofline latency (HAD_INT4 / LUT4_16 / NVFP4 / HAD_INT6 / HAD_INT8).
+      - KV_COLD: exploits SRAM-amortized ADC_LUT (RVQ_27B) or TURBOQUANT_4B / HAD_INT6 under max_kl & min_snr_db.
+      - WEIGHT: minimizes linear GEMV/MPP roofline latency subject to min_snr_db, max_kl, and wired-memory max_bpe.
       - RESIDUAL_ACT / WIRE_COMM: optimizes encode + wire + decode on link_gbps with async slack_us.
     """
     eff_fail_closed = fail_closed or (
@@ -1180,9 +1218,28 @@ def select_as5_codec(
         for c in registry
         if domain in c.domains
         and c.kl_for_domain(domain) <= max_kl
+        and (min_snr_db is None or c.snr_db >= float(min_snr_db))
+        and (max_bpe is None or c.bpe_storage <= float(max_bpe))
+        and (allowed_codecs is None or c.codec in allowed_codecs)
         and (eff_allow_aot or not c.requires_aot)
         and (not require_fp32_native or c.fp32_native)
     ]
+    if max_latency_us is not None and cands:
+        lat_ok = [
+            c
+            for c in cands
+            if c.time_us(
+                domain,
+                shape,
+                link_gbps=link_gbps,
+                slack_us=slack_us,
+                skip_had_enc=skip_had_enc,
+                pipelined=pipelined,
+            )
+            <= float(max_latency_us)
+        ]
+        if lat_ok or eff_fail_closed:
+            cands = lat_ok
     # For ROUTER_ACT, prefer subspace-preserving codecs unless payload is tiny (<= 16 KiB BF16).
     if domain == DataDomain.ROUTER_ACT:
         n_elems = math.prod(int(x) for x in shape)
@@ -1197,10 +1254,23 @@ def select_as5_codec(
         if eff_fail_closed:
             raise NoFeasiblePlanError(
                 f"No feasible codec for domain={domain.value}, max_kl={max_kl}, "
+                f"min_snr_db={min_snr_db}, max_bpe={max_bpe}, max_latency_us={max_latency_us}, "
                 f"allow_aot={allow_aot}, require_fp32_native={require_fp32_native}"
             )
-        # Legacy backwards-compatible fallback when fail_closed=False.
-        cands = [c for c in registry if c.codec == StorageCodec.BF16]
+        # If max_bpe ruled out everything at the requested SNR, pick the highest-SNR codec that fits max_bpe!
+        if max_bpe is not None:
+            fit_bpe = [
+                c
+                for c in registry
+                if domain in c.domains
+                and c.bpe_storage <= float(max_bpe)
+                and (allowed_codecs is None or c.codec in allowed_codecs)
+                and (eff_allow_aot or not c.requires_aot)
+            ]
+            if fit_bpe:
+                cands = [max(fit_bpe, key=lambda c: (c.snr_db, -c.bpe_storage))]
+        if not cands:
+            cands = [c for c in registry if c.codec == StorageCodec.BF16]
         if not cands:
             raise NoFeasiblePlanError(
                 f"No feasible codec and no BF16 entry in registry for domain={domain.value}"

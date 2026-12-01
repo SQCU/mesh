@@ -22,13 +22,21 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .adaptive_k import AdaptiveKController, MoEBandwidthModel
-from .fx_metal import CompiledFXMetal, compile_fx_to_metal, quantize_nvfp4_2d
+from .dtype_lint import MeshCompilerDtypeWarning
+from .fx_metal import CompiledFXMetal, compile_fx_to_metal, load_libmesh_graph, quantize_nvfp4_2d
 from .inkling2_compiled import (
     Inkling2CompiledConfig,
     compute_tau,
     reset_inkling2_state,
 )
-from .numerics_ir import ExecCodomain, StorageCodec
+from .numerics_ir import (
+    AS5CodecSelection,
+    DataDomain,
+    ExecCodomain,
+    StorageCodec,
+    query_host_wired_headroom_bytes,
+    select_as5_codec,
+)
 
 
 def _rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float = 1e-6) -> torch.Tensor:
@@ -563,18 +571,166 @@ class Inkling2MTPConfig:
         }
 
 
-def _parse_mtp_weight_codec(weight_codec: str | StorageCodec | None) -> StorageCodec:
-    if weight_codec is None:
-        raw = os.environ.get("WEIGHT_CODEC", "bf16").strip().lower()
-    elif isinstance(weight_codec, StorageCodec):
-        return weight_codec
+_MTP_SOLVER_CODECS: frozenset[StorageCodec] = frozenset(
+    {
+        StorageCodec.BF16,
+        StorageCodec.HAD_INT8,
+        StorageCodec.HAD_INT6,
+        StorageCodec.HAD_INT4,
+        StorageCodec.SEL2_HAD_INT6,
+        StorageCodec.SEL2_HAD_INT4,
+        StorageCodec.MXFP8,
+        StorageCodec.NVFP4,
+    }
+)
+
+_MTP_CODEC_NAME_MAP: dict[str, StorageCodec] = {
+    "bf16": StorageCodec.BF16,
+    "had_int8": StorageCodec.HAD_INT8,
+    "had8": StorageCodec.HAD_INT8,
+    "int8": StorageCodec.HAD_INT8,
+    "had_int6": StorageCodec.HAD_INT6,
+    "had6": StorageCodec.HAD_INT6,
+    "int6": StorageCodec.HAD_INT6,
+    "had_int4": StorageCodec.HAD_INT4,
+    "had4": StorageCodec.HAD_INT4,
+    "int4": StorageCodec.HAD_INT4,
+    "sel2_had_int6": StorageCodec.SEL2_HAD_INT6,
+    "sel2_had_int4": StorageCodec.SEL2_HAD_INT4,
+    "mxfp8": StorageCodec.MXFP8,
+    "nvfp4": StorageCodec.NVFP4,
+    "fp4": StorageCodec.NVFP4,
+}
+
+
+def _estimate_mtp_weight_elems(cfg: Inkling2MTPConfig) -> int:
+    h = int(cfg.hidden_size)
+    inter = int(cfg.intermediate_size)
+    q_dim = int(cfg.num_attention_heads) * int(cfg.head_dim)
+    kv_dim = int(cfg.num_key_value_heads) * int(cfg.head_dim)
+    per_layer = (q_dim + 2 * kv_dim) * h + q_dim * h + (2 * kv_dim) * h + 3 * inter * h
+    return int(cfg.num_hidden_layers) * per_layer
+
+
+def _solve_mtp_weight_codec(
+    cfg: Inkling2MTPConfig,
+    *,
+    weight_codec: str | StorageCodec | None,
+    target_bundle: dict[str, Any] | None,
+    eff_block_size: int,
+    min_snr_db: float = 31.0,
+    max_kl: float = 0.0015,
+    max_latency_us: float | None = None,
+) -> tuple[StorageCodec, AS5CodecSelection | None]:
+    """Select the Pareto-optimal MTP drafter weight storage codec via `select_as5_codec`.
+
+    When `weight_codec` is `None` or `'auto'`, queries live host wired-memory headroom
+    (`iogpu.wired_lwm_mb` minus resident target weights & `/mesh0` arena) and solves
+    for the lowest-latency codec satisfying `(min_snr_db, max_kl, max_bpe)` over
+    M5 Ultra's calibrated `AS5_M5_ULTRA_REGISTRY` (zero manual guessing!).
+    """
+    import warnings
+
+    raw_env = os.environ.get("WEIGHT_CODEC", "").strip().lower()
+    if isinstance(weight_codec, StorageCodec):
+        return weight_codec, None
+    raw = (raw_env if weight_codec is None else str(weight_codec).strip().lower())
+    if raw and raw != "auto":
+        if raw in _MTP_CODEC_NAME_MAP:
+            warnings.warn(
+                f"[mesh_compiler] Manual MTP `weight_codec={raw!r}` override requested; "
+                "prefer `weight_codec='auto'` with distortion bounds (`min_snr_db`, `max_kl`) "
+                "so the closed-form solver (`select_as5_codec`) picks the optimal storage & "
+                "native hardware execution codomain for the host's wired-memory & roofline budget.",
+                MeshCompilerDtypeWarning,
+                stacklevel=3,
+            )
+            return _MTP_CODEC_NAME_MAP[raw], None
+        raise ValueError(
+            f"Unsupported MTP weight_codec: {weight_codec!r} "
+            f"(use 'auto' or one of {sorted(_MTP_CODEC_NAME_MAP)})"
+        )
+
+    max_bpe: float | None = None
+    if target_bundle is not None and isinstance(target_bundle, dict) and "decode" in target_bundle:
+        res_bytes = int(target_bundle["decode"].stats.weight_bytes)
+        mesh0_bytes = (2 * 1024 * 1024 * 1024) if int(target_bundle.get("world_size", 1)) > 1 else 0
+        headroom = query_host_wired_headroom_bytes(res_bytes, mesh0_arena_bytes=mesh0_bytes)
+        if headroom is not None:
+            n_elems = max(1, _estimate_mtp_weight_elems(cfg))
+            # Reserve 256 MiB for Markov head + KV caches + page table
+            avail_w_bytes = max(256 * 1024 * 1024, headroom - 256 * 1024 * 1024)
+            max_bpe = (avail_w_bytes * 8.0) / float(n_elems)
+
+    sel = select_as5_codec(
+        DataDomain.WEIGHT,
+        (int(eff_block_size), int(cfg.intermediate_size), int(cfg.hidden_size)),
+        max_kl=float(max_kl),
+        min_snr_db=float(min_snr_db),
+        max_bpe=max_bpe,
+        max_latency_us=max_latency_us,
+        allowed_codecs=_MTP_SOLVER_CODECS,
+        allow_aot=False,
+    )
+    return sel.codec, sel
+
+
+def _wcodec_block64_data_bytes(codec: StorageCodec) -> int:
+    if codec == StorageCodec.BF16:
+        return 128
+    if codec in (StorageCodec.HAD_INT4, StorageCodec.SEL2_HAD_INT4, StorageCodec.NVFP4):
+        return 32
+    if codec in (StorageCodec.HAD_INT6, StorageCodec.SEL2_HAD_INT6):
+        return 48
+    return 64  # HAD_INT8, MXFP8
+
+
+_GPU_PACK_LIB_CACHE: list[Any] = []
+
+
+def _pack_wcodec_2d_gpu(w_bf16: torch.Tensor, codec: StorageCodec) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack BF16 weight [N, K] into ANY Metal 4 `StorageCodec` directly on GPU via `mesh_graph_wcodec_pack`."""
+    w_c = w_bf16.to(torch.bfloat16).contiguous()
+    n_out, k_in = int(w_c.shape[0]), int(w_c.shape[1])
+    if codec == StorageCodec.NVFP4:
+        return quantize_nvfp4_2d(w_c)
+    assert (k_in % 64) == 0, f"codec {codec.name} requires K % 64 == 0, got K={k_in}"
+    if not _GPU_PACK_LIB_CACHE:
+        lib = load_libmesh_graph()
+        lib.mesh_graph_wcodec_pack.argtypes = [
+            _C.c_void_p, _C.c_uint32, _C.c_uint32, _C.c_uint32,
+            _C.c_void_p, _C.c_void_p, _C.c_void_p, _C.c_void_p, _C.c_uint32,
+        ]
+        lib.mesh_graph_wcodec_pack.restype = _C.c_int
+        _GPU_PACK_LIB_CACHE.append(lib)
+    lib = _GPU_PACK_LIB_CACHE[0]
+    n_blks_k = k_in // 64
+    b64 = _wcodec_block64_data_bytes(codec)
+    w_data = torch.empty((n_out, n_blks_k * b64), dtype=torch.uint8)
+    if codec == StorageCodec.MXFP8:
+        w_scale = torch.empty((n_out, k_in // 32), dtype=torch.uint8)
     else:
-        raw = str(weight_codec).strip().lower()
-    if raw in ("nvfp4", "fp4"):
-        return StorageCodec.NVFP4
-    if raw in ("bf16", "", "none"):
-        return StorageCodec.BF16
-    raise ValueError(f"Unsupported MTP weight_codec: {weight_codec!r} (expected 'bf16' or 'nvfp4')")
+        w_scale = torch.empty((n_out, n_blks_k), dtype=torch.float16)
+    if codec in (StorageCodec.SEL2_HAD_INT4, StorageCodec.SEL2_HAD_INT6):
+        w_meta = torch.zeros((n_out, n_blks_k * 6), dtype=torch.uint8)
+    else:
+        w_meta = torch.ones((16,), dtype=torch.float32)
+    rc = int(
+        lib.mesh_graph_wcodec_pack(
+            None,
+            int(codec),
+            n_out,
+            k_in,
+            w_c.data_ptr(),
+            w_data.data_ptr(),
+            w_scale.data_ptr(),
+            w_meta.data_ptr(),
+            0,
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"mesh_graph_wcodec_pack(codec={codec.name}, N={n_out}, K={k_in}) failed rc={rc}")
+    return w_data, w_scale, w_meta
 
 
 class _MTPCompiledLinear(nn.Module):
@@ -582,16 +738,38 @@ class _MTPCompiledLinear(nn.Module):
         super().__init__()
         self.in_features = int(in_features)
         self.out_features = int(out_features)
-        if codec == StorageCodec.NVFP4 and (self.in_features % 16) == 0:
-            self.codec = StorageCodec.NVFP4
+        req_align = 16 if codec == StorageCodec.NVFP4 else 64
+        if codec != StorageCodec.BF16 and (self.in_features % req_align) == 0:
+            self.codec = codec
             self.weight = None
-            self.w_data = nn.Parameter(
-                torch.zeros(self.out_features, self.in_features // 2, dtype=torch.uint8), requires_grad=False
-            )
-            self.w_scale = nn.Parameter(
-                torch.zeros(self.out_features, self.in_features // 16, dtype=torch.uint8), requires_grad=False
-            )
-            self.w_meta = nn.Parameter(torch.ones(1, dtype=torch.float32), requires_grad=False)
+            if codec == StorageCodec.NVFP4:
+                self.w_data = nn.Parameter(
+                    torch.zeros(self.out_features, self.in_features // 2, dtype=torch.uint8), requires_grad=False
+                )
+                self.w_scale = nn.Parameter(
+                    torch.zeros(self.out_features, self.in_features // 16, dtype=torch.uint8), requires_grad=False
+                )
+                self.w_meta = nn.Parameter(torch.ones(1, dtype=torch.float32), requires_grad=False)
+            else:
+                n_blks_k = self.in_features // 64
+                b64 = _wcodec_block64_data_bytes(codec)
+                self.w_data = nn.Parameter(
+                    torch.zeros(self.out_features, n_blks_k * b64, dtype=torch.uint8), requires_grad=False
+                )
+                if codec == StorageCodec.MXFP8:
+                    self.w_scale = nn.Parameter(
+                        torch.zeros(self.out_features, self.in_features // 32, dtype=torch.uint8), requires_grad=False
+                    )
+                else:
+                    self.w_scale = nn.Parameter(
+                        torch.zeros(self.out_features, n_blks_k, dtype=torch.float16), requires_grad=False
+                    )
+                if codec in (StorageCodec.SEL2_HAD_INT4, StorageCodec.SEL2_HAD_INT6):
+                    self.w_meta = nn.Parameter(
+                        torch.zeros(self.out_features, n_blks_k * 6, dtype=torch.uint8), requires_grad=False
+                    )
+                else:
+                    self.w_meta = nn.Parameter(torch.ones(16, dtype=torch.float32), requires_grad=False)
         else:
             self.codec = StorageCodec.BF16
             self.weight = nn.Parameter(
@@ -603,9 +781,9 @@ class _MTPCompiledLinear(nn.Module):
 
     @torch.no_grad()
     def load_bf16(self, w: torch.Tensor) -> None:
-        if self.codec == StorageCodec.NVFP4:
+        if self.codec != StorageCodec.BF16:
             assert self.w_data is not None and self.w_scale is not None and self.w_meta is not None
-            wd, ws, wm = quantize_nvfp4_2d(w)
+            wd, ws, wm = _pack_wcodec_2d_gpu(w, self.codec)
             self.w_data.data.copy_(wd)
             self.w_scale.data.copy_(ws)
             self.w_meta.data.copy_(wm)
@@ -614,14 +792,14 @@ class _MTPCompiledLinear(nn.Module):
             self.weight.data.copy_(w.to(torch.bfloat16))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.codec == StorageCodec.NVFP4:
+        if self.codec != StorageCodec.BF16:
             assert self.w_data is not None and self.w_scale is not None and self.w_meta is not None
             return torch.ops.mesh.wcodec_linear(
                 x,
                 self.w_data,
                 self.w_scale,
                 self.w_meta,
-                int(StorageCodec.NVFP4),
+                int(self.codec),
                 int(ExecCodomain.AUTO),
                 self.out_features,
                 self.in_features,
@@ -1287,8 +1465,10 @@ class Inkling2MTPDrafter:
         tree_lanes: int = 1,
         fold_int8: bool = False,
         return_top8_probs: bool = False,
+        codec_selection: AS5CodecSelection | None = None,
     ) -> None:
         self.cfg = cfg
+        self.codec_selection = codec_selection
         self.ctx_step = ctx_step
         self.ctx_chunk_step = ctx_chunk_step
         self.block_step = block_step
@@ -1816,6 +1996,9 @@ def compile_inkling2_mtp_drafter(
     num_draft_tokens: int | None = None,
     ctx_chunk: int = 8,
     weight_codec: str | StorageCodec | None = None,
+    min_snr_db: float = 31.0,
+    max_kl: float = 0.0015,
+    max_latency_us: float | None = None,
     world_size: int = 1,
     rank: int = 0,
     vocab_parallel: bool = False,
@@ -1837,7 +2020,22 @@ def compile_inkling2_mtp_drafter(
     if cfg is None:
         assert model_dir is not None, "Either model_dir or cfg must be provided"
         cfg = Inkling2MTPConfig.from_model_dir(model_dir)
-    codec = _parse_mtp_weight_codec(weight_codec)
+
+    base_block = cfg.block_size if block_size is None else int(block_size)
+    if num_draft_tokens is not None:
+        eff_block_size = max(base_block, int(num_draft_tokens) + 1)
+    else:
+        eff_block_size = max(2, base_block)
+
+    codec, codec_sel = _solve_mtp_weight_codec(
+        cfg,
+        weight_codec=weight_codec,
+        target_bundle=target_bundle,
+        eff_block_size=eff_block_size,
+        min_snr_db=min_snr_db,
+        max_kl=max_kl,
+        max_latency_us=max_latency_us,
+    )
 
     mtp_path = (
         (Path(model_dir) / "mtp.safetensors")
@@ -1846,11 +2044,6 @@ def compile_inkling2_mtp_drafter(
     )
     tensors = _load_mtp_tensors(mtp_path=mtp_path, mtp_state_dict=mtp_state_dict)
 
-    base_block = cfg.block_size if block_size is None else int(block_size)
-    if num_draft_tokens is not None:
-        eff_block_size = max(base_block, int(num_draft_tokens) + 1)
-    else:
-        eff_block_size = max(2, base_block)
     local_ring_cap, max_seq = _resolve_mtp_kv_capacities(
         cfg,
         eff_block_size=eff_block_size,
@@ -2430,6 +2623,7 @@ def compile_inkling2_mtp_drafter(
         tree_lanes=blk_tree_lanes,
         fold_int8=blk_fold_int8,
         return_top8_probs=blk_return_top8_probs,
+        codec_selection=codec_sel,
     )
 
 

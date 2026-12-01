@@ -4533,6 +4533,8 @@ def compile_fx_to_metal(
     elif transport != METAL_EP_TRANSPORT:
         raise MetalEpRdmaError("Metal RDMA graphs require /mesh0 transport")
     wm_int = WIRE_MODE_MAP[wm_str]
+    from .dtype_lint import lint_fx_manual_dtype_casts
+    lint_fx_manual_dtype_casts(exported_program)
     lib = load_libmesh_graph(lib_path)
     handle = lib.mesh_graph_create(int(world_size), int(rank), comm_id.encode("utf-8"), int(wm_int))
     if not handle:

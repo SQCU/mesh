@@ -160,8 +160,8 @@ def op_scratch_nbytes(op: IRNode) -> int:
         return off
     if op.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
         codec_id = int(op.u[3])
-        # NVFP4 (1) and MXFP8 (3) never use scratch; Hadamard codecs rotate X into op.in[11]
-        if codec_id in (1, 3):
+        # NVFP4 (6) and MXFP8 (7) never use scratch; Hadamard codecs rotate X into op.in[11]
+        if codec_id in (6, 7):
             return 0
         return _aln256(int(op.u[0]) * int(op.u[2]) * 2)
     if op.kind == MG_OP_PAGED_MIXED_ATTENTION:
