@@ -36,27 +36,33 @@ from .codec_algebra import (
     ATOM_INT6,
     ATOM_INT8,
     ATOM_LUT4_16,
+    ATOM_RVQ_27B,
+    ATOM_WIRE_BF16,
     BlockSplitSum,
     BlockStratum,
     CodecExpr,
     DiagonalGauge,
+    KVCacheCodec,
     OrthoWrap,
     RecurrentCarryCodec,
     ResidualCode,
     RoundingMode,
     SparseOutlierSplit,
     SubspaceSplitSum,
+    WireCodecExpr,
     antithetic_fwht64_basis,
     effective_bpe,
     evaluate_codec_expr,
     evaluate_operator_moments,
     walsh_row_mask64,
 )
-from .codec_registry import RAD_FWHT64_BASIS, StorageCodec
+from .codec_registry import RAD_FWHT64_BASIS, DataDomain, NoFeasiblePlanError, StorageCodec
 from .hardware_model import (
+    ClusterGraph,
     HwOperand,
     M5_ULTRA_NODE,
     NodeArch,
+    derive_cut_comm_cost,
     get_node_arch,
 )
 
@@ -75,7 +81,13 @@ LLOYD_MAX_G16: tuple[float, ...] = (
 
 @dataclass(frozen=True)
 class LayerCodecSpec:
-    """Per-layer / per-projection specification for whole-network codec synthesis."""
+    """Per-layer / per-domain specification for whole-network codec synthesis.
+
+    Covers all four data domains uniformly:
+      - ``DataDomain.WEIGHT``: linear projection ``[N, K]`` at batch ``M``
+      - ``DataDomain.KV_HOT`` / ``DataDomain.KV_COLD``: paged KV cache (``n=H_kv``, ``k=head_dim``, ``seq_len``, ``hot_window``, ``key_value_tied``)
+      - ``DataDomain.WIRE_ACT``: cross-node collective wire edge over ``ClusterGraph`` cut ``(comm_cut_left, comm_cut_right)``
+    """
 
     name: str
     layer_idx: int
@@ -87,6 +99,19 @@ class LayerCodecSpec:
     is_recurrent: bool = False
     allow_diagonal_gauge: bool = True
     allow_subspace_split: bool = False
+    domain: DataDomain = DataDomain.WEIGHT
+    # KV-cache domain parameters (used when domain in {KV_HOT, KV_COLD})
+    seq_len: int = 4096
+    hot_window: int = 128
+    key_value_tied: bool = False
+    # Wire collective domain parameters (used when domain == WIRE_ACT)
+    comm_cut_left: tuple[Any, ...] = ()
+    comm_cut_right: tuple[Any, ...] = ()
+    link_gbs: float = 10.0
+    link_latency_us: float = 1.5
+    pipelined: bool = True
+    in_switch_reduce: bool = False
+    error_feedback: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,11 +141,12 @@ class LayerCodecAssignment:
     snr_db: float
     weighted_kl: float
     time_us: float
+    domain: DataDomain = DataDomain.WEIGHT
 
 
 @dataclass(frozen=True)
 class NetworkCodecPlan:
-    """Globally optimal multi-layer codec composition plan on ``NodeArch``."""
+    """Globally optimal multi-layer, multi-domain codec composition plan on ``NodeArch`` / ``ClusterGraph``."""
 
     node_sku: str
     assignments: tuple[LayerCodecAssignment, ...]
@@ -129,6 +155,8 @@ class NetworkCodecPlan:
     total_weighted_kl: float
     total_time_us: float
     all_lyapunov_stable: bool
+    domain_bytes: tuple[tuple[str, float], ...] = ()
+    domain_time_us: tuple[tuple[str, float], ...] = ()
 
 
 def _lower_convex_hull_kl_vs_cost(
@@ -162,10 +190,175 @@ def _lower_convex_hull_kl_vs_cost(
     return hull
 
 
+def _build_kv_frontier(
+    spec: LayerCodecSpec,
+    node: NodeArch,
+    *,
+    depth_L: int,
+    temperature: float,
+    max_lyapunov_shift: float,
+    allow_lut_atoms: bool,
+    cost_objective: str,
+) -> list[LayerCodecCandidate]:
+    """Build Pareto lower-convex-hull over first-class ``KVCacheCodec`` (hot/cold/K=V) candidates."""
+    hot_opts: list[CodecExpr] = [ATOM_WIRE_BF16, OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8)]
+    cold_opts: list[CodecExpr] = [
+        ATOM_WIRE_BF16,
+        OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8),
+        OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6),
+        OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4),
+        ATOM_RVQ_27B,
+    ]
+    if allow_lut_atoms:
+        cold_opts.append(OrthoWrap(RAD_FWHT64_BASIS, ATOM_LUT4_16))
+
+    cands: list[CodecExpr] = []
+    for hc in hot_opts:
+        for cc in cold_opts:
+            if effective_bpe(cc) > effective_bpe(hc) + 1e-6:
+                continue
+            cands.append(
+                KVCacheCodec(
+                    hot=hc,
+                    cold=cc,
+                    hot_window=int(spec.hot_window),
+                    max_seq_len=max(1, int(spec.seq_len)),
+                    key_value_tied=bool(spec.key_value_tied),
+                )
+            )
+
+    # Storage elements = 2 * seq_len * H_kv * head_dim (effective_bpe already applies 0.5x for K=V tied).
+    n_elems = 2.0 * float(max(1, spec.seq_len)) * float(max(1, spec.n)) * float(max(1, spec.k))
+    pts: list[LayerCodecCandidate] = []
+    stable_pts: list[LayerCodecCandidate] = []
+    for ex in cands:
+        mom = evaluate_operator_moments(ex)
+        bpe, snr_db, kl_val, t_us = evaluate_codec_expr(
+            ex,
+            m=max(1, spec.m),
+            n=max(1, spec.n),
+            k=max(1, spec.k),
+            node_arch=node,
+            basis_hoisted=False,
+            depth_L=depth_L,
+            temperature=temperature,
+        )
+        cand = LayerCodecCandidate(
+            expr=ex,
+            bpe=bpe,
+            total_bytes=n_elems * (bpe / 8.0),
+            snr_db=snr_db,
+            weighted_kl=spec.fisher_sensitivity * kl_val,
+            time_us=round(t_us, 3),
+            lyapunov_shift=mom.lyapunov_shift,
+        )
+        pts.append(cand)
+        if mom.lyapunov_stable(max_lyapunov_shift):
+            stable_pts.append(cand)
+    return _lower_convex_hull_kl_vs_cost(stable_pts or pts, cost_key=cost_objective)
+
+
+def _build_wire_frontier(
+    spec: LayerCodecSpec,
+    node: NodeArch,
+    *,
+    cluster: ClusterGraph | None,
+    depth_L: int,
+    temperature: float,
+    max_lyapunov_shift: float,
+    allow_lut_atoms: bool,
+    cost_objective: str,
+) -> list[LayerCodecCandidate]:
+    """Build Pareto lower-convex-hull over first-class ``WireCodecExpr`` candidates on ``ClusterGraph``."""
+    eff_link_gbs = float(spec.link_gbs)
+    eff_lat_us = float(spec.link_latency_us)
+    use_cut = (
+        cluster is not None
+        and len(spec.comm_cut_left) > 0
+        and len(spec.comm_cut_right) > 0
+    )
+    if use_cut:
+        assert cluster is not None
+        cap = cluster.cut_capacity_gbs(spec.comm_cut_left, spec.comm_cut_right)
+        if cap <= 0.0:
+            raise NoFeasiblePlanError(
+                f"Disconnected cut for wire spec {spec.name!r}: "
+                f"{spec.comm_cut_left} -> {spec.comm_cut_right}"
+            )
+        eff_link_gbs = cap
+        eff_lat_us = cluster.subgroup_diameter_us(
+            tuple(dict.fromkeys((*spec.comm_cut_left, *spec.comm_cut_right)))
+        )
+
+    payloads: list[CodecExpr] = [
+        ATOM_WIRE_BF16,
+        OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8),
+        OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6),
+        SparseOutlierSplit(2, 64, ATOM_FP32, OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)),
+        OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4),
+    ]
+    if allow_lut_atoms:
+        payloads.append(OrthoWrap(RAD_FWHT64_BASIS, ATOM_LUT4_16))
+
+    n_elems = float(max(1, spec.m) * max(1, spec.n))
+    pts: list[LayerCodecCandidate] = []
+    stable_pts: list[LayerCodecCandidate] = []
+    for pl in payloads:
+        ex = WireCodecExpr(
+            payload=pl,
+            link_gbs=eff_link_gbs,
+            latency_us=eff_lat_us,
+            pipelined=bool(spec.pipelined),
+            in_switch_reduce=bool(spec.in_switch_reduce),
+            error_feedback=bool(spec.error_feedback),
+        )
+        mom = evaluate_operator_moments(ex)
+        bpe, snr_db, kl_val, t_us = evaluate_codec_expr(
+            ex,
+            m=max(1, spec.m),
+            n=max(1, spec.n),
+            k=max(1, spec.k),
+            node_arch=node,
+            basis_hoisted=False,
+            depth_L=depth_L,
+            temperature=temperature,
+        )
+        if use_cut:
+            assert cluster is not None
+            from .codec_algebra import _codec_expr_structure
+
+            sub = tuple(dict.fromkeys((*spec.comm_cut_left, *spec.comm_cut_right)))
+            cc = derive_cut_comm_cost(
+                cluster,
+                sub,
+                int(n_elems),
+                _codec_expr_structure(pl),
+                pipelined=bool(spec.pipelined),
+            )
+            t_us = round(cc.time_us, 3)
+            wire_bytes = cc.wire_bytes
+        else:
+            wire_bytes = n_elems * (bpe / 8.0)
+        cand = LayerCodecCandidate(
+            expr=ex,
+            bpe=bpe,
+            total_bytes=wire_bytes,
+            snr_db=snr_db,
+            weighted_kl=spec.fisher_sensitivity * kl_val,
+            time_us=t_us,
+            lyapunov_shift=mom.lyapunov_shift,
+        )
+        pts.append(cand)
+        if mom.lyapunov_stable(max_lyapunov_shift):
+            stable_pts.append(cand)
+    return _lower_convex_hull_kl_vs_cost(stable_pts or pts, cost_key=cost_objective)
+
+
 def _build_layer_frontier(
     spec: LayerCodecSpec,
     node: NodeArch,
     *,
+    cluster: ClusterGraph | None = None,
     depth_L: int,
     depth_idx: int,
     temperature: float,
@@ -174,7 +367,28 @@ def _build_layer_frontier(
     allow_lut_atoms: bool,
     cost_objective: str,
 ) -> list[LayerCodecCandidate]:
-    """Generate the Pareto lower-convex-hull of higher-order ``CodecExpr``s for one layer."""
+    """Generate the Pareto lower-convex-hull of higher-order ``CodecExpr``s for one layer/domain."""
+    if spec.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
+        return _build_kv_frontier(
+            spec,
+            node,
+            depth_L=depth_L,
+            temperature=temperature,
+            max_lyapunov_shift=max_lyapunov_shift,
+            allow_lut_atoms=allow_lut_atoms,
+            cost_objective=cost_objective,
+        )
+    if spec.domain == DataDomain.WIRE_COMM:
+        return _build_wire_frontier(
+            spec,
+            node,
+            cluster=cluster,
+            depth_L=depth_L,
+            temperature=temperature,
+            max_lyapunov_shift=max_lyapunov_shift,
+            allow_lut_atoms=allow_lut_atoms,
+            cost_objective=cost_objective,
+        )
     nt, kt, mt = int(spec.n), int(spec.k), int(spec.m)
     if spec.channel_norms is not None and len(spec.channel_norms) == kt:
         energies = [float(v) * float(v) for v in spec.channel_norms]
@@ -307,6 +521,7 @@ def optimize_network_codecs(
     layers: Sequence[LayerCodecSpec],
     target: str | NodeArch = M5_ULTRA_NODE,
     *,
+    cluster: ClusterGraph | None = None,
     max_avg_bpe: float | None = 5.5,
     max_total_bytes: float | None = None,
     max_total_kl: float | None = None,
@@ -317,16 +532,29 @@ def optimize_network_codecs(
     cost_objective: str = "total_bytes",  # "total_bytes" | "time_us"
     vram_headroom_frac: float = 0.80,
 ) -> NetworkCodecPlan:
-    """Global multi-layer Lagrangian optimizer over higher-order ``CodecExpr`` frontiers.
+    """Global multi-layer, multi-domain Lagrangian optimizer over ``CodecExpr`` frontiers.
 
-    Allocates higher-precision / ``SubspaceSplitSum`` / ``ResidualCode`` budgets
-    to high-Fisher layers (e.g. ``lm_head``, router, Layer 0, ``minGRU`` gates)
-    and tighter ``DiagonalGauge ∘ OrthoWrap(antithetic_d)`` compositions to
-    insensitive mid-depth layers, guaranteed globally optimal on the convex hull.
+    Jointly allocates precision and latency across:
+      - ``DataDomain.WEIGHT`` projections (``LUT4_16``, ``ResidualCode``, ``BlockSplitSum``, ``DiagonalGauge``)
+      - ``DataDomain.KV_HOT`` / ``DataDomain.KV_COLD`` paged & ``K=V`` tied caches (``KVCacheCodec``)
+      - ``DataDomain.WIRE_ACT`` cross-node collective edges over ``ClusterGraph`` (``WireCodecExpr``)
+    under one shared VRAM/byte/latency/KL convex hull.
     """
+    if cluster is not None and not cluster.is_connected():
+        raise NoFeasiblePlanError(
+            f"ClusterGraph with nodes={cluster.node_ids} is disconnected; cannot solve multi-domain codec plan"
+        )
     node = get_node_arch(target)
     depth_L = max(1, len(layers))
-    total_params = sum(float(l.n) * float(l.k) for l in layers)
+
+    def _spec_elems(l: LayerCodecSpec) -> float:
+        if l.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
+            return 2.0 * float(max(1, l.seq_len)) * float(max(1, l.n)) * float(max(1, l.k))
+        if l.domain == DataDomain.WIRE_COMM:
+            return float(max(1, l.m) * max(1, l.n))
+        return float(l.n) * float(l.k)
+
+    total_params = sum(_spec_elems(l) for l in layers)
 
     # Compute effective byte budget (respecting node.total_dram_bytes R9 bound).
     byte_cap = node.total_dram_bytes * vram_headroom_frac
@@ -339,6 +567,7 @@ def optimize_network_codecs(
         _build_layer_frontier(
             spec,
             node,
+            cluster=cluster,
             depth_L=depth_L,
             depth_idx=idx,
             temperature=temperature,
@@ -390,6 +619,8 @@ def optimize_network_codecs(
     assignments: list[LayerCodecAssignment] = []
     tot_time = 0.0
     all_stable = True
+    dom_bytes: dict[str, float] = {}
+    dom_time: dict[str, float] = {}
     for i, spec in enumerate(layers):
         chosen = frontiers[i][pos[i]]
         carry = (
@@ -399,6 +630,9 @@ def optimize_network_codecs(
         )
         all_stable = all_stable and (chosen.lyapunov_shift <= max_lyapunov_shift)
         tot_time += chosen.time_us
+        dkey = spec.domain.value
+        dom_bytes[dkey] = dom_bytes.get(dkey, 0.0) + chosen.total_bytes
+        dom_time[dkey] = dom_time.get(dkey, 0.0) + chosen.time_us
         assignments.append(
             LayerCodecAssignment(
                 name=spec.name,
@@ -411,6 +645,7 @@ def optimize_network_codecs(
                 snr_db=chosen.snr_db,
                 weighted_kl=chosen.weighted_kl,
                 time_us=chosen.time_us,
+                domain=spec.domain,
             )
         )
 
@@ -423,6 +658,8 @@ def optimize_network_codecs(
         total_weighted_kl=cur_kl,
         total_time_us=round(tot_time, 3),
         all_lyapunov_stable=all_stable,
+        domain_bytes=tuple(sorted((k, round(v, 1)) for k, v in dom_bytes.items())),
+        domain_time_us=tuple(sorted((k, round(v, 3)) for k, v in dom_time.items())),
     )
 
 

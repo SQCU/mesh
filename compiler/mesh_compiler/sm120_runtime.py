@@ -12,6 +12,7 @@ shape, device, alignment, view-flag, and P2P stream-event synchronization contra
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import math
 import struct
 import threading
@@ -2654,3 +2655,538 @@ def _(
         else torch.empty((0,), dtype=residual.dtype, device=residual.device)
     )
     return out_res, out_next
+
+
+# ---------------------------------------------------------------------------
+# SM120 PTX 8.7 Driver-API Loader & Parity Ops (Recurrent Carry, Antithetic
+# FWHT-64 Pack, and Coalesced Block-64 WCodec Linear incl. LUT4_16 / SEL2)
+# ---------------------------------------------------------------------------
+
+
+class Sm120PtxKernelCache:
+    """Thread-safe CUDA Driver API PTX -> CUBIN JIT cache via ``cuModuleLoadData``."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cache: dict[tuple[str, str, int, int], tuple[int, int, bytes]] = {}
+
+    def launch(
+        self,
+        ptx_src: str,
+        kernel_name: str,
+        device_index: int,
+        *,
+        grid: tuple[int, int, int],
+        block: tuple[int, int, int],
+        c_args: list[Any],
+        stream_ptr: int,
+        smem_bytes: int = 0,
+    ) -> None:
+        ptx_bytes = ptx_src.encode("utf-8") + b"\x00"
+        digest = hashlib.sha256(ptx_bytes).hexdigest()
+        with torch.cuda.device(device_index):
+            if not torch.cuda.is_initialized():
+                torch.cuda.init()
+            ctx_id = _current_ctx_id()
+            key = (digest, kernel_name, int(device_index), ctx_id)
+            with self._lock:
+                entry = self._cache.get(key)
+                if entry is None:
+                    lib = _get_libcuda()
+                    mod = ctypes.c_void_p()
+                    _check_cu(
+                        lib.cuModuleLoadData(ctypes.byref(mod), ptx_bytes),
+                        f"cuModuleLoadData({kernel_name})",
+                    )
+                    fn = ctypes.c_void_p()
+                    _check_cu(
+                        lib.cuModuleGetFunction(
+                            ctypes.byref(fn), mod, kernel_name.encode("utf-8")
+                        ),
+                        f"cuModuleGetFunction({kernel_name})",
+                    )
+                    entry = (int(mod.value or 0), int(fn.value or 0), ptx_bytes)
+                    self._cache[key] = entry
+            _, fn_ptr, _ = entry
+            param_ptrs = (ctypes.c_void_p * len(c_args))(
+                *(ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in c_args)
+            )
+            _check_cu(
+                _get_libcuda().cuLaunchKernel(
+                    ctypes.c_void_p(fn_ptr),
+                    int(grid[0]),
+                    int(grid[1]),
+                    int(grid[2]),
+                    int(block[0]),
+                    int(block[1]),
+                    int(block[2]),
+                    int(smem_bytes),
+                    ctypes.c_void_p(int(stream_ptr)),
+                    param_ptrs,
+                    None,
+                ),
+                f"cuLaunchKernel({kernel_name})",
+            )
+
+
+_PTX_KERNEL_CACHE = Sm120PtxKernelCache()
+
+
+def emit_sm120_fwht64_antithetic_pack_ptx() -> str:
+    """Emit SM120 PTX 8.7 Walsh-antithetic FWHT-64 pack kernel (mirror of ``mg_rad_sign64_walsh``)."""
+    return """.version 8.7
+.target sm_120a
+.address_size 64
+
+.visible .entry sm120_fwht64_antithetic_pack_bf16(
+    .param .u64 p_src,
+    .param .u64 p_dst,
+    .param .u32 p_M,
+    .param .u32 p_K,
+    .param .u32 p_rad_mask_lo,
+    .param .u32 p_rad_mask_hi
+) {
+    .reg .pred %p<6>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<16>;
+    .reg .f32 %f<16>;
+    .reg .b64 %rd<10>;
+
+    mov.u32 %r0, %tid.x;          // lane 0..31 (1 warp per 64-elem block)
+    mov.u32 %r1, %ctaid.x;        // blk_in_row
+    mov.u32 %r2, %ctaid.y;        // row
+    ld.param.u32 %r3, [p_M];
+    ld.param.u32 %r4, [p_K];
+    setp.ge.u32 %p0, %r2, %r3;
+    @%p0 bra DONE;
+
+    shl.b32 %r5, %r1, 6;          // blk * 64
+    shl.b32 %r6, %r0, 1;          // lane * 2
+    add.u32 %r7, %r5, %r6;        // col0
+    setp.ge.u32 %p1, %r7, %r4;
+    @%p1 bra DONE;
+
+    mul.wide.u32 %rd0, %r2, %r4;
+    cvt.u64.u32 %rd1, %r7;
+    add.u64 %rd0, %rd0, %rd1;
+    shl.b64 %rd2, %rd0, 1;
+    ld.param.u64 %rd3, [p_src];
+    add.u64 %rd3, %rd3, %rd2;
+    ld.global.u16 %h0, [%rd3];
+    ld.global.u16 %h1, [%rd3 + 2];
+    cvt.u32.u16 %r8, %h0; shl.b32 %r8, %r8, 16; mov.b32 %f0, %r8;
+    cvt.u32.u16 %r9, %h1; shl.b32 %r9, %r9, 16; mov.b32 %f1, %r9;
+
+    // Apply 64-bit effective Rademacher XOR Walsh sign mask to (j=2*lane, j+1).
+    ld.param.u32 %r10, [p_rad_mask_lo];
+    ld.param.u32 %r11, [p_rad_mask_hi];
+    setp.lt.u32 %p2, %r6, 32;
+    selp.u32 %r12, %r10, %r11, %p2;
+    and.b32 %r13, %r6, 31;
+    shr.u32 %r14, %r12, %r13;
+    and.b32 %r15, %r14, 1;
+    setp.eq.u32 %p3, %r15, 0;
+    @%p3 neg.f32 %f0, %f0;
+    shr.u32 %r14, %r14, 1;
+    and.b32 %r15, %r14, 1;
+    setp.eq.u32 %p4, %r15, 0;
+    @%p4 neg.f32 %f1, %f1;
+
+    // Stage 0 (within pair)
+    add.f32 %f2, %f0, %f1;
+    sub.f32 %f3, %f0, %f1;
+    mov.f32 %f0, %f2;
+    mov.f32 %f1, %f3;
+
+    // Stages 1..5 via warp shfl.sync.bfly.b32
+    shfl.sync.bfly.b32 %f4, %f0, 1, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %f5, %f1, 1, 31, 0xffffffff;
+    and.b32 %r8, %r0, 1; setp.ne.u32 %p2, %r8, 0;
+    add.f32 %f6, %f0, %f4; sub.f32 %f7, %f4, %f0; selp.f32 %f0, %f7, %f6, %p2;
+    add.f32 %f6, %f1, %f5; sub.f32 %f7, %f5, %f1; selp.f32 %f1, %f7, %f6, %p2;
+
+    shfl.sync.bfly.b32 %f4, %f0, 2, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %f5, %f1, 2, 31, 0xffffffff;
+    and.b32 %r8, %r0, 2; setp.ne.u32 %p2, %r8, 0;
+    add.f32 %f6, %f0, %f4; sub.f32 %f7, %f4, %f0; selp.f32 %f0, %f7, %f6, %p2;
+    add.f32 %f6, %f1, %f5; sub.f32 %f7, %f5, %f1; selp.f32 %f1, %f7, %f6, %p2;
+
+    shfl.sync.bfly.b32 %f4, %f0, 4, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %f5, %f1, 4, 31, 0xffffffff;
+    and.b32 %r8, %r0, 4; setp.ne.u32 %p2, %r8, 0;
+    add.f32 %f6, %f0, %f4; sub.f32 %f7, %f4, %f0; selp.f32 %f0, %f7, %f6, %p2;
+    add.f32 %f6, %f1, %f5; sub.f32 %f7, %f5, %f1; selp.f32 %f1, %f7, %f6, %p2;
+
+    shfl.sync.bfly.b32 %f4, %f0, 8, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %f5, %f1, 8, 31, 0xffffffff;
+    and.b32 %r8, %r0, 8; setp.ne.u32 %p2, %r8, 0;
+    add.f32 %f6, %f0, %f4; sub.f32 %f7, %f4, %f0; selp.f32 %f0, %f7, %f6, %p2;
+    add.f32 %f6, %f1, %f5; sub.f32 %f7, %f5, %f1; selp.f32 %f1, %f7, %f6, %p2;
+
+    shfl.sync.bfly.b32 %f4, %f0, 16, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %f5, %f1, 16, 31, 0xffffffff;
+    and.b32 %r8, %r0, 16; setp.ne.u32 %p2, %r8, 0;
+    add.f32 %f6, %f0, %f4; sub.f32 %f7, %f4, %f0; selp.f32 %f0, %f7, %f6, %p2;
+    add.f32 %f6, %f1, %f5; sub.f32 %f7, %f5, %f1; selp.f32 %f1, %f7, %f6, %p2;
+
+    mul.f32 %f0, %f0, 0f3E000000; // * 0.125
+    mul.f32 %f1, %f1, 0f3E000000;
+    cvt.rn.bf16.f32 %h2, %f0;
+    cvt.rn.bf16.f32 %h3, %f1;
+    ld.param.u64 %rd4, [p_dst];
+    add.u64 %rd4, %rd4, %rd2;
+    st.global.u16 [%rd4], %h2;
+    st.global.u16 [%rd4 + 2], %h3;
+
+DONE:
+    ret;
+}
+"""
+
+
+def emit_sm120_wcodec_blk64_lut4_gemv_ptx() -> str:
+    """Emit SM120 PTX 8.7 coalesced Block-64 GEMV for ``LUT4_16`` & ``HAD_INT4`` (M=1..4)."""
+    return """.version 8.7
+.target sm_120a
+.address_size 64
+
+.visible .entry sm120_wcodec_blk64_lut4_gemv_bf16(
+    .param .u64 p_X,
+    .param .u64 p_w_data,
+    .param .u64 p_w_scale,
+    .param .u64 p_w_meta,
+    .param .u64 p_Y,
+    .param .u32 p_M,
+    .param .u32 p_N,
+    .param .u32 p_K,
+    .param .u32 p_is_lut4
+) {
+    .shared .align 4 .f32 sm_cb[16];
+    .reg .pred %p<8>;
+    .reg .b16 %h<6>;
+    .reg .b32 %r<24>;
+    .reg .f32 %f<16>;
+    .reg .b64 %rd<14>;
+
+    mov.u32 %r0, %tid.x;          // 0..127 (4 warps per CTA, 1 warp = 1 output row)
+    and.b32 %r1, %r0, 31;         // lane 0..31 (2 elems per lane per 64-block)
+    shr.u32 %r2, %r0, 5;          // warp 0..3
+    mov.u32 %r3, %ctaid.x;
+    shl.b32 %r4, %r3, 2;
+    add.u32 %r4, %r4, %r2;        // n = cta*4 + warp
+
+    ld.param.u32 %r5, [p_M];
+    ld.param.u32 %r6, [p_N];
+    ld.param.u32 %r7, [p_K];
+    ld.param.u32 %r8, [p_is_lut4];
+
+    setp.lt.u32 %p0, %r0, 16;
+    setp.ne.u32 %p1, %r8, 0;
+    and.pred %p2, %p0, %p1;
+    @!%p2 bra SKIP_CB;
+    ld.param.u64 %rd0, [p_w_meta];
+    cvt.u64.u32 %rd1, %r0;
+    shl.b64 %rd1, %rd1, 2;
+    add.u64 %rd0, %rd0, %rd1;
+    ld.global.f32 %f0, [%rd0];
+    shl.b32 %r9, %r0, 2;
+    st.shared.f32 [sm_cb + %r9], %f0;
+SKIP_CB:
+    bar.sync 0;
+
+    setp.ge.u32 %p3, %r4, %r6;
+    @%p3 bra DONE;
+
+    shr.u32 %r10, %r7, 6;         // kb_total = K / 64
+    mul.wide.u32 %rd2, %r4, %r10; // row_blk0
+
+    mov.u32 %r11, 0;              // m = 0
+M_LOOP:
+    setp.ge.u32 %p4, %r11, %r5;
+    @%p4 bra DONE;
+    mov.f32 %f10, 0f00000000;     // acc = 0
+    mov.u32 %r12, 0;              // kb = 0
+K_LOOP:
+    setp.ge.u32 %p5, %r12, %r10;
+    @%p5 bra K_DONE;
+    cvt.u64.u32 %rd3, %r12;
+    add.u64 %rd4, %rd2, %rd3;     // blk = row_blk0 + kb
+
+    // Load half scale
+    ld.param.u64 %rd5, [p_w_scale];
+    shl.b64 %rd6, %rd4, 1;
+    add.u64 %rd5, %rd5, %rd6;
+    ld.global.b16 %h0, [%rd5];
+    cvt.f32.f16 %f1, %h0;
+
+    // Load packed byte (2 nibbles: lane*2, lane*2+1)
+    ld.param.u64 %rd7, [p_w_data];
+    shl.b64 %rd8, %rd4, 5;        // blk * 32
+    cvt.u64.u32 %rd9, %r1;
+    add.u64 %rd7, %rd7, %rd8;
+    add.u64 %rd7, %rd7, %rd9;
+    ld.global.u8 %r13, [%rd7];
+    and.b32 %r14, %r13, 15;       // lo nibble
+    shr.u32 %r15, %r13, 4;        // hi nibble
+
+    @!%p1 bra DECODE_I4;
+    shl.b32 %r16, %r14, 2; ld.shared.f32 %f2, [sm_cb + %r16];
+    shl.b32 %r17, %r15, 2; ld.shared.f32 %f3, [sm_cb + %r17];
+    bra DECODE_DONE;
+DECODE_I4:
+    sub.s32 %r16, %r14, 8; cvt.rn.f32.s32 %f2, %r16;
+    sub.s32 %r17, %r15, 8; cvt.rn.f32.s32 %f3, %r17;
+DECODE_DONE:
+    mul.f32 %f2, %f2, %f1;
+    mul.f32 %f3, %f3, %f1;
+
+    // Load X[m, kb*64 + lane*2 .. +1]
+    shl.b32 %r18, %r12, 6;
+    shl.b32 %r19, %r1, 1;
+    add.u32 %r18, %r18, %r19;
+    mul.wide.u32 %rd10, %r11, %r7;
+    cvt.u64.u32 %rd11, %r18;
+    add.u64 %rd10, %rd10, %rd11;
+    shl.b64 %rd10, %rd10, 1;
+    ld.param.u64 %rd12, [p_X];
+    add.u64 %rd12, %rd12, %rd10;
+    ld.global.u16 %h1, [%rd12];
+    ld.global.u16 %h2, [%rd12 + 2];
+    cvt.u32.u16 %r20, %h1; shl.b32 %r20, %r20, 16; mov.b32 %f4, %r20;
+    cvt.u32.u16 %r21, %h2; shl.b32 %r21, %r21, 16; mov.b32 %f5, %r21;
+    fma.rn.f32 %f10, %f2, %f4, %f10;
+    fma.rn.f32 %f10, %f3, %f5, %f10;
+
+    add.u32 %r12, %r12, 1;
+    bra K_LOOP;
+
+K_DONE:
+    shfl.sync.bfly.b32 %f6, %f10, 16, 31, 0xffffffff; add.f32 %f10, %f10, %f6;
+    shfl.sync.bfly.b32 %f6, %f10, 8,  31, 0xffffffff; add.f32 %f10, %f10, %f6;
+    shfl.sync.bfly.b32 %f6, %f10, 4,  31, 0xffffffff; add.f32 %f10, %f10, %f6;
+    shfl.sync.bfly.b32 %f6, %f10, 2,  31, 0xffffffff; add.f32 %f10, %f10, %f6;
+    shfl.sync.bfly.b32 %f6, %f10, 1,  31, 0xffffffff; add.f32 %f10, %f10, %f6;
+    setp.eq.u32 %p6, %r1, 0;
+    @!%p6 bra NEXT_M;
+    cvt.rn.bf16.f32 %h3, %f10;
+    mul.wide.u32 %rd13, %r11, %r6;
+    cvt.u64.u32 %rd11, %r4;
+    add.u64 %rd13, %rd13, %rd11;
+    shl.b64 %rd13, %rd13, 1;
+    ld.param.u64 %rd12, [p_Y];
+    add.u64 %rd12, %rd12, %rd13;
+    st.global.u16 [%rd12], %h3;
+NEXT_M:
+    add.u32 %r11, %r11, 1;
+    bra M_LOOP;
+
+DONE:
+    ret;
+}
+"""
+
+
+@torch.library.custom_op("vllm_sasser::recurrent_carry_step_bf16_i8", mutates_args=())
+def recurrent_carry_step_bf16_i8(
+    h_base: torch.Tensor,
+    h_carry_q: torch.Tensor | None,
+    h_carry_scale: torch.Tensor | None,
+    u_in: torch.Tensor,
+    decay: torch.Tensor | None = None,
+    one_minus_decay: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """SM120 PTX 8.7 decay-aware ΣΔ carry step (``cuModuleLoadData`` on SM120, exact fallback elsewhere)."""
+    orig_shape = h_base.shape
+    d_dim = int(orig_shape[-1])
+    m_rows = int(h_base.numel() // max(1, d_dim))
+    n_blk = (d_dim + 63) // 64
+
+    if (
+        is_sm120_cuda_device(h_base.device)
+        and h_base.dtype == torch.bfloat16
+        and u_in.dtype == torch.bfloat16
+        and h_base.is_contiguous()
+        and u_in.is_contiguous()
+        and (decay is None or (decay.dtype == torch.bfloat16 and decay.is_contiguous()))
+    ):
+        from .fx_cuda_sass import emit_sm120_recurrent_carry_ptx
+
+        out_b = torch.empty(orig_shape, dtype=torch.bfloat16, device=h_base.device)
+        out_q = torch.empty(orig_shape, dtype=torch.int8, device=h_base.device)
+        out_s = torch.empty((*orig_shape[:-1], n_blk), dtype=torch.float16, device=h_base.device)
+        has_carry = (h_carry_q is not None and h_carry_scale is not None)
+        flags = (1 if decay is not None else 0) | (0 if has_carry else 2) | (4 if one_minus_decay else 0)
+        stream_ptr = int(torch.cuda.current_stream(h_base.device.index).cuda_stream)
+        _PTX_KERNEL_CACHE.launch(
+            emit_sm120_recurrent_carry_ptx(),
+            "sm120_recurrent_carry_step_bf16_i8",
+            int(h_base.device.index),
+            grid=(n_blk, m_rows, 1),
+            block=(64, 1, 1),
+            c_args=[
+                ctypes.c_uint64(h_base.data_ptr()),
+                ctypes.c_uint64(h_carry_q.data_ptr() if has_carry else 0),
+                ctypes.c_uint64(h_carry_scale.data_ptr() if has_carry else 0),
+                ctypes.c_uint64(u_in.data_ptr()),
+                ctypes.c_uint64(decay.data_ptr() if decay is not None else 0),
+                ctypes.c_uint64(out_b.data_ptr()),
+                ctypes.c_uint64(out_q.data_ptr()),
+                ctypes.c_uint64(out_s.data_ptr()),
+                ctypes.c_uint32(m_rows),
+                ctypes.c_uint32(d_dim),
+                ctypes.c_uint32(flags),
+            ],
+            stream_ptr=stream_ptr,
+        )
+        return out_b, out_q, out_s
+
+    hb = h_base.reshape(m_rows, d_dim).float()
+    u = u_in.reshape(m_rows, d_dim).float()
+    if h_carry_q is not None and h_carry_scale is not None:
+        sc_exp = h_carry_scale.reshape(m_rows, n_blk).float().repeat_interleave(64, dim=-1)[:, :d_dim]
+        hc = h_carry_q.reshape(m_rows, d_dim).float() * sc_exp
+    else:
+        hc = torch.zeros_like(hb)
+    if decay is not None:
+        a = (1.0 - decay.reshape(m_rows, d_dim).float()) if one_minus_decay else decay.reshape(m_rows, d_dim).float()
+        s = a * (hb + hc) + u
+    else:
+        s = (hb + hc) + u
+    qb = s.to(torch.bfloat16)
+    rem = s - qb.float()
+    pad = n_blk * 64 - d_dim
+    rem_pad = torch.nn.functional.pad(rem, (0, pad)) if pad > 0 else rem
+    rem_blk = rem_pad.reshape(m_rows, n_blk, 64)
+    sc_out = (rem_blk.abs().amax(dim=-1) / 127.0).clamp_min(1e-12)
+    q_carry = torch.round(rem_blk / sc_out.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).reshape(m_rows, n_blk * 64)[:, :d_dim]
+    return (
+        qb.reshape(orig_shape).contiguous(),
+        q_carry.reshape(orig_shape).contiguous(),
+        sc_out.to(torch.float16).reshape(*orig_shape[:-1], n_blk).contiguous(),
+    )
+
+
+@recurrent_carry_step_bf16_i8.register_fake
+def _(h_base, h_carry_q, h_carry_scale, u_in, decay=None, one_minus_decay=False):
+    d_dim = int(h_base.shape[-1])
+    n_blk = (d_dim + 63) // 64
+    return (
+        torch.empty(h_base.shape, dtype=torch.bfloat16, device=h_base.device),
+        torch.empty(h_base.shape, dtype=torch.int8, device=h_base.device),
+        torch.empty((*h_base.shape[:-1], n_blk), dtype=torch.float16, device=h_base.device),
+    )
+
+
+@torch.library.custom_op("vllm_sasser::fwht64_antithetic_pack_bf16", mutates_args=())
+def fwht64_antithetic_pack_bf16(x: torch.Tensor, walsh_row: int = 0) -> torch.Tensor:
+    """SM120 PTX 8.7 Walsh-antithetic FWHT-64 activation pack (exact match to Metal 4 ``mg_rad_sign64_walsh``)."""
+    from .codec_algebra import walsh_row_mask64
+    from .codec_optimizer import fwht64_antithetic_torch
+
+    d_idx = int(walsh_row) & 63
+    orig_shape = x.shape
+    k_dim = int(orig_shape[-1])
+    m_rows = int(x.numel() // max(1, k_dim))
+    if (
+        is_sm120_cuda_device(x.device)
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and (k_dim % 64) == 0
+    ):
+        mask = int(RAD_FWHT64_BASIS.rad_sign_mask) ^ int(walsh_row_mask64(d_idx))
+        out = torch.empty(orig_shape, dtype=torch.bfloat16, device=x.device)
+        stream_ptr = int(torch.cuda.current_stream(x.device.index).cuda_stream)
+        _PTX_KERNEL_CACHE.launch(
+            emit_sm120_fwht64_antithetic_pack_ptx(),
+            "sm120_fwht64_antithetic_pack_bf16",
+            int(x.device.index),
+            grid=(k_dim // 64, m_rows, 1),
+            block=(32, 1, 1),
+            c_args=[
+                ctypes.c_uint64(x.data_ptr()),
+                ctypes.c_uint64(out.data_ptr()),
+                ctypes.c_uint32(m_rows),
+                ctypes.c_uint32(k_dim),
+                ctypes.c_uint32(mask & 0xFFFFFFFF),
+                ctypes.c_uint32((mask >> 32) & 0xFFFFFFFF),
+            ],
+            stream_ptr=stream_ptr,
+        )
+        return out
+    return fwht64_antithetic_torch(x, depth_idx=d_idx, inverse=False).to(x.dtype).contiguous()
+
+
+@fwht64_antithetic_pack_bf16.register_fake
+def _(x, walsh_row=0):
+    return torch.empty_like(x)
+
+
+@torch.library.custom_op("vllm_sasser::wcodec_blk64_linear", mutates_args=())
+def wcodec_blk64_linear(
+    x: torch.Tensor,
+    w_data: torch.Tensor,
+    w_scale: torch.Tensor | None,
+    w_meta: torch.Tensor | None,
+    codec_id: int,
+    n_out: int,
+    k_in: int,
+    softcap: float = 0.0,
+    depth_idx: int = 0,
+    skip_fwht: bool = False,
+) -> torch.Tensor:
+    """SM120 generalized Block-64 WCodec linear (``LUT4_16``, ``HAD_INT4/6/8``, ``SEL2_HAD_INT4/6``, ``NVFP4``)."""
+    from .codec_registry import StorageCodec
+    from .fx_metal import _apply_softcap, _dequant_wcodec_2d
+
+    sc = StorageCodec(int(codec_id))
+    orig_shape = x.shape
+    m_rows = int(x.numel() // max(1, int(k_in)))
+
+    if (
+        is_sm120_cuda_device(x.device)
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and (int(k_in) % 64) == 0
+        and m_rows <= 4
+        and float(softcap) == 0.0
+        and sc in (StorageCodec.LUT4_16, StorageCodec.HAD_INT4)
+        and w_scale is not None
+    ):
+        x_eff = x if skip_fwht else fwht64_antithetic_pack_bf16(x, int(depth_idx) & 63)
+        out = torch.empty((*orig_shape[:-1], int(n_out)), dtype=torch.bfloat16, device=x.device)
+        stream_ptr = int(torch.cuda.current_stream(x.device.index).cuda_stream)
+        _PTX_KERNEL_CACHE.launch(
+            emit_sm120_wcodec_blk64_lut4_gemv_ptx(),
+            "sm120_wcodec_blk64_lut4_gemv_bf16",
+            int(x.device.index),
+            grid=((int(n_out) + 3) // 4, 1, 1),
+            block=(128, 1, 1),
+            c_args=[
+                ctypes.c_uint64(x_eff.data_ptr()),
+                ctypes.c_uint64(w_data.data_ptr()),
+                ctypes.c_uint64(w_scale.data_ptr()),
+                ctypes.c_uint64(w_meta.data_ptr() if w_meta is not None else 0),
+                ctypes.c_uint64(out.data_ptr()),
+                ctypes.c_uint32(m_rows),
+                ctypes.c_uint32(int(n_out)),
+                ctypes.c_uint32(int(k_in)),
+                ctypes.c_uint32(1 if sc == StorageCodec.LUT4_16 else 0),
+            ],
+            stream_ptr=stream_ptr,
+        )
+        return out
+
+    # Exact fallback (handles pre-rotated X when skip_fwht=True by undoing rotation on X or dequanting in rotated basis).
+    if skip_fwht:
+        from .codec_optimizer import fwht64_antithetic_torch
+        x_unrot = fwht64_antithetic_torch(x, depth_idx=int(depth_idx) & 63, inverse=True)
+    else:
+        x_unrot = x.float()
+    w_f = _dequant_wcodec_2d(w_data, w_scale, w_meta, int(codec_id), int(n_out), int(k_in), depth_idx=int(depth_idx))
+    y = torch.nn.functional.linear(x_unrot, w_f)
+    return _apply_softcap(y, float(softcap)).to(x.dtype)
+
+
+@wcodec_blk64_linear.register_fake
+def _(x, w_data, w_scale, w_meta, codec_id, n_out, k_in, softcap=0.0, depth_idx=0, skip_fwht=False):
+    return torch.empty((*x.shape[:-1], int(n_out)), dtype=x.dtype, device=x.device)

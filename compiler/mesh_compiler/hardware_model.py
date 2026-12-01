@@ -717,6 +717,34 @@ class ClusterGraph:
         topo = TopologyGraph(self.node_ids, list(links))
         return ClusterGraph(self.nodes, topo)
 
+    @classmethod
+    def from_live_topology(
+        cls,
+        topology: TopologyGraph,
+        node_skus: Mapping[Any, str | NodeArch] | None = None,
+        *,
+        default_sku: str | NodeArch = "m5_ultra",
+    ) -> ClusterGraph:
+        """Bind a live runtime ``TopologyGraph`` (e.g. from ``/mesh0`` ``mesh_map``) to declarative ``NodeArch``s."""
+        sku_map = node_skus or {}
+        nodes = tuple(
+            (nid, get_node_arch(sku_map.get(nid, sku_map.get(str(nid), default_sku))))
+            for nid in topology.nodes
+        )
+        return cls(nodes=nodes, topology=topology)
+
+    @classmethod
+    def from_flat_bridge(
+        cls,
+        bridge: Any,
+        node_skus: Mapping[Any, str | NodeArch] | None = None,
+        *,
+        default_sku: str | NodeArch = "m5_ultra",
+    ) -> tuple[int, ClusterGraph]:
+        """Snapshot live ``mesh_map`` + atomic ``map_serial`` from a ``FlatBridge`` into a ``ClusterGraph``."""
+        serial, topo = bridge.live_topology()
+        return int(serial), cls.from_live_topology(topo, node_skus, default_sku=default_sku)
+
     def is_connected(self, subgroup: Sequence[Any] | None = None) -> bool:
         """Fail-closed check that every pair in ``subgroup`` has a directed path."""
         ids = tuple(self.node_ids if subgroup is None else subgroup)
@@ -1412,6 +1440,137 @@ def derive_heterogeneous_shares(
     return {u: 1.0 / len(sub) for u in sub}
 
 
+def calibrate_node_arch_from_points(
+    arch: NodeArch,
+    points: Any,
+    *,
+    bytes_per_unit: float,
+    min_eff: float = 0.25,
+    max_eff: float = 1.0,
+) -> NodeArch:
+    """Calibrate ``NodeArch.mem_bw_efficiency`` from live measured ``allocate.Points`` evidence.
+
+    Accepts either an ``rdma/allocate.py`` ``Points`` Kalman posterior (reading ``.at``
+    means ``{units: [seconds, var]}``) or a sequence of ``(units, seconds)`` tuples.
+    Computes observed slope bandwidth across measured extents (or throughput at the
+    largest extent when a single point is observed) and returns a new immutable ``NodeArch``.
+    """
+    if hasattr(points, "at") and isinstance(points.at, dict):
+        pairs = sorted(
+            (float(u), float(mv[0]))
+            for u, mv in points.at.items()
+            if float(u) > 0.0 and float(mv[0]) > 0.0
+        )
+    else:
+        pairs = sorted(
+            (float(u), float(t))
+            for u, t in (points or ())
+            if float(u) > 0.0 and float(t) > 0.0
+        )
+    if not pairs or bytes_per_unit <= 0.0:
+        return arch
+
+    # Prefer marginal slope (Δbytes / Δt) when >= 2 distinct extents exist (cancels fixed launch α),
+    # otherwise use total throughput at the largest observed extent.
+    if len(pairs) >= 2 and (pairs[-1][0] - pairs[0][0]) > 0.0 and (pairs[-1][1] - pairs[0][1]) > 0.0:
+        obs_bw_gbs = ((pairs[-1][0] - pairs[0][0]) * float(bytes_per_unit)) / ((pairs[-1][1] - pairs[0][1]) * 1e9)
+    else:
+        u_max, t_max = pairs[-1]
+        obs_bw_gbs = (u_max * float(bytes_per_unit)) / (t_max * 1e9)
+
+    peak_bw = max(arch.total_dram_bw_gbs, 1e-6)
+    new_eff = max(float(min_eff), min(float(max_eff), obs_bw_gbs / peak_bw))
+    return NodeArch(
+        sku_id=arch.sku_id,
+        backend=arch.backend,
+        dies=arch.dies,
+        inter_die_links=arch.inter_die_links,
+        inter_die_coherence_penalty_us=arch.inter_die_coherence_penalty_us,
+        inter_die_bw_efficiency=arch.inter_die_bw_efficiency,
+        launch_alpha_us=arch.launch_alpha_us,
+        mem_bw_efficiency=round(new_eff, 4),
+        max_grid_dims=arch.max_grid_dims,
+        fwht_quantum=arch.fwht_quantum,
+    )
+
+
+def rebalance_cluster_from_observations(
+    cluster: ClusterGraph,
+    measured_points: Mapping[Any, Any],
+    codec_per_node: Mapping[Any, CodecStructure] | CodecStructure,
+    *,
+    bytes_per_unit: float,
+    m: int,
+    n_total: int,
+    k: int,
+    subgroup: Sequence[Any] | None = None,
+    grain: int = 64,
+    total_resident_bytes: float = 0.0,
+    vram_headroom_frac: float = 0.85,
+) -> tuple[ClusterGraph, dict[Any, float], list[int]]:
+    """Close the feedback loop from measured ``allocate.Points`` -> calibrated ``ClusterGraph`` -> quantized shares.
+
+    1. Calibrates every observed rank's ``NodeArch.mem_bw_efficiency`` from measured stretch evidence.
+    2. Re-derives memory-bounded heterogeneous shares via ``derive_heterogeneous_shares``.
+    3. Quantizes exact integer tile counts summing to ``n_total`` at ``grain`` under R9 DRAM caps.
+    """
+    sub = tuple(cluster.node_ids if subgroup is None else subgroup)
+    cal_nodes = tuple(
+        (
+            nid,
+            calibrate_node_arch_from_points(
+                arch, measured_points[nid], bytes_per_unit=bytes_per_unit
+            )
+            if nid in measured_points
+            else arch,
+        )
+        for nid, arch in cluster.nodes
+    )
+    cal_cluster = ClusterGraph(nodes=cal_nodes, topology=cluster.topology)
+    shares = derive_heterogeneous_shares(
+        cal_cluster,
+        sub,
+        codec_per_node,
+        m=m,
+        n_total=n_total,
+        k=k,
+        total_resident_bytes=total_resident_bytes,
+        vram_headroom_frac=vram_headroom_frac,
+    )
+    g = max(1, int(grain))
+    total_grains = int(n_total) // g
+    caps_g: list[int] = []
+    for u in sub:
+        if total_resident_bytes > 0.0:
+            max_f = min(1.0, (cal_cluster.node_arch(u).total_dram_bytes * vram_headroom_frac) / total_resident_bytes)
+            caps_g.append(max(0, int(math.floor(max_f * total_grains))))
+        else:
+            caps_g.append(total_grains)
+
+    # Largest-remainder integer quantization respecting per-rank DRAM caps.
+    raw_g = [shares[u] * total_grains for u in sub]
+    alloc_g = [min(caps_g[i], int(math.floor(raw_g[i]))) for i in range(len(sub))]
+    rem = total_grains - sum(alloc_g)
+    order = sorted(range(len(sub)), key=lambda i: raw_g[i] - alloc_g[i], reverse=True)
+    for i in order:
+        if rem <= 0:
+            break
+        if alloc_g[i] < caps_g[i]:
+            alloc_g[i] += 1
+            rem -= 1
+    while rem > 0:
+        added = False
+        for i in range(len(sub)):
+            if rem > 0 and alloc_g[i] < caps_g[i]:
+                alloc_g[i] += 1
+                rem -= 1
+                added = True
+        if not added:
+            break
+    units = [c * g for c in alloc_g]
+    return cal_cluster, shares, units
+
+
 __all__ = [
     "ClusterGraph",
     "CodecStructure",
@@ -1428,6 +1587,7 @@ __all__ = [
     "NodeArch",
     "RTX_5090_NODE",
     "TilingFeasibility",
+    "calibrate_node_arch_from_points",
     "derive_active_die_bw",
     "derive_codec_bw",
     "derive_cut_comm_cost",
@@ -1438,5 +1598,6 @@ __all__ = [
     "derive_tiling_and_occupancy",
     "get_node_arch",
     "load_node_registry_json",
+    "rebalance_cluster_from_observations",
     "register_node_arch",
 ]

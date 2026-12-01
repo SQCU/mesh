@@ -2271,3 +2271,407 @@ int sm120_cp_softmax_p2p_wait_merge_had6_pk(
 }
 
 }  // extern "C"
+
+// ============================================================================
+// AS5 Metal 4 <-> SM120 CUDA Parity Kernels:
+//   - Walsh-antithetic FWHT-64 pack (matches rdma/mesh-wcodec.h mg_rad_sign64_walsh)
+//   - SEL2_HAD_INT4 & SEL2_HAD_INT6 (top-2 FP16/BF16 outliers + 4b/6b bulk)
+//   - LUT4_16 Lloyd-Max 16-entry codebook Block-64 GEMV
+//   - router_subspace_5b & router_subspace_7b MoE gate subspace codecs
+//   - bf16 x i8_blk64 decay-aware Sigma-Delta recurrent carry step
+// ============================================================================
+
+constexpr uint64_t kRadSignMask64 = 0xD2C7A5B961E348F1ULL;
+
+__device__ __forceinline__ float rad_walsh_sign64(unsigned int j, uint32_t walsh_row) {
+    const unsigned int base_bit = static_cast<unsigned int>((kRadSignMask64 >> j) & 1ULL);
+    const unsigned int walsh_bit = static_cast<unsigned int>(__popc(walsh_row & j) & 1);
+    return ((base_bit ^ walsh_bit) != 0U) ? 1.0f : -1.0f;
+}
+
+__device__ __forceinline__ void warp_argmax_pair(float& mv, unsigned int& mi) {
+#pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFU, mv, mask);
+        const unsigned int oi = __shfl_xor_sync(0xFFFFFFFFU, mi, mask);
+        if (ov > mv || (ov == mv && oi < mi)) {
+            mv = ov;
+            mi = oi;
+        }
+    }
+}
+
+__global__ void sm120_fwht64_antithetic_pack_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int64_t M,
+    int64_t K,
+    uint32_t walsh_row) {
+    const int64_t blk = static_cast<int64_t>(blockIdx.x);
+    const int64_t row = static_cast<int64_t>(blockIdx.y);
+    const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
+    if (row >= M) return;
+    const int64_t col0 = blk * 64LL + static_cast<int64_t>(lane) * 2LL;
+    if (col0 >= K) return;
+    float a = 0.0f, b = 0.0f;
+    load_bf16_pair(src + row * K, K, col0, a, b);
+    a *= rad_walsh_sign64(lane * 2U, walsh_row & 63U);
+    b *= rad_walsh_sign64(lane * 2U + 1U, walsh_row & 63U);
+    fwht64_warp_pair(a, b, lane);
+    dst[row * K + col0] = __float2bfloat16_rn(a);
+    if (col0 + 1LL < K) {
+        dst[row * K + col0 + 1LL] = __float2bfloat16_rn(b);
+    }
+}
+
+template <int BITS>
+__global__ void sm120_sel2_had_encode_kernel(
+    const __nv_bfloat16* __restrict__ w_src,
+    uint8_t* __restrict__ w_data,
+    __half* __restrict__ w_scale,
+    uint8_t* __restrict__ w_meta,
+    int64_t N,
+    int64_t K,
+    uint32_t walsh_row) {
+    const int64_t kb_total = K >> 6;
+    const int64_t blk = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5) +
+                        static_cast<int64_t>(threadIdx.x >> 5);
+    const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
+    if (blk >= N * kb_total) return;
+
+    const int64_t row = blk / kb_total;
+    const int64_t kb = blk - row * kb_total;
+    const int64_t col0 = kb * 64LL + static_cast<int64_t>(lane) * 2LL;
+    float a = 0.0f, b = 0.0f;
+    load_bf16_pair(w_src + row * K, K, col0, a, b);
+    a *= rad_walsh_sign64(lane * 2U, walsh_row & 63U);
+    b *= rad_walsh_sign64(lane * 2U + 1U, walsh_row & 63U);
+    fwht64_warp_pair(a, b, lane);
+
+    const unsigned int ia = lane * 2U;
+    const unsigned int ib = ia + 1U;
+    float mv0 = (fabsf(a) >= fabsf(b)) ? fabsf(a) : fabsf(b);
+    unsigned int mi0 = (fabsf(a) >= fabsf(b)) ? ia : ib;
+    warp_argmax_pair(mv0, mi0);
+    const unsigned int idx0 = mi0;
+    const float v0_loc = (ia == idx0) ? a : ((ib == idx0) ? b : 0.0f);
+    const float val0 = __shfl_sync(0xFFFFFFFFU, v0_loc, static_cast<int>(idx0 >> 1U));
+    if (ia == idx0) a = 0.0f;
+    if (ib == idx0) b = 0.0f;
+
+    float mv1 = (fabsf(a) >= fabsf(b)) ? fabsf(a) : fabsf(b);
+    unsigned int mi1 = (fabsf(a) >= fabsf(b)) ? ia : ib;
+    warp_argmax_pair(mv1, mi1);
+    const unsigned int idx1 = mi1;
+    const float v1_loc = (ia == idx1) ? a : ((ib == idx1) ? b : 0.0f);
+    const float val1 = __shfl_sync(0xFFFFFFFFU, v1_loc, static_cast<int>(idx1 >> 1U));
+    if (ia == idx1) a = 0.0f;
+    if (ib == idx1) b = 0.0f;
+
+    if (lane == 0U) {
+        uint8_t* mp = w_meta + blk * 6LL;
+        const uint16_t b0 = __bfloat16_as_ushort(__float2bfloat16_rn(val0));
+        const uint16_t b1 = __bfloat16_as_ushort(__float2bfloat16_rn(val1));
+        mp[0] = static_cast<uint8_t>(idx0 & 63U);
+        mp[1] = static_cast<uint8_t>(idx1 & 63U);
+        mp[2] = static_cast<uint8_t>(b0 & 0xFFU);
+        mp[3] = static_cast<uint8_t>((b0 >> 8U) & 0xFFU);
+        mp[4] = static_cast<uint8_t>(b1 & 0xFFU);
+        mp[5] = static_cast<uint8_t>((b1 >> 8U) & 0xFFU);
+    }
+
+    const float qmax = (BITS == 4) ? 7.0f : 31.0f;
+    const float amax = warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
+    const __half sc_h = __float2half_rn(fmaxf(amax, 1e-8f) / qmax);
+    const float sc = fmaxf(__half2float(sc_h), 1e-8f);
+    const float inv_s = 1.0f / sc;
+    if (lane == 0U) w_scale[blk] = sc_h;
+
+    if constexpr (BITS == 4) {
+        int qa = __float2int_rn(a * inv_s);
+        int qb = __float2int_rn(b * inv_s);
+        qa = (qa < -7 ? -7 : (qa > 7 ? 7 : qa)) + 8;
+        qb = (qb < -7 ? -7 : (qb > 7 ? 7 : qb)) + 8;
+        w_data[blk * 32LL + lane] =
+            static_cast<uint8_t>((qa & 0xF) | ((qb & 0xF) << 4));
+    } else {
+        int qa = __float2int_rn(a * inv_s);
+        int qb = __float2int_rn(b * inv_s);
+        qa = (qa < -31 ? -31 : (qa > 31 ? 31 : qa)) + 31;
+        qb = (qb < -31 ? -31 : (qb > 31 ? 31 : qb)) + 31;
+        const uint32_t u12 = (static_cast<uint32_t>(qa) & 63U) |
+                             ((static_cast<uint32_t>(qb) & 63U) << 6U);
+        const unsigned int g = lane >> 3U;
+        const unsigned int sub = lane & 7U;
+        const int b0 = static_cast<int>(g << 3U);
+        const uint32_t v0 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 0);
+        const uint32_t v1 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 1);
+        const uint32_t v2 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 2);
+        const uint32_t v3 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 3);
+        const uint32_t v4 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 4);
+        const uint32_t v5 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 5);
+        const uint32_t v6 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 6);
+        const uint32_t v7 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 7);
+        uint32_t* words = reinterpret_cast<uint32_t*>(w_data + blk * 48LL);
+        if (sub == 0U) words[g * 3U + 0U] = v0 | (v1 << 12U) | ((v2 & 0xFFU) << 24U);
+        else if (sub == 1U) words[g * 3U + 1U] = (v2 >> 8U) | (v3 << 4U) | (v4 << 16U) | ((v5 & 0xFU) << 28U);
+        else if (sub == 2U) words[g * 3U + 2U] = (v5 >> 4U) | (v6 << 8U) | (v7 << 20U);
+    }
+}
+
+template <int BITS>
+__global__ void sm120_router_subspace_encode_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ dst_q,
+    __half* __restrict__ dst_scale,
+    int64_t N,
+    int64_t K) {
+    // Router subspace 5-bit ([-15,15]) and 7-bit ([-63,63]) block-64 Hadamard codecs.
+    const int64_t kb_total = K >> 6;
+    const int64_t blk = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5) +
+                        static_cast<int64_t>(threadIdx.x >> 5);
+    const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
+    if (blk >= N * kb_total) return;
+
+    const int64_t row = blk / kb_total;
+    const int64_t kb = blk - row * kb_total;
+    const int64_t col0 = kb * 64LL + static_cast<int64_t>(lane) * 2LL;
+    float a = 0.0f, b = 0.0f;
+    load_bf16_pair(src + row * K, K, col0, a, b);
+    a *= rad_walsh_sign64(lane * 2U, 0U);
+    b *= rad_walsh_sign64(lane * 2U + 1U, 0U);
+    fwht64_warp_pair(a, b, lane);
+
+    constexpr int kQMax = (1 << (BITS - 1)) - 1;
+    const float amax = warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
+    const __half sc_h = __float2half_rn(fmaxf(amax, 1e-8f) / static_cast<float>(kQMax));
+    const float sc = fmaxf(__half2float(sc_h), 1e-8f);
+    const float inv_s = 1.0f / sc;
+    if (lane == 0U) dst_scale[blk] = sc_h;
+
+    int qa = __float2int_rn(a * inv_s);
+    int qb = __float2int_rn(b * inv_s);
+    qa = qa < -kQMax ? -kQMax : (qa > kQMax ? kQMax : qa);
+    qb = qb < -kQMax ? -kQMax : (qb > kQMax ? kQMax : qb);
+    const uint32_t ua = static_cast<uint32_t>(qa + kQMax);
+    const uint32_t ub = static_cast<uint32_t>(qb + kQMax);
+    // Bit-packed stream: 5b -> 40 bytes/block, 7b -> 56 bytes/block (8 elems -> BITS bytes).
+    const unsigned int g = lane >> 2U;     // 0..7 (8 groups of 8 elements)
+    const unsigned int s = lane & 3U;      // 0..3 (4 pairs = 8 elements)
+    const uint64_t pair_bits = static_cast<uint64_t>(ua) | (static_cast<uint64_t>(ub) << BITS);
+    uint64_t pack = 0ULL;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint64_t pk = static_cast<uint64_t>(
+            __shfl_sync(0xFFFFFFFFU, static_cast<uint32_t>(pair_bits), static_cast<int>((g << 2U) + k)));
+        pack |= pk << (k * 2 * BITS);
+    }
+    if (s == 0U) {
+        uint8_t* out = dst_q + blk * (8 * BITS) + g * BITS;
+#pragma unroll
+        for (int b_i = 0; b_i < BITS; ++b_i) {
+            out[b_i] = static_cast<uint8_t>((pack >> (b_i * 8)) & 0xFFULL);
+        }
+    }
+}
+
+__global__ void sm120_lut4_16_gemv_bf16_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const uint8_t* __restrict__ w_data,
+    const __half* __restrict__ w_scale,
+    const float* __restrict__ w_codebook16,
+    __nv_bfloat16* __restrict__ Y,
+    int64_t M,
+    int64_t N,
+    int64_t K) {
+    __shared__ float sm_cb[16];
+    if (threadIdx.x < 16U) sm_cb[threadIdx.x] = w_codebook16[threadIdx.x];
+    __syncthreads();
+
+    const unsigned int warp = threadIdx.x >> 5U;
+    const unsigned int lane = threadIdx.x & 31U;
+    const int64_t n = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5U) + warp;
+    if (n >= N) return;
+    const int64_t kb_total = K >> 6;
+    const int64_t row_blk0 = n * kb_total;
+
+    for (int64_t m = 0; m < M; ++m) {
+        float acc = 0.0f;
+        const __nv_bfloat16* x_row = X + m * K;
+        for (int64_t kb = 0; kb < kb_total; ++kb) {
+            const int64_t blk = row_blk0 + kb;
+            const float sc = __half2float(w_scale[blk]);
+            const uint8_t byte = w_data[blk * 32LL + lane];
+            const float w0 = sm_cb[byte & 0xFU] * sc;
+            const float w1 = sm_cb[(byte >> 4U) & 0xFU] * sc;
+            const int64_t col = kb * 64LL + lane * 2LL;
+            acc = fmaf(w0, __bfloat162float(x_row[col]), acc);
+            acc = fmaf(w1, __bfloat162float(x_row[col + 1LL]), acc);
+        }
+#pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+            acc += __shfl_xor_sync(0xFFFFFFFFU, acc, mask);
+        }
+        if (lane == 0U) Y[m * N + n] = __float2bfloat16_rn(acc);
+    }
+}
+
+__global__ void sm120_recurrent_carry_step_bf16_i8_kernel(
+    const __nv_bfloat16* __restrict__ h_base,
+    const int8_t* __restrict__ h_carry_q,
+    const __half* __restrict__ h_carry_sc,
+    const __nv_bfloat16* __restrict__ u_in,
+    const __nv_bfloat16* __restrict__ decay,
+    __nv_bfloat16* __restrict__ out_base,
+    int8_t* __restrict__ out_carry_q,
+    __half* __restrict__ out_carry_sc,
+    uint32_t M,
+    uint32_t D,
+    uint32_t flags) {
+    __shared__ float sm_max[2];
+    const uint32_t row = blockIdx.y;
+    const uint32_t blk = blockIdx.x;
+    const uint32_t tid = threadIdx.x;  // 0..63
+    if (row >= M) return;
+    const uint32_t n_blk = (D + 63U) >> 6U;
+    const uint32_t col = (blk << 6U) + tid;
+    const bool valid = (col < D);
+
+    float rem = 0.0f;
+    if (valid) {
+        const uint64_t idx = static_cast<uint64_t>(row) * D + col;
+        const uint64_t bidx = static_cast<uint64_t>(row) * n_blk + blk;
+        const float hb = __bfloat162float(h_base[idx]);
+        const float hc = ((flags & 2U) != 0U)
+                             ? 0.0f
+                             : (static_cast<float>(h_carry_q[idx]) * __half2float(h_carry_sc[bidx]));
+        const float u = __bfloat162float(u_in[idx]);
+        float a = 1.0f;
+        if ((flags & 1U) != 0U && decay != nullptr) {
+            const float d_val = __bfloat162float(decay[idx]);
+            a = ((flags & 4U) != 0U) ? (1.0f - d_val) : d_val;
+        }
+        const float s = fmaf(a, hb + hc, u);
+        const __nv_bfloat16 qb = __float2bfloat16_rn(s);
+        out_base[idx] = qb;
+        rem = s - __bfloat162float(qb);
+    }
+
+    float wmax = warp_reduce_max(fabsf(rem));
+    if ((tid & 31U) == 0U) sm_max[tid >> 5U] = wmax;
+    __syncthreads();
+    const float sc = fmaxf(fmaxf(sm_max[0], sm_max[1]) / 127.0f, 1e-12f);
+    if (valid) {
+        const uint64_t idx = static_cast<uint64_t>(row) * D + col;
+        int q = __float2int_rn(rem / sc);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        out_carry_q[idx] = static_cast<int8_t>(q);
+    }
+    if (tid == 0U) {
+        out_carry_sc[static_cast<uint64_t>(row) * n_blk + blk] = __float2half_rn(sc);
+    }
+}
+
+extern "C" {
+
+int sm120_fwht64_antithetic_pack_bf16(
+    const void* src, void* dst, int64_t M, int64_t K, uint32_t walsh_row, cudaStream_t stream) {
+    if (M <= 0 || K <= 0 || (K % 64) != 0) return static_cast<int>(cudaErrorInvalidValue);
+    dim3 grid(static_cast<unsigned int>(K >> 6), static_cast<unsigned int>(M), 1U);
+    sm120_fwht64_antithetic_pack_bf16_kernel<<<grid, 32U, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(src),
+        reinterpret_cast<__nv_bfloat16*>(dst),
+        M, K, walsh_row);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int sm120_sel2_had_int4_encode(
+    const void* w_src, void* w_data, void* w_scale, void* w_meta,
+    int64_t N, int64_t K, uint32_t walsh_row, cudaStream_t stream) {
+    if (N <= 0 || K <= 0 || (K % 64) != 0) return static_cast<int>(cudaErrorInvalidValue);
+    const int64_t total_blocks = N * (K >> 6);
+    const int grid = static_cast<int>((total_blocks + 7LL) >> 3);
+    sm120_sel2_had_encode_kernel<4><<<grid, kBlockThreads, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(w_src),
+        reinterpret_cast<uint8_t*>(w_data),
+        reinterpret_cast<__half*>(w_scale),
+        reinterpret_cast<uint8_t*>(w_meta),
+        N, K, walsh_row);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int sm120_sel2_had_int6_encode(
+    const void* w_src, void* w_data, void* w_scale, void* w_meta,
+    int64_t N, int64_t K, uint32_t walsh_row, cudaStream_t stream) {
+    if (N <= 0 || K <= 0 || (K % 64) != 0) return static_cast<int>(cudaErrorInvalidValue);
+    const int64_t total_blocks = N * (K >> 6);
+    const int grid = static_cast<int>((total_blocks + 7LL) >> 3);
+    sm120_sel2_had_encode_kernel<6><<<grid, kBlockThreads, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(w_src),
+        reinterpret_cast<uint8_t*>(w_data),
+        reinterpret_cast<__half*>(w_scale),
+        reinterpret_cast<uint8_t*>(w_meta),
+        N, K, walsh_row);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int sm120_router_subspace_5b_encode(
+    const void* src, void* dst_q, void* dst_scale, int64_t N, int64_t K, cudaStream_t stream) {
+    if (N <= 0 || K <= 0 || (K % 64) != 0) return static_cast<int>(cudaErrorInvalidValue);
+    const int grid = static_cast<int>((N * (K >> 6) + 7LL) >> 3);
+    sm120_router_subspace_encode_kernel<5><<<grid, kBlockThreads, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(src),
+        reinterpret_cast<uint8_t*>(dst_q),
+        reinterpret_cast<__half*>(dst_scale),
+        N, K);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int sm120_router_subspace_7b_encode(
+    const void* src, void* dst_q, void* dst_scale, int64_t N, int64_t K, cudaStream_t stream) {
+    if (N <= 0 || K <= 0 || (K % 64) != 0) return static_cast<int>(cudaErrorInvalidValue);
+    const int grid = static_cast<int>((N * (K >> 6) + 7LL) >> 3);
+    sm120_router_subspace_encode_kernel<7><<<grid, kBlockThreads, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(src),
+        reinterpret_cast<uint8_t*>(dst_q),
+        reinterpret_cast<__half*>(dst_scale),
+        N, K);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int sm120_lut4_16_gemv_bf16(
+    const void* X, const void* w_data, const void* w_scale, const void* w_codebook16,
+    void* Y, int64_t M, int64_t N, int64_t K, cudaStream_t stream) {
+    if (M <= 0 || N <= 0 || K <= 0 || (K % 64) != 0) return static_cast<int>(cudaErrorInvalidValue);
+    const int grid = static_cast<int>((N + 7LL) >> 3);
+    sm120_lut4_16_gemv_bf16_kernel<<<grid, kBlockThreads, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(X),
+        reinterpret_cast<const uint8_t*>(w_data),
+        reinterpret_cast<const __half*>(w_scale),
+        reinterpret_cast<const float*>(w_codebook16),
+        reinterpret_cast<__nv_bfloat16*>(Y),
+        M, N, K);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int sm120_recurrent_carry_step_bf16_i8(
+    const void* h_base, const void* h_carry_q, const void* h_carry_sc,
+    const void* u_in, const void* decay,
+    void* out_base, void* out_carry_q, void* out_carry_sc,
+    uint32_t M, uint32_t D, uint32_t flags, cudaStream_t stream) {
+    if (M == 0U || D == 0U) return static_cast<int>(cudaSuccess);
+    dim3 grid((D + 63U) >> 6U, M, 1U);
+    sm120_recurrent_carry_step_bf16_i8_kernel<<<grid, 64U, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(h_base),
+        reinterpret_cast<const int8_t*>(h_carry_q),
+        reinterpret_cast<const __half*>(h_carry_sc),
+        reinterpret_cast<const __nv_bfloat16*>(u_in),
+        reinterpret_cast<const __nv_bfloat16*>(decay),
+        reinterpret_cast<__nv_bfloat16*>(out_base),
+        reinterpret_cast<int8_t*>(out_carry_q),
+        reinterpret_cast<__half*>(out_carry_sc),
+        M, D, flags);
+    return static_cast<int>(cudaGetLastError());
+}
+
+}  // extern "C"

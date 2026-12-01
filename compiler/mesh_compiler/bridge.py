@@ -10,6 +10,7 @@ import weakref
 from torch.export.graph_signature import InputKind
 
 from .flat_bridge import FlatBridge, PhaseExecutor, compile_flat_reduce_plan
+from .hardware_model import ClusterGraph, NodeArch
 from .topology import DirectedLink, PhaseStrategy, TopologyGraph, select_phase_strategy
 
 PUBLISHED = itertools.count(1)
@@ -23,19 +24,45 @@ class FlatPlanning:
     topology: TopologyGraph
     group: int
     program_mask: int
+    map_serial: int = 0
+
+    def cluster_graph(
+        self,
+        node_skus: dict | None = None,
+        *,
+        default_sku: str | NodeArch = "m5_ultra",
+    ) -> ClusterGraph:
+        """Bind this live ``/mesh0`` ``mesh_map`` snapshot to declarative ``NodeArch``s."""
+        return ClusterGraph.from_live_topology(
+            self.topology, node_skus=node_skus, default_sku=default_sku
+        )
 
 
 def planning(lib_path=None) -> FlatPlanning:
     """Inspect live /mesh0 full multi-hop topology (mesh_map) and membership without copying shared state."""
     fb = FlatBridge(lib_path)
-    _, topo = fb.live_topology()
+    serial, topo = fb.live_topology()
     nodes = tuple(topo.nodes)
     group = int(os.environ.get("MESH_GROUP", "0"))
     mask = sum(1 << int(n) for n in os.environ["MESH_PROGRAM"].split(",")) if "MESH_PROGRAM" in os.environ else (
         sum(1 << i for i in range(len(nodes)))
     )
     self_idx = nodes.index(fb.node) if fb.node in nodes else 0
-    return FlatPlanning(fb, nodes, self_idx, topo, group, mask)
+    return FlatPlanning(fb, nodes, self_idx, topo, group, mask, map_serial=int(serial))
+
+
+def live_cluster_graph(
+    node_skus: dict | None = None,
+    *,
+    default_sku: str | NodeArch = "m5_ultra",
+    lib_path=None,
+) -> tuple[int, ClusterGraph]:
+    """Read live ``/mesh0`` ``mesh_map`` into a ``ClusterGraph`` (closing the bridge cleanly)."""
+    fb = FlatBridge(lib_path)
+    try:
+        return ClusterGraph.from_flat_bridge(fb, node_skus=node_skus, default_sku=default_sku)
+    finally:
+        fb.close()
 
 
 class _FlatMapping:
@@ -156,6 +183,7 @@ __all__ = [
     "PhaseExecutor",
     "PhaseStrategy",
     "Published",
+    "live_cluster_graph",
     "planning",
     "prepare",
     "select_phase_strategy",

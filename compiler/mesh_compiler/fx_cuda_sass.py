@@ -25,6 +25,7 @@ from torch import fx
 
 from .codec_registry import RAD_FWHT64_BASIS, OrthoBasis, ShardSpec, from_abi_id
 from .compiled_plan import ScopedWorkspacePlan, WorkspaceSlotSpec
+from .hardware_model import RTX_5090_NODE
 from .numerics_ir import (
     ALG_C0_COMM,
     MG_BUF_ARENA,
@@ -46,7 +47,10 @@ from .numerics_ir import (
     MG_OP_BLOCK_SPLIT_PACK,
     MG_OP_DUAL_CROSSING_NORM,
     MG_OP_ELEMENTWISE,
+    MG_OP_KV_COMPRESSED_STORE,
     MG_OP_LINEAR,
+    MG_OP_MOE_GROUPED_WCODEC,
+    MG_OP_PAGED_MIXED_ATTENTION,
     MG_OP_PARALLEL_FORK,
     MG_OP_PARALLEL_JOIN,
     MG_OP_RECURRENT_CARRY_STEP,
@@ -94,11 +98,13 @@ from .sm120_runtime import (
     dual_p2p_ar_norm_post_ffn_bf16,
     dual_p2p_ar_norm_post_ffn_spin_bf16,
     fused_add_rmsnorm_bf16,
+    fwht64_antithetic_pack_bf16,
     is_sm120_cuda_device,
     moe_nvfp4_geglu_bf16,
     p2p_peer_reduce,
     post_ffn_fused_chain_bf16,
     preload_sm120_kernels,
+    recurrent_carry_step_bf16_i8,
     select_block_split_tc_profile,
     skinny_gemv_bf16,
     tp2_group_dual_p2p_ar_norm_post_ffn_bf16,
@@ -106,6 +112,7 @@ from .sm120_runtime import (
     tp2_p2p_ar_rmsnorm_monotonic_spin_bf16,
     tp2_p2p_ar_rmsnorm_spin_bf16,
     valid_block_split_softcap,
+    wcodec_blk64_linear,
 )
 
 # SM120-private IR op kinds (non-colliding with native mesh-graph.h opcodes 1..999)
@@ -139,12 +146,16 @@ class SasserCompileConfig:
     enable_dual_p2p_post_ffn: bool = True
     enable_post_ffn_chain: bool = True
     enable_parallel_branch_overlap: bool = False
+    enable_recurrent_carry: bool = True
+    enable_auto_residual_carry: bool = False
+    enable_wcodec_blk64: bool = True
     max_skinny_gemv_m: int = 4
     min_skinny_gemv_k: int = 64
     max_skinny_gemv_n: int = 16384
     allow_symbolic_batch: bool = True
     require_sm120_device: bool = False
     preload_kernels: bool = False
+    node_arch: Any = RTX_5090_NODE
     registry: tuple[AS5KernelSpec, ...] = SM120_RTX5090_REGISTRY
     max_block_split_tiled_m: int = BLOCK_SPLIT_TILED_MAX_M
 
@@ -190,6 +201,9 @@ class SasserLoweringReport:
     certificates: tuple[LoweringCertificate, ...] = ()
     matched_block_split_tiled: int = 0
     matched_parallel_branch_overlap: int = 0
+    matched_recurrent_carry: int = 0
+    matched_fwht_pack: int = 0
+    matched_wcodec_blk64: int = 0
     tile_algebra_summary: dict[str, Any] = field(default_factory=dict)
     collective_stream_summary: dict[str, Any] = field(default_factory=dict)
     recurrent_codec_certificate: dict[str, Any] = field(default_factory=dict)
@@ -206,6 +220,9 @@ class SasserLoweringReport:
             + self.matched_dual_p2p_post_ffn
             + self.matched_post_ffn_chain
             + self.matched_parallel_branch_overlap
+            + self.matched_recurrent_carry
+            + self.matched_fwht_pack
+            + self.matched_wcodec_blk64
         )
 
 
@@ -807,7 +824,7 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                             mg_dtype=_torch_to_mg_dtype(dt0),
                             inputs=[a0.name, a1.name],
                             outputs=[fx_node.name],
-                            u=[0, MG_EW_ADD, 0, 0, 0, 0, 0, 0],
+                            u=[math.prod(shape) if shape else 0, MG_EW_ADD, 0, 0, 0, 0, 0, 0],
                             region_id=cur_region,
                             branch_id=cur_branch,
                             attrs={
@@ -848,7 +865,7 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                                     mg_dtype=_torch_to_mg_dtype(out_dt),
                                     inputs=[x_nd.name, sc_nd.name],
                                     outputs=[fx_node.name],
-                                    u=[0, MG_EW_MUL, 0, 0, 0, 0, 0, 0],
+                                    u=[math.prod(shape) if shape else 0, MG_EW_MUL, 0, 0, 0, 0, 0, 0],
                                     region_id=cur_region,
                                     branch_id=cur_branch,
                                     attrs={
@@ -1305,6 +1322,7 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
             n_out = int(fx_node.args[7])
             k_in = int(fx_node.args[8])
             softcap = float(fx_node.args[9]) if len(fx_node.args) > 9 else 0.0
+            depth_idx = int(fx_node.args[10]) if len(fx_node.args) > 10 else int(fx_node.kwargs.get("depth_idx", 0))
             if isinstance(x_arg, fx.Node) and isinstance(wp_arg, fx.Node) and isinstance(vr_arg, fx.Node):
                 x_sh, x_dt, x_dev, _ = _node_meta_info_sym(x_arg)
                 vr_sh, _, _ = _node_meta_info(vr_arg)
@@ -1333,6 +1351,7 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                             "fx_node": fx_node.name,
                             "codec": StorageCodec(codec_id),
                             "residual_rank": rank_r,
+                            "antithetic_depth_idx": depth_idx & 63,
                             "device": x_dev,
                         },
                     )
@@ -1348,6 +1367,7 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
             k_in = int(fx_node.args[7])
             acc_arg = fx_node.args[8] if len(fx_node.args) > 8 else None
             softcap = float(fx_node.args[9]) if len(fx_node.args) > 9 else 0.0
+            depth_idx = int(fx_node.args[10]) if len(fx_node.args) > 10 else int(fx_node.kwargs.get("depth_idx", 0))
             if isinstance(x_arg, fx.Node) and isinstance(wp_arg, fx.Node):
                 x_sh, x_dt, x_dev, _ = _node_meta_info_sym(x_arg)
                 m_dim = _leading_m_from_dims(x_sh) if x_sh else 1
@@ -1367,7 +1387,12 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                         f=[softcap, 0.0, 0.0, 0.0],
                         region_id=cur_region,
                         branch_id=cur_branch,
-                        attrs={"fx_node": fx_node.name, "codec": StorageCodec(codec_id), "device": x_dev},
+                        attrs={
+                            "fx_node": fx_node.name,
+                            "codec": StorageCodec(codec_id),
+                            "antithetic_depth_idx": depth_idx & 63,
+                            "device": x_dev,
+                        },
                     )
                 )
                 matched = True
@@ -1453,6 +1478,82 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                         )
                     )
                     matched = True
+
+        # 12. First-class KV / Wire / MoE-Router ops (parity with fx_metal.py)
+        elif _target_name(fx_node.target) in ("mesh::kv_append.default", "mesh::kv_append"):
+            inps: list[str] = []
+            _collect_fx_node_inputs(fx_node.args, inps)
+            codec_id = int(fx_node.kwargs.get("codec_id", int(StorageCodec.BF16)))
+            nodes.append(
+                IRNode(
+                    kind=MG_OP_KV_COMPRESSED_STORE,
+                    mg_dtype=mg_dt,
+                    inputs=list(inps),
+                    outputs=[fx_node.name],
+                    u=[0, 0, 0, codec_id, 0, 0, 0, 0],
+                    region_id=cur_region,
+                    branch_id=cur_branch,
+                    attrs={"fx_node": fx_node.name, "codec": StorageCodec(codec_id), "domain": DataDomain.KV_HOT},
+                )
+            )
+            matched = True
+
+        elif _target_name(fx_node.target) in ("mesh::paged_mixed_attention.default", "mesh::paged_mixed_attention"):
+            inps = []
+            _collect_fx_node_inputs(fx_node.args, inps)
+            cold_c = StorageCodec(int(fx_node.kwargs.get("cold_codec", int(StorageCodec.HAD_INT6))))
+            nodes.append(
+                IRNode(
+                    kind=MG_OP_PAGED_MIXED_ATTENTION,
+                    mg_dtype=mg_dt,
+                    inputs=list(inps),
+                    outputs=[fx_node.name],
+                    u=[0, 0, 0, 0, 0, 0, 0, int(ExecCodomain.AUTO)],
+                    region_id=cur_region,
+                    branch_id=cur_branch,
+                    attrs={"fx_node": fx_node.name, "cold_codec": cold_c, "domain": DataDomain.KV_COLD},
+                )
+            )
+            matched = True
+
+        elif _target_name(fx_node.target) in (
+            "mesh::moe_routed_wcodec.default",
+            "mesh::moe_routed_wcodec",
+            "mesh::inkling2_moe_wcodec.default",
+            "mesh::inkling2_moe_wcodec",
+        ):
+            inps = []
+            _collect_fx_node_inputs(fx_node.args, inps)
+            codec_id = int(fx_node.args[9]) if len(fx_node.args) > 9 and isinstance(fx_node.args[9], int) else int(StorageCodec.NVFP4)
+            nodes.append(
+                IRNode(
+                    kind=MG_OP_MOE_GROUPED_WCODEC,
+                    mg_dtype=mg_dt,
+                    inputs=list(inps),
+                    outputs=[fx_node.name],
+                    u=[_leading_m_from_dims(shape) if shape else 1, 0, 0, 0, codec_id, int(ExecCodomain.AUTO), 0, 0],
+                    region_id=cur_region,
+                    branch_id=cur_branch,
+                    attrs={"fx_node": fx_node.name, "codec": StorageCodec(codec_id), "domain": DataDomain.WEIGHT},
+                )
+            )
+            matched = True
+
+        elif _target_name(fx_node.target) in ("mesh::all_reduce_sum.default", "mesh::all_reduce_sum"):
+            t_arg = fx_node.args[0] if fx_node.args else None
+            if isinstance(t_arg, fx.Node):
+                nodes.append(
+                    IRNode(
+                        kind=MG_OP_ALLREDUCE,
+                        mg_dtype=mg_dt,
+                        inputs=[t_arg.name],
+                        outputs=[fx_node.name],
+                        region_id=cur_region,
+                        branch_id=cur_branch,
+                        attrs={"fx_node": fx_node.name, "domain": DataDomain.WIRE_COMM},
+                    )
+                )
+                matched = True
 
         if not matched:
             opaque_inps: list[str] = []
@@ -3030,12 +3131,12 @@ def run_sm120_ir_pipeline(
     PassMatchStereotypicalPatterns(cfg).run(graph)
     _plan_prepacked_block_split(graph, cfg)
     PassLowerCodecExpr().run(graph)
-    PassRewriteRecurrentCarry().run(graph)
+    PassRewriteRecurrentCarry(enable_auto_residual_chains=cfg.enable_auto_residual_carry).run(graph)
     PassTypeRecurrentCodecs().run(graph)
     PassHoistOrthoBasisTransforms().run(graph)
     PassCancelOrthogonalTransforms().run(graph)
     PassCancelRedundantCastsAndFills().run(graph)
-    PassSelectExecCodomain().run(graph)
+    PassSelectExecCodomain(node_arch=cfg.node_arch).run(graph)
     PassTileAlgebraify(SM120_TILE_ALGEBRA).run(graph)
     PassSelectSm120Lowering(cfg).run(graph)
     PassHoistTransientBuffers().run(graph)
@@ -3669,9 +3770,151 @@ def lower_fx_graph_to_sm120_sass(
     matched_block_split_tiled = 0
     matched_dual_p2p = 0
     matched_post_ffn = 0
+    matched_recurrent_carry = 0
+    matched_fwht_pack = 0
+    matched_wcodec_blk64 = 0
     replaced_nodes: list[fx.Node] = []
 
     for ir_node in ir_graph.nodes:
+        # Hoisted Walsh-antithetic FWHT-64 activation pack (shared across consumers via CSE)
+        if (
+            cfg.enable_wcodec_blk64
+            and ir_node.kind == MG_OP_BLOCK_SPLIT_PACK
+            and ir_node.attrs.get("hoisted_fwht64")
+            and ir_node.inputs
+            and ir_node.inputs[0] in live_fx
+            and ir_node.outputs
+            and ir_node.outputs[0] is not None
+        ):
+            x_fx = live_fx[str(ir_node.inputs[0])]
+            walsh_row = (int(ir_node.u[7]) >> 16) & 63
+            out_nm = str(ir_node.outputs[0])
+            with graph.inserting_after(x_fx):
+                pack_call = graph.call_function(
+                    torch.ops.vllm_sasser.fwht64_antithetic_pack_bf16.default,
+                    args=(x_fx, walsh_row),
+                )
+                if "val" in x_fx.meta:
+                    pack_call.meta["val"] = x_fx.meta["val"]
+            live_fx[out_nm] = pack_call
+            matched_fwht_pack += 1
+            continue
+
+        # Generalized Block-64 WCodec linear (LUT4_16, HAD_INT4/6/8, SEL2_HAD_INT4/6, ResidualCode)
+        if (
+            cfg.enable_wcodec_blk64
+            and ir_node.kind == MG_OP_WCODEC_LINEAR
+            and ir_node.attrs.get("fx_node") in fx_map
+        ):
+            wc_name = str(ir_node.attrs["fx_node"])
+            wc_fx = fx_map[wc_name]
+            tname = _target_name(wc_fx.target)
+            if tname in (
+                "mesh::wcodec_linear.default",
+                "mesh::wcodec_linear",
+                "mesh::residual_codec_linear.default",
+                "mesh::residual_codec_linear",
+            ):
+                x_nm = str(ir_node.inputs[0])
+                wp_nm = str(ir_node.inputs[1])
+                if x_nm in live_fx and wp_nm in live_fx:
+                    x_fx = live_fx[x_nm]
+                    wp_fx = live_fx[wp_nm]
+                    ws_fx = live_fx.get(str(ir_node.inputs[2])) if (len(ir_node.inputs) > 2 and ir_node.inputs[2] is not None) else None
+                    wm_fx = live_fx.get(str(ir_node.inputs[3])) if (len(ir_node.inputs) > 3 and ir_node.inputs[3] is not None) else None
+                    codec_id = int(ir_node.u[3])
+                    n_out = int(ir_node.u[1])
+                    k_in = int(ir_node.u[2])
+                    softcap = float(ir_node.f[0])
+                    skip_fwht = (int(ir_node.u[6]) & 1) != 0
+                    depth_idx = int(ir_node.attrs.get("antithetic_depth_idx", 0)) & 63
+                    is_res = tname.startswith("mesh::residual_codec_linear")
+                    with graph.inserting_before(wc_fx):
+                        wc_call = graph.call_function(
+                            torch.ops.vllm_sasser.wcodec_blk64_linear.default,
+                            args=(
+                                x_fx,
+                                wp_fx,
+                                ws_fx,
+                                wm_fx,
+                                codec_id,
+                                n_out,
+                                k_in,
+                                0.0 if is_res else softcap,
+                                depth_idx,
+                                skip_fwht,
+                            ),
+                        )
+                        if "val" in wc_fx.meta:
+                            wc_call.meta["val"] = wc_fx.meta["val"]
+                        final_call = wc_call
+                        if is_res and len(ir_node.inputs) >= 8 and ir_node.inputs[6] in live_fx and ir_node.inputs[7] in live_fx:
+                            orig_x_fx = live_fx.get(wc_fx.args[0].name, wc_fx.args[0]) if isinstance(wc_fx.args[0], fx.Node) else x_fx
+                            ur_fx = live_fx[str(ir_node.inputs[6])]
+                            vr_fx = live_fx[str(ir_node.inputs[7])]
+                            zr = graph.call_function(torch.nn.functional.linear, args=(orig_x_fx, vr_fx))
+                            res_y = graph.call_function(torch.nn.functional.linear, args=(zr, ur_fx))
+                            final_call = graph.call_function(operator.add, args=(wc_call, res_y))
+                            if "val" in wc_fx.meta:
+                                final_call.meta["val"] = wc_fx.meta["val"]
+                    wc_fx.replace_all_uses_with(final_call)
+                    live_fx[wc_name] = final_call
+                    replaced_nodes.append(wc_fx)
+                    matched_wcodec_blk64 += 1
+                    continue
+
+        # Explicit or auto-rewritten Decay-Aware ΣΔ Recurrent Carry Step
+        if cfg.enable_recurrent_carry and ir_node.kind == MG_OP_RECURRENT_CARRY_STEP:
+            h_nm = ir_node.inputs[0] if len(ir_node.inputs) > 0 else None
+            ci8_nm = ir_node.inputs[1] if len(ir_node.inputs) > 1 else None
+            csc_nm = ir_node.inputs[2] if len(ir_node.inputs) > 2 else None
+            u_nm = ir_node.inputs[3] if len(ir_node.inputs) > 3 else None
+            dec_nm = ir_node.inputs[4] if len(ir_node.inputs) > 4 else None
+            out0_nm = ir_node.outputs[0] if ir_node.outputs else None
+            if h_nm in live_fx and u_nm in live_fx and out0_nm is not None:
+                h_fx = live_fx[str(h_nm)]
+                ci8_fx = live_fx.get(str(ci8_nm)) if ci8_nm is not None else None
+                csc_fx = live_fx.get(str(csc_nm)) if csc_nm is not None else None
+                u_fx = live_fx[str(u_nm)]
+                dec_fx = live_fx.get(str(dec_nm)) if dec_nm is not None else None
+                omd = (int(ir_node.u[2]) & 4) != 0
+                orig_fx = fx_map.get(str(ir_node.attrs.get("fx_node", out0_nm)))
+                if orig_fx is not None and orig_fx.graph is graph:
+                    is_explicit = _target_name(orig_fx.target).startswith("mesh::recurrent_carry_step")
+                    with graph.inserting_before(orig_fx):
+                        carry_call = graph.call_function(
+                            torch.ops.vllm_sasser.recurrent_carry_step_bf16_i8.default,
+                            args=(h_fx, ci8_fx, csc_fx, u_fx, dec_fx, omd),
+                        )
+                        if is_explicit:
+                            if "val" in orig_fx.meta:
+                                carry_call.meta["val"] = orig_fx.meta["val"]
+                            orig_fx.replace_all_uses_with(carry_call)
+                            live_fx[str(out0_nm)] = carry_call
+                        else:
+                            ob = graph.call_function(operator.getitem, args=(carry_call, 0))
+                            oq = graph.call_function(operator.getitem, args=(carry_call, 1))
+                            os_n = graph.call_function(operator.getitem, args=(carry_call, 2))
+                            if "val" in orig_fx.meta:
+                                ob.meta["val"] = orig_fx.meta["val"]
+                            orig_fx.replace_all_uses_with(ob)
+                            live_fx[str(out0_nm)] = ob
+                            if len(ir_node.outputs) > 1 and ir_node.outputs[1] is not None:
+                                live_fx[str(ir_node.outputs[1])] = oq
+                            if len(ir_node.outputs) > 2 and ir_node.outputs[2] is not None:
+                                live_fx[str(ir_node.outputs[2])] = os_n
+                    replaced_nodes.append(orig_fx)
+                    # Also collect dead mul/rsub producers from auto-fused gated recurrence
+                    if not is_explicit:
+                        for arg in orig_fx.args:
+                            if isinstance(arg, fx.Node) and arg not in (h_fx, u_fx):
+                                replaced_nodes.append(arg)
+                                for sub_arg in arg.args:
+                                    if isinstance(sub_arg, fx.Node) and sub_arg not in (h_fx, u_fx, dec_fx):
+                                        replaced_nodes.append(sub_arg)
+                    matched_recurrent_carry += 1
+                    continue
+
         if ir_node.attrs.get("lowering_target") not in (
             LoweringTarget.SM120_LITERAL_SASS, LoweringTarget.SM120_CERTIFIED_TC_CUDA
         ):
@@ -4159,11 +4402,18 @@ def lower_fx_graph_to_sm120_sass(
             fx_n.replace_all_uses_with(fx_n.args[0])
             replaced_nodes.append(fx_n)
 
-    # Selectively erase ONLY our replaced nodes that now have zero users (never touch unrelated ops!)
+    # Selectively erase ONLY our replaced nodes that now have zero users (iterate to fixpoint for chains).
     if replaced_nodes:
-        for old_node in replaced_nodes:
-            if not old_node.users and old_node.graph is graph:
-                graph.erase_node(old_node)
+        erased: set[fx.Node] = set()
+        for _ in range(3):
+            progressed = False
+            for old_node in replaced_nodes:
+                if old_node not in erased and not old_node.users and old_node.graph is graph:
+                    graph.erase_node(old_node)
+                    erased.add(old_node)
+                    progressed = True
+            if not progressed:
+                break
         graph.lint()
 
     total_matched = (
@@ -4175,6 +4425,9 @@ def lower_fx_graph_to_sm120_sass(
         + matched_dual_p2p
         + matched_post_ffn
         + matched_parallel_overlap
+        + matched_recurrent_carry
+        + matched_fwht_pack
+        + matched_wcodec_blk64
     )
     if cfg.preload_kernels and total_matched > 0 and is_sm120_cuda_device():
         preload_sm120_kernels()
@@ -4191,6 +4444,9 @@ def lower_fx_graph_to_sm120_sass(
         matched_dual_p2p_post_ffn=matched_dual_p2p,
         matched_post_ffn_chain=matched_post_ffn,
         matched_parallel_branch_overlap=matched_parallel_overlap,
+        matched_recurrent_carry=matched_recurrent_carry,
+        matched_fwht_pack=matched_fwht_pack,
+        matched_wcodec_blk64=matched_wcodec_blk64,
         pass_log=tuple(ir_graph.pass_log),
         arena_plan=arena_plan,
         workspace_scope_id=(

@@ -97,6 +97,7 @@ class AtomKind(str, Enum):
     FP8_E4M3 = "fp8_e4m3"
     LUT4_16 = "lut4_16"
     RVQ_27B = "rvq_27b"
+    BF16 = "bf16"
     FP32 = "fp32"
 
 
@@ -153,12 +154,21 @@ _ATOM_TO_STORAGE: dict[AtomKind, StorageCodec] = {
     AtomKind.FP8_E4M3: StorageCodec.MXFP8,
     AtomKind.LUT4_16: StorageCodec.LUT4_16,
     AtomKind.RVQ_27B: StorageCodec.RVQ_27B,
+    AtomKind.BF16: StorageCodec.BF16,
 }
 
 
 # Empirically calibrated FP32-referenced atomic leaves (data-only distortion, hardware-free).
-# Dense BF16/FP16 are intentionally excluded from synthesized atoms; high-precision
-# outlier strata use exact FP32 (only on the heavy-tail coordinates/subspaces where needed).
+# Dense BF16/FP16 are intentionally excluded from weight synthesis; ATOM_WIRE_BF16 is used
+# exclusively for KV hot windows and uncompressed collective wire baselines.
+ATOM_WIRE_BF16 = CodecAtom(
+    kind=AtomKind.BF16,
+    bpe=16.00,
+    snr_db=48.0,
+    kl_weight=0.0,
+    exec_codomain=ExecCodomain.MPP_F16,
+    is_orthogonal_friendly=False,
+)
 ATOM_FP32 = CodecAtom(
     kind=AtomKind.FP32,
     bpe=32.00,
@@ -351,6 +361,53 @@ class RecurrentCarryCodec:
         return f"{mode}({self.base.label()} × carry:{self.carry.label()})"
 
 
+@dataclass(frozen=True)
+class KVCacheCodec:
+    """First-class KV-cache domain combinator unifying ``KV_HOT``, ``KV_COLD``, and ``K=V`` tying.
+
+    Models a paged attention cache storing the recent ``hot_window`` + ``preserve_sink`` tokens
+    in ``hot`` and evicted/cold history in ``cold``, with optional ``key_value_tied=True``
+    (Gemma/CLA K=V sharing -> exact 0.5x storage and read bandwidth).
+    """
+
+    hot: CodecExpr
+    cold: CodecExpr
+    hot_window: int = 128
+    max_seq_len: int = 4096
+    key_value_tied: bool = False
+    preserve_sink: int = 4
+
+    @property
+    def hot_fraction(self) -> float:
+        return min(1.0, float(self.hot_window + self.preserve_sink) / max(1.0, float(self.max_seq_len)))
+
+    def label(self) -> str:
+        kv = "K=V·" if self.key_value_tied else "KV·"
+        return f"{kv}(hot[{self.hot_window}]:{self.hot.label()} | cold:{self.cold.label()})"
+
+
+@dataclass(frozen=True)
+class WireCodecExpr:
+    """First-class collective wire domain combinator over physical fabric links.
+
+    Couples a payload ``CodecExpr`` with the runtime-evaluable physical link cut
+    ``(link_gbs, latency_us)`` and transport mode (``pipelined``, ``in_switch_reduce``,
+    ``error_feedback``), deriving encode/wire/decode latency purely from ``NodeArch``.
+    """
+
+    payload: CodecExpr
+    link_gbs: float = 10.0
+    latency_us: float = 1.5
+    pipelined: bool = True
+    in_switch_reduce: bool = False
+    error_feedback: bool = False
+
+    def label(self) -> str:
+        ef = "+EF" if self.error_feedback else ""
+        sw = "+SW" if self.in_switch_reduce else ""
+        return f"Wire({self.payload.label()}{ef}{sw}@{self.link_gbs:.1f}GB/s)"
+
+
 CodecExpr = (
     CodecAtom
     | DiagonalGauge
@@ -360,6 +417,8 @@ CodecExpr = (
     | SubspaceSplitSum
     | ResidualCode
     | RecurrentCarryCodec
+    | KVCacheCodec
+    | WireCodecExpr
 )
 
 
@@ -428,6 +487,12 @@ def effective_bpe(expr: CodecExpr) -> float:
         return b_base + b_res
     if isinstance(expr, RecurrentCarryCodec):
         return effective_bpe(expr.base) + effective_bpe(expr.carry)
+    if isinstance(expr, KVCacheCodec):
+        hf = expr.hot_fraction
+        raw = hf * effective_bpe(expr.hot) + (1.0 - hf) * effective_bpe(expr.cold)
+        return raw * (0.5 if expr.key_value_tied else 1.0)
+    if isinstance(expr, WireCodecExpr):
+        return effective_bpe(expr.payload)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
 
@@ -441,6 +506,8 @@ def _leaf_moments(expr: CodecExpr) -> tuple[float, float, float, float]:
         ldlq_bias_mult = 0.58 if expr.rounding == RoundingMode.LDLQ_HESSIAN else 1.0
         if expr.kind == AtomKind.FP32:
             return (0.0, 1e-14, 0.0, 0.0)
+        if expr.kind == AtomKind.BF16:
+            return (0.0, 1e-5, 0.0, 0.0)
         if expr.kind in (AtomKind.FP4_E2M1, AtomKind.FP8_E4M3):
             b_rms = math.sqrt(eps) * (0.48 if expr.kind == AtomKind.FP4_E2M1 else 0.34) * ldlq_bias_mult
             rho = 0.45 if expr.kind == AtomKind.FP4_E2M1 else 0.30
@@ -532,6 +599,23 @@ def _leaf_moments(expr: CodecExpr) -> tuple[float, float, float, float]:
         b_c, eps_c, _, lyap_c = _leaf_moments(expr.carry)
         eps_2nd = eps_b * eps_c
         return (b_c * math.sqrt(max(eps_b, 1e-12)), eps_2nd, 0.0, lyap_c * math.sqrt(max(eps_b, 1e-12)))
+    if isinstance(expr, KVCacheCodec):
+        hf = expr.hot_fraction
+        bh, eh, rh, lh = _leaf_moments(expr.hot)
+        bc, ec, rc, lc = _leaf_moments(expr.cold)
+        # Sink preservation suppresses coherent attention-score drift across heads.
+        sink_cut = 0.65 if expr.preserve_sink >= 4 else 1.0
+        return (
+            hf * bh + (1.0 - hf) * bc * sink_cut,
+            hf * eh + (1.0 - hf) * ec,
+            min(0.05, hf * rh + (1.0 - hf) * rc * 0.5),
+            hf * lh + (1.0 - hf) * lc * sink_cut,
+        )
+    if isinstance(expr, WireCodecExpr):
+        bp, ep, rp, lp = _leaf_moments(expr.payload)
+        if expr.error_feedback:
+            return (bp * 0.35, ep * 0.65, 0.0, lp * 0.30)
+        return (bp, ep, rp, lp)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
 
@@ -753,6 +837,32 @@ def evaluate_codec_expr(
         elem_bytes = float(m) * float(k) * (bpe / 8.0) * 2.0
         eff_bw = (bw_gbs if bw_gbs is not None else node.total_dram_bw_gbs) * node.mem_bw_efficiency
         t_us = node.launch_alpha_us + (elem_bytes / (eff_bw * 1e9)) * 1e6
+    elif isinstance(expr, KVCacheCodec):
+        # KV decode attention scan: reads hot_window + cold history (2*seq_len*n*k elems; 1x if K=V tied).
+        from .hardware_model import derive_codec_bw
+
+        hf = expr.hot_fraction
+        kv_mult = 1.0 if expr.key_value_tied else 2.0
+        tot_elems = float(m) * float(max(1, expr.max_seq_len)) * float(n) * float(k) * kv_mult
+        hot_s = _codec_expr_structure(expr.hot)
+        cold_s = _codec_expr_structure(expr.cold)
+        _, hot_dec_gbs = derive_codec_bw(node, hot_s, basis_hoisted=False)
+        _, cold_dec_gbs = derive_codec_bw(node, cold_s, basis_hoisted=False)
+        # Convert BF16-equivalent decode GB/s to element rate (2 B/elem)
+        t_hot = (hf * tot_elems * 2.0 / (max(hot_dec_gbs, 1.0) * 1e9)) * 1e6
+        t_cold = ((1.0 - hf) * tot_elems * 2.0 / (max(cold_dec_gbs, 1.0) * 1e9)) * 1e6
+        t_us = node.launch_alpha_us + t_hot + t_cold
+    elif isinstance(expr, WireCodecExpr):
+        from .hardware_model import derive_codec_bw
+
+        p_struct = _codec_expr_structure(expr.payload)
+        bf16_bytes = float(m) * float(n) * 2.0
+        wire_bytes = p_struct.header_bytes_fixed + float(m) * float(n) * (bpe / 8.0)
+        enc_gbs, dec_gbs = derive_codec_bw(node, p_struct, basis_hoisted=basis_hoisted)
+        t_enc = 0.0 if bpe >= 16.0 else (node.launch_alpha_us + (bf16_bytes / (max(enc_gbs, 1.0) * 1e9)) * 1e6)
+        t_dec = 0.0 if bpe >= 16.0 else (node.launch_alpha_us + (bf16_bytes / (max(dec_gbs, 1.0) * 1e9)) * 1e6)
+        t_wire = (wire_bytes / (max(expr.link_gbs, 0.1) * 1e9)) * 1e6
+        t_us = expr.latency_us + t_enc + (max(t_wire, t_dec) if expr.pipelined else (t_wire + t_dec))
     else:
         struct = _codec_expr_structure(expr)
         cost = derive_local_linear_cost(
@@ -772,6 +882,10 @@ def lower_atom_to_storage_codec(expr: CodecExpr) -> StorageCodec | None:
     """Map a single-stratum CodecExpr directly to a kernel StorageCodec ABI ID."""
     if isinstance(expr, DiagonalGauge):
         return lower_atom_to_storage_codec(expr.inner)
+    if isinstance(expr, WireCodecExpr):
+        return lower_atom_to_storage_codec(expr.payload)
+    if isinstance(expr, KVCacheCodec):
+        return lower_atom_to_storage_codec(expr.cold)
     if isinstance(expr, CodecAtom):
         return _ATOM_TO_STORAGE.get(expr.kind)
     if isinstance(expr, OrthoWrap):
@@ -1051,6 +1165,7 @@ __all__ = [
     "ATOM_INT8",
     "ATOM_LUT4_16",
     "ATOM_RVQ_27B",
+    "ATOM_WIRE_BF16",
     "AtomKind",
     "BlockSplitSum",
     "BlockStratum",
@@ -1058,6 +1173,7 @@ __all__ = [
     "CodecExpr",
     "CodecSynthesisResult",
     "DiagonalGauge",
+    "KVCacheCodec",
     "OperatorMoments",
     "OrthoWrap",
     "RecurrentCarryCodec",
@@ -1065,6 +1181,7 @@ __all__ = [
     "RoundingMode",
     "SparseOutlierSplit",
     "SubspaceSplitSum",
+    "WireCodecExpr",
     "antithetic_fwht64_basis",
     "effective_bpe",
     "evaluate_codec_expr",
