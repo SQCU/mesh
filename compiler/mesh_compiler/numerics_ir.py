@@ -3435,7 +3435,8 @@ class PassTypeRecurrentCodecs:
                 else:
                     ex = _expr_for_wcodec(sc, had_depth)
                 if sc in HADAMARD_CODECS:
-                    node.attrs["antithetic_depth_idx"] = had_depth
+                    if "antithetic_depth_idx" not in node.attrs:
+                        node.attrs["antithetic_depth_idx"] = had_depth
                     had_depth += 1
                 w_nm = node.inputs[1] if len(node.inputs) > 1 else None
                 if w_nm and w_nm in graph.values:
@@ -3492,8 +3493,10 @@ class PassHoistOrthoBasisTransforms:
     )
 
     def run(self, graph: MeshIRGraph) -> int:
-        # Track the latest rotated transient for (x_name, M, K); invalidate if x_name is overwritten!
-        rot_cache: dict[tuple[str, int, int], str] = {}
+        from .codec_algebra import antithetic_fwht64_basis
+
+        # Track the latest rotated transient for (x_name, M, K, walsh_row); invalidate if x_name is overwritten!
+        rot_cache: dict[tuple[str, int, int, int], str] = {}
         new_nodes: list[IRNode] = []
         hoisted = 0
         reused = 0
@@ -3521,10 +3524,12 @@ class PassHoistOrthoBasisTransforms:
                     and x_val is not None
                     and x_val.mg_dtype == MG_DTYPE_BF16
                 ):
-                    key = (x_nm, M, K)
+                    walsh_row = int(node.attrs.get("antithetic_depth_idx", 0)) & 63
+                    basis = antithetic_fwht64_basis(walsh_row) if walsh_row > 0 else RAD_FWHT64_BASIS
+                    key = (x_nm, M, K, walsh_row)
                     rot_nm = rot_cache.get(key)
                     if rot_nm is None:
-                        rot_nm = f"{x_nm}__fwht64_{idx}"
+                        rot_nm = f"{x_nm}__fwht64_w{walsh_row}_{idx}"
                         graph.values[rot_nm] = IRValue(
                             name=rot_nm,
                             shape=(M, K),
@@ -3534,7 +3539,7 @@ class PassHoistOrthoBasisTransforms:
                             domain=DataDomain.RESIDUAL_ACT,
                             storage_codec=StorageCodec.BF16,
                             in_hadamard_basis=True,
-                            basis=RAD_FWHT64_BASIS,
+                            basis=basis,
                         )
                         new_nodes.append(
                             IRNode(
@@ -3542,9 +3547,13 @@ class PassHoistOrthoBasisTransforms:
                                 mg_dtype=MG_DTYPE_BF16,
                                 inputs=[x_nm, None],
                                 outputs=[rot_nm, None, None],
-                                u=[M, K, K, 0, 0, int(codec), 0, 0],
+                                u=[M, K, K, 0, 0, int(codec), 0, walsh_row << 16],
                                 f=[0.0, 0.0, 0.0, 0.0],
-                                attrs={"hoisted_fwht64": True},
+                                attrs={
+                                    "hoisted_fwht64": True,
+                                    "antithetic_depth_idx": walsh_row,
+                                    "ortho_basis": basis,
+                                },
                             )
                         )
                         rot_cache[key] = rot_nm
@@ -3568,6 +3577,466 @@ class PassHoistOrthoBasisTransforms:
         return hoisted
 
 
+class PassRewriteRecurrentCarry:
+    """Automatic O(sqrt(L)) Decay-ΣΔ rewrite pass over ordinary MeshIR graphs.
+
+    Uniformly recognizes standard residual & gated recurrences without requiring
+    manual ``torch.ops.mesh.recurrent_carry_step`` calls:
+      1. Gated recurrence (minGRU / diagonal SSM):
+           ``a = MG_EW_RSUB_CONST(z, 1.0)`` -> ``p = MG_EW_MUL(a, h_cur)`` -> ``h_next = MG_EW_ADD(p, u)``
+         Fuses all 3 ops into ONE ``MG_OP_RECURRENT_CARRY_STEP`` with
+         ``one_minus_decay=1`` (exact ``1 - z`` in FP32 registers) and threads a
+         ``bf16×i8_blk64`` (3.03 B/elem) error-feedback carry state!
+      2. Explicit or chained residual addition (Pre-Norm ResNet / Transformer):
+           ``h_next = MG_EW_ADD(h_cur, u)`` on nodes marked ``rewrite_recurrent_carry=True``
+           (or when ``enable_auto_residual_chains=True`` on chains of depth >= 2).
+    """
+
+    def __init__(self, *, enable_auto_residual_chains: bool = False) -> None:
+        self.enable_auto_residual_chains = bool(enable_auto_residual_chains)
+
+    def run(self, graph: MeshIRGraph) -> int:
+        rewrites = 0
+        gated_fused = 0
+        residual_fused = 0
+
+        # Track (carry_i8, carry_scale) attached to each logical hidden state tensor.
+        carry_map: dict[str, tuple[str, str]] = {}
+        prod_by_name: dict[str, int] = {}
+        for idx, n in enumerate(graph.nodes):
+            if n.outputs and n.outputs[0] is not None:
+                prod_by_name[n.outputs[0]] = idx
+
+        use_counts: dict[str, int] = {}
+        for n in graph.nodes:
+            for inp in n.inputs:
+                if inp is not None:
+                    use_counts[inp] = use_counts.get(inp, 0) + 1
+
+        # Detect residual ADD chains if auto-chaining is enabled.
+        add_chain_nodes: set[int] = set()
+        if self.enable_auto_residual_chains:
+            add_depth: dict[str, int] = {}
+            add_sources: dict[str, list[int]] = {}
+            for idx, n in enumerate(graph.nodes):
+                if n.kind == MG_OP_ELEMENTWISE and int(n.u[1]) == MG_EW_ADD and len(n.inputs) >= 2 and n.outputs and n.outputs[0]:
+                    a, b = n.inputs[0], n.inputs[1]
+                    d_a = add_depth.get(a, 0) if a else 0
+                    d_b = add_depth.get(b, 0) if b else 0
+                    d = max(d_a, d_b) + 1
+                    out = n.outputs[0]
+                    add_depth[out] = d
+                    prev = add_sources.get(a if d_a >= d_b else b, [])
+                    add_sources[out] = [*prev, idx]
+                    if d >= 2:
+                        add_chain_nodes.update(add_sources[out])
+
+        dead: set[int] = set()
+        replacements: dict[int, IRNode] = {}
+
+        def _alloc_carry_pair(tag: str, n_elems: int) -> tuple[str, str]:
+            ci8 = f"{tag}__sd_i8"
+            csc = f"{tag}__sd_sc"
+            n_blks = max(1, (n_elems + 63) // 64)
+            graph.values[ci8] = IRValue(
+                name=ci8,
+                shape=(n_elems,),
+                mg_dtype=MG_DTYPE_U32,
+                nbytes=n_elems,
+                buf_kind=MG_BUF_TRANSIENT,
+                domain=DataDomain.RESIDUAL_ACT,
+                storage_codec=StorageCodec.HAD_INT8,
+            )
+            graph.values[csc] = IRValue(
+                name=csc,
+                shape=(n_blks,),
+                mg_dtype=MG_DTYPE_BF16,
+                nbytes=n_blks * 2,
+                buf_kind=MG_BUF_TRANSIENT,
+                domain=DataDomain.RESIDUAL_ACT,
+                storage_codec=StorageCodec.BF16,
+            )
+            return (ci8, csc)
+
+        for idx, node in enumerate(graph.nodes):
+            if idx in dead or node.kind != MG_OP_ELEMENTWISE or int(node.u[1]) != MG_EW_ADD:
+                continue
+            if len(node.inputs) < 2 or not node.outputs or node.outputs[0] is None:
+                continue
+            out_nm = node.outputs[0]
+            out_val = graph.values.get(out_nm)
+            if out_val is None or out_val.mg_dtype != MG_DTYPE_BF16:
+                continue
+            n_elems = int(node.u[0])
+            if n_elems <= 0 or (n_elems % 64) != 0:
+                continue
+
+            # Pattern 1: Gated recurrence ADD(MUL(RSUB_CONST(z, 1.0), h_cur), u)
+            matched_gated = False
+            for p_pos, u_pos in ((0, 1), (1, 0)):
+                p_nm = node.inputs[p_pos]
+                u_nm = node.inputs[u_pos]
+                if p_nm is None or u_nm is None or p_nm not in prod_by_name:
+                    continue
+                p_idx = prod_by_name[p_nm]
+                p_node = graph.nodes[p_idx]
+                if (
+                    p_node.kind == MG_OP_ELEMENTWISE
+                    and int(p_node.u[1]) == MG_EW_MUL
+                    and len(p_node.inputs) >= 2
+                    and use_counts.get(p_nm, 0) == 1
+                ):
+                    for a_pos, h_pos in ((0, 1), (1, 0)):
+                        a_nm = p_node.inputs[a_pos]
+                        h_nm = p_node.inputs[h_pos]
+                        if a_nm is None or h_nm is None or a_nm not in prod_by_name:
+                            continue
+                        a_idx = prod_by_name[a_nm]
+                        a_node = graph.nodes[a_idx]
+                        if (
+                            a_node.kind == MG_OP_ELEMENTWISE
+                            and int(a_node.u[1]) == MG_EW_RSUB_CONST
+                            and abs(float(a_node.f[0]) - 1.0) < 1e-5
+                            and a_node.inputs
+                            and a_node.inputs[0] is not None
+                        ):
+                            z_nm = a_node.inputs[0]
+                            in_ci8, in_csc = carry_map.get(h_nm, (None, None))
+                            if in_ci8 is None:
+                                in_ci8, in_csc = _alloc_carry_pair(f"{h_nm}_init_{idx}", n_elems)
+                                carry_map[h_nm] = (in_ci8, in_csc)
+                            out_ci8, out_csc = _alloc_carry_pair(out_nm, n_elems)
+                            carry_map[out_nm] = (out_ci8, out_csc)
+                            replacements[idx] = IRNode(
+                                kind=MG_OP_RECURRENT_CARRY_STEP,
+                                mg_dtype=MG_DTYPE_BF16,
+                                inputs=[h_nm, in_ci8, in_csc, u_nm, z_nm],
+                                outputs=[out_nm, out_ci8, out_csc],
+                                u=[n_elems, 3, 0, 0, 0, 0, 0, 0],  # flags: has_decay=1 | one_minus_decay=2
+                                f=[0.0, 0.0, 0.0, 0.0],
+                                attrs={
+                                    "auto_rewritten_carry": True,
+                                    "carry_pattern": "gated_one_minus_z",
+                                },
+                            )
+                            dead.add(p_idx)
+                            if use_counts.get(a_nm, 0) == 1:
+                                dead.add(a_idx)
+                            gated_fused += 1
+                            rewrites += 1
+                            matched_gated = True
+                            break
+                if matched_gated:
+                    break
+
+            if matched_gated:
+                continue
+
+            # Pattern 2: Residual stream addition h_next = h_cur + u
+            if bool(node.attrs.get("rewrite_recurrent_carry", False)) or (idx in add_chain_nodes):
+                h_nm, u_nm = node.inputs[0], node.inputs[1]
+                if h_nm is None or u_nm is None:
+                    continue
+                if u_nm in carry_map and h_nm not in carry_map:
+                    h_nm, u_nm = u_nm, h_nm
+                in_ci8, in_csc = carry_map.get(h_nm, (None, None))
+                if in_ci8 is None:
+                    in_ci8, in_csc = _alloc_carry_pair(f"{h_nm}_init_{idx}", n_elems)
+                    carry_map[h_nm] = (in_ci8, in_csc)
+                out_ci8, out_csc = _alloc_carry_pair(out_nm, n_elems)
+                carry_map[out_nm] = (out_ci8, out_csc)
+                replacements[idx] = IRNode(
+                    kind=MG_OP_RECURRENT_CARRY_STEP,
+                    mg_dtype=MG_DTYPE_BF16,
+                    inputs=[h_nm, in_ci8, in_csc, u_nm, None],
+                    outputs=[out_nm, out_ci8, out_csc],
+                    u=[n_elems, 0, 0, 0, 0, 0, 0, 0],
+                    f=[0.0, 0.0, 0.0, 0.0],
+                    attrs={
+                        "auto_rewritten_carry": True,
+                        "carry_pattern": "residual_sum",
+                    },
+                )
+                residual_fused += 1
+                rewrites += 1
+
+        if rewrites > 0:
+            new_nodes: list[IRNode] = []
+            for idx, n in enumerate(graph.nodes):
+                if idx in dead:
+                    continue
+                new_nodes.append(replacements.get(idx, n))
+            graph.nodes = new_nodes
+
+        graph.pass_log.append(
+            f"PassRewriteRecurrentCarry(rewrites={rewrites}, gated={gated_fused}, residual={residual_fused})"
+        )
+        return rewrites
+
+
+class PassLowerCodecExpr:
+    """Recursive IR lowering pass for arbitrary composed ``CodecExpr`` trees.
+
+    Lowers any ``MG_OP_LINEAR`` or ``MG_OP_WCODEC_LINEAR`` node carrying an
+    explicit ``attrs['codec_expr']`` (``DiagonalGauge``, ``OrthoWrap``,
+    ``SparseOutlierSplit``, ``BlockSplitSum`` with arbitrary S strata,
+    ``ResidualCode`` low-rank or 2-term, ``SubspaceSplitSum``) uniformly into
+    ``MeshIR`` ops shared by AS5 Metal 4 and SM120 CUDA SASS.
+    """
+
+    def run(self, graph: MeshIRGraph) -> int:
+        from .codec_algebra import (
+            BlockSplitSum,
+            DiagonalGauge,
+            OrthoWrap,
+            ResidualCode,
+            SubspaceSplitSum,
+            lower_atom_to_storage_codec,
+        )
+
+        rewrites = 0
+        new_nodes: list[IRNode] = []
+
+        # Map output buffer -> index in new_nodes to fold DiagonalGauge into preceding RMSNorm.
+        norm_by_out: dict[str, int] = {}
+
+        def _unwrap_gauge_and_ortho(expr, x_nm: str, node: IRNode, idx: int) -> tuple[Any, str, int, OrthoBasis]:
+            walsh_row = int(node.attrs.get("antithetic_depth_idx", 0)) & 63
+            basis = RAD_FWHT64_BASIS
+            cur = expr
+            while isinstance(cur, (DiagonalGauge, OrthoWrap)):
+                if isinstance(cur, DiagonalGauge):
+                    if cur.folded_into_norm and x_nm in norm_by_out:
+                        new_nodes[norm_by_out[x_nm]].attrs["diagonal_gauge_folded"] = True
+                    elif not cur.folded_into_norm and node.attrs.get("gauge_scale_buf"):
+                        sc_out = f"{x_nm}__dg_{idx}"
+                        xv = graph.values.get(x_nm)
+                        graph.values[sc_out] = IRValue(
+                            name=sc_out,
+                            shape=xv.shape if xv else (int(node.u[0]), int(node.u[2])),
+                            mg_dtype=xv.mg_dtype if xv else MG_DTYPE_BF16,
+                            nbytes=xv.nbytes if xv else int(node.u[0]) * int(node.u[2]) * 2,
+                            buf_kind=MG_BUF_TRANSIENT,
+                            domain=DataDomain.RESIDUAL_ACT,
+                        )
+                        new_nodes.append(
+                            IRNode(
+                                kind=MG_OP_ELEMENTWISE,
+                                mg_dtype=MG_DTYPE_BF16,
+                                inputs=[x_nm, node.attrs["gauge_scale_buf"]],
+                                outputs=[sc_out],
+                                u=[int(node.u[0]) * int(node.u[2]), MG_EW_MUL, 0, 0, 0, 0, 0, 0],
+                                attrs={"diagonal_gauge_unfolded": True},
+                            )
+                        )
+                        x_nm = sc_out
+                    cur = cur.inner
+                elif isinstance(cur, OrthoWrap):
+                    basis = cur.basis
+                    if basis.kind == OrthoKind.RADEMACHER_FWHT:
+                        xor_mask = basis.rad_sign_mask ^ RAD_FWHT64_BASIS.rad_sign_mask
+                        if xor_mask != 0:
+                            # Recover 6-bit Walsh row index from sign-mask bit positions 1,2,4,8,16,32.
+                            r = 0
+                            for bit_i in range(6):
+                                if (xor_mask >> (1 << bit_i)) & 1:
+                                    r |= 1 << bit_i
+                            walsh_row = r
+                    cur = cur.inner
+            return cur, x_nm, walsh_row, basis
+
+        for idx, node in enumerate(graph.nodes):
+            if node.kind == MG_OP_RMS_NORM and node.outputs and node.outputs[0]:
+                norm_by_out[node.outputs[0]] = len(new_nodes)
+                new_nodes.append(node)
+                continue
+
+            expr = node.attrs.get("codec_expr")
+            if (
+                expr is None
+                or node.kind not in (MG_OP_LINEAR, MG_OP_WCODEC_LINEAR)
+                or not bool(node.attrs.get("lower_codec_expr", False))
+            ):
+                new_nodes.append(node)
+                continue
+
+            M, N, K = int(node.u[0]), int(node.u[1]), int(node.u[2])
+            x_nm = node.inputs[0]
+            out_nm = node.outputs[0]
+            if x_nm is None or out_nm is None:
+                new_nodes.append(node)
+                continue
+
+            core, eff_x, walsh_row, basis = _unwrap_gauge_and_ortho(expr, x_nm, node, idx)
+            softcap = float(node.f[0])
+            scale = float(node.f[1])
+
+            if isinstance(core, BlockSplitSum):
+                active = [s for s in core.strata if s.width > 0]
+                stratum_bufs: dict[str, tuple[str | None, str | None, str | None]] = node.attrs.get(
+                    "stratum_weight_bufs", {}
+                )
+                perm_buf = node.attrs.get("perm_buf")
+                # Emit one MG_OP_BLOCK_SPLIT_PACK covering arbitrary S strata (packed in batches of 3).
+                tier_nodes: list[IRNode] = []
+                for s_i, st in enumerate(active):
+                    st_core, _, st_walsh, st_basis = _unwrap_gauge_and_ortho(st.codec, eff_x, node, idx)
+                    sc = lower_atom_to_storage_codec(st_core) or StorageCodec.BF16
+                    act_s = f"{eff_x}__cs_{idx}_{s_i}"
+                    st_dtype = MG_DTYPE_F32 if sc == StorageCodec.BF16 and getattr(st_core, "kind", None) == "fp32" else MG_DTYPE_BF16
+                    graph.values[act_s] = IRValue(
+                        name=act_s,
+                        shape=(M, st.width),
+                        mg_dtype=st_dtype,
+                        nbytes=M * st.width * (4 if st_dtype == MG_DTYPE_F32 else 2),
+                        buf_kind=MG_BUF_TRANSIENT,
+                        domain=DataDomain.RESIDUAL_ACT,
+                        storage_codec=sc,
+                        in_hadamard_basis=(sc in HADAMARD_CODECS),
+                        basis=st_basis if sc in HADAMARD_CODECS else IDENTITY_BASIS,
+                    )
+                    new_nodes.append(
+                        IRNode(
+                            kind=MG_OP_BLOCK_SPLIT_PACK,
+                            mg_dtype=st_dtype,
+                            inputs=[eff_x, perm_buf],
+                            outputs=[act_s, None, None],
+                            u=[M, K, st.width, 0, 0, int(sc), 0, (st_walsh << 16) | (0x100 if st_dtype == MG_DTYPE_F32 else 0)],
+                            attrs={
+                                "stratum_name": st.name,
+                                "antithetic_depth_idx": st_walsh,
+                                "from_codec_expr": True,
+                            },
+                        )
+                    )
+                    wb, sb, mb = stratum_bufs.get(st.name, (node.inputs[1], None, None))
+                    accum = 1 if s_i > 0 else 0
+                    is_last = s_i == (len(active) - 1)
+                    ec = resolve_exec_codomain(sc, M)
+                    tier_nodes.append(
+                        IRNode(
+                            kind=MG_OP_WCODEC_LINEAR,
+                            mg_dtype=node.mg_dtype,
+                            inputs=[act_s, wb, sb, mb, out_nm if accum else None],
+                            outputs=[out_nm],
+                            u=[M, N, st.width, int(sc), int(ec), accum, 1 if sc in HADAMARD_CODECS else 0, 0],
+                            f=[softcap if is_last else 0.0, scale if is_last else 0.0, 0.0, 0.0],
+                            attrs={
+                                "codec": sc,
+                                "codec_expr": st.codec,
+                                "stratum_name": st.name,
+                                "antithetic_depth_idx": st_walsh,
+                                "from_codec_expr": True,
+                            },
+                        )
+                    )
+                new_nodes.extend(tier_nodes)
+                rewrites += 1
+            elif isinstance(core, (ResidualCode, SubspaceSplitSum)):
+                base_expr = core.base if isinstance(core, ResidualCode) else core.complement
+                base_core, _, base_walsh, base_basis = _unwrap_gauge_and_ortho(base_expr, eff_x, node, idx)
+                base_sc = lower_atom_to_storage_codec(base_core) or StorageCodec.HAD_INT6
+                ec = resolve_exec_codomain(base_sc, M)
+                mmse_gain = float(node.attrs.get("mmse_gain", 1.0)) if getattr(core, "mmse_gauge", False) else 1.0
+                eff_scale = (scale * mmse_gain) if scale != 0.0 else (mmse_gain if abs(mmse_gain - 1.0) > 1e-6 else 0.0)
+                r = int(core.rank_r)
+                w_base = node.inputs[1]
+                s_base = node.inputs[2] if len(node.inputs) > 2 else None
+                m_base = node.inputs[3] if len(node.inputs) > 3 else None
+
+                # Base projection
+                new_nodes.append(
+                    IRNode(
+                        kind=MG_OP_WCODEC_LINEAR,
+                        mg_dtype=node.mg_dtype,
+                        inputs=[eff_x, w_base, s_base, m_base, None],
+                        outputs=[out_nm],
+                        u=[M, N, K, int(base_sc), int(ec), 0, 0, 0],
+                        f=[0.0, 0.0, 0.0, 0.0],
+                        attrs={
+                            "codec": base_sc,
+                            "codec_expr": base_expr,
+                            "antithetic_depth_idx": base_walsh,
+                            "ortho_basis": base_basis,
+                            "residual_rank": r,
+                            "from_codec_expr": True,
+                        },
+                    )
+                )
+                if r > 0:
+                    # Low-rank residual / subspace branch: t = X @ V_r^T ([M, r]), out += t @ U_r^T ([M, N])
+                    vr_buf = node.attrs.get("vr_buf")
+                    ur_buf = node.attrs.get("ur_buf")
+                    mid_nm = f"{out_nm}__lr_mid_{idx}"
+                    graph.values[mid_nm] = IRValue(
+                        name=mid_nm,
+                        shape=(M, r),
+                        mg_dtype=MG_DTYPE_BF16,
+                        nbytes=M * r * 2,
+                        buf_kind=MG_BUF_TRANSIENT,
+                        domain=DataDomain.RESIDUAL_ACT,
+                    )
+                    new_nodes.append(
+                        IRNode(
+                            kind=MG_OP_LINEAR,
+                            mg_dtype=MG_DTYPE_BF16,
+                            inputs=[eff_x, vr_buf],
+                            outputs=[mid_nm],
+                            u=[M, r, K, 0, 0, 0, 0, 0],
+                            attrs={"from_codec_expr": True, "residual_stage": "v_proj", "rank_r": r},
+                        )
+                    )
+                    new_nodes.append(
+                        IRNode(
+                            kind=MG_OP_WCODEC_LINEAR,
+                            mg_dtype=node.mg_dtype,
+                            inputs=[mid_nm, ur_buf, None, None, out_nm],
+                            outputs=[out_nm],
+                            u=[M, N, r, int(StorageCodec.BF16), int(ExecCodomain.SIMD_GEMV), 1, 0, 0],
+                            f=[softcap, eff_scale, 0.0, 0.0],
+                            attrs={"from_codec_expr": True, "residual_stage": "u_accum", "rank_r": r},
+                        )
+                    )
+                else:
+                    # Full-rank 2-term residual: out += X @ W_res^T
+                    res_core, _, res_walsh, _ = _unwrap_gauge_and_ortho(core.residual, eff_x, node, idx)
+                    res_sc = lower_atom_to_storage_codec(res_core) or base_sc
+                    new_nodes.append(
+                        IRNode(
+                            kind=MG_OP_WCODEC_LINEAR,
+                            mg_dtype=node.mg_dtype,
+                            inputs=[eff_x, node.attrs.get("w_res_buf"), node.attrs.get("s_res_buf"), None, out_nm],
+                            outputs=[out_nm],
+                            u=[M, N, K, int(res_sc), int(resolve_exec_codomain(res_sc, M)), 1, 0, 0],
+                            f=[softcap, eff_scale, 0.0, 0.0],
+                            attrs={
+                                "codec": res_sc,
+                                "antithetic_depth_idx": res_walsh,
+                                "from_codec_expr": True,
+                                "residual_stage": "two_term_accum",
+                            },
+                        )
+                    )
+                rewrites += 1
+            else:
+                # Single-stratum composed leaf (DiagonalGauge ∘ OrthoWrap(antithetic) ∘ Atom/SparseOutlierSplit)
+                sc = lower_atom_to_storage_codec(core) or StorageCodec.HAD_INT6
+                node.kind = MG_OP_WCODEC_LINEAR
+                node.inputs[0] = eff_x
+                node.u[3] = int(sc)
+                node.u[4] = int(resolve_exec_codomain(sc, M))
+                node.attrs["codec"] = sc
+                node.attrs["antithetic_depth_idx"] = walsh_row
+                node.attrs["ortho_basis"] = basis
+                node.attrs["from_codec_expr"] = True
+                new_nodes.append(node)
+                rewrites += 1
+
+        graph.nodes = new_nodes
+        graph.pass_log.append(f"PassLowerCodecExpr(rewrites={rewrites})")
+        return rewrites
+
+
 def run_numerics_ir_pipeline(
     graph: MeshIRGraph,
     *,
@@ -3578,10 +4047,12 @@ def run_numerics_ir_pipeline(
     tp_rank: int = 0,
     registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
     tile_algebra: Any = None,
+    enable_auto_residual_carry: bool = False,
 ) -> MeshIRGraph:
     """Run the complete numerics IR optimization pipeline in canonical order."""
     from .tile_algebra import tile_algebra_for_target
 
+    PassLowerCodecExpr().run(graph)
     PassAutoBlockSplitLinear(
         kurtosis_threshold=kurtosis_threshold,
         min_snr_db=min_snr_db,
@@ -3589,9 +4060,10 @@ def run_numerics_ir_pipeline(
         tp_rank=tp_rank,
         registry=registry,
     ).run(graph)
+    PassRewriteRecurrentCarry(enable_auto_residual_chains=enable_auto_residual_carry).run(graph)
+    PassTypeRecurrentCodecs().run(graph)
     PassHoistOrthoBasisTransforms().run(graph)
     PassCancelOrthogonalTransforms().run(graph)
-    PassTypeRecurrentCodecs().run(graph)
     PassCSEAndFuseNormPairCat().run(graph)
     PassFuseSoftcapAndActivations().run(graph)
     PassCollapseAppendAndCopyBisim().run(graph)

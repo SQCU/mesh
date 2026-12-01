@@ -72,6 +72,8 @@ from .numerics_ir import (
     PassCoalesceCollectivesAndScheduleStreams,
     PassHoistOrthoBasisTransforms,
     PassHoistTransientBuffers,
+    PassLowerCodecExpr,
+    PassRewriteRecurrentCarry,
     PassSelectExecCodomain,
     PassTileAlgebraify,
     PassTypeRecurrentCodecs,
@@ -3027,9 +3029,11 @@ def run_sm120_ir_pipeline(
     PassTileAlgebraify(SM120_TILE_ALGEBRA).run(graph)
     PassMatchStereotypicalPatterns(cfg).run(graph)
     _plan_prepacked_block_split(graph, cfg)
+    PassLowerCodecExpr().run(graph)
+    PassRewriteRecurrentCarry().run(graph)
+    PassTypeRecurrentCodecs().run(graph)
     PassHoistOrthoBasisTransforms().run(graph)
     PassCancelOrthogonalTransforms().run(graph)
-    PassTypeRecurrentCodecs().run(graph)
     PassCancelRedundantCastsAndFills().run(graph)
     PassSelectExecCodomain().run(graph)
     PassTileAlgebraify(SM120_TILE_ALGEBRA).run(graph)

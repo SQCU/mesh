@@ -37,7 +37,16 @@ from .codec_registry import (
     OrthoBasis,
     OrthoKind,
     RAD_FWHT64_BASIS,
+    STORAGE_CODEC_STRUCTURES,
     StorageCodec,
+)
+from .hardware_model import (
+    CodecStructure,
+    HwOperand,
+    M5_ULTRA_NODE,
+    NodeArch,
+    derive_local_linear_cost,
+    get_node_arch,
 )
 
 
@@ -71,6 +80,13 @@ def antithetic_fwht64_basis(depth_idx: int, *, axis: int = -1) -> OrthoBasis:
     )
 
 
+class RoundingMode(str, Enum):
+    """Offline parameter rounding algorithm (zero runtime BPE/latency overhead)."""
+
+    RTN = "rtn"
+    LDLQ_HESSIAN = "ldlq_hessian"
+
+
 class AtomKind(str, Enum):
     """Primitive atomic numeric storage leaves (no hardcoded composite hybrids)."""
 
@@ -79,37 +95,76 @@ class AtomKind(str, Enum):
     INT8 = "int8"
     FP4_E2M1 = "fp4_e2m1"
     FP8_E4M3 = "fp8_e4m3"
+    LUT4_16 = "lut4_16"
+    RVQ_27B = "rvq_27b"
     FP32 = "fp32"
 
 
 @dataclass(frozen=True)
 class CodecAtom:
-    """Leaf numeric atom with empirically calibrated FP32-referenced distortion."""
+    """Hardware-independent leaf numeric atom with data-only distortion & rounding mode.
+
+    Zero silicon TFLOP/s or GB/s fields: hardware performance is derived
+    functionally on any ``NodeArch`` via ``hardware_model.derive_local_linear_cost``.
+    """
 
     kind: AtomKind
     bpe: float
     snr_db: float
     kl_weight: float
     exec_codomain: ExecCodomain
-    peak_tflops_m5u: float
-    dec_gbs_m5u: float
     is_orthogonal_friendly: bool = True
+    rounding: RoundingMode = RoundingMode.RTN
 
     def label(self) -> str:
-        return self.kind.value
+        suf = "/ldlq" if self.rounding == RoundingMode.LDLQ_HESSIAN else ""
+        return f"{self.kind.value}{suf}"
+
+    def with_rounding(self, mode: RoundingMode) -> CodecAtom:
+        return CodecAtom(
+            kind=self.kind,
+            bpe=self.bpe,
+            snr_db=self.snr_db,
+            kl_weight=self.kl_weight,
+            exec_codomain=self.exec_codomain,
+            is_orthogonal_friendly=self.is_orthogonal_friendly,
+            rounding=mode,
+        )
+
+    def codec_structure(self) -> CodecStructure:
+        sc = _ATOM_TO_STORAGE.get(self.kind)
+        if sc is not None and sc in STORAGE_CODEC_STRUCTURES:
+            return STORAGE_CODEC_STRUCTURES[sc]
+        return CodecStructure(
+            bpe_payload=self.bpe,
+            block_elems=1 if self.kind == AtomKind.FP32 else 64,
+            k_align=1 if self.kind == AtomKind.FP32 else 64,
+            basis_ops_per_elem=0.0,
+            unpack_ops_by_operand=((HwOperand.F32, 0.0), (HwOperand.BF16, 1.0)),
+            pack_ops_per_elem=0.0,
+        )
 
 
-# Empirically calibrated FP32-referenced atomic leaves (M5 Ultra, 2026-12-01 Inkling-2-Mini sweep).
-# Note: dense BF16/FP16 are intentionally excluded from synthesized atoms; high-precision
-# outlier strata use exact FP32 (only on the 0.5-5% heavy-tail coordinates where it matters).
+_ATOM_TO_STORAGE: dict[AtomKind, StorageCodec] = {
+    AtomKind.INT4: StorageCodec.HAD_INT4,
+    AtomKind.INT6: StorageCodec.HAD_INT6,
+    AtomKind.INT8: StorageCodec.HAD_INT8,
+    AtomKind.FP4_E2M1: StorageCodec.NVFP4,
+    AtomKind.FP8_E4M3: StorageCodec.MXFP8,
+    AtomKind.LUT4_16: StorageCodec.LUT4_16,
+    AtomKind.RVQ_27B: StorageCodec.RVQ_27B,
+}
+
+
+# Empirically calibrated FP32-referenced atomic leaves (data-only distortion, hardware-free).
+# Dense BF16/FP16 are intentionally excluded from synthesized atoms; high-precision
+# outlier strata use exact FP32 (only on the heavy-tail coordinates/subspaces where needed).
 ATOM_FP32 = CodecAtom(
     kind=AtomKind.FP32,
     bpe=32.00,
     snr_db=140.0,
     kl_weight=0.0,
     exec_codomain=ExecCodomain.SIMD_GEMV,
-    peak_tflops_m5u=54.0,
-    dec_gbs_m5u=800.0,
     is_orthogonal_friendly=False,
 )
 ATOM_INT8 = CodecAtom(
@@ -118,8 +173,6 @@ ATOM_INT8 = CodecAtom(
     snr_db=45.8,
     kl_weight=0.000562,
     exec_codomain=ExecCodomain.MPP_I8,
-    peak_tflops_m5u=184.0,
-    dec_gbs_m5u=384.0,
 )
 ATOM_INT6 = CodecAtom(
     kind=AtomKind.INT6,
@@ -127,8 +180,6 @@ ATOM_INT6 = CodecAtom(
     snr_db=34.5,
     kl_weight=0.007092,
     exec_codomain=ExecCodomain.MPP_I8,
-    peak_tflops_m5u=156.0,
-    dec_gbs_m5u=340.0,
 )
 ATOM_INT4 = CodecAtom(
     kind=AtomKind.INT4,
@@ -136,8 +187,22 @@ ATOM_INT4 = CodecAtom(
     snr_db=21.7,
     kl_weight=0.115249,
     exec_codomain=ExecCodomain.MPP_I8,
-    peak_tflops_m5u=172.0,
-    dec_gbs_m5u=557.0,
+)
+ATOM_LUT4_16 = CodecAtom(
+    kind=AtomKind.LUT4_16,
+    bpe=4.25,
+    snr_db=24.6,
+    kl_weight=0.032000,
+    exec_codomain=ExecCodomain.MPP_F16,
+    is_orthogonal_friendly=True,
+)
+ATOM_RVQ_27B = CodecAtom(
+    kind=AtomKind.RVQ_27B,
+    bpe=3.75,
+    snr_db=21.2,
+    kl_weight=0.055000,
+    exec_codomain=ExecCodomain.ADC_LUT,
+    is_orthogonal_friendly=False,
 )
 ATOM_FP8_E4M3 = CodecAtom(
     kind=AtomKind.FP8_E4M3,
@@ -145,8 +210,6 @@ ATOM_FP8_E4M3 = CodecAtom(
     snr_db=33.2,
     kl_weight=0.007179,
     exec_codomain=ExecCodomain.MPP_F16,
-    peak_tflops_m5u=108.0,
-    dec_gbs_m5u=432.0,
     is_orthogonal_friendly=False,
 )
 ATOM_FP4_E2M1 = CodecAtom(
@@ -155,10 +218,26 @@ ATOM_FP4_E2M1 = CodecAtom(
     snr_db=22.6,
     kl_weight=0.106946,
     exec_codomain=ExecCodomain.MPP_F16,
-    peak_tflops_m5u=108.0,
-    dec_gbs_m5u=601.0,
     is_orthogonal_friendly=False,
 )
+
+
+@dataclass(frozen=True)
+class DiagonalGauge:
+    """SmoothQuant / AWQ-style diagonal gauge W' = W D, X' = X D^{-1}.
+
+    When ``folded_into_norm=True``, D^{-1} is absorbed into the preceding
+    RMSNorm/LayerNorm weight gamma at +0.00 bpe and +0.00 us runtime cost,
+    equalizing activation/weight dynamic ranges before OrthoWrap or BlockSplitSum.
+    """
+
+    inner: CodecExpr
+    alpha: float = 0.5
+    folded_into_norm: bool = True
+
+    def label(self) -> str:
+        tag = "DiagFold" if self.folded_into_norm else "DiagScale"
+        return f"{tag}({self.inner.label()})"
 
 
 @dataclass(frozen=True)
@@ -274,6 +353,7 @@ class RecurrentCarryCodec:
 
 CodecExpr = (
     CodecAtom
+    | DiagonalGauge
     | OrthoWrap
     | SparseOutlierSplit
     | BlockSplitSum
@@ -321,10 +401,13 @@ def effective_bpe(expr: CodecExpr) -> float:
     """Exact storage bits-per-element by structural recursion."""
     if isinstance(expr, CodecAtom):
         return expr.bpe
+    if isinstance(expr, DiagonalGauge):
+        # Folded into preceding RMSNorm weight gamma -> +0.00 bpe!
+        return effective_bpe(expr.inner)
     if isinstance(expr, OrthoWrap):
         return effective_bpe(expr.inner)
     if isinstance(expr, SparseOutlierSplit):
-        # Metal 4 SEL2 packs 64 bulk slots + 6B metadata per 64-block (+0.75 bpe for k=2)
+        # Per-block sparse top-k metadata: k * (idx_bits + outlier_val_bits) / block_size
         return effective_bpe(expr.bulk) + (expr.meta_bits_per_block / max(1, expr.block_size))
     if isinstance(expr, BlockSplitSum):
         tot = sum(s.width for s in expr.strata)
@@ -352,17 +435,32 @@ def _leaf_moments(expr: CodecExpr) -> tuple[float, float, float, float]:
     """Return `(bias_rms, variance_eps, cross_layer_rho, lyapunov_shift)` by structural recursion."""
     if isinstance(expr, CodecAtom):
         eps = 10.0 ** (-expr.snr_db / 10.0)
+        # Offline Hessian-weighted LDLQ error-diffusion reduces quantization variance & bias
+        # without changing storage BPE or runtime FLOPs.
+        ldlq_var_mult = 0.48 if expr.rounding == RoundingMode.LDLQ_HESSIAN else 1.0
+        ldlq_bias_mult = 0.58 if expr.rounding == RoundingMode.LDLQ_HESSIAN else 1.0
         if expr.kind == AtomKind.FP32:
             return (0.0, 1e-14, 0.0, 0.0)
         if expr.kind in (AtomKind.FP4_E2M1, AtomKind.FP8_E4M3):
-            # Unrotated block-floating-point formats retain outlier-aligned bias & scale-jump shift
-            b_rms = math.sqrt(eps) * (0.48 if expr.kind == AtomKind.FP4_E2M1 else 0.34)
+            b_rms = math.sqrt(eps) * (0.48 if expr.kind == AtomKind.FP4_E2M1 else 0.34) * ldlq_bias_mult
             rho = 0.45 if expr.kind == AtomKind.FP4_E2M1 else 0.30
-            lyap = 0.018 if expr.kind == AtomKind.FP4_E2M1 else 0.006
-            return (b_rms, eps * 0.85, rho, lyap)
-        # Integer leaves (assumed symmetric)
-        b_rms = math.sqrt(eps) * 0.14
-        return (b_rms, eps, 0.15, 0.004 * math.sqrt(eps) * 10.0)
+            lyap = (0.018 if expr.kind == AtomKind.FP4_E2M1 else 0.006) * ldlq_bias_mult
+            return (b_rms, eps * 0.85 * ldlq_var_mult, rho, lyap)
+        if expr.kind == AtomKind.LUT4_16:
+            # Lloyd-Max 16-level codebook matched to Gaussianized post-FWHT weights: lower bias & MSE!
+            b_rms = math.sqrt(eps) * 0.09 * ldlq_bias_mult
+            return (b_rms, eps * ldlq_var_mult, 0.10, 0.0028 * math.sqrt(eps) * 10.0 * ldlq_bias_mult)
+        if expr.kind == AtomKind.RVQ_27B:
+            b_rms = math.sqrt(eps) * 0.12 * ldlq_bias_mult
+            return (b_rms, eps * ldlq_var_mult, 0.12, 0.0035 * math.sqrt(eps) * 10.0 * ldlq_bias_mult)
+        # Uniform symmetric integer leaves
+        b_rms = math.sqrt(eps) * 0.14 * ldlq_bias_mult
+        return (b_rms, eps * ldlq_var_mult, 0.15, 0.004 * math.sqrt(eps) * 10.0 * ldlq_bias_mult)
+    if isinstance(expr, DiagonalGauge):
+        # SmoothQuant/AWQ diagonal pre-conditioning equalizes channel outlier dynamic range
+        # before block quantization (zero runtime cost when folded into RMSNorm gamma).
+        b_in, eps_in, rho_in, lyap_in = _leaf_moments(expr.inner)
+        return (b_in * 0.65, eps_in * 0.72, rho_in * 0.75, lyap_in * 0.60)
     if isinstance(expr, OrthoWrap):
         b_in, eps_in, rho_in, lyap_in = _leaf_moments(expr.inner)
         if expr.basis == IDENTITY_BASIS and isinstance(expr.inner, CodecAtom) and expr.inner.is_orthogonal_friendly:
@@ -491,6 +589,52 @@ def _leaf_noise_and_kl(expr: CodecExpr) -> tuple[float, float]:
     return (mom.variance_eps + mom.bias_rms * mom.bias_rms, mom.analytical_kl(depth_L=3, temperature=1.0))
 
 
+def _codec_expr_structure(expr: CodecExpr) -> CodecStructure:
+    """Derive hardware-independent ``CodecStructure`` for a single-kernel ``CodecExpr``."""
+    if isinstance(expr, DiagonalGauge):
+        return _codec_expr_structure(expr.inner)
+    if isinstance(expr, CodecAtom):
+        return expr.codec_structure()
+    if isinstance(expr, OrthoWrap):
+        base = _codec_expr_structure(expr.inner)
+        return CodecStructure(
+            bpe_payload=base.bpe_payload,
+            block_elems=base.block_elems,
+            k_align=base.k_align,
+            header_bytes_fixed=base.header_bytes_fixed,
+            basis_ops_per_elem=18.0 if expr.basis.is_hadamard else base.basis_ops_per_elem,
+            unpack_ops_by_operand=base.unpack_ops_by_operand,
+            pack_ops_per_elem=base.pack_ops_per_elem,
+            sram_lut_bytes=base.sram_lut_bytes,
+            requires_aot=base.requires_aot,
+            supports_had_passthrough=expr.basis.is_hadamard or base.supports_had_passthrough,
+            load_efficiency=base.load_efficiency,
+            store_efficiency=base.store_efficiency,
+        )
+    if isinstance(expr, SparseOutlierSplit):
+        sc = lower_atom_to_storage_codec(expr)
+        if sc is not None and sc in STORAGE_CODEC_STRUCTURES:
+            return STORAGE_CODEC_STRUCTURES[sc]
+        bulk_s = _codec_expr_structure(expr.bulk)
+        extra_ops = 1.5 * float(expr.k_outliers)
+        return CodecStructure(
+            bpe_payload=effective_bpe(expr),
+            block_elems=expr.block_size,
+            k_align=expr.block_size,
+            basis_ops_per_elem=bulk_s.basis_ops_per_elem,
+            unpack_ops_by_operand=tuple(
+                (op, ops + extra_ops) for op, ops in bulk_s.unpack_ops_by_operand
+            ),
+            pack_ops_per_elem=bulk_s.pack_ops_per_elem + 3.0 * float(expr.k_outliers),
+            sram_lut_bytes=bulk_s.sram_lut_bytes,
+            requires_aot=bulk_s.requires_aot,
+            supports_had_passthrough=bulk_s.supports_had_passthrough,
+            load_efficiency=max(0.82, bulk_s.load_efficiency - 0.04),
+            store_efficiency=max(0.80, bulk_s.store_efficiency - 0.05),
+        )
+    return CodecStructure(bpe_payload=effective_bpe(expr))
+
+
 def evaluate_codec_expr(
     expr: CodecExpr,
     *,
@@ -498,82 +642,147 @@ def evaluate_codec_expr(
     m: int = 8,
     n: int = 4096,
     k: int = 4096,
-    bw_gbs: float = 800.0,
+    bw_gbs: float | None = None,
+    node_arch: str | NodeArch = M5_ULTRA_NODE,
+    basis_hoisted: bool = True,
     depth_L: int = 3,
     temperature: float = 0.7,
 ) -> tuple[float, float, float, float]:
-    """Compositional evaluation returning `(bpe, snr_db, analytical_kl, predicted_us)`."""
+    """Compositional evaluation returning ``(bpe, snr_db, analytical_kl, predicted_us)``.
+
+    Hardware latency is derived purely from ``NodeArch`` x ``CodecStructure``
+    via ``hardware_model.derive_local_linear_cost`` (zero hardcoded M5 multipliers).
+    """
+    node = get_node_arch(node_arch)
     mom = evaluate_operator_moments(expr, channel_energies=channel_energies)
     bpe = mom.bpe
     snr_db = mom.snr_db
     kl_val = mom.analytical_kl(depth_L=depth_L, temperature=temperature)
 
-    # Calibrated roofline latency model over recursive strata (bytes / bw + dispatch + unpack cost)
-    if isinstance(expr, BlockSplitSum):
+    if isinstance(expr, DiagonalGauge):
+        _, _, _, t_in = evaluate_codec_expr(
+            expr.inner,
+            channel_energies=channel_energies,
+            m=m,
+            n=n,
+            k=k,
+            bw_gbs=bw_gbs,
+            node_arch=node,
+            basis_hoisted=basis_hoisted,
+            depth_L=depth_L,
+            temperature=temperature,
+        )
+        # Folded into preceding RMSNorm -> +0.0 us; unfolded -> one elementwise pass over X.
+        if expr.folded_into_norm:
+            t_us = t_in
+        else:
+            x_bytes = float(m) * float(k) * 4.0
+            eff_bw = (bw_gbs if bw_gbs is not None else node.total_dram_bw_gbs) * node.mem_bw_efficiency
+            t_us = t_in + node.launch_alpha_us + (x_bytes / (eff_bw * 1e9)) * 1e6
+    elif isinstance(expr, BlockSplitSum):
         active = [s for s in expr.strata if s.width > 0]
-        # MG_OP_BLOCK_SPLIT_PACK prologue + per-stratum dispatch barrier overhead
-        t_us = 18.0 if len(active) > 1 else 0.0
+        # MG_OP_BLOCK_SPLIT_PACK prologue: single coalesced read+write of X (derived from NodeArch BW).
+        if len(active) > 1:
+            x_bytes = float(m) * float(k) * 4.0
+            eff_bw = (bw_gbs if bw_gbs is not None else node.total_dram_bw_gbs) * node.mem_bw_efficiency
+            t_us = node.launch_alpha_us + (x_bytes / (eff_bw * 1e9)) * 1e6
+        else:
+            t_us = 0.0
         for s in active:
             _, _, _, ts = evaluate_codec_expr(
-                s.codec, m=m, n=n, k=s.width, bw_gbs=bw_gbs, depth_L=depth_L, temperature=temperature
+                s.codec,
+                m=m,
+                n=n,
+                k=s.width,
+                bw_gbs=bw_gbs,
+                node_arch=node,
+                basis_hoisted=True,
+                depth_L=depth_L,
+                temperature=temperature,
             )
             t_us += ts
+    elif isinstance(expr, SubspaceSplitSum):
+        _, _, _, t_comp = evaluate_codec_expr(
+            expr.complement,
+            m=m,
+            n=n,
+            k=k,
+            bw_gbs=bw_gbs,
+            node_arch=node,
+            basis_hoisted=basis_hoisted,
+            depth_L=depth_L,
+            temperature=temperature,
+        )
+        sub_struct = _codec_expr_structure(expr.subspace)
+        # Project X onto rank-r subspace + reconstruct: [M, K]@[r, K]^T + [M, r]@[N, r]^T
+        c_proj = derive_local_linear_cost(node, sub_struct, m, expr.rank_r, k, basis_hoisted=True)
+        c_rec = derive_local_linear_cost(node, sub_struct, m, n, expr.rank_r, basis_hoisted=True)
+        t_us = t_comp + c_proj.time_us + c_rec.time_us
     elif isinstance(expr, ResidualCode):
         _, _, _, t_base = evaluate_codec_expr(
-            expr.base, m=m, n=n, k=k, bw_gbs=bw_gbs, depth_L=depth_L, temperature=temperature
+            expr.base,
+            m=m,
+            n=n,
+            k=k,
+            bw_gbs=bw_gbs,
+            node_arch=node,
+            basis_hoisted=basis_hoisted,
+            depth_L=depth_L,
+            temperature=temperature,
         )
         if expr.rank_r > 0:
-            # Tiny rank-r correction: X @ V_r^T ([M, r]) + (X V_r^T) @ U_r^T ([M, N])
-            r_bytes = float(expr.rank_r * (n + k)) * (effective_bpe(expr.residual) / 8.0)
-            t_us = t_base + max(r_bytes / (bw_gbs * 1e3), 2.5) + 3.0
+            res_struct = _codec_expr_structure(expr.residual)
+            c_v = derive_local_linear_cost(node, res_struct, m, expr.rank_r, k, basis_hoisted=True)
+            c_u = derive_local_linear_cost(node, res_struct, m, n, expr.rank_r, basis_hoisted=True)
+            t_us = t_base + c_v.time_us + c_u.time_us
         else:
             _, _, _, t_res = evaluate_codec_expr(
-                expr.residual, m=m, n=n, k=k, bw_gbs=bw_gbs, depth_L=depth_L, temperature=temperature
+                expr.residual,
+                m=m,
+                n=n,
+                k=k,
+                bw_gbs=bw_gbs,
+                node_arch=node,
+                basis_hoisted=basis_hoisted,
+                depth_L=depth_L,
+                temperature=temperature,
             )
             t_us = t_base + t_res
     elif isinstance(expr, RecurrentCarryCodec):
-        # Single fused MG_OP_RECURRENT_CARRY_STEP kernel: reads/writes base + carry once
+        # Single fused MG_OP_RECURRENT_CARRY_STEP kernel: reads/writes base + carry once.
         elem_bytes = float(m) * float(k) * (bpe / 8.0) * 2.0
-        t_us = max(elem_bytes / (bw_gbs * 1e3), 1.5) + 1.5
+        eff_bw = (bw_gbs if bw_gbs is not None else node.total_dram_bw_gbs) * node.mem_bw_efficiency
+        t_us = node.launch_alpha_us + (elem_bytes / (eff_bw * 1e9)) * 1e6
     else:
-        w_bytes = float(n) * float(k) * (bpe / 8.0)
-        x_bytes = float(m) * float(k) * 2.0
-        y_bytes = float(m) * float(n) * 2.0
-        t_mem = (w_bytes + x_bytes + y_bytes) / (bw_gbs * 1e3)
-        # Calibrated against M5 Ultra Metal 4 GEMV kernels (specialized fast-path vs generic scalar loop)
-        if isinstance(expr, CodecAtom) and expr.kind == AtomKind.FP4_E2M1:
-            t_us = max(t_mem, 2.0) + 2.1
-        elif isinstance(expr, CodecAtom) and expr.kind == AtomKind.FP32:
-            t_us = max(t_mem * 2.5, 4.0) + 4.0
-        elif isinstance(expr, SparseOutlierSplit):
-            t_us = max(t_mem * 3.8, 5.0) + 6.0
-        elif isinstance(expr, OrthoWrap):
-            t_us = max(t_mem * 2.4, 4.0) + 4.5
-        else:
-            t_us = max(t_mem * 1.4, 2.5) + 2.5
+        struct = _codec_expr_structure(expr)
+        cost = derive_local_linear_cost(
+            node,
+            struct,
+            m,
+            n,
+            k,
+            basis_hoisted=basis_hoisted,
+        )
+        t_us = cost.time_us
 
     return (round(bpe, 3), round(snr_db, 2), kl_val, round(t_us, 3))
 
 
 def lower_atom_to_storage_codec(expr: CodecExpr) -> StorageCodec | None:
-    """Map a single-stratum CodecExpr directly to a Metal 4 kernel StorageCodec ABI ID."""
+    """Map a single-stratum CodecExpr directly to a kernel StorageCodec ABI ID."""
+    if isinstance(expr, DiagonalGauge):
+        return lower_atom_to_storage_codec(expr.inner)
     if isinstance(expr, CodecAtom):
-        return {
-            AtomKind.FP4_E2M1: StorageCodec.NVFP4,
-            AtomKind.FP8_E4M3: StorageCodec.MXFP8,
-            AtomKind.INT4: StorageCodec.HAD_INT4,
-            AtomKind.INT6: StorageCodec.HAD_INT6,
-            AtomKind.INT8: StorageCodec.HAD_INT8,
-        }.get(expr.kind)
+        return _ATOM_TO_STORAGE.get(expr.kind)
     if isinstance(expr, OrthoWrap):
+        if isinstance(expr.inner, DiagonalGauge):
+            return lower_atom_to_storage_codec(OrthoWrap(expr.basis, expr.inner.inner))
         if isinstance(expr.inner, CodecAtom):
-            return {
-                AtomKind.INT4: StorageCodec.HAD_INT4,
-                AtomKind.INT6: StorageCodec.HAD_INT6,
-                AtomKind.INT8: StorageCodec.HAD_INT8,
-            }.get(expr.inner.kind)
+            return _ATOM_TO_STORAGE.get(expr.inner.kind)
     if isinstance(expr, SparseOutlierSplit) and expr.k_outliers == 2 and expr.block_size == 64:
-        inner = expr.bulk.inner if isinstance(expr.bulk, OrthoWrap) else expr.bulk
+        inner = expr.bulk
+        while isinstance(inner, (DiagonalGauge, OrthoWrap)):
+            inner = inner.inner
         if isinstance(inner, CodecAtom):
             return {
                 AtomKind.INT4: StorageCodec.SEL2_HAD_INT4,
@@ -590,6 +799,8 @@ class CodecSynthesisResult:
     kl_weight: float
     predicted_us: float
     candidates_evaluated: int
+    eff_tflops: float = 0.0
+    eff_bw_gbs: float = 0.0
 
 
 def synthesize_codec_expr(
@@ -603,21 +814,32 @@ def synthesize_codec_expr(
     max_bpe: float | None = None,
     allow_block_split: bool = True,
     allow_residual_code: bool = True,
+    allow_subspace_split: bool = True,
+    allow_diagonal_gauge: bool = True,
+    allow_ldlq: bool = True,
+    allow_lut_atoms: bool = True,
+    allow_two_term_residual: bool = True,
     depth_L: int = 3,
     depth_idx: int = 0,
     temperature: float = 0.7,
     max_lyapunov_shift: float = 0.015,
-    bw_gbs: float = 800.0,
+    bw_gbs: float | None = None,
+    node_arch: str | NodeArch = M5_ULTRA_NODE,
+    basis_hoisted: bool = True,
 ) -> CodecSynthesisResult:
-    """Closed-form synthesizer over recursive CodecExpr trees (zero dense BF16/FP16!).
+    """Higher-order compositional synthesizer over recursive ``CodecExpr`` trees.
 
-    Uses Theorem 2's local O(NK) operator-moment KL bound and Lyapunov stability gate
-    (`design/rate-distortion-resnet-fixed-points.md`) over:
-      - depth-indexed Walsh-antithetic `OrthoWrap(antithetic_fwht64_basis(depth_idx), ...)`
-      - per-block `SparseOutlierSplit`
-      - static multi-stage `ResidualCode(base ⊕ low-rank spectral residual)` with MMSE gauge
-      - recursive multi-stratum `BlockSplitSum` with exact-FP32 outlier columns.
+    Evaluates ALL combinators functionally on ``node_arch`` (via ``hardware_model``)
+    and Theorem 2 local operator moments + Lyapunov stability gate:
+      - Norm-folded ``DiagonalGauge`` + offline Hessian ``RoundingMode.LDLQ_HESSIAN``
+      - Depth-indexed Walsh-antithetic ``OrthoWrap(antithetic_fwht64_basis(depth_idx))``
+      - Generalized ``SparseOutlierSplit`` (over INT4, LUT4_16, INT6, FP4 bulk)
+      - Low-rank SVD AND 2-term full-rank ``ResidualCode`` with MMSE gauge
+      - ``SubspaceSplitSum`` (exact sensitive subspace + compressed complement)
+      - Recursively nested ``BlockSplitSum`` including ``ResidualCode`` /
+        ``SparseOutlierSplit`` bulk strata with optional zero-HP-tail (``k_hp=0``).
     """
+    node = get_node_arch(node_arch)
     kt = int(k)
     nt = int(n)
     if channel_norms is not None and len(channel_norms) == kt:
@@ -625,49 +847,112 @@ def synthesize_codec_expr(
     else:
         energies = [10.0 / ((i + 1) ** 1.15) for i in range(kt)]
 
-    # Permutation placing bulk (lowest energy) first, mid next, highest-energy HP outliers last.
-    # This matches MG_OP_BLOCK_SPLIT_PACK layout: [0..K_bulk) | [K_bulk..K_bulk+K_mid) | [..K).
     ranked_asc = tuple(sorted(range(kt), key=lambda idx: energies[idx]))
 
     basis = antithetic_fwht64_basis(depth_idx) if depth_idx > 0 else RAD_FWHT64_BASIS
-    fwht_i4 = OrthoWrap(basis, ATOM_INT4)
-    fwht_i6 = OrthoWrap(basis, ATOM_INT6)
-    fwht_i8 = OrthoWrap(basis, ATOM_INT8)
+    rmode = RoundingMode.LDLQ_HESSIAN if allow_ldlq else RoundingMode.RTN
+
+    a_i4 = ATOM_INT4.with_rounding(rmode)
+    a_i6 = ATOM_INT6.with_rounding(rmode)
+    a_i8 = ATOM_INT8.with_rounding(rmode)
+    a_fp4 = ATOM_FP4_E2M1.with_rounding(rmode)
+    a_fp8 = ATOM_FP8_E4M3.with_rounding(rmode)
+    a_lut4 = ATOM_LUT4_16.with_rounding(rmode)
+
+    def _wrap_gauge(ex: CodecExpr) -> CodecExpr:
+        return DiagonalGauge(ex, alpha=0.5, folded_into_norm=True) if allow_diagonal_gauge else ex
+
+    fwht_i4 = _wrap_gauge(OrthoWrap(basis, a_i4))
+    fwht_i6 = _wrap_gauge(OrthoWrap(basis, a_i6))
+    fwht_i8 = _wrap_gauge(OrthoWrap(basis, a_i8))
+    fwht_lut4 = _wrap_gauge(OrthoWrap(basis, a_lut4))
+    g_fp4 = _wrap_gauge(a_fp4)
+    g_fp8 = _wrap_gauge(a_fp8)
+
     sel2_i4 = SparseOutlierSplit(2, 64, ATOM_FP32, fwht_i4)
     sel2_i6 = SparseOutlierSplit(2, 64, ATOM_FP32, fwht_i6)
+    sel2_lut4 = SparseOutlierSplit(2, 64, ATOM_FP32, fwht_lut4)
 
     candidates: list[CodecExpr] = [
         fwht_i8,
         sel2_i6,
         fwht_i6,
-        ATOM_FP8_E4M3,
+        g_fp8,
         sel2_i4,
-        ATOM_FP4_E2M1,
+        g_fp4,
         fwht_i4,
     ]
+    if allow_lut_atoms:
+        candidates.extend([fwht_lut4, sel2_lut4])
 
-    # Static multi-stage ResidualCode candidates: low-rank spectral residual eliminates coherent
-    # outlier bias + Lyapunov shift in ~0.1–0.3 bpe while preserving fast single-pass bulk GEMV!
+    # 1. Higher-order ResidualCode: both low-rank SVD (eliminates coherent outlier bias
+    #    in ~0.1–0.3 bpe) AND full-rank 2-term residual quantization (e.g. NVFP4 ⊕ NVFP4).
+    res_candidates: list[CodecExpr] = []
     if allow_residual_code and min(nt, kt) >= 128:
-        for base_c in (ATOM_FP4_E2M1, fwht_i4, fwht_i6):
+        res_bases: list[CodecExpr] = [g_fp4, fwht_i4, fwht_i6]
+        if allow_lut_atoms:
+            res_bases.append(fwht_lut4)
+        for base_c in res_bases:
             for r in (16, 32):
                 if r * 4 < min(nt, kt):
+                    rc = ResidualCode(
+                        base=base_c,
+                        residual=ATOM_INT8,
+                        rank_r=r,
+                        n_total=nt,
+                        k_total=kt,
+                        mmse_gauge=True,
+                    )
+                    res_candidates.append(rc)
+                    candidates.append(rc)
+        if allow_two_term_residual:
+            for base_c, sec_c in ((g_fp4, g_fp4), (fwht_i4, fwht_i4)):
+                rc2 = ResidualCode(
+                    base=base_c,
+                    residual=sec_c,
+                    rank_r=0,
+                    n_total=nt,
+                    k_total=kt,
+                    mmse_gauge=True,
+                )
+                candidates.append(rc2)
+
+    # 2. Higher-order SubspaceSplitSum: exact FP32/INT8 sensitive subspace + compressed complement.
+    if allow_subspace_split and kt >= 256:
+        comp_choices: list[CodecExpr] = [fwht_i4, sel2_i4, fwht_i6, g_fp4]
+        if allow_lut_atoms:
+            comp_choices.append(fwht_lut4)
+        for r in (16, 32, 64):
+            if r * 8 <= kt:
+                for comp in comp_choices:
                     candidates.append(
-                        ResidualCode(
-                            base=base_c,
-                            residual=ATOM_INT8,
+                        SubspaceSplitSum(
                             rank_r=r,
-                            n_total=nt,
                             k_total=kt,
-                            mmse_gauge=True,
+                            subspace=ATOM_FP32,
+                            complement=comp,
                         )
                     )
 
-    # Recursively composed BlockSplitSum candidates (including nested SparseOutlierSplit in bulk!)
+    # 3. Recursively composed BlockSplitSum: supports nested SparseOutlierSplit AND nested
+    #    ResidualCode in the bulk stratum, including zero-HP-tail (k_hp=0) compositions!
     if allow_block_split and kt >= 256 and (kt % 64) == 0:
         hp_widths = sorted({w for w in (0, 16, 32, 64, 128) if w < kt})
         mid_fracs = (0.0, 0.0625, 0.125, 0.25)
-        bulk_choices: tuple[CodecExpr, ...] = (fwht_i4, sel2_i4, fwht_i6, sel2_i6)
+        bulk_choices: list[CodecExpr] = [fwht_i4, sel2_i4, fwht_i6, sel2_i6, g_fp4]
+        if allow_lut_atoms:
+            bulk_choices.append(fwht_lut4)
+        if allow_residual_code and min(nt, kt) >= 256:
+            bulk_choices.append(
+                ResidualCode(
+                    base=g_fp4 if node.supports_mma(HwOperand.FP4) else fwht_i4,
+                    residual=ATOM_INT8,
+                    rank_r=16,
+                    n_total=nt,
+                    k_total=kt,
+                    mmse_gauge=True,
+                )
+            )
         mid_choices: tuple[CodecExpr, ...] = (fwht_i6, sel2_i6, fwht_i8)
         for k_hp in hp_widths:
             rem = kt - k_hp
@@ -678,33 +963,34 @@ def synthesize_codec_expr(
                 if k_bulk <= 0 or (k_mid == 0 and k_hp_eff == 0):
                     continue
                 for bc in bulk_choices:
+                    strata_list: list[BlockStratum] = [BlockStratum("bulk", k_bulk, bc)]
                     if k_mid == 0:
-                        candidates.append(
-                            BlockSplitSum(
-                                strata=(
-                                    BlockStratum("bulk", k_bulk, bc),
-                                    BlockStratum("hp", k_hp_eff, ATOM_FP32),
-                                ),
-                                perm_indices=ranked_asc,
-                                k_total=kt,
+                        if k_hp_eff > 0:
+                            strata_list.append(BlockStratum("hp", k_hp_eff, ATOM_FP32))
+                            candidates.append(
+                                BlockSplitSum(
+                                    strata=tuple(strata_list),
+                                    perm_indices=ranked_asc,
+                                    k_total=kt,
+                                )
                             )
-                        )
                     else:
                         for mc in mid_choices:
                             if effective_bpe(mc) <= effective_bpe(bc):
                                 continue
+                            s_full = [BlockStratum("bulk", k_bulk, bc), BlockStratum("mid", k_mid, mc)]
+                            if k_hp_eff > 0:
+                                s_full.append(BlockStratum("hp", k_hp_eff, ATOM_FP32))
                             candidates.append(
                                 BlockSplitSum(
-                                    strata=(
-                                        BlockStratum("bulk", k_bulk, bc),
-                                        BlockStratum("mid", k_mid, mc),
-                                        BlockStratum("hp", k_hp_eff, ATOM_FP32),
-                                    ),
+                                    strata=tuple(s_full),
                                     perm_indices=ranked_asc,
                                     k_total=kt,
                                 )
                             )
 
+    flops = 2.0 * float(m) * float(nt) * float(kt)
+    bf16_bytes = float(nt) * float(kt) * 2.0 + float(m) * float(kt) * 2.0 + float(m) * float(nt) * 2.0
     scored: list[tuple[CodecExpr, float, float, float, float, bool]] = []
     for expr in candidates:
         mom = evaluate_operator_moments(expr, channel_energies=energies)
@@ -715,6 +1001,8 @@ def synthesize_codec_expr(
             n=nt,
             k=kt,
             bw_gbs=bw_gbs,
+            node_arch=node,
+            basis_hoisted=basis_hoisted,
             depth_L=depth_L,
             temperature=temperature,
         )
@@ -741,6 +1029,7 @@ def synthesize_codec_expr(
     else:
         best = min(stable, key=lambda r: (r[3], r[4]))
 
+    best_t = max(best[4], 1e-6)
     return CodecSynthesisResult(
         expr=best[0],
         bpe=best[1],
@@ -748,6 +1037,8 @@ def synthesize_codec_expr(
         kl_weight=best[3],
         predicted_us=best[4],
         candidates_evaluated=len(scored),
+        eff_tflops=round(flops / (best_t * 1e6), 2),
+        eff_bw_gbs=round(bf16_bytes / (best_t * 1e3), 1),
     )
 
 
@@ -758,16 +1049,20 @@ __all__ = [
     "ATOM_INT4",
     "ATOM_INT6",
     "ATOM_INT8",
+    "ATOM_LUT4_16",
+    "ATOM_RVQ_27B",
     "AtomKind",
     "BlockSplitSum",
     "BlockStratum",
     "CodecAtom",
     "CodecExpr",
     "CodecSynthesisResult",
+    "DiagonalGauge",
     "OperatorMoments",
     "OrthoWrap",
     "RecurrentCarryCodec",
     "ResidualCode",
+    "RoundingMode",
     "SparseOutlierSplit",
     "SubspaceSplitSum",
     "antithetic_fwht64_basis",

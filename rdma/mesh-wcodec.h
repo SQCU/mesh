@@ -404,15 +404,24 @@ inline float mg_rad_sign64(uint idx) {
   return ((MASK >> (idx & 63u)) & 1ul) ? 1.0f : -1.0f;
 }
 
+inline float mg_rad_sign64_walsh(uint idx, uint walsh_row) {
+  constexpr ulong MASK = 0x965a3c69a5c3695aul;
+  uint j = idx & 63u;
+  uint base_bit = uint((MASK >> j) & 1ul);
+  uint walsh_bit = popcount(walsh_row & j) & 1u;
+  return (base_bit ^ walsh_bit) ? 1.0f : -1.0f;
+}
+
 inline void mg_rad_fwht64_simd(
     thread float& a,
     thread float& b,
     uint lane,
     bool apply_pre_sign,
-    bool apply_post_sign) {
+    bool apply_post_sign,
+    uint walsh_row = 0u) {
   if (apply_pre_sign) {
-    a *= mg_rad_sign64(lane * 2u);
-    b *= mg_rad_sign64(lane * 2u + 1u);
+    a *= mg_rad_sign64_walsh(lane * 2u, walsh_row);
+    b *= mg_rad_sign64_walsh(lane * 2u + 1u, walsh_row);
   }
   float s = a + b;
   float d = a - b;
@@ -428,8 +437,8 @@ inline void mg_rad_fwht64_simd(
   a *= 0.125f;
   b *= 0.125f;
   if (apply_post_sign) {
-    a *= mg_rad_sign64(lane * 2u);
-    b *= mg_rad_sign64(lane * 2u + 1u);
+    a *= mg_rad_sign64_walsh(lane * 2u, walsh_row);
+    b *= mg_rad_sign64_walsh(lane * 2u + 1u, walsh_row);
   }
 }
 
@@ -834,6 +843,7 @@ void mg_block_split_pack_bf16(
   const bool mid_f16 = (p.flags & MG_BS_MID_F16) != 0u;
   const bool mid_bf16 = (p.flags & MG_BS_MID_BF16) != 0u;
   const uint hp_dt = (p.flags & MG_BS_HP_F32) ? 2u : 0u;
+  const uint walsh_row = (p.flags >> 16u) & 63u;
 
   const ulong row_in_base = ulong(row) * ulong(p.K);
 
@@ -849,7 +859,7 @@ void mg_block_split_pack_bf16(
       float a = mg_sanitize_f32(mg_load_typed(x_in, row_in_base + src0, in_dt));
       float b = mg_sanitize_f32(mg_load_typed(x_in, row_in_base + src1, in_dt));
       if (bulk_fwht) {
-        mg_rad_fwht64_simd(a, b, lane, true, false);
+        mg_rad_fwht64_simd(a, b, lane, true, false, walsh_row);
       }
       if (bulk_bf16) {
         ulong dst = ulong(row) * ulong(p.K_bulk) + c0;
@@ -897,7 +907,7 @@ void mg_block_split_pack_bf16(
           float a = mg_sanitize_f32(mg_load_typed(x_in, row_in_base + src0, in_dt));
           float b = mg_sanitize_f32(mg_load_typed(x_in, row_in_base + src1, in_dt));
           if (bulk_fwht) {
-            mg_rad_fwht64_simd(a, b, lane, true, false);
+            mg_rad_fwht64_simd(a, b, lane, true, false, walsh_row);
           }
           q2[blk * 32u + lane] = char2(
               char(clamp(int(rint(a * inv_sc)), -127, 127)),
@@ -922,7 +932,7 @@ void mg_block_split_pack_bf16(
         uint src1 = has_perm ? uint(perm[col0 + 1u]) : (col0 + 1u);
         float a = mg_sanitize_f32(mg_load_typed(x_in, row_in_base + src0, in_dt));
         float b = mg_sanitize_f32(mg_load_typed(x_in, row_in_base + src1, in_dt));
-        mg_rad_fwht64_simd(a, b, lane, true, false);
+        mg_rad_fwht64_simd(a, b, lane, true, false, walsh_row);
         if (mid_bf16) {
           ulong dst = ulong(row) * ulong(p.K_mid) + j0;
           device bfloat* om = reinterpret_cast<device bfloat*>(out_mid_f16);
@@ -983,7 +993,7 @@ void mg_block_split_pack_bf16(
           uint src1 = has_perm ? uint(perm[col0 + 1u]) : (col0 + 1u);
           float a = mg_sanitize_f32(mg_load_typed(x_in, row_in_base + src0, in_dt));
           float b = mg_sanitize_f32(mg_load_typed(x_in, row_in_base + src1, in_dt));
-          mg_rad_fwht64_simd(a, b, lane, true, false);
+          mg_rad_fwht64_simd(a, b, lane, true, false, walsh_row);
           dst[j0] = int8_t(clamp(int(rint(a * inv_sc)), -127, 127));
           dst[j0 + 1u] = int8_t(clamp(int(rint(b * inv_sc)), -127, 127));
         }

@@ -6496,6 +6496,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                               mid_c == MG_CODEC_HAD_INT6 || mid_c == MG_CODEC_SEL2_HAD_INT6 ||
                               mid_c == MG_CODEC_HAD_INT8 || mid_c == MG_CODEC_LUT4_16);
         const bool hp_f32 = (op.dtype == MG_DTYPE_F32) || ((op.u[7] & 0x100u) != 0u);
+        const uint32_t walsh_row = (op.u[7] >> 16u) & 63u;
         mg_block_split_params bp{};
         bp.M = M;
         bp.K = K;
@@ -6508,7 +6509,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                    (K_bulk > 0u ? MG_BS_BULK_BF16 : 0u) |
                    (bulk_had ? 0u : MG_BS_BULK_NO_FWHT) |
                    (K_mid > 0u ? MG_BS_MID_BF16 : 0u) |
-                   (mid_had ? MG_BS_MID_FWHT : 0u);
+                   (mid_had ? MG_BS_MID_FWHT : 0u) |
+                   (walsh_row << 16u);
         [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_block_split_pack_bf16")];
         [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
         [enc setBuffer:bperm.mtl offset:bperm.off atIndex:1];
