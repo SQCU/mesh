@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ctypes as _C
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import gc
 import json
@@ -33,10 +33,12 @@ from .numerics_ir import (
     AS5CodecSelection,
     DataDomain,
     ExecCodomain,
+    MixedKVPolicy,
     StorageCodec,
     query_host_wired_headroom_bytes,
     select_as5_codec,
 )
+from .shape_family import CompiledShapeFamily, compile_symbolic_shape_family
 
 
 def _rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float = 1e-6) -> torch.Tensor:
@@ -488,6 +490,7 @@ class Inkling2MTPConfig:
     final_logit_softcapping: float = 30.0
     kv_share_visit: int = 41
     model_max_length: int | None = None
+    kv_policy: MixedKVPolicy | None = None
 
     @classmethod
     def mini(cls) -> Inkling2MTPConfig:
@@ -810,8 +813,180 @@ class _MTPCompiledLinear(nn.Module):
         return F.linear(x, self.weight)
 
 
+class BlockSplitCompiledLinear(nn.Module):
+    """Composable multi-stratum BlockSplit linear lowering any recursive `BlockSplitSum`.
+
+    Supports arbitrary nested codecs inside `bulk` and `mid` (including `SparseOutlierSplit`
+    over `FWHT64(INT4|INT6)`) paired with an exact `FP32` outlier stratum `hp` — zero dense
+    `BF16` or `FP16` weights anywhere.
+    """
+
+    def __init__(self, in_features: int, out_features: int, expr: Any) -> None:
+        super().__init__()
+        from .codec_algebra import BlockSplitSum, lower_atom_to_storage_codec
+
+        assert isinstance(expr, BlockSplitSum)
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.expr = expr
+
+        by_name = {s.name: s for s in expr.strata if s.width > 0}
+        s_bulk = by_name.get("bulk")
+        s_mid = by_name.get("mid")
+        s_hp = by_name.get("hp")
+
+        self.k_bulk = int(s_bulk.width) if s_bulk is not None else 0
+        self.k_mid = int(s_mid.width) if s_mid is not None else 0
+        self.k_hp = int(s_hp.width) if s_hp is not None else 0
+        assert self.k_bulk + self.k_mid + self.k_hp == self.in_features
+
+        self.bulk_codec = (
+            lower_atom_to_storage_codec(s_bulk.codec) if s_bulk is not None else StorageCodec.HAD_INT4
+        ) or StorageCodec.HAD_INT4
+        self.mid_codec = (
+            lower_atom_to_storage_codec(s_mid.codec) if s_mid is not None else StorageCodec.HAD_INT6
+        ) or StorageCodec.HAD_INT6
+
+        perm_init = (
+            torch.tensor(expr.perm_indices, dtype=torch.int32)
+            if (expr.perm_indices and len(expr.perm_indices) == self.in_features)
+            else torch.arange(self.in_features, dtype=torch.int32)
+        )
+        self.register_buffer("perm", perm_init)
+
+        def _alloc_tier(k_t: int, sc: StorageCodec):
+            if k_t <= 0:
+                return None, None, None
+            if sc == StorageCodec.NVFP4:
+                wd = nn.Parameter(torch.zeros(self.out_features, k_t // 2, dtype=torch.uint8), requires_grad=False)
+                ws = nn.Parameter(torch.zeros(self.out_features, k_t // 16, dtype=torch.uint8), requires_grad=False)
+                wm = nn.Parameter(torch.ones(1, dtype=torch.float32), requires_grad=False)
+                return wd, ws, wm
+            nb = k_t // 64
+            wd = nn.Parameter(torch.zeros(self.out_features, nb * _wcodec_block64_data_bytes(sc), dtype=torch.uint8), requires_grad=False)
+            ws = (
+                nn.Parameter(torch.zeros(self.out_features, k_t // 32, dtype=torch.uint8), requires_grad=False)
+                if sc == StorageCodec.MXFP8
+                else nn.Parameter(torch.zeros(self.out_features, nb, dtype=torch.float16), requires_grad=False)
+            )
+            wm = (
+                nn.Parameter(torch.zeros(self.out_features, nb * 6, dtype=torch.uint8), requires_grad=False)
+                if sc in (StorageCodec.SEL2_HAD_INT4, StorageCodec.SEL2_HAD_INT6)
+                else nn.Parameter(torch.ones(16, dtype=torch.float32), requires_grad=False)
+            )
+            return wd, ws, wm
+
+        self.w_bulk, self.s_bulk, self.m_bulk = _alloc_tier(self.k_bulk, self.bulk_codec)
+        self.w_mid, self.s_mid, self.m_mid = _alloc_tier(self.k_mid, self.mid_codec)
+        self.w_hp = (
+            nn.Parameter(torch.zeros(self.out_features, self.k_hp, dtype=torch.float32), requires_grad=False)
+            if self.k_hp > 0
+            else None
+        )
+
+    @torch.no_grad()
+    def load_weights(self, w: torch.Tensor, *, recompute_perm: bool = True) -> None:
+        w_f = w.float()
+        if recompute_perm:
+            col_e = w_f.pow(2).sum(dim=0)
+            perm = torch.argsort(col_e, descending=False).to(torch.int32)
+            self.perm.copy_(perm)
+        w_p = w_f.index_select(1, self.perm.long()).contiguous()
+        off = 0
+        if self.k_bulk > 0:
+            assert self.w_bulk is not None and self.s_bulk is not None and self.m_bulk is not None
+            wd, ws, wm = _pack_wcodec_2d_gpu(w_p[:, off : off + self.k_bulk], self.bulk_codec)
+            self.w_bulk.data.copy_(wd)
+            self.s_bulk.data.copy_(ws)
+            self.m_bulk.data.copy_(wm)
+            off += self.k_bulk
+        if self.k_mid > 0:
+            assert self.w_mid is not None and self.s_mid is not None and self.m_mid is not None
+            wd, ws, wm = _pack_wcodec_2d_gpu(w_p[:, off : off + self.k_mid], self.mid_codec)
+            self.w_mid.data.copy_(wd)
+            self.s_mid.data.copy_(ws)
+            self.m_mid.data.copy_(wm)
+            off += self.k_mid
+        if self.k_hp > 0:
+            assert self.w_hp is not None
+            self.w_hp.data.copy_(w_p[:, off : off + self.k_hp])
+
+    @torch.no_grad()
+    def load_bf16(self, w: torch.Tensor) -> None:
+        self.load_weights(w, recompute_perm=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.ops.mesh.block_split_linear(
+            x,
+            self.perm,
+            self.w_bulk,
+            self.s_bulk,
+            self.w_mid,
+            self.s_mid,
+            self.w_hp,
+            self.k_bulk,
+            self.k_mid,
+            self.k_hp,
+            int(self.bulk_codec),
+            int(self.mid_codec),
+            0.0,
+            self.m_bulk,
+            self.m_mid,
+        )
+
+
+def _fit_codec_expr_to_k(expr: Any, k: int) -> Any:
+    from .codec_algebra import BlockSplitSum, BlockStratum
+
+    if not isinstance(expr, BlockSplitSum) or expr.k_total == k:
+        return expr
+    scale = float(k) / max(1.0, float(expr.k_total))
+    by_name = {s.name: s for s in expr.strata if s.width > 0}
+    s_bulk = by_name.get("bulk")
+    s_mid = by_name.get("mid")
+    s_hp = by_name.get("hp")
+    k_hp_raw = max(0, int(round((s_hp.width if s_hp else 0) * scale))) if s_hp else 0
+    k_mid = (int(round((s_mid.width if s_mid else 0) * scale)) // 64) * 64 if s_mid else 0
+    rem = max(0, k - k_mid - k_hp_raw)
+    k_bulk = (rem // 64) * 64 if s_bulk else 0
+    k_hp = k - k_bulk - k_mid
+    if k_bulk <= 0 and s_bulk is not None and k >= 64:
+        k_bulk = max(64, ((k - k_mid) // 64) * 64)
+        k_hp = k - k_bulk - k_mid
+    strata: list[BlockStratum] = []
+    if s_bulk is not None and k_bulk > 0:
+        strata.append(BlockStratum("bulk", k_bulk, s_bulk.codec))
+    if s_mid is not None and k_mid > 0:
+        strata.append(BlockStratum("mid", k_mid, s_mid.codec))
+    if s_hp is not None and k_hp > 0:
+        strata.append(BlockStratum("hp", k_hp, s_hp.codec))
+    elif k_hp > 0 and s_bulk is not None:
+        from .codec_algebra import ATOM_FP32
+        strata.append(BlockStratum("hp", k_hp, ATOM_FP32))
+    return BlockSplitSum(strata=tuple(strata), perm_indices=tuple(range(k)), k_total=k)
+
+
+def _make_mtp_linear(in_features: int, out_features: int, codec_spec: Any) -> nn.Module:
+    from .codec_algebra import BlockSplitSum, CodecExpr, lower_atom_to_storage_codec
+
+    if isinstance(codec_spec, BlockSplitSum):
+        fitted = _fit_codec_expr_to_k(codec_spec, in_features)
+        return BlockSplitCompiledLinear(in_features, out_features, fitted)
+    if isinstance(codec_spec, CodecExpr):
+        sc = lower_atom_to_storage_codec(codec_spec) or StorageCodec.HAD_INT8
+        return _MTPCompiledLinear(in_features, out_features, codec=sc)
+    return _MTPCompiledLinear(in_features, out_features, codec=codec_spec)
+
+
 class _CompiledDSparkCtxLayer(nn.Module):
-    def __init__(self, cfg: Inkling2MTPConfig, is_local: bool, codec: StorageCodec) -> None:
+    def __init__(
+        self,
+        cfg: Inkling2MTPConfig,
+        is_local: bool,
+        codec: StorageCodec,
+        layer_idx: int = 0,
+        layer_codecs: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__()
         self.is_local = is_local
         self.num_kv_heads = cfg.num_key_value_heads
@@ -821,7 +996,8 @@ class _CompiledDSparkCtxLayer(nn.Module):
         self.sliding_window = cfg.sliding_window_size
         kv_dim = cfg.num_key_value_heads * cfg.head_dim
         self.dflare_norm = nn.Parameter(torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
-        self.kv_proj_ctx = _MTPCompiledLinear(cfg.hidden_size, 2 * kv_dim, codec=codec)
+        kv_c = (layer_codecs or {}).get(f"layers.{layer_idx}.kv_proj_ctx", codec)
+        self.kv_proj_ctx = _make_mtp_linear(cfg.hidden_size, 2 * kv_dim, kv_c)
         self.k_norm_ctx = nn.Parameter(torch.ones(cfg.head_dim, dtype=torch.bfloat16), requires_grad=False)
 
 
@@ -872,6 +1048,7 @@ class _CompiledDSparkCtxStep(nn.Module):
         local_ring_cap: int | None = None,
         codec: StorageCodec = StorageCodec.BF16,
         fuse_alpha: list[list[float]] | None = None,
+        layer_codecs: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -895,7 +1072,7 @@ class _CompiledDSparkCtxStep(nn.Module):
             else:
                 self.global_layer_map[i] = len(self.global_layer_map)
         self.layers = nn.ModuleList(
-            _CompiledDSparkCtxLayer(cfg, i in local_set, codec=codec)
+            _CompiledDSparkCtxLayer(cfg, i in local_set, codec=codec, layer_idx=i, layer_codecs=layer_codecs)
             for i in range(cfg.num_hidden_layers)
         )
         self.markov_dflare_norm = nn.Parameter(
@@ -981,7 +1158,14 @@ class _CompiledDSparkCtxStep(nn.Module):
 
 
 class _CompiledDSparkBlockLayer(nn.Module):
-    def __init__(self, cfg: Inkling2MTPConfig, is_local: bool, codec: StorageCodec) -> None:
+    def __init__(
+        self,
+        cfg: Inkling2MTPConfig,
+        is_local: bool,
+        codec: StorageCodec,
+        layer_idx: int = 0,
+        layer_codecs: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__()
         self.is_local = is_local
         self.num_heads = cfg.num_attention_heads
@@ -994,17 +1178,19 @@ class _CompiledDSparkBlockLayer(nn.Module):
 
         q_dim = cfg.num_attention_heads * cfg.head_dim
         kv_dim = cfg.num_key_value_heads * cfg.head_dim
+        lc = layer_codecs or {}
+        pfx = f"layers.{layer_idx}."
         self.input_layernorm = nn.Parameter(torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
         self.post_attention_layernorm = nn.Parameter(
             torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
         )
-        self.qkv_proj = _MTPCompiledLinear(cfg.hidden_size, q_dim + 2 * kv_dim, codec=codec)
+        self.qkv_proj = _make_mtp_linear(cfg.hidden_size, q_dim + 2 * kv_dim, lc.get(pfx + "qkv_proj", codec))
         self.q_norm = nn.Parameter(torch.ones(cfg.head_dim, dtype=torch.bfloat16), requires_grad=False)
         self.k_norm = nn.Parameter(torch.ones(cfg.head_dim, dtype=torch.bfloat16), requires_grad=False)
-        self.o_proj = _MTPCompiledLinear(q_dim, cfg.hidden_size, codec=codec)
-        self.gate_proj = _MTPCompiledLinear(cfg.hidden_size, cfg.intermediate_size, codec=codec)
-        self.up_proj = _MTPCompiledLinear(cfg.hidden_size, cfg.intermediate_size, codec=codec)
-        self.down_proj = _MTPCompiledLinear(cfg.intermediate_size, cfg.hidden_size, codec=codec)
+        self.o_proj = _make_mtp_linear(q_dim, cfg.hidden_size, lc.get(pfx + "o_proj", codec))
+        self.gate_proj = _make_mtp_linear(cfg.hidden_size, cfg.intermediate_size, lc.get(pfx + "gate_proj", codec))
+        self.up_proj = _make_mtp_linear(cfg.hidden_size, cfg.intermediate_size, lc.get(pfx + "up_proj", codec))
+        self.down_proj = _make_mtp_linear(cfg.intermediate_size, cfg.hidden_size, lc.get(pfx + "down_proj", codec))
 
 
 class _CompiledDSparkBlockStep(nn.Module):
@@ -1021,6 +1207,7 @@ class _CompiledDSparkBlockStep(nn.Module):
         world_size: int = 1,
         rank: int = 0,
         vocab_parallel: bool = False,
+        vocab_parallel_markov: bool = False,
         include_unembed: bool = True,
         enable_markov_metal: bool = False,
         write_markov_logits: bool = False,
@@ -1029,6 +1216,7 @@ class _CompiledDSparkBlockStep(nn.Module):
         return_top8_probs: bool = True,
         shared_embed: torch.Tensor | None = None,
         shared_unembed: torch.Tensor | None = None,
+        layer_codecs: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -1046,9 +1234,12 @@ class _CompiledDSparkBlockStep(nn.Module):
         self.world_size = int(world_size)
         self.rank = int(rank)
         self.vocab_parallel = bool(vocab_parallel) and (self.world_size > 1)
+        self.vocab_parallel_markov = bool(vocab_parallel_markov) and self.vocab_parallel
         self.include_unembed = bool(include_unembed)
         self.enable_markov_metal = (
-            bool(enable_markov_metal) and self.include_unembed and not self.vocab_parallel
+            bool(enable_markov_metal)
+            and self.include_unembed
+            and (not self.vocab_parallel or self.vocab_parallel_markov)
         )
         self.write_markov_logits = bool(write_markov_logits)
         self.fold_int8 = bool(fold_int8) and self.enable_markov_metal
@@ -1088,7 +1279,7 @@ class _CompiledDSparkBlockStep(nn.Module):
             else:
                 self.global_layer_map[i] = len(self.global_layer_map)
         self.layers = nn.ModuleList(
-            _CompiledDSparkBlockLayer(cfg, i in local_set, codec=codec)
+            _CompiledDSparkBlockLayer(cfg, i in local_set, codec=codec, layer_idx=i, layer_codecs=layer_codecs)
             for i in range(cfg.num_hidden_layers)
         )
         self.norm = nn.Parameter(torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
@@ -1405,6 +1596,202 @@ class _CompiledDSparkBatchedFanoutStep(nn.Module):
         return self.head(h_all, anchor_toks, f_rnn)
 
 
+class _CompiledDSparkSymbolicBatchHeadStep(nn.Module):
+    """Symbolic `B >= 1` Metal 4 unembed + fused Markov chain for `CompiledShapeFamily`."""
+
+    def __init__(
+        self,
+        cfg: Inkling2MTPConfig,
+        *,
+        n_spec: int,
+        write_logits: bool = False,
+        fold_int8: bool = True,
+        return_top8_probs: bool = True,
+        v_rows: int | None = None,
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.n_spec = int(n_spec)
+        self.write_logits = bool(write_logits)
+        self.fold_int8 = bool(fold_int8)
+        self.return_top8_probs = bool(return_top8_probs)
+        rk = int(cfg.markov_rank)
+        v_sz = int(v_rows) if v_rows is not None else int(cfg.padded_vocab_size)
+
+        self.unembed_weight = nn.Parameter(
+            torch.zeros(v_sz, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.markov_w1 = nn.Parameter(
+            torch.zeros(cfg.padded_vocab_size, rk, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.rnn_w_ctx = nn.Parameter(
+            torch.zeros(3 * rk, 2 * cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.rnn_b_rows = nn.Parameter(
+            torch.zeros(self.n_spec, 3 * rk, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.rnn_w_step = nn.Parameter(
+            torch.zeros(3 * rk, 2 * rk, dtype=torch.bfloat16), requires_grad=False
+        )
+        if self.fold_int8:
+            self.fold_weight = nn.Parameter(
+                torch.zeros(v_sz, rk, dtype=torch.int8), requires_grad=False
+            )
+            self.fold_scale = nn.Parameter(
+                torch.ones(v_sz, dtype=torch.float32), requires_grad=False
+            )
+        else:
+            self.fold_weight = nn.Parameter(
+                torch.zeros(v_sz, rk, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.fold_scale = None
+        self.fold_bias = nn.Parameter(
+            torch.full((v_sz,), -1e4, dtype=torch.bfloat16), requires_grad=False
+        )
+
+    def forward(
+        self,
+        h_slots: torch.Tensor,
+        f_rnn_rep: torch.Tensor,
+        anchor_toks: torch.Tensor,
+        bias_idx: torch.Tensor,
+        active_k: torch.Tensor,
+        temp_buf: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        b_cur = int(anchor_toks.shape[0])
+        base_logits = F.linear(h_slots, self.unembed_weight)
+        ctx_in = torch.cat([h_slots, f_rnn_rep], dim=-1)
+        b_rows = F.embedding(bias_idx, self.rnn_b_rows)
+        ctx_proj = F.linear(ctx_in, self.rnn_w_ctx) + b_rows
+        out_toks, out_top8, out_lg, out_conf = torch.ops.mesh.dspark_markov_chain(
+            base_logits,
+            ctx_proj,
+            anchor_toks,
+            self.markov_w1,
+            self.rnn_w_step,
+            self.fold_weight,
+            self.fold_bias,
+            b_cur,
+            self.n_spec,
+            self.write_logits,
+            float(self.cfg.final_logit_softcapping),
+            active_k,
+            temp_buf,
+            0.0,
+            1337,
+            None,
+            self.fold_scale,
+            self.return_top8_probs,
+        )
+        if self.write_logits:
+            return out_toks, out_top8, out_lg, out_conf
+        return out_toks, out_top8, out_conf
+
+
+def compile_batched_mtp_shape_family(
+    cfg: Inkling2MTPConfig,
+    *,
+    owner_graph: CompiledFXMetal,
+    max_batch: int = 8,
+    n_spec: int | None = None,
+    write_logits: bool = False,
+    fold_int8: bool | None = None,
+    return_top8_probs: bool = True,
+    kv_policy: MixedKVPolicy | None = None,
+    page_table_owner: CompiledFXMetal | None = None,
+    comm_id: str = "ink2_mtp_batch_head",
+    wire_mode: str = "gather",
+    lib_path: str | Path | None = None,
+) -> CompiledShapeFamily:
+    """Compile a zero-copy `CompiledShapeFamily` for batched `B >= 1` Metal 4 MTP drafting.
+
+    Shares all unembed and folded Markov weights zero-copy from ``owner_graph``
+    and optionally shares ``page_table_owner``'s unified scratch pool.
+
+    Args:
+        cfg: MTP drafter configuration.
+        owner_graph: Compiled graph owning the Markov and unembed weights
+            (typically ``Inkling2MTPDrafter.block_step``).
+        max_batch: Maximum batch size ``B`` supported by the family.
+        n_spec: Draft depth per block; defaults to ``cfg.block_size - 1``.
+        write_logits: Whether ``dspark_markov_chain`` materializes full logits.
+        fold_int8: Use INT8 folded Markov weights; inferred from
+            ``owner_graph`` if omitted.
+        return_top8_probs: Emit per-position top-8 probabilities.
+        kv_policy: Optional ``MixedKVPolicy`` propagated to IR compilation.
+        page_table_owner: Optional graph owning the shared unified page table.
+        comm_id: Graph communication identifier prefix.
+        wire_mode: Mesh wire mode string.
+        lib_path: Optional path to ``libmesh-graph``.
+
+    Returns:
+        A ``CompiledShapeFamily`` specialized over ``B in [1 .. max_batch]``.
+    """
+    eff_n_spec = int(n_spec) if n_spec is not None else max(1, int(cfg.block_size) - 1)
+    eff_max_b = max(2, int(max_batch))
+    eff_fold_i8 = (
+        bool(fold_int8)
+        if fold_int8 is not None
+        else ("fold_scale" in owner_graph._state_meta)
+    )
+    v_rows = (
+        int(owner_graph._state_meta["unembed_weight"][1][0])
+        if "unembed_weight" in owner_graph._state_meta
+        else int(cfg.padded_vocab_size)
+    )
+    mod = _CompiledDSparkSymbolicBatchHeadStep(
+        cfg,
+        n_spec=eff_n_spec,
+        write_logits=write_logits,
+        fold_int8=eff_fold_i8,
+        return_top8_probs=return_top8_probs,
+        v_rows=v_rows,
+    ).eval()
+    shared_buffers: dict[str, tuple[CompiledFXMetal, str]] = {}
+    for nm in (
+        "unembed_weight",
+        "markov_w1",
+        "rnn_w_ctx",
+        "rnn_b_rows",
+        "rnn_w_step",
+        "fold_weight",
+        "fold_scale",
+        "fold_bias",
+    ):
+        if nm in owner_graph._state_meta:
+            shared_buffers[nm] = (owner_graph, nm)
+
+    def _make_inputs(b: int) -> tuple[torch.Tensor, ...]:
+        m_tot = int(b) * eff_n_spec
+        return (
+            torch.zeros((m_tot, cfg.hidden_size), dtype=torch.bfloat16),
+            torch.zeros((m_tot, cfg.hidden_size), dtype=torch.bfloat16),
+            torch.zeros((int(b),), dtype=torch.int32),
+            torch.zeros((m_tot,), dtype=torch.int32),
+            torch.tensor([eff_n_spec], dtype=torch.int32),
+            torch.zeros((1,), dtype=torch.float32),
+        )
+
+    probe = (1, 2) if eff_max_b < 3 else None
+    pt_owner = page_table_owner if page_table_owner is not None else owner_graph
+    eff_kv = kv_policy if kv_policy is not None else cfg.kv_policy
+    return compile_symbolic_shape_family(
+        mod,
+        _make_inputs,
+        max_size=eff_max_b,
+        min_size=1,
+        probe_sizes=probe,
+        shared_buffers=shared_buffers,
+        world_size=1,
+        rank=0,
+        comm_id=comm_id,
+        wire_mode=wire_mode,
+        lib_path=lib_path,
+        kv_policy=eff_kv,
+        shared_page_table_from=pt_owner,
+    )
+
+
 def _load_mtp_tensors(
     mtp_path: str | Path | None = None,
     mtp_state_dict: dict[str, torch.Tensor] | None = None,
@@ -1451,10 +1838,13 @@ class Inkling2MTPDrafter:
             | None
         ) = None,
         vocab_parallel: bool = False,
+        vocab_parallel_markov: bool = False,
         vocab_start: int = 0,
         vocab_end: int = 0,
         include_unembed: bool = True,
         kv_share_view: torch.Tensor | None = None,
+        kv_policy: MixedKVPolicy | None = None,
+        batch_draft_family: CompiledShapeFamily | None = None,
         markov_on_metal: bool = False,
         write_markov_logits: bool = False,
         backbone_step: CompiledFXMetal | None = None,
@@ -1466,9 +1856,13 @@ class Inkling2MTPDrafter:
         fold_int8: bool = False,
         return_top8_probs: bool = False,
         codec_selection: AS5CodecSelection | None = None,
+        codec_exprs: dict[str, Any] | None = None,
     ) -> None:
         self.cfg = cfg
         self.codec_selection = codec_selection
+        self.codec_exprs = dict(codec_exprs) if codec_exprs else {}
+        self.kv_policy = kv_policy if kv_policy is not None else cfg.kv_policy
+        self.batch_draft_family = batch_draft_family
         self.ctx_step = ctx_step
         self.ctx_chunk_step = ctx_chunk_step
         self.block_step = block_step
@@ -1492,6 +1886,7 @@ class Inkling2MTPDrafter:
         self.ctx_chunk = int(ctx_chunk)
         self.weight_codec = weight_codec
         self.vocab_parallel = bool(vocab_parallel)
+        self.vocab_parallel_markov = bool(vocab_parallel_markov)
         self.vocab_start = int(vocab_start)
         self.vocab_end = int(vocab_end) if vocab_end > 0 else cfg.vocab_size
         self.include_unembed = bool(include_unembed)
@@ -1510,6 +1905,7 @@ class Inkling2MTPDrafter:
         self.kv_share_visit = cfg.kv_share_visit
         self.ctx_len = 0
         self.last_f_rnn = torch.zeros((1, cfg.hidden_size), dtype=torch.bfloat16)
+        self._last_stochastic_ctx: dict[str, Any] | None = None
 
     def ensure_kv_capacity(self, required_seq_len: int) -> None:
         """Dynamically grow global-layer KV storage on demand (no static 2048 cap).
@@ -1665,7 +2061,21 @@ class Inkling2MTPDrafter:
         if len(outs) > 3:
             c_raw = outs[3]
             if c_raw.ndim == 3:
-                confs = [float(c) for c in c_raw[0, :k_run, 0].tolist()]
+                if temperature > 0.0:
+                    top8_ids = outs[1][0, :k_run].tolist()
+                    c_rows = c_raw[0, :k_run].tolist()
+                    confs = []
+                    for s_idx, tok_id in enumerate(toks):
+                        row_ids = top8_ids[s_idx]
+                        row_ps = c_rows[s_idx]
+                        prob = float(row_ps[0])
+                        for r_idx, cand_id in enumerate(row_ids):
+                            if int(cand_id) == tok_id:
+                                prob = float(row_ps[r_idx])
+                                break
+                        confs.append(prob)
+                else:
+                    confs = [float(c) for c in c_raw[0, :k_run, 0].tolist()]
             else:
                 confs = [float(c) for c in c_raw[0, :k_run].tolist()]
         else:
@@ -1789,6 +2199,559 @@ class Inkling2MTPDrafter:
             need_third=False,
         )
         return toks, confs
+
+    @torch.no_grad()
+    def propose_block_stochastic_lazy_q(
+        self,
+        anchor_token_id: int,
+        anchor_pos: int,
+        *,
+        active_k: int | None = None,
+        temperature: float = 1.0,
+        seed: int | None = None,
+        lm_head_weight: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
+    ) -> tuple[list[int], list[float], torch.Tensor | None]:
+        """Single-CB Metal 4 Philox stochastic Markov proposal with lazy single-row `q_r`.
+
+        Avoids materializing `[K, V]` draft probability distributions upfront.
+        On full acceptance, zero full-vocab rows are computed; on rejection at
+        position ``r``, call ``compute_single_q_row(r)`` to materialize only
+        the single row ``q_r`` required for exact lossless Leviathan residual
+        resampling ``clamp(p_r - q_r, 0)``.
+
+        Args:
+            anchor_token_id: Anchor token ID starting the draft block.
+            anchor_pos: Sequence position of the anchor token.
+            active_k: Number of draft tokens to propose; defaults to
+                ``eff_block_size - 1``.
+            temperature: Sampling temperature (> 0.0 for stochastic sampling).
+            seed: Optional RNG seed (used by eager fallback or Metal seed buffer).
+            lm_head_weight: Optional LM head weight when not embedded in
+                ``block_step``.
+            generator: Optional PyTorch generator for fallback sampling.
+
+        Returns:
+            Tuple ``(draft_toks, q_tok_probs, top8)`` where ``q_tok_probs``
+            holds the per-position scalar probability ``q_j(x_j)`` for each
+            proposed token.
+        """
+        max_k = self.eff_block_size - 1
+        k_run = max(1, min(int(active_k), max_k)) if active_k is not None else max_k
+        temp = float(temperature)
+        can_metal_stoch = (
+            self.markov_on_metal
+            and self.block_step is not None
+            and (temp <= 0.0 or "temp_buf" in self.block_step._state_meta)
+        )
+        if can_metal_stoch:
+            if seed is not None and "seed_buf" in self.block_step._state_meta:
+                self.block_step.state_view("seed_buf").fill_(int(seed) & 0x7FFFFFFF)
+            toks, top8, third, q_probs = self._run_block_metal_markov(
+                anchor_token_id,
+                anchor_pos,
+                active_k=k_run,
+                temperature=temp,
+                need_top8=True,
+                need_third=True,
+            )
+            f_rnn_snap = (
+                self.block_step.state_view("f_rnn").clone()
+                if "f_rnn" in self.block_step._state_meta
+                else self.last_f_rnn.clone()
+            )
+            self._last_stochastic_ctx = {
+                "anchor_token_id": int(anchor_token_id),
+                "h_slots": None if self.write_markov_logits else third,
+                "markov_logits": third if self.write_markov_logits else None,
+                "base_logits": None,
+                "draft_toks": list(toks),
+                "top8": top8,
+                "q_tok_probs": list(q_probs),
+                "temperature": temp,
+                "f_rnn": f_rnn_snap,
+                "lm_head_weight": lm_head_weight,
+            }
+            return toks, q_probs, top8
+
+        h_slots, base_logits = self._run_block_once(
+            anchor_token_id, anchor_pos, lm_head_weight=lm_head_weight
+        )
+        cap = float(self.cfg.final_logit_softcapping)
+        gen = generator
+        if gen is None and seed is not None:
+            gen = torch.Generator(device=base_logits.device)
+            gen.manual_seed(int(seed) & 0x7FFFFFFF)
+        draft_toks: list[int] = []
+        q_tok_probs: list[float] = []
+        top8_rows: list[torch.Tensor] = []
+        already_markov = bool(self.markov_on_metal and self.write_markov_logits)
+        mh = self.markov_head if not already_markov else None
+        if mh is not None:
+            self._ensure_markov_folded(lm_head_weight=lm_head_weight)
+            f_rnn = self.last_f_rnn.to(device=h_slots.device, dtype=h_slots.dtype)
+            state = torch.zeros((1, mh.markov_rank), device=h_slots.device, dtype=h_slots.dtype)
+            prev = torch.tensor([int(anchor_token_id)], device=h_slots.device, dtype=torch.long)
+            for j in range(k_run):
+                state, bias = mh.step_folded_bias(state, prev, h_slots[j : j + 1], f_rnn)
+                raw_lg = base_logits[j].float() + bias[0, : base_logits.shape[-1]].float()
+                lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
+                top8_rows.append(torch.topk(lg, k=min(8, lg.shape[0])).indices.to(torch.int32))
+                if temp <= 0.0:
+                    pr = torch.softmax(lg, dim=-1)
+                    tok_j = int(lg.argmax(dim=-1).item())
+                else:
+                    pr = torch.softmax(lg / temp, dim=-1)
+                    tok_j = int(torch.multinomial(pr, 1, generator=gen).item())
+                draft_toks.append(tok_j)
+                q_tok_probs.append(float(pr[tok_j].item()))
+                prev = torch.tensor([tok_j], device=h_slots.device, dtype=torch.long)
+        else:
+            for j in range(k_run):
+                raw_lg = base_logits[j].float()
+                lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
+                top8_rows.append(torch.topk(lg, k=min(8, lg.shape[0])).indices.to(torch.int32))
+                if temp <= 0.0:
+                    pr = torch.softmax(lg, dim=-1)
+                    tok_j = int(lg.argmax(dim=-1).item())
+                else:
+                    pr = torch.softmax(lg / temp, dim=-1)
+                    tok_j = int(torch.multinomial(pr, 1, generator=gen).item())
+                draft_toks.append(tok_j)
+                q_tok_probs.append(float(pr[tok_j].item()))
+        top8 = torch.stack(top8_rows, dim=0) if top8_rows else None
+        self._last_stochastic_ctx = {
+            "anchor_token_id": int(anchor_token_id),
+            "h_slots": h_slots,
+            "markov_logits": None,
+            "base_logits": base_logits,
+            "draft_toks": list(draft_toks),
+            "top8": top8,
+            "q_tok_probs": list(q_tok_probs),
+            "temperature": temp,
+            "f_rnn": self.last_f_rnn.clone(),
+            "lm_head_weight": lm_head_weight,
+        }
+        return draft_toks, q_tok_probs, top8
+
+    @torch.no_grad()
+    def compute_markov_q_row(
+        self,
+        h_slots: torch.Tensor | None,
+        base_logits: torch.Tensor | None,
+        prefix_tokens: Sequence[int],
+        pos_idx: int,
+        temperature: float,
+        *,
+        anchor_token_id: int | None = None,
+        f_rnn: torch.Tensor | None = None,
+        lm_head_weight: torch.Tensor | None = None,
+        device: torch.device | str | None = None,
+    ) -> torch.Tensor:
+        """Compute the full-vocab draft distribution `q_r` for ONE single position `pos_idx`.
+
+        Steps ``0 .. pos_idx - 1`` advance only the rank-r RNN hidden state with
+        zero `[V, r]` vocabulary matmuls; only step ``pos_idx`` projects to vocab.
+
+        Args:
+            h_slots: Block hidden slots `[K, H]` (optional if `base_logits` is
+                provided and `markov_head` is None).
+            base_logits: Optional precomputed base logits `[K, V]`; if omitted,
+                only the single row `h_slots[pos_idx]` is projected through the
+                unembed weight.
+            prefix_tokens: Either ``[anchor, draft_0, ..., draft_{pos_idx-1}]``
+                when ``anchor_token_id`` is None, or ``[draft_0, ...]`` when
+                ``anchor_token_id`` is explicitly supplied.
+            pos_idx: Zero-based draft slot index ``r`` to materialize.
+            temperature: Sampling temperature (> 0.0).
+            anchor_token_id: Optional explicit anchor token ID.
+            f_rnn: Optional context vector `[1, H]`; defaults to `self.last_f_rnn`.
+            lm_head_weight: Optional unembed weight `[V, H]`.
+            device: Optional target device for returned distribution.
+
+        Returns:
+            Float32 probability tensor `q_r` of shape `[vocab_size]`.
+        """
+        r_idx = int(pos_idx)
+        temp = max(float(temperature), 1e-6)
+        v_sz = int(self.cfg.vocab_size)
+        cap = float(self.cfg.final_logit_softcapping)
+
+        if anchor_token_id is not None:
+            step_inputs = [int(anchor_token_id)] + [int(t) for t in prefix_tokens[:r_idx]]
+        else:
+            step_inputs = [int(t) for t in prefix_tokens[: r_idx + 1]]
+        if len(step_inputs) < r_idx + 1:
+            raise ValueError(
+                f"compute_markov_q_row requires at least {r_idx + 1} prefix tokens, got {len(step_inputs)}"
+            )
+
+        target_dev = torch.device(device) if device is not None else (
+            base_logits.device if base_logits is not None else (
+                h_slots.device if h_slots is not None else torch.device("cpu")
+            )
+        )
+
+        if base_logits is not None:
+            base_r = base_logits[r_idx, :v_sz].to(device=target_dev, dtype=torch.float32)
+        else:
+            if h_slots is None:
+                raise ValueError("compute_markov_q_row requires either base_logits or h_slots")
+            if lm_head_weight is not None:
+                lm_w = lm_head_weight[:v_sz]
+            elif (
+                self.block_step is not None
+                and self.include_unembed
+                and "unembed_weight" in self.block_step._state_meta
+            ):
+                lm_w = self.block_step.state_view("unembed_weight")[:v_sz]
+            else:
+                raise ValueError("Cannot compute base_logits row without lm_head_weight")
+            h_row = h_slots[r_idx : r_idx + 1].to(device=lm_w.device, dtype=lm_w.dtype)
+            base_r = F.linear(h_row, lm_w)[0].to(device=target_dev, dtype=torch.float32)
+
+        mh = self.markov_head
+        if mh is not None and h_slots is not None:
+            self._ensure_markov_folded(lm_head_weight=lm_head_weight)
+            assert mh.fold_weight is not None and mh.fold_bias is not None
+            mh_dev = mh.rnn_proj.weight.device
+            h_dev = h_slots.to(device=mh_dev, dtype=mh.rnn_proj.weight.dtype)
+            f_src = f_rnn if f_rnn is not None else self.last_f_rnn
+            f_dev = f_src.to(device=mh_dev, dtype=mh.rnn_proj.weight.dtype)
+            if f_dev.ndim == 1:
+                f_dev = f_dev.unsqueeze(0)
+            rk = mh.markov_rank
+            state = torch.zeros((1, rk), device=mh_dev, dtype=h_dev.dtype)
+            rnn_w_f = mh.rnn_proj.weight.float()
+            rnn_b_f = mh.rnn_proj.bias.float()
+            out_lat: torch.Tensor | None = None
+            for step in range(r_idx + 1):
+                prev_t = torch.tensor([step_inputs[step]], device=mh_dev, dtype=torch.long)
+                inp = torch.cat([state, mh.markov_w1(prev_t), h_dev[step : step + 1], f_dev], dim=-1)
+                raw = F.linear(inp.float(), rnn_w_f, rnn_b_f)
+                gate = torch.sigmoid(raw[:, :rk])
+                cand = torch.tanh(raw[:, rk : 2 * rk])
+                state = (gate * state.float() + (1.0 - gate) * cand).to(state.dtype)
+                if step == r_idx:
+                    out_lat = torch.tanh(raw[:, 2 * rk :]).to(mh.fold_weight.dtype)
+            assert out_lat is not None
+            fw = mh.fold_weight[:v_sz]
+            fb = mh.fold_bias[:v_sz]
+            bias_r = F.linear(out_lat.to(device=fw.device), fw, fb)[0].to(
+                device=target_dev, dtype=torch.float32
+            )
+            raw_lg = base_r + bias_r
+        else:
+            raw_lg = base_r
+
+        lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
+        return torch.softmax(lg / temp, dim=-1)
+
+    @torch.no_grad()
+    def compute_single_q_row(
+        self,
+        pos_idx: int,
+        *,
+        h_slots: torch.Tensor | None = None,
+        base_logits: torch.Tensor | None = None,
+        anchor_token_id: int | None = None,
+        draft_tokens: Sequence[int] | None = None,
+        temperature: float | None = None,
+        lm_head_weight: torch.Tensor | None = None,
+        device: torch.device | str | None = None,
+    ) -> torch.Tensor:
+        """Materialize ONLY the single rejected position's draft distribution `q_r`.
+
+        Uses cached lightweight state from ``propose_block_stochastic_lazy_q``
+        when arguments are omitted.
+
+        Args:
+            pos_idx: Zero-based rejected draft position ``r``.
+            h_slots: Optional override block hidden slots `[K, H]`.
+            base_logits: Optional override base logits `[K, V]`.
+            anchor_token_id: Optional override anchor token ID.
+            draft_tokens: Optional override proposed draft token sequence.
+            temperature: Optional override sampling temperature.
+            lm_head_weight: Optional override LM head weight.
+            device: Optional target device for returned `[vocab_size]` tensor.
+
+        Returns:
+            Float32 probability vector `q_r` of shape `[vocab_size]`.
+        """
+        ctx = self._last_stochastic_ctx or {}
+        eff_temp = float(temperature if temperature is not None else ctx.get("temperature", 1.0))
+        v_sz = int(self.cfg.vocab_size)
+        if base_logits is None and h_slots is None and ctx.get("markov_logits") is not None:
+            mlg = ctx["markov_logits"][0, int(pos_idx), :v_sz].float()
+            if device is not None:
+                mlg = mlg.to(device)
+            return torch.softmax(mlg / max(eff_temp, 1e-6), dim=-1)
+        eff_h = h_slots if h_slots is not None else ctx.get("h_slots")
+        eff_base = base_logits if base_logits is not None else ctx.get("base_logits")
+        eff_anc = (
+            int(anchor_token_id)
+            if anchor_token_id is not None
+            else int(ctx.get("anchor_token_id", 0))
+        )
+        eff_drafts = draft_tokens if draft_tokens is not None else ctx.get("draft_toks", ())
+        eff_f_rnn = ctx.get("f_rnn", self.last_f_rnn)
+        eff_lm = lm_head_weight if lm_head_weight is not None else ctx.get("lm_head_weight")
+        return self.compute_markov_q_row(
+            eff_h,
+            eff_base,
+            eff_drafts,
+            int(pos_idx),
+            eff_temp,
+            anchor_token_id=eff_anc,
+            f_rnn=eff_f_rnn,
+            lm_head_weight=eff_lm,
+            device=device,
+        )
+
+    @torch.no_grad()
+    def propose_batched_blocks(
+        self,
+        h_batch: torch.Tensor,
+        anchor_toks: Sequence[int] | torch.Tensor,
+        *,
+        active_k: int | None = None,
+        temperatures: float | Sequence[float] | None = None,
+        return_logits_on_reject: bool = False,
+        f_rnn_batch: torch.Tensor | None = None,
+        lm_head_weight: torch.Tensor | None = None,
+        generators: Sequence[torch.Generator | None] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Draft speculative blocks for `B >= 1` active requests in one batched step.
+
+        Dispatches through ``self.batch_draft_family.for_size(B)`` when compiled
+        on Metal 4 (and uniform temperature), or executes a vectorized batched
+        ``FoldedMarkovHead`` forward otherwise.
+
+        Args:
+            h_batch: Hidden slots of shape `[B, K, H]` or `[B * K, H]`.
+            anchor_toks: Length-`B` anchor token IDs.
+            active_k: Optional cap on draft depth ``k_run <= K``.
+            temperatures: Scalar or per-request sampling temperatures
+                (``<= 0.0`` for greedy).
+            return_logits_on_reject: If True, also return `[B, k_run, V]` base
+                logits so callers can lazily materialize `q_r` on rejection.
+            f_rnn_batch: Optional `[B, H]` per-request context vectors; defaults
+                to broadcasting `self.last_f_rnn`.
+            lm_head_weight: Optional unembed weight `[V, H]`.
+            generators: Optional per-request PyTorch RNG generators.
+
+        Returns:
+            Tuple ``(draft_toks[B, k_run], draft_confs[B, k_run], base_logits_or_none)``.
+        """
+        if isinstance(anchor_toks, torch.Tensor):
+            anc_t = anchor_toks.reshape(-1).to(dtype=torch.long)
+        else:
+            anc_t = torch.tensor([int(x) for x in anchor_toks], dtype=torch.long)
+        b_size = int(anc_t.shape[0])
+        if b_size == 0:
+            empty_toks = torch.empty((0, 0), dtype=torch.int32)
+            empty_confs = torch.empty((0, 0), dtype=torch.float32)
+            return empty_toks, empty_confs, None
+
+        if h_batch.ndim == 3:
+            h_3d = h_batch
+            n_spec = int(h_3d.shape[1])
+        elif h_batch.ndim == 2:
+            if h_batch.shape[0] % b_size != 0:
+                raise ValueError(
+                    f"h_batch rows ({h_batch.shape[0]}) not divisible by batch size ({b_size})"
+                )
+            n_spec = h_batch.shape[0] // b_size
+            h_3d = h_batch.view(b_size, n_spec, h_batch.shape[-1])
+        else:
+            raise ValueError(f"Expected 2D or 3D h_batch, got shape {tuple(h_batch.shape)}")
+
+        k_run = n_spec if active_k is None else max(1, min(int(active_k), n_spec))
+        if temperatures is None:
+            temps = [0.0] * b_size
+        elif isinstance(temperatures, (int, float)):
+            temps = [float(temperatures)] * b_size
+        else:
+            temps = [float(t) for t in temperatures]
+            if len(temps) != b_size:
+                raise ValueError(f"temperatures length ({len(temps)}) != batch size ({b_size})")
+
+        if f_rnn_batch is None:
+            f_b = self.last_f_rnn.expand(b_size, -1).contiguous()
+        elif f_rnn_batch.ndim == 1:
+            f_b = f_rnn_batch.unsqueeze(0).expand(b_size, -1).contiguous()
+        else:
+            f_b = f_rnn_batch.contiguous()
+
+        uniform_temp = all(abs(t - temps[0]) < 1e-7 for t in temps)
+        if (
+            self.batch_draft_family is not None
+            and uniform_temp
+            and not return_logits_on_reject
+            and self.batch_draft_family.min_size <= b_size <= self.batch_draft_family.max_size
+            and n_spec == (self.eff_block_size - 1)
+        ):
+            cg_b = self.batch_draft_family.for_size(b_size)
+            cg_b.state_view("h_slots").copy_(
+                h_3d.reshape(b_size * n_spec, self.cfg.hidden_size).to(dtype=torch.bfloat16)
+            )
+            f_rep = f_b.unsqueeze(1).expand(b_size, n_spec, self.cfg.hidden_size).reshape(
+                b_size * n_spec, self.cfg.hidden_size
+            )
+            cg_b.state_view("f_rnn_rep").copy_(f_rep.to(dtype=torch.bfloat16))
+            cg_b.state_view("anchor_toks").copy_(anc_t.to(dtype=torch.int32))
+            if "bias_idx" in cg_b._state_meta:
+                cg_b.state_view("bias_idx").zero_()
+            if "active_k" in cg_b._state_meta:
+                cg_b.state_view("active_k").fill_(int(k_run))
+            if "temp_buf" in cg_b._state_meta:
+                cg_b.state_view("temp_buf").fill_(float(max(0.0, temps[0])))
+            cg_b.run(n_steps=1, warm_steps=0)
+            outs = cg_b.output_views()
+            toks_out = outs[0][:b_size, :k_run].clone().to(dtype=torch.int32)
+            top8_out = outs[1][:b_size, :k_run]
+            c_raw = outs[-1]
+            if c_raw.ndim == 3:
+                if temps[0] > 0.0:
+                    confs_out = torch.empty((b_size, k_run), dtype=torch.float32)
+                    for bi in range(b_size):
+                        for sj in range(k_run):
+                            tk = int(toks_out[bi, sj].item())
+                            row_ids = top8_out[bi, sj].tolist()
+                            row_ps = c_raw[bi, sj].tolist()
+                            p_val = float(row_ps[0])
+                            for ri, cid in enumerate(row_ids):
+                                if int(cid) == tk:
+                                    p_val = float(row_ps[ri])
+                                    break
+                            confs_out[bi, sj] = p_val
+                else:
+                    confs_out = c_raw[:b_size, :k_run, 0].clone().to(dtype=torch.float32)
+            else:
+                confs_out = c_raw[:b_size, :k_run].clone().to(dtype=torch.float32)
+            return toks_out, confs_out, None
+
+        # Vectorized batched PyTorch/MPS fallback (supports arbitrary B, mixed temperatures, and CPU tests)
+        v_sz = int(self.cfg.vocab_size)
+        if lm_head_weight is not None:
+            lm_w = lm_head_weight[:v_sz]
+        elif (
+            self.block_step is not None
+            and self.include_unembed
+            and "unembed_weight" in self.block_step._state_meta
+        ):
+            lm_w = self.block_step.state_view("unembed_weight")[:v_sz]
+        else:
+            raise ValueError("propose_batched_blocks requires lm_head_weight when unembed_weight is unavailable")
+
+        dev = lm_w.device
+        h_dev = h_3d[:, :k_run, :].to(device=dev, dtype=lm_w.dtype)
+        base_logits = F.linear(h_dev, lm_w)  # [B, k_run, V]
+        cap = float(self.cfg.final_logit_softcapping)
+        toks_out = torch.empty((b_size, k_run), dtype=torch.int32)
+        confs_out = torch.empty((b_size, k_run), dtype=torch.float32)
+
+        mh = self.markov_head
+        if mh is not None:
+            self._ensure_markov_folded(lm_head_weight=lm_w)
+            assert mh.fold_weight is not None and mh.fold_bias is not None
+            mh_dev = mh.rnn_proj.weight.device
+            h_mh = h_dev.to(device=mh_dev, dtype=mh.rnn_proj.weight.dtype)
+            f_mh = f_b.to(device=mh_dev, dtype=mh.rnn_proj.weight.dtype)
+            state = torch.zeros((b_size, mh.markov_rank), device=mh_dev, dtype=h_mh.dtype)
+            prev = anc_t.to(device=mh_dev, dtype=torch.long)
+            for s in range(k_run):
+                state, bias = mh.step_folded_bias(state, prev, h_mh[:, s, :], f_mh)
+                raw_lg = base_logits[:, s, :].float() + bias[:, :v_sz].to(device=dev, dtype=torch.float32)
+                lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
+                next_prev: list[int] = []
+                for bi in range(b_size):
+                    t_i = temps[bi]
+                    row_lg = lg[bi]
+                    if t_i <= 0.0:
+                        top_vals, top_ids = torch.topk(row_lg, k=min(8, v_sz))
+                        tk = int(top_ids[0].item())
+                        pr_top = torch.softmax(top_vals - top_vals[0], dim=-1)
+                        p_val = float(pr_top[0].item())
+                    else:
+                        pr = torch.softmax(row_lg / t_i, dim=-1)
+                        gen_i = generators[bi] if (generators is not None and bi < len(generators)) else None
+                        tk = int(torch.multinomial(pr, 1, generator=gen_i).item())
+                        p_val = float(pr[tk].item())
+                    toks_out[bi, s] = tk
+                    confs_out[bi, s] = p_val
+                    next_prev.append(tk)
+                prev = torch.tensor(next_prev, device=mh_dev, dtype=torch.long)
+        else:
+            for s in range(k_run):
+                raw_lg = base_logits[:, s, :].float()
+                lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
+                for bi in range(b_size):
+                    t_i = temps[bi]
+                    row_lg = lg[bi]
+                    if t_i <= 0.0:
+                        top_vals, top_ids = torch.topk(row_lg, k=min(8, v_sz))
+                        tk = int(top_ids[0].item())
+                        pr_top = torch.softmax(top_vals - top_vals[0], dim=-1)
+                        p_val = float(pr_top[0].item())
+                    else:
+                        pr = torch.softmax(row_lg / t_i, dim=-1)
+                        gen_i = generators[bi] if (generators is not None and bi < len(generators)) else None
+                        tk = int(torch.multinomial(pr, 1, generator=gen_i).item())
+                        p_val = float(pr[tk].item())
+                    toks_out[bi, s] = tk
+                    confs_out[bi, s] = p_val
+
+        return toks_out, confs_out, (base_logits if return_logits_on_reject else None)
+
+    @staticmethod
+    @torch.no_grad()
+    def reduce_vocab_parallel_markov_shards(
+        shard_top_ids: Sequence[torch.Tensor],
+        shard_top_scores: Sequence[torch.Tensor],
+        shard_vocab_starts: Sequence[int],
+        *,
+        temperature: float = 0.0,
+        generator: torch.Generator | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reduce local vocab-parallel Metal 4 Markov top-k shards into global tokens & probs.
+
+        Args:
+            shard_top_ids: Per-rank local top-k token ID tensors `[K, top_k]`.
+            shard_top_scores: Per-rank local top-k score/logit tensors `[K, top_k]`.
+            shard_vocab_starts: Per-rank global vocabulary start offset.
+            temperature: Sampling temperature (``<= 0.0`` for greedy).
+            generator: Optional PyTorch generator for stochastic selection.
+
+        Returns:
+            Tuple ``(global_toks[K], global_probs[K])``.
+        """
+        if not shard_top_ids or len(shard_top_ids) != len(shard_top_scores) or len(shard_top_ids) != len(shard_vocab_starts):
+            raise ValueError("shard_top_ids, shard_top_scores, and shard_vocab_starts must have equal non-empty length")
+        shifted_ids = [
+            ids.to(dtype=torch.int64) + int(v_start)
+            for ids, v_start in zip(shard_top_ids, shard_vocab_starts)
+        ]
+        all_ids = torch.cat(shifted_ids, dim=-1)  # [K, W * top_k]
+        all_scores = torch.cat([s.float() for s in shard_top_scores], dim=-1)
+        k_len = int(all_ids.shape[0])
+        temp = float(temperature)
+        out_toks = torch.empty((k_len,), dtype=torch.int32)
+        out_probs = torch.empty((k_len,), dtype=torch.float32)
+        for s in range(k_len):
+            sc = all_scores[s]
+            ids_s = all_ids[s]
+            if temp <= 0.0:
+                best_idx = int(sc.argmax(dim=-1).item())
+                pr = torch.softmax(sc - sc.max(), dim=-1)
+                out_toks[s] = int(ids_s[best_idx].item())
+                out_probs[s] = float(pr[best_idx].item())
+            else:
+                pr = torch.softmax((sc - sc.max()) / temp, dim=-1)
+                pick = int(torch.multinomial(pr, 1, generator=generator).item())
+                out_toks[s] = int(ids_s[pick].item())
+                out_probs[s] = float(pr[pick].item())
+        return out_toks, out_probs
 
     @torch.no_grad()
     def propose_fanout_batch(
@@ -1970,6 +2933,8 @@ class Inkling2MTPDrafter:
         return draft_ids, draft_probs
 
     def close(self) -> None:
+        if self.batch_draft_family is not None:
+            self.batch_draft_family.close()
         if self.batched_fanout_step is not None:
             self.batched_fanout_step.close()
         if self.fanout_head_step is not None:
@@ -1995,13 +2960,16 @@ def compile_inkling2_mtp_drafter(
     block_size: int | None = None,
     num_draft_tokens: int | None = None,
     ctx_chunk: int = 8,
-    weight_codec: str | StorageCodec | None = None,
+    weight_codec: str | StorageCodec | Any | None = None,
     min_snr_db: float = 31.0,
     max_kl: float = 0.0015,
+    max_bpe: float | None = None,
     max_latency_us: float | None = None,
+    allow_block_split: bool = True,
     world_size: int = 1,
     rank: int = 0,
     vocab_parallel: bool = False,
+    vocab_parallel_markov: bool = False,
     include_unembed: bool = True,
     enable_markov: bool = True,
     fold_markov: bool = True,
@@ -2012,6 +2980,8 @@ def compile_inkling2_mtp_drafter(
     return_top8_probs: bool = True,
     fanout_batch: int = 0,
     fanout_write_logits: bool = False,
+    max_draft_batch: int = 0,
+    kv_policy: MixedKVPolicy | None = None,
     comm_id: str = "ink2_mtp",
     wire_mode: str = "gather",
     lib_path: str | Path | None = None,
@@ -2021,21 +2991,23 @@ def compile_inkling2_mtp_drafter(
         assert model_dir is not None, "Either model_dir or cfg must be provided"
         cfg = Inkling2MTPConfig.from_model_dir(model_dir)
 
+    eff_kv_policy: MixedKVPolicy | None = (
+        kv_policy
+        if kv_policy is not None
+        else (
+            cfg.kv_policy
+            if cfg.kv_policy is not None
+            else (target_bundle.get("kv_policy") if isinstance(target_bundle, dict) else None)
+        )
+    )
+
     base_block = cfg.block_size if block_size is None else int(block_size)
     if num_draft_tokens is not None:
         eff_block_size = max(base_block, int(num_draft_tokens) + 1)
     else:
         eff_block_size = max(2, base_block)
 
-    codec, codec_sel = _solve_mtp_weight_codec(
-        cfg,
-        weight_codec=weight_codec,
-        target_bundle=target_bundle,
-        eff_block_size=eff_block_size,
-        min_snr_db=min_snr_db,
-        max_kl=max_kl,
-        max_latency_us=max_latency_us,
-    )
+    from .codec_algebra import CodecExpr, lower_atom_to_storage_codec, synthesize_codec_expr
 
     mtp_path = (
         (Path(model_dir) / "mtp.safetensors")
@@ -2043,6 +3015,84 @@ def compile_inkling2_mtp_drafter(
         else None
     )
     tensors = _load_mtp_tensors(mtp_path=mtp_path, mtp_state_dict=mtp_state_dict)
+
+    raw_wc = (
+        os.environ.get("WEIGHT_CODEC", "").strip().lower()
+        if weight_codec is None
+        else ("" if isinstance(weight_codec, (StorageCodec, CodecExpr)) else str(weight_codec).strip().lower())
+    )
+    use_algebra = isinstance(weight_codec, CodecExpr) or raw_wc in ("", "auto", "algebra", "blocksplit")
+    layer_codecs: dict[str, Any] = {}
+    codec_exprs: dict[str, Any] = {}
+    codec_sel: AS5CodecSelection | None = None
+
+    if use_algebra:
+        eff_max_bpe = float(max_bpe) if max_bpe is not None else None
+        if target_bundle is not None and isinstance(target_bundle, dict) and "decode" in target_bundle:
+            res_bytes = int(target_bundle["decode"].stats.weight_bytes)
+            mesh0_bytes = (2 * 1024 * 1024 * 1024) if int(target_bundle.get("world_size", 1)) > 1 else 0
+            headroom = query_host_wired_headroom_bytes(res_bytes, mesh0_arena_bytes=mesh0_bytes)
+            if headroom is not None:
+                n_elems = max(1, _estimate_mtp_weight_elems(cfg))
+                avail_w_bytes = max(256 * 1024 * 1024, headroom - 256 * 1024 * 1024)
+                hbpe = (avail_w_bytes * 8.0) / float(n_elems)
+                eff_max_bpe = hbpe if eff_max_bpe is None else min(eff_max_bpe, hbpe)
+        if isinstance(weight_codec, CodecExpr):
+            for i in range(cfg.num_hidden_layers):
+                pfx = f"layers.{i}."
+                for name in ("kv_proj_ctx", "qkv_proj", "o_proj", "gate_proj", "up_proj", "down_proj"):
+                    layer_codecs[pfx + name] = weight_codec
+                    codec_exprs[pfx + name] = weight_codec
+            codec = lower_atom_to_storage_codec(weight_codec) or StorageCodec.HAD_INT8
+        else:
+            for i in range(cfg.num_hidden_layers):
+                pfx = f"layers.{i}."
+                kv_ctx_w = torch.cat(
+                    [tensors[pfx + "self_attn.k_proj_ctx.weight"], tensors[pfx + "self_attn.v_proj_ctx.weight"]], dim=0
+                )
+                qkv_w = torch.cat(
+                    [
+                        tensors[pfx + "self_attn.q_proj.weight"],
+                        tensors[pfx + "self_attn.k_proj.weight"],
+                        tensors[pfx + "self_attn.v_proj.weight"],
+                    ],
+                    dim=0,
+                )
+                named_w = (
+                    ("kv_proj_ctx", kv_ctx_w),
+                    ("qkv_proj", qkv_w),
+                    ("o_proj", tensors[pfx + "self_attn.o_proj.weight"]),
+                    ("gate_proj", tensors[pfx + "mlp.gate_proj.weight"]),
+                    ("up_proj", tensors[pfx + "mlp.up_proj.weight"]),
+                    ("down_proj", tensors[pfx + "mlp.down_proj.weight"]),
+                )
+                for name, w_t in named_w:
+                    n_out, k_in = int(w_t.shape[0]), int(w_t.shape[1])
+                    col_norms = w_t.float().norm(dim=0).tolist()
+                    syn = synthesize_codec_expr(
+                        col_norms,
+                        m=int(eff_block_size),
+                        n=n_out,
+                        k=k_in,
+                        max_kl=float(max_kl),
+                        min_snr_db=float(min_snr_db),
+                        max_bpe=eff_max_bpe,
+                        allow_block_split=bool(allow_block_split),
+                    )
+                    layer_codecs[pfx + name] = syn.expr
+                    codec_exprs[pfx + name] = syn.expr
+            first_expr = next(iter(codec_exprs.values())) if codec_exprs else None
+            codec = (lower_atom_to_storage_codec(first_expr) if first_expr is not None else None) or StorageCodec.HAD_INT8
+    else:
+        codec, codec_sel = _solve_mtp_weight_codec(
+            cfg,
+            weight_codec=weight_codec,
+            target_bundle=target_bundle,
+            eff_block_size=eff_block_size,
+            min_snr_db=min_snr_db,
+            max_kl=max_kl,
+            max_latency_us=max_latency_us,
+        )
 
     local_ring_cap, max_seq = _resolve_mtp_kv_capacities(
         cfg,
@@ -2054,7 +3104,14 @@ def compile_inkling2_mtp_drafter(
     fuse_w = tensors["fuse_weight"].float()
     fuse_alpha = torch.softmax(fuse_w, dim=-1).tolist()
 
-    use_markov_metal = bool(enable_markov and enable_markov_metal and include_unembed and not (vocab_parallel and world_size > 1))
+    is_vp = bool(vocab_parallel) and (int(world_size) > 1)
+    use_vp_markov = bool(vocab_parallel_markov) and is_vp
+    use_markov_metal = bool(
+        enable_markov
+        and enable_markov_metal
+        and include_unembed
+        and (not is_vp or use_vp_markov)
+    )
 
     # Build & fold Markov head upfront in fp64 so Metal buffers receive exact folded weights at compile time!
     markov_head: FoldedMarkovHead | None = None
@@ -2074,7 +3131,13 @@ def compile_inkling2_mtp_drafter(
             elif unembed_weight is not None:
                 lm_src = unembed_weight
             if lm_src is not None:
-                if use_markov_metal:
+                if use_vp_markov:
+                    v_base = cfg.vocab_size // int(world_size)
+                    v_s = int(rank) * v_base
+                    v_e = cfg.vocab_size if int(rank) == int(world_size) - 1 else (int(rank) + 1) * v_base
+                    lm_shard = lm_src[v_s:v_e] if lm_src.shape[0] >= v_e else lm_src
+                    markov_head.fold(lm_shard, valid_vocab_size=lm_shard.shape[0])
+                elif use_markov_metal:
                     # Pad to padded_vocab_size with -1e4 bias on padding rows so block_step zero-copy shares unembed_weight!
                     markov_head.fold(lm_src, valid_vocab_size=cfg.vocab_size)
                 else:
@@ -2089,6 +3152,7 @@ def compile_inkling2_mtp_drafter(
         local_ring_cap=local_ring_cap,
         codec=codec,
         fuse_alpha=fuse_alpha,
+        layer_codecs=layer_codecs or None,
     ).eval()
     _shared_emb_view: torch.Tensor | None = None
     _shared_unemb_view: torch.Tensor | None = None
@@ -2107,6 +3171,7 @@ def compile_inkling2_mtp_drafter(
         world_size=world_size,
         rank=rank,
         vocab_parallel=vocab_parallel,
+        vocab_parallel_markov=use_vp_markov,
         include_unembed=include_unembed,
         enable_markov_metal=use_markov_metal,
         write_markov_logits=write_markov_logits,
@@ -2115,6 +3180,7 @@ def compile_inkling2_mtp_drafter(
         return_top8_probs=return_top8_probs,
         shared_embed=_shared_emb_view,
         shared_unembed=_shared_unemb_view,
+        layer_codecs=layer_codecs or None,
     ).eval()
 
     with torch.no_grad():
@@ -2263,6 +3329,7 @@ def compile_inkling2_mtp_drafter(
             comm_id=f"{cid}_ctx1",
             wire_mode=wire_mode,
             lib_path=lib_path,
+            kv_policy=eff_kv_policy,
             shared_page_table_from=pt_owner,
             concurrent_with=ver_concurrent,
         )
@@ -2285,6 +3352,7 @@ def compile_inkling2_mtp_drafter(
                 wire_mode=wire_mode,
                 shared_buffers=ctx_share,
                 lib_path=lib_path,
+                kv_policy=eff_kv_policy,
                 shared_page_table_from=pt_owner,
                 concurrent_with=ver_concurrent,
             )
@@ -2344,6 +3412,7 @@ def compile_inkling2_mtp_drafter(
             wire_mode=wire_mode,
             shared_buffers=blk_share,
             lib_path=lib_path,
+            kv_policy=eff_kv_policy,
             shared_page_table_from=pt_owner,
             concurrent_with=ver_concurrent,
         )
@@ -2389,6 +3458,7 @@ def compile_inkling2_mtp_drafter(
                 wire_mode=wire_mode,
                 shared_buffers=bb_share,
                 lib_path=lib_path,
+                kv_policy=eff_kv_policy,
                 shared_page_table_from=pt_owner,
             )
 
@@ -2435,6 +3505,7 @@ def compile_inkling2_mtp_drafter(
                 wire_mode=wire_mode,
                 shared_buffers=fh_share,
                 lib_path=lib_path,
+                kv_policy=eff_kv_policy,
                 shared_page_table_from=pt_owner,
             )
             # Single-CB batched B_fan backbone + head (zero Python loop, zero .copy_()!)
@@ -2472,6 +3543,7 @@ def compile_inkling2_mtp_drafter(
                 wire_mode=wire_mode,
                 shared_buffers=bfan_share,
                 lib_path=lib_path,
+                kv_policy=eff_kv_policy,
                 shared_page_table_from=pt_owner,
             )
         return (
@@ -2503,6 +3575,7 @@ def compile_inkling2_mtp_drafter(
         _tgt_shared,
     ) = _compile_for_global_seq(max_seq, mod_ctx, mod_blk, rnn_b_tensor=rnn_b_init)
     blk_vocab_parallel = mod_blk.vocab_parallel
+    blk_vocab_parallel_markov = mod_blk.vocab_parallel_markov
     blk_vocab_start = mod_blk.vocab_start
     blk_vocab_end = mod_blk.vocab_end
     blk_tree_lanes = mod_blk.tree_lanes
@@ -2510,6 +3583,28 @@ def compile_inkling2_mtp_drafter(
     blk_return_top8_probs = mod_blk.return_top8_probs
     del mod_ctx, mod_blk, rnn_b_init
     gc.collect()
+
+    batch_draft_family: CompiledShapeFamily | None = None
+    if int(max_draft_batch) >= 2 and use_markov_metal:
+        pt_owner_fam = (
+            target_bundle.get("page_table_owner")
+            if (target_bundle is not None and isinstance(target_bundle, dict))
+            else None
+        ) or cg_blk
+        batch_draft_family = compile_batched_mtp_shape_family(
+            cfg,
+            owner_graph=cg_blk,
+            max_batch=int(max_draft_batch),
+            n_spec=eff_block_size - 1,
+            write_logits=write_markov_logits,
+            fold_int8=blk_fold_int8,
+            return_top8_probs=blk_return_top8_probs,
+            kv_policy=eff_kv_policy,
+            page_table_owner=pt_owner_fam,
+            comm_id=f"{comm_id}_bhead",
+            wire_mode=wire_mode,
+            lib_path=lib_path,
+        )
 
     grow_gen = [0]
 
@@ -2530,6 +3625,7 @@ def compile_inkling2_mtp_drafter(
             local_ring_cap=local_ring_cap,
             codec=codec,
             fuse_alpha=fuse_alpha,
+            layer_codecs=layer_codecs or None,
         ).eval()
         shell_blk = _CompiledDSparkBlockStep(
             cfg,
@@ -2540,12 +3636,14 @@ def compile_inkling2_mtp_drafter(
             world_size=world_size,
             rank=rank,
             vocab_parallel=vocab_parallel,
+            vocab_parallel_markov=use_vp_markov,
             include_unembed=include_unembed,
             enable_markov_metal=use_markov_metal,
             write_markov_logits=write_markov_logits,
             fold_int8=fold_int8,
             tree_lanes=tree_lanes,
             return_top8_probs=return_top8_probs,
+            layer_codecs=layer_codecs or None,
         ).eval()
         (
             new_ctx,
@@ -2609,10 +3707,13 @@ def compile_inkling2_mtp_drafter(
         local_ring_cap=local_ring_cap,
         grow_kv_fn=_grow_kv_fn,
         vocab_parallel=blk_vocab_parallel,
+        vocab_parallel_markov=blk_vocab_parallel_markov,
         vocab_start=blk_vocab_start,
         vocab_end=blk_vocab_end,
         include_unembed=include_unembed,
         kv_share_view=kv_share_view,
+        kv_policy=eff_kv_policy,
+        batch_draft_family=batch_draft_family,
         markov_on_metal=use_markov_metal,
         write_markov_logits=write_markov_logits,
         backbone_step=cg_bb,
@@ -2624,6 +3725,7 @@ def compile_inkling2_mtp_drafter(
         fold_int8=blk_fold_int8,
         return_top8_probs=blk_return_top8_probs,
         codec_selection=codec_sel,
+        codec_exprs=codec_exprs or None,
     )
 
 
@@ -2654,10 +3756,15 @@ class DFly2DraftConfig:
     sparse_far_k: int = 112
     markov_rank: int = 256
     enable_markov_head: bool = True
+    kv_policy: MixedKVPolicy | None = None
 
     @classmethod
     def from_target_config(
-        cls, cfg: Inkling2CompiledConfig, *, n_kv_local: int | None = None
+        cls,
+        cfg: Inkling2CompiledConfig,
+        *,
+        n_kv_local: int | None = None,
+        kv_policy: MixedKVPolicy | None = None,
     ) -> DFly2DraftConfig:
         kv_h = cfg.num_key_value_heads if n_kv_local is None else int(n_kv_local)
         if cfg.is_looped:
@@ -2679,6 +3786,7 @@ class DFly2DraftConfig:
                 log_scaling_alpha=cfg.log_scaling_alpha,
                 target_tap_visits=(5, 23, 41, 48),
                 kv_share_visit=41,
+                kv_policy=kv_policy,
             )
         return cls(
             hidden_size=cfg.hidden_size,
@@ -2698,6 +3806,7 @@ class DFly2DraftConfig:
             log_scaling_alpha=cfg.log_scaling_alpha,
             target_tap_visits=(5, 11, 17, 23, 29, 35, 41, 48),
             kv_share_visit=41,
+            kv_policy=kv_policy,
         )
 
 
@@ -2740,9 +3849,10 @@ class _DSAIndexer(nn.Module):
 class Inkling2DFly2Draft(nn.Module):
     """DFly2 / KVShare 1-Layer Block-Parallel Draft sharing Target Visit-41 Global KV (zero extra KV cache)."""
 
-    def __init__(self, cfg: DFly2DraftConfig) -> None:
+    def __init__(self, cfg: DFly2DraftConfig, *, kv_policy: MixedKVPolicy | None = None) -> None:
         super().__init__()
         self.cfg = cfg
+        self.kv_policy: MixedKVPolicy | None = kv_policy if kv_policy is not None else cfg.kv_policy
         h = cfg.hidden_size
         q_dim = cfg.num_heads * cfg.head_dim
         kv_dim = cfg.num_kv_heads * cfg.head_dim
@@ -2981,6 +4091,378 @@ class Inkling2DFly2Draft(nn.Module):
                 draft_ids.append(tok_k)
                 draft_probs[k] = pr[tok_k]
         return draft_ids, draft_probs
+
+
+class CompiledDFly2Drafter:
+    """Compiled Metal 4 `CompiledShapeFamily` + `MixedKVPolicy` wrapper for `Inkling2DFly2Draft`.
+
+    Compiles the DFly2 Markov unembed/chain stage into a zero-copy symbolic
+    shape family over ``B in [1 .. max_batch]`` when Metal 4 is available,
+    falling back cleanly to eager PyTorch/MPS execution on CPU/non-Metal hosts.
+    """
+
+    def __init__(
+        self,
+        draft_module: Inkling2DFly2Draft,
+        *,
+        max_batch: int = 8,
+        kv_policy: MixedKVPolicy | None = None,
+        owner_graph: CompiledFXMetal | None = None,
+        batch_family: CompiledShapeFamily | None = None,
+    ) -> None:
+        self.draft_module = draft_module
+        self.cfg = draft_module.cfg
+        self.max_batch = max(1, int(max_batch))
+        self.kv_policy = kv_policy if kv_policy is not None else draft_module.kv_policy
+        self.owner_graph = owner_graph
+        self.batch_family = batch_family
+        self.compiled_metal = batch_family is not None
+        self.markov_on_metal = bool(self.compiled_metal and draft_module.markov_head is not None)
+
+    @torch.no_grad()
+    def propose_block(
+        self,
+        anchor_token_id: int,
+        anchor_pos: int,
+        last_tap_state: torch.Tensor,
+        ctx_k: torch.Tensor,
+        ctx_v: torch.Tensor,
+        ctx_positions: torch.Tensor,
+        embed_weight: torch.Tensor,
+        embed_norm_weight: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        temperature: float = 0.0,
+        *,
+        active_k: int | None = None,
+    ) -> tuple[list[int], torch.Tensor]:
+        """Propose a single draft block via compiled Metal 4 family or eager fallback."""
+        toks_2d, probs_2d = self.propose_batched_blocks(
+            [int(anchor_token_id)],
+            [int(anchor_pos)],
+            last_tap_state,
+            ctx_k,
+            ctx_v,
+            ctx_positions,
+            embed_weight,
+            embed_norm_weight,
+            lm_head_weight,
+            active_k=active_k,
+            temperatures=float(temperature),
+        )
+        return [int(t) for t in toks_2d[0].tolist()], probs_2d[0]
+
+    @torch.no_grad()
+    def propose_batched_blocks(
+        self,
+        anchor_token_ids: Sequence[int],
+        anchor_positions: Sequence[int],
+        tap_states_batch: torch.Tensor,
+        ctx_k: torch.Tensor,
+        ctx_v: torch.Tensor,
+        ctx_positions: torch.Tensor,
+        embed_weight: torch.Tensor,
+        embed_norm_weight: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        *,
+        active_k: int | None = None,
+        temperatures: float | Sequence[float] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Propose draft blocks for `B >= 1` anchors using DFly2 KVShare block-parallel attention."""
+        b_size = len(anchor_token_ids)
+        n_spec = int(self.cfg.block_size) - 1
+        k_run = n_spec if active_k is None else max(1, min(int(active_k), n_spec))
+        if b_size == 0:
+            return torch.empty((0, k_run), dtype=torch.int32), torch.empty((0, k_run), dtype=torch.float32)
+
+        if temperatures is None:
+            temps = [0.0] * b_size
+        elif isinstance(temperatures, (int, float)):
+            temps = [float(temperatures)] * b_size
+        else:
+            temps = [float(t) for t in temperatures]
+            if len(temps) != b_size:
+                raise ValueError(f"temperatures length ({len(temps)}) != batch size ({b_size})")
+
+        mod = self.draft_module
+        dev = lm_head_weight.device
+        anc_t = torch.tensor([int(x) for x in anchor_token_ids], device=embed_weight.device, dtype=torch.long)
+        emb_rows = F.embedding(anc_t, embed_weight).to(dev)
+        anchor_embeds = _rms_norm(emb_rows, embed_norm_weight.to(dev), self.cfg.rms_norm_eps)
+        taps_b = tap_states_batch.to(dev)
+        if taps_b.ndim == 2:
+            taps_b = taps_b.unsqueeze(0)
+        blk_pos = torch.stack(
+            [
+                torch.arange(int(p), int(p) + self.cfg.block_size, device=dev, dtype=torch.long)
+                for p in anchor_positions
+            ],
+            dim=0,
+        )
+        h_out, _, _ = mod.forward_block_parallel(
+            anchor_embeds, taps_b, blk_pos, ctx_k.to(dev), ctx_v.to(dev), ctx_positions.to(dev)
+        )
+        h_slots = h_out[:, 1:, :]  # [B, n_spec, H]
+
+        uniform_temp = all(abs(t - temps[0]) < 1e-7 for t in temps)
+        if (
+            self.batch_family is not None
+            and mod.markov_head is not None
+            and uniform_temp
+            and self.batch_family.min_size <= b_size <= self.batch_family.max_size
+        ):
+            f_rnn = mod.mix_taps(taps_b, 1, mod.markov_head.dflare_norm)  # [B, H]
+            f_rep = f_rnn.unsqueeze(1).expand(b_size, n_spec, self.cfg.hidden_size).reshape(
+                b_size * n_spec, self.cfg.hidden_size
+            )
+            cg_b = self.batch_family.for_size(b_size)
+            cg_b.state_view("h_slots").copy_(
+                h_slots.reshape(b_size * n_spec, self.cfg.hidden_size).to(device="cpu", dtype=torch.bfloat16)
+            )
+            cg_b.state_view("f_rnn_rep").copy_(f_rep.to(device="cpu", dtype=torch.bfloat16))
+            cg_b.state_view("anchor_toks").copy_(
+                torch.tensor([int(x) for x in anchor_token_ids], dtype=torch.int32)
+            )
+            if "bias_idx" in cg_b._state_meta:
+                cg_b.state_view("bias_idx").zero_()
+            if "active_k" in cg_b._state_meta:
+                cg_b.state_view("active_k").fill_(int(k_run))
+            if "temp_buf" in cg_b._state_meta:
+                cg_b.state_view("temp_buf").fill_(float(max(0.0, temps[0])))
+            cg_b.run(n_steps=1, warm_steps=0)
+            outs = cg_b.output_views()
+            toks_out = outs[0][:b_size, :k_run].clone().to(dtype=torch.int32)
+            top8_out = outs[1][:b_size, :k_run]
+            c_raw = outs[-1]
+            if c_raw.ndim == 3:
+                if temps[0] > 0.0:
+                    probs_out = torch.empty((b_size, k_run), dtype=torch.float32)
+                    for bi in range(b_size):
+                        for sj in range(k_run):
+                            tk = int(toks_out[bi, sj].item())
+                            row_ids = top8_out[bi, sj].tolist()
+                            row_ps = c_raw[bi, sj].tolist()
+                            p_val = float(row_ps[0])
+                            for ri, cid in enumerate(row_ids):
+                                if int(cid) == tk:
+                                    p_val = float(row_ps[ri])
+                                    break
+                            probs_out[bi, sj] = p_val
+                else:
+                    probs_out = c_raw[:b_size, :k_run, 0].clone().to(dtype=torch.float32)
+            else:
+                probs_out = c_raw[:b_size, :k_run].clone().to(dtype=torch.float32)
+            return toks_out, probs_out
+
+        # Eager PyTorch/MPS fallback
+        v_sz = int(self.cfg.vocab_size)
+        lm_w = lm_head_weight[:v_sz]
+        base_logits = F.linear(h_slots[:, :k_run, :].to(lm_w.dtype), lm_w)
+        cap = float(self.cfg.final_logit_softcapping)
+        toks_out = torch.empty((b_size, k_run), dtype=torch.int32)
+        probs_out = torch.empty((b_size, k_run), dtype=torch.float32)
+        if mod.markov_head is not None:
+            if mod.markov_head.fold_weight is None:
+                mod.markov_head.fold(lm_w)
+            f_rnn = mod.mix_taps(taps_b, 1, mod.markov_head.dflare_norm)
+            state = torch.zeros((b_size, mod.markov_head.markov_rank), device=dev, dtype=h_slots.dtype)
+            prev = torch.tensor([int(x) for x in anchor_token_ids], device=dev, dtype=torch.long)
+            for s in range(k_run):
+                state, bias = mod.markov_head.step_folded_bias(state, prev, h_slots[:, s, :], f_rnn)
+                raw_lg = base_logits[:, s, :].float() + bias[:, :v_sz].float()
+                lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
+                next_prev: list[int] = []
+                for bi in range(b_size):
+                    row_lg = lg[bi]
+                    if temps[bi] <= 0.0:
+                        tv, ti = torch.topk(row_lg, k=min(8, v_sz))
+                        tk = int(ti[0].item())
+                        p_val = float(torch.softmax(tv - tv[0], dim=-1)[0].item())
+                    else:
+                        pr = torch.softmax(row_lg / temps[bi], dim=-1)
+                        tk = int(torch.multinomial(pr, 1).item())
+                        p_val = float(pr[tk].item())
+                    toks_out[bi, s] = tk
+                    probs_out[bi, s] = p_val
+                    next_prev.append(tk)
+                prev = torch.tensor(next_prev, device=dev, dtype=torch.long)
+        else:
+            for s in range(k_run):
+                raw_lg = base_logits[:, s, :].float()
+                lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
+                for bi in range(b_size):
+                    row_lg = lg[bi]
+                    if temps[bi] <= 0.0:
+                        tv, ti = torch.topk(row_lg, k=min(8, v_sz))
+                        tk = int(ti[0].item())
+                        p_val = float(torch.softmax(tv - tv[0], dim=-1)[0].item())
+                    else:
+                        pr = torch.softmax(row_lg / temps[bi], dim=-1)
+                        tk = int(torch.multinomial(pr, 1).item())
+                        p_val = float(pr[tk].item())
+                    toks_out[bi, s] = tk
+                    probs_out[bi, s] = p_val
+        return toks_out, probs_out
+
+    def close(self) -> None:
+        if self.batch_family is not None:
+            self.batch_family.close()
+        if self.owner_graph is not None:
+            self.owner_graph.close()
+
+
+def compile_inkling2_dfly2_drafter(
+    draft_module: Inkling2DFly2Draft,
+    *,
+    max_batch: int = 8,
+    kv_policy: MixedKVPolicy | None = None,
+    page_table_owner: Any = None,
+    compile_metal: bool = True,
+    lm_head_weight: torch.Tensor | None = None,
+    target_bundle: dict[str, Any] | None = None,
+    fold_int8: bool = True,
+    comm_id: str = "ink2_dfly2",
+    wire_mode: str = "gather",
+    lib_path: str | Path | None = None,
+) -> CompiledDFly2Drafter:
+    """Wrap `Inkling2DFly2Draft` with `CompiledShapeFamily` + `MixedKVPolicy` on Metal 4.
+
+    Compiles DFly2's folded Markov chain + unembed stage into a symbolic shape
+    family over ``B in [1 .. max_batch]`` when ``compile_metal=True`` and Metal 4
+    is available, cleanly falling back to eager PyTorch/MPS on CPU/non-Metal
+    hosts while preserving ``MixedKVPolicy``.
+
+    Args:
+        draft_module: Instantiated ``Inkling2DFly2Draft`` module.
+        max_batch: Maximum batch size ``B`` for ``CompiledShapeFamily``.
+        kv_policy: Optional ``MixedKVPolicy`` (falls back to
+            ``draft_module.kv_policy`` or ``target_bundle["kv_policy"]``).
+        page_table_owner: Optional graph owning the shared unified page table.
+        compile_metal: Attempt Metal 4 ``CompiledShapeFamily`` compilation.
+        lm_head_weight: Optional LM head weight ``[V, H]`` for Markov folding.
+        target_bundle: Optional target compiled bundle supplying ``unembed_weight``,
+            ``page_table_owner``, and ``kv_policy``.
+        fold_int8: Quantize folded Markov projection weights to INT8.
+        comm_id: Graph communication ID prefix.
+        wire_mode: Mesh wire mode string.
+        lib_path: Optional path to ``libmesh-graph``.
+
+    Returns:
+        A ``CompiledDFly2Drafter`` ready for single-stream or batched drafting.
+    """
+    eff_kv = (
+        kv_policy
+        if kv_policy is not None
+        else (
+            draft_module.kv_policy
+            if draft_module.kv_policy is not None
+            else (target_bundle.get("kv_policy") if isinstance(target_bundle, dict) else None)
+        )
+    )
+    draft_module.kv_policy = eff_kv
+    eff_pt_owner = (
+        page_table_owner
+        if page_table_owner is not None
+        else (target_bundle.get("page_table_owner") if isinstance(target_bundle, dict) else None)
+    )
+
+    owner_graph: CompiledFXMetal | None = None
+    batch_family: CompiledShapeFamily | None = None
+    cfg = draft_module.cfg
+    mh = draft_module.markov_head
+
+    lm_src = lm_head_weight
+    if lm_src is None and isinstance(target_bundle, dict) and target_bundle.get("decode") is not None:
+        cg_dec = target_bundle["decode"]
+        if "unembed_weight" in cg_dec._state_meta:
+            lm_src = cg_dec.state_view("unembed_weight")
+
+    if compile_metal and mh is not None and lm_src is not None:
+        try:
+            load_libmesh_graph(lib_path)
+            n_spec = max(1, int(cfg.block_size) - 1)
+            v_rows = int(lm_src.shape[0])
+            mh.fold(lm_src.detach().cpu(), valid_vocab_size=min(cfg.vocab_size, v_rows))
+            assert mh.fold_weight is not None and mh.fold_bias is not None
+
+            owner_mod = _CompiledDSparkSymbolicBatchHeadStep(
+                cfg,  # type: ignore[arg-type]
+                n_spec=n_spec,
+                write_logits=False,
+                fold_int8=fold_int8,
+                return_top8_probs=True,
+                v_rows=v_rows,
+            ).eval()
+            with torch.no_grad():
+                rk = int(cfg.markov_rank)
+                owner_mod.unembed_weight.data.copy_(lm_src.detach().cpu().to(torch.bfloat16))
+                owner_mod.markov_w1.data.copy_(mh.markov_w1.weight.detach().cpu().to(torch.bfloat16))
+                rnn_w = mh.rnn_proj.weight.detach().cpu().to(torch.bfloat16)
+                rnn_b = mh.rnn_proj.bias.detach().cpu().to(torch.bfloat16)
+                owner_mod.rnn_w_step.data.copy_(rnn_w[:, : 2 * rk].contiguous())
+                owner_mod.rnn_w_ctx.data.copy_(rnn_w[:, 2 * rk :].contiguous())
+                owner_mod.rnn_b_rows.data.copy_(rnn_b.unsqueeze(0).expand(n_spec, -1).contiguous())
+                fw = mh.fold_weight.detach().cpu()
+                fb = mh.fold_bias.detach().cpu()
+                if owner_mod.fold_int8 and owner_mod.fold_scale is not None:
+                    fw_f = fw.float()
+                    sc = (fw_f.abs().amax(dim=-1) / 127.0).clamp_min(1e-8)
+                    owner_mod.fold_weight.data.copy_(
+                        torch.round(fw_f / sc.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+                    )
+                    owner_mod.fold_scale.data.copy_(sc)
+                else:
+                    owner_mod.fold_weight.data.copy_(fw.to(torch.bfloat16))
+                owner_mod.fold_bias.data.copy_(fb.to(torch.bfloat16))
+
+            owner_inputs = (
+                torch.zeros((n_spec, cfg.hidden_size), dtype=torch.bfloat16),
+                torch.zeros((n_spec, cfg.hidden_size), dtype=torch.bfloat16),
+                torch.zeros((1,), dtype=torch.int32),
+                torch.zeros((n_spec,), dtype=torch.int32),
+                torch.tensor([n_spec], dtype=torch.int32),
+                torch.zeros((1,), dtype=torch.float32),
+            )
+            ep_owner = torch.export.export(owner_mod, owner_inputs)
+            owner_graph = compile_fx_to_metal(
+                ep_owner,
+                world_size=1,
+                rank=0,
+                comm_id=f"{comm_id}_owner",
+                wire_mode=wire_mode,
+                lib_path=lib_path,
+                kv_policy=eff_kv,
+                shared_page_table_from=eff_pt_owner,
+            )
+            pt_for_fam = eff_pt_owner if eff_pt_owner is not None else owner_graph
+            batch_family = compile_batched_mtp_shape_family(
+                cfg,  # type: ignore[arg-type]
+                owner_graph=owner_graph,
+                max_batch=max(2, int(max_batch)),
+                n_spec=n_spec,
+                write_logits=False,
+                fold_int8=fold_int8,
+                return_top8_probs=True,
+                kv_policy=eff_kv,
+                page_table_owner=pt_for_fam,
+                comm_id=f"{comm_id}_fam",
+                wire_mode=wire_mode,
+                lib_path=lib_path,
+            )
+        except (OSError, RuntimeError, ValueError, TypeError):
+            if batch_family is not None:
+                batch_family.close()
+                batch_family = None
+            if owner_graph is not None:
+                owner_graph.close()
+                owner_graph = None
+
+    return CompiledDFly2Drafter(
+        draft_module,
+        max_batch=max_batch,
+        kv_policy=eff_kv,
+        owner_graph=owner_graph,
+        batch_family=batch_family,
+    )
 
 
 @dataclass

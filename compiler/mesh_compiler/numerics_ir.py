@@ -1655,6 +1655,7 @@ class MeshIRGraph:
     values: dict[str, IRValue]
     pass_log: list[str] = field(default_factory=list)
     preds: dict[int, frozenset[int]] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
     _non_collective_preds: dict[int, frozenset[int]] = field(
         default_factory=dict, repr=False, compare=False
     )
@@ -2103,11 +2104,19 @@ class PassAutoBlockSplitLinear:
                 if k_tier <= 0:
                     continue
                 act_name = f"{out_name}__bs_{tlabel}_x_{idx}"
+                w_is_f32 = (
+                    tlabel == "hp"
+                    and w_buf is not None
+                    and w_buf in graph.values
+                    and graph.values[w_buf].mg_dtype == MG_DTYPE_F32
+                )
+                act_dt = MG_DTYPE_F32 if w_is_f32 else x_val.mg_dtype
+                act_esize = _mg_dtype_itemsize(act_dt)
                 graph.values[act_name] = IRValue(
                     name=act_name,
                     shape=(M, k_tier),
-                    mg_dtype=x_val.mg_dtype,
-                    nbytes=M * k_tier * esize,
+                    mg_dtype=act_dt,
+                    nbytes=M * k_tier * act_esize,
                     buf_kind=MG_BUF_TRANSIENT,
                     domain=DataDomain.RESIDUAL_ACT,
                     storage_codec=codec_tier,
@@ -2123,6 +2132,11 @@ class PassAutoBlockSplitLinear:
                 new_nodes.append(node)
                 continue
 
+            hp_is_f32 = (
+                pack_outs[2] is not None
+                and pack_outs[2] in graph.values
+                and graph.values[pack_outs[2]].mg_dtype == MG_DTYPE_F32
+            )
             new_nodes.append(
                 IRNode(
                     kind=MG_OP_BLOCK_SPLIT_PACK,
@@ -2137,7 +2151,7 @@ class PassAutoBlockSplitLinear:
                         plan.k_hp,
                         int(plan.bulk_codec),
                         int(plan.mid_codec),
-                        int(plan.hp_codec),
+                        int(plan.hp_codec) | (0x100 if hp_is_f32 else 0),
                     ],
                     f=[0.0, 0.0, 0.0, 0.0],
                     attrs={"block_split_plan": plan},
@@ -2152,6 +2166,19 @@ class PassAutoBlockSplitLinear:
                 accum_out = 1 if t_idx > 0 else 0
                 is_last = t_idx == (len(active_tiers) - 1)
                 ec = resolve_exec_codomain(codec_tier, M)
+                act_is_f32 = (act_name in graph.values and graph.values[act_name].mg_dtype == MG_DTYPE_F32)
+                w_is_f32 = (
+                    codec_tier == StorageCodec.BF16
+                    and w_buf is not None
+                    and w_buf in graph.values
+                    and graph.values[w_buf].mg_dtype == MG_DTYPE_F32
+                )
+                u6_flags = (
+                    (1 if codec_tier in HADAMARD_CODECS else 0)
+                    | (2 if (codec_tier not in _bf16_act_codecs and not act_is_f32) else 0)
+                    | (16 if act_is_f32 else 0)
+                    | (32 if w_is_f32 else 0)
+                )
                 new_nodes.append(
                     IRNode(
                         kind=MG_OP_WCODEC_LINEAR,
@@ -2165,7 +2192,7 @@ class PassAutoBlockSplitLinear:
                             int(codec_tier),
                             int(ec),
                             accum_out,
-                            (1 if codec_tier in HADAMARD_CODECS else 0) | (2 if codec_tier not in _bf16_act_codecs else 0),
+                            u6_flags,
                             0,
                         ],
                         # Apply epilogue softcap/scale only on the final accumulating tier!
@@ -3248,14 +3275,16 @@ class PassTileAlgebraify:
     Runs uniformly across PyTorch->FX->AS5 Metal 4 (``run_numerics_ir_pipeline``)
     and PyTorch->FX->SM120 CUDA/SASS (``run_sm120_ir_pipeline``):
       1. Derives ``MatmulTileFactorization`` purely from ``HardwareTileAlgebra``
-         + op codec/dtype for every linear, wcodec, MoE, and attention/KV node.
+         + op codec/dtype for every linear, wcodec, MoE, attention/KV, and
+         SM120-internal matmul node.
       2. Propagates algebraic zero-padding extents through zero-preserving
-         elementwise/residual ops (``f(0) == 0``) and cancels redundant
+         elementwise/residual ops (``f(0) == 0``), cancels redundant
          intermediate ``slice -> pad`` pairs with ``BIT_EXACT`` (``eps_kl=0.0``)
-         witnesses at downstream matmul consumers.
+         witnesses at downstream matmul consumers, and marks pure redundant
+         copy/slice/pad ops with ``tile_elidable_slice_pad = True``.
       3. Annotates non-zero-preserving boundary ops (norms, softmax, vocab
-         sampling) with ``tile_valid_extent`` so norms divide by the valid
-         extent and softmax/argmax mask padded lanes to ``-inf``.
+         sampling, opaque uses) with ``tile_valid_extent`` so norms divide by
+         the valid extent and softmax/argmax mask padded lanes to ``-inf``.
     """
 
     _MATMUL_OP_FAMILY: dict[int, str] = {
@@ -3271,6 +3300,10 @@ class PassTileAlgebraify:
         MG_OP_CTRL_PAIR_DOWN: "linear",
         MG_OP_CTRL_UP_GATE_NORM: "linear",
         MG_OP_MARKOV_CHAIN: "linear",
+        # SM120 internal matmul opcodes (skinny GEMV, block-split GEMV/tiled)
+        1002: "linear",
+        1005: "block_split_linear",
+        1008: "block_split_linear",
     }
 
     _ZERO_PRESERVING_EW: frozenset[int] = frozenset(
@@ -3299,10 +3332,22 @@ class PassTileAlgebraify:
             MG_OP_VOCAB_ARGMAX,
             MG_OP_STOCHASTIC_SAMPLE_VERIFY,
             MG_OP_HIER_SOFTMAX_REDUCE,
+            # SM120 internal boundary opcodes (fused norms, P2P norms, opaque uses)
+            1001,
+            1003,
+            1004,
+            1006,
+            1007,
         }
     )
 
-    def __init__(self, algebra: Any = None) -> None:
+    def __init__(
+        self,
+        algebra: Any = None,
+        *,
+        extra_matmul_ops: dict[int, str] | set[int] | frozenset[int] | None = None,
+        extra_boundary_ops: set[int] | frozenset[int] | None = None,
+    ) -> None:
         from .tile_algebra import AS5_METAL4_TILE_ALGEBRA, tile_algebra_for_target
 
         self.algebra = (
@@ -3310,6 +3355,15 @@ class PassTileAlgebraify:
             if algebra is None
             else tile_algebra_for_target(algebra)
         )
+        self._matmul_ops = dict(self._MATMUL_OP_FAMILY)
+        if isinstance(extra_matmul_ops, dict):
+            self._matmul_ops.update(extra_matmul_ops)
+        elif extra_matmul_ops is not None:
+            for op_code in extra_matmul_ops:
+                self._matmul_ops[int(op_code)] = "linear"
+        self._boundary_ops = set(self._BOUNDARY_OPS)
+        if extra_boundary_ops is not None:
+            self._boundary_ops.update(int(op_code) for op_code in extra_boundary_ops)
 
     @staticmethod
     def _codec_hint(node: IRNode) -> str | int | None:
@@ -3319,6 +3373,8 @@ class PassTileAlgebraify:
             return node.attrs["kv_codec"]
         if "codec" in node.attrs:
             return node.attrs["codec"]
+        if node.kind in (1005, 1008):
+            return "block_split"
         if node.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
             if len(node.u) > 3 and int(node.u[3]) > 0:
                 return int(node.u[3])
@@ -3339,11 +3395,27 @@ class PassTileAlgebraify:
         out0 = values.get(node.outputs[0]) if node.outputs and node.outputs[0] else None
         m_dim: int | str = (
             int(math.prod(in0.shape[:-1]))
-            if (in0 is not None and len(in0.shape) >= 2 and all(isinstance(d, int) for d in in0.shape[:-1]))
-            else (in0.shape[0] if (in0 is not None and in0.shape) else "M")
+            if (
+                in0 is not None
+                and len(in0.shape) >= 2
+                and all(isinstance(d, int) and d > 0 for d in in0.shape[:-1])
+            )
+            else (
+                in0.shape[0]
+                if (in0 is not None and in0.shape and isinstance(in0.shape[0], int) and in0.shape[0] > 0)
+                else (int(node.u[0]) if (len(node.u) > 0 and int(node.u[0]) > 0) else "M")
+            )
         )
-        k_dim: int | str = in0.shape[-1] if (in0 is not None and in0.shape) else "K"
-        n_dim: int | str = out0.shape[-1] if (out0 is not None and out0.shape) else k_dim
+        k_dim: int | str = (
+            in0.shape[-1]
+            if (in0 is not None and in0.shape and isinstance(in0.shape[-1], int) and in0.shape[-1] > 0)
+            else (int(node.u[2]) if (len(node.u) > 2 and int(node.u[2]) > 0) else "K")
+        )
+        n_dim: int | str = (
+            out0.shape[-1]
+            if (out0 is not None and out0.shape and isinstance(out0.shape[-1], int) and out0.shape[-1] > 0)
+            else (int(node.u[1]) if (len(node.u) > 1 and int(node.u[1]) > 0) else k_dim)
+        )
         return m_dim, n_dim, k_dim
 
     def _is_zero_preserving(self, node: IRNode) -> bool:
@@ -3357,6 +3429,17 @@ class PassTileAlgebraify:
             MG_OP_PARALLEL_JOIN,
         )
 
+    @staticmethod
+    def _is_copy_slice_or_pad(node: IRNode) -> bool:
+        if node.kind != MG_OP_ELEMENTWISE:
+            return False
+        ew_code = int(node.u[1]) if len(node.u) > 1 else -1
+        return bool(
+            ew_code == MG_EW_COPY
+            or node.attrs.get("tile_pad_op")
+            or node.attrs.get("tile_slice_op")
+        )
+
     def run(self, graph: MeshIRGraph) -> int:
         from .tile_algebra import factorize_matmul_dims
 
@@ -3364,11 +3447,16 @@ class PassTileAlgebraify:
         factorized = 0
         propagated = 0
         cancelled = 0
+        boundary_masks = 0
+        elidable_slice_pads = 0
 
-        for node in graph.nodes:
+        candidate_elide_idxs: list[int] = []
+        cancelled_matmul_idxs: set[int] = set()
+
+        for idx, node in enumerate(graph.nodes):
             in_names = [nm for nm in node.inputs if nm is not None]
             out_names = [nm for nm in node.outputs if nm is not None]
-            fam = self._MATMUL_OP_FAMILY.get(node.kind)
+            fam = self._matmul_ops.get(node.kind)
             if fam is not None:
                 m_dim, n_dim, k_dim = self._infer_mnk(node, graph.values)
                 codec_hint = self._codec_hint(node)
@@ -3390,7 +3478,7 @@ class PassTileAlgebraify:
                         ext is not None
                         and isinstance(factor.k_valid, int)
                         and isinstance(factor.k_aligned, int)
-                        and ext[0] == factor.k_valid
+                        and (ext[0] == factor.k_valid or ext[1] == factor.k_valid)
                         and (ext[1] % factor.tile_k == 0 or ext[1] == factor.k_aligned)
                     ):
                         node.attrs["tile_pad_slice_cancelled"] = True
@@ -3402,10 +3490,13 @@ class PassTileAlgebraify:
                             "aligned_extent": ext[1],
                         }
                         cancelled += 1
+                        cancelled_matmul_idxs.add(idx)
                         break
 
-                if factor.pad_n > 0 and isinstance(factor.n_valid, int) and isinstance(
-                    factor.n_aligned, int
+                if (
+                    factor.pad_n > 0
+                    and isinstance(factor.n_valid, int)
+                    and isinstance(factor.n_aligned, int)
                 ):
                     for onm in out_names:
                         padded_extents[onm] = (factor.n_valid, factor.n_aligned)
@@ -3414,31 +3505,292 @@ class PassTileAlgebraify:
             incoming_pad = next(
                 (padded_extents[nm] for nm in in_names if nm in padded_extents), None
             )
+
+            # Explicit standalone last-dim zero pad establishes a padded extent even
+            # when its input was not previously tile-padded.
+            if incoming_pad is None and node.attrs.get("tile_pad_op"):
+                v_ext = int(node.attrs.get("tile_pad_valid", 0))
+                a_ext = int(node.attrs.get("tile_pad_aligned", 0))
+                if a_ext > v_ext > 0:
+                    for onm in out_names:
+                        padded_extents[onm] = (v_ext, a_ext)
+                    node.attrs["tile_pad_propagated"] = {
+                        "valid_extent": v_ext,
+                        "aligned_extent": a_ext,
+                    }
+                    propagated += 1
+                continue
+
             if incoming_pad is None:
                 continue
 
             if self._is_zero_preserving(node):
                 valid_ext, aligned_ext = incoming_pad
+                if node.attrs.get("tile_pad_op"):
+                    pad_a = int(node.attrs.get("tile_pad_aligned", aligned_ext))
+                    if pad_a == aligned_ext:
+                        candidate_elide_idxs.append(idx)
+                    elif pad_a > aligned_ext:
+                        aligned_ext = pad_a
+                elif self._is_copy_slice_or_pad(node):
+                    candidate_elide_idxs.append(idx)
+
                 node.attrs["tile_pad_propagated"] = {
                     "valid_extent": valid_ext,
                     "aligned_extent": aligned_ext,
                 }
                 for onm in out_names:
-                    padded_extents[onm] = incoming_pad
+                    padded_extents[onm] = (valid_ext, aligned_ext)
                 propagated += 1
-            elif node.kind in self._BOUNDARY_OPS or any(
+            elif node.kind in self._boundary_ops or any(
                 graph.values.get(onm) is not None and graph.values[onm].is_persistent
                 for onm in out_names
             ):
                 node.attrs["tile_valid_extent"] = incoming_pad[0]
                 node.attrs["tile_aligned_extent"] = incoming_pad[1]
+                boundary_masks += 1
 
+        # Backward check: mark redundant copy/slice/pad ops whose non-persistent output
+        # feeds exclusively into tile-aligned cancelled matmuls (or other elidable ops).
+        if candidate_elide_idxs and cancelled_matmul_idxs:
+            val_users: dict[str, list[int]] = {}
+            for u_idx, u_node in enumerate(graph.nodes):
+                for inp in u_node.inputs:
+                    if inp is not None:
+                        val_users.setdefault(inp, []).append(u_idx)
+
+            elidable_idxs: set[int] = set()
+            for c_idx in reversed(candidate_elide_idxs):
+                c_node = graph.nodes[c_idx]
+                c_outs = [nm for nm in c_node.outputs if nm is not None]
+                c_ins = [nm for nm in c_node.inputs if nm is not None]
+                if len(c_outs) != 1 or not c_ins:
+                    continue
+                out_nm = c_outs[0]
+                out_val = graph.values.get(out_nm)
+                if out_val is None or out_val.is_persistent or out_val.alias_of is not None:
+                    continue
+                users = val_users.get(out_nm, [])
+                if users and all(
+                    (u in cancelled_matmul_idxs or u in elidable_idxs) for u in users
+                ):
+                    c_node.attrs["tile_elidable_slice_pad"] = True
+                    elidable_idxs.add(c_idx)
+                    elidable_slice_pads += 1
+
+        graph.metadata["tile_value_extents"] = dict(padded_extents)
+        graph.metadata["tile_algebra_stats"] = {
+            "target": self.algebra.target,
+            "annotated_matmuls": factorized,
+            "cancelled_pad_slices": cancelled,
+            "propagated_ops": propagated,
+            "boundary_masks": boundary_masks,
+            "elidable_slice_pads": elidable_slice_pads,
+        }
         graph.pass_log.append(
             f"PassTileAlgebraify(target={self.algebra.target}, "
             f"factorized={factorized}, pad_propagated={propagated}, "
-            f"pad_cancelled={cancelled})"
+            f"pad_cancelled={cancelled}, boundary_masks={boundary_masks}, "
+            f"elidable_slice_pads={elidable_slice_pads})"
         )
         return factorized
+
+
+class PassCoalesceCollectivesAndScheduleStreams:
+    """EffectSpec-driven parallel diamond stream scheduler & collective owner planner.
+
+    Uses ``EffectSpec``, ``CollectiveEffect``, ``MeshIRGraph.build_partial_order()``,
+    and ``graph.are_independent(a, b, allow_shared_collective=True)`` to discover
+    arbitrary disjoint parallel diamonds (``src -> [Branch A] + [Branch B] -> join``)
+    without hardcoding MLP/MoE topologies:
+      1. Assigns concurrent stream schedules (``scheduled_stream = 0`` vs ``1``)
+         and ``parallel_region_id`` on discovered branches and their join.
+      2. Pairs matching shared-communicator collectives across independent branches
+         with ``collective_owner = "dual_collective_coalesced"`` and
+         ``dual_collective_partner = partner_idx``.
+      3. Marks standalone linear-chain collectives with
+         ``collective_owner = "single_collective"``.
+      4. Records the structured plan in ``graph.metadata["collective_stream_plan"]``.
+    """
+
+    @staticmethod
+    def _is_join_candidate(node: IRNode) -> bool:
+        if node.kind == MG_OP_PARALLEL_JOIN:
+            return True
+        return node.kind == MG_OP_ELEMENTWISE and len(node.u) > 1 and int(node.u[1]) == MG_EW_ADD
+
+    def run(self, graph: MeshIRGraph) -> int:
+        graph.build_partial_order()
+        n_nodes = len(graph.nodes)
+        non_coll_closure = graph._transitive_preds(use_non_collective=True)
+
+        producer_of: dict[str, int] = {}
+        for idx, node in enumerate(graph.nodes):
+            for out_nm in node.outputs:
+                if out_nm is not None:
+                    producer_of[out_nm] = idx
+
+        claimed_nodes: set[int] = set()
+        regions: list[dict[str, Any]] = []
+        all_dual_pairs: list[tuple[int, int]] = []
+        region_counter = 0
+
+        for j_idx, j_node in enumerate(graph.nodes):
+            if j_idx in claimed_nodes or not self._is_join_candidate(j_node):
+                continue
+            valid_ins = [nm for nm in j_node.inputs if nm is not None]
+            if len(valid_ins) < 2:
+                continue
+            in_a, in_b = valid_ins[0], valid_ins[1]
+            if in_a == in_b:
+                continue
+            pa = producer_of.get(in_a)
+            pb = producer_of.get(in_b)
+            if pa is None or pb is None or pa == pb:
+                continue
+
+            anc_a = {pa} | set(non_coll_closure.get(pa, ()))
+            anc_b = {pb} | set(non_coll_closure.get(pb, ()))
+            common = anc_a & anc_b
+            branch_a = sorted(
+                i
+                for i in (anc_a - anc_b)
+                if graph.nodes[i].kind not in (MG_OP_PARALLEL_FORK, MG_OP_PARALLEL_JOIN)
+            )
+            branch_b = sorted(
+                i
+                for i in (anc_b - anc_a)
+                if graph.nodes[i].kind not in (MG_OP_PARALLEL_FORK, MG_OP_PARALLEL_JOIN)
+            )
+            if not branch_a or not branch_b:
+                continue
+            if any(i in claimed_nodes for i in branch_a) or any(
+                i in claimed_nodes for i in branch_b
+            ):
+                continue
+
+            # Prove pairwise EffectSpec independence across the two branches.
+            if any(
+                not graph.are_independent(a, b, allow_shared_collective=True)
+                for a in branch_a
+                for b in branch_b
+            ):
+                continue
+
+            region_counter += 1
+            region_id = region_counter
+
+            for a in branch_a:
+                graph.nodes[a].attrs["scheduled_stream"] = 0
+                graph.nodes[a].attrs["parallel_region_id"] = region_id
+            for b in branch_b:
+                graph.nodes[b].attrs["scheduled_stream"] = 1
+                graph.nodes[b].attrs["parallel_region_id"] = region_id
+            j_node.attrs["scheduled_stream"] = 0
+            j_node.attrs["parallel_region_id"] = region_id
+            j_node.attrs["parallel_join_streams"] = (0, 1)
+
+            claimed_nodes.update(branch_a)
+            claimed_nodes.update(branch_b)
+            claimed_nodes.add(j_idx)
+
+            colls_a = [
+                (a, c)
+                for a in branch_a
+                if (c := _effective_collective_for_node(graph.nodes[a])) is not None
+            ]
+            colls_b = [
+                (b, c)
+                for b in branch_b
+                if (c := _effective_collective_for_node(graph.nodes[b])) is not None
+            ]
+            used_b: set[int] = set()
+            region_dual_pairs: list[tuple[int, int]] = []
+            for a_idx, ca in colls_a:
+                for b_idx, cb in colls_b:
+                    if b_idx in used_b:
+                        continue
+                    if (
+                        ca.kind == cb.kind
+                        and ca.alg_class == cb.alg_class
+                        and _collectives_share_communicator(ca, cb)
+                    ):
+                        graph.nodes[a_idx].attrs["collective_owner"] = (
+                            "dual_collective_coalesced"
+                        )
+                        graph.nodes[a_idx].attrs["dual_collective_partner"] = b_idx
+                        graph.nodes[b_idx].attrs["collective_owner"] = (
+                            "dual_collective_coalesced"
+                        )
+                        graph.nodes[b_idx].attrs["dual_collective_partner"] = a_idx
+                        used_b.add(b_idx)
+                        region_dual_pairs.append((a_idx, b_idx))
+                        all_dual_pairs.append((a_idx, b_idx))
+                        break
+
+            # Identify immediate fork source(s) (common ancestors feeding branch_a/b).
+            branch_inputs = {
+                inp
+                for idx in (*branch_a, *branch_b)
+                for inp in graph.nodes[idx].inputs
+                if inp is not None
+            }
+            src_indices = sorted(
+                c_idx
+                for c_idx in common
+                if any(out_nm in branch_inputs for out_nm in graph.nodes[c_idx].outputs)
+                or graph.nodes[c_idx].kind == MG_OP_PARALLEL_FORK
+            )
+            regions.append(
+                {
+                    "region_id": region_id,
+                    "src_indices": src_indices,
+                    "branch_a": branch_a,
+                    "branch_b": branch_b,
+                    "join_idx": j_idx,
+                    "streams": {"branch_a": 0, "branch_b": 1, "join": 0},
+                    "dual_collective_pairs": region_dual_pairs,
+                }
+            )
+
+        # Mark remaining standalone collectives on linear chains as single_collective.
+        single_collectives: list[int] = []
+        for idx, node in enumerate(graph.nodes):
+            eff = _effective_collective_for_node(node)
+            if eff is None:
+                continue
+            if "collective_owner" not in node.attrs:
+                if node.kind in (MG_OP_DUAL_CROSSING_NORM, 1006) or eff.payload_count >= 2:
+                    node.attrs["collective_owner"] = "dual_collective_coalesced"
+                else:
+                    node.attrs["collective_owner"] = "single_collective"
+                    single_collectives.append(idx)
+            node.attrs.setdefault("scheduled_stream", 0)
+
+        stream_schedule = {
+            idx: int(node.attrs["scheduled_stream"])
+            for idx, node in enumerate(graph.nodes)
+            if "scheduled_stream" in node.attrs
+        }
+        collective_owners = {
+            idx: str(node.attrs["collective_owner"])
+            for idx, node in enumerate(graph.nodes)
+            if "collective_owner" in node.attrs
+        }
+        graph.metadata["collective_stream_plan"] = {
+            "num_nodes": n_nodes,
+            "regions": regions,
+            "stream_schedule": stream_schedule,
+            "collective_owners": collective_owners,
+            "dual_collective_pairs": all_dual_pairs,
+            "single_collectives": single_collectives,
+        }
+        graph.pass_log.append(
+            f"PassCoalesceCollectivesAndScheduleStreams("
+            f"regions={len(regions)}, dual_pairs={len(all_dual_pairs)}, "
+            f"single_collectives={len(single_collectives)})"
+        )
+        return len(regions)
 
 
 def run_numerics_ir_pipeline(

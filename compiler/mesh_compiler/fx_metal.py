@@ -131,6 +131,7 @@ from .numerics_ir import (
     resolve_exec_codomain,
     run_numerics_ir_pipeline,
 )
+from .tile_algebra import AS5_METAL4_TILE_ALGEBRA, factorize_matmul_dims
 
 WIRE_MODE_MAP = {
     "bf16": MG_WIRE_BF16,
@@ -695,6 +696,7 @@ def _mesh_block_split_linear(
     mid_codec: int,
     softcap: float,
     w_bulk_meta: Optional[torch.Tensor] = None,
+    w_mid_meta: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     x_p = x.index_select(-1, perm.long()) if (perm is not None and perm.numel() > 0) else x
     # Derive N_out from the first non-empty weight tier
@@ -713,7 +715,7 @@ def _mesh_block_split_linear(
         acc = acc + torch.nn.functional.linear(x_p[..., off : off + k_bulk].float(), wb)
         off += k_bulk
     if k_mid > 0 and w_mid is not None and w_mid.numel() > 0:
-        wm = _dequant_wcodec_2d(w_mid, s_mid, None, mid_codec, n_out, k_mid)
+        wm = _dequant_wcodec_2d(w_mid, s_mid, w_mid_meta, mid_codec, n_out, k_mid)
         acc = acc + torch.nn.functional.linear(x_p[..., off : off + k_mid].float(), wm)
         off += k_mid
     if k_hp > 0 and w_hp is not None and w_hp.numel() > 0:
@@ -722,7 +724,7 @@ def _mesh_block_split_linear(
 
 
 @_mesh_block_split_linear.register_fake
-def _(x, perm, w_bulk, s_bulk, w_mid, s_mid, w_hp, k_bulk, k_mid, k_hp, bulk_codec, mid_codec, softcap, w_bulk_meta=None):
+def _(x, perm, w_bulk, s_bulk, w_mid, s_mid, w_hp, k_bulk, k_mid, k_hp, bulk_codec, mid_codec, softcap, w_bulk_meta=None, w_mid_meta=None):
     n_out = 0
     for wt in (w_hp, w_mid, w_bulk):
         if wt is not None and wt.ndim >= 1 and wt.shape[0] > 0:
@@ -1905,11 +1907,18 @@ def lower_metal_hier_softmax_to_graph(
 
     cid = 0xFFFFFFFF
     if world_size > 1:
-        width = (
-            spec.head_dim
-            if spec.wire_codec == "bf16"
-            else ((spec.head_dim + 63) // 64) * 64
-        )
+        if spec.wire_codec == "bf16":
+            width = spec.head_dim
+        else:
+            hd_factor = factorize_matmul_dims(
+                AS5_METAL4_TILE_ALGEBRA,
+                m=spec.rows,
+                n=spec.head_dim,
+                k=spec.head_dim,
+                op_family="attention",
+                dtype_or_codec=spec.wire_codec,
+            )
+            width = int(hd_factor.k_aligned)
         cid = checked(
             lib.mesh_graph_add_crossing(
                 graph_handle,
@@ -3121,6 +3130,70 @@ def _lower_fx_to_ir_internal(
                     alias_map[node.name] = src
                 vals[node.name] = IRValue(node.name, sh, dt, nb, alias_of=src, alias_byte_off=byte_off)
                 continue
+            if step_i == 1 and start_i == 0 and dim == len(src_sh) - 1:
+                ov = ensure_val(node)
+                valid_ext = int(ov.shape[-1])
+                src_ext = int(src_sh[-1])
+                if valid_ext == src_ext:
+                    alias_map[node.name] = src
+                    vals[node.name] = sv
+                    continue
+                ops.append(
+                    IRNode(
+                        MG_OP_ELEMENTWISE,
+                        ov.mg_dtype,
+                        inputs=[src, None],
+                        outputs=[node.name],
+                        u=[math.prod(ov.shape), MG_EW_COPY, valid_ext, src_ext, 0, 0, 0, 0],
+                        attrs={
+                            "tile_slice_op": True,
+                            "tile_slice_valid": valid_ext,
+                            "tile_slice_source": src_ext,
+                        },
+                    )
+                )
+                continue
+
+        if _is_op(node, "aten::pad", "aten::constant_pad_nd"):
+            src = resolve(node.args[0])
+            sv = vals[src]
+            pad_seq = [int(p) for p in node.args[1]]
+            if _is_op(node, "aten::pad"):
+                mode = node.args[2] if len(node.args) > 2 else node.kwargs.get("mode", "constant")
+                pad_val = node.args[3] if len(node.args) > 3 else node.kwargs.get("value", 0.0)
+            else:
+                mode = "constant"
+                pad_val = node.args[2] if len(node.args) > 2 else node.kwargs.get("value", 0.0)
+            if (
+                mode == "constant"
+                and (pad_val is None or float(pad_val) == 0.0)
+                and len(pad_seq) >= 2
+                and pad_seq[0] == 0
+                and pad_seq[1] >= 0
+                and all(p == 0 for p in pad_seq[2:])
+            ):
+                if pad_seq[1] == 0:
+                    alias_map[node.name] = src
+                    vals[node.name] = sv
+                    continue
+                ov = ensure_val(node)
+                valid_ext = int(sv.shape[-1])
+                aligned_ext = int(ov.shape[-1])
+                ops.append(
+                    IRNode(
+                        MG_OP_ELEMENTWISE,
+                        ov.mg_dtype,
+                        inputs=[src, None],
+                        outputs=[node.name],
+                        u=[math.prod(ov.shape), MG_EW_COPY, valid_ext, aligned_ext, 0, 0, 0, 0],
+                        attrs={
+                            "tile_pad_op": True,
+                            "tile_pad_valid": valid_ext,
+                            "tile_pad_aligned": aligned_ext,
+                        },
+                    )
+                )
+                continue
 
         # Native GPU 2D/3D transpose [A, B, C] -> [B, A, C]
         if _is_op(node, "aten::transpose", "aten::permute"):
@@ -3384,6 +3457,7 @@ def _lower_fx_to_ir_internal(
         if _is_op(node, "mesh::block_split_linear"):
             (x_n, perm_n, wb_n, sb_n, wm_n, sm_n, wh_n, k_bulk, k_mid, k_hp, bulk_c, mid_c, softcap) = node.args[:13]
             wb_meta_n = node.args[13] if len(node.args) > 13 else node.kwargs.get("w_bulk_meta", None)
+            wm_meta_n = node.args[14] if len(node.args) > 14 else node.kwargs.get("w_mid_meta", None)
             yv = ensure_val(node)
             M = math.prod(yv.shape[:-1])
             N = yv.shape[-1]
@@ -3418,6 +3492,7 @@ def _lower_fx_to_ir_internal(
                     "w_bulk_meta_buf": resolve_opt(wb_meta_n),
                     "w_mid_buf": resolve_opt(wm_n),
                     "s_mid_buf": resolve_opt(sm_n),
+                    "w_mid_meta_buf": resolve_opt(wm_meta_n),
                     "w_hp_buf": resolve_opt(wh_n),
                     "s_hp_buf": None,
                 },
@@ -4312,11 +4387,88 @@ def _emit_compiled_metal_from_ir(
         return tv.buf_id
 
     output_meta: list[tuple[str, int, tuple[int, ...], torch.dtype]] = []
+    output_val_names: set[str] = set()
     for on_name, raw_rn_name, dt in output_specs:
         rn_name = resolve_name(raw_rn_name)
+        output_val_names.add(rn_name)
         tv = vals[rn_name]
         bid = _ensure_output_buf(rn_name)
         output_meta.append((on_name, bid, tv.shape, dt))
+
+    # 3b. Actively consume PassTileAlgebraify annotations BEFORE unified page-table packing:
+    #   - Elide tile_elidable_slice_pad ops and rewire consumer inputs to upstream padded buffers.
+    #   - Bump transient/activation IRValue nbytes to cover tile-aligned columns (n_aligned > n_valid).
+    tile_value_extents: dict[str, tuple[int, int]] = dict(
+        ir_graph.metadata.get("tile_value_extents", {})
+    )
+    elided_redirect: dict[str, str] = {}
+    elided_ops: list[dict[str, Any]] = []
+    kept_ops: list[IRNode] = []
+
+    def _resolve_elided(nm: str | None) -> str | None:
+        if nm is None:
+            return None
+        cur = nm
+        seen: set[str] = set()
+        while cur in elided_redirect and cur not in seen:
+            seen.add(cur)
+            cur = elided_redirect[cur]
+        return cur
+
+    for op_idx, op in enumerate(ops):
+        op.inputs = [_resolve_elided(inp) for inp in op.inputs]
+        out_names = [nm for nm in op.outputs if nm is not None]
+        in_names = [nm for nm in op.inputs if nm is not None]
+        if (
+            op.attrs.get("tile_elidable_slice_pad")
+            and len(out_names) == 1
+            and len(in_names) >= 1
+            and out_names[0] not in output_val_names
+        ):
+            out_nm = out_names[0]
+            src_nm = in_names[0]
+            elided_redirect[out_nm] = src_nm
+            alias_map[out_nm] = src_nm
+            elided_ops.append(
+                {
+                    "op_idx": op_idx,
+                    "kind": int(op.kind),
+                    "elided_output": out_nm,
+                    "wired_to": src_nm,
+                }
+            )
+            continue
+        kept_ops.append(op)
+
+    if elided_ops:
+        ir_graph.nodes = kept_ops
+        ops = ir_graph.nodes
+
+    aligned_buffers: dict[str, dict[str, int]] = {}
+    for val_nm, ext_pair in tile_value_extents.items():
+        if val_nm in elided_redirect:
+            continue
+        tv = vals.get(val_nm)
+        if tv is None or tv.is_persistent or tv.alias_of is not None or tv.buf_id >= 0:
+            continue
+        valid_ext, aligned_ext = int(ext_pair[0]), int(ext_pair[1])
+        if aligned_ext > valid_ext > 0 and tv.shape:
+            last_dim = tv.shape[-1]
+            if isinstance(last_dim, int) and last_dim == valid_ext:
+                rows = (
+                    math.prod(int(d) for d in tv.shape[:-1])
+                    if len(tv.shape) > 1
+                    else 1
+                )
+                aligned_nbytes = rows * aligned_ext * _dtype_itemsize(tv.mg_dtype)
+                if aligned_nbytes > tv.nbytes:
+                    aligned_buffers[val_nm] = {
+                        "orig_nbytes": int(tv.nbytes),
+                        "aligned_nbytes": int(aligned_nbytes),
+                        "valid_extent": valid_ext,
+                        "aligned_extent": aligned_ext,
+                    }
+                    tv.nbytes = aligned_nbytes
 
     # 4. Unified Single Page-Table Packing Solver (ONLY allocation path; legacy MG_BUF_ARENA & MG_BUF_TRANSIENT eradicated)
     transient_count = 0
@@ -4396,7 +4548,21 @@ def _emit_compiled_metal_from_ir(
     # 5. Allocate flat-DMA crossings & emit flat C MeshGraphOpStruct tape!
     crossing_count = 0
     last_cid = -1
-    for op in ops:
+    boundary_masks: list[dict[str, Any]] = []
+    annotated_matmuls = 0
+    cancelled_pad_slices = 0
+    _BOUNDARY_DIM_U_SLOT: dict[int, int] = {
+        MG_OP_RMS_NORM: 1,
+        MG_OP_MP_NORM: 1,
+        MG_OP_VOCAB_ARGMAX: 1,
+        MG_OP_HIER_SOFTMAX_REDUCE: 1,
+        MG_OP_CROSSING_SUM_NORM: 2,
+    }
+    for op_idx, op in enumerate(ops):
+        if "tile_factorization" in op.attrs:
+            annotated_matmuls += 1
+        if op.attrs.get("tile_pad_slice_cancelled"):
+            cancelled_pad_slices += 1
         if op.crossing_spec is not None and world_size > 1:
             n_el, esz, wm, is_arg = op.crossing_spec
             cid = lib.mesh_graph_add_crossing(handle, int(n_el), int(esz), int(wm), int(is_arg))
@@ -4439,12 +4605,35 @@ def _emit_compiled_metal_from_ir(
             st.out_buf[k] = vals[op.outputs[k]].buf_id if (k < len(op.outputs) and op.outputs[k] is not None) else -1
         for k in range(8):
             st.u[k] = op.u[k]
+        if "tile_valid_extent" in op.attrs:
+            valid_ext = int(op.attrs["tile_valid_extent"])
+            aligned_ext = int(op.attrs.get("tile_aligned_extent", valid_ext))
+            u_slot = _BOUNDARY_DIM_U_SLOT.get(op.kind)
+            if u_slot is not None and valid_ext > 0:
+                st.u[u_slot] = valid_ext
+            boundary_masks.append(
+                {
+                    "op_idx": op_idx,
+                    "kind": int(op.kind),
+                    "valid_extent": valid_ext,
+                    "aligned_extent": aligned_ext,
+                    "u_dim_slot": u_slot,
+                }
+            )
         for k in range(4):
             st.f[k] = op.f[k]
         rc = lib.mesh_graph_add_op(handle, C.byref(st))
         if rc < 0:
             lib.mesh_graph_destroy(handle)
             raise RuntimeError(f"mesh_graph_add_op({op.kind}) failed with rc={rc}")
+
+    ir_graph.metadata["metal_tile_codegen_report"] = {
+        "annotated_matmuls": annotated_matmuls,
+        "cancelled_pad_slices": cancelled_pad_slices,
+        "elided_ops": elided_ops,
+        "aligned_buffers": aligned_buffers,
+        "boundary_masks": boundary_masks,
+    }
 
     rc = lib.mesh_graph_compile(handle)
     if rc != 0:

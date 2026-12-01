@@ -62,7 +62,8 @@ enum mg_wcodec_gemm_flags : uint32_t {
   MG_GEMM_NVFP4_GLOBAL_SCALE = 1u << 0,
   MG_GEMM_ROTATE_X = 1u << 1,
   MG_GEMM_WSCALE_PER_ROW = 1u << 2,
-  MG_GEMM_NVFP4_DEFAULT_SCALE = 1u << 3
+  MG_GEMM_NVFP4_DEFAULT_SCALE = 1u << 3,
+  MG_GEMM_W_FP32 = 1u << 4
 };
 
 enum mg_moe_route_flags : uint32_t {
@@ -258,6 +259,7 @@ constant uint MG_GEMM_NVFP4_GLOBAL_SCALE = 1u << 0;
 constant uint MG_GEMM_ROTATE_X = 1u << 1;
 constant uint MG_GEMM_WSCALE_PER_ROW = 1u << 2;
 constant uint MG_GEMM_NVFP4_DEFAULT_SCALE = 1u << 3;
+constant uint MG_GEMM_W_FP32 = 1u << 4;
 
 constant uint MG_MOE_ROUTE_HAS_BIAS = 1u << 0;
 constant uint MG_MOE_ROUTE_RENORM_TOPK = 1u << 1;
@@ -1173,6 +1175,12 @@ inline void mg_decompress_pair_f32(
   ulong blk = ulong(n_row) * ulong(kb_total) + ulong(kb);
   if (codec == MG_CODEC_BF16) {
     uint k0 = kb * 64u + lane * 2u;
+    if ((flags & MG_GEMM_W_FP32) != 0u) {
+      const device float* pf = (const device float*)w_data + ulong(n_row) * ulong(K);
+      a = (k0 < K) ? pf[k0] : 0.0f;
+      b = (k0 + 1u < K) ? pf[k0 + 1u] : 0.0f;
+      return;
+    }
     const device bfloat* p = (const device bfloat*)w_data + ulong(n_row) * ulong(K);
     a = (k0 < K) ? float(p[k0]) : 0.0f;
     b = (k0 + 1u < K) ? float(p[k0 + 1u]) : 0.0f;
@@ -1567,14 +1575,15 @@ void mg_wcodec_gemm_sram_f16_impl<bfloat>(
     const device uchar* w_meta [[buffer(4)]],
     device uchar* Y [[buffer(5)]],
     constant MgWcodecGemmParams& p [[buffer(6)]],
-    uint tg [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint sg_per_tg [[simdgroups_per_threadgroup]]) {
-  const uint n = tg * sg_per_tg + sg;
-  if (n >= p.N) return;
+  const uint n = tg.x * sg_per_tg + sg;
+  const uint m0 = tg.y * 8u;
+  if (n >= p.N || m0 >= p.M) return;
 
-  const uint M = min(p.M, 8u);
+  const uint M = min(p.M - m0, 8u);
   const uint K = p.K;
   const uint kb_total = (K + 63u) >> 6u;
   const bool rot_x = (p.flags & MG_GEMM_ROTATE_X) != 0u;
@@ -1588,7 +1597,7 @@ void mg_wcodec_gemm_sram_f16_impl<bfloat>(
         n, kb, kb_total, K, lane, wa, wb);
     uint k0 = kb * 64u + lane * 2u;
     for (uint m = 0u; m < M; m++) {
-      ulong xbase = ulong(m) * ulong(K);
+      ulong xbase = ulong(m0 + m) * ulong(K);
       float xa = (k0 < K) ? mg_load_typed(X, xbase + k0, p.x_dtype) : 0.0f;
       float xb = (k0 + 1u < K) ? mg_load_typed(X, xbase + k0 + 1u, p.x_dtype) : 0.0f;
       if (rot_x) {
@@ -1600,10 +1609,10 @@ void mg_wcodec_gemm_sram_f16_impl<bfloat>(
 
   for (uint m = 0u; m < M; m++) {
     float s = simd_sum(acc[m]);
-    if (p.x_dtype == 3u) s *= SX[m];
+    if (p.x_dtype == 3u) s *= SX[m0 + m];
     if (lane == 0u) {
       mg_apply_out_epilogue(
-          Y, ulong(m) * ulong(p.N) + ulong(n),
+          Y, ulong(m0 + m) * ulong(p.N) + ulong(n),
           s, p.accum_out, p.softcap, p.out_dtype);
     }
   }
