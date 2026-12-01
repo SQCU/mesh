@@ -5092,6 +5092,7 @@ template <uint CODEC>
 inline void mg_blk64_decode16_scaled(
     const device uchar* w_data,
     const device half* w_scale,
+    const threadgroup float* sm_cb,
     ulong blk,
     uint sub,
     thread float4& f0,
@@ -5099,7 +5100,18 @@ inline void mg_blk64_decode16_scaled(
     thread float4& f2,
     thread float4& f3) {
   const float sc = float(w_scale[blk]);
-  if constexpr (CODEC == MG_CODEC_HAD_INT4 || CODEC == MG_CODEC_SEL2_HAD_INT4) {
+  if constexpr (CODEC == MG_CODEC_LUT4_16) {
+    const uint2 w = reinterpret_cast<const device uint2*>(w_data + blk * 32ul)[sub];
+    const uint a = w.x, b = w.y;
+    f0 = float4(sm_cb[a & 15u], sm_cb[(a >> 4u) & 15u],
+                sm_cb[(a >> 8u) & 15u], sm_cb[(a >> 12u) & 15u]) * sc;
+    f1 = float4(sm_cb[(a >> 16u) & 15u], sm_cb[(a >> 20u) & 15u],
+                sm_cb[(a >> 24u) & 15u], sm_cb[(a >> 28u) & 15u]) * sc;
+    f2 = float4(sm_cb[b & 15u], sm_cb[(b >> 4u) & 15u],
+                sm_cb[(b >> 8u) & 15u], sm_cb[(b >> 12u) & 15u]) * sc;
+    f3 = float4(sm_cb[(b >> 16u) & 15u], sm_cb[(b >> 20u) & 15u],
+                sm_cb[(b >> 24u) & 15u], sm_cb[(b >> 28u) & 15u]) * sc;
+  } else if constexpr (CODEC == MG_CODEC_HAD_INT4 || CODEC == MG_CODEC_SEL2_HAD_INT4) {
     const uint2 w = reinterpret_cast<const device uint2*>(w_data + blk * 32ul)[sub];
     const uint a = w.x, b = w.y;
     f0 = float4(int(a & 15u) - 8, int((a >> 4u) & 15u) - 8,
@@ -5152,6 +5164,12 @@ template <uint CODEC>
     uint group [[threadgroup_position_in_grid]]) {
   const uint n = group * sg_per_tg + sg;
   const uint M = p.M, N = p.N, K = p.K;
+  threadgroup float sm_cb[16];
+  if constexpr (CODEC == MG_CODEC_LUT4_16) {
+    const uint tid_loc = sg * 32u + lane;
+    if (tid_loc < 16u) sm_cb[tid_loc] = reinterpret_cast<const device float*>(w_meta)[tid_loc];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   if (n >= N) return;
 
   const uint kb_total = K >> 6u;
@@ -5163,7 +5181,7 @@ template <uint CODEC>
   for (uint kb = b_loc; kb < kb_total; kb += 8u) {
     const ulong blk = row_blk0 + ulong(kb);
     float4 f0, f1, f2, f3;
-    mg_blk64_decode16_scaled<CODEC>(w_data, w_scale, blk, sub, f0, f1, f2, f3);
+    mg_blk64_decode16_scaled<CODEC>(w_data, w_scale, sm_cb, blk, sub, f0, f1, f2, f3);
     const uint k_off = kb * 64u + sub * 16u;
     MG_UNROLL for (uint m = 0u; m < 4u; ++m) {
       if (m < M) {
@@ -5231,6 +5249,12 @@ void mg_wcodec_blk64_nax_t(
     bfloat sm_w[4][32 * 64];
     float partials[(KS > 1 ? KS - 1 : 1) * SN * TSM * 32];
   } sh;
+  threadgroup float sm_cb[16];
+  if constexpr (CODEC == MG_CODEC_LUT4_16) {
+    const uint tid_loc = sg_id * 32u + lane;
+    if (tid_loc < 16u) sm_cb[tid_loc] = reinterpret_cast<const device float*>(w_meta)[tid_loc];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   threadgroup bfloat* my_w = sh.sm_w[sg_id];
 
   using ext_t = metal::dextents<int32_t, 2>;
@@ -5264,7 +5288,7 @@ void mg_wcodec_blk64_nax_t(
       if (n_glob < N) {
         const ulong blk = ulong(n_glob) * ulong(kb_total) + ulong(kb);
         float4 f0, f1, f2, f3;
-        mg_blk64_decode16_scaled<CODEC>(w_data, w_scale, blk, sub, f0, f1, f2, f3);
+        mg_blk64_decode16_scaled<CODEC>(w_data, w_scale, sm_cb, blk, sub, f0, f1, f2, f3);
         d4[0] = vec<bfloat, 4>(f0); d4[1] = vec<bfloat, 4>(f1);
         d4[2] = vec<bfloat, 4>(f2); d4[3] = vec<bfloat, 4>(f3);
       } else {
@@ -5358,6 +5382,7 @@ MG_INST_BLK64(sel2_i4, MG_CODEC_SEL2_HAD_INT4)
 MG_INST_BLK64(had_i6, MG_CODEC_HAD_INT6)
 MG_INST_BLK64(sel2_i6, MG_CODEC_SEL2_HAD_INT6)
 MG_INST_BLK64(had_i8, MG_CODEC_HAD_INT8)
+MG_INST_BLK64(lut4_16, MG_CODEC_LUT4_16)
 #undef MG_INST_BLK64
 )MSL";
 }

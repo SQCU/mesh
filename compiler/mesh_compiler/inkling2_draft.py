@@ -681,7 +681,7 @@ def _solve_mtp_weight_codec(
 def _wcodec_block64_data_bytes(codec: StorageCodec) -> int:
     if codec == StorageCodec.BF16:
         return 128
-    if codec in (StorageCodec.HAD_INT4, StorageCodec.SEL2_HAD_INT4, StorageCodec.NVFP4):
+    if codec in (StorageCodec.HAD_INT4, StorageCodec.SEL2_HAD_INT4, StorageCodec.NVFP4, StorageCodec.LUT4_16):
         return 32
     if codec in (StorageCodec.HAD_INT6, StorageCodec.SEL2_HAD_INT6):
         return 48
@@ -691,12 +691,37 @@ def _wcodec_block64_data_bytes(codec: StorageCodec) -> int:
 _GPU_PACK_LIB_CACHE: list[Any] = []
 
 
-def _pack_wcodec_2d_gpu(w_bf16: torch.Tensor, codec: StorageCodec) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack BF16 weight [N, K] into ANY Metal 4 `StorageCodec` directly on GPU via `mesh_graph_wcodec_pack`."""
+def _pack_wcodec_2d_gpu(
+    w_bf16: torch.Tensor,
+    codec: StorageCodec,
+    *,
+    depth_idx: int = 0,
+    hessian_64: torch.Tensor | None = None,
+    use_ldlq: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack weight [N, K] into ANY Metal 4 `StorageCodec`.
+
+    Uses `codec_optimizer.pack_wcodec_2d` for `LUT4_16`, Walsh-antithetic `depth_idx > 0`,
+    and Hessian-weighted LDLQ (`hessian_64 is not None`), and uses fast on-GPU
+    `mesh_graph_wcodec_pack` for standard depth-0 RTN codecs.
+    """
+    codec = StorageCodec(codec)
+    if (
+        codec in (StorageCodec.NVFP4, StorageCodec.LUT4_16)
+        or (int(depth_idx) & 63) != 0
+        or (hessian_64 is not None and use_ldlq)
+    ):
+        from .codec_optimizer import pack_wcodec_2d
+
+        return pack_wcodec_2d(
+            w_bf16,
+            codec,
+            depth_idx=int(depth_idx) & 63,
+            hessian_64=hessian_64,
+            use_ldlq=use_ldlq,
+        )
     w_c = w_bf16.to(torch.bfloat16).contiguous()
     n_out, k_in = int(w_c.shape[0]), int(w_c.shape[1])
-    if codec == StorageCodec.NVFP4:
-        return quantize_nvfp4_2d(w_c)
     assert (k_in % 64) == 0, f"codec {codec.name} requires K % 64 == 0, got K={k_in}"
     if not _GPU_PACK_LIB_CACHE:
         lib = load_libmesh_graph()
@@ -737,10 +762,20 @@ def _pack_wcodec_2d_gpu(w_bf16: torch.Tensor, codec: StorageCodec) -> tuple[torc
 
 
 class _MTPCompiledLinear(nn.Module):
-    def __init__(self, in_features: int, out_features: int, codec: StorageCodec = StorageCodec.BF16) -> None:
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        codec: StorageCodec = StorageCodec.BF16,
+        *,
+        depth_idx: int = 0,
+        use_ldlq: bool = True,
+    ) -> None:
         super().__init__()
         self.in_features = int(in_features)
         self.out_features = int(out_features)
+        self.depth_idx = int(depth_idx) & 63
+        self.use_ldlq = bool(use_ldlq)
         req_align = 16 if codec == StorageCodec.NVFP4 else 64
         if codec != StorageCodec.BF16 and (self.in_features % req_align) == 0:
             self.codec = codec
@@ -783,10 +818,12 @@ class _MTPCompiledLinear(nn.Module):
             self.w_meta = None
 
     @torch.no_grad()
-    def load_bf16(self, w: torch.Tensor) -> None:
+    def load_bf16(self, w: torch.Tensor, *, hessian_64: torch.Tensor | None = None) -> None:
         if self.codec != StorageCodec.BF16:
             assert self.w_data is not None and self.w_scale is not None and self.w_meta is not None
-            wd, ws, wm = _pack_wcodec_2d_gpu(w, self.codec)
+            wd, ws, wm = _pack_wcodec_2d_gpu(
+                w, self.codec, depth_idx=self.depth_idx, hessian_64=hessian_64, use_ldlq=self.use_ldlq
+            )
             self.w_data.data.copy_(wd)
             self.w_scale.data.copy_(ws)
             self.w_meta.data.copy_(wm)
@@ -808,6 +845,7 @@ class _MTPCompiledLinear(nn.Module):
                 self.in_features,
                 None,
                 0.0,
+                self.depth_idx,
             )
         assert self.weight is not None
         return F.linear(x, self.weight)
@@ -816,12 +854,21 @@ class _MTPCompiledLinear(nn.Module):
 class BlockSplitCompiledLinear(nn.Module):
     """Composable multi-stratum BlockSplit linear lowering any recursive `BlockSplitSum`.
 
-    Supports arbitrary nested codecs inside `bulk` and `mid` (including `SparseOutlierSplit`
-    over `FWHT64(INT4|INT6)`) paired with an exact `FP32` outlier stratum `hp` — zero dense
-    `BF16` or `FP16` weights anywhere.
+    Supports arbitrary nested codecs inside `bulk` and `mid` (including `LUT4_16`,
+    `SparseOutlierSplit` over `FWHT64(INT4|INT6)`, and Walsh-antithetic `depth_idx`)
+    paired with an optional `FP32` outlier stratum `hp` — zero dense `BF16`/`FP16` weights.
     """
 
-    def __init__(self, in_features: int, out_features: int, expr: Any) -> None:
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        expr: Any,
+        *,
+        depth_idx: int = 0,
+        use_ldlq: bool = True,
+        bias: bool = False,
+    ) -> None:
         super().__init__()
         from .codec_algebra import BlockSplitSum, lower_atom_to_storage_codec
 
@@ -829,6 +876,8 @@ class BlockSplitCompiledLinear(nn.Module):
         self.in_features = int(in_features)
         self.out_features = int(out_features)
         self.expr = expr
+        self.depth_idx = int(depth_idx) & 63
+        self.use_ldlq = bool(use_ldlq)
 
         by_name = {s.name: s for s in expr.strata if s.width > 0}
         s_bulk = by_name.get("bulk")
@@ -883,9 +932,21 @@ class BlockSplitCompiledLinear(nn.Module):
             if self.k_hp > 0
             else None
         )
+        self.bias = (
+            nn.Parameter(torch.zeros(self.out_features, dtype=torch.bfloat16), requires_grad=False)
+            if bias
+            else None
+        )
 
     @torch.no_grad()
-    def load_weights(self, w: torch.Tensor, *, recompute_perm: bool = True) -> None:
+    def load_weights(
+        self,
+        w: torch.Tensor,
+        *,
+        recompute_perm: bool = True,
+        bias: torch.Tensor | None = None,
+        hessian_64: torch.Tensor | None = None,
+    ) -> None:
         w_f = w.float()
         if recompute_perm:
             col_e = w_f.pow(2).sum(dim=0)
@@ -895,14 +956,32 @@ class BlockSplitCompiledLinear(nn.Module):
         off = 0
         if self.k_bulk > 0:
             assert self.w_bulk is not None and self.s_bulk is not None and self.m_bulk is not None
-            wd, ws, wm = _pack_wcodec_2d_gpu(w_p[:, off : off + self.k_bulk], self.bulk_codec)
+            hb = hessian_64[: self.k_bulk // 64] if (hessian_64 is not None and hessian_64.ndim == 3) else hessian_64
+            wd, ws, wm = _pack_wcodec_2d_gpu(
+                w_p[:, off : off + self.k_bulk],
+                self.bulk_codec,
+                depth_idx=self.depth_idx,
+                hessian_64=hb,
+                use_ldlq=self.use_ldlq,
+            )
             self.w_bulk.data.copy_(wd)
             self.s_bulk.data.copy_(ws)
             self.m_bulk.data.copy_(wm)
             off += self.k_bulk
         if self.k_mid > 0:
             assert self.w_mid is not None and self.s_mid is not None and self.m_mid is not None
-            wd, ws, wm = _pack_wcodec_2d_gpu(w_p[:, off : off + self.k_mid], self.mid_codec)
+            hm = (
+                hessian_64[off // 64 : (off + self.k_mid) // 64]
+                if (hessian_64 is not None and hessian_64.ndim == 3)
+                else hessian_64
+            )
+            wd, ws, wm = _pack_wcodec_2d_gpu(
+                w_p[:, off : off + self.k_mid],
+                self.mid_codec,
+                depth_idx=self.depth_idx,
+                hessian_64=hm,
+                use_ldlq=self.use_ldlq,
+            )
             self.w_mid.data.copy_(wd)
             self.s_mid.data.copy_(ws)
             self.m_mid.data.copy_(wm)
@@ -910,13 +989,15 @@ class BlockSplitCompiledLinear(nn.Module):
         if self.k_hp > 0:
             assert self.w_hp is not None
             self.w_hp.data.copy_(w_p[:, off : off + self.k_hp])
+        if bias is not None and self.bias is not None:
+            self.bias.data.copy_(bias.to(torch.bfloat16))
 
     @torch.no_grad()
     def load_bf16(self, w: torch.Tensor) -> None:
         self.load_weights(w, recompute_perm=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.ops.mesh.block_split_linear(
+        y = torch.ops.mesh.block_split_linear(
             x,
             self.perm,
             self.w_bulk,
@@ -932,7 +1013,11 @@ class BlockSplitCompiledLinear(nn.Module):
             0.0,
             self.m_bulk,
             self.m_mid,
+            self.depth_idx,
         )
+        if self.bias is not None:
+            y = y + self.bias
+        return y
 
 
 def _fit_codec_expr_to_k(expr: Any, k: int) -> Any:
@@ -967,14 +1052,33 @@ def _fit_codec_expr_to_k(expr: Any, k: int) -> Any:
 
 
 def _make_mtp_linear(in_features: int, out_features: int, codec_spec: Any) -> nn.Module:
-    from .codec_algebra import BlockSplitSum, CodecExpr, lower_atom_to_storage_codec
+    from .codec_algebra import CodecExpr
+    from .codec_optimizer import extract_codec_pack_spec
+    from .fx_metal import CompiledResidualLinear
 
-    if isinstance(codec_spec, BlockSplitSum):
-        fitted = _fit_codec_expr_to_k(codec_spec, in_features)
-        return BlockSplitCompiledLinear(in_features, out_features, fitted)
     if isinstance(codec_spec, CodecExpr):
-        sc = lower_atom_to_storage_codec(codec_spec) or StorageCodec.HAD_INT8
-        return _MTPCompiledLinear(in_features, out_features, codec=sc)
+        spec = extract_codec_pack_spec(codec_spec)
+        kind = spec["kind"]
+        d_idx = int(spec["depth_idx"])
+        use_ldlq = bool(spec["use_ldlq"])
+        if kind == "block_split":
+            fitted = _fit_codec_expr_to_k(spec["expr"], in_features)
+            return BlockSplitCompiledLinear(
+                in_features, out_features, fitted, depth_idx=d_idx, use_ldlq=use_ldlq
+            )
+        if kind == "residual" and min(in_features, out_features) >= 64:
+            return CompiledResidualLinear(
+                in_features,
+                out_features,
+                base_codec=spec["base_codec"],
+                rank_r=int(spec["rank_r"]),
+                mmse_gauge=bool(spec["mmse_gauge"]),
+                depth_idx=d_idx,
+                use_ldlq=use_ldlq,
+            )
+        return _MTPCompiledLinear(
+            in_features, out_features, codec=spec["base_codec"], depth_idx=d_idx, use_ldlq=use_ldlq
+        )
     return _MTPCompiledLinear(in_features, out_features, codec=codec_spec)
 
 
@@ -2984,6 +3088,7 @@ def compile_inkling2_mtp_drafter(
     kv_policy: MixedKVPolicy | None = None,
     comm_id: str = "ink2_mtp",
     wire_mode: str = "gather",
+    node_arch: str | Any = "m5_ultra",
     lib_path: str | Path | None = None,
 ) -> Inkling2MTPDrafter:
     """Export & compile the official DSpark `mtp.safetensors` drafter into single-CB Metal 4 graphs."""
@@ -3048,6 +3153,9 @@ def compile_inkling2_mtp_drafter(
                     codec_exprs[pfx + name] = weight_codec
             codec = lower_atom_to_storage_codec(weight_codec) or StorageCodec.HAD_INT8
         else:
+            from .codec_optimizer import LayerCodecSpec, optimize_network_codecs
+
+            layer_specs: list[LayerCodecSpec] = []
             for i in range(cfg.num_hidden_layers):
                 pfx = f"layers.{i}."
                 kv_ctx_w = torch.cat(
@@ -3062,28 +3170,43 @@ def compile_inkling2_mtp_drafter(
                     dim=0,
                 )
                 named_w = (
-                    ("kv_proj_ctx", kv_ctx_w),
-                    ("qkv_proj", qkv_w),
-                    ("o_proj", tensors[pfx + "self_attn.o_proj.weight"]),
-                    ("gate_proj", tensors[pfx + "mlp.gate_proj.weight"]),
-                    ("up_proj", tensors[pfx + "mlp.up_proj.weight"]),
-                    ("down_proj", tensors[pfx + "mlp.down_proj.weight"]),
+                    ("kv_proj_ctx", kv_ctx_w, 1.5),
+                    ("qkv_proj", qkv_w, 1.4 if i == 0 else 1.1),
+                    ("o_proj", tensors[pfx + "self_attn.o_proj.weight"], 1.3),
+                    ("gate_proj", tensors[pfx + "mlp.gate_proj.weight"], 1.0),
+                    ("up_proj", tensors[pfx + "mlp.up_proj.weight"], 1.0),
+                    ("down_proj", tensors[pfx + "mlp.down_proj.weight"], 1.2),
                 )
-                for name, w_t in named_w:
+                for name, w_t, fisher_w in named_w:
                     n_out, k_in = int(w_t.shape[0]), int(w_t.shape[1])
-                    col_norms = w_t.float().norm(dim=0).tolist()
-                    syn = synthesize_codec_expr(
-                        col_norms,
-                        m=int(eff_block_size),
-                        n=n_out,
-                        k=k_in,
-                        max_kl=float(max_kl),
-                        min_snr_db=float(min_snr_db),
-                        max_bpe=eff_max_bpe,
-                        allow_block_split=bool(allow_block_split),
+                    col_norms = tuple(w_t.float().norm(dim=0).tolist())
+                    layer_specs.append(
+                        LayerCodecSpec(
+                            name=pfx + name,
+                            layer_idx=i,
+                            m=int(eff_block_size),
+                            n=n_out,
+                            k=k_in,
+                            fisher_sensitivity=fisher_w,
+                            channel_norms=col_norms,
+                            is_recurrent=False,
+                            allow_diagonal_gauge=True,
+                            allow_subspace_split=False,
+                        )
                     )
-                    layer_codecs[pfx + name] = syn.expr
-                    codec_exprs[pfx + name] = syn.expr
+            net_plan = optimize_network_codecs(
+                layer_specs,
+                target=node_arch,
+                max_avg_bpe=eff_max_bpe,
+                max_total_kl=float(max_kl) * max(1, len(layer_specs)) if max_kl is not None else None,
+                temperature=0.7,
+                allow_ldlq=True,
+                allow_lut_atoms=True,
+                cost_objective="total_bytes",
+            )
+            for asgn in net_plan.assignments:
+                layer_codecs[asgn.name] = asgn.expr
+                codec_exprs[asgn.name] = asgn.expr
             first_expr = next(iter(codec_exprs.values())) if codec_exprs else None
             codec = (lower_atom_to_storage_codec(first_expr) if first_expr is not None else None) or StorageCodec.HAD_INT8
     else:

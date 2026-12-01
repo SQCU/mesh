@@ -57,6 +57,8 @@ from .hardware_model import (
     NodeArch,
     RTX_5090_NODE,
     derive_codec_bw,
+    derive_gemv_mma_crossover_m,
+    derive_tiling_and_occupancy,
     get_node_arch,
 )
 
@@ -172,6 +174,7 @@ HADAMARD_CODECS: frozenset[StorageCodec] = frozenset({
     StorageCodec.SEL2_HAD_INT4,
     StorageCodec.HAD_INT6,
     StorageCodec.HAD_INT8,
+    StorageCodec.LUT4_16,
     StorageCodec.BS46,
     StorageCodec.INT4_RHT_ZP,
     StorageCodec.SEL2_HAD_INT6,
@@ -1689,6 +1692,7 @@ class PassAutoBlockSplitLinear:
                 and pack_outs[2] in graph.values
                 and graph.values[pack_outs[2]].mg_dtype == MG_DTYPE_F32
             )
+            walsh_row = int(node.attrs.get("antithetic_depth_idx", 0)) & 63
             new_nodes.append(
                 IRNode(
                     kind=MG_OP_BLOCK_SPLIT_PACK,
@@ -1703,10 +1707,10 @@ class PassAutoBlockSplitLinear:
                         plan.k_hp,
                         int(plan.bulk_codec),
                         int(plan.mid_codec),
-                        int(plan.hp_codec) | (0x100 if hp_is_f32 else 0),
+                        int(plan.hp_codec) | (0x100 if hp_is_f32 else 0) | (walsh_row << 16),
                     ],
                     f=[0.0, 0.0, 0.0, 0.0],
-                    attrs={"block_split_plan": plan},
+                    attrs={"block_split_plan": plan, "antithetic_depth_idx": walsh_row},
                 )
             )
 
@@ -1716,7 +1720,6 @@ class PassAutoBlockSplitLinear:
             for t_idx, (act_name, k_tier, codec_tier, w_buf, s_buf, m_buf) in enumerate(active_tiers):
                 accum_out = 1 if t_idx > 0 else 0
                 is_last = t_idx == (len(active_tiers) - 1)
-                ec = resolve_exec_codomain(codec_tier, M)
                 act_is_f32 = (act_name in graph.values and graph.values[act_name].mg_dtype == MG_DTYPE_F32)
                 w_is_f32 = (
                     codec_tier == StorageCodec.BF16
@@ -1740,7 +1743,7 @@ class PassAutoBlockSplitLinear:
                             N,
                             k_tier,
                             int(codec_tier),
-                            int(ec),
+                            int(ExecCodomain.AUTO),
                             accum_out,
                             u6_flags,
                             0,
@@ -1749,9 +1752,9 @@ class PassAutoBlockSplitLinear:
                         f=[softcap if is_last else 0.0, scale if is_last else 0.0, 0.0, 0.0],
                         attrs={
                             "codec": codec_tier,
-                            "exec_codomain": ec,
                             "tier_index": t_idx,
                             "from_block_split": True,
+                            "antithetic_depth_idx": walsh_row,
                         },
                     )
                 )
@@ -2288,33 +2291,65 @@ class PassCSEAndFuseNormPairCat:
 
 
 class PassSelectExecCodomain:
-    """Resolves ExecCodomain.AUTO -> SIMD_GEMV (M<=8), MPP_I8 (exact int4/6/8, M>8),
-    MPP_F16 (NVFP4/MXFP8/LUT4/RVQ/SEL2/BS46, M>8), or ADC_LUT (RVQ Q.K^T),
-    and enforces target implementation profile admission when target is specified."""
+    """Derives ExecCodomain and Metal4/SM120 launch schedule bits from ``NodeArch``.
 
-    def __init__(self, *, target: str | None = None) -> None:
+    Populates ``u[4]`` (ExecCodomain) using ``derive_gemv_mma_crossover_m(node, struct, N, K)``
+    and encodes ``NodeArch``-derived schedule hints into ``u[6]`` bits 8..14:
+      - bits 8..11: ``sg_per_tg`` (1, 2, or 4) from ``derive_tiling_and_occupancy(node, n_output=N)``
+      - bit 12 (0x1000): ``compiler_exec_decided`` (runtime obeys ``u[4]`` without re-guessing M)
+      - bits 13..14: ``tsm_code`` (1=16, 2=32)
+    so ``rdma/mesh-graph.mm`` acts as a thin command encoder rather than a second compiler.
+    """
+
+    def __init__(self, *, target: str | None = None, node_arch: str | NodeArch | None = None) -> None:
         self.target = target
+        self.node_arch = node_arch
 
     def run(self, graph: MeshIRGraph) -> int:
         resolved = 0
         for node in graph.nodes:
             target = node.attrs.get("target", self.target)
+            arch_hint = node.attrs.get("node_arch", self.node_arch or target)
+            arch = get_node_arch(arch_hint) if arch_hint is not None else M5_ULTRA_NODE
             if node.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
-                m = int(node.u[0])
+                m, n_out, k_in = int(node.u[0]), int(node.u[1]), int(node.u[2])
                 codec = StorageCodec(int(node.u[3]))
                 cur_ec = ExecCodomain(int(node.u[4]))
+                struct = STORAGE_CODEC_STRUCTURES.get(codec)
                 if cur_ec == ExecCodomain.AUTO:
-                    ec = resolve_exec_codomain(
-                        codec,
-                        m,
-                        is_qk_dot=bool(node.attrs.get("is_qk_dot", False)),
-                        target=target,
-                    )
+                    if struct is not None and not bool(node.attrs.get("is_qk_dot", False)):
+                        m_cross = derive_gemv_mma_crossover_m(arch, struct, max(n_out, 64), max(k_in, 64))
+                        if m < m_cross:
+                            ec = ExecCodomain.SIMD_GEMV
+                        elif codec in (StorageCodec.HAD_INT4, StorageCodec.HAD_INT6, StorageCodec.HAD_INT8) and arch.supports_mma(HwOperand.I8):
+                            ec = ExecCodomain.MPP_I8
+                        else:
+                            ec = ExecCodomain.MPP_F16
+                    else:
+                        ec = resolve_exec_codomain(
+                            codec,
+                            m,
+                            is_qk_dot=bool(node.attrs.get("is_qk_dot", False)),
+                            target=target,
+                        )
                     node.u[4] = int(ec)
                     node.attrs["exec_codomain"] = ec
                     resolved += 1
                 elif target is not None:
                     admit_storage_codec_pair(codec, cur_ec, target=target)
+
+                # Emit NodeArch-derived schedule hints into u[6] bits 8..14.
+                feas = derive_tiling_and_occupancy(arch, n_output=max(n_out, 1))
+                sg_tg = feas.recommended_sg_per_tg
+                tsm_code = 1 if m <= 16 else 2
+                sched_bits = ((sg_tg & 15) << 8) | 0x1000 | ((tsm_code & 3) << 13)
+                node.u[6] = (int(node.u[6]) & ~0x7F00) | sched_bits
+                node.attrs["launch_schedule"] = {
+                    "node_sku": arch.sku_id,
+                    "sg_per_tg": sg_tg,
+                    "tsm": 16 if tsm_code == 1 else 32,
+                    "exec_codomain": ExecCodomain(int(node.u[4])).name,
+                }
             elif node.kind == MG_OP_MOE_GROUPED_WCODEC:
                 m = int(node.u[0])
                 codec = StorageCodec(int(node.u[4]))
@@ -3490,6 +3525,7 @@ class PassHoistOrthoBasisTransforms:
         StorageCodec.HAD_INT6,
         StorageCodec.SEL2_HAD_INT6,
         StorageCodec.HAD_INT8,
+        StorageCodec.LUT4_16,
     )
 
     def run(self, graph: MeshIRGraph) -> int:
@@ -3634,24 +3670,24 @@ class PassRewriteRecurrentCarry:
         dead: set[int] = set()
         replacements: dict[int, IRNode] = {}
 
-        def _alloc_carry_pair(tag: str, n_elems: int) -> tuple[str, str]:
+        def _alloc_carry_pair(tag: str, shape: tuple[int, ...], m_rows: int, d_dim: int) -> tuple[str, str]:
             ci8 = f"{tag}__sd_i8"
             csc = f"{tag}__sd_sc"
-            n_blks = max(1, (n_elems + 63) // 64)
+            n_blks = max(1, (d_dim + 63) // 64)
             graph.values[ci8] = IRValue(
                 name=ci8,
-                shape=(n_elems,),
+                shape=shape,
                 mg_dtype=MG_DTYPE_U32,
-                nbytes=n_elems,
+                nbytes=m_rows * d_dim,
                 buf_kind=MG_BUF_TRANSIENT,
                 domain=DataDomain.RESIDUAL_ACT,
                 storage_codec=StorageCodec.HAD_INT8,
             )
             graph.values[csc] = IRValue(
                 name=csc,
-                shape=(n_blks,),
-                mg_dtype=MG_DTYPE_BF16,
-                nbytes=n_blks * 2,
+                shape=(*shape[:-1], n_blks),
+                mg_dtype=MG_DTYPE_F16,
+                nbytes=m_rows * n_blks * 2,
                 buf_kind=MG_BUF_TRANSIENT,
                 domain=DataDomain.RESIDUAL_ACT,
                 storage_codec=StorageCodec.BF16,
@@ -3665,11 +3701,13 @@ class PassRewriteRecurrentCarry:
                 continue
             out_nm = node.outputs[0]
             out_val = graph.values.get(out_nm)
-            if out_val is None or out_val.mg_dtype != MG_DTYPE_BF16:
+            if out_val is None or out_val.mg_dtype != MG_DTYPE_BF16 or not out_val.shape:
                 continue
             n_elems = int(node.u[0])
-            if n_elems <= 0 or (n_elems % 64) != 0:
+            d_dim = int(out_val.shape[-1])
+            if n_elems <= 0 or d_dim <= 0 or (d_dim % 64) != 0 or (n_elems % d_dim) != 0:
                 continue
+            m_rows = n_elems // d_dim
 
             # Pattern 1: Gated recurrence ADD(MUL(RSUB_CONST(z, 1.0), h_cur), u)
             matched_gated = False
@@ -3702,17 +3740,14 @@ class PassRewriteRecurrentCarry:
                         ):
                             z_nm = a_node.inputs[0]
                             in_ci8, in_csc = carry_map.get(h_nm, (None, None))
-                            if in_ci8 is None:
-                                in_ci8, in_csc = _alloc_carry_pair(f"{h_nm}_init_{idx}", n_elems)
-                                carry_map[h_nm] = (in_ci8, in_csc)
-                            out_ci8, out_csc = _alloc_carry_pair(out_nm, n_elems)
+                            out_ci8, out_csc = _alloc_carry_pair(out_nm, out_val.shape, m_rows, d_dim)
                             carry_map[out_nm] = (out_ci8, out_csc)
                             replacements[idx] = IRNode(
                                 kind=MG_OP_RECURRENT_CARRY_STEP,
                                 mg_dtype=MG_DTYPE_BF16,
                                 inputs=[h_nm, in_ci8, in_csc, u_nm, z_nm],
                                 outputs=[out_nm, out_ci8, out_csc],
-                                u=[n_elems, 3, 0, 0, 0, 0, 0, 0],  # flags: has_decay=1 | one_minus_decay=2
+                                u=[m_rows, d_dim, 4, 0, 0, 0, 0, 0],  # u[2]=4 -> one_minus_decay (has_decay/init_zero from in[])
                                 f=[0.0, 0.0, 0.0, 0.0],
                                 attrs={
                                     "auto_rewritten_carry": True,
@@ -3740,17 +3775,14 @@ class PassRewriteRecurrentCarry:
                 if u_nm in carry_map and h_nm not in carry_map:
                     h_nm, u_nm = u_nm, h_nm
                 in_ci8, in_csc = carry_map.get(h_nm, (None, None))
-                if in_ci8 is None:
-                    in_ci8, in_csc = _alloc_carry_pair(f"{h_nm}_init_{idx}", n_elems)
-                    carry_map[h_nm] = (in_ci8, in_csc)
-                out_ci8, out_csc = _alloc_carry_pair(out_nm, n_elems)
+                out_ci8, out_csc = _alloc_carry_pair(out_nm, out_val.shape, m_rows, d_dim)
                 carry_map[out_nm] = (out_ci8, out_csc)
                 replacements[idx] = IRNode(
                     kind=MG_OP_RECURRENT_CARRY_STEP,
                     mg_dtype=MG_DTYPE_BF16,
                     inputs=[h_nm, in_ci8, in_csc, u_nm, None],
                     outputs=[out_nm, out_ci8, out_csc],
-                    u=[n_elems, 0, 0, 0, 0, 0, 0, 0],
+                    u=[m_rows, d_dim, 0, 0, 0, 0, 0, 0],
                     f=[0.0, 0.0, 0.0, 0.0],
                     attrs={
                         "auto_rewritten_carry": True,
@@ -3951,7 +3983,7 @@ class PassLowerCodecExpr:
                         mg_dtype=node.mg_dtype,
                         inputs=[eff_x, w_base, s_base, m_base, None],
                         outputs=[out_nm],
-                        u=[M, N, K, int(base_sc), int(ec), 0, 0, 0],
+                        u=[M, N, K, int(base_sc), int(ExecCodomain.AUTO), 0, 0, 0],
                         f=[0.0, 0.0, 0.0, 0.0],
                         attrs={
                             "codec": base_sc,
@@ -4007,7 +4039,7 @@ class PassLowerCodecExpr:
                             mg_dtype=node.mg_dtype,
                             inputs=[eff_x, node.attrs.get("w_res_buf"), node.attrs.get("s_res_buf"), None, out_nm],
                             outputs=[out_nm],
-                            u=[M, N, K, int(res_sc), int(resolve_exec_codomain(res_sc, M)), 1, 0, 0],
+                            u=[M, N, K, int(res_sc), int(ExecCodomain.AUTO), 1, 0, 0],
                             f=[softcap, eff_scale, 0.0, 0.0],
                             attrs={
                                 "codec": res_sc,
@@ -4024,7 +4056,7 @@ class PassLowerCodecExpr:
                 node.kind = MG_OP_WCODEC_LINEAR
                 node.inputs[0] = eff_x
                 node.u[3] = int(sc)
-                node.u[4] = int(resolve_exec_codomain(sc, M))
+                node.u[4] = int(ExecCodomain.AUTO)
                 node.attrs["codec"] = sc
                 node.attrs["antithetic_depth_idx"] = walsh_row
                 node.attrs["ortho_basis"] = basis
@@ -4047,6 +4079,7 @@ def run_numerics_ir_pipeline(
     tp_rank: int = 0,
     registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
     tile_algebra: Any = None,
+    node_arch: str | NodeArch | None = None,
     enable_auto_residual_carry: bool = False,
 ) -> MeshIRGraph:
     """Run the complete numerics IR optimization pipeline in canonical order."""
@@ -4068,7 +4101,7 @@ def run_numerics_ir_pipeline(
     PassFuseSoftcapAndActivations().run(graph)
     PassCollapseAppendAndCopyBisim().run(graph)
     PassBridgeTypedBisimRewrites().run(graph)
-    PassSelectExecCodomain().run(graph)
+    PassSelectExecCodomain(node_arch=node_arch).run(graph)
     eff_algebra = (
         tile_algebra_for_target(registry)
         if tile_algebra is None

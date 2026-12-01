@@ -6205,13 +6205,15 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         CrossingSlot *c = do_pub ? &g->crossings[cid] : nullptr;
         const bool is_packed = do_pub && packed_wire(c->wire_mode);
 
+        const uint32_t sg_hint_global = (op.u[6] >> 8u) & 15u;
         // Fast-path 1: Fused NVFP4 Gate+Up+GeGLU/SwiGLU (M <= 4, BF16 IO, K % 16 == 0)
         if (act_mode != 0u && codec == MG_CODEC_NVFP4 && M <= 4u && (K % 16u == 0u) && x_dt == 0u && out_dt == 0u) {
           const BufSlot &bwu = g->bufs[op.in[4]];
           const BufSlot &bsu = (op.in[5] >= 0 ? g->bufs[op.in[5]] : bwu);
           const BufSlot &bmu = (op.in[6] >= 0 ? g->bufs[op.in[6]] : bwu);
           const bool use_32l = (M == 1u && (K % 512u == 0u));
-          const uint32_t sg_tg = (N <= 8192u) ? 2u : 4u;
+          const uint32_t sg_tg = (sg_hint_global == 1u || sg_hint_global == 2u || sg_hint_global == 4u)
+                               ? sg_hint_global : ((N <= 8192u) ? 2u : 4u);
           const uint32_t rows_tg = use_32l ? sg_tg : (sg_tg * 2u);
           [enc setComputePipelineState:get_pso(g, g->lib_wcodec,
               use_32l ? "mg_wcodec_nvfp4_gate_up_act_32l_bf16" : "mg_wcodec_nvfp4_gate_up_act_bf16")];
@@ -6233,7 +6235,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         // Fast-path 2: Specialized NVFP4 GEMV (+ fused /mesh0 publish!) for M <= 4 (or K % 64 != 0 && M <= 8)
         if (codec == MG_CODEC_NVFP4 && (M <= 4u || (M <= 8u && (K % 64u != 0u))) && (K % 16u == 0u) && x_dt == 0u && out_dt == 0u) {
           const bool use_32l = (M == 1u && (K % 512u == 0u));
-          const uint32_t sg_tg = (N <= 8192u) ? 2u : 4u;
+          const uint32_t sg_tg = (sg_hint_global == 1u || sg_hint_global == 2u || sg_hint_global == 4u)
+                               ? sg_hint_global : ((N <= 8192u) ? 2u : 4u);
           const uint32_t rows_tg = use_32l ? sg_tg : (sg_tg * 2u);
           if (do_pub && !is_packed) {
             uint64_t seq = 0;
@@ -6274,8 +6277,9 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         }
 
         // Fast-path 2b: Specialized 16-lane sub-warp MXFP8 GEMV (M <= 4, or M <= 16 when K % 64 != 0, BF16 IO)
-        if (codec == MG_CODEC_MXFP8 && (M <= 4u || (M <= 16u && (K % 64u != 0u))) && (K % 32u == 0u) && x_dt == 0u && out_dt == 0u && !do_pub) {
-          const uint32_t sg_tg = (N <= 8192u) ? 2u : 4u;
+        if (codec == MG_CODEC_MXFP8 && (M <= 4u || (M <= 16u && (K % 64u != 0u))) && (K % 32u == 0u) && x_dt == 0u && out_dt == 0u) {
+          const uint32_t sg_tg = (sg_hint_global == 1u || sg_hint_global == 2u || sg_hint_global == 4u)
+                               ? sg_hint_global : ((N <= 8192u) ? 2u : 4u);
           const uint32_t rows_tg = sg_tg * 2u;
           [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_mxfp8_gemv_bf16")];
           [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
@@ -6285,12 +6289,17 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBytes:&gp length:sizeof(gp) atIndex:4];
           [enc dispatchThreadgroups:MTLSizeMake((N + rows_tg - 1u) / rows_tg, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(sg_tg * 32u, 1, 1)];
+          if (do_pub && !is_packed) {
+            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
+          }
           break;
         }
 
         // Fast-path 2c: Specialized 16-lane sub-warp BF16 GEMV (M <= 4, or M <= 64 when K % 64 != 0, BF16 IO)
-        if (codec == MG_CODEC_BF16 && !w_is_f32 && (M <= 4u || (M <= 64u && (K % 64u != 0u))) && (K % 16u == 0u) && x_dt == 0u && out_dt == 0u && !do_pub) {
-          const uint32_t sg_tg = (N <= 8192u) ? 2u : 4u;
+        if (codec == MG_CODEC_BF16 && !w_is_f32 && (M <= 4u || (M <= 64u && (K % 64u != 0u))) && (K % 16u == 0u) && x_dt == 0u && out_dt == 0u) {
+          const uint32_t sg_tg = (sg_hint_global == 1u || sg_hint_global == 2u || sg_hint_global == 4u)
+                               ? sg_hint_global : ((N <= 8192u) ? 2u : 4u);
           const uint32_t rows_tg = sg_tg * 2u;
           [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_bf16_gemv_bf16")];
           [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
@@ -6299,6 +6308,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBytes:&gp length:sizeof(gp) atIndex:3];
           [enc dispatchThreadgroups:MTLSizeMake((N + rows_tg - 1u) / rows_tg, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(sg_tg * 32u, 1, 1)];
+          if (do_pub && !is_packed) {
+            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
+          }
           break;
         }
 
@@ -6307,15 +6320,21 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const bool is_blk64_fast =
             (codec == MG_CODEC_HAD_INT4 || codec == MG_CODEC_SEL2_HAD_INT4 ||
              codec == MG_CODEC_HAD_INT6 || codec == MG_CODEC_SEL2_HAD_INT6 ||
-             codec == MG_CODEC_HAD_INT8);
-        if (is_blk64_fast && skip_fwd_fwht && (K % 64u == 0u) && x_dt == 0u && out_dt == 0u && !do_pub) {
+             codec == MG_CODEC_HAD_INT8 || codec == MG_CODEC_LUT4_16);
+        const uint32_t sg_hint = (op.u[6] >> 8u) & 15u;
+        const bool compiler_exec = (op.u[6] & 0x1000u) != 0u;
+        const uint32_t tsm_hint = (op.u[6] >> 13u) & 3u;
+        if (is_blk64_fast && skip_fwd_fwht && (K % 64u == 0u) && x_dt == 0u && out_dt == 0u) {
           const char *tag = (codec == MG_CODEC_HAD_INT4) ? "had_i4"
                           : (codec == MG_CODEC_SEL2_HAD_INT4) ? "sel2_i4"
                           : (codec == MG_CODEC_HAD_INT6) ? "had_i6"
                           : (codec == MG_CODEC_SEL2_HAD_INT6) ? "sel2_i6"
-                                                              : "had_i8";
+                          : (codec == MG_CODEC_LUT4_16) ? "lut4_16"
+                                                        : "had_i8";
           char kn[64];
-          if (M <= 4u) {
+          const bool use_gemv = compiler_exec ? (exec_cd == MG_EXEC_SIMD_GEMV && M <= 4u) : (M <= 4u);
+          if (use_gemv) {
+            const uint32_t sg_tg = (sg_hint == 1u || sg_hint == 2u || sg_hint == 4u) ? sg_hint : 4u;
             snprintf(kn, sizeof(kn), "mg_wcodec_blk64_gemv_%s", tag);
             [enc setComputePipelineState:get_pso(g, g->lib_wcodec, kn)];
             [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
@@ -6324,10 +6343,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBuffer:bm.mtl offset:bm.off atIndex:3];
             [enc setBuffer:by.mtl offset:by.off atIndex:4];
             [enc setBytes:&gp length:sizeof(gp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((N + sg_tg - 1u) / sg_tg, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(sg_tg * 32u, 1, 1)];
           } else {
-            const uint32_t tsm = (M <= 16u) ? 16u : 32u;
+            const uint32_t tsm = (tsm_hint == 1u) ? 16u : ((tsm_hint == 2u) ? 32u : ((M <= 16u) ? 16u : 32u));
             snprintf(kn, sizeof(kn), "mg_wcodec_blk64_nax_%s_%u_1_4", tag, tsm);
             [enc setComputePipelineState:get_pso(g, g->lib_wcodec, kn)];
             [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
@@ -6338,6 +6357,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBytes:&gp length:sizeof(gp) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake((M + tsm - 1u) / tsm, (N + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          }
+          if (do_pub && !is_packed) {
+            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
           }
           break;
         }
