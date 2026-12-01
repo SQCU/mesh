@@ -164,3 +164,89 @@ def test_ep_workspace_and_sliding_window_accounting():
     assert ws.slots[-1].byte_offset + ws.slots[-1].nbytes == ws.total_bytes
     slot = 8 * 272
     assert a.kv_required_bytes == slot * 32 * (25 * (1024 + 1) + 5 * (2813 + 1))
+
+
+def test_model_weight_spec_from_model_config_agnostic_and_ipc_sizing() -> None:
+    from types import SimpleNamespace
+
+    # 1. Nested multimodal text_config (attribute object)
+    mm_cfg = SimpleNamespace(
+        _name_or_path="org/hybrid-vlm",
+        text_config=SimpleNamespace(
+            hidden_size=3072,
+            vocab_size=128256,
+            num_attention_heads=24,
+            num_key_value_heads=8,
+            num_global_key_value_heads=4,
+            head_dim=128,
+            global_head_dim=256,
+            layer_types=["sliding_attention"] * 12 + ["full_attention"] * 4,
+            sliding_window=512,
+            attention_k_eq_v=False,
+            final_logit_softcapping=None,
+            hidden_act="silu",
+            intermediate_size=8192,
+        ),
+    )
+    mm_spec = ModelWeightSpec.from_model_config(mm_cfg)
+    assert mm_spec.model_id == "org/hybrid-vlm"
+    assert mm_spec.hidden_size == 3072
+    assert mm_spec.vocab_size == 128256
+    assert mm_spec.num_heads == 24
+    assert mm_spec.num_sliding_layers == 12
+    assert mm_spec.num_global_layers == 4
+    assert mm_spec.sliding_kv_heads == 8
+    assert mm_spec.global_kv_heads == 4
+    assert mm_spec.sliding_head_dim == 128
+    assert mm_spec.global_head_dim == 256
+    assert mm_spec.sliding_window == 512
+    assert mm_spec.global_k_eq_v is False
+    assert mm_spec.logit_softcap is None
+    assert mm_spec.moe_topk == 0
+    assert mm_spec.expert_moe_bytes == 0
+    assert mm_spec.moe_activation == "silu"
+
+    # 2. Dict config for Qwen3.5 / Llama-style MoE + IPC workspace uses model geometry
+    moe_cfg = {
+        "model_type": "qwen3_moe",
+        "hidden_size": 4096,
+        "vocab_size": 151936,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "num_hidden_layers": 24,
+        "num_experts": 64,
+        "num_experts_per_tok": 4,
+        "moe_intermediate_size": 1408,
+        "shared_expert_intermediate_size": 2048,
+        "hidden_act": "silu",
+        "final_logit_softcapping": None,
+    }
+    moe_spec = ModelWeightSpec.from_model_config(moe_cfg, model_id="Qwen3.5-MoE-Test")
+    assert moe_spec.hidden_size == 4096
+    assert moe_spec.vocab_size == 151936
+    assert moe_spec.num_heads == 32
+    assert moe_spec.num_sliding_layers == 0
+    assert moe_spec.num_global_layers == 24
+    assert moe_spec.moe_topk == 4
+    assert moe_spec.expert_moe_bytes > 0
+    assert moe_spec.logit_softcap is None
+    assert moe_spec.global_k_eq_v is False
+
+    mesh = DeviceMesh.rtx5090_cluster(nodes=1, gpus_per_node=2)
+    reg = WorkloadRegime("decode", ctx_len=1024, batch_seqs=16)
+    expected_ws = ipc_peer_workspace(8, 2, "bf16", hidden=4096, top_k=4)
+    default_ws = ipc_peer_workspace(8, 2, "bf16")
+    assert expected_ws.total_bytes != default_ws.total_bytes
+    ten_auto = TenancyConfig(
+        tp_dense=1,
+        ep_size=2,
+        dp_size=2,
+        ep_backend="mesh_ipc_p2p",
+        sliding_kv_codec="bf16",
+        global_kv_codec="kv_fp8_v1",
+    )
+    ten_explicit = replace(ten_auto, ipc_workspace=expected_ws)
+    vb_auto = compute_vram_breakdown(moe_spec, ten_auto, mesh, reg)
+    vb_explicit = compute_vram_breakdown(moe_spec, ten_explicit, mesh, reg)
+    assert vb_auto.non_weight_fixed_bytes == vb_explicit.non_weight_fixed_bytes

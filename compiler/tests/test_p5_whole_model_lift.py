@@ -84,6 +84,27 @@ def test_p5_compile_and_lift_gemma4_emits_verified_bundle(tmp_path: Path) -> Non
     assert data["codecs"]["vllm_kv_cache_dtype"] in ("keqv_bs46_sw4", "keqv_bs46_sw6")
     assert data["codecs"]["vllm_lm_head_block_split_mode"] == "block_split_lt8"
     assert data["quality"]["passes"] is True
+    assert data["model_architecture"] == {
+        "model_id": "Gemma-4-26B-A4B-NVFP4",
+        "hidden_size": 2816,
+        "vocab_size": 262144,
+        "num_heads": 16,
+        "moe_topk": 8,
+        "moe_activation": "gelu_tanh",
+        "logit_softcap": 30.0,
+        "global_k_eq_v": True,
+        "num_sliding_layers": 25,
+        "num_global_layers": 5,
+    }
+    assert data["vocab_head"] == {
+        "lm_head_codec": "lm_head_bs_lt8_v1",
+        "softcap_mode": "fp32_fused_mufu",
+        "logit_softcap": 30.0,
+        "vocab_size": 262144,
+        "hidden_size": 2816,
+        "tp_sharded_vocab": True,
+        "apply_to_draft": True,
+    }
 
 
 @fx.wrap
@@ -678,3 +699,106 @@ def test_lower_disjoint_parallel_branches_diamond_and_collective_rejection() -> 
     # 4. Refuse when Branch A has a data dependency on Branch B
     g_dep = _build_diamond(with_cross_dep=True, with_post_chain=False)
     assert lower_disjoint_parallel_branches(g_dep) == 0
+
+
+def test_p5_model_agnostic_end_to_end_qwen_moe_and_draft_bundles() -> None:
+    def _assert_no_gemma4_constants(lifted_graph, bundle_data) -> None:
+        raw_json = json.dumps(bundle_data, sort_keys=True)
+        for forbidden in ("2816", "262144", "30.0", "keqv_had6", "lm_softcap"):
+            assert forbidden not in raw_json, f"Found {forbidden!r} in bundle JSON"
+        for stratum in lifted_graph.strata:
+            for t in stratum.rewrite.graph.input_types.values():
+                assert 2816 not in t.shape and 262144 not in t.shape
+            for node in stratum.rewrite.graph.nodes:
+                assert node.name != "lm_softcap"
+                assert 2816 not in node.out_type.shape
+                assert 262144 not in node.out_type.shape
+                assert node.attrs.get("cap") != 30.0
+
+    mesh = DeviceMesh.rtx5090_cluster(nodes=1, gpus_per_node=2)
+    regimes = (WorkloadRegime("decode", ctx_len=1024, batch_seqs=16),)
+
+    # 1. Qwen3.5 / Llama-style MoE model (uncapped, non-k_eq_v, silu)
+    qwen_moe = ModelWeightSpec.from_model_config(
+        {
+            "hidden_size": 4096,
+            "vocab_size": 151936,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "num_hidden_layers": 24,
+            "num_experts": 64,
+            "num_experts_per_tok": 4,
+            "moe_intermediate_size": 1408,
+            "shared_expert_intermediate_size": 2048,
+            "hidden_act": "silu",
+            "final_logit_softcapping": None,
+        },
+        model_id="Qwen3.5-MoE-Test",
+    )
+    qwen_plans = solve_cluster_plans(
+        qwen_moe,
+        mesh,
+        regimes,
+        capabilities=RuntimeCapabilityMatrix(allow_mesh_ipc_p2p=True),
+    )
+    qwen_ipc = next(p for p in qwen_plans if p.ep_backend == "mesh_ipc_p2p")
+    qwen_lifted = lift_cluster_plan(qwen_moe, qwen_ipc)
+    qwen_bundle = qwen_lifted.to_bundle_dict()
+    assert qwen_bundle["bundle_digest"] == _p6_digest(qwen_bundle)
+    assert [s.name for s in qwen_lifted.strata] == ["global_layers", "lm_head"]
+    assert qwen_bundle["model_architecture"] == {
+        "model_id": "Qwen3.5-MoE-Test",
+        "hidden_size": 4096,
+        "vocab_size": 151936,
+        "num_heads": 32,
+        "moe_topk": 4,
+        "moe_activation": "silu",
+        "logit_softcap": None,
+        "global_k_eq_v": False,
+        "num_sliding_layers": 0,
+        "num_global_layers": 24,
+    }
+    assert qwen_bundle["vocab_head"] == {
+        "lm_head_codec": qwen_ipc.tenancy.lm_head_codec,
+        "softcap_mode": "none",
+        "logit_softcap": None,
+        "vocab_size": 151936,
+        "hidden_size": 4096,
+        "tp_sharded_vocab": qwen_ipc.tenancy.tp_dense > 1,
+        "apply_to_draft": True,
+    }
+    _assert_no_gemma4_constants(qwen_lifted, qwen_bundle)
+
+    # 2. Small dense draft model
+    draft_model = ModelWeightSpec.from_model_config(
+        {
+            "hidden_size": 1024,
+            "vocab_size": 151936,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "num_hidden_layers": 4,
+            "intermediate_size": 2560,
+            "hidden_act": "silu",
+        },
+        model_id="Draft-4L-Test",
+    )
+    draft_lifted = compile_and_lift_model(draft_model, mesh, regimes)
+    draft_bundle = draft_lifted.to_bundle_dict()
+    assert draft_bundle["bundle_digest"] == _p6_digest(draft_bundle)
+    assert [s.name for s in draft_lifted.strata] == ["global_layers", "lm_head"]
+    assert draft_bundle["parallelism"]["enable_expert_parallel"] is False
+    assert draft_bundle["vocab_head"]["softcap_mode"] == "none"
+    assert draft_bundle["vocab_head"]["apply_to_draft"] is True
+    assert draft_bundle["model_architecture"]["hidden_size"] == 1024
+    assert draft_bundle["model_architecture"]["moe_topk"] == 0
+    _assert_no_gemma4_constants(draft_lifted, draft_bundle)
+
+    # 3. FX lifter fallback shape is symbolic ("B", "H"), not hardcoded ("B", 2816)
+    g = fx.Graph()
+    x = g.placeholder("x")
+    y = g.call_function(_rms_norm, (x,))
+    g.output(y)
+    lifted_fx = lift_fx_graph_module(fx.GraphModule(torch.nn.Module(), g), mesh)
+    assert lifted_fx.input_types["x"].shape == ("B", "H")

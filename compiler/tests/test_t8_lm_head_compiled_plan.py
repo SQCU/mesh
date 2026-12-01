@@ -187,3 +187,39 @@ def test_cpu_softcap_rounding_and_saturation(mode) -> None:
     torch.testing.assert_close(actual[0, :2], weight[:2, 0], atol=0, rtol=0)
     assert actual[0, 2:5].tolist() == weight[2:5, 0].tolist()
     assert actual[0, 7:9].tolist() == [cap, -cap]
+
+
+@pytest.mark.parametrize("source_dtype", ["bf16", "fp32"])
+def test_uncapped_softcap_mode_none_plan_and_fail_closed_runtime(
+    source_dtype: str,
+) -> None:
+    n, k = 128, 256
+    weight = torch.zeros(n, k, dtype=torch.float32)
+    weight[:4, 0] = torch.tensor([0.25, -1.5, 42.0, -42.0])
+    weight[:4, 1] = torch.tensor([0.5, 0.25, -0.5, 1.0])
+    if source_dtype == "bf16":
+        weight = weight.bfloat16()
+    packed = pack_lm_head_block_split(weight, source_dtype=source_dtype)
+    plan = build_lm_head_compiled_plan(
+        packed,
+        softcap_mode="none",
+        tied_param_id="model.embed_tokens.weight",
+    )
+    plan.verify()
+
+    assert plan.softcap_mode == "none"
+    assert plan.contract.mandatory_features == ("cudagraph_safe",)
+    assert len(plan.ir_graph.nodes) == 1
+    assert plan.ir_graph.nodes[0].outputs == ["logits"]
+    assert "projection" not in plan.ir_graph.values
+    assert plan.witnesses[1].kind == "weak_bisim"
+    assert plan.witnesses[1].eps_kl == 0.0
+
+    x = torch.zeros((1, k), dtype=torch.bfloat16)
+    x[0, :2] = torch.tensor([1.0, 0.5], dtype=torch.bfloat16)
+    expected = (x.float() @ weight.float().T).bfloat16()
+    actual = run_lm_head_compiled_plan(plan, x, packed, softcap=0.0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    with pytest.raises(NoFeasiblePlanError, match="outside the compiled plan"):
+        run_lm_head_compiled_plan(plan, x, packed, softcap=30.0)

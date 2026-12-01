@@ -224,3 +224,83 @@ def test_inadmissible_candidates_fail_closed():
         solve_cluster_plans(
             model, mesh, regimes, wire_codec_candidates=("sel_top2_had_int4_wire_v1",)
         )
+
+
+def test_p3_solver_supports_non_gemma4_moe_and_dense_draft_models() -> None:
+    from mesh_compiler.cluster_solver import build_typed_layer_graph
+    from mesh_compiler.vram_capacity import ipc_peer_workspace
+
+    qwen_moe = ModelWeightSpec.from_model_config(
+        {
+            "hidden_size": 4096,
+            "vocab_size": 151936,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "num_hidden_layers": 24,
+            "num_experts": 64,
+            "num_experts_per_tok": 4,
+            "moe_intermediate_size": 1408,
+            "shared_expert_intermediate_size": 2048,
+            "hidden_act": "silu",
+            "final_logit_softcapping": None,
+        },
+        model_id="Qwen3.5-MoE-Test",
+    )
+    mesh = DeviceMesh.rtx5090_cluster(nodes=1, gpus_per_node=2)
+    regimes = (WorkloadRegime("decode", ctx_len=1024, batch_seqs=16),)
+    plans = solve_cluster_plans(
+        qwen_moe,
+        mesh,
+        regimes,
+        capabilities=RuntimeCapabilityMatrix(allow_mesh_ipc_p2p=True),
+    )
+    best = plans[0]
+    best.verify()
+    assert best.tenancy.global_kv_codec in ("kv_fp8_v1", "bf16")
+    ipc_plan = next(p for p in plans if p.ep_backend == "mesh_ipc_p2p")
+    ipc_plan.verify()
+    assert ipc_plan.tenancy.ipc_workspace == ipc_peer_workspace(
+        8, 2, ipc_plan.wire_codec, hidden=4096, top_k=4
+    )
+    gl_g = build_typed_layer_graph(
+        ipc_plan.assignment,
+        ipc_plan.tenancy,
+        ipc_plan.wire_codec,
+        is_global_layer=True,
+        model=qwen_moe,
+    )
+    assert gl_g.input_types["x_in"].shape == ("B", 4096)
+    attn_node = next(n for n in gl_g.nodes if n.name == "paged_attn")
+    assert attn_node.out_type.shape == ("B", 32, 128)
+    assert attn_node.out_type.kv_view is None
+    moe_node = next(n for n in gl_g.nodes if n.name == "moe_experts")
+    assert moe_node.top_k == 4
+
+    draft = ModelWeightSpec.from_model_config(
+        {
+            "hidden_size": 1024,
+            "vocab_size": 151936,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "num_hidden_layers": 4,
+            "intermediate_size": 2560,
+            "hidden_act": "silu",
+        },
+        model_id="TinyDraft-4L",
+    )
+    draft_plans = solve_cluster_plans(draft, mesh, regimes)
+    best_draft = draft_plans[0]
+    best_draft.verify()
+    assert best_draft.tenancy.ep_size == 1
+    assert best_draft.ep_backend == "none"
+    draft_g = build_typed_layer_graph(
+        best_draft.assignment,
+        best_draft.tenancy,
+        best_draft.wire_codec,
+        is_global_layer=True,
+        model=draft,
+    )
+    assert all(n.name != "moe_experts" for n in draft_g.nodes)
+    assert draft_g.input_types["x_in"].shape == ("B", 1024)

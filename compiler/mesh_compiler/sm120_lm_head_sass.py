@@ -43,7 +43,7 @@ from .sm120_runtime import (
     valid_block_split_softcap,
 )
 
-SoftcapMode = Literal["fp32_fused_mufu", "exact_bf16_subnormal_guard"]
+SoftcapMode = Literal["none", "fp32_fused_mufu", "exact_bf16_subnormal_guard"]
 _PROFILE = "sm120_sass_block_split_tiled_v1"
 _TARGET = "sm120_rtx5090"
 _OP_KIND = "lm_head_block_split"
@@ -256,6 +256,12 @@ def pack_lm_head_block_split(
 
 
 def _softcap_witness(mode: SoftcapMode) -> EquivalenceWitness:
+    if mode == "none":
+        return EquivalenceWitness(
+            "weak_bisim",
+            "Identity epilogue (no logit softcap)",
+            cast_points=(),
+        )
     if mode == "fp32_fused_mufu":
         # For finite FP32 accumulators, bound the difference from the BF16
         # epilogue by cap/32. The two input roundings are attenuated by tanh
@@ -345,33 +351,67 @@ class LMHeadCompiledPlan(CompiledOpPlan):
             raise NoFeasiblePlanError(
                 "Invalid LM head artifact or tied-weight identity"
             )
-        if len(self.witnesses) != 2 or len(self.ir_graph.nodes) != 2:
-            raise NoFeasiblePlanError(
-                "LM head requires projection and softcap certificates"
-            )
-        weight_witness, softcap_witness = self.witnesses
-        projection, epilogue = self.ir_graph.nodes
-        if (
-            weight_witness.avg_bpe != 8 * head.nbytes / (n * k)
-            or weight_witness.max_row_l2_err is None
-            or not math.isfinite(weight_witness.max_row_l2_err)
-            or weight_witness.max_row_l2_err < 0
-            or softcap_witness != _softcap_witness(self.softcap_mode)
-            or self.contract.numerics.value != weight_witness.kind
-            or (self.contract.numerics is NumericsContract.TRUTH_RELATIVE_REFINEMENT)
-            != head.provenance.is_fp32_true
-            or projection.kind != MG_OP_LINEAR
-            or projection.inputs != ["hidden", "packed_head"]
-            or projection.attrs.get("tier_widths") != self.tier_widths
-            or projection.attrs.get("shard_axis") != self.shard.axis
-            or epilogue.kind != MG_OP_ELEMENTWISE
-            or epilogue.u[1:2] != [MG_EW_TANH]
-            or epilogue.inputs != projection.outputs
-            or epilogue.attrs.get("softcap_mode") != self.softcap_mode
-            or epilogue.attrs.get("before_vocab_gather") is not True
-            or any(node.effects.collective is not None for node in self.ir_graph.nodes)
-        ):
-            raise NoFeasiblePlanError("Invalid LM head numerical certificate")
+        if self.softcap_mode == "none":
+            if len(self.witnesses) != 2 or len(self.ir_graph.nodes) != 1:
+                raise NoFeasiblePlanError(
+                    "Uncapped LM head requires a single projection node and identity "
+                    "epilogue witness"
+                )
+            weight_witness, softcap_witness = self.witnesses
+            (projection,) = self.ir_graph.nodes
+            if (
+                weight_witness.avg_bpe != 8 * head.nbytes / (n * k)
+                or weight_witness.max_row_l2_err is None
+                or not math.isfinite(weight_witness.max_row_l2_err)
+                or weight_witness.max_row_l2_err < 0
+                or softcap_witness != _softcap_witness("none")
+                or self.contract.numerics.value != weight_witness.kind
+                or (
+                    self.contract.numerics is NumericsContract.TRUTH_RELATIVE_REFINEMENT
+                )
+                != head.provenance.is_fp32_true
+                or "softcap" in self.contract.mandatory_features
+                or projection.kind != MG_OP_LINEAR
+                or projection.mg_dtype != MG_DTYPE_BF16
+                or projection.inputs != ["hidden", "packed_head"]
+                or projection.outputs != ["logits"]
+                or projection.attrs.get("tier_widths") != self.tier_widths
+                or projection.attrs.get("shard_axis") != self.shard.axis
+                or projection.effects.collective is not None
+            ):
+                raise NoFeasiblePlanError("Invalid LM head numerical certificate")
+        else:
+            if len(self.witnesses) != 2 or len(self.ir_graph.nodes) != 2:
+                raise NoFeasiblePlanError(
+                    "LM head requires projection and softcap certificates"
+                )
+            weight_witness, softcap_witness = self.witnesses
+            projection, epilogue = self.ir_graph.nodes
+            if (
+                weight_witness.avg_bpe != 8 * head.nbytes / (n * k)
+                or weight_witness.max_row_l2_err is None
+                or not math.isfinite(weight_witness.max_row_l2_err)
+                or weight_witness.max_row_l2_err < 0
+                or softcap_witness != _softcap_witness(self.softcap_mode)
+                or self.contract.numerics.value != weight_witness.kind
+                or (
+                    self.contract.numerics is NumericsContract.TRUTH_RELATIVE_REFINEMENT
+                )
+                != head.provenance.is_fp32_true
+                or projection.kind != MG_OP_LINEAR
+                or projection.inputs != ["hidden", "packed_head"]
+                or projection.attrs.get("tier_widths") != self.tier_widths
+                or projection.attrs.get("shard_axis") != self.shard.axis
+                or epilogue.kind != MG_OP_ELEMENTWISE
+                or epilogue.u[1:2] != [MG_EW_TANH]
+                or epilogue.inputs != projection.outputs
+                or epilogue.attrs.get("softcap_mode") != self.softcap_mode
+                or epilogue.attrs.get("before_vocab_gather") is not True
+                or any(
+                    node.effects.collective is not None for node in self.ir_graph.nodes
+                )
+            ):
+                raise NoFeasiblePlanError("Invalid LM head numerical certificate")
         if self.require_sub_byte and head.nbytes >= n * k:
             raise NoFeasiblePlanError("LM head requires strictly fewer than 8 bpe")
         super().verify()
@@ -419,6 +459,7 @@ def build_lm_head_compiled_plan(
         max_row_l2_err=packed_head.max_row_l2_err,
     )
     softcap_witness = _softcap_witness(softcap_mode)
+    has_softcap = softcap_mode != "none"
     fused = softcap_mode == "fp32_fused_mufu"
     m = BLOCK_SPLIT_TILED_MAX_M
     projection_dtype = MG_DTYPE_F32 if fused else MG_DTYPE_BF16
@@ -436,11 +477,12 @@ def build_lm_head_compiled_plan(
             tied_param_id=tied_param_id,
             provenance=provenance,
         ),
-        "projection": IRValue(
-            "projection", (m, n), projection_dtype, m * n * (4 if fused else 2)
-        ),
         "logits": IRValue("logits", (m, n), MG_DTYPE_BF16, m * n * 2),
     }
+    if has_softcap:
+        values["projection"] = IRValue(
+            "projection", (m, n), projection_dtype, m * n * (4 if fused else 2)
+        )
     if tied_param_id is not None:
         values["embed_tokens"] = IRValue(
             "embed_tokens",
@@ -453,44 +495,62 @@ def build_lm_head_compiled_plan(
             shard=shard,
             tied_param_id=tied_param_id,
         )
+    proj_out = "projection" if has_softcap else "logits"
     nodes = [
         IRNode(
             MG_OP_LINEAR,
             projection_dtype,
             ["hidden", "packed_head"],
-            ["projection"],
+            [proj_out],
             attrs={"tier_widths": packed_head.tier_widths, "shard_axis": 0},
-            effects=EffectSpec(reads=("hidden", "packed_head"), writes=("projection",)),
+            effects=EffectSpec(reads=("hidden", "packed_head"), writes=(proj_out,)),
             numerics=numerics,
         ),
-        IRNode(
-            MG_OP_ELEMENTWISE,
-            MG_DTYPE_BF16,
-            ["projection"],
-            ["logits"],
-            u=[0, MG_EW_TANH, 0, 0, 0, 0, 0, 0],
-            attrs={"softcap_mode": softcap_mode, "before_vocab_gather": True},
-            effects=EffectSpec(reads=("projection",), writes=("logits",)),
-            numerics=NumericsContract.BOUNDED_ROUNDING
-            if fused
-            else NumericsContract.BIT_EXACT,
-        ),
     ]
+    if has_softcap:
+        nodes.append(
+            IRNode(
+                MG_OP_ELEMENTWISE,
+                MG_DTYPE_BF16,
+                ["projection"],
+                ["logits"],
+                u=[0, MG_EW_TANH, 0, 0, 0, 0, 0, 0],
+                attrs={"softcap_mode": softcap_mode, "before_vocab_gather": True},
+                effects=EffectSpec(reads=("projection",), writes=("logits",)),
+                numerics=NumericsContract.BOUNDED_ROUNDING
+                if fused
+                else NumericsContract.BIT_EXACT,
+            )
+        )
     digest = provenance.artifact_digest
     workspace = ScopedWorkspacePlan(f"lm_head:{digest}", "sampling", True, 0)
+    mandatory_features = (
+        ("cudagraph_safe", "softcap") if has_softcap else ("cudagraph_safe",)
+    )
+    certificates = (
+        tuple(
+            LoweringCertificate(idx, (witness,), workspace_scope_id=workspace.scope_id)
+            for idx, witness in enumerate((weight_witness, softcap_witness))
+        )
+        if has_softcap
+        else (
+            LoweringCertificate(
+                0,
+                (weight_witness, softcap_witness),
+                workspace_scope_id=workspace.scope_id,
+            ),
+        )
+    )
     plan = LMHeadCompiledPlan(
         op_kind=_OP_KIND,
         target=_TARGET,
-        contract=WorkloadContract(numerics, ("cudagraph_safe", "softcap")),
+        contract=WorkloadContract(numerics, mandatory_features),
         profile_id=_PROFILE,
         ir_graph=MeshIRGraph(nodes, values),
         workspace_plan=workspace,
         witnesses=(weight_witness, softcap_witness),
         digest=digest,
-        certificates=tuple(
-            LoweringCertificate(idx, (witness,), workspace_scope_id=workspace.scope_id)
-            for idx, witness in enumerate((weight_witness, softcap_witness))
-        ),
+        certificates=certificates,
         shard=shard,
         tier_widths=packed_head.tier_widths,
         softcap_mode=softcap_mode,
@@ -526,6 +586,7 @@ def run_lm_head_compiled_plan(
         or not 1 <= math.prod(hidden_states.shape[:-1]) <= plan.max_m
         or hidden_states.device != packed_head.perm.device
         or not valid_block_split_softcap(softcap)
+        or (plan.softcap_mode == "none" and softcap != 0.0)
     ):
         raise NoFeasiblePlanError(
             "LM head input or softcap is outside the compiled plan"

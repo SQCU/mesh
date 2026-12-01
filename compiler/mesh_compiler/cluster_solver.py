@@ -258,6 +258,7 @@ def build_typed_layer_graph(
     wire_codec: str,
     *,
     is_global_layer: bool,
+    model: ModelWeightSpec | None = None,
 ) -> TypedLayerGraph:
     """Construct the coarse typed MeshIR layer graph for a candidate placement + codec.
 
@@ -265,6 +266,21 @@ def build_typed_layer_graph(
     AllReduce, AllToAllDispatch/Combine, and HierSoftmaxReduce(ALG_C1_LIFTED)
     purely from the producer/consumer ``TensorType``s!
     """
+    hidden_size = model.hidden_size if model is not None else 2816
+    num_heads = model.num_heads if model is not None else 16
+    head_dim = (
+        (model.global_head_dim if is_global_layer else model.sliding_head_dim)
+        if model is not None
+        else (512 if is_global_layer else 256)
+    )
+    global_k_eq_v = model.global_k_eq_v if model is not None else True
+    has_moe = (
+        (model.expert_moe_bytes > 0 and model.moe_topk > 0)
+        if model is not None
+        else True
+    )
+    moe_topk = model.moe_topk if model is not None else 8
+
     dp_place = (
         PlacementSpec.shard(0, *assign.dp_axes)
         if assign.dp_axes
@@ -274,23 +290,23 @@ def build_typed_layer_graph(
     ep_axes = assign.ep_axes
     cp_axes = assign.cp_axes
 
-    x_in = TensorType(shape=("B", 2816), placement=dp_place)
+    x_in = TensorType(shape=("B", hidden_size), placement=dp_place)
     # 1. Pre-attention RMSNorm (requires Concrete, unsharded hidden dim)
-    rms1_t = TensorType(shape=("B", 2816), placement=dp_place)
+    rms1_t = TensorType(shape=("B", hidden_size), placement=dp_place)
 
     # 2. QKV + PagedAttention
     kv_codec = tenancy.global_kv_codec if is_global_layer else tenancy.sliding_kv_codec
     kv_cdef = CODEC_DEFINITIONS[kv_codec]
+    is_keqv_layer = is_global_layer and global_k_eq_v
     kv_view = (
         KVViewSpec(
             mode=KVViewMode.SHARED_PAYLOAD_DUAL_VIEW, has_k_norm=True, has_k_rope=True
         )
-        if is_global_layer
+        if is_keqv_layer
         else None
     )
     # Under TP, attention heads are sharded along tp_axes; under CP, KV seq is sharded
-    # along cp_axes
-    # producing Partial(ALG_C1_LIFTED, online_softmax, cp_axes)!
+    # along cp_axes producing Partial(ALG_C1_LIFTED, online_softmax, cp_axes)!
     attn_out_place = PlacementSpec(
         dp_place.dim_map + (((1, tp_axes),) if tp_axes else ())
     )
@@ -300,7 +316,7 @@ def build_typed_layer_graph(
         else ReductionState.concrete()
     )
     attn_out_t = TensorType(
-        shape=("B", 16, 512 if is_global_layer else 256),
+        shape=("B", num_heads, head_dim),
         placement=attn_out_place,
         reduction=attn_out_red,
         kv_view=kv_view,
@@ -309,13 +325,13 @@ def build_typed_layer_graph(
     # 3. O-proj (row-parallel under TP -> Partial(C0, sum, tp_axes); concrete under
     # TP=1!)
     o_in_t = TensorType(
-        shape=("B", 16, 512 if is_global_layer else 256),
+        shape=("B", num_heads, head_dim),
         placement=attn_out_place,
         reduction=ReductionState.concrete(),
         kv_view=kv_view,
     )
     o_out_t = TensorType(
-        shape=("B", 2816),
+        shape=("B", hidden_size),
         placement=dp_place,
         reduction=ReductionState.partial_sum(*tp_axes)
         if tp_axes
@@ -324,32 +340,20 @@ def build_typed_layer_graph(
 
     # 4. Post-attn Residual + Pre-MLP RMSNorm (requires Concrete -> forces AllReduce if
     # tp_axes != ()!)
-    rms2_t = TensorType(shape=("B", 2816), placement=dp_place)
+    rms2_t = TensorType(shape=("B", hidden_size), placement=dp_place)
 
     # 5. Dense MLP branch (row-parallel under TP -> Partial(C0, sum, tp_axes); concrete
     # under TP=1!)
     mlp_out_t = TensorType(
-        shape=("B", 2816),
+        shape=("B", hidden_size),
         placement=dp_place,
         reduction=ReductionState.partial_sum(*tp_axes)
         if tp_axes
         else ReductionState.concrete(),
     )
 
-    # A DP axis outside the EP group stays batch-sharded on both sides.
-    outer_dp = tuple(a for a in assign.dp_axes if a not in ep_axes)
-    moe_place = PlacementSpec.shard(0, *outer_dp)
-    if tenancy.ep_backend == "mesh_ipc_p2p":
-        routed = PlacementSpec((*moe_place.dim_map, ("expert", ep_axes)))
-        moe_in_t = moe_out_t = replace(rms2_t, placement=routed)
-    else:
-        # AG gathers batch shards. Local expert sums are partial until RS
-        # returns them to token owners (or AR if TP replicated the tokens).
-        moe_in_t = replace(rms2_t, placement=moe_place)
-        moe_out_t = replace(moe_in_t, reduction=ReductionState.partial_sum(*ep_axes))
     final_t = rms2_t
-
-    nodes = (
+    node_list: list[TypedIRNode] = [
         TypedIRNode(
             name="rms1",
             op_kind=OpAlgebraicKind.ROW_REDUCE_NONLINEAR,
@@ -368,7 +372,7 @@ def build_typed_layer_graph(
             attrs={
                 "kv_codec": kv_codec,
                 "kv_basis": kv_cdef.basis.kind.value,
-                "independent_kv": not is_global_layer,
+                "independent_kv": not is_keqv_layer,
             },
         ),
         TypedIRNode(
@@ -398,26 +402,58 @@ def build_typed_layer_graph(
             out_type=mlp_out_t,
             wire_codec=wire_codec,
         ),
-        TypedIRNode(
-            name="moe_experts",
-            op_kind=OpAlgebraicKind.MOE_BLOCK,
-            inputs=("h2",),
-            output="moe_out",
-            in_types=(moe_in_t,),
-            out_type=moe_out_t,
-            wire_codec=wire_codec,
-            top_k=8,
-        ),
-        TypedIRNode(
-            name="residual_add",
-            op_kind=OpAlgebraicKind.RESIDUAL_ADD,
-            inputs=("mlp_out", "moe_out"),
-            output="residual",
-            in_types=(final_t, final_t),
-            out_type=final_t,
-            wire_codec=wire_codec,
-            top_k=8,
-        ),
+    ]
+    if has_moe:
+        # A DP axis outside the EP group stays batch-sharded on both sides.
+        outer_dp = tuple(a for a in assign.dp_axes if a not in ep_axes)
+        moe_place = PlacementSpec.shard(0, *outer_dp)
+        if tenancy.ep_backend == "mesh_ipc_p2p":
+            routed = PlacementSpec((*moe_place.dim_map, ("expert", ep_axes)))
+            moe_in_t = moe_out_t = replace(rms2_t, placement=routed)
+        else:
+            # AG gathers batch shards. Local expert sums are partial until RS
+            # returns them to token owners (or AR if TP replicated the tokens).
+            moe_in_t = replace(rms2_t, placement=moe_place)
+            moe_out_t = replace(
+                moe_in_t, reduction=ReductionState.partial_sum(*ep_axes)
+            )
+        node_list.extend(
+            [
+                TypedIRNode(
+                    name="moe_experts",
+                    op_kind=OpAlgebraicKind.MOE_BLOCK,
+                    inputs=("h2",),
+                    output="moe_out",
+                    in_types=(moe_in_t,),
+                    out_type=moe_out_t,
+                    wire_codec=wire_codec,
+                    top_k=moe_topk,
+                ),
+                TypedIRNode(
+                    name="residual_add",
+                    op_kind=OpAlgebraicKind.RESIDUAL_ADD,
+                    inputs=("mlp_out", "moe_out"),
+                    output="residual",
+                    in_types=(final_t, final_t),
+                    out_type=final_t,
+                    wire_codec=wire_codec,
+                    top_k=moe_topk,
+                ),
+            ]
+        )
+    else:
+        node_list.append(
+            TypedIRNode(
+                name="residual_add",
+                op_kind=OpAlgebraicKind.RESIDUAL_ADD,
+                inputs=("h2", "mlp_out"),
+                output="residual",
+                in_types=(final_t, final_t),
+                out_type=final_t,
+                wire_codec=wire_codec,
+            )
+        )
+    node_list.append(
         TypedIRNode(
             name="post_norm",
             op_kind=OpAlgebraicKind.ROW_REDUCE_NONLINEAR,
@@ -426,9 +462,10 @@ def build_typed_layer_graph(
             in_types=(final_t,),
             out_type=final_t,
             wire_codec=wire_codec,
-        ),
+        )
     )
-    if tenancy.ep_backend == "mesh_ipc_p2p":
+    nodes = tuple(node_list)
+    if has_moe and tenancy.ep_backend == "mesh_ipc_p2p":
         # Project SSA and IPC effects onto the existing alias-aware scheduler.
         effects = MeshIRGraph(nodes=[], values={})
         for n in nodes:
@@ -504,6 +541,7 @@ class ClusterPlan:
     weighted_objective_ms: float
     witnesses: tuple[EquivalenceWitness, ...]
     capabilities: RuntimeCapabilityMatrix = RuntimeCapabilityMatrix()
+    model_spec: ModelWeightSpec | None = None
 
     @property
     def ep_backend(self) -> str:
@@ -539,7 +577,7 @@ class ClusterPlan:
                 return m
         raise KeyError(f"Regime {regime_name!r} not in ClusterPlan")
 
-    def verify(self) -> None:
+    def verify(self, model: ModelWeightSpec | None = None) -> None:
         """Fail-closed contract verification on VRAM, quality, and types."""
         factors = tuple(
             self.mesh.group_size(axes)
@@ -571,9 +609,14 @@ class ClusterPlan:
                     f"{m.vram.total_used_bytes} > {m.vram.vram_budget_bytes}"
                 )
         # Re-verify type checking on both strata!
+        eff_model = model if model is not None else self.model_spec
         for is_gl in (False, True):
             g = build_typed_layer_graph(
-                self.assignment, self.tenancy, self.wire_codec, is_global_layer=is_gl
+                self.assignment,
+                self.tenancy,
+                self.wire_codec,
+                is_global_layer=is_gl,
+                model=eff_model,
             )
             edges = run_weak_bisim_rewrites(g, self.mesh).edge_morphisms
             expected = self.global_edges if is_gl else self.sliding_edges
@@ -595,110 +638,115 @@ def _estimate_regime_metrics(
     vram = compute_vram_breakdown(model, tenancy, mesh, regime)
     bs_rep = max(1, (regime.batch_seqs + tenancy.dp_size - 1) // tenancy.dp_size)
     m_tokens = bs_rep * regime.query_tokens_per_seq
-    h_dim = 2816
+    h_dim = model.hidden_size
+    gib = 1024**3
 
-    # 1. Dense attn QKV/O + dense FFN + norms (30 layers)
-    # Weight read (~1.10 GiB / tp_dense) at 1.45 TB/s effective + FLOPs (2 * M * params)
+    # 1. Dense attn QKV/O + dense FFN + norms
     dense_w_bytes = model.dense_attn_mlp_bytes / tenancy.tp_dense
     dense_bw_ms = dense_w_bytes / (1450.0 * 1e6)
-    # Dense FLOPs per token across 30 layers (~1.1B dense params -> 2.2 GFLOP/tok /
-    # tp_dense)
-    dense_flops_ms = (m_tokens * 2.2e9 / tenancy.tp_dense) / (260.0 * 1e9)
+    dense_scale = model.dense_attn_mlp_bytes / int(1.10 * gib)
+    dense_flops_ms = (m_tokens * 2.2e9 * dense_scale / tenancy.tp_dense) / (260.0 * 1e9)
     dense_ms = max(dense_bw_ms, dense_flops_ms) + 0.35  # kernel launch floor
 
-    # 2. MoE grouped GEMM (30 layers, 128 experts, top-8, NVFP4)
-    # Active expert fraction via occupancy law: 1 - (1 - 8/128)^m_tokens
+    # 2. MoE grouped GEMM
     ep_batch_axes = tuple(a for a in assign.dp_axes if a in assign.ep_axes)
     dp_in_ep = mesh.group_size(ep_batch_axes)
     ag_rs_dp = tenancy.ep_backend == "ag_rs_bf16" and dp_in_ep > 1
-    gathered_tokens = m_tokens * dp_in_ep
-    if tenancy.ep_backend == "mesh_ipc_p2p":
-        outer_dp = tenancy.dp_size // dp_in_ep
-        group_seqs = (regime.batch_seqs + outer_dp - 1) // outer_dp
-        gathered_tokens = group_seqs * regime.query_tokens_per_seq
-    active_exp_frac = 1.0 - (1.0 - 8.0 / 128.0) ** gathered_tokens
-    moe_w_bytes = (model.expert_moe_bytes / tenancy.ep_size) * active_exp_frac
-    moe_bw_ms = moe_w_bytes / (1350.0 * 1e6)
-    # AG/RS feeds the padded gathered batch through prepare / grouped MoE.
-    # Sparse dispatch processes only the token assignments owned by this rank.
-    moe_rows = gathered_tokens if ag_rs_dp else gathered_tokens / tenancy.ep_size
-    # Effective grouped-MoE rates fitted to the end-to-end rates in SPEC §1.1.
-    moe_tflops = 19.5
-    if regime.query_tokens_per_seq > 1:
-        moe_tflops = 33.0 if tenancy.tp_dense == 1 else 20.0
-    moe_flops_ms = moe_rows * 6.2 / moe_tflops
-    moe_ms = max(moe_bw_ms, moe_flops_ms) + 0.45
-
-    # 3. Sliding-window attention (25 layers, d=256, SW=1024)
-    eff_sw_len = min(regime.ctx_len, model.sliding_window)
-    sw_h_local = max(1, model.sliding_kv_heads // tenancy.tp_dense)
-    sw_slot = kv_slot_bytes_per_head(
-        tenancy.sliding_kv_codec, model.sliding_head_dim, is_keqv=False
-    )
-    # Shared prefix reduces KV traffic when query_tokens_per_seq > 1 (TILE_Q=8
-    # amortization!)
-    q_amort = min(8.0, float(regime.query_tokens_per_seq))
-    sw_kv_bytes_25l = (
-        model.num_sliding_layers
-        * bs_rep
-        * (eff_sw_len / tenancy.cp_size)
-        * sw_h_local
-        * sw_slot
-        * (regime.query_tokens_per_seq / q_amort)
-    )
-    # Silicon-calibrated effective BW + launch overhead (sw_had6/sw_had4 register
-    # Split-K vs FP8 Triton)
-    if tenancy.sliding_kv_codec in ("sw_had6_v1", "sw_had4_v1"):
-        sw_bw_ms = sw_kv_bytes_25l / (1280.0 * 1e6)
-        sw_launch_ms = (
-            0.23
-            if regime.query_tokens_per_seq == 1
-            else (0.35 * (regime.query_tokens_per_seq / 8.0))
-        )
+    if model.expert_moe_bytes > 0 and model.moe_topk > 0:
+        gathered_tokens = m_tokens * dp_in_ep
+        if tenancy.ep_backend == "mesh_ipc_p2p":
+            outer_dp = tenancy.dp_size // dp_in_ep
+            group_seqs = (regime.batch_seqs + outer_dp - 1) // outer_dp
+            gathered_tokens = group_seqs * regime.query_tokens_per_seq
+        exp_prob = min(1.0, model.moe_topk / 128.0)
+        active_exp_frac = 1.0 - (1.0 - exp_prob) ** gathered_tokens
+        moe_w_bytes = (model.expert_moe_bytes / tenancy.ep_size) * active_exp_frac
+        moe_bw_ms = moe_w_bytes / (1350.0 * 1e6)
+        moe_rows = gathered_tokens if ag_rs_dp else gathered_tokens / tenancy.ep_size
+        moe_tflops = 19.5
+        if regime.query_tokens_per_seq > 1:
+            moe_tflops = 33.0 if tenancy.tp_dense == 1 else 20.0
+        moe_scale = model.expert_moe_bytes / int(13.43 * gib)
+        moe_flops_ms = moe_rows * 6.2 * moe_scale / moe_tflops
+        moe_ms = max(moe_bw_ms, moe_flops_ms) + 0.45
     else:
-        sw_bw_ms = sw_kv_bytes_25l / (980.0 * 1e6)
-        sw_launch_ms = 0.85
-    sw_attn_ms = sw_bw_ms + sw_launch_ms
+        moe_ms = 0.0
 
-    # 4. Global k_eq_v attention (5 layers, d=512, full ctx_len / cp_size)
-    gl_h_local = max(1, model.global_kv_heads // tenancy.tp_dense)
-    gl_slot = kv_slot_bytes_per_head(
-        tenancy.global_kv_codec, model.global_head_dim, is_keqv=True
+    # 3. Sliding-window attention
+    eff_sw_len = (
+        min(regime.ctx_len, model.sliding_window)
+        if model.sliding_window > 0
+        else regime.ctx_len
     )
-    gl_kv_bytes_5l = (
-        model.num_global_layers
-        * bs_rep
-        * (regime.ctx_len / tenancy.cp_size)
-        * gl_h_local
-        * gl_slot
-        * (regime.query_tokens_per_seq / q_amort)
-    )
-    # Kalomaze LUT decode has ~1.55x decode compute tax vs bs46/had6
-    gl_eff_bw = (
-        780.0
-        if tenancy.global_kv_codec == "keqv_kalomaze_v1"
-        else (1220.0 if tenancy.global_kv_codec == "keqv_bs46_v1" else 1180.0)
-    )
-    gl_attn_ms = gl_kv_bytes_5l / (gl_eff_bw * 1e6) + 0.32
+    q_amort = min(8.0, float(regime.query_tokens_per_seq))
+    if model.num_sliding_layers > 0 and model.sliding_kv_heads > 0:
+        sw_h_local = max(1, model.sliding_kv_heads // tenancy.tp_dense)
+        sw_slot = kv_slot_bytes_per_head(
+            tenancy.sliding_kv_codec, model.sliding_head_dim, is_keqv=False
+        )
+        sw_kv_bytes = (
+            model.num_sliding_layers
+            * bs_rep
+            * (eff_sw_len / tenancy.cp_size)
+            * sw_h_local
+            * sw_slot
+            * (regime.query_tokens_per_seq / q_amort)
+        )
+        if tenancy.sliding_kv_codec in ("sw_had6_v1", "sw_had4_v1"):
+            sw_bw_ms = sw_kv_bytes / (1280.0 * 1e6)
+            sw_launch_ms = (
+                0.23
+                if regime.query_tokens_per_seq == 1
+                else (0.35 * (regime.query_tokens_per_seq / 8.0))
+            )
+        else:
+            sw_bw_ms = sw_kv_bytes / (980.0 * 1e6)
+            sw_launch_ms = 0.85
+        sw_attn_ms = sw_bw_ms + sw_launch_ms
+    else:
+        sw_attn_ms = 0.0
+
+    # 4. Global attention (k_eq_v or standard K+V)
+    if model.num_global_layers > 0 and model.global_kv_heads > 0:
+        gl_h_local = max(1, model.global_kv_heads // tenancy.tp_dense)
+        gl_slot = kv_slot_bytes_per_head(
+            tenancy.global_kv_codec,
+            model.global_head_dim,
+            is_keqv=model.global_k_eq_v,
+        )
+        gl_kv_bytes = (
+            model.num_global_layers
+            * bs_rep
+            * (regime.ctx_len / tenancy.cp_size)
+            * gl_h_local
+            * gl_slot
+            * (regime.query_tokens_per_seq / q_amort)
+        )
+        gl_eff_bw = (
+            780.0
+            if tenancy.global_kv_codec == "keqv_kalomaze_v1"
+            else (1220.0 if tenancy.global_kv_codec == "keqv_bs46_v1" else 1180.0)
+        )
+        gl_attn_ms = gl_kv_bytes / (gl_eff_bw * 1e6) + 0.32
+    else:
+        gl_attn_ms = 0.0
     kv_attn_ms = sw_attn_ms + gl_attn_ms
 
-    # 5. LM Head (only runs on bs_rep final tokens per step, NOT all B_tree prompt
-    # tokens!)
-    # Silicon-measured curves: TP=2 BF16=470..693 us, T8=268..352 us; TP=1
-    # BF16=934..1427 us, T8=583..731 us
+    # 5. LM Head (only runs on bs_rep final tokens per step)
     lm_w_bytes = (model.embed_and_head_bytes / tenancy.tp_dense) * (
         (5.89 / 16.0) if tenancy.lm_head_codec == "lm_head_bs_lt8_v1" else 1.0
     )
     lm_head_ms = (
         max(
             lm_w_bytes / (1350.0 * 1e6),
-            (bs_rep * 2.0 * 262144.0 * h_dim / tenancy.tp_dense) / (300.0 * 1e9),
+            (bs_rep * 2.0 * float(model.vocab_size) * h_dim / tenancy.tp_dense)
+            / (300.0 * 1e9),
         )
         + 0.08
     )
 
     # 6. Derived Collective Latency directly from P1 type_check_graph!
-    payload_bytes = m_tokens * h_dim * 2  # BF16 activation [m_tokens, 2816]
+    payload_bytes = m_tokens * h_dim * 2
     comm_us = 0.0
     coll_count = 0
     for layer_cnt, edge_map in (
@@ -726,28 +774,29 @@ def _estimate_regime_metrics(
         comm_us += layer_cnt * layer_comm_us
         coll_count += layer_cnt * layer_colls
 
-    # Add TP=2 lm_head vocab gather if tp_dense > 1 (small: top-k / logprob gather)
+    # Add TP lm_head vocab gather if tp_dense > 1
     if tenancy.tp_dense > 1:
         tp_ax = mesh.axis(assign.tp_axes[0])
-        comm_us += tp_ax.latency_us + (bs_rep * 262144 * 2 / tenancy.tp_dense) / (
-            tp_ax.bw_gBps * 1e3
-        )
+        comm_us += tp_ax.latency_us + (
+            bs_rep * model.vocab_size * 2 / tenancy.tp_dense
+        ) / (tp_ax.bw_gBps * 1e3)
         coll_count += 1
 
     comm_ms = comm_us / 1000.0 + (0.66 if ag_rs_dp else 0.0)
-    # Base framework/scheduler/sampling overhead (0.75 ms)
-    # Note: for continued prefill (query_tokens_per_seq > 1), prefill attention +
-    # chunking adds quadratic QK compute
     cprefill_extra_ms = 0.0
     if regime.query_tokens_per_seq > 1:
-        # Extra Q*K^T & P*V TC compute + prefix-cache lookup overhead (~3.5 ms base +
-        # FLOPs)
         qk_flops = (
             bs_rep
             * regime.query_tokens_per_seq
             * (
-                model.num_sliding_layers * 16 * 256 * eff_sw_len
-                + model.num_global_layers * 16 * 512 * regime.ctx_len
+                model.num_sliding_layers
+                * model.num_heads
+                * model.sliding_head_dim
+                * eff_sw_len
+                + model.num_global_layers
+                * model.num_heads
+                * model.global_head_dim
+                * regime.ctx_len
             )
             * 4.0
             / (tenancy.tp_dense * tenancy.cp_size)
@@ -789,12 +838,8 @@ def solve_cluster_plans(
     regimes: tuple[WorkloadRegime, ...],
     *,
     quality_contract: QualityBudgetContract | None = None,
-    sliding_kv_candidates: tuple[str, ...] = ("kv_fp8_v1", "sw_had6_v1", "sw_had4_v1"),
-    global_kv_candidates: tuple[str, ...] = (
-        "keqv_had6_v1",
-        "keqv_bs46_v1",
-        "keqv_kalomaze_v1",
-    ),
+    sliding_kv_candidates: tuple[str, ...] | None = None,
+    global_kv_candidates: tuple[str, ...] | None = None,
     lm_head_candidates: tuple[str, ...] = ("bf16", "lm_head_bs_lt8_v1"),
     wire_codec_candidates: tuple[str, ...] = (
         "bf16",
@@ -809,9 +854,51 @@ def solve_cluster_plans(
         raise ValueError("regimes must be non-empty")
     capabilities = capabilities or RuntimeCapabilityMatrix()
     q_contract = quality_contract or QualityBudgetContract()
-    cand_assigns = (
-        assignments if assignments is not None else enumerate_axis_assignments(mesh)
-    )
+    if sliding_kv_candidates is None:
+        sliding_kv_candidates = (
+            ("kv_fp8_v1", "sw_had6_v1", "sw_had4_v1")
+            if model.num_sliding_layers > 0
+            else ("bf16",)
+        )
+    if global_kv_candidates is None:
+        global_kv_candidates = (
+            ("keqv_had6_v1", "keqv_bs46_v1", "keqv_kalomaze_v1")
+            if model.global_k_eq_v
+            else ("kv_fp8_v1", "bf16")
+        )
+    if assignments is not None:
+        cand_assigns = assignments
+    else:
+        raw_assigns = enumerate_axis_assignments(mesh)
+        if model.expert_moe_bytes > 0:
+            cand_assigns = raw_assigns
+        else:
+            seen: set[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = set()
+            dense_assigns: list[AxisAssignment] = []
+            for a in raw_assigns:
+                key = (a.tp_axes, a.cp_axes, a.dp_axes)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if a.ep_axes:
+                    tp_n = mesh.group_size(a.tp_axes)
+                    cp_n = mesh.group_size(a.cp_axes)
+                    dp_n = mesh.group_size(a.dp_axes)
+                    parts = []
+                    if dp_n > 1:
+                        parts.append(f"DP{dp_n}")
+                    parts.append(f"TP{tp_n}")
+                    if cp_n > 1:
+                        parts.append(f"CP{cp_n}")
+                    parts.append("EP1")
+                    dense_assigns.append(
+                        AxisAssignment(
+                            "_".join(parts), a.tp_axes, (), a.cp_axes, a.dp_axes
+                        )
+                    )
+                else:
+                    dense_assigns.append(a)
+            cand_assigns = tuple(dense_assigns)
     feasible: list[ClusterPlan] = []
 
     for assign in cand_assigns:
@@ -833,7 +920,13 @@ def solve_cluster_plans(
                     ((r.batch_seqs + dp_sz - 1) // dp_sz) * r.query_tokens_per_seq
                     for r in regimes
                 )
-                workspace = ipc_peer_workspace(rows, ep_sz, wr_c)
+                workspace = ipc_peer_workspace(
+                    rows,
+                    ep_sz,
+                    wr_c,
+                    hidden=model.hidden_size,
+                    top_k=model.moe_topk,
+                )
             for sw_c, gl_c, hd_c in product(
                 sliding_kv_candidates, global_kv_candidates, lm_head_candidates
             ):
@@ -862,10 +955,10 @@ def solve_cluster_plans(
                     continue
 
                 sw_g = build_typed_layer_graph(
-                    assign, tenancy, wr_c, is_global_layer=False
+                    assign, tenancy, wr_c, is_global_layer=False, model=model
                 )
                 gl_g = build_typed_layer_graph(
-                    assign, tenancy, wr_c, is_global_layer=True
+                    assign, tenancy, wr_c, is_global_layer=True, model=model
                 )
                 sw_rw = run_weak_bisim_rewrites(sw_g, mesh)
                 gl_rw = run_weak_bisim_rewrites(gl_g, mesh)
@@ -943,6 +1036,7 @@ def solve_cluster_plans(
                     weighted_objective_ms=obj_ms,
                     witnesses=witnesses,
                     capabilities=capabilities,
+                    model_spec=model,
                 )
                 feasible.append(plan)
 
