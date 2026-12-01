@@ -3021,7 +3021,10 @@ def compile_inkling2_mtp_drafter(
         if weight_codec is None
         else ("" if isinstance(weight_codec, (StorageCodec, CodecExpr)) else str(weight_codec).strip().lower())
     )
-    use_algebra = isinstance(weight_codec, CodecExpr) or raw_wc in ("", "auto", "algebra", "blocksplit")
+    use_algebra = isinstance(weight_codec, CodecExpr) or (
+        not isinstance(weight_codec, StorageCodec)
+        and raw_wc in ("", "auto", "algebra", "blocksplit")
+    )
     layer_codecs: dict[str, Any] = {}
     codec_exprs: dict[str, Any] = {}
     codec_sel: AS5CodecSelection | None = None
