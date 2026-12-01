@@ -38,6 +38,14 @@ from .codec_registry import (
     NoFeasiblePlanError,
     OrthoBasis,
 )
+from .hardware_model import (
+    ClusterGraph,
+    HwOperand,
+    M5_ULTRA_NODE,
+    NodeArch,
+    RTX_5090_NODE,
+    get_node_arch,
+)
 from .push_mode_solver import M5_ULTRA, HardwareProfile
 from .topology import DirectedLink, TopologyGraph
 
@@ -83,6 +91,7 @@ class DeviceMesh:
     )
     hardware_profile: HardwareProfile | None = None
     rank_shares: tuple[float, ...] | None = None
+    node_archs: tuple[NodeArch, ...] | None = None
 
     def __post_init__(self):
         if self.rank_shares is not None and (
@@ -90,6 +99,123 @@ class DeviceMesh:
             or any(not math.isfinite(s) or s <= 0 for s in self.rank_shares)
         ):
             raise ValueError("rank_shares requires one positive finite weight per rank")
+        if self.node_archs is not None and len(self.node_archs) != self.world_size:
+            raise ValueError(
+                f"node_archs length ({len(self.node_archs)}) != world_size ({self.world_size})"
+            )
+
+    def rank_node_arch(self, rank: int) -> NodeArch:
+        """Return the concrete ``NodeArch`` of ``rank`` (heterogeneous-safe)."""
+        if self.node_archs is not None:
+            return self.node_archs[rank]
+        if self.hardware_profile is not None and self.hardware_profile.node_arch is not None:
+            return self.hardware_profile.node_arch
+        return RTX_5090_NODE if self.hbm_bw_gBps >= 1200.0 else M5_ULTRA_NODE
+
+    def rank_vram_bytes(self, rank: int) -> int:
+        if self.node_archs is not None:
+            return self.node_archs[rank].total_dram_bytes
+        return self.vram_bytes_per_rank
+
+    def rank_bw_gbs(self, rank: int) -> float:
+        if self.node_archs is not None:
+            return self.node_archs[rank].total_dram_bw_gbs
+        return self.hbm_bw_gBps
+
+    @property
+    def is_heterogeneous(self) -> bool:
+        if self.node_archs is None:
+            return False
+        return len({n.sku_id for n in self.node_archs}) > 1
+
+    def to_cluster_graph(self) -> ClusterGraph:
+        """Lift this ``DeviceMesh`` into a full heterogeneous ``ClusterGraph``."""
+        topo = self.topology
+        if topo is None:
+            ids = tuple(range(self.world_size))
+            topo = TopologyGraph(ids, [])
+        else:
+            ids = topo.nodes
+        nodes = tuple((nid, self.rank_node_arch(i)) for i, nid in enumerate(ids))
+        return ClusterGraph(nodes, topo)
+
+    def with_updated_links(self, links: tuple[DirectedLink, ...] | list[DirectedLink]) -> DeviceMesh:
+        """Re-evaluate mesh against a fresh runtime topology snapshot between calls."""
+        topo = self.topology
+        ids = topo.nodes if topo is not None else tuple(range(self.world_size))
+        new_topo = TopologyGraph(ids, list(links))
+        return replace(self, topology=new_topo)
+
+    @classmethod
+    def from_cluster_graph(
+        cls,
+        cluster: ClusterGraph,
+        *,
+        shares: Mapping[Any, float] | tuple[float, ...] | None = None,
+        vram_utilization: float = 0.88,
+        domain: str | None = None,
+    ) -> DeviceMesh:
+        """Construct a heterogeneous ``DeviceMesh`` directly from a ``ClusterGraph``.
+
+        Supports mixed SKUs (e.g. M5 Ultra + M5 Max + M4 Pro on the same mesh)
+        and preserves full per-rank ``NodeArch`` capabilities alongside the
+        runtime-evaluable asymmetric ``TopologyGraph``.
+        """
+        ids = cluster.node_ids
+        archs = tuple(cluster.node_arch(nid) for nid in ids)
+        eff_domain = domain or (
+            "inter_node_fabric"
+            if any(a.backend == "cuda_sm120" for a in archs)
+            else "tb5_rdma"
+        )
+        # Discover tight clusters if uniform size, otherwise keep full graph axis.
+        tight = cluster.discover_tight_subgroups()
+        tight_sizes = {len(g) for g in tight}
+        axes: list[MeshAxis] = []
+        if len(tight) > 1 and len(tight_sizes) == 1 and next(iter(tight_sizes)) > 1:
+            g_sz = next(iter(tight_sizes))
+            intra_bw = min(
+                cluster.induced_subgraph(g).topology.bottleneck_rate_gbs(g)
+                for g in tight
+            )
+            intra_lat = max(cluster.subgroup_diameter_us(g) for g in tight)
+            outer_bw = cluster.topology.bottleneck_rate_gbs(ids)
+            outer_lat = cluster.subgroup_diameter_us(ids)
+            axes.append(MeshAxis("node", len(tight), eff_domain, max(outer_bw, 0.1), outer_lat))
+            axes.append(MeshAxis("local", g_sz, "intra_node_pcie" if eff_domain == "inter_node_fabric" else "tb5_rdma", max(intra_bw, 0.1), intra_lat))
+        else:
+            bw = cluster.topology.bottleneck_rate_gbs(ids)
+            lat = cluster.subgroup_diameter_us(ids) + max(a.launch_alpha_us for a in archs)
+            axes.append(MeshAxis("node", len(ids), eff_domain, max(bw, 0.1), lat))
+
+        if isinstance(shares, Mapping):
+            share_tuple: tuple[float, ...] | None = tuple(float(shares[nid]) for nid in ids)
+        elif shares is not None:
+            share_tuple = tuple(float(s) for s in shares)
+        else:
+            share_tuple = None
+
+        min_vram = int(min(a.total_dram_bytes for a in archs) * vram_utilization)
+        min_bw = min(a.total_dram_bw_gbs for a in archs)
+        min_f16 = min(a.mma_tflops(HwOperand.BF16) or a.alu_f32_tflops for a in archs)
+        min_i8 = min(a.mma_tflops(HwOperand.I8) for a in archs)
+        min_alu = min(a.alu_f32_tflops for a in archs)
+        peaks = [
+            (ExecCodomain.MPP_F16, round(min_f16, 2)),
+            (ExecCodomain.SIMD_GEMV, round(min_alu, 2)),
+        ]
+        if min_i8 > 0.0:
+            peaks.append((ExecCodomain.MPP_I8, round(min_i8, 2)))
+        return cls(
+            axes=tuple(axes),
+            topology=cluster.topology,
+            vram_bytes_per_rank=min_vram,
+            hbm_bw_gBps=min_bw,
+            peak_tflops=tuple(peaks),
+            hardware_profile=HardwareProfile.from_node_arch(archs[0]),
+            rank_shares=share_tuple,
+            node_archs=archs,
+        )
 
     def _rank_groups(self, axes):
         groups = {}
@@ -294,11 +420,18 @@ class DeviceMesh:
                 )
             )
         usable_bytes = int(total_vram_gib * (1024**3) * gpu_memory_utilization)
+        world = nodes * gpus_per_node
         return cls(
             axes=tuple(axes),
             topology=topo,
             vram_bytes_per_rank=usable_bytes,
-            hbm_bw_gBps=1790.0,
+            hbm_bw_gBps=RTX_5090_NODE.total_dram_bw_gbs,
+            peak_tflops=(
+                (ExecCodomain.MPP_F16, round(RTX_5090_NODE.mma_tflops(HwOperand.BF16), 2)),
+                (ExecCodomain.MPP_I8, round(RTX_5090_NODE.mma_tflops(HwOperand.I8), 2)),
+                (ExecCodomain.SIMD_GEMV, round(RTX_5090_NODE.alu_f32_tflops, 2)),
+            ),
+            node_archs=tuple(RTX_5090_NODE for _ in range(world)),
         )
 
 

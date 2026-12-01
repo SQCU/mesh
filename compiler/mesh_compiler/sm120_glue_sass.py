@@ -67,8 +67,27 @@ from .sm120_isa import (
     insn_umov_imm,
 )
 
-GLUE_THREADS_PER_CTA = 128  # 4 warps
-GLUE_MAX_H = 8192
+from .hardware_model import NodeArch, RTX_5090_NODE, get_node_arch
+
+
+def glue_max_h_for_node(
+    node_arch: str | NodeArch = RTX_5090_NODE,
+    *,
+    buffers_in_smem: int = 2,
+    header_bytes: int = 64,
+) -> int:
+    """Derive max hidden dimension H fitting ``buffers_in_smem`` BF16 rows in CU SRAM."""
+    node = get_node_arch(node_arch)
+    cu = node.primary_cu
+    usable = max(0, cu.sram_per_cta(2) - header_bytes)
+    raw_h = usable // max(1, buffers_in_smem * 2)
+    aligned_h = (raw_h // 64) * 64
+    isa_cap = 8192 if node.backend == "cuda_sm120" else aligned_h
+    return min(aligned_h, isa_cap)
+
+
+GLUE_THREADS_PER_CTA = 4 * RTX_5090_NODE.primary_cu.warp_size  # 4 warps
+GLUE_MAX_H = glue_max_h_for_node(RTX_5090_NODE)
 
 
 def post_ffn_chain_smem_bytes(h_dim: int) -> int:

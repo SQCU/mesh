@@ -50,6 +50,7 @@ from .compiled_plan import (
     WorkspaceSlotSpec,
     build_compiled_op_plan,
 )
+from .hardware_model import NodeArch, RTX_5090_NODE, derive_split_k, get_node_arch
 from .numerics_ir import (
     MG_BUF_TRANSIENT,
     MG_DTYPE_BF16,
@@ -619,37 +620,33 @@ def select_keqv_num_splits(
     max_splits: int = 64,
     *,
     num_kv_heads: int | None = None,
+    node_arch: str | NodeArch = RTX_5090_NODE,
+    target_waves: int = 3,
 ) -> int:
-    """Select power-of-2 split-K factor matching SM120 (170 SMs) occupancy."""
+    """Select power-of-2 split-K factor functionally from ``node_arch.total_cus``.
+
+    Replaces the hardcoded 170-SM occupancy ladder: works uniformly across
+    RTX 5090 (170 SMs), M5 Ultra (2x40 CUs), M5 Max (40 CUs), M4 Pro (20 CUs),
+    and any future accelerator registered in ``NODE_REGISTRY``.
+    """
     if num_tokens <= 0 or num_heads <= 0 or max_seq_len <= 512 or max_splits <= 1:
         return 1
-
+    node = get_node_arch(node_arch)
     eff_kv = (
         max(1, int(num_kv_heads))
         if num_kv_heads is not None
         else max(1, (int(num_heads) + 7) // 8)
     )
     base_ctas = int(num_tokens) * eff_kv
-    if base_ctas > 256:
-        return 1
-
-    if num_tokens <= 2:
-        desired = 64
-    elif num_tokens <= 8:
-        desired = 32
-    elif num_tokens <= 32:
-        desired = 16
-    elif num_tokens <= 64:
-        desired = 8
-    elif num_tokens <= 128:
-        desired = 4
-    else:
-        desired = _next_pow2((512 + base_ctas - 1) // base_ctas)
-
-    # Cap by useful 16-token WMMA tiles and caller/workspace budget.
-    tile_cap = _prev_pow2(max(1, (int(max_seq_len) + 15) // 16))
-    budget_cap = _prev_pow2(int(max_splits))
-    return max(1, min(desired, tile_cap, budget_cap))
+    return derive_split_k(
+        node,
+        base_ctas=base_ctas,
+        seq_len=int(max_seq_len),
+        tile_k=16,
+        max_splits=int(max_splits),
+        target_waves=target_waves,
+        min_seq_for_split=512,
+    )
 
 
 def build_keqv_had6_compiled_plan(

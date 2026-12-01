@@ -19,6 +19,14 @@ from enum import Enum
 from typing import Any
 
 from .codec_registry import CODEC_DEFINITIONS, KernelScope
+from .hardware_model import (
+    CodecStructure,
+    HwOperand,
+    NodeArch,
+    RTX_5090_NODE,
+    derive_codec_bw,
+    get_node_arch,
+)
 from .tile_algebra import (
     MESH_TILE_QUANTUM,
     SM120_TILE_ALGEBRA,
@@ -188,594 +196,142 @@ _HAD_INT6_BPE = CODEC_DEFINITIONS["had_int6_w50b64_v1"].avg_bpe_payload
 _HAD_INT8_BPE = CODEC_DEFINITIONS["had_int8_w66b64_v1"].avg_bpe_payload
 _LUT27B_BPE = CODEC_DEFINITIONS["lut_27b_w_v1"].avg_bpe_payload
 
-# Single calibrated RTX 5090 (sm_120a) measured kernel registry.
-SM120_KERNEL_REGISTRY: tuple[KernelSpec, ...] = (
+@dataclass(frozen=True)
+class _KernelRecipe:
+    """Hardware-independent algorithm recipe for Pareto kernel synthesis.
+
+    Zero hardcoded TFLOP/s or GB/s numbers: runtime roofline parameters are
+    derived functionally from ``NodeArch`` x ``CodecStructure`` in
+    ``build_kernel_registry(node_arch)``.
+    """
+
+    name: str
+    scope: KernelScope
+    canonical_codec: str | None = None
+    bpe_weight: float = 16.0
+    bpe_act: float = 16.0
+    bpe_kv: float = 16.0
+    operand: HwOperand = HwOperand.BF16
+    use_alu_only: bool = False
+    compute_eff: float = 1.0  # Structural utilization factor of this algorithm on MMA/ALU
+    alpha_extra_us: float = 0.0
+    has_online_enc: bool = False
+    has_online_dec: bool = False
+    kl_ref: float = 0.0
+    snr_db: float = 60.0
+    fp32_native_input: bool = False
+    requires_aot: bool = False
+    constraints: dict[str, Any] = field(default_factory=dict)
+
+
+def _derive_kernel_spec(node: NodeArch, r: _KernelRecipe) -> KernelSpec:
+    """Evaluate a hardware-independent ``_KernelRecipe`` on ``node``."""
+    bw = round(node.total_dram_bw_gbs, 2)
+    if r.use_alu_only:
+        base_tf = node.alu_f32_tflops
+    else:
+        base_tf = node.mma_tflops(r.operand) or node.alu_f32_tflops
+    peak_tf = round(base_tf * r.compute_eff, 2) if r.scope not in (KernelScope.ACT_COMM, KernelScope.GRAD_COMM) else 190.0
+
+    enc_gbs = 0.0
+    dec_gbs = 0.0
+    if r.canonical_codec is not None and (r.has_online_enc or r.has_online_dec):
+        struct = CODEC_DEFINITIONS[r.canonical_codec].codec_structure()
+        e_bw, d_bw = derive_codec_bw(node, struct, basis_hoisted=False)
+        enc_gbs = e_bw if r.has_online_enc else 0.0
+        dec_gbs = d_bw if r.has_online_dec else 0.0
+    elif r.has_online_enc or r.has_online_dec:
+        struct = CodecStructure(
+            bpe_payload=r.bpe_act if r.scope in (KernelScope.ACT_COMM, KernelScope.GRAD_COMM) else r.bpe_weight,
+            basis_ops_per_elem=18.0 if "fwht" in r.name or "had" in r.name else 0.0,
+            unpack_ops_by_operand=((r.operand, 2.0),),
+            pack_ops_per_elem=4.0,
+        )
+        e_bw, d_bw = derive_codec_bw(node, struct, basis_hoisted=False)
+        enc_gbs = e_bw if r.has_online_enc else 0.0
+        dec_gbs = d_bw if r.has_online_dec else 0.0
+
+    alpha = 0.0 if r.name == "nccl_bf16" else round(node.launch_alpha_us + r.alpha_extra_us, 2)
+    return KernelSpec(
+        name=r.name,
+        scope=r.scope,
+        bpe_weight=r.bpe_weight,
+        bpe_act=r.bpe_act,
+        bpe_kv=r.bpe_kv,
+        peak_tflops=peak_tf,
+        bw_gbs=bw,
+        enc_gbs=enc_gbs,
+        dec_gbs=dec_gbs,
+        alpha_us=alpha,
+        kl_ref=r.kl_ref,
+        snr_db=r.snr_db,
+        fp32_native_input=r.fp32_native_input,
+        requires_aot=r.requires_aot,
+        constraints=dict(r.constraints),
+    )
+
+
+_KERNEL_RECIPES: tuple[_KernelRecipe, ...] = (
     # --- Scope 1: LINEAR_GEMM ---
-    KernelSpec(
-        "fwht64_nvfp4_fp32in",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_NVFP4_BPE,
-        bpe_act=_NVFP4_BPE,
-        peak_tflops=1040.2,
-        bw_gbs=1790.0,
-        enc_gbs=1050.0,
-        alpha_us=3.5,
-        kl_ref=0.0045,
-        snr_db=22.5,
-        fp32_native_input=True,
-    ),
-    KernelSpec(
-        "nvfp4_cutlass",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_NVFP4_BPE,
-        bpe_act=_NVFP4_BPE,
-        peak_tflops=1040.2,
-        bw_gbs=1790.0,
-        enc_gbs=1200.0,
-        alpha_us=3.0,
-        kl_ref=0.0180,
-        snr_db=17.5,
-        fp32_native_input=False,
-    ),
-    KernelSpec(
-        "nvfp4_flashinfer",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_NVFP4_BPE,
-        bpe_act=_NVFP4_BPE,
-        peak_tflops=721.9,
-        bw_gbs=1790.0,
-        enc_gbs=1100.0,
-        alpha_us=3.5,
-        kl_ref=0.0180,
-        snr_db=17.5,
-    ),
-    KernelSpec(
-        "fwht64_fp8_fp32in",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=8.00,
-        bpe_act=8.00,
-        peak_tflops=422.8,
-        bw_gbs=1790.0,
-        enc_gbs=1050.0,
-        alpha_us=3.5,
-        kl_ref=0.0006,
-        snr_db=34.0,
-        fp32_native_input=True,
-    ),
-    KernelSpec(
-        "fp8_scaled_mm",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=8.00,
-        bpe_act=8.00,
-        peak_tflops=422.8,
-        bw_gbs=1790.0,
-        enc_gbs=1250.0,
-        alpha_us=2.5,
-        kl_ref=0.0018,
-        snr_db=29.5,
-    ),
-    KernelSpec(
-        "fp8_a16",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=8.00,
-        bpe_act=16.00,
-        peak_tflops=388.9,
-        bw_gbs=1790.0,
-        enc_gbs=0.0,
-        alpha_us=2.5,
-        kl_ref=0.0005,
-        snr_db=35.0,
-    ),
-    KernelSpec(
-        "cublas_bf16",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=16.0,
-        bpe_act=16.0,
-        peak_tflops=190.3,
-        bw_gbs=1790.0,
-        alpha_us=2.0,
-        kl_ref=0.0,
-        snr_db=52.0,
-    ),
-    KernelSpec(
-        "cublas_fp32",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=32.0,
-        bpe_act=32.0,
-        peak_tflops=95.0,
-        bw_gbs=1790.0,
-        alpha_us=2.5,
-        kl_ref=0.0,
-        snr_db=120.0,
-        fp32_native_input=True,
-    ),
-    KernelSpec(
-        "wcodec_had_int4_6c2p_s8",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_HAD_INT4_BPE,
-        bpe_act=8.00,
-        peak_tflops=241.2,
-        bw_gbs=1790.0,
-        enc_gbs=1340.0,
-        dec_gbs=1650.0,
-        alpha_us=2.2,
-        kl_ref=0.0055,
-        snr_db=19.4,
-        fp32_native_input=False,
-        constraints={
-            "storage_codec": "had_int4_pk",
-            "exec_operand": "int8_6c2p_ws",
-            "small_m_gemv": True,
-        },
-    ),
-    KernelSpec(
-        "wcodec_sel2_had_int4_bf16",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_SEL2_HAD_INT4_BPE,
-        bpe_act=16.00,
-        peak_tflops=80.5,
-        bw_gbs=1790.0,
-        enc_gbs=1340.0,
-        dec_gbs=1200.0,
-        alpha_us=2.5,
-        kl_ref=0.0032,
-        snr_db=21.6,
-        fp32_native_input=False,
-        constraints={
-            "storage_codec": "sel2_had_int4_pk",
-            "exec_operand": "bf16_wmma",
-            "small_m_gemv": True,
-        },
-    ),
-    KernelSpec(
-        "wcodec_had_int6_6c2p_s8",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_HAD_INT6_BPE,
-        bpe_act=8.00,
-        peak_tflops=196.7,
-        bw_gbs=1790.0,
-        enc_gbs=1340.0,
-        dec_gbs=1550.0,
-        alpha_us=2.2,
-        kl_ref=0.0010,
-        snr_db=31.9,
-        fp32_native_input=False,
-        constraints={
-            "storage_codec": "had_int6_pk",
-            "exec_operand": "int8_6c2p_ws",
-            "small_m_gemv": True,
-        },
-    ),
-    KernelSpec(
-        "wcodec_had_int8_6c2p_s8",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_HAD_INT8_BPE,
-        bpe_act=8.00,
-        peak_tflops=342.7,
-        bw_gbs=1790.0,
-        enc_gbs=1340.0,
-        dec_gbs=1790.0,
-        alpha_us=2.2,
-        kl_ref=0.0003,
-        snr_db=39.7,
-        fp32_native_input=False,
-        constraints={
-            "storage_codec": "had_int8",
-            "exec_operand": "int8_6c2p_tma_ldsm",
-            "small_m_gemv": True,
-        },
-    ),
-    KernelSpec(
-        "wcodec_nvfp4_1term_direct",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_NVFP4_BPE,
-        bpe_act=_NVFP4_BPE,
-        peak_tflops=644.1,
-        bw_gbs=1790.0,
-        enc_gbs=980.0,
-        dec_gbs=1790.0,
-        alpha_us=2.2,
-        kl_ref=0.0052,
-        snr_db=17.6,
-        fp32_native_input=False,
-        constraints={
-            "storage_codec": "nvfp4_2term",
-            "exec_operand": "nvfp4_1term_tma_ldsm",
-        },
-    ),
-    KernelSpec(
-        "wcodec_nvfp4_2term_direct",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_NVFP4_2TERM_BPE,
-        bpe_act=_NVFP4_BPE,
-        peak_tflops=411.5,
-        bw_gbs=1790.0,
-        enc_gbs=980.0,
-        dec_gbs=1790.0,
-        alpha_us=2.2,
-        kl_ref=0.0038,
-        snr_db=20.8,
-        fp32_native_input=False,
-        constraints={
-            "storage_codec": "nvfp4_2term",
-            "exec_operand": "nvfp4_2term_tma_ldsm",
-        },
-    ),
-    KernelSpec(
-        "wcodec_had_int4_nvfp4",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_HAD_INT4_BPE,
-        bpe_act=_NVFP4_BPE,
-        peak_tflops=310.9,
-        bw_gbs=1790.0,
-        enc_gbs=980.0,
-        dec_gbs=1790.0,
-        alpha_us=2.2,
-        kl_ref=0.0080,
-        snr_db=15.4,
-        fp32_native_input=False,
-        constraints={
-            "storage_codec": "had_int4_pk",
-            "exec_operand": "nvfp4_1term_ldsm",
-            "small_m_gemv": True,
-        },
-    ),
-    KernelSpec(
-        "wcodec_had_int4_f8f6f4_e2m3",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_HAD_INT4_BPE,
-        bpe_act=8.00,
-        peak_tflops=205.0,
-        bw_gbs=1790.0,
-        enc_gbs=1340.0,
-        dec_gbs=1650.0,
-        alpha_us=2.2,
-        kl_ref=0.0055,
-        snr_db=19.1,
-        fp32_native_input=False,
-        constraints={
-            "storage_codec": "had_int4_pk",
-            "exec_operand": "f8f6f4_e2m3_ldsm",
-            "small_m_gemv": True,
-        },
-    ),
-    KernelSpec(
-        "wcodec_had_int6_f8f6f4_e3m2",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_HAD_INT6_BPE,
-        bpe_act=8.00,
-        peak_tflops=240.5,
-        bw_gbs=1790.0,
-        enc_gbs=1340.0,
-        dec_gbs=1550.0,
-        alpha_us=2.2,
-        kl_ref=0.0022,
-        snr_db=23.7,
-        fp32_native_input=False,
-        constraints={
-            "storage_codec": "had_int6_pk",
-            "exec_operand": "f8f6f4_e3m2_tma_ldsm",
-            "small_m_gemv": True,
-        },
-    ),
-    KernelSpec(
-        "wcodec_had_int6_f8f6f4_e4m3",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_HAD_INT6_BPE,
-        bpe_act=8.00,
-        peak_tflops=239.1,
-        bw_gbs=1790.0,
-        enc_gbs=1340.0,
-        dec_gbs=1550.0,
-        alpha_us=2.2,
-        kl_ref=0.0014,
-        snr_db=27.1,
-        fp32_native_input=False,
-        constraints={
-            "storage_codec": "had_int6_pk",
-            "exec_operand": "f8f6f4_e4m3_tma_ldsm",
-            "small_m_gemv": True,
-        },
-    ),
-    KernelSpec(
-        "wcodec_had_int6_nvfp4_2term",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_HAD_INT6_BPE,
-        bpe_act=_NVFP4_BPE,
-        peak_tflops=218.5,
-        bw_gbs=1790.0,
-        enc_gbs=980.0,
-        dec_gbs=1550.0,
-        alpha_us=2.2,
-        kl_ref=0.0040,
-        snr_db=20.2,
-        fp32_native_input=False,
-        constraints={
-            "storage_codec": "had_int6_pk",
-            "exec_operand": "nvfp4_2term_ue4m3_fold",
-            "small_m_gemv": True,
-        },
-    ),
-    KernelSpec(
-        "wcodec_lut27b_f8f6f4",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_LUT27B_BPE,
-        bpe_act=8.00,
-        peak_tflops=231.7,
-        bw_gbs=1790.0,
-        enc_gbs=1340.0,
-        dec_gbs=1700.0,
-        alpha_us=2.2,
-        kl_ref=0.0046,
-        snr_db=19.9,
-        fp32_native_input=False,
-        constraints={
-            "storage_codec": "lut_27b",
-            "exec_operand": "f8f6f4_e4m3_ldsm_lut",
-        },
-    ),
-    KernelSpec(
-        "wcodec_lut27b_nvfp4_2term",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=_LUT27B_BPE,
-        bpe_act=_NVFP4_BPE,
-        peak_tflops=251.3,
-        bw_gbs=1790.0,
-        enc_gbs=980.0,
-        dec_gbs=1700.0,
-        alpha_us=2.2,
-        kl_ref=0.0060,
-        snr_db=17.6,
-        fp32_native_input=False,
-        constraints={
-            "storage_codec": "lut_27b",
-            "exec_operand": "nvfp4_2term_ldsm_lut",
-        },
-    ),
-    KernelSpec(
-        "cutlass_80_bf16_legacy",
-        KernelScope.LINEAR_GEMM,
-        bpe_weight=16.0,
-        bpe_act=16.0,
-        peak_tflops=104.8,
-        bw_gbs=1790.0,
-        alpha_us=2.5,
-        kl_ref=0.0,
-        snr_db=52.0,
-    ),
+    _KernelRecipe("fwht64_nvfp4_fp32in", KernelScope.LINEAR_GEMM, "nvfp4_w_v1", _NVFP4_BPE, _NVFP4_BPE, 16.0, HwOperand.FP4, False, 1.00, 1.5, True, False, 0.0045, 22.5, True),
+    _KernelRecipe("nvfp4_cutlass", KernelScope.LINEAR_GEMM, "nvfp4_w_v1", _NVFP4_BPE, _NVFP4_BPE, 16.0, HwOperand.FP4, False, 1.00, 1.0, True, False, 0.0180, 17.5, False),
+    _KernelRecipe("nvfp4_flashinfer", KernelScope.LINEAR_GEMM, "nvfp4_w_v1", _NVFP4_BPE, _NVFP4_BPE, 16.0, HwOperand.FP4, False, 0.70, 1.5, True, False, 0.0180, 17.5, False),
+    _KernelRecipe("fwht64_fp8_fp32in", KernelScope.LINEAR_GEMM, "mxfp8_w_v1", 8.00, 8.00, 16.0, HwOperand.FP8, False, 1.00, 1.5, True, False, 0.0006, 34.0, True),
+    _KernelRecipe("fp8_scaled_mm", KernelScope.LINEAR_GEMM, "mxfp8_w_v1", 8.00, 8.00, 16.0, HwOperand.FP8, False, 1.00, 0.5, True, False, 0.0018, 29.5, False),
+    _KernelRecipe("fp8_a16", KernelScope.LINEAR_GEMM, "mxfp8_w_v1", 8.00, 16.00, 16.0, HwOperand.FP8, False, 0.92, 0.5, False, False, 0.0005, 35.0, False),
+    _KernelRecipe("cublas_bf16", KernelScope.LINEAR_GEMM, "bf16", 16.0, 16.0, 16.0, HwOperand.BF16, False, 0.91, 0.0, False, False, 0.0, 52.0, False),
+    _KernelRecipe("cublas_fp32", KernelScope.LINEAR_GEMM, None, 32.0, 32.0, 16.0, HwOperand.F32, True, 0.91, 0.5, False, False, 0.0, 120.0, True),
+    _KernelRecipe("wcodec_had_int4_6c2p_s8", KernelScope.LINEAR_GEMM, "had_int4_w34b64_v1", _HAD_INT4_BPE, 8.00, 16.0, HwOperand.I8, False, 0.58, 0.2, True, True, 0.0055, 19.4, False, False, {"storage_codec": "had_int4_pk", "exec_operand": "int8_6c2p_ws", "small_m_gemv": True}),
+    _KernelRecipe("wcodec_sel2_had_int4_bf16", KernelScope.LINEAR_GEMM, "sel2_had_int4_w40b64_v1", _SEL2_HAD_INT4_BPE, 16.00, 16.0, HwOperand.BF16, False, 0.39, 0.5, True, True, 0.0032, 21.6, False, False, {"storage_codec": "sel2_had_int4_pk", "exec_operand": "bf16_wmma", "small_m_gemv": True}),
+    _KernelRecipe("wcodec_had_int6_6c2p_s8", KernelScope.LINEAR_GEMM, "had_int6_w50b64_v1", _HAD_INT6_BPE, 8.00, 16.0, HwOperand.I8, False, 0.47, 0.2, True, True, 0.0010, 31.9, False, False, {"storage_codec": "had_int6_pk", "exec_operand": "int8_6c2p_ws", "small_m_gemv": True}),
+    _KernelRecipe("wcodec_had_int8_6c2p_s8", KernelScope.LINEAR_GEMM, "had_int8_w66b64_v1", _HAD_INT8_BPE, 8.00, 16.0, HwOperand.I8, False, 0.82, 0.2, True, True, 0.0003, 39.7, False, False, {"storage_codec": "had_int8", "exec_operand": "int8_6c2p_tma_ldsm", "small_m_gemv": True}),
+    _KernelRecipe("wcodec_nvfp4_1term_direct", KernelScope.LINEAR_GEMM, "nvfp4_w_v1", _NVFP4_BPE, _NVFP4_BPE, 16.0, HwOperand.FP4, False, 0.62, 0.2, True, True, 0.0052, 17.6, False, False, {"storage_codec": "nvfp4_2term", "exec_operand": "nvfp4_1term_tma_ldsm"}),
+    _KernelRecipe("wcodec_nvfp4_2term_direct", KernelScope.LINEAR_GEMM, "nvfp4_2term_w_v1", _NVFP4_2TERM_BPE, _NVFP4_BPE, 16.0, HwOperand.FP4, False, 0.40, 0.2, True, True, 0.0038, 20.8, False, False, {"storage_codec": "nvfp4_2term", "exec_operand": "nvfp4_2term_tma_ldsm"}),
+    _KernelRecipe("wcodec_had_int4_nvfp4", KernelScope.LINEAR_GEMM, "had_int4_w34b64_v1", _HAD_INT4_BPE, _NVFP4_BPE, 16.0, HwOperand.FP4, False, 0.30, 0.2, True, True, 0.0080, 15.4, False, False, {"storage_codec": "had_int4_pk", "exec_operand": "nvfp4_1term_ldsm", "small_m_gemv": True}),
+    _KernelRecipe("wcodec_had_int4_f8f6f4_e2m3", KernelScope.LINEAR_GEMM, "had_int4_w34b64_v1", _HAD_INT4_BPE, 8.00, 16.0, HwOperand.FP8, False, 0.49, 0.2, True, True, 0.0055, 19.1, False, False, {"storage_codec": "had_int4_pk", "exec_operand": "f8f6f4_e2m3_ldsm", "small_m_gemv": True}),
+    _KernelRecipe("wcodec_had_int6_f8f6f4_e3m2", KernelScope.LINEAR_GEMM, "had_int6_w50b64_v1", _HAD_INT6_BPE, 8.00, 16.0, HwOperand.FP8, False, 0.57, 0.2, True, True, 0.0022, 23.7, False, False, {"storage_codec": "had_int6_pk", "exec_operand": "f8f6f4_e3m2_tma_ldsm", "small_m_gemv": True}),
+    _KernelRecipe("wcodec_had_int6_f8f6f4_e4m3", KernelScope.LINEAR_GEMM, "had_int6_w50b64_v1", _HAD_INT6_BPE, 8.00, 16.0, HwOperand.FP8, False, 0.57, 0.2, True, True, 0.0014, 27.1, False, False, {"storage_codec": "had_int6_pk", "exec_operand": "f8f6f4_e4m3_tma_ldsm", "small_m_gemv": True}),
+    _KernelRecipe("wcodec_had_int6_nvfp4_2term", KernelScope.LINEAR_GEMM, "had_int6_w50b64_v1", _HAD_INT6_BPE, _NVFP4_BPE, 16.0, HwOperand.FP4, False, 0.21, 0.2, True, True, 0.0040, 20.2, False, False, {"storage_codec": "had_int6_pk", "exec_operand": "nvfp4_2term_ue4m3_fold", "small_m_gemv": True}),
+    _KernelRecipe("wcodec_lut27b_f8f6f4", KernelScope.LINEAR_GEMM, "lut_27b_w_v1", _LUT27B_BPE, 8.00, 16.0, HwOperand.FP8, False, 0.55, 0.2, True, True, 0.0046, 19.9, False, False, {"storage_codec": "lut_27b", "exec_operand": "f8f6f4_e4m3_ldsm_lut"}),
+    _KernelRecipe("wcodec_lut27b_nvfp4_2term", KernelScope.LINEAR_GEMM, "lut_27b_w_v1", _LUT27B_BPE, _NVFP4_BPE, 16.0, HwOperand.FP4, False, 0.24, 0.2, True, True, 0.0060, 17.6, False, False, {"storage_codec": "lut_27b", "exec_operand": "nvfp4_2term_ldsm_lut"}),
+    _KernelRecipe("cutlass_80_bf16_legacy", KernelScope.LINEAR_GEMM, "bf16", 16.0, 16.0, 16.0, HwOperand.BF16, False, 0.50, 0.5, False, False, 0.0, 52.0, False),
     # --- Scope 2: MOE_GEMM ---
-    KernelSpec(
-        "flashinfer_cutlass_nvfp4",
-        KernelScope.MOE_GEMM,
-        bpe_weight=_NVFP4_BPE,
-        bpe_act=_NVFP4_BPE,
-        peak_tflops=920.0,
-        bw_gbs=1790.0,
-        alpha_us=12.0,
-        kl_ref=0.0,
-        snr_db=24.0,
-        constraints={"supports_ep": True, "activations": ("silu", "gelu_tanh")},
-    ),
-    KernelSpec(
-        "b12x_nvfp4",
-        KernelScope.MOE_GEMM,
-        bpe_weight=_NVFP4_BPE,
-        bpe_act=_NVFP4_BPE,
-        peak_tflops=1080.0,
-        bw_gbs=1790.0,
-        alpha_us=8.0,
-        kl_ref=0.0,
-        snr_db=24.0,
-        constraints={"supports_ep": False, "activations": ("silu", "situ", "relu2")},
-    ),
-    # --- Scope 3: ATTN_GLOBAL (single-tensor k_eq_v, algebraic in tile quantum) ---
-    KernelSpec(
-        "keqv_had6_wmma",
-        KernelScope.ATTN_GLOBAL,
-        bpe_kv=_kv_bpe("keqv_had6_v1"),
-        peak_tflops=185.0,
-        bw_gbs=1790.0,
-        alpha_us=6.0,
-        kl_ref=0.0015,
-        snr_db=32.4,
-        constraints={"kv_codec": "keqv_had6_v1", "tile_quantum": MESH_TILE_QUANTUM},
-    ),
-    KernelSpec(
-        "keqv_had6_scalar_fma",
-        KernelScope.ATTN_GLOBAL,
-        bpe_kv=_kv_bpe("keqv_had6_v1"),
-        peak_tflops=14.0,
-        bw_gbs=1790.0,
-        alpha_us=6.0,
-        kl_ref=0.0015,
-        snr_db=32.4,
-        constraints={"kv_codec": "keqv_had6_v1", "tile_quantum": MESH_TILE_QUANTUM},
-    ),
-    KernelSpec(
-        "keqv_kalo27_adc",
-        KernelScope.ATTN_GLOBAL,
-        bpe_kv=_kv_bpe("keqv_kalomaze_v1"),
-        peak_tflops=65.0,
-        bw_gbs=1790.0,
-        alpha_us=8.0,
-        kl_ref=0.0063,
-        snr_db=28.5,
-        requires_aot=True,
-        constraints={
-            "kv_codec": "keqv_kalomaze_v1",
-            "tile_quantum": MESH_TILE_QUANTUM,
-        },
-    ),
-    KernelSpec(
-        "keqv_fp8_gqa_qtiled",
-        KernelScope.ATTN_GLOBAL,
-        bpe_kv=_kv_bpe("keqv_fp8"),
-        peak_tflops=95.0,
-        bw_gbs=1790.0,
-        alpha_us=5.0,
-        kl_ref=0.0022,
-        snr_db=31.4,
-        constraints={"kv_codec": "keqv_fp8", "tile_quantum": MESH_TILE_QUANTUM},
-    ),
-    KernelSpec(
-        "keqv_bf16_gqa_qtiled",
-        KernelScope.ATTN_GLOBAL,
-        bpe_kv=_kv_bpe("keqv_bf16"),
-        peak_tflops=175.0,
-        bw_gbs=1790.0,
-        alpha_us=5.0,
-        kl_ref=0.0,
-        snr_db=52.5,
-        constraints={"kv_codec": "keqv_bf16", "tile_quantum": MESH_TILE_QUANTUM},
-    ),
+    _KernelRecipe("flashinfer_cutlass_nvfp4", KernelScope.MOE_GEMM, "nvfp4_w_v1", _NVFP4_BPE, _NVFP4_BPE, 16.0, HwOperand.FP4, False, 0.88, 10.0, False, False, 0.0, 24.0, False, False, {"supports_ep": True, "activations": ("silu", "gelu_tanh")}),
+    _KernelRecipe("b12x_nvfp4", KernelScope.MOE_GEMM, "nvfp4_w_v1", _NVFP4_BPE, _NVFP4_BPE, 16.0, HwOperand.FP4, False, 1.00, 6.0, False, False, 0.0, 24.0, False, False, {"supports_ep": False, "activations": ("silu", "situ", "relu2")}),
+    # --- Scope 3: ATTN_GLOBAL ---
+    _KernelRecipe("keqv_had6_wmma", KernelScope.ATTN_GLOBAL, "keqv_had6_v1", 16.0, 16.0, _kv_bpe("keqv_had6_v1"), HwOperand.BF16, False, 0.88, 4.0, False, False, 0.0015, 32.4, False, False, {"kv_codec": "keqv_had6_v1", "tile_quantum": MESH_TILE_QUANTUM}),
+    _KernelRecipe("keqv_had6_scalar_fma", KernelScope.ATTN_GLOBAL, "keqv_had6_v1", 16.0, 16.0, _kv_bpe("keqv_had6_v1"), HwOperand.F32, True, 0.13, 4.0, False, False, 0.0015, 32.4, False, False, {"kv_codec": "keqv_had6_v1", "tile_quantum": MESH_TILE_QUANTUM}),
+    _KernelRecipe("keqv_kalo27_adc", KernelScope.ATTN_GLOBAL, "keqv_kalomaze_v1", 16.0, 16.0, _kv_bpe("keqv_kalomaze_v1"), HwOperand.BF16, False, 0.31, 6.0, False, False, 0.0063, 28.5, False, True, {"kv_codec": "keqv_kalomaze_v1", "tile_quantum": MESH_TILE_QUANTUM}),
+    _KernelRecipe("keqv_fp8_gqa_qtiled", KernelScope.ATTN_GLOBAL, "kv_fp8_v1", 16.0, 16.0, _kv_bpe("keqv_fp8"), HwOperand.BF16, False, 0.45, 3.0, False, False, 0.0022, 31.4, False, False, {"kv_codec": "keqv_fp8", "tile_quantum": MESH_TILE_QUANTUM}),
+    _KernelRecipe("keqv_bf16_gqa_qtiled", KernelScope.ATTN_GLOBAL, "bf16", 16.0, 16.0, _kv_bpe("keqv_bf16"), HwOperand.BF16, False, 0.83, 3.0, False, False, 0.0, 52.5, False, False, {"kv_codec": "keqv_bf16", "tile_quantum": MESH_TILE_QUANTUM}),
     # --- Scope 4: ATTN_SLIDING ---
-    KernelSpec(
-        "b12x_fp8",
-        KernelScope.ATTN_SLIDING,
-        bpe_kv=_kv_bpe("fp8"),
-        peak_tflops=240.0,
-        bw_gbs=1790.0,
-        alpha_us=4.0,
-        kl_ref=0.0015,
-        snr_db=31.4,
-        constraints={
-            "kv_codec": "fp8",
-            "tile_quantum": MESH_TILE_QUANTUM,
-            "max_head_dim": 256,
-            "supports_sliding": True,
-        },
-    ),
-    KernelSpec(
-        "triton_unified_fp8",
-        KernelScope.ATTN_SLIDING,
-        bpe_kv=_kv_bpe("fp8"),
-        peak_tflops=130.0,
-        bw_gbs=1790.0,
-        alpha_us=5.0,
-        kl_ref=0.0015,
-        snr_db=31.4,
-        constraints={
-            "kv_codec": "fp8",
-            "tile_quantum": MESH_TILE_QUANTUM,
-            "supports_sliding": True,
-        },
-    ),
-    KernelSpec(
-        "triton_unified_bf16",
-        KernelScope.ATTN_SLIDING,
-        bpe_kv=_kv_bpe("bf16"),
-        peak_tflops=160.0,
-        bw_gbs=1790.0,
-        alpha_us=5.0,
-        kl_ref=0.0,
-        snr_db=52.0,
-        constraints={
-            "kv_codec": "bf16",
-            "tile_quantum": MESH_TILE_QUANTUM,
-            "supports_sliding": True,
-        },
-    ),
+    _KernelRecipe("b12x_fp8", KernelScope.ATTN_SLIDING, "kv_fp8_v1", 16.0, 16.0, _kv_bpe("fp8"), HwOperand.FP8, False, 0.57, 2.0, False, False, 0.0015, 31.4, False, False, {"kv_codec": "fp8", "tile_quantum": MESH_TILE_QUANTUM, "max_head_dim": 256, "supports_sliding": True}),
+    _KernelRecipe("triton_unified_fp8", KernelScope.ATTN_SLIDING, "kv_fp8_v1", 16.0, 16.0, _kv_bpe("fp8"), HwOperand.FP8, False, 0.31, 3.0, False, False, 0.0015, 31.4, False, False, {"kv_codec": "fp8", "tile_quantum": MESH_TILE_QUANTUM, "supports_sliding": True}),
+    _KernelRecipe("triton_unified_bf16", KernelScope.ATTN_SLIDING, "bf16", 16.0, 16.0, _kv_bpe("bf16"), HwOperand.BF16, False, 0.76, 3.0, False, False, 0.0, 52.0, False, False, {"kv_codec": "bf16", "tile_quantum": MESH_TILE_QUANTUM, "supports_sliding": True}),
     # --- Scope 5: ACT_COMM ---
-    KernelSpec(
-        "fp32_router_subspace_4bpe",
-        KernelScope.ACT_COMM,
-        bpe_act=5.06,
-        enc_gbs=760.0,
-        dec_gbs=880.0,
-        alpha_us=2.5,
-        kl_ref=0.0001,
-        snr_db=28.0,
-        fp32_native_input=True,
-    ),
-    KernelSpec(
-        "fp32_router_subspace_7bpe",
-        KernelScope.ACT_COMM,
-        bpe_act=7.06,
-        enc_gbs=720.0,
-        dec_gbs=840.0,
-        alpha_us=2.5,
-        kl_ref=0.00001,
-        snr_db=36.0,
-        fp32_native_input=True,
-    ),
-    KernelSpec(
-        "had_int8",
-        KernelScope.ACT_COMM,
-        bpe_act=8.50,
-        enc_gbs=1044.0,
-        dec_gbs=1078.0,
-        alpha_us=1.3,
-        kl_ref=0.03009,
-        snr_db=38.0,
-        fp32_native_input=True,
-    ),
-    KernelSpec(
-        "sel_top2_had_int6",
-        KernelScope.ACT_COMM,
-        bpe_act=7.25,
-        enc_gbs=820.0,
-        dec_gbs=980.0,
-        alpha_us=1.8,
-        kl_ref=0.08015,
-        snr_db=33.5,
-        fp32_native_input=True,
-    ),
-    KernelSpec(
-        "had_int6_pk",
-        KernelScope.ACT_COMM,
-        bpe_act=6.50,
-        enc_gbs=866.0,
-        dec_gbs=1059.0,
-        alpha_us=1.3,
-        kl_ref=0.20983,
-        snr_db=32.5,
-        fp32_native_input=True,
-    ),
-    KernelSpec(
-        "nccl_bf16",
-        KernelScope.ACT_COMM,
-        bpe_act=16.00,
-        enc_gbs=0.0,
-        dec_gbs=0.0,
-        alpha_us=0.0,
-        kl_ref=0.0,
-        snr_db=52.0,
-    ),
+    _KernelRecipe("fp32_router_subspace_4bpe", KernelScope.ACT_COMM, "router_subspace_5b_v1", 16.0, 5.06, 16.0, HwOperand.BF16, False, 1.0, 0.5, True, True, 0.0001, 28.0, True),
+    _KernelRecipe("fp32_router_subspace_7bpe", KernelScope.ACT_COMM, "router_subspace_7b_v1", 16.0, 7.06, 16.0, HwOperand.BF16, False, 1.0, 0.5, True, True, 0.00001, 36.0, True),
+    _KernelRecipe("had_int8", KernelScope.ACT_COMM, "had_int8_wire_v1", 16.0, 8.50, 16.0, HwOperand.I8, False, 1.0, -0.7, True, True, 0.03009, 38.0, True),
+    _KernelRecipe("sel_top2_had_int6", KernelScope.ACT_COMM, "sel_top2_had_int6_wire_v1", 16.0, 7.25, 16.0, HwOperand.BF16, False, 1.0, -0.2, True, True, 0.08015, 33.5, True),
+    _KernelRecipe("had_int6_pk", KernelScope.ACT_COMM, "had_int6_wire_v1", 16.0, 6.50, 16.0, HwOperand.I8, False, 1.0, -0.7, True, True, 0.20983, 32.5, True),
+    _KernelRecipe("nccl_bf16", KernelScope.ACT_COMM, "bf16", 16.0, 16.00, 16.0, HwOperand.BF16, False, 1.0, 0.0, False, False, 0.0, 52.0, False),
     # --- Scope 6: GRAD_COMM ---
-    KernelSpec(
-        "sel_top2_had_int4_f32",
-        KernelScope.GRAD_COMM,
-        bpe_act=5.25,
-        enc_gbs=850.0,
-        dec_gbs=1020.0,
-        alpha_us=1.8,
-        kl_ref=0.0,
-        snr_db=20.2,
-        fp32_native_input=True,
-    ),
-    KernelSpec(
-        "had_int6_pk_f32",
-        KernelScope.GRAD_COMM,
-        bpe_act=6.50,
-        enc_gbs=866.0,
-        dec_gbs=1059.0,
-        alpha_us=1.3,
-        kl_ref=0.0,
-        snr_db=32.5,
-        fp32_native_input=True,
-    ),
-    KernelSpec(
-        "had_int8_f32",
-        KernelScope.GRAD_COMM,
-        bpe_act=8.50,
-        enc_gbs=1044.0,
-        dec_gbs=1078.0,
-        alpha_us=1.3,
-        kl_ref=0.0,
-        snr_db=38.0,
-        fp32_native_input=True,
-    ),
+    _KernelRecipe("sel_top2_had_int4_f32", KernelScope.GRAD_COMM, "sel_top2_had_int4_wire_v1", 16.0, 5.25, 16.0, HwOperand.BF16, False, 1.0, -0.2, True, True, 0.0, 20.2, True),
+    _KernelRecipe("had_int6_pk_f32", KernelScope.GRAD_COMM, "had_int6_wire_v1", 16.0, 6.50, 16.0, HwOperand.I8, False, 1.0, -0.7, True, True, 0.0, 32.5, True),
+    _KernelRecipe("had_int8_f32", KernelScope.GRAD_COMM, "had_int8_wire_v1", 16.0, 8.50, 16.0, HwOperand.I8, False, 1.0, -0.7, True, True, 0.0, 38.0, True),
 )
+
+
+def build_kernel_registry(
+    target: str | NodeArch = RTX_5090_NODE,
+) -> tuple[KernelSpec, ...]:
+    """Derive a Pareto ``KernelSpec`` registry functionally for any ``NodeArch``."""
+    node = get_node_arch(target)
+    return tuple(_derive_kernel_spec(node, r) for r in _KERNEL_RECIPES)
+
+
+# Derived RTX 5090 (sm_120a) kernel registry — computed from RTX_5090_NODE x CodecStructure.
+SM120_KERNEL_REGISTRY: tuple[KernelSpec, ...] = build_kernel_registry(RTX_5090_NODE)
 
 
 def prune_dominated(

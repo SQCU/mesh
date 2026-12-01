@@ -24,6 +24,8 @@ from .page_table_solver import (
     solve_unified_page_table,
 )
 from .cluster_solver import RuntimeCapabilityMatrix
+from .codec_registry import STORAGE_CODEC_STRUCTURES
+from .hardware_model import M5_ULTRA_NODE, derive_gemv_mma_crossover_m
 from .metal_ep_rdma import (
     METAL_EP_BACKEND,
     METAL_EP_TRANSPORT,
@@ -3614,10 +3616,20 @@ def _lower_fx_to_ir_internal(
                 _emit_crossing_tail(node.name, yv, M, N, u1)
                 continue
 
-            # Fused NVFP4 Gate+Up GeGLU/SwiGLU for M <= 4: mul(act(wcodec_linear(x, wg)), wcodec_linear(x, wu))
+            # Fused NVFP4 Gate+Up GeGLU/SwiGLU for small-M SIMD-GEMV regime (derived from NodeArch crossover):
+            _nvfp4_gemv_cap = max(
+                1,
+                derive_gemv_mma_crossover_m(
+                    M5_ULTRA_NODE,
+                    STORAGE_CODEC_STRUCTURES[StorageCodec.NVFP4],
+                    N,
+                    K,
+                )
+                - 1,
+            )
             if (
                 int(codec_id) == int(StorageCodec.NVFP4)
-                and M <= 4
+                and M <= min(4, _nvfp4_gemv_cap)
                 and (K % 16 == 0)
                 and acc_n is None
                 and float(softcap) == 0.0

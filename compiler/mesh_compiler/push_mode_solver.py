@@ -15,8 +15,18 @@ sliding-window layers + 2-push on long-context global layers).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import Any
+
+from .codec_registry import CODEC_DEFINITIONS
+from .hardware_model import (
+    ClusterGraph,
+    HwOperand,
+    NodeArch,
+    derive_cut_comm_cost,
+    get_node_arch,
+)
 
 
 @dataclass(frozen=True)
@@ -30,34 +40,44 @@ class HardwareProfile:
     wire_bw_gbs: float
     weight_bw_eff: float = 0.65
     kv_bw_eff: float = 0.70
+    node_arch: NodeArch | None = None
+
+    @classmethod
+    def from_node_arch(
+        cls,
+        target: str | NodeArch,
+        *,
+        crossing_base_us: float = 16.0,
+        wire_bw_gbs: float = 16.0,
+    ) -> HardwareProfile:
+        node = get_node_arch(target)
+        bf16_tf = node.mma_tflops(HwOperand.BF16) or node.alu_f32_tflops
+        fp4_tf = node.mma_tflops(HwOperand.FP4) or (0.35 * bf16_tf)
+        sdpa_tf = 0.25 * bf16_tf
+        return cls(
+            name=node.sku_id,
+            mem_bw_gbs=node.total_dram_bw_gbs,
+            peak_tflops=round(bf16_tf, 2),
+            nvfp4_tflops=round(fp4_tf, 2),
+            sdpa_tflops=round(sdpa_tf, 2),
+            crossing_base_us=crossing_base_us,
+            wire_bw_gbs=wire_bw_gbs,
+            weight_bw_eff=node.mem_bw_efficiency * 0.78,
+            kv_bw_eff=node.mem_bw_efficiency * 0.82,
+            node_arch=node,
+        )
 
     @classmethod
     def m5_ultra(cls) -> HardwareProfile:
-        return cls(
-            name="m5-ultra",
-            mem_bw_gbs=760.0,
-            peak_tflops=90.0,
-            nvfp4_tflops=22.0,
-            sdpa_tflops=14.0,
-            crossing_base_us=16.0,
-            wire_bw_gbs=16.0,
-            weight_bw_eff=0.65,
-            kv_bw_eff=0.72,
-        )
+        return cls.from_node_arch("m5_ultra", crossing_base_us=16.0, wire_bw_gbs=16.0)
 
     @classmethod
     def m5_max(cls) -> HardwareProfile:
-        return cls(
-            name="m5-max",
-            mem_bw_gbs=540.0,
-            peak_tflops=45.0,
-            nvfp4_tflops=11.0,
-            sdpa_tflops=7.0,
-            crossing_base_us=16.0,
-            wire_bw_gbs=10.0,
-            weight_bw_eff=0.65,
-            kv_bw_eff=0.72,
-        )
+        return cls.from_node_arch("m5_max", crossing_base_us=16.0, wire_bw_gbs=10.0)
+
+    @classmethod
+    def m4_pro(cls) -> HardwareProfile:
+        return cls.from_node_arch("m4_pro", crossing_base_us=16.0, wire_bw_gbs=9.0)
 
 
 M5_ULTRA = HardwareProfile.m5_ultra()
@@ -202,6 +222,82 @@ def solve_layer_push_mode(
     t_1push = duration(1.0, 1.0)
     t_2push = duration(max_share, max_share if kv_shardable else 1.0)
     t_2push += _crossing_us(M, spec.d_model, world_size, hw)
+    use_1p = t_1push <= t_2push
+    return LayerPushDecision(
+        layer_idx=spec.layer_idx,
+        use_1push=use_1p,
+        t_1push_us=round(t_1push, 2),
+        t_2push_us=round(t_2push, 2),
+        saved_us=round(abs(t_2push - t_1push), 2),
+    )
+
+
+def solve_layer_push_mode_graph(
+    spec: LayerAttnSpec,
+    *,
+    cluster: ClusterGraph,
+    subgroup: Sequence[Any] | None = None,
+    M: int,
+    seq_len: int,
+    shares: Mapping[Any, float] | None = None,
+    wire_codec_id: str = "bf16",
+    crossing_base_us: float = 16.0,
+) -> LayerPushDecision:
+    """Graph- and heterogeneity-aware 1-push vs 2-push decision over ``ClusterGraph``.
+
+    Evaluates the slowest node's attention work under its actual ``NodeArch``
+    and the true induced-subgraph collective crossing latency (taking asymmetric
+    multi-cable cuts and heterogeneous endpoints as operands).
+    """
+    sub = tuple(cluster.node_ids if subgroup is None else subgroup)
+    world_size = len(sub)
+    if world_size <= 1:
+        return LayerPushDecision(spec.layer_idx, True, 0.0, 0.0, 0.0)
+    q_shardable = spec.n_q_heads >= world_size
+    if not q_shardable:
+        return LayerPushDecision(spec.layer_idx, True, 0.0, 1e9, 1e9)
+    kv_shardable = (spec.n_kv_heads >= world_size) and (
+        spec.n_kv_heads % world_size == 0
+    )
+
+    if shares is None:
+        norm_shares = {u: 1.0 / world_size for u in sub}
+    else:
+        tot = sum(float(shares[u]) for u in sub)
+        norm_shares = {u: float(shares[u]) / max(tot, 1e-12) for u in sub}
+
+    t_1push = max(
+        _attention_cost(
+            spec,
+            M,
+            seq_len,
+            HardwareProfile.from_node_arch(cluster.node_arch(u), crossing_base_us=crossing_base_us),
+            1.0,
+            1.0,
+        )[2]
+        for u in sub
+    )
+    t_2push_local = max(
+        _attention_cost(
+            spec,
+            M,
+            seq_len,
+            HardwareProfile.from_node_arch(cluster.node_arch(u), crossing_base_us=crossing_base_us),
+            norm_shares[u],
+            norm_shares[u] if kv_shardable else 1.0,
+        )[2]
+        for u in sub
+    )
+    wire_struct = CODEC_DEFINITIONS[wire_codec_id].codec_structure()
+    comm = derive_cut_comm_cost(
+        cluster,
+        sub,
+        M * spec.d_model,
+        wire_struct,
+        op_kind="allreduce",
+        shares=norm_shares,
+    )
+    t_2push = t_2push_local + crossing_base_us + comm.time_us
     use_1p = t_1push <= t_2push
     return LayerPushDecision(
         layer_idx=spec.layer_idx,

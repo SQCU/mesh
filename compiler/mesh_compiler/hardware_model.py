@@ -1,0 +1,1442 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Declarative Compute Capability Model (CU -> Die -> Node -> ClusterGraph)
+and closed-form functional cost/feasibility evaluators.
+
+See ``design/compute-capability-model.md``.
+
+Fundamental invariant:
+  - Tables describe physical hardware (nodes and links), NEVER algorithms.
+  - Node capabilities (``NodeArch``) are compact, declarative, JSON-serializable
+    hardware descriptors (trivially extensible to new accelerators without
+    writing brittle dynamic SDK introspection parsers).
+  - Inter-node connections (``ClusterGraph.topology``) are runtime-evaluable
+    between calls (no dynamic topology control/data flow inside a single
+    kernel execution).
+  - Every codec throughput, local kernel roofline, GEMV-vs-MMA crossover,
+    register/SRAM tiling bound, split-K occupancy factor, inter-die balance,
+    and graph-cut collective cost is a pure closed-form function taking
+    ``NodeArch`` / ``ClusterGraph`` and hardware-independent ``CodecStructure``
+    as operands.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from enum import Enum
+from itertools import combinations
+from typing import Any
+
+from .topology import DirectedLink, TopologyGraph
+
+
+class HwOperand(str, Enum):
+    """Native hardware execution operand types supported by matrix/vector units."""
+
+    F32 = "f32"
+    F16 = "f16"
+    BF16 = "bf16"
+    I8 = "i8"
+    FP8 = "fp8"
+    FP4 = "fp4"
+
+
+@dataclass(frozen=True)
+class MmaUnitSpec:
+    """Native matrix-multiply-accumulate unit geometry and throughput per CU."""
+
+    operand: HwOperand
+    tile_m: int
+    tile_n: int
+    tile_k: int
+    ops_per_cycle: float
+    accum_operand: HwOperand = HwOperand.F32
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "operand": self.operand.value,
+            "tile_m": self.tile_m,
+            "tile_n": self.tile_n,
+            "tile_k": self.tile_k,
+            "ops_per_cycle": self.ops_per_cycle,
+            "accum_operand": self.accum_operand.value,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MmaUnitSpec:
+        return cls(
+            operand=HwOperand(data["operand"]),
+            tile_m=int(data["tile_m"]),
+            tile_n=int(data["tile_n"]),
+            tile_k=int(data["tile_k"]),
+            ops_per_cycle=float(data["ops_per_cycle"]),
+            accum_operand=HwOperand(data.get("accum_operand", "f32")),
+        )
+
+
+@dataclass(frozen=True)
+class ComputeUnitArch:
+    """Level 0 microarchitecture: one GPU Core / SM / CU.
+
+    Supplies every physical parameter required by register-spill algebras,
+    SRAM/cache bin-packing, occupancy solvers, and tile algebra.
+    """
+
+    reg_file_bytes: int
+    max_regs_per_thread: int
+    reg_alloc_granularity: int
+    sram_bytes: int
+    reserved_sram_bytes: int
+    sram_banks: int
+    sram_bank_width_bytes: int
+    sram_bw_bytes_per_cycle: float
+    l1_bytes: int
+    cacheline_bytes: int
+    sector_bytes: int
+    warp_size: int
+    warp_schedulers: int
+    max_warps_per_cu: int
+    max_threads_per_tg: int
+    max_resident_tgs_per_cu: int
+    alu_f32_ops_per_cycle: float
+    alu_int_ops_per_cycle: float
+    sfu_ops_per_cycle: float
+    mma_units: tuple[MmaUnitSpec, ...]
+    reg_word_bytes: int = 4
+    uniform_reg_count: int = 64
+
+    @property
+    def usable_sram_bytes(self) -> int:
+        return max(0, self.sram_bytes - self.reserved_sram_bytes)
+
+    @property
+    def reg_file_words(self) -> int:
+        return self.reg_file_bytes // max(1, self.reg_word_bytes)
+
+    def mma_for(self, operand: HwOperand) -> MmaUnitSpec | None:
+        for spec in self.mma_units:
+            if spec.operand == operand:
+                return spec
+        return None
+
+    def sram_per_cta(self, ctas_per_cu: int = 1) -> int:
+        c = max(1, int(ctas_per_cu))
+        raw = self.sram_bytes // c
+        return max(0, raw - self.reserved_sram_bytes)
+
+    def max_regs_per_thread_for(self, warps_per_cta: int, ctas_per_cu: int = 1) -> int:
+        threads = max(1, int(warps_per_cta) * self.warp_size * max(1, int(ctas_per_cu)))
+        raw = min(self.max_regs_per_thread, self.reg_file_words // threads)
+        gran = max(1, self.reg_alloc_granularity)
+        return (raw // gran) * gran
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "reg_file_bytes": self.reg_file_bytes,
+            "reg_word_bytes": self.reg_word_bytes,
+            "max_regs_per_thread": self.max_regs_per_thread,
+            "reg_alloc_granularity": self.reg_alloc_granularity,
+            "uniform_reg_count": self.uniform_reg_count,
+            "sram_bytes": self.sram_bytes,
+            "reserved_sram_bytes": self.reserved_sram_bytes,
+            "sram_banks": self.sram_banks,
+            "sram_bank_width_bytes": self.sram_bank_width_bytes,
+            "sram_bw_bytes_per_cycle": self.sram_bw_bytes_per_cycle,
+            "l1_bytes": self.l1_bytes,
+            "cacheline_bytes": self.cacheline_bytes,
+            "sector_bytes": self.sector_bytes,
+            "warp_size": self.warp_size,
+            "warp_schedulers": self.warp_schedulers,
+            "max_warps_per_cu": self.max_warps_per_cu,
+            "max_threads_per_tg": self.max_threads_per_tg,
+            "max_resident_tgs_per_cu": self.max_resident_tgs_per_cu,
+            "alu_f32_ops_per_cycle": self.alu_f32_ops_per_cycle,
+            "alu_int_ops_per_cycle": self.alu_int_ops_per_cycle,
+            "sfu_ops_per_cycle": self.sfu_ops_per_cycle,
+            "mma_units": [m.to_dict() for m in self.mma_units],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ComputeUnitArch:
+        return cls(
+            reg_file_bytes=int(data["reg_file_bytes"]),
+            reg_word_bytes=int(data.get("reg_word_bytes", 4)),
+            max_regs_per_thread=int(data["max_regs_per_thread"]),
+            reg_alloc_granularity=int(data["reg_alloc_granularity"]),
+            uniform_reg_count=int(data.get("uniform_reg_count", 64)),
+            sram_bytes=int(data["sram_bytes"]),
+            reserved_sram_bytes=int(data["reserved_sram_bytes"]),
+            sram_banks=int(data["sram_banks"]),
+            sram_bank_width_bytes=int(data["sram_bank_width_bytes"]),
+            sram_bw_bytes_per_cycle=float(data["sram_bw_bytes_per_cycle"]),
+            l1_bytes=int(data["l1_bytes"]),
+            cacheline_bytes=int(data["cacheline_bytes"]),
+            sector_bytes=int(data["sector_bytes"]),
+            warp_size=int(data["warp_size"]),
+            warp_schedulers=int(data["warp_schedulers"]),
+            max_warps_per_cu=int(data["max_warps_per_cu"]),
+            max_threads_per_tg=int(data["max_threads_per_tg"]),
+            max_resident_tgs_per_cu=int(data["max_resident_tgs_per_cu"]),
+            alu_f32_ops_per_cycle=float(data["alu_f32_ops_per_cycle"]),
+            alu_int_ops_per_cycle=float(data["alu_int_ops_per_cycle"]),
+            sfu_ops_per_cycle=float(data["sfu_ops_per_cycle"]),
+            mma_units=tuple(MmaUnitSpec.from_dict(m) for m in data["mma_units"]),
+        )
+
+
+@dataclass(frozen=True)
+class DieArch:
+    """Level 1 microarchitecture: one physical silicon die."""
+
+    cu: ComputeUnitArch
+    cus_per_die: int
+    subdivisions: int
+    l2_partitions: int
+    l2_bytes: int
+    l2_bw_gbs: float
+    coherence_line_bytes: int
+    dram_bytes: int
+    dram_bw_gbs: float
+    clock_ghz: float
+    memory_model: str = "unified_zero_copy"  # "unified_zero_copy" | "discrete_dma"
+    host_dma_bw_gbs: float = 0.0
+
+    @property
+    def alu_f32_tflops(self) -> float:
+        return self.cus_per_die * self.cu.alu_f32_ops_per_cycle * self.clock_ghz * 1e-3
+
+    @property
+    def alu_int_tops(self) -> float:
+        return self.cus_per_die * self.cu.alu_int_ops_per_cycle * self.clock_ghz * 1e-3
+
+    def mma_tflops(self, operand: HwOperand) -> float:
+        spec = self.cu.mma_for(operand)
+        if spec is None:
+            return 0.0
+        return self.cus_per_die * spec.ops_per_cycle * self.clock_ghz * 1e-3
+
+    def supports_operand(self, operand: HwOperand) -> bool:
+        return self.cu.mma_for(operand) is not None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cu": self.cu.to_dict(),
+            "cus_per_die": self.cus_per_die,
+            "subdivisions": self.subdivisions,
+            "l2_partitions": self.l2_partitions,
+            "l2_bytes": self.l2_bytes,
+            "l2_bw_gbs": self.l2_bw_gbs,
+            "coherence_line_bytes": self.coherence_line_bytes,
+            "dram_bytes": self.dram_bytes,
+            "dram_bw_gbs": self.dram_bw_gbs,
+            "clock_ghz": self.clock_ghz,
+            "memory_model": self.memory_model,
+            "host_dma_bw_gbs": self.host_dma_bw_gbs,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DieArch:
+        return cls(
+            cu=ComputeUnitArch.from_dict(data["cu"]),
+            cus_per_die=int(data["cus_per_die"]),
+            subdivisions=int(data["subdivisions"]),
+            l2_partitions=int(data["l2_partitions"]),
+            l2_bytes=int(data["l2_bytes"]),
+            l2_bw_gbs=float(data["l2_bw_gbs"]),
+            coherence_line_bytes=int(data["coherence_line_bytes"]),
+            dram_bytes=int(data["dram_bytes"]),
+            dram_bw_gbs=float(data["dram_bw_gbs"]),
+            clock_ghz=float(data["clock_ghz"]),
+            memory_model=str(data.get("memory_model", "unified_zero_copy")),
+            host_dma_bw_gbs=float(data.get("host_dma_bw_gbs", 0.0)),
+        )
+
+
+@dataclass(frozen=True)
+class NodeArch:
+    """Level 2 microarchitecture: one physical accelerator package / node."""
+
+    sku_id: str
+    backend: str  # "as5_metal4" | "cuda_sm120" | "rocm_cdna" | ...
+    dies: tuple[DieArch, ...]
+    inter_die_links: tuple[DirectedLink, ...] = ()
+    inter_die_coherence_penalty_us: float = 0.0
+    inter_die_bw_efficiency: float = 0.85
+    launch_alpha_us: float = 2.0
+    mem_bw_efficiency: float = 0.86
+    max_grid_dims: tuple[int, int, int] = (0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
+    fwht_quantum: int = 64
+
+    def __post_init__(self) -> None:
+        if not self.dies:
+            raise ValueError(f"NodeArch {self.sku_id!r} must contain at least one die")
+
+    @property
+    def num_dies(self) -> int:
+        return len(self.dies)
+
+    @property
+    def primary_die(self) -> DieArch:
+        return self.dies[0]
+
+    @property
+    def primary_cu(self) -> ComputeUnitArch:
+        return self.dies[0].cu
+
+    @property
+    def total_cus(self) -> int:
+        return sum(d.cus_per_die for d in self.dies)
+
+    @property
+    def total_dram_bytes(self) -> int:
+        return sum(d.dram_bytes for d in self.dies)
+
+    @property
+    def total_dram_bw_gbs(self) -> float:
+        return sum(d.dram_bw_gbs for d in self.dies)
+
+    @property
+    def total_l2_bytes(self) -> int:
+        return sum(d.l2_bytes for d in self.dies)
+
+    @property
+    def alu_f32_tflops(self) -> float:
+        return sum(d.alu_f32_tflops for d in self.dies)
+
+    @property
+    def alu_int_tops(self) -> float:
+        return sum(d.alu_int_tops for d in self.dies)
+
+    @property
+    def inter_die_bw_gbs(self) -> float:
+        if not self.inter_die_links:
+            return math.inf
+        return min(lk.rate_gbs for lk in self.inter_die_links) * self.inter_die_bw_efficiency
+
+    @property
+    def memory_model(self) -> str:
+        return self.primary_die.memory_model
+
+    @property
+    def supported_mma_operands(self) -> tuple[HwOperand, ...]:
+        return tuple(m.operand for m in self.primary_cu.mma_units)
+
+    def mma_tflops(self, operand: HwOperand) -> float:
+        return sum(d.mma_tflops(operand) for d in self.dies)
+
+    def supports_mma(self, operand: HwOperand) -> bool:
+        return self.mma_tflops(operand) > 0.0
+
+    def best_mma_operand(self, candidates: Sequence[HwOperand]) -> HwOperand | None:
+        supported = [op for op in candidates if self.supports_mma(op)]
+        if not supported:
+            return None
+        return max(supported, key=lambda op: self.mma_tflops(op))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sku_id": self.sku_id,
+            "backend": self.backend,
+            "dies": [d.to_dict() for d in self.dies],
+            "inter_die_links": [
+                {
+                    "src": lk.src,
+                    "dst": lk.dst,
+                    "cables": lk.cables,
+                    "rate_gbs": lk.rate_gbs,
+                    "latency_us": lk.latency_us,
+                }
+                for lk in self.inter_die_links
+            ],
+            "inter_die_coherence_penalty_us": self.inter_die_coherence_penalty_us,
+            "inter_die_bw_efficiency": self.inter_die_bw_efficiency,
+            "launch_alpha_us": self.launch_alpha_us,
+            "mem_bw_efficiency": self.mem_bw_efficiency,
+            "max_grid_dims": list(self.max_grid_dims),
+            "fwht_quantum": self.fwht_quantum,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NodeArch:
+        links = tuple(
+            DirectedLink(
+                lk["src"],
+                lk["dst"],
+                int(lk["cables"]),
+                float(lk["rate_gbs"]),
+                float(lk["latency_us"]),
+            )
+            for lk in data.get("inter_die_links", ())
+        )
+        grid = data.get("max_grid_dims", (0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF))
+        return cls(
+            sku_id=str(data["sku_id"]),
+            backend=str(data["backend"]),
+            dies=tuple(DieArch.from_dict(d) for d in data["dies"]),
+            inter_die_links=links,
+            inter_die_coherence_penalty_us=float(
+                data.get("inter_die_coherence_penalty_us", 0.0)
+            ),
+            inter_die_bw_efficiency=float(data.get("inter_die_bw_efficiency", 0.85)),
+            launch_alpha_us=float(data.get("launch_alpha_us", 2.0)),
+            mem_bw_efficiency=float(data.get("mem_bw_efficiency", 0.86)),
+            max_grid_dims=(int(grid[0]), int(grid[1]), int(grid[2])),
+            fwht_quantum=int(data.get("fwht_quantum", 64)),
+        )
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), indent=2, sort_keys=True)
+
+    @classmethod
+    def from_json(cls, text: str) -> NodeArch:
+        return cls.from_dict(json.loads(text))
+
+
+# ---------------------------------------------------------------------------
+# Declarative Hardware Node Registry (nodes ONLY — zero algorithm tables!)
+# ---------------------------------------------------------------------------
+
+_M4_PRO_CU = ComputeUnitArch(
+    reg_file_bytes=256 * 1024,
+    max_regs_per_thread=256,
+    reg_alloc_granularity=8,
+    sram_bytes=32 * 1024,
+    reserved_sram_bytes=0,
+    sram_banks=32,
+    sram_bank_width_bytes=4,
+    sram_bw_bytes_per_cycle=128.0,
+    l1_bytes=32 * 1024,
+    cacheline_bytes=128,
+    sector_bytes=64,
+    warp_size=32,
+    warp_schedulers=4,
+    max_warps_per_cu=32,
+    max_threads_per_tg=1024,
+    max_resident_tgs_per_cu=16,
+    alu_f32_ops_per_cycle=288.0,   # ~9.2 TFLOP/s across 20 CUs @ 1.6 GHz
+    alu_int_ops_per_cycle=288.0,
+    sfu_ops_per_cycle=64.0,
+    mma_units=(
+        # Apple9 GPU (M4 Pro): SIMD matrix BF16/F16 only — NO NAX I8 / FP4!
+        MmaUnitSpec(HwOperand.F16, 8, 8, 8, 576.0),
+        MmaUnitSpec(HwOperand.BF16, 8, 8, 8, 576.0),
+    ),
+)
+
+_M5_NAX_CU = ComputeUnitArch(
+    reg_file_bytes=256 * 1024,
+    max_regs_per_thread=256,
+    reg_alloc_granularity=8,
+    sram_bytes=32 * 1024,
+    reserved_sram_bytes=0,
+    sram_banks=32,
+    sram_bank_width_bytes=4,
+    sram_bw_bytes_per_cycle=128.0,
+    l1_bytes=32 * 1024,
+    cacheline_bytes=128,
+    sector_bytes=64,
+    warp_size=32,
+    warp_schedulers=4,
+    max_warps_per_cu=48,
+    max_threads_per_tg=1024,
+    max_resident_tgs_per_cu=24,
+    alu_f32_ops_per_cycle=336.0,   # ~21.5 TFLOP/s per 40-CU die @ 1.6 GHz
+    alu_int_ops_per_cycle=336.0,
+    sfu_ops_per_cycle=64.0,
+    mma_units=(
+        # Apple10 GPU (M5): Metal 4 MPP NAX native F16/BF16 & I8 (no native FP4).
+        MmaUnitSpec(HwOperand.F16, 16, 16, 8, 843.75),    # 54.0 TFLOP/s per 40-CU die
+        MmaUnitSpec(HwOperand.BF16, 16, 16, 8, 843.75),
+        MmaUnitSpec(HwOperand.I8, 16, 16, 16, 1437.5),    # 92.0 TOPS per 40-CU die
+    ),
+)
+
+_SM120_CU = ComputeUnitArch(
+    reg_file_bytes=256 * 1024,    # 65,536 x 32-bit registers per SM
+    max_regs_per_thread=255,
+    reg_alloc_granularity=8,
+    sram_bytes=100 * 1024,        # 100 KB configurable SMEM on Blackwell sm_120a
+    reserved_sram_bytes=1024,     # SM120_RESERVED_SMEM_BYTES
+    sram_banks=32,
+    sram_bank_width_bytes=4,
+    sram_bw_bytes_per_cycle=128.0,
+    l1_bytes=28 * 1024,
+    cacheline_bytes=128,
+    sector_bytes=32,
+    warp_size=32,
+    warp_schedulers=4,
+    max_warps_per_cu=48,
+    max_threads_per_tg=1024,
+    max_resident_tgs_per_cu=24,
+    alu_f32_ops_per_cycle=256.0,  # 170 SMs * 128 CUDA cores * 2 FMA * 2.41 GHz = 104.88 TFLOP/s
+    alu_int_ops_per_cycle=256.0,
+    sfu_ops_per_cycle=32.0,
+    mma_units=(
+        MmaUnitSpec(HwOperand.F16, 16, 8, 16, 512.0),     # ~209.8 TFLOP/s
+        MmaUnitSpec(HwOperand.BF16, 16, 8, 16, 512.0),
+        MmaUnitSpec(HwOperand.I8, 16, 8, 32, 1024.0),     # ~419.5 TOPS
+        MmaUnitSpec(HwOperand.FP8, 16, 8, 32, 1024.0),    # ~419.5 TFLOP/s
+        MmaUnitSpec(HwOperand.FP4, 16, 8, 64, 2540.0),    # ~1040.6 TFLOP/s
+    ),
+)
+
+M4_PRO_NODE = NodeArch(
+    sku_id="m4_pro",
+    backend="as5_metal4",
+    dies=(
+        DieArch(
+            cu=_M4_PRO_CU,
+            cus_per_die=20,
+            subdivisions=2,
+            l2_partitions=2,
+            l2_bytes=24 * 1024 * 1024,
+            l2_bw_gbs=900.0,
+            coherence_line_bytes=128,
+            dram_bytes=48 * 1024**3,
+            dram_bw_gbs=273.0,
+            clock_ghz=1.60,
+            memory_model="unified_zero_copy",
+            host_dma_bw_gbs=273.0,
+        ),
+    ),
+    launch_alpha_us=2.4,
+    mem_bw_efficiency=0.84,
+)
+
+M5_MAX_NODE = NodeArch(
+    sku_id="m5_max",
+    backend="as5_metal4",
+    dies=(
+        DieArch(
+            cu=_M5_NAX_CU,
+            cus_per_die=40,
+            subdivisions=4,
+            l2_partitions=4,
+            l2_bytes=48 * 1024 * 1024,
+            l2_bw_gbs=1800.0,
+            coherence_line_bytes=128,
+            dram_bytes=128 * 1024**3,
+            dram_bw_gbs=546.0,
+            clock_ghz=1.60,
+            memory_model="unified_zero_copy",
+            host_dma_bw_gbs=546.0,
+        ),
+    ),
+    launch_alpha_us=2.2,
+    mem_bw_efficiency=0.86,
+)
+
+_M5_ULTRA_DIE = DieArch(
+    cu=_M5_NAX_CU,
+    cus_per_die=40,
+    subdivisions=4,
+    l2_partitions=4,
+    l2_bytes=48 * 1024 * 1024,
+    l2_bw_gbs=1800.0,
+    coherence_line_bytes=128,
+    dram_bytes=128 * 1024**3,  # 256 GB package across 2 dies (512 GB variant overrides dram_bytes)
+    dram_bw_gbs=400.0,         # 800 GB/s aggregate across 2 dies
+    clock_ghz=1.60,
+    memory_model="unified_zero_copy",
+    host_dma_bw_gbs=400.0,
+)
+
+M5_ULTRA_NODE = NodeArch(
+    sku_id="m5_ultra",
+    backend="as5_metal4",
+    dies=(_M5_ULTRA_DIE, _M5_ULTRA_DIE),
+    inter_die_links=(
+        DirectedLink(0, 1, 1, 1250.0, 0.15),
+        DirectedLink(1, 0, 1, 1250.0, 0.15),
+    ),
+    inter_die_coherence_penalty_us=0.25,
+    inter_die_bw_efficiency=0.85,
+    launch_alpha_us=2.0,
+    mem_bw_efficiency=0.88,
+)
+
+RTX_5090_NODE = NodeArch(
+    sku_id="sm120_rtx5090",
+    backend="cuda_sm120",
+    dies=(
+        DieArch(
+            cu=_SM120_CU,
+            cus_per_die=170,
+            subdivisions=11,       # 11 GPCs on GB202
+            l2_partitions=2,       # Dual L2 cache partition crossbar
+            l2_bytes=96 * 1024 * 1024,
+            l2_bw_gbs=6500.0,
+            coherence_line_bytes=128,
+            dram_bytes=32 * 1024**3,
+            dram_bw_gbs=1792.0,
+            clock_ghz=2.41,
+            memory_model="discrete_dma",
+            host_dma_bw_gbs=50.0,  # PCIe Gen5 x16
+        ),
+    ),
+    launch_alpha_us=2.0,
+    mem_bw_efficiency=0.90,
+    max_grid_dims=(0x7FFFFFFF, 65535, 65535),
+)
+
+NODE_REGISTRY: dict[str, NodeArch] = {
+    "m4_pro": M4_PRO_NODE,
+    "m5_max": M5_MAX_NODE,
+    "m5_ultra": M5_ULTRA_NODE,
+    "sm120_rtx5090": RTX_5090_NODE,
+    "rtx5090": RTX_5090_NODE,
+    "as5_metal4": M5_ULTRA_NODE,
+}
+
+
+def get_node_arch(sku_id: str | NodeArch) -> NodeArch:
+    """Resolve a canonical hardware SKU name (or pass through a ``NodeArch``)."""
+    if isinstance(sku_id, NodeArch):
+        return sku_id
+    key = sku_id.strip().lower().replace("-", "_")
+    if key not in NODE_REGISTRY:
+        raise KeyError(
+            f"Unknown hardware SKU {sku_id!r}; registered={sorted(NODE_REGISTRY)}"
+        )
+    return NODE_REGISTRY[key]
+
+
+def register_node_arch(arch: NodeArch) -> None:
+    """Register a declarative accelerator SKU without modifying compiler code."""
+    NODE_REGISTRY[arch.sku_id.strip().lower().replace("-", "_")] = arch
+
+
+def load_node_registry_json(payload: str) -> dict[str, NodeArch]:
+    """Load one or more declarative ``NodeArch`` entries from JSON."""
+    raw = json.loads(payload)
+    entries = raw if isinstance(raw, list) else raw.get("nodes", [raw])
+    loaded: dict[str, NodeArch] = {}
+    for item in entries:
+        arch = NodeArch.from_dict(item)
+        register_node_arch(arch)
+        loaded[arch.sku_id] = arch
+    return loaded
+
+
+# ---------------------------------------------------------------------------
+# Hardware-Independent Structural Codec Model (ZERO hardware speeds!)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class CodecStructure:
+    """Hardware-independent bit-layout and algorithmic work counts of a codec.
+
+    Contains ZERO target-specific TFLOP/s or GB/s numbers. Every runtime speed
+    is derived functionally by combining ``CodecStructure`` with ``NodeArch``.
+    """
+
+    bpe_payload: float
+    block_elems: int = 64
+    k_align: int = 64
+    header_bytes_fixed: float = 0.0
+    basis_ops_per_elem: float = 0.0
+    unpack_ops_by_operand: tuple[tuple[HwOperand, float], ...] = (
+        (HwOperand.BF16, 0.0),
+    )
+    pack_ops_per_elem: float = 0.0
+    sram_lut_bytes: int = 0
+    requires_aot: bool = False
+    supports_had_passthrough: bool = False
+    in_switch_op: int | None = None
+    # Structural bandwidth efficiency of packed loads/stores (e.g. bit-packed 6b
+    # or outlier metadata gather vs coalesced 128B transactions).
+    load_efficiency: float = 1.0
+    store_efficiency: float = 1.0
+    # Optional software/algorithmic encode ceiling for AOT/k-means/ANS encoders
+    # expressed in ALU ops per element (e.g. k-means VQ search ~15,000 ops/elem).
+
+    def unpack_ops(self, operand: HwOperand) -> float | None:
+        for op, cost in self.unpack_ops_by_operand:
+            if op == operand:
+                return cost
+        return None
+
+    def supported_operands(self) -> tuple[HwOperand, ...]:
+        return tuple(op for op, _ in self.unpack_ops_by_operand)
+
+    def min_unpack_ops(self) -> float:
+        if not self.unpack_ops_by_operand:
+            return 0.0
+        return min(cost for _, cost in self.unpack_ops_by_operand)
+
+
+# ---------------------------------------------------------------------------
+# Level 3: Heterogeneous Runtime-Evaluable ClusterGraph = (V, E)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ClusterGraph:
+    """Heterogeneous cluster graph binding each rank to its ``NodeArch`` and
+    runtime-evaluable ``TopologyGraph`` links.
+
+    Links are evaluated between calls (never mid-kernel). Updating links after a
+    cable failure yields a new ``ClusterGraph`` whose feasibility and cut plans
+    re-derive cleanly for the next call.
+    """
+
+    nodes: tuple[tuple[Any, NodeArch], ...]
+    topology: TopologyGraph
+
+    def __post_init__(self) -> None:
+        node_ids = tuple(nid for nid, _ in self.nodes)
+        if len(node_ids) != len(set(node_ids)):
+            raise ValueError("Duplicate node IDs in ClusterGraph")
+        missing = [nid for nid in node_ids if nid not in self.topology.nodes]
+        if missing:
+            raise ValueError(f"Nodes {missing} absent from TopologyGraph")
+
+    @property
+    def node_ids(self) -> tuple[Any, ...]:
+        return tuple(nid for nid, _ in self.nodes)
+
+    @property
+    def node_map(self) -> dict[Any, NodeArch]:
+        return dict(self.nodes)
+
+    @property
+    def world_size(self) -> int:
+        return len(self.nodes)
+
+    def node_arch(self, node_id: Any) -> NodeArch:
+        return self.node_map[node_id]
+
+    @property
+    def is_homogeneous(self) -> bool:
+        skus = {arch.sku_id for _, arch in self.nodes}
+        return len(skus) <= 1
+
+    def with_updated_links(self, links: Sequence[DirectedLink]) -> ClusterGraph:
+        """Return a new ``ClusterGraph`` for a live runtime topology update."""
+        topo = TopologyGraph(self.node_ids, list(links))
+        return ClusterGraph(self.nodes, topo)
+
+    def is_connected(self, subgroup: Sequence[Any] | None = None) -> bool:
+        """Fail-closed check that every pair in ``subgroup`` has a directed path."""
+        ids = tuple(self.node_ids if subgroup is None else subgroup)
+        if len(ids) <= 1:
+            return True
+        dist = self.topology.hop_distances()
+        return all((u, v) in dist for u in ids for v in ids if u != v)
+
+    def induced_subgraph(self, subgroup: Sequence[Any]) -> ClusterGraph:
+        sub = tuple(subgroup)
+        sub_set = set(sub)
+        sub_links = [
+            lk for lk in self.topology.links if lk.src in sub_set and lk.dst in sub_set
+        ]
+        nmap = self.node_map
+        return ClusterGraph(
+            tuple((nid, nmap[nid]) for nid in sub),
+            TopologyGraph(sub, sub_links),
+        )
+
+    def cut_capacity_gbs(self, left: Sequence[Any], right: Sequence[Any]) -> float:
+        return self.topology.max_flow(left, right)
+
+    def subgroup_diameter_us(self, subgroup: Sequence[Any] | None = None) -> float:
+        """Worst-case shortest-path one-way propagation latency inside ``subgroup``."""
+        ids = tuple(self.node_ids if subgroup is None else subgroup)
+        if len(ids) <= 1:
+            return 0.0
+        delay: dict[tuple[Any, Any], float] = {(u, u): 0.0 for u in self.topology.nodes}
+        for lk in self.topology.links:
+            pair = (lk.src, lk.dst)
+            delay[pair] = min(delay.get(pair, math.inf), lk.latency_us)
+        for k in self.topology.nodes:
+            for u in self.topology.nodes:
+                d_uk = delay.get((u, k), math.inf)
+                if not math.isfinite(d_uk):
+                    continue
+                for v in self.topology.nodes:
+                    d_kv = delay.get((k, v), math.inf)
+                    if d_uk + d_kv < delay.get((u, v), math.inf):
+                        delay[(u, v)] = d_uk + d_kv
+        return max(delay.get((u, v), math.inf) for u in ids for v in ids if u != v)
+
+    def discover_tight_subgroups(
+        self, *, min_ratio_over_cut: float = 1.5
+    ) -> tuple[tuple[Any, ...], ...]:
+        """Discover high-bandwidth tight subgroups purely from the weighted graph.
+
+        Uses exact agglomerative clustering on pairwise directional capacity:
+        merges pairs whose direct link rate exceeds the global min-bisection per
+        rank by ``min_ratio_over_cut``. Automatically discovers ``(A, B)`` and
+        ``(C, D)`` on the 5-node TB5 graph and ``(0, 1)`` / ``(2, 3)`` on 2x2
+        RTX 5090 (``ws-1`` / ``ws-2``) without any hardcoded mesh axes.
+        """
+        ids = self.node_ids
+        if len(ids) <= 2:
+            return (ids,)
+        # Compute pairwise symmetric direct capacity.
+        direct: dict[tuple[Any, Any], float] = {}
+        for u in ids:
+            for v in ids:
+                if u == v:
+                    continue
+                lk_uv = self.topology.adj.get(u, {}).get(v)
+                lk_vu = self.topology.adj.get(v, {}).get(u)
+                if lk_uv is not None and lk_vu is not None:
+                    direct[(u, v)] = min(lk_uv.rate_gbs, lk_vu.rate_gbs)
+        if not direct:
+            return tuple((u,) for u in ids)
+        vals = sorted(set(direct.values()))
+        if len(vals) == 1:
+            return (ids,)
+        # Natural spectral gap between fast intra-group links and thin cross-cuts.
+        best_gap = 1.0
+        threshold = vals[-1] + 1.0
+        for lo, hi in zip(vals, vals[1:]):
+            ratio = hi / max(lo, 1e-9)
+            if ratio >= min_ratio_over_cut and ratio > best_gap:
+                best_gap = ratio
+                threshold = 0.5 * (lo + hi)
+        if best_gap < min_ratio_over_cut:
+            return (ids,)
+        # Connected components over fast edges (>= threshold).
+        seen: set[Any] = set()
+        groups: list[tuple[Any, ...]] = []
+        for u in ids:
+            if u in seen:
+                continue
+            comp: list[Any] = []
+            stack = [u]
+            seen.add(u)
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nxt in ids:
+                    if nxt not in seen and direct.get((cur, nxt), 0.0) >= threshold:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            groups.append(tuple(sorted(comp, key=lambda x: ids.index(x))))
+        return tuple(groups)
+
+    @classmethod
+    def from_runtime_links(
+        cls,
+        node_skus: Mapping[Any, str | NodeArch],
+        links: Sequence[DirectedLink],
+    ) -> ClusterGraph:
+        nodes = tuple((nid, get_node_arch(sku)) for nid, sku in node_skus.items())
+        topo = TopologyGraph(tuple(nid for nid, _ in nodes), list(links))
+        return cls(nodes, topo)
+
+    @classmethod
+    def desk_mixed_apple(cls) -> ClusterGraph:
+        """Adjacent desk deployment: M5 Ultra + M5 Max + M4 Pro over TB5."""
+        links = [
+            DirectedLink("m5_ultra", "m5_max", 2, 19.0, 1.5),
+            DirectedLink("m5_max", "m5_ultra", 2, 19.0, 1.5),
+            DirectedLink("m5_ultra", "m4_pro", 1, 9.0, 1.5),
+            DirectedLink("m4_pro", "m5_ultra", 1, 9.0, 1.5),
+            DirectedLink("m5_max", "m4_pro", 1, 9.0, 1.5),
+            DirectedLink("m4_pro", "m5_max", 1, 9.0, 1.5),
+        ]
+        return cls.from_runtime_links(
+            {"m5_ultra": M5_ULTRA_NODE, "m5_max": M5_MAX_NODE, "m4_pro": M4_PRO_NODE},
+            links,
+        )
+
+    @classmethod
+    def cluster_5node_tb5(cls) -> ClusterGraph:
+        """Measured 5-node Apple Silicon TB5 cluster: 4x M5 Ultra (A..D) + M4 Pro (M)."""
+        topo = TopologyGraph.cluster_5node()
+        nodes = (
+            ("A", M5_ULTRA_NODE),
+            ("B", M5_ULTRA_NODE),
+            ("C", M5_ULTRA_NODE),
+            ("D", M5_ULTRA_NODE),
+            ("M", M4_PRO_NODE),
+        )
+        return cls(nodes, topo)
+
+    @classmethod
+    def rtx5090_ws_cluster(
+        cls,
+        nodes: int = 2,
+        gpus_per_node: int = 2,
+        *,
+        pcie_gbs: float = 50.0,
+        pcie_latency_us: float = 3.5,
+        fabric_gbs: float = 3.04,
+        fabric_latency_us: float = 12.0,
+    ) -> ClusterGraph:
+        """Canonical ws-1 / ws-2 RTX 5090 cluster (PCIe Gen5 + SM120-Fabric)."""
+        topo = TopologyGraph.rtx5090_cluster(
+            nodes=nodes,
+            gpus_per_node=gpus_per_node,
+            pcie_gbs=pcie_gbs,
+            pcie_latency_us=pcie_latency_us,
+            fabric_gbs=fabric_gbs,
+            fabric_latency_us=fabric_latency_us,
+        )
+        return cls(tuple((r, RTX_5090_NODE) for r in topo.nodes), topo)
+
+
+# ---------------------------------------------------------------------------
+# Closed-Form Functionals over (NodeArch, ClusterGraph, CodecStructure)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class LocalKernelCost:
+    """Derived roofline + microarch cost for one linear op on one ``NodeArch``."""
+
+    time_us: float
+    eff_tflops: float
+    eff_bw_gbs: float
+    phys_bw_gbs: float
+    chosen_operand: HwOperand | None
+    use_mma: bool
+    bottleneck: str  # "mem" | "unpack" | "mma" | "inter_die"
+    active_dies: int
+    t_mem_us: float
+    t_unpack_us: float
+    t_mma_us: float
+    t_basis_us: float
+    t_inter_die_us: float
+
+
+@dataclass(frozen=True)
+class TilingFeasibility:
+    """Derived CTA/threadgroup tiling & occupancy bounds from ``ComputeUnitArch``."""
+
+    sram_per_cta_bytes: int
+    max_regs_per_thread: int
+    max_k_in_sram: int
+    max_unroll: int
+    resident_ctas_per_cu: int
+    recommended_warps_per_cta: int
+    recommended_sg_per_tg: int
+    target_grid_tgs_min: int
+
+
+@dataclass(frozen=True)
+class CutCommCost:
+    """Derived collective communication cost on a concrete subgraph of ``ClusterGraph``."""
+
+    time_us: float
+    wire_us: float
+    enc_us: float
+    dec_us: float
+    latency_us: float
+    bottleneck_gbs: float
+    wire_bytes: float
+    enc_gbs_min: float
+    dec_gbs_min: float
+
+
+def derive_codec_bw(
+    node: NodeArch,
+    codec: CodecStructure,
+    *,
+    basis_hoisted: bool = False,
+) -> tuple[float, float]:
+    """Derive ``(enc_gbs, dec_gbs)`` in BF16-equivalent GB/s from ``NodeArch`` + ``CodecStructure``.
+
+    Encoders/decoders read/write BF16 (2 B/elem) and packed storage (bpe/8 B/elem)
+    while executing ``pack_ops`` / ``unpack_ops`` + optional ``basis_ops`` ALU ops.
+    """
+    if codec.bpe_payload >= 16.0 and codec.basis_ops_per_elem == 0.0 and codec.pack_ops_per_elem == 0.0:
+        return (0.0, 0.0)
+
+    bw_sustained = node.total_dram_bw_gbs * node.mem_bw_efficiency
+    ratio = codec.bpe_payload / 16.0
+    traffic_mult = 1.0 + ratio
+    alu_gops_s = node.alu_f32_tflops * 1e3  # 1 TFLOP/s = 1000 GFLOP/s
+    basis = 0.0 if basis_hoisted else codec.basis_ops_per_elem
+
+    # Encode: read BF16 (2 B), execute pack + basis ops, write packed payload.
+    enc_mem_gbs = (bw_sustained / traffic_mult) * codec.store_efficiency
+    enc_ops = max(1e-6, codec.pack_ops_per_elem + basis)
+    # 2 bytes of BF16 per element -> alu_gops_s * 2 / enc_ops GB/s of BF16 input.
+    enc_alu_gbs = (alu_gops_s * 2.0) / enc_ops
+    enc_gbs = min(enc_mem_gbs, enc_alu_gbs)
+
+    # Decode: read packed payload, execute unpack + basis ops, write/consume BF16.
+    dec_mem_gbs = (bw_sustained / max(ratio, 0.125)) * codec.load_efficiency
+    dec_ops = max(1e-6, codec.min_unpack_ops() + basis)
+    dec_alu_gbs = (alu_gops_s * 2.0) / dec_ops
+    dec_gbs = min(dec_mem_gbs, dec_alu_gbs)
+    return (round(enc_gbs, 2), round(dec_gbs, 2))
+
+
+def derive_active_die_bw(
+    node: NodeArch,
+    grid_tgs: int | None,
+    *,
+    shared_cross_die_bytes: float = 0.0,
+) -> tuple[float, float, int]:
+    """Model multi-die utilization and inter-die fabric traffic (e.g. M5 Ultra UltraFusion).
+
+    Returns ``(effective_dram_bw_gbs, inter_die_us, active_dies)``.
+    """
+    n_dies = node.num_dies
+    agg_bw = node.total_dram_bw_gbs * node.mem_bw_efficiency
+    if n_dies <= 1 or grid_tgs is None:
+        return (agg_bw, 0.0, n_dies)
+
+    cus_per_die = max(1, node.primary_die.cus_per_die)
+    # Half a die's CUs is enough to saturate that die's memory channels.
+    sat_per_die = max(1, cus_per_die // 2)
+    eff_dies = min(float(n_dies), max(1.0, float(grid_tgs) / float(sat_per_die)))
+    active_dies = min(n_dies, max(1, int(math.ceil(eff_dies))))
+    eff_bw = agg_bw * (eff_dies / float(n_dies))
+
+    inter_die_us = 0.0
+    if active_dies > 1 and shared_cross_die_bytes > 0.0 and math.isfinite(node.inter_die_bw_gbs):
+        inter_die_us = (
+            node.inter_die_coherence_penalty_us
+            + (shared_cross_die_bytes / (node.inter_die_bw_gbs * 1e9)) * 1e6
+        )
+    return (eff_bw, inter_die_us, active_dies)
+
+
+def derive_local_linear_cost(
+    node: NodeArch,
+    codec: CodecStructure,
+    m: int,
+    n: int,
+    k: int,
+    *,
+    act_bpe: float = 16.0,
+    operand: HwOperand | None = None,
+    force_simd_gemv: bool = False,
+    basis_hoisted: bool = True,
+    grid_tgs: int | None = None,
+) -> LocalKernelCost:
+    """Closed-form roofline + microarch cost for ``[M, K] @ [N, K]^T`` on ``node``.
+
+    Evaluates memory wall, register/SRAM unpack wall, matrix-unit wall (with
+    exact ``ceil(M / tile_m) * tile_m`` padding overhead), unhoisted basis
+    transform wall, and inter-die UltraFusion traffic.
+    """
+    if m <= 0 or n <= 0 or k <= 0:
+        return LocalKernelCost(0.0, 0.0, 0.0, 0.0, operand, False, "mem", node.num_dies, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    # Choose best feasible execution path on this node (MMA vs SIMD GEMV).
+    candidates: list[tuple[HwOperand | None, bool, float, int]] = []
+    if not force_simd_gemv:
+        for op, unpack_ops in codec.unpack_ops_by_operand:
+            if operand is not None and op != operand:
+                continue
+            mma_spec = node.primary_cu.mma_for(op)
+            if mma_spec is not None:
+                candidates.append((op, True, unpack_ops, mma_spec.tile_m))
+    # SIMD FMA GEMV is always available on every node (uses vector ALU).
+    simd_unpack = codec.unpack_ops(HwOperand.BF16)
+    if simd_unpack is None:
+        simd_unpack = codec.min_unpack_ops()
+    if force_simd_gemv or operand is None or not candidates:
+        candidates.append((None, False, simd_unpack, 1))
+
+    w_bytes = float(n) * float(k) * (codec.bpe_payload / 8.0)
+    a_bytes = float(m) * float(k) * (act_bpe / 8.0)
+    o_bytes = float(m) * float(n) * 2.0
+    total_phys_bytes = w_bytes + a_bytes + o_bytes
+    bf16_equiv_bytes = float(n) * float(k) * 2.0 + float(m) * float(k) * 2.0 + o_bytes
+    flops = 2.0 * float(m) * float(n) * float(k)
+
+    # Default threadgroup estimate if caller did not specify launch grid.
+    est_tgs = grid_tgs if grid_tgs is not None else max(1, (n + 63) // 64) * max(1, (m + 15) // 16)
+    # Activation matrix X is shared across dies when running a multi-die package.
+    cross_die_bytes = a_bytes if node.num_dies > 1 else 0.0
+    eff_bw_raw, t_inter_die_us, active_dies = derive_active_die_bw(
+        node, est_tgs, shared_cross_die_bytes=cross_die_bytes
+    )
+    eff_bw_gbs_mem = eff_bw_raw * codec.load_efficiency
+    t_mem_us = (total_phys_bytes / (eff_bw_gbs_mem * 1e9)) * 1e6
+
+    # Unhoisted basis transform on activations X (drops to 0 when hoisted in IR!).
+    t_basis_us = 0.0
+    if not basis_hoisted and codec.basis_ops_per_elem > 0.0:
+        basis_flops = float(m) * float(k) * codec.basis_ops_per_elem
+        t_basis_us = max(
+            (basis_flops / (node.alu_f32_tflops * 1e12)) * 1e6,
+            (2.0 * a_bytes / (eff_bw_raw * 1e9)) * 1e6,
+        )
+
+    best: LocalKernelCost | None = None
+    # Register-file bound on simultaneous M-rows a SIMD-GEMV kernel can hold live
+    # without spilling/re-streaming weights (derived from CU register file & warps).
+    cu = node.primary_cu
+    gemv_m_reg_cap = max(
+        1,
+        min(
+            8 if node.backend == "cuda_sm120" else 4,
+            cu.max_regs_per_thread_for(4, 2) // 24,
+        ),
+    )
+    for cand_op, use_mma, unpack_ops, tile_m in candidates:
+        t_unpack_us = (
+            (float(n) * float(k) * unpack_ops / (node.alu_f32_tflops * 1e12)) * 1e6
+            if unpack_ops > 0.0
+            else 0.0
+        )
+        if use_mma and cand_op is not None:
+            m_padded = ((m + tile_m - 1) // tile_m) * tile_m
+            padded_flops = 2.0 * float(m_padded) * float(n) * float(k)
+            peak_tf = node.mma_tflops(cand_op)
+            t_mma_us = (padded_flops / (peak_tf * 1e12)) * 1e6
+            t_mem_cand = t_mem_us
+        else:
+            # Exceeding live-accumulator register capacity forces extra weight passes.
+            weight_passes = (m + gemv_m_reg_cap - 1) // gemv_m_reg_cap
+            gemv_phys_bytes = w_bytes * float(weight_passes) + a_bytes + o_bytes
+            t_mem_cand = (gemv_phys_bytes / (eff_bw_gbs_mem * 1e9)) * 1e6
+            t_mma_us = (flops / (node.alu_f32_tflops * 1e12)) * 1e6
+
+        body = max(t_mem_cand, t_unpack_us, t_mma_us)
+        total_us = node.launch_alpha_us + body + t_basis_us + t_inter_die_us
+        if t_inter_die_us > body:
+            bneck = "inter_die"
+        elif t_mem_cand >= t_unpack_us and t_mem_cand >= t_mma_us:
+            bneck = "mem"
+        elif t_unpack_us >= t_mma_us:
+            bneck = "unpack"
+        else:
+            bneck = "mma"
+
+        cost = LocalKernelCost(
+            time_us=total_us,
+            eff_tflops=(flops / (total_us * 1e6)) if total_us > 0 else 0.0,
+            eff_bw_gbs=(bf16_equiv_bytes / (total_us * 1e3)) if total_us > 0 else 0.0,
+            phys_bw_gbs=(total_phys_bytes / (total_us * 1e3)) if total_us > 0 else 0.0,
+            chosen_operand=cand_op,
+            use_mma=use_mma,
+            bottleneck=bneck,
+            active_dies=active_dies,
+            t_mem_us=t_mem_cand,
+            t_unpack_us=t_unpack_us,
+            t_mma_us=t_mma_us,
+            t_basis_us=t_basis_us,
+            t_inter_die_us=t_inter_die_us,
+        )
+        if best is None or cost.time_us < best.time_us:
+            best = cost
+
+    assert best is not None
+    return best
+
+
+def derive_gemv_mma_crossover_m(
+    node: NodeArch,
+    codec: CodecStructure,
+    n: int,
+    k: int,
+    *,
+    max_m: int = 32,
+    basis_hoisted: bool = True,
+) -> int:
+    """Analytically derive the smallest ``M`` where MMA beats SIMD-GEMV on ``node``.
+
+    Replaces contradictory hardcoded ``M <= 4`` vs ``M <= 8`` thresholds across
+    ``mesh-wcodec.h``, ``mesh-graph.mm``, and ``fx_metal.py``.
+    """
+    for m in range(1, max_m + 1):
+        c_mma = derive_local_linear_cost(
+            node, codec, m, n, k, force_simd_gemv=False, basis_hoisted=basis_hoisted
+        )
+        c_gemv = derive_local_linear_cost(
+            node, codec, m, n, k, force_simd_gemv=True, basis_hoisted=basis_hoisted
+        )
+        if c_mma.use_mma and c_mma.time_us < c_gemv.time_us:
+            return m
+    return max_m + 1
+
+
+def derive_tiling_and_occupancy(
+    node: NodeArch,
+    *,
+    elem_bytes: int = 2,
+    regs_per_thread_base: int = 40,
+    regs_per_unroll: int = 12,
+    warps_per_cta: int = 8,
+    min_ctas_per_cu: int = 1,
+    max_unroll: int = 8,
+    alignment: int = 64,
+    n_output: int | None = None,
+) -> TilingFeasibility:
+    """Derive SMEM K-cap, register-bounded unroll, and warp/simdgroup sizing from ``ComputeUnitArch``.
+
+    Replaces hardcoded ``BLOCK_SPLIT_SASS_MAX_K = 4096``, ``MOE_SASS_MAX_DIM = 4096``,
+    ``GLUE_MAX_H = 8192``, ``tg_rot[4096]``, and ``sg_tg = (N <= 8192) ? 2 : 4``.
+    """
+    cu = node.primary_cu
+    eff_warps = min(warps_per_cta, cu.max_threads_per_tg // cu.warp_size)
+    sram_cta = cu.sram_per_cta(min_ctas_per_cu)
+    max_regs = cu.max_regs_per_thread_for(eff_warps, min_ctas_per_cu)
+
+    # Max unroll bounded by both register file and SMEM row budget.
+    if regs_per_unroll > 0:
+        reg_unroll = max(1, (max_regs - regs_per_thread_base) // regs_per_unroll)
+    else:
+        reg_unroll = max_unroll
+    eff_unroll = max(1, min(max_unroll, reg_unroll))
+
+    # Max K that fits `eff_unroll` rows in CTA SRAM (aligned to `alignment`).
+    max_k_raw = sram_cta // max(1, eff_unroll * elem_bytes)
+    max_k = (max_k_raw // alignment) * alignment
+
+    # Target minimum TGs to saturate all dies & CUs (2 waves/CU).
+    target_tgs = 2 * node.total_cus
+
+    # Derive simdgroups/warps per TG for GEMV so grid >= target_tgs across all dies.
+    rec_sg = 4
+    if n_output is not None and n_output > 0:
+        # Each simdgroup handles 2 rows; keep total TGs >= target_tgs to saturate all dies.
+        for candidate_sg in (4, 2, 1):
+            tgs = (n_output + candidate_sg * 2 - 1) // (candidate_sg * 2)
+            if tgs >= target_tgs or candidate_sg == 1:
+                rec_sg = candidate_sg
+                break
+
+    # Actual achievable CTAs/CU given regs and warps.
+    regs_used = min(cu.max_regs_per_thread, regs_per_thread_base + eff_unroll * regs_per_unroll)
+    by_regs = cu.reg_file_words // max(1, regs_used * eff_warps * cu.warp_size)
+    by_warps = cu.max_warps_per_cu // max(1, eff_warps)
+    resident = max(1, min(cu.max_resident_tgs_per_cu, by_regs, by_warps))
+
+    return TilingFeasibility(
+        sram_per_cta_bytes=sram_cta,
+        max_regs_per_thread=max_regs,
+        max_k_in_sram=max_k,
+        max_unroll=eff_unroll,
+        resident_ctas_per_cu=resident,
+        recommended_warps_per_cta=eff_warps,
+        recommended_sg_per_tg=rec_sg,
+        target_grid_tgs_min=target_tgs,
+    )
+
+
+def _prev_pow2(v: int) -> int:
+    if v <= 1:
+        return 1
+    return 1 << (v.bit_length() - 1)
+
+
+def _next_pow2(v: int) -> int:
+    if v <= 1:
+        return 1
+    return 1 << (v - 1).bit_length()
+
+
+def derive_split_k(
+    node: NodeArch,
+    *,
+    base_ctas: int,
+    seq_len: int,
+    tile_k: int = 16,
+    max_splits: int = 64,
+    target_waves: int = 3,
+    min_seq_for_split: int = 512,
+) -> int:
+    """Occupancy-driven power-of-2 split-K derived from ``node.total_cus``.
+
+    Replaces the hardcoded 6-branch ``170``-SM ladder in ``select_keqv_num_splits``
+    and generalizes identically to M4 Pro (20), M5 Max (40), M5 Ultra (2x40),
+    RTX 5090 (170), and any future accelerator.
+    """
+    if base_ctas <= 0 or seq_len <= min_seq_for_split or max_splits <= 1:
+        return 1
+    target_ctas = target_waves * node.total_cus
+    if base_ctas >= target_ctas:
+        return 1
+    desired = _next_pow2((target_ctas + base_ctas - 1) // base_ctas)
+    tile_cap = _prev_pow2(max(1, (seq_len + tile_k - 1) // tile_k))
+    budget_cap = _prev_pow2(max_splits)
+    return max(1, min(desired, tile_cap, budget_cap))
+
+
+def derive_cut_comm_cost(
+    cluster: ClusterGraph,
+    subgroup: Sequence[Any],
+    n_elems: int,
+    wire_codec: CodecStructure,
+    *,
+    op_kind: str = "allreduce",
+    slack_us: float = 0.0,
+    pipelined: bool = False,
+    shares: Mapping[Any, float] | None = None,
+    basis_hoisted: bool = False,
+) -> CutCommCost:
+    """Evaluate collective communication cost on the true induced subgraph ``G|_subgroup``.
+
+    Uses:
+      - Exact min-bisection / bottleneck flow of ``G|_subgroup``,
+      - Exact shortest-path diameter latency of ``G|_subgroup``,
+      - Slowest participating node's derived ``derive_codec_bw(node, wire_codec)``,
+      - Largest participating share pricing for irregular collectives (R7).
+    """
+    sub = tuple(subgroup)
+    p = len(sub)
+    if p <= 1 or n_elems <= 0:
+        return CutCommCost(0.0, 0.0, 0.0, 0.0, 0.0, math.inf, 0.0, math.inf, math.inf)
+
+    sub_graph = cluster.induced_subgraph(sub)
+    if not sub_graph.is_connected(sub):
+        return CutCommCost(math.inf, math.inf, 0.0, 0.0, math.inf, 0.0, 0.0, 0.0, 0.0)
+
+    # Ring/tree collective traffic factor on p ranks.
+    if op_kind == "allreduce":
+        vol_factor = 2.0 * (p - 1) / float(p)
+    elif op_kind in ("allgather", "reduce_scatter", "alltoall"):
+        vol_factor = (p - 1) / float(p)
+    else:
+        vol_factor = 1.0
+
+    # Irregular share multiplier (R7: collectives wait on the largest share).
+    if shares is not None:
+        sub_shares = [float(shares[u]) for u in sub if u in shares]
+        tot_s = sum(sub_shares)
+        if tot_s > 0.0:
+            max_s = max(sub_shares) / tot_s
+            vol_factor *= max(1.0, max_s * float(p))
+
+    bf16_bytes = float(n_elems) * 2.0
+    wire_bytes = (
+        wire_codec.header_bytes_fixed
+        + bf16_bytes * (wire_codec.bpe_payload / 16.0)
+    ) * vol_factor
+
+    bottleneck_gbs = sub_graph.topology.bottleneck_rate_gbs(sub)
+    diam_us = sub_graph.subgroup_diameter_us(sub)
+    max_launch_us = max(cluster.node_arch(u).launch_alpha_us for u in sub)
+    latency_us = max_launch_us + diam_us
+    wire_us = (wire_bytes / (max(bottleneck_gbs, 1e-6) * 1e9)) * 1e6
+
+    enc_rates: list[float] = []
+    dec_rates: list[float] = []
+    for u in sub:
+        ebw, dbw = derive_codec_bw(
+            cluster.node_arch(u), wire_codec, basis_hoisted=basis_hoisted
+        )
+        if ebw > 0.0:
+            enc_rates.append(ebw)
+        if dbw > 0.0:
+            dec_rates.append(dbw)
+
+    enc_gbs_min = min(enc_rates) if enc_rates else 0.0
+    dec_gbs_min = min(dec_rates) if dec_rates else 0.0
+
+    enc_us = ((bf16_bytes / (enc_gbs_min * 1e9)) * 1e6) if enc_gbs_min > 0.0 else 0.0
+    dec_us = ((bf16_bytes / (dec_gbs_min * 1e9)) * 1e6) if dec_gbs_min > 0.0 else 0.0
+    exposed_enc = max(0.0, enc_us - slack_us)
+    if pipelined:
+        total_us = latency_us + exposed_enc + max(wire_us, dec_us)
+    else:
+        total_us = latency_us + exposed_enc + wire_us + dec_us
+
+    return CutCommCost(
+        time_us=total_us,
+        wire_us=wire_us,
+        enc_us=enc_us,
+        dec_us=dec_us,
+        latency_us=latency_us,
+        bottleneck_gbs=bottleneck_gbs,
+        wire_bytes=wire_bytes,
+        enc_gbs_min=enc_gbs_min,
+        dec_gbs_min=dec_gbs_min,
+    )
+
+
+def derive_heterogeneous_shares(
+    cluster: ClusterGraph,
+    subgroup: Sequence[Any],
+    codec_per_node: Mapping[Any, CodecStructure] | CodecStructure,
+    *,
+    m: int,
+    n_total: int,
+    k: int,
+    total_resident_bytes: float = 0.0,
+    vram_headroom_frac: float = 0.85,
+) -> dict[Any, float]:
+    """Derive memory-bounded heterogeneous shares balancing ``max_v T_local(v)``.
+
+    Implements R5/R9 from ``design/heterogeneity.md``: share is proportional to
+    each node's effective throughput on its assigned codec, clamped by each
+    node's physical ``total_dram_bytes`` cap, and re-solved over uncapped ranks.
+    """
+    sub = tuple(subgroup)
+    if not sub:
+        return {}
+    if len(sub) == 1:
+        return {sub[0]: 1.0}
+
+    # Estimate relative speed of each rank at equal probe share.
+    probe_n = max(64, n_total // len(sub))
+    speeds: dict[Any, float] = {}
+    caps: dict[Any, float] = {}
+    for u in sub:
+        node = cluster.node_arch(u)
+        c = codec_per_node[u] if isinstance(codec_per_node, Mapping) else codec_per_node
+        cost = derive_local_linear_cost(node, c, m, probe_n, k)
+        speeds[u] = 1.0 / max(cost.time_us, 1e-6)
+        if total_resident_bytes > 0.0:
+            max_share = (node.total_dram_bytes * vram_headroom_frac) / total_resident_bytes
+            caps[u] = min(1.0, max(0.0, max_share))
+        else:
+            caps[u] = 1.0
+
+    # Bitran-Hax water-filling under upper capacity bounds (R9).
+    fixed: dict[Any, float] = {}
+    free = list(sub)
+    rem = 1.0
+    while free:
+        tot_spd = sum(speeds[u] for u in free)
+        if tot_spd <= 0.0:
+            for u in free:
+                fixed[u] = rem / len(free)
+            break
+        clamped = False
+        for u in list(free):
+            cand = rem * (speeds[u] / tot_spd)
+            if cand > caps[u] + 1e-12:
+                fixed[u] = caps[u]
+                rem = max(0.0, rem - caps[u])
+                free.remove(u)
+                clamped = True
+        if not clamped:
+            for u in free:
+                fixed[u] = rem * (speeds[u] / tot_spd)
+            break
+    tot = sum(fixed.values())
+    if tot > 0.0:
+        return {u: fixed[u] / tot for u in sub}
+    return {u: 1.0 / len(sub) for u in sub}
+
+
+__all__ = [
+    "ClusterGraph",
+    "CodecStructure",
+    "ComputeUnitArch",
+    "CutCommCost",
+    "DieArch",
+    "HwOperand",
+    "LocalKernelCost",
+    "M4_PRO_NODE",
+    "M5_MAX_NODE",
+    "M5_ULTRA_NODE",
+    "MmaUnitSpec",
+    "NODE_REGISTRY",
+    "NodeArch",
+    "RTX_5090_NODE",
+    "TilingFeasibility",
+    "derive_active_die_bw",
+    "derive_codec_bw",
+    "derive_cut_comm_cost",
+    "derive_gemv_mma_crossover_m",
+    "derive_heterogeneous_shares",
+    "derive_local_linear_cost",
+    "derive_split_k",
+    "derive_tiling_and_occupancy",
+    "get_node_arch",
+    "load_node_registry_json",
+    "register_node_arch",
+]

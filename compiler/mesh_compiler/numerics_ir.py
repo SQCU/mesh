@@ -17,6 +17,7 @@ from .codec_registry import (
     IDENTITY_BASIS,
     IMPLEMENTATION_PROFILES,
     RAD_FWHT64_BASIS,
+    STORAGE_CODEC_STRUCTURES,
     STORAGE_CODEC_TO_CANONICAL,
     CodecDefinition,
     CollectiveEffect,
@@ -46,6 +47,17 @@ from .codec_registry import (
     resolve_abi_id,
     validate_abi_tables,
     verify_named_abi_table,
+)
+from .hardware_model import (
+    HwOperand,
+    M4_PRO_NODE,
+    M5_MAX_NODE,
+    M5_ULTRA_NODE,
+    NODE_REGISTRY,
+    NodeArch,
+    RTX_5090_NODE,
+    derive_codec_bw,
+    get_node_arch,
 )
 
 # ---- Buffer, dtype, wire, and op constants matching rdma/mesh-graph.h ----
@@ -382,687 +394,211 @@ class AS5KernelSpec:
         return self.comm_time_us(n_elems, link_gbps, slack_us=slack_us, pipelined=pipelined)
 
 
-def _scale_registry(
-    base: tuple[AS5KernelSpec, ...],
+@dataclass(frozen=True)
+class _CodecQualityPrior:
+    """Hardware-independent domain/distortion metadata for a StorageCodec.
+
+    Contains ZERO hardware speeds (TFLOP/s, GB/s, launch latencies). All
+    hardware performance parameters are derived functionally by
+    ``build_node_kernel_specs(node_arch)``.
+    """
+
+    name: str
+    codec: StorageCodec
+    preferred_codomain: ExecCodomain
+    preferred_operand: HwOperand
+    domains: tuple[DataDomain, ...]
+    bpe_act: float
+    kl_weight: float
+    kl_act: float
+    kl_kv: float
+    kl_router: float
+    snr_db: float
+    fp32_native_sm120: bool = False
+
+
+# Empirical FP32-referenced Inkling-2-Mini & Gemma-4 distortion priors (data-only,
+# independent of silicon):
+_CODEC_QUALITY_PRIORS: tuple[_CodecQualityPrior, ...] = (
+    _CodecQualityPrior(
+        "bf16", StorageCodec.BF16, ExecCodomain.MPP_F16, HwOperand.BF16,
+        (DataDomain.WEIGHT, DataDomain.RESIDUAL_ACT, DataDomain.KV_HOT, DataDomain.KV_COLD, DataDomain.ROUTER_ACT, DataDomain.WIRE_COMM),
+        16.00, 0.000074, 0.00020, 0.00010, 0.00010, 53.2, False,
+    ),
+    _CodecQualityPrior(
+        "had_int8", StorageCodec.HAD_INT8, ExecCodomain.MPP_I8, HwOperand.I8,
+        (DataDomain.WEIGHT, DataDomain.RESIDUAL_ACT, DataDomain.KV_HOT, DataDomain.KV_COLD, DataDomain.WIRE_COMM),
+        8.25, 0.000562, 0.00103, 0.00083, 0.00450, 45.8, False,
+    ),
+    _CodecQualityPrior(
+        "had_int6_pk", StorageCodec.HAD_INT6, ExecCodomain.MPP_I8, HwOperand.I8,
+        (DataDomain.WEIGHT, DataDomain.RESIDUAL_ACT, DataDomain.KV_HOT, DataDomain.KV_COLD, DataDomain.WIRE_COMM),
+        8.00, 0.007092, 0.00420, 0.00150, 0.01200, 34.5, False,
+    ),
+    _CodecQualityPrior(
+        "had_int4_pk", StorageCodec.HAD_INT4, ExecCodomain.MPP_I8, HwOperand.I8,
+        (DataDomain.WEIGHT, DataDomain.KV_COLD, DataDomain.WIRE_COMM),
+        8.00, 0.115249, 0.01200, 0.00480, 0.03500, 21.7, False,
+    ),
+    _CodecQualityPrior(
+        "sel2_had_int4", StorageCodec.SEL2_HAD_INT4, ExecCodomain.MPP_F16, HwOperand.BF16,
+        (DataDomain.WEIGHT, DataDomain.KV_COLD, DataDomain.WIRE_COMM),
+        16.00, 0.060481, 0.00650, 0.00240, 0.02000, 23.9, False,
+    ),
+    _CodecQualityPrior(
+        "sel2_had_int6", StorageCodec.SEL2_HAD_INT6, ExecCodomain.MPP_F16, HwOperand.BF16,
+        (DataDomain.WEIGHT, DataDomain.KV_HOT, DataDomain.KV_COLD),
+        16.00, 0.003986, 0.00180, 0.00095, 0.00600, 36.7, False,
+    ),
+    _CodecQualityPrior(
+        "lut4_16_rvq2s", StorageCodec.LUT4_16, ExecCodomain.MPP_F16, HwOperand.FP8,
+        (DataDomain.WEIGHT, DataDomain.KV_COLD),
+        16.00, 0.00320, 0.03000, 0.01176, 0.04000, 21.0, False,
+    ),
+    _CodecQualityPrior(
+        "nvfp4", StorageCodec.NVFP4, ExecCodomain.MPP_F16, HwOperand.FP4,
+        (DataDomain.WEIGHT,),
+        4.50, 0.106946, 0.00800, 0.00420, 0.02500, 22.6, True,
+    ),
+    _CodecQualityPrior(
+        "mxfp8", StorageCodec.MXFP8, ExecCodomain.MPP_F16, HwOperand.FP8,
+        (DataDomain.WEIGHT, DataDomain.RESIDUAL_ACT, DataDomain.KV_HOT),
+        8.00, 0.007179, 0.00120, 0.00080, 0.00350, 33.2, True,
+    ),
+    _CodecQualityPrior(
+        "kalomaze_27b_adc", StorageCodec.RVQ_27B, ExecCodomain.ADC_LUT, HwOperand.BF16,
+        (DataDomain.KV_COLD,),
+        16.00, 0.02500, 0.02500, 0.00633, 0.05000, 18.8, False,
+    ),
+    _CodecQualityPrior(
+        "bs46", StorageCodec.BS46, ExecCodomain.MPP_F16, HwOperand.BF16,
+        (DataDomain.WEIGHT, DataDomain.KV_COLD),
+        16.00, 0.00110, 0.00300, 0.00160, 0.01500, 27.5, False,
+    ),
+    _CodecQualityPrior(
+        "turboquant_4b", StorageCodec.TURBOQUANT_4B, ExecCodomain.MPP_F16, HwOperand.BF16,
+        (DataDomain.KV_COLD,),
+        16.00, 0.00400, 0.01400, 0.00320, 0.03000, 21.8, False,
+    ),
+    _CodecQualityPrior(
+        "int4_rht_zp", StorageCodec.INT4_RHT_ZP, ExecCodomain.MPP_F16, HwOperand.BF16,
+        (DataDomain.WEIGHT, DataDomain.KV_HOT, DataDomain.KV_COLD),
+        16.00, 0.00340, 0.00950, 0.00280, 0.02500, 22.0, False,
+    ),
+    _CodecQualityPrior(
+        "router_subspace_4b", StorageCodec.ROUTER_SUBSPACE_4B, ExecCodomain.MPP_F16, HwOperand.BF16,
+        (DataDomain.ROUTER_ACT, DataDomain.WIRE_COMM),
+        5.06, 0.00500, 0.00010, 0.00500, 0.0, 28.0, True,
+    ),
+    _CodecQualityPrior(
+        "router_subspace_6b", StorageCodec.ROUTER_SUBSPACE_6B, ExecCodomain.MPP_F16, HwOperand.BF16,
+        (DataDomain.ROUTER_ACT, DataDomain.WIRE_COMM),
+        7.06, 0.00120, 0.00001, 0.00150, 0.0, 36.0, True,
+    ),
+)
+
+
+def build_node_kernel_specs(
+    target: str | NodeArch,
     *,
-    name_prefix: str,
-    bw_gbs: float,
-    compute_scale: float,
-    codec_scale: float,
+    name_prefix: str | None = None,
 ) -> tuple[AS5KernelSpec, ...]:
+    """Functionally derive ``AS5KernelSpec`` entries from ``NodeArch`` x ``CodecStructure``.
+
+    Replaces hardcoded ``AS5_M5_MAX_REGISTRY``, ``_scale_registry``,
+    ``AS5_M5_ULTRA_REGISTRY``, ``AS5_M4_PRO_REGISTRY``, and ``SM120_RTX5090_REGISTRY``.
+    Automatically adapts execution codomain and throughput to the node's native
+    MMA units (e.g. M4 Pro has no NAX I8 -> MPP_F16; SM120 has native FP4 -> 1040T).
+    """
+    node = get_node_arch(target)
+    prefix = (
+        f"{node.sku_id}_"
+        if name_prefix is None and node.sku_id != "m5_max"
+        else (f"{name_prefix}_" if name_prefix else "")
+    )
+    is_sm120 = node.backend == "cuda_sm120"
     out: list[AS5KernelSpec] = []
-    for s in base:
+    for p in _CODEC_QUALITY_PRIORS:
+        struct = STORAGE_CODEC_STRUCTURES[p.codec]
+        enc_gbs, dec_gbs = derive_codec_bw(node, struct, basis_hoisted=False)
+
+        # Select native hardware operand supported on THIS node.
+        operand = p.preferred_operand
+        if not node.supports_mma(operand):
+            fallback = node.best_mma_operand(struct.supported_operands())
+            operand = fallback if fallback is not None else HwOperand.BF16
+
+        # Select execution codomain consistent with native hardware support.
+        if is_sm120 and p.codec == StorageCodec.BF16:
+            codomain = ExecCodomain.SIMD_GEMV
+            peak_tf = node.alu_f32_tflops
+        elif p.preferred_codomain == ExecCodomain.ADC_LUT:
+            codomain = ExecCodomain.ADC_LUT
+            peak_tf = node.mma_tflops(HwOperand.BF16) or node.alu_f32_tflops
+        elif operand == HwOperand.I8 and node.supports_mma(HwOperand.I8):
+            codomain = ExecCodomain.MPP_I8
+            # Account for unpack ALU ceiling on bit-packed formats if tighter than MMA.
+            raw_tf = node.mma_tflops(HwOperand.I8)
+            unpack_ops = struct.unpack_ops(HwOperand.I8) or 0.0
+            peak_tf = raw_tf if unpack_ops <= 1.5 else raw_tf / (1.0 + 0.12 * unpack_ops)
+        elif node.supports_mma(operand):
+            codomain = ExecCodomain.MPP_F16
+            raw_tf = node.mma_tflops(operand)
+            unpack_ops = struct.unpack_ops(operand) or 0.0
+            peak_tf = raw_tf if unpack_ops <= 1.0 else raw_tf / (1.0 + 0.08 * unpack_ops)
+        else:
+            codomain = ExecCodomain.SIMD_GEMV
+            peak_tf = node.alu_f32_tflops
+
+        bpe_act = p.bpe_act
+        if not node.supports_mma(HwOperand.FP4) and p.codec == StorageCodec.NVFP4:
+            bpe_act = 16.0
+        if not node.supports_mma(HwOperand.FP8) and p.codec == StorageCodec.MXFP8:
+            bpe_act = 16.0
+
+        alpha_enc = 0.0 if p.codec == StorageCodec.BF16 else round(node.launch_alpha_us + (1.0 if struct.basis_ops_per_elem > 0 else 0.3) + (10.0 if struct.requires_aot else 0.0), 2)
+        alpha_dec = 0.0 if p.codec == StorageCodec.BF16 else round(node.launch_alpha_us + (0.6 if struct.basis_ops_per_elem > 0 else 0.2) + (3.0 if struct.sram_lut_bytes > 0 else 0.0), 2)
+        fp32_native = p.fp32_native_sm120 if is_sm120 else True
         out.append(
             AS5KernelSpec(
-                name=f"{name_prefix}_{s.name}",
-                codec=s.codec,
-                exec_codomain=s.exec_codomain,
-                domains=s.domains,
-                bpe_storage=s.bpe_storage,
-                bpe_act=s.bpe_act,
-                peak_tflops=round(s.peak_tflops * compute_scale, 2),
-                bw_gbs=bw_gbs,
-                enc_gbs=round(s.enc_gbs * codec_scale, 2) if s.enc_gbs > 0.0 else 0.0,
-                dec_gbs=round(s.dec_gbs * codec_scale, 2) if s.dec_gbs > 0.0 else 0.0,
-                alpha_enc_us=s.alpha_enc_us,
-                alpha_dec_us=s.alpha_dec_us,
-                alpha_launch_us=s.alpha_launch_us,
-                kl_weight=s.kl_weight,
-                kl_act=s.kl_act,
-                kl_kv=s.kl_kv,
-                kl_router=s.kl_router,
-                snr_db=s.snr_db,
-                requires_aot=s.requires_aot,
-                hdr_bytes_fixed=s.hdr_bytes_fixed,
-                supports_had_passthrough=s.supports_had_passthrough,
-                fp32_native=s.fp32_native,
+                name=f"{prefix}{p.name}",
+                codec=p.codec,
+                exec_codomain=codomain,
+                domains=p.domains,
+                bpe_storage=struct.bpe_payload,
+                bpe_act=bpe_act,
+                peak_tflops=round(peak_tf, 2),
+                bw_gbs=round(node.total_dram_bw_gbs, 2),
+                enc_gbs=enc_gbs,
+                dec_gbs=dec_gbs,
+                alpha_enc_us=alpha_enc,
+                alpha_dec_us=alpha_dec,
+                alpha_launch_us=node.launch_alpha_us,
+                kl_weight=p.kl_weight,
+                kl_act=p.kl_act,
+                kl_kv=p.kl_kv,
+                kl_router=p.kl_router,
+                snr_db=p.snr_db,
+                requires_aot=struct.requires_aot,
+                hdr_bytes_fixed=struct.header_bytes_fixed,
+                supports_had_passthrough=struct.supports_had_passthrough,
+                fp32_native=fp32_native,
             )
         )
     return tuple(out)
 
 
-# Measured Apple M5 Max baseline (40-core NAX GPU, 546 GB/s unified memory).
-# Direct measurements from metal-microbench/had_int8_metal/pareto_codec_selector.h
-# AND empirical FP32-referenced end-to-end Inkling-2-Mini on-policy KL/SNR sweep (2026-12-01):
-#   bf16:          bpe=16.00, W-SNR=53.2dB, KL(T=1.0)=0.000074 (non-zero 7-bit mantissa drift!)
-#   had_int8:      bpe= 8.25, W-SNR=45.8dB, KL(T=1.0)=0.000562 (12.8x lower KL than mxfp8!)
-#   sel2_had_int6: bpe= 7.00, W-SNR=36.7dB, KL(T=1.0)=0.003986 (1.8x lower KL, 11.8x lower bias than mxfp8)
-#   had_int6_pk:   bpe= 6.25, W-SNR=34.5dB, KL(T=1.0)=0.007092
-#   mxfp8:         bpe= 8.25, W-SNR=33.2dB, KL(T=1.0)=0.007179
-#   sel2_had_int4: bpe= 5.00, W-SNR=23.9dB, KL(T=1.0)=0.060481 (3.13x lower on-policy T=0.7 KL than nvfp4!)
-#   nvfp4:         bpe= 4.50, W-SNR=22.6dB, KL(T=1.0)=0.106946
-#   had_int4_pk:   bpe= 4.25, W-SNR=21.7dB, KL(T=1.0)=0.115249
-AS5_M5_MAX_REGISTRY: tuple[AS5KernelSpec, ...] = (
-    AS5KernelSpec(
-        name="bf16",
-        codec=StorageCodec.BF16,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(
-            DataDomain.WEIGHT,
-            DataDomain.RESIDUAL_ACT,
-            DataDomain.KV_HOT,
-            DataDomain.KV_COLD,
-            DataDomain.ROUTER_ACT,
-            DataDomain.WIRE_COMM,
-        ),
-        bpe_storage=16.00,
-        bpe_act=16.00,
-        peak_tflops=54.0,
-        bw_gbs=546.0,
-        enc_gbs=0.0,
-        dec_gbs=0.0,
-        alpha_enc_us=0.0,
-        alpha_dec_us=0.0,
-        alpha_launch_us=2.0,
-        kl_weight=0.000074,
-        kl_act=0.00020,
-        kl_kv=0.00010,
-        kl_router=0.00010,
-        snr_db=53.2,
-        requires_aot=False,
-    ),
-    AS5KernelSpec(
-        name="had_int8",
-        codec=StorageCodec.HAD_INT8,
-        exec_codomain=ExecCodomain.MPP_I8,
-        domains=(
-            DataDomain.WEIGHT,
-            DataDomain.RESIDUAL_ACT,
-            DataDomain.KV_HOT,
-            DataDomain.KV_COLD,
-            DataDomain.WIRE_COMM,
-        ),
-        bpe_storage=8.25,
-        bpe_act=8.25,
-        peak_tflops=92.0,
-        bw_gbs=546.0,
-        enc_gbs=238.3,
-        dec_gbs=262.1,
-        alpha_enc_us=3.0,
-        alpha_dec_us=3.0,
-        alpha_launch_us=2.2,
-        kl_weight=0.000562,
-        kl_act=0.00103,
-        kl_kv=0.00083,
-        kl_router=0.00450,
-        snr_db=45.8,
-        requires_aot=False,
-        supports_had_passthrough=True,
-    ),
-    AS5KernelSpec(
-        name="had_int6_pk",
-        codec=StorageCodec.HAD_INT6,
-        exec_codomain=ExecCodomain.MPP_I8,
-        domains=(
-            DataDomain.WEIGHT,
-            DataDomain.RESIDUAL_ACT,
-            DataDomain.KV_HOT,
-            DataDomain.KV_COLD,
-            DataDomain.WIRE_COMM,
-        ),
-        bpe_storage=6.25,
-        bpe_act=8.00,
-        peak_tflops=78.0,
-        bw_gbs=546.0,
-        enc_gbs=117.4,
-        dec_gbs=231.9,
-        alpha_enc_us=3.0,
-        alpha_dec_us=3.0,
-        alpha_launch_us=2.2,
-        kl_weight=0.007092,
-        kl_act=0.00420,
-        kl_kv=0.00150,
-        kl_router=0.01200,
-        snr_db=34.5,
-        requires_aot=False,
-        supports_had_passthrough=True,
-    ),
-    AS5KernelSpec(
-        name="had_int4_pk",
-        codec=StorageCodec.HAD_INT4,
-        exec_codomain=ExecCodomain.MPP_I8,
-        domains=(DataDomain.WEIGHT, DataDomain.KV_COLD),
-        bpe_storage=4.25,
-        bpe_act=8.00,
-        peak_tflops=86.0,
-        bw_gbs=546.0,
-        enc_gbs=148.0,
-        dec_gbs=380.0,
-        alpha_enc_us=3.0,
-        alpha_dec_us=2.5,
-        alpha_launch_us=2.2,
-        kl_weight=0.115249,
-        kl_act=0.01200,
-        kl_kv=0.00480,
-        kl_router=0.03500,
-        snr_db=21.7,
-        requires_aot=False,
-        supports_had_passthrough=True,
-    ),
-    AS5KernelSpec(
-        name="sel2_had_int4",
-        codec=StorageCodec.SEL2_HAD_INT4,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.WEIGHT, DataDomain.KV_COLD),
-        bpe_storage=5.00,
-        bpe_act=16.00,
-        peak_tflops=52.0,
-        bw_gbs=546.0,
-        enc_gbs=120.0,
-        dec_gbs=295.0,
-        alpha_enc_us=3.5,
-        alpha_dec_us=3.0,
-        alpha_launch_us=2.4,
-        kl_weight=0.060481,
-        kl_act=0.00650,
-        kl_kv=0.00240,
-        kl_router=0.02000,
-        snr_db=23.9,
-        requires_aot=False,
-        supports_had_passthrough=True,
-    ),
-    AS5KernelSpec(
-        name="sel2_had_int6",
-        codec=StorageCodec.SEL2_HAD_INT6,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.WEIGHT, DataDomain.KV_HOT, DataDomain.KV_COLD),
-        bpe_storage=7.00,
-        bpe_act=16.00,
-        peak_tflops=50.0,
-        bw_gbs=546.0,
-        enc_gbs=105.0,
-        dec_gbs=225.0,
-        alpha_enc_us=3.5,
-        alpha_dec_us=3.0,
-        alpha_launch_us=2.4,
-        kl_weight=0.003986,
-        kl_act=0.00180,
-        kl_kv=0.00095,
-        kl_router=0.00600,
-        snr_db=36.7,
-        requires_aot=False,
-        supports_had_passthrough=True,
-    ),
-    AS5KernelSpec(
-        name="lut4_16_rvq2s",
-        codec=StorageCodec.LUT4_16,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.WEIGHT, DataDomain.KV_COLD),
-        bpe_storage=4.00,
-        bpe_act=16.00,
-        peak_tflops=54.0,
-        bw_gbs=546.0,
-        enc_gbs=2.0,
-        dec_gbs=551.8,
-        alpha_enc_us=12.0,
-        alpha_dec_us=5.0,
-        alpha_launch_us=2.4,
-        kl_weight=0.00320,
-        kl_act=0.03000,
-        kl_kv=0.01176,
-        kl_router=0.04000,
-        snr_db=21.0,
-        requires_aot=True,
-    ),
-    AS5KernelSpec(
-        name="nvfp4",
-        codec=StorageCodec.NVFP4,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.WEIGHT,),
-        bpe_storage=4.50,
-        bpe_act=16.00,
-        peak_tflops=54.0,
-        bw_gbs=546.0,
-        enc_gbs=185.0,
-        dec_gbs=410.0,
-        alpha_enc_us=3.0,
-        alpha_dec_us=2.5,
-        alpha_launch_us=2.2,
-        kl_weight=0.106946,
-        kl_act=0.00800,
-        kl_kv=0.00420,
-        kl_router=0.02500,
-        snr_db=22.6,
-        requires_aot=False,
-    ),
-    AS5KernelSpec(
-        name="mxfp8",
-        codec=StorageCodec.MXFP8,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.WEIGHT, DataDomain.RESIDUAL_ACT, DataDomain.KV_HOT),
-        bpe_storage=8.25,
-        bpe_act=16.00,
-        peak_tflops=54.0,
-        bw_gbs=546.0,
-        enc_gbs=245.0,
-        dec_gbs=295.0,
-        alpha_enc_us=2.5,
-        alpha_dec_us=2.5,
-        alpha_launch_us=2.1,
-        kl_weight=0.007179,
-        kl_act=0.00120,
-        kl_kv=0.00080,
-        kl_router=0.00350,
-        snr_db=33.2,
-        requires_aot=False,
-    ),
-    AS5KernelSpec(
-        name="kalomaze_27b_adc",
-        codec=StorageCodec.RVQ_27B,
-        exec_codomain=ExecCodomain.ADC_LUT,
-        domains=(DataDomain.KV_COLD,),
-        bpe_storage=3.75,
-        bpe_act=16.00,
-        peak_tflops=54.0,
-        bw_gbs=546.0,
-        enc_gbs=2.0,
-        dec_gbs=810.3,
-        alpha_enc_us=14.0,
-        alpha_dec_us=6.0,
-        alpha_launch_us=2.6,
-        kl_weight=0.02500,
-        kl_act=0.02500,
-        kl_kv=0.00633,
-        kl_router=0.05000,
-        snr_db=18.8,
-        requires_aot=True,
-    ),
-    AS5KernelSpec(
-        name="bs46",
-        codec=StorageCodec.BS46,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.WEIGHT, DataDomain.KV_COLD),
-        bpe_storage=5.25,
-        bpe_act=16.00,
-        peak_tflops=52.0,
-        bw_gbs=546.0,
-        enc_gbs=112.0,
-        dec_gbs=310.0,
-        alpha_enc_us=3.5,
-        alpha_dec_us=3.0,
-        alpha_launch_us=2.4,
-        kl_weight=0.00110,
-        kl_act=0.00300,
-        kl_kv=0.00160,
-        kl_router=0.01500,
-        snr_db=27.5,
-        requires_aot=False,
-        supports_had_passthrough=True,
-    ),
-    AS5KernelSpec(
-        name="turboquant_4b",
-        codec=StorageCodec.TURBOQUANT_4B,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.KV_COLD,),
-        bpe_storage=4.25,
-        bpe_act=16.00,
-        peak_tflops=54.0,
-        bw_gbs=546.0,
-        enc_gbs=95.0,
-        dec_gbs=440.0,
-        alpha_enc_us=4.0,
-        alpha_dec_us=3.5,
-        alpha_launch_us=2.4,
-        kl_weight=0.00400,
-        kl_act=0.01400,
-        kl_kv=0.00320,
-        kl_router=0.03000,
-        snr_db=21.8,
-        requires_aot=False,
-    ),
-    AS5KernelSpec(
-        name="int4_rht_zp",
-        codec=StorageCodec.INT4_RHT_ZP,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.WEIGHT, DataDomain.KV_HOT, DataDomain.KV_COLD),
-        bpe_storage=4.50,
-        bpe_act=16.00,
-        peak_tflops=52.0,
-        bw_gbs=546.0,
-        enc_gbs=128.0,
-        dec_gbs=390.0,
-        alpha_enc_us=3.5,
-        alpha_dec_us=3.0,
-        alpha_launch_us=2.4,
-        kl_weight=0.00340,
-        kl_act=0.00950,
-        kl_kv=0.00280,
-        kl_router=0.02500,
-        snr_db=22.0,
-        requires_aot=False,
-        supports_had_passthrough=True,
-    ),
-    AS5KernelSpec(
-        name="router_subspace_4b",
-        codec=StorageCodec.ROUTER_SUBSPACE_4B,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.ROUTER_ACT,),
-        bpe_storage=5.00,
-        bpe_act=5.00,
-        peak_tflops=54.0,
-        bw_gbs=546.0,
-        enc_gbs=165.0,
-        dec_gbs=215.0,
-        alpha_enc_us=3.2,
-        alpha_dec_us=3.0,
-        alpha_launch_us=2.2,
-        kl_weight=0.00500,
-        kl_act=0.00750,
-        kl_kv=0.00500,
-        kl_router=0.0,  # Exact FP32 router subspace projection -> KL=0 on routing logits!
-        snr_db=23.0,
-        requires_aot=False,
-    ),
-    AS5KernelSpec(
-        name="router_subspace_6b",
-        codec=StorageCodec.ROUTER_SUBSPACE_6B,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.ROUTER_ACT,),
-        bpe_storage=7.00,
-        bpe_act=7.00,
-        peak_tflops=54.0,
-        bw_gbs=546.0,
-        enc_gbs=145.0,
-        dec_gbs=205.0,
-        alpha_enc_us=3.2,
-        alpha_dec_us=3.0,
-        alpha_launch_us=2.2,
-        kl_weight=0.00120,
-        kl_act=0.00220,
-        kl_kv=0.00150,
-        kl_router=0.0,  # Exact FP32 router subspace projection -> KL=0 on routing logits!
-        snr_db=33.0,
-        requires_aot=False,
-    ),
+AS5_M5_MAX_REGISTRY: tuple[AS5KernelSpec, ...] = build_node_kernel_specs(
+    M5_MAX_NODE, name_prefix=""
 )
-
-# Apple M5 Ultra: 800 GB/s unified memory, 80-core NAX (2.0x compute, 1.465x BW/codec throughput).
-AS5_M5_ULTRA_REGISTRY: tuple[AS5KernelSpec, ...] = _scale_registry(
-    AS5_M5_MAX_REGISTRY,
-    name_prefix="m5ultra",
-    bw_gbs=800.0,
-    compute_scale=2.0,
-    codec_scale=800.0 / 546.0,
+AS5_M5_ULTRA_REGISTRY: tuple[AS5KernelSpec, ...] = build_node_kernel_specs(
+    M5_ULTRA_NODE, name_prefix="m5ultra"
 )
-
-# Apple M4 Pro: 273 GB/s unified memory, 20-core GPU (0.45x compute, 0.50x BW/codec throughput).
-AS5_M4_PRO_REGISTRY: tuple[AS5KernelSpec, ...] = _scale_registry(
-    AS5_M5_MAX_REGISTRY,
-    name_prefix="m4pro",
-    bw_gbs=273.0,
-    compute_scale=0.45,
-    codec_scale=0.50,
+AS5_M4_PRO_REGISTRY: tuple[AS5KernelSpec, ...] = build_node_kernel_specs(
+    M4_PRO_NODE, name_prefix="m4pro"
 )
-
-# NVIDIA RTX 5090 (Blackwell sm_120a): 1792 GB/s GDDR7, 170 SMs.
-# Calibrated explicitly for SM120 literal-SASS kernels and certified TC/wcodec kernels.
-# Note: wcodec_* entries routed through `_wcodec_linear_op` cast inputs to BF16 (`fp32_native=False`),
-# and SEL2_HAD_INT4 admits MPP_F16 / SIMD_GEMV only (NOT MPP_I8, where sm120_wcodec_gemm_s8 returns -1).
-SM120_RTX5090_REGISTRY: tuple[AS5KernelSpec, ...] = (
-    AS5KernelSpec(
-        name="sm120_rtx5090_bf16_sass",
-        codec=StorageCodec.BF16,
-        exec_codomain=ExecCodomain.SIMD_GEMV,
-        domains=(
-            DataDomain.WEIGHT,
-            DataDomain.RESIDUAL_ACT,
-            DataDomain.ROUTER_ACT,
-            DataDomain.WIRE_COMM,
-        ),
-        bpe_storage=16.00,
-        bpe_act=16.00,
-        peak_tflops=104.8,  # FP32 FMA peak on RTX 5090 (170 SMs * 128 CUDA cores * 2 * 2.41 GHz)
-        bw_gbs=1792.0,  # GDDR7 peak bandwidth
-        enc_gbs=0.0,
-        dec_gbs=0.0,
-        alpha_enc_us=0.0,
-        alpha_dec_us=0.0,
-        alpha_launch_us=1.8,
-        kl_weight=0.0,
-        kl_act=0.0,
-        kl_kv=0.0,
-        kl_router=0.0,
-        snr_db=52.0,
-        requires_aot=False,
-        fp32_native=False,
-    ),
-    AS5KernelSpec(
-        name="sm120_rtx5090_had_int4",
-        codec=StorageCodec.HAD_INT4,
-        exec_codomain=ExecCodomain.MPP_I8,
-        domains=(DataDomain.WEIGHT, DataDomain.WIRE_COMM),
-        bpe_storage=4.25,
-        bpe_act=8.00,
-        peak_tflops=241.2,
-        bw_gbs=1790.0,
-        enc_gbs=1340.0,
-        dec_gbs=1650.0,
-        alpha_enc_us=1.3,
-        alpha_dec_us=1.3,
-        alpha_launch_us=2.2,
-        kl_weight=0.00550,
-        kl_act=0.01200,
-        kl_kv=0.00480,
-        kl_router=0.03500,
-        snr_db=19.4,
-        requires_aot=False,
-        supports_had_passthrough=True,
-        fp32_native=False,
-    ),
-    AS5KernelSpec(
-        name="sm120_rtx5090_sel2_had_int4",
-        codec=StorageCodec.SEL2_HAD_INT4,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.WEIGHT, DataDomain.WIRE_COMM),
-        bpe_storage=5.00,
-        bpe_act=16.00,
-        peak_tflops=80.5,
-        bw_gbs=1790.0,
-        enc_gbs=1340.0,
-        dec_gbs=1200.0,
-        alpha_enc_us=1.8,
-        alpha_dec_us=1.5,
-        alpha_launch_us=2.5,
-        kl_weight=0.00320,
-        kl_act=0.00650,
-        kl_kv=0.00240,
-        kl_router=0.02000,
-        snr_db=22.8,
-        requires_aot=False,
-        supports_had_passthrough=True,
-        fp32_native=False,
-    ),
-    AS5KernelSpec(
-        name="sm120_rtx5090_had_int6",
-        codec=StorageCodec.HAD_INT6,
-        exec_codomain=ExecCodomain.MPP_I8,
-        domains=(
-            DataDomain.WEIGHT,
-            DataDomain.KV_HOT,
-            DataDomain.KV_COLD,
-            DataDomain.WIRE_COMM,
-        ),
-        bpe_storage=6.25,
-        bpe_act=8.00,
-        peak_tflops=196.7,
-        bw_gbs=1790.0,
-        enc_gbs=1340.0,
-        dec_gbs=1550.0,
-        alpha_enc_us=1.3,
-        alpha_dec_us=1.3,
-        alpha_launch_us=2.2,
-        kl_weight=0.00100,
-        kl_act=0.00420,
-        kl_kv=0.00150,
-        kl_router=0.01200,
-        snr_db=31.9,
-        requires_aot=False,
-        supports_had_passthrough=True,
-        fp32_native=False,
-    ),
-    AS5KernelSpec(
-        name="sm120_rtx5090_had_int8",
-        codec=StorageCodec.HAD_INT8,
-        exec_codomain=ExecCodomain.MPP_I8,
-        domains=(
-            DataDomain.WEIGHT,
-            DataDomain.RESIDUAL_ACT,
-            DataDomain.KV_HOT,
-            DataDomain.KV_COLD,
-            DataDomain.WIRE_COMM,
-        ),
-        bpe_storage=8.25,
-        bpe_act=8.00,
-        peak_tflops=342.7,
-        bw_gbs=1790.0,
-        enc_gbs=1340.0,
-        dec_gbs=1790.0,
-        alpha_enc_us=1.3,
-        alpha_dec_us=1.3,
-        alpha_launch_us=2.2,
-        kl_weight=0.00030,
-        kl_act=0.00103,
-        kl_kv=0.00083,
-        kl_router=0.00450,
-        snr_db=39.7,
-        requires_aot=False,
-        supports_had_passthrough=True,
-        fp32_native=False,
-    ),
-    AS5KernelSpec(
-        name="sm120_rtx5090_nvfp4",
-        codec=StorageCodec.NVFP4,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.WEIGHT,),
-        bpe_storage=4.50,
-        bpe_act=4.50,
-        peak_tflops=1040.2,
-        bw_gbs=1790.0,
-        enc_gbs=1050.0,
-        dec_gbs=1790.0,
-        alpha_enc_us=2.0,
-        alpha_dec_us=1.5,
-        alpha_launch_us=3.5,
-        kl_weight=0.00450,
-        kl_act=0.00800,
-        kl_kv=0.00420,
-        kl_router=0.02500,
-        snr_db=22.5,
-        requires_aot=False,
-        supports_had_passthrough=True,
-        fp32_native=True,
-    ),
-    AS5KernelSpec(
-        name="sm120_rtx5090_lut4_16",
-        codec=StorageCodec.LUT4_16,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.WEIGHT,),
-        bpe_storage=4.25,
-        bpe_act=8.00,
-        peak_tflops=231.7,
-        bw_gbs=1790.0,
-        enc_gbs=1340.0,
-        dec_gbs=1700.0,
-        alpha_enc_us=2.0,
-        alpha_dec_us=1.5,
-        alpha_launch_us=2.2,
-        kl_weight=0.00460,
-        kl_act=0.03000,
-        kl_kv=0.01176,
-        kl_router=0.04000,
-        snr_db=19.9,
-        requires_aot=True,
-        fp32_native=False,
-    ),
-    AS5KernelSpec(
-        name="sm120_rtx5090_mxfp8",
-        codec=StorageCodec.MXFP8,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.WEIGHT, DataDomain.RESIDUAL_ACT, DataDomain.KV_HOT),
-        bpe_storage=8.25,
-        bpe_act=8.00,
-        peak_tflops=422.8,
-        bw_gbs=1790.0,
-        enc_gbs=1050.0,
-        dec_gbs=1790.0,
-        alpha_enc_us=1.5,
-        alpha_dec_us=1.5,
-        alpha_launch_us=3.5,
-        kl_weight=0.00060,
-        kl_act=0.00120,
-        kl_kv=0.00080,
-        kl_router=0.00350,
-        snr_db=34.0,
-        requires_aot=False,
-        fp32_native=True,
-    ),
-    AS5KernelSpec(
-        name="sm120_rtx5090_bs46",
-        codec=StorageCodec.BS46,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.KV_COLD,),
-        bpe_storage=5.25,
-        bpe_act=16.00,
-        peak_tflops=185.0,
-        bw_gbs=1790.0,
-        enc_gbs=820.0,
-        dec_gbs=1400.0,
-        alpha_enc_us=2.0,
-        alpha_dec_us=2.0,
-        alpha_launch_us=2.4,
-        kl_weight=0.00110,
-        kl_act=0.00300,
-        kl_kv=0.00160,
-        kl_router=0.01500,
-        snr_db=27.5,
-        requires_aot=False,
-        supports_had_passthrough=True,
-        fp32_native=False,
-    ),
-    AS5KernelSpec(
-        name="sm120_rtx5090_router_subspace_4b",
-        codec=StorageCodec.ROUTER_SUBSPACE_4B,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.ROUTER_ACT, DataDomain.WIRE_COMM),
-        bpe_storage=5.06,
-        bpe_act=5.06,
-        peak_tflops=104.8,
-        bw_gbs=1790.0,
-        enc_gbs=760.0,
-        dec_gbs=880.0,
-        alpha_enc_us=2.5,
-        alpha_dec_us=2.5,
-        alpha_launch_us=2.5,
-        kl_weight=0.00500,
-        kl_act=0.00010,
-        kl_kv=0.00600,
-        kl_router=0.0,
-        snr_db=28.0,
-        requires_aot=False,
-        fp32_native=True,
-    ),
-    AS5KernelSpec(
-        name="sm120_rtx5090_router_subspace_6b",
-        codec=StorageCodec.ROUTER_SUBSPACE_6B,
-        exec_codomain=ExecCodomain.MPP_F16,
-        domains=(DataDomain.ROUTER_ACT, DataDomain.WIRE_COMM),
-        bpe_storage=7.06,
-        bpe_act=7.06,
-        peak_tflops=104.8,
-        bw_gbs=1790.0,
-        enc_gbs=720.0,
-        dec_gbs=840.0,
-        alpha_enc_us=2.5,
-        alpha_dec_us=2.5,
-        alpha_launch_us=2.5,
-        kl_weight=0.00120,
-        kl_act=0.00001,
-        kl_kv=0.00150,
-        kl_router=0.0,
-        snr_db=36.0,
-        requires_aot=False,
-        fp32_native=True,
-    ),
+SM120_RTX5090_REGISTRY: tuple[AS5KernelSpec, ...] = build_node_kernel_specs(
+    RTX_5090_NODE, name_prefix="sm120_rtx5090"
 )
 
 AS5_HARDWARE_REGISTRIES: dict[str, tuple[AS5KernelSpec, ...]] = {
@@ -1072,6 +608,16 @@ AS5_HARDWARE_REGISTRIES: dict[str, tuple[AS5KernelSpec, ...]] = {
     "sm120_rtx5090": SM120_RTX5090_REGISTRY,
 }
 HARDWARE_REGISTRIES = AS5_HARDWARE_REGISTRIES
+
+
+def get_hardware_registry(target: str | NodeArch) -> tuple[AS5KernelSpec, ...]:
+    """Return derived ``AS5KernelSpec`` tuple for any registered or custom ``NodeArch``."""
+    if isinstance(target, NodeArch):
+        return build_node_kernel_specs(target)
+    key = target.strip().lower().replace("-", "_")
+    if key in AS5_HARDWARE_REGISTRIES:
+        return AS5_HARDWARE_REGISTRIES[key]
+    return build_node_kernel_specs(get_node_arch(key))
 
 
 def resolve_exec_codomain(

@@ -123,9 +123,34 @@ from .sm120_isa import (
     insn_umov_imm,
 )
 
-MOE_SASS_WARPS_PER_CTA = 8
-MOE_SASS_THREADS_PER_CTA = MOE_SASS_WARPS_PER_CTA * 32  # 256 threads/CTA
-MOE_SASS_MAX_DIM = 4096
+from .hardware_model import (
+    NodeArch,
+    RTX_5090_NODE,
+    derive_tiling_and_occupancy,
+    get_node_arch,
+)
+
+
+def moe_max_dim_for_node(
+    node_arch: str | NodeArch = RTX_5090_NODE,
+    *,
+    max_rows: int = 8,
+) -> int:
+    """Derive max MoE feature dimension fitting CTA SRAM on ``node_arch``."""
+    node = get_node_arch(node_arch)
+    feas = derive_tiling_and_occupancy(
+        node, elem_bytes=2, warps_per_cta=8, max_unroll=max_rows, alignment=node.fwht_quantum
+    )
+    isa_cap = 4096 if node.backend == "cuda_sm120" else feas.max_k_in_sram
+    return min(feas.max_k_in_sram, isa_cap)
+
+
+_SM120_MOE_FEAS = derive_tiling_and_occupancy(
+    RTX_5090_NODE, elem_bytes=2, warps_per_cta=8, max_unroll=8, alignment=64
+)
+MOE_SASS_WARPS_PER_CTA = _SM120_MOE_FEAS.recommended_warps_per_cta
+MOE_SASS_THREADS_PER_CTA = MOE_SASS_WARPS_PER_CTA * RTX_5090_NODE.primary_cu.warp_size
+MOE_SASS_MAX_DIM = moe_max_dim_for_node(RTX_5090_NODE)
 MOE_SASS_SUPPORTED_ACTIVATIONS: tuple[str, ...] = ("gelu_tanh", "silu", "relu2")
 
 _ACT_KERNEL_SUFFIX: dict[str, str] = {

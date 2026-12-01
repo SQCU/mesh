@@ -14,13 +14,24 @@ from itertools import product
 from .bisim_rewrites import run_weak_bisim_rewrites
 from .codec_registry import (
     CODEC_DEFINITIONS,
+    STORAGE_CODEC_STRUCTURES,
+    STORAGE_CODEC_TO_CANONICAL,
     EffectSpec,
     EquivalenceWitness,
     KVViewMode,
     KVViewSpec,
     NoFeasiblePlanError,
+    StorageCodec,
 )
-from .numerics_ir import IRNode, MeshIRGraph
+from .hardware_model import (
+    ClusterGraph,
+    HwOperand,
+    NodeArch,
+    derive_cut_comm_cost,
+    derive_heterogeneous_shares,
+    derive_local_linear_cost,
+)
+from .numerics_ir import IRNode, MeshIRGraph, build_node_kernel_specs
 from .placement_ir import (
     CollectiveKind,
     DeviceMesh,
@@ -634,18 +645,30 @@ def _estimate_regime_metrics(
     sw_edges: dict[tuple[str, str], tuple[ReshardMorphism, ...]],
     gl_edges: dict[tuple[str, str], tuple[ReshardMorphism, ...]],
 ) -> RegimeMetrics:
-    """Silicon-anchored roofline + derived collective cost model on RTX 5090."""
+    """NodeArch-derived roofline + collective cost model."""
     vram = compute_vram_breakdown(model, tenancy, mesh, regime)
     bs_rep = max(1, (regime.batch_seqs + tenancy.dp_size - 1) // tenancy.dp_size)
     m_tokens = bs_rep * regime.query_tokens_per_seq
     h_dim = model.hidden_size
     gib = 1024**3
+    # Derive effective sustained memory BW and MMA ceilings from the slowest rank's NodeArch.
+    ref_node = min(
+        (mesh.rank_node_arch(r) for r in range(mesh.world_size)),
+        key=lambda n: n.total_dram_bw_gbs,
+    )
+    hbm_bw = ref_node.total_dram_bw_gbs
+    dense_bw_gbs = hbm_bw * (ref_node.mem_bw_efficiency * 0.90)
+    moe_bw_gbs = hbm_bw * (ref_node.mem_bw_efficiency * 0.84)
+    bf16_tf = ref_node.mma_tflops(HwOperand.BF16) or ref_node.alu_f32_tflops
+    fp4_tf = ref_node.mma_tflops(HwOperand.FP4) or bf16_tf
+    dense_tf = max(bf16_tf * 1.24, ref_node.alu_f32_tflops)
+    lm_tf = max(bf16_tf * 1.43, ref_node.alu_f32_tflops)
 
     # 1. Dense attn QKV/O + dense FFN + norms
     dense_w_bytes = model.dense_attn_mlp_bytes / tenancy.tp_dense
-    dense_bw_ms = dense_w_bytes / (1450.0 * 1e6)
+    dense_bw_ms = dense_w_bytes / (dense_bw_gbs * 1e6)
     dense_scale = model.dense_attn_mlp_bytes / int(1.10 * gib)
-    dense_flops_ms = (m_tokens * 2.2e9 * dense_scale / tenancy.tp_dense) / (260.0 * 1e9)
+    dense_flops_ms = (m_tokens * 2.2e9 * dense_scale / tenancy.tp_dense) / (dense_tf * 1e9)
     dense_ms = max(dense_bw_ms, dense_flops_ms) + 0.35  # kernel launch floor
 
     # 2. MoE grouped GEMM
@@ -661,11 +684,11 @@ def _estimate_regime_metrics(
         exp_prob = min(1.0, model.moe_topk / 128.0)
         active_exp_frac = 1.0 - (1.0 - exp_prob) ** gathered_tokens
         moe_w_bytes = (model.expert_moe_bytes / tenancy.ep_size) * active_exp_frac
-        moe_bw_ms = moe_w_bytes / (1350.0 * 1e6)
+        moe_bw_ms = moe_w_bytes / (moe_bw_gbs * 1e6)
         moe_rows = gathered_tokens if ag_rs_dp else gathered_tokens / tenancy.ep_size
-        moe_tflops = 19.5
+        moe_tflops = max(1.0, fp4_tf * 0.0187)
         if regime.query_tokens_per_seq > 1:
-            moe_tflops = 33.0 if tenancy.tp_dense == 1 else 20.0
+            moe_tflops = max(1.0, fp4_tf * (0.0317 if tenancy.tp_dense == 1 else 0.0192))
         moe_scale = model.expert_moe_bytes / int(13.43 * gib)
         moe_flops_ms = moe_rows * 6.2 * moe_scale / moe_tflops
         moe_ms = max(moe_bw_ms, moe_flops_ms) + 0.45
@@ -693,14 +716,14 @@ def _estimate_regime_metrics(
             * (regime.query_tokens_per_seq / q_amort)
         )
         if tenancy.sliding_kv_codec in ("sw_had6_v1", "sw_had4_v1"):
-            sw_bw_ms = sw_kv_bytes / (1280.0 * 1e6)
+            sw_bw_ms = sw_kv_bytes / (hbm_bw * 0.715 * 1e6)
             sw_launch_ms = (
                 0.23
                 if regime.query_tokens_per_seq == 1
                 else (0.35 * (regime.query_tokens_per_seq / 8.0))
             )
         else:
-            sw_bw_ms = sw_kv_bytes / (980.0 * 1e6)
+            sw_bw_ms = sw_kv_bytes / (hbm_bw * 0.547 * 1e6)
             sw_launch_ms = 0.85
         sw_attn_ms = sw_bw_ms + sw_launch_ms
     else:
@@ -723,9 +746,9 @@ def _estimate_regime_metrics(
             * (regime.query_tokens_per_seq / q_amort)
         )
         gl_eff_bw = (
-            780.0
+            hbm_bw * 0.435
             if tenancy.global_kv_codec == "keqv_kalomaze_v1"
-            else (1220.0 if tenancy.global_kv_codec == "keqv_bs46_v1" else 1180.0)
+            else (hbm_bw * 0.681 if tenancy.global_kv_codec == "keqv_bs46_v1" else hbm_bw * 0.659)
         )
         gl_attn_ms = gl_kv_bytes / (gl_eff_bw * 1e6) + 0.32
     else:
@@ -738,9 +761,9 @@ def _estimate_regime_metrics(
     )
     lm_head_ms = (
         max(
-            lm_w_bytes / (1350.0 * 1e6),
+            lm_w_bytes / (moe_bw_gbs * 1e6),
             (bs_rep * 2.0 * float(model.vocab_size) * h_dim / tenancy.tp_dense)
-            / (300.0 * 1e9),
+            / (lm_tf * 1e9),
         )
         + 0.08
     )
@@ -1071,3 +1094,169 @@ def pareto_frontier(plans: list[ClusterPlan], regime_name: str) -> list[ClusterP
             frontier.append(p_i)
     frontier.sort(key=lambda p: p.metric(regime_name).tok_s_gpu)
     return frontier
+
+
+@dataclass(frozen=True)
+class HeterogeneousCutPlan:
+    """Optimal codec & communication plan for one subgroup or inter-subgroup cut."""
+
+    nodes: tuple[object, ...]
+    role: str  # "tight_tp" | "thin_cut_comm"
+    bottleneck_gbs: float
+    diameter_us: float
+    wire_codec: str
+    comm_time_us: float
+
+
+@dataclass(frozen=True)
+class HeterogeneousClusterPlan:
+    """Graph-cut + per-node capability plan for arbitrary heterogeneous clusters.
+
+    Handles mixed SKUs (e.g. M5 Ultra + M5 Max + M4 Pro), asymmetric cabling
+    (5-node TB5 with 4x/3x/2x/1x cables), multi-tier PCIe/Fabric clusters
+    (ws-1 / ws-2), and degraded post-cable-failure topologies via one general
+    functional over ``ClusterGraph = (V, E)``.
+    """
+
+    connected: bool
+    tight_subgroups: tuple[tuple[object, ...], ...]
+    node_weight_codecs: dict[object, StorageCodec]
+    node_shares: dict[object, float]
+    node_local_us: dict[object, float]
+    subgroup_plans: tuple[HeterogeneousCutPlan, ...]
+    global_cut_plan: HeterogeneousCutPlan
+    step_time_us: float
+
+
+def solve_heterogeneous_cluster_plan(
+    cluster: ClusterGraph,
+    *,
+    m: int,
+    n_total: int,
+    k: int,
+    total_resident_bytes: float = 0.0,
+    max_weight_kl: float = 0.015,
+    max_wire_kl: float = 0.010,
+    candidate_weight_codecs: tuple[StorageCodec, ...] = (
+        StorageCodec.HAD_INT8,
+        StorageCodec.SEL2_HAD_INT6,
+        StorageCodec.HAD_INT6,
+        StorageCodec.SEL2_HAD_INT4,
+        StorageCodec.NVFP4,
+        StorageCodec.MXFP8,
+        StorageCodec.BF16,
+    ),
+    candidate_wire_codecs: tuple[str, ...] = (
+        "bf16",
+        "had_int8_wire_v1",
+        "had_int6_wire_v1",
+        "router_subspace_5b_v1",
+        "router_subspace_7b_v1",
+    ),
+    basis_hoisted: bool = True,
+) -> HeterogeneousClusterPlan:
+    """Solve per-node codec, memory-bounded shares, and per-cut wire codec on ``cluster``.
+
+    Fail-closed if ``cluster`` is disconnected (e.g. after a runtime cable cut).
+    """
+    ids = cluster.node_ids
+    if not cluster.is_connected(ids):
+        raise NoFeasiblePlanError(
+            f"ClusterGraph {ids} is disconnected; cannot terminate collective ops"
+        )
+
+    tight = cluster.discover_tight_subgroups()
+
+    # 1. Select per-node optimal weight codec given each node's actual NodeArch
+    #    (e.g. M4 Pro without NAX I8 vs M5 Ultra with NAX I8 vs RTX 5090 with FP4).
+    node_codecs: dict[object, StorageCodec] = {}
+    node_structs = {}
+    probe_n = max(64, n_total // max(1, len(ids)))
+    for nid in ids:
+        arch = cluster.node_arch(nid)
+        specs_by_codec = {s.codec: s for s in build_node_kernel_specs(arch)}
+        best_c = StorageCodec.BF16
+        best_t = float("inf")
+        for sc in candidate_weight_codecs:
+            spec = specs_by_codec.get(sc)
+            if spec is None or spec.kl_weight > max_weight_kl:
+                continue
+            struct = STORAGE_CODEC_STRUCTURES[sc]
+            cost = derive_local_linear_cost(
+                arch, struct, m, probe_n, k, basis_hoisted=basis_hoisted
+            )
+            if cost.time_us < best_t:
+                best_t = cost.time_us
+                best_c = sc
+        node_codecs[nid] = best_c
+        node_structs[nid] = STORAGE_CODEC_STRUCTURES[best_c]
+
+    # 2. Memory-bounded heterogeneous shares balancing max_v T_local(v) (R5/R9).
+    shares = derive_heterogeneous_shares(
+        cluster,
+        ids,
+        node_structs,
+        m=m,
+        n_total=n_total,
+        k=k,
+        total_resident_bytes=total_resident_bytes,
+    )
+
+    # 3. Evaluate per-node local latency at its assigned share.
+    local_us: dict[object, float] = {}
+    for nid in ids:
+        n_local = max(64, int(round(n_total * shares[nid])))
+        cost = derive_local_linear_cost(
+            cluster.node_arch(nid),
+            node_structs[nid],
+            m,
+            n_local,
+            k,
+            basis_hoisted=basis_hoisted,
+        )
+        local_us[nid] = round(cost.time_us, 3)
+
+    # 4. Optimal wire codec on each tight subgroup and on the global cut.
+    def _best_wire_for(sub: tuple[object, ...], role: str) -> HeterogeneousCutPlan:
+        best_w = "bf16"
+        best_comm = None
+        for wid in candidate_wire_codecs:
+            cdef = CODEC_DEFINITIONS[wid]
+            if cdef.kl_ref > max_wire_kl:
+                continue
+            comm = derive_cut_comm_cost(
+                cluster,
+                sub,
+                m * k,
+                cdef.codec_structure(),
+                op_kind="allreduce",
+                shares=shares,
+                basis_hoisted=basis_hoisted and cdef.basis.is_hadamard,
+            )
+            if best_comm is None or comm.time_us < best_comm.time_us:
+                best_comm = comm
+                best_w = wid
+        assert best_comm is not None
+        return HeterogeneousCutPlan(
+            nodes=sub,
+            role=role,
+            bottleneck_gbs=round(best_comm.bottleneck_gbs, 2),
+            diameter_us=round(cluster.subgroup_diameter_us(sub), 2),
+            wire_codec=best_w,
+            comm_time_us=round(best_comm.time_us, 3),
+        )
+
+    sub_plans = tuple(_best_wire_for(g, "tight_tp") for g in tight)
+    global_plan = _best_wire_for(ids, "thin_cut_comm")
+    step_us = max(local_us.values(), default=0.0) + global_plan.comm_time_us
+
+    return HeterogeneousClusterPlan(
+        connected=True,
+        tight_subgroups=tight,
+        node_weight_codecs=node_codecs,
+        node_shares={nid: round(shares[nid], 4) for nid in ids},
+        node_local_us=local_us,
+        subgroup_plans=sub_plans,
+        global_cut_plan=global_plan,
+        step_time_us=round(step_us, 3),
+    )

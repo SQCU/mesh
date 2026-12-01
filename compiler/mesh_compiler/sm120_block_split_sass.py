@@ -79,10 +79,44 @@ from .sm120_isa import (
     insn_umov_imm,
 )
 
-# Max K supported in SMEM BF16 buffer (dynamic SMEM = m * align64(K) * 2)
-BLOCK_SPLIT_SASS_MAX_K = 4096
-BLOCK_SPLIT_WARPS_PER_CTA = 8
-BLOCK_SPLIT_THREADS_PER_CTA = BLOCK_SPLIT_WARPS_PER_CTA * 32  # 256 threads/CTA
+from .hardware_model import (
+    NodeArch,
+    RTX_5090_NODE,
+    derive_tiling_and_occupancy,
+    get_node_arch,
+)
+
+
+def block_split_max_k_for_node(
+    node_arch: str | NodeArch = RTX_5090_NODE,
+    *,
+    max_m_unroll: int = 8,
+    min_ctas_per_cu: int = 1,
+) -> int:
+    """Derive max K fitting ``max_m_unroll`` BF16 rows inside CU dynamic SRAM."""
+    node = get_node_arch(node_arch)
+    # Cap by usable SRAM (dividing by 2 for safety headroom alongside 8-row unroll).
+    feas = derive_tiling_and_occupancy(
+        node,
+        elem_bytes=2,
+        regs_per_thread_base=48,
+        regs_per_unroll=12,
+        warps_per_cta=8,
+        min_ctas_per_cu=min_ctas_per_cu,
+        max_unroll=max_m_unroll,
+        alignment=node.fwht_quantum,
+    )
+    # 12-bit signed SMEM offset encoding on SM120 bounds single-pass row stride to 8 KiB (K=4096).
+    isa_offset_k = 4096 if node.backend == "cuda_sm120" else feas.max_k_in_sram
+    return min(feas.max_k_in_sram, isa_offset_k)
+
+
+_SM120_BS_FEAS = derive_tiling_and_occupancy(
+    RTX_5090_NODE, elem_bytes=2, warps_per_cta=8, max_unroll=8, alignment=64
+)
+BLOCK_SPLIT_SASS_MAX_K = block_split_max_k_for_node(RTX_5090_NODE)
+BLOCK_SPLIT_WARPS_PER_CTA = _SM120_BS_FEAS.recommended_warps_per_cta
+BLOCK_SPLIT_THREADS_PER_CTA = BLOCK_SPLIT_WARPS_PER_CTA * RTX_5090_NODE.primary_cu.warp_size
 
 
 def block_split_smem_row_bytes(k_total: int) -> int:

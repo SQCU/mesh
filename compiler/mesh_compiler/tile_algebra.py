@@ -11,6 +11,15 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any
 
+from .hardware_model import (
+    HwOperand,
+    M5_ULTRA_NODE,
+    NODE_REGISTRY,
+    NodeArch,
+    RTX_5090_NODE,
+    get_node_arch,
+)
+
 MESH_TILE_QUANTUM: int = 64
 _SUPPORTED_KV_BITS: tuple[int, ...] = (4, 6, 8, 16)
 
@@ -102,19 +111,29 @@ class HardwareTileAlgebra:
     cacheline_bytes: int
     max_grid_y: int
 
+    @classmethod
+    def from_node_arch(cls, target: str | NodeArch) -> HardwareTileAlgebra:
+        """Derive ``HardwareTileAlgebra`` directly from a declarative ``NodeArch``."""
+        node = get_node_arch(target)
+        cu = node.primary_cu
+        m_bf16 = cu.mma_for(HwOperand.BF16) or cu.mma_for(HwOperand.F16)
+        m_fp8 = cu.mma_for(HwOperand.FP8) or cu.mma_for(HwOperand.I8) or m_bf16
+        m_fp4 = cu.mma_for(HwOperand.FP4) or m_fp8 or m_bf16
+        return cls(
+            target=node.sku_id,
+            mma_m=m_bf16.tile_m if m_bf16 else 8,
+            mma_n=m_bf16.tile_n if m_bf16 else 8,
+            mma_k_bf16=m_bf16.tile_k if m_bf16 else 8,
+            mma_k_fp8=m_fp8.tile_k if m_fp8 else 8,
+            mma_k_nvfp4=m_fp4.tile_k if m_fp4 else 8,
+            warp_size=cu.warp_size,
+            fwht_quantum=node.fwht_quantum,
+            cacheline_bytes=cu.cacheline_bytes,
+            max_grid_y=node.max_grid_dims[1],
+        )
 
-SM120_TILE_ALGEBRA = HardwareTileAlgebra(
-    target="sm120_rtx5090",
-    mma_m=16,
-    mma_n=8,
-    mma_k_bf16=16,
-    mma_k_fp8=32,
-    mma_k_nvfp4=64,
-    warp_size=32,
-    fwht_quantum=MESH_TILE_QUANTUM,
-    cacheline_bytes=128,
-    max_grid_y=65535,
-)
+
+SM120_TILE_ALGEBRA = HardwareTileAlgebra.from_node_arch(RTX_5090_NODE)
 
 AS5_METAL4_TILE_ALGEBRA = HardwareTileAlgebra(
     target="as5_metal4",
@@ -123,10 +142,10 @@ AS5_METAL4_TILE_ALGEBRA = HardwareTileAlgebra(
     mma_k_bf16=8,
     mma_k_fp8=8,
     mma_k_nvfp4=8,
-    warp_size=32,
-    fwht_quantum=MESH_TILE_QUANTUM,
-    cacheline_bytes=128,
-    max_grid_y=0xFFFFFFFF,
+    warp_size=M5_ULTRA_NODE.primary_cu.warp_size,
+    fwht_quantum=M5_ULTRA_NODE.fwht_quantum,
+    cacheline_bytes=M5_ULTRA_NODE.primary_cu.cacheline_bytes,
+    max_grid_y=M5_ULTRA_NODE.max_grid_dims[1],
 )
 
 
@@ -753,9 +772,15 @@ class MatmulTileFactorization:
 
 
 def tile_algebra_for_target(target_hint: Any) -> HardwareTileAlgebra:
-    """Resolve ``HardwareTileAlgebra`` from a target name, registry, or mesh hint."""
+    """Resolve ``HardwareTileAlgebra`` from a ``NodeArch``, SKU name, registry, or mesh hint."""
     if isinstance(target_hint, HardwareTileAlgebra):
         return target_hint
+    if isinstance(target_hint, NodeArch):
+        return HardwareTileAlgebra.from_node_arch(target_hint)
+    if isinstance(target_hint, str):
+        key = target_hint.strip().lower().replace("-", "_")
+        if key in NODE_REGISTRY and key not in ("as5_metal4",):
+            return HardwareTileAlgebra.from_node_arch(NODE_REGISTRY[key])
     if isinstance(target_hint, (tuple, list)) and target_hint:
         first_name = str(getattr(target_hint[0], "name", target_hint[0])).lower()
         if any(tok in first_name for tok in ("sm120", "rtx5090", "cutlass", "cublas")):
@@ -764,7 +789,7 @@ def tile_algebra_for_target(target_hint: Any) -> HardwareTileAlgebra:
     hint = str(target_hint or "").lower()
     if any(tok in hint for tok in ("sm120", "rtx5090", "cuda", "nvlink", "pcie")):
         return SM120_TILE_ALGEBRA
-    if any(tok in hint for tok in ("as5", "m5", "metal", "mps", "tb5", "rdma")):
+    if any(tok in hint for tok in ("as5", "m5", "m4", "metal", "mps", "tb5", "rdma")):
         return AS5_METAL4_TILE_ALGEBRA
     return SM120_TILE_ALGEBRA
 

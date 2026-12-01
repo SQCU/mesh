@@ -5,6 +5,13 @@ from dataclasses import dataclass
 import math
 
 from .algebra import RED_NONE, RED_SUM_F16, RED_SUM_F32, RED_SUM_HAD_I6, RED_SUM_HAD_I8
+from .hardware_model import (
+    CodecStructure,
+    HwOperand,
+    NodeArch,
+    derive_codec_bw,
+    get_node_arch,
+)
 
 CODEC_BF16 = 0
 CODEC_HAD_INT8 = 1
@@ -41,19 +48,112 @@ class CodecSpec:
     in_switch_op: int | None = None
 
 
-M5_CODEC_TABLE: tuple[CodecSpec, ...] = (
-    CodecSpec(CODEC_BF16, "bf16", 16.00, 0.0, 0.0, 0.0, 45.0, 0.0, 0.0, 0.00000, 0.00000, False, RED_SUM_F16),
-    CodecSpec(CODEC_HAD_INT8, "had_int8", 8.50, 0.0, 238.3, 262.1, 35.0, 3.0, 3.0, 0.00103, 0.00083, False, RED_SUM_HAD_I8),
-    CodecSpec(CODEC_HAD_INT6_PK, "had_int6_pk", 6.50, 0.0, 117.4, 231.9, 8.0, 3.0, 3.0, 0.00420, 0.00150, False, RED_SUM_HAD_I6),
-    CodecSpec(CODEC_HAD_INT6_ANS, "had_int6_ans", 5.28, 160.0, 118.5, 83.3, 0.0, 7.0, 7.0, 0.00420, 0.00150, True, None),
-    CodecSpec(CODEC_CHSPLIT_ANS, "chsplit_ans", 3.55, 224.0, 83.3, 88.3, 0.0, 9.0, 9.0, 0.00450, 0.00200, False, None),
-    CodecSpec(CODEC_MST_MEALY, "mst_mealy", 3.20, 320.0, 53.0, 33.5, 0.0, 14.0, 14.0, 0.02500, 0.00669, False, None),
-    CodecSpec(CODEC_RVQ4_LUT2S, "rvq4_lut2s", 4.00, 0.0, 2.0, 551.8, 0.0, 12.0, 5.0, 0.03000, 0.01176, True, None),
-    CodecSpec(CODEC_RVQ4_B8_3S, "rvq4_b8_3s", 7.25, 0.0, 1.5, 175.0, 0.0, 30.0, 16.0, 0.00900, 0.00263, True, None),
-    CodecSpec(CODEC_KALOMAZE_27B_DRAM, "kalomaze_27b_dram", 3.75, 0.0, 2.0, 245.0, 0.0, 14.0, 6.0, 0.02500, 0.00633, True, None),
-    CodecSpec(CODEC_KALOMAZE_27B_ADC, "kalomaze_27b_adc", 3.75, 0.0, 2.0, 810.3, 0.0, 14.0, 6.0, 0.02500, 0.00633, True, None),
-    CodecSpec(CODEC_KALOMAZE_27B_G4, "kalomaze_27b_g4", 2.52, 0.0, 2.0, 810.3, 0.0, 14.0, 6.0, 0.02500, 0.00633, True, None),
+# Hardware-independent structural definitions for wire / KV codecs.
+# Runtime encode/decode speeds are derived functionally via ``build_wire_codec_table(node)``.
+_WIRE_CODEC_STRUCTURES: tuple[tuple[int, str, CodecStructure, float, float, float, int | None], ...] = (
+    (
+        CODEC_BF16,
+        "bf16",
+        CodecStructure(bpe_payload=16.00, header_bytes_fixed=0.0, basis_ops_per_elem=0.0, unpack_ops_by_operand=((HwOperand.BF16, 0.0),), pack_ops_per_elem=0.0),
+        1.0, 0.00000, 0.00000, RED_SUM_F16,
+    ),
+    (
+        CODEC_HAD_INT8,
+        "had_int8",
+        CodecStructure(bpe_payload=8.50, header_bytes_fixed=0.0, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.I8, 1.0), (HwOperand.BF16, 2.5)), pack_ops_per_elem=3.0, supports_had_passthrough=True, load_efficiency=0.98, store_efficiency=0.95),
+        0.78, 0.00103, 0.00083, RED_SUM_HAD_I8,
+    ),
+    (
+        CODEC_HAD_INT6_PK,
+        "had_int6_pk",
+        CodecStructure(bpe_payload=6.50, header_bytes_fixed=0.0, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.I8, 4.5), (HwOperand.BF16, 5.5)), pack_ops_per_elem=7.0, supports_had_passthrough=True, load_efficiency=0.95, store_efficiency=0.88),
+        0.18, 0.00420, 0.00150, RED_SUM_HAD_I6,
+    ),
+    (
+        CODEC_HAD_INT6_ANS,
+        "had_int6_ans",
+        CodecStructure(bpe_payload=5.28, header_bytes_fixed=160.0, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.BF16, 48.0),), pack_ops_per_elem=36.0, requires_aot=True, load_efficiency=0.75, store_efficiency=0.75),
+        0.0, 0.00420, 0.00150, None,
+    ),
+    (
+        CODEC_CHSPLIT_ANS,
+        "chsplit_ans",
+        CodecStructure(bpe_payload=3.55, header_bytes_fixed=224.0, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.BF16, 52.0),), pack_ops_per_elem=46.0, load_efficiency=0.75, store_efficiency=0.75),
+        0.0, 0.00450, 0.00200, None,
+    ),
+    (
+        CODEC_MST_MEALY,
+        "mst_mealy",
+        CodecStructure(bpe_payload=3.20, header_bytes_fixed=320.0, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.BF16, 120.0),), pack_ops_per_elem=78.0, load_efficiency=0.65, store_efficiency=0.65),
+        0.0, 0.02500, 0.00669, None,
+    ),
+    (
+        CODEC_RVQ4_LUT2S,
+        "rvq4_lut2s",
+        CodecStructure(bpe_payload=4.00, header_bytes_fixed=0.0, basis_ops_per_elem=0.0, unpack_ops_by_operand=((HwOperand.BF16, 4.5),), pack_ops_per_elem=12000.0, sram_lut_bytes=64, requires_aot=True, load_efficiency=0.95),
+        0.0, 0.03000, 0.01176, None,
+    ),
+    (
+        CODEC_RVQ4_B8_3S,
+        "rvq4_b8_3s",
+        CodecStructure(bpe_payload=7.25, header_bytes_fixed=0.0, basis_ops_per_elem=0.0, unpack_ops_by_operand=((HwOperand.BF16, 18.0),), pack_ops_per_elem=18000.0, sram_lut_bytes=256, requires_aot=True, load_efficiency=0.88),
+        0.0, 0.00900, 0.00263, None,
+    ),
+    (
+        CODEC_KALOMAZE_27B_DRAM,
+        "kalomaze_27b_dram",
+        CodecStructure(bpe_payload=3.75, header_bytes_fixed=0.0, basis_ops_per_elem=0.0, unpack_ops_by_operand=((HwOperand.BF16, 16.0),), pack_ops_per_elem=15000.0, requires_aot=True, load_efficiency=0.80),
+        0.0, 0.02500, 0.00633, None,
+    ),
+    (
+        CODEC_KALOMAZE_27B_ADC,
+        "kalomaze_27b_adc",
+        CodecStructure(bpe_payload=3.75, header_bytes_fixed=0.0, basis_ops_per_elem=0.0, unpack_ops_by_operand=((HwOperand.BF16, 3.0),), pack_ops_per_elem=15000.0, sram_lut_bytes=4096, requires_aot=True, load_efficiency=0.96),
+        0.0, 0.02500, 0.00633, None,
+    ),
+    (
+        CODEC_KALOMAZE_27B_G4,
+        "kalomaze_27b_g4",
+        CodecStructure(bpe_payload=2.52, header_bytes_fixed=0.0, basis_ops_per_elem=0.0, unpack_ops_by_operand=((HwOperand.BF16, 3.0),), pack_ops_per_elem=15000.0, sram_lut_bytes=4096, requires_aot=True, load_efficiency=0.96),
+        0.0, 0.02500, 0.00633, None,
+    ),
 )
+
+
+def build_wire_codec_table(
+    target: str | NodeArch = "m5_max",
+    *,
+    sw_base_gbps: float = 45.0,
+) -> tuple[CodecSpec, ...]:
+    """Derive ``CodecSpec`` table functionally from ``NodeArch`` x ``CodecStructure``."""
+    node = get_node_arch(target)
+    base_alpha = node.launch_alpha_us
+    specs: list[CodecSpec] = []
+    for cid, name, struct, sw_frac, kl_act, kl_kv, sw_op in _WIRE_CODEC_STRUCTURES:
+        enc_gbs, dec_gbs = derive_codec_bw(node, struct, basis_hoisted=False)
+        alpha_enc = 0.0 if cid == CODEC_BF16 else round(base_alpha + (0.8 if struct.basis_ops_per_elem > 0 else 0.0) + (8.0 if struct.requires_aot else 0.0), 2)
+        alpha_dec = 0.0 if cid == CODEC_BF16 else round(base_alpha + (0.8 if struct.basis_ops_per_elem > 0 else 0.0) + (2.5 if struct.sram_lut_bytes > 0 else 0.0), 2)
+        specs.append(
+            CodecSpec(
+                codec_id=cid,
+                name=name,
+                bpe_inf=struct.bpe_payload,
+                hdr_bytes_fixed=struct.header_bytes_fixed,
+                enc_gbps_bf16=enc_gbs,
+                dec_gbps_bf16=dec_gbs,
+                sw_red_gbps_bf16=round(sw_base_gbps * sw_frac, 2),
+                alpha_enc_us=alpha_enc,
+                alpha_dec_us=alpha_dec,
+                kl_act=kl_act,
+                kl_kv=kl_kv,
+                requires_aot=struct.requires_aot,
+                in_switch_op=sw_op,
+            )
+        )
+    return tuple(specs)
+
+
+M5_CODEC_TABLE: tuple[CodecSpec, ...] = build_wire_codec_table("m5_max")
 
 
 @dataclass(frozen=True)

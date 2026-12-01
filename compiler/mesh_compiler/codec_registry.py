@@ -15,6 +15,14 @@ from enum import Enum, IntEnum
 from types import MappingProxyType
 from typing import Any
 
+from .hardware_model import (
+    CodecStructure,
+    HwOperand,
+    NodeArch,
+    derive_codec_bw,
+    get_node_arch,
+)
+
 # Algebraic collective classes matching rdma/mesh-call.h & algebra.py
 ALG_NONE = 0
 ALG_C0_COMM = 1
@@ -214,6 +222,27 @@ class CodecDefinition:
     storage_codec: StorageCodec | None = None
     kl_ref: float = 0.0
     snr_db: float = 52.0
+    structure: CodecStructure | None = None
+
+    def codec_structure(self) -> CodecStructure:
+        """Return hardware-independent structural work/layout descriptor."""
+        if self.structure is not None:
+            return self.structure
+        if self.storage_codec is not None and self.storage_codec in STORAGE_CODEC_STRUCTURES:
+            base = STORAGE_CODEC_STRUCTURES[self.storage_codec]
+            return replace(
+                base,
+                bpe_payload=self.avg_bpe_payload,
+                block_elems=self.block_elems,
+                k_align=self.k_align,
+                basis_ops_per_elem=18.0 if self.basis.is_hadamard else 0.0,
+            )
+        return CodecStructure(
+            bpe_payload=self.avg_bpe_payload,
+            block_elems=self.block_elems,
+            k_align=self.k_align,
+            basis_ops_per_elem=18.0 if self.basis.is_hadamard else 0.0,
+        )
 
 
 @dataclass(frozen=True)
@@ -762,6 +791,240 @@ def verify_named_abi_table(
             )
 
 
+STORAGE_CODEC_STRUCTURES: dict[StorageCodec, CodecStructure] = {
+    StorageCodec.BF16: CodecStructure(
+        bpe_payload=16.00,
+        block_elems=1,
+        k_align=8,
+        basis_ops_per_elem=0.0,
+        unpack_ops_by_operand=((HwOperand.BF16, 0.0), (HwOperand.F16, 0.5)),
+        pack_ops_per_elem=0.0,
+        load_efficiency=1.0,
+        store_efficiency=1.0,
+    ),
+    StorageCodec.HAD_INT4: CodecStructure(
+        bpe_payload=4.25,
+        block_elems=64,
+        k_align=64,
+        basis_ops_per_elem=18.0,
+        unpack_ops_by_operand=(
+            (HwOperand.I8, 2.5),
+            (HwOperand.FP8, 4.0),
+            (HwOperand.FP4, 3.0),
+            (HwOperand.BF16, 4.0),
+            (HwOperand.F16, 4.0),
+        ),
+        pack_ops_per_elem=4.0,
+        supports_had_passthrough=True,
+        load_efficiency=0.96,
+        store_efficiency=0.92,
+    ),
+    StorageCodec.SEL2_HAD_INT4: CodecStructure(
+        bpe_payload=5.00,
+        block_elems=64,
+        k_align=64,
+        basis_ops_per_elem=18.0,
+        unpack_ops_by_operand=(
+            (HwOperand.BF16, 7.0),
+            (HwOperand.F16, 7.0),
+        ),
+        pack_ops_per_elem=10.0,
+        supports_had_passthrough=True,
+        load_efficiency=0.92,
+        store_efficiency=0.86,
+    ),
+    StorageCodec.HAD_INT6: CodecStructure(
+        bpe_payload=6.25,
+        block_elems=64,
+        k_align=64,
+        basis_ops_per_elem=18.0,
+        unpack_ops_by_operand=(
+            (HwOperand.I8, 4.5),
+            (HwOperand.FP8, 5.0),
+            (HwOperand.BF16, 5.5),
+            (HwOperand.F16, 5.5),
+        ),
+        pack_ops_per_elem=7.0,
+        supports_had_passthrough=True,
+        load_efficiency=0.95,
+        store_efficiency=0.88,
+    ),
+    StorageCodec.SEL2_HAD_INT6: CodecStructure(
+        bpe_payload=7.00,
+        block_elems=64,
+        k_align=64,
+        basis_ops_per_elem=18.0,
+        unpack_ops_by_operand=(
+            (HwOperand.BF16, 8.5),
+            (HwOperand.F16, 8.5),
+        ),
+        pack_ops_per_elem=13.0,
+        supports_had_passthrough=True,
+        load_efficiency=0.90,
+        store_efficiency=0.84,
+    ),
+    StorageCodec.HAD_INT8: CodecStructure(
+        bpe_payload=8.25,
+        block_elems=64,
+        k_align=64,
+        basis_ops_per_elem=18.0,
+        unpack_ops_by_operand=(
+            (HwOperand.I8, 1.0),
+            (HwOperand.FP8, 2.0),
+            (HwOperand.BF16, 2.5),
+            (HwOperand.F16, 2.5),
+        ),
+        pack_ops_per_elem=3.0,
+        supports_had_passthrough=True,
+        load_efficiency=0.98,
+        store_efficiency=0.95,
+    ),
+    StorageCodec.LUT4_16: CodecStructure(
+        bpe_payload=4.25,
+        block_elems=64,
+        k_align=64,
+        basis_ops_per_elem=18.0,
+        unpack_ops_by_operand=(
+            (HwOperand.FP8, 4.5),
+            (HwOperand.BF16, 4.5),
+            (HwOperand.F16, 4.5),
+        ),
+        pack_ops_per_elem=12000.0,
+        sram_lut_bytes=64,
+        requires_aot=True,
+        load_efficiency=0.95,
+        store_efficiency=0.80,
+    ),
+    StorageCodec.NVFP4: CodecStructure(
+        bpe_payload=4.50,
+        block_elems=64,
+        k_align=64,
+        basis_ops_per_elem=18.0,
+        unpack_ops_by_operand=(
+            (HwOperand.FP4, 0.0),
+            (HwOperand.BF16, 7.5),
+            (HwOperand.F16, 7.5),
+        ),
+        pack_ops_per_elem=6.0,
+        supports_had_passthrough=True,
+        load_efficiency=0.97,
+        store_efficiency=0.92,
+    ),
+    StorageCodec.MXFP8: CodecStructure(
+        bpe_payload=8.25,
+        block_elems=64,
+        k_align=16,
+        basis_ops_per_elem=0.0,
+        unpack_ops_by_operand=(
+            (HwOperand.FP8, 0.0),
+            (HwOperand.BF16, 2.5),
+            (HwOperand.F16, 2.5),
+        ),
+        pack_ops_per_elem=3.0,
+        load_efficiency=0.98,
+        store_efficiency=0.95,
+    ),
+    StorageCodec.RVQ_27B: CodecStructure(
+        bpe_payload=3.75,
+        block_elems=64,
+        k_align=64,
+        basis_ops_per_elem=0.0,
+        unpack_ops_by_operand=((HwOperand.BF16, 3.0), (HwOperand.F16, 3.0)),
+        pack_ops_per_elem=15000.0,
+        sram_lut_bytes=4096,
+        requires_aot=True,
+        load_efficiency=0.96,
+        store_efficiency=0.80,
+    ),
+    StorageCodec.BS46: CodecStructure(
+        bpe_payload=5.25,
+        block_elems=64,
+        k_align=64,
+        basis_ops_per_elem=18.0,
+        unpack_ops_by_operand=((HwOperand.BF16, 6.0), (HwOperand.F16, 6.0)),
+        pack_ops_per_elem=8.0,
+        supports_had_passthrough=True,
+        load_efficiency=0.92,
+        store_efficiency=0.88,
+    ),
+    StorageCodec.TURBOQUANT_4B: CodecStructure(
+        bpe_payload=4.25,
+        block_elems=64,
+        k_align=64,
+        basis_ops_per_elem=18.0,
+        unpack_ops_by_operand=((HwOperand.BF16, 5.5), (HwOperand.F16, 5.5)),
+        pack_ops_per_elem=12.0,
+        load_efficiency=0.94,
+        store_efficiency=0.86,
+    ),
+    StorageCodec.INT4_RHT_ZP: CodecStructure(
+        bpe_payload=4.50,
+        block_elems=64,
+        k_align=64,
+        basis_ops_per_elem=18.0,
+        unpack_ops_by_operand=((HwOperand.BF16, 4.5), (HwOperand.F16, 4.5)),
+        pack_ops_per_elem=6.0,
+        supports_had_passthrough=True,
+        load_efficiency=0.94,
+        store_efficiency=0.90,
+    ),
+    StorageCodec.ROUTER_SUBSPACE_4B: CodecStructure(
+        bpe_payload=5.06,
+        block_elems=64,
+        k_align=64,
+        basis_ops_per_elem=0.0,
+        unpack_ops_by_operand=((HwOperand.BF16, 9.0), (HwOperand.F16, 9.0)),
+        pack_ops_per_elem=14.0,
+        load_efficiency=0.90,
+        store_efficiency=0.86,
+    ),
+    StorageCodec.ROUTER_SUBSPACE_6B: CodecStructure(
+        bpe_payload=7.06,
+        block_elems=64,
+        k_align=64,
+        basis_ops_per_elem=0.0,
+        unpack_ops_by_operand=((HwOperand.BF16, 10.5), (HwOperand.F16, 10.5)),
+        pack_ops_per_elem=16.0,
+        load_efficiency=0.90,
+        store_efficiency=0.85,
+    ),
+}
+
+
+def derive_profile_cost(
+    target: str | NodeArch,
+    canonical_id: str,
+    *,
+    operand: HwOperand | None = None,
+    use_simd: bool = False,
+    link_gbps: float = 0.0,
+    basis_hoisted: bool = False,
+) -> CostParams:
+    """Derive ``CostParams`` functionally from ``NodeArch`` x ``CodecStructure``.
+
+    Eliminates hardcoded per-algorithm cost entries in ``IMPLEMENTATION_PROFILES``.
+    """
+    node = get_node_arch(target)
+    defn = CODEC_DEFINITIONS[canonical_id]
+    struct = defn.codec_structure()
+    enc_gbs, dec_gbs = derive_codec_bw(node, struct, basis_hoisted=basis_hoisted)
+    if use_simd:
+        peak_tf = node.alu_f32_tflops
+    elif operand is not None and node.supports_mma(operand):
+        peak_tf = node.mma_tflops(operand)
+    else:
+        best_op = node.best_mma_operand(struct.supported_operands())
+        peak_tf = node.mma_tflops(best_op) if best_op is not None else node.alu_f32_tflops
+    return CostParams(
+        peak_tflops=round(peak_tf, 2),
+        bw_gBps=round(node.total_dram_bw_gbs, 2),
+        link_gbps=link_gbps,
+        enc_gBps=enc_gbs,
+        dec_gBps=dec_gbs,
+        alpha_us=node.launch_alpha_us,
+    )
+
+
 STORAGE_CODEC_TO_CANONICAL: dict[StorageCodec, str] = {
     StorageCodec.BF16: "bf16",
     StorageCodec.HAD_INT4: "had_int4_w34b64_v1",
@@ -793,7 +1056,7 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
         m_range=(1, 16),
         supports_softcap=False,
         cudagraph_safe=True,
-        cost=CostParams(peak_tflops=104.8, bw_gBps=1792.0, alpha_us=1.8),
+        cost=derive_profile_cost("sm120_rtx5090", "bf16", use_simd=True),
         quality_evidence=(
             QualityEvidence(
                 stratum="gemma4_26b", snr_db=52.0, source_provenance="bf16"
@@ -813,7 +1076,7 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
         m_range=(1, 16),
         supports_softcap=False,
         cudagraph_safe=True,
-        cost=CostParams(peak_tflops=104.8, bw_gBps=1792.0, alpha_us=2.0),
+        cost=derive_profile_cost("sm120_rtx5090", "nvfp4_w_v1", use_simd=True),
         quality_evidence=(
             QualityEvidence(
                 stratum="gemma4_26b", snr_db=28.0, source_provenance="bf16"
@@ -833,7 +1096,7 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
         m_range=(1, 16),
         supports_softcap=True,
         cudagraph_safe=True,
-        cost=CostParams(peak_tflops=104.8, bw_gBps=1792.0, alpha_us=1.8),
+        cost=derive_profile_cost("sm120_rtx5090", "nvfp4_w_v1", use_simd=True),
     ),
     "sm120_sass_moe_grouped_me8_v1": ImplementationProfile(
         recipe_id="sm120_sass_moe_grouped_me8_v1",
@@ -845,7 +1108,7 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
         m_range=(1, 8),
         supports_softcap=True,
         cudagraph_safe=True,
-        cost=CostParams(peak_tflops=104.8, bw_gBps=1792.0, alpha_us=2.5),
+        cost=derive_profile_cost("sm120_rtx5090", "nvfp4_w_v1", use_simd=True),
         quality_evidence=(
             QualityEvidence(
                 stratum="gemma4_26b", snr_db=24.0, source_provenance="bf16"
@@ -866,13 +1129,7 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
         m_range=(17, 65536),
         supports_softcap=False,
         cudagraph_safe=True,
-        cost=CostParams(
-            peak_tflops=241.2,
-            bw_gBps=1790.0,
-            enc_gBps=1340.0,
-            dec_gBps=1650.0,
-            alpha_us=2.2,
-        ),
+        cost=derive_profile_cost("sm120_rtx5090", "had_int6_w50b64_v1", operand=HwOperand.I8),
         quality_evidence=(
             QualityEvidence(
                 stratum="gemma4_26b",
@@ -898,13 +1155,7 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
         m_range=(1, 65536),
         supports_softcap=False,
         cudagraph_safe=True,
-        cost=CostParams(
-            peak_tflops=80.5,
-            bw_gBps=1790.0,
-            enc_gBps=1340.0,
-            dec_gBps=1200.0,
-            alpha_us=2.5,
-        ),
+        cost=derive_profile_cost("sm120_rtx5090", "sel2_had_int4_w40b64_v1", operand=HwOperand.BF16),
         quality_evidence=(
             QualityEvidence(
                 stratum="gemma4_26b",
@@ -929,13 +1180,7 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
         m_range=(1, 65536),
         supports_softcap=False,
         cudagraph_safe=True,
-        cost=CostParams(
-            peak_tflops=411.5,
-            bw_gBps=1790.0,
-            enc_gBps=980.0,
-            dec_gBps=1790.0,
-            alpha_us=2.2,
-        ),
+        cost=derive_profile_cost("sm120_rtx5090", "nvfp4_2term_w_v1", operand=HwOperand.FP4),
         quality_evidence=(
             QualityEvidence(
                 stratum="gemma4_26b",
@@ -960,13 +1205,7 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
         m_range=(1, 65536),
         supports_softcap=False,
         cudagraph_safe=True,
-        cost=CostParams(
-            peak_tflops=239.1,
-            bw_gBps=1790.0,
-            enc_gBps=1340.0,
-            dec_gBps=1550.0,
-            alpha_us=2.2,
-        ),
+        cost=derive_profile_cost("sm120_rtx5090", "had_int6_w50b64_v1", operand=HwOperand.FP8),
         quality_evidence=(
             QualityEvidence(
                 stratum="gemma4_26b",
@@ -986,12 +1225,7 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
         m_range=(1, 65536),
         supports_softcap=False,
         cudagraph_safe=True,
-        cost=CostParams(
-            peak_tflops=1040.2,
-            bw_gBps=1790.0,
-            enc_gBps=1050.0,
-            alpha_us=3.5,
-        ),
+        cost=derive_profile_cost("sm120_rtx5090", "nvfp4_w_v1", operand=HwOperand.FP4),
         quality_evidence=(
             QualityEvidence(
                 stratum="gemma4_26b",
@@ -1014,7 +1248,7 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
         m_range=(1, 65536),
         supports_softcap=True,
         cudagraph_safe=True,
-        cost=CostParams(peak_tflops=185.0, bw_gBps=1790.0, alpha_us=6.0),
+        cost=derive_profile_cost("sm120_rtx5090", "keqv_had6_v1", operand=HwOperand.BF16),
         quality_evidence=(
             QualityEvidence(
                 stratum="gemma4_26b",
@@ -1043,13 +1277,7 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
         m_range=(1, 65536),
         supports_softcap=False,
         cudagraph_safe=True,
-        cost=CostParams(
-            bw_gBps=1790.0,
-            link_gbps=80.0,
-            enc_gBps=1044.0,
-            dec_gBps=1078.0,
-            alpha_us=1.3,
-        ),
+        cost=derive_profile_cost("sm120_rtx5090", "had_int8_wire_v1", link_gbps=80.0),
     ),
     "m5_ultra_metal_msl_v1": ImplementationProfile(
         recipe_id="m5_ultra_metal_msl_v1",
@@ -1075,14 +1303,60 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
         m_range=(1, 65536),
         supports_softcap=True,
         cudagraph_safe=False,
-        cost=CostParams(
-            peak_tflops=108.0,
-            bw_gBps=800.0,
-            link_gbps=80.0,
-            enc_gBps=349.16,
-            dec_gBps=384.03,
-            alpha_us=2.0,
+        cost=derive_profile_cost("m5_ultra", "had_int8_w66b64_v1", operand=HwOperand.BF16, link_gbps=80.0),
+    ),
+    "m5_max_metal_msl_v1": ImplementationProfile(
+        recipe_id="m5_max_metal_msl_v1",
+        target="m5_max",
+        backend_kind="metal_msl",
+        scope=KernelScope.LINEAR_GEMM,
+        admitted_pairs=(
+            ("bf16", ExecCodomain.MPP_F16),
+            ("bf16", ExecCodomain.SIMD_GEMV),
+            ("had_int4_w34b64_v1", ExecCodomain.MPP_I8),
+            ("had_int4_w34b64_v1", ExecCodomain.SIMD_GEMV),
+            ("sel2_had_int4_w40b64_v1", ExecCodomain.MPP_F16),
+            ("sel2_had_int4_w40b64_v1", ExecCodomain.SIMD_GEMV),
+            ("had_int6_w50b64_v1", ExecCodomain.MPP_I8),
+            ("had_int6_w50b64_v1", ExecCodomain.SIMD_GEMV),
+            ("had_int8_w66b64_v1", ExecCodomain.MPP_I8),
+            ("had_int8_w66b64_v1", ExecCodomain.SIMD_GEMV),
+            ("nvfp4_w_v1", ExecCodomain.MPP_F16),
+            ("mxfp8_w_v1", ExecCodomain.MPP_F16),
+            ("lut_27b_w_v1", ExecCodomain.MPP_F16),
         ),
+        accepted_input_dtypes=("fp32", "bf16", "fp16"),
+        m_range=(1, 65536),
+        supports_softcap=True,
+        cudagraph_safe=False,
+        cost=derive_profile_cost("m5_max", "had_int8_w66b64_v1", operand=HwOperand.BF16, link_gbps=80.0),
+    ),
+    "m4_pro_metal_msl_v1": ImplementationProfile(
+        recipe_id="m4_pro_metal_msl_v1",
+        target="m4_pro",
+        backend_kind="metal_msl",
+        scope=KernelScope.LINEAR_GEMM,
+        admitted_pairs=(
+            # M4 Pro lacks NAX I8; admits F16/BF16 & SIMD_GEMV only!
+            ("bf16", ExecCodomain.MPP_F16),
+            ("bf16", ExecCodomain.SIMD_GEMV),
+            ("had_int4_w34b64_v1", ExecCodomain.MPP_F16),
+            ("had_int4_w34b64_v1", ExecCodomain.SIMD_GEMV),
+            ("sel2_had_int4_w40b64_v1", ExecCodomain.MPP_F16),
+            ("sel2_had_int4_w40b64_v1", ExecCodomain.SIMD_GEMV),
+            ("had_int6_w50b64_v1", ExecCodomain.MPP_F16),
+            ("had_int6_w50b64_v1", ExecCodomain.SIMD_GEMV),
+            ("had_int8_w66b64_v1", ExecCodomain.MPP_F16),
+            ("had_int8_w66b64_v1", ExecCodomain.SIMD_GEMV),
+            ("nvfp4_w_v1", ExecCodomain.MPP_F16),
+            ("mxfp8_w_v1", ExecCodomain.MPP_F16),
+            ("lut_27b_w_v1", ExecCodomain.MPP_F16),
+        ),
+        accepted_input_dtypes=("fp32", "bf16", "fp16"),
+        m_range=(1, 65536),
+        supports_softcap=True,
+        cudagraph_safe=False,
+        cost=derive_profile_cost("m4_pro", "had_int8_w66b64_v1", operand=HwOperand.BF16, link_gbps=80.0),
     ),
 }
 
