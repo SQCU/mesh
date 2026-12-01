@@ -8,7 +8,8 @@ rather than hardcoding finite head-dimension whitelists or byte tables.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Any
 
 MESH_TILE_QUANTUM: int = 64
 _SUPPORTED_KV_BITS: tuple[int, ...] = (4, 6, 8, 16)
@@ -445,12 +446,215 @@ def emit_tile_algebra_c_header() -> str:
     )
 
 
+@dataclass(frozen=True)
+class MatmulTileFactorization:
+    """Target-derived algebraic tile factorization for any matmul-flavored IR node."""
+
+    target: str
+    op_family: str
+    m_valid: int | str
+    n_valid: int | str
+    k_valid: int | str
+    tile_m: int
+    tile_n: int
+    tile_k: int
+    n_aligned: int | str
+    k_aligned: int | str
+    n_tiles_n: int | None
+    n_tiles_k: int | None
+    pad_n: int
+    pad_k: int
+    is_exact_multiple: bool
+    zero_pad_bisim_eps_kl: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize factorization for IR node attributes and ClusterPlan bundles."""
+        return {
+            "target": self.target,
+            "op_family": self.op_family,
+            "m_valid": self.m_valid,
+            "n_valid": self.n_valid,
+            "k_valid": self.k_valid,
+            "tile_m": self.tile_m,
+            "tile_n": self.tile_n,
+            "tile_k": self.tile_k,
+            "n_aligned": self.n_aligned,
+            "k_aligned": self.k_aligned,
+            "n_tiles_n": self.n_tiles_n,
+            "n_tiles_k": self.n_tiles_k,
+            "pad_n": self.pad_n,
+            "pad_k": self.pad_k,
+            "is_exact_multiple": self.is_exact_multiple,
+            "zero_pad_bisim_eps_kl": self.zero_pad_bisim_eps_kl,
+        }
+
+
+def tile_algebra_for_target(target_hint: Any) -> HardwareTileAlgebra:
+    """Resolve ``HardwareTileAlgebra`` from a target name, registry, or mesh hint."""
+    if isinstance(target_hint, HardwareTileAlgebra):
+        return target_hint
+    if isinstance(target_hint, (tuple, list)) and target_hint:
+        first_name = str(getattr(target_hint[0], "name", target_hint[0])).lower()
+        if any(tok in first_name for tok in ("sm120", "rtx5090", "cutlass", "cublas")):
+            return SM120_TILE_ALGEBRA
+        return AS5_METAL4_TILE_ALGEBRA
+    hint = str(target_hint or "").lower()
+    if any(tok in hint for tok in ("sm120", "rtx5090", "cuda", "nvlink", "pcie")):
+        return SM120_TILE_ALGEBRA
+    if any(tok in hint for tok in ("as5", "m5", "metal", "mps", "tb5", "rdma")):
+        return AS5_METAL4_TILE_ALGEBRA
+    return SM120_TILE_ALGEBRA
+
+
+def tile_quantum_for_op(
+    algebra: HardwareTileAlgebra,
+    *,
+    op_family: str,
+    dtype_or_codec: str | int | None = None,
+) -> tuple[int, int, int]:
+    """Return ``(tile_m, tile_n, tile_k)`` purely from hardware algebra + codec."""
+    fam = op_family.lower()
+    codec_s = "" if dtype_or_codec is None else str(dtype_or_codec).lower()
+    if (
+        fam in ("wcodec_linear", "block_split_linear", "moe_routed", "kv_store")
+        or any(
+            tok in codec_s
+            for tok in (
+                "had",
+                "fwht",
+                "nvfp4",
+                "fp4",
+                "bs46",
+                "block_split",
+                "k6v4",
+                "kalomaze",
+                "sel2",
+                "wcodec",
+                "lt8",
+            )
+        )
+        or (isinstance(dtype_or_codec, int) and dtype_or_codec > 0)
+    ):
+        return algebra.mma_m, algebra.mma_n, algebra.fwht_quantum
+    if fam == "attention":
+        if any(tok in codec_s for tok in ("had", "bs46", "k6v4", "kalomaze")):
+            return algebra.mma_m, algebra.mma_n, algebra.fwht_quantum
+        return algebra.mma_m, algebra.mma_n, algebra.mma_k_bf16
+    if any(tok in codec_s for tok in ("fp8", "mxfp8", "e4m3", "int8")):
+        return algebra.mma_m, algebra.mma_n, algebra.mma_k_fp8
+    return algebra.mma_m, algebra.mma_n, algebra.mma_k_bf16
+
+
+def _align_dim(dim: int | str, quantum: int) -> tuple[int | str, int | None, int]:
+    if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0:
+        aligned = ((dim + quantum - 1) // quantum) * quantum
+        return aligned, aligned // quantum, aligned - dim
+    return dim, None, 0
+
+
+def factorize_matmul_dims(
+    algebra: HardwareTileAlgebra,
+    *,
+    m: int | str,
+    n: int | str,
+    k: int | str,
+    op_family: str = "linear",
+    dtype_or_codec: str | int | None = None,
+) -> MatmulTileFactorization:
+    """Factorize arbitrary ``(M, N, K)`` onto ``algebra``'s tensor-core tile quanta."""
+    tile_m, tile_n, tile_k = tile_quantum_for_op(
+        algebra, op_family=op_family, dtype_or_codec=dtype_or_codec
+    )
+    n_aligned, n_tiles_n, pad_n = _align_dim(n, tile_n)
+    k_aligned, n_tiles_k, pad_k = _align_dim(k, tile_k)
+    return MatmulTileFactorization(
+        target=algebra.target,
+        op_family=op_family,
+        m_valid=m,
+        n_valid=n,
+        k_valid=k,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        tile_k=tile_k,
+        n_aligned=n_aligned,
+        k_aligned=k_aligned,
+        n_tiles_n=n_tiles_n,
+        n_tiles_k=n_tiles_k,
+        pad_n=pad_n,
+        pad_k=pad_k,
+        is_exact_multiple=(pad_n == 0 and pad_k == 0),
+        zero_pad_bisim_eps_kl=0.0,
+    )
+
+
+def tile_algebraify_typed_graph(
+    graph: Any,
+    algebra: HardwareTileAlgebra,
+) -> tuple[Any, dict[str, Any]]:
+    """Annotate all matmul-flavored nodes in a ``TypedLayerGraph`` with tile algebra."""
+    from .placement_ir import OpAlgebraicKind
+
+    kind_to_family = {
+        OpAlgebraicKind.CONTRACTION: "linear",
+        OpAlgebraicKind.MOE_BLOCK: "moe_routed",
+        OpAlgebraicKind.PAGED_ATTENTION: "attention",
+        OpAlgebraicKind.KV_STORE_SEAL: "kv_store",
+    }
+    new_nodes = []
+    node_factors: dict[str, dict[str, Any]] = {}
+    padded_count = 0
+
+    for node in graph.nodes:
+        fam = kind_to_family.get(node.op_kind)
+        if fam is None:
+            new_nodes.append(node)
+            continue
+        in_shape = node.in_types[0].shape if node.in_types else ("B", "H")
+        out_shape = node.out_type.shape
+        m_dim: int | str = in_shape[0] if in_shape else "B"
+        k_dim: int | str = in_shape[-1] if in_shape else "H"
+        n_dim: int | str = out_shape[-1] if out_shape else "H"
+        codec_hint = (
+            node.attrs.get("weight_codec")
+            or node.attrs.get("kv_codec")
+            or node.attrs.get("wire_codec")
+            or node.attrs.get("codec")
+        )
+        factor = factorize_matmul_dims(
+            algebra,
+            m=m_dim,
+            n=n_dim,
+            k=k_dim,
+            op_family=fam,
+            dtype_or_codec=codec_hint,
+        )
+        fdict = factor.to_dict()
+        node_factors[node.name] = fdict
+        if not factor.is_exact_multiple:
+            padded_count += 1
+        updated_attrs = dict(node.attrs)
+        updated_attrs["tile_factorization"] = fdict
+        new_nodes.append(replace(node, attrs=updated_attrs))
+
+    updated_graph = replace(graph, nodes=tuple(new_nodes))
+    summary = {
+        "target": algebra.target,
+        "quantum": algebra.fwht_quantum,
+        "factorized_nodes": len(node_factors),
+        "padded_nodes": padded_count,
+        "nodes": node_factors,
+    }
+    return updated_graph, summary
+
+
 __all__ = [
     "AS5_METAL4_TILE_ALGEBRA",
-    "HardwareTileAlgebra",
     "MESH_TILE_QUANTUM",
     "SM120_TILE_ALGEBRA",
+    "HardwareTileAlgebra",
+    "MatmulTileFactorization",
     "emit_tile_algebra_c_header",
+    "factorize_matmul_dims",
     "is_tile_multiple",
     "keqv_bs46_slot_bytes",
     "keqv_had6_slot_bytes",
@@ -460,4 +664,7 @@ __all__ = [
     "kv_slot_bytes",
     "require_tile_multiple",
     "sw_had_slot_bytes",
+    "tile_algebra_for_target",
+    "tile_algebraify_typed_graph",
+    "tile_quantum_for_op",
 ]

@@ -65,9 +65,11 @@ from .numerics_ir import (
     PassCancelOrthogonalTransforms,
     PassHoistTransientBuffers,
     PassSelectExecCodomain,
+    PassTileAlgebraify,
     StorageCodec,
     _effective_collective_for_node,
 )
+from .tile_algebra import SM120_TILE_ALGEBRA
 from .sm120_block_split_sass import BLOCK_SPLIT_SASS_MAX_K
 from .sm120_glue_sass import GLUE_MAX_H
 from .sm120_runtime import (
@@ -2649,6 +2651,7 @@ def run_sm120_ir_pipeline(
     PassCancelOrthogonalTransforms().run(graph)
     PassCancelRedundantCastsAndFills().run(graph)
     PassSelectExecCodomain().run(graph)
+    PassTileAlgebraify(SM120_TILE_ALGEBRA).run(graph)
     PassSelectSm120Lowering(cfg).run(graph)
     PassHoistTransientBuffers().run(graph)
     PassBuildPartialOrderAndEffects().run(graph)

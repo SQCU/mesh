@@ -3236,6 +3236,205 @@ class PassHoistTransientBuffers:
         return hoisted
 
 
+class PassTileAlgebraify:
+    """Backend-neutral IR->IR tile algebraification for ALL matmul-flavored ops.
+
+    Runs uniformly across PyTorch->FX->AS5 Metal 4 (``run_numerics_ir_pipeline``)
+    and PyTorch->FX->SM120 CUDA/SASS (``run_sm120_ir_pipeline``):
+      1. Derives ``MatmulTileFactorization`` purely from ``HardwareTileAlgebra``
+         + op codec/dtype for every linear, wcodec, MoE, and attention/KV node.
+      2. Propagates algebraic zero-padding extents through zero-preserving
+         elementwise/residual ops (``f(0) == 0``) and cancels redundant
+         intermediate ``slice -> pad`` pairs with ``BIT_EXACT`` (``eps_kl=0.0``)
+         witnesses at downstream matmul consumers.
+      3. Annotates non-zero-preserving boundary ops (norms, softmax, vocab
+         sampling) with ``tile_valid_extent`` so norms divide by the valid
+         extent and softmax/argmax mask padded lanes to ``-inf``.
+    """
+
+    _MATMUL_OP_FAMILY: dict[int, str] = {
+        MG_OP_LINEAR: "linear",
+        MG_OP_LINEAR_PUBLISH: "linear",
+        MG_OP_WCODEC_LINEAR: "wcodec_linear",
+        MG_OP_WCODEC_LINEAR_PUBLISH: "wcodec_linear",
+        MG_OP_MOE_GROUPED_WCODEC: "moe_routed",
+        MG_OP_MOE_GROUPED_WCODEC_PUBLISH: "moe_routed",
+        MG_OP_KV_SDPA_DECODE: "attention",
+        MG_OP_PAGED_MIXED_ATTENTION: "attention",
+        MG_OP_KV_COMPRESSED_STORE: "kv_store",
+        MG_OP_CTRL_PAIR_DOWN: "linear",
+        MG_OP_CTRL_UP_GATE_NORM: "linear",
+        MG_OP_MARKOV_CHAIN: "linear",
+    }
+
+    _ZERO_PRESERVING_EW: frozenset[int] = frozenset(
+        {
+            MG_EW_ADD,
+            MG_EW_MUL,
+            MG_EW_SCALE,
+            MG_EW_ADD_SCALE,
+            MG_EW_GELU,
+            MG_EW_SILU,
+            MG_EW_RELU,
+            MG_EW_COPY,
+            MG_EW_MUL_SLICE,
+            MG_EW_RES_SCALE,
+            MG_EW_TANH,
+            MG_EW_SOFTCAP,
+        }
+    )
+
+    _BOUNDARY_OPS: frozenset[int] = frozenset(
+        {
+            MG_OP_RMS_NORM,
+            MG_OP_CROSSING_SUM_NORM,
+            MG_OP_MP_NORM,
+            MG_OP_DUAL_CROSSING_NORM,
+            MG_OP_VOCAB_ARGMAX,
+            MG_OP_STOCHASTIC_SAMPLE_VERIFY,
+            MG_OP_HIER_SOFTMAX_REDUCE,
+        }
+    )
+
+    def __init__(self, algebra: Any = None) -> None:
+        from .tile_algebra import AS5_METAL4_TILE_ALGEBRA, tile_algebra_for_target
+
+        self.algebra = (
+            AS5_METAL4_TILE_ALGEBRA
+            if algebra is None
+            else tile_algebra_for_target(algebra)
+        )
+
+    @staticmethod
+    def _codec_hint(node: IRNode) -> str | int | None:
+        if "weight_codec" in node.attrs:
+            return node.attrs["weight_codec"]
+        if "kv_codec" in node.attrs:
+            return node.attrs["kv_codec"]
+        if "codec" in node.attrs:
+            return node.attrs["codec"]
+        if node.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+            if len(node.u) > 3 and int(node.u[3]) > 0:
+                return int(node.u[3])
+            return "wcodec"
+        if node.kind in (MG_OP_MOE_GROUPED_WCODEC, MG_OP_MOE_GROUPED_WCODEC_PUBLISH):
+            if len(node.u) > 4 and int(node.u[4]) > 0:
+                return int(node.u[4])
+            return "nvfp4"
+        if node.kind == MG_OP_KV_COMPRESSED_STORE:
+            return "had_kv"
+        return None
+
+    @staticmethod
+    def _infer_mnk(
+        node: IRNode, values: dict[str, IRValue]
+    ) -> tuple[int | str, int | str, int | str]:
+        in0 = values.get(node.inputs[0]) if node.inputs and node.inputs[0] else None
+        out0 = values.get(node.outputs[0]) if node.outputs and node.outputs[0] else None
+        m_dim: int | str = (
+            int(math.prod(in0.shape[:-1]))
+            if (in0 is not None and len(in0.shape) >= 2 and all(isinstance(d, int) for d in in0.shape[:-1]))
+            else (in0.shape[0] if (in0 is not None and in0.shape) else "M")
+        )
+        k_dim: int | str = in0.shape[-1] if (in0 is not None and in0.shape) else "K"
+        n_dim: int | str = out0.shape[-1] if (out0 is not None and out0.shape) else k_dim
+        return m_dim, n_dim, k_dim
+
+    def _is_zero_preserving(self, node: IRNode) -> bool:
+        if node.kind == MG_OP_ELEMENTWISE:
+            ew_code = int(node.u[1]) if len(node.u) > 1 else -1
+            return ew_code in self._ZERO_PRESERVING_EW
+        return node.kind in (
+            MG_OP_GATE_UP_ACT,
+            MG_OP_PLE_GATE,
+            MG_OP_PARALLEL_FORK,
+            MG_OP_PARALLEL_JOIN,
+        )
+
+    def run(self, graph: MeshIRGraph) -> int:
+        from .tile_algebra import factorize_matmul_dims
+
+        padded_extents: dict[str, tuple[int, int]] = {}
+        factorized = 0
+        propagated = 0
+        cancelled = 0
+
+        for node in graph.nodes:
+            in_names = [nm for nm in node.inputs if nm is not None]
+            out_names = [nm for nm in node.outputs if nm is not None]
+            fam = self._MATMUL_OP_FAMILY.get(node.kind)
+            if fam is not None:
+                m_dim, n_dim, k_dim = self._infer_mnk(node, graph.values)
+                codec_hint = self._codec_hint(node)
+                factor = factorize_matmul_dims(
+                    self.algebra,
+                    m=m_dim,
+                    n=n_dim,
+                    k=k_dim,
+                    op_family=fam,
+                    dtype_or_codec=codec_hint,
+                )
+                node.attrs["tile_factorization"] = factor.to_dict()
+                factorized += 1
+
+                # Check if an incoming padded activation cancels slice -> pad!
+                for nm in in_names:
+                    ext = padded_extents.get(nm)
+                    if (
+                        ext is not None
+                        and isinstance(factor.k_valid, int)
+                        and isinstance(factor.k_aligned, int)
+                        and ext[0] == factor.k_valid
+                        and (ext[1] % factor.tile_k == 0 or ext[1] == factor.k_aligned)
+                    ):
+                        node.attrs["tile_pad_slice_cancelled"] = True
+                        node.attrs["tile_pad_bisim_witness"] = {
+                            "rule_id": "tile_pad_cancel_bisim",
+                            "contract": NumericsContract.BIT_EXACT.value,
+                            "eps_kl": 0.0,
+                            "valid_extent": ext[0],
+                            "aligned_extent": ext[1],
+                        }
+                        cancelled += 1
+                        break
+
+                if factor.pad_n > 0 and isinstance(factor.n_valid, int) and isinstance(
+                    factor.n_aligned, int
+                ):
+                    for onm in out_names:
+                        padded_extents[onm] = (factor.n_valid, factor.n_aligned)
+                continue
+
+            incoming_pad = next(
+                (padded_extents[nm] for nm in in_names if nm in padded_extents), None
+            )
+            if incoming_pad is None:
+                continue
+
+            if self._is_zero_preserving(node):
+                valid_ext, aligned_ext = incoming_pad
+                node.attrs["tile_pad_propagated"] = {
+                    "valid_extent": valid_ext,
+                    "aligned_extent": aligned_ext,
+                }
+                for onm in out_names:
+                    padded_extents[onm] = incoming_pad
+                propagated += 1
+            elif node.kind in self._BOUNDARY_OPS or any(
+                graph.values.get(onm) is not None and graph.values[onm].is_persistent
+                for onm in out_names
+            ):
+                node.attrs["tile_valid_extent"] = incoming_pad[0]
+                node.attrs["tile_aligned_extent"] = incoming_pad[1]
+
+        graph.pass_log.append(
+            f"PassTileAlgebraify(target={self.algebra.target}, "
+            f"factorized={factorized}, pad_propagated={propagated}, "
+            f"pad_cancelled={cancelled})"
+        )
+        return factorized
+
+
 def run_numerics_ir_pipeline(
     graph: MeshIRGraph,
     *,
@@ -3245,8 +3444,11 @@ def run_numerics_ir_pipeline(
     tp_size: int = 1,
     tp_rank: int = 0,
     registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+    tile_algebra: Any = None,
 ) -> MeshIRGraph:
-    """Run the complete 5-stage numerics IR optimization pipeline in canonical order."""
+    """Run the complete numerics IR optimization pipeline in canonical order."""
+    from .tile_algebra import tile_algebra_for_target
+
     PassAutoBlockSplitLinear(
         kurtosis_threshold=kurtosis_threshold,
         min_snr_db=min_snr_db,
@@ -3260,6 +3462,12 @@ def run_numerics_ir_pipeline(
     PassCollapseAppendAndCopyBisim().run(graph)
     PassBridgeTypedBisimRewrites().run(graph)
     PassSelectExecCodomain().run(graph)
+    eff_algebra = (
+        tile_algebra_for_target(registry)
+        if tile_algebra is None
+        else tile_algebra_for_target(tile_algebra)
+    )
+    PassTileAlgebraify(eff_algebra).run(graph)
     if enable_transient_heap:
         PassHoistTransientBuffers().run(graph)
     PassBuildPartialOrderAndEffects().run(graph)

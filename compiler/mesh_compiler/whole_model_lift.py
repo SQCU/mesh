@@ -65,6 +65,7 @@ class LiftedStratum:
     entry_refs: tuple[EntrypointRef, ...]
     workspace_bytes: int
     workspace_slots: tuple[dict[str, Any], ...] = ()
+    tile_algebra_summary: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,13 @@ class LiftedModelGraph:
             or self.cluster_plan.model_spec
             or ModelWeightSpec.gemma4_26b_a4b_nvfp4()
         )
+        from .tile_algebra import AS5_METAL4_TILE_ALGEBRA, SM120_TILE_ALGEBRA
+
+        is_metal = tenancy.ep_backend == "metal_rdma_ep" or any(
+            "tb5" in ax.domain.lower() or "metal" in ax.domain.lower()
+            for ax in self.cluster_plan.mesh.axes
+        )
+        tile_alg = AS5_METAL4_TILE_ALGEBRA if is_metal else SM120_TILE_ALGEBRA
         has_softcap = spec.logit_softcap is not None and spec.logit_softcap > 0.0
         # Map canonical KV codec pair -> vLLM kv_cache_dtype string
         vllm_kv_dtype = resolve_vllm_kv_cache_dtype(
@@ -103,6 +111,15 @@ class LiftedModelGraph:
             "plan_digest": self.cluster_plan.digest,
             "model_id": self.model_id,
             "label": self.cluster_plan.label,
+            "tile_algebra": {
+                "target": tile_alg.target,
+                "quantum": tile_alg.fwht_quantum,
+                "mma_m": tile_alg.mma_m,
+                "mma_n": tile_alg.mma_n,
+                "mma_k_bf16": tile_alg.mma_k_bf16,
+                "mma_k_fp8": tile_alg.mma_k_fp8,
+                "mma_k_nvfp4": tile_alg.mma_k_nvfp4,
+            },
             "model_architecture": {
                 "model_id": self.model_id,
                 "hidden_size": spec.hidden_size,
@@ -174,6 +191,7 @@ class LiftedModelGraph:
                     "applied_bisim_rules": list(s.rewrite.applied_rules),
                     "workspace_bytes": s.workspace_bytes,
                     "workspace_slots": list(s.workspace_slots),
+                    "tile_algebra": s.tile_algebra_summary,
                     "entry_refs": [
                         {
                             "node": r.node_name,
@@ -450,6 +468,17 @@ def lift_cluster_plan(
         gl_name = "global_keqv_layers" if model.global_k_eq_v else "global_layers"
         layer_specs.append((gl_name, model.num_global_layers, True))
 
+    from .tile_algebra import (
+        AS5_METAL4_TILE_ALGEBRA,
+        SM120_TILE_ALGEBRA,
+        tile_algebraify_typed_graph,
+    )
+
+    is_metal_mesh = plan.ep_backend == "metal_rdma_ep" or any(
+        "tb5" in ax.domain.lower() or "metal" in ax.domain.lower() for ax in mesh.axes
+    )
+    tile_alg = AS5_METAL4_TILE_ALGEBRA if is_metal_mesh else SM120_TILE_ALGEBRA
+
     for s_name, layer_cnt, is_gl in layer_specs:
         raw_g = build_typed_layer_graph(
             plan.assignment,
@@ -459,6 +488,8 @@ def lift_cluster_plan(
             model=model,
         )
         rw = run_weak_bisim_rewrites(raw_g, mesh)
+        ta_graph, ta_summary = tile_algebraify_typed_graph(rw.graph, tile_alg)
+        rw = replace(rw, graph=ta_graph)
         refs: list[EntrypointRef] = []
         stratum_slots: list[dict[str, Any]] = []
         ws_bytes = 0
@@ -539,12 +570,15 @@ def lift_cluster_plan(
                 tuple(refs),
                 ws_bytes + peer_bytes,
                 tuple(stratum_slots),
+                ta_summary,
             )
         )
 
     # LM Head stratum (Entry B <8 bpe TC head + optional Tier-1 commuted SoftCap)
     lm_raw = _build_lm_head_stratum_graph(plan, model=model)
     lm_rw = run_weak_bisim_rewrites(lm_raw, mesh)
+    lm_ta_graph, lm_ta_summary = tile_algebraify_typed_graph(lm_rw.graph, tile_alg)
+    lm_rw = replace(lm_rw, graph=lm_ta_graph)
     all_witnesses.extend(lm_rw.witnesses)
     has_softcap = model.logit_softcap is not None and model.logit_softcap > 0.0
     lm_ref_list: list[EntrypointRef] = [
@@ -567,7 +601,9 @@ def lift_cluster_plan(
             "vocab_sample", EntrypointKind.FX_SUBGRAPH, "vocab_sample", "fx:sample", 0
         )
     )
-    strata.append(LiftedStratum("lm_head", 1, lm_rw, tuple(lm_ref_list), 0))
+    strata.append(
+        LiftedStratum("lm_head", 1, lm_rw, tuple(lm_ref_list), 0, (), lm_ta_summary)
+    )
 
     # Scoped workspaces are shared across sequential layers -> max over strata!
     total_ws = max((s.workspace_bytes for s in strata), default=0)

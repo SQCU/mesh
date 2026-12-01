@@ -282,3 +282,134 @@ def test_sm120_pareto_block_split_and_function_selector() -> None:
     assert d1 == d2
     assert d1.use_parallel_stream is True
     assert d1.skip_fwd_fwht is True
+
+
+def test_pass_tile_algebraify_propagates_and_cancels_zero_pad_across_targets() -> None:
+    """PassTileAlgebraify handles arbitrary unaligned matmuls on AS5 and SM120."""
+    from mesh_compiler.numerics_ir import (
+        MG_BUF_ARENA,
+        MG_BUF_STATE,
+        MG_BUF_WEIGHT,
+        MG_DTYPE_BF16,
+        MG_EW_SILU,
+        MG_OP_ELEMENTWISE,
+        MG_OP_LINEAR,
+        MG_OP_RMS_NORM,
+        IRNode,
+        IRValue,
+        MeshIRGraph,
+        PassTileAlgebraify,
+        run_numerics_ir_pipeline,
+    )
+
+    for algebra in (AS5_METAL4_TILE_ALGEBRA, SM120_TILE_ALGEBRA):
+        # Unaligned MLP: Linear(96 -> 100) -> SiLU -> Linear(100 -> 96) -> RMSNorm
+        # Both AS5 (tile_n=8) and SM120 (tile_n=8, tile_k=16) pad 100 -> 104 (pad_n=4).
+        # Wait: make k_down=100 align cleanly with AS5 tile_k=8 (104) & SM120 tile_k=16 (112);
+        # also test an exact 16-multiple cancellation on SM120 via 100 -> 104 on AS5!
+        n_mid = 100
+        vals = {
+            "x": IRValue("x", (4, 96), MG_DTYPE_BF16, 4 * 96 * 2, MG_BUF_STATE, True),
+            "w1": IRValue(
+                "w1", (n_mid, 96), MG_DTYPE_BF16, n_mid * 96 * 2, MG_BUF_WEIGHT, True
+            ),
+            "h1": IRValue(
+                "h1", (4, n_mid), MG_DTYPE_BF16, 4 * n_mid * 2, MG_BUF_ARENA, False
+            ),
+            "h_act": IRValue(
+                "h_act", (4, n_mid), MG_DTYPE_BF16, 4 * n_mid * 2, MG_BUF_ARENA, False
+            ),
+            "w2": IRValue(
+                "w2", (96, n_mid), MG_DTYPE_BF16, 96 * n_mid * 2, MG_BUF_WEIGHT, True
+            ),
+            "h2": IRValue(
+                "h2", (4, 96), MG_DTYPE_BF16, 4 * 96 * 2, MG_BUF_ARENA, False
+            ),
+            "nw": IRValue("nw", (96,), MG_DTYPE_BF16, 96 * 2, MG_BUF_WEIGHT, True),
+            "y": IRValue("y", (4, 96), MG_DTYPE_BF16, 4 * 96 * 2, MG_BUF_STATE, True),
+        }
+        nodes = [
+            IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["x", "w1"], ["h1"]),
+            IRNode(
+                MG_OP_ELEMENTWISE, MG_DTYPE_BF16, ["h1"], ["h_act"], u=[0, MG_EW_SILU]
+            ),
+            IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["h_act", "w2"], ["h2"]),
+            IRNode(MG_OP_RMS_NORM, MG_DTYPE_BF16, ["h2", "nw"], ["y"]),
+        ]
+        g = MeshIRGraph(nodes=nodes, values=vals)
+        n_fact = PassTileAlgebraify(algebra).run(g)
+        assert n_fact == 2
+        f1 = g.nodes[0].attrs["tile_factorization"]
+        f2 = g.nodes[2].attrs["tile_factorization"]
+        assert f1["target"] == algebra.target
+        assert f1["pad_n"] == 4 and f1["n_aligned"] == 104
+        assert f1["tile_k"] == algebra.mma_k_bf16
+        assert f2["k_valid"] == 100 and f2["tile_k"] == algebra.mma_k_bf16
+        assert g.nodes[1].attrs["tile_pad_propagated"] == {
+            "valid_extent": 100,
+            "aligned_extent": 104,
+        }
+        if algebra is AS5_METAL4_TILE_ALGEBRA:
+            assert g.nodes[2].attrs.get("tile_pad_slice_cancelled") is True
+            assert g.nodes[2].attrs["tile_pad_bisim_witness"]["eps_kl"] == 0.0
+        assert any("PassTileAlgebraify" in entry for entry in g.pass_log)
+
+    # Also verify non-zero-preserving RMSNorm boundary receives tile_valid_extent!
+    vals2 = {
+        "x": IRValue("x", (2, 64), MG_DTYPE_BF16, 2 * 64 * 2, MG_BUF_STATE, True),
+        "w": IRValue("w", (70, 64), MG_DTYPE_BF16, 70 * 64 * 2, MG_BUF_WEIGHT, True),
+        "h": IRValue("h", (2, 70), MG_DTYPE_BF16, 2 * 70 * 2, MG_BUF_ARENA, False),
+        "nw": IRValue("nw", (70,), MG_DTYPE_BF16, 70 * 2, MG_BUF_WEIGHT, True),
+        "y": IRValue("y", (2, 70), MG_DTYPE_BF16, 2 * 70 * 2, MG_BUF_STATE, True),
+    }
+    g2 = MeshIRGraph(
+        nodes=[
+            IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["x", "w"], ["h"]),
+            IRNode(MG_OP_RMS_NORM, MG_DTYPE_BF16, ["h", "nw"], ["y"]),
+        ],
+        values=vals2,
+    )
+    run_numerics_ir_pipeline(g2, enable_transient_heap=False)
+    assert g2.nodes[0].attrs["tile_factorization"]["pad_n"] == 2
+    assert g2.nodes[1].attrs["tile_valid_extent"] == 70
+    assert g2.nodes[1].attrs["tile_aligned_extent"] == 72
+
+
+def test_pytorch_fx_to_as5_metal_and_aot_lift_run_tile_algebraify() -> None:
+    """PyTorch -> FX -> AS5 Metal 4 AND AOT ClusterPlan lift both run tile algebra."""
+    import torch
+    from mesh_compiler.fx_metal import lower_fx_to_mesh_ir
+    from mesh_compiler.placement_ir import DeviceMesh
+    from mesh_compiler.vram_capacity import ModelWeightSpec, WorkloadRegime
+    from mesh_compiler.whole_model_lift import compile_and_lift_model
+    from torch import nn
+
+    class _UnalignedMLP(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = nn.Linear(64, 100, bias=False)
+            self.fc2 = nn.Linear(100, 64, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc2(torch.nn.functional.silu(self.fc1(x)))
+
+    mod = _UnalignedMLP().to(torch.bfloat16).eval()
+    ep = torch.export.export(mod, (torch.randn(2, 64, dtype=torch.bfloat16),))
+    ir_g = lower_fx_to_mesh_ir(ep, hardware="m5_ultra")
+    assert any("PassTileAlgebraify(target=as5_metal4" in p for p in ir_g.pass_log)
+    fact_nodes = [n for n in ir_g.nodes if "tile_factorization" in n.attrs]
+    assert len(fact_nodes) >= 2
+    assert any(n.attrs["tile_factorization"]["pad_n"] == 4 for n in fact_nodes)
+
+    # Whole-model AOT lift emits tile_algebra on ClusterPlan bundles.
+    mesh = DeviceMesh.rtx5090_cluster(nodes=1, gpus_per_node=2)
+    spec = ModelWeightSpec.gemma4_26b_a4b_nvfp4()
+    lifted = compile_and_lift_model(
+        spec,
+        mesh,
+        (WorkloadRegime("decode", ctx_len=4096, batch_seqs=1),),
+    )
+    bundle = lifted.to_bundle_dict()
+    assert bundle["tile_algebra"]["target"] == "sm120_rtx5090"
+    assert bundle["tile_algebra"]["quantum"] == 64
+    assert all(s["tile_algebra"]["factorized_nodes"] >= 1 for s in bundle["strata"])
