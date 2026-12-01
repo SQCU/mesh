@@ -1060,6 +1060,7 @@ class MixedKVPolicy:
     cold_codec: StorageCodec = StorageCodec.RVQ_27B
     hot_window_pages: int = 8
     column_split_hi_blocks: int = 1
+    compact_slots: bool = False
 
     def codec_for_page(self, page_idx: int, total_pages: int, *, has_bos: bool = False) -> StorageCodec:
         if has_bos or page_idx == 0:
