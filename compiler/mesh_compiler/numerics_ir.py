@@ -1146,7 +1146,7 @@ def query_host_wired_headroom_bytes(
     resident_weight_bytes: int,
     *,
     mesh0_arena_bytes: int = 2 * 1024 * 1024 * 1024,
-    safety_margin_bytes: int = 1536 * 1024 * 1024,
+    safety_margin_bytes: int = 1024 * 1024 * 1024,
 ) -> int | None:
     """Query Apple Silicon Metal wired limit (`iogpu.wired_limit_mb`) minus resident bytes & OS margin.
 
