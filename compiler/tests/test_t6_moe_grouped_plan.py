@@ -15,14 +15,20 @@ from mesh_compiler.codec_registry import (
 from mesh_compiler.compiled_plan import EntrypointKind, ScopedWorkspaceOwner
 from mesh_compiler.numerics_ir import MG_BUF_TRANSIENT, MG_OP_MOE_ROUTE_BUCKET
 from mesh_compiler.sm120_moe_sass import (
+    MOE_SASS_SUPPORTED_ACTIVATIONS,
     MoeExecCodomain,
     build_moe_nvfp4_compiled_plan,
+    build_moe_nvfp4_fc1_cubin,
+    build_moe_nvfp4_fc1_geglu_cubin,
+    build_moe_nvfp4_grouped_cubin,
     build_moe_nvfp4_grouped_fc1_geglu_cubin,
     build_moe_nvfp4_grouped_fc2_cubin,
     build_moe_nvfp4_slot_combine_cubin,
     build_moe_route_bucket_cubin,
     moe_nvfp4_grouped_geglu_bf16,
     moe_route_bucket_reference,
+    preload_moe_nvfp4_kernels,
+    run_moe_nvfp4_compiled_plan,
 )
 
 
@@ -191,3 +197,159 @@ def test_fake_op_preserves_output_shape_and_dtype() -> None:
             1,
         )
         assert out.shape == x.shape and out.dtype == torch.bfloat16
+
+
+def test_moe_activations_cubin_assembly_and_plan_verification() -> None:
+    assert MOE_SASS_SUPPORTED_ACTIVATIONS == ("gelu_tanh", "silu", "relu2")
+
+    fc1_cubins = {
+        act: build_moe_nvfp4_fc1_cubin(act) for act in MOE_SASS_SUPPORTED_ACTIVATIONS
+    }
+    grouped_cubins = {
+        act: build_moe_nvfp4_grouped_cubin(fc1=True, activation=act)
+        for act in MOE_SASS_SUPPORTED_ACTIVATIONS
+    }
+
+    # Backwards-compatible default aliases match gelu_tanh bit-for-bit.
+    assert fc1_cubins["gelu_tanh"].cubin_sha256 == (
+        build_moe_nvfp4_fc1_geglu_cubin().cubin_sha256
+    )
+    assert grouped_cubins["gelu_tanh"].cubin_sha256 == (
+        build_moe_nvfp4_grouped_fc1_geglu_cubin().cubin_sha256
+    )
+
+    # Distinct binaries across all three activations with valid ELF64 CUDA headers.
+    assert len({c.cubin_sha256 for c in fc1_cubins.values()}) == 3
+    assert len({c.cubin_sha256 for c in grouped_cubins.values()}) == 3
+    for cubin in (*fc1_cubins.values(), *grouped_cubins.values()):
+        assert cubin.cubin[:6] == b"\x7fELF\x02\x01"
+        assert struct.unpack_from("<H", cubin.cubin, 18) == (190,)
+        assert cubin.exit_offsets
+
+    # Verify exact ISA primitives for each activation.
+    assert any("MUFU.TANH" in line for line in fc1_cubins["gelu_tanh"].listing)
+    assert any("MUFU.TANH" in line for line in fc1_cubins["silu"].listing)
+    assert len(fc1_cubins["silu"].listing) < len(fc1_cubins["gelu_tanh"].listing)
+    assert any("FMNMX" in line for line in fc1_cubins["relu2"].listing)
+    assert not any("MUFU.TANH" in line for line in fc1_cubins["relu2"].listing)
+    assert any("FMNMX" in line for line in grouped_cubins["relu2"].listing)
+    assert not any("MUFU.TANH" in line for line in grouped_cubins["relu2"].listing)
+
+    # Compiled plans record activation, verify cleanly, and have distinct digests.
+    digests: dict[str, str] = {}
+    for act in MOE_SASS_SUPPORTED_ACTIVATIONS:
+        plan = build_moe_nvfp4_compiled_plan(
+            h=64,
+            i=64,
+            topk=3,
+            shard=ShardSpec(ep_size=2, ep_rank=1, local_start=3, local_count=2),
+            global_experts=5,
+            expert_map=torch.tensor([-1, -1, -1, 0, 1]),
+            activation=act,
+        )
+        plan.verify()
+        assert plan.activation == act
+        assert all(node.attrs.get("activation") == act for node in plan.ir_graph.nodes)
+        digests[act] = plan.plan_digest()
+        other = "silu" if act != "silu" else "relu2"
+        with pytest.raises(NoFeasiblePlanError, match="input contract"):
+            replace(plan, activation=other).verify()
+    assert len(set(digests.values())) == 3
+
+
+@pytest.mark.parametrize("bad_act", ("gelu", "swish", "relu2_no_mul", ""))
+def test_moe_unknown_activation_fails_closed(bad_act: str) -> None:
+    with pytest.raises(ValueError, match="Unsupported SM120 SASS MoE activation"):
+        build_moe_nvfp4_fc1_cubin(bad_act)
+    with pytest.raises(ValueError, match="Unsupported SM120 SASS MoE activation"):
+        build_moe_nvfp4_grouped_cubin(fc1=True, activation=bad_act)
+    with pytest.raises(NoFeasiblePlanError, match="Unsupported MoE activation"):
+        build_moe_nvfp4_compiled_plan(
+            h=64,
+            i=64,
+            topk=2,
+            shard=ShardSpec(ep_size=1, ep_rank=0, local_start=0, local_count=2),
+            global_experts=2,
+            expert_map=None,
+            activation=bad_act,
+        )
+    with pytest.raises(ValueError, match="Unsupported SM120 SASS MoE activation"):
+        preload_moe_nvfp4_kernels(torch.device("cpu"), activations=(bad_act,))
+
+
+@pytest.mark.parametrize("activation", MOE_SASS_SUPPORTED_ACTIVATIONS)
+def test_run_moe_compiled_plan_all_activations_cpu_reference(activation: str) -> None:
+    m, experts, h, topk = 6, 2, 64, 2
+    x = torch.zeros((m, h), dtype=torch.bfloat16)
+    # Include both negative and positive inputs so relu2, silu, gelu_tanh diverge.
+    x[:, 0] = torch.tensor([-2.0, -1.0, -0.5, 0.5, 1.0, 2.0], dtype=torch.bfloat16)
+    w13 = torch.zeros((experts, h * 2, h // 2), dtype=torch.uint8)
+    w2 = torch.zeros((experts, h, h // 2), dtype=torch.uint8)
+    w13[0, :, 0], w13[1, :, 0] = 2, 4
+    w2[:, :, 0] = 2
+    w13_sf = torch.ones((experts, h * 2, h // 16), dtype=torch.float8_e4m3fn)
+    w2_sf = torch.ones_like(w13_sf)
+    weights = torch.tensor([0.25, 0.75]).expand(m, topk)
+    ids = torch.tensor([[0, 1]] * m, dtype=torch.int32)
+    ones = torch.ones(experts)
+
+    plan = build_moe_nvfp4_compiled_plan(
+        h=h,
+        i=h,
+        topk=topk,
+        shard=ShardSpec(ep_size=1, ep_rank=0, local_start=0, local_count=experts),
+        global_experts=experts,
+        expert_map=None,
+        activation=activation,
+    )
+    actual = run_moe_nvfp4_compiled_plan(
+        plan,
+        x,
+        ids,
+        weights,
+        w13,
+        w13_sf,
+        ones,
+        ones,
+        w2,
+        w2_sf,
+        ones,
+        ones,
+    )
+    expected = torch.zeros(m, dtype=torch.float32)
+    for k in range(topk):
+        val = x[:, 0].float() * (k + 1)
+        if activation == "gelu_tanh":
+            inter = torch.nn.functional.gelu(val, approximate="tanh") * val
+        elif activation == "silu":
+            inter = torch.nn.functional.silu(val) * val
+        else:
+            inter = torch.nn.functional.relu(val).square() * val
+        expected += inter.bfloat16().float() * weights[:, k]
+    torch.testing.assert_close(
+        actual,
+        expected.bfloat16()[:, None].expand_as(actual),
+        atol=0,
+        rtol=0,
+    )
+    # Negative inputs must produce exact 0 under relu2.
+    if activation == "relu2":
+        assert torch.all(actual[:3] == 0)
+
+    other = "silu" if activation != "silu" else "relu2"
+    with pytest.raises(ValueError, match="Activation mismatch"):
+        run_moe_nvfp4_compiled_plan(
+            plan,
+            x,
+            ids,
+            weights,
+            w13,
+            w13_sf,
+            ones,
+            ones,
+            w2,
+            w2_sf,
+            ones,
+            ones,
+            activation=other,
+        )

@@ -89,6 +89,7 @@ from .sm120_isa import (
     insn_f2fp_f16_e4m3,
     insn_fadd,
     insn_ffma,
+    insn_fmnmx,
     insn_fmul,
     insn_fmul_imm,
     insn_fsel,
@@ -125,11 +126,99 @@ from .sm120_isa import (
 MOE_SASS_WARPS_PER_CTA = 8
 MOE_SASS_THREADS_PER_CTA = MOE_SASS_WARPS_PER_CTA * 32  # 256 threads/CTA
 MOE_SASS_MAX_DIM = 4096
+MOE_SASS_SUPPORTED_ACTIVATIONS: tuple[str, ...] = ("gelu_tanh", "silu", "relu2")
+
+_ACT_KERNEL_SUFFIX: dict[str, str] = {
+    "gelu_tanh": "geglu",
+    "silu": "swiglu",
+    "relu2": "relu2",
+}
+_ACT_WITNESS_RULE: dict[str, str] = {
+    "gelu_tanh": "Grouped FC1 with FP32 tanh GeGLU",
+    "silu": "Grouped FC1 with FP32 tanh SiLU",
+    "relu2": "Grouped FC1 with FP32 ReLU2",
+}
 
 _F32_HALF = struct.unpack("<I", struct.pack("<f", 0.5))[0]
 _F32_ONE = struct.unpack("<I", struct.pack("<f", 1.0))[0]
 _F32_GELU_C0 = struct.unpack("<I", struct.pack("<f", 0.044715))[0]
 _F32_GELU_C1 = struct.unpack("<I", struct.pack("<f", 0.7978845608028654))[0]
+
+
+def _normalize_moe_activation(activation: str) -> str:
+    """Validate and return a supported SM120 literal-SASS gated MoE activation."""
+    if activation not in MOE_SASS_SUPPORTED_ACTIVATIONS:
+        raise ValueError(
+            f"Unsupported SM120 SASS MoE activation {activation!r}; "
+            f"supported={MOE_SASS_SUPPORTED_ACTIVATIONS}"
+        )
+    return activation
+
+
+def _emit_gated_activation(
+    prog: SasserProgram,
+    r_gate: int,
+    r_up: int,
+    r_out: int,
+    r_tmp: int,
+    activation: str,
+) -> None:
+    """Emit ``act(r_gate) * r_up`` into ``r_out`` using scratch register ``r_tmp``.
+
+    Args:
+        prog: Target SM120 SASS program builder.
+        r_gate: FP32 register holding gate pre-activation.
+        r_up: FP32 register holding up projection.
+        r_out: Output FP32 scratch register (must not alias ``r_gate`` or ``r_up``).
+        r_tmp: Secondary FP32 scratch register (distinct from ``r_out``,
+            ``r_gate``, and ``r_up``).
+        activation: One of ``("gelu_tanh", "silu", "relu2")``.
+
+    Raises:
+        ValueError: If ``activation`` is unsupported or registers alias.
+    """
+    act = _normalize_moe_activation(activation)
+    if r_out == r_tmp or r_out in (r_gate, r_up) or r_tmp in (r_gate, r_up):
+        raise ValueError(
+            f"Scratch registers (r_out={r_out}, r_tmp={r_tmp}) must be distinct "
+            f"from inputs (r_gate={r_gate}, r_up={r_up})"
+        )
+    if act == "gelu_tanh":
+        prog.emit(insn_fmul(r_out, r_gate, r_gate))
+        prog.emit(insn_fmul(r_out, r_out, r_gate))
+        prog.emit(insn_mov_imm(r_tmp, _F32_GELU_C0))
+        prog.emit(insn_ffma(r_out, r_out, r_tmp, r_gate))
+        prog.emit(insn_fmul_imm(r_out, r_out, _F32_GELU_C1))
+        prog.emit(insn_mufu_tanh(r_out, r_out))
+        prog.emit(insn_mov_imm(r_tmp, _F32_ONE))
+        prog.emit(insn_fadd(r_out, r_out, r_tmp))
+        prog.emit(insn_fmul_imm(r_tmp, r_gate, _F32_HALF))
+        prog.emit(insn_fmul(r_out, r_tmp, r_out))
+        prog.emit(insn_fmul(r_out, r_out, r_up))
+    elif act == "silu":
+        prog.emit(insn_fmul_imm(r_out, r_gate, _F32_HALF))
+        prog.emit(insn_mufu_tanh(r_out, r_out))
+        prog.emit(insn_mov_imm(r_tmp, _F32_ONE))
+        prog.emit(insn_fadd(r_out, r_out, r_tmp))
+        prog.emit(insn_fmul_imm(r_tmp, r_gate, _F32_HALF))
+        prog.emit(insn_fmul(r_out, r_tmp, r_out))
+        prog.emit(insn_fmul(r_out, r_out, r_up))
+    else:  # relu2: max(gate, 0.0)^2 * up
+        prog.emit(insn_fmnmx(r_out, r_gate, RZ, is_max=True))
+        prog.emit(insn_fmul(r_out, r_out, r_out))
+        prog.emit(insn_fmul(r_out, r_out, r_up))
+
+
+def _apply_gated_activation_ref(
+    gate: torch.Tensor, up: torch.Tensor, activation: str
+) -> torch.Tensor:
+    """Reference FP32 gated activation matching ``_emit_gated_activation``."""
+    act = _normalize_moe_activation(activation)
+    if act == "gelu_tanh":
+        return torch.nn.functional.gelu(gate, approximate="tanh") * up
+    if act == "silu":
+        return torch.nn.functional.silu(gate) * up
+    return torch.nn.functional.relu(gate).square() * up
 
 
 def moe_sass_smem_bytes(dim: int) -> int:
@@ -210,17 +299,24 @@ def _emit_unpack_fp4_8_scaled_and_dot(
     prog.emit(insn_ffma(r_acc, r_t1, r_scale, r_acc))
 
 
-@lru_cache(maxsize=2)
-def build_moe_nvfp4_fc1_geglu_cubin() -> AssembledCubin:
-    """Fused SM120 literal-SASS MoE NVFP4 FC1 (up+gate) + MUFU.TANH GeGLU.
+@lru_cache(maxsize=8)
+def build_moe_nvfp4_fc1_cubin(activation: str = "gelu_tanh") -> AssembledCubin:
+    """Fused SM120 literal-SASS MoE NVFP4 FC1 (up+gate) + gated activation.
 
     Grid: (ceil(I / 8), topk, M), Block: (256, 1, 1) (8 warps/CTA).
     Dynamic SMEM: moe_sass_smem_bytes(H).
     Assumes FlashInfer w13 layout: rows [0..I-1] = up (w3), rows [I..2*I-1] = gate (w1).
     Requires H % 64 == 0, H <= 4096, I % 8 == 0 (I % 64 == 0 for FC2).
+
+    Args:
+        activation: Gated activation in ``("gelu_tanh", "silu", "relu2")``.
+
+    Returns:
+        Assembled SM120 ELF64 cubin.
     """
+    act = _normalize_moe_activation(activation)
     prog = SasserProgram(
-        name="sass_moe_nvfp4_fc1_geglu",
+        name=f"sass_moe_nvfp4_fc1_{_ACT_KERNEL_SUFFIX[act]}",
         params=[
             KernelParam("p_x", "u64"),
             KernelParam("p_topk_ids", "u64"),
@@ -481,18 +577,8 @@ def build_moe_nvfp4_fc1_geglu_cubin() -> AssembledCubin:
     prog.emit(insn_fmul(12, 12, 47))  # R12 = up
     prog.emit(insn_fmul(13, 13, 47))  # R13 = gate
 
-    # Exact gelu_tanh(gate) * up via native SM120 MUFU.TANH
-    prog.emit(insn_fmul(45, 13, 13))  # gate^2
-    prog.emit(insn_fmul(45, 45, 13))  # gate^3
-    prog.emit(insn_mov_imm(46, _F32_GELU_C0))
-    prog.emit(insn_ffma(45, 45, 46, 13))  # gate + 0.044715 * gate^3
-    prog.emit(insn_fmul_imm(45, 45, _F32_GELU_C1))  # sqrt(2/pi) * (...)
-    prog.emit(insn_mufu_tanh(45, 45))  # tanh(...)
-    prog.emit(insn_mov_imm(46, _F32_ONE))
-    prog.emit(insn_fadd(45, 45, 46))  # 1 + tanh(...)
-    prog.emit(insn_fmul_imm(46, 13, _F32_HALF))  # 0.5 * gate
-    prog.emit(insn_fmul(45, 46, 45))  # gelu_tanh(gate)
-    prog.emit(insn_fmul(45, 45, 12))  # gelu_tanh(gate) * up
+    # Gated activation: act(gate) * up -> R45 (scratch R46)
+    _emit_gated_activation(prog, 13, 12, 45, 46, act)
 
     # Store BF16 to inter[slot * I + i_idx]
     prog.emit(insn_imad_reg(46, 8, 6, 4))  # slot * I + i_idx
@@ -502,6 +588,11 @@ def build_moe_nvfp4_fc1_geglu_cubin() -> AssembledCubin:
     prog.emit(insn_stg_e(32, 47, 6, width=MemWidth.U16))
     prog.emit(insn_exit())
     return prog.assemble()
+
+
+def build_moe_nvfp4_fc1_geglu_cubin() -> AssembledCubin:
+    """Backwards-compatible alias for ``build_moe_nvfp4_fc1_cubin('gelu_tanh')``."""
+    return build_moe_nvfp4_fc1_cubin("gelu_tanh")
 
 
 @lru_cache(maxsize=2)
@@ -943,12 +1034,15 @@ def _emit_grouped_panel_dot(prog: SasserProgram, *, fc1: bool, pairs: int) -> No
     prog.label(f"{label}_done")
 
 
-def _build_moe_nvfp4_grouped_cubin(*, fc1: bool) -> AssembledCubin:
+def _build_moe_nvfp4_grouped_cubin(
+    *, fc1: bool, activation: str = "gelu_tanh"
+) -> AssembledCubin:
+    act = _normalize_moe_activation(activation)
     ptrs = ["p_in", "p_out", "p_tiles", "p_num_tiles", "p_w", "p_sf"]
     if fc1:
         ptrs += ["p_alpha", "p_gscale"]
     prog = SasserProgram(
-        name="sass_moe_nvfp4_grouped_fc1_geglu"
+        name=f"sass_moe_nvfp4_grouped_fc1_{_ACT_KERNEL_SUFFIX[act]}"
         if fc1
         else "sass_moe_nvfp4_grouped_fc2",
         params=[KernelParam(name, "u64") for name in ptrs]
@@ -1079,17 +1173,7 @@ def _build_moe_nvfp4_grouped_cubin(*, fc1: bool) -> AssembledCubin:
             _emit_warp_reduce_sum(prog, gate, 45)
             prog.emit(insn_fmul(up, up, 19))
             prog.emit(insn_fmul(gate, gate, 19))
-            prog.emit(insn_fmul(45, gate, gate))
-            prog.emit(insn_fmul(45, 45, gate))
-            prog.emit(insn_mov_imm(46, _F32_GELU_C0))
-            prog.emit(insn_ffma(45, 45, 46, gate))
-            prog.emit(insn_fmul_imm(45, 45, _F32_GELU_C1))
-            prog.emit(insn_mufu_tanh(45, 45))
-            prog.emit(insn_mov_imm(46, _F32_ONE))
-            prog.emit(insn_fadd(45, 45, 46))
-            prog.emit(insn_fmul_imm(46, gate, _F32_HALF))
-            prog.emit(insn_fmul(45, 46, 45))
-            prog.emit(insn_fmul(45, 45, up))
+            _emit_gated_activation(prog, gate, up, 45, 46, act)
             prog.emit(insn_f2fp_bf16_pack(up, RZ, 45))
         prog.emit(insn_imad_reg(16, 64 + slot, 6, 2))
         prog.emit(insn_imad_wide_u32_imm(40, 16, 2 if fc1 else 4, 32))
@@ -1100,14 +1184,32 @@ def _build_moe_nvfp4_grouped_cubin(*, fc1: bool) -> AssembledCubin:
     return prog.assemble()
 
 
-@lru_cache(maxsize=1)
-def build_moe_nvfp4_grouped_fc1_geglu_cubin() -> AssembledCubin:
-    return _build_moe_nvfp4_grouped_cubin(fc1=True)
+@lru_cache(maxsize=8)
+def build_moe_nvfp4_grouped_cubin(
+    fc1: bool = True, activation: str = "gelu_tanh"
+) -> AssembledCubin:
+    """Assemble grouped SM120 NVFP4 MoE FC1 (with gated activation) or FC2 cubin.
+
+    Args:
+        fc1: When True, emit grouped FC1 + ``activation``; otherwise emit FC2.
+        activation: Gated activation in ``("gelu_tanh", "silu", "relu2")``.
+
+    Returns:
+        Assembled SM120 ELF64 cubin.
+    """
+    return _build_moe_nvfp4_grouped_cubin(fc1=fc1, activation=activation)
 
 
-@lru_cache(maxsize=1)
+def build_moe_nvfp4_grouped_fc1_geglu_cubin(
+    activation: str = "gelu_tanh",
+) -> AssembledCubin:
+    """Assemble grouped FC1 cubin (defaults to ``gelu_tanh`` for compatibility)."""
+    return build_moe_nvfp4_grouped_cubin(fc1=True, activation=activation)
+
+
 def build_moe_nvfp4_grouped_fc2_cubin() -> AssembledCubin:
-    return _build_moe_nvfp4_grouped_cubin(fc1=False)
+    """Assemble grouped FC2 cubin."""
+    return build_moe_nvfp4_grouped_cubin(fc1=False)
 
 
 @lru_cache(maxsize=1)
@@ -1275,6 +1377,7 @@ class MoeNvfp4CompiledPlan(CompiledOpPlan):
     m_post_max: int
     simd_max_m: int = 4
     grouped_max_m: int | None = None
+    activation: str = "gelu_tanh"
 
     @property
     def prepare_input_dtypes(self) -> tuple[str, ...]:
@@ -1304,6 +1407,11 @@ class MoeNvfp4CompiledPlan(CompiledOpPlan):
 
     def verify(self) -> None:
         _verify_shard(self.shard, self.global_experts, self.expert_map)
+        if self.activation not in MOE_SASS_SUPPORTED_ACTIVATIONS:
+            raise NoFeasiblePlanError(
+                f"Unsupported MoE activation {self.activation!r}; "
+                f"supported={MOE_SASS_SUPPORTED_ACTIVATIONS}"
+            )
         if self.contract.numerics is not NumericsContract.APPROX_VARIANT:
             raise NoFeasiblePlanError(
                 "MoE W4A16 / W4A4 dispatch requires APPROX_VARIANT"
@@ -1313,8 +1421,7 @@ class MoeNvfp4CompiledPlan(CompiledOpPlan):
             and 1 <= self.m_post_max <= MOE_SASS_MAX_POST_ROWS
             and 0 <= self.simd_max_m <= MOE_SASS_MAX_POST_ROWS
             and (
-                self.grouped_max_m is None
-                or 0 <= self.grouped_max_m <= self.m_post_max
+                self.grouped_max_m is None or 0 <= self.grouped_max_m <= self.m_post_max
             )
         ):
             raise NoFeasiblePlanError("Unsupported grouped NVFP4 MoE capacity")
@@ -1343,6 +1450,7 @@ class MoeNvfp4CompiledPlan(CompiledOpPlan):
                 node.attrs.get("accepted_input_dtypes") != dtypes
                 or node.attrs.get("numerics_variant") != regime.numerics_variant
                 or node.attrs.get("global_experts") != self.global_experts
+                or node.attrs.get("activation") != self.activation
             ):
                 raise NoFeasiblePlanError("Invalid MoE dispatch input contract")
             regimes.add(regime)
@@ -1369,8 +1477,14 @@ def build_moe_nvfp4_compiled_plan(
     simd_max_m: int = 4,
     grouped_max_m: int | None = None,
     contract: WorkloadContract = _MOE_NUMERICS_CONTRACT,
+    activation: str = "gelu_tanh",
 ) -> MoeNvfp4CompiledPlan:
-    """Bind the post-dispatch shape and EP map to a verified Entry B plan."""
+    """Bind the post-dispatch shape, activation, and EP map to a verified plan."""
+    if activation not in MOE_SASS_SUPPORTED_ACTIVATIONS:
+        raise NoFeasiblePlanError(
+            f"Unsupported MoE activation {activation!r}; "
+            f"supported={MOE_SASS_SUPPORTED_ACTIVATIONS}"
+        )
     if isinstance(expert_map, torch.Tensor):
         if expert_map.shape != (global_experts,) or expert_map.dtype not in (
             torch.int32,
@@ -1475,7 +1589,7 @@ def build_moe_nvfp4_compiled_plan(
             ["x", *tiles, *weights1],
             ["inter"],
             bounded,
-            "Grouped FC1 with FP32 tanh GeGLU",
+            _ACT_WITNESS_RULE[activation],
             ("inter:bf16",),
         ),
         (
@@ -1524,6 +1638,7 @@ def build_moe_nvfp4_compiled_plan(
                 else regime.accepted_input_dtypes
             ),
             "numerics_variant": regime.numerics_variant,
+            "activation": activation,
         }
         if kind == MG_OP_MOE_GROUPED_WCODEC and regime != mpp:
             attrs.update(codec_id="nvfp4_w_v1", exec_codomain=ExecCodomain.SIMD_GEMV)
@@ -1556,7 +1671,7 @@ def build_moe_nvfp4_compiled_plan(
         certs.append(cert)
 
     plan = MoeNvfp4CompiledPlan(
-        op_kind="moe_nvfp4_geglu",
+        op_kind=f"moe_nvfp4_{_ACT_KERNEL_SUFFIX[activation]}",
         target="sm120_rtx5090",
         profile_id="sm120_sass_moe_grouped_me8_v1",
         contract=contract,
@@ -1572,6 +1687,7 @@ def build_moe_nvfp4_compiled_plan(
         m_post_max=m_post_max,
         simd_max_m=simd_max_m,
         grouped_max_m=grouped_max_m,
+        activation=activation,
     )
     plan.verify()
     return plan
@@ -1648,7 +1764,10 @@ def _grouped_moe_reference(
     a2: torch.Tensor,
     ep_start: int,
     locals_count: int,
+    *,
+    activation: str = "gelu_tanh",
 ) -> torch.Tensor:
+    act = _normalize_moe_activation(activation)
     m, h = x.shape
     topk = ids.shape[1]
     fc2_slots = torch.zeros((m * topk, h), dtype=torch.float32, device=x.device)
@@ -1663,7 +1782,7 @@ def _grouped_moe_reference(
         up_gate_w, down_w = decoded[expert]
         rows = x[[slot // topk for slot in slots]].float()
         up, gate = ((rows @ up_gate_w.T) * (g1[expert] * a1[expert])).chunk(2, dim=-1)
-        inter = (torch.nn.functional.gelu(gate, approximate="tanh") * up).bfloat16()
+        inter = _apply_gated_activation_ref(gate, up, act).bfloat16()
         fc2_slots[slots] = inter.float() @ down_w.T
 
     output = torch.zeros((m, h), dtype=torch.float32, device=x.device)
@@ -1713,25 +1832,32 @@ def moe_nvfp4_weights_supported(
     )
 
 
-_GROUPED_KERNELS = (
-    build_moe_route_bucket_cubin,
-    build_moe_nvfp4_grouped_fc1_geglu_cubin,
-    build_moe_nvfp4_grouped_fc2_cubin,
-    build_moe_nvfp4_slot_combine_cubin,
-)
+def preload_moe_nvfp4_kernels(
+    device: torch.device,
+    activations: tuple[str, ...] | list[str] = MOE_SASS_SUPPORTED_ACTIVATIONS,
+) -> None:
+    """Load Entry B SASS MoE cubins for ``activations`` into ``device`` before capture.
 
-
-def preload_moe_nvfp4_kernels(device: torch.device) -> None:
-    """Load both Entry B SASS regimes into this device context before capture."""
+    Args:
+        device: Target CUDA device.
+        activations: Iterable of supported gated activations to preload
+            (default: all of ``MOE_SASS_SUPPORTED_ACTIVATIONS``).
+    """
     from .sm120_runtime import _KERNEL_CACHE
 
+    validated = tuple(_normalize_moe_activation(act) for act in activations)
     index = device.index if device.index is not None else torch.cuda.current_device()
-    for build in (
-        build_moe_nvfp4_fc1_geglu_cubin,
-        build_moe_nvfp4_fc2_reduce_cubin,
-        *_GROUPED_KERNELS,
-    ):
-        _KERNEL_CACHE.get_or_load(build(), index)
+    cubins = [
+        build_moe_nvfp4_fc2_reduce_cubin(),
+        build_moe_route_bucket_cubin(),
+        build_moe_nvfp4_grouped_fc2_cubin(),
+        build_moe_nvfp4_slot_combine_cubin(),
+    ]
+    for act in validated:
+        cubins.append(build_moe_nvfp4_fc1_cubin(act))
+        cubins.append(build_moe_nvfp4_grouped_cubin(fc1=True, activation=act))
+    for cubin in cubins:
+        _KERNEL_CACHE.get_or_load(cubin, index)
 
 
 @torch.library.custom_op("vllm_sasser::moe_nvfp4_grouped_geglu_bf16", mutates_args=())
@@ -1750,8 +1876,10 @@ def moe_nvfp4_grouped_geglu_bf16(
     ep_start: int,
     num_local_experts: int,
     m_post_max: int = MOE_SASS_MAX_POST_ROWS,
+    activation: str = "gelu_tanh",
 ) -> torch.Tensor:
     """Run bounded grouped W4A16 MoE with replay-owned scratch and FP32 combine."""
+    act = _normalize_moe_activation(activation)
     if x.ndim != 2 or topk_ids.ndim != 2 or w13.ndim != 3:
         raise ValueError(
             "Expected two-dimensional inputs/routes and three-dimensional w13"
@@ -1797,6 +1925,7 @@ def moe_nvfp4_grouped_geglu_bf16(
             a2_gscale,
             ep_start,
             num_local_experts,
+            activation=act,
         )
 
     from .sm120_runtime import _KERNEL_CACHE, is_sm120_cuda_device
@@ -1847,9 +1976,11 @@ def moe_nvfp4_grouped_geglu_bf16(
     # gives exact floor division. Zero selects identity when topk is one.
     div_magic = ((1 << 32) + topk - 1) // topk if topk > 1 else 0
     tile_params = dict(p_tiles=tiles.data_ptr(), p_num_tiles=num_tiles.data_ptr())
-    for build, src, dst, w, sf, in_dim, out_dim, extra in (
+    fc1_cubin = build_moe_nvfp4_grouped_cubin(fc1=True, activation=act)
+    fc2_cubin = build_moe_nvfp4_grouped_fc2_cubin()
+    for cubin, src, dst, w, sf, in_dim, out_dim, extra in (
         (
-            build_moe_nvfp4_grouped_fc1_geglu_cubin,
+            fc1_cubin,
             x,
             inter,
             w13,
@@ -1858,10 +1989,10 @@ def moe_nvfp4_grouped_geglu_bf16(
             i,
             dict(p_alpha=g1_alphas.data_ptr(), p_gscale=a1_gscale.data_ptr()),
         ),
-        (build_moe_nvfp4_grouped_fc2_cubin, inter, fc2_slots, w2, w2_sf, i, h, {}),
+        (fc2_cubin, inter, fc2_slots, w2, w2_sf, i, h, {}),
     ):
         _KERNEL_CACHE.launch(
-            build(),
+            cubin,
             index,
             (out_dim // MOE_SASS_WARPS_PER_CTA, total_slots, 1),
             (MOE_SASS_THREADS_PER_CTA, 1, 1),
@@ -1918,22 +2049,119 @@ def _(
     ep_start: int,
     num_local_experts: int,
     m_post_max: int = MOE_SASS_MAX_POST_ROWS,
+    activation: str = "gelu_tanh",
 ) -> torch.Tensor:
     return torch.empty_like(
         x, dtype=torch.bfloat16, memory_format=torch.contiguous_format
     )
 
 
+def run_moe_nvfp4_compiled_plan(
+    plan: MoeNvfp4CompiledPlan,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13: torch.Tensor,
+    w13_sf: torch.Tensor,
+    g1_alphas: torch.Tensor,
+    a1_gscale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_sf: torch.Tensor,
+    g2_alphas: torch.Tensor,
+    a2_gscale: torch.Tensor,
+    *,
+    activation: str | None = None,
+) -> torch.Tensor:
+    """Execute a verified ``MoeNvfp4CompiledPlan`` on SM120 CUDA or CPU reference.
+
+    Args:
+        plan: Verified ``MoeNvfp4CompiledPlan`` binding shape, shard, and activation.
+        x: Input BF16 activations of shape ``[m_post, h]``.
+        topk_ids: Expert routing indices ``[m_post, topk]``.
+        topk_weights: Expert routing weights ``[m_post, topk]``.
+        w13: Packed NVFP4 gate+up weights.
+        w13_sf: CUTLASS swizzled FP8 scales for ``w13``.
+        g1_alphas: Per-expert FC1 alpha scales.
+        a1_gscale: Per-expert FC1 activation global scales.
+        w2: Packed NVFP4 down weights.
+        w2_sf: CUTLASS swizzled FP8 scales for ``w2``.
+        g2_alphas: Per-expert FC2 alpha scales.
+        a2_gscale: Per-expert FC2 activation global scales.
+        activation: Optional activation override (must match ``plan.activation``).
+
+    Returns:
+        Output BF16 tensor of shape ``[m_post, h]``.
+
+    Raises:
+        ValueError: On unsupported or mismatched activation.
+        NoFeasiblePlanError: If ``m_post`` falls outside the SASS regimes.
+    """
+    eff_act = (
+        _normalize_moe_activation(plan.activation)
+        if activation is None
+        else _normalize_moe_activation(activation)
+    )
+    if eff_act != plan.activation:
+        raise ValueError(
+            f"Activation mismatch: plan={plan.activation!r}, requested={eff_act!r}"
+        )
+    m = int(x.shape[0])
+    regime = plan.select(m)
+    if regime is MoeExecCodomain.MPP_FP4:
+        raise NoFeasiblePlanError(
+            f"m_post={m} selects MPP_FP4 fallback outside literal-SASS regimes"
+        )
+    if x.device.type == "cpu" or regime is MoeExecCodomain.GROUPED_SMALL_ME:
+        return moe_nvfp4_grouped_geglu_bf16(
+            x,
+            topk_ids,
+            topk_weights,
+            w13,
+            w13_sf,
+            g1_alphas,
+            a1_gscale,
+            w2,
+            w2_sf,
+            g2_alphas,
+            a2_gscale,
+            plan.shard.local_start,
+            plan.shard.local_count,
+            plan.m_post_max,
+            eff_act,
+        )
+    from .sm120_runtime import moe_nvfp4_geglu_bf16
+
+    return moe_nvfp4_geglu_bf16(
+        x,
+        topk_ids,
+        topk_weights,
+        w13,
+        w13_sf,
+        g1_alphas,
+        a1_gscale,
+        w2,
+        w2_sf,
+        g2_alphas,
+        a2_gscale,
+        plan.shard.local_start,
+        plan.shard.local_count,
+        eff_act,
+    )
+
+
 __all__ = [
     "MOE_SASS_MAX_DIM",
     "MOE_SASS_MAX_POST_ROWS",
+    "MOE_SASS_SUPPORTED_ACTIVATIONS",
     "MOE_SASS_THREADS_PER_CTA",
     "MOE_SASS_WARPS_PER_CTA",
     "MoeExecCodomain",
     "MoeNvfp4CompiledPlan",
     "build_moe_nvfp4_compiled_plan",
+    "build_moe_nvfp4_fc1_cubin",
     "build_moe_nvfp4_fc1_geglu_cubin",
     "build_moe_nvfp4_fc2_reduce_cubin",
+    "build_moe_nvfp4_grouped_cubin",
     "build_moe_nvfp4_grouped_fc1_geglu_cubin",
     "build_moe_nvfp4_grouped_fc2_cubin",
     "build_moe_nvfp4_slot_combine_cubin",
@@ -1943,4 +2171,5 @@ __all__ = [
     "moe_route_bucket_reference",
     "moe_sass_smem_bytes",
     "preload_moe_nvfp4_kernels",
+    "run_moe_nvfp4_compiled_plan",
 ]

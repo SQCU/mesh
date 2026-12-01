@@ -64,9 +64,10 @@ from .sm120_kernels import (
 )
 from .sm120_moe_sass import (
     MOE_SASS_MAX_DIM,
+    MOE_SASS_SUPPORTED_ACTIVATIONS,
     MOE_SASS_THREADS_PER_CTA,
     MOE_SASS_WARPS_PER_CTA,
-    build_moe_nvfp4_fc1_geglu_cubin,
+    build_moe_nvfp4_fc1_cubin,
     build_moe_nvfp4_fc2_reduce_cubin,
     moe_sass_smem_bytes,
 )
@@ -380,7 +381,8 @@ def preload_sm120_kernels(device: torch.device | int | None = None) -> None:
             _KERNEL_CACHE.get_or_load(
                 build_block_split_tiled_sass_cubin(rows, softcap), dev_idx
             )
-    _KERNEL_CACHE.get_or_load(build_moe_nvfp4_fc1_geglu_cubin(), dev_idx)
+    for act in MOE_SASS_SUPPORTED_ACTIVATIONS:
+        _KERNEL_CACHE.get_or_load(build_moe_nvfp4_fc1_cubin(act), dev_idx)
     _KERNEL_CACHE.get_or_load(build_moe_nvfp4_fc2_reduce_cubin(), dev_idx)
     _KERNEL_CACHE.get_or_load(build_post_ffn_fused_chain_bf16_cubin(), dev_idx)
 
@@ -1429,8 +1431,10 @@ def moe_nvfp4_geglu_bf16(
     a2_gscale: torch.Tensor,
     ep_start: int,
     num_local_experts: int,
+    activation: str = "gelu_tanh",
 ) -> torch.Tensor:
-    """Two-kernel SM120 literal-SASS NVFP4 MoE (FC1+MUFU.TANH GeGLU + FC2+Reduce)."""
+    """Two-kernel SM120 literal-SASS NVFP4 MoE (FC1+gated act + FC2+Reduce)."""
+    fc1_cubin = build_moe_nvfp4_fc1_cubin(activation)
     m, h_dim = int(x.shape[0]), int(x.shape[1])
     topk = int(topk_ids.shape[1])
     i_dim = int(w13.shape[1]) // 2
@@ -1492,7 +1496,7 @@ def moe_nvfp4_geglu_bf16(
     stream_ptr = int(torch.cuda.current_stream(dev_idx).cuda_stream)
 
     _KERNEL_CACHE.launch(
-        build_moe_nvfp4_fc1_geglu_cubin(),
+        fc1_cubin,
         dev_idx,
         grid=((i_dim + MOE_SASS_WARPS_PER_CTA - 1) // MOE_SASS_WARPS_PER_CTA, topk, m),
         block=(MOE_SASS_THREADS_PER_CTA, 1, 1),
@@ -1557,6 +1561,7 @@ def _(
     a2_gscale: torch.Tensor,
     ep_start: int,
     num_local_experts: int,
+    activation: str = "gelu_tanh",
 ) -> torch.Tensor:
     return torch.empty(x.shape, dtype=torch.bfloat16, device=x.device)
 
