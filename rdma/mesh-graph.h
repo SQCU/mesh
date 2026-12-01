@@ -150,7 +150,8 @@ enum mesh_graph_op_kind {
   MG_OP_SCONV_COMMIT             = 99, /* GPU sconv state snapshot (u3=0) & linear/tree rollback commit (u3=1/2) */
   MG_OP_TRANSPOSE                = 100, /* coalesced 3D [A,B,C] -> [B,A,C] layout transpose */
   MG_OP_GATHER_ROWS              = 101, /* dim-0 indexed row gather out[i,:] = src[idx[i],:] */
-  MG_OP_WEIGHT_RING_FETCH        = 102  /* unified page-table ring weight fetch (donor -> dst packed page slot) */
+  MG_OP_WEIGHT_RING_FETCH        = 102, /* unified page-table ring weight fetch (donor -> dst packed page slot) */
+  MG_OP_RECURRENT_CARRY_STEP     = 103  /* decay-aware ΣΔ carry step: s=a*(h_base+h_carry)+u -> (bf16, i8_carry, f16_scale) */
 };
 
 enum mesh_graph_ew_subop {
@@ -165,7 +166,11 @@ enum mesh_graph_ew_subop {
   MG_EW_MUL_SLICE = 8, /* out[b,d] = gelu_approx(a[b,d]) * b_full[b, layer_off + d] */
   MG_EW_RES_SCALE = 9, /* out = (a + b) * scalar_buf[0] */
   MG_EW_TANH      = 10, /* out = tanh(a) */
-  MG_EW_SOFTCAP   = 11  /* out = tanh(a / f0) * f0 */
+  MG_EW_SOFTCAP   = 11, /* out = tanh(a / f0) * f0 */
+  MG_EW_SIGMOID   = 12, /* out = 1 / (1 + exp(-a)) */
+  MG_EW_SUB       = 13, /* out = a - b */
+  MG_EW_ADD_CONST = 14, /* out = a + f0 */
+  MG_EW_RSUB_CONST = 15 /* out = f0 - a */
 };
 
 /* Explicit flat instruction descriptor (zero heap allocations inside execution loop). */

@@ -174,6 +174,13 @@ struct mg_moe_scatter_params {
   uint32_t _pad[2];
 };
 
+struct mg_recurrent_carry_params {
+  uint32_t M;
+  uint32_t D;
+  uint32_t flags; /* bit0: has_decay, bit1: zero_carry_in */
+  uint32_t _pad;
+};
+
 static inline uint32_t mg_wcodec_block64_data_bytes(uint32_t codec) {
   switch (codec) {
     case MG_CODEC_BF16: return 128u;
@@ -4993,6 +5000,75 @@ void mg_markov_topk_finish(
     } else if (want_conf) {
       out_conf[slot] = chosen_prob;
     }
+  }
+}
+
+struct MgRecurrentCarryParams {
+  uint M;
+  uint D;
+  uint flags;
+  uint _pad;
+};
+
+// Uniform decay-aware ΣΔ error-feedback carry kernel (Theorem 3):
+//   s = a * (h_base + h_carry) + u
+//   h_base_out  = bfloat(s)
+//   h_carry_out = quant_i8_blk64(s - float(h_base_out))
+// Works identically for ResNets (a == 1), minGRU (a == 1 - z), and diagonal SSMs.
+[[kernel]] void mg_recurrent_carry_step_bf16_i8(
+    const device bfloat* h_base [[buffer(0)]],
+    const device char* h_carry_q [[buffer(1)]],
+    const device half* h_carry_sc [[buffer(2)]],
+    const device bfloat* u_in [[buffer(3)]],
+    const device bfloat* decay_in [[buffer(4)]],
+    device bfloat* out_base [[buffer(5)]],
+    device char* out_carry_q [[buffer(6)]],
+    device half* out_carry_sc [[buffer(7)]],
+    constant MgRecurrentCarryParams& p [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint blk = tg.x;
+  const uint row = tg.y;
+  if (row >= p.M) return;
+  const uint n_blk = (p.D + 63u) >> 6u;
+  if (blk >= n_blk) return;
+
+  const uint col = blk * 64u + tid;
+  const bool valid = (col < p.D);
+  const ulong idx = ulong(row) * ulong(p.D) + ulong(col);
+  const ulong bidx = ulong(row) * ulong(n_blk) + ulong(blk);
+  const bool has_decay = (p.flags & 1u) != 0u;
+  const bool zero_carry = (p.flags & 2u) != 0u;
+  const bool one_minus_z = (p.flags & 4u) != 0u;
+
+  float rem = 0.0f;
+  bfloat qb = bfloat(0.0f);
+  if (valid) {
+    const float hb = float(h_base[idx]);
+    const float hc = zero_carry ? 0.0f : (float(h_carry_q[idx]) * float(h_carry_sc[bidx]));
+    const float u = float(u_in[idx]);
+    const float a = has_decay ? (one_minus_z ? (1.0f - float(decay_in[idx])) : float(decay_in[idx])) : 1.0f;
+    const float s = fma(a, hb + hc, u);
+    qb = bfloat(s);
+    rem = s - float(qb);
+    out_base[idx] = qb;
+  }
+
+  threadgroup float sm_max[2];
+  float sg_m = simd_max(abs(rem));
+  if ((tid & 31u) == 0u) {
+    sm_max[sg] = sg_m;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float blk_max = max(sm_max[0], sm_max[1]);
+  const float sc = max(blk_max / 127.0f, 1e-12f);
+  if (valid) {
+    const float qf = clamp(rint(rem / sc), -127.0f, 127.0f);
+    out_carry_q[idx] = char(int(qf));
+  }
+  if (tid == 0u) {
+    out_carry_sc[bidx] = half(sc);
   }
 }
 )MSL";

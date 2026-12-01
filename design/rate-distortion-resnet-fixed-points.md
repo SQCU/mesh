@@ -119,3 +119,35 @@ where $\bar{b}_{\mathrm{F}}$ and $\bar{\sigma}_{\mathrm{F}}$ denote bias and noi
    and evaluates the depth-$L$, temperature-$T$ analytical bound:
    $$\widehat{D}_{\mathrm{KL}}(c; L, T) = \frac{1}{2 T^2}\Big(\kappa_b\, L\, \beta(c)^2 + \kappa_v\, \sigma^2(c)\Big), \qquad \text{subject to } \beta_{\mathrm{out}}(c) < \beta_{\mathrm{crit}} \text{ (Lyapunov gate)}.$$
    No full-model `FP32@FP32` sweep is required to rank or certify codecs.
+
+---
+
+## 5. Contracting Drift via Composable Recurrent Residual Codes (ResNets & minGRU Unified)
+
+The $O(\sqrt{L})$ angular drift (and minGRU dead-zone gate stagnation) is contracted *without* dense `FP32`/`FP64` storage by typing any gated affine recurrence uniformly:
+$$h_{t+1} = a_t \odot h_t + u_t, \qquad t = 0,\dots,T-1,$$
+which subsumes:
+- **Pre-Norm ResNets / MTP drafters:** $a_t \equiv 1$, $u_t = f_t(\mathcal{N}(h_t))$ (indexed over depth $t = \ell$),
+- **minGRU filtering probes:** $a_t = 1 - z_t \in (0, 1)$, $u_t = z_t \odot \tilde{h}_t$ (indexed over time $t$),
+- **Diagonal SSM / EMA filters:** $a_t = \exp(-\Delta_t \alpha)$, $u_t = B_t x_t$.
+
+### Theorem 3 (Exact Decay-Aware $\Sigma\Delta$ Telescoping)
+Type the recurrent state as a low-bit product codec $H_t = (c_t, \xi_t) \in \mathcal{C}_{\mathrm{base}}(d) \times \mathcal{C}_{\mathrm{carry}}(d)$, where $\xi_t$ stores only the renormalized quantization remainder bounded by $\|\xi_t\|_\infty \le \frac{1}{2}\Delta_{\mathcal{Q}}$ (so $\mathcal{C}_{\mathrm{carry}}$ needs only compact block-scaled low-bit storage, never dense `FP32`). Define the **decay-aware $\Sigma\Delta$ step** (`MG_OP_RECURRENT_CARRY_STEP`):
+$$\begin{aligned}
+s_{t+1} &= a_t \odot (\tilde{h}_t + \xi_t) + u_t, \\
+\tilde{h}_{t+1} &= \mathcal{Q}_{\mathrm{base}}(s_{t+1}), \\
+\xi_{t+1} &= \mathcal{Q}_{\mathrm{carry}}\!\big(s_{t+1} - \tilde{h}_{t+1}\big).
+\end{aligned}$$
+Let $\epsilon_{\mathrm{carry},t} := \xi_{t+1} - (s_{t+1} - \tilde{h}_{t+1})$ be the *second-order* carry quantization error (bounded by $O(\Delta_{\mathrm{base}}\,\Delta_{\mathrm{carry}})$, i.e. multiplicative precision $2^{-(b_{\mathrm{base}} + b_{\mathrm{carry}})}$!). Then:
+1. **Exact carry invariant (when $\epsilon_{\mathrm{carry}} = 0$):**
+   $$\tilde{h}_{t+1} + \xi_{t+1} = a_t \odot (\tilde{h}_t + \xi_t) + u_t \implies \tilde{h}_T - h_T = -\xi_T \qquad \forall\,\{a_t\}_{t=0}^{T-1}.$$
+   The per-step quantization defects **telescope identically** regardless of gate schedule $\{a_t\}$ or bias of $\mathcal{Q}_{\mathrm{base}}$:
+   - On a **Pre-Norm ResNet** ($a_t \equiv 1$, $r_L = \Theta(\sqrt{L})$): $\theta_L = O(\Delta_{\mathrm{base}} / \sqrt{L}) \to 0$ (and with non-commuting $J_\ell = O(\ell^{-1/2})$, Abel summation by parts gives $e_L = -\xi_L - \sum_{\ell=1}^{L-1}\Phi_{L,\ell}J_\ell\xi_\ell$, contracting $O(\sqrt{L})$ to $O(1)$ worst-case and $O(\sqrt{\log L / L}) \to 0$ when $\xi_\ell$ decorrelates).
+   - On a **minGRU filtering probe** ($a_t = 1 - z_t$, $z_t \ll 1$): sub-ULP gate updates $z_t(\tilde{h}_t - h_{t-1})$ that would vanish identically in dense `BF16` (boring stagnation fixed point) accumulate losslessly inside $\xi_t$ and fire into $\tilde{h}_t$ whenever $|\xi_{t,i}| \ge \frac{1}{2}\Delta_{\mathrm{base}}$.
+2. **Low-bit carry precision ($b_{\mathrm{base}} + b_{\mathrm{carry}}$ additive mantissa bits):**
+   When $\mathcal{C}_{\mathrm{carry}}$ is a block-scaled 8-bit residual code (`int8` scaled to block max of $s_{t+1} - \tilde{h}_{t+1} \le \frac{1}{2}\Delta_{\mathrm{base}}$), $|\epsilon_{\mathrm{carry},t}| \le 2^{-8}\cdot\frac{1}{2}\Delta_{\mathrm{base}}$ — giving **`7 + 8 = 15` bits of effective mantissa precision** (over $256\times$ finer than `BF16`) using only `2 + 1 = 3` bytes/elem (or `1 + 1 = 2` bytes/elem with an `INT8` base), with zero dense `FP32` state tensors.
+
+### Companion Static & Cross-Layer Contraction Combinators
+1. **`ResidualCode(base, residual, mmse_gauge=True)`:** Recursive multi-stage static operator coding $W \approx g\cdot(\mathcal{Q}_{\mathrm{base}}(W) + \mathcal{Q}_{\mathrm{res}}(W - \mathcal{Q}_{\mathrm{base}}(W)))$ where `residual` is any `CodecExpr` (`SubspaceSplitSum` low-rank residual, `SparseOutlierSplit`, or `BlockSplitSum`). Folding the exact Hilbert-projection gauge $g = \langle W, \tilde{W}\rangle / \|\tilde{W}\|^2$ enforces $\langle W - g\tilde{W},\, g\tilde{W}\rangle = 0$ (eliminating both contractive shrinkage and radial overshoot at `+0.00 bpe`).
+2. **`AntitheticOrthoBasis(depth_idx)`:** Assigns mutually orthogonal Walsh-row Rademacher sign masks $s_\ell \in \{\pm 1\}^{64}$ across sequential recurrence stages $\ell = 0,\dots,L-1$ ($\sum_\ell s_\ell = 0$), forcing cross-layer bias correlation $\bar{\rho} \le 0$ at `+0.00 bpe` and `0` extra FLOPs.
+

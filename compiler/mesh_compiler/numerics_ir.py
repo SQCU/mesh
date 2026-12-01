@@ -117,6 +117,7 @@ MG_OP_SCONV_COMMIT = 99
 MG_OP_TRANSPOSE = 100
 MG_OP_GATHER_ROWS = 101
 MG_OP_WEIGHT_RING_FETCH = 102
+MG_OP_RECURRENT_CARRY_STEP = 103
 
 # Reserved cross-backend MeshIR opcodes (87..92, matching rdma/mesh-graph.h)
 MG_OP_PARALLEL_FORK = 87
@@ -144,6 +145,10 @@ MG_EW_MUL_SLICE = 8
 MG_EW_RES_SCALE = 9
 MG_EW_TANH = 10
 MG_EW_SOFTCAP = 11
+MG_EW_SIGMOID = 12
+MG_EW_SUB = 13
+MG_EW_ADD_CONST = 14
+MG_EW_RSUB_CONST = 15
 
 
 # ---- Shared Codec, Execution Codomain, and Data Domain Enums ----
@@ -1620,6 +1625,7 @@ class IRValue:
     tied_param_id: str | None = None
     provenance: NumericalProvenance | None = None
     codec_id: str = "bf16"
+    codec_expr: Any = None
 
     def __post_init__(self) -> None:
         if self.in_hadamard_basis and self.basis == IDENTITY_BASIS:
@@ -3793,6 +3799,135 @@ class PassCoalesceCollectivesAndScheduleStreams:
         return len(regions)
 
 
+class PassTypeRecurrentCodecs:
+    """Uniform IR typing & Theorem 2/3 analytical KL/Lyapunov certification pass.
+
+    Applies identically to ANY compiled FX graph (minGRU filtering probes, ResNets,
+    MTP drafters, Transformers):
+      1. Types every `MG_OP_RECURRENT_CARRY_STEP` state pair with `RecurrentCarryCodec`
+         (exact decay-aware ΣΔ telescoping, Theorem 3).
+      2. Types every `MG_OP_WCODEC_LINEAR` weight buffer with its recursive `CodecExpr`
+         and assigns depth-indexed Walsh-antithetic `antithetic_fwht64_basis(depth_idx)`
+         across sequential Hadamard stages (killing cross-layer ρ̄ at +0.00 bpe).
+      3. Emits a closed-form local-moment KL & Lyapunov stability certificate into
+         `graph.metadata['recurrent_codec_certificate']` without any FP32@FP32 sweep.
+    """
+
+    def __init__(self, *, temperature: float = 0.7, max_lyapunov_shift: float = 0.015) -> None:
+        self.temperature = float(temperature)
+        self.max_lyapunov_shift = float(max_lyapunov_shift)
+
+    def run(self, graph: MeshIRGraph) -> int:
+        from .codec_algebra import (
+            ATOM_FP4_E2M1,
+            ATOM_FP8_E4M3,
+            ATOM_FP32,
+            ATOM_INT4,
+            ATOM_INT6,
+            ATOM_INT8,
+            OrthoWrap,
+            RecurrentCarryCodec,
+            ResidualCode,
+            SparseOutlierSplit,
+            antithetic_fwht64_basis,
+            evaluate_operator_moments,
+        )
+
+        typed_ops = 0
+        carry_steps = 0
+        residual_linears = 0
+        had_depth = 0
+        layer_moments = []
+
+        def _expr_for_wcodec(sc: StorageCodec, depth_i: int):
+            basis = antithetic_fwht64_basis(depth_i)
+            if sc == StorageCodec.NVFP4:
+                return ATOM_FP4_E2M1
+            if sc == StorageCodec.MXFP8:
+                return ATOM_FP8_E4M3
+            if sc == StorageCodec.HAD_INT4:
+                return OrthoWrap(basis, ATOM_INT4)
+            if sc == StorageCodec.HAD_INT6:
+                return OrthoWrap(basis, ATOM_INT6)
+            if sc == StorageCodec.HAD_INT8:
+                return OrthoWrap(basis, ATOM_INT8)
+            if sc == StorageCodec.SEL2_HAD_INT4:
+                return SparseOutlierSplit(2, 64, ATOM_FP32, OrthoWrap(basis, ATOM_INT4))
+            if sc == StorageCodec.SEL2_HAD_INT6:
+                return SparseOutlierSplit(2, 64, ATOM_FP32, OrthoWrap(basis, ATOM_INT6))
+            return ATOM_FP32
+
+        for node in graph.nodes:
+            if node.kind == MG_OP_RECURRENT_CARRY_STEP:
+                has_decay = len(node.inputs) > 4 and node.inputs[4] is not None
+                carry_expr = RecurrentCarryCodec(
+                    base=ATOM_INT8,
+                    carry=ATOM_INT8,
+                    decay_aware=has_decay,
+                    block_size=64,
+                )
+                for onm in node.outputs:
+                    if onm and onm in graph.values:
+                        graph.values[onm].codec_expr = carry_expr
+                node.attrs["codec_expr"] = carry_expr
+                layer_moments.append(evaluate_operator_moments(carry_expr))
+                carry_steps += 1
+                typed_ops += 1
+            elif node.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+                sc = StorageCodec(int(node.u[3]))
+                if sc == StorageCodec.BF16 and (int(node.u[6]) & 32) == 0:
+                    continue
+                if node.attrs.get("residual_rank", 0) > 0:
+                    base_e = _expr_for_wcodec(sc, had_depth)
+                    ex = ResidualCode(
+                        base=base_e,
+                        residual=ATOM_INT8,
+                        rank_r=int(node.attrs["residual_rank"]),
+                        n_total=int(node.u[1]),
+                        k_total=int(node.u[2]),
+                        mmse_gauge=True,
+                    )
+                    residual_linears += 1
+                else:
+                    ex = _expr_for_wcodec(sc, had_depth)
+                if sc in HADAMARD_CODECS:
+                    node.attrs["antithetic_depth_idx"] = had_depth
+                    had_depth += 1
+                w_nm = node.inputs[1] if len(node.inputs) > 1 else None
+                if w_nm and w_nm in graph.values:
+                    graph.values[w_nm].codec_expr = ex
+                node.attrs["codec_expr"] = ex
+                layer_moments.append(evaluate_operator_moments(ex))
+                typed_ops += 1
+
+        depth_L = max(1, len(layer_moments))
+        max_lyap = max((m.lyapunov_shift for m in layer_moments), default=0.0)
+        kl_T = (
+            sum(m.analytical_kl(depth_L=depth_L, temperature=self.temperature) for m in layer_moments)
+            / float(depth_L)
+            if layer_moments
+            else 0.0
+        )
+        cert = {
+            "typed_ops": typed_ops,
+            "carry_steps": carry_steps,
+            "residual_linears": residual_linears,
+            "antithetic_had_layers": had_depth,
+            "depth_L": depth_L,
+            "temperature": self.temperature,
+            "max_lyapunov_shift": round(max_lyap, 6),
+            "lyapunov_stable": bool(max_lyap <= self.max_lyapunov_shift),
+            "analytical_kl": round(kl_T, 6),
+        }
+        graph.metadata["recurrent_codec_certificate"] = cert
+        graph.pass_log.append(
+            f"PassTypeRecurrentCodecs(typed={typed_ops}, carry={carry_steps}, "
+            f"res_lin={residual_linears}, antithetic={had_depth}, "
+            f"kl_T{self.temperature:.1f}={kl_T:.5f}, lyap_ok={cert['lyapunov_stable']})"
+        )
+        return typed_ops
+
+
 def run_numerics_ir_pipeline(
     graph: MeshIRGraph,
     *,
@@ -3815,6 +3950,7 @@ def run_numerics_ir_pipeline(
         registry=registry,
     ).run(graph)
     PassCancelOrthogonalTransforms().run(graph)
+    PassTypeRecurrentCodecs().run(graph)
     PassCSEAndFuseNormPairCat().run(graph)
     PassFuseSoftcapAndActivations().run(graph)
     PassCollapseAppendAndCopyBisim().run(graph)

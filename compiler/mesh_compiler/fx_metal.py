@@ -73,6 +73,10 @@ from .numerics_ir import (
     MG_EW_SILU,
     MG_EW_SOFTCAP,
     MG_EW_TANH,
+    MG_EW_SIGMOID,
+    MG_EW_SUB,
+    MG_EW_ADD_CONST,
+    MG_EW_RSUB_CONST,
     MG_OP_ACT_WIRE_CODEC,
     MG_OP_ALLREDUCE,
     MG_OP_ATTN_RES_MIX,
@@ -89,6 +93,7 @@ from .numerics_ir import (
     MG_OP_SCONV_COMMIT,
     MG_OP_TRANSPOSE,
     MG_OP_WEIGHT_RING_FETCH,
+    MG_OP_RECURRENT_CARRY_STEP,
     MG_OP_GATE_UP_ACT,
     MG_OP_HEAD_NORM_ROPE,
     MG_OP_INKLING2_QKVR_PREP,
@@ -412,14 +417,30 @@ def _apply_scale_broadcast(w_f: torch.Tensor, w_scale: Optional[torch.Tensor]) -
     return w_f * sf.reshape(n_out, -1)
 
 
+_MG_RAD_SIGN64_MASK = 0x965A3C69A5C3695A
+
+
+def _inv_rad_fwht_block(x: torch.Tensor, max_block: int = 64) -> torch.Tensor:
+    """Exact inverse of Metal 4 `mg_rad_fwht64_simd(pre_sign=true)`: `diag(s) @ H_64 @ x`."""
+    y = _fwht_block(x, max_block=max_block)
+    k = x.shape[-1]
+    if k >= 64 and (k % 64) == 0 and max_block == 64:
+        s = torch.tensor(
+            [1.0 if ((_MG_RAD_SIGN64_MASK >> i) & 1) else -1.0 for i in range(64)],
+            dtype=torch.float32,
+            device=y.device,
+        )
+        y = (y.float().reshape(*y.shape[:-1], k // 64, 64) * s).reshape_as(y)
+    return y
+
+
 def _unpack_int4_signed(u8: torch.Tensor, n_out: int, k_in: int) -> torch.Tensor:
     flat = u8.reshape(-1)
     lo = (flat & 0x0F).to(torch.int32)
     hi = ((flat >> 4) & 0x0F).to(torch.int32)
     vals = torch.stack((lo, hi), dim=-1).reshape(-1)[: n_out * k_in]
-    # Two's complement 4-bit signed [-8, 7]
-    vals = torch.where(vals >= 8, vals - 16, vals)
-    return vals.float().reshape(n_out, k_in)
+    # Metal 4 wcodec uses offset-binary (nibble - 8) in [-8, 7]
+    return (vals - 8).float().reshape(n_out, k_in)
 
 
 def _unpack_int6_signed(u8: torch.Tensor, n_out: int, k_in: int) -> torch.Tensor:
@@ -431,8 +452,26 @@ def _unpack_int6_signed(u8: torch.Tensor, n_out: int, k_in: int) -> torch.Tensor
     v2 = ((g[:, 1] >> 4) & 0x0F) | ((g[:, 2] & 0x03) << 4)
     v3 = (g[:, 2] >> 2) & 0x3F
     vals = torch.stack((v0, v1, v2, v3), dim=-1).reshape(-1)[: n_out * k_in]
-    vals = torch.where(vals >= 32, vals - 64, vals)
-    return vals.float().reshape(n_out, k_in)
+    # Metal 4 wcodec uses offset-binary (v6 - 31) in [-31, 31]
+    return (vals - 31).float().reshape(n_out, k_in)
+
+
+def _apply_sel2_meta(w_f: torch.Tensor, w_meta: Optional[torch.Tensor]) -> torch.Tensor:
+    if w_meta is None or w_meta.numel() == 0:
+        return w_f
+    n_out, k_in = w_f.shape
+    nb = k_in // 64
+    if w_meta.dtype == torch.uint8 and w_meta.numel() >= n_out * nb * 6:
+        mp = w_meta.reshape(n_out, nb, 6)
+        idx0 = mp[..., 0].long().clamp(0, 63)
+        idx1 = mp[..., 1].long().clamp(0, 63)
+        v0 = mp[..., 2:4].contiguous().view(torch.bfloat16).float().squeeze(-1)
+        v1 = mp[..., 4:6].contiguous().view(torch.bfloat16).float().squeeze(-1)
+        wb = w_f.reshape(n_out, nb, 64).clone()
+        wb.scatter_add_(2, idx0.unsqueeze(-1), v0.unsqueeze(-1))
+        wb.scatter_add_(2, idx1.unsqueeze(-1), v1.unsqueeze(-1))
+        return wb.reshape(n_out, k_in)
+    return w_f
 
 
 def quantize_nvfp4_2d(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -542,7 +581,9 @@ def _dequant_wcodec_2d(
         else:
             w_f = w_payload.float().reshape(n_out, k_in)
         w_f = _apply_scale_broadcast(w_f, w_scale)
-        return _fwht_block(w_f) if codec in HADAMARD_CODECS else w_f
+        if codec == StorageCodec.SEL2_HAD_INT4:
+            w_f = _apply_sel2_meta(w_f, w_meta)
+        return _inv_rad_fwht_block(w_f) if codec in HADAMARD_CODECS else w_f
 
     if codec in (StorageCodec.HAD_INT6, StorageCodec.SEL2_HAD_INT6):
         if w_payload.dtype == torch.uint8 and w_payload.numel() * 4 >= n_out * k_in * 3 and w_payload.numel() < n_out * k_in:
@@ -550,11 +591,14 @@ def _dequant_wcodec_2d(
         else:
             w_f = w_payload.float().reshape(n_out, k_in)
         w_f = _apply_scale_broadcast(w_f, w_scale)
-        return _fwht_block(w_f)
+        if codec == StorageCodec.SEL2_HAD_INT6:
+            w_f = _apply_sel2_meta(w_f, w_meta)
+        return _inv_rad_fwht_block(w_f)
 
     if codec == StorageCodec.HAD_INT8:
-        w_f = _apply_scale_broadcast(w_payload.float().reshape(n_out, k_in), w_scale)
-        return _fwht_block(w_f)
+        w_raw = w_payload.view(torch.int8) if w_payload.dtype == torch.uint8 else w_payload
+        w_f = _apply_scale_broadcast(w_raw.float().reshape(n_out, k_in), w_scale)
+        return _inv_rad_fwht_block(w_f)
 
     if codec == StorageCodec.RVQ_27B:
         if w_meta is not None and w_meta.ndim == 3 and w_payload.dtype in (torch.uint8, torch.int32, torch.int64):
@@ -731,6 +775,180 @@ def _(x, perm, w_bulk, s_bulk, w_mid, s_mid, w_hp, k_bulk, k_mid, k_hp, bulk_cod
             n_out = int(wt.shape[0])
             break
     return torch.empty((*x.shape[:-1], n_out), dtype=x.dtype, device=x.device)
+
+
+@torch.library.custom_op("mesh::recurrent_carry_step", mutates_args=())
+def _mesh_recurrent_carry_step(
+    h_base: torch.Tensor,
+    h_carry_q: Optional[torch.Tensor],
+    h_carry_scale: Optional[torch.Tensor],
+    u_in: torch.Tensor,
+    decay: Optional[torch.Tensor] = None,
+    one_minus_decay: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Uniform decay-aware ΣΔ error-feedback carry step (Theorem 3).
+
+    Computes `s = a * (h_base + h_carry) + u_in`, where `a = 1 - decay` if `one_minus_decay`
+    else `decay` (or `1.0` when `decay is None`), quantizes `h_base_out = bf16(s)`,
+    and packs the remainder `s - h_base_out` into block-64 signed `int8` carry + `fp16` scale.
+    Works identically for ResNets (`decay=None`), minGRU (`decay=z, one_minus_decay=True`), and SSMs.
+    """
+    orig_shape = h_base.shape
+    D = int(orig_shape[-1])
+    M = int(h_base.numel() // max(1, D))
+    n_blk = (D + 63) // 64
+    hb = h_base.reshape(M, D).float()
+    u = u_in.reshape(M, D).float()
+    if h_carry_q is not None and h_carry_scale is not None:
+        sc_exp = h_carry_scale.reshape(M, n_blk).float().repeat_interleave(64, dim=-1)[:, :D]
+        hc = h_carry_q.reshape(M, D).float() * sc_exp
+    else:
+        hc = torch.zeros_like(hb)
+    if decay is not None:
+        a = (1.0 - decay.reshape(M, D).float()) if one_minus_decay else decay.reshape(M, D).float()
+        s = a * (hb + hc) + u
+    else:
+        s = (hb + hc) + u
+    qb = s.to(torch.bfloat16)
+    rem = s - qb.float()
+    pad = n_blk * 64 - D
+    rem_pad = torch.nn.functional.pad(rem, (0, pad)) if pad > 0 else rem
+    rem_blk = rem_pad.reshape(M, n_blk, 64)
+    sc_out = (rem_blk.abs().amax(dim=-1) / 127.0).clamp_min(1e-12)
+    q_carry = torch.round(rem_blk / sc_out.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).reshape(M, n_blk * 64)[:, :D]
+    return (
+        qb.reshape(orig_shape).contiguous(),
+        q_carry.reshape(orig_shape).contiguous(),
+        sc_out.to(torch.float16).reshape(*orig_shape[:-1], n_blk).contiguous(),
+    )
+
+
+@_mesh_recurrent_carry_step.register_fake
+def _(h_base, h_carry_q, h_carry_scale, u_in, decay=None, one_minus_decay=False):
+    D = int(h_base.shape[-1])
+    n_blk = (D + 63) // 64
+    return (
+        torch.empty_like(h_base, dtype=torch.bfloat16),
+        torch.empty(h_base.shape, dtype=torch.int8, device=h_base.device),
+        torch.empty((*h_base.shape[:-1], n_blk), dtype=torch.float16, device=h_base.device),
+    )
+
+
+@torch.library.custom_op("mesh::residual_codec_linear", mutates_args=())
+def _mesh_residual_codec_linear(
+    x: torch.Tensor,
+    w_payload: torch.Tensor,
+    w_scale: Optional[torch.Tensor],
+    w_meta: Optional[torch.Tensor],
+    u_res: torch.Tensor,
+    v_res: torch.Tensor,
+    codec_id: int,
+    n_out: int,
+    k_in: int,
+    softcap: float = 0.0,
+) -> torch.Tensor:
+    """Static multi-stage ResidualCode(Base ⊕ LowRank(r)) linear with MMSE projection gauge."""
+    w_base = _dequant_wcodec_2d(w_payload, w_scale, w_meta, int(codec_id), int(n_out), int(k_in))
+    xf = x.float()
+    y = torch.nn.functional.linear(xf, w_base)
+    z_r = torch.nn.functional.linear(xf, v_res.float())
+    y = y + torch.nn.functional.linear(z_r, u_res.float())
+    return _apply_softcap(y, float(softcap)).to(x.dtype)
+
+
+@_mesh_residual_codec_linear.register_fake
+def _(x, w_payload, w_scale, w_meta, u_res, v_res, codec_id, n_out, k_in, softcap=0.0):
+    return torch.empty((*x.shape[:-1], int(n_out)), dtype=x.dtype, device=x.device)
+
+
+class CompiledResidualLinear(torch.nn.Module):
+    """Application-agnostic `ResidualCode(Base ⊕ LowRank(r))` linear module.
+
+    Compresses any `nn.Linear` weight matrix into a low-bit bulk codec (`NVFP4`, `HAD_INT4`,
+    `HAD_INT6`) plus a tiny rank-`r` spectral residual `U_r @ V_r^T` of `R = W - Q_base(W)`
+    with exact Hilbert-projection MMSE gauge scaling (`<W - W_hat, W_hat> == 0`), killing
+    Fisher-aligned outlier bias & Lyapunov shift in ~0.1–0.3 bpe without dense FP32/BF16.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        base_codec: StorageCodec = StorageCodec.NVFP4,
+        rank_r: int = 16,
+        mmse_gauge: bool = True,
+        softcap: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.base_codec = StorageCodec(base_codec)
+        self.rank_r = int(min(rank_r, in_features, out_features))
+        self.mmse_gauge = bool(mmse_gauge)
+        self.softcap = float(softcap)
+
+        if self.base_codec == StorageCodec.NVFP4:
+            self.w_data = torch.nn.Parameter(torch.zeros(self.out_features, self.in_features // 2, dtype=torch.uint8), requires_grad=False)
+            self.w_scale = torch.nn.Parameter(torch.zeros(self.out_features, self.in_features // 16, dtype=torch.uint8), requires_grad=False)
+            self.w_meta = torch.nn.Parameter(torch.ones(1, dtype=torch.float32), requires_grad=False)
+        else:
+            nb = self.in_features // 64
+            b64 = {StorageCodec.HAD_INT4: 32, StorageCodec.SEL2_HAD_INT4: 32, StorageCodec.HAD_INT6: 48, StorageCodec.SEL2_HAD_INT6: 48}.get(self.base_codec, 64)
+            self.w_data = torch.nn.Parameter(torch.zeros(self.out_features, nb * b64, dtype=torch.uint8), requires_grad=False)
+            self.w_scale = torch.nn.Parameter(
+                torch.zeros(self.out_features, self.in_features // 32, dtype=torch.uint8)
+                if self.base_codec == StorageCodec.MXFP8
+                else torch.zeros(self.out_features, nb, dtype=torch.float16),
+                requires_grad=False,
+            )
+            self.w_meta = torch.nn.Parameter(
+                torch.zeros(self.out_features, nb * 6, dtype=torch.uint8)
+                if self.base_codec in (StorageCodec.SEL2_HAD_INT4, StorageCodec.SEL2_HAD_INT6)
+                else torch.ones(16, dtype=torch.float32),
+                requires_grad=False,
+            )
+        self.u_res = torch.nn.Parameter(torch.zeros(self.out_features, self.rank_r, dtype=torch.float32), requires_grad=False)
+        self.v_res = torch.nn.Parameter(torch.zeros(self.rank_r, self.in_features, dtype=torch.float32), requires_grad=False)
+
+    @torch.no_grad()
+    def load_weights(self, w: torch.Tensor) -> None:
+        from .inkling2_draft import _pack_wcodec_2d_gpu
+
+        wf = w.float().contiguous()
+        wd, ws, wm = _pack_wcodec_2d_gpu(wf, self.base_codec)
+        self.w_data.data.copy_(wd)
+        self.w_scale.data.copy_(ws)
+        self.w_meta.data.copy_(wm)
+        w_base = _dequant_wcodec_2d(wd, ws, wm, int(self.base_codec), self.out_features, self.in_features)
+        rem = wf - w_base
+        if self.rank_r > 0:
+            u, s, v = torch.svd_lowrank(rem, q=self.rank_r, niter=4)
+            s_sq = s[: self.rank_r].clamp_min(0.0).sqrt()
+            u_f = (u[:, : self.rank_r] * s_sq.unsqueeze(0)).contiguous()
+            v_f = (v[:, : self.rank_r].T * s_sq.unsqueeze(1)).contiguous()
+            if self.mmse_gauge:
+                # Exact Hilbert-projection MMSE gauge on residual so <R - g*U@V, U@V> == 0
+                approx = u_f @ v_f
+                denom = approx.pow(2).sum().clamp_min(1e-12)
+                g = float((rem * approx).sum().item() / denom.item())
+                u_f = u_f * g
+            self.u_res.data.copy_(u_f)
+            self.v_res.data.copy_(v_f)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.ops.mesh.residual_codec_linear(
+            x,
+            self.w_data,
+            self.w_scale,
+            self.w_meta,
+            self.u_res,
+            self.v_res,
+            int(self.base_codec),
+            self.out_features,
+            self.in_features,
+            self.softcap,
+        )
 
 
 @torch.library.custom_op("mesh::moe_routed_wcodec", mutates_args=())
@@ -2490,6 +2708,7 @@ class FXCompileStats:
     shared_page_table: bool = False
     page_table_base_bytes: int = 0
     secondary_scratch_bytes: int = 0
+    recurrent_codec_certificate: dict[str, Any] | None = None
 
 
 class CompiledFXMetal:
@@ -3453,6 +3672,101 @@ def _lower_fx_to_ir_internal(
             ))
             continue
 
+        # ---- Pattern B4b: Static ResidualCode(Base ⊕ LowRank(r)) Linear ----
+        if _is_op(node, "mesh::residual_codec_linear"):
+            x_n, wp_n, ws_n, wm_n, ur_n, vr_n, codec_id, n_out, k_in = node.args[:9]
+            softcap = float(node.args[9]) if len(node.args) > 9 else float(node.kwargs.get("softcap", 0.0))
+            yv = ensure_val(node)
+            M = math.prod(yv.shape[:-1])
+            N = int(n_out)
+            K = int(k_in)
+            vr_v = vals[resolve(vr_n)]
+            ur_v = vals[resolve(ur_n)]
+            rank_r = int(vr_v.shape[0])
+            exec_cd = resolve_exec_codomain(StorageCodec(int(codec_id)), M)
+            # 1. Bulk low-bit base projection -> y
+            ops.append(IRNode(
+                MG_OP_WCODEC_LINEAR, yv.mg_dtype,
+                inputs=[resolve(x_n), resolve(wp_n), resolve_opt(ws_n), resolve_opt(wm_n), None],
+                outputs=[node.name],
+                u=[M, N, K, int(codec_id), int(exec_cd), 0, 0, 0],
+                f=[0.0, 0.0, 0.0, 0.0],
+                attrs={"codec": StorageCodec(int(codec_id)), "residual_rank": rank_r},
+            ))
+            # 2. Tiny rank-r projection z_r = x @ V_r^T ([M, rank_r])
+            zr_name = f"{node.name}__res_zr"
+            vals[zr_name] = IRValue(
+                name=zr_name,
+                shape=(M, rank_r),
+                mg_dtype=yv.mg_dtype,
+                nbytes=M * rank_r * (4 if yv.mg_dtype == MG_DTYPE_F32 else 2),
+                buf_kind=MG_BUF_TRANSIENT,
+            )
+            vr_f32 = 32 if vr_v.mg_dtype == MG_DTYPE_F32 else 0
+            ur_f32 = 32 if ur_v.mg_dtype == MG_DTYPE_F32 else 0
+            ops.append(IRNode(
+                MG_OP_WCODEC_LINEAR, yv.mg_dtype,
+                inputs=[resolve(x_n), resolve(vr_n), None, None, None],
+                outputs=[zr_name],
+                u=[M, rank_r, K, int(StorageCodec.BF16), int(ExecCodomain.SIMD_GEMV), 0, vr_f32, 0],
+                f=[0.0, 0.0, 0.0, 0.0],
+            ))
+            # 3. Accumulate residual y += z_r @ U_r^T (accum_out=1, softcap epilogue)
+            ops.append(IRNode(
+                MG_OP_WCODEC_LINEAR, yv.mg_dtype,
+                inputs=[zr_name, resolve(ur_n), None, None, node.name],
+                outputs=[node.name],
+                u=[M, N, rank_r, int(StorageCodec.BF16), int(ExecCodomain.SIMD_GEMV), 1, ur_f32, 0],
+                f=[softcap, 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        # ---- Pattern B4c: Uniform Decay-Aware ΣΔ Recurrent Carry Step ----
+        if _is_op(node, "mesh::recurrent_carry_step"):
+            hb_n, hcq_n, hcs_n, u_n = node.args[:4]
+            dec_n = node.args[4] if len(node.args) > 4 else node.kwargs.get("decay", None)
+            omd = bool(node.args[5]) if len(node.args) > 5 else bool(node.kwargs.get("one_minus_decay", False))
+            hb_v = vals[resolve(hb_n)]
+            D = int(hb_v.shape[-1])
+            M = int(math.prod(hb_v.shape[:-1]))
+            n_blk = (D + 63) // 64
+            gi_b = gi_q = gi_s = None
+            for usr in node.users:
+                if usr.op == "call_function" and getattr(usr.target, "__name__", "") == "getitem":
+                    idx_g = int(usr.args[1])
+                    if idx_g == 0:
+                        gi_b = usr
+                    elif idx_g == 1:
+                        gi_q = usr
+                    elif idx_g == 2:
+                        gi_s = usr
+            ob_nm = gi_b.name if gi_b is not None else f"{node.name}__hb"
+            oq_nm = gi_q.name if gi_q is not None else f"{node.name}__hcq"
+            os_nm = gi_s.name if gi_s is not None else f"{node.name}__hcs"
+            if gi_b is not None:
+                consumed.add(gi_b)
+                ensure_val(gi_b)
+            else:
+                vals[ob_nm] = IRValue(ob_nm, hb_v.shape, MG_DTYPE_BF16, M * D * 2)
+            if gi_q is not None:
+                consumed.add(gi_q)
+                ensure_val(gi_q)
+            else:
+                vals[oq_nm] = IRValue(oq_nm, hb_v.shape, MG_DTYPE_U32, M * D)
+            if gi_s is not None:
+                consumed.add(gi_s)
+                ensure_val(gi_s)
+            else:
+                vals[os_nm] = IRValue(os_nm, (*hb_v.shape[:-1], n_blk), MG_DTYPE_F16, M * n_blk * 2)
+            ops.append(IRNode(
+                MG_OP_RECURRENT_CARRY_STEP, MG_DTYPE_BF16,
+                inputs=[resolve(hb_n), resolve_opt(hcq_n), resolve_opt(hcs_n), resolve(u_n), resolve_opt(dec_n)],
+                outputs=[ob_nm, oq_nm, os_nm],
+                u=[M, D, 4 if omd else 0, 0, 0, 0, 0, 0],
+                f=[0.0, 0.0, 0.0, 0.0],
+            ))
+            continue
+
         # ---- Pattern B4: Mixed-Tier BlockSplit Linear -> lowered by PassAutoBlockSplitLinear ----
         if _is_op(node, "mesh::block_split_linear"):
             (x_n, perm_n, wb_n, sb_n, wm_n, sm_n, wh_n, k_bulk, k_mid, k_hp, bulk_c, mid_c, softcap) = node.args[:13]
@@ -4255,13 +4569,15 @@ def _lower_fx_to_ir_internal(
             ))
             continue
 
-        if _is_gelu_op(node) or _is_silu_op(node) or _is_op(node, "aten::relu", "aten::tanh"):
+        if _is_gelu_op(node) or _is_silu_op(node) or _is_op(node, "aten::relu", "aten::tanh", "aten::sigmoid"):
             if _is_gelu_op(node):
                 sub = MG_EW_GELU
             elif _is_silu_op(node):
                 sub = MG_EW_SILU
             elif _is_op(node, "aten::tanh"):
                 sub = MG_EW_TANH
+            elif _is_op(node, "aten::sigmoid"):
+                sub = MG_EW_SIGMOID
             else:
                 sub = MG_EW_RELU
             ov = ensure_val(node)
@@ -4271,6 +4587,41 @@ def _lower_fx_to_ir_internal(
                 outputs=[node.name],
                 u=[math.prod(ov.shape), sub, 0, 0, 0, 0, 0, 0],
             ))
+            continue
+
+        if _is_op(node, "aten::sub", "aten::rsub"):
+            a, b = node.args[0], node.args[1]
+            ov = ensure_val(node)
+            is_rsub = _is_op(node, "aten::rsub")
+            if isinstance(a, fx.Node) and isinstance(b, fx.Node):
+                ops.append(IRNode(
+                    MG_OP_ELEMENTWISE, ov.mg_dtype,
+                    inputs=[resolve(b if is_rsub else a), resolve(a if is_rsub else b)],
+                    outputs=[node.name],
+                    u=[math.prod(ov.shape), MG_EW_SUB, 0, 0, 0, 0, 0, 0],
+                ))
+            elif isinstance(a, fx.Node) and isinstance(b, (int, float)):
+                sub = MG_EW_RSUB_CONST if is_rsub else MG_EW_ADD_CONST
+                cval = float(b) if is_rsub else -float(b)
+                ops.append(IRNode(
+                    MG_OP_ELEMENTWISE, ov.mg_dtype,
+                    inputs=[resolve(a), None],
+                    outputs=[node.name],
+                    u=[math.prod(ov.shape), sub, 0, 0, 0, 0, 0, 0],
+                    f=[cval, 0.0, 0.0, 0.0],
+                ))
+            elif isinstance(b, fx.Node) and isinstance(a, (int, float)):
+                sub = MG_EW_ADD_CONST if is_rsub else MG_EW_RSUB_CONST
+                cval = -float(a) if is_rsub else float(a)
+                ops.append(IRNode(
+                    MG_OP_ELEMENTWISE, ov.mg_dtype,
+                    inputs=[resolve(b), None],
+                    outputs=[node.name],
+                    u=[math.prod(ov.shape), sub, 0, 0, 0, 0, 0, 0],
+                    f=[cval, 0.0, 0.0, 0.0],
+                ))
+            else:
+                raise NotImplementedError(f"Unsupported sub/rsub args: {node.args}")
             continue
 
         if _is_op(node, "aten::clone", "aten::copy"):
@@ -4662,6 +5013,7 @@ def _emit_compiled_metal_from_ir(
         shared_page_table=used_shared_pt,
         page_table_base_bytes=pt_base_bytes,
         secondary_scratch_bytes=sec_scratch_bytes,
+        recurrent_codec_certificate=ir_graph.metadata.get("recurrent_codec_certificate"),
     )
     return CompiledFXMetal(
         lib,

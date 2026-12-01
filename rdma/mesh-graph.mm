@@ -1627,6 +1627,14 @@ template <typename T>
     r = tanh(av);
   } else if (subop == 11u) {
     r = (f0 > 0.0f) ? (tanh(av / f0) * f0) : av;
+  } else if (subop == 12u) {
+    r = 1.0f / (1.0f + exp(-av));
+  } else if (subop == 13u) {
+    r = av - float(b[t]);
+  } else if (subop == 14u) {
+    r = av + f0;
+  } else if (subop == 15u) {
+    r = f0 - av;
   }
   out[t] = T(r);
 }
@@ -7704,6 +7712,34 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         break;
       }
+      case MG_OP_RECURRENT_CARRY_STEP: {
+        const BufSlot &bhb = g->bufs[op.in[0]];
+        const BufSlot &bhc = (op.in[1] >= 0 ? g->bufs[op.in[1]] : bhb);
+        const BufSlot &bhs = (op.in[2] >= 0 ? g->bufs[op.in[2]] : bhb);
+        const BufSlot &bu  = g->bufs[op.in[3]];
+        const BufSlot &ba  = (op.in[4] >= 0 ? g->bufs[op.in[4]] : bu);
+        const BufSlot &bob = g->bufs[op.out[0]];
+        const BufSlot &boc = g->bufs[op.out[1]];
+        const BufSlot &bos = g->bufs[op.out[2]];
+        const uint32_t M = op.u[0], D = op.u[1];
+        mg_recurrent_carry_params rp{};
+        rp.M = M;
+        rp.D = D;
+        rp.flags = (op.in[4] >= 0 ? 1u : 0u) | (op.in[1] < 0 ? 2u : 0u) | op.u[2];
+        [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_recurrent_carry_step_bf16_i8")];
+        [enc setBuffer:bhb.mtl offset:bhb.off atIndex:0];
+        [enc setBuffer:bhc.mtl offset:bhc.off atIndex:1];
+        [enc setBuffer:bhs.mtl offset:bhs.off atIndex:2];
+        [enc setBuffer:bu.mtl  offset:bu.off  atIndex:3];
+        [enc setBuffer:ba.mtl  offset:ba.off  atIndex:4];
+        [enc setBuffer:bob.mtl offset:bob.off atIndex:5];
+        [enc setBuffer:boc.mtl offset:boc.off atIndex:6];
+        [enc setBuffer:bos.mtl offset:bos.off atIndex:7];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake((D + 63u) / 64u, M, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        break;
+      }
       default:
         fprintf(stderr, "mesh_graph encode_one_op: FATAL unsupported opcode %u\n", op.kind);
         abort();
@@ -8151,6 +8187,7 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
     case MG_OP_TRANSPOSE:
     case MG_OP_GATHER_ROWS:
     case MG_OP_WEIGHT_RING_FETCH:
+    case MG_OP_RECURRENT_CARRY_STEP:
       break;
     default:
       break;
@@ -8823,7 +8860,7 @@ int mesh_graph_is_supported_op(uint32_t kind) {
   return ((kind >= MG_OP_EMBEDDING && kind <= MG_OP_STOCHASTIC_SAMPLE_VERIFY) ||
           (kind >= MG_OP_INKLING2_QKVR_PREP && kind <= MG_OP_CROSSING_SUM_SCONV) ||
           kind == MG_OP_CTRL_PAIR_DOWN || kind == MG_OP_CTRL_UP_GATE_NORM || ep_opcode(kind) ||
-          (kind >= MG_OP_MARKOV_CHAIN && kind <= MG_OP_WEIGHT_RING_FETCH))
+          (kind >= MG_OP_MARKOV_CHAIN && kind <= MG_OP_RECURRENT_CARRY_STEP))
              ? 1
              : 0;
 }
