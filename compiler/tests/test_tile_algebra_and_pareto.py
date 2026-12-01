@@ -27,9 +27,15 @@ from mesh_compiler.sm120_pareto_registry import (
 from mesh_compiler.tile_algebra import (
     AS5_METAL4_TILE_ALGEBRA,
     MESH_TILE_QUANTUM,
+    ROPE_LAYOUT_CONTIGUOUS_NEOX,
+    ROPE_LAYOUT_INTERLEAVED,
+    ROPE_LAYOUT_PROPORTIONAL_NEOX,
+    ROPE_LAYOUT_TO_CODE,
     SM120_TILE_ALGEBRA,
+    FractionalRoPEGeometry,
     HardwareTileAlgebra,
     emit_tile_algebra_c_header,
+    fractional_rope_geometry,
     is_tile_multiple,
     keqv_bs46_slot_bytes,
     keqv_had6_slot_bytes,
@@ -37,6 +43,7 @@ from mesh_compiler.tile_algebra import (
     kv_half_data_bytes,
     kv_half_scale_bytes,
     kv_slot_bytes,
+    normalize_rope_layout,
     require_tile_multiple,
     sw_had_slot_bytes,
 )
@@ -93,7 +100,16 @@ def test_tile_algebra_sweep(dim: int) -> None:
     assert keqv_had6_slot_bytes(dim) == 50 * n_blocks
     assert keqv_bs46_slot_bytes(dim, 0) == 34 * n_blocks
     assert keqv_bs46_slot_bytes(dim, dim) == 50 * n_blocks
-    assert keqv_bs46_slot_bytes(dim, MESH_TILE_QUANTUM) == 50 + 34 * (n_blocks - 1)
+    assert keqv_bs46_slot_bytes(
+        dim, MESH_TILE_QUANTUM, rope_layout=ROPE_LAYOUT_CONTIGUOUS_NEOX
+    ) == 50 + 34 * (n_blocks - 1)
+    expected_prop_64 = 50 if n_blocks == 1 else (100 + 34 * (n_blocks - 2))
+    assert (
+        keqv_bs46_slot_bytes(
+            dim, MESH_TILE_QUANTUM, rope_layout=ROPE_LAYOUT_PROPORTIONAL_NEOX
+        )
+        == expected_prop_64
+    )
 
     assert kv_slot_bytes("sw_had4", dim) == 68 * n_blocks
     assert kv_slot_bytes("sw_had4_v1", dim) == 68 * n_blocks
@@ -158,7 +174,9 @@ def test_tile_algebra_fail_closed_invalid_args() -> None:
     with pytest.raises(ValueError):
         keqv_bs46_slot_bytes(512, 576)
     with pytest.raises(ValueError):
-        keqv_bs46_slot_bytes(512, 96)
+        keqv_bs46_slot_bytes(512, 95)
+    with pytest.raises(ValueError):
+        keqv_bs46_slot_bytes(512, 64, rope_layout="unknown_layout")
     with pytest.raises(ValueError):
         kv_slot_bytes("unknown_codec", 256)
     with pytest.raises(ValueError):
@@ -172,6 +190,9 @@ def test_c_header_matches_generator_verbatim() -> None:
     for symbol in (
         "#pragma once",
         "MESH_TILE_QUANTUM 64",
+        "MESH_ROPE_PROPORTIONAL_NEOX 0",
+        "MESH_ROPE_CONTIGUOUS_NEOX 1",
+        "MESH_ROPE_INTERLEAVED 2",
         "MESH_SM120_MMA_M",
         "MESH_SM120_MMA_N",
         "MESH_SM120_MMA_K_BF16",
@@ -181,12 +202,16 @@ def test_c_header_matches_generator_verbatim() -> None:
         "MESH_AS5_MMA_N",
         "MESH_AS5_MMA_K",
         "mesh_is_tile_multiple",
+        "mesh_popcount64",
         "mesh_kv_half_data_bytes",
         "mesh_kv_half_scale_bytes",
         "mesh_kv_half_bytes",
         "mesh_sw_had_slot_bytes",
         "mesh_keqv_had6_slot_bytes",
+        "mesh_rope_block_mask",
+        "mesh_keqv_bs46_slot_bytes_ex",
         "mesh_keqv_bs46_slot_bytes",
+        "mesh_is_rotary_dim",
     ):
         assert symbol in generated
 
@@ -305,8 +330,7 @@ def test_pass_tile_algebraify_propagates_and_cancels_zero_pad_across_targets() -
     for algebra in (AS5_METAL4_TILE_ALGEBRA, SM120_TILE_ALGEBRA):
         # Unaligned MLP: Linear(96 -> 100) -> SiLU -> Linear(100 -> 96) -> RMSNorm
         # Both AS5 (tile_n=8) and SM120 (tile_n=8, tile_k=16) pad 100 -> 104 (pad_n=4).
-        # Wait: make k_down=100 align cleanly with AS5 tile_k=8 (104) & SM120 tile_k=16 (112);
-        # also test an exact 16-multiple cancellation on SM120 via 100 -> 104 on AS5!
+        # k_down=100 aligns cleanly with AS5 tile_k=8 (104) & SM120 tile_k=16 (112).
         n_mid = 100
         vals = {
             "x": IRValue("x", (4, 96), MG_DTYPE_BF16, 4 * 96 * 2, MG_BUF_STATE, True),
@@ -413,3 +437,576 @@ def test_pytorch_fx_to_as5_metal_and_aot_lift_run_tile_algebraify() -> None:
     assert bundle["tile_algebra"]["target"] == "sm120_rtx5090"
     assert bundle["tile_algebra"]["quantum"] == 64
     assert all(s["tile_algebra"]["factorized_nodes"] >= 1 for s in bundle["strata"])
+
+
+def test_fractional_rope_geometry_all_layouts_subquantum_and_keqv_plan() -> None:
+    """Fractional RoPE works across all 3 layouts, sub-quantum dims, and Entry-B."""
+    from mesh_compiler.codec_registry import NoFeasiblePlanError
+    from mesh_compiler.sm120_keqv_attn_sass import build_keqv_had6_compiled_plan
+
+    assert ROPE_LAYOUT_TO_CODE == {
+        ROPE_LAYOUT_PROPORTIONAL_NEOX: 0,
+        ROPE_LAYOUT_CONTIGUOUS_NEOX: 1,
+        ROPE_LAYOUT_INTERLEAVED: 2,
+    }
+    assert normalize_rope_layout(None) == ROPE_LAYOUT_PROPORTIONAL_NEOX
+    assert normalize_rope_layout(0) == ROPE_LAYOUT_PROPORTIONAL_NEOX
+    assert normalize_rope_layout(1) == ROPE_LAYOUT_CONTIGUOUS_NEOX
+    assert normalize_rope_layout(2) == ROPE_LAYOUT_INTERLEAVED
+    assert normalize_rope_layout("contiguous-neox") == ROPE_LAYOUT_CONTIGUOUS_NEOX
+    assert normalize_rope_layout("interleaved") == ROPE_LAYOUT_INTERLEAVED
+    for bad in ("bad_layout", 3, -1, True):
+        with pytest.raises(ValueError):
+            normalize_rope_layout(bad)
+
+    # Gemma-4 anchor: (512, 128, proportional_neox) -> blocks {0, 4} -> 304 B
+    g_gemma = fractional_rope_geometry(512, 128, ROPE_LAYOUT_PROPORTIONAL_NEOX)
+    assert isinstance(g_gemma, FractionalRoPEGeometry)
+    assert g_gemma.n_blocks == 8
+    assert g_gemma.rotary_block_mask == 0x11
+    assert g_gemma.rotary_block_indices == (0, 4)
+    assert g_gemma.nope_block_indices == (1, 2, 3, 5, 6, 7)
+    assert g_gemma.n_rotary_blocks == 2
+    assert g_gemma.n_nope_blocks == 6
+    assert g_gemma.keqv_bs46_bytes == 304
+    assert g_gemma.keqv_had6_bytes == 400
+    assert g_gemma.rope_layout_code == 0
+
+    # Sub-quantum fractional RoPE: rotary_dim=32 on head_dim=128 across all 3 layouts.
+    g_prop_32 = fractional_rope_geometry(128, 32, ROPE_LAYOUT_PROPORTIONAL_NEOX)
+    assert g_prop_32.rotary_block_mask == 0b11
+    assert g_prop_32.rotary_block_indices == (0, 1)
+    assert g_prop_32.keqv_bs46_bytes == 100
+    assert (
+        kv_slot_bytes(
+            "keqv_bs46_v1",
+            128,
+            rotary_dim=32,
+            rope_layout=ROPE_LAYOUT_PROPORTIONAL_NEOX,
+        )
+        == 100
+    )
+
+    for cont_layout in (ROPE_LAYOUT_CONTIGUOUS_NEOX, ROPE_LAYOUT_INTERLEAVED):
+        g_sub = fractional_rope_geometry(128, 32, cont_layout)
+        assert g_sub.rotary_block_mask == 0b01
+        assert g_sub.rotary_block_indices == (0,)
+        assert g_sub.nope_block_indices == (1,)
+        assert g_sub.keqv_bs46_bytes == 84
+        assert (
+            kv_slot_bytes("keqv_bs46_v1", 128, rotary_dim=32, rope_layout=cont_layout)
+            == 84
+        )
+
+    # NoPE (rotary_dim=0) & full RoPE (rotary_dim=head_dim)
+    g_nope = fractional_rope_geometry(512, 0, ROPE_LAYOUT_PROPORTIONAL_NEOX)
+    assert g_nope.rotary_block_mask == 0
+    assert g_nope.n_rotary_blocks == 0
+    assert g_nope.keqv_bs46_bytes == 34 * 8
+
+    g_full = fractional_rope_geometry(512, 512, ROPE_LAYOUT_PROPORTIONAL_NEOX)
+    assert g_full.rotary_block_mask == 0xFF
+    assert g_full.n_rotary_blocks == 8
+    assert g_full.keqv_bs46_bytes == 50 * 8
+
+    # Exact dim-interval consistency across all 3 layouts and sub-quantum dims.
+    for head_dim in (64, 128, 256, 512):
+        for rotary_dim in (0, 16, 32, 64, 96, 128, head_dim):
+            if rotary_dim > head_dim:
+                continue
+            for layout in (
+                ROPE_LAYOUT_PROPORTIONAL_NEOX,
+                ROPE_LAYOUT_CONTIGUOUS_NEOX,
+                ROPE_LAYOUT_INTERLEAVED,
+            ):
+                geom = fractional_rope_geometry(head_dim, rotary_dim, layout)
+                expected_blocks = {
+                    d // MESH_TILE_QUANTUM
+                    for d in range(head_dim)
+                    if geom.is_rotary_dim(d)
+                }
+                assert set(geom.rotary_block_indices) == expected_blocks
+                expected_mask = sum(1 << b for b in expected_blocks)
+                assert geom.rotary_block_mask == expected_mask
+
+    # Entry-B CompiledOpPlan bindings for legacy 512 vs fractional/general head_dims.
+    legacy_had6 = build_keqv_had6_compiled_plan(
+        16, 2, head_dim=512, codec_id="keqv_had6_v1"
+    )
+    assert legacy_had6.ir_graph.nodes[0].attrs["kernel_symbol"] == (
+        "sm120_keqv_had6_paged_attn_amortized"
+    )
+    assert legacy_had6.ir_graph.nodes[0].attrs["slot_bytes"] == 400
+    assert legacy_had6.ir_graph.values["rope_cos_sin"].shape == (1, 128)
+
+    legacy_bs46 = build_keqv_had6_compiled_plan(
+        16, 2, head_dim=512, codec_id="keqv_bs46_v1"
+    )
+    assert legacy_bs46.ir_graph.nodes[0].attrs["kernel_symbol"] == (
+        "sm120_keqv_bs46_paged_attn_split"
+    )
+    assert legacy_bs46.ir_graph.nodes[0].attrs["slot_bytes"] == 304
+
+    frac_bs46 = build_keqv_had6_compiled_plan(
+        16,
+        2,
+        head_dim=128,
+        rotary_dim=32,
+        rope_layout=ROPE_LAYOUT_CONTIGUOUS_NEOX,
+        codec_id="keqv_bs46_v1",
+    )
+    frac_bs46.verify()
+    assert frac_bs46.ir_graph.nodes[0].attrs["kernel_symbol"] == (
+        "sm120_keqv_bs46_paged_attn_hd"
+    )
+    assert frac_bs46.ir_graph.nodes[0].attrs["slot_bytes"] == 84
+    assert frac_bs46.ir_graph.nodes[0].attrs["rotary_dim"] == 32
+    assert (
+        frac_bs46.ir_graph.nodes[0].attrs["rope_layout"] == ROPE_LAYOUT_CONTIGUOUS_NEOX
+    )
+    assert frac_bs46.ir_graph.values["rope_cos_sin"].shape == (1, 32)
+    assert frac_bs46.ir_graph.values["kv_cache"].shape == (1, 2, 1, 84)
+
+    frac_had6 = build_keqv_had6_compiled_plan(
+        16,
+        2,
+        head_dim=256,
+        rotary_dim=0,
+        rope_layout=ROPE_LAYOUT_INTERLEAVED,
+        codec_id="keqv_had6_v1",
+    )
+    frac_had6.verify()
+    assert frac_had6.ir_graph.nodes[0].attrs["kernel_symbol"] == (
+        "sm120_keqv_had6_paged_attn_hd"
+    )
+    assert frac_had6.ir_graph.nodes[0].attrs["slot_bytes"] == 200
+    assert frac_had6.ir_graph.values["rope_cos_sin"].shape == (1, 0)
+
+    with pytest.raises(NoFeasiblePlanError):
+        build_keqv_had6_compiled_plan(16, 2, head_dim=128, rotary_dim=31)
+
+
+def test_fx_metal_tile_codegen_consumption_and_pad_elision() -> None:
+    """Metal backend elides pads, reserves aligned bytes, and masks boundary norms."""
+    import ctypes as C
+
+    import torch
+    from mesh_compiler.fx_metal import (
+        MeshGraphOpStruct,
+        _emit_compiled_metal_from_ir,
+        lower_fx_to_mesh_ir,
+    )
+    from mesh_compiler.numerics_ir import MG_OP_RMS_NORM
+    from torch import nn
+
+    class _StubMetalLib:
+        def __init__(self) -> None:
+            self.next_bid = 1
+            self.buffers: list[tuple[int, int, int, int]] = []
+            self.ops: list[
+                tuple[int, tuple[int, ...], tuple[int, ...], tuple[int, ...]]
+            ] = []
+            self.pt_bytes = 0
+
+        def mesh_graph_add_buffer(
+            self, _h, nbytes: int, kind: int, _ptr, parent_bid: int, off: int
+        ) -> int:
+            bid = self.next_bid
+            self.next_bid += 1
+            self.buffers.append((bid, int(nbytes), int(kind), int(off)))
+            return bid
+
+        def mesh_graph_set_page_table_pool(
+            self, _h, total_pages: int, page_bytes: int, _use_mesh0: int
+        ) -> int:
+            self.pt_bytes = int(total_pages) * int(page_bytes)
+            return self.mesh_graph_add_buffer(_h, self.pt_bytes, 0, None, -1, 0)
+
+        def mesh_graph_page_table_bytes(self, _h) -> int:
+            return self.pt_bytes
+
+        def mesh_graph_add_op(self, _h, st_ptr) -> int:
+            st = C.cast(st_ptr, C.POINTER(MeshGraphOpStruct)).contents
+            self.ops.append(
+                (
+                    int(st.kind),
+                    tuple(int(st.in_buf[i]) for i in range(4)),
+                    tuple(int(st.out_buf[i]) for i in range(2)),
+                    tuple(int(st.u[i]) for i in range(4)),
+                )
+            )
+            return 0
+
+        def mesh_graph_compile(self, _h) -> int:
+            return 0
+
+        def mesh_graph_crossing_pages(self, _h, raw_ptr) -> int:
+            return 0
+
+        def mesh_graph_secondary_scratch_bytes(self, _h) -> int:
+            return 0
+
+        def mesh_graph_destroy(self, _h) -> None:
+            return None
+
+    class _PaddedMLP(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = nn.Linear(64, 100, bias=False)
+            self.fc2 = nn.Linear(104, 64, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.fc1(x)
+            h_pad = torch.nn.functional.pad(h, (0, 4))
+            return self.fc2(h_pad)
+
+    mod = _PaddedMLP().to(torch.bfloat16).eval()
+    ep = torch.export.export(mod, (torch.randn(2, 64, dtype=torch.bfloat16),))
+    ir_g = lower_fx_to_mesh_ir(ep, hardware="m5_ultra")
+
+    assert "tile_value_extents" in ir_g.metadata
+    stats = ir_g.metadata["tile_algebra_stats"]
+    assert stats["annotated_matmuls"] == 2
+    assert stats["cancelled_pad_slices"] >= 1
+    assert stats["elidable_slice_pads"] >= 1
+    elidable_nodes = [n for n in ir_g.nodes if n.attrs.get("tile_elidable_slice_pad")]
+    assert len(elidable_nodes) == 1
+
+    # Assign persistent input buf_ids as _lower_fx_to_ir_internal does when lib is live.
+    stub = _StubMetalLib()
+    for nm, tv in ir_g.values.items():
+        if tv.is_persistent and tv.buf_id < 0:
+            tv.buf_id = stub.mesh_graph_add_buffer(1, tv.nbytes, 0, None, -1, 0)
+    out_nm = ir_g.nodes[-1].outputs[0]
+    assert out_nm is not None
+
+    ops_before = len(ir_g.nodes)
+    compiled = _emit_compiled_metal_from_ir(
+        stub,
+        handle=1,
+        ir_graph=ir_g,
+        output_specs=[(out_nm, out_nm, torch.bfloat16)],
+        alias_map={},
+        state_meta={},
+        kept_weights=[],
+        weight_bytes=0,
+        fx_node_count=5,
+        horiz_packed_meta={},
+    )
+    report = ir_g.metadata["metal_tile_codegen_report"]
+    assert len(report["elided_ops"]) == 1
+    assert len(stub.ops) == ops_before - 1
+    assert compiled.stats.fused_ops == ops_before - 1
+    assert len(report["aligned_buffers"]) >= 1
+    for ab in report["aligned_buffers"].values():
+        assert ab["valid_extent"] == 100
+        assert ab["aligned_extent"] == 104
+        assert ab["aligned_nbytes"] == 2 * 104 * 2
+
+    # Boundary test: Linear(64 -> 70) -> RMSNorm(70) emits valid_dim=70 in st.u[1].
+    class _UnalignedNorm(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(64, 70, bias=False)
+            self.norm = nn.RMSNorm(70, eps=1e-6)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.norm(self.fc(x))
+
+    mod_n = _UnalignedNorm().to(torch.bfloat16).eval()
+    ep_n = torch.export.export(mod_n, (torch.randn(2, 64, dtype=torch.bfloat16),))
+    ir_n = lower_fx_to_mesh_ir(ep_n, hardware="m5_ultra")
+    norm_ir = next(n for n in ir_n.nodes if n.kind == MG_OP_RMS_NORM)
+    assert norm_ir.attrs["tile_valid_extent"] == 70
+    assert norm_ir.attrs["tile_aligned_extent"] == 72
+    # Simulate padded u[1]=72 to verify _emit_compiled_metal_from_ir clamps to 70.
+    norm_ir.u[1] = 72
+    stub_n = _StubMetalLib()
+    for nm, tv in ir_n.values.items():
+        if tv.is_persistent and tv.buf_id < 0:
+            tv.buf_id = stub_n.mesh_graph_add_buffer(1, tv.nbytes, 0, None, -1, 0)
+    out_n = ir_n.nodes[-1].outputs[0]
+    assert out_n is not None
+    _emit_compiled_metal_from_ir(
+        stub_n,
+        handle=2,
+        ir_graph=ir_n,
+        output_specs=[(out_n, out_n, torch.bfloat16)],
+        alias_map={},
+        state_meta={},
+        kept_weights=[],
+        weight_bytes=0,
+        fx_node_count=4,
+        horiz_packed_meta={},
+    )
+    norm_emitted = next(op for op in stub_n.ops if op[0] == MG_OP_RMS_NORM)
+    assert norm_emitted[3][1] == 70
+    assert (
+        ir_n.metadata["metal_tile_codegen_report"]["boundary_masks"][0]["valid_extent"]
+        == 70
+    )
+    assert (
+        ir_n.metadata["metal_tile_codegen_report"]["boundary_masks"][0][
+            "aligned_extent"
+        ]
+        == 72
+    )
+
+
+def test_sm120_fx_cuda_sass_tile_consumption_and_unified_page_table() -> None:
+    """SM120 pipeline propagates tile algebra and backs arena with page-table solver."""
+    import torch
+    from mesh_compiler.fx_cuda_sass import (
+        SM120_OP_FUSED_ADD_RMS_NORM,
+        SM120_OP_SKINNY_GEMV_BF16,
+        LoweringTarget,
+        SasserCompileConfig,
+        compile_fx_cuda_sass,
+        lift_fx_to_mesh_ir,
+        run_sm120_ir_pipeline,
+    )
+    from mesh_compiler.page_table_solver import UnifiedPageTablePlan
+    from torch import fx
+
+    if not hasattr(torch.ops, "mesh") or not hasattr(torch.ops.mesh, "rms_norm"):
+
+        @torch.library.custom_op("mesh::rms_norm", mutates_args=())
+        def _test_rms_norm(
+            x_t: torch.Tensor, w_t: torch.Tensor, eps: float = 1e-6
+        ) -> torch.Tensor:
+            v = x_t.float().pow(2).mean(dim=-1, keepdim=True)
+            return (x_t.float() * torch.rsqrt(v + eps) * w_t.float()).to(x_t.dtype)
+
+        @_test_rms_norm.register_fake
+        def _(x_t: torch.Tensor, w_t: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+            return torch.empty_like(x_t)
+
+    # Graph 1: Linear(64 -> 70) + res -> RMSNorm(70) (unaligned H=70 -> fallback)
+    g1 = fx.Graph()
+    x = g1.placeholder("x")
+    x.meta["val"] = torch.empty((2, 64), dtype=torch.bfloat16)
+    w1 = g1.placeholder("w1")
+    w1.meta["val"] = torch.empty((70, 64), dtype=torch.bfloat16)
+    res = g1.placeholder("res")
+    res.meta["val"] = torch.empty((2, 70), dtype=torch.bfloat16)
+    nw = g1.placeholder("nw")
+    nw.meta["val"] = torch.empty((70,), dtype=torch.bfloat16)
+    h1 = g1.call_function(torch.ops.aten.linear.default, args=(x, w1))
+    h1.meta["val"] = torch.empty((2, 70), dtype=torch.bfloat16)
+    s1 = g1.call_function(torch.ops.aten.add.Tensor, args=(h1, res))
+    s1.meta["val"] = torch.empty((2, 70), dtype=torch.bfloat16)
+    y1 = g1.call_function(torch.ops.mesh.rms_norm.default, args=(s1, nw, 1e-6))
+    y1.meta["val"] = torch.empty((2, 70), dtype=torch.bfloat16)
+    g1.output(y1)
+
+    cfg = SasserCompileConfig(require_sm120_device=False)
+    ir_g1, _ = lift_fx_to_mesh_ir(g1)
+    ir_g1, arena1 = run_sm120_ir_pipeline(ir_g1, cfg)
+
+    fused_norm = next(n for n in ir_g1.nodes if n.kind == SM120_OP_FUSED_ADD_RMS_NORM)
+    assert fused_norm.attrs["tile_valid_extent"] == 70
+    assert fused_norm.attrs["tile_aligned_extent"] == 72
+    assert fused_norm.attrs["lowering_target"] == LoweringTarget.PYTORCH_FALLBACK
+    assert isinstance(arena1.page_table_plan, UnifiedPageTablePlan)
+    assert h1.name in arena1.page_table_plan.entries
+    # (2, 70) BF16 = 280 B -> padded to (2, 72) BF16 = 288 B in UnifiedPageTablePlan!
+    assert arena1.page_table_plan.entries[h1.name].nbytes == 2 * 72 * 2
+    assert arena1.workspace_plan is not None
+    arena1.workspace_plan.validate(ir_g1)
+
+    # Graph 2: Aligned skinny GEMV (2, 128) -> (2, 128) via compile_fx_cuda_sass
+    g2 = fx.Graph()
+    xa = g2.placeholder("x")
+    xa.meta["val"] = torch.empty((2, 128), dtype=torch.bfloat16)
+    wa = g2.placeholder("w")
+    wa.meta["val"] = torch.empty((128, 128), dtype=torch.bfloat16)
+    lin = g2.call_function(torch.ops.aten.linear.default, args=(xa, wa))
+    lin.meta["val"] = torch.empty((2, 128), dtype=torch.bfloat16)
+    g2.output(lin)
+    gm2 = fx.GraphModule(torch.nn.Module(), g2)
+    ir_g2, _ = lift_fx_to_mesh_ir(gm2.graph)
+    ir_g2, _ = run_sm120_ir_pipeline(ir_g2, cfg)
+    gemv_node = next(n for n in ir_g2.nodes if n.kind == SM120_OP_SKINNY_GEMV_BF16)
+    assert "tile_factorization" in gemv_node.attrs
+    assert gemv_node.attrs["lowering_target"] == LoweringTarget.SM120_LITERAL_SASS
+
+    _, report = compile_fx_cuda_sass(gm2, cfg)
+    assert report.tile_algebra_summary["target"] == "sm120_rtx5090"
+    assert report.tile_algebra_summary["annotated_matmuls"] >= 1
+    assert "regions" in report.collective_stream_summary
+
+
+def test_pass_coalesce_collectives_and_schedule_streams_generic_diamonds() -> None:
+    """Discover arbitrary EffectSpec-disjoint parallel diamonds and stream schedules."""
+    import torch
+    from mesh_compiler.codec_registry import ALG_C0_COMM, CollectiveEffect, EffectSpec
+    from mesh_compiler.fx_cuda_sass import plan_and_mark_parallel_collectives
+    from mesh_compiler.numerics_ir import (
+        MG_BUF_ARENA,
+        MG_BUF_STATE,
+        MG_BUF_WEIGHT,
+        MG_DTYPE_BF16,
+        MG_EW_ADD,
+        MG_EW_SILU,
+        MG_OP_ALLREDUCE,
+        MG_OP_ELEMENTWISE,
+        MG_OP_LINEAR,
+        IRNode,
+        IRValue,
+        MeshIRGraph,
+        PassCoalesceCollectivesAndScheduleStreams,
+    )
+    from torch import fx
+
+    tp_eff = CollectiveEffect(
+        kind="allreduce",
+        alg_class=ALG_C0_COMM,
+        red_op=0,
+        group_ranks=(0, 1),
+        group_name="tp",
+    )
+    nb = 2 * 64 * 2
+    vals = {
+        "x": IRValue("x", (2, 64), MG_DTYPE_BF16, nb, MG_BUF_STATE, True),
+        "w_a": IRValue(
+            "w_a", (64, 64), MG_DTYPE_BF16, 64 * 64 * 2, MG_BUF_WEIGHT, True
+        ),
+        "a0": IRValue("a0", (2, 64), MG_DTYPE_BF16, nb, MG_BUF_ARENA, False),
+        "a1": IRValue("a1", (2, 64), MG_DTYPE_BF16, nb, MG_BUF_ARENA, False),
+        "b0": IRValue("b0", (2, 64), MG_DTYPE_BF16, nb, MG_BUF_ARENA, False),
+        "b1": IRValue("b1", (2, 64), MG_DTYPE_BF16, nb, MG_BUF_ARENA, False),
+        "j": IRValue("j", (2, 64), MG_DTYPE_BF16, nb, MG_BUF_ARENA, False),
+        "tail": IRValue("tail", (2, 64), MG_DTYPE_BF16, nb, MG_BUF_STATE, True),
+    }
+    # Generic diamond: [Linear -> AR] || [SiLU -> AR] -> Add -> standalone AR
+    nodes = [
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["x", "w_a"], ["a0"]),
+        IRNode(
+            MG_OP_ALLREDUCE,
+            MG_DTYPE_BF16,
+            ["a0"],
+            ["a1"],
+            effects=EffectSpec(reads=("a0",), writes=("a1",), collective=tp_eff),
+        ),
+        IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, ["x"], ["b0"], u=[128, MG_EW_SILU]),
+        IRNode(
+            MG_OP_ALLREDUCE,
+            MG_DTYPE_BF16,
+            ["b0"],
+            ["b1"],
+            effects=EffectSpec(reads=("b0",), writes=("b1",), collective=tp_eff),
+        ),
+        IRNode(
+            MG_OP_ELEMENTWISE, MG_DTYPE_BF16, ["a1", "b1"], ["j"], u=[128, MG_EW_ADD]
+        ),
+        IRNode(
+            MG_OP_ALLREDUCE,
+            MG_DTYPE_BF16,
+            ["j"],
+            ["tail"],
+            effects=EffectSpec(reads=("j",), writes=("tail",), collective=tp_eff),
+        ),
+    ]
+    g = MeshIRGraph(nodes=nodes, values=vals)
+    n_regions = PassCoalesceCollectivesAndScheduleStreams().run(g)
+    assert n_regions == 1
+    assert g.nodes[0].attrs["scheduled_stream"] == 0
+    assert g.nodes[1].attrs["scheduled_stream"] == 0
+    assert g.nodes[2].attrs["scheduled_stream"] == 1
+    assert g.nodes[3].attrs["scheduled_stream"] == 1
+    assert g.nodes[4].attrs["scheduled_stream"] == 0
+    assert g.nodes[0].attrs["parallel_region_id"] == 1
+    assert g.nodes[2].attrs["parallel_region_id"] == 1
+    assert g.nodes[1].attrs["collective_owner"] == "dual_collective_coalesced"
+    assert g.nodes[1].attrs["dual_collective_partner"] == 3
+    assert g.nodes[3].attrs["collective_owner"] == "dual_collective_coalesced"
+    assert g.nodes[3].attrs["dual_collective_partner"] == 1
+    assert g.nodes[5].attrs["collective_owner"] == "single_collective"
+
+    plan = g.metadata["collective_stream_plan"]
+    assert len(plan["regions"]) == 1
+    assert plan["dual_collective_pairs"] == [(1, 3)]
+    assert plan["single_collectives"] == [5]
+
+    # Non-independent diamond: AR1 mutates `shared` which Branch B reads before AR2
+    # (forcing strict sequential order 0 -> 1 -> 2 -> 3), so NO parallel diamond exists.
+    vals_dep = dict(vals)
+    vals_dep["shared"] = IRValue(
+        "shared", (2, 64), MG_DTYPE_BF16, nb, MG_BUF_STATE, True
+    )
+    nodes_dep = [
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["x", "w_a"], ["a0"]),
+        IRNode(
+            MG_OP_ALLREDUCE,
+            MG_DTYPE_BF16,
+            ["a0"],
+            ["a1"],
+            effects=EffectSpec(
+                reads=("a0",), writes=("a1",), mutates=("shared",), collective=tp_eff
+            ),
+        ),
+        IRNode(
+            MG_OP_ELEMENTWISE,
+            MG_DTYPE_BF16,
+            ["x"],
+            ["b0"],
+            u=[128, MG_EW_SILU],
+            effects=EffectSpec(reads=("x", "shared"), writes=("b0",)),
+        ),
+        IRNode(
+            MG_OP_ALLREDUCE,
+            MG_DTYPE_BF16,
+            ["b0"],
+            ["b1"],
+            effects=EffectSpec(reads=("b0",), writes=("b1",), collective=tp_eff),
+        ),
+        IRNode(
+            MG_OP_ELEMENTWISE, MG_DTYPE_BF16, ["a1", "b1"], ["j"], u=[128, MG_EW_ADD]
+        ),
+    ]
+    g_dep = MeshIRGraph(nodes=nodes_dep, values=vals_dep)
+    assert PassCoalesceCollectivesAndScheduleStreams().run(g_dep) == 0
+    assert g_dep.nodes[1].attrs["collective_owner"] == "single_collective"
+    assert g_dep.nodes[3].attrs["collective_owner"] == "single_collective"
+
+    # FX-level PostGradPassManager hook: plan_and_mark_parallel_collectives
+    fxg = fx.Graph()
+    fx_x = fxg.placeholder("x")
+    fx_x.meta["val"] = torch.empty((2, 64), dtype=torch.bfloat16)
+    fx_p1 = fxg.placeholder("p1")
+    fx_p1.meta["val"] = torch.empty((2, 64), dtype=torch.bfloat16)
+    fx_p2 = fxg.placeholder("p2")
+    fx_p2.meta["val"] = torch.empty((2, 64), dtype=torch.bfloat16)
+    fx_w1 = fxg.placeholder("w1")
+    fx_w1.meta["val"] = torch.empty((64, 64), dtype=torch.bfloat16)
+    fx_w2 = fxg.placeholder("w2")
+    fx_w2.meta["val"] = torch.empty((64, 64), dtype=torch.bfloat16)
+
+    l1 = fxg.call_function(torch.ops.aten.linear.default, args=(fx_x, fx_w1))
+    l1.meta["val"] = torch.empty((2, 64), dtype=torch.bfloat16)
+    ar1 = fxg.call_function(
+        torch.ops.vllm_sasser.p2p_peer_reduce.default, args=(l1, fx_p1)
+    )
+    ar1.meta["val"] = torch.empty((2, 64), dtype=torch.bfloat16)
+
+    l2 = fxg.call_function(torch.ops.aten.linear.default, args=(fx_x, fx_w2))
+    l2.meta["val"] = torch.empty((2, 64), dtype=torch.bfloat16)
+    ar2 = fxg.call_function(
+        torch.ops.vllm_sasser.p2p_peer_reduce.default, args=(l2, fx_p2)
+    )
+    ar2.meta["val"] = torch.empty((2, 64), dtype=torch.bfloat16)
+
+    join = fxg.call_function(torch.ops.aten.add.Tensor, args=(ar1, ar2))
+    join.meta["val"] = torch.empty((2, 64), dtype=torch.bfloat16)
+    fxg.output(join)
+
+    fx_plan = plan_and_mark_parallel_collectives(fxg)
+    assert len(fx_plan["regions"]) == 1
+    assert set(fx_plan["dual_collective_fx_nodes"]) == {ar1.name, ar2.name}
+    assert ar1.meta["mesh_collective_owner"] == "dual_collective_coalesced"
+    assert ar2.meta["mesh_collective_owner"] == "dual_collective_coalesced"
+    assert ar1.meta["mesh_skip_single_ar_fusion"] is True
+    assert ar2.meta["mesh_skip_single_ar_fusion"] is True
+    assert ar1.meta["mesh_dual_collective_partner"] == ar2.name
+    assert ar2.meta["mesh_dual_collective_partner"] == ar1.name
+    assert l1.meta["mesh_scheduled_stream"] != l2.meta["mesh_scheduled_stream"]

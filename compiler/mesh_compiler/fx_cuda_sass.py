@@ -63,13 +63,15 @@ from .numerics_ir import (
     PassAutoBlockSplitLinear,
     PassBuildPartialOrderAndEffects,
     PassCancelOrthogonalTransforms,
+    PassCoalesceCollectivesAndScheduleStreams,
     PassHoistTransientBuffers,
     PassSelectExecCodomain,
     PassTileAlgebraify,
     StorageCodec,
     _effective_collective_for_node,
 )
-from .tile_algebra import SM120_TILE_ALGEBRA
+from .page_table_solver import UnifiedPageTablePlan, solve_unified_page_table
+from .tile_algebra import SM120_TILE_ALGEBRA, is_tile_multiple
 from .sm120_block_split_sass import BLOCK_SPLIT_SASS_MAX_K
 from .sm120_glue_sass import GLUE_MAX_H
 from .sm120_runtime import (
@@ -155,6 +157,7 @@ class ArenaSlotPlan:
     aliased_arena_bytes: int = 0
     escaped_values: tuple[str, ...] = ()
     workspace_plan: ScopedWorkspacePlan | None = None
+    page_table_plan: UnifiedPageTablePlan | None = None
 
 
 @dataclass
@@ -177,6 +180,8 @@ class SasserLoweringReport:
     certificates: tuple[LoweringCertificate, ...] = ()
     matched_block_split_tiled: int = 0
     matched_parallel_branch_overlap: int = 0
+    tile_algebra_summary: dict[str, Any] = field(default_factory=dict)
+    collective_stream_summary: dict[str, Any] = field(default_factory=dict)
 
     @property
     def total_matches(self) -> int:
@@ -1467,6 +1472,44 @@ def _is_norm_of_allreduce(graph: MeshIRGraph, val_name: str, removed: set[int]) 
     return _effective_collective_for_node(graph.nodes[a_idx]) is not None
 
 
+_TILE_PROP_ATTR_KEYS: tuple[str, ...] = (
+    "tile_factorization",
+    "tile_valid_extent",
+    "tile_aligned_extent",
+    "tile_pad_slice_cancelled",
+    "tile_pad_bisim_witness",
+    "tile_pad_propagated",
+)
+
+
+def _propagate_tile_attrs(dst: IRNode, *srcs: IRNode | None) -> None:
+    """Propagate PassTileAlgebraify annotations onto rewritten SM120 IR nodes."""
+    for src in srcs:
+        if src is None:
+            continue
+        for key in _TILE_PROP_ATTR_KEYS:
+            if key in src.attrs and key not in dst.attrs:
+                dst.attrs[key] = src.attrs[key]
+
+
+def _is_sm120_tile_aligned(
+    dim: int,
+    node: IRNode | None = None,
+    *,
+    allow_zero: bool = False,
+) -> bool:
+    """Check SM120 vector/MMA lane alignment using ``tile_factorization`` / ``SM120_TILE_ALGEBRA``."""
+    if dim == 0:
+        return allow_zero
+    tf = node.attrs.get("tile_factorization") if node is not None else None
+    quantum = (
+        int(tf["tile_n"])
+        if isinstance(tf, dict) and isinstance(tf.get("tile_n"), int) and tf["tile_n"] > 0
+        else SM120_TILE_ALGEBRA.mma_n
+    )
+    return is_tile_multiple(dim, quantum)
+
+
 def _build_post_ffn_chain_ir_node(
     graph: MeshIRGraph, match: _PostFfnChainMatch
 ) -> IRNode:
@@ -1487,7 +1530,7 @@ def _build_post_ffn_chain_ir_node(
         cast_pts = ["crossing_sum_bf16", "post_ffn_res_scalar_fp32_to_bf16"]
     if match.next_out is not None:
         cast_pts.append("next_input_norm_bf16")
-    return IRNode(
+    fused_node = IRNode(
         kind=SM120_OP_POST_FFN_CHAIN,
         mg_dtype=MG_DTYPE_BF16,
         inputs=[
@@ -1529,6 +1572,8 @@ def _build_post_ffn_chain_ir_node(
             "device": match.device,
         },
     )
+    _propagate_tile_attrs(fused_node, norm_post, next_norm, res_add, sum_node)
+    return fused_node
 
 
 class PassMatchStereotypicalPatterns:
@@ -1595,6 +1640,7 @@ class PassMatchStereotypicalPatterns:
                         "device": norm_node.attrs.get("device"),
                     },
                 )
+                _propagate_tile_attrs(fused, norm_node, add_node, node)
                 replacements[norm_idx] = fused
                 removed.add(i)
                 removed.add(add_idx)
@@ -1685,6 +1731,7 @@ class PassMatchStereotypicalPatterns:
                         "device": norm_node.attrs.get("device"),
                     },
                 )
+                _propagate_tile_attrs(fused, norm_node, node)
                 replacements[norm_idx] = fused
                 removed.add(i)
                 rewrites += 1
@@ -1703,7 +1750,7 @@ class PassMatchStereotypicalPatterns:
                 if (
                     m_ok
                     and k_in >= self.config.min_skinny_gemv_k
-                    and (k_in % 8) == 0
+                    and _is_sm120_tile_aligned(k_in, node)
                     and 0 < n_out <= self.config.max_skinny_gemv_n
                     and node.mg_dtype == MG_DTYPE_BF16
                     and node.attrs.get("weight_dtype") == torch.bfloat16
@@ -2324,7 +2371,7 @@ class PassSelectSm120Lowering:
                     self.config.enable_fused_add_rmsnorm
                     and node.mg_dtype == MG_DTYPE_BF16
                     and h > 0
-                    and (h % 8) == 0
+                    and _is_sm120_tile_aligned(h, node)
                 ):
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
                     selected += 1
@@ -2336,7 +2383,7 @@ class PassSelectSm120Lowering:
                     self.config.enable_tp2_p2p_ar_rmsnorm
                     and node.mg_dtype == MG_DTYPE_BF16
                     and h > 0
-                    and (h % 8) == 0
+                    and _is_sm120_tile_aligned(h, node)
                 ):
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
                     selected += 1
@@ -2348,7 +2395,7 @@ class PassSelectSm120Lowering:
                     self.config.enable_dual_p2p_post_ffn
                     and node.mg_dtype == MG_DTYPE_BF16
                     and 0 < h <= GLUE_MAX_H
-                    and (h % 8) == 0
+                    and _is_sm120_tile_aligned(h, node)
                 ):
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
                     selected += 1
@@ -2360,7 +2407,7 @@ class PassSelectSm120Lowering:
                     self.config.enable_post_ffn_chain
                     and node.mg_dtype == MG_DTYPE_BF16
                     and 0 < h <= GLUE_MAX_H
-                    and (h % 8) == 0
+                    and _is_sm120_tile_aligned(h, node)
                 ):
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
                     selected += 1
@@ -2379,7 +2426,7 @@ class PassSelectSm120Lowering:
                 if (
                     self.config.enable_skinny_gemv
                     and m_ok
-                    and (k_in % 8) == 0
+                    and _is_sm120_tile_aligned(k_in, node)
                     and k_in >= self.config.min_skinny_gemv_k
                 ):
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
@@ -2420,7 +2467,7 @@ class PassSelectSm120Lowering:
                     (1 <= m <= 4 or symbolic_m)
                     and mid_codec_id == -1
                     and k <= BLOCK_SPLIT_SASS_MAX_K
-                    and k_hp % 8 == 0
+                    and _is_sm120_tile_aligned(k_hp, node, allow_zero=True)
                     and node.f[0] == 0.0
                 ):
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
@@ -2481,7 +2528,37 @@ class PassSelectSm120Lowering:
 
 
 class PassPlanTransientArena:
-    """Partial-order co-reachability interference coloring over ``MG_BUF_TRANSIENT`` values."""
+    """Wave-colored transient interval packing via ``solve_unified_page_table``."""
+
+    @staticmethod
+    def _aligned_transient_nbytes(
+        name: str,
+        val: IRValue,
+        tile_value_extents: dict[str, tuple[int, int]],
+    ) -> int:
+        nbytes = int(val.nbytes)
+        ext = tile_value_extents.get(name)
+        if ext is None or not val.shape:
+            return nbytes
+        valid_ext, aligned_ext = int(ext[0]), int(ext[1])
+        last_dim = val.shape[-1]
+        if (
+            aligned_ext > valid_ext > 0
+            and isinstance(last_dim, int)
+            and last_dim == valid_ext
+        ):
+            if nbytes % valid_ext == 0:
+                aligned_nb = (nbytes // valid_ext) * aligned_ext
+            else:
+                itemsize = 2 if val.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F16) else 4
+                rows = (
+                    math.prod(int(d) for d in val.shape[:-1])
+                    if len(val.shape) > 1
+                    else 1
+                )
+                aligned_nb = rows * aligned_ext * itemsize
+            return max(nbytes, aligned_nb)
+        return nbytes
 
     def run(
         self,
@@ -2525,7 +2602,10 @@ class PassPlanTransientArena:
                 if root in graph.values and graph.values[root].buf_kind != MG_BUF_WEIGHT:
                     escaped.add(root)
 
-        candidates: list[tuple[int, int, str]] = []
+        tile_value_extents: dict[str, tuple[int, int]] = dict(
+            graph.metadata.get("tile_value_extents", {})
+        )
+        cand_nbytes: dict[str, int] = {}
         for name, val in graph.values.items():
             if (
                 val.buf_kind != MG_BUF_TRANSIENT
@@ -2536,35 +2616,127 @@ class PassPlanTransientArena:
                 or val.mem_scope in (MemScope.KV_POOL, MemScope.DEVICE_EPOCH_STATE)
             ):
                 continue
-            b_idx = first_birth.get(name)
-            if b_idx is not None:
-                candidates.append((b_idx, val.nbytes, name))
-        candidates.sort(key=lambda item: (item[0], -item[1], item[2]))
+            if first_birth.get(name) is not None:
+                cand_nbytes[name] = self._aligned_transient_nbytes(
+                    name, val, tile_value_extents
+                )
 
+        eff_align = max(1, int(align))
+        pt_plan: UnifiedPageTablePlan | None = None
         slot_members: list[list[str]] = []
         slot_sizes: list[int] = []
+        slot_page_starts: list[int] = []
         val_to_slot: dict[str, int] = {}
-        raw_bytes = 0
+        raw_bytes = sum(cand_nbytes.values())
 
-        for _b_idx, nbytes, name in candidates:
-            raw_bytes += nbytes
-            assigned = -1
-            for s_idx, members in enumerate(slot_members):
-                if not any(graph.is_co_reachable(name, other) for other in members):
-                    assigned = s_idx
-                    members.append(name)
-                    slot_sizes[s_idx] = max(slot_sizes[s_idx], nbytes)
-                    break
-            if assigned < 0:
-                assigned = len(slot_members)
-                slot_members.append([name])
-                slot_sizes.append(nbytes)
-            val_to_slot[name] = assigned
-            graph.values[name].buf_id = assigned
+        if cand_nbytes:
+            # Build a lightweight shadow graph so solve_unified_page_table packs ONLY
+            # the valid transient candidates with tile-aligned sizes and exact
+            # P2P_VISIBLE / PARALLEL_FORK death lifetimes without mutating graph.nodes.
+            closure = graph._transitive_preds()
+            fork_pairs, enclosing_fork = graph._fork_structure()
+            fork_to_join = {f_idx: j_idx for f_idx, j_idx, _ in fork_pairs}
+            extra_reads_at_op: dict[int, list[str]] = {}
+            for nm in cand_nbytes:
+                birth, deaths, _never_dies = graph._value_birth_and_deaths(
+                    nm, closure, fork_pairs
+                )
+                for d_op in deaths:
+                    extra_reads_at_op.setdefault(d_op, []).append(nm)
+                if birth is not None:
+                    enc = enclosing_fork.get(birth)
+                    if enc is not None and graph.nodes[birth].branch_id != 0:
+                        j_idx = fork_to_join.get(enc)
+                        if j_idx is not None:
+                            extra_reads_at_op.setdefault(j_idx, []).append(nm)
+
+            shadow_vals: dict[str, IRValue] = {}
+            for nm, val in graph.values.items():
+                is_cand = nm in cand_nbytes
+                shadow_vals[nm] = IRValue(
+                    nm,
+                    val.shape,
+                    val.mg_dtype,
+                    cand_nbytes[nm] if is_cand else val.nbytes,
+                    buf_kind=val.buf_kind,
+                    is_persistent=not is_cand,
+                    alias_of=val.alias_of,
+                    alias_byte_off=val.alias_byte_off,
+                    buf_id=-1,
+                    mem_scope=val.mem_scope,
+                )
+
+            shadow_nodes: list[IRNode] = []
+            for idx, nd in enumerate(graph.nodes):
+                seen_in: set[str] = set()
+                s_in: list[str | None] = []
+                for nm in (
+                    list(nd.inputs)
+                    + list(nd.effects.reads)
+                    + list(nd.effects.mutates)
+                    + extra_reads_at_op.get(idx, [])
+                ):
+                    if nm is not None and nm in shadow_vals and nm not in seen_in:
+                        seen_in.add(nm)
+                        s_in.append(nm)
+                seen_out: set[str] = set()
+                s_out: list[str | None] = []
+                for nm in (
+                    list(nd.outputs)
+                    + list(nd.effects.writes)
+                    + list(nd.effects.mutates)
+                ):
+                    if nm is not None and nm in shadow_vals and nm not in seen_out:
+                        seen_out.add(nm)
+                        s_out.append(nm)
+                shadow_nodes.append(
+                    IRNode(nd.kind, nd.mg_dtype, inputs=s_in, outputs=s_out)
+                )
+
+            shadow_graph = MeshIRGraph(nodes=shadow_nodes, values=shadow_vals)
+            pt_plan = solve_unified_page_table(
+                shadow_graph,
+                page_bytes=eff_align,
+                pack_op_scratch=False,
+            )
+            graph.metadata["unified_page_table_plan"] = pt_plan
+
+            ordered_entries = sorted(
+                (ent for nm, ent in pt_plan.entries.items() if nm in cand_nbytes),
+                key=lambda e: (e.page_start, e.first_op, -e.nbytes, e.name),
+            )
+            for ent in ordered_entries:
+                nm = ent.name
+                nb = cand_nbytes[nm]
+                assigned = -1
+                # Prefer reusing a slot with the exact wave-colored page_start.
+                for s_idx, members in enumerate(slot_members):
+                    if slot_page_starts[s_idx] == ent.page_start and not any(
+                        graph.is_co_reachable(nm, other) for other in members
+                    ):
+                        assigned = s_idx
+                        members.append(nm)
+                        slot_sizes[s_idx] = max(slot_sizes[s_idx], nb)
+                        break
+                if assigned < 0:
+                    for s_idx, members in enumerate(slot_members):
+                        if not any(
+                            graph.is_co_reachable(nm, other) for other in members
+                        ):
+                            assigned = s_idx
+                            members.append(nm)
+                            slot_sizes[s_idx] = max(slot_sizes[s_idx], nb)
+                            break
+                if assigned < 0:
+                    assigned = len(slot_members)
+                    slot_members.append([nm])
+                    slot_sizes.append(nb)
+                    slot_page_starts.append(ent.page_start)
+                val_to_slot[nm] = assigned
+                graph.values[nm].buf_id = assigned
 
         offset = 0
         slot_specs: list[WorkspaceSlotSpec] = []
-        eff_align = max(1, int(align))
         for s_idx, size in enumerate(slot_sizes):
             offset = (offset + eff_align - 1) & ~(eff_align - 1)
             members_t = tuple(slot_members[s_idx])
@@ -2631,10 +2803,12 @@ class PassPlanTransientArena:
             aliased_arena_bytes=sum(slot_sizes),
             escaped_values=tuple(sorted(escaped)),
             workspace_plan=workspace_plan,
+            page_table_plan=pt_plan,
         )
         graph.pass_log.append(
             f"PassPlanTransientArena(slots={len(slot_sizes)}, "
             f"raw={raw_bytes}, aliased={plan.aliased_arena_bytes}, "
+            f"pt_pages={pt_plan.total_pages if pt_plan is not None else 0}, "
             f"scope={scope_id})"
         )
         return plan
@@ -2646,6 +2820,7 @@ def run_sm120_ir_pipeline(
 ) -> tuple[MeshIRGraph, ArenaSlotPlan]:
     """Execute the complete feed-forward SM120 IR pass pipeline."""
     cfg = config or SasserCompileConfig()
+    PassTileAlgebraify(SM120_TILE_ALGEBRA).run(graph)
     PassMatchStereotypicalPatterns(cfg).run(graph)
     _plan_prepacked_block_split(graph, cfg)
     PassCancelOrthogonalTransforms().run(graph)
@@ -2655,6 +2830,7 @@ def run_sm120_ir_pipeline(
     PassSelectSm120Lowering(cfg).run(graph)
     PassHoistTransientBuffers().run(graph)
     PassBuildPartialOrderAndEffects().run(graph)
+    PassCoalesceCollectivesAndScheduleStreams().run(graph)
     PassCoalesceParallelCollectivesAndNorms(cfg).run(graph)
     PassSelectSm120Lowering(cfg).run(graph)
     PassBuildPartialOrderAndEffects().run(graph)
@@ -3159,6 +3335,100 @@ def lower_disjoint_parallel_branches(graph: fx.Graph) -> int:
     if rewrites > 0:
         graph.lint()
     return rewrites
+
+
+def plan_and_mark_parallel_collectives(
+    fx_graph: fx.Graph,
+    config: SasserCompileConfig | None = None,
+) -> dict[str, Any]:
+    """Plan disjoint parallel diamonds and mark collective ownership on an FX graph.
+
+    Intended to run inside vLLM's ``PostGradPassManager`` *before*
+    ``AllReduceConsumerFusionPass`` so EffectSpec-independent parallel/dual-collective
+    regions are marked on ``fx.Node.meta`` before single-AR consumer fusion runs.
+
+    Args:
+        fx_graph: Target PyTorch FX graph.
+        config: Optional SM120 compile config (reserved for policy overrides).
+
+    Returns:
+        Structured dictionary with discovered parallel regions, stream schedules,
+        collective ownership assignments, and FX node name groupings.
+    """
+    del config
+    ir_graph, fx_map = lift_fx_to_mesh_ir(fx_graph)
+    PassBuildPartialOrderAndEffects().run(ir_graph)
+    PassCoalesceCollectivesAndScheduleStreams().run(ir_graph)
+    ir_plan = dict(ir_graph.metadata.get("collective_stream_plan", {}))
+
+    idx_to_fx_name: dict[int, str] = {}
+    for idx, ir_node in enumerate(ir_graph.nodes):
+        fx_nm = ir_node.attrs.get("fx_node")
+        if isinstance(fx_nm, str) and fx_nm in fx_map:
+            idx_to_fx_name[idx] = fx_nm
+
+    fx_stream_schedule: dict[str, int] = {}
+    fx_collective_owners: dict[str, str] = {}
+    dual_fx_nodes: set[str] = set()
+    single_fx_nodes: set[str] = set()
+
+    for idx, ir_node in enumerate(ir_graph.nodes):
+        fx_nm = idx_to_fx_name.get(idx)
+        if fx_nm is None:
+            continue
+        fx_node = fx_map[fx_nm]
+        if "scheduled_stream" in ir_node.attrs:
+            stream_id = int(ir_node.attrs["scheduled_stream"])
+            fx_node.meta["mesh_scheduled_stream"] = stream_id
+            fx_stream_schedule[fx_nm] = stream_id
+        if "parallel_region_id" in ir_node.attrs:
+            fx_node.meta["mesh_parallel_region_id"] = int(
+                ir_node.attrs["parallel_region_id"]
+            )
+        if "collective_owner" in ir_node.attrs:
+            owner = str(ir_node.attrs["collective_owner"])
+            fx_node.meta["mesh_collective_owner"] = owner
+            fx_collective_owners[fx_nm] = owner
+            if owner == "dual_collective_coalesced":
+                dual_fx_nodes.add(fx_nm)
+                fx_node.meta["mesh_skip_single_ar_fusion"] = True
+                partner_idx = ir_node.attrs.get("dual_collective_partner")
+                if isinstance(partner_idx, int) and partner_idx in idx_to_fx_name:
+                    fx_node.meta["mesh_dual_collective_partner"] = idx_to_fx_name[
+                        partner_idx
+                    ]
+            elif owner == "single_collective":
+                single_fx_nodes.add(fx_nm)
+
+    fx_regions: list[dict[str, Any]] = []
+    for reg in ir_plan.get("regions", ()):
+        fx_regions.append(
+            {
+                "region_id": int(reg["region_id"]),
+                "branch_a_fx": [
+                    idx_to_fx_name[i] for i in reg["branch_a"] if i in idx_to_fx_name
+                ],
+                "branch_b_fx": [
+                    idx_to_fx_name[i] for i in reg["branch_b"] if i in idx_to_fx_name
+                ],
+                "join_fx": idx_to_fx_name.get(int(reg["join_idx"])),
+                "streams": dict(reg["streams"]),
+                "dual_collective_fx_pairs": [
+                    (idx_to_fx_name[a], idx_to_fx_name[b])
+                    for a, b in reg["dual_collective_pairs"]
+                    if a in idx_to_fx_name and b in idx_to_fx_name
+                ],
+            }
+        )
+
+    return {
+        "regions": fx_regions,
+        "dual_collective_fx_nodes": sorted(dual_fx_nodes),
+        "single_collective_fx_nodes": sorted(single_fx_nodes),
+        "stream_schedule": fx_stream_schedule,
+        "collective_owners": fx_collective_owners,
+        "ir_plan": ir_plan,
+    }
 
 
 def lower_fx_graph_to_sm120_sass(
@@ -3719,6 +3989,10 @@ def lower_fx_graph_to_sm120_sass(
             else None
         ),
         certificates=tuple(n.cert for n in ir_graph.nodes if n.cert is not None),
+        tile_algebra_summary=dict(ir_graph.metadata.get("tile_algebra_stats", {})),
+        collective_stream_summary=dict(
+            ir_graph.metadata.get("collective_stream_plan", {})
+        ),
     )
 
 
@@ -3747,6 +4021,7 @@ __all__ = [
     "LoweringTarget",
     "PassBuildPartialOrderAndEffects",
     "PassCancelRedundantCastsAndFills",
+    "PassCoalesceCollectivesAndScheduleStreams",
     "PassCoalesceParallelCollectivesAndNorms",
     "PassMatchStereotypicalPatterns",
     "PassPlanTransientArena",
@@ -3766,6 +4041,7 @@ __all__ = [
     "lower_fx_graph_to_sm120_sass",
     "moe_nvfp4_geglu_bf16",
     "p2p_peer_reduce",
+    "plan_and_mark_parallel_collectives",
     "post_ffn_fused_chain_bf16",
     "run_sm120_ir_pipeline",
     "skinny_gemv_bf16",

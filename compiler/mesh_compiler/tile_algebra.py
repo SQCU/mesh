@@ -14,6 +14,64 @@ from typing import Any
 MESH_TILE_QUANTUM: int = 64
 _SUPPORTED_KV_BITS: tuple[int, ...] = (4, 6, 8, 16)
 
+ROPE_LAYOUT_PROPORTIONAL_NEOX: str = "proportional_neox"
+ROPE_LAYOUT_CONTIGUOUS_NEOX: str = "contiguous_neox"
+ROPE_LAYOUT_INTERLEAVED: str = "interleaved"
+
+ROPE_LAYOUT_TO_CODE: dict[str, int] = {
+    ROPE_LAYOUT_PROPORTIONAL_NEOX: 0,
+    ROPE_LAYOUT_CONTIGUOUS_NEOX: 1,
+    ROPE_LAYOUT_INTERLEAVED: 2,
+}
+ROPE_CODE_TO_LAYOUT: dict[int, str] = {
+    code: name for name, code in ROPE_LAYOUT_TO_CODE.items()
+}
+_ROPE_LAYOUT_ALIASES: dict[str, str] = {
+    "proportional_neox": ROPE_LAYOUT_PROPORTIONAL_NEOX,
+    "proportional": ROPE_LAYOUT_PROPORTIONAL_NEOX,
+    "gemma4_neox": ROPE_LAYOUT_PROPORTIONAL_NEOX,
+    "contiguous_neox": ROPE_LAYOUT_CONTIGUOUS_NEOX,
+    "neox": ROPE_LAYOUT_CONTIGUOUS_NEOX,
+    "interleaved": ROPE_LAYOUT_INTERLEAVED,
+    "gptj": ROPE_LAYOUT_INTERLEAVED,
+    "gpt_j": ROPE_LAYOUT_INTERLEAVED,
+}
+
+
+def normalize_rope_layout(layout: str | int | None) -> str:
+    """Normalize a RoPE layout name or integer code to its canonical identifier.
+
+    Args:
+        layout: Canonical layout string, accepted alias, integer code
+            (``0=proportional_neox``, ``1=contiguous_neox``, ``2=interleaved``),
+            or ``None`` (defaults to ``"proportional_neox"``).
+
+    Returns:
+        Canonical RoPE layout string.
+
+    Raises:
+        ValueError: If ``layout`` is not a recognized RoPE layout.
+    """
+    if layout is None:
+        return ROPE_LAYOUT_PROPORTIONAL_NEOX
+    if isinstance(layout, bool):
+        raise ValueError(f"Unsupported rope_layout={layout!r}")
+    if isinstance(layout, int):
+        if layout not in ROPE_CODE_TO_LAYOUT:
+            raise ValueError(
+                f"Unsupported rope_layout code={layout!r}; expected one of "
+                f"{sorted(ROPE_CODE_TO_LAYOUT)}"
+            )
+        return ROPE_CODE_TO_LAYOUT[layout]
+    if isinstance(layout, str):
+        key = layout.strip().lower().replace("-", "_")
+        if key in _ROPE_LAYOUT_ALIASES:
+            return _ROPE_LAYOUT_ALIASES[key]
+    raise ValueError(
+        f"Unsupported rope_layout={layout!r}; expected one of "
+        f"{tuple(ROPE_LAYOUT_TO_CODE)}"
+    )
+
 
 @dataclass(frozen=True)
 class HardwareTileAlgebra:
@@ -243,47 +301,158 @@ def keqv_had6_slot_bytes(
     return kv_half_bytes(head_dim, 6, quantum=quantum)
 
 
+@dataclass(frozen=True)
+class FractionalRoPEGeometry:
+    """Exact block-level rotary/NoPE tile geometry for fractional RoPE.
+
+    Attributes:
+        head_dim: Total head dimension (positive multiple of ``quantum``).
+        rotary_dim: Even rotary dimension in ``[0, head_dim]``.
+        rope_layout: Canonical RoPE pairing layout string.
+        rope_layout_code: Integer ABI code (0/1/2) for ``rope_layout``.
+        quantum: Hardware tile block quantum (default: 64).
+        n_blocks: Total ``quantum``-element blocks (``head_dim // quantum``).
+        rotary_block_mask: Bitmask of blocks overlapping any rotary dimension.
+        n_rotary_blocks: Number of rotary blocks (popcount of mask).
+        n_nope_blocks: Number of pure non-rotary blocks.
+        rotary_block_indices: Sorted block indices with at least one rotary dim.
+        nope_block_indices: Sorted block indices with zero rotary dims.
+        keqv_bs46_bytes: Per-(token, kv_head) byte size for ``keqv_bs46``.
+        keqv_had6_bytes: Per-(token, kv_head) byte size for ``keqv_had6``.
+    """
+
+    head_dim: int
+    rotary_dim: int
+    rope_layout: str
+    rope_layout_code: int
+    quantum: int
+    n_blocks: int
+    rotary_block_mask: int
+    n_rotary_blocks: int
+    n_nope_blocks: int
+    rotary_block_indices: tuple[int, ...]
+    nope_block_indices: tuple[int, ...]
+    keqv_bs46_bytes: int
+    keqv_had6_bytes: int
+
+    def is_rotary_dim(self, d: int) -> bool:
+        """Return True iff head dimension index ``d`` receives RoPE rotation."""
+        if d < 0 or d >= self.head_dim or self.rotary_dim <= 0:
+            return False
+        if self.rope_layout == ROPE_LAYOUT_PROPORTIONAL_NEOX:
+            half_rot = self.rotary_dim // 2
+            half_hd = self.head_dim // 2
+            return d < half_rot or (half_hd <= d < half_hd + half_rot)
+        return d < self.rotary_dim
+
+
+def fractional_rope_geometry(
+    head_dim: int,
+    rotary_dim: int,
+    rope_layout: str | int = ROPE_LAYOUT_PROPORTIONAL_NEOX,
+    *,
+    quantum: int = MESH_TILE_QUANTUM,
+) -> FractionalRoPEGeometry:
+    """Compute exact rotary/NoPE tile block geometry for fractional RoPE.
+
+    Supports full RoPE (``rotary_dim == head_dim``), NoPE (``rotary_dim == 0``),
+    and arbitrary even sub-quantum fractional RoPE (e.g. ``rotary_dim=32`` on
+    ``head_dim=128``) across all three canonical layouts.
+
+    Args:
+        head_dim: Total head dimension (positive multiple of ``quantum``).
+        rotary_dim: Even rotary dimension in ``[0, head_dim]``.
+        rope_layout: Canonical layout string or ABI code (0/1/2).
+        quantum: Hardware tile quantum (default: 64).
+
+    Returns:
+        Frozen ``FractionalRoPEGeometry`` describing block masks and slot bytes.
+
+    Raises:
+        ValueError: On invalid ``head_dim``, ``rotary_dim``, or ``rope_layout``.
+    """
+    n_blocks = require_tile_multiple(head_dim, quantum, name="head_dim")
+    if (
+        isinstance(rotary_dim, bool)
+        or not isinstance(rotary_dim, int)
+        or rotary_dim < 0
+        or rotary_dim > head_dim
+        or (rotary_dim % 2) != 0
+    ):
+        raise ValueError(
+            f"rotary_dim={rotary_dim!r} must be an even integer in [0, {head_dim}]"
+        )
+    layout = normalize_rope_layout(rope_layout)
+    layout_code = ROPE_LAYOUT_TO_CODE[layout]
+
+    mask = 0
+    if rotary_dim > 0:
+        if layout == ROPE_LAYOUT_PROPORTIONAL_NEOX:
+            half_rot = rotary_dim // 2
+            half_hd = head_dim // 2
+            for b in range(0, (half_rot - 1) // quantum + 1):
+                mask |= 1 << b
+            for b in range(
+                half_hd // quantum, (half_hd + half_rot - 1) // quantum + 1
+            ):
+                mask |= 1 << b
+        else:
+            for b in range(0, (rotary_dim - 1) // quantum + 1):
+                mask |= 1 << b
+
+    rot_indices = tuple(b for b in range(n_blocks) if (mask >> b) & 1)
+    nope_indices = tuple(b for b in range(n_blocks) if not ((mask >> b) & 1))
+    n_rot = len(rot_indices)
+    n_nope = len(nope_indices)
+    block_6b = kv_half_bytes(quantum, 6, quantum=quantum)
+    block_4b = kv_half_bytes(quantum, 4, quantum=quantum)
+    return FractionalRoPEGeometry(
+        head_dim=head_dim,
+        rotary_dim=rotary_dim,
+        rope_layout=layout,
+        rope_layout_code=layout_code,
+        quantum=quantum,
+        n_blocks=n_blocks,
+        rotary_block_mask=mask,
+        n_rotary_blocks=n_rot,
+        n_nope_blocks=n_nope,
+        rotary_block_indices=rot_indices,
+        nope_block_indices=nope_indices,
+        keqv_bs46_bytes=block_6b * n_rot + block_4b * n_nope,
+        keqv_had6_bytes=block_6b * n_blocks,
+    )
+
+
 def keqv_bs46_slot_bytes(
     head_dim: int,
     rotary_dim: int,
     *,
+    rope_layout: str | int = ROPE_LAYOUT_PROPORTIONAL_NEOX,
     quantum: int = MESH_TILE_QUANTUM,
 ) -> int:
     """Return per-(token, kv_head) bytes for block-split 4b/6b ``keqv_bs46`` slots.
 
-    Rotary prefix blocks use 6-bit Hadamard (``50 B/block`` at Q=64) and
-    non-rotary tail blocks use 4-bit Hadamard (``34 B/block`` at Q=64).
-    At ``head_dim=512, rotary_dim=128``: ``50 * 2 + 34 * 6 = 304 B``.
+    Rotary-overlapping blocks use 6-bit Hadamard (``50 B/block`` at Q=64) and
+    pure non-rotary blocks use 4-bit Hadamard (``34 B/block`` at Q=64).
+    At ``head_dim=512, rotary_dim=128, rope_layout="proportional_neox"``:
+    ``50 * 2 + 34 * 6 = 304 B``.
 
     Args:
         head_dim: Total head dimension (positive multiple of ``quantum``).
-        rotary_dim: Rotary prefix dimension in ``[0, head_dim]`` and multiple
-            of ``quantum``.
+        rotary_dim: Even rotary dimension in ``[0, head_dim]`` (supports
+            sub-quantum fractional values such as ``32`` on ``128``).
+        rope_layout: RoPE pairing layout (default: ``"proportional_neox"``).
         quantum: Tile block size in elements (default: 64).
 
     Returns:
         Slot byte footprint for ``keqv_bs46``.
 
     Raises:
-        ValueError: If ``head_dim`` or ``rotary_dim`` violates alignment or bounds.
+        ValueError: If ``head_dim``, ``rotary_dim``, or ``rope_layout`` is invalid.
     """
-    n_total = require_tile_multiple(head_dim, quantum, name="head_dim")
-    if (
-        isinstance(rotary_dim, bool)
-        or not isinstance(rotary_dim, int)
-        or rotary_dim < 0
-        or rotary_dim > head_dim
-        or (rotary_dim % quantum) != 0
-    ):
-        raise ValueError(
-            f"rotary_dim={rotary_dim!r} must be in [0, {head_dim}] "
-            f"and a multiple of {quantum}"
-        )
-    n_rot = rotary_dim // quantum
-    n_nonrot = n_total - n_rot
-    block_6b = kv_half_bytes(quantum, 6, quantum=quantum)
-    block_4b = kv_half_bytes(quantum, 4, quantum=quantum)
-    return block_6b * n_rot + block_4b * n_nonrot
+    return fractional_rope_geometry(
+        head_dim, rotary_dim, rope_layout, quantum=quantum
+    ).keqv_bs46_bytes
 
 
 def kv_slot_bytes(
@@ -291,6 +460,7 @@ def kv_slot_bytes(
     head_dim: int,
     *,
     rotary_dim: int | None = None,
+    rope_layout: str | int = ROPE_LAYOUT_PROPORTIONAL_NEOX,
     quantum: int = MESH_TILE_QUANTUM,
 ) -> int:
     """Return exact per-(token, kv_head) slot bytes for any canonical KV codec.
@@ -300,9 +470,11 @@ def kv_slot_bytes(
             ``sw_k6v4``, ``keqv_had6``, ``keqv_bs46``, ``keqv_kalomaze``,
             ``keqv_fp8``, ``keqv_bf16``, ``fp8``, ``bf16``, or ``*_v1`` forms).
         head_dim: Head dimension (positive multiple of ``quantum``).
-        rotary_dim: Optional rotary prefix dimension for ``keqv_bs46``. When
-            omitted, defaults to ``head_dim // 4`` if that is a positive
-            multiple of ``quantum``, otherwise ``quantum``.
+        rotary_dim: Optional rotary dimension for ``keqv_bs46``. When omitted,
+            defaults to ``head_dim // 4`` if that is a positive multiple of
+            ``quantum``, otherwise ``quantum``.
+        rope_layout: RoPE pairing layout for ``keqv_bs46`` (default:
+            ``"proportional_neox"``).
         quantum: Tile block size in elements (default: 64).
 
     Returns:
@@ -326,7 +498,9 @@ def kv_slot_bytes(
             eff_rot = quarter if (quarter > 0 and (quarter % quantum) == 0) else quantum
         else:
             eff_rot = rotary_dim
-        return keqv_bs46_slot_bytes(head_dim, eff_rot, quantum=quantum)
+        return keqv_bs46_slot_bytes(
+            head_dim, eff_rot, rope_layout=rope_layout, quantum=quantum
+        )
     if codec_id in ("keqv_kalomaze", "keqv_kalomaze_v1"):
         # 4-bit Kalomaze/RVQ payload + 1-byte per-block header/scale (33 B/blk at Q=64).
         return kv_half_data_bytes(head_dim, 4, quantum=quantum) + n_blocks
@@ -357,6 +531,9 @@ def emit_tile_algebra_c_header() -> str:
     b6_tot = kv_half_bytes(q, 6, quantum=q)
     sm = SM120_TILE_ALGEBRA
     as5 = AS5_METAL4_TILE_ALGEBRA
+    r_prop = ROPE_LAYOUT_TO_CODE[ROPE_LAYOUT_PROPORTIONAL_NEOX]
+    r_cont = ROPE_LAYOUT_TO_CODE[ROPE_LAYOUT_CONTIGUOUS_NEOX]
+    r_intl = ROPE_LAYOUT_TO_CODE[ROPE_LAYOUT_INTERLEAVED]
     return (
         "#pragma once\n"
         "/* Auto-generated by mesh_compiler.tile_algebra."
@@ -380,6 +557,10 @@ def emit_tile_algebra_c_header() -> str:
         f"#define MESH_TILE_WARP_SIZE {sm.warp_size}\n"
         f"#define MESH_TILE_CACHELINE_BYTES {sm.cacheline_bytes}\n"
         "\n"
+        f"#define MESH_ROPE_PROPORTIONAL_NEOX {r_prop}\n"
+        f"#define MESH_ROPE_CONTIGUOUS_NEOX {r_cont}\n"
+        f"#define MESH_ROPE_INTERLEAVED {r_intl}\n"
+        "\n"
         f"#define MESH_SM120_MMA_M {sm.mma_m}\n"
         f"#define MESH_SM120_MMA_N {sm.mma_n}\n"
         f"#define MESH_SM120_MMA_K_BF16 {sm.mma_k_bf16}\n"
@@ -394,6 +575,13 @@ def emit_tile_algebra_c_header() -> str:
         "\n"
         "MESH_TILE_FN int mesh_is_tile_multiple(int dim) {\n"
         "  return (dim > 0 && (dim % MESH_TILE_QUANTUM) == 0) ? 1 : 0;\n"
+        "}\n"
+        "\n"
+        "MESH_TILE_FN int mesh_popcount64(uint64_t x) {\n"
+        "  x = x - ((x >> 1) & 0x5555555555555555ULL);\n"
+        "  x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);\n"
+        "  x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;\n"
+        "  return (int)((x * 0x0101010101010101ULL) >> 56);\n"
         "}\n"
         "\n"
         "MESH_TILE_FN int mesh_kv_half_data_bytes(int head_dim, int bits) {\n"
@@ -436,12 +624,87 @@ def emit_tile_algebra_c_header() -> str:
         "  return mesh_kv_half_bytes(head_dim, 6);\n"
         "}\n"
         "\n"
+        "MESH_TILE_FN uint64_t mesh_rope_block_mask(\n"
+        "    int head_dim, int rotary_dim, int rope_layout) {\n"
+        "  if (!mesh_is_tile_multiple(head_dim) || rotary_dim < 0 ||\n"
+        "      rotary_dim > head_dim || (rotary_dim % 2) != 0) {\n"
+        "    return 0ULL;\n"
+        "  }\n"
+        "  int n_blocks = head_dim / MESH_TILE_QUANTUM;\n"
+        "  if (n_blocks <= 0 || n_blocks > 64 || rotary_dim == 0) {\n"
+        "    return 0ULL;\n"
+        "  }\n"
+        "  uint64_t mask = 0ULL;\n"
+        "  if (rope_layout == MESH_ROPE_PROPORTIONAL_NEOX) {\n"
+        "    int half_rot = rotary_dim / 2;\n"
+        "    int half_hd = head_dim / 2;\n"
+        "    int b0_hi = (half_rot - 1) / MESH_TILE_QUANTUM;\n"
+        "    int b1_lo = half_hd / MESH_TILE_QUANTUM;\n"
+        "    int b1_hi = (half_hd + half_rot - 1) / MESH_TILE_QUANTUM;\n"
+        "    for (int b = 0; b <= b0_hi; ++b) {\n"
+        "      mask |= (1ULL << b);\n"
+        "    }\n"
+        "    for (int b = b1_lo; b <= b1_hi; ++b) {\n"
+        "      mask |= (1ULL << b);\n"
+        "    }\n"
+        "    return mask;\n"
+        "  }\n"
+        "  if (rope_layout == MESH_ROPE_CONTIGUOUS_NEOX ||\n"
+        "      rope_layout == MESH_ROPE_INTERLEAVED) {\n"
+        "    int b_hi = (rotary_dim - 1) / MESH_TILE_QUANTUM;\n"
+        "    for (int b = 0; b <= b_hi; ++b) {\n"
+        "      mask |= (1ULL << b);\n"
+        "    }\n"
+        "    return mask;\n"
+        "  }\n"
+        "  return 0ULL;\n"
+        "}\n"
+        "\n"
+        "MESH_TILE_FN int mesh_keqv_bs46_slot_bytes_ex(\n"
+        "    int head_dim, int rotary_dim, int rope_layout) {\n"
+        "  if (!mesh_is_tile_multiple(head_dim) || rotary_dim < 0 ||\n"
+        "      rotary_dim > head_dim || (rotary_dim % 2) != 0) {\n"
+        "    return 0;\n"
+        "  }\n"
+        "  if (rope_layout != MESH_ROPE_PROPORTIONAL_NEOX &&\n"
+        "      rope_layout != MESH_ROPE_CONTIGUOUS_NEOX &&\n"
+        "      rope_layout != MESH_ROPE_INTERLEAVED) {\n"
+        "    return 0;\n"
+        "  }\n"
+        "  int n_blocks = head_dim / MESH_TILE_QUANTUM;\n"
+        "  if (n_blocks <= 0 || n_blocks > 64) {\n"
+        "    return 0;\n"
+        "  }\n"
+        "  int n_rot = mesh_popcount64(\n"
+        "      mesh_rope_block_mask(head_dim, rotary_dim, rope_layout));\n"
+        "  int n_nope = n_blocks - n_rot;\n"
+        f"  return ({b6_tot} * n_rot) + ({b4_tot} * n_nope);\n"
+        "}\n"
+        "\n"
         "MESH_TILE_FN int mesh_keqv_bs46_slot_bytes(int head_dim, int rotary_dim) {\n"
-        "  return (mesh_is_tile_multiple(head_dim) && rotary_dim >= 0 &&\n"
-        "          rotary_dim <= head_dim && (rotary_dim % MESH_TILE_QUANTUM) == 0)\n"
-        f"             ? ({b6_tot} * (rotary_dim / MESH_TILE_QUANTUM) +\n"
-        f"                {b4_tot} * ((head_dim - rotary_dim) / MESH_TILE_QUANTUM))\n"
-        "             : 0;\n"
+        "  return mesh_keqv_bs46_slot_bytes_ex(\n"
+        "      head_dim, rotary_dim, MESH_ROPE_PROPORTIONAL_NEOX);\n"
+        "}\n"
+        "\n"
+        "MESH_TILE_FN int mesh_is_rotary_dim(\n"
+        "    int d, int head_dim, int rotary_dim, int rope_layout) {\n"
+        "  if (d < 0 || d >= head_dim || head_dim <= 0 || rotary_dim <= 0 ||\n"
+        "      rotary_dim > head_dim || (rotary_dim % 2) != 0) {\n"
+        "    return 0;\n"
+        "  }\n"
+        "  if (rope_layout == MESH_ROPE_PROPORTIONAL_NEOX) {\n"
+        "    int half_rot = rotary_dim / 2;\n"
+        "    int half_hd = head_dim / 2;\n"
+        "    return ((d < half_rot) ||\n"
+        "            (d >= half_hd && d < (half_hd + half_rot)))\n"
+        "               ? 1\n"
+        "               : 0;\n"
+        "  }\n"
+        "  if (rope_layout == MESH_ROPE_CONTIGUOUS_NEOX ||\n"
+        "      rope_layout == MESH_ROPE_INTERLEAVED) {\n"
+        "    return (d < rotary_dim) ? 1 : 0;\n"
+        "  }\n"
+        "  return 0;\n"
         "}\n"
     )
 
@@ -650,11 +913,18 @@ def tile_algebraify_typed_graph(
 __all__ = [
     "AS5_METAL4_TILE_ALGEBRA",
     "MESH_TILE_QUANTUM",
+    "ROPE_CODE_TO_LAYOUT",
+    "ROPE_LAYOUT_CONTIGUOUS_NEOX",
+    "ROPE_LAYOUT_INTERLEAVED",
+    "ROPE_LAYOUT_PROPORTIONAL_NEOX",
+    "ROPE_LAYOUT_TO_CODE",
     "SM120_TILE_ALGEBRA",
+    "FractionalRoPEGeometry",
     "HardwareTileAlgebra",
     "MatmulTileFactorization",
     "emit_tile_algebra_c_header",
     "factorize_matmul_dims",
+    "fractional_rope_geometry",
     "is_tile_multiple",
     "keqv_bs46_slot_bytes",
     "keqv_had6_slot_bytes",
@@ -662,6 +932,7 @@ __all__ = [
     "kv_half_data_bytes",
     "kv_half_scale_bytes",
     "kv_slot_bytes",
+    "normalize_rope_layout",
     "require_tile_multiple",
     "sw_had_slot_bytes",
     "tile_algebra_for_target",

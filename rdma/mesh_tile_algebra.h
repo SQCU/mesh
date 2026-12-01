@@ -19,6 +19,10 @@
 #define MESH_TILE_WARP_SIZE 32
 #define MESH_TILE_CACHELINE_BYTES 128
 
+#define MESH_ROPE_PROPORTIONAL_NEOX 0
+#define MESH_ROPE_CONTIGUOUS_NEOX 1
+#define MESH_ROPE_INTERLEAVED 2
+
 #define MESH_SM120_MMA_M 16
 #define MESH_SM120_MMA_N 8
 #define MESH_SM120_MMA_K_BF16 16
@@ -33,6 +37,13 @@
 
 MESH_TILE_FN int mesh_is_tile_multiple(int dim) {
   return (dim > 0 && (dim % MESH_TILE_QUANTUM) == 0) ? 1 : 0;
+}
+
+MESH_TILE_FN int mesh_popcount64(uint64_t x) {
+  x = x - ((x >> 1) & 0x5555555555555555ULL);
+  x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+  x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+  return (int)((x * 0x0101010101010101ULL) >> 56);
 }
 
 MESH_TILE_FN int mesh_kv_half_data_bytes(int head_dim, int bits) {
@@ -71,10 +82,85 @@ MESH_TILE_FN int mesh_keqv_had6_slot_bytes(int head_dim) {
   return mesh_kv_half_bytes(head_dim, 6);
 }
 
+MESH_TILE_FN uint64_t mesh_rope_block_mask(
+    int head_dim, int rotary_dim, int rope_layout) {
+  if (!mesh_is_tile_multiple(head_dim) || rotary_dim < 0 ||
+      rotary_dim > head_dim || (rotary_dim % 2) != 0) {
+    return 0ULL;
+  }
+  int n_blocks = head_dim / MESH_TILE_QUANTUM;
+  if (n_blocks <= 0 || n_blocks > 64 || rotary_dim == 0) {
+    return 0ULL;
+  }
+  uint64_t mask = 0ULL;
+  if (rope_layout == MESH_ROPE_PROPORTIONAL_NEOX) {
+    int half_rot = rotary_dim / 2;
+    int half_hd = head_dim / 2;
+    int b0_hi = (half_rot - 1) / MESH_TILE_QUANTUM;
+    int b1_lo = half_hd / MESH_TILE_QUANTUM;
+    int b1_hi = (half_hd + half_rot - 1) / MESH_TILE_QUANTUM;
+    for (int b = 0; b <= b0_hi; ++b) {
+      mask |= (1ULL << b);
+    }
+    for (int b = b1_lo; b <= b1_hi; ++b) {
+      mask |= (1ULL << b);
+    }
+    return mask;
+  }
+  if (rope_layout == MESH_ROPE_CONTIGUOUS_NEOX ||
+      rope_layout == MESH_ROPE_INTERLEAVED) {
+    int b_hi = (rotary_dim - 1) / MESH_TILE_QUANTUM;
+    for (int b = 0; b <= b_hi; ++b) {
+      mask |= (1ULL << b);
+    }
+    return mask;
+  }
+  return 0ULL;
+}
+
+MESH_TILE_FN int mesh_keqv_bs46_slot_bytes_ex(
+    int head_dim, int rotary_dim, int rope_layout) {
+  if (!mesh_is_tile_multiple(head_dim) || rotary_dim < 0 ||
+      rotary_dim > head_dim || (rotary_dim % 2) != 0) {
+    return 0;
+  }
+  if (rope_layout != MESH_ROPE_PROPORTIONAL_NEOX &&
+      rope_layout != MESH_ROPE_CONTIGUOUS_NEOX &&
+      rope_layout != MESH_ROPE_INTERLEAVED) {
+    return 0;
+  }
+  int n_blocks = head_dim / MESH_TILE_QUANTUM;
+  if (n_blocks <= 0 || n_blocks > 64) {
+    return 0;
+  }
+  int n_rot = mesh_popcount64(
+      mesh_rope_block_mask(head_dim, rotary_dim, rope_layout));
+  int n_nope = n_blocks - n_rot;
+  return (50 * n_rot) + (34 * n_nope);
+}
+
 MESH_TILE_FN int mesh_keqv_bs46_slot_bytes(int head_dim, int rotary_dim) {
-  return (mesh_is_tile_multiple(head_dim) && rotary_dim >= 0 &&
-          rotary_dim <= head_dim && (rotary_dim % MESH_TILE_QUANTUM) == 0)
-             ? (50 * (rotary_dim / MESH_TILE_QUANTUM) +
-                34 * ((head_dim - rotary_dim) / MESH_TILE_QUANTUM))
-             : 0;
+  return mesh_keqv_bs46_slot_bytes_ex(
+      head_dim, rotary_dim, MESH_ROPE_PROPORTIONAL_NEOX);
+}
+
+MESH_TILE_FN int mesh_is_rotary_dim(
+    int d, int head_dim, int rotary_dim, int rope_layout) {
+  if (d < 0 || d >= head_dim || head_dim <= 0 || rotary_dim <= 0 ||
+      rotary_dim > head_dim || (rotary_dim % 2) != 0) {
+    return 0;
+  }
+  if (rope_layout == MESH_ROPE_PROPORTIONAL_NEOX) {
+    int half_rot = rotary_dim / 2;
+    int half_hd = head_dim / 2;
+    return ((d < half_rot) ||
+            (d >= half_hd && d < (half_hd + half_rot)))
+               ? 1
+               : 0;
+  }
+  if (rope_layout == MESH_ROPE_CONTIGUOUS_NEOX ||
+      rope_layout == MESH_ROPE_INTERLEAVED) {
+    return (d < rotary_dim) ? 1 : 0;
+  }
+  return 0;
 }

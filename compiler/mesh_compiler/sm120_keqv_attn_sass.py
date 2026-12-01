@@ -100,6 +100,12 @@ from .sm120_isa import (
     insn_stg_e,
 )
 from .sm120_runtime import _KERNEL_CACHE, is_sm120_cuda_device
+from .tile_algebra import (
+    ROPE_LAYOUT_PROPORTIONAL_NEOX,
+    fractional_rope_geometry,
+    kv_slot_bytes,
+    normalize_rope_layout,
+)
 
 KEQV_MERGE_THREADS_PER_CTA = 256
 KEQV_DEFAULT_TARGET = "sm120_rtx5090"
@@ -653,6 +659,8 @@ def build_keqv_had6_compiled_plan(
     max_batch: int = 128,
     max_splits: int = 8,
     *,
+    rotary_dim: int | None = None,
+    rope_layout: str = ROPE_LAYOUT_PROPORTIONAL_NEOX,
     k_norm_eps: float = 1e-6,
     rope_theta: float = 1_000_000.0,
     softcap: float = 0.0,
@@ -686,6 +694,13 @@ def build_keqv_had6_compiled_plan(
             f"got ({max_batch}, {max_splits})"
         )
 
+    eff_rotary_dim = head_dim // 4 if rotary_dim is None else int(rotary_dim)
+    try:
+        eff_rope_layout = normalize_rope_layout(rope_layout)
+        rope_geom = fractional_rope_geometry(head_dim, eff_rotary_dim, eff_rope_layout)
+    except ValueError as exc:
+        raise NoFeasiblePlanError(str(exc)) from exc
+
     view = (
         kv_view_spec
         if kv_view_spec is not None
@@ -716,14 +731,31 @@ def build_keqv_had6_compiled_plan(
         )
     )
 
-    is_bs46 = codec_id == "keqv_bs46_v1"
-    slot_bytes = 304 if is_bs46 else 400
-    sc = StorageCodec.BS46 if is_bs46 else StorageCodec.HAD_INT6
-    ksym = (
-        "sm120_keqv_bs46_paged_attn_split"
-        if is_bs46
-        else "sm120_keqv_had6_paged_attn_amortized"
+    is_bs46 = codec_id in ("keqv_bs46_v1", "keqv_bs46")
+    slot_bytes = kv_slot_bytes(
+        codec_id,
+        head_dim,
+        rotary_dim=eff_rotary_dim,
+        rope_layout=eff_rope_layout,
     )
+    sc = StorageCodec.BS46 if is_bs46 else StorageCodec.HAD_INT6
+    is_legacy_512 = (
+        head_dim == 512
+        and eff_rotary_dim == 128
+        and eff_rope_layout == ROPE_LAYOUT_PROPORTIONAL_NEOX
+    )
+    if is_legacy_512:
+        ksym = (
+            "sm120_keqv_bs46_paged_attn_split"
+            if is_bs46
+            else "sm120_keqv_had6_paged_attn_amortized"
+        )
+    else:
+        ksym = (
+            "sm120_keqv_bs46_paged_attn_hd"
+            if is_bs46
+            else "sm120_keqv_had6_paged_attn_hd"
+        )
     gqa = num_heads // num_kv_heads
     merge_cubin = build_keqv_online_softmax_merge_bf16_cubin()
     tag = "keqv_bs46" if is_bs46 else "keqv_had6"
@@ -805,9 +837,9 @@ def build_keqv_had6_compiled_plan(
         ),
         "rope_cos_sin": IRValue(
             "rope_cos_sin",
-            (1, 128),
+            (1, max(eff_rotary_dim, 0)),
             MG_DTYPE_BF16,
-            256,
+            max(eff_rotary_dim, 0) * 2,
             is_persistent=True,
             domain=DataDomain.WEIGHT,
             mem_scope=MemScope.LOCAL_HBM,
@@ -903,6 +935,11 @@ def build_keqv_had6_compiled_plan(
             },
             "tile_q_schedule": (4, 8),
             "gqa": gqa,
+            "rotary_dim": eff_rotary_dim,
+            "rope_layout": eff_rope_layout,
+            "rope_layout_code": rope_geom.rope_layout_code,
+            "rotary_block_mask": rope_geom.rotary_block_mask,
+            "slot_bytes": slot_bytes,
             "profile_id": profile_id,
             "kernel_symbol": ksym,
         },

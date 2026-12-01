@@ -1,7 +1,150 @@
 from __future__ import annotations
 
+import math
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+__all__ = [
+    "AdaptiveKController",
+    "AdaptiveKState",
+    "BatchedBudgetDecision",
+    "MoEBandwidthModel",
+    "choose_batched_verify_budget",
+]
+
+
+@dataclass(frozen=True)
+class BatchedBudgetDecision:
+    """Optimal ragged draft verification budget across `B >= 1` active requests."""
+
+    total_draft_budget: int
+    per_req_budgets: tuple[int, ...]
+    expected_accepted: float
+    predicted_cost_ms: float
+    predicted_toks_per_ms: float
+    used_fallback: bool = False
+
+
+def choose_batched_verify_budget(
+    confidences_per_req: Sequence[Sequence[float]],
+    *,
+    non_draft_tokens: int,
+    max_draft_budget: int,
+    draft_cost_ms: float,
+    verify_cost_fn: Callable[[int], float],
+    min_draft_budget: int = 0,
+    alpha_fallback: float | None = None,
+    conf_blend: float = 1.0,
+) -> BatchedBudgetDecision:
+    """Solve throughput-optimal ragged verification budget for `B >= 1` requests.
+
+    Uses greedy exact allocation over concave per-request survival curves
+    ``s_{i,j} = prod_{m <= j} p_{i,m}``. Sorting all ``(s_{i,j}, req_idx)``
+    descending guarantees every prefix of length ``b`` selects an optimal
+    contiguous prefix per request maximizing:
+
+        ``(num_reqs + sum(top_b_survivals)) / (draft_cost_ms + verify_cost_fn(non_draft_tokens + b))``
+
+    Args:
+        confidences_per_req: Per-request sequence of per-position draft
+            acceptance probabilities/confidences.
+        non_draft_tokens: Number of non-draft tokens verified in the batch
+            (e.g. ``B`` anchor tokens plus any chunked prefill tokens).
+        max_draft_budget: Upper bound on total draft tokens verified.
+        draft_cost_ms: Estimated draft step latency in milliseconds.
+        verify_cost_fn: Callable mapping total verified token count
+            ``non_draft_tokens + b`` to predicted verify latency in ms.
+        min_draft_budget: Lower bound on total draft tokens verified.
+        alpha_fallback: Optional scalar acceptance prior used when
+            ``conf_blend < 1.0`` or a confidence value is non-finite.
+        conf_blend: Blend weight in ``[0.0, 1.0]`` on observed confidences vs
+            ``alpha_fallback``.
+
+    Returns:
+        A ``BatchedBudgetDecision`` with exact ``total_draft_budget`` and
+        per-request draft counts ``per_req_budgets``.
+    """
+    num_reqs = len(confidences_per_req)
+    base_non_draft = max(0, int(non_draft_tokens))
+    d_cost = max(0.0, float(draft_cost_ms))
+    if num_reqs == 0:
+        v_cost = max(0.0, float(verify_cost_fn(base_non_draft)))
+        cost_ms = max(d_cost + v_cost, 1e-6)
+        return BatchedBudgetDecision(
+            total_draft_budget=0,
+            per_req_budgets=(),
+            expected_accepted=0.0,
+            predicted_cost_ms=cost_ms,
+            predicted_toks_per_ms=0.0,
+            used_fallback=False,
+        )
+
+    w = min(max(float(conf_blend), 0.0), 1.0)
+    has_alpha = alpha_fallback is not None and math.isfinite(float(alpha_fallback))
+    alpha_val = min(max(float(alpha_fallback), 0.0), 1.0) if has_alpha else 0.5
+    used_fallback = bool(has_alpha and w <= 0.0)
+
+    all_survivals: list[tuple[float, int]] = []
+    for req_idx, confs in enumerate(confidences_per_req):
+        surv = 1.0
+        for raw_c in confs:
+            c_val = float(raw_c)
+            if not math.isfinite(c_val):
+                p_j = alpha_val
+                used_fallback = True
+            else:
+                c_clamped = min(max(c_val, 0.0), 1.0)
+                if has_alpha and w < 1.0:
+                    p_j = (1.0 - w) * alpha_val + w * c_clamped
+                else:
+                    p_j = c_clamped
+            surv *= p_j
+            all_survivals.append((surv, req_idx))
+
+    # Descending by survival (tie-break deterministically by req_idx).
+    # Because s_{i,0} >= s_{i,1} >= ... for every i, any top-b slice selects
+    # an optimal contiguous prefix for every request.
+    all_survivals.sort(key=lambda item: (-item[0], item[1]))
+
+    total_avail = len(all_survivals)
+    hi = max(0, min(int(max_draft_budget), total_avail))
+    lo = max(0, min(int(min_draft_budget), hi))
+
+    prefix_surv = [0.0] * (hi + 1)
+    running = 0.0
+    for idx in range(hi):
+        running += all_survivals[idx][0]
+        prefix_surv[idx + 1] = running
+
+    best_b = lo
+    best_exp_acc = prefix_surv[lo]
+    best_cost_ms = max(d_cost + max(0.0, float(verify_cost_fn(base_non_draft + lo))), 1e-6)
+    best_tps = (float(num_reqs) + best_exp_acc) / best_cost_ms
+
+    for b in range(lo + 1, hi + 1):
+        exp_acc = prefix_surv[b]
+        v_cost = max(0.0, float(verify_cost_fn(base_non_draft + b)))
+        cost_ms = max(d_cost + v_cost, 1e-6)
+        tps = (float(num_reqs) + exp_acc) / cost_ms
+        if tps > best_tps:
+            best_b = b
+            best_exp_acc = exp_acc
+            best_cost_ms = cost_ms
+            best_tps = tps
+
+    per_req = [0] * num_reqs
+    for idx in range(best_b):
+        per_req[all_survivals[idx][1]] += 1
+
+    return BatchedBudgetDecision(
+        total_draft_budget=best_b,
+        per_req_budgets=tuple(per_req),
+        expected_accepted=best_exp_acc,
+        predicted_cost_ms=best_cost_ms,
+        predicted_toks_per_ms=best_tps,
+        used_fallback=used_fallback,
+    )
 
 
 @dataclass(frozen=True)
@@ -304,6 +447,75 @@ class AdaptiveKController:
                 best_tps = tps
                 best_k = k
         return best_k
+
+    def _est_verify_ms_for_tokens(self, total_tokens: int) -> float:
+        """Predict verify latency in ms for an arbitrary total batch size `M >= 1`."""
+        m = max(1, int(total_tokens))
+        if m == 1:
+            return self._ar_ms
+        k_equiv = m - 1
+        if k_equiv in self._ver_ms:
+            return self._ver_ms[k_equiv]
+        return self._ar_ms * self.bw_model.verify_cost_ratio(m)
+
+    def choose_batched_budget(
+        self,
+        confidences_per_req: Sequence[Sequence[float]],
+        *,
+        non_draft_tokens: int | None = None,
+        max_draft_budget: int | None = None,
+        min_draft_budget: int = 0,
+        draft_cost_ms: float | None = None,
+        verify_cost_fn: Callable[[int], float] | None = None,
+        conf_blend: float | None = None,
+    ) -> BatchedBudgetDecision:
+        """Choose optimal ragged verification budgets across `B >= 1` requests.
+
+        Delegates to ``choose_batched_verify_budget`` using this controller's
+        live online rolling-median latency estimates (``_draft_ms``,
+        ``_ver_ms``, ``_ar_ms``) and ``state.alpha_ema`` as fallback/prior.
+
+        Args:
+            confidences_per_req: Per-request per-position draft confidences.
+            non_draft_tokens: Non-draft tokens in the verify batch; defaults
+                to ``len(confidences_per_req)``.
+            max_draft_budget: Maximum total draft tokens across the batch;
+                defaults to total drafted tokens across all requests.
+            min_draft_budget: Minimum total draft tokens to verify.
+            draft_cost_ms: Override draft latency in ms; defaults to live
+                controller estimate for the batch's max per-request draft depth.
+            verify_cost_fn: Override verify cost model ``M -> ms``; defaults
+                to live calibrated ``_est_verify_ms_for_tokens``.
+            conf_blend: Override confidence blend weight; defaults to
+                ``self.conf_blend``.
+
+        Returns:
+            A ``BatchedBudgetDecision`` with exact ``total_draft_budget`` and
+            ``per_req_budgets``.
+        """
+        num_reqs = len(confidences_per_req)
+        eff_non_draft = num_reqs if non_draft_tokens is None else max(0, int(non_draft_tokens))
+        total_avail = sum(len(c) for c in confidences_per_req)
+        eff_max = total_avail if max_draft_budget is None else max(0, int(max_draft_budget))
+        if draft_cost_ms is None:
+            max_k_req = max((len(c) for c in confidences_per_req), default=0)
+            eff_draft_ms = self._est_draft_ms(max_k_req) if max_k_req > 0 else 0.0
+        else:
+            eff_draft_ms = max(0.0, float(draft_cost_ms))
+        eff_verify_fn = (
+            verify_cost_fn if verify_cost_fn is not None else self._est_verify_ms_for_tokens
+        )
+        eff_blend = self.conf_blend if conf_blend is None else float(conf_blend)
+        return choose_batched_verify_budget(
+            confidences_per_req,
+            non_draft_tokens=eff_non_draft,
+            max_draft_budget=eff_max,
+            draft_cost_ms=eff_draft_ms,
+            verify_cost_fn=eff_verify_fn,
+            min_draft_budget=min_draft_budget,
+            alpha_fallback=self.state.alpha_ema,
+            conf_blend=eff_blend,
+        )
 
     def observe(
         self,
