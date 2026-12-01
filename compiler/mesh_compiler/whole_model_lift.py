@@ -78,6 +78,7 @@ class LiftedModelGraph:
     total_workspace_bytes: int
     total_witnesses: tuple[EquivalenceWitness, ...]
     model_spec: ModelWeightSpec | None = None
+    codec_plan: Any = None
 
     @property
     def bundle_digest(self) -> str:
@@ -796,8 +797,11 @@ def compile_and_lift_model(
     *,
     quality_contract: QualityBudgetContract | None = None,
     capabilities: RuntimeCapabilityMatrix | None = None,
+    cluster: Any = None,
+    max_avg_bpe: float | None = 5.5,
+    solve_codec_plan: bool = True,
 ) -> LiftedModelGraph:
-    """End-to-end AOT pipeline: P3 solve -> P5 lift -> P4 weak_bisim -> bundle."""
+    """End-to-end AOT pipeline: P3 solve -> multi-domain CodecExpr plan -> P5 lift -> P4 weak_bisim."""
     plans = solve_cluster_plans(
         model,
         mesh,
@@ -805,4 +809,92 @@ def compile_and_lift_model(
         quality_contract=quality_contract,
         capabilities=capabilities,
     )
-    return lift_cluster_plan(model, plans[0])
+    lifted = lift_cluster_plan(model, plans[0])
+    if not solve_codec_plan:
+        return lifted
+
+    from .codec_optimizer import LayerCodecSpec, optimize_network_codecs
+    from .codec_registry import DataDomain
+
+    eff_cluster = cluster if cluster is not None else mesh.to_cluster_graph()
+    primary_node = eff_cluster.node_arch(eff_cluster.node_ids[0])
+    reg = regimes[0] if regimes else WorkloadRegime(name="decode", ctx_len=4096, batch_seqs=1)
+    m_bs = max(1, int(getattr(reg, "batch_seqs", 1)) * int(getattr(reg, "query_tokens_per_seq", 1)))
+    seq_len = max(128, int(getattr(reg, "ctx_len", 4096)))
+    specs: list[LayerCodecSpec] = [
+        LayerCodecSpec(
+            name="weights.bulk",
+            layer_idx=0,
+            m=m_bs,
+            n=max(64, int(model.hidden_size)),
+            k=max(64, int(model.hidden_size)),
+            fisher_sensitivity=1.0,
+            domain=DataDomain.WEIGHT,
+        ),
+        LayerCodecSpec(
+            name="weights.lm_head",
+            layer_idx=1,
+            m=m_bs,
+            n=max(64, int(model.vocab_size)),
+            k=max(64, int(model.hidden_size)),
+            fisher_sensitivity=1.8,
+            domain=DataDomain.WEIGHT,
+        ),
+    ]
+    if int(model.num_sliding_layers) > 0:
+        specs.append(
+            LayerCodecSpec(
+                name="kv.sliding",
+                layer_idx=0,
+                m=m_bs,
+                n=max(1, int(model.sliding_kv_heads)),
+                k=max(64, int(model.sliding_head_dim)),
+                fisher_sensitivity=1.0,
+                domain=DataDomain.KV_COLD,
+                seq_len=seq_len,
+                window_len=max(1, int(model.sliding_window)),
+                kv_mode="sliding",
+                kv_storage_factor=1.0,
+            )
+        )
+    if int(model.num_global_layers) > 0:
+        is_keqv = bool(getattr(model, "global_k_eq_v", False))
+        specs.append(
+            LayerCodecSpec(
+                name="kv.global",
+                layer_idx=1,
+                m=m_bs,
+                n=max(1, int(model.global_kv_heads)),
+                k=max(64, int(model.global_head_dim)),
+                fisher_sensitivity=1.4,
+                domain=DataDomain.KV_COLD,
+                seq_len=seq_len,
+                kv_mode="tied_kv" if is_keqv else "standard",
+                key_value_tied=is_keqv,
+                kv_storage_factor=0.5 if is_keqv else 1.0,
+            )
+        )
+    if eff_cluster.world_size > 1 and eff_cluster.is_connected():
+        ids = eff_cluster.node_ids
+        mid = max(1, len(ids) // 2)
+        specs.append(
+            LayerCodecSpec(
+                name="wire.collective",
+                layer_idx=0,
+                m=m_bs,
+                n=max(64, int(model.hidden_size)),
+                k=max(64, int(model.hidden_size)),
+                fisher_sensitivity=0.8,
+                domain=DataDomain.WIRE_COMM,
+                comm_cut_left=ids[:mid],
+                comm_cut_right=ids[mid:],
+            )
+        )
+    c_plan = optimize_network_codecs(
+        specs,
+        target=primary_node,
+        cluster=eff_cluster if eff_cluster.is_connected() else None,
+        max_avg_bpe=max_avg_bpe,
+        temperature=0.7,
+    )
+    return replace(lifted, codec_plan=c_plan)

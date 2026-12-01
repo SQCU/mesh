@@ -104,6 +104,10 @@ class LayerCodecSpec:
     seq_len: int = 4096
     hot_window: int = 128
     key_value_tied: bool = False
+    kv_mode: str = "standard"  # "standard" | "tied_kv" | "mla_latent" | "sliding"
+    kv_storage_factor: float | None = None
+    window_len: int = 0
+    basis_hoisted_qk: bool = True
     # Wire collective domain parameters (used when domain == WIRE_ACT)
     comm_cut_left: tuple[Any, ...] = ()
     comm_cut_right: tuple[Any, ...] = ()
@@ -224,11 +228,16 @@ def _build_kv_frontier(
                     hot_window=int(spec.hot_window),
                     max_seq_len=max(1, int(spec.seq_len)),
                     key_value_tied=bool(spec.key_value_tied),
+                    kv_mode=str(spec.kv_mode),
+                    kv_storage_factor=spec.kv_storage_factor,
+                    window_len=int(spec.window_len),
+                    basis_hoisted_qk=bool(spec.basis_hoisted_qk),
                 )
             )
 
-    # Storage elements = 2 * seq_len * H_kv * head_dim (effective_bpe already applies 0.5x for K=V tied).
-    n_elems = 2.0 * float(max(1, spec.seq_len)) * float(max(1, spec.n)) * float(max(1, spec.k))
+    # Storage elements = 2 * effective_seq_len * H_kv * head_dim (effective_bpe applies kv_storage_factor).
+    eff_seq = min(max(1, int(spec.seq_len)), int(spec.window_len)) if int(spec.window_len) > 0 else max(1, int(spec.seq_len))
+    n_elems = 2.0 * float(eff_seq) * float(max(1, spec.n)) * float(max(1, spec.k))
     pts: list[LayerCodecCandidate] = []
     stable_pts: list[LayerCodecCandidate] = []
     for ex in cands:
@@ -549,7 +558,8 @@ def optimize_network_codecs(
 
     def _spec_elems(l: LayerCodecSpec) -> float:
         if l.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
-            return 2.0 * float(max(1, l.seq_len)) * float(max(1, l.n)) * float(max(1, l.k))
+            eff_seq = min(max(1, int(l.seq_len)), int(l.window_len)) if int(l.window_len) > 0 else max(1, int(l.seq_len))
+            return 2.0 * float(eff_seq) * float(max(1, l.n)) * float(max(1, l.k))
         if l.domain == DataDomain.WIRE_COMM:
             return float(max(1, l.m) * max(1, l.n))
         return float(l.n) * float(l.k)

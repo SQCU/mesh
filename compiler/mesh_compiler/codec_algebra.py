@@ -363,11 +363,18 @@ class RecurrentCarryCodec:
 
 @dataclass(frozen=True)
 class KVCacheCodec:
-    """First-class KV-cache domain combinator unifying ``KV_HOT``, ``KV_COLD``, and ``K=V`` tying.
+    """First-class KV-cache domain combinator for arbitrary per-layer attention geometries.
 
-    Models a paged attention cache storing the recent ``hot_window`` + ``preserve_sink`` tokens
-    in ``hot`` and evicted/cold history in ``cold``, with optional ``key_value_tied=True``
-    (Gemma/CLA K=V sharing -> exact 0.5x storage and read bandwidth).
+    Supports every KV topology without model-specific special cases:
+      - ``kv_mode="standard"`` (default, ``kv_storage_factor=1.0``): separate K & V caches
+        (Qwen2.5/3, Llama, standard Gemma, Inkling sliding layers).
+      - ``kv_mode="tied_kv"`` / ``key_value_tied=True`` (``kv_storage_factor=0.5``):
+        shared K=V global layers (Gemma-4 global, Inkling-2 global).
+      - ``kv_mode="mla_latent"`` (``kv_storage_factor=(d_c + d_rope)/(2*H_kv*d_head)``):
+        DeepSeek V3 / V4.1 / Flash / 1017 compressed latent KV + decoupled RoPE key.
+      - ``window_len > 0``: sliding-window attention bounded to ``min(max_seq_len, window_len)``.
+      - ``basis_hoisted_qk=True``: Q is FWHT-rotated once so K dots execute in the Hadamard
+        domain without per-token inverse FWHT64 decode overhead.
     """
 
     hot: CodecExpr
@@ -376,14 +383,40 @@ class KVCacheCodec:
     max_seq_len: int = 4096
     key_value_tied: bool = False
     preserve_sink: int = 4
+    kv_mode: str = "standard"  # "standard" | "tied_kv" | "mla_latent" | "sliding"
+    kv_storage_factor: float | None = None
+    window_len: int = 0
+    basis_hoisted_qk: bool = True
+
+    @property
+    def effective_seq_len(self) -> int:
+        if self.window_len > 0:
+            return min(max(1, int(self.max_seq_len)), int(self.window_len))
+        return max(1, int(self.max_seq_len))
+
+    @property
+    def effective_storage_factor(self) -> float:
+        if self.kv_storage_factor is not None:
+            return max(0.0, float(self.kv_storage_factor))
+        if self.key_value_tied or self.kv_mode == "tied_kv":
+            return 0.5
+        return 1.0
 
     @property
     def hot_fraction(self) -> float:
-        return min(1.0, float(self.hot_window + self.preserve_sink) / max(1.0, float(self.max_seq_len)))
+        return min(1.0, float(self.hot_window + self.preserve_sink) / float(self.effective_seq_len))
 
     def label(self) -> str:
-        kv = "K=V·" if self.key_value_tied else "KV·"
-        return f"{kv}(hot[{self.hot_window}]:{self.hot.label()} | cold:{self.cold.label()})"
+        sf = self.effective_storage_factor
+        if self.kv_mode == "mla_latent":
+            tag = f"MLA[{sf:.3f}x]·"
+        elif self.key_value_tied or self.kv_mode == "tied_kv" or abs(sf - 0.5) < 1e-6:
+            tag = "K=V·"
+        elif self.window_len > 0 or self.kv_mode == "sliding":
+            tag = f"SW[{self.effective_seq_len}]·"
+        else:
+            tag = "KV·"
+        return f"{tag}(hot[{self.hot_window}]:{self.hot.label()} | cold:{self.cold.label()})"
 
 
 @dataclass(frozen=True)
@@ -490,7 +523,7 @@ def effective_bpe(expr: CodecExpr) -> float:
     if isinstance(expr, KVCacheCodec):
         hf = expr.hot_fraction
         raw = hf * effective_bpe(expr.hot) + (1.0 - hf) * effective_bpe(expr.cold)
-        return raw * (0.5 if expr.key_value_tied else 1.0)
+        return raw * expr.effective_storage_factor
     if isinstance(expr, WireCodecExpr):
         return effective_bpe(expr.payload)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
@@ -838,19 +871,23 @@ def evaluate_codec_expr(
         eff_bw = (bw_gbs if bw_gbs is not None else node.total_dram_bw_gbs) * node.mem_bw_efficiency
         t_us = node.launch_alpha_us + (elem_bytes / (eff_bw * 1e9)) * 1e6
     elif isinstance(expr, KVCacheCodec):
-        # KV decode attention scan: reads hot_window + cold history (2*seq_len*n*k elems; 1x if K=V tied).
+        # KV decode attention scan over effective_seq_len (bounded by window_len for sliding layers).
+        # Total elements = 2 * effective_seq_len * H_kv * d_head * effective_storage_factor.
         from .hardware_model import derive_codec_bw
 
         hf = expr.hot_fraction
-        kv_mult = 1.0 if expr.key_value_tied else 2.0
-        tot_elems = float(m) * float(max(1, expr.max_seq_len)) * float(n) * float(k) * kv_mult
+        tot_elems = float(m) * float(expr.effective_seq_len) * float(n) * float(k) * 2.0 * expr.effective_storage_factor
         hot_s = _codec_expr_structure(expr.hot)
         cold_s = _codec_expr_structure(expr.cold)
-        _, hot_dec_gbs = derive_codec_bw(node, hot_s, basis_hoisted=False)
-        _, cold_dec_gbs = derive_codec_bw(node, cold_s, basis_hoisted=False)
-        # Convert BF16-equivalent decode GB/s to element rate (2 B/elem)
-        t_hot = (hf * tot_elems * 2.0 / (max(hot_dec_gbs, 1.0) * 1e9)) * 1e6
-        t_cold = ((1.0 - hf) * tot_elems * 2.0 / (max(cold_dec_gbs, 1.0) * 1e9)) * 1e6
+        # When basis_hoisted_qk=True, Q is FWHT-rotated once so K scan avoids per-token inverse FWHT;
+        # standard separate K/V pays hoisted BW on K and decode BW on V (average); K=V/MLA shares one read.
+        _, hot_dec_gbs = derive_codec_bw(node, hot_s, basis_hoisted=expr.basis_hoisted_qk)
+        _, cold_dec_gbs = derive_codec_bw(node, cold_s, basis_hoisted=expr.basis_hoisted_qk)
+        eff_dram_gbs = max((bw_gbs if bw_gbs is not None else node.total_dram_bw_gbs) * node.mem_bw_efficiency, 1.0)
+        hot_bw = hot_dec_gbs if hot_dec_gbs > 0.0 else eff_dram_gbs
+        cold_bw = cold_dec_gbs if cold_dec_gbs > 0.0 else eff_dram_gbs
+        t_hot = (hf * tot_elems * 2.0 / (hot_bw * 1e9)) * 1e6
+        t_cold = ((1.0 - hf) * tot_elems * 2.0 / (cold_bw * 1e9)) * 1e6
         t_us = node.launch_alpha_us + t_hot + t_cold
     elif isinstance(expr, WireCodecExpr):
         from .hardware_model import derive_codec_bw

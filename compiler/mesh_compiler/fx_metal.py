@@ -3757,11 +3757,13 @@ def _lower_fx_to_ir_internal(
                 _emit_crossing_tail(node.name, yv, M, N, u1)
                 continue
 
-            # Fused NVFP4 Gate+Up GeGLU/SwiGLU for small-M SIMD-GEMV regime (derived from NodeArch crossover):
+            # Fused NVFP4 Gate+Up GeGLU/SwiGLU for small-M SIMD-GEMV regime (derived from target NodeArch crossover):
+            from .hardware_model import get_node_arch
+            _target_arch = get_node_arch(node_arch if node_arch is not None else hardware)
             _nvfp4_gemv_cap = max(
                 1,
                 derive_gemv_mma_crossover_m(
-                    M5_ULTRA_NODE,
+                    _target_arch,
                     STORAGE_CODEC_STRUCTURES[StorageCodec.NVFP4],
                     N,
                     K,
@@ -4198,11 +4200,12 @@ def _lower_fx_to_ir_internal(
             kv_v = vals[resolve(k_n)]
             n_tok = int(kv_v.shape[0])
             h_kv = int(kv_v.shape[1])
+            compact_flag = 1 if (kv_policy is not None and bool(getattr(kv_policy, "compact_slots", False))) else 0
             ops.append(IRNode(
                 MG_OP_KV_COMPRESSED_STORE, kv_v.mg_dtype,
                 inputs=[resolve(k_n), resolve(v_n), resolve(pc_n), resolve(po_n), resolve(sm_n), resolve_opt(bos_n)],
                 outputs=[resolve(pool_n)],
-                u=[n_tok, h_kv, int(head_dim), 1 if k_eq_v else 0, 0, 0, 0, 0],
+                u=[n_tok, h_kv, int(head_dim), 1 if k_eq_v else 0, 0, compact_flag, 0, 0],
             ))
             continue
 
@@ -4235,7 +4238,8 @@ def _lower_fx_to_ir_internal(
             B_tot = ov.shape[0]
             packed_cfg = (int(window) & 0xFFFF) | ((max(1, int(q_len)) & 0x7FFF) << 16) | ((1 if k_eq_v else 0) << 31)
             cold_c = kv_policy.cold_codec if kv_policy is not None else StorageCodec.BF16
-            aflags = (1 if int(window) > 0 else 0) | (16 << 8)
+            compact_aflag = 8 if (kv_policy is not None and bool(getattr(kv_policy, "compact_slots", False))) else 0
+            aflags = (1 if int(window) > 0 else 0) | compact_aflag | (16 << 8)
             sink_res = resolve_opt(sink_n)
             if sink_res is not None:
                 sv = vals[sink_res]

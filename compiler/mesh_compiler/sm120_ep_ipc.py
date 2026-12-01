@@ -581,6 +581,25 @@ def _bind_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
         c_vp,
     ]
     lib.sm120_ep_ipc_dispatch_wait_decode_had6_pk.restype = c_rc
+
+    # Parity kernels added for AS5 <-> SM120 unification (guarded for backward compatibility with older .so builds)
+    c_u32 = ctypes.c_uint32
+    _optional_sigs = {
+        "sm120_fwht64_antithetic_pack_bf16": [c_vp, c_vp, c_i64, c_i64, c_u32, c_vp],
+        "sm120_sel2_had_int4_encode": [c_vp, c_vp, c_vp, c_vp, c_i64, c_i64, c_u32, c_vp],
+        "sm120_sel2_had_int6_encode": [c_vp, c_vp, c_vp, c_vp, c_i64, c_i64, c_u32, c_vp],
+        "sm120_router_subspace_5b_encode": [c_vp, c_vp, c_vp, c_i64, c_i64, c_vp],
+        "sm120_router_subspace_7b_encode": [c_vp, c_vp, c_vp, c_i64, c_i64, c_vp],
+        "sm120_lut4_16_gemv_bf16": [c_vp, c_vp, c_vp, c_vp, c_vp, c_i64, c_i64, c_i64, c_vp],
+        "sm120_recurrent_carry_step_bf16_i8": [
+            c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_u32, c_u32, c_u32, c_vp
+        ],
+    }
+    for sym, argtypes in _optional_sigs.items():
+        if hasattr(lib, sym):
+            fn = getattr(lib, sym)
+            fn.argtypes = argtypes
+            fn.restype = c_rc
     return lib
 
 
@@ -3490,6 +3509,138 @@ def build_moe_prepare_finalize(
     )
 
 
+def _check_cuda_rc(rc: int, name: str) -> None:
+    if int(rc) != 0:
+        raise RuntimeError(f"{name} failed with cudaError={int(rc)}")
+
+
+def launch_sm120_fwht64_antithetic_pack(
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    *,
+    walsh_row: int = 0,
+    lib_path: str | Path | None = None,
+) -> None:
+    lib = load_sm120_ep_ipc_lib(lib_path)
+    k = int(src.shape[-1])
+    m = int(src.numel() // max(1, k))
+    stream = int(torch.cuda.current_stream(src.device).cuda_stream)
+    _check_cuda_rc(
+        lib.sm120_fwht64_antithetic_pack_bf16(
+            src.data_ptr(), dst.data_ptr(), m, k, int(walsh_row) & 63, stream
+        ),
+        "sm120_fwht64_antithetic_pack_bf16",
+    )
+
+
+def launch_sm120_sel2_had_encode(
+    w_src: torch.Tensor,
+    w_data: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_meta: torch.Tensor,
+    *,
+    bits: int = 4,
+    walsh_row: int = 0,
+    lib_path: str | Path | None = None,
+) -> None:
+    lib = load_sm120_ep_ipc_lib(lib_path)
+    n, k = int(w_src.shape[0]), int(w_src.shape[1])
+    stream = int(torch.cuda.current_stream(w_src.device).cuda_stream)
+    fn_name = "sm120_sel2_had_int4_encode" if int(bits) == 4 else "sm120_sel2_had_int6_encode"
+    _check_cuda_rc(
+        getattr(lib, fn_name)(
+            w_src.data_ptr(),
+            w_data.data_ptr(),
+            w_scale.data_ptr(),
+            w_meta.data_ptr(),
+            n,
+            k,
+            int(walsh_row) & 63,
+            stream,
+        ),
+        fn_name,
+    )
+
+
+def launch_sm120_router_subspace_encode(
+    src: torch.Tensor,
+    dst_q: torch.Tensor,
+    dst_scale: torch.Tensor,
+    *,
+    bits: int = 5,
+    lib_path: str | Path | None = None,
+) -> None:
+    lib = load_sm120_ep_ipc_lib(lib_path)
+    k = int(src.shape[-1])
+    n = int(src.numel() // max(1, k))
+    stream = int(torch.cuda.current_stream(src.device).cuda_stream)
+    fn_name = "sm120_router_subspace_5b_encode" if int(bits) == 5 else "sm120_router_subspace_7b_encode"
+    _check_cuda_rc(
+        getattr(lib, fn_name)(src.data_ptr(), dst_q.data_ptr(), dst_scale.data_ptr(), n, k, stream),
+        fn_name,
+    )
+
+
+def launch_sm120_lut4_16_gemv(
+    x: torch.Tensor,
+    w_data: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_codebook16: torch.Tensor,
+    y: torch.Tensor,
+    *,
+    lib_path: str | Path | None = None,
+) -> None:
+    lib = load_sm120_ep_ipc_lib(lib_path)
+    k = int(x.shape[-1])
+    m = int(x.numel() // max(1, k))
+    n = int(y.shape[-1])
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    _check_cuda_rc(
+        lib.sm120_lut4_16_gemv_bf16(
+            x.data_ptr(), w_data.data_ptr(), w_scale.data_ptr(), w_codebook16.data_ptr(), y.data_ptr(), m, n, k, stream
+        ),
+        "sm120_lut4_16_gemv_bf16",
+    )
+
+
+def launch_sm120_recurrent_carry_step(
+    h_base: torch.Tensor,
+    h_carry_q: torch.Tensor | None,
+    h_carry_sc: torch.Tensor | None,
+    u_in: torch.Tensor,
+    decay: torch.Tensor | None,
+    out_base: torch.Tensor,
+    out_carry_q: torch.Tensor,
+    out_carry_sc: torch.Tensor,
+    *,
+    one_minus_decay: bool = False,
+    lib_path: str | Path | None = None,
+) -> None:
+    lib = load_sm120_ep_ipc_lib(lib_path)
+    d = int(h_base.shape[-1])
+    m = int(h_base.numel() // max(1, d))
+    has_carry = h_carry_q is not None and h_carry_sc is not None
+    flags = (1 if decay is not None else 0) | (0 if has_carry else 2) | (4 if one_minus_decay else 0)
+    stream = int(torch.cuda.current_stream(h_base.device).cuda_stream)
+    _check_cuda_rc(
+        lib.sm120_recurrent_carry_step_bf16_i8(
+            h_base.data_ptr(),
+            h_carry_q.data_ptr() if has_carry else 0,
+            h_carry_sc.data_ptr() if has_carry else 0,
+            u_in.data_ptr(),
+            decay.data_ptr() if decay is not None else 0,
+            out_base.data_ptr(),
+            out_carry_q.data_ptr(),
+            out_carry_sc.data_ptr(),
+            m,
+            d,
+            flags,
+            stream,
+        ),
+        "sm120_recurrent_carry_step_bf16_i8",
+    )
+
+
 __all__ = [
     "DEFAULT_DISPATCH_HAD6_MIN_M",
     "DEFAULT_MIN_COMPRESS_BYTES",
@@ -3504,5 +3655,10 @@ __all__ = [
     "decode_combine_fwht64",
     "encode_combine_fwht64",
     "fwht64_orthonormal",
+    "launch_sm120_fwht64_antithetic_pack",
+    "launch_sm120_lut4_16_gemv",
+    "launch_sm120_recurrent_carry_step",
+    "launch_sm120_router_subspace_encode",
+    "launch_sm120_sel2_had_encode",
     "load_sm120_ep_ipc_lib",
 ]

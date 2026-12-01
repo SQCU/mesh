@@ -2845,12 +2845,22 @@ DONE:
 
 
 def emit_sm120_wcodec_blk64_lut4_gemv_ptx() -> str:
-    """Emit SM120 PTX 8.7 coalesced Block-64 GEMV for ``LUT4_16`` & ``HAD_INT4`` (M=1..4)."""
+    """Emit SM120 PTX 8.7 coalesced Block-64 kernel for ALL 6 Block-64 codecs & arbitrary ``M >= 1``.
+
+    Mode codes (``p_mode``):
+      - 0: ``HAD_INT4`` (4b offset-binary)
+      - 1: ``LUT4_16`` (16-entry shared-memory Lloyd-Max codebook)
+      - 2: ``SEL2_HAD_INT4`` (4b + 2 exact BF16 outliers/block)
+      - 3: ``HAD_INT6`` (6b packed 48 B/block)
+      - 4: ``SEL2_HAD_INT6`` (6b packed + 2 exact BF16 outliers/block)
+      - 5: ``HAD_INT8`` (signed int8 64 B/block)
+    Grid: ``((N + 3) // 4, M, 1)``, Block: ``(128, 1, 1)`` (4 warps/CTA, 1 warp = 1 output row for row ``ctaid.y``).
+    """
     return """.version 8.7
 .target sm_120a
 .address_size 64
 
-.visible .entry sm120_wcodec_blk64_lut4_gemv_bf16(
+.visible .entry sm120_wcodec_blk64_gemv_bf16(
     .param .u64 p_X,
     .param .u64 p_w_data,
     .param .u64 p_w_scale,
@@ -2859,29 +2869,30 @@ def emit_sm120_wcodec_blk64_lut4_gemv_ptx() -> str:
     .param .u32 p_M,
     .param .u32 p_N,
     .param .u32 p_K,
-    .param .u32 p_is_lut4
+    .param .u32 p_mode
 ) {
     .shared .align 4 .f32 sm_cb[16];
-    .reg .pred %p<8>;
-    .reg .b16 %h<6>;
-    .reg .b32 %r<24>;
-    .reg .f32 %f<16>;
-    .reg .b64 %rd<14>;
+    .reg .pred %p<12>;
+    .reg .b16 %h<8>;
+    .reg .b32 %r<36>;
+    .reg .f32 %f<18>;
+    .reg .b64 %rd<18>;
 
-    mov.u32 %r0, %tid.x;          // 0..127 (4 warps per CTA, 1 warp = 1 output row)
-    and.b32 %r1, %r0, 31;         // lane 0..31 (2 elems per lane per 64-block)
+    mov.u32 %r0, %tid.x;          // 0..127 (4 warps/CTA)
+    and.b32 %r1, %r0, 31;         // lane 0..31 (2 elems/lane per 64-block)
     shr.u32 %r2, %r0, 5;          // warp 0..3
     mov.u32 %r3, %ctaid.x;
     shl.b32 %r4, %r3, 2;
-    add.u32 %r4, %r4, %r2;        // n = cta*4 + warp
+    add.u32 %r4, %r4, %r2;        // n = cta.x*4 + warp
+    mov.u32 %r11, %ctaid.y;       // m = cta.y (arbitrary M >= 1!)
 
     ld.param.u32 %r5, [p_M];
     ld.param.u32 %r6, [p_N];
     ld.param.u32 %r7, [p_K];
-    ld.param.u32 %r8, [p_is_lut4];
+    ld.param.u32 %r8, [p_mode];
 
     setp.lt.u32 %p0, %r0, 16;
-    setp.ne.u32 %p1, %r8, 0;
+    setp.eq.u32 %p1, %r8, 1;      // is_lut4
     and.pred %p2, %p0, %p1;
     @!%p2 bra SKIP_CB;
     ld.param.u64 %rd0, [p_w_meta];
@@ -2895,15 +2906,23 @@ SKIP_CB:
     bar.sync 0;
 
     setp.ge.u32 %p3, %r4, %r6;
+    setp.ge.u32 %p4, %r11, %r5;
+    or.pred %p3, %p3, %p4;
     @%p3 bra DONE;
 
     shr.u32 %r10, %r7, 6;         // kb_total = K / 64
     mul.wide.u32 %rd2, %r4, %r10; // row_blk0
+    mul.wide.u32 %rd14, %r11, %r7; // m * K
+    ld.param.u64 %rd15, [p_X];
+    shl.b64 %rd14, %rd14, 1;
+    add.u64 %rd15, %rd15, %rd14;  // X_row = X + m*K*2
 
-    mov.u32 %r11, 0;              // m = 0
-M_LOOP:
-    setp.ge.u32 %p4, %r11, %r5;
-    @%p4 bra DONE;
+    setp.eq.u32 %p6, %r8, 5;      // is_i8
+    setp.ge.u32 %p7, %r8, 3;      // is_i6 (when not i8)
+    setp.eq.u32 %p8, %r8, 2;      // sel2_i4
+    setp.eq.u32 %p9, %r8, 4;      // sel2_i6
+    or.pred %p10, %p8, %p9;       // is_sel2
+
     mov.f32 %f10, 0f00000000;     // acc = 0
     mov.u32 %r12, 0;              // kb = 0
 K_LOOP:
@@ -2919,23 +2938,66 @@ K_LOOP:
     ld.global.b16 %h0, [%rd5];
     cvt.f32.f16 %f1, %h0;
 
-    // Load packed byte (2 nibbles: lane*2, lane*2+1)
+    @%p6 bra DEC_I8;
+    @%p7 bra DEC_I6;
+
+    // 4-bit family (HAD_INT4 / LUT4_16 / SEL2_HAD_INT4): 32 bytes/blk
     ld.param.u64 %rd7, [p_w_data];
-    shl.b64 %rd8, %rd4, 5;        // blk * 32
+    shl.b64 %rd8, %rd4, 5;
     cvt.u64.u32 %rd9, %r1;
     add.u64 %rd7, %rd7, %rd8;
     add.u64 %rd7, %rd7, %rd9;
     ld.global.u8 %r13, [%rd7];
-    and.b32 %r14, %r13, 15;       // lo nibble
-    shr.u32 %r15, %r13, 4;        // hi nibble
-
-    @!%p1 bra DECODE_I4;
+    and.b32 %r14, %r13, 15;
+    shr.u32 %r15, %r13, 4;
+    @!%p1 bra DEC_I4_LIN;
     shl.b32 %r16, %r14, 2; ld.shared.f32 %f2, [sm_cb + %r16];
     shl.b32 %r17, %r15, 2; ld.shared.f32 %f3, [sm_cb + %r17];
     bra DECODE_DONE;
-DECODE_I4:
+DEC_I4_LIN:
     sub.s32 %r16, %r14, 8; cvt.rn.f32.s32 %f2, %r16;
     sub.s32 %r17, %r15, 8; cvt.rn.f32.s32 %f3, %r17;
+    bra DECODE_DONE;
+
+DEC_I6:
+    // 6-bit packed (48 bytes/blk = 4 groups x 3 u32 words = 32 x 12-bit pairs)
+    // Extract 12-bit pair at bit_off = lane * 12 inside 48-byte block
+    ld.param.u64 %rd7, [p_w_data];
+    mul.wide.u32 %rd8, %r12, 48;
+    mul.wide.u32 %rd9, %r4, %r10;
+    mul.lo.u64 %rd9, %rd9, 48;
+    add.u64 %rd7, %rd7, %rd9;
+    add.u64 %rd7, %rd7, %rd8;     // blk_ptr
+    mul.lo.u32 %r22, %r1, 12;     // bit_off = lane * 12
+    shr.u32 %r23, %r22, 3;        // byte_off = bit_off / 8
+    and.b32 %r24, %r22, 7;        // bit_rem = bit_off & 7 (0 or 4)
+    cvt.u64.u32 %rd10, %r23;
+    add.u64 %rd7, %rd7, %rd10;
+    ld.global.u8 %r25, [%rd7];
+    ld.global.u8 %r26, [%rd7 + 1];
+    shl.b32 %r26, %r26, 8;
+    or.b32 %r27, %r25, %r26;
+    shr.u32 %r27, %r27, %r24;     // 12-bit pair
+    and.b32 %r14, %r27, 63;
+    shr.u32 %r15, %r27, 6;
+    and.b32 %r15, %r15, 63;
+    sub.s32 %r16, %r14, 31; cvt.rn.f32.s32 %f2, %r16;
+    sub.s32 %r17, %r15, 31; cvt.rn.f32.s32 %f3, %r17;
+    bra DECODE_DONE;
+
+DEC_I8:
+    // Signed int8 (64 bytes/blk)
+    ld.param.u64 %rd7, [p_w_data];
+    shl.b64 %rd8, %rd4, 6;
+    shl.b32 %r22, %r1, 1;
+    cvt.u64.u32 %rd9, %r22;
+    add.u64 %rd7, %rd7, %rd8;
+    add.u64 %rd7, %rd7, %rd9;
+    ld.global.s8 %r16, [%rd7];
+    ld.global.s8 %r17, [%rd7 + 1];
+    cvt.rn.f32.s32 %f2, %r16;
+    cvt.rn.f32.s32 %f3, %r17;
+
 DECODE_DONE:
     mul.f32 %f2, %f2, %f1;
     mul.f32 %f3, %f3, %f1;
@@ -2944,12 +3006,9 @@ DECODE_DONE:
     shl.b32 %r18, %r12, 6;
     shl.b32 %r19, %r1, 1;
     add.u32 %r18, %r18, %r19;
-    mul.wide.u32 %rd10, %r11, %r7;
     cvt.u64.u32 %rd11, %r18;
-    add.u64 %rd10, %rd10, %rd11;
-    shl.b64 %rd10, %rd10, 1;
-    ld.param.u64 %rd12, [p_X];
-    add.u64 %rd12, %rd12, %rd10;
+    shl.b64 %rd11, %rd11, 1;
+    add.u64 %rd12, %rd15, %rd11;
     ld.global.u16 %h1, [%rd12];
     ld.global.u16 %h2, [%rd12 + 2];
     cvt.u32.u16 %r20, %h1; shl.b32 %r20, %r20, 16; mov.b32 %f4, %r20;
@@ -2957,6 +3016,32 @@ DECODE_DONE:
     fma.rn.f32 %f10, %f2, %f4, %f10;
     fma.rn.f32 %f10, %f3, %f5, %f10;
 
+    // Optional SEL-2 sparse outlier term (lane 0 accumulates both outliers for this block)
+    setp.eq.u32 %p11, %r1, 0;
+    and.pred %p11, %p11, %p10;
+    @!%p11 bra NEXT_KB;
+    ld.param.u64 %rd16, [p_w_meta];
+    mul.lo.u64 %rd17, %rd4, 6;
+    add.u64 %rd16, %rd16, %rd17;
+    ld.global.u8 %r28, [%rd16];       // i0
+    ld.global.u8 %r29, [%rd16 + 1];   // i1
+    ld.global.u8 %r30, [%rd16 + 2];
+    ld.global.u8 %r31, [%rd16 + 3];
+    shl.b32 %r31, %r31, 8; or.b32 %r30, %r30, %r31; shl.b32 %r30, %r30, 16; mov.b32 %f12, %r30; // v0
+    ld.global.u8 %r32, [%rd16 + 4];
+    ld.global.u8 %r33, [%rd16 + 5];
+    shl.b32 %r33, %r33, 8; or.b32 %r32, %r32, %r33; shl.b32 %r32, %r32, 16; mov.b32 %f13, %r32; // v1
+    shl.b32 %r34, %r12, 6;
+    add.u32 %r28, %r28, %r34;
+    add.u32 %r29, %r29, %r34;
+    cvt.u64.u32 %rd11, %r28; shl.b64 %rd11, %rd11, 1; add.u64 %rd12, %rd15, %rd11;
+    ld.global.u16 %h4, [%rd12]; cvt.u32.u16 %r35, %h4; shl.b32 %r35, %r35, 16; mov.b32 %f14, %r35;
+    cvt.u64.u32 %rd11, %r29; shl.b64 %rd11, %rd11, 1; add.u64 %rd12, %rd15, %rd11;
+    ld.global.u16 %h5, [%rd12]; cvt.u32.u16 %r35, %h5; shl.b32 %r35, %r35, 16; mov.b32 %f15, %r35;
+    fma.rn.f32 %f10, %f12, %f14, %f10;
+    fma.rn.f32 %f10, %f13, %f15, %f10;
+
+NEXT_KB:
     add.u32 %r12, %r12, 1;
     bra K_LOOP;
 
@@ -2967,7 +3052,7 @@ K_DONE:
     shfl.sync.bfly.b32 %f6, %f10, 2,  31, 0xffffffff; add.f32 %f10, %f10, %f6;
     shfl.sync.bfly.b32 %f6, %f10, 1,  31, 0xffffffff; add.f32 %f10, %f10, %f6;
     setp.eq.u32 %p6, %r1, 0;
-    @!%p6 bra NEXT_M;
+    @!%p6 bra DONE;
     cvt.rn.bf16.f32 %h3, %f10;
     mul.wide.u32 %rd13, %r11, %r6;
     cvt.u64.u32 %rd11, %r4;
@@ -2976,9 +3061,6 @@ K_DONE:
     ld.param.u64 %rd12, [p_Y];
     add.u64 %rd12, %rd12, %rd13;
     st.global.u16 [%rd12], %h3;
-NEXT_M:
-    add.u32 %r11, %r11, 1;
-    bra M_LOOP;
 
 DONE:
     ret;
@@ -3142,14 +3224,22 @@ def wcodec_blk64_linear(
     orig_shape = x.shape
     m_rows = int(x.numel() // max(1, int(k_in)))
 
+    _blk64_mode_map = {
+        StorageCodec.HAD_INT4: 0,
+        StorageCodec.LUT4_16: 1,
+        StorageCodec.SEL2_HAD_INT4: 2,
+        StorageCodec.HAD_INT6: 3,
+        StorageCodec.SEL2_HAD_INT6: 4,
+        StorageCodec.HAD_INT8: 5,
+    }
     if (
         is_sm120_cuda_device(x.device)
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
         and (int(k_in) % 64) == 0
-        and m_rows <= 4
+        and m_rows >= 1
         and float(softcap) == 0.0
-        and sc in (StorageCodec.LUT4_16, StorageCodec.HAD_INT4)
+        and sc in _blk64_mode_map
         and w_scale is not None
     ):
         x_eff = x if skip_fwht else fwht64_antithetic_pack_bf16(x, int(depth_idx) & 63)
@@ -3157,9 +3247,9 @@ def wcodec_blk64_linear(
         stream_ptr = int(torch.cuda.current_stream(x.device.index).cuda_stream)
         _PTX_KERNEL_CACHE.launch(
             emit_sm120_wcodec_blk64_lut4_gemv_ptx(),
-            "sm120_wcodec_blk64_lut4_gemv_bf16",
+            "sm120_wcodec_blk64_gemv_bf16",
             int(x.device.index),
-            grid=((int(n_out) + 3) // 4, 1, 1),
+            grid=((int(n_out) + 3) // 4, m_rows, 1),
             block=(128, 1, 1),
             c_args=[
                 ctypes.c_uint64(x_eff.data_ptr()),
@@ -3170,7 +3260,7 @@ def wcodec_blk64_linear(
                 ctypes.c_uint32(m_rows),
                 ctypes.c_uint32(int(n_out)),
                 ctypes.c_uint32(int(k_in)),
-                ctypes.c_uint32(1 if sc == StorageCodec.LUT4_16 else 0),
+                ctypes.c_uint32(_blk64_mode_map[sc]),
             ],
             stream_ptr=stream_ptr,
         )

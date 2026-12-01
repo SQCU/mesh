@@ -204,6 +204,9 @@ class SasserLoweringReport:
     matched_recurrent_carry: int = 0
     matched_fwht_pack: int = 0
     matched_wcodec_blk64: int = 0
+    matched_kv_ops: int = 0
+    matched_moe_ops: int = 0
+    matched_wire_ops: int = 0
     tile_algebra_summary: dict[str, Any] = field(default_factory=dict)
     collective_stream_summary: dict[str, Any] = field(default_factory=dict)
     recurrent_codec_certificate: dict[str, Any] = field(default_factory=dict)
@@ -223,6 +226,9 @@ class SasserLoweringReport:
             + self.matched_recurrent_carry
             + self.matched_fwht_pack
             + self.matched_wcodec_blk64
+            + self.matched_kv_ops
+            + self.matched_moe_ops
+            + self.matched_wire_ops
         )
 
 
@@ -3773,9 +3779,45 @@ def lower_fx_graph_to_sm120_sass(
     matched_recurrent_carry = 0
     matched_fwht_pack = 0
     matched_wcodec_blk64 = 0
+    matched_kv_ops = 0
+    matched_moe_ops = 0
+    matched_wire_ops = 0
     replaced_nodes: list[fx.Node] = []
 
     for ir_node in ir_graph.nodes:
+        # Annotate lifted KV / MoE / Wire nodes with SM120 dispatch certificates & NodeArch schedules
+        if ir_node.kind in (MG_OP_KV_COMPRESSED_STORE, MG_OP_PAGED_MIXED_ATTENTION):
+            fx_n = fx_map.get(str(ir_node.attrs.get("fx_node")))
+            if fx_n is not None and fx_n.graph is graph:
+                fx_n.meta["sm120_dispatch"] = {
+                    "backend": "sm120_keqv_attn_sass",
+                    "op_kind": int(ir_node.kind),
+                    "exec_codomain": ExecCodomain(int(ir_node.u[7])).name if ir_node.kind == MG_OP_PAGED_MIXED_ATTENTION else "ADC_LUT",
+                    "codec": str(ir_node.attrs.get("cold_codec", ir_node.attrs.get("codec", StorageCodec.HAD_INT6))),
+                }
+                matched_kv_ops += 1
+            continue
+
+        if ir_node.kind == MG_OP_MOE_GROUPED_WCODEC:
+            fx_n = fx_map.get(str(ir_node.attrs.get("fx_node")))
+            if fx_n is not None and fx_n.graph is graph:
+                fx_n.meta["sm120_dispatch"] = {
+                    "backend": "sm120_moe_sass",
+                    "codec": StorageCodec(int(ir_node.u[4])).name,
+                    "exec_codomain": ExecCodomain(int(ir_node.u[5])).name,
+                }
+                matched_moe_ops += 1
+            continue
+
+        if ir_node.kind == MG_OP_ALLREDUCE and ir_node.attrs.get("domain") == DataDomain.WIRE_COMM:
+            fx_n = fx_map.get(str(ir_node.attrs.get("fx_node")))
+            if fx_n is not None and fx_n.graph is graph:
+                fx_n.meta["sm120_dispatch"] = {
+                    "backend": "sm120_ep_ipc",
+                    "wire_codec": str(ir_node.attrs.get("wire_codec", "had_int6_pk")),
+                }
+                matched_wire_ops += 1
+            continue
         # Hoisted Walsh-antithetic FWHT-64 activation pack (shared across consumers via CSE)
         if (
             cfg.enable_wcodec_blk64
@@ -4447,6 +4489,9 @@ def lower_fx_graph_to_sm120_sass(
         matched_recurrent_carry=matched_recurrent_carry,
         matched_fwht_pack=matched_fwht_pack,
         matched_wcodec_blk64=matched_wcodec_blk64,
+        matched_kv_ops=matched_kv_ops,
+        matched_moe_ops=matched_moe_ops,
+        matched_wire_ops=matched_wire_ops,
         pass_log=tuple(ir_graph.pass_log),
         arena_plan=arena_plan,
         workspace_scope_id=(

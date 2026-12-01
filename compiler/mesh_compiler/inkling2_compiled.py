@@ -407,21 +407,49 @@ class _CompiledMoE(nn.Module):
                 torch.zeros(self.n_experts, d, self.inter_local // 32, dtype=torch.uint8), requires_grad=False
             )
             self.w2_meta = None
-        elif codec == StorageCodec.HAD_INT6:
+        elif codec in (
+            StorageCodec.LUT4_16,
+            StorageCodec.HAD_INT4,
+            StorageCodec.SEL2_HAD_INT4,
+            StorageCodec.HAD_INT6,
+            StorageCodec.SEL2_HAD_INT6,
+            StorageCodec.HAD_INT8,
+        ):
+            b64 = {
+                StorageCodec.LUT4_16: 32,
+                StorageCodec.HAD_INT4: 32,
+                StorageCodec.SEL2_HAD_INT4: 32,
+                StorageCodec.HAD_INT6: 48,
+                StorageCodec.SEL2_HAD_INT6: 48,
+                StorageCodec.HAD_INT8: 64,
+            }[codec]
             self.w13_data = nn.Parameter(
-                torch.zeros(self.n_experts, 2 * self.inter_local, (d // 64) * 48, dtype=torch.uint8), requires_grad=False
+                torch.zeros(self.n_experts, 2 * self.inter_local, (d // 64) * b64, dtype=torch.uint8), requires_grad=False
             )
             self.w13_scale = nn.Parameter(
                 torch.zeros(self.n_experts, 2 * self.inter_local, (d // 64) * 2, dtype=torch.uint8), requires_grad=False
             )
-            self.w13_meta = None
             self.w2_data = nn.Parameter(
-                torch.zeros(self.n_experts, d, (self.inter_local // 64) * 48, dtype=torch.uint8), requires_grad=False
+                torch.zeros(self.n_experts, d, (self.inter_local // 64) * b64, dtype=torch.uint8), requires_grad=False
             )
             self.w2_scale = nn.Parameter(
                 torch.zeros(self.n_experts, d, (self.inter_local // 64) * 2, dtype=torch.uint8), requires_grad=False
             )
-            self.w2_meta = None
+            if codec == StorageCodec.LUT4_16:
+                from .codec_optimizer import LLOYD_MAX_G16
+                cb = torch.tensor(list(LLOYD_MAX_G16), dtype=torch.float32)
+                self.w13_meta = nn.Parameter(cb.clone(), requires_grad=False)
+                self.w2_meta = nn.Parameter(cb.clone(), requires_grad=False)
+            elif codec in (StorageCodec.SEL2_HAD_INT4, StorageCodec.SEL2_HAD_INT6):
+                self.w13_meta = nn.Parameter(
+                    torch.zeros(self.n_experts, 2 * self.inter_local, (d // 64) * 6, dtype=torch.uint8), requires_grad=False
+                )
+                self.w2_meta = nn.Parameter(
+                    torch.zeros(self.n_experts, d, (self.inter_local // 64) * 6, dtype=torch.uint8), requires_grad=False
+                )
+            else:
+                self.w13_meta = None
+                self.w2_meta = None
         else:
             raise ValueError(f"Unsupported Inkling-2 MoE codec: {codec}")
 
@@ -1553,6 +1581,84 @@ def default_verify_ladder(max_verify_len: int) -> tuple[int, ...]:
     return (mv,)
 
 
+def plan_inkling2_codecs(
+    cfg: Inkling2CompiledConfig,
+    *,
+    node_arch: Any = "m5_ultra",
+    cluster: Any = None,
+    m: int = 1,
+    max_seq_len: int = 4096,
+    max_avg_bpe: float = 5.2,
+    temperature: float = 0.7,
+) -> Any:
+    """Solve a globally optimal multi-domain ``NetworkCodecPlan`` for Inkling-2 Mini/Small.
+
+    Models every unique decoder layer's MoE weights alongside its true per-layer KV geometry
+    (sliding-window separate K/V for local layers vs full-context global layers) and optional
+    cross-node TP wire cuts on ``cluster``.
+    """
+    from .codec_optimizer import LayerCodecSpec, optimize_network_codecs
+    from .codec_registry import DataDomain
+
+    local_set = set(cfg.local_layer_ids)
+    mxfp8_set = set(cfg.mxfp8_layers)
+    specs: list[LayerCodecSpec] = []
+    n_layers = int(cfg.num_hidden_layers)
+    for lid in range(n_layers):
+        is_local = lid in local_set
+        fisher = 1.6 if (lid == 0 or lid == n_layers - 1 or lid in mxfp8_set) else 1.0
+        specs.append(
+            LayerCodecSpec(
+                name=f"layers.{lid}.mlp",
+                layer_idx=lid,
+                m=max(1, int(m)),
+                n=int(cfg.intermediate_size),
+                k=int(cfg.hidden_size),
+                fisher_sensitivity=fisher,
+                domain=DataDomain.WEIGHT,
+            )
+        )
+        specs.append(
+            LayerCodecSpec(
+                name=f"layers.{lid}.kv",
+                layer_idx=lid,
+                m=max(1, int(m)),
+                n=int(cfg.num_key_value_heads),
+                k=int(cfg.head_dim),
+                fisher_sensitivity=1.3 if not is_local else 1.0,
+                domain=DataDomain.KV_COLD,
+                seq_len=max(1, int(max_seq_len)),
+                hot_window=min(128, max(16, int(max_seq_len) // 16)),
+                kv_mode="sliding" if is_local else "standard",
+                kv_storage_factor=1.0,
+                window_len=int(cfg.sliding_window_size) if is_local else 0,
+            )
+        )
+    if cluster is not None and cluster.world_size > 1:
+        ids = cluster.node_ids
+        mid = max(1, len(ids) // 2)
+        specs.append(
+            LayerCodecSpec(
+                name="tp.allreduce",
+                layer_idx=0,
+                m=max(1, int(m)),
+                n=int(cfg.hidden_size),
+                k=int(cfg.hidden_size),
+                fisher_sensitivity=0.9,
+                domain=DataDomain.WIRE_COMM,
+                comm_cut_left=ids[:mid],
+                comm_cut_right=ids[mid:],
+            )
+        )
+    return optimize_network_codecs(
+        specs,
+        target=node_arch,
+        cluster=cluster,
+        max_avg_bpe=max_avg_bpe,
+        temperature=temperature,
+    )
+
+
 def compile_inkling2_buckets(
     model_dir: str | Path | None = None,
     *,
@@ -1569,6 +1675,7 @@ def compile_inkling2_buckets(
     wire_mode: str = "gather",
     kv_policy: MixedKVPolicy | None = None,
     uniform_kv_codec: StorageCodec | None = None,
+    bos_reserved_pages: int = 64,
     tail_mxfp8_repack: StorageCodec | None = None,
     enable_draft_outputs: bool = False,
     tap_visits: tuple[int, ...] | None = None,
@@ -1654,7 +1761,47 @@ def compile_inkling2_buckets(
     max_pages = max(2, (max_seq_len + page_size - 1) // page_size)
     n_kv_local = cfg.num_key_value_heads // attn_ws_max
     page_bytes_per_side = page_size * n_kv_local * cfg.head_dim * 2
-    pool_bytes_per_visit = 2 * max_pages * page_bytes_per_side
+
+    def _kv_slot_bytes_for_codec(codec: StorageCodec, head_dim: int) -> int:
+        n_blks = head_dim // 64
+        if codec == StorageCodec.HAD_INT4:
+            return n_blks * 34
+        if codec == StorageCodec.SEL2_HAD_INT4:
+            return n_blks * 42
+        if codec == StorageCodec.HAD_INT6:
+            return n_blks * 50
+        if codec == StorageCodec.SEL2_HAD_INT6:
+            return n_blks * 58
+        if codec == StorageCodec.HAD_INT8:
+            return n_blks * 66
+        if codec == StorageCodec.RVQ_27B:
+            return n_blks * 34  # RVQ_27B maps to HAD_INT4 unless AOT codebooks attached
+        return head_dim * 2
+
+    compact_kv_slots = bool(kv_policy is not None and getattr(kv_policy, "compact_slots", False))
+    n_bos_reserved = 0
+    if compact_kv_slots:
+        assert kv_policy is not None
+        eff_bos = uniform_kv_codec if uniform_kv_codec is not None else kv_policy.bos_codec
+        eff_body = uniform_kv_codec if uniform_kv_codec is not None else kv_policy.cold_codec
+        if eff_bos == StorageCodec.RVQ_27B:
+            eff_bos = StorageCodec.HAD_INT4
+        if eff_body == StorageCodec.RVQ_27B:
+            eff_body = StorageCodec.HAD_INT4
+        if eff_bos != eff_body:
+            n_bos_reserved = min(max_pages, max(1, int(bos_reserved_pages)))
+        compact_offsets: list[int] = []
+        cur_off = 0
+        for p_idx in range(max_pages):
+            compact_offsets.append(cur_off)
+            c_p = eff_bos if p_idx < n_bos_reserved else eff_body
+            sb = _kv_slot_bytes_for_codec(c_p, cfg.head_dim)
+            cur_off += ((page_size * n_kv_local * sb + 255) // 256) * 256
+        page_offsets_init = torch.tensor(compact_offsets, dtype=torch.int64)
+        pool_bytes_per_visit = 2 * cur_off
+    else:
+        page_offsets_init = torch.arange(max_pages, dtype=torch.int64) * page_bytes_per_side
+        pool_bytes_per_visit = 2 * max_pages * page_bytes_per_side
 
     preshard = (
         Path(model_dir) / f"rank_{rank}_of_{world_size}.safetensors"
@@ -1757,10 +1904,14 @@ def compile_inkling2_buckets(
     bt_view = cg_dec.state_view("block_table")
     bt_view.copy_(torch.arange(max_pages, dtype=torch.int32).unsqueeze(0))
     po_view = cg_dec.state_view("page_offsets")
-    po_view.copy_(torch.arange(max_pages, dtype=torch.int64) * page_bytes_per_side)
+    po_view.copy_(page_offsets_init)
     pc_view = cg_dec.state_view("page_codecs")
     if uniform_kv_codec is not None:
         pc_view.fill_(int(uniform_kv_codec))
+    elif compact_kv_slots:
+        for p in range(max_pages):
+            c = eff_bos if p < n_bos_reserved else eff_body
+            pc_view[p] = int(c)
     else:
         for p in range(max_pages):
             c = kv_policy.codec_for_page(p, max_pages, has_bos=(p == 0))
@@ -2082,6 +2233,9 @@ def compile_inkling2_buckets(
         "max_seq_len": max_seq_len,
         "page_size": page_size,
         "page_bytes_per_side": page_bytes_per_side,
+        "pool_bytes_per_visit": pool_bytes_per_visit,
+        "compact_kv_slots": compact_kv_slots,
+        "bos_reserved_pages": n_bos_reserved,
         "kv_policy": kv_policy,
         "tap_visits": tuple(tap_visits),
         "kv_share_visit": kv_share_visit,
@@ -2609,12 +2763,19 @@ if __name__ == "__main__":
     ap.add_argument("--prompt", default="The capital of France is")
     ap.add_argument("--max-tokens", type=int, default=24)
     ap.add_argument("--uniform-bf16-kv", action="store_true")
-    ap.add_argument("--tail-repack", choices=["none", "nvfp4", "had_int6"], default="none")
+    ap.add_argument("--tail-repack", choices=["none", "nvfp4", "had_int6", "lut4_16", "had_int4", "sel2_had_int6"], default="none")
     ap.add_argument("--save-shard-dir", default="")
     ap.add_argument("--save-ranks", default="")
     args = ap.parse_args()
 
-    repack_map = {"none": None, "nvfp4": StorageCodec.NVFP4, "had_int6": StorageCodec.HAD_INT6}
+    repack_map = {
+        "none": None,
+        "nvfp4": StorageCodec.NVFP4,
+        "had_int6": StorageCodec.HAD_INT6,
+        "lut4_16": StorageCodec.LUT4_16,
+        "had_int4": StorageCodec.HAD_INT4,
+        "sel2_had_int6": StorageCodec.SEL2_HAD_INT6,
+    }
     repack = repack_map[args.tail_repack]
 
     if args.save_shard_dir:
