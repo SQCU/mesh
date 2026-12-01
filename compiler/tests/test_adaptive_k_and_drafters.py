@@ -32,8 +32,13 @@ from mesh_compiler.numerics_ir import MixedKVPolicy, StorageCodec
 
 
 def _load_continuous_module() -> Any:
-    mod_path = Path("/Users/mdot/metal-microbench/server/inkling2_continuous.py")
-    assert mod_path.exists(), f"Missing {mod_path}"
+    candidates = [
+        Path(__file__).resolve().parents[4] / "metal-microbench" / "server" / "inkling2_continuous.py",
+        Path.home() / "metal-microbench" / "server" / "inkling2_continuous.py",
+    ]
+    mod_path = next((p for p in candidates if p.exists()), None)
+    if mod_path is None:
+        pytest.skip("metal-microbench checkout not present on this host")
     spec = importlib.util.spec_from_file_location("inkling2_continuous_test_mod", mod_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
