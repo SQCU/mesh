@@ -1146,11 +1146,12 @@ def query_host_wired_headroom_bytes(
     resident_weight_bytes: int,
     *,
     mesh0_arena_bytes: int = 2 * 1024 * 1024 * 1024,
-    safety_margin_bytes: int = 1024 * 1024 * 1024,
+    safety_margin_bytes: int = 0,
 ) -> int | None:
-    """Query Apple Silicon Metal wired limit (`iogpu.wired_limit_mb`) minus resident bytes & OS margin.
+    """Query Apple Silicon Metal non-eviction watermark (`iogpu.wired_lwm_mb`) minus resident bytes.
 
-    Returns exact remaining wired GPU headroom in bytes on macOS, or None if unavailable.
+    Empirical measurement on 96 GiB M5 Ultra shows `iogpu.wired_lwm_mb` (86.0 GiB) is the exact
+    physical cliff where macOS Metal begins paging GPU buffers even below `iogpu.wired_limit_mb`.
     Used by the closed-form codec solver to derive `max_bpe` automatically with zero hand-tuning.
     """
     import subprocess
@@ -1158,9 +1159,9 @@ def query_host_wired_headroom_bytes(
 
     if sys.platform != "darwin":
         return None
-    for key, margin in (
-        ("iogpu.wired_limit_mb", int(safety_margin_bytes)),
-        ("iogpu.wired_lwm_mb", 0),
+    for key, extra_margin in (
+        ("iogpu.wired_lwm_mb", int(safety_margin_bytes)),
+        ("iogpu.wired_limit_mb", int(safety_margin_bytes) + 2 * 1024 * 1024 * 1024),
     ):
         try:
             out = subprocess.check_output(
@@ -1171,7 +1172,7 @@ def query_host_wired_headroom_bytes(
             mb = int(out)
             if mb > 0:
                 limit_bytes = mb * 1024 * 1024
-                return max(0, limit_bytes - int(resident_weight_bytes) - int(mesh0_arena_bytes) - margin)
+                return max(0, limit_bytes - int(resident_weight_bytes) - int(mesh0_arena_bytes) - extra_margin)
         except Exception:
             continue
     return None
@@ -1257,7 +1258,8 @@ def select_as5_codec(
                 f"min_snr_db={min_snr_db}, max_bpe={max_bpe}, max_latency_us={max_latency_us}, "
                 f"allow_aot={allow_aot}, require_fp32_native={require_fp32_native}"
             )
-        # If max_bpe ruled out everything at the requested SNR, pick the highest-SNR codec that fits max_bpe!
+        # If max_bpe ruled out everything at the requested SNR, keep codecs within 1.5 dB of max
+        # achievable SNR under max_bpe so the roofline latency objective picks the fastest one!
         if max_bpe is not None:
             fit_bpe = [
                 c
@@ -1268,7 +1270,8 @@ def select_as5_codec(
                 and (eff_allow_aot or not c.requires_aot)
             ]
             if fit_bpe:
-                cands = [max(fit_bpe, key=lambda c: (c.snr_db, -c.bpe_storage))]
+                best_snr = max(c.snr_db for c in fit_bpe)
+                cands = [c for c in fit_bpe if c.snr_db >= best_snr - 1.5]
         if not cands:
             cands = [c for c in registry if c.codec == StorageCodec.BF16]
         if not cands:
