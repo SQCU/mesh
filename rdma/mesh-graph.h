@@ -311,108 +311,25 @@ void          mesh_sample_ortho_noise_f32(uint64_t seed, int32_t B, int32_t G, i
                                           float *out_eps);
 
 /* ============================================================================
- * GIL-free Native C++20/Metal/mesh0 Speculative Decode Session
- *   Executes the entire prefill + Adaptive-K + Tree-3 + verify_in_cb decode loop
- *   inside libmesh-graph.dylib with ZERO Python, ZERO GIL, ZERO TCP sockets.
+ * Generic Low-Overhead Execution, External CB Composition, & /mesh0 Ctrl Bcast
+ *   Application-agnostic primitives for any GIL-free native runtime (LLMs,
+ *   speculative decoding, Gram-matrix game/bot engines, iterative solvers).
  * ============================================================================ */
-typedef struct mesh_spec_session mesh_spec_session_t;
+int  mesh_graph_run_fast(mesh_graph_t *g, uint32_t step_idx, double *out_ms);
+int  mesh_graph_encode_step(mesh_graph_t *g, void *mtl_cb, void *mtl_enc,
+                            uint32_t step_idx);
+void mesh_graph_finish_step(mesh_graph_t *g);
+int  mesh_graph_metal_handles(mesh_graph_t *g, void **out_dev, void **out_queue,
+                              uint32_t *out_use_concurrent);
+int  mesh_graph_rank_info(mesh_graph_t *g, int *out_rank, int *out_world_size);
+int  mesh_graph_buf_info(mesh_graph_t *g, int32_t buf_id,
+                         void **out_mtl_buf, uint64_t *out_off,
+                         uint64_t *out_nbytes, void **out_host_ptr);
 
-struct mesh_spec_bucket_desc {
-  uint32_t      ver_len;
-  mesh_graph_t *cg_ver;
-  int32_t       buf_tok;
-  int32_t       buf_slot_mapping;
-  int32_t       buf_seq_lens;
-  int32_t       buf_q_positions;
-  int32_t       buf_tree_parent;
-  int32_t       buf_pos;
-  int32_t       buf_anchor_pos;
-  int32_t       buf_stats;
-  int32_t       buf_draft_probs;
-  int32_t       buf_temp;
-  int32_t       buf_out_acc_slots;
-  int32_t       buf_out_taps;
-};
-
-struct mesh_spec_session_cfg {
-  mesh_graph_t *cg_dec;
-  int32_t       dec_buf_tok;
-  int32_t       dec_buf_slot_mapping;
-  int32_t       dec_buf_seq_lens;
-  int32_t       dec_buf_out_logits;
-  int32_t       dec_buf_out_taps;
-  int32_t       dec_buf_kv_pools;
-  int32_t       dec_buf_k_conv;
-  int32_t       dec_buf_v_conv;
-  int32_t       dec_buf_attn_conv;
-  int32_t       dec_buf_mlp_conv;
-
-  uint32_t      num_buckets;
-  struct mesh_spec_bucket_desc buckets[4];
-
-  mesh_graph_t *cg_draft_ctx1;
-  int32_t       ctx1_buf_taps;
-  int32_t       ctx1_buf_pos;
-  int32_t       ctx1_buf_f_rnn;
-  mesh_graph_t *cg_draft_ctxc;
-  int32_t       ctxc_buf_taps;
-  int32_t       ctxc_buf_pos;
-  int32_t       ctxc_buf_f_rnn;
-  uint32_t      draft_ctx_chunk;
-  int32_t       draft_ctx_k_global;
-  int32_t       draft_ctx_v_global;
-  int32_t       draft_ctx_k_local;
-  int32_t       draft_ctx_v_local;
-
-  mesh_graph_t *cg_draft_blk;
-  int32_t       blk_buf_anchor_tok;
-  int32_t       blk_buf_pos;
-  int32_t       blk_buf_kv_end_pos;
-  int32_t       blk_buf_f_rnn;
-  int32_t       blk_buf_active_k;
-  int32_t       blk_buf_temp;
-  int32_t       blk_buf_out_toks;
-  int32_t       blk_buf_out_top8;
-  int32_t       blk_buf_out_probs;
-  uint32_t      draft_tree_lanes;
-  uint32_t      draft_k_max;
-
-  uint32_t      vocab_size;
-  uint32_t      hidden_size;
-  uint32_t      n_taps;
-  uint32_t      num_visits;
-  uint32_t      page_size;
-  uint32_t      n_kv_local;
-  uint32_t      head_dim;
-  uint32_t      max_seq_len;
-
-  float         ak_verify_ratio[4];
-  float         ak_draft_base_ms;
-  float         ak_draft_step_ms;
-};
-
-struct mesh_spec_gen_stats {
-  uint32_t num_generated;
-  uint32_t verify_steps;
-  uint32_t total_accepted;
-  uint32_t tree_steps;
-  uint32_t tree_branch_wins;
-  uint32_t finish_reason;
-  double   prefill_ms;
-  double   decode_wall_ms;
-  double   draft_ms;
-  double   verify_ms;
-};
-
-mesh_spec_session_t *mesh_spec_session_create(const struct mesh_spec_session_cfg *cfg);
-int                  mesh_spec_session_generate(mesh_spec_session_t *s,
-                                                const int32_t *prompt_ids, uint32_t n_prompt,
-                                                uint32_t max_new_tokens, float temperature,
-                                                int32_t fixed_k, uint32_t enable_tree,
-                                                const int32_t *eos_ids, uint32_t n_eos,
-                                                int32_t *out_tokens,
-                                                struct mesh_spec_gen_stats *out_stats);
-void                 mesh_spec_session_destroy(mesh_spec_session_t *s);
+typedef struct mesh_ctrl_bcast mesh_ctrl_bcast_t;
+mesh_ctrl_bcast_t *mesh_ctrl_bcast_create(mesh_graph_t *anchor, uint32_t max_bytes);
+int                mesh_ctrl_bcast_step(mesh_ctrl_bcast_t *b, void *buf, uint32_t nbytes);
+void               mesh_ctrl_bcast_destroy(mesh_ctrl_bcast_t *b);
 
 #ifdef __cplusplus
 }

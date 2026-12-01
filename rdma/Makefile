@@ -59,7 +59,7 @@ NCCL_API = ncclMemAlloc ncclMemFree ncclGetVersion ncclGetUniqueId ncclCommInitR
 	  -framework Metal -framework MetalPerformanceShaders -framework Foundation
 .build/libmesh-graph.dylib: mesh-graph.mm mesh-graph.h mesh-simdt.h mesh-simdt-bwd.h mesh-opt.h mesh-graphflow.h mesh-wcodec.h mesh-kvcodec.h $(MESH_H) .build/libmesh.dylib Makefile
 	mkdir -p .build
-	clang++ -O3 -std=c++20 -fobjc-arc -shared -fPIC -o $@ mesh-graph.mm -L.build -lmesh -Wl,-rpath,@loader_path \
+	clang++ -O3 -std=c++20 -fobjc-arc -shared -fPIC -Wl,-install_name,@rpath/libmesh-graph.dylib -o $@ mesh-graph.mm -L.build -lmesh -Wl,-rpath,@loader_path \
 	  -framework Metal -framework MetalPerformanceShaders -framework Foundation
 .build/libmesh-weight-stream.dylib: mesh-weight-stream.c mesh-weight-stream.h $(MESH_H) .build/libmesh.dylib Makefile
 	mkdir -p .build

@@ -10534,217 +10534,149 @@ void mesh_sample_ortho_noise_f32(uint64_t seed, int32_t B, int32_t G, int32_t N,
 }
 
 // ============================================================================
-// GIL-FREE NATIVE C++20 / METAL / /mesh0 SPECULATIVE DECODE SESSION
-//   - Zero Python / Zero GIL / Zero PyTorch allocations in the decode loop
-//   - Single-CB draft_blk + GPU mg_spec_tree_plan + GPU mg_kv_tree_compact + mg_tap_ring_commit
-//   - Zero-TCP /mesh0 one-sided RDMA control broadcast (MgSpecCtrlPage)
-//   - Eliminates redundant per-step CPU mesh_graph_barrier (kGenSlots=4 pipelining)
+// GENERIC LOW-OVERHEAD EXECUTION, EXTERNAL CB COMPOSITION, & /mesh0 CTRL BCAST
+//   Application-agnostic runtime primitives usable by any compiled workload
+//   (LLMs, speculative decoding, Gram-matrix game engines, iterative solvers).
 // ============================================================================
-struct NativeAdaptiveK {
-  uint32_t num_buckets = 0;
-  uint32_t ver_lens[4] = {};      // sorted ascending (e.g. 3, 5, 8)
-  double   ema_verify_ms[4] = {};
-  double   ema_dec_ms = 12.0;
-  double   ema_draft_base_ms = 2.0;
-  double   ema_draft_step_ms = 0.25;
-  double   ema_alpha = 0.65;      // per-token geometric acceptance rate
-  uint32_t obs_count = 0;
-  float    prior_ratio[4] = {1.15f, 1.35f, 1.65f, 2.0f};
-  uint32_t dec_obs = 0;
-  uint32_t ver_obs[4] = {};
-
-  void init(const struct mesh_spec_session_cfg *cfg) {
-    num_buckets = std::min<uint32_t>(cfg->num_buckets, 4u);
-    for (uint32_t i = 0; i < num_buckets; ++i) {
-      ver_lens[i] = cfg->buckets[i].ver_len;
-      prior_ratio[i] = (cfg->ak_verify_ratio[i] > 0.5f) ? cfg->ak_verify_ratio[i] : (1.0f + 0.08f * ver_lens[i]);
-      ema_verify_ms[i] = ema_dec_ms * prior_ratio[i];
-      ver_obs[i] = 0;
+int mesh_graph_run_fast(mesh_graph_t *g, uint32_t step_idx, double *out_ms) {
+  if (!g) return -EINVAL;
+  @autoreleasepool {
+    bind_shared_transient(g);
+    const uint64_t t0 = now_ns();
+    const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
+    id<MTLCommandBuffer> cb = [g->q commandBufferWithUnretainedReferences];
+    id<MTLComputeCommandEncoder> enc = g->use_concurrent
+        ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+        : [cb computeCommandEncoder];
+    encode_ops_into(g, cb, enc, step_idx, g_slot);
+    [enc endEncoding];
+    [cb commit];
+    if (g->world_size > 1) {
+      g->active_until_ns.store(now_ns() + 25000000ull, std::memory_order_release);
+      std::lock_guard<std::mutex> lk(g->worker_mu);
+      g->worker_cv.notify_one();
     }
-    ema_draft_base_ms = (cfg->ak_draft_base_ms > 0.1f) ? cfg->ak_draft_base_ms : 2.0;
-    ema_draft_step_ms = (cfg->ak_draft_step_ms > 0.02f) ? cfg->ak_draft_step_ms : 0.22;
-    ema_alpha = 0.65;
-    obs_count = 0;
-    dec_obs = 0;
-  }
-
-  void reset_seq() {
-    ema_alpha = 0.65;
-    obs_count = 0;
-  }
-
-  double est_verify_ms(uint32_t k) const {
-    if (k == 0) return ema_dec_ms;
-    for (uint32_t i = 0; i < num_buckets; ++i) {
-      if (ver_lens[i] == k + 1u) {
-        return (ver_obs[i] > 0) ? ema_verify_ms[i] : (ema_dec_ms * prior_ratio[i]);
+    [cb waitUntilCompleted];
+    if (g->world_size > 1) {
+      while (g->ret_head.load(std::memory_order_acquire) < g->db_encode_seq.load(std::memory_order_acquire)) {
+        asm volatile("yield");
       }
     }
-    return ema_dec_ms * (1.0 + 0.08 * k);
+    if (out_ms) *out_ms = (now_ns() - t0) * 1e-6;
+    return 0;
   }
+}
 
-  double est_draft_ms(uint32_t k) const {
-    return (k == 0) ? 0.0 : (ema_draft_base_ms + ema_draft_step_ms * k);
-  }
-
-  uint32_t choose_draft_k(uint32_t rem) const {
-    if (num_buckets == 0 || rem <= 1u) return 0u;
-    uint32_t max_k = ver_lens[num_buckets - 1u] - 1u;
-    if (obs_count < 2u) return std::min<uint32_t>(max_k, rem - 1u);
-    double best_rate = 1.0 / std::max(ema_dec_ms, 0.1);
-    uint32_t best_k = 0u;
-    for (uint32_t i = 0; i < num_buckets; ++i) {
-      uint32_t k = ver_lens[i] - 1u;
-      if (k >= rem) continue;
-      // Expected committed tokens = (1 - alpha^(k+1)) / (1 - alpha)
-      double etok = (ema_alpha >= 0.999) ? double(k + 1u)
-                  : ((1.0 - std::pow(ema_alpha, double(k + 1u))) / (1.0 - ema_alpha));
-      double ms = est_draft_ms(k) + est_verify_ms(k);
-      double rate = etok / std::max(ms, 0.1);
-      if (rate > best_rate * 1.02) {
-        best_rate = rate;
-        best_k = k;
-      }
-    }
-    // Always probe at least smallest bucket occasionally if stuck at AR so alpha can recover
-    if (best_k == 0u && (obs_count % 8u == 0u)) {
-      uint32_t k0 = ver_lens[0] - 1u;
-      if (k0 < rem) best_k = k0;
-    }
-    return best_k;
-  }
-
-  uint32_t choose_verify_k(uint32_t k_draft, const float *confs, uint32_t rem) const {
-    if (k_draft == 0u || num_buckets == 0 || rem <= 1u) return 0u;
-    // Exact prefix-product expected tokens E[commit | k] = 1 + sum_{j=0..k-1} prod_{m<=j} p_m
-    double best_rate = 1.0 / std::max(ema_dec_ms, 0.1);
-    uint32_t best_k = 0u;
-    for (uint32_t i = 0; i < num_buckets; ++i) {
-      uint32_t k = ver_lens[i] - 1u;
-      if (k > k_draft || k >= rem) continue;
-      double etok = 1.0;
-      double prod = 1.0;
-      for (uint32_t j = 0; j < k; ++j) {
-        double p = std::clamp<double>(confs[j], 0.01, 0.995);
-        prod *= p;
-        etok += prod;
-      }
-      double rate = etok / std::max(est_verify_ms(k), 0.1);
-      if (rate > best_rate) {
-        best_rate = rate;
-        best_k = k;
-      }
-    }
-    return best_k;
-  }
-
-  void observe(uint32_t k_draft, uint32_t k_verify, uint32_t accepted, double draft_ms, double verify_ms) {
-    const double eta = 0.25;
-    if (k_verify == 0u) {
-      if (dec_obs == 0) ema_dec_ms = verify_ms;
-      else ema_dec_ms = (1.0 - eta) * ema_dec_ms + eta * verify_ms;
-      dec_obs++;
-    } else {
-      for (uint32_t i = 0; i < num_buckets; ++i) {
-        if (ver_lens[i] == k_verify + 1u) {
-          if (ver_obs[i] == 0) ema_verify_ms[i] = verify_ms;
-          else ema_verify_ms[i] = (1.0 - eta) * ema_verify_ms[i] + eta * verify_ms;
-          ver_obs[i]++;
-          break;
-        }
-      }
-      // Update geometric acceptance rate alpha from accepted / trials
-      double trials = double(std::min<uint32_t>(accepted + 1u, k_verify));
-      double emp = double(accepted) / std::max(trials, 1.0);
-      ema_alpha = 0.70 * ema_alpha + 0.30 * emp;
-    }
-    if (k_draft > 0u && draft_ms > 0.05) {
-      double est_base = std::max(0.2, draft_ms - ema_draft_step_ms * k_draft);
-      ema_draft_base_ms = 0.80 * ema_draft_base_ms + 0.20 * est_base;
-    }
-    obs_count++;
-  }
-};
-
-struct mesh_spec_session {
-  static constexpr uint32_t kCtrlSlots = 8u;
-  mesh_spec_session_cfg cfg{};
-  mesh_graph *dec = nullptr;
-  id<MTLDevice> dev = nil;
-  id<MTLCommandQueue> q = nil;
-  id<MTLBuffer> ctrl_buf = nil;      // 256B MgSpecCtrlPage (shared UMA)
-  id<MTLBuffer> tap_ring_buf = nil;  // [n_taps, max_seq_len, hidden_size] BF16 (Rank 0 only)
-  uint32_t bucket_mask = 0u;
-  NativeAdaptiveK ak{};
-
-  // Zero-TCP /mesh0 control broadcast pages (1 page per slot x 8 slots)
-  bool has_mesh0_ctrl = false;
-  uint32_t ctrl_tx_base = MESH_PAGE_NONE;
-  std::vector<uint32_t> ctrl_land[kMaxRanks];
-  uint64_t ctrl_seq = 0;
-};
-
-static inline double run_graph_fast_cb(mesh_graph *g, uint32_t step_idx) {
+int mesh_graph_encode_step(mesh_graph_t *g, void *mtl_cb, void *mtl_enc, uint32_t step_idx) {
+  if (!g || !mtl_cb || !mtl_enc) return -EINVAL;
   bind_shared_transient(g);
-  const uint64_t t0 = now_ns();
   const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
-  id<MTLCommandBuffer> cb = [g->q commandBufferWithUnretainedReferences];
-  id<MTLComputeCommandEncoder> enc = g->use_concurrent
-      ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
-      : [cb computeCommandEncoder];
+  id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)mtl_cb;
+  id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_enc;
   encode_ops_into(g, cb, enc, step_idx, g_slot);
-  [enc endEncoding];
-  [cb commit];
-  if (g->world_size > 1) {
-    g->active_until_ns.store(now_ns() + 25000000ull, std::memory_order_release);
+  return 0;
+}
+
+void mesh_graph_finish_step(mesh_graph_t *g) {
+  if (!g || g->world_size <= 1) return;
+  g->active_until_ns.store(now_ns() + 25000000ull, std::memory_order_release);
+  {
     std::lock_guard<std::mutex> lk(g->worker_mu);
     g->worker_cv.notify_one();
   }
-  [cb waitUntilCompleted];
-  if (g->world_size > 1) {
-    while (g->ret_head.load(std::memory_order_acquire) < g->db_encode_seq.load(std::memory_order_acquire)) {
-      asm volatile("yield");
+  while (g->ret_head.load(std::memory_order_acquire) < g->db_encode_seq.load(std::memory_order_acquire)) {
+    asm volatile("yield");
+  }
+}
+
+int mesh_graph_metal_handles(mesh_graph_t *g, void **out_dev, void **out_queue, uint32_t *out_use_concurrent) {
+  if (!g) return -EINVAL;
+  if (out_dev) *out_dev = (__bridge void *)g->dev;
+  if (out_queue) *out_queue = (__bridge void *)g->q;
+  if (out_use_concurrent) *out_use_concurrent = g->use_concurrent ? 1u : 0u;
+  return 0;
+}
+
+int mesh_graph_rank_info(mesh_graph_t *g, int *out_rank, int *out_world_size) {
+  if (!g) return -EINVAL;
+  if (out_rank) *out_rank = g->rank;
+  if (out_world_size) *out_world_size = g->world_size;
+  return 0;
+}
+
+int mesh_graph_buf_info(mesh_graph_t *g, int32_t buf_id,
+                        void **out_mtl_buf, uint64_t *out_off,
+                        uint64_t *out_nbytes, void **out_host_ptr) {
+  if (!g || buf_id < 0 || static_cast<size_t>(buf_id) >= g->bufs.size()) return -EINVAL;
+  const BufSlot &b = g->bufs[buf_id];
+  if (out_mtl_buf) *out_mtl_buf = (__bridge void *)b.mtl;
+  if (out_off) *out_off = static_cast<uint64_t>(b.off);
+  if (out_nbytes) *out_nbytes = static_cast<uint64_t>(b.nbytes);
+  if (out_host_ptr) *out_host_ptr = b.host_ptr;
+  return 0;
+}
+
+struct mesh_ctrl_bcast {
+  static constexpr uint32_t kSlots = 8u;
+  mesh_graph *anchor = nullptr;
+  uint32_t max_bytes = 0;
+  bool active = false;
+  uint32_t tx_base = MESH_PAGE_NONE;
+  std::vector<uint32_t> land[kMaxRanks];
+  uint64_t seq = 0;
+};
+
+mesh_ctrl_bcast_t *mesh_ctrl_bcast_create(mesh_graph_t *anchor, uint32_t max_bytes) {
+  if (!anchor || max_bytes == 0u || max_bytes > MESH_PAGE_BYTES) return nullptr;
+  auto *b = new mesh_ctrl_bcast();
+  b->anchor = anchor;
+  b->max_bytes = max_bytes;
+  if (anchor->world_size > 1 && anchor->attached) {
+    const uint32_t n_slots = mesh_ctrl_bcast::kSlots;
+    if (anchor->rank == 0) {
+      void *tx_base = nullptr;
+      if (mesh_alloc_contiguous(&anchor->ctx, n_slots, nullptr, &tx_base) != 0) { delete b; return nullptr; }
+      b->tx_base = mesh0_page_index(&anchor->ctx, tx_base);
     }
+    std::vector<uint32_t> my_land(n_slots, 0);
+    if (mesh_alloc(&anchor->ctx, n_slots, 0, my_land.data(), nullptr) != 0) { delete b; return nullptr; }
+    mesh_clear_indices(&anchor->ctx, my_land.data(), n_slots);
+    std::vector<uint32_t> gathered(static_cast<size_t>(anchor->world_size) * n_slots, 0);
+    if (mesh0_allgather(anchor, my_land.data(), gathered.data(), n_slots * sizeof(uint32_t)) != 0) { delete b; return nullptr; }
+    for (int r = 0; r < anchor->world_size; ++r) {
+      const uint32_t *base = gathered.data() + static_cast<size_t>(r) * n_slots;
+      b->land[r].assign(base, base + n_slots);
+    }
+    b->active = true;
   }
-  return (now_ns() - t0) * 1e-6;
+  return b;
 }
 
-static inline int32_t bf16_argmax_cpu(const uint16_t *logits, uint32_t V) {
-  float best_v = -INFINITY;
-  int32_t best_i = 0;
-  for (uint32_t i = 0; i < V; ++i) {
-    uint32_t bits = static_cast<uint32_t>(logits[i]) << 16;
-    float f;
-    memcpy(&f, &bits, 4);
-    if (f > best_v) { best_v = f; best_i = static_cast<int32_t>(i); }
-  }
-  return best_i;
-}
-
-static inline void mesh0_bcast_ctrl(mesh_spec_session *s, MgSpecCtrlPage *page) {
-  mesh_graph *g = s->dec;
-  if (!s->has_mesh0_ctrl || g->world_size <= 1) return;
-  const uint32_t slot = static_cast<uint32_t>((s->ctrl_seq++) % mesh_spec_session::kCtrlSlots);
+int mesh_ctrl_bcast_step(mesh_ctrl_bcast_t *b, void *buf, uint32_t nbytes) {
+  if (!b || !buf || nbytes == 0u || nbytes > b->max_bytes) return -EINVAL;
+  mesh_graph *g = b->anchor;
+  if (!b->active || !g || g->world_size <= 1) return 0;
+  const uint32_t slot = static_cast<uint32_t>((b->seq++) % mesh_ctrl_bcast::kSlots);
   const uint32_t me = static_cast<uint32_t>(g->rank);
   const uint32_t nr = static_cast<uint32_t>(g->world_size);
   if (me == 0u) {
-    const uint32_t tx_pg = s->ctrl_tx_base + slot;
+    const uint32_t tx_pg = b->tx_base + slot;
     void *tx_ptr = static_cast<uint8_t *>([g->arena_buf contents]) + g->arena_bias + static_cast<size_t>(tx_pg) * MESH_PAGE_BYTES;
-    memcpy(tx_ptr, page, sizeof(MgSpecCtrlPage));
+    memcpy(tx_ptr, buf, nbytes);
     std::atomic_thread_fence(std::memory_order_release);
     struct mesh_xfer xfers[kMaxRanks];
     uint32_t nx = 0;
     for (uint32_t r = 1u; r < nr; ++r) {
       xfers[nx++] = mesh_xfer{
           .src_page = tx_pg,
-          .bytes = sizeof(MgSpecCtrlPage),
+          .bytes = nbytes,
           .dst_node = g->nodes[r],
-          .dst_index = s->ctrl_land[r][slot],
+          .dst_index = b->land[r][slot],
       };
     }
     mesh_write(&g->ctx, xfers, nx);
   } else {
-    const uint32_t idx = s->ctrl_land[me][slot];
+    const uint32_t idx = b->land[me][slot];
     struct mesh_entry_info entry{};
     for (;;) {
       mesh_entry(&g->ctx, idx, &entry);
@@ -10752,491 +10684,24 @@ static inline void mesh0_bcast_ctrl(mesh_spec_session *s, MgSpecCtrlPage *page) 
       asm volatile("yield");
     }
     std::atomic_thread_fence(std::memory_order_acquire);
-    memcpy(page, entry.data, sizeof(MgSpecCtrlPage));
+    memcpy(buf, entry.data, nbytes);
     mesh_clear_indices(&g->ctx, &idx, 1u);
   }
+  return 0;
 }
 
-static inline void spec_flush_taps(mesh_spec_session *s, uint32_t start_pos, uint32_t end_pos) {
-  if (!s->cfg.cg_draft_ctx1 || end_pos <= start_pos) return;
-  const uint32_t n_taps = s->cfg.n_taps;
-  const uint32_t H = s->cfg.hidden_size;
-  const uint32_t ring_cap = s->cfg.max_seq_len;
-  const uint16_t *ring_ptr = static_cast<const uint16_t *>([s->tap_ring_buf contents]);
-  uint32_t cur = start_pos;
-  const uint32_t chunk = (s->cfg.cg_draft_ctxc && s->cfg.draft_ctx_chunk > 1u) ? s->cfg.draft_ctx_chunk : 0u;
-  while (chunk > 1u && (cur + chunk) <= end_pos) {
-    mesh_graph *cg = s->cfg.cg_draft_ctxc;
-    uint16_t *dst = static_cast<uint16_t *>(cg->bufs[s->cfg.ctxc_buf_taps].host_ptr);
-    for (uint32_t tp = 0; tp < n_taps; ++tp) {
-      const uint16_t *src = ring_ptr + (static_cast<size_t>(tp) * ring_cap + cur) * H;
-      memcpy(dst + static_cast<size_t>(tp) * chunk * H, src, static_cast<size_t>(chunk) * H * sizeof(uint16_t));
+void mesh_ctrl_bcast_destroy(mesh_ctrl_bcast_t *b) {
+  if (!b) return;
+  if (b->active && b->anchor && b->anchor->attached) {
+    if (b->tx_base != MESH_PAGE_NONE) {
+      for (uint32_t k = 0; k < mesh_ctrl_bcast::kSlots; ++k) mesh_release(&b->anchor->ctx, b->tx_base + k);
     }
-    *static_cast<int32_t *>(cg->bufs[s->cfg.ctxc_buf_pos].host_ptr) = static_cast<int32_t>(cur);
-    run_graph_fast_cb(cg, 0);
-    // ctx_chunk_step output[0] is already the last token's f_rnn [1, H] at offset 0!
-    if (s->cfg.cg_draft_blk && s->cfg.ctxc_buf_f_rnn >= 0 && s->cfg.blk_buf_f_rnn >= 0) {
-      memcpy(s->cfg.cg_draft_blk->bufs[s->cfg.blk_buf_f_rnn].host_ptr,
-             cg->bufs[s->cfg.ctxc_buf_f_rnn].host_ptr, static_cast<size_t>(H) * sizeof(uint16_t));
+    if (!b->land[b->anchor->rank].empty()) {
+      mesh_clear_indices(&b->anchor->ctx, b->land[b->anchor->rank].data(), static_cast<uint32_t>(b->land[b->anchor->rank].size()));
+      mesh_free_indices(&b->anchor->ctx, b->land[b->anchor->rank].data(), static_cast<uint32_t>(b->land[b->anchor->rank].size()));
     }
-    cur += chunk;
   }
-  while (cur < end_pos) {
-    mesh_graph *cg = s->cfg.cg_draft_ctx1;
-    uint16_t *dst = static_cast<uint16_t *>(cg->bufs[s->cfg.ctx1_buf_taps].host_ptr);
-    for (uint32_t tp = 0; tp < n_taps; ++tp) {
-      const uint16_t *src = ring_ptr + (static_cast<size_t>(tp) * ring_cap + cur) * H;
-      memcpy(dst + static_cast<size_t>(tp) * H, src, static_cast<size_t>(H) * sizeof(uint16_t));
-    }
-    *static_cast<int32_t *>(cg->bufs[s->cfg.ctx1_buf_pos].host_ptr) = static_cast<int32_t>(cur);
-    run_graph_fast_cb(cg, 0);
-    if (s->cfg.cg_draft_blk && s->cfg.ctx1_buf_f_rnn >= 0 && s->cfg.blk_buf_f_rnn >= 0) {
-      memcpy(s->cfg.cg_draft_blk->bufs[s->cfg.blk_buf_f_rnn].host_ptr,
-             cg->bufs[s->cfg.ctx1_buf_f_rnn].host_ptr, static_cast<size_t>(H) * sizeof(uint16_t));
-    }
-    cur++;
-  }
-}
-
-mesh_spec_session_t *mesh_spec_session_create(const struct mesh_spec_session_cfg *cfg) {
-  if (!cfg || !cfg->cg_dec) return nullptr;
-  @autoreleasepool {
-    auto *s = new mesh_spec_session();
-    s->cfg = *cfg;
-    s->dec = cfg->cg_dec;
-    s->dev = s->dec->dev;
-    s->q = s->dec->q;
-    // Sort buckets ascending by ver_len
-    std::sort(s->cfg.buckets, s->cfg.buckets + std::min<uint32_t>(s->cfg.num_buckets, 4u),
-              [](const mesh_spec_bucket_desc &a, const mesh_spec_bucket_desc &b) { return a.ver_len < b.ver_len; });
-    s->bucket_mask = 0u;
-    for (uint32_t i = 0; i < std::min<uint32_t>(s->cfg.num_buckets, 4u); ++i) {
-      if (s->cfg.buckets[i].ver_len < 32u) s->bucket_mask |= (1u << s->cfg.buckets[i].ver_len);
-    }
-    s->ak.init(&s->cfg);
-    s->ctrl_buf = [s->dev newBufferWithLength:sizeof(MgSpecCtrlPage) options:MTLResourceStorageModeShared];
-    memset([s->ctrl_buf contents], 0, sizeof(MgSpecCtrlPage));
-    if (s->dec->rank == 0 && s->cfg.n_taps > 0 && s->cfg.max_seq_len > 0 && s->cfg.hidden_size > 0) {
-      const size_t ring_bytes = static_cast<size_t>(s->cfg.n_taps) * s->cfg.max_seq_len * s->cfg.hidden_size * sizeof(uint16_t);
-      s->tap_ring_buf = [s->dev newBufferWithLength:ring_bytes options:MTLResourceStorageModeShared];
-    }
-    // Pre-compile GPU reactive controller PSOs
-    if (!get_pso(s->dec, s->dec->lib_kvcodec, "mg_spec_tree_plan") ||
-        !get_pso(s->dec, s->dec->lib_kvcodec, "mg_kv_tree_compact") ||
-        !get_pso(s->dec, s->dec->lib_kvcodec, "mg_tap_ring_commit")) {
-      delete s;
-      return nullptr;
-    }
-    // Allocate Zero-TCP /mesh0 control broadcast pages across all ranks
-    if (s->dec->world_size > 1 && s->dec->attached) {
-      const uint32_t n_slots = mesh_spec_session::kCtrlSlots;
-      if (s->dec->rank == 0) {
-        void *tx_base = nullptr;
-        if (mesh_alloc_contiguous(&s->dec->ctx, n_slots, nullptr, &tx_base) != 0) { delete s; return nullptr; }
-        s->ctrl_tx_base = mesh0_page_index(&s->dec->ctx, tx_base);
-      }
-      std::vector<uint32_t> my_land(n_slots, 0);
-      if (mesh_alloc(&s->dec->ctx, n_slots, 0, my_land.data(), nullptr) != 0) { delete s; return nullptr; }
-      mesh_clear_indices(&s->dec->ctx, my_land.data(), n_slots);
-      std::vector<uint32_t> gathered(static_cast<size_t>(s->dec->world_size) * n_slots, 0);
-      if (mesh0_allgather(s->dec, my_land.data(), gathered.data(), n_slots * sizeof(uint32_t)) != 0) { delete s; return nullptr; }
-      for (int r = 0; r < s->dec->world_size; ++r) {
-        const uint32_t *base = gathered.data() + static_cast<size_t>(r) * n_slots;
-        s->ctrl_land[r].assign(base, base + n_slots);
-      }
-      s->has_mesh0_ctrl = true;
-    }
-    return s;
-  }
-}
-
-void mesh_spec_session_destroy(mesh_spec_session_t *s) {
-  if (!s) return;
-  @autoreleasepool {
-    if (s->has_mesh0_ctrl && s->dec && s->dec->attached) {
-      if (s->ctrl_tx_base != MESH_PAGE_NONE) {
-        for (uint32_t k = 0; k < mesh_spec_session::kCtrlSlots; ++k) mesh_release(&s->dec->ctx, s->ctrl_tx_base + k);
-      }
-      if (!s->ctrl_land[s->dec->rank].empty()) {
-        mesh_clear_indices(&s->dec->ctx, s->ctrl_land[s->dec->rank].data(), static_cast<uint32_t>(s->ctrl_land[s->dec->rank].size()));
-        mesh_free_indices(&s->dec->ctx, s->ctrl_land[s->dec->rank].data(), static_cast<uint32_t>(s->ctrl_land[s->dec->rank].size()));
-      }
-    }
-    delete s;
-  }
-}
-
-int mesh_spec_session_generate(mesh_spec_session_t *s,
-                               const int32_t *prompt_ids, uint32_t n_prompt,
-                               uint32_t max_new_tokens, float temperature,
-                               int32_t fixed_k, uint32_t enable_tree,
-                               const int32_t *eos_ids, uint32_t n_eos,
-                               int32_t *out_tokens,
-                               struct mesh_spec_gen_stats *out_stats) {
-  if (!s || !prompt_ids || n_prompt == 0u || max_new_tokens == 0u) return -EINVAL;
-  @autoreleasepool {
-    mesh_graph *dec = s->dec;
-    const int rank = dec->rank;
-    const int world = dec->world_size;
-
-    // 1. Reset target sconv states + draft KV caches (zero Python!)
-    auto zero_buf = [](mesh_graph *g, int32_t bid) {
-      if (g && bid >= 0 && static_cast<size_t>(bid) < g->bufs.size() && g->bufs[bid].host_ptr) {
-        memset(g->bufs[bid].host_ptr, 0, static_cast<size_t>(g->bufs[bid].nbytes));
-      }
-    };
-    zero_buf(dec, s->cfg.dec_buf_k_conv);
-    zero_buf(dec, s->cfg.dec_buf_v_conv);
-    zero_buf(dec, s->cfg.dec_buf_attn_conv);
-    zero_buf(dec, s->cfg.dec_buf_mlp_conv);
-    if (rank == 0 && s->cfg.cg_draft_ctx1) {
-      zero_buf(s->cfg.cg_draft_ctx1, s->cfg.draft_ctx_k_global);
-      zero_buf(s->cfg.cg_draft_ctx1, s->cfg.draft_ctx_v_global);
-      zero_buf(s->cfg.cg_draft_ctx1, s->cfg.draft_ctx_k_local);
-      zero_buf(s->cfg.cg_draft_ctx1, s->cfg.draft_ctx_v_local);
-      s->ak.reset_seq();
-    }
-
-    auto is_eos = [&](int32_t tok) -> bool {
-      for (uint32_t i = 0; i < n_eos; ++i) if (eos_ids[i] == tok) return true;
-      return false;
-    };
-
-    // 2. Prefill all prompt tokens in lockstep over /mesh0 (zero Python, zero per-step barrier!)
-    const uint64_t t_pre0 = now_ns();
-    for (uint32_t p = 0; p < n_prompt; ++p) {
-      *static_cast<int32_t *>(dec->bufs[s->cfg.dec_buf_tok].host_ptr) = prompt_ids[p];
-      *static_cast<int64_t *>(dec->bufs[s->cfg.dec_buf_slot_mapping].host_ptr) = static_cast<int64_t>(p);
-      *static_cast<int32_t *>(dec->bufs[s->cfg.dec_buf_seq_lens].host_ptr) = static_cast<int32_t>(p + 1u);
-      run_graph_fast_cb(dec, 0);
-      if (rank == 0 && s->tap_ring_buf && s->cfg.dec_buf_out_taps >= 0) {
-        const uint16_t *t_src = static_cast<const uint16_t *>(dec->bufs[s->cfg.dec_buf_out_taps].host_ptr);
-        uint16_t *ring_ptr = static_cast<uint16_t *>([s->tap_ring_buf contents]);
-        for (uint32_t tp = 0; tp < s->cfg.n_taps; ++tp) {
-          memcpy(ring_ptr + (static_cast<size_t>(tp) * s->cfg.max_seq_len + p) * s->cfg.hidden_size,
-                 t_src + static_cast<size_t>(tp) * s->cfg.hidden_size,
-                 static_cast<size_t>(s->cfg.hidden_size) * sizeof(uint16_t));
-        }
-      }
-    }
-    const double prefill_ms = (now_ns() - t_pre0) * 1e-6;
-
-    // 3. Rank 0 ingests prompt taps into drafter KV cache & picks first token
-    uint32_t n_gen = 0u;
-    int32_t anchor_tok = 0;
-    uint32_t pos = n_prompt;
-    uint32_t pending_start = n_prompt;
-    uint32_t pending_end = n_prompt;
-    bool hit_eos = false;
-
-    if (rank == 0) {
-      const uint16_t *lg0 = static_cast<const uint16_t *>(dec->bufs[s->cfg.dec_buf_out_logits].host_ptr);
-      anchor_tok = bf16_argmax_cpu(lg0, s->cfg.vocab_size);
-      if (out_tokens) out_tokens[0] = anchor_tok;
-      n_gen = 1u;
-      hit_eos = is_eos(anchor_tok);
-      if (!hit_eos && n_gen < max_new_tokens && s->cfg.cg_draft_ctx1) {
-        spec_flush_taps(s, 0u, n_prompt);
-      }
-    }
-
-    const uint64_t t_gen0 = now_ns();
-    double total_draft_ms = 0.0;
-    double total_verify_ms = 0.0;
-    uint32_t verify_steps = 0u;
-    uint32_t total_accepted = 0u;
-    uint32_t tree_steps = 0u;
-    uint32_t tree_branch_wins = 0u;
-    MgSpecCtrlPage *ctrl = static_cast<MgSpecCtrlPage *>([s->ctrl_buf contents]);
-
-    if (rank == 0 && (hit_eos || n_gen >= max_new_tokens)) {
-      if (world > 1) {
-        memset(ctrl, 0, sizeof(MgSpecCtrlPage));
-        ctrl->done = 1;
-        mesh0_bcast_ctrl(s, ctrl);
-      }
-    } else {
-      for (;;) {
-        uint32_t k_draft = 0u;
-        double step_draft_ms = 0.0;
-
-        if (rank == 0) {
-          const uint32_t rem = max_new_tokens - n_gen;
-          if (fixed_k >= 0) {
-            if (fixed_k == 0 || s->cfg.num_buckets == 0) {
-              k_draft = 0u;
-            } else {
-              uint32_t fk = static_cast<uint32_t>(fixed_k);
-              bool found = false;
-              for (uint32_t i = 0; i < s->cfg.num_buckets; ++i) {
-                if (s->cfg.buckets[i].ver_len == fk + 1u) { found = true; break; }
-              }
-              k_draft = found ? fk : (s->cfg.buckets[s->cfg.num_buckets - 1u].ver_len - 1u);
-            }
-          } else {
-            k_draft = s->ak.choose_draft_k(rem);
-          }
-
-          if (k_draft > 0u && s->cfg.cg_draft_blk) {
-            const uint64_t td0 = now_ns();
-            if (pending_end > pending_start) {
-              spec_flush_taps(s, pending_start, pending_end);
-              pending_start = pending_end;
-            }
-            const uint64_t td_prop = now_ns();
-            mesh_graph *blk = s->cfg.cg_draft_blk;
-            *static_cast<int32_t *>(blk->bufs[s->cfg.blk_buf_anchor_tok].host_ptr) = anchor_tok;
-            *static_cast<int32_t *>(blk->bufs[s->cfg.blk_buf_pos].host_ptr) = static_cast<int32_t>(pos);
-            *static_cast<int32_t *>(blk->bufs[s->cfg.blk_buf_kv_end_pos].host_ptr) = static_cast<int32_t>(pos + s->cfg.draft_k_max);
-            if (s->cfg.blk_buf_active_k >= 0) {
-              *static_cast<int32_t *>(blk->bufs[s->cfg.blk_buf_active_k].host_ptr) = static_cast<int32_t>(k_draft);
-            }
-            if (s->cfg.blk_buf_temp >= 0) {
-              *static_cast<float *>(blk->bufs[s->cfg.blk_buf_temp].host_ptr) = std::max(0.0f, temperature);
-            }
-
-            // Single-CB draft_blk + GPU Adaptive-K choose_verify_k + GPU mg_spec_tree_plan (ZERO second CB!)
-            bind_shared_transient(blk);
-            const uint32_t g_slot = static_cast<uint32_t>((blk->step_gen++) % kGenSlots);
-            id<MTLCommandBuffer> dcb = [blk->q commandBufferWithUnretainedReferences];
-            id<MTLComputeCommandEncoder> denc = blk->use_concurrent
-                ? [dcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
-                : [dcb computeCommandEncoder];
-            encode_ops_into(blk, dcb, denc, 0, g_slot);
-            if (blk->use_concurrent) [denc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            MgSpecTreePlanDesc tpd{};
-            tpd.anchor_tok = anchor_tok;
-            tpd.pos = static_cast<int32_t>(pos);
-            tpd.b_lanes = s->cfg.draft_tree_lanes;
-            tpd.k_max = s->cfg.draft_k_max;
-            tpd.k_draft = k_draft;
-            tpd.k_verify_lin = (fixed_k >= 0) ? static_cast<int32_t>(k_draft) : -1;
-            tpd.rem = rem;
-            tpd.bucket_mask = s->bucket_mask;
-            tpd.enable_tree = enable_tree ? 1u : 0u;
-            tpd.use_in_cb = 1u;
-            tpd.temperature = std::max(0.0f, temperature);
-            tpd.branch_p1_thresh = 0.85f;
-            tpd.branch_p2_min = 0.08f;
-            tpd.flat_p12_thresh = 0.88f;
-            tpd.ema_dec_ms = static_cast<float>(s->ak.ema_dec_ms);
-            tpd.num_buckets = s->ak.num_buckets;
-            for (uint32_t bi = 0; bi < s->ak.num_buckets && bi < 4u; ++bi) {
-              tpd.bucket_vl[bi] = s->ak.ver_lens[bi];
-              tpd.bucket_ver_ms[bi] = static_cast<float>(s->ak.est_verify_ms(s->ak.ver_lens[bi] - 1u));
-            }
-            const BufSlot &btoks = blk->bufs[s->cfg.blk_buf_out_toks];
-            const BufSlot &btop8 = blk->bufs[s->cfg.blk_buf_out_top8];
-            const BufSlot &bprobs = blk->bufs[s->cfg.blk_buf_out_probs];
-            [denc setComputePipelineState:get_pso(dec, dec->lib_kvcodec, "mg_spec_tree_plan")];
-            [denc setBuffer:btoks.mtl offset:btoks.off atIndex:0];
-            [denc setBuffer:btop8.mtl offset:btop8.off atIndex:1];
-            [denc setBuffer:bprobs.mtl offset:bprobs.off atIndex:2];
-            [denc setBuffer:s->ctrl_buf offset:0 atIndex:3];
-            [denc setBytes:&tpd length:sizeof(tpd) atIndex:4];
-            [denc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-            [denc endEncoding];
-            [dcb commit];
-            [dcb waitUntilCompleted];
-            step_draft_ms = (now_ns() - td_prop) * 1e-6;
-            total_draft_ms += (now_ns() - td0) * 1e-6;
-            if ((ctrl->flags & 2u) != 0u) tree_steps++;
-          } else {
-            memset(ctrl, 0, sizeof(MgSpecCtrlPage));
-            ctrl->done = 0;
-            ctrl->pos = static_cast<int32_t>(pos);
-            ctrl->step_ver_len = 1;
-            ctrl->k_verify = 0;
-            ctrl->block_toks[0] = anchor_tok;
-            ctrl->temperature = std::max(0.0f, temperature);
-          }
-
-          if (world > 1) mesh0_bcast_ctrl(s, ctrl);
-        } else {
-          mesh0_bcast_ctrl(s, ctrl);
-          if (ctrl->done != 0) break;
-        }
-
-        // Choreographic verify (IDENTICAL on ALL ranks 0..W-1!)
-        const uint32_t step_pos = static_cast<uint32_t>(ctrl->pos);
-        const uint32_t step_vl = static_cast<uint32_t>(ctrl->step_ver_len);
-        const bool is_tree = (ctrl->flags & 2u) != 0u;
-        uint32_t accepted = 0u;
-        int32_t bonus_tok = 0;
-        int32_t acc_slots[8] = {0, 1, 2, 3, 4, 5, 6, 7};
-        double ms_v = 0.0;
-
-        if (step_vl <= 1u) {
-          *static_cast<int32_t *>(dec->bufs[s->cfg.dec_buf_tok].host_ptr) = ctrl->block_toks[0];
-          *static_cast<int64_t *>(dec->bufs[s->cfg.dec_buf_slot_mapping].host_ptr) = static_cast<int64_t>(step_pos);
-          *static_cast<int32_t *>(dec->bufs[s->cfg.dec_buf_seq_lens].host_ptr) = static_cast<int32_t>(step_pos + 1u);
-          ms_v = run_graph_fast_cb(dec, 0);
-          if (rank == 0) {
-            const uint16_t *lg = static_cast<const uint16_t *>(dec->bufs[s->cfg.dec_buf_out_logits].host_ptr);
-            bonus_tok = bf16_argmax_cpu(lg, s->cfg.vocab_size);
-            accepted = 0u;
-            acc_slots[0] = 0;
-            // Commit 1 tap into tap_ring directly
-            if (s->tap_ring_buf && s->cfg.dec_buf_out_taps >= 0) {
-              const uint16_t *t_src = static_cast<const uint16_t *>(dec->bufs[s->cfg.dec_buf_out_taps].host_ptr);
-              uint16_t *ring_ptr = static_cast<uint16_t *>([s->tap_ring_buf contents]);
-              for (uint32_t tp = 0; tp < s->cfg.n_taps; ++tp) {
-                memcpy(ring_ptr + (static_cast<size_t>(tp) * s->cfg.max_seq_len + step_pos) * s->cfg.hidden_size,
-                       t_src + static_cast<size_t>(tp) * s->cfg.hidden_size,
-                       static_cast<size_t>(s->cfg.hidden_size) * sizeof(uint16_t));
-              }
-            }
-          }
-        } else {
-          // Find matching verify bucket
-          const mesh_spec_bucket_desc *bk = nullptr;
-          for (uint32_t i = 0; i < s->cfg.num_buckets; ++i) {
-            if (s->cfg.buckets[i].ver_len == step_vl) { bk = &s->cfg.buckets[i]; break; }
-          }
-          if (!bk || !bk->cg_ver) return -EINVAL;
-          mesh_graph *cg_ver = bk->cg_ver;
-
-          int32_t *tok_p = static_cast<int32_t *>(cg_ver->bufs[bk->buf_tok].host_ptr);
-          int64_t *sm_p = static_cast<int64_t *>(cg_ver->bufs[bk->buf_slot_mapping].host_ptr);
-          for (uint32_t i = 0; i < step_vl; ++i) {
-            tok_p[i] = ctrl->block_toks[i];
-            sm_p[i] = static_cast<int64_t>(step_pos + i);
-          }
-          *static_cast<int32_t *>(cg_ver->bufs[bk->buf_seq_lens].host_ptr) = static_cast<int32_t>(step_pos + step_vl);
-          if (bk->buf_q_positions >= 0) {
-            int32_t *qp_p = static_cast<int32_t *>(cg_ver->bufs[bk->buf_q_positions].host_ptr);
-            for (uint32_t i = 0; i < step_vl; ++i) {
-              qp_p[i] = static_cast<int32_t>(step_pos + (is_tree ? static_cast<uint32_t>(ctrl->tree_depths[i]) : i));
-            }
-            qp_p[step_vl] = is_tree ? static_cast<int32_t>(ctrl->tree_mask_lo) : 0;
-            qp_p[step_vl + 1u] = is_tree ? static_cast<int32_t>(ctrl->tree_mask_hi) : 0;
-          }
-          if (bk->buf_tree_parent >= 0) {
-            int32_t *tp_p = static_cast<int32_t *>(cg_ver->bufs[bk->buf_tree_parent].host_ptr);
-            for (uint32_t i = 0; i < step_vl; ++i) tp_p[i] = is_tree ? ctrl->tree_parent[i] : (static_cast<int32_t>(i) - 1);
-          }
-          if (bk->buf_pos >= 0) *static_cast<int32_t *>(cg_ver->bufs[bk->buf_pos].host_ptr) = static_cast<int32_t>(step_pos);
-          if (bk->buf_anchor_pos >= 0) *static_cast<int32_t *>(cg_ver->bufs[bk->buf_anchor_pos].host_ptr) = static_cast<int32_t>(step_pos);
-          if (bk->buf_temp >= 0) *static_cast<float *>(cg_ver->bufs[bk->buf_temp].host_ptr) = std::max(0.0f, ctrl->temperature);
-          if (bk->buf_draft_probs >= 0) {
-            float *dp_p = static_cast<float *>(cg_ver->bufs[bk->buf_draft_probs].host_ptr);
-            for (uint32_t i = 0; i < step_vl; ++i) dp_p[i] = ctrl->draft_probs[i];
-          }
-
-          ms_v = run_graph_fast_cb(cg_ver, 0);
-
-          const int32_t *st_p = static_cast<const int32_t *>(cg_ver->bufs[bk->buf_stats].host_ptr);
-          accepted = static_cast<uint32_t>(std::max<int32_t>(0, st_p[0]));
-          bonus_tok = st_p[1];
-          const int32_t *as_p = static_cast<const int32_t *>(cg_ver->bufs[bk->buf_out_acc_slots].host_ptr);
-          bool non_linear = false;
-          for (uint32_t j = 0; j <= accepted && j < 8u; ++j) {
-            acc_slots[j] = as_p[j];
-            if (acc_slots[j] != static_cast<int32_t>(j)) non_linear = true;
-          }
-
-          // GPU in-place KV compaction (on ALL ranks' local KV shards!) + GPU tap_ring commit (on Rank 0)
-          const bool need_kv_comp = (is_tree && non_linear && s->cfg.dec_buf_kv_pools >= 0);
-          const bool need_tap_gpu = (rank == 0 && s->tap_ring_buf && bk->buf_out_taps >= 0);
-          if (need_kv_comp || need_tap_gpu) {
-            if (need_kv_comp && rank == 0) tree_branch_wins++;
-            id<MTLCommandBuffer> ccb = [s->q commandBufferWithUnretainedReferences];
-            id<MTLComputeCommandEncoder> cenc = [ccb computeCommandEncoder];
-            if (need_kv_comp) {
-              const BufSlot &bkv = dec->bufs[s->cfg.dec_buf_kv_pools];
-              const uint32_t stride_slot = s->cfg.head_dim * 2u;
-              const uint32_t page_bytes = s->cfg.page_size * s->cfg.n_kv_local * stride_slot;
-              const uint32_t side_bytes = static_cast<uint32_t>((bkv.nbytes / std::max<uint32_t>(1u, s->cfg.num_visits)) / 2u);
-              MgKvTreeCompactDesc kd{};
-              kd.num_visits = s->cfg.num_visits;
-              kd.page_size = s->cfg.page_size;
-              kd.n_kv_local = s->cfg.n_kv_local;
-              kd.stride_slot_bytes = stride_slot;
-              kd.page_bytes = page_bytes;
-              kd.side_bytes = side_bytes;
-              kd.pos = step_pos;
-              kd.n_acc_plus_1 = accepted + 1u;
-              for (uint32_t j = 0; j < 8u; ++j) kd.acc_slots[j] = acc_slots[j];
-              [cenc setComputePipelineState:get_pso(dec, dec->lib_kvcodec, "mg_kv_tree_compact")];
-              [cenc setBuffer:bkv.mtl offset:bkv.off atIndex:0];
-              [cenc setBytes:&kd length:sizeof(kd) atIndex:1];
-              const NSUInteger wx = stride_slot / 4u;
-              [cenc dispatchThreads:MTLSizeMake(wx, s->cfg.n_kv_local * 2u, s->cfg.num_visits)
-                  threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(wx, 64u), 1, 1)];
-            }
-            if (need_tap_gpu) {
-              const BufSlot &btap = cg_ver->bufs[bk->buf_out_taps];
-              MgTapRingCommitDesc td{};
-              td.n_taps = s->cfg.n_taps;
-              td.ver_len = step_vl;
-              td.hidden_size = s->cfg.hidden_size;
-              td.ring_cap = s->cfg.max_seq_len;
-              td.dst_pos = step_pos;
-              td.n_commit = accepted + 1u;
-              for (uint32_t j = 0; j < 8u; ++j) td.acc_slots[j] = acc_slots[j];
-              [cenc setComputePipelineState:get_pso(dec, dec->lib_kvcodec, "mg_tap_ring_commit")];
-              [cenc setBuffer:btap.mtl offset:btap.off atIndex:0];
-              [cenc setBuffer:s->tap_ring_buf offset:0 atIndex:1];
-              [cenc setBytes:&td length:sizeof(td) atIndex:2];
-              [cenc dispatchThreads:MTLSizeMake(s->cfg.hidden_size, accepted + 1u, s->cfg.n_taps)
-                  threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(s->cfg.hidden_size, 256u), 1, 1)];
-            }
-            [cenc endEncoding];
-            [ccb commit];
-            [ccb waitUntilCompleted];
-          }
-        }
-
-        total_verify_ms += ms_v;
-        verify_steps++;
-
-        if (rank == 0) {
-          s->ak.observe(k_draft, static_cast<uint32_t>(ctrl->k_verify), accepted, step_draft_ms, ms_v);
-          const uint32_t n_commit = accepted + 1u;
-          if (pending_start == pending_end) pending_start = step_pos;
-          pending_end = step_pos + n_commit;
-          for (uint32_t j = 1u; j <= accepted; ++j) {
-            if (n_gen >= max_new_tokens) break;
-            const int32_t tid = ctrl->block_toks[acc_slots[j]];
-            if (out_tokens) out_tokens[n_gen] = tid;
-            n_gen++;
-            if (is_eos(tid)) { hit_eos = true; break; }
-          }
-          if (!hit_eos && n_gen < max_new_tokens) {
-            if (out_tokens) out_tokens[n_gen] = bonus_tok;
-            n_gen++;
-            if (is_eos(bonus_tok)) hit_eos = true;
-          }
-          total_accepted += accepted;
-          pos = step_pos + n_commit;
-          anchor_tok = bonus_tok;
-          if (hit_eos || n_gen >= max_new_tokens) {
-            if (world > 1) {
-              memset(ctrl, 0, sizeof(MgSpecCtrlPage));
-              ctrl->done = 1;
-              mesh0_bcast_ctrl(s, ctrl);
-            }
-            break;
-          }
-        }
-      }
-    }
-
-    const double decode_wall_ms = (now_ns() - t_gen0) * 1e-6;
-    if (out_stats) {
-      out_stats->num_generated = n_gen;
-      out_stats->verify_steps = verify_steps;
-      out_stats->total_accepted = total_accepted;
-      out_stats->tree_steps = tree_steps;
-      out_stats->tree_branch_wins = tree_branch_wins;
-      out_stats->finish_reason = hit_eos ? 1u : 0u;
-      out_stats->prefill_ms = prefill_ms;
-      out_stats->decode_wall_ms = decode_wall_ms;
-      out_stats->draft_ms = total_draft_ms;
-      out_stats->verify_ms = total_verify_ms;
-    }
-    return 0;
-  }
+  delete b;
 }
 
 } // extern "C"

@@ -3468,10 +3468,49 @@ class Inkling2SpeculativeRunner:
         ):
             self._init_native_session(bw_model)
 
+    @staticmethod
+    def _load_inkling2_spec_lib() -> Any | None:
+        env_p = os.environ.get("INKLING2_SPEC_LIB", "").strip()
+        repo_root = Path(__file__).resolve().parents[2]
+        cands = [
+            Path(env_p) if env_p else None,
+            repo_root.parent / "metal-microbench" / "server" / "libinkling2-spec.dylib",
+            Path.home() / "metal-microbench" / "server" / "libinkling2-spec.dylib",
+        ]
+        for p in cands:
+            if p is None or not p.is_file():
+                continue
+            try:
+                lib = _C.CDLL(str(p))
+            except OSError:
+                continue
+            if not hasattr(lib, "inkling2_spec_session_create"):
+                continue
+            lib.inkling2_spec_session_create.argtypes = [_C.c_void_p]
+            lib.inkling2_spec_session_create.restype = _C.c_void_p
+            lib.inkling2_spec_session_generate.argtypes = [
+                _C.c_void_p,
+                _C.POINTER(_C.c_int32),
+                _C.c_uint32,
+                _C.c_uint32,
+                _C.c_float,
+                _C.c_int32,
+                _C.c_uint32,
+                _C.POINTER(_C.c_int32),
+                _C.c_uint32,
+                _C.POINTER(_C.c_int32),
+                _C.c_void_p,
+            ]
+            lib.inkling2_spec_session_generate.restype = _C.c_int
+            lib.inkling2_spec_session_destroy.argtypes = [_C.c_void_p]
+            lib.inkling2_spec_session_destroy.restype = None
+            return lib
+        return None
+
     def _init_native_session(self, bw_model: MoEBandwidthModel) -> None:
         cg_dec = self.bundle["decode"]
-        lib = cg_dec._lib
-        if not hasattr(lib, "mesh_spec_session_create"):
+        lib = self._load_inkling2_spec_lib()
+        if lib is None:
             return
 
         def _sbid(cg: CompiledFXMetal, nm: str) -> int:
@@ -3556,14 +3595,14 @@ class Inkling2SpeculativeRunner:
         cfg_s.ak_draft_base_ms = 2.0
         cfg_s.ak_draft_step_ms = 0.22
 
-        sess = lib.mesh_spec_session_create(_C.byref(cfg_s))
+        sess = lib.inkling2_spec_session_create(_C.byref(cfg_s))
         if sess:
             self._native_session = int(sess)
             self._native_lib = lib
 
     def close(self) -> None:
         if self._native_session is not None and self._native_lib is not None:
-            self._native_lib.mesh_spec_session_destroy(_C.c_void_p(self._native_session))
+            self._native_lib.inkling2_spec_session_destroy(_C.c_void_p(self._native_session))
             self._native_session = None
 
     def __del__(self) -> None:
@@ -4674,7 +4713,7 @@ class Inkling2SpeculativeRunner:
             out_arr = (_C.c_int32 * int(max_new_tokens))()
             st = _MeshSpecGenStats()
             rc = int(
-                self._native_lib.mesh_spec_session_generate(
+                self._native_lib.inkling2_spec_session_generate(
                     _C.c_void_p(self._native_session),
                     p_arr,
                     int(n_p),
@@ -4689,7 +4728,7 @@ class Inkling2SpeculativeRunner:
                 )
             )
             if rc != 0:
-                raise RuntimeError(f"mesh_spec_session_generate failed with rc={rc}")
+                raise RuntimeError(f"inkling2_spec_session_generate failed with rc={rc}")
             toks = [int(out_arr[i]) for i in range(int(st.num_generated))]
             mean_tau = float(st.total_accepted) / max(int(st.verify_steps), 1)
             return {
