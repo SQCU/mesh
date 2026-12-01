@@ -43,7 +43,7 @@ from mesh_compiler.tile_algebra import (
 
 TILE_SWEEP = (64, 128, 192, 256, 320, 384, 448, 512, 576, 640, 768, 1024)
 INVALID_DIMS = (48, 96, 100, 0, -64)
-HEADER_PATH = Path("/Users/mdot/dox/mesh/rdma/mesh_tile_algebra.h")
+HEADER_PATH = Path(__file__).resolve().parents[2] / "rdma" / "mesh_tile_algebra.h"
 
 
 def test_hardware_tile_algebra_constants() -> None:
