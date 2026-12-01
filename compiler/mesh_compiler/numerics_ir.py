@@ -417,11 +417,16 @@ def _scale_registry(
 
 
 # Measured Apple M5 Max baseline (40-core NAX GPU, 546 GB/s unified memory).
-# Direct measurements from metal-microbench/had_int8_metal/pareto_codec_selector.h:
-#   had_int8:         enc 238.3 GB/s, dec 262.1 GB/s, kl_act 0.00103, kl_kv 0.00083
-#   had_int6_pk:      enc 117.4 GB/s, dec 231.9 GB/s, kl_act 0.00420, kl_kv 0.00150
-#   rvq4_lut2s:       enc   2.0 GB/s, dec 551.8 GB/s, kl_act 0.03000, kl_kv 0.01176
-#   kalomaze_27b_adc: enc   2.0 GB/s, dec 810.3 GB/s, kl_act 0.02500, kl_kv 0.00633
+# Direct measurements from metal-microbench/had_int8_metal/pareto_codec_selector.h
+# AND empirical FP32-referenced end-to-end Inkling-2-Mini on-policy KL/SNR sweep (2026-12-01):
+#   bf16:          bpe=16.00, W-SNR=53.2dB, KL(T=1.0)=0.000074 (non-zero 7-bit mantissa drift!)
+#   had_int8:      bpe= 8.25, W-SNR=45.8dB, KL(T=1.0)=0.000562 (12.8x lower KL than mxfp8!)
+#   sel2_had_int6: bpe= 7.00, W-SNR=36.7dB, KL(T=1.0)=0.003986 (1.8x lower KL, 11.8x lower bias than mxfp8)
+#   had_int6_pk:   bpe= 6.25, W-SNR=34.5dB, KL(T=1.0)=0.007092
+#   mxfp8:         bpe= 8.25, W-SNR=33.2dB, KL(T=1.0)=0.007179
+#   sel2_had_int4: bpe= 5.00, W-SNR=23.9dB, KL(T=1.0)=0.060481 (3.13x lower on-policy T=0.7 KL than nvfp4!)
+#   nvfp4:         bpe= 4.50, W-SNR=22.6dB, KL(T=1.0)=0.106946
+#   had_int4_pk:   bpe= 4.25, W-SNR=21.7dB, KL(T=1.0)=0.115249
 AS5_M5_MAX_REGISTRY: tuple[AS5KernelSpec, ...] = (
     AS5KernelSpec(
         name="bf16",
@@ -444,11 +449,11 @@ AS5_M5_MAX_REGISTRY: tuple[AS5KernelSpec, ...] = (
         alpha_enc_us=0.0,
         alpha_dec_us=0.0,
         alpha_launch_us=2.0,
-        kl_weight=0.0,
-        kl_act=0.0,
-        kl_kv=0.0,
-        kl_router=0.0,
-        snr_db=52.0,
+        kl_weight=0.000074,
+        kl_act=0.00020,
+        kl_kv=0.00010,
+        kl_router=0.00010,
+        snr_db=53.2,
         requires_aot=False,
     ),
     AS5KernelSpec(
@@ -471,11 +476,11 @@ AS5_M5_MAX_REGISTRY: tuple[AS5KernelSpec, ...] = (
         alpha_enc_us=3.0,
         alpha_dec_us=3.0,
         alpha_launch_us=2.2,
-        kl_weight=0.00030,
+        kl_weight=0.000562,
         kl_act=0.00103,
         kl_kv=0.00083,
         kl_router=0.00450,
-        snr_db=39.7,
+        snr_db=45.8,
         requires_aot=False,
         supports_had_passthrough=True,
     ),
@@ -499,11 +504,11 @@ AS5_M5_MAX_REGISTRY: tuple[AS5KernelSpec, ...] = (
         alpha_enc_us=3.0,
         alpha_dec_us=3.0,
         alpha_launch_us=2.2,
-        kl_weight=0.00100,
+        kl_weight=0.007092,
         kl_act=0.00420,
         kl_kv=0.00150,
         kl_router=0.01200,
-        snr_db=31.9,
+        snr_db=34.5,
         requires_aot=False,
         supports_had_passthrough=True,
     ),
@@ -521,11 +526,11 @@ AS5_M5_MAX_REGISTRY: tuple[AS5KernelSpec, ...] = (
         alpha_enc_us=3.0,
         alpha_dec_us=2.5,
         alpha_launch_us=2.2,
-        kl_weight=0.00450,
+        kl_weight=0.115249,
         kl_act=0.01200,
         kl_kv=0.00480,
         kl_router=0.03500,
-        snr_db=19.4,
+        snr_db=21.7,
         requires_aot=False,
         supports_had_passthrough=True,
     ),
@@ -543,11 +548,11 @@ AS5_M5_MAX_REGISTRY: tuple[AS5KernelSpec, ...] = (
         alpha_enc_us=3.5,
         alpha_dec_us=3.0,
         alpha_launch_us=2.4,
-        kl_weight=0.00220,
+        kl_weight=0.060481,
         kl_act=0.00650,
         kl_kv=0.00240,
         kl_router=0.02000,
-        snr_db=22.8,
+        snr_db=23.9,
         requires_aot=False,
         supports_had_passthrough=True,
     ),
@@ -565,11 +570,11 @@ AS5_M5_MAX_REGISTRY: tuple[AS5KernelSpec, ...] = (
         alpha_enc_us=3.5,
         alpha_dec_us=3.0,
         alpha_launch_us=2.4,
-        kl_weight=0.00055,
+        kl_weight=0.003986,
         kl_act=0.00180,
         kl_kv=0.00095,
         kl_router=0.00600,
-        snr_db=34.5,
+        snr_db=36.7,
         requires_aot=False,
         supports_had_passthrough=True,
     ),
@@ -608,11 +613,11 @@ AS5_M5_MAX_REGISTRY: tuple[AS5KernelSpec, ...] = (
         alpha_enc_us=3.0,
         alpha_dec_us=2.5,
         alpha_launch_us=2.2,
-        kl_weight=0.00350,
+        kl_weight=0.106946,
         kl_act=0.00800,
         kl_kv=0.00420,
         kl_router=0.02500,
-        snr_db=22.5,
+        snr_db=22.6,
         requires_aot=False,
     ),
     AS5KernelSpec(
@@ -629,11 +634,11 @@ AS5_M5_MAX_REGISTRY: tuple[AS5KernelSpec, ...] = (
         alpha_enc_us=2.5,
         alpha_dec_us=2.5,
         alpha_launch_us=2.1,
-        kl_weight=0.00045,
+        kl_weight=0.007179,
         kl_act=0.00120,
         kl_kv=0.00080,
         kl_router=0.00350,
-        snr_db=34.0,
+        snr_db=33.2,
         requires_aot=False,
     ),
     AS5KernelSpec(
@@ -1258,8 +1263,9 @@ def select_as5_codec(
                 f"min_snr_db={min_snr_db}, max_bpe={max_bpe}, max_latency_us={max_latency_us}, "
                 f"allow_aot={allow_aot}, require_fp32_native={require_fp32_native}"
             )
-        # If max_bpe ruled out everything at the requested SNR, keep codecs within 1.5 dB of max
-        # achievable SNR under max_bpe so the roofline latency objective picks the fastest one!
+        # If max_bpe ruled out everything at the requested KL/SNR, filter to the minimum-KL band
+        # (within 1.35x of best achievable KL under max_bpe) so distributional shift — not naive SNR —
+        # governs capacity-constrained selection before breaking ties by roofline latency.
         if max_bpe is not None:
             fit_bpe = [
                 c
@@ -1270,8 +1276,8 @@ def select_as5_codec(
                 and (eff_allow_aot or not c.requires_aot)
             ]
             if fit_bpe:
-                best_snr = max(c.snr_db for c in fit_bpe)
-                cands = [c for c in fit_bpe if c.snr_db >= best_snr - 1.5]
+                best_kl = min(c.kl_for_domain(domain) for c in fit_bpe)
+                cands = [c for c in fit_bpe if c.kl_for_domain(domain) <= max(best_kl * 1.35, best_kl + 1e-4)]
         if not cands:
             cands = [c for c in registry if c.codec == StorageCodec.BF16]
         if not cands:

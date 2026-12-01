@@ -4702,7 +4702,6 @@ class Inkling2SpeculativeRunner:
             use_native
             and self._native_session is not None
             and self._native_lib is not None
-            and temperature <= 0.0
             and (len(prompt_ids) + int(max_new_tokens) + self.max_verify_len) <= self._native_max_seq
         ):
             n_p = len(prompt_ids)
