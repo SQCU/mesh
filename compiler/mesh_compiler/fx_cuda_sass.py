@@ -36,8 +36,12 @@ from .numerics_ir import (
     MG_DTYPE_I32,
     MG_DTYPE_U32,
     MG_EW_ADD,
+    MG_EW_ADD_CONST,
     MG_EW_MUL,
+    MG_EW_RSUB_CONST,
     MG_EW_SCALE,
+    MG_EW_SIGMOID,
+    MG_EW_SUB,
     MG_OP_ALLREDUCE,
     MG_OP_BLOCK_SPLIT_PACK,
     MG_OP_DUAL_CROSSING_NORM,
@@ -45,7 +49,9 @@ from .numerics_ir import (
     MG_OP_LINEAR,
     MG_OP_PARALLEL_FORK,
     MG_OP_PARALLEL_JOIN,
+    MG_OP_RECURRENT_CARRY_STEP,
     MG_OP_RMS_NORM,
+    MG_OP_WCODEC_LINEAR,
     SM120_RTX5090_REGISTRY,
     AS5BlockSplitPlan,
     AS5KernelSpec,
@@ -64,9 +70,11 @@ from .numerics_ir import (
     PassBuildPartialOrderAndEffects,
     PassCancelOrthogonalTransforms,
     PassCoalesceCollectivesAndScheduleStreams,
+    PassHoistOrthoBasisTransforms,
     PassHoistTransientBuffers,
     PassSelectExecCodomain,
     PassTileAlgebraify,
+    PassTypeRecurrentCodecs,
     StorageCodec,
     _effective_collective_for_node,
 )
@@ -182,6 +190,8 @@ class SasserLoweringReport:
     matched_parallel_branch_overlap: int = 0
     tile_algebra_summary: dict[str, Any] = field(default_factory=dict)
     collective_stream_summary: dict[str, Any] = field(default_factory=dict)
+    recurrent_codec_certificate: dict[str, Any] = field(default_factory=dict)
+    hoisted_fwht_ops: int = 0
 
     @property
     def total_matches(self) -> int:
@@ -1244,6 +1254,198 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                                     "block_split_perm_indices", ()
                                 ),
                             },
+                        )
+                    )
+                    matched = True
+
+        # 7. Uniform decay-aware ΣΔ recurrent carry step (minGRU, ResNet, SSM)
+        elif _target_name(fx_node.target) in (
+            "mesh::recurrent_carry_step.default",
+            "mesh::recurrent_carry_step",
+        ):
+            hb_arg = fx_node.args[0]
+            hcq_arg = fx_node.args[1] if len(fx_node.args) > 1 else None
+            hcs_arg = fx_node.args[2] if len(fx_node.args) > 2 else None
+            u_arg = fx_node.args[3]
+            dec_arg = fx_node.args[4] if len(fx_node.args) > 4 else fx_node.kwargs.get("decay")
+            omd = bool(fx_node.args[5]) if len(fx_node.args) > 5 else bool(fx_node.kwargs.get("one_minus_decay", False))
+            if isinstance(hb_arg, fx.Node) and isinstance(u_arg, fx.Node):
+                hb_sh, _, hb_dev, _ = _node_meta_info_sym(hb_arg)
+                d_dim = int(hb_sh[-1]) if (hb_sh and hb_sh[-1] is not None) else 0
+                m_dim = _leading_m_from_dims(hb_sh) if hb_sh else 1
+                nodes.append(
+                    IRNode(
+                        kind=MG_OP_RECURRENT_CARRY_STEP,
+                        mg_dtype=MG_DTYPE_BF16,
+                        inputs=[
+                            hb_arg.name,
+                            hcq_arg.name if isinstance(hcq_arg, fx.Node) else None,
+                            hcs_arg.name if isinstance(hcs_arg, fx.Node) else None,
+                            u_arg.name,
+                            dec_arg.name if isinstance(dec_arg, fx.Node) else None,
+                        ],
+                        outputs=[fx_node.name],
+                        u=[m_dim, d_dim, 4 if omd else 0, 0, 0, 0, 0, 0],
+                        region_id=cur_region,
+                        branch_id=cur_branch,
+                        attrs={"fx_node": fx_node.name, "device": hb_dev, "one_minus_decay": omd},
+                    )
+                )
+                matched = True
+
+        # 8. Composable static ResidualCode(Base ⊕ LowRank(r)) linear
+        elif _target_name(fx_node.target) in (
+            "mesh::residual_codec_linear.default",
+            "mesh::residual_codec_linear",
+        ):
+            x_arg, wp_arg, ws_arg, wm_arg, ur_arg, vr_arg = fx_node.args[:6]
+            codec_id = int(fx_node.args[6])
+            n_out = int(fx_node.args[7])
+            k_in = int(fx_node.args[8])
+            softcap = float(fx_node.args[9]) if len(fx_node.args) > 9 else 0.0
+            if isinstance(x_arg, fx.Node) and isinstance(wp_arg, fx.Node) and isinstance(vr_arg, fx.Node):
+                x_sh, x_dt, x_dev, _ = _node_meta_info_sym(x_arg)
+                vr_sh, _, _ = _node_meta_info(vr_arg)
+                m_dim = _leading_m_from_dims(x_sh) if x_sh else 1
+                rank_r = int(vr_sh[0]) if (vr_sh and len(vr_sh) >= 1) else 0
+                nodes.append(
+                    IRNode(
+                        kind=MG_OP_WCODEC_LINEAR,
+                        mg_dtype=_torch_to_mg_dtype(x_dt),
+                        inputs=[
+                            x_arg.name,
+                            wp_arg.name,
+                            ws_arg.name if isinstance(ws_arg, fx.Node) else None,
+                            wm_arg.name if isinstance(wm_arg, fx.Node) else None,
+                            ur_arg.name if isinstance(ur_arg, fx.Node) else None,
+                            vr_arg.name,
+                        ],
+                        outputs=[fx_node.name],
+                        u=[m_dim, n_out, k_in, codec_id, int(ExecCodomain.AUTO), 0, 0, 0],
+                        f=[softcap, 0.0, 0.0, 0.0],
+                        region_id=cur_region,
+                        branch_id=cur_branch,
+                        attrs={
+                            "fx_node": fx_node.name,
+                            "codec": StorageCodec(codec_id),
+                            "residual_rank": rank_r,
+                            "device": x_dev,
+                        },
+                    )
+                )
+                matched = True
+
+        # 9. Generic mesh::wcodec_linear
+        elif _target_name(fx_node.target) in ("mesh::wcodec_linear.default", "mesh::wcodec_linear"):
+            x_arg, wp_arg, ws_arg, wm_arg = fx_node.args[:4]
+            codec_id = int(fx_node.args[4])
+            exec_cd = int(fx_node.args[5])
+            n_out = int(fx_node.args[6])
+            k_in = int(fx_node.args[7])
+            acc_arg = fx_node.args[8] if len(fx_node.args) > 8 else None
+            softcap = float(fx_node.args[9]) if len(fx_node.args) > 9 else 0.0
+            if isinstance(x_arg, fx.Node) and isinstance(wp_arg, fx.Node):
+                x_sh, x_dt, x_dev, _ = _node_meta_info_sym(x_arg)
+                m_dim = _leading_m_from_dims(x_sh) if x_sh else 1
+                nodes.append(
+                    IRNode(
+                        kind=MG_OP_WCODEC_LINEAR,
+                        mg_dtype=_torch_to_mg_dtype(x_dt),
+                        inputs=[
+                            x_arg.name,
+                            wp_arg.name,
+                            ws_arg.name if isinstance(ws_arg, fx.Node) else None,
+                            wm_arg.name if isinstance(wm_arg, fx.Node) else None,
+                            acc_arg.name if isinstance(acc_arg, fx.Node) else None,
+                        ],
+                        outputs=[fx_node.name],
+                        u=[m_dim, n_out, k_in, codec_id, exec_cd, 1 if isinstance(acc_arg, fx.Node) else 0, 0, 0],
+                        f=[softcap, 0.0, 0.0, 0.0],
+                        region_id=cur_region,
+                        branch_id=cur_branch,
+                        attrs={"fx_node": fx_node.name, "codec": StorageCodec(codec_id), "device": x_dev},
+                    )
+                )
+                matched = True
+
+        # 10. Generic mesh::rms_norm
+        elif _target_name(fx_node.target) in ("mesh::rms_norm.default", "mesh::rms_norm"):
+            x_arg, w_arg = fx_node.args[0], fx_node.args[1]
+            eps = float(fx_node.args[2]) if len(fx_node.args) > 2 else 1e-6
+            if isinstance(x_arg, fx.Node) and isinstance(w_arg, fx.Node):
+                x_sh, x_dt, x_dev, _ = _node_meta_info_sym(x_arg)
+                h = int(x_sh[-1]) if (x_sh and x_sh[-1] is not None) else 0
+                m = _leading_m_from_dims(x_sh) if x_sh else 1
+                nodes.append(
+                    IRNode(
+                        kind=MG_OP_RMS_NORM,
+                        mg_dtype=_torch_to_mg_dtype(x_dt),
+                        inputs=[x_arg.name, None, w_arg.name],
+                        outputs=[fx_node.name],
+                        u=[m, h, 0, 0, 0, 0, 0, 0],
+                        f=[eps, 0.0, 0.0, 0.0],
+                        region_id=cur_region,
+                        branch_id=cur_branch,
+                        attrs={"fx_node": fx_node.name, "torch_dtype": x_dt, "device": x_dev, "shape": x_sh},
+                    )
+                )
+                matched = True
+
+        # 11. Generic elementwise sigmoid / sub / rsub (minGRU / gating probes)
+        elif _target_name(fx_node.target) in (
+            "aten::sigmoid.default",
+            "aten::sigmoid",
+            "aten::sub.Tensor",
+            "aten::sub.Scalar",
+            "aten::rsub.Scalar",
+        ):
+            tname = _target_name(fx_node.target)
+            a_arg = fx_node.args[0]
+            if tname.startswith("aten::sigmoid") and isinstance(a_arg, fx.Node):
+                nodes.append(
+                    IRNode(
+                        kind=MG_OP_ELEMENTWISE,
+                        mg_dtype=mg_dt,
+                        inputs=[a_arg.name, None],
+                        outputs=[fx_node.name],
+                        u=[math.prod(shape) if shape else 0, MG_EW_SIGMOID, 0, 0, 0, 0, 0, 0],
+                        region_id=cur_region,
+                        branch_id=cur_branch,
+                        attrs={"fx_node": fx_node.name},
+                    )
+                )
+                matched = True
+            elif len(fx_node.args) >= 2 and isinstance(a_arg, fx.Node):
+                b_arg = fx_node.args[1]
+                is_rsub = tname.startswith("aten::rsub")
+                if isinstance(b_arg, fx.Node):
+                    nodes.append(
+                        IRNode(
+                            kind=MG_OP_ELEMENTWISE,
+                            mg_dtype=mg_dt,
+                            inputs=[b_arg.name if is_rsub else a_arg.name, a_arg.name if is_rsub else b_arg.name],
+                            outputs=[fx_node.name],
+                            u=[math.prod(shape) if shape else 0, MG_EW_SUB, 0, 0, 0, 0, 0, 0],
+                            region_id=cur_region,
+                            branch_id=cur_branch,
+                            attrs={"fx_node": fx_node.name},
+                        )
+                    )
+                    matched = True
+                elif isinstance(b_arg, (int, float)):
+                    sub_op = MG_EW_RSUB_CONST if is_rsub else MG_EW_ADD_CONST
+                    cval = float(b_arg) if is_rsub else -float(b_arg)
+                    nodes.append(
+                        IRNode(
+                            kind=MG_OP_ELEMENTWISE,
+                            mg_dtype=mg_dt,
+                            inputs=[a_arg.name, None],
+                            outputs=[fx_node.name],
+                            u=[math.prod(shape) if shape else 0, sub_op, 0, 0, 0, 0, 0, 0],
+                            f=[cval, 0.0, 0.0, 0.0],
+                            region_id=cur_region,
+                            branch_id=cur_branch,
+                            attrs={"fx_node": fx_node.name},
                         )
                     )
                     matched = True
@@ -2823,7 +3025,9 @@ def run_sm120_ir_pipeline(
     PassTileAlgebraify(SM120_TILE_ALGEBRA).run(graph)
     PassMatchStereotypicalPatterns(cfg).run(graph)
     _plan_prepacked_block_split(graph, cfg)
+    PassHoistOrthoBasisTransforms().run(graph)
     PassCancelOrthogonalTransforms().run(graph)
+    PassTypeRecurrentCodecs().run(graph)
     PassCancelRedundantCastsAndFills().run(graph)
     PassSelectExecCodomain().run(graph)
     PassTileAlgebraify(SM120_TILE_ALGEBRA).run(graph)
@@ -3993,7 +4197,172 @@ def lower_fx_graph_to_sm120_sass(
         collective_stream_summary=dict(
             ir_graph.metadata.get("collective_stream_plan", {})
         ),
+        recurrent_codec_certificate=dict(
+            ir_graph.metadata.get("recurrent_codec_certificate", {})
+        ),
+        hoisted_fwht_ops=sum(
+            1 for n in ir_graph.nodes if n.attrs.get("hoisted_fwht64")
+        ),
     )
+
+
+def emit_sm120_recurrent_carry_ptx() -> str:
+    """Emit SM120 (sm_120a / PTX 8.7) decay-aware ΣΔ carry kernel mirroring Metal 4.
+
+    Computes `s = a * (h_base + h_carry) + u_in`, quantizes `h_base_out = bf16(s)`,
+    and packs the block-64 signed `int8` remainder + `fp16` scale via warp butterfly
+    `shfl.sync.bfly.b32` + 2-float shared-memory reduction (zero dense FP32 state).
+    """
+    return """.version 8.7
+.target sm_120a
+.address_size 64
+
+.visible .entry sm120_recurrent_carry_step_bf16_i8(
+    .param .u64 p_h_base,
+    .param .u64 p_h_carry_q,
+    .param .u64 p_h_carry_sc,
+    .param .u64 p_u_in,
+    .param .u64 p_decay,
+    .param .u64 p_out_base,
+    .param .u64 p_out_carry_q,
+    .param .u64 p_out_carry_sc,
+    .param .u32 p_M,
+    .param .u32 p_D,
+    .param .u32 p_flags
+) {
+    .shared .align 4 .f32 sm_max[2];
+    .reg .pred %p<8>;
+    .reg .b16 %h<6>;
+    .reg .b32 %r<16>;
+    .reg .f32 %f<18>;
+    .reg .b64 %rd<16>;
+
+    mov.u32 %r0, %tid.x;          // 0..63
+    mov.u32 %r1, %ctaid.x;        // blk
+    mov.u32 %r2, %ctaid.y;        // row
+    ld.param.u32 %r3, [p_M];
+    ld.param.u32 %r4, [p_D];
+    ld.param.u32 %r5, [p_flags];
+    setp.ge.u32 %p0, %r2, %r3;
+    @%p0 bra DONE;
+
+    add.u32 %r6, %r4, 63;
+    shr.u32 %r6, %r6, 6;          // n_blk
+    shl.b32 %r7, %r1, 6;
+    add.u32 %r7, %r7, %r0;        // col
+    setp.lt.u32 %p1, %r7, %r4;    // valid
+
+    mov.f32 %f0, 0f00000000;      // rem = 0.0
+    @!%p1 bra REDUCE;
+
+    mul.wide.u32 %rd0, %r2, %r4;
+    cvt.u64.u32 %rd1, %r7;
+    add.u64 %rd0, %rd0, %rd1;     // idx
+    mul.wide.u32 %rd2, %r2, %r6;
+    cvt.u64.u32 %rd3, %r1;
+    add.u64 %rd2, %rd2, %rd3;     // bidx
+
+    // Load h_base (bf16 -> f32)
+    ld.param.u64 %rd4, [p_h_base];
+    shl.b64 %rd5, %rd0, 1;
+    add.u64 %rd4, %rd4, %rd5;
+    ld.global.u16 %h0, [%rd4];
+    cvt.u32.u16 %r8, %h0;
+    shl.b32 %r8, %r8, 16;
+    mov.b32 %f1, %r8;             // hb
+
+    // Load h_carry = zero ? 0 : float(i8) * float(f16_sc)
+    and.b32 %r9, %r5, 2;
+    setp.ne.u32 %p2, %r9, 0;
+    mov.f32 %f2, 0f00000000;
+    @%p2 bra LOAD_U;
+    ld.param.u64 %rd6, [p_h_carry_q];
+    add.u64 %rd6, %rd6, %rd0;
+    ld.global.s8 %r10, [%rd6];
+    cvt.rn.f32.s32 %f2, %r10;
+    ld.param.u64 %rd7, [p_h_carry_sc];
+    shl.b64 %rd8, %rd2, 1;
+    add.u64 %rd7, %rd7, %rd8;
+    ld.global.b16 %h1, [%rd7];
+    cvt.f32.f16 %f3, %h1;
+    mul.f32 %f2, %f2, %f3;        // hc
+
+LOAD_U:
+    ld.param.u64 %rd9, [p_u_in];
+    add.u64 %rd9, %rd9, %rd5;
+    ld.global.u16 %h2, [%rd9];
+    cvt.u32.u16 %r11, %h2;
+    shl.b32 %r11, %r11, 16;
+    mov.b32 %f4, %r11;            // u
+
+    // Decay a = has_decay ? (one_minus_z ? 1 - d : d) : 1.0
+    mov.f32 %f5, 0f3F800000;      // 1.0
+    and.b32 %r12, %r5, 1;
+    setp.eq.u32 %p3, %r12, 0;
+    @%p3 bra FMA_STEP;
+    ld.param.u64 %rd10, [p_decay];
+    add.u64 %rd10, %rd10, %rd5;
+    ld.global.u16 %h3, [%rd10];
+    cvt.u32.u16 %r13, %h3;
+    shl.b32 %r13, %r13, 16;
+    mov.b32 %f5, %r13;
+    and.b32 %r14, %r5, 4;
+    setp.eq.u32 %p4, %r14, 0;
+    @%p4 bra FMA_STEP;
+    mov.f32 %f6, 0f3F800000;
+    sub.f32 %f5, %f6, %f5;        // 1.0 - z
+
+FMA_STEP:
+    add.f32 %f7, %f1, %f2;        // hb + hc
+    fma.rn.f32 %f8, %f5, %f7, %f4;// s = a*(hb+hc) + u
+    cvt.rn.bf16.f32 %h4, %f8;     // qb
+    ld.param.u64 %rd11, [p_out_base];
+    add.u64 %rd11, %rd11, %rd5;
+    st.global.u16 [%rd11], %h4;
+    cvt.u32.u16 %r15, %h4;
+    shl.b32 %r15, %r15, 16;
+    mov.b32 %f9, %r15;
+    sub.f32 %f0, %f8, %f9;        // rem = s - float(qb)
+
+REDUCE:
+    abs.f32 %f10, %f0;
+    shfl.sync.bfly.b32 %f11, %f10, 16, 31, 0xffffffff; max.f32 %f10, %f10, %f11;
+    shfl.sync.bfly.b32 %f11, %f10, 8,  31, 0xffffffff; max.f32 %f10, %f10, %f11;
+    shfl.sync.bfly.b32 %f11, %f10, 4,  31, 0xffffffff; max.f32 %f10, %f10, %f11;
+    shfl.sync.bfly.b32 %f11, %f10, 2,  31, 0xffffffff; max.f32 %f10, %f10, %f11;
+    shfl.sync.bfly.b32 %f11, %f10, 1,  31, 0xffffffff; max.f32 %f10, %f10, %f11;
+    and.b32 %r8, %r0, 31;
+    setp.eq.u32 %p5, %r8, 0;
+    shr.u32 %r9, %r0, 5;          // warp 0 or 1
+    @%p5 st.shared.f32 [sm_max + %r9*4], %f10;
+    bar.sync 0;
+    ld.shared.f32 %f12, [sm_max];
+    ld.shared.f32 %f13, [sm_max + 4];
+    max.f32 %f12, %f12, %f13;
+    mul.f32 %f12, %f12, 0f3C010204; // / 127.0
+    max.f32 %f12, %f12, 0f2B8CBCCC; // max(sc, 1e-12)
+    @!%p1 bra WRITE_SC;
+    div.approx.f32 %f14, %f0, %f12;
+    max.f32 %f14, %f14, 0fC2FE0000; // -127.0
+    min.f32 %f14, %f14, 0f42FE0000; // +127.0
+    cvt.rni.s32.f32 %r10, %f14;
+    ld.param.u64 %rd12, [p_out_carry_q];
+    add.u64 %rd12, %rd12, %rd0;
+    st.global.s8 [%rd12], %r10;
+
+WRITE_SC:
+    setp.eq.u32 %p6, %r0, 0;
+    @!%p6 bra DONE;
+    cvt.rn.f16.f32 %h5, %f12;
+    ld.param.u64 %rd13, [p_out_carry_sc];
+    shl.b64 %rd8, %rd2, 1;
+    add.u64 %rd13, %rd13, %rd8;
+    st.global.b16 [%rd13], %h5;
+
+DONE:
+    ret;
+}
+"""
 
 
 def compile_fx_cuda_sass(

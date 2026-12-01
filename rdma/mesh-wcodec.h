@@ -5071,6 +5071,284 @@ struct MgRecurrentCarryParams {
     out_carry_sc[bidx] = half(sc);
   }
 }
+
+// ============================================================================
+// 11. Pure Compile-Time-Specialized Block-64 Coalesced GEMV (M=1..4) &
+//     Zero-Barrier KS=4 Metal 4 MPP NAX GEMM (M>=5) for ALL Hadamard/SEL2 Codecs
+//     (Input basis rotation is hoisted by PassHoistOrthoBasisTransforms in IR!)
+// ============================================================================
+
+template <uint CODEC>
+inline void mg_blk64_decode16_scaled(
+    const device uchar* w_data,
+    const device half* w_scale,
+    ulong blk,
+    uint sub,
+    thread float4& f0,
+    thread float4& f1,
+    thread float4& f2,
+    thread float4& f3) {
+  const float sc = float(w_scale[blk]);
+  if constexpr (CODEC == MG_CODEC_HAD_INT4 || CODEC == MG_CODEC_SEL2_HAD_INT4) {
+    const uint2 w = reinterpret_cast<const device uint2*>(w_data + blk * 32ul)[sub];
+    const uint a = w.x, b = w.y;
+    f0 = float4(int(a & 15u) - 8, int((a >> 4u) & 15u) - 8,
+                int((a >> 8u) & 15u) - 8, int((a >> 12u) & 15u) - 8) * sc;
+    f1 = float4(int((a >> 16u) & 15u) - 8, int((a >> 20u) & 15u) - 8,
+                int((a >> 24u) & 15u) - 8, int((a >> 28u) & 15u) - 8) * sc;
+    f2 = float4(int(b & 15u) - 8, int((b >> 4u) & 15u) - 8,
+                int((b >> 8u) & 15u) - 8, int((b >> 12u) & 15u) - 8) * sc;
+    f3 = float4(int((b >> 16u) & 15u) - 8, int((b >> 20u) & 15u) - 8,
+                int((b >> 24u) & 15u) - 8, int((b >> 28u) & 15u) - 8) * sc;
+  } else if constexpr (CODEC == MG_CODEC_HAD_INT6 || CODEC == MG_CODEC_SEL2_HAD_INT6) {
+    const device uint* p32 = reinterpret_cast<const device uint*>(w_data + blk * 48ul) + sub * 3u;
+    const uint w0 = p32[0], w1 = p32[1], w2 = p32[2];
+    f0 = float4(int(w0 & 63u) - 31, int((w0 >> 6u) & 63u) - 31,
+                int((w0 >> 12u) & 63u) - 31, int((w0 >> 18u) & 63u) - 31) * sc;
+    const uint e4 = (w0 >> 24u) & 63u;
+    const uint e5 = ((w0 >> 30u) & 3u) | ((w1 & 15u) << 2u);
+    const uint e6 = (w1 >> 4u) & 63u;
+    const uint e7 = (w1 >> 10u) & 63u;
+    f1 = float4(int(e4) - 31, int(e5) - 31, int(e6) - 31, int(e7) - 31) * sc;
+    const uint e8 = (w1 >> 16u) & 63u;
+    const uint e9 = (w1 >> 22u) & 63u;
+    const uint e10 = ((w1 >> 28u) & 15u) | ((w2 & 3u) << 4u);
+    const uint e11 = (w2 >> 2u) & 63u;
+    f2 = float4(int(e8) - 31, int(e9) - 31, int(e10) - 31, int(e11) - 31) * sc;
+    f3 = float4(int((w2 >> 8u) & 63u) - 31, int((w2 >> 14u) & 63u) - 31,
+                int((w2 >> 20u) & 63u) - 31, int((w2 >> 26u) & 63u) - 31) * sc;
+  } else {
+    const device vec<int8_t, 4>* q4 = reinterpret_cast<const device vec<int8_t, 4>*>(w_data + blk * 64ul) + sub * 4u;
+    f0 = float4(q4[0]) * sc;
+    f1 = float4(q4[1]) * sc;
+    f2 = float4(q4[2]) * sc;
+    f3 = float4(q4[3]) * sc;
+  }
+}
+
+// 11a. Coalesced 4-lanes/block64 GEMV (M = 1..4, pre-rotated BF16 X, K % 64 == 0).
+// Grid: ((N + sg_per_tg - 1) / sg_per_tg, 1, 1), TG: (128, 1, 1).
+template <uint CODEC>
+[[kernel]] void mg_wcodec_blk64_gemv_t(
+    const device bfloat* X [[buffer(0)]],
+    const device uchar* w_data [[buffer(1)]],
+    const device half* w_scale [[buffer(2)]],
+    const device uchar* w_meta [[buffer(3)]],
+    device bfloat* Y [[buffer(4)]],
+    constant MgWcodecGemmParams& p [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sg_per_tg [[simdgroups_per_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]) {
+  const uint n = group * sg_per_tg + sg;
+  const uint M = p.M, N = p.N, K = p.K;
+  if (n >= N) return;
+
+  const uint kb_total = K >> 6u;
+  const ulong row_blk0 = ulong(n) * ulong(kb_total);
+  const uint b_loc = lane >> 2u;   // 0..7 (8 blocks of 64 = 512 elems per iter)
+  const uint sub = lane & 3u;      // 0..3 (16 contiguous elems per lane)
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint kb = b_loc; kb < kb_total; kb += 8u) {
+    const ulong blk = row_blk0 + ulong(kb);
+    float4 f0, f1, f2, f3;
+    mg_blk64_decode16_scaled<CODEC>(w_data, w_scale, blk, sub, f0, f1, f2, f3);
+    const uint k_off = kb * 64u + sub * 16u;
+    MG_UNROLL for (uint m = 0u; m < 4u; ++m) {
+      if (m < M) {
+        const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m) * ulong(K) + k_off);
+        acc[m] += dot(f0, float4(x4[0])) + dot(f1, float4(x4[1]))
+                + dot(f2, float4(x4[2])) + dot(f3, float4(x4[3]));
+      }
+    }
+    if constexpr (CODEC == MG_CODEC_SEL2_HAD_INT4 || CODEC == MG_CODEC_SEL2_HAD_INT6) {
+      if (sub == 0u) {
+        const device uchar* mp = w_meta + blk * 6ul;
+        const uint i0 = kb * 64u + uint(mp[0]);
+        const uint i1 = kb * 64u + uint(mp[1]);
+        const float v0 = float(as_type<bfloat>(ushort(uint(mp[2]) | (uint(mp[3]) << 8u))));
+        const float v1 = float(as_type<bfloat>(ushort(uint(mp[4]) | (uint(mp[5]) << 8u))));
+        MG_UNROLL for (uint m = 0u; m < 4u; ++m) {
+          if (m < M) {
+            const ulong xb = ulong(m) * ulong(K);
+            acc[m] = fma(v0, float(X[xb + i0]), fma(v1, float(X[xb + i1]), acc[m]));
+          }
+        }
+      }
+    }
+  }
+
+  MG_UNROLL for (uint m = 0u; m < 4u; ++m) {
+    if (m < M) {
+      float v = simd_sum(acc[m]);
+      if (lane == 0u) {
+        const ulong at = ulong(m) * ulong(N) + ulong(n);
+        if (p.accum_out != 0u) v += float(Y[at]);
+        if (p.softcap > 0.0f) v = p.softcap * mg_tanh_safe(v / p.softcap);
+        Y[at] = bfloat(v);
+      }
+    }
+  }
+}
+
+// 11b. Zero-TG-Barrier KS=4 Metal 4 MPP NAX GEMM (M >= 5, pre-rotated BF16 X, K % 64 == 0).
+// Mirrors mg_wcodec_nvfp4_nax_t: Grid ((M+TSM-1)/TSM, (N+SN*32-1)/(SN*32), 1), TG (128, 1, 1).
+template <uint CODEC, int TSM, int SN, int KS>
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_wcodec_blk64_nax_t(
+    const device bfloat* X [[buffer(0)]],
+    const device uchar* w_data [[buffer(1)]],
+    const device half* w_scale [[buffer(2)]],
+    const device uchar* w_meta [[buffer(3)]],
+    device uchar* Y [[buffer(4)]],
+    constant MgWcodecGemmParams& p [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint2 group [[threadgroup_position_in_grid]]) {
+  constexpr int TSN = 32;
+  constexpr int BK = 64;
+  const uint M = p.M, N = p.N, K = p.K;
+  const uint k_group = sg_id / uint(SN);
+  const uint sn_idx = sg_id % uint(SN);
+  const uint m_off = group.x * uint(TSM);
+  const uint n_off = (group.y * uint(SN) + sn_idx) * uint(TSN);
+  const bool in_bounds = (m_off < M && n_off < N);
+  const int s_rows = in_bounds ? int(M - m_off) : 1;
+  const int s_cols = in_bounds ? int(N - n_off) : 1;
+
+  threadgroup union {
+    bfloat sm_w[4][32 * 64];
+    float partials[(KS > 1 ? KS - 1 : 1) * SN * TSM * 32];
+  } sh;
+  threadgroup bfloat* my_w = sh.sm_w[sg_id];
+
+  using ext_t = metal::dextents<int32_t, 2>;
+  using str_t = metal::array<int32_t, 2>;
+  using dev_x_t = metal::tensor<device bfloat, ext_t, metal::tensor_inline>;
+  using tg_w_t = metal::tensor<threadgroup bfloat, ext_t, metal::tensor_inline>;
+
+  dev_x_t tA((device bfloat*)(X + (in_bounds ? ulong(m_off) * ulong(K) : 0ul)), ext_t(int(K), s_rows), str_t{1, int(K)});
+  tg_w_t tB(my_w, ext_t(BK, TSN), str_t{1, BK});
+  auto a_chunk = [&](int k) { return tA.template slice<BK, TSM>(k, 0); };
+  auto b_chunk = [&]() { return tB.template slice<BK, TSN>(0, 0); };
+  using a_t = decltype(a_chunk(0));
+  using b_t = decltype(b_chunk());
+
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      TSM, TSN, BK, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto acc_f = op.template get_destination_cooperative_tensor<a_t, b_t, float>();
+  MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) acc_f[i] = 0.0f;
+
+  const uint r_base = lane >> 2u;   // 0..7
+  const uint sub = lane & 3u;       // 0..3
+  const uint kb_total = K >> 6u;
+
+  for (uint kb = k_group; kb < kb_total; kb += uint(KS)) {
+    MG_UNROLL for (uint rr = 0u; rr < 32u; rr += 8u) {
+      const uint r = rr + r_base;
+      const uint n_glob = n_off + r;
+      threadgroup vec<bfloat, 4>* d4 = reinterpret_cast<threadgroup vec<bfloat, 4>*>(my_w + r * 64u + sub * 16u);
+      if (n_glob < N) {
+        const ulong blk = ulong(n_glob) * ulong(kb_total) + ulong(kb);
+        float4 f0, f1, f2, f3;
+        mg_blk64_decode16_scaled<CODEC>(w_data, w_scale, blk, sub, f0, f1, f2, f3);
+        d4[0] = vec<bfloat, 4>(f0); d4[1] = vec<bfloat, 4>(f1);
+        d4[2] = vec<bfloat, 4>(f2); d4[3] = vec<bfloat, 4>(f3);
+      } else {
+        d4[0] = vec<bfloat, 4>(0); d4[1] = vec<bfloat, 4>(0);
+        d4[2] = vec<bfloat, 4>(0); d4[3] = vec<bfloat, 4>(0);
+      }
+    }
+    if constexpr (CODEC == MG_CODEC_SEL2_HAD_INT4 || CODEC == MG_CODEC_SEL2_HAD_INT6) {
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const uint n_glob = n_off + lane;
+      if (n_glob < N) {
+        const ulong blk = ulong(n_glob) * ulong(kb_total) + ulong(kb);
+        const device uchar* mp = w_meta + blk * 6ul;
+        const uint i0 = uint(mp[0]) & 63u;
+        const uint i1 = uint(mp[1]) & 63u;
+        const float v0 = float(as_type<bfloat>(ushort(uint(mp[2]) | (uint(mp[3]) << 8u))));
+        const float v1 = float(as_type<bfloat>(ushort(uint(mp[4]) | (uint(mp[5]) << 8u))));
+        my_w[lane * 64u + i0] = bfloat(float(my_w[lane * 64u + i0]) + v0);
+        my_w[lane * 64u + i1] = bfloat(float(my_w[lane * 64u + i1]) + v1);
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (in_bounds) {
+      auto ta = a_chunk(int(kb * 64u));
+      auto tb = b_chunk();
+      op.run(ta, tb, acc_f);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (KS > 1) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    using tg_p_t = metal::tensor<threadgroup float, ext_t, metal::tensor_inline>;
+    constexpr int kBlockSize = TSM * TSN;
+    if (k_group > 0u) {
+      tg_p_t tP(sh.partials + ((k_group - 1u) * uint(SN) + sn_idx) * uint(kBlockSize), ext_t(TSN, TSM), str_t{1, TSN});
+      acc_f.store(tP);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_group == 0u) {
+      for (int g = 0; g < KS - 1; ++g) {
+        tg_p_t tP(sh.partials + (uint(g) * uint(SN) + sn_idx) * uint(kBlockSize), ext_t(TSN, TSM), str_t{1, TSN});
+        auto part = op.template get_destination_cooperative_tensor<a_t, b_t, float>();
+        part.load(tP);
+        MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) acc_f[i] += part[i];
+      }
+    }
+  }
+
+  if (k_group == 0u && in_bounds) {
+    if (p.out_dtype == 0u && p.accum_out == 0u && p.softcap <= 0.0f &&
+        (m_off + uint(TSM) <= M) && (n_off + uint(TSN) <= N)) {
+      auto Dout = op.template get_destination_cooperative_tensor<a_t, b_t, bfloat>();
+      MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) Dout[i] = bfloat(acc_f[i]);
+      dev_x_t tD(reinterpret_cast<device bfloat*>(Y) + ulong(m_off) * ulong(N) + ulong(n_off), ext_t(s_cols, s_rows), str_t{1, int(N)});
+      auto d = tD.template slice<TSN, TSM>(0, 0);
+      Dout.store(d);
+    } else {
+      MG_UNROLL for (uint16_t i = 0; i < acc_f.get_capacity(); i++) {
+        if (acc_f.is_valid_element(i)) {
+          auto idx = acc_f.get_multidimensional_index(i);
+          uint r_glob = m_off + uint(idx[1]);
+          uint c_glob = n_off + uint(idx[0]);
+          if (r_glob < M && c_glob < N) {
+            mg_apply_out_epilogue(
+                Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
+                acc_f[i], p.accum_out, p.softcap, p.out_dtype);
+          }
+        }
+      }
+    }
+  }
+}
+
+#define MG_INST_BLK64(NAME, CODE) \
+  template [[host_name("mg_wcodec_blk64_gemv_" #NAME)]] [[kernel]] \
+  void mg_wcodec_blk64_gemv_t<CODE>( \
+      const device bfloat*, const device uchar*, const device half*, const device uchar*, \
+      device bfloat*, constant MgWcodecGemmParams&, uint, uint, uint, uint); \
+  template [[host_name("mg_wcodec_blk64_nax_" #NAME "_16_1_4")]] [[kernel]] \
+  void mg_wcodec_blk64_nax_t<CODE, 16, 1, 4>( \
+      const device bfloat*, const device uchar*, const device half*, const device uchar*, \
+      device uchar*, constant MgWcodecGemmParams&, uint, uint, uint2); \
+  template [[host_name("mg_wcodec_blk64_nax_" #NAME "_32_1_4")]] [[kernel]] \
+  void mg_wcodec_blk64_nax_t<CODE, 32, 1, 4>( \
+      const device bfloat*, const device uchar*, const device half*, const device uchar*, \
+      device uchar*, constant MgWcodecGemmParams&, uint, uint, uint2);
+
+MG_INST_BLK64(had_i4, MG_CODEC_HAD_INT4)
+MG_INST_BLK64(sel2_i4, MG_CODEC_SEL2_HAD_INT4)
+MG_INST_BLK64(had_i6, MG_CODEC_HAD_INT6)
+MG_INST_BLK64(sel2_i6, MG_CODEC_SEL2_HAD_INT6)
+MG_INST_BLK64(had_i8, MG_CODEC_HAD_INT8)
+#undef MG_INST_BLK64
 )MSL";
 }
 

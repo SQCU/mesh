@@ -2167,7 +2167,6 @@ class PassAutoBlockSplitLinear:
             softcap = float(node.f[0]) if node.kind == MG_OP_WCODEC_LINEAR else float(node.attrs.get("softcap", 0.0))
             scale = float(node.f[1]) if node.kind == MG_OP_WCODEC_LINEAR else float(node.attrs.get("scale", 0.0))
 
-            _bf16_act_codecs = (StorageCodec.BF16, StorageCodec.NVFP4, StorageCodec.MXFP8)
             for t_idx, (act_name, k_tier, codec_tier, w_buf, s_buf, m_buf) in enumerate(active_tiers):
                 accum_out = 1 if t_idx > 0 else 0
                 is_last = t_idx == (len(active_tiers) - 1)
@@ -2181,7 +2180,6 @@ class PassAutoBlockSplitLinear:
                 )
                 u6_flags = (
                     (1 if codec_tier in HADAMARD_CODECS else 0)
-                    | (2 if (codec_tier not in _bf16_act_codecs and not act_is_f32) else 0)
                     | (16 if act_is_f32 else 0)
                     | (32 if w_is_f32 else 0)
                 )
@@ -3928,6 +3926,102 @@ class PassTypeRecurrentCodecs:
         return typed_ops
 
 
+class PassHoistOrthoBasisTransforms:
+    """IR-to-IR basis-transform hoisting & CSE pass (shared by AS5 Metal 4 & SM120 SASS).
+
+    Lifts orthogonal input whitening (`X_rot = FWHT64(X)`) OUT of individual GEMV/GEMM
+    kernels into a single explicit, CSE-shared `MG_OP_BLOCK_SPLIT_PACK` IR node per
+    unique `(x_name, M, K)`. Multiple consumers sharing `X` (e.g. Q/K/V, Gate/Up,
+    minGRU `proj_z`/`proj_h`) reuse ONE rotated activation buffer in the unified page
+    table (`0 B` hidden kernel scratch), and every downstream matmul kernel runs pure
+    coalesced load + MMA/FMA with `skip_fwd_fwht = 1`.
+    """
+
+    _FAST_HAD_CODECS = (
+        StorageCodec.HAD_INT4,
+        StorageCodec.SEL2_HAD_INT4,
+        StorageCodec.HAD_INT6,
+        StorageCodec.SEL2_HAD_INT6,
+        StorageCodec.HAD_INT8,
+    )
+
+    def run(self, graph: MeshIRGraph) -> int:
+        # Track the latest rotated transient for (x_name, M, K); invalidate if x_name is overwritten!
+        rot_cache: dict[tuple[str, int, int], str] = {}
+        new_nodes: list[IRNode] = []
+        hoisted = 0
+        reused = 0
+
+        for idx, node in enumerate(graph.nodes):
+            if node.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+                M, N, K = int(node.u[0]), int(node.u[1]), int(node.u[2])
+                codec = StorageCodec(int(node.u[3]))
+                u6 = int(node.u[6])
+                skip_fwht = (u6 & 1) != 0
+                x_is_f16 = (u6 & 2) != 0
+                x_is_f32 = (u6 & 16) != 0
+                act_mode = (u6 >> 2) & 3
+                has_i8_x = (act_mode == 0 and len(node.inputs) > 5 and node.inputs[5] is not None)
+                x_nm = node.inputs[0] if node.inputs else None
+                x_val = graph.values.get(x_nm) if x_nm else None
+                if (
+                    codec in self._FAST_HAD_CODECS
+                    and not skip_fwht
+                    and not x_is_f16
+                    and not x_is_f32
+                    and not has_i8_x
+                    and (K % 64) == 0
+                    and x_nm is not None
+                    and x_val is not None
+                    and x_val.mg_dtype == MG_DTYPE_BF16
+                ):
+                    key = (x_nm, M, K)
+                    rot_nm = rot_cache.get(key)
+                    if rot_nm is None:
+                        rot_nm = f"{x_nm}__fwht64_{idx}"
+                        graph.values[rot_nm] = IRValue(
+                            name=rot_nm,
+                            shape=(M, K),
+                            mg_dtype=MG_DTYPE_BF16,
+                            nbytes=M * K * 2,
+                            buf_kind=MG_BUF_TRANSIENT,
+                            domain=DataDomain.RESIDUAL_ACT,
+                            storage_codec=StorageCodec.BF16,
+                            in_hadamard_basis=True,
+                            basis=RAD_FWHT64_BASIS,
+                        )
+                        new_nodes.append(
+                            IRNode(
+                                kind=MG_OP_BLOCK_SPLIT_PACK,
+                                mg_dtype=MG_DTYPE_BF16,
+                                inputs=[x_nm, None],
+                                outputs=[rot_nm, None, None],
+                                u=[M, K, K, 0, 0, int(codec), 0, 0],
+                                f=[0.0, 0.0, 0.0, 0.0],
+                                attrs={"hoisted_fwht64": True},
+                            )
+                        )
+                        rot_cache[key] = rot_nm
+                        hoisted += 1
+                    else:
+                        reused += 1
+                    node.inputs[0] = rot_nm
+                    node.u[6] = u6 | 1  # skip_fwd_fwht = 1 (pure matmul!)
+                    node.attrs["hoisted_fwht64_input"] = rot_nm
+
+            new_nodes.append(node)
+            # Invalidate cache entries if any output mutates an existing activation buffer
+            for onm in node.outputs:
+                if onm is not None:
+                    dead = [k for k in rot_cache if k[0] == onm]
+                    for k in dead:
+                        del rot_cache[k]
+
+        graph.nodes = new_nodes
+        graph.pass_log.append(f"PassHoistOrthoBasisTransforms(hoisted={hoisted}, cse_reused={reused})")
+        return hoisted
+
+
 def run_numerics_ir_pipeline(
     graph: MeshIRGraph,
     *,
@@ -3949,6 +4043,7 @@ def run_numerics_ir_pipeline(
         tp_rank=tp_rank,
         registry=registry,
     ).run(graph)
+    PassHoistOrthoBasisTransforms().run(graph)
     PassCancelOrthogonalTransforms().run(graph)
     PassTypeRecurrentCodecs().run(graph)
     PassCSEAndFuseNormPairCat().run(graph)

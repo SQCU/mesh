@@ -908,8 +908,8 @@ class CompiledResidualLinear(torch.nn.Module):
                 else torch.ones(16, dtype=torch.float32),
                 requires_grad=False,
             )
-        self.u_res = torch.nn.Parameter(torch.zeros(self.out_features, self.rank_r, dtype=torch.float32), requires_grad=False)
-        self.v_res = torch.nn.Parameter(torch.zeros(self.rank_r, self.in_features, dtype=torch.float32), requires_grad=False)
+        self.u_res = torch.nn.Parameter(torch.zeros(self.out_features, self.rank_r, dtype=torch.bfloat16), requires_grad=False)
+        self.v_res = torch.nn.Parameter(torch.zeros(self.rank_r, self.in_features, dtype=torch.bfloat16), requires_grad=False)
 
     @torch.no_grad()
     def load_weights(self, w: torch.Tensor) -> None:
@@ -933,8 +933,8 @@ class CompiledResidualLinear(torch.nn.Module):
                 denom = approx.pow(2).sum().clamp_min(1e-12)
                 g = float((rem * approx).sum().item() / denom.item())
                 u_f = u_f * g
-            self.u_res.data.copy_(u_f)
-            self.v_res.data.copy_(v_f)
+            self.u_res.data.copy_(u_f.to(torch.bfloat16))
+            self.v_res.data.copy_(v_f.to(torch.bfloat16))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return torch.ops.mesh.residual_codec_linear(
