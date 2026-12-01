@@ -1317,6 +1317,8 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                             wp_arg.name,
                             ws_arg.name if isinstance(ws_arg, fx.Node) else None,
                             wm_arg.name if isinstance(wm_arg, fx.Node) else None,
+                            None,
+                            None,
                             ur_arg.name if isinstance(ur_arg, fx.Node) else None,
                             vr_arg.name,
                         ],
