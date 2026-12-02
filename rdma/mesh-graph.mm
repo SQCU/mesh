@@ -1216,73 +1216,107 @@ template [[host_name("mg_sum_norm_f32_w8")]] [[kernel]] void mg_sum_norm<float, 
   const bool pure_sum = (flags & 4u) != 0u;
   const bool do_wait = (ranks > 1u);
   const uint bpr = dim / 64u;
+  const uint n_sgs = min(bpr, 32u);
   const uint blk0 = row * bpr;
   const uint pg0 = blk0 / 60u;
   const uint pg1 = (blk0 + bpr - 1u) / 60u;
   const uint npg = pg1 - pg0 + 1u;
 
   const ulong base = ulong(row) * dim;
-  const uint k0 = sg * 64u + lane * 2u;
-  float mine0 = (k0 < dim) ? float(own[base + k0]) : 0.0f;
-  float mine1 = (k0 + 1u < dim) ? float(own[base + k0 + 1u]) : 0.0f;
-  float res0  = (k0 < dim && has_res) ? float(residual[base + k0]) : 0.0f;
-  float res1  = (k0 + 1u < dim && has_res) ? float(residual[base + k0 + 1u]) : 0.0f;
-  float g10   = (k0 < dim && has_w1) ? float(w1[k0]) : 1.0f;
-  float g11   = (k0 + 1u < dim && has_w1) ? float(w1[k0 + 1u]) : 1.0f;
-  float g20   = (k0 < dim && twice) ? float(w2[k0]) : 1.0f;
-  float g21   = (k0 + 1u < dim && twice) ? float(w2[k0 + 1u]) : 1.0f;
 
-  threadgroup uint tg_phys[32];
+  threadgroup uint tg_phys[64];
   if (do_wait) {
     if (wmode == 4u) {
       const uint total_polls = ranks * npg;
-      for (uint idx = i; idx < total_polls; idx += 32u) {
+      for (uint idx = i; idx < total_polls; idx += n_sgs * 32u) {
         const uint q = idx / npg;
         const uint po = idx % npg;
-        tg_phys[q * 4u + po] = (q == me) ? 0xffffffffu : mesh_poll_land(W, land_idx[lbase + q * ppf + pg0 + po], 0u);
+        tg_phys[q * 8u + po] = (q == me) ? 0xffffffffu : mesh_poll_land(W, land_idx[lbase + q * ppf + pg0 + po], 0u);
       }
     } else {
-      if (i < npg) tg_phys[i] = mesh_poll_land(W, land_idx[lbase + pg0 + i], ranks - 1u);
+      for (uint idx = i; idx < npg; idx += n_sgs * 32u) {
+        tg_phys[idx] = mesh_poll_land(W, land_idx[lbase + pg0 + idx], ranks - 1u);
+      }
     }
     threadgroup_barrier(mem_flags::mem_device);
     mesh_sys_fence();
   }
 
-  float a = 0.0f, b = 0.0f;
-  if (do_wait && sg < bpr) {
-    const uint blk = blk0 + sg;
-    const uint pg = blk / 60u;
-    const uint blk_in_pg = blk % 60u;
-    if (wmode == 4u) {
-      for (uint q = 0; q < ranks; q++) {
-        if (q == me) continue;
-        const uint phys = tg_phys[q * 4u + (pg - pg0)];
-        if (phys == 0xffffffffu) continue;
-        const ulong off = ulong(phys) * 4096ul + ulong(blk_in_pg) * 68ul;
-        const float sc = float(mesh_sys_read<half>(arena + off, lane >= 16u ? 1u : 0u));
-        a += float(mesh_sys_read<char>(arena + off + 4ul, lane * 2u)) * sc;
-        b += float(mesh_sys_read<char>(arena + off + 4ul, lane * 2u + 1u)) * sc;
-      }
-      fwht64_simd_pair(a, b, lane);
-    } else {
-      const uint phys = tg_phys[pg - pg0];
-      if (phys != 0xffffffffu) {
-        const ulong off = ulong(phys) * 4096ul + ulong(blk_in_pg) * 68ul;
-        const float sc = float(mesh_sys_read<half>(arena + off, lane >= 16u ? 1u : 0u));
-        a = float(mesh_sys_read<char>(arena + off + 4ul, lane * 2u)) * sc;
-        b = float(mesh_sys_read<char>(arena + off + 4ul, lane * 2u + 1u)) * sc;
-        fwht64_simd_pair(a, b, lane);
-      }
-    }
-  }
-
   if (pure_sum) {
-    if (k0 < dim) h[base + k0] = bfloat(mine0 + a);
-    if (k0 + 1u < dim) h[base + k0 + 1u] = bfloat(mine1 + b);
+    for (uint b_idx = sg; b_idx < bpr; b_idx += n_sgs) {
+      const uint k0 = b_idx * 64u + lane * 2u;
+      float mine0 = (k0 < dim) ? float(own[base + k0]) : 0.0f;
+      float mine1 = (k0 + 1u < dim) ? float(own[base + k0 + 1u]) : 0.0f;
+      float a = 0.0f, b = 0.0f;
+      if (do_wait) {
+        const uint blk = blk0 + b_idx;
+        const uint pg = blk / 60u;
+        const uint blk_in_pg = blk % 60u;
+        if (wmode == 4u) {
+          for (uint q = 0; q < ranks; q++) {
+            if (q == me) continue;
+            const uint phys = tg_phys[q * 8u + (pg - pg0)];
+            if (phys == 0xffffffffu) continue;
+            const ulong off = ulong(phys) * 4096ul + ulong(blk_in_pg) * 68ul;
+            const float sc = float(mesh_sys_read<half>(arena + off, lane >= 16u ? 1u : 0u));
+            a += float(mesh_sys_read<char>(arena + off + 4ul, lane * 2u)) * sc;
+            b += float(mesh_sys_read<char>(arena + off + 4ul, lane * 2u + 1u)) * sc;
+          }
+          fwht64_simd_pair(a, b, lane);
+        } else {
+          const uint phys = tg_phys[pg - pg0];
+          if (phys != 0xffffffffu) {
+            const ulong off = ulong(phys) * 4096ul + ulong(blk_in_pg) * 68ul;
+            const float sc = float(mesh_sys_read<half>(arena + off, lane >= 16u ? 1u : 0u));
+            a = float(mesh_sys_read<char>(arena + off + 4ul, lane * 2u)) * sc;
+            b = float(mesh_sys_read<char>(arena + off + 4ul, lane * 2u + 1u)) * sc;
+            fwht64_simd_pair(a, b, lane);
+          }
+        }
+      }
+      if (k0 < dim) h[base + k0] = bfloat(mine0 + a);
+      if (k0 + 1u < dim) h[base + k0 + 1u] = bfloat(mine1 + b);
+    }
   } else {
-    float v0 = (k0 < dim) ? float(bfloat(mine0 + a)) : 0.0f;
-    float v1 = (k0 + 1u < dim) ? float(bfloat(mine1 + b)) : 0.0f;
-    float acc = v0 * v0 + v1 * v1;
+    const uint k_iters = min((bpr + n_sgs - 1u) / n_sgs, 8u);
+    float v0[8], v1[8];
+    float acc = 0.0f;
+    for (uint it = 0u; it < k_iters; ++it) {
+      const uint b_idx = sg + it * n_sgs;
+      const uint k0 = b_idx * 64u + lane * 2u;
+      float mine0 = (b_idx < bpr && k0 < dim) ? float(own[base + k0]) : 0.0f;
+      float mine1 = (b_idx < bpr && k0 + 1u < dim) ? float(own[base + k0 + 1u]) : 0.0f;
+      float a = 0.0f, b = 0.0f;
+      if (do_wait && b_idx < bpr) {
+        const uint blk = blk0 + b_idx;
+        const uint pg = blk / 60u;
+        const uint blk_in_pg = blk % 60u;
+        if (wmode == 4u) {
+          for (uint q = 0; q < ranks; q++) {
+            if (q == me) continue;
+            const uint phys = tg_phys[q * 8u + (pg - pg0)];
+            if (phys == 0xffffffffu) continue;
+            const ulong off = ulong(phys) * 4096ul + ulong(blk_in_pg) * 68ul;
+            const float sc = float(mesh_sys_read<half>(arena + off, lane >= 16u ? 1u : 0u));
+            a += float(mesh_sys_read<char>(arena + off + 4ul, lane * 2u)) * sc;
+            b += float(mesh_sys_read<char>(arena + off + 4ul, lane * 2u + 1u)) * sc;
+          }
+          fwht64_simd_pair(a, b, lane);
+        } else {
+          const uint phys = tg_phys[pg - pg0];
+          if (phys != 0xffffffffu) {
+            const ulong off = ulong(phys) * 4096ul + ulong(blk_in_pg) * 68ul;
+            const float sc = float(mesh_sys_read<half>(arena + off, lane >= 16u ? 1u : 0u));
+            a = float(mesh_sys_read<char>(arena + off + 4ul, lane * 2u)) * sc;
+            b = float(mesh_sys_read<char>(arena + off + 4ul, lane * 2u + 1u)) * sc;
+            fwht64_simd_pair(a, b, lane);
+          }
+        }
+      }
+      v0[it] = (b_idx < bpr && k0 < dim) ? float(bfloat(mine0 + a)) : 0.0f;
+      v1[it] = (b_idx < bpr && k0 + 1u < dim) ? float(bfloat(mine1 + b)) : 0.0f;
+      acc += v0[it] * v0[it] + v1[it] * v1[it];
+    }
     threadgroup float sums[32];
     threadgroup float inv[1];
     for (uint pass = 0; pass < 1u + twice; pass++) {
@@ -1298,18 +1332,29 @@ template [[host_name("mg_sum_norm_f32_w8")]] [[kernel]] void mg_sum_norm<float, 
       threadgroup_barrier(mem_flags::mem_threadgroup);
       const float scale = inv[0];
       acc = 0.0f;
-      if (k0 < dim) {
-        if (pass == 0) {
-          bfloat nv0 = has_w1 ? bfloat(float(bfloat(g10)) * float(bfloat(v0 * scale))) : bfloat(v0 * scale);
-          bfloat nv1 = has_w1 ? bfloat(float(bfloat(g11)) * float(bfloat(v1 * scale))) : bfloat(v1 * scale);
-          bfloat x0 = has_res ? bfloat(res0 + float(nv0)) : nv0;
-          bfloat x1 = has_res ? bfloat(res1 + float(nv1)) : nv1;
-          h[base + k0] = x0; h[base + k0 + 1u] = x1;
-          v0 = float(x0); v1 = float(x1);
-          acc = v0 * v0 + v1 * v1;
-        } else {
-          normed[base + k0] = bfloat(float(bfloat(g20)) * float(bfloat(v0 * scale)));
-          normed[base + k0 + 1u] = bfloat(float(bfloat(g21)) * float(bfloat(v1 * scale)));
+      for (uint it = 0u; it < k_iters; ++it) {
+        const uint b_idx = sg + it * n_sgs;
+        const uint k0 = b_idx * 64u + lane * 2u;
+        if (b_idx < bpr && k0 < dim) {
+          if (pass == 0) {
+            const float g10 = has_w1 ? float(w1[k0]) : 1.0f;
+            const float g11 = (k0 + 1u < dim && has_w1) ? float(w1[k0 + 1u]) : 1.0f;
+            const float res0 = has_res ? float(residual[base + k0]) : 0.0f;
+            const float res1 = (k0 + 1u < dim && has_res) ? float(residual[base + k0 + 1u]) : 0.0f;
+            bfloat nv0 = has_w1 ? bfloat(float(bfloat(g10)) * float(bfloat(v0[it] * scale))) : bfloat(v0[it] * scale);
+            bfloat nv1 = has_w1 ? bfloat(float(bfloat(g11)) * float(bfloat(v1[it] * scale))) : bfloat(v1[it] * scale);
+            bfloat x0 = has_res ? bfloat(res0 + float(nv0)) : nv0;
+            bfloat x1 = has_res ? bfloat(res1 + float(nv1)) : nv1;
+            h[base + k0] = x0;
+            if (k0 + 1u < dim) h[base + k0 + 1u] = x1;
+            v0[it] = float(x0); v1[it] = float(x1);
+            acc += v0[it] * v0[it] + v1[it] * v1[it];
+          } else {
+            const float g20 = float(w2[k0]);
+            const float g21 = (k0 + 1u < dim) ? float(w2[k0 + 1u]) : 1.0f;
+            normed[base + k0] = bfloat(float(bfloat(g20)) * float(bfloat(v0[it] * scale)));
+            if (k0 + 1u < dim) normed[base + k0 + 1u] = bfloat(float(bfloat(g21)) * float(bfloat(v1[it] * scale)));
+          }
         }
       }
     }
@@ -4475,7 +4520,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBuffer:g->counter_buf offset:rdone_off atIndex:11];
           [enc setBytes:hcfg length:sizeof(hcfg) atIndex:12];
           [enc setBytes:&eps length:sizeof(eps) atIndex:13];
-          [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake((dim / 64u) * 32u, 1, 1)];
+          const uint32_t had8_sgs = std::min<uint32_t>(dim / 64u, 32u);
+          [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(had8_sgs * 32u, 1, 1)];
           if (is_sconv) {
             if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             MgSconvDesc sd{};
