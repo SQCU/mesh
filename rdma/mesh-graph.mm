@@ -3564,6 +3564,46 @@ static id<MTLComputePipelineState> get_pso(mesh_graph *g, id<MTLLibrary> lib, co
   }
 }
 
+static id<MTLComputePipelineState> get_wcodec_blk64_pso(
+    mesh_graph *g, bool is_nax, uint32_t tsm, const MgCodecDesc &d) {
+  const uint32_t key_u = d.pso_key(is_nax ? 1u : 0u, tsm);
+  const std::string key = "__fc_blk64_" + std::to_string(key_u);
+  auto it = g->psos.find(key);
+  if (it != g->psos.end()) return it->second;
+  SharedMetalCtx &sc = shared_metal();
+  std::lock_guard<std::mutex> lk(sc.mu);
+  auto sit = sc.psos.find(key);
+  if (sit != sc.psos.end()) {
+    g->psos[key] = sit->second;
+    return sit->second;
+  }
+  MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
+  uint32_t v0 = d.atom, v1 = d.scale_fmt, v2 = d.sparse_k, v3 = d.sparse_dt, v4 = d.lut_kind;
+  [fcv setConstantValue:&v0 type:MTLDataTypeUInt atIndex:0];
+  [fcv setConstantValue:&v1 type:MTLDataTypeUInt atIndex:1];
+  [fcv setConstantValue:&v2 type:MTLDataTypeUInt atIndex:2];
+  [fcv setConstantValue:&v3 type:MTLDataTypeUInt atIndex:3];
+  [fcv setConstantValue:&v4 type:MTLDataTypeUInt atIndex:4];
+  NSString *fname = is_nax ? (tsm == 32u ? @"mg_wcodec_blk64_nax_fc_32" : @"mg_wcodec_blk64_nax_fc_16")
+                           : @"mg_wcodec_blk64_gemv_fc";
+  NSError *err = nil;
+  id<MTLFunction> fn = [g->lib_wcodec newFunctionWithName:fname constantValues:fcv error:&err];
+  if (!fn) {
+    fprintf(stderr, "mesh-graph: FC specialize failed for %s (key=0x%x): %s\n",
+            fname.UTF8String, key_u, err ? err.localizedDescription.UTF8String : "unknown");
+    return nil;
+  }
+  id<MTLComputePipelineState> pso = [g->dev newComputePipelineStateWithFunction:fn error:&err];
+  if (!pso) {
+    fprintf(stderr, "mesh-graph: FC PSO error for %s (key=0x%x): %s\n",
+            fname.UTF8String, key_u, err ? err.localizedDescription.UTF8String : "unknown");
+    return nil;
+  }
+  sc.psos[key] = pso;
+  g->psos[key] = pso;
+  return pso;
+}
+
 struct BootJoinMsg {
   uint32_t magic;
   uint32_t rank;
@@ -6361,29 +6401,49 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           break;
         }
 
-        // Fast-path 2d & 3d: Pure compile-time-specialized Block-64 coalesced GEMV (M<=4) &
-        // zero-barrier KS=4 MPP NAX (M>=5) for pre-rotated Hadamard/SEL2 codecs (basis hoisted in IR!).
-        const bool is_blk64_fast =
+        // Fast-path 2d & 3d: Compositional Function-Constant Block-64 GEMV (M<=4) &
+        // zero-barrier KS=4 MPP NAX (M>=5) for ALL (Atom x ScaleFmt x Basis x SparseK x LutKind)!
+        const MgCodecDesc cdesc = mg_codec_desc_decode(codec, op.u[6]);
+        const bool is_desc_mode = (codec & MG_CODEC_DESC_MAGIC) != 0u;
+        const bool is_blk64_atom = (cdesc.atom <= MG_ATOM_INT4_ASYM_ZP);
+        const bool is_blk64_legacy =
             (codec == MG_CODEC_HAD_INT4 || codec == MG_CODEC_SEL2_HAD_INT4 ||
              codec == MG_CODEC_HAD_INT6 || codec == MG_CODEC_SEL2_HAD_INT6 ||
              codec == MG_CODEC_HAD_INT8 || codec == MG_CODEC_LUT4_16);
         const uint32_t sg_hint = (op.u[6] >> 8u) & 15u;
         const bool compiler_exec = (op.u[6] & 0x1000u) != 0u;
         const uint32_t tsm_hint = (op.u[6] >> 13u) & 3u;
-        if (is_blk64_fast && skip_fwd_fwht && (K % 64u == 0u) && x_dt == 0u && out_dt == 0u) {
-          const char *tag = (codec == MG_CODEC_HAD_INT4) ? "had_i4"
-                          : (codec == MG_CODEC_SEL2_HAD_INT4) ? "sel2_i4"
-                          : (codec == MG_CODEC_HAD_INT6) ? "had_i6"
-                          : (codec == MG_CODEC_SEL2_HAD_INT6) ? "sel2_i6"
-                          : (codec == MG_CODEC_LUT4_16) ? "lut4_16"
-                                                        : "had_i8";
-          char kn[64];
+        const bool need_inline_rot = (cdesc.basis != MG_BASIS_IDENTITY) && !skip_fwd_fwht;
+        const bool can_blk64_fc =
+            is_blk64_atom && (K % 64u == 0u) && x_dt == 0u && out_dt == 0u &&
+            (is_desc_mode || (is_blk64_legacy && skip_fwd_fwht));
+        if (can_blk64_fc) {
+          id<MTLBuffer> x_use = bx.mtl;
+          NSUInteger x_use_off = bx.off;
+          if (need_inline_rot) {
+            const bool has_pt_had = (op.in[11] >= 0);
+            id<MTLBuffer> rot_scr = has_pt_had ? g->bufs[op.in[11]].mtl : g->wcodec_scratch;
+            const NSUInteger rot_off = has_pt_had ? g->bufs[op.in[11]].off : 0;
+            const size_t rot_cap = has_pt_had ? static_cast<size_t>(g->bufs[op.in[11]].nbytes) : g->wcodec_scratch_bytes;
+            if (rot_scr && static_cast<size_t>(M) * K * sizeof(uint16_t) <= rot_cap) {
+              const uint32_t rcfg[3] = {M, K, cdesc.walsh_row};
+              [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_rot_x_bf16")];
+              [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+              [enc setBuffer:rot_scr offset:rot_off atIndex:1];
+              [enc setBytes:rcfg length:sizeof(rcfg) atIndex:2];
+              const uint32_t n_kb = K >> 6u;
+              [enc dispatchThreadgroups:MTLSizeMake((n_kb + 3u) / 4u, M, 1)
+                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+              if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+              x_use = rot_scr;
+              x_use_off = rot_off;
+            }
+          }
           const bool use_gemv = compiler_exec ? (exec_cd == MG_EXEC_SIMD_GEMV && M <= 4u) : (M <= 4u);
           if (use_gemv) {
             const uint32_t sg_tg = (sg_hint == 1u || sg_hint == 2u || sg_hint == 4u) ? sg_hint : 4u;
-            snprintf(kn, sizeof(kn), "mg_wcodec_blk64_gemv_%s", tag);
-            [enc setComputePipelineState:get_pso(g, g->lib_wcodec, kn)];
-            [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+            [enc setComputePipelineState:get_wcodec_blk64_pso(g, false, 16u, cdesc)];
+            [enc setBuffer:x_use offset:x_use_off atIndex:0];
             [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
             [enc setBuffer:bs.mtl offset:bs.off atIndex:2];
             [enc setBuffer:bm.mtl offset:bm.off atIndex:3];
@@ -6393,9 +6453,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                 threadsPerThreadgroup:MTLSizeMake(sg_tg * 32u, 1, 1)];
           } else {
             const uint32_t tsm = (tsm_hint == 1u) ? 16u : ((tsm_hint == 2u) ? 32u : ((M <= 16u) ? 16u : 32u));
-            snprintf(kn, sizeof(kn), "mg_wcodec_blk64_nax_%s_%u_1_4", tag, tsm);
-            [enc setComputePipelineState:get_pso(g, g->lib_wcodec, kn)];
-            [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+            [enc setComputePipelineState:get_wcodec_blk64_pso(g, true, tsm, cdesc)];
+            [enc setBuffer:x_use offset:x_use_off atIndex:0];
             [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
             [enc setBuffer:bs.mtl offset:bs.off atIndex:2];
             [enc setBuffer:bm.mtl offset:bm.off atIndex:3];
@@ -8227,14 +8286,14 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       break;
     case MG_OP_WCODEC_LINEAR:
       if (op.u[5] != 0u && op.out[0] >= 0) op_add_r(g, rw, op.out[0]);
-      if (op.u[3] != MG_CODEC_NVFP4 && op.u[3] != MG_CODEC_MXFP8) {
+      if (mg_codec_desc_decode(op.u[3], op.u[6]).basis != MG_BASIS_IDENTITY && (op.u[6] & 1u) == 0u) {
         if (op.in[11] >= 0) op_add_rw(g, rw, op.in[11]);
         else rw.uses_wcodec_scratch = true;
       }
       break;
     case MG_OP_WCODEC_LINEAR_PUBLISH:
       if (op.u[5] != 0u && op.out[0] >= 0) op_add_r(g, rw, op.out[0]);
-      if (op.u[3] != MG_CODEC_NVFP4 && op.u[3] != MG_CODEC_MXFP8) {
+      if (mg_codec_desc_decode(op.u[3], op.u[6]).basis != MG_BASIS_IDENTITY && (op.u[6] & 1u) == 0u) {
         if (op.in[11] >= 0) op_add_rw(g, rw, op.in[11]);
         else rw.uses_wcodec_scratch = true;
       }
@@ -9619,7 +9678,8 @@ int mesh_graph_compile(mesh_graph_t *g) {
         if (op.kind == MG_OP_CTRL_UP_GATE_NORM && op.in[11] < 0) {
           need_legacy_ctrl_scratch = true;
         } else if (op.kind == MG_OP_WCODEC_LINEAR || op.kind == MG_OP_WCODEC_LINEAR_PUBLISH) {
-          if (op.u[3] == MG_CODEC_BF16 || op.u[3] == MG_CODEC_NVFP4 || op.u[3] == MG_CODEC_MXFP8 || (op.u[6] & 1u) != 0u || op.in[11] >= 0) continue;
+          const MgCodecDesc cd_sc = mg_codec_desc_decode(op.u[3], op.u[6]);
+          if (cd_sc.basis == MG_BASIS_IDENTITY || (op.u[6] & 1u) != 0u || op.in[11] >= 0) continue;
           const size_t need = aln256(static_cast<size_t>(op.u[0]) * op.u[2] * 2u);
           if (need > max_wcodec_bytes) max_wcodec_bytes = need;
         } else if (op.kind == MG_OP_MOE_GROUPED_WCODEC || op.kind == MG_OP_MOE_GROUPED_WCODEC_PUBLISH) {

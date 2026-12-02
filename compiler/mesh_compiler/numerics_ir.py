@@ -1794,9 +1794,11 @@ class PassCancelOrthogonalTransforms:
         def _is_had_wcodec_consumer(n: IRNode) -> bool:
             if n.kind not in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_MOE_GROUPED_WCODEC):
                 return False
+            from .codec_algebra import CodecDescriptor
+
             codec_id = int(n.u[3]) if n.kind != MG_OP_MOE_GROUPED_WCODEC else int(n.u[4])
             try:
-                return StorageCodec(codec_id) in HADAMARD_CODECS
+                return CodecDescriptor.from_legacy(codec_id).is_rotated
             except ValueError:
                 return False
 
@@ -2313,22 +2315,40 @@ class PassSelectExecCodomain:
             arch_hint = node.attrs.get("node_arch", self.node_arch or target)
             arch = get_node_arch(arch_hint) if arch_hint is not None else M5_ULTRA_NODE
             if node.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+                from .codec_algebra import AtomId, CodecDescriptor
+
                 m, n_out, k_in = int(node.u[0]), int(node.u[1]), int(node.u[2])
-                codec = StorageCodec(int(node.u[3]))
+                raw_c = int(node.u[3])
+                cd = CodecDescriptor.from_legacy(raw_c, int(node.attrs.get("antithetic_depth_idx", 0)))
+                legacy_sc = cd.to_legacy_storage_codec()
                 cur_ec = ExecCodomain(int(node.u[4]))
-                struct = STORAGE_CODEC_STRUCTURES.get(codec)
+                struct = STORAGE_CODEC_STRUCTURES.get(legacy_sc) if legacy_sc is not None else None
+                if struct is None:
+                    from .hardware_model import CodecStructure
+                    struct = CodecStructure(
+                        bpe_payload=cd.bpe(),
+                        block_elems=64,
+                        k_align=64,
+                        basis_ops_per_elem=6.0 if cd.is_rotated else 0.0,
+                        unpack_ops_by_operand=((HwOperand.BF16, 2.0 + 1.5 * float(cd.sparse_k)),),
+                        sram_lut_bytes=64 if cd.atom == AtomId.LUT4_16 else 0,
+                    )
                 if cur_ec == ExecCodomain.AUTO:
-                    if struct is not None and not bool(node.attrs.get("is_qk_dot", False)):
+                    if not bool(node.attrs.get("is_qk_dot", False)):
                         m_cross = derive_gemv_mma_crossover_m(arch, struct, max(n_out, 64), max(k_in, 64))
                         if m < m_cross:
                             ec = ExecCodomain.SIMD_GEMV
-                        elif codec in (StorageCodec.HAD_INT4, StorageCodec.HAD_INT6, StorageCodec.HAD_INT8) and arch.supports_mma(HwOperand.I8):
+                        elif (
+                            cd.sparse_k == 0
+                            and cd.atom in (AtomId.INT4_SYM, AtomId.INT6_SYM, AtomId.INT8_SYM)
+                            and arch.supports_mma(HwOperand.I8)
+                        ):
                             ec = ExecCodomain.MPP_I8
                         else:
                             ec = ExecCodomain.MPP_F16
                     else:
                         ec = resolve_exec_codomain(
-                            codec,
+                            legacy_sc if legacy_sc is not None else StorageCodec.LUT4_16,
                             m,
                             is_qk_dot=bool(node.attrs.get("is_qk_dot", False)),
                             target=target,
@@ -2336,8 +2356,8 @@ class PassSelectExecCodomain:
                     node.u[4] = int(ec)
                     node.attrs["exec_codomain"] = ec
                     resolved += 1
-                elif target is not None:
-                    admit_storage_codec_pair(codec, cur_ec, target=target)
+                elif target is not None and legacy_sc is not None:
+                    admit_storage_codec_pair(legacy_sc, cur_ec, target=target)
 
                 # Emit NodeArch-derived schedule hints into u[6] bits 8..14.
                 feas = derive_tiling_and_occupancy(arch, n_output=max(n_out, 1))
@@ -3454,11 +3474,16 @@ class PassTypeRecurrentCodecs:
                 carry_steps += 1
                 typed_ops += 1
             elif node.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
-                sc = StorageCodec(int(node.u[3]))
-                if sc == StorageCodec.BF16 and (int(node.u[6]) & 32) == 0:
+                from .codec_algebra import AtomId, CodecDescriptor, SparseOutlierSplit, ATOM_WIRE_BF16
+
+                cd = CodecDescriptor.from_legacy(int(node.u[3]), int(node.attrs.get("antithetic_depth_idx", 0)))
+                sc = cd.to_legacy_storage_codec()
+                if cd.atom == AtomId.BF16 and cd.sparse_k == 0 and (int(node.u[6]) & 32) == 0:
                     continue
+                base_e = _expr_for_wcodec(sc if sc is not None else StorageCodec.LUT4_16, had_depth)
+                if sc is None and cd.sparse_k > 0:
+                    base_e = SparseOutlierSplit(cd.sparse_k, 64, ATOM_WIRE_BF16, base_e)
                 if node.attrs.get("residual_rank", 0) > 0:
-                    base_e = _expr_for_wcodec(sc, had_depth)
                     ex = ResidualCode(
                         base=base_e,
                         residual=ATOM_INT8,
@@ -3469,10 +3494,10 @@ class PassTypeRecurrentCodecs:
                     )
                     residual_linears += 1
                 else:
-                    ex = _expr_for_wcodec(sc, had_depth)
-                if sc in HADAMARD_CODECS:
+                    ex = base_e
+                if cd.is_rotated:
                     if "antithetic_depth_idx" not in node.attrs:
-                        node.attrs["antithetic_depth_idx"] = had_depth
+                        node.attrs["antithetic_depth_idx"] = cd.walsh_row if cd.walsh_row else had_depth
                     had_depth += 1
                 w_nm = node.inputs[1] if len(node.inputs) > 1 else None
                 if w_nm and w_nm in graph.values:
@@ -3540,8 +3565,10 @@ class PassHoistOrthoBasisTransforms:
 
         for idx, node in enumerate(graph.nodes):
             if node.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+                from .codec_algebra import AtomId, CodecDescriptor
+
                 M, N, K = int(node.u[0]), int(node.u[1]), int(node.u[2])
-                codec = StorageCodec(int(node.u[3]))
+                cd = CodecDescriptor.from_legacy(int(node.u[3]), int(node.attrs.get("antithetic_depth_idx", 0)))
                 u6 = int(node.u[6])
                 skip_fwht = (u6 & 1) != 0
                 x_is_f16 = (u6 & 2) != 0
@@ -3551,7 +3578,8 @@ class PassHoistOrthoBasisTransforms:
                 x_nm = node.inputs[0] if node.inputs else None
                 x_val = graph.values.get(x_nm) if x_nm else None
                 if (
-                    codec in self._FAST_HAD_CODECS
+                    cd.is_rotated
+                    and int(cd.atom) <= int(AtomId.INT4_ASYM_ZP)
                     and not skip_fwht
                     and not x_is_f16
                     and not x_is_f32
@@ -3561,7 +3589,7 @@ class PassHoistOrthoBasisTransforms:
                     and x_val is not None
                     and x_val.mg_dtype == MG_DTYPE_BF16
                 ):
-                    walsh_row = int(node.attrs.get("antithetic_depth_idx", 0)) & 63
+                    walsh_row = (cd.walsh_row or int(node.attrs.get("antithetic_depth_idx", 0))) & 63
                     basis = antithetic_fwht64_basis(walsh_row) if walsh_row > 0 else RAD_FWHT64_BASIS
                     key = (x_nm, M, K, walsh_row)
                     rot_nm = rot_cache.get(key)
@@ -3584,7 +3612,7 @@ class PassHoistOrthoBasisTransforms:
                                 mg_dtype=MG_DTYPE_BF16,
                                 inputs=[x_nm, None],
                                 outputs=[rot_nm, None, None],
-                                u=[M, K, K, 0, 0, int(codec), 0, walsh_row << 16],
+                                u=[M, K, K, 0, 0, int(StorageCodec.HAD_INT4), 0, walsh_row << 16],
                                 f=[0.0, 0.0, 0.0, 0.0],
                                 attrs={
                                     "hoisted_fwht64": True,

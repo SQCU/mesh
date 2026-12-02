@@ -517,7 +517,16 @@ def _dequant_wcodec_2d(
     k_in: int,
     depth_idx: int = 0,
 ) -> torch.Tensor:
-    """Exact eager reference weight dequantizer for all StorageCodec ids -> float32 [n_out, k_in]."""
+    """Exact eager reference weight dequantizer for all StorageCodec & CodecDescriptor ids -> float32 [n_out, k_in]."""
+    from .codec_algebra import CODEC_DESC_MAGIC, CodecDescriptor
+
+    if int(codec_id) & CODEC_DESC_MAGIC:
+        from .codec_optimizer import dequant_codec_descriptor
+
+        desc = CodecDescriptor.unpack_u32(int(codec_id))
+        ws = w_scale if w_scale is not None else torch.ones((1,), dtype=torch.float16, device=w_payload.device)
+        wm = w_meta if w_meta is not None else torch.zeros((64,), dtype=torch.uint8, device=w_payload.device)
+        return dequant_codec_descriptor(w_payload, ws, wm, desc, int(n_out), int(k_in))
     codec = StorageCodec(int(codec_id))
 
     def _inv_fwht(wf: torch.Tensor) -> torch.Tensor:
@@ -878,62 +887,94 @@ def _(x, w_payload, w_scale, w_meta, u_res, v_res, codec_id, n_out, k_in, softca
 def _alloc_wcodec_params(
     in_features: int,
     out_features: int,
-    codec: StorageCodec,
+    codec: StorageCodec | Any,
 ) -> tuple[torch.nn.Parameter, torch.nn.Parameter, torch.nn.Parameter]:
-    codec = StorageCodec(codec)
-    if codec == StorageCodec.NVFP4:
+    from .codec_algebra import AtomId, CodecDescriptor, LutKind, ScaleFmt
+
+    desc = codec if isinstance(codec, CodecDescriptor) else CodecDescriptor.from_legacy(codec)
+    if desc.atom == AtomId.BF16 and desc.sparse_k == 0 and not desc.is_rotated:
+        return (
+            torch.nn.Parameter(torch.zeros(out_features, in_features, dtype=torch.bfloat16), requires_grad=False),
+            torch.nn.Parameter(torch.ones(1, dtype=torch.float16), requires_grad=False),
+            torch.nn.Parameter(torch.zeros(64, dtype=torch.uint8), requires_grad=False),
+        )
+    if desc.atom == AtomId.FP4_E2M1 and desc.sparse_k == 0 and not desc.is_rotated:
         return (
             torch.nn.Parameter(torch.zeros(out_features, in_features // 2, dtype=torch.uint8), requires_grad=False),
             torch.nn.Parameter(torch.zeros(out_features, in_features // 16, dtype=torch.uint8), requires_grad=False),
             torch.nn.Parameter(torch.ones(1, dtype=torch.float32), requires_grad=False),
         )
     nb = in_features // 64
-    b64 = {
-        StorageCodec.HAD_INT4: 32,
-        StorageCodec.SEL2_HAD_INT4: 32,
-        StorageCodec.LUT4_16: 32,
-        StorageCodec.HAD_INT6: 48,
-        StorageCodec.SEL2_HAD_INT6: 48,
-    }.get(codec, 64)
-    wd = torch.nn.Parameter(torch.zeros(out_features, nb * b64, dtype=torch.uint8), requires_grad=False)
-    ws = torch.nn.Parameter(
-        torch.zeros(out_features, in_features // 32, dtype=torch.uint8)
-        if codec == StorageCodec.MXFP8
-        else torch.zeros(out_features, nb, dtype=torch.float16),
+    b64 = desc.block64_data_bytes()
+    wd = torch.nn.Parameter(
+        torch.zeros(out_features, in_features, dtype=torch.bfloat16)
+        if desc.atom == AtomId.BF16
+        else torch.zeros(out_features, nb * b64, dtype=torch.uint8),
         requires_grad=False,
     )
-    wm = torch.nn.Parameter(
-        torch.zeros(out_features, nb * 6, dtype=torch.uint8)
-        if codec in (StorageCodec.SEL2_HAD_INT4, StorageCodec.SEL2_HAD_INT6)
-        else torch.ones(16, dtype=torch.float32),
-        requires_grad=False,
-    )
+    if desc.scale_fmt == ScaleFmt.BLK16_FP8_E4M3:
+        ws = torch.nn.Parameter(torch.zeros(out_features, in_features // 16, dtype=torch.uint8), requires_grad=False)
+    elif desc.scale_fmt == ScaleFmt.BLK32_E8M0:
+        ws = torch.nn.Parameter(torch.zeros(out_features, in_features // 32, dtype=torch.uint8), requires_grad=False)
+    elif desc.scale_fmt == ScaleFmt.BLK64_FP16_ZP:
+        ws = torch.nn.Parameter(torch.zeros(out_features, nb, 2, dtype=torch.float16), requires_grad=False)
+    else:
+        ws = torch.nn.Parameter(torch.zeros(out_features, max(1, nb), dtype=torch.float16), requires_grad=False)
+
+    if desc.sparse_k > 0:
+        total_m = desc.meta_header_bytes() + out_features * nb * desc.block64_sparse_bytes()
+        wm = torch.nn.Parameter(torch.zeros(total_m, dtype=torch.uint8), requires_grad=False)
+    elif desc.lut_kind == LutKind.LUT16_F32:
+        wm = torch.nn.Parameter(torch.ones(16, dtype=torch.float32), requires_grad=False)
+    elif desc.lut_kind == LutKind.NVFP4_GSCALE:
+        wm = torch.nn.Parameter(torch.ones(1, dtype=torch.float32), requires_grad=False)
+    else:
+        wm = torch.nn.Parameter(torch.ones(16, dtype=torch.float32), requires_grad=False)
     return wd, ws, wm
 
 
 class WCodecCompiledLinear(torch.nn.Module):
-    """Single-stratum compressed linear (``LUT4_16``, ``HAD_INT4/6/8``, ``SEL2_*``, ``NVFP4``, ``MXFP8``)
-    with Walsh-antithetic ``depth_idx``, optional offline Cholesky LDLQ, and optional bias."""
+    """Factorized single-term compressed linear accepting any ``CodecDescriptor``, ``CodecExpr``,
+    or legacy ``StorageCodec`` (covering ALL ``Atom x ScaleFmt x Basis(walsh) x SparseK`` compositions)."""
 
     def __init__(
         self,
         in_features: int,
         out_features: int,
         *,
-        codec: StorageCodec = StorageCodec.LUT4_16,
+        codec: StorageCodec | Any = StorageCodec.LUT4_16,
         depth_idx: int = 0,
         use_ldlq: bool = True,
         bias: bool = False,
         softcap: float = 0.0,
     ) -> None:
         super().__init__()
+        from .codec_algebra import CodecDescriptor, lower_expr_to_descriptor
+
         self.in_features = int(in_features)
         self.out_features = int(out_features)
-        self.codec = StorageCodec(codec)
-        self.depth_idx = int(depth_idx) & 63
+        if isinstance(codec, CodecDescriptor):
+            desc = codec
+        elif hasattr(codec, "label") and not isinstance(codec, (StorageCodec, int)):
+            desc = lower_expr_to_descriptor(codec)
+            if desc is None:
+                raise ValueError(f"WCodecCompiledLinear requires single-term CodecExpr; use CompiledCodecLinear for {codec}")
+        else:
+            desc = CodecDescriptor.from_legacy(codec, depth_idx=int(depth_idx) & 63)
+        self.codec_desc = desc
+        legacy_sc = desc.to_legacy_storage_codec()
+        self.codec = legacy_sc if legacy_sc is not None else StorageCodec.LUT4_16
+        # Use packed 32-bit CodecDescriptor whenever composed (e.g. SEL2+LUT4_16, SEL4+*, SEL2+NVFP4)
+        # or explicitly passed as CodecDescriptor; keep legacy ID for plain NVFP4/MXFP8/BF16 fast paths.
+        self._op_codec_id = (
+            int(legacy_sc)
+            if (legacy_sc in (StorageCodec.NVFP4, StorageCodec.MXFP8, StorageCodec.BF16) and desc.sparse_k == 0 and not desc.is_rotated)
+            else desc.pack_u32()
+        )
+        self.depth_idx = int(desc.walsh_row) & 63
         self.use_ldlq = bool(use_ldlq)
         self.softcap = float(softcap)
-        self.w_data, self.w_scale, self.w_meta = _alloc_wcodec_params(self.in_features, self.out_features, self.codec)
+        self.w_data, self.w_scale, self.w_meta = _alloc_wcodec_params(self.in_features, self.out_features, self.codec_desc)
         self.bias = (
             torch.nn.Parameter(torch.zeros(self.out_features, dtype=torch.bfloat16), requires_grad=False)
             if bias
@@ -948,18 +989,17 @@ class WCodecCompiledLinear(torch.nn.Module):
         bias: torch.Tensor | None = None,
         hessian_64: torch.Tensor | None = None,
     ) -> None:
-        from .codec_optimizer import pack_wcodec_2d
+        from .codec_optimizer import pack_codec_descriptor
 
-        wd, ws, wm = pack_wcodec_2d(
+        wd, ws, wm = pack_codec_descriptor(
             w,
-            self.codec,
-            depth_idx=self.depth_idx,
+            self.codec_desc,
             hessian_64=hessian_64,
             use_ldlq=self.use_ldlq,
         )
-        self.w_data.data.copy_(wd)
-        self.w_scale.data.copy_(ws)
-        self.w_meta.data.copy_(wm)
+        self.w_data.data.copy_(wd.reshape_as(self.w_data.data))
+        self.w_scale.data.copy_(ws.reshape_as(self.w_scale.data))
+        self.w_meta.data.copy_(wm.reshape_as(self.w_meta.data))
         if bias is not None and self.bias is not None:
             self.bias.data.copy_(bias.to(torch.bfloat16))
 
@@ -973,7 +1013,7 @@ class WCodecCompiledLinear(torch.nn.Module):
             self.w_data,
             self.w_scale,
             self.w_meta,
-            int(self.codec),
+            self._op_codec_id,
             int(ExecCodomain.AUTO),
             self.out_features,
             self.in_features,
@@ -981,6 +1021,176 @@ class WCodecCompiledLinear(torch.nn.Module):
             self.softcap,
             self.depth_idx,
         )
+        if self.bias is not None:
+            y = y + self.bias
+        return y
+
+
+class CompiledCodecLinear(torch.nn.Module):
+    """Universal recursive PyTorch linear module for ANY arbitrary composed ``CodecExpr``.
+
+    Lowers losslessly without flat-enum fallback:
+      - Any single-term ``(DiagonalGauge? ∘ SparseOutlierSplit(k)? ∘ OrthoWrap(basis)? ∘ CodecAtom)``
+        -> single fused ``WCodecCompiledLinear(CodecDescriptor)`` (Metal 4 ``[[function_constant]]`` / SM120 PTX)
+      - ``ResidualCode(base, residual, rank_r)`` -> recursive ``CompiledCodecLinear(base) + rank-r or full-rank residual``
+      - ``BlockSplitSum(strata)`` -> column permutation + arbitrary S-stratum sum of ``CompiledCodecLinear``
+      - ``SubspaceSplitSum(Q_r, complement)`` -> exact low-rank subspace + ``CompiledCodecLinear(complement)``
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        expr: Any,
+        *,
+        use_ldlq: bool = True,
+        bias: bool = False,
+        softcap: float = 0.0,
+    ) -> None:
+        super().__init__()
+        from .codec_algebra import (
+            BlockSplitSum,
+            DiagonalGauge,
+            OrthoWrap,
+            ResidualCode,
+            SubspaceSplitSum,
+            lower_expr_to_descriptor,
+        )
+
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.expr = expr
+        self.use_ldlq = bool(use_ldlq)
+        self.softcap = float(softcap)
+        self.bias = (
+            torch.nn.Parameter(torch.zeros(self.out_features, dtype=torch.bfloat16), requires_grad=False)
+            if bias
+            else None
+        )
+
+        desc = lower_expr_to_descriptor(expr)
+        if desc is not None:
+            self.kind = "descriptor"
+            self.leaf = WCodecCompiledLinear(
+                in_features, out_features, codec=desc, use_ldlq=use_ldlq, bias=False, softcap=softcap
+            )
+            return
+
+        cur = expr
+        while isinstance(cur, (DiagonalGauge, OrthoWrap)):
+            cur = cur.inner
+
+        if isinstance(cur, ResidualCode):
+            self.kind = "residual_lr" if int(cur.rank_r) > 0 else "residual_full"
+            self.mmse_gauge = bool(cur.mmse_gauge)
+            self.base_mod = CompiledCodecLinear(in_features, out_features, cur.base, use_ldlq=use_ldlq)
+            if int(cur.rank_r) > 0:
+                r = max(1, min(int(cur.rank_r), in_features, out_features))
+                self.rank_r = r
+                self.u_res = torch.nn.Parameter(torch.zeros(out_features, r, dtype=torch.bfloat16), requires_grad=False)
+                self.v_res = torch.nn.Parameter(torch.zeros(r, in_features, dtype=torch.bfloat16), requires_grad=False)
+            else:
+                self.rank_r = 0
+                self.res_mod = CompiledCodecLinear(in_features, out_features, cur.residual, use_ldlq=use_ldlq)
+            return
+
+        if isinstance(cur, SubspaceSplitSum):
+            self.kind = "subspace"
+            r = max(1, min(int(cur.rank_r), in_features, out_features))
+            self.rank_r = r
+            self.base_mod = CompiledCodecLinear(in_features, out_features, cur.complement, use_ldlq=use_ldlq)
+            self.u_res = torch.nn.Parameter(torch.zeros(out_features, r, dtype=torch.bfloat16), requires_grad=False)
+            self.v_res = torch.nn.Parameter(torch.zeros(r, in_features, dtype=torch.bfloat16), requires_grad=False)
+            return
+
+        if isinstance(cur, BlockSplitSum):
+            self.kind = "block_split"
+            perm = (
+                torch.tensor(list(cur.perm_indices), dtype=torch.long)
+                if cur.perm_indices and len(cur.perm_indices) == in_features
+                else torch.arange(in_features, dtype=torch.long)
+            )
+            self.register_buffer("perm", perm)
+            widths: list[int] = []
+            mods: list[torch.nn.Module] = []
+            for st in cur.strata:
+                if st.width <= 0:
+                    continue
+                widths.append(int(st.width))
+                mods.append(CompiledCodecLinear(int(st.width), out_features, st.codec, use_ldlq=use_ldlq))
+            self.stratum_widths = tuple(widths)
+            self.strata_mods = torch.nn.ModuleList(mods)
+            return
+
+        raise ValueError(f"CompiledCodecLinear: unsupported CodecExpr {type(expr).__name__}")
+
+    @torch.no_grad()
+    def load_weights(
+        self,
+        w: torch.Tensor,
+        *,
+        bias: torch.Tensor | None = None,
+        hessian_64: torch.Tensor | None = None,
+    ) -> None:
+        from .codec_optimizer import dequant_codec_tree, pack_codec_expr, pack_residual_svd_mmse
+
+        w_f = w.detach().to(torch.float32).contiguous()
+        if self.kind == "descriptor":
+            self.leaf.load_weights(w_f, hessian_64=hessian_64)
+        elif self.kind == "residual_lr":
+            self.base_mod.load_weights(w_f, hessian_64=hessian_64)
+            base_tree = pack_codec_expr(w_f, self.base_mod.expr, hessian_64=hessian_64, use_ldlq=self.use_ldlq)
+            w_base = dequant_codec_tree(base_tree)
+            res = pack_residual_svd_mmse(w_f, w_base, rank_r=self.rank_r, mmse_gauge=self.mmse_gauge)
+            gain = float(res["mmse_gain"])
+            u_h = (res["u_int"].float() * res["u_scale"].unsqueeze(0) * gain).to(torch.bfloat16)
+            v_h = (res["v_int"].float() * res["v_scale"].unsqueeze(1)).to(torch.bfloat16)
+            self.u_res.data.copy_(u_h)
+            self.v_res.data.copy_(v_h)
+        elif self.kind == "residual_full":
+            self.base_mod.load_weights(w_f, hessian_64=hessian_64)
+            base_tree = pack_codec_expr(w_f, self.base_mod.expr, hessian_64=hessian_64, use_ldlq=self.use_ldlq)
+            w_base = dequant_codec_tree(base_tree)
+            self.res_mod.load_weights(w_f - w_base, hessian_64=hessian_64)
+        elif self.kind == "subspace":
+            u_s, s_s, vh_s = torch.linalg.svd(w_f, full_matrices=False)
+            u_r = (u_s[:, : self.rank_r] * s_s[: self.rank_r].unsqueeze(0)).to(torch.bfloat16)
+            v_r = vh_s[: self.rank_r, :].to(torch.bfloat16)
+            self.u_res.data.copy_(u_r)
+            self.v_res.data.copy_(v_r)
+            self.base_mod.load_weights(w_f - (u_r.float() @ v_r.float()), hessian_64=hessian_64)
+        elif self.kind == "block_split":
+            w_p = w_f[:, self.perm.to(w_f.device)].contiguous()
+            cursor = 0
+            for width, smod in zip(self.stratum_widths, self.strata_mods):
+                smod.load_weights(w_p[:, cursor : cursor + width].contiguous())
+                cursor += width
+        if bias is not None and self.bias is not None:
+            self.bias.data.copy_(bias.to(torch.bfloat16))
+
+    @torch.no_grad()
+    def load_bf16(self, w: torch.Tensor) -> None:
+        self.load_weights(w)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.kind == "descriptor":
+            y = self.leaf(x)
+        elif self.kind in ("residual_lr", "subspace"):
+            y = self.base_mod(x) + torch.nn.functional.linear(torch.nn.functional.linear(x, self.v_res), self.u_res)
+        elif self.kind == "residual_full":
+            y = self.base_mod(x) + self.res_mod(x)
+        else:
+            xp = x.index_select(-1, self.perm)
+            cursor = 0
+            y = None
+            for width, smod in zip(self.stratum_widths, self.strata_mods):
+                seg = xp.narrow(-1, cursor, width)
+                cursor += width
+                part = smod(seg)
+                y = part if y is None else (y + part)
+            assert y is not None
+        if self.softcap > 0.0 and self.kind != "descriptor":
+            y = self.softcap * torch.tanh(y / self.softcap)
         if self.bias is not None:
             y = y + self.bias
         return y
@@ -3743,6 +3953,16 @@ def _lower_fx_to_ir_internal(
             M = math.prod(yv.shape[:-1])
             N = int(n_out)
             K = int(k_in)
+            from .codec_algebra import CodecDescriptor
+
+            _cd_b3 = CodecDescriptor.from_legacy(int(codec_id), depth_idx)
+            _legacy_b3 = _cd_b3.to_legacy_storage_codec()
+            _b3_attrs: dict[str, Any] = {
+                "codec_desc": _cd_b3,
+                "antithetic_depth_idx": _cd_b3.walsh_row if _cd_b3.walsh_row else (depth_idx & 63),
+            }
+            if _legacy_b3 is not None:
+                _b3_attrs["codec"] = _legacy_b3
             u1 = _single_user_chain(node)
             if u1 is not None and _is_op(u1, "mesh::all_reduce_sum", "c10d_functional::all_reduce"):
                 consumed.add(u1)
@@ -3754,7 +3974,7 @@ def _lower_fx_to_ir_internal(
                     u=[M, N, K, int(codec_id), int(exec_cd), 1 if acc_n is not None else 0, 0, 0],
                     f=[float(softcap), 0.0, 0.0, 0.0],
                     crossing_spec=cid_spec,
-                    attrs={"codec": StorageCodec(int(codec_id)), "antithetic_depth_idx": depth_idx & 63},
+                    attrs=dict(_b3_attrs),
                 ))
                 _emit_crossing_tail(node.name, yv, M, N, u1)
                 continue
@@ -3825,12 +4045,14 @@ def _lower_fx_to_ir_internal(
                 outputs=[node.name],
                 u=[M, N, K, int(codec_id), int(exec_cd), 1 if acc_n is not None else 0, 0, 0],
                 f=[float(softcap), 0.0, 0.0, 0.0],
-                attrs={"codec": StorageCodec(int(codec_id)), "antithetic_depth_idx": depth_idx & 63},
+                attrs=dict(_b3_attrs),
             ))
             continue
 
         # ---- Pattern B4b: Static ResidualCode(Base ⊕ LowRank(r)) Linear ----
         if _is_op(node, "mesh::residual_codec_linear"):
+            from .codec_algebra import CodecDescriptor
+
             x_n, wp_n, ws_n, wm_n, ur_n, vr_n, codec_id, n_out, k_in = node.args[:9]
             softcap = float(node.args[9]) if len(node.args) > 9 else float(node.kwargs.get("softcap", 0.0))
             depth_idx = int(node.args[10]) if len(node.args) > 10 else int(node.kwargs.get("depth_idx", 0))
@@ -3841,6 +4063,14 @@ def _lower_fx_to_ir_internal(
             vr_v = vals[resolve(vr_n)]
             ur_v = vals[resolve(ur_n)]
             rank_r = int(vr_v.shape[0])
+            _cd_b4 = CodecDescriptor.from_legacy(int(codec_id), depth_idx)
+            _b4_attrs: dict[str, Any] = {
+                "codec_desc": _cd_b4,
+                "residual_rank": rank_r,
+                "antithetic_depth_idx": _cd_b4.walsh_row if _cd_b4.walsh_row else (depth_idx & 63),
+            }
+            if _cd_b4.to_legacy_storage_codec() is not None:
+                _b4_attrs["codec"] = _cd_b4.to_legacy_storage_codec()
             # 1. Bulk low-bit base projection -> y (ExecCodomain derived by PassSelectExecCodomain from NodeArch)
             ops.append(IRNode(
                 MG_OP_WCODEC_LINEAR, yv.mg_dtype,
@@ -3848,11 +4078,7 @@ def _lower_fx_to_ir_internal(
                 outputs=[node.name],
                 u=[M, N, K, int(codec_id), int(ExecCodomain.AUTO), 0, 0, 0],
                 f=[0.0, 0.0, 0.0, 0.0],
-                attrs={
-                    "codec": StorageCodec(int(codec_id)),
-                    "residual_rank": rank_r,
-                    "antithetic_depth_idx": depth_idx & 63,
-                },
+                attrs=_b4_attrs,
             ))
             # 2. Tiny rank-r projection z_r = x @ V_r^T ([M, rank_r])
             zr_name = f"{node.name}__res_zr"
@@ -5399,10 +5625,13 @@ def compile_compressed_module(
         )
         return ir, None, work_mod
 
+    from .codec_algebra import measure_tensor_moments
+
     specs: list[LayerCodecSpec] = []
     for idx, (name, lin) in enumerate(eligible):
         w_f = lin.weight.detach().float()
         col_norms = tuple(w_f.norm(dim=0).tolist())
+        t_mom = measure_tensor_moments(w_f)
         default_fisher = 1.5 if (idx == 0 or idx == len(eligible) - 1) else 1.0
         if any(tok in name.lower() for tok in ("gate", "head", "router", "proj_z")):
             default_fisher = max(default_fisher, 1.4)
@@ -5418,6 +5647,7 @@ def compile_compressed_module(
                 k=int(lin.in_features),
                 fisher_sensitivity=fisher,
                 channel_norms=col_norms,
+                tensor_moments=t_mom,
                 is_recurrent=is_rec,
                 allow_diagonal_gauge=has_norm or True,
                 allow_subspace_split=False,
@@ -5485,23 +5715,19 @@ def compile_compressed_module(
 
         if ps["kind"] == "block_split" and allow_block_split:
             fitted = _fit_codec_expr_to_k(ps["expr"], lin.in_features)
-            mod: torch.nn.Module = BlockSplitCompiledLinear(
+            mod: torch.nn.Module = CompiledCodecLinear(
                 lin.in_features,
                 lin.out_features,
                 fitted,
-                depth_idx=d_idx,
                 use_ldlq=use_ldlq,
                 bias=has_bias,
             )
             mod.load_weights(w_eff, bias=lin.bias, hessian_64=h64)
         elif ps["kind"] == "residual" and min(lin.in_features, lin.out_features) >= 64:
-            mod = CompiledResidualLinear(
+            mod = CompiledCodecLinear(
                 lin.in_features,
                 lin.out_features,
-                base_codec=ps["base_codec"],
-                rank_r=int(ps["rank_r"]),
-                mmse_gauge=bool(ps["mmse_gauge"]),
-                depth_idx=d_idx,
+                asgn.expr,
                 use_ldlq=use_ldlq,
                 bias=has_bias,
             )
@@ -5510,7 +5736,7 @@ def compile_compressed_module(
             mod = WCodecCompiledLinear(
                 lin.in_features,
                 lin.out_features,
-                codec=ps["base_codec"],
+                codec=ps.get("codec_desc") or ps["base_codec"],
                 depth_idx=d_idx,
                 use_ldlq=use_ldlq,
                 bias=has_bias,

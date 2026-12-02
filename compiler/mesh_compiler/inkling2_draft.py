@@ -1055,32 +1055,33 @@ def _fit_codec_expr_to_k(expr: Any, k: int) -> Any:
 
 
 def _make_mtp_linear(in_features: int, out_features: int, codec_spec: Any) -> nn.Module:
-    from .codec_algebra import CodecExpr
+    from .codec_algebra import CodecDescriptor, CodecExpr, lower_expr_to_descriptor
     from .codec_optimizer import extract_codec_pack_spec
-    from .fx_metal import CompiledResidualLinear
+    from .fx_metal import CompiledCodecLinear, WCodecCompiledLinear
 
+    if isinstance(codec_spec, CodecDescriptor):
+        return WCodecCompiledLinear(in_features, out_features, codec=codec_spec, use_ldlq=True)
     if isinstance(codec_spec, CodecExpr):
+        direct_desc = lower_expr_to_descriptor(codec_spec)
+        if direct_desc is not None:
+            spec = extract_codec_pack_spec(codec_spec)
+            return WCodecCompiledLinear(
+                in_features, out_features, codec=direct_desc, use_ldlq=bool(spec["use_ldlq"])
+            )
         spec = extract_codec_pack_spec(codec_spec)
         kind = spec["kind"]
-        d_idx = int(spec["depth_idx"])
         use_ldlq = bool(spec["use_ldlq"])
         if kind == "block_split":
             fitted = _fit_codec_expr_to_k(spec["expr"], in_features)
-            return BlockSplitCompiledLinear(
-                in_features, out_features, fitted, depth_idx=d_idx, use_ldlq=use_ldlq
-            )
+            return CompiledCodecLinear(in_features, out_features, fitted, use_ldlq=use_ldlq)
         if kind == "residual" and min(in_features, out_features) >= 64:
-            return CompiledResidualLinear(
-                in_features,
-                out_features,
-                base_codec=spec["base_codec"],
-                rank_r=int(spec["rank_r"]),
-                mmse_gauge=bool(spec["mmse_gauge"]),
-                depth_idx=d_idx,
-                use_ldlq=use_ldlq,
-            )
-        return _MTPCompiledLinear(
-            in_features, out_features, codec=spec["base_codec"], depth_idx=d_idx, use_ldlq=use_ldlq
+            return CompiledCodecLinear(in_features, out_features, codec_spec, use_ldlq=use_ldlq)
+        return WCodecCompiledLinear(
+            in_features,
+            out_features,
+            codec=spec.get("codec_desc") or spec["base_codec"],
+            depth_idx=int(spec["depth_idx"]),
+            use_ldlq=use_ldlq,
         )
     return _MTPCompiledLinear(in_features, out_features, codec=codec_spec)
 
@@ -3279,6 +3280,7 @@ def compile_inkling2_mtp_drafter(
                     codec_exprs[pfx + name] = weight_codec
             codec = lower_atom_to_storage_codec(weight_codec) or StorageCodec.HAD_INT8
         else:
+            from .codec_algebra import measure_tensor_moments
             from .codec_optimizer import LayerCodecSpec, optimize_network_codecs
 
             layer_specs: list[LayerCodecSpec] = []
@@ -3306,6 +3308,7 @@ def compile_inkling2_mtp_drafter(
                 for name, w_t, fisher_w in named_w:
                     n_out, k_in = int(w_t.shape[0]), int(w_t.shape[1])
                     col_norms = tuple(w_t.float().norm(dim=0).tolist())
+                    t_mom = measure_tensor_moments(w_t)
                     layer_specs.append(
                         LayerCodecSpec(
                             name=pfx + name,
@@ -3315,6 +3318,7 @@ def compile_inkling2_mtp_drafter(
                             k=k_in,
                             fisher_sensitivity=fisher_w,
                             channel_norms=col_norms,
+                            tensor_moments=t_mom,
                             is_recurrent=False,
                             allow_diagonal_gauge=True,
                             allow_subspace_split=False,

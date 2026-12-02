@@ -679,6 +679,12 @@ def _assign_fork_branch_ids(graph: MeshIRGraph) -> None:
 # ---- Direct FX Graph -> MeshIRGraph Lifter ----
 
 
+def _decode_desc_sm120(codec_id: int, depth_idx: int = 0):
+    from .codec_algebra import CodecDescriptor
+
+    return CodecDescriptor.from_legacy(int(codec_id), depth_idx=int(depth_idx) & 63)
+
+
 def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]]:
     """Lift a PyTorch FX Graph directly into ``MeshIRGraph`` without PyTorch Inductor."""
     values: dict[str, IRValue] = {}
@@ -1355,7 +1361,8 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                         branch_id=cur_branch,
                         attrs={
                             "fx_node": fx_node.name,
-                            "codec": StorageCodec(codec_id),
+                            "codec_desc": _decode_desc_sm120(codec_id, depth_idx),
+                            "codec": _decode_desc_sm120(codec_id, depth_idx).to_legacy_storage_codec() or StorageCodec.LUT4_16,
                             "residual_rank": rank_r,
                             "antithetic_depth_idx": depth_idx & 63,
                             "device": x_dev,
@@ -1395,7 +1402,8 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                         branch_id=cur_branch,
                         attrs={
                             "fx_node": fx_node.name,
-                            "codec": StorageCodec(codec_id),
+                            "codec_desc": _decode_desc_sm120(codec_id, depth_idx),
+                            "codec": _decode_desc_sm120(codec_id, depth_idx).to_legacy_storage_codec() or StorageCodec.LUT4_16,
                             "antithetic_depth_idx": depth_idx & 63,
                             "device": x_dev,
                         },

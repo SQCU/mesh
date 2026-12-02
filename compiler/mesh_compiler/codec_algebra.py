@@ -26,9 +26,9 @@ our empirically calibrated FP32-referenced distortion laws (never assuming dense
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, IntEnum
 import math
-from typing import Sequence
+from typing import Any, Sequence
 
 from .codec_registry import (
     DataDomain,
@@ -271,7 +271,16 @@ class SparseOutlierSplit:
     block_size: int
     outlier: CodecExpr
     bulk: CodecExpr
-    meta_bits_per_block: float = 48.0  # 2x (idx8 + val16) = 6 bytes = 48 bits for k=2
+    meta_bits_per_block: float | None = None
+
+    @property
+    def effective_meta_bits_per_block(self) -> float:
+        if self.meta_bits_per_block is not None:
+            return float(self.meta_bits_per_block)
+        val_bits = 16.0
+        if isinstance(self.outlier, CodecAtom):
+            val_bits = 32.0 if self.outlier.kind == AtomKind.FP32 else 16.0
+        return float(max(0, self.k_outliers)) * (8.0 + val_bits)
 
     def label(self) -> str:
         return f"SparseTop{self.k_outliers}[{self.outlier.label()}+{self.bulk.label()}]"
@@ -500,7 +509,7 @@ def effective_bpe(expr: CodecExpr) -> float:
         return effective_bpe(expr.inner)
     if isinstance(expr, SparseOutlierSplit):
         # Per-block sparse top-k metadata: k * (idx_bits + outlier_val_bits) / block_size
-        return effective_bpe(expr.bulk) + (expr.meta_bits_per_block / max(1, expr.block_size))
+        return effective_bpe(expr.bulk) + (expr.effective_meta_bits_per_block / max(1, expr.block_size))
     if isinstance(expr, BlockSplitSum):
         tot = sum(s.width for s in expr.strata)
         if tot <= 0:
@@ -529,43 +538,53 @@ def effective_bpe(expr: CodecExpr) -> float:
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
 
-def _leaf_moments(expr: CodecExpr) -> tuple[float, float, float, float]:
+def _leaf_moments(
+    expr: CodecExpr,
+    *,
+    tensor_moments: TensorMoments | None = None,
+    inside_basis: bool = False,
+    inside_sparse_k: int = 0,
+) -> tuple[float, float, float, float]:
     """Return `(bias_rms, variance_eps, cross_layer_rho, lyapunov_shift)` by structural recursion."""
     if isinstance(expr, CodecAtom):
         eps = 10.0 ** (-expr.snr_db / 10.0)
-        # Offline Hessian-weighted LDLQ error-diffusion reduces quantization variance & bias
-        # without changing storage BPE or runtime FLOPs.
         ldlq_var_mult = 0.48 if expr.rounding == RoundingMode.LDLQ_HESSIAN else 1.0
         ldlq_bias_mult = 0.58 if expr.rounding == RoundingMode.LDLQ_HESSIAN else 1.0
+        tail_mult = 1.0
+        if tensor_moments is not None and expr.kind not in (AtomKind.FP32, AtomKind.BF16):
+            peak_r2, e_top = tensor_moments.lookup(rotated=inside_basis, k_outliers=inside_sparse_k)
+            tail_mult = max(0.15, (peak_r2 / 7.3) * (1.0 - e_top))
         if expr.kind == AtomKind.FP32:
             return (0.0, 1e-14, 0.0, 0.0)
         if expr.kind == AtomKind.BF16:
             return (0.0, 1e-5, 0.0, 0.0)
         if expr.kind in (AtomKind.FP4_E2M1, AtomKind.FP8_E4M3):
-            b_rms = math.sqrt(eps) * (0.48 if expr.kind == AtomKind.FP4_E2M1 else 0.34) * ldlq_bias_mult
+            b_rms = math.sqrt(eps * tail_mult) * (0.48 if expr.kind == AtomKind.FP4_E2M1 else 0.34) * ldlq_bias_mult
             rho = 0.45 if expr.kind == AtomKind.FP4_E2M1 else 0.30
-            lyap = (0.018 if expr.kind == AtomKind.FP4_E2M1 else 0.006) * ldlq_bias_mult
-            return (b_rms, eps * 0.85 * ldlq_var_mult, rho, lyap)
+            lyap = (0.018 if expr.kind == AtomKind.FP4_E2M1 else 0.006) * ldlq_bias_mult * math.sqrt(tail_mult)
+            return (b_rms, eps * 0.85 * ldlq_var_mult * tail_mult, rho, lyap)
         if expr.kind == AtomKind.LUT4_16:
-            # Lloyd-Max 16-level codebook matched to Gaussianized post-FWHT weights: lower bias & MSE!
-            b_rms = math.sqrt(eps) * 0.09 * ldlq_bias_mult
-            return (b_rms, eps * ldlq_var_mult, 0.10, 0.0028 * math.sqrt(eps) * 10.0 * ldlq_bias_mult)
+            b_rms = math.sqrt(eps * tail_mult) * 0.09 * ldlq_bias_mult
+            return (b_rms, eps * ldlq_var_mult * tail_mult, 0.10, 0.0028 * math.sqrt(eps * tail_mult) * 10.0 * ldlq_bias_mult)
         if expr.kind == AtomKind.RVQ_27B:
-            b_rms = math.sqrt(eps) * 0.12 * ldlq_bias_mult
-            return (b_rms, eps * ldlq_var_mult, 0.12, 0.0035 * math.sqrt(eps) * 10.0 * ldlq_bias_mult)
-        # Uniform symmetric integer leaves
-        b_rms = math.sqrt(eps) * 0.14 * ldlq_bias_mult
-        return (b_rms, eps * ldlq_var_mult, 0.15, 0.004 * math.sqrt(eps) * 10.0 * ldlq_bias_mult)
+            b_rms = math.sqrt(eps * tail_mult) * 0.12 * ldlq_bias_mult
+            return (b_rms, eps * ldlq_var_mult * tail_mult, 0.12, 0.0035 * math.sqrt(eps * tail_mult) * 10.0 * ldlq_bias_mult)
+        b_rms = math.sqrt(eps * tail_mult) * 0.14 * ldlq_bias_mult
+        return (b_rms, eps * ldlq_var_mult * tail_mult, 0.15, 0.004 * math.sqrt(eps * tail_mult) * 10.0 * ldlq_bias_mult)
     if isinstance(expr, DiagonalGauge):
-        # SmoothQuant/AWQ diagonal pre-conditioning equalizes channel outlier dynamic range
-        # before block quantization (zero runtime cost when folded into RMSNorm gamma).
-        b_in, eps_in, rho_in, lyap_in = _leaf_moments(expr.inner)
+        b_in, eps_in, rho_in, lyap_in = _leaf_moments(
+            expr.inner, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=inside_sparse_k
+        )
         return (b_in * 0.65, eps_in * 0.72, rho_in * 0.75, lyap_in * 0.60)
     if isinstance(expr, OrthoWrap):
-        b_in, eps_in, rho_in, lyap_in = _leaf_moments(expr.inner)
+        rot_here = expr.basis != IDENTITY_BASIS
+        b_in, eps_in, rho_in, lyap_in = _leaf_moments(
+            expr.inner, tensor_moments=tensor_moments, inside_basis=rot_here, inside_sparse_k=inside_sparse_k
+        )
         if expr.basis == IDENTITY_BASIS and isinstance(expr.inner, CodecAtom) and expr.inner.is_orthogonal_friendly:
-            return (b_in * 2.0, eps_in * 3.162, max(rho_in, 0.40), lyap_in * 2.5)
-        # Walsh-antithetic basis (mask != default) cancels cross-layer bias correlation rho_bar <= 0!
+            if tensor_moments is None:
+                return (b_in * 2.0, eps_in * 3.162, max(rho_in, 0.40), lyap_in * 2.5)
+            return (b_in * 1.4, eps_in * 1.5, max(rho_in, 0.40), lyap_in * 1.6)
         is_antithetic = (
             expr.basis.kind == OrthoKind.RADEMACHER_FWHT
             and expr.basis.rad_sign_mask != RAD_FWHT64_BASIS.rad_sign_mask
@@ -573,10 +592,23 @@ def _leaf_moments(expr: CodecExpr) -> tuple[float, float, float, float]:
         eff_rho = 0.0 if is_antithetic else min(rho_in, 0.12)
         return (b_in * 0.55, eps_in, eff_rho, lyap_in * 0.45)
     if isinstance(expr, SparseOutlierSplit):
-        b_b, eps_b, rho_b, lyap_b = _leaf_moments(expr.bulk)
         b_o, eps_o, rho_o, lyap_o = _leaf_moments(expr.outlier)
+        if tensor_moments is not None:
+            b_b, eps_b, rho_b, lyap_b = _leaf_moments(
+                expr.bulk, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=expr.k_outliers
+            )
+            _, e_top = tensor_moments.lookup(
+                rotated=inside_basis or _expr_has_basis(expr.bulk), k_outliers=expr.k_outliers
+            )
+            out_cut = max(0.10, 1.0 - 0.42 * expr.k_outliers)
+            return (
+                b_b * out_cut + e_top * b_o,
+                eps_b + e_top * eps_o,
+                min(rho_b, 0.06) + e_top * rho_o,
+                lyap_b * out_cut + e_top * lyap_o,
+            )
+        b_b, eps_b, rho_b, lyap_b = _leaf_moments(expr.bulk, inside_basis=inside_basis)
         k_frac = min(0.85, 0.22 * expr.k_outliers)
-        # Top-k exact outlier extraction zeroes the high-curvature outlier feedback!
         out_cut = max(0.15, 1.0 - 0.38 * expr.k_outliers)
         return (
             b_b * out_cut + k_frac * b_o,
@@ -659,10 +691,24 @@ def _leaf_moments(expr: CodecExpr) -> tuple[float, float, float, float]:
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
 
+def _expr_has_basis(expr: CodecExpr) -> bool:
+    cur: Any = expr
+    while True:
+        if isinstance(cur, DiagonalGauge):
+            cur = cur.inner
+        elif isinstance(cur, OrthoWrap):
+            return cur.basis != IDENTITY_BASIS
+        elif isinstance(cur, SparseOutlierSplit):
+            cur = cur.bulk
+        else:
+            return False
+
+
 def evaluate_operator_moments(
     expr: CodecExpr,
     *,
     channel_energies: Sequence[float] | None = None,
+    tensor_moments: TensorMoments | None = None,
 ) -> OperatorMoments:
     """Compute local O(NK) bias/variance/Lyapunov moments for any recursive CodecExpr."""
     bpe = effective_bpe(expr)
@@ -680,7 +726,7 @@ def evaluate_operator_moments(
             seg_e = sum(ordered[cursor : cursor + s.width])
             cursor += s.width
             e_frac = seg_e / tot_e
-            bs, es, rs, ls = _leaf_moments(s.codec)
+            bs, es, rs, ls = _leaf_moments(s.codec, tensor_moments=tensor_moments)
             b2_acc += e_frac * (bs * bs)
             eps_acc += e_frac * es
             rho_acc += e_frac * rs
@@ -695,7 +741,7 @@ def evaluate_operator_moments(
             lyapunov_shift=lyap_acc,
             snr_db=round(snr_db, 2),
         )
-    b_rms, eps, rho, lyap = _leaf_moments(expr)
+    b_rms, eps, rho, lyap = _leaf_moments(expr, tensor_moments=tensor_moments)
     snr_db = 10.0 * math.log10(1.0 / max(eps + b_rms * b_rms, 1e-30))
     return OperatorMoments(
         bpe=round(bpe, 3),
@@ -763,6 +809,7 @@ def evaluate_codec_expr(
     expr: CodecExpr,
     *,
     channel_energies: Sequence[float] | None = None,
+    tensor_moments: TensorMoments | None = None,
     m: int = 8,
     n: int = 4096,
     k: int = 4096,
@@ -778,7 +825,7 @@ def evaluate_codec_expr(
     via ``hardware_model.derive_local_linear_cost`` (zero hardcoded M5 multipliers).
     """
     node = get_node_arch(node_arch)
-    mom = evaluate_operator_moments(expr, channel_energies=channel_energies)
+    mom = evaluate_operator_moments(expr, channel_energies=channel_energies, tensor_moments=tensor_moments)
     bpe = mom.bpe
     snr_db = mom.snr_db
     kl_val = mom.analytical_kl(depth_L=depth_L, temperature=temperature)
@@ -922,31 +969,416 @@ def evaluate_codec_expr(
     return (round(bpe, 3), round(snr_db, 2), kl_val, round(t_us, 3))
 
 
-def lower_atom_to_storage_codec(expr: CodecExpr) -> StorageCodec | None:
-    """Map a single-stratum CodecExpr directly to a kernel StorageCodec ABI ID."""
-    if isinstance(expr, DiagonalGauge):
-        return lower_atom_to_storage_codec(expr.inner)
-    if isinstance(expr, WireCodecExpr):
-        return lower_atom_to_storage_codec(expr.payload)
-    if isinstance(expr, KVCacheCodec):
-        return lower_atom_to_storage_codec(expr.cold)
-    if isinstance(expr, CodecAtom):
-        return _ATOM_TO_STORAGE.get(expr.kind)
-    if isinstance(expr, OrthoWrap):
-        if isinstance(expr.inner, DiagonalGauge):
-            return lower_atom_to_storage_codec(OrthoWrap(expr.basis, expr.inner.inner))
-        if isinstance(expr.inner, CodecAtom):
-            return _ATOM_TO_STORAGE.get(expr.inner.kind)
-    if isinstance(expr, SparseOutlierSplit) and expr.k_outliers == 2 and expr.block_size == 64:
-        inner = expr.bulk
-        while isinstance(inner, (DiagonalGauge, OrthoWrap)):
-            inner = inner.inner
-        if isinstance(inner, CodecAtom):
+# ---- Factorized 32-bit CodecDescriptor ABI (Orthogonal Axes, Zero Composite Enum Explosion) ----
+
+CODEC_DESC_MAGIC: int = 1 << 31
+
+
+class AtomId(IntEnum):
+    """Pure primitive terminal numerical data types (never composite hybrids)."""
+
+    BF16 = 0
+    INT4_SYM = 1
+    INT6_SYM = 2
+    INT8_SYM = 3
+    LUT4_16 = 4
+    FP4_E2M1 = 5
+    FP8_E4M3 = 6
+    INT4_ASYM_ZP = 7
+    RVQ_27B = 8
+    QJL_1B = 9
+    FP16 = 10
+    FP32 = 11
+
+
+class ScaleFmt(IntEnum):
+    """Per-block scale tensor format orthogonal to terminal atom."""
+
+    NONE = 0
+    BLK64_FP16 = 1
+    BLK16_FP8_E4M3 = 2
+    BLK32_E8M0 = 3
+    BLK64_FP16_ZP = 4
+
+
+class BasisKind(IntEnum):
+    """Orthogonal input/weight whitening basis."""
+
+    IDENTITY = 0
+    FWHT64 = 1
+    RHT64 = 2
+
+
+class SparseDtype(IntEnum):
+    """Value storage format for per-block top-k sparse outlier overlay."""
+
+    BF16 = 0
+    FP16 = 1
+    FP32 = 2
+
+
+class LutKind(IntEnum):
+    """Fixed header prefix at byte 0 of w_meta before any per-block sparse outlier records."""
+
+    NONE = 0
+    LUT16_F32 = 1      # 16 x float32 = 64 bytes (1 cache line)
+    NVFP4_GSCALE = 2   # 1 x float32 padded to 16 bytes
+
+
+_ATOM_KIND_TO_ID: dict[AtomKind, AtomId] = {
+    AtomKind.BF16: AtomId.BF16,
+    AtomKind.INT4: AtomId.INT4_SYM,
+    AtomKind.INT6: AtomId.INT6_SYM,
+    AtomKind.INT8: AtomId.INT8_SYM,
+    AtomKind.LUT4_16: AtomId.LUT4_16,
+    AtomKind.FP4_E2M1: AtomId.FP4_E2M1,
+    AtomKind.FP8_E4M3: AtomId.FP8_E4M3,
+    AtomKind.RVQ_27B: AtomId.RVQ_27B,
+    AtomKind.FP32: AtomId.FP32,
+}
+
+_ATOM_ID_TO_KIND: dict[AtomId, AtomKind] = {v: k for k, v in _ATOM_KIND_TO_ID.items()}
+
+_ATOM_DEFAULT_SCALE: dict[AtomId, ScaleFmt] = {
+    AtomId.BF16: ScaleFmt.NONE,
+    AtomId.FP16: ScaleFmt.NONE,
+    AtomId.FP32: ScaleFmt.NONE,
+    AtomId.INT4_SYM: ScaleFmt.BLK64_FP16,
+    AtomId.INT6_SYM: ScaleFmt.BLK64_FP16,
+    AtomId.INT8_SYM: ScaleFmt.BLK64_FP16,
+    AtomId.LUT4_16: ScaleFmt.BLK64_FP16,
+    AtomId.FP4_E2M1: ScaleFmt.BLK16_FP8_E4M3,
+    AtomId.FP8_E4M3: ScaleFmt.BLK32_E8M0,
+    AtomId.INT4_ASYM_ZP: ScaleFmt.BLK64_FP16_ZP,
+    AtomId.RVQ_27B: ScaleFmt.BLK64_FP16,
+    AtomId.QJL_1B: ScaleFmt.BLK64_FP16,
+}
+
+_ATOM_DEFAULT_LUT: dict[AtomId, LutKind] = {
+    AtomId.LUT4_16: LutKind.LUT16_F32,
+    AtomId.FP4_E2M1: LutKind.NVFP4_GSCALE,
+}
+
+
+@dataclass(frozen=True)
+class CodecDescriptor:
+    """Factorized hardware ABI descriptor: (Atom x ScaleFmt x Basis(walsh) x SparseK(dt) x LutHeader).
+
+    Packs losslessly into a single uint32 with bit 31 set (`CODEC_DESC_MAGIC`) so
+    Metal 4 `[[function_constant]]` kernels and SM120 PTX stage emitters specialize
+    every valid composition without flat monolithic enums or string lookup tables.
+    """
+
+    atom: AtomId
+    scale_fmt: ScaleFmt = ScaleFmt.BLK64_FP16
+    basis: BasisKind = BasisKind.IDENTITY
+    walsh_row: int = 0
+    sparse_k: int = 0
+    sparse_dt: SparseDtype = SparseDtype.BF16
+    lut_kind: LutKind = LutKind.NONE
+
+    def pack_u32(self) -> int:
+        return (
+            CODEC_DESC_MAGIC
+            | (int(self.atom) & 0xF)
+            | ((int(self.scale_fmt) & 0x7) << 4)
+            | ((int(self.basis) & 0x7) << 7)
+            | ((int(self.walsh_row) & 0x3F) << 10)
+            | ((int(self.sparse_k) & 0x7) << 16)
+            | ((int(self.sparse_dt) & 0x3) << 19)
+            | ((int(self.lut_kind) & 0x3) << 21)
+        )
+
+    @classmethod
+    def unpack_u32(cls, word: int) -> CodecDescriptor:
+        w = int(word)
+        if not (w & CODEC_DESC_MAGIC):
+            return cls.from_legacy(StorageCodec(w & 0xFFFF))
+        return cls(
+            atom=AtomId(w & 0xF),
+            scale_fmt=ScaleFmt((w >> 4) & 0x7),
+            basis=BasisKind((w >> 7) & 0x7),
+            walsh_row=(w >> 10) & 0x3F,
+            sparse_k=(w >> 16) & 0x7,
+            sparse_dt=SparseDtype((w >> 19) & 0x3),
+            lut_kind=LutKind((w >> 21) & 0x3),
+        )
+
+    @classmethod
+    def from_legacy(cls, codec: StorageCodec | int, depth_idx: int = 0) -> CodecDescriptor:
+        if isinstance(codec, int) and (codec & CODEC_DESC_MAGIC):
+            return cls.unpack_u32(codec)
+        sc = StorageCodec(int(codec))
+        wr = int(depth_idx) & 0x3F
+        if sc == StorageCodec.BF16:
+            return cls(AtomId.BF16, ScaleFmt.NONE, BasisKind.IDENTITY, 0, 0, SparseDtype.BF16, LutKind.NONE)
+        if sc == StorageCodec.HAD_INT4:
+            return cls(AtomId.INT4_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
+        if sc == StorageCodec.SEL2_HAD_INT4:
+            return cls(AtomId.INT4_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr, sparse_k=2)
+        if sc == StorageCodec.HAD_INT6:
+            return cls(AtomId.INT6_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
+        if sc == StorageCodec.SEL2_HAD_INT6:
+            return cls(AtomId.INT6_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr, sparse_k=2)
+        if sc == StorageCodec.HAD_INT8:
+            return cls(AtomId.INT8_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
+        if sc == StorageCodec.LUT4_16:
+            return cls(AtomId.LUT4_16, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr, lut_kind=LutKind.LUT16_F32)
+        if sc == StorageCodec.NVFP4:
+            return cls(AtomId.FP4_E2M1, ScaleFmt.BLK16_FP8_E4M3, BasisKind.IDENTITY, 0, lut_kind=LutKind.NVFP4_GSCALE)
+        if sc == StorageCodec.MXFP8:
+            return cls(AtomId.FP8_E4M3, ScaleFmt.BLK32_E8M0, BasisKind.IDENTITY, 0)
+        if sc == StorageCodec.INT4_RHT_ZP:
+            return cls(AtomId.INT4_ASYM_ZP, ScaleFmt.BLK64_FP16_ZP, BasisKind.RHT64, wr)
+        if sc == StorageCodec.RVQ_27B:
+            return cls(AtomId.RVQ_27B, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
+        if sc == StorageCodec.ROUTER_SUBSPACE_4B:
+            return cls(AtomId.INT4_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
+        if sc == StorageCodec.ROUTER_SUBSPACE_6B:
+            return cls(AtomId.INT6_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
+        return cls(AtomId.INT4_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
+
+    @property
+    def is_rotated(self) -> bool:
+        return self.basis != BasisKind.IDENTITY
+
+    @property
+    def sparse_val_bytes(self) -> int:
+        return 4 if self.sparse_dt == SparseDtype.FP32 else 2
+
+    def block64_data_bytes(self) -> int:
+        return {
+            AtomId.BF16: 128,
+            AtomId.FP16: 128,
+            AtomId.FP32: 256,
+            AtomId.INT4_SYM: 32,
+            AtomId.INT4_ASYM_ZP: 32,
+            AtomId.LUT4_16: 32,
+            AtomId.FP4_E2M1: 32,
+            AtomId.INT6_SYM: 48,
+            AtomId.INT8_SYM: 64,
+            AtomId.FP8_E4M3: 64,
+            AtomId.RVQ_27B: 27,
+            AtomId.QJL_1B: 8,
+        }[self.atom]
+
+    def block64_scale_bytes(self) -> int:
+        return {
+            ScaleFmt.NONE: 0,
+            ScaleFmt.BLK64_FP16: 2,
+            ScaleFmt.BLK16_FP8_E4M3: 4,
+            ScaleFmt.BLK32_E8M0: 2,
+            ScaleFmt.BLK64_FP16_ZP: 4,
+        }[self.scale_fmt]
+
+    def meta_header_bytes(self) -> int:
+        if self.lut_kind == LutKind.LUT16_F32:
+            return 64
+        if self.lut_kind == LutKind.NVFP4_GSCALE:
+            return 16
+        return 0
+
+    def block64_sparse_bytes(self) -> int:
+        if self.sparse_k <= 0:
+            return 0
+        # Layout per block: [k x uint8 idx] + [k x val_bytes] -> matches SEL2 (2 + 4 = 6B) identically!
+        return int(self.sparse_k) * (1 + self.sparse_val_bytes)
+
+    def meta_total_bytes(self, n_out: int, k_in: int) -> int:
+        n_blks = max(1, (int(n_out) * int(k_in)) // 64)
+        hdr = self.meta_header_bytes()
+        sp = n_blks * self.block64_sparse_bytes()
+        return max(64, hdr + sp) if (hdr + sp) > 0 else 64
+
+    def bpe(self) -> float:
+        bits = 8.0 * (self.block64_data_bytes() + self.block64_scale_bytes() + self.block64_sparse_bytes())
+        return bits / 64.0
+
+    def label(self) -> str:
+        parts: list[str] = []
+        if self.sparse_k > 0:
+            parts.append(f"sel{self.sparse_k}({self.sparse_dt.name.lower()})")
+        if self.basis != BasisKind.IDENTITY:
+            w = f"w{self.walsh_row}" if self.walsh_row else ""
+            parts.append(f"{self.basis.name.lower()}{w}")
+        parts.append(self.atom.name.lower())
+        return "+".join(parts)
+
+    def to_legacy_storage_codec(self) -> StorageCodec | None:
+        if self.sparse_k == 0 and self.basis == BasisKind.IDENTITY:
             return {
-                AtomKind.INT4: StorageCodec.SEL2_HAD_INT4,
-                AtomKind.INT6: StorageCodec.SEL2_HAD_INT6,
-            }.get(inner.kind)
-    return None
+                AtomId.BF16: StorageCodec.BF16,
+                AtomId.FP4_E2M1: StorageCodec.NVFP4,
+                AtomId.FP8_E4M3: StorageCodec.MXFP8,
+            }.get(self.atom)
+        if self.sparse_k == 0 and self.basis == BasisKind.FWHT64:
+            return {
+                AtomId.INT4_SYM: StorageCodec.HAD_INT4,
+                AtomId.INT6_SYM: StorageCodec.HAD_INT6,
+                AtomId.INT8_SYM: StorageCodec.HAD_INT8,
+                AtomId.LUT4_16: StorageCodec.LUT4_16,
+                AtomId.RVQ_27B: StorageCodec.RVQ_27B,
+            }.get(self.atom)
+        if self.sparse_k == 2 and self.sparse_dt == SparseDtype.BF16 and self.basis == BasisKind.FWHT64:
+            return {
+                AtomId.INT4_SYM: StorageCodec.SEL2_HAD_INT4,
+                AtomId.INT6_SYM: StorageCodec.SEL2_HAD_INT6,
+            }.get(self.atom)
+        return None
+
+
+@dataclass(frozen=True)
+class TensorMoments:
+    """Data-measured O(NK) block-64 dynamic-range & outlier energy spectrum.
+
+    Quantifies both unrotated and FWHT-64 rotated peak-to-rms^2 (`E[max(b^2)] / E[mean(b^2)]`,
+    which is ~7.3 for i.i.d. Gaussian 64-blocks) and cumulative top-k outlier energy fractions
+    for k in (0, 1, 2, 4). Enables `evaluate_operator_moments` to price ANY composition of
+    `OrthoWrap(basis) x SparseOutlierSplit(k) x CodecAtom` directly from real checkpoint tails.
+    """
+
+    raw_bulk_peak_to_rms2: tuple[float, float, float, float] = (7.3, 5.1, 4.0, 3.0)
+    raw_topk_energy_frac: tuple[float, float, float, float] = (0.0, 0.11, 0.19, 0.30)
+    rot_bulk_peak_to_rms2: tuple[float, float, float, float] = (7.3, 5.1, 4.0, 3.0)
+    rot_topk_energy_frac: tuple[float, float, float, float] = (0.0, 0.11, 0.19, 0.30)
+
+    def lookup(self, *, rotated: bool, k_outliers: int) -> tuple[float, float]:
+        peaks = self.rot_bulk_peak_to_rms2 if rotated else self.raw_bulk_peak_to_rms2
+        efracs = self.rot_topk_energy_frac if rotated else self.raw_topk_energy_frac
+        k = int(max(0, k_outliers))
+        if k == 0:
+            return peaks[0], efracs[0]
+        if k == 1:
+            return peaks[1], efracs[1]
+        if k == 2:
+            return peaks[2], efracs[2]
+        if k == 3:
+            return 0.5 * (peaks[2] + peaks[3]), 0.5 * (efracs[2] + efracs[3])
+        return peaks[3], efracs[3]
+
+
+def measure_tensor_moments(weight: Any, *, max_rows: int = 512) -> TensorMoments:
+    """Measure exact raw & FWHT-64 block-64 outlier moments in O(min(N, max_rows) * K)."""
+    import torch
+
+    w = weight.detach().to(torch.float32)
+    if w.ndim != 2:
+        w = w.reshape(-1, w.shape[-1])
+    n_out, k_in = int(w.shape[0]), int(w.shape[1])
+    if k_in < 64 or (k_in % 64) != 0:
+        return TensorMoments()
+    if n_out > max_rows:
+        stride = max(1, n_out // max_rows)
+        w = w[::stride][:max_rows]
+    w = w.contiguous()
+
+    def _stats_64(t: torch.Tensor) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float]]:
+        b2 = t.reshape(-1, 64).pow(2)
+        rms2 = float(b2.mean().clamp_min(1e-18))
+        top5 = torch.topk(b2, k=5, dim=-1, largest=True, sorted=True).values  # [B, 5]
+        # After stripping top-k outliers (k in 0,1,2,4), the new block max^2 is top5[:, k]
+        p0 = float(top5[:, 0].mean()) / rms2
+        p1 = float(top5[:, 1].mean()) / rms2
+        p2 = float(top5[:, 2].mean()) / rms2
+        p4 = float(top5[:, 4].mean()) / rms2
+        tot_b = b2.sum(dim=-1).clamp_min(1e-18)
+        e1 = float((top5[:, :1].sum(dim=-1) / tot_b).mean())
+        e2 = float((top5[:, :2].sum(dim=-1) / tot_b).mean())
+        e4 = float((top5[:, :4].sum(dim=-1) / tot_b).mean())
+        return (
+            (max(p0, 1.0), max(p1, 1.0), max(p2, 1.0), max(p4, 1.0)),
+            (0.0, min(max(e1, 0.0), 0.95), min(max(e2, 0.0), 0.98), min(max(e4, 0.0), 0.99)),
+        )
+
+    raw_p, raw_e = _stats_64(w)
+    # Fast vectorized FWHT-64 with default Rademacher signs
+    from .codec_optimizer import fwht64_antithetic_torch
+
+    w_rot = fwht64_antithetic_torch(w, depth_idx=0, inverse=False)
+    rot_p, rot_e = _stats_64(w_rot)
+    return TensorMoments(
+        raw_bulk_peak_to_rms2=raw_p,
+        raw_topk_energy_frac=raw_e,
+        rot_bulk_peak_to_rms2=rot_p,
+        rot_topk_energy_frac=rot_e,
+    )
+
+
+def lower_expr_to_descriptor(expr: CodecExpr) -> CodecDescriptor | None:
+    """Factorize ANY single-stratum CodecExpr into its exact 32-bit CodecDescriptor.
+
+    Handles arbitrary nesting order of `DiagonalGauge`, `SparseOutlierSplit(k)`,
+    `OrthoWrap(basis, walsh_row)`, `WireCodecExpr`, `KVCacheCodec`, and EVERY
+    terminal `CodecAtom` (including `SEL2 + LUT4_16`, `SEL4 + LUT4_16`,
+    `SEL2 + NVFP4`, `SEL2 + MXFP8`, `SEL2 + INT8`, `SEL1/2/4 + INT4/6`, etc.).
+    Returns `None` only for multi-term structural combinators (`BlockSplitSum`,
+    `ResidualCode`, `SubspaceSplitSum`) which lower recursively into sums of descriptors.
+    """
+    basis = BasisKind.IDENTITY
+    walsh_row = 0
+    sparse_k = 0
+    sparse_dt = SparseDtype.BF16
+
+    cur: Any = expr
+    while True:
+        if isinstance(cur, DiagonalGauge):
+            cur = cur.inner
+        elif isinstance(cur, WireCodecExpr):
+            cur = cur.payload
+        elif isinstance(cur, KVCacheCodec):
+            cur = cur.cold
+        elif isinstance(cur, OrthoWrap):
+            if cur.basis.kind == OrthoKind.RADEMACHER_FWHT:
+                basis = BasisKind.FWHT64
+                xor_mask = int(cur.basis.rad_sign_mask) ^ int(RAD_FWHT64_BASIS.rad_sign_mask)
+                if xor_mask != 0:
+                    d_rec = sum((((xor_mask >> (1 << k)) & 1) << k) for k in range(6))
+                    if walsh_row_mask64(d_rec) == xor_mask:
+                        walsh_row = d_rec
+            elif cur.basis.kind == OrthoKind.RHT:
+                basis = BasisKind.RHT64
+            cur = cur.inner
+        elif isinstance(cur, SparseOutlierSplit):
+            if cur.block_size != 64 or cur.k_outliers < 0 or cur.k_outliers > 7:
+                return None
+            sparse_k = int(cur.k_outliers)
+            if isinstance(cur.outlier, CodecAtom) and cur.outlier.kind == AtomKind.FP32:
+                # Default Metal/CUDA sparse overlay stores BF16 (2B) unless FP32 explicitly requested via 32b meta
+                sparse_dt = (
+                    SparseDtype.FP32
+                    if (cur.meta_bits_per_block is not None and cur.meta_bits_per_block >= sparse_k * 40.0)
+                    else SparseDtype.BF16
+                )
+            else:
+                sparse_dt = SparseDtype.BF16
+            cur = cur.bulk
+        else:
+            break
+
+    if not isinstance(cur, CodecAtom):
+        return None
+    atom_id = _ATOM_KIND_TO_ID.get(cur.kind)
+    if atom_id is None:
+        return None
+    scale_fmt = _ATOM_DEFAULT_SCALE[atom_id]
+    lut_kind = _ATOM_DEFAULT_LUT.get(atom_id, LutKind.NONE)
+    return CodecDescriptor(
+        atom=atom_id,
+        scale_fmt=scale_fmt,
+        basis=basis,
+        walsh_row=walsh_row,
+        sparse_k=sparse_k,
+        sparse_dt=sparse_dt,
+        lut_kind=lut_kind,
+    )
+
+
+def lower_atom_to_storage_codec(expr: CodecExpr) -> StorageCodec | None:
+    """Map a single-stratum CodecExpr to a legacy StorageCodec ID when one exists."""
+    desc = lower_expr_to_descriptor(expr)
+    if desc is None:
+        return None
+    return desc.to_legacy_storage_codec()
 
 
 @dataclass(frozen=True)

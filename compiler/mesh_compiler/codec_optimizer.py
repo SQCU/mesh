@@ -38,22 +38,31 @@ from .codec_algebra import (
     ATOM_LUT4_16,
     ATOM_RVQ_27B,
     ATOM_WIRE_BF16,
+    AtomId,
+    BasisKind,
     BlockSplitSum,
     BlockStratum,
+    CodecDescriptor,
     CodecExpr,
     DiagonalGauge,
     KVCacheCodec,
+    LutKind,
     OrthoWrap,
     RecurrentCarryCodec,
     ResidualCode,
     RoundingMode,
+    ScaleFmt,
+    SparseDtype,
     SparseOutlierSplit,
     SubspaceSplitSum,
+    TensorMoments,
     WireCodecExpr,
     antithetic_fwht64_basis,
     effective_bpe,
     evaluate_codec_expr,
     evaluate_operator_moments,
+    lower_expr_to_descriptor,
+    measure_tensor_moments,
     walsh_row_mask64,
 )
 from .codec_registry import RAD_FWHT64_BASIS, DataDomain, NoFeasiblePlanError, StorageCodec
@@ -96,6 +105,7 @@ class LayerCodecSpec:
     k: int
     fisher_sensitivity: float = 1.0
     channel_norms: tuple[float, ...] | None = None
+    tensor_moments: TensorMoments | None = None
     is_recurrent: bool = False
     allow_diagonal_gauge: bool = True
     allow_subspace_split: bool = False
@@ -422,27 +432,29 @@ def _build_layer_frontier(
     fwht_i6 = _g(OrthoWrap(basis, a_i6))
     fwht_i8 = _g(OrthoWrap(basis, a_i8))
     fwht_lut4 = _g(OrthoWrap(basis, a_lut4))
+    fwht_fp4 = _g(OrthoWrap(basis, a_fp4))
+    fwht_fp8 = _g(OrthoWrap(basis, a_fp8))
     g_fp4 = _g(a_fp4)
     g_fp8 = _g(a_fp8)
 
-    sel2_i4 = SparseOutlierSplit(2, 64, ATOM_FP32, fwht_i4)
-    sel2_i6 = SparseOutlierSplit(2, 64, ATOM_FP32, fwht_i6)
-
-    cands: list[CodecExpr] = [
-        fwht_i4,
-        g_fp4,
-        sel2_i4,
-        fwht_i6,
-        sel2_i6,
-        g_fp8,
-        fwht_i8,
-    ]
+    base_leaves: list[CodecExpr] = [fwht_i4, g_fp4, fwht_fp4, fwht_i6, g_fp8, fwht_fp8, fwht_i8]
     if allow_lut_atoms:
-        cands.extend([fwht_lut4, SparseOutlierSplit(2, 64, ATOM_FP32, fwht_lut4)])
+        base_leaves.insert(1, fwht_lut4)
+
+    cands: list[CodecExpr] = list(base_leaves)
+    # Compositional SparseOutlierSplit(k) over EVERY terminal numeric atom (not hardcoded to INT4/INT6!)
+    for k_out in (1, 2, 4):
+        for bulk_leaf in base_leaves:
+            cands.append(SparseOutlierSplit(k_out, 64, ATOM_WIRE_BF16, bulk_leaf))
+    sel2_i4 = SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, fwht_i4)
+    sel2_lut4 = SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, fwht_lut4)
+    sel2_i6 = SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, fwht_i6)
 
     # Higher-order ResidualCode (both low-rank SVD and 2-term full-rank)
     if min(nt, kt) >= 128:
-        res_bases = [g_fp4, fwht_i4, fwht_i6] + ([fwht_lut4] if allow_lut_atoms else [])
+        res_bases = [g_fp4, fwht_i4, sel2_i4, fwht_i6, sel2_i6] + (
+            [fwht_lut4, sel2_lut4] if allow_lut_atoms else []
+        )
         for bc in res_bases:
             for r in (16, 32):
                 if r * 4 < min(nt, kt):
@@ -455,14 +467,14 @@ def _build_layer_frontier(
     if spec.allow_subspace_split and kt >= 256:
         for r in (16, 32, 64):
             if r * 8 <= kt:
-                for comp in (fwht_i4, sel2_i4, fwht_i6, g_fp4):
+                for comp in (fwht_i4, sel2_i4, fwht_lut4, sel2_lut4, fwht_i6, sel2_i6, g_fp4):
                     cands.append(SubspaceSplitSum(rank_r=r, k_total=kt, subspace=ATOM_FP32, complement=comp))
 
     # Nested BlockSplitSum (including ResidualCode & SparseOutlierSplit bulk with k_hp=0 and k_hp>0)
     if kt >= 256 and (kt % 64) == 0:
         bulk_opts: list[CodecExpr] = [fwht_i4, sel2_i4, g_fp4]
         if allow_lut_atoms:
-            bulk_opts.append(fwht_lut4)
+            bulk_opts.extend([fwht_lut4, sel2_lut4])
         if min(nt, kt) >= 256:
             bulk_opts.append(
                 ResidualCode(
@@ -485,7 +497,7 @@ def _build_layer_frontier(
                 if k_bulk <= 0 or k_mid <= 0:
                     continue
                 for bc in bulk_opts:
-                    for mc in (fwht_i6, fwht_i8):
+                    for mc in (fwht_i6, sel2_i6, fwht_i8):
                         if effective_bpe(mc) <= effective_bpe(bc):
                             continue
                         strata = [BlockStratum("bulk", k_bulk, bc), BlockStratum("mid", k_mid, mc)]
@@ -497,10 +509,11 @@ def _build_layer_frontier(
     pts: list[LayerCodecCandidate] = []
     stable_pts: list[LayerCodecCandidate] = []
     for ex in cands:
-        mom = evaluate_operator_moments(ex, channel_energies=energies)
+        mom = evaluate_operator_moments(ex, channel_energies=energies, tensor_moments=spec.tensor_moments)
         bpe, snr_db, kl_val, t_us = evaluate_codec_expr(
             ex,
             channel_energies=energies,
+            tensor_moments=spec.tensor_moments,
             m=mt,
             n=nt,
             k=kt,
@@ -891,124 +904,400 @@ def pack_residual_svd_mmse(
     }
 
 
+def _pack_sparse_outliers_blk64(
+    wb: torch.Tensor,
+    sparse_k: int,
+    sparse_dt: SparseDtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract top-k outliers per 64-block, returning (residual_wb, packed_sparse_u8 [N, n_blks, k*(1+val_b)])."""
+    n_out, n_blks, _ = wb.shape
+    wb_res = wb.clone()
+    top_idx = torch.topk(wb_res.abs(), k=sparse_k, dim=-1, largest=True, sorted=True).indices
+    top_val = torch.gather(wb_res, dim=-1, index=top_idx)
+    wb_res.scatter_(dim=-1, index=top_idx, value=0.0)
+    idx_u8 = top_idx.to(torch.uint8)
+    if sparse_dt == SparseDtype.FP32:
+        val_u8 = top_val.to(torch.float32).contiguous().view(torch.uint8).reshape(n_out, n_blks, sparse_k * 4)
+    elif sparse_dt == SparseDtype.FP16:
+        val_u8 = top_val.to(torch.float16).contiguous().view(torch.uint8).reshape(n_out, n_blks, sparse_k * 2)
+    else:
+        val_u8 = top_val.to(torch.bfloat16).contiguous().view(torch.uint8).reshape(n_out, n_blks, sparse_k * 2)
+    return wb_res, torch.cat([idx_u8, val_u8], dim=-1).contiguous()
+
+
+def _unpack_sparse_outliers_blk64(
+    w_meta: torch.Tensor,
+    desc: CodecDescriptor,
+    n_out: int,
+    n_blks: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Decode sparse top-k outlier overlay into [N, n_blks, 64] float32 residual."""
+    out = torch.zeros((n_out, n_blks, 64), dtype=torch.float32, device=device)
+    if desc.sparse_k <= 0:
+        return out
+    k = desc.sparse_k
+    hdr = desc.meta_header_bytes()
+    rec_b = desc.block64_sparse_bytes()
+    raw = w_meta.contiguous().view(torch.uint8).reshape(-1)
+    sp = raw[hdr : hdr + n_out * n_blks * rec_b].reshape(n_out, n_blks, rec_b)
+    idx = sp[..., :k].to(torch.int64).clamp(0, 63)
+    vb = sp[..., k:].contiguous()
+    if desc.sparse_dt == SparseDtype.FP32:
+        vals = vb.view(torch.float32).reshape(n_out, n_blks, k)
+    elif desc.sparse_dt == SparseDtype.FP16:
+        vals = vb.view(torch.float16).reshape(n_out, n_blks, k).to(torch.float32)
+    else:
+        vals = vb.view(torch.bfloat16).reshape(n_out, n_blks, k).to(torch.float32)
+    out.scatter_add_(dim=-1, index=idx, src=vals)
+    return out
+
+
+def pack_codec_descriptor(
+    weight: torch.Tensor,
+    desc: CodecDescriptor,
+    *,
+    hessian_64: torch.Tensor | None = None,
+    use_ldlq: bool = True,
+    codebook: Sequence[float] = LLOYD_MAX_G16,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Factorized orthogonal packer for ANY ``CodecDescriptor`` (Atom x ScaleFmt x Basis x SparseK).
+
+    Eliminates monolithic composite packing paths:
+      1. Applies ``desc.basis`` (``IDENTITY`` / ``FWHT64(walsh_row)`` / ``RHT64``).
+      2. Extracts ``desc.sparse_k`` exact per-64-block outliers in ``desc.sparse_dt``
+         (composing natively with ``LUT4_16``, ``FP4_E2M1``, ``FP8_E4M3``, ``INT4/6/8``!).
+      3. Quantizes the bulk residual with ``desc.atom`` (with Cholesky LDLQ when supplied).
+      4. Packs ``w_meta`` cleanly as ``[optional 64B LUT / 16B gscale header] || [per-block sparse]``.
+    """
+    w_f = weight.detach().to(torch.float32).contiguous()
+    n_out, k_in = int(w_f.shape[0]), int(w_f.shape[1])
+    if desc.atom == AtomId.BF16 and desc.basis == BasisKind.IDENTITY and desc.sparse_k == 0:
+        w_data = w_f.to(torch.bfloat16).contiguous()
+        w_scale = torch.ones((1,), dtype=torch.float16, device=w_f.device)
+        w_meta = torch.zeros((64,), dtype=torch.uint8, device=w_f.device)
+        return w_data, w_scale, w_meta
+
+    if (k_in % 64) != 0 and not (
+        desc.basis == BasisKind.IDENTITY and desc.sparse_k == 0 and desc.atom in (AtomId.FP4_E2M1, AtomId.FP8_E4M3)
+    ):
+        raise ValueError(f"CodecDescriptor {desc.label()} requires K % 64 == 0, got K={k_in}")
+
+    # 1. Orthogonal basis transform
+    if desc.basis in (BasisKind.FWHT64, BasisKind.RHT64):
+        w_work = fwht64_antithetic_torch(w_f, depth_idx=int(desc.walsh_row) & 63, inverse=False)
+    else:
+        w_work = w_f
+
+    # 2. Orthogonal per-block sparse outlier extraction (for ANY terminal atom!)
+    n_blks = k_in // 64
+    sparse_u8: torch.Tensor | None = None
+    if desc.sparse_k > 0:
+        wb_res, sp = _pack_sparse_outliers_blk64(
+            w_work.reshape(n_out, n_blks, 64), desc.sparse_k, desc.sparse_dt
+        )
+        w_work = wb_res.reshape(n_out, k_in)
+        sparse_u8 = sp.reshape(-1)
+
+    eff_h = hessian_64 if use_ldlq else None
+
+    # 3. Terminal atom quantization
+    hdr_u8: torch.Tensor | None = None
+    if desc.atom == AtomId.FP4_E2M1:
+        from .fx_metal import quantize_nvfp4_2d
+
+        w_data, w_scale, w_g = quantize_nvfp4_2d(w_work.to(torch.bfloat16))
+        if desc.lut_kind == LutKind.NVFP4_GSCALE:
+            hdr = torch.zeros((16,), dtype=torch.uint8, device=w_f.device)
+            hdr[:4].copy_(w_g.to(torch.float32).reshape(1).view(torch.uint8))
+            hdr_u8 = hdr
+        if sparse_u8 is None:
+            return w_data, w_scale, w_g
+    elif desc.atom == AtomId.FP8_E4M3:
+        if (k_in % 32) != 0:
+            raise ValueError(f"FP8_E4M3 requires K % 32 == 0, got K={k_in}")
+        blks = w_work.reshape(n_out, k_in // 32, 32)
+        amax = blks.abs().amax(dim=-1).clamp_min(1e-12)
+        exp_i = torch.ceil(torch.log2(amax / 448.0)).to(torch.int32).clamp(-126, 127)
+        w_scale = (exp_i + 127).to(torch.uint8).contiguous()
+        scale_f = torch.pow(2.0, exp_i.float()).unsqueeze(-1)
+        q_fp8 = (blks / scale_f).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        w_data = q_fp8.view(torch.uint8).reshape(n_out, k_in).contiguous()
+    elif desc.atom == AtomId.LUT4_16:
+        _, codes, scales = quantize_block64_ldlq(w_work, eff_h, bits=4, codebook=codebook)
+        c_pair = codes.reshape(n_out, n_blks, 32, 2)
+        w_data = ((c_pair[..., 0] & 0xF) | ((c_pair[..., 1] & 0xF) << 4)).to(torch.uint8).reshape(n_out, n_blks * 32).contiguous()
+        w_scale = scales.to(torch.float16).contiguous()
+        hdr_u8 = torch.tensor(list(codebook)[:16], dtype=torch.float32, device=w_f.device).view(torch.uint8).contiguous()
+    elif desc.atom == AtomId.INT4_SYM:
+        _, codes, scales = quantize_block64_ldlq(w_work, eff_h, bits=4)
+        u4 = (codes + 1).clamp(0, 15)
+        c_pair = u4.reshape(n_out, n_blks, 32, 2)
+        w_data = ((c_pair[..., 0] & 0xF) | ((c_pair[..., 1] & 0xF) << 4)).to(torch.uint8).reshape(n_out, n_blks * 32).contiguous()
+        w_scale = scales.to(torch.float16).contiguous()
+    elif desc.atom == AtomId.INT4_ASYM_ZP:
+        wb = w_work.reshape(n_out, n_blks, 64)
+        w_min = wb.amin(dim=-1)
+        w_max = wb.amax(dim=-1)
+        sc = ((w_max - w_min) / 15.0).clamp_min(1e-7)
+        q = torch.round((wb - w_min.unsqueeze(-1)) / sc.unsqueeze(-1)).clamp(0, 15).to(torch.int64)
+        c_pair = q.reshape(n_out, n_blks, 32, 2)
+        w_data = ((c_pair[..., 0] & 0xF) | ((c_pair[..., 1] & 0xF) << 4)).to(torch.uint8).reshape(n_out, n_blks * 32).contiguous()
+        w_scale = torch.stack((sc.to(torch.float16), w_min.to(torch.float16)), dim=-1).contiguous()
+    elif desc.atom == AtomId.INT6_SYM:
+        _, codes, scales = quantize_block64_ldlq(w_work, eff_h, bits=6)
+        c = codes.clamp(0, 62).reshape(n_out, n_blks, 4, 8, 2).to(torch.int64)
+        p = (c[..., 0] & 63) | ((c[..., 1] & 63) << 6)
+        w0 = p[..., 0] | (p[..., 1] << 12) | ((p[..., 2] & 0xFF) << 24)
+        w1 = (p[..., 2] >> 8) | (p[..., 3] << 4) | (p[..., 4] << 16) | ((p[..., 5] & 0xF) << 28)
+        w2 = (p[..., 5] >> 4) | (p[..., 6] << 8) | (p[..., 7] << 20)
+        words = torch.stack((w0, w1, w2), dim=-1)
+        b = torch.stack(
+            (words & 0xFF, (words >> 8) & 0xFF, (words >> 16) & 0xFF, (words >> 24) & 0xFF),
+            dim=-1,
+        ).to(torch.uint8)
+        w_data = b.reshape(n_out, n_blks * 48).contiguous()
+        w_scale = scales.to(torch.float16).contiguous()
+    elif desc.atom == AtomId.INT8_SYM:
+        _, codes, scales = quantize_block64_ldlq(w_work, eff_h, bits=8)
+        q_i8 = (codes - 127).clamp(-127, 127).to(torch.int8)
+        w_data = q_i8.view(torch.uint8).reshape(n_out, k_in).contiguous()
+        w_scale = scales.to(torch.float16).contiguous()
+    elif desc.atom == AtomId.BF16:
+        w_data = w_work.to(torch.bfloat16).contiguous()
+        w_scale = torch.ones((n_out, max(1, n_blks)), dtype=torch.float16, device=w_f.device)
+    else:
+        raise ValueError(f"Unsupported atom in pack_codec_descriptor: {desc.atom.name}")
+
+    # 4. Assemble w_meta = [optional header] || [optional sparse outlier records]
+    parts: list[torch.Tensor] = []
+    if hdr_u8 is not None:
+        parts.append(hdr_u8.reshape(-1))
+    if sparse_u8 is not None:
+        parts.append(sparse_u8.reshape(-1))
+    if not parts:
+        w_meta = torch.ones((16,), dtype=torch.float32, device=w_f.device)
+    elif hdr_u8 is not None and sparse_u8 is None and desc.lut_kind == LutKind.LUT16_F32:
+        w_meta = hdr_u8.view(torch.float32).contiguous()
+    else:
+        w_meta = torch.cat(parts, dim=0).contiguous()
+    return w_data, w_scale, w_meta
+
+
+def dequant_codec_descriptor(
+    w_data: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_meta: torch.Tensor,
+    desc: CodecDescriptor,
+    n_out: int,
+    k_in: int,
+) -> torch.Tensor:
+    """Exact reference dequantizer mirroring ``pack_codec_descriptor`` and Metal/SM120 kernels."""
+    dev = w_data.device
+    n_blks = k_in // 64
+    if desc.atom == AtomId.BF16:
+        wb = w_data.view(torch.bfloat16).to(torch.float32).reshape(n_out, k_in)
+    elif desc.atom == AtomId.FP4_E2M1:
+        _fp4_lut = torch.tensor(
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+            dtype=torch.float32,
+            device=dev,
+        )
+        b = w_data.reshape(n_out, k_in // 2).to(torch.int64)
+        idx = torch.stack((b & 0xF, (b >> 4) & 0xF), dim=-1).reshape(n_out, k_in // 16, 16)
+        q = _fp4_lut[idx]
+        s_fp8 = w_scale.contiguous().view(torch.float8_e4m3fn).to(torch.float32).reshape(n_out, k_in // 16, 1)
+        if desc.lut_kind == LutKind.NVFP4_GSCALE:
+            g_s = float(w_meta.contiguous().view(torch.uint8).reshape(-1)[:4].view(torch.float32).item())
+        else:
+            g_s = 1.0
+        wb = (q * s_fp8 * g_s).reshape(n_out, k_in)
+    elif desc.atom == AtomId.FP8_E4M3:
+        q = w_data.contiguous().view(torch.float8_e4m3fn).to(torch.float32).reshape(n_out, k_in // 32, 32)
+        sc = torch.pow(2.0, (w_scale.to(torch.int32) - 127).float()).unsqueeze(-1)
+        wb = (q * sc).reshape(n_out, k_in)
+    elif desc.atom == AtomId.LUT4_16:
+        cb = w_meta.contiguous().view(torch.uint8).reshape(-1)[:64].view(torch.float32)
+        b = w_data.reshape(n_out, n_blks, 32).to(torch.int64)
+        idx = torch.stack((b & 0xF, (b >> 4) & 0xF), dim=-1).reshape(n_out, n_blks, 64)
+        sc = w_scale.to(torch.float32).reshape(n_out, n_blks, 1)
+        wb = (cb[idx] * sc).reshape(n_out, k_in)
+    elif desc.atom == AtomId.INT4_SYM:
+        b = w_data.reshape(n_out, n_blks, 32).to(torch.int32)
+        q = torch.stack((b & 0xF, (b >> 4) & 0xF), dim=-1).reshape(n_out, n_blks, 64) - 8
+        sc = w_scale.to(torch.float32).reshape(n_out, n_blks, 1)
+        wb = (q.float() * sc).reshape(n_out, k_in)
+    elif desc.atom == AtomId.INT4_ASYM_ZP:
+        b = w_data.reshape(n_out, n_blks, 32).to(torch.int32)
+        q = torch.stack((b & 0xF, (b >> 4) & 0xF), dim=-1).reshape(n_out, n_blks, 64).float()
+        s2 = w_scale.to(torch.float32).reshape(n_out, n_blks, 2)
+        wb = (q * s2[..., 0:1] + s2[..., 1:2]).reshape(n_out, k_in)
+    elif desc.atom == AtomId.INT6_SYM:
+        raw = w_data.reshape(n_out, n_blks, 4, 3, 4).to(torch.int64)
+        words = raw[..., 0] | (raw[..., 1] << 8) | (raw[..., 2] << 16) | (raw[..., 3] << 24)
+        w0, w1, w2 = words[..., 0], words[..., 1], words[..., 2]
+        vals = [
+            w0 & 63, (w0 >> 6) & 63, (w0 >> 12) & 63, (w0 >> 18) & 63,
+            (w0 >> 24) & 63, ((w0 >> 30) & 3) | ((w1 & 15) << 2),
+            (w1 >> 4) & 63, (w1 >> 10) & 63, (w1 >> 16) & 63, (w1 >> 22) & 63,
+            ((w1 >> 28) & 15) | ((w2 & 3) << 4), (w2 >> 2) & 63,
+            (w2 >> 8) & 63, (w2 >> 14) & 63, (w2 >> 20) & 63, (w2 >> 26) & 63,
+        ]
+        q = (torch.stack(vals, dim=-1).reshape(n_out, n_blks, 64) - 31).float()
+        sc = w_scale.to(torch.float32).reshape(n_out, n_blks, 1)
+        wb = (q * sc).reshape(n_out, k_in)
+    elif desc.atom == AtomId.INT8_SYM:
+        q = w_data.contiguous().view(torch.int8).float().reshape(n_out, n_blks, 64)
+        sc = w_scale.to(torch.float32).reshape(n_out, n_blks, 1)
+        wb = (q * sc).reshape(n_out, k_in)
+    else:
+        raise ValueError(f"Unsupported atom in dequant_codec_descriptor: {desc.atom.name}")
+
+    if desc.sparse_k > 0:
+        wb = (wb.reshape(n_out, n_blks, 64) + _unpack_sparse_outliers_blk64(w_meta, desc, n_out, n_blks, dev)).reshape(n_out, k_in)
+    if desc.basis in (BasisKind.FWHT64, BasisKind.RHT64):
+        wb = fwht64_antithetic_torch(wb, depth_idx=int(desc.walsh_row) & 63, inverse=True)
+    return wb
+
+
 def pack_wcodec_2d(
     weight: torch.Tensor,
-    codec: StorageCodec,
+    codec: StorageCodec | CodecDescriptor | int,
     *,
     depth_idx: int = 0,
     hessian_64: torch.Tensor | None = None,
     use_ldlq: bool = True,
     codebook: Sequence[float] = LLOYD_MAX_G16,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack ``[N, K]`` weight into exact Metal 4 ``(w_data, w_scale, w_meta)`` tensors.
+    """Pack ``[N, K]`` weight into ``(w_data, w_scale, w_meta)`` via ``CodecDescriptor``."""
+    desc = codec if isinstance(codec, CodecDescriptor) else CodecDescriptor.from_legacy(codec, depth_idx=depth_idx)
+    return pack_codec_descriptor(weight, desc, hessian_64=hessian_64, use_ldlq=use_ldlq, codebook=codebook)
 
-    Composes Walsh-antithetic ``FWHT64(depth_idx)``, optional SEL-2 outlier extraction,
-    and Block-64 Cholesky LDLQ (or vectorized RTN when ``hessian_64 is None``) for:
-      - ``LUT4_16`` (Lloyd-Max 16-level codebook, 4.25 bpe)
-      - ``HAD_INT4`` / ``SEL2_HAD_INT4`` (4.25 / 5.0 bpe)
-      - ``HAD_INT6`` / ``SEL2_HAD_INT6`` (6.25 / 7.0 bpe)
-      - ``HAD_INT8`` (8.25 bpe)
-      - ``NVFP4`` (4.5 bpe, delegates to ``quantize_nvfp4_2d``)
-      - ``MXFP8`` (8.25 bpe, block-32 E8M0 + FP8 E4M3)
-    """
-    codec = StorageCodec(codec)
+
+@dataclass
+class PackedCodecTree:
+    """Recursive packed representation of ANY composed ``CodecExpr``."""
+
+    kind: str  # "descriptor" | "residual" | "block_split" | "subspace"
+    expr: CodecExpr
+    n_out: int
+    k_in: int
+    desc: CodecDescriptor | None = None
+    w_data: torch.Tensor | None = None
+    w_scale: torch.Tensor | None = None
+    w_meta: torch.Tensor | None = None
+    # Residual / Subspace fields
+    base_tree: PackedCodecTree | None = None
+    res_tree: PackedCodecTree | None = None
+    u_res: torch.Tensor | None = None
+    v_res: torch.Tensor | None = None
+    mmse_gain: float = 1.0
+    # BlockSplit fields
+    perm: torch.Tensor | None = None
+    strata: tuple[tuple[str, int, PackedCodecTree], ...] = ()
+
+
+def pack_codec_expr(
+    weight: torch.Tensor,
+    expr: CodecExpr,
+    *,
+    hessian_64: torch.Tensor | None = None,
+    use_ldlq: bool = True,
+    codebook: Sequence[float] = LLOYD_MAX_G16,
+) -> PackedCodecTree:
+    """Recursively pack ANY arbitrary composed ``CodecExpr`` into a ``PackedCodecTree``."""
     w_f = weight.detach().to(torch.float32).contiguous()
     n_out, k_in = int(w_f.shape[0]), int(w_f.shape[1])
 
-    if codec == StorageCodec.NVFP4:
-        from .fx_metal import quantize_nvfp4_2d
+    desc = lower_expr_to_descriptor(expr)
+    if desc is not None:
+        wd, ws, wm = pack_codec_descriptor(w_f, desc, hessian_64=hessian_64, use_ldlq=use_ldlq, codebook=codebook)
+        return PackedCodecTree(
+            kind="descriptor", expr=expr, n_out=n_out, k_in=k_in, desc=desc, w_data=wd, w_scale=ws, w_meta=wm
+        )
 
-        return quantize_nvfp4_2d(w_f.to(torch.bfloat16))
+    cur: Any = expr
+    while isinstance(cur, (DiagonalGauge, OrthoWrap)):
+        cur = cur.inner
 
-    if codec == StorageCodec.MXFP8:
-        if (k_in % 32) != 0:
-            raise ValueError(f"MXFP8 requires K % 32 == 0, got K={k_in}")
-        blks = w_f.reshape(n_out, k_in // 32, 32)
-        amax = blks.abs().amax(dim=-1).clamp_min(1e-12)
-        exp_i = torch.ceil(torch.log2(amax / 448.0)).to(torch.int32).clamp(-126, 127)
-        s_u8 = (exp_i + 127).to(torch.uint8)
-        scale_f = torch.pow(2.0, exp_i.float()).unsqueeze(-1)
-        q_fp8 = (blks / scale_f).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-        w_data = q_fp8.view(torch.uint8).reshape(n_out, k_in).contiguous()
-        w_meta = torch.ones((16,), dtype=torch.float32, device=w_f.device)
-        return w_data, s_u8.contiguous(), w_meta
+    if isinstance(cur, BlockSplitSum):
+        perm = (
+            torch.tensor(list(cur.perm_indices), dtype=torch.int64, device=w_f.device)
+            if cur.perm_indices and len(cur.perm_indices) == k_in
+            else torch.arange(k_in, dtype=torch.int64, device=w_f.device)
+        )
+        w_p = w_f[:, perm].contiguous()
+        cursor = 0
+        packed_strata: list[tuple[str, int, PackedCodecTree]] = []
+        for st in cur.strata:
+            if st.width <= 0:
+                continue
+            seg = w_p[:, cursor : cursor + st.width].contiguous()
+            cursor += st.width
+            packed_strata.append((st.name, st.width, pack_codec_expr(seg, st.codec, hessian_64=hessian_64, use_ldlq=use_ldlq, codebook=codebook)))
+        return PackedCodecTree(
+            kind="block_split", expr=expr, n_out=n_out, k_in=k_in, perm=perm, strata=tuple(packed_strata)
+        )
 
-    if (k_in % 64) != 0:
-        raise ValueError(f"Codec {codec.name} requires K % 64 == 0, got K={k_in}")
-    n_blks = k_in // 64
-    eff_h = hessian_64 if use_ldlq else None
+    if isinstance(cur, ResidualCode):
+        base_tree = pack_codec_expr(w_f, cur.base, hessian_64=hessian_64, use_ldlq=use_ldlq, codebook=codebook)
+        w_base = dequant_codec_tree(base_tree)
+        if cur.rank_r > 0:
+            res_info = pack_residual_svd_mmse(w_f, w_base, rank_r=int(cur.rank_r), mmse_gauge=bool(cur.mmse_gauge))
+            u_res = (res_info["u_int"].float() * res_info["u_scale"].unsqueeze(0)).to(torch.bfloat16).contiguous()
+            v_res = (res_info["v_int"].float() * res_info["v_scale"].unsqueeze(1)).to(torch.bfloat16).contiguous()
+            return PackedCodecTree(
+                kind="residual",
+                expr=expr,
+                n_out=n_out,
+                k_in=k_in,
+                base_tree=base_tree,
+                u_res=u_res,
+                v_res=v_res,
+                mmse_gain=float(res_info["mmse_gain"]),
+            )
+        r_mat = w_f - w_base
+        res_tree = pack_codec_expr(r_mat, cur.residual, hessian_64=hessian_64, use_ldlq=use_ldlq, codebook=codebook)
+        return PackedCodecTree(kind="residual", expr=expr, n_out=n_out, k_in=k_in, base_tree=base_tree, res_tree=res_tree)
 
-    # 1. Exact Walsh-antithetic FWHT-64 matching mg_rad_sign64_walsh(..., depth_idx).
-    w_rot = fwht64_antithetic_torch(w_f, depth_idx=int(depth_idx) & 63, inverse=False)
+    if isinstance(cur, SubspaceSplitSum):
+        r = max(1, min(int(cur.rank_r), n_out, k_in))
+        u_s, s_s, vh_s = torch.linalg.svd(w_f, full_matrices=False)
+        u_r = (u_s[:, :r] * s_s[:r].unsqueeze(0)).to(torch.bfloat16).contiguous()
+        v_r = vh_s[:r, :].to(torch.bfloat16).contiguous()
+        w_comp = w_f - (u_r.float() @ v_r.float())
+        base_tree = pack_codec_expr(w_comp, cur.complement, hessian_64=hessian_64, use_ldlq=use_ldlq, codebook=codebook)
+        return PackedCodecTree(
+            kind="subspace", expr=expr, n_out=n_out, k_in=k_in, base_tree=base_tree, u_res=u_r, v_res=v_r
+        )
 
-    # 2. Optional SEL-2 top-2 outlier extraction per 64-block (matches rdma/mesh-wcodec.h:643).
-    if codec in (StorageCodec.SEL2_HAD_INT4, StorageCodec.SEL2_HAD_INT6):
-        wb = w_rot.reshape(n_out, n_blks, 64).clone()
-        top_idx = torch.topk(wb.abs(), k=2, dim=-1, largest=True, sorted=True).indices  # [N, n_blks, 2]
-        top_val = torch.gather(wb, dim=-1, index=top_idx)  # [N, n_blks, 2]
-        wb.scatter_(dim=-1, index=top_idx, value=0.0)
-        w_rot = wb.reshape(n_out, k_in)
-        v_bf16_u16 = top_val.to(torch.bfloat16).contiguous().view(torch.uint16).to(torch.int32)
-        meta = torch.empty((n_out, n_blks, 6), dtype=torch.uint8, device=w_f.device)
-        meta[..., 0] = top_idx[..., 0].to(torch.uint8)
-        meta[..., 1] = top_idx[..., 1].to(torch.uint8)
-        meta[..., 2] = (v_bf16_u16[..., 0] & 0xFF).to(torch.uint8)
-        meta[..., 3] = ((v_bf16_u16[..., 0] >> 8) & 0xFF).to(torch.uint8)
-        meta[..., 4] = (v_bf16_u16[..., 1] & 0xFF).to(torch.uint8)
-        meta[..., 5] = ((v_bf16_u16[..., 1] >> 8) & 0xFF).to(torch.uint8)
-        w_meta = meta.reshape(n_out, n_blks * 6).contiguous()
-    elif codec == StorageCodec.LUT4_16:
-        w_meta = torch.tensor(list(codebook)[:16], dtype=torch.float32, device=w_f.device).contiguous()
-    else:
-        w_meta = torch.ones((16,), dtype=torch.float32, device=w_f.device)
+    raise ValueError(f"Unsupported CodecExpr in pack_codec_expr: {type(expr).__name__}")
 
-    # 3. Quantize (LDLQ Hessian-diffused when hessian_64 is supplied, vectorized RTN otherwise).
-    if codec == StorageCodec.LUT4_16:
-        _, codes, scales = quantize_block64_ldlq(w_rot, eff_h, bits=4, codebook=codebook)
-        c_pair = codes.reshape(n_out, n_blks, 32, 2)
-        w_data = ((c_pair[..., 0] & 0xF) | ((c_pair[..., 1] & 0xF) << 4)).to(torch.uint8).reshape(n_out, n_blks * 32)
-        return w_data.contiguous(), scales.to(torch.float16).contiguous(), w_meta
 
-    if codec in (StorageCodec.HAD_INT4, StorageCodec.SEL2_HAD_INT4):
-        _, codes, scales = quantize_block64_ldlq(w_rot, eff_h, bits=4)
-        # quantize_block64_ldlq returns q_signed + 7 in [0..14]; Metal expects q_signed + 8 in [1..15].
-        u4 = (codes + 1).clamp(0, 15)
-        c_pair = u4.reshape(n_out, n_blks, 32, 2)
-        w_data = ((c_pair[..., 0] & 0xF) | ((c_pair[..., 1] & 0xF) << 4)).to(torch.uint8).reshape(n_out, n_blks * 32)
-        return w_data.contiguous(), scales.to(torch.float16).contiguous(), w_meta
-
-    if codec in (StorageCodec.HAD_INT6, StorageCodec.SEL2_HAD_INT6):
-        _, codes, scales = quantize_block64_ldlq(w_rot, eff_h, bits=6)
-        # quantize_block64_ldlq returns q_signed + 31 in [0..62], matching Metal's +31 offset.
-        c = codes.clamp(0, 62).reshape(n_out, n_blks, 4, 8, 2).to(torch.int64)
-        p = (c[..., 0] & 63) | ((c[..., 1] & 63) << 6)  # [N, n_blks, 4, 8] 12-bit pairs
-        w0 = p[..., 0] | (p[..., 1] << 12) | ((p[..., 2] & 0xFF) << 24)
-        w1 = (p[..., 2] >> 8) | (p[..., 3] << 4) | (p[..., 4] << 16) | ((p[..., 5] & 0xF) << 28)
-        w2 = (p[..., 5] >> 4) | (p[..., 6] << 8) | (p[..., 7] << 20)
-        words = torch.stack((w0, w1, w2), dim=-1)  # [N, n_blks, 4, 3]
-        b = torch.stack(
-            (
-                words & 0xFF,
-                (words >> 8) & 0xFF,
-                (words >> 16) & 0xFF,
-                (words >> 24) & 0xFF,
-            ),
-            dim=-1,
-        ).to(torch.uint8)
-        w_data = b.reshape(n_out, n_blks * 48).contiguous()
-        return w_data, scales.to(torch.float16).contiguous(), w_meta
-
-    if codec == StorageCodec.HAD_INT8:
-        _, codes, scales = quantize_block64_ldlq(w_rot, eff_h, bits=8)
-        q_i8 = (codes - 127).clamp(-127, 127).to(torch.int8)
-        w_data = q_i8.view(torch.uint8).reshape(n_out, k_in).contiguous()
-        return w_data, scales.to(torch.float16).contiguous(), w_meta
-
-    raise ValueError(f"Unsupported codec for pack_wcodec_2d: {codec.name}")
+def dequant_codec_tree(tree: PackedCodecTree) -> torch.Tensor:
+    """Recursively dequantize any ``PackedCodecTree`` back to ``[N, K]`` float32."""
+    if tree.kind == "descriptor":
+        assert tree.desc is not None and tree.w_data is not None and tree.w_scale is not None and tree.w_meta is not None
+        return dequant_codec_descriptor(tree.w_data, tree.w_scale, tree.w_meta, tree.desc, tree.n_out, tree.k_in)
+    if tree.kind == "block_split":
+        assert tree.perm is not None
+        segs = [dequant_codec_tree(st_tree) for _, _, st_tree in tree.strata]
+        w_p = torch.cat(segs, dim=1)
+        out = torch.empty_like(w_p)
+        out[:, tree.perm] = w_p
+        return out
+    if tree.kind in ("residual", "subspace"):
+        assert tree.base_tree is not None
+        w_b = dequant_codec_tree(tree.base_tree)
+        if tree.u_res is not None and tree.v_res is not None:
+            return (w_b + tree.u_res.float() @ tree.v_res.float()) * float(tree.mmse_gain)
+        assert tree.res_tree is not None
+        return w_b + dequant_codec_tree(tree.res_tree)
+    raise ValueError(f"Unknown PackedCodecTree kind: {tree.kind}")
 
 
 def extract_codec_pack_spec(expr: CodecExpr) -> dict[str, Any]:
-    """Unwrap any composed ``CodecExpr`` into concrete packing parameters for frontends."""
+    """Unwrap any composed ``CodecExpr`` into concrete packing parameters + factorized ``CodecDescriptor``."""
     from .codec_algebra import CodecAtom, lower_atom_to_storage_codec
 
     cur: Any = expr
@@ -1045,15 +1334,32 @@ def extract_codec_pack_spec(expr: CodecExpr) -> dict[str, Any]:
 
     _scan_meta(expr)
 
-    # Peel outer DiagonalGauge / OrthoWrap to classify top-level structural operator.
+    # First check direct factorized descriptor lowering (handles ALL Atom x Basis x SparseK!)
+    direct_desc = lower_expr_to_descriptor(expr)
+    if direct_desc is not None:
+        return {
+            "kind": "wcodec",
+            "expr": expr,
+            "codec_desc": direct_desc,
+            "base_codec": direct_desc.to_legacy_storage_codec() or StorageCodec.LUT4_16,
+            "depth_idx": direct_desc.walsh_row,
+            "use_ldlq": use_ldlq,
+            "use_diagonal_gauge": use_diag,
+            "gauge_alpha": gauge_alpha,
+            "rank_r": 0,
+            "mmse_gauge": False,
+        }
+
     while isinstance(cur, (DiagonalGauge, OrthoWrap)):
         cur = cur.inner
 
     if isinstance(cur, BlockSplitSum):
+        s0_desc = lower_expr_to_descriptor(cur.strata[0].codec) if cur.strata else None
         return {
             "kind": "block_split",
             "expr": cur,
-            "base_codec": lower_atom_to_storage_codec(cur.strata[0].codec) or StorageCodec.HAD_INT4,
+            "codec_desc": s0_desc,
+            "base_codec": (s0_desc.to_legacy_storage_codec() if s0_desc is not None else None) or StorageCodec.HAD_INT4,
             "depth_idx": depth_idx,
             "use_ldlq": use_ldlq,
             "use_diagonal_gauge": use_diag,
@@ -1063,12 +1369,14 @@ def extract_codec_pack_spec(expr: CodecExpr) -> dict[str, Any]:
         }
     if isinstance(cur, (ResidualCode, SubspaceSplitSum)):
         base_expr = cur.base if isinstance(cur, ResidualCode) else cur.complement
-        base_sc = lower_atom_to_storage_codec(base_expr) or StorageCodec.HAD_INT4
+        base_desc = lower_expr_to_descriptor(base_expr)
+        base_sc = (base_desc.to_legacy_storage_codec() if base_desc is not None else None) or StorageCodec.HAD_INT4
         return {
             "kind": "residual",
             "expr": cur,
+            "codec_desc": base_desc,
             "base_codec": base_sc,
-            "depth_idx": depth_idx,
+            "depth_idx": base_desc.walsh_row if base_desc is not None else depth_idx,
             "use_ldlq": use_ldlq,
             "use_diagonal_gauge": use_diag,
             "gauge_alpha": gauge_alpha,
@@ -1079,6 +1387,7 @@ def extract_codec_pack_spec(expr: CodecExpr) -> dict[str, Any]:
     return {
         "kind": "wcodec",
         "expr": cur,
+        "codec_desc": CodecDescriptor.from_legacy(base_sc, depth_idx),
         "base_codec": base_sc,
         "depth_idx": depth_idx,
         "use_ldlq": use_ldlq,
@@ -1095,9 +1404,14 @@ __all__ = [
     "LayerCodecCandidate",
     "LayerCodecSpec",
     "NetworkCodecPlan",
+    "PackedCodecTree",
+    "dequant_codec_descriptor",
+    "dequant_codec_tree",
     "extract_codec_pack_spec",
     "fwht64_antithetic_torch",
     "optimize_network_codecs",
+    "pack_codec_descriptor",
+    "pack_codec_expr",
     "pack_residual_svd_mmse",
     "pack_wcodec_2d",
     "quantize_block64_ldlq",
