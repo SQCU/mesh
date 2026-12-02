@@ -919,6 +919,8 @@ def _alloc_wcodec_params(
         ws = torch.nn.Parameter(torch.zeros(out_features, in_features // 32, dtype=torch.uint8), requires_grad=False)
     elif desc.scale_fmt == ScaleFmt.BLK64_FP16_ZP:
         ws = torch.nn.Parameter(torch.zeros(out_features, nb, 2, dtype=torch.float16), requires_grad=False)
+    elif desc.scale_fmt == ScaleFmt.PER_ROW_FP32:
+        ws = torch.nn.Parameter(torch.zeros(out_features, dtype=torch.float32), requires_grad=False)
     else:
         ws = torch.nn.Parameter(torch.zeros(out_features, max(1, nb), dtype=torch.float16), requires_grad=False)
 
@@ -948,6 +950,7 @@ class WCodecCompiledLinear(torch.nn.Module):
         use_ldlq: bool = True,
         bias: bool = False,
         softcap: float = 0.0,
+        exec_codomain: ExecCodomain = ExecCodomain.AUTO,
     ) -> None:
         super().__init__()
         from .codec_algebra import CodecDescriptor, lower_expr_to_descriptor
@@ -980,6 +983,7 @@ class WCodecCompiledLinear(torch.nn.Module):
         self.depth_idx = int(desc.walsh_row) & 63
         self.use_ldlq = bool(use_ldlq)
         self.softcap = float(softcap)
+        self.exec_codomain = ExecCodomain(exec_codomain)
         self.w_data, self.w_scale, self.w_meta = _alloc_wcodec_params(self.in_features, self.out_features, self.codec_desc)
         self.bias = (
             torch.nn.Parameter(torch.zeros(self.out_features, dtype=torch.bfloat16), requires_grad=False)
@@ -1020,7 +1024,7 @@ class WCodecCompiledLinear(torch.nn.Module):
             self.w_scale,
             self.w_meta,
             self._op_codec_id,
-            int(ExecCodomain.AUTO),
+            int(self.exec_codomain),
             self.out_features,
             self.in_features,
             None,
@@ -1052,6 +1056,7 @@ class CompiledCodecLinear(torch.nn.Module):
         use_ldlq: bool = True,
         bias: bool = False,
         softcap: float = 0.0,
+        exec_codomain: ExecCodomain = ExecCodomain.AUTO,
     ) -> None:
         super().__init__()
         from .codec_algebra import (
@@ -1078,7 +1083,13 @@ class CompiledCodecLinear(torch.nn.Module):
         if desc is not None:
             self.kind = "descriptor"
             self.leaf = WCodecCompiledLinear(
-                in_features, out_features, codec=desc, use_ldlq=use_ldlq, bias=False, softcap=softcap
+                in_features,
+                out_features,
+                codec=desc,
+                use_ldlq=use_ldlq,
+                bias=False,
+                softcap=softcap,
+                exec_codomain=exec_codomain,
             )
             return
 

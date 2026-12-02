@@ -923,6 +923,7 @@ def quantize_block64_ldlq(
     bits: int = 4,
     codebook: Sequence[float] | None = None,
     damp_frac: float = 0.15,
+    per_row_scale: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Offline Block-64 Cholesky LDLQ Hessian-weighted error-diffusion quantizer.
 
@@ -971,8 +972,12 @@ def quantize_block64_ldlq(
         scales = scales_raw.to(torch.float16).float().clamp_min(1e-8)  # [N, n_blks]
     else:
         qmax = float((1 << (bits - 1)) - 1)
-        scales_raw = (w_blks.abs().amax(dim=-1) / qmax).clamp_min(1e-8)
-        scales = scales_raw.to(torch.float16).float().clamp_min(1e-8)  # [N, n_blks]
+        if per_row_scale:
+            row_sc = (w.abs().amax(dim=-1, keepdim=True) / qmax).clamp_min(1e-8)
+            scales = row_sc.expand(n, n_blks).contiguous()  # [N, n_blks] exact FP32 per-row
+        else:
+            scales_raw = (w_blks.abs().amax(dim=-1) / qmax).clamp_min(1e-8)
+            scales = scales_raw.to(torch.float16).float().clamp_min(1e-8)  # [N, n_blks]
 
     inv_s = 1.0 / scales  # [N, n_blks]
     if fb_rows is None:
@@ -1281,11 +1286,12 @@ def pack_codec_descriptor(
         w_scale = scales.to(torch.float16).contiguous()
         hdr_u8 = torch.tensor(list(eff_cb)[:16], dtype=torch.float32, device=w_f.device).view(torch.uint8).contiguous()
     elif desc.atom == AtomId.INT4_SYM:
-        _, codes, scales = quantize_block64_ldlq(w_work, eff_h, bits=4)
+        is_row_sc = desc.scale_fmt == ScaleFmt.PER_ROW_FP32
+        _, codes, scales = quantize_block64_ldlq(w_work, eff_h, bits=4, per_row_scale=is_row_sc)
         u4 = (codes + 1).clamp(0, 15)
         c_pair = u4.reshape(n_out, n_blks, 32, 2)
         w_data = ((c_pair[..., 0] & 0xF) | ((c_pair[..., 1] & 0xF) << 4)).to(torch.uint8).reshape(n_out, n_blks * 32).contiguous()
-        w_scale = scales.to(torch.float16).contiguous()
+        w_scale = scales[:, 0].to(torch.float32).contiguous() if is_row_sc else scales.to(torch.float16).contiguous()
     elif desc.atom == AtomId.INT4_ASYM_ZP:
         wb = w_work.reshape(n_out, n_blks, 64)
         w_min = wb.amin(dim=-1)
@@ -1296,7 +1302,8 @@ def pack_codec_descriptor(
         w_data = ((c_pair[..., 0] & 0xF) | ((c_pair[..., 1] & 0xF) << 4)).to(torch.uint8).reshape(n_out, n_blks * 32).contiguous()
         w_scale = torch.stack((sc.to(torch.float16), w_min.to(torch.float16)), dim=-1).contiguous()
     elif desc.atom == AtomId.INT6_SYM:
-        _, codes, scales = quantize_block64_ldlq(w_work, eff_h, bits=6)
+        is_row_sc = desc.scale_fmt == ScaleFmt.PER_ROW_FP32
+        _, codes, scales = quantize_block64_ldlq(w_work, eff_h, bits=6, per_row_scale=is_row_sc)
         c = codes.clamp(0, 62).reshape(n_out, n_blks, 4, 8, 2).to(torch.int64)
         p = (c[..., 0] & 63) | ((c[..., 1] & 63) << 6)
         w0 = p[..., 0] | (p[..., 1] << 12) | ((p[..., 2] & 0xFF) << 24)
@@ -1308,12 +1315,13 @@ def pack_codec_descriptor(
             dim=-1,
         ).to(torch.uint8)
         w_data = b.reshape(n_out, n_blks * 48).contiguous()
-        w_scale = scales.to(torch.float16).contiguous()
+        w_scale = scales[:, 0].to(torch.float32).contiguous() if is_row_sc else scales.to(torch.float16).contiguous()
     elif desc.atom == AtomId.INT8_SYM:
-        _, codes, scales = quantize_block64_ldlq(w_work, eff_h, bits=8)
+        is_row_sc = desc.scale_fmt == ScaleFmt.PER_ROW_FP32
+        _, codes, scales = quantize_block64_ldlq(w_work, eff_h, bits=8, per_row_scale=is_row_sc)
         q_i8 = (codes - 127).clamp(-127, 127).to(torch.int8)
         w_data = q_i8.view(torch.uint8).reshape(n_out, k_in).contiguous()
-        w_scale = scales.to(torch.float16).contiguous()
+        w_scale = scales[:, 0].to(torch.float32).contiguous() if is_row_sc else scales.to(torch.float16).contiguous()
     elif desc.atom == AtomId.BF16:
         w_data = w_work.to(torch.bfloat16).contiguous()
         w_scale = torch.ones((n_out, max(1, n_blks)), dtype=torch.float16, device=w_f.device)
@@ -1378,7 +1386,11 @@ def dequant_codec_descriptor(
     elif desc.atom == AtomId.INT4_SYM:
         b = w_data.reshape(n_out, n_blks, 32).to(torch.int32)
         q = torch.stack((b & 0xF, (b >> 4) & 0xF), dim=-1).reshape(n_out, n_blks, 64) - 8
-        sc = w_scale.to(torch.float32).reshape(n_out, n_blks, 1)
+        sc = (
+            w_scale.to(torch.float32).reshape(n_out, 1, 1)
+            if desc.scale_fmt == ScaleFmt.PER_ROW_FP32
+            else w_scale.to(torch.float32).reshape(n_out, n_blks, 1)
+        )
         wb = (q.float() * sc).reshape(n_out, k_in)
     elif desc.atom == AtomId.INT4_ASYM_ZP:
         b = w_data.reshape(n_out, n_blks, 32).to(torch.int32)
@@ -1397,11 +1409,19 @@ def dequant_codec_descriptor(
             (w2 >> 8) & 63, (w2 >> 14) & 63, (w2 >> 20) & 63, (w2 >> 26) & 63,
         ]
         q = (torch.stack(vals, dim=-1).reshape(n_out, n_blks, 64) - 31).float()
-        sc = w_scale.to(torch.float32).reshape(n_out, n_blks, 1)
+        sc = (
+            w_scale.to(torch.float32).reshape(n_out, 1, 1)
+            if desc.scale_fmt == ScaleFmt.PER_ROW_FP32
+            else w_scale.to(torch.float32).reshape(n_out, n_blks, 1)
+        )
         wb = (q * sc).reshape(n_out, k_in)
     elif desc.atom == AtomId.INT8_SYM:
         q = w_data.contiguous().view(torch.int8).float().reshape(n_out, n_blks, 64)
-        sc = w_scale.to(torch.float32).reshape(n_out, n_blks, 1)
+        sc = (
+            w_scale.to(torch.float32).reshape(n_out, 1, 1)
+            if desc.scale_fmt == ScaleFmt.PER_ROW_FP32
+            else w_scale.to(torch.float32).reshape(n_out, n_blks, 1)
+        )
         wb = (q * sc).reshape(n_out, k_in)
     else:
         raise ValueError(f"Unsupported atom in dequant_codec_descriptor: {desc.atom.name}")

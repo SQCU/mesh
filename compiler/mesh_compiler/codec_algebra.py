@@ -1003,13 +1003,14 @@ class AtomId(IntEnum):
 
 
 class ScaleFmt(IntEnum):
-    """Per-block scale tensor format orthogonal to terminal atom."""
+    """Per-block or per-row scale tensor format orthogonal to terminal atom."""
 
     NONE = 0
     BLK64_FP16 = 1
     BLK16_FP8_E4M3 = 2
     BLK32_E8M0 = 3
     BLK64_FP16_ZP = 4
+    PER_ROW_FP32 = 5
 
 
 class BasisKind(IntEnum):
@@ -1180,6 +1181,7 @@ class CodecDescriptor:
             ScaleFmt.BLK16_FP8_E4M3: 4,
             ScaleFmt.BLK32_E8M0: 2,
             ScaleFmt.BLK64_FP16_ZP: 4,
+            ScaleFmt.PER_ROW_FP32: 0,
         }[self.scale_fmt]
 
     def meta_header_bytes(self) -> int:
@@ -1212,10 +1214,14 @@ class CodecDescriptor:
         if self.basis != BasisKind.IDENTITY:
             w = f"w{self.walsh_row}" if self.walsh_row else ""
             parts.append(f"{self.basis.name.lower()}{w}")
+        if self.scale_fmt == ScaleFmt.PER_ROW_FP32:
+            parts.append("rowf32")
         parts.append(self.atom.name.lower())
         return "+".join(parts)
 
     def to_legacy_storage_codec(self) -> StorageCodec | None:
+        if self.scale_fmt == ScaleFmt.PER_ROW_FP32:
+            return None
         if self.sparse_k == 0 and self.basis == BasisKind.IDENTITY:
             return {
                 AtomId.BF16: StorageCodec.BF16,

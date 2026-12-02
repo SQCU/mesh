@@ -2315,7 +2315,7 @@ class PassSelectExecCodomain:
             arch_hint = node.attrs.get("node_arch", self.node_arch or target)
             arch = get_node_arch(arch_hint) if arch_hint is not None else M5_ULTRA_NODE
             if node.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
-                from .codec_algebra import AtomId, CodecDescriptor
+                from .codec_algebra import AtomId, CodecDescriptor, ScaleFmt
 
                 m, n_out, k_in = int(node.u[0]), int(node.u[1]), int(node.u[2])
                 raw_c = int(node.u[3])
@@ -2340,8 +2340,10 @@ class PassSelectExecCodomain:
                             ec = ExecCodomain.SIMD_GEMV
                         elif (
                             cd.sparse_k == 0
+                            and cd.scale_fmt == ScaleFmt.PER_ROW_FP32
                             and cd.atom in (AtomId.INT4_SYM, AtomId.INT6_SYM, AtomId.INT8_SYM)
                             and arch.supports_mma(HwOperand.I8)
+                            and m >= 32
                         ):
                             ec = ExecCodomain.MPP_I8
                         else:
@@ -3637,9 +3639,175 @@ class PassHoistOrthoBasisTransforms:
                     for k in dead:
                         del rot_cache[k]
 
+        # Fuse standalone MG_OP_RMS_NORM -> sole-consumer hoisted FWHT64 into 1-pass mg_rmsnorm_fwht64_bf16!
+        # Eliminates the MG_OP_BLOCK_SPLIT_PACK launch, intermediate DRAM pass, and wave barrier.
+        use_counts: dict[str, int] = {}
+        producers: dict[str, int] = {}
+        aliased: set[str] = {v.alias_of for v in graph.values.values() if v.alias_of is not None}
+        ext_out = set(graph.outputs)
+        ext_in = set(graph.inputs)
+        for ni, nd in enumerate(new_nodes):
+            for inp in nd.inputs:
+                if inp is not None:
+                    use_counts[inp] = use_counts.get(inp, 0) + 1
+            for outp in nd.outputs:
+                if outp is not None:
+                    producers[outp] = ni
+        dead_packs: set[int] = set()
+        fused_rms = 0
+        for pi, pnd in enumerate(new_nodes):
+            if pnd.kind != MG_OP_BLOCK_SPLIT_PACK or not pnd.attrs.get("hoisted_fwht64"):
+                continue
+            x_nm = pnd.inputs[0] if pnd.inputs else None
+            rot_nm = pnd.outputs[0] if pnd.outputs else None
+            if (
+                x_nm is None
+                or rot_nm is None
+                or x_nm in ext_out
+                or x_nm in ext_in
+                or x_nm in aliased
+                or use_counts.get(x_nm, 0) != 1
+            ):
+                continue
+            ri = producers.get(x_nm)
+            if ri is None or ri >= pi:
+                continue
+            rnd = new_nodes[ri]
+            if (
+                rnd.kind == MG_OP_RMS_NORM
+                and rnd.mg_dtype == MG_DTYPE_BF16
+                and (len(rnd.inputs) < 2 or rnd.inputs[1] is None)
+                and (len(rnd.outputs) < 2 or rnd.outputs[1] is None)
+                and rnd.outputs[0] == x_nm
+                and (int(rnd.u[1]) % 64) == 0
+                and int(rnd.u[3]) == 0
+            ):
+                wrow = int(pnd.attrs.get("antithetic_depth_idx", 0)) & 63
+                rnd.u[3] = 1 | (wrow << 8)
+                rnd.outputs[0] = rot_nm
+                rnd.attrs["fused_fwht64"] = wrow
+                dead_packs.add(pi)
+                fused_rms += 1
+        if dead_packs:
+            new_nodes = [nd for ni, nd in enumerate(new_nodes) if ni not in dead_packs]
+
         graph.nodes = new_nodes
-        graph.pass_log.append(f"PassHoistOrthoBasisTransforms(hoisted={hoisted}, cse_reused={reused})")
+        graph.pass_log.append(
+            f"PassHoistOrthoBasisTransforms(hoisted={hoisted}, cse_reused={reused}, fused_rmsnorm={fused_rms})"
+        )
         return hoisted
+
+
+class PassFuseWcodecResidualAdd:
+    """Fuses `y = WCODEC_LINEAR(...)` + `z = EW_ADD(res, y)` into in-place `accum_out = 1`.
+
+    Eliminates the residual elementwise-add dispatch, DRAM round-trip, and wave barrier
+    whenever `res` is a non-aliased transient with no reads or writes after `y_op` except
+    the `add_op` itself, and `z` is not an external graph output name.
+    """
+
+    def run(self, graph: MeshIRGraph) -> int:
+        nodes = graph.nodes
+        ext_out = set(graph.outputs)
+        aliased: set[str] = {v.alias_of for v in graph.values.values() if v.alias_of is not None}
+
+        # Map each value to list of (node_idx, is_write)
+        val_uses: dict[str, list[int]] = {}
+        val_prod: dict[str, int] = {}
+        for i, nd in enumerate(nodes):
+            for inp in nd.inputs:
+                if inp is not None:
+                    val_uses.setdefault(inp, []).append(i)
+            for outp in nd.outputs:
+                if outp is not None:
+                    val_prod[outp] = i
+
+        dead_adds: set[int] = set()
+        replace_map: dict[str, str] = {}
+        fused = 0
+
+        for ai, add_n in enumerate(nodes):
+            if (
+                add_n.kind != MG_OP_ELEMENTWISE
+                or len(add_n.u) <= 1
+                or int(add_n.u[1]) != MG_EW_ADD
+                or add_n.mg_dtype != MG_DTYPE_BF16
+                or len(add_n.inputs) < 2
+                or not add_n.outputs
+                or add_n.outputs[0] is None
+            ):
+                continue
+            a_nm, b_nm = add_n.inputs[0], add_n.inputs[1]
+            z_nm = add_n.outputs[0]
+            if a_nm is None or b_nm is None or a_nm == b_nm or z_nm in ext_out or z_nm in aliased:
+                continue
+            a_nm = replace_map.get(a_nm, a_nm)
+            b_nm = replace_map.get(b_nm, b_nm)
+
+            # Pick which operand is the single-user WCODEC_LINEAR output `y` and which is residual `res`.
+            chosen = None
+            for y_cand, r_cand in ((b_nm, a_nm), (a_nm, b_nm)):
+                yi = val_prod.get(y_cand)
+                if yi is None or yi >= ai:
+                    continue
+                ynd = nodes[yi]
+                if (
+                    ynd.kind != MG_OP_WCODEC_LINEAR
+                    or ynd.mg_dtype != MG_DTYPE_BF16
+                    or int(ynd.u[5]) != 0
+                    or ((int(ynd.u[6]) >> 2) & 3) != 0
+                    or float(ynd.f[0]) != 0.0
+                ):
+                    continue
+                if y_cand in ext_out or y_cand in aliased or val_uses.get(y_cand) != [ai]:
+                    continue
+                rv = graph.values.get(r_cand)
+                yv = graph.values.get(y_cand)
+                if (
+                    rv is None
+                    or yv is None
+                    or rv.buf_kind != MG_BUF_TRANSIENT
+                    or rv.mg_dtype != MG_DTYPE_BF16
+                    or rv.shape != yv.shape
+                    or rv.alias_of is not None
+                    or r_cand in ext_out
+                    or r_cand in aliased
+                ):
+                    continue
+                # Ensure `res` is produced strictly before `y_op`, and has NO reads/writes in [yi, +inf) except `ai`.
+                ri = val_prod.get(r_cand)
+                if ri is None or ri >= yi:
+                    continue
+                r_uses_after = [u for u in val_uses.get(r_cand, ()) if u >= yi]
+                if r_uses_after != [ai]:
+                    continue
+                # Also ensure `y_op` does not read `r_cand` itself (would alias input & accum output!).
+                if r_cand in ynd.inputs:
+                    continue
+                chosen = (yi, ynd, y_cand, r_cand)
+                break
+
+            if chosen is None:
+                continue
+            yi, ynd, y_cand, r_cand = chosen
+            ynd.outputs[0] = r_cand
+            ynd.u[5] = 1  # accum_out = 1 (in-place accumulate into residual!)
+            ynd.attrs["fused_residual_add"] = z_nm
+            dead_adds.add(ai)
+            replace_map[z_nm] = r_cand
+            # Propagate z_nm uses to r_cand for subsequent nodes and update val_uses/val_prod!
+            z_uses = val_uses.get(z_nm, [])
+            for ui in z_uses:
+                und = nodes[ui]
+                und.inputs = [r_cand if x == z_nm else x for x in und.inputs]
+            val_uses[r_cand] = [u for u in val_uses.get(r_cand, ()) if u != ai] + list(z_uses)
+            val_prod[r_cand] = yi
+            fused += 1
+
+        if dead_adds:
+            graph.nodes = [nd for i, nd in enumerate(nodes) if i not in dead_adds]
+        graph.pass_log.append(f"PassFuseWcodecResidualAdd(fused={fused})")
+        return fused
 
 
 class PassRewriteRecurrentCarry:
@@ -4125,6 +4293,7 @@ def run_numerics_ir_pipeline(
     PassRewriteRecurrentCarry(enable_auto_residual_chains=enable_auto_residual_carry).run(graph)
     PassTypeRecurrentCodecs().run(graph)
     PassHoistOrthoBasisTransforms().run(graph)
+    PassFuseWcodecResidualAdd().run(graph)
     PassCancelOrthogonalTransforms().run(graph)
     PassCSEAndFuseNormPairCat().run(graph)
     PassFuseSoftcapAndActivations().run(graph)
