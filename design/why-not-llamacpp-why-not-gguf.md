@@ -155,6 +155,48 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=compiler:rdma \
 
 ---
 
+## 5. Literal Mainline Upstream `llama.cpp` (`ee46715`) Live M5 Ultra Silicon Measurements
+
+To directly verify the closed-form analysis against **literal mainline upstream `ggml-org/llama.cpp`** (commit `ee46715`, `2026-12-02`, built with `-DGGML_METAL=ON -DCMAKE_BUILD_TYPE=Release`, `MTLGPUFamilyApple10`, `MTLGPUFamilyMetal4`, `has tensor = true`, `-fa 1 -r 12 -ngl 99`), we synthesized exact-geometry `F16` GGUF files (`V = 2048` so `lm_head` adds negligible overhead) for Arch 1 (`llama`, `4L, D=4096, FF=8192, H=32/32`) and Arch 2 (`qwen2moe`, `4L, D=2048, H=16/8, E=64 top-6, d_exp=768, d_sh=1536`), quantized them with literal upstream `llama-quantize --pure`, and ran `llama-bench -p 256,512,2048 -n 0 -fa 1 -r 12` on **`m5ult2` (Apple M5 Ultra)**.
+
+### Direct Upstream Source Finding (`ggml-metal/kernels/mul_mm_tensor.metal`)
+
+Upstream `ee46715` **does** enable Metal 4 `mpp::tensor_ops::matmul2d` (`mul_mm_tensor.metal`, `has tensor = true`) on M5 Ultra — **exclusively in `FP16`/`BF16` (`SA = half/bfloat`, `cT` in `float`)**, dequantizing every GGUF `block_q` into threadgroup FP16/BF16 SRAM on every $K$-tile. It has **zero `int8 × int8 → int32` `mode::multiply_accumulate` NAX path** (`0 dTOPS` of M5 Ultra's `184 dTOPS`). As a result, literal upstream `llama.cpp` gets **zero compute speedup from 4-bit/6-bit/8-bit quantization above $M = 256$** — every quant (`F16`, `Q8_0`, `Q6_K`, `Q4_K`, `IQ4_NL`) flat-lines at the exact same `~60 TF/s` (Llama-1) and `~28–30 TF/s` (DeepSeek-MoE) ceiling all the way out to `pp2048`.
+
+### Live `llama-bench` (`ee46715`) vs. Live Compiled `Mesh I8@I8(FWHT)` on `m5ult2` (M5 Ultra)
+
+*(Goodput multiplies each measured raw `tok/s` by the exact speculative verification yield $(1 + \tau(7, \mathrm{KL}@0.7))/8$ from Section 4.)*
+
+#### Arch 1 — Naive Causal Llama-1 (`4L, D=4096, FF=8192`, `1.342 GFLOP/tok`; Mesh graph has +2.5% more FLOPs)
+
+| Runtime / Format | `pp256` Raw (tok/s) | `pp256` Eff TOPS | `pp256` Goodput | `pp512` Raw (tok/s) | `pp512` Eff TOPS | `pp512` Goodput | `pp2048` Raw (tok/s) | Goodput Loss vs `Mesh I8@I8` (`pp256` / `pp512`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`Mesh I8@I8(FWHT)` (live M5U)** | **66,321** | **91.21 dTOPS** | **63.2k/s** | **77,576** | **106.78 dTOPS** | **74.0k/s** | — | baseline (`1.00×`) |
+| Upstream `llama.cpp` `F16` | 35,695 | 47.9 TF | 35.2k/s | 45,891 | 61.6 TF | 45.3k/s | 45,347 | -44.3% (**1.80×**) / -38.8% (**1.63×**) |
+| Upstream `llama.cpp` `Q8_0` | 32,569 | 43.7 TF | 31.5k/s | 47,024 | 63.1 TF | 45.4k/s | 43,728 | -50.2% (**2.01×**) / -38.6% (**1.63×**) |
+| Upstream `llama.cpp` `Q6_K` | 33,942 | 45.6 TF | 31.0k/s | 46,101 | 61.9 TF | 42.2k/s | 42,369 | -51.0% (**2.04×**) / -43.0% (**1.75×**) |
+| Upstream `llama.cpp` `Q4_K` | 34,399 | 46.2 TF | 25.2k/s | 44,315 | 59.5 TF | 32.5k/s | 43,594 | -60.2% (**2.51×**) / -56.1% (**2.28×**) |
+| Upstream `llama.cpp` `IQ4_NL` | 33,264 | 44.6 TF | 23.0k/s | 44,981 | 60.4 TF | 31.3k/s | 45,921 | -63.6% (**2.75×**) / -57.7% (**2.36×**) |
+
+#### Arch 2 — DeepSeek-MoE (`qwen2moe 4L, D=2048, E=64 top-6, d_exp=768, d_sh=1536`, `0.405 GFLOP/tok`)
+
+| Runtime / Format | `pp256` Raw (tok/s) | `pp256` Eff TOPS | `pp256` Goodput | `pp512` Raw (tok/s) | `pp512` Eff TOPS | `pp512` Goodput | `pp2048` Raw (tok/s) | Goodput Loss vs `Mesh I8@I8` (`pp256` / `pp512`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`Mesh I8@I8(FWHT)` (live M5U)** | **100,392** | **41.35 dTOPS** | **95.6k/s** | **115,056** | **47.38 dTOPS** | **109.7k/s** | — | baseline (`1.00×`) |
+| Upstream `llama.cpp` `F16` | 38,639 | 15.6 TF | 38.2k/s | 66,749 | 27.0 TF | 65.9k/s | 67,083 | -60.0% (**2.50×**) / -39.9% (**1.66×**) |
+| Upstream `llama.cpp` `Q8_0` | 41,492 | 16.8 TF | 40.0k/s | 71,108 | 28.8 TF | 68.6k/s | 71,271 | -58.2% (**2.39×**) / -37.5% (**1.60×**) |
+| Upstream `llama.cpp` `Q6_K` | 43,692 | 17.7 TF | 39.7k/s | 69,425 | 28.1 TF | 63.4k/s | 67,729 | -58.5% (**2.41×**) / -42.2% (**1.73×**) |
+| Upstream `llama.cpp` `Q4_K` | 44,210 | 17.9 TF | 31.7k/s | 70,057 | 28.4 TF | 50.6k/s | 72,000 | -66.8% (**3.02×**) / -53.9% (**2.17×**) |
+| Upstream `llama.cpp` `IQ4_NL` | 44,446 | 18.0 TF | 30.2k/s | 74,274 | 30.1 TF | 50.9k/s | 70,642 | -68.4% (**3.17×**) / -53.6% (**2.16×**) |
+
+#### Closed-Form Model Calibration vs. Literal Upstream `llama-bench`
+- `Arch 1 Q8_0 @ M=256`: closed-form predicted **`7.51 ms`** vs. literal upstream measured **`7.86 ms`** (`4.6%` delta).
+- `Arch 2 Q6_K @ M=256`: closed-form predicted **`6.15 ms`** vs. literal upstream measured **`5.86 ms`** (`4.9%` delta).
+- `Arch 2 Q6_K @ M=512`: closed-form predicted **`7.49 ms`** vs. literal upstream measured **`7.37 ms`** (`1.6%` delta).
+- Note on upstream's Metal 4 `mul_mm_tensor.metal`: upstream's new FP16 NAX dequant improves `Q6_K` and `IQ4_NL` on dense `Llama-1` over older `simdgroup_mm` (`60–62 TF/s` vs. `31–38 TF/s`), yet **still hits the exact same `~60 TF/s` (Llama-1) and `~28–30 TF/s` (DeepSeek-MoE) FP16 NAX ceiling across every single quantization format all the way to `pp2048`**, confirming empirically that GGUF is structurally locked out of M5 Ultra's `184 dTOPS` INT8@INT8 NAX.
+
+---
+
 ## Bottom Line
 
-GGUF and llama.cpp cannot match the mesh library on distortion-per-bit, TFLOP/s/dTOPS, or goodput because GGUF's format bakes in two irreversible structural decisions — **raw unrotated coordinates** and **inline AoS block-32 scales** — and llama.cpp's runtime executes graphs sequentially without resource-scoped concurrent waves, fused `RMSNorm+FWHT64`, fused residual `accum_out = 1`, or compiled cross-layer KV sharing. Those choices simultaneously forfeit sub-Gaussian rate-distortion optimality, algebraically preclude M5 Ultra's `184 dTOPS` `mode::multiply_accumulate` INT8@INT8 NAX pipeline, and compound into **`-38%` to `-79%` Goodput loss (`1.6×` to `4.9×` slower effective serving)** across Llama-1, DeepSeek MoE, DeepSeek MoE + Engram, and DeepSeek V4.1-Flash architectures.
+GGUF and llama.cpp cannot match the mesh library on distortion-per-bit, TFLOP/s/dTOPS, or goodput because GGUF's format bakes in two irreversible structural decisions — **raw unrotated coordinates** and **inline AoS block-32 scales** — and llama.cpp's runtime executes graphs sequentially without resource-scoped concurrent waves, fused `RMSNorm+FWHT64`, fused residual `accum_out = 1`, or compiled cross-layer KV sharing. Verified both in closed form and against **literal mainline upstream `llama.cpp` (`ee46715`)** on live M5 Ultra silicon, those choices lock upstream to `~60 TF/s` (Llama-1) and `~28–30 TF/s` (DeepSeek-MoE) with `0 dTOPS` of INT8@INT8 NAX, compounding into **`-38%` to `-68%` Goodput loss (`1.60×` to `3.17×` lower effective serving throughput)** against live compiled `Mesh I8@I8(FWHT)`.
