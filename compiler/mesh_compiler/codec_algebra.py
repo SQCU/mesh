@@ -613,11 +613,18 @@ def _leaf_moments(expr: CodecExpr) -> tuple[float, float, float, float]:
         b_r, eps_r, rho_r, lyap_r = _leaf_moments(expr.residual)
         # Second-stage residual code encodes R = W - Q_base(W): variance multiplies by residual distortion!
         if expr.rank_r > 0:
-            # Low-rank spectral residual strips coherent outlier bias while leaving bulk tail variance
-            r_eff = min(0.85, 0.35 + 0.02 * expr.rank_r)
-            b_eff = b_b * (1.0 - r_eff) + b_r * r_eff
-            eps_eff = eps_b * (1.0 - 0.55 * r_eff) + eps_b * eps_r
-            lyap_eff = lyap_b * (1.0 - r_eff) + lyap_r * r_eff
+            # Marchenko-Pastur top-r capture of nearly isotropic residual noise scales as ~3*r/min(N,K),
+            # while coherent low-rank bias / Lyapunov drift drops faster with rank_r.
+            d_min = (
+                float(min(expr.n_total, expr.k_total))
+                if (expr.n_total > 0 and expr.k_total > 0)
+                else 2048.0
+            )
+            var_cap = min(0.35, 3.0 * float(expr.rank_r) / max(1.0, d_min))
+            bias_cap = min(0.75, 0.15 + 0.015 * expr.rank_r)
+            b_eff = b_b * (1.0 - bias_cap) + b_r * bias_cap
+            eps_eff = eps_b * (1.0 - var_cap) + eps_b * eps_r * var_cap
+            lyap_eff = lyap_b * (1.0 - bias_cap) + lyap_r * bias_cap
         else:
             b_eff = b_b * math.sqrt(max(eps_r, 1e-12)) + b_r * math.sqrt(max(eps_b, 1e-12))
             eps_eff = eps_b * eps_r

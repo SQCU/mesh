@@ -1031,7 +1031,7 @@ def extract_codec_pack_spec(expr: CodecExpr) -> dict[str, Any]:
                     depth_idx = d_rec
             _scan_meta(node.inner)
         elif isinstance(node, SparseOutlierSplit):
-            _scan_meta(node.dense_inner)
+            _scan_meta(node.bulk)
         elif isinstance(node, CodecAtom):
             if node.rounding == RoundingMode.LDLQ_HESSIAN:
                 use_ldlq = True
