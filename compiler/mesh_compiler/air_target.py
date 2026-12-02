@@ -65,7 +65,21 @@ class AirCapability:
     tile_policy: Dict[str, List[Dict[str, int]]]
 
     def select_tile(self, weight_kind: str, M: int, N: int) -> Tuple[int, int, int]:
-        """Pick empirically optimal (BM, BN, nsg) for (weight_kind, M, N)."""
+        """Pick empirically optimal (BM, BN, nsg) for (weight_kind, M, N).
+
+        Balances tile arithmetic intensity (128x64 / 64x64) against GPU core
+        saturation (32x64 / 32x32) so narrow MoE expert projections (e.g. N=768)
+        never under-fill Apple Silicon GPU cores.
+        """
+        if weight_kind in ("i8", "bf16"):
+            if M >= 512 and (M % 128) == 0 and (N % 64) == 0 and ((M // 128) * (N // 64)) >= 128:
+                return 128, 64, 4
+            if (M % 64) == 0 and (N % 64) == 0 and ((M // 64) * (N // 64)) >= 128:
+                return 64, 64, 4
+            if (M % 32) == 0 and (N % 64) == 0 and ((M // 32) * (N // 64)) >= 128:
+                return 32, 64, 2
+            if (M % 32) == 0 and (N % 32) == 0:
+                return 32, 32, 1
         entries = self.tile_policy.get(weight_kind, [])
         for entry in entries:
             bm, bn, nsg = int(entry["bm"]), int(entry["bn"]), int(entry["nsg"])
