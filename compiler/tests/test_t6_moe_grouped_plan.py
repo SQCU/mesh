@@ -29,6 +29,7 @@ from mesh_compiler.sm120_moe_sass import (
     moe_route_bucket_reference,
     preload_moe_nvfp4_kernels,
     run_moe_nvfp4_compiled_plan,
+    solve_moe_nvfp4_dispatch_thresholds,
 )
 
 
@@ -58,6 +59,8 @@ def _plan():
         shard=ShardSpec(ep_size=2, ep_rank=1, local_start=3, local_count=2),
         global_experts=5,
         expert_map=torch.tensor([-1, -1, -1, 0, 1]),
+        simd_max_m=4,
+        grouped_max_m=96,
     )
 
 
@@ -94,7 +97,7 @@ def test_verified_plan_regimes_ep_and_workspace_isolation() -> None:
     with pytest.raises(NoFeasiblePlanError, match="APPROX_VARIANT"):
         replace(plan, contract=WorkloadContract(NumericsContract.BIT_EXACT)).verify()
     with pytest.raises(NoFeasiblePlanError, match="workspace"):
-        replace(plan, m_post_max=95).verify()
+        replace(plan, m_post_max=95, grouped_max_m=95).verify()
 
     owner = ScopedWorkspaceOwner()
     first = owner.acquire_buffer(plan.workspace_plan, stream_key="capture-1")
@@ -352,4 +355,147 @@ def test_run_moe_compiled_plan_all_activations_cpu_reference(activation: str) ->
             ones,
             ones,
             activation=other,
+        )
+
+
+def test_roofline_dispatch_thresholds_multi_architecture_and_overrides() -> None:
+    # Gemma-4 EP=2: high-E sparse MoE keeps SIMD_GEMV at low m and skips grouped SASS.
+    g4_simd, g4_grp = solve_moe_nvfp4_dispatch_thresholds(
+        h=2816,
+        i=704,
+        topk=8,
+        local_experts=64,
+        global_experts=128,
+        activation="gelu_tanh",
+    )
+    assert g4_simd >= 4
+    assert g4_grp == 0
+    assert (g4_simd, g4_grp) == solve_moe_nvfp4_dispatch_thresholds(
+        h=2816,
+        i=704,
+        topk=8,
+        local_experts=64,
+        global_experts=128,
+        activation="gelu_tanh",
+        hw="sm120_rtx5090",
+    )
+
+    # Qwen3-30B-A3B and Nemotron high-E sparse MoEs also transition SIMD -> MPP_FP4.
+    q3_simd, q3_grp = solve_moe_nvfp4_dispatch_thresholds(
+        h=2048,
+        i=768,
+        topk=8,
+        local_experts=128,
+        global_experts=128,
+        activation="silu",
+    )
+    assert q3_simd >= 4 and q3_grp == 0
+
+    nem_simd, nem_grp = solve_moe_nvfp4_dispatch_thresholds(
+        h=2048,
+        i=768,
+        topk=6,
+        local_experts=64,
+        global_experts=64,
+        activation="relu2",
+    )
+    assert nem_simd >= 4 and nem_grp == 0
+
+    # Small-E dense-routing MoE (Mixtral E=8, k=2) naturally earns grouped SASS window.
+    mix_simd, mix_grp = solve_moe_nvfp4_dispatch_thresholds(
+        h=4096,
+        i=1408,
+        topk=2,
+        local_experts=8,
+        global_experts=8,
+        activation="silu",
+    )
+    assert 1 <= mix_simd < mix_grp < 96
+
+    mix_ep2_simd, mix_ep2_grp = solve_moe_nvfp4_dispatch_thresholds(
+        h=4096,
+        i=1408,
+        topk=2,
+        local_experts=4,
+        global_experts=8,
+        activation="silu",
+    )
+    assert 1 <= mix_ep2_simd < mix_ep2_grp < 96
+
+    # Default build_moe_nvfp4_compiled_plan wires roofline thresholds automatically.
+    g4_plan = build_moe_nvfp4_compiled_plan(
+        h=2816,
+        i=704,
+        topk=8,
+        shard=ShardSpec(ep_size=2, ep_rank=0, local_start=0, local_count=64),
+        global_experts=128,
+        expert_map=tuple(range(64)) + (-1,) * 64,
+        activation="gelu_tanh",
+    )
+    assert (g4_plan.simd_max_m, g4_plan.grouped_max_m) == (g4_simd, g4_grp)
+    assert g4_plan.select(1) is MoeExecCodomain.SIMD_GEMV
+    assert g4_plan.select(g4_simd) is MoeExecCodomain.SIMD_GEMV
+    assert g4_plan.select(g4_simd + 1) is MoeExecCodomain.MPP_FP4
+    assert g4_plan.dispatch_carrier_for_m_post(g4_simd) == "bf16"
+    assert g4_plan.dispatch_carrier_for_m_post(g4_simd + 1) == "nvfp4"
+
+    mix_plan = build_moe_nvfp4_compiled_plan(
+        h=4096,
+        i=1408,
+        topk=2,
+        shard=ShardSpec(ep_size=1, ep_rank=0, local_start=0, local_count=8),
+        global_experts=8,
+        expert_map=None,
+        activation="silu",
+    )
+    assert (mix_plan.simd_max_m, mix_plan.grouped_max_m) == (mix_simd, mix_grp)
+    assert mix_plan.select(1) is MoeExecCodomain.SIMD_GEMV
+    assert mix_plan.select(mix_simd + 1) is MoeExecCodomain.GROUPED_SMALL_ME
+    assert mix_plan.select(mix_grp) is MoeExecCodomain.GROUPED_SMALL_ME
+    assert mix_plan.select(mix_grp + 1) is MoeExecCodomain.MPP_FP4
+
+    # Explicit overrides (partial or full) remain honored.
+    override_plan = build_moe_nvfp4_compiled_plan(
+        h=4096,
+        i=1408,
+        topk=2,
+        shard=ShardSpec(ep_size=1, ep_rank=0, local_start=0, local_count=8),
+        global_experts=8,
+        expert_map=None,
+        simd_max_m=3,
+        grouped_max_m=None,
+        activation="silu",
+    )
+    assert override_plan.simd_max_m == 3
+    assert override_plan.grouped_max_m == mix_grp
+
+    # Edge cases: m_post_max clamping, zero local experts, invalid inputs fail closed.
+    assert solve_moe_nvfp4_dispatch_thresholds(
+        h=2816,
+        i=704,
+        topk=8,
+        local_experts=64,
+        global_experts=128,
+        m_post_max=4,
+    ) == (4, 0)
+    assert solve_moe_nvfp4_dispatch_thresholds(
+        h=2048,
+        i=768,
+        topk=8,
+        local_experts=0,
+        global_experts=128,
+        m_post_max=16,
+    ) == (16, 0)
+    with pytest.raises(ValueError, match="Invalid MoE roofline geometry"):
+        solve_moe_nvfp4_dispatch_thresholds(
+            h=0, i=768, topk=8, local_experts=64, global_experts=128
+        )
+    with pytest.raises(ValueError, match="Unsupported SM120 SASS MoE activation"):
+        solve_moe_nvfp4_dispatch_thresholds(
+            h=2048,
+            i=768,
+            topk=8,
+            local_experts=64,
+            global_experts=128,
+            activation="gelu",
         )

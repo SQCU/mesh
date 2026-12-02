@@ -30,6 +30,7 @@ grouped_gemm2 + finalize_reduce) into TWO pure-Python emitted SM120 ELF64 cubins
 
 from __future__ import annotations
 
+import math
 import struct
 from dataclasses import dataclass
 from enum import Enum
@@ -38,6 +39,7 @@ from functools import lru_cache
 import torch
 
 from .codec_registry import (
+    CODEC_DEFINITIONS,
     DataDomain,
     EffectSpec,
     EquivalenceWitness,
@@ -55,6 +57,13 @@ from .compiled_plan import (
     ScopedWorkspaceOwner,
     ScopedWorkspacePlan,
     WorkspaceSlotSpec,
+)
+from .hardware_model import (
+    RTX_5090_NODE,
+    HwOperand,
+    NodeArch,
+    derive_tiling_and_occupancy,
+    get_node_arch,
 )
 from .numerics_ir import (
     MG_BUF_TRANSIENT,
@@ -123,13 +132,6 @@ from .sm120_isa import (
     insn_umov_imm,
 )
 
-from .hardware_model import (
-    NodeArch,
-    RTX_5090_NODE,
-    derive_tiling_and_occupancy,
-    get_node_arch,
-)
-
 
 def moe_max_dim_for_node(
     node_arch: str | NodeArch = RTX_5090_NODE,
@@ -139,7 +141,11 @@ def moe_max_dim_for_node(
     """Derive max MoE feature dimension fitting CTA SRAM on ``node_arch``."""
     node = get_node_arch(node_arch)
     feas = derive_tiling_and_occupancy(
-        node, elem_bytes=2, warps_per_cta=8, max_unroll=max_rows, alignment=node.fwht_quantum
+        node,
+        elem_bytes=2,
+        warps_per_cta=8,
+        max_unroll=max_rows,
+        alignment=node.fwht_quantum,
     )
     isa_cap = 4096 if node.backend == "cuda_sm120" else feas.max_k_in_sram
     return min(feas.max_k_in_sram, isa_cap)
@@ -162,6 +168,11 @@ _ACT_WITNESS_RULE: dict[str, str] = {
     "gelu_tanh": "Grouped FC1 with FP32 tanh GeGLU",
     "silu": "Grouped FC1 with FP32 tanh SiLU",
     "relu2": "Grouped FC1 with FP32 ReLU2",
+}
+_ACT_ALU_OPS: dict[str, float] = {
+    "gelu_tanh": 11.0,
+    "silu": 7.0,
+    "relu2": 3.0,
 }
 
 _F32_HALF = struct.unpack("<I", struct.pack("<f", 0.5))[0]
@@ -1489,6 +1500,207 @@ _MOE_NUMERICS_CONTRACT = WorkloadContract(
     mandatory_features=("cudagraph_safe",),
 )
 
+_SIMD_REGS_PER_THREAD = 56
+_GROUPED_REGS_PER_THREAD = 96
+
+
+def solve_moe_nvfp4_dispatch_thresholds(
+    *,
+    h: int,
+    i: int,
+    topk: int,
+    local_experts: int,
+    global_experts: int,
+    m_post_max: int = MOE_SASS_MAX_POST_ROWS,
+    activation: str = "gelu_tanh",
+    hw: str | NodeArch = RTX_5090_NODE,
+) -> tuple[int, int]:
+    """Solve analytical roofline dispatch thresholds ``(simd_max_m, grouped_max_m)``.
+
+    Evaluates expected active local experts and per-expert token coalescing
+    ``rho(m)`` across ``m in 1..m_post_max`` and compares predicted execution
+    time for ``SIMD_GEMV``, ``GROUPED_SMALL_ME``, and ``MPP_FP4`` using the
+    declarative hardware parameters on ``hw`` (SM count, DRAM/L2 bandwidth,
+    register-file occupancy, FP32 ALU and FP4 Tensor-Core throughput, launch
+    latency).
+
+    Args:
+        h: Model hidden dimension.
+        i: MoE intermediate dimension per expert.
+        topk: Active experts routed per token.
+        local_experts: Experts resident on this EP shard.
+        global_experts: Total experts across all EP ranks.
+        m_post_max: Maximum post-dispatch token rows eligible for SASS regimes.
+        activation: Gated activation in ``MOE_SASS_SUPPORTED_ACTIVATIONS``.
+        hw: Target ``NodeArch`` or registered hardware SKU name.
+
+    Returns:
+        Tuple ``(simd_max_m, grouped_max_m)`` where ``0 <= simd_max_m <= m_post_max``
+        and ``grouped_max_m == 0`` when ``GROUPED_SMALL_ME`` is dominated by
+        ``min(SIMD_GEMV, MPP_FP4)``.
+
+    Raises:
+        ValueError: If activation or problem geometry is invalid.
+    """
+    act = _normalize_moe_activation(activation)
+    if (
+        h <= 0
+        or i <= 0
+        or topk < 1
+        or local_experts < 0
+        or global_experts < 1
+        or m_post_max < 1
+    ):
+        raise ValueError(
+            f"Invalid MoE roofline geometry: h={h}, i={i}, topk={topk}, "
+            f"local_experts={local_experts}, global_experts={global_experts}, "
+            f"m_post_max={m_post_max}"
+        )
+    node = get_node_arch(hw)
+    if local_experts == 0:
+        return (m_post_max, 0)
+
+    cu = node.primary_cu
+    num_sms = max(1, node.total_cus)
+    dram_bw_gbs = node.total_dram_bw_gbs * node.mem_bw_efficiency
+    l2_bw_gbs = max(dram_bw_gbs, node.primary_die.l2_bw_gbs)
+    l2_bytes = float(node.total_l2_bytes)
+    alu_tflops = max(1e-3, node.alu_f32_tflops)
+    fp4_tflops = (
+        node.mma_tflops(HwOperand.FP4) or node.mma_tflops(HwOperand.BF16) or alu_tflops
+    )
+    launch_us = node.launch_alpha_us
+    nvfp4_bpe = CODEC_DEFINITIONS["nvfp4_w_v1"].avg_bpe_payload
+    fp4_mma = cu.mma_for(HwOperand.FP4)
+    mma_tile_m = fp4_mma.tile_m if fp4_mma is not None else 16
+    act_ops = _ACT_ALU_OPS[act]
+
+    warps = MOE_SASS_WARPS_PER_CTA
+    threads_per_cta = warps * cu.warp_size
+    simd_ctas_per_sm = max(
+        1,
+        min(
+            cu.max_resident_tgs_per_cu,
+            cu.max_warps_per_cu // warps,
+            cu.reg_file_words // (_SIMD_REGS_PER_THREAD * threads_per_cta),
+        ),
+    )
+    grp_ctas_per_sm = max(
+        1,
+        min(
+            cu.max_resident_tgs_per_cu,
+            cu.max_warps_per_cu // warps,
+            cu.reg_file_words // (_GROUPED_REGS_PER_THREAD * threads_per_cta),
+        ),
+    )
+    grp_reg_eff = min(1.0, float(grp_ctas_per_sm) / float(simd_ctas_per_sm))
+
+    p_hit = min(1.0, float(topk) / float(global_experts))
+    k_local = float(topk) * (float(local_experts) / float(global_experts))
+    w_elems_e = 3.0 * float(h) * float(i)
+    w_bytes_e = w_elems_e * (nvfp4_bpe / 8.0)
+    flops_slot = 2.0 * w_elems_e
+
+    cutlass_n_tiles_fc1 = max(1, (2 * i + 127) // 128)
+    cutlass_n_tiles_fc2 = max(1, (h + 127) // 128)
+    sass_n_tiles_fc1 = max(1, (i + warps - 1) // warps)
+    sass_n_tiles_fc2 = max(1, (h + warps - 1) // warps)
+
+    winners: list[MoeExecCodomain] = []
+    for m in range(1, m_post_max + 1):
+        e_act = float(local_experts) * (1.0 - (1.0 - p_hit) ** m)
+        slots_local = float(m) * k_local
+        rho = slots_local / max(e_act, 1.0)
+
+        act_in_bytes = float(m) * float(h) * 2.0
+        inter_bytes = slots_local * float(i) * 2.0
+        fc2_slot_bytes = slots_local * float(h) * 4.0
+
+        working_set_w = e_act * w_bytes_e
+        l2_hit = min(1.0, l2_bytes / max(working_set_w, 1.0))
+
+        # 1) SIMD_GEMV: 2 launches, per-slot weight streaming, in-register reduce.
+        simd_repeat_w = max(0.0, slots_local - e_act) * w_bytes_e
+        simd_dram_bytes = (
+            e_act * w_bytes_e
+            + (1.0 - 0.35 * l2_hit) * simd_repeat_w
+            + act_in_bytes
+            + 2.0 * inter_bytes
+        )
+        simd_l2_bytes = (0.35 * l2_hit) * simd_repeat_w
+        simd_ctas = sass_n_tiles_fc1 * max(1.0, slots_local) + sass_n_tiles_fc2 * float(
+            m
+        )
+        simd_occ = max(0.35, min(1.0, simd_ctas / float(num_sms)))
+        simd_mem_us = simd_dram_bytes / (dram_bw_gbs * simd_occ * 1e3) + (
+            simd_l2_bytes / (l2_bw_gbs * 1e3)
+        )
+        simd_alu_ops = slots_local * (24.0 * w_elems_e + act_ops * float(i))
+        simd_comp_us = simd_alu_ops / (alu_tflops * 1e6)
+        t_simd = 2.0 * launch_us + max(simd_mem_us, simd_comp_us)
+
+        # 2) GROUPED_SMALL_ME: 4 launches + serial route_bucket + 8-row tile reuse.
+        tiles_per_e = 1.0 + max(0.0, rho - 1.0) / float(_MOE_TILE_ROWS)
+        n_tiles = e_act * tiles_per_e
+        bucket_us = launch_us + float(m * topk) * 0.10
+        grp_repeat_w = max(0.0, n_tiles - e_act) * w_bytes_e
+        grp_dram_bytes = (
+            e_act * w_bytes_e
+            + (1.0 - 0.35 * l2_hit) * grp_repeat_w
+            + act_in_bytes
+            + 2.0 * inter_bytes
+            + 2.0 * fc2_slot_bytes
+        )
+        grp_l2_bytes = (0.35 * l2_hit) * grp_repeat_w
+        grp_ctas = (sass_n_tiles_fc1 + sass_n_tiles_fc2) * max(1.0, n_tiles)
+        grp_occ = max(0.35, min(1.0, grp_ctas / float(num_sms)))
+        grp_mem_eff = grp_occ * (
+            grp_reg_eff + (1.0 - grp_reg_eff) * min(1.0, max(0.0, rho - 1.0) / 3.0)
+        )
+        grp_mem_us = grp_dram_bytes / (dram_bw_gbs * grp_mem_eff * 1e3) + (
+            grp_l2_bytes / (l2_bw_gbs * 1e3)
+        )
+        grp_alu_ops = n_tiles * (20.0 * w_elems_e) + slots_local * (
+            6.0 * w_elems_e + act_ops * float(i)
+        )
+        grp_comp_us = grp_alu_ops / (alu_tflops * max(0.65, grp_reg_eff) * 1e6)
+        t_grp = 3.0 * launch_us + bucket_us + max(grp_mem_us, grp_comp_us)
+
+        # 3) MPP_FP4: CUTLASS NVFP4 W4A4 Tensor-Core grouped GEMM pipeline.
+        mpp_ctas = (
+            max(1.0, e_act) * float(cutlass_n_tiles_fc1 + cutlass_n_tiles_fc2) * 0.5
+        )
+        mpp_occ = max(0.35, min(1.0, mpp_ctas / (2.0 * float(num_sms))))
+        mpp_dram_bytes = e_act * w_bytes_e + act_in_bytes * 1.5 + inter_bytes * 0.8
+        mpp_mem_us = mpp_dram_bytes / (dram_bw_gbs * mpp_occ * 1e3)
+        padded_rho = math.ceil(max(rho, 1e-6) / float(mma_tile_m)) * float(mma_tile_m)
+        mpp_flops = e_act * padded_rho * flops_slot
+        mpp_comp_us = mpp_flops / (fp4_tflops * 0.88 * 1e6)
+        t_mpp = 15.0 * launch_us + max(mpp_mem_us, mpp_comp_us)
+
+        if t_simd <= t_grp and t_simd <= t_mpp:
+            winners.append(MoeExecCodomain.SIMD_GEMV)
+        elif t_grp <= t_mpp:
+            winners.append(MoeExecCodomain.GROUPED_SMALL_ME)
+        else:
+            winners.append(MoeExecCodomain.MPP_FP4)
+
+    simd_max_m = 0
+    for idx, regime in enumerate(winners, start=1):
+        if regime is MoeExecCodomain.SIMD_GEMV:
+            simd_max_m = idx
+        else:
+            break
+
+    grouped_max_m = 0
+    for idx, regime in enumerate(winners[simd_max_m:], start=simd_max_m + 1):
+        if regime is MoeExecCodomain.GROUPED_SMALL_ME:
+            grouped_max_m = idx
+        else:
+            break
+
+    return (simd_max_m, grouped_max_m)
+
 
 def build_moe_nvfp4_compiled_plan(
     *,
@@ -1499,10 +1711,11 @@ def build_moe_nvfp4_compiled_plan(
     global_experts: int,
     expert_map: torch.Tensor | tuple[int, ...] | None,
     m_post_max: int = MOE_SASS_MAX_POST_ROWS,
-    simd_max_m: int = 4,
+    simd_max_m: int | None = None,
     grouped_max_m: int | None = None,
     contract: WorkloadContract = _MOE_NUMERICS_CONTRACT,
     activation: str = "gelu_tanh",
+    hw: str | NodeArch = RTX_5090_NODE,
 ) -> MoeNvfp4CompiledPlan:
     """Bind the post-dispatch shape, activation, and EP map to a verified plan."""
     if activation not in MOE_SASS_SUPPORTED_ACTIVATIONS:
@@ -1519,6 +1732,32 @@ def build_moe_nvfp4_compiled_plan(
                 "Expected a one-dimensional integer MoE expert map"
             )
         expert_map = tuple(expert_map.tolist())
+
+    if simd_max_m is None or grouped_max_m is None:
+        if (
+            h > 0
+            and i > 0
+            and topk >= 1
+            and shard.local_count >= 0
+            and global_experts >= 1
+            and m_post_max >= 1
+        ):
+            solved_simd, solved_grouped = solve_moe_nvfp4_dispatch_thresholds(
+                h=h,
+                i=i,
+                topk=topk,
+                local_experts=shard.local_count,
+                global_experts=global_experts,
+                m_post_max=m_post_max,
+                activation=activation,
+                hw=hw,
+            )
+        else:
+            solved_simd, solved_grouped = (0, 0)
+        if simd_max_m is None:
+            simd_max_m = solved_simd
+        if grouped_max_m is None:
+            grouped_max_m = solved_grouped
 
     cap = m_post_max * topk
     workspace = _grouped_workspace_plan(m_post_max, topk, h, i)
@@ -2197,4 +2436,5 @@ __all__ = [
     "moe_sass_smem_bytes",
     "preload_moe_nvfp4_kernels",
     "run_moe_nvfp4_compiled_plan",
+    "solve_moe_nvfp4_dispatch_thresholds",
 ]
