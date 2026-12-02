@@ -3178,6 +3178,85 @@ class Inkling2MTPDrafter:
         self.ctx_step.close()
 
 
+def calibrate_mtp_drafter(
+    model_dir: str | Path,
+    *,
+    embed_weight: torch.Tensor,
+    embed_norm_weight: torch.Tensor,
+    tap_states: torch.Tensor,
+    anchor_tokens: Sequence[int],
+    anchor_positions: Sequence[int] | None = None,
+    device: str = "cpu",
+) -> dict[str, Any]:
+    """Collect exact FP32 per-projection activation RMS and block-64 Hessians for all MTP layers.
+
+    Runs the exact reference ``Inkling2NativeDSparkDraft`` over real context taps and anchor
+    tokens (zero unembed/Markov overhead, ~0.5s on CPU) and returns ``dict[str, CalibrationStats]``
+    keyed by ``layers.{i}.{kv_proj_ctx, qkv_proj, o_proj, gate_proj, up_proj, down_proj}``.
+    """
+    from .codec_optimizer import accumulate_block64_hessian, finalize_calibration_stats
+
+    draft = Inkling2NativeDSparkDraft.from_model_dir(model_dir, device=device)
+    draft.eval()
+
+    n_taps = len(draft.target_layer_ids)
+    taps = tap_states.detach().to(device=device, dtype=torch.bfloat16)
+    if taps.ndim == 3 and taps.shape[0] == n_taps and taps.shape[1] != n_taps:
+        taps_tnh = taps.transpose(0, 1).contiguous()
+    else:
+        taps_tnh = taps.contiguous()
+    t_len = int(taps_tnh.shape[0])
+
+    accum: dict[str, list[Any]] = {}
+
+    def _hook(key: str):
+        def fn(_mod: nn.Module, inp: tuple[torch.Tensor, ...]) -> None:
+            x = inp[0]
+            if key not in accum:
+                hb, s2, mx, cnt = accumulate_block64_hessian(x)
+                accum[key] = [hb, s2, mx, cnt]
+            else:
+                hb, s2, mx, cnt = accumulate_block64_hessian(x, accum[key][0], accum[key][1], accum[key][2])
+                accum[key] = [hb, s2, mx, accum[key][3] + cnt]
+        return fn
+
+    handles = []
+    for i, layer in enumerate(draft.layers):
+        pfx = f"layers.{i}."
+        handles.append(layer.k_proj_ctx.register_forward_pre_hook(_hook(pfx + "kv_proj_ctx")))
+        handles.append(layer.q_proj.register_forward_pre_hook(_hook(pfx + "qkv_proj")))
+        handles.append(layer.o_proj.register_forward_pre_hook(_hook(pfx + "o_proj")))
+        handles.append(layer.mlp.gate_proj.register_forward_pre_hook(_hook(pfx + "gate_proj")))
+        handles.append(layer.mlp.down_proj.register_forward_pre_hook(_hook(pfx + "down_proj")))
+
+    try:
+        with torch.no_grad():
+            draft.reset_cache()
+            pos_ctx = torch.arange(t_len, device=device, dtype=torch.long)
+            draft.append_context(taps_tnh, pos_ctx)
+            emb_w = embed_weight.detach().to(device=device, dtype=torch.bfloat16)
+            emb_nw = embed_norm_weight.detach().to(device=device, dtype=torch.bfloat16)
+            for idx, tok in enumerate(anchor_tokens):
+                apos = int(anchor_positions[idx]) if anchor_positions is not None else (t_len + idx)
+                x = draft.mask_embed.unsqueeze(0).expand(draft.block_size, -1).clone()
+                emb_row = F.embedding(torch.tensor([int(tok)], device=device, dtype=torch.long), emb_w)
+                x[0] = _rms_norm(emb_row, emb_nw, draft.eps)[0]
+                pos = torch.arange(apos, apos + draft.block_size, device=device, dtype=torch.long)
+                for i, layer in enumerate(draft.layers):
+                    x = layer(x, pos, draft.ctx_k_cache[i], draft.ctx_v_cache[i], draft.rope_theta)
+    finally:
+        for h in handles:
+            h.remove()
+
+    out: dict[str, Any] = {}
+    for k, (hb, s2, mx, cnt) in accum.items():
+        st = finalize_calibration_stats(hb, s2, mx, cnt)
+        out[k] = st
+        if k.endswith(".gate_proj"):
+            out[k[: -len("gate_proj")] + "up_proj"] = st
+    return out
+
+
 def compile_inkling2_mtp_drafter(
     model_dir: str | Path | None = None,
     *,
@@ -3192,6 +3271,8 @@ def compile_inkling2_mtp_drafter(
     num_draft_tokens: int | None = None,
     ctx_chunk: int = 8,
     weight_codec: str | StorageCodec | Any | None = None,
+    calib_stats: dict[str, Any] | None = None,
+    enable_gauge_folding: bool = True,
     min_snr_db: float = 31.0,
     max_kl: float = 0.0015,
     max_bpe: float | None = None,
@@ -3263,6 +3344,126 @@ def compile_inkling2_mtp_drafter(
     codec_exprs: dict[str, Any] = {}
     codec_sel: AS5CodecSelection | None = None
 
+    eff_norms: dict[str, torch.Tensor] = {}
+    eff_weights: dict[str, torch.Tensor] = {}
+    eff_hessians: dict[str, torch.Tensor | None] = {}
+    eff_act_rms: dict[str, torch.Tensor | None] = {}
+    fold_summary: dict[str, float] = {}
+
+    is_bf16_ref = isinstance(weight_codec, StorageCodec) and weight_codec == StorageCodec.BF16
+    do_fold = bool(calib_stats) and bool(enable_gauge_folding) and (not is_bf16_ref)
+
+    def _transform_h64(h64: torch.Tensor | None, d_vec: torch.Tensor) -> torch.Tensor | None:
+        if h64 is None or h64.ndim != 3:
+            return h64
+        inv_d = (1.0 / d_vec.to(device=h64.device, dtype=torch.float32)).reshape(-1, 64)
+        return h64 * inv_d.unsqueeze(2) * inv_d.unsqueeze(1)
+
+    eval_desc_fold = (
+        weight_codec
+        if isinstance(weight_codec, CodecDescriptor)
+        else (lower_expr_to_descriptor(weight_codec) if isinstance(weight_codec, CodecExpr) else None)
+    )
+    from .codec_optimizer import solve_optimal_diagonal_gauge
+
+    for i in range(cfg.num_hidden_layers):
+        pfx = f"layers.{i}."
+        dflare_n = tensors[pfx + "dflare_norm.weight"].float().clone()
+        in_ln = tensors[pfx + "input_layernorm.weight"].float().clone()
+        post_ln = tensors[pfx + "post_attention_layernorm.weight"].float().clone()
+        kv_ctx_w = torch.cat(
+            [tensors[pfx + "self_attn.k_proj_ctx.weight"], tensors[pfx + "self_attn.v_proj_ctx.weight"]], dim=0
+        ).float().contiguous()
+        qkv_w = torch.cat(
+            [
+                tensors[pfx + "self_attn.q_proj.weight"],
+                tensors[pfx + "self_attn.k_proj.weight"],
+                tensors[pfx + "self_attn.v_proj.weight"],
+            ],
+            dim=0,
+        ).float().contiguous()
+        o_w = tensors[pfx + "self_attn.o_proj.weight"].float().clone()
+        gate_w = tensors[pfx + "mlp.gate_proj.weight"].float().clone()
+        up_w = tensors[pfx + "mlp.up_proj.weight"].float().clone()
+        down_w = tensors[pfx + "mlp.down_proj.weight"].float().clone()
+
+        st_ctx = calib_stats.get(pfx + "kv_proj_ctx") if calib_stats else None
+        st_qkv = calib_stats.get(pfx + "qkv_proj") if calib_stats else None
+        st_o = calib_stats.get(pfx + "o_proj") if calib_stats else None
+        st_gate = calib_stats.get(pfx + "gate_proj") if calib_stats else None
+        st_down = calib_stats.get(pfx + "down_proj") if calib_stats else None
+
+        h_ctx = st_ctx.hessian_64 if st_ctx is not None else None
+        h_qkv = st_qkv.hessian_64 if st_qkv is not None else None
+        h_o = st_o.hessian_64 if st_o is not None else None
+        h_gate = st_gate.hessian_64 if st_gate is not None else None
+        h_up = h_gate
+        h_down = st_down.hessian_64 if st_down is not None else None
+
+        a_ctx = st_ctx.act_rms if st_ctx is not None else None
+        a_qkv = st_qkv.act_rms if st_qkv is not None else None
+        a_o = st_o.act_rms if st_o is not None else None
+        a_gate = st_gate.act_rms if st_gate is not None else None
+        a_up = a_gate
+        a_down = st_down.act_rms if st_down is not None else None
+
+        if do_fold:
+            if st_ctx is not None:
+                d_ctx, al_ctx = solve_optimal_diagonal_gauge(kv_ctx_w, st_ctx.act_rms, hessian_64=h_ctx, desc=eval_desc_fold)
+                dflare_n = dflare_n / d_ctx
+                kv_ctx_w = kv_ctx_w * d_ctx.unsqueeze(0)
+                h_ctx = _transform_h64(h_ctx, d_ctx)
+                a_ctx = st_ctx.act_rms / d_ctx
+                fold_summary[pfx + "kv_proj_ctx"] = al_ctx
+            if st_qkv is not None:
+                d_qkv, al_qkv = solve_optimal_diagonal_gauge(qkv_w, st_qkv.act_rms, hessian_64=h_qkv, desc=eval_desc_fold)
+                in_ln = in_ln / d_qkv
+                qkv_w = qkv_w * d_qkv.unsqueeze(0)
+                h_qkv = _transform_h64(h_qkv, d_qkv)
+                a_qkv = st_qkv.act_rms / d_qkv
+                fold_summary[pfx + "qkv_proj"] = al_qkv
+            if st_gate is not None:
+                d_mlp, al_mlp = solve_optimal_diagonal_gauge(
+                    torch.cat([gate_w, up_w], dim=0), st_gate.act_rms, hessian_64=h_gate, desc=eval_desc_fold
+                )
+                post_ln = post_ln / d_mlp
+                gate_w = gate_w * d_mlp.unsqueeze(0)
+                up_w = up_w * d_mlp.unsqueeze(0)
+                h_gate = _transform_h64(h_gate, d_mlp)
+                h_up = h_gate
+                a_gate = st_gate.act_rms / d_mlp
+                a_up = a_gate
+                fold_summary[pfx + "gate_up"] = al_mlp
+            if st_down is not None:
+                d_dn, al_dn = solve_optimal_diagonal_gauge(down_w, st_down.act_rms, hessian_64=h_down, desc=eval_desc_fold)
+                up_w = up_w / d_dn.unsqueeze(1)
+                down_w = down_w * d_dn.unsqueeze(0)
+                h_down = _transform_h64(h_down, d_dn)
+                a_down = st_down.act_rms / d_dn
+                fold_summary[pfx + "down_proj"] = al_dn
+
+        eff_norms[pfx + "dflare_norm"] = dflare_n
+        eff_norms[pfx + "input_layernorm"] = in_ln
+        eff_norms[pfx + "post_attention_layernorm"] = post_ln
+        eff_weights[pfx + "kv_proj_ctx"] = kv_ctx_w
+        eff_weights[pfx + "qkv_proj"] = qkv_w
+        eff_weights[pfx + "o_proj"] = o_w
+        eff_weights[pfx + "gate_proj"] = gate_w
+        eff_weights[pfx + "up_proj"] = up_w
+        eff_weights[pfx + "down_proj"] = down_w
+        eff_hessians[pfx + "kv_proj_ctx"] = h_ctx
+        eff_hessians[pfx + "qkv_proj"] = h_qkv
+        eff_hessians[pfx + "o_proj"] = h_o
+        eff_hessians[pfx + "gate_proj"] = h_gate
+        eff_hessians[pfx + "up_proj"] = h_up
+        eff_hessians[pfx + "down_proj"] = h_down
+        eff_act_rms[pfx + "kv_proj_ctx"] = a_ctx
+        eff_act_rms[pfx + "qkv_proj"] = a_qkv
+        eff_act_rms[pfx + "o_proj"] = a_o
+        eff_act_rms[pfx + "gate_proj"] = a_gate
+        eff_act_rms[pfx + "up_proj"] = a_up
+        eff_act_rms[pfx + "down_proj"] = a_down
+
     if use_algebra:
         eff_max_bpe = float(max_bpe) if max_bpe is not None else None
         if target_bundle is not None and isinstance(target_bundle, dict) and "decode" in target_bundle:
@@ -3291,28 +3492,21 @@ def compile_inkling2_mtp_drafter(
             layer_specs: list[LayerCodecSpec] = []
             for i in range(cfg.num_hidden_layers):
                 pfx = f"layers.{i}."
-                kv_ctx_w = torch.cat(
-                    [tensors[pfx + "self_attn.k_proj_ctx.weight"], tensors[pfx + "self_attn.v_proj_ctx.weight"]], dim=0
-                )
-                qkv_w = torch.cat(
-                    [
-                        tensors[pfx + "self_attn.q_proj.weight"],
-                        tensors[pfx + "self_attn.k_proj.weight"],
-                        tensors[pfx + "self_attn.v_proj.weight"],
-                    ],
-                    dim=0,
-                )
                 named_w = (
-                    ("kv_proj_ctx", kv_ctx_w, 1.5),
-                    ("qkv_proj", qkv_w, 1.4 if i == 0 else 1.1),
-                    ("o_proj", tensors[pfx + "self_attn.o_proj.weight"], 1.3),
-                    ("gate_proj", tensors[pfx + "mlp.gate_proj.weight"], 1.0),
-                    ("up_proj", tensors[pfx + "mlp.up_proj.weight"], 1.0),
-                    ("down_proj", tensors[pfx + "mlp.down_proj.weight"], 1.2),
+                    ("kv_proj_ctx", eff_weights[pfx + "kv_proj_ctx"], 1.5),
+                    ("qkv_proj", eff_weights[pfx + "qkv_proj"], 1.4 if i == 0 else 1.1),
+                    ("o_proj", eff_weights[pfx + "o_proj"], 1.3),
+                    ("gate_proj", eff_weights[pfx + "gate_proj"], 1.0),
+                    ("up_proj", eff_weights[pfx + "up_proj"], 1.0),
+                    ("down_proj", eff_weights[pfx + "down_proj"], 1.2),
                 )
                 for name, w_t, fisher_w in named_w:
                     n_out, k_in = int(w_t.shape[0]), int(w_t.shape[1])
-                    col_norms = tuple(w_t.float().norm(dim=0).tolist())
+                    col_n = w_t.float().norm(dim=0)
+                    a_r = eff_act_rms.get(pfx + name)
+                    if a_r is not None and a_r.numel() == k_in:
+                        col_n = col_n * a_r.to(device=col_n.device, dtype=torch.float32)
+                    col_norms = tuple(col_n.tolist())
                     t_mom = measure_tensor_moments(w_t)
                     layer_specs.append(
                         LayerCodecSpec(
@@ -3472,30 +3666,19 @@ def compile_inkling2_mtp_drafter(
             pfx = f"layers.{i}."
             cl = mod_ctx.layers[i]
             bl = mod_blk.layers[i]
-            cl.dflare_norm.data.copy_(tensors[pfx + "dflare_norm.weight"].to(torch.bfloat16))
+            cl.dflare_norm.data.copy_(eff_norms[pfx + "dflare_norm"].to(torch.bfloat16))
             cl.k_norm_ctx.data.copy_(tensors[pfx + "self_attn.k_norm_ctx.weight"].to(torch.bfloat16))
-            kv_ctx_w = torch.cat(
-                [tensors[pfx + "self_attn.k_proj_ctx.weight"], tensors[pfx + "self_attn.v_proj_ctx.weight"]], dim=0
-            ).contiguous()
-            cl.kv_proj_ctx.load_bf16(kv_ctx_w)
+            cl.kv_proj_ctx.load_bf16(eff_weights[pfx + "kv_proj_ctx"], hessian_64=eff_hessians[pfx + "kv_proj_ctx"])
 
-            bl.input_layernorm.data.copy_(tensors[pfx + "input_layernorm.weight"].to(torch.bfloat16))
-            bl.post_attention_layernorm.data.copy_(tensors[pfx + "post_attention_layernorm.weight"].to(torch.bfloat16))
+            bl.input_layernorm.data.copy_(eff_norms[pfx + "input_layernorm"].to(torch.bfloat16))
+            bl.post_attention_layernorm.data.copy_(eff_norms[pfx + "post_attention_layernorm"].to(torch.bfloat16))
             bl.q_norm.data.copy_(tensors[pfx + "self_attn.q_norm.weight"].to(torch.bfloat16))
             bl.k_norm.data.copy_(tensors[pfx + "self_attn.k_norm.weight"].to(torch.bfloat16))
-            qkv_w = torch.cat(
-                [
-                    tensors[pfx + "self_attn.q_proj.weight"],
-                    tensors[pfx + "self_attn.k_proj.weight"],
-                    tensors[pfx + "self_attn.v_proj.weight"],
-                ],
-                dim=0,
-            ).contiguous()
-            bl.qkv_proj.load_bf16(qkv_w)
-            bl.o_proj.load_bf16(tensors[pfx + "self_attn.o_proj.weight"])
-            bl.gate_proj.load_bf16(tensors[pfx + "mlp.gate_proj.weight"])
-            bl.up_proj.load_bf16(tensors[pfx + "mlp.up_proj.weight"])
-            bl.down_proj.load_bf16(tensors[pfx + "mlp.down_proj.weight"])
+            bl.qkv_proj.load_bf16(eff_weights[pfx + "qkv_proj"], hessian_64=eff_hessians[pfx + "qkv_proj"])
+            bl.o_proj.load_bf16(eff_weights[pfx + "o_proj"], hessian_64=eff_hessians[pfx + "o_proj"])
+            bl.gate_proj.load_bf16(eff_weights[pfx + "gate_proj"], hessian_64=eff_hessians[pfx + "gate_proj"])
+            bl.up_proj.load_bf16(eff_weights[pfx + "up_proj"], hessian_64=eff_hessians[pfx + "up_proj"])
+            bl.down_proj.load_bf16(eff_weights[pfx + "down_proj"], hessian_64=eff_hessians[pfx + "down_proj"])
 
         if use_markov_metal:
             assert (
@@ -4036,7 +4219,7 @@ def compile_inkling2_mtp_drafter(
                 )
         return new_ctx, new_ctx_chunk, new_blk, new_bb, new_fhead
 
-    return Inkling2MTPDrafter(
+    out_drafter = Inkling2MTPDrafter(
         cfg,
         ctx_step=cg_ctx,
         ctx_chunk_step=cg_ctx_chunk,
@@ -4070,6 +4253,8 @@ def compile_inkling2_mtp_drafter(
         codec_exprs=codec_exprs or None,
         lm_head_row_step=cg_lm_row,
     )
+    out_drafter.fold_summary = dict(fold_summary)
+    return out_drafter
 
 
 @dataclass

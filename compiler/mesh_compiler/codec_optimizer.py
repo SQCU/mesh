@@ -592,7 +592,7 @@ def optimize_network_codecs(
             node,
             cluster=cluster,
             depth_L=depth_L,
-            depth_idx=idx,
+            depth_idx=int(spec.layer_idx) & 63,
             temperature=temperature,
             max_lyapunov_shift=max_lyapunov_shift,
             allow_ldlq=allow_ldlq,
@@ -690,6 +690,107 @@ def optimize_network_codecs(
 # 2. Offline Parameter Compression Algorithms (Exact PyTorch FP32 Math)
 # ---------------------------------------------------------------------------
 
+@dataclass
+class CalibrationStats:
+    """Empirical per-projection activation statistics collected from real inputs."""
+
+    act_rms: torch.Tensor        # [K] float32 sqrt(E[x_j^2])
+    act_max: torch.Tensor        # [K] float32 max(|x_j|)
+    hessian_64: torch.Tensor     # [K // 64, 64, 64] float32 E[x_blk x_blk^T]
+    n_tokens: int
+
+
+def accumulate_block64_hessian(
+    x: torch.Tensor,
+    h_acc: torch.Tensor | None = None,
+    sum_x2: torch.Tensor | None = None,
+    max_x: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Accumulate unnormalized sum(x_blk^T x_blk), sum(x^2), max(|x|), and token count."""
+    xf = x.detach().to(torch.float32)
+    k = int(xf.shape[-1])
+    xf2 = xf.reshape(-1, k)
+    t_cnt = int(xf2.shape[0])
+    if t_cnt == 0:
+        assert h_acc is not None and sum_x2 is not None and max_x is not None
+        return h_acc, sum_x2, max_x, 0
+    s2 = xf2.pow(2).sum(dim=0)
+    mx = xf2.abs().amax(dim=0)
+    if (k % 64) == 0:
+        xb = xf2.reshape(t_cnt, k // 64, 64)
+        hb = torch.einsum("tbi,tbj->bij", xb, xb)
+    else:
+        hb = torch.zeros((0, 64, 64), dtype=torch.float32, device=xf.device)
+    if h_acc is None:
+        return hb, s2, mx, t_cnt
+    assert sum_x2 is not None and max_x is not None
+    return h_acc + hb, sum_x2 + s2, torch.maximum(max_x, mx), t_cnt
+
+
+def finalize_calibration_stats(
+    h_acc: torch.Tensor,
+    sum_x2: torch.Tensor,
+    max_x: torch.Tensor,
+    n_tokens: int,
+) -> CalibrationStats:
+    denom = float(max(1, n_tokens))
+    return CalibrationStats(
+        act_rms=(sum_x2 / denom).clamp_min(1e-12).sqrt().cpu().contiguous(),
+        act_max=max_x.clamp_min(1e-6).cpu().contiguous(),
+        hessian_64=(h_acc / denom).cpu().contiguous(),
+        n_tokens=int(n_tokens),
+    )
+
+
+def rotate_hessian_64(hessian_64: torch.Tensor, depth_idx: int = 0) -> torch.Tensor:
+    """Exact orthogonal conjugation H_rot = Q H Q^T for Walsh-antithetic FWHT64(depth_idx)."""
+    h = hessian_64.detach().to(torch.float32)
+    hq_t = fwht64_antithetic_torch(h, depth_idx=depth_idx, inverse=False)
+    h_rot = fwht64_antithetic_torch(hq_t.transpose(-2, -1).contiguous(), depth_idx=depth_idx, inverse=False)
+    return 0.5 * (h_rot + h_rot.transpose(-2, -1))
+
+
+def fit_weighted_lloyd_max_16(
+    w_work: torch.Tensor,
+    *,
+    h_diag: torch.Tensor | None = None,
+    init_codebook: Sequence[float] = LLOYD_MAX_G16,
+    iters: int = 10,
+    max_samples: int = 262144,
+) -> tuple[float, ...]:
+    """Fit a layer-specific symmetric 16-centroid weighted Lloyd-Max codebook (0 extra bpe/us)."""
+    w = w_work.detach().to(torch.float32)
+    n, k = int(w.shape[0]), int(w.shape[1])
+    n_blks = k // 64
+    wb = w.reshape(n, n_blks, 64)
+    sc = wb.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+    z = (wb / sc).abs().reshape(-1)
+    if h_diag is not None:
+        wt = h_diag.detach().to(torch.float32).clamp_min(1e-8).reshape(1, n_blks, 64).expand(n, n_blks, 64).reshape(-1)
+    else:
+        wt = torch.ones_like(z)
+    if z.numel() > max_samples:
+        step = max(1, z.numel() // max_samples)
+        z = z[::step]
+        wt = wt[::step]
+    cb_init = sorted(float(c) for c in init_codebook)
+    pos = torch.tensor(cb_init[8:16], dtype=torch.float32, device=w.device)
+    for _ in range(max(1, int(iters))):
+        idx = (z.unsqueeze(-1) - pos.unsqueeze(0)).abs().argmin(dim=-1)
+        new_pos = pos.clone()
+        for ci in range(8):
+            mask = idx == ci
+            if bool(mask.any()):
+                wm = wt[mask]
+                wsum = float(wm.sum().item())
+                if wsum > 1e-12:
+                    new_pos[ci] = (z[mask] * wm).sum() / wsum
+        pos = torch.sort(new_pos)[0]
+    pos_list = [float(x) for x in pos.tolist()]
+    sym = [-x for x in reversed(pos_list)] + pos_list
+    return tuple(sym)
+
+
 def solve_diagonal_gauge(
     weight: torch.Tensor,
     act_channel_max: torch.Tensor,
@@ -697,25 +798,67 @@ def solve_diagonal_gauge(
     alpha: float = 0.5,
     eps: float = 1e-5,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute SmoothQuant/AWQ diagonal gauge ``d`` and scaled weight ``W' = W * d``.
+    """Compute Cauchy-Schwarz / SmoothQuant diagonal gauge ``d`` and scaled weight ``W' = W * d``.
 
     Functional equivalence: ``X @ W^T == (X / d) @ (W * d)^T``.
-    Folding ``1 / d`` into the preceding RMSNorm weight ``gamma' = gamma / d``
+    Folding ``1 / d`` into the preceding RMSNorm (or SwiGLU ``up_proj``) weight
     equalizes heavy-tail input channels at +0.00 bpe and +0.00 us runtime cost.
-
-    Args:
-        weight: ``[N, K]`` weight tensor.
-        act_channel_max: ``[K]`` per-input-channel activation magnitude statistic.
-        alpha: Migration exponent in ``[0, 1]`` (default ``0.5``).
-
-    Returns:
-        ``(d_scale [K], weight_scaled [N, K])`` in FP32.
     """
     w = weight.detach().to(torch.float32)
-    a_max = act_channel_max.detach().to(torch.float32).abs().clamp_min(eps)
-    w_max = w.abs().amax(dim=0).clamp_min(eps)
-    d = (a_max.pow(alpha) / w_max.pow(1.0 - alpha)).clamp(min=1e-3, max=1e3)
+    a_stat = act_channel_max.detach().to(torch.float32).abs().clamp_min(eps)
+    w_rms = w.pow(2).mean(dim=0).sqrt()
+    w_floor = max(eps, 0.1 * float(w_rms.median().item()))
+    w_stat = w_rms.clamp_min(w_floor)
+    d = a_stat.pow(alpha) / w_stat.pow(1.0 - alpha)
+    # Geometric-mean normalize so overall weight/activation scale stays invariant.
+    d = d / torch.exp(d.clamp_min(1e-6).log().mean())
+    d = d.clamp(min=0.125, max=8.0)
     return d, w * d.unsqueeze(0)
+
+
+def solve_optimal_diagonal_gauge(
+    w_stack: torch.Tensor,
+    act_rms: torch.Tensor,
+    *,
+    hessian_64: torch.Tensor | None = None,
+    desc: CodecDescriptor | None = None,
+    alphas: Sequence[float] = (0.0, 0.25, 0.5, 0.75),
+) -> tuple[torch.Tensor, float]:
+    """Pick the strictly lowest-Hessian-MSE diagonal gauge ``d`` over ``alphas`` (monotonic vs identity)."""
+    w = w_stack.detach().to(torch.float32)
+    k = int(w.shape[1])
+    if hessian_64 is None or (k % 64) != 0:
+        d, _ = solve_diagonal_gauge(w, act_rms, alpha=0.5)
+        return d, 0.5
+    n_sample = min(int(w.shape[0]), 256)
+    step = max(1, int(w.shape[0]) // n_sample)
+    ws = w[::step].contiguous()
+    h64 = hessian_64.detach().to(torch.float32)
+    if h64.ndim == 2:
+        h64 = h64.unsqueeze(0).expand(k // 64, 64, 64)
+    eval_desc = desc if desc is not None else CodecDescriptor(AtomId.LUT4_16, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, 0, 0)
+    best_d = torch.ones((k,), dtype=torch.float32, device=w.device)
+    best_alpha = 0.0
+    best_loss = float("inf")
+    for alpha in alphas:
+        if alpha <= 0.0:
+            d_cand = torch.ones((k,), dtype=torch.float32, device=w.device)
+        else:
+            d_cand, _ = solve_diagonal_gauge(w, act_rms, alpha=float(alpha))
+        w_try = ws * d_cand.unsqueeze(0)
+        inv_d = (1.0 / d_cand).reshape(k // 64, 64)
+        h_try = h64 * inv_d.unsqueeze(2) * inv_d.unsqueeze(1)
+        wd, wsc, wm = pack_codec_descriptor(w_try, eval_desc, hessian_64=None, use_ldlq=False)
+        w_hat = dequant_codec_descriptor(wd, wsc, wm, eval_desc, int(w_try.shape[0]), k)
+        diff = (w_try - w_hat).reshape(int(w_try.shape[0]), k // 64, 64)
+        # Exact quadratic loss sum_n sum_b diff[n,b]^T H_try[b] diff[n,b]
+        hd = torch.einsum("nbi,bij->nbj", diff, h_try)
+        loss = float((hd * diff).sum().item())
+        if loss < best_loss:
+            best_loss = loss
+            best_d = d_cand
+            best_alpha = float(alpha)
+    return best_d, best_alpha
 
 
 def fwht64_antithetic_torch(
@@ -908,11 +1051,18 @@ def _pack_sparse_outliers_blk64(
     wb: torch.Tensor,
     sparse_k: int,
     sparse_dt: SparseDtype,
+    *,
+    h_diag: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Extract top-k outliers per 64-block, returning (residual_wb, packed_sparse_u8 [N, n_blks, k*(1+val_b)])."""
+    """Extract top-k outliers per 64-block (Hessian-weighted when h_diag is supplied)."""
     n_out, n_blks, _ = wb.shape
     wb_res = wb.clone()
-    top_idx = torch.topk(wb_res.abs(), k=sparse_k, dim=-1, largest=True, sorted=True).indices
+    if h_diag is not None:
+        h_sqrt = h_diag.detach().to(dtype=torch.float32, device=wb.device).clamp_min(1e-8).sqrt()
+        score = wb_res.abs() * h_sqrt.unsqueeze(0)
+    else:
+        score = wb_res.abs()
+    top_idx = torch.topk(score, k=sparse_k, dim=-1, largest=True, sorted=True).indices
     top_val = torch.gather(wb_res, dim=-1, index=top_idx)
     wb_res.scatter_(dim=-1, index=top_idx, value=0.0)
     idx_u8 = top_idx.to(torch.uint8)
@@ -923,6 +1073,75 @@ def _pack_sparse_outliers_blk64(
     else:
         val_u8 = top_val.to(torch.bfloat16).contiguous().view(torch.uint8).reshape(n_out, n_blks, sparse_k * 2)
     return wb_res, torch.cat([idx_u8, val_u8], dim=-1).contiguous()
+
+
+def quantize_nvfp4_ldlq_2d(
+    weight: torch.Tensor,
+    hessian_64: torch.Tensor,
+    *,
+    damp_frac: float = 0.01,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Block-64 Cholesky LDLQ quantizer onto the exact NVFP4 (block-16 FP8 + FP4_E2M1) grid."""
+    wf = weight.detach().to(torch.float32).contiguous()
+    n_out, k_in = int(wf.shape[0]), int(wf.shape[1])
+    if (k_in % 64) != 0:
+        from .fx_metal import quantize_nvfp4_2d
+
+        return quantize_nvfp4_2d(wf.to(torch.bfloat16))
+    n_blks = k_in // 64
+    amax = float(wf.abs().amax().item())
+    rsc = max(amax / (6.0 * 448.0), 1e-12)
+    blocks16 = wf.reshape(n_out, k_in // 16, 16)
+    sb_amax = blocks16.abs().amax(dim=-1)
+    sf_f = (sb_amax * (1.0 / 6.0) / rsc).clamp(0.0, 448.0)
+    sf_e4m3 = sf_f.to(torch.float8_e4m3fn)
+    sf_u8 = sf_e4m3.view(torch.uint8).contiguous()
+    sf_val = (sf_e4m3.float() * rsc).reshape(n_out, n_blks, 4)  # [N, n_blks, 4]
+    inv_sf = torch.where(sf_val > 0.0, 1.0 / sf_val, torch.zeros_like(sf_val))
+
+    h = hessian_64.detach().to(dtype=torch.float32, device=wf.device)
+    if h.ndim == 2:
+        h = h.unsqueeze(0).expand(n_blks, 64, 64)
+    eye = torch.eye(64, dtype=torch.float32, device=wf.device).unsqueeze(0)
+    diag_mean = h.diagonal(dim1=-2, dim2=-1).mean(dim=-1, keepdim=True).unsqueeze(-1).clamp_min(1e-6)
+    h_inv = torch.linalg.inv(h + (damp_frac * diag_mean) * eye)
+    u_inv = torch.linalg.cholesky(h_inv).transpose(-2, -1)
+    fb_rows = u_inv / u_inv.diagonal(dim1=-2, dim2=-1).clamp_min(1e-8).unsqueeze(-1)
+
+    lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=torch.float32,
+        device=wf.device,
+    )
+    work = wf.reshape(n_out, n_blks, 64).clone()
+    nibs = torch.empty((n_out, n_blks, 64), dtype=torch.uint8, device=wf.device)
+    for j in range(64):
+        sub = j >> 4
+        col = work[:, :, j]
+        q_in = col * inv_sf[:, :, sub]
+        av = q_in.abs()
+        sign = (q_in < 0).to(torch.uint8) << 3
+        mag = (
+            (av > 0.25).to(torch.uint8)
+            + (av >= 0.75).to(torch.uint8)
+            + (av > 1.25).to(torch.uint8)
+            + (av >= 1.75).to(torch.uint8)
+            + (av > 2.5).to(torch.uint8)
+            + (av >= 3.5).to(torch.uint8)
+            + (av > 5.0).to(torch.uint8)
+        )
+        nib = sign | mag
+        nibs[:, :, j] = nib
+        q_val = lut[nib.to(torch.int64)] * sf_val[:, :, sub]
+        if j + 1 < 64:
+            err = col - q_val
+            w_fb = fb_rows[:, j, j + 1 :]
+            work[:, :, j + 1 :] = work[:, :, j + 1 :] - err.unsqueeze(-1) * w_fb.unsqueeze(0)
+
+    nib_pair = nibs.reshape(n_out, k_in // 2, 2)
+    w_data = (nib_pair[..., 0] | (nib_pair[..., 1] << 4)).contiguous()
+    w_meta = torch.tensor([rsc], dtype=torch.float32, device=wf.device)
+    return w_data, sf_u8, w_meta
 
 
 def _unpack_sparse_outliers_blk64(
@@ -983,30 +1202,41 @@ def pack_codec_descriptor(
     ):
         raise ValueError(f"CodecDescriptor {desc.label()} requires K % 64 == 0, got K={k_in}")
 
-    # 1. Orthogonal basis transform
+    # 1. Orthogonal basis transform (and exact Hessian conjugation H_rot = Q H Q^T!)
+    eff_h_raw = hessian_64.to(device=w_f.device, dtype=torch.float32) if (hessian_64 is not None and use_ldlq) else None
     if desc.basis in (BasisKind.FWHT64, BasisKind.RHT64):
-        w_work = fwht64_antithetic_torch(w_f, depth_idx=int(desc.walsh_row) & 63, inverse=False)
+        wr = int(desc.walsh_row) & 63
+        w_work = fwht64_antithetic_torch(w_f, depth_idx=wr, inverse=False)
+        eff_h = rotate_hessian_64(eff_h_raw, depth_idx=wr) if eff_h_raw is not None else None
     else:
         w_work = w_f
+        eff_h = eff_h_raw
 
-    # 2. Orthogonal per-block sparse outlier extraction (for ANY terminal atom!)
+    # 2. Orthogonal per-block sparse outlier extraction (Hessian-weighted when calibrated!)
     n_blks = k_in // 64
+    h_diag = None
+    if eff_h is not None and n_blks > 0:
+        if eff_h.ndim == 2:
+            h_diag = eff_h.diagonal(dim1=-2, dim2=-1).unsqueeze(0).expand(n_blks, 64)
+        elif eff_h.ndim == 3 and eff_h.shape[0] == n_blks:
+            h_diag = eff_h.diagonal(dim1=-2, dim2=-1)
     sparse_u8: torch.Tensor | None = None
     if desc.sparse_k > 0:
         wb_res, sp = _pack_sparse_outliers_blk64(
-            w_work.reshape(n_out, n_blks, 64), desc.sparse_k, desc.sparse_dt
+            w_work.reshape(n_out, n_blks, 64), desc.sparse_k, desc.sparse_dt, h_diag=h_diag
         )
         w_work = wb_res.reshape(n_out, k_in)
         sparse_u8 = sp.reshape(-1)
 
-    eff_h = hessian_64 if use_ldlq else None
-
     # 3. Terminal atom quantization
     hdr_u8: torch.Tensor | None = None
     if desc.atom == AtomId.FP4_E2M1:
-        from .fx_metal import quantize_nvfp4_2d
+        if eff_h is not None and (k_in % 64) == 0:
+            w_data, w_scale, w_g = quantize_nvfp4_ldlq_2d(w_work, eff_h)
+        else:
+            from .fx_metal import quantize_nvfp4_2d
 
-        w_data, w_scale, w_g = quantize_nvfp4_2d(w_work.to(torch.bfloat16))
+            w_data, w_scale, w_g = quantize_nvfp4_2d(w_work.to(torch.bfloat16))
         if desc.lut_kind == LutKind.NVFP4_GSCALE:
             hdr = torch.zeros((16,), dtype=torch.uint8, device=w_f.device)
             hdr[:4].copy_(w_g.to(torch.float32).reshape(1).view(torch.uint8))
@@ -1024,11 +1254,16 @@ def pack_codec_descriptor(
         q_fp8 = (blks / scale_f).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
         w_data = q_fp8.view(torch.uint8).reshape(n_out, k_in).contiguous()
     elif desc.atom == AtomId.LUT4_16:
-        _, codes, scales = quantize_block64_ldlq(w_work, eff_h, bits=4, codebook=codebook)
+        eff_cb = (
+            fit_weighted_lloyd_max_16(w_work, h_diag=h_diag, init_codebook=codebook)
+            if (use_ldlq and (eff_h is not None or desc.sparse_k > 0))
+            else tuple(codebook)[:16]
+        )
+        _, codes, scales = quantize_block64_ldlq(w_work, eff_h, bits=4, codebook=eff_cb)
         c_pair = codes.reshape(n_out, n_blks, 32, 2)
         w_data = ((c_pair[..., 0] & 0xF) | ((c_pair[..., 1] & 0xF) << 4)).to(torch.uint8).reshape(n_out, n_blks * 32).contiguous()
         w_scale = scales.to(torch.float16).contiguous()
-        hdr_u8 = torch.tensor(list(codebook)[:16], dtype=torch.float32, device=w_f.device).view(torch.uint8).contiguous()
+        hdr_u8 = torch.tensor(list(eff_cb)[:16], dtype=torch.float32, device=w_f.device).view(torch.uint8).contiguous()
     elif desc.atom == AtomId.INT4_SYM:
         _, codes, scales = quantize_block64_ldlq(w_work, eff_h, bits=4)
         u4 = (codes + 1).clamp(0, 15)

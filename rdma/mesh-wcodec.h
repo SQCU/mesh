@@ -74,14 +74,14 @@ struct MgCodecDesc {
   uint32_t sparse_dt;
   uint32_t lut_kind;
 
-  uint32_t pso_key(uint32_t is_nax, uint32_t tsm) const {
+  uint32_t pso_key(uint32_t variant, uint32_t tsm) const {
     return (atom & 0xFu)
          | ((scale_fmt & 0x7u) << 4u)
          | ((sparse_k & 0x7u) << 7u)
          | ((sparse_dt & 0x3u) << 10u)
          | ((lut_kind & 0x3u) << 12u)
-         | ((is_nax & 0x1u) << 14u)
-         | (((tsm == 32u) ? 1u : 0u) << 15u);
+         | ((variant & 0xFu) << 14u)
+         | (((tsm == 32u) ? 1u : 0u) << 18u);
   }
 };
 
@@ -5340,8 +5340,9 @@ inline float mg_read_sparse_val_fc(const device uchar* vp) {
   X_out[off + lane * 2u + 1u] = bfloat(b);
 }
 
-// 11b. Function-Constant-Specialized Coalesced 4-lanes/block64 GEMV (M = 1..4, K % 64 == 0).
-[[kernel]] void mg_wcodec_blk64_gemv_fc(
+// 11b. Function-Constant-Specialized Coalesced 4-lanes/block64 GEMV (M = 1..TM, single-pass, K % 64 == 0).
+template <int TM>
+[[kernel]] void mg_wcodec_blk64_gemv_fc_t(
     const device bfloat* X [[buffer(0)]],
     const device uchar* w_data [[buffer(1)]],
     const device uchar* w_scale_raw [[buffer(2)]],
@@ -5374,13 +5375,14 @@ inline float mg_read_sparse_val_fc(const device uchar* vp) {
   const ulong val_b = (FC_SPARSE_DT == 2u) ? 4ul : 2ul;
   const ulong rec_b = ulong(FC_SPARSE_K) * (1ul + val_b);
 
-  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc[TM];
+  MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) acc[m] = 0.0f;
   for (uint kb = b_loc; kb < kb_total; kb += 8u) {
     const ulong blk = row_blk0 + ulong(kb);
     float4 f0, f1, f2, f3;
     mg_blk64_decode16_fc(w_data, w_scale_raw, sm_cb, blk, sub, f0, f1, f2, f3);
     const uint k_off = kb * 64u + sub * 16u;
-    MG_UNROLL for (uint m = 0u; m < 4u; ++m) {
+    MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) {
       if (m < M) {
         const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m) * ulong(K) + k_off);
         acc[m] += dot(f0, float4(x4[0])) + dot(f1, float4(x4[1]))
@@ -5392,7 +5394,7 @@ inline float mg_read_sparse_val_fc(const device uchar* vp) {
       for (uint si = 0u; si < FC_SPARSE_K; ++si) {
         const uint col = kb * 64u + (uint(mp[si]) & 63u);
         const float sv = mg_read_sparse_val_fc(mp + FC_SPARSE_K + si * val_b);
-        MG_UNROLL for (uint m = 0u; m < 4u; ++m) {
+        MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) {
           if (m < M) {
             acc[m] = fma(sv, float(X[ulong(m) * ulong(K) + col]), acc[m]);
           }
@@ -5401,7 +5403,7 @@ inline float mg_read_sparse_val_fc(const device uchar* vp) {
     }
   }
 
-  MG_UNROLL for (uint m = 0u; m < 4u; ++m) {
+  MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) {
     if (m < M) {
       float v = simd_sum(acc[m]);
       if (lane == 0u) {
@@ -5413,6 +5415,121 @@ inline float mg_read_sparse_val_fc(const device uchar* vp) {
     }
   }
 }
+
+template [[host_name("mg_wcodec_blk64_gemv_fc")]] [[kernel]]
+void mg_wcodec_blk64_gemv_fc_t<4>(
+    const device bfloat*, const device uchar*, const device uchar*, const device uchar*,
+    device bfloat*, constant MgWcodecGemmParams&, uint, uint, uint, uint);
+
+template [[host_name("mg_wcodec_blk64_gemv_fc_m8")]] [[kernel]]
+void mg_wcodec_blk64_gemv_fc_t<8>(
+    const device bfloat*, const device uchar*, const device uchar*, const device uchar*,
+    device bfloat*, constant MgWcodecGemmParams&, uint, uint, uint, uint);
+
+// 11b2. Function-Constant-Specialized Fused Gate + Up + GeGLU/SwiGLU GEMV (M = 1..TM, K % 64 == 0).
+template <int TM>
+[[kernel]] void mg_wcodec_blk64_gate_up_act_fc_t(
+    const device bfloat* X [[buffer(0)]],
+    const device uchar* wg_data [[buffer(1)]],
+    const device uchar* wg_scale [[buffer(2)]],
+    const device uchar* wg_meta [[buffer(3)]],
+    const device uchar* wu_data [[buffer(4)]],
+    const device uchar* wu_scale [[buffer(5)]],
+    const device uchar* wu_meta [[buffer(6)]],
+    device bfloat* Y [[buffer(7)]],
+    constant MgWcodecGemmParams& p [[buffer(8)]],
+    constant uint& act_mode [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sg_per_tg [[simdgroups_per_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]) {
+  const uint n = group * sg_per_tg + sg;
+  const uint M = p.M, N = p.N, K = p.K;
+  threadgroup float sm_cb_g[16];
+  threadgroup float sm_cb_u[16];
+  if (FC_LUT_KIND == 1u) {
+    const uint tid_loc = sg * 32u + lane;
+    if (tid_loc < 16u) {
+      sm_cb_g[tid_loc] = reinterpret_cast<const device float*>(wg_meta)[tid_loc];
+      sm_cb_u[tid_loc] = reinterpret_cast<const device float*>(wu_meta)[tid_loc];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else if (FC_LUT_KIND == 2u) {
+    if (sg == 0u && lane == 0u) {
+      sm_cb_g[0] = reinterpret_cast<const device float*>(wg_meta)[0];
+      sm_cb_u[0] = reinterpret_cast<const device float*>(wu_meta)[0];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (n >= N) return;
+
+  const uint kb_total = K >> 6u;
+  const ulong row_blk0 = ulong(n) * ulong(kb_total);
+  const uint b_loc = lane >> 2u;
+  const uint sub = lane & 3u;
+
+  const ulong hdr_b = (FC_LUT_KIND == 1u) ? 64ul : ((FC_LUT_KIND == 2u) ? 16ul : 0ul);
+  const ulong val_b = (FC_SPARSE_DT == 2u) ? 4ul : 2ul;
+  const ulong rec_b = ulong(FC_SPARSE_K) * (1ul + val_b);
+
+  float ag[TM];
+  float au[TM];
+  MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+  for (uint kb = b_loc; kb < kb_total; kb += 8u) {
+    const ulong blk = row_blk0 + ulong(kb);
+    float4 g0, g1, g2, g3, u0, u1, u2, u3;
+    mg_blk64_decode16_fc(wg_data, wg_scale, sm_cb_g, blk, sub, g0, g1, g2, g3);
+    mg_blk64_decode16_fc(wu_data, wu_scale, sm_cb_u, blk, sub, u0, u1, u2, u3);
+    const uint k_off = kb * 64u + sub * 16u;
+    MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) {
+      if (m < M) {
+        const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m) * ulong(K) + k_off);
+        const float4 xv0 = float4(x4[0]), xv1 = float4(x4[1]), xv2 = float4(x4[2]), xv3 = float4(x4[3]);
+        ag[m] += dot(g0, xv0) + dot(g1, xv1) + dot(g2, xv2) + dot(g3, xv3);
+        au[m] += dot(u0, xv0) + dot(u1, xv1) + dot(u2, xv2) + dot(u3, xv3);
+      }
+    }
+    if (FC_SPARSE_K > 0u && sub == 0u) {
+      const device uchar* mpg = wg_meta + hdr_b + blk * rec_b;
+      const device uchar* mpu = wu_meta + hdr_b + blk * rec_b;
+      for (uint si = 0u; si < FC_SPARSE_K; ++si) {
+        const uint colg = kb * 64u + (uint(mpg[si]) & 63u);
+        const float svg = mg_read_sparse_val_fc(mpg + FC_SPARSE_K + si * val_b);
+        const uint colu = kb * 64u + (uint(mpu[si]) & 63u);
+        const float svu = mg_read_sparse_val_fc(mpu + FC_SPARSE_K + si * val_b);
+        MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) {
+          if (m < M) {
+            ag[m] = fma(svg, float(X[ulong(m) * ulong(K) + colg]), ag[m]);
+            au[m] = fma(svu, float(X[ulong(m) * ulong(K) + colu]), au[m]);
+          }
+        }
+      }
+    }
+  }
+
+  MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) {
+    if (m < M) {
+      float g = simd_sum(ag[m]);
+      float u = simd_sum(au[m]);
+      if (lane == 0u) {
+        float a = (act_mode == 2u) ? (g / (1.0f + exp(-g))) : mg_gelu_approx(g);
+        Y[ulong(m) * ulong(N) + ulong(n)] = bfloat(a * u);
+      }
+    }
+  }
+}
+
+template [[host_name("mg_wcodec_blk64_gate_up_act_fc")]] [[kernel]]
+void mg_wcodec_blk64_gate_up_act_fc_t<4>(
+    const device bfloat*, const device uchar*, const device uchar*, const device uchar*,
+    const device uchar*, const device uchar*, const device uchar*,
+    device bfloat*, constant MgWcodecGemmParams&, constant uint&, uint, uint, uint, uint);
+
+template [[host_name("mg_wcodec_blk64_gate_up_act_fc_m8")]] [[kernel]]
+void mg_wcodec_blk64_gate_up_act_fc_t<8>(
+    const device bfloat*, const device uchar*, const device uchar*, const device uchar*,
+    const device uchar*, const device uchar*, const device uchar*,
+    device bfloat*, constant MgWcodecGemmParams&, constant uint&, uint, uint, uint, uint);
 
 // 11c. Function-Constant-Specialized Zero-TG-Barrier KS=4 Metal 4 MPP NAX GEMM (M >= 5, K % 64 == 0).
 template <int TSM, int SN, int KS>

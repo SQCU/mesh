@@ -1097,8 +1097,8 @@ def derive_local_linear_cost(
     gemv_m_reg_cap = max(
         1,
         min(
-            8 if node.backend == "cuda_sm120" else 4,
-            cu.max_regs_per_thread_for(4, 2) // 24,
+            8,
+            cu.max_regs_per_thread_for(4, 2) // 16,
         ),
     )
     for cand_op, use_mma, unpack_ops, tile_m in candidates:
@@ -1112,12 +1112,19 @@ def derive_local_linear_cost(
             padded_flops = 2.0 * float(m_padded) * float(n) * float(k)
             peak_tf = node.mma_tflops(cand_op)
             t_mma_us = (padded_flops / (peak_tf * 1e12)) * 1e6
-            t_mem_cand = t_mem_us
+            # Occupancy derating when NAX TSN=32 spawns fewer than 2 TGs/CU (e.g. N=2304 -> 72 TGs < 80 CUs).
+            nax_tgs = max(1, (n + 31) // 32) * max(1, (m + tile_m - 1) // tile_m)
+            occ_eff = min(1.0, float(nax_tgs) / max(1.0, float(node.total_cus) * 2.0))
+            eff_bw_mma = eff_bw_gbs_mem * max(0.35, occ_eff)
+            t_mem_cand = (total_phys_bytes / (eff_bw_mma * 1e9)) * 1e6
         else:
             # Exceeding live-accumulator register capacity forces extra weight passes.
             weight_passes = (m + gemv_m_reg_cap - 1) // gemv_m_reg_cap
             gemv_phys_bytes = w_bytes * float(weight_passes) + a_bytes + o_bytes
-            t_mem_cand = (gemv_phys_bytes / (eff_bw_gbs_mem * 1e9)) * 1e6
+            gemv_tgs = max(1, (n + 3) // 4)
+            occ_eff = min(1.0, float(gemv_tgs) / max(1.0, float(node.total_cus) * 2.0))
+            eff_bw_gemv = eff_bw_gbs_mem * max(0.35, occ_eff)
+            t_mem_cand = (gemv_phys_bytes / (eff_bw_gemv * 1e9)) * 1e6
             t_mma_us = (flops / (node.alu_f32_tflops * 1e12)) * 1e6
 
         body = max(t_mem_cand, t_unpack_us, t_mma_us)

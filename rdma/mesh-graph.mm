@@ -3565,8 +3565,8 @@ static id<MTLComputePipelineState> get_pso(mesh_graph *g, id<MTLLibrary> lib, co
 }
 
 static id<MTLComputePipelineState> get_wcodec_blk64_pso(
-    mesh_graph *g, bool is_nax, uint32_t tsm, const MgCodecDesc &d) {
-  const uint32_t key_u = d.pso_key(is_nax ? 1u : 0u, tsm);
+    mesh_graph *g, uint32_t variant, uint32_t tsm, const MgCodecDesc &d) {
+  const uint32_t key_u = d.pso_key(variant, tsm);
   const std::string key = "__fc_blk64_" + std::to_string(key_u);
   auto it = g->psos.find(key);
   if (it != g->psos.end()) return it->second;
@@ -3584,8 +3584,18 @@ static id<MTLComputePipelineState> get_wcodec_blk64_pso(
   [fcv setConstantValue:&v2 type:MTLDataTypeUInt atIndex:2];
   [fcv setConstantValue:&v3 type:MTLDataTypeUInt atIndex:3];
   [fcv setConstantValue:&v4 type:MTLDataTypeUInt atIndex:4];
-  NSString *fname = is_nax ? (tsm == 32u ? @"mg_wcodec_blk64_nax_fc_32" : @"mg_wcodec_blk64_nax_fc_16")
-                           : @"mg_wcodec_blk64_gemv_fc";
+  NSString *fname = nil;
+  if (variant == 1u) {
+    fname = (tsm == 32u) ? @"mg_wcodec_blk64_nax_fc_32" : @"mg_wcodec_blk64_nax_fc_16";
+  } else if (variant == 2u) {
+    fname = @"mg_wcodec_blk64_gemv_fc_m8";
+  } else if (variant == 3u) {
+    fname = @"mg_wcodec_blk64_gate_up_act_fc";
+  } else if (variant == 4u) {
+    fname = @"mg_wcodec_blk64_gate_up_act_fc_m8";
+  } else {
+    fname = @"mg_wcodec_blk64_gemv_fc";
+  }
   NSError *err = nil;
   id<MTLFunction> fn = [g->lib_wcodec newFunctionWithName:fname constantValues:fcv error:&err];
   if (!fn) {
@@ -6401,8 +6411,9 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           break;
         }
 
-        // Fast-path 2d & 3d: Compositional Function-Constant Block-64 GEMV (M<=4) &
-        // zero-barrier KS=4 MPP NAX (M>=5) for ALL (Atom x ScaleFmt x Basis x SparseK x LutKind)!
+        // Fast-path 2d & 3d: Compositional Function-Constant Block-64 GEMV (M<=8),
+        // Fused Gate+Up+Act (M<=8), & zero-barrier KS=4 MPP NAX (M>=9) for ALL
+        // (Atom x ScaleFmt x Basis x SparseK x LutKind)!
         const MgCodecDesc cdesc = mg_codec_desc_decode(codec, op.u[6]);
         const bool is_desc_mode = (codec & MG_CODEC_DESC_MAGIC) != 0u;
         const bool is_blk64_atom = (cdesc.atom <= MG_ATOM_INT4_ASYM_ZP);
@@ -6410,13 +6421,17 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             (codec == MG_CODEC_HAD_INT4 || codec == MG_CODEC_SEL2_HAD_INT4 ||
              codec == MG_CODEC_HAD_INT6 || codec == MG_CODEC_SEL2_HAD_INT6 ||
              codec == MG_CODEC_HAD_INT8 || codec == MG_CODEC_LUT4_16);
+        const bool is_nvfp4_mxfp8_m58 =
+            ((codec == MG_CODEC_NVFP4 && op.in[3] >= 0) || codec == MG_CODEC_MXFP8) &&
+            M >= 5u && M <= 8u && (K % 64u == 0u);
         const uint32_t sg_hint = (op.u[6] >> 8u) & 15u;
         const bool compiler_exec = (op.u[6] & 0x1000u) != 0u;
         const uint32_t tsm_hint = (op.u[6] >> 13u) & 3u;
         const bool need_inline_rot = (cdesc.basis != MG_BASIS_IDENTITY) && !skip_fwd_fwht;
         const bool can_blk64_fc =
             is_blk64_atom && (K % 64u == 0u) && x_dt == 0u && out_dt == 0u &&
-            (is_desc_mode || (is_blk64_legacy && skip_fwd_fwht));
+            (is_desc_mode || (is_blk64_legacy && skip_fwd_fwht) || is_nvfp4_mxfp8_m58 ||
+             (act_mode != 0u && M <= 8u && (codec == MG_CODEC_NVFP4 || codec == MG_CODEC_MXFP8)));
         if (can_blk64_fc) {
           id<MTLBuffer> x_use = bx.mtl;
           NSUInteger x_use_off = bx.off;
@@ -6439,10 +6454,31 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               x_use_off = rot_off;
             }
           }
-          const bool use_gemv = compiler_exec ? (exec_cd == MG_EXEC_SIMD_GEMV && M <= 4u) : (M <= 4u);
+          const uint32_t sg_tg = (sg_hint == 1u || sg_hint == 2u || sg_hint == 4u) ? sg_hint : 4u;
+          if (act_mode != 0u && M <= 8u) {
+            const BufSlot &bwu = g->bufs[op.in[4]];
+            const BufSlot &bsu = (op.in[5] >= 0 ? g->bufs[op.in[5]] : bwu);
+            const BufSlot &bmu = (op.in[6] >= 0 ? g->bufs[op.in[6]] : bwu);
+            const uint32_t var = (M <= 4u) ? 3u : 4u;
+            [enc setComputePipelineState:get_wcodec_blk64_pso(g, var, 16u, cdesc)];
+            [enc setBuffer:x_use offset:x_use_off atIndex:0];
+            [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
+            [enc setBuffer:bs.mtl offset:bs.off atIndex:2];
+            [enc setBuffer:bm.mtl offset:bm.off atIndex:3];
+            [enc setBuffer:bwu.mtl offset:bwu.off atIndex:4];
+            [enc setBuffer:bsu.mtl offset:bsu.off atIndex:5];
+            [enc setBuffer:bmu.mtl offset:bmu.off atIndex:6];
+            [enc setBuffer:by.mtl offset:by.off atIndex:7];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:8];
+            [enc setBytes:&act_mode length:sizeof(act_mode) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake((N + sg_tg - 1u) / sg_tg, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(sg_tg * 32u, 1, 1)];
+            break;
+          }
+          const bool use_gemv = compiler_exec ? (exec_cd == MG_EXEC_SIMD_GEMV && M <= 8u) : (M <= 8u);
           if (use_gemv) {
-            const uint32_t sg_tg = (sg_hint == 1u || sg_hint == 2u || sg_hint == 4u) ? sg_hint : 4u;
-            [enc setComputePipelineState:get_wcodec_blk64_pso(g, false, 16u, cdesc)];
+            const uint32_t var = (M <= 4u) ? 0u : 2u;
+            [enc setComputePipelineState:get_wcodec_blk64_pso(g, var, 16u, cdesc)];
             [enc setBuffer:x_use offset:x_use_off atIndex:0];
             [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
             [enc setBuffer:bs.mtl offset:bs.off atIndex:2];
@@ -6453,7 +6489,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                 threadsPerThreadgroup:MTLSizeMake(sg_tg * 32u, 1, 1)];
           } else {
             const uint32_t tsm = (tsm_hint == 1u) ? 16u : ((tsm_hint == 2u) ? 32u : ((M <= 16u) ? 16u : 32u));
-            [enc setComputePipelineState:get_wcodec_blk64_pso(g, true, tsm, cdesc)];
+            [enc setComputePipelineState:get_wcodec_blk64_pso(g, 1u, tsm, cdesc)];
             [enc setBuffer:x_use offset:x_use_off atIndex:0];
             [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
             [enc setBuffer:bs.mtl offset:bs.off atIndex:2];
@@ -6625,6 +6661,18 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                               mid_c == MG_CODEC_HAD_INT8 || mid_c == MG_CODEC_LUT4_16);
         const bool hp_f32 = (op.dtype == MG_DTYPE_F32) || ((op.u[7] & 0x100u) != 0u);
         const uint32_t walsh_row = (op.u[7] >> 16u) & 63u;
+        if (op.in[1] < 0 && K_mid == 0u && K_hp == 0u && K_bulk == K &&
+            bulk_had && op.dtype == MG_DTYPE_BF16 && (K % 64u == 0u)) {
+          const uint32_t rcfg[3] = {M, K, walsh_row};
+          [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_rot_x_bf16")];
+          [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+          [enc setBuffer:bo0.mtl offset:bo0.off atIndex:1];
+          [enc setBytes:rcfg length:sizeof(rcfg) atIndex:2];
+          const uint32_t n_kb = K >> 6u;
+          [enc dispatchThreadgroups:MTLSizeMake((n_kb + 3u) / 4u, M, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          break;
+        }
         mg_block_split_params bp{};
         bp.M = M;
         bp.K = K;

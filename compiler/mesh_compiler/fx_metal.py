@@ -1004,8 +1004,8 @@ class WCodecCompiledLinear(torch.nn.Module):
             self.bias.data.copy_(bias.to(torch.bfloat16))
 
     @torch.no_grad()
-    def load_bf16(self, w: torch.Tensor) -> None:
-        self.load_weights(w)
+    def load_bf16(self, w: torch.Tensor, *, hessian_64: torch.Tensor | None = None) -> None:
+        self.load_weights(w, hessian_64=hessian_64)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = torch.ops.mesh.wcodec_linear(
@@ -1164,17 +1164,27 @@ class CompiledCodecLinear(torch.nn.Module):
             self.v_res.data.copy_(v_r)
             self.base_mod.load_weights(w_f - (u_r.float() @ v_r.float()), hessian_64=hessian_64)
         elif self.kind == "block_split":
-            w_p = w_f[:, self.perm.to(device=w_f.device, dtype=torch.long)].contiguous()
+            perm_l = self.perm.to(device=w_f.device, dtype=torch.long)
+            w_p = w_f[:, perm_l].contiguous()
+            h_diag_p: torch.Tensor | None = None
+            if hessian_64 is not None and hessian_64.ndim == 3 and (self.in_features % 64) == 0:
+                h_d = hessian_64.detach().to(device=w_f.device, dtype=torch.float32).diagonal(dim1=-2, dim2=-1).reshape(-1)
+                if h_d.numel() == self.in_features:
+                    h_diag_p = h_d[perm_l]
             cursor = 0
             for width, smod in zip(self.stratum_widths, self.strata_mods):
-                smod.load_weights(w_p[:, cursor : cursor + width].contiguous())
+                h_seg = None
+                if h_diag_p is not None and (width % 64) == 0:
+                    hd_blk = h_diag_p[cursor : cursor + width].reshape(width // 64, 64)
+                    h_seg = torch.diag_embed(hd_blk)
+                smod.load_weights(w_p[:, cursor : cursor + width].contiguous(), hessian_64=h_seg)
                 cursor += width
         if bias is not None and self.bias is not None:
             self.bias.data.copy_(bias.to(torch.bfloat16))
 
     @torch.no_grad()
-    def load_bf16(self, w: torch.Tensor) -> None:
-        self.load_weights(w)
+    def load_bf16(self, w: torch.Tensor, *, hessian_64: torch.Tensor | None = None) -> None:
+        self.load_weights(w, hessian_64=hessian_64)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.kind == "descriptor":
@@ -1278,8 +1288,8 @@ class CompiledResidualLinear(torch.nn.Module):
             self.bias.data.copy_(bias.to(torch.bfloat16))
 
     @torch.no_grad()
-    def load_bf16(self, w: torch.Tensor) -> None:
-        self.load_weights(w)
+    def load_bf16(self, w: torch.Tensor, *, hessian_64: torch.Tensor | None = None) -> None:
+        self.load_weights(w, hessian_64=hessian_64)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = torch.ops.mesh.residual_codec_linear(
@@ -3994,23 +4004,20 @@ def _lower_fx_to_ir_internal(
                 _emit_crossing_tail(node.name, yv, M, N, u1)
                 continue
 
-            # Fused NVFP4 Gate+Up GeGLU/SwiGLU for small-M SIMD-GEMV regime (derived from target NodeArch crossover):
-            from .hardware_model import get_node_arch
-            _target_arch = get_node_arch(node_arch if node_arch is not None else hardware)
-            _nvfp4_gemv_cap = max(
-                1,
-                derive_gemv_mma_crossover_m(
-                    _target_arch,
-                    STORAGE_CODEC_STRUCTURES[StorageCodec.NVFP4],
-                    N,
-                    K,
-                )
-                - 1,
+            # Fused Compositional Gate+Up GeGLU/SwiGLU for small-M (M<=8) SIMD-GEMV regime:
+            # supports ANY matching CodecDescriptor (blk64 FC) as well as legacy NVFP4/MXFP8.
+            from .codec_algebra import AtomId
+            _is_fc_gate_up_ok = (
+                int(_cd_b3.atom) <= int(AtomId.INT4_ASYM_ZP)
+                and (K % 64 == 0)
+                and M <= 8
+            ) or (
+                int(codec_id) == int(StorageCodec.NVFP4)
+                and (K % 16 == 0)
+                and M <= 4
             )
             if (
-                int(codec_id) == int(StorageCodec.NVFP4)
-                and M <= min(4, _nvfp4_gemv_cap)
-                and (K % 16 == 0)
+                _is_fc_gate_up_ok
                 and acc_n is None
                 and float(softcap) == 0.0
                 and yv.mg_dtype == MG_DTYPE_BF16
@@ -4028,18 +4035,24 @@ def _lower_fx_to_ir_internal(
                         other_u = _unwrap_cast(other)
                         if isinstance(other_u, fx.Node) and _is_op(other_u, "mesh::wcodec_linear"):
                             (ox_n, owp_n, ows_n, owm_n, ocodec_id, _oec, on_out, ok_in, oacc_n, osc) = other_u.args[:10]
+                            odepth_idx = int(other_u.args[10]) if len(other_u.args) > 10 else int(other_u.kwargs.get("depth_idx", 0))
+                            _ocd = CodecDescriptor.from_legacy(int(ocodec_id), odepth_idx)
                             if (
                                 resolve(ox_n) == resolve(x_n)
-                                and int(ocodec_id) == int(StorageCodec.NVFP4)
+                                and _ocd == _cd_b3
                                 and int(on_out) == N
                                 and int(ok_in) == K
                                 and oacc_n is None
                                 and float(osc) == 0.0
                             ):
-                                for cn in (u1, act_node, _single_user_chain(act_node), other, other_u, after_act):
+                                out_node = after_act
+                                post_cast = _single_user_chain(after_act)
+                                if post_cast is not None and _is_cast_op(post_cast) and ensure_val(post_cast).mg_dtype == MG_DTYPE_BF16:
+                                    out_node = post_cast
+                                for cn in (u1, act_node, _single_user_chain(act_node), other, other_u, after_act, out_node):
                                     if isinstance(cn, fx.Node) and cn is not node:
                                         consumed.add(cn)
-                                ov = ensure_val(after_act)
+                                ov = ensure_val(out_node)
                                 ops.append(IRNode(
                                     MG_OP_WCODEC_LINEAR, ov.mg_dtype,
                                     inputs=[
@@ -4047,10 +4060,10 @@ def _lower_fx_to_ir_internal(
                                         resolve(wp_n), resolve_opt(ws_n), resolve_opt(wm_n),
                                         resolve(owp_n), resolve_opt(ows_n), resolve_opt(owm_n),
                                     ],
-                                    outputs=[after_act.name],
+                                    outputs=[out_node.name],
                                     u=[M, N, K, int(codec_id), int(exec_cd), 0, act_mode << 2, 0],
                                     f=[0.0, 0.0, 0.0, 0.0],
-                                    attrs={"codec": StorageCodec.NVFP4},
+                                    attrs=dict(_b3_attrs),
                                 ))
                                 continue
 
@@ -5702,8 +5715,12 @@ def compile_compressed_module(
             continue
         w_stack = torch.cat([lin_by_name[ln].weight.detach().float() for ln in valid], dim=0)
         a_max = act_scales[valid[0]].detach().float().reshape(k_norm)
-        alpha = float(extract_codec_pack_spec(asgn_by_name[valid[0]].expr)["gauge_alpha"])
-        d_vec, _ = solve_diagonal_gauge(w_stack, a_max, alpha=alpha)
+        h_ref = (calib_hessians or {}).get(valid[0])
+        from .codec_optimizer import solve_optimal_diagonal_gauge
+        ps0 = extract_codec_pack_spec(asgn_by_name[valid[0]].expr)
+        d_vec, _ = solve_optimal_diagonal_gauge(
+            w_stack, a_max, hessian_64=h_ref, desc=ps0.get("codec_desc")
+        )
         with torch.no_grad():
             nw = norm_mod.weight.detach().float()
             norm_mod.weight.data.copy_((nw / d_vec.to(nw.device)).to(norm_mod.weight.dtype))
