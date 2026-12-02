@@ -1,5 +1,12 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
+  "lowering_policy": {
+    "default_backend": "air",
+    "dominant_substitute_for": ["mps", "msl"],
+    "prefer_air_in_all_contexts": true,
+    "fallback_backend": "msl",
+    "env_override": "MESH_LOWERING_BACKEND"
+  },
   "fallback": "msl",
   "capabilities": {
     "27.0:26A425:apple_m5_ultra": {
@@ -18,9 +25,12 @@
           "i4": 536870916,
           "i8": 536870920,
           "i32": 536870944,
+          "f32": 268435488,
           "bf16": -1879048176
         },
         "tensor_dtype_codes": {
+          "f32": 0,
+          "f16": 1,
           "bf16": 2,
           "i8": 3,
           "i32": 7,
@@ -30,6 +40,8 @@
           "nax_i8_i8_fullk": true,
           "nax_i8_i4_hw_fullk": true,
           "nax_i8_tg_i8": true,
+          "nax_b16_b16_fullk": true,
+          "nax_b16_tg_b16": true,
           "coop_load_dv_b16": true,
           "coop_store_dv_b16": true,
           "air_opt_o3": true
@@ -37,15 +49,26 @@
       },
       "tile_policy": {
         "i8": [
-          { "max_m": 127, "bm": 32, "bn": 64, "nsg": 2 },
+          { "max_m": 128, "bm": 32, "bn": 64, "nsg": 2 },
           { "max_m": 383, "bm": 64, "bn": 64, "nsg": 4 },
           { "max_m": 2147483647, "bm": 128, "bn": 64, "nsg": 4 }
         ],
         "i4_hw": [
-          { "max_m": 127, "bm": 32, "bn": 64, "nsg": 2 },
+          { "max_m": 128, "bm": 32, "bn": 64, "nsg": 2 },
+          { "max_m": 2147483647, "bm": 64, "bn": 64, "nsg": 4 }
+        ],
+        "i4_fc": [
           { "max_m": 2147483647, "bm": 64, "bn": 64, "nsg": 4 }
         ],
         "i6_fc": [
+          { "max_m": 2147483647, "bm": 64, "bn": 64, "nsg": 4 }
+        ],
+        "bf16": [
+          { "max_m": 128, "bm": 32, "bn": 64, "nsg": 2 },
+          { "max_m": 383, "bm": 64, "bn": 64, "nsg": 4 },
+          { "max_m": 2147483647, "bm": 128, "bn": 64, "nsg": 4 }
+        ],
+        "bf16_db64": [
           { "max_m": 2147483647, "bm": 64, "bn": 64, "nsg": 4 }
         ]
       }

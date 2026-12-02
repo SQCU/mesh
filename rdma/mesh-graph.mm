@@ -3351,6 +3351,7 @@ struct mesh_graph {
   id<MTLLibrary> lib_kvcodec = nil;
   id<MTLLibrary> lib_air = nil;
   std::unordered_map<std::string, id<MTLComputePipelineState>> psos;
+  std::unordered_map<std::string, id<MTLComputePipelineState>> air_psos;
   std::unordered_map<std::string, bool> air_miss;
 
   id<MTLBuffer> table_buf = nil;
@@ -3420,6 +3421,7 @@ struct SharedMetalCtx {
   id<MTLLibrary> lib_kvcodec = nil;
   id<MTLLibrary> lib_air = nil;
   std::unordered_map<std::string, id<MTLComputePipelineState>> psos;
+  std::unordered_map<std::string, id<MTLComputePipelineState>> air_psos;
   std::unordered_map<std::string, bool> air_miss;
   id<MTLBuffer> transient_buf = nil;
   size_t transient_bytes = 0;
@@ -3558,35 +3560,21 @@ static bool init_shared_metal(SharedMetalCtx &sc) {
 
 static id<MTLComputePipelineState> try_get_air_pso(mesh_graph *g, const std::string &name) {
   if (!g || !g->lib_air) return nil;
-  auto it = g->psos.find(name);
-  if (it != g->psos.end()) return it->second;
+  auto it = g->air_psos.find(name);
+  if (it != g->air_psos.end()) return it->second;
   if (g->air_miss.find(name) != g->air_miss.end()) return nil;
-  SharedMetalCtx &sc = shared_metal();
-  std::lock_guard<std::mutex> lk(sc.mu);
-  auto sit = sc.psos.find(name);
-  if (sit != sc.psos.end()) {
-    g->psos[name] = sit->second;
-    return sit->second;
-  }
-  if (sc.air_miss.find(name) != sc.air_miss.end()) {
-    g->air_miss[name] = true;
-    return nil;
-  }
   id<MTLFunction> fn = [g->lib_air newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
   if (!fn) {
-    sc.air_miss[name] = true;
     g->air_miss[name] = true;
     return nil;
   }
   NSError *err = nil;
   id<MTLComputePipelineState> pso = [g->dev newComputePipelineStateWithFunction:fn error:&err];
   if (!pso) {
-    sc.air_miss[name] = true;
     g->air_miss[name] = true;
     return nil;
   }
-  sc.psos[name] = pso;
-  g->psos[name] = pso;
+  g->air_psos[name] = pso;
   return pso;
 }
 
@@ -4145,6 +4133,30 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
   const NSUInteger done_off = do_pub ? (static_cast<NSUInteger>(op.u[3] & 63u) * 64u) : 0;
 
   if (op.dtype == MG_DTYPE_BF16) {
+    if (!do_pub && g->lib_air && M >= 32u && (K % 64u == 0u)) {
+      struct AirCand { uint32_t bm, bn, ntg; };
+      AirCand cands[3];
+      if (M >= 512u) { cands[0] = {128u, 64u, 128u}; cands[1] = {64u, 64u, 128u}; cands[2] = {32u, 64u, 64u}; }
+      else if (M > 128u) { cands[0] = {64u, 64u, 128u}; cands[1] = {32u, 64u, 64u}; cands[2] = {128u, 64u, 128u}; }
+      else { cands[0] = {32u, 64u, 64u}; cands[1] = {64u, 64u, 128u}; cands[2] = {128u, 64u, 128u}; }
+      for (int ci = 0; ci < 3; ++ci) {
+        if ((M % cands[ci].bm) == 0u && (N % cands[ci].bn) == 0u) {
+          std::string kn = "air_bf16_" + std::to_string(cands[ci].bm) + "x" +
+                           std::to_string(cands[ci].bn) + "_" + std::to_string(K) + "x" +
+                           std::to_string(N) + "_a0";
+          id<MTLComputePipelineState> air_pso = try_get_air_pso(g, kn);
+          if (air_pso) {
+            [enc setComputePipelineState:air_pso];
+            [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+            [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
+            [enc setBuffer:by.mtl offset:by.off atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(M / cands[ci].bm, N / cands[ci].bn, 1)
+                threadsPerThreadgroup:MTLSizeMake(cands[ci].ntg, 1, 1)];
+            return;
+          }
+        }
+      }
+    }
     // 0. Small K <= 64 (e.g. loop controller gain/forget [D, 64]): sub-warp k_lanes=8, 100% lane utilization!
     if (!do_pub && M <= 2u && K <= 64u && K >= 8u && (K & 3u) == 0u) {
       id<MTLComputePipelineState> pso = get_pso(g, g->lib_core, "mg_gemv_smallk_bf16");
@@ -4707,6 +4719,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         if ((fwht_flags & 3u) == 3u && op.in[1] < 0 && op.in[2] >= 0 && op.out[1] >= 0 &&
             op.dtype == MG_DTYPE_BF16 && (dim % 64u == 0u)) {
           const uint32_t wrow = (fwht_flags >> 8u) & 63u;
+          const float eps = op.f[0];
           std::string air_kn = "air_rmsnorm_fwht64_qi8_" + std::to_string(dim) +
                                "_w" + std::to_string(wrow);
           id<MTLComputePipelineState> air_pso = try_get_air_pso(g, air_kn);
@@ -4716,6 +4729,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBuffer:bw1.mtl offset:bw1.off atIndex:1];
             [enc setBuffer:bh.mtl offset:bh.off atIndex:2];
             [enc setBuffer:bn.mtl offset:bn.off atIndex:3];
+            [enc setBytes:&eps length:sizeof(eps) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             break;
@@ -4730,7 +4744,6 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           id<MTLBuffer> scr = g->wcodec_scratch;
           const uint32_t rcfg[4] = {rows, dim, wrow, 1u};
           const uint32_t qcfg[4] = {rows, dim, wrow, 0u};
-          const float eps = op.f[0];
           const uint32_t n_sg = std::min<uint32_t>(8u, std::max<uint32_t>(1u, dim >> 6u));
           [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_rmsnorm_fwht64_bf16")];
           [enc setBuffer:bp.mtl offset:bp.off atIndex:0];
@@ -4753,8 +4766,21 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         if ((fwht_flags & 1u) != 0u && op.in[1] < 0 && op.out[1] < 0 &&
             op.dtype == MG_DTYPE_BF16 && (dim % 64u == 0u)) {
           const uint32_t wrow = (fwht_flags >> 8u) & 63u;
-          const uint32_t rcfg[4] = {rows, dim, wrow, (op.in[2] >= 0 ? 1u : 0u)};
           const float eps = op.f[0];
+          if (op.in[2] >= 0 && g->lib_air) {
+            std::string air_kn = "air_rmsnorm_fwht64_bf16_" + std::to_string(dim) + "_w" + std::to_string(wrow);
+            id<MTLComputePipelineState> air_pso = try_get_air_pso(g, air_kn);
+            if (air_pso) {
+              [enc setComputePipelineState:air_pso];
+              [enc setBuffer:bp.mtl offset:bp.off atIndex:0];
+              [enc setBuffer:bw1.mtl offset:bw1.off atIndex:1];
+              [enc setBuffer:bh.mtl offset:bh.off atIndex:2];
+              [enc setBytes:&eps length:sizeof(eps) atIndex:3];
+              [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              break;
+            }
+          }
+          const uint32_t rcfg[4] = {rows, dim, wrow, (op.in[2] >= 0 ? 1u : 0u)};
           const uint32_t n_sg = std::min<uint32_t>(8u, std::max<uint32_t>(1u, dim >> 6u));
           [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_rmsnorm_fwht64_bf16")];
           [enc setBuffer:bp.mtl offset:bp.off atIndex:0];
@@ -4765,6 +4791,21 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(n_sg * 32u, 1, 1)];
           break;
+        }
+        if (fwht_flags == 0u && op.in[1] < 0 && op.in[2] >= 0 && op.out[1] < 0 &&
+            op.dtype == MG_DTYPE_BF16 && (dim % 64u == 0u) && g->lib_air) {
+          std::string air_kn = "air_rmsnorm_bf16_" + std::to_string(dim);
+          id<MTLComputePipelineState> air_pso = try_get_air_pso(g, air_kn);
+          if (air_pso) {
+            const float eps = op.f[0];
+            [enc setComputePipelineState:air_pso];
+            [enc setBuffer:bp.mtl offset:bp.off atIndex:0];
+            [enc setBuffer:bw1.mtl offset:bw1.off atIndex:1];
+            [enc setBuffer:bh.mtl offset:bh.off atIndex:2];
+            [enc setBytes:&eps length:sizeof(eps) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            break;
+          }
         }
         const uint32_t twice = (op.out[1] >= 0 && op.in[4] >= 0) ? 1u : 0u;
         const uint32_t scaled = (op.in[3] >= 0) ? 1u : 0u;
@@ -4961,6 +5002,22 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const uint32_t n = op.u[0];
         const uint32_t eu[5] = {n, op.u[1], op.u[2], op.u[3], op.u[4]};
         const float f0 = op.f[0];
+        if (g->lib_air && (n % 4u) == 0u) {
+          std::string air_kn = std::string(op.dtype == MG_DTYPE_F32 ? "air_ew_f32_op" : "air_ew_bf16_op") +
+                               std::to_string(op.u[1]);
+          id<MTLComputePipelineState> air_pso = try_get_air_pso(g, air_kn);
+          if (air_pso) {
+            const uint32_t n4 = n >> 2u;
+            [enc setComputePipelineState:air_pso];
+            [enc setBuffer:ba.mtl offset:ba.off atIndex:0];
+            [enc setBuffer:bb.mtl offset:bb.off atIndex:1];
+            [enc setBuffer:bo.mtl offset:bo.off atIndex:2];
+            [enc setBytes:&f0 length:sizeof(f0) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(n4, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(n4, 256u), 1, 1)];
+            break;
+          }
+        }
         [enc setComputePipelineState:get_pso(g, g->lib_core, op.dtype == MG_DTYPE_F32 ? "mg_elementwise_f32" : "mg_elementwise_bf16")];
         [enc setBuffer:ba.mtl offset:ba.off atIndex:0];
         [enc setBuffer:bb.mtl offset:bb.off atIndex:1];
@@ -5047,6 +5104,20 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
       case MG_OP_CONCAT: {
         const BufSlot &ba = g->bufs[op.in[0]], &bb = g->bufs[op.in[1]], &bo = g->bufs[op.out[0]];
         const uint32_t M = op.u[0], K0 = op.u[1], K1 = op.u[2], Kt = K0 + K1;
+        if (g->lib_air && (K0 % 2u) == 0u && (K1 % 2u) == 0u) {
+          std::string air_kn = "air_concat_2d_bf16_" + std::to_string(K0) + "_" + std::to_string(K1);
+          id<MTLComputePipelineState> air_pso = try_get_air_pso(g, air_kn);
+          if (air_pso) {
+            const uint32_t ht = Kt >> 1u;
+            [enc setComputePipelineState:air_pso];
+            [enc setBuffer:ba.mtl offset:ba.off atIndex:0];
+            [enc setBuffer:bb.mtl offset:bb.off atIndex:1];
+            [enc setBuffer:bo.mtl offset:bo.off atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(ht, M, 1)
+                threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(ht, 256u), 1, 1)];
+            break;
+          }
+        }
         const uint32_t u[3] = {M, K0, K1};
         [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_concat_bf16")];
         [enc setBuffer:ba.mtl offset:ba.off atIndex:0];
@@ -6545,6 +6616,43 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         // Fires when ExecCodomain == MPP_I8, M >= 64, per-row FP32 weight scales (bs.nbytes == N * 4),
         // sparse_k == 0, and atom in {INT4_SYM, INT6_SYM, INT8_SYM}!
         const MgCodecDesc cdesc = mg_codec_desc_decode(codec, op.u[6]);
+        if (g->lib_air && cdesc.atom == MG_ATOM_BF16 && cdesc.sparse_k == 0u &&
+            act_mode == 0u && gp.softcap == 0.0f && x_dt == 0u && out_dt == 0u &&
+            M >= 32u && (K % 64u == 0u)) {
+          const uint32_t acc = gp.accum_out ? 1u : 0u;
+          struct AirCand { uint32_t bm, bn, ntg; };
+          AirCand cands[3];
+          if (M >= 512u) { cands[0] = {128u, 64u, 128u}; cands[1] = {64u, 64u, 128u}; cands[2] = {32u, 64u, 64u}; }
+          else if (M > 128u) { cands[0] = {64u, 64u, 128u}; cands[1] = {32u, 64u, 64u}; cands[2] = {128u, 64u, 128u}; }
+          else { cands[0] = {32u, 64u, 64u}; cands[1] = {64u, 64u, 128u}; cands[2] = {128u, 64u, 128u}; }
+          id<MTLComputePipelineState> air_pso = nil;
+          uint32_t air_bm = 64u, air_bn = 64u, air_ntg = 128u;
+          for (int ci = 0; ci < 3; ++ci) {
+            if ((M % cands[ci].bm) == 0u && (N % cands[ci].bn) == 0u) {
+              std::string kn = "air_bf16_" + std::to_string(cands[ci].bm) + "x" +
+                               std::to_string(cands[ci].bn) + "_" + std::to_string(K) + "x" +
+                               std::to_string(N) + "_a" + std::to_string(acc);
+              air_pso = try_get_air_pso(g, kn);
+              if (air_pso) {
+                air_bm = cands[ci].bm; air_bn = cands[ci].bn; air_ntg = cands[ci].ntg;
+                break;
+              }
+            }
+          }
+          if (air_pso) {
+            [enc setComputePipelineState:air_pso];
+            [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+            [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
+            [enc setBuffer:by.mtl offset:by.off atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(M / air_bm, N / air_bn, 1)
+                threadsPerThreadgroup:MTLSizeMake(air_ntg, 1, 1)];
+            if (do_pub && !is_packed) {
+              if (concurrent) emit_buf_barrier(enc, by.mtl);
+              encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
+            }
+            break;
+          }
+        }
         const bool is_i8_atom =
             (cdesc.atom == MG_ATOM_INT4_SYM || cdesc.atom == MG_ATOM_INT6_SYM || cdesc.atom == MG_ATOM_INT8_SYM);
         const bool is_wscale_per_row = (op.in[2] >= 0 && bs.nbytes == static_cast<size_t>(N) * sizeof(float));
@@ -6583,7 +6691,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           }
           if (i8_ready) {
             if (g->lib_air && gp.softcap == 0.0f && out_dt == 0u &&
-                (cdesc.atom == MG_ATOM_INT8_SYM || cdesc.atom == MG_ATOM_INT6_SYM)) {
+                (cdesc.atom == MG_ATOM_INT8_SYM || cdesc.atom == MG_ATOM_INT6_SYM || cdesc.atom == MG_ATOM_INT4_SYM)) {
               const uint32_t acc = gp.accum_out ? 1u : 0u;
               id<MTLComputePipelineState> air_pso = nil;
               uint32_t air_bm = 64u, air_bn = 64u, air_ntg = 128u;
@@ -6592,7 +6700,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                 AirCand cands[3];
                 if (M >= 512u) {
                   cands[0] = {128u, 64u, 128u}; cands[1] = {64u, 64u, 128u}; cands[2] = {32u, 64u, 64u};
-                } else if (M >= 128u) {
+                } else if (M > 128u) {
                   cands[0] = {64u, 64u, 128u}; cands[1] = {32u, 64u, 64u}; cands[2] = {128u, 64u, 128u};
                 } else {
                   cands[0] = {32u, 64u, 64u}; cands[1] = {64u, 64u, 128u}; cands[2] = {128u, 64u, 128u};
@@ -6611,6 +6719,11 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                 }
               } else if (cdesc.atom == MG_ATOM_INT6_SYM && (M % 64u) == 0u && (N % 64u) == 0u) {
                 std::string kn = "air_i6_fc_64x64_" + std::to_string(K) + "x" +
+                                 std::to_string(N) + "_a" + std::to_string(acc);
+                air_pso = try_get_air_pso(g, kn);
+                air_bm = 64u; air_bn = 64u; air_ntg = 128u;
+              } else if (cdesc.atom == MG_ATOM_INT4_SYM && (M % 64u) == 0u && (N % 64u) == 0u) {
+                std::string kn = "air_i4_fc_64x64_" + std::to_string(K) + "x" +
                                  std::to_string(N) + "_a" + std::to_string(acc);
                 air_pso = try_get_air_pso(g, kn);
                 air_bm = 64u; air_bn = 64u; air_ntg = 128u;
@@ -6737,6 +6850,29 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc dispatchThreadgroups:MTLSizeMake((N + sg_gv - 1u) / sg_gv, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(sg_gv * 32u, 1, 1)];
           } else {
+            if (g->lib_air && gp.softcap == 0.0f && act_mode == 0u && cdesc.sparse_k == 0u &&
+                cdesc.scale_fmt == MG_SCALE_BLK64_FP16 &&
+                (cdesc.atom == MG_ATOM_INT4_SYM || cdesc.atom == MG_ATOM_INT6_SYM || cdesc.atom == MG_ATOM_INT8_SYM) &&
+                (M % 64u) == 0u && (N % 64u) == 0u && (K % 128u) == 0u) {
+              const uint32_t acc = gp.accum_out ? 1u : 0u;
+              std::string kn = "air_bf16_db64_a" + std::to_string(cdesc.atom) + "_64x64_" +
+                               std::to_string(K) + "x" + std::to_string(N) + "_a" + std::to_string(acc);
+              id<MTLComputePipelineState> air_pso = try_get_air_pso(g, kn);
+              if (air_pso) {
+                [enc setComputePipelineState:air_pso];
+                [enc setBuffer:x_use offset:x_use_off atIndex:0];
+                [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
+                [enc setBuffer:bs.mtl offset:bs.off atIndex:2];
+                [enc setBuffer:by.mtl offset:by.off atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(M / 64u, N / 64u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (do_pub && !is_packed) {
+                  if (concurrent) emit_buf_barrier(enc, by.mtl);
+                  encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
+                }
+                break;
+              }
+            }
             const uint32_t tgs_64 = ((M + 63u) / 64u) * ((N + 63u) / 64u);
             const bool use_db64 = (M >= 64u && tgs_64 >= 240u);
             if (use_db64) {
@@ -6926,9 +7062,80 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                               mid_c == MG_CODEC_HAD_INT8 || mid_c == MG_CODEC_LUT4_16);
         const bool hp_f32 = (op.dtype == MG_DTYPE_F32) || ((op.u[7] & 0x100u) != 0u);
         const uint32_t walsh_row = (op.u[7] >> 16u) & 63u;
+        if ((op.u[7] & 8u) != 0u && op.in[1] >= 0 && op.out[0] >= 0 && op.out[1] >= 0 &&
+            (K % 64u == 0u)) {
+          const uint32_t do_rot = (op.u[7] & 4u) ? 1u : 0u;
+          if (g->lib_air) {
+            std::string air_kn = "air_swiglu_fwht64_qi8_" + std::to_string(K) +
+                                 "_r" + std::to_string(do_rot) + "_w" + std::to_string(walsh_row);
+            id<MTLComputePipelineState> air_pso = try_get_air_pso(g, air_kn);
+            if (air_pso) {
+              [enc setComputePipelineState:air_pso];
+              [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+              [enc setBuffer:bperm.mtl offset:bperm.off atIndex:1];
+              [enc setBuffer:bo0.mtl offset:bo0.off atIndex:2];
+              [enc setBuffer:bo1.mtl offset:bo1.off atIndex:3];
+              [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              break;
+            }
+          }
+          // Fallback to MSL: SiLU(gate) -> Mul(up) -> rot_quant_x_i8 via wcodec_scratch
+          const size_t tmp_bytes = ((size_t(M) * size_t(K) * 2u) + 255u) & ~size_t(255u);
+          if (!g->wcodec_scratch || g->wcodec_scratch_bytes < tmp_bytes) {
+            g->wcodec_scratch = [g->dev newBufferWithLength:tmp_bytes
+                                                   options:MTLResourceStorageModeShared];
+            g->wcodec_scratch_bytes = tmp_bytes;
+          }
+          id<MTLBuffer> scr = g->wcodec_scratch;
+          const uint32_t n_el = M * K;
+          const float zf = 0.0f;
+          const uint32_t eu_silu[5] = {n_el, MG_EW_SILU, 0u, 0u, 0u};
+          [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_elementwise_bf16")];
+          [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+          [enc setBuffer:bx.mtl offset:bx.off atIndex:1];
+          [enc setBuffer:scr offset:0 atIndex:2];
+          [enc setBytes:eu_silu length:sizeof(eu_silu) atIndex:3];
+          [enc setBytes:&zf length:sizeof(zf) atIndex:4];
+          [enc dispatchThreads:MTLSizeMake(n_el, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(n_el, 256u), 1, 1)];
+          if (concurrent) emit_buf_barrier(enc, scr);
+          const uint32_t eu_mul[5] = {n_el, MG_EW_MUL, 0u, 0u, 0u};
+          [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_elementwise_bf16")];
+          [enc setBuffer:scr offset:0 atIndex:0];
+          [enc setBuffer:bperm.mtl offset:bperm.off atIndex:1];
+          [enc setBuffer:scr offset:0 atIndex:2];
+          [enc setBytes:eu_mul length:sizeof(eu_mul) atIndex:3];
+          [enc setBytes:&zf length:sizeof(zf) atIndex:4];
+          [enc dispatchThreads:MTLSizeMake(n_el, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(n_el, 256u), 1, 1)];
+          if (concurrent) emit_buf_barrier(enc, scr);
+          const uint32_t qcfg[4] = {M, K, walsh_row, do_rot};
+          const uint32_t n_sg = std::min<uint32_t>(8u, std::max<uint32_t>(1u, K >> 6u));
+          [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_rot_quant_x_i8")];
+          [enc setBuffer:scr offset:0 atIndex:0];
+          [enc setBuffer:bo0.mtl offset:bo0.off atIndex:1];
+          [enc setBuffer:bo1.mtl offset:bo1.off atIndex:2];
+          [enc setBytes:qcfg length:sizeof(qcfg) atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(n_sg * 32u, 1, 1)];
+          break;
+        }
         if ((op.u[7] & 2u) != 0u && op.in[1] < 0 && op.out[0] >= 0 && op.out[1] >= 0 &&
             (K % 64u == 0u)) {
           const uint32_t do_rot = (op.u[7] & 4u) ? 1u : 0u;
+          if (g->lib_air) {
+            std::string air_kn = "air_rot_quant_x_i8_" + std::to_string(K) +
+                                 "_r" + std::to_string(do_rot) + "_w" + std::to_string(walsh_row);
+            id<MTLComputePipelineState> air_pso = try_get_air_pso(g, air_kn);
+            if (air_pso) {
+              [enc setComputePipelineState:air_pso];
+              [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+              [enc setBuffer:bo0.mtl offset:bo0.off atIndex:1];
+              [enc setBuffer:bo1.mtl offset:bo1.off atIndex:2];
+              [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              break;
+            }
+          }
           const uint32_t qcfg[4] = {M, K, walsh_row, do_rot};
           const uint32_t n_sg = std::min<uint32_t>(8u, std::max<uint32_t>(1u, K >> 6u));
           [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_rot_quant_x_i8")];
@@ -6942,6 +7149,19 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         }
         if (op.in[1] < 0 && K_mid == 0u && K_hp == 0u && K_bulk == K &&
             bulk_had && op.dtype == MG_DTYPE_BF16 && (K % 64u == 0u)) {
+          if (g->lib_air) {
+            std::string air_kn = "air_rot_x_bf16_" + std::to_string(K) + "_w" + std::to_string(walsh_row);
+            id<MTLComputePipelineState> air_pso = try_get_air_pso(g, air_kn);
+            if (air_pso) {
+              [enc setComputePipelineState:air_pso];
+              [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+              [enc setBuffer:bo0.mtl offset:bo0.off atIndex:1];
+              const uint32_t n_kb = K >> 6u;
+              [enc dispatchThreadgroups:MTLSizeMake((n_kb + 3u) / 4u, M, 1)
+                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+              break;
+            }
+          }
           const uint32_t rcfg[3] = {M, K, walsh_row};
           [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_rot_x_bf16")];
           [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
@@ -8674,6 +8894,8 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       if (op.in[11] >= 0) op_add_rw(g, rw, op.in[11]);
       break;
     case MG_OP_BLOCK_SPLIT_PACK:
+      if ((op.u[7] & 8u) != 0u && !g->lib_air) rw.uses_wcodec_scratch = true;
+      break;
     case MG_OP_ACT_WIRE_CODEC:
     case MG_OP_WIRE_TO_WCODEC_ACT:
     case MG_OP_ATTN_RES_MIX:
@@ -11340,6 +11562,25 @@ void mesh_ctrl_bcast_destroy(mesh_ctrl_bcast_t *b) {
     }
   }
   delete b;
+}
+
+int mesh_graph_load_air_metallib(mesh_graph_t *g, const void *data, size_t nbytes) {
+  if (!g || !g->dev || !data || nbytes == 0u) return -EINVAL;
+  @autoreleasepool {
+    dispatch_data_t dd = dispatch_data_create(
+        data, nbytes, dispatch_get_main_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NSError *err = nil;
+    id<MTLLibrary> lib = [g->dev newLibraryWithData:dd error:&err];
+    if (!lib) {
+      fprintf(stderr, "mesh-graph: mesh_graph_load_air_metallib failed: %s\n",
+              err ? err.localizedDescription.UTF8String : "unknown");
+      return -EIO;
+    }
+    g->lib_air = lib;
+    g->air_psos.clear();
+    g->air_miss.clear();
+    return 0;
+  }
 }
 
 } // extern "C"

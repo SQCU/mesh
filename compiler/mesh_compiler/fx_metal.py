@@ -3085,6 +3085,11 @@ class FXCompileStats:
     page_table_base_bytes: int = 0
     secondary_scratch_bytes: int = 0
     recurrent_codec_certificate: dict[str, Any] | None = None
+    lowering_backend: str = "msl"
+    air_capability_key: str = ""
+    air_kernels_compiled: int = 0
+    air_ops_covered: int = 0
+    air_compile_ms: float = 0.0
 
 
 class CompiledFXMetal:
@@ -5160,6 +5165,7 @@ def _emit_compiled_metal_from_ir(
     absorb_kv_buffers: tuple[str, ...] = (),
     page_table_reserve_bytes: int = 0,
     concurrent_with: tuple[CompiledFXMetal, ...] = (),
+    lowering_backend: str | None = None,
 ) -> CompiledFXMetal:
     """Emit a native Metal command-buffer graph (`CompiledFXMetal`) from an optimized `MeshIRGraph`."""
     vals = ir_graph.values
@@ -5436,6 +5442,25 @@ def _emit_compiled_metal_from_ir(
         "boundary_masks": boundary_masks,
     }
 
+    from .air_emitter import lower_mesh_ir_to_air
+    from .air_target import resolve_lowering_backend
+
+    eff_backend = resolve_lowering_backend(lowering_backend)
+    air_artifact = None
+    if eff_backend == "air":
+        try:
+            air_artifact = lower_mesh_ir_to_air(ir_graph)
+            if air_artifact is not None:
+                rc_air = lib.mesh_graph_load_air_metallib(
+                    handle,
+                    air_artifact.metallib_bytes,
+                    len(air_artifact.metallib_bytes),
+                )
+                if rc_air != 0:
+                    air_artifact = None
+        except Exception:
+            air_artifact = None
+
     rc = lib.mesh_graph_compile(handle)
     if rc != 0:
         lib.mesh_graph_destroy(handle)
@@ -5464,6 +5489,11 @@ def _emit_compiled_metal_from_ir(
         page_table_base_bytes=pt_base_bytes,
         secondary_scratch_bytes=sec_scratch_bytes,
         recurrent_codec_certificate=ir_graph.metadata.get("recurrent_codec_certificate"),
+        lowering_backend="air" if air_artifact is not None else "msl",
+        air_capability_key=air_artifact.capability.key if air_artifact is not None else "",
+        air_kernels_compiled=len(air_artifact.kernels) if air_artifact is not None else 0,
+        air_ops_covered=air_artifact.ops_covered if air_artifact is not None else 0,
+        air_compile_ms=air_artifact.compile_ms if air_artifact is not None else 0.0,
     )
     return CompiledFXMetal(
         lib,
@@ -5504,6 +5534,7 @@ def compile_fx_to_metal(
     absorb_kv_buffers: tuple[str, ...] = (),
     page_table_reserve_bytes: int = 0,
     concurrent_with: tuple[CompiledFXMetal, ...] = (),
+    lowering_backend: str | None = None,
 ) -> CompiledFXMetal:
     """Compile a torch.export.ExportedProgram end-to-end into ONE single native Metal command buffer."""
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
@@ -5575,6 +5606,7 @@ def compile_fx_to_metal(
         absorb_kv_buffers=absorb_kv_buffers,
         page_table_reserve_bytes=page_table_reserve_bytes,
         concurrent_with=concurrent_with,
+        lowering_backend=lowering_backend,
     )
 
 

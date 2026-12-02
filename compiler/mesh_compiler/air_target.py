@@ -1,9 +1,13 @@
-"""OS-version & Apple-Silicon capability resolver for direct Apple AIR lowering.
+"""OS-version & Apple-Silicon capability resolver for dominant direct AIR lowering.
 
-Resolves an exact compute capability record from ``etc/air-capabilities.json``
-keyed by ``(os_product_version, os_build_version, apple_silicon_capability)``.
-Unprofiled OS builds or GPU families return ``None`` so callers fall back
-transparently to the MSL frontend without withholding any capability.
+Resolves the fleet lowering policy and exact compute capability record from
+``etc/air-capabilities.json`` keyed by ``(os_product_version, os_build_version,
+apple_silicon_capability)``.
+
+Direct Apple AIR lowering is configured as the dominant substitute for MPS/MSL
+lowering across all contexts (``lowering_policy.default_backend = "air"``),
+while preserving an explicit configuration override (``MESH_LOWERING_BACKEND``)
+and automatic fallback to MSL on unprofiled OS builds or hardware.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -21,6 +26,15 @@ from typing import Any, Dict, List, Optional, Tuple
 DEFAULT_CAPABILITIES_PATH = (
     Path(__file__).resolve().parents[2] / "etc" / "air-capabilities.json"
 )
+
+
+@dataclass(frozen=True)
+class LoweringPolicy:
+    default_backend: str
+    dominant_substitute_for: Tuple[str, ...]
+    prefer_air_in_all_contexts: bool
+    fallback_backend: str
+    env_override: str
 
 
 @dataclass(frozen=True)
@@ -64,6 +78,7 @@ class AirCapability:
         return 64, 64, 4
 
 
+@lru_cache(maxsize=1)
 def detect_host_identity() -> Tuple[str, str, str]:
     """Return (os_product_version, os_build_version, gpu_chipset_name)."""
     prod_ver = ""
@@ -98,6 +113,43 @@ def load_capabilities_db(path: Optional[Path] = None) -> Dict[str, Any]:
     cfg_path = path or DEFAULT_CAPABILITIES_PATH
     with open(cfg_path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def get_lowering_policy(config_path: Optional[Path] = None) -> LoweringPolicy:
+    """Return the configured lowering policy from etc/air-capabilities.json."""
+    db = load_capabilities_db(config_path)
+    pol = db.get("lowering_policy", {})
+    return LoweringPolicy(
+        default_backend=str(pol.get("default_backend", "air")).lower(),
+        dominant_substitute_for=tuple(
+            str(x).lower() for x in pol.get("dominant_substitute_for", ["mps", "msl"])
+        ),
+        prefer_air_in_all_contexts=bool(pol.get("prefer_air_in_all_contexts", True)),
+        fallback_backend=str(pol.get("fallback_backend", db.get("fallback", "msl"))).lower(),
+        env_override=str(pol.get("env_override", "MESH_LOWERING_BACKEND")),
+    )
+
+
+def resolve_lowering_backend(
+    requested: Optional[str] = None,
+    *,
+    config_path: Optional[Path] = None,
+) -> str:
+    """Resolve effective lowering backend ('air' or 'msl').
+
+    Precedence: explicit ``requested`` arg -> ``MESH_LOWERING_BACKEND`` env var
+    -> ``etc/air-capabilities.json`` ``lowering_policy.default_backend`` ('air').
+    """
+    pol = get_lowering_policy(config_path)
+    raw = requested if requested is not None else os.environ.get(pol.env_override)
+    if raw is None or not str(raw).strip():
+        return pol.default_backend
+    val = str(raw).strip().lower()
+    if val in ("air", "direct_air", "direct-air", "auto"):
+        return "air"
+    if val in ("msl", "mps", "legacy"):
+        return "msl"
+    return pol.default_backend
 
 
 def resolve_air_capability(
@@ -149,6 +201,7 @@ def resolve_air_capability(
     )
 
 
+@lru_cache(maxsize=4)
 def find_air_toolchain(developer_dir: Optional[str] = None) -> Optional[AirToolchain]:
     """Locate Apple's air-as, air-opt, metallib, and air-validate binaries."""
     candidates: List[str] = []

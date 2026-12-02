@@ -326,6 +326,7 @@ int  mesh_graph_encode_step(mesh_graph_t *g, void *mtl_cb, void *mtl_enc,
 void mesh_graph_finish_step(mesh_graph_t *g);
 int  mesh_graph_metal_handles(mesh_graph_t *g, void **out_dev, void **out_queue,
                               uint32_t *out_use_concurrent);
+int  mesh_graph_load_air_metallib(mesh_graph_t *g, const void *data, size_t nbytes);
 int  mesh_graph_rank_info(mesh_graph_t *g, int *out_rank, int *out_world_size);
 int  mesh_graph_buf_info(mesh_graph_t *g, int32_t buf_id,
                          void **out_mtl_buf, uint64_t *out_off,

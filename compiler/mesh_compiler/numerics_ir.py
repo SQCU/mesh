@@ -3851,11 +3851,82 @@ class PassHoistOrthoBasisTransforms:
         if dead_q:
             final_nodes = [nd for ni, nd in enumerate(final_nodes) if ni not in dead_q]
 
+        # Fuse MG_OP_ELEMENTWISE(SILU) -> MG_OP_ELEMENTWISE(MUL) -> sole-consumer
+        # hoisted_i8_quant into ONE 1-pass SwiGLU + [FWHT64] + INT8 quantize op (u[7] |= 8)!
+        use_c3: dict[str, int] = {}
+        prod3: dict[str, int] = {}
+        for ni3, nd3 in enumerate(final_nodes):
+            for inp in nd3.inputs:
+                if inp is not None:
+                    use_c3[inp] = use_c3.get(inp, 0) + 1
+            for outp in nd3.outputs:
+                if outp is not None:
+                    prod3[outp] = ni3
+        dead_sw: set[int] = set()
+        fused_swiglu_qi8 = 0
+        for qi, qnd in enumerate(final_nodes):
+            if qnd.kind != MG_OP_BLOCK_SPLIT_PACK or not qnd.attrs.get("hoisted_i8_quant"):
+                continue
+            K_q = int(qnd.u[1])
+            if (K_q % 64) != 0 or K_q > 16384:
+                continue
+            act_nm = qnd.inputs[0] if qnd.inputs else None
+            if act_nm is None or act_nm in persistent or act_nm in aliased or use_c3.get(act_nm, 0) != 1:
+                continue
+            mi = prod3.get(act_nm)
+            if mi is None or mi >= qi or mi in dead_sw:
+                continue
+            mnd = final_nodes[mi]
+            if (
+                mnd.kind != MG_OP_ELEMENTWISE
+                or int(mnd.u[1]) != MG_EW_MUL
+                or mnd.mg_dtype != MG_DTYPE_BF16
+                or len(mnd.inputs) < 2
+                or mnd.inputs[0] is None
+                or mnd.inputs[1] is None
+            ):
+                continue
+            # Match either silu(gate) * up or up * silu(gate)
+            si = None
+            gate_nm = None
+            up_nm = None
+            for cand_idx, other_idx in ((0, 1), (1, 0)):
+                cnm = mnd.inputs[cand_idx]
+                if cnm in persistent or cnm in aliased or use_c3.get(cnm, 0) != 1:
+                    continue
+                ci = prod3.get(cnm)
+                if ci is not None and ci < mi and ci not in dead_sw:
+                    cnd = final_nodes[ci]
+                    if (
+                        cnd.kind == MG_OP_ELEMENTWISE
+                        and int(cnd.u[1]) == MG_EW_SILU
+                        and cnd.mg_dtype == MG_DTYPE_BF16
+                        and cnd.inputs
+                        and cnd.inputs[0] is not None
+                    ):
+                        si = ci
+                        gate_nm = cnd.inputs[0]
+                        up_nm = mnd.inputs[other_idx]
+                        break
+            if si is None or gate_nm is None or up_nm is None:
+                continue
+            qnd.inputs[0] = gate_nm
+            while len(qnd.inputs) < 2:
+                qnd.inputs.append(None)
+            qnd.inputs[1] = up_nm
+            qnd.u[7] = int(qnd.u[7]) | 8
+            qnd.attrs["fused_swiglu_qi8"] = True
+            dead_sw.add(si)
+            dead_sw.add(mi)
+            fused_swiglu_qi8 += 1
+        if dead_sw:
+            final_nodes = [nd for ni, nd in enumerate(final_nodes) if ni not in dead_sw]
+
         graph.nodes = final_nodes
         graph.pass_log.append(
-            f"PassHoistOrthoBasisTransforms(hoisted={hoisted}, cse_reused={reused}, fused_rmsnorm={fused_rms}, i8_hoisted={hoisted_i8}, i8_reused={reused_i8}, fused_rmsnorm_qi8={fused_rms_qi8})"
+            f"PassHoistOrthoBasisTransforms(hoisted={hoisted}, cse_reused={reused}, fused_rmsnorm={fused_rms}, i8_hoisted={hoisted_i8}, i8_reused={reused_i8}, fused_rmsnorm_qi8={fused_rms_qi8}, fused_swiglu_qi8={fused_swiglu_qi8})"
         )
-        return hoisted + hoisted_i8 + fused_rms_qi8
+        return hoisted + hoisted_i8 + fused_rms_qi8 + fused_swiglu_qi8
 
 
 class PassFuseWcodecResidualAdd:
