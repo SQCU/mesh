@@ -1105,19 +1105,23 @@ class CompiledCodecLinear(torch.nn.Module):
 
         if isinstance(cur, BlockSplitSum):
             self.kind = "block_split"
-            perm = (
-                torch.tensor(list(cur.perm_indices), dtype=torch.long)
+            perm_full = (
+                torch.tensor(list(cur.perm_indices), dtype=torch.int32)
                 if cur.perm_indices and len(cur.perm_indices) == in_features
-                else torch.arange(in_features, dtype=torch.long)
+                else torch.arange(in_features, dtype=torch.int32)
             )
-            self.register_buffer("perm", perm)
+            self.register_buffer("perm", perm_full)
             widths: list[int] = []
             mods: list[torch.nn.Module] = []
-            for st in cur.strata:
+            cursor = 0
+            for s_idx, st in enumerate(cur.strata):
                 if st.width <= 0:
                     continue
-                widths.append(int(st.width))
-                mods.append(CompiledCodecLinear(int(st.width), out_features, st.codec, use_ldlq=use_ldlq))
+                w_i = int(st.width)
+                widths.append(w_i)
+                self.register_buffer(f"perm_{s_idx}", perm_full[cursor : cursor + w_i].contiguous())
+                cursor += w_i
+                mods.append(CompiledCodecLinear(w_i, out_features, st.codec, use_ldlq=use_ldlq))
             self.stratum_widths = tuple(widths)
             self.strata_mods = torch.nn.ModuleList(mods)
             return
@@ -1160,7 +1164,7 @@ class CompiledCodecLinear(torch.nn.Module):
             self.v_res.data.copy_(v_r)
             self.base_mod.load_weights(w_f - (u_r.float() @ v_r.float()), hessian_64=hessian_64)
         elif self.kind == "block_split":
-            w_p = w_f[:, self.perm.to(w_f.device)].contiguous()
+            w_p = w_f[:, self.perm.to(device=w_f.device, dtype=torch.long)].contiguous()
             cursor = 0
             for width, smod in zip(self.stratum_widths, self.strata_mods):
                 smod.load_weights(w_p[:, cursor : cursor + width].contiguous())
@@ -1180,12 +1184,10 @@ class CompiledCodecLinear(torch.nn.Module):
         elif self.kind == "residual_full":
             y = self.base_mod(x) + self.res_mod(x)
         else:
-            xp = x.index_select(-1, self.perm)
-            cursor = 0
             y = None
-            for width, smod in zip(self.stratum_widths, self.strata_mods):
-                seg = xp.narrow(-1, cursor, width)
-                cursor += width
+            for s_idx, smod in enumerate(self.strata_mods):
+                p_buf = getattr(self, f"perm_{s_idx}")
+                seg = torch.index_select(x, -1, p_buf)
                 part = smod(seg)
                 y = part if y is None else (y + part)
             assert y is not None
@@ -3799,7 +3801,7 @@ def _lower_fx_to_ir_internal(
                 ))
                 continue
 
-        # Native GPU dim-0 row gather (aten::index_select along dim 0)
+        # Native GPU dim-0 row gather OR last-dim column gather (aten::index_select)
         if _is_op(node, "aten::index_select"):
             src_n, dim_a, idx_n = node.args[0], int(node.args[1]), node.args[2]
             src_sh, _ = _node_shape_dtype(src_n)
@@ -3818,6 +3820,19 @@ def _lower_fx_to_ir_internal(
                     u=[M, N, D, eb, 0, 0, 0, 0],
                 ))
                 continue
+            if dim_a == len(src_sh) - 1:
+                ov = ensure_val(node)
+                M = math.prod(src_sh[:-1]) if len(src_sh) > 1 else 1
+                K_src = int(src_sh[-1])
+                K_dst = int(ov.shape[-1])
+                if (K_dst % 64) == 0:
+                    ops.append(IRNode(
+                        MG_OP_BLOCK_SPLIT_PACK, ov.mg_dtype,
+                        inputs=[resolve(src_n), resolve(idx_n)],
+                        outputs=[node.name, None, None],
+                        u=[M, K_src, K_dst, 0, 0, int(StorageCodec.BF16), 0, 0],
+                    ))
+                    continue
 
         # Skip pure dtype casts that are folded into elementwise/gelu/rms_norm patterns
         if _is_cast_op(node):

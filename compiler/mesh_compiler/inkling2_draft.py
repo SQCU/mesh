@@ -3248,12 +3248,14 @@ def compile_inkling2_mtp_drafter(
     )
     tensors = _load_mtp_tensors(mtp_path=mtp_path, mtp_state_dict=mtp_state_dict)
 
+    from .codec_algebra import CodecDescriptor
+
     raw_wc = (
         os.environ.get("WEIGHT_CODEC", "").strip().lower()
         if weight_codec is None
-        else ("" if isinstance(weight_codec, (StorageCodec, CodecExpr)) else str(weight_codec).strip().lower())
+        else ("" if isinstance(weight_codec, (StorageCodec, CodecExpr, CodecDescriptor)) else str(weight_codec).strip().lower())
     )
-    use_algebra = isinstance(weight_codec, CodecExpr) or (
+    use_algebra = isinstance(weight_codec, (CodecExpr, CodecDescriptor)) or (
         not isinstance(weight_codec, StorageCodec)
         and raw_wc in ("", "auto", "algebra", "blocksplit")
     )
@@ -3272,13 +3274,16 @@ def compile_inkling2_mtp_drafter(
                 avail_w_bytes = max(256 * 1024 * 1024, headroom - 256 * 1024 * 1024)
                 hbpe = (avail_w_bytes * 8.0) / float(n_elems)
                 eff_max_bpe = hbpe if eff_max_bpe is None else min(eff_max_bpe, hbpe)
-        if isinstance(weight_codec, CodecExpr):
+        if isinstance(weight_codec, (CodecExpr, CodecDescriptor)):
             for i in range(cfg.num_hidden_layers):
                 pfx = f"layers.{i}."
                 for name in ("kv_proj_ctx", "qkv_proj", "o_proj", "gate_proj", "up_proj", "down_proj"):
                     layer_codecs[pfx + name] = weight_codec
                     codec_exprs[pfx + name] = weight_codec
-            codec = lower_atom_to_storage_codec(weight_codec) or StorageCodec.HAD_INT8
+            codec = (
+                (weight_codec.to_legacy_storage_codec() if isinstance(weight_codec, CodecDescriptor) else lower_atom_to_storage_codec(weight_codec))
+                or StorageCodec.LUT4_16
+            )
         else:
             from .codec_algebra import measure_tensor_moments
             from .codec_optimizer import LayerCodecSpec, optimize_network_codecs
