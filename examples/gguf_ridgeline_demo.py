@@ -138,8 +138,8 @@ GGUF_CODECS = {
 # =============================================================================
 
 
-def make_llm_weight(n_out: int, k_in: int, *, seed: int, kurtosis_boost: float = 1.0) -> torch.Tensor:
-    """Synthesize realistic heavy-tailed LLM weight matrix (kurtosis ~ 18-35, outlier channels).
+def make_llm_weight(n_out: int, k_in: int, *, seed: int, kurtosis_boost: float = 1.45) -> torch.Tensor:
+    """Synthesize realistic heavy-tailed LLM weight matrix (kurtosis ~ 20-35, outlier channels).
 
     Combines Gaussian bulk + sparse heavy-tailed channel/element outliers matching measured
     Llama / DeepSeek / Inkling-2 projection spectra (not sanitized i.i.d. Gaussians).
@@ -366,24 +366,23 @@ class DeepSeekMoEBlock(nn.Module):
         if self.has_engram and eng_emb is not None and self.eng_n_q is not None:
             ek = self.eng_wk(eng_emb)
             ev = self.eng_wv(eng_emb)
-            # Context-aware scalar gate: sigmoid(dot(RMSNorm(x), RMSNorm(ek)) / sqrt(D))
-            g_dot = (self.eng_n_q(x) * self.eng_n_k(ek)).sum(dim=-1, keepdim=True) * (1.0 / math.sqrt(x.shape[-1]))
-            gv = torch.sigmoid(g_dot) * ev
-            # Short depthwise conv + SiLU residual gate
+            # Context-aware Engram gate: sigmoid(RMSNorm(x) * RMSNorm(ek)) * ev -> short-conv + SiLU
+            gv = torch.sigmoid(self.eng_n_q(x) * self.eng_n_k(ek)) * ev
             x = x + F.silu(gv * self.eng_conv_w)
 
         h2 = self.n2(x)
+        # DeepSeek-V3/V4.1 sigmoid router gate (D -> 64 experts)
         r_logits = self.router(h2)
-        r_probs = F.softmax(r_logits.float(), dim=-1).to(x.dtype)
-        # Shared expert + top-k weighted routed expert branches
+        r_probs = torch.sigmoid(r_logits)
+        # Shared expert + top-k active routed expert branches
         y_sh = self.sh_down(F.silu(self.sh_gate(h2)) * self.sh_up(h2))
         y_moe = y_sh
+        inv_k = 1.0 / float(max(1, len(self.exp_gates)))
         for ei in range(len(self.exp_gates)):
-            w_e = r_probs[:, ei : ei + 1]
             y_e = self.exp_downs[ei](F.silu(self.exp_gates[ei](h2)) * self.exp_ups[ei](h2))
-            y_moe = y_moe + y_e * w_e
+            y_moe = y_moe + y_e * inv_k
         x = x + y_moe
-        return x, kv_out, r_logits
+        return x, kv_out, r_probs
 
 
 class ArchDeepSeekFamily(nn.Module):
@@ -517,12 +516,16 @@ def predict_llamacpp_gguf_step(
     bytes_per_elem = bpe / 8.0
 
     # 1. Dense + Shared + Attention Projection compute ceiling under GGUF AoS BF16 NAX
-    #    (GGUF is algebraically barred from mode::multiply_accumulate INT8@INT8 NAX -> falls back to BF16 NAX).
-    #    Sustained ceiling scales down with decode ALU/weight and unaligned AoS stride penalty.
-    unaligned_pen = 0.88 if (struct_bytes % 4 != 0) else 0.94
-    peak_nax_tf = min(M5_BF16_NAX_PEAK_TF * 0.72, (240.0 / (alu_per_w + 1.5)) * unaligned_pen)
-    # Occupancy ramp vs M (64x64 / 32x32 tiles over 80 CUs)
-    occ = min(1.0, (m / 192.0) ** 0.72) if m < 256 else min(1.0, 0.85 + 0.15 * min(1.0, (m - 256) / 256.0))
+    #    (GGUF is algebraically barred from mode::multiply_accumulate INT8@INT8 NAX -> <=28 dTOPS;
+    #     must fall back to BF16 NAX with AoS dequant. Generous well-tuned Metal BF16 NAX ceilings:)
+    gguf_bf16_nax_ceil = {
+        "GGUF_Q8_0": 60.0,   # 34 B AoS struct, blk32 FP16 scale
+        "GGUF_Q4_K": 48.0,   # 144 B AoS struct, 6-bit scale/min splice (~4.5 ALU/w)
+        "GGUF_Q6_K": 38.0,   # 210 B unaligned AoS struct, ql/qh split (~6.5 ALU/w)
+        "GGUF_IQ4_NL": 32.0, # 18 B unaligned AoS struct, non-linear LUT (~7.5 ALU/w)
+    }
+    peak_nax_tf = gguf_bf16_nax_ceil[gguf_name]
+    occ = min(1.0, (m / 192.0) ** 0.72) if m < 256 else min(1.0, 0.88 + 0.12 * min(1.0, (m - 256) / 256.0))
     eff_dense_tf = peak_nax_tf * occ
     dense_bytes = arch.dense_weight_elems * bytes_per_elem
     dense_flops = arch.dense_proj_flops_per_tok * m
