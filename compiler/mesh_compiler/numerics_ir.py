@@ -3557,8 +3557,19 @@ class PassHoistOrthoBasisTransforms:
     )
 
     def run(self, graph: MeshIRGraph) -> int:
-        from .codec_algebra import antithetic_fwht64_basis
+        from .codec_algebra import ScaleFmt, antithetic_fwht64_basis
 
+        # Pre-scan standalone RMSNorm producers so PER_ROW_FP32 MPP_I8 ops still hoist when fusable into RMSNorm+FWHT64,
+        # while unfusable single-consumer PER_ROW_FP32 ops let mg_wcodec_rot_quant_x_i8 fuse FWHT64+INT8 in 1 pass!
+        rms_outputs: set[str] = {
+            nd.outputs[0]
+            for nd in graph.nodes
+            if nd.kind == MG_OP_RMS_NORM
+            and nd.mg_dtype == MG_DTYPE_BF16
+            and (len(nd.inputs) < 2 or nd.inputs[1] is None)
+            and nd.outputs
+            and nd.outputs[0] is not None
+        }
         # Track the latest rotated transient for (x_name, M, K, walsh_row); invalidate if x_name is overwritten!
         rot_cache: dict[tuple[str, int, int, int], str] = {}
         new_nodes: list[IRNode] = []
@@ -3579,8 +3590,15 @@ class PassHoistOrthoBasisTransforms:
                 has_i8_x = (act_mode == 0 and len(node.inputs) > 5 and node.inputs[5] is not None)
                 x_nm = node.inputs[0] if node.inputs else None
                 x_val = graph.values.get(x_nm) if x_nm else None
+                skip_hoist_for_i8_fuse = (
+                    cd.scale_fmt == ScaleFmt.PER_ROW_FP32
+                    and cd.sparse_k == 0
+                    and M >= 32
+                    and x_nm not in rms_outputs
+                )
                 if (
                     cd.is_rotated
+                    and not skip_hoist_for_i8_fuse
                     and int(cd.atom) <= int(AtomId.INT4_ASYM_ZP)
                     and not skip_fwht
                     and not x_is_f16

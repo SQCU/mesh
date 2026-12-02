@@ -6089,32 +6089,51 @@ void mg_wcodec_i8_nax_fc_64(
   auto acc_i = op.get_destination_cooperative_tensor<a_t, b_t, int32_t>();
   MG_UNROLL for (uint16_t i = 0; i < acc_i.get_capacity(); i++) acc_i[i] = 0;
 
+  const uint r_base = lane >> 2u; // 0..7
+  const uint sub = lane & 3u;     // 0..3 (16 elems = 4 x char4)
   const uint kb_total = K >> 6u;
   auto unpack_i8_tile = [&](uint kb, uint buf) {
     threadgroup int8_t* dst_b = sm_w[buf];
-    for (uint r = sg; r < 64u; r += 4u) {
+    MG_UNROLL for (uint rr = 0u; rr < 16u; rr += 8u) {
+      const uint r = sg * 16u + rr + r_base;
       const uint n_glob = col_tg + r;
+      threadgroup char4* d4 = reinterpret_cast<threadgroup char4*>(dst_b + r * 64u + sub * 16u);
       if (n_glob < N) {
         const ulong blk = ulong(n_glob) * ulong(kb_total) + ulong(kb);
-        int8_t qa = 0, qb = 0;
         if (FC_ATOM == 1u) {
-          uchar byte = w_data[blk * 32ul + lane];
-          qa = int8_t(int(byte & 0xFu) - 8);
-          qb = int8_t(int((byte >> 4u) & 0xFu) - 8);
+          const uint2 w = reinterpret_cast<const device uint2*>(w_data + blk * 32ul)[sub];
+          const uint a = w.x, b = w.y;
+          d4[0] = char4(int(a & 15u) - 8, int((a >> 4u) & 15u) - 8,
+                        int((a >> 8u) & 15u) - 8, int((a >> 12u) & 15u) - 8);
+          d4[1] = char4(int((a >> 16u) & 15u) - 8, int((a >> 20u) & 15u) - 8,
+                        int((a >> 24u) & 15u) - 8, int((a >> 28u) & 15u) - 8);
+          d4[2] = char4(int(b & 15u) - 8, int((b >> 4u) & 15u) - 8,
+                        int((b >> 8u) & 15u) - 8, int((b >> 12u) & 15u) - 8);
+          d4[3] = char4(int((b >> 16u) & 15u) - 8, int((b >> 20u) & 15u) - 8,
+                        int((b >> 24u) & 15u) - 8, int((b >> 28u) & 15u) - 8);
         } else if (FC_ATOM == 2u) {
-          uint u12 = mg_unpack_u12((const device uint*)(w_data + blk * 48ul), lane);
-          qa = int8_t(int(u12 & 63u) - 31);
-          qb = int8_t(int((u12 >> 6u) & 63u) - 31);
+          const device uint* p32 = reinterpret_cast<const device uint*>(w_data + blk * 48ul) + sub * 3u;
+          const uint w0 = p32[0], w1 = p32[1], w2 = p32[2];
+          d4[0] = char4(int(w0 & 63u) - 31, int((w0 >> 6u) & 63u) - 31,
+                        int((w0 >> 12u) & 63u) - 31, int((w0 >> 18u) & 63u) - 31);
+          const uint e4 = (w0 >> 24u) & 63u;
+          const uint e5 = ((w0 >> 30u) & 3u) | ((w1 & 15u) << 2u);
+          const uint e6 = (w1 >> 4u) & 63u;
+          const uint e7 = (w1 >> 10u) & 63u;
+          d4[1] = char4(int(e4) - 31, int(e5) - 31, int(e6) - 31, int(e7) - 31);
+          const uint e8 = (w1 >> 16u) & 63u;
+          const uint e9 = (w1 >> 22u) & 63u;
+          const uint e10 = ((w1 >> 28u) & 15u) | ((w2 & 3u) << 4u);
+          const uint e11 = (w2 >> 2u) & 63u;
+          d4[2] = char4(int(e8) - 31, int(e9) - 31, int(e10) - 31, int(e11) - 31);
+          d4[3] = char4(int((w2 >> 8u) & 63u) - 31, int((w2 >> 14u) & 63u) - 31,
+                        int((w2 >> 20u) & 63u) - 31, int((w2 >> 26u) & 63u) - 31);
         } else {
-          const device int8_t* p8 = (const device int8_t*)(w_data + blk * 64ul);
-          qa = p8[lane * 2u];
-          qb = p8[lane * 2u + 1u];
+          const device char4* p4 = reinterpret_cast<const device char4*>(w_data + blk * 64ul) + sub * 4u;
+          d4[0] = p4[0]; d4[1] = p4[1]; d4[2] = p4[2]; d4[3] = p4[3];
         }
-        dst_b[r * 64u + lane * 2u] = qa;
-        dst_b[r * 64u + lane * 2u + 1u] = qb;
       } else {
-        dst_b[r * 64u + lane * 2u] = 0;
-        dst_b[r * 64u + lane * 2u + 1u] = 0;
+        d4[0] = char4(0); d4[1] = char4(0); d4[2] = char4(0); d4[3] = char4(0);
       }
     }
   };
