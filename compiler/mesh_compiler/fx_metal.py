@@ -892,9 +892,10 @@ def _alloc_wcodec_params(
     from .codec_algebra import AtomId, CodecDescriptor, LutKind, ScaleFmt
 
     desc = codec if isinstance(codec, CodecDescriptor) else CodecDescriptor.from_legacy(codec)
-    if desc.atom == AtomId.BF16 and desc.sparse_k == 0 and not desc.is_rotated:
+    if desc.atom in (AtomId.BF16, AtomId.FP16, AtomId.FP32) and desc.sparse_k == 0 and not desc.is_rotated:
+        dt = torch.float32 if desc.atom == AtomId.FP32 else torch.bfloat16
         return (
-            torch.nn.Parameter(torch.zeros(out_features, in_features, dtype=torch.bfloat16), requires_grad=False),
+            torch.nn.Parameter(torch.zeros(out_features, in_features, dtype=dt), requires_grad=False),
             torch.nn.Parameter(torch.ones(1, dtype=torch.float16), requires_grad=False),
             torch.nn.Parameter(torch.zeros(64, dtype=torch.uint8), requires_grad=False),
         )
@@ -966,10 +967,15 @@ class WCodecCompiledLinear(torch.nn.Module):
         self.codec = legacy_sc if legacy_sc is not None else StorageCodec.LUT4_16
         # Use packed 32-bit CodecDescriptor whenever composed (e.g. SEL2+LUT4_16, SEL4+*, SEL2+NVFP4)
         # or explicitly passed as CodecDescriptor; keep legacy ID for plain NVFP4/MXFP8/BF16 fast paths.
+        from .codec_algebra import AtomId
         self._op_codec_id = (
-            int(legacy_sc)
-            if (legacy_sc in (StorageCodec.NVFP4, StorageCodec.MXFP8, StorageCodec.BF16) and desc.sparse_k == 0 and not desc.is_rotated)
-            else desc.pack_u32()
+            int(StorageCodec.BF16)
+            if (desc.atom in (AtomId.BF16, AtomId.FP16, AtomId.FP32) and desc.sparse_k == 0 and not desc.is_rotated)
+            else (
+                int(legacy_sc)
+                if (legacy_sc in (StorageCodec.NVFP4, StorageCodec.MXFP8, StorageCodec.BF16) and desc.sparse_k == 0 and not desc.is_rotated)
+                else desc.pack_u32()
+            )
         )
         self.depth_idx = int(desc.walsh_row) & 63
         self.use_ldlq = bool(use_ldlq)

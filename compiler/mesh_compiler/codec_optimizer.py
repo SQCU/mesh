@@ -1191,8 +1191,8 @@ def pack_codec_descriptor(
     """
     w_f = weight.detach().to(torch.float32).contiguous()
     n_out, k_in = int(w_f.shape[0]), int(w_f.shape[1])
-    if desc.atom == AtomId.BF16 and desc.basis == BasisKind.IDENTITY and desc.sparse_k == 0:
-        w_data = w_f.to(torch.bfloat16).contiguous()
+    if desc.atom in (AtomId.BF16, AtomId.FP16, AtomId.FP32) and desc.basis == BasisKind.IDENTITY and desc.sparse_k == 0:
+        w_data = w_f.contiguous() if desc.atom == AtomId.FP32 else w_f.to(torch.bfloat16).contiguous()
         w_scale = torch.ones((1,), dtype=torch.float16, device=w_f.device)
         w_meta = torch.zeros((64,), dtype=torch.uint8, device=w_f.device)
         return w_data, w_scale, w_meta
@@ -1330,8 +1330,10 @@ def dequant_codec_descriptor(
     """Exact reference dequantizer mirroring ``pack_codec_descriptor`` and Metal/SM120 kernels."""
     dev = w_data.device
     n_blks = k_in // 64
-    if desc.atom == AtomId.BF16:
+    if desc.atom in (AtomId.BF16, AtomId.FP16):
         wb = w_data.view(torch.bfloat16).to(torch.float32).reshape(n_out, k_in)
+    elif desc.atom == AtomId.FP32:
+        wb = w_data.view(torch.float32).reshape(n_out, k_in)
     elif desc.atom == AtomId.FP4_E2M1:
         _fp4_lut = torch.tensor(
             [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
