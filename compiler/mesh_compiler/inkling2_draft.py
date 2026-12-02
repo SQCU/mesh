@@ -3584,11 +3584,12 @@ def compile_inkling2_mtp_drafter(
             if (target_bundle is not None and isinstance(target_bundle, dict))
             else None
         )
-        ver_concurrent: tuple[CompiledFXMetal, ...] = (
-            (target_bundle["verify"],)
-            if (target_bundle is not None and isinstance(target_bundle, dict) and target_bundle.get("verify") is not None)
-            else ()
-        )
+        ver_concurrent: tuple[CompiledFXMetal, ...] = ()
+        if target_bundle is not None and isinstance(target_bundle, dict):
+            vbs = list((target_bundle.get("verify_buckets") or {}).values())
+            if not vbs and target_bundle.get("verify") is not None:
+                vbs = [target_bundle["verify"]]
+            ver_concurrent = tuple(vbs)
 
         ep_ctx = torch.export.export(ctx_mod, _ctx_inputs(1))
         cg_ctx_out = compile_fx_to_metal(
@@ -3734,6 +3735,7 @@ def compile_inkling2_mtp_drafter(
                 lib_path=lib_path,
                 kv_policy=eff_kv_policy,
                 shared_page_table_from=pt_owner,
+                concurrent_with=ver_concurrent,
             )
 
             n_spec = eff_block_size - 1
@@ -3743,6 +3745,7 @@ def compile_inkling2_mtp_drafter(
                 n_spec=n_spec,
                 write_logits=fanout_write_logits,
                 fold_int8=blk_mod.fold_int8,
+                lm_head_bs_dims=_lm_head_bs_dims,
             ).eval()
             if rnn_b_tensor is not None:
                 with torch.no_grad():
@@ -3762,6 +3765,7 @@ def compile_inkling2_mtp_drafter(
             fh_share: dict[str, tuple[CompiledFXMetal, str]] = {}
             for nm in (
                 "unembed_weight",
+                *_LM_HEAD_BS_NAMES,
                 "markov_w1",
                 "rnn_w_ctx",
                 "rnn_w_step",
@@ -3781,6 +3785,7 @@ def compile_inkling2_mtp_drafter(
                 lib_path=lib_path,
                 kv_policy=eff_kv_policy,
                 shared_page_table_from=pt_owner,
+                concurrent_with=ver_concurrent,
             )
             # Single-CB batched B_fan backbone + head (zero Python loop, zero .copy_()!)
             mod_bfan = _CompiledDSparkBatchedFanoutStep(mod_bb, mod_fh).eval()
@@ -3804,7 +3809,7 @@ def compile_inkling2_mtp_drafter(
             for k in cg_blk_out._state_meta:
                 if k not in ("anchor_tok", "pos", "kv_end_pos", "f_rnn", "active_k", "temp_buf", "k_caches", "v_caches", "k_local_caches", "v_local_caches"):
                     bfan_share[f"backbone.{k}"] = (cg_blk_out, k)
-            for nm in ("unembed_weight", "markov_w1", "rnn_w_ctx", "rnn_w_step", "fold_weight", "fold_scale", "fold_bias"):
+            for nm in ("unembed_weight", *_LM_HEAD_BS_NAMES, "markov_w1", "rnn_w_ctx", "rnn_w_step", "fold_weight", "fold_scale", "fold_bias"):
                 if nm in cg_blk_out._state_meta:
                     bfan_share[f"head.{nm}"] = (cg_blk_out, nm)
             if "rnn_b_rows" in cg_fhead_out._state_meta:
@@ -3819,6 +3824,7 @@ def compile_inkling2_mtp_drafter(
                 lib_path=lib_path,
                 kv_policy=eff_kv_policy,
                 shared_page_table_from=pt_owner,
+                concurrent_with=ver_concurrent,
             )
         return (
             cg_ctx_out,
@@ -3878,6 +3884,58 @@ def compile_inkling2_mtp_drafter(
             comm_id=f"{comm_id}_bhead",
             wire_mode=wire_mode,
             lib_path=lib_path,
+            lm_head_bs_dims=_lm_head_bs_dims,
+        )
+
+    cg_lm_row: CompiledFXMetal | None = None
+    if _lm_head_bs_dims is not None and target_bundle is not None:
+        class _BlockSplitRowStep(nn.Module):
+            def __init__(self, v_rows: int, h_dim: int, dims: tuple[int, int, int]) -> None:
+                super().__init__()
+                self.kb, self.km, self.kh = dims
+                self.register_buffer("lm_head_perm", torch.arange(h_dim, dtype=torch.int32))
+                self.register_buffer("lm_head_w_bulk", torch.zeros(v_rows, self.kb // 2, dtype=torch.uint8))
+                self.register_buffer("lm_head_s_bulk", torch.zeros(v_rows, self.kb // 16, dtype=torch.uint8))
+                self.register_buffer("lm_head_w_bulk_meta", torch.ones(1, dtype=torch.float32))
+                self.register_buffer("lm_head_w_mid", torch.zeros(v_rows, self.km, dtype=torch.uint8))
+                self.register_buffer("lm_head_s_mid", torch.zeros(v_rows, self.km // 32, dtype=torch.uint8))
+                self.register_buffer("lm_head_w_hp", torch.zeros(v_rows, self.kh, dtype=torch.bfloat16))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return torch.ops.mesh.block_split_linear(
+                    x,
+                    self.lm_head_perm,
+                    self.lm_head_w_bulk,
+                    self.lm_head_s_bulk,
+                    self.lm_head_w_mid,
+                    self.lm_head_s_mid,
+                    self.lm_head_w_hp,
+                    self.kb,
+                    self.km,
+                    self.kh,
+                    int(StorageCodec.NVFP4),
+                    int(StorageCodec.MXFP8),
+                    0.0,
+                    self.lm_head_w_bulk_meta,
+                )
+
+        cg_tgt_row = target_bundle["decode"]
+        v_r = int(cg_tgt_row._state_meta["lm_head_w_hp"][1][0])
+        with torch.device("meta"):
+            mod_row = _BlockSplitRowStep(v_r, cfg.hidden_size, _lm_head_bs_dims).eval()
+        ep_row = torch.export.export(mod_row, (torch.zeros((1, cfg.hidden_size), dtype=torch.bfloat16, device="meta"),))
+        row_share = {nm: (cg_tgt_row, nm) for nm in _LM_HEAD_BS_NAMES if nm in cg_tgt_row._state_meta}
+        pt_row = target_bundle.get("page_table_owner") or cg_blk
+        cg_lm_row = compile_fx_to_metal(
+            ep_row,
+            world_size=1,
+            rank=0,
+            comm_id=f"{comm_id}_lmrow",
+            wire_mode=wire_mode,
+            shared_buffers=row_share,
+            lib_path=lib_path,
+            kv_policy=eff_kv_policy,
+            shared_page_table_from=pt_row,
         )
 
     grow_gen = [0]
@@ -3918,6 +3976,7 @@ def compile_inkling2_mtp_drafter(
             tree_lanes=tree_lanes,
             return_top8_probs=return_top8_probs,
             layer_codecs=layer_codecs or None,
+            lm_head_bs_dims=_lm_head_bs_dims,
         ).eval()
         (
             new_ctx,
@@ -4000,6 +4059,7 @@ def compile_inkling2_mtp_drafter(
         return_top8_probs=blk_return_top8_probs,
         codec_selection=codec_sel,
         codec_exprs=codec_exprs or None,
+        lm_head_row_step=cg_lm_row,
     )
 
 

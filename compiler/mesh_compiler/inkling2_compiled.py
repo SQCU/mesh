@@ -534,6 +534,8 @@ class Inkling2CompiledStep(nn.Module):
         vocab_parallel: bool = False,
         attn_replicated: bool | list[bool] | tuple[bool, ...] = False,
         verify_in_cb: bool = False,
+        lm_head_bs_dims: tuple[int, int, int] | None = None,
+        swa_split_kv: bool = False,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -546,6 +548,8 @@ class Inkling2CompiledStep(nn.Module):
         self.return_sconv_inputs = bool(return_sconv_inputs)
         self.vocab_parallel = bool(vocab_parallel) and (world_size > 1)
         self.verify_in_cb = bool(verify_in_cb) and (not self.vocab_parallel)
+        self.lm_head_bs_dims = tuple(int(x) for x in lm_head_bs_dims) if lm_head_bs_dims is not None else None
+        self.swa_split_kv = bool(swa_split_kv)
         if isinstance(attn_replicated, (list, tuple)):
             self.layer_1push = tuple((bool(x) and world_size > 1) for x in attn_replicated)
             assert len(self.layer_1push) == cfg.num_hidden_layers
@@ -599,9 +603,65 @@ class Inkling2CompiledStep(nn.Module):
         else:
             self.message_queries = None
         self.norm_weight = nn.Parameter(torch.ones(1, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
-        self.unembed_weight = nn.Parameter(
-            torch.zeros(self.vocab_end - self.vocab_start, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
-        )
+        v_rows = self.vocab_end - self.vocab_start
+        if self.lm_head_bs_dims is not None:
+            k_bulk, k_mid, k_hp = self.lm_head_bs_dims
+            self.lm_head_k_bulk = int(k_bulk)
+            self.lm_head_k_mid = int(k_mid)
+            self.lm_head_k_hp = int(k_hp)
+            self.unembed_weight: nn.Parameter | None = None
+            self.register_buffer("lm_head_perm", torch.arange(cfg.hidden_size, dtype=torch.int32))
+            self.register_buffer("lm_head_w_bulk", torch.zeros(v_rows, k_bulk // 2, dtype=torch.uint8))
+            self.register_buffer("lm_head_s_bulk", torch.zeros(v_rows, k_bulk // 16, dtype=torch.uint8))
+            self.register_buffer("lm_head_w_bulk_meta", torch.ones(1, dtype=torch.float32))
+            self.register_buffer("lm_head_w_mid", torch.zeros(v_rows, k_mid, dtype=torch.uint8))
+            self.register_buffer("lm_head_s_mid", torch.zeros(v_rows, k_mid // 32, dtype=torch.uint8))
+            self.register_buffer("lm_head_w_hp", torch.zeros(v_rows, k_hp, dtype=torch.bfloat16))
+        else:
+            self.lm_head_k_bulk = 0
+            self.lm_head_k_mid = 0
+            self.lm_head_k_hp = 0
+            self.unembed_weight = nn.Parameter(
+                torch.zeros(v_rows, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+            )
+
+        self._visit_is_local: tuple[bool, ...] = tuple(self.layers[lid].is_local for lid, _ in cfg.visits)
+        g_idx, l_idx = 0, 0
+        v_pool_idx: list[int] = []
+        for is_loc in self._visit_is_local:
+            if is_loc:
+                v_pool_idx.append(l_idx)
+                l_idx += 1
+            else:
+                v_pool_idx.append(g_idx)
+                g_idx += 1
+        self._visit_pool_idx: tuple[int, ...] = tuple(v_pool_idx)
+        self.n_global_visits: int = g_idx
+        self.n_local_visits: int = l_idx
+
+    def _project_logits(self, final_hidden: torch.Tensor, *, softcap: float = 0.0) -> torch.Tensor:
+        if self.lm_head_bs_dims is not None:
+            return torch.ops.mesh.block_split_linear(
+                final_hidden,
+                self.lm_head_perm,
+                self.lm_head_w_bulk,
+                self.lm_head_s_bulk,
+                self.lm_head_w_mid,
+                self.lm_head_s_mid,
+                self.lm_head_w_hp,
+                self.lm_head_k_bulk,
+                self.lm_head_k_mid,
+                self.lm_head_k_hp,
+                int(StorageCodec.NVFP4),
+                int(StorageCodec.MXFP8),
+                float(softcap),
+                self.lm_head_w_bulk_meta,
+            )
+        assert self.unembed_weight is not None
+        logits = F.linear(final_hidden, self.unembed_weight)
+        if softcap > 0.0:
+            logits = torch.tanh(logits / softcap) * softcap
+        return logits
 
     def forward(
         self,
@@ -628,6 +688,11 @@ class Inkling2CompiledStep(nn.Module):
         stats_buf: torch.Tensor | None = None,
         draft_probs: torch.Tensor | None = None,
         temp_buf: torch.Tensor | None = None,
+        local_kv_pools: torch.Tensor | None = None,
+        local_slot_mapping: torch.Tensor | None = None,
+        local_block_table: torch.Tensor | None = None,
+        local_page_codecs: torch.Tensor | None = None,
+        local_page_offsets: torch.Tensor | None = None,
     ) -> torch.Tensor:
         t_len = int(tok.shape[0])
         if pre_k_conv is not None and pre_v_conv is not None and pre_attn_conv is not None and pre_mlp_conv is not None:
@@ -718,18 +783,34 @@ class Inkling2CompiledStep(nn.Module):
                         x_q, x_k, x_v = mixed[0], mixed[1], mixed[2]
 
             need_attn_aux = (visit_idx == self.kv_share_visit) or self.return_sconv_inputs
+            if self.swa_split_kv and local_kv_pools is not None:
+                pool_i = self._visit_pool_idx[visit_idx]
+                if layer.is_local:
+                    assert local_page_codecs is not None and local_page_offsets is not None
+                    assert local_slot_mapping is not None and local_block_table is not None
+                    p_kv = local_kv_pools[pool_i]
+                    p_pc, p_po = local_page_codecs, local_page_offsets
+                    p_sm, p_bt = local_slot_mapping, local_block_table
+                else:
+                    p_kv = kv_pools[pool_i]
+                    p_pc, p_po = page_codecs, page_offsets
+                    p_sm, p_bt = slot_mapping, block_table
+            else:
+                p_kv = kv_pools[visit_idx]
+                p_pc, p_po = page_codecs, page_offsets
+                p_sm, p_bt = slot_mapping, block_table
             attn_res_v = layer.attn(
                 x_q,
                 x_k,
                 x_v,
                 tau,
-                kv_pools[visit_idx],
+                p_kv,
                 k_conv_states[visit_idx],
                 v_conv_states[visit_idx],
-                page_codecs,
-                page_offsets,
-                slot_mapping,
-                block_table,
+                p_pc,
+                p_po,
+                p_sm,
+                p_bt,
                 seq_lens,
                 t_len,
                 return_aux=need_attn_aux,
@@ -792,11 +873,8 @@ class Inkling2CompiledStep(nn.Module):
         if self.cfg.num_layer_visits in tap_set:
             taps_by_visit[self.cfg.num_layer_visits] = final_hidden_all
         final_hidden = final_hidden_all[t_len - 1 : t_len] if (self.last_token_only and t_len > 1) else final_hidden_all
-        logits = F.linear(final_hidden, self.unembed_weight)
         if self.verify_in_cb and stats_buf is not None and pos_buf is not None and anchor_pos_buf is not None:
-            cap = self.cfg.final_logit_softcapping
-            if cap > 0.0:
-                logits = torch.tanh(logits / cap) * cap
+            logits = self._project_logits(final_hidden, softcap=float(self.cfg.final_logit_softcapping))
             out_tok, _out_hid, out_acc_slots, out_sconv_ctrl = torch.ops.mesh.stochastic_sample_verify(
                 logits,
                 tok,
@@ -830,12 +908,10 @@ class Inkling2CompiledStep(nn.Module):
                 outs_v.append(kv_share_v)
             return tuple(outs_v)
         if self.vocab_parallel:
+            logits = self._project_logits(final_hidden, softcap=0.0)
             primary_out = torch.ops.mesh.vocab_argmax(logits, tok, seq_lens, self.vocab_start, False)
         else:
-            cap = self.cfg.final_logit_softcapping
-            if cap > 0.0:
-                logits = torch.tanh(logits / cap) * cap
-            primary_out = logits
+            primary_out = self._project_logits(final_hidden, softcap=float(self.cfg.final_logit_softcapping))
         if not self.tap_visits and self.kv_share_visit < 0 and not self.return_sconv_inputs:
             return primary_out
         outs: list[torch.Tensor] = [primary_out]
@@ -880,11 +956,21 @@ class Inkling2BatchedDecodeStep(Inkling2CompiledStep):
         v_conv_states: torch.Tensor,
         attn_conv_states: torch.Tensor,
         mlp_conv_states: torch.Tensor,
+        local_kv_pools: torch.Tensor | None = None,
+        local_slot_mapping: torch.Tensor | None = None,
+        local_block_table: torch.Tensor | None = None,
+        local_page_codecs: torch.Tensor | None = None,
+        local_page_offsets: torch.Tensor | None = None,
     ) -> torch.Tensor:
         eps = self.cfg.rms_norm_eps
         norm_v = self.cfg.attn_res_normalize_values
         bsz = int(tok.shape[0])
         bt_active = block_table[:bsz] if int(block_table.shape[0]) != bsz else block_table
+        local_bt_active = (
+            local_block_table[:bsz]
+            if (local_block_table is not None and int(local_block_table.shape[0]) != bsz)
+            else local_block_table
+        )
         h0 = torch.ops.mesh.rms_norm(F.embedding(tok, self.embed_tokens), self.embed_norm_weight, eps)
 
         stack_t: torch.Tensor | None = None
@@ -995,12 +1081,28 @@ class Inkling2BatchedDecodeStep(Inkling2CompiledStep):
                 a.n_q_local, a.n_kv_local, a.head_dim, a.d_rel,
                 self.cfg.qk_l2_clip_threshold, self.cfg.rel_l2_clip_threshold, self.cfg.rms_norm_eps,
             )
+            if self.swa_split_kv and local_kv_pools is not None:
+                pool_i = self._visit_pool_idx[visit_idx]
+                if a.is_local:
+                    assert local_page_codecs is not None and local_page_offsets is not None
+                    assert local_slot_mapping is not None and local_bt_active is not None
+                    p_kv = local_kv_pools[pool_i]
+                    p_pc, p_po = local_page_codecs, local_page_offsets
+                    p_sm, p_bt = local_slot_mapping, local_bt_active
+                else:
+                    p_kv = kv_pools[pool_i]
+                    p_pc, p_po = page_codecs, page_offsets
+                    p_sm, p_bt = slot_mapping, bt_active
+            else:
+                p_kv = kv_pools[visit_idx]
+                p_pc, p_po = page_codecs, page_offsets
+                p_sm, p_bt = slot_mapping, bt_active
             torch.ops.mesh.kv_compressed_store(
-                k_out, v_out, kv_pools[visit_idx], page_codecs, page_offsets, slot_mapping, None, a.head_dim, False
+                k_out, v_out, p_kv, p_pc, p_po, p_sm, None, a.head_dim, False
             )
             attn_g = torch.ops.mesh.paged_mixed_attention(
-                q_out, r_out, kv_pools[visit_idx], page_codecs, page_offsets,
-                bt_active, seq_lens, a.rel_logits_proj, sinks, gate, None,
+                q_out, r_out, p_kv, p_pc, p_po,
+                p_bt, seq_lens, a.rel_logits_proj, sinks, gate, None,
                 a.n_q_local, a.n_kv_local, a.head_dim, a.d_rel, a.rel_extent, a.window, a.scale,
                 1, False,
             )
@@ -1048,13 +1150,10 @@ class Inkling2BatchedDecodeStep(Inkling2CompiledStep):
         final_hidden = torch.ops.mesh.attn_res_mix_q(
             stack_t, partial, None, self.output_query, self.norm_weight, eps, norm_v
         )[0]
-        logits = F.linear(final_hidden, self.unembed_weight)
         if self.vocab_parallel:
+            logits = self._project_logits(final_hidden, softcap=0.0)
             return torch.ops.mesh.vocab_argmax(logits, tok, seq_lens, self.vocab_start, False)
-        cap = self.cfg.final_logit_softcapping
-        if cap > 0.0:
-            logits = torch.tanh(logits / cap) * cap
-        return logits
+        return self._project_logits(final_hidden, softcap=float(self.cfg.final_logit_softcapping))
 
 
 @torch.no_grad()
@@ -1659,6 +1758,102 @@ def plan_inkling2_codecs(
     )
 
 
+@torch.no_grad()
+def _load_or_pack_block_split_lm_head(
+    model_dir: str | Path,
+    cfg: Inkling2CompiledConfig,
+    *,
+    rank: int,
+    world_size: int,
+    vocab_start: int,
+    vocab_end: int,
+    target_bpe: float = 7.5,
+) -> tuple[dict[str, Any], Path]:
+    """Load or pack `<8 bpe` 3-tier BlockSplit LM head into a rank-local safetensors sidecar."""
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from .metal_lm_head import pack_metal_block_split_lm_head
+
+    mdir = Path(model_dir)
+    bpe_tag = int(round(float(target_bpe) * 10.0))
+    st_path = mdir / f"rank_{rank}_of_{world_size}.lm_head_bs_{bpe_tag}.safetensors"
+    meta_path = mdir / f"rank_{rank}_of_{world_size}.lm_head_bs_{bpe_tag}.json"
+    v_rows = int(vocab_end - vocab_start)
+
+    if st_path.exists() and meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text())
+            if (
+                int(meta.get("vocab_start", -1)) == int(vocab_start)
+                and int(meta.get("vocab_end", -1)) == int(vocab_end)
+                and int(meta.get("hidden_size", -1)) == int(cfg.hidden_size)
+                and abs(float(meta.get("target_bpe", -1.0)) - float(target_bpe)) < 1e-6
+            ):
+                return meta, st_path
+        except Exception:
+            pass
+
+    preshard = mdir / f"rank_{rank}_of_{world_size}.safetensors"
+    unemb: torch.Tensor | None = None
+    if preshard.exists():
+        with safe_open(str(preshard), framework="pt", device="cpu") as sf:
+            if "unembed_weight" in sf.keys():
+                t = sf.get_tensor("unembed_weight")
+                unemb = t[vocab_start:vocab_end].contiguous() if int(t.shape[0]) != v_rows else t.contiguous()
+    if unemb is None:
+        idx_path = mdir / "model.safetensors.index.json"
+        if idx_path.exists():
+            wm = json.loads(idx_path.read_text())["weight_map"]
+            shard_files = sorted(set(wm.values()))
+        else:
+            shard_files = sorted(
+                p.name for p in mdir.glob("model*.safetensors") if p.name != "mtp.safetensors"
+            )
+        for sname in shard_files:
+            with safe_open(str(mdir / sname), framework="pt", device="cpu") as sf:
+                for k in sf.keys():
+                    if k in ("lm_head.weight", "unembed_weight", "model.embed_tokens.weight") and unemb is None:
+                        raw = sf.get_tensor(k).to(torch.bfloat16)
+                        if int(raw.shape[0]) < cfg.padded_vocab_size:
+                            padded = torch.zeros((cfg.padded_vocab_size, cfg.hidden_size), dtype=torch.bfloat16)
+                            padded[: raw.shape[0]].copy_(raw)
+                            raw = padded
+                        unemb = raw[vocab_start:vocab_end].contiguous()
+                        if k != "model.embed_tokens.weight":
+                            break
+            if unemb is not None:
+                break
+    if unemb is None:
+        raise FileNotFoundError(f"Could not locate unembed_weight in {mdir} for BlockSplit LM head packing")
+
+    packed = pack_metal_block_split_lm_head(unemb, target_avg_bpe=float(target_bpe))
+    del unemb
+    tensors = {
+        "lm_head_perm": packed.perm.contiguous(),
+        "lm_head_w_bulk": packed.w_bulk.contiguous(),
+        "lm_head_s_bulk": packed.s_bulk.contiguous(),
+        "lm_head_w_bulk_meta": packed.w_bulk_meta.contiguous(),
+        "lm_head_w_mid": packed.w_mid.contiguous(),
+        "lm_head_s_mid": packed.s_mid.contiguous(),
+        "lm_head_w_hp": packed.w_hp.contiguous(),
+    }
+    save_file(tensors, str(st_path))
+    meta = {
+        "k_bulk": int(packed.k_bulk),
+        "k_mid": int(packed.k_mid),
+        "k_hp": int(packed.k_hp),
+        "avg_bpe": round(float(packed.avg_bpe), 4),
+        "weight_snr_db": round(float(packed.weight_snr_db), 3),
+        "vocab_start": int(vocab_start),
+        "vocab_end": int(vocab_end),
+        "vocab_rows": int(v_rows),
+        "hidden_size": int(cfg.hidden_size),
+        "target_bpe": float(target_bpe),
+    }
+    meta_path.write_text(json.dumps(meta, indent=2))
+    return meta, st_path
+
+
 def compile_inkling2_buckets(
     model_dir: str | Path | None = None,
     *,
@@ -1666,6 +1861,7 @@ def compile_inkling2_buckets(
     world_size: int = 1,
     rank: int = 0,
     max_seq_len: int = 2048,
+    swa_local_max_seq_len: int | None = None,
     page_size: int = 16,
     prefill_chunk: int = 16,
     verify_len: int = 0,
@@ -1677,6 +1873,8 @@ def compile_inkling2_buckets(
     uniform_kv_codec: StorageCodec | None = None,
     bos_reserved_pages: int = 64,
     tail_mxfp8_repack: StorageCodec | None = None,
+    lm_head_block_split: bool = False,
+    lm_head_target_bpe: float = 7.5,
     enable_draft_outputs: bool = False,
     tap_visits: tuple[int, ...] | None = None,
     kv_share_visit: int = -1,
@@ -1778,8 +1976,37 @@ def compile_inkling2_buckets(
             return n_blks * 34  # RVQ_27B maps to HAD_INT4 unless AOT codebooks attached
         return head_dim * 2
 
+    local_set_cfg = set(cfg.local_layer_ids)
+    n_local_visits = sum(1 for lid, _ in cfg.visits if lid in local_set_cfg)
+    n_global_visits = len(cfg.visits) - n_local_visits
+    swa_split_kv = bool(
+        swa_local_max_seq_len is not None
+        and int(swa_local_max_seq_len) > 0
+        and n_local_visits > 0
+        and n_global_visits > 0
+    )
+    max_local_seq_len = int(swa_local_max_seq_len) if swa_split_kv else int(max_seq_len)
+    max_local_pages = max(2, (max_local_seq_len + page_size - 1) // page_size) if swa_split_kv else max_pages
+
     compact_kv_slots = bool(kv_policy is not None and getattr(kv_policy, "compact_slots", False))
     n_bos_reserved = 0
+    local_n_bos_reserved = 0
+    eff_bos = StorageCodec.BF16
+    eff_body = StorageCodec.BF16
+
+    def _build_offsets(n_pg: int) -> tuple[torch.Tensor, int, int]:
+        if compact_kv_slots:
+            n_br = min(n_pg, max(1, int(bos_reserved_pages))) if eff_bos != eff_body else 0
+            offs: list[int] = []
+            cur = 0
+            for p_idx in range(n_pg):
+                offs.append(cur)
+                c_p = eff_bos if p_idx < n_br else eff_body
+                sb = _kv_slot_bytes_for_codec(c_p, cfg.head_dim)
+                cur += ((page_size * n_kv_local * sb + 255) // 256) * 256
+            return torch.tensor(offs, dtype=torch.int64), 2 * cur, n_br
+        return torch.arange(n_pg, dtype=torch.int64) * page_bytes_per_side, 2 * n_pg * page_bytes_per_side, 0
+
     if compact_kv_slots:
         assert kv_policy is not None
         eff_bos = uniform_kv_codec if uniform_kv_codec is not None else kv_policy.bos_codec
@@ -1788,20 +2015,40 @@ def compile_inkling2_buckets(
             eff_bos = StorageCodec.HAD_INT4
         if eff_body == StorageCodec.RVQ_27B:
             eff_body = StorageCodec.HAD_INT4
-        if eff_bos != eff_body:
-            n_bos_reserved = min(max_pages, max(1, int(bos_reserved_pages)))
-        compact_offsets: list[int] = []
-        cur_off = 0
-        for p_idx in range(max_pages):
-            compact_offsets.append(cur_off)
-            c_p = eff_bos if p_idx < n_bos_reserved else eff_body
-            sb = _kv_slot_bytes_for_codec(c_p, cfg.head_dim)
-            cur_off += ((page_size * n_kv_local * sb + 255) // 256) * 256
-        page_offsets_init = torch.tensor(compact_offsets, dtype=torch.int64)
-        pool_bytes_per_visit = 2 * cur_off
+
+    page_offsets_init, pool_bytes_per_visit, n_bos_reserved = _build_offsets(max_pages)
+    if swa_split_kv:
+        local_page_offsets_init, local_pool_bytes_per_visit, local_n_bos_reserved = _build_offsets(max_local_pages)
     else:
-        page_offsets_init = torch.arange(max_pages, dtype=torch.int64) * page_bytes_per_side
-        pool_bytes_per_visit = 2 * max_pages * page_bytes_per_side
+        local_page_offsets_init = None
+        local_pool_bytes_per_visit = 0
+        local_n_bos_reserved = 0
+
+    lm_head_bs_dims: tuple[int, int, int] | None = None
+    lm_head_bs_meta: dict[str, Any] | None = None
+    lm_head_bs_path: Path | None = None
+    if lm_head_block_split and model_dir is not None and (Path(model_dir) / "config.json").exists():
+        is_vp_eff = bool(vocab_parallel) and (world_size > 1)
+        if is_vp_eff:
+            v_base = cfg.vocab_size // world_size
+            v_s = rank * v_base
+            v_e = cfg.vocab_size if rank == world_size - 1 else (rank + 1) * v_base
+        else:
+            v_s, v_e = 0, cfg.padded_vocab_size
+        lm_head_bs_meta, lm_head_bs_path = _load_or_pack_block_split_lm_head(
+            model_dir,
+            cfg,
+            rank=rank,
+            world_size=world_size,
+            vocab_start=v_s,
+            vocab_end=v_e,
+            target_bpe=float(lm_head_target_bpe),
+        )
+        lm_head_bs_dims = (
+            int(lm_head_bs_meta["k_bulk"]),
+            int(lm_head_bs_meta["k_mid"]),
+            int(lm_head_bs_meta["k_hp"]),
+        )
 
     preshard = (
         Path(model_dir) / f"rank_{rank}_of_{world_size}.safetensors"
@@ -1824,6 +2071,8 @@ def compile_inkling2_buckets(
                 kv_share_visit=kv_share_visit,
                 vocab_parallel=vocab_parallel,
                 attn_replicated=layer_1push,
+                lm_head_bs_dims=lm_head_bs_dims,
+                swa_split_kv=swa_split_kv,
             ).eval()
         loaded = 0
     else:
@@ -1837,6 +2086,8 @@ def compile_inkling2_buckets(
             kv_share_visit=kv_share_visit,
             vocab_parallel=vocab_parallel,
             attn_replicated=layer_1push,
+            lm_head_bs_dims=lm_head_bs_dims,
+            swa_split_kv=swa_split_kv,
         ).eval()
         loaded = 0
         if ws_client is not None:
@@ -1844,6 +2095,14 @@ def compile_inkling2_buckets(
             ws_client.close()
         elif model_dir is not None and (Path(model_dir) / "config.json").exists():
             loaded = load_inkling2_into_compiled(mod_dec, model_dir)
+        if lm_head_bs_path is not None:
+            from safetensors import safe_open
+            sd = mod_dec.state_dict()
+            with safe_open(str(lm_head_bs_path), framework="pt", device="cpu") as lsf:
+                for k in lsf.keys():
+                    if k in sd:
+                        sd[k].copy_(lsf.get_tensor(k))
+                        loaded += 1
 
     if kv_policy is None:
         kv_policy = MixedKVPolicy.from_pareto(
@@ -1854,42 +2113,72 @@ def compile_inkling2_buckets(
         )
 
     inp_dev = "meta" if use_streaming_meta else "cpu"
+    kv_pool_visits = n_global_visits if swa_split_kv else cfg.num_layer_visits
 
-    def _sample_inputs(t_len: int) -> tuple[torch.Tensor, ...]:
+    def _base_sample_inputs(t_len: int, dev: str) -> tuple[torch.Tensor, ...]:
         return (
-            torch.zeros((t_len,), dtype=torch.int32, device=inp_dev),
-            torch.arange(t_len, dtype=torch.int64, device=inp_dev),
-            torch.arange(max_pages, dtype=torch.int32, device=inp_dev).unsqueeze(0),
-            torch.tensor([t_len], dtype=torch.int32, device=inp_dev),
-            torch.ones((t_len,), dtype=torch.float32, device=inp_dev),
-            torch.zeros((max_pages,), dtype=torch.uint8, device=inp_dev),
-            torch.arange(max_pages, dtype=torch.int64, device=inp_dev) * page_bytes_per_side,
-            torch.zeros((cfg.num_layer_visits, pool_bytes_per_visit), dtype=torch.uint8, device=inp_dev),
-            torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16, device=inp_dev),
-            torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16, device=inp_dev),
-            torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16, device=inp_dev),
-            torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16, device=inp_dev),
+            torch.zeros((t_len,), dtype=torch.int32, device=dev),
+            torch.arange(t_len, dtype=torch.int64, device=dev),
+            torch.arange(max_pages, dtype=torch.int32, device=dev).unsqueeze(0),
+            torch.tensor([t_len], dtype=torch.int32, device=dev),
+            torch.ones((t_len,), dtype=torch.float32, device=dev),
+            torch.zeros((max_pages,), dtype=torch.uint8, device=dev),
+            torch.arange(max_pages, dtype=torch.int64, device=dev) * page_bytes_per_side,
+            torch.zeros((kv_pool_visits, pool_bytes_per_visit), dtype=torch.uint8, device=dev),
+            torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16, device=dev),
+            torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16, device=dev),
+            torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16, device=dev),
+            torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16, device=dev),
         )
+
+    def _local_sample_inputs(t_len: int, dev: str) -> tuple[torch.Tensor, ...]:
+        return (
+            torch.zeros((n_local_visits, local_pool_bytes_per_visit), dtype=torch.uint8, device=dev),
+            torch.arange(t_len, dtype=torch.int64, device=dev),
+            torch.zeros((1, max_pages), dtype=torch.int32, device=dev),
+            torch.zeros((max_local_pages,), dtype=torch.uint8, device=dev),
+            torch.arange(max_local_pages, dtype=torch.int64, device=dev) * page_bytes_per_side,
+        )
+
+    def _sample_inputs(t_len: int) -> tuple[Any, ...]:
+        base = _base_sample_inputs(t_len, inp_dev)
+        if swa_split_kv:
+            return base + (None,) * 11 + _local_sample_inputs(t_len, inp_dev)
+        return base
 
     ep_dec = torch.export.export(mod_dec, _sample_inputs(1))
     if use_streaming_meta:
         from safetensors import safe_open
         with safe_open(str(preshard), framework="pt", device="cpu") as sf:
             loaded = len(list(sf.keys()))
-            def _stream_load(k: str) -> torch.Tensor:
-                t = sf.get_tensor(k)
-                if k == "unembed_weight" and mod_dec.vocab_parallel and t.shape[0] != mod_dec.unembed_weight.shape[0]:
-                    return t[mod_dec.vocab_start : mod_dec.vocab_end].contiguous()
-                return t
-            cg_dec = compile_fx_to_metal(
-                ep_dec,
-                world_size=world_size,
-                rank=rank,
-                comm_id=f"{comm_id}_dec",
-                wire_mode=wire_mode,
-                weight_loader=_stream_load,
-                kv_policy=kv_policy,
-            )
+            lm_sf = safe_open(str(lm_head_bs_path), framework="pt", device="cpu") if lm_head_bs_path is not None else None
+            lm_keys = set(lm_sf.keys()) if lm_sf is not None else set()
+            loaded += len(lm_keys)
+            try:
+                def _stream_load(k: str) -> torch.Tensor:
+                    if lm_sf is not None and k in lm_keys:
+                        return lm_sf.get_tensor(k)
+                    t = sf.get_tensor(k)
+                    if (
+                        k == "unembed_weight"
+                        and mod_dec.vocab_parallel
+                        and mod_dec.unembed_weight is not None
+                        and t.shape[0] != mod_dec.unembed_weight.shape[0]
+                    ):
+                        return t[mod_dec.vocab_start : mod_dec.vocab_end].contiguous()
+                    return t
+                cg_dec = compile_fx_to_metal(
+                    ep_dec,
+                    world_size=world_size,
+                    rank=rank,
+                    comm_id=f"{comm_id}_dec",
+                    wire_mode=wire_mode,
+                    weight_loader=_stream_load,
+                    kv_policy=kv_policy,
+                )
+            finally:
+                if lm_sf is not None:
+                    del lm_sf
     else:
         cg_dec = compile_fx_to_metal(
             ep_dec,
@@ -1920,8 +2209,27 @@ def compile_inkling2_buckets(
                 c = StorageCodec.HAD_INT4
             pc_view[p] = int(c)
 
+    if swa_split_kv and local_page_offsets_init is not None:
+        lbt_view = cg_dec.state_view("local_block_table")
+        lbt_view.copy_((torch.arange(max_pages, dtype=torch.int32) % max_local_pages).unsqueeze(0))
+        lpo_view = cg_dec.state_view("local_page_offsets")
+        lpo_view.copy_(local_page_offsets_init)
+        lpc_view = cg_dec.state_view("local_page_codecs")
+        if uniform_kv_codec is not None:
+            lpc_view.fill_(int(uniform_kv_codec))
+        elif compact_kv_slots:
+            for p in range(max_local_pages):
+                c = eff_bos if p < local_n_bos_reserved else eff_body
+                lpc_view[p] = int(c)
+        else:
+            for p in range(max_local_pages):
+                c = kv_policy.codec_for_page(p, max_local_pages, has_bos=(p == 0))
+                if c == StorageCodec.RVQ_27B:
+                    c = StorageCodec.HAD_INT4
+                lpc_view[p] = int(c)
+
     # Zero-copy share ALL weights + persistent KV/sconv/page-table state buffers into prefill & verify buckets!
-    per_step_inputs = {"tok", "slot_mapping", "seq_lens", "tau"}
+    per_step_inputs = {"tok", "slot_mapping", "local_slot_mapping", "seq_lens", "tau"}
     share_map = {k: (cg_dec, k) for k in cg_dec._state_meta if k not in per_step_inputs}
 
     cg_prefill: CompiledFXMetal | None = None
@@ -2007,14 +2315,17 @@ def compile_inkling2_buckets(
                 vocab_parallel=vocab_parallel,
                 attn_replicated=layer_1push,
                 verify_in_cb=use_verify_in_cb,
+                lm_head_bs_dims=lm_head_bs_dims,
+                swa_split_kv=swa_split_kv,
             ).eval()
         first_ver_cg: CompiledFXMetal | None = None
         # Compile largest verify bucket FIRST so all smaller verify buckets share ONE MG_BUF_PAGETABLE!
         for vl in sorted(eff_verify_lens, reverse=True):
-            base_meta_in = tuple(t.to("meta") for t in _sample_inputs(vl))
+            base_meta_in = _base_sample_inputs(vl, "meta")
             ver_share = dict(share_map)
             qpos_meta = torch.zeros((vl + 2,), dtype=torch.int32, device="meta")
             tp_meta = torch.zeros((vl,), dtype=torch.int32, device="meta")
+            local_meta_tail = _local_sample_inputs(vl, "meta") if swa_split_kv else ()
             if enable_draft_outputs:
                 pre_meta = (
                     torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16, device="meta"),
@@ -2032,14 +2343,14 @@ def compile_inkling2_buckets(
                         torch.ones((vl,), dtype=torch.float32, device="meta"),
                         torch.zeros((1,), dtype=torch.float32, device="meta"),
                     )
-                    meta_ver_inputs = base_meta_in + pre_meta + cb_meta
+                    meta_ver_inputs = base_meta_in + pre_meta + cb_meta + local_meta_tail
                 else:
-                    meta_ver_inputs = base_meta_in + pre_meta + (qpos_meta, tp_meta)
+                    meta_ver_inputs = base_meta_in + pre_meta + (qpos_meta, tp_meta) + ((None,) * 5 + local_meta_tail if swa_split_kv else ())
                 if first_ver_cg is not None:
                     for pnm in ("pre_k_conv", "pre_v_conv", "pre_attn_conv", "pre_mlp_conv"):
                         ver_share[pnm] = (first_ver_cg, pnm)
             else:
-                meta_ver_inputs = base_meta_in + (None, None, None, None, qpos_meta, tp_meta)
+                meta_ver_inputs = base_meta_in + (None, None, None, None, qpos_meta, tp_meta) + ((None,) * 5 + local_meta_tail if swa_split_kv else ())
             ep_ver = torch.export.export(mod_ver, meta_ver_inputs)
             cg_v = compile_fx_to_metal(
                 ep_ver,
@@ -2119,7 +2430,7 @@ def compile_inkling2_buckets(
     if eff_batch_sizes:
         max_bsz = max(eff_batch_sizes)
         per_step_batch = {
-            "tok", "slot_mapping", "block_table", "seq_lens", "tau",
+            "tok", "slot_mapping", "block_table", "local_slot_mapping", "local_block_table", "seq_lens", "tau",
             "k_conv_states", "v_conv_states", "attn_conv_states", "mlp_conv_states",
         }
         share_map_batch = {k: (cg_dec, k) for k in cg_dec._state_meta if k not in per_step_batch}
@@ -2133,10 +2444,12 @@ def compile_inkling2_buckets(
                 tail_mxfp8_repack=tail_mxfp8_repack,
                 vocab_parallel=vocab_parallel,
                 attn_replicated=layer_1push,
+                lm_head_bs_dims=lm_head_bs_dims,
+                swa_split_kv=swa_split_kv,
             ).eval()
 
         def _batch_meta_inputs(b_active: int, b_backing: int = max_bsz) -> tuple[torch.Tensor, ...]:
-            return (
+            base_b = (
                 torch.zeros((b_active,), dtype=torch.int32, device="meta"),
                 torch.zeros((b_active,), dtype=torch.int64, device="meta"),
                 torch.zeros((b_backing, max_pages), dtype=torch.int32, device="meta"),
@@ -2144,12 +2457,21 @@ def compile_inkling2_buckets(
                 torch.ones((b_active,), dtype=torch.float32, device="meta"),
                 torch.zeros((max_pages,), dtype=torch.uint8, device="meta"),
                 torch.arange(max_pages, dtype=torch.int64, device="meta") * page_bytes_per_side,
-                torch.zeros((cfg.num_layer_visits, pool_bytes_per_visit), dtype=torch.uint8, device="meta"),
+                torch.zeros((kv_pool_visits, pool_bytes_per_visit), dtype=torch.uint8, device="meta"),
                 torch.zeros((cfg.num_layer_visits, b_backing, kv_dim_local_max, 3), dtype=torch.bfloat16, device="meta"),
                 torch.zeros((cfg.num_layer_visits, b_backing, kv_dim_local_max, 3), dtype=torch.bfloat16, device="meta"),
                 torch.zeros((cfg.num_layer_visits, b_backing, cfg.hidden_size, 3), dtype=torch.bfloat16, device="meta"),
                 torch.zeros((cfg.num_layer_visits, b_backing, cfg.hidden_size, 3), dtype=torch.bfloat16, device="meta"),
             )
+            if swa_split_kv:
+                return base_b + (
+                    torch.zeros((n_local_visits, local_pool_bytes_per_visit), dtype=torch.uint8, device="meta"),
+                    torch.zeros((b_active,), dtype=torch.int64, device="meta"),
+                    torch.zeros((b_backing, max_pages), dtype=torch.int32, device="meta"),
+                    torch.zeros((max_local_pages,), dtype=torch.uint8, device="meta"),
+                    torch.arange(max_local_pages, dtype=torch.int64, device="meta") * page_bytes_per_side,
+                )
+            return base_b
 
         # Compile max_bsz owner graph allocating ONE shared `[max_bsz, ...]` block_table + sconv bank
         ep_bmax = torch.export.export(mod_b, _batch_meta_inputs(max_bsz, max_bsz))
@@ -2169,9 +2491,12 @@ def compile_inkling2_buckets(
 
         # Lift a zero-copy SymbolicShapeFamily for exact `B in [1 .. max_bsz]` sharing the SAME
         # `block_table[max_bsz]` & `*_conv_states[visits, max_bsz]` buffers (zero copies on B transitions!)
+        batch_shared_names = ("block_table", "k_conv_states", "v_conv_states", "attn_conv_states", "mlp_conv_states")
+        if swa_split_kv:
+            batch_shared_names = batch_shared_names + ("local_block_table",)
         if max_bsz >= 4:
             shared_batch_state = dict(share_map_batch)
-            for snm in ("block_table", "k_conv_states", "v_conv_states", "attn_conv_states", "mlp_conv_states"):
+            for snm in batch_shared_names:
                 shared_batch_state[snm] = (cg_bmax, snm)
             probes_b = (3, 5) if max_bsz >= 6 else (2, 3)
             batch_decode_family = compile_symbolic_shape_family(
@@ -2197,7 +2522,7 @@ def compile_inkling2_buckets(
                     continue
                 ep_b = torch.export.export(mod_b, _batch_meta_inputs(bsz, max_bsz))
                 shared_batch_state = dict(share_map_batch)
-                for snm in ("block_table", "k_conv_states", "v_conv_states", "attn_conv_states", "mlp_conv_states"):
+                for snm in batch_shared_names:
                     shared_batch_state[snm] = (cg_bmax, snm)
                 batch_decode_buckets[bsz] = compile_fx_to_metal(
                     ep_b,
@@ -2231,6 +2556,17 @@ def compile_inkling2_buckets(
         "verify_len": max_verify_len,
         "verify_lens": eff_verify_lens,
         "max_seq_len": max_seq_len,
+        "swa_split_kv": swa_split_kv,
+        "n_global_visits": n_global_visits,
+        "n_local_visits": n_local_visits,
+        "max_local_seq_len": max_local_seq_len,
+        "max_local_pages": max_local_pages,
+        "local_pool_bytes_per_visit": local_pool_bytes_per_visit,
+        "local_bos_reserved_pages": local_n_bos_reserved,
+        "lm_head_block_split": lm_head_bs_dims is not None,
+        "lm_head_bs_dims": lm_head_bs_dims,
+        "lm_head_avg_bpe": (lm_head_bs_meta.get("avg_bpe") if lm_head_bs_meta is not None else 16.0),
+        "lm_head_snr_db": (lm_head_bs_meta.get("weight_snr_db") if lm_head_bs_meta is not None else None),
         "page_size": page_size,
         "page_bytes_per_side": page_bytes_per_side,
         "pool_bytes_per_visit": pool_bytes_per_visit,

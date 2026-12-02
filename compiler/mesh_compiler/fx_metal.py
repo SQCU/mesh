@@ -3216,6 +3216,8 @@ def _lower_fx_to_ir_internal(
     for node in nodes:
         if node.op != "placeholder":
             continue
+        if node.meta.get("val") is None and not node.users:
+            continue
         shape, mg_dt = _node_shape_dtype(node)
         nbytes = _node_nbytes(node)
         kind, target = input_kind_by_node[node.name]

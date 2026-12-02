@@ -494,6 +494,8 @@ def compile_symbolic_shape_family(
         if node.op != "placeholder":
             continue
         sk = node_to_key[node.name]
+        if sk not in sm1:
+            continue
         _, sh1, dt1 = sm1[sk]
         _, sh2, _ = sm2[sk]
         sym_sh = tuple(
