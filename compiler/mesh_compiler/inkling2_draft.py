@@ -580,6 +580,7 @@ _MTP_SOLVER_CODECS: frozenset[StorageCodec] = frozenset(
         StorageCodec.HAD_INT8,
         StorageCodec.HAD_INT6,
         StorageCodec.HAD_INT4,
+        StorageCodec.LUT4_16,
         StorageCodec.SEL2_HAD_INT6,
         StorageCodec.SEL2_HAD_INT4,
         StorageCodec.MXFP8,
@@ -598,6 +599,8 @@ _MTP_CODEC_NAME_MAP: dict[str, StorageCodec] = {
     "had_int4": StorageCodec.HAD_INT4,
     "had4": StorageCodec.HAD_INT4,
     "int4": StorageCodec.HAD_INT4,
+    "lut4_16": StorageCodec.LUT4_16,
+    "lut4": StorageCodec.LUT4_16,
     "sel2_had_int6": StorageCodec.SEL2_HAD_INT6,
     "sel2_had_int4": StorageCodec.SEL2_HAD_INT4,
     "mxfp8": StorageCodec.MXFP8,
@@ -1321,9 +1324,11 @@ class _CompiledDSparkBlockStep(nn.Module):
         shared_embed: torch.Tensor | None = None,
         shared_unembed: torch.Tensor | None = None,
         layer_codecs: dict[str, Any] | None = None,
+        lm_head_bs_dims: tuple[int, int, int] | None = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg
+        self.lm_head_bs_dims = tuple(int(x) for x in lm_head_bs_dims) if lm_head_bs_dims is not None else None
         self.max_seq = int(max_seq)
         self.eff_block_size = int(eff_block_size)
         self.local_ring_cap = (
@@ -1387,7 +1392,18 @@ class _CompiledDSparkBlockStep(nn.Module):
             for i in range(cfg.num_hidden_layers)
         )
         self.norm = nn.Parameter(torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False)
-        if self.include_unembed:
+        if self.include_unembed and self.lm_head_bs_dims is not None:
+            k_bulk, k_mid, k_hp = self.lm_head_bs_dims
+            v_rows = self.vocab_end - self.vocab_start
+            self.unembed_weight = None
+            self.register_buffer("lm_head_perm", torch.arange(cfg.hidden_size, dtype=torch.int32))
+            self.register_buffer("lm_head_w_bulk", torch.zeros(v_rows, k_bulk // 2, dtype=torch.uint8))
+            self.register_buffer("lm_head_s_bulk", torch.zeros(v_rows, k_bulk // 16, dtype=torch.uint8))
+            self.register_buffer("lm_head_w_bulk_meta", torch.ones(1, dtype=torch.float32))
+            self.register_buffer("lm_head_w_mid", torch.zeros(v_rows, k_mid, dtype=torch.uint8))
+            self.register_buffer("lm_head_s_mid", torch.zeros(v_rows, k_mid // 32, dtype=torch.uint8))
+            self.register_buffer("lm_head_w_hp", torch.zeros(v_rows, k_hp, dtype=torch.bfloat16))
+        elif self.include_unembed:
             want_u_shape = (self.vocab_end - self.vocab_start, cfg.hidden_size)
             if shared_unembed is not None and tuple(shared_unembed.shape) == want_u_shape:
                 self.unembed_weight = nn.Parameter(shared_unembed, requires_grad=False)
@@ -1526,9 +1542,32 @@ class _CompiledDSparkBlockStep(nn.Module):
             x = x + layer.down_proj(mlp_mid)
         h_out = torch.ops.mesh.rms_norm(x, self.norm, eps)
         h_slots = h_out[1:]
+
+        def _unembed(h_in: torch.Tensor) -> torch.Tensor:
+            if self.lm_head_bs_dims is not None:
+                kb, km, kh = self.lm_head_bs_dims
+                return torch.ops.mesh.block_split_linear(
+                    h_in,
+                    self.lm_head_perm,
+                    self.lm_head_w_bulk,
+                    self.lm_head_s_bulk,
+                    self.lm_head_w_mid,
+                    self.lm_head_s_mid,
+                    self.lm_head_w_hp,
+                    kb,
+                    km,
+                    kh,
+                    int(StorageCodec.NVFP4),
+                    int(StorageCodec.MXFP8),
+                    0.0,
+                    self.lm_head_w_bulk_meta,
+                )
+            assert self.unembed_weight is not None
+            return F.linear(h_in, self.unembed_weight)
+
         if self.enable_markov_metal:
             assert (
-                self.unembed_weight is not None
+                (self.unembed_weight is not None or self.lm_head_bs_dims is not None)
                 and self.markov_w1 is not None
                 and self.rnn_w_ctx is not None
                 and self.rnn_b_rows is not None
@@ -1537,7 +1576,7 @@ class _CompiledDSparkBlockStep(nn.Module):
                 and self.fold_bias is not None
                 and f_rnn is not None
             )
-            base_logits = F.linear(h_slots, self.unembed_weight)
+            base_logits = _unembed(h_slots)
             f_rep = torch.cat([f_rnn] * self.n_spec, dim=0)
             ctx_in = torch.cat([h_slots, f_rep], dim=-1)
             ctx_proj = F.linear(ctx_in, self.rnn_w_ctx) + self.rnn_b_rows
@@ -1565,8 +1604,7 @@ class _CompiledDSparkBlockStep(nn.Module):
                 return out_toks, out_top8, out_lg, out_conf
             return out_toks, out_top8, h_slots, out_conf
         if self.include_unembed:
-            assert self.unembed_weight is not None
-            base_logits = F.linear(h_slots, self.unembed_weight)
+            base_logits = _unembed(h_slots)
             return h_slots, base_logits
         return h_slots
 
@@ -1582,6 +1620,7 @@ class _CompiledDSparkBatchHeadStep(nn.Module):
         n_spec: int,
         write_logits: bool = False,
         fold_int8: bool = True,
+        lm_head_bs_dims: tuple[int, int, int] | None = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -1589,12 +1628,24 @@ class _CompiledDSparkBatchHeadStep(nn.Module):
         self.n_spec = int(n_spec)
         self.write_logits = bool(write_logits)
         self.fold_int8 = bool(fold_int8)
+        self.lm_head_bs_dims = tuple(int(x) for x in lm_head_bs_dims) if lm_head_bs_dims is not None else None
         rk = int(cfg.markov_rank)
         v_rows = cfg.padded_vocab_size
 
-        self.unembed_weight = nn.Parameter(
-            torch.zeros(v_rows, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
-        )
+        if self.lm_head_bs_dims is not None:
+            kb, km, kh = self.lm_head_bs_dims
+            self.unembed_weight: nn.Parameter | None = None
+            self.register_buffer("lm_head_perm", torch.arange(cfg.hidden_size, dtype=torch.int32))
+            self.register_buffer("lm_head_w_bulk", torch.zeros(v_rows, kb // 2, dtype=torch.uint8))
+            self.register_buffer("lm_head_s_bulk", torch.zeros(v_rows, kb // 16, dtype=torch.uint8))
+            self.register_buffer("lm_head_w_bulk_meta", torch.ones(1, dtype=torch.float32))
+            self.register_buffer("lm_head_w_mid", torch.zeros(v_rows, km, dtype=torch.uint8))
+            self.register_buffer("lm_head_s_mid", torch.zeros(v_rows, km // 32, dtype=torch.uint8))
+            self.register_buffer("lm_head_w_hp", torch.zeros(v_rows, kh, dtype=torch.bfloat16))
+        else:
+            self.unembed_weight = nn.Parameter(
+                torch.zeros(v_rows, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+            )
         self.markov_w1 = nn.Parameter(
             torch.zeros(v_rows, rk, dtype=torch.bfloat16), requires_grad=False
         )
@@ -1630,7 +1681,27 @@ class _CompiledDSparkBatchHeadStep(nn.Module):
         f_rnn: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         m_tot = self.b_fan * self.n_spec
-        base_logits = F.linear(h_slots, self.unembed_weight)
+        if self.lm_head_bs_dims is not None:
+            kb, km, kh = self.lm_head_bs_dims
+            base_logits = torch.ops.mesh.block_split_linear(
+                h_slots,
+                self.lm_head_perm,
+                self.lm_head_w_bulk,
+                self.lm_head_s_bulk,
+                self.lm_head_w_mid,
+                self.lm_head_s_mid,
+                self.lm_head_w_hp,
+                kb,
+                km,
+                kh,
+                int(StorageCodec.NVFP4),
+                int(StorageCodec.MXFP8),
+                0.0,
+                self.lm_head_w_bulk_meta,
+            )
+        else:
+            assert self.unembed_weight is not None
+            base_logits = F.linear(h_slots, self.unembed_weight)
         f_rep = torch.cat([f_rnn] * m_tot, dim=0)
         ctx_in = torch.cat([h_slots, f_rep], dim=-1)
         ctx_proj = F.linear(ctx_in, self.rnn_w_ctx) + self.rnn_b_rows
@@ -1712,6 +1783,7 @@ class _CompiledDSparkSymbolicBatchHeadStep(nn.Module):
         fold_int8: bool = True,
         return_top8_probs: bool = True,
         v_rows: int | None = None,
+        lm_head_bs_dims: tuple[int, int, int] | None = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -1719,12 +1791,24 @@ class _CompiledDSparkSymbolicBatchHeadStep(nn.Module):
         self.write_logits = bool(write_logits)
         self.fold_int8 = bool(fold_int8)
         self.return_top8_probs = bool(return_top8_probs)
+        self.lm_head_bs_dims = tuple(int(x) for x in lm_head_bs_dims) if lm_head_bs_dims is not None else None
         rk = int(cfg.markov_rank)
         v_sz = int(v_rows) if v_rows is not None else int(cfg.padded_vocab_size)
 
-        self.unembed_weight = nn.Parameter(
-            torch.zeros(v_sz, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
-        )
+        if self.lm_head_bs_dims is not None:
+            kb, km, kh = self.lm_head_bs_dims
+            self.unembed_weight: nn.Parameter | None = None
+            self.register_buffer("lm_head_perm", torch.arange(cfg.hidden_size, dtype=torch.int32))
+            self.register_buffer("lm_head_w_bulk", torch.zeros(v_sz, kb // 2, dtype=torch.uint8))
+            self.register_buffer("lm_head_s_bulk", torch.zeros(v_sz, kb // 16, dtype=torch.uint8))
+            self.register_buffer("lm_head_w_bulk_meta", torch.ones(1, dtype=torch.float32))
+            self.register_buffer("lm_head_w_mid", torch.zeros(v_sz, km, dtype=torch.uint8))
+            self.register_buffer("lm_head_s_mid", torch.zeros(v_sz, km // 32, dtype=torch.uint8))
+            self.register_buffer("lm_head_w_hp", torch.zeros(v_sz, kh, dtype=torch.bfloat16))
+        else:
+            self.unembed_weight = nn.Parameter(
+                torch.zeros(v_sz, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+            )
         self.markov_w1 = nn.Parameter(
             torch.zeros(cfg.padded_vocab_size, rk, dtype=torch.bfloat16), requires_grad=False
         )
@@ -1763,7 +1847,27 @@ class _CompiledDSparkSymbolicBatchHeadStep(nn.Module):
         temp_buf: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         b_cur = int(anchor_toks.shape[0])
-        base_logits = F.linear(h_slots, self.unembed_weight)
+        if self.lm_head_bs_dims is not None:
+            kb, km, kh = self.lm_head_bs_dims
+            base_logits = torch.ops.mesh.block_split_linear(
+                h_slots,
+                self.lm_head_perm,
+                self.lm_head_w_bulk,
+                self.lm_head_s_bulk,
+                self.lm_head_w_mid,
+                self.lm_head_s_mid,
+                self.lm_head_w_hp,
+                kb,
+                km,
+                kh,
+                int(StorageCodec.NVFP4),
+                int(StorageCodec.MXFP8),
+                0.0,
+                self.lm_head_w_bulk_meta,
+            )
+        else:
+            assert self.unembed_weight is not None
+            base_logits = F.linear(h_slots, self.unembed_weight)
         ctx_in = torch.cat([h_slots, f_rnn_rep], dim=-1)
         b_rows = F.embedding(bias_idx, self.rnn_b_rows)
         ctx_proj = F.linear(ctx_in, self.rnn_w_ctx) + b_rows
@@ -1806,6 +1910,7 @@ def compile_batched_mtp_shape_family(
     comm_id: str = "ink2_mtp_batch_head",
     wire_mode: str = "gather",
     lib_path: str | Path | None = None,
+    lm_head_bs_dims: tuple[int, int, int] | None = None,
 ) -> CompiledShapeFamily:
     """Compile a zero-copy `CompiledShapeFamily` for batched `B >= 1` Metal 4 MTP drafting.
 
@@ -1841,7 +1946,11 @@ def compile_batched_mtp_shape_family(
     v_rows = (
         int(owner_graph._state_meta["unembed_weight"][1][0])
         if "unembed_weight" in owner_graph._state_meta
-        else int(cfg.padded_vocab_size)
+        else (
+            int(owner_graph._state_meta["lm_head_w_hp"][1][0])
+            if "lm_head_w_hp" in owner_graph._state_meta
+            else int(cfg.padded_vocab_size)
+        )
     )
     mod = _CompiledDSparkSymbolicBatchHeadStep(
         cfg,
@@ -1850,10 +1959,18 @@ def compile_batched_mtp_shape_family(
         fold_int8=eff_fold_i8,
         return_top8_probs=return_top8_probs,
         v_rows=v_rows,
+        lm_head_bs_dims=lm_head_bs_dims,
     ).eval()
     shared_buffers: dict[str, tuple[CompiledFXMetal, str]] = {}
     for nm in (
         "unembed_weight",
+        "lm_head_perm",
+        "lm_head_w_bulk",
+        "lm_head_s_bulk",
+        "lm_head_w_bulk_meta",
+        "lm_head_w_mid",
+        "lm_head_s_mid",
+        "lm_head_w_hp",
         "markov_w1",
         "rnn_w_ctx",
         "rnn_b_rows",
@@ -1961,10 +2078,12 @@ class Inkling2MTPDrafter:
         return_top8_probs: bool = False,
         codec_selection: AS5CodecSelection | None = None,
         codec_exprs: dict[str, Any] | None = None,
+        lm_head_row_step: CompiledFXMetal | None = None,
     ) -> None:
         self.cfg = cfg
         self.codec_selection = codec_selection
         self.codec_exprs = dict(codec_exprs) if codec_exprs else {}
+        self.lm_head_row_step = lm_head_row_step
         self.kv_policy = kv_policy if kv_policy is not None else cfg.kv_policy
         self.batch_draft_family = batch_draft_family
         self.ctx_step = ctx_step
@@ -2503,16 +2622,23 @@ class Inkling2MTPDrafter:
                 raise ValueError("compute_markov_q_row requires either base_logits or h_slots")
             if lm_head_weight is not None:
                 lm_w = lm_head_weight[:v_sz]
+                h_row = h_slots[r_idx : r_idx + 1].to(device=lm_w.device, dtype=lm_w.dtype)
+                base_r = F.linear(h_row, lm_w)[0].to(device=target_dev, dtype=torch.float32)
+            elif self.lm_head_row_step is not None:
+                cg_row = self.lm_head_row_step
+                cg_row.state_view("x").copy_(h_slots[r_idx : r_idx + 1].to(device="cpu", dtype=torch.bfloat16))
+                cg_row.run(n_steps=1, warm_steps=0)
+                base_r = cg_row.output_views()[0][0, :v_sz].to(device=target_dev, dtype=torch.float32)
             elif (
                 self.block_step is not None
                 and self.include_unembed
                 and "unembed_weight" in self.block_step._state_meta
             ):
                 lm_w = self.block_step.state_view("unembed_weight")[:v_sz]
+                h_row = h_slots[r_idx : r_idx + 1].to(device=lm_w.device, dtype=lm_w.dtype)
+                base_r = F.linear(h_row, lm_w)[0].to(device=target_dev, dtype=torch.float32)
             else:
                 raise ValueError("Cannot compute base_logits row without lm_head_weight")
-            h_row = h_slots[r_idx : r_idx + 1].to(device=lm_w.device, dtype=lm_w.dtype)
-            base_r = F.linear(h_row, lm_w)[0].to(device=target_dev, dtype=torch.float32)
 
         mh = self.markov_head
         if mh is not None and h_slots is not None:
@@ -3282,12 +3408,28 @@ def compile_inkling2_mtp_drafter(
     ).eval()
     _shared_emb_view: torch.Tensor | None = None
     _shared_unemb_view: torch.Tensor | None = None
+    _lm_head_bs_dims: tuple[int, int, int] | None = None
+    _LM_HEAD_BS_NAMES = (
+        "lm_head_perm",
+        "lm_head_w_bulk",
+        "lm_head_s_bulk",
+        "lm_head_w_bulk_meta",
+        "lm_head_w_mid",
+        "lm_head_s_mid",
+        "lm_head_w_hp",
+    )
     if target_bundle is not None:
         _cg_tgt0 = target_bundle["decode"]
         if "embed_tokens" in _cg_tgt0._state_meta:
             _shared_emb_view = _cg_tgt0.state_view("embed_tokens")
         if include_unembed and "unembed_weight" in _cg_tgt0._state_meta:
             _shared_unemb_view = _cg_tgt0.state_view("unembed_weight")
+        elif (
+            include_unembed
+            and target_bundle.get("lm_head_bs_dims") is not None
+            and all(nm in _cg_tgt0._state_meta for nm in _LM_HEAD_BS_NAMES)
+        ):
+            _lm_head_bs_dims = tuple(int(x) for x in target_bundle["lm_head_bs_dims"])
     mod_blk = _CompiledDSparkBlockStep(
         cfg,
         max_seq=max_seq,
@@ -3307,6 +3449,7 @@ def compile_inkling2_mtp_drafter(
         shared_embed=_shared_emb_view,
         shared_unembed=_shared_unemb_view,
         layer_codecs=layer_codecs or None,
+        lm_head_bs_dims=_lm_head_bs_dims,
     ).eval()
 
     with torch.no_grad():
@@ -3381,10 +3524,10 @@ def compile_inkling2_mtp_drafter(
                 mod_blk.embed_tokens.data[: embed_weight.shape[0]].copy_(embed_weight.to(torch.bfloat16))
             if embed_norm_weight is not None:
                 mod_blk.embed_norm_weight.data.copy_(embed_norm_weight.to(torch.bfloat16))
-            if include_unembed and unembed_weight is not None:
-                assert mod_blk.unembed_weight is not None
-                uw = unembed_weight[mod_blk.vocab_start : mod_blk.vocab_end] if mod_blk.vocab_parallel else unembed_weight
-                mod_blk.unembed_weight.data[: uw.shape[0]].copy_(uw.to(torch.bfloat16))
+        if _shared_unemb_view is None and _lm_head_bs_dims is None and include_unembed and unembed_weight is not None:
+            assert mod_blk.unembed_weight is not None
+            uw = unembed_weight[mod_blk.vocab_start : mod_blk.vocab_end] if mod_blk.vocab_parallel else unembed_weight
+            mod_blk.unembed_weight.data[: uw.shape[0]].copy_(uw.to(torch.bfloat16))
 
     n_taps = len(cfg.target_layer_ids)
     local_set = set(cfg.local_layer_ids)
@@ -3502,7 +3645,12 @@ def compile_inkling2_mtp_drafter(
                     if tgt_shape == cur_shape:
                         blk_share[nm] = (cg_tgt, nm)
                         tgt_shared_names.add(nm)
-            if include_unembed and "unembed_weight" in cg_tgt._state_meta:
+            if include_unembed and _lm_head_bs_dims is not None:
+                for nm in _LM_HEAD_BS_NAMES:
+                    if nm in cg_tgt._state_meta:
+                        blk_share[nm] = (cg_tgt, nm)
+                        tgt_shared_names.add(nm)
+            elif include_unembed and "unembed_weight" in cg_tgt._state_meta:
                 assert blk_mod.unembed_weight is not None
                 if cg_tgt._state_meta["unembed_weight"][1] == tuple(
                     blk_mod.unembed_weight.shape
