@@ -99,6 +99,11 @@ other projects, such as a game bot, and old dated records; they are not listed h
 - [design/prepared-machine.md](design/prepared-machine.md): the prepared objects of metal-microbench's LiteRT program
   run on the mesh, each with its address, extent, constructor and use at run time. Its reference baseline is the
   unchanged litert-lm 0.17.1 GPU benchmark.
+- [design/why-not-llamacpp-why-not-gguf.md](design/why-not-llamacpp-why-not-gguf.md): closed-form ridgeline and
+  pipeline-bubble analysis proving why GGUF coding schemes cannot match the mesh compositional codec algebra on
+  rate-distortion, M5 Ultra NAX TFLOP/s & INT8@INT8 dTOPS, or end-to-end goodput, validated on live M5 Ultra silicon
+  across Llama-1, DeepSeek MoE, DeepSeek MoE + Engram, and DeepSeek V4.1-Flash architectures via
+  [examples/gguf_ridgeline_demo.py](examples/gguf_ridgeline_demo.py).
 
 ## Nodes and hardware
 
