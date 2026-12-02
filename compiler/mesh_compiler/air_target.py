@@ -1,0 +1,196 @@
+"""OS-version & Apple-Silicon capability resolver for direct Apple AIR lowering.
+
+Resolves an exact compute capability record from ``etc/air-capabilities.json``
+keyed by ``(os_product_version, os_build_version, apple_silicon_capability)``.
+Unprofiled OS builds or GPU families return ``None`` so callers fall back
+transparently to the MSL frontend without withholding any capability.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+DEFAULT_CAPABILITIES_PATH = (
+    Path(__file__).resolve().parents[2] / "etc" / "air-capabilities.json"
+)
+
+
+@dataclass(frozen=True)
+class AirToolchain:
+    developer_dir: str
+    tool_dir: str
+    air_as: str
+    air_opt: str
+    metallib: str
+    air_validate: Optional[str]
+
+
+@dataclass(frozen=True)
+class AirCapability:
+    key: str
+    os_product_version: str
+    os_build_version: str
+    apple_silicon_capability: str
+    gpu_arch: str
+    air_version: Tuple[int, int, int]
+    metal_language_version: Tuple[int, int, int]
+    sdk_version: Tuple[int, int]
+    target_triple: str
+    datalayout: str
+    dtype_codes: Dict[str, int]
+    tensor_dtype_codes: Dict[str, int]
+    features: Dict[str, bool]
+    tile_policy: Dict[str, List[Dict[str, int]]]
+
+    def select_tile(self, weight_kind: str, M: int, N: int) -> Tuple[int, int, int]:
+        """Pick empirically optimal (BM, BN, nsg) for (weight_kind, M, N)."""
+        entries = self.tile_policy.get(weight_kind, [])
+        for entry in entries:
+            bm, bn, nsg = int(entry["bm"]), int(entry["bn"]), int(entry["nsg"])
+            if M <= int(entry["max_m"]) and (M % bm == 0) and (N % bn == 0):
+                return bm, bn, nsg
+        for entry in entries:
+            bm, bn, nsg = int(entry["bm"]), int(entry["bn"]), int(entry["nsg"])
+            if (M % bm == 0) and (N % bn == 0):
+                return bm, bn, nsg
+        return 64, 64, 4
+
+
+def detect_host_identity() -> Tuple[str, str, str]:
+    """Return (os_product_version, os_build_version, gpu_chipset_name)."""
+    prod_ver = ""
+    build_ver = ""
+    try:
+        prod_ver = subprocess.check_output(
+            ["sw_vers", "-productVersion"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        build_ver = subprocess.check_output(
+            ["sw_vers", "-buildVersion"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except Exception:
+        pass
+
+    gpu_name = ""
+    try:
+        out = subprocess.check_output(
+            ["system_profiler", "SPDisplaysDataType"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        m = re.search(r"Chipset Model:\s*(.+)", out)
+        if m:
+            gpu_name = m.group(1).strip()
+    except Exception:
+        pass
+    return prod_ver, build_ver, gpu_name
+
+
+def load_capabilities_db(path: Optional[Path] = None) -> Dict[str, Any]:
+    cfg_path = path or DEFAULT_CAPABILITIES_PATH
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def resolve_air_capability(
+    *,
+    os_product_version: Optional[str] = None,
+    os_build_version: Optional[str] = None,
+    silicon_capability: Optional[str] = None,
+    config_path: Optional[Path] = None,
+) -> Optional[AirCapability]:
+    """Resolve an exact AIR capability entry from etc/air-capabilities.json.
+
+    If arguments are omitted, auto-detects the local host OS & Apple Silicon GPU.
+    Returns ``None`` if no exact entry is registered (caller falls back to MSL).
+    """
+    db = load_capabilities_db(config_path)
+    aliases: Dict[str, str] = db.get("silicon_aliases", {})
+    caps: Dict[str, Any] = db.get("capabilities", {})
+
+    if os_product_version is None or os_build_version is None or silicon_capability is None:
+        det_ver, det_build, det_gpu = detect_host_identity()
+        os_product_version = os_product_version or det_ver
+        os_build_version = os_build_version or det_build
+        if silicon_capability is None:
+            silicon_capability = aliases.get(det_gpu, det_gpu.lower().replace(" ", "_"))
+    else:
+        silicon_capability = aliases.get(silicon_capability, silicon_capability)
+
+    key = f"{os_product_version}:{os_build_version}:{silicon_capability}"
+    rec = caps.get(key)
+    if rec is None:
+        return None
+
+    abi = rec["tensorops_abi"]
+    return AirCapability(
+        key=key,
+        os_product_version=rec["os_product_version"],
+        os_build_version=rec["os_build_version"],
+        apple_silicon_capability=rec["apple_silicon_capability"],
+        gpu_arch=rec["gpu_arch"],
+        air_version=tuple(rec["air_version"]),
+        metal_language_version=tuple(rec["metal_language_version"]),
+        sdk_version=tuple(rec["sdk_version"]),
+        target_triple=rec["target_triple"],
+        datalayout=rec["datalayout"],
+        dtype_codes=dict(abi["dtype_codes"]),
+        tensor_dtype_codes=dict(abi["tensor_dtype_codes"]),
+        features=dict(abi["features"]),
+        tile_policy=dict(rec["tile_policy"]),
+    )
+
+
+def find_air_toolchain(developer_dir: Optional[str] = None) -> Optional[AirToolchain]:
+    """Locate Apple's air-as, air-opt, metallib, and air-validate binaries."""
+    candidates: List[str] = []
+    if developer_dir:
+        candidates.append(developer_dir)
+    env_dd = os.environ.get("MESH_AIR_DEVELOPER_DIR") or os.environ.get("DEVELOPER_DIR")
+    if env_dd:
+        candidates.append(env_dd)
+    candidates.extend(sorted(glob.glob("/Applications/Xcode*.app/Contents/Developer"), reverse=True))
+    candidates.append("")
+
+    seen = set()
+    for dd in candidates:
+        if dd in seen:
+            continue
+        seen.add(dd)
+        env = os.environ.copy()
+        if dd:
+            env["DEVELOPER_DIR"] = dd
+        else:
+            env.pop("DEVELOPER_DIR", None)
+        try:
+            metal_path = subprocess.check_output(
+                ["xcrun", "--find", "metal"],
+                env=env,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+        except Exception:
+            continue
+        tdir = os.path.dirname(metal_path)
+        air_as = os.path.join(tdir, "air-as")
+        air_opt = os.path.join(tdir, "air-opt")
+        metallib = os.path.join(tdir, "metallib")
+        air_validate = os.path.join(tdir, "air-validate")
+        if os.path.isfile(air_as) and os.path.isfile(air_opt) and os.path.isfile(metallib):
+            return AirToolchain(
+                developer_dir=dd,
+                tool_dir=tdir,
+                air_as=air_as,
+                air_opt=air_opt,
+                metallib=metallib,
+                air_validate=air_validate if os.path.isfile(air_validate) else None,
+            )
+    return None

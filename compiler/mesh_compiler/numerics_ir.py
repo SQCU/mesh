@@ -3796,11 +3796,66 @@ class PassHoistOrthoBasisTransforms:
                     for k in dead_i:
                         del i8_cache[k]
 
+        # Fuse MG_OP_RMS_NORM (fused_fwht64, u[3] & 1) -> sole-consumer hoisted_i8_quant
+        # (do_rot == 0) into ONE 1-pass op (u[3] |= 2, outputs=[X_i8, SX])!
+        use_c2: dict[str, int] = {}
+        prod2: dict[str, int] = {}
+        for ni2, nd2 in enumerate(final_nodes):
+            for inp in nd2.inputs:
+                if inp is not None:
+                    use_c2[inp] = use_c2.get(inp, 0) + 1
+            for outp in nd2.outputs:
+                if outp is not None:
+                    prod2[outp] = ni2
+        dead_q: set[int] = set()
+        fused_rms_qi8 = 0
+        for qi, qnd in enumerate(final_nodes):
+            if qnd.kind != MG_OP_BLOCK_SPLIT_PACK or not qnd.attrs.get("hoisted_i8_quant"):
+                continue
+            if int(qnd.attrs.get("do_rot", 1)) != 0:
+                continue
+            rot_nm = qnd.inputs[0] if qnd.inputs else None
+            xi8_nm = qnd.outputs[0] if qnd.outputs else None
+            sx_nm = qnd.outputs[1] if len(qnd.outputs) > 1 else None
+            if (
+                rot_nm is None
+                or xi8_nm is None
+                or sx_nm is None
+                or rot_nm in persistent
+                or rot_nm in aliased
+                or use_c2.get(rot_nm, 0) != 1
+            ):
+                continue
+            ri2 = prod2.get(rot_nm)
+            if ri2 is None or ri2 >= qi:
+                continue
+            rnd2 = final_nodes[ri2]
+            if (
+                rnd2.kind == MG_OP_RMS_NORM
+                and rnd2.mg_dtype == MG_DTYPE_BF16
+                and (int(rnd2.u[3]) & 3) == 1
+                and len(rnd2.inputs) >= 3
+                and rnd2.inputs[2] is not None
+                and (len(rnd2.inputs) < 2 or rnd2.inputs[1] is None)
+                and (int(rnd2.u[1]) % 512) == 0
+                and int(rnd2.u[1]) <= 8192
+            ):
+                rnd2.u[3] = int(rnd2.u[3]) | 2
+                while len(rnd2.outputs) < 2:
+                    rnd2.outputs.append(None)
+                rnd2.outputs[0] = xi8_nm
+                rnd2.outputs[1] = sx_nm
+                rnd2.attrs["fused_fwht64_qi8"] = True
+                dead_q.add(qi)
+                fused_rms_qi8 += 1
+        if dead_q:
+            final_nodes = [nd for ni, nd in enumerate(final_nodes) if ni not in dead_q]
+
         graph.nodes = final_nodes
         graph.pass_log.append(
-            f"PassHoistOrthoBasisTransforms(hoisted={hoisted}, cse_reused={reused}, fused_rmsnorm={fused_rms}, i8_hoisted={hoisted_i8}, i8_reused={reused_i8})"
+            f"PassHoistOrthoBasisTransforms(hoisted={hoisted}, cse_reused={reused}, fused_rmsnorm={fused_rms}, i8_hoisted={hoisted_i8}, i8_reused={reused_i8}, fused_rmsnorm_qi8={fused_rms_qi8})"
         )
-        return hoisted + hoisted_i8
+        return hoisted + hoisted_i8 + fused_rms_qi8
 
 
 class PassFuseWcodecResidualAdd:
