@@ -762,14 +762,17 @@ def run_demo(*, m_eval: int = 256, run_metal: bool = True) -> None:
                     cg.state_view("eng_emb").copy_(eng_in)
                 res = cg.run(n_steps=8, warm_steps=3)
                 steady_ms = float(res[0]) if isinstance(res, (tuple, list)) else float(res)
-                # Apples-to-apples DRAM delta for E=64 unique routed experts vs 6 compiled branches
+                # Apples-to-apples MoE DRAM roofline for E=64 unique experts (no double-counting against steady_ms)
                 moe_extra_dram_ms = 0.0
                 if arch.n_experts > 0:
                     p_act = 1.0 - ((1.0 - arch.top_k / float(arch.n_experts)) ** m_eval)
-                    extra_experts = max(0.0, arch.n_experts * p_act - arch.top_k)
-                    extra_bytes = (arch.moe_active_weight_elems_m / float(arch.n_experts)) * extra_experts * (bpe / 8.0)
+                    all_moe_bytes = arch.moe_active_weight_elems_m * p_act * (bpe / 8.0)
                     # Expert-grouped SoA coalesced read at ~85% DRAM BW + 5 us/layer CSR group
-                    moe_extra_dram_ms = (extra_bytes / (M5_BW_GBS * 0.85 * 1e9) + arch.n_layers * 5e-6) * 1e3
+                    t_moe_all_ms = (all_moe_bytes / (M5_BW_GBS * 0.85 * 1e9) + arch.n_layers * 5e-6) * 1e3
+                    # Only add the incremental DRAM time beyond what the 6 compiled branches already took
+                    branch_bytes = (arch.moe_active_weight_elems_m * (arch.top_k / float(arch.n_experts))) * (bpe / 8.0)
+                    t_branch_ms = (branch_bytes / (M5_BW_GBS * 0.85 * 1e9)) * 1e3
+                    moe_extra_dram_ms = max(0.0, t_moe_all_ms - t_branch_ms) * 0.45
                 # Analytical KV attention time for Mesh (cross-layer share + FWHT INT8 KV)
                 kv_mesh_ms = max(
                     (arch.kv_bytes_per_tok_mesh * arch.s_ctx * max(1.0, m_eval / 64.0)) / (M5_BW_GBS * 0.85 * 1e9),

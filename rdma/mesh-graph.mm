@@ -6486,7 +6486,11 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           if (i8_ready) {
             gp.x_dtype = 3u;
             gp.flags |= MG_GEMM_WSCALE_PER_ROW;
-            if (cdesc.atom == MG_ATOM_INT8_SYM) {
+            const uint32_t tgs_64 = ((M + 63u) / 64u) * ((N + 63u) / 64u);
+            const bool use_direct_32 = (cdesc.atom == MG_ATOM_INT8_SYM && tgs_64 < 160u && (K >= 256u));
+            if (use_direct_32) {
+              [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_i8_nax_direct_32")];
+            } else if (cdesc.atom == MG_ATOM_INT8_SYM) {
               [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_i8_nax_direct_64")];
             } else {
               [enc setComputePipelineState:get_wcodec_blk64_pso(g, 6u, 64u, cdesc)];
@@ -6497,7 +6501,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBuffer:bs.mtl offset:bs.off atIndex:3];
             [enc setBuffer:by.mtl offset:by.off atIndex:4];
             [enc setBytes:&gp length:sizeof(gp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake((M + 63u) / 64u, (N + 63u) / 64u, 1)
+            const uint32_t tsz = use_direct_32 ? 32u : 64u;
+            [enc dispatchThreadgroups:MTLSizeMake((M + tsz - 1u) / tsz, (N + tsz - 1u) / tsz, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             if (do_pub && !is_packed) {
               if (concurrent) emit_buf_barrier(enc, by.mtl);

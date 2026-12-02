@@ -6035,6 +6035,81 @@ void mg_wcodec_i8_nax_direct_64(
   }
 }
 
+// 11g2. Zero-Barrier KS=4 32x32 Direct INT8@INT8 NAX GEMM (high occupancy for small M=32..128 & fine-grained MoE N=768!).
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_wcodec_i8_nax_direct_32(
+    const device int8_t* X [[buffer(0)]],
+    const device float* SX [[buffer(1)]],
+    const device int8_t* W [[buffer(2)]],
+    const device float* SW [[buffer(3)]],
+    device uchar* Y [[buffer(4)]],
+    constant MgWcodecGemmParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 group [[threadgroup_position_in_grid]]) {
+  const uint M = p.M, N = p.N, K = p.K;
+  const uint row = group.x * 32u;
+  const uint col = group.y * 32u;
+  if (row >= M || col >= N) return;
+
+  const int s_rows = int(M - row);
+  const int s_cols = int(N - col);
+
+  using ext_t = metal::dextents<int32_t, 2>;
+  using str_t = metal::array<int32_t, 2>;
+  using dev_i8_t = metal::tensor<device int8_t, ext_t, metal::tensor_inline>;
+
+  dev_i8_t tA((device int8_t*)(X + ulong(row) * ulong(K)), ext_t(int(K), s_rows), str_t{1, int(K)});
+  dev_i8_t tB((device int8_t*)(W + ulong(col) * ulong(K)), ext_t(int(K), s_cols), str_t{1, int(K)});
+  auto a_slice = [&](int k) { return tA.slice<64, 32>(k, 0); };
+  auto b_slice = [&](int k) { return tB.slice<64, 32>(k, 0); };
+  using a_t = decltype(a_slice(0));
+  using b_t = decltype(b_slice(0));
+
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 64, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto acc_i = op.get_destination_cooperative_tensor<a_t, b_t, int32_t>();
+  MG_UNROLL for (uint16_t i = 0; i < acc_i.get_capacity(); i++) acc_i[i] = 0;
+
+  const uint kb_total = K >> 6u;
+  for (uint kb = sg; kb < kb_total; kb += 4u) {
+    auto ta = a_slice(int(kb * 64u));
+    auto tb = b_slice(int(kb * 64u));
+    op.run(ta, tb, acc_i);
+  }
+
+  threadgroup int32_t sm_red[4][32 * 32];
+  threadgroup float sm_sx[32];
+  threadgroup float sm_sw[32];
+  if (tid < 32u) {
+    sm_sx[tid] = (row + tid < M) ? SX[row + tid] : 0.0f;
+    sm_sw[tid] = (col + tid < N) ? SW[col + tid] : 0.0f;
+  }
+  MG_UNROLL for (uint16_t i = 0; i < acc_i.get_capacity(); i++) {
+    if (acc_i.is_valid_element(i)) {
+      auto idx = acc_i.get_multidimensional_index(i);
+      sm_red[sg][uint(idx[1]) * 32u + uint(idx[0])] = acc_i[i];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint e = tid; e < 1024u; e += 128u) {
+    const uint r_loc = e >> 5u;
+    const uint c_loc = e & 31u;
+    const uint r_glob = row + r_loc;
+    const uint c_glob = col + c_loc;
+    if (r_glob < M && c_glob < N) {
+      int32_t tot = sm_red[0][e] + sm_red[1][e] + sm_red[2][e] + sm_red[3][e];
+      float v = float(tot) * sm_sx[r_loc] * sm_sw[c_loc];
+      mg_apply_out_epilogue(
+          Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
+          v, p.accum_out, p.softcap, p.out_dtype);
+    }
+  }
+}
+
 // 11h. Double-Buffered 64x64 2x2 Compositional INT8@INT8 NAX (INT4/INT6/INT8 -> int8_t SRAM, per-row or super-block BK=256).
 [[kernel, max_total_threads_per_threadgroup(128)]]
 void mg_wcodec_i8_nax_fc_64(
