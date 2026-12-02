@@ -3644,8 +3644,7 @@ class PassHoistOrthoBasisTransforms:
         use_counts: dict[str, int] = {}
         producers: dict[str, int] = {}
         aliased: set[str] = {v.alias_of for v in graph.values.values() if v.alias_of is not None}
-        ext_out = set(graph.outputs)
-        ext_in = set(graph.inputs)
+        persistent: set[str] = {nm for nm, v in graph.values.items() if v.is_persistent}
         for ni, nd in enumerate(new_nodes):
             for inp in nd.inputs:
                 if inp is not None:
@@ -3663,8 +3662,7 @@ class PassHoistOrthoBasisTransforms:
             if (
                 x_nm is None
                 or rot_nm is None
-                or x_nm in ext_out
-                or x_nm in ext_in
+                or x_nm in persistent
                 or x_nm in aliased
                 or use_counts.get(x_nm, 0) != 1
             ):
@@ -3708,10 +3706,10 @@ class PassFuseWcodecResidualAdd:
 
     def run(self, graph: MeshIRGraph) -> int:
         nodes = graph.nodes
-        ext_out = set(graph.outputs)
+        persistent: set[str] = {nm for nm, v in graph.values.items() if v.is_persistent}
         aliased: set[str] = {v.alias_of for v in graph.values.values() if v.alias_of is not None}
 
-        # Map each value to list of (node_idx, is_write)
+        # Map each value to list of reader node indices and latest producer index.
         val_uses: dict[str, list[int]] = {}
         val_prod: dict[str, int] = {}
         for i, nd in enumerate(nodes):
@@ -3739,7 +3737,7 @@ class PassFuseWcodecResidualAdd:
                 continue
             a_nm, b_nm = add_n.inputs[0], add_n.inputs[1]
             z_nm = add_n.outputs[0]
-            if a_nm is None or b_nm is None or a_nm == b_nm or z_nm in ext_out or z_nm in aliased:
+            if a_nm is None or b_nm is None or a_nm == b_nm or z_nm in persistent or z_nm in aliased:
                 continue
             a_nm = replace_map.get(a_nm, a_nm)
             b_nm = replace_map.get(b_nm, b_nm)
@@ -3759,18 +3757,18 @@ class PassFuseWcodecResidualAdd:
                     or float(ynd.f[0]) != 0.0
                 ):
                     continue
-                if y_cand in ext_out or y_cand in aliased or val_uses.get(y_cand) != [ai]:
+                if y_cand in persistent or y_cand in aliased or val_uses.get(y_cand) != [ai]:
                     continue
                 rv = graph.values.get(r_cand)
                 yv = graph.values.get(y_cand)
                 if (
                     rv is None
                     or yv is None
-                    or rv.buf_kind != MG_BUF_TRANSIENT
+                    or rv.is_persistent
                     or rv.mg_dtype != MG_DTYPE_BF16
                     or rv.shape != yv.shape
                     or rv.alias_of is not None
-                    or r_cand in ext_out
+                    or r_cand in persistent
                     or r_cand in aliased
                 ):
                     continue
