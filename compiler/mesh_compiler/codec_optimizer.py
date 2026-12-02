@@ -139,6 +139,7 @@ class LayerCodecCandidate:
     weighted_kl: float
     time_us: float
     lyapunov_shift: float
+    byte_time: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -262,14 +263,17 @@ def _build_kv_frontier(
             depth_L=depth_L,
             temperature=temperature,
         )
+        eff_bw_bps = node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e9
+        tot_b = n_elems * (bpe / 8.0)
         cand = LayerCodecCandidate(
             expr=ex,
             bpe=bpe,
-            total_bytes=n_elems * (bpe / 8.0),
+            total_bytes=tot_b,
             snr_db=snr_db,
             weighted_kl=spec.fisher_sensitivity * kl_val,
             time_us=round(t_us, 3),
             lyapunov_shift=mom.lyapunov_shift,
+            byte_time=tot_b + (t_us * 1e-6) * eff_bw_bps,
         )
         pts.append(cand)
         if mom.lyapunov_stable(max_lyapunov_shift):
@@ -358,6 +362,7 @@ def _build_wire_frontier(
             wire_bytes = cc.wire_bytes
         else:
             wire_bytes = n_elems * (bpe / 8.0)
+        eff_bw_bps = node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e9
         cand = LayerCodecCandidate(
             expr=ex,
             bpe=bpe,
@@ -366,6 +371,7 @@ def _build_wire_frontier(
             weighted_kl=spec.fisher_sensitivity * kl_val,
             time_us=t_us,
             lyapunov_shift=mom.lyapunov_shift,
+            byte_time=wire_bytes + (t_us * 1e-6) * eff_bw_bps,
         )
         pts.append(cand)
         if mom.lyapunov_stable(max_lyapunov_shift):
@@ -502,10 +508,11 @@ def _build_layer_frontier(
                             continue
                         strata = [BlockStratum("bulk", k_bulk, bc), BlockStratum("mid", k_mid, mc)]
                         if k_hp_eff > 0:
-                            strata.append(BlockStratum("hp", k_hp_eff, ATOM_FP32))
+                            strata.append(BlockStratum("hp", k_hp_eff, ATOM_WIRE_BF16))
                         cands.append(BlockSplitSum(strata=tuple(strata), perm_indices=ranked_asc, k_total=kt))
 
     n_params = float(nt * kt)
+    eff_bw_bps = node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e9
     pts: list[LayerCodecCandidate] = []
     stable_pts: list[LayerCodecCandidate] = []
     for ex in cands:
@@ -522,14 +529,16 @@ def _build_layer_frontier(
             depth_L=depth_L,
             temperature=temperature,
         )
+        tot_b = n_params * (bpe / 8.0)
         cand = LayerCodecCandidate(
             expr=ex,
             bpe=bpe,
-            total_bytes=n_params * (bpe / 8.0),
+            total_bytes=tot_b,
             snr_db=snr_db,
             weighted_kl=spec.fisher_sensitivity * kl_val,
             time_us=t_us,
             lyapunov_shift=mom.lyapunov_shift,
+            byte_time=tot_b + (t_us * 1e-6) * eff_bw_bps,
         )
         pts.append(cand)
         if mom.lyapunov_stable(max_lyapunov_shift):
@@ -766,9 +775,16 @@ def fit_weighted_lloyd_max_16(
     sc = wb.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
     z = (wb / sc).abs().reshape(-1)
     if h_diag is not None:
-        wt = h_diag.detach().to(torch.float32).clamp_min(1e-8).reshape(1, n_blks, 64).expand(n, n_blks, 64).reshape(-1)
+        hd = h_diag.detach().to(torch.float32).clamp_min(1e-8)
+        hd_mean = float(hd.mean().item())
+        hd_smooth = (hd + 0.15 * max(hd_mean, 1e-6)).sqrt()
+        wt = hd_smooth.reshape(1, n_blks, 64).expand(n, n_blks, 64).reshape(-1)
     else:
         wt = torch.ones_like(z)
+    nz = z > 1e-6
+    if bool(nz.any()):
+        z = z[nz]
+        wt = wt[nz]
     if z.numel() > max_samples:
         step = max(1, z.numel() // max_samples)
         z = z[::step]

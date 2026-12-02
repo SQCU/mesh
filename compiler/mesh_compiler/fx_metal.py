@@ -5696,7 +5696,7 @@ def compile_compressed_module(
         temperature=temperature,
         allow_ldlq=allow_ldlq,
         allow_lut_atoms=allow_lut_atoms,
-        cost_objective="total_bytes",
+        cost_objective="byte_time",
     )
     asgn_by_name = {a.name: a for a in plan.assignments}
 

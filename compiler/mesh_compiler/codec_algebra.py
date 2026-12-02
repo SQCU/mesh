@@ -852,11 +852,22 @@ def evaluate_codec_expr(
             t_us = t_in + node.launch_alpha_us + (x_bytes / (eff_bw * 1e9)) * 1e6
     elif isinstance(expr, BlockSplitSum):
         active = [s for s in expr.strata if s.width > 0]
-        # MG_OP_BLOCK_SPLIT_PACK prologue: single coalesced read+write of X (derived from NodeArch BW).
-        if len(active) > 1:
-            x_bytes = float(m) * float(k) * 4.0
-            eff_bw = (bw_gbs if bw_gbs is not None else node.total_dram_bw_gbs) * node.mem_bw_efficiency
-            t_us = node.launch_alpha_us + (x_bytes / (eff_bw * 1e9)) * 1e6
+        eff_bw = (bw_gbs if bw_gbs is not None else node.total_dram_bw_gbs) * node.mem_bw_efficiency
+        n_act = len(active)
+        if n_act > 1:
+            # CompiledCodecLinear lowers each stratum via:
+            #   1) aten::index_select -> MG_OP_BLOCK_SPLIT_PACK gather (read+write m*w BF16 + launch)
+            #   2) unhoisted per-stratum FWHT64 (cannot CSE across distinct sliced widths)
+            #   3) per-stratum WCODEC_LINEAR matmul
+            #   4) (n_act - 1) ELEMENTWISE output-add ops (read y + read part + write y + launch)
+            gather_us = sum(
+                node.launch_alpha_us + (float(m) * float(s.width) * 4.0 / (eff_bw * 1e9)) * 1e6
+                for s in active
+            )
+            add_us = float(n_act - 1) * (
+                node.launch_alpha_us + (float(m) * float(n) * 6.0 / (eff_bw * 1e9)) * 1e6
+            )
+            t_us = gather_us + add_us
         else:
             t_us = 0.0
         for s in active:
@@ -867,7 +878,7 @@ def evaluate_codec_expr(
                 k=s.width,
                 bw_gbs=bw_gbs,
                 node_arch=node,
-                basis_hoisted=True,
+                basis_hoisted=(n_act == 1 and basis_hoisted),
                 depth_L=depth_L,
                 temperature=temperature,
             )

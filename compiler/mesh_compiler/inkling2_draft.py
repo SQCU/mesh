@@ -3359,10 +3359,20 @@ def compile_inkling2_mtp_drafter(
         inv_d = (1.0 / d_vec.to(device=h64.device, dtype=torch.float32)).reshape(-1, 64)
         return h64 * inv_d.unsqueeze(2) * inv_d.unsqueeze(1)
 
+    from .codec_algebra import AtomId, BasisKind, ScaleFmt
+
     eval_desc_fold = (
         weight_codec
         if isinstance(weight_codec, CodecDescriptor)
-        else (lower_expr_to_descriptor(weight_codec) if isinstance(weight_codec, CodecExpr) else None)
+        else (
+            lower_expr_to_descriptor(weight_codec)
+            if isinstance(weight_codec, CodecExpr)
+            else (
+                CodecDescriptor(AtomId.LUT4_16, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, 0, 1)
+                if (max_bpe is not None and float(max_bpe) < 6.0)
+                else CodecDescriptor(AtomId.INT6_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, 0, 0)
+            )
+        )
     )
     from .codec_optimizer import solve_optimal_diagonal_gauge
 
@@ -3533,7 +3543,7 @@ def compile_inkling2_mtp_drafter(
                 temperature=0.7,
                 allow_ldlq=True,
                 allow_lut_atoms=True,
-                cost_objective="total_bytes",
+                cost_objective="byte_time",
             )
             for asgn in net_plan.assignments:
                 layer_codecs[asgn.name] = asgn.expr
