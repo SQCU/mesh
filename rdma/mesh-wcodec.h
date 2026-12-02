@@ -5376,28 +5376,31 @@ template <int TM>
   const ulong rec_b = ulong(FC_SPARSE_K) * (1ul + val_b);
 
   float acc[TM];
-  MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) acc[m] = 0.0f;
+  const device bfloat* xr[TM];
+  const device vec<bfloat, 4>* x4p[TM];
+  MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) {
+    acc[m] = 0.0f;
+    const ulong mo = ulong(min(m, M - 1u)) * ulong(K);
+    xr[m] = X + mo;
+    x4p[m] = reinterpret_cast<const device vec<bfloat, 4>*>(X + mo);
+  }
   for (uint kb = b_loc; kb < kb_total; kb += 8u) {
     const ulong blk = row_blk0 + ulong(kb);
     float4 f0, f1, f2, f3;
     mg_blk64_decode16_fc(w_data, w_scale_raw, sm_cb, blk, sub, f0, f1, f2, f3);
-    const uint k_off = kb * 64u + sub * 16u;
+    const uint k4 = (kb << 4u) + (sub << 2u);
     MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) {
-      if (m < M) {
-        const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m) * ulong(K) + k_off);
-        acc[m] += dot(f0, float4(x4[0])) + dot(f1, float4(x4[1]))
-                + dot(f2, float4(x4[2])) + dot(f3, float4(x4[3]));
-      }
+      const device vec<bfloat, 4>* x4 = x4p[m] + k4;
+      acc[m] += dot(f0, float4(x4[0])) + dot(f1, float4(x4[1]))
+              + dot(f2, float4(x4[2])) + dot(f3, float4(x4[3]));
     }
-    if (FC_SPARSE_K > 0u && sub == 0u) {
+    if (FC_SPARSE_K > 0u && sub < FC_SPARSE_K) {
       const device uchar* mp = w_meta + hdr_b + blk * rec_b;
-      for (uint si = 0u; si < FC_SPARSE_K; ++si) {
-        const uint col = kb * 64u + (uint(mp[si]) & 63u);
+      for (uint si = sub; si < FC_SPARSE_K; si += 4u) {
+        const uint col = (kb << 6u) + (uint(mp[si]) & 63u);
         const float sv = mg_read_sparse_val_fc(mp + FC_SPARSE_K + si * val_b);
         MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) {
-          if (m < M) {
-            acc[m] = fma(sv, float(X[ulong(m) * ulong(K) + col]), acc[m]);
-          }
+          acc[m] = fma(sv, float(xr[m][col]), acc[m]);
         }
       }
     }
@@ -5474,34 +5477,42 @@ template <int TM>
 
   float ag[TM];
   float au[TM];
-  MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+  const device bfloat* xr[TM];
+  const device vec<bfloat, 4>* x4p[TM];
+  MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) {
+    ag[m] = 0.0f;
+    au[m] = 0.0f;
+    const ulong mo = ulong(min(m, M - 1u)) * ulong(K);
+    xr[m] = X + mo;
+    x4p[m] = reinterpret_cast<const device vec<bfloat, 4>*>(X + mo);
+  }
   for (uint kb = b_loc; kb < kb_total; kb += 8u) {
     const ulong blk = row_blk0 + ulong(kb);
-    float4 g0, g1, g2, g3, u0, u1, u2, u3;
-    mg_blk64_decode16_fc(wg_data, wg_scale, sm_cb_g, blk, sub, g0, g1, g2, g3);
-    mg_blk64_decode16_fc(wu_data, wu_scale, sm_cb_u, blk, sub, u0, u1, u2, u3);
-    const uint k_off = kb * 64u + sub * 16u;
+    const uint k4 = (kb << 4u) + (sub << 2u);
+    float4 w0, w1, w2, w3;
+    mg_blk64_decode16_fc(wg_data, wg_scale, sm_cb_g, blk, sub, w0, w1, w2, w3);
     MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) {
-      if (m < M) {
-        const device vec<bfloat, 4>* x4 = reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(m) * ulong(K) + k_off);
-        const float4 xv0 = float4(x4[0]), xv1 = float4(x4[1]), xv2 = float4(x4[2]), xv3 = float4(x4[3]);
-        ag[m] += dot(g0, xv0) + dot(g1, xv1) + dot(g2, xv2) + dot(g3, xv3);
-        au[m] += dot(u0, xv0) + dot(u1, xv1) + dot(u2, xv2) + dot(u3, xv3);
-      }
+      const device vec<bfloat, 4>* x4 = x4p[m] + k4;
+      ag[m] += dot(w0, float4(x4[0])) + dot(w1, float4(x4[1]))
+             + dot(w2, float4(x4[2])) + dot(w3, float4(x4[3]));
     }
-    if (FC_SPARSE_K > 0u && sub == 0u) {
+    mg_blk64_decode16_fc(wu_data, wu_scale, sm_cb_u, blk, sub, w0, w1, w2, w3);
+    MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) {
+      const device vec<bfloat, 4>* x4 = x4p[m] + k4;
+      au[m] += dot(w0, float4(x4[0])) + dot(w1, float4(x4[1]))
+             + dot(w2, float4(x4[2])) + dot(w3, float4(x4[3]));
+    }
+    if (FC_SPARSE_K > 0u && sub < FC_SPARSE_K) {
       const device uchar* mpg = wg_meta + hdr_b + blk * rec_b;
       const device uchar* mpu = wu_meta + hdr_b + blk * rec_b;
-      for (uint si = 0u; si < FC_SPARSE_K; ++si) {
-        const uint colg = kb * 64u + (uint(mpg[si]) & 63u);
+      for (uint si = sub; si < FC_SPARSE_K; si += 4u) {
+        const uint colg = (kb << 6u) + (uint(mpg[si]) & 63u);
         const float svg = mg_read_sparse_val_fc(mpg + FC_SPARSE_K + si * val_b);
-        const uint colu = kb * 64u + (uint(mpu[si]) & 63u);
+        const uint colu = (kb << 6u) + (uint(mpu[si]) & 63u);
         const float svu = mg_read_sparse_val_fc(mpu + FC_SPARSE_K + si * val_b);
         MG_UNROLL for (uint m = 0u; m < uint(TM); ++m) {
-          if (m < M) {
-            ag[m] = fma(svg, float(X[ulong(m) * ulong(K) + colg]), ag[m]);
-            au[m] = fma(svu, float(X[ulong(m) * ulong(K) + colu]), au[m]);
-          }
+          ag[m] = fma(svg, float(xr[m][colg]), ag[m]);
+          au[m] = fma(svu, float(xr[m][colu]), au[m]);
         }
       }
     }

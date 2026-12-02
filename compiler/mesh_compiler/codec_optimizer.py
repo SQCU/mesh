@@ -906,7 +906,7 @@ def quantize_block64_ldlq(
     *,
     bits: int = 4,
     codebook: Sequence[float] | None = None,
-    damp_frac: float = 0.01,
+    damp_frac: float = 0.15,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Offline Block-64 Cholesky LDLQ Hessian-weighted error-diffusion quantizer.
 
@@ -1079,7 +1079,7 @@ def quantize_nvfp4_ldlq_2d(
     weight: torch.Tensor,
     hessian_64: torch.Tensor,
     *,
-    damp_frac: float = 0.01,
+    damp_frac: float = 0.15,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Block-64 Cholesky LDLQ quantizer onto the exact NVFP4 (block-16 FP8 + FP4_E2M1) grid."""
     wf = weight.detach().to(torch.float32).contiguous()

@@ -6460,6 +6460,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             const BufSlot &bsu = (op.in[5] >= 0 ? g->bufs[op.in[5]] : bwu);
             const BufSlot &bmu = (op.in[6] >= 0 ? g->bufs[op.in[6]] : bwu);
             const uint32_t var = (M <= 4u) ? 3u : 4u;
+            const uint32_t sg_glu = (M > 4u) ? 2u : sg_tg;
             [enc setComputePipelineState:get_wcodec_blk64_pso(g, var, 16u, cdesc)];
             [enc setBuffer:x_use offset:x_use_off atIndex:0];
             [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
@@ -6471,13 +6472,14 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBuffer:by.mtl offset:by.off atIndex:7];
             [enc setBytes:&gp length:sizeof(gp) atIndex:8];
             [enc setBytes:&act_mode length:sizeof(act_mode) atIndex:9];
-            [enc dispatchThreadgroups:MTLSizeMake((N + sg_tg - 1u) / sg_tg, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(sg_tg * 32u, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((N + sg_glu - 1u) / sg_glu, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(sg_glu * 32u, 1, 1)];
             break;
           }
           const bool use_gemv = compiler_exec ? (exec_cd == MG_EXEC_SIMD_GEMV && M <= 8u) : (M <= 8u);
           if (use_gemv) {
             const uint32_t var = (M <= 4u) ? 0u : 2u;
+            const uint32_t sg_gv = (M > 4u && N <= 4096u) ? 2u : sg_tg;
             [enc setComputePipelineState:get_wcodec_blk64_pso(g, var, 16u, cdesc)];
             [enc setBuffer:x_use offset:x_use_off atIndex:0];
             [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
@@ -6485,8 +6487,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBuffer:bm.mtl offset:bm.off atIndex:3];
             [enc setBuffer:by.mtl offset:by.off atIndex:4];
             [enc setBytes:&gp length:sizeof(gp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake((N + sg_tg - 1u) / sg_tg, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(sg_tg * 32u, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((N + sg_gv - 1u) / sg_gv, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(sg_gv * 32u, 1, 1)];
           } else {
             const uint32_t tsm = (tsm_hint == 1u) ? 16u : ((tsm_hint == 2u) ? 32u : ((M <= 16u) ? 16u : 32u));
             [enc setComputePipelineState:get_wcodec_blk64_pso(g, 1u, tsm, cdesc)];

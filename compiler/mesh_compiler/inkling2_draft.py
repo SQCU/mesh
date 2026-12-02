@@ -3436,6 +3436,8 @@ def compile_inkling2_mtp_drafter(
                 fold_summary[pfx + "gate_up"] = al_mlp
             if st_down is not None:
                 d_dn, al_dn = solve_optimal_diagonal_gauge(down_w, st_down.act_rms, hessian_64=h_down, desc=eval_desc_fold)
+                if eval_desc_fold is not None and int(eval_desc_fold.lut_kind) == 2:
+                    d_dn = d_dn.clamp(min=0.5, max=4.0)
                 up_w = up_w / d_dn.unsqueeze(1)
                 down_w = down_w * d_dn.unsqueeze(0)
                 h_down = _transform_h64(h_down, d_dn)
@@ -3505,7 +3507,7 @@ def compile_inkling2_mtp_drafter(
                     col_n = w_t.float().norm(dim=0)
                     a_r = eff_act_rms.get(pfx + name)
                     if a_r is not None and a_r.numel() == k_in:
-                        col_n = col_n * a_r.to(device=col_n.device, dtype=torch.float32)
+                        col_n = col_n * a_r.to(device=col_n.device, dtype=torch.float32).clamp_min(1e-4).sqrt()
                     col_norms = tuple(col_n.tolist())
                     t_mom = measure_tensor_moments(w_t)
                     layer_specs.append(
