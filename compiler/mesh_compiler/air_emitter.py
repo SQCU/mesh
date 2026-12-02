@@ -2583,8 +2583,8 @@ def lower_mesh_ir_to_air(
             if cd.sparse_k != 0:
                 continue
 
-            # INT8@INT8 / INT6@INT8 / INT4@INT8 execution codomain (MG_EXEC_MPP_I8 == 5)
-            if exec_cd == 5 and cd.scale_fmt == ScaleFmt.PER_ROW_FP32 and M >= 32:
+            # INT8@INT8 / INT6@INT8 / INT4@INT8 execution codomain (MG_EXEC_MPP_I8 == 2)
+            if exec_cd in (0, int(nir.ExecCodomain.MPP_I8)) and cd.scale_fmt == ScaleFmt.PER_ROW_FP32 and M >= 32:
                 if cd.atom == AtomId.INT8_SYM:
                     bm, bn, nsg = resolved.select_tile("i8", M, N)
                     if (M % bm) == 0 and (N % bn) == 0:
