@@ -253,9 +253,10 @@ class _CompiledAttention(nn.Module):
         seq_lens: torch.Tensor,
         q_len: int,
         return_aux: bool = False,
+        return_agcache: bool = False,
         q_positions: torch.Tensor | None = None,
         tree_parent: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         q_raw = F.linear(x_q, self.wq_du)
         k_raw = F.linear(x_k, self.wk_dv)
         v_raw = F.linear(x_v, self.wv_dv)
@@ -354,6 +355,10 @@ class _CompiledAttention(nn.Module):
         out = F.linear(attn_g, self.wo_ud)
         if self.world_size > 1 and not self.attn_replicated:
             out = torch.ops.mesh.all_reduce_sum(out)
+        if return_agcache:
+            if return_aux:
+                return out, k_out, v_out, k_raw, v_raw, q_out, r_out, sinks, attn_g
+            return out, q_out, r_out, sinks, attn_g
         if return_aux:
             return out, k_out, v_out, k_raw, v_raw
         return out
@@ -529,8 +534,12 @@ class Inkling2CompiledStep(nn.Module):
         last_token_only: bool = True,
         tail_mxfp8_repack: StorageCodec | None = None,
         tap_visits: tuple[int, ...] = (),
+        tap_source: str = "partial",
         kv_share_visit: int = -1,
         return_sconv_inputs: bool = False,
+        return_agcache_qrs: bool = False,
+        return_attn_g: bool = False,
+        steer_visit: int | None = None,
         vocab_parallel: bool = False,
         attn_replicated: bool | list[bool] | tuple[bool, ...] = False,
         verify_in_cb: bool = False,
@@ -544,8 +553,14 @@ class Inkling2CompiledStep(nn.Module):
         self.last_token_only = last_token_only
         self.tail_mxfp8_repack = tail_mxfp8_repack
         self.tap_visits = tuple(int(v) for v in tap_visits)
+        if tap_source not in ("partial", "attn_in"):
+            raise ValueError(f"Unsupported tap_source={tap_source!r}; expected 'partial' or 'attn_in'")
+        self.tap_source = str(tap_source)
         self.kv_share_visit = int(kv_share_visit)
         self.return_sconv_inputs = bool(return_sconv_inputs)
+        self.return_agcache_qrs = bool(return_agcache_qrs)
+        self.return_attn_g = bool(return_attn_g)
+        self.steer_visit = int(steer_visit) if steer_visit is not None else None
         self.vocab_parallel = bool(vocab_parallel) and (world_size > 1)
         self.verify_in_cb = bool(verify_in_cb) and (not self.vocab_parallel)
         self.lm_head_bs_dims = tuple(int(x) for x in lm_head_bs_dims) if lm_head_bs_dims is not None else None
@@ -693,7 +708,8 @@ class Inkling2CompiledStep(nn.Module):
         local_block_table: torch.Tensor | None = None,
         local_page_codecs: torch.Tensor | None = None,
         local_page_offsets: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        steer_vec: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         t_len = int(tok.shape[0])
         if pre_k_conv is not None and pre_v_conv is not None and pre_attn_conv is not None and pre_mlp_conv is not None:
             n_vis = int(self.cfg.num_layer_visits)
@@ -724,6 +740,10 @@ class Inkling2CompiledStep(nn.Module):
         v_sconv_ins: list[torch.Tensor] = []
         attn_sconv_ins: list[torch.Tensor] = []
         mlp_sconv_ins: list[torch.Tensor] = []
+        ag_qs: list[torch.Tensor] = []
+        ag_rs: list[torch.Tensor] = []
+        ag_sinks: list[torch.Tensor] = []
+        ag_attn_gs: list[torch.Tensor] = []
 
         for visit_idx, (lid, pass_idx) in enumerate(self.cfg.visits):
             layer = self.layers[lid]
@@ -744,7 +764,7 @@ class Inkling2CompiledStep(nn.Module):
                     stack_t = prelude_stack_t
                     partial = prelude_partial
 
-            if visit_idx in tap_set:
+            if self.tap_source == "partial" and visit_idx in tap_set:
                 taps_by_visit[visit_idx] = partial
 
             messages: torch.Tensor | None = None
@@ -782,7 +802,11 @@ class Inkling2CompiledStep(nn.Module):
                     else:
                         x_q, x_k, x_v = mixed[0], mixed[1], mixed[2]
 
+            if self.tap_source == "attn_in" and visit_idx in tap_set:
+                taps_by_visit[visit_idx] = x_q
+
             need_attn_aux = (visit_idx == self.kv_share_visit) or self.return_sconv_inputs
+            need_agcache = self.return_agcache_qrs or self.return_attn_g
             if self.swa_split_kv and local_kv_pools is not None:
                 pool_i = self._visit_pool_idx[visit_idx]
                 if layer.is_local:
@@ -814,10 +838,29 @@ class Inkling2CompiledStep(nn.Module):
                 seq_lens,
                 t_len,
                 return_aux=need_attn_aux,
+                return_agcache=need_agcache,
                 q_positions=q_positions,
                 tree_parent=tree_parent,
             )
-            if need_attn_aux:
+            if need_agcache:
+                if need_attn_aux:
+                    attn_raw, k_out_v, v_out_v, k_raw_v, v_raw_v, q_out_v, r_out_v, sinks_v, attn_g_v = attn_res_v
+                    if visit_idx == self.kv_share_visit:
+                        kv_share_k = k_out_v
+                        kv_share_v = v_out_v
+                    if self.return_sconv_inputs:
+                        k_sconv_ins.append(k_raw_v)
+                        v_sconv_ins.append(v_raw_v)
+                        attn_sconv_ins.append(attn_raw)
+                else:
+                    attn_raw, q_out_v, r_out_v, sinks_v, attn_g_v = attn_res_v
+                if self.return_agcache_qrs:
+                    ag_qs.append(q_out_v)
+                    ag_rs.append(r_out_v)
+                    ag_sinks.append(sinks_v)
+                if self.return_attn_g:
+                    ag_attn_gs.append(attn_g_v)
+            elif need_attn_aux:
                 attn_raw, k_out_v, v_out_v, k_raw_v, v_raw_v = attn_res_v
                 if visit_idx == self.kv_share_visit:
                     kv_share_k = k_out_v
@@ -866,6 +909,8 @@ class Inkling2CompiledStep(nn.Module):
                 partial = attn_out + mlp_out
             else:
                 partial = partial + attn_out + mlp_out
+            if self.steer_visit is not None and steer_vec is not None and visit_idx == self.steer_visit:
+                partial = partial + steer_vec
 
         final_hidden_all = torch.ops.mesh.attn_res_mix_q(
             stack_t, partial, None, self.output_query, self.norm_weight, eps, norm_v
@@ -912,7 +957,13 @@ class Inkling2CompiledStep(nn.Module):
             primary_out = torch.ops.mesh.vocab_argmax(logits, tok, seq_lens, self.vocab_start, False)
         else:
             primary_out = self._project_logits(final_hidden, softcap=float(self.cfg.final_logit_softcapping))
-        if not self.tap_visits and self.kv_share_visit < 0 and not self.return_sconv_inputs:
+        if (
+            not self.tap_visits
+            and self.kv_share_visit < 0
+            and not self.return_sconv_inputs
+            and not self.return_agcache_qrs
+            and not self.return_attn_g
+        ):
             return primary_out
         outs: list[torch.Tensor] = [primary_out]
         if self.tap_visits:
@@ -926,6 +977,12 @@ class Inkling2CompiledStep(nn.Module):
             outs.append(torch.cat(v_sconv_ins, dim=0))
             outs.append(torch.cat(attn_sconv_ins, dim=0))
             outs.append(torch.cat(mlp_sconv_ins, dim=0))
+        if self.return_agcache_qrs:
+            outs.append(torch.cat(ag_qs, dim=0))
+            outs.append(torch.cat(ag_rs, dim=0))
+            outs.append(torch.cat(ag_sinks, dim=0))
+        if self.return_attn_g:
+            outs.append(torch.cat(ag_attn_gs, dim=0))
         return tuple(outs)
 
 
@@ -2583,7 +2640,132 @@ def compile_inkling2_buckets(
         "layer_1push": tuple(layer_1push),
         "push_mode": push_mode_summary,
         "stream_stats": stream_stats,
+        "tail_mxfp8_repack": tail_mxfp8_repack,
+        "comm_id": comm_id,
+        "wire_mode": wire_mode,
     }
+
+
+def compile_inkling2_probe_step(
+    bundle: dict[str, Any],
+    *,
+    t_len: int = 1,
+    tap_visits: tuple[int, ...] | None = None,
+    tap_source: str = "attn_in",
+    return_agcache_qrs: bool = True,
+    return_attn_g: bool = False,
+    steer_visit: int | None = None,
+    last_token_only: bool = False,
+    comm_id: str | None = None,
+) -> CompiledFXMetal:
+    """Lazily compile a zero-copy-shared R-Cache + AG-Cache probe graph on top of `bundle["decode"]`.
+
+    Shares 100% of model weights, paged `kv_pools`/`local_kv_pools`, `page_codecs`/`page_offsets`,
+    `block_table`/`local_block_table`, and `*_conv_states` zero-copy with `bundle["decode"]`, so
+    baseline serving graphs remain completely untouched and zero weight/KV memory is duplicated.
+    """
+    cfg: Inkling2CompiledConfig = bundle["config"]
+    cg_dec: CompiledFXMetal = bundle["decode"]
+    page_table_owner: CompiledFXMetal = bundle.get("page_table_owner", cg_dec)
+    world_size = int(bundle.get("world_size", 1))
+    rank = int(bundle.get("rank", 0))
+    layer_1push = tuple(bundle.get("layer_1push") or ([False] * cfg.num_hidden_layers))
+    any_1push = bool(bundle.get("attn_replicated", False))
+    attn_ws_max = 1 if any_1push else world_size
+    n_kv_local = cfg.num_key_value_heads // attn_ws_max
+    max_seq_len = int(bundle["max_seq_len"])
+    page_size = int(bundle["page_size"])
+    max_pages = max(2, (max_seq_len + page_size - 1) // page_size)
+    page_bytes_per_side = int(bundle["page_bytes_per_side"])
+    pool_bytes_per_visit = int(bundle["pool_bytes_per_visit"])
+    swa_split_kv = bool(bundle.get("swa_split_kv", False))
+    n_global_visits = int(bundle.get("n_global_visits", cfg.num_layer_visits))
+    n_local_visits = int(bundle.get("n_local_visits", 0))
+    max_local_pages = int(bundle.get("max_local_pages", max_pages))
+    local_pool_bytes_per_visit = int(bundle.get("local_pool_bytes_per_visit", 0))
+    kv_pool_visits = n_global_visits if swa_split_kv else cfg.num_layer_visits
+    kv_policy = bundle.get("kv_policy")
+    tail_mxfp8_repack = bundle.get("tail_mxfp8_repack")
+    lm_head_bs_dims = bundle.get("lm_head_bs_dims")
+    vocab_parallel = bool(bundle.get("vocab_parallel", False))
+    wire_mode = str(bundle.get("wire_mode", "gather"))
+    base_comm_id = str(bundle.get("comm_id", "inkling2"))
+
+    eff_taps = tuple(range(cfg.num_layer_visits + 1)) if tap_visits is None else tuple(int(v) for v in tap_visits)
+    t_len_i = max(1, int(t_len))
+
+    with torch.device("meta"):
+        mod_probe = Inkling2CompiledStep(
+            cfg,
+            world_size=world_size,
+            rank=rank,
+            last_token_only=bool(last_token_only),
+            tail_mxfp8_repack=tail_mxfp8_repack,
+            tap_visits=eff_taps,
+            tap_source=tap_source,
+            kv_share_visit=-1,
+            return_sconv_inputs=False,
+            return_agcache_qrs=bool(return_agcache_qrs),
+            return_attn_g=bool(return_attn_g),
+            steer_visit=steer_visit,
+            vocab_parallel=vocab_parallel,
+            attn_replicated=layer_1push,
+            lm_head_bs_dims=lm_head_bs_dims,
+            swa_split_kv=swa_split_kv,
+        ).eval()
+
+    base_meta = (
+        torch.zeros((t_len_i,), dtype=torch.int32, device="meta"),
+        torch.arange(t_len_i, dtype=torch.int64, device="meta"),
+        torch.arange(max_pages, dtype=torch.int32, device="meta").unsqueeze(0),
+        torch.tensor([t_len_i], dtype=torch.int32, device="meta"),
+        torch.ones((t_len_i,), dtype=torch.float32, device="meta"),
+        torch.zeros((max_pages,), dtype=torch.uint8, device="meta"),
+        torch.arange(max_pages, dtype=torch.int64, device="meta") * page_bytes_per_side,
+        torch.zeros((kv_pool_visits, pool_bytes_per_visit), dtype=torch.uint8, device="meta"),
+        torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16, device="meta"),
+        torch.zeros((cfg.num_layer_visits, n_kv_local * cfg.head_dim, 3), dtype=torch.bfloat16, device="meta"),
+        torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16, device="meta"),
+        torch.zeros((cfg.num_layer_visits, cfg.hidden_size, 3), dtype=torch.bfloat16, device="meta"),
+    )
+    local_meta = (
+        (
+            torch.zeros((n_local_visits, local_pool_bytes_per_visit), dtype=torch.uint8, device="meta"),
+            torch.arange(t_len_i, dtype=torch.int64, device="meta"),
+            torch.zeros((1, max_pages), dtype=torch.int32, device="meta"),
+            torch.zeros((max_local_pages,), dtype=torch.uint8, device="meta"),
+            torch.arange(max_local_pages, dtype=torch.int64, device="meta") * page_bytes_per_side,
+        )
+        if swa_split_kv
+        else (None,) * 5
+    )
+    steer_meta = (
+        (torch.zeros((t_len_i, cfg.hidden_size), dtype=torch.bfloat16, device="meta"),)
+        if steer_visit is not None
+        else ()
+    )
+    if swa_split_kv or steer_visit is not None:
+        meta_inputs: tuple[Any, ...] = base_meta + (None,) * 11 + local_meta + steer_meta
+    else:
+        meta_inputs = base_meta
+
+    per_step_inputs = {"tok", "slot_mapping", "local_slot_mapping", "seq_lens", "tau", "steer_vec"}
+    share_map = {k: (cg_dec, k) for k in cg_dec._state_meta if k not in per_step_inputs}
+    ep_probe = torch.export.export(mod_probe, meta_inputs)
+    tag = comm_id or f"{base_comm_id}_probe_t{t_len_i}_ag{int(return_agcache_qrs)}_g{int(return_attn_g)}_sv{steer_visit}"
+    cg_probe = compile_fx_to_metal(
+        ep_probe,
+        world_size=world_size,
+        rank=rank,
+        comm_id=tag,
+        wire_mode=wire_mode,
+        shared_buffers=share_map,
+        kv_policy=kv_policy,
+        shared_page_table_from=page_table_owner,
+    )
+    if steer_visit is not None and "steer_vec" in cg_probe._state_meta:
+        cg_probe.state_view("steer_vec").zero_()
+    return cg_probe
 
 
 def reset_inkling2_state(bundle: dict[str, Any]) -> None:
