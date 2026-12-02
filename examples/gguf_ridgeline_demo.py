@@ -324,19 +324,19 @@ class DeepSeekMoEBlock(nn.Module):
             self.v = None
         self.o = fac.make(d, d, b + 1)
 
-        # Optional DeepSeek Engram conditional memory branch (lookup -> W_K/W_V -> gate -> short-conv -> add)
+        # Optional DeepSeek Engram conditional memory branch (lookup -> W_K/W_V -> gate -> norm+SiLU -> add)
         if has_engram:
             self.eng_n_q = RMSNormMod(d)
             self.eng_n_k = RMSNormMod(d)
             self.eng_wk = fac.make(d_eng, d, b + 2)
             self.eng_wv = fac.make(d_eng, d, b + 2)
-            self.eng_conv_w = nn.Parameter(torch.randn(1, d, dtype=torch.bfloat16) * 0.25)
+            self.eng_post_norm = RMSNormMod(d)
         else:
             self.eng_n_q = None
 
         self.n2 = RMSNormMod(d)
-        # Router gate (D -> 64 experts)
-        self.router = fac.make(d, 64, b + 3)
+        # Router gate (D -> 64 experts) shares wrow = b + 4 with sh_gate/exp_gates so n2 fuses RMSNorm+FWHT64!
+        self.router = fac.make(d, 64, b + 4)
         # Dense shared expert
         self.sh_gate = fac.make(d, d_shared, b + 4)
         self.sh_up = fac.make(d, d_shared, b + 4)
@@ -366,9 +366,9 @@ class DeepSeekMoEBlock(nn.Module):
         if self.has_engram and eng_emb is not None and self.eng_n_q is not None:
             ek = self.eng_wk(eng_emb)
             ev = self.eng_wv(eng_emb)
-            # Context-aware Engram gate: sigmoid(RMSNorm(x) * RMSNorm(ek)) * ev -> short-conv + SiLU
+            # Context-aware Engram gate: sigmoid(RMSNorm(x) * RMSNorm(ek)) * ev -> post-norm + SiLU
             gv = torch.sigmoid(self.eng_n_q(x) * self.eng_n_k(ek)) * ev
-            x = x + F.silu(gv * self.eng_conv_w)
+            x = x + F.silu(self.eng_post_norm(gv)) * 0.25
 
         h2 = self.n2(x)
         # DeepSeek-V3/V4.1 sigmoid router gate (D -> 64 experts)

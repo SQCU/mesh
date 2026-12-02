@@ -2073,8 +2073,8 @@ class PassFuseSoftcapAndActivations:
                                         changed = True
                                         continue
 
-                # Pattern 3: Trailing scalar mul (MG_EW_SCALE) -> fold into f[1] (scale)
-                if sub1 == MG_EW_SCALE:
+                # Pattern 3: Trailing scalar mul (MG_EW_SCALE) -> fold into f[1] (scale) on MG_OP_LINEAR only
+                if sub1 == MG_EW_SCALE and node.kind not in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
                     s_val = float(u1.f[0])
                     node.f[1] = (float(node.f[1]) * s_val) if node.f[1] != 0.0 else s_val
                     final_out = u1.outputs[0]
@@ -3707,11 +3707,100 @@ class PassHoistOrthoBasisTransforms:
         if dead_packs:
             new_nodes = [nd for ni, nd in enumerate(new_nodes) if ni not in dead_packs]
 
-        graph.nodes = new_nodes
+        # CSE-hoist shared (X_i8, SX) per-row activation quantization for PER_ROW_FP32 MPP_I8 consumers (M >= 32)!
+        # Eliminates redundant per-op quantization AND eliminates g->wcodec_scratch wave serialization across
+        # concurrent Q/K/V, Gate/Up, and MoE expert projections.
+        i8_cache: dict[tuple[str, int, int, int, int], tuple[str, str]] = {}
+        final_nodes: list[IRNode] = []
+        hoisted_i8 = 0
+        reused_i8 = 0
+        for idx2, nd in enumerate(new_nodes):
+            if nd.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+                from .codec_algebra import AtomId, CodecDescriptor
+
+                M, N, K = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
+                cd = CodecDescriptor.from_legacy(int(nd.u[3]), int(nd.attrs.get("antithetic_depth_idx", 0)))
+                u6 = int(nd.u[6])
+                skip_fwht = (u6 & 1) != 0
+                x_is_f16 = (u6 & 2) != 0
+                x_is_f32 = (u6 & 16) != 0
+                act_mode = (u6 >> 2) & 3
+                has_i8_x = (act_mode == 0 and len(nd.inputs) > 5 and nd.inputs[5] is not None)
+                x_nm = nd.inputs[0] if nd.inputs else None
+                x_val = graph.values.get(x_nm) if x_nm else None
+                if (
+                    cd.scale_fmt == ScaleFmt.PER_ROW_FP32
+                    and cd.sparse_k == 0
+                    and cd.atom in (AtomId.INT4_SYM, AtomId.INT6_SYM, AtomId.INT8_SYM)
+                    and act_mode == 0
+                    and not x_is_f16
+                    and not x_is_f32
+                    and not has_i8_x
+                    and M >= 32
+                    and (K % 64) == 0
+                    and x_nm is not None
+                    and x_val is not None
+                    and x_val.mg_dtype == MG_DTYPE_BF16
+                ):
+                    do_rot = 1 if (cd.is_rotated and not skip_fwht) else 0
+                    wrow = ((cd.walsh_row or int(nd.attrs.get("antithetic_depth_idx", 0))) & 63) if do_rot else 0
+                    ikey = (x_nm, M, K, wrow, do_rot)
+                    pair = i8_cache.get(ikey)
+                    if pair is None:
+                        xi8_nm = f"{x_nm}__i8q_w{wrow}_r{do_rot}_{idx2}"
+                        sx_nm = f"{x_nm}__i8sx_w{wrow}_r{do_rot}_{idx2}"
+                        graph.values[xi8_nm] = IRValue(
+                            name=xi8_nm,
+                            shape=(M, K),
+                            mg_dtype=MG_DTYPE_U32,
+                            nbytes=max(256, (M * K + 255) & ~255),
+                            buf_kind=MG_BUF_TRANSIENT,
+                            domain=DataDomain.RESIDUAL_ACT,
+                            storage_codec=StorageCodec.HAD_INT8,
+                        )
+                        graph.values[sx_nm] = IRValue(
+                            name=sx_nm,
+                            shape=(M,),
+                            mg_dtype=MG_DTYPE_F32,
+                            nbytes=max(256, (M * 4 + 255) & ~255),
+                            buf_kind=MG_BUF_TRANSIENT,
+                            domain=DataDomain.RESIDUAL_ACT,
+                            storage_codec=StorageCodec.BF16,
+                        )
+                        final_nodes.append(
+                            IRNode(
+                                kind=MG_OP_BLOCK_SPLIT_PACK,
+                                mg_dtype=MG_DTYPE_BF16,
+                                inputs=[x_nm, None],
+                                outputs=[xi8_nm, sx_nm, None],
+                                u=[M, K, K, 0, 0, int(StorageCodec.HAD_INT8), 0, 2 | (4 if do_rot else 0) | (wrow << 16)],
+                                f=[0.0, 0.0, 0.0, 0.0],
+                                attrs={"hoisted_i8_quant": True, "do_rot": do_rot, "antithetic_depth_idx": wrow},
+                            )
+                        )
+                        pair = (xi8_nm, sx_nm)
+                        i8_cache[ikey] = pair
+                        hoisted_i8 += 1
+                    else:
+                        reused_i8 += 1
+                    while len(nd.inputs) < 6:
+                        nd.inputs.append(None)
+                    nd.inputs[0] = pair[0]
+                    nd.inputs[5] = pair[1]
+                    nd.u[6] = u6 | 1  # already rotated/quantized
+                    nd.attrs["hoisted_i8_input"] = pair[0]
+            final_nodes.append(nd)
+            for onm in nd.outputs:
+                if onm is not None:
+                    dead_i = [k for k in i8_cache if k[0] == onm]
+                    for k in dead_i:
+                        del i8_cache[k]
+
+        graph.nodes = final_nodes
         graph.pass_log.append(
-            f"PassHoistOrthoBasisTransforms(hoisted={hoisted}, cse_reused={reused}, fused_rmsnorm={fused_rms})"
+            f"PassHoistOrthoBasisTransforms(hoisted={hoisted}, cse_reused={reused}, fused_rmsnorm={fused_rms}, i8_hoisted={hoisted_i8}, i8_reused={reused_i8})"
         )
-        return hoisted
+        return hoisted + hoisted_i8
 
 
 class PassFuseWcodecResidualAdd:

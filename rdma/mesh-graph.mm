@@ -6774,6 +6774,20 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                               mid_c == MG_CODEC_HAD_INT8 || mid_c == MG_CODEC_LUT4_16);
         const bool hp_f32 = (op.dtype == MG_DTYPE_F32) || ((op.u[7] & 0x100u) != 0u);
         const uint32_t walsh_row = (op.u[7] >> 16u) & 63u;
+        if ((op.u[7] & 2u) != 0u && op.in[1] < 0 && op.out[0] >= 0 && op.out[1] >= 0 &&
+            (K % 64u == 0u)) {
+          const uint32_t do_rot = (op.u[7] & 4u) ? 1u : 0u;
+          const uint32_t qcfg[4] = {M, K, walsh_row, do_rot};
+          const uint32_t n_sg = std::min<uint32_t>(8u, std::max<uint32_t>(1u, K >> 6u));
+          [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_rot_quant_x_i8")];
+          [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+          [enc setBuffer:bo0.mtl offset:bo0.off atIndex:1];
+          [enc setBuffer:bo1.mtl offset:bo1.off atIndex:2];
+          [enc setBytes:qcfg length:sizeof(qcfg) atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(n_sg * 32u, 1, 1)];
+          break;
+        }
         if (op.in[1] < 0 && K_mid == 0u && K_hp == 0u && K_bulk == K &&
             bulk_had && op.dtype == MG_DTYPE_BF16 && (K % 64u == 0u)) {
           const uint32_t rcfg[3] = {M, K, walsh_row};
