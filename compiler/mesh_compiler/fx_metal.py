@@ -3771,11 +3771,19 @@ def _is_op(node: fx.Node, *suffixes: str) -> bool:
 
 
 def _is_linear_op(node: fx.Node) -> bool:
-    return _is_op(node, "aten::linear") or (
+    if _is_op(node, "aten::linear"):
+        return True
+    if (
         _is_op(node, "aten::mm", "aten::matmul")
         and isinstance(node.args[1], fx.Node)
         and _is_op(node.args[1], "aten::t", "aten::transpose")
-    )
+    ):
+        w_orig = node.args[1].args[0]
+        w_val = w_orig.meta.get("val") if isinstance(w_orig, fx.Node) else None
+        if w_val is not None and len(w_val.shape) > 2:
+            return False
+        return True
+    return False
 
 
 def _linear_args(node: fx.Node) -> tuple[fx.Node, fx.Node]:
@@ -4178,12 +4186,20 @@ def _lower_fx_to_ir_internal(
             vals[n.name] = IRValue(n.name, sh, dt, _node_nbytes(n))
         return vals[n.name]
 
-    # Pre-scan: identify transpose(weight) nodes only used by aten.mm so they don't emit ops
+    # Pre-scan: identify transpose(2D weight) nodes only used by unbatched aten.mm/matmul so they don't emit ops
     for node in nodes:
         if _is_op(node, "aten::t", "aten::transpose"):
+            w_orig = node.args[0]
+            w_val = w_orig.meta.get("val") if isinstance(w_orig, fx.Node) else None
+            if w_val is not None and len(w_val.shape) > 2:
+                continue
             users = list(node.users)
             if users and all(_is_op(u, "aten::mm", "aten::matmul") and u.args[1] is node for u in users):
                 consumed.add(node)
+
+    full_const_nodes: dict[str, float] = {}
+    causal_mask_nodes: dict[str, int] = {}
+    strided_views: dict[str, tuple[str, tuple[int, ...], tuple[int, ...]]] = {}
 
     # Track output node names so outputs become persistent state buffers
     output_nodes: list[fx.Node] = []
@@ -4385,24 +4401,50 @@ def _lower_fx_to_ir_internal(
                 )
                 continue
 
-        # Native GPU 2D/3D transpose [A, B, C] -> [B, A, C]
-        if _is_op(node, "aten::transpose", "aten::permute"):
-            src = resolve(node.args[0])
-            src_sh, _ = _node_shape_dtype(node.args[0])
-            ov = ensure_val(node)
-            if _is_op(node, "aten::transpose"):
+        # Native GPU 2D/3D transpose [A, B, C] -> [B, A, C], or zero-copy strided view into einsum/matmul!
+        if _is_op(node, "aten::transpose", "aten::permute", "aten::t"):
+            from .einsum_ir import _row_major_strides
+
+            src_n = node.args[0]
+            src_sh, _ = _node_shape_dtype(src_n)
+            ndim_s = len(src_sh)
+            if _is_op(node, "aten::t"):
+                perm = list(reversed(range(ndim_s)))
+            elif _is_op(node, "aten::transpose"):
                 d0 = int(node.args[1])
                 d1 = int(node.args[2])
                 if d0 < 0:
-                    d0 += len(src_sh)
+                    d0 += ndim_s
                 if d1 < 0:
-                    d1 += len(src_sh)
-                if d0 > d1:
-                    d0, d1 = d1, d0
+                    d1 += ndim_s
+                perm = list(range(ndim_s))
+                perm[d0], perm[d1] = perm[d1], perm[d0]
             else:
                 perm = [int(p) for p in node.args[1]]
-                diffs = [i for i, p in enumerate(perm) if i != p]
-                d0, d1 = (diffs[0], diffs[1]) if len(diffs) == 2 else (-1, -1)
+
+            t_users = list(node.users)
+            if (
+                node not in output_nodes
+                and t_users
+                and all(_is_op(u, "aten::einsum", "aten::bmm", "aten::matmul", "aten::mm") for u in t_users)
+            ):
+                if isinstance(src_n, fx.Node) and src_n.name in strided_views:
+                    base_buf, base_sh, base_st = strided_views[src_n.name]
+                else:
+                    base_buf = resolve(src_n)
+                    base_sh = tuple(int(x) for x in src_sh)
+                    base_st = _row_major_strides(base_sh)
+                new_sh = tuple(base_sh[p] for p in perm)
+                new_st = tuple(base_st[p] for p in perm)
+                strided_views[node.name] = (base_buf, new_sh, new_st)
+                continue
+
+            src = resolve(src_n)
+            ov = ensure_val(node)
+            diffs = [i for i, p in enumerate(perm) if i != p]
+            d0, d1 = (diffs[0], diffs[1]) if len(diffs) == 2 else (-1, -1)
+            if d0 > d1:
+                d0, d1 = d1, d0
             if d0 >= 0 and d1 == d0 + 1 and (d0 == 0 or math.prod(src_sh[:d0]) == 1):
                 A = int(src_sh[d0])
                 B = int(src_sh[d1])
@@ -6345,8 +6387,147 @@ def _lower_fx_to_ir_internal(
             continue
 
         # ---- Pattern I: Elementwise (add, mul, div, scale, add_scale, gelu, silu, relu, tanh, copy) ----
+        if _is_op(node, "aten::full"):
+            fill_v = node.args[1] if len(node.args) > 1 else None
+            if (
+                isinstance(fill_v, (int, float))
+                and node not in output_nodes
+                and list(node.users)
+                and all(_is_op(u, "aten::triu") for u in node.users)
+            ):
+                full_const_nodes[node.name] = float(fill_v)
+                continue
+
+        if _is_op(node, "aten::triu"):
+            src_n = node.args[0]
+            if (
+                isinstance(src_n, fx.Node)
+                and src_n.name in full_const_nodes
+                and full_const_nodes[src_n.name] < -1.0e9
+                and node not in output_nodes
+            ):
+                diag = int(node.args[1]) if len(node.args) > 1 else int(node.kwargs.get("diagonal", 0))
+                causal_mask_nodes[node.name] = diag
+                continue
+
+        if _is_op(node, "aten::einsum", "aten::bmm", "aten::matmul", "aten::mm"):
+            from .einsum_ir import decompose_multi_einsum, parse_binary_einsum
+            from .numerics_ir import MG_OP_AIR_KERNEL
+
+            def _resolve_ein_op(op_n: fx.Node) -> tuple[str, tuple[int, ...], tuple[int, ...] | None]:
+                if op_n.name in strided_views:
+                    return strided_views[op_n.name]
+                sh_n, _ = _node_shape_dtype(op_n)
+                return resolve(op_n), tuple(int(x) for x in sh_n), None
+
+            ov = ensure_val(node)
+            if _is_op(node, "aten::einsum"):
+                eq = str(node.args[0])
+                op_nodes = list(node.args[1])
+                resolved_ops = [_resolve_ein_op(n) for n in op_nodes]
+                if len(resolved_ops) == 2:
+                    (b0, sh0, st0), (b1, sh1, st1) = resolved_ops
+                    contract = parse_binary_einsum(eq, sh0, sh1, a_strides=st0, b_strides=st1)
+                    if contract is None:
+                        raise NotImplementedError(f"Unsupported einsum contraction {eq!r} on shapes {sh0}, {sh1}")
+                    ops.append(IRNode(
+                        MG_OP_AIR_KERNEL, ov.mg_dtype,
+                        inputs=[b0, b1],
+                        outputs=[node.name],
+                        u=[0] * 8,
+                        attrs={"einsum_contract": contract},
+                    ))
+                    continue
+                if len(resolved_ops) > 2:
+                    steps = decompose_multi_einsum(eq, [x[1] for x in resolved_ops])
+                    pool: list[tuple[str, tuple[int, ...], tuple[int, ...] | None]] = list(resolved_ops)
+                    eb = _dtype_itemsize(ov.mg_dtype)
+                    for si, (bin_eq, ia, ib) in enumerate(steps):
+                        ba, sha, sta = pool[ia]
+                        bb, shb, stb = pool[ib]
+                        c_step = parse_binary_einsum(bin_eq, sha, shb, a_strides=sta, b_strides=stb)
+                        if c_step is None:
+                            raise NotImplementedError(f"Unsupported decomposed einsum step {bin_eq!r} on {sha}, {shb}")
+                        is_last = si == (len(steps) - 1)
+                        out_nm = node.name if is_last else f"{node.name}__ein{si}"
+                        if not is_last:
+                            vals[out_nm] = IRValue(out_nm, c_step.out_shape, ov.mg_dtype, math.prod(c_step.out_shape) * eb)
+                        ops.append(IRNode(
+                            MG_OP_AIR_KERNEL, ov.mg_dtype,
+                            inputs=[ba, bb],
+                            outputs=[out_nm],
+                            u=[0] * 8,
+                            attrs={"einsum_contract": c_step},
+                        ))
+                        pool.append((out_nm, c_step.out_shape, None))
+                    continue
+                raise NotImplementedError(f"Unsupported unary einsum {eq!r}")
+            else:
+                (b0, sh0, st0) = _resolve_ein_op(node.args[0])
+                (b1, sh1, st1) = _resolve_ein_op(node.args[1])
+                r0, r1 = len(sh0), len(sh1)
+                if r0 < 2 or r1 < 2:
+                    raise NotImplementedError(f"Unsupported matmul ranks {sh0} x {sh1}")
+                nb0, nb1 = r0 - 2, r1 - 2
+                nb = max(nb0, nb1)
+                b_letters = "abcdefghijpqrstuvwxyz"[:nb]
+                eq_a = b_letters[nb - nb0 :] + "mk"
+                eq_b = b_letters[nb - nb1 :] + "kn"
+                eq_o = b_letters + "mn"
+                eq = f"{eq_a},{eq_b}->{eq_o}"
+                contract = parse_binary_einsum(eq, sh0, sh1, a_strides=st0, b_strides=st1)
+                if contract is None:
+                    raise NotImplementedError(f"Unsupported matmul/bmm contraction {eq!r} on shapes {sh0}, {sh1}")
+                ops.append(IRNode(
+                    MG_OP_AIR_KERNEL, ov.mg_dtype,
+                    inputs=[b0, b1],
+                    outputs=[node.name],
+                    u=[0] * 8,
+                    attrs={"einsum_contract": contract},
+                ))
+                continue
+
+        if _is_op(node, "aten::softmax", "aten::_softmax"):
+            from .numerics_ir import MG_OP_AIR_KERNEL
+
+            x_n = node.args[0]
+            dim = int(node.args[1])
+            ov = ensure_val(node)
+            ops.append(IRNode(
+                MG_OP_AIR_KERNEL, ov.mg_dtype,
+                inputs=[resolve(x_n)],
+                outputs=[node.name],
+                u=[0] * 8,
+                attrs={"softmax_dim": dim},
+            ))
+            continue
+
         if _is_op(node, "aten::add"):
             a0, a1 = node.args[0], node.args[1]
+            if isinstance(a0, fx.Node) and a0.name in causal_mask_nodes and isinstance(a1, fx.Node):
+                from .numerics_ir import MG_OP_AIR_KERNEL
+
+                ov = ensure_val(node)
+                ops.append(IRNode(
+                    MG_OP_AIR_KERNEL, ov.mg_dtype,
+                    inputs=[resolve(a1)],
+                    outputs=[node.name],
+                    u=[0] * 8,
+                    attrs={"causal_mask_diag": causal_mask_nodes[a0.name]},
+                ))
+                continue
+            if isinstance(a1, fx.Node) and a1.name in causal_mask_nodes and isinstance(a0, fx.Node):
+                from .numerics_ir import MG_OP_AIR_KERNEL
+
+                ov = ensure_val(node)
+                ops.append(IRNode(
+                    MG_OP_AIR_KERNEL, ov.mg_dtype,
+                    inputs=[resolve(a0)],
+                    outputs=[node.name],
+                    u=[0] * 8,
+                    attrs={"causal_mask_diag": causal_mask_nodes[a1.name]},
+                ))
+                continue
             if isinstance(a0, fx.Node) and isinstance(a1, (int, float)):
                 ov = ensure_val(node)
                 ops.append(IRNode(

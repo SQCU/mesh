@@ -4885,6 +4885,34 @@ static bool try_encode_op_air_plan(mesh_graph *g, id<MTLComputeCommandEncoder> e
           threadsPerThreadgroup:MTLSizeMake(plan.ptx, plan.pty, plan.ptz)];
       return true;
     }
+    case 20u:  // GENERIC_AIR (op-agnostic compiler-synthesized AIR kernel: binds in[0..7], out[0..3], optional f[0..3])
+    {
+      [enc setComputePipelineState:pso];
+      NSUInteger bidx = 0;
+      for (int i = 0; i < 8; i++) {
+        if (op.in[i] >= 0) {
+          const BufSlot &bi = g->bufs[op.in[i]];
+          [enc setBuffer:bi.mtl offset:bi.off atIndex:bidx++];
+        }
+      }
+      for (int i = 0; i < 4; i++) {
+        if (op.out[i] >= 0) {
+          const BufSlot &bo = g->bufs[op.out[i]];
+          [enc setBuffer:bo.mtl offset:bo.off atIndex:bidx++];
+        }
+      }
+      if (op.u[6] > 0u && op.u[6] <= 4u) {
+        [enc setBytes:op.f length:(static_cast<NSUInteger>(op.u[6]) * sizeof(float)) atIndex:bidx++];
+      }
+      if ((op.u[7] & 1u) != 0u) {
+        [enc dispatchThreads:MTLSizeMake(plan.gx, plan.gy, plan.gz)
+            threadsPerThreadgroup:MTLSizeMake(plan.tx, plan.ty, plan.tz)];
+      } else {
+        [enc dispatchThreadgroups:MTLSizeMake(plan.gx, plan.gy, plan.gz)
+            threadsPerThreadgroup:MTLSizeMake(plan.tx, plan.ty, plan.tz)];
+      }
+      return true;
+    }
     default:
       return false;
   }
@@ -10433,6 +10461,9 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
         if (op.out[1] >= 0) op_add_r(g, rw, op.out[1]);
       }
       break;
+    case MG_OP_AIR_KERNEL:
+      if (op.u[5] != 0u && op.out[0] >= 0) op_add_r(g, rw, op.out[0]);
+      break;
     default:
       break;
   }
@@ -11659,6 +11690,7 @@ int mesh_graph_add_crossing(mesh_graph_t *g, uint32_t n_elems, uint32_t esize,
 }
 
 int mesh_graph_is_supported_op(uint32_t kind) {
+  if (kind == MG_OP_AIR_KERNEL) return 1;
   return ((kind >= MG_OP_EMBEDDING && kind <= MG_OP_STOCHASTIC_SAMPLE_VERIFY) ||
           (kind >= MG_OP_INKLING2_QKVR_PREP && kind <= MG_OP_CROSSING_SUM_SCONV) ||
           kind == MG_OP_CTRL_PAIR_DOWN || kind == MG_OP_CTRL_UP_GATE_NORM || ep_opcode(kind) ||

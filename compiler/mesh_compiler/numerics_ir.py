@@ -4532,6 +4532,361 @@ class PassLowerCodecExpr:
         return rewrites
 
 
+MG_OP_AIR_KERNEL = 128
+
+
+class PassFuseEinsumAndStreamingChains:
+    """Algebraic IR fusion pass for general Einstein contractions & streaming online-monoid chains.
+
+    Operates purely on index-space semantics (no named ``sdpa`` / ``swiglu`` ops required):
+      A. Streaming Online-Softmax Contraction Fusion (FlashAttention from pure einsum):
+           ``C1(Q, K) -> [scale / softcap / causal / window] -> softmax(L) -> C2(P, V)``
+         folds into ONE zero-O(Q*KV)-HBM ``MG_OP_AIR_KERNEL`` (``streaming_softmax``).
+      B. Register-Fused Dual-Contraction Activation:
+           ``act(X @ Wg^T) * (X @ Wu^T)`` (from any sibling contractions sharing X)
+         folds into ONE ``MG_OP_AIR_KERNEL`` (``dual_contract_act``) loading X once.
+      C. Composable Epilogue Folding:
+           single-use ``scale`` / ``softcap`` / ``silu`` / ``gelu`` / ``relu`` / ``tanh``
+         folds directly into ``EinsumContract.epilogue`` (zero extra HBM round-trips).
+    """
+
+    def run(self, graph: MeshIRGraph) -> int:
+        from dataclasses import replace as _dc_replace
+        from .einsum_ir import (
+            DualContractionActSpec,
+            EpilogueSpec,
+            match_streaming_softmax_pair,
+        )
+
+        fused_flash = 0
+        fused_dual = 0
+        fused_epi = 0
+
+        def _rebuild_maps():
+            prod: dict[str, int] = {}
+            uses: dict[str, list[int]] = {}
+            for i, nd in enumerate(graph.nodes):
+                for o in nd.outputs:
+                    if o is not None:
+                        prod[o] = i
+                for inp in nd.inputs:
+                    if inp is not None:
+                        uses.setdefault(inp, []).append(i)
+            return prod, uses
+
+        persistent = {nm for nm, v in graph.values.items() if v.is_persistent}
+        aliased = {v.alias_of for v in graph.values.values() if v.alias_of is not None}
+
+        # ---- Sub-pass A: Streaming Online-Softmax Contraction Fusion ----
+        prod, uses = _rebuild_maps()
+        dead_idxs: set[int] = set()
+        dead_vals: set[str] = set()
+        for sm_i, sm_nd in enumerate(graph.nodes):
+            if sm_i in dead_idxs or int(sm_nd.kind) != MG_OP_AIR_KERNEL:
+                continue
+            if "softmax_dim" not in sm_nd.attrs:
+                continue
+            if not sm_nd.inputs or sm_nd.inputs[0] is None or not sm_nd.outputs or sm_nd.outputs[0] is None:
+                continue
+            p_nm = sm_nd.outputs[0]
+            if p_nm in persistent or p_nm in aliased:
+                continue
+            p_users = [u for u in uses.get(p_nm, []) if u not in dead_idxs]
+            if len(p_users) != 1:
+                continue
+            c2_i = p_users[0]
+            c2_nd = graph.nodes[c2_i]
+            if int(c2_nd.kind) != MG_OP_AIR_KERNEL or "einsum_contract" not in c2_nd.attrs:
+                continue
+            if len(c2_nd.inputs) < 2 or c2_nd.inputs[0] != p_nm or c2_nd.inputs[1] is None:
+                continue
+            c2 = c2_nd.attrs["einsum_contract"]
+            if not c2.epilogue.is_identity:
+                continue
+
+            # Walk backward from sm_nd.inputs[0] through single-use pointwise modifiers to C1.
+            cur_val = sm_nd.inputs[0]
+            chain_idxs: list[int] = [sm_i]
+            chain_vals: list[str] = [p_nm]
+            scale = 1.0
+            softcap = 0.0
+            causal = False
+            causal_diag = 1
+            window_size = 0
+            c1_i: int | None = None
+            ok = True
+            while True:
+                if cur_val in persistent or cur_val in aliased:
+                    ok = False
+                    break
+                cur_users = [u for u in uses.get(cur_val, []) if u not in dead_idxs]
+                if len(cur_users) != 1:
+                    ok = False
+                    break
+                pi = prod.get(cur_val)
+                if pi is None or pi in dead_idxs:
+                    ok = False
+                    break
+                pnd = graph.nodes[pi]
+                if int(pnd.kind) == MG_OP_AIR_KERNEL and "einsum_contract" in pnd.attrs:
+                    c1_i = pi
+                    chain_vals.append(cur_val)
+                    break
+                # Causal mask node emitted by FX lowering of `x + triu(full(-inf), diag)`
+                if int(pnd.kind) == MG_OP_AIR_KERNEL and "causal_mask_diag" in pnd.attrs:
+                    causal = True
+                    causal_diag = int(pnd.attrs["causal_mask_diag"])
+                    chain_idxs.append(pi)
+                    chain_vals.append(cur_val)
+                    cur_val = pnd.inputs[0]
+                    continue
+                if int(pnd.kind) == MG_OP_AIR_KERNEL and "window_size" in pnd.attrs:
+                    window_size = int(pnd.attrs["window_size"])
+                    chain_idxs.append(pi)
+                    chain_vals.append(cur_val)
+                    cur_val = pnd.inputs[0]
+                    continue
+                if int(pnd.kind) == MG_OP_ELEMENTWISE and len(pnd.u) > 1:
+                    sub = int(pnd.u[1])
+                    if sub == MG_EW_SOFTCAP and softcap == 0.0:
+                        softcap = float(pnd.f[0])
+                        chain_idxs.append(pi)
+                        chain_vals.append(cur_val)
+                        cur_val = pnd.inputs[0]
+                        continue
+                    if sub == MG_EW_SCALE:
+                        sv = float(pnd.f[0])
+                        # Check for unfused softcap pattern: scale(1/c) -> tanh -> scale(c)
+                        if softcap == 0.0 and sv > 0.0 and pnd.inputs and pnd.inputs[0] is not None:
+                            t_val = pnd.inputs[0]
+                            ti = prod.get(t_val)
+                            if (
+                                ti is not None
+                                and ti not in dead_idxs
+                                and t_val not in persistent
+                                and t_val not in aliased
+                                and len([u for u in uses.get(t_val, []) if u not in dead_idxs]) == 1
+                                and int(graph.nodes[ti].kind) == MG_OP_ELEMENTWISE
+                                and len(graph.nodes[ti].u) > 1
+                                and int(graph.nodes[ti].u[1]) == MG_EW_TANH
+                            ):
+                                d_val = graph.nodes[ti].inputs[0]
+                                di = prod.get(d_val) if d_val is not None else None
+                                if (
+                                    di is not None
+                                    and di not in dead_idxs
+                                    and d_val not in persistent
+                                    and d_val not in aliased
+                                    and len([u for u in uses.get(d_val, []) if u not in dead_idxs]) == 1
+                                    and int(graph.nodes[di].kind) == MG_OP_ELEMENTWISE
+                                    and len(graph.nodes[di].u) > 1
+                                    and int(graph.nodes[di].u[1]) == MG_EW_SCALE
+                                    and abs(float(graph.nodes[di].f[0]) * sv - 1.0) < 1e-3
+                                ):
+                                    softcap = sv
+                                    chain_idxs.extend([pi, ti, di])
+                                    chain_vals.extend([cur_val, t_val, d_val])
+                                    cur_val = graph.nodes[di].inputs[0]
+                                    continue
+                        scale *= sv
+                        chain_idxs.append(pi)
+                        chain_vals.append(cur_val)
+                        cur_val = pnd.inputs[0]
+                        continue
+                ok = False
+                break
+
+            if not ok or c1_i is None:
+                continue
+            c1_nd = graph.nodes[c1_i]
+            c1 = c1_nd.attrs["einsum_contract"]
+            if not c1.epilogue.is_identity:
+                continue
+            sc = match_streaming_softmax_pair(
+                c1,
+                c2,
+                int(sm_nd.attrs["softmax_dim"]),
+                scale=scale,
+                softcap=softcap,
+                causal=causal,
+                causal_diag=causal_diag,
+                window_size=window_size,
+            )
+            if sc is None:
+                continue
+            if len(c1_nd.inputs) < 2 or c1_nd.inputs[0] is None or c1_nd.inputs[1] is None:
+                continue
+
+            # Replace C2 in-place with the fused streaming online-monoid contraction!
+            c2_nd.inputs = [c1_nd.inputs[0], c1_nd.inputs[1], c2_nd.inputs[1]]
+            c2_nd.attrs = {"streaming_softmax": sc}
+            dead_idxs.add(c1_i)
+            dead_idxs.update(chain_idxs)
+            dead_vals.update(chain_vals)
+            fused_flash += 1
+
+        if dead_idxs:
+            graph.nodes = [nd for i, nd in enumerate(graph.nodes) if i not in dead_idxs]
+            for dv in dead_vals:
+                graph.values.pop(dv, None)
+
+        # ---- Sub-pass B: Register-Fused Dual-Contraction Activation: act(X @ Wg^T) * (X @ Wu^T) ----
+        prod, uses = _rebuild_maps()
+        dead_idxs = set()
+        dead_vals = set()
+        for mi, mnd in enumerate(graph.nodes):
+            if mi in dead_idxs or int(mnd.kind) != MG_OP_ELEMENTWISE:
+                continue
+            if len(mnd.u) <= 1 or int(mnd.u[1]) != MG_EW_MUL or len(mnd.inputs) < 2:
+                continue
+            a_nm, b_nm = mnd.inputs[0], mnd.inputs[1]
+            if a_nm is None or b_nm is None or a_nm == b_nm:
+                continue
+            matched = None
+            for act_cand, up_cand in ((a_nm, b_nm), (b_nm, a_nm)):
+                if act_cand in persistent or act_cand in aliased or up_cand in persistent or up_cand in aliased:
+                    continue
+                if len([u for u in uses.get(act_cand, []) if u not in dead_idxs]) != 1:
+                    continue
+                if len([u for u in uses.get(up_cand, []) if u not in dead_idxs]) != 1:
+                    continue
+                ai = prod.get(act_cand)
+                ui = prod.get(up_cand)
+                if ai is None or ui is None or ai in dead_idxs or ui in dead_idxs:
+                    continue
+                and_ = graph.nodes[ai]
+                und_ = graph.nodes[ui]
+                if int(and_.kind) != MG_OP_ELEMENTWISE or len(and_.u) <= 1 or int(and_.u[1]) not in (MG_EW_SILU, MG_EW_GELU):
+                    continue
+                act_kind = 1 if int(and_.u[1]) == MG_EW_SILU else 0
+                g_cand = and_.inputs[0]
+                if g_cand is None or g_cand in persistent or g_cand in aliased:
+                    continue
+                if len([u for u in uses.get(g_cand, []) if u not in dead_idxs]) != 1:
+                    continue
+                gi = prod.get(g_cand)
+                if gi is None or gi in dead_idxs or gi == ui:
+                    continue
+                gnd_ = graph.nodes[gi]
+                if int(gnd_.kind) != MG_OP_AIR_KERNEL or "einsum_contract" not in gnd_.attrs:
+                    continue
+                if int(und_.kind) != MG_OP_AIR_KERNEL or "einsum_contract" not in und_.attrs:
+                    continue
+                if gnd_.inputs[0] is None or gnd_.inputs[0] != und_.inputs[0]:
+                    continue
+                cg = gnd_.attrs["einsum_contract"]
+                cu = und_.attrs["einsum_contract"]
+                if (
+                    cg.total_batch != 1
+                    or cu.total_batch != 1
+                    or cg.trans_a
+                    or cu.trans_a
+                    or not cg.epilogue.is_identity
+                    or not cu.epilogue.is_identity
+                    or (cg.M, cg.N, cg.K) != (cu.M, cu.N, cu.K)
+                    or (cg.stride_a_m, cg.stride_a_k) != (cu.stride_a_m, cu.stride_a_k)
+                    or cg.stride_o_n != 1
+                    or cu.stride_o_n != 1
+                ):
+                    continue
+                matched = (ai, gi, ui, act_kind, act_cand, g_cand, up_cand, gnd_, und_, cg, cu)
+                break
+            if matched is None:
+                continue
+            ai, gi, ui, act_kind, act_cand, g_cand, up_cand, gnd_, und_, cg, cu = matched
+            du = DualContractionActSpec(
+                M=cg.M,
+                N=cg.N,
+                K=cg.K,
+                act_kind=act_kind,
+                stride_x_m=cg.stride_a_m,
+                stride_x_k=cg.stride_a_k,
+                stride_wg_n=cg.stride_b_n,
+                stride_wg_k=cg.stride_b_k,
+                stride_wu_n=cu.stride_b_n,
+                stride_wu_k=cu.stride_b_k,
+                stride_o_m=cg.stride_o_m,
+                stride_o_n=cg.stride_o_n,
+                trans_b_g=cg.trans_b,
+                trans_b_u=cu.trans_b,
+            )
+            mnd.kind = MG_OP_AIR_KERNEL
+            mnd.inputs = [gnd_.inputs[0], gnd_.inputs[1], und_.inputs[1]]
+            mnd.u = [0] * 8
+            mnd.f = [0.0] * 4
+            mnd.attrs = {"dual_contract_act": du}
+            dead_idxs.update((ai, gi, ui))
+            dead_vals.update((act_cand, g_cand, up_cand))
+            fused_dual += 1
+
+        if dead_idxs:
+            graph.nodes = [nd for i, nd in enumerate(graph.nodes) if i not in dead_idxs]
+            for dv in dead_vals:
+                graph.values.pop(dv, None)
+
+        # ---- Sub-pass C: Composable Epilogue Folding into EinsumContract ----
+        prod, uses = _rebuild_maps()
+        dead_idxs = set()
+        dead_vals = set()
+        _ACT_MAP = {
+            MG_EW_SILU: "silu",
+            MG_EW_GELU: "gelu",
+            MG_EW_RELU: "relu",
+            MG_EW_TANH: "tanh",
+        }
+        for ci, cnd in enumerate(graph.nodes):
+            if ci in dead_idxs or int(cnd.kind) != MG_OP_AIR_KERNEL or "einsum_contract" not in cnd.attrs:
+                continue
+            c = cnd.attrs["einsum_contract"]
+            epi = c.epilogue
+            cur_out = cnd.outputs[0]
+            changed = False
+            while cur_out is not None and cur_out not in persistent and cur_out not in aliased:
+                u_list = [u for u in uses.get(cur_out, []) if u not in dead_idxs]
+                if len(u_list) != 1:
+                    break
+                ui = u_list[0]
+                und = graph.nodes[ui]
+                if int(und.kind) != MG_OP_ELEMENTWISE or len(und.u) <= 1 or not und.outputs or und.outputs[0] is None:
+                    break
+                sub = int(und.u[1])
+                if sub == MG_EW_SCALE and epi.softcap == 0.0 and not epi.act and not epi.accum_out:
+                    epi = _dc_replace(epi, scale=epi.scale * float(und.f[0]))
+                    dead_idxs.add(ui)
+                    dead_vals.add(cur_out)
+                    cur_out = und.outputs[0]
+                    changed = True
+                elif sub == MG_EW_SOFTCAP and epi.softcap == 0.0 and not epi.act:
+                    epi = _dc_replace(epi, softcap=float(und.f[0]))
+                    dead_idxs.add(ui)
+                    dead_vals.add(cur_out)
+                    cur_out = und.outputs[0]
+                    changed = True
+                elif sub in _ACT_MAP and not epi.act:
+                    epi = _dc_replace(epi, act=_ACT_MAP[sub])
+                    dead_idxs.add(ui)
+                    dead_vals.add(cur_out)
+                    cur_out = und.outputs[0]
+                    changed = True
+                else:
+                    break
+            if changed:
+                cnd.attrs["einsum_contract"] = _dc_replace(c, epilogue=epi)
+                cnd.outputs[0] = cur_out
+                fused_epi += 1
+
+        if dead_idxs:
+            graph.nodes = [nd for i, nd in enumerate(graph.nodes) if i not in dead_idxs]
+            for dv in dead_vals:
+                graph.values.pop(dv, None)
+
+        total = fused_flash + fused_dual + fused_epi
+        graph.pass_log.append(
+            f"PassFuseEinsumAndStreamingChains(flash={fused_flash},dual={fused_dual},epilogue={fused_epi})"
+        )
+        return total
+
+
 class AirAbiTag(IntEnum):
     """Canonical buffer-binding ABI tags shared by PassPlanAirLowering and rdma/mesh-graph.mm."""
     NONE = 0
@@ -4553,6 +4908,7 @@ class AirAbiTag(IntEnum):
     GEMM_DB64_SC = 16
     GEMM_DB64_SP = 17
     GATE_UP_SLICE = 18
+    GENERIC_AIR = 20
 
 
 class AirWeightTransform(IntEnum):
@@ -4787,6 +5143,48 @@ class PassPlanAirLowering:
         air_concat_name: Any,
     ) -> AirOpPlan | None:
         k = int(nd.kind)
+
+        # ---- 0. Op-agnostic compiler-synthesized AIR kernels (einsum, FlashAttention, dual-act) ----
+        if k == MG_OP_AIR_KERNEL:
+            import hashlib as _hl
+
+            if "streaming_softmax" in nd.attrs:
+                sc = nd.attrs["streaming_softmax"]
+                BV = 64 if int(sc.D_v) >= 64 else 32
+                sig = _hl.blake2b(repr(sc).encode("utf-8"), digest_size=6).hexdigest()
+                kn = f"air_flash_q{sc.Q_len}_k{sc.KV_len}_d{sc.D_k}x{sc.D_v}_{sig}"
+                return AirOpPlan(
+                    kernel=kn,
+                    grid=((int(sc.Q_len) + 31) // 32, (int(sc.D_v) + BV - 1) // BV, int(sc.total_batch)),
+                    tg=(128, 1, 1),
+                    abi_tag=int(AirAbiTag.GENERIC_AIR),
+                    emitter_spec={"kind": "streaming_softmax_bf16", "sc": sc},
+                )
+            if "dual_contract_act" in nd.attrs:
+                du = nd.attrs["dual_contract_act"]
+                bm, bn, nsg = cap.select_tile("bf16", int(du.M), int(du.N))
+                sig = _hl.blake2b(f"{du!r}:{bm}:{bn}:{nsg}".encode("utf-8"), digest_size=6).hexdigest()
+                kn = f"air_dual_{du.M}x{du.N}x{du.K}_{sig}"
+                return AirOpPlan(
+                    kernel=kn,
+                    grid=((int(du.M) + bm - 1) // bm, (int(du.N) + bn - 1) // bn, 1),
+                    tg=(nsg * 32, 1, 1),
+                    abi_tag=int(AirAbiTag.GENERIC_AIR),
+                    emitter_spec={"kind": "dual_contract_act_bf16", "dual": du, "BM": bm, "BN": bn, "nsg": nsg},
+                )
+            if "einsum_contract" in nd.attrs:
+                c = nd.attrs["einsum_contract"]
+                bm, bn, nsg = cap.select_tile("bf16", int(c.M), int(c.N))
+                sig = _hl.blake2b(f"{c!r}:{bm}:{bn}:{nsg}".encode("utf-8"), digest_size=6).hexdigest()
+                kn = f"air_ein_{c.M}x{c.N}x{c.K}_{sig}"
+                return AirOpPlan(
+                    kernel=kn,
+                    grid=((int(c.M) + bm - 1) // bm, (int(c.N) + bn - 1) // bn, int(c.total_batch)),
+                    tg=(nsg * 32, 1, 1),
+                    abi_tag=int(AirAbiTag.GENERIC_AIR),
+                    emitter_spec={"kind": "einsum_contract_bf16", "contract": c, "BM": bm, "BN": bn, "nsg": nsg},
+                )
+            return None
 
         # ---- 1. WCODEC_LINEAR / WCODEC_LINEAR_PUBLISH ----
         if k in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
@@ -5432,6 +5830,7 @@ def run_numerics_ir_pipeline(
         else tile_algebra_for_target(tile_algebra)
     )
     PassTileAlgebraify(eff_algebra).run(graph)
+    PassFuseEinsumAndStreamingChains().run(graph)
     if enable_transient_heap:
         PassHoistTransientBuffers().run(graph)
     PassBuildPartialOrderAndEffects().run(graph)

@@ -174,6 +174,8 @@ enum mesh_graph_op_kind {
   MG_OP_VOCAB_BOLTZMANN_SAMPLE     = 123  /* single-pass SRAM Gumbel-max on-policy / GWG Boltzmann vocab sampler */
 };
 
+#define MG_OP_AIR_KERNEL 128u /* op-agnostic compiler-synthesized AIR kernel (in[0..7], out[0..3], f[0..3]) */
+
 enum mesh_draft_mask_mode {
   MG_DRAFT_MASK_PARALLEL        = 0, /* attend to all valid ctx keys + all intra-block draft keys */
   MG_DRAFT_MASK_CAUSAL          = 1, /* attend to all valid ctx keys + intra-block draft keys dk <= q_slot */
