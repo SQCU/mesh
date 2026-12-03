@@ -6714,29 +6714,39 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               id<MTLComputePipelineState> air_pso = nil;
               uint32_t air_bm = 64u, air_bn = 64u, air_ntg = 128u;
               if (cdesc.atom == MG_ATOM_INT8_SYM) {
-                struct AirCand { uint32_t bm, bn, ntg; };
-                AirCand cands[4];
-                const uint32_t tgs_128x64 = (M / 128u) * (N / 64u);
                 const uint32_t tgs_64x64  = (M / 64u) * (N / 64u);
-                const uint32_t tgs_32x64  = (M / 32u) * (N / 64u);
-                if (M >= 512u && tgs_128x64 >= 128u) {
-                  cands[0] = {128u, 64u, 128u}; cands[1] = {64u, 64u, 128u}; cands[2] = {32u, 64u, 64u}; cands[3] = {32u, 32u, 32u};
-                } else if (tgs_64x64 >= 128u) {
-                  cands[0] = {64u, 64u, 128u}; cands[1] = {32u, 64u, 64u}; cands[2] = {32u, 32u, 32u}; cands[3] = {128u, 64u, 128u};
-                } else if (tgs_32x64 >= 128u) {
-                  cands[0] = {32u, 64u, 64u}; cands[1] = {32u, 32u, 32u}; cands[2] = {64u, 64u, 128u}; cands[3] = {128u, 64u, 128u};
-                } else {
-                  cands[0] = {32u, 32u, 32u}; cands[1] = {32u, 64u, 64u}; cands[2] = {64u, 64u, 128u}; cands[3] = {128u, 64u, 128u};
+                if (tgs_64x64 < 160u && (M % 32u) == 0u && (N % 32u) == 0u && (K % 256u) == 0u) {
+                  std::string kn_ks4 = "air_i8_ks4_32x32_" + std::to_string(K) + "x" +
+                                       std::to_string(N) + "_a" + std::to_string(acc);
+                  air_pso = try_get_air_pso(g, kn_ks4);
+                  if (air_pso) {
+                    air_bm = 32u; air_bn = 32u; air_ntg = 128u;
+                  }
                 }
-                for (int ci = 0; ci < 4; ++ci) {
-                  if ((M % cands[ci].bm) == 0u && (N % cands[ci].bn) == 0u) {
-                    std::string kn = "air_i8_" + std::to_string(cands[ci].bm) + "x" +
-                                     std::to_string(cands[ci].bn) + "_" + std::to_string(K) + "x" +
-                                     std::to_string(N) + "_a" + std::to_string(acc);
-                    air_pso = try_get_air_pso(g, kn);
-                    if (air_pso) {
-                      air_bm = cands[ci].bm; air_bn = cands[ci].bn; air_ntg = cands[ci].ntg;
-                      break;
+                if (!air_pso) {
+                  struct AirCand { uint32_t bm, bn, ntg; };
+                  AirCand cands[4];
+                  const uint32_t tgs_128x64 = (M / 128u) * (N / 64u);
+                  const uint32_t tgs_32x64  = (M / 32u) * (N / 64u);
+                  if (M >= 512u && tgs_128x64 >= 128u) {
+                    cands[0] = {128u, 64u, 128u}; cands[1] = {64u, 64u, 128u}; cands[2] = {32u, 64u, 64u}; cands[3] = {32u, 32u, 32u};
+                  } else if (tgs_64x64 >= 128u) {
+                    cands[0] = {64u, 64u, 128u}; cands[1] = {32u, 64u, 64u}; cands[2] = {32u, 32u, 32u}; cands[3] = {128u, 64u, 128u};
+                  } else if (tgs_32x64 >= 128u) {
+                    cands[0] = {32u, 64u, 64u}; cands[1] = {32u, 32u, 32u}; cands[2] = {64u, 64u, 128u}; cands[3] = {128u, 64u, 128u};
+                  } else {
+                    cands[0] = {32u, 32u, 32u}; cands[1] = {32u, 64u, 64u}; cands[2] = {64u, 64u, 128u}; cands[3] = {128u, 64u, 128u};
+                  }
+                  for (int ci = 0; ci < 4; ++ci) {
+                    if ((M % cands[ci].bm) == 0u && (N % cands[ci].bn) == 0u) {
+                      std::string kn = "air_i8_" + std::to_string(cands[ci].bm) + "x" +
+                                       std::to_string(cands[ci].bn) + "_" + std::to_string(K) + "x" +
+                                       std::to_string(N) + "_a" + std::to_string(acc);
+                      air_pso = try_get_air_pso(g, kn);
+                      if (air_pso) {
+                        air_bm = cands[ci].bm; air_bn = cands[ci].bn; air_ntg = cands[ci].ntg;
+                        break;
+                      }
                     }
                   }
                 }
