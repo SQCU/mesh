@@ -782,69 +782,11 @@ def _validate_cp_reducer_options(
 
 def _bind_cp_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
     c_vp = ctypes.c_void_p
-    c_i32 = ctypes.c_int32
-    c_i64 = ctypes.c_int64
     c_rc = ctypes.c_int
-
-    lib.sm120_cp_softmax_p2p_push_bf16.argtypes = [
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_i64,
-        c_i32,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_cp_softmax_p2p_push_bf16.restype = c_rc
-
-    lib.sm120_cp_softmax_p2p_wait_merge_bf16.argtypes = [
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_i64,
-        c_i32,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_cp_softmax_p2p_wait_merge_bf16.restype = c_rc
-
-    lib.sm120_cp_softmax_p2p_push_had6_pk.argtypes = [
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_i64,
-        c_i32,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_cp_softmax_p2p_push_had6_pk.restype = c_rc
-
-    lib.sm120_cp_softmax_p2p_wait_merge_had6_pk.argtypes = [
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_i64,
-        c_i32,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_cp_softmax_p2p_wait_merge_had6_pk.restype = c_rc
+    lib.sm120_tile_publish.argtypes = [c_vp, c_vp]
+    lib.sm120_tile_publish.restype = c_rc
+    lib.sm120_tile_await_fold.argtypes = [c_vp, c_vp]
+    lib.sm120_tile_await_fold.restype = c_rc
     return lib
 
 
@@ -978,6 +920,7 @@ class MeshIpcCpSoftmaxReducer:
         device: torch.device | str | None = None,
         lib_path: str | Path | None = None,
         compiled_plan: CpSoftmaxCompiledPlan | None = None,
+        vc_id: int = 0,
         _cpu_sim_state: dict[str, Any] | None = None,
     ) -> None:
         norm_codec = _validate_cp_reducer_options(
@@ -997,6 +940,7 @@ class MeshIpcCpSoftmaxReducer:
         self.wire_codec = norm_codec
         self.min_compress_bytes = int(min_compress_bytes)
         self.bundle_digest = str(bundle_digest)
+        self.vc_id = int(vc_id)
         self.compiled_plan = (
             compiled_plan
             if compiled_plan is not None
@@ -1341,7 +1285,16 @@ class MeshIpcCpSoftmaxReducer:
                 f"got {local_o.dtype}"
             )
         assert self._lib is not None
-        from .sm120_ep_ipc import _check_cuda_rc
+        from .sm120_ep_ipc import (
+            SM120_TILE_CODEC_BF16,
+            SM120_TILE_CODEC_HAD6_PK,
+            SM120_TILE_CODEC_HAD8,
+            SM120_TILE_IDX_CONTIG,
+            SM120_TILE_MONOID_C1_ONLINE_SOFTMAX,
+            Sm120TileAwaitFoldDesc,
+            Sm120TilePublishDesc,
+            _check_cuda_rc,
+        )
 
         stream = ctypes.c_void_p(
             int(torch.cuda.current_stream(self.device).cuda_stream)
@@ -1356,65 +1309,47 @@ class MeshIpcCpSoftmaxReducer:
         )
         out_lse_ptr = int(out_lse.data_ptr()) if out_lse is not None else 0
         base_e_flag = 1 if is_lse_base_on_e else 0
+        codec_id = (
+            SM120_TILE_CODEC_HAD6_PK
+            if codec == "had_int6_pk"
+            else (SM120_TILE_CODEC_HAD8 if codec == "had_int8" else SM120_TILE_CODEC_BF16)
+        )
 
-        if codec == "had_int6_pk":
-            rc = self._lib.sm120_cp_softmax_p2p_push_had6_pk(
-                ctypes.c_void_p(int(push_o.data_ptr()) if num_rows > 0 else 0),
-                ctypes.c_void_p(int(push_lse.data_ptr()) if num_rows > 0 else 0),
-                ctypes.c_void_p(self._peer_base_ptr + o_off),
-                ctypes.c_void_p(self._peer_base_ptr + lse_off),
-                ctypes.c_int64(num_rows),
-                ctypes.c_int64(head_dim),
-                ctypes.c_int32(base_e_flag),
-                ctypes.c_void_p(self._peer_flag_ptr),
-                ctypes.c_void_p(self._dev_seq_ptr),
-                stream,
-            )
-            _check_cuda_rc(rc, "sm120_cp_softmax_p2p_push_had6_pk")
-            rc = self._lib.sm120_cp_softmax_p2p_wait_merge_had6_pk(
-                ctypes.c_void_p(int(local_o.data_ptr()) if num_rows > 0 else 0),
-                ctypes.c_void_p(int(local_lse.data_ptr()) if num_rows > 0 else 0),
-                ctypes.c_void_p(self._local_base_ptr + o_off),
-                ctypes.c_void_p(self._local_base_ptr + lse_off),
-                ctypes.c_void_p(int(out_o.data_ptr()) if num_rows > 0 else 0),
-                ctypes.c_void_p(out_lse_ptr),
-                ctypes.c_int64(num_rows),
-                ctypes.c_int64(head_dim),
-                ctypes.c_int32(base_e_flag),
-                ctypes.c_void_p(self._local_flag_ptr),
-                ctypes.c_void_p(self._dev_seq_ptr),
-                stream,
-            )
-            _check_cuda_rc(rc, "sm120_cp_softmax_p2p_wait_merge_had6_pk")
-        else:
-            rc = self._lib.sm120_cp_softmax_p2p_push_bf16(
-                ctypes.c_void_p(int(push_o.data_ptr()) if num_rows > 0 else 0),
-                ctypes.c_void_p(int(push_lse.data_ptr()) if num_rows > 0 else 0),
-                ctypes.c_void_p(self._peer_base_ptr + o_off),
-                ctypes.c_void_p(self._peer_base_ptr + lse_off),
-                ctypes.c_int64(num_rows),
-                ctypes.c_int64(head_dim),
-                ctypes.c_int32(base_e_flag),
-                ctypes.c_void_p(self._peer_flag_ptr),
-                ctypes.c_void_p(self._dev_seq_ptr),
-                stream,
-            )
-            _check_cuda_rc(rc, "sm120_cp_softmax_p2p_push_bf16")
-            rc = self._lib.sm120_cp_softmax_p2p_wait_merge_bf16(
-                ctypes.c_void_p(int(local_o.data_ptr()) if num_rows > 0 else 0),
-                ctypes.c_void_p(int(local_lse.data_ptr()) if num_rows > 0 else 0),
-                ctypes.c_void_p(self._local_base_ptr + o_off),
-                ctypes.c_void_p(self._local_base_ptr + lse_off),
-                ctypes.c_void_p(int(out_o.data_ptr()) if num_rows > 0 else 0),
-                ctypes.c_void_p(out_lse_ptr),
-                ctypes.c_int64(num_rows),
-                ctypes.c_int64(head_dim),
-                ctypes.c_int32(base_e_flag),
-                ctypes.c_void_p(self._local_flag_ptr),
-                ctypes.c_void_p(self._dev_seq_ptr),
-                stream,
-            )
-            _check_cuda_rc(rc, "sm120_cp_softmax_p2p_wait_merge_bf16")
+        pub = Sm120TilePublishDesc()
+        pub.src = ctypes.c_void_p(int(push_o.data_ptr()) if num_rows > 0 else 0)
+        pub.peer_dst = ctypes.c_void_p(self._peer_base_ptr + o_off)
+        pub.num_rows = num_rows
+        pub.row_elems = head_dim
+        pub.wire_codec = codec_id
+        pub.index_mode = SM120_TILE_IDX_CONTIG
+        pub.num_aux = 1
+        pub.aux_src[0] = ctypes.c_void_p(int(push_lse.data_ptr()) if num_rows > 0 else 0)
+        pub.aux_peer_dst[0] = ctypes.c_void_p(self._peer_base_ptr + lse_off)
+        pub.aux_row_bytes[0] = num_rows * 4
+        pub.vc_id = self.vc_id
+        pub.dev_seq = ctypes.c_void_p(self._dev_seq_ptr)
+        pub.peer_flag = ctypes.c_void_p(self._peer_flag_ptr)
+        rc = self._lib.sm120_tile_publish(ctypes.byref(pub), stream)
+        _check_cuda_rc(rc, f"sm120_tile_publish(cp_softmax,{codec},vc={self.vc_id})")
+
+        fold = Sm120TileAwaitFoldDesc()
+        fold.out = ctypes.c_void_p(int(out_o.data_ptr()) if num_rows > 0 else 0)
+        fold.local_src = ctypes.c_void_p(int(local_o.data_ptr()) if num_rows > 0 else 0)
+        fold.peer_src = ctypes.c_void_p(self._local_base_ptr + o_off)
+        fold.local_aux = ctypes.c_void_p(int(local_lse.data_ptr()) if num_rows > 0 else 0)
+        fold.peer_aux = ctypes.c_void_p(self._local_base_ptr + lse_off)
+        fold.out_aux = ctypes.c_void_p(out_lse_ptr)
+        fold.num_rows = num_rows
+        fold.row_elems = head_dim
+        fold.wire_codec = codec_id
+        fold.index_mode = SM120_TILE_IDX_CONTIG
+        fold.monoid_op = SM120_TILE_MONOID_C1_ONLINE_SOFTMAX
+        fold.flags = base_e_flag
+        fold.vc_id = self.vc_id
+        fold.local_flag = ctypes.c_void_p(self._local_flag_ptr)
+        fold.dev_seq = ctypes.c_void_p(self._dev_seq_ptr)
+        rc = self._lib.sm120_tile_await_fold(ctypes.byref(fold), stream)
+        _check_cuda_rc(rc, f"sm120_tile_await_fold(cp_softmax,{codec},vc={self.vc_id})")
 
         if return_lse:
             assert out_lse is not None

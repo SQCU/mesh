@@ -2896,6 +2896,96 @@ class MetalRdmaEpSimulator:
         return tuple(results)
 
 
+@dataclass(frozen=True)
+class MetalTileVcSlot:
+    """Per-VC Metal 4 /mesh0 RDMA descriptor lowered from ``TileTransferEdge``."""
+
+    edge_id: str
+    vc_id: int
+    ring_slots: int
+    src_node: int
+    dst_node: int
+    wire_codec: str
+    wire_bytes: int
+    monoid_kind: str
+    src_index_mode: str
+    dst_index_mode: str
+    sync_mode: str
+    mtl_event_channel: int
+
+
+@dataclass(frozen=True)
+class MetalTileTransferSchedule:
+    """Concurrent multi-VC ``TileTransferEdge`` schedule bound to ``/mesh0`` TB5 RDMA."""
+
+    transport: str
+    world_size: int
+    slots: tuple[MetalTileVcSlot, ...]
+    max_concurrent_vcs: int
+    est_makespan_us: float
+    est_exposed_comm_us: float
+    verified_deadlock_free: bool
+
+
+def schedule_metal_tile_transfers(
+    edges: Sequence[Any],
+    *,
+    world_size: int = 2,
+    link: Any | None = None,
+    ring_slots: int = 2,
+) -> MetalTileTransferSchedule:
+    """Lower concurrent ``TileTransferEdge``s to isolated ``/mesh0`` TB5 RDMA VCs.
+
+    Invokes ``pass_schedule_concurrent_tile_transfers`` + ``verify_concurrent_tile_transfers``
+    from ``tile_monoid_ir`` so heterogeneous collectives (e.g. EP Dispatch + CP Softmax +
+    TP AllReduce + SSM Affine Scan) share Thunderbolt 5 ``/mesh0`` without VC aliasing.
+    """
+    from .tile_monoid_ir import (
+        TB5_MESH0_RDMA_LINK,
+        pass_schedule_concurrent_tile_transfers,
+        verify_concurrent_tile_transfers,
+    )
+
+    eff_link = TB5_MESH0_RDMA_LINK if link is None else link
+    sched = pass_schedule_concurrent_tile_transfers(
+        tuple(edges), eff_link, ring_slots=int(ring_slots)
+    )
+    verify_concurrent_tile_transfers(sched)
+    vc_map = dict(sched.vc_assignments)
+
+    slots: list[MetalTileVcSlot] = []
+    used_vcs: set[int] = set()
+    for e in edges:
+        vc = vc_map[e.edge_id]
+        vc_id = int(vc.vc_id)
+        used_vcs.add(vc_id)
+        slots.append(
+            MetalTileVcSlot(
+                edge_id=e.edge_id,
+                vc_id=vc_id,
+                ring_slots=int(vc.ring_slots),
+                src_node=int(e.src.node_id),
+                dst_node=int(e.dst.node_id),
+                wire_codec=str(e.wire_codec.name),
+                wire_bytes=int(e.wire_bytes),
+                monoid_kind=str(e.monoid_kind),
+                src_index_mode=str(e.src_index_map.kind.value),
+                dst_index_mode=str(e.dst_index_map.kind.value),
+                sync_mode=_SYNC_MODE,
+                mtl_event_channel=vc_id,
+            )
+        )
+    return MetalTileTransferSchedule(
+        transport=METAL_EP_TRANSPORT,
+        world_size=int(world_size),
+        slots=tuple(slots),
+        max_concurrent_vcs=len(used_vcs),
+        est_makespan_us=float(sched.est_makespan_us),
+        est_exposed_comm_us=float(sched.est_exposed_comm_us),
+        verified_deadlock_free=True,
+    )
+
+
 __all__ = [
     "CODEC_NVFP4_PK",
     "METAL_CP_GROUP_NAME",
@@ -2925,6 +3015,8 @@ __all__ = [
     "MetalRdmaRingEdge",
     "MetalRdmaRingSchedule",
     "MetalSharedEventEdge",
+    "MetalTileTransferSchedule",
+    "MetalTileVcSlot",
     "MetalWireCodecSpec",
     "WireByteAccounting",
     "build_metal_ep_rdma_compiled_plan",
@@ -2939,5 +3031,6 @@ __all__ = [
     "fwht64",
     "get_metal_wire_codec_spec",
     "load_metal_graph_lib",
+    "schedule_metal_tile_transfers",
     "verify_metal_bundle_attestation",
 ]

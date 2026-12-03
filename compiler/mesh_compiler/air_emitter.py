@@ -369,6 +369,7 @@ class AirModuleBuilder:
 
         dt_a = self.cap.dtype_codes[atom_a]
         dt_b = self.cap.dtype_codes[atom_b]
+        dt_i32 = self.cap.dtype_codes["i32"]
         dt_acc = self.cap.dtype_codes["f32" if is_bf16 else "i32"]
         dt_bf16 = self.cap.dtype_codes["bf16"]
         tc_a = self.cap.tensor_dtype_codes[atom_a]
@@ -536,7 +537,7 @@ do_mm:
             )
             epi_pred_lbl = "%do_mm"
             epi_val_ir = f"""
-  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_get_coordinate(i32 noundef 2, i32 {BM}, i32 {BN}, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i8* noundef nonnull %coord_i8, i32 noundef {dt_acc}, i32 noundef %nt, i32 noundef {dt_a}, i32 noundef {dt_b}, i32 noundef {dt_acc}) #12
+  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_get_coordinate(i32 noundef 2, i32 {BM}, i32 {BN}, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i8* noundef nonnull %coord_i8, i32 noundef {dt_i32}, i32 noundef %nt, i32 noundef {dt_a}, i32 noundef {dt_b}, i32 noundef {dt_acc}) #12
   %lc = load i32, i32* %coord_0, align 4
   %lr = load i32, i32* %coord_1, align 4
   %cp = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 noundef 2, i32 {BM}, i32 {BN}, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i32 noundef {dt_a}, i32 noundef {dt_b}, i32 noundef {dt_acc}) #12
@@ -700,6 +701,7 @@ do_store:
         w_k_part_elems = (k_part // 2) if b_is_i4 else k_part
         dt_a = self.cap.dtype_codes[atom_a]
         dt_b = self.cap.dtype_codes[atom_b]
+        dt_i32 = self.cap.dtype_codes["i32"]
         dt_acc = self.cap.dtype_codes["f32" if is_bf16 else "i32"]
         acc_ir_ty = "float" if is_bf16 else "i32"
         tc_a = self.cap.tensor_dtype_codes[atom_a]
@@ -1046,7 +1048,7 @@ sc_body:
   br i1 %val_ok, label %sc_valid, label %sc_latch
 
 sc_valid:
-  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_get_coordinate(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i8* noundef nonnull %coord_i8, i32 noundef {dt_acc}, i32 noundef %sgsz, i32 noundef {dt_a}, i32 noundef {dt_b}, i32 noundef {dt_acc}) #12
+  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_get_coordinate(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i8* noundef nonnull %coord_i8, i32 noundef {dt_i32}, i32 noundef %sgsz, i32 noundef {dt_a}, i32 noundef {dt_b}, i32 noundef {dt_acc}) #12
   %lc = load i32, i32* %coord_0, align 4
   %lr = load i32, i32* %coord_1, align 4
   %cp = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i32 noundef {dt_a}, i32 noundef {dt_b}, i32 noundef {dt_acc}) #12

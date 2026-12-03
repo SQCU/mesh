@@ -660,6 +660,14 @@ SM120_TILE_IDX_CONTIG, SM120_TILE_IDX_GATHER, SM120_TILE_IDX_SCATTER = 0, 1, 2
 SM120_TILE_MONOID_OVERWRITE, SM120_TILE_MONOID_C0_ADD, SM120_TILE_MONOID_C1_ONLINE_SOFTMAX, SM120_TILE_MONOID_C2_AFFINE_SCAN = 0, 1, 2, 3
 
 
+def _wire_codec_to_tile_enum(codec: str) -> int:
+    if codec == "had_int8":
+        return SM120_TILE_CODEC_HAD8
+    if codec == "had_int6_pk":
+        return SM120_TILE_CODEC_HAD6_PK
+    return SM120_TILE_CODEC_BF16
+
+
 def load_sm120_ep_ipc_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:
     """Locate and load ``libsm120_ep_ipc.so``, failing closed if absent."""
     candidates = _candidate_lib_paths(lib_path)
@@ -1276,6 +1284,7 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
         self.enable_peer_compaction: bool | None = enable_peer_compaction
         self.nvfp4_dispatch_min_m_post = int(nvfp4_dispatch_min_m_post)
         self.dispatch_had6_min_m = int(dispatch_had6_min_m)
+        self.vc_id: int = 0
         self._destroyed = False
         self._active_compaction: _CompactionContext | None = None
         self.last_dispatch_wire_bytes: int = 0
@@ -1691,53 +1700,45 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
                     _check_cuda_rc(rc, "sm120_ep_ipc_copy_u8")
 
         tail_segs = segments[-4:]
-        args: list[Any] = []
-        for idx in range(4):
-            if idx < len(tail_segs):
-                tensor, write_off, write_bytes, _seg_off = tail_segs[idx]
-                src_ptr = int(tensor.data_ptr()) if write_bytes > 0 else 0
-                local_dst = (
-                    0
-                    if (peer_only or write_bytes <= 0)
-                    else self._local_dispatch_ptr + write_off
+        pub = Sm120TilePublishDesc()
+        pub.wire_codec = SM120_TILE_CODEC_RAW_U8
+        pub.index_mode = SM120_TILE_IDX_CONTIG
+        pub.vc_id = self.vc_id
+        pub.dev_seq = ctypes.c_void_p(self._dev_dispatch_seq_ptr)
+        pub.dev_done = ctypes.c_void_p(self._dev_dispatch_done_ptr)
+        pub.peer_flag = ctypes.c_void_p(self._peer_dispatch_flag_ptr)
+        if tail_segs:
+            t0, w0, b0, _ = tail_segs[0]
+            if b0 > 0:
+                pub.src = ctypes.c_void_p(int(t0.data_ptr()))
+                pub.local_dst = ctypes.c_void_p(
+                    0 if peer_only else self._local_dispatch_ptr + w0
                 )
-                peer_dst = (
-                    self._peer_dispatch_ptr + write_off if write_bytes > 0 else 0
-                )
-                args.extend(
-                    (
-                        ctypes.c_void_p(src_ptr),
-                        ctypes.c_void_p(local_dst),
-                        ctypes.c_void_p(peer_dst),
-                        ctypes.c_int64(write_bytes),
+                pub.peer_dst = ctypes.c_void_p(self._peer_dispatch_ptr + w0)
+                pub.num_rows = 1
+                pub.row_elems = b0
+            aux_count = 0
+            for t_i, w_i, b_i, _ in tail_segs[1:]:
+                if b_i > 0:
+                    pub.aux_src[aux_count] = ctypes.c_void_p(int(t_i.data_ptr()))
+                    pub.aux_local_dst[aux_count] = ctypes.c_void_p(
+                        0 if peer_only else self._local_dispatch_ptr + w_i
                     )
-                )
-            else:
-                args.extend(
-                    (
-                        ctypes.c_void_p(0),
-                        ctypes.c_void_p(0),
-                        ctypes.c_void_p(0),
-                        ctypes.c_int64(0),
+                    pub.aux_peer_dst[aux_count] = ctypes.c_void_p(
+                        self._peer_dispatch_ptr + w_i
                     )
-                )
-        args.extend(
-            (
-                ctypes.c_void_p(self._dev_dispatch_seq_ptr),
-                ctypes.c_void_p(self._dev_dispatch_done_ptr),
-                ctypes.c_void_p(self._peer_dispatch_flag_ptr),
-                stream,
-            )
-        )
-        rc = self._lib.sm120_ep_ipc_dispatch_push_4(*args)
-        _check_cuda_rc(rc, "sm120_ep_ipc_dispatch_push_4")
+                    pub.aux_row_bytes[aux_count] = b_i
+                    aux_count += 1
+            pub.num_aux = aux_count
+        rc = self._lib.sm120_tile_publish(ctypes.byref(pub), stream)
+        _check_cuda_rc(rc, "sm120_tile_publish(dispatch_raw)")
 
-        rc = self._lib.sm120_ep_ipc_wait_and_bump(
-            ctypes.c_void_p(self._local_dispatch_flag_ptr),
-            ctypes.c_void_p(self._dev_dispatch_seq_ptr),
-            stream,
-        )
-        _check_cuda_rc(rc, "sm120_ep_ipc_wait_and_bump(dispatch)")
+        wait = Sm120TileAwaitFoldDesc()
+        wait.vc_id = self.vc_id
+        wait.local_flag = ctypes.c_void_p(self._local_dispatch_flag_ptr)
+        wait.dev_seq = ctypes.c_void_p(self._dev_dispatch_seq_ptr)
+        rc = self._lib.sm120_tile_await_fold(ctypes.byref(wait), stream)
+        _check_cuda_rc(rc, "sm120_tile_await_fold(dispatch_wait)")
 
     def _compute_peer_indices(
         self,
@@ -1877,68 +1878,60 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
             for chunk_start in range(0, max(1, len(prepared)), 4):
                 chunk = prepared[chunk_start : chunk_start + 4]
                 is_last = chunk_start + 4 >= len(prepared)
-                args: list[Any] = []
-                for idx in range(4):
-                    if idx < len(chunk):
-                        tc, seg_off, row_bytes, _tail, _dtype = chunk[idx]
-                        active = num_local_tokens > 0 and row_bytes > 0
-                        src_ptr = int(tc.data_ptr()) if active else 0
-                        local_dst = (
-                            self._local_dispatch_ptr + seg_off if active else 0
-                        )
-                        peer_dst = (
-                            self._peer_dispatch_ptr
-                            + seg_off
-                            + m_peer_local * row_bytes
-                            if active
-                            else 0
-                        )
-                        args.extend(
-                            (
-                                ctypes.c_void_p(src_ptr),
-                                ctypes.c_void_p(local_dst),
-                                ctypes.c_void_p(peer_dst),
-                                ctypes.c_int64(row_bytes),
-                            )
-                        )
-                    else:
-                        args.extend(
-                            (
-                                ctypes.c_void_p(0),
-                                ctypes.c_void_p(0),
-                                ctypes.c_void_p(0),
-                                ctypes.c_int64(0),
-                            )
-                        )
-                args.extend(
-                    (
-                        ctypes.c_void_p(peer_idx_ptr),
-                        ctypes.c_void_p(dev_cnt_ptr),
-                        ctypes.c_void_p(
-                            self._peer_peer_count_ptr if is_last else 0
-                        ),
-                        ctypes.c_int64(num_local_tokens),
-                        ctypes.c_void_p(
-                            self._dev_dispatch_seq_ptr if is_last else 0
-                        ),
-                        ctypes.c_void_p(
-                            self._dev_dispatch_done_ptr if is_last else 0
-                        ),
-                        ctypes.c_void_p(
-                            self._peer_dispatch_flag_ptr if is_last else 0
-                        ),
-                        stream,
-                    )
+                pub = Sm120TilePublishDesc()
+                pub.wire_codec = SM120_TILE_CODEC_RAW_U8
+                pub.index_mode = SM120_TILE_IDX_GATHER
+                pub.row_indices = ctypes.c_void_p(peer_idx_ptr)
+                pub.dev_row_count = ctypes.c_void_p(dev_cnt_ptr)
+                pub.peer_count_dst = ctypes.c_void_p(
+                    self._peer_peer_count_ptr if is_last else 0
                 )
-                rc = self._lib.sm120_ep_ipc_dispatch_gather_push_4(*args)
-                _check_cuda_rc(rc, "sm120_ep_ipc_dispatch_gather_push_4")
+                pub.src_row_limit = num_local_tokens
+                pub.vc_id = self.vc_id
+                pub.dev_seq = ctypes.c_void_p(
+                    self._dev_dispatch_seq_ptr if is_last else 0
+                )
+                pub.dev_done = ctypes.c_void_p(
+                    self._dev_dispatch_done_ptr if is_last else 0
+                )
+                pub.peer_flag = ctypes.c_void_p(
+                    self._peer_dispatch_flag_ptr if is_last else 0
+                )
+                if chunk:
+                    tc0, seg0, rb0, _t0, _d0 = chunk[0]
+                    if num_local_tokens > 0 and rb0 > 0:
+                        pub.src = ctypes.c_void_p(int(tc0.data_ptr()))
+                        pub.local_dst = ctypes.c_void_p(
+                            self._local_dispatch_ptr + seg0
+                        )
+                        pub.peer_dst = ctypes.c_void_p(
+                            self._peer_dispatch_ptr + seg0 + m_peer_local * rb0
+                        )
+                        pub.row_elems = rb0
+                    aux_count = 0
+                    for tc_i, seg_i, rb_i, _ti, _di in chunk[1:]:
+                        if num_local_tokens > 0 and rb_i > 0:
+                            pub.aux_src[aux_count] = ctypes.c_void_p(
+                                int(tc_i.data_ptr())
+                            )
+                            pub.aux_local_dst[aux_count] = ctypes.c_void_p(
+                                self._local_dispatch_ptr + seg_i
+                            )
+                            pub.aux_peer_dst[aux_count] = ctypes.c_void_p(
+                                self._peer_dispatch_ptr + seg_i + m_peer_local * rb_i
+                            )
+                            pub.aux_row_bytes[aux_count] = rb_i
+                            aux_count += 1
+                    pub.num_aux = aux_count
+                rc = self._lib.sm120_tile_publish(ctypes.byref(pub), stream)
+                _check_cuda_rc(rc, "sm120_tile_publish(dispatch_gather)")
 
-            rc = self._lib.sm120_ep_ipc_wait_and_bump(
-                ctypes.c_void_p(self._local_dispatch_flag_ptr),
-                ctypes.c_void_p(self._dev_dispatch_seq_ptr),
-                stream,
-            )
-            _check_cuda_rc(rc, "sm120_ep_ipc_wait_and_bump(dispatch)")
+            wait = Sm120TileAwaitFoldDesc()
+            wait.vc_id = self.vc_id
+            wait.local_flag = ctypes.c_void_p(self._local_dispatch_flag_ptr)
+            wait.dev_seq = ctypes.c_void_p(self._dev_dispatch_seq_ptr)
+            rc = self._lib.sm120_tile_await_fold(ctypes.byref(wait), stream)
+            _check_cuda_rc(rc, "sm120_tile_await_fold(dispatch_gather_wait)")
             p_peer, p_self = (int(v) for v in self._compact_counts_view.tolist())
             peer_indices = peer_indices[:p_self]
 
@@ -2344,52 +2337,58 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
         else:
             assert self._lib is not None
             stream = self._cuda_stream_ptr()
-            rc = self._lib.sm120_ep_ipc_dispatch_push_had6_pk(
-                ctypes.c_void_p(int(hs_c.data_ptr()) if m_local > 0 else 0),
-                ctypes.c_void_p(
-                    self._local_dispatch_ptr + local_hs_write_off if m_local > 0 else 0
-                ),
-                ctypes.c_void_p(
-                    self._peer_dispatch_ptr + wire_off if m_local > 0 else 0
-                ),
-                ctypes.c_void_p(int(t1_c.data_ptr()) if t1_bytes > 0 else 0),
-                ctypes.c_void_p(
-                    self._local_dispatch_ptr + t1_write_off if t1_bytes > 0 else 0
-                ),
-                ctypes.c_void_p(
-                    self._peer_dispatch_ptr + t1_write_off if t1_bytes > 0 else 0
-                ),
-                ctypes.c_void_p(int(t2_c.data_ptr()) if t2_bytes > 0 else 0),
-                ctypes.c_void_p(
-                    self._local_dispatch_ptr + t2_write_off if t2_bytes > 0 else 0
-                ),
-                ctypes.c_void_p(
-                    self._peer_dispatch_ptr + t2_write_off if t2_bytes > 0 else 0
-                ),
-                ctypes.c_int64(m_local),
-                ctypes.c_int64(row_elems),
-                ctypes.c_int64(t1_bytes),
-                ctypes.c_int64(t2_bytes),
-                ctypes.c_void_p(self._peer_dispatch_flag_ptr),
-                ctypes.c_void_p(self._dev_dispatch_seq_ptr),
-                stream,
+            pub = Sm120TilePublishDesc()
+            pub.src = ctypes.c_void_p(int(hs_c.data_ptr()) if m_local > 0 else 0)
+            pub.local_dst = ctypes.c_void_p(
+                self._local_dispatch_ptr + local_hs_write_off if m_local > 0 else 0
             )
-            _check_cuda_rc(rc, "sm120_ep_ipc_dispatch_push_had6_pk")
+            pub.peer_dst = ctypes.c_void_p(
+                self._peer_dispatch_ptr + wire_off if m_local > 0 else 0
+            )
+            pub.num_rows = m_local
+            pub.row_elems = row_elems
+            pub.wire_codec = SM120_TILE_CODEC_HAD6_PK
+            pub.index_mode = SM120_TILE_IDX_CONTIG
+            pub.num_aux = 2
+            pub.aux_src[0] = ctypes.c_void_p(int(t1_c.data_ptr()) if t1_bytes > 0 else 0)
+            pub.aux_local_dst[0] = ctypes.c_void_p(
+                self._local_dispatch_ptr + t1_write_off if t1_bytes > 0 else 0
+            )
+            pub.aux_peer_dst[0] = ctypes.c_void_p(
+                self._peer_dispatch_ptr + t1_write_off if t1_bytes > 0 else 0
+            )
+            pub.aux_row_bytes[0] = t1_bytes
+            pub.aux_src[1] = ctypes.c_void_p(int(t2_c.data_ptr()) if t2_bytes > 0 else 0)
+            pub.aux_local_dst[1] = ctypes.c_void_p(
+                self._local_dispatch_ptr + t2_write_off if t2_bytes > 0 else 0
+            )
+            pub.aux_peer_dst[1] = ctypes.c_void_p(
+                self._peer_dispatch_ptr + t2_write_off if t2_bytes > 0 else 0
+            )
+            pub.aux_row_bytes[1] = t2_bytes
+            pub.vc_id = self.vc_id
+            pub.dev_seq = ctypes.c_void_p(self._dev_dispatch_seq_ptr)
+            pub.peer_flag = ctypes.c_void_p(self._peer_dispatch_flag_ptr)
+            rc = self._lib.sm120_tile_publish(ctypes.byref(pub), stream)
+            _check_cuda_rc(rc, "sm120_tile_publish(dispatch_had6_pk)")
 
-            rc = self._lib.sm120_ep_ipc_dispatch_wait_decode_had6_pk(
-                ctypes.c_void_p(
-                    self._local_dispatch_ptr + local_peer_hs_off if m_peer > 0 else 0
-                ),
-                ctypes.c_void_p(
-                    self._local_dispatch_ptr + wire_off if m_peer > 0 else 0
-                ),
-                ctypes.c_int64(m_peer),
-                ctypes.c_int64(row_elems),
-                ctypes.c_void_p(self._local_dispatch_flag_ptr),
-                ctypes.c_void_p(self._dev_dispatch_seq_ptr),
-                stream,
+            fold = Sm120TileAwaitFoldDesc()
+            fold.out = ctypes.c_void_p(
+                self._local_dispatch_ptr + local_peer_hs_off if m_peer > 0 else 0
             )
-            _check_cuda_rc(rc, "sm120_ep_ipc_dispatch_wait_decode_had6_pk")
+            fold.peer_src = ctypes.c_void_p(
+                self._local_dispatch_ptr + wire_off if m_peer > 0 else 0
+            )
+            fold.num_rows = m_peer
+            fold.row_elems = row_elems
+            fold.wire_codec = SM120_TILE_CODEC_HAD6_PK
+            fold.index_mode = SM120_TILE_IDX_CONTIG
+            fold.monoid_op = SM120_TILE_MONOID_OVERWRITE
+            fold.vc_id = self.vc_id
+            fold.local_flag = ctypes.c_void_p(self._local_dispatch_flag_ptr)
+            fold.dev_seq = ctypes.c_void_p(self._dev_dispatch_seq_ptr)
+            rc = self._lib.sm120_tile_await_fold(ctypes.byref(fold), stream)
+            _check_cuda_rc(rc, "sm120_tile_await_fold(dispatch_had6_pk)")
 
         self.last_dispatch_wire_bytes = push_wire_bytes + t1_bytes + t2_bytes
         self.last_dispatch_bf16_baseline_bytes = (
@@ -2867,133 +2866,83 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
         assert self._lib is not None
         stream = self._cuda_stream_ptr()
         src_ptr = int(peer_slice.data_ptr()) if push_wire_bytes > 0 else 0
+
+        pub = Sm120TilePublishDesc()
+        pub.src = ctypes.c_void_p(src_ptr)
+        pub.peer_dst = ctypes.c_void_p(self._peer_combine_ptr)
         if push_codec == "bf16":
-            rc = self._lib.sm120_ep_ipc_combine_push_bf16(
-                ctypes.c_void_p(src_ptr),
-                ctypes.c_void_p(self._peer_combine_ptr),
-                ctypes.c_int64(push_bf16_bytes),
-                ctypes.c_void_p(self._dev_combine_seq_ptr),
-                ctypes.c_void_p(self._dev_combine_done_ptr),
-                ctypes.c_void_p(self._peer_combine_flag_ptr),
-                stream,
-            )
-            _check_cuda_rc(rc, "sm120_ep_ipc_combine_push_bf16")
+            pub.wire_codec = SM120_TILE_CODEC_RAW_U8
+            pub.num_rows = 1 if push_bf16_bytes > 0 else 0
+            pub.row_elems = push_bf16_bytes
         else:
-            push_fn = (
-                self._lib.sm120_ep_ipc_combine_push_had8
-                if push_codec == "had_int8"
-                else self._lib.sm120_ep_ipc_combine_push_had6_pk
-            )
-            rc = push_fn(
-                ctypes.c_void_p(src_ptr),
-                ctypes.c_void_p(self._peer_combine_ptr),
-                ctypes.c_int64(m_push),
-                ctypes.c_int64(row_elems),
-                ctypes.c_void_p(self._dev_combine_seq_ptr),
-                ctypes.c_void_p(self._dev_combine_done_ptr),
-                ctypes.c_void_p(self._peer_combine_flag_ptr),
-                stream,
-            )
-            _check_cuda_rc(rc, f"combine_push_{push_codec}")
+            pub.wire_codec = _wire_codec_to_tile_enum(push_codec)
+            pub.num_rows = m_push
+            pub.row_elems = row_elems
+        pub.index_mode = SM120_TILE_IDX_CONTIG
+        pub.vc_id = self.vc_id
+        pub.dev_seq = ctypes.c_void_p(self._dev_combine_seq_ptr)
+        pub.dev_done = ctypes.c_void_p(self._dev_combine_done_ptr)
+        pub.peer_flag = ctypes.c_void_p(self._peer_combine_flag_ptr)
+        rc = self._lib.sm120_tile_publish(ctypes.byref(pub), stream)
+        _check_cuda_rc(rc, f"sm120_tile_publish(combine,{push_codec})")
 
-        if comp is not None:
-            if (
-                m_local > 0
-                and row_elems > 0
-                and out_target.data_ptr() != local_partial.data_ptr()
-            ):
-                out_target.copy_(local_partial)
-            if recv_codec == "bf16" or m_recv == 0 or row_elems == 0:
-                rc = self._lib.sm120_ep_ipc_wait_and_bump(
-                    ctypes.c_void_p(self._local_combine_flag_ptr),
-                    ctypes.c_void_p(self._dev_combine_seq_ptr),
-                    stream,
+        is_scatter = comp is not None
+        if (
+            is_scatter
+            and m_local > 0
+            and row_elems > 0
+            and out_target.data_ptr() != local_partial.data_ptr()
+        ):
+            out_target.copy_(local_partial)
+
+        fold_rows = m_recv if is_scatter else m_local
+        use_native_fold = (
+            fold_rows > 0
+            and row_elems > 0
+            and (recv_codec != "bf16" or hs_dtype == torch.bfloat16)
+        )
+        fold = Sm120TileAwaitFoldDesc()
+        fold.vc_id = self.vc_id
+        fold.local_flag = ctypes.c_void_p(self._local_combine_flag_ptr)
+        fold.dev_seq = ctypes.c_void_p(self._dev_combine_seq_ptr)
+        if use_native_fold:
+            fold.out = ctypes.c_void_p(int(out_target.data_ptr()))
+            fold.local_src = ctypes.c_void_p(
+                0 if is_scatter else int(local_partial.data_ptr())
+            )
+            fold.peer_src = ctypes.c_void_p(self._local_combine_ptr)
+            fold.row_indices = ctypes.c_void_p(
+                int(comp.peer_indices.data_ptr()) if comp is not None else 0
+            )
+            fold.num_rows = fold_rows
+            fold.row_elems = row_elems
+            fold.wire_codec = _wire_codec_to_tile_enum(recv_codec)
+            fold.index_mode = (
+                SM120_TILE_IDX_SCATTER if is_scatter else SM120_TILE_IDX_CONTIG
+            )
+            fold.monoid_op = SM120_TILE_MONOID_C0_ADD
+        rc = self._lib.sm120_tile_await_fold(ctypes.byref(fold), stream)
+        _check_cuda_rc(
+            rc,
+            f"sm120_tile_await_fold(combine,{recv_codec},scatter={is_scatter})",
+        )
+        if not use_native_fold and fold_rows > 0 and row_elems > 0:
+            if comp is not None:
+                peer_rows = (
+                    self._local_combine_buf[:recv_bf16_bytes]
+                    .view(hs_dtype)
+                    .reshape((m_recv, row_elems))
                 )
-                _check_cuda_rc(rc, "sm120_ep_ipc_wait_and_bump(combine)")
-                if m_recv > 0 and row_elems > 0:
-                    if hs_dtype == torch.bfloat16:
-                        rc = self._lib.sm120_ep_ipc_scatter_add_bf16(
-                            ctypes.c_void_p(int(out_target.data_ptr())),
-                            ctypes.c_void_p(self._local_combine_ptr),
-                            ctypes.c_void_p(int(comp.peer_indices.data_ptr())),
-                            ctypes.c_int64(m_recv),
-                            ctypes.c_int64(row_elems),
-                            stream,
-                        )
-                        _check_cuda_rc(rc, "sm120_ep_ipc_scatter_add_bf16")
-                    else:
-                        peer_rows = (
-                            self._local_combine_buf[:recv_bf16_bytes]
-                            .view(hs_dtype)
-                            .reshape((m_recv, row_elems))
-                        )
-                        idx_i64 = comp.peer_indices.to(torch.int64)
-                        out_2d = out_target.reshape(m_local, row_elems)
-                        out_2d[idx_i64] = out_2d[idx_i64] + peer_rows
-                return
-
-            wait_scatter_fn = (
-                self._lib.sm120_ep_ipc_combine_wait_scatter_add_had8
-                if recv_codec == "had_int8"
-                else self._lib.sm120_ep_ipc_combine_wait_scatter_add_had6_pk
-            )
-            rc = wait_scatter_fn(
-                ctypes.c_void_p(int(out_target.data_ptr())),
-                ctypes.c_void_p(self._local_combine_ptr),
-                ctypes.c_void_p(int(comp.peer_indices.data_ptr())),
-                ctypes.c_int64(m_recv),
-                ctypes.c_int64(row_elems),
-                ctypes.c_void_p(self._local_combine_flag_ptr),
-                ctypes.c_void_p(self._dev_combine_seq_ptr),
-                stream,
-            )
-            _check_cuda_rc(rc, f"combine_wait_scatter_add_{recv_codec}")
-            return
-
-        if recv_codec == "bf16":
-            rc = self._lib.sm120_ep_ipc_wait_and_bump(
-                ctypes.c_void_p(self._local_combine_flag_ptr),
-                ctypes.c_void_p(self._dev_combine_seq_ptr),
-                stream,
-            )
-            _check_cuda_rc(rc, "sm120_ep_ipc_wait_and_bump(combine)")
-            if m_local > 0 and row_elems > 0:
-                if hs_dtype == torch.bfloat16:
-                    rc = self._lib.sm120_ep_ipc_combine_add_bf16(
-                        ctypes.c_void_p(int(out_target.data_ptr())),
-                        ctypes.c_void_p(int(local_partial.data_ptr())),
-                        ctypes.c_void_p(self._local_combine_ptr),
-                        ctypes.c_int64(m_local * row_elems),
-                        stream,
-                    )
-                    _check_cuda_rc(rc, "sm120_ep_ipc_combine_add_bf16")
-                else:
-                    peer_recv = (
-                        self._local_combine_buf[:recv_bf16_bytes]
-                        .view(hs_dtype)
-                        .reshape(out_target.shape)
-                    )
-                    torch.add(local_partial, peer_recv, out=out_target)
-            return
-
-        wait_fn = (
-            self._lib.sm120_ep_ipc_combine_wait_add_had8
-            if recv_codec == "had_int8"
-            else self._lib.sm120_ep_ipc_combine_wait_add_had6_pk
-        )
-        out_ptr = int(out_target.data_ptr()) if m_local > 0 else 0
-        lp_ptr = int(local_partial.data_ptr()) if m_local > 0 else 0
-        rc = wait_fn(
-            ctypes.c_void_p(out_ptr),
-            ctypes.c_void_p(lp_ptr),
-            ctypes.c_void_p(self._local_combine_ptr),
-            ctypes.c_int64(m_local),
-            ctypes.c_int64(row_elems),
-            ctypes.c_void_p(self._local_combine_flag_ptr),
-            ctypes.c_void_p(self._dev_combine_seq_ptr),
-            stream,
-        )
-        _check_cuda_rc(rc, f"combine_wait_add_{recv_codec}")
+                idx_i64 = comp.peer_indices.to(torch.int64)
+                out_2d = out_target.reshape(m_local, row_elems)
+                out_2d[idx_i64] = out_2d[idx_i64] + peer_rows
+            else:
+                peer_recv = (
+                    self._local_combine_buf[:recv_bf16_bytes]
+                    .view(hs_dtype)
+                    .reshape(out_target.shape)
+                )
+                torch.add(local_partial, peer_recv, out=out_target)
 
     def combine_into_output(
         self,
