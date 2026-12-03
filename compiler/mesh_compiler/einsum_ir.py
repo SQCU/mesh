@@ -19,7 +19,195 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from enum import IntEnum
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+class TensorAtom(IntEnum):
+    """Element storage / literal-MMA atom within a uniform or mixed-stratum tensor."""
+    BF16 = 0
+    FP16 = 1
+    FP8_E4M3 = 2
+    INT8_SYM = 3
+    INT4_SYM = 4
+    NVFP4_E2M1 = 5
+
+
+@dataclass(frozen=True)
+class StratumSpec:
+    """One dtype/scale stratum inside a single logical tensor (supports BlockSplit / intra-tensor mixed dtypes)."""
+    col_start: int
+    col_extent: int
+    atom: TensorAtom = TensorAtom.BF16
+    scale_group: int = 0   # 0=unscaled, -1=per-row f32, 16=nvfp4 blk16, 32=blk32, 64=blk64
+    basis: str = "id"      # "id" or "fwht64"
+    buf_slot: int = 0
+    scale_slot: int = -1
+
+
+@dataclass(frozen=True)
+class MixedTensorDomain:
+    """Universal tensor domain covering uniform BF16/FP8/INT8/INT4/NVFP4 AND intra-tensor mixed strata.
+
+    All strata along the contracted axis accumulate directly into the same FP32
+    register tile before rescaling, softmax, or epilogue reprojection — zero HBM partial sums.
+    """
+    strata: Tuple[StratumSpec, ...] = field(default_factory=tuple)
+
+    @staticmethod
+    def uniform(
+        extent: int,
+        atom: TensorAtom = TensorAtom.BF16,
+        *,
+        scale_group: int = 0,
+        basis: str = "id",
+        buf_slot: int = 0,
+        scale_slot: int = -1,
+    ) -> "MixedTensorDomain":
+        return MixedTensorDomain(
+            strata=(
+                StratumSpec(
+                    col_start=0,
+                    col_extent=int(extent),
+                    atom=atom,
+                    scale_group=int(scale_group),
+                    basis=basis,
+                    buf_slot=int(buf_slot),
+                    scale_slot=int(scale_slot),
+                ),
+            )
+        )
+
+    @property
+    def is_uniform(self) -> bool:
+        return len(self.strata) <= 1
+
+    @property
+    def is_uniform_bf16(self) -> bool:
+        return (not self.strata) or (len(self.strata) == 1 and self.strata[0].atom == TensorAtom.BF16)
+
+    @property
+    def primary_atom(self) -> TensorAtom:
+        return self.strata[0].atom if self.strata else TensorAtom.BF16
+
+    def mma_flavor(self, other: "MixedTensorDomain") -> str:
+        if not self.is_uniform or not other.is_uniform:
+            return "mixed_strata"
+        a, b = self.primary_atom, other.primary_atom
+        if a == TensorAtom.BF16 and b == TensorAtom.BF16:
+            return "16@16_bf16"
+        if a == TensorAtom.FP16 and b == TensorAtom.FP16:
+            return "16@16_fp16"
+        if a == TensorAtom.FP8_E4M3 and b == TensorAtom.FP8_E4M3:
+            return "8@8_fp8"
+        if a == TensorAtom.INT8_SYM and b == TensorAtom.INT8_SYM:
+            return "8@8_i8"
+        if a == TensorAtom.INT8_SYM and b == TensorAtom.INT4_SYM:
+            return "8@4_i8i4"
+        if a == TensorAtom.INT4_SYM and b == TensorAtom.INT4_SYM:
+            return "4@4_i4"
+        if a == TensorAtom.NVFP4_E2M1 and b == TensorAtom.NVFP4_E2M1:
+            return "4@4_nvfp4"
+        return f"mixed_{a.name.lower()}_{b.name.lower()}"
+
+
+@dataclass(frozen=True)
+class StreamingSoftmaxSchedule:
+    """Unified FlashAttention-4-grade IR schedule lowered identically to Apple AIR and Blackwell SM120 SASS.
+
+    Captures all algorithmic optimizations at the IR level so both backends execute
+    the exact same loop structure, numeric algebra, and wave load-balancing:
+      1. Macro-tiling (bq, bkv, full_dv_resident=True -> zero redundant Q@K^T across D_v).
+      2. Algebraic base-2 softmax rewrite (scale_log2 = scale * log2(e) -> fast_exp2 / MUFU.EX2).
+      3. Causal / window loop splitting (unmasked interior loop + masked boundary + early exit).
+      4. FA4 conditional rescale elision (skip O *= alpha when running max does not jump).
+      5. Reverse-Q causal wave scheduling (longest causal blocks launch first).
+      6. Multi-stage async pipeline depth & mixed-dtype / BlockSplit Q,K,V domains.
+    """
+    bq: int = 64
+    bkv: int = 64
+    full_dv_resident: bool = True
+    use_exp2: bool = True
+    split_causal_loops: bool = True
+    conditional_rescale: bool = True
+    rescale_threshold: float = 0.0
+    reverse_causal_grid: bool = True
+    pipeline_stages: int = 2
+    num_warps: int = 4
+    q_domain: Optional[MixedTensorDomain] = None
+    k_domain: Optional[MixedTensorDomain] = None
+    v_domain: Optional[MixedTensorDomain] = None
+    p_quant_atom: TensorAtom = TensorAtom.BF16  # BF16, FP8_E4M3, INT8_SYM, or NVFP4_E2M1 for literal P@V!
+
+    @property
+    def log2e(self) -> float:
+        return 1.4426950408889634
+
+
+def select_streaming_softmax_schedule(
+    sc: "StreamingSoftmaxContract",
+    *,
+    target: str = "apple_air",
+    q_domain: Optional[MixedTensorDomain] = None,
+    k_domain: Optional[MixedTensorDomain] = None,
+    v_domain: Optional[MixedTensorDomain] = None,
+    p_quant_atom: Optional[TensorAtom] = None,
+) -> StreamingSoftmaxSchedule:
+    """Select the canonical FA4-grade IR schedule for any StreamingSoftmaxContract & backend."""
+    qd = q_domain or sc.q_domain or MixedTensorDomain.uniform(sc.D_k, TensorAtom.BF16)
+    kd = k_domain or sc.k_domain or MixedTensorDomain.uniform(sc.D_k, TensorAtom.BF16)
+    vd = v_domain or sc.v_domain or MixedTensorDomain.uniform(sc.D_v, TensorAtom.BF16)
+
+    # Choose P quantization atom to match V's literal MMA flavor (e.g. 4@4, 8@8, or 16@16)
+    if p_quant_atom is not None:
+        pa = p_quant_atom
+    elif vd.is_uniform and vd.primary_atom in (TensorAtom.FP8_E4M3, TensorAtom.INT8_SYM, TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM):
+        pa = vd.primary_atom
+    else:
+        pa = TensorAtom.BF16
+
+    if target == "sm120_sass":
+        # Matches cuDNN sm120 64x64x128 4x1x1 (168 regs, 3 CTAs/SM) — and scales to 64x128 for 4@4 / 8@8!
+        bq = 64
+        bkv = 64 if sc.D_k <= 128 else 32
+        stages = 2
+        return StreamingSoftmaxSchedule(
+            bq=bq,
+            bkv=bkv,
+            full_dv_resident=(sc.D_v <= 256),
+            use_exp2=True,
+            split_causal_loops=True,
+            conditional_rescale=True,
+            rescale_threshold=0.0,
+            reverse_causal_grid=sc.causal,
+            pipeline_stages=stages,
+            num_warps=4,
+            q_domain=qd,
+            k_domain=kd,
+            v_domain=vd,
+            p_quant_atom=pa,
+        )
+
+    # Apple AIR (M5 Ultra / M5 Max / M4 Pro): 64x64 macro-tile + full D_v residency (zero 2x Q@K^T redundancy!)
+    # Overlaid sm_sp buffer keeps TG SRAM at 16 KB (2 concurrent TGs/core on Apple GPU!).
+    bq = 64 if sc.Q_len >= 64 else 32
+    bkv = 64 if sc.KV_len >= 64 else 32
+    return StreamingSoftmaxSchedule(
+        bq=bq,
+        bkv=bkv,
+        full_dv_resident=(sc.D_v <= 128),
+        use_exp2=True,
+        split_causal_loops=True,
+        conditional_rescale=True,
+        rescale_threshold=0.0,
+        reverse_causal_grid=sc.causal,
+        pipeline_stages=2,
+        num_warps=4,
+        q_domain=qd,
+        k_domain=kd,
+        v_domain=vd,
+        p_quant_atom=pa,
+    )
 
 
 def _row_major_strides(shape: Sequence[int]) -> Tuple[int, ...]:
@@ -147,6 +335,8 @@ class EinsumContract:
     trans_a: bool
     trans_b: bool
     epilogue: EpilogueSpec = field(default_factory=EpilogueSpec)
+    a_domain: Optional[MixedTensorDomain] = None
+    b_domain: Optional[MixedTensorDomain] = None
 
     @property
     def total_batch(self) -> int:
@@ -445,6 +635,10 @@ class StreamingSoftmaxContract:
     causal_diag: int = 1  # mask k >= q + causal_diag (matches torch.triu(diagonal=1)!)
     window_size: int = 0
     save_lse: bool = False
+    q_domain: Optional[MixedTensorDomain] = None
+    k_domain: Optional[MixedTensorDomain] = None
+    v_domain: Optional[MixedTensorDomain] = None
+    schedule: Optional[StreamingSoftmaxSchedule] = None
 
     @property
     def total_batch(self) -> int:

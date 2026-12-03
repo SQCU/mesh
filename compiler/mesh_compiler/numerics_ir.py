@@ -5150,13 +5150,18 @@ class PassPlanAirLowering:
             import hashlib as _hl
 
             if "streaming_softmax" in nd.attrs:
+                from .einsum_ir import select_streaming_softmax_schedule
+
                 sc = nd.attrs["streaming_softmax"]
-                BV = 64 if int(sc.D_v) >= 64 else 32
-                sig = _hl.blake2b(repr(sc).encode("utf-8"), digest_size=6).hexdigest()
-                kn = f"air_flash_q{sc.Q_len}_k{sc.KV_len}_d{sc.D_k}x{sc.D_v}_{sig}"
+                sched = sc.schedule or select_streaming_softmax_schedule(sc, target="apple_air")
+                BQ = int(sched.bq)
+                D_v = int(sc.D_v)
+                BV = 128 if (sched.full_dv_resident and D_v > 64) else (64 if D_v > 32 else 32)
+                sig = _hl.blake2b(f"{sc!r}:{sched!r}".encode("utf-8"), digest_size=6).hexdigest()
+                kn = f"air_fa4_q{sc.Q_len}_k{sc.KV_len}_d{sc.D_k}x{sc.D_v}_{sig}"
                 return AirOpPlan(
                     kernel=kn,
-                    grid=((int(sc.Q_len) + 31) // 32, (int(sc.D_v) + BV - 1) // BV, int(sc.total_batch)),
+                    grid=((int(sc.Q_len) + BQ - 1) // BQ, (D_v + BV - 1) // BV, int(sc.total_batch)),
                     tg=(128, 1, 1),
                     abi_tag=int(AirAbiTag.GENERIC_AIR),
                     emitter_spec={"kind": "streaming_softmax_bf16", "sc": sc},
