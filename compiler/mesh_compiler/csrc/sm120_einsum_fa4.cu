@@ -172,18 +172,18 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
 }
 
-// Single-instruction F2FP.BF16.F32.PACK_AB
+// Single-instruction F2FP.BF16.F32.PACK_AB (non-volatile -> interleaves with MUFU.EX2!)
 __device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
     uint32_t out;
-    asm volatile("cvt.rn.bf16x2.f32 %0, %2, %1;\n" : "=r"(out) : "f"(a), "f"(b));
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;\n" : "=r"(out) : "f"(a), "f"(b));
     return out;
 }
 
 // Single-instruction pack 4 floats -> 4x E4M3 FP8 in one uint32_t
 __device__ __forceinline__ uint32_t pack_e4m3x4(float f0, float f1, float f2, float f3) {
     uint16_t lo, hi;
-    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(lo) : "f"(f0), "f"(f1));
-    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(hi) : "f"(f2), "f"(f3));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(lo) : "f"(f0), "f"(f1));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(hi) : "f"(f2), "f"(f3));
     return (static_cast<uint32_t>(hi) << 16) | static_cast<uint32_t>(lo);
 }
 
@@ -697,10 +697,13 @@ sm120_fa4_bf16_tma_kernel(
     const int q0 = q_blk * BQ;
     if (q0 >= Q_len) return;
 
-    int64_t bq, bk_unused, bv_unused, bo;
-    decode_batch(blockIdx.z, bd, bq, bk_unused, bv_unused, bo);
-    const __nv_bfloat16* Q_b = Q + bq;
-    __nv_bfloat16* O_b = O + bo;
+    // Decode ONLY Q offset before loop (defer O_b decode to epilogue -> saves 4 live regs -> STACK:0!)
+    const __nv_bfloat16* Q_b;
+    {
+        int64_t bq, bk_u, bv_u, bo_u;
+        decode_batch(blockIdx.z, bd, bq, bk_u, bv_u, bo_u);
+        Q_b = Q + bq;
+    }
 
     const int32_t c2 = (d1_dim > 1) ? (int32_t)(blockIdx.z % d1_dim) : 0;
     const int32_t c3 = (d1_dim > 1) ? (int32_t)(blockIdx.z / d1_dim) : (int32_t)blockIdx.z;
@@ -815,15 +818,16 @@ sm120_fa4_bf16_tma_kernel(
             issue_tma_v(0);
         }
 
-        auto run_tile = [&](int tile, auto is_inner_tag) {
-            constexpr bool IS_INNER = decltype(is_inner_tag)::value;
+        // Single compact loop (~15 KB SASS -> 100% L1 I-cache resident!) with uniform is_inner split ONLY in softmax!
+        for (int tile = 0; tile < num_tiles; ++tile) {
+            const bool is_inner = (tile < full_tiles);
             const int k0 = tile * BKV;
 
             // Wait for K[tile] via hardware mbarrier (zero __syncthreads!)
             mbar_wait_parity(&mbar_k, phase_k);
             phase_k ^= 1;
 
-            // ---- A. Q @ K^T via LDSM + HMMA.16816.F32.BF16 ----
+            // ---- A. Q @ K^T via software-pipelined LDSM + HMMA.16816.F32.BF16 ----
             union {
                 float s[KV_N8][4];
                 uint32_t p[KV_K16][4];
@@ -866,7 +870,7 @@ sm120_fa4_bf16_tma_kernel(
 
             // ---- B. In-Register Base-2 Online Softmax with FFMA + FA4 alpha_skip! ----
             float rm0 = kNegInf, rm1 = kNegInf;
-            if constexpr (IS_INNER) {
+            if (is_inner) {
                 #pragma unroll
                 for (int n = 0; n < KV_N8; ++n) {
                     rm0 = fmaxf(rm0, fmaxf(sp.s[n][0], sp.s[n][1]));
@@ -906,7 +910,7 @@ sm120_fa4_bf16_tma_kernel(
             } else {
                 const bool upd0 = (rm0 > m0 + 6.0f);
                 const bool upd1 = (rm1 > m1 + 6.0f);
-                if (__any_sync(0xffffffff, upd0)) {
+                if (__any_sync(0xffffffff, upd0 | upd1)) {
                     if (upd0) {
                         float a0 = (m0 <= -1.0e20f) ? 0.0f : exp2f(m0 - rm0);
                         l0 *= a0;
@@ -914,8 +918,6 @@ sm120_fa4_bf16_tma_kernel(
                         for (int d = 0; d < D_N8; ++d) { rO[d][0] *= a0; rO[d][1] *= a0; }
                         m0 = rm0;
                     }
-                }
-                if (__any_sync(0xffffffff, upd1)) {
                     if (upd1) {
                         float a1 = (m1 <= -1.0e20f) ? 0.0f : exp2f(m1 - rm1);
                         l1 *= a1;
@@ -927,23 +929,25 @@ sm120_fa4_bf16_tma_kernel(
             }
 
             float rs0 = 0.0f, rs1 = 0.0f;
-            if constexpr (IS_INNER) {
+            if (is_inner) {
                 const float nm0 = -m0, nm1 = -m1;
                 #pragma unroll
                 for (int ks = 0; ks < KV_K16; ++ks) {
                     int n0 = 2 * ks, n1 = 2 * ks + 1;
                     float p00 = exp2f(fmaf(sp.s[n0][0], scale_l2, nm0));
                     float p01 = exp2f(fmaf(sp.s[n0][1], scale_l2, nm0));
+                    sp.p[ks][0] = pack_bf16x2(p00, p01);
                     float p02 = exp2f(fmaf(sp.s[n0][2], scale_l2, nm1));
                     float p03 = exp2f(fmaf(sp.s[n0][3], scale_l2, nm1));
+                    sp.p[ks][1] = pack_bf16x2(p02, p03);
                     float p10 = exp2f(fmaf(sp.s[n1][0], scale_l2, nm0));
                     float p11 = exp2f(fmaf(sp.s[n1][1], scale_l2, nm0));
+                    sp.p[ks][2] = pack_bf16x2(p10, p11);
                     float p12 = exp2f(fmaf(sp.s[n1][2], scale_l2, nm1));
                     float p13 = exp2f(fmaf(sp.s[n1][3], scale_l2, nm1));
+                    sp.p[ks][3] = pack_bf16x2(p12, p13);
                     rs0 += (p00 + p01) + (p10 + p11);
                     rs1 += (p02 + p03) + (p12 + p13);
-                    sp.p[ks][0] = pack_bf16x2(p00, p01); sp.p[ks][1] = pack_bf16x2(p02, p03);
-                    sp.p[ks][2] = pack_bf16x2(p10, p11); sp.p[ks][3] = pack_bf16x2(p12, p13);
                 }
             } else {
                 #pragma unroll
@@ -1000,16 +1004,15 @@ sm120_fa4_bf16_tma_kernel(
                 __syncthreads();
                 if (tid == 0) issue_tma_v((tile + 1) * BKV);
             }
-        };
-
-        for (int tile = 0; tile < full_tiles; ++tile) {
-            run_tile(tile, std::true_type{});
-        }
-        for (int tile = full_tiles; tile < num_tiles; ++tile) {
-            run_tile(tile, std::false_type{});
         }
     }
 
+    __nv_bfloat16* O_b;
+    {
+        int64_t bq_u, bk_u, bv_u, bo;
+        decode_batch(blockIdx.z, bd, bq_u, bk_u, bv_u, bo);
+        O_b = O + bo;
+    }
     float inv_l0 = 1.0f / fmaxf(l0, 1.0e-12f);
     float inv_l1 = 1.0f / fmaxf(l1, 1.0e-12f);
     if (qg0 < Q_len) {
