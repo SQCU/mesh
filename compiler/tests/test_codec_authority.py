@@ -178,7 +178,6 @@ def test_fail_closed_selectors_raise_no_feasible_plan() -> None:
     strict_contract = WorkloadContract(
         mandatory_features=("fp32_native",),
         allow_bf16_auto=False,
-        allow_degraded_fallback=False,
     )
     with pytest.raises(NoFeasiblePlanError):
         select_as5_codec(

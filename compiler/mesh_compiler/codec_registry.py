@@ -274,7 +274,6 @@ class WorkloadContract:
     numerics: NumericsContract = NumericsContract.APPROX_VARIANT
     mandatory_features: tuple[str, ...] = ()
     allow_bf16_auto: bool = False
-    allow_degraded_fallback: bool = False
 
 
 class MemScope(str, Enum):

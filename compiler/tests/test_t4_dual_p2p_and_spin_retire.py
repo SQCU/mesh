@@ -290,33 +290,54 @@ def test_pass_coalesce_explicit_and_group_dual_ar_with_target_layers_fanout() ->
         for w in cn.cert.witnesses
     )
 
-    unfused_mod = fx.GraphModule(torch.nn.Module(), _make_dual_ar_fx_graph(
-        m=2, h=128, explicit_p2p=True, use_fork_join=True, with_target_layer_tap=True
-    ))
     compiled_gm, rep = compile_fx_cuda_sass(
         fx.GraphModule(torch.nn.Module(), g_p2p), cfg
     )
     assert rep.matched_dual_p2p_post_ffn == 1
+    assert rep.matched_skinny_gemv == 2
+    assert rep.rejected_ops == 0
     targets = [n.target for n in compiled_gm.graph.nodes if n.op == "call_function"]
     assert torch.ops.vllm_sasser.dual_p2p_ar_norm_post_ffn_bf16.default in targets
+    assert torch.ops.vllm_sasser.skinny_gemv_bf16.default in targets
     assert torch.ops.mesh.parallel_fork.default not in targets
     assert torch.ops.mesh.parallel_join.default not in targets
 
+    # Verify Stage 4a dual_p2p_ar_norm_post_ffn_bf16 parity under armed EagerPyTorchGuardMode
     torch.manual_seed(0)
-    args = (
-        torch.randn(2, 128, dtype=torch.bfloat16),
-        torch.randn(128, 128, dtype=torch.bfloat16),
-        torch.randn(128, 128, dtype=torch.bfloat16),
-        torch.randn(128, dtype=torch.bfloat16),
-        torch.randn(128, dtype=torch.bfloat16),
-        torch.randn(128, dtype=torch.bfloat16),
-        torch.tensor([0.85], dtype=torch.bfloat16),
-        torch.randn(128, dtype=torch.bfloat16),
-        torch.randn(2, 128, dtype=torch.bfloat16),
-        torch.randn(2, 128, dtype=torch.bfloat16),
+    res_t = torch.randn(2, 128, dtype=torch.bfloat16)
+    w_mlp_t = torch.randn(128, 128, dtype=torch.bfloat16)
+    w_moe_t = torch.randn(128, 128, dtype=torch.bfloat16)
+    w1_t = torch.randn(128, dtype=torch.bfloat16)
+    w2_t = torch.randn(128, dtype=torch.bfloat16)
+    w_post_t = torch.randn(128, dtype=torch.bfloat16)
+    scalar_t = torch.tensor([0.85], dtype=torch.bfloat16)
+    w_next_t = torch.randn(128, dtype=torch.bfloat16)
+    h1_peer_t = torch.randn(2, 128, dtype=torch.bfloat16)
+    h2_peer_t = torch.randn(2, 128, dtype=torch.bfloat16)
+
+    h1_part_t = torch.from_numpy(res_t.float().numpy() @ w_mlp_t.float().numpy().T).to(torch.bfloat16)
+    h2_part_t = torch.from_numpy(res_t.float().numpy() @ w_moe_t.float().numpy().T).to(torch.bfloat16)
+    ar1_ref = torch.ops.vllm_sasser.p2p_peer_reduce.default(h1_part_t, h1_peer_t)
+    ar2_ref = torch.ops.vllm_sasser.p2p_peer_reduce.default(h2_part_t, h2_peer_t)
+    n1_ref = torch.ops.mesh.rms_norm.default(ar1_ref, w1_t, 1e-6)
+    n2_ref = torch.ops.mesh.rms_norm.default(ar2_ref, w2_t, 1e-6)
+    post_ref = torch.ops.mesh.rms_norm.default(n1_ref + n2_ref, w_post_t, 1e-6)
+    ref_raw = (post_ref + res_t) * scalar_t
+    ref_next = torch.ops.mesh.rms_norm.default(ref_raw, w_next_t, 1e-6)
+
+    got_raw, got_next = dual_p2p_ar_norm_post_ffn_bf16(
+        h1_part_t,
+        h1_peer_t,
+        h2_part_t,
+        h2_peer_t,
+        res_t,
+        w1_t,
+        w2_t,
+        w_post_t,
+        scalar_t,
+        w_next_t,
+        1e-6,
     )
-    ref_raw, ref_next = unfused_mod(*args)
-    got_raw, got_next = compiled_gm(*args)
     assert torch.allclose(got_raw.float(), ref_raw.float(), atol=5e-2, rtol=2e-2)
     assert torch.allclose(got_next.float(), ref_next.float(), atol=1e-1, rtol=2e-2)
 

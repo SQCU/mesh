@@ -1,6 +1,11 @@
-"""General Einstein Contraction & Streaming Online-Monoid IR for MeshCompiler.
+"""Algebraic Contraction & Tile-Schedule Descriptor Library for ``MeshIRGraph``.
 
-Replaces op-name-specific pattern matching with index-space linear algebra:
+NOTE: This module is NOT a standalone IR and does NOT replace general PyTorch FX
+graph parsing. General ``torch.fx.GraphModule`` / ``ExportedProgram`` graphs are
+always lifted into the single canonical ``MeshIRGraph`` first; this library provides
+pure algebraic contraction, epilogue, online-monoid streaming softmax, and
+mixed-stratum tile-schedule descriptors consumed by ``MeshIRGraph`` lowering passes
+(``PassFuseEinsumAndStreamingChains``, ``PassSolveOptimalBlockSplitDtypes``, etc.):
   - ``EinsumContract``: arbitrary strided batched 2-tensor contraction
     ``O[B, M, N] = sum_K A[B, M, K] * B[B, K, N]`` supporting zero-copy
     transposes, interleaved head layouts (BSHD / BHSD), and GQA broadcasts
@@ -8,7 +13,7 @@ Replaces op-name-specific pattern matching with index-space linear algebra:
   - ``EpilogueSpec``: composable cooperative-tensor epilogue DAG
     (scale, residual accumulation, softcap, SiLU/GeLU/ReLU/tanh).
   - ``StreamingSoftmaxContract``: algebraic derivation of online-monoid
-    FlashAttention from ANY producer-consumer chain
+    FlashAttention from ANY producer-consumer chain inside ``MeshIRGraph``
       ``C1(Q, K) -> [scale / softcap / causal / window] -> softmax(L) -> C2(P, V)``
     eliminating O(Q * KV) HBM materialization without naming ``sdpa``.
   - ``DualContractionActSpec``: register-fused dual-accumulator contraction
@@ -235,7 +240,7 @@ def solve_optimal_gemm_domains(
         if kt >= 32 and (kt % 32) == 0:
             d_fp8 = MixedTensorDomain.uniform(kt, TensorAtom.FP8_E4M3)
             cands.append((0.64, _comp_snr(0, eps_bf16, kt, eps_fp8), d_fp8, d_fp8))
-        # Candidate 3: Pure 16@16 BF16 (always feasible fallback at 53.6 dB)
+        # Candidate 3: Pure 16@16 BF16 (full-precision reference stratum at 53.6 dB)
         d_bf = MixedTensorDomain.uniform(kt, TensorAtom.BF16)
         cands.append((1.00, 53.6, d_bf, d_bf))
     else:

@@ -116,7 +116,7 @@ from .sm120_runtime import (
     wcodec_blk64_linear,
 )
 
-# Canonical factorized draft opcodes (getattr fallback avoids merge races)
+# Canonical factorized draft opcodes (dynamic lookup avoids merge races)
 MG_OP_LINEAR_DW: int = int(getattr(_numerics_ir, "MG_OP_LINEAR_DW", 30))
 MG_OP_ZERO_F32: int = int(getattr(_numerics_ir, "MG_OP_ZERO_F32", 42))
 MG_OP_DRAFT_GATHER_GQA_FWD: int = int(
@@ -145,13 +145,35 @@ SM120_OP_POST_FFN_CHAIN = 1007
 SM120_OP_BLOCK_SPLIT_TILED = 1008
 
 
+class UnsupportedSm120OpError(RuntimeError):
+    """Raised at compile time when SM120 fail-closed lowering rejects a candidate op."""
+
+
 class LoweringTarget(str, Enum):
     """Roofline/shape-driven lowering target selected per MeshIRGraph node."""
 
     SM120_LITERAL_SASS = "sm120_literal_sass"
     CUSTOM_CUDA = "custom_cuda"
     SM120_CERTIFIED_TC_CUDA = "sm120_certified_tc_cuda"
-    PYTORCH_FALLBACK = "pytorch_fallback"
+    REJECTED = "rejected"
+
+
+_SM120_LOWERABLE_CANDIDATE_KINDS: frozenset[int] = frozenset({
+    SM120_OP_FUSED_ADD_RMS_NORM,
+    SM120_OP_P2P_AR_ADD_RMS_NORM,
+    MG_OP_DUAL_CROSSING_NORM,
+    SM120_OP_DUAL_P2P_AR_NORM_POST_FFN,
+    SM120_OP_POST_FFN_CHAIN,
+    SM120_OP_SKINNY_GEMV_BF16,
+    SM120_OP_BLOCK_SPLIT_GEMV,
+    SM120_OP_BLOCK_SPLIT_TILED,
+    MG_OP_DRAFT_GATHER_GQA_FWD,
+    MG_OP_DRAFT_GATHER_GQA_BWD,
+    MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
+    MG_OP_LM_HEAD_TOPK_CE_BWD,
+    MG_OP_OPT_ADAMW,
+    MG_OP_OPT_MUON_NS,
+})
 
 
 @dataclass(frozen=True)
@@ -175,9 +197,14 @@ class SasserCompileConfig:
     allow_symbolic_batch: bool = True
     require_sm120_device: bool = False
     preload_kernels: bool = False
+    strict_fail_closed: bool = True
     node_arch: Any = RTX_5090_NODE
     registry: tuple[AS5KernelSpec, ...] = SM120_RTX5090_REGISTRY
     max_block_split_tiled_m: int = BLOCK_SPLIT_TILED_MAX_M
+
+    @property
+    def fail_closed(self) -> bool:
+        return self.strict_fail_closed
 
     def __post_init__(self) -> None:
         if not self.registry:
@@ -230,6 +257,8 @@ class SasserLoweringReport:
     matched_moe_ops: int = 0
     matched_wire_ops: int = 0
     matched_draft_ops: int = 0
+    rejected_ops: int = 0
+    rejected_reasons: tuple[str, ...] = ()
     tile_algebra_summary: dict[str, Any] = field(default_factory=dict)
     collective_stream_summary: dict[str, Any] = field(default_factory=dict)
     recurrent_codec_certificate: dict[str, Any] = field(default_factory=dict)
@@ -356,7 +385,7 @@ _OPT_MUON_NS_TARGETS = frozenset({
 def _torch_to_mg_dtype(dt: torch.dtype | None) -> int:
     if dt == torch.bfloat16:
         return MG_DTYPE_BF16
-    if dt == torch.float16:
+    if dt == torch.float16:  # mesh-dtype-allow: metadata classifier for fail-closed rejection
         return MG_DTYPE_F16
     if dt == torch.float32:
         return MG_DTYPE_F32
@@ -560,7 +589,7 @@ def _block_split_tiled_fx_buffers_ok(
         if mid_codec_id == -1:
             dtypes.update({5: (torch.float8_e4m3fn,), 6: (torch.float32,)})
         elif mid_codec_id >= 0:
-            dtypes.update({7: (torch.uint8,), 8: (torch.float16,)})
+            dtypes.update({7: (torch.uint8,), 8: (torch.float16,)})  # mesh-dtype-allow: ScaleFmt.BLK64_FP16 scale trailer
     if k_hp:
         dtypes[9] = (torch.bfloat16,)
     for i, supported in dtypes.items():
@@ -2871,7 +2900,7 @@ class PassCoalesceParallelCollectivesAndNorms:
                 removed.discard(match.final_idx)
                 rewrites += 1
 
-        # Fallback: collapse unmatched non-collective PARALLEL_JOIN chains (e.g. TP=1)
+        # Collapse unmatched non-collective PARALLEL_JOIN chains (e.g. TP=1)
         if self.config.enable_post_ffn_chain:
             for sum_idx, sum_node in enumerate(graph.nodes):
                 if sum_idx in removed or sum_node.kind != MG_OP_PARALLEL_JOIN:
@@ -3030,18 +3059,23 @@ def _plan_prepacked_block_split(
 
 
 class PassSelectSm120Lowering:
-    """Roofline/shape-driven lowering target selector for SM120 literal SASS vs fallback."""
+    """Roofline/shape-driven lowering target selector for SM120 native kernels (fail-closed)."""
 
     def __init__(self, config: SasserCompileConfig) -> None:
         self.config = config
 
     def run(self, graph: MeshIRGraph) -> int:
         selected = 0
+        rejected = 0
         bf16_spec = next(s for s in self.config.registry if s.codec == StorageCodec.BF16)
         for node in graph.nodes:
             dev = node.attrs.get("device")
             if self.config.require_sm120_device and not is_sm120_cuda_device(dev):
-                node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+                node.attrs["lowering_target"] = LoweringTarget.REJECTED
+                node.attrs["rejection_reason"] = (
+                    f"require_sm120_device=True but device={dev!r} is not SM120 CUDA"
+                )
+                rejected += int(node.kind in _SM120_LOWERABLE_CANDIDATE_KINDS)
                 continue
 
             if node.kind == SM120_OP_FUSED_ADD_RMS_NORM:
@@ -3053,9 +3087,15 @@ class PassSelectSm120Lowering:
                     and _is_sm120_tile_aligned(h, node)
                 ):
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
+                    node.attrs.pop("rejection_reason", None)
                     selected += 1
                 else:
-                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+                    node.attrs["lowering_target"] = LoweringTarget.REJECTED
+                    node.attrs["rejection_reason"] = (
+                        f"fused_add_rmsnorm ineligible (enabled={self.config.enable_fused_add_rmsnorm}, "
+                        f"dtype={node.mg_dtype}, h={h}, tile_aligned={_is_sm120_tile_aligned(h, node)})"
+                    )
+                    rejected += 1
             elif node.kind == SM120_OP_P2P_AR_ADD_RMS_NORM:
                 h = int(node.u[1])
                 if (
@@ -3065,9 +3105,15 @@ class PassSelectSm120Lowering:
                     and _is_sm120_tile_aligned(h, node)
                 ):
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
+                    node.attrs.pop("rejection_reason", None)
                     selected += 1
                 else:
-                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+                    node.attrs["lowering_target"] = LoweringTarget.REJECTED
+                    node.attrs["rejection_reason"] = (
+                        f"p2p_ar_add_rmsnorm ineligible (enabled={self.config.enable_tp2_p2p_ar_rmsnorm}, "
+                        f"dtype={node.mg_dtype}, h={h}, tile_aligned={_is_sm120_tile_aligned(h, node)})"
+                    )
+                    rejected += 1
             elif node.kind in (MG_OP_DUAL_CROSSING_NORM, SM120_OP_DUAL_P2P_AR_NORM_POST_FFN):
                 h = int(node.u[1])
                 if (
@@ -3077,9 +3123,16 @@ class PassSelectSm120Lowering:
                     and _is_sm120_tile_aligned(h, node)
                 ):
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
+                    node.attrs.pop("rejection_reason", None)
                     selected += 1
                 else:
-                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+                    node.attrs["lowering_target"] = LoweringTarget.REJECTED
+                    node.attrs["rejection_reason"] = (
+                        f"dual_p2p_post_ffn ineligible (enabled={self.config.enable_dual_p2p_post_ffn}, "
+                        f"dtype={node.mg_dtype}, h={h}, max_h={GLUE_MAX_H}, "
+                        f"tile_aligned={_is_sm120_tile_aligned(h, node)})"
+                    )
+                    rejected += 1
             elif node.kind == SM120_OP_POST_FFN_CHAIN:
                 h = int(node.u[1])
                 if (
@@ -3089,9 +3142,16 @@ class PassSelectSm120Lowering:
                     and _is_sm120_tile_aligned(h, node)
                 ):
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
+                    node.attrs.pop("rejection_reason", None)
                     selected += 1
                 else:
-                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+                    node.attrs["lowering_target"] = LoweringTarget.REJECTED
+                    node.attrs["rejection_reason"] = (
+                        f"post_ffn_chain ineligible (enabled={self.config.enable_post_ffn_chain}, "
+                        f"dtype={node.mg_dtype}, h={h}, max_h={GLUE_MAX_H}, "
+                        f"tile_aligned={_is_sm120_tile_aligned(h, node)})"
+                    )
+                    rejected += 1
             elif node.kind == SM120_OP_SKINNY_GEMV_BF16:
                 m, n_out, k_in = int(node.u[0]), int(node.u[1]), int(node.u[2])
                 pred_m = m if m > 0 else 1
@@ -3109,14 +3169,25 @@ class PassSelectSm120Lowering:
                     and k_in >= self.config.min_skinny_gemv_k
                 ):
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
+                    node.attrs.pop("rejection_reason", None)
                     selected += 1
                 else:
-                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+                    node.attrs["lowering_target"] = LoweringTarget.REJECTED
+                    node.attrs["rejection_reason"] = (
+                        f"skinny_gemv_bf16 ineligible (enabled={self.config.enable_skinny_gemv}, "
+                        f"m={m}, m_ok={m_ok}, k={k_in}, min_k={self.config.min_skinny_gemv_k}, "
+                        f"tile_aligned={_is_sm120_tile_aligned(k_in, node)})"
+                    )
+                    rejected += 1
             elif node.kind in (SM120_OP_BLOCK_SPLIT_GEMV, SM120_OP_BLOCK_SPLIT_TILED):
                 m, n, k, k_fp4, k_mid, k_hp, mid_codec_id, _ = node.u
                 plan = node.attrs.get("block_split_plan")
-                node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+                node.attrs["lowering_target"] = LoweringTarget.REJECTED
                 if plan is None:
+                    node.attrs["rejection_reason"] = (
+                        f"block_split missing plan (m={m}, n={n}, k={k}, mid_codec_id={mid_codec_id})"
+                    )
+                    rejected += 1
                     continue
                 symbolic_m = m == -1 and self.config.allow_symbolic_batch
                 if (
@@ -3141,6 +3212,7 @@ class PassSelectSm120Lowering:
                         self.config.max_block_split_tiled_m
                     )
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
+                    node.attrs.pop("rejection_reason", None)
                     node.numerics = NumericsContract.APPROX_VARIANT
                 elif (
                     (1 <= m <= 4 or symbolic_m)
@@ -3150,6 +3222,7 @@ class PassSelectSm120Lowering:
                     and node.f[0] == 0.0
                 ):
                     node.attrs["lowering_target"] = LoweringTarget.SM120_LITERAL_SASS
+                    node.attrs.pop("rejection_reason", None)
                 elif node.attrs["tiled_buffers_ok"]:
                     profile = select_block_split_tc_profile(
                         m, n, k_fp4, k_mid, k_hp, mid_codec_id
@@ -3160,6 +3233,7 @@ class PassSelectSm120Lowering:
                         node.attrs["lowering_target"] = (
                             LoweringTarget.SM120_CERTIFIED_TC_CUDA
                         )
+                        node.attrs.pop("rejection_reason", None)
                         node.cert = LoweringCertificate(
                             node_idx=-1,
                             workspace_scope_id=profile.recipe_id,
@@ -3182,6 +3256,7 @@ class PassSelectSm120Lowering:
                         node.attrs["lowering_target"] = (
                             LoweringTarget.SM120_LITERAL_SASS
                         )
+                        node.attrs.pop("rejection_reason", None)
                         node.numerics = NumericsContract.APPROX_VARIANT
                         node.cert = LoweringCertificate(
                             node_idx=-1,
@@ -3194,9 +3269,14 @@ class PassSelectSm120Lowering:
                                 ),
                             ),
                         )
-                selected += (
-                    node.attrs["lowering_target"] != LoweringTarget.PYTORCH_FALLBACK
-                )
+                if node.attrs["lowering_target"] == LoweringTarget.REJECTED:
+                    node.attrs["rejection_reason"] = (
+                        f"block_split outside SM120 admission (m={m}, n={n}, k={k}, "
+                        f"k_fp4={k_fp4}, k_mid={k_mid}, k_hp={k_hp}, mid_codec_id={mid_codec_id})"
+                    )
+                    rejected += 1
+                else:
+                    selected += 1
             elif node.kind in (
                 MG_OP_DRAFT_GATHER_GQA_FWD,
                 MG_OP_DRAFT_GATHER_GQA_BWD,
@@ -3207,6 +3287,7 @@ class PassSelectSm120Lowering:
                 if self.config.enable_sm120_draft_kernels and d_ok:
                     node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
                     node.attrs["backend"] = "sm120_einsum_backend"
+                    node.attrs.pop("rejection_reason", None)
                     node.cert = LoweringCertificate(
                         node_idx=-1,
                         workspace_scope_id="sm120_draft_arena",
@@ -3221,11 +3302,17 @@ class PassSelectSm120Lowering:
                     )
                     selected += 1
                 else:
-                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+                    node.attrs["lowering_target"] = LoweringTarget.REJECTED
+                    node.attrs["rejection_reason"] = (
+                        f"draft_gather_gqa ineligible (enabled={self.config.enable_sm120_draft_kernels}, "
+                        f"d_head={d_head})"
+                    )
+                    rejected += 1
             elif node.kind == MG_OP_LM_HEAD_TOPK_CE_BWD:
                 if self.config.enable_sm120_draft_kernels:
                     node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
                     node.attrs["backend"] = "sm120_einsum_backend"
+                    node.attrs.pop("rejection_reason", None)
                     node.cert = LoweringCertificate(
                         node_idx=-1,
                         workspace_scope_id="sm120_draft_arena",
@@ -3240,11 +3327,16 @@ class PassSelectSm120Lowering:
                     )
                     selected += 1
                 else:
-                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+                    node.attrs["lowering_target"] = LoweringTarget.REJECTED
+                    node.attrs["rejection_reason"] = (
+                        "lm_head_topk_ce_bwd disabled (enable_sm120_draft_kernels=False)"
+                    )
+                    rejected += 1
             elif node.kind == MG_OP_OPT_ADAMW:
                 if self.config.enable_sm120_draft_kernels:
                     node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
                     node.attrs["backend"] = "sm120_einsum_backend"
+                    node.attrs.pop("rejection_reason", None)
                     node.cert = LoweringCertificate(
                         node_idx=-1,
                         workspace_scope_id="sm120_draft_arena",
@@ -3259,11 +3351,16 @@ class PassSelectSm120Lowering:
                     )
                     selected += 1
                 else:
-                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+                    node.attrs["lowering_target"] = LoweringTarget.REJECTED
+                    node.attrs["rejection_reason"] = (
+                        "opt_adamw disabled (enable_sm120_draft_kernels=False)"
+                    )
+                    rejected += 1
             elif node.kind == MG_OP_OPT_MUON_NS:
                 if self.config.enable_sm120_draft_kernels:
                     node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
                     node.attrs["backend"] = "sm120_einsum_backend"
+                    node.attrs.pop("rejection_reason", None)
                     node.cert = LoweringCertificate(
                         node_idx=-1,
                         workspace_scope_id="sm120_draft_arena",
@@ -3278,13 +3375,22 @@ class PassSelectSm120Lowering:
                     )
                     selected += 1
                 else:
-                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+                    node.attrs["lowering_target"] = LoweringTarget.REJECTED
+                    node.attrs["rejection_reason"] = (
+                        "opt_muon_ns disabled (enable_sm120_draft_kernels=False)"
+                    )
+                    rejected += 1
             else:
-                node.attrs.setdefault(
-                    "lowering_target", LoweringTarget.PYTORCH_FALLBACK
-                )
+                node.attrs.setdefault("lowering_target", LoweringTarget.REJECTED)
+                if node.attrs["lowering_target"] == LoweringTarget.REJECTED:
+                    node.attrs.setdefault(
+                        "rejection_reason",
+                        f"no_sm120_lowering_rule_for_kind={int(node.kind)}",
+                    )
 
-        graph.pass_log.append(f"PassSelectSm120Lowering(selected={selected})")
+        graph.pass_log.append(
+            f"PassSelectSm120Lowering(selected={selected}, rejected={rejected})"
+        )
         return selected
 
 
@@ -5025,6 +5131,21 @@ def lower_fx_graph_to_sm120_sass(
     if cfg.preload_kernels and total_matched > 0 and is_sm120_cuda_device():
         preload_sm120_kernels()
 
+    rejected_reasons: list[str] = []
+    for ir_node in ir_graph.nodes:
+        if (
+            ir_node.kind in _SM120_LOWERABLE_CANDIDATE_KINDS
+            and ir_node.attrs.get("lowering_target") == LoweringTarget.REJECTED
+        ):
+            fx_label = (
+                ir_node.attrs.get("fx_node")
+                or ir_node.attrs.get("fx_norm_node")
+                or ir_node.attrs.get("fx_sum_node")
+                or f"kind={int(ir_node.kind)}"
+            )
+            reason = str(ir_node.attrs.get("rejection_reason", "rejected_by_sm120_selector"))
+            rejected_reasons.append(f"{fx_label}(kind={int(ir_node.kind)}): {reason}")
+
     return SasserLoweringReport(
         fx_nodes_before=fx_before,
         fx_nodes_after=len(list(graph.nodes)),
@@ -5044,6 +5165,8 @@ def lower_fx_graph_to_sm120_sass(
         matched_moe_ops=matched_moe_ops,
         matched_wire_ops=matched_wire_ops,
         matched_draft_ops=matched_draft_ops,
+        rejected_ops=len(rejected_reasons),
+        rejected_reasons=tuple(rejected_reasons),
         pass_log=tuple(ir_graph.pass_log),
         arena_plan=arena_plan,
         workspace_scope_id=(
@@ -5228,20 +5351,27 @@ def compile_fx_cuda_sass(
     gm: fx.GraphModule,
     config: SasserCompileConfig | None = None,
 ) -> tuple[fx.GraphModule, SasserLoweringReport]:
-    """Direct FX GraphModule -> SM120 literal SASS compiler (bypasses PyTorch Inductor)."""
-    report = lower_fx_graph_to_sm120_sass(gm.graph, config=config)
+    """Direct FX GraphModule -> SM120 literal SASS compiler (strict fail-closed, zero fallbacks)."""
+    cfg = config or SasserCompileConfig()
+    report = lower_fx_graph_to_sm120_sass(gm.graph, config=cfg)
+    if cfg.strict_fail_closed and report.rejected_ops > 0:
+        reasons = "; ".join(report.rejected_reasons)
+        raise UnsupportedSm120OpError(
+            f"SM120 fail-closed compilation rejected {report.rejected_ops} candidate op(s) "
+            f"(zero fallbacks): {reasons}"
+        )
     gm.recompile()
     return gm, report
 
 
 def compile_exported_program_sm120(exported_program: Any, *, min_snr_db: float = 28.0) -> Any:
-    """Compile a ``torch.export.ExportedProgram`` through the unified ``MeshIRGraph``
-    (``PassFuseEinsumAndStreamingChains`` + unconditional ``PassSolveOptimalBlockSplitDtypes``)
-    directly to Blackwell SM120 native SASS kernels (TMA 4D BF16, literal 8@8 FP8/INT8,
-    literal 4@4 NVFP4, and intra-tensor mixed-stratum BlockSplit)."""
-    from .sm120_einsum_backend import CompiledSM120EinsumGraph
+    """Compile ANY general ``torch.fx.GraphModule`` / ``torch.export.ExportedProgram``
+    via the canonical FX -> ``MeshIRGraph`` frontend (``PassFuseEinsumAndStreamingChains``
+    + unconditional ``PassSolveOptimalBlockSplitDtypes``) into a single native SM120
+    C++/CUDA-Graph schedule (``CompiledSM120MeshGraph``) with ZERO fallbacks."""
+    from .sm120_einsum_backend import CompiledSM120MeshGraph
 
-    return CompiledSM120EinsumGraph(exported_program, min_snr_db=min_snr_db)
+    return CompiledSM120MeshGraph(exported_program, min_snr_db=min_snr_db)
 
 
 __all__ = [
@@ -5275,6 +5405,7 @@ __all__ = [
     "SasserCompileConfig",
     "SasserLoweringReport",
     "ScopedWorkspacePlan",
+    "UnsupportedSm120OpError",
     "WorkspaceSlotSpec",
     "block_split_gemv_bf16",
     "block_split_tiled_bf16",

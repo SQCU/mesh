@@ -761,6 +761,7 @@ def test_sm120_fx_cuda_sass_tile_consumption_and_unified_page_table() -> None:
         SM120_OP_SKINNY_GEMV_BF16,
         LoweringTarget,
         SasserCompileConfig,
+        UnsupportedSm120OpError,
         compile_fx_cuda_sass,
         lift_fx_to_mesh_ir,
         run_sm120_ir_pipeline,
@@ -781,7 +782,7 @@ def test_sm120_fx_cuda_sass_tile_consumption_and_unified_page_table() -> None:
         def _(x_t: torch.Tensor, w_t: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
             return torch.empty_like(x_t)
 
-    # Graph 1: Linear(64 -> 70) + res -> RMSNorm(70) (unaligned H=70 -> fallback)
+    # Graph 1: Linear(64 -> 70) + res -> RMSNorm(70) (unaligned H=70 -> rejected)
     g1 = fx.Graph()
     x = g1.placeholder("x")
     x.meta["val"] = torch.empty((2, 64), dtype=torch.bfloat16)
@@ -806,13 +807,18 @@ def test_sm120_fx_cuda_sass_tile_consumption_and_unified_page_table() -> None:
     fused_norm = next(n for n in ir_g1.nodes if n.kind == SM120_OP_FUSED_ADD_RMS_NORM)
     assert fused_norm.attrs["tile_valid_extent"] == 70
     assert fused_norm.attrs["tile_aligned_extent"] == 72
-    assert fused_norm.attrs["lowering_target"] == LoweringTarget.PYTORCH_FALLBACK
+    assert fused_norm.attrs["lowering_target"] == LoweringTarget.REJECTED
+    assert "rejection_reason" in fused_norm.attrs
     assert isinstance(arena1.page_table_plan, UnifiedPageTablePlan)
     assert h1.name in arena1.page_table_plan.entries
     # (2, 70) BF16 = 280 B -> padded to (2, 72) BF16 = 288 B in UnifiedPageTablePlan!
     assert arena1.page_table_plan.entries[h1.name].nbytes == 2 * 72 * 2
     assert arena1.workspace_plan is not None
     arena1.workspace_plan.validate(ir_g1)
+
+    # Strict fail-closed compilation MUST raise UnsupportedSm120OpError (never fallback!)
+    with pytest.raises(UnsupportedSm120OpError, match="rejected"):
+        compile_fx_cuda_sass(fx.GraphModule(torch.nn.Module(), g1), cfg)
 
     # Graph 2: Aligned skinny GEMV (2, 128) -> (2, 128) via compile_fx_cuda_sass
     g2 = fx.Graph()
