@@ -5085,6 +5085,8 @@ exit:
         sm_l = f"@_qi8_l_{uid}"
         sm_a = f"@_qi8_a_{uid}"
         sm_rc = f"@_qi8_rc_{uid}"
+        sm_sq = f"@_qi8_sq_{uid}"
+        sm_sk = f"@_qi8_sk_{uid}"
         sz_s = f"@_qi8_sz_s_{uid}"
         sz_o = f"@_qi8_sz_o_{uid}"
 
@@ -5159,8 +5161,19 @@ exit:
   %ri1_{t} = or i64 %ri0_{t}, 32
   %sp0_{t} = getelementptr inbounds [{tile_elems} x float], [{tile_elems} x float] addrspace(3)* {sm_s}, i64 0, i64 %ri0_{t}
   %sp1_{t} = getelementptr inbounds [{tile_elems} x float], [{tile_elems} x float] addrspace(3)* {sm_s}, i64 0, i64 %ri1_{t}
-  %raw0_{t} = load float, float addrspace(3)* %sp0_{t}, align 4
-  %raw1_{t} = load float, float addrspace(3)* %sp1_{t}, align 4
+  %raw0_i_{t} = load float, float addrspace(3)* %sp0_{t}, align 4
+  %raw1_i_{t} = load float, float addrspace(3)* %sp1_{t}, align 4
+  %sqp_{t} = getelementptr inbounds [{BQ} x float], [{BQ} x float] addrspace(3)* {sm_sq}, i64 0, i64 %r64_{t}
+  %sqv_{t} = load float, float addrspace(3)* %sqp_{t}, align 4
+  %skp0_{t} = getelementptr inbounds [{BKV} x float], [{BKV} x float] addrspace(3)* {sm_sk}, i64 0, i64 %lane64
+  %l32_{t} = or i64 %lane64, 32
+  %skp1_{t} = getelementptr inbounds [{BKV} x float], [{BKV} x float] addrspace(3)* {sm_sk}, i64 0, i64 %l32_{t}
+  %skv0_{t} = load float, float addrspace(3)* %skp0_{t}, align 4
+  %skv1_{t} = load float, float addrspace(3)* %skp1_{t}, align 4
+  %f0_{t} = fmul fast float %sqv_{t}, %skv0_{t}
+  %f1_{t} = fmul fast float %sqv_{t}, %skv1_{t}
+  %raw0_{t} = fmul fast float %raw0_i_{t}, %f0_{t}
+  %raw1_{t} = fmul fast float %raw1_i_{t}, %f1_{t}
 {sv_ir}
   %mpair_{t} = call fast float @air.fast_fmax.f32(float %sv0_{t}, float %sv1_{t}) #11
   %mt_{t} = call fast float @air.simd_max.f32(float %mpair_{t}) #15
@@ -5215,6 +5228,8 @@ sm_latch_{t}:
 {sm_l} = internal addrspace(3) global [{BQ} x float] undef, align 16
 {sm_a} = internal addrspace(3) global [{BQ} x float] undef, align 16
 {sm_rc} = internal addrspace(3) global [2 x i32] undef, align 4
+{sm_sq} = internal addrspace(3) global [{BQ} x float] undef, align 16
+{sm_sk} = internal addrspace(3) global [{BKV} x float] undef, align 16
 
 define internal i64 {sz_s}() local_unnamed_addr #2 {{
   %sg = tail call i32 @air.get_simdgroup_size.i32() #11
@@ -5289,6 +5304,15 @@ init_ml:
   %il_p = getelementptr inbounds [{BQ} x float], [{BQ} x float] addrspace(3)* {sm_l}, i64 0, i64 %tbq_64
   store float {_f32_llvm_hex(-1.0e30)}, float addrspace(3)* %im_p, align 4
   store float 0.000000e+00, float addrspace(3)* %il_p, align 4
+  %sq_g_i = add nuw i64 %b_sq, %q0_64
+  %sq_g_i2 = add nuw i64 %sq_g_i, %tbq_64
+  %sq_inb = icmp ult i32 %tid, %s_rows
+  %sq_g_c = select i1 %sq_inb, i64 %sq_g_i2, i64 %b_sq
+  %sq_gp = getelementptr inbounds float, float addrspace(1)* %sQ, i64 %sq_g_c
+  %sq_gv = load float, float addrspace(1)* %sq_gp, align 4
+  %sq_l2v = fmul fast float %sq_gv, {scale_l2_hex}
+  %sq_sp = getelementptr inbounds [{BQ} x float], [{BQ} x float] addrspace(3)* {sm_sq}, i64 0, i64 %tbq_64
+  store float %sq_l2v, float addrspace(3)* %sq_sp, align 4
   br i1 %is_t0, label %init_rc, label %init_tensors
 init_rc:
   %rc0_i = getelementptr inbounds [2 x i32], [2 x i32] addrspace(3)* {sm_rc}, i64 0, i64 0
@@ -5399,9 +5423,23 @@ kv_loop:
   %par_nx64 = zext i32 %par_nx to i64
   %rc_cur_p = getelementptr inbounds [2 x i32], [2 x i32] addrspace(3)* {sm_rc}, i64 0, i64 %par64
   %rc_nx_p = getelementptr inbounds [2 x i32], [2 x i32] addrspace(3)* {sm_rc}, i64 0, i64 %par_nx64
-  br i1 %is_t0, label %clr_rc_nx, label %do_qk
+  br i1 %is_t0, label %clr_rc_nx, label %ld_sk_chk
 clr_rc_nx:
   store i32 0, i32 addrspace(3)* %rc_nx_p, align 4
+  br label %ld_sk_chk
+ld_sk_chk:
+  %lt_bkv = icmp ult i32 %tid, {BKV}
+  br i1 %lt_bkv, label %ld_sk, label %do_qk
+ld_sk:
+  %tbkv_64 = zext i32 %tid to i64
+  %sk_g_i = add nuw i64 %b_sk, %k0_64
+  %sk_g_i2 = add nuw i64 %sk_g_i, %tbkv_64
+  %sk_inb = icmp ult i32 %tid, %k_len
+  %sk_g_c = select i1 %sk_inb, i64 %sk_g_i2, i64 %b_sk
+  %sk_gp = getelementptr inbounds float, float addrspace(1)* %sK, i64 %sk_g_c
+  %sk_gv = load float, float addrspace(1)* %sk_gp, align 4
+  %sk_sp = getelementptr inbounds [{BKV} x float], [{BKV} x float] addrspace(3)* {sm_sk}, i64 0, i64 %tbkv_64
+  store float %sk_gv, float addrspace(3)* %sk_sp, align 4
   br label %do_qk
 
 do_qk:
@@ -5431,21 +5469,10 @@ sc_val:
   %sep_i = bitcast i8* %sep to i32*
   %sv_i = load i32, i32* %sep_i, align 4
   %sv_f = call fast float @air.convert.f.f32.s.i32(i32 %sv_i) #11
-  %qg_s = add nuw i64 %q0_64, %slq64
-  %kg_s = add nuw i64 %k0_64, %slk64
-  %sq_idx = add nuw i64 %b_sq, %qg_s
-  %sk_idx = add nuw i64 %b_sk, %kg_s
-  %sq_p = getelementptr inbounds float, float addrspace(1)* %sQ, i64 %sq_idx
-  %sk_p = getelementptr inbounds float, float addrspace(1)* %sK, i64 %sk_idx
-  %sq_v = load float, float addrspace(1)* %sq_p, align 4
-  %sk_v = load float, float addrspace(1)* %sk_p, align 4
-  %sqk = fmul fast float %sq_v, %sk_v
-  %sqk_l2 = fmul fast float %sqk, {scale_l2_hex}
-  %s_rescaled = fmul fast float %sv_f, %sqk_l2
   %s_tg_row = shl nuw i64 %slq64, {bkv_sh}
   %s_tg_idx = or i64 %s_tg_row, %slk64
   %s_tg_p = getelementptr inbounds [{tile_elems} x float], [{tile_elems} x float] addrspace(3)* {sm_s}, i64 0, i64 %s_tg_idx
-  store float %s_rescaled, float addrspace(3)* %s_tg_p, align 4
+  store float %sv_f, float addrspace(3)* %s_tg_p, align 4
   br label %sc_latch
 sc_latch:
   %si_n = add nuw i16 %si, 1
