@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import IntEnum
 import math
 from typing import Any, Callable
 
@@ -100,6 +101,7 @@ MG_OP_CONCAT = 13
 MG_OP_SPEC_VERIFY_COMMIT = 14
 MG_OP_WRITE_TOK_SLOT = 15
 MG_OP_MP_NORM = 18
+MG_OP_LINEAR_DX = 29
 
 # New SRAM-amortized weight/KV/wire/routing/speculation ops (67..78)
 MG_OP_WCODEC_LINEAR = 67
@@ -132,6 +134,19 @@ MG_OP_TRANSPOSE = 100
 MG_OP_GATHER_ROWS = 101
 MG_OP_WEIGHT_RING_FETCH = 102
 MG_OP_RECURRENT_CARRY_STEP = 103
+
+# Inkling-2 AOT Metal 4 backward & dense-attention ops (104..114)
+MG_OP_RMS_NORM_BWD = 104
+MG_OP_ATTN_RES_MIX_BWD = 105
+MG_OP_LOOP_GATE_NORM_BWD = 106
+MG_OP_SCONV_BWD = 107
+MG_OP_INKLING2_QKVR_PREP_BWD = 108
+MG_OP_INKLING2_DENSE_ATTN_FWD = 109
+MG_OP_INKLING2_DENSE_ATTN_BWD_Q = 110
+MG_OP_INKLING2_DENSE_ATTN_BWD_KV = 111
+MG_OP_MOE_GROUPED_WCODEC_BWD = 112
+MG_OP_LM_HEAD_CE_BWD = 113
+MG_OP_VOCAB_GRAD_TOP1 = 114
 
 # Reserved cross-backend MeshIR opcodes (87..92, matching rdma/mesh-graph.h)
 MG_OP_PARALLEL_FORK = 87
@@ -4495,6 +4510,475 @@ class PassLowerCodecExpr:
         graph.nodes = new_nodes
         graph.pass_log.append(f"PassLowerCodecExpr(rewrites={rewrites})")
         return rewrites
+
+
+class AirAbiTag(IntEnum):
+    """Canonical buffer-binding ABI tags shared by PassPlanAirLowering and rdma/mesh-graph.mm."""
+    NONE = 0
+    GEMM_I8 = 1
+    GEMM_BF16 = 2
+    GEMM_DB64 = 3
+    SEL2_BF16 = 4
+    SEL2_I8 = 5
+    RMSNORM_QI8 = 6
+    RMSNORM_BF16 = 7
+    ROT_QI8 = 8
+    ROT_BF16 = 9
+    SWIGLU_QI8 = 10
+    EW = 11
+    CONCAT = 12
+    EMBEDDING = 13
+    GEMM_I8_SC = 14
+    GEMM_BF16_SC = 15
+    GEMM_DB64_SC = 16
+
+
+class AirWeightTransform(IntEnum):
+    """Compile-time algebraic weight-layout bijections applied during AIR upload."""
+    NONE = 0
+    XOR_0X88_INT4_TC = 1
+
+
+@dataclass(frozen=True)
+class AirOpPlan:
+    """Compiler-owned AIR dispatch & codegen plan attached to a MeshIRNode."""
+    kernel: str
+    grid: tuple[int, int, int]
+    tg: tuple[int, int, int]
+    abi_tag: int
+    weight_transform: int = 0
+    post_kernel: str = ""
+    post_grid: tuple[int, int, int] = (0, 0, 0)
+    post_tg: tuple[int, int, int] = (0, 0, 0)
+    post_abi_tag: int = 0
+    emitter_spec: dict[str, Any] = field(default_factory=dict)
+    post_emitter_spec: dict[str, Any] = field(default_factory=dict)
+
+
+class PassPlanAirLowering:
+    """Whole-graph IR-level AIR lowering planner (roofline, layout bijection, sparse split).
+
+    Pulls all lowering decisions UP into the IR stage so ``air_emitter.py`` is a pure
+    IR-plan code generator and ``rdma/mesh-graph.mm`` executes the compiler's exact
+    (kernel, grid, tg, abi, weight_transform, post_kernel) plan with zero duplicated
+    tile heuristics.
+    """
+
+    def __init__(self, cap: Any) -> None:
+        self.cap = cap
+
+    def run(self, graph: MeshIRGraph) -> int:
+        from .air_emitter import (
+            air_bf16_db64_kernel_name,
+            air_concat_2d_bf16_name,
+            air_ew_kernel_name,
+            air_gemm_kernel_name,
+            air_rmsnorm_bf16_name,
+            air_rmsnorm_fwht_qi8_name,
+            air_rot_quant_x_i8_name,
+            air_rot_x_bf16_name,
+            air_swiglu_fwht_qi8_name,
+        )
+
+        cap = self.cap
+        planned = 0
+        hw_i4 = bool(cap.has_feature("nax_i8_i4_hw_fullk"))
+        ks4_thresh = int(cap.ks4_tgs64_threshold)
+
+        for nd in graph.nodes:
+            nd.attrs.pop("air_plan", None)
+            plan = self._plan_node(
+                nd, cap, hw_i4=hw_i4, ks4_thresh=ks4_thresh,
+                air_gemm_kernel_name=air_gemm_kernel_name,
+                air_bf16_db64_kernel_name=air_bf16_db64_kernel_name,
+                air_rmsnorm_fwht_qi8_name=air_rmsnorm_fwht_qi8_name,
+                air_rmsnorm_bf16_name=air_rmsnorm_bf16_name,
+                air_rot_quant_x_i8_name=air_rot_quant_x_i8_name,
+                air_rot_x_bf16_name=air_rot_x_bf16_name,
+                air_swiglu_fwht_qi8_name=air_swiglu_fwht_qi8_name,
+                air_ew_name=air_ew_kernel_name,
+                air_concat_name=air_concat_2d_bf16_name,
+            )
+            if plan is not None:
+                nd.attrs["air_plan"] = plan
+                planned += 1
+
+        graph.pass_log.append(f"PassPlanAirLowering(cap={cap.key},planned={planned}/{len(graph.nodes)})")
+        return planned
+
+    def _plan_node(
+        self,
+        nd: IRNode,
+        cap: Any,
+        *,
+        hw_i4: bool,
+        ks4_thresh: int,
+        air_gemm_kernel_name: Any,
+        air_bf16_db64_kernel_name: Any,
+        air_rmsnorm_fwht_qi8_name: Any,
+        air_rmsnorm_bf16_name: Any,
+        air_rot_quant_x_i8_name: Any,
+        air_rot_x_bf16_name: Any,
+        air_swiglu_fwht_qi8_name: Any,
+        air_ew_name: Any,
+        air_concat_name: Any,
+    ) -> AirOpPlan | None:
+        k = int(nd.kind)
+
+        # ---- 1. WCODEC_LINEAR / WCODEC_LINEAR_PUBLISH ----
+        if k in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+            M, N, K = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
+            codec_u = int(nd.u[3])
+            exec_cd = int(nd.u[4])
+            accum_out = int(nd.u[5]) != 0
+            u6 = int(nd.u[6])
+            skip_fwd_fwht = (u6 & 1) != 0
+            act_mode = (u6 >> 2) & 3
+            out_dt = (u6 >> 5) & 3
+            x_dt = (nd.u[7] >> 16) & 3
+            softcap = float(nd.f[0]) if nd.f else 0.0
+            has_sc = softcap != 0.0
+            if act_mode != 0 or out_dt != 0 or (K % 64) != 0 or M <= 0 or N <= 0:
+                return None
+
+            cd = CodecDescriptor.from_legacy(codec_u, int(nd.attrs.get("antithetic_depth_idx", 0)))
+            x_is_rotated = (cd.basis == BasisKind.IDENTITY) or skip_fwd_fwht or (x_dt == 3)
+
+            # Sparse outlier algebraic decomposition: X(W_q + W_s)^T = X W_q^T + X W_s^T
+            has_sparse = cd.sparse_k > 0
+            post_kernel = ""
+            post_grid = (0, 0, 0)
+            post_tg = (0, 0, 0)
+            post_abi = int(AirAbiTag.NONE)
+            post_spec: dict[str, Any] = {}
+            if has_sparse:
+                if cd.sparse_k not in (1, 2, 4) or int(cd.sparse_dt) not in (0, 1) or int(cd.lut_kind) != 0 or not x_is_rotated:
+                    return None
+                if has_sc:
+                    return None  # keep softcap+sparse on fallback until post-softcap is needed
+
+            # (a) MPP_I8 execution codomain: INT8 / INT6 / INT4 with PER_ROW_FP32 scales
+            if exec_cd in (0, int(ExecCodomain.MPP_I8)) and cd.scale_fmt == ScaleFmt.PER_ROW_FP32:
+                if has_sparse:
+                    post_kernel = f"air_sel2_i8_s{cd.sparse_k}_dt{int(cd.sparse_dt)}_{M}x{K}x{N}"
+                    post_grid = ((M + 31) // 32, (N + 3) // 4, 1)
+                    post_tg = (128, 1, 1)
+                    post_abi = int(AirAbiTag.SEL2_I8)
+                    post_spec = {
+                        "kind": "sel2_accum", "x_is_i8": True, "M": M, "K": K, "N": N,
+                        "sparse_k": int(cd.sparse_k), "sparse_dt": int(cd.sparse_dt),
+                    }
+                abi_i8 = int(AirAbiTag.GEMM_I8_SC if has_sc else AirAbiTag.GEMM_I8)
+
+                # Regime 1: Small-batch decode GEMV (1 <= M <= 8)
+                if M <= 8 and cd.atom in (AtomId.INT8_SYM, AtomId.INT4_SYM):
+                    a_tag = "i8" if cd.atom == AtomId.INT8_SYM else "i4"
+                    sc_sfx = "_sc" if has_sc else ""
+                    kn = f"air_gemv_{a_tag}_m{M}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
+                    return AirOpPlan(
+                        kernel=kn,
+                        grid=((N + 3) // 4, 1, 1),
+                        tg=(128, 1, 1),
+                        abi_tag=abi_i8,
+                        weight_transform=int(AirWeightTransform.NONE),
+                        post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
+                        emitter_spec={
+                            "kind": "gemv_i8", "atom": int(cd.atom), "M": M, "K": K, "N": N,
+                            "accum_out": accum_out, "has_softcap": has_sc,
+                        },
+                        post_emitter_spec=post_spec,
+                    )
+
+                # Regime 2 & 3: INT8_SYM or Direct-HW INT4_SYM (via compile-time XOR 0x88 bijection!)
+                if cd.atom == AtomId.INT8_SYM or (cd.atom == AtomId.INT4_SYM and hw_i4):
+                    b_is_i4 = (cd.atom == AtomId.INT4_SYM)
+                    wt_xform = int(AirWeightTransform.XOR_0X88_INT4_TC if b_is_i4 else AirWeightTransform.NONE)
+                    wkind = "i4_hw" if b_is_i4 else "i8"
+                    tgs_64 = ((M + 63) // 64) * ((N + 63) // 64)
+                    sc_sfx = "_sc" if has_sc else ""
+                    # 4-SG contiguous-quarter-K 32x32 for narrow MoE & small-M (M >= 9)
+                    if M >= 9 and tgs_64 < ks4_thresh and (K % 256) == 0:
+                        pred = ((M % 32) != 0) or ((N % 32) != 0)
+                        m_sfx = f"_m{M}" if pred else ""
+                        kn = f"air_{wkind}_ks4_32x32{m_sfx}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
+                        return AirOpPlan(
+                            kernel=kn,
+                            grid=((M + 31) // 32, (N + 31) // 32, 1),
+                            tg=(128, 1, 1),
+                            abi_tag=abi_i8,
+                            weight_transform=wt_xform,
+                            post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
+                            emitter_spec={
+                                "kind": "gemm_i8_ks4", "K": K, "N": N, "b_is_i4": b_is_i4,
+                                "accum_out": accum_out, "M_exact": M if pred else None, "has_softcap": has_sc,
+                            },
+                            post_emitter_spec=post_spec,
+                        )
+                    if M >= 9:
+                        bm, bn, nsg = cap.select_tile(wkind, M, N)
+                        pred = ((M % bm) != 0) or ((N % bn) != 0)
+                        m_sfx = f"_m{M}" if pred else ""
+                        kn = f"{air_gemm_kernel_name(wkind, bm, bn, K, N, accum_out)}{m_sfx}{sc_sfx}"
+                        return AirOpPlan(
+                            kernel=kn,
+                            grid=((M + bm - 1) // bm, (N + bn - 1) // bn, 1),
+                            tg=(nsg * 32, 1, 1),
+                            abi_tag=abi_i8,
+                            weight_transform=wt_xform,
+                            post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
+                            emitter_spec={
+                                "kind": "gemm_i8_fullk", "K": K, "N": N, "BM": bm, "BN": bn, "nsg": nsg,
+                                "b_is_i4": b_is_i4, "accum_out": accum_out,
+                                "M_exact": M if pred else None, "has_softcap": has_sc,
+                            },
+                            post_emitter_spec=post_spec,
+                        )
+
+                # Regime 4: Double-buffered inlined-SSA 64x64 (INT6, or INT4 on ABI v1 / M4 Pro)
+                if cd.atom in (AtomId.INT6_SYM, AtomId.INT4_SYM) and (M % 64) == 0 and (N % 64) == 0 and (K % 128) == 0 and not has_sc:
+                    wk = "i6_fc" if cd.atom == AtomId.INT6_SYM else "i4_fc"
+                    kn = air_gemm_kernel_name(wk, 64, 64, K, N, accum_out)
+                    return AirOpPlan(
+                        kernel=kn,
+                        grid=(M // 64, N // 64, 1),
+                        tg=(128, 1, 1),
+                        abi_tag=int(AirAbiTag.GEMM_I8),
+                        post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
+                        emitter_spec={
+                            "kind": "gemm_i8_fc64", "atom": int(cd.atom), "K": K, "N": N, "accum_out": accum_out,
+                        },
+                        post_emitter_spec=post_spec,
+                    )
+
+            # (b) Dense BF16 weight codec
+            if cd.atom == AtomId.BF16 and not has_sparse:
+                return self._plan_bf16_linear(
+                    M, N, K, accum_out=accum_out, has_sc=has_sc, cap=cap,
+                    ks4_thresh=ks4_thresh, air_gemm_kernel_name=air_gemm_kernel_name,
+                )
+
+            # (c) Block-64 FP16-scale BF16 NAX (BLK64_FP16 x {INT4, INT6, INT8}, with optional SEL2 sparse!)
+            if (
+                cd.scale_fmt == ScaleFmt.BLK64_FP16
+                and cd.atom in (AtomId.INT4_SYM, AtomId.INT6_SYM, AtomId.INT8_SYM)
+                and x_dt == 0
+                and x_is_rotated
+            ):
+                if has_sparse:
+                    post_kernel = f"air_sel2_bf16_s{cd.sparse_k}_dt{int(cd.sparse_dt)}_{M}x{K}x{N}"
+                    post_grid = ((M + 31) // 32, (N + 3) // 4, 1)
+                    post_tg = (128, 1, 1)
+                    post_abi = int(AirAbiTag.SEL2_BF16)
+                    post_spec = {
+                        "kind": "sel2_accum", "x_is_i8": False, "M": M, "K": K, "N": N,
+                        "sparse_k": int(cd.sparse_k), "sparse_dt": int(cd.sparse_dt),
+                    }
+                if M <= 8 and cd.atom in (AtomId.INT4_SYM, AtomId.INT8_SYM):
+                    sc_sfx = "_sc" if has_sc else ""
+                    kn = f"air_gemv_db64_a{int(cd.atom)}_m{M}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
+                    return AirOpPlan(
+                        kernel=kn,
+                        grid=((N + 3) // 4, 1, 1),
+                        tg=(128, 1, 1),
+                        abi_tag=int(AirAbiTag.GEMM_DB64_SC if has_sc else AirAbiTag.GEMM_DB64),
+                        post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
+                        emitter_spec={
+                            "kind": "gemv_db64", "atom": int(cd.atom), "M": M, "K": K, "N": N,
+                            "accum_out": accum_out, "has_softcap": has_sc,
+                        },
+                        post_emitter_spec=post_spec,
+                    )
+                if (M % 64) == 0 and (N % 64) == 0 and (K % 128) == 0 and not has_sc:
+                    kn = air_bf16_db64_kernel_name(int(cd.atom), K, N, accum_out)
+                    return AirOpPlan(
+                        kernel=kn,
+                        grid=(M // 64, N // 64, 1),
+                        tg=(128, 1, 1),
+                        abi_tag=int(AirAbiTag.GEMM_DB64),
+                        post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
+                        emitter_spec={
+                            "kind": "gemm_bf16_db64", "atom": int(cd.atom), "K": K, "N": N, "accum_out": accum_out,
+                        },
+                        post_emitter_spec=post_spec,
+                    )
+            return None
+
+        # ---- 2. Dense BF16 LINEAR / LINEAR_PUBLISH ----
+        if k in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH):
+            M, N, K = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
+            if nd.mg_dtype == MG_DTYPE_BF16 and (K % 64) == 0 and M > 0 and N > 0:
+                return self._plan_bf16_linear(
+                    M, N, K, accum_out=False, has_sc=False, cap=cap,
+                    ks4_thresh=ks4_thresh, air_gemm_kernel_name=air_gemm_kernel_name,
+                )
+            return None
+
+        # ---- 3. RMS_NORM (+ optional FWHT64 + optional INT8 quant) ----
+        if k == MG_OP_RMS_NORM:
+            rows, dim = int(nd.u[0]), int(nd.u[1])
+            fwht_flags = int(nd.u[3])
+            has_res = len(nd.inputs) > 1 and nd.inputs[1] is not None
+            has_w1 = len(nd.inputs) > 2 and nd.inputs[2] is not None
+            has_out1 = len(nd.outputs) > 1 and nd.outputs[1] is not None
+            if nd.mg_dtype == MG_DTYPE_BF16 and not has_res and has_w1 and (dim % 64) == 0:
+                wrow = (fwht_flags >> 8) & 63
+                if (fwht_flags & 3) == 3 and has_out1 and (dim % 512) == 0 and dim <= 8192:
+                    kn = air_rmsnorm_fwht_qi8_name(dim, wrow)
+                    return AirOpPlan(
+                        kernel=kn, grid=(rows, 1, 1), tg=(256, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_QI8),
+                        emitter_spec={"kind": "rmsnorm_fwht_qi8", "K": dim, "walsh_row": wrow},
+                    )
+                if (fwht_flags & 1) != 0 and not has_out1:
+                    kn = air_rmsnorm_bf16_name(dim, fwht=True, walsh_row=wrow)
+                    n_sg = min(8, max(1, dim // 64))
+                    return AirOpPlan(
+                        kernel=kn, grid=(rows, 1, 1), tg=(n_sg * 32, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_BF16),
+                        emitter_spec={"kind": "rmsnorm_bf16", "K": dim, "fwht": True, "walsh_row": wrow},
+                    )
+                if (fwht_flags & 3) == 0 and not has_out1:
+                    kn = air_rmsnorm_bf16_name(dim, fwht=False, walsh_row=0)
+                    n_sg = min(8, max(1, dim // 64))
+                    return AirOpPlan(
+                        kernel=kn, grid=(rows, 1, 1), tg=(n_sg * 32, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_BF16),
+                        emitter_spec={"kind": "rmsnorm_bf16", "K": dim, "fwht": False, "walsh_row": 0},
+                    )
+            return None
+
+        # ---- 4. BLOCK_SPLIT_PACK (SwiGLU+FWHT+INT8, RotQuantI8, RotBF16) ----
+        if k == MG_OP_BLOCK_SPLIT_PACK:
+            M, K = int(nd.u[0]), int(nd.u[1])
+            K_bulk, K_mid, K_hp = int(nd.u[2]), int(nd.u[3]), int(nd.u[4])
+            u7 = int(nd.u[7])
+            wrow = (u7 >> 16) & 63
+            has_in1 = len(nd.inputs) > 1 and nd.inputs[1] is not None
+            has_out1 = len(nd.outputs) > 1 and nd.outputs[1] is not None
+            if (K % 64) != 0 or M <= 0:
+                return None
+            if (u7 & 8) != 0 and has_in1 and has_out1 and K <= 16384:
+                do_rot = (u7 & 4) != 0
+                kn = air_swiglu_fwht_qi8_name(K, do_rot=do_rot, walsh_row=wrow)
+                n_sg = 8 if ((K % 512) == 0 and K <= 4096) else min(8, max(1, K // 64))
+                return AirOpPlan(
+                    kernel=kn, grid=(M, 1, 1), tg=(n_sg * 32, 1, 1), abi_tag=int(AirAbiTag.SWIGLU_QI8),
+                    emitter_spec={"kind": "swiglu_qi8", "K": K, "do_rot": do_rot, "walsh_row": wrow},
+                )
+            if (u7 & 2) != 0 and not has_in1 and has_out1 and K <= 16384:
+                do_rot = (u7 & 4) != 0
+                kn = air_rot_quant_x_i8_name(K, do_rot=do_rot, walsh_row=wrow)
+                n_sg = 8 if ((K % 512) == 0 and K <= 4096) else min(8, max(1, K // 64))
+                return AirOpPlan(
+                    kernel=kn, grid=(M, 1, 1), tg=(n_sg * 32, 1, 1), abi_tag=int(AirAbiTag.ROT_QI8),
+                    emitter_spec={"kind": "rot_qi8", "K": K, "do_rot": do_rot, "walsh_row": wrow},
+                )
+            if (
+                not has_in1
+                and K_mid == 0
+                and K_hp == 0
+                and K_bulk == K
+                and nd.mg_dtype == MG_DTYPE_BF16
+            ):
+                kn = air_rot_x_bf16_name(K, walsh_row=wrow)
+                return AirOpPlan(
+                    kernel=kn, grid=((K // 64 + 7) // 8, M, 1), tg=(256, 1, 1), abi_tag=int(AirAbiTag.ROT_BF16),
+                    emitter_spec={"kind": "rot_bf16", "K": K, "walsh_row": wrow},
+                )
+            return None
+
+        # ---- 5. ELEMENTWISE ----
+        if k == MG_OP_ELEMENTWISE:
+            n_el = int(nd.u[0])
+            ew_op = int(nd.u[1])
+            if (n_el % 4) == 0 and ew_op in (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15) and nd.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F32) and n_el > 0:
+                is_f32 = (nd.mg_dtype == MG_DTYPE_F32)
+                kn = air_ew_name(ew_op, is_f32=is_f32)
+                n_vec = n_el // 4
+                return AirOpPlan(
+                    kernel=kn, grid=(n_vec, 1, 1), tg=(min(256, n_vec), 1, 1), abi_tag=int(AirAbiTag.EW),
+                    emitter_spec={"kind": "ew", "ew_op": ew_op, "is_f32": is_f32, "n_elems": n_el},
+                )
+            return None
+
+        # ---- 6. CONCAT ----
+        if k == MG_OP_CONCAT:
+            rows, d0, d1 = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
+            if nd.mg_dtype == MG_DTYPE_BF16 and (d0 % 2) == 0 and (d1 % 2) == 0 and rows > 0:
+                kn = air_concat_name(d0, d1)
+                d_tot2 = (d0 + d1) // 2
+                return AirOpPlan(
+                    kernel=kn, grid=(d_tot2, rows, 1), tg=(min(256, d_tot2), 1, 1), abi_tag=int(AirAbiTag.CONCAT),
+                    emitter_spec={"kind": "concat_2d_bf16", "d0": d0, "d1": d1},
+                )
+            return None
+
+        # ---- 7. EMBEDDING ----
+        if k == MG_OP_EMBEDDING:
+            B, D = int(nd.u[0]), int(nd.u[1])
+            if nd.mg_dtype == MG_DTYPE_BF16 and (D % 4) == 0 and B > 0 and D > 0:
+                kn = f"air_embed_bf16_{D}"
+                d4 = D // 4
+                return AirOpPlan(
+                    kernel=kn, grid=(d4, B, 1), tg=(min(256, d4), 1, 1), abi_tag=int(AirAbiTag.EMBEDDING),
+                    emitter_spec={"kind": "embedding_bf16", "D": D},
+                )
+            return None
+
+        return None
+
+    def _plan_bf16_linear(
+        self,
+        M: int,
+        N: int,
+        K: int,
+        *,
+        accum_out: bool,
+        has_sc: bool,
+        cap: Any,
+        ks4_thresh: int,
+        air_gemm_kernel_name: Any,
+    ) -> AirOpPlan:
+        abi_bf = int(AirAbiTag.GEMM_BF16_SC if has_sc else AirAbiTag.GEMM_BF16)
+        sc_sfx = "_sc" if has_sc else ""
+        if M <= 8:
+            kn = f"air_gemv_bf16_m{M}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
+            return AirOpPlan(
+                kernel=kn,
+                grid=((N + 3) // 4, 1, 1),
+                tg=(128, 1, 1),
+                abi_tag=abi_bf,
+                emitter_spec={
+                    "kind": "gemv_bf16", "M": M, "K": K, "N": N,
+                    "accum_out": accum_out, "has_softcap": has_sc,
+                },
+            )
+        tgs_64 = ((M + 63) // 64) * ((N + 63) // 64)
+        if tgs_64 < ks4_thresh and (K % 256) == 0:
+            pred = ((M % 32) != 0) or ((N % 32) != 0)
+            m_sfx = f"_m{M}" if pred else ""
+            kn = f"air_bf16_ks4_32x32{m_sfx}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
+            return AirOpPlan(
+                kernel=kn,
+                grid=((M + 31) // 32, (N + 31) // 32, 1),
+                tg=(128, 1, 1),
+                abi_tag=abi_bf,
+                emitter_spec={
+                    "kind": "gemm_bf16_ks4", "K": K, "N": N,
+                    "accum_out": accum_out, "M_exact": M if pred else None, "has_softcap": has_sc,
+                },
+            )
+        bm, bn, nsg = cap.select_tile("bf16", M, N)
+        pred = ((M % bm) != 0) or ((N % bn) != 0)
+        m_sfx = f"_m{M}" if pred else ""
+        kn = f"{air_gemm_kernel_name('bf16', bm, bn, K, N, accum_out)}{m_sfx}{sc_sfx}"
+        return AirOpPlan(
+            kernel=kn,
+            grid=((M + bm - 1) // bm, (N + bn - 1) // bn, 1),
+            tg=(nsg * 32, 1, 1),
+            abi_tag=abi_bf,
+            emitter_spec={
+                "kind": "gemm_bf16_fullk", "K": K, "N": N, "BM": bm, "BN": bn, "nsg": nsg,
+                "accum_out": accum_out, "M_exact": M if pred else None, "has_softcap": has_sc,
+            },
+        )
 
 
 def run_numerics_ir_pipeline(

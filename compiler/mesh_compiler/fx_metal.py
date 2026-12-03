@@ -96,6 +96,18 @@ from .numerics_ir import (
     MG_OP_TRANSPOSE,
     MG_OP_WEIGHT_RING_FETCH,
     MG_OP_RECURRENT_CARRY_STEP,
+    MG_OP_LINEAR_DX,
+    MG_OP_RMS_NORM_BWD,
+    MG_OP_ATTN_RES_MIX_BWD,
+    MG_OP_LOOP_GATE_NORM_BWD,
+    MG_OP_SCONV_BWD,
+    MG_OP_INKLING2_QKVR_PREP_BWD,
+    MG_OP_INKLING2_DENSE_ATTN_FWD,
+    MG_OP_INKLING2_DENSE_ATTN_BWD_Q,
+    MG_OP_INKLING2_DENSE_ATTN_BWD_KV,
+    MG_OP_MOE_GROUPED_WCODEC_BWD,
+    MG_OP_LM_HEAD_CE_BWD,
+    MG_OP_VOCAB_GRAD_TOP1,
     MG_OP_GATE_UP_ACT,
     MG_OP_HEAD_NORM_ROPE,
     MG_OP_INKLING2_QKVR_PREP,
@@ -1906,6 +1918,264 @@ def _mesh_inkling2_moe_wcodec(
 @_mesh_inkling2_moe_wcodec.register_fake
 def _(x, router_w, router_bias, w_gate_up, s_gate_up, meta_gate_up, w_down, s_down, meta_down, top_k, route_scale, codec_id, router_mode, gate_softcap, up_softcap):
     return torch.empty_like(x)
+
+
+# ---- Inkling-2 AOT Metal 4 Backward & Dense-Attention Custom Ops (AOT-only, zero eager PyTorch!) ----
+@torch.library.custom_op("mesh::linear_dx", mutates_args=())
+def _mesh_linear_dx(dy: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    raise RuntimeError("mesh::linear_dx is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_linear_dx.register_fake
+def _(dy: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return torch.empty((*dy.shape[:-1], int(weight.shape[1])), dtype=dy.dtype, device=dy.device)
+
+
+@torch.library.custom_op("mesh::rms_norm_bwd", mutates_args=())
+def _mesh_rms_norm_bwd(
+    dy: torch.Tensor, x: torch.Tensor, weight: Optional[torch.Tensor], eps: float
+) -> torch.Tensor:
+    raise RuntimeError("mesh::rms_norm_bwd is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_rms_norm_bwd.register_fake
+def _(dy: torch.Tensor, x: torch.Tensor, weight: Optional[torch.Tensor], eps: float) -> torch.Tensor:
+    return torch.empty_like(x)
+
+
+@torch.library.custom_op("mesh::attn_res_mix_bwd", mutates_args=())
+def _mesh_attn_res_mix_bwd(
+    stack_in: Optional[torch.Tensor],
+    last_in: torch.Tensor,
+    add_in: Optional[torch.Tensor],
+    query: torch.Tensor,
+    norm_w: Optional[torch.Tensor],
+    dy: torch.Tensor,
+    eps: float,
+    norm_vals: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::attn_res_mix_bwd is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_attn_res_mix_bwd.register_fake
+def _(stack_in, last_in, add_in, query, norm_w, dy, eps, norm_vals):
+    d_stk = torch.empty_like(stack_in) if stack_in is not None else torch.empty((1,), dtype=last_in.dtype, device=last_in.device)
+    d_lst = torch.empty_like(last_in)
+    d_add = torch.empty_like(add_in) if add_in is not None else torch.empty((1,), dtype=last_in.dtype, device=last_in.device)
+    return (d_stk, d_lst, d_add)
+
+
+@torch.library.custom_op("mesh::loop_gate_norm_bwd", mutates_args=())
+def _mesh_loop_gate_norm_bwd(
+    dy: torch.Tensor,
+    dest: torch.Tensor,
+    msg: torch.Tensor,
+    gain: torch.Tensor,
+    forget: torch.Tensor,
+    norm_w: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::loop_gate_norm_bwd is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_loop_gate_norm_bwd.register_fake
+def _(dy, dest, msg, gain, forget, norm_w, eps):
+    return (torch.empty_like(dest), torch.empty_like(msg), torch.empty_like(gain), torch.empty_like(forget))
+
+
+@torch.library.custom_op("mesh::sconv_bwd", mutates_args=())
+def _mesh_sconv_bwd(
+    dy: torch.Tensor,
+    static_w: torch.Tensor,
+    dyn_w: Optional[torch.Tensor],
+    x: Optional[torch.Tensor],
+    h_dyn: int,
+    is_dyn: bool,
+    k_major: bool,
+    no_res: bool,
+    inv_norm: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::sconv_bwd is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_sconv_bwd.register_fake
+def _(dy, static_w, dyn_w, x, h_dyn, is_dyn, k_major, no_res, inv_norm):
+    d_dyn = torch.empty_like(dyn_w) if dyn_w is not None else torch.empty((1,), dtype=dy.dtype, device=dy.device)
+    return (torch.empty_like(dy), d_dyn)
+
+
+@torch.library.custom_op("mesh::inkling2_qkvr_prep_bwd", mutates_args=())
+def _mesh_inkling2_qkvr_prep_bwd(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    r_in: torch.Tensor,
+    q_scale: torch.Tensor,
+    r_scale: torch.Tensor,
+    tau: Optional[torch.Tensor],
+    dq_out: torch.Tensor,
+    dk_out: torch.Tensor,
+    dv_out: torch.Tensor,
+    dr_out: torch.Tensor,
+    n_q_heads: int,
+    n_kv_heads: int,
+    head_dim: int,
+    d_rel: int,
+    qk_clip_thresh: float,
+    rel_clip_thresh: float,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::inkling2_qkvr_prep_bwd is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_inkling2_qkvr_prep_bwd.register_fake
+def _(q_in, k_in, v_in, r_in, q_scale, r_scale, tau, dq_out, dk_out, dv_out, dr_out, n_q_heads, n_kv_heads, head_dim, d_rel, qk_clip_thresh, rel_clip_thresh, eps):
+    return (torch.empty_like(q_in), torch.empty_like(k_in), torch.empty_like(v_in), torch.empty_like(r_in))
+
+
+@torch.library.custom_op("mesh::inkling2_dense_attn_fwd", mutates_args=())
+def _mesh_inkling2_dense_attn_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rel_table: torch.Tensor,
+    gate: torch.Tensor,
+    sinks: torch.Tensor,
+    sliding_window: int,
+    is_local: bool,
+    scale: float,
+    write_ag_eff: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::inkling2_dense_attn_fwd is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_inkling2_dense_attn_fwd.register_fake
+def _(q, k, v, rel_table, gate, sinks, sliding_window, is_local, scale, write_ag_eff):
+    t_len, h_q, d = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    gated = torch.empty((t_len, h_q, d), dtype=q.dtype, device=q.device)
+    lse = torch.empty((t_len, h_q), dtype=torch.float32, device=q.device)
+    ag = torch.empty((h_q, t_len, t_len), dtype=q.dtype, device=q.device) if write_ag_eff else torch.empty((1,), dtype=q.dtype, device=q.device)
+    return (gated, lse, ag)
+
+
+@torch.library.custom_op("mesh::inkling2_dense_attn_bwd_q", mutates_args=())
+def _mesh_inkling2_dense_attn_bwd_q(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rel_table: torch.Tensor,
+    gate: torch.Tensor,
+    sinks: torch.Tensor,
+    lse: torch.Tensor,
+    d_gated: torch.Tensor,
+    d_ag_eff: Optional[torch.Tensor],
+    sliding_window: int,
+    is_local: bool,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::inkling2_dense_attn_bwd_q is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_inkling2_dense_attn_bwd_q.register_fake
+def _(q, k, v, rel_table, gate, sinks, lse, d_gated, d_ag_eff, sliding_window, is_local, scale):
+    return (torch.empty_like(q), torch.empty_like(rel_table), torch.empty_like(gate), torch.empty_like(sinks))
+
+
+@torch.library.custom_op("mesh::inkling2_dense_attn_bwd_kv", mutates_args=())
+def _mesh_inkling2_dense_attn_bwd_kv(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rel_table: torch.Tensor,
+    gate: torch.Tensor,
+    sinks: torch.Tensor,
+    lse: torch.Tensor,
+    d_gated: torch.Tensor,
+    d_ag_eff: Optional[torch.Tensor],
+    gated_fwd: torch.Tensor,
+    sliding_window: int,
+    is_local: bool,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::inkling2_dense_attn_bwd_kv is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_inkling2_dense_attn_bwd_kv.register_fake
+def _(q, k, v, rel_table, gate, sinks, lse, d_gated, d_ag_eff, gated_fwd, sliding_window, is_local, scale):
+    return (torch.empty_like(k), torch.empty_like(v))
+
+
+@torch.library.custom_op("mesh::inkling2_moe_wcodec_bwd", mutates_args=())
+def _mesh_inkling2_moe_wcodec_bwd(
+    x: torch.Tensor,
+    dy: torch.Tensor,
+    router_w: torch.Tensor,
+    router_bias: Optional[torch.Tensor],
+    w_gate_up: torch.Tensor,
+    s_gate_up: torch.Tensor,
+    meta_gate_up: Optional[torch.Tensor],
+    w_down: torch.Tensor,
+    s_down: torch.Tensor,
+    meta_down: Optional[torch.Tensor],
+    top_k: int,
+    route_scale: float,
+    codec_id: int,
+    gate_softcap: float,
+    up_softcap: float,
+) -> torch.Tensor:
+    raise RuntimeError("mesh::inkling2_moe_wcodec_bwd is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_inkling2_moe_wcodec_bwd.register_fake
+def _(x, dy, router_w, router_bias, w_gate_up, s_gate_up, meta_gate_up, w_down, s_down, meta_down, top_k, route_scale, codec_id, gate_softcap, up_softcap):
+    return torch.empty_like(x)
+
+
+@torch.library.custom_op("mesh::lm_head_ce_bwd", mutates_args=())
+def _mesh_lm_head_ce_bwd(
+    final_h: torch.Tensor,
+    unembed_w: torch.Tensor,
+    target_ids: torch.Tensor,
+    ce_weights: torch.Tensor,
+    softcap: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::lm_head_ce_bwd is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_lm_head_ce_bwd.register_fake
+def _(final_h, unembed_w, target_ids, ce_weights, softcap):
+    t_len = int(final_h.shape[0])
+    return (
+        torch.empty_like(final_h),
+        torch.empty((t_len,), dtype=torch.float32, device=final_h.device),
+        torch.empty((t_len,), dtype=torch.float32, device=final_h.device),
+    )
+
+
+@torch.library.custom_op("mesh::vocab_grad_top1", mutates_args=())
+def _mesh_vocab_grad_top1(
+    grad_e: torch.Tensor,
+    embed_w: torch.Tensor,
+    cur_ids: torch.Tensor,
+    edit_mask: torch.Tensor,
+    allowed_vocab: torch.Tensor,
+    final_h: Optional[torch.Tensor],
+    unembed_w: Optional[torch.Tensor],
+    lse_prev: Optional[torch.Tensor],
+    use_flu_gate: bool,
+    min_lp: float,
+    softcap: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::vocab_grad_top1 is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_vocab_grad_top1.register_fake
+def _(grad_e, embed_w, cur_ids, edit_mask, allowed_vocab, final_h, unembed_w, lse_prev, use_flu_gate, min_lp, softcap):
+    t_len = int(grad_e.shape[0])
+    return (
+        torch.empty((t_len,), dtype=torch.int32, device=grad_e.device),
+        torch.empty((t_len,), dtype=torch.float32, device=grad_e.device),
+    )
 
 
 @torch.library.custom_op("mesh::sconv_dynamic_update", mutates_args=("state",))
@@ -4196,7 +4466,19 @@ def _lower_fx_to_ir_internal(
             else:
                 vals[os_nm] = IRValue(os_nm, (*hb_v.shape[:-1], n_blk), MG_DTYPE_F16, M * n_blk * 2)
             ops.append(IRNode(
-                MG_OP_RECURRENT_CARRY_STEP, MG_DTYPE_BF16,
+                MG_OP_RECURRENT_CARRY_STEP,
+    MG_OP_LINEAR_DX,
+    MG_OP_RMS_NORM_BWD,
+    MG_OP_ATTN_RES_MIX_BWD,
+    MG_OP_LOOP_GATE_NORM_BWD,
+    MG_OP_SCONV_BWD,
+    MG_OP_INKLING2_QKVR_PREP_BWD,
+    MG_OP_INKLING2_DENSE_ATTN_FWD,
+    MG_OP_INKLING2_DENSE_ATTN_BWD_Q,
+    MG_OP_INKLING2_DENSE_ATTN_BWD_KV,
+    MG_OP_MOE_GROUPED_WCODEC_BWD,
+    MG_OP_LM_HEAD_CE_BWD,
+    MG_OP_VOCAB_GRAD_TOP1, MG_DTYPE_BF16,
                 inputs=[resolve(hb_n), resolve_opt(hcq_n), resolve_opt(hcs_n), resolve(u_n), resolve_opt(dec_n)],
                 outputs=[ob_nm, oq_nm, os_nm],
                 u=[M, D, 4 if omd else 0, 0, 0, 0, 0, 0],
@@ -4369,6 +4651,393 @@ def _lower_fx_to_ir_internal(
                 outputs=out_names,
                 u=[t_len, int(h_q), int(h_kv), int(hd), int(d_rel), tau_mode, int(tau_n_floor) if tau_mode == 2 else 0, 0],
                 f=[float(qk_clip), float(rel_clip), float(eps), float(tau_alpha) if tau_mode == 2 else 0.0],
+            ))
+            continue
+
+        # ---- Inkling-2 AOT Metal 4 Backward & Dense-Attention Lowerings ----
+        if _is_op(node, "mesh::linear_dx"):
+            dy_n, w_n = node.args[:2]
+            ov = ensure_val(node)
+            wv = vals[resolve(w_n)]
+            M = math.prod(ov.shape[:-1])
+            K_in = int(wv.shape[1])
+            N_out = int(wv.shape[0])
+            ops.append(IRNode(
+                MG_OP_LINEAR_DX, ov.mg_dtype,
+                inputs=[resolve(dy_n), resolve(w_n)],
+                outputs=[node.name],
+                u=[M, K_in, N_out, 0, 0, 0, 0, 0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::rms_norm_bwd"):
+            dy_n, x_n, w_n, eps = node.args[:4]
+            ov = ensure_val(node)
+            M = math.prod(ov.shape[:-1])
+            D = ov.shape[-1]
+            ops.append(IRNode(
+                MG_OP_RMS_NORM_BWD, ov.mg_dtype,
+                inputs=[resolve(dy_n), resolve(x_n), resolve_opt(w_n)],
+                outputs=[node.name],
+                u=[M, D, 0, 0, 0, 0, 0, 0],
+                f=[float(eps), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::attn_res_mix_bwd"):
+            (stk_n, lst_n, add_n, q_n, nw_n, dy_n, eps, norm_vals) = node.args[:8]
+            lst_v = vals[resolve(lst_n)]
+            q_v = vals[resolve(q_n)]
+            dy_v = vals[resolve(dy_n)]
+            num_blocks = int(vals[resolve(stk_n)].shape[0]) if stk_n is not None else 0
+            T = int(lst_v.shape[0])
+            D = int(lst_v.shape[1])
+            Q_streams = int(q_v.shape[0]) if len(q_v.shape) >= 2 else 1
+            outs_g = [None, None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 3:
+                        outs_g[gi] = uu
+            out_names: list[Optional[str]] = []
+            want = [stk_n is not None, True, add_n is not None]
+            def_shapes = [
+                tuple(vals[resolve(stk_n)].shape) if stk_n is not None else (1,),
+                (T, D),
+                (T, D) if add_n is not None else (1,),
+            ]
+            for gi in range(3):
+                if outs_g[gi] is not None and want[gi]:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                elif want[gi]:
+                    nm = f"{node.name}__o{gi}"
+                    sh = def_shapes[gi]
+                    vals[nm] = IRValue(nm, sh, MG_DTYPE_BF16, math.prod(sh) * 2)
+                    out_names.append(nm)
+                else:
+                    if outs_g[gi] is not None:
+                        consumed.add(outs_g[gi])
+                        ensure_val(outs_g[gi])
+                    out_names.append(None)
+            ops.append(IRNode(
+                MG_OP_ATTN_RES_MIX_BWD, dy_v.mg_dtype,
+                inputs=[resolve_opt(stk_n), resolve(lst_n), resolve_opt(add_n), resolve(q_n), resolve_opt(nw_n), resolve(dy_n)],
+                outputs=out_names,
+                u=[num_blocks, T, D, 1 if bool(norm_vals) else 0, Q_streams, 0, 0, 0],
+                f=[float(eps), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::loop_gate_norm_bwd"):
+            (dy_n, dest_n, msg_n, gain_n, forg_n, nw_n, eps) = node.args[:7]
+            dv = vals[resolve(dest_n)]
+            T = math.prod(dv.shape[:-1])
+            D = int(dv.shape[-1])
+            outs_g = [None, None, None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 4:
+                        outs_g[gi] = uu
+            out_names = []
+            for gi in range(4):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    vals[nm] = IRValue(nm, dv.shape, MG_DTYPE_BF16, math.prod(dv.shape) * 2)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_LOOP_GATE_NORM_BWD, MG_DTYPE_BF16,
+                inputs=[resolve(dy_n), resolve(dest_n), resolve(msg_n), resolve(gain_n), resolve(forg_n), resolve(nw_n)],
+                outputs=out_names,
+                u=[T, D, 0, 0, 0, 0, 0, 0],
+                f=[float(eps), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::sconv_bwd"):
+            (dy_n, sw_n, dw_n, x_n, h_dyn, is_dyn, k_major, no_res, inv_norm) = node.args[:9]
+            dy_v = vals[resolve(dy_n)]
+            if len(dy_v.shape) == 3:
+                sc_b, sc_t, sc_c = int(dy_v.shape[0]), int(dy_v.shape[1]), int(dy_v.shape[2])
+            else:
+                sc_b, sc_t, sc_c = 1, int(dy_v.shape[0]), int(dy_v.shape[1])
+            flags = (1 if bool(is_dyn) else 0) | (2 if bool(k_major) else 0) | (4 if bool(no_res) else 0)
+            outs_g = [None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 2:
+                        outs_g[gi] = uu
+            out_names = []
+            if outs_g[0] is not None:
+                consumed.add(outs_g[0])
+                ensure_val(outs_g[0])
+                out_names.append(outs_g[0].name)
+            else:
+                nm = f"{node.name}__o0"
+                vals[nm] = IRValue(nm, dy_v.shape, MG_DTYPE_BF16, math.prod(dy_v.shape) * 2)
+                out_names.append(nm)
+            if bool(is_dyn) and dw_n is not None and outs_g[1] is not None:
+                consumed.add(outs_g[1])
+                ensure_val(outs_g[1])
+                out_names.append(outs_g[1].name)
+            else:
+                if outs_g[1] is not None:
+                    consumed.add(outs_g[1])
+                    ensure_val(outs_g[1])
+                out_names.append(None)
+            ops.append(IRNode(
+                MG_OP_SCONV_BWD, MG_DTYPE_BF16,
+                inputs=[resolve(dy_n), resolve(sw_n), resolve_opt(dw_n), resolve_opt(x_n)],
+                outputs=out_names,
+                u=[sc_b, sc_t, sc_c, int(h_dyn), flags, 0, 0, 0],
+                f=[float(inv_norm), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::inkling2_qkvr_prep_bwd"):
+            (qi_n, ki_n, vi_n, ri_n, qsc_n, rsc_n, tau_n, dqo_n, dko_n, dvo_n, dro_n,
+             h_q, h_kv, hd, d_rel, qk_clip, rel_clip, eps) = node.args[:18]
+            t_len = int(vals[resolve(qi_n)].shape[0])
+            outs_g = [None, None, None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 4:
+                        outs_g[gi] = uu
+            in_ns = [qi_n, ki_n, vi_n, ri_n]
+            out_names = []
+            for gi in range(4):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh = vals[resolve(in_ns[gi])].shape
+                    vals[nm] = IRValue(nm, sh, MG_DTYPE_BF16, math.prod(sh) * 2)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_INKLING2_QKVR_PREP_BWD, MG_DTYPE_BF16,
+                inputs=[
+                    resolve(qi_n), resolve(ki_n), resolve(vi_n), resolve_opt(ri_n),
+                    resolve(qsc_n), resolve_opt(rsc_n), resolve_opt(tau_n),
+                    resolve(dqo_n), resolve(dko_n), resolve(dvo_n), resolve_opt(dro_n),
+                ],
+                outputs=out_names,
+                u=[t_len, int(h_q), int(h_kv), int(hd), int(d_rel), 0, 0, 0],
+                f=[float(qk_clip), float(rel_clip), float(eps), 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::inkling2_dense_attn_fwd"):
+            (q_n, k_n, v_n, rt_n, g_n, sk_n, sw, is_loc, scale, write_ag) = node.args[:10]
+            qv = vals[resolve(q_n)]
+            kv = vals[resolve(k_n)]
+            rtv = vals[resolve(rt_n)]
+            T, H_q, D = int(qv.shape[0]), int(qv.shape[1]), int(qv.shape[2])
+            H_kv = int(kv.shape[1])
+            rel_ext = int(rtv.shape[-1])
+            outs_g = [None, None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 3:
+                        outs_g[gi] = uu
+            out_names = []
+            def_specs = [((T, H_q, D), MG_DTYPE_BF16, 2), ((T, H_q), MG_DTYPE_F32, 4), ((H_q, T, T), MG_DTYPE_BF16, 2)]
+            for gi in range(3):
+                if gi == 2 and not bool(write_ag):
+                    if outs_g[gi] is not None:
+                        consumed.add(outs_g[gi])
+                        ensure_val(outs_g[gi])
+                    out_names.append(None)
+                elif outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_INKLING2_DENSE_ATTN_FWD, MG_DTYPE_BF16,
+                inputs=[resolve(q_n), resolve(k_n), resolve(v_n), resolve(rt_n), resolve(g_n), resolve(sk_n)],
+                outputs=out_names,
+                u=[T, H_q, H_kv, D, rel_ext, int(sw), 1 if bool(is_loc) else 0, 0],
+                f=[float(scale), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::inkling2_dense_attn_bwd_q"):
+            (q_n, k_n, v_n, rt_n, g_n, sk_n, lse_n, dg_n, dag_n, sw, is_loc, scale) = node.args[:12]
+            qv = vals[resolve(q_n)]
+            kv = vals[resolve(k_n)]
+            rtv = vals[resolve(rt_n)]
+            T, H_q, D = int(qv.shape[0]), int(qv.shape[1]), int(qv.shape[2])
+            H_kv = int(kv.shape[1])
+            rel_ext = int(rtv.shape[-1])
+            outs_g = [None, None, None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 4:
+                        outs_g[gi] = uu
+            def_shapes = [qv.shape, rtv.shape, vals[resolve(g_n)].shape, vals[resolve(sk_n)].shape]
+            out_names = []
+            for gi in range(4):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh = def_shapes[gi]
+                    vals[nm] = IRValue(nm, sh, MG_DTYPE_BF16, math.prod(sh) * 2)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_INKLING2_DENSE_ATTN_BWD_Q, MG_DTYPE_BF16,
+                inputs=[
+                    resolve(q_n), resolve(k_n), resolve(v_n), resolve(rt_n),
+                    resolve(g_n), resolve(sk_n), resolve(lse_n), resolve(dg_n), resolve_opt(dag_n),
+                ],
+                outputs=out_names,
+                u=[T, H_q, H_kv, D, rel_ext, int(sw), 1 if bool(is_loc) else 0, 0],
+                f=[float(scale), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::inkling2_dense_attn_bwd_kv"):
+            (q_n, k_n, v_n, rt_n, g_n, sk_n, lse_n, dg_n, dag_n, gf_n, sw, is_loc, scale) = node.args[:13]
+            qv = vals[resolve(q_n)]
+            kv = vals[resolve(k_n)]
+            rtv = vals[resolve(rt_n)]
+            T, H_q, D = int(qv.shape[0]), int(qv.shape[1]), int(qv.shape[2])
+            H_kv = int(kv.shape[1])
+            rel_ext = int(rtv.shape[-1])
+            outs_g = [None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 2:
+                        outs_g[gi] = uu
+            out_names = []
+            for gi in range(2):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    vals[nm] = IRValue(nm, kv.shape, MG_DTYPE_BF16, math.prod(kv.shape) * 2)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_INKLING2_DENSE_ATTN_BWD_KV, MG_DTYPE_BF16,
+                inputs=[
+                    resolve(q_n), resolve(k_n), resolve(v_n), resolve(rt_n),
+                    resolve(g_n), resolve(sk_n), resolve(lse_n), resolve(dg_n),
+                    resolve_opt(dag_n), resolve(gf_n),
+                ],
+                outputs=out_names,
+                u=[T, H_q, H_kv, D, rel_ext, int(sw), 1 if bool(is_loc) else 0, 0],
+                f=[float(scale), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::inkling2_moe_wcodec_bwd"):
+            (x_n, dy_n, rw_n, rb_n, wgu_n, sgu_n, mgu_n, wd_n, sd_n, md_n,
+             top_k, route_scale, codec_id, g_cap, u_cap) = node.args[:15]
+            ov = ensure_val(node)
+            M = math.prod(ov.shape[:-1])
+            D = int(ov.shape[-1])
+            n_experts = int(vals[resolve(rw_n)].shape[0])
+            inter_dim = int(vals[resolve(wgu_n)].shape[1]) // 2
+            ops.append(IRNode(
+                MG_OP_MOE_GROUPED_WCODEC_BWD, ov.mg_dtype,
+                inputs=[
+                    resolve(x_n), resolve(dy_n), resolve(rw_n),
+                    resolve(wgu_n), resolve(sgu_n), resolve(wd_n), resolve(sd_n),
+                    resolve_opt(rb_n), resolve_opt(mgu_n), resolve_opt(md_n),
+                ],
+                outputs=[node.name],
+                u=[M, D, n_experts, int(top_k), int(codec_id), 0, 0, inter_dim],
+                f=[0.0, float(route_scale), float(g_cap), float(u_cap)],
+            ))
+            continue
+
+        if _is_op(node, "mesh::lm_head_ce_bwd"):
+            (fh_n, uw_n, tg_n, cw_n, softcap) = node.args[:5]
+            fh_v = vals[resolve(fh_n)]
+            uw_v = vals[resolve(uw_n)]
+            T, D = int(fh_v.shape[0]), int(fh_v.shape[1])
+            V = int(uw_v.shape[0])
+            outs_g = [None, None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 3:
+                        outs_g[gi] = uu
+            def_specs = [((T, D), MG_DTYPE_BF16, 2), ((T,), MG_DTYPE_F32, 4), ((T,), MG_DTYPE_F32, 4)]
+            out_names = []
+            for gi in range(3):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_LM_HEAD_CE_BWD, MG_DTYPE_BF16,
+                inputs=[resolve(fh_n), resolve(uw_n), resolve(tg_n), resolve(cw_n)],
+                outputs=out_names,
+                u=[T, D, V, 0, 0, 0, 0, 0],
+                f=[float(softcap), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::vocab_grad_top1"):
+            (ge_n, ew_n, ci_n, em_n, av_n, fh_n, uw_n, lp_n, use_flu, min_lp, softcap) = node.args[:11]
+            ge_v = vals[resolve(ge_n)]
+            ew_v = vals[resolve(ew_n)]
+            T, D = int(ge_v.shape[0]), int(ge_v.shape[1])
+            V = int(ew_v.shape[0])
+            outs_g = [None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 2:
+                        outs_g[gi] = uu
+            def_specs = [((T,), MG_DTYPE_I32, 4), ((T,), MG_DTYPE_F32, 4)]
+            out_names = []
+            for gi in range(2):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_VOCAB_GRAD_TOP1, MG_DTYPE_BF16,
+                inputs=[
+                    resolve(ge_n), resolve(ew_n), resolve(ci_n), resolve(em_n), resolve(av_n),
+                    resolve_opt(fh_n), resolve_opt(uw_n), resolve_opt(lp_n),
+                ],
+                outputs=out_names,
+                u=[T, D, V, 1 if bool(use_flu) else 0, 0, 0, 0, 0],
+                f=[float(min_lp), float(softcap), 0.0, 0.0],
             ))
             continue
 
@@ -5458,6 +6127,21 @@ def _emit_compiled_metal_from_ir(
                 )
                 if rc_air != 0:
                     air_artifact = None
+                else:
+                    for op_idx_air, plan in air_artifact.op_plans:
+                        lib.mesh_graph_set_op_air_plan(
+                            handle,
+                            int(op_idx_air),
+                            plan.kernel.encode("utf-8"),
+                            int(plan.grid[0]), int(plan.grid[1]), int(plan.grid[2]),
+                            int(plan.tg[0]), int(plan.tg[1]), int(plan.tg[2]),
+                            int(plan.abi_tag),
+                            int(plan.weight_transform),
+                            plan.post_kernel.encode("utf-8") if plan.post_kernel else b"",
+                            int(plan.post_grid[0]), int(plan.post_grid[1]), int(plan.post_grid[2]),
+                            int(plan.post_tg[0]), int(plan.post_tg[1]), int(plan.post_tg[2]),
+                            int(plan.post_abi_tag),
+                        )
         except Exception:
             air_artifact = None
 

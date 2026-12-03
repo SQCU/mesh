@@ -262,6 +262,20 @@ def _bind_metal_graph_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
         ("mesh_graph_compile", [c_vp], ctypes.c_int),
         ("mesh_graph_load_air_metallib", [c_vp, ctypes.c_char_p, ctypes.c_size_t], ctypes.c_int),
         (
+            "mesh_graph_set_op_air_plan",
+            [
+                c_vp, c_u32, ctypes.c_char_p,
+                c_u32, c_u32, c_u32,
+                c_u32, c_u32, c_u32,
+                c_u32, c_u32,
+                ctypes.c_char_p,
+                c_u32, c_u32, c_u32,
+                c_u32, c_u32, c_u32,
+                c_u32,
+            ],
+            ctypes.c_int,
+        ),
+        (
             "mesh_graph_run",
             [c_vp, c_u32, c_u32, ctypes.POINTER(c_i32), c_u32, ctypes.POINTER(c_dbl)],
             c_dbl,

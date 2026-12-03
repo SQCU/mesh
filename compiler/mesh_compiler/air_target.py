@@ -54,6 +54,8 @@ class AirCapability:
     os_build_version: str
     apple_silicon_capability: str
     gpu_arch: str
+    gpu_cores: int
+    abi_version: int
     air_version: Tuple[int, int, int]
     metal_language_version: Tuple[int, int, int]
     sdk_version: Tuple[int, int]
@@ -64,22 +66,34 @@ class AirCapability:
     features: Dict[str, bool]
     tile_policy: Dict[str, List[Dict[str, int]]]
 
+    def has_feature(self, name: str) -> bool:
+        return bool(self.features.get(name, False))
+
+    @property
+    def ks4_tgs64_threshold(self) -> int:
+        return max(32, int(round(2.5 * self.gpu_cores)))
+
     def select_tile(self, weight_kind: str, M: int, N: int) -> Tuple[int, int, int]:
         """Pick empirically optimal (BM, BN, nsg) for (weight_kind, M, N).
 
         Balances tile arithmetic intensity (128x64 / 64x64) against GPU core
-        saturation (32x64 / 32x32) so narrow MoE expert projections (e.g. N=768)
-        never under-fill Apple Silicon GPU cores.
+        saturation (32x64 / 32x32) scaled by ``self.gpu_cores``.
         """
-        if weight_kind in ("i8", "bf16"):
-            if M >= 512 and (M % 128) == 0 and (N % 64) == 0 and ((M // 128) * (N // 64)) >= 128:
+        sat_tgs = max(32, 2 * self.gpu_cores)
+        if weight_kind in ("i8", "i4_hw", "bf16"):
+            if M >= 512 and (M % 128) == 0 and (N % 64) == 0 and ((M // 128) * (N // 64)) >= sat_tgs:
                 return 128, 64, 4
-            if (M % 64) == 0 and (N % 64) == 0 and ((M // 64) * (N // 64)) >= 128:
+            if (M % 64) == 0 and (N % 64) == 0 and ((M // 64) * (N // 64)) >= sat_tgs:
                 return 64, 64, 4
-            if (M % 32) == 0 and (N % 64) == 0 and ((M // 32) * (N // 64)) >= 128:
+            if (M % 32) == 0 and (N % 64) == 0 and ((M // 32) * (N // 64)) >= sat_tgs:
                 return 32, 64, 2
             if (M % 32) == 0 and (N % 32) == 0:
                 return 32, 32, 1
+            if M >= 512:
+                return 128, 64, 4
+            if M >= 64:
+                return 64, 64, 4
+            return 32, 64, 2
         entries = self.tile_policy.get(weight_kind, [])
         for entry in entries:
             bm, bn, nsg = int(entry["bm"]), int(entry["bn"]), int(entry["nsg"])
@@ -90,6 +104,24 @@ class AirCapability:
             if (M % bm == 0) and (N % bn == 0):
                 return bm, bn, nsg
         return 64, 64, 4
+
+
+@lru_cache(maxsize=1)
+def detect_host_gpu_cores() -> int:
+    """Return GPU core count from system_profiler (0 if unknown)."""
+    try:
+        out = subprocess.check_output(
+            ["system_profiler", "SPDisplaysDataType"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        m = re.search(r"Total Number of Cores:\s*(\d+)", out)
+        if m:
+            return int(m.group(1))
+    except Exception:
+        pass
+    return 0
 
 
 @lru_cache(maxsize=1)
@@ -193,16 +225,32 @@ def resolve_air_capability(
 
     key = f"{os_product_version}:{os_build_version}:{silicon_capability}"
     rec = caps.get(key)
+    live_cores = 0
+    if rec is None:
+        # Safe same-family fallback: match same macOS major version + same silicon generation
+        os_maj = (os_product_version or "").split(".")[0]
+        sil_gen = "_".join((silicon_capability or "").split("_")[:2])  # e.g. apple_m5 / apple_m4
+        for ck, crec in caps.items():
+            c_maj = str(crec.get("os_product_version", "")).split(".")[0]
+            c_gen = "_".join(str(crec.get("apple_silicon_capability", "")).split("_")[:2])
+            if os_maj and c_maj == os_maj and sil_gen and c_gen == sil_gen:
+                rec = crec
+                key = f"{os_product_version}:{os_build_version}:{silicon_capability}~{ck}"
+                live_cores = detect_host_gpu_cores()
+                break
     if rec is None:
         return None
 
     abi = rec["tensorops_abi"]
+    gpu_cores = live_cores if live_cores > 0 else int(rec.get("gpu_cores", 64))
     return AirCapability(
         key=key,
         os_product_version=rec["os_product_version"],
         os_build_version=rec["os_build_version"],
         apple_silicon_capability=rec["apple_silicon_capability"],
         gpu_arch=rec["gpu_arch"],
+        gpu_cores=gpu_cores,
+        abi_version=int(abi.get("version", 2)),
         air_version=tuple(rec["air_version"]),
         metal_language_version=tuple(rec["metal_language_version"]),
         sdk_version=tuple(rec["sdk_version"]),

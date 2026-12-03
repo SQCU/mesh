@@ -151,7 +151,18 @@ enum mesh_graph_op_kind {
   MG_OP_TRANSPOSE                = 100, /* coalesced 3D [A,B,C] -> [B,A,C] layout transpose */
   MG_OP_GATHER_ROWS              = 101, /* dim-0 indexed row gather out[i,:] = src[idx[i],:] */
   MG_OP_WEIGHT_RING_FETCH        = 102, /* unified page-table ring weight fetch (donor -> dst packed page slot) */
-  MG_OP_RECURRENT_CARRY_STEP     = 103  /* decay-aware ΣΔ carry step: s=a*(h_base+h_carry)+u -> (bf16, i8_carry, f16_scale) */
+  MG_OP_RECURRENT_CARRY_STEP     = 103, /* decay-aware ΣΔ carry step: s=a*(h_base+h_carry)+u -> (bf16, i8_carry, f16_scale) */
+  MG_OP_RMS_NORM_BWD             = 104, /* exact backward of weighted/weightless RMSNorm -> dX (+= optional) */
+  MG_OP_ATTN_RES_MIX_BWD         = 105, /* exact backward of Block Attention Residuals -> d_stack, d_last, d_add */
+  MG_OP_LOOP_GATE_NORM_BWD       = 106, /* exact backward of Inkling-2 loop_gate_norm -> d_dest, d_msg, d_gain, d_forget */
+  MG_OP_SCONV_BWD                = 107, /* exact backward of causal k=4 static/dynamic short-conv -> dX [, d_dyn_w] */
+  MG_OP_INKLING2_QKVR_PREP_BWD   = 108, /* exact backward of Inkling-2 Q/R scaled L2-clip, K L2-clip, V RMSNorm */
+  MG_OP_INKLING2_DENSE_ATTN_FWD  = 109, /* dense causal rel-bias GQA + gate + sink + optional AG-cache eff_w */
+  MG_OP_INKLING2_DENSE_ATTN_BWD_Q  = 110, /* atomic-free Q-parallel bwd -> dQ, d_rel_table, d_gate, d_sinks */
+  MG_OP_INKLING2_DENSE_ATTN_BWD_KV = 111, /* atomic-free KV-parallel bwd -> dK, dV */
+  MG_OP_MOE_GROUPED_WCODEC_BWD   = 112, /* register-streaming NVFP4/MXFP8 MoE backward -> dX (zero BF16 weight mat!) */
+  MG_OP_LM_HEAD_CE_BWD           = 113, /* chunked-vocab softcapped LM-head CE + exact d_final_h + lse_out in SRAM */
+  MG_OP_VOCAB_GRAD_TOP1          = 114  /* pure Metal 4 GCG vocab gradient top-1 scorer with allowed & fluency masks */
 };
 
 enum mesh_graph_ew_subop {
@@ -327,6 +338,15 @@ void mesh_graph_finish_step(mesh_graph_t *g);
 int  mesh_graph_metal_handles(mesh_graph_t *g, void **out_dev, void **out_queue,
                               uint32_t *out_use_concurrent);
 int  mesh_graph_load_air_metallib(mesh_graph_t *g, const void *data, size_t nbytes);
+int  mesh_graph_set_op_air_plan(mesh_graph_t *g, uint32_t op_idx,
+                                const char *kernel_name,
+                                uint32_t gx, uint32_t gy, uint32_t gz,
+                                uint32_t tx, uint32_t ty, uint32_t tz,
+                                uint32_t abi_tag, uint32_t weight_transform,
+                                const char *post_kernel,
+                                uint32_t pgx, uint32_t pgy, uint32_t pgz,
+                                uint32_t ptx, uint32_t pty, uint32_t ptz,
+                                uint32_t post_abi_tag);
 int  mesh_graph_rank_info(mesh_graph_t *g, int *out_rank, int *out_world_size);
 int  mesh_graph_buf_info(mesh_graph_t *g, int32_t buf_id,
                          void **out_mtl_buf, uint64_t *out_off,

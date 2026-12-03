@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import struct
 import subprocess
 import tempfile
@@ -121,6 +122,7 @@ class AirLoweredArtifact:
     ops_covered: int
     total_ops: int
     compile_ms: float
+    op_plans: Tuple[Tuple[int, Any], ...] = ()
 
     @property
     def coverage_pct(self) -> float:
@@ -206,10 +208,14 @@ class AirModuleBuilder:
         *,
         b_is_i4: bool = False,
         accum_out: bool = False,
+        M_exact: Optional[int] = None,
+        has_softcap: bool = False,
     ) -> AirKernelSpec:
+        kind = "gemm_i8_sc" if has_softcap else "gemm_i8"
         if name in self._seen:
-            return AirKernelSpec(name, "gemm_i8", nsg * 32)
-        if K % 64 != 0 or N % BN != 0:
+            return AirKernelSpec(name, kind, nsg * 32)
+        pred = M_exact is not None and ((M_exact % BM) != 0 or (N % BN) != 0)
+        if K % 64 != 0 or (not pred and N % BN != 0):
             raise ValueError(f"Unsupported shape K={K}, N={N} for BN={BN}")
 
         dt_i8 = self.cap.dtype_codes["i8"]
@@ -232,6 +238,22 @@ class AirModuleBuilder:
 
         sm_sx, sm_sw = f"@{name}_sx", f"@{name}_sw"
         desc_g, sz_c, sz_d = f"@{name}_desc", f"@{name}_szc", f"@{name}_szd"
+        ext_m_val = "%s_rows" if pred else str(BM)
+        ext_n_val = "%s_cols" if pred else str(BN)
+        sc_arg = ', float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %SC' if has_softcap else ""
+        sc_load = "  %sc_val = load float, float addrspace(2)* %SC, align 4\n" if has_softcap else ""
+        clamp_ext = (
+            f"  %rem_m = sub i32 {M_exact}, %row0\n"
+            f"  %lt_rm = icmp ult i32 %rem_m, {BM}\n"
+            f"  %s_rows = select i1 %lt_rm, i32 %rem_m, i32 {BM}\n"
+            f"  %rem_n = sub i32 {N}, %col0\n"
+            f"  %lt_rn = icmp ult i32 %rem_n, {BN}\n"
+            f"  %s_cols = select i1 %lt_rn, i32 %rem_n, i32 {BN}\n"
+            if pred
+            else ""
+        )
+        ld_sx_chk = "%s_rows" if pred else str(BM)
+        ld_sw_chk = "%s_cols" if pred else str(BN)
 
         tY_init = f"""
   %y_row = mul nuw i64 %row0_64, {N}
@@ -241,8 +263,8 @@ class AirModuleBuilder:
   %tY = bitcast i8* %tY_raw to %struct._tensor_t*
   %eY0 = getelementptr inbounds [2 x i32], [2 x i32]* %extY, i64 0, i64 0
   %eY1 = getelementptr inbounds [2 x i32], [2 x i32]* %extY, i64 0, i64 1
-  store i32 {BN}, i32* %eY0, align 4
-  store i32 {BM}, i32* %eY1, align 4
+  store i32 {ext_n_val}, i32* %eY0, align 4
+  store i32 {ext_m_val}, i32* %eY1, align 4
   %sY0 = getelementptr inbounds [2 x i32], [2 x i32]* %strY, i64 0, i64 0
   %sY1 = getelementptr inbounds [2 x i32], [2 x i32]* %strY, i64 0, i64 1
   store i32 1, i32* %sY0, align 4
@@ -251,6 +273,13 @@ class AirModuleBuilder:
   %sY_p = bitcast [2 x i32]* %strY to i8*
   call void @air.init_strided_private_tensor.i32.global(%struct._tensor_t* nocapture nonnull writeonly %tY, i16 2, i8 addrspace(1)* readnone %y_i8, i8* nocapture nonnull readonly %eY_p, i8* nocapture nonnull readonly %sY_p, i8 {tc_bf16}) #10
 """
+        sc_epi = (
+            "  %sc_d = fdiv fast float %pre_f, %sc_val\n"
+            "  %sc_t = call fast float @air.fast_tanh.f32(float %sc_d) #11\n"
+            "  %fin_f = fmul fast float %sc_t, %sc_val\n"
+            if has_softcap
+            else "  %fin_f = fadd fast float %pre_f, 0.000000e+00\n"
+        )
         if accum_out:
             accum_load = (
                 tY_init
@@ -262,16 +291,16 @@ class AirModuleBuilder:
   %dp_b = bitcast i8* %dp to bfloat*
   %old_bf = load bfloat, bfloat* %dp_b, align 2
   %old_f = fpext bfloat %old_bf to float
-  %out_f = fadd fast float %old_f, %m1
-  %bf = fptrunc float %out_f to bfloat
+  %pre_f = fadd fast float %old_f, %m1
+{sc_epi}  %bf = fptrunc float %fin_f to bfloat
   store bfloat %bf, bfloat* %dp_b, align 2
 """
             store_init = ""
         else:
             accum_load = ""
             accum_add = f"""
-  %out_f = fmul fast float %m0, %sw
-  %bf = fptrunc float %out_f to bfloat
+  %pre_f = fmul fast float %m0, %sw
+{sc_epi}  %bf = fptrunc float %fin_f to bfloat
   %dp = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 noundef 2, i32 {BM}, i32 {BN}, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %d_raw, i16 noundef zeroext %i, i32 noundef {dt_i8}, i32 noundef {dt_b}, i32 noundef {dt_bf16}) #12
   %dp_b = bitcast i8* %dp to bfloat*
   store bfloat %bf, bfloat* %dp_b, align 2
@@ -296,7 +325,7 @@ define internal i64 {sz_d}() local_unnamed_addr #2 {{
   ret i64 %r
 }}
 
-define void @{name}(i8 addrspace(1)* noundef "air-buffer-no-alias" %X, i8 addrspace(1)* noundef "air-buffer-no-alias" %W, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SX, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SW, bfloat addrspace(1)* noundef "air-buffer-no-alias" %Y, i32 noundef %tid, <2 x i32> noundef %group) local_unnamed_addr #0 {{
+define void @{name}(i8 addrspace(1)* noundef "air-buffer-no-alias" %X, i8 addrspace(1)* noundef "air-buffer-no-alias" %W, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SX, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SW, bfloat addrspace(1)* noundef "air-buffer-no-alias" %Y{sc_arg}, i32 noundef %tid, <2 x i32> noundef %group) local_unnamed_addr #0 {{
 entry:
   %coord = alloca [2 x i32], align 4
   %extA = alloca [2 x i32], align 4
@@ -314,13 +343,13 @@ entry:
   %c_raw = alloca i8, i64 %csz, align 4
   %dsz = tail call i64 {sz_d}() #9
   %d_raw = alloca i8, i64 %dsz, align 2
-
+{sc_load}
   %gx = extractelement <2 x i32> %group, i64 0
   %row0 = shl i32 %gx, {bm_shift}
   %gy = extractelement <2 x i32> %group, i64 1
   %col0 = shl i32 %gy, {bn_shift}
-
-  %lt_bm = icmp ult i32 %tid, {BM}
+{clamp_ext}
+  %lt_bm = icmp ult i32 %tid, {ld_sx_chk}
   br i1 %lt_bm, label %ld_sx, label %chk_sw
 ld_sx:
   %r_idx = add i32 %row0, %tid
@@ -332,7 +361,7 @@ ld_sx:
   store float %sx_v, float addrspace(3)* %sm_sx_p, align 4
   br label %chk_sw
 chk_sw:
-  %lt_bn = icmp ult i32 %tid, {BN}
+  %lt_bn = icmp ult i32 %tid, {ld_sw_chk}
   br i1 %lt_bn, label %ld_sw, label %do_mm
 ld_sw:
   %c_idx = add i32 %col0, %tid
@@ -352,7 +381,7 @@ do_mm:
   %eA0 = getelementptr inbounds [2 x i32], [2 x i32]* %extA, i64 0, i64 0
   %eA1 = getelementptr inbounds [2 x i32], [2 x i32]* %extA, i64 0, i64 1
   store i32 {K}, i32* %eA0, align 4
-  store i32 {BM}, i32* %eA1, align 4
+  store i32 {ext_m_val}, i32* %eA1, align 4
   %sA0 = getelementptr inbounds [2 x i32], [2 x i32]* %strA, i64 0, i64 0
   %sA1 = getelementptr inbounds [2 x i32], [2 x i32]* %strA, i64 0, i64 1
   store i32 1, i32* %sA0, align 4
@@ -368,7 +397,7 @@ do_mm:
   %eB0 = getelementptr inbounds [2 x i32], [2 x i32]* %extB, i64 0, i64 0
   %eB1 = getelementptr inbounds [2 x i32], [2 x i32]* %extB, i64 0, i64 1
   store i32 {K}, i32* %eB0, align 4
-  store i32 {BN}, i32* %eB1, align 4
+  store i32 {ext_n_val}, i32* %eB1, align 4
   %sB0 = getelementptr inbounds [2 x i32], [2 x i32]* %strB, i64 0, i64 0
   %sB1 = getelementptr inbounds [2 x i32], [2 x i32]* %strB, i64 0, i64 1
   store i32 1, i32* %sB0, align 4
@@ -431,12 +460,10 @@ do_store:
   ret void
 }}
 """
-        return self._register(AirKernelSpec(name, "gemm_i8", nsg * 32), ir)
+        return self._register(AirKernelSpec(name, kind, nsg * 32), ir)
 
     # ------------------------------------------------------------------
-    # 1b. 4-SG Contiguous-Quarter-K 32x32 INT8@INT8 NAX GEMM (high occupancy
-    #     for narrow MoE projections & small-M where tgs_64 < 160; zero K-loop
-    #     barriers, vectorized <4 x bfloat> coalesced epilogue)
+    # 1b. 4-SG Contiguous-Quarter-K 32x32 INT8@INT8 & Direct-HW INT4@INT8 NAX GEMM
     # ------------------------------------------------------------------
     def add_i8_ks4_32x32_gemm(
         self,
@@ -444,86 +471,238 @@ do_store:
         K: int,
         N: int,
         *,
+        b_is_i4: bool = False,
         accum_out: bool = False,
+        M_exact: Optional[int] = None,
+        has_softcap: bool = False,
     ) -> AirKernelSpec:
+        kind = "gemm_i8_sc" if has_softcap else "gemm_i8"
         if name in self._seen:
-            return AirKernelSpec(name, "gemm_i8", 128)
-        if K % 256 != 0 or N % 32 != 0:
-            raise ValueError(f"i8_ks4_32x32 requires K%256==0 and N%32==0, got K={K}, N={N}")
+            return AirKernelSpec(name, kind, 128)
+        pred = M_exact is not None and ((M_exact % 32) != 0 or (N % 32) != 0)
+        if K % 256 != 0 or (not pred and N % 32 != 0):
+            raise ValueError(f"i8_ks4_32x32 requires K%256==0 and N%32==0 (unless predicated), got K={K}, N={N}")
 
         k_part = K // 4
+        w_row_bytes = (K // 2) if b_is_i4 else K
+        w_k_part_bytes = (k_part // 2) if b_is_i4 else k_part
         dt_i8 = self.cap.dtype_codes["i8"]
+        dt_b = self.cap.dtype_codes["i4"] if b_is_i4 else dt_i8
         dt_i32 = self.cap.dtype_codes["i32"]
         tc_i8 = self.cap.tensor_dtype_codes["i8"]
+        tc_b = self.cap.tensor_dtype_codes["i4"] if b_is_i4 else tc_i8
+        op_run = (
+            "@__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_dv_i4_i32_v2"
+            if b_is_i4
+            else "@__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_dv_i8_i32_v2"
+        )
         bk = 2147483647
         desc_g = f"@{name}_desc"
         sz_c = f"@{name}_szc"
         sm_red = f"@{name}_red"
         sm_sx = f"@{name}_sx"
         sm_sw = f"@{name}_sw"
+        sc_arg = ', float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %SC' if has_softcap else ""
+        sc_load = "  %sc_val = load float, float addrspace(2)* %SC, align 4\n" if has_softcap else ""
+        ext_m_val = "%s_rows" if pred else "32"
+        ext_n_val = "%s_cols" if pred else "32"
+        clamp_ext = (
+            f"  %rem_m = sub i32 {M_exact}, %row0\n"
+            f"  %lt_rm = icmp ult i32 %rem_m, 32\n"
+            f"  %s_rows = select i1 %lt_rm, i32 %rem_m, i32 32\n"
+            f"  %rem_n = sub i32 {N}, %col0\n"
+            f"  %lt_rn = icmp ult i32 %rem_n, 32\n"
+            f"  %s_cols = select i1 %lt_rn, i32 %rem_n, i32 32\n"
+            if pred
+            else ""
+        )
 
-        epi_chunks: List[str] = []
-        for ci, off in enumerate((0, 4)):
-            p = f"c{ci}"
-            lines = [
-                f"  %{p}_col = add nuw i32 %col_base, {off}",
-                f"  %{p}_e0 = or i32 %r_sh5, %{p}_col",
-                f"  %{p}_e0_64 = zext i32 %{p}_e0 to i64",
-                f"  %{p}_e1_64 = add nuw i64 %{p}_e0_64, 1024",
-                f"  %{p}_e2_64 = add nuw i64 %{p}_e0_64, 2048",
-                f"  %{p}_e3_64 = add nuw i64 %{p}_e0_64, 3072",
-                f"  %{p}_p0 = getelementptr inbounds [4096 x i32], [4096 x i32] addrspace(3)* {sm_red}, i64 0, i64 %{p}_e0_64",
-                f"  %{p}_p1 = getelementptr inbounds [4096 x i32], [4096 x i32] addrspace(3)* {sm_red}, i64 0, i64 %{p}_e1_64",
-                f"  %{p}_p2 = getelementptr inbounds [4096 x i32], [4096 x i32] addrspace(3)* {sm_red}, i64 0, i64 %{p}_e2_64",
-                f"  %{p}_p3 = getelementptr inbounds [4096 x i32], [4096 x i32] addrspace(3)* {sm_red}, i64 0, i64 %{p}_e3_64",
-                f"  %{p}_vp0 = bitcast i32 addrspace(3)* %{p}_p0 to <4 x i32> addrspace(3)*",
-                f"  %{p}_vp1 = bitcast i32 addrspace(3)* %{p}_p1 to <4 x i32> addrspace(3)*",
-                f"  %{p}_vp2 = bitcast i32 addrspace(3)* %{p}_p2 to <4 x i32> addrspace(3)*",
-                f"  %{p}_vp3 = bitcast i32 addrspace(3)* %{p}_p3 to <4 x i32> addrspace(3)*",
-                f"  %{p}_v0 = load <4 x i32>, <4 x i32> addrspace(3)* %{p}_vp0, align 16",
-                f"  %{p}_v1 = load <4 x i32>, <4 x i32> addrspace(3)* %{p}_vp1, align 16",
-                f"  %{p}_v2 = load <4 x i32>, <4 x i32> addrspace(3)* %{p}_vp2, align 16",
-                f"  %{p}_v3 = load <4 x i32>, <4 x i32> addrspace(3)* %{p}_vp3, align 16",
-                f"  %{p}_s01 = add <4 x i32> %{p}_v0, %{p}_v1",
-                f"  %{p}_s23 = add <4 x i32> %{p}_v2, %{p}_v3",
-                f"  %{p}_tot = add <4 x i32> %{p}_s01, %{p}_s23",
-                f"  %{p}_i0 = extractelement <4 x i32> %{p}_tot, i64 0",
-                f"  %{p}_i1 = extractelement <4 x i32> %{p}_tot, i64 1",
-                f"  %{p}_i2 = extractelement <4 x i32> %{p}_tot, i64 2",
-                f"  %{p}_i3 = extractelement <4 x i32> %{p}_tot, i64 3",
-                f"  %{p}_f0 = call fast float @air.convert.f.f32.s.i32(i32 %{p}_i0) #11",
-                f"  %{p}_f1 = call fast float @air.convert.f.f32.s.i32(i32 %{p}_i1) #11",
-                f"  %{p}_f2 = call fast float @air.convert.f.f32.s.i32(i32 %{p}_i2) #11",
-                f"  %{p}_f3 = call fast float @air.convert.f.f32.s.i32(i32 %{p}_i3) #11",
-                f"  %{p}_fv0 = insertelement <4 x float> undef, float %{p}_f0, i64 0",
-                f"  %{p}_fv1 = insertelement <4 x float> %{p}_fv0, float %{p}_f1, i64 1",
-                f"  %{p}_fv2 = insertelement <4 x float> %{p}_fv1, float %{p}_f2, i64 2",
-                f"  %{p}_fv = insertelement <4 x float> %{p}_fv2, float %{p}_f3, i64 3",
-                f"  %{p}_col64 = zext i32 %{p}_col to i64",
-                f"  %{p}_swp = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sw}, i64 0, i64 %{p}_col64",
-                f"  %{p}_swvp = bitcast float addrspace(3)* %{p}_swp to <4 x float> addrspace(3)*",
-                f"  %{p}_swv = load <4 x float>, <4 x float> addrspace(3)* %{p}_swvp, align 16",
-                f"  %{p}_sc0 = fmul fast <4 x float> %{p}_fv, %sx_vec",
-                f"  %{p}_val = fmul fast <4 x float> %{p}_sc0, %{p}_swv",
-                f"  %{p}_yoff = add nuw i64 %y_rbase, %{p}_col64",
-                f"  %{p}_yp = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %{p}_yoff",
-                f"  %{p}_yvp = bitcast bfloat addrspace(1)* %{p}_yp to <4 x bfloat> addrspace(1)*",
+        if pred:
+            # Scalar bounds-checked epilogue (8 elements per thread, handles arbitrary M & N!)
+            epi_lines = [
+                f"  %row_ok = icmp ult i32 %rg, {M_exact}",
+                f"  br i1 %row_ok, label %epi_row, label %epi_done",
+                f"epi_row:",
             ]
-            if accum_out:
+            for j in range(8):
+                p = f"e{j}"
+                epi_lines += [
+                    f"  %{p}_lc = add nuw i32 %col_base, {j}",
+                    f"  %{p}_cg = add nuw i32 %col0, %{p}_lc",
+                    f"  %{p}_cok = icmp ult i32 %{p}_cg, {N}",
+                    f"  br i1 %{p}_cok, label %{p}_do, label %{p}_nx",
+                    f"{p}_do:",
+                    f"  %{p}_idx = or i32 %r_sh5, %{p}_lc",
+                    f"  %{p}_i0 = zext i32 %{p}_idx to i64",
+                    f"  %{p}_i1 = add nuw i64 %{p}_i0, 1024",
+                    f"  %{p}_i2 = add nuw i64 %{p}_i0, 2048",
+                    f"  %{p}_i3 = add nuw i64 %{p}_i0, 3072",
+                    f"  %{p}_p0 = getelementptr inbounds [4096 x i32], [4096 x i32] addrspace(3)* {sm_red}, i64 0, i64 %{p}_i0",
+                    f"  %{p}_p1 = getelementptr inbounds [4096 x i32], [4096 x i32] addrspace(3)* {sm_red}, i64 0, i64 %{p}_i1",
+                    f"  %{p}_p2 = getelementptr inbounds [4096 x i32], [4096 x i32] addrspace(3)* {sm_red}, i64 0, i64 %{p}_i2",
+                    f"  %{p}_p3 = getelementptr inbounds [4096 x i32], [4096 x i32] addrspace(3)* {sm_red}, i64 0, i64 %{p}_i3",
+                    f"  %{p}_v0 = load i32, i32 addrspace(3)* %{p}_p0, align 4",
+                    f"  %{p}_v1 = load i32, i32 addrspace(3)* %{p}_p1, align 4",
+                    f"  %{p}_v2 = load i32, i32 addrspace(3)* %{p}_p2, align 4",
+                    f"  %{p}_v3 = load i32, i32 addrspace(3)* %{p}_p3, align 4",
+                    f"  %{p}_s01 = add i32 %{p}_v0, %{p}_v1",
+                    f"  %{p}_s23 = add i32 %{p}_v2, %{p}_v3",
+                    f"  %{p}_tot = add i32 %{p}_s01, %{p}_s23",
+                    f"  %{p}_f = call fast float @air.convert.f.f32.s.i32(i32 %{p}_tot) #11",
+                    f"  %{p}_lc64 = zext i32 %{p}_lc to i64",
+                    f"  %{p}_swp = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sw}, i64 0, i64 %{p}_lc64",
+                    f"  %{p}_sw = load float, float addrspace(3)* %{p}_swp, align 4",
+                    f"  %{p}_m0 = fmul fast float %{p}_f, %sx_s",
+                    f"  %{p}_val = fmul fast float %{p}_m0, %{p}_sw",
+                    f"  %{p}_yoff = add nuw i64 %y_rbase, %{p}_lc64",
+                    f"  %{p}_yp = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %{p}_yoff",
+                ]
+                if accum_out:
+                    epi_lines += [
+                        f"  %{p}_ob = load bfloat, bfloat addrspace(1)* %{p}_yp, align 2",
+                        f"  %{p}_of = fpext bfloat %{p}_ob to float",
+                        f"  %{p}_pre = fadd fast float %{p}_of, %{p}_val",
+                    ]
+                else:
+                    epi_lines.append(f"  %{p}_pre = fadd fast float %{p}_val, 0.000000e+00")
+                if has_softcap:
+                    epi_lines += [
+                        f"  %{p}_scd = fdiv fast float %{p}_pre, %sc_val",
+                        f"  %{p}_sct = call fast float @air.fast_tanh.f32(float %{p}_scd) #11",
+                        f"  %{p}_fin = fmul fast float %{p}_sct, %sc_val",
+                    ]
+                else:
+                    epi_lines.append(f"  %{p}_fin = fadd fast float %{p}_pre, 0.000000e+00")
+                epi_lines += [
+                    f"  %{p}_outb = fptrunc float %{p}_fin to bfloat",
+                    f"  store bfloat %{p}_outb, bfloat addrspace(1)* %{p}_yp, align 2",
+                    f"  br label %{p}_nx",
+                    f"{p}_nx:",
+                ]
+            epi_lines += ["  br label %epi_done", "epi_done:"]
+            epi_ir = "\n".join(epi_lines)
+        else:
+            epi_chunks: List[str] = []
+            for ci, off in enumerate((0, 4)):
+                p = f"c{ci}"
+                lines = [
+                    f"  %{p}_col = add nuw i32 %col_base, {off}",
+                    f"  %{p}_e0 = or i32 %r_sh5, %{p}_col",
+                    f"  %{p}_e0_64 = zext i32 %{p}_e0 to i64",
+                    f"  %{p}_e1_64 = add nuw i64 %{p}_e0_64, 1024",
+                    f"  %{p}_e2_64 = add nuw i64 %{p}_e0_64, 2048",
+                    f"  %{p}_e3_64 = add nuw i64 %{p}_e0_64, 3072",
+                    f"  %{p}_p0 = getelementptr inbounds [4096 x i32], [4096 x i32] addrspace(3)* {sm_red}, i64 0, i64 %{p}_e0_64",
+                    f"  %{p}_p1 = getelementptr inbounds [4096 x i32], [4096 x i32] addrspace(3)* {sm_red}, i64 0, i64 %{p}_e1_64",
+                    f"  %{p}_p2 = getelementptr inbounds [4096 x i32], [4096 x i32] addrspace(3)* {sm_red}, i64 0, i64 %{p}_e2_64",
+                    f"  %{p}_p3 = getelementptr inbounds [4096 x i32], [4096 x i32] addrspace(3)* {sm_red}, i64 0, i64 %{p}_e3_64",
+                    f"  %{p}_vp0 = bitcast i32 addrspace(3)* %{p}_p0 to <4 x i32> addrspace(3)*",
+                    f"  %{p}_vp1 = bitcast i32 addrspace(3)* %{p}_p1 to <4 x i32> addrspace(3)*",
+                    f"  %{p}_vp2 = bitcast i32 addrspace(3)* %{p}_p2 to <4 x i32> addrspace(3)*",
+                    f"  %{p}_vp3 = bitcast i32 addrspace(3)* %{p}_p3 to <4 x i32> addrspace(3)*",
+                    f"  %{p}_v0 = load <4 x i32>, <4 x i32> addrspace(3)* %{p}_vp0, align 16",
+                    f"  %{p}_v1 = load <4 x i32>, <4 x i32> addrspace(3)* %{p}_vp1, align 16",
+                    f"  %{p}_v2 = load <4 x i32>, <4 x i32> addrspace(3)* %{p}_vp2, align 16",
+                    f"  %{p}_v3 = load <4 x i32>, <4 x i32> addrspace(3)* %{p}_vp3, align 16",
+                    f"  %{p}_s01 = add <4 x i32> %{p}_v0, %{p}_v1",
+                    f"  %{p}_s23 = add <4 x i32> %{p}_v2, %{p}_v3",
+                    f"  %{p}_tot = add <4 x i32> %{p}_s01, %{p}_s23",
+                    f"  %{p}_i0 = extractelement <4 x i32> %{p}_tot, i64 0",
+                    f"  %{p}_i1 = extractelement <4 x i32> %{p}_tot, i64 1",
+                    f"  %{p}_i2 = extractelement <4 x i32> %{p}_tot, i64 2",
+                    f"  %{p}_i3 = extractelement <4 x i32> %{p}_tot, i64 3",
+                    f"  %{p}_f0 = call fast float @air.convert.f.f32.s.i32(i32 %{p}_i0) #11",
+                    f"  %{p}_f1 = call fast float @air.convert.f.f32.s.i32(i32 %{p}_i1) #11",
+                    f"  %{p}_f2 = call fast float @air.convert.f.f32.s.i32(i32 %{p}_i2) #11",
+                    f"  %{p}_f3 = call fast float @air.convert.f.f32.s.i32(i32 %{p}_i3) #11",
+                    f"  %{p}_fv0 = insertelement <4 x float> undef, float %{p}_f0, i64 0",
+                    f"  %{p}_fv1 = insertelement <4 x float> %{p}_fv0, float %{p}_f1, i64 1",
+                    f"  %{p}_fv2 = insertelement <4 x float> %{p}_fv1, float %{p}_f2, i64 2",
+                    f"  %{p}_fv = insertelement <4 x float> %{p}_fv2, float %{p}_f3, i64 3",
+                    f"  %{p}_col64 = zext i32 %{p}_col to i64",
+                    f"  %{p}_swp = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sw}, i64 0, i64 %{p}_col64",
+                    f"  %{p}_swvp = bitcast float addrspace(3)* %{p}_swp to <4 x float> addrspace(3)*",
+                    f"  %{p}_swv = load <4 x float>, <4 x float> addrspace(3)* %{p}_swvp, align 16",
+                    f"  %{p}_sc0 = fmul fast <4 x float> %{p}_fv, %sx_vec",
+                    f"  %{p}_val = fmul fast <4 x float> %{p}_sc0, %{p}_swv",
+                    f"  %{p}_yoff = add nuw i64 %y_rbase, %{p}_col64",
+                    f"  %{p}_yp = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %{p}_yoff",
+                    f"  %{p}_yvp = bitcast bfloat addrspace(1)* %{p}_yp to <4 x bfloat> addrspace(1)*",
+                ]
+                if accum_out:
+                    lines += [
+                        f"  %{p}_oldb = load <4 x bfloat>, <4 x bfloat> addrspace(1)* %{p}_yvp, align 8",
+                        f"  %{p}_oldf = fpext <4 x bfloat> %{p}_oldb to <4 x float>",
+                        f"  %{p}_pref = fadd fast <4 x float> %{p}_oldf, %{p}_val",
+                    ]
+                else:
+                    lines.append(f"  %{p}_pref = fadd fast <4 x float> %{p}_val, zeroinitializer")
+                if has_softcap:
+                    for k4 in range(4):
+                        lines += [
+                            f"  %{p}_se{k4} = extractelement <4 x float> %{p}_pref, i64 {k4}",
+                            f"  %{p}_sd{k4} = fdiv fast float %{p}_se{k4}, %sc_val",
+                            f"  %{p}_st{k4} = call fast float @air.fast_tanh.f32(float %{p}_sd{k4}) #11",
+                            f"  %{p}_sf{k4} = fmul fast float %{p}_st{k4}, %sc_val",
+                        ]
+                    lines += [
+                        f"  %{p}_sv0 = insertelement <4 x float> undef, float %{p}_sf0, i64 0",
+                        f"  %{p}_sv1 = insertelement <4 x float> %{p}_sv0, float %{p}_sf1, i64 1",
+                        f"  %{p}_sv2 = insertelement <4 x float> %{p}_sv1, float %{p}_sf2, i64 2",
+                        f"  %{p}_finf = insertelement <4 x float> %{p}_sv2, float %{p}_sf3, i64 3",
+                    ]
+                else:
+                    lines.append(f"  %{p}_finf = fadd fast <4 x float> %{p}_pref, zeroinitializer")
                 lines += [
-                    f"  %{p}_oldb = load <4 x bfloat>, <4 x bfloat> addrspace(1)* %{p}_yvp, align 8",
-                    f"  %{p}_oldf = fpext <4 x bfloat> %{p}_oldb to <4 x float>",
-                    f"  %{p}_outf = fadd fast <4 x float> %{p}_oldf, %{p}_val",
-                    f"  %{p}_outb = fptrunc <4 x float> %{p}_outf to <4 x bfloat>",
+                    f"  %{p}_outb = fptrunc <4 x float> %{p}_finf to <4 x bfloat>",
                     f"  store <4 x bfloat> %{p}_outb, <4 x bfloat> addrspace(1)* %{p}_yvp, align 8",
                 ]
-            else:
-                lines += [
-                    f"  %{p}_outb = fptrunc <4 x float> %{p}_val to <4 x bfloat>",
-                    f"  store <4 x bfloat> %{p}_outb, <4 x bfloat> addrspace(1)* %{p}_yvp, align 8",
-                ]
-            epi_chunks.append("\n".join(lines))
-        epi_ir = "\n".join(epi_chunks)
+                epi_chunks.append("\n".join(lines))
+            epi_ir = "\n".join(epi_chunks)
+
+        ld_sc_ir = (
+            f"  %lt_sx = icmp ult i32 %tid, %s_rows\n"
+            f"  br i1 %lt_sx, label %ld_sx_b, label %chk_sw_b\n"
+            f"ld_sx_b:\n"
+            f"  %ri = add i32 %row0, %tid\n"
+            f"  %riz = zext i32 %ri to i64\n"
+            f"  %sxp0 = getelementptr inbounds float, float addrspace(1)* %SX, i64 %riz\n"
+            f"  %sxv0 = load float, float addrspace(1)* %sxp0, align 4\n"
+            f"  %tz0 = zext i32 %tid to i64\n"
+            f"  %smsxp = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sx}, i64 0, i64 %tz0\n"
+            f"  store float %sxv0, float addrspace(3)* %smsxp, align 4\n"
+            f"  br label %chk_sw_b\n"
+            f"chk_sw_b:\n"
+            f"  %lt_sw = icmp ult i32 %tid, %s_cols\n"
+            f"  br i1 %lt_sw, label %ld_sw_b, label %do_mm\n"
+            f"ld_sw_b:\n"
+            f"  %ci0 = add i32 %col0, %tid\n"
+            f"  %ciz = zext i32 %ci0 to i64\n"
+            f"  %swp0 = getelementptr inbounds float, float addrspace(1)* %SW, i64 %ciz\n"
+            f"  %swv0 = load float, float addrspace(1)* %swp0, align 4\n"
+            f"  %tz1 = zext i32 %tid to i64\n"
+            f"  %smswp = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sw}, i64 0, i64 %tz1\n"
+            f"  store float %swv0, float addrspace(3)* %smswp, align 4\n"
+            f"  br label %do_mm"
+            if pred
+            else f"  %lt32 = icmp ult i32 %tid, 32\n"
+            f"  br i1 %lt32, label %ld_sc, label %do_mm\n"
+            f"ld_sc:\n"
+            f"  %ri = add i32 %row0, %tid\n"
+            f"  %riz = zext i32 %ri to i64\n"
+            f"  %sxp0 = getelementptr inbounds float, float addrspace(1)* %SX, i64 %riz\n"
+            f"  %sxv0 = load float, float addrspace(1)* %sxp0, align 4\n"
+            f"  %tz = zext i32 %tid to i64\n"
+            f"  %smsxp = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sx}, i64 0, i64 %tz\n"
+            f"  store float %sxv0, float addrspace(3)* %smsxp, align 4\n"
+            f"  %ci0 = add i32 %col0, %tid\n"
+            f"  %ciz = zext i32 %ci0 to i64\n"
+            f"  %swp0 = getelementptr inbounds float, float addrspace(1)* %SW, i64 %ciz\n"
+            f"  %swv0 = load float, float addrspace(1)* %swp0, align 4\n"
+            f"  %smswp = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sw}, i64 0, i64 %tz\n"
+            f"  store float %swv0, float addrspace(3)* %smswp, align 4\n"
+            f"  br label %do_mm"
+        )
 
         ir = f"""
 {desc_g} = internal constant %"struct.mpp::tensor_ops::matmul2d_descriptor" {{ i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0 }}
@@ -533,11 +712,11 @@ do_store:
 
 define internal i64 {sz_c}() local_unnamed_addr #2 {{
   %sg = tail call i32 @air.get_simdgroup_size.i32() #11
-  %r = tail call i64 @__tensorops_impl_matmul2d_op_cooperative_tensor_data_size(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i32 noundef {dt_i8}, i32 noundef {dt_i8}, i32 noundef {dt_i32}, i32 noundef %sg) #12
+  %r = tail call i64 @__tensorops_impl_matmul2d_op_cooperative_tensor_data_size(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i32 noundef {dt_i8}, i32 noundef {dt_b}, i32 noundef {dt_i32}, i32 noundef %sg) #12
   ret i64 %r
 }}
 
-define void @{name}(i8 addrspace(1)* noundef "air-buffer-no-alias" %X, i8 addrspace(1)* noundef "air-buffer-no-alias" %W, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SX, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SW, bfloat addrspace(1)* noundef "air-buffer-no-alias" %Y, i32 noundef %tid, <2 x i32> noundef %group) local_unnamed_addr #0 {{
+define void @{name}(i8 addrspace(1)* noundef "air-buffer-no-alias" %X, i8 addrspace(1)* noundef "air-buffer-no-alias" %W, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SX, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SW, bfloat addrspace(1)* noundef "air-buffer-no-alias" %Y{sc_arg}, i32 noundef %tid, <2 x i32> noundef %group) local_unnamed_addr #0 {{
 entry:
   %coord = alloca [2 x i32], align 4
   %extA = alloca [2 x i32], align 4
@@ -550,30 +729,14 @@ entry:
   %tB_raw = alloca i8, i64 %tsz, align 8
   %csz = tail call i64 {sz_c}() #9
   %c_raw = alloca i8, i64 %csz, align 4
-
+{sc_load}
   %gx = extractelement <2 x i32> %group, i64 0
   %row0 = shl i32 %gx, 5
   %gy = extractelement <2 x i32> %group, i64 1
   %col0 = shl i32 %gy, 5
   %sg = lshr i32 %tid, 5
-
-  %lt32 = icmp ult i32 %tid, 32
-  br i1 %lt32, label %ld_sc, label %do_mm
-ld_sc:
-  %ri = add i32 %row0, %tid
-  %riz = zext i32 %ri to i64
-  %sxp0 = getelementptr inbounds float, float addrspace(1)* %SX, i64 %riz
-  %sxv0 = load float, float addrspace(1)* %sxp0, align 4
-  %tz = zext i32 %tid to i64
-  %smsxp = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sx}, i64 0, i64 %tz
-  store float %sxv0, float addrspace(3)* %smsxp, align 4
-  %ci0 = add i32 %col0, %tid
-  %ciz = zext i32 %ci0 to i64
-  %swp0 = getelementptr inbounds float, float addrspace(1)* %SW, i64 %ciz
-  %swv0 = load float, float addrspace(1)* %swp0, align 4
-  %smswp = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sw}, i64 0, i64 %tz
-  store float %swv0, float addrspace(3)* %smswp, align 4
-  br label %do_mm
+{clamp_ext}
+{ld_sc_ir}
 
 do_mm:
   %sg64 = zext i32 %sg to i64
@@ -586,7 +749,7 @@ do_mm:
   %eA0 = getelementptr inbounds [2 x i32], [2 x i32]* %extA, i64 0, i64 0
   %eA1 = getelementptr inbounds [2 x i32], [2 x i32]* %extA, i64 0, i64 1
   store i32 {k_part}, i32* %eA0, align 4
-  store i32 32, i32* %eA1, align 4
+  store i32 {ext_m_val}, i32* %eA1, align 4
   %sA0 = getelementptr inbounds [2 x i32], [2 x i32]* %strA, i64 0, i64 0
   %sA1 = getelementptr inbounds [2 x i32], [2 x i32]* %strA, i64 0, i64 1
   store i32 1, i32* %sA0, align 4
@@ -596,34 +759,35 @@ do_mm:
   call void @air.init_strided_private_tensor.i32.global(%struct._tensor_t* nocapture nonnull writeonly %tA, i16 2, i8 addrspace(1)* readnone %x_ptr, i8* nocapture nonnull readonly %eA_p, i8* nocapture nonnull readonly %sA_p, i8 {tc_i8}) #10
 
   %col0_64 = zext i32 %col0 to i64
-  %w_row = mul nuw i64 %col0_64, {K}
-  %w_off = add nuw i64 %w_row, %k_off
+  %wk_off = mul nuw i64 %sg64, {w_k_part_bytes}
+  %w_row = mul nuw i64 %col0_64, {w_row_bytes}
+  %w_off = add nuw i64 %w_row, %wk_off
   %w_ptr = getelementptr inbounds i8, i8 addrspace(1)* %W, i64 %w_off
   %tB = bitcast i8* %tB_raw to %struct._tensor_t*
   %eB0 = getelementptr inbounds [2 x i32], [2 x i32]* %extB, i64 0, i64 0
   %eB1 = getelementptr inbounds [2 x i32], [2 x i32]* %extB, i64 0, i64 1
   store i32 {k_part}, i32* %eB0, align 4
-  store i32 32, i32* %eB1, align 4
+  store i32 {ext_n_val}, i32* %eB1, align 4
   %sB0 = getelementptr inbounds [2 x i32], [2 x i32]* %strB, i64 0, i64 0
   %sB1 = getelementptr inbounds [2 x i32], [2 x i32]* %strB, i64 0, i64 1
   store i32 1, i32* %sB0, align 4
   store i32 {K}, i32* %sB1, align 4
   %eB_p = bitcast [2 x i32]* %extB to i8*
   %sB_p = bitcast [2 x i32]* %strB to i8*
-  call void @air.init_strided_private_tensor.i32.global(%struct._tensor_t* nocapture nonnull writeonly %tB, i16 2, i8 addrspace(1)* readnone %w_ptr, i8* nocapture nonnull readonly %eB_p, i8* nocapture nonnull readonly %sB_p, i8 {tc_i8}) #10
+  call void @air.init_strided_private_tensor.i32.global(%struct._tensor_t* nocapture nonnull writeonly %tB, i16 2, i8 addrspace(1)* readnone %w_ptr, i8* nocapture nonnull readonly %eB_p, i8* nocapture nonnull readonly %sB_p, i8 {tc_b}) #10
 
   %sgsz = tail call i32 @air.get_simdgroup_size.i32() #11
-  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i32 noundef {dt_i8}, i32 noundef {dt_i8}, i32 noundef {dt_i32}, i32 noundef %sgsz) #12
+  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i32 noundef {dt_i8}, i32 noundef {dt_b}, i32 noundef {dt_i32}, i32 noundef %sgsz) #12
   %desc_i8 = bitcast %"struct.mpp::tensor_ops::matmul2d_descriptor"* %desc to i8*
   call void @llvm.memcpy.p0i8.p0i8.i64(i8* noundef nonnull align 4 dereferenceable(20) %desc_i8, i8* noundef nonnull align 4 dereferenceable(20) bitcast (%"struct.mpp::tensor_ops::matmul2d_descriptor"* {desc_g} to i8*), i64 20, i1 false) #9
-  %c_base = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext -1, i32 noundef {dt_i8}, i32 noundef {dt_i8}, i32 noundef {dt_i32}) #12
-  call void @__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_dv_i8_i32_v2(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20) %desc, i8* noundef nonnull %tA_raw, i32 noundef 2, i32 noundef 0, i32 noundef 0, i32 noundef 0, i32 noundef -1, i32 noundef -1, i8* noundef nonnull %tB_raw, i32 noundef 2, i32 noundef 0, i32 noundef 0, i32 noundef 0, i32 noundef -1, i32 noundef -1, i8* noundef %c_base, i32 noundef %sgsz) #12
+  %c_base = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext -1, i32 noundef {dt_i8}, i32 noundef {dt_b}, i32 noundef {dt_i32}) #12
+  call void {op_run}(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20) %desc, i8* noundef nonnull %tA_raw, i32 noundef 2, i32 noundef 0, i32 noundef 0, i32 noundef 0, i32 noundef -1, i32 noundef -1, i8* noundef nonnull %tB_raw, i32 noundef 2, i32 noundef 0, i32 noundef 0, i32 noundef 0, i32 noundef -1, i32 noundef -1, i8* noundef %c_base, i32 noundef %sgsz) #12
 
   %sg_base = shl nuw i32 %sg, 10
   %coord_i8 = bitcast [2 x i32]* %coord to i8*
   %coord_0 = getelementptr inbounds [2 x i32], [2 x i32]* %coord, i64 0, i64 0
   %coord_1 = getelementptr inbounds [2 x i32], [2 x i32]* %coord, i64 0, i64 1
-  %num_el = call zeroext i16 @__tensorops_impl_matmul2d_op_cooperative_tensor_num_elements(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i32 noundef {dt_i8}, i32 noundef {dt_i8}, i32 noundef %sgsz) #12
+  %num_el = call zeroext i16 @__tensorops_impl_matmul2d_op_cooperative_tensor_num_elements(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i32 noundef {dt_i8}, i32 noundef {dt_b}, i32 noundef %sgsz) #12
   br label %sc_hdr
 
 sc_hdr:
@@ -632,14 +796,14 @@ sc_hdr:
   br i1 %done, label %reduce, label %sc_body
 
 sc_body:
-  %val_ok = call zeroext i1 @__tensorops_impl_matmul2d_op_cooperative_tensor_is_valid_element(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i32 noundef {dt_i8}, i32 noundef {dt_i8}, i32 noundef {dt_i32}, i32 noundef %sgsz) #12
+  %val_ok = call zeroext i1 @__tensorops_impl_matmul2d_op_cooperative_tensor_is_valid_element(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i32 noundef {dt_i8}, i32 noundef {dt_b}, i32 noundef {dt_i32}, i32 noundef %sgsz) #12
   br i1 %val_ok, label %sc_valid, label %sc_latch
 
 sc_valid:
-  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_get_coordinate(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i8* noundef nonnull %coord_i8, i32 noundef {dt_i32}, i32 noundef %sgsz, i32 noundef {dt_i8}, i32 noundef {dt_i8}, i32 noundef {dt_i32}) #12
+  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_get_coordinate(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i8* noundef nonnull %coord_i8, i32 noundef {dt_i32}, i32 noundef %sgsz, i32 noundef {dt_i8}, i32 noundef {dt_b}, i32 noundef {dt_i32}) #12
   %lc = load i32, i32* %coord_0, align 4
   %lr = load i32, i32* %coord_1, align 4
-  %cp = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i32 noundef {dt_i8}, i32 noundef {dt_i8}, i32 noundef {dt_i32}) #12
+  %cp = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i32 noundef {dt_i8}, i32 noundef {dt_b}, i32 noundef {dt_i32}) #12
   %cp_i = bitcast i8* %cp to i32*
   %ci = load i32, i32* %cp_i, align 4
   %lr_sh5 = shl nuw i32 %lr, 5
@@ -673,7 +837,7 @@ reduce:
   ret void
 }}
 """
-        return self._register(AirKernelSpec(name, "gemm_i8", 128), ir)
+        return self._register(AirKernelSpec(name, kind, 128), ir)
 
     # ------------------------------------------------------------------
     # 2. Double-buffered 64x64 1-SG INT4@INT8 & INT6@INT8 (inlined SSA)
@@ -1082,9 +1246,13 @@ do_store:
         nsg: int = 4,
         *,
         accum_out: bool = False,
+        M_exact: Optional[int] = None,
+        has_softcap: bool = False,
     ) -> AirKernelSpec:
+        kind = "gemm_bf16_sc" if has_softcap else "gemm_bf16"
         if name in self._seen:
-            return AirKernelSpec(name, "gemm_bf16", nsg * 32)
+            return AirKernelSpec(name, kind, nsg * 32)
+        pred = M_exact is not None and ((M_exact % BM) != 0 or (N % BN) != 0)
         dt_f32 = self.cap.dtype_codes["f32"]
         dt_bf16 = self.cap.dtype_codes["bf16"]
         tc_bf16 = self.cap.tensor_dtype_codes["bf16"]
@@ -1093,6 +1261,20 @@ do_store:
         bm_shift = _log2_exact(BM)
         bn_shift = _log2_exact(BN)
         desc_g, sz_c, sz_d = f"@{name}_desc", f"@{name}_szc", f"@{name}_szd"
+        ext_m_val = "%s_rows" if pred else str(BM)
+        ext_n_val = "%s_cols" if pred else str(BN)
+        sc_arg = ', float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %SC' if has_softcap else ""
+        sc_load = "  %sc_val = load float, float addrspace(2)* %SC, align 4\n" if has_softcap else ""
+        clamp_ext = (
+            f"  %rem_m = sub i32 {M_exact}, %row0\n"
+            f"  %lt_rm = icmp ult i32 %rem_m, {BM}\n"
+            f"  %s_rows = select i1 %lt_rm, i32 %rem_m, i32 {BM}\n"
+            f"  %rem_n = sub i32 {N}, %col0\n"
+            f"  %lt_rn = icmp ult i32 %rem_n, {BN}\n"
+            f"  %s_cols = select i1 %lt_rn, i32 %rem_n, i32 {BN}\n"
+            if pred
+            else ""
+        )
 
         tY_init = f"""
   %y_row = mul nuw i64 %row0_64, {N}
@@ -1102,8 +1284,8 @@ do_store:
   %tY = bitcast i8* %tY_raw to %struct._tensor_t*
   %eY0 = getelementptr inbounds [2 x i32], [2 x i32]* %extY, i64 0, i64 0
   %eY1 = getelementptr inbounds [2 x i32], [2 x i32]* %extY, i64 0, i64 1
-  store i32 {BN}, i32* %eY0, align 4
-  store i32 {BM}, i32* %eY1, align 4
+  store i32 {ext_n_val}, i32* %eY0, align 4
+  store i32 {ext_m_val}, i32* %eY1, align 4
   %sY0 = getelementptr inbounds [2 x i32], [2 x i32]* %strY, i64 0, i64 0
   %sY1 = getelementptr inbounds [2 x i32], [2 x i32]* %strY, i64 0, i64 1
   store i32 1, i32* %sY0, align 4
@@ -1112,6 +1294,13 @@ do_store:
   %sY_p = bitcast [2 x i32]* %strY to i8*
   call void @air.init_strided_private_tensor.i32.global(%struct._tensor_t* nocapture nonnull writeonly %tY, i16 2, i8 addrspace(1)* readnone %y_i8, i8* nocapture nonnull readonly %eY_p, i8* nocapture nonnull readonly %sY_p, i8 {tc_bf16}) #10
 """
+        sc_epi = (
+            "  %sc_d = fdiv fast float %pre_f, %sc_val\n"
+            "  %sc_t = call fast float @air.fast_tanh.f32(float %sc_d) #11\n"
+            "  %fin_f = fmul fast float %sc_t, %sc_val\n"
+            if has_softcap
+            else "  %fin_f = fadd fast float %pre_f, 0.000000e+00\n"
+        )
         if accum_out:
             accum_load = (
                 tY_init
@@ -1122,15 +1311,16 @@ do_store:
   %dp_b = bitcast i8* %dp to bfloat*
   %old_bf = load bfloat, bfloat* %dp_b, align 2
   %old_f = fpext bfloat %old_bf to float
-  %out_f = fadd fast float %old_f, %cf
-  %bf = fptrunc float %out_f to bfloat
+  %pre_f = fadd fast float %old_f, %cf
+{sc_epi}  %bf = fptrunc float %fin_f to bfloat
   store bfloat %bf, bfloat* %dp_b, align 2
 """
             store_init = ""
         else:
             accum_load = ""
             accum_body = f"""
-  %bf = fptrunc float %cf to bfloat
+  %pre_f = fadd fast float %cf, 0.000000e+00
+{sc_epi}  %bf = fptrunc float %fin_f to bfloat
   %dp = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 noundef 2, i32 {BM}, i32 {BN}, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %d_raw, i16 noundef zeroext %i, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}) #12
   %dp_b = bitcast i8* %dp to bfloat*
   store bfloat %bf, bfloat* %dp_b, align 2
@@ -1152,7 +1342,7 @@ define internal i64 {sz_d}() local_unnamed_addr #2 {{
   ret i64 %r
 }}
 
-define void @{name}(bfloat addrspace(1)* noundef "air-buffer-no-alias" %X, bfloat addrspace(1)* noundef "air-buffer-no-alias" %W, bfloat addrspace(1)* noundef "air-buffer-no-alias" %Y, <2 x i32> noundef %group) local_unnamed_addr #0 {{
+define void @{name}(bfloat addrspace(1)* noundef "air-buffer-no-alias" %X, bfloat addrspace(1)* noundef "air-buffer-no-alias" %W, bfloat addrspace(1)* noundef "air-buffer-no-alias" %Y{sc_arg}, <2 x i32> noundef %group) local_unnamed_addr #0 {{
 entry:
   %extA = alloca [2 x i32], align 4
   %strA = alloca [2 x i32], align 4
@@ -1169,14 +1359,14 @@ entry:
   %c_raw = alloca i8, i64 %csz, align 4
   %dsz = tail call i64 {sz_d}() #9
   %d_raw = alloca i8, i64 %dsz, align 2
-
+{sc_load}
   %gx = extractelement <2 x i32> %group, i64 0
   %row0 = shl i32 %gx, {bm_shift}
   %gy = extractelement <2 x i32> %group, i64 1
   %col0 = shl i32 %gy, {bn_shift}
   %row0_64 = zext i32 %row0 to i64
   %col0_64 = zext i32 %col0 to i64
-
+{clamp_ext}
   %x_off = mul nuw i64 %row0_64, {K}
   %x_ptr = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %x_off
   %x_i8 = bitcast bfloat addrspace(1)* %x_ptr to i8 addrspace(1)*
@@ -1184,7 +1374,7 @@ entry:
   %eA0 = getelementptr inbounds [2 x i32], [2 x i32]* %extA, i64 0, i64 0
   %eA1 = getelementptr inbounds [2 x i32], [2 x i32]* %extA, i64 0, i64 1
   store i32 {K}, i32* %eA0, align 4
-  store i32 {BM}, i32* %eA1, align 4
+  store i32 {ext_m_val}, i32* %eA1, align 4
   %sA0 = getelementptr inbounds [2 x i32], [2 x i32]* %strA, i64 0, i64 0
   %sA1 = getelementptr inbounds [2 x i32], [2 x i32]* %strA, i64 0, i64 1
   store i32 1, i32* %sA0, align 4
@@ -1200,7 +1390,7 @@ entry:
   %eB0 = getelementptr inbounds [2 x i32], [2 x i32]* %extB, i64 0, i64 0
   %eB1 = getelementptr inbounds [2 x i32], [2 x i32]* %extB, i64 0, i64 1
   store i32 {K}, i32* %eB0, align 4
-  store i32 {BN}, i32* %eB1, align 4
+  store i32 {ext_n_val}, i32* %eB1, align 4
   %sB0 = getelementptr inbounds [2 x i32], [2 x i32]* %strB, i64 0, i64 0
   %sB1 = getelementptr inbounds [2 x i32], [2 x i32]* %strB, i64 0, i64 1
   store i32 1, i32* %sB0, align 4
@@ -1248,7 +1438,290 @@ do_store:
   ret void
 }}
 """
-        return self._register(AirKernelSpec(name, "gemm_bf16", nsg * 32), ir)
+        return self._register(AirKernelSpec(name, kind, nsg * 32), ir)
+
+    # ------------------------------------------------------------------
+    # 3b. 4-SG Contiguous-Quarter-K 32x32 Dense BF16 NAX GEMM
+    # ------------------------------------------------------------------
+    def add_bf16_ks4_32x32_gemm(
+        self,
+        name: str,
+        K: int,
+        N: int,
+        *,
+        accum_out: bool = False,
+        M_exact: Optional[int] = None,
+        has_softcap: bool = False,
+    ) -> AirKernelSpec:
+        kind = "gemm_bf16_ks4_sc" if has_softcap else "gemm_bf16_ks4"
+        if name in self._seen:
+            return AirKernelSpec(name, kind, 128)
+        pred = M_exact is not None and ((M_exact % 32) != 0 or (N % 32) != 0)
+        k_part = K // 4
+        dt_f32 = self.cap.dtype_codes["f32"]
+        dt_bf16 = self.cap.dtype_codes["bf16"]
+        tc_bf16 = self.cap.tensor_dtype_codes["bf16"]
+        bk = 2147483647
+        desc_g, sz_c, sm_red = f"@{name}_desc", f"@{name}_szc", f"@{name}_red"
+        sc_arg = ', float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %SC' if has_softcap else ""
+        sc_load = "  %sc_val = load float, float addrspace(2)* %SC, align 4\n" if has_softcap else ""
+        ext_m_val = "%s_rows" if pred else "32"
+        ext_n_val = "%s_cols" if pred else "32"
+        clamp_ext = (
+            f"  %rem_m = sub i32 {M_exact}, %row0\n"
+            f"  %lt_rm = icmp ult i32 %rem_m, 32\n"
+            f"  %s_rows = select i1 %lt_rm, i32 %rem_m, i32 32\n"
+            f"  %rem_n = sub i32 {N}, %col0\n"
+            f"  %lt_rn = icmp ult i32 %rem_n, 32\n"
+            f"  %s_cols = select i1 %lt_rn, i32 %rem_n, i32 32\n"
+            if pred
+            else ""
+        )
+        if pred:
+            epi_lines = [
+                f"  %row_ok = icmp ult i32 %rg, {M_exact}",
+                f"  br i1 %row_ok, label %epi_row, label %epi_done",
+                f"epi_row:",
+            ]
+            for j in range(8):
+                p = f"e{j}"
+                epi_lines += [
+                    f"  %{p}_lc = add nuw i32 %col_base, {j}",
+                    f"  %{p}_cg = add nuw i32 %col0, %{p}_lc",
+                    f"  %{p}_cok = icmp ult i32 %{p}_cg, {N}",
+                    f"  br i1 %{p}_cok, label %{p}_do, label %{p}_nx",
+                    f"{p}_do:",
+                    f"  %{p}_idx = or i32 %r_sh5, %{p}_lc",
+                    f"  %{p}_i0 = zext i32 %{p}_idx to i64",
+                    f"  %{p}_i1 = add nuw i64 %{p}_i0, 1024",
+                    f"  %{p}_i2 = add nuw i64 %{p}_i0, 2048",
+                    f"  %{p}_i3 = add nuw i64 %{p}_i0, 3072",
+                    f"  %{p}_p0 = getelementptr inbounds [4096 x float], [4096 x float] addrspace(3)* {sm_red}, i64 0, i64 %{p}_i0",
+                    f"  %{p}_p1 = getelementptr inbounds [4096 x float], [4096 x float] addrspace(3)* {sm_red}, i64 0, i64 %{p}_i1",
+                    f"  %{p}_p2 = getelementptr inbounds [4096 x float], [4096 x float] addrspace(3)* {sm_red}, i64 0, i64 %{p}_i2",
+                    f"  %{p}_p3 = getelementptr inbounds [4096 x float], [4096 x float] addrspace(3)* {sm_red}, i64 0, i64 %{p}_i3",
+                    f"  %{p}_v0 = load float, float addrspace(3)* %{p}_p0, align 4",
+                    f"  %{p}_v1 = load float, float addrspace(3)* %{p}_p1, align 4",
+                    f"  %{p}_v2 = load float, float addrspace(3)* %{p}_p2, align 4",
+                    f"  %{p}_v3 = load float, float addrspace(3)* %{p}_p3, align 4",
+                    f"  %{p}_s01 = fadd fast float %{p}_v0, %{p}_v1",
+                    f"  %{p}_s23 = fadd fast float %{p}_v2, %{p}_v3",
+                    f"  %{p}_val = fadd fast float %{p}_s01, %{p}_s23",
+                    f"  %{p}_lc64 = zext i32 %{p}_lc to i64",
+                    f"  %{p}_yoff = add nuw i64 %y_rbase, %{p}_lc64",
+                    f"  %{p}_yp = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %{p}_yoff",
+                ]
+                if accum_out:
+                    epi_lines += [
+                        f"  %{p}_ob = load bfloat, bfloat addrspace(1)* %{p}_yp, align 2",
+                        f"  %{p}_of = fpext bfloat %{p}_ob to float",
+                        f"  %{p}_pre = fadd fast float %{p}_of, %{p}_val",
+                    ]
+                else:
+                    epi_lines.append(f"  %{p}_pre = fadd fast float %{p}_val, 0.000000e+00")
+                if has_softcap:
+                    epi_lines += [
+                        f"  %{p}_scd = fdiv fast float %{p}_pre, %sc_val",
+                        f"  %{p}_sct = call fast float @air.fast_tanh.f32(float %{p}_scd) #11",
+                        f"  %{p}_fin = fmul fast float %{p}_sct, %sc_val",
+                    ]
+                else:
+                    epi_lines.append(f"  %{p}_fin = fadd fast float %{p}_pre, 0.000000e+00")
+                epi_lines += [
+                    f"  %{p}_outb = fptrunc float %{p}_fin to bfloat",
+                    f"  store bfloat %{p}_outb, bfloat addrspace(1)* %{p}_yp, align 2",
+                    f"  br label %{p}_nx",
+                    f"{p}_nx:",
+                ]
+            epi_lines += ["  br label %epi_done", "epi_done:"]
+            epi_ir = "\n".join(epi_lines)
+        else:
+            epi_chunks: List[str] = []
+            for ci, off in enumerate((0, 4)):
+                p = f"c{ci}"
+                lines = [
+                    f"  %{p}_col = add nuw i32 %col_base, {off}",
+                    f"  %{p}_e0 = or i32 %r_sh5, %{p}_col",
+                    f"  %{p}_e0_64 = zext i32 %{p}_e0 to i64",
+                    f"  %{p}_e1_64 = add nuw i64 %{p}_e0_64, 1024",
+                    f"  %{p}_e2_64 = add nuw i64 %{p}_e0_64, 2048",
+                    f"  %{p}_e3_64 = add nuw i64 %{p}_e0_64, 3072",
+                    f"  %{p}_p0 = getelementptr inbounds [4096 x float], [4096 x float] addrspace(3)* {sm_red}, i64 0, i64 %{p}_e0_64",
+                    f"  %{p}_p1 = getelementptr inbounds [4096 x float], [4096 x float] addrspace(3)* {sm_red}, i64 0, i64 %{p}_e1_64",
+                    f"  %{p}_p2 = getelementptr inbounds [4096 x float], [4096 x float] addrspace(3)* {sm_red}, i64 0, i64 %{p}_e2_64",
+                    f"  %{p}_p3 = getelementptr inbounds [4096 x float], [4096 x float] addrspace(3)* {sm_red}, i64 0, i64 %{p}_e3_64",
+                    f"  %{p}_vp0 = bitcast float addrspace(3)* %{p}_p0 to <4 x float> addrspace(3)*",
+                    f"  %{p}_vp1 = bitcast float addrspace(3)* %{p}_p1 to <4 x float> addrspace(3)*",
+                    f"  %{p}_vp2 = bitcast float addrspace(3)* %{p}_p2 to <4 x float> addrspace(3)*",
+                    f"  %{p}_vp3 = bitcast float addrspace(3)* %{p}_p3 to <4 x float> addrspace(3)*",
+                    f"  %{p}_v0 = load <4 x float>, <4 x float> addrspace(3)* %{p}_vp0, align 16",
+                    f"  %{p}_v1 = load <4 x float>, <4 x float> addrspace(3)* %{p}_vp1, align 16",
+                    f"  %{p}_v2 = load <4 x float>, <4 x float> addrspace(3)* %{p}_vp2, align 16",
+                    f"  %{p}_v3 = load <4 x float>, <4 x float> addrspace(3)* %{p}_vp3, align 16",
+                    f"  %{p}_s01 = fadd fast <4 x float> %{p}_v0, %{p}_v1",
+                    f"  %{p}_s23 = fadd fast <4 x float> %{p}_v2, %{p}_v3",
+                    f"  %{p}_val = fadd fast <4 x float> %{p}_s01, %{p}_s23",
+                    f"  %{p}_col64 = zext i32 %{p}_col to i64",
+                    f"  %{p}_yoff = add nuw i64 %y_rbase, %{p}_col64",
+                    f"  %{p}_yp = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %{p}_yoff",
+                    f"  %{p}_yvp = bitcast bfloat addrspace(1)* %{p}_yp to <4 x bfloat> addrspace(1)*",
+                ]
+                if accum_out:
+                    lines += [
+                        f"  %{p}_oldb = load <4 x bfloat>, <4 x bfloat> addrspace(1)* %{p}_yvp, align 8",
+                        f"  %{p}_oldf = fpext <4 x bfloat> %{p}_oldb to <4 x float>",
+                        f"  %{p}_pref = fadd fast <4 x float> %{p}_oldf, %{p}_val",
+                    ]
+                else:
+                    lines.append(f"  %{p}_pref = fadd fast <4 x float> %{p}_val, zeroinitializer")
+                if has_softcap:
+                    for k4 in range(4):
+                        lines += [
+                            f"  %{p}_se{k4} = extractelement <4 x float> %{p}_pref, i64 {k4}",
+                            f"  %{p}_sd{k4} = fdiv fast float %{p}_se{k4}, %sc_val",
+                            f"  %{p}_st{k4} = call fast float @air.fast_tanh.f32(float %{p}_sd{k4}) #11",
+                            f"  %{p}_sf{k4} = fmul fast float %{p}_st{k4}, %sc_val",
+                        ]
+                    lines += [
+                        f"  %{p}_sv0 = insertelement <4 x float> undef, float %{p}_sf0, i64 0",
+                        f"  %{p}_sv1 = insertelement <4 x float> %{p}_sv0, float %{p}_sf1, i64 1",
+                        f"  %{p}_sv2 = insertelement <4 x float> %{p}_sv1, float %{p}_sf2, i64 2",
+                        f"  %{p}_finf = insertelement <4 x float> %{p}_sv2, float %{p}_sf3, i64 3",
+                    ]
+                else:
+                    lines.append(f"  %{p}_finf = fadd fast <4 x float> %{p}_pref, zeroinitializer")
+                lines += [
+                    f"  %{p}_outb = fptrunc <4 x float> %{p}_finf to <4 x bfloat>",
+                    f"  store <4 x bfloat> %{p}_outb, <4 x bfloat> addrspace(1)* %{p}_yvp, align 8",
+                ]
+                epi_chunks.append("\n".join(lines))
+            epi_ir = "\n".join(epi_chunks)
+
+        ir = f"""
+{desc_g} = internal constant %"struct.mpp::tensor_ops::matmul2d_descriptor" {{ i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0 }}
+{sm_red} = internal addrspace(3) global [4096 x float] undef, align 16
+
+define internal i64 {sz_c}() local_unnamed_addr #2 {{
+  %sg = tail call i32 @air.get_simdgroup_size.i32() #11
+  %r = tail call i64 @__tensorops_impl_matmul2d_op_cooperative_tensor_data_size(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef {dt_f32}, i32 noundef %sg) #12
+  ret i64 %r
+}}
+
+define void @{name}(bfloat addrspace(1)* noundef "air-buffer-no-alias" %X, bfloat addrspace(1)* noundef "air-buffer-no-alias" %W, bfloat addrspace(1)* noundef "air-buffer-no-alias" %Y{sc_arg}, i32 noundef %tid, <2 x i32> noundef %group) local_unnamed_addr #0 {{
+entry:
+  %coord = alloca [2 x i32], align 4
+  %extA = alloca [2 x i32], align 4
+  %strA = alloca [2 x i32], align 4
+  %extB = alloca [2 x i32], align 4
+  %strB = alloca [2 x i32], align 4
+  %desc = alloca %"struct.mpp::tensor_ops::matmul2d_descriptor", align 4
+  %tsz = tail call i64 @mesh_tensor_size() #9
+  %tA_raw = alloca i8, i64 %tsz, align 8
+  %tB_raw = alloca i8, i64 %tsz, align 8
+  %csz = tail call i64 {sz_c}() #9
+  %c_raw = alloca i8, i64 %csz, align 4
+{sc_load}
+  %gx = extractelement <2 x i32> %group, i64 0
+  %row0 = shl i32 %gx, 5
+  %gy = extractelement <2 x i32> %group, i64 1
+  %col0 = shl i32 %gy, 5
+  %sg = lshr i32 %tid, 5
+{clamp_ext}
+  %sg64 = zext i32 %sg to i64
+  %k_off = mul nuw i64 %sg64, {k_part}
+  %row0_64 = zext i32 %row0 to i64
+  %x_row = mul nuw i64 %row0_64, {K}
+  %x_off = add nuw i64 %x_row, %k_off
+  %x_ptr = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %x_off
+  %x_i8 = bitcast bfloat addrspace(1)* %x_ptr to i8 addrspace(1)*
+  %tA = bitcast i8* %tA_raw to %struct._tensor_t*
+  %eA0 = getelementptr inbounds [2 x i32], [2 x i32]* %extA, i64 0, i64 0
+  %eA1 = getelementptr inbounds [2 x i32], [2 x i32]* %extA, i64 0, i64 1
+  store i32 {k_part}, i32* %eA0, align 4
+  store i32 {ext_m_val}, i32* %eA1, align 4
+  %sA0 = getelementptr inbounds [2 x i32], [2 x i32]* %strA, i64 0, i64 0
+  %sA1 = getelementptr inbounds [2 x i32], [2 x i32]* %strA, i64 0, i64 1
+  store i32 1, i32* %sA0, align 4
+  store i32 {K}, i32* %sA1, align 4
+  %eA_p = bitcast [2 x i32]* %extA to i8*
+  %sA_p = bitcast [2 x i32]* %strA to i8*
+  call void @air.init_strided_private_tensor.i32.global(%struct._tensor_t* nocapture nonnull writeonly %tA, i16 2, i8 addrspace(1)* readnone %x_i8, i8* nocapture nonnull readonly %eA_p, i8* nocapture nonnull readonly %sA_p, i8 {tc_bf16}) #10
+
+  %col0_64 = zext i32 %col0 to i64
+  %w_row = mul nuw i64 %col0_64, {K}
+  %w_off = add nuw i64 %w_row, %k_off
+  %w_ptr = getelementptr inbounds bfloat, bfloat addrspace(1)* %W, i64 %w_off
+  %w_i8 = bitcast bfloat addrspace(1)* %w_ptr to i8 addrspace(1)*
+  %tB = bitcast i8* %tB_raw to %struct._tensor_t*
+  %eB0 = getelementptr inbounds [2 x i32], [2 x i32]* %extB, i64 0, i64 0
+  %eB1 = getelementptr inbounds [2 x i32], [2 x i32]* %extB, i64 0, i64 1
+  store i32 {k_part}, i32* %eB0, align 4
+  store i32 {ext_n_val}, i32* %eB1, align 4
+  %sB0 = getelementptr inbounds [2 x i32], [2 x i32]* %strB, i64 0, i64 0
+  %sB1 = getelementptr inbounds [2 x i32], [2 x i32]* %strB, i64 0, i64 1
+  store i32 1, i32* %sB0, align 4
+  store i32 {K}, i32* %sB1, align 4
+  %eB_p = bitcast [2 x i32]* %extB to i8*
+  %sB_p = bitcast [2 x i32]* %strB to i8*
+  call void @air.init_strided_private_tensor.i32.global(%struct._tensor_t* nocapture nonnull writeonly %tB, i16 2, i8 addrspace(1)* readnone %w_i8, i8* nocapture nonnull readonly %eB_p, i8* nocapture nonnull readonly %sB_p, i8 {tc_bf16}) #10
+
+  %sgsz = tail call i32 @air.get_simdgroup_size.i32() #11
+  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef {dt_f32}, i32 noundef %sgsz) #12
+  %desc_i8 = bitcast %"struct.mpp::tensor_ops::matmul2d_descriptor"* %desc to i8*
+  call void @llvm.memcpy.p0i8.p0i8.i64(i8* noundef nonnull align 4 dereferenceable(20) %desc_i8, i8* noundef nonnull align 4 dereferenceable(20) bitcast (%"struct.mpp::tensor_ops::matmul2d_descriptor"* {desc_g} to i8*), i64 20, i1 false) #9
+  %c_base = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext -1, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef {dt_f32}) #12
+  call void @__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_dv_b16_f32_v2(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20) %desc, i8* noundef nonnull %tA_raw, i32 noundef 2, i32 noundef 0, i32 noundef 0, i32 noundef 0, i32 noundef -1, i32 noundef -1, i8* noundef nonnull %tB_raw, i32 noundef 2, i32 noundef 0, i32 noundef 0, i32 noundef 0, i32 noundef -1, i32 noundef -1, i8* noundef %c_base, i32 noundef %sgsz) #12
+
+  %sg_base = shl nuw i32 %sg, 10
+  %coord_i8 = bitcast [2 x i32]* %coord to i8*
+  %coord_0 = getelementptr inbounds [2 x i32], [2 x i32]* %coord, i64 0, i64 0
+  %coord_1 = getelementptr inbounds [2 x i32], [2 x i32]* %coord, i64 0, i64 1
+  %num_el = call zeroext i16 @__tensorops_impl_matmul2d_op_cooperative_tensor_num_elements(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef %sgsz) #12
+  br label %sc_hdr
+
+sc_hdr:
+  %i = phi i16 [ 0, %entry ], [ %i_next, %sc_latch ]
+  %done = icmp eq i16 %i, %num_el
+  br i1 %done, label %reduce, label %sc_body
+
+sc_body:
+  %val_ok = call zeroext i1 @__tensorops_impl_matmul2d_op_cooperative_tensor_is_valid_element(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef {dt_f32}, i32 noundef %sgsz) #12
+  br i1 %val_ok, label %sc_valid, label %sc_latch
+
+sc_valid:
+  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_get_coordinate(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i8* noundef nonnull %coord_i8, i32 noundef {dt_f32}, i32 noundef %sgsz, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef {dt_f32}) #12
+  %lc = load i32, i32* %coord_0, align 4
+  %lr = load i32, i32* %coord_1, align 4
+  %cp = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 noundef 2, i32 32, i32 32, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %c_raw, i16 noundef zeroext %i, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef {dt_f32}) #12
+  %cp_f = bitcast i8* %cp to float*
+  %cf = load float, float* %cp_f, align 4
+  %lr_sh5 = shl nuw i32 %lr, 5
+  %rc = or i32 %lr_sh5, %lc
+  %ridx = or i32 %sg_base, %rc
+  %ridx64 = zext i32 %ridx to i64
+  %rp = getelementptr inbounds [4096 x float], [4096 x float] addrspace(3)* {sm_red}, i64 0, i64 %ridx64
+  store float %cf, float addrspace(3)* %rp, align 4
+  br label %sc_latch
+
+sc_latch:
+  %i_next = add nuw i16 %i, 1
+  br label %sc_hdr, !llvm.loop !99
+
+reduce:
+  call void @air.wg.barrier(i32 2, i32 1) #15
+  %r_loc = lshr i32 %tid, 2
+  %r_sh5 = shl nuw i32 %r_loc, 5
+  %c_grp = and i32 %tid, 3
+  %col_base = shl nuw i32 %c_grp, 3
+  %rg = add nuw i32 %row0, %r_loc
+  %rg64 = zext i32 %rg to i64
+  %y_row = mul nuw i64 %rg64, {N}
+  %y_rbase = add nuw i64 %y_row, %col0_64
+{epi_ir}
+  ret void
+}}
+"""
+        return self._register(AirKernelSpec(name, kind, 128), ir)
 
     # ------------------------------------------------------------------
     # 4. Double-buffered 64x64 1-SG BF16-DB64 (BLK64_FP16 x INT8/INT6/INT4)
@@ -2505,6 +2978,588 @@ st:
         return self._register(AirKernelSpec(name, "concat_bf16", 256), ir)
 
     # ------------------------------------------------------------------
+    # 12. Small-Batch Decode GEMV (M = 1..8, 4 SGs/TG, 1 col/SG, M-way W reuse)
+    # ------------------------------------------------------------------
+    def add_gemv_i8(
+        self,
+        name: str,
+        atom: int,
+        M: int,
+        K: int,
+        N: int,
+        *,
+        accum_out: bool = False,
+        has_softcap: bool = False,
+    ) -> AirKernelSpec:
+        kind = "gemm_i8_sc" if has_softcap else "gemm_i8"
+        if name in self._seen:
+            return AirKernelSpec(name, kind, 128)
+        n_blks = K // 64
+        is_i4 = (atom == 1)
+        w_row_bytes = (K // 2) if is_i4 else K
+        sc_arg = ', float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %SC' if has_softcap else ""
+        sc_load = "  %sc_val = load float, float addrspace(2)* %SC, align 4\n" if has_softcap else ""
+
+        phi_init = "\n".join(f"  %a{m} = phi float [ 0.000000e+00, %do_work ], [ %a{m}_n, %kloop ]" for m in range(M))
+        if is_i4:
+            ld_w = (
+                f"  %w_off0 = shl nuw i64 %blk64, 5\n"
+                f"  %w_off1 = add nuw i64 %w_off0, %lane64\n"
+                f"  %w_off = add nuw i64 %w_row, %w_off1\n"
+                f"  %wp = getelementptr inbounds i8, i8 addrspace(1)* %W, i64 %w_off\n"
+                f"  %wb = load i8, i8 addrspace(1)* %wp, align 1\n"
+                f"  %wbu = zext i8 %wb to i32\n"
+                f"  %w0_u = and i32 %wbu, 15\n"
+                f"  %w0_i = sub nsw i32 %w0_u, 8\n"
+                f"  %w1_s = lshr i32 %wbu, 4\n"
+                f"  %w1_i = sub nsw i32 %w1_s, 8\n"
+                f"  %w0_f = call fast float @air.convert.f.f32.s.i32(i32 %w0_i) #11\n"
+                f"  %w1_f = call fast float @air.convert.f.f32.s.i32(i32 %w1_i) #11"
+            )
+        else:
+            ld_w = (
+                f"  %w_off = add nuw i64 %w_row, %k_off64\n"
+                f"  %wp0 = getelementptr inbounds i8, i8 addrspace(1)* %W, i64 %w_off\n"
+                f"  %wpv = bitcast i8 addrspace(1)* %wp0 to <2 x i8> addrspace(1)*\n"
+                f"  %wv = load <2 x i8>, <2 x i8> addrspace(1)* %wpv, align 2\n"
+                f"  %w0_b = extractelement <2 x i8> %wv, i64 0\n"
+                f"  %w1_b = extractelement <2 x i8> %wv, i64 1\n"
+                f"  %w0_i = sext i8 %w0_b to i32\n"
+                f"  %w1_i = sext i8 %w1_b to i32\n"
+                f"  %w0_f = call fast float @air.convert.f.f32.s.i32(i32 %w0_i) #11\n"
+                f"  %w1_f = call fast float @air.convert.f.f32.s.i32(i32 %w1_i) #11"
+            )
+
+        acc_lines: List[str] = []
+        for m in range(M):
+            acc_lines += [
+                f"  %x{m}_off = add nuw i64 %k_off64, {m * K}",
+                f"  %x{m}_p = getelementptr inbounds i8, i8 addrspace(1)* %X, i64 %x{m}_off",
+                f"  %x{m}_pv = bitcast i8 addrspace(1)* %x{m}_p to <2 x i8> addrspace(1)*",
+                f"  %x{m}_v = load <2 x i8>, <2 x i8> addrspace(1)* %x{m}_pv, align 2",
+                f"  %x{m}_0b = extractelement <2 x i8> %x{m}_v, i64 0",
+                f"  %x{m}_1b = extractelement <2 x i8> %x{m}_v, i64 1",
+                f"  %x{m}_0i = sext i8 %x{m}_0b to i32",
+                f"  %x{m}_1i = sext i8 %x{m}_1b to i32",
+                f"  %x{m}_0f = call fast float @air.convert.f.f32.s.i32(i32 %x{m}_0i) #11",
+                f"  %x{m}_1f = call fast float @air.convert.f.f32.s.i32(i32 %x{m}_1i) #11",
+                f"  %p{m}_0 = fmul fast float %x{m}_0f, %w0_f",
+                f"  %p{m}_1 = fmul fast float %x{m}_1f, %w1_f",
+                f"  %p{m}_s = fadd fast float %p{m}_0, %p{m}_1",
+                f"  %a{m}_n = fadd fast float %a{m}, %p{m}_s",
+            ]
+        red_lines = [f"  %s{m} = call fast float @air.simd_sum.f32(float %a{m}_n) #15" for m in range(M)]
+        st_lines: List[str] = []
+        for m in range(M):
+            st_lines += [
+                f"  %sx{m}_p = getelementptr inbounds float, float addrspace(1)* %SX, i64 {m}",
+                f"  %sx{m} = load float, float addrspace(1)* %sx{m}_p, align 4",
+                f"  %v{m}_0 = fmul fast float %s{m}, %sx{m}",
+                f"  %v{m}_1 = fmul fast float %v{m}_0, %sw",
+                f"  %y{m}_off = add nuw i64 %col64, {m * N}",
+                f"  %y{m}_p = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y{m}_off",
+            ]
+            if accum_out:
+                st_lines += [
+                    f"  %y{m}_ob = load bfloat, bfloat addrspace(1)* %y{m}_p, align 2",
+                    f"  %y{m}_of = fpext bfloat %y{m}_ob to float",
+                    f"  %v{m}_pre = fadd fast float %y{m}_of, %v{m}_1",
+                ]
+            else:
+                st_lines.append(f"  %v{m}_pre = fadd fast float %v{m}_1, 0.000000e+00")
+            if has_softcap:
+                st_lines += [
+                    f"  %v{m}_sd = fdiv fast float %v{m}_pre, %sc_val",
+                    f"  %v{m}_st = call fast float @air.fast_tanh.f32(float %v{m}_sd) #11",
+                    f"  %v{m}_fin = fmul fast float %v{m}_st, %sc_val",
+                ]
+            else:
+                st_lines.append(f"  %v{m}_fin = fadd fast float %v{m}_pre, 0.000000e+00")
+            st_lines += [
+                f"  %y{m}_b = fptrunc float %v{m}_fin to bfloat",
+                f"  store bfloat %y{m}_b, bfloat addrspace(1)* %y{m}_p, align 2",
+            ]
+
+        ir = f"""
+define void @{name}(i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %X, i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %W, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SX, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SW, bfloat addrspace(1)* nocapture noundef "air-buffer-no-alias" %Y{sc_arg}, i32 noundef %tid, <2 x i32> noundef %group) local_unnamed_addr #0 {{
+entry:
+{sc_load}  %gx = extractelement <2 x i32> %group, i64 0
+  %sg = lshr i32 %tid, 5
+  %lane = and i32 %tid, 31
+  %col0 = shl nuw i32 %gx, 2
+  %col = add nuw i32 %col0, %sg
+  %ok = icmp ult i32 %col, {N}
+  br i1 %ok, label %do_work, label %exit
+do_work:
+  %col64 = zext i32 %col to i64
+  %lane64 = zext i32 %lane to i64
+  %lane2_64 = shl nuw i64 %lane64, 1
+  %w_row = mul nuw i64 %col64, {w_row_bytes}
+  br label %kloop
+kloop:
+  %blk = phi i32 [ 0, %do_work ], [ %blk_n, %kloop ]
+{phi_init}
+  %blk64 = zext i32 %blk to i64
+  %k_blk = shl nuw i64 %blk64, 6
+  %k_off64 = add nuw i64 %k_blk, %lane2_64
+{ld_w}
+{chr(10).join(acc_lines)}
+  %blk_n = add nuw i32 %blk, 1
+  %more = icmp ult i32 %blk_n, {n_blks}
+  br i1 %more, label %kloop, label %finish
+finish:
+{chr(10).join(red_lines)}
+  %is0 = icmp eq i32 %lane, 0
+  br i1 %is0, label %do_st, label %exit
+do_st:
+  %swp = getelementptr inbounds float, float addrspace(1)* %SW, i64 %col64
+  %sw = load float, float addrspace(1)* %swp, align 4
+{chr(10).join(st_lines)}
+  br label %exit
+exit:
+  ret void
+}}
+"""
+        return self._register(AirKernelSpec(name, kind, 128), ir)
+
+    def add_gemv_bf16(
+        self,
+        name: str,
+        M: int,
+        K: int,
+        N: int,
+        *,
+        accum_out: bool = False,
+        has_softcap: bool = False,
+    ) -> AirKernelSpec:
+        kind = "gemm_bf16_ks4_sc" if has_softcap else "gemm_bf16_ks4"
+        if name in self._seen:
+            return AirKernelSpec(name, kind, 128)
+        n_blks = K // 64
+        sc_arg = ', float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %SC' if has_softcap else ""
+        sc_load = "  %sc_val = load float, float addrspace(2)* %SC, align 4\n" if has_softcap else ""
+
+        phi_init = "\n".join(f"  %a{m} = phi float [ 0.000000e+00, %do_work ], [ %a{m}_n, %kloop ]" for m in range(M))
+        acc_lines: List[str] = []
+        for m in range(M):
+            acc_lines += [
+                f"  %x{m}_off = add nuw i64 %k_off64, {m * K}",
+                f"  %x{m}_p = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %x{m}_off",
+                f"  %x{m}_pv = bitcast bfloat addrspace(1)* %x{m}_p to <2 x bfloat> addrspace(1)*",
+                f"  %x{m}_v = load <2 x bfloat>, <2 x bfloat> addrspace(1)* %x{m}_pv, align 4",
+                f"  %x{m}_0b = extractelement <2 x bfloat> %x{m}_v, i64 0",
+                f"  %x{m}_1b = extractelement <2 x bfloat> %x{m}_v, i64 1",
+                f"  %x{m}_0f = fpext bfloat %x{m}_0b to float",
+                f"  %x{m}_1f = fpext bfloat %x{m}_1b to float",
+                f"  %p{m}_0 = fmul fast float %x{m}_0f, %w0_f",
+                f"  %p{m}_1 = fmul fast float %x{m}_1f, %w1_f",
+                f"  %p{m}_s = fadd fast float %p{m}_0, %p{m}_1",
+                f"  %a{m}_n = fadd fast float %a{m}, %p{m}_s",
+            ]
+        red_lines = [f"  %s{m} = call fast float @air.simd_sum.f32(float %a{m}_n) #15" for m in range(M)]
+        st_lines: List[str] = []
+        for m in range(M):
+            st_lines += [
+                f"  %y{m}_off = add nuw i64 %col64, {m * N}",
+                f"  %y{m}_p = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y{m}_off",
+            ]
+            if accum_out:
+                st_lines += [
+                    f"  %y{m}_ob = load bfloat, bfloat addrspace(1)* %y{m}_p, align 2",
+                    f"  %y{m}_of = fpext bfloat %y{m}_ob to float",
+                    f"  %v{m}_pre = fadd fast float %y{m}_of, %s{m}",
+                ]
+            else:
+                st_lines.append(f"  %v{m}_pre = fadd fast float %s{m}, 0.000000e+00")
+            if has_softcap:
+                st_lines += [
+                    f"  %v{m}_sd = fdiv fast float %v{m}_pre, %sc_val",
+                    f"  %v{m}_st = call fast float @air.fast_tanh.f32(float %v{m}_sd) #11",
+                    f"  %v{m}_fin = fmul fast float %v{m}_st, %sc_val",
+                ]
+            else:
+                st_lines.append(f"  %v{m}_fin = fadd fast float %v{m}_pre, 0.000000e+00")
+            st_lines += [
+                f"  %y{m}_b = fptrunc float %v{m}_fin to bfloat",
+                f"  store bfloat %y{m}_b, bfloat addrspace(1)* %y{m}_p, align 2",
+            ]
+
+        ir = f"""
+define void @{name}(bfloat addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %X, bfloat addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %W, bfloat addrspace(1)* nocapture noundef "air-buffer-no-alias" %Y{sc_arg}, i32 noundef %tid, <2 x i32> noundef %group) local_unnamed_addr #0 {{
+entry:
+{sc_load}  %gx = extractelement <2 x i32> %group, i64 0
+  %sg = lshr i32 %tid, 5
+  %lane = and i32 %tid, 31
+  %col0 = shl nuw i32 %gx, 2
+  %col = add nuw i32 %col0, %sg
+  %ok = icmp ult i32 %col, {N}
+  br i1 %ok, label %do_work, label %exit
+do_work:
+  %col64 = zext i32 %col to i64
+  %lane64 = zext i32 %lane to i64
+  %lane2_64 = shl nuw i64 %lane64, 1
+  %w_row = mul nuw i64 %col64, {K}
+  br label %kloop
+kloop:
+  %blk = phi i32 [ 0, %do_work ], [ %blk_n, %kloop ]
+{phi_init}
+  %blk64 = zext i32 %blk to i64
+  %k_blk = shl nuw i64 %blk64, 6
+  %k_off64 = add nuw i64 %k_blk, %lane2_64
+  %w_off = add nuw i64 %w_row, %k_off64
+  %wp = getelementptr inbounds bfloat, bfloat addrspace(1)* %W, i64 %w_off
+  %wpv = bitcast bfloat addrspace(1)* %wp to <2 x bfloat> addrspace(1)*
+  %wv = load <2 x bfloat>, <2 x bfloat> addrspace(1)* %wpv, align 4
+  %w0_b = extractelement <2 x bfloat> %wv, i64 0
+  %w1_b = extractelement <2 x bfloat> %wv, i64 1
+  %w0_f = fpext bfloat %w0_b to float
+  %w1_f = fpext bfloat %w1_b to float
+{chr(10).join(acc_lines)}
+  %blk_n = add nuw i32 %blk, 1
+  %more = icmp ult i32 %blk_n, {n_blks}
+  br i1 %more, label %kloop, label %finish
+finish:
+{chr(10).join(red_lines)}
+  %is0 = icmp eq i32 %lane, 0
+  br i1 %is0, label %do_st, label %exit
+do_st:
+{chr(10).join(st_lines)}
+  br label %exit
+exit:
+  ret void
+}}
+"""
+        return self._register(AirKernelSpec(name, kind, 128), ir)
+
+    def add_gemv_db64(
+        self,
+        name: str,
+        atom: int,
+        M: int,
+        K: int,
+        N: int,
+        *,
+        accum_out: bool = False,
+        has_softcap: bool = False,
+    ) -> AirKernelSpec:
+        kind = "gemm_bf16_db64_sc" if has_softcap else "gemm_bf16_db64"
+        if name in self._seen:
+            return AirKernelSpec(name, kind, 128)
+        n_blks = K // 64
+        is_i4 = (atom == 1)
+        w_row_bytes = (K // 2) if is_i4 else K
+        sc_arg = ', float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %SC' if has_softcap else ""
+        sc_load = "  %sc_val = load float, float addrspace(2)* %SC, align 4\n" if has_softcap else ""
+
+        phi_init = "\n".join(f"  %a{m} = phi float [ 0.000000e+00, %do_work ], [ %a{m}_n, %kloop ]" for m in range(M))
+        if is_i4:
+            ld_w = (
+                f"  %w_off0 = shl nuw i64 %blk64, 5\n"
+                f"  %w_off1 = add nuw i64 %w_off0, %lane64\n"
+                f"  %w_off = add nuw i64 %w_row, %w_off1\n"
+                f"  %wp = getelementptr inbounds i8, i8 addrspace(1)* %W, i64 %w_off\n"
+                f"  %wb = load i8, i8 addrspace(1)* %wp, align 1\n"
+                f"  %wbu = zext i8 %wb to i32\n"
+                f"  %w0_u = and i32 %wbu, 15\n"
+                f"  %w0_i = sub nsw i32 %w0_u, 8\n"
+                f"  %w1_s = lshr i32 %wbu, 4\n"
+                f"  %w1_i = sub nsw i32 %w1_s, 8\n"
+                f"  %w0_r = call fast float @air.convert.f.f32.s.i32(i32 %w0_i) #11\n"
+                f"  %w1_r = call fast float @air.convert.f.f32.s.i32(i32 %w1_i) #11\n"
+                f"  %w0_f = fmul fast float %w0_r, %bsc\n"
+                f"  %w1_f = fmul fast float %w1_r, %bsc"
+            )
+        else:
+            ld_w = (
+                f"  %w_off = add nuw i64 %w_row, %k_off64\n"
+                f"  %wp0 = getelementptr inbounds i8, i8 addrspace(1)* %W, i64 %w_off\n"
+                f"  %wpv = bitcast i8 addrspace(1)* %wp0 to <2 x i8> addrspace(1)*\n"
+                f"  %wv = load <2 x i8>, <2 x i8> addrspace(1)* %wpv, align 2\n"
+                f"  %w0_b = extractelement <2 x i8> %wv, i64 0\n"
+                f"  %w1_b = extractelement <2 x i8> %wv, i64 1\n"
+                f"  %w0_i = sext i8 %w0_b to i32\n"
+                f"  %w1_i = sext i8 %w1_b to i32\n"
+                f"  %w0_r = call fast float @air.convert.f.f32.s.i32(i32 %w0_i) #11\n"
+                f"  %w1_r = call fast float @air.convert.f.f32.s.i32(i32 %w1_i) #11\n"
+                f"  %w0_f = fmul fast float %w0_r, %bsc\n"
+                f"  %w1_f = fmul fast float %w1_r, %bsc"
+            )
+
+        acc_lines: List[str] = []
+        for m in range(M):
+            acc_lines += [
+                f"  %x{m}_off = add nuw i64 %k_off64, {m * K}",
+                f"  %x{m}_p = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %x{m}_off",
+                f"  %x{m}_pv = bitcast bfloat addrspace(1)* %x{m}_p to <2 x bfloat> addrspace(1)*",
+                f"  %x{m}_v = load <2 x bfloat>, <2 x bfloat> addrspace(1)* %x{m}_pv, align 4",
+                f"  %x{m}_0b = extractelement <2 x bfloat> %x{m}_v, i64 0",
+                f"  %x{m}_1b = extractelement <2 x bfloat> %x{m}_v, i64 1",
+                f"  %x{m}_0f = fpext bfloat %x{m}_0b to float",
+                f"  %x{m}_1f = fpext bfloat %x{m}_1b to float",
+                f"  %p{m}_0 = fmul fast float %x{m}_0f, %w0_f",
+                f"  %p{m}_1 = fmul fast float %x{m}_1f, %w1_f",
+                f"  %p{m}_s = fadd fast float %p{m}_0, %p{m}_1",
+                f"  %a{m}_n = fadd fast float %a{m}, %p{m}_s",
+            ]
+        red_lines = [f"  %s{m} = call fast float @air.simd_sum.f32(float %a{m}_n) #15" for m in range(M)]
+        st_lines: List[str] = []
+        for m in range(M):
+            st_lines += [
+                f"  %y{m}_off = add nuw i64 %col64, {m * N}",
+                f"  %y{m}_p = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y{m}_off",
+            ]
+            if accum_out:
+                st_lines += [
+                    f"  %y{m}_ob = load bfloat, bfloat addrspace(1)* %y{m}_p, align 2",
+                    f"  %y{m}_of = fpext bfloat %y{m}_ob to float",
+                    f"  %v{m}_pre = fadd fast float %y{m}_of, %s{m}",
+                ]
+            else:
+                st_lines.append(f"  %v{m}_pre = fadd fast float %s{m}, 0.000000e+00")
+            if has_softcap:
+                st_lines += [
+                    f"  %v{m}_sd = fdiv fast float %v{m}_pre, %sc_val",
+                    f"  %v{m}_st = call fast float @air.fast_tanh.f32(float %v{m}_sd) #11",
+                    f"  %v{m}_fin = fmul fast float %v{m}_st, %sc_val",
+                ]
+            else:
+                st_lines.append(f"  %v{m}_fin = fadd fast float %v{m}_pre, 0.000000e+00")
+            st_lines += [
+                f"  %y{m}_b = fptrunc float %v{m}_fin to bfloat",
+                f"  store bfloat %y{m}_b, bfloat addrspace(1)* %y{m}_p, align 2",
+            ]
+
+        ir = f"""
+define void @{name}(bfloat addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %X, i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %W, half addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SW, bfloat addrspace(1)* nocapture noundef "air-buffer-no-alias" %Y{sc_arg}, i32 noundef %tid, <2 x i32> noundef %group) local_unnamed_addr #0 {{
+entry:
+{sc_load}  %gx = extractelement <2 x i32> %group, i64 0
+  %sg = lshr i32 %tid, 5
+  %lane = and i32 %tid, 31
+  %col0 = shl nuw i32 %gx, 2
+  %col = add nuw i32 %col0, %sg
+  %ok = icmp ult i32 %col, {N}
+  br i1 %ok, label %do_work, label %exit
+do_work:
+  %col64 = zext i32 %col to i64
+  %lane64 = zext i32 %lane to i64
+  %lane2_64 = shl nuw i64 %lane64, 1
+  %w_row = mul nuw i64 %col64, {w_row_bytes}
+  %sw_row = mul nuw i64 %col64, {n_blks}
+  br label %kloop
+kloop:
+  %blk = phi i32 [ 0, %do_work ], [ %blk_n, %kloop ]
+{phi_init}
+  %blk64 = zext i32 %blk to i64
+  %sw_idx = add nuw i64 %sw_row, %blk64
+  %swp = getelementptr inbounds half, half addrspace(1)* %SW, i64 %sw_idx
+  %bsch = load half, half addrspace(1)* %swp, align 2
+  %bsc = fpext half %bsch to float
+  %k_blk = shl nuw i64 %blk64, 6
+  %k_off64 = add nuw i64 %k_blk, %lane2_64
+{ld_w}
+{chr(10).join(acc_lines)}
+  %blk_n = add nuw i32 %blk, 1
+  %more = icmp ult i32 %blk_n, {n_blks}
+  br i1 %more, label %kloop, label %finish
+finish:
+{chr(10).join(red_lines)}
+  %is0 = icmp eq i32 %lane, 0
+  br i1 %is0, label %do_st, label %exit
+do_st:
+{chr(10).join(st_lines)}
+  br label %exit
+exit:
+  ret void
+}}
+"""
+        return self._register(AirKernelSpec(name, kind, 128), ir)
+
+    # ------------------------------------------------------------------
+    # 13. Algebraic Sparse Outlier Residual Accumulator (SEL2+INT6/INT4/INT8)
+    #     32-row uniform-broadcast per simdgroup (W_meta read ONCE per 32 rows!)
+    # ------------------------------------------------------------------
+    def add_sel2_accum(
+        self,
+        name: str,
+        x_is_i8: bool,
+        M: int,
+        K: int,
+        N: int,
+        sparse_k: int,
+        sparse_dt: int,
+    ) -> AirKernelSpec:
+        kind = "sel2_i8" if x_is_i8 else "sel2_bf16"
+        if name in self._seen:
+            return AirKernelSpec(name, kind, 128)
+        n_blks = K // 64
+        rec_bytes = sparse_k * 3  # sparse_k * (1B idx + 2B fp16/bf16)
+        val_ty = "half" if sparse_dt == 1 else "bfloat"
+        val_align = 2 if (rec_bytes % 2) == 0 else 1
+
+        step_lines: List[str] = []
+        cur_acc = "%acc"
+        for s in range(sparse_k):
+            p = f"s{s}"
+            val_byte_off = sparse_k + s * 2
+            step_lines += [
+                f"  %{p}_io = add nuw i64 %m_base, {s}",
+                f"  %{p}_ip = getelementptr inbounds i8, i8 addrspace(1)* %WM, i64 %{p}_io",
+                f"  %{p}_ib = load i8, i8 addrspace(1)* %{p}_ip, align 1",
+                f"  %{p}_i64 = zext i8 %{p}_ib to i64",
+                f"  %{p}_k = or i64 %k_blk, %{p}_i64",
+                f"  %{p}_xoff = add nuw i64 %x_row, %{p}_k",
+            ]
+            if x_is_i8:
+                step_lines += [
+                    f"  %{p}_xp = getelementptr inbounds i8, i8 addrspace(1)* %X, i64 %{p}_xoff",
+                    f"  %{p}_xb = load i8, i8 addrspace(1)* %{p}_xp, align 1",
+                    f"  %{p}_xi = sext i8 %{p}_xb to i32",
+                    f"  %{p}_xf = call fast float @air.convert.f.f32.s.i32(i32 %{p}_xi) #11",
+                ]
+            else:
+                step_lines += [
+                    f"  %{p}_xp = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %{p}_xoff",
+                    f"  %{p}_xb = load bfloat, bfloat addrspace(1)* %{p}_xp, align 2",
+                    f"  %{p}_xf = fpext bfloat %{p}_xb to float",
+                ]
+            step_lines += [
+                f"  %{p}_vo = add nuw i64 %m_base, {val_byte_off}",
+                f"  %{p}_vp8 = getelementptr inbounds i8, i8 addrspace(1)* %WM, i64 %{p}_vo",
+                f"  %{p}_vp = bitcast i8 addrspace(1)* %{p}_vp8 to {val_ty} addrspace(1)*",
+                f"  %{p}_vv = load {val_ty}, {val_ty} addrspace(1)* %{p}_vp, align {val_align}",
+                f"  %{p}_vf = fpext {val_ty} %{p}_vv to float",
+                f"  %{p}_pr = fmul fast float %{p}_xf, %{p}_vf",
+                f"  %{p}_an = fadd fast float {cur_acc}, %{p}_pr",
+            ]
+            cur_acc = f"%{p}_an"
+
+        if x_is_i8:
+            sig = 'i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %X, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SX, i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %WM, bfloat addrspace(1)* nocapture noundef "air-buffer-no-alias" %Y, i32 noundef %tid, <2 x i32> noundef %group'
+            scale_acc = (
+                "  %sxp = getelementptr inbounds float, float addrspace(1)* %SX, i64 %row64\n"
+                "  %sx = load float, float addrspace(1)* %sxp, align 4\n"
+                f"  %delta = fmul fast float {cur_acc}, %sx"
+            )
+        else:
+            sig = 'bfloat addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %X, i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %WM, bfloat addrspace(1)* nocapture noundef "air-buffer-no-alias" %Y, i32 noundef %tid, <2 x i32> noundef %group'
+            scale_acc = f"  %delta = fadd fast float {cur_acc}, 0.000000e+00"
+
+        ir = f"""
+define void @{name}({sig}) local_unnamed_addr #0 {{
+entry:
+  %gx = extractelement <2 x i32> %group, i64 0
+  %gy = extractelement <2 x i32> %group, i64 1
+  %sg = lshr i32 %tid, 5
+  %lane = and i32 %tid, 31
+  %r0 = shl nuw i32 %gx, 5
+  %row = add nuw i32 %r0, %lane
+  %c0 = shl nuw i32 %gy, 2
+  %col = add nuw i32 %c0, %sg
+  %r_ok = icmp ult i32 %row, {M}
+  %c_ok = icmp ult i32 %col, {N}
+  %ok = and i1 %r_ok, %c_ok
+  br i1 %ok, label %do_work, label %exit
+do_work:
+  %row64 = zext i32 %row to i64
+  %col64 = zext i32 %col to i64
+  %x_row = mul nuw i64 %row64, {K}
+  %m_row = mul nuw i64 %col64, {n_blks * rec_bytes}
+  br label %bloop
+bloop:
+  %b = phi i32 [ 0, %do_work ], [ %b_n, %bloop ]
+  %acc = phi float [ 0.000000e+00, %do_work ], [ {cur_acc}, %bloop ]
+  %b64 = zext i32 %b to i64
+  %k_blk = shl nuw i64 %b64, 6
+  %m_boff = mul nuw i64 %b64, {rec_bytes}
+  %m_base = add nuw i64 %m_row, %m_boff
+{chr(10).join(step_lines)}
+  %b_n = add nuw i32 %b, 1
+  %more = icmp ult i32 %b_n, {n_blks}
+  br i1 %more, label %bloop, label %finish
+finish:
+{scale_acc}
+  %y_row = mul nuw i64 %row64, {N}
+  %y_off = add nuw i64 %y_row, %col64
+  %yp = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_off
+  %ob = load bfloat, bfloat addrspace(1)* %yp, align 2
+  %of = fpext bfloat %ob to float
+  %nf = fadd fast float %of, %delta
+  %nb = fptrunc float %nf to bfloat
+  store bfloat %nb, bfloat addrspace(1)* %yp, align 2
+  br label %exit
+exit:
+  ret void
+}}
+"""
+        return self._register(AirKernelSpec(name, kind, 128), ir)
+
+    # ------------------------------------------------------------------
+    # 14. Vectorized BF16 Token Embedding (MG_OP_EMBEDDING)
+    # ------------------------------------------------------------------
+    def add_embedding_bf16(self, name: str, D: int) -> AirKernelSpec:
+        if name in self._seen:
+            return AirKernelSpec(name, "embed_bf16", 256)
+        d4 = D // 4
+        ir = f"""
+define void @{name}(i32 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %T, bfloat addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %W, bfloat addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %O, float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %SC, <2 x i32> noundef %gid) local_unnamed_addr #0 {{
+entry:
+  %col = extractelement <2 x i32> %gid, i64 0
+  %row = extractelement <2 x i32> %gid, i64 1
+  %row64 = zext i32 %row to i64
+  %col64 = zext i32 %col to i64
+  %tp = getelementptr inbounds i32, i32 addrspace(1)* %T, i64 %row64
+  %tok = load i32, i32 addrspace(1)* %tp, align 4
+  %tok64 = zext i32 %tok to i64
+  %sc = load float, float addrspace(2)* %SC, align 4
+  %scv0 = insertelement <4 x float> undef, float %sc, i64 0
+  %scv = shufflevector <4 x float> %scv0, <4 x float> undef, <4 x i32> zeroinitializer
+  %Wv = bitcast bfloat addrspace(1)* %W to <4 x bfloat> addrspace(1)*
+  %Ov = bitcast bfloat addrspace(1)* %O to <4 x bfloat> addrspace(1)*
+  %wr = mul nuw i64 %tok64, {d4}
+  %wi = add nuw i64 %wr, %col64
+  %wp = getelementptr inbounds <4 x bfloat>, <4 x bfloat> addrspace(1)* %Wv, i64 %wi
+  %wb = load <4 x bfloat>, <4 x bfloat> addrspace(1)* %wp, align 8
+  %wf = fpext <4 x bfloat> %wb to <4 x float>
+  %of = fmul fast <4 x float> %wf, %scv
+  %ob = fptrunc <4 x float> %of to <4 x bfloat>
+  %or0 = mul nuw i64 %row64, {d4}
+  %oi = add nuw i64 %or0, %col64
+  %op = getelementptr inbounds <4 x bfloat>, <4 x bfloat> addrspace(1)* %Ov, i64 %oi
+  store <4 x bfloat> %ob, <4 x bfloat> addrspace(1)* %op, align 8
+  ret void
+}}
+"""
+        return self._register(AirKernelSpec(name, "embed_bf16", 256), ir)
+
+    @staticmethod
+    def _lower_tensorops_abi_v2_to_v1(body: str) -> str:
+        """Exact mechanical IR lowering pass from macOS 27.0 TensorOps ABI v2 to macOS 26.5 ABI v1."""
+        # 1. load_dv_b16 / store_dv_b16: drop leading role=2 AND drop dtD arg before %nt/%sgsz
+        body = re.sub(
+            r"@__tensorops_impl_matmul2d_op_cooperative_tensor_(load|store)_dv_b16\(i32 noundef 2, ([^)]+?), i32 noundef -?\d+, (i32 noundef %[A-Za-z0-9_]+)\)",
+            r"@__tensorops_impl_matmul2d_op_cooperative_destination_tensor_\1_dv_b16(\2, \3)",
+            body,
+        )
+        # 2. data_size: rename and drop leading role=2
+        body = body.replace(
+            "@__tensorops_impl_matmul2d_op_cooperative_tensor_data_size(i32 noundef 2, ",
+            "@__tensorops_impl_matmul2d_op_cooperative_destination_data_size(",
+        )
+        # 3. Remaining cooperative_tensor_* ops: rename to cooperative_destination_tensor_* and drop role=2
+        body = re.sub(
+            r"@__tensorops_impl_matmul2d_op_cooperative_tensor_(init|num_elements|get_element_pointer|is_valid_element|get_coordinate)\(i32 noundef 2, ",
+            r"@__tensorops_impl_matmul2d_op_cooperative_destination_tensor_\1(",
+            body,
+        )
+        # 4. op_run_cooperative_*_v2 (17 args) -> op_run_cooperative_* (7 args)
+        body = re.sub(
+            r"@__tensorops_impl_matmul2d_op_run_cooperative_([a-z0-9_]+)_v2\(([^,]+), ([^,]+), i32 noundef 2, i32 noundef 0, i32 noundef 0, i32 noundef 0, i32 noundef -?\d+, i32 noundef -?\d+, ([^,]+), i32 noundef 2, i32 noundef 0, i32 noundef 0, i32 noundef 0, i32 noundef -?\d+, i32 noundef -?\d+, ([^,]+), ([^)]+)\)",
+            r"@__tensorops_impl_matmul2d_op_run_cooperative_\1(\2, \3, i32 noundef 2, \4, i32 noundef 2, \5, \6)",
+            body,
+        )
+        return body
+
+    # ------------------------------------------------------------------
     # Assemble complete Apple AIR LLVM IR module text
     # ------------------------------------------------------------------
     def build_ir(self) -> str:
@@ -2512,6 +3567,34 @@ st:
         sdk_maj, sdk_min = c.sdk_version
         air_maj, air_min, air_pat = c.air_version
         mtl_maj, mtl_min, mtl_pat = c.metal_language_version
+
+        if c.abi_version == 1:
+            tensorops_decls = """declare i64 @__tensorops_impl_matmul2d_op_cooperative_destination_data_size(i32, i32, i32, i8, i8, i8, i32, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_cooperative_destination_tensor_init(i32, i32, i32, i8, i8, i8, i32, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare i8* @__tensorops_impl_matmul2d_op_cooperative_destination_tensor_get_element_pointer(i32, i32, i32, i8, i8, i8, i32, i8* noundef, i16 noundef zeroext, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare zeroext i16 @__tensorops_impl_matmul2d_op_cooperative_destination_tensor_num_elements(i32, i32, i32, i8, i8, i8, i32, i8* noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare zeroext i1 @__tensorops_impl_matmul2d_op_cooperative_destination_tensor_is_valid_element(i32, i32, i32, i8, i8, i8, i32, i8* noundef, i16 noundef zeroext, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_cooperative_destination_tensor_get_coordinate(i32, i32, i32, i8, i8, i8, i32, i8* noundef, i16 noundef zeroext, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_cooperative_destination_tensor_load_dv_b16(i32, i32, i32, i8, i8, i8, i32, i8* noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_cooperative_destination_tensor_store_dv_b16(i32, i32, i32, i8, i8, i8, i32, i8* noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_dv_i8_i32(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, i8* noundef, i32 noundef, i8* noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_tg_i8_i32(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, i8* noundef, i32 noundef, i8* noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_dv_b16_f32(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, i8* noundef, i32 noundef, i8* noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_tg_b16_f32(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, i8* noundef, i32 noundef, i8* noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined" """
+        else:
+            tensorops_decls = """declare i64 @__tensorops_impl_matmul2d_op_cooperative_tensor_data_size(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i8* noundef, i16 noundef zeroext, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare zeroext i16 @__tensorops_impl_matmul2d_op_cooperative_tensor_num_elements(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i8* noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare zeroext i1 @__tensorops_impl_matmul2d_op_cooperative_tensor_is_valid_element(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i8* noundef, i16 noundef zeroext, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_cooperative_tensor_get_coordinate(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i8* noundef, i16 noundef zeroext, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_cooperative_tensor_load_dv_b16(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i8* noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_cooperative_tensor_store_dv_b16(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i8* noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_dv_i8_i32_v2(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_dv_i4_i32_v2(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_tg_i8_i32_v2(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_dv_b16_f32_v2(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_tg_b16_f32_v2(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined" """
 
         header = f"""source_filename = "{self.module_name}"
 target datalayout = "{c.datalayout}"
@@ -2539,19 +3622,7 @@ declare void @air.wg.barrier(i32, i32) local_unnamed_addr #15
 declare void @air.init_strided_private_tensor.i32.global(%struct._tensor_t* nocapture writeonly, i16, i8 addrspace(1)* readnone, i8* nocapture readonly, i8* nocapture readonly, i8) local_unnamed_addr #6
 declare void @air.init_strided_private_tensor.i32.local(%struct._tensor_t* nocapture writeonly, i16, i8 addrspace(3)* readnone, i8* nocapture readonly, i8* nocapture readonly, i8) local_unnamed_addr #6
 declare void @air.slice_private_tensor_private_tensor.s.i32(%struct._tensor_t* nocapture writeonly, %struct._tensor_t* nocapture readonly, i16, i8* nocapture readonly, i8* nocapture readonly) local_unnamed_addr #6
-declare i64 @__tensorops_impl_matmul2d_op_cooperative_tensor_data_size(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
-declare void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
-declare i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i8* noundef, i16 noundef zeroext, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
-declare zeroext i16 @__tensorops_impl_matmul2d_op_cooperative_tensor_num_elements(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i8* noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
-declare zeroext i1 @__tensorops_impl_matmul2d_op_cooperative_tensor_is_valid_element(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i8* noundef, i16 noundef zeroext, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
-declare void @__tensorops_impl_matmul2d_op_cooperative_tensor_get_coordinate(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i8* noundef, i16 noundef zeroext, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
-declare void @__tensorops_impl_matmul2d_op_cooperative_tensor_load_dv_b16(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i8* noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
-declare void @__tensorops_impl_matmul2d_op_cooperative_tensor_store_dv_b16(i32 noundef, i32, i32, i32, i8, i8, i8, i32, i8* noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
-declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_dv_i8_i32_v2(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
-declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_dv_i4_i32_v2(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
-declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_tg_i8_i32_v2(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
-declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_dv_b16_f32_v2(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
-declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_tg_b16_f32_v2(%"struct.mpp::tensor_ops::matmul2d_descriptor"* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef, i8* noundef, i32 noundef) local_unnamed_addr #7 section "air.externally_defined"
+{tensorops_decls}
 
 define linkonce_odr hidden i64 @mesh_tensor_size() local_unnamed_addr #2 {{
   %s = tail call i16 @air.get_descriptor_size_tensor(i16 2, i16 4) #11
@@ -2566,13 +3637,45 @@ define linkonce_odr hidden i64 @mesh_tensor_size() local_unnamed_addr #2 {{
                 "void (i8 addrspace(1)*, i8 addrspace(1)*, float addrspace(1)*, float addrspace(1)*, bfloat addrspace(1)*, i32, <2 x i32>)*",
                 "!110",
             ),
+            "gemm_i8_sc": (
+                "void (i8 addrspace(1)*, i8 addrspace(1)*, float addrspace(1)*, float addrspace(1)*, bfloat addrspace(1)*, float addrspace(2)*, i32, <2 x i32>)*",
+                "!121",
+            ),
             "gemm_bf16": (
                 "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, <2 x i32>)*",
                 "!111",
             ),
+            "gemm_bf16_sc": (
+                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, float addrspace(2)*, <2 x i32>)*",
+                "!122",
+            ),
+            "gemm_bf16_ks4": (
+                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, i32, <2 x i32>)*",
+                "!123",
+            ),
+            "gemm_bf16_ks4_sc": (
+                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, float addrspace(2)*, i32, <2 x i32>)*",
+                "!124",
+            ),
             "gemm_bf16_db64": (
                 "void (bfloat addrspace(1)*, i8 addrspace(1)*, half addrspace(1)*, bfloat addrspace(1)*, i32, <2 x i32>)*",
                 "!112",
+            ),
+            "gemm_bf16_db64_sc": (
+                "void (bfloat addrspace(1)*, i8 addrspace(1)*, half addrspace(1)*, bfloat addrspace(1)*, float addrspace(2)*, i32, <2 x i32>)*",
+                "!125",
+            ),
+            "sel2_bf16": (
+                "void (bfloat addrspace(1)*, i8 addrspace(1)*, bfloat addrspace(1)*, i32, <2 x i32>)*",
+                "!126",
+            ),
+            "sel2_i8": (
+                "void (i8 addrspace(1)*, float addrspace(1)*, i8 addrspace(1)*, bfloat addrspace(1)*, i32, <2 x i32>)*",
+                "!127",
+            ),
+            "embed_bf16": (
+                "void (i32 addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, float addrspace(2)*, <2 x i32>)*",
+                "!128",
             ),
             "rms_qi8": (
                 "void (bfloat addrspace(1)*, bfloat addrspace(1)*, i8 addrspace(1)*, float addrspace(1)*, float addrspace(2)*, i32, i32, i32)*",
@@ -2720,9 +3823,38 @@ attributes #15 = {{ convergent nounwind willreturn }}
 
 !120 = !{{!210, !211, !240, !245}}
 !245 = !{{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}}
+
+!121 = !{{!200, !201, !202, !203, !204, !250, !251, !252}}
+!250 = !{{i32 5, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 5, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"SC"}}
+!251 = !{{i32 6, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
+!252 = !{{i32 7, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"group"}}
+
+!122 = !{{!210, !211, !212, !226, !253}}
+!253 = !{{i32 4, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"group"}}
+
+!123 = !{{!210, !211, !212, !254, !255}}
+!254 = !{{i32 3, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
+!255 = !{{i32 4, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"group"}}
+
+!124 = !{{!210, !211, !212, !226, !216, !217}}
+
+!125 = !{{!210, !201, !214, !215, !222, !205, !206}}
+
+!126 = !{{!210, !201, !212, !254, !255}}
+
+!127 = !{{!200, !256, !257, !215, !216, !217}}
+!256 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"SX"}}
+!257 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"WM"}}
+
+!128 = !{{!258, !211, !240, !226, !259}}
+!258 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"T"}}
+!259 = !{{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}}
 """ + "\n".join(k_meta_defs) + "\n"
 
-        return header + "".join(self._bodies) + footer
+        bodies = "".join(self._bodies)
+        if c.abi_version == 1:
+            bodies = self._lower_tensorops_abi_v2_to_v1(bodies)
+        return header + bodies + footer
 
 
 def compile_air_metallib(
@@ -2804,159 +3936,97 @@ def lower_mesh_ir_to_air(
         return None
 
     t0 = time.perf_counter()
+    # Run the IR-level AIR lowering planner (owns tiling, regime, weight bijection & sparse split)
+    nir.PassPlanAirLowering(resolved).run(ir_graph)
+
     mb = AirModuleBuilder(resolved, module_name="mesh_ir_lowered_air")
-    covered = 0
+    op_plans: List[Tuple[int, Any]] = []
     total = len(ir_graph.nodes)
 
-    for nd in ir_graph.nodes:
-        k = int(nd.kind)
-        if k in (nir.MG_OP_WCODEC_LINEAR, nir.MG_OP_WCODEC_LINEAR_PUBLISH):
-            M, N, K = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
-            codec_u = int(nd.u[3])
-            exec_cd = int(nd.u[4])
-            accum_out = int(nd.u[5]) != 0
-            u6 = int(nd.u[6])
-            act_mode = (u6 >> 2) & 3
-            out_dt = (u6 >> 5) & 3
-            softcap = float(nd.f[0]) if nd.f else 0.0
-            if act_mode != 0 or out_dt != 0 or softcap != 0.0 or (K % 64) != 0:
-                continue
-            cd = CodecDescriptor.from_legacy(codec_u, int(nd.attrs.get("antithetic_depth_idx", 0)))
-            if cd.sparse_k != 0:
-                continue
+    def _emit_spec(kernel_name: str, spec: Dict[str, Any]) -> None:
+        sk = spec["kind"]
+        if sk == "gemm_i8_fullk":
+            mb.add_i8_fullk_gemm(
+                kernel_name, spec["K"], spec["N"], spec["BM"], spec["BN"], spec["nsg"],
+                b_is_i4=spec["b_is_i4"], accum_out=spec["accum_out"],
+                M_exact=spec.get("M_exact"), has_softcap=spec.get("has_softcap", False),
+            )
+        elif sk == "gemm_i8_ks4":
+            mb.add_i8_ks4_32x32_gemm(
+                kernel_name, spec["K"], spec["N"],
+                b_is_i4=spec["b_is_i4"], accum_out=spec["accum_out"],
+                M_exact=spec.get("M_exact"), has_softcap=spec.get("has_softcap", False),
+            )
+        elif sk == "gemm_i8_fc64":
+            if spec["atom"] == 2:
+                mb.add_i6_fc64_gemm(kernel_name, spec["K"], spec["N"], accum_out=spec["accum_out"])
+            else:
+                mb.add_i4_fc64_gemm(kernel_name, spec["K"], spec["N"], accum_out=spec["accum_out"])
+        elif sk == "gemm_bf16_fullk":
+            mb.add_bf16_fullk_gemm(
+                kernel_name, spec["K"], spec["N"], spec["BM"], spec["BN"], spec["nsg"],
+                accum_out=spec["accum_out"], M_exact=spec.get("M_exact"),
+                has_softcap=spec.get("has_softcap", False),
+            )
+        elif sk == "gemm_bf16_ks4":
+            mb.add_bf16_ks4_32x32_gemm(
+                kernel_name, spec["K"], spec["N"],
+                accum_out=spec["accum_out"], M_exact=spec.get("M_exact"),
+                has_softcap=spec.get("has_softcap", False),
+            )
+        elif sk == "gemm_bf16_db64":
+            mb.add_bf16_db64_fc64_gemm(
+                kernel_name, spec["atom"], spec["K"], spec["N"], accum_out=spec["accum_out"],
+            )
+        elif sk == "gemv_i8":
+            mb.add_gemv_i8(
+                kernel_name, spec["atom"], spec["M"], spec["K"], spec["N"],
+                accum_out=spec["accum_out"], has_softcap=spec.get("has_softcap", False),
+            )
+        elif sk == "gemv_bf16":
+            mb.add_gemv_bf16(
+                kernel_name, spec["M"], spec["K"], spec["N"],
+                accum_out=spec["accum_out"], has_softcap=spec.get("has_softcap", False),
+            )
+        elif sk == "gemv_db64":
+            mb.add_gemv_db64(
+                kernel_name, spec["atom"], spec["M"], spec["K"], spec["N"],
+                accum_out=spec["accum_out"], has_softcap=spec.get("has_softcap", False),
+            )
+        elif sk == "sel2_accum":
+            mb.add_sel2_accum(
+                kernel_name, spec["x_is_i8"], spec["M"], spec["K"], spec["N"],
+                spec["sparse_k"], spec["sparse_dt"],
+            )
+        elif sk == "rmsnorm_fwht_qi8":
+            mb.add_fused_rmsnorm_fwht64_quant_i8(kernel_name, spec["K"], walsh_row=spec["walsh_row"])
+        elif sk == "rmsnorm_bf16":
+            mb.add_rmsnorm_bf16(kernel_name, spec["K"], fwht=spec["fwht"], walsh_row=spec["walsh_row"])
+        elif sk == "swiglu_qi8":
+            mb.add_fused_swiglu_fwht64_quant_i8(
+                kernel_name, spec["K"], do_rot=spec["do_rot"], walsh_row=spec["walsh_row"],
+            )
+        elif sk == "rot_qi8":
+            mb.add_rot_quant_x_i8(
+                kernel_name, spec["K"], do_rot=spec["do_rot"], walsh_row=spec["walsh_row"],
+            )
+        elif sk == "rot_bf16":
+            mb.add_rot_x_bf16(kernel_name, spec["K"], walsh_row=spec["walsh_row"])
+        elif sk == "ew":
+            mb.add_elementwise(spec["ew_op"], is_f32=spec["is_f32"])
+        elif sk == "concat_2d_bf16":
+            mb.add_concat_2d_bf16(spec["d0"], spec["d1"])
+        elif sk == "embedding_bf16":
+            mb.add_embedding_bf16(kernel_name, spec["D"])
 
-            # INT8@INT8 / INT6@INT8 / INT4@INT8 execution codomain (MG_EXEC_MPP_I8 == 2)
-            if exec_cd in (0, int(nir.ExecCodomain.MPP_I8)) and cd.scale_fmt == ScaleFmt.PER_ROW_FP32 and M >= 32:
-                if cd.atom == AtomId.INT8_SYM:
-                    tgs_64 = (M // 64) * (N // 64)
-                    if tgs_64 < 160 and (M % 32) == 0 and (N % 32) == 0 and (K % 256) == 0:
-                        mb.add_i8_ks4_32x32_gemm(
-                            air_gemm_kernel_name("i8_ks4", 32, 32, K, N, accum_out),
-                            K, N, accum_out=accum_out,
-                        )
-                        covered += 1
-                    else:
-                        bm, bn, nsg = resolved.select_tile("i8", M, N)
-                        if (M % bm) == 0 and (N % bn) == 0:
-                            mb.add_i8_fullk_gemm(
-                                air_gemm_kernel_name("i8", bm, bn, K, N, accum_out),
-                                K, N, bm, bn, nsg, b_is_i4=False, accum_out=accum_out,
-                            )
-                            covered += 1
-                elif cd.atom == AtomId.INT6_SYM and (M % 64) == 0 and (N % 64) == 0 and (K % 128) == 0:
-                    mb.add_i6_fc64_gemm(
-                        air_gemm_kernel_name("i6_fc", 64, 64, K, N, accum_out),
-                        K, N, accum_out=accum_out,
-                    )
-                    covered += 1
-                elif cd.atom == AtomId.INT4_SYM and (M % 64) == 0 and (N % 64) == 0 and (K % 128) == 0:
-                    mb.add_i4_fc64_gemm(
-                        air_gemm_kernel_name("i4_fc", 64, 64, K, N, accum_out),
-                        K, N, accum_out=accum_out,
-                    )
-                    covered += 1
-            # Dense BF16 weight codec
-            elif cd.atom == AtomId.BF16 and M >= 32:
-                bm, bn, nsg = resolved.select_tile("bf16", M, N)
-                if (M % bm) == 0 and (N % bn) == 0:
-                    mb.add_bf16_fullk_gemm(
-                        air_gemm_kernel_name("bf16", bm, bn, K, N, accum_out),
-                        K, N, bm, bn, nsg, accum_out=accum_out,
-                    )
-                    covered += 1
-            # Block-64 FP16-scale BF16 NAX (MG_EXEC_AUTO / MG_EXEC_MPP_F16)
-            elif (
-                cd.scale_fmt == ScaleFmt.BLK64_FP16
-                and cd.atom in (AtomId.INT4_SYM, AtomId.INT6_SYM, AtomId.INT8_SYM)
-                and (M % 64) == 0
-                and (N % 64) == 0
-                and (K % 128) == 0
-            ):
-                mb.add_bf16_db64_fc64_gemm(
-                    air_bf16_db64_kernel_name(int(cd.atom), K, N, accum_out),
-                    int(cd.atom), K, N, accum_out=accum_out,
-                )
-                covered += 1
-
-        elif k in (nir.MG_OP_LINEAR, nir.MG_OP_LINEAR_PUBLISH):
-            M, N, K = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
-            if nd.mg_dtype == nir.MG_DTYPE_BF16 and M >= 32 and (K % 64) == 0:
-                bm, bn, nsg = resolved.select_tile("bf16", M, N)
-                if (M % bm) == 0 and (N % bn) == 0:
-                    mb.add_bf16_fullk_gemm(
-                        air_gemm_kernel_name("bf16", bm, bn, K, N, False),
-                        K, N, bm, bn, nsg, accum_out=False,
-                    )
-                    covered += 1
-
-        elif k == nir.MG_OP_RMS_NORM:
-            dim = int(nd.u[1])
-            fwht_flags = int(nd.u[3])
-            has_res = len(nd.inputs) > 1 and nd.inputs[1] is not None
-            has_w1 = len(nd.inputs) > 2 and nd.inputs[2] is not None
-            has_out1 = len(nd.outputs) > 1 and nd.outputs[1] is not None
-            if nd.mg_dtype == nir.MG_DTYPE_BF16 and not has_res and has_w1 and (dim % 64) == 0:
-                wrow = (fwht_flags >> 8) & 63
-                if (fwht_flags & 3) == 3 and has_out1 and (dim % 512) == 0 and dim <= 8192:
-                    mb.add_fused_rmsnorm_fwht64_quant_i8(
-                        air_rmsnorm_fwht_qi8_name(dim, wrow), dim, walsh_row=wrow
-                    )
-                    covered += 1
-                elif (fwht_flags & 1) != 0 and not has_out1:
-                    mb.add_rmsnorm_bf16(
-                        air_rmsnorm_bf16_name(dim, fwht=True, walsh_row=wrow),
-                        dim, fwht=True, walsh_row=wrow,
-                    )
-                    covered += 1
-                elif fwht_flags == 0 and not has_out1:
-                    mb.add_rmsnorm_bf16(air_rmsnorm_bf16_name(dim, fwht=False), dim, fwht=False)
-                    covered += 1
-
-        elif k == nir.MG_OP_BLOCK_SPLIT_PACK:
-            K = int(nd.u[1])
-            K_bulk, K_mid, K_hp = int(nd.u[2]), int(nd.u[3]), int(nd.u[4])
-            u7 = int(nd.u[7])
-            wrow = (u7 >> 16) & 63
-            has_in1 = len(nd.inputs) > 1 and nd.inputs[1] is not None
-            has_out1 = len(nd.outputs) > 1 and nd.outputs[1] is not None
-            if (u7 & 8) != 0 and has_in1 and has_out1 and (K % 64) == 0 and K <= 16384:
-                do_rot = (u7 & 4) != 0
-                mb.add_fused_swiglu_fwht64_quant_i8(
-                    air_swiglu_fwht_qi8_name(K, do_rot=do_rot, walsh_row=wrow),
-                    K, do_rot=do_rot, walsh_row=wrow,
-                )
-                covered += 1
-            elif (u7 & 2) != 0 and not has_in1 and has_out1 and (K % 64) == 0 and K <= 16384:
-                do_rot = (u7 & 4) != 0
-                mb.add_rot_quant_x_i8(
-                    air_rot_quant_x_i8_name(K, do_rot=do_rot, walsh_row=wrow),
-                    K, do_rot=do_rot, walsh_row=wrow,
-                )
-                covered += 1
-            elif (
-                not has_in1
-                and K_mid == 0
-                and K_hp == 0
-                and K_bulk == K
-                and nd.mg_dtype == nir.MG_DTYPE_BF16
-                and (K % 64) == 0
-            ):
-                mb.add_rot_x_bf16(air_rot_x_bf16_name(K, walsh_row=wrow), K, walsh_row=wrow)
-                covered += 1
-
-        elif k == nir.MG_OP_ELEMENTWISE:
-            n_el = int(nd.u[0])
-            ew_op = int(nd.u[1])
-            if (n_el % 4) == 0 and ew_op in (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15):
-                is_f32 = nd.mg_dtype == nir.MG_DTYPE_F32
-                mb.add_elementwise(ew_op, is_f32=is_f32)
-                covered += 1
-
-        elif k == nir.MG_OP_CONCAT:
-            K0, K1 = int(nd.u[1]), int(nd.u[2])
-            if (K0 % 2) == 0 and (K1 % 2) == 0:
-                mb.add_concat_2d_bf16(K0, K1)
-                covered += 1
+    for op_idx, nd in enumerate(ir_graph.nodes):
+        plan = nd.attrs.get("air_plan")
+        if plan is None:
+            continue
+        _emit_spec(plan.kernel, plan.emitter_spec)
+        if plan.post_kernel and plan.post_emitter_spec:
+            _emit_spec(plan.post_kernel, plan.post_emitter_spec)
+        op_plans.append((op_idx, plan))
 
     if not mb.specs:
         return None
@@ -2967,9 +4037,10 @@ def lower_mesh_ir_to_air(
         capability=resolved,
         metallib_bytes=blob,
         kernels=tuple(mb.specs),
-        ops_covered=covered,
+        ops_covered=len(op_plans),
         total_ops=total,
         compile_ms=dt_ms,
+        op_plans=tuple(op_plans),
     )
 
 

@@ -14,6 +14,7 @@
       "os_build_version": "26A425",
       "apple_silicon_capability": "apple_m5_ultra",
       "gpu_arch": "applegpu_g17s",
+      "gpu_cores": 64,
       "air_version": [2, 8, 0],
       "metal_language_version": [4, 0, 0],
       "sdk_version": [27, 0],
@@ -72,12 +73,77 @@
           { "max_m": 2147483647, "bm": 64, "bn": 64, "nsg": 4 }
         ]
       }
+    },
+    "26.5.1:25F80:apple_m4_pro": {
+      "os_product_version": "26.5.1",
+      "os_build_version": "25F80",
+      "apple_silicon_capability": "apple_m4_pro",
+      "gpu_arch": "applegpu_g16s",
+      "gpu_cores": 16,
+      "air_version": [2, 8, 0],
+      "metal_language_version": [4, 0, 0],
+      "sdk_version": [26, 5],
+      "target_triple": "air64_v28-apple-macosx26.0.0",
+      "datalayout": "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32",
+      "tensorops_abi": {
+        "version": 1,
+        "dtype_codes": {
+          "i4": 536870916,
+          "i8": 536870920,
+          "i32": 536870944,
+          "f32": 268435488,
+          "bf16": -1879048176
+        },
+        "tensor_dtype_codes": {
+          "f32": 0,
+          "f16": 1,
+          "bf16": 2,
+          "i8": 3,
+          "i32": 7,
+          "i4": 20
+        },
+        "features": {
+          "nax_i8_i8_fullk": true,
+          "nax_i8_i4_hw_fullk": false,
+          "nax_i8_tg_i8": true,
+          "nax_b16_b16_fullk": true,
+          "nax_b16_tg_b16": true,
+          "coop_load_dv_b16": true,
+          "coop_store_dv_b16": true,
+          "air_opt_o3": true
+        }
+      },
+      "tile_policy": {
+        "i8": [
+          { "max_m": 128, "bm": 32, "bn": 64, "nsg": 2 },
+          { "max_m": 383, "bm": 64, "bn": 64, "nsg": 4 },
+          { "max_m": 2147483647, "bm": 128, "bn": 64, "nsg": 4 }
+        ],
+        "i4_fc": [
+          { "max_m": 2147483647, "bm": 64, "bn": 64, "nsg": 4 }
+        ],
+        "i6_fc": [
+          { "max_m": 2147483647, "bm": 64, "bn": 64, "nsg": 4 }
+        ],
+        "bf16": [
+          { "max_m": 128, "bm": 32, "bn": 64, "nsg": 2 },
+          { "max_m": 383, "bm": 64, "bn": 64, "nsg": 4 },
+          { "max_m": 2147483647, "bm": 128, "bn": 64, "nsg": 4 }
+        ],
+        "bf16_db64": [
+          { "max_m": 2147483647, "bm": 64, "bn": 64, "nsg": 4 }
+        ]
+      }
     }
   },
   "silicon_aliases": {
     "Apple M5 Ultra": "apple_m5_ultra",
     "Apple M5 Max": "apple_m5_max",
     "Apple M5 Pro": "apple_m5_pro",
-    "Apple M5": "apple_m5"
+    "Apple M5": "apple_m5",
+    "Apple M4 Ultra": "apple_m4_ultra",
+    "Apple M4 Max": "apple_m4_max",
+    "Apple M4 Pro": "apple_m4_pro",
+    "Apple M4": "apple_m4"
   }
 }
