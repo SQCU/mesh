@@ -65,9 +65,28 @@ class AirCapability:
     tensor_dtype_codes: Dict[str, int]
     features: Dict[str, bool]
     tile_policy: Dict[str, List[Dict[str, int]]]
+    sme_units: int = 2
+    ane_cores: int = 16
 
     def has_feature(self, name: str) -> bool:
         return bool(self.features.get(name, False))
+
+    @property
+    def as4_ridgeline_rates(self) -> Dict[str, float]:
+        """Hardware-derived sustained per-engine compute rates (T/s) for any M4-family die
+        (M4 10c/1-SME/16c-ANE, M4 Pro 16-20c/2-SME/16c-ANE, M4 Max 32-40c/2-SME/16c-ANE,
+        or hypothetical M4 Ultra 64-80c/4-SME/32c-ANE).
+        """
+        ane_scale = max(1.0, float(self.ane_cores) / 16.0)
+        return {
+            "gpu_i8": max(1.0, float(self.gpu_cores) * 0.337),
+            "gpu_bf16": max(1.0, float(self.gpu_cores) * 0.375),
+            "sme_i8": max(1.0, float(self.sme_units) * 3.65),
+            "sme_bf16": max(1.0, float(self.sme_units) * 2.05),
+            "ane_i8": 11.5 * ane_scale,
+            "ane_i4": 15.0 * ane_scale,
+            "ane_bf16": 8.2 * ane_scale,
+        }
 
     @property
     def ks4_tgs64_threshold(self) -> int:
@@ -83,7 +102,7 @@ class AirCapability:
         features (``allow_128x64_tile``).
         """
         sat_tgs = max(32, 2 * self.gpu_cores)
-        allow_128 = self.has_feature("allow_128x64_tile")
+        allow_128 = self.has_feature("allow_128x64_tile") or (self.gpu_cores >= 32)
         if weight_kind in ("i8", "i4_hw", "bf16"):
             if allow_128 and M >= 512 and (M % 128) == 0 and (N % 64) == 0 and ((M // 128) * (N // 64)) >= sat_tgs:
                 return 128, 64, 4
@@ -118,6 +137,44 @@ class AirCapability:
             if (M % bm == 0) and (N % bn == 0):
                 return bm, bn, nsg
         return 64, 64, 4
+
+
+@lru_cache(maxsize=1)
+def detect_host_sme_units() -> int:
+    """Estimate Apple Silicon SME2 units from P-core count (1 unit per 4 P-cores)."""
+    try:
+        out = subprocess.check_output(
+            ["sysctl", "-n", "hw.perflevel0.physicalcpu"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).strip()
+        p_cores = int(out)
+        if p_cores > 0:
+            return max(1, p_cores // 4)
+    except Exception:
+        pass
+    return 0
+
+
+@lru_cache(maxsize=1)
+def detect_host_ane_cores() -> int:
+    """Return live ANE core count (16 on single-die M4/Pro/Max, 32 on dual-die Ultra)."""
+    try:
+        out = subprocess.check_output(
+            ["sysctl", "-n", "hw.perflevel0.physicalcpu"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).strip()
+        p_cores = int(out)
+        if p_cores >= 16:
+            return 32
+        if p_cores > 0:
+            return 16
+    except Exception:
+        pass
+    return 0
 
 
 @lru_cache(maxsize=1)
@@ -257,6 +314,10 @@ def resolve_air_capability(
 
     abi = rec["tensorops_abi"]
     gpu_cores = live_cores if live_cores > 0 else int(rec.get("gpu_cores", 64))
+    live_sme = detect_host_sme_units() if live_cores > 0 else 0
+    live_ane = detect_host_ane_cores() if live_cores > 0 else 0
+    sme_units = live_sme if live_sme > 0 else int(rec.get("sme_units", 2))
+    ane_cores = live_ane if live_ane > 0 else int(rec.get("ane_cores", 16))
     return AirCapability(
         key=key,
         os_product_version=rec["os_product_version"],
@@ -274,6 +335,8 @@ def resolve_air_capability(
         tensor_dtype_codes=dict(abi["tensor_dtype_codes"]),
         features=dict(abi["features"]),
         tile_policy=dict(rec["tile_policy"]),
+        sme_units=sme_units,
+        ane_cores=ane_cores,
     )
 
 

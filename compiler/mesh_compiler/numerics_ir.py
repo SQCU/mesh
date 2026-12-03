@@ -4622,11 +4622,106 @@ class PassPlanAirLowering:
                 nd.attrs["air_plan"] = plan
                 planned += 1
 
+        if cap.has_feature("as4_hetero_engine"):
+            reducers = self._detect_as4_fused_reducers(graph, cap)
+            if reducers:
+                graph.metadata["as4_fused_reducers"] = reducers
+            else:
+                graph.metadata.pop("as4_fused_reducers", None)
+        else:
+            graph.metadata.pop("as4_fused_reducers", None)
+
         graph.pass_log.append(f"PassPlanAirLowering(cap={cap.key},planned={planned}/{len(graph.nodes)})")
         return planned
 
     @staticmethod
-    def _as4_split_cols(N: int, *, is_i8: bool, M: int) -> tuple[int, int, int]:
+    def _detect_as4_fused_reducers(graph: MeshIRGraph, cap: Any) -> list[tuple[int, int, int, int, int, int]]:
+        """Detect 4-op W8A8 Streaming Reducer motifs:
+            (op_g: I8@I8, op_u: I8@I8 sharing X,SX) -> op_s: SWIGLU_QI8 -> op_r: I8@I8[_PUBLISH]
+        Eligible for whole-block zero-DRAM ANE fusion (compile-time FWHT64 un-rotation of W_red).
+        Returns list of (op_g, op_u, op_s, op_r, act_kind, walsh_row_red).
+        """
+        if (
+            os.environ.get("MESH_AS4_HETERO", "1") == "0"
+            or os.environ.get("MESH_AS4_FUSED_REDUCER", "1") == "0"
+            or os.environ.get("MESH_AS4_MODE", "tri").strip().lower() == "gpu"
+        ):
+            return []
+        from .codec_algebra import AtomId, CodecDescriptor, ScaleFmt
+
+        reducers: list[tuple[int, int, int, int, int, int]] = []
+        used_ops: set[int] = set()
+        for op_s, nd_s in enumerate(graph.nodes):
+            if op_s in used_ops or int(nd_s.kind) != MG_OP_BLOCK_SPLIT_PACK:
+                continue
+            u7 = int(nd_s.u[7])
+            if (u7 & 8) == 0:  # not fused SwiGLU+INT8
+                continue
+            if len(nd_s.inputs) < 2 or nd_s.inputs[0] is None or nd_s.inputs[1] is None:
+                continue
+            if len(nd_s.outputs) < 2 or nd_s.outputs[0] is None or nd_s.outputs[1] is None:
+                continue
+            g_val, u_val = nd_s.inputs[0], nd_s.inputs[1]
+            q_val, sq_val = nd_s.outputs[0], nd_s.outputs[1]
+            op_g = graph.producer_of(g_val)
+            op_u = graph.producer_of(u_val)
+            if op_g is None or op_u is None or op_g == op_u or op_g in used_ops or op_u in used_ops:
+                continue
+            if graph.users_of(g_val) != [op_s] or graph.users_of(u_val) != [op_s]:
+                continue
+            q_users = graph.users_of(q_val)
+            if len(q_users) != 1:
+                continue
+            op_r = q_users[0]
+            if op_r in used_ops:
+                continue
+            nd_g, nd_u, nd_r = graph.nodes[op_g], graph.nodes[op_u], graph.nodes[op_r]
+            if int(nd_g.kind) != MG_OP_WCODEC_LINEAR or int(nd_u.kind) != MG_OP_WCODEC_LINEAR:
+                continue
+            if int(nd_r.kind) not in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+                continue
+            # Check shared X, SX on gate & up, and reducer consuming q_val, sq_val
+            if len(nd_g.inputs) <= 5 or len(nd_u.inputs) <= 5 or len(nd_r.inputs) <= 5:
+                continue
+            if nd_g.inputs[0] is None or nd_g.inputs[5] is None:
+                continue
+            if nd_g.inputs[0] != nd_u.inputs[0] or nd_g.inputs[5] != nd_u.inputs[5]:
+                continue
+            if nd_r.inputs[0] != q_val or nd_r.inputs[5] != sq_val:
+                continue
+            # Check shapes & codecs
+            M, D_mid, D_in = int(nd_g.u[0]), int(nd_g.u[1]), int(nd_g.u[2])
+            if (int(nd_u.u[0]), int(nd_u.u[1]), int(nd_u.u[2])) != (M, D_mid, D_in):
+                continue
+            M_r, D_out, K_r = int(nd_r.u[0]), int(nd_r.u[1]), int(nd_r.u[2])
+            if M_r != M or K_r != D_mid:
+                continue
+            if int(nd_g.u[5]) != 0 or int(nd_u.u[5]) != 0:
+                continue
+            if (nd_g.f and float(nd_g.f[0]) != 0.0) or (nd_u.f and float(nd_u.f[0]) != 0.0):
+                continue
+            if not (
+                M >= 128 and 512 <= D_in <= 4096 and 512 <= D_mid <= 4096 and 256 <= D_out <= 4096
+                and (D_in % 64) == 0 and (D_mid % 64) == 0 and (D_out % 64) == 0
+            ):
+                continue
+            ok_codecs = True
+            for nd_lin in (nd_g, nd_u, nd_r):
+                cd = CodecDescriptor.from_legacy(int(nd_lin.u[3]), int(nd_lin.attrs.get("antithetic_depth_idx", 0)))
+                if cd.atom != AtomId.INT8_SYM or cd.scale_fmt != ScaleFmt.PER_ROW_FP32 or cd.sparse_k > 0:
+                    ok_codecs = False
+                    break
+            if not ok_codecs:
+                continue
+            do_rot = (u7 & 4) != 0
+            wrow_red = ((u7 >> 16) & 63) if do_rot else -1
+            act_kind = 0  # SiLU (SWIGLU_QI8)
+            reducers.append((op_g, op_u, op_s, op_r, act_kind, wrow_red))
+            used_ops.update((op_g, op_u, op_s, op_r))
+        return reducers
+
+    @staticmethod
+    def _as4_split_cols(N: int, cap: Any, *, kind: str, M: int) -> tuple[int, int, int]:
         mode = os.environ.get("MESH_AS4_MODE", "tri").strip().lower()
         if mode == "gpu" or N < 512 or (N % 64) != 0:
             return 0, 0, N
@@ -4634,20 +4729,30 @@ class PassPlanAirLowering:
             return N, 0, 0
         if mode == "sme":
             return 0, N, 0
+        rates = cap.as4_ridgeline_rates
+        if kind == "i8":
+            r_ane, r_sme, r_gpu = rates["ane_i8"], rates["sme_i8"], rates["gpu_i8"]
+        elif kind == "i4":
+            r_ane, r_sme, r_gpu = rates["ane_i4"], rates["sme_i8"], rates["gpu_i8"] * 0.85
+        elif kind == "db64":
+            r_ane, r_sme, r_gpu = rates["ane_bf16"], rates["sme_bf16"], rates["gpu_bf16"] * 0.82
+        else:  # bf16
+            r_ane, r_sme, r_gpu = rates["ane_bf16"], rates["sme_bf16"], rates["gpu_bf16"]
         if mode == "ane_sme":
-            fa = 0.70 if is_i8 else 0.78
+            fa = r_ane / max(1e-6, r_ane + r_sme)
             n_ane = max(64, min(N - 64, ((int(round(N * fa)) + 32) // 64) * 64))
             return n_ane, N - n_ane, 0
-        # Default tri-engine split (ANE + CPU SME2 + Metal GPU) balanced to measured M4 Pro rates
-        # Override with MESH_AS4_SPLIT="0.40,0.31" (fa,fs) to tune per workload.
+        # Default tri-engine split derived dynamically from host (gpu_cores, sme_units, ane_cores).
+        # Scales cleanly across M4 (10c/1-SME/16c), M4 Pro (16-20c/2-SME/16c), M4 Max (32-40c/2-SME/16c),
+        # and hypothetical M4 Ultra (64-80c/4-SME/32c). Override with MESH_AS4_SPLIT="fa,fs".
         custom = os.environ.get("MESH_AS4_SPLIT", "").strip()
         if custom and "," in custom:
             parts = custom.split(",")
             fa, fs = float(parts[0]), float(parts[1])
-        elif is_i8:
-            fa, fs = (0.46, 0.28) if M >= 128 else (0.45, 0.30)
         else:
-            fa, fs = (0.42, 0.24) if M >= 128 else (0.42, 0.24)
+            tot = max(1e-6, r_ane + r_sme + r_gpu)
+            fa = r_ane / tot
+            fs = r_sme / tot
         n_ane = max(64, ((int(round(N * fa)) + 32) // 64) * 64) if fa > 0.0 else 0
         n_sme = max(64, ((int(round(N * fs)) + 32) // 64) * 64) if fs > 0.0 else 0
         if n_ane + n_sme > N:
@@ -4723,21 +4828,24 @@ class PassPlanAirLowering:
                     }
                 abi_i8 = int(AirAbiTag.GEMM_I8_SC if has_sc else AirAbiTag.GEMM_I8)
 
-                # Regime 1: Small-batch decode GEMV (1 <= M <= 8)
+                # Regime 1: Small-batch decode GEMV (1 <= M <= 8; 2 cols/SG for M <= 4 when N%8==0)
                 if M <= 8 and cd.atom in (AtomId.INT8_SYM, AtomId.INT4_SYM):
                     a_tag = "i8" if cd.atom == AtomId.INT8_SYM else "i4"
                     sc_sfx = "_sc" if has_sc else ""
-                    kn = f"air_gemv_{a_tag}_m{M}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
+                    use_2c = (M <= 4 and (N % 8) == 0)
+                    cps = 2 if use_2c else 1
+                    c_sfx = "_2c" if use_2c else ""
+                    kn = f"air_gemv_{a_tag}{c_sfx}_m{M}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
                     return AirOpPlan(
                         kernel=kn,
-                        grid=((N + 3) // 4, 1, 1),
+                        grid=((N // 8) if use_2c else ((N + 3) // 4), 1, 1),
                         tg=(128, 1, 1),
                         abi_tag=abi_i8,
                         weight_transform=int(AirWeightTransform.NONE),
                         post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
                         emitter_spec={
                             "kind": "gemv_i8", "atom": int(cd.atom), "M": M, "K": K, "N": N,
-                            "accum_out": accum_out, "has_softcap": has_sc,
+                            "accum_out": accum_out, "has_softcap": has_sc, "cols_per_sg": cps,
                         },
                         post_emitter_spec=post_spec,
                     )
@@ -4763,7 +4871,7 @@ class PassPlanAirLowering:
                         and (M * N * K) >= (128 * 4096 * 4096)
                         and (N % 64) == 0
                     ):
-                        n_ane, n_sme, n_gpu = self._as4_split_cols(N, is_i8=True, M=M)
+                        n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="i8", M=M)
                         if n_ane > 0 or n_sme > 0:
                             if n_gpu > 0:
                                 n_off = n_ane + n_sme
@@ -4840,6 +4948,48 @@ class PassPlanAirLowering:
 
                 # Regime 4: Double-buffered inlined-SSA 64x64 (INT6, or INT4 on ABI v1 / M4 Pro)
                 if cd.atom in (AtomId.INT6_SYM, AtomId.INT4_SYM) and (M % 64) == 0 and (N % 64) == 0 and (K % 128) == 0 and not has_sc:
+                    # AS4 Tri-Engine W4A8 Path (ANE native int4 W4A8 + CPU SME2 INT4->SMOPA + GPU i4_fc)
+                    if (
+                        cd.atom == AtomId.INT4_SYM
+                        and not has_sparse
+                        and x_dt == 3
+                        and cap.has_feature("as4_hetero_engine")
+                        and cap.has_feature("ane_w4a8")
+                        and os.environ.get("MESH_AS4_HETERO", "1") != "0"
+                        and M >= 128
+                        and N >= 512
+                        and K >= 512
+                        and (M * N * K) >= (128 * 4096 * 4096)
+                    ):
+                        n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="i4", M=M)
+                        if n_ane > 0 or n_sme > 0:
+                            if n_gpu > 0:
+                                n_off = n_ane + n_sme
+                                kn = f"{air_gemm_kernel_name('i4_fc', 64, 64, K, N, accum_out)}_off{n_off}"
+                                return AirOpPlan(
+                                    kernel=kn,
+                                    grid=(M // 64, n_gpu // 64, 1),
+                                    tg=(128, 1, 1),
+                                    abi_tag=int(AirAbiTag.GEMM_I8),
+                                    emitter_spec={
+                                        "kind": "gemm_i8_fc64", "atom": int(cd.atom), "K": K, "N": N,
+                                        "accum_out": accum_out, "n_col_offset": n_off,
+                                    },
+                                    as4_hetero_mode=4,
+                                    as4_n_ane=n_ane,
+                                    as4_n_sme=n_sme,
+                                    as4_n_gpu=n_gpu,
+                                )
+                            return AirOpPlan(
+                                kernel="",
+                                grid=(0, 0, 0),
+                                tg=(0, 0, 0),
+                                abi_tag=int(AirAbiTag.GEMM_I8),
+                                as4_hetero_mode=4,
+                                as4_n_ane=n_ane,
+                                as4_n_sme=n_sme,
+                                as4_n_gpu=0,
+                            )
                     wk = "i6_fc" if cd.atom == AtomId.INT6_SYM else "i4_fc"
                     kn = air_gemm_kernel_name(wk, 64, 64, K, N, accum_out)
                     return AirOpPlan(
@@ -4905,6 +5055,45 @@ class PassPlanAirLowering:
                                 "accum_out": accum_out, "sparse_k": int(cd.sparse_k), "sparse_dt": int(cd.sparse_dt),
                             },
                         )
+                    # AS4 Tri-Engine BLK64_FP16 Path (ANE db64->FP16 + CPU SME2 BFMOPA + GPU bf16_db64)
+                    if (
+                        cd.atom in (AtomId.INT4_SYM, AtomId.INT8_SYM)
+                        and cap.has_feature("as4_hetero_engine")
+                        and os.environ.get("MESH_AS4_HETERO", "1") != "0"
+                        and M >= 128
+                        and N >= 512
+                        and K >= 512
+                        and (M * N * K) >= (128 * 4096 * 4096)
+                    ):
+                        n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="db64", M=M)
+                        if n_ane > 0 or n_sme > 0:
+                            if n_gpu > 0:
+                                n_off = n_ane + n_sme
+                                kn = f"{air_bf16_db64_kernel_name(int(cd.atom), K, N, accum_out)}_off{n_off}"
+                                return AirOpPlan(
+                                    kernel=kn,
+                                    grid=(M // 64, n_gpu // 64, 1),
+                                    tg=(128, 1, 1),
+                                    abi_tag=int(AirAbiTag.GEMM_DB64),
+                                    emitter_spec={
+                                        "kind": "gemm_bf16_db64", "atom": int(cd.atom), "K": K, "N": N,
+                                        "accum_out": accum_out, "n_col_offset": n_off,
+                                    },
+                                    as4_hetero_mode=5,
+                                    as4_n_ane=n_ane,
+                                    as4_n_sme=n_sme,
+                                    as4_n_gpu=n_gpu,
+                                )
+                            return AirOpPlan(
+                                kernel="",
+                                grid=(0, 0, 0),
+                                tg=(0, 0, 0),
+                                abi_tag=int(AirAbiTag.GEMM_DB64),
+                                as4_hetero_mode=5,
+                                as4_n_ane=n_ane,
+                                as4_n_sme=n_sme,
+                                as4_n_gpu=0,
+                            )
                     kn = air_bf16_db64_kernel_name(int(cd.atom), K, N, accum_out)
                     return AirOpPlan(
                         kernel=kn,
@@ -4941,7 +5130,7 @@ class PassPlanAirLowering:
                 and (N % 64) == 0
                 and (K % 64) == 0
             ):
-                n_ane, n_sme, n_gpu = self._as4_split_cols(N, is_i8=False, M=M)
+                n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="bf16", M=M)
                 if n_ane > 0 or n_sme > 0:
                     if n_gpu > 0:
                         n_off = n_ane + n_sme
@@ -5132,7 +5321,7 @@ class PassPlanAirLowering:
             and (M * N * K) >= (128 * 4096 * 4096)
             and (N % 64) == 0
         ):
-            n_ane, n_sme, n_gpu = self._as4_split_cols(N, is_i8=False, M=M)
+            n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="bf16", M=M)
             if n_ane > 0 or n_sme > 0:
                 if n_gpu > 0:
                     n_off = n_ane + n_sme

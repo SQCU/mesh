@@ -360,6 +360,10 @@ int  mesh_graph_set_op_air_plan(mesh_graph_t *g, uint32_t op_idx,
 int  mesh_graph_set_op_as4_hetero(mesh_graph_t *g, uint32_t op_idx,
                                   uint32_t mode,
                                   uint32_t n_ane, uint32_t n_sme, uint32_t n_gpu);
+int  mesh_graph_set_as4_fused_reducer(mesh_graph_t *g,
+                                      uint32_t op_g, uint32_t op_u,
+                                      uint32_t op_s, uint32_t op_r,
+                                      uint32_t act_kind, int32_t walsh_row_red);
 int  mesh_graph_rank_info(mesh_graph_t *g, int *out_rank, int *out_world_size);
 int  mesh_graph_buf_info(mesh_graph_t *g, int32_t buf_id,
                          void **out_mtl_buf, uint64_t *out_off,

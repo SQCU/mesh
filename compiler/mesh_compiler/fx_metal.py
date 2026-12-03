@@ -6524,7 +6524,22 @@ def _emit_compiled_metal_from_ir(
                 if rc_air != 0:
                     air_artifact = None
                 else:
+                    fused_reducer_ops: set[int] = set()
+                    for (op_g, op_u, op_s, op_r, act_kind, wrow_red) in ir_graph.metadata.get("as4_fused_reducers", ()):
+                        rc_fr = lib.mesh_graph_set_as4_fused_reducer(
+                            handle,
+                            int(op_g),
+                            int(op_u),
+                            int(op_s),
+                            int(op_r),
+                            int(act_kind),
+                            int(wrow_red),
+                        )
+                        if rc_fr == 0:
+                            fused_reducer_ops.update((int(op_g), int(op_u), int(op_s), int(op_r)))
                     for op_idx_air, plan in air_artifact.op_plans:
+                        if int(op_idx_air) in fused_reducer_ops:
+                            continue
                         if getattr(plan, "as4_hetero_mode", 0) > 0:
                             rc_h = lib.mesh_graph_set_op_as4_hetero(
                                 handle,

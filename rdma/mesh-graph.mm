@@ -3331,13 +3331,30 @@ struct GramNaxParams { int E, M_ent, D, R, accum; float inv_m; };
 } // namespace
 
 struct As4HeteroOpPlan {
-  uint32_t mode = 0;   // 1 = I8@I8, 2 = BF16, 3 = GATE_UP_ACT BF16
+  uint32_t mode = 0;   // 1 = I8@I8, 2 = BF16, 3 = GATE_UP_ACT BF16, 4 = I4@I8 (W4A8), 5 = BLK64_FP16
   uint32_t n_ane = 0;
   uint32_t n_sme = 0;
   uint32_t n_gpu = 0;
+  int is_i4 = 0;
   mesh_as4_ane_plan_t *ane = nullptr;
   void *sme_wp = nullptr;
   void *sme_wp2 = nullptr;
+};
+
+struct As4FusedReducerPlan {
+  uint32_t op_g = 0;
+  uint32_t op_u = 0;
+  uint32_t op_s = 0;
+  uint32_t op_r = 0;
+  mesh_as4_ane_plan_t *ane = nullptr;
+};
+
+struct As4WaveAneMulti {
+  uint32_t mode = 0;  // 1/4 = W8A8/W4A8, 2/5 = FP16
+  int32_t x_buf = -1;
+  int32_t sx_buf = -1;
+  std::vector<uint32_t> op_indices;
+  mesh_as4_ane_multi_t *multi = nullptr;
 };
 
 struct AirOpDispatchPlan {
@@ -3386,6 +3403,11 @@ struct mesh_graph {
   std::unordered_map<uint32_t, AirOpDispatchPlan> air_op_plans;
   std::unordered_map<int32_t, id<MTLBuffer>> air_wt_xor88_cache;
   std::unordered_map<uint32_t, As4HeteroOpPlan> as4_hetero_plans;
+  std::unordered_map<uint32_t, As4FusedReducerPlan> as4_fused_reducers;
+  std::unordered_set<uint32_t> as4_fused_skip_ops;
+  std::unordered_map<size_t, As4WaveAneMulti> as4_wave_ane_multi;
+  void *as4_sme_x_scratch = nullptr;
+  size_t as4_sme_x_scratch_bytes = 0;
 
   id<MTLBuffer> table_buf = nil;
   NSUInteger table_bias = 0;
@@ -10472,6 +10494,13 @@ static void plan_transient_aliasing(mesh_graph *g) {
       if (rw.has_crossing) touches_x[b] = 1;
     }
   }
+  for (const auto &kv : g->as4_fused_reducers) {
+    const As4FusedReducerPlan &rp = kv.second;
+    const int tr = g->use_concurrent ? static_cast<int>(g->op_wave[rp.op_r]) : static_cast<int>(rp.op_r);
+    const mesh_graph_op &og = g->ops[rp.op_g];
+    if (og.in[0] >= 0 && tr > last_u[og.in[0]]) last_u[og.in[0]] = tr;
+    if (og.in[5] >= 0 && tr > last_u[og.in[5]]) last_u[og.in[5]] = tr;
+  }
 
   struct LiveBuf {
     int id;
@@ -10560,6 +10589,203 @@ static inline uint8_t *as4_buf_host_ptr(const BufSlot &b) {
   return nullptr;
 }
 
+static inline uint16_t as4_f32_to_bf16(float f) {
+  uint32_t u;
+  memcpy(&u, &f, 4);
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  return static_cast<uint16_t>(u >> 16);
+}
+
+static inline float as4_fp16_to_f32(uint16_t h) {
+  _Float16 f;
+  memcpy(&f, &h, 2);
+  return static_cast<float>(f);
+}
+
+static void as4_dequant_db64_to_bf16(const uint8_t *W_raw, const uint16_t *SW_f16, int is_i4,
+                                     int n_cols, int K, uint16_t *out_bf16) {
+  const int kb = K / 64;
+  for (int r = 0; r < n_cols; r++) {
+    uint16_t *dst_row = out_bf16 + static_cast<size_t>(r) * K;
+    for (int b = 0; b < kb; b++) {
+      const size_t blk = static_cast<size_t>(r) * kb + b;
+      const float sc = as4_fp16_to_f32(SW_f16[blk]);
+      uint16_t *dst = dst_row + static_cast<size_t>(b) * 64;
+      if (is_i4) {
+        const uint8_t *src = W_raw + blk * 32u;
+        for (int j = 0; j < 32; j++) {
+          const uint8_t pk = src[j];
+          dst[2 * j] = as4_f32_to_bf16(static_cast<float>(static_cast<int>(pk & 0xFu) - 8) * sc);
+          dst[2 * j + 1] = as4_f32_to_bf16(static_cast<float>(static_cast<int>(pk >> 4) - 8) * sc);
+        }
+      } else {
+        const int8_t *src = reinterpret_cast<const int8_t *>(W_raw) + blk * 64u;
+        for (int j = 0; j < 64; j++) {
+          dst[j] = as4_f32_to_bf16(static_cast<float>(src[j]) * sc);
+        }
+      }
+    }
+  }
+}
+
+static int compile_as4_ane_plans(mesh_graph *g) {
+  if (g->as4_hetero_plans.empty()) return 0;
+  for (auto &kv : g->as4_wave_ane_multi) {
+    if (kv.second.multi) mesh_as4_ane_multi_destroy(kv.second.multi);
+  }
+  g->as4_wave_ane_multi.clear();
+
+  std::unordered_set<uint32_t> fused_ops;
+  const char *multi_env = getenv("MESH_AS4_MULTI_ANE");
+  const bool allow_multi = (!multi_env || multi_env[0] != '0');
+  if (allow_multi && g->use_concurrent && !g->waves.empty()) {
+    for (size_t wi = 0; wi < g->waves.size(); wi++) {
+      // Group eligible wave ops sharing (x_buf, sx_buf, is_w8a8_grp, M, K)
+      struct GrpKey {
+        int32_t x_buf, sx_buf;
+        int is_w8a8, M, K;
+      };
+      std::vector<std::pair<GrpKey, std::vector<uint32_t>>> groups;
+      for (uint32_t oi : g->waves[wi]) {
+        if (g->as4_fused_skip_ops.count(oi) || g->as4_fused_reducers.count(oi)) continue;
+        auto it = g->as4_hetero_plans.find(oi);
+        if (it == g->as4_hetero_plans.end()) continue;
+        const As4HeteroOpPlan &hp = it->second;
+        if (hp.n_ane == 0u || hp.mode == 3u) continue;
+        const mesh_graph_op &op = g->ops[oi];
+        const int is_w8a8 = (hp.mode == 1u || hp.mode == 4u) ? 1 : 0;
+        const int32_t xb = op.in[0];
+        const int32_t sxb = is_w8a8 ? op.in[5] : -1;
+        const int M = static_cast<int>(op.u[0]);
+        const int K = static_cast<int>(op.u[2]);
+        bool placed = false;
+        for (auto &gr : groups) {
+          if (gr.first.x_buf == xb && gr.first.sx_buf == sxb &&
+              gr.first.is_w8a8 == is_w8a8 && gr.first.M == M && gr.first.K == K) {
+            gr.second.push_back(oi);
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) groups.push_back({GrpKey{xb, sxb, is_w8a8, M, K}, {oi}});
+      }
+      // Fuse largest shared-input group of >=2 ops into ONE multi-output ANE model!
+      size_t best_gi = groups.size();
+      size_t best_cnt = 1;
+      for (size_t gi = 0; gi < groups.size(); gi++) {
+        if (groups[gi].second.size() > best_cnt) {
+          best_cnt = groups[gi].second.size();
+          best_gi = gi;
+        }
+      }
+      if (best_gi < groups.size()) {
+        const auto &gk = groups[best_gi].first;
+        const auto &gops = groups[best_gi].second;
+        int sum_n = 0;
+        for (uint32_t oi : gops) sum_n += static_cast<int>(g->as4_hetero_plans.at(oi).n_ane);
+        if (sum_n <= 16384 && gops.size() <= 8) {
+          const int n_ops = static_cast<int>(gops.size());
+          std::vector<int> n_starts(n_ops, 0), n_cols(n_ops, 0);
+          mesh_as4_ane_multi_t *mp = nullptr;
+          if (gk.is_w8a8) {
+            std::vector<const void *> w_list(n_ops);
+            std::vector<const float *> sw_list(n_ops);
+            std::vector<int> i4_list(n_ops, 0);
+            for (int i = 0; i < n_ops; i++) {
+              const uint32_t oi = gops[i];
+              const As4HeteroOpPlan &hp = g->as4_hetero_plans.at(oi);
+              const mesh_graph_op &op = g->ops[oi];
+              w_list[i] = as4_buf_host_ptr(g->bufs[op.in[1]]);
+              sw_list[i] = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[op.in[2]]));
+              i4_list[i] = (hp.mode == 4u) ? 1 : 0;
+              n_cols[i] = static_cast<int>(hp.n_ane);
+            }
+            mp = mesh_as4_ane_create_multi_w8a8(
+                n_ops, w_list.data(), sw_list.data(), i4_list.data(),
+                gk.M, gk.K, n_starts.data(), n_cols.data());
+          } else {
+            std::vector<std::vector<uint16_t>> tmp_db64;
+            tmp_db64.reserve(n_ops);
+            std::vector<const uint16_t *> w_list(n_ops);
+            for (int i = 0; i < n_ops; i++) {
+              const uint32_t oi = gops[i];
+              const As4HeteroOpPlan &hp = g->as4_hetero_plans.at(oi);
+              const mesh_graph_op &op = g->ops[oi];
+              n_cols[i] = static_cast<int>(hp.n_ane);
+              if (hp.mode == 5u) {
+                tmp_db64.emplace_back(static_cast<size_t>(hp.n_ane) * gk.K);
+                as4_dequant_db64_to_bf16(
+                    as4_buf_host_ptr(g->bufs[op.in[1]]),
+                    reinterpret_cast<const uint16_t *>(as4_buf_host_ptr(g->bufs[op.in[2]])),
+                    hp.is_i4, static_cast<int>(hp.n_ane), gk.K, tmp_db64.back().data());
+                w_list[i] = tmp_db64.back().data();
+              } else {
+                w_list[i] = reinterpret_cast<const uint16_t *>(as4_buf_host_ptr(g->bufs[op.in[1]]));
+              }
+            }
+            mp = mesh_as4_ane_create_multi_fp16(
+                n_ops, w_list.data(), gk.M, gk.K, n_starts.data(), n_cols.data());
+          }
+          if (mp) {
+            As4WaveAneMulti wm{};
+            wm.mode = gk.is_w8a8 ? 1u : 2u;
+            wm.x_buf = gk.x_buf;
+            wm.sx_buf = gk.sx_buf;
+            wm.op_indices = gops;
+            wm.multi = mp;
+            g->as4_wave_ane_multi[wi] = std::move(wm);
+            for (uint32_t oi : gops) {
+              fused_ops.insert(oi);
+              auto &hp = g->as4_hetero_plans.at(oi);
+              if (hp.ane) {
+                mesh_as4_ane_destroy(hp.ane);
+                hp.ane = nullptr;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Compile remaining single-op ANE plans that were not merged into a wave multi-op model.
+  for (auto &kv : g->as4_hetero_plans) {
+    const uint32_t oi = kv.first;
+    As4HeteroOpPlan &hp = kv.second;
+    if (hp.n_ane == 0u || hp.ane != nullptr || fused_ops.count(oi) || g->as4_fused_skip_ops.count(oi)) continue;
+    const mesh_graph_op &op = g->ops[oi];
+    const int M = static_cast<int>(op.u[0]);
+    const int K = static_cast<int>(op.u[2]);
+    const uint8_t *w_raw = as4_buf_host_ptr(g->bufs[op.in[1]]);
+    if (!w_raw) return -EINVAL;
+    if (hp.mode == 1u) {
+      const float *sw_ptr = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[op.in[2]]));
+      if (!sw_ptr) return -EINVAL;
+      hp.ane = mesh_as4_ane_create_w8a8(
+          reinterpret_cast<const int8_t *>(w_raw), sw_ptr, M, K, 0, static_cast<int>(hp.n_ane));
+    } else if (hp.mode == 4u) {
+      const float *sw_ptr = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[op.in[2]]));
+      if (!sw_ptr) return -EINVAL;
+      hp.ane = mesh_as4_ane_create_w4a8(w_raw, sw_ptr, M, K, 0, static_cast<int>(hp.n_ane));
+    } else if (hp.mode == 5u) {
+      const uint16_t *sw16 = reinterpret_cast<const uint16_t *>(as4_buf_host_ptr(g->bufs[op.in[2]]));
+      if (!sw16) return -EINVAL;
+      hp.ane = mesh_as4_ane_create_db64_fp16(w_raw, sw16, hp.is_i4, M, K, 0, static_cast<int>(hp.n_ane));
+    } else if (hp.mode == 3u) {
+      const uint8_t *w2_raw = as4_buf_host_ptr(g->bufs[op.in[2]]);
+      if (!w2_raw) return -EINVAL;
+      hp.ane = mesh_as4_ane_create_gate_up_fp16(
+          reinterpret_cast<const uint16_t *>(w_raw), reinterpret_cast<const uint16_t *>(w2_raw),
+          M, K, 0, static_cast<int>(hp.n_ane), static_cast<int>(op.u[3]));
+    } else {
+      hp.ane = mesh_as4_ane_create_fp16(
+          reinterpret_cast<const uint16_t *>(w_raw), M, K, 0, static_cast<int>(hp.n_ane));
+    }
+    if (!hp.ane) return -EIO;
+  }
+  return 0;
+}
+
 static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
   bind_shared_transient(g);
   const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
@@ -10589,11 +10815,13 @@ static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
 
   const bool use_waves = g->use_concurrent && !g->waves.empty();
   const size_t n_waves = use_waves ? g->waves.size() : g->ops.size();
+  const int sme_units = mesh_sme2_num_units();
   dispatch_queue_t q_hi = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
   dispatch_group_t grp = dispatch_group_create();
 
   std::vector<uint32_t> single_wave(1);
   std::vector<uint32_t> hetero_ops;
+  std::vector<uint32_t> reducer_ops;
   std::vector<uint32_t> gpu_ops;
 
   for (size_t wi = 0; wi < n_waves; wi++) {
@@ -10605,16 +10833,21 @@ static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
       wops = &single_wave;
     }
     hetero_ops.clear();
+    reducer_ops.clear();
     gpu_ops.clear();
     for (uint32_t oi : *wops) {
-      if (g->as4_hetero_plans.find(oi) != g->as4_hetero_plans.end()) {
+      if (g->as4_fused_skip_ops.count(oi)) continue;
+      if (g->as4_fused_reducers.find(oi) != g->as4_fused_reducers.end()) {
+        reducer_ops.push_back(oi);
+      } else if (g->as4_hetero_plans.find(oi) != g->as4_hetero_plans.end()) {
         hetero_ops.push_back(oi);
       } else {
         gpu_ops.push_back(oi);
       }
     }
 
-    if (hetero_ops.empty()) {
+    if (hetero_ops.empty() && reducer_ops.empty()) {
+      if (gpu_ops.empty()) continue;
       ensure_gpu();
       if (prev_was_gpu && g->use_concurrent) emit_wave_barrier(g, enc, wi);
       for (uint32_t oi : gpu_ops) {
@@ -10624,7 +10857,7 @@ static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
       continue;
     }
 
-    // Wave contains AS4 tri-engine op(s): retire preceding GPU ops so X is visible in unified memory.
+    // Wave contains AS4 tri-engine op(s) or fused reducer(s): retire preceding GPU ops so X is visible.
     flush_gpu();
 
     // 1. Fire Metal GPU slice(s) + any concurrent non-hetero GPU ops in ONE non-blocking CB.
@@ -10656,9 +10889,38 @@ static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
       [gcb commit];
     }
 
-    // 2. Fire ANE W8A8/FP16 on background high-QoS queue concurrently with GPU + SME2!
+    // 2. Fire ANE (horizontal multi-output fused wave + single-op + whole-block fused reducer) on q_hi!
+    const As4WaveAneMulti *wave_mp = nullptr;
+    auto mpit = g->as4_wave_ane_multi.find(wi);
+    if (mpit != g->as4_wave_ane_multi.end() && mpit->second.multi != nullptr) {
+      wave_mp = &mpit->second;
+    }
     const std::vector<uint32_t> ane_list = hetero_ops;
+    const std::vector<uint32_t> red_list = reducer_ops;
     dispatch_group_async(grp, q_hi, ^{
+      if (wave_mp) {
+        const int n_ops = static_cast<int>(wave_mp->op_indices.size());
+        uint16_t *y_list[8];
+        int ntot_list[8], acc_list[8];
+        float sc_list[8];
+        for (int i = 0; i < n_ops; i++) {
+          const mesh_graph_op &op = g->ops[wave_mp->op_indices[i]];
+          y_list[i] = reinterpret_cast<uint16_t *>(as4_buf_host_ptr(g->bufs[op.out[0]]));
+          ntot_list[i] = static_cast<int>(op.u[1]);
+          acc_list[i] = (op.kind == MG_OP_WCODEC_LINEAR || op.kind == MG_OP_WCODEC_LINEAR_PUBLISH)
+              ? (op.u[5] != 0u ? 1 : 0) : 0;
+          sc_list[i] = (op.kind == MG_OP_WCODEC_LINEAR || op.kind == MG_OP_WCODEC_LINEAR_PUBLISH)
+              ? op.f[0] : 0.0f;
+        }
+        if (wave_mp->mode == 1u) {
+          const int8_t *xp = reinterpret_cast<const int8_t *>(as4_buf_host_ptr(g->bufs[wave_mp->x_buf]));
+          const float *sxp = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[wave_mp->sx_buf]));
+          mesh_as4_ane_exec_multi_w8a8(wave_mp->multi, xp, sxp, y_list, ntot_list, acc_list, sc_list);
+        } else {
+          const uint16_t *xp = reinterpret_cast<const uint16_t *>(as4_buf_host_ptr(g->bufs[wave_mp->x_buf]));
+          mesh_as4_ane_exec_multi_fp16(wave_mp->multi, xp, y_list, ntot_list, acc_list, sc_list);
+        }
+      }
       for (uint32_t oi : ane_list) {
         auto it = g->as4_hetero_plans.find(oi);
         if (it == g->as4_hetero_plans.end()) continue;
@@ -10671,7 +10933,7 @@ static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
         const float sc = (op.kind == MG_OP_WCODEC_LINEAR || op.kind == MG_OP_WCODEC_LINEAR_PUBLISH)
             ? op.f[0] : 0.0f;
         uint16_t *yp = reinterpret_cast<uint16_t *>(as4_buf_host_ptr(g->bufs[op.out[0]]));
-        if (hp.mode == 1u) {
+        if (hp.mode == 1u || hp.mode == 4u) {
           const int8_t *xp = reinterpret_cast<const int8_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
           const float *sxp = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[op.in[5]]));
           mesh_as4_ane_exec_w8a8(hp.ane, xp, sxp, yp, N_tot, accum, sc);
@@ -10680,9 +10942,26 @@ static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
           mesh_as4_ane_exec_fp16(hp.ane, xp, yp, N_tot, accum, sc);
         }
       }
+      for (uint32_t oi : red_list) {
+        auto rit = g->as4_fused_reducers.find(oi);
+        if (rit == g->as4_fused_reducers.end() || !rit->second.ane) continue;
+        const As4FusedReducerPlan &rp = rit->second;
+        const mesh_graph_op &og = g->ops[rp.op_g];
+        const mesh_graph_op &or_op = g->ops[rp.op_r];
+        const int8_t *xp = reinterpret_cast<const int8_t *>(as4_buf_host_ptr(g->bufs[og.in[0]]));
+        const float *sxp = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[og.in[5]]));
+        uint16_t *yp = reinterpret_cast<uint16_t *>(as4_buf_host_ptr(g->bufs[or_op.out[0]]));
+        const int D_out = static_cast<int>(or_op.u[1]);
+        const int accum = (or_op.u[5] != 0u) ? 1 : 0;
+        const float sc = or_op.f[0];
+        mesh_as4_ane_exec_reducer_w8a8(rp.ane, xp, sxp, yp, D_out, accum, sc);
+      }
     });
 
     // 3. Run CPU ARMv9 SME2 SMOPA/BFMOPA on calling thread (+ GCD worker pool) concurrently with ANE & GPU!
+    //    Pack shared X ONCE per wave when >=2 ops share (x_buf, is_i8, M, K) (e.g. Q,K,V or Gate,Up)!
+    int32_t cached_x_buf = -1;
+    int cached_is_i8 = -1, cached_M = 0, cached_K = 0;
     for (uint32_t oi : hetero_ops) {
       const As4HeteroOpPlan &hp = g->as4_hetero_plans.at(oi);
       if (!hp.sme_wp || hp.n_sme == 0u) continue;
@@ -10695,8 +10974,73 @@ static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
       const float sc = (op.kind == MG_OP_WCODEC_LINEAR || op.kind == MG_OP_WCODEC_LINEAR_PUBLISH)
           ? op.f[0] : 0.0f;
       uint16_t *yp = reinterpret_cast<uint16_t *>(as4_buf_host_ptr(g->bufs[op.out[0]]));
-      const int sme_thr = (hp.n_ane > 0u) ? 2 : 4;
-      if (hp.mode == 1u) {
+      const int sme_thr = (hp.n_ane > 0u) ? sme_units : (sme_units * 2);
+      if (hp.mode == 3u) {
+        const uint16_t *xp = reinterpret_cast<const uint16_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
+        mesh_sme2_gate_up_bf16(
+            xp, static_cast<const uint16_t *>(hp.sme_wp), static_cast<const uint16_t *>(hp.sme_wp2), yp,
+            M, N_tot, static_cast<int>(hp.n_ane), static_cast<int>(hp.n_sme), K,
+            static_cast<int>(op.u[3]), sme_thr);
+        continue;
+      }
+      const int is_i8_sme = (hp.mode == 1u || hp.mode == 4u) ? 1 : 0;
+      int share_cnt = 0;
+      for (uint32_t oj : hetero_ops) {
+        const As4HeteroOpPlan &hpj = g->as4_hetero_plans.at(oj);
+        if (!hpj.sme_wp || hpj.n_sme == 0u || hpj.mode == 3u) continue;
+        const int j_i8 = (hpj.mode == 1u || hpj.mode == 4u) ? 1 : 0;
+        const mesh_graph_op &opj = g->ops[oj];
+        if (opj.in[0] == op.in[0] && j_i8 == is_i8_sme &&
+            static_cast<int>(opj.u[0]) == M && static_cast<int>(opj.u[2]) == K) {
+          share_cnt++;
+        }
+      }
+      if (share_cnt >= 2) {
+        if (cached_x_buf != op.in[0] || cached_is_i8 != is_i8_sme || cached_M != M || cached_K != K) {
+          const size_t need = is_i8_sme ? mesh_sme2_packed_i8_bytes(M, K) : mesh_sme2_packed_bf16_bytes(M, K);
+          const size_t aneed = std::max<size_t>((need + 63u) & ~size_t(63u), 64u);
+          if (aneed > g->as4_sme_x_scratch_bytes) {
+            if (g->as4_sme_x_scratch) free(g->as4_sme_x_scratch);
+            g->as4_sme_x_scratch = nullptr;
+            g->as4_sme_x_scratch_bytes = 0;
+            if (posix_memalign(&g->as4_sme_x_scratch, 64, aneed) == 0 && g->as4_sme_x_scratch) {
+              g->as4_sme_x_scratch_bytes = aneed;
+            }
+          }
+          if (g->as4_sme_x_scratch) {
+            if (is_i8_sme) {
+              const int8_t *xp = reinterpret_cast<const int8_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
+              mesh_sme2_pack_x_i8_mt(xp, static_cast<int8_t *>(g->as4_sme_x_scratch), M, K, sme_thr);
+            } else {
+              const uint16_t *xp = reinterpret_cast<const uint16_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
+              mesh_sme2_pack_x_bf16_mt(xp, static_cast<uint16_t *>(g->as4_sme_x_scratch), M, K, sme_thr);
+            }
+            cached_x_buf = op.in[0];
+            cached_is_i8 = is_i8_sme;
+            cached_M = M;
+            cached_K = K;
+          }
+        }
+        if (g->as4_sme_x_scratch && cached_x_buf == op.in[0] && cached_is_i8 == is_i8_sme) {
+          if (is_i8_sme) {
+            const float *sxp = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[op.in[5]]));
+            const float *swp = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[op.in[2]]));
+            mesh_sme2_gemm_i8_bf16_prepacked(
+                static_cast<const int8_t *>(g->as4_sme_x_scratch),
+                static_cast<const int8_t *>(hp.sme_wp), sxp, swp, yp,
+                M, N_tot, static_cast<int>(hp.n_ane), static_cast<int>(hp.n_sme), K,
+                accum, sc, sme_thr);
+          } else {
+            mesh_sme2_gemm_bf16_prepacked(
+                static_cast<const uint16_t *>(g->as4_sme_x_scratch),
+                static_cast<const uint16_t *>(hp.sme_wp), yp,
+                M, N_tot, static_cast<int>(hp.n_ane), static_cast<int>(hp.n_sme), K,
+                accum, sc, sme_thr);
+          }
+          continue;
+        }
+      }
+      if (is_i8_sme) {
         const int8_t *xp = reinterpret_cast<const int8_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
         const float *sxp = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[op.in[5]]));
         const float *swp = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[op.in[2]]));
@@ -10704,12 +11048,6 @@ static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
             xp, static_cast<const int8_t *>(hp.sme_wp), sxp, swp, yp,
             M, N_tot, static_cast<int>(hp.n_ane), static_cast<int>(hp.n_sme), K,
             accum, sc, sme_thr);
-      } else if (hp.mode == 3u) {
-        const uint16_t *xp = reinterpret_cast<const uint16_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
-        mesh_sme2_gate_up_bf16(
-            xp, static_cast<const uint16_t *>(hp.sme_wp), static_cast<const uint16_t *>(hp.sme_wp2), yp,
-            M, N_tot, static_cast<int>(hp.n_ane), static_cast<int>(hp.n_sme), K,
-            static_cast<int>(op.u[3]), sme_thr);
       } else {
         const uint16_t *xp = reinterpret_cast<const uint16_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
         mesh_sme2_gemm_bf16(
@@ -10725,8 +11063,8 @@ static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
       [gcb waitUntilCompleted];
     }
 
-    // 5. Deferred RDMA publish for streaming-reducer PUBLISH ops once all 3 engines finish writing Y.
-    for (uint32_t oi : hetero_ops) {
+    // 5. Deferred RDMA publish for streaming-reducer PUBLISH ops once all engines finish writing Y.
+    auto maybe_pub = [&](uint32_t oi) {
       const mesh_graph_op &op = g->ops[oi];
       if ((op.kind == MG_OP_WCODEC_LINEAR_PUBLISH || op.kind == MG_OP_LINEAR_PUBLISH) && op.out[0] >= 0) {
         const uint32_t pub_cid = (op.kind == MG_OP_LINEAR_PUBLISH) ? op.u[3] : op.u[7];
@@ -10734,7 +11072,9 @@ static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
         encode_publish_only(g, enc, g->bufs[op.out[0]], pub_cid, g_slot, op.dtype);
         prev_was_gpu = true;
       }
-    }
+    };
+    for (uint32_t oi : hetero_ops) maybe_pub(oi);
+    for (uint32_t oi : reducer_ops) maybe_pub(oi);
   }
   flush_gpu();
 }
@@ -11803,6 +12143,10 @@ int mesh_graph_compile(mesh_graph_t *g) {
     if (!g->page_table_buf) {
       plan_transient_aliasing(g);
     }
+    if (!g->as4_hetero_plans.empty()) {
+      const int ane_rc = compile_as4_ane_plans(g);
+      if (ane_rc != 0) return ane_rc;
+    }
     return mesh0_barrier_impl(g, 120000u);
   }
 }
@@ -11903,7 +12247,7 @@ double mesh_graph_run(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps,
                       int32_t *out_tokens, uint32_t out_tok_stride, double *out_wall_ms) {
   if (!g || n_steps == 0) return 0.0;
   @autoreleasepool {
-    if (!g->as4_hetero_plans.empty()) {
+    if (!g->as4_hetero_plans.empty() || !g->as4_fused_reducers.empty()) {
       for (uint32_t w = 0; w < warm_steps; w++) exec_step_as4_hetero(g, 0);
       if (g->world_size > 1) {
         while (g->ret_head.load(std::memory_order_acquire) < g->db_encode_seq.load(std::memory_order_acquire)) usleep(5);
@@ -12059,7 +12403,7 @@ double mesh_graph_run(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps,
 
 double mesh_graph_run_fused(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps, double *out_wall_ms) {
   if (!g || n_steps == 0) return 0.0;
-  if (!g->as4_hetero_plans.empty()) {
+  if (!g->as4_hetero_plans.empty() || !g->as4_fused_reducers.empty()) {
     return mesh_graph_run(g, n_steps, warm_steps, nullptr, 0, out_wall_ms);
   }
   @autoreleasepool {
@@ -12181,12 +12525,26 @@ void mesh_graph_destroy(mesh_graph_t *g) {
       mesh_detach(&g->ctx);
       g->attached = false;
     }
+    for (auto &kv : g->as4_wave_ane_multi) {
+      if (kv.second.multi) mesh_as4_ane_multi_destroy(kv.second.multi);
+    }
+    g->as4_wave_ane_multi.clear();
+    for (auto &kv : g->as4_fused_reducers) {
+      if (kv.second.ane) mesh_as4_ane_destroy(kv.second.ane);
+    }
+    g->as4_fused_reducers.clear();
+    g->as4_fused_skip_ops.clear();
     for (auto &kv : g->as4_hetero_plans) {
       if (kv.second.ane) mesh_as4_ane_destroy(kv.second.ane);
       if (kv.second.sme_wp) free(kv.second.sme_wp);
       if (kv.second.sme_wp2) free(kv.second.sme_wp2);
     }
     g->as4_hetero_plans.clear();
+    if (g->as4_sme_x_scratch) {
+      free(g->as4_sme_x_scratch);
+      g->as4_sme_x_scratch = nullptr;
+      g->as4_sme_x_scratch_bytes = 0;
+    }
     delete g;
   }
 }
@@ -12851,7 +13209,7 @@ void mesh_sample_ortho_noise_f32(uint64_t seed, int32_t B, int32_t G, int32_t N,
 int mesh_graph_run_fast(mesh_graph_t *g, uint32_t step_idx, double *out_ms) {
   if (!g) return -EINVAL;
   @autoreleasepool {
-    if (!g->as4_hetero_plans.empty()) {
+    if (!g->as4_hetero_plans.empty() || !g->as4_fused_reducers.empty()) {
       const uint64_t t0 = now_ns();
       exec_step_as4_hetero(g, step_idx);
       if (g->world_size > 1) {
@@ -13108,7 +13466,7 @@ int mesh_graph_set_op_air_plan(mesh_graph_t *g, uint32_t op_idx,
 int mesh_graph_set_op_as4_hetero(mesh_graph_t *g, uint32_t op_idx,
                                  uint32_t mode,
                                  uint32_t n_ane, uint32_t n_sme, uint32_t n_gpu) {
-  if (!g || op_idx >= g->ops.size() || (mode < 1u || mode > 3u)) return -EINVAL;
+  if (!g || op_idx >= g->ops.size() || (mode < 1u || mode > 5u)) return -EINVAL;
   @autoreleasepool {
     const mesh_graph_op &op = g->ops[op_idx];
     const int M = static_cast<int>(op.u[0]);
@@ -13118,8 +13476,8 @@ int mesh_graph_set_op_as4_hetero(mesh_graph_t *g, uint32_t op_idx,
       return -EINVAL;
     }
     if (op.in[0] < 0 || op.in[1] < 0 || op.out[0] < 0) return -EINVAL;
-    if (mode == 1u && (op.in[2] < 0 || op.in[5] < 0)) return -EINVAL;
-    if (mode == 3u && op.in[2] < 0) return -EINVAL;
+    if ((mode == 1u || mode == 4u) && (op.in[2] < 0 || op.in[5] < 0)) return -EINVAL;
+    if ((mode == 3u || mode == 5u) && op.in[2] < 0) return -EINVAL;
     if (n_ane > 0u && !mesh_as4_ane_available()) return -ENOTSUP;
     if (n_sme > 0u && !mesh_sme2_available()) return -ENOTSUP;
 
@@ -13128,42 +13486,46 @@ int mesh_graph_set_op_as4_hetero(mesh_graph_t *g, uint32_t op_idx,
     const uint8_t *w2_raw = (mode == 3u) ? as4_buf_host_ptr(g->bufs[op.in[2]]) : nullptr;
     if (mode == 3u && !w2_raw) return -EINVAL;
 
+    int is_i4 = 0;
+    if (mode == 4u) {
+      is_i4 = 1;
+    } else if (mode == 5u) {
+      const MgCodecDesc cdesc = mg_codec_desc_decode(op.u[3], op.u[6]);
+      is_i4 = (cdesc.atom == MG_ATOM_INT4_SYM) ? 1 : 0;
+    }
+
     As4HeteroOpPlan hp{};
     hp.mode = mode;
     hp.n_ane = n_ane;
     hp.n_sme = n_sme;
     hp.n_gpu = n_gpu;
-
-    if (n_ane > 0u) {
-      if (mode == 1u) {
-        const float *sw_ptr = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[op.in[2]]));
-        if (!sw_ptr) return -EINVAL;
-        hp.ane = mesh_as4_ane_create_w8a8(
-            reinterpret_cast<const int8_t *>(w_raw), sw_ptr, M, K, 0, static_cast<int>(n_ane));
-      } else if (mode == 3u) {
-        hp.ane = mesh_as4_ane_create_gate_up_fp16(
-            reinterpret_cast<const uint16_t *>(w_raw), reinterpret_cast<const uint16_t *>(w2_raw),
-            M, K, 0, static_cast<int>(n_ane), static_cast<int>(op.u[3]));
-      } else {
-        hp.ane = mesh_as4_ane_create_fp16(
-            reinterpret_cast<const uint16_t *>(w_raw), M, K, 0, static_cast<int>(n_ane));
-      }
-      if (!hp.ane) return -EIO;
-    }
+    hp.is_i4 = is_i4;
+    // ANE plan compilation is deferred to compile_as4_ane_plans() inside mesh_graph_compile()
+    // so sibling ops in the same wave (Q,K,V or Gate,Up) fuse directly into ONE multi-output ANE model.
 
     if (n_sme > 0u) {
-      const size_t sz = (mode == 1u)
+      const bool is_i8_sme = (mode == 1u || mode == 4u);
+      const size_t sz = is_i8_sme
           ? mesh_sme2_packed_i8_bytes(static_cast<int>(n_sme), K)
           : mesh_sme2_packed_bf16_bytes(static_cast<int>(n_sme), K);
       const size_t asz = (sz + 63u) & ~size_t(63u);
       void *wp = nullptr;
       if (posix_memalign(&wp, 64, std::max<size_t>(asz, 64u)) != 0 || !wp) {
-        if (hp.ane) mesh_as4_ane_destroy(hp.ane);
         return -ENOMEM;
       }
       if (mode == 1u) {
         mesh_sme2_pack_w_i8(
             reinterpret_cast<const int8_t *>(w_raw), static_cast<int8_t *>(wp),
+            static_cast<int>(n_ane), static_cast<int>(n_sme), K);
+      } else if (mode == 4u) {
+        mesh_sme2_pack_w_i4(
+            w_raw, static_cast<int8_t *>(wp),
+            static_cast<int>(n_ane), static_cast<int>(n_sme), K);
+      } else if (mode == 5u) {
+        const uint16_t *sw16 = reinterpret_cast<const uint16_t *>(as4_buf_host_ptr(g->bufs[op.in[2]]));
+        if (!sw16) { free(wp); return -EINVAL; }
+        mesh_sme2_pack_w_db64_bf16(
+            w_raw, sw16, is_i4, static_cast<uint16_t *>(wp),
             static_cast<int>(n_ane), static_cast<int>(n_sme), K);
       } else {
         mesh_sme2_pack_w_bf16(
@@ -13175,7 +13537,6 @@ int mesh_graph_set_op_as4_hetero(mesh_graph_t *g, uint32_t op_idx,
         void *wp2 = nullptr;
         if (posix_memalign(&wp2, 64, std::max<size_t>(asz, 64u)) != 0 || !wp2) {
           free(wp);
-          if (hp.ane) mesh_as4_ane_destroy(hp.ane);
           return -ENOMEM;
         }
         mesh_sme2_pack_w_bf16(
@@ -13192,6 +13553,60 @@ int mesh_graph_set_op_as4_hetero(mesh_graph_t *g, uint32_t op_idx,
       if (prev->second.sme_wp2) free(prev->second.sme_wp2);
     }
     g->as4_hetero_plans[op_idx] = hp;
+    return 0;
+  }
+}
+
+int mesh_graph_set_as4_fused_reducer(mesh_graph_t *g,
+                                     uint32_t op_g, uint32_t op_u,
+                                     uint32_t op_s, uint32_t op_r,
+                                     uint32_t act_kind, int32_t walsh_row_red) {
+  if (!g || op_g >= g->ops.size() || op_u >= g->ops.size() ||
+      op_s >= g->ops.size() || op_r >= g->ops.size()) {
+    return -EINVAL;
+  }
+  if (!mesh_as4_ane_available()) return -ENOTSUP;
+  @autoreleasepool {
+    const mesh_graph_op &og = g->ops[op_g];
+    const mesh_graph_op &ou = g->ops[op_u];
+    const mesh_graph_op &or_op = g->ops[op_r];
+    if (og.in[0] < 0 || og.in[1] < 0 || og.in[2] < 0 || og.in[5] < 0) return -EINVAL;
+    if (ou.in[1] < 0 || ou.in[2] < 0 || or_op.in[1] < 0 || or_op.in[2] < 0 || or_op.out[0] < 0) return -EINVAL;
+    const int M = static_cast<int>(og.u[0]);
+    const int D_mid = static_cast<int>(og.u[1]);
+    const int K_in = static_cast<int>(og.u[2]);
+    const int D_out = static_cast<int>(or_op.u[1]);
+    const int8_t *wg = reinterpret_cast<const int8_t *>(as4_buf_host_ptr(g->bufs[og.in[1]]));
+    const float *swg = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[og.in[2]]));
+    const int8_t *wu = reinterpret_cast<const int8_t *>(as4_buf_host_ptr(g->bufs[ou.in[1]]));
+    const float *swu = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[ou.in[2]]));
+    const int8_t *wr = reinterpret_cast<const int8_t *>(as4_buf_host_ptr(g->bufs[or_op.in[1]]));
+    const float *swr = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[or_op.in[2]]));
+    if (!wg || !swg || !wu || !swu || !wr || !swr) return -EINVAL;
+
+    mesh_as4_ane_plan_t *ane = mesh_as4_ane_create_reducer_w8a8(
+        wg, swg, wu, swu, wr, swr, M, K_in, D_mid, D_out,
+        static_cast<int>(act_kind), static_cast<int>(walsh_row_red));
+    if (!ane) return -EIO;
+
+    // Free any stale per-op plans on the fused ops
+    for (uint32_t oi : {op_g, op_u, op_r}) {
+      auto it = g->as4_hetero_plans.find(oi);
+      if (it != g->as4_hetero_plans.end()) {
+        if (it->second.ane) mesh_as4_ane_destroy(it->second.ane);
+        if (it->second.sme_wp) free(it->second.sme_wp);
+        if (it->second.sme_wp2) free(it->second.sme_wp2);
+        g->as4_hetero_plans.erase(it);
+      }
+    }
+    auto prev = g->as4_fused_reducers.find(op_r);
+    if (prev != g->as4_fused_reducers.end() && prev->second.ane) {
+      mesh_as4_ane_destroy(prev->second.ane);
+    }
+    g->as4_fused_reducers[op_r] = As4FusedReducerPlan{op_g, op_u, op_s, op_r, ane};
+    g->as4_fused_skip_ops.insert(op_g);
+    g->as4_fused_skip_ops.insert(op_u);
+    g->as4_fused_skip_ops.insert(op_s);
     return 0;
   }
 }
