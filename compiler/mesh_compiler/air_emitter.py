@@ -5065,7 +5065,7 @@ exit:
         KV_len = int(sc.KV_len)
         D_k = int(sc.D_k)
         D_v = int(sc.D_v)
-        bk = 0
+        bk = 2147483647
 
         LOG2E = 1.4426950408889634
         scale_l2_hex = _f32_llvm_hex(float(sc.scale) * LOG2E)
@@ -5430,7 +5430,7 @@ sc_val:
   %sep = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 noundef 2, i32 {BQ}, i32 {BKV}, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %s_raw, i16 noundef zeroext %si, i32 noundef {dt_i8}, i32 noundef {dt_i8}, i32 noundef {dt_i32}) #12
   %sep_i = bitcast i8* %sep to i32*
   %sv_i = load i32, i32* %sep_i, align 4
-  %sv_f = sitofp i32 %sv_i to float
+  %sv_f = call fast float @air.convert.f.f32.s.i32(i32 %sv_i) #11
   %qg_s = add nuw i64 %q0_64, %slq64
   %kg_s = add nuw i64 %k0_64, %slk64
   %sq_idx = add nuw i64 %b_sq, %qg_s
@@ -5579,7 +5579,7 @@ exit:
             return AirKernelSpec(name, kind, 128)
 
         BM, BN = 64, 64
-        bk = 0
+        bk = 2147483647
         b_is_i4 = (q_bits == 4) and (self.cap.abi_version >= 2)
         dt_bf16 = self.cap.dtype_codes["bf16"]
         dt_f32 = self.cap.dtype_codes["f32"]
@@ -5766,7 +5766,7 @@ epi_st:
   %cp = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 noundef 2, i32 {BM}, i32 {BN}, i32 {bk}, i8 0, i8 1, i8 0, i32 0, i8* noundef nonnull %clo_raw, i16 noundef zeroext %i, i32 noundef {dt_i8}, i32 noundef {dt_b}, i32 noundef {dt_i32}) #12
   %cp_i = bitcast i8* %cp to i32*
   %ci = load i32, i32* %cp_i, align 4
-  %cf_lo = sitofp i32 %ci to float
+  %cf_lo = call fast float @air.convert.f.f32.s.i32(i32 %ci) #11
   %gm = add nuw i64 %row0_64, %lr64
   %gn = add nuw i64 %col0_64, %lc64
   %sap = getelementptr inbounds float, float addrspace(1)* %sA, i64 %gm
