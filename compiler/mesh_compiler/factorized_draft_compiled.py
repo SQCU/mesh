@@ -1,0 +1,711 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unified AOT Factorized Speculative Draft Forward + Backward Compiler.
+
+Defines `FactorizedDraftFwdBwdStep` strictly as a meta-traced PyTorch FX source
+DSL lowered AOT to:
+  - Apple Silicon Metal 4 + literal Apple AIR (`compile_factorized_draft_metal`,
+    via `compile_fx_to_metal(..., lowering_backend="air")` + `libmesh-graph.dylib`)
+  - NVIDIA SM120 CUDA SASS (`compile_factorized_draft(..., backend="cuda")`)
+
+Key guarantees:
+  - Zero eager PyTorch runtime execution (`EagerPyTorchGuardMode` remains armed).
+  - Supports all 4 factorized draft topologies:
+      * ``"parallel_block"``        (mask_mode=0: bidirectional intra-block + gathered ctx)
+      * ``"parallel_block_markov"`` (mask_mode=0 + rank-R gated Markov refinement head)
+      * ``"short_recurrence"``      (mask_mode=1: strict causal intra-block dk <= q_slot)
+      * ``"block_recurrent"``       (mask_mode=2: sub-block causal (dk//sb) <= (q_slot//sb))
+  - Supports all 3 KV source modes:
+      * ``"target_shared"`` (frozen target context KV; zero ctx KV backward work)
+      * ``"own_draft"``     (SSA exact `d_ctx_k, d_ctx_v` via `MG_OP_DRAFT_GATHER_GQA_BWD_CTX`)
+      * ``"hybrid"``        (learned residual context KV adapter + exact `d_ctx_k, d_ctx_v`)
+  - Zero ``[N, V]`` HBM logit allocation: top-k distillation CE + `d_hidden` execute
+    in chunked threadgroup SRAM (`MG_OP_LM_HEAD_TOPK_CE_BWD`), supporting both full
+    vocab ``V`` and reduced ``d2t`` draft vocab ``V_draft``.
+  - All surrounding linear / RMSNorm / elementwise / concat / embedding ops lower to
+    literal Apple AIR in the exact same ``MTLCommandBuffer`` and unified page-table arena.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import platform
+from typing import Any, Callable
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .fx_metal import CompiledFXMetal, compile_fx_to_metal
+from .numerics_ir import (
+    MG_DRAFT_MASK_BLOCK_RECURRENT,
+    MG_DRAFT_MASK_CAUSAL,
+    MG_DRAFT_MASK_PARALLEL,
+)
+
+
+VALID_TOPOLOGIES: frozenset[str] = frozenset({
+    "parallel_block",
+    "parallel_block_markov",
+    "short_recurrence",
+    "block_recurrent",
+})
+
+VALID_KV_SOURCES: frozenset[str] = frozenset({
+    "target_shared",
+    "own_draft",
+    "hybrid",
+})
+
+
+def topology_mask_mode(topology: str) -> int:
+    if topology in ("parallel_block", "parallel_block_markov"):
+        return MG_DRAFT_MASK_PARALLEL
+    if topology == "short_recurrence":
+        return MG_DRAFT_MASK_CAUSAL
+    if topology == "block_recurrent":
+        return MG_DRAFT_MASK_BLOCK_RECURRENT
+    raise ValueError(f"Unsupported factorized draft topology {topology!r}; expected one of {sorted(VALID_TOPOLOGIES)}")
+
+
+@dataclass(frozen=True)
+class FactorizedDraftConfig:
+    """Static architecture & compile-time shape specification for a factorized draft step."""
+
+    topology: str = "parallel_block"
+    kv_source: str = "target_shared"
+    hidden_size: int = 512
+    intermediate_size: int = 1024
+    vocab_size: int = 16384
+    num_heads: int = 8
+    num_kv_heads: int = 4
+    head_dim: int = 64
+    block_size: int = 8
+    sub_block_size: int = 2
+    num_layers: int = 2
+    softcap: float = 30.0
+    markov_rank: int = 128
+    rms_norm_eps: float = 1e-6
+    use_far_bias: bool = False
+    far_bias_f32: bool = False
+    num_blocks: int = 2
+    k_ctx: int = 32
+    ctx_len: int = 64
+    topk: int = 8
+    compute_weight_grads: bool = False
+
+    def __post_init__(self) -> None:
+        if self.topology not in VALID_TOPOLOGIES:
+            raise ValueError(f"Invalid topology {self.topology!r}; expected one of {sorted(VALID_TOPOLOGIES)}")
+        if self.kv_source not in VALID_KV_SOURCES:
+            raise ValueError(f"Invalid kv_source {self.kv_source!r}; expected one of {sorted(VALID_KV_SOURCES)}")
+        if self.num_heads <= 0 or self.num_kv_heads <= 0 or (self.num_heads % self.num_kv_heads) != 0:
+            raise ValueError(f"num_heads ({self.num_heads}) must be a positive multiple of num_kv_heads ({self.num_kv_heads})")
+        if self.block_size <= 0 or self.num_blocks <= 0 or self.num_layers <= 0:
+            raise ValueError("block_size, num_blocks, and num_layers must be positive")
+        if self.sub_block_size <= 0:
+            raise ValueError("sub_block_size must be positive")
+
+    @property
+    def total_tokens(self) -> int:
+        return int(self.num_blocks) * int(self.block_size)
+
+    @property
+    def mask_mode(self) -> int:
+        return topology_mask_mode(self.topology)
+
+    @property
+    def attn_scale(self) -> float:
+        return 1.0 / math.sqrt(float(self.head_dim))
+
+    @property
+    def need_ctx_grad(self) -> bool:
+        return self.kv_source in ("own_draft", "hybrid")
+
+
+class _AdjointTape:
+    """Reverse-mode adjoint accumulator keyed by FX tensor identity."""
+
+    def __init__(self) -> None:
+        self._grads: dict[int, list[torch.Tensor]] = {}
+
+    def add(self, tensor: torch.Tensor, grad: torch.Tensor) -> None:
+        key = id(tensor)
+        if key not in self._grads:
+            self._grads[key] = [grad]
+        else:
+            self._grads[key].append(grad)
+
+    def has(self, tensor: torch.Tensor) -> bool:
+        return id(tensor) in self._grads
+
+    def pop(self, tensor: torch.Tensor) -> torch.Tensor:
+        key = id(tensor)
+        parts = self._grads.pop(key)
+        acc = parts[0]
+        for g in parts[1:]:
+            acc = acc + g
+        return acc
+
+
+class _FactorizedDraftLayer(nn.Module):
+    """Single factorized draft transformer block (meta-traceable AOT FX source DSL)."""
+
+    def __init__(self, cfg: FactorizedDraftConfig) -> None:
+        super().__init__()
+        d = cfg.hidden_size
+        q_dim = cfg.num_heads * cfg.head_dim
+        kv_dim = cfg.num_kv_heads * cfg.head_dim
+        inter = cfg.intermediate_size
+
+        self.attn_norm_w = nn.Parameter(torch.ones(d, dtype=torch.bfloat16), requires_grad=False)
+        self.wq = nn.Parameter(torch.zeros(q_dim, d, dtype=torch.bfloat16), requires_grad=False)
+        self.wk = nn.Parameter(torch.zeros(kv_dim, d, dtype=torch.bfloat16), requires_grad=False)
+        self.wv = nn.Parameter(torch.zeros(kv_dim, d, dtype=torch.bfloat16), requires_grad=False)
+        self.wo = nn.Parameter(torch.zeros(d, q_dim, dtype=torch.bfloat16), requires_grad=False)
+
+        if cfg.kv_source == "hybrid":
+            self.ctx_k_adapter = nn.Parameter(torch.zeros(kv_dim, kv_dim, dtype=torch.bfloat16), requires_grad=False)
+            self.ctx_v_adapter = nn.Parameter(torch.zeros(kv_dim, kv_dim, dtype=torch.bfloat16), requires_grad=False)
+        else:
+            self.ctx_k_adapter = None
+            self.ctx_v_adapter = None
+
+        self.mlp_norm_w = nn.Parameter(torch.ones(d, dtype=torch.bfloat16), requires_grad=False)
+        self.w_gate = nn.Parameter(torch.zeros(inter, d, dtype=torch.bfloat16), requires_grad=False)
+        self.w_up = nn.Parameter(torch.zeros(inter, d, dtype=torch.bfloat16), requires_grad=False)
+        self.w_down = nn.Parameter(torch.zeros(d, inter, dtype=torch.bfloat16), requires_grad=False)
+
+
+class FactorizedDraftFwdBwdStep(nn.Module):
+    """Exportable fixed-shape factorized draft forward (+ optional exact `_AdjointTape` backward)."""
+
+    def __init__(self, cfg: FactorizedDraftConfig, *, compile_bwd: bool = True) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.compile_bwd = bool(compile_bwd)
+
+        d = cfg.hidden_size
+        v = cfg.vocab_size
+        self.embed_tokens = nn.Parameter(torch.zeros(v, d, dtype=torch.bfloat16), requires_grad=False)
+        self.input_proj = nn.Parameter(torch.zeros(d, 2 * d, dtype=torch.bfloat16), requires_grad=False)
+        self.layers = nn.ModuleList(_FactorizedDraftLayer(cfg) for _ in range(cfg.num_layers))
+
+        if cfg.topology == "parallel_block_markov":
+            r = cfg.markov_rank
+            self.markov_w1 = nn.Parameter(torch.zeros(v, r, dtype=torch.bfloat16), requires_grad=False)
+            self.markov_proj_x = nn.Parameter(torch.zeros(2 * r, d, dtype=torch.bfloat16), requires_grad=False)
+            self.markov_proj_tok = nn.Parameter(torch.zeros(2 * r, r, dtype=torch.bfloat16), requires_grad=False)
+            self.markov_out = nn.Parameter(torch.zeros(d, r, dtype=torch.bfloat16), requires_grad=False)
+        else:
+            self.markov_w1 = None
+            self.markov_proj_x = None
+            self.markov_proj_tok = None
+            self.markov_out = None
+
+        self.final_norm_w = nn.Parameter(torch.ones(d, dtype=torch.bfloat16), requires_grad=False)
+        self.lm_head_weight = nn.Parameter(torch.zeros(v, d, dtype=torch.bfloat16), requires_grad=False)
+
+    def forward(
+        self,
+        draft_tok_ids: torch.Tensor,          # [N] i32
+        cond_hidden: torch.Tensor,            # [N, D] bf16
+        ctx_k: torch.Tensor,                  # [L, C, H_kv, D_h] bf16
+        ctx_v: torch.Tensor,                  # [L, C, H_kv, D_h] bf16
+        ctx_idx: torch.Tensor,                # [nb, K_ctx] i32
+        ctx_valid: torch.Tensor,              # [nb, K_ctx] i32
+        topk_ids: torch.Tensor,               # [N, K_top] i32
+        topk_probs: torch.Tensor,             # [N, K_top] f32
+        row_weights: torch.Tensor,            # [N] f32
+        far_bias: torch.Tensor | None = None, # [L, nb, H_q, K_ctx] bf16 or f32
+        prev_tok_ids: torch.Tensor | None = None,  # [N] i32 (parallel_block_markov)
+    ) -> tuple[torch.Tensor, ...]:
+        cfg = self.cfg
+        n_tok = cfg.total_tokens
+        d = cfg.hidden_size
+        h_q = cfg.num_heads
+        h_kv = cfg.num_kv_heads
+        hd = cfg.head_dim
+        kv_dim = h_kv * hd
+        c_len = cfg.ctx_len
+        eps = cfg.rms_norm_eps
+        mask_mode = cfg.mask_mode
+        scale = cfg.attn_scale
+
+        # 1. Input token embedding + conditioning hidden fusion (AIR EMBEDDING + CONCAT + LINEAR)
+        emb = F.embedding(draft_tok_ids, self.embed_tokens)
+        in_pair = torch.cat([emb, cond_hidden], dim=-1)
+        x = F.linear(in_pair, self.input_proj)
+
+        layer_caches: list[dict[str, Any]] = []
+        for lid in range(cfg.num_layers):
+            layer = self.layers[lid]
+            x_in = x
+            h_norm = torch.ops.mesh.rms_norm(x_in, layer.attn_norm_w, eps)
+            q = F.linear(h_norm, layer.wq).reshape(n_tok, h_q, hd)
+            k_draft = F.linear(h_norm, layer.wk).reshape(n_tok, h_kv, hd)
+            v_draft = F.linear(h_norm, layer.wv).reshape(n_tok, h_kv, hd)
+
+            ck_raw = ctx_k[lid]
+            cv_raw = ctx_v[lid]
+            if cfg.kv_source == "hybrid":
+                assert layer.ctx_k_adapter is not None and layer.ctx_v_adapter is not None
+                ck = ck_raw + F.linear(ck_raw.reshape(c_len, kv_dim), layer.ctx_k_adapter).reshape(c_len, h_kv, hd)
+                cv = cv_raw + F.linear(cv_raw.reshape(c_len, kv_dim), layer.ctx_v_adapter).reshape(c_len, h_kv, hd)
+            else:
+                ck = ck_raw
+                cv = cv_raw
+
+            fb_l = far_bias[lid] if (cfg.use_far_bias and far_bias is not None) else None
+            attn_out, lse = torch.ops.mesh.draft_gather_gqa_fwd(
+                q, ck, cv, k_draft, v_draft, ctx_idx, ctx_valid, fb_l,
+                scale, cfg.block_size, mask_mode, cfg.sub_block_size,
+            )
+            attn_flat = attn_out.reshape(n_tok, h_q * hd)
+            x_post_attn = x_in + F.linear(attn_flat, layer.wo)
+
+            # SwiGLU MLP (decomposed into AIR LINEAR + AIR EW for exact analytical backward)
+            m_norm = torch.ops.mesh.rms_norm(x_post_attn, layer.mlp_norm_w, eps)
+            gate = F.linear(m_norm, layer.w_gate)
+            up = F.linear(m_norm, layer.w_up)
+            sig_g = torch.sigmoid(gate)
+            silu_g = gate * sig_g
+            mid = silu_g * up
+            x = x_post_attn + F.linear(mid, layer.w_down)
+
+            layer_caches.append({
+                "x_in": x_in,
+                "h_norm": h_norm,
+                "q": q,
+                "k_draft": k_draft,
+                "v_draft": v_draft,
+                "ck_raw": ck_raw,
+                "cv_raw": cv_raw,
+                "ck": ck,
+                "cv": cv,
+                "fb": fb_l,
+                "attn_out": attn_out,
+                "attn_flat": attn_flat,
+                "lse": lse,
+                "x_post_attn": x_post_attn,
+                "m_norm": m_norm,
+                "gate": gate,
+                "up": up,
+                "sig_g": sig_g,
+                "silu_g": silu_g,
+                "mid": mid,
+            })
+
+        markov_cache: dict[str, Any] | None = None
+        if cfg.topology == "parallel_block_markov":
+            assert (
+                self.markov_w1 is not None
+                and self.markov_proj_x is not None
+                and self.markov_proj_tok is not None
+                and self.markov_out is not None
+            )
+            r = cfg.markov_rank
+            p_tok = prev_tok_ids if prev_tok_ids is not None else draft_tok_ids
+            x_pre_markov = x
+            tok_lat = F.embedding(p_tok, self.markov_w1)
+            m_raw = F.linear(x_pre_markov, self.markov_proj_x) + F.linear(tok_lat, self.markov_proj_tok)
+            m_raw_t = m_raw.reshape(n_tok, 2, r).transpose(0, 1).contiguous()
+            m_gate = torch.sigmoid(m_raw_t[0])
+            m_cand = torch.tanh(m_raw_t[1])
+            m_lat = m_gate * m_cand
+            x = x_pre_markov + F.linear(m_lat, self.markov_out)
+            markov_cache = {
+                "x_pre_markov": x_pre_markov,
+                "tok_lat": tok_lat,
+                "m_gate": m_gate,
+                "m_cand": m_cand,
+                "m_lat": m_lat,
+            }
+
+        x_pre_final = x
+        h_final = torch.ops.mesh.rms_norm(x_pre_final, self.final_norm_w, eps)
+        tok_ce, d_h_final = torch.ops.mesh.lm_head_topk_ce_bwd(
+            h_final, self.lm_head_weight, topk_ids, topk_probs, row_weights, cfg.softcap
+        )
+
+        if not self.compile_bwd:
+            return (tok_ce, h_final)
+
+        # ---- Exact Reverse-Mode Adjoint Pass (_AdjointTape) ----
+        tape = _AdjointTape()
+        d_x = torch.ops.mesh.rms_norm_bwd(d_h_final, x_pre_final, self.final_norm_w, eps)
+        tape.add(x_pre_final, d_x)
+
+        weight_grads: list[torch.Tensor] = []
+
+        if markov_cache is not None:
+            assert self.markov_out is not None and self.markov_proj_x is not None and self.markov_proj_tok is not None
+            d_x_m_out = tape.pop(x_pre_final)
+            d_m_lat = torch.ops.mesh.linear_dx(d_x_m_out, self.markov_out)
+            if cfg.compute_weight_grads:
+                weight_grads.append(torch.ops.mesh.linear_dw(d_x_m_out, markov_cache["m_lat"]))
+            m_gate = markov_cache["m_gate"]
+            m_cand = markov_cache["m_cand"]
+            d_m_gate_pre = (d_m_lat * m_cand) * (m_gate * (1.0 - m_gate))
+            d_m_cand_pre = (d_m_lat * m_gate) * (1.0 - m_cand * m_cand)
+            d_m_raw = torch.cat([d_m_gate_pre, d_m_cand_pre], dim=-1)
+            d_x_from_m = torch.ops.mesh.linear_dx(d_m_raw, self.markov_proj_x)
+            if cfg.compute_weight_grads:
+                weight_grads.append(torch.ops.mesh.linear_dw(d_m_raw, markov_cache["x_pre_markov"]))
+                weight_grads.append(torch.ops.mesh.linear_dw(d_m_raw, markov_cache["tok_lat"]))
+            tape.add(markov_cache["x_pre_markov"], d_x_m_out + d_x_from_m)
+
+        d_ctx_k_layers: list[torch.Tensor] = []
+        d_ctx_v_layers: list[torch.Tensor] = []
+        d_far_bias_layers: list[torch.Tensor] = []
+
+        for lid in range(cfg.num_layers - 1, -1, -1):
+            layer = self.layers[lid]
+            lc = layer_caches[lid]
+            d_layer_out = tape.pop(lc["x_post_attn"] if lid == -1 else (layer_caches[lid + 1]["x_in"] if lid + 1 < cfg.num_layers else (markov_cache["x_pre_markov"] if markov_cache is not None else x_pre_final)))
+
+            # MLP backward
+            d_mid = torch.ops.mesh.linear_dx(d_layer_out, layer.w_down)
+            d_up = d_mid * lc["silu_g"]
+            d_silu_g = d_mid * lc["up"]
+            sig_g = lc["sig_g"]
+            d_gate = d_silu_g * (sig_g * (1.0 + lc["gate"] * (1.0 - sig_g)))
+            d_m_norm = torch.ops.mesh.linear_dx(d_gate, layer.w_gate) + torch.ops.mesh.linear_dx(d_up, layer.w_up)
+            d_x_post_attn = d_layer_out + torch.ops.mesh.rms_norm_bwd(d_m_norm, lc["x_post_attn"], layer.mlp_norm_w, eps)
+
+            if cfg.compute_weight_grads:
+                weight_grads.append(torch.ops.mesh.linear_dw(d_layer_out, lc["mid"]))
+                weight_grads.append(torch.ops.mesh.linear_dw(d_gate, lc["m_norm"]))
+                weight_grads.append(torch.ops.mesh.linear_dw(d_up, lc["m_norm"]))
+
+            # Attention backward
+            d_attn_flat = torch.ops.mesh.linear_dx(d_x_post_attn, layer.wo)
+            if cfg.compute_weight_grads:
+                weight_grads.append(torch.ops.mesh.linear_dw(d_x_post_attn, lc["attn_flat"]))
+
+            d_q, d_k_draft, d_v_draft, d_fb_l = torch.ops.mesh.draft_gather_gqa_bwd(
+                d_attn_flat.reshape(n_tok, h_q, hd),
+                lc["q"],
+                lc["attn_out"],
+                lc["lse"],
+                lc["ck"],
+                lc["cv"],
+                lc["k_draft"],
+                lc["v_draft"],
+                ctx_idx,
+                ctx_valid,
+                lc["fb"],
+                scale,
+                cfg.block_size,
+                mask_mode,
+                cfg.sub_block_size,
+            )
+            if cfg.use_far_bias and far_bias is not None:
+                d_far_bias_layers.append(d_fb_l)
+
+            if cfg.need_ctx_grad:
+                d_ck, d_cv = torch.ops.mesh.draft_gather_gqa_bwd_ctx(
+                    d_attn_flat.reshape(n_tok, h_q, hd),
+                    lc["q"],
+                    lc["attn_out"],
+                    lc["lse"],
+                    lc["ck"],
+                    lc["cv"],
+                    ctx_idx,
+                    ctx_valid,
+                    lc["fb"],
+                    scale,
+                    cfg.block_size,
+                    mask_mode,
+                    cfg.sub_block_size,
+                )
+                if cfg.kv_source == "hybrid":
+                    assert layer.ctx_k_adapter is not None and layer.ctx_v_adapter is not None
+                    d_ck_flat = d_ck.reshape(c_len, kv_dim)
+                    d_cv_flat = d_cv.reshape(c_len, kv_dim)
+                    d_ck_in = d_ck + torch.ops.mesh.linear_dx(d_ck_flat, layer.ctx_k_adapter).reshape(c_len, h_kv, hd)
+                    d_cv_in = d_cv + torch.ops.mesh.linear_dx(d_cv_flat, layer.ctx_v_adapter).reshape(c_len, h_kv, hd)
+                    if cfg.compute_weight_grads:
+                        weight_grads.append(torch.ops.mesh.linear_dw(d_ck_flat, lc["ck_raw"].reshape(c_len, kv_dim)))
+                        weight_grads.append(torch.ops.mesh.linear_dw(d_cv_flat, lc["cv_raw"].reshape(c_len, kv_dim)))
+                else:
+                    d_ck_in = d_ck
+                    d_cv_in = d_cv
+                d_ctx_k_layers.append(d_ck_in)
+                d_ctx_v_layers.append(d_cv_in)
+
+            d_q_flat = d_q.reshape(n_tok, h_q * hd)
+            d_kd_flat = d_k_draft.reshape(n_tok, kv_dim)
+            d_vd_flat = d_v_draft.reshape(n_tok, kv_dim)
+            d_h_norm = (
+                torch.ops.mesh.linear_dx(d_q_flat, layer.wq)
+                + torch.ops.mesh.linear_dx(d_kd_flat, layer.wk)
+                + torch.ops.mesh.linear_dx(d_vd_flat, layer.wv)
+            )
+            if cfg.compute_weight_grads:
+                weight_grads.append(torch.ops.mesh.linear_dw(d_q_flat, lc["h_norm"]))
+                weight_grads.append(torch.ops.mesh.linear_dw(d_kd_flat, lc["h_norm"]))
+                weight_grads.append(torch.ops.mesh.linear_dw(d_vd_flat, lc["h_norm"]))
+
+            d_x_in = d_x_post_attn + torch.ops.mesh.rms_norm_bwd(d_h_norm, lc["x_in"], layer.attn_norm_w, eps)
+            tape.add(lc["x_in"], d_x_in)
+
+        # Input fusion backward -> d_cond_hidden [N, D]
+        d_x0 = tape.pop(layer_caches[0]["x_in"])
+        d_in_pair = torch.ops.mesh.linear_dx(d_x0, self.input_proj)
+        if cfg.compute_weight_grads:
+            weight_grads.append(torch.ops.mesh.linear_dw(d_x0, in_pair))
+        d_in_pair_t = d_in_pair.reshape(n_tok, 2, d).transpose(0, 1).contiguous()
+        d_cond_hidden = d_in_pair_t[1]
+
+        outs: list[torch.Tensor] = [tok_ce, h_final, d_cond_hidden]
+        if cfg.need_ctx_grad:
+            d_ctx_k_layers.reverse()
+            d_ctx_v_layers.reverse()
+            d_ctx_k = (
+                d_ctx_k_layers[0].unsqueeze(0)
+                if len(d_ctx_k_layers) == 1
+                else torch.stack(d_ctx_k_layers, dim=0)
+            )
+            d_ctx_v = (
+                d_ctx_v_layers[0].unsqueeze(0)
+                if len(d_ctx_v_layers) == 1
+                else torch.stack(d_ctx_v_layers, dim=0)
+            )
+            outs.extend([d_ctx_k, d_ctx_v])
+        if cfg.use_far_bias and far_bias is not None:
+            d_far_bias_layers.reverse()
+            d_far_bias = (
+                d_far_bias_layers[0].unsqueeze(0)
+                if len(d_far_bias_layers) == 1
+                else torch.stack(d_far_bias_layers, dim=0)
+            )
+            outs.append(d_far_bias)
+        if cfg.compute_weight_grads:
+            outs.extend(weight_grads)
+        return tuple(outs)
+
+
+def _sample_meta_inputs(cfg: FactorizedDraftConfig, dev: str = "meta") -> tuple[Any, ...]:
+    n_tok = cfg.total_tokens
+    fb_dtype = torch.float32 if cfg.far_bias_f32 else torch.bfloat16
+    far_bias = (
+        torch.zeros((cfg.num_layers, cfg.num_blocks, cfg.num_heads, cfg.k_ctx), dtype=fb_dtype, device=dev)
+        if cfg.use_far_bias
+        else None
+    )
+    prev_tok_ids = (
+        torch.zeros((n_tok,), dtype=torch.int32, device=dev)
+        if cfg.topology == "parallel_block_markov"
+        else None
+    )
+    return (
+        torch.zeros((n_tok,), dtype=torch.int32, device=dev),
+        torch.zeros((n_tok, cfg.hidden_size), dtype=torch.bfloat16, device=dev),
+        torch.zeros((cfg.num_layers, cfg.ctx_len, cfg.num_kv_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev),
+        torch.zeros((cfg.num_layers, cfg.ctx_len, cfg.num_kv_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev),
+        torch.zeros((cfg.num_blocks, cfg.k_ctx), dtype=torch.int32, device=dev),
+        torch.zeros((cfg.num_blocks, cfg.k_ctx), dtype=torch.int32, device=dev),
+        torch.zeros((n_tok, cfg.topk), dtype=torch.int32, device=dev),
+        torch.zeros((n_tok, cfg.topk), dtype=torch.float32, device=dev),
+        torch.zeros((n_tok,), dtype=torch.float32, device=dev),
+        far_bias,
+        prev_tok_ids,
+    )
+
+
+def make_numpy_weight_loader(
+    mod: FactorizedDraftFwdBwdStep,
+    *,
+    seed: int = 1234,
+    scale: float = 0.04,
+) -> tuple[Callable[[str], torch.Tensor], dict[str, np.ndarray]]:
+    """Create a deterministic zero-eager-PyTorch weight loader backed by pure NumPy FP32->BF16 arrays."""
+    rng = np.random.default_rng(seed)
+    weights_f64: dict[str, np.ndarray] = {}
+    weights_pt: dict[str, torch.Tensor] = {}
+    for name, param in mod.state_dict().items():
+        shape = tuple(int(s) for s in param.shape)
+        if name.endswith("_norm_w"):
+            arr = rng.uniform(0.85, 1.15, size=shape).astype(np.float32)
+        else:
+            fan_in = shape[-1] if len(shape) >= 2 else 1
+            std = min(scale, 0.5 / math.sqrt(max(fan_in, 1)))
+            arr = (rng.standard_normal(shape) * std).astype(np.float32)
+        t_bf16 = torch.from_numpy(arr).to(torch.bfloat16).contiguous()
+        weights_pt[name] = t_bf16
+        weights_f64[name] = t_bf16.to(torch.float32).numpy().astype(np.float64)
+
+    def _loader(name: str) -> torch.Tensor:
+        return weights_pt[name]
+
+    return _loader, weights_f64
+
+
+@dataclass
+class CompiledFactorizedDraft:
+    """High-level AOT handle for `FactorizedDraftFwdBwdStep` on Apple Silicon Metal 4 + AIR."""
+
+    cfg: FactorizedDraftConfig
+    graph: CompiledFXMetal
+    compile_bwd: bool
+    weight_arrays_f64: dict[str, np.ndarray] | None = None
+
+    @property
+    def stats(self) -> Any:
+        return self.graph.stats
+
+    @property
+    def arena_mib(self) -> float:
+        st = self.graph.stats
+        total_b = int(st.page_table_bytes) if int(st.page_table_bytes) > 0 else int(st.arena_bytes)
+        return float(total_b) / (1024.0 * 1024.0)
+
+    def state_view(self, name: str) -> torch.Tensor:
+        return self.graph.state_view(name)
+
+    def run_step(
+        self,
+        *,
+        draft_tok_ids: torch.Tensor,
+        cond_hidden: torch.Tensor,
+        ctx_k: torch.Tensor,
+        ctx_v: torch.Tensor,
+        ctx_idx: torch.Tensor,
+        ctx_valid: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_probs: torch.Tensor,
+        row_weights: torch.Tensor,
+        far_bias: torch.Tensor | None = None,
+        prev_tok_ids: torch.Tensor | None = None,
+        n_steps: int = 1,
+        warm_steps: int = 0,
+    ) -> dict[str, Any]:
+        cg = self.graph
+        cg.state_view("draft_tok_ids").copy_(draft_tok_ids)
+        cg.state_view("cond_hidden").copy_(cond_hidden)
+        cg.state_view("ctx_k").copy_(ctx_k)
+        cg.state_view("ctx_v").copy_(ctx_v)
+        cg.state_view("ctx_idx").copy_(ctx_idx)
+        cg.state_view("ctx_valid").copy_(ctx_valid)
+        cg.state_view("topk_ids").copy_(topk_ids)
+        cg.state_view("topk_probs").copy_(topk_probs)
+        cg.state_view("row_weights").copy_(row_weights)
+        if self.cfg.use_far_bias and far_bias is not None:
+            cg.state_view("far_bias").copy_(far_bias)
+        if self.cfg.topology == "parallel_block_markov" and prev_tok_ids is not None:
+            cg.state_view("prev_tok_ids").copy_(prev_tok_ids)
+
+        ms, wall_ms, _ = cg.run(n_steps, warm_steps=warm_steps)
+        vs = cg.output_views()
+        idx = 0
+        out: dict[str, Any] = {
+            "ms": float(ms),
+            "wall_ms": float(wall_ms),
+            "tok_ce": vs[idx].clone(),
+            "h_final": vs[idx + 1].clone(),
+        }
+        idx += 2
+        if self.compile_bwd:
+            out["d_cond_hidden"] = vs[idx].clone()
+            idx += 1
+            if self.cfg.need_ctx_grad:
+                out["d_ctx_k"] = vs[idx].clone()
+                out["d_ctx_v"] = vs[idx + 1].clone()
+                idx += 2
+            if self.cfg.use_far_bias and far_bias is not None:
+                out["d_far_bias"] = vs[idx].clone()
+                idx += 1
+            if self.cfg.compute_weight_grads:
+                out["weight_grads"] = [v.clone() for v in vs[idx:]]
+        return out
+
+    def close(self) -> None:
+        self.graph.close()
+
+
+def compile_factorized_draft_metal(
+    cfg: FactorizedDraftConfig,
+    *,
+    compile_bwd: bool = True,
+    weight_loader: Callable[[str], torch.Tensor] | None = None,
+    seed: int = 1234,
+    lowering_backend: str = "air",
+    comm_id: str | None = None,
+) -> CompiledFactorizedDraft:
+    """Compile `FactorizedDraftFwdBwdStep` AOT via `meta` tracing -> `compile_fx_to_metal(lowering_backend='air')`."""
+    with torch.device("meta"):
+        mod = FactorizedDraftFwdBwdStep(cfg, compile_bwd=compile_bwd)
+    ep = torch.export.export(mod, _sample_meta_inputs(cfg, dev="meta"))
+
+    weights_f64: dict[str, np.ndarray] | None = None
+    eff_loader = weight_loader
+    if eff_loader is None:
+        eff_loader, weights_f64 = make_numpy_weight_loader(mod, seed=seed)
+
+    cid = comm_id or f"fdraft_{cfg.topology}_{cfg.kv_source}_l{cfg.num_layers}_b{cfg.block_size}"
+    cg = compile_fx_to_metal(
+        ep,
+        world_size=1,
+        rank=0,
+        comm_id=cid,
+        weight_loader=eff_loader,
+        lowering_backend=lowering_backend,
+    )
+    return CompiledFactorizedDraft(
+        cfg=cfg,
+        graph=cg,
+        compile_bwd=compile_bwd,
+        weight_arrays_f64=weights_f64,
+    )
+
+
+def compile_factorized_draft(
+    cfg: FactorizedDraftConfig,
+    *,
+    backend: str = "auto",
+    compile_bwd: bool = True,
+    weight_loader: Callable[[str], torch.Tensor] | None = None,
+    seed: int = 1234,
+    lowering_backend: str = "air",
+    comm_id: str | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Unified cross-backend dispatcher: MPS/macOS -> Metal 4/AIR, CUDA -> SM120 draft / SASS backend."""
+    req = str(backend).strip().lower()
+    if req == "auto":
+        if platform.system() == "Darwin":
+            req = "metal"
+        elif torch.cuda.is_available():
+            req = "cuda"
+        else:
+            req = "metal"
+
+    if req in ("metal", "mps", "air"):
+        return compile_factorized_draft_metal(
+            cfg,
+            compile_bwd=compile_bwd,
+            weight_loader=weight_loader,
+            seed=seed,
+            lowering_backend=lowering_backend,
+            comm_id=comm_id,
+        )
+
+    if req in ("cuda", "sm120", "sass"):
+        with torch.device("meta"):
+            mod = FactorizedDraftFwdBwdStep(cfg, compile_bwd=compile_bwd)
+        ep = torch.export.export(mod, _sample_meta_inputs(cfg, dev="meta"))
+        try:
+            from . import sm120_draft_backend  # type: ignore[attr-defined]
+
+            if hasattr(sm120_draft_backend, "compile_factorized_draft_cuda"):
+                return sm120_draft_backend.compile_factorized_draft_cuda(
+                    cfg, ep, compile_bwd=compile_bwd, weight_loader=weight_loader, **kwargs
+                )
+        except ImportError:
+            pass
+        from .fx_cuda_sass import compile_fx_cuda_sass
+
+        return compile_fx_cuda_sass(ep.graph_module, **kwargs)
+
+    raise ValueError(f"Unsupported backend {backend!r}; expected 'auto', 'metal', or 'cuda'")

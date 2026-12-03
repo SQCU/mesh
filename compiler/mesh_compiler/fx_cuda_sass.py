@@ -23,6 +23,7 @@ from typing import Any
 import torch
 from torch import fx
 
+from . import numerics_ir as _numerics_ir
 from .codec_registry import RAD_FWHT64_BASIS, OrthoBasis, ShardSpec, from_abi_id
 from .compiled_plan import ScopedWorkspacePlan, WorkspaceSlotSpec
 from .hardware_model import RTX_5090_NODE
@@ -115,6 +116,22 @@ from .sm120_runtime import (
     wcodec_blk64_linear,
 )
 
+# Canonical factorized draft opcodes (getattr fallback avoids merge races)
+MG_OP_LINEAR_DW: int = int(getattr(_numerics_ir, "MG_OP_LINEAR_DW", 30))
+MG_OP_ZERO_F32: int = int(getattr(_numerics_ir, "MG_OP_ZERO_F32", 42))
+MG_OP_DRAFT_GATHER_GQA_FWD: int = int(
+    getattr(_numerics_ir, "MG_OP_DRAFT_GATHER_GQA_FWD", 115)
+)
+MG_OP_DRAFT_GATHER_GQA_BWD: int = int(
+    getattr(_numerics_ir, "MG_OP_DRAFT_GATHER_GQA_BWD", 116)
+)
+MG_OP_LM_HEAD_TOPK_CE_BWD: int = int(
+    getattr(_numerics_ir, "MG_OP_LM_HEAD_TOPK_CE_BWD", 117)
+)
+MG_OP_DRAFT_GATHER_GQA_BWD_CTX: int = int(
+    getattr(_numerics_ir, "MG_OP_DRAFT_GATHER_GQA_BWD_CTX", 118)
+)
+
 # SM120-private IR op kinds (non-colliding with native mesh-graph.h opcodes 1..999)
 SM120_OP_FUSED_ADD_RMS_NORM = 1001
 SM120_OP_SKINNY_GEMV_BF16 = 1002
@@ -149,6 +166,7 @@ class SasserCompileConfig:
     enable_recurrent_carry: bool = True
     enable_auto_residual_carry: bool = False
     enable_wcodec_blk64: bool = True
+    enable_sm120_draft_kernels: bool = True
     max_skinny_gemv_m: int = 4
     min_skinny_gemv_k: int = 64
     max_skinny_gemv_n: int = 16384
@@ -207,6 +225,7 @@ class SasserLoweringReport:
     matched_kv_ops: int = 0
     matched_moe_ops: int = 0
     matched_wire_ops: int = 0
+    matched_draft_ops: int = 0
     tile_algebra_summary: dict[str, Any] = field(default_factory=dict)
     collective_stream_summary: dict[str, Any] = field(default_factory=dict)
     recurrent_codec_certificate: dict[str, Any] = field(default_factory=dict)
@@ -229,6 +248,7 @@ class SasserLoweringReport:
             + self.matched_kv_ops
             + self.matched_moe_ops
             + self.matched_wire_ops
+            + self.matched_draft_ops
         )
 
 
@@ -291,6 +311,30 @@ _PARALLEL_JOIN_TARGETS = frozenset({
     "mesh::parallel_join.default",
     "mesh::parallel_join",
 })
+_DRAFT_GATHER_GQA_FWD_TARGETS = frozenset({
+    "mesh::draft_gather_gqa_fwd.default",
+    "mesh::draft_gather_gqa_fwd",
+    "vllm_sasser::draft_gather_gqa_fwd.default",
+    "vllm_sasser::draft_gather_gqa_fwd",
+})
+_DRAFT_GATHER_GQA_BWD_TARGETS = frozenset({
+    "mesh::draft_gather_gqa_bwd.default",
+    "mesh::draft_gather_gqa_bwd",
+    "vllm_sasser::draft_gather_gqa_bwd.default",
+    "vllm_sasser::draft_gather_gqa_bwd",
+})
+_DRAFT_GATHER_GQA_BWD_CTX_TARGETS = frozenset({
+    "mesh::draft_gather_gqa_bwd_ctx.default",
+    "mesh::draft_gather_gqa_bwd_ctx",
+    "vllm_sasser::draft_gather_gqa_bwd_ctx.default",
+    "vllm_sasser::draft_gather_gqa_bwd_ctx",
+})
+_LM_HEAD_TOPK_CE_BWD_TARGETS = frozenset({
+    "mesh::lm_head_topk_ce_bwd.default",
+    "mesh::lm_head_topk_ce_bwd",
+    "vllm_sasser::lm_head_topk_ce_bwd.default",
+    "vllm_sasser::lm_head_topk_ce_bwd",
+})
 
 
 def _torch_to_mg_dtype(dt: torch.dtype | None) -> int:
@@ -323,6 +367,8 @@ def _target_name(target: Any) -> str:
             return str(target.name())
         except TypeError:
             pass
+    if hasattr(target, "_qualified_op_name"):
+        return str(target._qualified_op_name)
     return getattr(target, "__qualname__", str(target))
 
 
@@ -1568,6 +1614,212 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
                     )
                 )
                 matched = True
+
+        # 13. Factorized SM120 draft ops (MG_OP_DRAFT_GATHER_GQA_FWD/BWD/BWD_CTX, MG_OP_LM_HEAD_TOPK_CE_BWD)
+        elif _is_exact_target(fx_node, _DRAFT_GATHER_GQA_FWD_TARGETS):
+            from .sm120_draft_backend import (
+                estimate_draft_gqa_fwd_scratch_bytes,
+                parse_draft_mask_mode,
+            )
+
+            inps = []
+            _collect_fx_node_inputs(fx_node.args, inps)
+            _collect_fx_node_inputs(fx_node.kwargs, inps)
+            q_node = fx_node.args[0] if len(fx_node.args) > 0 and isinstance(fx_node.args[0], fx.Node) else None
+            kd_node = fx_node.args[3] if len(fx_node.args) > 3 and isinstance(fx_node.args[3], fx.Node) else None
+            ci_node = fx_node.args[5] if len(fx_node.args) > 5 and isinstance(fx_node.args[5], fx.Node) else None
+            q_sh, q_dt, q_dev = _node_meta_info(q_node) if q_node is not None else (None, None, None)
+            kd_sh, _, _ = _node_meta_info(kd_node) if kd_node is not None else (None, None, None)
+            ci_sh, _, _ = _node_meta_info(ci_node) if ci_node is not None else (None, None, None)
+            nb_i = int(ci_sh[0]) if ci_sh and len(ci_sh) >= 2 else 1
+            k_ctx_i = int(ci_sh[1]) if ci_sh and len(ci_sh) >= 2 else 0
+            h_q_i = int(q_sh[1]) if q_sh and len(q_sh) >= 3 else 0
+            d_i = int(q_sh[2]) if q_sh and len(q_sh) >= 3 else 0
+            h_kv_i = int(kd_sh[1]) if kd_sh and len(kd_sh) >= 3 else h_q_i
+            scale_f = float(fx_node.args[8]) if len(fx_node.args) > 8 and isinstance(fx_node.args[8], (int, float)) else float(fx_node.kwargs.get("scale", (d_i**-0.5) if d_i > 0 else 1.0))
+            blk_arg = fx_node.args[9] if len(fx_node.args) > 9 else fx_node.kwargs.get("block_size", None)
+            blk_i = int(blk_arg) if isinstance(blk_arg, int) and blk_arg > 0 else ((int(q_sh[0]) // nb_i) if (q_sh and len(q_sh) >= 3 and nb_i > 0) else 1)
+            g_i = (h_q_i // h_kv_i) if (h_q_i > 0 and h_kv_i > 0) else 1
+            raw_mm = fx_node.args[10] if len(fx_node.args) > 10 else fx_node.kwargs.get("mask_mode", 0)
+            mm_i = parse_draft_mask_mode(raw_mm)
+            sb_i = int(fx_node.args[11]) if len(fx_node.args) > 11 and isinstance(fx_node.args[11], int) else int(fx_node.kwargs.get("sub_block_size", 1))
+            scratch_b = (
+                estimate_draft_gqa_fwd_scratch_bytes(nb_i, h_kv_i, g_i, blk_i, k_ctx_i, d_i)
+                if d_i > 0 and h_kv_i > 0
+                else 256
+            )
+            nodes.append(
+                IRNode(
+                    kind=MG_OP_DRAFT_GATHER_GQA_FWD,
+                    mg_dtype=_torch_to_mg_dtype(q_dt) if q_dt is not None else mg_dt,
+                    inputs=list(inps),
+                    outputs=[fx_node.name],
+                    u=[nb_i, blk_i, h_q_i, h_kv_i, d_i, k_ctx_i, mm_i, sb_i],
+                    f=[scale_f, 0.0, 0.0, 0.0],
+                    region_id=cur_region,
+                    branch_id=cur_branch,
+                    attrs={
+                        "fx_node": fx_node.name,
+                        "device": q_dev or dev,
+                        "scratch_bytes": scratch_b,
+                        "mask_mode": mm_i,
+                        "sub_block_size": sb_i,
+                    },
+                )
+            )
+            matched = True
+
+        elif _is_exact_target(fx_node, _DRAFT_GATHER_GQA_BWD_TARGETS):
+            from .sm120_draft_backend import (
+                estimate_draft_gqa_bwd_scratch_bytes,
+                parse_draft_mask_mode,
+            )
+
+            inps = []
+            _collect_fx_node_inputs(fx_node.args, inps)
+            _collect_fx_node_inputs(fx_node.kwargs, inps)
+            # Canonical schema: (d_out, q, out, lse, ctx_k, ctx_v, k_draft, v_draft, ctx_idx, ctx_valid, far_bias, scale, block_size, mask_mode, sub_block_size)
+            q_node = fx_node.args[1] if len(fx_node.args) > 1 and isinstance(fx_node.args[1], fx.Node) else None
+            kd_node = fx_node.args[6] if len(fx_node.args) > 6 and isinstance(fx_node.args[6], fx.Node) else None
+            ci_node = fx_node.args[8] if len(fx_node.args) > 8 and isinstance(fx_node.args[8], fx.Node) else None
+            q_sh, q_dt, q_dev = _node_meta_info(q_node) if q_node is not None else (None, None, None)
+            kd_sh, _, _ = _node_meta_info(kd_node) if kd_node is not None else (None, None, None)
+            ci_sh, _, _ = _node_meta_info(ci_node) if ci_node is not None else (None, None, None)
+            nb_i = int(ci_sh[0]) if ci_sh and len(ci_sh) >= 2 else 1
+            k_ctx_i = int(ci_sh[1]) if ci_sh and len(ci_sh) >= 2 else 0
+            h_q_i = int(q_sh[1]) if q_sh and len(q_sh) >= 3 else 0
+            d_i = int(q_sh[2]) if q_sh and len(q_sh) >= 3 else 0
+            h_kv_i = int(kd_sh[1]) if kd_sh and len(kd_sh) >= 3 else h_q_i
+            scale_f = float(fx_node.args[11]) if len(fx_node.args) > 11 and isinstance(fx_node.args[11], (int, float)) else float(fx_node.kwargs.get("scale", (d_i**-0.5) if d_i > 0 else 1.0))
+            blk_arg = fx_node.args[12] if len(fx_node.args) > 12 else fx_node.kwargs.get("block_size", None)
+            blk_i = int(blk_arg) if isinstance(blk_arg, int) and blk_arg > 0 else ((int(q_sh[0]) // nb_i) if (q_sh and len(q_sh) >= 3 and nb_i > 0) else 1)
+            g_i = (h_q_i // h_kv_i) if (h_q_i > 0 and h_kv_i > 0) else 1
+            raw_mm = fx_node.args[13] if len(fx_node.args) > 13 else fx_node.kwargs.get("mask_mode", 0)
+            mm_i = parse_draft_mask_mode(raw_mm)
+            sb_i = int(fx_node.args[14]) if len(fx_node.args) > 14 and isinstance(fx_node.args[14], int) else int(fx_node.kwargs.get("sub_block_size", 1))
+            scratch_b = (
+                estimate_draft_gqa_bwd_scratch_bytes(nb_i, h_kv_i, g_i, blk_i, k_ctx_i, d_i)
+                if d_i > 0 and h_kv_i > 0
+                else 256
+            )
+            nodes.append(
+                IRNode(
+                    kind=MG_OP_DRAFT_GATHER_GQA_BWD,
+                    mg_dtype=_torch_to_mg_dtype(q_dt) if q_dt is not None else mg_dt,
+                    inputs=list(inps),
+                    outputs=[fx_node.name],
+                    u=[nb_i, blk_i, h_q_i, h_kv_i, d_i, k_ctx_i, mm_i, sb_i],
+                    f=[scale_f, 0.0, 0.0, 0.0],
+                    region_id=cur_region,
+                    branch_id=cur_branch,
+                    attrs={
+                        "fx_node": fx_node.name,
+                        "device": q_dev or dev,
+                        "scratch_bytes": scratch_b,
+                        "mask_mode": mm_i,
+                        "sub_block_size": sb_i,
+                        "need_ctx_grad": False,
+                    },
+                )
+            )
+            matched = True
+
+        elif _is_exact_target(fx_node, _DRAFT_GATHER_GQA_BWD_CTX_TARGETS):
+            from .sm120_draft_backend import (
+                estimate_draft_gqa_bwd_scratch_bytes,
+                parse_draft_mask_mode,
+            )
+
+            inps = []
+            _collect_fx_node_inputs(fx_node.args, inps)
+            _collect_fx_node_inputs(fx_node.kwargs, inps)
+            # Canonical schema: (d_out, q, out, lse, ctx_k, ctx_v, ctx_idx, ctx_valid, far_bias, scale, block_size, mask_mode, sub_block_size)
+            q_node = fx_node.args[1] if len(fx_node.args) > 1 and isinstance(fx_node.args[1], fx.Node) else None
+            ck_node = fx_node.args[4] if len(fx_node.args) > 4 and isinstance(fx_node.args[4], fx.Node) else None
+            ci_node = fx_node.args[6] if len(fx_node.args) > 6 and isinstance(fx_node.args[6], fx.Node) else None
+            q_sh, q_dt, q_dev = _node_meta_info(q_node) if q_node is not None else (None, None, None)
+            ck_sh, _, _ = _node_meta_info(ck_node) if ck_node is not None else (None, None, None)
+            ci_sh, _, _ = _node_meta_info(ci_node) if ci_node is not None else (None, None, None)
+            nb_i = int(ci_sh[0]) if ci_sh and len(ci_sh) >= 2 else 1
+            k_ctx_i = int(ci_sh[1]) if ci_sh and len(ci_sh) >= 2 else 0
+            h_q_i = int(q_sh[1]) if q_sh and len(q_sh) >= 3 else 0
+            d_i = int(q_sh[2]) if q_sh and len(q_sh) >= 3 else 0
+            h_kv_i = int(ck_sh[1]) if ck_sh and len(ck_sh) >= 3 else h_q_i
+            scale_f = float(fx_node.args[9]) if len(fx_node.args) > 9 and isinstance(fx_node.args[9], (int, float)) else float(fx_node.kwargs.get("scale", (d_i**-0.5) if d_i > 0 else 1.0))
+            blk_arg = fx_node.args[10] if len(fx_node.args) > 10 else fx_node.kwargs.get("block_size", None)
+            blk_i = int(blk_arg) if isinstance(blk_arg, int) and blk_arg > 0 else ((int(q_sh[0]) // nb_i) if (q_sh and len(q_sh) >= 3 and nb_i > 0) else 1)
+            g_i = (h_q_i // h_kv_i) if (h_q_i > 0 and h_kv_i > 0) else 1
+            raw_mm = fx_node.args[11] if len(fx_node.args) > 11 else fx_node.kwargs.get("mask_mode", 0)
+            mm_i = parse_draft_mask_mode(raw_mm)
+            sb_i = int(fx_node.args[12]) if len(fx_node.args) > 12 and isinstance(fx_node.args[12], int) else int(fx_node.kwargs.get("sub_block_size", 1))
+            scratch_b = (
+                estimate_draft_gqa_bwd_scratch_bytes(nb_i, h_kv_i, g_i, blk_i, k_ctx_i, d_i)
+                if d_i > 0 and h_kv_i > 0
+                else 256
+            )
+            nodes.append(
+                IRNode(
+                    kind=MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
+                    mg_dtype=_torch_to_mg_dtype(q_dt) if q_dt is not None else mg_dt,
+                    inputs=list(inps),
+                    outputs=[fx_node.name],
+                    u=[nb_i, blk_i, h_q_i, h_kv_i, d_i, k_ctx_i, mm_i, sb_i],
+                    f=[scale_f, 0.0, 1.0, 0.0],
+                    region_id=cur_region,
+                    branch_id=cur_branch,
+                    attrs={
+                        "fx_node": fx_node.name,
+                        "device": q_dev or dev,
+                        "scratch_bytes": scratch_b,
+                        "mask_mode": mm_i,
+                        "sub_block_size": sb_i,
+                        "need_ctx_grad": True,
+                    },
+                )
+            )
+            matched = True
+
+        elif _is_exact_target(fx_node, _LM_HEAD_TOPK_CE_BWD_TARGETS):
+            from .sm120_draft_backend import estimate_lm_head_topk_ce_scratch_bytes
+
+            inps = []
+            _collect_fx_node_inputs(fx_node.args, inps)
+            _collect_fx_node_inputs(fx_node.kwargs, inps)
+            h_node = fx_node.args[0] if len(fx_node.args) > 0 and isinstance(fx_node.args[0], fx.Node) else None
+            w_node = fx_node.args[1] if len(fx_node.args) > 1 and isinstance(fx_node.args[1], fx.Node) else None
+            t_node = fx_node.args[2] if len(fx_node.args) > 2 and isinstance(fx_node.args[2], fx.Node) else None
+            h_sh, h_dt, h_dev = _node_meta_info(h_node) if h_node is not None else (None, None, None)
+            w_sh, _, _ = _node_meta_info(w_node) if w_node is not None else (None, None, None)
+            t_sh, _, _ = _node_meta_info(t_node) if t_node is not None else (None, None, None)
+            d_i = int(h_sh[-1]) if h_sh and len(h_sh) >= 1 else 0
+            n_i = (math.prod(h_sh[:-1]) if len(h_sh) > 1 else 1) if h_sh else 0
+            v_i = int(w_sh[0]) if w_sh and len(w_sh) >= 2 else 0
+            k_i = int(t_sh[-1]) if t_sh and len(t_sh) >= 1 else 0
+            sc_f = float(fx_node.args[5]) if len(fx_node.args) > 5 and isinstance(fx_node.args[5], (int, float)) else float(fx_node.kwargs.get("softcap", 30.0))
+            scratch_b = (
+                estimate_lm_head_topk_ce_scratch_bytes(n_i, d_i, v_i)
+                if n_i > 0 and d_i > 0 and v_i > 0
+                else 256
+            )
+            nodes.append(
+                IRNode(
+                    kind=MG_OP_LM_HEAD_TOPK_CE_BWD,
+                    mg_dtype=_torch_to_mg_dtype(h_dt) if h_dt is not None else mg_dt,
+                    inputs=list(inps),
+                    outputs=[fx_node.name],
+                    u=[n_i, d_i, v_i, k_i, 0, 0, 0, 0],
+                    f=[sc_f, 0.0, 0.0, 0.0],
+                    region_id=cur_region,
+                    branch_id=cur_branch,
+                    attrs={
+                        "fx_node": fx_node.name,
+                        "device": h_dev or dev,
+                        "scratch_bytes": scratch_b,
+                        "softcap": sc_f,
+                    },
+                )
+            )
+            matched = True
 
         if not matched:
             opaque_inps: list[str] = []
@@ -2839,6 +3091,50 @@ class PassSelectSm120Lowering:
                 selected += (
                     node.attrs["lowering_target"] != LoweringTarget.PYTORCH_FALLBACK
                 )
+            elif node.kind in (
+                MG_OP_DRAFT_GATHER_GQA_FWD,
+                MG_OP_DRAFT_GATHER_GQA_BWD,
+                MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
+            ):
+                d_head = int(node.u[4]) if len(node.u) > 4 else 0
+                d_ok = d_head in (0, 64, 128, 256, 512)
+                if self.config.enable_sm120_draft_kernels and d_ok:
+                    node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
+                    node.attrs["backend"] = "sm120_draft_backend"
+                    node.cert = LoweringCertificate(
+                        node_idx=-1,
+                        workspace_scope_id="sm120_draft_arena",
+                        witnesses=(
+                            EquivalenceWitness(
+                                kind="bounded_rounding",
+                                rule=f"sm120_draft_gqa_mma_op_{int(node.kind)}",
+                                achieved_snr_db=0.0,
+                                cast_points=("bf16_mma_fp32_accum",),
+                            ),
+                        ),
+                    )
+                    selected += 1
+                else:
+                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+            elif node.kind == MG_OP_LM_HEAD_TOPK_CE_BWD:
+                if self.config.enable_sm120_draft_kernels:
+                    node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
+                    node.attrs["backend"] = "sm120_draft_backend"
+                    node.cert = LoweringCertificate(
+                        node_idx=-1,
+                        workspace_scope_id="sm120_draft_arena",
+                        witnesses=(
+                            EquivalenceWitness(
+                                kind="bounded_rounding",
+                                rule="sm120_lm_head_topk_ce_l2_1pass_mma",
+                                achieved_snr_db=0.0,
+                                cast_points=("bf16_mma_fp32_online_lse",),
+                            ),
+                        ),
+                    )
+                    selected += 1
+                else:
+                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
             else:
                 node.attrs.setdefault(
                     "lowering_target", LoweringTarget.PYTORCH_FALLBACK
@@ -3080,6 +3376,47 @@ class PassPlanTransientArena:
                 )
             )
             offset += size
+
+        # Reserve static aligned scratch slots for SM120 draft ops (zero per-step HBM allocs!)
+        draft_scratch_ops = (
+            MG_OP_DRAFT_GATHER_GQA_FWD,
+            MG_OP_DRAFT_GATHER_GQA_BWD,
+            MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
+            MG_OP_LM_HEAD_TOPK_CE_BWD,
+        )
+        draft_scratch_max = 0
+        draft_scratch_nodes: list[IRNode] = []
+        for node in graph.nodes:
+            if (
+                node.kind in draft_scratch_ops
+                and node.attrs.get("lowering_target") == LoweringTarget.SM120_CERTIFIED_TC_CUDA
+            ):
+                sb = int(node.attrs.get("scratch_bytes", 0))
+                if sb > 0:
+                    draft_scratch_max = max(draft_scratch_max, sb)
+                    draft_scratch_nodes.append(node)
+        if draft_scratch_max > 0 and draft_scratch_nodes:
+            # Draft ops execute sequentially on the graph stream and can safely alias
+            # a single bounded aligned scratch slot (always < 4 MiB for LM head).
+            offset = (offset + eff_align - 1) & ~(eff_align - 1)
+            draft_slot_id = len(slot_specs)
+            aligned_sb = (draft_scratch_max + eff_align - 1) & ~(eff_align - 1)
+            slot_specs.append(
+                WorkspaceSlotSpec(
+                    slot_id=draft_slot_id,
+                    byte_offset=offset,
+                    nbytes=aligned_sb,
+                    align=eff_align,
+                    value_names=("__sm120_draft_scratch",),
+                    mem_scope=MemScope.TRANSIENT_ARENA,
+                )
+            )
+            slot_sizes.append(aligned_sb)
+            for node in draft_scratch_nodes:
+                node.attrs["workspace_slot_id"] = draft_slot_id
+                node.attrs["workspace_byte_offset"] = offset
+                node.attrs["workspace_nbytes"] = aligned_sb
+            offset += aligned_sb
 
         workspace_plan = ScopedWorkspacePlan(
             scope_id=scope_id,
@@ -3790,9 +4127,64 @@ def lower_fx_graph_to_sm120_sass(
     matched_kv_ops = 0
     matched_moe_ops = 0
     matched_wire_ops = 0
+    matched_draft_ops = 0
     replaced_nodes: list[fx.Node] = []
 
     for ir_node in ir_graph.nodes:
+        # Bind lifted factorized SM120 draft ops to sm120_draft_backend (vllm_sasser::*)
+        if (
+            cfg.enable_sm120_draft_kernels
+            and ir_node.kind
+            in (
+                MG_OP_DRAFT_GATHER_GQA_FWD,
+                MG_OP_DRAFT_GATHER_GQA_BWD,
+                MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
+                MG_OP_LM_HEAD_TOPK_CE_BWD,
+            )
+            and ir_node.attrs.get("lowering_target") == LoweringTarget.SM120_CERTIFIED_TC_CUDA
+        ):
+            fx_n = fx_map.get(str(ir_node.attrs.get("fx_node")))
+            if fx_n is not None and fx_n.graph is graph:
+                from . import sm120_draft_backend as _sm120_draft_backend  # noqa: F401
+
+                if ir_node.kind == MG_OP_DRAFT_GATHER_GQA_FWD:
+                    sasser_target = torch.ops.vllm_sasser.draft_gather_gqa_fwd.default
+                elif ir_node.kind == MG_OP_DRAFT_GATHER_GQA_BWD:
+                    sasser_target = torch.ops.vllm_sasser.draft_gather_gqa_bwd.default
+                elif ir_node.kind == MG_OP_DRAFT_GATHER_GQA_BWD_CTX:
+                    sasser_target = torch.ops.vllm_sasser.draft_gather_gqa_bwd_ctx.default
+                else:
+                    sasser_target = torch.ops.vllm_sasser.lm_head_topk_ce_bwd.default
+
+                # Rewrite mesh::* -> vllm_sasser::* preserving live inputs & metadata
+                new_args = tuple(
+                    live_fx[a.name] if isinstance(a, fx.Node) and a.name in live_fx else a
+                    for a in fx_n.args
+                )
+                new_kwargs = {
+                    k: (live_fx[v.name] if isinstance(v, fx.Node) and v.name in live_fx else v)
+                    for k, v in fx_n.kwargs.items()
+                }
+                with graph.inserting_before(fx_n):
+                    bound_call = graph.call_function(
+                        sasser_target, args=new_args, kwargs=new_kwargs
+                    )
+                    if "val" in fx_n.meta:
+                        bound_call.meta["val"] = fx_n.meta["val"]
+                    bound_call.meta["sm120_dispatch"] = {
+                        "backend": "sm120_draft_backend",
+                        "library": "libsm120_draft_kernels.so",
+                        "op_kind": int(ir_node.kind),
+                        "workspace_slot_id": ir_node.attrs.get("workspace_slot_id"),
+                        "workspace_byte_offset": ir_node.attrs.get("workspace_byte_offset", 0),
+                        "workspace_nbytes": ir_node.attrs.get("workspace_nbytes", 0),
+                    }
+                fx_n.replace_all_uses_with(bound_call)
+                live_fx[fx_n.name] = bound_call
+                replaced_nodes.append(fx_n)
+                matched_draft_ops += 1
+            continue
+
         # Annotate lifted KV / MoE / Wire nodes with SM120 dispatch certificates & NodeArch schedules
         if ir_node.kind in (MG_OP_KV_COMPRESSED_STORE, MG_OP_PAGED_MIXED_ATTENTION):
             fx_n = fx_map.get(str(ir_node.attrs.get("fx_node")))
@@ -4500,6 +4892,7 @@ def lower_fx_graph_to_sm120_sass(
         matched_kv_ops=matched_kv_ops,
         matched_moe_ops=matched_moe_ops,
         matched_wire_ops=matched_wire_ops,
+        matched_draft_ops=matched_draft_ops,
         pass_log=tuple(ir_graph.pass_log),
         arena_plan=arena_plan,
         workspace_scope_id=(
@@ -4691,7 +5084,13 @@ def compile_fx_cuda_sass(
 
 
 __all__ = [
+    "MG_OP_DRAFT_GATHER_GQA_BWD",
+    "MG_OP_DRAFT_GATHER_GQA_BWD_CTX",
+    "MG_OP_DRAFT_GATHER_GQA_FWD",
     "MG_OP_DUAL_CROSSING_NORM",
+    "MG_OP_LINEAR_DW",
+    "MG_OP_LM_HEAD_TOPK_CE_BWD",
+    "MG_OP_ZERO_F32",
     "SM120_OP_BLOCK_SPLIT_GEMV",
     "SM120_OP_BLOCK_SPLIT_TILED",
     "SM120_OP_DUAL_P2P_AR_NORM_POST_FFN",
