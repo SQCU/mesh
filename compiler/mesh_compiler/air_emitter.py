@@ -6614,6 +6614,14 @@ def lower_mesh_ir_to_air(
             mb.add_strided_contraction_bf16(kernel_name, spec["contract"], spec["BM"], spec["BN"], spec["nsg"])
         elif sk == "streaming_softmax_bf16":
             mb.add_streaming_softmax_contraction_bf16(kernel_name, spec["sc"])
+        elif sk == "streaming_softmax_i8":
+            mb.add_streaming_softmax_contraction_i8(kernel_name, spec["sc"])
+        elif sk == "mixed_stratum_air":
+            mb.add_mixed_stratum_contraction_air(
+                kernel_name,
+                spec["M"], spec["N"], spec["K_bf16"], spec["K_q"],
+                q_bits=spec.get("q_bits", 8), scale=spec.get("scale", 1.0),
+            )
         elif sk == "dual_contract_act_bf16":
             mb.add_dual_contraction_act_bf16(kernel_name, spec["dual"], spec["BM"], spec["BN"], spec["nsg"])
 

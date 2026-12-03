@@ -6008,9 +6008,17 @@ class PassSolveOptimalBlockSplitDtypes:
 
             elif node.kind in (MG_OP_LINEAR, MG_OP_WCODEC_LINEAR):
                 total += 1
-                if node.attrs.get("block_split_plan") is None:
-                    M, N, K = int(node.u[0]), int(node.u[1]), int(node.u[2])
-                    if K > 0:
+                M, N, K = int(node.u[0]), int(node.u[1]), int(node.u[2])
+                if target == "sm120_sass" and K > 0:
+                    ad, bd, pred_snr, rel_cost = solve_optimal_gemm_domains(
+                        K, max(1, M), max(1, N), target=target, abi_version=abi_ver, min_snr_db=op_snr, channel_norms=norms
+                    )
+                    node.attrs["block_split_domains"] = (ad, bd)
+                    node.attrs["block_split_pred_snr_db"] = pred_snr
+                    node.attrs["block_split_rel_cost"] = rel_cost
+                    flav = ad.mma_flavor(bd)
+                else:
+                    if node.attrs.get("block_split_plan") is None and K > 0:
                         plan = solve_as5_block_split(
                             norms,
                             K,
@@ -6022,12 +6030,12 @@ class PassSolveOptimalBlockSplitDtypes:
                             registry=self.registry,
                         )
                         node.attrs["block_split_plan"] = plan
-                plan_eff = node.attrs.get("block_split_plan")
-                flav = (
-                    f"bs_b{plan_eff.k_bulk}_m{plan_eff.k_mid}_h{plan_eff.k_hp}"
-                    if plan_eff is not None
-                    else "linear_solved"
-                )
+                    plan_eff = node.attrs.get("block_split_plan")
+                    flav = (
+                        f"bs_b{plan_eff.k_bulk}_m{plan_eff.k_mid}_h{plan_eff.k_hp}"
+                        if plan_eff is not None
+                        else "linear_solved"
+                    )
                 node.attrs["block_split_solved"] = True
                 node.attrs["block_split_flavor"] = flav
                 flavors.append(f"linear:{flav}")

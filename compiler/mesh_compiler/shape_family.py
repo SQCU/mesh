@@ -366,6 +366,8 @@ def compile_symbolic_shape_family(
     """Lift `mod` ONCE into a fail-closed affine symbolic `MeshIRGraph` and return a `CompiledShapeFamily`."""
     import os
 
+    if not enable_ir_passes:
+        raise ValueError("enable_ir_passes=False is forbidden: every compiled shape family must run PassSolveOptimalBlockSplitDtypes")
     max_s = int(max_size)
     min_s = int(min_size)
     if probe_sizes is None:

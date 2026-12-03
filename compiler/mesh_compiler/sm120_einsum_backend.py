@@ -34,7 +34,9 @@ from .codec_registry import MemScope
 from .compiled_plan import ScopedWorkspaceOwner, ScopedWorkspacePlan, WorkspaceSlotSpec
 from .einsum_ir import (
     ChunkedOnlineLSEContract,
+    DualContractionActSpec,
     EinsumContract,
+    EpilogueSpec,
     StateUpdateContract,
     StreamingSoftmaxContract,
     TensorAtom,
@@ -43,6 +45,7 @@ from .einsum_ir import (
 )
 
 # Canonical IR opcodes & draft attention mask enums
+MG_OP_LINEAR: int = int(getattr(_numerics_ir, "MG_OP_LINEAR", 1))
 MG_OP_LINEAR_DW: int = int(getattr(_numerics_ir, "MG_OP_LINEAR_DW", 30))
 MG_OP_ZERO_F32: int = int(getattr(_numerics_ir, "MG_OP_ZERO_F32", 42))
 MG_OP_DRAFT_GATHER_GQA_FWD: int = int(getattr(_numerics_ir, "MG_OP_DRAFT_GATHER_GQA_FWD", 115))
@@ -580,17 +583,36 @@ def run_einsum_contract_sm120(
     ad, bd = ec.a_domain, ec.b_domain
     flavor = ad.mma_flavor(bd) if (ad is not None and bd is not None) else ""
     if flavor in ("4@4_nvfp4", "mixed_strata"):
-        assert sa is not None and sb is not None
-        fa4 = load_sm120_einsum_lib()
-        d_bf16 = int(a_hi.shape[-1]) if a_hi is not None else 0
-        rc = fa4.sm120_launch_einsum_mixed_bf16_nvfp4(
-            a_hi.data_ptr() if a_hi is not None else 0,
-            b_hi.data_ptr() if b_hi is not None else 0,
-            a.data_ptr(), b.data_ptr(), sa.data_ptr(), sb.data_ptr(), out.data_ptr(),
-            int(ec.M), int(ec.N), d_bf16, int(a.shape[-1]) * 2, alpha, softcap, act_kind, stream,
-        )
-        _check_cuda_rc(rc, "sm120_launch_einsum_mixed_bf16_nvfp4")
-        return out
+        if sa is not None and sb is not None:
+            fa4 = load_sm120_einsum_lib()
+            d_bf16 = int(a_hi.shape[-1]) if a_hi is not None else 0
+            rc = fa4.sm120_launch_einsum_mixed_bf16_nvfp4(
+                a_hi.data_ptr() if a_hi is not None else 0,
+                b_hi.data_ptr() if b_hi is not None else 0,
+                a.data_ptr(), b.data_ptr(), sa.data_ptr(), sb.data_ptr(), out.data_ptr(),
+                int(ec.M), int(ec.N), d_bf16, int(a.shape[-1]) * 2, alpha, softcap, act_kind, stream,
+            )
+            _check_cuda_rc(rc, "sm120_launch_einsum_mixed_bf16_nvfp4")
+            return out
+        if int(ec.total_batch) == 1 and c is None and int(ec.K) >= 64 and (int(ec.K) % 64) == 0 and act_kind in (0, 1):
+            k_bf16 = sum(int(s.width) for s in ad.strata if s.atom == TensorAtom.BF16) if ad is not None else 0
+            k_fp4 = int(ec.K) - k_bf16
+            if k_fp4 > 0 and (k_fp4 % 64) == 0 and (k_bf16 % 32) == 0:
+                a_mat = (a.transpose(-2, -1) if ec.trans_a else a).reshape(int(ec.M), int(ec.K))
+                b_mat = (b if ec.trans_b else b.transpose(-2, -1)).reshape(int(ec.N), int(ec.K))
+                a_hi_p = a_mat[:, :k_bf16].to(torch.bfloat16).contiguous() if k_bf16 > 0 else None
+                b_hi_p = b_mat[:, :k_bf16].to(torch.bfloat16).contiguous() if k_bf16 > 0 else None
+                a_fp4, sa_p, _ = quantize_nvfp4_blk16(a_mat[:, k_bf16:].contiguous())
+                b_fp4, sb_p, _ = quantize_nvfp4_blk16(b_mat[:, k_bf16:].contiguous())
+                fa4 = load_sm120_einsum_lib()
+                rc = fa4.sm120_launch_einsum_mixed_bf16_nvfp4(
+                    a_hi_p.data_ptr() if a_hi_p is not None else 0,
+                    b_hi_p.data_ptr() if b_hi_p is not None else 0,
+                    a_fp4.data_ptr(), b_fp4.data_ptr(), sa_p.data_ptr(), sb_p.data_ptr(), out.data_ptr(),
+                    int(ec.M), int(ec.N), k_bf16, k_fp4, alpha, softcap, act_kind, stream,
+                )
+                _check_cuda_rc(rc, "sm120_launch_einsum_mixed_bf16_nvfp4")
+                return out
 
     ops = load_sm120_ops_lib()
     lda = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m)
@@ -598,15 +620,36 @@ def run_einsum_contract_sm120(
     ldc = int(c.stride(-2)) if (c is not None and c.ndim >= 2) else int(ec.stride_o_m)
     ldo = int(ec.stride_o_m)
 
-    if atom == TensorAtom.FP8_E4M3 or (a.dtype == torch.uint8 and sa is not None and sb is not None):
-        rc = ops.sm120_einsum_gemm_fp8_e4m3(
-            a.data_ptr(), b.data_ptr(),
-            sa.data_ptr() if sa is not None else 0, sb.data_ptr() if sb is not None else 0,
-            c.data_ptr() if c is not None else 0, out.data_ptr(),
-            int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo, sym, alpha, beta, stream,
-        )
-        _check_cuda_rc(rc, "sm120_einsum_gemm_fp8_e4m3")
-        return out
+    if (
+        flavor == "8@8_fp8"
+        or atom == TensorAtom.FP8_E4M3
+        or (a.dtype == torch.uint8 and sa is not None and sb is not None)
+    ):
+        if a.dtype == torch.uint8 and sa is not None and sb is not None:
+            rc = ops.sm120_einsum_gemm_fp8_e4m3(
+                a.data_ptr(), b.data_ptr(),
+                sa.data_ptr(), sb.data_ptr(),
+                c.data_ptr() if c is not None else 0, out.data_ptr(),
+                int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo, sym, alpha, beta, stream,
+            )
+            _check_cuda_rc(rc, "sm120_einsum_gemm_fp8_e4m3")
+            return out
+        if int(ec.total_batch) == 1 and act_kind == 0 and softcap == 0.0 and int(ec.K) >= 32 and (int(ec.K) % 32) == 0:
+            a_mat = (a.transpose(-2, -1) if ec.trans_a else a).reshape(int(ec.M), int(ec.K))
+            b_mat = (b if ec.trans_b else b.transpose(-2, -1)).reshape(int(ec.N), int(ec.K))
+            sa_t = (a_mat.float().abs().amax().clamp(min=1e-8) / 448.0).reshape(1).contiguous()
+            sb_t = (b_mat.float().abs().amax().clamp(min=1e-8) / 448.0).reshape(1).contiguous()
+            a_u8 = (a_mat.float() / sa_t).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
+            b_u8 = (b_mat.float() / sb_t).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
+            c_b = (c if c.dtype == torch.bfloat16 else c.to(torch.bfloat16)) if c is not None else None
+            rc = ops.sm120_einsum_gemm_fp8_e4m3(
+                a_u8.data_ptr(), b_u8.data_ptr(),
+                sa_t.data_ptr(), sb_t.data_ptr(),
+                c_b.data_ptr() if c_b is not None else 0, out.data_ptr(),
+                int(ec.M), int(ec.N), int(ec.K), int(ec.K), int(ec.K), ldc, ldo, sym, alpha, beta, stream,
+            )
+            _check_cuda_rc(rc, "sm120_einsum_gemm_fp8_e4m3")
+            return out
 
     a_b = a if a.dtype == torch.bfloat16 else a.to(torch.bfloat16)
     b_b = b if b.dtype == torch.bfloat16 else b.to(torch.bfloat16)
@@ -1063,7 +1106,7 @@ def run_streaming_softmax_sm120(
     sched = sc.schedule or select_streaming_softmax_schedule(sc, target="sm120_sass")
     stream = _current_cuda_stream_ptr(out.device)
     ndim, b_dims, b_sq, b_sk, b_sv, b_so = _make_batch_ctypes(sc)
-    qd, kd = sched.q_domain, sched.k_domain
+    qd, kd, vd = sched.q_domain, sched.k_domain, sched.v_domain
     flavor = qd.mma_flavor(kd) if (qd is not None and kd is not None) else "16@16_bf16"
 
     if flavor == "16@16_bf16":
@@ -1076,7 +1119,21 @@ def run_streaming_softmax_sm120(
             float(sc.scale), float(sc.softcap), 1 if sc.causal else 0, int(sc.causal_diag), int(sc.window_size), stream,
         )
     elif flavor == "8@8_fp8":
-        assert sq is not None and sk is not None
+        if sq is None or sk is None:
+            q, sq = quantize_per_row_fp8(q)
+            k, sk = quantize_per_row_fp8(k)
+            b_sq = (ctypes.c_int64 * 4)(*[int(q.stride(i)) for i in range(ndim)] + [0] * (4 - ndim))
+            b_sk = (ctypes.c_int64 * 4)(*[int(k.stride(i)) for i in range(ndim)] + [0] * (4 - ndim))
+            if (
+                vd is not None
+                and len(vd.strata) == 1
+                and vd.strata[0].atom == TensorAtom.FP8_E4M3
+                and sc.D_k == 128
+                and sc.D_v == 128
+                and sc.softcap == 0.0
+                and sc.window_size == 0
+            ):
+                v, sv = quantize_per_channel_vt_fp8(v)
         if sv is not None and v.dtype == torch.uint8:
             rc = lib.sm120_launch_fa4_fp8_full(
                 q.data_ptr(), k.data_ptr(), v.data_ptr(), sq.data_ptr(), sk.data_ptr(), sv.data_ptr(), out.data_ptr(),
@@ -1086,19 +1143,28 @@ def run_streaming_softmax_sm120(
             rc = lib.sm120_launch_fa4_fp8(
                 q.data_ptr(), k.data_ptr(), v.data_ptr(), sq.data_ptr(), sk.data_ptr(), out.data_ptr(),
                 sc.Q_len, sc.KV_len, sc.D_k, sc.total_batch, ndim, b_dims, b_sq, b_sk, b_sv, b_so,
-                sc.stride_q_m, sc.stride_k_l, sc.stride_v_l, sc.stride_o_m,
+                int(q.stride(-2)), int(k.stride(-2)), sc.stride_v_l, sc.stride_o_m,
                 float(sc.scale), 1 if sc.causal else 0, int(sc.causal_diag), stream,
             )
     elif flavor == "8@8_i8":
-        assert sq is not None and sk is not None
+        if sq is None or sk is None:
+            q, sq = quantize_per_row_i8(q)
+            k, sk = quantize_per_row_i8(k)
+            b_sq = (ctypes.c_int64 * 4)(*[int(q.stride(i)) for i in range(ndim)] + [0] * (4 - ndim))
+            b_sk = (ctypes.c_int64 * 4)(*[int(k.stride(i)) for i in range(ndim)] + [0] * (4 - ndim))
         rc = lib.sm120_launch_fa4_i8(
             q.data_ptr(), k.data_ptr(), v.data_ptr(), sq.data_ptr(), sk.data_ptr(), out.data_ptr(),
             sc.Q_len, sc.KV_len, sc.D_k, sc.total_batch, ndim, b_dims, b_sq, b_sk, b_sv, b_so,
-            sc.stride_q_m, sc.stride_k_l, sc.stride_v_l, sc.stride_o_m,
+            int(q.stride(-2)), int(k.stride(-2)), sc.stride_v_l, sc.stride_o_m,
             float(sc.scale), 1 if sc.causal else 0, int(sc.causal_diag), stream,
         )
     elif flavor in ("4@4_nvfp4", "mixed_strata"):
-        assert sq is not None and sk is not None
+        if sq is None or sk is None:
+            d_bf16 = sum(int(s.width) for s in qd.strata if s.atom == TensorAtom.BF16) if qd is not None else 0
+            q_hi = q[..., :d_bf16].to(torch.bfloat16).contiguous() if d_bf16 > 0 else None
+            k_hi = k[..., :d_bf16].to(torch.bfloat16).contiguous() if d_bf16 > 0 else None
+            q, sq, _ = quantize_nvfp4_blk16(q[..., d_bf16:].contiguous())
+            k, sk, _ = quantize_nvfp4_blk16(k[..., d_bf16:].contiguous())
         rc = lib.sm120_launch_fa4_mixed_bf16_nvfp4(
             q_hi.data_ptr() if q_hi is not None else 0, k_hi.data_ptr() if k_hi is not None else 0,
             q.data_ptr(), k.data_ptr(), sq.data_ptr(), sk.data_ptr(), v.data_ptr(), out.data_ptr(),
@@ -2032,14 +2098,41 @@ class CompiledSM120EinsumGraph:
         self,
         exported_program: Any,
         *,
+        min_snr_db: float = 28.0,
         use_cuda_graph: bool = False,
         workspace: Optional[SM120DraftWorkspaceManager] = None,
     ) -> None:
         from .fx_metal import lower_fx_to_mesh_ir
         from .numerics_ir import MG_OP_AIR_KERNEL
 
-        self.ir_graph = lower_fx_to_mesh_ir(exported_program, hardware="rtx5090", enable_ir_passes=True)
+        self.min_snr_db = float(min_snr_db)
+        self.ir_graph = lower_fx_to_mesh_ir(
+            exported_program,
+            hardware="rtx5090",
+            enable_ir_passes=True,
+            min_snr_db=self.min_snr_db,
+        )
+        self.block_split_audit = dict(self.ir_graph.metadata.get("block_split_audit", {}))
+        if not self.block_split_audit or int(self.block_split_audit.get("unsolved", 1)) != 0:
+            raise RuntimeError(f"BlockSplit audit failed on SM120 FX graph: {self.block_split_audit}")
         self.ph_names = [n.name for n in exported_program.graph.nodes if n.op == "placeholder"]
+        self.param_tensors: dict[str, torch.Tensor] = {}
+        self.user_ph_names: list[str] = []
+        sig = getattr(exported_program, "graph_signature", None)
+        if sig is not None and hasattr(sig, "input_specs"):
+            sd = getattr(exported_program, "state_dict", {}) or {}
+            consts = getattr(exported_program, "constants", {}) or {}
+            for spec in sig.input_specs:
+                nm = spec.arg.name
+                tgt = getattr(spec, "target", None)
+                if tgt is not None and tgt in sd:
+                    self.param_tensors[nm] = sd[tgt]
+                elif tgt is not None and tgt in consts:
+                    self.param_tensors[nm] = consts[tgt]
+                else:
+                    self.user_ph_names.append(nm)
+        else:
+            self.user_ph_names = list(self.ph_names)
         out_node = [n for n in exported_program.graph.nodes if n.op == "output"][0]
         flat_out = out_node.args[0]
         self.out_names = (
@@ -2067,8 +2160,13 @@ class CompiledSM120EinsumGraph:
         return buf
 
     def _execute_eager_ir(self, inputs: Sequence[torch.Tensor]) -> Any:
-        env: dict[str, torch.Tensor] = {nm: t for nm, t in zip(self.ph_names, inputs)}
         dev = inputs[0].device
+        env: dict[str, torch.Tensor] = {
+            nm: (t if t.device == dev else t.to(dev)) for nm, t in self.param_tensors.items()
+        }
+        names = self.user_ph_names if len(inputs) == len(self.user_ph_names) else self.ph_names
+        for nm, t in zip(names, inputs):
+            env[nm] = t
         for nd in self.ir_graph.nodes:
             attrs, kind = nd.attrs, int(nd.kind)
             if "streaming_softmax" in attrs:
@@ -2085,6 +2183,41 @@ class CompiledSM120EinsumGraph:
                 else:
                     run_streaming_softmax_sm120(sc, env[nd.inputs[0]], env[nd.inputs[1]], env[nd.inputs[2]], out, workspace=self.workspace)
                 env[out_nm] = out
+            elif "dual_contract_act" in attrs:
+                du: DualContractionActSpec = attrs["dual_contract_act"]
+                out_nm = nd.outputs[0]
+                x_t, wg_t, wu_t = env[nd.inputs[0]], env[nd.inputs[1]], env[nd.inputs[2]]
+                act_s = "silu" if int(du.act_kind) == 1 else "gelu"
+                ec_g = EinsumContract(
+                    equation="mk,nk->mn" if du.trans_b_g else "mk,kn->mn",
+                    M=int(du.M), N=int(du.N), K=int(du.K),
+                    batch_dims=(), total_batch=1,
+                    trans_a=False, trans_b=bool(du.trans_b_g),
+                    stride_a_m=int(du.stride_x_m), stride_a_k=int(du.stride_x_k),
+                    stride_b_k=int(du.stride_wg_k), stride_b_n=int(du.stride_wg_n),
+                    stride_o_m=int(du.N), stride_o_n=1,
+                    batch_strides_a=(), batch_strides_b=(), batch_strides_o=(),
+                    out_shape=(int(du.M), int(du.N)),
+                    epilogue=EpilogueSpec(act=act_s),
+                    a_domain=du.x_domain, b_domain=du.wg_domain,
+                )
+                ec_u = EinsumContract(
+                    equation="mk,nk->mn" if du.trans_b_u else "mk,kn->mn",
+                    M=int(du.M), N=int(du.N), K=int(du.K),
+                    batch_dims=(), total_batch=1,
+                    trans_a=False, trans_b=bool(du.trans_b_u),
+                    stride_a_m=int(du.stride_x_m), stride_a_k=int(du.stride_x_k),
+                    stride_b_k=int(du.stride_wu_k), stride_b_n=int(du.stride_wu_n),
+                    stride_o_m=int(du.N), stride_o_n=1,
+                    batch_strides_a=(), batch_strides_b=(), batch_strides_o=(),
+                    out_shape=(int(du.M), int(du.N)),
+                    a_domain=du.x_domain, b_domain=du.wu_domain,
+                )
+                g_out = self._alloc_out(f"{out_nm}__gate", (int(du.M), int(du.N)), torch.bfloat16, dev)
+                u_out = self._alloc_out(f"{out_nm}__up", (int(du.M), int(du.N)), torch.bfloat16, dev)
+                run_einsum_contract_sm120(ec_g, x_t, wg_t, g_out)
+                run_einsum_contract_sm120(ec_u, x_t, wu_t, u_out)
+                env[out_nm] = (g_out * u_out).reshape(self.ir_graph.values[out_nm].shape)
             elif "einsum_contract" in attrs or "einsum" in attrs:
                 ec: EinsumContract = attrs.get("einsum_contract") or attrs["einsum"]
                 out_nm = nd.outputs[0]
@@ -2094,6 +2227,26 @@ class CompiledSM120EinsumGraph:
                 )
                 run_einsum_contract_sm120(ec, env[nd.inputs[0]], env[nd.inputs[1]], out, c=c)
                 env[out_nm] = out
+            elif kind == MG_OP_LINEAR:
+                out_nm = nd.outputs[0]
+                M, N, K = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
+                ad_bd = attrs.get("block_split_domains")
+                ad = ad_bd[0] if ad_bd is not None else None
+                bd = ad_bd[1] if ad_bd is not None else None
+                x_t, w_t = env[nd.inputs[0]], env[nd.inputs[1]]
+                out_sh = tuple(self.ir_graph.values[out_nm].shape)
+                out_2d = self._alloc_out(out_nm, (M, N), torch.bfloat16, dev)
+                ec_lin = EinsumContract(
+                    equation="mk,nk->mn",
+                    M=M, N=N, K=K, batch_dims=(), total_batch=1,
+                    trans_a=False, trans_b=True,
+                    stride_a_m=K, stride_a_k=1, stride_b_k=1, stride_b_n=K,
+                    stride_o_m=N, stride_o_n=1,
+                    batch_strides_a=(), batch_strides_b=(), batch_strides_o=(),
+                    out_shape=(M, N), a_domain=ad, b_domain=bd,
+                )
+                run_einsum_contract_sm120(ec_lin, x_t.reshape(M, K), w_t.reshape(N, K), out_2d)
+                env[out_nm] = out_2d.reshape(out_sh)
             elif "chunked_online_lse" in attrs:
                 lc: ChunkedOnlineLSEContract = attrs["chunked_online_lse"]
                 res = run_chunked_online_lse_sm120(lc, *(env[x] for x in nd.inputs[:5]), workspace=self.workspace)

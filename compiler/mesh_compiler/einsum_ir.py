@@ -231,12 +231,10 @@ def solve_optimal_gemm_domains(
                         StratumSpec(k_hp, k_fp4, TensorAtom.NVFP4_E2M1, scale_group=16, buf_slot=1, scale_slot=2),
                     ))
                 cands.append((rel, snr, dom, dom))
-        # Candidate 2: Pure 8@8 FP8 (QMMA.16832) & 8@8 INT8 (IMMA.16832)
+        # Candidate 2: Pure 8@8 FP8 (QMMA.16832 via sm120_einsum_gemm_fp8_e4m3)
         if kt >= 32 and (kt % 32) == 0:
             d_fp8 = MixedTensorDomain.uniform(kt, TensorAtom.FP8_E4M3)
             cands.append((0.64, _comp_snr(0, eps_bf16, kt, eps_fp8), d_fp8, d_fp8))
-            d_i8 = MixedTensorDomain.uniform(kt, TensorAtom.INT8_SYM)
-            cands.append((0.76, _comp_snr(0, eps_bf16, kt, eps_i8), d_i8, d_i8))
         # Candidate 3: Pure 16@16 BF16 (always feasible fallback at 53.6 dB)
         d_bf = MixedTensorDomain.uniform(kt, TensorAtom.BF16)
         cands.append((1.00, 53.6, d_bf, d_bf))
@@ -252,7 +250,7 @@ def solve_optimal_gemm_domains(
                 k_q = kt - k_hp
                 # [BF16_hi + 8@8 INT8_lo] (ABI v1 & v2)
                 snr8 = _comp_snr(k_hp, eps_bf16, k_q, eps_i8)
-                q8_cost = 0.78 if abi_version >= 2 else (0.72 if M <= 64 else 1.25)
+                q8_cost = 0.81 if abi_version >= 2 else (0.72 if M <= 64 else 1.25)
                 rel8 = (k_hp * 1.0 + k_q * q8_cost) / max(kt, 1) + (0.04 if (k_hp > 0 and k_q > 0) else 0.0)
                 if k_hp == 0:
                     d8 = MixedTensorDomain.uniform(kt, TensorAtom.INT8_SYM)
@@ -266,7 +264,7 @@ def solve_optimal_gemm_domains(
                 # [BF16_hi + 8@4 direct-HW INT4_lo] (ABI v2 M5 Ultra/Max!)
                 if abi_version >= 2 and k_q > 0:
                     snr4 = _comp_snr(k_hp, eps_bf16, k_q, eps_i4)
-                    rel4 = (k_hp * 1.0 + k_q * 0.68) / max(kt, 1) + (0.04 if k_hp > 0 else 0.0)
+                    rel4 = (k_hp * 1.0 + k_q * 0.64) / max(kt, 1) + (0.03 if k_hp > 0 else 0.0)
                     if k_hp == 0:
                         d_a4 = MixedTensorDomain.uniform(kt, TensorAtom.INT8_SYM)
                         d_b4 = MixedTensorDomain.uniform(kt, TensorAtom.INT4_SYM)
@@ -310,7 +308,7 @@ def solve_optimal_attention_domains(
         #  - Literal 8@8 INT8 (IMMA.16832):         237 T/s (rel 0.87), 49.0 dB
         #  - Mixed [BF16:64 + 4@4 NVFP4:64]:        206 T/s (rel 0.99), Zipf-weighted ~36.5 dB
         #  - TMA 4D 16@16 BF16 (HMMA.16816):        207 T/s (rel 1.00), 53.6 dB
-        if dk == 128 and dv == 128 and sc.softcap == 0.0 and sc.window_size == 0:
+        if dk == 128 and dv == 128 and sc.softcap == 0.0 and sc.window_size == 0 and not sc.save_lse:
             d_fp8 = MixedTensorDomain.uniform(dk, TensorAtom.FP8_E4M3)
             cands.append((0.61, 28.5, d_fp8, d_fp8, d_fp8))
             d_fp4 = MixedTensorDomain.uniform(dk, TensorAtom.NVFP4_E2M1, scale_group=16)

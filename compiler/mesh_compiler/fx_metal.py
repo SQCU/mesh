@@ -3656,6 +3656,7 @@ class FXCompileStats:
     air_kernels_compiled: int = 0
     air_ops_covered: int = 0
     air_compile_ms: float = 0.0
+    block_split_audit: dict[str, Any] | None = None
 
 
 class CompiledFXMetal:
@@ -3858,6 +3859,7 @@ def _lower_fx_to_ir_internal(
     enable_transient_heap: bool = True,
     enable_auto_residual_carry: bool = False,
     kv_policy: MixedKVPolicy | None = None,
+    min_snr_db: float = 28.0,
 ) -> tuple[
     MeshIRGraph,
     list[fx.Node],
@@ -6761,6 +6763,7 @@ def _lower_fx_to_ir_internal(
         run_numerics_ir_pipeline(
             ir_graph,
             enable_transient_heap=enable_transient_heap,
+            min_snr_db=min_snr_db,
             tp_size=max(1, int(world_size)),
             tp_rank=int(rank),
             registry=reg,
@@ -6784,8 +6787,11 @@ def lower_fx_to_mesh_ir(
     enable_transient_heap: bool = True,
     enable_auto_residual_carry: bool = False,
     kv_policy: MixedKVPolicy | None = None,
+    min_snr_db: float = 28.0,
 ) -> MeshIRGraph:
     """Lower a torch.export.ExportedProgram into an optimized MeshIRGraph without needing Metal runtime."""
+    if not enable_ir_passes:
+        raise ValueError("enable_ir_passes=False is forbidden: every FX graph must run PassSolveOptimalBlockSplitDtypes")
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
     wm_int = WIRE_MODE_MAP[wm_str]
     ir_graph, _, _, _, _, _, _, _ = _lower_fx_to_ir_internal(
@@ -6800,6 +6806,7 @@ def lower_fx_to_mesh_ir(
         enable_transient_heap=enable_transient_heap,
         enable_auto_residual_carry=enable_auto_residual_carry,
         kv_policy=kv_policy,
+        min_snr_db=min_snr_db,
     )
     return ir_graph
 
@@ -6827,6 +6834,7 @@ def _emit_compiled_metal_from_ir(
     page_table_reserve_bytes: int = 0,
     concurrent_with: tuple[CompiledFXMetal, ...] = (),
     lowering_backend: str | None = None,
+    min_snr_db: float = 28.0,
 ) -> CompiledFXMetal:
     """Emit a native Metal command-buffer graph (`CompiledFXMetal`) from an optimized `MeshIRGraph`."""
     vals = ir_graph.values
@@ -7231,7 +7239,11 @@ def _emit_compiled_metal_from_ir(
         air_kernels_compiled=len(air_artifact.kernels) if air_artifact is not None else 0,
         air_ops_covered=air_artifact.ops_covered if air_artifact is not None else 0,
         air_compile_ms=air_artifact.compile_ms if air_artifact is not None else 0.0,
+        block_split_audit=dict(ir_graph.metadata["block_split_audit"]) if "block_split_audit" in ir_graph.metadata else None,
     )
+    if stats.block_split_audit is None or int(stats.block_split_audit.get("unsolved", 1)) != 0:
+        lib.mesh_graph_destroy(handle)
+        raise RuntimeError(f"BlockSplit audit failed on compiled Metal FX graph: {stats.block_split_audit}")
     return CompiledFXMetal(
         lib,
         handle,
@@ -7272,8 +7284,11 @@ def compile_fx_to_metal(
     page_table_reserve_bytes: int = 0,
     concurrent_with: tuple[CompiledFXMetal, ...] = (),
     lowering_backend: str | None = None,
+    min_snr_db: float = 28.0,
 ) -> CompiledFXMetal:
     """Compile a torch.export.ExportedProgram end-to-end into ONE single native Metal command buffer."""
+    if not enable_ir_passes:
+        raise ValueError("enable_ir_passes=False is forbidden: every compiled FX graph must run PassSolveOptimalBlockSplitDtypes")
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
     if cluster_plan_bundle_path is not None:
         try:
@@ -7317,6 +7332,7 @@ def compile_fx_to_metal(
         enable_transient_heap=enable_transient_heap,
         enable_auto_residual_carry=enable_auto_residual_carry,
         kv_policy=kv_policy,
+        min_snr_db=min_snr_db,
     )
     output_specs = [
         (on.name, on.name, torch.int32 if on.meta["val"].dtype == torch.int64 else on.meta["val"].dtype)
@@ -7406,6 +7422,8 @@ def compile_compressed_module(
     )
     from .inkling2_draft import BlockSplitCompiledLinear, _fit_codec_expr_to_k
 
+    if not allow_block_split:
+        raise ValueError("allow_block_split=False is forbidden: every op must use optimal BlockSplit composed dtypes")
     work_mod = module if inplace else copy.deepcopy(module)
     work_mod.eval()
 
@@ -7531,7 +7549,7 @@ def compile_compressed_module(
         d_idx = int(ps["depth_idx"])
         use_ldlq = bool(ps["use_ldlq"]) and allow_ldlq
 
-        if ps["kind"] == "block_split" and allow_block_split:
+        if ps["kind"] == "block_split":
             fitted = _fit_codec_expr_to_k(ps["expr"], lin.in_features)
             mod: torch.nn.Module = CompiledCodecLinear(
                 lin.in_features,
