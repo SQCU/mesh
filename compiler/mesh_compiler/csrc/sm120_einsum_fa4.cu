@@ -76,12 +76,12 @@ __device__ __forceinline__ void ldmatrix_x4_trans(
     ldmatrix_x4_trans_u32(r0, r1, r2, r3, cvta_shared_u32(smem_ptr));
 }
 
-// 16@16 BF16: HMMA.16816.F32.BF16
+// 16@16 BF16: HMMA.16816.F32.BF16 (non-volatile so ptxas freely interleaves LDSM & HMMA!)
 __device__ __forceinline__ void mma_bf16_m16n8k16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-    asm volatile(
+    asm(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
@@ -93,7 +93,7 @@ __device__ __forceinline__ void mma_bf16_m16n8k16_zero(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
     float z = 0.0f;
-    asm volatile(
+    asm(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};\n"
         : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
@@ -266,7 +266,7 @@ sm120_fa4_bf16_kernel(
     auto load_kv_inner = [&](uint32_t smem_base, const __nv_bfloat16* g_base, int64_t r_step) {
         #pragma unroll
         for (int it = 0; it < LOAD_ITERS; ++it) {
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n"
                          :: "r"(smem_base + (uint32_t)(it * SMEM_IT_BYTES)),
                             "l"(g_base + it * r_step) : "memory");
         }
@@ -275,11 +275,11 @@ sm120_fa4_bf16_kernel(
         #pragma unroll
         for (int it = 0; it < LOAD_ITERS; ++it) {
             if (r_start + ld_r0 + it * ROWS_PER_IT < r_max) {
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n"
                              :: "r"(smem_base + (uint32_t)(it * SMEM_IT_BYTES)),
                                 "l"(g_base + it * r_step) : "memory");
             } else {
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n"
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16, 0;\n"
                              :: "r"(smem_base + (uint32_t)(it * SMEM_IT_BYTES)),
                                 "l"(K_b) : "memory");
             }
@@ -374,18 +374,26 @@ sm120_fa4_bf16_kernel(
             cp_async_commit();
             gV_cur += v_tile_step;
 
-            // ---- A. Q @ K^T via HMMA.16816.F32.BF16 (zero CS2R via RZ on kt==0; alias rP into rS!) ----
+            // ---- A. Q @ K^T via software-pipelined LDSM + HMMA.16816.F32.BF16 ----
             union {
                 float s[KV_N8][4];
                 uint32_t p[KV_K16][4];
             } sp;
-            #pragma unroll
-            for (int kt = 0; kt < K_TILES; ++kt) {
-                const uint32_t kb = sK_ld_base[kt & 3] + (uint32_t)((kt >> 2) * 128u);
+            {
+                constexpr int NP_CNT = KV_N8 / 2;
+                constexpr int QK_STEPS = K_TILES * NP_CNT;
+                uint32_t b0, b1, b2, b3, nb0, nb1, nb2, nb3;
+                ldmatrix_x4_u32(b0, b1, b2, b3, sK_ld_base[0]);
                 #pragma unroll
-                for (int np = 0; np < KV_N8 / 2; ++np) {
-                    uint32_t b0, b1, b2, b3;
-                    ldmatrix_x4_u32(b0, b1, b2, b3, kb + (uint32_t)np * ROW16_BYTES);
+                for (int step = 0; step < QK_STEPS; ++step) {
+                    const int kt = step / NP_CNT;
+                    const int np = step % NP_CNT;
+                    if (step + 1 < QK_STEPS) {
+                        const int nkt = (step + 1) / NP_CNT;
+                        const int nnp = (step + 1) % NP_CNT;
+                        ldmatrix_x4_u32(nb0, nb1, nb2, nb3,
+                                        sK_ld_base[nkt & 3] + (uint32_t)((nkt >> 2) * 128u + nnp * ROW16_BYTES));
+                    }
                     if (kt == 0) {
                         mma_bf16_m16n8k16_zero(sp.s[2*np][0], sp.s[2*np][1], sp.s[2*np][2], sp.s[2*np][3],
                                                rQ[0][0], rQ[0][1], rQ[0][2], rQ[0][3], b0, b1);
@@ -397,6 +405,7 @@ sm120_fa4_bf16_kernel(
                         mma_bf16_m16n8k16(sp.s[2*np+1][0], sp.s[2*np+1][1], sp.s[2*np+1][2], sp.s[2*np+1][3],
                                           rQ[kt][0], rQ[kt][1], rQ[kt][2], rQ[kt][3], b2, b3);
                     }
+                    b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
                 }
             }
 
@@ -546,19 +555,27 @@ sm120_fa4_bf16_kernel(
                 gK_cur += k_tile_step;
             }
 
-            // ---- C. O += P @ V via LDSM.16.MT88.4 + HMMA.16816.F32.BF16 ----
-            #pragma unroll
-            for (int ks = 0; ks < KV_K16; ++ks) {
-                const uint32_t v_ks_off = (uint32_t)ks * ROW16_BYTES;
+            // ---- C. O += P @ V via software-pipelined LDSM.MT88.4 + HMMA.16816.F32.BF16 ----
+            {
+                constexpr int DP_CNT = D_N8 / 2;
+                constexpr int PV_STEPS = KV_K16 * DP_CNT;
+                uint32_t b0, b1, b2, b3, nb0, nb1, nb2, nb3;
+                ldmatrix_x4_trans_u32(b0, b1, b2, b3, sV_ld_base[0]);
                 #pragma unroll
-                for (int dp = 0; dp < D_N8 / 2; ++dp) {
-                    uint32_t b0, b1, b2, b3;
-                    ldmatrix_x4_trans_u32(b0, b1, b2, b3,
-                                          sV_ld_base[dp & 3] + (uint32_t)((dp >> 2) * 128u) + v_ks_off);
+                for (int step = 0; step < PV_STEPS; ++step) {
+                    const int ks = step / DP_CNT;
+                    const int dp = step % DP_CNT;
+                    if (step + 1 < PV_STEPS) {
+                        const int nks = (step + 1) / DP_CNT;
+                        const int ndp = (step + 1) % DP_CNT;
+                        ldmatrix_x4_trans_u32(nb0, nb1, nb2, nb3,
+                                              sV_ld_base[ndp & 3] + (uint32_t)((ndp >> 2) * 128u + nks * ROW16_BYTES));
+                    }
                     mma_bf16_m16n8k16(rO[2*dp][0], rO[2*dp][1], rO[2*dp][2], rO[2*dp][3],
                                       sp.p[ks][0], sp.p[ks][1], sp.p[ks][2], sp.p[ks][3], b0, b1);
                     mma_bf16_m16n8k16(rO[2*dp+1][0], rO[2*dp+1][1], rO[2*dp+1][2], rO[2*dp+1][3],
                                       sp.p[ks][0], sp.p[ks][1], sp.p[ks][2], sp.p[ks][3], b2, b3);
+                    b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
                 }
             }
         };
