@@ -645,8 +645,6 @@ def select_fp8_tma_way_sm120(
     allow_measure: bool = True,
 ) -> tuple[int, int]:
     """Select the Pareto-optimal SM120 TMA FP8 way via TileMonoidIR + cached AOT micro-timing."""
-    if int(ec.M) <= 16:
-        return 6, 0
     key = (int(ec.M), int(ec.N), int(ec.K), 1 if (c is not None and beta != 0.0) else 0, 1 if (softcap > 0.0 or act_kind != 0) else 0)
     cached = _FP8_TMA_PARETO_CACHE.get(key)
     if cached is not None:
@@ -2488,8 +2486,8 @@ class CompiledSM120MeshGraph:
                     c_fp8 = nd.inputs[4] if len(nd.inputs) > 4 else None
                     beta = float(ec.scale_b) if c_fp8 is not None else 0.0
                     bm, bn, bk, _st, sk_hint, exec_mode = _extract_tile_plan_fields(attrs.get("tile_program") or getattr(ec, "tile_program", None))
-                    is_gemv = (sym == 0) and ((exec_mode == "gemv") or (int(ec.M) <= 16 and exec_mode == ""))
-                    way_hint = 6 if is_gemv else _FP8_TMA_WAY_MAP.get((bm, bn, bk), 7)
+                    is_gemv = (sym == 0) and ((exec_mode == "gemv") or (int(ec.M) <= 8 and exec_mode == ""))
+                    way_hint = 6 if is_gemv else _FP8_TMA_WAY_MAP.get((bm, bn, bk), 0 if (exec_mode == "mma" and bm > 0 and bn > 0) else 7)
                     has_hint = is_gemv or (0 <= way_hint <= 5)
                     fp8_flags = (sym << 2) | ((act_k & 0xF) << 4) | ((1 << 8) if has_hint else 0) | ((way_hint & 0xF) << 9) | ((1 << 13) if is_gemv else 0)
                     max_scratch = max(max_scratch, _estimate_fp8_splitk_scratch(int(ec.M), int(ec.N), int(ec.K), sym, way_hint, sk_hint, has_hint, is_gemv))

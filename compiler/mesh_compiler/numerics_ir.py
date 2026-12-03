@@ -5200,6 +5200,20 @@ class PassPlanAirLowering:
                     act_k = int(ps.get("act_kind", 1))
                     if _mode_k == "raw" and not has_perm and k_raw == k_p:
                         if pk == "quant_row_i8":
+                            if rows_p <= 16 and k_p >= 1024 and (k_p % 1024) == 0:
+                                return AirOpPlan(
+                                    kernel=f"air_qrow_i8_{rows_p}x{k_p}_s8",
+                                    grid=(rows_p, 1, 1),
+                                    tg=(256, 1, 1),
+                                    abi_tag=int(AirAbiTag.GENERIC_AIR),
+                                    emitter_spec={
+                                        "kind": "quant_row_i8",
+                                        "rows": rows_p,
+                                        "K": k_p,
+                                        "rows_per_tg": 1,
+                                        "nsg_per_row": 8,
+                                    },
+                                )
                             rows_per_tg = 4 if (k_p >= 512 and rows_p >= 4) else 1
                             return AirOpPlan(
                                 kernel=f"air_qrow_i8_{rows_p}x{k_p}_r{rows_per_tg}",
@@ -5211,6 +5225,7 @@ class PassPlanAirLowering:
                                     "rows": rows_p,
                                     "K": k_p,
                                     "rows_per_tg": rows_per_tg,
+                                    "nsg_per_row": 1,
                                 },
                             )
                         return AirOpPlan(
@@ -5218,16 +5233,18 @@ class PassPlanAirLowering:
                             grid=(rows_p, 1, 1), tg=(32, 1, 1), abi_tag=int(AirAbiTag.GENERIC_AIR),
                             emitter_spec={"kind": "pack_mixed_stratum", "rows": rows_p, "K": k_p, "k_bf16": k_bf, "q_bits": qb},
                         )
+                    nsg_fpk = 8 if (rows_p <= 64 and k_p >= 1024) else 1
                     eps_tag = _hl.md5(f"{eps:.3e}".encode()).hexdigest()[:6] if _mode_k == "rmsnorm" else ""
-                    kn = f"air_fpk_{_mode_k}_{pk}_{rows_p}x{k_p}_r{k_raw}_h{k_bf}_q{qb}_p{int(has_perm)}_w{int(has_w)}{int(w_is_f32)}_a{add_one}{act_k}{eps_tag}"
+                    kn = f"air_fpk_{_mode_k}_{pk}_{rows_p}x{k_p}_r{k_raw}_h{k_bf}_q{qb}_p{int(has_perm)}_w{int(has_w)}{int(w_is_f32)}_a{add_one}{act_k}_s{nsg_fpk}{eps_tag}"
                     return AirOpPlan(
                         kernel=kn,
-                        grid=(rows_p, 1, 1), tg=(32, 1, 1), abi_tag=int(AirAbiTag.GENERIC_AIR),
+                        grid=(rows_p, 1, 1), tg=(nsg_fpk * 32, 1, 1), abi_tag=int(AirAbiTag.GENERIC_AIR),
                         emitter_spec={
                             "kind": "fused_pack", "mode": _mode_k, "pack_kind": pk,
                             "rows": rows_p, "K": k_p, "K_raw": k_raw, "k_bf16": k_bf, "q_bits": qb,
                             "has_perm": has_perm, "has_w": has_w, "w_is_f32": w_is_f32,
                             "eps": eps, "add_one": add_one, "act_kind": act_k,
+                            "nsg_per_row": nsg_fpk,
                         },
                     )
             if "streaming_softmax" in nd.attrs:
@@ -5397,7 +5414,9 @@ class PassPlanAirLowering:
                     and int(c.stride_a_k) == 1
                     and int(c.stride_b_k) == 1
                     and int(c.stride_o_n) == 1
-                    and c.epilogue.kind == "none"
+                    and c.epilogue.act == ""
+                    and float(c.epilogue.softcap) == 0.0
+                    and not bool(c.epilogue.sym_upper_mirror)
                     and (int(c.K) % 64) == 0
                 )
                 if can_gemv_bf16:

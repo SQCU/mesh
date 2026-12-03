@@ -1363,6 +1363,8 @@ def _evaluate_candidate_plan(
             total_ab_bytes += prog.batch * (prog.m * ks * bpe_a + prog.n * ks * bpe_b * eff_w_passes)
             flops_s = 2.0 * prog.batch * m_eff * n_eff * ks
             raw_tf = alu_tf if (exec_mode == "gemv" or sop.mma_spec is None) else node.mma_tflops(sop.hw_operand)
+            if exec_mode == "gemv" and sop.rhs_atom != TensorAtom.BF16:
+                raw_tf = raw_tf / 2.5
             eff_tf = max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff
             t_s = (flops_s / (eff_tf * 1e12)) * 1e6
             if sop.rhs_atom == TensorAtom.INT4_SYM and exec_mode == "mma":
