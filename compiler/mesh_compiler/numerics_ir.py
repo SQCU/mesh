@@ -4545,6 +4545,7 @@ class AirAbiTag(IntEnum):
     GEMM_BF16_SC = 15
     GEMM_DB64_SC = 16
     GEMM_DB64_SP = 17
+    GATE_UP_SLICE = 18
 
 
 class AirWeightTransform(IntEnum):
@@ -4644,9 +4645,9 @@ class PassPlanAirLowering:
             parts = custom.split(",")
             fa, fs = float(parts[0]), float(parts[1])
         elif is_i8:
-            fa, fs = (0.40, 0.31) if M >= 128 else (0.45, 0.30)
+            fa, fs = (0.46, 0.28) if M >= 128 else (0.45, 0.30)
         else:
-            fa, fs = (0.38, 0.24) if M >= 128 else (0.42, 0.24)
+            fa, fs = (0.42, 0.24) if M >= 128 else (0.42, 0.24)
         n_ane = max(64, ((int(round(N * fa)) + 32) // 64) * 64) if fa > 0.0 else 0
         n_sme = max(64, ((int(round(N * fs)) + 32) // 64) * 64) if fs > 0.0 else 0
         if n_ane + n_sme > N:
@@ -4749,15 +4750,17 @@ class PassPlanAirLowering:
                     sc_sfx = "_sc" if has_sc else ""
 
                     # AS4 Tri-Engine Heterogeneous Path (ANE W8A8 + CPU SME2 SMOPA + Metal GPU AIR)
+                    # Roofline gate: cross-engine sync pays off when M*N*K >= 128*4096*4096 (>=4.3 GFLOP).
                     if (
                         not b_is_i4
                         and not has_sparse
                         and x_dt == 3
                         and cap.has_feature("as4_hetero_engine")
                         and os.environ.get("MESH_AS4_HETERO", "1") != "0"
-                        and M >= 64
+                        and M >= 128
                         and N >= 512
                         and K >= 512
+                        and (M * N * K) >= (128 * 4096 * 4096)
                         and (N % 64) == 0
                     ):
                         n_ane, n_sme, n_gpu = self._as4_split_cols(N, is_i8=True, M=M)
@@ -4924,6 +4927,64 @@ class PassPlanAirLowering:
                 )
             return None
 
+        # ---- 2b. Fused MG_OP_GATE_UP_ACT (SwiGLU / GeGLU) AS4 Tri-Engine ----
+        if k == MG_OP_GATE_UP_ACT:
+            M, N, K, act_kind = int(nd.u[0]), int(nd.u[1]), int(nd.u[2]), int(nd.u[3])
+            if (
+                nd.mg_dtype == MG_DTYPE_BF16
+                and cap.has_feature("as4_hetero_engine")
+                and os.environ.get("MESH_AS4_HETERO", "1") != "0"
+                and M >= 128
+                and N >= 512
+                and K >= 512
+                and (2 * M * N * K) >= (128 * 4096 * 4096)
+                and (N % 64) == 0
+                and (K % 64) == 0
+            ):
+                n_ane, n_sme, n_gpu = self._as4_split_cols(N, is_i8=False, M=M)
+                if n_ane > 0 or n_sme > 0:
+                    if n_gpu > 0:
+                        n_off = n_ane + n_sme
+                        bm, bn, nsg = cap.select_tile("bf16", M, n_gpu)
+                        pred = ((M % bm) != 0) or ((n_gpu % bn) != 0)
+                        m_sfx = f"_m{M}" if pred else ""
+                        kn = f"{air_gemm_kernel_name('bf16', bm, bn, K, N, False)}_off{n_off}{m_sfx}"
+                        pkn = f"air_gu_slice_bf16_a{act_kind}_{N}_off{n_off}"
+                        ng4 = n_gpu // 4
+                        return AirOpPlan(
+                            kernel=kn,
+                            grid=((M + bm - 1) // bm, (n_gpu + bn - 1) // bn, 1),
+                            tg=(nsg * 32, 1, 1),
+                            abi_tag=int(AirAbiTag.GATE_UP_SLICE),
+                            post_kernel=pkn,
+                            post_grid=(ng4, M, 1),
+                            post_tg=(min(256, ng4), 1, 1),
+                            post_abi_tag=int(AirAbiTag.GATE_UP_SLICE),
+                            emitter_spec={
+                                "kind": "gemm_bf16_fullk", "K": K, "N": N, "BM": bm, "BN": bn, "nsg": nsg,
+                                "accum_out": False, "M_exact": M if pred else None,
+                                "has_softcap": False, "n_col_offset": n_off,
+                            },
+                            post_emitter_spec={
+                                "kind": "gate_up_slice_bf16", "N": N, "n_off": n_off, "act_kind": act_kind,
+                            },
+                            as4_hetero_mode=3,
+                            as4_n_ane=n_ane,
+                            as4_n_sme=n_sme,
+                            as4_n_gpu=n_gpu,
+                        )
+                    return AirOpPlan(
+                        kernel="",
+                        grid=(0, 0, 0),
+                        tg=(0, 0, 0),
+                        abi_tag=int(AirAbiTag.GATE_UP_SLICE),
+                        as4_hetero_mode=3,
+                        as4_n_ane=n_ane,
+                        as4_n_sme=n_sme,
+                        as4_n_gpu=0,
+                    )
+            return None
+
         # ---- 3. RMS_NORM (+ optional FWHT64 + optional INT8 quant) ----
         if k == MG_OP_RMS_NORM:
             rows, dim = int(nd.u[0]), int(nd.u[1])
@@ -5065,9 +5126,10 @@ class PassPlanAirLowering:
         if (
             cap.has_feature("as4_hetero_engine")
             and os.environ.get("MESH_AS4_HETERO", "1") != "0"
-            and M >= 64
+            and M >= 128
             and N >= 512
             and K >= 512
+            and (M * N * K) >= (128 * 4096 * 4096)
             and (N % 64) == 0
         ):
             n_ane, n_sme, n_gpu = self._as4_split_cols(N, is_i8=False, M=M)

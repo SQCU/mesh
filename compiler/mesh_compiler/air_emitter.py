@@ -3715,6 +3715,81 @@ entry:
 """
         return self._register(AirKernelSpec(name, "embed_bf16", 256), ir)
 
+    def add_gate_up_slice_bf16(self, name: str, N: int, n_off: int, act_kind: int) -> AirKernelSpec:
+        if name in self._seen:
+            return AirKernelSpec(name, "concat_bf16", 256)
+        n4 = N // 4
+        off4 = n_off // 4
+        if act_kind == 1:
+            # SiLU(g) * u: g / (1 + exp(-g)) * u
+            act_ir = """  %ng = fneg fast <4 x float> %gf
+  %ngl = fmul fast <4 x float> %ng, <float 0x3FF7154760000000, float 0x3FF7154760000000, float 0x3FF7154760000000, float 0x3FF7154760000000>
+  %e0 = extractelement <4 x float> %ngl, i64 0
+  %e1 = extractelement <4 x float> %ngl, i64 1
+  %e2 = extractelement <4 x float> %ngl, i64 2
+  %e3 = extractelement <4 x float> %ngl, i64 3
+  %x0 = call fast float @air.fast_exp2.f32(float %e0) #11
+  %x1 = call fast float @air.fast_exp2.f32(float %e1) #11
+  %x2 = call fast float @air.fast_exp2.f32(float %e2) #11
+  %x3 = call fast float @air.fast_exp2.f32(float %e3) #11
+  %ev0 = insertelement <4 x float> undef, float %x0, i64 0
+  %ev1 = insertelement <4 x float> %ev0, float %x1, i64 1
+  %ev2 = insertelement <4 x float> %ev1, float %x2, i64 2
+  %ev = insertelement <4 x float> %ev2, float %x3, i64 3
+  %den = fadd fast <4 x float> %ev, <float 1.0, float 1.0, float 1.0, float 1.0>
+  %silu = fdiv fast <4 x float> %gf, %den
+  %of = fmul fast <4 x float> %silu, %uf"""
+        else:
+            # GeLU_tanh(g) * u
+            act_ir = """  %g2 = fmul fast <4 x float> %gf, %gf
+  %g3 = fmul fast <4 x float> %g2, %gf
+  %c3 = fmul fast <4 x float> %g3, <float 0x3FA6E2EB20000000, float 0x3FA6E2EB20000000, float 0x3FA6E2EB20000000, float 0x3FA6E2EB20000000>
+  %inner0 = fadd fast <4 x float> %gf, %c3
+  %inner = fmul fast <4 x float> %inner0, <float 0x3FE9884540000000, float 0x3FE9884540000000, float 0x3FE9884540000000, float 0x3FE9884540000000>
+  %i0 = extractelement <4 x float> %inner, i64 0
+  %i1 = extractelement <4 x float> %inner, i64 1
+  %i2 = extractelement <4 x float> %inner, i64 2
+  %i3 = extractelement <4 x float> %inner, i64 3
+  %t0 = call fast float @air.fast_tanh.f32(float %i0) #11
+  %t1 = call fast float @air.fast_tanh.f32(float %i1) #11
+  %t2 = call fast float @air.fast_tanh.f32(float %i2) #11
+  %t3 = call fast float @air.fast_tanh.f32(float %i3) #11
+  %tv0 = insertelement <4 x float> undef, float %t0, i64 0
+  %tv1 = insertelement <4 x float> %tv0, float %t1, i64 1
+  %tv2 = insertelement <4 x float> %tv1, float %t2, i64 2
+  %tv = insertelement <4 x float> %tv2, float %t3, i64 3
+  %p1 = fadd fast <4 x float> %tv, <float 1.0, float 1.0, float 1.0, float 1.0>
+  %hg = fmul fast <4 x float> %gf, <float 5.000000e-01, float 5.000000e-01, float 5.000000e-01, float 5.000000e-01>
+  %gelu = fmul fast <4 x float> %hg, %p1
+  %of = fmul fast <4 x float> %gelu, %uf"""
+        ir = f"""
+define void @{name}(bfloat addrspace(1)* nocapture noundef %G, bfloat addrspace(1)* nocapture noundef readonly %U, bfloat addrspace(1)* nocapture noundef %O, <2 x i32> noundef %gid) local_unnamed_addr #0 {{
+entry:
+  %col = extractelement <2 x i32> %gid, i64 0
+  %row = extractelement <2 x i32> %gid, i64 1
+  %row64 = zext i32 %row to i64
+  %col64 = zext i32 %col to i64
+  %c_off = add nuw i64 %col64, {off4}
+  %r_off = mul nuw i64 %row64, {n4}
+  %idx = add nuw i64 %r_off, %c_off
+  %Gv = bitcast bfloat addrspace(1)* %G to <4 x bfloat> addrspace(1)*
+  %Uv = bitcast bfloat addrspace(1)* %U to <4 x bfloat> addrspace(1)*
+  %Ov = bitcast bfloat addrspace(1)* %O to <4 x bfloat> addrspace(1)*
+  %gp = getelementptr inbounds <4 x bfloat>, <4 x bfloat> addrspace(1)* %Gv, i64 %idx
+  %up = getelementptr inbounds <4 x bfloat>, <4 x bfloat> addrspace(1)* %Uv, i64 %idx
+  %op = getelementptr inbounds <4 x bfloat>, <4 x bfloat> addrspace(1)* %Ov, i64 %idx
+  %gb = load <4 x bfloat>, <4 x bfloat> addrspace(1)* %gp, align 8
+  %ub = load <4 x bfloat>, <4 x bfloat> addrspace(1)* %up, align 8
+  %gf = fpext <4 x bfloat> %gb to <4 x float>
+  %uf = fpext <4 x bfloat> %ub to <4 x float>
+{act_ir}
+  %ob = fptrunc <4 x float> %of to <4 x bfloat>
+  store <4 x bfloat> %ob, <4 x bfloat> addrspace(1)* %op, align 8
+  ret void
+}}
+"""
+        return self._register(AirKernelSpec(name, "concat_bf16", 256), ir)
+
     @staticmethod
     def _lower_tensorops_abi_v2_to_v1(body: str) -> str:
         """Exact mechanical IR lowering pass from macOS 27.0 TensorOps ABI v2 to macOS 26.5 ABI v1."""
@@ -4212,6 +4287,8 @@ def lower_mesh_ir_to_air(
             mb.add_concat_2d_bf16(spec["d0"], spec["d1"])
         elif sk == "embedding_bf16":
             mb.add_embedding_bf16(kernel_name, spec["D"])
+        elif sk == "gate_up_slice_bf16":
+            mb.add_gate_up_slice_bf16(kernel_name, spec["N"], spec["n_off"], spec["act_kind"])
 
     for op_idx, nd in enumerate(ir_graph.nodes):
         plan = nd.attrs.get("air_plan")

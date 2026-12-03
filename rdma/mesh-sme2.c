@@ -447,3 +447,137 @@ void mesh_sme2_gemm_bf16(
   (void)N_total; (void)n_start; (void)accum_out; (void)softcap; (void)n_threads;
 #endif
 }
+
+#if MESH_HAS_SME2_COMPILE
+// Pure streaming panel BFMOPA -> f32 L1 buffer (32x32 = 4KB)
+__arm_locally_streaming __arm_new("za")
+static void bfmopa_pair_tile_f32(
+    const __bf16 * restrict ap,
+    const __bf16 * restrict bgp,
+    const __bf16 * restrict bup,
+    float * restrict g_out,
+    float * restrict u_out,
+    int K2)
+{
+  const svbool_t pg16 = svptrue_b16();
+  const svbool_t pg32 = svptrue_b32();
+  svzero_za();
+  const __bf16 *a = ap, *b = bgp;
+  for (int k = 0; k < K2; k++) {
+    svbfloat16_t a0 = svld1_bf16(pg16, a), a1 = svld1_bf16(pg16, a + 32);
+    svbfloat16_t b0 = svld1_bf16(pg16, b), b1 = svld1_bf16(pg16, b + 32);
+    svmopa_za32_bf16_m(0, pg16, pg16, a0, b0);
+    svmopa_za32_bf16_m(1, pg16, pg16, a0, b1);
+    svmopa_za32_bf16_m(2, pg16, pg16, a1, b0);
+    svmopa_za32_bf16_m(3, pg16, pg16, a1, b1);
+    a += 64; b += 64;
+  }
+  for (int r = 0; r < 16; r++) {
+    svst1_hor_za32(0, r, pg32, g_out + r * 32);
+    svst1_hor_za32(1, r, pg32, g_out + r * 32 + 16);
+    svst1_hor_za32(2, r, pg32, g_out + (r + 16) * 32);
+    svst1_hor_za32(3, r, pg32, g_out + (r + 16) * 32 + 16);
+  }
+  svzero_za();
+  a = ap; b = bup;
+  for (int k = 0; k < K2; k++) {
+    svbfloat16_t a0 = svld1_bf16(pg16, a), a1 = svld1_bf16(pg16, a + 32);
+    svbfloat16_t b0 = svld1_bf16(pg16, b), b1 = svld1_bf16(pg16, b + 32);
+    svmopa_za32_bf16_m(0, pg16, pg16, a0, b0);
+    svmopa_za32_bf16_m(1, pg16, pg16, a0, b1);
+    svmopa_za32_bf16_m(2, pg16, pg16, a1, b0);
+    svmopa_za32_bf16_m(3, pg16, pg16, a1, b1);
+    a += 64; b += 64;
+  }
+  for (int r = 0; r < 16; r++) {
+    svst1_hor_za32(0, r, pg32, u_out + r * 32);
+    svst1_hor_za32(1, r, pg32, u_out + r * 32 + 16);
+    svst1_hor_za32(2, r, pg32, u_out + (r + 16) * 32);
+    svst1_hor_za32(3, r, pg32, u_out + (r + 16) * 32 + 16);
+  }
+}
+#endif
+
+void mesh_sme2_gate_up_bf16(
+    const uint16_t *X,
+    const uint16_t *Wgp,
+    const uint16_t *Wup,
+    uint16_t *Y,
+    int M, int N_total, int n_start, int n_cols, int K,
+    int act_kind, int n_threads)
+{
+  if (M <= 0 || n_cols <= 0 || K <= 0) return;
+#if MESH_HAS_SME2_COMPILE
+  if (!mesh_sme2_available()) return;
+  const int mb = (M + 31) / 32;
+  const int nb = (n_cols + 31) / 32;
+  const int K2 = (K + 1) / 2;
+  const size_t ap_bytes = (size_t)mb * (size_t)K2 * 128u;
+  const size_t panel_elems = (size_t)K2 * 64u;
+
+  static _Thread_local uint16_t *tl_ap = NULL;
+  static _Thread_local size_t tl_ap_cap = 0;
+  if (ap_bytes > tl_ap_cap) {
+    free(tl_ap);
+    size_t sz = (ap_bytes + 63u) & ~(size_t)63u;
+    if (posix_memalign((void **)&tl_ap, 64, sz) != 0) { tl_ap = NULL; tl_ap_cap = 0; return; }
+    tl_ap_cap = sz;
+  }
+  uint16_t *Ap = tl_ap;
+  const int nthr = (n_threads > 0 ? n_threads : 2);
+  const int eff_pack = mb < nthr ? mb : nthr;
+  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+
+  if (eff_pack <= 1) {
+    mesh_sme2_pack_w_bf16(X, Ap, 0, M, K);
+  } else {
+    dispatch_apply((size_t)eff_pack, q, ^(size_t t) {
+      int b0 = (int)(t * (size_t)mb / (size_t)eff_pack);
+      int b1 = (int)((t + 1) * (size_t)mb / (size_t)eff_pack);
+      int r0 = b0 * 32;
+      int nr = (b1 * 32 > M ? M : b1 * 32) - r0;
+      if (nr > 0) mesh_sme2_pack_w_bf16(X, Ap + (size_t)b0 * panel_elems, r0, nr, K);
+    });
+  }
+
+  const int eff_thr = nb < nthr ? nb : nthr;
+  dispatch_apply((size_t)eff_thr, q, ^(size_t t) {
+    float g_buf[32 * 32] __attribute__((aligned(64)));
+    float u_buf[32 * 32] __attribute__((aligned(64)));
+    int j0 = (int)(t * (size_t)nb / (size_t)eff_thr);
+    int j1 = (int)((t + 1) * (size_t)nb / (size_t)eff_thr);
+    for (int j = j0; j < j1; j++) {
+      const __bf16 *bgp = (const __bf16 *)Wgp + (size_t)j * panel_elems;
+      const __bf16 *bup = (const __bf16 *)Wup + (size_t)j * panel_elems;
+      const int c0 = j * 32;
+      const int c_lim = (n_cols - c0 < 32) ? (n_cols - c0) : 32;
+      for (int i = 0; i < mb; i++) {
+        bfmopa_pair_tile_f32((const __bf16 *)Ap + (size_t)i * panel_elems, bgp, bup, g_buf, u_buf, K2);
+        const int r0 = i * 32;
+        const int r_lim = (M - r0 < 32) ? (M - r0) : 32;
+        for (int r = 0; r < r_lim; r++) {
+          const float *gr = g_buf + r * 32;
+          const float *ur = u_buf + r * 32;
+          uint16_t *yr = Y + (size_t)(r0 + r) * (size_t)N_total + (n_start + c0);
+          if (act_kind == 1) {
+            for (int c = 0; c < c_lim; c++) {
+              float g = gr[c];
+              float act = g / (1.0f + expf(-g));
+              yr[c] = f32_to_bf16(act * ur[c]);
+            }
+          } else {
+            for (int c = 0; c < c_lim; c++) {
+              float g = gr[c];
+              float act = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g)));
+              yr[c] = f32_to_bf16(act * ur[c]);
+            }
+          }
+        }
+      }
+    }
+  });
+#else
+  (void)X; (void)Wgp; (void)Wup; (void)Y;
+  (void)N_total; (void)n_start; (void)act_kind; (void)n_threads;
+#endif
+}

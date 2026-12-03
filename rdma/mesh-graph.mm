@@ -3331,12 +3331,13 @@ struct GramNaxParams { int E, M_ent, D, R, accum; float inv_m; };
 } // namespace
 
 struct As4HeteroOpPlan {
-  uint32_t mode = 0;   // 1 = I8@I8 (ANE W8A8 + SME2 SMOPA + GPU), 2 = BF16 (ANE FP16 + SME2 BFMOPA + GPU)
+  uint32_t mode = 0;   // 1 = I8@I8, 2 = BF16, 3 = GATE_UP_ACT BF16
   uint32_t n_ane = 0;
   uint32_t n_sme = 0;
   uint32_t n_gpu = 0;
   mesh_as4_ane_plan_t *ane = nullptr;
   void *sme_wp = nullptr;
+  void *sme_wp2 = nullptr;
 };
 
 struct AirOpDispatchPlan {
@@ -4830,6 +4831,36 @@ static bool try_encode_op_air_plan(mesh_graph *g, id<MTLComputeCommandEncoder> e
       [enc setBytes:&sc length:sizeof(sc) atIndex:3];
       [enc dispatchThreads:MTLSizeMake(plan.gx, plan.gy, plan.gz)
           threadsPerThreadgroup:MTLSizeMake(plan.tx, plan.ty, plan.tz)];
+      return true;
+    }
+    case 18u:  // GATE_UP_SLICE (Wg -> out[0], Wu -> out[1], then post_pso act(out[0])*out[1] on [n_off..N)!)
+    {
+      if (op.in[0] < 0 || op.in[1] < 0 || op.in[2] < 0 || op.out[0] < 0 || op.out[1] < 0 || !post_pso) return false;
+      const BufSlot &bx = g->bufs[op.in[0]];
+      const BufSlot &bwg = g->bufs[op.in[1]];
+      const BufSlot &bwu = g->bufs[op.in[2]];
+      const BufSlot &bo0 = g->bufs[op.out[0]];
+      const BufSlot &bo1 = g->bufs[op.out[1]];
+      [enc setComputePipelineState:pso];
+      [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+      [enc setBuffer:bwg.mtl offset:bwg.off atIndex:1];
+      [enc setBuffer:bo0.mtl offset:bo0.off atIndex:2];
+      [enc dispatchThreadgroups:MTLSizeMake(plan.gx, plan.gy, plan.gz)
+          threadsPerThreadgroup:MTLSizeMake(plan.tx, plan.ty, plan.tz)];
+      [enc setBuffer:bwu.mtl offset:bwu.off atIndex:1];
+      [enc setBuffer:bo1.mtl offset:bo1.off atIndex:2];
+      [enc dispatchThreadgroups:MTLSizeMake(plan.gx, plan.gy, plan.gz)
+          threadsPerThreadgroup:MTLSizeMake(plan.tx, plan.ty, plan.tz)];
+      if (concurrent) {
+        emit_buf_barrier(enc, bo0.mtl);
+        emit_buf_barrier(enc, bo1.mtl);
+      }
+      [enc setComputePipelineState:post_pso];
+      [enc setBuffer:bo0.mtl offset:bo0.off atIndex:0];
+      [enc setBuffer:bo1.mtl offset:bo1.off atIndex:1];
+      [enc setBuffer:bo0.mtl offset:bo0.off atIndex:2];
+      [enc dispatchThreads:MTLSizeMake(plan.pgx, plan.pgy, plan.pgz)
+          threadsPerThreadgroup:MTLSizeMake(plan.ptx, plan.pty, plan.ptz)];
       return true;
     }
     default:
@@ -10673,6 +10704,12 @@ static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
             xp, static_cast<const int8_t *>(hp.sme_wp), sxp, swp, yp,
             M, N_tot, static_cast<int>(hp.n_ane), static_cast<int>(hp.n_sme), K,
             accum, sc, sme_thr);
+      } else if (hp.mode == 3u) {
+        const uint16_t *xp = reinterpret_cast<const uint16_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
+        mesh_sme2_gate_up_bf16(
+            xp, static_cast<const uint16_t *>(hp.sme_wp), static_cast<const uint16_t *>(hp.sme_wp2), yp,
+            M, N_tot, static_cast<int>(hp.n_ane), static_cast<int>(hp.n_sme), K,
+            static_cast<int>(op.u[3]), sme_thr);
       } else {
         const uint16_t *xp = reinterpret_cast<const uint16_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
         mesh_sme2_gemm_bf16(
@@ -12147,6 +12184,7 @@ void mesh_graph_destroy(mesh_graph_t *g) {
     for (auto &kv : g->as4_hetero_plans) {
       if (kv.second.ane) mesh_as4_ane_destroy(kv.second.ane);
       if (kv.second.sme_wp) free(kv.second.sme_wp);
+      if (kv.second.sme_wp2) free(kv.second.sme_wp2);
     }
     g->as4_hetero_plans.clear();
     delete g;
@@ -13070,7 +13108,7 @@ int mesh_graph_set_op_air_plan(mesh_graph_t *g, uint32_t op_idx,
 int mesh_graph_set_op_as4_hetero(mesh_graph_t *g, uint32_t op_idx,
                                  uint32_t mode,
                                  uint32_t n_ane, uint32_t n_sme, uint32_t n_gpu) {
-  if (!g || op_idx >= g->ops.size() || (mode != 1u && mode != 2u)) return -EINVAL;
+  if (!g || op_idx >= g->ops.size() || (mode < 1u || mode > 3u)) return -EINVAL;
   @autoreleasepool {
     const mesh_graph_op &op = g->ops[op_idx];
     const int M = static_cast<int>(op.u[0]);
@@ -13081,11 +13119,14 @@ int mesh_graph_set_op_as4_hetero(mesh_graph_t *g, uint32_t op_idx,
     }
     if (op.in[0] < 0 || op.in[1] < 0 || op.out[0] < 0) return -EINVAL;
     if (mode == 1u && (op.in[2] < 0 || op.in[5] < 0)) return -EINVAL;
+    if (mode == 3u && op.in[2] < 0) return -EINVAL;
     if (n_ane > 0u && !mesh_as4_ane_available()) return -ENOTSUP;
     if (n_sme > 0u && !mesh_sme2_available()) return -ENOTSUP;
 
     const uint8_t *w_raw = as4_buf_host_ptr(g->bufs[op.in[1]]);
     if (!w_raw) return -EINVAL;
+    const uint8_t *w2_raw = (mode == 3u) ? as4_buf_host_ptr(g->bufs[op.in[2]]) : nullptr;
+    if (mode == 3u && !w2_raw) return -EINVAL;
 
     As4HeteroOpPlan hp{};
     hp.mode = mode;
@@ -13099,6 +13140,10 @@ int mesh_graph_set_op_as4_hetero(mesh_graph_t *g, uint32_t op_idx,
         if (!sw_ptr) return -EINVAL;
         hp.ane = mesh_as4_ane_create_w8a8(
             reinterpret_cast<const int8_t *>(w_raw), sw_ptr, M, K, 0, static_cast<int>(n_ane));
+      } else if (mode == 3u) {
+        hp.ane = mesh_as4_ane_create_gate_up_fp16(
+            reinterpret_cast<const uint16_t *>(w_raw), reinterpret_cast<const uint16_t *>(w2_raw),
+            M, K, 0, static_cast<int>(n_ane), static_cast<int>(op.u[3]));
       } else {
         hp.ane = mesh_as4_ane_create_fp16(
             reinterpret_cast<const uint16_t *>(w_raw), M, K, 0, static_cast<int>(n_ane));
@@ -13126,12 +13171,25 @@ int mesh_graph_set_op_as4_hetero(mesh_graph_t *g, uint32_t op_idx,
             static_cast<int>(n_ane), static_cast<int>(n_sme), K);
       }
       hp.sme_wp = wp;
+      if (mode == 3u) {
+        void *wp2 = nullptr;
+        if (posix_memalign(&wp2, 64, std::max<size_t>(asz, 64u)) != 0 || !wp2) {
+          free(wp);
+          if (hp.ane) mesh_as4_ane_destroy(hp.ane);
+          return -ENOMEM;
+        }
+        mesh_sme2_pack_w_bf16(
+            reinterpret_cast<const uint16_t *>(w2_raw), static_cast<uint16_t *>(wp2),
+            static_cast<int>(n_ane), static_cast<int>(n_sme), K);
+        hp.sme_wp2 = wp2;
+      }
     }
 
     auto prev = g->as4_hetero_plans.find(op_idx);
     if (prev != g->as4_hetero_plans.end()) {
       if (prev->second.ane) mesh_as4_ane_destroy(prev->second.ane);
       if (prev->second.sme_wp) free(prev->second.sme_wp);
+      if (prev->second.sme_wp2) free(prev->second.sme_wp2);
     }
     g->as4_hetero_plans[op_idx] = hp;
     return 0;

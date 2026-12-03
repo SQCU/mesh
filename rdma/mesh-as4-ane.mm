@@ -433,6 +433,129 @@ mesh_as4_ane_plan_t *mesh_as4_ane_create_fp16(
   }
 }
 
+mesh_as4_ane_plan_t *mesh_as4_ane_create_gate_up_fp16(
+    const uint16_t *Wg_bf16,
+    const uint16_t *Wu_bf16,
+    int M, int K, int n_start, int n_cols, int act_kind)
+{
+  if (!Wg_bf16 || !Wu_bf16 || M <= 0 || K <= 0 || n_cols <= 0 || !ensure_ane_loaded()) return NULL;
+  @autoreleasepool {
+    const int tile_n = 2048;
+    const int tile_k = 2048;
+    const int nt = (n_cols + tile_n - 1) / tile_n;
+    const int kt = (K + tile_k - 1) / tile_k;
+
+    NSMutableDictionary *weights = [NSMutableDictionary new];
+    NSMutableString *s = [NSMutableString stringWithFormat:
+        @"program(1.3)\n"
+        @"[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}, {\"coremlc-version\", \"3505.4.1\"}})]\n"
+        @"{\n"
+        @"  func main<ios18>(tensor<fp16, [1, %d, 1, %d]> x) {\n"
+        @"    string pt = const()[name=string(\"pt\"), val=string(\"valid\")];\n"
+        @"    tensor<int32, [2]> st = const()[name=string(\"st\"), val=tensor<int32, [2]>([1, 1])];\n"
+        @"    tensor<int32, [4]> pd = const()[name=string(\"pd\"), val=tensor<int32, [4]>([0, 0, 0, 0])];\n"
+        @"    tensor<int32, [2]> dl = const()[name=string(\"dl\"), val=tensor<int32, [2]>([1, 1])];\n"
+        @"    int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n",
+        K, M];
+    if (act_kind == 0) {
+      [s appendString:@"    string gmode = const()[name=string(\"gmode\"), val=string(\"TANH_APPROXIMATION\")];\n"];
+    }
+    if (nt > 1) {
+      [s appendString:
+          @"    int32 ax1 = const()[name=string(\"ax1\"), val=int32(1)];\n"
+          @"    bool inter = const()[name=string(\"inter\"), val=bool(false)];\n"];
+    }
+    for (int ki = 0; ki < kt; ki++) {
+      if (kt > 1) {
+        int k0 = ki * tile_k;
+        int kl = (k0 + tile_k > K) ? (K - k0) : tile_k;
+        [s appendFormat:
+            @"    tensor<int32, [4]> bk%d = const()[name=string(\"bk%d\"), val=tensor<int32, [4]>([0, %d, 0, 0])];\n"
+            @"    tensor<int32, [4]> ek%d = const()[name=string(\"ek%d\"), val=tensor<int32, [4]>([1, %d, 1, %d])];\n"
+            @"    tensor<fp16, [1, %d, 1, %d]> xs%d = slice_by_index(begin=bk%d, end=ek%d, x=x)[name=string(\"xs%d\")];\n",
+            ki, ki, k0, ki, ki, k0 + kl, M, kl, M, ki, ki, ki, ki];
+      }
+    }
+
+    NSMutableArray<NSString *> *out_blocks = [NSMutableArray new];
+    for (int ni = 0; ni < nt; ni++) {
+      int n0 = ni * tile_n;
+      int nl = (n0 + tile_n > n_cols) ? (n_cols - n0) : tile_n;
+      NSString *acc_g = nil, *acc_u = nil;
+      for (int ki = 0; ki < kt; ki++) {
+        int k0 = ki * tile_k;
+        int kl = (k0 + tile_k > K) ? (K - k0) : tile_k;
+        _Float16 *wg_tile = (_Float16 *)malloc((size_t)nl * (size_t)kl * sizeof(_Float16));
+        _Float16 *wu_tile = (_Float16 *)malloc((size_t)nl * (size_t)kl * sizeof(_Float16));
+        for (int c = 0; c < nl; c++) {
+          const uint16_t *sg = Wg_bf16 + (size_t)(n_start + n0 + c) * (size_t)K + k0;
+          const uint16_t *su = Wu_bf16 + (size_t)(n_start + n0 + c) * (size_t)K + k0;
+          _Float16 *dg = wg_tile + (size_t)c * (size_t)kl;
+          _Float16 *du = wu_tile + (size_t)c * (size_t)kl;
+          for (int kk = 0; kk < kl; kk++) {
+            dg[kk] = (_Float16)bf16_to_f32(sg[kk]);
+            du[kk] = (_Float16)bf16_to_f32(su[kk]);
+          }
+        }
+        NSString *wgn = [NSString stringWithFormat:@"weights/wg_%d_%d.bin", ni, ki];
+        NSString *wun = [NSString stringWithFormat:@"weights/wu_%d_%d.bin", ni, ki];
+        weights[[@"@model_path/" stringByAppendingString:wgn]] = @{@"offset": @0, @"data": make_mil_blob(wg_tile, (size_t)nl * (size_t)kl * sizeof(_Float16))};
+        weights[[@"@model_path/" stringByAppendingString:wun]] = @{@"offset": @0, @"data": make_mil_blob(wu_tile, (size_t)nl * (size_t)kl * sizeof(_Float16))};
+        free(wg_tile);
+        free(wu_tile);
+
+        NSString *xsrc = (kt > 1) ? [NSString stringWithFormat:@"xs%d", ki] : @"x";
+        [s appendFormat:
+            @"    tensor<fp16, [%d, %d, 1, 1]> wg_%d_%d = const()[name=string(\"wg_%d_%d\"), val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string(\"@model_path/%@\"), offset=uint64(64)))];\n"
+            @"    tensor<fp16, [1, %d, 1, %d]> pg_%d_%d = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=wg_%d_%d, x=%@)[name=string(\"cg_%d_%d\")];\n"
+            @"    tensor<fp16, [%d, %d, 1, 1]> wu_%d_%d = const()[name=string(\"wu_%d_%d\"), val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string(\"@model_path/%@\"), offset=uint64(64)))];\n"
+            @"    tensor<fp16, [1, %d, 1, %d]> pu_%d_%d = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=wu_%d_%d, x=%@)[name=string(\"cu_%d_%d\")];\n",
+            nl, kl, ni, ki, ni, ki, nl, kl, wgn, nl, M, ni, ki, ni, ki, xsrc, ni, ki,
+            nl, kl, ni, ki, ni, ki, nl, kl, wun, nl, M, ni, ki, ni, ki, xsrc, ni, ki];
+        NSString *cg = [NSString stringWithFormat:@"pg_%d_%d", ni, ki];
+        NSString *cu = [NSString stringWithFormat:@"pu_%d_%d", ni, ki];
+        if (!acc_g) {
+          acc_g = cg; acc_u = cu;
+        } else {
+          NSString *ng = [NSString stringWithFormat:@"ag_%d_%d", ni, ki];
+          NSString *nu = [NSString stringWithFormat:@"au_%d_%d", ni, ki];
+          [s appendFormat:
+              @"    tensor<fp16, [1, %d, 1, %d]> %@ = add(x=%@, y=%@)[name=string(\"addg_%d_%d\")];\n"
+              @"    tensor<fp16, [1, %d, 1, %d]> %@ = add(x=%@, y=%@)[name=string(\"addu_%d_%d\")];\n",
+              nl, M, ng, acc_g, cg, ni, ki, nl, M, nu, acc_u, cu, ni, ki];
+          acc_g = ng; acc_u = nu;
+        }
+      }
+      // Fuse activation + gate*up inside ANE SRAM!
+      if (act_kind == 1) {
+        [s appendFormat:
+            @"    tensor<fp16, [1, %d, 1, %d]> sg_%d = sigmoid(x=%@)[name=string(\"sig_%d\")];\n"
+            @"    tensor<fp16, [1, %d, 1, %d]> act_%d = mul(x=%@, y=sg_%d)[name=string(\"silu_%d\")];\n"
+            @"    tensor<fp16, [1, %d, 1, %d]> yo_%d = mul(x=act_%d, y=%@)[name=string(\"gu_%d\")];\n",
+            nl, M, ni, acc_g, ni, nl, M, ni, acc_g, ni, ni, nl, M, ni, ni, acc_u, ni];
+      } else {
+        [s appendFormat:
+            @"    tensor<fp16, [1, %d, 1, %d]> act_%d = gelu(mode=gmode, x=%@)[name=string(\"gelu_%d\")];\n"
+            @"    tensor<fp16, [1, %d, 1, %d]> yo_%d = mul(x=act_%d, y=%@)[name=string(\"gu_%d\")];\n",
+            nl, M, ni, acc_g, ni, nl, M, ni, ni, acc_u, ni];
+      }
+      [out_blocks addObject:[NSString stringWithFormat:@"yo_%d", ni]];
+    }
+
+    NSString *ret_name = out_blocks[0];
+    if (nt > 1) {
+      NSString *vals = [out_blocks componentsJoinedByString:@", "];
+      [s appendFormat:
+          @"    tensor<fp16, [1, %d, 1, %d]> y_out = concat(axis=ax1, interleave=inter, values=(%@))[name=string(\"cat_out\")];\n",
+          n_cols, M, vals];
+      ret_name = @"y_out";
+    }
+    [s appendFormat:@"  } -> (%@);\n}\n", ret_name];
+
+    return compile_ane_plan(s, weights, M, K, n_start, n_cols, 0, 1.0f);
+  }
+}
+
 // Fast NEON 8x8 transpose unpack: src[n_cols, M] (fp16) -> Y[M, N_total][:, n_start..n_start+n_cols) (bf16)
 static void neon_unpack_ane_out(
     const _Float16 *src,

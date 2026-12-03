@@ -32,6 +32,14 @@ void mesh_sme2_gemm_bf16(
     int M, int N_total, int n_start, int n_cols, int K,
     int accum_out, float softcap, int n_threads);
 
+void mesh_sme2_gate_up_bf16(
+    const uint16_t *X,
+    const uint16_t *Wgp,
+    const uint16_t *Wup,
+    uint16_t *Y,
+    int M, int N_total, int n_start, int n_cols, int K,
+    int act_kind, int n_threads);
+
 #ifdef __cplusplus
 }
 #endif

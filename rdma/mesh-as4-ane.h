@@ -23,6 +23,12 @@ mesh_as4_ane_plan_t *mesh_as4_ane_create_fp16(
     const uint16_t *W_bf16,
     int M, int K, int n_start, int n_cols);
 
+// Compile & load a fused SRAM-tiled FP16 Gate-Up-Act slice: act(X @ Wg^T) * (X @ Wu^T) (act_kind: 1=silu, 0=gelu).
+mesh_as4_ane_plan_t *mesh_as4_ane_create_gate_up_fp16(
+    const uint16_t *Wg_bf16,
+    const uint16_t *Wu_bf16,
+    int M, int K, int n_start, int n_cols, int act_kind);
+
 // Execute W8A8 plan: reads X_i8[M, K] + SX[M], writes Y_bf16[M, N_total][:, n_start..n_start+n_cols).
 int mesh_as4_ane_exec_w8a8(
     mesh_as4_ane_plan_t *plan,
