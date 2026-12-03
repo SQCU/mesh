@@ -542,9 +542,9 @@ sm120_fa4_fp8_kernel(
     constexpr int KV_K16 = BKV / 16;
 
     // Only 24 KB SMEM (8 KB K_fp8 + 16 KB V_bf16) -> 4 CTAs/SM SMEM-wise!
-    __shared__ __align__(128) uint4 sK[BKV * D16_FP8];
-    __shared__ __align__(128) uint4 sV[BKV * D16_BF16];
-    __shared__ float sSK[BKV];
+    __shared__ __align__(128) uint4 smK[BKV * D16_FP8];
+    __shared__ __align__(128) uint4 smV[BKV * D16_BF16];
+    __shared__ float smSK[BKV];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -607,7 +607,7 @@ sm120_fa4_fp8_kernel(
     };
 
     // Load Q_fp8 permanently into registers rQ[4][4] (16 regs/thread!)
-    load_fp8(sK, Q_b, sq_m, q0, Q_len);
+    load_fp8(smK, Q_b, sq_m, q0, Q_len);
     cp_async_commit();
     cp_async_wait<0>();
     __syncthreads();
@@ -619,7 +619,7 @@ sm120_fa4_fp8_kernel(
     for (int kt = 0; kt < K_TILES; ++kt) {
         int c16 = kt * 2 + q_ld_hi;
         ldmatrix_x4(rQ[kt][0], rQ[kt][1], rQ[kt][2], rQ[kt][3],
-                    &sK[q_ld_row * D16_FP8 + swz16(q_ld_row, c16)]);
+                    &smK[q_ld_row * D16_FP8 + swz16(q_ld_row, c16)]);
     }
     __syncthreads();
 
@@ -640,16 +640,16 @@ sm120_fa4_fp8_kernel(
     const int v_c_off = lane >> 4;
 
     if (k_end > 0) {
-        load_fp8(sK, K_b, sk_l, 0, KV_len);
+        load_fp8(smK, K_b, sk_l, 0, KV_len);
         cp_async_commit();
         const int num_tiles = (k_end + BKV - 1) / BKV;
         for (int tile = 0; tile < num_tiles; ++tile) {
             const int k0 = tile * BKV;
-            if (tid < BKV) sSK[tid] = (k0 + tid < KV_len) ? sK_b[k0 + tid] : 0.0f;
+            if (tid < BKV) smSK[tid] = (k0 + tid < KV_len) ? sK_b[k0 + tid] : 0.0f;
             cp_async_wait<0>();
             __syncthreads();
 
-            load_bf16(sV, V_b, sv_l, k0, KV_len);
+            load_bf16(smV, V_b, sv_l, k0, KV_len);
             cp_async_commit();
 
             // Literal 8@8 FP8 Q@K^T via QMMA.16832.F32.E4M3.E4M3!
@@ -663,7 +663,7 @@ sm120_fa4_fp8_kernel(
                 for (int np = 0; np < KV_N8 / 2; ++np) {
                     int row_k = np * 16 + k_r_off;
                     uint32_t b0, b1, b2, b3;
-                    ldmatrix_x4(b0, b1, b2, b3, &sK[row_k * D16_FP8 + swz16(row_k, c16)]);
+                    ldmatrix_x4(b0, b1, b2, b3, &smK[row_k * D16_FP8 + swz16(row_k, c16)]);
                     mma_fp8_m16n8k32(rS[2*np][0], rS[2*np][1], rS[2*np][2], rS[2*np][3],
                                      rQ[kt][0], rQ[kt][1], rQ[kt][2], rQ[kt][3], b0, b1);
                     mma_fp8_m16n8k32(rS[2*np+1][0], rS[2*np+1][1], rS[2*np+1][2], rS[2*np+1][3],
@@ -678,7 +678,7 @@ sm120_fa4_fp8_kernel(
             for (int n = 0; n < KV_N8; ++n) {
                 int kl_a = n * 8 + tid4 * 2;
                 int kl_b = kl_a + 1;
-                float ska = sSK[kl_a], skb = sSK[kl_b];
+                float ska = smSK[kl_a], skb = smSK[kl_b];
                 if (is_inner) {
                     rS[n][0] *= sq0_l2 * ska; rS[n][1] *= sq0_l2 * skb;
                     rS[n][2] *= sq1_l2 * ska; rS[n][3] *= sq1_l2 * skb;
@@ -738,7 +738,7 @@ sm120_fa4_fp8_kernel(
             cp_async_wait<0>();
             __syncthreads();
             if (tile + 1 < num_tiles) {
-                load_fp8(sK, K_b, sk_l, (tile + 1) * BKV, KV_len);
+                load_fp8(smK, K_b, sk_l, (tile + 1) * BKV, KV_len);
                 cp_async_commit();
             }
             #pragma unroll
@@ -748,7 +748,7 @@ sm120_fa4_fp8_kernel(
                 for (int dp = 0; dp < D_N8 / 2; ++dp) {
                     int c16 = dp * 2 + v_c_off;
                     uint32_t b0, b1, b2, b3;
-                    ldmatrix_x4_trans(b0, b1, b2, b3, &sV[row_v * D16_BF16 + swz16(row_v, c16)]);
+                    ldmatrix_x4_trans(b0, b1, b2, b3, &smV[row_v * D16_BF16 + swz16(row_v, c16)]);
                     mma_bf16_m16n8k16(rO[2*dp][0], rO[2*dp][1], rO[2*dp][2], rO[2*dp][3],
                                       rP[ks][0], rP[ks][1], rP[ks][2], rP[ks][3], b0, b1);
                     mma_bf16_m16n8k16(rO[2*dp+1][0], rO[2*dp+1][1], rO[2*dp+1][2], rO[2*dp+1][3],
@@ -800,9 +800,9 @@ sm120_fa4_i8_kernel(
     constexpr int KV_N8 = BKV / 8;
     constexpr int KV_K16 = BKV / 16;
 
-    __shared__ __align__(128) uint4 sK[BKV * D16_I8];
-    __shared__ __align__(128) uint4 sV[BKV * D16_BF16];
-    __shared__ float sSK[BKV];
+    __shared__ __align__(128) uint4 smK[BKV * D16_I8];
+    __shared__ __align__(128) uint4 smV[BKV * D16_BF16];
+    __shared__ float smSK[BKV];
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tid4 = lane & 3;
     const int q_blk = CAUSAL ? (gridDim.x - 1 - blockIdx.x) : blockIdx.x;
@@ -853,13 +853,13 @@ sm120_fa4_i8_kernel(
         }
     };
 
-    load_i8(sK, Q_b, sq_m, q0, Q_len);
+    load_i8(smK, Q_b, sq_m, q0, Q_len);
     cp_async_commit(); cp_async_wait<0>(); __syncthreads();
     uint32_t rQ[K_TILES][4];
     const int q_ld_row = warp * 16 + (lane & 15), q_ld_hi = lane >> 4;
     #pragma unroll
     for (int kt = 0; kt < K_TILES; ++kt)
-        ldmatrix_x4(rQ[kt][0], rQ[kt][1], rQ[kt][2], rQ[kt][3], &sK[q_ld_row * D16_I8 + swz16(q_ld_row, kt * 2 + q_ld_hi)]);
+        ldmatrix_x4(rQ[kt][0], rQ[kt][1], rQ[kt][2], rQ[kt][3], &smK[q_ld_row * D16_I8 + swz16(q_ld_row, kt * 2 + q_ld_hi)]);
     __syncthreads();
 
     float rO[D_N8][4];
@@ -873,14 +873,14 @@ sm120_fa4_i8_kernel(
     const int v_r_off = lane & 15, v_c_off = lane >> 4;
 
     if (k_end > 0) {
-        load_i8(sK, K_b, sk_l, 0, KV_len);
+        load_i8(smK, K_b, sk_l, 0, KV_len);
         cp_async_commit();
         const int num_tiles = (k_end + BKV - 1) / BKV;
         for (int tile = 0; tile < num_tiles; ++tile) {
             const int k0 = tile * BKV;
-            if (tid < BKV) sSK[tid] = (k0 + tid < KV_len) ? sK_b[k0 + tid] : 0.0f;
+            if (tid < BKV) smSK[tid] = (k0 + tid < KV_len) ? sK_b[k0 + tid] : 0.0f;
             cp_async_wait<0>(); __syncthreads();
-            load_bf16(sV, V_b, sv_l, k0, KV_len);
+            load_bf16(smV, V_b, sv_l, k0, KV_len);
             cp_async_commit();
 
             // Literal 8@8 INT8 -> INT32 MMA via IMMA.16832.S8.S8!
@@ -894,7 +894,7 @@ sm120_fa4_i8_kernel(
                 for (int np = 0; np < KV_N8 / 2; ++np) {
                     int row_k = np * 16 + k_r_off;
                     uint32_t b0, b1, b2, b3;
-                    ldmatrix_x4(b0, b1, b2, b3, &sK[row_k * D16_I8 + swz16(row_k, c16)]);
+                    ldmatrix_x4(b0, b1, b2, b3, &smK[row_k * D16_I8 + swz16(row_k, c16)]);
                     mma_i8_m16n8k32(rSi[2*np][0], rSi[2*np][1], rSi[2*np][2], rSi[2*np][3],
                                     rQ[kt][0], rQ[kt][1], rQ[kt][2], rQ[kt][3], b0, b1);
                     mma_i8_m16n8k32(rSi[2*np+1][0], rSi[2*np+1][1], rSi[2*np+1][2], rSi[2*np+1][3],
@@ -907,7 +907,7 @@ sm120_fa4_i8_kernel(
             #pragma unroll
             for (int n = 0; n < KV_N8; ++n) {
                 int kl_a = n * 8 + tid4 * 2, kl_b = kl_a + 1;
-                float ska = sSK[kl_a], skb = sSK[kl_b];
+                float ska = smSK[kl_a], skb = smSK[kl_b];
                 float f0 = (float)rSi[n][0] * sq0_l2 * ska, f1 = (float)rSi[n][1] * sq0_l2 * skb;
                 float f2 = (float)rSi[n][2] * sq1_l2 * ska, f3 = (float)rSi[n][3] * sq1_l2 * skb;
                 if (is_inner) {
@@ -961,7 +961,7 @@ sm120_fa4_i8_kernel(
             l0 += rs0; l1 += rs1;
 
             cp_async_wait<0>(); __syncthreads();
-            if (tile + 1 < num_tiles) { load_i8(sK, K_b, sk_l, (tile + 1) * BKV, KV_len); cp_async_commit(); }
+            if (tile + 1 < num_tiles) { load_i8(smK, K_b, sk_l, (tile + 1) * BKV, KV_len); cp_async_commit(); }
             #pragma unroll
             for (int ks = 0; ks < KV_K16; ++ks) {
                 int row_v = ks * 16 + v_r_off;
@@ -969,7 +969,7 @@ sm120_fa4_i8_kernel(
                 for (int dp = 0; dp < D_N8 / 2; ++dp) {
                     int c16 = dp * 2 + v_c_off;
                     uint32_t b0, b1, b2, b3;
-                    ldmatrix_x4_trans(b0, b1, b2, b3, &sV[row_v * D16_BF16 + swz16(row_v, c16)]);
+                    ldmatrix_x4_trans(b0, b1, b2, b3, &smV[row_v * D16_BF16 + swz16(row_v, c16)]);
                     mma_bf16_m16n8k16(rO[2*dp][0], rO[2*dp][1], rO[2*dp][2], rO[2*dp][3], rP[ks][0], rP[ks][1], rP[ks][2], rP[ks][3], b0, b1);
                     mma_bf16_m16n8k16(rO[2*dp+1][0], rO[2*dp+1][1], rO[2*dp+1][2], rO[2*dp+1][3], rP[ks][0], rP[ks][1], rP[ks][2], rP[ks][3], b2, b3);
                 }
