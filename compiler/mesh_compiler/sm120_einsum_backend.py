@@ -595,7 +595,7 @@ def run_einsum_contract_sm120(
             _check_cuda_rc(rc, "sm120_launch_einsum_mixed_bf16_nvfp4")
             return out
         if int(ec.total_batch) == 1 and c is None and int(ec.K) >= 64 and (int(ec.K) % 64) == 0 and act_kind in (0, 1):
-            k_bf16 = sum(int(s.width) for s in ad.strata if s.atom == TensorAtom.BF16) if ad is not None else 0
+            k_bf16 = sum(int(s.col_extent) for s in ad.strata if s.atom == TensorAtom.BF16) if ad is not None else 0
             k_fp4 = int(ec.K) - k_bf16
             if k_fp4 > 0 and (k_fp4 % 64) == 0 and (k_bf16 % 32) == 0:
                 a_mat = (a.transpose(-2, -1) if ec.trans_a else a).reshape(int(ec.M), int(ec.K))
@@ -1160,7 +1160,7 @@ def run_streaming_softmax_sm120(
         )
     elif flavor in ("4@4_nvfp4", "mixed_strata"):
         if sq is None or sk is None:
-            d_bf16 = sum(int(s.width) for s in qd.strata if s.atom == TensorAtom.BF16) if qd is not None else 0
+            d_bf16 = sum(int(s.col_extent) for s in qd.strata if s.atom == TensorAtom.BF16) if qd is not None else 0
             q_hi = q[..., :d_bf16].to(torch.bfloat16).contiguous() if d_bf16 > 0 else None
             k_hi = k[..., :d_bf16].to(torch.bfloat16).contiguous() if d_bf16 > 0 else None
             q, sq, _ = quantize_nvfp4_blk16(q[..., d_bf16:].contiguous())
