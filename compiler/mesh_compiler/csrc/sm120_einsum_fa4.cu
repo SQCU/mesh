@@ -228,28 +228,64 @@ sm120_fa4_bf16_kernel(
         k_full_end = fal < k_full_end ? fal : k_full_end;
     }
 
-    // ---- Helper: async load [64, HEAD_DIM] into 128B XOR-swizzled SMEM ----
-    // 128 threads x 8 uint4s/thread = 1024 uint4s = 64 x 16 uint4s (for D=128)!
-    auto load_tile = [&](uint4* dst_smem, const __nv_bfloat16* src_base, int64_t stride_r, int r_start, int r_max) {
-        constexpr int TOTAL_VEC = BKV * D16;
-        constexpr int ITERS = TOTAL_VEC / 128;
+    // ---- LICM-hoisted SMEM destination offsets & GMEM pointers (zero IMAD/LOP3/LEA inside KV loop!) ----
+    constexpr int TOTAL_VEC = BKV * D16;
+    constexpr int LOAD_ITERS = TOTAL_VEC / 128;
+    uint32_t sK_dst_u32[LOAD_ITERS];
+    uint32_t sV_dst_u32[LOAD_ITERS];
+    const __nv_bfloat16* gK_ptr[LOAD_ITERS];
+    const __nv_bfloat16* gV_ptr[LOAD_ITERS];
+    int ld_row_off[LOAD_ITERS];
+    #pragma unroll
+    for (int it = 0; it < LOAD_ITERS; ++it) {
+        int idx = it * 128 + tid;
+        int r = idx / D16;
+        int c16 = idx % D16;
+        int sw_idx = r * D16 + swz16(r, c16);
+        sK_dst_u32[it] = cvta_shared_u32(&sK[sw_idx]);
+        sV_dst_u32[it] = cvta_shared_u32(&sV[sw_idx]);
+        gK_ptr[it] = K_b + (int64_t)r * sk_l + c16 * 8;
+        gV_ptr[it] = V_b + (int64_t)r * sv_l + c16 * 8;
+        ld_row_off[it] = r;
+    }
+    const int64_t k_tile_step = (int64_t)BKV * sk_l;
+    const int64_t v_tile_step = (int64_t)BKV * sv_l;
+
+    auto load_kv_inner = [&](const uint32_t* dst_u32, const __nv_bfloat16** ptrs) {
         #pragma unroll
-        for (int it = 0; it < ITERS; ++it) {
-            int idx = it * 128 + tid;
-            int r = idx / D16;
-            int c16 = idx % D16;
-            int rg = r_start + r;
-            uint4* dp = &dst_smem[r * D16 + swz16(r, c16)];
-            if (rg < r_max) {
-                cp_async_16B(dp, src_base + (int64_t)rg * stride_r + c16 * 8);
+        for (int it = 0; it < LOAD_ITERS; ++it) {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         :: "r"(dst_u32[it]), "l"(ptrs[it]) : "memory");
+        }
+    };
+    auto load_kv_bound = [&](const uint32_t* dst_u32, const __nv_bfloat16** ptrs, int r_start, int r_max) {
+        #pragma unroll
+        for (int it = 0; it < LOAD_ITERS; ++it) {
+            if (r_start + ld_row_off[it] < r_max) {
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                             :: "r"(dst_u32[it]), "l"(ptrs[it]) : "memory");
             } else {
-                cp_async_16B_zfill(dp, src_base, 0);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n"
+                             :: "r"(dst_u32[it]), "l"(K_b) : "memory");
             }
         }
     };
 
     // ---- 1. Stage Q into sK, load permanently into registers rQ[K_TILES][4]! ----
-    load_tile(sK, Q_b, sq_m, q0, Q_len);
+    #pragma unroll
+    for (int it = 0; it < LOAD_ITERS; ++it) {
+        int idx = it * 128 + tid;
+        int r = idx / D16;
+        int c16 = idx % D16;
+        int rg = q0 + r;
+        if (rg < Q_len) {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         :: "r"(sK_dst_u32[it]), "l"(Q_b + (int64_t)rg * sq_m + c16 * 8) : "memory");
+        } else {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n"
+                         :: "r"(sK_dst_u32[it]), "l"(Q_b) : "memory");
+        }
+    }
     cp_async_commit();
     cp_async_wait<0>();
     __syncthreads();
@@ -280,20 +316,23 @@ sm120_fa4_bf16_kernel(
     const int qg0 = q0 + warp * 16 + gid;
     const int qg1 = qg0 + 8;
 
-    // Precompute ldmatrix lane offsets for K and V
-    const int k_mat = lane >> 3;           // 0..3
+    // Precompute ldmatrix SMEM base addresses for K and V (LICM!)
+    const int k_mat = lane >> 3;
     const int k_r_off = (k_mat >> 1) * 8 + (lane & 7);
     const int k_c_off = k_mat & 1;
     const int v_r_off = lane & 15;
     const int v_c_off = lane >> 4;
 
     if (k_end > 0) {
-        // Prologue: load K[0] into sK
-        load_tile(sK, K_b, sk_l, 0, KV_len);
-        cp_async_commit();
-
         const int num_tiles = (k_end + BKV - 1) / BKV;
         const int full_tiles = k_full_end / BKV;
+
+        // Prologue: load K[0] into sK
+        if (full_tiles > 0) load_kv_inner(sK_dst_u32, gK_ptr);
+        else load_kv_bound(sK_dst_u32, gK_ptr, 0, KV_len);
+        cp_async_commit();
+        #pragma unroll
+        for (int it = 0; it < LOAD_ITERS; ++it) gK_ptr[it] += k_tile_step;
 
         auto run_tile = [&](int tile, auto is_inner_tag) {
             constexpr bool IS_INNER = decltype(is_inner_tag)::value;
@@ -302,8 +341,11 @@ sm120_fa4_bf16_kernel(
             __syncthreads();
 
             // Immediately start async load of V[tile] into sV (overlaps with Q@K^T + softmax!)
-            load_tile(sV, V_b, sv_l, k0, KV_len);
+            if constexpr (IS_INNER) load_kv_inner(sV_dst_u32, gV_ptr);
+            else load_kv_bound(sV_dst_u32, gV_ptr, k0, KV_len);
             cp_async_commit();
+            #pragma unroll
+            for (int it = 0; it < LOAD_ITERS; ++it) gV_ptr[it] += v_tile_step;
 
             // ---- A. Q @ K^T via HMMA.16816.F32.BF16 ----
             float rS[KV_N8][4];
@@ -326,23 +368,35 @@ sm120_fa4_bf16_kernel(
                 }
             }
 
-            // ---- B. In-Register Base-2 Online Softmax (ZERO SMEM, ZERO __syncthreads!) ----
+            // ---- B. In-Register Base-2 Online Softmax with FFMA(s, scale_l2, -m_l2)! ----
             float rm0 = kNegInf, rm1 = kNegInf;
-            if constexpr (IS_INNER) {
+            if constexpr (IS_INNER && !HAS_SOFTCAP) {
+                // Keep rS unscaled during rowmax; fuse scale_l2 + (-m_l2) into ONE single FFMA before MUFU.EX2!
                 #pragma unroll
                 for (int n = 0; n < KV_N8; ++n) {
-                    if constexpr (HAS_SOFTCAP) {
-                        rS[n][0] = tanhf(rS[n][0] * scale * inv_cap) * cap_l2;
-                        rS[n][1] = tanhf(rS[n][1] * scale * inv_cap) * cap_l2;
-                        rS[n][2] = tanhf(rS[n][2] * scale * inv_cap) * cap_l2;
-                        rS[n][3] = tanhf(rS[n][3] * scale * inv_cap) * cap_l2;
-                    } else {
-                        rS[n][0] *= scale_l2; rS[n][1] *= scale_l2;
-                        rS[n][2] *= scale_l2; rS[n][3] *= scale_l2;
-                    }
                     rm0 = fmaxf(rm0, fmaxf(rS[n][0], rS[n][1]));
                     rm1 = fmaxf(rm1, fmaxf(rS[n][2], rS[n][3]));
                 }
+                rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 1));
+                rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 2));
+                rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffff, rm1, 1));
+                rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffff, rm1, 2));
+                rm0 *= scale_l2;
+                rm1 *= scale_l2;
+            } else if constexpr (IS_INNER) {
+                #pragma unroll
+                for (int n = 0; n < KV_N8; ++n) {
+                    rS[n][0] = tanhf(rS[n][0] * scale * inv_cap) * cap_l2;
+                    rS[n][1] = tanhf(rS[n][1] * scale * inv_cap) * cap_l2;
+                    rS[n][2] = tanhf(rS[n][2] * scale * inv_cap) * cap_l2;
+                    rS[n][3] = tanhf(rS[n][3] * scale * inv_cap) * cap_l2;
+                    rm0 = fmaxf(rm0, fmaxf(rS[n][0], rS[n][1]));
+                    rm1 = fmaxf(rm1, fmaxf(rS[n][2], rS[n][3]));
+                }
+                rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 1));
+                rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 2));
+                rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffff, rm1, 1));
+                rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffff, rm1, 2));
             } else {
                 #pragma unroll
                 for (int n = 0; n < KV_N8; ++n) {
@@ -362,12 +416,11 @@ sm120_fa4_bf16_kernel(
                     rm0 = fmaxf(rm0, fmaxf(rS[n][0], rS[n][1]));
                     rm1 = fmaxf(rm1, fmaxf(rS[n][2], rS[n][3]));
                 }
+                rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 1));
+                rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 2));
+                rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffff, rm1, 1));
+                rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffff, rm1, 2));
             }
-
-            rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 1));
-            rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 2));
-            rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffff, rm1, 1));
-            rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffff, rm1, 2));
 
             float mn0 = fmaxf(m0, rm0);
             float mn1 = fmaxf(m1, rm1);
@@ -388,7 +441,25 @@ sm120_fa4_bf16_kernel(
 
             float rs0 = 0.0f, rs1 = 0.0f;
             uint32_t rP[KV_K16][4];
-            if constexpr (IS_INNER) {
+            if constexpr (IS_INNER && !HAS_SOFTCAP) {
+                const float nm0 = -m0, nm1 = -m1;
+                #pragma unroll
+                for (int ks = 0; ks < KV_K16; ++ks) {
+                    int n0 = 2 * ks, n1 = 2 * ks + 1;
+                    float p00 = exp2f(fmaf(rS[n0][0], scale_l2, nm0));
+                    float p01 = exp2f(fmaf(rS[n0][1], scale_l2, nm0));
+                    float p02 = exp2f(fmaf(rS[n0][2], scale_l2, nm1));
+                    float p03 = exp2f(fmaf(rS[n0][3], scale_l2, nm1));
+                    float p10 = exp2f(fmaf(rS[n1][0], scale_l2, nm0));
+                    float p11 = exp2f(fmaf(rS[n1][1], scale_l2, nm0));
+                    float p12 = exp2f(fmaf(rS[n1][2], scale_l2, nm1));
+                    float p13 = exp2f(fmaf(rS[n1][3], scale_l2, nm1));
+                    rs0 += (p00 + p01) + (p10 + p11);
+                    rs1 += (p02 + p03) + (p12 + p13);
+                    rP[ks][0] = pack_bf16x2(p00, p01); rP[ks][1] = pack_bf16x2(p02, p03);
+                    rP[ks][2] = pack_bf16x2(p10, p11); rP[ks][3] = pack_bf16x2(p12, p13);
+                }
+            } else if constexpr (IS_INNER) {
                 #pragma unroll
                 for (int ks = 0; ks < KV_K16; ++ks) {
                     int n0 = 2 * ks, n1 = 2 * ks + 1;
@@ -429,8 +500,11 @@ sm120_fa4_bf16_kernel(
 
             // Immediately prefetch K[tile+1] into sK (overlaps 100% with P@V!)
             if (tile + 1 < num_tiles) {
-                load_tile(sK, K_b, sk_l, (tile + 1) * BKV, KV_len);
+                if (tile + 1 < full_tiles) load_kv_inner(sK_dst_u32, gK_ptr);
+                else load_kv_bound(sK_dst_u32, gK_ptr, (tile + 1) * BKV, KV_len);
                 cp_async_commit();
+                #pragma unroll
+                for (int it = 0; it < LOAD_ITERS; ++it) gK_ptr[it] += k_tile_step;
             }
 
             // ---- C. O += P @ V via LDSM.16.MT88.4 + HMMA.16816.F32.BF16 ----
@@ -1032,13 +1106,16 @@ sm120_fa4_mixed_bf16_nvfp4_kernel(
         k_full_end = fal < k_full_end ? fal : k_full_end;
     }
 
+    constexpr int SWZ_HI = (D16_HI < 8) ? (D16_HI - 1) : 7;
+    constexpr int SWZ_FP4 = (D16_FP4 < 8) ? (D16_FP4 - 1) : 7;
+
     // Load Stratum 0 (BF16) Q into rQ_hi
     uint32_t rQ_hi[KT_HI > 0 ? KT_HI : 1][4];
     const int q_ld_row = warp * 16 + (lane & 15), q_ld_hi = lane >> 4;
     if constexpr (D_BF16 > 0) {
         for (int idx = tid; idx < BKV * D16_HI; idx += 128) {
             int r = idx / D16_HI, c16 = idx % D16_HI, rg = q0 + r;
-            uint4* dp = &sK_hi[r * D16_HI + swz16(r, c16)];
+            uint4* dp = &sK_hi[r * D16_HI + (c16 ^ (r & SWZ_HI))];
             if (rg < Q_len) cp_async_16B(dp, Qhi_b + (int64_t)rg * D_BF16 + c16 * 8);
             else cp_async_16B_zfill(dp, Qhi_b, 0);
         }
@@ -1049,7 +1126,7 @@ sm120_fa4_mixed_bf16_nvfp4_kernel(
     if constexpr (D_FP4 > 0) {
         for (int idx = tid; idx < BKV * D16_FP4; idx += 128) {
             int r = idx / D16_FP4, c16 = idx % D16_FP4, rg = q0 + r;
-            uint4* dp = &sK_fp4[r * D16_FP4 + swz16(r, c16)];
+            uint4* dp = &sK_fp4[r * D16_FP4 + (c16 ^ (r & SWZ_FP4))];
             if (rg < Q_len) cp_async_16B(dp, Q4_b + (int64_t)rg * (D_FP4 / 2) + c16 * 16);
             else cp_async_16B_zfill(dp, Q4_b, 0);
         }
@@ -1072,13 +1149,13 @@ sm120_fa4_mixed_bf16_nvfp4_kernel(
         #pragma unroll
         for (int kt = 0; kt < KT_HI; ++kt)
             ldmatrix_x4(rQ_hi[kt][0], rQ_hi[kt][1], rQ_hi[kt][2], rQ_hi[kt][3],
-                        &sK_hi[q_ld_row * D16_HI + swz16(q_ld_row, kt * 2 + q_ld_hi)]);
+                        &sK_hi[q_ld_row * D16_HI + ((kt * 2 + q_ld_hi) ^ (q_ld_row & SWZ_HI))]);
     }
     if constexpr (D_FP4 > 0) {
         #pragma unroll
         for (int kt = 0; kt < KT_FP4; ++kt)
             ldmatrix_x4(rQ_fp4[kt][0], rQ_fp4[kt][1], rQ_fp4[kt][2], rQ_fp4[kt][3],
-                        &sK_fp4[q_ld_row * D16_FP4 + swz16(q_ld_row, kt * 2 + q_ld_hi)]);
+                        &sK_fp4[q_ld_row * D16_FP4 + ((kt * 2 + q_ld_hi) ^ (q_ld_row & SWZ_FP4))]);
     }
     __syncthreads();
 
@@ -1098,7 +1175,7 @@ sm120_fa4_mixed_bf16_nvfp4_kernel(
             if constexpr (D_BF16 > 0) {
                 for (int idx = tid; idx < BKV * D16_HI; idx += 128) {
                     int r = idx / D16_HI, c16 = idx % D16_HI, rg = k0 + r;
-                    uint4* dp = &sK_hi[r * D16_HI + swz16(r, c16)];
+                    uint4* dp = &sK_hi[r * D16_HI + (c16 ^ (r & SWZ_HI))];
                     if (rg < KV_len) cp_async_16B(dp, Khi_b + (int64_t)rg * D_BF16 + c16 * 8);
                     else cp_async_16B_zfill(dp, Khi_b, 0);
                 }
@@ -1106,7 +1183,7 @@ sm120_fa4_mixed_bf16_nvfp4_kernel(
             if constexpr (D_FP4 > 0) {
                 for (int idx = tid; idx < BKV * D16_FP4; idx += 128) {
                     int r = idx / D16_FP4, c16 = idx % D16_FP4, rg = k0 + r;
-                    uint4* dp = &sK_fp4[r * D16_FP4 + swz16(r, c16)];
+                    uint4* dp = &sK_fp4[r * D16_FP4 + (c16 ^ (r & SWZ_FP4))];
                     if (rg < KV_len) cp_async_16B(dp, K4_b + (int64_t)rg * (D_FP4 / 2) + c16 * 16);
                     else cp_async_16B_zfill(dp, K4_b, 0);
                 }
@@ -1141,7 +1218,7 @@ sm120_fa4_mixed_bf16_nvfp4_kernel(
                     for (int np = 0; np < KV_N8 / 2; ++np) {
                         int row_k = np * 16 + k_r_off;
                         uint32_t b0, b1, b2, b3;
-                        ldmatrix_x4(b0, b1, b2, b3, &sK_hi[row_k * D16_HI + swz16(row_k, c16)]);
+                        ldmatrix_x4(b0, b1, b2, b3, &sK_hi[row_k * D16_HI + (c16 ^ (row_k & SWZ_HI))]);
                         mma_bf16_m16n8k16(rS[2*np][0], rS[2*np][1], rS[2*np][2], rS[2*np][3],
                                           rQ_hi[kt][0], rQ_hi[kt][1], rQ_hi[kt][2], rQ_hi[kt][3], b0, b1);
                         mma_bf16_m16n8k16(rS[2*np+1][0], rS[2*np+1][1], rS[2*np+1][2], rS[2*np+1][3],
@@ -1157,7 +1234,7 @@ sm120_fa4_mixed_bf16_nvfp4_kernel(
                     for (int np = 0; np < KV_N8 / 2; ++np) {
                         int row_k = np * 16 + k_r_off;
                         uint32_t b0, b1, b2, b3;
-                        ldmatrix_x4(b0, b1, b2, b3, &sK_fp4[row_k * D16_FP4 + swz16(row_k, c16)]);
+                        ldmatrix_x4(b0, b1, b2, b3, &sK_fp4[row_k * D16_FP4 + (c16 ^ (row_k & SWZ_FP4))]);
                         // Exact Blackwell OMMA.SF.16864 SFB: tid4==0 holds all 4 k-block scales for col=gid!
                         uint32_t sfb0 = sSF_k[(np * 16 + gid) * KT_FP4 + kt];
                         uint32_t sfb1 = sSF_k[(np * 16 + 8 + gid) * KT_FP4 + kt];
