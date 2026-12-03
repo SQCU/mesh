@@ -324,24 +324,6 @@ __device__ __forceinline__ void gather_push_rows_u8_grid_strided(
     }
 }
 
-__device__ __forceinline__ void signal_peer_last_cta(
-    const uint32_t* __restrict__ dev_seq,
-    uint32_t* __restrict__ dev_done,
-    uint32_t* __restrict__ peer_flag) {
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        // Every CTA must drain its local + PCIe stores before signaling arrival.
-        __threadfence_system();
-        const uint32_t target = (*dev_seq) + 1U;
-        const uint32_t prev = atomicAdd(dev_done, 1U);
-        if (prev == static_cast<uint32_t>(gridDim.x - 1)) {
-            *dev_done = 0U;
-            __threadfence_system();
-            st_release_sys_u32(peer_flag, target);
-        }
-    }
-}
-
 constexpr int64_t kHadBlockElems = 64;
 constexpr int64_t kHad8BlockBytes = 68;
 constexpr int64_t kHad6PkBlockBytes = 52;
@@ -553,395 +535,167 @@ __device__ __forceinline__ void decode_had6_pk_warp_block(
     fwht64_warp_pair(a, b, lane);
 }
 
-template <int64_t kBlockBytes, bool kIsHad8, bool kScatterAdd>
-__device__ __forceinline__ void combine_decode_had_impl(
-    __nv_bfloat16* output,
-    const __nv_bfloat16* local_partial,
-    const uint8_t* __restrict__ peer_received,
-    const int32_t* __restrict__ peer_indices,
-    int64_t num_rows,
-    int64_t row_elems) {
-    alignas(16) __shared__ uint8_t smem_tile[8 * kBlockBytes];
-    if (num_rows <= 0 || row_elems <= 0) {
+// ============================================================================
+// Orthogonal Composable Tile-Transport Primitives:
+//   Fold(MonoidOp, Decode(WireCodec, IndexMap(Transport(VC, Encode(WireCodec, IndexMap(src))))))
+// Replaces the 19 copy-pasted {dispatch,combine,cp_softmax} x {bf16,had8,had6_pk}
+// x {contig,gather,scatter} kernels with 4 orthogonal traits + 2 C entry points.
+// ============================================================================
+
+enum Sm120TileWireCodec : int32_t {
+    SM120_TILE_CODEC_RAW_U8 = 0,
+    SM120_TILE_CODEC_BF16 = 1,
+    SM120_TILE_CODEC_HAD8 = 2,
+    SM120_TILE_CODEC_HAD6_PK = 3,
+};
+
+enum Sm120TileIndexMode : int32_t {
+    SM120_TILE_IDX_CONTIG = 0,
+    SM120_TILE_IDX_GATHER = 1,
+    SM120_TILE_IDX_SCATTER = 2,
+};
+
+enum Sm120TileMonoidOp : int32_t {
+    SM120_TILE_MONOID_OVERWRITE = 0,
+    SM120_TILE_MONOID_C0_ADD = 1,
+    SM120_TILE_MONOID_C1_ONLINE_SOFTMAX = 2,
+    SM120_TILE_MONOID_C2_AFFINE_SCAN = 3,
+};
+
+struct Sm120TilePublishDesc {
+    const void* src;
+    void* local_dst;
+    void* peer_dst;
+    int64_t num_rows;
+    int64_t row_elems;
+    int32_t wire_codec;
+    int32_t index_mode;
+    const void* row_indices;
+    const void* dev_row_count;
+    void* peer_count_dst;
+    int64_t src_row_limit;
+    int32_t num_aux;
+    const void* aux_src[3];
+    void* aux_local_dst[3];
+    void* aux_peer_dst[3];
+    int64_t aux_row_bytes[3];
+    int32_t vc_id;
+    const void* dev_seq;
+    void* dev_done;
+    void* peer_flag;
+};
+
+struct Sm120TileAwaitFoldDesc {
+    void* out;
+    const void* local_src;
+    const void* peer_src;
+    const void* local_aux;
+    const void* peer_aux;
+    void* out_aux;
+    const void* row_indices;
+    int64_t num_rows;
+    int64_t row_elems;
+    int32_t wire_codec;
+    int32_t index_mode;
+    int32_t monoid_op;
+    int32_t flags;
+    int32_t vc_id;
+    const void* local_flag;
+    void* dev_seq;
+};
+
+__device__ __forceinline__ bool is_finite_f32(float x) {
+    return (__float_as_uint(x) & 0x7F800000U) != 0x7F800000U;
+}
+
+__device__ __forceinline__ float neg_inf_f32() {
+    return __uint_as_float(0xFF800000U);
+}
+
+__device__ __forceinline__ void cp_softmax_compute_weights(
+    float raw_a,
+    float raw_b,
+    int32_t is_lse_base_on_e,
+    float& wa_norm,
+    float& wb_norm,
+    float& merged_lse) {
+    constexpr float kLn2 = 0.69314718055994530942f;
+    constexpr float kLog2E = 1.44269504088896340736f;
+
+    const bool valid_a = is_finite_f32(raw_a);
+    const bool valid_b = is_finite_f32(raw_b);
+    if (!valid_a && !valid_b) {
+        wa_norm = 0.0f;
+        wb_norm = 0.0f;
+        merged_lse = neg_inf_f32();
         return;
     }
-    const int64_t blocks_per_row =
-        (row_elems + kHadBlockElems - 1) / kHadBlockElems;
-    const int64_t total_blocks = num_rows * blocks_per_row;
-    const int64_t total_tiles = (total_blocks + 7LL) >> 3;
-    const int64_t warp_in_cta = static_cast<int64_t>(threadIdx.x >> 5);
-    const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
-
-    for (int64_t tile = static_cast<int64_t>(blockIdx.x); tile < total_tiles;
-         tile += static_cast<int64_t>(gridDim.x)) {
-        const int64_t tile_blk0 = tile << 3;
-        const int64_t rem = total_blocks - tile_blk0;
-        const int64_t tile_blocks = (rem < 8LL) ? rem : 8LL;
-
-        copy_global_to_smem_burst(
-            smem_tile,
-            peer_received + tile_blk0 * kBlockBytes,
-            tile_blocks * kBlockBytes);
-        __syncthreads();
-
-        if (warp_in_cta < tile_blocks) {
-            const int64_t blk = tile_blk0 + warp_in_cta;
-            const int64_t row = blk / blocks_per_row;
-            const int64_t blk_in_row = blk - row * blocks_per_row;
-            const int64_t col0 =
-                blk_in_row * kHadBlockElems + static_cast<int64_t>(lane) * 2LL;
-            const uint8_t* src_blk = smem_tile + warp_in_cta * kBlockBytes;
-
-            if (kScatterAdd) {
-                const int64_t dst_row =
-                    static_cast<int64_t>(peer_indices[row]);
-                if (dst_row >= 0) {
-                    float a = 0.0f;
-                    float b = 0.0f;
-                    if (kIsHad8) {
-                        decode_had8_warp_block(src_blk, lane, a, b);
-                    } else {
-                        decode_had6_pk_warp_block(src_blk, lane, a, b);
-                    }
-                    __nv_bfloat16* out_row = output + dst_row * row_elems;
-                    store_bf16_add_pair(
-                        out_row, out_row, row_elems, col0, a, b);
-                }
-            } else {
-                float a = 0.0f;
-                float b = 0.0f;
-                if (kIsHad8) {
-                    decode_had8_warp_block(src_blk, lane, a, b);
-                } else {
-                    decode_had6_pk_warp_block(src_blk, lane, a, b);
-                }
-                const __nv_bfloat16* local_row =
-                    (local_partial != nullptr)
-                        ? (local_partial + row * row_elems)
-                        : nullptr;
-                store_bf16_add_pair(
-                    output + row * row_elems,
-                    local_row,
-                    row_elems,
-                    col0,
-                    a,
-                    b);
-            }
-        }
-        __syncthreads();
-    }
-}
-
-__global__ void sm120_ep_ipc_copy_u8_kernel(
-    const uint8_t* __restrict__ src,
-    uint8_t* local_dst,
-    uint8_t* __restrict__ peer_dst,
-    int64_t nbytes) {
-    const int64_t tid =
-        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    copy_dual_u8_grid_strided(src, local_dst, peer_dst, nbytes, tid, stride);
-}
-
-__global__ void sm120_ep_ipc_push_u8_kernel(
-    const uint8_t* __restrict__ src,
-    uint8_t* local_dst,
-    uint8_t* __restrict__ peer_dst,
-    int64_t nbytes,
-    const uint32_t* __restrict__ dev_seq,
-    uint32_t* __restrict__ dev_done,
-    uint32_t* __restrict__ peer_flag) {
-    const int64_t tid =
-        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    copy_dual_u8_grid_strided(src, local_dst, peer_dst, nbytes, tid, stride);
-    signal_peer_last_cta(dev_seq, dev_done, peer_flag);
-}
-
-__global__ void sm120_ep_ipc_dispatch_push_4_kernel(
-    const uint8_t* __restrict__ src0,
-    uint8_t* local0,
-    uint8_t* __restrict__ peer0,
-    int64_t n0,
-    const uint8_t* __restrict__ src1,
-    uint8_t* local1,
-    uint8_t* __restrict__ peer1,
-    int64_t n1,
-    const uint8_t* __restrict__ src2,
-    uint8_t* local2,
-    uint8_t* __restrict__ peer2,
-    int64_t n2,
-    const uint8_t* __restrict__ src3,
-    uint8_t* local3,
-    uint8_t* __restrict__ peer3,
-    int64_t n3,
-    const uint32_t* __restrict__ dev_seq,
-    uint32_t* __restrict__ dev_done,
-    uint32_t* __restrict__ peer_flag) {
-    const int64_t tid =
-        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-
-    copy_dual_u8_grid_strided(src0, local0, peer0, n0, tid, stride);
-    copy_dual_u8_grid_strided(src1, local1, peer1, n1, tid, stride);
-    copy_dual_u8_grid_strided(src2, local2, peer2, n2, tid, stride);
-    copy_dual_u8_grid_strided(src3, local3, peer3, n3, tid, stride);
-
-    signal_peer_last_cta(dev_seq, dev_done, peer_flag);
-}
-
-__global__ void sm120_ep_ipc_wait_and_bump_kernel(
-    const uint32_t* __restrict__ local_flag,
-    uint32_t* __restrict__ dev_seq) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        const uint32_t target = (*dev_seq) + 1U;
-        while (static_cast<int32_t>(ld_acquire_sys_u32(local_flag) - target) < 0) {
-            polite_backoff();
-        }
-        *dev_seq = target;
-    }
-}
-
-__global__ void sm120_ep_ipc_combine_push_bf16_kernel(
-    const uint8_t* __restrict__ src,
-    uint8_t* __restrict__ peer_dst,
-    int64_t nbytes,
-    const uint32_t* __restrict__ dev_seq,
-    uint32_t* __restrict__ dev_done,
-    uint32_t* __restrict__ peer_flag) {
-    const int64_t tid =
-        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    copy_dual_u8_grid_strided(src, nullptr, peer_dst, nbytes, tid, stride);
-    signal_peer_last_cta(dev_seq, dev_done, peer_flag);
-}
-
-__global__ void sm120_ep_ipc_combine_add_bf16_kernel(
-    __nv_bfloat16* output,
-    const __nv_bfloat16* local_partial,
-    const __nv_bfloat16* __restrict__ peer_received,
-    int64_t num_elems) {
-    if (num_elems <= 0) {
+    if (valid_a && !valid_b) {
+        wa_norm = 1.0f;
+        wb_norm = 0.0f;
+        merged_lse = raw_a;
         return;
     }
-    const int64_t tid =
-        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-
-    const std::uintptr_t align_mask =
-        reinterpret_cast<std::uintptr_t>(output) |
-        reinterpret_cast<std::uintptr_t>(local_partial) |
-        reinterpret_cast<std::uintptr_t>(peer_received);
-
-    if ((align_mask & 15ULL) == 0ULL) {
-        const int64_t nvec = num_elems >> 3;
-        const uint4* a4 = reinterpret_cast<const uint4*>(local_partial);
-        const uint4* __restrict__ b4 =
-            reinterpret_cast<const uint4*>(peer_received);
-        uint4* o4 = reinterpret_cast<uint4*>(output);
-        for (int64_t i = tid; i < nvec; i += stride) {
-            const uint4 va = a4[i];
-            const uint4 vb = b4[i];
-            uint4 vo;
-            const __nv_bfloat162* pa =
-                reinterpret_cast<const __nv_bfloat162*>(&va);
-            const __nv_bfloat162* pb =
-                reinterpret_cast<const __nv_bfloat162*>(&vb);
-            __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                po[k] = bf162_add(pa[k], pb[k]);
-            }
-            o4[i] = vo;
-        }
-        const int64_t tail_start = nvec << 3;
-        for (int64_t i = tail_start + tid; i < num_elems; i += stride) {
-            output[i] = bf16_add(local_partial[i], peer_received[i]);
-        }
+    if (!valid_a && valid_b) {
+        wa_norm = 0.0f;
+        wb_norm = 1.0f;
+        merged_lse = raw_b;
         return;
     }
-
-    for (int64_t i = tid; i < num_elems; i += stride) {
-        output[i] = bf16_add(local_partial[i], peer_received[i]);
+    const float la = (is_lse_base_on_e != 0) ? raw_a : (raw_a * kLn2);
+    const float lb = (is_lse_base_on_e != 0) ? raw_b : (raw_b * kLn2);
+    const float m = fmaxf(la, lb);
+    const float wa = expf(la - m);
+    const float wb = expf(lb - m);
+    const float denom = wa + wb;
+    if (denom > 0.0f) {
+        const float inv_d = 1.0f / denom;
+        wa_norm = wa * inv_d;
+        wb_norm = wb * inv_d;
+        const float lse_e = m + logf(denom);
+        merged_lse = (is_lse_base_on_e != 0) ? lse_e : (lse_e * kLog2E);
+    } else {
+        wa_norm = 0.0f;
+        wb_norm = 0.0f;
+        merged_lse = neg_inf_f32();
     }
 }
 
-__global__ void sm120_ep_ipc_dispatch_gather_push_4_kernel(
-    const uint8_t* __restrict__ src0,
-    uint8_t* local0,
-    uint8_t* __restrict__ peer0,
-    int64_t rb0,
-    const uint8_t* __restrict__ src1,
-    uint8_t* local1,
-    uint8_t* __restrict__ peer1,
-    int64_t rb1,
-    const uint8_t* __restrict__ src2,
-    uint8_t* local2,
-    uint8_t* __restrict__ peer2,
-    int64_t rb2,
-    const uint8_t* __restrict__ src3,
-    uint8_t* local3,
-    uint8_t* __restrict__ peer3,
-    int64_t rb3,
-    const int32_t* __restrict__ peer_indices,
-    const int32_t* __restrict__ dev_peer_count,
-    int64_t* __restrict__ peer_count_dst,
-    int64_t m_local,
-    const uint32_t* __restrict__ dev_seq,
-    uint32_t* __restrict__ dev_done,
-    uint32_t* __restrict__ peer_flag) {
-    const int64_t tid =
-        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-
-    int64_t p_self = 0;
-    if (dev_peer_count != nullptr && m_local > 0) {
-        const int64_t raw = static_cast<int64_t>(*dev_peer_count);
-        p_self = (raw < 0) ? 0 : ((raw > m_local) ? m_local : raw);
-    }
-
-    if (m_local > 0) {
-        if (rb0 > 0) {
-            copy_dual_u8_grid_strided(
-                src0, local0, nullptr, m_local * rb0, tid, stride);
-            gather_push_rows_u8_grid_strided(
-                src0, peer0, rb0, peer_indices, p_self, m_local, tid, stride);
-        }
-        if (rb1 > 0) {
-            copy_dual_u8_grid_strided(
-                src1, local1, nullptr, m_local * rb1, tid, stride);
-            gather_push_rows_u8_grid_strided(
-                src1, peer1, rb1, peer_indices, p_self, m_local, tid, stride);
-        }
-        if (rb2 > 0) {
-            copy_dual_u8_grid_strided(
-                src2, local2, nullptr, m_local * rb2, tid, stride);
-            gather_push_rows_u8_grid_strided(
-                src2, peer2, rb2, peer_indices, p_self, m_local, tid, stride);
-        }
-        if (rb3 > 0) {
-            copy_dual_u8_grid_strided(
-                src3, local3, nullptr, m_local * rb3, tid, stride);
-            gather_push_rows_u8_grid_strided(
-                src3, peer3, rb3, peer_indices, p_self, m_local, tid, stride);
-        }
-    }
-
-    if (peer_flag != nullptr && dev_seq != nullptr && dev_done != nullptr) {
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            __threadfence_system();
-            const uint32_t target = (*dev_seq) + 1U;
-            const uint32_t prev = atomicAdd(dev_done, 1U);
-            if (prev == static_cast<uint32_t>(gridDim.x - 1)) {
-                *dev_done = 0U;
-                if (peer_count_dst != nullptr) {
-                    *peer_count_dst = p_self;
-                }
-                __threadfence_system();
-                st_release_sys_u32(peer_flag, target);
-            }
-        }
-    }
-}
-
-__global__ void sm120_ep_ipc_combine_push_had8_kernel(
-    const __nv_bfloat16* __restrict__ src,
-    uint8_t* __restrict__ peer_dst,
-    int64_t num_rows,
+__device__ __forceinline__ void encode_had8_warp_block(
+    const __nv_bfloat16* __restrict__ row_ptr,
     int64_t row_elems,
-    const uint32_t* __restrict__ dev_seq,
-    uint32_t* __restrict__ dev_done,
-    uint32_t* __restrict__ peer_flag) {
-    alignas(16) __shared__ uint8_t smem_tile[8 * kHad8BlockBytes];
-    if (num_rows > 0 && row_elems > 0) {
-        const int64_t blocks_per_row =
-            (row_elems + kHadBlockElems - 1) / kHadBlockElems;
-        const int64_t total_blocks = num_rows * blocks_per_row;
-        const int64_t total_tiles = (total_blocks + 7LL) >> 3;
-        const int64_t warp_in_cta = static_cast<int64_t>(threadIdx.x >> 5);
-        const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
+    int64_t col0,
+    unsigned int lane,
+    uint8_t* __restrict__ dst_blk) {
+    float a = 0.0f, b = 0.0f;
+    load_bf16_pair(row_ptr, row_elems, col0, a, b);
+    fwht64_warp_pair(a, b, lane);
 
-        for (int64_t tile = static_cast<int64_t>(blockIdx.x);
-             tile < total_tiles; tile += static_cast<int64_t>(gridDim.x)) {
-            const int64_t tile_blk0 = tile << 3;
-            const int64_t rem = total_blocks - tile_blk0;
-            const int64_t tile_blocks = (rem < 8LL) ? rem : 8LL;
+    const float amax = warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
+    const float raw_scale =
+        (amax > 0.0f) ? fminf(amax * (1.0f / 127.0f), 65504.0f) : 0.0f;
+    const __half scale_h = __float2half_rn(raw_scale);
+    const float scale_f = __half2float(scale_h);
+    const float inv_s = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
 
-            if (warp_in_cta < tile_blocks) {
-                const int64_t blk = tile_blk0 + warp_in_cta;
-                const int64_t row = blk / blocks_per_row;
-                const int64_t blk_in_row = blk - row * blocks_per_row;
-                const int64_t col0 = blk_in_row * kHadBlockElems +
-                                     static_cast<int64_t>(lane) * 2LL;
+    int qa = __float2int_rn(a * inv_s);
+    int qb = __float2int_rn(b * inv_s);
+    qa = qa < -127 ? -127 : (qa > 127 ? 127 : qa);
+    qb = qb < -127 ? -127 : (qb > 127 ? 127 : qb);
 
-                float a = 0.0f;
-                float b = 0.0f;
-                load_bf16_pair(src + row * row_elems, row_elems, col0, a, b);
-                fwht64_warp_pair(a, b, lane);
+    const uint32_t pair16 =
+        static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qa))) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qb))) << 8U);
+    const uint32_t other16 = __shfl_xor_sync(0xFFFFFFFFU, pair16, 1);
 
-                const float amax = warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
-                const float raw_scale =
-                    (amax > 0.0f) ? fminf(amax * (1.0f / 127.0f), 65504.0f)
-                                  : 0.0f;
-                const __half scale_h = __float2half_rn(raw_scale);
-                const float scale_f = __half2float(scale_h);
-                const float inv_s = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
-
-                int qa = __float2int_rn(a * inv_s);
-                int qb = __float2int_rn(b * inv_s);
-                qa = qa < -127 ? -127 : (qa > 127 ? 127 : qa);
-                qb = qb < -127 ? -127 : (qb > 127 ? 127 : qb);
-
-                const uint32_t pair16 =
-                    static_cast<uint32_t>(
-                        static_cast<uint8_t>(static_cast<int8_t>(qa))) |
-                    (static_cast<uint32_t>(
-                         static_cast<uint8_t>(static_cast<int8_t>(qb)))
-                     << 8U);
-                const uint32_t other16 =
-                    __shfl_xor_sync(0xFFFFFFFFU, pair16, 1);
-
-                uint8_t* dst_blk = smem_tile + warp_in_cta * kHad8BlockBytes;
-                if ((lane & 1U) == 0U) {
-                    *reinterpret_cast<uint32_t*>(
-                        dst_blk + static_cast<int64_t>(lane) * 2LL) =
-                        pair16 | (other16 << 16U);
-                }
-                if (lane == 0U) {
-                    *reinterpret_cast<uint32_t*>(dst_blk + 64) =
-                        static_cast<uint32_t>(half_to_u16(scale_h));
-                }
-            }
-            __syncthreads();
-            copy_smem_to_global_burst(
-                peer_dst + tile_blk0 * kHad8BlockBytes,
-                smem_tile,
-                tile_blocks * kHad8BlockBytes);
-            __syncthreads();
-        }
+    if ((lane & 1U) == 0U) {
+        *reinterpret_cast<uint32_t*>(dst_blk + static_cast<int64_t>(lane) * 2LL) =
+            pair16 | (other16 << 16U);
     }
-    signal_peer_last_cta(dev_seq, dev_done, peer_flag);
-}
-
-__global__ void sm120_ep_ipc_combine_add_had8_kernel(
-    __nv_bfloat16* output,
-    const __nv_bfloat16* local_partial,
-    const uint8_t* __restrict__ peer_received,
-    int64_t num_rows,
-    int64_t row_elems) {
-    combine_decode_had_impl<kHad8BlockBytes, true, false>(
-        output, local_partial, peer_received, nullptr, num_rows, row_elems);
-}
-
-__global__ void sm120_ep_ipc_combine_scatter_add_had8_kernel(
-    __nv_bfloat16* output,
-    const uint8_t* __restrict__ peer_received,
-    const int32_t* __restrict__ peer_indices,
-    int64_t m_recv,
-    int64_t row_elems) {
-    combine_decode_had_impl<kHad8BlockBytes, true, true>(
-        output, nullptr, peer_received, peer_indices, m_recv, row_elems);
+    if (lane == 0U) {
+        *reinterpret_cast<uint32_t*>(dst_blk + 64) =
+            static_cast<uint32_t>(half_to_u16(scale_h));
+    }
 }
 
 __device__ __forceinline__ void encode_had6_pk_warp_block(
@@ -954,8 +708,7 @@ __device__ __forceinline__ void encode_had6_pk_warp_block(
     const unsigned int sub = lane & 7U;
     const int b0 = static_cast<int>(g << 3U);
 
-    float a = 0.0f;
-    float b = 0.0f;
+    float a = 0.0f, b = 0.0f;
     load_bf16_pair(row_ptr, row_elems, col0, a, b);
     fwht64_warp_pair(a, b, lane);
 
@@ -998,19 +751,239 @@ __device__ __forceinline__ void encode_had6_pk_warp_block(
     }
 }
 
-__global__ void sm120_ep_ipc_combine_push_had6_pk_kernel(
-    const __nv_bfloat16* __restrict__ src,
-    uint8_t* __restrict__ peer_dst,
-    int64_t num_rows,
-    int64_t row_elems,
+template <int Codec>
+struct WireCodecTrait;
+
+template <>
+struct WireCodecTrait<SM120_TILE_CODEC_HAD8> {
+    static constexpr int64_t kBlockBytes = kHad8BlockBytes;
+    static __device__ __forceinline__ void encode(
+        const __nv_bfloat16* row_ptr, int64_t row_elems, int64_t col0,
+        unsigned int lane, uint8_t* dst_blk) {
+        encode_had8_warp_block(row_ptr, row_elems, col0, lane, dst_blk);
+    }
+    static __device__ __forceinline__ void decode(
+        const uint8_t* src_blk, unsigned int lane, float& a, float& b) {
+        decode_had8_warp_block(src_blk, lane, a, b);
+    }
+};
+
+template <>
+struct WireCodecTrait<SM120_TILE_CODEC_HAD6_PK> {
+    static constexpr int64_t kBlockBytes = kHad6PkBlockBytes;
+    static __device__ __forceinline__ void encode(
+        const __nv_bfloat16* row_ptr, int64_t row_elems, int64_t col0,
+        unsigned int lane, uint8_t* dst_blk) {
+        encode_had6_pk_warp_block(row_ptr, row_elems, col0, lane, dst_blk);
+    }
+    static __device__ __forceinline__ void decode(
+        const uint8_t* src_blk, unsigned int lane, float& a, float& b) {
+        decode_had6_pk_warp_block(src_blk, lane, a, b);
+    }
+};
+
+__device__ __forceinline__ void signal_vc_last_cta(
     const uint32_t* __restrict__ dev_seq,
     uint32_t* __restrict__ dev_done,
-    uint32_t* __restrict__ peer_flag) {
-    alignas(16) __shared__ uint8_t smem_tile[8 * kHad6PkBlockBytes];
-    if (num_rows > 0 && row_elems > 0) {
+    uint32_t* __restrict__ peer_flag,
+    int32_t vc_id,
+    int64_t* __restrict__ peer_count_dst,
+    int64_t peer_count_val) {
+    if (peer_flag == nullptr || dev_seq == nullptr || dev_done == nullptr) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence_system();
+        }
+        return;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const uint32_t target = dev_seq[vc_id] + 1U;
+        const uint32_t prev = atomicAdd(&dev_done[vc_id], 1U);
+        if (prev == static_cast<uint32_t>(gridDim.x - 1)) {
+            dev_done[vc_id] = 0U;
+            if (peer_count_dst != nullptr) {
+                *peer_count_dst = peer_count_val;
+            }
+            __threadfence_system();
+            st_release_sys_u32(&peer_flag[vc_id], target);
+        }
+    }
+}
+
+__global__ void sm120_tile_vc_signal_kernel(
+    const uint32_t* __restrict__ dev_seq,
+    uint32_t* __restrict__ peer_flag,
+    int32_t vc_id) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        __threadfence_system();
+        const uint32_t target = dev_seq[vc_id] + 1U;
+        st_release_sys_u32(&peer_flag[vc_id], target);
+    }
+}
+
+__global__ void sm120_tile_vc_wait_kernel(
+    const uint32_t* __restrict__ local_flag,
+    uint32_t* __restrict__ dev_seq,
+    int32_t vc_id) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const uint32_t target = dev_seq[vc_id] + 1U;
+        while (static_cast<int32_t>(ld_acquire_sys_u32(&local_flag[vc_id]) - target) < 0) {
+            polite_backoff();
+        }
+        dev_seq[vc_id] = target;
+    }
+}
+
+// Kernel 1A: Raw/BF16 Tile Publish (Contiguous or Gather + up to 3 aux buffers + VC signal)
+template <int IndexMode>
+__global__ void sm120_tile_publish_raw_kernel(Sm120TilePublishDesc d) {
+    const int64_t tid =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+
+    int64_t p_self = d.num_rows;
+    if constexpr (IndexMode == SM120_TILE_IDX_GATHER) {
+        p_self = 0;
+        if (d.dev_row_count != nullptr && d.src_row_limit > 0) {
+            const int64_t raw = static_cast<int64_t>(
+                *reinterpret_cast<const int32_t*>(d.dev_row_count));
+            p_self = (raw < 0) ? 0 : ((raw > d.src_row_limit) ? d.src_row_limit : raw);
+        }
+        const int64_t rb_main =
+            (d.wire_codec == SM120_TILE_CODEC_BF16) ? (d.row_elems * 2LL) : d.row_elems;
+        if (d.src_row_limit > 0 && rb_main > 0 && d.src != nullptr) {
+            copy_dual_u8_grid_strided(
+                reinterpret_cast<const uint8_t*>(d.src),
+                reinterpret_cast<uint8_t*>(d.local_dst),
+                nullptr,
+                d.src_row_limit * rb_main,
+                tid,
+                stride);
+            gather_push_rows_u8_grid_strided(
+                reinterpret_cast<const uint8_t*>(d.src),
+                reinterpret_cast<uint8_t*>(d.peer_dst),
+                rb_main,
+                reinterpret_cast<const int32_t*>(d.row_indices),
+                p_self,
+                d.src_row_limit,
+                tid,
+                stride);
+        }
+        for (int a = 0; a < d.num_aux; ++a) {
+            if (d.src_row_limit > 0 && d.aux_row_bytes[a] > 0 && d.aux_src[a] != nullptr) {
+                copy_dual_u8_grid_strided(
+                    reinterpret_cast<const uint8_t*>(d.aux_src[a]),
+                    reinterpret_cast<uint8_t*>(d.aux_local_dst[a]),
+                    nullptr,
+                    d.src_row_limit * d.aux_row_bytes[a],
+                    tid,
+                    stride);
+                gather_push_rows_u8_grid_strided(
+                    reinterpret_cast<const uint8_t*>(d.aux_src[a]),
+                    reinterpret_cast<uint8_t*>(d.aux_peer_dst[a]),
+                    d.aux_row_bytes[a],
+                    reinterpret_cast<const int32_t*>(d.row_indices),
+                    p_self,
+                    d.src_row_limit,
+                    tid,
+                    stride);
+            }
+        }
+    } else {
+        const int64_t main_bytes =
+            (d.wire_codec == SM120_TILE_CODEC_BF16)
+                ? (d.num_rows * d.row_elems * 2LL)
+                : (d.num_rows * d.row_elems);
+        if (main_bytes > 0 && d.src != nullptr) {
+            copy_dual_u8_grid_strided(
+                reinterpret_cast<const uint8_t*>(d.src),
+                reinterpret_cast<uint8_t*>(d.local_dst),
+                reinterpret_cast<uint8_t*>(d.peer_dst),
+                main_bytes,
+                tid,
+                stride);
+        }
+        for (int a = 0; a < d.num_aux; ++a) {
+            if (d.aux_row_bytes[a] > 0 && d.aux_src[a] != nullptr) {
+                copy_dual_u8_grid_strided(
+                    reinterpret_cast<const uint8_t*>(d.aux_src[a]),
+                    reinterpret_cast<uint8_t*>(d.aux_local_dst[a]),
+                    reinterpret_cast<uint8_t*>(d.aux_peer_dst[a]),
+                    d.aux_row_bytes[a],
+                    tid,
+                    stride);
+            }
+        }
+    }
+
+    signal_vc_last_cta(
+        reinterpret_cast<const uint32_t*>(d.dev_seq),
+        reinterpret_cast<uint32_t*>(d.dev_done),
+        reinterpret_cast<uint32_t*>(d.peer_flag),
+        d.vc_id,
+        reinterpret_cast<int64_t*>(d.peer_count_dst),
+        p_self);
+}
+
+// Kernel 1B: Encoded Wire-Codec Tile Publish (HAD8 / HAD6_PK x Contiguous / Gather + aux + VC signal)
+template <int Codec, int IndexMode>
+__global__ void sm120_tile_publish_had_kernel(Sm120TilePublishDesc d) {
+    using Trait = WireCodecTrait<Codec>;
+    alignas(16) __shared__ uint8_t smem_tile[8 * Trait::kBlockBytes];
+    const int64_t tid =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+
+    int64_t active_rows = d.num_rows;
+    if constexpr (IndexMode == SM120_TILE_IDX_GATHER) {
+        active_rows = 0;
+        if (d.dev_row_count != nullptr && d.src_row_limit > 0) {
+            const int64_t raw = static_cast<int64_t>(
+                *reinterpret_cast<const int32_t*>(d.dev_row_count));
+            active_rows =
+                (raw < 0) ? 0 : ((raw > d.src_row_limit) ? d.src_row_limit : raw);
+        }
+    }
+
+    // Optional local mirror of BF16 source + piggybacked aux streams (LSE, routing metadata, decay)
+    if (d.local_dst != nullptr && d.src != nullptr && d.row_elems > 0) {
+        const int64_t loc_rows =
+            (IndexMode == SM120_TILE_IDX_GATHER) ? d.src_row_limit : d.num_rows;
+        if (loc_rows > 0) {
+            copy_dual_u8_grid_strided(
+                reinterpret_cast<const uint8_t*>(d.src),
+                reinterpret_cast<uint8_t*>(d.local_dst),
+                nullptr,
+                loc_rows * d.row_elems * 2LL,
+                tid,
+                stride);
+        }
+    }
+    for (int a = 0; a < d.num_aux; ++a) {
+        if (d.aux_row_bytes[a] > 0 && d.aux_src[a] != nullptr) {
+            copy_dual_u8_grid_strided(
+                reinterpret_cast<const uint8_t*>(d.aux_src[a]),
+                reinterpret_cast<uint8_t*>(d.aux_local_dst[a]),
+                reinterpret_cast<uint8_t*>(d.aux_peer_dst[a]),
+                d.aux_row_bytes[a],
+                tid,
+                stride);
+        }
+    }
+
+    if (active_rows > 0 && d.row_elems > 0 && d.src != nullptr &&
+        d.peer_dst != nullptr) {
+        const __nv_bfloat16* src_bf16 =
+            reinterpret_cast<const __nv_bfloat16*>(d.src);
+        uint8_t* peer_wire = reinterpret_cast<uint8_t*>(d.peer_dst);
+        const int32_t* row_idx =
+            reinterpret_cast<const int32_t*>(d.row_indices);
+
         const int64_t blocks_per_row =
-            (row_elems + kHadBlockElems - 1) / kHadBlockElems;
-        const int64_t total_blocks = num_rows * blocks_per_row;
+            (d.row_elems + kHadBlockElems - 1) / kHadBlockElems;
+        const int64_t total_blocks = active_rows * blocks_per_row;
         const int64_t total_tiles = (total_blocks + 7LL) >> 3;
         const int64_t warp_in_cta = static_cast<int64_t>(threadIdx.x >> 5);
         const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
@@ -1027,42 +1000,283 @@ __global__ void sm120_ep_ipc_combine_push_had6_pk_kernel(
                 const int64_t blk_in_row = blk - row * blocks_per_row;
                 const int64_t col0 = blk_in_row * kHadBlockElems +
                                      static_cast<int64_t>(lane) * 2LL;
-                encode_had6_pk_warp_block(
-                    src + row * row_elems,
-                    row_elems,
-                    col0,
-                    lane,
-                    smem_tile + warp_in_cta * kHad6PkBlockBytes);
+                int64_t src_row = row;
+                if constexpr (IndexMode == SM120_TILE_IDX_GATHER) {
+                    src_row = static_cast<int64_t>(row_idx[row]);
+                }
+                if (src_row >= 0 &&
+                    (IndexMode != SM120_TILE_IDX_GATHER || src_row < d.src_row_limit)) {
+                    Trait::encode(
+                        src_bf16 + src_row * d.row_elems,
+                        d.row_elems,
+                        col0,
+                        lane,
+                        smem_tile + warp_in_cta * Trait::kBlockBytes);
+                }
             }
             __syncthreads();
             copy_smem_to_global_burst(
-                peer_dst + tile_blk0 * kHad6PkBlockBytes,
+                peer_wire + tile_blk0 * Trait::kBlockBytes,
                 smem_tile,
-                tile_blocks * kHad6PkBlockBytes);
+                tile_blocks * Trait::kBlockBytes);
             __syncthreads();
         }
     }
-    signal_peer_last_cta(dev_seq, dev_done, peer_flag);
+
+    signal_vc_last_cta(
+        reinterpret_cast<const uint32_t*>(d.dev_seq),
+        reinterpret_cast<uint32_t*>(d.dev_done),
+        reinterpret_cast<uint32_t*>(d.peer_flag),
+        d.vc_id,
+        reinterpret_cast<int64_t*>(d.peer_count_dst),
+        active_rows);
 }
 
-__global__ void sm120_ep_ipc_combine_add_had6_pk_kernel(
-    __nv_bfloat16* output,
-    const __nv_bfloat16* local_partial,
-    const uint8_t* __restrict__ peer_received,
-    int64_t num_rows,
-    int64_t row_elems) {
-    combine_decode_had_impl<kHad6PkBlockBytes, false, false>(
-        output, local_partial, peer_received, nullptr, num_rows, row_elems);
+// Kernel 2A: Decode Wire-Codec + IndexMap + MonoidFold (ALL HAD8/HAD6_PK x Contig/Scatter x Overwrite/C0/C1/C2!)
+template <int Codec, int IndexMode, int MonoidOp>
+__global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
+    using Trait = WireCodecTrait<Codec>;
+    alignas(16) __shared__ uint8_t smem_tile[8 * Trait::kBlockBytes];
+    if (d.num_rows <= 0 || d.row_elems <= 0) {
+        return;
+    }
+
+    __nv_bfloat16* output = reinterpret_cast<__nv_bfloat16*>(d.out);
+    const __nv_bfloat16* local_src =
+        reinterpret_cast<const __nv_bfloat16*>(d.local_src);
+    const uint8_t* peer_wire = reinterpret_cast<const uint8_t*>(d.peer_src);
+    const int32_t* row_idx = reinterpret_cast<const int32_t*>(d.row_indices);
+    const float* local_aux = reinterpret_cast<const float*>(d.local_aux);
+    const float* peer_aux = reinterpret_cast<const float*>(d.peer_aux);
+    float* out_aux = reinterpret_cast<float*>(d.out_aux);
+
+    const int64_t blocks_per_row =
+        (d.row_elems + kHadBlockElems - 1) / kHadBlockElems;
+    const int64_t total_blocks = d.num_rows * blocks_per_row;
+    const int64_t total_tiles = (total_blocks + 7LL) >> 3;
+    const int64_t warp_in_cta = static_cast<int64_t>(threadIdx.x >> 5);
+    const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
+
+    for (int64_t tile = static_cast<int64_t>(blockIdx.x); tile < total_tiles;
+         tile += static_cast<int64_t>(gridDim.x)) {
+        const int64_t tile_blk0 = tile << 3;
+        const int64_t rem = total_blocks - tile_blk0;
+        const int64_t tile_blocks = (rem < 8LL) ? rem : 8LL;
+
+        copy_global_to_smem_burst(
+            smem_tile,
+            peer_wire + tile_blk0 * Trait::kBlockBytes,
+            tile_blocks * Trait::kBlockBytes);
+        __syncthreads();
+
+        if (warp_in_cta < tile_blocks) {
+            const int64_t blk = tile_blk0 + warp_in_cta;
+            const int64_t row = blk / blocks_per_row;
+            const int64_t blk_in_row = blk - row * blocks_per_row;
+            const int64_t col0 =
+                blk_in_row * kHadBlockElems + static_cast<int64_t>(lane) * 2LL;
+            const uint8_t* src_blk = smem_tile + warp_in_cta * Trait::kBlockBytes;
+
+            int64_t dst_row = row;
+            if constexpr (IndexMode == SM120_TILE_IDX_SCATTER) {
+                dst_row = static_cast<int64_t>(row_idx[row]);
+            }
+            if (dst_row >= 0) {
+                __nv_bfloat16* out_row = output + dst_row * d.row_elems;
+
+                if constexpr (MonoidOp == SM120_TILE_MONOID_OVERWRITE) {
+                    float a = 0.0f, b = 0.0f;
+                    Trait::decode(src_blk, lane, a, b);
+                    store_bf16_add_pair(out_row, nullptr, d.row_elems, col0, a, b);
+                } else if constexpr (MonoidOp == SM120_TILE_MONOID_C0_ADD) {
+                    float a = 0.0f, b = 0.0f;
+                    Trait::decode(src_blk, lane, a, b);
+                    const __nv_bfloat16* base_row =
+                        (IndexMode == SM120_TILE_IDX_SCATTER)
+                            ? out_row
+                            : (local_src != nullptr ? (local_src + row * d.row_elems)
+                                                    : nullptr);
+                    store_bf16_add_pair(out_row, base_row, d.row_elems, col0, a, b);
+                } else if constexpr (MonoidOp == SM120_TILE_MONOID_C1_ONLINE_SOFTMAX) {
+                    float wa = 0.0f, wb = 0.0f, merged_lse = neg_inf_f32();
+                    cp_softmax_compute_weights(
+                        local_aux[row], peer_aux[row], d.flags & 1, wa, wb, merged_lse);
+                    if (out_aux != nullptr && blk_in_row == 0 && lane == 0U) {
+                        out_aux[dst_row] = merged_lse;
+                    }
+                    float ob_a = 0.0f, ob_b = 0.0f;
+                    if (wb > 0.0f) {
+                        Trait::decode(src_blk, lane, ob_a, ob_b);
+                    }
+                    float oa_a = 0.0f, oa_b = 0.0f;
+                    if (wa > 0.0f && local_src != nullptr) {
+                        load_bf16_pair(
+                            local_src + row * d.row_elems, d.row_elems, col0, oa_a, oa_b);
+                    }
+                    const float ra = (wa > 0.0f ? wa * oa_a : 0.0f) + (wb > 0.0f ? wb * ob_a : 0.0f);
+                    const float rb = (wa > 0.0f ? wa * oa_b : 0.0f) + (wb > 0.0f ? wb * ob_b : 0.0f);
+                    store_bf16_add_pair(out_row, nullptr, d.row_elems, col0, ra, rb);
+                } else if constexpr (MonoidOp == SM120_TILE_MONOID_C2_AFFINE_SCAN) {
+                    // Associative non-commutative affine scan:
+                    // (a_peer, b_peer) (+) (a_loc, b_loc) = (a_peer * a_loc, a_peer * b_loc + b_peer)
+                    const float a_loc = (local_aux != nullptr) ? local_aux[row] : 1.0f;
+                    const float a_peer = (peer_aux != nullptr) ? peer_aux[row] : 1.0f;
+                    if (out_aux != nullptr && blk_in_row == 0 && lane == 0U) {
+                        out_aux[dst_row] = a_peer * a_loc;
+                    }
+                    float bp_a = 0.0f, bp_b = 0.0f;
+                    Trait::decode(src_blk, lane, bp_a, bp_b);
+                    float bl_a = 0.0f, bl_b = 0.0f;
+                    if (local_src != nullptr) {
+                        load_bf16_pair(
+                            local_src + row * d.row_elems, d.row_elems, col0, bl_a, bl_b);
+                    }
+                    store_bf16_add_pair(
+                        out_row,
+                        nullptr,
+                        d.row_elems,
+                        col0,
+                        fmaf(a_peer, bl_a, bp_a),
+                        fmaf(a_peer, bl_b, bp_b));
+                }
+            }
+        }
+        __syncthreads();
+    }
 }
 
-__global__ void sm120_ep_ipc_combine_scatter_add_had6_pk_kernel(
-    __nv_bfloat16* output,
-    const uint8_t* __restrict__ peer_received,
-    const int32_t* __restrict__ peer_indices,
-    int64_t m_recv,
-    int64_t row_elems) {
-    combine_decode_had_impl<kHad6PkBlockBytes, false, true>(
-        output, nullptr, peer_received, peer_indices, m_recv, row_elems);
+// Kernel 2B: Raw BF16 IndexMap + MonoidFold (Contig/Scatter x Overwrite/C0/C1/C2)
+template <int IndexMode, int MonoidOp>
+__global__ void sm120_tile_fold_bf16_kernel(Sm120TileAwaitFoldDesc d) {
+    if (d.num_rows <= 0 || d.row_elems <= 0) {
+        return;
+    }
+    __nv_bfloat16* output = reinterpret_cast<__nv_bfloat16*>(d.out);
+    const __nv_bfloat16* local_src =
+        reinterpret_cast<const __nv_bfloat16*>(d.local_src);
+    const __nv_bfloat16* peer_src =
+        reinterpret_cast<const __nv_bfloat16*>(d.peer_src);
+    const int32_t* row_idx = reinterpret_cast<const int32_t*>(d.row_indices);
+    const float* local_aux = reinterpret_cast<const float*>(d.local_aux);
+    const float* peer_aux = reinterpret_cast<const float*>(d.peer_aux);
+    float* out_aux = reinterpret_cast<float*>(d.out_aux);
+
+    // Fast flat grid-strided path for contiguous C0_ADD (e.g. num_rows==1 flat vector)
+    if constexpr (IndexMode == SM120_TILE_IDX_CONTIG &&
+                  MonoidOp == SM120_TILE_MONOID_C0_ADD) {
+        const int64_t num_elems = d.num_rows * d.row_elems;
+        const int64_t tid =
+            static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+        const std::uintptr_t align_mask =
+            reinterpret_cast<std::uintptr_t>(output) |
+            reinterpret_cast<std::uintptr_t>(local_src) |
+            reinterpret_cast<std::uintptr_t>(peer_src);
+        if ((align_mask & 15ULL) == 0ULL) {
+            const int64_t nvec = num_elems >> 3;
+            const uint4* a4 = reinterpret_cast<const uint4*>(local_src);
+            const uint4* __restrict__ b4 = reinterpret_cast<const uint4*>(peer_src);
+            uint4* o4 = reinterpret_cast<uint4*>(output);
+            for (int64_t i = tid; i < nvec; i += stride) {
+                const uint4 va = a4[i];
+                const uint4 vb = b4[i];
+                uint4 vo;
+                const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&va);
+                const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&vb);
+                __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) po[k] = bf162_add(pa[k], pb[k]);
+                o4[i] = vo;
+            }
+            for (int64_t i = (nvec << 3) + tid; i < num_elems; i += stride) {
+                output[i] = bf16_add(local_src[i], peer_src[i]);
+            }
+            return;
+        }
+        for (int64_t i = tid; i < num_elems; i += stride) {
+            output[i] = bf16_add(local_src[i], peer_src[i]);
+        }
+    } else {
+
+    for (int64_t r = static_cast<int64_t>(blockIdx.x); r < d.num_rows;
+         r += static_cast<int64_t>(gridDim.x)) {
+        int64_t dst_row = r;
+        if constexpr (IndexMode == SM120_TILE_IDX_SCATTER) {
+            dst_row = static_cast<int64_t>(row_idx[r]);
+            if (dst_row < 0) continue;
+        }
+        __nv_bfloat16* row_out = output + dst_row * d.row_elems;
+        const __nv_bfloat16* row_b = peer_src + r * d.row_elems;
+
+        if constexpr (MonoidOp == SM120_TILE_MONOID_OVERWRITE) {
+            for (int64_t c = static_cast<int64_t>(threadIdx.x); c < d.row_elems;
+                 c += static_cast<int64_t>(blockDim.x)) {
+                row_out[c] = row_b[c];
+            }
+        } else if constexpr (MonoidOp == SM120_TILE_MONOID_C0_ADD) {
+            const __nv_bfloat16* row_a =
+                (IndexMode == SM120_TILE_IDX_SCATTER) ? row_out : (local_src + r * d.row_elems);
+            const std::uintptr_t align_mask =
+                reinterpret_cast<std::uintptr_t>(row_out) |
+                reinterpret_cast<std::uintptr_t>(row_a) |
+                reinterpret_cast<std::uintptr_t>(row_b);
+            if ((align_mask & 15ULL) == 0ULL) {
+                const int64_t nvec = d.row_elems >> 3;
+                uint4* o4 = reinterpret_cast<uint4*>(row_out);
+                const uint4* a4 = reinterpret_cast<const uint4*>(row_a);
+                const uint4* b4 = reinterpret_cast<const uint4*>(row_b);
+                for (int64_t c = static_cast<int64_t>(threadIdx.x); c < nvec;
+                     c += static_cast<int64_t>(blockDim.x)) {
+                    const uint4 va = a4[c], vb = b4[c];
+                    uint4 vo;
+                    const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&va);
+                    const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&vb);
+                    __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) po[k] = bf162_add(pa[k], pb[k]);
+                    o4[c] = vo;
+                }
+                for (int64_t c = (nvec << 3) + static_cast<int64_t>(threadIdx.x);
+                     c < d.row_elems; c += static_cast<int64_t>(blockDim.x)) {
+                    row_out[c] = bf16_add(row_a[c], row_b[c]);
+                }
+            } else {
+                for (int64_t c = static_cast<int64_t>(threadIdx.x); c < d.row_elems;
+                     c += static_cast<int64_t>(blockDim.x)) {
+                    row_out[c] = bf16_add(row_a[c], row_b[c]);
+                }
+            }
+        } else if constexpr (MonoidOp == SM120_TILE_MONOID_C1_ONLINE_SOFTMAX) {
+            float wa = 0.0f, wb = 0.0f, merged_lse = neg_inf_f32();
+            cp_softmax_compute_weights(
+                local_aux[r], peer_aux[r], d.flags & 1, wa, wb, merged_lse);
+            if (out_aux != nullptr && threadIdx.x == 0) {
+                out_aux[dst_row] = merged_lse;
+            }
+            const __nv_bfloat16* row_a = local_src + r * d.row_elems;
+            for (int64_t c = static_cast<int64_t>(threadIdx.x); c < d.row_elems;
+                 c += static_cast<int64_t>(blockDim.x)) {
+                float res = 0.0f;
+                if (wa > 0.0f) res += wa * __bfloat162float(row_a[c]);
+                if (wb > 0.0f) res += wb * __bfloat162float(row_b[c]);
+                row_out[c] = __float2bfloat16_rn(res);
+            }
+        } else if constexpr (MonoidOp == SM120_TILE_MONOID_C2_AFFINE_SCAN) {
+            const float a_loc = (local_aux != nullptr) ? local_aux[r] : 1.0f;
+            const float a_peer = (peer_aux != nullptr) ? peer_aux[r] : 1.0f;
+            if (out_aux != nullptr && threadIdx.x == 0) {
+                out_aux[dst_row] = a_peer * a_loc;
+            }
+            const __nv_bfloat16* row_a = local_src + r * d.row_elems;
+            for (int64_t c = static_cast<int64_t>(threadIdx.x); c < d.row_elems;
+                 c += static_cast<int64_t>(blockDim.x)) {
+                const float bl = (local_src != nullptr) ? __bfloat162float(row_a[c]) : 0.0f;
+                const float bp = __bfloat162float(row_b[c]);
+                row_out[c] = __float2bfloat16_rn(fmaf(a_peer, bl, bp));
+            }
+        }
+    }
+    }
 }
 
 __global__ void sm120_ep_ipc_compact_peer_mask_kernel(
@@ -1152,1122 +1366,482 @@ __global__ void sm120_ep_ipc_compact_peer_mask_kernel(
     }
 }
 
-__global__ void sm120_ep_ipc_scatter_add_bf16_kernel(
-    __nv_bfloat16* __restrict__ output,
-    const __nv_bfloat16* __restrict__ peer_rows,
-    const int32_t* __restrict__ peer_indices,
-    int64_t m_peer,
-    int64_t row_elems) {
-    for (int64_t r = static_cast<int64_t>(blockIdx.x); r < m_peer;
-         r += static_cast<int64_t>(gridDim.x)) {
-        const int64_t dst_row = static_cast<int64_t>(peer_indices[r]);
-        if (dst_row < 0) {
-            continue;
-        }
-        __nv_bfloat16* out_row = output + dst_row * row_elems;
-        const __nv_bfloat16* src_row = peer_rows + r * row_elems;
-        const std::uintptr_t align_mask =
-            reinterpret_cast<std::uintptr_t>(out_row) |
-            reinterpret_cast<std::uintptr_t>(src_row);
-        if ((align_mask & 15ULL) == 0ULL) {
-            const int64_t nvec = row_elems >> 3;
-            uint4* o4 = reinterpret_cast<uint4*>(out_row);
-            const uint4* s4 = reinterpret_cast<const uint4*>(src_row);
-            for (int64_t c = static_cast<int64_t>(threadIdx.x); c < nvec;
-                 c += static_cast<int64_t>(blockDim.x)) {
-                const uint4 va = o4[c];
-                const uint4 vb = s4[c];
-                uint4 vo;
-                const __nv_bfloat162* pa =
-                    reinterpret_cast<const __nv_bfloat162*>(&va);
-                const __nv_bfloat162* pb =
-                    reinterpret_cast<const __nv_bfloat162*>(&vb);
-                __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    po[k] = bf162_add(pa[k], pb[k]);
-                }
-                o4[c] = vo;
-            }
-            const int64_t tail = nvec << 3;
-            for (int64_t c = tail + static_cast<int64_t>(threadIdx.x);
-                 c < row_elems; c += static_cast<int64_t>(blockDim.x)) {
-                out_row[c] = bf16_add(out_row[c], src_row[c]);
-            }
-        } else {
-            for (int64_t c = static_cast<int64_t>(threadIdx.x); c < row_elems;
-                 c += static_cast<int64_t>(blockDim.x)) {
-                out_row[c] = bf16_add(out_row[c], src_row[c]);
-            }
-        }
-    }
-}
-
-__device__ __forceinline__ bool is_finite_f32(float x) {
-    return (__float_as_uint(x) & 0x7F800000U) != 0x7F800000U;
-}
-
-__device__ __forceinline__ float neg_inf_f32() {
-    return __uint_as_float(0xFF800000U);
-}
-
-__device__ __forceinline__ void cp_softmax_compute_weights(
-    float raw_a,
-    float raw_b,
-    int32_t is_lse_base_on_e,
-    float& wa_norm,
-    float& wb_norm,
-    float& merged_lse) {
-    constexpr float kLn2 = 0.69314718055994530942f;
-    constexpr float kLog2E = 1.44269504088896340736f;
-
-    const bool valid_a = is_finite_f32(raw_a);
-    const bool valid_b = is_finite_f32(raw_b);
-    if (!valid_a && !valid_b) {
-        wa_norm = 0.0f;
-        wb_norm = 0.0f;
-        merged_lse = neg_inf_f32();
-        return;
-    }
-    if (valid_a && !valid_b) {
-        wa_norm = 1.0f;
-        wb_norm = 0.0f;
-        merged_lse = raw_a;
-        return;
-    }
-    if (!valid_a && valid_b) {
-        wa_norm = 0.0f;
-        wb_norm = 1.0f;
-        merged_lse = raw_b;
-        return;
-    }
-    const float la = (is_lse_base_on_e != 0) ? raw_a : (raw_a * kLn2);
-    const float lb = (is_lse_base_on_e != 0) ? raw_b : (raw_b * kLn2);
-    const float m = fmaxf(la, lb);
-    const float wa = expf(la - m);
-    const float wb = expf(lb - m);
-    const float denom = wa + wb;
-    if (denom > 0.0f) {
-        const float inv_d = 1.0f / denom;
-        wa_norm = wa * inv_d;
-        wb_norm = wb * inv_d;
-        const float lse_e = m + logf(denom);
-        merged_lse = (is_lse_base_on_e != 0) ? lse_e : (lse_e * kLog2E);
-    } else {
-        wa_norm = 0.0f;
-        wb_norm = 0.0f;
-        merged_lse = neg_inf_f32();
-    }
-}
-
-__global__ void sm120_ep_ipc_signal_only_kernel(
-    const uint32_t* __restrict__ dev_seq,
-    uint32_t* __restrict__ peer_flag) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        __threadfence_system();
-        const uint32_t target = (*dev_seq) + 1U;
-        st_release_sys_u32(peer_flag, target);
-    }
-}
-
-__global__ void sm120_ep_ipc_dispatch_push_had6_pk_kernel(
-    const __nv_bfloat16* __restrict__ local_hs,
-    __nv_bfloat16* local_hs_dst,
-    uint8_t* __restrict__ peer_hs_wire_dst,
-    const uint8_t* __restrict__ local_t1,
-    uint8_t* local_t1_dst,
-    uint8_t* __restrict__ peer_t1_dst,
-    const uint8_t* __restrict__ local_t2,
-    uint8_t* local_t2_dst,
-    uint8_t* __restrict__ peer_t2_dst,
-    int64_t m_local,
-    int64_t row_elems,
-    int64_t t1_bytes,
-    int64_t t2_bytes) {
-    alignas(16) __shared__ uint8_t smem_tile[8 * kHad6PkBlockBytes];
-    const int64_t tid =
-        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-
-    if (m_local > 0 && row_elems > 0 && local_hs != nullptr) {
-        copy_dual_u8_grid_strided(
-            reinterpret_cast<const uint8_t*>(local_hs),
-            reinterpret_cast<uint8_t*>(local_hs_dst),
-            nullptr,
-            m_local * row_elems * 2LL,
-            tid,
-            stride);
-    }
-    copy_dual_u8_grid_strided(
-        local_t1, local_t1_dst, peer_t1_dst, t1_bytes, tid, stride);
-    copy_dual_u8_grid_strided(
-        local_t2, local_t2_dst, peer_t2_dst, t2_bytes, tid, stride);
-
-    if (m_local > 0 && row_elems > 0 && local_hs != nullptr &&
-        peer_hs_wire_dst != nullptr) {
-        const int64_t blocks_per_row =
-            (row_elems + kHadBlockElems - 1) / kHadBlockElems;
-        const int64_t total_blocks = m_local * blocks_per_row;
-        const int64_t total_tiles = (total_blocks + 7LL) >> 3;
-        const int64_t warp_in_cta = static_cast<int64_t>(threadIdx.x >> 5);
-        const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
-
-        for (int64_t tile = static_cast<int64_t>(blockIdx.x);
-             tile < total_tiles; tile += static_cast<int64_t>(gridDim.x)) {
-            const int64_t tile_blk0 = tile << 3;
-            const int64_t rem = total_blocks - tile_blk0;
-            const int64_t tile_blocks = (rem < 8LL) ? rem : 8LL;
-
-            if (warp_in_cta < tile_blocks) {
-                const int64_t blk = tile_blk0 + warp_in_cta;
-                const int64_t row = blk / blocks_per_row;
-                const int64_t blk_in_row = blk - row * blocks_per_row;
-                const int64_t col0 = blk_in_row * kHadBlockElems +
-                                     static_cast<int64_t>(lane) * 2LL;
-                encode_had6_pk_warp_block(
-                    local_hs + row * row_elems,
-                    row_elems,
-                    col0,
-                    lane,
-                    smem_tile + warp_in_cta * kHad6PkBlockBytes);
-            }
-            __syncthreads();
-            copy_smem_to_global_burst(
-                peer_hs_wire_dst + tile_blk0 * kHad6PkBlockBytes,
-                smem_tile,
-                tile_blocks * kHad6PkBlockBytes);
-            __syncthreads();
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        __threadfence_system();
-    }
-}
-
-__global__ void sm120_cp_softmax_p2p_push_bf16_kernel(
-    const uint8_t* __restrict__ local_o,
-    const uint8_t* __restrict__ local_lse,
-    uint8_t* __restrict__ peer_o_dst,
-    uint8_t* __restrict__ peer_lse_dst,
-    int64_t o_bytes,
-    int64_t lse_bytes) {
-    const int64_t tid =
-        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    copy_dual_u8_grid_strided(local_o, nullptr, peer_o_dst, o_bytes, tid, stride);
-    copy_dual_u8_grid_strided(
-        local_lse, nullptr, peer_lse_dst, lse_bytes, tid, stride);
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        __threadfence_system();
-    }
-}
-
-__global__ void sm120_cp_softmax_merge_bf16_kernel(
-    const __nv_bfloat16* local_o,
-    const float* __restrict__ local_lse,
-    const __nv_bfloat16* __restrict__ peer_o,
-    const float* __restrict__ peer_lse,
-    __nv_bfloat16* out_o,
-    float* __restrict__ out_lse,
-    int64_t num_rows,
-    int64_t head_dim,
-    int32_t is_lse_base_on_e) {
-    for (int64_t r = static_cast<int64_t>(blockIdx.x); r < num_rows;
-         r += static_cast<int64_t>(gridDim.x)) {
-        float wa_norm = 0.0f;
-        float wb_norm = 0.0f;
-        float merged_lse = neg_inf_f32();
-        cp_softmax_compute_weights(
-            local_lse[r],
-            peer_lse[r],
-            is_lse_base_on_e,
-            wa_norm,
-            wb_norm,
-            merged_lse);
-        if (out_lse != nullptr && threadIdx.x == 0) {
-            out_lse[r] = merged_lse;
-        }
-        const __nv_bfloat16* row_a = local_o + r * head_dim;
-        const __nv_bfloat16* row_b = peer_o + r * head_dim;
-        __nv_bfloat16* row_out = out_o + r * head_dim;
-
-        const std::uintptr_t align_mask =
-            reinterpret_cast<std::uintptr_t>(row_a) |
-            reinterpret_cast<std::uintptr_t>(row_b) |
-            reinterpret_cast<std::uintptr_t>(row_out);
-        if ((align_mask & 15ULL) == 0ULL) {
-            const int64_t nvec = head_dim >> 3;
-            const uint4* a4 = reinterpret_cast<const uint4*>(row_a);
-            const uint4* __restrict__ b4 = reinterpret_cast<const uint4*>(row_b);
-            uint4* o4 = reinterpret_cast<uint4*>(row_out);
-            for (int64_t c = static_cast<int64_t>(threadIdx.x); c < nvec;
-                 c += static_cast<int64_t>(blockDim.x)) {
-                uint4 vo;
-                __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
-                const uint4 va = (wa_norm > 0.0f) ? a4[c] : make_uint4(0, 0, 0, 0);
-                const uint4 vb = (wb_norm > 0.0f) ? b4[c] : make_uint4(0, 0, 0, 0);
-                const __nv_bfloat162* pa =
-                    reinterpret_cast<const __nv_bfloat162*>(&va);
-                const __nv_bfloat162* pb =
-                    reinterpret_cast<const __nv_bfloat162*>(&vb);
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    float rx = 0.0f;
-                    float ry = 0.0f;
-                    if (wa_norm > 0.0f) {
-                        const float2 fa = __bfloat1622float2(pa[k]);
-                        rx += wa_norm * fa.x;
-                        ry += wa_norm * fa.y;
-                    }
-                    if (wb_norm > 0.0f) {
-                        const float2 fb = __bfloat1622float2(pb[k]);
-                        rx += wb_norm * fb.x;
-                        ry += wb_norm * fb.y;
-                    }
-                    po[k] = __floats2bfloat162_rn(rx, ry);
-                }
-                o4[c] = vo;
-            }
-            const int64_t tail = nvec << 3;
-            for (int64_t c = tail + static_cast<int64_t>(threadIdx.x);
-                 c < head_dim; c += static_cast<int64_t>(blockDim.x)) {
-                float res = 0.0f;
-                if (wa_norm > 0.0f) {
-                    res += wa_norm * __bfloat162float(row_a[c]);
-                }
-                if (wb_norm > 0.0f) {
-                    res += wb_norm * __bfloat162float(row_b[c]);
-                }
-                row_out[c] = __float2bfloat16_rn(res);
-            }
-        } else {
-            for (int64_t c = static_cast<int64_t>(threadIdx.x); c < head_dim;
-                 c += static_cast<int64_t>(blockDim.x)) {
-                float res = 0.0f;
-                if (wa_norm > 0.0f) {
-                    res += wa_norm * __bfloat162float(row_a[c]);
-                }
-                if (wb_norm > 0.0f) {
-                    res += wb_norm * __bfloat162float(row_b[c]);
-                }
-                row_out[c] = __float2bfloat16_rn(res);
-            }
-        }
-    }
-}
-
-__global__ void sm120_cp_softmax_p2p_push_had6_pk_kernel(
-    const __nv_bfloat16* __restrict__ local_o,
-    const uint8_t* __restrict__ local_lse,
-    uint8_t* __restrict__ peer_o_wire_dst,
-    uint8_t* __restrict__ peer_lse_dst,
-    int64_t num_rows,
-    int64_t head_dim) {
-    alignas(16) __shared__ uint8_t smem_tile[8 * kHad6PkBlockBytes];
-    const int64_t tid =
-        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-
-    if (num_rows > 0) {
-        copy_dual_u8_grid_strided(
-            local_lse, nullptr, peer_lse_dst, num_rows * 4LL, tid, stride);
-    }
-    if (num_rows > 0 && head_dim > 0 && local_o != nullptr &&
-        peer_o_wire_dst != nullptr) {
-        const int64_t blocks_per_row =
-            (head_dim + kHadBlockElems - 1) / kHadBlockElems;
-        const int64_t total_blocks = num_rows * blocks_per_row;
-        const int64_t total_tiles = (total_blocks + 7LL) >> 3;
-        const int64_t warp_in_cta = static_cast<int64_t>(threadIdx.x >> 5);
-        const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
-
-        for (int64_t tile = static_cast<int64_t>(blockIdx.x);
-             tile < total_tiles; tile += static_cast<int64_t>(gridDim.x)) {
-            const int64_t tile_blk0 = tile << 3;
-            const int64_t rem = total_blocks - tile_blk0;
-            const int64_t tile_blocks = (rem < 8LL) ? rem : 8LL;
-
-            if (warp_in_cta < tile_blocks) {
-                const int64_t blk = tile_blk0 + warp_in_cta;
-                const int64_t row = blk / blocks_per_row;
-                const int64_t blk_in_row = blk - row * blocks_per_row;
-                const int64_t col0 = blk_in_row * kHadBlockElems +
-                                     static_cast<int64_t>(lane) * 2LL;
-                encode_had6_pk_warp_block(
-                    local_o + row * head_dim,
-                    head_dim,
-                    col0,
-                    lane,
-                    smem_tile + warp_in_cta * kHad6PkBlockBytes);
-            }
-            __syncthreads();
-            copy_smem_to_global_burst(
-                peer_o_wire_dst + tile_blk0 * kHad6PkBlockBytes,
-                smem_tile,
-                tile_blocks * kHad6PkBlockBytes);
-            __syncthreads();
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        __threadfence_system();
-    }
-}
-
-__global__ void sm120_cp_softmax_merge_had6_pk_kernel(
-    const __nv_bfloat16* local_o,
-    const float* __restrict__ local_lse,
-    const uint8_t* __restrict__ peer_o_wire,
-    const float* __restrict__ peer_lse,
-    __nv_bfloat16* out_o,
-    float* __restrict__ out_lse,
-    int64_t num_rows,
-    int64_t head_dim,
-    int32_t is_lse_base_on_e) {
-    alignas(16) __shared__ uint8_t smem_tile[8 * kHad6PkBlockBytes];
-    if (num_rows <= 0 || head_dim <= 0) {
-        return;
-    }
-    const int64_t blocks_per_row =
-        (head_dim + kHadBlockElems - 1) / kHadBlockElems;
-    const int64_t total_blocks = num_rows * blocks_per_row;
-    const int64_t total_tiles = (total_blocks + 7LL) >> 3;
-    const int64_t warp_in_cta = static_cast<int64_t>(threadIdx.x >> 5);
-    const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
-
-    for (int64_t tile = static_cast<int64_t>(blockIdx.x); tile < total_tiles;
-         tile += static_cast<int64_t>(gridDim.x)) {
-        const int64_t tile_blk0 = tile << 3;
-        const int64_t rem = total_blocks - tile_blk0;
-        const int64_t tile_blocks = (rem < 8LL) ? rem : 8LL;
-
-        copy_global_to_smem_burst(
-            smem_tile,
-            peer_o_wire + tile_blk0 * kHad6PkBlockBytes,
-            tile_blocks * kHad6PkBlockBytes);
-        __syncthreads();
-
-        if (warp_in_cta < tile_blocks) {
-            const int64_t blk = tile_blk0 + warp_in_cta;
-            const int64_t row = blk / blocks_per_row;
-            const int64_t blk_in_row = blk - row * blocks_per_row;
-            const int64_t col0 =
-                blk_in_row * kHadBlockElems + static_cast<int64_t>(lane) * 2LL;
-
-            float wa_norm = 0.0f;
-            float wb_norm = 0.0f;
-            float merged_lse = neg_inf_f32();
-            cp_softmax_compute_weights(
-                local_lse[row],
-                peer_lse[row],
-                is_lse_base_on_e,
-                wa_norm,
-                wb_norm,
-                merged_lse);
-            if (out_lse != nullptr && blk_in_row == 0 && lane == 0U) {
-                out_lse[row] = merged_lse;
-            }
-
-            float ob_a = 0.0f;
-            float ob_b = 0.0f;
-            if (wb_norm > 0.0f) {
-                decode_had6_pk_warp_block(
-                    smem_tile + warp_in_cta * kHad6PkBlockBytes,
-                    lane,
-                    ob_a,
-                    ob_b);
-            }
-            float oa_a = 0.0f;
-            float oa_b = 0.0f;
-            if (wa_norm > 0.0f) {
-                load_bf16_pair(
-                    local_o + row * head_dim, head_dim, col0, oa_a, oa_b);
-            }
-            const float res_a =
-                (wa_norm > 0.0f ? wa_norm * oa_a : 0.0f) +
-                (wb_norm > 0.0f ? wb_norm * ob_a : 0.0f);
-            const float res_b =
-                (wa_norm > 0.0f ? wa_norm * oa_b : 0.0f) +
-                (wb_norm > 0.0f ? wb_norm * ob_b : 0.0f);
-            store_bf16_add_pair(
-                out_o + row * head_dim, nullptr, head_dim, col0, res_a, res_b);
-        }
-        __syncthreads();
-    }
-}
-
-__host__ __forceinline__ cudaError_t launch_signal_if_needed(
-    const void* dev_seq,
-    void* peer_flag,
-    cudaStream_t stream) {
+__host__ __forceinline__ cudaError_t launch_vc_signal_if_needed(
+    const void* dev_seq, void* peer_flag, int32_t vc_id, cudaStream_t stream) {
     if (peer_flag != nullptr && dev_seq != nullptr) {
-        sm120_ep_ipc_signal_only_kernel<<<1, 1, 0, stream>>>(
+        sm120_tile_vc_signal_kernel<<<1, 1, 0, stream>>>(
             reinterpret_cast<const uint32_t*>(dev_seq),
-            reinterpret_cast<uint32_t*>(peer_flag));
+            reinterpret_cast<uint32_t*>(peer_flag),
+            vc_id);
         return cudaGetLastError();
     }
     return cudaSuccess;
 }
 
-__host__ __forceinline__ cudaError_t launch_wait_if_needed(
-    const void* local_flag,
-    void* dev_seq,
-    cudaStream_t stream) {
+__host__ __forceinline__ cudaError_t launch_vc_wait_if_needed(
+    const void* local_flag, void* dev_seq, int32_t vc_id, cudaStream_t stream) {
     if (local_flag != nullptr && dev_seq != nullptr) {
-        sm120_ep_ipc_wait_and_bump_kernel<<<1, 1, 0, stream>>>(
+        sm120_tile_vc_wait_kernel<<<1, 1, 0, stream>>>(
             reinterpret_cast<const uint32_t*>(local_flag),
-            reinterpret_cast<uint32_t*>(dev_seq));
+            reinterpret_cast<uint32_t*>(dev_seq),
+            vc_id);
         return cudaGetLastError();
     }
     return cudaSuccess;
+}
+
+template <int Codec, int IndexMode>
+__host__ __forceinline__ cudaError_t dispatch_fold_had_monoid(
+    const Sm120TileAwaitFoldDesc& d, int grid, cudaStream_t stream) {
+    switch (d.monoid_op) {
+        case SM120_TILE_MONOID_OVERWRITE:
+            sm120_tile_fold_had_kernel<Codec, IndexMode, SM120_TILE_MONOID_OVERWRITE>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        case SM120_TILE_MONOID_C0_ADD:
+            sm120_tile_fold_had_kernel<Codec, IndexMode, SM120_TILE_MONOID_C0_ADD>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        case SM120_TILE_MONOID_C1_ONLINE_SOFTMAX:
+            sm120_tile_fold_had_kernel<Codec, IndexMode, SM120_TILE_MONOID_C1_ONLINE_SOFTMAX>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        case SM120_TILE_MONOID_C2_AFFINE_SCAN:
+            sm120_tile_fold_had_kernel<Codec, IndexMode, SM120_TILE_MONOID_C2_AFFINE_SCAN>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        default:
+            return cudaErrorInvalidValue;
+    }
+}
+
+template <int IndexMode>
+__host__ __forceinline__ cudaError_t dispatch_fold_bf16_monoid(
+    const Sm120TileAwaitFoldDesc& d, int grid, cudaStream_t stream) {
+    switch (d.monoid_op) {
+        case SM120_TILE_MONOID_OVERWRITE:
+            sm120_tile_fold_bf16_kernel<IndexMode, SM120_TILE_MONOID_OVERWRITE>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        case SM120_TILE_MONOID_C0_ADD:
+            sm120_tile_fold_bf16_kernel<IndexMode, SM120_TILE_MONOID_C0_ADD>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        case SM120_TILE_MONOID_C1_ONLINE_SOFTMAX:
+            sm120_tile_fold_bf16_kernel<IndexMode, SM120_TILE_MONOID_C1_ONLINE_SOFTMAX>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        case SM120_TILE_MONOID_C2_AFFINE_SCAN:
+            sm120_tile_fold_bf16_kernel<IndexMode, SM120_TILE_MONOID_C2_AFFINE_SCAN>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        default:
+            return cudaErrorInvalidValue;
+    }
 }
 
 }  // namespace
 
 extern "C" {
 
-int sm120_ep_ipc_copy_u8(
-    const void* src,
-    void* local_dst,
-    void* peer_dst,
-    int64_t nbytes,
-    cudaStream_t stream) {
-    if (nbytes <= 0) {
+// ============================================================================
+// Canonical 2-Primitive Orthogonal Tile-Transport C API
+// ============================================================================
+
+int sm120_tile_publish(const void* desc_ptr, cudaStream_t stream) {
+    if (desc_ptr == nullptr) return static_cast<int>(cudaErrorInvalidValue);
+    const Sm120TilePublishDesc d =
+        *reinterpret_cast<const Sm120TilePublishDesc*>(desc_ptr);
+    const bool need_standalone_sig =
+        (d.peer_flag != nullptr && d.dev_seq != nullptr && d.dev_done == nullptr);
+
+    if (d.wire_codec == SM120_TILE_CODEC_HAD8 ||
+        d.wire_codec == SM120_TILE_CODEC_HAD6_PK) {
+        const int64_t rows_for_grid =
+            (d.index_mode == SM120_TILE_IDX_GATHER) ? d.src_row_limit : d.num_rows;
+        const int64_t total_blocks =
+            (rows_for_grid > 0 && d.row_elems > 0)
+                ? rows_for_grid * ((d.row_elems + kHadBlockElems - 1) / kHadBlockElems)
+                : 0;
+        int64_t aux_bytes = 0;
+        for (int a = 0; a < d.num_aux; ++a) {
+            aux_bytes += (d.aux_row_bytes[a] > 0) ? d.aux_row_bytes[a] : 0;
+        }
+        const int64_t loc_bytes =
+            (d.local_dst != nullptr && rows_for_grid > 0 && d.row_elems > 0)
+                ? (rows_for_grid * d.row_elems * 2LL)
+                : 0;
+        const int wgrid = choose_warp_grid(total_blocks);
+        const int cgrid = choose_copy_grid(loc_bytes > aux_bytes ? loc_bytes : aux_bytes);
+        const int grid = wgrid > cgrid ? wgrid : cgrid;
+
+        if (total_blocks > 0 || aux_bytes > 0 || !need_standalone_sig) {
+            if (d.wire_codec == SM120_TILE_CODEC_HAD8) {
+                if (d.index_mode == SM120_TILE_IDX_GATHER) {
+                    sm120_tile_publish_had_kernel<SM120_TILE_CODEC_HAD8, SM120_TILE_IDX_GATHER>
+                        <<<grid, kBlockThreads, 0, stream>>>(d);
+                } else {
+                    sm120_tile_publish_had_kernel<SM120_TILE_CODEC_HAD8, SM120_TILE_IDX_CONTIG>
+                        <<<grid, kBlockThreads, 0, stream>>>(d);
+                }
+            } else {
+                if (d.index_mode == SM120_TILE_IDX_GATHER) {
+                    sm120_tile_publish_had_kernel<SM120_TILE_CODEC_HAD6_PK, SM120_TILE_IDX_GATHER>
+                        <<<grid, kBlockThreads, 0, stream>>>(d);
+                } else {
+                    sm120_tile_publish_had_kernel<SM120_TILE_CODEC_HAD6_PK, SM120_TILE_IDX_CONTIG>
+                        <<<grid, kBlockThreads, 0, stream>>>(d);
+                }
+            }
+            const cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) return static_cast<int>(err);
+        }
+    } else {
+        int64_t total_bytes = 0;
+        if (d.index_mode == SM120_TILE_IDX_GATHER) {
+            int64_t sum_rb =
+                (d.wire_codec == SM120_TILE_CODEC_BF16) ? (d.row_elems * 2LL) : d.row_elems;
+            if (sum_rb < 0) sum_rb = 0;
+            for (int a = 0; a < d.num_aux; ++a) {
+                if (d.aux_row_bytes[a] > 0) sum_rb += d.aux_row_bytes[a];
+            }
+            total_bytes = (d.src_row_limit > 0) ? (d.src_row_limit * sum_rb) : 0;
+        } else {
+            const int64_t main_b =
+                (d.wire_codec == SM120_TILE_CODEC_BF16)
+                    ? (d.num_rows * d.row_elems * 2LL)
+                    : (d.num_rows * d.row_elems);
+            total_bytes = (main_b > 0) ? main_b : 0;
+            for (int a = 0; a < d.num_aux; ++a) {
+                if (d.aux_row_bytes[a] > 0) total_bytes += d.aux_row_bytes[a];
+            }
+        }
+        if (total_bytes > 0 || !need_standalone_sig) {
+            const int grid = choose_copy_grid(total_bytes);
+            if (d.index_mode == SM120_TILE_IDX_GATHER) {
+                sm120_tile_publish_raw_kernel<SM120_TILE_IDX_GATHER>
+                    <<<grid, kBlockThreads, 0, stream>>>(d);
+            } else {
+                sm120_tile_publish_raw_kernel<SM120_TILE_IDX_CONTIG>
+                    <<<grid, kBlockThreads, 0, stream>>>(d);
+            }
+            const cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) return static_cast<int>(err);
+        }
+    }
+
+    if (need_standalone_sig) {
+        return static_cast<int>(launch_vc_signal_if_needed(
+            d.dev_seq, d.peer_flag, d.vc_id, stream));
+    }
+    return static_cast<int>(cudaSuccess);
+}
+
+int sm120_tile_await_fold(const void* desc_ptr, cudaStream_t stream) {
+    if (desc_ptr == nullptr) return static_cast<int>(cudaErrorInvalidValue);
+    const Sm120TileAwaitFoldDesc d =
+        *reinterpret_cast<const Sm120TileAwaitFoldDesc*>(desc_ptr);
+
+    const cudaError_t wait_err =
+        launch_vc_wait_if_needed(d.local_flag, d.dev_seq, d.vc_id, stream);
+    if (wait_err != cudaSuccess) return static_cast<int>(wait_err);
+    if (d.num_rows <= 0 || d.row_elems <= 0) {
         return static_cast<int>(cudaSuccess);
     }
-    const int grid = choose_copy_grid(nbytes);
-    sm120_ep_ipc_copy_u8_kernel<<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<const uint8_t*>(src),
-        reinterpret_cast<uint8_t*>(local_dst),
-        reinterpret_cast<uint8_t*>(peer_dst),
-        nbytes);
-    return static_cast<int>(cudaGetLastError());
+
+    if (d.wire_codec == SM120_TILE_CODEC_HAD8 ||
+        d.wire_codec == SM120_TILE_CODEC_HAD6_PK) {
+        const int64_t total_blocks =
+            d.num_rows * ((d.row_elems + kHadBlockElems - 1) / kHadBlockElems);
+        const int grid = choose_warp_grid(total_blocks);
+        if (d.wire_codec == SM120_TILE_CODEC_HAD8) {
+            if (d.index_mode == SM120_TILE_IDX_SCATTER) {
+                return static_cast<int>(dispatch_fold_had_monoid<SM120_TILE_CODEC_HAD8, SM120_TILE_IDX_SCATTER>(d, grid, stream));
+            }
+            return static_cast<int>(dispatch_fold_had_monoid<SM120_TILE_CODEC_HAD8, SM120_TILE_IDX_CONTIG>(d, grid, stream));
+        }
+        if (d.index_mode == SM120_TILE_IDX_SCATTER) {
+            return static_cast<int>(dispatch_fold_had_monoid<SM120_TILE_CODEC_HAD6_PK, SM120_TILE_IDX_SCATTER>(d, grid, stream));
+        }
+        return static_cast<int>(dispatch_fold_had_monoid<SM120_TILE_CODEC_HAD6_PK, SM120_TILE_IDX_CONTIG>(d, grid, stream));
+    }
+
+    const int grid = (d.index_mode == SM120_TILE_IDX_CONTIG &&
+                      d.monoid_op == SM120_TILE_MONOID_C0_ADD)
+                         ? choose_copy_grid(d.num_rows * d.row_elems * 2LL)
+                         : static_cast<int>(d.num_rows < kMaxGridBlocks ? d.num_rows : kMaxGridBlocks);
+    if (d.index_mode == SM120_TILE_IDX_SCATTER) {
+        return static_cast<int>(dispatch_fold_bf16_monoid<SM120_TILE_IDX_SCATTER>(d, grid, stream));
+    }
+    return static_cast<int>(dispatch_fold_bf16_monoid<SM120_TILE_IDX_CONTIG>(d, grid, stream));
+}
+
+// ============================================================================
+// Thin ABI Compatibility Shims (Zero Duplicated Kernels -> Delegate to 2 Primitives)
+// ============================================================================
+
+int sm120_ep_ipc_copy_u8(
+    const void* src, void* local_dst, void* peer_dst, int64_t nbytes, cudaStream_t stream) {
+    if (nbytes <= 0) return static_cast<int>(cudaSuccess);
+    Sm120TilePublishDesc d{};
+    d.src = src; d.local_dst = local_dst; d.peer_dst = peer_dst;
+    d.num_rows = 1; d.row_elems = nbytes;
+    d.wire_codec = SM120_TILE_CODEC_RAW_U8;
+    return sm120_tile_publish(&d, stream);
 }
 
 int sm120_ep_ipc_push_u8(
-    const void* src,
-    void* local_dst,
-    void* peer_dst,
-    int64_t nbytes,
-    const void* dev_seq,
-    void* dev_done,
-    void* peer_flag,
-    cudaStream_t stream) {
-    const int grid = choose_copy_grid(nbytes);
-    sm120_ep_ipc_push_u8_kernel<<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<const uint8_t*>(src),
-        reinterpret_cast<uint8_t*>(local_dst),
-        reinterpret_cast<uint8_t*>(peer_dst),
-        nbytes,
-        reinterpret_cast<const uint32_t*>(dev_seq),
-        reinterpret_cast<uint32_t*>(dev_done),
-        reinterpret_cast<uint32_t*>(peer_flag));
-    return static_cast<int>(cudaGetLastError());
+    const void* src, void* local_dst, void* peer_dst, int64_t nbytes,
+    const void* dev_seq, void* dev_done, void* peer_flag, cudaStream_t stream) {
+    Sm120TilePublishDesc d{};
+    d.src = src; d.local_dst = local_dst; d.peer_dst = peer_dst;
+    d.num_rows = 1; d.row_elems = nbytes;
+    d.wire_codec = SM120_TILE_CODEC_RAW_U8;
+    d.dev_seq = dev_seq; d.dev_done = dev_done; d.peer_flag = peer_flag;
+    return sm120_tile_publish(&d, stream);
 }
 
 int sm120_ep_ipc_dispatch_push_4(
-    const void* src0,
-    void* local0,
-    void* peer0,
-    int64_t n0,
-    const void* src1,
-    void* local1,
-    void* peer1,
-    int64_t n1,
-    const void* src2,
-    void* local2,
-    void* peer2,
-    int64_t n2,
-    const void* src3,
-    void* local3,
-    void* peer3,
-    int64_t n3,
-    const void* dev_seq,
-    void* dev_done,
-    void* peer_flag,
-    cudaStream_t stream) {
-    const int64_t total_bytes =
-        (n0 > 0 ? n0 : 0) + (n1 > 0 ? n1 : 0) +
-        (n2 > 0 ? n2 : 0) + (n3 > 0 ? n3 : 0);
-    const int grid = choose_copy_grid(total_bytes);
-    sm120_ep_ipc_dispatch_push_4_kernel<<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<const uint8_t*>(src0),
-        reinterpret_cast<uint8_t*>(local0),
-        reinterpret_cast<uint8_t*>(peer0),
-        n0,
-        reinterpret_cast<const uint8_t*>(src1),
-        reinterpret_cast<uint8_t*>(local1),
-        reinterpret_cast<uint8_t*>(peer1),
-        n1,
-        reinterpret_cast<const uint8_t*>(src2),
-        reinterpret_cast<uint8_t*>(local2),
-        reinterpret_cast<uint8_t*>(peer2),
-        n2,
-        reinterpret_cast<const uint8_t*>(src3),
-        reinterpret_cast<uint8_t*>(local3),
-        reinterpret_cast<uint8_t*>(peer3),
-        n3,
-        reinterpret_cast<const uint32_t*>(dev_seq),
-        reinterpret_cast<uint32_t*>(dev_done),
-        reinterpret_cast<uint32_t*>(peer_flag));
-    return static_cast<int>(cudaGetLastError());
+    const void* src0, void* local0, void* peer0, int64_t n0,
+    const void* src1, void* local1, void* peer1, int64_t n1,
+    const void* src2, void* local2, void* peer2, int64_t n2,
+    const void* src3, void* local3, void* peer3, int64_t n3,
+    const void* dev_seq, void* dev_done, void* peer_flag, cudaStream_t stream) {
+    Sm120TilePublishDesc d{};
+    d.src = src0; d.local_dst = local0; d.peer_dst = peer0;
+    d.num_rows = 1; d.row_elems = n0;
+    d.wire_codec = SM120_TILE_CODEC_RAW_U8;
+    d.num_aux = 3;
+    d.aux_src[0] = src1; d.aux_local_dst[0] = local1; d.aux_peer_dst[0] = peer1; d.aux_row_bytes[0] = n1;
+    d.aux_src[1] = src2; d.aux_local_dst[1] = local2; d.aux_peer_dst[1] = peer2; d.aux_row_bytes[1] = n2;
+    d.aux_src[2] = src3; d.aux_local_dst[2] = local3; d.aux_peer_dst[2] = peer3; d.aux_row_bytes[2] = n3;
+    d.dev_seq = dev_seq; d.dev_done = dev_done; d.peer_flag = peer_flag;
+    return sm120_tile_publish(&d, stream);
 }
 
 int sm120_ep_ipc_dispatch_gather_push_4(
-    const void* src0,
-    void* local_dst0,
-    void* peer_dst0,
-    int64_t row_bytes0,
-    const void* src1,
-    void* local_dst1,
-    void* peer_dst1,
-    int64_t row_bytes1,
-    const void* src2,
-    void* local_dst2,
-    void* peer_dst2,
-    int64_t row_bytes2,
-    const void* src3,
-    void* local_dst3,
-    void* peer_dst3,
-    int64_t row_bytes3,
-    const void* peer_indices,
-    const void* dev_peer_count,
-    void* peer_count_dst,
-    int64_t m_local,
-    const void* dev_seq,
-    void* dev_done,
-    void* peer_flag,
-    cudaStream_t stream) {
-    const int64_t sum_rb = (row_bytes0 > 0 ? row_bytes0 : 0) +
-                           (row_bytes1 > 0 ? row_bytes1 : 0) +
-                           (row_bytes2 > 0 ? row_bytes2 : 0) +
-                           (row_bytes3 > 0 ? row_bytes3 : 0);
-    const int64_t total_bytes = (m_local > 0) ? (m_local * sum_rb) : 0;
-    const int grid = choose_copy_grid(total_bytes);
-    sm120_ep_ipc_dispatch_gather_push_4_kernel<<<
-        grid,
-        kBlockThreads,
-        0,
-        stream>>>(
-        reinterpret_cast<const uint8_t*>(src0),
-        reinterpret_cast<uint8_t*>(local_dst0),
-        reinterpret_cast<uint8_t*>(peer_dst0),
-        row_bytes0,
-        reinterpret_cast<const uint8_t*>(src1),
-        reinterpret_cast<uint8_t*>(local_dst1),
-        reinterpret_cast<uint8_t*>(peer_dst1),
-        row_bytes1,
-        reinterpret_cast<const uint8_t*>(src2),
-        reinterpret_cast<uint8_t*>(local_dst2),
-        reinterpret_cast<uint8_t*>(peer_dst2),
-        row_bytes2,
-        reinterpret_cast<const uint8_t*>(src3),
-        reinterpret_cast<uint8_t*>(local_dst3),
-        reinterpret_cast<uint8_t*>(peer_dst3),
-        row_bytes3,
-        reinterpret_cast<const int32_t*>(peer_indices),
-        reinterpret_cast<const int32_t*>(dev_peer_count),
-        reinterpret_cast<int64_t*>(peer_count_dst),
-        m_local,
-        reinterpret_cast<const uint32_t*>(dev_seq),
-        reinterpret_cast<uint32_t*>(dev_done),
-        reinterpret_cast<uint32_t*>(peer_flag));
-    return static_cast<int>(cudaGetLastError());
+    const void* src0, void* local_dst0, void* peer_dst0, int64_t row_bytes0,
+    const void* src1, void* local_dst1, void* peer_dst1, int64_t row_bytes1,
+    const void* src2, void* local_dst2, void* peer_dst2, int64_t row_bytes2,
+    const void* src3, void* local_dst3, void* peer_dst3, int64_t row_bytes3,
+    const void* peer_indices, const void* dev_peer_count, void* peer_count_dst,
+    int64_t m_local, const void* dev_seq, void* dev_done, void* peer_flag, cudaStream_t stream) {
+    Sm120TilePublishDesc d{};
+    d.src = src0; d.local_dst = local_dst0; d.peer_dst = peer_dst0;
+    d.row_elems = row_bytes0;
+    d.wire_codec = SM120_TILE_CODEC_RAW_U8;
+    d.index_mode = SM120_TILE_IDX_GATHER;
+    d.row_indices = peer_indices; d.dev_row_count = dev_peer_count;
+    d.peer_count_dst = peer_count_dst; d.src_row_limit = m_local;
+    d.num_aux = 3;
+    d.aux_src[0] = src1; d.aux_local_dst[0] = local_dst1; d.aux_peer_dst[0] = peer_dst1; d.aux_row_bytes[0] = row_bytes1;
+    d.aux_src[1] = src2; d.aux_local_dst[1] = local_dst2; d.aux_peer_dst[1] = peer_dst2; d.aux_row_bytes[1] = row_bytes2;
+    d.aux_src[2] = src3; d.aux_local_dst[2] = local_dst3; d.aux_peer_dst[2] = peer_dst3; d.aux_row_bytes[2] = row_bytes3;
+    d.dev_seq = dev_seq; d.dev_done = dev_done; d.peer_flag = peer_flag;
+    return sm120_tile_publish(&d, stream);
 }
 
-int sm120_ep_ipc_wait_and_bump(
-    void* local_flag,
-    void* dev_seq,
-    cudaStream_t stream) {
-    sm120_ep_ipc_wait_and_bump_kernel<<<1, 1, 0, stream>>>(
-        reinterpret_cast<const uint32_t*>(local_flag),
-        reinterpret_cast<uint32_t*>(dev_seq));
-    return static_cast<int>(cudaGetLastError());
+int sm120_ep_ipc_wait_and_bump(void* local_flag, void* dev_seq, cudaStream_t stream) {
+    return static_cast<int>(launch_vc_wait_if_needed(local_flag, dev_seq, 0, stream));
 }
 
 int sm120_ep_ipc_combine_push_bf16(
-    const void* src,
-    void* peer_dst,
-    int64_t nbytes,
-    const void* dev_seq,
-    void* dev_done,
-    void* peer_flag,
-    cudaStream_t stream) {
-    const int grid = choose_copy_grid(nbytes);
-    sm120_ep_ipc_combine_push_bf16_kernel<<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<const uint8_t*>(src),
-        reinterpret_cast<uint8_t*>(peer_dst),
-        nbytes,
-        reinterpret_cast<const uint32_t*>(dev_seq),
-        reinterpret_cast<uint32_t*>(dev_done),
-        reinterpret_cast<uint32_t*>(peer_flag));
-    return static_cast<int>(cudaGetLastError());
+    const void* src, void* peer_dst, int64_t nbytes,
+    const void* dev_seq, void* dev_done, void* peer_flag, cudaStream_t stream) {
+    Sm120TilePublishDesc d{};
+    d.src = src; d.peer_dst = peer_dst; d.num_rows = 1; d.row_elems = nbytes;
+    d.wire_codec = SM120_TILE_CODEC_RAW_U8;
+    d.dev_seq = dev_seq; d.dev_done = dev_done; d.peer_flag = peer_flag;
+    return sm120_tile_publish(&d, stream);
 }
 
 int sm120_ep_ipc_combine_add_bf16(
-    void* output,
-    const void* local_partial,
-    const void* peer_received,
-    int64_t num_elems,
-    cudaStream_t stream) {
-    if (num_elems <= 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    const int grid = choose_copy_grid(num_elems * 2);
-    sm120_ep_ipc_combine_add_bf16_kernel<<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(output),
-        reinterpret_cast<const __nv_bfloat16*>(local_partial),
-        reinterpret_cast<const __nv_bfloat16*>(peer_received),
-        num_elems);
-    return static_cast<int>(cudaGetLastError());
+    void* output, const void* local_partial, const void* peer_received,
+    int64_t num_elems, cudaStream_t stream) {
+    Sm120TileAwaitFoldDesc d{};
+    d.out = output; d.local_src = local_partial; d.peer_src = peer_received;
+    d.num_rows = 1; d.row_elems = num_elems;
+    d.wire_codec = SM120_TILE_CODEC_BF16; d.monoid_op = SM120_TILE_MONOID_C0_ADD;
+    return sm120_tile_await_fold(&d, stream);
 }
 
 int sm120_ep_ipc_combine_push_had8(
-    const void* src,
-    void* peer_dst,
-    int64_t num_rows,
-    int64_t row_elems,
-    const void* dev_seq,
-    void* dev_done,
-    void* peer_flag,
-    cudaStream_t stream) {
-    const int64_t total_blocks =
-        (num_rows > 0 && row_elems > 0)
-            ? num_rows * ((row_elems + kHadBlockElems - 1) / kHadBlockElems)
-            : 0;
-    const int grid = choose_warp_grid(total_blocks);
-    sm120_ep_ipc_combine_push_had8_kernel<<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(src),
-        reinterpret_cast<uint8_t*>(peer_dst),
-        num_rows,
-        row_elems,
-        reinterpret_cast<const uint32_t*>(dev_seq),
-        reinterpret_cast<uint32_t*>(dev_done),
-        reinterpret_cast<uint32_t*>(peer_flag));
-    return static_cast<int>(cudaGetLastError());
+    const void* src, void* peer_dst, int64_t num_rows, int64_t row_elems,
+    const void* dev_seq, void* dev_done, void* peer_flag, cudaStream_t stream) {
+    Sm120TilePublishDesc d{};
+    d.src = src; d.peer_dst = peer_dst; d.num_rows = num_rows; d.row_elems = row_elems;
+    d.wire_codec = SM120_TILE_CODEC_HAD8;
+    d.dev_seq = dev_seq; d.dev_done = dev_done; d.peer_flag = peer_flag;
+    return sm120_tile_publish(&d, stream);
 }
 
 int sm120_ep_ipc_combine_wait_add_had8(
-    void* output,
-    const void* local_partial,
-    const void* peer_received,
-    int64_t num_rows,
-    int64_t row_elems,
-    void* local_flag,
-    void* dev_seq,
-    cudaStream_t stream) {
-    const cudaError_t wait_err =
-        launch_wait_if_needed(local_flag, dev_seq, stream);
-    if (wait_err != cudaSuccess) {
-        return static_cast<int>(wait_err);
-    }
-    if (num_rows <= 0 || row_elems <= 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    const int64_t total_blocks =
-        num_rows * ((row_elems + kHadBlockElems - 1) / kHadBlockElems);
-    const int grid = choose_warp_grid(total_blocks);
-    sm120_ep_ipc_combine_add_had8_kernel<<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(output),
-        reinterpret_cast<const __nv_bfloat16*>(local_partial),
-        reinterpret_cast<const uint8_t*>(peer_received),
-        num_rows,
-        row_elems);
-    return static_cast<int>(cudaGetLastError());
+    void* output, const void* local_partial, const void* peer_received,
+    int64_t num_rows, int64_t row_elems, void* local_flag, void* dev_seq, cudaStream_t stream) {
+    Sm120TileAwaitFoldDesc d{};
+    d.out = output; d.local_src = local_partial; d.peer_src = peer_received;
+    d.num_rows = num_rows; d.row_elems = row_elems;
+    d.wire_codec = SM120_TILE_CODEC_HAD8; d.monoid_op = SM120_TILE_MONOID_C0_ADD;
+    d.local_flag = local_flag; d.dev_seq = dev_seq;
+    return sm120_tile_await_fold(&d, stream);
 }
 
 int sm120_ep_ipc_combine_wait_scatter_add_had8(
-    void* output,
-    const void* peer_received,
-    const void* peer_indices,
-    int64_t m_recv,
-    int64_t row_elems,
-    const void* local_flag,
-    void* dev_seq,
-    cudaStream_t stream) {
-    const cudaError_t wait_err =
-        launch_wait_if_needed(local_flag, dev_seq, stream);
-    if (wait_err != cudaSuccess) {
-        return static_cast<int>(wait_err);
-    }
-    if (m_recv <= 0 || row_elems <= 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    const int64_t total_blocks =
-        m_recv * ((row_elems + kHadBlockElems - 1) / kHadBlockElems);
-    const int grid = choose_warp_grid(total_blocks);
-    sm120_ep_ipc_combine_scatter_add_had8_kernel<<<
-        grid,
-        kBlockThreads,
-        0,
-        stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(output),
-        reinterpret_cast<const uint8_t*>(peer_received),
-        reinterpret_cast<const int32_t*>(peer_indices),
-        m_recv,
-        row_elems);
-    return static_cast<int>(cudaGetLastError());
+    void* output, const void* peer_received, const void* peer_indices,
+    int64_t m_recv, int64_t row_elems, const void* local_flag, void* dev_seq, cudaStream_t stream) {
+    Sm120TileAwaitFoldDesc d{};
+    d.out = output; d.peer_src = peer_received; d.row_indices = peer_indices;
+    d.num_rows = m_recv; d.row_elems = row_elems;
+    d.wire_codec = SM120_TILE_CODEC_HAD8; d.index_mode = SM120_TILE_IDX_SCATTER;
+    d.monoid_op = SM120_TILE_MONOID_C0_ADD;
+    d.local_flag = local_flag; d.dev_seq = dev_seq;
+    return sm120_tile_await_fold(&d, stream);
 }
 
 int sm120_ep_ipc_combine_push_had6_pk(
-    const void* src,
-    void* peer_dst,
-    int64_t num_rows,
-    int64_t row_elems,
-    const void* dev_seq,
-    void* dev_done,
-    void* peer_flag,
-    cudaStream_t stream) {
-    const int64_t total_blocks =
-        (num_rows > 0 && row_elems > 0)
-            ? num_rows * ((row_elems + kHadBlockElems - 1) / kHadBlockElems)
-            : 0;
-    const int grid = choose_warp_grid(total_blocks);
-    sm120_ep_ipc_combine_push_had6_pk_kernel<<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(src),
-        reinterpret_cast<uint8_t*>(peer_dst),
-        num_rows,
-        row_elems,
-        reinterpret_cast<const uint32_t*>(dev_seq),
-        reinterpret_cast<uint32_t*>(dev_done),
-        reinterpret_cast<uint32_t*>(peer_flag));
-    return static_cast<int>(cudaGetLastError());
+    const void* src, void* peer_dst, int64_t num_rows, int64_t row_elems,
+    const void* dev_seq, void* dev_done, void* peer_flag, cudaStream_t stream) {
+    Sm120TilePublishDesc d{};
+    d.src = src; d.peer_dst = peer_dst; d.num_rows = num_rows; d.row_elems = row_elems;
+    d.wire_codec = SM120_TILE_CODEC_HAD6_PK;
+    d.dev_seq = dev_seq; d.dev_done = dev_done; d.peer_flag = peer_flag;
+    return sm120_tile_publish(&d, stream);
 }
 
 int sm120_ep_ipc_combine_wait_add_had6_pk(
-    void* output,
-    const void* local_partial,
-    const void* peer_received,
-    int64_t num_rows,
-    int64_t row_elems,
-    void* local_flag,
-    void* dev_seq,
-    cudaStream_t stream) {
-    const cudaError_t wait_err =
-        launch_wait_if_needed(local_flag, dev_seq, stream);
-    if (wait_err != cudaSuccess) {
-        return static_cast<int>(wait_err);
-    }
-    if (num_rows <= 0 || row_elems <= 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    const int64_t total_blocks =
-        num_rows * ((row_elems + kHadBlockElems - 1) / kHadBlockElems);
-    const int grid = choose_warp_grid(total_blocks);
-    sm120_ep_ipc_combine_add_had6_pk_kernel<<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(output),
-        reinterpret_cast<const __nv_bfloat16*>(local_partial),
-        reinterpret_cast<const uint8_t*>(peer_received),
-        num_rows,
-        row_elems);
-    return static_cast<int>(cudaGetLastError());
+    void* output, const void* local_partial, const void* peer_received,
+    int64_t num_rows, int64_t row_elems, void* local_flag, void* dev_seq, cudaStream_t stream) {
+    Sm120TileAwaitFoldDesc d{};
+    d.out = output; d.local_src = local_partial; d.peer_src = peer_received;
+    d.num_rows = num_rows; d.row_elems = row_elems;
+    d.wire_codec = SM120_TILE_CODEC_HAD6_PK; d.monoid_op = SM120_TILE_MONOID_C0_ADD;
+    d.local_flag = local_flag; d.dev_seq = dev_seq;
+    return sm120_tile_await_fold(&d, stream);
 }
 
 int sm120_ep_ipc_combine_wait_scatter_add_had6_pk(
-    void* output,
-    const void* peer_received,
-    const void* peer_indices,
-    int64_t m_recv,
-    int64_t row_elems,
-    const void* local_flag,
-    void* dev_seq,
-    cudaStream_t stream) {
-    const cudaError_t wait_err =
-        launch_wait_if_needed(local_flag, dev_seq, stream);
-    if (wait_err != cudaSuccess) {
-        return static_cast<int>(wait_err);
-    }
-    if (m_recv <= 0 || row_elems <= 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    const int64_t total_blocks =
-        m_recv * ((row_elems + kHadBlockElems - 1) / kHadBlockElems);
-    const int grid = choose_warp_grid(total_blocks);
-    sm120_ep_ipc_combine_scatter_add_had6_pk_kernel<<<
-        grid,
-        kBlockThreads,
-        0,
-        stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(output),
-        reinterpret_cast<const uint8_t*>(peer_received),
-        reinterpret_cast<const int32_t*>(peer_indices),
-        m_recv,
-        row_elems);
-    return static_cast<int>(cudaGetLastError());
+    void* output, const void* peer_received, const void* peer_indices,
+    int64_t m_recv, int64_t row_elems, const void* local_flag, void* dev_seq, cudaStream_t stream) {
+    Sm120TileAwaitFoldDesc d{};
+    d.out = output; d.peer_src = peer_received; d.row_indices = peer_indices;
+    d.num_rows = m_recv; d.row_elems = row_elems;
+    d.wire_codec = SM120_TILE_CODEC_HAD6_PK; d.index_mode = SM120_TILE_IDX_SCATTER;
+    d.monoid_op = SM120_TILE_MONOID_C0_ADD;
+    d.local_flag = local_flag; d.dev_seq = dev_seq;
+    return sm120_tile_await_fold(&d, stream);
 }
 
 int sm120_ep_ipc_compact_peer_mask(
-    const void* topk_ids,
-    const void* expert_map,
-    void* peer_indices_out,
-    void* peer_count_out,
-    int64_t m_local,
-    int32_t topk,
-    int32_t num_experts,
-    int32_t topk_ids_is_i64,
-    cudaStream_t stream) {
+    const void* topk_ids, const void* expert_map, void* peer_indices_out,
+    void* peer_count_out, int64_t m_local, int32_t topk, int32_t num_experts,
+    int32_t topk_ids_is_i64, cudaStream_t stream) {
     sm120_ep_ipc_compact_peer_mask_kernel<<<1, kBlockThreads, 0, stream>>>(
-        topk_ids,
-        reinterpret_cast<const int32_t*>(expert_map),
+        topk_ids, reinterpret_cast<const int32_t*>(expert_map),
         reinterpret_cast<int32_t*>(peer_indices_out),
         reinterpret_cast<int32_t*>(peer_count_out),
-        m_local,
-        topk,
-        num_experts,
-        topk_ids_is_i64);
+        m_local, topk, num_experts, topk_ids_is_i64);
     return static_cast<int>(cudaGetLastError());
 }
 
 int sm120_ep_ipc_scatter_add_bf16(
-    void* output,
-    const void* peer_rows,
-    const void* peer_indices,
-    int64_t m_peer,
-    int64_t row_elems,
-    cudaStream_t stream) {
-    if (m_peer <= 0 || row_elems <= 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    const int grid = static_cast<int>(
-        m_peer < kMaxGridBlocks ? m_peer : kMaxGridBlocks);
-    sm120_ep_ipc_scatter_add_bf16_kernel<<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(output),
-        reinterpret_cast<const __nv_bfloat16*>(peer_rows),
-        reinterpret_cast<const int32_t*>(peer_indices),
-        m_peer,
-        row_elems);
-    return static_cast<int>(cudaGetLastError());
+    void* output, const void* peer_rows, const void* peer_indices,
+    int64_t m_peer, int64_t row_elems, cudaStream_t stream) {
+    Sm120TileAwaitFoldDesc d{};
+    d.out = output; d.peer_src = peer_rows; d.row_indices = peer_indices;
+    d.num_rows = m_peer; d.row_elems = row_elems;
+    d.wire_codec = SM120_TILE_CODEC_BF16; d.index_mode = SM120_TILE_IDX_SCATTER;
+    d.monoid_op = SM120_TILE_MONOID_C0_ADD;
+    return sm120_tile_await_fold(&d, stream);
 }
 
 int sm120_ep_ipc_dispatch_push_had6_pk(
-    const void* local_hs,
-    void* local_hs_dst,
-    void* peer_hs_wire_dst,
-    const void* local_t1,
-    void* local_t1_dst,
-    void* peer_t1_dst,
-    const void* local_t2,
-    void* local_t2_dst,
-    void* peer_t2_dst,
-    int64_t m_local,
-    int64_t row_elems,
-    int64_t t1_bytes,
-    int64_t t2_bytes,
-    void* peer_flag,
-    void* dev_seq,
-    cudaStream_t stream) {
-    const int64_t total_blocks =
-        (m_local > 0 && row_elems > 0)
-            ? m_local * ((row_elems + kHadBlockElems - 1) / kHadBlockElems)
-            : 0;
-    const int64_t hs_bytes =
-        (m_local > 0 && row_elems > 0) ? (m_local * row_elems * 2LL) : 0;
-    const int64_t meta_bytes =
-        (t1_bytes > 0 ? t1_bytes : 0) + (t2_bytes > 0 ? t2_bytes : 0);
-    const int warp_grid = choose_warp_grid(total_blocks);
-    const int copy_grid = choose_copy_grid(
-        hs_bytes > meta_bytes ? hs_bytes : meta_bytes);
-    const int grid = warp_grid > copy_grid ? warp_grid : copy_grid;
-
-    if (hs_bytes > 0 || meta_bytes > 0) {
-        sm120_ep_ipc_dispatch_push_had6_pk_kernel<<<
-            grid,
-            kBlockThreads,
-            0,
-            stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(local_hs),
-            reinterpret_cast<__nv_bfloat16*>(local_hs_dst),
-            reinterpret_cast<uint8_t*>(peer_hs_wire_dst),
-            reinterpret_cast<const uint8_t*>(local_t1),
-            reinterpret_cast<uint8_t*>(local_t1_dst),
-            reinterpret_cast<uint8_t*>(peer_t1_dst),
-            reinterpret_cast<const uint8_t*>(local_t2),
-            reinterpret_cast<uint8_t*>(local_t2_dst),
-            reinterpret_cast<uint8_t*>(peer_t2_dst),
-            m_local,
-            row_elems,
-            t1_bytes,
-            t2_bytes);
-        const cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) {
-            return static_cast<int>(err);
-        }
-    }
-    return static_cast<int>(launch_signal_if_needed(dev_seq, peer_flag, stream));
+    const void* local_hs, void* local_hs_dst, void* peer_hs_wire_dst,
+    const void* local_t1, void* local_t1_dst, void* peer_t1_dst,
+    const void* local_t2, void* local_t2_dst, void* peer_t2_dst,
+    int64_t m_local, int64_t row_elems, int64_t t1_bytes, int64_t t2_bytes,
+    void* peer_flag, void* dev_seq, cudaStream_t stream) {
+    Sm120TilePublishDesc d{};
+    d.src = local_hs; d.local_dst = local_hs_dst; d.peer_dst = peer_hs_wire_dst;
+    d.num_rows = m_local; d.row_elems = row_elems;
+    d.wire_codec = SM120_TILE_CODEC_HAD6_PK;
+    d.num_aux = 2;
+    d.aux_src[0] = local_t1; d.aux_local_dst[0] = local_t1_dst; d.aux_peer_dst[0] = peer_t1_dst; d.aux_row_bytes[0] = t1_bytes;
+    d.aux_src[1] = local_t2; d.aux_local_dst[1] = local_t2_dst; d.aux_peer_dst[1] = peer_t2_dst; d.aux_row_bytes[1] = t2_bytes;
+    d.dev_seq = dev_seq; d.peer_flag = peer_flag;
+    return sm120_tile_publish(&d, stream);
 }
 
 int sm120_ep_ipc_dispatch_wait_decode_had6_pk(
-    void* local_peer_hs_dst,
-    const void* local_peer_wire_src,
-    int64_t m_peer,
-    int64_t row_elems,
-    const void* local_flag,
-    void* dev_seq,
-    cudaStream_t stream) {
-    const cudaError_t wait_err =
-        launch_wait_if_needed(local_flag, dev_seq, stream);
-    if (wait_err != cudaSuccess) {
-        return static_cast<int>(wait_err);
-    }
-    if (m_peer <= 0 || row_elems <= 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    const int64_t total_blocks =
-        m_peer * ((row_elems + kHadBlockElems - 1) / kHadBlockElems);
-    const int grid = choose_warp_grid(total_blocks);
-    sm120_ep_ipc_combine_add_had6_pk_kernel<<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(local_peer_hs_dst),
-        nullptr,
-        reinterpret_cast<const uint8_t*>(local_peer_wire_src),
-        m_peer,
-        row_elems);
-    return static_cast<int>(cudaGetLastError());
+    void* local_peer_hs_dst, const void* local_peer_wire_src,
+    int64_t m_peer, int64_t row_elems, const void* local_flag, void* dev_seq, cudaStream_t stream) {
+    Sm120TileAwaitFoldDesc d{};
+    d.out = local_peer_hs_dst; d.peer_src = local_peer_wire_src;
+    d.num_rows = m_peer; d.row_elems = row_elems;
+    d.wire_codec = SM120_TILE_CODEC_HAD6_PK; d.monoid_op = SM120_TILE_MONOID_OVERWRITE;
+    d.local_flag = local_flag; d.dev_seq = dev_seq;
+    return sm120_tile_await_fold(&d, stream);
 }
 
 int sm120_cp_softmax_p2p_push_bf16(
-    const void* local_o,
-    const void* local_lse,
-    void* peer_o_dst,
-    void* peer_lse_dst,
-    int64_t num_rows,
-    int64_t head_dim,
-    int32_t is_lse_base_on_e,
-    void* peer_flag,
-    void* dev_seq,
-    cudaStream_t stream) {
+    const void* local_o, const void* local_lse, void* peer_o_dst, void* peer_lse_dst,
+    int64_t num_rows, int64_t head_dim, int32_t is_lse_base_on_e,
+    void* peer_flag, void* dev_seq, cudaStream_t stream) {
     (void)is_lse_base_on_e;
-    const int64_t o_bytes =
-        (num_rows > 0 && head_dim > 0) ? (num_rows * head_dim * 2LL) : 0;
-    const int64_t lse_bytes = (num_rows > 0) ? (num_rows * 4LL) : 0;
-    if (o_bytes > 0 || lse_bytes > 0) {
-        const int grid = choose_copy_grid(o_bytes + lse_bytes);
-        sm120_cp_softmax_p2p_push_bf16_kernel<<<grid, kBlockThreads, 0, stream>>>(
-            reinterpret_cast<const uint8_t*>(local_o),
-            reinterpret_cast<const uint8_t*>(local_lse),
-            reinterpret_cast<uint8_t*>(peer_o_dst),
-            reinterpret_cast<uint8_t*>(peer_lse_dst),
-            o_bytes,
-            lse_bytes);
-        const cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) {
-            return static_cast<int>(err);
-        }
-    }
-    return static_cast<int>(launch_signal_if_needed(dev_seq, peer_flag, stream));
+    Sm120TilePublishDesc d{};
+    d.src = local_o; d.peer_dst = peer_o_dst;
+    d.num_rows = num_rows; d.row_elems = head_dim;
+    d.wire_codec = SM120_TILE_CODEC_BF16;
+    d.num_aux = 1;
+    d.aux_src[0] = local_lse; d.aux_peer_dst[0] = peer_lse_dst;
+    d.aux_row_bytes[0] = (num_rows > 0) ? (num_rows * 4LL) : 0;
+    d.dev_seq = dev_seq; d.peer_flag = peer_flag;
+    return sm120_tile_publish(&d, stream);
 }
 
 int sm120_cp_softmax_p2p_wait_merge_bf16(
-    const void* local_o,
-    const void* local_lse,
-    const void* peer_o,
-    const void* peer_lse,
-    void* out_o,
-    void* out_lse,
-    int64_t num_rows,
-    int64_t head_dim,
-    int32_t is_lse_base_on_e,
-    const void* local_flag,
-    void* dev_seq,
-    cudaStream_t stream) {
-    const cudaError_t wait_err =
-        launch_wait_if_needed(local_flag, dev_seq, stream);
-    if (wait_err != cudaSuccess) {
-        return static_cast<int>(wait_err);
-    }
-    if (num_rows <= 0 || head_dim <= 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    const int grid = static_cast<int>(
-        num_rows < kMaxGridBlocks ? num_rows : kMaxGridBlocks);
-    sm120_cp_softmax_merge_bf16_kernel<<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(local_o),
-        reinterpret_cast<const float*>(local_lse),
-        reinterpret_cast<const __nv_bfloat16*>(peer_o),
-        reinterpret_cast<const float*>(peer_lse),
-        reinterpret_cast<__nv_bfloat16*>(out_o),
-        reinterpret_cast<float*>(out_lse),
-        num_rows,
-        head_dim,
-        is_lse_base_on_e);
-    return static_cast<int>(cudaGetLastError());
+    const void* local_o, const void* local_lse, const void* peer_o, const void* peer_lse,
+    void* out_o, void* out_lse, int64_t num_rows, int64_t head_dim,
+    int32_t is_lse_base_on_e, const void* local_flag, void* dev_seq, cudaStream_t stream) {
+    Sm120TileAwaitFoldDesc d{};
+    d.out = out_o; d.local_src = local_o; d.peer_src = peer_o;
+    d.local_aux = local_lse; d.peer_aux = peer_lse; d.out_aux = out_lse;
+    d.num_rows = num_rows; d.row_elems = head_dim;
+    d.wire_codec = SM120_TILE_CODEC_BF16;
+    d.monoid_op = SM120_TILE_MONOID_C1_ONLINE_SOFTMAX;
+    d.flags = is_lse_base_on_e ? 1 : 0;
+    d.local_flag = local_flag; d.dev_seq = dev_seq;
+    return sm120_tile_await_fold(&d, stream);
 }
 
 int sm120_cp_softmax_p2p_push_had6_pk(
-    const void* local_o,
-    const void* local_lse,
-    void* peer_o_wire_dst,
-    void* peer_lse_dst,
-    int64_t num_rows,
-    int64_t head_dim,
-    int32_t is_lse_base_on_e,
-    void* peer_flag,
-    void* dev_seq,
-    cudaStream_t stream) {
+    const void* local_o, const void* local_lse, void* peer_o_wire_dst, void* peer_lse_dst,
+    int64_t num_rows, int64_t head_dim, int32_t is_lse_base_on_e,
+    void* peer_flag, void* dev_seq, cudaStream_t stream) {
     (void)is_lse_base_on_e;
-    if (num_rows > 0) {
-        const int64_t total_blocks =
-            (head_dim > 0)
-                ? num_rows * ((head_dim + kHadBlockElems - 1) / kHadBlockElems)
-                : 0;
-        const int warp_grid = choose_warp_grid(total_blocks);
-        const int lse_grid = choose_copy_grid(num_rows * 4LL);
-        const int grid = warp_grid > lse_grid ? warp_grid : lse_grid;
-        sm120_cp_softmax_p2p_push_had6_pk_kernel<<<
-            grid,
-            kBlockThreads,
-            0,
-            stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(local_o),
-            reinterpret_cast<const uint8_t*>(local_lse),
-            reinterpret_cast<uint8_t*>(peer_o_wire_dst),
-            reinterpret_cast<uint8_t*>(peer_lse_dst),
-            num_rows,
-            head_dim);
-        const cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) {
-            return static_cast<int>(err);
-        }
-    }
-    return static_cast<int>(launch_signal_if_needed(dev_seq, peer_flag, stream));
+    Sm120TilePublishDesc d{};
+    d.src = local_o; d.peer_dst = peer_o_wire_dst;
+    d.num_rows = num_rows; d.row_elems = head_dim;
+    d.wire_codec = SM120_TILE_CODEC_HAD6_PK;
+    d.num_aux = 1;
+    d.aux_src[0] = local_lse; d.aux_peer_dst[0] = peer_lse_dst;
+    d.aux_row_bytes[0] = (num_rows > 0) ? (num_rows * 4LL) : 0;
+    d.dev_seq = dev_seq; d.peer_flag = peer_flag;
+    return sm120_tile_publish(&d, stream);
 }
 
 int sm120_cp_softmax_p2p_wait_merge_had6_pk(
-    const void* local_o,
-    const void* local_lse,
-    const void* peer_o_wire,
-    const void* peer_lse,
-    void* out_o,
-    void* out_lse,
-    int64_t num_rows,
-    int64_t head_dim,
-    int32_t is_lse_base_on_e,
-    const void* local_flag,
-    void* dev_seq,
-    cudaStream_t stream) {
-    const cudaError_t wait_err =
-        launch_wait_if_needed(local_flag, dev_seq, stream);
-    if (wait_err != cudaSuccess) {
-        return static_cast<int>(wait_err);
-    }
-    if (num_rows <= 0 || head_dim <= 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    const int64_t total_blocks =
-        num_rows * ((head_dim + kHadBlockElems - 1) / kHadBlockElems);
-    const int grid = choose_warp_grid(total_blocks);
-    sm120_cp_softmax_merge_had6_pk_kernel<<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(local_o),
-        reinterpret_cast<const float*>(local_lse),
-        reinterpret_cast<const uint8_t*>(peer_o_wire),
-        reinterpret_cast<const float*>(peer_lse),
-        reinterpret_cast<__nv_bfloat16*>(out_o),
-        reinterpret_cast<float*>(out_lse),
-        num_rows,
-        head_dim,
-        is_lse_base_on_e);
-    return static_cast<int>(cudaGetLastError());
+    const void* local_o, const void* local_lse, const void* peer_o_wire, const void* peer_lse,
+    void* out_o, void* out_lse, int64_t num_rows, int64_t head_dim,
+    int32_t is_lse_base_on_e, const void* local_flag, void* dev_seq, cudaStream_t stream) {
+    Sm120TileAwaitFoldDesc d{};
+    d.out = out_o; d.local_src = local_o; d.peer_src = peer_o_wire;
+    d.local_aux = local_lse; d.peer_aux = peer_lse; d.out_aux = out_lse;
+    d.num_rows = num_rows; d.row_elems = head_dim;
+    d.wire_codec = SM120_TILE_CODEC_HAD6_PK;
+    d.monoid_op = SM120_TILE_MONOID_C1_ONLINE_SOFTMAX;
+    d.flags = is_lse_base_on_e ? 1 : 0;
+    d.local_flag = local_flag; d.dev_seq = dev_seq;
+    return sm120_tile_await_fold(&d, stream);
 }
 
 }  // extern "C"

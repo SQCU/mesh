@@ -439,8 +439,465 @@ class WireCodecSpec:
         return self.bits_per_elem / 8.0
 
 
+WIRE_CODEC_RAW_U8 = WireCodecSpec("raw_u8", RED_SUM_F32, 8.0, "id")
+WIRE_CODEC_BF16 = WireCodecSpec("bf16", RED_SUM_F32, 16.0, "id")
 WIRE_CODEC_HAD6_PK = WireCodecSpec("had6_pk", RED_SUM_HAD_I6, 6.5, "fwht64")
 WIRE_CODEC_HAD8_GATHER = WireCodecSpec("had8_gather", RED_SUM_HAD_I8, 8.5, "fwht64")
+
+
+# ---------------------------------------------------------------------------
+# 3c. Composable Product-Monoid Pipelines: IR_OP(IR_OP(...)) instead of a*b*c*d
+# ---------------------------------------------------------------------------
+
+
+class MemorySpace(str, Enum):
+    """Physical memory space of a Tile placement."""
+
+    REG = "reg"
+    SMEM = "sram"
+    HBM = "hbm"
+    UNIFIED = "unified"
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Where a tile resides; src.placement == dst.placement enables register/SRAM fusion."""
+
+    node_id: int = 0
+    device_id: int = 0
+    space: MemorySpace = MemorySpace.HBM
+
+
+class TileIndexMapKind(str, Enum):
+    """Orthogonal row/tile index morphism (replaces contiguous vs gather vs scatter forks)."""
+
+    CONTIGUOUS = "contiguous"
+    GATHER = "gather"
+    SCATTER = "scatter"
+
+
+@dataclass(frozen=True)
+class TileIndexMap:
+    """Typed coordinate permutation/selection attached to any tile read/write/transfer."""
+
+    kind: TileIndexMapKind = TileIndexMapKind.CONTIGUOUS
+    index_buf: str = ""
+    count_buf: str = ""
+
+
+class RowOpKind(str, Enum):
+    """Orthogonal row-wise unary/binary operator in a composable TilePipeline."""
+
+    IDENTITY = "identity"
+    RMS_NORM = "rms_norm"
+    RESIDUAL_RMS_NORM = "residual_rms_norm"
+    SWIGLU = "swiglu"
+    GEGLU = "geglu"
+
+
+class OrthoTransformKind(str, Enum):
+    """Orthogonal self-inverse block transform composable before any quantizer."""
+
+    IDENTITY = "identity"
+    FWHT64 = "fwht64"
+
+
+class StratumPackKind(str, Enum):
+    """Orthogonal output storage/wire stratum sink (replaces *_bf16/*_i8/*_fp8 forks)."""
+
+    STORE_BF16 = "store_bf16"
+    ROW_QUANT_I8 = "row_quant_i8"
+    ROW_QUANT_FP8 = "row_quant_fp8"
+    TENSOR_QUANT_FP8 = "tensor_quant_fp8"
+    COL_TRANSPOSE_FP8 = "col_transpose_fp8"
+    MIXED_NVFP4 = "mixed_nvfp4"
+    WIRE_HAD8 = "wire_had8"
+    WIRE_HAD6_PK = "wire_had6_pk"
+
+
+@dataclass(frozen=True)
+class TileOpExpr:
+    """Composable AST expression ``IR_OP(IR_OP(...))`` eliminating combinatorial inlining.
+
+    Examples:
+      - ``pack(ROW_QUANT_I8, ortho(FWHT64, row(RMS_NORM, x)))``
+        replaces ``add_fused_rmsnorm_fwht64_quant_i8``
+      - ``pack(STORE_BF16, ortho(IDENTITY, row(RMS_NORM, x)))``
+        replaces ``add_rmsnorm_bf16``
+      - ``pack(ROW_QUANT_I8, ortho(FWHT64, row(SWIGLU, x)))``
+        replaces ``add_fused_swiglu_fwht64_quant_i8``
+      - ``fold(C1_ONLINE_SOFTMAX, decode(HAD6_PK, transfer(vc=1, encode(HAD6_PK, x))))``
+        replaces ``sm120_cp_softmax_p2p_{push,wait_merge}_had6_pk``
+    """
+
+    op: str
+    params: tuple[tuple[str, Any], ...] = ()
+    child: "TileOpExpr | None" = None
+
+    def depth(self) -> int:
+        return 1 + (self.child.depth() if self.child is not None else 0)
+
+    def stages(self) -> tuple["TileOpExpr", ...]:
+        """Return stages in dataflow execution order (innermost producer -> outermost sink)."""
+        out: list[TileOpExpr] = []
+        cur: TileOpExpr | None = self
+        while cur is not None:
+            out.append(cur)
+            cur = cur.child
+        out.reverse()
+        return tuple(out)
+
+    def param_dict(self) -> dict[str, Any]:
+        return dict(self.params)
+
+    def canonical_signature(self) -> str:
+        parts = []
+        for st in self.stages():
+            pstr = ",".join(f"{k}={v}" for k, v in st.params)
+            parts.append(f"{st.op}({pstr})" if pstr else st.op)
+        return " -> ".join(parts)
+
+
+def ir_source(name: str, placement: Placement = Placement()) -> TileOpExpr:
+    return TileOpExpr("source", (("name", name), ("placement", placement)))
+
+
+def ir_row_op(
+    child: TileOpExpr,
+    kind: RowOpKind,
+    *,
+    eps: float = 1e-6,
+    has_weight: bool = True,
+    has_residual: bool = False,
+) -> TileOpExpr:
+    if kind == RowOpKind.IDENTITY:
+        return child
+    return TileOpExpr(
+        "row_op",
+        (
+            ("kind", kind.value),
+            ("eps", float(eps)),
+            ("has_weight", bool(has_weight)),
+            ("has_residual", bool(has_residual)),
+        ),
+        child=child,
+    )
+
+
+def ir_ortho(
+    child: TileOpExpr,
+    kind: OrthoTransformKind,
+    *,
+    walsh_row: int = 0,
+) -> TileOpExpr:
+    if kind == OrthoTransformKind.IDENTITY:
+        return child
+    return TileOpExpr(
+        "ortho",
+        (("kind", kind.value), ("walsh_row", int(walsh_row) & 63)),
+        child=child,
+    )
+
+
+def ir_pack(child: TileOpExpr, kind: StratumPackKind) -> TileOpExpr:
+    return TileOpExpr("pack", (("kind", kind.value),), child=child)
+
+
+def decompose_row_pipeline(expr: TileOpExpr) -> tuple[RowOpKind, OrthoTransformKind, StratumPackKind, dict[str, Any]]:
+    """Extract orthogonal (RowOp, OrthoTransform, StratumPack) factors from a TileOpExpr."""
+    row_kind = RowOpKind.IDENTITY
+    ortho_kind = OrthoTransformKind.IDENTITY
+    pack_kind = StratumPackKind.STORE_BF16
+    attrs: dict[str, Any] = {"eps": 1e-6, "walsh_row": 0, "has_weight": False, "has_residual": False}
+    for st in expr.stages():
+        pd = st.param_dict()
+        if st.op == "row_op":
+            row_kind = RowOpKind(pd["kind"])
+            attrs["eps"] = float(pd.get("eps", 1e-6))
+            attrs["has_weight"] = bool(pd.get("has_weight", True))
+            attrs["has_residual"] = bool(pd.get("has_residual", False))
+        elif st.op == "ortho":
+            ortho_kind = OrthoTransformKind(pd["kind"])
+            attrs["walsh_row"] = int(pd.get("walsh_row", 0))
+        elif st.op == "pack":
+            pack_kind = StratumPackKind(pd["kind"])
+    return row_kind, ortho_kind, pack_kind, attrs
+
+
+@dataclass(frozen=True)
+class InterconnectLink:
+    """Physical interconnect topology primitive shared by concurrent collectives."""
+
+    link_id: str
+    transport: str           # "pcie_p2p" | "tb5_rdma" | "nvlink"
+    bandwidth_gbs: float
+    latency_us: float
+    full_duplex: bool = True
+    num_virtual_channels: int = 8
+
+
+PCIE5_X16_P2P_LINK = InterconnectLink("pcie5_p2p_0", "pcie_p2p", 56.0, 2.5, True, 8)
+TB5_MESH0_RDMA_LINK = InterconnectLink("tb5_mesh0_0", "tb5_rdma", 10.0, 4.0, True, 8)
+
+
+@dataclass(frozen=True)
+class VirtualChannel:
+    """Independent per-collective tile stream on a shared physical link (no global dev_seq)."""
+
+    link_id: str
+    vc_id: int
+    ring_slots: int = 2
+
+
+@dataclass(frozen=True)
+class TileTransferEdge:
+    """First-class cross-placement tile edge unifying dispatch, combine, CP-softmax, TP, & SSM scan.
+
+    Algebraic form:
+      ``Fold(monoid_kind, Decode(wire_codec, dst_index_map(Transport(vc, Encode(wire_codec, src_index_map(src))))))``
+    """
+
+    edge_id: str
+    src: Placement
+    dst: Placement
+    num_rows: int
+    row_elems: int
+    src_index_map: TileIndexMap = field(default_factory=TileIndexMap)
+    dst_index_map: TileIndexMap = field(default_factory=TileIndexMap)
+    wire_codec: WireCodecSpec = WIRE_CODEC_HAD6_PK
+    monoid_kind: str = "overwrite"  # "overwrite" | "c0_sum" | "c1_online_softmax" | "c2_affine_scan"
+    alg_class: int = ALG_C0_COMM
+    aux_bytes_per_row: int = 0      # e.g. 4B FP32 LSE for C1, 4B decay for C2, routing meta for EP
+    compute_overlap_us: float = 0.0
+    preferred_chunks: int = 0       # 0 = solved by pass_schedule_concurrent_tile_transfers
+
+    @property
+    def is_local_fusable(self) -> bool:
+        return (
+            self.src.node_id == self.dst.node_id
+            and self.src.device_id == self.dst.device_id
+        )
+
+    @property
+    def wire_bytes(self) -> int:
+        payload = int(math.ceil(self.num_rows * self.row_elems * self.wire_codec.bytes_per_elem))
+        return payload + self.num_rows * self.aux_bytes_per_row
+
+    def to_ast(self, vc: VirtualChannel) -> TileOpExpr:
+        """Represent this transfer edge explicitly as nested ``IR_OP(IR_OP(...))``."""
+        x = ir_source(self.edge_id, self.src)
+        x = TileOpExpr("index_map", (("side", "src"), ("kind", self.src_index_map.kind.value)), child=x)
+        x = TileOpExpr("wire_encode", (("codec", self.wire_codec.name),), child=x)
+        x = TileOpExpr(
+            "transport_vc",
+            (("link", vc.link_id), ("vc", vc.vc_id), ("slots", vc.ring_slots)),
+            child=x,
+        )
+        x = TileOpExpr("wire_decode", (("codec", self.wire_codec.name),), child=x)
+        x = TileOpExpr("index_map", (("side", "dst"), ("kind", self.dst_index_map.kind.value)), child=x)
+        return TileOpExpr(
+            "monoid_fold",
+            (("kind", self.monoid_kind), ("alg_class", self.alg_class)),
+            child=x,
+        )
+
+
+@dataclass(frozen=True)
+class TileTransferToken:
+    """Linear per-VC, per-chunk transfer token for concurrent overlapping collectives."""
+
+    token_id: str
+    edge_id: str
+    vc: VirtualChannel
+    chunk_id: int
+    slot_id: int
+    row_lo: int
+    row_hi: int
+    wire_bytes: int
+    alg_class: int
+    monoid_kind: str
+
+
+@dataclass(frozen=True)
+class TileTransferOp:
+    """One linearly-typed publish or await_fold action on a specific VirtualChannel."""
+
+    kind: str  # "tile_publish" | "tile_await_fold"
+    token: TileTransferToken
+    edge: TileTransferEdge
+
+
+@dataclass(frozen=True)
+class ConcurrentTileTransferSchedule:
+    """Co-scheduled multi-collective tile stream sharing one physical InterconnectLink."""
+
+    link: InterconnectLink
+    vc_assignments: tuple[tuple[str, VirtualChannel], ...]
+    ops: tuple[TileTransferOp, ...]
+    est_makespan_us: float
+    est_exposed_comm_us: float
+    concurrent_collectives: int
+
+
+def verify_concurrent_tile_transfers(schedule: ConcurrentTileTransferSchedule) -> None:
+    """Statically prove:
+    1. Every concurrent collective owns a disjoint VirtualChannel on the shared link
+       (zero head-of-line serialization or flag clobbering across collectives).
+    2. Linear token safety: every publish token is created once and awaited once (zero leaks).
+    3. Per-VC ring slot safety: at most ``vc.ring_slots`` chunks are simultaneously in-flight per VC.
+    4. Exact contiguous ordered intervals for every ``ALG_C2_INTERVAL`` collective.
+    """
+    vc_to_edge: dict[tuple[str, int], str] = {}
+    for edge_id, vc in schedule.vc_assignments:
+        key = (vc.link_id, vc.vc_id)
+        if key in vc_to_edge and vc_to_edge[key] != edge_id:
+            raise LinearTypestateError(
+                f"VirtualChannel collision on {key}: {vc_to_edge[key]!r} vs {edge_id!r}"
+            )
+        vc_to_edge[key] = edge_id
+
+    in_flight: dict[str, TileTransferToken] = {}
+    consumed: set[str] = set()
+    in_flight_per_vc: dict[tuple[str, int], set[int]] = {}
+    c2_intervals: dict[str, list[tuple[int, int]]] = {}
+
+    for op in schedule.ops:
+        tok = op.token
+        vc_key = (tok.vc.link_id, tok.vc.vc_id)
+        if op.kind == "tile_publish":
+            if tok.token_id in in_flight or tok.token_id in consumed:
+                raise LinearTypestateError(f"Duplicate tile_publish token: {tok.token_id!r}")
+            used_slots = in_flight_per_vc.setdefault(vc_key, set())
+            if tok.slot_id in used_slots:
+                raise LinearTypestateError(
+                    f"VC ring slot hazard on {vc_key} slot {tok.slot_id}: "
+                    f"publishing {tok.token_id!r} before prior occupant awaited"
+                )
+            used_slots.add(tok.slot_id)
+            in_flight[tok.token_id] = tok
+        elif op.kind == "tile_await_fold":
+            if tok.token_id not in in_flight:
+                raise LinearTypestateError(
+                    f"Awaiting unproduced or already-consumed transfer token: {tok.token_id!r}"
+                )
+            del in_flight[tok.token_id]
+            in_flight_per_vc[vc_key].discard(tok.slot_id)
+            consumed.add(tok.token_id)
+            if tok.alg_class == ALG_C2_INTERVAL:
+                c2_intervals.setdefault(tok.edge_id, []).append((tok.row_lo, tok.row_hi))
+        else:
+            raise LinearTypestateError(f"Unknown TileTransferOp kind: {op.kind!r}")
+
+    if in_flight:
+        raise LinearTypestateError(
+            f"Unawaited (leaked) tile transfer tokens: {sorted(in_flight.keys())}"
+        )
+    for eid, ivs in c2_intervals.items():
+        for i in range(1, len(ivs)):
+            if ivs[i][0] != ivs[i - 1][1]:
+                raise LinearTypestateError(
+                    f"Non-contiguous ALG_C2_INTERVAL merge on edge {eid!r}: {ivs[i - 1]} -> {ivs[i]}"
+                )
+
+
+def pass_schedule_concurrent_tile_transfers(
+    edges: Sequence[TileTransferEdge],
+    link: InterconnectLink,
+    *,
+    ring_slots: int = 2,
+) -> ConcurrentTileTransferSchedule:
+    """IR->IR topology pass: co-schedule multiple concurrent collectives over one physical link.
+
+    Assigns disjoint VirtualChannels, interleaves tile-chunk publishes across collectives so
+    multiple algebraic classes (C0 sum, C1 online softmax, C2 affine scan, overwrite) coexist
+    on the same interconnect without serializing behind one scalar sequence barrier, and
+    statically verifies linear token + ring-slot + C2-interval invariants.
+    """
+    remote_edges = [e for e in edges if not e.is_local_fusable]
+    if not remote_edges:
+        return ConcurrentTileTransferSchedule(link, (), (), 0.0, 0.0, 0)
+    if len(remote_edges) > link.num_virtual_channels:
+        raise LinearTypestateError(
+            f"Need {len(remote_edges)} VCs on link {link.link_id!r}, "
+            f"but hardware provides only {link.num_virtual_channels}"
+        )
+
+    vc_assignments: list[tuple[str, VirtualChannel]] = []
+    per_edge_chunks: list[tuple[TileTransferEdge, VirtualChannel, list[TileTransferToken]]] = []
+    total_wire_bytes = 0
+    max_compute_overlap = 0.0
+
+    for vc_idx, edge in enumerate(remote_edges):
+        vc = VirtualChannel(link.link_id, vc_idx, max(1, int(ring_slots)))
+        vc_assignments.append((edge.edge_id, vc))
+        n_chunks = edge.preferred_chunks if edge.preferred_chunks > 0 else (
+            min(4, max(1, edge.num_rows // 32)) if edge.wire_bytes >= 32 * 1024 else 1
+        )
+        span = max(1, math.ceil(edge.num_rows / n_chunks))
+        toks: list[TileTransferToken] = []
+        for c in range(n_chunks):
+            lo = c * span
+            hi = min(edge.num_rows, (c + 1) * span) if c + 1 < n_chunks else edge.num_rows
+            if lo >= hi:
+                continue
+            frac = (hi - lo) / max(1, edge.num_rows)
+            c_bytes = max(64, int(math.ceil(edge.wire_bytes * frac)))
+            toks.append(
+                TileTransferToken(
+                    token_id=f"{edge.edge_id}_vc{vc_idx}_c{c}",
+                    edge_id=edge.edge_id,
+                    vc=vc,
+                    chunk_id=c,
+                    slot_id=c % vc.ring_slots,
+                    row_lo=lo,
+                    row_hi=hi,
+                    wire_bytes=c_bytes,
+                    alg_class=int(edge.alg_class),
+                    monoid_kind=edge.monoid_kind,
+                )
+            )
+        per_edge_chunks.append((edge, vc, toks))
+        total_wire_bytes += edge.wire_bytes
+        max_compute_overlap = max(max_compute_overlap, float(edge.compute_overlap_us))
+
+    # Interleave chunk publishes across all active VCs respecting ring_slots depth:
+    # For each wave w, publish up to ring_slots chunks per VC (round-robin across VCs),
+    # then await the oldest chunk per VC before reusing its ring slot!
+    ops: list[TileTransferOp] = []
+    max_chunks = max((len(t) for _, _, t in per_edge_chunks), default=0)
+    pending_per_vc: list[list[tuple[TileTransferEdge, TileTransferToken]]] = [
+        [] for _ in per_edge_chunks
+    ]
+    for c in range(max_chunks):
+        for i, (edge, vc, toks) in enumerate(per_edge_chunks):
+            if c < len(toks):
+                if len(pending_per_vc[i]) >= vc.ring_slots:
+                    old_e, old_t = pending_per_vc[i].pop(0)
+                    ops.append(TileTransferOp("tile_await_fold", old_t, old_e))
+                ops.append(TileTransferOp("tile_publish", toks[c], edge))
+                pending_per_vc[i].append((edge, toks[c]))
+    # Drain remaining in-flight chunks across all VCs
+    while any(pending_per_vc):
+        for i in range(len(per_edge_chunks)):
+            if pending_per_vc[i]:
+                old_e, old_t = pending_per_vc[i].pop(0)
+                ops.append(TileTransferOp("tile_await_fold", old_t, old_e))
+
+    # Analytical makespan over shared full-duplex link
+    duplex_mult = 1.0 if link.full_duplex else 2.0
+    raw_link_us = link.latency_us + (total_wire_bytes * duplex_mult / max(1.0, link.bandwidth_gbs * 1e9)) * 1e6
+    exposed_us = max(link.latency_us, raw_link_us - max_compute_overlap)
+
+    sched = ConcurrentTileTransferSchedule(
+        link=link,
+        vc_assignments=tuple(vc_assignments),
+        ops=tuple(ops),
+        est_makespan_us=round(raw_link_us, 3),
+        est_exposed_comm_us=round(exposed_us, 3),
+        concurrent_collectives=len(remote_edges),
+    )
+    verify_concurrent_tile_transfers(sched)
+    return sched
 
 
 @dataclass(frozen=True)

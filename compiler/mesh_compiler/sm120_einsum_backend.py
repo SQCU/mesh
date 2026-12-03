@@ -67,7 +67,8 @@ MG_OP_OPT_ADAMW, MG_OP_OPT_MUON_NS, MG_OP_AIR_KERNEL = _ir("MG_OP_OPT_ADAMW", 11
     SM120_GRAPH_OP_FA4_BF16, SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD, SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD,
     SM120_GRAPH_OP_OPT_ADAMW, SM120_GRAPH_OP_OPT_MUON_NS, SM120_GRAPH_OP_EINSUM_FP8,
     SM120_GRAPH_OP_PACK_DOMAIN, SM120_GRAPH_OP_FA4_TYPED, SM120_GRAPH_OP_EINSUM_MIXED_NVFP4,
-) = range(1, 22)
+    SM120_GRAPH_OP_TILE_PUBLISH, SM120_GRAPH_OP_TILE_AWAIT_FOLD,
+) = range(1, 24)
 
 _PACK_DOMAIN_CODE: dict[str, int] = {"quant_row_fp8": 0, "quant_col_vt_fp8": 1, "quant_row_i8": 2, "pack_mixed_bf16_nvfp4": 3, "quant_tensor_fp8": 4}
 
@@ -80,6 +81,8 @@ class Sm120Fa4FnTable(ctypes.Structure):
         ("fa4_i8", ctypes.c_void_p),
         ("fa4_mixed_nvfp4", ctypes.c_void_p),
         ("einsum_mixed_nvfp4", ctypes.c_void_p),
+        ("tile_publish", ctypes.c_void_p),
+        ("tile_await_fold", ctypes.c_void_p),
     ]
 
 
@@ -2702,13 +2705,33 @@ class CompiledSM120MeshGraph:
             self.close()
         lib = load_sm120_ops_lib()
         fa4_tbl = None
-        if self._needs_fa4:
-            fa4_lib = load_sm120_einsum_lib()
-            _sym_ptr = lambda sym: int(ctypes.cast(getattr(fa4_lib, sym), ctypes.c_void_p).value or 0)
+        if self._needs_fa4 or any(
+            d.op_kind in (SM120_GRAPH_OP_TILE_PUBLISH, SM120_GRAPH_OP_TILE_AWAIT_FOLD)
+            for d in self.op_descs
+        ):
+            fa4_bf16_p = fa4_fp8_p = fa4_fp8_full_p = fa4_i8_p = fa4_mixed_p = einsum_mixed_p = 0
+            if self._needs_fa4:
+                fa4_lib = load_sm120_einsum_lib()
+                _sym_ptr = lambda sym: int(ctypes.cast(getattr(fa4_lib, sym), ctypes.c_void_p).value or 0)
+                fa4_bf16_p = _sym_ptr("sm120_launch_fa4_bf16")
+                fa4_fp8_p = _sym_ptr("sm120_launch_fa4_fp8")
+                fa4_fp8_full_p = _sym_ptr("sm120_launch_fa4_fp8_full")
+                fa4_i8_p = _sym_ptr("sm120_launch_fa4_i8")
+                fa4_mixed_p = _sym_ptr("sm120_launch_fa4_mixed_bf16_nvfp4")
+                einsum_mixed_p = _sym_ptr("sm120_launch_einsum_mixed_bf16_nvfp4")
+            tile_pub_p = tile_await_p = 0
+            if any(
+                d.op_kind in (SM120_GRAPH_OP_TILE_PUBLISH, SM120_GRAPH_OP_TILE_AWAIT_FOLD)
+                for d in self.op_descs
+            ):
+                from .sm120_ep_ipc import load_sm120_ep_ipc_lib
+                ep_lib = load_sm120_ep_ipc_lib()
+                tile_pub_p = int(ctypes.cast(ep_lib.sm120_tile_publish, ctypes.c_void_p).value or 0)
+                tile_await_p = int(ctypes.cast(ep_lib.sm120_tile_await_fold, ctypes.c_void_p).value or 0)
             fa4_tbl = Sm120Fa4FnTable(
-                fa4_bf16=_sym_ptr("sm120_launch_fa4_bf16"), fa4_fp8=_sym_ptr("sm120_launch_fa4_fp8"),
-                fa4_fp8_full=_sym_ptr("sm120_launch_fa4_fp8_full"), fa4_i8=_sym_ptr("sm120_launch_fa4_i8"),
-                fa4_mixed_nvfp4=_sym_ptr("sm120_launch_fa4_mixed_bf16_nvfp4"), einsum_mixed_nvfp4=_sym_ptr("sm120_launch_einsum_mixed_bf16_nvfp4"),
+                fa4_bf16=fa4_bf16_p, fa4_fp8=fa4_fp8_p, fa4_fp8_full=fa4_fp8_full_p,
+                fa4_i8=fa4_i8_p, fa4_mixed_nvfp4=fa4_mixed_p, einsum_mixed_nvfp4=einsum_mixed_p,
+                tile_publish=tile_pub_p, tile_await_fold=tile_await_p,
             )
 
         n_ops = len(self.op_descs)

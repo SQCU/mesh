@@ -582,9 +582,11 @@ def _bind_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.sm120_ep_ipc_dispatch_wait_decode_had6_pk.restype = c_rc
 
-    # Parity kernels added for AS5 <-> SM120 unification (guarded for backward compatibility with older .so builds)
+    # Orthogonal 2-primitive tile-transport API + AS5 <-> SM120 parity kernels
     c_u32 = ctypes.c_uint32
     _optional_sigs = {
+        "sm120_tile_publish": [c_vp, c_vp],
+        "sm120_tile_await_fold": [c_vp, c_vp],
         "sm120_fwht64_antithetic_pack_bf16": [c_vp, c_vp, c_i64, c_i64, c_u32, c_vp],
         "sm120_sel2_had_int4_encode": [c_vp, c_vp, c_vp, c_vp, c_i64, c_i64, c_u32, c_vp],
         "sm120_sel2_had_int6_encode": [c_vp, c_vp, c_vp, c_vp, c_i64, c_i64, c_u32, c_vp],
@@ -601,6 +603,61 @@ def _bind_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
             fn.argtypes = argtypes
             fn.restype = c_rc
     return lib
+
+
+class Sm120TilePublishDesc(ctypes.Structure):
+    """POD descriptor for ``sm120_tile_publish`` (WireCodec x IndexMap x Aux x VirtualChannel)."""
+
+    _fields_ = [
+        ("src", ctypes.c_void_p),
+        ("local_dst", ctypes.c_void_p),
+        ("peer_dst", ctypes.c_void_p),
+        ("num_rows", ctypes.c_int64),
+        ("row_elems", ctypes.c_int64),
+        ("wire_codec", ctypes.c_int32),
+        ("index_mode", ctypes.c_int32),
+        ("row_indices", ctypes.c_void_p),
+        ("dev_row_count", ctypes.c_void_p),
+        ("peer_count_dst", ctypes.c_void_p),
+        ("src_row_limit", ctypes.c_int64),
+        ("num_aux", ctypes.c_int32),
+        ("aux_src", ctypes.c_void_p * 3),
+        ("aux_local_dst", ctypes.c_void_p * 3),
+        ("aux_peer_dst", ctypes.c_void_p * 3),
+        ("aux_row_bytes", ctypes.c_int64 * 3),
+        ("vc_id", ctypes.c_int32),
+        ("dev_seq", ctypes.c_void_p),
+        ("dev_done", ctypes.c_void_p),
+        ("peer_flag", ctypes.c_void_p),
+    ]
+
+
+class Sm120TileAwaitFoldDesc(ctypes.Structure):
+    """POD descriptor for ``sm120_tile_await_fold`` (VirtualChannel x WireCodec x IndexMap x MonoidOp)."""
+
+    _fields_ = [
+        ("out", ctypes.c_void_p),
+        ("local_src", ctypes.c_void_p),
+        ("peer_src", ctypes.c_void_p),
+        ("local_aux", ctypes.c_void_p),
+        ("peer_aux", ctypes.c_void_p),
+        ("out_aux", ctypes.c_void_p),
+        ("row_indices", ctypes.c_void_p),
+        ("num_rows", ctypes.c_int64),
+        ("row_elems", ctypes.c_int64),
+        ("wire_codec", ctypes.c_int32),
+        ("index_mode", ctypes.c_int32),
+        ("monoid_op", ctypes.c_int32),
+        ("flags", ctypes.c_int32),
+        ("vc_id", ctypes.c_int32),
+        ("local_flag", ctypes.c_void_p),
+        ("dev_seq", ctypes.c_void_p),
+    ]
+
+
+SM120_TILE_CODEC_RAW_U8, SM120_TILE_CODEC_BF16, SM120_TILE_CODEC_HAD8, SM120_TILE_CODEC_HAD6_PK = 0, 1, 2, 3
+SM120_TILE_IDX_CONTIG, SM120_TILE_IDX_GATHER, SM120_TILE_IDX_SCATTER = 0, 1, 2
+SM120_TILE_MONOID_OVERWRITE, SM120_TILE_MONOID_C0_ADD, SM120_TILE_MONOID_C1_ONLINE_SOFTMAX, SM120_TILE_MONOID_C2_AFFINE_SCAN = 0, 1, 2, 3
 
 
 def load_sm120_ep_ipc_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:

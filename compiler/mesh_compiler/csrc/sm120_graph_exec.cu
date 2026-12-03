@@ -84,6 +84,8 @@ typedef int (*Sm120EinsumMixedNvfp4Fn)(
     int bm_req, int bn_req, int stages_req, int split_k_req, int exec_flags,
     void* scratch_ptr, int64_t scratch_bytes, void* stream);
 
+typedef int (*Sm120TileTransportFn)(const void* desc_ptr, void* stream);
+
 struct Sm120Fa4FnTable {
     Sm120Fa4Bf16Fn fa4_bf16;
     Sm120Fa4QuantFn fa4_fp8;
@@ -91,6 +93,50 @@ struct Sm120Fa4FnTable {
     Sm120Fa4QuantFn fa4_i8;
     Sm120Fa4MixedNvfp4Fn fa4_mixed_nvfp4;
     Sm120EinsumMixedNvfp4Fn einsum_mixed_nvfp4;
+    Sm120TileTransportFn tile_publish;
+    Sm120TileTransportFn tile_await_fold;
+};
+
+struct Sm120TilePublishDesc {
+    const void* src;
+    void* local_dst;
+    void* peer_dst;
+    int64_t num_rows;
+    int64_t row_elems;
+    int32_t wire_codec;
+    int32_t index_mode;
+    const void* row_indices;
+    const void* dev_row_count;
+    void* peer_count_dst;
+    int64_t src_row_limit;
+    int32_t num_aux;
+    const void* aux_src[3];
+    void* aux_local_dst[3];
+    void* aux_peer_dst[3];
+    int64_t aux_row_bytes[3];
+    int32_t vc_id;
+    const void* dev_seq;
+    void* dev_done;
+    void* peer_flag;
+};
+
+struct Sm120TileAwaitFoldDesc {
+    void* out;
+    const void* local_src;
+    const void* peer_src;
+    const void* local_aux;
+    const void* peer_aux;
+    void* out_aux;
+    const void* row_indices;
+    int64_t num_rows;
+    int64_t row_elems;
+    int32_t wire_codec;
+    int32_t index_mode;
+    int32_t monoid_op;
+    int32_t flags;
+    int32_t vc_id;
+    const void* local_flag;
+    void* dev_seq;
 };
 
 enum Sm120GraphOpKind : int32_t {
@@ -101,6 +147,7 @@ enum Sm120GraphOpKind : int32_t {
     SM120_GRAPH_OP_FA4_BF16 = 13, SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD = 14, SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD = 15,
     SM120_GRAPH_OP_OPT_ADAMW = 16, SM120_GRAPH_OP_OPT_MUON_NS = 17, SM120_GRAPH_OP_EINSUM_FP8 = 18,
     SM120_GRAPH_OP_PACK_DOMAIN = 19, SM120_GRAPH_OP_FA4_TYPED = 20, SM120_GRAPH_OP_EINSUM_MIXED_NVFP4 = 21,
+    SM120_GRAPH_OP_TILE_PUBLISH = 22, SM120_GRAPH_OP_TILE_AWAIT_FOLD = 23,
 };
 
 enum Sm120EwSubOp : int32_t {
@@ -427,39 +474,27 @@ __global__ void sm120_transpose_typed_kernel(const T* __restrict__ src, T* __res
     }
 }
 
-template <int MODE>  // 0=row_fp8, 2=row_i8
-__global__ void sm120_pack_row_kernel(const __nv_bfloat16* __restrict__ src, uint8_t* __restrict__ dst, float* __restrict__ sc_out, int64_t rows, int64_t K) {
-    const int64_t r = (static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
-    if (r >= rows) return;
-    const int lane = threadIdx.x & 31;
-    const __nv_bfloat16* rp = src + r * K;
-    float am = 0.0f;
-    for (int64_t c = lane; c < K; c += 32) am = fmaxf(am, fabsf(__bfloat162float(rp[c])));
-    const float qmax = (MODE == 0) ? 448.0f : 127.0f;
-    const float sc = fmaxf(warp_max_f32(am), 1e-8f) / qmax, inv = 1.0f / sc;
-    if (lane == 0) sc_out[r] = sc;
-    uint8_t* dp = dst + r * K;
-    for (int64_t c = lane; c < K; c += 32) {
-        const float v = __bfloat162float(rp[c]) * inv;
-        if constexpr (MODE == 0) dp[c] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(v, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
-        else dp[c] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(rintf(fminf(fmaxf(v, -127.0f), 127.0f)))));
-    }
-}
+// Orthogonal Quantization Atom Trait (eliminates FP8 vs INT8 & fused vs unfused pack splatter)
+template <int MODE>
+struct PackAtomTrait;
 
-__global__ void sm120_pack_col_vt_fp8_kernel(const __nv_bfloat16* __restrict__ v, uint8_t* __restrict__ vt, float* __restrict__ sv, int64_t batch, int64_t S, int64_t D) {
-    const int64_t bd = (static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
-    if (bd >= batch * D) return;
-    const int64_t b = bd / D, d = bd % D;
-    const int lane = threadIdx.x & 31;
-    const __nv_bfloat16* vb = v + b * S * D + d;
-    float am = 0.0f;
-    for (int64_t s = lane; s < S; s += 32) am = fmaxf(am, fabsf(__bfloat162float(vb[s * D])));
-    const float sc = fmaxf(warp_max_f32(am), 1e-8f) / 448.0f, inv = 1.0f / sc;
-    if (lane == 0) sv[bd] = sc;
-    uint8_t* dp = vt + bd * S;
-    for (int64_t s = lane; s < S; s += 32)
-        dp[s] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(__bfloat162float(vb[s * D]) * inv, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
-}
+template <>
+struct PackAtomTrait<0> {  // FP8 E4M3
+    static constexpr float kQMax = 448.0f;
+    static __device__ __forceinline__ uint8_t quant(float v) {
+        return static_cast<uint8_t>(__nv_cvt_float_to_fp8(
+            fminf(fmaxf(v, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
+    }
+};
+
+template <>
+struct PackAtomTrait<2> {  // INT8
+    static constexpr float kQMax = 127.0f;
+    static __device__ __forceinline__ uint8_t quant(float v) {
+        return static_cast<uint8_t>(static_cast<int8_t>(
+            static_cast<int>(rintf(fminf(fmaxf(v, -127.0f), 127.0f)))));
+    }
+};
 
 __device__ __forceinline__ float compute_row_inv_rms_256(const __nv_bfloat16* row_ptr, int64_t K_raw, float eps) {
     float ss = 0.0f;
@@ -490,37 +525,63 @@ __device__ __forceinline__ float eval_pack_val(
     return ((flags & 4) ? silu_f32(g) : gelu_tanh_f32(g)) * u;
 }
 
-template <int MODE>  // 0=row_fp8, 2=row_i8 (fused producer / perm / K_raw pad, 1 block/row)
-__global__ void sm120_pack_row_fused_kernel(
+// Unified Row Pack Combinator: PackAtomTrait<MODE>(eval_pack_val<FUSED>(src))
+template <int MODE, bool FUSED>
+__global__ void sm120_pack_row_op_kernel(
     const __nv_bfloat16* __restrict__ src0, const void* __restrict__ src1, const int32_t* __restrict__ perm,
     uint8_t* __restrict__ dst, float* __restrict__ sc_out,
     int64_t rows, int64_t K, int64_t K_raw, int32_t flags, float eps) {
-    const int64_t r = blockIdx.x;
-    if (r >= rows) return;
-    const int32_t prod_mode = flags & 3;
-    const float inv_rms = (prod_mode == 1) ? compute_row_inv_rms_256(src0 + r * K_raw, K_raw, eps) : 1.0f;
+    using Atom = PackAtomTrait<MODE>;
+    if constexpr (!FUSED) {
+        const int64_t r = (static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+        if (r >= rows) return;
+        const int lane = threadIdx.x & 31;
+        const __nv_bfloat16* rp = src0 + r * K;
+        float am = 0.0f;
+        for (int64_t c = lane; c < K; c += 32) am = fmaxf(am, fabsf(__bfloat162float(rp[c])));
+        const float sc = fmaxf(warp_max_f32(am), 1e-8f) / Atom::kQMax, inv = 1.0f / sc;
+        if (lane == 0) sc_out[r] = sc;
+        uint8_t* dp = dst + r * K;
+        for (int64_t c = lane; c < K; c += 32) dp[c] = Atom::quant(__bfloat162float(rp[c]) * inv);
+    } else {
+        const int64_t r = blockIdx.x;
+        if (r >= rows) return;
+        const int32_t prod_mode = flags & 3;
+        const float inv_rms = (prod_mode == 1) ? compute_row_inv_rms_256(src0 + r * K_raw, K_raw, eps) : 1.0f;
+        float am = 0.0f;
+        for (int64_t c = threadIdx.x; c < K_raw; c += blockDim.x)
+            am = fmaxf(am, fabsf(eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms)));
+        am = warp_max_f32(am);
+        __shared__ float sm[8];
+        if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = am;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float bm = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) bm = fmaxf(bm, sm[w]);
+            sm[0] = fmaxf(bm, 1e-8f) / Atom::kQMax;
+            sc_out[r] = sm[0];
+        }
+        __syncthreads();
+        const float inv = 1.0f / sm[0];
+        uint8_t* dp = dst + r * K;
+        for (int64_t c = threadIdx.x; c < K; c += blockDim.x)
+            dp[c] = Atom::quant(eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms) * inv);
+    }
+}
+
+__global__ void sm120_pack_col_vt_fp8_kernel(const __nv_bfloat16* __restrict__ v, uint8_t* __restrict__ vt, float* __restrict__ sv, int64_t batch, int64_t S, int64_t D) {
+    const int64_t bd = (static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (bd >= batch * D) return;
+    const int64_t b = bd / D, d = bd % D;
+    const int lane = threadIdx.x & 31;
+    const __nv_bfloat16* vb = v + b * S * D + d;
     float am = 0.0f;
-    for (int64_t c = threadIdx.x; c < K_raw; c += blockDim.x)
-        am = fmaxf(am, fabsf(eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms)));
-    am = warp_max_f32(am);
-    __shared__ float sm[8];
-    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = am;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float bm = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) bm = fmaxf(bm, sm[w]);
-        sm[0] = fmaxf(bm, 1e-8f) / ((MODE == 0) ? 448.0f : 127.0f);
-        sc_out[r] = sm[0];
-    }
-    __syncthreads();
-    const float inv = 1.0f / sm[0];
-    uint8_t* dp = dst + r * K;
-    for (int64_t c = threadIdx.x; c < K; c += blockDim.x) {
-        const float v = eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms) * inv;
-        if constexpr (MODE == 0) dp[c] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(v, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
-        else dp[c] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(rintf(fminf(fmaxf(v, -127.0f), 127.0f)))));
-    }
+    for (int64_t s = lane; s < S; s += 32) am = fmaxf(am, fabsf(__bfloat162float(vb[s * D])));
+    const float sc = fmaxf(warp_max_f32(am), 1e-8f) / 448.0f, inv = 1.0f / sc;
+    if (lane == 0) sv[bd] = sc;
+    uint8_t* dp = vt + bd * S;
+    for (int64_t s = lane; s < S; s += 32) dp[s] = PackAtomTrait<0>::quant(__bfloat162float(vb[s * D]) * inv);
 }
 
 __global__ void sm120_pack_mixed_bf16_nvfp4_kernel(
@@ -546,7 +607,7 @@ __global__ void sm120_pack_mixed_bf16_nvfp4_kernel(
             vals[j] = eval_pack_val(prod_mode, flags, src0, src1, perm, r, c0 + j, K_raw, inv_rms);
             am = fmaxf(am, fabsf(vals[j]));
         }
-        const uint8_t sf_u8 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(am / 6.0f, 1e-8f), 448.0f), __NV_SATFINITE, __NV_E4M3));
+        const uint8_t sf_u8 = PackAtomTrait<0>::quant(fmaxf(am / 6.0f, 1e-8f));
         __nv_fp8_e4m3 sf_e; sf_e.__x = sf_u8;
         const float inv = 1.0f / fmaxf(static_cast<float>(sf_e), 1e-8f);
         sp[blk] = sf_u8;
@@ -556,16 +617,24 @@ __global__ void sm120_pack_mixed_bf16_nvfp4_kernel(
     }
 }
 
-__global__ void sm120_pack_tensor_fp8_fused_amax_kernel(
+// Unified Tensor-FP8 Amax & Quant Combinators (FUSED=true/false instead of 4 copy-pasted kernels)
+template <bool FUSED>
+__global__ void sm120_pack_tensor_fp8_amax_op_kernel(
     const __nv_bfloat16* __restrict__ src0, const void* __restrict__ src1, const int32_t* __restrict__ perm,
     float* __restrict__ sc_out, int64_t rows, int64_t K_raw, int32_t flags, float eps) {
-    const int64_t r = blockIdx.x;
-    if (r >= rows) return;
-    const int32_t prod_mode = flags & 3;
-    const float inv_rms = (prod_mode == 1) ? compute_row_inv_rms_256(src0 + r * K_raw, K_raw, eps) : 1.0f;
     float am = 0.0f;
-    for (int64_t c = threadIdx.x; c < K_raw; c += blockDim.x)
-        am = fmaxf(am, fabsf(eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms)));
+    if constexpr (FUSED) {
+        const int64_t r = blockIdx.x;
+        if (r >= rows) return;
+        const int32_t prod_mode = flags & 3;
+        const float inv_rms = (prod_mode == 1) ? compute_row_inv_rms_256(src0 + r * K_raw, K_raw, eps) : 1.0f;
+        for (int64_t c = threadIdx.x; c < K_raw; c += blockDim.x)
+            am = fmaxf(am, fabsf(eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms)));
+    } else {
+        const int64_t numel = rows * K_raw;
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x)
+            am = fmaxf(am, fabsf(__bfloat162float(src0[i])));
+    }
     am = warp_max_f32(am);
     __shared__ float sm[8];
     if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = am;
@@ -578,42 +647,25 @@ __global__ void sm120_pack_tensor_fp8_fused_amax_kernel(
     }
 }
 
-__global__ void sm120_pack_tensor_fp8_fused_quant_kernel(
+template <bool FUSED>
+__global__ void sm120_pack_tensor_fp8_quant_op_kernel(
     const __nv_bfloat16* __restrict__ src0, const void* __restrict__ src1, const int32_t* __restrict__ perm,
     uint8_t* __restrict__ dst, const float* __restrict__ sc_ptr,
     int64_t rows, int64_t K, int64_t K_raw, int32_t flags, float eps) {
-    const int64_t r = blockIdx.x;
-    if (r >= rows) return;
-    const int32_t prod_mode = flags & 3;
-    const float inv_rms = (prod_mode == 1) ? compute_row_inv_rms_256(src0 + r * K_raw, K_raw, eps) : 1.0f;
     const float inv = 1.0f / fmaxf(*sc_ptr, 1e-12f);
-    uint8_t* dp = dst + r * K;
-    for (int64_t c = threadIdx.x; c < K; c += blockDim.x) {
-        const float v = eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms) * inv;
-        dp[c] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(v, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
+    if constexpr (FUSED) {
+        const int64_t r = blockIdx.x;
+        if (r >= rows) return;
+        const int32_t prod_mode = flags & 3;
+        const float inv_rms = (prod_mode == 1) ? compute_row_inv_rms_256(src0 + r * K_raw, K_raw, eps) : 1.0f;
+        uint8_t* dp = dst + r * K;
+        for (int64_t c = threadIdx.x; c < K; c += blockDim.x)
+            dp[c] = PackAtomTrait<0>::quant(eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms) * inv);
+    } else {
+        const int64_t numel = rows * K;
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x)
+            dst[i] = PackAtomTrait<0>::quant(__bfloat162float(src0[i]) * inv);
     }
-}
-
-__global__ void sm120_pack_tensor_fp8_amax_kernel(const __nv_bfloat16* __restrict__ src, float* __restrict__ sc_out, int64_t numel) {
-    float am = 0.0f;
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x)
-        am = fmaxf(am, fabsf(__bfloat162float(src[i])));
-    am = warp_max_f32(am);
-    __shared__ float sm[8];
-    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = am;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float bm = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) bm = fmaxf(bm, sm[w]);
-        atomicMax(reinterpret_cast<int*>(sc_out), __float_as_int(fmaxf(bm, 1e-8f) / 448.0f));
-    }
-}
-
-__global__ void sm120_pack_tensor_fp8_quant_kernel(const __nv_bfloat16* __restrict__ src, uint8_t* __restrict__ dst, const float* __restrict__ sc_ptr, int64_t numel) {
-    const float inv = 1.0f / fmaxf(*sc_ptr, 1e-12f);
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x)
-        dst[i] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(__bfloat162float(src[i]) * inv, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
 }
 
 // Single-block fused amax + scale + quant for quant_tensor_fp8 (M <= 16 or rows*K <= 65536).
@@ -737,7 +789,7 @@ struct Sm120GraphPlan {
     cudaGraphExec_t graph_exec;
 };
 
-inline bool is_valid_graph_op_kind(int32_t k) { return k >= SM120_GRAPH_OP_LINEAR && k <= SM120_GRAPH_OP_EINSUM_MIXED_NVFP4; }
+inline bool is_valid_graph_op_kind(int32_t k) { return k >= SM120_GRAPH_OP_LINEAR && k <= SM120_GRAPH_OP_TILE_AWAIT_FOLD; }
 inline void* get_slot_ptr(const Sm120GraphPlan* p, int32_t s) { return (s >= 0 && s < p->num_slots) ? p->slot_ptrs[s] : nullptr; }
 
 inline int64_t estimate_fp8_splitk_scratch(
@@ -1017,12 +1069,12 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 const bool need_fused = (prod_mode != 0) || (perm != nullptr) || (K_raw != K);
                 if (pk == 0 || pk == 2) {
                     if (need_fused) {
-                        if (pk == 0) sm120_pack_row_fused_kernel<0><<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K, K_raw, op.flags, eps);
-                        else sm120_pack_row_fused_kernel<2><<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K, K_raw, op.flags, eps);
+                        if (pk == 0) sm120_pack_row_op_kernel<0, true><<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K, K_raw, op.flags, eps);
+                        else sm120_pack_row_op_kernel<2, true><<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K, K_raw, op.flags, eps);
                     } else {
                         const int blks = static_cast<int>((rows + 7) / 8);
-                        if (pk == 0) sm120_pack_row_kernel<0><<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K);
-                        else sm120_pack_row_kernel<2><<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K);
+                        if (pk == 0) sm120_pack_row_op_kernel<0, false><<<blks, 256, 0, st>>>(src, nullptr, nullptr, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K, K, 0, eps);
+                        else sm120_pack_row_op_kernel<2, false><<<blks, 256, 0, st>>>(src, nullptr, nullptr, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K, K, 0, eps);
                     }
                 } else if (pk == 1) {
                     sm120_pack_col_vt_fp8_kernel<<<static_cast<int>((batch * K + 7) / 8), 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), batch, seq, K);
@@ -1036,12 +1088,12 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                     } else {
                         cudaMemsetAsync(sc_p, 0, sizeof(float), st);
                         if (need_fused) {
-                            sm120_pack_tensor_fp8_fused_amax_kernel<<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, sc_p, rows, K_raw, op.flags, eps);
-                            sm120_pack_tensor_fp8_fused_quant_kernel<<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, dst_p, sc_p, rows, K, K_raw, op.flags, eps);
+                            sm120_pack_tensor_fp8_amax_op_kernel<true><<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, sc_p, rows, K_raw, op.flags, eps);
+                            sm120_pack_tensor_fp8_quant_op_kernel<true><<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, dst_p, sc_p, rows, K, K_raw, op.flags, eps);
                         } else {
                             const int64_t tot = rows * K; const int blks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(512, (tot + 255) / 256)));
-                            sm120_pack_tensor_fp8_amax_kernel<<<blks, 256, 0, st>>>(src, sc_p, tot);
-                            sm120_pack_tensor_fp8_quant_kernel<<<blks, 256, 0, st>>>(src, dst_p, sc_p, tot);
+                            sm120_pack_tensor_fp8_amax_op_kernel<false><<<blks, 256, 0, st>>>(src, nullptr, nullptr, sc_p, rows, K, 0, eps);
+                            sm120_pack_tensor_fp8_quant_op_kernel<false><<<blks, 256, 0, st>>>(src, nullptr, nullptr, dst_p, sc_p, rows, K, K, 0, eps);
                         }
                     }
                 } else return static_cast<int>(cudaErrorInvalidValue);
@@ -1124,6 +1176,52 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 }
                 break;
             }
+            case SM120_GRAPH_OP_TILE_PUBLISH: {
+                if (!p->fa4_tbl.tile_publish) return static_cast<int>(cudaErrorInvalidValue);
+                Sm120TilePublishDesc d{};
+                d.src = sp(op.in_slots[0]);
+                d.local_dst = sp(op.out_slots[0]);
+                d.peer_dst = sp(op.out_slots[1]);
+                d.row_indices = sp(op.in_slots[1]);
+                d.dev_row_count = sp(op.in_slots[2]);
+                d.dev_seq = sp(op.in_slots[3]);
+                d.dev_done = sp(op.in_slots[4]);
+                d.peer_flag = sp(op.out_slots[2]);
+                d.aux_src[0] = sp(op.in_slots[5]);
+                d.aux_peer_dst[0] = sp(op.out_slots[3]);
+                d.num_rows = op.u[0];
+                d.row_elems = op.u[1];
+                d.src_row_limit = op.u[2];
+                d.aux_row_bytes[0] = op.u[3];
+                d.num_aux = (d.aux_src[0] && d.aux_row_bytes[0] > 0) ? 1 : 0;
+                d.wire_codec = op.flags & 0xF;
+                d.index_mode = (op.flags >> 4) & 0xF;
+                d.vc_id = (op.flags >> 8) & 0xFF;
+                rc = p->fa4_tbl.tile_publish(&d, st_vp);
+                break;
+            }
+            case SM120_GRAPH_OP_TILE_AWAIT_FOLD: {
+                if (!p->fa4_tbl.tile_await_fold) return static_cast<int>(cudaErrorInvalidValue);
+                Sm120TileAwaitFoldDesc d{};
+                d.out = sp(op.out_slots[0]);
+                d.out_aux = sp(op.out_slots[1]);
+                d.local_src = sp(op.in_slots[0]);
+                d.peer_src = sp(op.in_slots[1]);
+                d.local_aux = sp(op.in_slots[2]);
+                d.peer_aux = sp(op.in_slots[3]);
+                d.row_indices = sp(op.in_slots[4]);
+                d.local_flag = sp(op.in_slots[5]);
+                d.dev_seq = sp(op.in_slots[6]);
+                d.num_rows = op.u[0];
+                d.row_elems = op.u[1];
+                d.wire_codec = op.flags & 0xF;
+                d.index_mode = (op.flags >> 4) & 0xF;
+                d.monoid_op = (op.flags >> 8) & 0xF;
+                d.vc_id = (op.flags >> 12) & 0xFF;
+                d.flags = (op.flags >> 20) & 0xF;
+                rc = p->fa4_tbl.tile_await_fold(&d, st_vp);
+                break;
+            }
             default: return static_cast<int>(cudaErrorInvalidValue);
         }
         if (rc != 0) return rc;
@@ -1162,7 +1260,7 @@ void* sm120_graph_create(
     for (int32_t i = 0; i < num_ops; ++i) {
         const Sm120OpDesc& op = ops[i];
         if (!is_valid_graph_op_kind(op.op_kind)) return nullptr;
-        if ((op.op_kind == SM120_GRAPH_OP_FA4_BF16 || op.op_kind == SM120_GRAPH_OP_FA4_TYPED || op.op_kind == SM120_GRAPH_OP_EINSUM_MIXED_NVFP4) && !fa4_bf16_fn) return nullptr;
+        if ((op.op_kind == SM120_GRAPH_OP_FA4_BF16 || op.op_kind == SM120_GRAPH_OP_FA4_TYPED || op.op_kind == SM120_GRAPH_OP_EINSUM_MIXED_NVFP4 || op.op_kind == SM120_GRAPH_OP_TILE_PUBLISH || op.op_kind == SM120_GRAPH_OP_TILE_AWAIT_FOLD) && !fa4_bf16_fn) return nullptr;
         for (int k = 0; k < 8; ++k) if (op.in_slots[k] >= num_slots || op.in_slots[k] < -1) return nullptr;
         for (int k = 0; k < 4; ++k) if (op.out_slots[k] >= num_slots || op.out_slots[k] < -1) return nullptr;
         if (op.op_kind == SM120_GRAPH_OP_LINEAR || op.op_kind == SM120_GRAPH_OP_EINSUM) {
