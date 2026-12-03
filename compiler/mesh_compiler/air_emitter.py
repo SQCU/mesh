@@ -5089,7 +5089,7 @@ exit:
         sz_o = f"@_qi8_sz_o_{uid}"
 
         n_q_blks = (Q_len + BQ - 1) // BQ
-        if sc.causal and sched.reverse_causal_waves and n_q_blks > 1:
+        if sc.causal and sched.reverse_causal_grid and n_q_blks > 1:
             q_blk_ir = f"  %q_blk = sub nuw i32 {n_q_blks - 1}, %gx_raw"
         else:
             q_blk_ir = "  %q_blk = add nuw i32 %gx_raw, 0"
