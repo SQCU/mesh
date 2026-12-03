@@ -1767,15 +1767,38 @@ def _evaluate_candidate_plan(
     )
     alu_tf = max(0.1, node.alu_f32_tflops)
     cap_tgs = max(1, node.total_cus * active_tgs)
-    pipe_eff = min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.90
-    active_warps = active_tgs * num_subgroups
-    occ_eff = min(1.0, 0.55 + 0.45 * min(1.0, active_warps / max(4.0, cu.max_warps_per_cu * 0.25)))
+    pipe_eff = min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92
+    intra_tg_ks4 = (
+        prog.kind == "gemm"
+        and exec_mode == "mma"
+        and bm == 32
+        and bn == 32
+        and num_subgroups == 4
+        and cu.usable_sram_bytes < 64 * 1024
+        and prog.k >= 256
+        and (prog.k % 64) == 0
+    )
+    if intra_tg_ks4:
+        split_factor = 4
 
     if prog.kind == "streaming_softmax":
         total_tgs = prog.batch * math.ceil(prog.m / bm) * split_factor
-        cu_util = min(1.0, total_tgs / max(1.0, node.total_cus))
-        waves = math.ceil(total_tgs / cap_tgs)
-        wave_eff = cu_util if total_tgs < node.total_cus else (0.25 + 0.75 * (total_tgs / max(1.0, waves * cap_tgs)))
+    else:
+        total_tgs = prog.batch * math.ceil(prog.m / bm) * math.ceil(prog.n / bn) * (1 if intra_tg_ks4 else split_factor)
+    cu_util = min(1.0, total_tgs / max(1.0, node.total_cus))
+    waves = math.ceil(total_tgs / cap_tgs)
+    if total_tgs < node.total_cus:
+        wave_eff = cu_util
+    elif waves == 1:
+        slots = math.ceil(total_tgs / node.total_cus) * node.total_cus
+        wave_eff = 0.25 + 0.75 * (total_tgs / max(1.0, float(slots)))
+    else:
+        wave_eff = 0.25 + 0.75 * (total_tgs / max(1.0, float(waves * cap_tgs)))
+    actual_tgs_per_cu = min(float(active_tgs), float(total_tgs) / max(1.0, float(node.total_cus)))
+    actual_warps = actual_tgs_per_cu * num_subgroups
+    occ_eff = min(1.0, 0.50 + 0.50 * min(1.0, actual_warps / max(4.0, cu.max_warps_per_cu * 0.25)))
+
+    if prog.kind == "streaming_softmax":
         meta = dict(prog.metadata)
         dk = int(meta.get("D_k", 128))
         dv = int(meta.get("D_v", 128))
@@ -1799,25 +1822,25 @@ def _evaluate_candidate_plan(
         ai = (2.0 * bm * bk * (dk + dv)) / max(1.0, bytes_tile)
         total_bytes = prog.batch * (prog.m * dk * q_bpe + prog.k * dk * k_bpe + prog.k * dv * v_bpe + prog.m * dv * 2.0)
     else:
-        total_tgs = prog.batch * math.ceil(prog.m / bm) * math.ceil(prog.n / bn) * split_factor
-        cu_util = min(1.0, total_tgs / max(1.0, node.total_cus))
-        waves = math.ceil(total_tgs / cap_tgs)
-        wave_eff = cu_util if total_tgs < node.total_cus else (0.25 + 0.75 * (total_tgs / max(1.0, waves * cap_tgs)))
         m_eff = prog.m if exec_mode == "gemv" else (math.ceil(prog.m / bm) * bm)
         n_eff = prog.n if exec_mode == "gemv" else (math.ceil(prog.n / bn) * bn)
         t_comp_us = 0.0
         total_ab_bytes = 0.0
         iter_strata = stratum_ops or (StratumMmaOp(0, 0, prog.k, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),)
         tiles_m = math.ceil(prog.m / bm)
+        tiles_n = math.ceil(prog.n / bn)
         l2_bytes = float(max(1, node.total_l2_bytes))
         w_bytes_total = sum(prog.n * int(sop.col_extent) * _ATOM_BPE.get(sop.rhs_atom, 2.0) for sop in iter_strata)
-        l2_hit = min(0.85, l2_bytes / max(1.0, w_bytes_total))
-        eff_w_passes = 1.0 + max(0, tiles_m - 1) * (1.0 - l2_hit)
+        a_bytes_total = sum(prog.m * int(sop.col_extent) * _ATOM_BPE.get(sop.lhs_atom, 2.0) for sop in iter_strata)
+        l2_hit_b = min(0.96, l2_bytes / max(1.0, w_bytes_total))
+        l2_hit_a = min(0.96, l2_bytes / max(1.0, a_bytes_total))
+        eff_w_passes = 1.0 + max(0, tiles_m - 1) * (1.0 - l2_hit_b)
+        eff_a_passes = 1.0 + max(0, tiles_n - 1) * (1.0 - l2_hit_a)
         for sop in iter_strata:
             ks = int(sop.col_extent)
             bpe_a = _ATOM_BPE.get(sop.lhs_atom, 2.0)
             bpe_b = _ATOM_BPE.get(sop.rhs_atom, 2.0)
-            total_ab_bytes += prog.batch * (prog.m * ks * bpe_a + prog.n * ks * bpe_b * eff_w_passes)
+            total_ab_bytes += prog.batch * (prog.m * ks * bpe_a * eff_a_passes + prog.n * ks * bpe_b * eff_w_passes)
             flops_s = 2.0 * prog.batch * m_eff * n_eff * ks
             raw_tf = alu_tf if (exec_mode == "gemv" or sop.mma_spec is None) else node.mma_tflops(sop.hw_operand)
             if exec_mode == "gemv" and sop.rhs_atom != TensorAtom.BF16:
@@ -1833,22 +1856,14 @@ def _evaluate_candidate_plan(
         ai = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * a_bpe + bn * bk * b_bpe)
         total_bytes = total_ab_bytes + prog.batch * prog.m * prog.n * 2.0
 
-    bw_util = cu_util if total_tgs < node.total_cus else min(1.0, 0.70 + 0.30 * occ_eff)
+    bw_util = wave_eff * min(1.0, 0.70 + 0.30 * occ_eff)
     eff_bw = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * bw_util)
     t_mem_us = (total_bytes / (eff_bw * 1e9)) * 1e6
-    intra_tg_ks4 = (
-        prog.kind == "gemm"
-        and exec_mode == "mma"
-        and bm == 32
-        and bn == 32
-        and num_subgroups == 4
-        and cu.usable_sram_bytes < 64 * 1024
-        and prog.k >= 256
-        and (prog.k % 256) == 0
-    )
     if intra_tg_ks4:
-        split_factor = 4
-        t_combine_us = 0.0
+        # Honest intra-TG Split-K combine cost: 4 SGs each flush 32x32 partials to TGEM + barrier + sum
+        # plus 2x lower L1/register operand reuse vs 64x64 when the GPU is already saturated.
+        tg_reduce_ops = float(total_tgs) * float(bm * bn * 4) * 4.0
+        t_combine_us = (tg_reduce_ops / (alu_tf * 1e12)) * 1e6 + 0.03 * max(t_comp_us, t_mem_us)
     else:
         t_combine_us = (
             (node.launch_alpha_us + (prog.batch * prog.m * prog.n * 4.0 * split_factor) / (eff_bw * 1e9) * 1e6)
@@ -1920,21 +1935,23 @@ def pass_select_pareto_tile_plans(
                                 candidates.append(p)
     else:
         if prog.kind == "gemm" and prog.batch == 1 and prog.m <= 64:
+            gemv_nsg = 8 if cu.usable_sram_bytes >= 64 * 1024 else 4
             for m_tile in sorted({min(prog.m, 4), min(prog.m, 8)}):
-                for bn_g in (4, 8):
+                for bn_g in ((8,) if cu.usable_sram_bytes >= 64 * 1024 else (4, 8)):
                     p_g = _evaluate_candidate_plan(
                         prog, node, bm=m_tile, bn=bn_g, bk=min(prog.k, 128),
-                        stages=1, num_subgroups=4, q_in_regs=False, split_override=1, exec_mode="gemv",
+                        stages=1, num_subgroups=gemv_nsg, q_in_regs=False, split_override=1, exec_mode="gemv",
                     )
                     if p_g is not None:
                         candidates.append(p_g)
                     p_gsk = _evaluate_candidate_plan(
                         prog, node, bm=m_tile, bn=bn_g, bk=min(prog.k, 128),
-                        stages=1, num_subgroups=4, q_in_regs=False, exec_mode="gemv",
+                        stages=1, num_subgroups=gemv_nsg, q_in_regs=False, exec_mode="gemv",
                     )
                     if p_gsk is not None and p_gsk.split_factor > 1:
                         candidates.append(p_gsk)
 
+        min_cta_mn = 64 if cu.usable_sram_bytes >= 64 * 1024 else 32
         mma_shapes = (
             (32, 32, 64, 2, 1),
             (32, 32, 64, 2, 4),
@@ -1950,6 +1967,8 @@ def pass_select_pareto_tile_plans(
             (128, 128, 128, 3, 8),
         )
         for bm, bn, bk, stages, nsg in mma_shapes:
+            if bm < min_cta_mn or bn < min_cta_mn:
+                continue
             p = _evaluate_candidate_plan(
                 prog, node, bm=bm, bn=bn, bk=bk,
                 stages=stages, num_subgroups=nsg, q_in_regs=False, exec_mode="mma",

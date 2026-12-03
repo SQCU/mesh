@@ -4,8 +4,8 @@
 
 All native SM120 kernels, ctypes bindings, static ``ScopedWorkspacePlan`` scratch
 management, autograd wrappers, custom ops (``vllm_sasser::*`` / ``mesh::*``), and
-unified 4-contract IR lowering live in ``mesh_compiler.sm120_einsum_backend``
-(backed by ``libsm120_einsum_ops.so`` and ``libsm120_einsum_fa4.so``).
+unified 4-contract IR lowering live in ``mesh_compiler.sm120_backend``
+(backed by ``libsm120_contract_ops.so`` and ``libsm120_fa4_ops.so``).
 
 This module re-exports every legacy ``sm120_draft_backend`` public symbol with
 identical signatures for downstream callers (e.g., ``vllm`` ``kvshare_attn_ops``,
@@ -14,7 +14,7 @@ identical signatures for downstream callers (e.g., ``vllm`` ``kvshare_attn_ops``
 
 from __future__ import annotations
 
-from .sm120_einsum_backend import (
+from .sm120_backend import (
     DRAFT_MASK_BLOCK_RECURRENT,
     DRAFT_MASK_CAUSAL,
     DRAFT_MASK_PARALLEL,

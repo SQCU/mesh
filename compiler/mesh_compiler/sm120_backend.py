@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unified Blackwell SM120 (sm_120a) Strictly-Library-Dtype Einsum, FA4, Draft & Optimizer Backend.
+"""Unified Blackwell SM120 (sm_120a) Strictly-Library-Dtype Contract, FA4, Draft & Optimizer Backend.
 
 Consumes the 4 generalized IR contracts from ``contract_ir.py``:
-  1. ``TensorContract``           -> ``libsm120_einsum_ops.so`` (3 roofline GEMM families:
+  1. ``TensorContract``           -> ``libsm120_contract_ops.so`` (3 roofline GEMM families:
                                      skinny Split-K, medium Split-K MMA, 128x128 3-stage BF16 &
                                      FP8_E4M3 MMA + native PO2-gauge BF16->FP8 + Polar-Express)
-                                     & ``libsm120_einsum_fa4.so`` (mixed BF16+NVFP4)
-  2. ``StreamingSoftmaxContract`` -> ``libsm120_einsum_fa4.so`` (dense FA4 BF16/Split-KV/FP8/INT8/NVFP4)
-                                     & ``libsm120_einsum_ops.so`` (indexed gather-GQA fwd/bwd)
-  3. ``ChunkedOnlineLSEContract`` -> ``libsm120_einsum_ops.so`` (3-stage 128x64 zero-[N,V] HBM top-K CE)
-  4. ``StateUpdateContract``      -> ``libsm120_einsum_ops.so`` (single-launch AdamW, Muon-NS,
+                                     & ``libsm120_fa4_ops.so`` (mixed BF16+NVFP4)
+  2. ``StreamingSoftmaxContract`` -> ``libsm120_fa4_ops.so`` (dense FA4 BF16/Split-KV/FP8/INT8/NVFP4)
+                                     & ``libsm120_contract_ops.so`` (indexed gather-GQA fwd/bwd)
+  3. ``ChunkedOnlineLSEContract`` -> ``libsm120_contract_ops.so`` (3-stage 128x64 zero-[N,V] HBM top-K CE)
+  4. ``StateUpdateContract``      -> ``libsm120_contract_ops.so`` (single-launch AdamW, Muon-NS,
                                      global grad-norm clip, Polyak EMA)
 
 Strictly canonical library dtypes only (BF16, FP8_E4M3 with DYNAMIC_PO2_GAUGE, INT8_SYM,
@@ -60,13 +60,13 @@ MG_OP_LM_HEAD_TOPK_CE_BWD, MG_OP_DRAFT_GATHER_GQA_BWD_CTX = _ir("MG_OP_LM_HEAD_T
 MG_OP_OPT_ADAMW, MG_OP_OPT_MUON_NS, MG_OP_AIR_KERNEL = _ir("MG_OP_OPT_ADAMW", 119), _ir("MG_OP_OPT_MUON_NS", 125), _ir("MG_OP_AIR_KERNEL", 128)
 
 (
-    SM120_GRAPH_OP_LINEAR, SM120_GRAPH_OP_EINSUM, SM120_GRAPH_OP_GATE_UP_ACT,
+    SM120_GRAPH_OP_LINEAR, SM120_GRAPH_OP_CONTRACT, SM120_GRAPH_OP_GATE_UP_ACT,
     SM120_GRAPH_OP_RMS_NORM, SM120_GRAPH_OP_CROSSING_SUM_NORM, SM120_GRAPH_OP_HEAD_NORM_ROPE,
     SM120_GRAPH_OP_ELEMENTWISE, SM120_GRAPH_OP_EMBEDDING, SM120_GRAPH_OP_GATHER_ROWS,
     SM120_GRAPH_OP_CONCAT, SM120_GRAPH_OP_TRANSPOSE, SM120_GRAPH_OP_ZERO_F32,
     SM120_GRAPH_OP_FA4_BF16, SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD, SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD,
-    SM120_GRAPH_OP_OPT_ADAMW, SM120_GRAPH_OP_OPT_MUON_NS, SM120_GRAPH_OP_EINSUM_FP8,
-    SM120_GRAPH_OP_PACK_DOMAIN, SM120_GRAPH_OP_FA4_TYPED, SM120_GRAPH_OP_EINSUM_MIXED_NVFP4,
+    SM120_GRAPH_OP_OPT_ADAMW, SM120_GRAPH_OP_OPT_MUON_NS, SM120_GRAPH_OP_CONTRACT_FP8,
+    SM120_GRAPH_OP_PACK_DOMAIN, SM120_GRAPH_OP_FA4_TYPED, SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4,
     SM120_GRAPH_OP_TILE_PUBLISH, SM120_GRAPH_OP_TILE_AWAIT_FOLD,
 ) = range(1, 24)
 
@@ -80,7 +80,7 @@ class Sm120Fa4FnTable(ctypes.Structure):
         ("fa4_fp8_full", ctypes.c_void_p),
         ("fa4_i8", ctypes.c_void_p),
         ("fa4_mixed_nvfp4", ctypes.c_void_p),
-        ("einsum_mixed_nvfp4", ctypes.c_void_p),
+        ("contract_mixed_nvfp4", ctypes.c_void_p),
         ("tile_publish", ctypes.c_void_p),
         ("tile_await_fold", ctypes.c_void_p),
     ]
@@ -126,8 +126,8 @@ _ARENA_ALIGN_BYTES: int = 256
 _ADAMW_BLOCK_ELEMS: int = 4096
 
 _CSRC_DIR = Path(__file__).resolve().parent / "csrc"
-_FA4_CU_PATH = _CSRC_DIR / "sm120_einsum_fa4.cu"
-_OPS_CU_PATH = _CSRC_DIR / "sm120_einsum_ops.cu"
+_FA4_CU_PATH = _CSRC_DIR / "sm120_fa4_ops.cu"
+_OPS_CU_PATH = _CSRC_DIR / "sm120_contract_ops.cu"
 _GRAPH_EXEC_CU_PATH = _CSRC_DIR / "sm120_graph_exec.cu"
 _CACHE_DIR = Path.home() / ".cache" / "mesh" / "sm120"
 
@@ -180,7 +180,7 @@ def _resolve_gencode_flag(arch: str) -> str:
 
 
 # ============================================================================
-# Native Libraries: libsm120_einsum_fa4.so & libsm120_einsum_ops.so
+# Native Libraries: libsm120_fa4_ops.so & libsm120_contract_ops.so
 # ============================================================================
 
 
@@ -245,23 +245,23 @@ def _bind_fa4_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
         "sm120_launch_fa4_fp8_full": ([vp] * 7 + [ci] * 4 + [cf, ci, ci, vp], ci),
         "sm120_launch_fa4_i8": ([vp] * 6 + [ci] * 5 + [cip] + [i64p] * 4 + [i64] * 4 + [cf, ci, ci, vp], ci),
         "sm120_launch_fa4_mixed_bf16_nvfp4": ([vp] * 8 + [ci] * 6 + [cf, ci, ci, vp], ci),
-        "sm120_launch_einsum_mixed_bf16_nvfp4": ([vp] * 7 + [ci] * 4 + [cf, cf] + [ci] * 6 + [vp, i64, vp], ci),
+        "sm120_launch_contract_mixed_bf16_nvfp4": ([vp] * 7 + [ci] * 4 + [cf, cf] + [ci] * 6 + [vp, i64, vp], ci),
     })
 
 
 def _bind_ops_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
     vp, ci, i32, i64, cf = ctypes.c_void_p, ctypes.c_int, ctypes.c_int32, ctypes.c_int64, ctypes.c_float
     return _bind_symbols(lib, {
-        "sm120_einsum_gemm_scratch_bytes": ([i32] * 7, i64),
+        "sm120_contract_gemm_scratch_bytes": ([i32] * 7, i64),
         "sm120_muon_ns_scratch_bytes": ([i32, i32], i64),
         "sm120_lm_head_topk_ce_bwd_scratch_bytes": ([i32, i32, i32], i64),
         "sm120_draft_gather_gqa_bwd_scratch_bytes": ([i32, i32, i32, i32], i64),
-        "sm120_einsum_gemm_bf16": ([vp] * 4 + [i32] * 4 + [i64] * 8 + [i32] * 3 + [cf] * 3 + [i32, vp], ci),
-        "sm120_einsum_gemm_bf16_ex": ([vp] * 4 + [i32] * 4 + [i64] * 8 + [i32] * 3 + [cf] * 3 + [i32, vp, i64, vp], ci),
-        "sm120_einsum_gemm_fp8_e4m3": ([vp] * 6 + [i32] * 3 + [i64] * 4 + [i32, cf, cf, vp], ci),
-        "sm120_einsum_gemm_fp8_e4m3_ex": ([vp] * 6 + [i32] * 3 + [i64] * 4 + [i32, cf, cf, cf, i32, vp, i64, vp], ci),
-        "sm120_einsum_gemm_fp8_e4m3_way": ([vp] * 6 + [i32] * 3 + [i64] * 4 + [i32, i32, cf, cf, cf, i32, vp, i64, vp], ci),
-        "sm120_einsum_gemm_bf16_to_fp8_e4m3": ([vp] * 4 + [i32] * 3 + [i64] * 4 + [i32] * 3 + [cf] * 3 + [i32, vp], ci),
+        "sm120_contract_gemm_bf16": ([vp] * 4 + [i32] * 4 + [i64] * 8 + [i32] * 3 + [cf] * 3 + [i32, vp], ci),
+        "sm120_contract_gemm_bf16_ex": ([vp] * 4 + [i32] * 4 + [i64] * 8 + [i32] * 3 + [cf] * 3 + [i32, vp, i64, vp], ci),
+        "sm120_contract_gemm_fp8_e4m3": ([vp] * 6 + [i32] * 3 + [i64] * 4 + [i32, cf, cf, vp], ci),
+        "sm120_contract_gemm_fp8_e4m3_ex": ([vp] * 6 + [i32] * 3 + [i64] * 4 + [i32, cf, cf, cf, i32, vp, i64, vp], ci),
+        "sm120_contract_gemm_fp8_e4m3_way": ([vp] * 6 + [i32] * 3 + [i64] * 4 + [i32, i32, cf, cf, cf, i32, vp, i64, vp], ci),
+        "sm120_contract_gemm_bf16_to_fp8_e4m3": ([vp] * 4 + [i32] * 3 + [i64] * 4 + [i32] * 3 + [cf] * 3 + [i32, vp], ci),
         "sm120_polar_express_bf16": ([vp, vp, vp, i64, i32, i32, i32, vp, cf, i32, vp], ci),
         "sm120_fused_muon_ns_step_bf16": ([vp] * 5 + [i64, i32, i32, i32, vp] + [cf] * 6 + [i32] * 3 + [vp], ci),
         "sm120_fused_muon_ns_batched_bf16": ([vp] * 5 + [i32, vp, vp, i64, i32, vp] + [cf] * 6 + [i32] * 3 + [vp], ci),
@@ -282,28 +282,28 @@ def _bind_ops_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
     })
 
 
-def compile_sm120_einsum_fa4_lib(
+def compile_sm120_fa4_lib(
     output_path: str | Path | None = None,
     *, arch: str = "sm_120a", nvcc: str = "nvcc", maxrregcount: int = 168, force: bool = False,
 ) -> Path:
-    """Compile ``csrc/sm120_einsum_fa4.cu`` into ``libsm120_einsum_fa4.so``."""
+    """Compile ``csrc/sm120_fa4_ops.cu`` into ``libsm120_fa4_ops.so``."""
     return _build_cached_cuda_so(
-        (_FA4_CU_PATH,), "libsm120_einsum_fa4", f"{arch}:r{maxrregcount}",
+        (_FA4_CU_PATH,), "libsm120_fa4_ops", f"{arch}:r{maxrregcount}",
         output_path=output_path, arch=arch, nvcc=nvcc,
         extra_flags=(f"-maxrregcount={int(maxrregcount)}", "-lcuda"), force=force,
     )
 
 
-def load_sm120_einsum_lib(*, force_rebuild: bool = False, maxrregcount: int = 168) -> ctypes.CDLL:
-    """Compile (cached by source sha256) and dlopen ``libsm120_einsum_fa4.so``."""
+def load_sm120_fa4_lib(*, force_rebuild: bool = False, maxrregcount: int = 168) -> ctypes.CDLL:
+    """Compile (cached by source sha256) and dlopen ``libsm120_fa4_ops.so``."""
     global _FA4_LIB_CACHE
     if _FA4_LIB_CACHE is not None and not force_rebuild:
         return _FA4_LIB_CACHE
     with _LIB_LOCK:
         if _FA4_LIB_CACHE is not None and not force_rebuild:
             return _FA4_LIB_CACHE
-        env_lib = os.environ.get("SM120_EINSUM_FA4_LIB")
-        so_path = Path(env_lib) if (env_lib and not force_rebuild and Path(env_lib).is_file()) else compile_sm120_einsum_fa4_lib(maxrregcount=maxrregcount, force=force_rebuild)
+        env_lib = os.environ.get("SM120_FA4_OPS_LIB")
+        so_path = Path(env_lib) if (env_lib and not force_rebuild and Path(env_lib).is_file()) else compile_sm120_fa4_lib(maxrregcount=maxrregcount, force=force_rebuild)
         _FA4_LIB_CACHE = _bind_fa4_symbols(ctypes.CDLL(str(so_path)))
         return _FA4_LIB_CACHE
 
@@ -311,28 +311,28 @@ def load_sm120_einsum_lib(*, force_rebuild: bool = False, maxrregcount: int = 16
 def compile_sm120_ops_lib(
     output_path: str | Path | None = None, *, arch: str = "sm_120a", nvcc: str = "nvcc", force: bool = False,
 ) -> Path:
-    """Compile ``csrc/sm120_einsum_ops.cu`` + ``csrc/sm120_graph_exec.cu`` into ``libsm120_einsum_ops.so``."""
+    """Compile ``csrc/sm120_contract_ops.cu`` + ``csrc/sm120_graph_exec.cu`` into ``libsm120_contract_ops.so``."""
     return _build_cached_cuda_so(
-        (_OPS_CU_PATH, _GRAPH_EXEC_CU_PATH), "libsm120_einsum_ops", arch,
+        (_OPS_CU_PATH, _GRAPH_EXEC_CU_PATH), "libsm120_contract_ops", arch,
         output_path=output_path, arch=arch, nvcc=nvcc, extra_flags=("-lcuda",), force=force,
     )
 
 
 def _candidate_ops_lib_paths(lib_path: str | Path | None = None, arch: str = "sm_120a") -> tuple[Path, ...]:
     cands: list[Path] = [Path(lib_path)] if lib_path is not None else []
-    for k in ("SM120_EINSUM_OPS_LIB", "SM120_DRAFT_KERNELS_LIB"):
+    for k in ("SM120_CONTRACT_OPS_LIB", "SM120_DRAFT_KERNELS_LIB"):
         if v := os.environ.get(k):
             cands.append(Path(v))
     if _OPS_CU_PATH.is_file() and _GRAPH_EXEC_CU_PATH.is_file():
-        cands.append(_CACHE_DIR / f"libsm120_einsum_ops_{_sources_sha256((_OPS_CU_PATH, _GRAPH_EXEC_CU_PATH), arch)}.so")
-    cands.extend((_CSRC_DIR / "libsm120_einsum_ops.so", Path(__file__).resolve().parent / "libsm120_einsum_ops.so", Path("/usr/local/lib/libsm120_einsum_ops.so")))
+        cands.append(_CACHE_DIR / f"libsm120_contract_ops_{_sources_sha256((_OPS_CU_PATH, _GRAPH_EXEC_CU_PATH), arch)}.so")
+    cands.extend((_CSRC_DIR / "libsm120_contract_ops.so", Path(__file__).resolve().parent / "libsm120_contract_ops.so", Path("/usr/local/lib/libsm120_contract_ops.so")))
     return tuple(cands)
 
 
 def load_sm120_ops_lib(
     lib_path: str | Path | None = None, *, auto_compile: bool = True, force_rebuild: bool = False,
 ) -> ctypes.CDLL:
-    """Locate (or JIT-compile once) and dlopen ``libsm120_einsum_ops.so``."""
+    """Locate (or JIT-compile once) and dlopen ``libsm120_contract_ops.so``."""
     global _DEFAULT_OPS_LIB
     if lib_path is None and _DEFAULT_OPS_LIB is not None and not force_rebuild:
         return _DEFAULT_OPS_LIB
@@ -358,7 +358,7 @@ def load_sm120_ops_lib(
             if lib_path is None:
                 _DEFAULT_OPS_LIB = lib
             return lib
-    raise FileNotFoundError("Missing compiled SM120 ops library libsm120_einsum_ops.so; build with `compile_sm120_ops_lib()`.")
+    raise FileNotFoundError("Missing compiled SM120 ops library libsm120_contract_ops.so; build with `compile_sm120_ops_lib()`.")
 
 
 def is_sm120_ops_backend_available(device: Any = None) -> bool:
@@ -419,7 +419,7 @@ def estimate_muon_ns_scratch_bytes(rows: int, cols: int) -> int:
 class SM120DraftWorkspaceManager:
     """Per-scope static ``ScopedWorkspacePlan`` scratch owner (CUDA-graph-safe)."""
 
-    def __init__(self, scope_prefix: str = "sm120_einsum") -> None:
+    def __init__(self, scope_prefix: str = "sm120_contract") -> None:
         self._scope_prefix = scope_prefix
         self._owner = ScopedWorkspaceOwner()
         self._lock = threading.Lock()
@@ -478,7 +478,7 @@ class SM120DraftWorkspaceManager:
 
 
 SM120WorkspaceManager = SM120DraftWorkspaceManager
-_DEFAULT_WORKSPACE = SM120DraftWorkspaceManager("sm120_einsum_default")
+_DEFAULT_WORKSPACE = SM120DraftWorkspaceManager("sm120_contract_default")
 
 
 def get_default_draft_workspace() -> SM120DraftWorkspaceManager:
@@ -1620,7 +1620,7 @@ class CompiledSM120MeshGraph:
 
     Lowers ANY general ``torch.fx.GraphModule``, ``torch.export.ExportedProgram``, or
     ``MeshIRGraph`` ONCE into a flat C++ ``Sm120OpDesc[]`` schedule + static GPU arena
-    inside ``csrc/sm120_graph_exec.cu`` (linked in ``libsm120_einsum_ops.so``).
+    inside ``csrc/sm120_graph_exec.cu`` (linked in ``libsm120_contract_ops.so``).
     All emitted buffers/outputs are packed non-naive byte slabs / ``MultiDtypePackedBuffer``
     objects verified unconditionally by ``verify_no_naive_pytorch_dtype_emissions``.
     """
@@ -2174,7 +2174,7 @@ class CompiledSM120MeshGraph:
                     mix_flags = (act_k & 0xF) | (0x80 if is_gemv else 0)
                     max_scratch = max(max_scratch, _estimate_mixed_nvfp4_splitk_scratch(int(ec.M), int(ec.N), k_bf16, k_fp4, bm, bn, sk, is_gemv))
                     self._needs_fa4 = True
-                    descs.append(_make_op_desc(SM120_GRAPH_OP_EINSUM_MIXED_NVFP4, flags=mix_flags, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(6)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(ec.M), int(ec.N), k_bf16, k_fp4, bm, bn, sk, stages], f=[alpha, float(ec.epilogue.softcap)]))
+                    descs.append(_make_op_desc(SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4, flags=mix_flags, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(6)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(ec.M), int(ec.N), k_bf16, k_fp4, bm, bn, sk, stages], f=[alpha, float(ec.epilogue.softcap)]))
                 elif flav == "8@8_fp8" or (atom == TensorAtom.FP8_E4M3 and len(nd.inputs) >= 4):
                     lda, ldb, ldo = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m), int(ec.stride_b_n if ec.trans_b else ec.stride_b_k), int(ec.stride_o_m)
                     sym = 1 if (ec.sym_upper_mirror or ec.epilogue.sym_upper_mirror) else 0
@@ -2186,7 +2186,7 @@ class CompiledSM120MeshGraph:
                     has_hint = is_gemv or (0 <= way_hint <= 5)
                     fp8_flags = (sym << 2) | ((act_k & 0xF) << 4) | ((1 << 8) if has_hint else 0) | ((way_hint & 0xF) << 9) | ((1 << 13) if is_gemv else 0)
                     max_scratch = max(max_scratch, _estimate_fp8_splitk_scratch(int(ec.M), int(ec.N), int(ec.K), sym, way_hint, sk_hint, has_hint, is_gemv))
-                    descs.append(_make_op_desc(SM120_GRAPH_OP_EINSUM_FP8, flags=fp8_flags, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(4)] + [_ensure_slot(c_fp8)], out_slots=[_ensure_slot(nd.outputs[0])], u=[1, int(ec.M), int(ec.N), int(ec.K), lda, ldb, sk_hint if (has_hint or is_gemv) else ldo, ldo], f=[alpha, beta, float(ec.epilogue.softcap), 0.0]))
+                    descs.append(_make_op_desc(SM120_GRAPH_OP_CONTRACT_FP8, flags=fp8_flags, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(4)] + [_ensure_slot(c_fp8)], out_slots=[_ensure_slot(nd.outputs[0])], u=[1, int(ec.M), int(ec.N), int(ec.K), lda, ldb, sk_hint if (has_hint or is_gemv) else ldo, ldo], f=[alpha, beta, float(ec.epilogue.softcap), 0.0]))
                 else:
                     lda, ldb, ldo = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m), int(ec.stride_b_n if ec.trans_b else ec.stride_b_k), int(ec.stride_o_m)
                     c_nm = ec.accum_src if ec.accum_src else (nd.inputs[2] if len(nd.inputs) > 2 else None)
@@ -2200,7 +2200,7 @@ class CompiledSM120MeshGraph:
                         bo = int(ec.batch_strides_o[-1]) if ec.batch_strides_o else 0
                         aux_i64.extend([int(ec.batch_strides_a[-1]) if ec.batch_strides_a else 0, int(ec.batch_strides_b[-1]) if ec.batch_strides_b else 0, bo, bo])
                         flags |= (1 << 9) | (aoff << 12)
-                    descs.append(_make_op_desc(SM120_GRAPH_OP_EINSUM, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(c_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(ec.total_batch), int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldo, ldo], f=[alpha, beta, float(ec.epilogue.softcap), 0.0]))
+                    descs.append(_make_op_desc(SM120_GRAPH_OP_CONTRACT, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(c_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(ec.total_batch), int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldo, ldo], f=[alpha, beta, float(ec.epilogue.softcap), 0.0]))
 
             elif kind in (MG_OP_LINEAR, MG_OP_LINEAR_DX, MG_OP_LINEAR_DW, MG_OP_LINEAR_PUBLISH):
                 if kind == MG_OP_LINEAR_DW and int(nd.mg_dtype) == MG_DTYPE_F32:
@@ -2213,7 +2213,7 @@ class CompiledSM120MeshGraph:
                 act_k, softcap = int(attrs.get("act_kind", 0)), float(attrs.get("softcap", nd.f[0] if nd.f else 0.0))
                 flags = ta | (tb << 1) | (act_k << 4) | ((1 << 8) if has_1d_bias else 0)
                 out_sid = _ensure_slot(nd.outputs[0])
-                descs.append(_make_op_desc(SM120_GRAPH_OP_LINEAR if kind in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH) else SM120_GRAPH_OP_EINSUM, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(c_nm)], out_slots=[out_sid], u=[1, M, N, K, M if ta else K, K if tb else N, N, N], f=[1.0, 0.0 if (c_nm is None or has_1d_bias) else 1.0, softcap, 0.0]))
+                descs.append(_make_op_desc(SM120_GRAPH_OP_LINEAR if kind in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH) else SM120_GRAPH_OP_CONTRACT, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(c_nm)], out_slots=[out_sid], u=[1, M, N, K, M if ta else K, K if tb else N, N, N], f=[1.0, 0.0 if (c_nm is None or has_1d_bias) else 1.0, softcap, 0.0]))
                 if kind == MG_OP_LINEAR_PUBLISH and self.world_size > 1:
                     collective_bindings.append(
                         self._elaborate_collective_binding(
@@ -2401,16 +2401,16 @@ class CompiledSM120MeshGraph:
             d.op_kind in (SM120_GRAPH_OP_TILE_PUBLISH, SM120_GRAPH_OP_TILE_AWAIT_FOLD)
             for d in self.op_descs
         ):
-            fa4_bf16_p = fa4_fp8_p = fa4_fp8_full_p = fa4_i8_p = fa4_mixed_p = einsum_mixed_p = 0
+            fa4_bf16_p = fa4_fp8_p = fa4_fp8_full_p = fa4_i8_p = fa4_mixed_p = contract_mixed_p = 0
             if self._needs_fa4:
-                fa4_lib = load_sm120_einsum_lib()
+                fa4_lib = load_sm120_fa4_lib()
                 _sym_ptr = lambda sym: int(ctypes.cast(getattr(fa4_lib, sym), ctypes.c_void_p).value or 0)
                 fa4_bf16_p = _sym_ptr("sm120_launch_fa4_bf16")
                 fa4_fp8_p = _sym_ptr("sm120_launch_fa4_fp8")
                 fa4_fp8_full_p = _sym_ptr("sm120_launch_fa4_fp8_full")
                 fa4_i8_p = _sym_ptr("sm120_launch_fa4_i8")
                 fa4_mixed_p = _sym_ptr("sm120_launch_fa4_mixed_bf16_nvfp4")
-                einsum_mixed_p = _sym_ptr("sm120_launch_einsum_mixed_bf16_nvfp4")
+                contract_mixed_p = _sym_ptr("sm120_launch_contract_mixed_bf16_nvfp4")
             tile_pub_p = tile_await_p = 0
             if any(
                 d.op_kind in (SM120_GRAPH_OP_TILE_PUBLISH, SM120_GRAPH_OP_TILE_AWAIT_FOLD)
@@ -2422,7 +2422,7 @@ class CompiledSM120MeshGraph:
                 tile_await_p = int(ctypes.cast(ep_lib.sm120_tile_await_fold, ctypes.c_void_p).value or 0)
             fa4_tbl = Sm120Fa4FnTable(
                 fa4_bf16=fa4_bf16_p, fa4_fp8=fa4_fp8_p, fa4_fp8_full=fa4_fp8_full_p,
-                fa4_i8=fa4_i8_p, fa4_mixed_nvfp4=fa4_mixed_p, einsum_mixed_nvfp4=einsum_mixed_p,
+                fa4_i8=fa4_i8_p, fa4_mixed_nvfp4=fa4_mixed_p, contract_mixed_nvfp4=contract_mixed_p,
                 tile_publish=tile_pub_p, tile_await_fold=tile_await_p,
             )
 
@@ -2532,9 +2532,6 @@ class CompiledSM120MeshGraph:
         self.close()
 
 
-CompiledSM120EinsumGraph = CompiledSM120MeshGraph
-
-
 @dataclass
 class CompiledSM120DraftStep:
     """Zero-Triton SM120 compiled step for factorized draft serving & training."""
@@ -2596,7 +2593,7 @@ class CompiledSM120DraftStep:
 
 @dataclass
 class CompiledFactorizedDraftCUDA:
-    """SM120 compiled factorized draft step lowered via ``fx_cuda_sass`` + ``libsm120_einsum_ops.so``."""
+    """SM120 compiled factorized draft step lowered via ``fx_cuda_sass`` + ``libsm120_contract_ops.so``."""
 
     cfg: Any
     graph_module: torch.fx.GraphModule
@@ -2646,7 +2643,7 @@ def compile_factorized_draft_cuda(
     cfg: Any, ep: Any, *, compile_bwd: bool = True, weight_loader: Callable[[str], torch.Tensor] | None = None,
     config: Any = None, use_cuda_graph: bool = False, **kwargs: Any,
 ) -> CompiledFactorizedDraftCUDA:
-    """Compile an exported factorized draft ``ExportedProgram`` to SM120 SASS + ``libsm120_einsum_ops.so``."""
+    """Compile an exported factorized draft ``ExportedProgram`` to SM120 SASS + ``libsm120_contract_ops.so``."""
     _ = kwargs
     from .fx_cuda_sass import compile_fx_cuda_sass
     gm, report = compile_fx_cuda_sass(ep.graph_module, config=config)
@@ -2667,25 +2664,25 @@ __all__ = [
     "SM120_EW_RSUB_CONST", "SM120_EW_SCALE", "SM120_EW_SIGMOID", "SM120_EW_SILU", "SM120_EW_SILU_MUL",
     "SM120_EW_SOFTCAP", "SM120_EW_SUB", "SM120_EW_TANH",
     "SM120_GRAPH_OP_CONCAT", "SM120_GRAPH_OP_CROSSING_SUM_NORM", "SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD",
-    "SM120_GRAPH_OP_EINSUM", "SM120_GRAPH_OP_EINSUM_FP8", "SM120_GRAPH_OP_EINSUM_MIXED_NVFP4",
+    "SM120_GRAPH_OP_CONTRACT", "SM120_GRAPH_OP_CONTRACT_FP8", "SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4",
     "SM120_GRAPH_OP_ELEMENTWISE", "SM120_GRAPH_OP_EMBEDDING", "SM120_GRAPH_OP_FA4_BF16",
     "SM120_GRAPH_OP_FA4_TYPED", "SM120_GRAPH_OP_GATE_UP_ACT", "SM120_GRAPH_OP_GATHER_ROWS",
     "SM120_GRAPH_OP_HEAD_NORM_ROPE", "SM120_GRAPH_OP_LINEAR", "SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD",
     "SM120_GRAPH_OP_OPT_ADAMW", "SM120_GRAPH_OP_OPT_MUON_NS", "SM120_GRAPH_OP_PACK_DOMAIN",
     "SM120_GRAPH_OP_RMS_NORM", "SM120_GRAPH_OP_TRANSPOSE", "SM120_GRAPH_OP_ZERO_F32",
-    "CompiledFactorizedDraftCUDA", "CompiledSM120DraftStep", "CompiledSM120EinsumGraph", "CompiledSM120MeshGraph",
+    "CompiledFactorizedDraftCUDA", "CompiledSM120DraftStep", "CompiledSM120MeshGraph",
     "DraftGatherGQAAutograd", "LMHeadTopKCEAutograd",
     "SM120DraftWorkspaceManager", "SM120FusedAdamW", "SM120FusedMuonNS",
     "SM120PolarMuonOptimizer", "SM120WorkspaceManager", "Sm120Fa4FnTable", "Sm120OpDesc", "UnsupportedMeshIROpError",
     "compile_factorized_draft_cuda", "compile_sm120_draft_kernels_lib",
-    "compile_sm120_einsum_fa4_lib", "compile_sm120_ops_lib",
+    "compile_sm120_fa4_lib", "compile_sm120_ops_lib",
     "draft_gather_gqa", "draft_gather_gqa_bwd", "draft_gather_gqa_fwd",
     "estimate_draft_gqa_bwd_scratch_bytes", "estimate_draft_gqa_fwd_scratch_bytes",
     "estimate_lm_head_topk_ce_scratch_bytes", "estimate_muon_ns_scratch_bytes",
     "get_default_draft_workspace", "is_sm120_draft_backend_available", "is_sm120_ops_backend_available",
     "kvshare_gather_gqa_sm120_bwd", "kvshare_gather_gqa_sm120_fwd",
     "lm_head_topk_ce", "lm_head_topk_ce_bwd",
-    "load_sm120_draft_kernels_lib", "load_sm120_einsum_lib", "load_sm120_ops_lib",
+    "load_sm120_draft_kernels_lib", "load_sm120_fa4_lib", "load_sm120_ops_lib",
     "opt_adamw_step", "opt_muon_ns_step", "parse_draft_mask_mode", "polyak_ema_multi_step",
     "quantize_nvfp4_blk16", "quantize_per_channel_vt_fp8", "quantize_per_row_fp8", "quantize_per_row_i8",
     "sm120_fused_adamw", "sm120_gather_gqa_bwd", "sm120_gather_gqa_fwd",

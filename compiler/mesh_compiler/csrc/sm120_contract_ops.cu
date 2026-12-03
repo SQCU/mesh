@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Strictly-Library-Dtype Blackwell SM120 (sm_120a) Roofline Einsum, Gather-GQA,
+// Strictly-Library-Dtype Blackwell SM120 (sm_120a) Roofline Contraction, Gather-GQA,
 // Chunked Online-LSE CE, and Fused Optimizer Kernels.
 //
 // ZERO non-library FP16 compute: strictly canonical library atoms:
@@ -1746,10 +1746,10 @@ __global__ void sm120_polyak_ema_multi_bf16_kernel(
 
 }  // namespace
 // ============================================================================
-// C ABI Entrypoints (dlopen / ctypes from sm120_einsum_backend.py & sm120_graph_exec.cu)
+// C ABI Entrypoints (dlopen / ctypes from sm120_backend.py & sm120_graph_exec.cu)
 // ============================================================================
 extern "C" {
-int64_t sm120_einsum_gemm_scratch_bytes(int32_t batch, int32_t M, int32_t N, int32_t K, int32_t ta, int32_t tb, int32_t sym) {
+int64_t sm120_contract_gemm_scratch_bytes(int32_t batch, int32_t M, int32_t N, int32_t K, int32_t ta, int32_t tb, int32_t sym) {
     if (batch <= 0 || M <= 0 || N <= 0 || K <= 0) return 0;
     const GemmPlan plan = solve_bf16_gemm_plan(batch, M, N, K, ta, tb, sym, kMaxSplitKBytes);
     return (plan.split_k <= 1) ? 0 : align_up_i64(static_cast<int64_t>(batch) * plan.split_k * M * N * 4, kAlignBytes);
@@ -1769,7 +1769,7 @@ int64_t sm120_lm_head_topk_ce_bwd_scratch_bytes(int32_t N, int32_t D, int32_t V)
 int64_t sm120_draft_gather_gqa_bwd_scratch_bytes(int32_t nb, int32_t h_kv, int32_t blk, int32_t D) {
     return 2 * align_up_i64(static_cast<int64_t>(nb) * h_kv * blk * D * 4, kAlignBytes) + kAlignBytes;
 }
-int sm120_einsum_gemm_bf16_ex(
+int sm120_contract_gemm_bf16_ex(
     const void* A, const void* B, const void* C, void* O, int32_t batch, int32_t M, int32_t N, int32_t K,
     int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo, int64_t ba, int64_t bb, int64_t bc, int64_t bo,
     int32_t ta, int32_t tb, int32_t sym, float alpha, float beta, float softcap, int32_t act,
@@ -1835,13 +1835,13 @@ int sm120_einsum_gemm_bf16_ex(
     }
     return static_cast<int>(cudaGetLastError());
 }
-int sm120_einsum_gemm_bf16(
+int sm120_contract_gemm_bf16(
     const void* A, const void* B, const void* C, void* O, int32_t batch, int32_t M, int32_t N, int32_t K,
     int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo, int64_t ba, int64_t bb, int64_t bc, int64_t bo,
     int32_t ta, int32_t tb, int32_t sym, float alpha, float beta, float softcap, int32_t act, void* stream_ptr) {
-    return sm120_einsum_gemm_bf16_ex(A, B, C, O, batch, M, N, K, lda, ldb, ldc, ldo, ba, bb, bc, bo, ta, tb, sym, alpha, beta, softcap, act, nullptr, 0, stream_ptr);
+    return sm120_contract_gemm_bf16_ex(A, B, C, O, batch, M, N, K, lda, ldb, ldc, ldo, ba, bb, bc, bo, ta, tb, sym, alpha, beta, softcap, act, nullptr, 0, stream_ptr);
 }
-int sm120_einsum_gemm_fp8_e4m3_way(
+int sm120_contract_gemm_fp8_e4m3_way(
     const void* A, const void* B, const void* sa, const void* sb, const void* C, void* O,
     int32_t M, int32_t N, int32_t K, int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo,
     int32_t way_id, int32_t split_k_req, float alpha, float beta, float softcap, int32_t act,
@@ -1920,7 +1920,7 @@ int sm120_einsum_gemm_fp8_e4m3_way(
     return rc;
 }
 
-int sm120_einsum_gemm_fp8_e4m3_ex(
+int sm120_contract_gemm_fp8_e4m3_ex(
     const void* A, const void* B, const void* sa, const void* sb, const void* C, void* O,
     int32_t M, int32_t N, int32_t K, int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo,
     int32_t sym, float alpha, float beta, float softcap, int32_t act, void* scratch_ptr, int64_t scratch_bytes, void* stream_ptr) {
@@ -1933,7 +1933,7 @@ int sm120_einsum_gemm_fp8_e4m3_ex(
 
     // High-occupancy FP8 GEMV fast path (M <= 16: saturates all 170 SMs via 1 warp/col + optional Split-K)
     if (!sym && M <= 16) {
-        int rc = sm120_einsum_gemm_fp8_e4m3_way(
+        int rc = sm120_contract_gemm_fp8_e4m3_way(
             A, B, sa, sb, C, O, M, N, K, lda, ldb, ldc, ldo, 6, 0,
             alpha, beta, softcap, act, scratch_ptr, scratch_bytes, stream_ptr);
         if (rc >= 0) return rc;
@@ -1968,7 +1968,7 @@ int sm120_einsum_gemm_fp8_e4m3_ex(
                 sk = std::max(1, std::min(max_sk, std::min(std::max(1, (K + 63) / 64), static_cast<int32_t>((256 + base_ctas - 1) / base_ctas))));
             }
         }
-        int rc = sm120_einsum_gemm_fp8_e4m3_way(
+        int rc = sm120_contract_gemm_fp8_e4m3_way(
             A, B, sa, sb, C, O, M, N, K, lda, ldb, ldc, ldo, way, sk,
             alpha, beta, softcap, act, scratch_ptr, scratch_bytes, stream_ptr);
         if (rc >= 0) return rc;
@@ -2008,12 +2008,12 @@ int sm120_einsum_gemm_fp8_e4m3_ex(
     }
     return static_cast<int>(cudaGetLastError());
 }
-int sm120_einsum_gemm_fp8_e4m3(
+int sm120_contract_gemm_fp8_e4m3(
     const void* A, const void* B, const void* sa, const void* sb, const void* C, void* O,
     int32_t M, int32_t N, int32_t K, int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo, int32_t sym, float alpha, float beta, void* stream_ptr) {
-    return sm120_einsum_gemm_fp8_e4m3_ex(A, B, sa, sb, C, O, M, N, K, lda, ldb, ldc, ldo, sym, alpha, beta, 0.0f, 0, nullptr, 0, stream_ptr);
+    return sm120_contract_gemm_fp8_e4m3_ex(A, B, sa, sb, C, O, M, N, K, lda, ldb, ldc, ldo, sym, alpha, beta, 0.0f, 0, nullptr, 0, stream_ptr);
 }
-int sm120_einsum_gemm_bf16_to_fp8_e4m3(
+int sm120_contract_gemm_bf16_to_fp8_e4m3(
     const void* A, const void* B, const void* C, void* O,
     int32_t M, int32_t N, int32_t K, int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo,
     int32_t ta, int32_t tb, int32_t sym, float alpha, float beta, float softcap, int32_t act, void* stream_ptr) {
@@ -2022,7 +2022,7 @@ int sm120_einsum_gemm_bf16_to_fp8_e4m3(
     const int32_t Kp = align_up_i32(K, 64);
     const int64_t ab = align_up_i64(static_cast<int64_t>(M) * Kp, kAlignBytes), bb = align_up_i64(static_cast<int64_t>(N) * Kp, kAlignBytes), need = ab + bb + kAlignBytes;
     int64_t cap = 0; void* buf = get_persistent_gemm_scratch(need, st, &cap);
-    if (!buf || cap < need) return sm120_einsum_gemm_bf16(A, B, C, O, 1, M, N, K, lda, ldb, ldc, ldo, 0, 0, 0, 0, ta, tb, sym, alpha, beta, softcap, act, stream_ptr);
+    if (!buf || cap < need) return sm120_contract_gemm_bf16(A, B, C, O, 1, M, N, K, lda, ldb, ldc, ldo, 0, 0, 0, 0, ta, tb, sym, alpha, beta, softcap, act, stream_ptr);
     uint8_t *fa = reinterpret_cast<uint8_t*>(buf), *fb = fa + ab;
     float* meta = reinterpret_cast<float*>(fb + bb);
     cudaMemsetAsync(meta, 0, 2 * sizeof(float), st);
@@ -2033,7 +2033,7 @@ int sm120_einsum_gemm_bf16_to_fp8_e4m3(
     else { sm120_absmax_bf16_kernel<false><<<ba_blk, 256, 0, st>>>(Ap, meta, M, K, lda); sm120_quantize_bf16_to_fp8_po2_kernel<false><<<ba_blk, 256, 0, st>>>(Ap, fa, meta, meta + 2, M, K, Kp, lda); }
     if (!tb) { sm120_absmax_bf16_kernel<true><<<bb_blk, 256, 0, st>>>(Bp, meta + 1, N, K, ldb); sm120_quantize_bf16_to_fp8_po2_kernel<true><<<bb_blk, 256, 0, st>>>(Bp, fb, meta + 1, meta + 3, N, K, Kp, ldb); }
     else { sm120_absmax_bf16_kernel<false><<<bb_blk, 256, 0, st>>>(Bp, meta + 1, N, K, ldb); sm120_quantize_bf16_to_fp8_po2_kernel<false><<<bb_blk, 256, 0, st>>>(Bp, fb, meta + 1, meta + 3, N, K, Kp, ldb); }
-    return sm120_einsum_gemm_fp8_e4m3_ex(fa, fb, meta + 2, meta + 3, C, O, M, N, Kp, Kp, Kp, ldc, ldo, sym, alpha, beta, softcap, act, reinterpret_cast<uint8_t*>(buf) + need, cap - need, stream_ptr);
+    return sm120_contract_gemm_fp8_e4m3_ex(fa, fb, meta + 2, meta + 3, C, O, M, N, Kp, Kp, Kp, ldc, ldo, sym, alpha, beta, softcap, act, reinterpret_cast<uint8_t*>(buf) + need, cap - need, stream_ptr);
 }
 
 static int launch_ns_core(

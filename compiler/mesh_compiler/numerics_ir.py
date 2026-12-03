@@ -3,7 +3,7 @@
 # and rdma/mesh-graph.h (MG_BUF_TRANSIENT=4, MG_OP_WCODEC_LINEAR=67 .. MG_OP_STOCHASTIC_SAMPLE_VERIFY=78).
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 import math
 import os
@@ -4985,12 +4985,11 @@ class PassPlanAirLowering:
         cap = self.cap
         planned = 0
         hw_i4 = bool(cap.has_feature("nax_i8_i4_hw_fullk"))
-        ks4_thresh = int(cap.ks4_tgs64_threshold)
 
         for nd in graph.nodes:
             nd.attrs.pop("air_plan", None)
             plan = self._plan_node(
-                nd, cap, hw_i4=hw_i4, ks4_thresh=ks4_thresh,
+                nd, cap, hw_i4=hw_i4,
                 air_gemm_kernel_name=air_gemm_kernel_name,
                 air_bf16_db64_kernel_name=air_bf16_db64_kernel_name,
                 air_rmsnorm_fwht_qi8_name=air_rmsnorm_fwht_qi8_name,
@@ -5151,7 +5150,6 @@ class PassPlanAirLowering:
         cap: Any,
         *,
         hw_i4: bool,
-        ks4_thresh: int,
         air_gemm_kernel_name: Any,
         air_bf16_db64_kernel_name: Any,
         air_rmsnorm_fwht_qi8_name: Any,
@@ -5278,7 +5276,7 @@ class PassPlanAirLowering:
                 du = nd.attrs["dual_contract_act"]
                 if du.x_domain is None or du.wg_domain is None or du.x_domain.mma_flavor(du.wg_domain) != "16@16_bf16":
                     raise TypeError(f"Non-BF16 dual_contract_act reached BF16 AIR lowering: {du!r}")
-                bm, bn, nsg = cap.select_tile("bf16", int(du.M), int(du.N))
+                bm, bn, nsg, _ = _solve_air_tile_from_monoid(cap, "bf16", int(du.M), int(du.N), int(du.K))
                 sig = _hl.blake2b(f"{du!r}:{bm}:{bn}:{nsg}".encode("utf-8"), digest_size=6).hexdigest()
                 kn = f"air_dual_{du.M}x{du.N}x{du.K}_{sig}"
                 return AirOpPlan(
@@ -5342,6 +5340,33 @@ class PassPlanAirLowering:
                                 "m_tile": m_tile,
                             },
                         )
+                    if (
+                        split_k > 1
+                        and k_q >= 256
+                        and (k_q % 64) == 0
+                        and cap.has_feature("nax_i8_i8_fullk")
+                        and not (q_bits == 4 and cap.abi_version < 2)
+                    ):
+                        sig = _hl.blake2b(
+                            f"mxks4:{c.M}x{c.N}x{k_bf16}+{k_q}:q{q_bits}:{sc_val}".encode("utf-8"),
+                            digest_size=6,
+                        ).hexdigest()
+                        kn = f"air_mx_ks4_32x32_{c.M}x{c.N}_h{k_bf16}_q{k_q}_b{q_bits}_{sig}"
+                        return AirOpPlan(
+                            kernel=kn,
+                            grid=((int(c.M) + 31) // 32, (int(c.N) + 31) // 32, 1),
+                            tg=(128, 1, 1),
+                            abi_tag=int(AirAbiTag.GENERIC_AIR),
+                            emitter_spec={
+                                "kind": "mixed_stratum_ks4_air",
+                                "M": int(c.M),
+                                "N": int(c.N),
+                                "K_bf16": k_bf16,
+                                "K_q": k_q,
+                                "q_bits": q_bits,
+                                "scale": sc_val,
+                            },
+                        )
                     bm_mx, bn_mx, nsg_mx = (32, 64, 2) if (bm_mma == 64 and bn_mma == 32) else (bm_mma, bn_mma, nsg_mma)
                     sig = _hl.blake2b(
                         f"mx:{c.M}x{c.N}x{k_bf16}+{k_q}:q{q_bits}:{bm_mx}x{bn_mx}:{nsg_mx}:{sc_val}".encode("utf-8"),
@@ -5385,7 +5410,7 @@ class PassPlanAirLowering:
                                 "m_tile": m_tile,
                             },
                         )
-                    if split_k > 1 and (int(c.K) % 256) == 0 and cap.has_feature("nax_i8_i8_fullk"):
+                    if split_k > 1 and int(c.K) >= 256 and (int(c.K) % 64) == 0 and cap.has_feature("nax_i8_i8_fullk"):
                         pred = (int(c.M) % 32) != 0 or (int(c.N) % 32) != 0
                         m_sfx = f"_m{c.M}" if pred else ""
                         kn = f"air_i8_ks4_32x32{m_sfx}_k{c.K}_n{c.N}"
@@ -5461,7 +5486,8 @@ class PassPlanAirLowering:
                     split_k > 1
                     and is_dense_2d_nt
                     and c.epilogue.is_identity
-                    and (int(c.K) % 256) == 0
+                    and int(c.K) >= 256
+                    and (int(c.K) % 64) == 0
                     and cap.has_feature("nax_b16_b16_fullk")
                     and cap.has_feature("nax_i8_2x")
                 ):
@@ -5589,7 +5615,7 @@ class PassPlanAirLowering:
                         if n_ane > 0 or n_sme > 0:
                             if n_gpu > 0:
                                 n_off = n_ane + n_sme
-                                bm, bn, nsg = cap.select_tile("i8", M, n_gpu)
+                                bm, bn, nsg, _ = _solve_air_tile_from_monoid(cap, "i8", M, n_gpu, K)
                                 pred = ((M % bm) != 0) or ((n_gpu % bn) != 0)
                                 m_sfx = f"_m{M}" if pred else ""
                                 kn = f"{air_gemm_kernel_name('i8', bm, bn, K, N, accum_out)}_off{n_off}{m_sfx}{sc_sfx}"
@@ -5621,9 +5647,8 @@ class PassPlanAirLowering:
                                 as4_n_gpu=0,
                             )
 
-                    tgs_64 = ((M + 63) // 64) * ((N + 63) // 64)
-                    # 4-SG contiguous-quarter-K 32x32 for narrow MoE & small-M (M >= 9)
-                    if M >= 9 and tgs_64 < ks4_thresh and (K % 256) == 0:
+                    bm_wc, bn_wc, nsg_wc, use_ks4_wc = _solve_air_tile_from_monoid(cap, wkind, M, N, K)
+                    if M >= 9 and use_ks4_wc and K >= 256 and (K % 64) == 0:
                         pred = ((M % 32) != 0) or ((N % 32) != 0)
                         m_sfx = f"_m{M}" if pred else ""
                         kn = f"air_{wkind}_ks4_32x32{m_sfx}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
@@ -5641,7 +5666,7 @@ class PassPlanAirLowering:
                             post_emitter_spec=post_spec,
                         )
                     if M >= 9:
-                        bm, bn, nsg = cap.select_tile(wkind, M, N)
+                        bm, bn, nsg = bm_wc, bn_wc, nsg_wc
                         pred = ((M % bm) != 0) or ((N % bn) != 0)
                         m_sfx = f"_m{M}" if pred else ""
                         kn = f"{air_gemm_kernel_name(wkind, bm, bn, K, N, accum_out)}{m_sfx}{sc_sfx}"
@@ -5850,7 +5875,7 @@ class PassPlanAirLowering:
                 if n_ane > 0 or n_sme > 0:
                     if n_gpu > 0:
                         n_off = n_ane + n_sme
-                        bm, bn, nsg = cap.select_tile("bf16", M, n_gpu)
+                        bm, bn, nsg, _ = _solve_air_tile_from_monoid(cap, "bf16", M, n_gpu, K)
                         pred = ((M % bm) != 0) or ((n_gpu % bn) != 0)
                         m_sfx = f"_m{M}" if pred else ""
                         kn = f"{air_gemm_kernel_name('bf16', bm, bn, K, N, False)}_off{n_off}{m_sfx}"
@@ -6045,7 +6070,7 @@ class PassPlanAirLowering:
             if n_ane > 0 or n_sme > 0:
                 if n_gpu > 0:
                     n_off = n_ane + n_sme
-                    bm, bn, nsg = cap.select_tile("bf16", M, n_gpu)
+                    bm, bn, nsg, _ = _solve_air_tile_from_monoid(cap, "bf16", M, n_gpu, K)
                     pred = ((M % bm) != 0) or ((n_gpu % bn) != 0)
                     m_sfx = f"_m{M}" if pred else ""
                     kn = f"{air_gemm_kernel_name('bf16', bm, bn, K, N, accum_out)}_off{n_off}{m_sfx}{sc_sfx}"
@@ -6074,9 +6099,8 @@ class PassPlanAirLowering:
                     as4_n_sme=n_sme,
                     as4_n_gpu=0,
                 )
-        tgs_64 = ((M + 63) // 64) * ((N + 63) // 64)
-        # gemm_bf16_ks4 lowers mechanically across both ABI v1 and ABI v2 via _lower_tensorops_abi_v2_to_v1.
-        if tgs_64 < ks4_thresh and (K % 256) == 0:
+        bm, bn, nsg, use_ks4_bf = _solve_air_tile_from_monoid(cap, "bf16", M, N, K)
+        if use_ks4_bf and K >= 256 and (K % 64) == 0:
             pred = ((M % 32) != 0) or ((N % 32) != 0)
             m_sfx = f"_m{M}" if pred else ""
             kn = f"air_bf16_ks4_32x32{m_sfx}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
@@ -6090,7 +6114,6 @@ class PassPlanAirLowering:
                     "accum_out": accum_out, "M_exact": M if pred else None, "has_softcap": has_sc,
                 },
             )
-        bm, bn, nsg = cap.select_tile("bf16", M, N)
         pred = ((M % bm) != 0) or ((N % bn) != 0)
         m_sfx = f"_m{M}" if pred else ""
         k_sfx = f"_ke{K}" if not k_aligned_64 else ""
@@ -6804,10 +6827,62 @@ def _node_arch_from_air_cap(cap: Any) -> NodeArch:
         return M5_ULTRA_NODE
     sil = str(getattr(cap, "apple_silicon_capability", "") or getattr(cap, "key", "")).lower()
     if "m4" in sil or int(getattr(cap, "abi_version", 2)) < 2:
-        return M4_PRO_NODE
-    if "m5_max" in sil:
-        return M5_MAX_NODE
-    return M5_ULTRA_NODE
+        base = M4_PRO_NODE
+    elif "m5_max" in sil:
+        base = M5_MAX_NODE
+    else:
+        base = M5_ULTRA_NODE
+    det_cores = int(getattr(cap, "gpu_cores", 0) or 0)
+    if det_cores > 0 and det_cores != base.total_cus and len(base.dies) > 0:
+        per_die = max(1, det_cores // len(base.dies))
+        rem = det_cores - per_die * len(base.dies)
+        new_dies = tuple(
+            replace(d, cus_per_die=per_die + (1 if i < rem else 0))
+            for i, d in enumerate(base.dies)
+        )
+        return replace(base, dies=new_dies)
+    return base
+
+
+def _solve_air_tile_from_monoid(
+    cap: Any,
+    weight_kind: str,
+    M: int,
+    N: int,
+    K: int,
+) -> tuple[int, int, int, bool]:
+    """Canonical Apple AIR MMA tile + Split-K solver derived from TileMonoidProgram."""
+    from .contract_ir import MixedTensorDomain, TensorAtom, TensorContract
+    from .tile_monoid_ir import compile_tile_monoid_program, lift_contract_to_tile_ir
+
+    wk = str(weight_kind).lower()
+    if wk in ("i8", "int8"):
+        a_dom = MixedTensorDomain.uniform(int(K), TensorAtom.INT8_SYM, scale_group=-1)
+        b_dom = MixedTensorDomain.uniform(int(K), TensorAtom.INT8_SYM, scale_group=-1)
+    elif wk in ("i4_hw", "i4_fc", "i4"):
+        a_dom = MixedTensorDomain.uniform(int(K), TensorAtom.INT8_SYM, scale_group=-1)
+        b_dom = MixedTensorDomain.uniform(int(K), TensorAtom.INT4_SYM, scale_group=-1)
+    else:
+        a_dom = MixedTensorDomain.uniform(int(K), TensorAtom.BF16, scale_group=0)
+        b_dom = MixedTensorDomain.uniform(int(K), TensorAtom.BF16, scale_group=0)
+    c = TensorContract.from_matmul(
+        (int(M), int(K)), (int(N), int(K)),
+        trans_b=True, a_domain=a_dom, b_domain=b_dom,
+    )
+    prog = compile_tile_monoid_program(lift_contract_to_tile_ir(c), _node_arch_from_air_cap(cap))
+    plan = prog.selected_plan
+    assert plan is not None
+    allow_128 = bool(cap.has_feature("allow_128x64_tile")) if cap is not None else False
+    max_bm = 128 if allow_128 else 64
+    bm = max(32, min(int(plan.bm), max_bm))
+    bn = max(32, min(int(plan.bn), 64))
+    if bm == 128 and bn == 64:
+        nsg = 4
+    else:
+        bm = min(bm, 64)
+        nsg = max(1, (bm // 32) * (bn // 32))
+    use_ks4 = (int(prog.fold.split_factor) > 1) and (str(plan.exec_mode) != "gemv")
+    return bm, bn, nsg, use_ks4
 
 
 def _resolve_node_arch_for_schedule(

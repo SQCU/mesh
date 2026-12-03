@@ -16,18 +16,18 @@
 #include <string.h>
 
 extern "C" {
-int64_t sm120_einsum_gemm_scratch_bytes(int32_t batch, int32_t M, int32_t N, int32_t K, int32_t ta, int32_t tb, int32_t sym);
-int sm120_einsum_gemm_bf16_ex(
+int64_t sm120_contract_gemm_scratch_bytes(int32_t batch, int32_t M, int32_t N, int32_t K, int32_t ta, int32_t tb, int32_t sym);
+int sm120_contract_gemm_bf16_ex(
     const void* A, const void* B, const void* C, void* O, int32_t batch, int32_t M, int32_t N, int32_t K,
     int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo, int64_t ba, int64_t bb, int64_t bc, int64_t bo,
     int32_t ta, int32_t tb, int32_t sym, float alpha, float beta, float softcap, int32_t act,
     void* scratch_ptr, int64_t scratch_bytes, void* stream_ptr);
-int sm120_einsum_gemm_fp8_e4m3_ex(
+int sm120_contract_gemm_fp8_e4m3_ex(
     const void* A, const void* B, const void* sa, const void* sb, const void* C, void* O,
     int32_t M, int32_t N, int32_t K, int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo,
     int32_t sym, float alpha, float beta, float softcap, int32_t act,
     void* scratch_ptr, int64_t scratch_bytes, void* stream_ptr);
-int sm120_einsum_gemm_fp8_e4m3_way(
+int sm120_contract_gemm_fp8_e4m3_way(
     const void* A, const void* B, const void* sa, const void* sb, const void* C, void* O,
     int32_t M, int32_t N, int32_t K, int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo,
     int32_t way_id, int32_t split_k_req, float alpha, float beta, float softcap, int32_t act,
@@ -77,7 +77,7 @@ typedef int (*Sm120Fa4MixedNvfp4Fn)(
     const void* sQ, const void* sK, const void* V, void* O,
     int Q_len, int KV_len, int D_bf16, int D_fp4, int D_v, int total_batch,
     float scale, int causal, int causal_diag, void* stream);
-typedef int (*Sm120EinsumMixedNvfp4Fn)(
+typedef int (*Sm120ContractMixedNvfp4Fn)(
     const void* A_hi, const void* B_hi, const void* A_fp4, const void* B_fp4,
     const void* sA, const void* sB, void* O,
     int M, int N, int K_bf16, int K_fp4, float scale, float softcap, int act_kind,
@@ -92,7 +92,7 @@ struct Sm120Fa4FnTable {
     Sm120Fa4Fp8FullFn fa4_fp8_full;
     Sm120Fa4QuantFn fa4_i8;
     Sm120Fa4MixedNvfp4Fn fa4_mixed_nvfp4;
-    Sm120EinsumMixedNvfp4Fn einsum_mixed_nvfp4;
+    Sm120ContractMixedNvfp4Fn contract_mixed_nvfp4;
     Sm120TileTransportFn tile_publish;
     Sm120TileTransportFn tile_await_fold;
 };
@@ -140,13 +140,13 @@ struct Sm120TileAwaitFoldDesc {
 };
 
 enum Sm120GraphOpKind : int32_t {
-    SM120_GRAPH_OP_LINEAR = 1, SM120_GRAPH_OP_EINSUM = 2, SM120_GRAPH_OP_GATE_UP_ACT = 3,
+    SM120_GRAPH_OP_LINEAR = 1, SM120_GRAPH_OP_CONTRACT = 2, SM120_GRAPH_OP_GATE_UP_ACT = 3,
     SM120_GRAPH_OP_RMS_NORM = 4, SM120_GRAPH_OP_CROSSING_SUM_NORM = 5, SM120_GRAPH_OP_HEAD_NORM_ROPE = 6,
     SM120_GRAPH_OP_ELEMENTWISE = 7, SM120_GRAPH_OP_EMBEDDING = 8, SM120_GRAPH_OP_GATHER_ROWS = 9,
     SM120_GRAPH_OP_CONCAT = 10, SM120_GRAPH_OP_TRANSPOSE = 11, SM120_GRAPH_OP_ZERO_F32 = 12,
     SM120_GRAPH_OP_FA4_BF16 = 13, SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD = 14, SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD = 15,
-    SM120_GRAPH_OP_OPT_ADAMW = 16, SM120_GRAPH_OP_OPT_MUON_NS = 17, SM120_GRAPH_OP_EINSUM_FP8 = 18,
-    SM120_GRAPH_OP_PACK_DOMAIN = 19, SM120_GRAPH_OP_FA4_TYPED = 20, SM120_GRAPH_OP_EINSUM_MIXED_NVFP4 = 21,
+    SM120_GRAPH_OP_OPT_ADAMW = 16, SM120_GRAPH_OP_OPT_MUON_NS = 17, SM120_GRAPH_OP_CONTRACT_FP8 = 18,
+    SM120_GRAPH_OP_PACK_DOMAIN = 19, SM120_GRAPH_OP_FA4_TYPED = 20, SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4 = 21,
     SM120_GRAPH_OP_TILE_PUBLISH = 22, SM120_GRAPH_OP_TILE_AWAIT_FOLD = 23,
 };
 
@@ -898,7 +898,7 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
         int rc = 0;
         switch (op.op_kind) {
             case SM120_GRAPH_OP_LINEAR:
-            case SM120_GRAPH_OP_EINSUM: {
+            case SM120_GRAPH_OP_CONTRACT: {
                 const void *A = sp(op.in_slots[0]), *B = sp(op.in_slots[1]), *C = sp(op.in_slots[2]);
                 void* O = sp(op.out_slots[0]);
                 const int32_t batch = static_cast<int32_t>(op.u[0] > 0 ? op.u[0] : 1);
@@ -916,7 +916,7 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                     bo = static_cast<int64_t>(M) * ldo; bc = bo;
                 }
                 const float alpha = (op.f[0] != 0.0f) ? op.f[0] : 1.0f, beta = has_1d_bias ? 0.0f : op.f[1], softcap = op.f[2];
-                rc = sm120_einsum_gemm_bf16_ex(
+                rc = sm120_contract_gemm_bf16_ex(
                     A, B, has_1d_bias ? nullptr : C, O, batch, M, N, K, lda, ldb, ldc, ldo,
                     ba, bb, bc, bo, ta, tb, sym, alpha, beta, has_1d_bias ? 0.0f : softcap, has_1d_bias ? 0 : act,
                     p->scratch_ptr, p->scratch_bytes, st_vp);
@@ -930,7 +930,7 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 }
                 break;
             }
-            case SM120_GRAPH_OP_EINSUM_FP8: {
+            case SM120_GRAPH_OP_CONTRACT_FP8: {
                 const void *A = sp(op.in_slots[0]), *B = sp(op.in_slots[1]), *sa = sp(op.in_slots[2]), *sb = sp(op.in_slots[3]), *C = sp(op.in_slots[4]);
                 void* O = sp(op.out_slots[0]);
                 const int32_t M = static_cast<int32_t>(op.u[1]), N = static_cast<int32_t>(op.u[2]), K = static_cast<int32_t>(op.u[3]);
@@ -943,14 +943,14 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 const float alpha = (op.f[0] != 0.0f) ? op.f[0] : 1.0f;
                 rc = -1;
                 if (!sym && (is_gemv || (has_hint && way_hint == 6)) && M <= 16) {
-                    rc = sm120_einsum_gemm_fp8_e4m3_way(A, B, sa, sb, C, O, M, N, K, lda, ldb, ldc, ldo, 6, sk_hint, alpha, op.f[1], op.f[2], act, p->scratch_ptr, p->scratch_bytes, st_vp);
+                    rc = sm120_contract_gemm_fp8_e4m3_way(A, B, sa, sb, C, O, M, N, K, lda, ldb, ldc, ldo, 6, sk_hint, alpha, op.f[1], op.f[2], act, p->scratch_ptr, p->scratch_bytes, st_vp);
                 } else if (!sym && has_hint && way_hint >= 0 && way_hint <= 5
                     && ((reinterpret_cast<uintptr_t>(A) & 15u) == 0) && ((reinterpret_cast<uintptr_t>(B) & 15u) == 0)
                     && ((lda & 15) == 0) && ((ldb & 15) == 0) && K >= 16) {
-                    rc = sm120_einsum_gemm_fp8_e4m3_way(A, B, sa, sb, C, O, M, N, K, lda, ldb, ldc, ldo, way_hint, sk_hint, alpha, op.f[1], op.f[2], act, p->scratch_ptr, p->scratch_bytes, st_vp);
+                    rc = sm120_contract_gemm_fp8_e4m3_way(A, B, sa, sb, C, O, M, N, K, lda, ldb, ldc, ldo, way_hint, sk_hint, alpha, op.f[1], op.f[2], act, p->scratch_ptr, p->scratch_bytes, st_vp);
                 }
                 if (rc < 0) {
-                    rc = sm120_einsum_gemm_fp8_e4m3_ex(A, B, sa, sb, C, O, M, N, K, lda, ldb, ldc, ldo, sym, alpha, op.f[1], op.f[2], act, p->scratch_ptr, p->scratch_bytes, st_vp);
+                    rc = sm120_contract_gemm_fp8_e4m3_ex(A, B, sa, sb, C, O, M, N, K, lda, ldb, ldc, ldo, sym, alpha, op.f[1], op.f[2], act, p->scratch_ptr, p->scratch_bytes, st_vp);
                 }
                 break;
             }
@@ -967,9 +967,9 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                     sk_bytes = std::max<int64_t>(0, p->scratch_bytes - up_off);
                 }
                 const int64_t ldx = (op.u[4] > 0) ? op.u[4] : K, ldg = (op.u[5] > 0) ? op.u[5] : K, ldu = (op.u[6] > 0) ? op.u[6] : K;
-                rc = sm120_einsum_gemm_bf16_ex(X, Wg, nullptr, Out, 1, M, N, K, ldx, ldg, N, N, 0, 0, 0, 0, 0, op.flags & 1, 0, 1.0f, 0.0f, 0.0f, static_cast<int32_t>(op.u[3]), sk_ptr, sk_bytes, st_vp);
+                rc = sm120_contract_gemm_bf16_ex(X, Wg, nullptr, Out, 1, M, N, K, ldx, ldg, N, N, 0, 0, 0, 0, 0, op.flags & 1, 0, 1.0f, 0.0f, 0.0f, static_cast<int32_t>(op.u[3]), sk_ptr, sk_bytes, st_vp);
                 if (rc != 0) return rc;
-                rc = sm120_einsum_gemm_bf16_ex(X, Wu, nullptr, UpScr, 1, M, N, K, ldx, ldu, N, N, 0, 0, 0, 0, 0, (op.flags >> 1) & 1, 0, 1.0f, 0.0f, 0.0f, 0, sk_ptr, sk_bytes, st_vp);
+                rc = sm120_contract_gemm_bf16_ex(X, Wu, nullptr, UpScr, 1, M, N, K, ldx, ldu, N, N, 0, 0, 0, 0, 0, (op.flags >> 1) & 1, 0, 1.0f, 0.0f, 0.0f, 0, sk_ptr, sk_bytes, st_vp);
                 if (rc != 0) return rc;
                 rc = launch_elementwise_op(Out, UpScr, Out, static_cast<int64_t>(M) * N, SM120_EW_MUL, 0, 0, 0.0f, 0.0f, 0, st);
                 break;
@@ -1083,7 +1083,7 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 } else if (pk == 4) {
                     float* sc_p = reinterpret_cast<float*>(sp(op.out_slots[1]));
                     uint8_t* dst_p = reinterpret_cast<uint8_t*>(sp(op.out_slots[0]));
-                    if (rows > 0 && K > 0 && (rows <= 16 || rows * K <= 65536) && (prod_mode != 1 || rows <= 256)) {
+                    if (rows > 0 && K > 0 && (rows * K <= 16384) && (prod_mode != 1 || rows <= 256)) {
                         sm120_pack_tensor_fp8_single_block_kernel<<<1, 512, 0, st>>>(src, src1, perm, dst_p, sc_p, rows, K, K_raw, op.flags, eps);
                     } else {
                         cudaMemsetAsync(sc_p, 0, sizeof(float), st);
@@ -1122,9 +1122,9 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 } else return static_cast<int>(cudaErrorInvalidValue);
                 break;
             }
-            case SM120_GRAPH_OP_EINSUM_MIXED_NVFP4:
-                if (!p->fa4_tbl.einsum_mixed_nvfp4) return static_cast<int>(cudaErrorInvalidValue);
-                rc = p->fa4_tbl.einsum_mixed_nvfp4(
+            case SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4:
+                if (!p->fa4_tbl.contract_mixed_nvfp4) return static_cast<int>(cudaErrorInvalidValue);
+                rc = p->fa4_tbl.contract_mixed_nvfp4(
                     sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.in_slots[3]),
                     sp(op.in_slots[4]), sp(op.in_slots[5]), sp(op.out_slots[0]),
                     static_cast<int>(op.u[0]), static_cast<int>(op.u[1]), static_cast<int>(op.u[2]), static_cast<int>(op.u[3]),
@@ -1260,25 +1260,25 @@ void* sm120_graph_create(
     for (int32_t i = 0; i < num_ops; ++i) {
         const Sm120OpDesc& op = ops[i];
         if (!is_valid_graph_op_kind(op.op_kind)) return nullptr;
-        if ((op.op_kind == SM120_GRAPH_OP_FA4_BF16 || op.op_kind == SM120_GRAPH_OP_FA4_TYPED || op.op_kind == SM120_GRAPH_OP_EINSUM_MIXED_NVFP4 || op.op_kind == SM120_GRAPH_OP_TILE_PUBLISH || op.op_kind == SM120_GRAPH_OP_TILE_AWAIT_FOLD) && !fa4_bf16_fn) return nullptr;
+        if ((op.op_kind == SM120_GRAPH_OP_FA4_BF16 || op.op_kind == SM120_GRAPH_OP_FA4_TYPED || op.op_kind == SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4 || op.op_kind == SM120_GRAPH_OP_TILE_PUBLISH || op.op_kind == SM120_GRAPH_OP_TILE_AWAIT_FOLD) && !fa4_bf16_fn) return nullptr;
         for (int k = 0; k < 8; ++k) if (op.in_slots[k] >= num_slots || op.in_slots[k] < -1) return nullptr;
         for (int k = 0; k < 4; ++k) if (op.out_slots[k] >= num_slots || op.out_slots[k] < -1) return nullptr;
-        if (op.op_kind == SM120_GRAPH_OP_LINEAR || op.op_kind == SM120_GRAPH_OP_EINSUM) {
+        if (op.op_kind == SM120_GRAPH_OP_LINEAR || op.op_kind == SM120_GRAPH_OP_CONTRACT) {
             const int32_t bt = static_cast<int32_t>(op.u[0] > 0 ? op.u[0] : 1);
-            need_scr = std::max(need_scr, sm120_einsum_gemm_scratch_bytes(bt, static_cast<int32_t>(op.u[1]), static_cast<int32_t>(op.u[2]), static_cast<int32_t>(op.u[3]), op.flags & 1, (op.flags >> 1) & 1, (op.flags >> 2) & 1));
+            need_scr = std::max(need_scr, sm120_contract_gemm_scratch_bytes(bt, static_cast<int32_t>(op.u[1]), static_cast<int32_t>(op.u[2]), static_cast<int32_t>(op.u[3]), op.flags & 1, (op.flags >> 1) & 1, (op.flags >> 2) & 1));
         } else if (op.op_kind == SM120_GRAPH_OP_GATE_UP_ACT) {
             const int32_t M = static_cast<int32_t>(op.u[0]), N = static_cast<int32_t>(op.u[1]), K = static_cast<int32_t>(op.u[2]);
             const int64_t up_off = (op.out_slots[1] < 0) ? align_up_graph(static_cast<int64_t>(M) * N * 2, kGraphArenaAlign) : 0;
-            const int64_t gs = std::max(sm120_einsum_gemm_scratch_bytes(1, M, N, K, 0, op.flags & 1, 0), sm120_einsum_gemm_scratch_bytes(1, M, N, K, 0, (op.flags >> 1) & 1, 0));
+            const int64_t gs = std::max(sm120_contract_gemm_scratch_bytes(1, M, N, K, 0, op.flags & 1, 0), sm120_contract_gemm_scratch_bytes(1, M, N, K, 0, (op.flags >> 1) & 1, 0));
             need_scr = std::max(need_scr, up_off + gs);
-        } else if (op.op_kind == SM120_GRAPH_OP_EINSUM_FP8) {
+        } else if (op.op_kind == SM120_GRAPH_OP_CONTRACT_FP8) {
             const bool has_hint = ((op.flags >> 8) & 1) != 0, is_gemv = ((op.flags >> 13) & 1) != 0;
             const int32_t way_hint = (op.flags >> 9) & 0xF;
             const int32_t sk_hint = (has_hint || is_gemv) ? static_cast<int32_t>(op.u[6]) : 0;
             need_scr = std::max(need_scr, estimate_fp8_splitk_scratch(
                 static_cast<int32_t>(op.u[1]), static_cast<int32_t>(op.u[2]), static_cast<int32_t>(op.u[3]),
                 (op.flags >> 2) & 1, way_hint, sk_hint, has_hint, is_gemv));
-        } else if (op.op_kind == SM120_GRAPH_OP_EINSUM_MIXED_NVFP4) {
+        } else if (op.op_kind == SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4) {
             need_scr = std::max(need_scr, estimate_mixed_nvfp4_splitk_scratch(
                 static_cast<int32_t>(op.u[0]), static_cast<int32_t>(op.u[1]),
                 static_cast<int32_t>(op.u[2]), static_cast<int32_t>(op.u[3]),

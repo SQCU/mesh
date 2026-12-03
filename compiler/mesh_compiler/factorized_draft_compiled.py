@@ -948,9 +948,9 @@ def compile_factorized_draft(
                 opt_weight_decay=opt_weight_decay,
             )
         ep = torch.export.export(mod, _sample_meta_inputs(cfg, dev="meta"))
-        from . import sm120_einsum_backend
+        from . import sm120_backend
 
-        return sm120_einsum_backend.compile_factorized_draft_cuda(
+        return sm120_backend.compile_factorized_draft_cuda(
             cfg, ep, compile_bwd=compile_bwd, weight_loader=weight_loader, **kwargs
         )
 

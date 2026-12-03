@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Unified Blackwell SM120 (sm_120a) Einsum + FA4 Streaming Softmax + Mixed-Dtype/BlockSplit Kernels.
+// Unified Blackwell SM120 (sm_120a) Contraction + FA4 Streaming Softmax + Mixed-Dtype/BlockSplit Kernels.
 //
 // Lowers the EXACT SAME StreamingSoftmaxSchedule & MixedTensorDomain IR as Apple AIR:
 //   - Full-D_v residency (64x64x128, 4 warps x 16 Q-rows, 32 KB SMEM, 168 regs -> 3 CTAs/SM!)
@@ -1944,7 +1944,7 @@ sm120_fa4_mixed_bf16_nvfp4_kernel(
 }
 
 // ============================================================================
-// 5. SM120 General Strided Mixed-Dtype Einsum Contraction (BF16 + NVFP4 strata)
+// 5. SM120 General Strided Mixed-Dtype Tensor Contraction (BF16 + NVFP4 strata)
 //    IR-parameterized family:
 //      - High-occupancy warp-vectorized GEMV (M <= 16 / exec_mode == "gemv")
 //        using exact bit-level E2M1 -> int8x4 (__byte_perm) + __dp4a + Split-K
@@ -2016,7 +2016,7 @@ __global__ void sm120_mixed_nvfp4_splitk_reduce_kernel(
 
 template <int MAX_M, bool HAS_EP>
 __global__ void __launch_bounds__(256, 4)
-sm120_einsum_mixed_bf16_nvfp4_gemv_kernel(
+sm120_contract_mixed_bf16_nvfp4_gemv_kernel(
     const __nv_bfloat16* __restrict__ A_hi,
     const __nv_bfloat16* __restrict__ B_hi,
     const uint8_t* __restrict__ A_fp4,
@@ -2224,7 +2224,7 @@ sm120_einsum_mixed_bf16_nvfp4_gemv_kernel(
 
 template <int BM, int BN, int STAGES, int WARPS_M, int WARPS_N, int MIN_CTAS, bool HAS_EP>
 __global__ void __launch_bounds__(WARPS_M * WARPS_N * 32, MIN_CTAS)
-sm120_einsum_mixed_bf16_nvfp4_mma_kernel(
+sm120_contract_mixed_bf16_nvfp4_mma_kernel(
     const __nv_bfloat16* __restrict__ A_hi,
     const __nv_bfloat16* __restrict__ B_hi,
     const uint8_t* __restrict__ A_fp4,
@@ -2605,7 +2605,7 @@ static void launch_mixed_nvfp4_mma_cfg(
     constexpr int kThreads = WARPS_M * WARPS_N * 32;
     dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM, split_k);
     #define LAUNCH_MIX_CFG(EP) do { \
-        auto fn = sm120_einsum_mixed_bf16_nvfp4_mma_kernel<BM, BN, STAGES, WARPS_M, WARPS_N, MIN_CTAS, EP>; \
+        auto fn = sm120_contract_mixed_bf16_nvfp4_mma_kernel<BM, BN, STAGES, WARPS_M, WARPS_N, MIN_CTAS, EP>; \
         static bool _init = false; \
         if (!_init) { \
             if (kSmem > 48 * 1024) cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem); \
@@ -2654,7 +2654,7 @@ static inline int launch_fa4_quant_qk_impl(
 } // namespace
 
 // ============================================================================
-// C ABI Launchers (dlopen / ctypes directly from sm120_einsum_backend.py)
+// C ABI Launchers (dlopen / ctypes directly from sm120_backend.py)
 // ============================================================================
 extern "C" {
 
@@ -2878,7 +2878,7 @@ int sm120_launch_fa4_mixed_bf16_nvfp4(
     return -1;
 }
 
-int sm120_launch_einsum_mixed_bf16_nvfp4(
+int sm120_launch_contract_mixed_bf16_nvfp4(
     const void* A_hi, const void* B_hi,
     const void* A_fp4, const void* B_fp4,
     const void* sA_ue4m3, const void* sB_ue4m3,
@@ -2938,7 +2938,7 @@ int sm120_launch_einsum_mixed_bf16_nvfp4(
         }
         float* partial = acquire_partial(sk);
         dim3 g((N + 7) / 8, 1, sk);
-        #define LGEMV(MM, EP) sm120_einsum_mixed_bf16_nvfp4_gemv_kernel<MM, EP><<<g, 256, 0, stream>>>( \
+        #define LGEMV(MM, EP) sm120_contract_mixed_bf16_nvfp4_gemv_kernel<MM, EP><<<g, 256, 0, stream>>>( \
             a_hi, b_hi, a_f4, b_f4, sa, sb, out, partial, M, N, K_bf16, K_fp4, sk, scale, softcap, act_kind)
         #define DGEMV(MM) do { if (has_ep && partial == nullptr) { LGEMV(MM, true); } else { LGEMV(MM, false); } } while (0)
         if (M == 1) { DGEMV(1); }
@@ -2955,6 +2955,7 @@ int sm120_launch_einsum_mixed_bf16_nvfp4(
     int bm = 64, bn = 64, stages = 3;
     if (bm_req > 0 && bn_req > 0) {
         if (bm_req >= 128 && bn_req >= 128) { bm = 128; bn = 128; stages = (stages_req == 2) ? 2 : 3; }
+        else if (bn_req >= 256) { bm = 64; bn = 256; stages = (stages_req >= 4) ? 4 : 3; }
         else if (bn_req >= 128) { bm = 64; bn = 128; stages = 3; }
         else { bm = 64; bn = 64; stages = 3; }
     } else {
@@ -2992,6 +2993,10 @@ int sm120_launch_einsum_mixed_bf16_nvfp4(
         launch_mixed_nvfp4_mma_cfg<128, 128, 2, 2, 4, 2>(a_hi, b_hi, a_f4, b_f4, sa, sb, out, partial, M, N, K_bf16, K_fp4, sk, scale, softcap, act_kind, has_ep, stream);
     } else if (bm == 128 && bn == 128) {
         launch_mixed_nvfp4_mma_cfg<128, 128, 3, 2, 4, 1>(a_hi, b_hi, a_f4, b_f4, sa, sb, out, partial, M, N, K_bf16, K_fp4, sk, scale, softcap, act_kind, has_ep, stream);
+    } else if (bm == 64 && bn == 256 && stages >= 4) {
+        launch_mixed_nvfp4_mma_cfg<64, 256, 4, 2, 4, 1>(a_hi, b_hi, a_f4, b_f4, sa, sb, out, partial, M, N, K_bf16, K_fp4, sk, scale, softcap, act_kind, has_ep, stream);
+    } else if (bm == 64 && bn == 256) {
+        launch_mixed_nvfp4_mma_cfg<64, 256, 3, 2, 4, 1>(a_hi, b_hi, a_f4, b_f4, sa, sb, out, partial, M, N, K_bf16, K_fp4, sk, scale, softcap, act_kind, has_ep, stream);
     } else if (bm == 64 && bn == 128) {
         launch_mixed_nvfp4_mma_cfg<64, 128, 3, 2, 4, 2>(a_hi, b_hi, a_f4, b_f4, sa, sb, out, partial, M, N, K_bf16, K_fp4, sk, scale, softcap, act_kind, has_ep, stream);
     } else {
