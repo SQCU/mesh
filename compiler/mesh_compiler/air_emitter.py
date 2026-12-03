@@ -5825,6 +5825,216 @@ exit:
         return self._register(AirKernelSpec(name, kind, 128), ir)
 
     # ------------------------------------------------------------------
+    # Universal Apple AIR Row-Wise BF16 -> INT8 Quantizer (1 simdgroup/row, 0 barriers)
+    # ------------------------------------------------------------------
+    def add_quant_row_i8_air(
+        self,
+        name: str,
+        rows: int,
+        K: int,
+    ) -> AirKernelSpec:
+        kind = "rot_qi8"
+        if name in self._seen:
+            return AirKernelSpec(name, kind, 32)
+        if K < 32 or (K % 32) != 0:
+            raise ValueError(f"add_quant_row_i8_air requires K>=32 and K%32==0, got {K}")
+        eps_hex = _f32_llvm_hex(1.0e-8)
+        inv127_hex = _f32_llvm_hex(1.0 / 127.0)
+        ir = f"""
+define void @{name}(bfloat addrspace(1)* noundef "air-buffer-no-alias" %X, i8 addrspace(1)* noundef "air-buffer-no-alias" %Y, float addrspace(1)* noundef "air-buffer-no-alias" %SX, i32 noundef %lane, i32 noundef %sg, i32 noundef %group) local_unnamed_addr #0 {{
+entry:
+  %oob = icmp uge i32 %group, {rows}
+  br i1 %oob, label %done, label %body
+body:
+  %row64 = zext i32 %group to i64
+  %base = mul nuw nsw i64 %row64, {K}
+  br label %l1
+l1:
+  %c1 = phi i32 [ %lane, %body ], [ %c1_n, %l1 ]
+  %am = phi float [ 0.000000e+00, %body ], [ %am_n, %l1 ]
+  %c1_64 = zext i32 %c1 to i64
+  %idx1 = add nuw nsw i64 %base, %c1_64
+  %px1 = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %idx1
+  %xb1 = load bfloat, bfloat addrspace(1)* %px1, align 2
+  %xf1 = fpext bfloat %xb1 to float
+  %fa1 = call fast float @air.fast_fabs.f32(float %xf1) #11
+  %am_n = call fast float @air.fast_fmax.f32(float %am, float %fa1) #11
+  %c1_n = add nuw i32 %c1, 32
+  %more1 = icmp ult i32 %c1_n, {K}
+  br i1 %more1, label %l1, label %red
+red:
+  %ram = call fast float @air.simd_max.f32(float %am_n) #15
+  %ram_c = call fast float @air.fast_fmax.f32(float %ram, float {eps_hex}) #11
+  %sc = fmul fast float %ram_c, {inv127_hex}
+  %inv = fdiv fast float 1.000000e+00, %sc
+  %is0 = icmp eq i32 %lane, 0
+  br i1 %is0, label %wr_s, label %l2_pre
+wr_s:
+  %ps = getelementptr inbounds float, float addrspace(1)* %SX, i64 %row64
+  store float %sc, float addrspace(1)* %ps, align 4
+  br label %l2_pre
+l2_pre:
+  br label %l2
+l2:
+  %c2 = phi i32 [ %lane, %l2_pre ], [ %c2_n, %l2 ]
+  %c2_64 = zext i32 %c2 to i64
+  %idx2 = add nuw nsw i64 %base, %c2_64
+  %px2 = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %idx2
+  %xb2 = load bfloat, bfloat addrspace(1)* %px2, align 2
+  %xf2 = fpext bfloat %xb2 to float
+  %qs = fmul fast float %xf2, %inv
+  %qr = call fast float @air.fast_rint.f32(float %qs) #11
+  %qc = call fast float @air.fast_clamp.f32(float %qr, float -1.270000e+02, float 1.270000e+02) #11
+  %qi = call i8 @air.convert.s.i8.f.f32(float %qc) #11
+  %py = getelementptr inbounds i8, i8 addrspace(1)* %Y, i64 %idx2
+  store i8 %qi, i8 addrspace(1)* %py, align 1
+  %c2_n = add nuw i32 %c2, 32
+  %more2 = icmp ult i32 %c2_n, {K}
+  br i1 %more2, label %l2, label %done
+done:
+  ret void
+}}
+"""
+        return self._register(AirKernelSpec(name, kind, 32), ir)
+
+    # ------------------------------------------------------------------
+    # Universal Apple AIR Mixed-Stratum Packer: BF16 -> (BF16_hi, INT8/INT4_lo, sX_f32)
+    # ------------------------------------------------------------------
+    def add_pack_mixed_stratum_air(
+        self,
+        name: str,
+        rows: int,
+        K: int,
+        k_bf16: int,
+        q_bits: int = 8,
+    ) -> AirKernelSpec:
+        kind = "air_4b_pmix"
+        if name in self._seen:
+            return AirKernelSpec(name, kind, 32)
+        k_q = K - k_bf16
+        if k_bf16 < 32 or (k_bf16 % 32) != 0 or k_q < 64 or (k_q % 64) != 0:
+            raise ValueError(f"Invalid mixed stratum split K={K} k_bf16={k_bf16} k_q={k_q}")
+        eps_hex = _f32_llvm_hex(1.0e-8)
+        qmax = 7.0 if q_bits == 4 else 127.0
+        inv_qmax_hex = _f32_llvm_hex(1.0 / qmax)
+        qmax_pos_hex = _f32_llvm_hex(qmax)
+        qmax_neg_hex = _f32_llvm_hex(-qmax)
+        if q_bits == 4:
+            lo_stride = k_q // 2
+            quant_loop = f"""l2:
+  %p2 = phi i32 [ %lane, %l2_pre ], [ %p2_n, %l2 ]
+  %j0 = shl nuw i32 %p2, 1
+  %j1 = or i32 %j0, 1
+  %c0 = add nuw i32 %j0, {k_bf16}
+  %c1 = add nuw i32 %j1, {k_bf16}
+  %c0_64 = zext i32 %c0 to i64
+  %c1_64 = zext i32 %c1 to i64
+  %ix0 = add nuw nsw i64 %base, %c0_64
+  %ix1 = add nuw nsw i64 %base, %c1_64
+  %px0 = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %ix0
+  %px1 = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %ix1
+  %b0 = load bfloat, bfloat addrspace(1)* %px0, align 2
+  %b1 = load bfloat, bfloat addrspace(1)* %px1, align 2
+  %f0 = fpext bfloat %b0 to float
+  %f1 = fpext bfloat %b1 to float
+  %s0 = fmul fast float %f0, %inv
+  %s1 = fmul fast float %f1, %inv
+  %r0 = call fast float @air.fast_rint.f32(float %s0) #11
+  %r1 = call fast float @air.fast_rint.f32(float %s1) #11
+  %cl0 = call fast float @air.fast_clamp.f32(float %r0, float {qmax_neg_hex}, float {qmax_pos_hex}) #11
+  %cl1 = call fast float @air.fast_clamp.f32(float %r1, float {qmax_neg_hex}, float {qmax_pos_hex}) #11
+  %q0 = call i8 @air.convert.s.i8.f.f32(float %cl0) #11
+  %q1 = call i8 @air.convert.s.i8.f.f32(float %cl1) #11
+  %n0 = and i8 %q0, 15
+  %n1a = and i8 %q1, 15
+  %n1 = shl i8 %n1a, 4
+  %pk = or i8 %n0, %n1
+  %p2_64 = zext i32 %p2 to i64
+  %ilo = add nuw nsw i64 %base_lo, %p2_64
+  %plo = getelementptr inbounds i8, i8 addrspace(1)* %X_lo, i64 %ilo
+  store i8 %pk, i8 addrspace(1)* %plo, align 1
+  %p2_n = add nuw i32 %p2, 32
+  %more2 = icmp ult i32 %p2_n, {lo_stride}
+  br i1 %more2, label %l2, label %done"""
+        else:
+            lo_stride = k_q
+            quant_loop = f"""l2:
+  %j2 = phi i32 [ %lane, %l2_pre ], [ %j2_n, %l2 ]
+  %c2 = add nuw i32 %j2, {k_bf16}
+  %c2_64 = zext i32 %c2 to i64
+  %ix2 = add nuw nsw i64 %base, %c2_64
+  %px2 = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %ix2
+  %b2 = load bfloat, bfloat addrspace(1)* %px2, align 2
+  %f2 = fpext bfloat %b2 to float
+  %s2 = fmul fast float %f2, %inv
+  %r2 = call fast float @air.fast_rint.f32(float %s2) #11
+  %cl2 = call fast float @air.fast_clamp.f32(float %r2, float {qmax_neg_hex}, float {qmax_pos_hex}) #11
+  %q2 = call i8 @air.convert.s.i8.f.f32(float %cl2) #11
+  %j2_64 = zext i32 %j2 to i64
+  %ilo = add nuw nsw i64 %base_lo, %j2_64
+  %plo = getelementptr inbounds i8, i8 addrspace(1)* %X_lo, i64 %ilo
+  store i8 %q2, i8 addrspace(1)* %plo, align 1
+  %j2_n = add nuw i32 %j2, 32
+  %more2 = icmp ult i32 %j2_n, {k_q}
+  br i1 %more2, label %l2, label %done"""
+        ir = f"""
+define void @{name}(bfloat addrspace(1)* noundef "air-buffer-no-alias" %X, bfloat addrspace(1)* noundef "air-buffer-no-alias" %X_hi, i8 addrspace(1)* noundef "air-buffer-no-alias" %X_lo, float addrspace(1)* noundef "air-buffer-no-alias" %SX, i32 noundef %lane, i32 noundef %group) local_unnamed_addr #0 {{
+entry:
+  %oob = icmp uge i32 %group, {rows}
+  br i1 %oob, label %done, label %body
+body:
+  %row64 = zext i32 %group to i64
+  %base = mul nuw nsw i64 %row64, {K}
+  %base_hi = mul nuw nsw i64 %row64, {k_bf16}
+  %base_lo = mul nuw nsw i64 %row64, {lo_stride}
+  br label %l0
+l0:
+  %ch = phi i32 [ %lane, %body ], [ %ch_n, %l0 ]
+  %ch_64 = zext i32 %ch to i64
+  %ixh = add nuw nsw i64 %base, %ch_64
+  %pxh = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %ixh
+  %vh = load bfloat, bfloat addrspace(1)* %pxh, align 2
+  %ihi = add nuw nsw i64 %base_hi, %ch_64
+  %phi_p = getelementptr inbounds bfloat, bfloat addrspace(1)* %X_hi, i64 %ihi
+  store bfloat %vh, bfloat addrspace(1)* %phi_p, align 2
+  %ch_n = add nuw i32 %ch, 32
+  %more0 = icmp ult i32 %ch_n, {k_bf16}
+  br i1 %more0, label %l0, label %l1
+l1:
+  %j1 = phi i32 [ %lane, %l0 ], [ %j1_n, %l1 ]
+  %am = phi float [ 0.000000e+00, %l0 ], [ %am_n, %l1 ]
+  %c1 = add nuw i32 %j1, {k_bf16}
+  %c1_64 = zext i32 %c1 to i64
+  %ix1 = add nuw nsw i64 %base, %c1_64
+  %px1 = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %ix1
+  %xb1 = load bfloat, bfloat addrspace(1)* %px1, align 2
+  %xf1 = fpext bfloat %xb1 to float
+  %fa1 = call fast float @air.fast_fabs.f32(float %xf1) #11
+  %am_n = call fast float @air.fast_fmax.f32(float %am, float %fa1) #11
+  %j1_n = add nuw i32 %j1, 32
+  %more1 = icmp ult i32 %j1_n, {k_q}
+  br i1 %more1, label %l1, label %red
+red:
+  %ram = call fast float @air.simd_max.f32(float %am_n) #15
+  %ram_c = call fast float @air.fast_fmax.f32(float %ram, float {eps_hex}) #11
+  %sc = fmul fast float %ram_c, {inv_qmax_hex}
+  %inv = fdiv fast float 1.000000e+00, %sc
+  %is0 = icmp eq i32 %lane, 0
+  br i1 %is0, label %wr_s, label %l2_pre
+wr_s:
+  %ps = getelementptr inbounds float, float addrspace(1)* %SX, i64 %row64
+  store float %sc, float addrspace(1)* %ps, align 4
+  br label %l2_pre
+l2_pre:
+  br label %l2
+{quant_loop}
+done:
+  ret void
+}}
+"""
+        return self._register(AirKernelSpec(name, kind, 32), ir)
+
+    # ------------------------------------------------------------------
     # 18. Register-Fused Dual-Accumulator Contraction: O = act(X @ Wg^T) * (X @ Wu^T)
     #     Loads X ONCE, runs two matmul2d accumulators, fuses act(G)*U in registers!
     # ------------------------------------------------------------------
@@ -6251,6 +6461,10 @@ define linkonce_odr hidden i64 @mesh_tensor_size() local_unnamed_addr #2 {{
                 "void (bfloat addrspace(1)*, bfloat addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)*, float addrspace(1)*, float addrspace(1)*, bfloat addrspace(1)*, <3 x i32>)*",
                 "!135",
             ),
+            "air_4b_pmix": (
+                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, i8 addrspace(1)*, float addrspace(1)*, i32, i32)*",
+                "!136",
+            ),
         }
 
         k_meta_ids: List[str] = []
@@ -6428,6 +6642,13 @@ attributes #15 = {{ convergent nounwind willreturn }}
 !280 = !{{i32 5, !"air.buffer", !"air.location_index", i32 5, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"sB"}}
 !281 = !{{i32 6, !"air.buffer", !"air.location_index", i32 6, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"O"}}
 !282 = !{{i32 7, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"group"}}
+
+!136 = !{{!210, !283, !284, !285, !286, !287}}
+!283 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"X_hi"}}
+!284 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"X_lo"}}
+!285 = !{{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"SX"}}
+!286 = !{{i32 4, !"air.thread_index_in_simdgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"lane"}}
+!287 = !{{i32 5, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"group"}}
 """ + "\n".join(k_meta_defs) + "\n"
 
         bodies = "".join(self._bodies)
@@ -6621,6 +6842,12 @@ def lower_mesh_ir_to_air(
                 kernel_name,
                 spec["M"], spec["N"], spec["K_bf16"], spec["K_q"],
                 q_bits=spec.get("q_bits", 8), scale=spec.get("scale", 1.0),
+            )
+        elif sk == "quant_row_i8":
+            mb.add_quant_row_i8_air(kernel_name, spec["rows"], spec["K"])
+        elif sk == "pack_mixed_stratum":
+            mb.add_pack_mixed_stratum_air(
+                kernel_name, spec["rows"], spec["K"], spec["k_bf16"], q_bits=spec.get("q_bits", 8)
             )
         elif sk == "dual_contract_act_bf16":
             mb.add_dual_contraction_act_bf16(kernel_name, spec["dual"], spec["BM"], spec["BN"], spec["nsg"])

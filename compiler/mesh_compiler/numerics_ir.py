@@ -566,8 +566,8 @@ def build_node_kernel_specs(
         # Select native hardware operand supported on THIS node.
         operand = p.preferred_operand
         if not node.supports_mma(operand):
-            fallback = node.best_mma_operand(struct.supported_operands())
-            operand = fallback if fallback is not None else HwOperand.BF16
+            best_op = node.best_mma_operand(struct.supported_operands())
+            operand = best_op if best_op is not None else HwOperand.BF16
 
         # Select execution codomain consistent with native hardware support.
         if is_sm120 and p.codec == StorageCodec.BF16:
@@ -803,9 +803,7 @@ def select_as5_codec(
       - RESIDUAL_ACT / WIRE_COMM: optimizes encode + wire + decode on link_gbps with async slack_us.
     """
     eff_fail_closed = fail_closed or (
-        contract is not None
-        and not contract.allow_degraded_fallback
-        and not contract.allow_bf16_auto
+        contract is not None and not contract.allow_bf16_auto
     )
     require_fp32_native = (
         contract is not None and "fp32_native" in contract.mandatory_features
@@ -975,9 +973,7 @@ def solve_as5_block_split(
     Remainder channels are ALWAYS promoted upward (bulk -> mid -> hp), never demoted to a
     lower-precision tier, guaranteeing SNR >= min_snr_db and identical tier alignment across TP ranks.
     """
-    eff_fail_closed = fail_closed or (
-        contract is not None and not contract.allow_degraded_fallback
-    )
+    eff_fail_closed = fail_closed or (contract is not None)
     tp = max(1, int(tp_size))
     rank = max(0, min(int(tp_rank), tp - 1))
     kt = int(k_total)
@@ -1061,7 +1057,7 @@ def solve_as5_block_split(
                 f"No feasible BlockSplit partition satisfies min_snr_db={min_snr_db} "
                 f"for k_local={k_local} (hp_codec={hp_codec.name}, snr={spec_hp.snr_db})"
             )
-        # Legacy fallback: promote all local channels to HP (exact BF16).
+        # Unconstrained mode: promote all local channels to HP (exact BF16).
         t_hp = spec_hp.linear_time_us(m, n, k_local)
         best_tuple = (t_hp, 0, 0, k_local, spec_hp.snr_db)
 
@@ -1717,7 +1713,7 @@ class PassAutoBlockSplitLinear:
                     in_hadamard_basis=(codec_tier in HADAMARD_CODECS),
                 )
                 pack_outs[ti] = act_name
-                # Default fallback to original weight buffer if tier-specific weights were not pre-split.
+                # Default to original weight buffer if tier-specific weights were not pre-split.
                 eff_w = w_buf if w_buf is not None else (node.inputs[1] if len(node.inputs) > 1 else None)
                 eff_s = s_buf if s_buf is not None else (node.inputs[2] if len(node.inputs) > 2 else None)
                 active_tiers.append((act_name, k_tier, codec_tier, eff_w, eff_s, m_buf))
@@ -5235,10 +5231,32 @@ class PassPlanAirLowering:
     ) -> AirOpPlan | None:
         k = int(nd.kind)
 
-        # ---- 0. Op-agnostic compiler-synthesized AIR kernels (einsum, FlashAttention, dual-act) ----
+        # ---- 0. Op-agnostic compiler-synthesized AIR kernels (einsum, FlashAttention, dual-act, BlockSplit packers) ----
         if k == MG_OP_AIR_KERNEL:
             import hashlib as _hl
 
+            if "quant_row_i8" in nd.attrs:
+                qs = nd.attrs["quant_row_i8"]
+                rows_q, k_q = int(qs["rows"]), int(qs["K"])
+                kn = f"air_qrow_i8_{rows_q}x{k_q}"
+                return AirOpPlan(
+                    kernel=kn,
+                    grid=(rows_q, 1, 1),
+                    tg=(32, 1, 1),
+                    abi_tag=int(AirAbiTag.GENERIC_AIR),
+                    emitter_spec={"kind": "quant_row_i8", "rows": rows_q, "K": k_q},
+                )
+            if "pack_mixed_stratum" in nd.attrs:
+                ps = nd.attrs["pack_mixed_stratum"]
+                rows_p, k_p, k_bf, qb = int(ps["rows"]), int(ps["K"]), int(ps["k_bf16"]), int(ps.get("q_bits", 8))
+                kn = f"air_pmix_{rows_p}x{k_p}_h{k_bf}_q{qb}"
+                return AirOpPlan(
+                    kernel=kn,
+                    grid=(rows_p, 1, 1),
+                    tg=(32, 1, 1),
+                    abi_tag=int(AirAbiTag.GENERIC_AIR),
+                    emitter_spec={"kind": "pack_mixed_stratum", "rows": rows_p, "K": k_p, "k_bf16": k_bf, "q_bits": qb},
+                )
             if "streaming_softmax" in nd.attrs:
                 from .einsum_ir import select_streaming_softmax_schedule
 
@@ -5247,14 +5265,22 @@ class PassPlanAirLowering:
                 BQ = int(sched.bq)
                 D_v = int(sc.D_v)
                 BV = 128 if (sched.full_dv_resident and D_v > 64) else (64 if D_v > 32 else 32)
-                sig = _hl.blake2b(f"{sc!r}:{sched!r}".encode("utf-8"), digest_size=6).hexdigest()
-                kn = f"air_fa4_q{sc.Q_len}_k{sc.KV_len}_d{sc.D_k}x{sc.D_v}_{sig}"
+                qd, kd = sched.q_domain, sched.k_domain
+                is_i8 = (
+                    qd is not None
+                    and kd is not None
+                    and qd.mma_flavor(kd) == "8@8_i8"
+                    and len(nd.inputs) == 5
+                )
+                kind_s = "streaming_softmax_i8" if is_i8 else "streaming_softmax_bf16"
+                sig = _hl.blake2b(f"{kind_s}:{sc!r}:{sched!r}".encode("utf-8"), digest_size=6).hexdigest()
+                kn = f"air_fa4_{'i8' if is_i8 else 'bf16'}_q{sc.Q_len}_k{sc.KV_len}_d{sc.D_k}x{sc.D_v}_{sig}"
                 return AirOpPlan(
                     kernel=kn,
                     grid=((int(sc.Q_len) + BQ - 1) // BQ, (D_v + BV - 1) // BV, int(sc.total_batch)),
                     tg=(128, 1, 1),
                     abi_tag=int(AirAbiTag.GENERIC_AIR),
-                    emitter_spec={"kind": "streaming_softmax_bf16", "sc": sc},
+                    emitter_spec={"kind": kind_s, "sc": sc},
                 )
             if "dual_contract_act" in nd.attrs:
                 du = nd.attrs["dual_contract_act"]
@@ -5269,7 +5295,38 @@ class PassPlanAirLowering:
                     emitter_spec={"kind": "dual_contract_act_bf16", "dual": du, "BM": bm, "BN": bn, "nsg": nsg},
                 )
             if "einsum_contract" in nd.attrs:
+                from .einsum_ir import TensorAtom
+
                 c = nd.attrs["einsum_contract"]
+                ad, bd = c.a_domain, c.b_domain
+                if (
+                    ad is not None
+                    and bd is not None
+                    and ad.mma_flavor(bd) == "mixed_strata"
+                    and len(nd.inputs) == 6
+                    and int(c.total_batch) == 1
+                ):
+                    k_bf16 = sum(int(s.col_extent) for s in ad.strata if s.atom == TensorAtom.BF16)
+                    k_q = int(c.K) - k_bf16
+                    q_bits = 4 if any(s.atom == TensorAtom.INT4_SYM for s in bd.strata) else 8
+                    sc_val = float(c.scale_a) * float(c.epilogue.scale)
+                    sig = _hl.blake2b(f"mx:{c.M}x{c.N}x{k_bf16}+{k_q}:q{q_bits}:{sc_val}".encode("utf-8"), digest_size=6).hexdigest()
+                    kn = f"air_mx_{c.M}x{c.N}_h{k_bf16}_q{k_q}_b{q_bits}_{sig}"
+                    return AirOpPlan(
+                        kernel=kn,
+                        grid=((int(c.M) + 63) // 64, (int(c.N) + 63) // 64, 1),
+                        tg=(128, 1, 1),
+                        abi_tag=int(AirAbiTag.GENERIC_AIR),
+                        emitter_spec={
+                            "kind": "mixed_stratum_air",
+                            "M": int(c.M),
+                            "N": int(c.N),
+                            "K_bf16": k_bf16,
+                            "K_q": k_q,
+                            "q_bits": q_bits,
+                            "scale": sc_val,
+                        },
+                    )
                 bm, bn, nsg = cap.select_tile("bf16", int(c.M), int(c.N))
                 sig = _hl.blake2b(f"{c!r}:{bm}:{bn}:{nsg}".encode("utf-8"), digest_size=6).hexdigest()
                 kn = f"air_ein_{c.M}x{c.N}x{c.K}_{sig}"
@@ -5314,7 +5371,9 @@ class PassPlanAirLowering:
                 if cd.sparse_k not in (1, 2, 4) or int(cd.sparse_dt) not in (0, 1) or int(cd.lut_kind) != 0 or not x_is_rotated:
                     return None
                 if has_sc:
-                    return None  # keep softcap+sparse on fallback until post-softcap is needed
+                    raise NotImplementedError(
+                        "softcap + sparse outlier decomposition is not yet supported in literal AIR emitter"
+                    )
 
             # (a) MPP_I8 execution codomain: INT8 / INT6 / INT4 with PER_ROW_FP32 scales
             if exec_cd in (0, int(ExecCodomain.MPP_I8)) and cd.scale_fmt == ScaleFmt.PER_ROW_FP32:
@@ -5931,6 +5990,10 @@ class PassSolveOptimalBlockSplitDtypes:
         total = 0
         solved = 0
         flavors: list[str] = []
+        new_nodes: list[IRNode] = []
+        pack_seq = 0
+
+        from .einsum_ir import TensorAtom
 
         for node in graph.nodes:
             op_snr = float(node.attrs.get("min_snr_db", self.min_snr_db))
@@ -5961,12 +6024,54 @@ class PassSolveOptimalBlockSplitDtypes:
                 flav = qd.mma_flavor(kd)
                 if flav == "8@8_fp8" and vd.is_uniform and vd.primary_atom == qd.primary_atom:
                     flav = "8@8_fp8_full"
+                # On Apple AIR ABI v2+, materialize the solved literal 8@8 INT8 strata via single-CB AIR packers
+                if (
+                    target == "apple_air"
+                    and abi_ver >= 2
+                    and flav == "8@8_i8"
+                    and len(node.inputs) == 3
+                    and int(sc.stride_q_m) == int(sc.D_k)
+                    and int(sc.stride_k_l) == int(sc.D_k)
+                    and node.inputs[0] in graph.values
+                    and node.inputs[1] in graph.values
+                    and graph.values[node.inputs[0]].mg_dtype == MG_DTYPE_BF16
+                    and graph.values[node.inputs[1]].mg_dtype == MG_DTYPE_BF16
+                ):
+                    q_nm, k_nm, v_nm = node.inputs[0], node.inputs[1], node.inputs[2]
+                    q_rows = int(sc.total_batch) * int(sc.Q_len)
+                    k_rows = int(sc.total_batch) * int(sc.KV_len)
+                    dk = int(sc.D_k)
+                    qi8_nm = f"__bs_qi8_{pack_seq}"
+                    sq_nm = f"__bs_sq_{pack_seq}"
+                    ki8_nm = f"__bs_ki8_{pack_seq}"
+                    sk_nm = f"__bs_sk_{pack_seq}"
+                    pack_seq += 1
+                    graph.values[qi8_nm] = IRValue(qi8_nm, (q_rows, dk), MG_DTYPE_I8, q_rows * dk)
+                    graph.values[sq_nm] = IRValue(sq_nm, (q_rows,), MG_DTYPE_F32, q_rows * 4)
+                    graph.values[ki8_nm] = IRValue(ki8_nm, (k_rows, dk), MG_DTYPE_I8, k_rows * dk)
+                    graph.values[sk_nm] = IRValue(sk_nm, (k_rows,), MG_DTYPE_F32, k_rows * 4)
+                    new_nodes.append(IRNode(
+                        kind=MG_OP_AIR_KERNEL,
+                        mg_dtype=MG_DTYPE_I8,
+                        inputs=[q_nm],
+                        outputs=[qi8_nm, sq_nm],
+                        attrs={"quant_row_i8": {"rows": q_rows, "K": dk}},
+                    ))
+                    new_nodes.append(IRNode(
+                        kind=MG_OP_AIR_KERNEL,
+                        mg_dtype=MG_DTYPE_I8,
+                        inputs=[k_nm],
+                        outputs=[ki8_nm, sk_nm],
+                        attrs={"quant_row_i8": {"rows": k_rows, "K": dk}},
+                    ))
+                    node.inputs = [qi8_nm, ki8_nm, v_nm, sq_nm, sk_nm]
                 node.attrs["block_split_solved"] = True
                 node.attrs["block_split_flavor"] = flav
                 node.attrs["block_split_pred_snr_db"] = pred_snr
                 node.attrs["block_split_rel_cost"] = rel_cost
                 flavors.append(f"attn:{flav}")
                 solved += 1
+                new_nodes.append(node)
 
             elif node.kind == MG_OP_AIR_KERNEL and "einsum_contract" in node.attrs:
                 total += 1
@@ -5980,12 +6085,64 @@ class PassSolveOptimalBlockSplitDtypes:
                     pred_snr, rel_cost = op_snr, 1.0
                 node.attrs["einsum_contract"] = _dc_replace(ec, a_domain=ad, b_domain=bd)
                 flav = ad.mma_flavor(bd)
+                # On Apple AIR ABI v2+, materialize the solved intra-tensor mixed strata via single-CB AIR packers
+                if (
+                    target == "apple_air"
+                    and abi_ver >= 2
+                    and flav == "mixed_strata"
+                    and int(ec.total_batch) == 1
+                    and not ec.trans_a
+                    and ec.trans_b
+                    and not ec.epilogue.act
+                    and float(ec.epilogue.softcap) == 0.0
+                    and len(node.inputs) == 2
+                    and node.inputs[0] in graph.values
+                    and node.inputs[1] in graph.values
+                    and graph.values[node.inputs[0]].mg_dtype == MG_DTYPE_BF16
+                    and graph.values[node.inputs[1]].mg_dtype == MG_DTYPE_BF16
+                ):
+                    k_bf16 = sum(int(s.col_extent) for s in ad.strata if s.atom == TensorAtom.BF16)
+                    k_q = int(ec.K) - k_bf16
+                    b_is_i4 = any(s.atom == TensorAtom.INT4_SYM for s in bd.strata)
+                    if k_bf16 >= 32 and (k_bf16 % 32) == 0 and k_q >= 64 and (k_q % 64) == 0:
+                        a_nm, b_nm = node.inputs[0], node.inputs[1]
+                        M_i, N_i, K_i = int(ec.M), int(ec.N), int(ec.K)
+                        b_lo_stride = (k_q // 2) if b_is_i4 else k_q
+                        ahi_nm = f"__bs_ahi_{pack_seq}"
+                        alo_nm = f"__bs_alo_{pack_seq}"
+                        sa_nm = f"__bs_sa_{pack_seq}"
+                        bhi_nm = f"__bs_bhi_{pack_seq}"
+                        blo_nm = f"__bs_blo_{pack_seq}"
+                        sb_nm = f"__bs_sb_{pack_seq}"
+                        pack_seq += 1
+                        graph.values[ahi_nm] = IRValue(ahi_nm, (M_i, k_bf16), MG_DTYPE_BF16, M_i * k_bf16 * 2)
+                        graph.values[alo_nm] = IRValue(alo_nm, (M_i, k_q), MG_DTYPE_I8, M_i * k_q)
+                        graph.values[sa_nm] = IRValue(sa_nm, (M_i,), MG_DTYPE_F32, M_i * 4)
+                        graph.values[bhi_nm] = IRValue(bhi_nm, (N_i, k_bf16), MG_DTYPE_BF16, N_i * k_bf16 * 2)
+                        graph.values[blo_nm] = IRValue(blo_nm, (N_i, b_lo_stride), MG_DTYPE_I8, N_i * b_lo_stride)
+                        graph.values[sb_nm] = IRValue(sb_nm, (N_i,), MG_DTYPE_F32, N_i * 4)
+                        new_nodes.append(IRNode(
+                            kind=MG_OP_AIR_KERNEL,
+                            mg_dtype=MG_DTYPE_I8,
+                            inputs=[a_nm],
+                            outputs=[ahi_nm, alo_nm, sa_nm],
+                            attrs={"pack_mixed_stratum": {"rows": M_i, "K": K_i, "k_bf16": k_bf16, "q_bits": 8}},
+                        ))
+                        new_nodes.append(IRNode(
+                            kind=MG_OP_AIR_KERNEL,
+                            mg_dtype=MG_DTYPE_I8,
+                            inputs=[b_nm],
+                            outputs=[bhi_nm, blo_nm, sb_nm],
+                            attrs={"pack_mixed_stratum": {"rows": N_i, "K": K_i, "k_bf16": k_bf16, "q_bits": 4 if b_is_i4 else 8}},
+                        ))
+                        node.inputs = [ahi_nm, bhi_nm, alo_nm, blo_nm, sa_nm, sb_nm]
                 node.attrs["block_split_solved"] = True
                 node.attrs["block_split_flavor"] = flav
                 node.attrs["block_split_pred_snr_db"] = pred_snr
                 node.attrs["block_split_rel_cost"] = rel_cost
                 flavors.append(f"einsum:{flav}")
                 solved += 1
+                new_nodes.append(node)
 
             elif node.kind == MG_OP_AIR_KERNEL and "dual_contract_act" in node.attrs:
                 total += 1
@@ -6005,6 +6162,7 @@ class PassSolveOptimalBlockSplitDtypes:
                 node.attrs["block_split_rel_cost"] = rel_cost
                 flavors.append(f"dual:{flav}")
                 solved += 1
+                new_nodes.append(node)
 
             elif node.kind in (MG_OP_LINEAR, MG_OP_WCODEC_LINEAR):
                 total += 1
@@ -6040,6 +6198,11 @@ class PassSolveOptimalBlockSplitDtypes:
                 node.attrs["block_split_flavor"] = flav
                 flavors.append(f"linear:{flav}")
                 solved += 1
+                new_nodes.append(node)
+            else:
+                new_nodes.append(node)
+
+        graph.nodes = new_nodes
 
         assert solved == total, f"Unsolved contractions in BlockSplit audit: {solved}/{total}"
         graph.metadata["block_split_audit"] = {
