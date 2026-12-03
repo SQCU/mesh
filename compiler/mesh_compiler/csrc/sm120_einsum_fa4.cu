@@ -54,18 +54,26 @@ __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 }
 
-__device__ __forceinline__ void ldmatrix_x4(
-    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
-    uint32_t s = cvta_shared_u32(smem_ptr);
+__device__ __forceinline__ void ldmatrix_x4_u32(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t s) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(s));
 }
 
-__device__ __forceinline__ void ldmatrix_x4_trans(
-    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
-    uint32_t s = cvta_shared_u32(smem_ptr);
+__device__ __forceinline__ void ldmatrix_x4_trans_u32(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t s) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(s));
+}
+
+__device__ __forceinline__ void ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+    ldmatrix_x4_u32(r0, r1, r2, r3, cvta_shared_u32(smem_ptr));
+}
+
+__device__ __forceinline__ void ldmatrix_x4_trans(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+    ldmatrix_x4_trans_u32(r0, r1, r2, r3, cvta_shared_u32(smem_ptr));
 }
 
 // 16@16 BF16: HMMA.16816.F32.BF16
@@ -78,6 +86,18 @@ __device__ __forceinline__ void mma_bf16_m16n8k16(
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void mma_bf16_m16n8k16_zero(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    float z = 0.0f;
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(z));
 }
 
 // 8@8 FP8 E4M3: QMMA.16832.F32.E4M3.E4M3
@@ -313,11 +333,22 @@ sm120_fa4_bf16_kernel(
     const int qg0 = q0 + warp * 16 + gid;
     const int qg1 = qg0 + 8;
 
-    const int k_mat = lane >> 3;
-    const int k_r_off = (k_mat >> 1) * 8 + (lane & 7);
-    const int k_c_off = k_mat & 1;
-    const int v_r_off = lane & 15;
-    const int v_c_off = lane >> 4;
+    // 4-reg LICM bases for ldmatrix on sK and sV (eliminates ~120 IMAD/LOP3/LEA per tile!)
+    uint32_t sK_ld_base[4];
+    uint32_t sV_ld_base[4];
+    {
+        const int k_mat = lane >> 3;
+        const int k_r_off = (k_mat >> 1) * 8 + (lane & 7);
+        const int k_c_off = k_mat & 1;
+        const int v_r_off = lane & 15;
+        const int v_c_off = lane >> 4;
+        #pragma unroll
+        for (int t4 = 0; t4 < 4; ++t4) {
+            sK_ld_base[t4] = cvta_shared_u32(&sK[k_r_off * D16 + swz16(k_r_off, t4 * 2 + k_c_off)]);
+            sV_ld_base[t4] = cvta_shared_u32(&sV[v_r_off * D16 + swz16(v_r_off, t4 * 2 + v_c_off)]);
+        }
+    }
+    constexpr uint32_t ROW16_BYTES = 16u * D16 * 16u;  // 4096 B for D=128, 2048 B for D=64
     const int64_t k_tile_step = (int64_t)BKV * sk_l;
     const int64_t v_tile_step = (int64_t)BKV * sv_l;
 
@@ -343,34 +374,39 @@ sm120_fa4_bf16_kernel(
             cp_async_commit();
             gV_cur += v_tile_step;
 
-            // ---- A. Q @ K^T via HMMA.16816.F32.BF16 ----
-            float rS[KV_N8][4];
-            #pragma unroll
-            for (int n = 0; n < KV_N8; ++n) {
-                rS[n][0] = 0.0f; rS[n][1] = 0.0f; rS[n][2] = 0.0f; rS[n][3] = 0.0f;
-            }
+            // ---- A. Q @ K^T via HMMA.16816.F32.BF16 (zero CS2R via RZ on kt==0; alias rP into rS!) ----
+            union {
+                float s[KV_N8][4];
+                uint32_t p[KV_K16][4];
+            } sp;
             #pragma unroll
             for (int kt = 0; kt < K_TILES; ++kt) {
-                int c16 = kt * 2 + k_c_off;
+                const uint32_t kb = sK_ld_base[kt & 3] + (uint32_t)((kt >> 2) * 128u);
                 #pragma unroll
                 for (int np = 0; np < KV_N8 / 2; ++np) {
-                    int row_k = np * 16 + k_r_off;
                     uint32_t b0, b1, b2, b3;
-                    ldmatrix_x4(b0, b1, b2, b3, &sK[row_k * D16 + swz16(row_k, c16)]);
-                    mma_bf16_m16n8k16(rS[2*np][0], rS[2*np][1], rS[2*np][2], rS[2*np][3],
-                                      rQ[kt][0], rQ[kt][1], rQ[kt][2], rQ[kt][3], b0, b1);
-                    mma_bf16_m16n8k16(rS[2*np+1][0], rS[2*np+1][1], rS[2*np+1][2], rS[2*np+1][3],
-                                      rQ[kt][0], rQ[kt][1], rQ[kt][2], rQ[kt][3], b2, b3);
+                    ldmatrix_x4_u32(b0, b1, b2, b3, kb + (uint32_t)np * ROW16_BYTES);
+                    if (kt == 0) {
+                        mma_bf16_m16n8k16_zero(sp.s[2*np][0], sp.s[2*np][1], sp.s[2*np][2], sp.s[2*np][3],
+                                               rQ[0][0], rQ[0][1], rQ[0][2], rQ[0][3], b0, b1);
+                        mma_bf16_m16n8k16_zero(sp.s[2*np+1][0], sp.s[2*np+1][1], sp.s[2*np+1][2], sp.s[2*np+1][3],
+                                               rQ[0][0], rQ[0][1], rQ[0][2], rQ[0][3], b2, b3);
+                    } else {
+                        mma_bf16_m16n8k16(sp.s[2*np][0], sp.s[2*np][1], sp.s[2*np][2], sp.s[2*np][3],
+                                          rQ[kt][0], rQ[kt][1], rQ[kt][2], rQ[kt][3], b0, b1);
+                        mma_bf16_m16n8k16(sp.s[2*np+1][0], sp.s[2*np+1][1], sp.s[2*np+1][2], sp.s[2*np+1][3],
+                                          rQ[kt][0], rQ[kt][1], rQ[kt][2], rQ[kt][3], b2, b3);
+                    }
                 }
             }
 
-            // ---- B. In-Register Base-2 Online Softmax with FFMA(s, scale_l2, -m_l2)! ----
+            // ---- B. In-Register Base-2 Online Softmax with FFMA + FA4 alpha_skip rescale elision! ----
             float rm0 = kNegInf, rm1 = kNegInf;
             if constexpr (IS_INNER && !HAS_SOFTCAP) {
                 #pragma unroll
                 for (int n = 0; n < KV_N8; ++n) {
-                    rm0 = fmaxf(rm0, fmaxf(rS[n][0], rS[n][1]));
-                    rm1 = fmaxf(rm1, fmaxf(rS[n][2], rS[n][3]));
+                    rm0 = fmaxf(rm0, fmaxf(sp.s[n][0], sp.s[n][1]));
+                    rm1 = fmaxf(rm1, fmaxf(sp.s[n][2], sp.s[n][3]));
                 }
                 rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 1));
                 rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 2));
@@ -381,12 +417,12 @@ sm120_fa4_bf16_kernel(
             } else if constexpr (IS_INNER) {
                 #pragma unroll
                 for (int n = 0; n < KV_N8; ++n) {
-                    rS[n][0] = tanhf(rS[n][0] * scale * inv_cap) * cap_l2;
-                    rS[n][1] = tanhf(rS[n][1] * scale * inv_cap) * cap_l2;
-                    rS[n][2] = tanhf(rS[n][2] * scale * inv_cap) * cap_l2;
-                    rS[n][3] = tanhf(rS[n][3] * scale * inv_cap) * cap_l2;
-                    rm0 = fmaxf(rm0, fmaxf(rS[n][0], rS[n][1]));
-                    rm1 = fmaxf(rm1, fmaxf(rS[n][2], rS[n][3]));
+                    sp.s[n][0] = tanhf(sp.s[n][0] * scale * inv_cap) * cap_l2;
+                    sp.s[n][1] = tanhf(sp.s[n][1] * scale * inv_cap) * cap_l2;
+                    sp.s[n][2] = tanhf(sp.s[n][2] * scale * inv_cap) * cap_l2;
+                    sp.s[n][3] = tanhf(sp.s[n][3] * scale * inv_cap) * cap_l2;
+                    rm0 = fmaxf(rm0, fmaxf(sp.s[n][0], sp.s[n][1]));
+                    rm1 = fmaxf(rm1, fmaxf(sp.s[n][2], sp.s[n][3]));
                 }
                 rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 1));
                 rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 2));
@@ -404,12 +440,12 @@ sm120_fa4_bf16_kernel(
                         if constexpr (HAS_SOFTCAP) return tanhf(v * scale * inv_cap) * cap_l2;
                         else return v * scale_l2;
                     };
-                    rS[n][0] = apply_logit(rS[n][0], qg0, kg_a);
-                    rS[n][1] = apply_logit(rS[n][1], qg0, kg_b);
-                    rS[n][2] = apply_logit(rS[n][2], qg1, kg_a);
-                    rS[n][3] = apply_logit(rS[n][3], qg1, kg_b);
-                    rm0 = fmaxf(rm0, fmaxf(rS[n][0], rS[n][1]));
-                    rm1 = fmaxf(rm1, fmaxf(rS[n][2], rS[n][3]));
+                    sp.s[n][0] = apply_logit(sp.s[n][0], qg0, kg_a);
+                    sp.s[n][1] = apply_logit(sp.s[n][1], qg0, kg_b);
+                    sp.s[n][2] = apply_logit(sp.s[n][2], qg1, kg_a);
+                    sp.s[n][3] = apply_logit(sp.s[n][3], qg1, kg_b);
+                    rm0 = fmaxf(rm0, fmaxf(sp.s[n][0], sp.s[n][1]));
+                    rm1 = fmaxf(rm1, fmaxf(sp.s[n][2], sp.s[n][3]));
                 }
                 rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 1));
                 rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 2));
@@ -417,72 +453,81 @@ sm120_fa4_bf16_kernel(
                 rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffff, rm1, 2));
             }
 
-            float mn0 = fmaxf(m0, rm0);
-            float mn1 = fmaxf(m1, rm1);
-
-            if (tile > 0 && mn0 > m0) {
-                float a0 = (m0 <= -1.0e20f) ? 0.0f : exp2f(m0 - mn0);
-                l0 *= a0;
-                #pragma unroll
-                for (int d = 0; d < D_N8; ++d) { rO[d][0] *= a0; rO[d][1] *= a0; }
+            // FA4 conditional rescale elision (alpha_skip = 6.0 log2 units -> max exp2 = 64.0, exact in BF16/FP32!)
+            if (tile == 0) {
+                m0 = rm0;
+                m1 = rm1;
+            } else {
+                const bool upd0 = (rm0 > m0 + 6.0f);
+                const bool upd1 = (rm1 > m1 + 6.0f);
+                if (__any_sync(0xffffffff, upd0)) {
+                    if (upd0) {
+                        float a0 = (m0 <= -1.0e20f) ? 0.0f : exp2f(m0 - rm0);
+                        l0 *= a0;
+                        #pragma unroll
+                        for (int d = 0; d < D_N8; ++d) { rO[d][0] *= a0; rO[d][1] *= a0; }
+                        m0 = rm0;
+                    }
+                }
+                if (__any_sync(0xffffffff, upd1)) {
+                    if (upd1) {
+                        float a1 = (m1 <= -1.0e20f) ? 0.0f : exp2f(m1 - rm1);
+                        l1 *= a1;
+                        #pragma unroll
+                        for (int d = 0; d < D_N8; ++d) { rO[d][2] *= a1; rO[d][3] *= a1; }
+                        m1 = rm1;
+                    }
+                }
             }
-            if (tile > 0 && mn1 > m1) {
-                float a1 = (m1 <= -1.0e20f) ? 0.0f : exp2f(m1 - mn1);
-                l1 *= a1;
-                #pragma unroll
-                for (int d = 0; d < D_N8; ++d) { rO[d][2] *= a1; rO[d][3] *= a1; }
-            }
-            m0 = mn0; m1 = mn1;
 
             float rs0 = 0.0f, rs1 = 0.0f;
-            uint32_t rP[KV_K16][4];
             if constexpr (IS_INNER && !HAS_SOFTCAP) {
                 const float nm0 = -m0, nm1 = -m1;
                 #pragma unroll
                 for (int ks = 0; ks < KV_K16; ++ks) {
                     int n0 = 2 * ks, n1 = 2 * ks + 1;
-                    float p00 = exp2f(fmaf(rS[n0][0], scale_l2, nm0));
-                    float p01 = exp2f(fmaf(rS[n0][1], scale_l2, nm0));
-                    float p02 = exp2f(fmaf(rS[n0][2], scale_l2, nm1));
-                    float p03 = exp2f(fmaf(rS[n0][3], scale_l2, nm1));
-                    float p10 = exp2f(fmaf(rS[n1][0], scale_l2, nm0));
-                    float p11 = exp2f(fmaf(rS[n1][1], scale_l2, nm0));
-                    float p12 = exp2f(fmaf(rS[n1][2], scale_l2, nm1));
-                    float p13 = exp2f(fmaf(rS[n1][3], scale_l2, nm1));
+                    float p00 = exp2f(fmaf(sp.s[n0][0], scale_l2, nm0));
+                    float p01 = exp2f(fmaf(sp.s[n0][1], scale_l2, nm0));
+                    float p02 = exp2f(fmaf(sp.s[n0][2], scale_l2, nm1));
+                    float p03 = exp2f(fmaf(sp.s[n0][3], scale_l2, nm1));
+                    float p10 = exp2f(fmaf(sp.s[n1][0], scale_l2, nm0));
+                    float p11 = exp2f(fmaf(sp.s[n1][1], scale_l2, nm0));
+                    float p12 = exp2f(fmaf(sp.s[n1][2], scale_l2, nm1));
+                    float p13 = exp2f(fmaf(sp.s[n1][3], scale_l2, nm1));
                     rs0 += (p00 + p01) + (p10 + p11);
                     rs1 += (p02 + p03) + (p12 + p13);
-                    rP[ks][0] = pack_bf16x2(p00, p01); rP[ks][1] = pack_bf16x2(p02, p03);
-                    rP[ks][2] = pack_bf16x2(p10, p11); rP[ks][3] = pack_bf16x2(p12, p13);
+                    sp.p[ks][0] = pack_bf16x2(p00, p01); sp.p[ks][1] = pack_bf16x2(p02, p03);
+                    sp.p[ks][2] = pack_bf16x2(p10, p11); sp.p[ks][3] = pack_bf16x2(p12, p13);
                 }
             } else if constexpr (IS_INNER) {
                 #pragma unroll
                 for (int ks = 0; ks < KV_K16; ++ks) {
                     int n0 = 2 * ks, n1 = 2 * ks + 1;
-                    float p00 = exp2f(rS[n0][0] - m0), p01 = exp2f(rS[n0][1] - m0);
-                    float p02 = exp2f(rS[n0][2] - m1), p03 = exp2f(rS[n0][3] - m1);
-                    float p10 = exp2f(rS[n1][0] - m0), p11 = exp2f(rS[n1][1] - m0);
-                    float p12 = exp2f(rS[n1][2] - m1), p13 = exp2f(rS[n1][3] - m1);
+                    float p00 = exp2f(sp.s[n0][0] - m0), p01 = exp2f(sp.s[n0][1] - m0);
+                    float p02 = exp2f(sp.s[n0][2] - m1), p03 = exp2f(sp.s[n0][3] - m1);
+                    float p10 = exp2f(sp.s[n1][0] - m0), p11 = exp2f(sp.s[n1][1] - m0);
+                    float p12 = exp2f(sp.s[n1][2] - m1), p13 = exp2f(sp.s[n1][3] - m1);
                     rs0 += (p00 + p01) + (p10 + p11);
                     rs1 += (p02 + p03) + (p12 + p13);
-                    rP[ks][0] = pack_bf16x2(p00, p01); rP[ks][1] = pack_bf16x2(p02, p03);
-                    rP[ks][2] = pack_bf16x2(p10, p11); rP[ks][3] = pack_bf16x2(p12, p13);
+                    sp.p[ks][0] = pack_bf16x2(p00, p01); sp.p[ks][1] = pack_bf16x2(p02, p03);
+                    sp.p[ks][2] = pack_bf16x2(p10, p11); sp.p[ks][3] = pack_bf16x2(p12, p13);
                 }
             } else {
                 #pragma unroll
                 for (int ks = 0; ks < KV_K16; ++ks) {
                     int n0 = 2 * ks, n1 = 2 * ks + 1;
-                    float p00 = (rS[n0][0] <= -1.0e20f) ? 0.0f : exp2f(rS[n0][0] - m0);
-                    float p01 = (rS[n0][1] <= -1.0e20f) ? 0.0f : exp2f(rS[n0][1] - m0);
-                    float p02 = (rS[n0][2] <= -1.0e20f) ? 0.0f : exp2f(rS[n0][2] - m1);
-                    float p03 = (rS[n0][3] <= -1.0e20f) ? 0.0f : exp2f(rS[n0][3] - m1);
-                    float p10 = (rS[n1][0] <= -1.0e20f) ? 0.0f : exp2f(rS[n1][0] - m0);
-                    float p11 = (rS[n1][1] <= -1.0e20f) ? 0.0f : exp2f(rS[n1][1] - m0);
-                    float p12 = (rS[n1][2] <= -1.0e20f) ? 0.0f : exp2f(rS[n1][2] - m1);
-                    float p13 = (rS[n1][3] <= -1.0e20f) ? 0.0f : exp2f(rS[n1][3] - m1);
+                    float p00 = (sp.s[n0][0] <= -1.0e20f) ? 0.0f : exp2f(sp.s[n0][0] - m0);
+                    float p01 = (sp.s[n0][1] <= -1.0e20f) ? 0.0f : exp2f(sp.s[n0][1] - m0);
+                    float p02 = (sp.s[n0][2] <= -1.0e20f) ? 0.0f : exp2f(sp.s[n0][2] - m1);
+                    float p03 = (sp.s[n0][3] <= -1.0e20f) ? 0.0f : exp2f(sp.s[n0][3] - m1);
+                    float p10 = (sp.s[n1][0] <= -1.0e20f) ? 0.0f : exp2f(sp.s[n1][0] - m0);
+                    float p11 = (sp.s[n1][1] <= -1.0e20f) ? 0.0f : exp2f(sp.s[n1][1] - m0);
+                    float p12 = (sp.s[n1][2] <= -1.0e20f) ? 0.0f : exp2f(sp.s[n1][2] - m1);
+                    float p13 = (sp.s[n1][3] <= -1.0e20f) ? 0.0f : exp2f(sp.s[n1][3] - m1);
                     rs0 += (p00 + p01) + (p10 + p11);
                     rs1 += (p02 + p03) + (p12 + p13);
-                    rP[ks][0] = pack_bf16x2(p00, p01); rP[ks][1] = pack_bf16x2(p02, p03);
-                    rP[ks][2] = pack_bf16x2(p10, p11); rP[ks][3] = pack_bf16x2(p12, p13);
+                    sp.p[ks][0] = pack_bf16x2(p00, p01); sp.p[ks][1] = pack_bf16x2(p02, p03);
+                    sp.p[ks][2] = pack_bf16x2(p10, p11); sp.p[ks][3] = pack_bf16x2(p12, p13);
                 }
             }
             rs0 += __shfl_xor_sync(0xffffffff, rs0, 1); rs0 += __shfl_xor_sync(0xffffffff, rs0, 2);
@@ -504,16 +549,16 @@ sm120_fa4_bf16_kernel(
             // ---- C. O += P @ V via LDSM.16.MT88.4 + HMMA.16816.F32.BF16 ----
             #pragma unroll
             for (int ks = 0; ks < KV_K16; ++ks) {
-                int row_v = ks * 16 + v_r_off;
+                const uint32_t v_ks_off = (uint32_t)ks * ROW16_BYTES;
                 #pragma unroll
                 for (int dp = 0; dp < D_N8 / 2; ++dp) {
-                    int c16 = dp * 2 + v_c_off;
                     uint32_t b0, b1, b2, b3;
-                    ldmatrix_x4_trans(b0, b1, b2, b3, &sV[row_v * D16 + swz16(row_v, c16)]);
+                    ldmatrix_x4_trans_u32(b0, b1, b2, b3,
+                                          sV_ld_base[dp & 3] + (uint32_t)((dp >> 2) * 128u) + v_ks_off);
                     mma_bf16_m16n8k16(rO[2*dp][0], rO[2*dp][1], rO[2*dp][2], rO[2*dp][3],
-                                      rP[ks][0], rP[ks][1], rP[ks][2], rP[ks][3], b0, b1);
+                                      sp.p[ks][0], sp.p[ks][1], sp.p[ks][2], sp.p[ks][3], b0, b1);
                     mma_bf16_m16n8k16(rO[2*dp+1][0], rO[2*dp+1][1], rO[2*dp+1][2], rO[2*dp+1][3],
-                                      rP[ks][0], rP[ks][1], rP[ks][2], rP[ks][3], b2, b3);
+                                      sp.p[ks][0], sp.p[ks][1], sp.p[ks][2], sp.p[ks][3], b2, b3);
                 }
             }
         };
