@@ -3376,7 +3376,8 @@ exit:
 
     # ------------------------------------------------------------------
     # 13. Algebraic Sparse Outlier Residual Accumulator (SEL2+INT6/INT4/INT8)
-    #     32-row uniform-broadcast per simdgroup (W_meta read ONCE per 32 rows!)
+    #     Coalesced block-striding simdgroup (lane = block idx, 4-row reuse of
+    #     W_meta in registers + single-row L1 hits on X + air.simd_sum.f32)
     # ------------------------------------------------------------------
     def add_sel2_accum(
         self,
@@ -3396,8 +3397,19 @@ exit:
         val_ty = "half" if sparse_dt == 1 else "bfloat"
         val_align = 2 if (rec_bytes % 2) == 0 else 1
 
+        phi_init = "\n".join(f"  %a{r} = phi float [ 0.000000e+00, %do_work ], [ %a{r}_end, %bloop ]" for r in range(4))
+        row_prep = []
+        for r in range(4):
+            row_prep += [
+                f"  %r{r}_raw = add nuw i32 %r0, {r}",
+                f"  %r{r}_ok = icmp ult i32 %r{r}_raw, {M}",
+                f"  %r{r}_cl = select i1 %r{r}_ok, i32 %r{r}_raw, i32 {M - 1}",
+                f"  %r{r}_64 = zext i32 %r{r}_cl to i64",
+                f"  %xr{r} = mul nuw i64 %r{r}_64, {K}",
+            ]
+
         step_lines: List[str] = []
-        cur_acc = "%acc"
+        cur_a = [f"%a{r}" for r in range(4)]
         for s in range(sparse_k):
             p = f"s{s}"
             val_byte_off = sparse_k + s * 2
@@ -3407,42 +3419,67 @@ exit:
                 f"  %{p}_ib = load i8, i8 addrspace(1)* %{p}_ip, align 1",
                 f"  %{p}_i64 = zext i8 %{p}_ib to i64",
                 f"  %{p}_k = or i64 %k_blk, %{p}_i64",
-                f"  %{p}_xoff = add nuw i64 %x_row, %{p}_k",
-            ]
-            if x_is_i8:
-                step_lines += [
-                    f"  %{p}_xp = getelementptr inbounds i8, i8 addrspace(1)* %X, i64 %{p}_xoff",
-                    f"  %{p}_xb = load i8, i8 addrspace(1)* %{p}_xp, align 1",
-                    f"  %{p}_xi = sext i8 %{p}_xb to i32",
-                    f"  %{p}_xf = call fast float @air.convert.f.f32.s.i32(i32 %{p}_xi) #11",
-                ]
-            else:
-                step_lines += [
-                    f"  %{p}_xp = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %{p}_xoff",
-                    f"  %{p}_xb = load bfloat, bfloat addrspace(1)* %{p}_xp, align 2",
-                    f"  %{p}_xf = fpext bfloat %{p}_xb to float",
-                ]
-            step_lines += [
                 f"  %{p}_vo = add nuw i64 %m_base, {val_byte_off}",
                 f"  %{p}_vp8 = getelementptr inbounds i8, i8 addrspace(1)* %WM, i64 %{p}_vo",
                 f"  %{p}_vp = bitcast i8 addrspace(1)* %{p}_vp8 to {val_ty} addrspace(1)*",
                 f"  %{p}_vv = load {val_ty}, {val_ty} addrspace(1)* %{p}_vp, align {val_align}",
                 f"  %{p}_vf = fpext {val_ty} %{p}_vv to float",
-                f"  %{p}_pr = fmul fast float %{p}_xf, %{p}_vf",
-                f"  %{p}_an = fadd fast float {cur_acc}, %{p}_pr",
             ]
-            cur_acc = f"%{p}_an"
+            for r in range(4):
+                pr = f"{p}_r{r}"
+                step_lines.append(f"  %{pr}_xo = add nuw i64 %xr{r}, %{p}_k")
+                if x_is_i8:
+                    step_lines += [
+                        f"  %{pr}_xp = getelementptr inbounds i8, i8 addrspace(1)* %X, i64 %{pr}_xo",
+                        f"  %{pr}_xb = load i8, i8 addrspace(1)* %{pr}_xp, align 1",
+                        f"  %{pr}_xi = sext i8 %{pr}_xb to i32",
+                        f"  %{pr}_xf = call fast float @air.convert.f.f32.s.i32(i32 %{pr}_xi) #11",
+                    ]
+                else:
+                    step_lines += [
+                        f"  %{pr}_xp = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %{pr}_xo",
+                        f"  %{pr}_xb = load bfloat, bfloat addrspace(1)* %{pr}_xp, align 2",
+                        f"  %{pr}_xf = fpext bfloat %{pr}_xb to float",
+                    ]
+                out_nm = f"%a{r}_end" if (s == sparse_k - 1) else f"%{pr}_an"
+                step_lines += [
+                    f"  %{pr}_pr = fmul fast float %{pr}_xf, %{p}_vf",
+                    f"  {out_nm} = fadd fast float {cur_a[r]}, %{pr}_pr",
+                ]
+                cur_a[r] = out_nm
+
+        red_lines = [f"  %sum{r} = call fast float @air.simd_sum.f32(float %a{r}_end) #15" for r in range(4)]
+        st_lines: List[str] = []
+        for r in range(4):
+            st_lines += [
+                f"  br i1 %r{r}_ok, label %st_r{r}, label %nx_r{r}",
+                f"st_r{r}:",
+            ]
+            if x_is_i8:
+                st_lines += [
+                    f"  %sx{r}_p = getelementptr inbounds float, float addrspace(1)* %SX, i64 %r{r}_64",
+                    f"  %sx{r} = load float, float addrspace(1)* %sx{r}_p, align 4",
+                    f"  %d{r} = fmul fast float %sum{r}, %sx{r}",
+                ]
+            else:
+                st_lines.append(f"  %d{r} = fadd fast float %sum{r}, 0.000000e+00")
+            st_lines += [
+                f"  %yr{r} = mul nuw i64 %r{r}_64, {N}",
+                f"  %yo{r} = add nuw i64 %yr{r}, %col64",
+                f"  %yp{r} = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %yo{r}",
+                f"  %ob{r} = load bfloat, bfloat addrspace(1)* %yp{r}, align 2",
+                f"  %of{r} = fpext bfloat %ob{r} to float",
+                f"  %nf{r} = fadd fast float %of{r}, %d{r}",
+                f"  %nb{r} = fptrunc float %nf{r} to bfloat",
+                f"  store bfloat %nb{r}, bfloat addrspace(1)* %yp{r}, align 2",
+                f"  br label %nx_r{r}",
+                f"nx_r{r}:",
+            ]
 
         if x_is_i8:
             sig = 'i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %X, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SX, i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %WM, bfloat addrspace(1)* nocapture noundef "air-buffer-no-alias" %Y, i32 noundef %tid, <2 x i32> noundef %group'
-            scale_acc = (
-                "  %sxp = getelementptr inbounds float, float addrspace(1)* %SX, i64 %row64\n"
-                "  %sx = load float, float addrspace(1)* %sxp, align 4\n"
-                f"  %delta = fmul fast float {cur_acc}, %sx"
-            )
         else:
             sig = 'bfloat addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %X, i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %WM, bfloat addrspace(1)* nocapture noundef "air-buffer-no-alias" %Y, i32 noundef %tid, <2 x i32> noundef %group'
-            scale_acc = f"  %delta = fadd fast float {cur_acc}, 0.000000e+00"
 
         ir = f"""
 define void @{name}({sig}) local_unnamed_addr #0 {{
@@ -3451,41 +3488,45 @@ entry:
   %gy = extractelement <2 x i32> %group, i64 1
   %sg = lshr i32 %tid, 5
   %lane = and i32 %tid, 31
-  %r0 = shl nuw i32 %gx, 5
-  %row = add nuw i32 %r0, %lane
+  %r0 = shl nuw i32 %gx, 2
   %c0 = shl nuw i32 %gy, 2
   %col = add nuw i32 %c0, %sg
-  %r_ok = icmp ult i32 %row, {M}
   %c_ok = icmp ult i32 %col, {N}
-  %ok = and i1 %r_ok, %c_ok
+  %r_ok = icmp ult i32 %r0, {M}
+  %ok = and i1 %c_ok, %r_ok
   br i1 %ok, label %do_work, label %exit
 do_work:
-  %row64 = zext i32 %row to i64
   %col64 = zext i32 %col to i64
-  %x_row = mul nuw i64 %row64, {K}
   %m_row = mul nuw i64 %col64, {n_blks * rec_bytes}
-  br label %bloop
+{chr(10).join(row_prep)}
+  %lane_ok = icmp ult i32 %lane, {n_blks}
+  br i1 %lane_ok, label %bloop, label %zero_lane
+zero_lane:
+  br label %finish
 bloop:
-  %b = phi i32 [ 0, %do_work ], [ %b_n, %bloop ]
-  %acc = phi float [ 0.000000e+00, %do_work ], [ {cur_acc}, %bloop ]
+  %b = phi i32 [ %lane, %do_work ], [ %b_n, %bloop ]
+{phi_init}
   %b64 = zext i32 %b to i64
   %k_blk = shl nuw i64 %b64, 6
   %m_boff = mul nuw i64 %b64, {rec_bytes}
   %m_base = add nuw i64 %m_row, %m_boff
 {chr(10).join(step_lines)}
-  %b_n = add nuw i32 %b, 1
+  %b_n = add nuw i32 %b, 32
   %more = icmp ult i32 %b_n, {n_blks}
   br i1 %more, label %bloop, label %finish
 finish:
-{scale_acc}
-  %y_row = mul nuw i64 %row64, {N}
-  %y_off = add nuw i64 %y_row, %col64
-  %yp = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_off
-  %ob = load bfloat, bfloat addrspace(1)* %yp, align 2
-  %of = fpext bfloat %ob to float
-  %nf = fadd fast float %of, %delta
-  %nb = fptrunc float %nf to bfloat
-  store bfloat %nb, bfloat addrspace(1)* %yp, align 2
+  %f0 = phi float [ 0.000000e+00, %zero_lane ], [ %a0_end, %bloop ]
+  %f1 = phi float [ 0.000000e+00, %zero_lane ], [ %a1_end, %bloop ]
+  %f2 = phi float [ 0.000000e+00, %zero_lane ], [ %a2_end, %bloop ]
+  %f3 = phi float [ 0.000000e+00, %zero_lane ], [ %a3_end, %bloop ]
+  %sum0 = call fast float @air.simd_sum.f32(float %f0) #15
+  %sum1 = call fast float @air.simd_sum.f32(float %f1) #15
+  %sum2 = call fast float @air.simd_sum.f32(float %f2) #15
+  %sum3 = call fast float @air.simd_sum.f32(float %f3) #15
+  %is0 = icmp eq i32 %lane, 0
+  br i1 %is0, label %do_st, label %exit
+do_st:
+{chr(10).join(st_lines)}
   br label %exit
 exit:
   ret void

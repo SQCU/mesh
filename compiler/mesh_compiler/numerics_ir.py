@@ -4637,7 +4637,7 @@ class PassPlanAirLowering:
             skip_fwd_fwht = (u6 & 1) != 0
             act_mode = (u6 >> 2) & 3
             out_dt = (u6 >> 5) & 3
-            x_dt = (nd.u[7] >> 16) & 3
+            x_dt = 3 if (act_mode == 0 and len(nd.inputs) > 5 and nd.inputs[5] is not None) else 0
             softcap = float(nd.f[0]) if nd.f else 0.0
             has_sc = softcap != 0.0
             if act_mode != 0 or out_dt != 0 or (K % 64) != 0 or M <= 0 or N <= 0:
@@ -4663,7 +4663,7 @@ class PassPlanAirLowering:
             if exec_cd in (0, int(ExecCodomain.MPP_I8)) and cd.scale_fmt == ScaleFmt.PER_ROW_FP32:
                 if has_sparse:
                     post_kernel = f"air_sel2_i8_s{cd.sparse_k}_dt{int(cd.sparse_dt)}_{M}x{K}x{N}"
-                    post_grid = ((M + 31) // 32, (N + 3) // 4, 1)
+                    post_grid = ((M + 3) // 4, (N + 3) // 4, 1)
                     post_tg = (128, 1, 1)
                     post_abi = int(AirAbiTag.SEL2_I8)
                     post_spec = {
@@ -4768,7 +4768,7 @@ class PassPlanAirLowering:
             ):
                 if has_sparse:
                     post_kernel = f"air_sel2_bf16_s{cd.sparse_k}_dt{int(cd.sparse_dt)}_{M}x{K}x{N}"
-                    post_grid = ((M + 31) // 32, (N + 3) // 4, 1)
+                    post_grid = ((M + 3) // 4, (N + 3) // 4, 1)
                     post_tg = (128, 1, 1)
                     post_abi = int(AirAbiTag.SEL2_BF16)
                     post_spec = {
@@ -4881,7 +4881,7 @@ class PassPlanAirLowering:
             ):
                 kn = air_rot_x_bf16_name(K, walsh_row=wrow)
                 return AirOpPlan(
-                    kernel=kn, grid=((K // 64 + 7) // 8, M, 1), tg=(256, 1, 1), abi_tag=int(AirAbiTag.ROT_BF16),
+                    kernel=kn, grid=((K // 64 + 3) // 4, M, 1), tg=(128, 1, 1), abi_tag=int(AirAbiTag.ROT_BF16),
                     emitter_spec={"kind": "rot_bf16", "K": K, "walsh_row": wrow},
                 )
             return None

@@ -4610,8 +4610,8 @@ static bool try_encode_op_air_plan(mesh_graph *g, id<MTLComputeCommandEncoder> e
       const BufSlot &bw = g->bufs[op.in[1]];
       const BufSlot &bs = g->bufs[op.in[2]];
       const BufSlot &by = g->bufs[op.out[0]];
-      const uint32_t x_dt = (op.u[7] >> 16u) & 3u;
-      if (x_dt == 3u && op.in[5] >= 0) {
+      const uint32_t x_dt = (op.in[5] >= 0) ? 3u : 0u;
+      if (x_dt == 3u) {
         xi8_buf = bx.mtl; xi8_off = bx.off;
         sx_buf = g->bufs[op.in[5]].mtl; sx_off = g->bufs[op.in[5]].off;
       } else if (x_dt == 0u) {
