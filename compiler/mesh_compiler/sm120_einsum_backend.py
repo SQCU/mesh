@@ -263,7 +263,7 @@ class CompiledSM120EinsumGraph:
         from .fx_metal import lower_fx_to_mesh_ir
         from .numerics_ir import MG_OP_AIR_KERNEL
 
-        self.ir_graph = lower_fx_to_mesh_ir(exported_program, hardware="rtx_5090", enable_ir_passes=True)
+        self.ir_graph = lower_fx_to_mesh_ir(exported_program, hardware="rtx5090", enable_ir_passes=True)
         self.ph_names = [n.name for n in exported_program.graph.nodes if n.op == "placeholder"]
         out_node = [n for n in exported_program.graph.nodes if n.op == "output"][0]
         flat_out = out_node.args[0]
