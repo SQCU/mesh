@@ -4627,6 +4627,8 @@ class PassPlanAirLowering:
 
         # ---- 1. WCODEC_LINEAR / WCODEC_LINEAR_PUBLISH ----
         if k in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+            from .codec_algebra import AtomId, BasisKind, CodecDescriptor, ScaleFmt
+
             M, N, K = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
             codec_u = int(nd.u[3])
             exec_cd = int(nd.u[4])
