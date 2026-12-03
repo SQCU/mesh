@@ -6046,9 +6046,9 @@ class PassSolveOptimalBlockSplitDtypes:
                     ki8_nm = f"__bs_ki8_{pack_seq}"
                     sk_nm = f"__bs_sk_{pack_seq}"
                     pack_seq += 1
-                    graph.values[qi8_nm] = IRValue(qi8_nm, (q_rows, dk), MG_DTYPE_U32, q_rows * dk, storage_codec=StorageCodec.INT8_SYM)
+                    graph.values[qi8_nm] = IRValue(qi8_nm, (q_rows, dk), MG_DTYPE_U32, q_rows * dk, storage_codec=StorageCodec.HAD_INT8, codec_id="i8_sym")
                     graph.values[sq_nm] = IRValue(sq_nm, (q_rows,), MG_DTYPE_F32, q_rows * 4)
-                    graph.values[ki8_nm] = IRValue(ki8_nm, (k_rows, dk), MG_DTYPE_U32, k_rows * dk, storage_codec=StorageCodec.INT8_SYM)
+                    graph.values[ki8_nm] = IRValue(ki8_nm, (k_rows, dk), MG_DTYPE_U32, k_rows * dk, storage_codec=StorageCodec.HAD_INT8, codec_id="i8_sym")
                     graph.values[sk_nm] = IRValue(sk_nm, (k_rows,), MG_DTYPE_F32, k_rows * 4)
                     new_nodes.append(IRNode(
                         kind=MG_OP_AIR_KERNEL,
@@ -6116,10 +6116,10 @@ class PassSolveOptimalBlockSplitDtypes:
                         sb_nm = f"__bs_sb_{pack_seq}"
                         pack_seq += 1
                         graph.values[ahi_nm] = IRValue(ahi_nm, (M_i, k_bf16), MG_DTYPE_BF16, M_i * k_bf16 * 2)
-                        graph.values[alo_nm] = IRValue(alo_nm, (M_i, k_q), MG_DTYPE_U32, M_i * k_q, storage_codec=StorageCodec.INT8_SYM)
+                        graph.values[alo_nm] = IRValue(alo_nm, (M_i, k_q), MG_DTYPE_U32, M_i * k_q, storage_codec=StorageCodec.HAD_INT8, codec_id="i8_sym")
                         graph.values[sa_nm] = IRValue(sa_nm, (M_i,), MG_DTYPE_F32, M_i * 4)
                         graph.values[bhi_nm] = IRValue(bhi_nm, (N_i, k_bf16), MG_DTYPE_BF16, N_i * k_bf16 * 2)
-                        graph.values[blo_nm] = IRValue(blo_nm, (N_i, b_lo_stride), MG_DTYPE_U32, N_i * b_lo_stride, storage_codec=StorageCodec.INT4_SYM if b_is_i4 else StorageCodec.INT8_SYM)
+                        graph.values[blo_nm] = IRValue(blo_nm, (N_i, b_lo_stride), MG_DTYPE_U32, N_i * b_lo_stride, storage_codec=StorageCodec.HAD_INT4 if b_is_i4 else StorageCodec.HAD_INT8, codec_id="i4_sym" if b_is_i4 else "i8_sym")
                         graph.values[sb_nm] = IRValue(sb_nm, (N_i,), MG_DTYPE_F32, N_i * 4)
                         new_nodes.append(IRNode(
                             kind=MG_OP_AIR_KERNEL,
