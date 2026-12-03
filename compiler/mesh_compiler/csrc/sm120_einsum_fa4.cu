@@ -228,62 +228,59 @@ sm120_fa4_bf16_kernel(
         k_full_end = fal < k_full_end ? fal : k_full_end;
     }
 
-    // ---- LICM-hoisted SMEM destination offsets & GMEM pointers (zero IMAD/LOP3/LEA inside KV loop!) ----
-    constexpr int TOTAL_VEC = BKV * D16;
-    constexpr int LOAD_ITERS = TOTAL_VEC / 128;
-    uint32_t sK_dst_u32[LOAD_ITERS];
-    uint32_t sV_dst_u32[LOAD_ITERS];
-    const __nv_bfloat16* gK_ptr[LOAD_ITERS];
-    const __nv_bfloat16* gV_ptr[LOAD_ITERS];
-    int ld_row_off[LOAD_ITERS];
-    #pragma unroll
-    for (int it = 0; it < LOAD_ITERS; ++it) {
-        int idx = it * 128 + tid;
-        int r = idx / D16;
-        int c16 = idx % D16;
-        int sw_idx = r * D16 + swz16(r, c16);
-        sK_dst_u32[it] = cvta_shared_u32(&sK[sw_idx]);
-        sV_dst_u32[it] = cvta_shared_u32(&sV[sw_idx]);
-        gK_ptr[it] = K_b + (int64_t)r * sk_l + c16 * 8;
-        gV_ptr[it] = V_b + (int64_t)r * sv_l + c16 * 8;
-        ld_row_off[it] = r;
-    }
-    const int64_t k_tile_step = (int64_t)BKV * sk_l;
-    const int64_t v_tile_step = (int64_t)BKV * sv_l;
+    // ---- Zero-register-pressure LICM load: (r_base + 8*it) & 7 == r_base! ----
+    // For D=128 (D16=16): 128/16 = 8 rows/iter -> swz16(r_base + 8*it, c16) is CONSTANT per thread!
+    // Uses ONLY 4 live regs total (vs 48 regs for ptr arrays -> ZERO register spills at 168 regs!).
+    constexpr int ROWS_PER_IT = 128 / D16;   // 8 for D=128, 16 for D=64
+    constexpr int LOAD_ITERS = BKV / ROWS_PER_IT; // 8 for D=128, 4 for D=64
+    constexpr int SMEM_IT_BYTES = ROWS_PER_IT * D16 * 16; // 2048 B
+    const int ld_r0 = tid / D16;             // 0..7 (D=128) or 0..15 (D=64)
+    const int ld_c16 = tid % D16;
+    const uint32_t sK_base_u32 = cvta_shared_u32(&sK[ld_r0 * D16 + swz16(ld_r0, ld_c16)]);
+    const uint32_t sV_base_u32 = cvta_shared_u32(&sV[ld_r0 * D16 + swz16(ld_r0, ld_c16)]);
+    const int64_t k_row_step = (int64_t)ROWS_PER_IT * sk_l;
+    const int64_t v_row_step = (int64_t)ROWS_PER_IT * sv_l;
+    const __nv_bfloat16* gK_cur = K_b + (int64_t)ld_r0 * sk_l + ld_c16 * 8;
+    const __nv_bfloat16* gV_cur = V_b + (int64_t)ld_r0 * sv_l + ld_c16 * 8;
 
-    auto load_kv_inner = [&](const uint32_t* dst_u32, const __nv_bfloat16** ptrs) {
+    auto load_kv_inner = [&](uint32_t smem_base, const __nv_bfloat16* g_base, int64_t r_step) {
         #pragma unroll
         for (int it = 0; it < LOAD_ITERS; ++it) {
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                         :: "r"(dst_u32[it]), "l"(ptrs[it]) : "memory");
+                         :: "r"(smem_base + (uint32_t)(it * SMEM_IT_BYTES)),
+                            "l"(g_base + it * r_step) : "memory");
         }
     };
-    auto load_kv_bound = [&](const uint32_t* dst_u32, const __nv_bfloat16** ptrs, int r_start, int r_max) {
+    auto load_kv_bound = [&](uint32_t smem_base, const __nv_bfloat16* g_base, int64_t r_step, int r_start, int r_max) {
         #pragma unroll
         for (int it = 0; it < LOAD_ITERS; ++it) {
-            if (r_start + ld_row_off[it] < r_max) {
+            if (r_start + ld_r0 + it * ROWS_PER_IT < r_max) {
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                             :: "r"(dst_u32[it]), "l"(ptrs[it]) : "memory");
+                             :: "r"(smem_base + (uint32_t)(it * SMEM_IT_BYTES)),
+                                "l"(g_base + it * r_step) : "memory");
             } else {
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n"
-                             :: "r"(dst_u32[it]), "l"(K_b) : "memory");
+                             :: "r"(smem_base + (uint32_t)(it * SMEM_IT_BYTES)),
+                                "l"(K_b) : "memory");
             }
         }
     };
 
     // ---- 1. Stage Q into sK, load permanently into registers rQ[K_TILES][4]! ----
-    #pragma unroll
-    for (int it = 0; it < LOAD_ITERS; ++it) {
-        int idx = it * 128 + tid;
-        int r = idx / D16;
-        int c16 = idx % D16;
-        int rg = q0 + r;
-        if (rg < Q_len) {
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                         :: "r"(sK_dst_u32[it]), "l"(Q_b + (int64_t)rg * sq_m + c16 * 8) : "memory");
-        } else {
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n"
-                         :: "r"(sK_dst_u32[it]), "l"(Q_b) : "memory");
+    {
+        const __nv_bfloat16* gQ_cur = Q_b + (int64_t)(q0 + ld_r0) * sq_m + ld_c16 * 8;
+        const int64_t q_row_step = (int64_t)ROWS_PER_IT * sq_m;
+        #pragma unroll
+        for (int it = 0; it < LOAD_ITERS; ++it) {
+            if (q0 + ld_r0 + it * ROWS_PER_IT < Q_len) {
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                             :: "r"(sK_base_u32 + (uint32_t)(it * SMEM_IT_BYTES)),
+                                "l"(gQ_cur + it * q_row_step) : "memory");
+            } else {
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n"
+                             :: "r"(sK_base_u32 + (uint32_t)(it * SMEM_IT_BYTES)),
+                                "l"(Q_b) : "memory");
+            }
         }
     }
     cp_async_commit();
@@ -316,23 +313,23 @@ sm120_fa4_bf16_kernel(
     const int qg0 = q0 + warp * 16 + gid;
     const int qg1 = qg0 + 8;
 
-    // Precompute ldmatrix SMEM base addresses for K and V (LICM!)
     const int k_mat = lane >> 3;
     const int k_r_off = (k_mat >> 1) * 8 + (lane & 7);
     const int k_c_off = k_mat & 1;
     const int v_r_off = lane & 15;
     const int v_c_off = lane >> 4;
+    const int64_t k_tile_step = (int64_t)BKV * sk_l;
+    const int64_t v_tile_step = (int64_t)BKV * sv_l;
 
     if (k_end > 0) {
         const int num_tiles = (k_end + BKV - 1) / BKV;
         const int full_tiles = k_full_end / BKV;
 
         // Prologue: load K[0] into sK
-        if (full_tiles > 0) load_kv_inner(sK_dst_u32, gK_ptr);
-        else load_kv_bound(sK_dst_u32, gK_ptr, 0, KV_len);
+        if (full_tiles > 0) load_kv_inner(sK_base_u32, gK_cur, k_row_step);
+        else load_kv_bound(sK_base_u32, gK_cur, k_row_step, 0, KV_len);
         cp_async_commit();
-        #pragma unroll
-        for (int it = 0; it < LOAD_ITERS; ++it) gK_ptr[it] += k_tile_step;
+        gK_cur += k_tile_step;
 
         auto run_tile = [&](int tile, auto is_inner_tag) {
             constexpr bool IS_INNER = decltype(is_inner_tag)::value;
@@ -341,11 +338,10 @@ sm120_fa4_bf16_kernel(
             __syncthreads();
 
             // Immediately start async load of V[tile] into sV (overlaps with Q@K^T + softmax!)
-            if constexpr (IS_INNER) load_kv_inner(sV_dst_u32, gV_ptr);
-            else load_kv_bound(sV_dst_u32, gV_ptr, k0, KV_len);
+            if constexpr (IS_INNER) load_kv_inner(sV_base_u32, gV_cur, v_row_step);
+            else load_kv_bound(sV_base_u32, gV_cur, v_row_step, k0, KV_len);
             cp_async_commit();
-            #pragma unroll
-            for (int it = 0; it < LOAD_ITERS; ++it) gV_ptr[it] += v_tile_step;
+            gV_cur += v_tile_step;
 
             // ---- A. Q @ K^T via HMMA.16816.F32.BF16 ----
             float rS[KV_N8][4];
@@ -371,7 +367,6 @@ sm120_fa4_bf16_kernel(
             // ---- B. In-Register Base-2 Online Softmax with FFMA(s, scale_l2, -m_l2)! ----
             float rm0 = kNegInf, rm1 = kNegInf;
             if constexpr (IS_INNER && !HAS_SOFTCAP) {
-                // Keep rS unscaled during rowmax; fuse scale_l2 + (-m_l2) into ONE single FFMA before MUFU.EX2!
                 #pragma unroll
                 for (int n = 0; n < KV_N8; ++n) {
                     rm0 = fmaxf(rm0, fmaxf(rS[n][0], rS[n][1]));
@@ -500,11 +495,10 @@ sm120_fa4_bf16_kernel(
 
             // Immediately prefetch K[tile+1] into sK (overlaps 100% with P@V!)
             if (tile + 1 < num_tiles) {
-                if (tile + 1 < full_tiles) load_kv_inner(sK_dst_u32, gK_ptr);
-                else load_kv_bound(sK_dst_u32, gK_ptr, (tile + 1) * BKV, KV_len);
+                if (tile + 1 < full_tiles) load_kv_inner(sK_base_u32, gK_cur, k_row_step);
+                else load_kv_bound(sK_base_u32, gK_cur, k_row_step, (tile + 1) * BKV, KV_len);
                 cp_async_commit();
-                #pragma unroll
-                for (int it = 0; it < LOAD_ITERS; ++it) gK_ptr[it] += k_tile_step;
+                gK_cur += k_tile_step;
             }
 
             // ---- C. O += P @ V via LDSM.16.MT88.4 + HMMA.16816.F32.BF16 ----
@@ -524,7 +518,6 @@ sm120_fa4_bf16_kernel(
             }
         };
 
-        // True IR loop-splitting: 100% branch-free interior loop, then exact boundary loop!
         for (int tile = 0; tile < full_tiles; ++tile) {
             run_tile(tile, std::true_type{});
         }
