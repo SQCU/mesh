@@ -117,6 +117,33 @@ struct MgLinearDxGenericDesc {
   uint32_t accum;
 };
 
+struct MgI2SplitAttnDesc {
+  uint32_t P;
+  uint32_t S;
+  uint32_t H_q;
+  uint32_t H_kv;
+  uint32_t D;
+  uint32_t rel_extent;
+  uint32_t sliding_window;
+  uint32_t is_local;
+  uint32_t c_start;
+  uint32_t c_end;
+  uint32_t flags; // bit0=ag_eff, bit1=o_prem/d_o_prem, bit2=accum_kv_p
+  float scale;
+};
+
+struct MgVocabBoltzmannDesc {
+  uint32_t T;
+  uint32_t D;
+  uint32_t V;
+  uint32_t flags; // bit0=has_grad, bit1=prev_h_shift, bit2=has_lse_prev
+  float beta;
+  float inv_temp_prior;
+  float softcap;
+  float grad_clip;
+  uint32_t n_chunks;
+};
+
 inline std::string build_inkling2_bwd_msl() {
   std::string s;
   s.reserve(48000);
@@ -1756,6 +1783,803 @@ struct MgLinearDxGenericDesc { uint M, N, K, accum; };
     acc = fma(float(dy_row[k]), float(W[ulong(k) * p.N + n]), acc);
   }
   dX[ulong(m) * p.N + n] = bfloat(acc);
+}
+
+// ============================================================================
+// 11. MG_OP_INKLING2_SPLIT_ATTN_FWD / BWD_Q / BWD_KV
+//     Split Primal/Adjoint KV-Cache primitive:
+//       - Zero-copy read-only prefix KV (K_p[P, H_kv, D], V_p[P, H_kv, D])
+//       - Suffix Q_s[S, H_q, D], K_s[S, H_kv, D], V_s[S, H_kv, D] at pos P..P+S-1
+//       - Optional span-partitioned prefix OV output o_prem_g[S, H_q, D] for [c_start, c_end)
+//       - Exact reverse-mode adjoints for (d_gated, d_ag_eff, d_o_prem) with
+//         atomic-free accumulation (+=) directly into persistent (dK_p, dV_p)!
+// ============================================================================
+struct MgI2SplitAttnDesc {
+  uint P, S, H_q, H_kv, D, rel_extent, sliding_window, is_local, c_start, c_end, flags;
+  float scale;
+};
+
+[[kernel]] void mg_i2_split_attn_fwd(
+    const device bfloat* Q_s       [[buffer(0)]], // [S, H_q, D]
+    device bfloat*       K_p       [[buffer(1)]], // [P, H_kv, D] (written at cur_pos if flags&8)
+    device bfloat*       V_p       [[buffer(2)]], // [P, H_kv, D] (written at cur_pos if flags&8)
+    const device bfloat* K_s       [[buffer(3)]], // [S, H_kv, D]
+    const device bfloat* V_s       [[buffer(4)]], // [S, H_kv, D]
+    const device bfloat* rel_table [[buffer(5)]], // [S, H_q, rel_extent]
+    const device bfloat* gate      [[buffer(6)]], // [S, H_q, D]
+    const device bfloat* sinks     [[buffer(7)]], // [S, H_q]
+    device bfloat* gated_out       [[buffer(8)]], // [S, H_q, D]
+    device float*  lse_out         [[buffer(9)]], // [S, H_q]
+    device bfloat* ag_eff_w        [[buffer(10)]], // [H_q, S, P+S] (opt flags&1)
+    device bfloat* o_prem_out      [[buffer(11)]], // [S, H_q, D]   (opt flags&2)
+    const device int* cur_pos_buf  [[buffer(12)]], // [1] (opt flags&8: S==1 decode step pos)
+    constant MgI2SplitAttnDesc& p  [[buffer(13)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]) {
+  uint t_s = tgid / p.H_q;
+  uint h = tgid % p.H_q;
+  if (t_s >= p.S) return;
+  uint gqa = p.H_q / p.H_kv;
+  uint hkv = h / gqa;
+  bool decode_mode = (p.flags & 8u) != 0u;
+  uint L = p.P + p.S;
+  uint eff_P = decode_mode ? uint(max(0, cur_pos_buf[0])) : p.P;
+  uint t_abs = eff_P + t_s;
+  uint c0 = p.c_start;
+  uint c1 = (p.c_end > 0u && p.c_end <= eff_P) ? p.c_end : eff_P;
+  bool write_ag = (p.flags & 1u) != 0u;
+  bool write_op = (p.flags & 2u) != 0u;
+  threadgroup float sm[16];
+
+  // In S==1 decode mode, scatter-write K_s[0], V_s[0] into K_p[eff_P], V_p[eff_P] once per KV head (zero race!)
+  if (decode_mode && t_s == 0u && (h % gqa) == 0u && eff_P < p.P && tid < p.D) {
+    ulong dst_kv = (ulong(eff_P) * p.H_kv + hkv) * p.D + tid;
+    ulong src_kv = ulong(hkv) * p.D + tid;
+    K_p[dst_kv] = K_s[src_kv];
+    V_p[dst_kv] = V_s[src_kv];
+  }
+
+  ulong qbase = (ulong(t_s) * p.H_q + h) * p.D;
+  ulong rbase = (ulong(t_s) * p.H_q + h) * p.rel_extent;
+  float q_d = (tid < p.D) ? float(Q_s[qbase + tid]) : 0.0f;
+  uint s_start = (p.is_local != 0u && t_abs >= p.sliding_window) ? (t_abs + 1u - p.sliding_window) : 0u;
+
+  float m_max = -1e30f;
+  float l_sum = 0.0f;
+  float o_d = 0.0f;
+  float op_d = 0.0f;
+  for (uint s = s_start; s <= t_abs; ++s) {
+    float k_d, v_d;
+    if (s < eff_P) {
+      ulong kvb = (ulong(s) * p.H_kv + hkv) * p.D;
+      k_d = (tid < p.D) ? float(K_p[kvb + tid]) : 0.0f;
+      v_d = (tid < p.D) ? float(V_p[kvb + tid]) : 0.0f;
+    } else {
+      ulong kvb = (ulong(s - eff_P) * p.H_kv + hkv) * p.D;
+      k_d = (tid < p.D) ? float(K_s[kvb + tid]) : 0.0f;
+      v_d = (tid < p.D) ? float(V_s[kvb + tid]) : 0.0f;
+    }
+    float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * p.scale;
+    uint dist = t_abs - s;
+    float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
+    float sc = qk + rb;
+    float m_new = max(m_max, sc);
+    float alpha = exp(m_max - m_new);
+    float w_s = exp(sc - m_new);
+    l_sum = l_sum * alpha + w_s;
+    o_d = o_d * alpha + w_s * v_d;
+    if (write_op) {
+      op_d = op_d * alpha + ((s >= c0 && s < c1) ? (w_s * v_d) : 0.0f);
+    }
+    m_max = m_new;
+  }
+  float lse = m_max + log(max(l_sum, 1e-20f));
+  if (tid == 0u) lse_out[ulong(t_s) * p.H_q + h] = lse;
+
+  float sink_v = float(sinks[ulong(t_s) * p.H_q + h]);
+  float sg_val = 1.0f / (1.0f + exp(-(lse - sink_v)));
+  if (tid < p.D) {
+    float inv_l = 1.0f / max(l_sum, 1e-20f);
+    float g_d = 1.0f / (1.0f + exp(-float(gate[qbase + tid])));
+    float mult = inv_l * g_d * sg_val;
+    gated_out[qbase + tid] = bfloat(o_d * mult);
+    if (write_op) o_prem_out[qbase + tid] = bfloat(op_d * mult);
+  }
+  if (write_ag) {
+    ulong ag_row = (ulong(h) * p.S + t_s) * L;
+    for (uint s = tid; s < L; s += 128u) {
+      if (s < s_start || s > t_abs) ag_eff_w[ag_row + s] = bfloat(0.0f);
+    }
+    for (uint s = s_start; s <= t_abs; ++s) {
+      float k_d;
+      if (s < eff_P) {
+        k_d = (tid < p.D) ? float(K_p[(ulong(s) * p.H_kv + hkv) * p.D + tid]) : 0.0f;
+      } else {
+        k_d = (tid < p.D) ? float(K_s[(ulong(s - eff_P) * p.H_kv + hkv) * p.D + tid]) : 0.0f;
+      }
+      float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * p.scale;
+      uint dist = t_abs - s;
+      float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
+      if (tid == 0u) ag_eff_w[ag_row + s] = bfloat(exp(qk + rb - lse) * sg_val);
+    }
+  }
+}
+
+[[kernel]] void mg_i2_split_attn_bwd_q(
+    const device bfloat* Q_s       [[buffer(0)]],
+    const device bfloat* K_p       [[buffer(1)]],
+    const device bfloat* V_p       [[buffer(2)]],
+    const device bfloat* K_s       [[buffer(3)]],
+    const device bfloat* V_s       [[buffer(4)]],
+    const device bfloat* rel_table [[buffer(5)]],
+    const device bfloat* gate      [[buffer(6)]],
+    const device bfloat* sinks     [[buffer(7)]],
+    const device float*  lse_in    [[buffer(8)]],
+    const device bfloat* d_gated   [[buffer(9)]],
+    const device bfloat* d_ag_eff  [[buffer(10)]],
+    const device bfloat* d_o_prem  [[buffer(11)]],
+    device bfloat* dQ_s            [[buffer(12)]],
+    device bfloat* d_rel_table     [[buffer(13)]],
+    device bfloat* d_gate          [[buffer(14)]],
+    device bfloat* d_sinks         [[buffer(15)]],
+    constant MgI2SplitAttnDesc& p  [[buffer(16)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]) {
+  uint t_s = tgid / p.H_q;
+  uint h = tgid % p.H_q;
+  if (t_s >= p.S) return;
+  uint gqa = p.H_q / p.H_kv;
+  uint hkv = h / gqa;
+  uint L = p.P + p.S;
+  uint t_abs = p.P + t_s;
+  uint c0 = p.c_start;
+  uint c1 = (p.c_end > 0u && p.c_end <= p.P) ? p.c_end : p.P;
+  bool has_dag = (p.flags & 1u) != 0u;
+  bool has_dop = (p.flags & 2u) != 0u;
+  threadgroup float sm[16];
+
+  ulong qbase = (ulong(t_s) * p.H_q + h) * p.D;
+  ulong rbase = (ulong(t_s) * p.H_q + h) * p.rel_extent;
+  float q_d = (tid < p.D) ? float(Q_s[qbase + tid]) : 0.0f;
+  float lse = lse_in[ulong(t_s) * p.H_q + h];
+  float sink_v = float(sinks[ulong(t_s) * p.H_q + h]);
+  float sg_val = 1.0f / (1.0f + exp(-(lse - sink_v)));
+  float sig_g = (tid < p.D) ? (1.0f / (1.0f + exp(-float(gate[qbase + tid])))) : 0.0f;
+  float dg_out = (tid < p.D) ? float(d_gated[qbase + tid]) : 0.0f;
+  float dop_out = (has_dop && tid < p.D) ? float(d_o_prem[qbase + tid]) : 0.0f;
+  uint s_start = (p.is_local != 0u && t_abs >= p.sliding_window) ? (t_abs + 1u - p.sliding_window) : 0u;
+
+  for (uint e = tid; e < p.rel_extent; e += 128u) d_rel_table[rbase + e] = bfloat(0.0f);
+
+  float out_d = 0.0f;
+  float out_prem_d = 0.0f;
+  float d_sg_from_ag = 0.0f;
+  ulong ag_row = (ulong(h) * p.S + t_s) * L;
+  for (uint s = s_start; s <= t_abs; ++s) {
+    float k_d, v_d;
+    if (s < p.P) {
+      ulong kvb = (ulong(s) * p.H_kv + hkv) * p.D;
+      k_d = (tid < p.D) ? float(K_p[kvb + tid]) : 0.0f;
+      v_d = (tid < p.D) ? float(V_p[kvb + tid]) : 0.0f;
+    } else {
+      ulong kvb = (ulong(s - p.P) * p.H_kv + hkv) * p.D;
+      k_d = (tid < p.D) ? float(K_s[kvb + tid]) : 0.0f;
+      v_d = (tid < p.D) ? float(V_s[kvb + tid]) : 0.0f;
+    }
+    float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * p.scale;
+    uint dist = t_abs - s;
+    float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
+    float w_s = exp(qk + rb - lse);
+    out_d += w_s * v_d;
+    if (has_dop && s >= c0 && s < c1) out_prem_d += w_s * v_d;
+    if (has_dag && tid == 0u) d_sg_from_ag += w_s * float(d_ag_eff[ag_row + s]);
+  }
+
+  float d_out_whole = dg_out * sig_g * sg_val;
+  float d_out_prem  = dop_out * sig_g * sg_val;
+  float g_term = dg_out * out_d + (has_dop ? (dop_out * out_prem_d) : 0.0f);
+  if (tid < p.D) {
+    d_gate[qbase + tid] = bfloat(g_term * sg_val * sig_g * (1.0f - sig_g));
+  }
+  float d_sg_from_out = i2_tg_sum((tid < p.D) ? (g_term * sig_g) : 0.0f, lane, sg, 4u, sm);
+  if (tid == 0u) {
+    sm[9] = d_sg_from_out + d_sg_from_ag;
+    sm[10] = d_sg_from_out * sg_val + (has_dag ? (d_sg_from_ag * sg_val) : 0.0f);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float d_sg = sm[9];
+  float D_dot = sm[10];
+  float d_lse_minus_sink = d_sg * sg_val * (1.0f - sg_val);
+  if (tid == 0u) d_sinks[ulong(t_s) * p.H_q + h] = bfloat(-d_lse_minus_sink);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float dq_d = 0.0f;
+  for (uint s = s_start; s <= t_abs; ++s) {
+    float k_d, v_d;
+    if (s < p.P) {
+      ulong kvb = (ulong(s) * p.H_kv + hkv) * p.D;
+      k_d = (tid < p.D) ? float(K_p[kvb + tid]) : 0.0f;
+      v_d = (tid < p.D) ? float(V_p[kvb + tid]) : 0.0f;
+    } else {
+      ulong kvb = (ulong(s - p.P) * p.H_kv + hkv) * p.D;
+      k_d = (tid < p.D) ? float(K_s[kvb + tid]) : 0.0f;
+      v_d = (tid < p.D) ? float(V_s[kvb + tid]) : 0.0f;
+    }
+    float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * p.scale;
+    float d_out_s = d_out_whole + ((has_dop && s >= c0 && s < c1) ? d_out_prem : 0.0f);
+    float dw_out = i2_tg_sum(d_out_s * v_d, lane, sg, 4u, sm);
+    uint dist = t_abs - s;
+    float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
+    float w_s = exp(qk + rb - lse);
+    float dw_ag = has_dag ? (float(d_ag_eff[ag_row + s]) * sg_val) : 0.0f;
+    float d_sc = w_s * (dw_out + dw_ag - D_dot + d_lse_minus_sink);
+    dq_d += d_sc * p.scale * k_d;
+    if (tid == 0u && dist < p.rel_extent) d_rel_table[rbase + dist] = bfloat(d_sc);
+  }
+  if (tid < p.D) dQ_s[qbase + tid] = bfloat(dq_d);
+}
+
+// Pre-pass for bwd_kv: computes exact (D_dot, d_lse_minus_sink) per (t_s, h) in O(S*(P+S)*D)
+[[kernel]] void mg_i2_split_attn_bwd_kv_prep(
+    const device bfloat* Q_s       [[buffer(0)]],
+    const device bfloat* K_p       [[buffer(1)]],
+    const device bfloat* V_p       [[buffer(2)]],
+    const device bfloat* K_s       [[buffer(3)]],
+    const device bfloat* V_s       [[buffer(4)]],
+    const device bfloat* rel_table [[buffer(5)]],
+    const device bfloat* gate      [[buffer(6)]],
+    const device bfloat* sinks     [[buffer(7)]],
+    const device float*  lse_in    [[buffer(8)]],
+    const device bfloat* d_gated   [[buffer(9)]],
+    const device bfloat* d_ag_eff  [[buffer(10)]],
+    const device bfloat* d_o_prem  [[buffer(11)]],
+    device float*  prep_out        [[buffer(12)]], // [S * H_q * 2] = (D_dot, d_lse_minus_sink)
+    constant MgI2SplitAttnDesc& p  [[buffer(13)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]) {
+  uint t_s = tgid / p.H_q;
+  uint h = tgid % p.H_q;
+  if (t_s >= p.S) return;
+  uint gqa = p.H_q / p.H_kv;
+  uint hkv = h / gqa;
+  uint L = p.P + p.S;
+  uint t_abs = p.P + t_s;
+  uint c0 = p.c_start;
+  uint c1 = (p.c_end > 0u && p.c_end <= p.P) ? p.c_end : p.P;
+  bool has_dag = (p.flags & 1u) != 0u;
+  bool has_dop = (p.flags & 2u) != 0u;
+  threadgroup float sm[16];
+
+  ulong qbase = (ulong(t_s) * p.H_q + h) * p.D;
+  ulong rbase = (ulong(t_s) * p.H_q + h) * p.rel_extent;
+  float q_d = (tid < p.D) ? float(Q_s[qbase + tid]) : 0.0f;
+  float lse = lse_in[ulong(t_s) * p.H_q + h];
+  float sink_v = float(sinks[ulong(t_s) * p.H_q + h]);
+  float sg_val = 1.0f / (1.0f + exp(-(lse - sink_v)));
+  float sig_g = (tid < p.D) ? (1.0f / (1.0f + exp(-float(gate[qbase + tid])))) : 0.0f;
+  float dg_out = (tid < p.D) ? float(d_gated[qbase + tid]) : 0.0f;
+  float dop_out = (has_dop && tid < p.D) ? float(d_o_prem[qbase + tid]) : 0.0f;
+  uint s_start = (p.is_local != 0u && t_abs >= p.sliding_window) ? (t_abs + 1u - p.sliding_window) : 0u;
+
+  float out_d = 0.0f;
+  float out_prem_d = 0.0f;
+  float d_sg_from_ag = 0.0f;
+  ulong ag_row = (ulong(h) * p.S + t_s) * L;
+  for (uint s = s_start; s <= t_abs; ++s) {
+    float k_d, v_d;
+    if (s < p.P) {
+      ulong kvb = (ulong(s) * p.H_kv + hkv) * p.D;
+      k_d = (tid < p.D) ? float(K_p[kvb + tid]) : 0.0f;
+      v_d = (tid < p.D) ? float(V_p[kvb + tid]) : 0.0f;
+    } else {
+      ulong kvb = (ulong(s - p.P) * p.H_kv + hkv) * p.D;
+      k_d = (tid < p.D) ? float(K_s[kvb + tid]) : 0.0f;
+      v_d = (tid < p.D) ? float(V_s[kvb + tid]) : 0.0f;
+    }
+    float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * p.scale;
+    uint dist = t_abs - s;
+    float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
+    float w_s = exp(qk + rb - lse);
+    out_d += w_s * v_d;
+    if (has_dop && s >= c0 && s < c1) out_prem_d += w_s * v_d;
+    if (has_dag && tid == 0u) d_sg_from_ag += w_s * float(d_ag_eff[ag_row + s]);
+  }
+  float g_term = dg_out * out_d + (has_dop ? (dop_out * out_prem_d) : 0.0f);
+  float d_sg_from_out = i2_tg_sum((tid < p.D) ? (g_term * sig_g) : 0.0f, lane, sg, 4u, sm);
+  if (tid == 0u) {
+    float d_sg = d_sg_from_out + d_sg_from_ag;
+    float D_dot = d_sg_from_out * sg_val + (has_dag ? (d_sg_from_ag * sg_val) : 0.0f);
+    float d_lms = d_sg * sg_val * (1.0f - sg_val);
+    ulong idx = (ulong(t_s) * p.H_q + h) * 2ul;
+    prep_out[idx + 0u] = D_dot;
+    prep_out[idx + 1u] = d_lms;
+  }
+}
+
+// Atomic-free KV-parallel backward over all keys s in [0..P+S-1]
+// Accumulates (+=) into dK_p, dV_p when flags&4!
+[[kernel]] void mg_i2_split_attn_bwd_kv(
+    const device bfloat* Q_s       [[buffer(0)]],
+    const device bfloat* K_p       [[buffer(1)]],
+    const device bfloat* V_p       [[buffer(2)]],
+    const device bfloat* K_s       [[buffer(3)]],
+    const device bfloat* V_s       [[buffer(4)]],
+    const device bfloat* rel_table [[buffer(5)]],
+    const device bfloat* gate      [[buffer(6)]],
+    const device bfloat* sinks     [[buffer(7)]],
+    const device float*  lse_in    [[buffer(8)]],
+    const device bfloat* d_gated   [[buffer(9)]],
+    const device bfloat* d_ag_eff  [[buffer(10)]],
+    const device bfloat* d_o_prem  [[buffer(11)]],
+    const device float*  prep_in   [[buffer(12)]], // [S * H_q * 2]
+    device bfloat* dK_p            [[buffer(13)]], // [P, H_kv, D]
+    device bfloat* dV_p            [[buffer(14)]], // [P, H_kv, D]
+    device bfloat* dK_s            [[buffer(15)]], // [S, H_kv, D]
+    device bfloat* dV_s            [[buffer(16)]], // [S, H_kv, D]
+    constant MgI2SplitAttnDesc& p  [[buffer(17)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]) {
+  uint L = p.P + p.S;
+  uint s = tgid / p.H_kv;
+  uint hkv = tgid % p.H_kv;
+  if (s >= L) return;
+  uint gqa = p.H_q / p.H_kv;
+  uint c0 = p.c_start;
+  uint c1 = (p.c_end > 0u && p.c_end <= p.P) ? p.c_end : p.P;
+  bool has_dag = (p.flags & 1u) != 0u;
+  bool has_dop = (p.flags & 2u) != 0u;
+  bool accum_p = (p.flags & 4u) != 0u;
+  bool in_prem = (has_dop && s >= c0 && s < c1);
+  threadgroup float sm[16];
+
+  bool is_pref = (s < p.P);
+  ulong kvb = (ulong(is_pref ? s : (s - p.P)) * p.H_kv + hkv) * p.D;
+  float k_d = (tid < p.D) ? float(is_pref ? K_p[kvb + tid] : K_s[kvb + tid]) : 0.0f;
+  float v_d = (tid < p.D) ? float(is_pref ? V_p[kvb + tid] : V_s[kvb + tid]) : 0.0f;
+
+  uint t_s_start = is_pref ? 0u : (s - p.P);
+  uint t_abs_end = (p.is_local != 0u) ? min(L, s + p.sliding_window) : L;
+  uint t_s_end = (t_abs_end > p.P) ? (t_abs_end - p.P) : 0u;
+
+  float dk_d = 0.0f;
+  float dv_d = 0.0f;
+  for (uint gh = 0u; gh < gqa; ++gh) {
+    uint h = hkv * gqa + gh;
+    for (uint t_s = t_s_start; t_s < t_s_end; ++t_s) {
+      uint t_abs = p.P + t_s;
+      ulong qbase = (ulong(t_s) * p.H_q + h) * p.D;
+      ulong rbase = (ulong(t_s) * p.H_q + h) * p.rel_extent;
+      float q_d = (tid < p.D) ? float(Q_s[qbase + tid]) : 0.0f;
+      float lse = lse_in[ulong(t_s) * p.H_q + h];
+      float sink_v = float(sinks[ulong(t_s) * p.H_q + h]);
+      float sg_val = 1.0f / (1.0f + exp(-(lse - sink_v)));
+      float sig_g = (tid < p.D) ? (1.0f / (1.0f + exp(-float(gate[qbase + tid])))) : 0.0f;
+      float dg_out = (tid < p.D) ? float(d_gated[qbase + tid]) : 0.0f;
+      float dop_out = (in_prem && tid < p.D) ? float(d_o_prem[qbase + tid]) : 0.0f;
+      float d_out_s = (dg_out + dop_out) * sig_g * sg_val;
+
+      ulong pidx = (ulong(t_s) * p.H_q + h) * 2ul;
+      float D_dot = prep_in[pidx + 0u];
+      float d_lms = prep_in[pidx + 1u];
+
+      float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * p.scale;
+      uint dist = t_abs - s;
+      float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
+      float w_s = exp(qk + rb - lse);
+      float dw_out = i2_tg_sum(d_out_s * v_d, lane, sg, 4u, sm);
+      float dw_ag = has_dag ? (float(d_ag_eff[(ulong(h) * p.S + t_s) * L + s]) * sg_val) : 0.0f;
+      float d_sc = w_s * (dw_out + dw_ag - D_dot + d_lms);
+      dk_d += d_sc * p.scale * q_d;
+      dv_d += w_s * d_out_s;
+    }
+  }
+  if (tid < p.D) {
+    if (is_pref) {
+      dK_p[kvb + tid] = bfloat(accum_p ? (float(dK_p[kvb + tid]) + dk_d) : dk_d);
+      dV_p[kvb + tid] = bfloat(accum_p ? (float(dV_p[kvb + tid]) + dv_d) : dv_d);
+    } else {
+      dK_s[kvb + tid] = bfloat(dk_d);
+      dV_s[kvb + tid] = bfloat(dv_d);
+    }
+  }
+}
+
+// ============================================================================
+// 12. MG_OP_VOCAB_BOLTZMANN_SAMPLE:
+//     Single-pass SRAM Gumbel-max on-policy / Discrete Langevin (GWG) sampler!
+//     q(v | u, t) \propto 1[allowed(v)] * exp(inv_temp_prior * log pi(v | h_t)
+//                                             - 0.5 * beta * <g_t, E_v - E_{u_t}>)
+//     Zero [T, 200058] allocation; returns exact (prop_tok, prop_logq, cur_logq, prop_logp).
+//     Grid: (T, 1, 1), TG: (256, 1, 1)
+// ============================================================================
+struct MgVocabBoltzmannDesc {
+  uint T, D, V, flags;
+  float beta, inv_temp_prior, softcap, grad_clip;
+  uint n_chunks;
+};
+
+static inline float i2_gumbel_from_key(ulong key) {
+  // SplitMix64 hash -> open-interval uniform u in (1e-7, 1 - 1e-7) -> exact Gumbel
+  ulong z = key + 0x9e3779b97f4a7c15ul;
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ul;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebul;
+  z = z ^ (z >> 31);
+  // Top 24 bits -> exact fp32 uniform in (2^-25, 1 - 2^-25)
+  float u = (float(z >> 40) + 0.5f) * (1.0f / 16777216.0f);
+  u = clamp(u, 1e-7f, 1.0f - 1e-7f);
+  return -log(-log(u));
+}
+
+[[kernel]] void mg_i2_vocab_boltzmann_sample(
+    const device bfloat* grad_e        [[buffer(0)]], // [T, D] (opt if flags&1 == 0)
+    const device bfloat* embed_w       [[buffer(1)]], // [V, D] (opt if flags&1 == 0)
+    const device int*    cur_ids       [[buffer(2)]], // [T]
+    const device uchar*  edit_mask     [[buffer(3)]], // [T]
+    const device uchar*  allowed_vocab [[buffer(4)]], // [V]
+    const device bfloat* final_h       [[buffer(5)]], // [T, D]
+    const device bfloat* unembed_w     [[buffer(6)]], // [V, D]
+    const device float*  lse_prev      [[buffer(7)]], // [T] (opt if flags&4 == 0)
+    const device uint*   seed_buf      [[buffer(8)]], // [2] = {seed_lo, step_ctr}
+    device int*          prop_tok_out  [[buffer(9)]], // [T]
+    device float*        prop_logq_out [[buffer(10)]], // [T]
+    device float*        cur_logq_out  [[buffer(11)]], // [T]
+    device float*        prop_logp_out [[buffer(12)]], // [T]
+    constant MgVocabBoltzmannDesc& p   [[buffer(13)]],
+    uint t    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]) {
+  if (t >= p.T) return;
+  int cur_id = cur_ids[t];
+  if (edit_mask[t] == 0u) {
+    if (tid == 0u) {
+      prop_tok_out[t] = cur_id;
+      prop_logq_out[t] = 0.0f;
+      cur_logq_out[t] = 0.0f;
+      prop_logp_out[t] = 0.0f;
+    }
+    return;
+  }
+
+  bool has_grad = ((p.flags & 1u) != 0u) && (p.beta != 0.0f);
+  bool prev_shift = (p.flags & 2u) != 0u;
+  bool has_lse = (p.flags & 4u) != 0u;
+  uint h_t = (prev_shift && t > 0u) ? (t - 1u) : t;
+
+  threadgroup float sm_g[2304];
+  threadgroup float sm_h[2304];
+  threadgroup float sm_red[16];
+  threadgroup float sm_max[8];
+  threadgroup float sm_sum[8];
+  threadgroup float sm_gumb[8];
+  threadgroup float sm_sc[8];
+  threadgroup float sm_lp[8];
+  threadgroup int   sm_id[8];
+  threadgroup float sm_cur[8];
+
+  float base_dot = 0.0f;
+  for (uint d = tid; d < p.D; d += 256u) {
+    sm_h[d] = float(final_h[ulong(h_t) * p.D + d]);
+    if (has_grad) {
+      float g = float(grad_e[ulong(t) * p.D + d]);
+      sm_g[d] = g;
+      if (cur_id >= 0 && uint(cur_id) < p.V) {
+        base_dot += g * float(embed_w[ulong(cur_id) * p.D + d]);
+      }
+    }
+  }
+  float g_dot_ecur = has_grad ? i2_tg_sum(base_dot, lane, sg, 8u, sm_red) : 0.0f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float lse_p = has_lse ? lse_prev[h_t] : 0.0f;
+  ulong seed_base = (ulong(seed_buf[0]) << 32) | ulong(seed_buf[1]);
+  seed_base ^= ulong(t + 1u) * 0x517cc1b727220a95ul;
+
+  const uint D4 = p.D >> 2u;
+  const threadgroup float4* g4 = reinterpret_cast<const threadgroup float4*>(sm_g);
+  const threadgroup float4* h4 = reinterpret_cast<const threadgroup float4*>(sm_h);
+
+  float loc_max = -1e30f;
+  float loc_sum = 0.0f;
+  float best_gumb = -1e30f;
+  float best_sc = -1e30f;
+  float best_lp = -1e30f;
+  int   best_id = cur_id;
+  float cur_sc = -1e30f;
+
+  for (uint v = sg; v < p.V; v += 8u) {
+    if (allowed_vocab[v] == 0u) continue;
+    const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(unembed_w + ulong(v) * p.D);
+    float hacc = 0.0f;
+    for (uint d4 = lane; d4 < D4; d4 += 32u) {
+      hacc += dot(h4[d4], float4(w4[d4]));
+    }
+    float raw_lg = simd_sum(hacc);
+    float g_dot_ev = 0.0f;
+    if (has_grad) {
+      const device vec<bfloat, 4>* e4 = reinterpret_cast<const device vec<bfloat, 4>*>(embed_w + ulong(v) * p.D);
+      float gacc = 0.0f;
+      for (uint d4 = lane; d4 < D4; d4 += 32u) {
+        gacc += dot(g4[d4], float4(e4[d4]));
+      }
+      g_dot_ev = simd_sum(gacc);
+    }
+    if (lane == 0u) {
+      float lg = (p.softcap > 0.0f) ? (p.softcap * i2_tanh_safe(raw_lg / p.softcap)) : raw_lg;
+      float lp_v = lg - lse_p;
+      float tilt = has_grad ? (-0.5f * p.beta * (g_dot_ev - g_dot_ecur)) : 0.0f;
+      if (has_grad && p.grad_clip > 0.0f) {
+        tilt = clamp(tilt, -p.grad_clip, p.grad_clip);
+      }
+      float sc = lp_v * p.inv_temp_prior + tilt;
+      if (int(v) == cur_id) cur_sc = sc;
+      float mn = max(loc_max, sc);
+      loc_sum = loc_sum * exp(loc_max - mn) + exp(sc - mn);
+      loc_max = mn;
+      float gumb = sc + i2_gumbel_from_key(seed_base ^ (ulong(v) * 0x9e3779b97f4a7c15ul));
+      if (gumb > best_gumb) {
+        best_gumb = gumb;
+        best_sc = sc;
+        best_lp = lp_v;
+        best_id = int(v);
+      }
+    }
+  }
+  if (lane == 0u) {
+    sm_max[sg] = loc_max;
+    sm_sum[sg] = loc_sum;
+    sm_gumb[sg] = best_gumb;
+    sm_sc[sg] = best_sc;
+    sm_lp[sg] = best_lp;
+    sm_id[sg] = best_id;
+    sm_cur[sg] = cur_sc;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float g_max = -1e30f;
+    float g_gumb = -1e30f;
+    float g_sc = -1e30f;
+    float g_lp = -1e30f;
+    int   g_id = cur_id;
+    float g_cur = -1e30f;
+    for (uint s = 0u; s < 8u; ++s) {
+      g_max = max(g_max, sm_max[s]);
+      if (sm_gumb[s] > g_gumb) {
+        g_gumb = sm_gumb[s];
+        g_sc = sm_sc[s];
+        g_lp = sm_lp[s];
+        g_id = sm_id[s];
+      }
+      if (sm_cur[s] > g_cur) g_cur = sm_cur[s];
+    }
+    float g_sum = 0.0f;
+    for (uint s = 0u; s < 8u; ++s) {
+      if (sm_max[s] > -1e20f) g_sum += sm_sum[s] * exp(sm_max[s] - g_max);
+    }
+    float logZ = g_max + log(max(g_sum, 1e-20f));
+    prop_tok_out[t] = g_id;
+    prop_logq_out[t] = g_sc - logZ;
+    cur_logq_out[t] = (g_cur > -1e20f) ? (g_cur - logZ) : -1e30f;
+    // If no precomputed lse_prev and pure prior (has_grad==0, inv_temp_prior==1), logZ IS exact lse!
+    prop_logp_out[t] = (!has_lse && !has_grad && abs(p.inv_temp_prior - 1.0f) < 1e-6f) ? (g_lp - logZ) : g_lp;
+  }
+}
+
+// Parallel-V split stage for low-T decode (grid = (T, n_chunks, 1), TG = (256, 1, 1))
+// Writes 8 floats per (t, chunk): [max, sum, best_gumb, best_sc, best_lp, as_float(best_id), cur_sc, 0]
+[[kernel]] void mg_i2_vocab_boltzmann_split(
+    const device bfloat* grad_e        [[buffer(0)]],
+    const device bfloat* embed_w       [[buffer(1)]],
+    const device int*    cur_ids       [[buffer(2)]],
+    const device uchar*  edit_mask     [[buffer(3)]],
+    const device uchar*  allowed_vocab [[buffer(4)]],
+    const device bfloat* final_h       [[buffer(5)]],
+    const device bfloat* unembed_w     [[buffer(6)]],
+    const device float*  lse_prev      [[buffer(7)]],
+    const device uint*   seed_buf      [[buffer(8)]],
+    device float*        part_out      [[buffer(9)]], // [T, n_chunks, 8]
+    constant MgVocabBoltzmannDesc& p   [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]]) {
+  uint t = tgid.x;
+  uint ch = tgid.y;
+  if (t >= p.T || ch >= p.n_chunks) return;
+  ulong pbase = (ulong(t) * p.n_chunks + ch) * 8ul;
+  int cur_id = cur_ids[t];
+  if (edit_mask[t] == 0u) {
+    if (tid == 0u) {
+      part_out[pbase + 0u] = -1e30f;
+      part_out[pbase + 1u] = 0.0f;
+      part_out[pbase + 2u] = -1e30f;
+      part_out[pbase + 3u] = -1e30f;
+      part_out[pbase + 4u] = 0.0f;
+      part_out[pbase + 5u] = as_type<float>(cur_id);
+      part_out[pbase + 6u] = -1e30f;
+      part_out[pbase + 7u] = 0.0f;
+    }
+    return;
+  }
+
+  bool has_grad = ((p.flags & 1u) != 0u) && (p.beta != 0.0f);
+  bool prev_shift = (p.flags & 2u) != 0u;
+  bool has_lse = (p.flags & 4u) != 0u;
+  uint h_t = (prev_shift && t > 0u) ? (t - 1u) : t;
+
+  threadgroup float sm_g[2304];
+  threadgroup float sm_h[2304];
+  threadgroup float sm_red[16];
+  threadgroup float sm_max[8];
+  threadgroup float sm_sum[8];
+  threadgroup float sm_gumb[8];
+  threadgroup float sm_sc[8];
+  threadgroup float sm_lp[8];
+  threadgroup int   sm_id[8];
+  threadgroup float sm_cur[8];
+
+  float base_dot = 0.0f;
+  for (uint d = tid; d < p.D; d += 256u) {
+    sm_h[d] = float(final_h[ulong(h_t) * p.D + d]);
+    if (has_grad) {
+      float g = float(grad_e[ulong(t) * p.D + d]);
+      sm_g[d] = g;
+      if (cur_id >= 0 && uint(cur_id) < p.V) {
+        base_dot += g * float(embed_w[ulong(cur_id) * p.D + d]);
+      }
+    }
+  }
+  float g_dot_ecur = has_grad ? i2_tg_sum(base_dot, lane, sg, 8u, sm_red) : 0.0f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float lse_p = has_lse ? lse_prev[h_t] : 0.0f;
+  ulong seed_base = (ulong(seed_buf[0]) << 32) | ulong(seed_buf[1]);
+  seed_base ^= ulong(t + 1u) * 0x517cc1b727220a95ul;
+
+  const uint D4 = p.D >> 2u;
+  const threadgroup float4* g4 = reinterpret_cast<const threadgroup float4*>(sm_g);
+  const threadgroup float4* h4 = reinterpret_cast<const threadgroup float4*>(sm_h);
+
+  uint v_per = (p.V + p.n_chunks - 1u) / p.n_chunks;
+  uint v0 = ch * v_per;
+  uint v1 = min(p.V, v0 + v_per);
+
+  float loc_max = -1e30f;
+  float loc_sum = 0.0f;
+  float best_gumb = -1e30f;
+  float best_sc = -1e30f;
+  float best_lp = -1e30f;
+  int   best_id = cur_id;
+  float cur_sc = -1e30f;
+
+  for (uint v = v0 + sg; v < v1; v += 8u) {
+    if (allowed_vocab[v] == 0u) continue;
+    const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(unembed_w + ulong(v) * p.D);
+    float hacc = 0.0f;
+    for (uint d4 = lane; d4 < D4; d4 += 32u) {
+      hacc += dot(h4[d4], float4(w4[d4]));
+    }
+    float raw_lg = simd_sum(hacc);
+    float g_dot_ev = 0.0f;
+    if (has_grad) {
+      const device vec<bfloat, 4>* e4 = reinterpret_cast<const device vec<bfloat, 4>*>(embed_w + ulong(v) * p.D);
+      float gacc = 0.0f;
+      for (uint d4 = lane; d4 < D4; d4 += 32u) {
+        gacc += dot(g4[d4], float4(e4[d4]));
+      }
+      g_dot_ev = simd_sum(gacc);
+    }
+    if (lane == 0u) {
+      float lg = (p.softcap > 0.0f) ? (p.softcap * i2_tanh_safe(raw_lg / p.softcap)) : raw_lg;
+      float lp_v = lg - lse_p;
+      float tilt = has_grad ? (-0.5f * p.beta * (g_dot_ev - g_dot_ecur)) : 0.0f;
+      if (has_grad && p.grad_clip > 0.0f) {
+        tilt = clamp(tilt, -p.grad_clip, p.grad_clip);
+      }
+      float sc = lp_v * p.inv_temp_prior + tilt;
+      if (int(v) == cur_id) cur_sc = sc;
+      float mn = max(loc_max, sc);
+      loc_sum = loc_sum * exp(loc_max - mn) + exp(sc - mn);
+      loc_max = mn;
+      float gumb = sc + i2_gumbel_from_key(seed_base ^ (ulong(v) * 0x9e3779b97f4a7c15ul));
+      if (gumb > best_gumb) {
+        best_gumb = gumb;
+        best_sc = sc;
+        best_lp = lp_v;
+        best_id = int(v);
+      }
+    }
+  }
+  if (lane == 0u) {
+    sm_max[sg] = loc_max;
+    sm_sum[sg] = loc_sum;
+    sm_gumb[sg] = best_gumb;
+    sm_sc[sg] = best_sc;
+    sm_lp[sg] = best_lp;
+    sm_id[sg] = best_id;
+    sm_cur[sg] = cur_sc;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float g_max = -1e30f, g_gumb = -1e30f, g_sc = -1e30f, g_lp = -1e30f, g_cur = -1e30f;
+    int g_id = cur_id;
+    for (uint s = 0u; s < 8u; ++s) {
+      g_max = max(g_max, sm_max[s]);
+      if (sm_gumb[s] > g_gumb) { g_gumb = sm_gumb[s]; g_sc = sm_sc[s]; g_lp = sm_lp[s]; g_id = sm_id[s]; }
+      if (sm_cur[s] > g_cur) g_cur = sm_cur[s];
+    }
+    float g_sum = 0.0f;
+    for (uint s = 0u; s < 8u; ++s) {
+      if (sm_max[s] > -1e20f) g_sum += sm_sum[s] * exp(sm_max[s] - g_max);
+    }
+    part_out[pbase + 0u] = g_max;
+    part_out[pbase + 1u] = g_sum;
+    part_out[pbase + 2u] = g_gumb;
+    part_out[pbase + 3u] = g_sc;
+    part_out[pbase + 4u] = g_lp;
+    part_out[pbase + 5u] = as_type<float>(g_id);
+    part_out[pbase + 6u] = g_cur;
+    part_out[pbase + 7u] = 0.0f;
+  }
+}
+
+// Reduce n_chunks partials -> exact final outputs (grid = (T, 1, 1), TG = (1, 1, 1))
+[[kernel]] void mg_i2_vocab_boltzmann_reduce(
+    const device float* part_in       [[buffer(0)]],
+    const device int*   cur_ids       [[buffer(1)]],
+    const device uchar* edit_mask     [[buffer(2)]],
+    device int*         prop_tok_out  [[buffer(3)]],
+    device float*       prop_logq_out [[buffer(4)]],
+    device float*       cur_logq_out  [[buffer(5)]],
+    device float*       prop_logp_out [[buffer(6)]],
+    constant MgVocabBoltzmannDesc& p  [[buffer(7)]],
+    uint t [[threadgroup_position_in_grid]]) {
+  if (t >= p.T) return;
+  int cur_id = cur_ids[t];
+  if (edit_mask[t] == 0u) {
+    prop_tok_out[t] = cur_id;
+    prop_logq_out[t] = 0.0f;
+    cur_logq_out[t] = 0.0f;
+    prop_logp_out[t] = 0.0f;
+    return;
+  }
+  bool has_grad = ((p.flags & 1u) != 0u) && (p.beta != 0.0f);
+  bool has_lse = (p.flags & 4u) != 0u;
+  float g_max = -1e30f, g_gumb = -1e30f, g_sc = -1e30f, g_lp = -1e30f, g_cur = -1e30f;
+  int g_id = cur_id;
+  for (uint ch = 0u; ch < p.n_chunks; ++ch) {
+    ulong pb = (ulong(t) * p.n_chunks + ch) * 8ul;
+    float mx = part_in[pb + 0u];
+    float gb = part_in[pb + 2u];
+    float cs = part_in[pb + 6u];
+    g_max = max(g_max, mx);
+    if (gb > g_gumb) {
+      g_gumb = gb;
+      g_sc = part_in[pb + 3u];
+      g_lp = part_in[pb + 4u];
+      g_id = as_type<int>(part_in[pb + 5u]);
+    }
+    if (cs > g_cur) g_cur = cs;
+  }
+  float g_sum = 0.0f;
+  for (uint ch = 0u; ch < p.n_chunks; ++ch) {
+    ulong pb = (ulong(t) * p.n_chunks + ch) * 8ul;
+    float mx = part_in[pb + 0u];
+    if (mx > -1e20f) g_sum += part_in[pb + 1u] * exp(mx - g_max);
+  }
+  float logZ = g_max + log(max(g_sum, 1e-20f));
+  prop_tok_out[t] = g_id;
+  prop_logq_out[t] = g_sc - logZ;
+  cur_logq_out[t] = (g_cur > -1e20f) ? (g_cur - logZ) : -1e30f;
+  prop_logp_out[t] = (!has_lse && !has_grad && abs(p.inv_temp_prior - 1.0f) < 1e-6f) ? (g_lp - logZ) : g_lp;
 }
 )MSL";
   return s;
