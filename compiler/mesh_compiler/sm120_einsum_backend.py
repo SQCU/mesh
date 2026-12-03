@@ -101,6 +101,13 @@ def load_sm120_einsum_lib(*, force_rebuild: bool = False, maxrregcount: int = 16
     ]
     lib.sm120_launch_fa4_fp8.restype = c_i
 
+    lib.sm120_launch_fa4_fp8_full.argtypes = [
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_i, c_i, c_i, c_i,
+        c_f, c_i, c_i, c_vp,
+    ]
+    lib.sm120_launch_fa4_fp8_full.restype = c_i
+
     lib.sm120_launch_fa4_i8.argtypes = [
         c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
         c_i, c_i, c_i, c_i,
@@ -140,6 +147,15 @@ def quantize_per_row_fp8(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     s = (amax / 448.0).squeeze(-1).contiguous()
     q = (xf / s.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
     return q, s
+
+
+def quantize_per_channel_vt_fp8(v: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Quantize V [..., L, D] -> transposed V_T [..., D, L] (uint8 e4m3fn) + per-channel scale [..., D] fp32."""
+    vt = v.float().transpose(-2, -1).contiguous()  # [..., D, L]
+    amax = vt.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+    sv = (amax / 448.0).squeeze(-1).contiguous()
+    vt_q = (vt / sv.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
+    return vt_q, sv
 
 
 def quantize_per_row_i8(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -194,6 +210,7 @@ def run_streaming_softmax_sm120(
     lse: Optional[torch.Tensor] = None,
     sq: Optional[torch.Tensor] = None,
     sk: Optional[torch.Tensor] = None,
+    sv: Optional[torch.Tensor] = None,
     q_hi: Optional[torch.Tensor] = None,
     k_hi: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
@@ -220,13 +237,21 @@ def run_streaming_softmax_sm120(
         )
     elif flavor == "8@8_fp8":
         assert sq is not None and sk is not None
-        rc = lib.sm120_launch_fa4_fp8(
-            q.data_ptr(), k.data_ptr(), v.data_ptr(), sq.data_ptr(), sk.data_ptr(), out.data_ptr(),
-            sc.Q_len, sc.KV_len, sc.D_k, sc.total_batch,
-            ndim, b_dims, b_sq, b_sk, b_sv, b_so,
-            sc.stride_q_m, sc.stride_k_l, sc.stride_v_l, sc.stride_o_m,
-            float(sc.scale), 1 if sc.causal else 0, int(sc.causal_diag), stream,
-        )
+        if sv is not None and v.dtype == torch.uint8:
+            rc = lib.sm120_launch_fa4_fp8_full(
+                q.data_ptr(), k.data_ptr(), v.data_ptr(),
+                sq.data_ptr(), sk.data_ptr(), sv.data_ptr(), out.data_ptr(),
+                sc.Q_len, sc.KV_len, sc.D_k, sc.total_batch,
+                float(sc.scale), 1 if sc.causal else 0, int(sc.causal_diag), stream,
+            )
+        else:
+            rc = lib.sm120_launch_fa4_fp8(
+                q.data_ptr(), k.data_ptr(), v.data_ptr(), sq.data_ptr(), sk.data_ptr(), out.data_ptr(),
+                sc.Q_len, sc.KV_len, sc.D_k, sc.total_batch,
+                ndim, b_dims, b_sq, b_sk, b_sv, b_so,
+                sc.stride_q_m, sc.stride_k_l, sc.stride_v_l, sc.stride_o_m,
+                float(sc.scale), 1 if sc.causal else 0, int(sc.causal_diag), stream,
+            )
     elif flavor == "8@8_i8":
         assert sq is not None and sk is not None
         rc = lib.sm120_launch_fa4_i8(
