@@ -4637,15 +4637,18 @@ class PassPlanAirLowering:
             fa = 0.70 if is_i8 else 0.78
             n_ane = max(64, min(N - 64, ((int(round(N * fa)) + 32) // 64) * 64))
             return n_ane, N - n_ane, 0
-        # Default tri-engine split (ANE + CPU SME2 + Metal GPU) proportional to measured M4 Pro rates
-        if is_i8:
-            fa = 0.56 if M >= 128 else 0.62
-            fs = 0.25
+        # Default tri-engine split (ANE + CPU SME2 + Metal GPU) balanced to measured M4 Pro rates
+        # Override with MESH_AS4_SPLIT="0.40,0.31" (fa,fs) to tune per workload.
+        custom = os.environ.get("MESH_AS4_SPLIT", "").strip()
+        if custom and "," in custom:
+            parts = custom.split(",")
+            fa, fs = float(parts[0]), float(parts[1])
+        elif is_i8:
+            fa, fs = (0.40, 0.31) if M >= 128 else (0.45, 0.30)
         else:
-            fa = 0.50
-            fs = 0.19
-        n_ane = max(64, ((int(round(N * fa)) + 32) // 64) * 64)
-        n_sme = max(64, ((int(round(N * fs)) + 32) // 64) * 64)
+            fa, fs = (0.38, 0.24) if M >= 128 else (0.42, 0.24)
+        n_ane = max(64, ((int(round(N * fa)) + 32) // 64) * 64) if fa > 0.0 else 0
+        n_sme = max(64, ((int(round(N * fs)) + 32) // 64) * 64) if fs > 0.0 else 0
         if n_ane + n_sme > N:
             n_ane = max(64, (N // 128) * 64)
             n_sme = N - n_ane
