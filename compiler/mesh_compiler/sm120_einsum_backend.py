@@ -58,7 +58,7 @@ def load_sm120_einsum_lib(*, force_rebuild: bool = False, maxrregcount: int = 16
         tmp_so = cache_dir / f".tmp_{os.getpid()}_{h}.so"
         cmd = [
             nvcc,
-            "-arch=sm_120a",
+            "-gencode=arch=compute_120a,code=sm_120a",
             "-O3",
             "--use_fast_math",
             f"-maxrregcount={maxrregcount}",
