@@ -5076,7 +5076,7 @@ exit:
         tc_i8 = self.cap.tensor_dtype_codes["i8"]
         tc_bf16 = self.cap.tensor_dtype_codes["bf16"]
 
-        uid = self._next_uid()
+        uid = name
         desc_qk = f"@_qi8_dqk_{uid}"
         desc_pv = f"@_qi8_dpv_{uid}"
         sm_s = f"@_qi8_s_{uid}"
@@ -5598,7 +5598,7 @@ exit:
         bq_row_bytes = (K_q // 2) if b_is_i4 else K_q
         scale_hex = _f32_llvm_hex(float(scale))
 
-        uid = self._next_uid()
+        uid = name
         desc_hi = f"@_mx_dhi_{uid}"
         desc_lo = f"@_mx_dlo_{uid}"
         sm_c = f"@_mx_smc_{uid}"
