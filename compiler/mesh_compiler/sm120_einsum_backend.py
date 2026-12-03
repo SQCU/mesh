@@ -23,7 +23,7 @@ import os
 import shutil
 import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _dc_replace
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, Tuple
 
@@ -40,6 +40,7 @@ from .einsum_ir import (
     StateUpdateContract,
     StreamingSoftmaxContract,
     TensorAtom,
+    parse_binary_einsum,
     select_streaming_softmax_schedule,
     validate_library_compute_atom,
 )
@@ -2188,35 +2189,23 @@ class CompiledSM120EinsumGraph:
                 out_nm = nd.outputs[0]
                 x_t, wg_t, wu_t = env[nd.inputs[0]], env[nd.inputs[1]], env[nd.inputs[2]]
                 act_s = "silu" if int(du.act_kind) == 1 else "gelu"
-                ec_g = EinsumContract(
-                    equation="mk,nk->mn" if du.trans_b_g else "mk,kn->mn",
-                    M=int(du.M), N=int(du.N), K=int(du.K),
-                    batch_dims=(),
-                    trans_a=False, trans_b=bool(du.trans_b_g),
-                    stride_a_m=int(du.stride_x_m), stride_a_k=int(du.stride_x_k),
-                    stride_b_k=int(du.stride_wg_k), stride_b_n=int(du.stride_wg_n),
-                    stride_o_m=int(du.N), stride_o_n=1,
-                    batch_strides_a=(), batch_strides_b=(), batch_strides_o=(),
-                    out_shape=(int(du.M), int(du.N)),
+                eq_g = "mk,nk->mn" if du.trans_b_g else "mk,kn->mn"
+                eq_u = "mk,nk->mn" if du.trans_b_u else "mk,kn->mn"
+                wg_sh = (int(du.N), int(du.K)) if du.trans_b_g else (int(du.K), int(du.N))
+                wu_sh = (int(du.N), int(du.K)) if du.trans_b_u else (int(du.K), int(du.N))
+                ec_g = _dc_replace(
+                    parse_binary_einsum(eq_g, (int(du.M), int(du.K)), wg_sh),
                     epilogue=EpilogueSpec(act=act_s),
                     a_domain=du.x_domain, b_domain=du.wg_domain,
                 )
-                ec_u = EinsumContract(
-                    equation="mk,nk->mn" if du.trans_b_u else "mk,kn->mn",
-                    M=int(du.M), N=int(du.N), K=int(du.K),
-                    batch_dims=(),
-                    trans_a=False, trans_b=bool(du.trans_b_u),
-                    stride_a_m=int(du.stride_x_m), stride_a_k=int(du.stride_x_k),
-                    stride_b_k=int(du.stride_wu_k), stride_b_n=int(du.stride_wu_n),
-                    stride_o_m=int(du.N), stride_o_n=1,
-                    batch_strides_a=(), batch_strides_b=(), batch_strides_o=(),
-                    out_shape=(int(du.M), int(du.N)),
+                ec_u = _dc_replace(
+                    parse_binary_einsum(eq_u, (int(du.M), int(du.K)), wu_sh),
                     a_domain=du.x_domain, b_domain=du.wu_domain,
                 )
                 g_out = self._alloc_out(f"{out_nm}__gate", (int(du.M), int(du.N)), torch.bfloat16, dev)
                 u_out = self._alloc_out(f"{out_nm}__up", (int(du.M), int(du.N)), torch.bfloat16, dev)
-                run_einsum_contract_sm120(ec_g, x_t, wg_t, g_out)
-                run_einsum_contract_sm120(ec_u, x_t, wu_t, u_out)
+                run_einsum_contract_sm120(ec_g, x_t.reshape(int(du.M), int(du.K)), wg_t.reshape(wg_sh), g_out)
+                run_einsum_contract_sm120(ec_u, x_t.reshape(int(du.M), int(du.K)), wu_t.reshape(wu_sh), u_out)
                 env[out_nm] = (g_out * u_out).reshape(self.ir_graph.values[out_nm].shape)
             elif "einsum_contract" in attrs or "einsum" in attrs:
                 ec: EinsumContract = attrs.get("einsum_contract") or attrs["einsum"]
@@ -2236,14 +2225,9 @@ class CompiledSM120EinsumGraph:
                 x_t, w_t = env[nd.inputs[0]], env[nd.inputs[1]]
                 out_sh = tuple(self.ir_graph.values[out_nm].shape)
                 out_2d = self._alloc_out(out_nm, (M, N), torch.bfloat16, dev)
-                ec_lin = EinsumContract(
-                    equation="mk,nk->mn",
-                    M=M, N=N, K=K, batch_dims=(),
-                    trans_a=False, trans_b=True,
-                    stride_a_m=K, stride_a_k=1, stride_b_k=1, stride_b_n=K,
-                    stride_o_m=N, stride_o_n=1,
-                    batch_strides_a=(), batch_strides_b=(), batch_strides_o=(),
-                    out_shape=(M, N), a_domain=ad, b_domain=bd,
+                ec_lin = _dc_replace(
+                    parse_binary_einsum("mk,nk->mn", (M, K), (N, K)),
+                    a_domain=ad, b_domain=bd,
                 )
                 run_einsum_contract_sm120(ec_lin, x_t.reshape(M, K), w_t.reshape(N, K), out_2d)
                 env[out_nm] = out_2d.reshape(out_sh)
