@@ -2,6 +2,7 @@
 
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
+#import <arm_neon.h>
 #import <dispatch/dispatch.h>
 #import <dlfcn.h>
 #import <math.h>
@@ -22,6 +23,48 @@ static inline float bf16_to_f32(uint16_t b) {
   float f;
   memcpy(&f, &u, 4);
   return f;
+}
+
+// In-register ARM64 NEON 8x8 transpose of uint16x8_t (128-bit sequential loads & stores, zero strided DRAM traffic!)
+static inline void neon_transpose_8x8_u16(uint16x8_t r[8]) {
+  uint16x8_t t0 = vtrn1q_u16(r[0], r[1]), t1 = vtrn2q_u16(r[0], r[1]);
+  uint16x8_t t2 = vtrn1q_u16(r[2], r[3]), t3 = vtrn2q_u16(r[2], r[3]);
+  uint16x8_t t4 = vtrn1q_u16(r[4], r[5]), t5 = vtrn2q_u16(r[4], r[5]);
+  uint16x8_t t6 = vtrn1q_u16(r[6], r[7]), t7 = vtrn2q_u16(r[6], r[7]);
+
+  uint32x4_t u0 = vtrn1q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
+  uint32x4_t u2 = vtrn2q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
+  uint32x4_t u1 = vtrn1q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
+  uint32x4_t u3 = vtrn2q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
+  uint32x4_t u4 = vtrn1q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
+  uint32x4_t u6 = vtrn2q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
+  uint32x4_t u5 = vtrn1q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
+  uint32x4_t u7 = vtrn2q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
+
+  r[0] = vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4)));
+  r[4] = vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4)));
+  r[1] = vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5)));
+  r[5] = vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5)));
+  r[2] = vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6)));
+  r[6] = vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6)));
+  r[3] = vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7)));
+  r[7] = vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7)));
+}
+
+static inline uint16x8_t neon_f32x8_to_bf16x8(float32x4_t lo, float32x4_t hi) {
+  uint32x4_t u0 = vreinterpretq_u32_f32(lo);
+  uint32x4_t u1 = vreinterpretq_u32_f32(hi);
+  uint32x4_t b0 = vaddq_u32(vandq_u32(vshrq_n_u32(u0, 16), vdupq_n_u32(1u)), vdupq_n_u32(0x7FFFu));
+  uint32x4_t b1 = vaddq_u32(vandq_u32(vshrq_n_u32(u1, 16), vdupq_n_u32(1u)), vdupq_n_u32(0x7FFFu));
+  u0 = vaddq_u32(u0, b0);
+  u1 = vaddq_u32(u1, b1);
+  return vuzp2q_u16(vreinterpretq_u16_u32(u0), vreinterpretq_u16_u32(u1));
+}
+
+static inline float16x8_t neon_bf16x8_to_f16x8(uint16x8_t b) {
+  float32x4_t lo = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b), 16));
+  float32x4_t hi = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b), 16));
+  return vcombine_f16(vcvt_f16_f32(lo), vcvt_f16_f32(hi));
 }
 
 static BOOL ensure_ane_loaded(void) {
@@ -181,8 +224,6 @@ mesh_as4_ane_plan_t *mesh_as4_ane_create_w8a8(
       float a = fabsf(SW[n_start + c]);
       if (a > max_sw) max_sw = a;
     }
-    // Scale SW into fp16 sweet-spot (max ~0.008) so int8*int8*sw_scaled never overflows fp16 (65504)
-    // and never hits fp16 subnormals; exact scale_norm is restored on unpack!
     const float target_max = 0.004f;
     const float scale_norm = max_sw / target_max;
     const float inv_norm = 1.0f / scale_norm;
@@ -213,7 +254,6 @@ mesh_as4_ane_plan_t *mesh_as4_ane_create_w8a8(
           @"    bool inter = const()[name=string(\"inter\"), val=bool(false)];\n"];
     }
 
-    // Slice input x along K into kt SRAM-resident chunks and apply exact QDQ (scale=1.0 on integer fp16 values!)
     for (int ki = 0; ki < kt; ki++) {
       int k0 = ki * tile_k;
       int kl = (k0 + tile_k > K) ? (K - k0) : tile_k;
@@ -237,7 +277,6 @@ mesh_as4_ane_plan_t *mesh_as4_ane_create_w8a8(
       int n0 = ni * tile_n;
       int nl = (n0 + tile_n > n_cols) ? (n_cols - n0) : tile_n;
 
-      // Per-output-channel scale blob for this N tile
       _Float16 *sc_buf = (_Float16 *)malloc((size_t)nl * sizeof(_Float16));
       for (int c = 0; c < nl; c++) {
         sc_buf[c] = (_Float16)(SW[n_start + n0 + c] * inv_norm);
@@ -394,6 +433,87 @@ mesh_as4_ane_plan_t *mesh_as4_ane_create_fp16(
   }
 }
 
+// Fast NEON 8x8 transpose unpack: src[n_cols, M] (fp16) -> Y[M, N_total][:, n_start..n_start+n_cols) (bf16)
+static void neon_unpack_ane_out(
+    const _Float16 *src,
+    const float *SX,
+    float scale_norm,
+    uint16_t *Y_bf16,
+    int M, int N_total, int n_start, int n_cols,
+    int accum_out, float softcap)
+{
+  const int do_sc = (softcap != 0.0f);
+  const float inv_sc = do_sc ? (1.0f / softcap) : 0.0f;
+  const int m8 = M / 8;
+  const int c8 = n_cols / 8;
+  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+  const int nthr = (m8 >= 4) ? 4 : 1;
+
+  dispatch_apply((size_t)nthr, q, ^(size_t t) {
+    int mb0 = (int)(t * (size_t)m8 / (size_t)nthr);
+    int mb1 = (int)((t + 1) * (size_t)m8 / (size_t)nthr);
+    for (int mb = mb0; mb < mb1; mb++) {
+      int m0 = mb * 8;
+      float sc_row[8];
+      for (int m = 0; m < 8; m++) sc_row[m] = SX ? (SX[m0 + m] * scale_norm) : scale_norm;
+
+      for (int cb = 0; cb < c8; cb++) {
+        int c0 = cb * 8;
+        uint16x8_t r[8];
+        for (int c = 0; c < 8; c++) {
+          r[c] = vld1q_u16((const uint16_t *)(src + (size_t)(c0 + c) * (size_t)M + m0));
+        }
+        neon_transpose_8x8_u16(r);
+        for (int m = 0; m < 8; m++) {
+          float16x8_t fh = vreinterpretq_f16_u16(r[m]);
+          float32x4_t lo = vcvt_f32_f16(vget_low_f16(fh));
+          float32x4_t hi = vcvt_f32_f16(vget_high_f16(fh));
+          if (sc_row[m] != 1.0f) {
+            float32x4_t sv = vdupq_n_f32(sc_row[m]);
+            lo = vmulq_f32(lo, sv);
+            hi = vmulq_f32(hi, sv);
+          }
+          uint16_t *yp = Y_bf16 + (size_t)(m0 + m) * (size_t)N_total + (n_start + c0);
+          if (accum_out) {
+            uint16x8_t old = vld1q_u16(yp);
+            lo = vaddq_f32(lo, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(old), 16)));
+            hi = vaddq_f32(hi, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(old), 16)));
+          }
+          if (!do_sc) {
+            vst1q_u16(yp, neon_f32x8_to_bf16x8(lo, hi));
+          } else {
+            float tmp[8];
+            vst1q_f32(tmp, lo);
+            vst1q_f32(tmp + 4, hi);
+            for (int c = 0; c < 8; c++) yp[c] = f32_to_bf16(tanhf(tmp[c] * inv_sc) * softcap);
+          }
+        }
+      }
+      // Tail cols if n_cols % 8 != 0
+      for (int c = c8 * 8; c < n_cols; c++) {
+        for (int m = 0; m < 8; m++) {
+          float v = (float)src[(size_t)c * (size_t)M + (m0 + m)] * sc_row[m];
+          uint16_t *yp = Y_bf16 + (size_t)(m0 + m) * (size_t)N_total + (n_start + c);
+          if (accum_out) v += bf16_to_f32(*yp);
+          if (do_sc) v = tanhf(v * inv_sc) * softcap;
+          *yp = f32_to_bf16(v);
+        }
+      }
+    }
+  });
+  // Tail rows if M % 8 != 0
+  for (int m = m8 * 8; m < M; m++) {
+    float sc = SX ? (SX[m] * scale_norm) : scale_norm;
+    uint16_t *yrow = Y_bf16 + (size_t)m * (size_t)N_total + n_start;
+    for (int c = 0; c < n_cols; c++) {
+      float v = (float)src[(size_t)c * (size_t)M + m] * sc;
+      if (accum_out) v += bf16_to_f32(yrow[c]);
+      if (do_sc) v = tanhf(v * inv_sc) * softcap;
+      yrow[c] = f32_to_bf16(v);
+    }
+  }
+}
+
 int mesh_as4_ane_exec_w8a8(
     mesh_as4_ane_plan_t *p,
     const int8_t *X_i8,
@@ -407,64 +527,49 @@ int mesh_as4_ane_exec_w8a8(
   const int M = p->M, K = p->K, n_start = p->n_start, n_cols = p->n_cols;
   dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
-  // 1. Blocked parallel transpose X_i8[M, K] -> X_surf[K, M] (exact fp16 integers!)
+  // 1. Pure NEON 8x8 in-register transpose + s8->f16 widen: X_i8[M, K] -> X_surf[K, M]
   IOSurfaceLock(p->sin, 0, NULL);
-  _Float16 *dst = (_Float16 *)IOSurfaceGetBaseAddress(p->sin);
-  const int k_blocks = (K + 31) / 32;
-  const int nthr_in = 4;
-  dispatch_apply((size_t)nthr_in, q, ^(size_t t) {
-    int kb0 = (int)(t * (size_t)k_blocks / (size_t)nthr_in);
-    int kb1 = (int)((t + 1) * (size_t)k_blocks / (size_t)nthr_in);
+  uint16_t *dst = (uint16_t *)IOSurfaceGetBaseAddress(p->sin);
+  const int k8 = K / 8;
+  const int m8 = M / 8;
+  const int nthr = (k8 >= 8) ? 4 : 1;
+  dispatch_apply((size_t)nthr, q, ^(size_t t) {
+    int kb0 = (int)(t * (size_t)k8 / (size_t)nthr);
+    int kb1 = (int)((t + 1) * (size_t)k8 / (size_t)nthr);
     for (int kb = kb0; kb < kb1; kb++) {
-      int k0 = kb * 32;
-      int kl = (k0 + 32 > K) ? (K - k0) : 32;
-      for (int m0 = 0; m0 < M; m0 += 32) {
-        int ml = (m0 + 32 > M) ? (M - m0) : 32;
-        for (int m = 0; m < ml; m++) {
-          const int8_t *xrow = X_i8 + (size_t)(m0 + m) * (size_t)K + k0;
-          for (int k = 0; k < kl; k++) {
-            dst[(size_t)(k0 + k) * (size_t)M + (m0 + m)] = (_Float16)(float)xrow[k];
-          }
+      int k0 = kb * 8;
+      for (int mb = 0; mb < m8; mb++) {
+        int m0 = mb * 8;
+        uint16x8_t r[8];
+        for (int m = 0; m < 8; m++) {
+          int8x8_t b = vld1_s8(X_i8 + (size_t)(m0 + m) * (size_t)K + k0);
+          r[m] = vreinterpretq_u16_f16(vcvtq_f16_s16(vmovl_s8(b)));
+        }
+        neon_transpose_8x8_u16(r);
+        for (int k = 0; k < 8; k++) {
+          vst1q_u16(dst + (size_t)(k0 + k) * (size_t)M + m0, r[k]);
+        }
+      }
+      for (int m = m8 * 8; m < M; m++) {
+        const int8_t *xr = X_i8 + (size_t)m * (size_t)K + k0;
+        for (int k = 0; k < 8; k++) {
+          ((_Float16 *)dst)[(size_t)(k0 + k) * (size_t)M + m] = (_Float16)(float)xr[k];
         }
       }
     }
   });
   IOSurfaceUnlock(p->sin, 0, NULL);
 
-  // 2. Fire ANE W8A8!
+  // 2. Execute ANE W8A8!
   NSError *err = nil;
   BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, id, NSError **))objc_msgSend)(
       p->model, sel_registerName("evaluateWithQoS:options:request:error:"), 21u, @{}, p->req, &err);
   if (!ok) return -2;
 
-  // 3. Blocked parallel unpack Y_surf[n_cols, M] -> Y_bf16[M, N_total][:, n_start..n_start+n_cols)
+  // 3. Pure NEON 8x8 transpose unpack
   IOSurfaceLock(p->sout, kIOSurfaceLockReadOnly, NULL);
   const _Float16 *src = (const _Float16 *)IOSurfaceGetBaseAddress(p->sout);
-  const float scale_norm = p->scale_norm;
-  const int do_sc = (softcap != 0.0f);
-  const float inv_sc = do_sc ? (1.0f / softcap) : 0.0f;
-  const int m_blocks = (M + 31) / 32;
-  dispatch_apply((size_t)nthr_in, q, ^(size_t t) {
-    int mb0 = (int)(t * (size_t)m_blocks / (size_t)nthr_in);
-    int mb1 = (int)((t + 1) * (size_t)m_blocks / (size_t)nthr_in);
-    for (int mb = mb0; mb < mb1; mb++) {
-      int m0 = mb * 32;
-      int ml = (m0 + 32 > M) ? (M - m0) : 32;
-      for (int c0 = 0; c0 < n_cols; c0 += 32) {
-        int cl = (c0 + 32 > n_cols) ? (n_cols - c0) : 32;
-        for (int m = 0; m < ml; m++) {
-          const float sx_sc = SX[m0 + m] * scale_norm;
-          uint16_t *yrow = Y_bf16 + (size_t)(m0 + m) * (size_t)N_total + (n_start + c0);
-          for (int c = 0; c < cl; c++) {
-            float v = (float)src[(size_t)(c0 + c) * (size_t)M + (m0 + m)] * sx_sc;
-            if (accum_out) v += bf16_to_f32(yrow[c]);
-            if (do_sc) v = tanhf(v * inv_sc) * softcap;
-            yrow[c] = f32_to_bf16(v);
-          }
-        }
-      }
-    }
-  });
+  neon_unpack_ane_out(src, SX, p->scale_norm, Y_bf16, M, N_total, n_start, n_cols, accum_out, softcap);
   IOSurfaceUnlock(p->sout, kIOSurfaceLockReadOnly, NULL);
   return 0;
 }
@@ -481,59 +586,49 @@ int mesh_as4_ane_exec_fp16(
   const int M = p->M, K = p->K, n_start = p->n_start, n_cols = p->n_cols;
   dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
+  // 1. Pure NEON 8x8 in-register transpose + bf16->f16 convert: X_bf16[M, K] -> X_surf[K, M]
   IOSurfaceLock(p->sin, 0, NULL);
-  _Float16 *dst = (_Float16 *)IOSurfaceGetBaseAddress(p->sin);
-  const int k_blocks = (K + 31) / 32;
-  const int nthr = 4;
+  uint16_t *dst = (uint16_t *)IOSurfaceGetBaseAddress(p->sin);
+  const int k8 = K / 8;
+  const int m8 = M / 8;
+  const int nthr = (k8 >= 8) ? 4 : 1;
   dispatch_apply((size_t)nthr, q, ^(size_t t) {
-    int kb0 = (int)(t * (size_t)k_blocks / (size_t)nthr);
-    int kb1 = (int)((t + 1) * (size_t)k_blocks / (size_t)nthr);
+    int kb0 = (int)(t * (size_t)k8 / (size_t)nthr);
+    int kb1 = (int)((t + 1) * (size_t)k8 / (size_t)nthr);
     for (int kb = kb0; kb < kb1; kb++) {
-      int k0 = kb * 32;
-      int kl = (k0 + 32 > K) ? (K - k0) : 32;
-      for (int m0 = 0; m0 < M; m0 += 32) {
-        int ml = (m0 + 32 > M) ? (M - m0) : 32;
-        for (int m = 0; m < ml; m++) {
-          const uint16_t *xrow = X_bf16 + (size_t)(m0 + m) * (size_t)K + k0;
-          for (int k = 0; k < kl; k++) {
-            dst[(size_t)(k0 + k) * (size_t)M + (m0 + m)] = (_Float16)bf16_to_f32(xrow[k]);
-          }
+      int k0 = kb * 8;
+      for (int mb = 0; mb < m8; mb++) {
+        int m0 = mb * 8;
+        uint16x8_t r[8];
+        for (int m = 0; m < 8; m++) {
+          uint16x8_t b = vld1q_u16(X_bf16 + (size_t)(m0 + m) * (size_t)K + k0);
+          r[m] = vreinterpretq_u16_f16(neon_bf16x8_to_f16x8(b));
+        }
+        neon_transpose_8x8_u16(r);
+        for (int k = 0; k < 8; k++) {
+          vst1q_u16(dst + (size_t)(k0 + k) * (size_t)M + m0, r[k]);
+        }
+      }
+      for (int m = m8 * 8; m < M; m++) {
+        const uint16_t *xr = X_bf16 + (size_t)m * (size_t)K + k0;
+        for (int k = 0; k < 8; k++) {
+          ((_Float16 *)dst)[(size_t)(k0 + k) * (size_t)M + m] = (_Float16)bf16_to_f32(xr[k]);
         }
       }
     }
   });
   IOSurfaceUnlock(p->sin, 0, NULL);
 
+  // 2. Execute ANE FP16!
   NSError *err = nil;
   BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, id, NSError **))objc_msgSend)(
       p->model, sel_registerName("evaluateWithQoS:options:request:error:"), 21u, @{}, p->req, &err);
   if (!ok) return -2;
 
+  // 3. Pure NEON 8x8 transpose unpack
   IOSurfaceLock(p->sout, kIOSurfaceLockReadOnly, NULL);
   const _Float16 *src = (const _Float16 *)IOSurfaceGetBaseAddress(p->sout);
-  const int do_sc = (softcap != 0.0f);
-  const float inv_sc = do_sc ? (1.0f / softcap) : 0.0f;
-  const int m_blocks = (M + 31) / 32;
-  dispatch_apply((size_t)nthr, q, ^(size_t t) {
-    int mb0 = (int)(t * (size_t)m_blocks / (size_t)nthr);
-    int mb1 = (int)((t + 1) * (size_t)m_blocks / (size_t)nthr);
-    for (int mb = mb0; mb < mb1; mb++) {
-      int m0 = mb * 32;
-      int ml = (m0 + 32 > M) ? (M - m0) : 32;
-      for (int c0 = 0; c0 < n_cols; c0 += 32) {
-        int cl = (c0 + 32 > n_cols) ? (n_cols - c0) : 32;
-        for (int m = 0; m < ml; m++) {
-          uint16_t *yrow = Y_bf16 + (size_t)(m0 + m) * (size_t)N_total + (n_start + c0);
-          for (int c = 0; c < cl; c++) {
-            float v = (float)src[(size_t)(c0 + c) * (size_t)M + (m0 + m)];
-            if (accum_out) v += bf16_to_f32(yrow[c]);
-            if (do_sc) v = tanhf(v * inv_sc) * softcap;
-            yrow[c] = f32_to_bf16(v);
-          }
-        }
-      }
-    }
-  });
+  neon_unpack_ane_out(src, NULL, 1.0f, Y_bf16, M, N_total, n_start, n_cols, accum_out, softcap);
   IOSurfaceUnlock(p->sout, kIOSurfaceLockReadOnly, NULL);
   return 0;
 }

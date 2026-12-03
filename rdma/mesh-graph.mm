@@ -10664,6 +10664,7 @@ static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
       const float sc = (op.kind == MG_OP_WCODEC_LINEAR || op.kind == MG_OP_WCODEC_LINEAR_PUBLISH)
           ? op.f[0] : 0.0f;
       uint16_t *yp = reinterpret_cast<uint16_t *>(as4_buf_host_ptr(g->bufs[op.out[0]]));
+      const int sme_thr = (hp.n_ane > 0u) ? 2 : 4;
       if (hp.mode == 1u) {
         const int8_t *xp = reinterpret_cast<const int8_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
         const float *sxp = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[op.in[5]]));
@@ -10671,13 +10672,13 @@ static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
         mesh_sme2_gemm_i8_bf16(
             xp, static_cast<const int8_t *>(hp.sme_wp), sxp, swp, yp,
             M, N_tot, static_cast<int>(hp.n_ane), static_cast<int>(hp.n_sme), K,
-            accum, sc, 4);
+            accum, sc, sme_thr);
       } else {
         const uint16_t *xp = reinterpret_cast<const uint16_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
         mesh_sme2_gemm_bf16(
             xp, static_cast<const uint16_t *>(hp.sme_wp), yp,
             M, N_tot, static_cast<int>(hp.n_ane), static_cast<int>(hp.n_sme), K,
-            accum, sc, 4);
+            accum, sc, sme_thr);
       }
     }
 
