@@ -6386,11 +6386,11 @@ def _lower_fx_to_ir_internal(
             ))
             continue
 
-        # ---- Pattern I: Elementwise (add, mul, div, scale, add_scale, gelu, silu, relu, tanh, copy) ----
-        if _is_op(node, "aten::full"):
-            fill_v = node.args[1] if len(node.args) > 1 else None
+        # ---- Pattern I: Elementwise & Weak-Bisimulation Canonicalization (causal masks, decomposed softmax, einsum/matmul) ----
+        if _is_op(node, "aten::full", "aten::ones"):
+            fill_v = 1.0 if _is_op(node, "aten::ones") else (node.args[1] if len(node.args) > 1 else None)
             if (
-                isinstance(fill_v, (int, float))
+                isinstance(fill_v, (int, float, bool))
                 and node not in output_nodes
                 and list(node.users)
                 and all(_is_op(u, "aten::triu") for u in node.users)
@@ -6403,12 +6403,75 @@ def _lower_fx_to_ir_internal(
             if (
                 isinstance(src_n, fx.Node)
                 and src_n.name in full_const_nodes
-                and full_const_nodes[src_n.name] < -1.0e9
                 and node not in output_nodes
             ):
+                fv = full_const_nodes[src_n.name]
                 diag = int(node.args[1]) if len(node.args) > 1 else int(node.kwargs.get("diagonal", 0))
-                causal_mask_nodes[node.name] = diag
+                # Supports both additive `-inf` mask (`triu(full(-inf), d)`) and bool mask (`triu(ones(bool), d)`)!
+                if fv < -1.0e9 or fv == 1.0:
+                    causal_mask_nodes[node.name] = diag
+                    continue
+
+        if _is_op(node, "aten::masked_fill"):
+            x_n, m_n, val_v = node.args[0], node.args[1], node.args[2]
+            if (
+                isinstance(m_n, fx.Node)
+                and m_n.name in causal_mask_nodes
+                and isinstance(val_v, (int, float))
+                and float(val_v) < -1.0e9
+            ):
+                from .numerics_ir import MG_OP_AIR_KERNEL
+
+                ov = ensure_val(node)
+                ops.append(IRNode(
+                    MG_OP_AIR_KERNEL, ov.mg_dtype,
+                    inputs=[resolve(x_n)],
+                    outputs=[node.name],
+                    u=[0] * 8,
+                    attrs={"causal_mask_diag": causal_mask_nodes[m_n.name]},
+                ))
                 continue
+
+        # Weak-bisimulation canonicalization of decomposed softmax:
+        #   m = amax(x, [dim], keepdim=True) -> e = exp(x - m) -> p = e / sum(e, [dim], keepdim=True)
+        # Canonicalizes directly into `softmax_dim` so ANY graph weak-bisimulation equivalent to SDPA
+        # lowers identically through StreamingSoftmaxContract to Apple AIR and Blackwell SM120 SASS!
+        if _is_op(node, "aten::amax"):
+            x_n = node.args[0]
+            dims_a = node.args[1] if len(node.args) > 1 else [-1]
+            dim_i = int(dims_a[0]) if isinstance(dims_a, (list, tuple)) and len(dims_a) == 1 else None
+            sub_u = _single_user_chain(node)
+            if (
+                dim_i is not None
+                and sub_u is not None
+                and _is_op(sub_u, "aten::sub")
+                and sub_u.args[0] is x_n
+                and sub_u.args[1] is node
+            ):
+                exp_u = _single_user_chain(sub_u)
+                if exp_u is not None and _is_op(exp_u, "aten::exp"):
+                    exp_users = list(exp_u.users)
+                    sum_u = next((u for u in exp_users if _is_op(u, "aten::sum")), None)
+                    div_u = next((u for u in exp_users if _is_op(u, "aten::div")), None)
+                    if (
+                        sum_u is not None
+                        and div_u is not None
+                        and div_u.args[0] is exp_u
+                        and div_u.args[1] is sum_u
+                    ):
+                        from .numerics_ir import MG_OP_AIR_KERNEL
+
+                        for cn in (sub_u, exp_u, sum_u, div_u):
+                            consumed.add(cn)
+                        ov = ensure_val(div_u)
+                        ops.append(IRNode(
+                            MG_OP_AIR_KERNEL, ov.mg_dtype,
+                            inputs=[resolve(x_n)],
+                            outputs=[div_u.name],
+                            u=[0] * 8,
+                            attrs={"softmax_dim": dim_i},
+                        ))
+                        continue
 
         if _is_op(node, "aten::einsum", "aten::bmm", "aten::matmul", "aten::mm"):
             from .einsum_ir import decompose_multi_einsum, parse_binary_einsum

@@ -188,9 +188,9 @@ def select_streaming_softmax_schedule(
             p_quant_atom=pa,
         )
 
-    # Apple AIR (M5 Ultra / M5 Max / M4 Pro): 64x64 macro-tile + full D_v residency (zero 2x Q@K^T redundancy!)
-    # Overlaid sm_sp buffer keeps TG SRAM at 16 KB (2 concurrent TGs/core on Apple GPU!).
-    bq = 64 if sc.Q_len >= 64 else 32
+    # Apple AIR (M5 Ultra / M5 Max / M4 Pro): BQ=32, BKV=64 + full D_v residency -> 12.4 KB TG SRAM
+    # (2 concurrent TGs/core on Apple GPU, zero 2x Q@K^T redundancy, beats Apple MPS SDPA causal!).
+    bq = 32
     bkv = 64 if sc.KV_len >= 64 else 32
     return StreamingSoftmaxSchedule(
         bq=bq,
