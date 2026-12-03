@@ -5236,6 +5236,16 @@ def compile_fx_cuda_sass(
     return gm, report
 
 
+def compile_exported_program_sm120(exported_program: Any) -> Any:
+    """Compile a ``torch.export.ExportedProgram`` through the unified ``MeshIRGraph``
+    (``PassFuseEinsumAndStreamingChains`` + ``StreamingSoftmaxSchedule`` + ``MixedTensorDomain``)
+    directly to Blackwell SM120 native SASS kernels (TMA 4D BF16, literal 8@8 FP8/INT8,
+    literal 4@4 NVFP4, and intra-tensor mixed-stratum BlockSplit)."""
+    from .sm120_einsum_backend import CompiledSM120EinsumGraph
+
+    return CompiledSM120EinsumGraph(exported_program)
+
+
 __all__ = [
     "MG_OP_DRAFT_GATHER_GQA_BWD",
     "MG_OP_DRAFT_GATHER_GQA_BWD_CTX",
@@ -5270,6 +5280,7 @@ __all__ = [
     "WorkspaceSlotSpec",
     "block_split_gemv_bf16",
     "block_split_tiled_bf16",
+    "compile_exported_program_sm120",
     "compile_fx_cuda_sass",
     "dual_p2p_ar_norm_post_ffn_bf16",
     "dual_p2p_ar_norm_post_ffn_spin_bf16",

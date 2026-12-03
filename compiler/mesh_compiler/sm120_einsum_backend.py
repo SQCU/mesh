@@ -319,6 +319,27 @@ class CompiledSM120EinsumGraph:
                     self._out_bufs[out_nm] = out
                 run_streaming_softmax_sm120(sc, q, k, v, out)
                 env[out_nm] = out
+            elif int(nd.kind) == self._MG_OP_AIR_KERNEL and "einsum_contract" in nd.attrs:
+                ec: EinsumContract = nd.attrs["einsum_contract"]
+                a, b = env[nd.inputs[0]], env[nd.inputs[1]]
+                out_nm = nd.outputs[0]
+                out = torch.einsum(ec.equation, a, b)
+                if ec.scale != 1.0:
+                    out = out * ec.scale
+                if ec.softcap != 0.0:
+                    out = torch.tanh(out / ec.softcap) * ec.softcap
+                env[out_nm] = out
+            elif int(nd.kind) == self._MG_OP_AIR_KERNEL and "dual_contract_act" in nd.attrs:
+                dc = nd.attrs["dual_contract_act"]
+                x, wg, wu = env[nd.inputs[0]], env[nd.inputs[1]], env[nd.inputs[2]]
+                out_nm = nd.outputs[0]
+                g = torch.matmul(x, wg.transpose(-1, -2))
+                u = torch.matmul(x, wu.transpose(-1, -2))
+                if dc.act == "silu":
+                    g = torch.nn.functional.silu(g)
+                elif dc.act == "gelu":
+                    g = torch.nn.functional.gelu(g)
+                env[out_nm] = g * u
             else:
                 raise NotImplementedError(f"Unsupported IR node in CompiledSM120EinsumGraph: {nd.kind} {list(nd.attrs.keys())}")
         if len(self.out_names) == 1:
