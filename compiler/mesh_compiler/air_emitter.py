@@ -5055,7 +5055,7 @@ exit:
         sched = sc.schedule or select_streaming_softmax_schedule(sc, target="apple_air")
         BQ = int(sched.bq)
         BKV = int(sched.bkv)
-        BV = int(sched.bv)
+        BV = int(sc.D_v) if (sched.full_dv_resident and sc.D_v in (64, 128)) else 64
         bq_sh = BQ.bit_length() - 1
         bkv_sh = BKV.bit_length() - 1
         bv_sh = BV.bit_length() - 1
