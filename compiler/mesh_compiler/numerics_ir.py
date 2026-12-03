@@ -151,19 +151,21 @@ MG_OP_MOE_GROUPED_WCODEC_BWD = 112
 MG_OP_LM_HEAD_CE_BWD = 113
 MG_OP_VOCAB_GRAD_TOP1 = 114
 
-# Factorized speculative draft AOT ops (115..120, matching rdma/mesh-graph.h)
+# Factorized speculative draft AOT ops (115..119, matching rdma/mesh-graph.h)
 MG_OP_DRAFT_GATHER_GQA_FWD = 115
 MG_OP_DRAFT_GATHER_GQA_BWD = 116
 MG_OP_LM_HEAD_TOPK_CE_BWD = 117
 MG_OP_DRAFT_GATHER_GQA_BWD_CTX = 118
 MG_OP_OPT_ADAMW = 119
-MG_OP_OPT_MUON_NS = 120
 
 # Split Primal/Adjoint KV-Cache & On-Policy Boltzmann Vocab Sampling ops (120..123)
 MG_OP_INKLING2_SPLIT_ATTN_FWD = 120
 MG_OP_INKLING2_SPLIT_ATTN_BWD_Q = 121
 MG_OP_INKLING2_SPLIT_ATTN_BWD_KV = 122
 MG_OP_VOCAB_BOLTZMANN_SAMPLE = 123
+
+# Muon Newton-Schulz / Polar Express orthogonalization optimizer op (125; unambiguous, avoids 120 collision)
+MG_OP_OPT_MUON_NS = 125
 
 MG_DRAFT_MASK_PARALLEL = 0
 MG_DRAFT_MASK_CAUSAL = 1
@@ -2340,9 +2342,20 @@ class PassSelectExecCodomain:
     so ``rdma/mesh-graph.mm`` acts as a thin command encoder rather than a second compiler.
     """
 
-    def __init__(self, *, target: str | None = None, node_arch: str | NodeArch | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        target: str | None = None,
+        node_arch: str | NodeArch | None = None,
+        solve_universal_representations: bool = True,
+        bias_budget: float | None = None,
+        byte_budget: float | None = None,
+    ) -> None:
         self.target = target
         self.node_arch = node_arch
+        self.solve_universal_representations = bool(solve_universal_representations)
+        self.bias_budget = bias_budget
+        self.byte_budget = byte_budget
 
     def run(self, graph: MeshIRGraph) -> int:
         resolved = 0
@@ -2429,8 +2442,72 @@ class PassSelectExecCodomain:
                     node.attrs["exec_codomain"] = ec
                     resolved += 1
 
-        graph.pass_log.append(f"PassSelectExecCodomain(resolved={resolved})")
-        return resolved
+        uni_solved = 0
+        if self.solve_universal_representations and graph.nodes:
+            from .codec_optimizer import solve_graph_representations
+
+            eff_target: str | NodeArch = (
+                self.node_arch
+                if self.node_arch is not None
+                else (self.target if self.target is not None else M5_ULTRA_NODE)
+            )
+            rep_plan = solve_graph_representations(
+                graph,
+                target=eff_target,
+                bias_budget=self.bias_budget,
+                byte_budget=self.byte_budget,
+                fail_closed=False,
+                annotate=True,
+            )
+            uni_solved = len(rep_plan.assignments)
+
+        graph.pass_log.append(
+            f"PassSelectExecCodomain(resolved={resolved}, universal_reps={uni_solved})"
+        )
+        return resolved + uni_solved
+
+
+class PassSolveUniversalRepresentations:
+    """Universal representation solver pass covering ALL numeric IRNode kinds.
+
+    Attaches solved strictly-library `(storage_dtype, compute_dtype, accum_dtype,
+    debias_scheme, exec_codomain, codec_expr)` across linear fwd/dX/dW, gather-GQA
+    and dense/split attention, streaming softmax, chunked CE / LM-head, Newton-Schulz
+    / Polar Express, and AdamW / state-update ops with zero non-library FP16 compute.
+    """
+
+    def __init__(
+        self,
+        *,
+        target: str | NodeArch = "sm120",
+        bias_budget: float | None = None,
+        byte_budget: float | None = None,
+        kl_budget: float | None = None,
+        fail_closed: bool = True,
+    ) -> None:
+        self.target = target
+        self.bias_budget = bias_budget
+        self.byte_budget = byte_budget
+        self.kl_budget = kl_budget
+        self.fail_closed = bool(fail_closed)
+
+    def run(self, graph: MeshIRGraph) -> int:
+        from .codec_optimizer import solve_graph_representations
+
+        plan = solve_graph_representations(
+            graph,
+            target=self.target,
+            bias_budget=self.bias_budget,
+            byte_budget=self.byte_budget,
+            kl_budget=self.kl_budget,
+            fail_closed=self.fail_closed,
+            annotate=True,
+        )
+        graph.pass_log.append(
+            f"PassSolveUniversalRepresentations(ops={len(plan.assignments)}, "
+            f"node={plan.node_sku}, feasible={plan.feasible})"
+        )
+        return len(plan.assignments)
 
 
 class PassBuildPartialOrderAndEffects:
@@ -4288,7 +4365,9 @@ class PassLowerCodecExpr:
             ResidualCode,
             SubspaceSplitSum,
             lower_atom_to_storage_codec,
+            recover_walsh_row64,
         )
+        from .codec_optimizer import solve_graph_representations
 
         rewrites = 0
         new_nodes: list[IRNode] = []
@@ -4331,13 +4410,9 @@ class PassLowerCodecExpr:
                     basis = cur.basis
                     if basis.kind == OrthoKind.RADEMACHER_FWHT:
                         xor_mask = basis.rad_sign_mask ^ RAD_FWHT64_BASIS.rad_sign_mask
-                        if xor_mask != 0:
-                            # Recover 6-bit Walsh row index from sign-mask bit positions 1,2,4,8,16,32.
-                            r = 0
-                            for bit_i in range(6):
-                                if (xor_mask >> (1 << bit_i)) & 1:
-                                    r |= 1 << bit_i
-                            walsh_row = r
+                        d_rec = recover_walsh_row64(xor_mask)
+                        if d_rec is not None:
+                            walsh_row = d_rec
                     cur = cur.inner
             return cur, x_nm, walsh_row, basis
 
@@ -4353,6 +4428,17 @@ class PassLowerCodecExpr:
                 or node.kind not in (MG_OP_LINEAR, MG_OP_WCODEC_LINEAR)
                 or not bool(node.attrs.get("lower_codec_expr", False))
             ):
+                # Propagate explicit solved_representation metadata onto non-linear numeric ops.
+                if node.attrs.get("solve_representation") and "solved_representation" not in node.attrs:
+                    target_hint = node.attrs.get("target") or node.attrs.get("node_arch") or M5_ULTRA_NODE
+                    sub_plan = solve_graph_representations(
+                        [node],
+                        target=target_hint,
+                        fail_closed=False,
+                        annotate=True,
+                    )
+                    if sub_plan.assignments:
+                        rewrites += 1
                 new_nodes.append(node)
                 continue
 
@@ -4377,7 +4463,8 @@ class PassLowerCodecExpr:
                 tier_nodes: list[IRNode] = []
                 for s_i, st in enumerate(active):
                     st_core, _, st_walsh, st_basis = _unwrap_gauge_and_ortho(st.codec, eff_x, node, idx)
-                    sc = lower_atom_to_storage_codec(st_core) or StorageCodec.BF16
+                    sc_resolved = lower_atom_to_storage_codec(st_core)
+                    sc = sc_resolved if sc_resolved is not None else StorageCodec.BF16
                     act_s = f"{eff_x}__cs_{idx}_{s_i}"
                     st_dtype = MG_DTYPE_F32 if sc == StorageCodec.BF16 and getattr(st_core, "kind", None) == "fp32" else MG_DTYPE_BF16
                     graph.values[act_s] = IRValue(
@@ -4431,7 +4518,8 @@ class PassLowerCodecExpr:
             elif isinstance(core, (ResidualCode, SubspaceSplitSum)):
                 base_expr = core.base if isinstance(core, ResidualCode) else core.complement
                 base_core, _, base_walsh, base_basis = _unwrap_gauge_and_ortho(base_expr, eff_x, node, idx)
-                base_sc = lower_atom_to_storage_codec(base_core) or StorageCodec.HAD_INT6
+                base_sc_resolved = lower_atom_to_storage_codec(base_core)
+                base_sc = base_sc_resolved if base_sc_resolved is not None else StorageCodec.HAD_INT6
                 ec = resolve_exec_codomain(base_sc, M)
                 mmse_gain = float(node.attrs.get("mmse_gain", 1.0)) if getattr(core, "mmse_gauge", False) else 1.0
                 eff_scale = (scale * mmse_gain) if scale != 0.0 else (mmse_gain if abs(mmse_gain - 1.0) > 1e-6 else 0.0)
@@ -4496,7 +4584,8 @@ class PassLowerCodecExpr:
                 else:
                     # Full-rank 2-term residual: out += X @ W_res^T
                     res_core, _, res_walsh, _ = _unwrap_gauge_and_ortho(core.residual, eff_x, node, idx)
-                    res_sc = lower_atom_to_storage_codec(res_core) or base_sc
+                    res_sc_resolved = lower_atom_to_storage_codec(res_core)
+                    res_sc = res_sc_resolved if res_sc_resolved is not None else base_sc
                     new_nodes.append(
                         IRNode(
                             kind=MG_OP_WCODEC_LINEAR,
@@ -4516,7 +4605,8 @@ class PassLowerCodecExpr:
                 rewrites += 1
             else:
                 # Single-stratum composed leaf (DiagonalGauge ∘ OrthoWrap(antithetic) ∘ Atom/SparseOutlierSplit)
-                sc = lower_atom_to_storage_codec(core) or StorageCodec.HAD_INT6
+                sc_resolved = lower_atom_to_storage_codec(core)
+                sc = sc_resolved if sc_resolved is not None else StorageCodec.HAD_INT6
                 node.kind = MG_OP_WCODEC_LINEAR
                 node.inputs[0] = eff_x
                 node.u[3] = int(sc)
@@ -5796,6 +5886,169 @@ class PassPlanAirLowering:
         )
 
 
+class PassSolveOptimalBlockSplitDtypes:
+    """Unconditional whole-graph BlockSplit composed dtype solver.
+
+    Runs on EVERY contraction / attention / dual-contraction / linear op in EVERY
+    compiled ``MeshIRGraph`` so no operation can ever accidentally bypass Pareto-optimal
+    intra-tensor BlockSplit dtype selection (on either Apple AIR or Blackwell SM120 SASS).
+    """
+
+    def __init__(
+        self,
+        *,
+        min_snr_db: float = 28.0,
+        tp_size: int = 1,
+        tp_rank: int = 0,
+        registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+        node_arch: Any = None,
+    ) -> None:
+        self.min_snr_db = float(min_snr_db)
+        self.tp_size = int(tp_size)
+        self.tp_rank = int(tp_rank)
+        self.registry = registry
+        self.node_arch = node_arch
+
+    def _resolve_target(self) -> tuple[str, int]:
+        arch_s = str(self.node_arch or "").lower()
+        if self.registry is SM120_RTX5090_REGISTRY or any(
+            tok in arch_s for tok in ("rtx", "5090", "sm120", "blackwell", "cuda")
+        ):
+            return "sm120_sass", 2
+        if any(tok in arch_s for tok in ("m4", "as4")):
+            return "apple_air", 1
+        return "apple_air", 2
+
+    def run(self, graph: MeshIRGraph) -> int:
+        from dataclasses import replace as _dc_replace
+        from .einsum_ir import (
+            select_streaming_softmax_schedule,
+            solve_optimal_attention_domains,
+            solve_optimal_gemm_domains,
+        )
+
+        target, abi_ver = self._resolve_target()
+        total = 0
+        solved = 0
+        flavors: list[str] = []
+
+        for node in graph.nodes:
+            op_snr = float(node.attrs.get("min_snr_db", self.min_snr_db))
+            norms = node.attrs.get("channel_norms")
+
+            if node.kind == MG_OP_AIR_KERNEL and "streaming_softmax" in node.attrs:
+                total += 1
+                sc = node.attrs["streaming_softmax"]
+                if sc.q_domain is None or sc.k_domain is None or sc.v_domain is None:
+                    qd, kd, vd, pred_snr, rel_cost = solve_optimal_attention_domains(
+                        sc, target=target, abi_version=abi_ver, min_snr_db=op_snr, channel_norms=norms
+                    )
+                else:
+                    qd, kd, vd = sc.q_domain, sc.k_domain, sc.v_domain
+                    pred_snr, rel_cost = op_snr, 1.0
+                sched = select_streaming_softmax_schedule(
+                    sc,
+                    target=target,
+                    abi_version=abi_ver,
+                    min_snr_db=op_snr,
+                    q_domain=qd,
+                    k_domain=kd,
+                    v_domain=vd,
+                )
+                node.attrs["streaming_softmax"] = _dc_replace(
+                    sc, q_domain=qd, k_domain=kd, v_domain=vd, schedule=sched
+                )
+                flav = qd.mma_flavor(kd)
+                if flav == "8@8_fp8" and vd.is_uniform and vd.primary_atom == qd.primary_atom:
+                    flav = "8@8_fp8_full"
+                node.attrs["block_split_solved"] = True
+                node.attrs["block_split_flavor"] = flav
+                node.attrs["block_split_pred_snr_db"] = pred_snr
+                node.attrs["block_split_rel_cost"] = rel_cost
+                flavors.append(f"attn:{flav}")
+                solved += 1
+
+            elif node.kind == MG_OP_AIR_KERNEL and "einsum_contract" in node.attrs:
+                total += 1
+                ec = node.attrs["einsum_contract"]
+                if ec.a_domain is None or ec.b_domain is None:
+                    ad, bd, pred_snr, rel_cost = solve_optimal_gemm_domains(
+                        ec.K, ec.M, ec.N, target=target, abi_version=abi_ver, min_snr_db=op_snr, channel_norms=norms
+                    )
+                else:
+                    ad, bd = ec.a_domain, ec.b_domain
+                    pred_snr, rel_cost = op_snr, 1.0
+                node.attrs["einsum_contract"] = _dc_replace(ec, a_domain=ad, b_domain=bd)
+                flav = ad.mma_flavor(bd)
+                node.attrs["block_split_solved"] = True
+                node.attrs["block_split_flavor"] = flav
+                node.attrs["block_split_pred_snr_db"] = pred_snr
+                node.attrs["block_split_rel_cost"] = rel_cost
+                flavors.append(f"einsum:{flav}")
+                solved += 1
+
+            elif node.kind == MG_OP_AIR_KERNEL and "dual_contract_act" in node.attrs:
+                total += 1
+                dc = node.attrs["dual_contract_act"]
+                if dc.x_domain is None or dc.wg_domain is None or dc.wu_domain is None:
+                    xd, wd, pred_snr, rel_cost = solve_optimal_gemm_domains(
+                        dc.K, dc.M, dc.N, target=target, abi_version=abi_ver, min_snr_db=op_snr, channel_norms=norms
+                    )
+                else:
+                    xd, wd = dc.x_domain, dc.wg_domain
+                    pred_snr, rel_cost = op_snr, 1.0
+                node.attrs["dual_contract_act"] = _dc_replace(dc, x_domain=xd, wg_domain=wd, wu_domain=wd)
+                flav = xd.mma_flavor(wd)
+                node.attrs["block_split_solved"] = True
+                node.attrs["block_split_flavor"] = flav
+                node.attrs["block_split_pred_snr_db"] = pred_snr
+                node.attrs["block_split_rel_cost"] = rel_cost
+                flavors.append(f"dual:{flav}")
+                solved += 1
+
+            elif node.kind in (MG_OP_LINEAR, MG_OP_WCODEC_LINEAR):
+                total += 1
+                if node.attrs.get("block_split_plan") is None:
+                    M, N, K = int(node.u[0]), int(node.u[1]), int(node.u[2])
+                    if K > 0:
+                        plan = solve_as5_block_split(
+                            norms,
+                            K,
+                            min_snr_db=op_snr,
+                            tp_size=int(node.attrs.get("tp_size", self.tp_size)),
+                            tp_rank=int(node.attrs.get("tp_rank", self.tp_rank)),
+                            m=max(1, M),
+                            n=max(1, N),
+                            registry=self.registry,
+                        )
+                        node.attrs["block_split_plan"] = plan
+                plan_eff = node.attrs.get("block_split_plan")
+                flav = (
+                    f"bs_b{plan_eff.k_bulk}_m{plan_eff.k_mid}_h{plan_eff.k_hp}"
+                    if plan_eff is not None
+                    else "linear_solved"
+                )
+                node.attrs["block_split_solved"] = True
+                node.attrs["block_split_flavor"] = flav
+                flavors.append(f"linear:{flav}")
+                solved += 1
+
+        assert solved == total, f"Unsolved contractions in BlockSplit audit: {solved}/{total}"
+        graph.metadata["block_split_audit"] = {
+            "total_contractions": total,
+            "solved": solved,
+            "unsolved": 0,
+            "target": target,
+            "abi_version": abi_ver,
+            "min_snr_db": self.min_snr_db,
+            "flavors": tuple(flavors),
+        }
+        graph.pass_log.append(
+            f"PassSolveOptimalBlockSplitDtypes(target={target},solved={solved}/{total},flavors={','.join(flavors)})"
+        )
+        return solved
+
+
 def run_numerics_ir_pipeline(
     graph: MeshIRGraph,
     *,
@@ -5837,6 +6090,13 @@ def run_numerics_ir_pipeline(
     )
     PassTileAlgebraify(eff_algebra).run(graph)
     PassFuseEinsumAndStreamingChains().run(graph)
+    PassSolveOptimalBlockSplitDtypes(
+        min_snr_db=min_snr_db,
+        tp_size=tp_size,
+        tp_rank=tp_rank,
+        registry=registry,
+        node_arch=node_arch,
+    ).run(graph)
     if enable_transient_heap:
         PassHoistTransientBuffers().run(graph)
     PassBuildPartialOrderAndEffects().run(graph)

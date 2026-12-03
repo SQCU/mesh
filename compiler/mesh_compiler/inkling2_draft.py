@@ -681,6 +681,27 @@ def _solve_mtp_weight_codec(
     return sel.codec, sel
 
 
+def _resolve_legacy_storage_codec(
+    codec_obj: Any,
+    default: StorageCodec = StorageCodec.LUT4_16,
+) -> StorageCodec:
+    """Resolve a ``CodecDescriptor`` or ``CodecExpr`` to a legacy ``StorageCodec``.
+
+    Explicitly checks ``resolved is not None`` so ``StorageCodec.BF16`` (``0``)
+    is never falsy-coerced into ``default``.
+    """
+    from .codec_algebra import CodecDescriptor, lower_atom_to_storage_codec
+
+    if codec_obj is None:
+        return default
+    resolved = (
+        codec_obj.to_legacy_storage_codec()
+        if isinstance(codec_obj, CodecDescriptor)
+        else lower_atom_to_storage_codec(codec_obj)
+    )
+    return resolved if resolved is not None else default
+
+
 def _wcodec_block64_data_bytes(codec: StorageCodec) -> int:
     if codec == StorageCodec.BF16:
         return 128
@@ -803,7 +824,8 @@ class _MTPCompiledLinear(nn.Module):
                     )
                 else:
                     self.w_scale = nn.Parameter(
-                        torch.zeros(self.out_features, n_blks_k, dtype=torch.float16), requires_grad=False
+                        torch.zeros(self.out_features, n_blks_k, dtype=torch.float16),  # mesh-dtype-allow: ScaleFmt.BLK64_FP16 scale trailer
+                        requires_grad=False,
                     )
                 if codec in (StorageCodec.SEL2_HAD_INT4, StorageCodec.SEL2_HAD_INT6):
                     self.w_meta = nn.Parameter(
@@ -892,12 +914,14 @@ class BlockSplitCompiledLinear(nn.Module):
         self.k_hp = int(s_hp.width) if s_hp is not None else 0
         assert self.k_bulk + self.k_mid + self.k_hp == self.in_features
 
-        self.bulk_codec = (
-            lower_atom_to_storage_codec(s_bulk.codec) if s_bulk is not None else StorageCodec.HAD_INT4
-        ) or StorageCodec.HAD_INT4
-        self.mid_codec = (
-            lower_atom_to_storage_codec(s_mid.codec) if s_mid is not None else StorageCodec.HAD_INT6
-        ) or StorageCodec.HAD_INT6
+        self.bulk_codec = _resolve_legacy_storage_codec(
+            s_bulk.codec if s_bulk is not None else None,
+            StorageCodec.HAD_INT4,
+        )
+        self.mid_codec = _resolve_legacy_storage_codec(
+            s_mid.codec if s_mid is not None else None,
+            StorageCodec.HAD_INT6,
+        )
 
         perm_init = (
             torch.tensor(expr.perm_indices, dtype=torch.int32)
@@ -919,7 +943,10 @@ class BlockSplitCompiledLinear(nn.Module):
             ws = (
                 nn.Parameter(torch.zeros(self.out_features, k_t // 32, dtype=torch.uint8), requires_grad=False)
                 if sc == StorageCodec.MXFP8
-                else nn.Parameter(torch.zeros(self.out_features, nb, dtype=torch.float16), requires_grad=False)
+                else nn.Parameter(
+                    torch.zeros(self.out_features, nb, dtype=torch.float16),  # mesh-dtype-allow: ScaleFmt.BLK64_FP16 scale trailer
+                    requires_grad=False,
+                )
             )
             wm = (
                 nn.Parameter(torch.zeros(self.out_features, nb * 6, dtype=torch.uint8), requires_grad=False)
@@ -3493,10 +3520,7 @@ def compile_inkling2_mtp_drafter(
                 for name in ("kv_proj_ctx", "qkv_proj", "o_proj", "gate_proj", "up_proj", "down_proj"):
                     layer_codecs[pfx + name] = weight_codec
                     codec_exprs[pfx + name] = weight_codec
-            codec = (
-                (weight_codec.to_legacy_storage_codec() if isinstance(weight_codec, CodecDescriptor) else lower_atom_to_storage_codec(weight_codec))
-                or StorageCodec.LUT4_16
-            )
+            codec = _resolve_legacy_storage_codec(weight_codec, StorageCodec.LUT4_16)
         else:
             from .codec_algebra import measure_tensor_moments
             from .codec_optimizer import LayerCodecSpec, optimize_network_codecs
@@ -3533,6 +3557,7 @@ def compile_inkling2_mtp_drafter(
                             is_recurrent=False,
                             allow_diagonal_gauge=True,
                             allow_subspace_split=False,
+                            has_hessian=(eff_hessians.get(pfx + name) is not None),
                         )
                     )
             net_plan = optimize_network_codecs(
@@ -3549,7 +3574,7 @@ def compile_inkling2_mtp_drafter(
                 layer_codecs[asgn.name] = asgn.expr
                 codec_exprs[asgn.name] = asgn.expr
             first_expr = next(iter(codec_exprs.values())) if codec_exprs else None
-            codec = (lower_atom_to_storage_codec(first_expr) if first_expr is not None else None) or StorageCodec.HAD_INT8
+            codec = _resolve_legacy_storage_codec(first_expr, StorageCodec.HAD_INT8)
     else:
         codec, codec_sel = _solve_mtp_weight_codec(
             cfg,

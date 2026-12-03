@@ -34,6 +34,7 @@ from .codec_registry import (
     DataDomain,
     ExecCodomain,
     IDENTITY_BASIS,
+    NoFeasiblePlanError,
     OrthoBasis,
     OrthoKind,
     RAD_FWHT64_BASIS,
@@ -50,20 +51,78 @@ from .hardware_model import (
 )
 
 
-def walsh_row_mask64(row_idx: int) -> int:
-    """Return the exact 64-bit sign mask of the `row_idx % 64`-th Walsh-Hadamard row.
+_MASK64 = (1 << 64) - 1
 
-    Across any power-of-2 depth window `L = 2^m`, the XORed Rademacher masks
-    `RAD_FWHT64_BASIS.rad_sign_mask ^ walsh_row_mask64(depth)` satisfy
-    `sum_{l=0}^{L-1} s_l == 0`, forcing cross-layer bias correlation `rho_bar <= 0`
-    at `+0.00 bpe` and zero extra runtime FLOPs.
+
+def walsh_row_mask64(row_idx: int) -> int:
+    """Return the exact 64-bit antithetic Walsh-Hadamard sign mask for ``row_idx % 64``.
+
+    Decomposes ``r = row_idx & 63`` into pair index ``p = r >> 1`` and pair parity
+    ``parity = r & 1``:
+        ``bit[j] = ((p & j).bit_count() ^ parity) & 1`` for all ``j in 0..63``.
+
+    Across every adjacent pair ``(2p, 2p + 1)`` (and therefore every even or
+    power-of-2 depth window ``L = 2m``), ALL 64 coordinates INCLUDING ``j = 0``
+    flip sign and satisfy ``sum_{l=0}^{L-1} s_{l, j} == 0`` at ``+0.00 bpe``.
     """
     r = int(row_idx) & 63
+    p = r >> 1
+    parity = r & 1
     mask = 0
     for j in range(64):
-        if ((r & j).bit_count() & 1) != 0:
+        if (((p & j).bit_count() ^ parity) & 1) != 0:
             mask |= 1 << j
     return mask
+
+
+def recover_walsh_row64(xor_mask: int) -> int | None:
+    """Invert ``walsh_row_mask64(r)`` from a 64-bit XOR mask, or return ``None``."""
+    m = int(xor_mask) & _MASK64
+    parity = m & 1
+    unflipped = m ^ (_MASK64 if parity else 0)
+    p = sum((((unflipped >> (1 << k)) & 1) << k) for k in range(5))
+    r = (p << 1) | parity
+    return r if walsh_row_mask64(r) == m else None
+
+
+def verify_antithetic_pair_correlation(
+    basis: OrthoBasis,
+    partner_bases: Sequence[OrthoBasis] | None = None,
+    *,
+    base_rho: float = 0.12,
+) -> float:
+    """Compute honest residual cross-layer correlation from paired sign schedules.
+
+    Returns ``0.0`` ONLY when ``partner_bases`` contains compatible Rademacher-FWHT
+    partner(s) whose combined sign schedule cancels ALL 64 coordinates (including
+    ``j == 0``). Without a verified partner, returns the honest uncancelled
+    ``base_rho``. For partial cancellation, returns the coordinate-averaged
+    residual squared-mean factor ``base_rho * (1/64) * sum_j (mean_l s_{l, j})^2``.
+    """
+    if basis.kind != OrthoKind.RADEMACHER_FWHT or not partner_bases:
+        return float(base_rho)
+    group_masks = [int(basis.rad_sign_mask) & _MASK64]
+    for pb in partner_bases:
+        if (
+            pb.kind == OrthoKind.RADEMACHER_FWHT
+            and pb.block_size == basis.block_size
+            and pb.axis == basis.axis
+        ):
+            group_masks.append(int(pb.rad_sign_mask) & _MASK64)
+    if len(group_masks) < 2:
+        return float(base_rho)
+    n_layers = float(len(group_masks))
+    residual_sq_sum = 0.0
+    for j in range(64):
+        s_sum = 0.0
+        for m in group_masks:
+            s_sum += 1.0 if ((m >> j) & 1) else -1.0
+        mean_s = s_sum / n_layers
+        residual_sq_sum += mean_s * mean_s
+    residual_frac = residual_sq_sum / 64.0
+    if residual_frac <= 1e-12:
+        return 0.0
+    return float(base_rho) * residual_frac
 
 
 def antithetic_fwht64_basis(depth_idx: int, *, axis: int = -1) -> OrthoBasis:
@@ -544,6 +603,7 @@ def _leaf_moments(
     tensor_moments: TensorMoments | None = None,
     inside_basis: bool = False,
     inside_sparse_k: int = 0,
+    partner_bases: Sequence[OrthoBasis] | None = None,
 ) -> tuple[float, float, float, float]:
     """Return `(bias_rms, variance_eps, cross_layer_rho, lyapunov_shift)` by structural recursion."""
     if isinstance(expr, CodecAtom):
@@ -573,29 +633,43 @@ def _leaf_moments(
         return (b_rms, eps * ldlq_var_mult * tail_mult, 0.15, 0.004 * math.sqrt(eps * tail_mult) * 10.0 * ldlq_bias_mult)
     if isinstance(expr, DiagonalGauge):
         b_in, eps_in, rho_in, lyap_in = _leaf_moments(
-            expr.inner, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=inside_sparse_k
+            expr.inner,
+            tensor_moments=tensor_moments,
+            inside_basis=inside_basis,
+            inside_sparse_k=inside_sparse_k,
+            partner_bases=partner_bases,
         )
         return (b_in * 0.65, eps_in * 0.72, rho_in * 0.75, lyap_in * 0.60)
     if isinstance(expr, OrthoWrap):
         rot_here = expr.basis != IDENTITY_BASIS
         b_in, eps_in, rho_in, lyap_in = _leaf_moments(
-            expr.inner, tensor_moments=tensor_moments, inside_basis=rot_here, inside_sparse_k=inside_sparse_k
+            expr.inner,
+            tensor_moments=tensor_moments,
+            inside_basis=rot_here,
+            inside_sparse_k=inside_sparse_k,
+            partner_bases=partner_bases,
         )
         if expr.basis == IDENTITY_BASIS and isinstance(expr.inner, CodecAtom) and expr.inner.is_orthogonal_friendly:
             if tensor_moments is None:
                 return (b_in * 2.0, eps_in * 3.162, max(rho_in, 0.40), lyap_in * 2.5)
             return (b_in * 1.4, eps_in * 1.5, max(rho_in, 0.40), lyap_in * 1.6)
-        is_antithetic = (
-            expr.basis.kind == OrthoKind.RADEMACHER_FWHT
-            and expr.basis.rad_sign_mask != RAD_FWHT64_BASIS.rad_sign_mask
-        )
-        eff_rho = 0.0 if is_antithetic else min(rho_in, 0.12)
+        uncancelled_rho = min(rho_in, 0.12)
+        if expr.basis.kind == OrthoKind.RADEMACHER_FWHT and partner_bases:
+            eff_rho = verify_antithetic_pair_correlation(
+                expr.basis, partner_bases, base_rho=uncancelled_rho
+            )
+        else:
+            eff_rho = uncancelled_rho
         return (b_in * 0.55, eps_in, eff_rho, lyap_in * 0.45)
     if isinstance(expr, SparseOutlierSplit):
         b_o, eps_o, rho_o, lyap_o = _leaf_moments(expr.outlier)
         if tensor_moments is not None:
             b_b, eps_b, rho_b, lyap_b = _leaf_moments(
-                expr.bulk, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=expr.k_outliers
+                expr.bulk,
+                tensor_moments=tensor_moments,
+                inside_basis=inside_basis,
+                inside_sparse_k=expr.k_outliers,
+                partner_bases=partner_bases,
             )
             _, e_top = tensor_moments.lookup(
                 rotated=inside_basis or _expr_has_basis(expr.bulk), k_outliers=expr.k_outliers
@@ -607,7 +681,9 @@ def _leaf_moments(
                 min(rho_b, 0.06) + e_top * rho_o,
                 lyap_b * out_cut + e_top * lyap_o,
             )
-        b_b, eps_b, rho_b, lyap_b = _leaf_moments(expr.bulk, inside_basis=inside_basis)
+        b_b, eps_b, rho_b, lyap_b = _leaf_moments(
+            expr.bulk, inside_basis=inside_basis, partner_bases=partner_bases
+        )
         k_frac = min(0.85, 0.22 * expr.k_outliers)
         out_cut = max(0.15, 1.0 - 0.38 * expr.k_outliers)
         return (
@@ -623,7 +699,7 @@ def _leaf_moments(
             if s.width <= 0:
                 continue
             w = float(s.width) / float(tot)
-            bs, es, rs, ls = _leaf_moments(s.codec)
+            bs, es, rs, ls = _leaf_moments(s.codec, partner_bases=partner_bases)
             b_acc += w * bs
             eps_acc += w * es
             rho_acc += w * rs
@@ -631,8 +707,8 @@ def _leaf_moments(
         return (b_acc, eps_acc, rho_acc, lyap_acc)
     if isinstance(expr, SubspaceSplitSum):
         f_sub = min(1.0, float(expr.rank_r) / max(1.0, float(expr.k_total)))
-        bs, es, rs, ls = _leaf_moments(expr.subspace)
-        bc, ec, rc, lc = _leaf_moments(expr.complement)
+        bs, es, rs, ls = _leaf_moments(expr.subspace, partner_bases=partner_bases)
+        bc, ec, rc, lc = _leaf_moments(expr.complement, partner_bases=partner_bases)
         # Capturing the top-r singular subspace cuts coherent bias & Lyapunov shift dramatically
         return (
             f_sub * bs + (1.0 - f_sub) * bc * 0.25,
@@ -641,8 +717,8 @@ def _leaf_moments(
             f_sub * ls + (1.0 - f_sub) * lc * 0.20,
         )
     if isinstance(expr, ResidualCode):
-        b_b, eps_b, rho_b, lyap_b = _leaf_moments(expr.base)
-        b_r, eps_r, rho_r, lyap_r = _leaf_moments(expr.residual)
+        b_b, eps_b, rho_b, lyap_b = _leaf_moments(expr.base, partner_bases=partner_bases)
+        b_r, eps_r, rho_r, lyap_r = _leaf_moments(expr.residual, partner_bases=partner_bases)
         # Second-stage residual code encodes R = W - Q_base(W): variance multiplies by residual distortion!
         if expr.rank_r > 0:
             # Marchenko-Pastur top-r capture of nearly isotropic residual noise scales as ~3*r/min(N,K),
@@ -709,6 +785,7 @@ def evaluate_operator_moments(
     *,
     channel_energies: Sequence[float] | None = None,
     tensor_moments: TensorMoments | None = None,
+    partner_bases: Sequence[OrthoBasis] | None = None,
 ) -> OperatorMoments:
     """Compute local O(NK) bias/variance/Lyapunov moments for any recursive CodecExpr."""
     bpe = effective_bpe(expr)
@@ -726,7 +803,9 @@ def evaluate_operator_moments(
             seg_e = sum(ordered[cursor : cursor + s.width])
             cursor += s.width
             e_frac = seg_e / tot_e
-            bs, es, rs, ls = _leaf_moments(s.codec, tensor_moments=tensor_moments)
+            bs, es, rs, ls = _leaf_moments(
+                s.codec, tensor_moments=tensor_moments, partner_bases=partner_bases
+            )
             b2_acc += e_frac * (bs * bs)
             eps_acc += e_frac * es
             rho_acc += e_frac * rs
@@ -741,7 +820,9 @@ def evaluate_operator_moments(
             lyapunov_shift=lyap_acc,
             snr_db=round(snr_db, 2),
         )
-    b_rms, eps, rho, lyap = _leaf_moments(expr, tensor_moments=tensor_moments)
+    b_rms, eps, rho, lyap = _leaf_moments(
+        expr, tensor_moments=tensor_moments, partner_bases=partner_bases
+    )
     snr_db = 10.0 * math.log10(1.0 / max(eps + b_rms * b_rms, 1e-30))
     return OperatorMoments(
         bpe=round(bpe, 3),
@@ -810,6 +891,7 @@ def evaluate_codec_expr(
     *,
     channel_energies: Sequence[float] | None = None,
     tensor_moments: TensorMoments | None = None,
+    partner_bases: Sequence[OrthoBasis] | None = None,
     m: int = 8,
     n: int = 4096,
     k: int = 4096,
@@ -825,7 +907,12 @@ def evaluate_codec_expr(
     via ``hardware_model.derive_local_linear_cost`` (zero hardcoded M5 multipliers).
     """
     node = get_node_arch(node_arch)
-    mom = evaluate_operator_moments(expr, channel_energies=channel_energies, tensor_moments=tensor_moments)
+    mom = evaluate_operator_moments(
+        expr,
+        channel_energies=channel_energies,
+        tensor_moments=tensor_moments,
+        partner_bases=partner_bases,
+    )
     bpe = mom.bpe
     snr_db = mom.snr_db
     kl_val = mom.analytical_kl(depth_L=depth_L, temperature=temperature)
@@ -1348,10 +1435,9 @@ def lower_expr_to_descriptor(expr: CodecExpr) -> CodecDescriptor | None:
             if cur.basis.kind == OrthoKind.RADEMACHER_FWHT:
                 basis = BasisKind.FWHT64
                 xor_mask = int(cur.basis.rad_sign_mask) ^ int(RAD_FWHT64_BASIS.rad_sign_mask)
-                if xor_mask != 0:
-                    d_rec = sum((((xor_mask >> (1 << k)) & 1) << k) for k in range(6))
-                    if walsh_row_mask64(d_rec) == xor_mask:
-                        walsh_row = d_rec
+                d_rec = recover_walsh_row64(xor_mask)
+                if d_rec is not None:
+                    walsh_row = d_rec
             elif cur.basis.kind == OrthoKind.RHT:
                 basis = BasisKind.RHT64
             cur = cur.inner
@@ -1541,9 +1627,11 @@ def synthesize_codec_expr(
                         )
                     )
 
-    # 3. Recursively composed BlockSplitSum: supports nested SparseOutlierSplit AND nested
-    #    ResidualCode in the bulk stratum, including zero-HP-tail (k_hp=0) compositions!
-    if allow_block_split and kt >= 256 and (kt % 64) == 0:
+    # 3. Recursively composed BlockSplitSum: ALWAYS enabled for every kt >= 128 (multiple of 64)
+    #    including D=128 attention heads, nested SparseOutlierSplit, ResidualCode, and k_hp=0!
+    if not allow_block_split:
+        raise ValueError("allow_block_split=False is forbidden: every op must consider optimal BlockSplit composed dtypes")
+    if kt >= 128 and (kt % 64) == 0:
         hp_widths = sorted({w for w in (0, 16, 32, 64, 128) if w < kt})
         mid_fracs = (0.0, 0.0625, 0.125, 0.25)
         bulk_choices: list[CodecExpr] = [fwht_i4, sel2_i4, fwht_i6, sel2_i6, g_fp4]
@@ -1649,6 +1737,553 @@ def synthesize_codec_expr(
     )
 
 
+# ---- First-Class Debiasing Schemes & Universal Op Sensitivity Profiles ----
+
+
+class DebiasScheme(str, Enum):
+    """First-class numerical debiasing mechanisms with analytical bias/var cost models."""
+
+    NONE = "none"
+    ANTITHETIC_FWHT64 = "antithetic_fwht64"
+    STOCHASTIC_ROUND = "stochastic_round"
+    DYNAMIC_PO2_GAUGE = "dynamic_po2_gauge"
+    RESIDUAL_CARRY = "residual_carry"
+    LDLQ_HESSIAN = "ldlq_hessian"
+
+    def cost_model(self) -> DebiasCostModel:
+        return DEBIAS_COST_MODELS[self]
+
+
+@dataclass(frozen=True)
+class DebiasCostModel:
+    """Analytical bias/correlation suppression and variance/resource overhead model."""
+
+    scheme: DebiasScheme
+    bias_suppression: float
+    rho_suppression: float
+    variance_mult: float
+    extra_bpe: float
+    extra_ops_per_elem: float
+    requires_hessian: bool = False
+    requires_paired_depth: bool = False
+
+
+DEBIAS_COST_MODELS: dict[DebiasScheme, DebiasCostModel] = {
+    DebiasScheme.NONE: DebiasCostModel(
+        scheme=DebiasScheme.NONE,
+        bias_suppression=1.0,
+        rho_suppression=1.0,
+        variance_mult=1.0,
+        extra_bpe=0.0,
+        extra_ops_per_elem=0.0,
+    ),
+    DebiasScheme.ANTITHETIC_FWHT64: DebiasCostModel(
+        scheme=DebiasScheme.ANTITHETIC_FWHT64,
+        bias_suppression=0.55,
+        rho_suppression=0.0,
+        variance_mult=1.0,
+        extra_bpe=0.0,
+        extra_ops_per_elem=6.0,
+        requires_paired_depth=True,
+    ),
+    DebiasScheme.STOCHASTIC_ROUND: DebiasCostModel(
+        scheme=DebiasScheme.STOCHASTIC_ROUND,
+        bias_suppression=0.0,
+        rho_suppression=0.0,
+        variance_mult=2.0,
+        extra_bpe=0.0,
+        extra_ops_per_elem=1.5,
+    ),
+    DebiasScheme.DYNAMIC_PO2_GAUGE: DebiasCostModel(
+        scheme=DebiasScheme.DYNAMIC_PO2_GAUGE,
+        bias_suppression=0.25,
+        rho_suppression=0.35,
+        variance_mult=0.55,
+        extra_bpe=0.25,
+        extra_ops_per_elem=1.0,
+    ),
+    DebiasScheme.RESIDUAL_CARRY: DebiasCostModel(
+        scheme=DebiasScheme.RESIDUAL_CARRY,
+        bias_suppression=0.10,
+        rho_suppression=0.0,
+        variance_mult=0.25,
+        extra_bpe=4.0,
+        extra_ops_per_elem=2.0,
+    ),
+    DebiasScheme.LDLQ_HESSIAN: DebiasCostModel(
+        scheme=DebiasScheme.LDLQ_HESSIAN,
+        bias_suppression=0.58,
+        rho_suppression=0.75,
+        variance_mult=0.48,
+        extra_bpe=0.0,
+        extra_ops_per_elem=0.0,
+        requires_hessian=True,
+    ),
+}
+
+
+LIBRARY_COMPUTE_ATOMS: frozenset[AtomId] = frozenset(
+    {
+        AtomId.BF16,
+        AtomId.FP8_E4M3,
+        AtomId.INT8_SYM,
+        AtomId.INT4_SYM,
+        AtomId.FP4_E2M1,
+        AtomId.FP32,
+    }
+)
+
+
+class OpKind(str, Enum):
+    """Canonical numeric operator classes for universal representation solving."""
+
+    LINEAR_FWD = "linear_fwd"
+    LINEAR_DX = "linear_dx"
+    LINEAR_DW = "linear_dw"
+    ATTN_QK = "attn_qk"
+    ATTN_PV = "attn_pv"
+    LM_HEAD_CE = "lm_head_ce"
+    NS_ITER = "ns_iter"
+    OPT_MOMENT = "opt_moment"
+
+
+@dataclass(frozen=True)
+class OpSensitivityProfile:
+    """Numerical bias/variance sensitivity contract and admissible library atoms."""
+
+    op_kind: OpKind
+    bias_sensitivity: float
+    variance_sensitivity: float
+    outlier_risk: float
+    accum_atom: AtomId
+    admissible_storage: tuple[AtomId, ...]
+    admissible_compute: tuple[AtomId, ...]
+    preferred_debias: tuple[DebiasScheme, ...]
+    max_bias_rms: float
+    max_var_eps: float
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        if self.accum_atom != AtomId.FP32:
+            raise ValueError(
+                f"OpSensitivityProfile({self.op_kind.value}) requires FP32 accumulation, "
+                f"got {self.accum_atom.name}"
+            )
+        for group_name, atoms in (
+            ("admissible_storage", self.admissible_storage),
+            ("admissible_compute", self.admissible_compute),
+        ):
+            for a in atoms:
+                if a not in LIBRARY_COMPUTE_ATOMS or a == AtomId.FP16:
+                    raise ValueError(
+                        f"OpSensitivityProfile({self.op_kind.value}).{group_name} "
+                        f"rejects non-library atom {a.name}"
+                    )
+
+
+OP_SENSITIVITY_PROFILES: dict[OpKind, OpSensitivityProfile] = {
+    OpKind.LINEAR_FWD: OpSensitivityProfile(
+        op_kind=OpKind.LINEAR_FWD,
+        bias_sensitivity=1.0,
+        variance_sensitivity=1.0,
+        outlier_risk=0.45,
+        accum_atom=AtomId.FP32,
+        admissible_storage=(
+            AtomId.FP4_E2M1,
+            AtomId.INT4_SYM,
+            AtomId.INT8_SYM,
+            AtomId.FP8_E4M3,
+            AtomId.BF16,
+        ),
+        admissible_compute=(
+            AtomId.FP4_E2M1,
+            AtomId.INT8_SYM,
+            AtomId.FP8_E4M3,
+            AtomId.BF16,
+        ),
+        preferred_debias=(
+            DebiasScheme.ANTITHETIC_FWHT64,
+            DebiasScheme.LDLQ_HESSIAN,
+            DebiasScheme.DYNAMIC_PO2_GAUGE,
+            DebiasScheme.NONE,
+        ),
+        max_bias_rms=0.035,
+        max_var_eps=0.015,
+        description="Forward dense/MoE projection.",
+    ),
+    OpKind.LINEAR_DX: OpSensitivityProfile(
+        op_kind=OpKind.LINEAR_DX,
+        bias_sensitivity=1.8,
+        variance_sensitivity=1.2,
+        outlier_risk=0.60,
+        accum_atom=AtomId.FP32,
+        admissible_storage=(AtomId.FP8_E4M3, AtomId.INT8_SYM, AtomId.BF16),
+        admissible_compute=(AtomId.FP8_E4M3, AtomId.INT8_SYM, AtomId.BF16),
+        preferred_debias=(
+            DebiasScheme.DYNAMIC_PO2_GAUGE,
+            DebiasScheme.STOCHASTIC_ROUND,
+            DebiasScheme.ANTITHETIC_FWHT64,
+            DebiasScheme.NONE,
+        ),
+        max_bias_rms=0.012,
+        max_var_eps=0.004,
+        description="Backward activation gradient dX = dY @ W.",
+    ),
+    OpKind.LINEAR_DW: OpSensitivityProfile(
+        op_kind=OpKind.LINEAR_DW,
+        bias_sensitivity=2.5,
+        variance_sensitivity=0.8,
+        outlier_risk=0.65,
+        accum_atom=AtomId.FP32,
+        admissible_storage=(AtomId.FP8_E4M3, AtomId.BF16, AtomId.FP32),
+        admissible_compute=(AtomId.FP8_E4M3, AtomId.BF16, AtomId.FP32),
+        preferred_debias=(
+            DebiasScheme.STOCHASTIC_ROUND,
+            DebiasScheme.DYNAMIC_PO2_GAUGE,
+            DebiasScheme.NONE,
+        ),
+        max_bias_rms=0.005,
+        max_var_eps=0.005,
+        description="Backward weight gradient dW = dY^T @ X (unbiased accumulation).",
+    ),
+    OpKind.ATTN_QK: OpSensitivityProfile(
+        op_kind=OpKind.ATTN_QK,
+        bias_sensitivity=2.0,
+        variance_sensitivity=1.5,
+        outlier_risk=0.70,
+        accum_atom=AtomId.FP32,
+        admissible_storage=(AtomId.FP8_E4M3, AtomId.INT8_SYM, AtomId.BF16),
+        admissible_compute=(AtomId.FP8_E4M3, AtomId.BF16),
+        preferred_debias=(
+            DebiasScheme.DYNAMIC_PO2_GAUGE,
+            DebiasScheme.ANTITHETIC_FWHT64,
+            DebiasScheme.NONE,
+        ),
+        max_bias_rms=0.008,
+        max_var_eps=0.003,
+        description="Attention QK^T logits & online streaming softmax.",
+    ),
+    OpKind.ATTN_PV: OpSensitivityProfile(
+        op_kind=OpKind.ATTN_PV,
+        bias_sensitivity=1.6,
+        variance_sensitivity=1.4,
+        outlier_risk=0.55,
+        accum_atom=AtomId.FP32,
+        admissible_storage=(AtomId.FP8_E4M3, AtomId.INT8_SYM, AtomId.BF16),
+        admissible_compute=(AtomId.FP8_E4M3, AtomId.BF16),
+        preferred_debias=(
+            DebiasScheme.DYNAMIC_PO2_GAUGE,
+            DebiasScheme.ANTITHETIC_FWHT64,
+            DebiasScheme.NONE,
+        ),
+        max_bias_rms=0.010,
+        max_var_eps=0.004,
+        description="Attention P @ V weighted value aggregation.",
+    ),
+    OpKind.LM_HEAD_CE: OpSensitivityProfile(
+        op_kind=OpKind.LM_HEAD_CE,
+        bias_sensitivity=3.0,
+        variance_sensitivity=2.0,
+        outlier_risk=0.85,
+        accum_atom=AtomId.FP32,
+        admissible_storage=(AtomId.FP8_E4M3, AtomId.INT8_SYM, AtomId.BF16),
+        admissible_compute=(AtomId.FP8_E4M3, AtomId.BF16),
+        preferred_debias=(DebiasScheme.DYNAMIC_PO2_GAUGE, DebiasScheme.NONE),
+        max_bias_rms=0.006,
+        max_var_eps=0.002,
+        description="Chunked LM-head vocab projection & online LSE cross-entropy.",
+    ),
+    OpKind.NS_ITER: OpSensitivityProfile(
+        op_kind=OpKind.NS_ITER,
+        bias_sensitivity=3.5,
+        variance_sensitivity=2.0,
+        outlier_risk=0.80,
+        accum_atom=AtomId.FP32,
+        admissible_storage=(AtomId.FP8_E4M3, AtomId.BF16, AtomId.FP32),
+        admissible_compute=(AtomId.FP8_E4M3, AtomId.BF16, AtomId.FP32),
+        preferred_debias=(
+            DebiasScheme.DYNAMIC_PO2_GAUGE,
+            DebiasScheme.STOCHASTIC_ROUND,
+            DebiasScheme.NONE,
+        ),
+        max_bias_rms=0.004,
+        max_var_eps=0.0008,
+        description="Muon Newton-Schulz / Polar Express iterative orthogonalization.",
+    ),
+    OpKind.OPT_MOMENT: OpSensitivityProfile(
+        op_kind=OpKind.OPT_MOMENT,
+        bias_sensitivity=4.0,
+        variance_sensitivity=3.0,
+        outlier_risk=0.90,
+        accum_atom=AtomId.FP32,
+        admissible_storage=(AtomId.BF16, AtomId.FP32),
+        admissible_compute=(AtomId.BF16, AtomId.FP32),
+        preferred_debias=(
+            DebiasScheme.STOCHASTIC_ROUND,
+            DebiasScheme.RESIDUAL_CARRY,
+            DebiasScheme.NONE,
+        ),
+        max_bias_rms=0.001,
+        max_var_eps=0.0005,
+        description="AdamW / optimizer running moments & master parameter state update.",
+    ),
+}
+
+
+_LIBRARY_ATOM_TO_CODEC: dict[AtomId, CodecAtom] = {
+    AtomId.FP32: ATOM_FP32,
+    AtomId.BF16: ATOM_WIRE_BF16,
+    AtomId.FP8_E4M3: ATOM_FP8_E4M3,
+    AtomId.INT8_SYM: ATOM_INT8,
+    AtomId.INT4_SYM: ATOM_INT4,
+    AtomId.FP4_E2M1: ATOM_FP4_E2M1,
+}
+
+_TARGET_ALIASES: dict[str, str] = {
+    "sm120": "sm120_rtx5090",
+    "cuda_sm120": "sm120_rtx5090",
+    "rtx_5090": "sm120_rtx5090",
+    "m5": "m5_ultra",
+    "metal": "m5_ultra",
+    "as5": "as5_metal4",
+}
+
+
+def resolve_target_node(target: str | NodeArch) -> NodeArch:
+    """Resolve canonical and shorthand hardware targets (e.g. ``'sm120'``) to ``NodeArch``."""
+    if isinstance(target, NodeArch):
+        return target
+    key = target.strip().lower().replace("-", "_")
+    return get_node_arch(_TARGET_ALIASES.get(key, key))
+
+
+def _node_compute_tflops(node: NodeArch, compute_atom: AtomId) -> float:
+    if compute_atom == AtomId.FP32:
+        return max(node.alu_f32_tflops, 1.0)
+    if compute_atom == AtomId.BF16:
+        return max(node.mma_tflops(HwOperand.BF16) or node.alu_f32_tflops, 1.0)
+    if compute_atom == AtomId.FP8_E4M3:
+        return node.mma_tflops(HwOperand.FP8) if node.supports_mma(HwOperand.FP8) else 0.0
+    if compute_atom == AtomId.FP4_E2M1:
+        return node.mma_tflops(HwOperand.FP4) if node.supports_mma(HwOperand.FP4) else 0.0
+    if compute_atom == AtomId.INT8_SYM:
+        return node.mma_tflops(HwOperand.I8) if node.supports_mma(HwOperand.I8) else 0.0
+    return 0.0
+
+
+def _storage_compute_compatible(storage: AtomId, compute: AtomId) -> bool:
+    if storage not in LIBRARY_COMPUTE_ATOMS or compute not in LIBRARY_COMPUTE_ATOMS:
+        return False
+    if storage == compute:
+        return True
+    s_bpe = _LIBRARY_ATOM_TO_CODEC[storage].bpe
+    c_bpe = _LIBRARY_ATOM_TO_CODEC[compute].bpe
+    if s_bpe > c_bpe + 1e-6:
+        return False
+    if storage == AtomId.INT4_SYM and compute == AtomId.FP4_E2M1:
+        return False
+    if storage == AtomId.FP4_E2M1 and compute == AtomId.INT8_SYM:
+        return False
+    return True
+
+
+def _build_op_codec_expr(
+    storage_atom: AtomId,
+    debias: DebiasScheme,
+    *,
+    depth_idx: int = 0,
+) -> CodecExpr:
+    leaf = _LIBRARY_ATOM_TO_CODEC[storage_atom]
+    if debias == DebiasScheme.LDLQ_HESSIAN:
+        leaf = leaf.with_rounding(RoundingMode.LDLQ_HESSIAN)
+    if debias == DebiasScheme.ANTITHETIC_FWHT64:
+        return OrthoWrap(antithetic_fwht64_basis(depth_idx), leaf)
+    if debias == DebiasScheme.DYNAMIC_PO2_GAUGE:
+        return DiagonalGauge(leaf, alpha=0.5, folded_into_norm=False)
+    if debias == DebiasScheme.RESIDUAL_CARRY:
+        return RecurrentCarryCodec(base=leaf, carry=ATOM_INT4, decay_aware=True, block_size=64)
+    return leaf
+
+
+@dataclass(frozen=True)
+class OpRepresentation:
+    """Solved library dtype + debiasing representation for a numeric operator."""
+
+    op_kind: OpKind
+    storage_atom: AtomId
+    compute_atom: AtomId
+    accum_atom: AtomId
+    debias_scheme: DebiasScheme
+    estimated_bias: float
+    estimated_var: float
+    effective_bpe: float
+    exec_codomain: ExecCodomain
+    codec_expr: CodecExpr
+    cost_score: float = 0.0
+
+    def as_tuple(self) -> tuple[AtomId, AtomId, AtomId, DebiasScheme, float, float]:
+        return (
+            self.storage_atom,
+            self.compute_atom,
+            self.accum_atom,
+            self.debias_scheme,
+            self.estimated_bias,
+            self.estimated_var,
+        )
+
+
+def enumerate_op_representations(
+    profile: OpSensitivityProfile | OpKind,
+    *,
+    target: str | NodeArch = M5_ULTRA_NODE,
+    has_hessian: bool = False,
+    has_antithetic_partner: bool = False,
+    depth_idx: int = 0,
+    m: int = 64,
+) -> list[OpRepresentation]:
+    """Enumerate all hardware-admissible library ``OpRepresentation`` candidates."""
+    prof = (
+        OP_SENSITIVITY_PROFILES[profile]
+        if isinstance(profile, OpKind)
+        else profile
+    )
+    node = resolve_target_node(target)
+    risk_mult = 1.0 + 0.5 * max(0.0, float(prof.outlier_risk))
+    out: list[OpRepresentation] = []
+
+    for s_atom in prof.admissible_storage:
+        for c_atom in prof.admissible_compute:
+            if not _storage_compute_compatible(s_atom, c_atom):
+                continue
+            tf = _node_compute_tflops(node, c_atom)
+            if tf <= 0.0:
+                continue
+            s_leaf = _LIBRARY_ATOM_TO_CODEC[s_atom]
+            c_leaf = _LIBRARY_ATOM_TO_CODEC[c_atom]
+            sb, sv, _, _ = _leaf_moments(s_leaf)
+            cb, cv, _, _ = _leaf_moments(c_leaf)
+            base_bias = max(sb, cb)
+            base_var = max(sv, cv)
+            if s_atom not in (AtomId.BF16, AtomId.FP32) or c_atom not in (AtomId.BF16, AtomId.FP32):
+                base_bias *= risk_mult
+                base_var *= risk_mult
+
+            for debias in prof.preferred_debias:
+                cm = debias.cost_model()
+                if cm.requires_hessian and not has_hessian:
+                    continue
+                if debias == DebiasScheme.LDLQ_HESSIAN and s_atom in (AtomId.BF16, AtomId.FP32):
+                    continue
+                if debias == DebiasScheme.ANTITHETIC_FWHT64 and s_atom in (AtomId.BF16, AtomId.FP32):
+                    continue
+                if debias == DebiasScheme.DYNAMIC_PO2_GAUGE and s_atom == AtomId.FP32:
+                    continue
+                if debias == DebiasScheme.STOCHASTIC_ROUND and s_atom == AtomId.FP32:
+                    continue
+
+                eff_bias_mult = cm.bias_suppression
+                if debias == DebiasScheme.ANTITHETIC_FWHT64 and not has_antithetic_partner:
+                    # Without a verified antithetic partner, cross-layer rho stays uncancelled.
+                    eff_bias_mult = min(1.0, cm.bias_suppression * 1.25)
+
+                est_bias = base_bias * eff_bias_mult
+                est_var = base_var * cm.variance_mult
+                eff_bpe = s_leaf.bpe + cm.extra_bpe
+                if m <= 8:
+                    ec = ExecCodomain.SIMD_GEMV
+                elif c_atom == AtomId.INT8_SYM and node.supports_mma(HwOperand.I8):
+                    ec = ExecCodomain.MPP_I8
+                else:
+                    ec = ExecCodomain.MPP_F16
+                # Joint bandwidth + compute + debias-overhead score (lower is faster/cheaper).
+                mem_cost = eff_bpe / max(node.total_dram_bw_gbs, 1.0)
+                comp_cost = (16.0 / tf) + (cm.extra_ops_per_elem / max(node.alu_f32_tflops * 16.0, 1.0))
+                cost_score = mem_cost + comp_cost
+                out.append(
+                    OpRepresentation(
+                        op_kind=prof.op_kind,
+                        storage_atom=s_atom,
+                        compute_atom=c_atom,
+                        accum_atom=prof.accum_atom,
+                        debias_scheme=debias,
+                        estimated_bias=est_bias,
+                        estimated_var=est_var,
+                        effective_bpe=round(eff_bpe, 3),
+                        exec_codomain=ec,
+                        codec_expr=_build_op_codec_expr(s_atom, debias, depth_idx=depth_idx),
+                        cost_score=cost_score,
+                    )
+                )
+    return out
+
+
+def select_op_representation(
+    profile: OpSensitivityProfile | OpKind,
+    *,
+    target: str | NodeArch = M5_ULTRA_NODE,
+    max_bias_rms: float | None = None,
+    max_var_eps: float | None = None,
+    max_bpe: float | None = None,
+    has_hessian: bool = False,
+    has_antithetic_partner: bool = False,
+    depth_idx: int = 0,
+    m: int = 64,
+    fail_closed: bool = True,
+) -> OpRepresentation:
+    """Select the optimal strictly-library ``OpRepresentation`` for an operator profile."""
+    prof = (
+        OP_SENSITIVITY_PROFILES[profile]
+        if isinstance(profile, OpKind)
+        else profile
+    )
+    bias_lim = prof.max_bias_rms if max_bias_rms is None else float(max_bias_rms)
+    var_lim = prof.max_var_eps if max_var_eps is None else float(max_var_eps)
+    candidates = enumerate_op_representations(
+        prof,
+        target=target,
+        has_hessian=has_hessian,
+        has_antithetic_partner=has_antithetic_partner,
+        depth_idx=depth_idx,
+        m=m,
+    )
+    feasible = [
+        c
+        for c in candidates
+        if c.estimated_bias <= bias_lim + 1e-12
+        and c.estimated_var <= var_lim + 1e-12
+        and (max_bpe is None or c.effective_bpe <= float(max_bpe) + 1e-9)
+    ]
+    if not feasible:
+        if fail_closed:
+            raise NoFeasiblePlanError(
+                f"No feasible library representation for op={prof.op_kind.value} "
+                f"on target={target!r} (max_bias_rms={bias_lim}, max_var_eps={var_lim}, "
+                f"max_bpe={max_bpe})"
+            )
+        if not candidates:
+            raise NoFeasiblePlanError(
+                f"No hardware-admissible candidates for op={prof.op_kind.value} on target={target!r}"
+            )
+        return min(
+            candidates,
+            key=lambda c: (
+                prof.bias_sensitivity * (c.estimated_bias ** 2)
+                + prof.variance_sensitivity * c.estimated_var,
+                c.effective_bpe,
+                c.cost_score,
+            ),
+        )
+    return min(
+        feasible,
+        key=lambda c: (
+            c.cost_score,
+            c.effective_bpe,
+            prof.bias_sensitivity * (c.estimated_bias ** 2)
+            + prof.variance_sensitivity * c.estimated_var,
+        ),
+    )
+
+
 __all__ = [
     "ATOM_FP32",
     "ATOM_FP4_E2M1",
@@ -1659,27 +2294,49 @@ __all__ = [
     "ATOM_LUT4_16",
     "ATOM_RVQ_27B",
     "ATOM_WIRE_BF16",
+    "AtomId",
     "AtomKind",
+    "BasisKind",
     "BlockSplitSum",
     "BlockStratum",
     "CodecAtom",
+    "CodecDescriptor",
     "CodecExpr",
     "CodecSynthesisResult",
+    "DEBIAS_COST_MODELS",
+    "DebiasCostModel",
+    "DebiasScheme",
     "DiagonalGauge",
     "KVCacheCodec",
+    "LIBRARY_COMPUTE_ATOMS",
+    "LutKind",
+    "OP_SENSITIVITY_PROFILES",
+    "OpKind",
+    "OpRepresentation",
+    "OpSensitivityProfile",
     "OperatorMoments",
     "OrthoWrap",
     "RecurrentCarryCodec",
     "ResidualCode",
     "RoundingMode",
+    "ScaleFmt",
+    "SparseDtype",
     "SparseOutlierSplit",
     "SubspaceSplitSum",
+    "TensorMoments",
     "WireCodecExpr",
     "antithetic_fwht64_basis",
     "effective_bpe",
+    "enumerate_op_representations",
     "evaluate_codec_expr",
     "evaluate_operator_moments",
     "lower_atom_to_storage_codec",
+    "lower_expr_to_descriptor",
+    "measure_tensor_moments",
+    "recover_walsh_row64",
+    "resolve_target_node",
+    "select_op_representation",
     "synthesize_codec_expr",
+    "verify_antithetic_pair_correlation",
     "walsh_row_mask64",
 ]

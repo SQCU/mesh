@@ -44,9 +44,15 @@ from .codec_algebra import (
     BlockStratum,
     CodecDescriptor,
     CodecExpr,
+    DebiasScheme,
     DiagonalGauge,
     KVCacheCodec,
+    LIBRARY_COMPUTE_ATOMS,
     LutKind,
+    OP_SENSITIVITY_PROFILES,
+    OpKind,
+    OpRepresentation,
+    OpSensitivityProfile,
     OrthoWrap,
     RecurrentCarryCodec,
     ResidualCode,
@@ -59,13 +65,24 @@ from .codec_algebra import (
     WireCodecExpr,
     antithetic_fwht64_basis,
     effective_bpe,
+    enumerate_op_representations,
     evaluate_codec_expr,
     evaluate_operator_moments,
     lower_expr_to_descriptor,
     measure_tensor_moments,
+    recover_walsh_row64,
+    resolve_target_node,
+    select_op_representation,
     walsh_row_mask64,
 )
-from .codec_registry import RAD_FWHT64_BASIS, DataDomain, NoFeasiblePlanError, StorageCodec
+from .codec_registry import (
+    RAD_FWHT64_BASIS,
+    DataDomain,
+    ExecCodomain,
+    NoFeasiblePlanError,
+    OrthoBasis,
+    StorageCodec,
+)
 from .hardware_model import (
     ClusterGraph,
     HwOperand,
@@ -126,6 +143,9 @@ class LayerCodecSpec:
     pipelined: bool = True
     in_switch_reduce: bool = False
     error_feedback: bool = False
+    # Honest LDLQ availability: LDLQ credit is ONLY granted when Hessian rows exist.
+    has_hessian: bool = False
+    hessian_64: Any = None
 
 
 @dataclass(frozen=True)
@@ -140,6 +160,7 @@ class LayerCodecCandidate:
     time_us: float
     lyapunov_shift: float
     byte_time: float = 0.0
+    realized_rounding: str = "rtn"
 
 
 @dataclass(frozen=True)
@@ -157,6 +178,7 @@ class LayerCodecAssignment:
     weighted_kl: float
     time_us: float
     domain: DataDomain = DataDomain.WEIGHT
+    realized_rounding: str = "rtn"
 
 
 @dataclass(frozen=True)
@@ -172,6 +194,8 @@ class NetworkCodecPlan:
     all_lyapunov_stable: bool
     domain_bytes: tuple[tuple[str, float], ...] = ()
     domain_time_us: tuple[tuple[str, float], ...] = ()
+    feasible: bool = True
+    violations: tuple[str, ...] = ()
 
 
 def _lower_convex_hull_kl_vs_cost(
@@ -205,6 +229,30 @@ def _lower_convex_hull_kl_vs_cost(
     return hull
 
 
+def _select_stable_pool(
+    spec_name: str,
+    pts: list[LayerCodecCandidate],
+    stable_pts: list[LayerCodecCandidate],
+    *,
+    max_lyapunov_shift: float,
+    fail_closed: bool,
+    violations: list[str] | None = None,
+) -> list[LayerCodecCandidate]:
+    """Return Lyapunov-stable candidates, failing closed instead of silently bypassing."""
+    if stable_pts:
+        return stable_pts
+    min_lyap = min((p.lyapunov_shift for p in pts), default=math.inf)
+    msg = (
+        f"lyapunov_unstable({spec_name}): min_shift={min_lyap:.6g} > "
+        f"max_lyapunov_shift={max_lyapunov_shift:.6g}"
+    )
+    if fail_closed:
+        raise NoFeasiblePlanError(msg)
+    if violations is not None:
+        violations.append(msg)
+    return pts
+
+
 def _build_kv_frontier(
     spec: LayerCodecSpec,
     node: NodeArch,
@@ -214,6 +262,8 @@ def _build_kv_frontier(
     max_lyapunov_shift: float,
     allow_lut_atoms: bool,
     cost_objective: str,
+    fail_closed: bool = True,
+    violations: list[str] | None = None,
 ) -> list[LayerCodecCandidate]:
     """Build Pareto lower-convex-hull over first-class ``KVCacheCodec`` (hot/cold/K=V) candidates."""
     hot_opts: list[CodecExpr] = [ATOM_WIRE_BF16, OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8)]
@@ -278,7 +328,15 @@ def _build_kv_frontier(
         pts.append(cand)
         if mom.lyapunov_stable(max_lyapunov_shift):
             stable_pts.append(cand)
-    return _lower_convex_hull_kl_vs_cost(stable_pts or pts, cost_key=cost_objective)
+    pool = _select_stable_pool(
+        spec.name,
+        pts,
+        stable_pts,
+        max_lyapunov_shift=max_lyapunov_shift,
+        fail_closed=fail_closed,
+        violations=violations,
+    )
+    return _lower_convex_hull_kl_vs_cost(pool, cost_key=cost_objective)
 
 
 def _build_wire_frontier(
@@ -291,6 +349,8 @@ def _build_wire_frontier(
     max_lyapunov_shift: float,
     allow_lut_atoms: bool,
     cost_objective: str,
+    fail_closed: bool = True,
+    violations: list[str] | None = None,
 ) -> list[LayerCodecCandidate]:
     """Build Pareto lower-convex-hull over first-class ``WireCodecExpr`` candidates on ``ClusterGraph``."""
     eff_link_gbs = float(spec.link_gbs)
@@ -376,7 +436,15 @@ def _build_wire_frontier(
         pts.append(cand)
         if mom.lyapunov_stable(max_lyapunov_shift):
             stable_pts.append(cand)
-    return _lower_convex_hull_kl_vs_cost(stable_pts or pts, cost_key=cost_objective)
+    pool = _select_stable_pool(
+        spec.name,
+        pts,
+        stable_pts,
+        max_lyapunov_shift=max_lyapunov_shift,
+        fail_closed=fail_closed,
+        violations=violations,
+    )
+    return _lower_convex_hull_kl_vs_cost(pool, cost_key=cost_objective)
 
 
 def _build_layer_frontier(
@@ -391,6 +459,9 @@ def _build_layer_frontier(
     allow_ldlq: bool,
     allow_lut_atoms: bool,
     cost_objective: str,
+    partner_bases: Sequence[OrthoBasis] | None = None,
+    fail_closed: bool = True,
+    violations: list[str] | None = None,
 ) -> list[LayerCodecCandidate]:
     """Generate the Pareto lower-convex-hull of higher-order ``CodecExpr``s for one layer/domain."""
     if spec.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
@@ -402,6 +473,8 @@ def _build_layer_frontier(
             max_lyapunov_shift=max_lyapunov_shift,
             allow_lut_atoms=allow_lut_atoms,
             cost_objective=cost_objective,
+            fail_closed=fail_closed,
+            violations=violations,
         )
     if spec.domain == DataDomain.WIRE_COMM:
         return _build_wire_frontier(
@@ -413,6 +486,8 @@ def _build_layer_frontier(
             max_lyapunov_shift=max_lyapunov_shift,
             allow_lut_atoms=allow_lut_atoms,
             cost_objective=cost_objective,
+            fail_closed=fail_closed,
+            violations=violations,
         )
     nt, kt, mt = int(spec.n), int(spec.k), int(spec.m)
     if spec.channel_norms is not None and len(spec.channel_norms) == kt:
@@ -422,7 +497,12 @@ def _build_layer_frontier(
     ranked_asc = tuple(sorted(range(kt), key=lambda i: energies[i]))
 
     basis = antithetic_fwht64_basis(depth_idx) if depth_idx > 0 else RAD_FWHT64_BASIS
-    rmode = RoundingMode.LDLQ_HESSIAN if allow_ldlq else RoundingMode.RTN
+    # Honest LDLQ accounting: NEVER credit LDLQ bias/variance reduction without Hessian rows.
+    effective_ldlq = bool(allow_ldlq) and (
+        bool(spec.has_hessian) or spec.hessian_64 is not None
+    )
+    rmode = RoundingMode.LDLQ_HESSIAN if effective_ldlq else RoundingMode.RTN
+    realized_rounding = "ldlq" if effective_ldlq else "rtn"
 
     a_i4 = ATOM_INT4.with_rounding(rmode)
     a_i6 = ATOM_INT6.with_rounding(rmode)
@@ -516,11 +596,17 @@ def _build_layer_frontier(
     pts: list[LayerCodecCandidate] = []
     stable_pts: list[LayerCodecCandidate] = []
     for ex in cands:
-        mom = evaluate_operator_moments(ex, channel_energies=energies, tensor_moments=spec.tensor_moments)
+        mom = evaluate_operator_moments(
+            ex,
+            channel_energies=energies,
+            tensor_moments=spec.tensor_moments,
+            partner_bases=partner_bases,
+        )
         bpe, snr_db, kl_val, t_us = evaluate_codec_expr(
             ex,
             channel_energies=energies,
             tensor_moments=spec.tensor_moments,
+            partner_bases=partner_bases,
             m=mt,
             n=nt,
             k=kt,
@@ -539,12 +625,20 @@ def _build_layer_frontier(
             time_us=t_us,
             lyapunov_shift=mom.lyapunov_shift,
             byte_time=tot_b + (t_us * 1e-6) * eff_bw_bps,
+            realized_rounding=realized_rounding,
         )
         pts.append(cand)
         if mom.lyapunov_stable(max_lyapunov_shift):
             stable_pts.append(cand)
 
-    pool = stable_pts or pts
+    pool = _select_stable_pool(
+        spec.name,
+        pts,
+        stable_pts,
+        max_lyapunov_shift=max_lyapunov_shift,
+        fail_closed=fail_closed,
+        violations=violations,
+    )
     return _lower_convex_hull_kl_vs_cost(pool, cost_key=cost_objective)
 
 
@@ -560,22 +654,36 @@ def optimize_network_codecs(
     max_lyapunov_shift: float = 0.015,
     allow_ldlq: bool = True,
     allow_lut_atoms: bool = True,
-    cost_objective: str = "total_bytes",  # "total_bytes" | "time_us"
+    cost_objective: str = "total_bytes",  # "total_bytes" | "time_us" | "byte_time"
     vram_headroom_frac: float = 0.80,
+    fail_closed: bool = True,
 ) -> NetworkCodecPlan:
     """Global multi-layer, multi-domain Lagrangian optimizer over ``CodecExpr`` frontiers.
 
     Jointly allocates precision and latency across:
       - ``DataDomain.WEIGHT`` projections (``LUT4_16``, ``ResidualCode``, ``BlockSplitSum``, ``DiagonalGauge``)
       - ``DataDomain.KV_HOT`` / ``DataDomain.KV_COLD`` paged & ``K=V`` tied caches (``KVCacheCodec``)
-      - ``DataDomain.WIRE_ACT`` cross-node collective edges over ``ClusterGraph`` (``WireCodecExpr``)
-    under one shared VRAM/byte/latency/KL convex hull.
+      - ``DataDomain.WIRE_COMM`` cross-node collective edges over ``ClusterGraph`` (``WireCodecExpr``)
+    under one shared VRAM/byte/latency/KL convex hull, failing closed on infeasible
+    byte, KL, or Lyapunov-stability constraints.
     """
     if cluster is not None and not cluster.is_connected():
         raise NoFeasiblePlanError(
             f"ClusterGraph with nodes={cluster.node_ids} is disconnected; cannot solve multi-domain codec plan"
         )
-    node = get_node_arch(target)
+    node = resolve_target_node(target)
+    if not layers:
+        return NetworkCodecPlan(
+            node_sku=node.sku_id,
+            assignments=(),
+            avg_bpe=0.0,
+            total_weight_bytes=0.0,
+            total_weighted_kl=0.0,
+            total_time_us=0.0,
+            all_lyapunov_stable=True,
+            feasible=True,
+            violations=(),
+        )
     depth_L = max(1, len(layers))
 
     def _spec_elems(l: LayerCodecSpec) -> float:
@@ -595,62 +703,95 @@ def optimize_network_codecs(
     if max_avg_bpe is not None and total_params > 0.0:
         byte_cap = min(byte_cap, total_params * (float(max_avg_bpe) / 8.0))
 
-    frontiers: list[list[LayerCodecCandidate]] = [
-        _build_layer_frontier(
-            spec,
-            node,
-            cluster=cluster,
-            depth_L=depth_L,
-            depth_idx=int(spec.layer_idx) & 63,
-            temperature=temperature,
-            max_lyapunov_shift=max_lyapunov_shift,
-            allow_ldlq=allow_ldlq,
-            allow_lut_atoms=allow_lut_atoms,
-            cost_objective=cost_objective,
+    # Track actual depth indices present across weight layers so antithetic partner
+    # cancellation is ONLY credited when the paired depth `(d ^ 1)` actually exists.
+    weight_depths = {
+        int(spec.layer_idx) & 63
+        for spec in layers
+        if spec.domain == DataDomain.WEIGHT
+    }
+    violations: list[str] = []
+    frontiers: list[list[LayerCodecCandidate]] = []
+    for spec in layers:
+        d_idx = int(spec.layer_idx) & 63
+        partners = (
+            (antithetic_fwht64_basis(d_idx ^ 1),)
+            if (spec.domain == DataDomain.WEIGHT and (d_idx ^ 1) in weight_depths)
+            else None
         )
-        for idx, spec in enumerate(layers)
-    ]
+        frontiers.append(
+            _build_layer_frontier(
+                spec,
+                node,
+                cluster=cluster,
+                depth_L=depth_L,
+                depth_idx=d_idx,
+                temperature=temperature,
+                max_lyapunov_shift=max_lyapunov_shift,
+                allow_ldlq=allow_ldlq,
+                allow_lut_atoms=allow_lut_atoms,
+                cost_objective=cost_objective,
+                partner_bases=partners,
+                fail_closed=fail_closed,
+                violations=violations,
+            )
+        )
 
-    # Start every layer at its lowest-cost convex-hull point, then greedily advance
-    # along the steepest global marginal (-ΔKL / Δcost) heap (exact Lagrangian ascent).
+    # Start every layer at its lowest-cost convex-hull point. If a non-byte objective
+    # starts above byte_cap, fall back to each frontier's minimum-byte point first.
     pos = [0] * len(layers)
     cur_bytes = sum(frontiers[i][0].total_bytes for i in range(len(layers)))
-    cur_kl = sum(frontiers[i][0].weighted_kl for i in range(len(layers)))
+    if cur_bytes > byte_cap + 1e-6 and cost_objective != "total_bytes":
+        pos = [
+            min(range(len(frontiers[i])), key=lambda k: frontiers[i][k].total_bytes)
+            for i in range(len(layers))
+        ]
+        cur_bytes = sum(frontiers[i][pos[i]].total_bytes for i in range(len(layers)))
+    cur_kl = sum(frontiers[i][pos[i]].weighted_kl for i in range(len(layers)))
 
-    heap: list[tuple[float, int, int]] = []
+    # Check initial byte budget BEFORE upgrades (never silently ignore infeasible init!).
+    if cur_bytes > byte_cap + 1e-6:
+        min_avg_bpe = (cur_bytes * 8.0 / total_params) if total_params > 0.0 else 0.0
+        violations.append(
+            f"byte_budget_exceeded: min_bytes={cur_bytes:.1f} > byte_cap={byte_cap:.1f} "
+            f"(min_avg_bpe={min_avg_bpe:.3f})"
+        )
+    else:
+        heap: list[tuple[float, int, int]] = []
 
-    def _push_edge(i: int) -> None:
-        j = pos[i]
-        if j + 1 < len(frontiers[i]):
-            a, b = frontiers[i][j], frontiers[i][j + 1]
-            d_kl = a.weighted_kl - b.weighted_kl
-            d_cost = max(getattr(b, cost_objective) - getattr(a, cost_objective), 1e-9)
-            if d_kl > 0.0:
-                heapq.heappush(heap, (-(d_kl / d_cost), i, j))
+        def _push_edge(i: int) -> None:
+            j = pos[i]
+            if j + 1 < len(frontiers[i]):
+                a, b = frontiers[i][j], frontiers[i][j + 1]
+                d_kl = a.weighted_kl - b.weighted_kl
+                d_cost = max(getattr(b, cost_objective) - getattr(a, cost_objective), 1e-9)
+                if d_kl > 0.0:
+                    heapq.heappush(heap, (-(d_kl / d_cost), i, j))
 
-    for i in range(len(layers)):
-        _push_edge(i)
+        for i in range(len(layers)):
+            _push_edge(i)
 
-    while heap:
-        if max_total_kl is not None and cur_kl <= float(max_total_kl):
-            break
-        _, i, j = heapq.heappop(heap)
-        if pos[i] != j:
-            continue
-        nxt = frontiers[i][j + 1]
-        cur = frontiers[i][j]
-        delta_b = nxt.total_bytes - cur.total_bytes
-        if cur_bytes + delta_b > byte_cap + 1e-6:
-            # Skip upgrades that exceed the hard byte/BPE/VRAM budget.
-            continue
-        pos[i] = j + 1
-        cur_bytes += delta_b
-        cur_kl += nxt.weighted_kl - cur.weighted_kl
-        _push_edge(i)
+        while heap:
+            if max_total_kl is not None and cur_kl <= float(max_total_kl):
+                break
+            _, i, j = heapq.heappop(heap)
+            if pos[i] != j:
+                continue
+            nxt = frontiers[i][j + 1]
+            cur = frontiers[i][j]
+            delta_b = nxt.total_bytes - cur.total_bytes
+            if cur_bytes + delta_b > byte_cap + 1e-6:
+                # Skip upgrades that exceed the hard byte/BPE/VRAM budget.
+                continue
+            pos[i] = j + 1
+            cur_bytes += delta_b
+            cur_kl += nxt.weighted_kl - cur.weighted_kl
+            _push_edge(i)
 
     assignments: list[LayerCodecAssignment] = []
     tot_time = 0.0
     all_stable = True
+    max_seen_shift = 0.0
     dom_bytes: dict[str, float] = {}
     dom_time: dict[str, float] = {}
     for i, spec in enumerate(layers):
@@ -660,6 +801,7 @@ def optimize_network_codecs(
             if spec.is_recurrent
             else None
         )
+        max_seen_shift = max(max_seen_shift, chosen.lyapunov_shift)
         all_stable = all_stable and (chosen.lyapunov_shift <= max_lyapunov_shift)
         tot_time += chosen.time_us
         dkey = spec.domain.value
@@ -678,7 +820,23 @@ def optimize_network_codecs(
                 weighted_kl=chosen.weighted_kl,
                 time_us=chosen.time_us,
                 domain=spec.domain,
+                realized_rounding=chosen.realized_rounding,
             )
+        )
+
+    if max_total_kl is not None and cur_kl > float(max_total_kl) + 1e-12:
+        violations.append(
+            f"kl_budget_exceeded: total_kl={cur_kl:.6g} > max_total_kl={float(max_total_kl):.6g}"
+        )
+    if not all_stable and not any(v.startswith("lyapunov_unstable") for v in violations):
+        violations.append(
+            f"lyapunov_unstable: max_shift={max_seen_shift:.6g} > "
+            f"max_lyapunov_shift={max_lyapunov_shift:.6g}"
+        )
+
+    if violations and fail_closed:
+        raise NoFeasiblePlanError(
+            "No feasible network codec plan: " + "; ".join(violations)
         )
 
     avg_bpe = (cur_bytes * 8.0 / total_params) if total_params > 0.0 else 0.0
@@ -692,6 +850,8 @@ def optimize_network_codecs(
         all_lyapunov_stable=all_stable,
         domain_bytes=tuple(sorted((k, round(v, 1)) for k, v in dom_bytes.items())),
         domain_time_us=tuple(sorted((k, round(v, 3)) for k, v in dom_time.items())),
+        feasible=(len(violations) == 0),
+        violations=tuple(violations),
     )
 
 
@@ -1468,6 +1628,18 @@ class PackedCodecTree:
     # BlockSplit fields
     perm: torch.Tensor | None = None
     strata: tuple[tuple[str, int, PackedCodecTree], ...] = ()
+    realized_rounding: str = "rtn"
+
+
+_LDLQ_CAPABLE_ATOMS = frozenset(
+    {
+        AtomId.INT4_SYM,
+        AtomId.INT6_SYM,
+        AtomId.INT8_SYM,
+        AtomId.LUT4_16,
+        AtomId.FP4_E2M1,
+    }
+)
 
 
 def pack_codec_expr(
@@ -1485,8 +1657,22 @@ def pack_codec_expr(
     desc = lower_expr_to_descriptor(expr)
     if desc is not None:
         wd, ws, wm = pack_codec_descriptor(w_f, desc, hessian_64=hessian_64, use_ldlq=use_ldlq, codebook=codebook)
+        used_ldlq = bool(
+            use_ldlq
+            and hessian_64 is not None
+            and desc.atom in _LDLQ_CAPABLE_ATOMS
+            and (k_in % 64) == 0
+        )
         return PackedCodecTree(
-            kind="descriptor", expr=expr, n_out=n_out, k_in=k_in, desc=desc, w_data=wd, w_scale=ws, w_meta=wm
+            kind="descriptor",
+            expr=expr,
+            n_out=n_out,
+            k_in=k_in,
+            desc=desc,
+            w_data=wd,
+            w_scale=ws,
+            w_meta=wm,
+            realized_rounding="ldlq" if used_ldlq else "rtn",
         )
 
     cur: Any = expr
@@ -1569,7 +1755,11 @@ def dequant_codec_tree(tree: PackedCodecTree) -> torch.Tensor:
     raise ValueError(f"Unknown PackedCodecTree kind: {tree.kind}")
 
 
-def extract_codec_pack_spec(expr: CodecExpr) -> dict[str, Any]:
+def extract_codec_pack_spec(
+    expr: CodecExpr,
+    *,
+    has_hessian: bool | None = None,
+) -> dict[str, Any]:
     """Unwrap any composed ``CodecExpr`` into concrete packing parameters + factorized ``CodecDescriptor``."""
     from .codec_algebra import CodecAtom, lower_atom_to_storage_codec
 
@@ -1587,10 +1777,9 @@ def extract_codec_pack_spec(expr: CodecExpr) -> dict[str, Any]:
             _scan_meta(node.inner)
         elif isinstance(node, OrthoWrap):
             xor_mask = int(node.basis.rad_sign_mask) ^ int(RAD_FWHT64_BASIS.rad_sign_mask)
-            if xor_mask != 0:
-                d_rec = sum((((xor_mask >> (1 << k)) & 1) << k) for k in range(6))
-                if walsh_row_mask64(d_rec) == xor_mask:
-                    depth_idx = d_rec
+            d_rec = recover_walsh_row64(xor_mask)
+            if d_rec is not None:
+                depth_idx = d_rec
             _scan_meta(node.inner)
         elif isinstance(node, SparseOutlierSplit):
             _scan_meta(node.bulk)
@@ -1606,17 +1795,21 @@ def extract_codec_pack_spec(expr: CodecExpr) -> dict[str, Any]:
                 _scan_meta(st.codec)
 
     _scan_meta(expr)
+    eff_ldlq = use_ldlq if has_hessian is None else (use_ldlq and bool(has_hessian))
+    realized_rounding = "ldlq" if eff_ldlq else "rtn"
 
     # First check direct factorized descriptor lowering (handles ALL Atom x Basis x SparseK!)
     direct_desc = lower_expr_to_descriptor(expr)
     if direct_desc is not None:
+        legacy_sc = direct_desc.to_legacy_storage_codec()
         return {
             "kind": "wcodec",
             "expr": expr,
             "codec_desc": direct_desc,
-            "base_codec": direct_desc.to_legacy_storage_codec() or StorageCodec.LUT4_16,
+            "base_codec": legacy_sc if legacy_sc is not None else StorageCodec.LUT4_16,
             "depth_idx": direct_desc.walsh_row,
-            "use_ldlq": use_ldlq,
+            "use_ldlq": eff_ldlq,
+            "realized_rounding": realized_rounding,
             "use_diagonal_gauge": use_diag,
             "gauge_alpha": gauge_alpha,
             "rank_r": 0,
@@ -1628,13 +1821,15 @@ def extract_codec_pack_spec(expr: CodecExpr) -> dict[str, Any]:
 
     if isinstance(cur, BlockSplitSum):
         s0_desc = lower_expr_to_descriptor(cur.strata[0].codec) if cur.strata else None
+        s0_legacy = s0_desc.to_legacy_storage_codec() if s0_desc is not None else None
         return {
             "kind": "block_split",
             "expr": cur,
             "codec_desc": s0_desc,
-            "base_codec": (s0_desc.to_legacy_storage_codec() if s0_desc is not None else None) or StorageCodec.HAD_INT4,
+            "base_codec": s0_legacy if s0_legacy is not None else StorageCodec.HAD_INT4,
             "depth_idx": depth_idx,
-            "use_ldlq": use_ldlq,
+            "use_ldlq": eff_ldlq,
+            "realized_rounding": realized_rounding,
             "use_diagonal_gauge": use_diag,
             "gauge_alpha": gauge_alpha,
             "rank_r": 0,
@@ -1643,27 +1838,31 @@ def extract_codec_pack_spec(expr: CodecExpr) -> dict[str, Any]:
     if isinstance(cur, (ResidualCode, SubspaceSplitSum)):
         base_expr = cur.base if isinstance(cur, ResidualCode) else cur.complement
         base_desc = lower_expr_to_descriptor(base_expr)
-        base_sc = (base_desc.to_legacy_storage_codec() if base_desc is not None else None) or StorageCodec.HAD_INT4
+        base_legacy = base_desc.to_legacy_storage_codec() if base_desc is not None else None
+        base_sc = base_legacy if base_legacy is not None else StorageCodec.HAD_INT4
         return {
             "kind": "residual",
             "expr": cur,
             "codec_desc": base_desc,
             "base_codec": base_sc,
             "depth_idx": base_desc.walsh_row if base_desc is not None else depth_idx,
-            "use_ldlq": use_ldlq,
+            "use_ldlq": eff_ldlq,
+            "realized_rounding": realized_rounding,
             "use_diagonal_gauge": use_diag,
             "gauge_alpha": gauge_alpha,
             "rank_r": int(cur.rank_r) if int(cur.rank_r) > 0 else 16,
             "mmse_gauge": bool(getattr(cur, "mmse_gauge", True)),
         }
-    base_sc = lower_atom_to_storage_codec(cur) or StorageCodec.HAD_INT6
+    resolved_sc = lower_atom_to_storage_codec(cur)
+    base_sc = resolved_sc if resolved_sc is not None else StorageCodec.HAD_INT6
     return {
         "kind": "wcodec",
         "expr": cur,
         "codec_desc": CodecDescriptor.from_legacy(base_sc, depth_idx),
         "base_codec": base_sc,
         "depth_idx": depth_idx,
-        "use_ldlq": use_ldlq,
+        "use_ldlq": eff_ldlq,
+        "realized_rounding": realized_rounding,
         "use_diagonal_gauge": use_diag,
         "gauge_alpha": gauge_alpha,
         "rank_r": 0,
@@ -1671,12 +1870,433 @@ def extract_codec_pack_spec(expr: CodecExpr) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# 3. Universal Graph Representation Solver (All Numeric Op Kinds, Zero FP16)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NodeRepresentationAssignment:
+    """Solved library dtype + debiasing assignment for one IR node or op contract."""
+
+    node_idx: int
+    name: str
+    op_kind: OpKind
+    representation: OpRepresentation
+    estimated_bytes: float
+    has_antithetic_partner: bool = False
+    has_hessian: bool = False
+
+    @property
+    def storage_dtype(self) -> AtomId:
+        return self.representation.storage_atom
+
+    @property
+    def compute_dtype(self) -> AtomId:
+        return self.representation.compute_atom
+
+    @property
+    def accum_dtype(self) -> AtomId:
+        return self.representation.accum_atom
+
+    @property
+    def debias_scheme(self) -> DebiasScheme:
+        return self.representation.debias_scheme
+
+
+@dataclass(frozen=True)
+class GraphRepresentationPlan:
+    """Whole-graph library dtype & debiasing plan covering every numeric IR node."""
+
+    node_sku: str
+    assignments: tuple[NodeRepresentationAssignment, ...]
+    total_estimated_bytes: float
+    total_estimated_bias_sq: float
+    max_estimated_bias: float
+    total_estimated_var: float
+    feasible: bool = True
+    violations: tuple[str, ...] = ()
+
+
+# Canonical MeshIR opcode -> OpKind classification (matches numerics_ir.py constants).
+_MG_OPCODE_TO_OP_KIND: dict[int, OpKind] = {
+    2: OpKind.LINEAR_FWD,    # MG_OP_LINEAR
+    3: OpKind.LINEAR_FWD,    # MG_OP_LINEAR_PUBLISH
+    8: OpKind.LINEAR_FWD,    # MG_OP_GATE_UP_ACT
+    67: OpKind.LINEAR_FWD,   # MG_OP_WCODEC_LINEAR
+    68: OpKind.LINEAR_FWD,   # MG_OP_WCODEC_LINEAR_PUBLISH
+    70: OpKind.LINEAR_FWD,   # MG_OP_MOE_GROUPED_WCODEC
+    85: OpKind.LINEAR_FWD,   # MG_OP_MOE_GROUPED_WCODEC_PUBLISH
+    93: OpKind.LINEAR_FWD,   # MG_OP_CTRL_PAIR_DOWN
+    94: OpKind.LINEAR_FWD,   # MG_OP_CTRL_UP_GATE_NORM
+    29: OpKind.LINEAR_DX,    # MG_OP_LINEAR_DX
+    112: OpKind.LINEAR_DX,   # MG_OP_MOE_GROUPED_WCODEC_BWD
+    30: OpKind.LINEAR_DW,    # MG_OP_LINEAR_DW
+    7: OpKind.ATTN_QK,       # MG_OP_KV_SDPA_DECODE
+    73: OpKind.ATTN_PV,      # MG_OP_KV_COMPRESSED_STORE
+    74: OpKind.ATTN_QK,      # MG_OP_PAGED_MIXED_ATTENTION
+    90: OpKind.ATTN_PV,      # MG_OP_ATTN_SPLIT_MERGE
+    98: OpKind.ATTN_QK,      # MG_OP_HIER_SOFTMAX_REDUCE
+    109: OpKind.ATTN_QK,     # MG_OP_INKLING2_DENSE_ATTN_FWD
+    110: OpKind.ATTN_QK,     # MG_OP_INKLING2_DENSE_ATTN_BWD_Q
+    111: OpKind.ATTN_PV,     # MG_OP_INKLING2_DENSE_ATTN_BWD_KV
+    115: OpKind.ATTN_QK,     # MG_OP_DRAFT_GATHER_GQA_FWD
+    116: OpKind.ATTN_QK,     # MG_OP_DRAFT_GATHER_GQA_BWD
+    118: OpKind.ATTN_PV,     # MG_OP_DRAFT_GATHER_GQA_BWD_CTX
+    120: OpKind.ATTN_QK,     # MG_OP_INKLING2_SPLIT_ATTN_FWD
+    121: OpKind.ATTN_QK,     # MG_OP_INKLING2_SPLIT_ATTN_BWD_Q
+    122: OpKind.ATTN_PV,     # MG_OP_INKLING2_SPLIT_ATTN_BWD_KV
+    11: OpKind.LM_HEAD_CE,   # MG_OP_VOCAB_ARGMAX
+    78: OpKind.LM_HEAD_CE,   # MG_OP_STOCHASTIC_SAMPLE_VERIFY
+    113: OpKind.LM_HEAD_CE,  # MG_OP_LM_HEAD_CE_BWD
+    114: OpKind.LM_HEAD_CE,  # MG_OP_VOCAB_GRAD_TOP1
+    117: OpKind.LM_HEAD_CE,  # MG_OP_LM_HEAD_TOPK_CE_BWD
+    123: OpKind.LM_HEAD_CE,  # MG_OP_VOCAB_BOLTZMANN_SAMPLE
+    125: OpKind.NS_ITER,     # MG_OP_OPT_MUON_NS
+    75: OpKind.OPT_MOMENT,   # MG_OP_SCONV_UPDATE
+    76: OpKind.OPT_MOMENT,   # MG_OP_ATTN_RES_MIX
+    103: OpKind.OPT_MOMENT,  # MG_OP_RECURRENT_CARRY_STEP
+    105: OpKind.OPT_MOMENT,  # MG_OP_ATTN_RES_MIX_BWD
+    107: OpKind.OPT_MOMENT,  # MG_OP_SCONV_BWD
+    119: OpKind.OPT_MOMENT,  # MG_OP_OPT_ADAMW
+}
+
+
+def _parse_op_kind(raw: Any) -> OpKind | None:
+    if isinstance(raw, OpKind):
+        return raw
+    if isinstance(raw, str):
+        key = raw.strip().lower()
+        for ok in OpKind:
+            if ok.value == key or ok.name.lower() == key:
+                return ok
+        if "ns" in key or "polar" in key or "muon" in key:
+            return OpKind.NS_ITER
+        if "lm_head" in key or "chunked_ce" in key or "online_lse" in key:
+            return OpKind.LM_HEAD_CE
+        if "adam" in key or "moment" in key or "state_update" in key:
+            return OpKind.OPT_MOMENT
+        if "dx" in key:
+            return OpKind.LINEAR_DX
+        if "dw" in key:
+            return OpKind.LINEAR_DW
+        if "pv" in key:
+            return OpKind.ATTN_PV
+        if "qk" in key or "softmax" in key or "attn" in key or "gqa" in key:
+            return OpKind.ATTN_QK
+        if "linear" in key or "gemm" in key or "matmul" in key:
+            return OpKind.LINEAR_FWD
+    return None
+
+
+def _classify_item_to_op_kind(item: Any) -> tuple[OpKind | None, str, int, int, bool]:
+    """Return ``(op_kind, name, m, num_elems, has_hessian)`` for an IRNode, contract, or dict."""
+    if isinstance(item, OpKind):
+        return item, item.value, 64, 4096 * 4096, False
+    if isinstance(item, OpSensitivityProfile):
+        return item.op_kind, item.op_kind.value, 64, 4096 * 4096, False
+    if isinstance(item, dict):
+        ok = _parse_op_kind(item.get("op_kind") or item.get("kind") or item.get("role"))
+        name = str(item.get("name", ok.value if ok else "op"))
+        m = max(1, int(item.get("m", 64)))
+        n = max(1, int(item.get("n", 1024)))
+        k = max(1, int(item.get("k", 1024)))
+        elems = int(item.get("num_elems", n * k))
+        return ok, name, m, max(1, elems), bool(item.get("has_hessian", False))
+
+    cls_name = type(item).__name__
+    if cls_name == "StreamingSoftmaxContract":
+        m = int(getattr(item, "q_len", 64) or 64)
+        k = int(getattr(item, "kv_len", 1024) or 1024)
+        d = int(getattr(item, "head_dim", 128) or 128)
+        return OpKind.ATTN_QK, str(getattr(item, "name", "streaming_softmax")), m, max(1, m * k * d), False
+    if cls_name == "ChunkedOnlineLSEContract":
+        m = int(getattr(item, "m", 64) or 64)
+        v = int(getattr(item, "vocab_size", 32768) or 32768)
+        d = int(getattr(item, "hidden_dim", 1024) or 1024)
+        return OpKind.LM_HEAD_CE, str(getattr(item, "name", "chunked_online_lse")), m, max(1, v * d), False
+    if cls_name == "StateUpdateContract":
+        elems = int(getattr(item, "num_elems", 1024 * 1024) or 1024 * 1024)
+        return OpKind.OPT_MOMENT, str(getattr(item, "name", "state_update")), 64, max(1, elems), False
+    if cls_name == "EinsumContract":
+        role = getattr(item, "role", None) or getattr(item, "op_kind", None)
+        ok = _parse_op_kind(role) or OpKind.LINEAR_FWD
+        m = max(1, int(getattr(item, "m", 64) or 64))
+        n = max(1, int(getattr(item, "n", 1024) or 1024))
+        k = max(1, int(getattr(item, "k", 1024) or 1024))
+        return ok, str(getattr(item, "name", ok.value)), m, max(1, n * k), False
+
+    # IRNode duck-typing (avoids circular import of numerics_ir)
+    kind = getattr(item, "kind", None)
+    attrs = getattr(item, "attrs", None)
+    if kind is not None and isinstance(attrs, dict):
+        u = getattr(item, "u", [64, 1024, 1024])
+        m = max(1, int(u[0])) if len(u) > 0 and int(u[0]) > 0 else 64
+        n = max(1, int(u[1])) if len(u) > 1 and int(u[1]) > 0 else 1024
+        k = max(1, int(u[2])) if len(u) > 2 and int(u[2]) > 0 else 1024
+        has_h = bool(attrs.get("has_hessian", False) or attrs.get("hessian_64") is not None)
+        outputs = getattr(item, "outputs", None) or []
+        name = str(attrs.get("name") or (outputs[0] if outputs and outputs[0] else f"op_{kind}"))
+
+        explicit_ok = _parse_op_kind(attrs.get("op_kind"))
+        if explicit_ok is not None:
+            return explicit_ok, name, m, max(1, n * k), has_h
+        if attrs.get("is_lm_head") or "chunked_online_lse" in attrs:
+            return OpKind.LM_HEAD_CE, name, m, max(1, n * k), has_h
+        if attrs.get("ns_iter") or attrs.get("polar_express"):
+            return OpKind.NS_ITER, name, m, max(1, n * k), has_h
+        if "streaming_softmax" in attrs:
+            return OpKind.ATTN_QK, name, m, max(1, n * k), has_h
+        if "state_update" in attrs:
+            return OpKind.OPT_MOMENT, name, m, max(1, n * k), has_h
+        if attrs.get("attn_stage") == "pv":
+            return OpKind.ATTN_PV, name, m, max(1, n * k), has_h
+        if attrs.get("attn_stage") == "qk" or attrs.get("is_qk_dot"):
+            return OpKind.ATTN_QK, name, m, max(1, n * k), has_h
+        if "einsum_contract" in attrs:
+            ec = attrs["einsum_contract"]
+            ok = _parse_op_kind(getattr(ec, "role", None) or attrs.get("einsum_role")) or OpKind.LINEAR_FWD
+            return ok, name, m, max(1, n * k), has_h
+        ok = _MG_OPCODE_TO_OP_KIND.get(int(kind))
+        return ok, name, m, max(1, n * k), has_h
+
+    return None, "unknown", 64, 1, False
+
+
+def solve_graph_representations(
+    ir_graph: Any,
+    *,
+    target: str | NodeArch = "sm120",
+    bias_budget: float | None = None,
+    byte_budget: float | None = None,
+    kl_budget: float | None = None,
+    fail_closed: bool = True,
+    annotate: bool = True,
+) -> GraphRepresentationPlan:
+    """Solve optimal strictly-library representations for ALL numeric ops in a graph.
+
+    Accepts a ``MeshIRGraph`` or any sequence of ``IRNode``s, contract objects
+    (``EinsumContract``, ``StreamingSoftmaxContract``, ``ChunkedOnlineLSEContract``,
+    ``StateUpdateContract``), ``OpKind``s, or descriptor dicts. Guarantees:
+      - Strictly library storage/compute atoms (NEVER non-library ``FP16`` compute).
+      - ``FP32`` accumulation for all reductions/accumulators.
+      - Paired antithetic depth verification before crediting cross-layer cancellation.
+      - Fail-closed ``NoFeasiblePlanError`` on infeasible ``bias_budget`` / ``byte_budget`` / ``kl_budget``.
+    """
+    node = resolve_target_node(target)
+    raw_items = list(ir_graph.nodes) if hasattr(ir_graph, "nodes") else list(ir_graph)
+
+    classified: list[tuple[int, Any, OpKind, str, int, int, bool]] = []
+    for idx, item in enumerate(raw_items):
+        ok, name, m, elems, has_h = _classify_item_to_op_kind(item)
+        if ok is not None:
+            classified.append((idx, item, ok, name, m, elems, has_h))
+
+    if not classified:
+        return GraphRepresentationPlan(
+            node_sku=node.sku_id,
+            assignments=(),
+            total_estimated_bytes=0.0,
+            total_estimated_bias_sq=0.0,
+            max_estimated_bias=0.0,
+            total_estimated_var=0.0,
+            feasible=True,
+            violations=(),
+        )
+
+    # Pair sequential LINEAR_FWD nodes (0,1), (2,3), ... so antithetic credit is only
+    # granted when an actual partner layer exists in the graph.
+    linear_fwd_positions = [i for i, row in enumerate(classified) if row[2] == OpKind.LINEAR_FWD]
+    paired_linear_set: set[int] = set()
+    linear_depth_map: dict[int, int] = {}
+    for rank, pos_i in enumerate(linear_fwd_positions):
+        linear_depth_map[pos_i] = rank & 63
+        if (rank ^ 1) < len(linear_fwd_positions):
+            paired_linear_set.add(pos_i)
+
+    # Build per-op Pareto frontiers sorted by ascending estimated_bytes (and cost_score),
+    # strictly decreasing weighted distortion.
+    frontiers: list[list[tuple[OpRepresentation, float, float]]] = []
+    for pos_i, (_, _, ok, _, m, elems, has_h) in enumerate(classified):
+        prof = OP_SENSITIVITY_PROFILES[ok]
+        has_partner = pos_i in paired_linear_set
+        d_idx = linear_depth_map.get(pos_i, 0)
+        cands = enumerate_op_representations(
+            prof,
+            target=node,
+            has_hessian=has_h,
+            has_antithetic_partner=has_partner,
+            depth_idx=d_idx,
+            m=m,
+        )
+        # Filter to per-op profile bounds first so each op starts in a valid regime.
+        within_prof = [
+            c
+            for c in cands
+            if c.estimated_bias <= prof.max_bias_rms + 1e-12
+            and c.estimated_var <= prof.max_var_eps + 1e-12
+        ]
+        pool = within_prof if within_prof else cands
+        if not pool:
+            raise NoFeasiblePlanError(
+                f"No hardware-admissible library representation for op {ok.value!r} on {node.sku_id}"
+            )
+        scored = [
+            (
+                c,
+                float(elems) * (c.effective_bpe / 8.0),
+                prof.bias_sensitivity * (c.estimated_bias ** 2)
+                + prof.variance_sensitivity * c.estimated_var,
+            )
+            for c in pool
+        ]
+        # Order by (bytes, cost_score, distortion) and prune dominated higher-distortion points.
+        scored.sort(key=lambda r: (r[1], r[0].cost_score, r[2]))
+        hull: list[tuple[OpRepresentation, float, float]] = []
+        best_dist = math.inf
+        for row in scored:
+            if row[2] < best_dist - 1e-15 or not hull:
+                hull.append(row)
+                best_dist = min(best_dist, row[2])
+        frontiers.append(hull)
+
+    pos = [0] * len(classified)
+    cur_bytes = sum(frontiers[i][0][1] for i in range(len(classified)))
+    cur_bias_sq = sum(frontiers[i][0][0].estimated_bias ** 2 for i in range(len(classified)))
+    cur_kl_proxy = sum(frontiers[i][0][2] for i in range(len(classified)))
+
+    eff_bias_sq_cap = (
+        float(bias_budget) ** 2 if bias_budget is not None else None
+    )
+
+    # Lagrangian upgrade loop when global bias_budget or kl_budget requires higher precision.
+    need_upgrade = (
+        (eff_bias_sq_cap is not None and cur_bias_sq > eff_bias_sq_cap + 1e-15)
+        or (kl_budget is not None and cur_kl_proxy > float(kl_budget) + 1e-15)
+    )
+    if need_upgrade and (byte_budget is None or cur_bytes <= float(byte_budget) + 1e-6):
+        heap: list[tuple[float, int, int]] = []
+
+        def _push(i: int) -> None:
+            j = pos[i]
+            if j + 1 < len(frontiers[i]):
+                a_rep, a_b, a_d = frontiers[i][j]
+                b_rep, b_b, b_d = frontiers[i][j + 1]
+                gain = (a_rep.estimated_bias ** 2 - b_rep.estimated_bias ** 2) + (a_d - b_d)
+                d_b = max(b_b - a_b, 1e-6)
+                if gain > 0.0:
+                    heapq.heappush(heap, (-(gain / d_b), i, j))
+
+        for i in range(len(classified)):
+            _push(i)
+
+        while heap:
+            bias_ok = eff_bias_sq_cap is None or cur_bias_sq <= eff_bias_sq_cap + 1e-15
+            kl_ok = kl_budget is None or cur_kl_proxy <= float(kl_budget) + 1e-15
+            if bias_ok and kl_ok:
+                break
+            _, i, j = heapq.heappop(heap)
+            if pos[i] != j:
+                continue
+            a_rep, a_b, a_d = frontiers[i][j]
+            b_rep, b_b, b_d = frontiers[i][j + 1]
+            if byte_budget is not None and (cur_bytes + (b_b - a_b)) > float(byte_budget) + 1e-6:
+                continue
+            pos[i] = j + 1
+            cur_bytes += b_b - a_b
+            cur_bias_sq += (b_rep.estimated_bias ** 2) - (a_rep.estimated_bias ** 2)
+            cur_kl_proxy += b_d - a_d
+            _push(i)
+
+    violations: list[str] = []
+    if byte_budget is not None and cur_bytes > float(byte_budget) + 1e-6:
+        violations.append(
+            f"byte_budget_exceeded: bytes={cur_bytes:.1f} > byte_budget={float(byte_budget):.1f}"
+        )
+    if eff_bias_sq_cap is not None and cur_bias_sq > eff_bias_sq_cap + 1e-15:
+        violations.append(
+            f"bias_budget_exceeded: rms_bias={math.sqrt(max(cur_bias_sq, 0.0)):.6g} > "
+            f"bias_budget={float(bias_budget):.6g}"
+        )
+    if kl_budget is not None and cur_kl_proxy > float(kl_budget) + 1e-15:
+        violations.append(
+            f"kl_budget_exceeded: dist={cur_kl_proxy:.6g} > kl_budget={float(kl_budget):.6g}"
+        )
+
+    assignments: list[NodeRepresentationAssignment] = []
+    max_bias = 0.0
+    tot_var = 0.0
+    for pos_i, (orig_idx, item, ok, name, _, _, has_h) in enumerate(classified):
+        rep, est_b, _ = frontiers[pos_i][pos[pos_i]]
+        # Hard invariant: NEVER emit non-library FP16 compute or non-FP32 accum.
+        if rep.compute_atom == AtomId.FP16 or rep.storage_atom == AtomId.FP16:
+            raise NoFeasiblePlanError(
+                f"Invariant violation: non-library FP16 selected for {name!r}"
+            )
+        if rep.accum_atom != AtomId.FP32:
+            raise NoFeasiblePlanError(
+                f"Invariant violation: non-FP32 accum {rep.accum_atom.name} for {name!r}"
+            )
+        max_bias = max(max_bias, rep.estimated_bias)
+        tot_var += rep.estimated_var
+        asgn = NodeRepresentationAssignment(
+            node_idx=orig_idx,
+            name=name,
+            op_kind=ok,
+            representation=rep,
+            estimated_bytes=est_b,
+            has_antithetic_partner=(pos_i in paired_linear_set),
+            has_hessian=has_h,
+        )
+        assignments.append(asgn)
+        if annotate and hasattr(item, "attrs") and isinstance(item.attrs, dict):
+            item.attrs["solved_representation"] = rep
+            item.attrs["op_sensitivity_kind"] = ok.value
+            item.attrs["storage_dtype"] = rep.storage_atom.name
+            item.attrs["compute_dtype"] = rep.compute_atom.name
+            item.attrs["accum_dtype"] = rep.accum_atom.name
+            item.attrs["debias_scheme"] = rep.debias_scheme.value
+            if "exec_codomain" not in item.attrs:
+                item.attrs["exec_codomain"] = rep.exec_codomain
+
+    if violations and fail_closed:
+        raise NoFeasiblePlanError(
+            "No feasible graph representation plan: " + "; ".join(violations)
+        )
+
+    plan = GraphRepresentationPlan(
+        node_sku=node.sku_id,
+        assignments=tuple(assignments),
+        total_estimated_bytes=cur_bytes,
+        total_estimated_bias_sq=cur_bias_sq,
+        max_estimated_bias=max_bias,
+        total_estimated_var=tot_var,
+        feasible=(len(violations) == 0),
+        violations=tuple(violations),
+    )
+    if annotate and hasattr(ir_graph, "metadata") and isinstance(ir_graph.metadata, dict):
+        ir_graph.metadata["universal_representation_plan"] = {
+            "node_sku": plan.node_sku,
+            "total_numeric_ops": len(plan.assignments),
+            "total_estimated_bytes": round(plan.total_estimated_bytes, 1),
+            "max_estimated_bias": round(plan.max_estimated_bias, 6),
+            "total_estimated_var": round(plan.total_estimated_var, 6),
+            "fp16_compute_violations": 0,
+            "feasible": plan.feasible,
+            "violations": plan.violations,
+        }
+    return plan
+
+
 __all__ = [
+    "GraphRepresentationPlan",
     "LLOYD_MAX_G16",
     "LayerCodecAssignment",
     "LayerCodecCandidate",
     "LayerCodecSpec",
     "NetworkCodecPlan",
+    "NoFeasiblePlanError",
+    "NodeRepresentationAssignment",
     "PackedCodecTree",
     "dequant_codec_descriptor",
     "dequant_codec_tree",
@@ -1689,4 +2309,5 @@ __all__ = [
     "pack_wcodec_2d",
     "quantize_block64_ldlq",
     "solve_diagonal_gauge",
+    "solve_graph_representations",
 ]

@@ -132,7 +132,7 @@ MG_OP_DRAFT_GATHER_GQA_BWD_CTX: int = int(
     getattr(_numerics_ir, "MG_OP_DRAFT_GATHER_GQA_BWD_CTX", 118)
 )
 MG_OP_OPT_ADAMW: int = int(getattr(_numerics_ir, "MG_OP_OPT_ADAMW", 119))
-MG_OP_OPT_MUON_NS: int = int(getattr(_numerics_ir, "MG_OP_OPT_MUON_NS", 120))
+MG_OP_OPT_MUON_NS: int = int(getattr(_numerics_ir, "MG_OP_OPT_MUON_NS", 125))
 
 # SM120-private IR op kinds (non-colliding with native mesh-graph.h opcodes 1..999)
 SM120_OP_FUSED_ADD_RMS_NORM = 1001
@@ -184,6 +184,8 @@ class SasserCompileConfig:
             raise ValueError("SasserCompileConfig.registry must be non-empty")
         if not any(s.codec == StorageCodec.BF16 for s in self.registry):
             raise ValueError("SasserCompileConfig.registry must include a StorageCodec.BF16 entry")
+        if not self.enable_block_split_gemv:
+            raise ValueError("enable_block_split_gemv=False is forbidden: every op must use optimal BlockSplit composed dtypes")
         if not 0 <= self.max_block_split_tiled_m <= BLOCK_SPLIT_TILED_MAX_M:
             raise ValueError("max_block_split_tiled_m must be between 0 and 16")
 
@@ -1631,7 +1633,7 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
 
         # 13. Factorized SM120 draft ops (MG_OP_DRAFT_GATHER_GQA_FWD/BWD/BWD_CTX, MG_OP_LM_HEAD_TOPK_CE_BWD)
         elif _is_exact_target(fx_node, _DRAFT_GATHER_GQA_FWD_TARGETS):
-            from .sm120_draft_backend import (
+            from .sm120_einsum_backend import (
                 estimate_draft_gqa_fwd_scratch_bytes,
                 parse_draft_mask_mode,
             )
@@ -1684,7 +1686,7 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
             matched = True
 
         elif _is_exact_target(fx_node, _DRAFT_GATHER_GQA_BWD_TARGETS):
-            from .sm120_draft_backend import (
+            from .sm120_einsum_backend import (
                 estimate_draft_gqa_bwd_scratch_bytes,
                 parse_draft_mask_mode,
             )
@@ -1739,7 +1741,7 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
             matched = True
 
         elif _is_exact_target(fx_node, _DRAFT_GATHER_GQA_BWD_CTX_TARGETS):
-            from .sm120_draft_backend import (
+            from .sm120_einsum_backend import (
                 estimate_draft_gqa_bwd_scratch_bytes,
                 parse_draft_mask_mode,
             )
@@ -1794,7 +1796,7 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
             matched = True
 
         elif _is_exact_target(fx_node, _LM_HEAD_TOPK_CE_BWD_TARGETS):
-            from .sm120_draft_backend import estimate_lm_head_topk_ce_scratch_bytes
+            from .sm120_einsum_backend import estimate_lm_head_topk_ce_scratch_bytes
 
             inps = []
             _collect_fx_node_inputs(fx_node.args, inps)
@@ -1885,17 +1887,13 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
             p_sh, p_dt, p_dev = (
                 _node_meta_info(p_node) if p_node is not None else (None, None, None)
             )
+            from .sm120_einsum_backend import estimate_muon_ns_scratch_bytes
+
             rows_i = int(p_sh[0]) if (p_sh and len(p_sh) >= 2) else 0
             cols_i = int(p_sh[1]) if (p_sh and len(p_sh) >= 2) else 0
-            m_dim = min(rows_i, cols_i)
-            n_dim = max(rows_i, cols_i)
-            m_pad = ((m_dim + 63) // 64) * 64 if m_dim > 0 else 0
-            n_pad = ((n_dim + 63) // 64) * 64 if n_dim > 0 else 0
             sb_est = (
-                (2 * ((m_pad * n_pad * 2 + 255) & ~255)
-                 + 2 * ((m_pad * m_pad * 2 + 255) & ~255)
-                 + 256)
-                if (m_pad > 0 and n_pad > 0)
+                estimate_muon_ns_scratch_bytes(rows_i, cols_i)
+                if (rows_i > 0 and cols_i > 0)
                 else 0
             )
             lr_f = (
@@ -3118,7 +3116,7 @@ class PassSelectSm120Lowering:
                 m, n, k, k_fp4, k_mid, k_hp, mid_codec_id, _ = node.u
                 plan = node.attrs.get("block_split_plan")
                 node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
-                if not self.config.enable_block_split_gemv or plan is None:
+                if plan is None:
                     continue
                 symbolic_m = m == -1 and self.config.allow_symbolic_batch
                 if (
@@ -3208,7 +3206,7 @@ class PassSelectSm120Lowering:
                 d_ok = d_head in (0, 64, 128, 256, 512)
                 if self.config.enable_sm120_draft_kernels and d_ok:
                     node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
-                    node.attrs["backend"] = "sm120_draft_backend"
+                    node.attrs["backend"] = "sm120_einsum_backend"
                     node.cert = LoweringCertificate(
                         node_idx=-1,
                         workspace_scope_id="sm120_draft_arena",
@@ -3227,7 +3225,7 @@ class PassSelectSm120Lowering:
             elif node.kind == MG_OP_LM_HEAD_TOPK_CE_BWD:
                 if self.config.enable_sm120_draft_kernels:
                     node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
-                    node.attrs["backend"] = "sm120_draft_backend"
+                    node.attrs["backend"] = "sm120_einsum_backend"
                     node.cert = LoweringCertificate(
                         node_idx=-1,
                         workspace_scope_id="sm120_draft_arena",
@@ -3246,7 +3244,7 @@ class PassSelectSm120Lowering:
             elif node.kind == MG_OP_OPT_ADAMW:
                 if self.config.enable_sm120_draft_kernels:
                     node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
-                    node.attrs["backend"] = "sm120_draft_backend"
+                    node.attrs["backend"] = "sm120_einsum_backend"
                     node.cert = LoweringCertificate(
                         node_idx=-1,
                         workspace_scope_id="sm120_draft_arena",
@@ -3265,16 +3263,16 @@ class PassSelectSm120Lowering:
             elif node.kind == MG_OP_OPT_MUON_NS:
                 if self.config.enable_sm120_draft_kernels:
                     node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
-                    node.attrs["backend"] = "sm120_draft_backend"
+                    node.attrs["backend"] = "sm120_einsum_backend"
                     node.cert = LoweringCertificate(
                         node_idx=-1,
                         workspace_scope_id="sm120_draft_arena",
                         witnesses=(
                             EquivalenceWitness(
                                 kind="bounded_rounding",
-                                rule="sm120_fused_muon_ns_fp16_mma_502tf",
+                                rule="sm120_fused_muon_ns_bf16_fp8_mma",
                                 achieved_snr_db=0.0,
-                                cast_points=("fp16_mma_polar_express_ns",),
+                                cast_points=("bf16_fp8_mma_polar_express_ns",),
                             ),
                         ),
                     )
@@ -4278,7 +4276,7 @@ def lower_fx_graph_to_sm120_sass(
     replaced_nodes: list[fx.Node] = []
 
     for ir_node in ir_graph.nodes:
-        # Bind lifted factorized SM120 draft ops to sm120_draft_backend (vllm_sasser::*)
+        # Bind lifted factorized SM120 draft/opt ops to sm120_einsum_backend (vllm_sasser::*)
         if (
             cfg.enable_sm120_draft_kernels
             and ir_node.kind
@@ -4294,7 +4292,7 @@ def lower_fx_graph_to_sm120_sass(
         ):
             fx_n = fx_map.get(str(ir_node.attrs.get("fx_node")))
             if fx_n is not None and fx_n.graph is graph:
-                from . import sm120_draft_backend as _sm120_draft_backend  # noqa: F401
+                from . import sm120_einsum_backend as _sm120_einsum_backend  # noqa: F401
 
                 if ir_node.kind == MG_OP_DRAFT_GATHER_GQA_FWD:
                     sasser_target = torch.ops.vllm_sasser.draft_gather_gqa_fwd.default
@@ -4325,8 +4323,8 @@ def lower_fx_graph_to_sm120_sass(
                     if "val" in fx_n.meta:
                         bound_call.meta["val"] = fx_n.meta["val"]
                     bound_call.meta["sm120_dispatch"] = {
-                        "backend": "sm120_draft_backend",
-                        "library": "libsm120_draft_kernels.so",
+                        "backend": "sm120_einsum_backend",
+                        "library": "libsm120_einsum_ops.so",
                         "op_kind": int(ir_node.kind),
                         "workspace_slot_id": ir_node.attrs.get("workspace_slot_id"),
                         "workspace_byte_offset": ir_node.attrs.get("workspace_byte_offset", 0),
@@ -5236,14 +5234,14 @@ def compile_fx_cuda_sass(
     return gm, report
 
 
-def compile_exported_program_sm120(exported_program: Any) -> Any:
+def compile_exported_program_sm120(exported_program: Any, *, min_snr_db: float = 28.0) -> Any:
     """Compile a ``torch.export.ExportedProgram`` through the unified ``MeshIRGraph``
-    (``PassFuseEinsumAndStreamingChains`` + ``StreamingSoftmaxSchedule`` + ``MixedTensorDomain``)
+    (``PassFuseEinsumAndStreamingChains`` + unconditional ``PassSolveOptimalBlockSplitDtypes``)
     directly to Blackwell SM120 native SASS kernels (TMA 4D BF16, literal 8@8 FP8/INT8,
     literal 4@4 NVFP4, and intra-tensor mixed-stratum BlockSplit)."""
     from .sm120_einsum_backend import CompiledSM120EinsumGraph
 
-    return CompiledSM120EinsumGraph(exported_program)
+    return CompiledSM120EinsumGraph(exported_program, min_snr_db=min_snr_db)
 
 
 __all__ = [

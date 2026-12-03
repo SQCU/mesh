@@ -948,17 +948,10 @@ def compile_factorized_draft(
                 opt_weight_decay=opt_weight_decay,
             )
         ep = torch.export.export(mod, _sample_meta_inputs(cfg, dev="meta"))
-        try:
-            from . import sm120_draft_backend  # type: ignore[attr-defined]
+        from . import sm120_einsum_backend
 
-            if hasattr(sm120_draft_backend, "compile_factorized_draft_cuda"):
-                return sm120_draft_backend.compile_factorized_draft_cuda(
-                    cfg, ep, compile_bwd=compile_bwd, weight_loader=weight_loader, **kwargs
-                )
-        except ImportError:
-            pass
-        from .fx_cuda_sass import compile_fx_cuda_sass
-
-        return compile_fx_cuda_sass(ep.graph_module, **kwargs)
+        return sm120_einsum_backend.compile_factorized_draft_cuda(
+            cfg, ep, compile_bwd=compile_bwd, weight_loader=weight_loader, **kwargs
+        )
 
     raise ValueError(f"Unsupported backend {backend!r}; expected 'auto', 'metal', or 'cuda'")

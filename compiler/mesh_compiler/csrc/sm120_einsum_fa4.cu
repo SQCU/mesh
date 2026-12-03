@@ -486,7 +486,7 @@ sm120_fa4_bf16_kernel(
                     auto apply_logit = [&](float v, int qg, int kg) -> float {
                         if (kg >= KV_len) return kNegInf;
                         if constexpr (CAUSAL) { if (kg >= qg + causal_diag) return kNegInf; }
-                        if constexpr (HAS_WINDOW) { if (qg - kg >= window_size) return kNegInf; }
+                        if constexpr (HAS_WINDOW) { if (window_size > 0 && (qg - kg >= window_size)) return kNegInf; }
                         if constexpr (HAS_SOFTCAP) return tanhf(v * scale * inv_cap) * cap_l2;
                         else return v * scale_l2;
                     };
@@ -2414,20 +2414,28 @@ int sm120_launch_fa4_bf16(
             q, k, v, o, lse, Q_len, KV_len, sq_m, sk_l, sv_l, so_m, scale, softcap, causal_diag, window_size, bd); \
     } while (0)
 
+    #define DISPATCH_FA4_8(HD) do { \
+        if (causal) { \
+            if (!has_sc && !has_w) { DISPATCH_FA4(HD, true, false, false); } \
+            else if (has_sc && !has_w) { DISPATCH_FA4(HD, true, true, false); } \
+            else if (!has_sc && has_w) { DISPATCH_FA4(HD, true, false, true); } \
+            else { DISPATCH_FA4(HD, true, true, true); } \
+        } else { \
+            if (!has_sc && !has_w) { DISPATCH_FA4(HD, false, false, false); } \
+            else if (has_sc && !has_w) { DISPATCH_FA4(HD, false, true, false); } \
+            else if (!has_sc && has_w) { DISPATCH_FA4(HD, false, false, true); } \
+            else { DISPATCH_FA4(HD, false, true, true); } \
+        } \
+    } while (0)
+
     if (D == 128) {
-        if (causal && !has_sc && !has_w) { DISPATCH_FA4(128, true, false, false); }
-        else if (!causal && !has_sc && !has_w) { DISPATCH_FA4(128, false, false, false); }
-        else if (causal && has_sc && !has_w) { DISPATCH_FA4(128, true, true, false); }
-        else if (causal && !has_sc && has_w) { DISPATCH_FA4(128, true, false, true); }
-        else { DISPATCH_FA4(128, true, true, true); }
+        DISPATCH_FA4_8(128);
     } else if (D == 64) {
-        if (causal && !has_sc && !has_w) { DISPATCH_FA4(64, true, false, false); }
-        else if (!causal && !has_sc && !has_w) { DISPATCH_FA4(64, false, false, false); }
-        else if (causal && has_sc && !has_w) { DISPATCH_FA4(64, true, true, false); }
-        else { DISPATCH_FA4(64, true, true, true); }
+        DISPATCH_FA4_8(64);
     } else {
         return -1;
     }
+    #undef DISPATCH_FA4_8
     #undef DISPATCH_FA4
     return (int)cudaGetLastError();
 }
