@@ -308,43 +308,51 @@ def _estimate_fused_gemm_us(
     *,
     dynamic_b: bool = False,
 ) -> float:
-    """Pure ``NodeArch`` roofline latency (us) for a single fused multi-stratum contraction + dynamic pack."""
+    """Unified ``TileMonoidProgram`` + ``NodeArch`` latency (us) for a contraction + dynamic pack."""
+    from .tile_monoid_ir import compile_tile_monoid_program, lift_einsum_contract_to_tile_ir
+
+    k_tot = max(1, int(a_dom.k_pad))
+    ec = EinsumContract(
+        equation="mk,nk->mn",
+        a_sub="mk",
+        b_sub="nk",
+        out_sub="mn",
+        a_shape=(int(M), k_tot),
+        b_shape=(int(N), k_tot),
+        out_shape=(int(M), int(N)),
+        batch_axes=(),
+        m_axes=("m",),
+        n_axes=("n",),
+        k_axes=("k",),
+        batch_dims=(),
+        M=int(M),
+        N=int(N),
+        K=k_tot,
+        batch_strides_a=(),
+        batch_strides_b=(),
+        batch_strides_o=(),
+        stride_a_m=k_tot,
+        stride_a_k=1,
+        stride_b_k=1,
+        stride_b_n=k_tot,
+        stride_o_m=int(N),
+        stride_o_n=1,
+        trans_a=False,
+        trans_b=True,
+        a_domain=a_dom,
+        b_domain=b_dom,
+    )
+    prog = compile_tile_monoid_program(lift_einsum_contract_to_tile_ir(ec), node)
+    assert prog.selected_plan is not None
     eff_bw = max(node.total_dram_bw_gbs * node.mem_bw_efficiency, 1.0)
-    alu_tf = max(node.alu_f32_tflops, 0.1)
-    t_body = 0.0
-    for sa, sb in zip(a_dom.strata, b_dom.strata):
-        ks = int(sa.col_extent)
-        if ks <= 0:
-            continue
-        op = _stratum_hw_operand(sa.atom, sb.atom)
-        mma = node.primary_cu.mma_for(op)
-        bpe_a, bpe_b = _ATOM_BPE[sa.atom], _ATOM_BPE[sb.atom]
-        mem_bytes = (float(M) * bpe_a + float(N) * bpe_b) * float(ks) / 8.0
-        t_mem = (mem_bytes / (eff_bw * 1e9)) * 1e6
-        if mma is not None:
-            m_pad = ((M + mma.tile_m - 1) // mma.tile_m) * mma.tile_m
-            flops = 2.0 * float(m_pad) * float(N) * float(ks)
-            t_mma = (flops / (max(node.mma_tflops(op), 0.1) * 1e12)) * 1e6
-        else:
-            # No native hardware MMA for this operand on this SKU (e.g. M4 Pro INT8) -> ALU path.
-            flops = 2.0 * float(M) * float(N) * float(ks)
-            t_mma = (flops / (alu_tf * 1e12)) * 1e6
-        # In-register 4-bit->8-bit unpack ALU overhead on Apple NAX (zero on SM120 native FP4)
-        unpack_ops = 1.5 if (sb.atom == TensorAtom.INT4_SYM and mma is not None) else 0.0
-        t_unpack = (float(N) * float(ks) * unpack_ops / (alu_tf * 1e12)) * 1e6 if unpack_ops > 0.0 else 0.0
-        t_body += max(t_mem, t_mma, t_unpack)
-    # Output write + dynamic activation pack (static weights fold at compile time -> 0 us)
-    o_bytes = float(M) * float(N) * 2.0
-    t_out = (o_bytes / (eff_bw * 1e9)) * 1e6
     t_pack = 0.0
     if not a_dom.is_uniform_bf16 or a_dom.has_perm or a_dom.k_pad != a_dom.effective_k_raw:
         a_out_bpe = sum(int(s.col_extent) * _ATOM_BPE[s.atom] for s in a_dom.strata) / max(1, a_dom.k_pad)
         pack_rows = float(M + (N if dynamic_b else 0))
         pack_bytes = pack_rows * float(a_dom.k_pad) * (16.0 + a_out_bpe) / 8.0
         t_pack = node.launch_alpha_us + (pack_bytes / (eff_bw * 1e9)) * 1e6
-    # Small multi-stratum register-transition overhead (no HBM roundtrip)
     t_strata = 0.35 * max(0, len(a_dom.strata) - 1)
-    return node.launch_alpha_us + t_body + t_out + t_pack + t_strata
+    return float(prog.selected_plan.est_us) + t_pack + t_strata
 
 
 def _eval_domain_snr(dom: MixedTensorDomain, raw_energies: Sequence[float]) -> float:
@@ -437,9 +445,6 @@ def solve_optimal_gemm_domains(
             d_fp8 = MixedTensorDomain.uniform(k_fp8, TensorAtom.FP8_E4M3, scale_group=-1, k_raw=k_raw)
             cands.append((_estimate_fused_gemm_us(node, M, N, d_fp8, d_fp8) / bf_us, _eval_domain_snr(d_fp8, raw_e[:k_raw]), d_fp8, d_fp8))
     else:
-        from .hardware_model import HwOperand
-
-        has_nax_i8 = node.primary_cu.mma_for(HwOperand.I8) is not None
         if (can_mixed or can_i8) and k_pad >= 64:
             for k_hp in hp_grid:
                 if k_hp > k_pad or ((k_pad - k_hp) % 64) != 0:
@@ -451,7 +456,7 @@ def solve_optimal_gemm_domains(
                 if k_hp == 0 and can_i8:
                     d8 = MixedTensorDomain.uniform(k_pad, TensorAtom.INT8_SYM, scale_group=-1, k_raw=k_raw)
                     cands.append((_estimate_fused_gemm_us(node, M, N, d8, d8) / bf_us, _eval_domain_snr(d8, raw_e), d8, d8))
-                elif k_hp > 0 and can_mixed and has_nax_i8:
+                elif k_hp > 0 and can_mixed:
                     d_a8 = MixedTensorDomain(
                         strata=(
                             StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
@@ -585,15 +590,17 @@ def select_streaming_softmax_schedule(
     k_domain: Optional[MixedTensorDomain] = None,
     v_domain: Optional[MixedTensorDomain] = None,
     p_quant_atom: Optional[TensorAtom] = None,
+    node_arch: Any = None,
 ) -> StreamingSoftmaxSchedule:
     """Select the canonical FA4-grade IR schedule for any StreamingSoftmaxContract & backend.
 
     Never defaults silently to unsplit BF16: if operand domains were not already solved by
     ``PassSynthesizeBlockSplitDomains``, invokes ``solve_optimal_attention_domains`` directly.
     """
+    node = _resolve_node_arch(target, abi_version, node_arch)
     if q_domain is None and sc.q_domain is None and k_domain is None and sc.k_domain is None:
         qd, kd, vd_auto, _, _ = solve_optimal_attention_domains(
-            sc, target=target, abi_version=abi_version, min_snr_db=min_snr_db
+            sc, target=target, abi_version=abi_version, min_snr_db=min_snr_db, node_arch=node
         )
         vd = v_domain or sc.v_domain or vd_auto
     else:
@@ -615,7 +622,6 @@ def select_streaming_softmax_schedule(
         lift_streaming_softmax_to_tile_ir,
     )
 
-    node = _resolve_node_arch(target, abi_version, None)
     sc_typed = _dc_replace(sc, q_domain=qd, k_domain=kd, v_domain=vd)
     prog = compile_tile_monoid_program(lift_streaming_softmax_to_tile_ir(sc_typed), node)
     plan = prog.selected_plan
@@ -623,15 +629,8 @@ def select_streaming_softmax_schedule(
 
     cu = node.primary_cu
     full_dv_cap = 256 if cu.usable_sram_bytes >= 64 * 1024 else 128
-    bq = int(plan.bm)
-    bkv = int(plan.bk)
-    # Constrain to hardware kernel tile bounds when SRAM is tight
-    if cu.usable_sram_bytes < 64 * 1024:
-        bq = min(bq, 32)
-        bkv = 64 if sc.KV_len >= 64 else 32
-    else:
-        bq = min(bq, 64)
-        bkv = 64 if sc.D_k <= 128 else 32
+    bq = min(int(plan.bm), 32 if cu.usable_sram_bytes < 64 * 1024 else 64)
+    bkv = min(int(plan.bk), 64 if sc.D_k <= 128 else 32)
 
     return StreamingSoftmaxSchedule(
         bq=bq,

@@ -27,6 +27,11 @@ int sm120_einsum_gemm_fp8_e4m3_ex(
     int32_t M, int32_t N, int32_t K, int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo,
     int32_t sym, float alpha, float beta, float softcap, int32_t act,
     void* scratch_ptr, int64_t scratch_bytes, void* stream_ptr);
+int sm120_einsum_gemm_fp8_e4m3_way(
+    const void* A, const void* B, const void* sa, const void* sb, const void* C, void* O,
+    int32_t M, int32_t N, int32_t K, int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo,
+    int32_t way_id, int32_t split_k_req, float alpha, float beta, float softcap, int32_t act,
+    void* scratch_ptr, int64_t scratch_bytes, void* stream_ptr);
 int sm120_polar_express_bf16(
     const void* g_ptr, void* out_ptr, void* scratch_ptr, int64_t scratch_bytes,
     int32_t rows, int32_t cols, int32_t steps, const void* coeffs_abc, float eps, int32_t use_fp8, void* stream_ptr);
@@ -75,7 +80,9 @@ typedef int (*Sm120Fa4MixedNvfp4Fn)(
 typedef int (*Sm120EinsumMixedNvfp4Fn)(
     const void* A_hi, const void* B_hi, const void* A_fp4, const void* B_fp4,
     const void* sA, const void* sB, void* O,
-    int M, int N, int K_bf16, int K_fp4, float scale, float softcap, int act_kind, void* stream);
+    int M, int N, int K_bf16, int K_fp4, float scale, float softcap, int act_kind,
+    int bm_req, int bn_req, int stages_req, int split_k_req, int exec_flags,
+    void* scratch_ptr, int64_t scratch_bytes, void* stream);
 
 struct Sm120Fa4FnTable {
     Sm120Fa4Bf16Fn fa4_bf16;
@@ -143,6 +150,42 @@ __device__ __forceinline__ float warp_max_f32(float v) {
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, o));
     return v;
+}
+__device__ __forceinline__ float warp_sum_f32(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+    return v;
+}
+__device__ __forceinline__ float block_reduce_sum_512(float v) {
+    v = warp_sum_f32(v);
+    __shared__ float sm[16];
+    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float x = (threadIdx.x < 16) ? sm[threadIdx.x] : 0.0f;
+        x = warp_sum_f32(x);
+        if (threadIdx.x == 0) sm[0] = x;
+    }
+    __syncthreads();
+    return sm[0];
+}
+__device__ __forceinline__ float block_reduce_max_512(float v) {
+    v = warp_max_f32(v);
+    __shared__ float sm[16];
+    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float x = (threadIdx.x < 16) ? sm[threadIdx.x] : 0.0f;
+        x = warp_max_f32(x);
+        if (threadIdx.x == 0) sm[0] = x;
+    }
+    __syncthreads();
+    return sm[0];
+}
+__device__ __forceinline__ uint16_t pack_e4m3x2_graph(float a, float b) {
+    uint16_t out;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(out) : "f"(a), "f"(b));
+    return out;
 }
 __device__ __forceinline__ float gelu_tanh_f32(float x) {
     return 0.5f * x * (1.0f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x)));
@@ -573,6 +616,108 @@ __global__ void sm120_pack_tensor_fp8_quant_kernel(const __nv_bfloat16* __restri
         dst[i] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(__bfloat162float(src[i]) * inv, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
 }
 
+// Single-block fused amax + scale + quant for quant_tensor_fp8 (M <= 16 or rows*K <= 65536).
+// Eliminates cudaMemsetAsync + 2-kernel sync for all prod_mode in {0, 1, 2}, perm, and K_raw <= K.
+__global__ void sm120_pack_tensor_fp8_single_block_kernel(
+    const __nv_bfloat16* __restrict__ src0, const void* __restrict__ src1, const int32_t* __restrict__ perm,
+    uint8_t* __restrict__ dst, float* __restrict__ sc_out,
+    int64_t rows, int64_t K, int64_t K_raw, int32_t flags, float eps) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int32_t prod_mode = flags & 3;
+    const bool need_fused = (prod_mode != 0) || (perm != nullptr) || (K_raw != K);
+    __shared__ float s_inv_rms[256];
+
+    if (prod_mode == 1) {
+        if (rows <= 16) {
+            for (int64_t r = 0; r < rows; ++r) {
+                const __nv_bfloat16* rp = src0 + r * K_raw;
+                float ss = 0.0f;
+                for (int64_t c = tid; c < K_raw; c += 512) {
+                    const float v = __bfloat162float(rp[c]);
+                    ss = fmaf(v, v, ss);
+                }
+                const float tot_ss = block_reduce_sum_512(ss);
+                if (tid == 0) s_inv_rms[r] = rsqrtf(tot_ss / static_cast<float>(K_raw > 0 ? K_raw : 1) + eps);
+            }
+        } else {
+            const int warp = tid >> 5, lane = tid & 31;
+            for (int64_t r = warp; r < rows; r += 16) {
+                const __nv_bfloat16* rp = src0 + r * K_raw;
+                float ss = 0.0f;
+                for (int64_t c = lane; c < K_raw; c += 32) {
+                    const float v = __bfloat162float(rp[c]);
+                    ss = fmaf(v, v, ss);
+                }
+                const float tot_ss = warp_sum_f32(ss);
+                if (lane == 0) s_inv_rms[r] = rsqrtf(tot_ss / static_cast<float>(K_raw > 0 ? K_raw : 1) + eps);
+            }
+        }
+        __syncthreads();
+    }
+
+    float am = 0.0f;
+    if (!need_fused) {
+        const int64_t tot = rows * K;
+        if (((tot & 7) == 0) && ((reinterpret_cast<uintptr_t>(src0) & 15u) == 0)) {
+            const int64_t n8 = tot >> 3;
+            const uint4* sv = reinterpret_cast<const uint4*>(src0);
+            for (int64_t i = tid; i < n8; i += 512) {
+                const uint4 v = sv[i];
+                const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&v);
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const float2 f = __bfloat1622float2(b[q]);
+                    am = fmaxf(am, fmaxf(fabsf(f.x), fabsf(f.y)));
+                }
+            }
+        } else {
+            for (int64_t i = tid; i < tot; i += 512) am = fmaxf(am, fabsf(__bfloat162float(src0[i])));
+        }
+    } else {
+        const int64_t tot_raw = rows * K_raw;
+        for (int64_t idx = tid; idx < tot_raw; idx += 512) {
+            const int64_t r = idx / K_raw, c = idx % K_raw;
+            const float inv_rms = (prod_mode == 1) ? s_inv_rms[r] : 1.0f;
+            am = fmaxf(am, fabsf(eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms)));
+        }
+    }
+
+    const float sc = fmaxf(block_reduce_max_512(am), 1e-8f) / 448.0f;
+    if (tid == 0) *sc_out = sc;
+    const float inv = 1.0f / fmaxf(sc, 1e-12f);
+
+    const int64_t tot = rows * K;
+    if (!need_fused) {
+        if (((tot & 7) == 0) && ((reinterpret_cast<uintptr_t>(src0) & 15u) == 0) && ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0)) {
+            const int64_t n8 = tot >> 3;
+            const uint4* sv = reinterpret_cast<const uint4*>(src0);
+            uint2* dv = reinterpret_cast<uint2*>(dst);
+            for (int64_t i = tid; i < n8; i += 512) {
+                const uint4 v = sv[i];
+                const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&v);
+                const float2 f0 = __bfloat1622float2(b[0]), f1 = __bfloat1622float2(b[1]);
+                const float2 f2 = __bfloat1622float2(b[2]), f3 = __bfloat1622float2(b[3]);
+                const uint16_t p0 = pack_e4m3x2_graph(f0.x * inv, f0.y * inv);
+                const uint16_t p1 = pack_e4m3x2_graph(f1.x * inv, f1.y * inv);
+                const uint16_t p2 = pack_e4m3x2_graph(f2.x * inv, f2.y * inv);
+                const uint16_t p3 = pack_e4m3x2_graph(f3.x * inv, f3.y * inv);
+                dv[i] = make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+                                   static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
+            }
+        } else {
+            for (int64_t i = tid; i < tot; i += 512)
+                dst[i] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(__bfloat162float(src0[i]) * inv, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
+        }
+    } else {
+        for (int64_t idx = tid; idx < tot; idx += 512) {
+            const int64_t r = idx / K, c = idx % K;
+            const float inv_rms = (prod_mode == 1) ? s_inv_rms[r] : 1.0f;
+            const float v = eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms) * inv;
+            dst[idx] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(v, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
+        }
+    }
+}
+
 // ============================================================================
 // Whole-Graph Plan & Native C++ / CUDA-Graph Executor
 // ============================================================================
@@ -595,14 +740,80 @@ struct Sm120GraphPlan {
 inline bool is_valid_graph_op_kind(int32_t k) { return k >= SM120_GRAPH_OP_LINEAR && k <= SM120_GRAPH_OP_EINSUM_MIXED_NVFP4; }
 inline void* get_slot_ptr(const Sm120GraphPlan* p, int32_t s) { return (s >= 0 && s < p->num_slots) ? p->slot_ptrs[s] : nullptr; }
 
-inline int64_t estimate_fp8_splitk_scratch(int32_t M, int32_t N, int32_t K, int32_t sym) {
-    if (sym || M <= 0 || N <= 0 || K < 512) return 0;
-    const int64_t base64 = static_cast<int64_t>((M + 63) / 64) * ((N + 63) / 64);
-    if (base64 >= 170) return 0;
+inline int64_t estimate_fp8_splitk_scratch(
+    int32_t M, int32_t N, int32_t K, int32_t sym,
+    int32_t way_hint, int32_t sk_hint, bool has_hint, bool is_gemv) {
+    if (sym || M <= 0 || N <= 0 || K <= 0) return 0;
     const int64_t out_f32 = static_cast<int64_t>(M) * N * 4;
-    if (out_f32 <= 0 || kMaxFp8SplitKBytes < out_f32 * 2) return 0;
+    if (out_f32 <= 0) return 0;
+    const int32_t bk_way = (is_gemv || way_hint == 6) ? 512 : ((has_hint && way_hint == 3) ? 128 : 64);
+    if ((has_hint || is_gemv) && sk_hint > 1) {
+        const int32_t sk = std::min(sk_hint, std::max(1, (K + bk_way - 1) / bk_way));
+        return (sk > 1) ? align_up_graph(static_cast<int64_t>(sk) * out_f32, kGraphArenaAlign) : 0;
+    }
+    if (is_gemv || M <= 16) {
+        const int64_t base = (N + 7) / 8;
+        if (base >= 340 || K < 1024 || kMaxFp8SplitKBytes < out_f32 * 2) return 0;
+        const int32_t max_sk = static_cast<int32_t>(std::min<int64_t>(16, kMaxFp8SplitKBytes / out_f32));
+        const int32_t sk = std::min(max_sk, std::min(std::max(1, (K + 511) / 512), static_cast<int32_t>((340 + base - 1) / base)));
+        return (sk > 1) ? align_up_graph(static_cast<int64_t>(sk) * out_f32, kGraphArenaAlign) : 0;
+    }
+    if (K < 512 || kMaxFp8SplitKBytes < out_f32 * 2) return 0;
+    const int64_t ctas_128x128 = static_cast<int64_t>((M + 127) / 128) * ((N + 127) / 128);
+    const int64_t ctas_64x128  = static_cast<int64_t>((M + 63) / 64)   * ((N + 127) / 128);
+    const int64_t ctas_128x64  = static_cast<int64_t>((M + 127) / 128) * ((N + 63) / 64);
+    const int64_t ctas_64x64   = static_cast<int64_t>((M + 63) / 64)   * ((N + 63) / 64);
+    int64_t base_ctas = ctas_64x64;
+    if (has_hint && way_hint >= 0 && way_hint <= 5) {
+        if (way_hint == 0) base_ctas = ctas_64x64;
+        else if (way_hint == 1) base_ctas = ctas_128x64;
+        else if (way_hint == 2) base_ctas = ctas_64x128;
+        else if (way_hint == 4) base_ctas = static_cast<int64_t>((M + 63) / 64) * ((N + 255) / 256);
+        else base_ctas = ctas_128x128;
+    } else {
+        if ((M >= 512 && N >= 512 && ctas_128x128 >= 170) || (ctas_64x128 >= 170 && N >= M) || (ctas_128x64 >= 170 && M > N)) return 0;
+        base_ctas = (N >= M && ctas_64x128 >= 32) ? ctas_64x128 : ((M > N && ctas_128x64 >= 32) ? ctas_128x64 : ctas_64x64);
+    }
+    if (base_ctas >= 170) return 0;
     const int32_t max_sk = static_cast<int32_t>(std::min<int64_t>(8, kMaxFp8SplitKBytes / out_f32));
-    const int32_t sk = std::min(max_sk, std::min(std::max(1, (K + 63) / 64), static_cast<int32_t>((340 + base64 - 1) / base64)));
+    const int32_t sk = std::min(max_sk, std::min(std::max(1, (K + bk_way - 1) / bk_way), static_cast<int32_t>((256 + base_ctas - 1) / base_ctas)));
+    return (sk > 1) ? align_up_graph(static_cast<int64_t>(sk) * out_f32, kGraphArenaAlign) : 0;
+}
+
+inline int64_t estimate_mixed_nvfp4_splitk_scratch(
+    int32_t M, int32_t N, int32_t K_bf16, int32_t K_fp4,
+    int32_t bm_req, int32_t bn_req, int32_t sk_req, bool is_gemv) {
+    if (M <= 0 || N <= 0 || (K_bf16 <= 0 && K_fp4 <= 0)) return 0;
+    const int64_t out_f32 = static_cast<int64_t>(M) * N * 4;
+    if (out_f32 <= 0) return 0;
+    if (is_gemv || (M <= 16 && bm_req <= 16)) {
+        const int64_t base = (N + 7) / 8;
+        const int32_t max_k = std::max(1, std::max((K_fp4 + 1023) / 1024, (K_bf16 + 255) / 256));
+        if (base >= 340 || max_k <= 1) return 0;
+        const int32_t want = (sk_req > 1) ? sk_req : static_cast<int32_t>((340 + base - 1) / base);
+        const int32_t sk = std::min(16, std::min(want, max_k));
+        return (sk > 1) ? align_up_graph(static_cast<int64_t>(sk) * out_f32, kGraphArenaAlign) : 0;
+    }
+    const int32_t max_k = std::max(1, std::max((K_fp4 + 127) / 128, (K_bf16 + 31) / 32));
+    if (sk_req > 1) {
+        const int32_t sk = std::min(sk_req, max_k);
+        return (sk > 1) ? align_up_graph(static_cast<int64_t>(sk) * out_f32, kGraphArenaAlign) : 0;
+    }
+    if ((K_fp4 + K_bf16) < 512 || max_k <= 1 || kMaxFp8SplitKBytes < out_f32 * 2) return 0;
+    int32_t bm = 64, bn = 64;
+    if (bm_req > 0 && bn_req > 0) {
+        if (bm_req >= 128 && bn_req >= 128) { bm = 128; bn = 128; }
+        else if (bn_req >= 128) { bm = 64; bn = 128; }
+    } else {
+        const int64_t c128 = static_cast<int64_t>((M + 127) / 128) * ((N + 127) / 128);
+        const int64_t c64_128 = static_cast<int64_t>((M + 63) / 64) * ((N + 127) / 128);
+        if (M >= 512 && N >= 512 && c128 >= 170) { bm = 128; bn = 128; }
+        else if (N >= 128 && (c64_128 >= 32 || (M >= 64 && N >= 512))) { bm = 64; bn = 128; }
+    }
+    const int64_t base_ctas = static_cast<int64_t>((M + bm - 1) / bm) * ((N + bn - 1) / bn);
+    if (base_ctas >= 170) return 0;
+    const int32_t max_sk = static_cast<int32_t>(std::min<int64_t>(8, kMaxFp8SplitKBytes / out_f32));
+    const int32_t sk = std::min(max_sk, std::min(max_k, static_cast<int32_t>((256 + base_ctas - 1) / base_ctas)));
     return (sk > 1) ? align_up_graph(static_cast<int64_t>(sk) * out_f32, kGraphArenaAlign) : 0;
 }
 
@@ -667,13 +878,30 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 }
                 break;
             }
-            case SM120_GRAPH_OP_EINSUM_FP8:
-                rc = sm120_einsum_gemm_fp8_e4m3_ex(
-                    sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.in_slots[3]), sp(op.in_slots[4]), sp(op.out_slots[0]),
-                    static_cast<int32_t>(op.u[1]), static_cast<int32_t>(op.u[2]), static_cast<int32_t>(op.u[3]),
-                    op.u[4], op.u[5], op.u[6], op.u[7], (op.flags >> 2) & 1, (op.f[0] != 0.0f) ? op.f[0] : 1.0f, op.f[1], op.f[2], (op.flags >> 4) & 0xF,
-                    p->scratch_ptr, p->scratch_bytes, st_vp);
+            case SM120_GRAPH_OP_EINSUM_FP8: {
+                const void *A = sp(op.in_slots[0]), *B = sp(op.in_slots[1]), *sa = sp(op.in_slots[2]), *sb = sp(op.in_slots[3]), *C = sp(op.in_slots[4]);
+                void* O = sp(op.out_slots[0]);
+                const int32_t M = static_cast<int32_t>(op.u[1]), N = static_cast<int32_t>(op.u[2]), K = static_cast<int32_t>(op.u[3]);
+                const int64_t lda = op.u[4], ldb = op.u[5], ldo = op.u[7];
+                const int32_t sym = (op.flags >> 2) & 1, act = (op.flags >> 4) & 0xF;
+                const bool has_hint = ((op.flags >> 8) & 1) != 0, is_gemv = ((op.flags >> 13) & 1) != 0;
+                const int32_t way_hint = (op.flags >> 9) & 0xF;
+                const int32_t sk_hint = (has_hint || is_gemv) ? static_cast<int32_t>(op.u[6]) : 0;
+                const int64_t ldc = (has_hint || is_gemv) ? ldo : op.u[6];
+                const float alpha = (op.f[0] != 0.0f) ? op.f[0] : 1.0f;
+                rc = -1;
+                if (!sym && (is_gemv || (has_hint && way_hint == 6)) && M <= 16) {
+                    rc = sm120_einsum_gemm_fp8_e4m3_way(A, B, sa, sb, C, O, M, N, K, lda, ldb, ldc, ldo, 6, sk_hint, alpha, op.f[1], op.f[2], act, p->scratch_ptr, p->scratch_bytes, st_vp);
+                } else if (!sym && has_hint && way_hint >= 0 && way_hint <= 5
+                    && ((reinterpret_cast<uintptr_t>(A) & 15u) == 0) && ((reinterpret_cast<uintptr_t>(B) & 15u) == 0)
+                    && ((lda & 15) == 0) && ((ldb & 15) == 0) && K >= 16) {
+                    rc = sm120_einsum_gemm_fp8_e4m3_way(A, B, sa, sb, C, O, M, N, K, lda, ldb, ldc, ldo, way_hint, sk_hint, alpha, op.f[1], op.f[2], act, p->scratch_ptr, p->scratch_bytes, st_vp);
+                }
+                if (rc < 0) {
+                    rc = sm120_einsum_gemm_fp8_e4m3_ex(A, B, sa, sb, C, O, M, N, K, lda, ldb, ldc, ldo, sym, alpha, op.f[1], op.f[2], act, p->scratch_ptr, p->scratch_bytes, st_vp);
+                }
                 break;
+            }
             case SM120_GRAPH_OP_GATE_UP_ACT: {
                 const void *X = sp(op.in_slots[0]), *Wg = sp(op.in_slots[1]), *Wu = sp(op.in_slots[2]);
                 void *Out = sp(op.out_slots[0]), *UpScr = sp(op.out_slots[1]), *sk_ptr = p->scratch_ptr;
@@ -801,14 +1029,20 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 } else if (pk == 3) {
                     sm120_pack_mixed_bf16_nvfp4_kernel<<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, reinterpret_cast<__nv_bfloat16*>(sp(op.out_slots[0])), reinterpret_cast<uint8_t*>(sp(op.out_slots[1])), reinterpret_cast<uint8_t*>(sp(op.out_slots[2])), rows, K, K_raw, k_bf16, op.flags, eps);
                 } else if (pk == 4) {
-                    float* sc_p = reinterpret_cast<float*>(sp(op.out_slots[1])); cudaMemsetAsync(sc_p, 0, sizeof(float), st);
-                    if (need_fused) {
-                        sm120_pack_tensor_fp8_fused_amax_kernel<<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, sc_p, rows, K_raw, op.flags, eps);
-                        sm120_pack_tensor_fp8_fused_quant_kernel<<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), sc_p, rows, K, K_raw, op.flags, eps);
+                    float* sc_p = reinterpret_cast<float*>(sp(op.out_slots[1]));
+                    uint8_t* dst_p = reinterpret_cast<uint8_t*>(sp(op.out_slots[0]));
+                    if (rows > 0 && K > 0 && (rows <= 16 || rows * K <= 65536) && (prod_mode != 1 || rows <= 256)) {
+                        sm120_pack_tensor_fp8_single_block_kernel<<<1, 512, 0, st>>>(src, src1, perm, dst_p, sc_p, rows, K, K_raw, op.flags, eps);
                     } else {
-                        const int64_t tot = rows * K; const int blks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(512, (tot + 255) / 256)));
-                        sm120_pack_tensor_fp8_amax_kernel<<<blks, 256, 0, st>>>(src, sc_p, tot);
-                        sm120_pack_tensor_fp8_quant_kernel<<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), sc_p, tot);
+                        cudaMemsetAsync(sc_p, 0, sizeof(float), st);
+                        if (need_fused) {
+                            sm120_pack_tensor_fp8_fused_amax_kernel<<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, sc_p, rows, K_raw, op.flags, eps);
+                            sm120_pack_tensor_fp8_fused_quant_kernel<<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, dst_p, sc_p, rows, K, K_raw, op.flags, eps);
+                        } else {
+                            const int64_t tot = rows * K; const int blks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(512, (tot + 255) / 256)));
+                            sm120_pack_tensor_fp8_amax_kernel<<<blks, 256, 0, st>>>(src, sc_p, tot);
+                            sm120_pack_tensor_fp8_quant_kernel<<<blks, 256, 0, st>>>(src, dst_p, sc_p, tot);
+                        }
                     }
                 } else return static_cast<int>(cudaErrorInvalidValue);
                 rc = static_cast<int>(cudaGetLastError());
@@ -838,9 +1072,13 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
             }
             case SM120_GRAPH_OP_EINSUM_MIXED_NVFP4:
                 if (!p->fa4_tbl.einsum_mixed_nvfp4) return static_cast<int>(cudaErrorInvalidValue);
-                rc = p->fa4_tbl.einsum_mixed_nvfp4(sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.in_slots[3]), sp(op.in_slots[4]), sp(op.in_slots[5]),
-                    sp(op.out_slots[0]), static_cast<int>(op.u[0]), static_cast<int>(op.u[1]), static_cast<int>(op.u[2]), static_cast<int>(op.u[3]),
-                    (op.f[0] != 0.0f) ? op.f[0] : 1.0f, op.f[1], static_cast<int>(op.u[4]), st_vp);
+                rc = p->fa4_tbl.einsum_mixed_nvfp4(
+                    sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.in_slots[3]),
+                    sp(op.in_slots[4]), sp(op.in_slots[5]), sp(op.out_slots[0]),
+                    static_cast<int>(op.u[0]), static_cast<int>(op.u[1]), static_cast<int>(op.u[2]), static_cast<int>(op.u[3]),
+                    (op.f[0] != 0.0f) ? op.f[0] : 1.0f, op.f[1], op.flags & 0xF,
+                    static_cast<int>(op.u[4]), static_cast<int>(op.u[5]), static_cast<int>(op.u[7]), static_cast<int>(op.u[6]),
+                    op.flags & 0x80, p->scratch_ptr, p->scratch_bytes, st_vp);
                 break;
             case SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD: {
                 const int32_t nb = static_cast<int32_t>(op.u[0]), blk = static_cast<int32_t>(op.u[1]), h_q = static_cast<int32_t>(op.u[2]), h_kv = static_cast<int32_t>(op.u[3]);
@@ -936,7 +1174,18 @@ void* sm120_graph_create(
             const int64_t gs = std::max(sm120_einsum_gemm_scratch_bytes(1, M, N, K, 0, op.flags & 1, 0), sm120_einsum_gemm_scratch_bytes(1, M, N, K, 0, (op.flags >> 1) & 1, 0));
             need_scr = std::max(need_scr, up_off + gs);
         } else if (op.op_kind == SM120_GRAPH_OP_EINSUM_FP8) {
-            need_scr = std::max(need_scr, estimate_fp8_splitk_scratch(static_cast<int32_t>(op.u[1]), static_cast<int32_t>(op.u[2]), static_cast<int32_t>(op.u[3]), (op.flags >> 2) & 1));
+            const bool has_hint = ((op.flags >> 8) & 1) != 0, is_gemv = ((op.flags >> 13) & 1) != 0;
+            const int32_t way_hint = (op.flags >> 9) & 0xF;
+            const int32_t sk_hint = (has_hint || is_gemv) ? static_cast<int32_t>(op.u[6]) : 0;
+            need_scr = std::max(need_scr, estimate_fp8_splitk_scratch(
+                static_cast<int32_t>(op.u[1]), static_cast<int32_t>(op.u[2]), static_cast<int32_t>(op.u[3]),
+                (op.flags >> 2) & 1, way_hint, sk_hint, has_hint, is_gemv));
+        } else if (op.op_kind == SM120_GRAPH_OP_EINSUM_MIXED_NVFP4) {
+            need_scr = std::max(need_scr, estimate_mixed_nvfp4_splitk_scratch(
+                static_cast<int32_t>(op.u[0]), static_cast<int32_t>(op.u[1]),
+                static_cast<int32_t>(op.u[2]), static_cast<int32_t>(op.u[3]),
+                static_cast<int32_t>(op.u[4]), static_cast<int32_t>(op.u[5]),
+                static_cast<int32_t>(op.u[6]), (op.flags & 0x80) != 0));
         }
     }
     if (slot_alias_base) {

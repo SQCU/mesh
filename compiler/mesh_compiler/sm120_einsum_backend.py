@@ -242,7 +242,7 @@ def _bind_fa4_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
         "sm120_launch_fa4_fp8_full": ([vp] * 7 + [ci] * 4 + [cf, ci, ci, vp], ci),
         "sm120_launch_fa4_i8": ([vp] * 6 + [ci] * 5 + [cip] + [i64p] * 4 + [i64] * 4 + [cf, ci, ci, vp], ci),
         "sm120_launch_fa4_mixed_bf16_nvfp4": ([vp] * 8 + [ci] * 6 + [cf, ci, ci, vp], ci),
-        "sm120_launch_einsum_mixed_bf16_nvfp4": ([vp] * 7 + [ci] * 4 + [cf, cf, ci, vp], ci),
+        "sm120_launch_einsum_mixed_bf16_nvfp4": ([vp] * 7 + [ci] * 4 + [cf, cf] + [ci] * 6 + [vp, i64, vp], ci),
     })
 
 
@@ -543,6 +543,86 @@ _FP8_TMA_WAY_MAP: dict[tuple[int, int, int], int] = {
 _FP8_TMA_PARETO_CACHE: dict[tuple[int, int, int, int, int], tuple[int, int]] = {}
 
 
+def _extract_tile_plan_fields(tp: Any) -> tuple[int, int, int, int, int, str]:
+    sel = getattr(tp, "selected_plan", None) if tp is not None else None
+    if sel is None:
+        return 0, 0, 0, 0, 0, ""
+    return (
+        int(getattr(sel, "bm", 0) or 0),
+        int(getattr(sel, "bn", 0) or 0),
+        int(getattr(sel, "bk", 0) or 0),
+        int(getattr(sel, "stages", 0) or 0),
+        int(getattr(sel, "split_factor", 0) or 0),
+        str(getattr(sel, "exec_mode", "") or "").strip().lower(),
+    )
+
+
+def _estimate_mixed_nvfp4_splitk_scratch(
+    m: int, n: int, k_bf16: int, k_fp4: int, bm: int, bn: int, sk: int, is_gemv: bool,
+) -> int:
+    if m <= 0 or n <= 0 or (k_bf16 <= 0 and k_fp4 <= 0):
+        return 0
+    out_f32 = m * n * 4
+    if is_gemv or (m <= 16 and bm <= 16):
+        base = (n + 7) // 8
+        max_k = max(1, (k_fp4 + 1023) // 1024, (k_bf16 + 255) // 256)
+        if base >= 340 or max_k <= 1:
+            return 0
+        eff_sk = min(16, max_k, sk if sk > 1 else (340 + base - 1) // base)
+        return _align_up(eff_sk * out_f32) if eff_sk > 1 else 0
+    max_k = max(1, (k_fp4 + 127) // 128, (k_bf16 + 31) // 32)
+    if sk > 1:
+        eff_sk = min(sk, max_k)
+        return _align_up(eff_sk * out_f32) if eff_sk > 1 else 0
+    if (k_fp4 + k_bf16) < 512 or max_k <= 1 or (32 << 20) < out_f32 * 2:
+        return 0
+    if bm > 0 and bn > 0:
+        tb_m, tb_n = (128, 128) if (bm >= 128 and bn >= 128) else ((64, 128) if bn >= 128 else (64, 64))
+    else:
+        c128 = ((m + 127) // 128) * ((n + 127) // 128)
+        c64_128 = ((m + 63) // 64) * ((n + 127) // 128)
+        tb_m, tb_n = (128, 128) if (m >= 512 and n >= 512 and c128 >= 170) else ((64, 128) if (n >= 128 and (c64_128 >= 32 or (m >= 64 and n >= 512))) else (64, 64))
+    base = ((m + tb_m - 1) // tb_m) * ((n + tb_n - 1) // tb_n)
+    if base >= 170:
+        return 0
+    eff_sk = min(8, (32 << 20) // out_f32, max_k, (256 + base - 1) // base)
+    return _align_up(eff_sk * out_f32) if eff_sk > 1 else 0
+
+
+def _estimate_fp8_splitk_scratch(
+    m: int, n: int, k: int, sym: int, way_hint: int, sk_hint: int, has_hint: bool, is_gemv: bool,
+) -> int:
+    if sym or m <= 0 or n <= 0 or k <= 0:
+        return 0
+    out_f32 = m * n * 4
+    bk_way = 512 if (is_gemv or way_hint == 6) else (128 if (has_hint and way_hint == 3) else 64)
+    if (has_hint or is_gemv) and sk_hint > 1:
+        eff_sk = min(sk_hint, max(1, (k + bk_way - 1) // bk_way))
+        return _align_up(eff_sk * out_f32) if eff_sk > 1 else 0
+    if is_gemv or m <= 16:
+        base = (n + 7) // 8
+        if base >= 340 or k < 1024 or (32 << 20) < out_f32 * 2:
+            return 0
+        eff_sk = min(16, (32 << 20) // out_f32, max(1, (k + 511) // 512), (340 + base - 1) // base)
+        return _align_up(eff_sk * out_f32) if eff_sk > 1 else 0
+    if k < 512 or (32 << 20) < out_f32 * 2:
+        return 0
+    c128 = ((m + 127) // 128) * ((n + 127) // 128)
+    c64_128 = ((m + 63) // 64) * ((n + 127) // 128)
+    c128_64 = ((m + 127) // 128) * ((n + 63) // 64)
+    c64 = ((m + 63) // 64) * ((n + 63) // 64)
+    if has_hint and 0 <= way_hint <= 5:
+        base = (c64, c128_64, c64_128, c128, ((m + 63) // 64) * ((n + 255) // 256), c128)[way_hint]
+    else:
+        if (m >= 512 and n >= 512 and c128 >= 170) or (c64_128 >= 170 and n >= m) or (c128_64 >= 170 and m > n):
+            return 0
+        base = c64_128 if (n >= m and c64_128 >= 32) else (c128_64 if (m > n and c128_64 >= 32) else c64)
+    if base >= 170:
+        return 0
+    eff_sk = min(8, (32 << 20) // out_f32, max(1, (k + bk_way - 1) // bk_way), (256 + base - 1) // base)
+    return _align_up(eff_sk * out_f32) if eff_sk > 1 else 0
+
+
 def select_fp8_tma_way_sm120(
     ec: EinsumContract,
     ops: ctypes.CDLL,
@@ -565,6 +645,8 @@ def select_fp8_tma_way_sm120(
     allow_measure: bool = True,
 ) -> tuple[int, int]:
     """Select the Pareto-optimal SM120 TMA FP8 way via TileMonoidIR + cached AOT micro-timing."""
+    if int(ec.M) <= 16:
+        return 6, 0
     key = (int(ec.M), int(ec.N), int(ec.K), 1 if (c is not None and beta != 0.0) else 0, 1 if (softcap > 0.0 or act_kind != 0) else 0)
     cached = _FP8_TMA_PARETO_CACHE.get(key)
     if cached is not None:
@@ -580,8 +662,9 @@ def select_fp8_tma_way_sm120(
     can_measure = allow_measure and (not torch.cuda.is_current_stream_capturing())
 
     def _measure_way(plan: ParetoTilePlan) -> float:
-        wid = _FP8_TMA_WAY_MAP.get((plan.bm, plan.bn, plan.bk), -1)
-        if wid < 0:
+        is_gemv_p = str(getattr(plan, "exec_mode", "") or "").strip().lower() == "gemv"
+        wid = 6 if is_gemv_p else _FP8_TMA_WAY_MAP.get((plan.bm, plan.bn, plan.bk), -1)
+        if wid < 0 or (wid == 6 and int(ec.M) > 16):
             return float("inf")
         sa_p = sa.data_ptr() if sa is not None else 0
         sb_p = sb.data_ptr() if sb is not None else 0
@@ -613,7 +696,8 @@ def select_fp8_tma_way_sm120(
         measure_fn=_measure_way if can_measure else None,
     )
     sel = prog.selected_plan
-    wid = _FP8_TMA_WAY_MAP.get((sel.bm, sel.bn, sel.bk), 3) if sel is not None else 3
+    is_gemv_s = sel is not None and str(getattr(sel, "exec_mode", "") or "").strip().lower() == "gemv" and int(ec.M) <= 16
+    wid = 6 if is_gemv_s else (_FP8_TMA_WAY_MAP.get((sel.bm, sel.bn, sel.bk), 3) if sel is not None else 3)
     sk = int(sel.split_factor) if sel is not None else 1
     _FP8_TMA_PARETO_CACHE[key] = (wid, sk)
     return wid, sk
@@ -650,10 +734,13 @@ def run_einsum_contract_sm120(
         assert sa is not None and sb is not None
         fa4 = load_sm120_einsum_lib()
         d_bf16 = int(a_hi.shape[-1]) if a_hi is not None else 0
+        bm, bn, _bk, stages, sk, exec_mode = _extract_tile_plan_fields(getattr(ec, "tile_program", None))
+        exec_flags = 0x80 if (exec_mode == "gemv" or (int(ec.M) <= 16 and exec_mode == "")) else 0
         rc = fa4.sm120_launch_einsum_mixed_bf16_nvfp4(
             a_hi.data_ptr() if a_hi is not None else 0, b_hi.data_ptr() if b_hi is not None else 0,
             a.data_ptr(), b.data_ptr(), sa.data_ptr(), sb.data_ptr(), out.data_ptr(),
-            int(ec.M), int(ec.N), d_bf16, int(a.shape[-1]) * 2, alpha, softcap, act_kind, stream,
+            int(ec.M), int(ec.N), d_bf16, int(a.shape[-1]) * 2, alpha, softcap, act_kind,
+            bm, bn, stages, sk, exec_flags, 0, 0, stream,
         )
         _check_cuda_rc(rc, "sm120_launch_einsum_mixed_bf16_nvfp4")
         return out
@@ -666,6 +753,15 @@ def run_einsum_contract_sm120(
     fp8_dtypes = (torch.uint8, getattr(torch, "float8_e4m3fn", torch.uint8))
 
     if a.dtype in fp8_dtypes or (atom == TensorAtom.FP8_E4M3 and sa is not None and sb is not None):
+        if sym == 0 and int(ec.M) <= 16:
+            rc = ops.sm120_einsum_gemm_fp8_e4m3_way(
+                a.data_ptr(), b.data_ptr(), sa.data_ptr() if sa is not None else 0, sb.data_ptr() if sb is not None else 0,
+                c.data_ptr() if c is not None else 0, out.data_ptr(),
+                int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo, 6, 0,
+                alpha, beta, softcap, act_kind, 0, 0, stream,
+            )
+            _check_cuda_rc(rc, "sm120_einsum_gemm_fp8_e4m3_way")
+            return out
         tma_ok = (
             sym == 0
             and (a.data_ptr() & 15) == 0
@@ -2379,14 +2475,25 @@ class CompiledSM120MeshGraph:
                     if len(nd.inputs) != 6:
                         raise TypeError(f"Node #{idx} einsum_contract({flav}) requires 6 typed inputs, got {len(nd.inputs)}")
                     k_bf16 = sum(int(s.col_extent) for s in ad.strata if s.atom == TensorAtom.BF16)
+                    k_fp4 = int(ec.K) - k_bf16
+                    bm, bn, _bk, stages, sk, exec_mode = _extract_tile_plan_fields(attrs.get("tile_program") or getattr(ec, "tile_program", None))
+                    is_gemv = (exec_mode == "gemv") or (int(ec.M) <= 16 and exec_mode == "")
+                    mix_flags = (act_k & 0xF) | (0x80 if is_gemv else 0)
+                    max_scratch = max(max_scratch, _estimate_mixed_nvfp4_splitk_scratch(int(ec.M), int(ec.N), k_bf16, k_fp4, bm, bn, sk, is_gemv))
                     self._needs_fa4 = True
-                    descs.append(_make_op_desc(SM120_GRAPH_OP_EINSUM_MIXED_NVFP4, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(6)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(ec.M), int(ec.N), k_bf16, int(ec.K) - k_bf16, act_k], f=[alpha, float(ec.epilogue.softcap)]))
+                    descs.append(_make_op_desc(SM120_GRAPH_OP_EINSUM_MIXED_NVFP4, flags=mix_flags, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(6)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(ec.M), int(ec.N), k_bf16, k_fp4, bm, bn, sk, stages], f=[alpha, float(ec.epilogue.softcap)]))
                 elif flav == "8@8_fp8" or (atom == TensorAtom.FP8_E4M3 and len(nd.inputs) >= 4):
                     lda, ldb, ldo = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m), int(ec.stride_b_n if ec.trans_b else ec.stride_b_k), int(ec.stride_o_m)
                     sym = 1 if (ec.sym_upper_mirror or ec.epilogue.sym_upper_mirror) else 0
                     c_fp8 = nd.inputs[4] if len(nd.inputs) > 4 else None
                     beta = float(ec.scale_b) if c_fp8 is not None else 0.0
-                    descs.append(_make_op_desc(SM120_GRAPH_OP_EINSUM_FP8, flags=(sym << 2) | (act_k << 4), in_slots=[_ensure_slot(nd.inputs[k]) for k in range(4)] + [_ensure_slot(c_fp8)], out_slots=[_ensure_slot(nd.outputs[0])], u=[1, int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldo, ldo], f=[alpha, beta, float(ec.epilogue.softcap), 0.0]))
+                    bm, bn, bk, _st, sk_hint, exec_mode = _extract_tile_plan_fields(attrs.get("tile_program") or getattr(ec, "tile_program", None))
+                    is_gemv = (sym == 0) and ((exec_mode == "gemv") or (int(ec.M) <= 16 and exec_mode == ""))
+                    way_hint = 6 if is_gemv else _FP8_TMA_WAY_MAP.get((bm, bn, bk), 7)
+                    has_hint = is_gemv or (0 <= way_hint <= 5)
+                    fp8_flags = (sym << 2) | ((act_k & 0xF) << 4) | ((1 << 8) if has_hint else 0) | ((way_hint & 0xF) << 9) | ((1 << 13) if is_gemv else 0)
+                    max_scratch = max(max_scratch, _estimate_fp8_splitk_scratch(int(ec.M), int(ec.N), int(ec.K), sym, way_hint, sk_hint, has_hint, is_gemv))
+                    descs.append(_make_op_desc(SM120_GRAPH_OP_EINSUM_FP8, flags=fp8_flags, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(4)] + [_ensure_slot(c_fp8)], out_slots=[_ensure_slot(nd.outputs[0])], u=[1, int(ec.M), int(ec.N), int(ec.K), lda, ldb, sk_hint if (has_hint or is_gemv) else ldo, ldo], f=[alpha, beta, float(ec.epilogue.softcap), 0.0]))
                 else:
                     lda, ldb, ldo = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m), int(ec.stride_b_n if ec.trans_b else ec.stride_b_k), int(ec.stride_o_m)
                     c_nm = ec.accum_src if ec.accum_src else (nd.inputs[2] if len(nd.inputs) > 2 else None)

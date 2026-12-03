@@ -1311,12 +1311,14 @@ def _evaluate_candidate_plan(
     alu_tf = max(0.1, node.alu_f32_tflops)
     cap_tgs = max(1, node.total_cus * active_tgs)
     pipe_eff = min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.90
-    occ_eff = min(1.0, 0.78 + 0.11 * min(active_tgs, 2))
+    active_warps = active_tgs * num_subgroups
+    occ_eff = min(1.0, 0.55 + 0.45 * min(1.0, active_warps / max(4.0, cu.max_warps_per_cu * 0.25)))
 
     if prog.kind == "streaming_softmax":
         total_tgs = prog.batch * math.ceil(prog.m / bm) * split_factor
+        cu_util = min(1.0, total_tgs / max(1.0, node.total_cus))
         waves = math.ceil(total_tgs / cap_tgs)
-        wave_eff = total_tgs / max(1.0, waves * cap_tgs)
+        wave_eff = cu_util if total_tgs < node.total_cus else (0.25 + 0.75 * (total_tgs / max(1.0, waves * cap_tgs)))
         meta = dict(prog.metadata)
         dk = int(meta.get("D_k", 128))
         dv = int(meta.get("D_v", 128))
@@ -1325,12 +1327,12 @@ def _evaluate_candidate_plan(
         for sop in stratum_ops or (StratumMmaOp(0, 0, dk, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),):
             flops_s = 2.0 * prog.batch * prog.m * prog.k * sop.col_extent * c_mult
             raw_tf = node.mma_tflops(sop.hw_operand) if sop.mma_spec is not None else alu_tf
-            eff_tf = max(0.1, raw_tf) * pipe_eff * occ_eff * (0.4 + 0.6 * wave_eff) * 0.62
+            eff_tf = max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff * 0.62
             t_qk_us += (flops_s / (eff_tf * 1e12)) * 1e6
         pv_strata = contract_nodes[1].stratum_ops if (len(contract_nodes) > 1 and contract_nodes[1].stratum_ops) else ()
         pv_op = pv_strata[0].hw_operand if pv_strata else HwOperand.BF16
         pv_has_mma = (pv_strata[0].mma_spec is not None) if pv_strata else (cu.mma_for(HwOperand.BF16) is not None)
-        pv_tf = max(0.1, node.mma_tflops(pv_op) if pv_has_mma else alu_tf) * pipe_eff * occ_eff * (0.4 + 0.6 * wave_eff) * 0.62
+        pv_tf = max(0.1, node.mma_tflops(pv_op) if pv_has_mma else alu_tf) * pipe_eff * occ_eff * wave_eff * 0.62
         t_pv_us = (2.0 * prog.batch * prog.m * prog.k * dv * c_mult / (pv_tf * 1e12)) * 1e6
         t_comp_us = t_qk_us + t_pv_us
         q_bpe = _domain_avg_bpe(prog.inputs[0].domain)
@@ -1341,22 +1343,27 @@ def _evaluate_candidate_plan(
         total_bytes = prog.batch * (prog.m * dk * q_bpe + prog.k * dk * k_bpe + prog.k * dv * v_bpe + prog.m * dv * 2.0)
     else:
         total_tgs = prog.batch * math.ceil(prog.m / bm) * math.ceil(prog.n / bn) * split_factor
+        cu_util = min(1.0, total_tgs / max(1.0, node.total_cus))
         waves = math.ceil(total_tgs / cap_tgs)
-        wave_eff = total_tgs / max(1.0, waves * cap_tgs)
+        wave_eff = cu_util if total_tgs < node.total_cus else (0.25 + 0.75 * (total_tgs / max(1.0, waves * cap_tgs)))
         m_eff = prog.m if exec_mode == "gemv" else (math.ceil(prog.m / bm) * bm)
         n_eff = prog.n if exec_mode == "gemv" else (math.ceil(prog.n / bn) * bn)
         t_comp_us = 0.0
         total_ab_bytes = 0.0
         iter_strata = stratum_ops or (StratumMmaOp(0, 0, prog.k, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),)
-        weight_passes = math.ceil(prog.m / bm) if exec_mode == "gemv" else 1
+        tiles_m = math.ceil(prog.m / bm)
+        l2_bytes = float(max(1, node.total_l2_bytes))
+        w_bytes_total = sum(prog.n * int(sop.col_extent) * _ATOM_BPE.get(sop.rhs_atom, 2.0) for sop in iter_strata)
+        l2_hit = min(0.85, l2_bytes / max(1.0, w_bytes_total))
+        eff_w_passes = 1.0 + max(0, tiles_m - 1) * (1.0 - l2_hit)
         for sop in iter_strata:
             ks = int(sop.col_extent)
             bpe_a = _ATOM_BPE.get(sop.lhs_atom, 2.0)
             bpe_b = _ATOM_BPE.get(sop.rhs_atom, 2.0)
-            total_ab_bytes += prog.batch * (prog.m * ks * bpe_a + prog.n * ks * bpe_b * weight_passes)
+            total_ab_bytes += prog.batch * (prog.m * ks * bpe_a + prog.n * ks * bpe_b * eff_w_passes)
             flops_s = 2.0 * prog.batch * m_eff * n_eff * ks
             raw_tf = alu_tf if (exec_mode == "gemv" or sop.mma_spec is None) else node.mma_tflops(sop.hw_operand)
-            eff_tf = max(0.1, raw_tf) * pipe_eff * occ_eff * (0.4 + 0.6 * wave_eff)
+            eff_tf = max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff
             t_s = (flops_s / (eff_tf * 1e12)) * 1e6
             if sop.rhs_atom == TensorAtom.INT4_SYM and exec_mode == "mma":
                 t_unpack = (prog.batch * n_eff * ks * 1.5 / (alu_tf * 1e12)) * 1e6
@@ -1367,7 +1374,8 @@ def _evaluate_candidate_plan(
         ai = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * a_bpe + bn * bk * b_bpe)
         total_bytes = total_ab_bytes + prog.batch * prog.m * prog.n * 2.0
 
-    eff_bw = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency) * (0.35 + 0.65 * min(1.0, total_tgs / max(1.0, node.total_cus)))
+    bw_util = cu_util if total_tgs < node.total_cus else min(1.0, 0.70 + 0.30 * occ_eff)
+    eff_bw = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * bw_util)
     t_mem_us = (total_bytes / (eff_bw * 1e9)) * 1e6
     t_combine_us = (
         (node.launch_alpha_us + (prog.batch * prog.m * prog.n * 4.0 * split_factor) / (eff_bw * 1e9) * 1e6)

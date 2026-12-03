@@ -5200,10 +5200,18 @@ class PassPlanAirLowering:
                     act_k = int(ps.get("act_kind", 1))
                     if _mode_k == "raw" and not has_perm and k_raw == k_p:
                         if pk == "quant_row_i8":
+                            rows_per_tg = 4 if (k_p >= 512 and rows_p >= 4) else 1
                             return AirOpPlan(
-                                kernel=f"air_qrow_i8_{rows_p}x{k_p}",
-                                grid=(rows_p, 1, 1), tg=(32, 1, 1), abi_tag=int(AirAbiTag.GENERIC_AIR),
-                                emitter_spec={"kind": "quant_row_i8", "rows": rows_p, "K": k_p},
+                                kernel=f"air_qrow_i8_{rows_p}x{k_p}_r{rows_per_tg}",
+                                grid=((rows_p + rows_per_tg - 1) // rows_per_tg, 1, 1),
+                                tg=(rows_per_tg * 32, 1, 1),
+                                abi_tag=int(AirAbiTag.GENERIC_AIR),
+                                emitter_spec={
+                                    "kind": "quant_row_i8",
+                                    "rows": rows_p,
+                                    "K": k_p,
+                                    "rows_per_tg": rows_per_tg,
+                                },
                             )
                         return AirOpPlan(
                             kernel=f"air_pmix_{rows_p}x{k_p}_h{k_bf}_q{qb}",
@@ -5265,12 +5273,27 @@ class PassPlanAirLowering:
                 )
             if "einsum_contract" in nd.attrs:
                 from .einsum_ir import TensorAtom
+                from .tile_monoid_ir import compile_tile_monoid_program, lift_einsum_contract_to_tile_ir
 
                 c = nd.attrs["einsum_contract"]
                 ad, bd = c.a_domain, c.b_domain
                 if ad is None or bd is None:
                     raise TypeError(f"Untyped einsum_contract reached Apple AIR lowering: {c!r}")
                 flav = ad.mma_flavor(bd)
+                prog = nd.attrs.get("tile_program")
+                if prog is None or prog.selected_plan is None:
+                    prog = compile_tile_monoid_program(
+                        lift_einsum_contract_to_tile_ir(c),
+                        _node_arch_from_air_cap(cap),
+                    )
+                    nd.attrs["tile_program"] = prog
+                plan = prog.selected_plan
+                assert plan is not None
+                exec_mode = str(plan.exec_mode)
+                bm_mma = max(32, min(int(plan.bm), 64))
+                bn_mma = max(32, min(int(plan.bn), 64))
+                nsg_mma = max(1, (bm_mma // 32) * (bn_mma // 32))
+
                 if flav == "mixed_strata":
                     if len(nd.inputs) != 6 or int(c.total_batch) != 1:
                         raise TypeError(f"mixed_strata einsum requires 6 typed inputs and batch=1, got {len(nd.inputs)}")
@@ -5278,12 +5301,38 @@ class PassPlanAirLowering:
                     k_q = int(c.K) - k_bf16
                     q_bits = 4 if any(s.atom == TensorAtom.INT4_SYM for s in bd.strata) else 8
                     sc_val = float(c.scale_a) * float(c.epilogue.scale)
-                    sig = _hl.blake2b(f"mx:{c.M}x{c.N}x{k_bf16}+{k_q}:q{q_bits}:{sc_val}".encode("utf-8"), digest_size=6).hexdigest()
-                    kn = f"air_mx_{c.M}x{c.N}_h{k_bf16}_q{k_q}_b{q_bits}_{sig}"
+                    if exec_mode == "gemv":
+                        m_tile = min(int(c.M), max(1, int(plan.bm)))
+                        sig = _hl.blake2b(
+                            f"gmx:{c.M}x{c.N}x{k_bf16}+{k_q}:q{q_bits}:mt{m_tile}:{sc_val}".encode("utf-8"),
+                            digest_size=6,
+                        ).hexdigest()
+                        kn = f"air_gemv_mx_{c.M}x{c.N}_mt{m_tile}_h{k_bf16}_q{k_q}_b{q_bits}_{sig}"
+                        return AirOpPlan(
+                            kernel=kn,
+                            grid=((int(c.N) + 3) // 4, (int(c.M) + m_tile - 1) // m_tile, 1),
+                            tg=(128, 1, 1),
+                            abi_tag=int(AirAbiTag.GENERIC_AIR),
+                            emitter_spec={
+                                "kind": "gemv_mixed_stratum_air",
+                                "M": int(c.M),
+                                "N": int(c.N),
+                                "K_bf16": k_bf16,
+                                "K_q": k_q,
+                                "q_bits": q_bits,
+                                "scale": sc_val,
+                                "m_tile": m_tile,
+                            },
+                        )
+                    sig = _hl.blake2b(
+                        f"mx:{c.M}x{c.N}x{k_bf16}+{k_q}:q{q_bits}:{bm_mma}x{bn_mma}:{nsg_mma}:{sc_val}".encode("utf-8"),
+                        digest_size=6,
+                    ).hexdigest()
+                    kn = f"air_mx_{bm_mma}x{bn_mma}_{c.M}x{c.N}_h{k_bf16}_q{k_q}_b{q_bits}_{sig}"
                     return AirOpPlan(
                         kernel=kn,
-                        grid=((int(c.M) + 63) // 64, (int(c.N) + 63) // 64, 1),
-                        tg=(128, 1, 1),
+                        grid=((int(c.M) + bm_mma - 1) // bm_mma, (int(c.N) + bn_mma - 1) // bn_mma, 1),
+                        tg=(nsg_mma * 32, 1, 1),
                         abi_tag=int(AirAbiTag.GENERIC_AIR),
                         emitter_spec={
                             "kind": "mixed_stratum_air",
@@ -5293,27 +5342,45 @@ class PassPlanAirLowering:
                             "K_q": k_q,
                             "q_bits": q_bits,
                             "scale": sc_val,
+                            "BM": bm_mma,
+                            "BN": bn_mma,
+                            "nsg": nsg_mma,
                         },
                     )
                 if flav == "8@8_i8":
                     if len(nd.inputs) != 4 or int(c.total_batch) != 1:
                         raise TypeError(f"8@8_i8 einsum requires 4 typed inputs and batch=1, got {len(nd.inputs)}")
-                    bm, bn, nsg = cap.select_tile("i8", int(c.M), int(c.N))
-                    pred = (int(c.M) % bm) != 0 or (int(c.N) % bn) != 0
+                    if exec_mode == "gemv":
+                        m_tile = min(int(c.M), max(1, int(plan.bm)))
+                        kn = f"air_gemv_i8_{c.M}x{c.N}x{c.K}_mt{m_tile}"
+                        return AirOpPlan(
+                            kernel=kn,
+                            grid=((int(c.N) + 3) // 4, (int(c.M) + m_tile - 1) // m_tile, 1),
+                            tg=(128, 1, 1),
+                            abi_tag=int(AirAbiTag.GENERIC_AIR),
+                            emitter_spec={
+                                "kind": "gemv_i8_row_air",
+                                "M": int(c.M),
+                                "N": int(c.N),
+                                "K": int(c.K),
+                                "m_tile": m_tile,
+                            },
+                        )
+                    pred = (int(c.M) % bm_mma) != 0 or (int(c.N) % bn_mma) != 0
                     m_sfx = f"_m{c.M}" if pred else ""
-                    kn = f"air_ein_i8_{bm}x{bn}_k{c.K}_n{c.N}{m_sfx}"
+                    kn = f"air_ein_i8_{bm_mma}x{bn_mma}_k{c.K}_n{c.N}{m_sfx}"
                     return AirOpPlan(
                         kernel=kn,
-                        grid=((int(c.M) + bm - 1) // bm, (int(c.N) + bn - 1) // bn, 1),
-                        tg=(nsg * 32, 1, 1),
+                        grid=((int(c.M) + bm_mma - 1) // bm_mma, (int(c.N) + bn_mma - 1) // bn_mma, 1),
+                        tg=(nsg_mma * 32, 1, 1),
                         abi_tag=int(AirAbiTag.GENERIC_AIR),
                         emitter_spec={
                             "kind": "gemm_i8_fullk",
                             "K": int(c.K),
                             "N": int(c.N),
-                            "BM": bm,
-                            "BN": bn,
-                            "nsg": nsg,
+                            "BM": bm_mma,
+                            "BN": bn_mma,
+                            "nsg": nsg_mma,
                             "b_is_i4": False,
                             "accum_out": False,
                             "M_exact": int(c.M) if pred else None,
@@ -5322,15 +5389,44 @@ class PassPlanAirLowering:
                     )
                 if flav != "16@16_bf16":
                     raise TypeError(f"Unsupported Apple AIR einsum_contract domain flavor={flav!r}")
-                bm, bn, nsg = cap.select_tile("bf16", int(c.M), int(c.N))
-                sig = _hl.blake2b(f"{c!r}:{bm}:{bn}:{nsg}".encode("utf-8"), digest_size=6).hexdigest()
+                can_gemv_bf16 = (
+                    exec_mode == "gemv"
+                    and int(c.total_batch) == 1
+                    and bool(c.trans_b)
+                    and not bool(c.trans_a)
+                    and int(c.stride_a_k) == 1
+                    and int(c.stride_b_k) == 1
+                    and int(c.stride_o_n) == 1
+                    and c.epilogue.kind == "none"
+                    and (int(c.K) % 64) == 0
+                )
+                if can_gemv_bf16:
+                    m_tile = min(int(c.M), max(1, int(plan.bm)))
+                    sc_val = float(c.scale_a) * float(c.epilogue.scale)
+                    sig = _hl.blake2b(f"gbf16:{c.M}x{c.N}x{c.K}:mt{m_tile}:{sc_val}".encode("utf-8"), digest_size=6).hexdigest()
+                    kn = f"air_gemv_bf16_{c.M}x{c.N}x{c.K}_mt{m_tile}_{sig}"
+                    return AirOpPlan(
+                        kernel=kn,
+                        grid=((int(c.N) + 3) // 4, (int(c.M) + m_tile - 1) // m_tile, 1),
+                        tg=(128, 1, 1),
+                        abi_tag=int(AirAbiTag.GENERIC_AIR),
+                        emitter_spec={
+                            "kind": "gemv_bf16_row_air",
+                            "M": int(c.M),
+                            "N": int(c.N),
+                            "K": int(c.K),
+                            "scale": sc_val,
+                            "m_tile": m_tile,
+                        },
+                    )
+                sig = _hl.blake2b(f"{c!r}:{bm_mma}:{bn_mma}:{nsg_mma}".encode("utf-8"), digest_size=6).hexdigest()
                 kn = f"air_ein_{c.M}x{c.N}x{c.K}_{sig}"
                 return AirOpPlan(
                     kernel=kn,
-                    grid=((int(c.M) + bm - 1) // bm, (int(c.N) + bn - 1) // bn, int(c.total_batch)),
-                    tg=(nsg * 32, 1, 1),
+                    grid=((int(c.M) + bm_mma - 1) // bm_mma, (int(c.N) + bn_mma - 1) // bn_mma, int(c.total_batch)),
+                    tg=(nsg_mma * 32, 1, 1),
                     abi_tag=int(AirAbiTag.GENERIC_AIR),
-                    emitter_spec={"kind": "einsum_contract_bf16", "contract": c, "BM": bm, "BN": bn, "nsg": nsg},
+                    emitter_spec={"kind": "einsum_contract_bf16", "contract": c, "BM": bm_mma, "BN": bn_mma, "nsg": nsg_mma},
                 )
             return None
 
@@ -6258,7 +6354,7 @@ class PassSynthesizeBlockSplitDomains:
                     qd, kd, vd = sc.q_domain, sc.k_domain, sc.v_domain
                 sched = select_streaming_softmax_schedule(
                     sc, target=target, abi_version=abi_ver, min_snr_db=op_snr,
-                    q_domain=qd, k_domain=kd, v_domain=vd,
+                    q_domain=qd, k_domain=kd, v_domain=vd, node_arch=self.node_arch,
                 )
                 node.attrs["streaming_softmax"] = _dc_replace(sc, q_domain=qd, k_domain=kd, v_domain=vd, schedule=sched)
                 flav = qd.mma_flavor(kd)
@@ -6595,18 +6691,30 @@ class PassSolveHardwareSchedule:
         )
 
     def run(self, graph: MeshIRGraph) -> int:
+        from .tile_monoid_ir import (
+            compile_tile_monoid_program,
+            lift_einsum_contract_to_tile_ir,
+            lift_streaming_softmax_to_tile_ir,
+        )
+
         PassSelectExecCodomain(node_arch=self.arch).run(graph)
         PassTileAlgebraify(self.algebra).run(graph)
         scheduled = 0
         for nd in graph.nodes:
             k = int(nd.kind)
-            if k == MG_OP_AIR_KERNEL and "streaming_softmax" in nd.attrs:
+            if k == MG_OP_AIR_KERNEL and "einsum_contract" in nd.attrs:
+                c = nd.attrs["einsum_contract"]
+                prog = compile_tile_monoid_program(lift_einsum_contract_to_tile_ir(c), self.arch)
+                nd.attrs["tile_program"] = prog
+                nd.attrs["split_k"] = int(prog.fold.split_factor)
+                nd.attrs["split_kv"] = 1
+                nd.attrs["k_padded"] = int(prog.k)
+                scheduled += 1
+            elif k == MG_OP_AIR_KERNEL and "streaming_softmax" in nd.attrs:
                 sc = nd.attrs["streaming_softmax"]
-                bq = 64
-                base_ctas = max(1, int(sc.total_batch)) * max(1, (int(sc.Q_len) + bq - 1) // bq)
-                eff_kv = min(int(sc.KV_len), int(sc.window_size)) if int(sc.window_size) > 0 else int(sc.KV_len)
-                skv = self._derive_split_k(self.arch, base_ctas=base_ctas, seq_len=eff_kv, tile_k=128, max_splits=16, target_waves=2) if (int(sc.Q_len) <= 256 or base_ctas < self.arch.total_cus) else 1
-                nd.attrs["split_kv"] = skv
+                prog = compile_tile_monoid_program(lift_streaming_softmax_to_tile_ir(sc), self.arch)
+                nd.attrs["tile_program"] = prog
+                nd.attrs["split_kv"] = int(prog.fold.split_factor)
                 nd.attrs["split_k"] = 1
                 nd.attrs["k_padded"] = ((int(sc.D_k) + 63) // 64) * 64 if (int(sc.D_k) % 64) != 0 else int(sc.D_k)
                 scheduled += 1
@@ -6628,6 +6736,17 @@ class PassSolveHardwareSchedule:
                 scheduled += 1
         graph.pass_log.append(f"PassSolveHardwareSchedule(arch={self.arch.sku_id},scheduled={scheduled})")
         return scheduled
+
+
+def _node_arch_from_air_cap(cap: Any) -> NodeArch:
+    if cap is None:
+        return M5_ULTRA_NODE
+    sil = str(getattr(cap, "apple_silicon_capability", "") or getattr(cap, "key", "")).lower()
+    if "m4" in sil or int(getattr(cap, "abi_version", 2)) < 2:
+        return M4_PRO_NODE
+    if "m5_max" in sil:
+        return M5_MAX_NODE
+    return M5_ULTRA_NODE
 
 
 def _resolve_node_arch_for_schedule(

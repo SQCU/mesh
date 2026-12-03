@@ -7537,7 +7537,7 @@ def compile_fx_to_metal(
     shared_buffers: dict[str, tuple[CompiledFXMetal, str]] | None = None,
     weight_loader: Any | None = None,
     lib_path: str | pathlib.Path | None = None,
-    hardware: str = "m5_ultra",
+    hardware: str | None = None,
     node_arch: Any = None,
     enable_transient_heap: bool = True,
     enable_auto_residual_carry: bool = False,
@@ -7554,6 +7554,15 @@ def compile_fx_to_metal(
     min_snr_db: float = 28.0,
 ) -> CompiledFXMetal:
     """Compile a torch.export.ExportedProgram end-to-end into ONE single native Metal command buffer."""
+    if hardware is None and node_arch is None:
+        from .air_target import resolve_air_capability
+        from .numerics_ir import _node_arch_from_air_cap
+
+        det_cap = resolve_air_capability()
+        node_arch = _node_arch_from_air_cap(det_cap)
+        hardware = node_arch.sku_id
+    elif hardware is None:
+        hardware = getattr(node_arch, "sku_id", None) or (node_arch if isinstance(node_arch, str) else "m5_ultra")
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
     if cluster_plan_bundle_path is not None:
         try:
