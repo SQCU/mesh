@@ -1734,12 +1734,21 @@ reduce:
         N: int,
         *,
         accum_out: bool = False,
+        sparse_k: int = 0,
+        sparse_dt: int = 1,
     ) -> AirKernelSpec:
+        kind = "gemm_bf16_db64_sp" if sparse_k > 0 else "gemm_bf16_db64"
         if name in self._seen:
-            return AirKernelSpec(name, "gemm_bf16_db64", 128)
+            return AirKernelSpec(name, kind, 128)
         if K % 128 != 0 or N % 64 != 0 or atom not in (1, 2, 3):
             raise ValueError(f"bf16_db64 requires K%128==0, N%64==0, atom in 1..3")
         kb_total = K // 64
+        rec_bytes = sparse_k * 3
+        sp_val_ty = "half" if sparse_dt == 1 else "bfloat"
+        sp_val_align = 2 if (rec_bytes % 2) == 0 else 1
+        wm_arg = ', i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %WM' if sparse_k > 0 else ""
+        prolog_pred = f"p0_r1_sp{sparse_k - 1}_n" if sparse_k > 0 else "prolog"
+        cont_pred = f"u0_r1_sp{sparse_k - 1}_n" if sparse_k > 0 else "kloop_cont"
         dt_f32 = self.cap.dtype_codes["f32"]
         dt_bf16 = self.cap.dtype_codes["bf16"]
         tc_bf16 = self.cap.tensor_dtype_codes["bf16"]
@@ -1872,6 +1881,36 @@ reduce:
                             f"  %{p}_dp{g} = getelementptr inbounds <4 x bfloat>, <4 x bfloat> addrspace(3)* %{p}_dst4, i64 {g}\n"
                             f"  store <4 x bfloat> %{p}_bv{g}3, <4 x bfloat> addrspace(3)* %{p}_dp{g}, align 8\n"
                         )
+                if sparse_k > 0:
+                    out.append(f"  %{p}_mbase = mul nuw i64 %{p}_blk, {rec_bytes}\n")
+                    for s in range(sparse_k):
+                        ps = f"{p}_sp{s}"
+                        voff = sparse_k + s * 2
+                        out.append(
+                            f"  %{ps}_io = add nuw i64 %{p}_mbase, {s}\n"
+                            f"  %{ps}_ip = getelementptr inbounds i8, i8 addrspace(1)* %WM, i64 %{ps}_io\n"
+                            f"  %{ps}_ib = load i8, i8 addrspace(1)* %{ps}_ip, align 1\n"
+                            f"  %{ps}_i32 = zext i8 %{ps}_ib to i32\n"
+                            f"  %{ps}_grp = lshr i32 %{ps}_i32, 4\n"
+                            f"  %{ps}_own = icmp eq i32 %{ps}_grp, %sub\n"
+                            f"  br i1 %{ps}_own, label %{ps}_w, label %{ps}_n\n"
+                            f"{ps}_w:\n"
+                            f"  %{ps}_vo = add nuw i64 %{p}_mbase, {voff}\n"
+                            f"  %{ps}_vp8 = getelementptr inbounds i8, i8 addrspace(1)* %WM, i64 %{ps}_vo\n"
+                            f"  %{ps}_vp = bitcast i8 addrspace(1)* %{ps}_vp8 to {sp_val_ty} addrspace(1)*\n"
+                            f"  %{ps}_vv = load {sp_val_ty}, {sp_val_ty} addrspace(1)* %{ps}_vp, align {sp_val_align}\n"
+                            f"  %{ps}_vf = fpext {sp_val_ty} %{ps}_vv to float\n"
+                            f"  %{ps}_si = or i32 %{p}_r_off, %{ps}_i32\n"
+                            f"  %{ps}_si64 = zext i32 %{ps}_si to i64\n"
+                            f"  %{ps}_smp = getelementptr inbounds [4096 x bfloat], [4096 x bfloat] addrspace(3)* {buf_sym}, i64 0, i64 %{ps}_si64\n"
+                            f"  %{ps}_ob = load bfloat, bfloat addrspace(3)* %{ps}_smp, align 2\n"
+                            f"  %{ps}_of = fpext bfloat %{ps}_ob to float\n"
+                            f"  %{ps}_nf = fadd fast float %{ps}_of, %{ps}_vf\n"
+                            f"  %{ps}_nb = fptrunc float %{ps}_nf to bfloat\n"
+                            f"  store bfloat %{ps}_nb, bfloat addrspace(3)* %{ps}_smp, align 2\n"
+                            f"  br label %{ps}_n\n"
+                            f"{ps}_n:\n"
+                        )
             return "\n".join(out)
 
         tY_init = f"""
@@ -1933,7 +1972,7 @@ define internal i64 {sz_d}() local_unnamed_addr #2 {{
   ret i64 %r
 }}
 
-define void @{name}(bfloat addrspace(1)* noundef "air-buffer-no-alias" %X, i8 addrspace(1)* noundef "air-buffer-no-alias" %W, half addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SW, bfloat addrspace(1)* noundef "air-buffer-no-alias" %Y, i32 noundef %tid, <2 x i32> noundef %group) local_unnamed_addr #0 {{
+define void @{name}(bfloat addrspace(1)* noundef "air-buffer-no-alias" %X, i8 addrspace(1)* noundef "air-buffer-no-alias" %W, half addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SW, bfloat addrspace(1)* noundef "air-buffer-no-alias" %Y{wm_arg}, i32 noundef %tid, <2 x i32> noundef %group) local_unnamed_addr #0 {{
 entry:
   %extA = alloca [2 x i32], align 4
   %strA = alloca [2 x i32], align 4
@@ -2056,7 +2095,7 @@ prolog:
   br label %kloop
 
 kloop:
-  %kb = phi i32 [ 0, %prolog ], [ %kb2, %kloop_cont ]
+  %kb = phi i32 [ 0, %{prolog_pred} ], [ %kb2, %{cont_pred} ]
   %k_off0 = shl nuw i32 %kb, 6
   store i32 %k_off0, i32* %sl_o0, align 4
   call void @air.slice_private_tensor_private_tensor.s.i32(%struct._tensor_t* nocapture nonnull writeonly %tA_sl, %struct._tensor_t* nocapture nonnull readonly %tA, i16 2, i8* nocapture nonnull readonly %sl_op, i8* nocapture nonnull readonly %sl_ep) #10
@@ -2109,7 +2148,7 @@ do_store:
   ret void
 }}
 """
-        return self._register(AirKernelSpec(name, "gemm_bf16_db64", 128), ir)
+        return self._register(AirKernelSpec(name, kind, 128), ir)
 
     # ------------------------------------------------------------------
     # 5. Fused 1-pass RMSNorm + FWHT64 + INT8 Quantize (runtime eps)
@@ -3706,6 +3745,10 @@ define linkonce_odr hidden i64 @mesh_tensor_size() local_unnamed_addr #2 {{
                 "void (bfloat addrspace(1)*, i8 addrspace(1)*, half addrspace(1)*, bfloat addrspace(1)*, float addrspace(2)*, i32, <2 x i32>)*",
                 "!125",
             ),
+            "gemm_bf16_db64_sp": (
+                "void (bfloat addrspace(1)*, i8 addrspace(1)*, half addrspace(1)*, bfloat addrspace(1)*, i8 addrspace(1)*, i32, <2 x i32>)*",
+                "!129",
+            ),
             "sel2_bf16": (
                 "void (bfloat addrspace(1)*, i8 addrspace(1)*, bfloat addrspace(1)*, i32, <2 x i32>)*",
                 "!126",
@@ -3890,6 +3933,9 @@ attributes #15 = {{ convergent nounwind willreturn }}
 !128 = !{{!258, !211, !240, !226, !259}}
 !258 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"T"}}
 !259 = !{{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}}
+
+!129 = !{{!210, !201, !214, !215, !260, !205, !206}}
+!260 = !{{i32 4, !"air.buffer", !"air.location_index", i32 4, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"WM"}}
 """ + "\n".join(k_meta_defs) + "\n"
 
         bodies = "".join(self._bodies)
@@ -4018,6 +4064,7 @@ def lower_mesh_ir_to_air(
         elif sk == "gemm_bf16_db64":
             mb.add_bf16_db64_fc64_gemm(
                 kernel_name, spec["atom"], spec["K"], spec["N"], accum_out=spec["accum_out"],
+                sparse_k=spec.get("sparse_k", 0), sparse_dt=spec.get("sparse_dt", 1),
             )
         elif sk == "gemv_i8":
             mb.add_gemv_i8(

@@ -4531,6 +4531,7 @@ class AirAbiTag(IntEnum):
     GEMM_I8_SC = 14
     GEMM_BF16_SC = 15
     GEMM_DB64_SC = 16
+    GEMM_DB64_SP = 17
 
 
 class AirWeightTransform(IntEnum):
@@ -4791,17 +4792,27 @@ class PassPlanAirLowering:
                         post_emitter_spec=post_spec,
                     )
                 if (M % 64) == 0 and (N % 64) == 0 and (K % 128) == 0 and not has_sc:
+                    if has_sparse:
+                        kn = f"{air_bf16_db64_kernel_name(int(cd.atom), K, N, accum_out)}_s{cd.sparse_k}_dt{int(cd.sparse_dt)}"
+                        return AirOpPlan(
+                            kernel=kn,
+                            grid=(M // 64, N // 64, 1),
+                            tg=(128, 1, 1),
+                            abi_tag=int(AirAbiTag.GEMM_DB64_SP),
+                            emitter_spec={
+                                "kind": "gemm_bf16_db64", "atom": int(cd.atom), "K": K, "N": N,
+                                "accum_out": accum_out, "sparse_k": int(cd.sparse_k), "sparse_dt": int(cd.sparse_dt),
+                            },
+                        )
                     kn = air_bf16_db64_kernel_name(int(cd.atom), K, N, accum_out)
                     return AirOpPlan(
                         kernel=kn,
                         grid=(M // 64, N // 64, 1),
                         tg=(128, 1, 1),
                         abi_tag=int(AirAbiTag.GEMM_DB64),
-                        post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
                         emitter_spec={
                             "kind": "gemm_bf16_db64", "atom": int(cd.atom), "K": K, "N": N, "accum_out": accum_out,
                         },
-                        post_emitter_spec=post_spec,
                     )
             return None
 

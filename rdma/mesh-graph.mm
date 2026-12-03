@@ -4677,8 +4677,10 @@ static bool try_encode_op_air_plan(mesh_graph *g, id<MTLComputeCommandEncoder> e
     }
     case 3u:   // GEMM_DB64
     case 16u:  // GEMM_DB64_SC
+    case 17u:  // GEMM_DB64_SP (inline lockstep-lane SEL2!)
     {
       if (op.in[0] < 0 || op.in[1] < 0 || op.in[2] < 0 || op.out[0] < 0) return false;
+      if (abi == 17u && op.in[3] < 0) return false;
       const BufSlot &bx = g->bufs[op.in[0]];
       const BufSlot &bw = g->bufs[op.in[1]];
       const BufSlot &bs = g->bufs[op.in[2]];
@@ -4691,6 +4693,9 @@ static bool try_encode_op_air_plan(mesh_graph *g, id<MTLComputeCommandEncoder> e
       if (abi == 16u) {
         const float sc = op.f[0];
         [enc setBytes:&sc length:sizeof(sc) atIndex:4];
+      } else if (abi == 17u) {
+        const BufSlot &bm = g->bufs[op.in[3]];
+        [enc setBuffer:bm.mtl offset:bm.off atIndex:4];
       }
       [enc dispatchThreadgroups:MTLSizeMake(plan.gx, plan.gy, plan.gz)
           threadsPerThreadgroup:MTLSizeMake(plan.tx, plan.ty, plan.tz)];
