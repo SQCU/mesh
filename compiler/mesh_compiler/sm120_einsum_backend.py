@@ -2191,7 +2191,7 @@ class CompiledSM120EinsumGraph:
                 ec_g = EinsumContract(
                     equation="mk,nk->mn" if du.trans_b_g else "mk,kn->mn",
                     M=int(du.M), N=int(du.N), K=int(du.K),
-                    batch_dims=(), total_batch=1,
+                    batch_dims=(),
                     trans_a=False, trans_b=bool(du.trans_b_g),
                     stride_a_m=int(du.stride_x_m), stride_a_k=int(du.stride_x_k),
                     stride_b_k=int(du.stride_wg_k), stride_b_n=int(du.stride_wg_n),
@@ -2204,7 +2204,7 @@ class CompiledSM120EinsumGraph:
                 ec_u = EinsumContract(
                     equation="mk,nk->mn" if du.trans_b_u else "mk,kn->mn",
                     M=int(du.M), N=int(du.N), K=int(du.K),
-                    batch_dims=(), total_batch=1,
+                    batch_dims=(),
                     trans_a=False, trans_b=bool(du.trans_b_u),
                     stride_a_m=int(du.stride_x_m), stride_a_k=int(du.stride_x_k),
                     stride_b_k=int(du.stride_wu_k), stride_b_n=int(du.stride_wu_n),
@@ -2238,7 +2238,7 @@ class CompiledSM120EinsumGraph:
                 out_2d = self._alloc_out(out_nm, (M, N), torch.bfloat16, dev)
                 ec_lin = EinsumContract(
                     equation="mk,nk->mn",
-                    M=M, N=N, K=K, batch_dims=(), total_batch=1,
+                    M=M, N=N, K=K, batch_dims=(),
                     trans_a=False, trans_b=True,
                     stride_a_m=K, stride_a_k=1, stride_b_k=1, stride_b_n=K,
                     stride_o_m=N, stride_o_n=1,
