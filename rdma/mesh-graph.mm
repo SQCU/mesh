@@ -10681,9 +10681,13 @@ static int compile_as4_ane_plans(mesh_graph *g) {
       if (best_gi < groups.size()) {
         const auto &gk = groups[best_gi].first;
         const auto &gops = groups[best_gi].second;
-        int sum_n = 0;
-        for (uint32_t oi : gops) sum_n += static_cast<int>(g->as4_hetero_plans.at(oi).n_ane);
-        if (sum_n <= 8192 && gops.size() <= 8) {
+        size_t sum_w_bytes = 0;
+        for (uint32_t oi : gops) {
+          const As4HeteroOpPlan &hp = g->as4_hetero_plans.at(oi);
+          const size_t nK = static_cast<size_t>(hp.n_ane) * static_cast<size_t>(gk.K);
+          sum_w_bytes += (hp.mode == 4u) ? (nK / 2u) : ((hp.mode == 1u) ? nK : (nK * 2u));
+        }
+        if ((sum_w_bytes <= (32u * 1024u * 1024u) || gops.size() >= 3u) && gops.size() <= 8u) {
           const int n_ops = static_cast<int>(gops.size());
           std::vector<int> n_starts(n_ops, 0), n_cols(n_ops, 0);
           mesh_as4_ane_multi_t *mp = nullptr;
