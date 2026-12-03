@@ -151,12 +151,13 @@ MG_OP_MOE_GROUPED_WCODEC_BWD = 112
 MG_OP_LM_HEAD_CE_BWD = 113
 MG_OP_VOCAB_GRAD_TOP1 = 114
 
-# Factorized speculative draft AOT ops (115..119, matching rdma/mesh-graph.h)
+# Factorized speculative draft AOT ops (115..120, matching rdma/mesh-graph.h)
 MG_OP_DRAFT_GATHER_GQA_FWD = 115
 MG_OP_DRAFT_GATHER_GQA_BWD = 116
 MG_OP_LM_HEAD_TOPK_CE_BWD = 117
 MG_OP_DRAFT_GATHER_GQA_BWD_CTX = 118
 MG_OP_OPT_ADAMW = 119
+MG_OP_OPT_MUON_NS = 120
 
 # Split Primal/Adjoint KV-Cache & On-Policy Boltzmann Vocab Sampling ops (120..123)
 MG_OP_INKLING2_SPLIT_ATTN_FWD = 120

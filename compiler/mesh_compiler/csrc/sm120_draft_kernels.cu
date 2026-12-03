@@ -18,6 +18,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "sm120_newton_schulz.cuh"
+
 namespace {
 
 constexpr int kMaskParallel = 0;
@@ -4023,6 +4025,82 @@ int sm120_fused_adamw_multi_bf16(
         }
     }
     return static_cast<int>(cudaGetLastError());
+}
+
+// ============================================================================
+// 5. SM120 502-TF FP16-MMA NEWTON-SCHULZ / POLAR EXPRESS MUON (MG_OP_OPT_MUON_NS = 120)
+// ============================================================================
+
+int64_t sm120_muon_ns_scratch_bytes(int32_t M_max, int32_t N_max) {
+    return sm120_ns::scratch_bytes(M_max, N_max);
+}
+
+int sm120_polar_express_bf16(
+    const void* g_ptr,
+    void* out_ptr,
+    void* scratch_ptr,
+    int64_t scratch_bytes,
+    int32_t rows,
+    int32_t cols,
+    int32_t steps,
+    const float* coeffs_abc,
+    float eps,
+    void* stream_ptr) {
+    const cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    return static_cast<int>(sm120_ns::launch_polar_express_bf16(
+        reinterpret_cast<const __nv_bfloat16*>(g_ptr),
+        reinterpret_cast<__nv_bfloat16*>(out_ptr),
+        scratch_ptr,
+        scratch_bytes,
+        rows,
+        cols,
+        steps,
+        coeffs_abc,
+        eps,
+        stream));
+}
+
+int sm120_fused_muon_ns_step_bf16(
+    void* param_ptr,
+    void* grad_ptr,
+    void* buf_ptr,
+    const void* grad_norm_sq_ptr,
+    void* scratch_ptr,
+    int64_t scratch_bytes,
+    int32_t rows,
+    int32_t cols,
+    int32_t steps,
+    const float* coeffs_abc,
+    float lr,
+    float momentum,
+    float weight_decay,
+    float rms_scale,
+    float max_grad_norm,
+    float eps,
+    int32_t nesterov,
+    int32_t zero_grad_after,
+    void* stream_ptr) {
+    const cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    return static_cast<int>(sm120_ns::launch_fused_muon_ns_step_bf16(
+        reinterpret_cast<__nv_bfloat16*>(param_ptr),
+        reinterpret_cast<__nv_bfloat16*>(grad_ptr),
+        reinterpret_cast<__nv_bfloat16*>(buf_ptr),
+        reinterpret_cast<const float*>(grad_norm_sq_ptr),
+        scratch_ptr,
+        scratch_bytes,
+        rows,
+        cols,
+        steps,
+        coeffs_abc,
+        lr,
+        momentum,
+        weight_decay,
+        rms_scale,
+        max_grad_norm,
+        eps,
+        nesterov,
+        zero_grad_after,
+        stream));
 }
 
 }  // extern "C"

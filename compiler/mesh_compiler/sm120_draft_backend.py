@@ -56,6 +56,7 @@ MG_OP_DRAFT_GATHER_GQA_BWD_CTX: int = int(
     getattr(_numerics_ir, "MG_OP_DRAFT_GATHER_GQA_BWD_CTX", 118)
 )
 MG_OP_OPT_ADAMW: int = int(getattr(_numerics_ir, "MG_OP_OPT_ADAMW", 119))
+MG_OP_OPT_MUON_NS: int = int(getattr(_numerics_ir, "MG_OP_OPT_MUON_NS", 120))
 
 # Draft intra-block attention mask enum ints
 DRAFT_MASK_PARALLEL: int = 0
@@ -129,6 +130,11 @@ def _source_sha256(cu_path: Path, arch: str) -> str:
     h.update(arch.encode("utf-8"))
     h.update(b"\0")
     h.update(cu_path.read_bytes())
+    for hdr in sorted(cu_path.parent.glob("*.cuh")):
+        h.update(b"\0")
+        h.update(hdr.name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(hdr.read_bytes())
     return h.hexdigest()
 
 
@@ -492,6 +498,49 @@ def _bind_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
             c_vp,  # stream
         ]
         lib.sm120_fused_adamw_multi_bf16.restype = c_rc
+
+    if hasattr(lib, "sm120_muon_ns_scratch_bytes"):
+        lib.sm120_muon_ns_scratch_bytes.argtypes = [c_i32, c_i32]
+        lib.sm120_muon_ns_scratch_bytes.restype = c_i64
+
+    if hasattr(lib, "sm120_polar_express_bf16"):
+        lib.sm120_polar_express_bf16.argtypes = [
+            c_vp,  # g_ptr
+            c_vp,  # out_ptr
+            c_vp,  # scratch_ptr
+            c_i64,  # scratch_bytes
+            c_i32,  # rows
+            c_i32,  # cols
+            c_i32,  # steps
+            c_vp,  # coeffs_abc (const float* host ptr or NULL)
+            c_f32,  # eps
+            c_vp,  # stream
+        ]
+        lib.sm120_polar_express_bf16.restype = c_rc
+
+    if hasattr(lib, "sm120_fused_muon_ns_step_bf16"):
+        lib.sm120_fused_muon_ns_step_bf16.argtypes = [
+            c_vp,  # param_ptr
+            c_vp,  # grad_ptr
+            c_vp,  # buf_ptr
+            c_vp,  # grad_norm_sq_ptr
+            c_vp,  # scratch_ptr
+            c_i64,  # scratch_bytes
+            c_i32,  # rows
+            c_i32,  # cols
+            c_i32,  # steps
+            c_vp,  # coeffs_abc (const float* host ptr or NULL)
+            c_f32,  # lr
+            c_f32,  # momentum
+            c_f32,  # weight_decay
+            c_f32,  # rms_scale
+            c_f32,  # max_grad_norm
+            c_f32,  # eps
+            c_i32,  # nesterov
+            c_i32,  # zero_grad_after
+            c_vp,  # stream
+        ]
+        lib.sm120_fused_muon_ns_step_bf16.restype = c_rc
     return lib
 
 
@@ -635,6 +684,19 @@ def estimate_lm_head_topk_ce_scratch_bytes(n: int, d: int, v: int) -> int:
     return w_chunk_b + dh_acc_b + tile_m_b + tile_l_b + row_stats_b
 
 
+def estimate_muon_ns_scratch_bytes(rows: int, cols: int) -> int:
+    """Exact static scratch bytes for ``MG_OP_OPT_MUON_NS (120)``."""
+    if rows <= 0 or cols <= 0:
+        return _ARENA_ALIGN_BYTES
+    m = min(int(rows), int(cols))
+    n = max(int(rows), int(cols))
+    m_pad = ((m + 63) // 64) * 64
+    n_pad = ((n + 63) // 64) * 64
+    x_b = _align_up(m_pad * n_pad * 2)
+    a_b = _align_up(m_pad * m_pad * 2)
+    return 2 * x_b + 2 * a_b + _ARENA_ALIGN_BYTES
+
+
 class SM120DraftWorkspaceManager:
     """Per-scope static ``ScopedWorkspacePlan`` scratch owner (CUDA-graph-safe).
 
@@ -727,6 +789,7 @@ class SM120DraftWorkspaceManager:
         gqa_fwd_bytes: int = 0,
         gqa_bwd_bytes: int = 0,
         lm_head_bytes: int = 0,
+        muon_ns_bytes: int = 0,
     ) -> dict[str, ScopedWorkspacePlan]:
         """Pre-allocate all static scratch workspaces before CUDA graph capture."""
         plans: dict[str, ScopedWorkspacePlan] = {}
@@ -741,6 +804,10 @@ class SM120DraftWorkspaceManager:
         if lm_head_bytes > 0:
             _, plans["lm_head"] = self.acquire_scratch(
                 "lm_head", lm_head_bytes, device=device
+            )
+        if muon_ns_bytes > 0:
+            _, plans["muon_ns"] = self.acquire_scratch(
+                "muon_ns", muon_ns_bytes, device=device
             )
         return plans
 
@@ -1890,6 +1957,432 @@ class SM120FusedAdamW:
 
 
 # ============================================================================
+# Compiled SM120 502-TF FP16-MMA Newton-Schulz / Polar Express Muon
+# (MG_OP_OPT_MUON_NS = 120)
+# ============================================================================
+
+# Optimal Polar Express minimax quintic schedules (Amsel et al. 2025)
+POLAR_EXPRESS_COEFFS_3: tuple[tuple[float, float, float], ...] = (
+    (7.49282252, -20.91639868, 15.03421161),
+    (3.81528045, -3.12256096, 0.67222959),
+    (2.69008443, -2.00605884, 0.45810482),
+)
+POLAR_EXPRESS_COEFFS_5: tuple[tuple[float, float, float], ...] = (
+    (7.49282252, -20.91639868, 15.03421161),
+    (4.11994231, -3.47715443, 0.75562985),
+    (3.21602224, -2.42973236, 0.50975850),
+    (2.19904298, -1.55580524, 0.39519118),
+    (1.89016945, -1.27176970, 0.38158923),
+)
+MUON_QUINTIC_COEFFS_5: tuple[tuple[float, float, float], ...] = (
+    (3.4445, -4.7750, 2.0315),
+) * 5
+
+
+def _resolve_ns_coeffs_ctypes(
+    steps: int,
+    coeffs: Any = None,
+    mode: str = "polar_express",
+) -> tuple[Any, int]:
+    """Resolve per-step ``(a_k, b_k, c_k)`` to a host ctypes float array & pointer."""
+    if steps <= 0 or steps > 16:
+        raise ValueError(f"steps must be in [1, 16], got {steps}")
+    if coeffs is not None:
+        flat: list[float] = []
+        for triple in coeffs:
+            a, b, c = triple
+            flat.extend((float(a), float(b), float(c)))
+        if len(flat) != 3 * steps:
+            raise ValueError(
+                f"Expected {steps} (a, b, c) triples, got {len(flat) // 3}"
+            )
+        arr = (ctypes.c_float * len(flat))(*flat)
+        return arr, ctypes.addressof(arr)
+    mode_l = str(mode).strip().lower()
+    if mode_l in ("polar_express", "pe", "default"):
+        if steps in (3, 5):
+            # Use built-in C++ Polar Express constants directly (zero host array overhead)
+            return None, 0
+        seq = ((3.4445, -4.7750, 2.0315),) * steps
+    elif mode_l in ("muon", "muon_quintic", "quintic"):
+        seq = ((3.4445, -4.7750, 2.0315),) * steps
+    else:
+        raise ValueError(
+            f"Unsupported Newton-Schulz mode={mode!r}; expected 'polar_express' or 'muon_quintic'"
+        )
+    flat = [float(v) for triple in seq for v in triple]
+    arr = (ctypes.c_float * len(flat))(*flat)
+    return arr, ctypes.addressof(arr)
+
+
+def sm120_polar_express_bf16(
+    g: torch.Tensor,
+    *,
+    steps: int = 3,
+    coeffs: Any = None,
+    mode: str = "polar_express",
+    eps: float = 1e-7,
+    workspace: SM120DraftWorkspaceManager | None = None,
+) -> torch.Tensor:
+    """Compiled SM120 502-TF FP16-MMA Newton-Schulz / Polar Express orthogonalization.
+
+    Computes the approximate polar factor ``U @ V^T`` of a 2D BF16 CUDA matrix ``g``
+    using compiled symmetric upper-triangle SYRK + fused Gram polynomial + wide-tile
+    FP16-MMA Update-X kernels with zero Triton and zero per-call scratch allocations.
+    """
+    if g.ndim != 2:
+        raise ValueError(f"sm120_polar_express_bf16 expects 2D tensor, got {tuple(g.shape)}")
+    if not g.is_cuda:
+        raise ValueError(f"Expected CUDA tensor, got device={g.device}")
+    g_bf16 = g if (g.dtype == torch.bfloat16 and g.is_contiguous()) else g.to(torch.bfloat16).contiguous()
+    rows, cols = int(g_bf16.shape[0]), int(g_bf16.shape[1])
+    out = torch.empty_like(g_bf16)
+    if rows <= 0 or cols <= 0:
+        return out
+
+    ws = workspace or _DEFAULT_WORKSPACE
+    lib = load_sm120_draft_kernels_lib()
+    stream_ptr = _current_cuda_stream_ptr(g_bf16.device)
+    need_bytes = int(lib.sm120_muon_ns_scratch_bytes(rows, cols))
+    scratch_ptr, scratch_bytes = ws.acquire_scratch_fast(
+        "muon_ns", need_bytes, device=g_bf16.device, stream_ptr=stream_ptr
+    )
+    coeffs_arr, coeffs_ptr = _resolve_ns_coeffs_ctypes(int(steps), coeffs=coeffs, mode=mode)
+    rc = lib.sm120_polar_express_bf16(
+        g_bf16.data_ptr(),
+        out.data_ptr(),
+        scratch_ptr,
+        scratch_bytes,
+        rows,
+        cols,
+        int(steps),
+        coeffs_ptr,
+        float(eps),
+        stream_ptr,
+    )
+    _ = coeffs_arr
+    _check_cuda_rc(rc, "sm120_polar_express_bf16")
+    return out
+
+
+def opt_muon_ns_step(
+    param: torch.Tensor,
+    grad: torch.Tensor,
+    momentum_buf: torch.Tensor,
+    grad_norm_sq: torch.Tensor | None = None,
+    *,
+    lr: float = 0.02,
+    momentum: float = 0.95,
+    weight_decay: float = 0.01,
+    steps: int = 3,
+    rms_scale: float = 0.0,
+    max_grad_norm: float = 0.0,
+    eps: float = 1e-7,
+    nesterov: bool = True,
+    mode: str = "polar_express",
+    coeffs: Any = None,
+    zero_grad_after: bool = False,
+    workspace: SM120DraftWorkspaceManager | None = None,
+) -> None:
+    """Canonical SM120 ``MG_OP_OPT_MUON_NS (120)`` 2D Muon / Polar Express step.
+
+    Performs fused Nesterov momentum update, Frobenius normalization, K-step
+    502-TF FP16-MMA orthogonalization, and decoupled weight decay + aspect-ratio
+    RMS-scaled parameter update in-place with zero host synchronization.
+    """
+    if param.ndim != 2 or grad.ndim != 2 or momentum_buf.ndim != 2:
+        raise ValueError(
+            f"opt_muon_ns_step expects 2D tensors, got {tuple(param.shape)}, "
+            f"{tuple(grad.shape)}, {tuple(momentum_buf.shape)}"
+        )
+    if not param.is_cuda or param.dtype != torch.bfloat16:
+        raise ValueError(f"Expected CUDA bf16 param, got {param.dtype} on {param.device}")
+    if not (param.is_contiguous() and grad.is_contiguous() and momentum_buf.is_contiguous()):
+        raise ValueError("opt_muon_ns_step requires contiguous param, grad, and momentum_buf")
+    if grad.dtype != torch.bfloat16 or momentum_buf.dtype != torch.bfloat16:
+        raise ValueError("opt_muon_ns_step requires bfloat16 grad and momentum_buf")
+    rows, cols = int(param.shape[0]), int(param.shape[1])
+    if rows <= 0 or cols <= 0:
+        return
+
+    ws = workspace or _DEFAULT_WORKSPACE
+    lib = load_sm120_draft_kernels_lib()
+    stream_ptr = _current_cuda_stream_ptr(param.device)
+    need_bytes = int(lib.sm120_muon_ns_scratch_bytes(rows, cols))
+    scratch_ptr, scratch_bytes = ws.acquire_scratch_fast(
+        "muon_ns", need_bytes, device=param.device, stream_ptr=stream_ptr
+    )
+    gnsq_ptr = (
+        int(grad_norm_sq.data_ptr())
+        if (grad_norm_sq is not None and grad_norm_sq.numel() > 0)
+        else 0
+    )
+    eff_max_norm = float(max_grad_norm) if (gnsq_ptr != 0 and max_grad_norm > 0.0) else 0.0
+    coeffs_arr, coeffs_ptr = _resolve_ns_coeffs_ctypes(int(steps), coeffs=coeffs, mode=mode)
+    rc = lib.sm120_fused_muon_ns_step_bf16(
+        param.data_ptr(),
+        grad.data_ptr(),
+        momentum_buf.data_ptr(),
+        gnsq_ptr,
+        scratch_ptr,
+        scratch_bytes,
+        rows,
+        cols,
+        int(steps),
+        coeffs_ptr,
+        float(lr),
+        float(momentum),
+        float(weight_decay),
+        float(rms_scale),
+        eff_max_norm,
+        float(eps),
+        1 if nesterov else 0,
+        1 if zero_grad_after else 0,
+        stream_ptr,
+    )
+    _ = coeffs_arr
+    _check_cuda_rc(rc, "sm120_fused_muon_ns_step_bf16")
+
+
+class SM120FusedMuonNS:
+    """Drop-in hybrid SM120 Muon (Polar Express FP16-MMA) + Fused AdamW optimizer.
+
+    Partitions trainable parameters automatically:
+      - 2D BF16 weight matrices (``ndim == 2 and min(shape) >= min_2d_dim``):
+        updated via compiled ``MG_OP_OPT_MUON_NS (120)`` 502-TF FP16-MMA kernels
+        (3-step Polar Express default, or 5-step Polar Express / Muon quintic),
+        sharing ONE static ``ScopedWorkspacePlan`` scratch buffer across all matrices
+        with zero per-step allocations and full CUDA-graph safety.
+      - 1D / norm / small / FP32 parameters:
+        updated via single-launch ``SM120FusedAdamW`` (``MG_OP_OPT_ADAMW = 119``).
+    """
+
+    def __init__(
+        self,
+        params: Any,
+        lr: float = 0.02,
+        momentum: float = 0.95,
+        weight_decay: float = 0.01,
+        *,
+        steps: int = 3,
+        mode: str = "polar_express",
+        coeffs: Any = None,
+        nesterov: bool = True,
+        rms_scale: float = 0.0,
+        eps: float = 1e-7,
+        min_2d_dim: int = 64,
+        adamw_lr: float = 3e-4,
+        adamw_betas: tuple[float, float] = (0.9, 0.95),
+        adamw_eps: float = 1e-8,
+        adamw_weight_decay: float = 0.01,
+        adamw_moments_dtype: torch.dtype = torch.bfloat16,
+        zero_grad_after: bool = False,
+        workspace: SM120DraftWorkspaceManager | None = None,
+    ) -> None:
+        raw_params: list[torch.Tensor] = []
+        for item in params:
+            if isinstance(item, dict):
+                raw_params.extend(list(item["params"]))
+            else:
+                raw_params.append(item)
+
+        seen: set[int] = set()
+        unique_params: list[torch.Tensor] = []
+        for p in raw_params:
+            if not isinstance(p, torch.Tensor) or not p.requires_grad:
+                continue
+            pid = id(p)
+            if pid not in seen:
+                seen.add(pid)
+                unique_params.append(p)
+        if not unique_params:
+            raise ValueError("SM120FusedMuonNS got an empty parameter list")
+
+        device = unique_params[0].device
+        for p in unique_params:
+            if not p.is_cuda or p.device != device:
+                raise ValueError(
+                    f"All parameters must be on the same CUDA device {device}, got {p.device}"
+                )
+
+        self.device = device
+        self.lr = float(lr)
+        self.adamw_lr = float(adamw_lr)
+        self.momentum = float(momentum)
+        self.weight_decay = float(weight_decay)
+        self.steps = int(steps)
+        self.mode = str(mode)
+        self.nesterov = bool(nesterov)
+        self.rms_scale = float(rms_scale)
+        self.eps = float(eps)
+        self.zero_grad_after = bool(zero_grad_after)
+        self._step = 0
+        self._lib = load_sm120_draft_kernels_lib()
+        self._workspace = workspace or SM120DraftWorkspaceManager("sm120_muon_ns")
+        self._coeffs_arr, self._coeffs_ptr = _resolve_ns_coeffs_ctypes(
+            self.steps, coeffs=coeffs, mode=self.mode
+        )
+
+        self.muon_params: list[torch.Tensor] = []
+        self.adamw_params: list[torch.Tensor] = []
+        for p in unique_params:
+            if (
+                p.ndim == 2
+                and min(int(p.shape[0]), int(p.shape[1])) >= int(min_2d_dim)
+                and p.dtype == torch.bfloat16
+            ):
+                if not p.is_contiguous():
+                    p.data = p.data.contiguous()
+                self.muon_params.append(p)
+            else:
+                self.adamw_params.append(p)
+
+        self._muon_bufs: list[torch.Tensor] = [
+            torch.zeros_like(p, dtype=torch.bfloat16) for p in self.muon_params
+        ]
+        self._muon_max_scratch_bytes = 0
+        for p in self.muon_params:
+            sb = int(
+                self._lib.sm120_muon_ns_scratch_bytes(int(p.shape[0]), int(p.shape[1]))
+            )
+            if sb > self._muon_max_scratch_bytes:
+                self._muon_max_scratch_bytes = sb
+
+        # Pre-allocate ONE reusable static scratch buffer for all 2D matrices (CUDA-graph-safe!)
+        if self._muon_max_scratch_bytes > 0:
+            self._workspace.acquire_scratch(
+                "muon_ns", self._muon_max_scratch_bytes, device=self.device
+            )
+
+        self._adamw: SM120FusedAdamW | None = (
+            SM120FusedAdamW(
+                self.adamw_params,
+                lr=self.adamw_lr,
+                betas=adamw_betas,
+                eps=adamw_eps,
+                weight_decay=adamw_weight_decay,
+                moments_dtype=adamw_moments_dtype,
+                pack_flat_buffers=True,
+                zero_grad_after=self.zero_grad_after,
+            )
+            if self.adamw_params
+            else None
+        )
+
+        self.param_groups: list[dict[str, Any]] = [
+            {
+                "name": "muon_2d",
+                "params": self.muon_params,
+                "lr": self.lr,
+                "momentum": self.momentum,
+                "weight_decay": self.weight_decay,
+                "steps": self.steps,
+            },
+            {
+                "name": "adamw_aux",
+                "params": self.adamw_params,
+                "lr": self.adamw_lr,
+                "betas": (float(adamw_betas[0]), float(adamw_betas[1])),
+                "eps": float(adamw_eps),
+                "weight_decay": float(adamw_weight_decay),
+            },
+        ]
+
+    @property
+    def muon_scratch_bytes(self) -> int:
+        return self._muon_max_scratch_bytes
+
+    def preallocate_workspace(self) -> ScopedWorkspacePlan | None:
+        if self._muon_max_scratch_bytes <= 0:
+            return None
+        _, plan = self._workspace.acquire_scratch(
+            "muon_ns", self._muon_max_scratch_bytes, device=self.device
+        )
+        return plan
+
+    def zero_grad(self, set_to_none: bool = False) -> None:
+        for p in self.muon_params:
+            if set_to_none:
+                p.grad = None
+            elif p.grad is not None:
+                p.grad.zero_()
+        if self._adamw is not None:
+            self._adamw.zero_grad(set_to_none=set_to_none)
+
+    def step(
+        self,
+        *,
+        lr_scale: float = 1.0,
+        max_grad_norm: float | None = 1.0,
+    ) -> None:
+        """Execute one compiled SM120 Muon-NS (2D) + Fused AdamW (1D/aux) step."""
+        self._step += 1
+        eff_muon_lr = float(self.param_groups[0]["lr"]) * float(lr_scale)
+        eff_momentum = float(self.param_groups[0]["momentum"])
+        eff_wd = float(self.param_groups[0]["weight_decay"])
+        stream_ptr = _current_cuda_stream_ptr(self.device)
+
+        if self.muon_params and self._muon_max_scratch_bytes > 0:
+            scratch_ptr, scratch_bytes = self._workspace.acquire_scratch_fast(
+                "muon_ns",
+                self._muon_max_scratch_bytes,
+                device=self.device,
+                stream_ptr=stream_ptr,
+            )
+            lib_fn = self._lib.sm120_fused_muon_ns_step_bf16
+            nesterov_i = 1 if self.nesterov else 0
+            zero_g_i = 1 if self.zero_grad_after else 0
+            steps_i = self.steps
+            coeffs_ptr = self._coeffs_ptr
+            rms_f = self.rms_scale
+            eps_f = self.eps
+
+            keep_alive: list[torch.Tensor] = []
+            for p, buf in zip(self.muon_params, self._muon_bufs):
+                g = p.grad
+                if g is None:
+                    continue
+                if g.dtype != torch.bfloat16 or not g.is_contiguous():
+                    g = g.to(torch.bfloat16).contiguous()
+                    keep_alive.append(g)
+                rc = lib_fn(
+                    p.data_ptr(),
+                    g.data_ptr(),
+                    buf.data_ptr(),
+                    0,
+                    scratch_ptr,
+                    scratch_bytes,
+                    int(p.shape[0]),
+                    int(p.shape[1]),
+                    steps_i,
+                    coeffs_ptr,
+                    eff_muon_lr,
+                    eff_momentum,
+                    eff_wd,
+                    rms_f,
+                    0.0,
+                    eps_f,
+                    nesterov_i,
+                    zero_g_i,
+                    stream_ptr,
+                )
+                _check_cuda_rc(rc, "sm120_fused_muon_ns_step_bf16")
+            _ = keep_alive
+
+        if self._adamw is not None:
+            self._adamw.param_groups[0]["lr"] = (
+                float(self.param_groups[1]["lr"]) * float(lr_scale)
+            )
+            self._adamw.param_groups[0]["weight_decay"] = float(
+                self.param_groups[1]["weight_decay"]
+            )
+            self._adamw.step(max_grad_norm=max_grad_norm)
+
+    def release_workspace(self) -> None:
+        self._workspace.release_all()
+
+
+# ============================================================================
 # Autograd Functions
 # ============================================================================
 
@@ -2353,6 +2846,61 @@ def _(
     return None
 
 
+@torch.library.custom_op(
+    "vllm_sasser::opt_muon_ns_step",
+    mutates_args=("param", "momentum_buf"),
+)
+def _vllm_sasser_opt_muon_ns_step(
+    param: torch.Tensor,
+    grad: torch.Tensor,
+    momentum_buf: torch.Tensor,
+    grad_norm_sq: torch.Tensor | None,
+    lr: float,
+    momentum: float,
+    weight_decay: float,
+    steps: int,
+    rms_scale: float,
+    max_grad_norm: float,
+    eps: float,
+    nesterov: bool,
+    use_polar_express: bool,
+) -> None:
+    opt_muon_ns_step(
+        param,
+        grad,
+        momentum_buf,
+        grad_norm_sq,
+        lr=float(lr),
+        momentum=float(momentum),
+        weight_decay=float(weight_decay),
+        steps=int(steps),
+        rms_scale=float(rms_scale),
+        max_grad_norm=float(max_grad_norm),
+        eps=float(eps),
+        nesterov=bool(nesterov),
+        mode="polar_express" if use_polar_express else "muon_quintic",
+    )
+
+
+@_vllm_sasser_opt_muon_ns_step.register_fake
+def _(
+    param: torch.Tensor,
+    grad: torch.Tensor,
+    momentum_buf: torch.Tensor,
+    grad_norm_sq: torch.Tensor | None,
+    lr: float,
+    momentum: float,
+    weight_decay: float,
+    steps: int,
+    rms_scale: float,
+    max_grad_norm: float,
+    eps: float,
+    nesterov: bool,
+    use_polar_express: bool,
+) -> None:
+    return None
+
+
 def _register_mesh_draft_ops_if_absent() -> None:
     """Register ``torch.ops.mesh.*`` draft ops iff not already registered by ``fx_metal``."""
     has_mesh = hasattr(torch.ops, "mesh")
@@ -2620,6 +3168,61 @@ def _register_mesh_draft_ops_if_absent() -> None:
         ) -> None:
             return None
 
+    if not (has_mesh and hasattr(torch.ops.mesh, "opt_muon_ns_step")):
+
+        @torch.library.custom_op(
+            "mesh::opt_muon_ns_step",
+            mutates_args=("param", "momentum_buf"),
+        )
+        def _mesh_opt_muon_ns_step(
+            param: torch.Tensor,
+            grad: torch.Tensor,
+            momentum_buf: torch.Tensor,
+            grad_norm_sq: torch.Tensor | None,
+            lr: float,
+            momentum: float,
+            weight_decay: float,
+            steps: int,
+            rms_scale: float,
+            max_grad_norm: float,
+            eps: float,
+            nesterov: bool,
+            use_polar_express: bool,
+        ) -> None:
+            _vllm_sasser_opt_muon_ns_step(
+                param,
+                grad,
+                momentum_buf,
+                grad_norm_sq,
+                lr,
+                momentum,
+                weight_decay,
+                steps,
+                rms_scale,
+                max_grad_norm,
+                eps,
+                nesterov,
+                use_polar_express,
+            )
+
+        @_mesh_opt_muon_ns_step.register_fake
+        def _(
+            param: torch.Tensor,
+            grad: torch.Tensor,
+            momentum_buf: torch.Tensor,
+            grad_norm_sq: torch.Tensor | None,
+            lr: float,
+            momentum: float,
+            weight_decay: float,
+            steps: int,
+            rms_scale: float,
+            max_grad_norm: float,
+            eps: float,
+            nesterov: bool,
+            use_polar_express: bool,
+        ) -> None:
+            return None
+
 
 _register_mesh_draft_ops_if_absent()
 
@@ -2784,12 +3387,17 @@ __all__ = [
     "MG_OP_LINEAR_DW",
     "MG_OP_LM_HEAD_TOPK_CE_BWD",
     "MG_OP_OPT_ADAMW",
+    "MG_OP_OPT_MUON_NS",
     "MG_OP_ZERO_F32",
+    "MUON_QUINTIC_COEFFS_5",
+    "POLAR_EXPRESS_COEFFS_3",
+    "POLAR_EXPRESS_COEFFS_5",
     "CompiledSM120DraftStep",
     "DraftGatherGQAAutograd",
     "LMHeadTopKCEAutograd",
     "SM120DraftWorkspaceManager",
     "SM120FusedAdamW",
+    "SM120FusedMuonNS",
     "compile_sm120_draft_kernels_lib",
     "draft_gather_gqa",
     "draft_gather_gqa_bwd",
@@ -2797,6 +3405,7 @@ __all__ = [
     "estimate_draft_gqa_bwd_scratch_bytes",
     "estimate_draft_gqa_fwd_scratch_bytes",
     "estimate_lm_head_topk_ce_scratch_bytes",
+    "estimate_muon_ns_scratch_bytes",
     "get_default_draft_workspace",
     "is_sm120_draft_backend_available",
     "kvshare_gather_gqa_sm120_bwd",
@@ -2805,5 +3414,7 @@ __all__ = [
     "lm_head_topk_ce_bwd",
     "load_sm120_draft_kernels_lib",
     "opt_adamw_step",
+    "opt_muon_ns_step",
     "parse_draft_mask_mode",
+    "sm120_polar_express_bf16",
 ]

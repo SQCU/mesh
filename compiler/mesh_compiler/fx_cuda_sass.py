@@ -132,6 +132,7 @@ MG_OP_DRAFT_GATHER_GQA_BWD_CTX: int = int(
     getattr(_numerics_ir, "MG_OP_DRAFT_GATHER_GQA_BWD_CTX", 118)
 )
 MG_OP_OPT_ADAMW: int = int(getattr(_numerics_ir, "MG_OP_OPT_ADAMW", 119))
+MG_OP_OPT_MUON_NS: int = int(getattr(_numerics_ir, "MG_OP_OPT_MUON_NS", 120))
 
 # SM120-private IR op kinds (non-colliding with native mesh-graph.h opcodes 1..999)
 SM120_OP_FUSED_ADD_RMS_NORM = 1001
@@ -341,6 +342,12 @@ _OPT_ADAMW_TARGETS = frozenset({
     "mesh::opt_adamw_step",
     "vllm_sasser::opt_adamw_step.default",
     "vllm_sasser::opt_adamw_step",
+})
+_OPT_MUON_NS_TARGETS = frozenset({
+    "mesh::opt_muon_ns_step.default",
+    "mesh::opt_muon_ns_step",
+    "vllm_sasser::opt_muon_ns_step.default",
+    "vllm_sasser::opt_muon_ns_step",
 })
 
 
@@ -1866,6 +1873,62 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
             )
             matched = True
 
+        elif _is_exact_target(fx_node, _OPT_MUON_NS_TARGETS):
+            inps = []
+            _collect_fx_node_inputs(fx_node.args, inps)
+            _collect_fx_node_inputs(fx_node.kwargs, inps)
+            p_node = (
+                fx_node.args[0]
+                if len(fx_node.args) > 0 and isinstance(fx_node.args[0], fx.Node)
+                else None
+            )
+            p_sh, p_dt, p_dev = (
+                _node_meta_info(p_node) if p_node is not None else (None, None, None)
+            )
+            rows_i = int(p_sh[0]) if (p_sh and len(p_sh) >= 2) else 0
+            cols_i = int(p_sh[1]) if (p_sh and len(p_sh) >= 2) else 0
+            m_dim = min(rows_i, cols_i)
+            n_dim = max(rows_i, cols_i)
+            m_pad = ((m_dim + 63) // 64) * 64 if m_dim > 0 else 0
+            n_pad = ((n_dim + 63) // 64) * 64 if n_dim > 0 else 0
+            sb_est = (
+                (2 * ((m_pad * n_pad * 2 + 255) & ~255)
+                 + 2 * ((m_pad * m_pad * 2 + 255) & ~255)
+                 + 256)
+                if (m_pad > 0 and n_pad > 0)
+                else 0
+            )
+            lr_f = (
+                float(fx_node.args[4])
+                if len(fx_node.args) > 4 and isinstance(fx_node.args[4], (int, float))
+                else float(fx_node.kwargs.get("lr", 0.02))
+            )
+            steps_i = (
+                int(fx_node.args[7])
+                if len(fx_node.args) > 7 and isinstance(fx_node.args[7], int)
+                else int(fx_node.kwargs.get("steps", 3))
+            )
+            nodes.append(
+                IRNode(
+                    kind=MG_OP_OPT_MUON_NS,
+                    mg_dtype=_torch_to_mg_dtype(p_dt) if p_dt is not None else mg_dt,
+                    inputs=list(inps),
+                    outputs=[fx_node.name],
+                    u=[rows_i, cols_i, steps_i, 0, 0, 0, 0, 0],
+                    f=[lr_f, 0.0, 0.0, 0.0],
+                    region_id=cur_region,
+                    branch_id=cur_branch,
+                    attrs={
+                        "fx_node": fx_node.name,
+                        "device": p_dev or dev,
+                        "scratch_bytes": sb_est,
+                        "lr": lr_f,
+                        "steps": steps_i,
+                    },
+                )
+            )
+            matched = True
+
         if not matched:
             opaque_inps: list[str] = []
             _collect_fx_node_inputs(fx_node.args, opaque_inps)
@@ -3199,6 +3262,25 @@ class PassSelectSm120Lowering:
                     selected += 1
                 else:
                     node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
+            elif node.kind == MG_OP_OPT_MUON_NS:
+                if self.config.enable_sm120_draft_kernels:
+                    node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
+                    node.attrs["backend"] = "sm120_draft_backend"
+                    node.cert = LoweringCertificate(
+                        node_idx=-1,
+                        workspace_scope_id="sm120_draft_arena",
+                        witnesses=(
+                            EquivalenceWitness(
+                                kind="bounded_rounding",
+                                rule="sm120_fused_muon_ns_fp16_mma_502tf",
+                                achieved_snr_db=0.0,
+                                cast_points=("fp16_mma_polar_express_ns",),
+                            ),
+                        ),
+                    )
+                    selected += 1
+                else:
+                    node.attrs["lowering_target"] = LoweringTarget.PYTORCH_FALLBACK
             else:
                 node.attrs.setdefault(
                     "lowering_target", LoweringTarget.PYTORCH_FALLBACK
@@ -3447,6 +3529,7 @@ class PassPlanTransientArena:
             MG_OP_DRAFT_GATHER_GQA_BWD,
             MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
             MG_OP_LM_HEAD_TOPK_CE_BWD,
+            MG_OP_OPT_MUON_NS,
         )
         draft_scratch_max = 0
         draft_scratch_nodes: list[IRNode] = []
@@ -4205,6 +4288,7 @@ def lower_fx_graph_to_sm120_sass(
                 MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
                 MG_OP_LM_HEAD_TOPK_CE_BWD,
                 MG_OP_OPT_ADAMW,
+                MG_OP_OPT_MUON_NS,
             )
             and ir_node.attrs.get("lowering_target") == LoweringTarget.SM120_CERTIFIED_TC_CUDA
         ):
@@ -4220,6 +4304,8 @@ def lower_fx_graph_to_sm120_sass(
                     sasser_target = torch.ops.vllm_sasser.draft_gather_gqa_bwd_ctx.default
                 elif ir_node.kind == MG_OP_OPT_ADAMW:
                     sasser_target = torch.ops.vllm_sasser.opt_adamw_step.default
+                elif ir_node.kind == MG_OP_OPT_MUON_NS:
+                    sasser_target = torch.ops.vllm_sasser.opt_muon_ns_step.default
                 else:
                     sasser_target = torch.ops.vllm_sasser.lm_head_topk_ce_bwd.default
 
@@ -5158,6 +5244,7 @@ __all__ = [
     "MG_OP_LINEAR_DW",
     "MG_OP_LM_HEAD_TOPK_CE_BWD",
     "MG_OP_OPT_ADAMW",
+    "MG_OP_OPT_MUON_NS",
     "MG_OP_ZERO_F32",
     "SM120_OP_BLOCK_SPLIT_GEMV",
     "SM120_OP_BLOCK_SPLIT_TILED",
