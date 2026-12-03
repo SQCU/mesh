@@ -6197,11 +6197,8 @@ class PassSynthesizeBlockSplitDomains:
                     ec_lin = parse_binary_einsum("mk,nk->mn", (M_i, K_i), (N_i, K_i))
                     new_nodes.append(_rewrite_contraction(ec_lin, node.inputs[0], node.inputs[1], None, node.outputs[0], op_snr, norms))
                 else:
-                    in0 = graph.values.get(node.inputs[0]) if node.inputs and node.inputs[0] else None
-                    eff_k = K_i if K_i > 0 else (int(in0.shape[-1]) if (in0 is not None and in0.shape) else 64)
-                    md_a = _synthesize_multi_dtype_domain(eff_k, target=target, abi_version=abi_ver, role="act")
-                    md_b = _synthesize_multi_dtype_domain(eff_k, target=target, abi_version=abi_ver, role="weight")
-                    node.attrs["linear_domain"] = (md_a, md_b)
+                    bf = MixedTensorDomain.uniform(max(1, K_i), TensorAtom.BF16)
+                    node.attrs["linear_domain"] = (bf, bf)
                     new_nodes.append(node)
 
             else:
@@ -6262,6 +6259,336 @@ class PassVerifyTypedDomains:
         return checked
 
 
+# ---------------------------------------------------------------------------
+# Unified Roofline, Occupancy, & Split-Reduction IR Transform (derived from hardware_model.NodeArch)
+# ---------------------------------------------------------------------------
+
+from .multi_dtype_guard import (  # noqa: E402
+    EmittedNaiveDtypeForbiddenError,
+    verify_no_naive_pytorch_dtype_emissions as _verify_no_naive_dtypes,
+)
+
+
+@dataclass(frozen=True)
+class HardwareRooflineSpec:
+    """Compact roofline view derived directly from ``hardware_model.NodeArch``."""
+
+    name: str
+    num_cores: int
+    bw_gbs: float
+    peak_tflops_bf16: float
+    peak_tflops_fp8: float
+    smem_bytes_per_core: int
+    target_waves: int = 2
+
+    @property
+    def is_sm120(self) -> bool:
+        low = self.name.lower()
+        return any(tok in low for tok in ("rtx", "5090", "sm120", "blackwell", "cuda"))
+
+    @property
+    def is_apple(self) -> bool:
+        return not self.is_sm120
+
+
+def resolve_roofline_spec(
+    target: str | NodeArch | HardwareRooflineSpec,
+    *,
+    gpu_cores: int = 0,
+) -> HardwareRooflineSpec:
+    """Resolve any target SKU / ``NodeArch`` into a ``HardwareRooflineSpec``.
+
+    Derives physical parameters directly from ``hardware_model.NodeArch`` (single
+    source of truth) and scales smoothly when live ``gpu_cores > 0`` is passed.
+    """
+    if isinstance(target, HardwareRooflineSpec):
+        base = target
+    else:
+        if isinstance(target, NodeArch):
+            node = target
+        else:
+            low = str(target or "").strip().lower().replace("-", "_")
+            if any(tok in low for tok in ("rtx", "5090", "sm120", "blackwell", "cuda")):
+                node = RTX_5090_NODE
+            elif "ultra" in low:
+                node = M5_ULTRA_NODE
+            elif "m4" in low or "as4" in low:
+                node = M4_PRO_NODE
+            else:
+                node = M5_MAX_NODE
+        bf16_tf = max(1.0, float(node.mma_tflops(HwOperand.BF16)))
+        fp8_tf = max(float(node.mma_tflops(HwOperand.FP8)), float(node.mma_tflops(HwOperand.I8)), bf16_tf)
+        base = HardwareRooflineSpec(
+            name=node.sku_id,
+            num_cores=int(node.total_cus),
+            bw_gbs=round(float(node.total_dram_bw_gbs), 2),
+            peak_tflops_bf16=round(bf16_tf, 2),
+            peak_tflops_fp8=round(fp8_tf, 2),
+            smem_bytes_per_core=int(node.primary_cu.sram_bytes),
+            target_waves=2,
+        )
+
+    cores = int(gpu_cores)
+    if cores > 0 and cores != base.num_cores:
+        scale = float(cores) / float(base.num_cores)
+        return HardwareRooflineSpec(
+            name=f"{base.name}_{cores}c",
+            num_cores=cores,
+            bw_gbs=round(base.bw_gbs * scale, 2),
+            peak_tflops_bf16=round(base.peak_tflops_bf16 * scale, 2),
+            peak_tflops_fp8=round(base.peak_tflops_fp8 * scale, 2),
+            smem_bytes_per_core=base.smem_bytes_per_core,
+            target_waves=base.target_waves,
+        )
+    return base
+
+
+@dataclass(frozen=True)
+class RooflineSchedule:
+    """Unified IR-level tile, occupancy, split-K / split-KV, and padding schedule."""
+
+    kernel_family: str
+    bm: int
+    bn: int
+    bk: int
+    split_k: int = 1
+    split_kv: int = 1
+    stages: int = 2
+    k_padded: int = 0
+    est_tflops: float = 0.0
+    est_bw_gbs: float = 0.0
+    est_us: float = 0.0
+    active_wgs: int = 0
+    occupancy_ratio: float = 0.0
+    atom_bpp: float = 0.0
+
+
+def _atom_roofline_params(atom: str, spec: HardwareRooflineSpec) -> tuple[float, float, bool, float]:
+    """Return ``(elem_bytes, peak_tflops, is_narrow, bpp)`` prioritizing multi-dtype 4.5-8.5 bpp."""
+    low = str(atom or "block_split").strip().lower()
+    if low in ("fp16", "float16", "half", "f16"):
+        raise ValueError("FP16 is not a canonical mesh_compiler library compute dtype")
+    if low in ("nvfp4", "nvfp4_e2m1", "4@4_nvfp4", "int4", "int4_sym", "i4", "had_i4", "4@4_i4"):
+        bpp = 4.5
+        return bpp / 8.0, spec.peak_tflops_fp8 * (1.35 if spec.is_sm120 else 1.0), True, bpp
+    if low in ("fp8", "fp8_e4m3", "8@8_fp8", "mxfp8", "int8", "int8_sym", "i8", "had_i8", "8@8_i8"):
+        bpp = 8.5
+        return bpp / 8.0, spec.peak_tflops_fp8, True, bpp
+    if low in ("bf16", "16@16_bf16"):
+        return 2.0, spec.peak_tflops_bf16, False, 16.0
+    if low in ("fp32", "f32"):
+        return 4.0, spec.peak_tflops_bf16 * 0.5, False, 32.0
+    # Default: multi-dtype-per-tensor BlockSplit (SM120 FP8+NVFP4 ~5.5 bpp; Apple HAD_I8+HAD_I4 ~6.0 bpp)
+    bpp = 5.5 if spec.is_sm120 else 6.0
+    return bpp / 8.0, spec.peak_tflops_fp8 * (1.15 if spec.is_sm120 else 1.0), True, bpp
+
+
+def solve_gemm_roofline_schedule(
+    M: int,
+    N: int,
+    K: int,
+    *,
+    spec: HardwareRooflineSpec,
+    atom: str = "block_split",
+    k_align: int = 64,
+) -> RooflineSchedule:
+    """Algebraic roofline, occupancy, and split-K solver for ALL GEMM/Linear/Einsum ops."""
+    m, n, k = max(1, int(M)), max(1, int(N)), max(1, int(K))
+    ka = max(1, int(k_align))
+    k_padded = ((k + ka - 1) // ka) * ka if (k % ka) != 0 else k
+    elem_bytes, peak_tflops, is_narrow, bpp = _atom_roofline_params(atom, spec)
+    target_wgs = max(1, int(spec.target_waves) * int(spec.num_cores))
+    max_sk_k = max(1, k // 256)
+
+    if spec.is_sm120:
+        if m <= 16:
+            family, bm, bn, bk, stages = "skinny_splitk", min(16, m), 64, 64, 2
+            base_wgs = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
+            split_k = min(16, max(1, (target_wgs + base_wgs - 1) // max(1, base_wgs)), max_sk_k)
+        elif m <= 256:
+            family, bm, bn, bk, stages = "mma_splitk", (32 if m <= 32 else 64), 64, (64 if is_narrow else 32), 2
+            base_wgs = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
+            split_k = min(16, max(1, (target_wgs + base_wgs - 1) // max(1, base_wgs)), max_sk_k)
+        else:
+            family, bm, bn, bk, stages = "mma_ridge", 128, 128, (64 if is_narrow else 32), 3
+            base_wgs = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
+            split_k = 2 if (base_wgs < spec.num_cores and k >= 512) else 1
+    else:
+        if m <= 16:
+            family, bm, bn, bk, stages = "skinny_splitk", 32, 32, 64, 2
+            base_wgs = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
+            split_k = min(4, max(1, (target_wgs + base_wgs - 1) // max(1, base_wgs)), max_sk_k) if (base_wgs < target_wgs and k >= 512) else 1
+        else:
+            bk, stages = (64 if is_narrow else 32), 2
+            max_tile_ai = (2.0 * 128.0 * 64.0) / 192.0
+            bm, bn, best = 64, 64, -1.0
+            for c_bm, c_bn in ((32, 32), (32, 64), (64, 64), (128, 64)):
+                if int((c_bm + c_bn) * bk * elem_bytes * stages) > spec.smem_bytes_per_core and (c_bm, c_bn) != (32, 32):
+                    continue
+                tgs = ((m + c_bm - 1) // c_bm) * ((n + c_bn - 1) // c_bn)
+                occ = min(1.0, float(tgs) / float(target_wgs))
+                ai_eff = ((2.0 * c_bm * c_bn) / float(c_bm + c_bn)) / max_tile_ai
+                tail_eff = float(m * n) / float(((m + c_bm - 1) // c_bm) * c_bm * ((n + c_bn - 1) // c_bn) * c_bn)
+                score = occ * ai_eff * (0.85 + 0.15 * tail_eff)
+                if score > best:
+                    bm, bn, best = c_bm, c_bn, score
+            base_wgs = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
+            split_k = min(4, max(1, (target_wgs + base_wgs - 1) // max(1, base_wgs)), max_sk_k) if (base_wgs < target_wgs and k >= 512) else 1
+            family = "mma_splitk" if split_k > 1 else "mma_ridge"
+
+    active_wgs = ((m + bm - 1) // bm) * ((n + bn - 1) // bn) * split_k
+    occ_ratio = min(1.0, float(active_wgs) / float(target_wgs))
+    occ_eff = max(0.05, min(1.0, float(active_wgs) / float(spec.num_cores)) * (0.85 + 0.15 * occ_ratio))
+    flops = 2.0 * m * n * k
+    total_bytes = elem_bytes * (m * k + n * k + m * n) + (0.0 if split_k <= 1 else float(split_k - 1) * float(m * n) * 8.0)
+    est_us = max((total_bytes / (spec.bw_gbs * occ_eff * 1e9)) * 1e6, (flops / (peak_tflops * occ_eff * 1e12)) * 1e6, 1e-3)
+    return RooflineSchedule(
+        kernel_family=family, bm=bm, bn=bn, bk=bk, split_k=split_k, split_kv=1, stages=stages,
+        k_padded=k_padded, est_tflops=round((flops / (est_us * 1e-6)) / 1e12, 2),
+        est_bw_gbs=round((total_bytes / (est_us * 1e-6)) / 1e9, 2), est_us=round(est_us, 3),
+        active_wgs=active_wgs, occupancy_ratio=round(occ_ratio, 4), atom_bpp=bpp,
+    )
+
+
+def solve_attention_roofline_schedule(
+    total_batch: int,
+    Q_len: int,
+    KV_len: int,
+    D: int,
+    *,
+    spec: HardwareRooflineSpec,
+    causal: bool = False,
+    window_size: int = 0,
+    atom: str = "block_split",
+) -> RooflineSchedule:
+    """Algebraic roofline & Split-KV occupancy solver for ALL attention ops."""
+    tb, q_len, kv_len, d = max(1, int(total_batch)), max(1, int(Q_len)), max(1, int(KV_len)), max(1, int(D))
+    elem_bytes, peak_tflops, _, bpp = _atom_roofline_params(atom, spec)
+    bq, bkv = 64, (64 if d <= 128 else 32)
+    base_wgs = tb * ((q_len + bq - 1) // bq)
+    eff_kv = min(kv_len, int(window_size)) if int(window_size) > 0 else kv_len
+    target_wgs = max(1, int(spec.target_waves) * int(spec.num_cores))
+
+    if base_wgs < target_wgs and eff_kv >= 512 and (q_len <= 256 or base_wgs < spec.num_cores):
+        split_kv = min(16, max(1, (target_wgs + base_wgs - 1) // max(1, base_wgs)), max(1, eff_kv // 128))
+        family = "fa4_splitkv" if split_kv > 1 else "fa4_streaming"
+    else:
+        split_kv, family = 1, "fa4_streaming"
+
+    active_wgs = base_wgs * split_kv
+    occ_ratio = min(1.0, float(active_wgs) / float(target_wgs))
+    occ_eff = max(0.05, min(1.0, float(active_wgs) / float(spec.num_cores)) * (0.85 + 0.15 * occ_ratio))
+    kv_work = eff_kv * 0.5 if (causal and q_len > 1) else float(eff_kv)
+    flops = 4.0 * tb * q_len * kv_work * d
+    total_bytes = 2.0 * tb * (q_len + eff_kv) * d * elem_bytes + (0.0 if split_kv <= 1 else float(tb * q_len * (d + 2) * 8 * split_kv))
+    est_us = max((total_bytes / (spec.bw_gbs * occ_eff * 1e9)) * 1e6, (flops / (peak_tflops * occ_eff * 1e12)) * 1e6, 1e-3)
+    return RooflineSchedule(
+        kernel_family=family, bm=bq, bn=bkv, bk=d, split_k=1, split_kv=split_kv, stages=2,
+        k_padded=((d + 63) // 64) * 64 if (d % 64) != 0 else d,
+        est_tflops=round((flops / (est_us * 1e-6)) / 1e12, 2),
+        est_bw_gbs=round((total_bytes / (est_us * 1e-6)) / 1e9, 2), est_us=round(est_us, 3),
+        active_wgs=active_wgs, occupancy_ratio=round(occ_ratio, 4), atom_bpp=bpp,
+    )
+
+
+class PassSolveRooflineSchedule:
+    """Single unified Roofline, Occupancy, & Split-Reduction IR Transform on ``MeshIRGraph``."""
+
+    def __init__(self, target: str = "sm120", gpu_cores: int = 0) -> None:
+        self.spec = resolve_roofline_spec(target, gpu_cores=gpu_cores)
+
+    @staticmethod
+    def _infer_atom(nd: IRNode) -> str:
+        from .codec_algebra import AtomId, CodecDescriptor
+
+        k = int(nd.kind)
+        if k in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH) and len(nd.u) > 3 and int(nd.u[3]) != 0:
+            cd = CodecDescriptor.from_legacy(int(nd.u[3]), int(nd.attrs.get("antithetic_depth_idx", 0)))
+            return {
+                AtomId.INT4_SYM: "int4_sym",
+                AtomId.INT8_SYM: "int8_sym",
+                AtomId.FP8_E4M3: "fp8_e4m3",
+                AtomId.FP4_E2M1: "nvfp4_e2m1",
+            }.get(cd.atom, "block_split")
+        if k == MG_OP_AIR_KERNEL:
+            for key, a_f, b_f in (
+                ("einsum_contract", "a_domain", "b_domain"),
+                ("dual_contract_act", "x_domain", "wg_domain"),
+                ("streaming_softmax", "q_domain", "k_domain"),
+            ):
+                if key in nd.attrs:
+                    obj = nd.attrs[key]
+                    da, db = getattr(obj, a_f, None), getattr(obj, b_f, None)
+                    if da is not None and db is not None:
+                        flav = da.mma_flavor(db)
+                        return "block_split" if flav in ("mixed_strata", "16@16_bf16") else flav
+        return "block_split"
+
+    @staticmethod
+    def _infer_mnk(nd: IRNode, graph: MeshIRGraph) -> tuple[int, int, int]:
+        m, n, k = (int(nd.u[i]) if len(nd.u) > i else 0 for i in range(3))
+        if m <= 0 or n <= 0 or k <= 0:
+            in0 = graph.values.get(nd.inputs[0]) if nd.inputs and nd.inputs[0] else None
+            in1 = graph.values.get(nd.inputs[1]) if len(nd.inputs) > 1 and nd.inputs[1] else None
+            out0 = graph.values.get(nd.outputs[0]) if nd.outputs and nd.outputs[0] else None
+            if m <= 0 and in0 is not None and in0.shape:
+                m = int(math.prod(in0.shape[:-1])) if len(in0.shape) >= 2 else int(in0.shape[0])
+            if k <= 0 and in0 is not None and in0.shape:
+                k = int(in0.shape[-1])
+            if n <= 0:
+                n = int(out0.shape[-1]) if (out0 is not None and out0.shape) else (int(in1.shape[0]) if (in1 is not None and in1.shape) else 1)
+        return max(1, m), max(1, n), max(1, k)
+
+    def run(self, graph: MeshIRGraph) -> int:
+        scheduled = 0
+        for nd in graph.nodes:
+            k = int(nd.kind)
+            sched: RooflineSchedule | None = None
+            if k in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH, MG_OP_LINEAR_DX, MG_OP_LINEAR_DW, MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+                m, n, kk = self._infer_mnk(nd, graph)
+                sched = solve_gemm_roofline_schedule(m, n, kk, spec=self.spec, atom=self._infer_atom(nd))
+            elif k == MG_OP_GATE_UP_ACT:
+                m, n, kk = self._infer_mnk(nd, graph)
+                sched = solve_gemm_roofline_schedule(m, 2 * n, kk, spec=self.spec, atom=self._infer_atom(nd))
+            elif k == MG_OP_AIR_KERNEL and "einsum_contract" in nd.attrs:
+                ec = nd.attrs["einsum_contract"]
+                sched = solve_gemm_roofline_schedule(max(1, int(ec.total_batch)) * max(1, int(ec.M)), int(ec.N), int(ec.K), spec=self.spec, atom=self._infer_atom(nd))
+            elif k == MG_OP_AIR_KERNEL and "dual_contract_act" in nd.attrs:
+                du = nd.attrs["dual_contract_act"]
+                sched = solve_gemm_roofline_schedule(int(du.M), 2 * int(du.N), int(du.K), spec=self.spec, atom=self._infer_atom(nd))
+            elif k == MG_OP_AIR_KERNEL and "streaming_softmax" in nd.attrs:
+                sc = nd.attrs["streaming_softmax"]
+                sched = solve_attention_roofline_schedule(int(sc.total_batch), int(sc.Q_len), int(sc.KV_len), int(sc.D_k), spec=self.spec, causal=bool(sc.causal), window_size=int(sc.window_size), atom=self._infer_atom(nd))
+            elif k == MG_OP_KV_SDPA_DECODE:
+                sched = solve_attention_roofline_schedule(max(1, int(nd.u[0])) * max(1, int(nd.u[1])), max(1, int(nd.attrs.get("q_len", 1))), max(1, int(nd.u[4])), max(1, int(nd.u[3])), spec=self.spec, causal=True)
+            elif k == MG_OP_DRAFT_GATHER_GQA_FWD:
+                sched = solve_attention_roofline_schedule(max(1, int(nd.u[0])) * max(1, int(nd.u[2])), max(1, int(nd.u[1])), max(1, int(nd.u[5])), max(1, int(nd.u[4])), spec=self.spec, causal=True)
+
+            if sched is not None:
+                nd.attrs["roofline_schedule"] = sched
+                nd.attrs["split_k"] = sched.split_k
+                nd.attrs["split_kv"] = sched.split_kv
+                nd.attrs["k_padded"] = sched.k_padded
+                scheduled += 1
+        graph.pass_log.append(f"PassSolveRooflineSchedule(target={self.spec.name},scheduled={scheduled})")
+        return scheduled
+
+
+class PassVerifyNoNaivePyTorchDtypes:
+    """Mandatory, non-bypassable post-lowering verification pass backed by
+    ``multi_dtype_guard.verify_no_naive_pytorch_dtype_emissions``."""
+
+    def __init__(self, *, context: str = "MeshIRGraph") -> None:
+        self.context = context
+
+    def run(self, graph: MeshIRGraph) -> int:
+        stats = _verify_no_naive_dtypes(ir_graph=graph, context=self.context)
+        graph.pass_log.append(
+            f"PassVerifyNoNaivePyTorchDtypes(checked={stats['checked_values']},certified={stats['multi_dtype_certified']})"
+        )
+        return int(stats["checked_values"])
+
+
 def run_numerics_ir_pipeline(
     graph: MeshIRGraph,
     *,
@@ -6313,6 +6640,14 @@ def run_numerics_ir_pipeline(
         else tile_algebra_for_target(tile_algebra)
     )
     PassTileAlgebraify(eff_algebra).run(graph)
+
+    # Unified Roofline, Occupancy, & Split-Reduction IR Schedule Transform
+    rf_target = (
+        "sm120"
+        if (registry is SM120_RTX5090_REGISTRY or any(t in str(node_arch or "").lower() for t in ("rtx", "5090", "sm120", "blackwell", "cuda")))
+        else (node_arch if isinstance(node_arch, NodeArch) else str(node_arch or "apple_m5_ultra"))
+    )
+    PassSolveRooflineSchedule(target=rf_target).run(graph)
 
     # Transform 2 (Late): Structural Typed-Domain Verification before backend codegen
     PassVerifyTypedDomains().run(graph)

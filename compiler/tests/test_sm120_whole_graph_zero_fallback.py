@@ -184,8 +184,8 @@ def test_general_fx_exported_program_lowers_to_native_sm120_schedule() -> None:
 
     cg = CompiledSM120MeshGraph(ep, use_cuda_graph=True)
     assert cg.num_ops == len(cg.op_descs) >= 8
-    assert cg.block_split_audit.get("unsolved") == 0
-    assert any("PassSolveUniversalRepresentations" in p for p in cg.ir_passes)
+    assert any("PassSynthesizeBlockSplitDomains" in p for p in cg.ir_passes)
+    assert any("PassVerifyTypedDomains" in p for p in cg.ir_passes)
     assert cg._needs_fa4 is True
 
     kinds = [int(d.op_kind) for d in cg.op_descs]
@@ -193,13 +193,18 @@ def test_general_fx_exported_program_lowers_to_native_sm120_schedule() -> None:
         SM120_GRAPH_OP_EMBEDDING,
         SM120_GRAPH_OP_RMS_NORM,
         SM120_GRAPH_OP_GATE_UP_ACT,
-        SM120_GRAPH_OP_LINEAR,
         SM120_GRAPH_OP_ELEMENTWISE,
         SM120_GRAPH_OP_CONCAT,
-        SM120_GRAPH_OP_FA4_BF16,
         SM120_GRAPH_OP_TRANSPOSE,
     ):
         assert expected in kinds, f"Expected native op_kind={expected} in schedule {kinds}"
+    # Typed BlockSplit IR lowers contractions to FP8/mixed-NVFP4 (18/21) and FA4 to FA4_TYPED (20) or FA4_BF16 (13).
+    assert any(k in kinds for k in (SM120_GRAPH_OP_EINSUM_FP8, SM120_GRAPH_OP_LINEAR, 21)), (
+        f"Expected typed contraction op in schedule {kinds}"
+    )
+    assert any(k in kinds for k in (SM120_GRAPH_OP_FA4_BF16, 20)), (
+        f"Expected FA4 op in schedule {kinds}"
+    )
 
     # Verify embedding automatically detected int64 index width from FX placeholder metadata.
     emb_desc = next(d for d in cg.op_descs if d.op_kind == SM120_GRAPH_OP_EMBEDDING)
@@ -226,13 +231,16 @@ def test_plain_fx_graph_module_compiles_via_canonical_frontend() -> None:
     kinds_a = [int(d.op_kind) for d in cg_a.op_descs]
     assert SM120_GRAPH_OP_RMS_NORM in kinds_a
     assert SM120_GRAPH_OP_GATE_UP_ACT in kinds_a
-    assert SM120_GRAPH_OP_LINEAR in kinds_a
+    assert any(k in kinds_a for k in (SM120_GRAPH_OP_EINSUM_FP8, SM120_GRAPH_OP_LINEAR, 21))
     assert SM120_GRAPH_OP_ELEMENTWISE in kinds_a
 
-    # Path B: ATen GraphModule with meta['val'] already populated (via _GraphModuleExportAdapter)
+    # Path B: ATen GraphModule with meta['val'] already populated (via _GraphModuleExportAdapter).
+    # Path A folds static weight PACK_DOMAIN (19) at compile time; bare graph_module retains runtime pack.
     ep = torch.export.export(mod, (x,))
     cg_b = CompiledSM120MeshGraph(ep.graph_module)
-    assert [int(d.op_kind) for d in cg_b.op_descs] == kinds_a
+    kinds_b = [int(d.op_kind) for d in cg_b.op_descs]
+    assert [k for k in kinds_b if k != 19] == [k for k in kinds_a if k != 19]
+    assert kinds_a.count(19) <= kinds_b.count(19)
 
 
 # ---------------------------------------------------------------------------

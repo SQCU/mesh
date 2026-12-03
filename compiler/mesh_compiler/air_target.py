@@ -6,8 +6,7 @@ apple_silicon_capability)``.
 
 Direct Apple AIR lowering is configured as the dominant substitute for MPS/MSL
 lowering across all contexts (``lowering_policy.default_backend = "air"``),
-while preserving an explicit configuration override (``MESH_LOWERING_BACKEND``)
-and automatic fallback to MSL on unprofiled OS builds or hardware.
+while preserving an explicit configuration override (``MESH_LOWERING_BACKEND``).
 """
 
 from __future__ import annotations
@@ -33,7 +32,6 @@ class LoweringPolicy:
     default_backend: str
     dominant_substitute_for: Tuple[str, ...]
     prefer_air_in_all_contexts: bool
-    fallback_backend: str
     env_override: str
 
 
@@ -104,6 +102,28 @@ class AirCapability:
         sat_tgs = max(32, 2 * self.gpu_cores)
         allow_128 = self.has_feature("allow_128x64_tile") or (self.gpu_cores >= 32)
         if weight_kind in ("i8", "i4_hw", "bf16"):
+            # On G17X (40-core M5 Max, ABI v1): 128x64 wins at high TG counts (>=16*cores,
+            # hitting 117.7 TF INT8 / 60.3 TF BF16 at 2048x3840), while 32x64 nsg=2 beats
+            # 64x64/128x64 for 64<=M<=1024 (110.8 TF INT8 / 61.4 TF BF16 at 1024x4096 and
+            # 319 GB/s at 64x4096) and 32x32 nsg=1 saturates all 40 cores for M<=32.
+            if self.gpu_arch == "applegpu_g17x":
+                tgs_128 = (M // 128) * (N // 64)
+                if (
+                    allow_128
+                    and M >= 1536
+                    and (M % 128) == 0
+                    and (N % 64) == 0
+                    and tgs_128 >= max(sat_tgs, 16 * self.gpu_cores)
+                ):
+                    return 128, 64, 4
+                tgs_32x64 = ((M + 31) // 32) * (N // 64)
+                if M >= 64 and (N % 64) == 0 and tgs_32x64 >= max(sat_tgs, 3 * self.gpu_cores):
+                    return 32, 64, 2
+                if (M % 32) == 0 and (N % 32) == 0:
+                    return 32, 32, 1
+                if (N % 64) == 0 and tgs_32x64 >= sat_tgs:
+                    return 32, 64, 2
+                return 32, 32, 1
             if allow_128 and M >= 512 and (M % 128) == 0 and (N % 64) == 0 and ((M // 128) * (N // 64)) >= sat_tgs:
                 return 128, 64, 4
             if not allow_128:
@@ -242,7 +262,6 @@ def get_lowering_policy(config_path: Optional[Path] = None) -> LoweringPolicy:
             str(x).lower() for x in pol.get("dominant_substitute_for", ["mps", "msl"])
         ),
         prefer_air_in_all_contexts=bool(pol.get("prefer_air_in_all_contexts", True)),
-        fallback_backend=str(pol.get("fallback_backend", db.get("fallback", "msl"))).lower(),
         env_override=str(pol.get("env_override", "MESH_LOWERING_BACKEND")),
     )
 

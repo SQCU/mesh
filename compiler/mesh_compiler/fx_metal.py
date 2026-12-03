@@ -864,7 +864,7 @@ def _mesh_recurrent_carry_step(
     return (
         qb.reshape(orig_shape).contiguous(),
         q_carry.reshape(orig_shape).contiguous(),
-        sc_out.to(torch.float16).reshape(*orig_shape[:-1], n_blk).contiguous(),
+        sc_out.to(torch.float16).reshape(*orig_shape[:-1], n_blk).contiguous(),  # mesh-dtype-allow: BLK64 scale trailer
     )
 
 
@@ -875,7 +875,7 @@ def _(h_base, h_carry_q, h_carry_scale, u_in, decay=None, one_minus_decay=False)
     return (
         torch.empty_like(h_base, dtype=torch.bfloat16),
         torch.empty(h_base.shape, dtype=torch.int8, device=h_base.device),
-        torch.empty((*h_base.shape[:-1], n_blk), dtype=torch.float16, device=h_base.device),
+        torch.empty((*h_base.shape[:-1], n_blk), dtype=torch.float16, device=h_base.device),  # mesh-dtype-allow: BLK64 scale trailer
     )
 
 
@@ -919,7 +919,7 @@ def _alloc_wcodec_params(
         dt = torch.float32 if desc.atom == AtomId.FP32 else torch.bfloat16
         return (
             torch.nn.Parameter(torch.zeros(out_features, in_features, dtype=dt), requires_grad=False),
-            torch.nn.Parameter(torch.ones(1, dtype=torch.float16), requires_grad=False),
+            torch.nn.Parameter(torch.ones(1, dtype=torch.float16), requires_grad=False),  # mesh-dtype-allow: dummy scale trailer ABI
             torch.nn.Parameter(torch.zeros(64, dtype=torch.uint8), requires_grad=False),
         )
     if desc.atom == AtomId.FP4_E2M1 and desc.sparse_k == 0 and not desc.is_rotated:
@@ -945,7 +945,7 @@ def _alloc_wcodec_params(
     elif desc.scale_fmt == ScaleFmt.PER_ROW_FP32:
         ws = torch.nn.Parameter(torch.zeros(out_features, dtype=torch.float32), requires_grad=False)
     else:
-        ws = torch.nn.Parameter(torch.zeros(out_features, max(1, nb), dtype=torch.float16), requires_grad=False)
+        ws = torch.nn.Parameter(torch.zeros(out_features, max(1, nb), dtype=torch.float16), requires_grad=False)  # mesh-dtype-allow: BLK64 scale trailer
 
     if desc.sparse_k > 0:
         total_m = desc.meta_header_bytes() + out_features * nb * desc.block64_sparse_bytes()
@@ -3587,7 +3587,7 @@ def compile_bucketed_metal_plan(
 def _torch_to_mg_dtype(dt: torch.dtype) -> int:
     if dt == torch.bfloat16:
         return MG_DTYPE_BF16
-    if dt == torch.float16:
+    if dt == torch.float16:  # mesh-dtype-allow: C ABI dtype tag mapping
         return MG_DTYPE_F16
     if dt == torch.float32:
         return MG_DTYPE_F32
@@ -6748,6 +6748,141 @@ def _lower_fx_to_ir_internal(
             vals[cur_nm].buf_kind = MG_BUF_STATE
             cur_nm = vals[cur_nm].alias_of
 
+    # Pad unaligned K (K % 64 != 0) on BF16 MG_OP_LINEAR ops BEFORE run_numerics_ir_pipeline
+    # so PassSynthesizeBlockSplitDomains solves multi-dtype BlockSplit and lowers 100% in AIR
+    # with zero silent MSL drop (e.g. K=2000 -> K_pad=2048; static weights zero-padded at compile time!).
+    if enable_ir_passes and ops:
+        import numpy as _np_pad
+        from .numerics_ir import MG_OP_AIR_KERNEL as _MG_OP_AIR_KPAD
+
+        # Preserve explicit FX pad/slice chains so PassTileAlgebraify can cancel them
+        explicit_pad_outs: set[str] = set()
+        for _op in ops:
+            if _op.attrs.get("tile_pad_op") or _op.kind == MG_OP_CONCAT:
+                for _on in _op.outputs:
+                    if _on is not None:
+                        explicit_pad_outs.add(_on)
+        padded_w_cache: dict[tuple[str, int], str] = {}
+        padded_x_cache: dict[tuple[str, int], str] = {}
+        kpad_nodes: list[IRNode] = []
+        kpad_seq = 0
+        for _op in ops:
+            if (
+                _op.kind == MG_OP_LINEAR
+                and _op.mg_dtype == MG_DTYPE_BF16
+                and len(_op.inputs) >= 2
+                and _op.inputs[0] is not None
+                and _op.inputs[1] is not None
+                and _op.inputs[0] not in explicit_pad_outs
+                and _op.inputs[0] in vals
+                and _op.inputs[1] in vals
+            ):
+                M_i, N_i, K_i = int(_op.u[0]), int(_op.u[1]), int(_op.u[2])
+                has_extra = (
+                    (len(_op.inputs) > 2 and _op.inputs[2] is not None)
+                    or float(_op.f[0]) != 0.0
+                    or int(_op.u[3]) != 0
+                )
+                xv = vals[_op.inputs[0]]
+                wv = vals[_op.inputs[1]]
+                if (
+                    not has_extra
+                    and K_i > 0
+                    and (K_i % 64) != 0
+                    and xv.mg_dtype == MG_DTYPE_BF16
+                    and wv.mg_dtype == MG_DTYPE_BF16
+                ):
+                    K_pad = ((K_i + 63) // 64) * 64
+                    # 1. Pad X dynamically via fast literal AIR zero_pad_k kernel
+                    x_nm = _op.inputs[0]
+                    x_key = (x_nm, K_pad)
+                    if x_key in padded_x_cache:
+                        x_pad_nm = padded_x_cache[x_key]
+                    else:
+                        kpad_seq += 1
+                        x_pad_nm = f"__kpad_x_{kpad_seq}"
+                        vals[x_pad_nm] = IRValue(
+                            x_pad_nm,
+                            (M_i, K_pad),
+                            MG_DTYPE_BF16,
+                            M_i * K_pad * 2,
+                            domain=xv.domain,
+                        )
+                        kpad_nodes.append(
+                            IRNode(
+                                _MG_OP_AIR_KPAD,
+                                MG_DTYPE_BF16,
+                                inputs=[x_nm],
+                                outputs=[x_pad_nm],
+                                attrs={"zero_pad_k": {"rows": M_i, "K_in": K_i, "K_out": K_pad}},
+                            )
+                        )
+                        padded_x_cache[x_key] = x_pad_nm
+                    # 2. Pad static weight W ONCE at compile time (zero runtime cost!)
+                    w_nm = _op.inputs[1]
+                    w_key = (w_nm, K_pad)
+                    if w_key in padded_w_cache:
+                        w_pad_nm = padded_w_cache[w_key]
+                    elif (
+                        wv.domain == DataDomain.WEIGHT
+                        and wv.buf_kind in (MG_BUF_WEIGHT, MG_BUF_VIEW)
+                        and wv.buf_id >= 0
+                        and lib is not None
+                        and handle
+                    ):
+                        kpad_seq += 1
+                        w_pad_nm = f"__kpad_w_{kpad_seq}"
+                        src_ptr = lib.mesh_graph_buffer_ptr(handle, wv.buf_id)
+                        raw_w = _np_pad.ctypeslib.as_array(
+                            (C.c_uint16 * (N_i * K_i)).from_address(src_ptr)
+                        ).reshape(N_i, K_i)
+                        w_pad_arr = _np_pad.zeros((N_i, K_pad), dtype=_np_pad.uint16)
+                        w_pad_arr[:, :K_i] = raw_w
+                        pad_bytes = int(w_pad_arr.nbytes)
+                        w_bid = lib.mesh_graph_add_buffer(handle, pad_bytes, MG_BUF_WEIGHT, None, -1, 0)
+                        if w_bid < 0:
+                            raise RuntimeError(f"mesh_graph_add_buffer(kpad_w) failed rc={w_bid}")
+                        dptr = lib.mesh_graph_buffer_ptr(handle, w_bid)
+                        if dptr and pad_bytes:
+                            C.memmove(dptr, C.c_void_p(w_pad_arr.ctypes.data), pad_bytes)
+                        weight_bytes += pad_bytes
+                        vals[w_pad_nm] = IRValue(
+                            w_pad_nm,
+                            (N_i, K_pad),
+                            MG_DTYPE_BF16,
+                            pad_bytes,
+                            buf_id=w_bid,
+                            buf_kind=MG_BUF_WEIGHT,
+                            is_persistent=True,
+                            domain=DataDomain.WEIGHT,
+                        )
+                        padded_w_cache[w_key] = w_pad_nm
+                    else:
+                        kpad_seq += 1
+                        w_pad_nm = f"__kpad_w_{kpad_seq}"
+                        vals[w_pad_nm] = IRValue(
+                            w_pad_nm,
+                            (N_i, K_pad),
+                            MG_DTYPE_BF16,
+                            N_i * K_pad * 2,
+                            domain=wv.domain,
+                        )
+                        kpad_nodes.append(
+                            IRNode(
+                                _MG_OP_AIR_KPAD,
+                                MG_DTYPE_BF16,
+                                inputs=[w_nm],
+                                outputs=[w_pad_nm],
+                                attrs={"zero_pad_k": {"rows": N_i, "K_in": K_i, "K_out": K_pad}},
+                            )
+                        )
+                        padded_w_cache[w_key] = w_pad_nm
+                    _op.inputs[0] = x_pad_nm
+                    _op.inputs[1] = w_pad_nm
+                    _op.u[2] = K_pad
+            kpad_nodes.append(_op)
+        ops = kpad_nodes
+
     ir_graph = MeshIRGraph(nodes=ops, values=vals)
     if enable_ir_passes:
         eff_arch = node_arch if node_arch is not None else hardware
@@ -6866,6 +7001,206 @@ def _emit_compiled_metal_from_ir(
         tv = vals[rn_name]
         bid = _ensure_output_buf(rn_name)
         output_meta.append((on_name, bid, tv.shape, dt))
+
+    # 3a. Compile-time constant-folding of static weight `pack_domain` ops:
+    #     Pre-pack immutable DataDomain.WEIGHT buffers ONCE at compile time into
+    #     persistent MG_BUF_WEIGHT multi-dtype strata, eliding runtime GPU weight
+    #     packing and freeing transient page-table bytes.
+    mutated_vals: set[str] = set()
+    for _op in ops:
+        for _o in _op.outputs:
+            if _o is not None:
+                mutated_vals.add(_o)
+    folded_weight_packs = 0
+    if ops and hasattr(lib, "mesh_graph_buffer_ptr"):
+        import numpy as _np
+        from .numerics_ir import MG_OP_AIR_KERNEL
+
+        def _alloc_weight_buf(arr: Any) -> int:
+            arr_c = _np.ascontiguousarray(arr)
+            nb = int(arr_c.nbytes)
+            bid = lib.mesh_graph_add_buffer(handle, max(nb, 4), MG_BUF_WEIGHT, None, -1, 0)
+            if bid < 0:
+                raise RuntimeError(f"mesh_graph_add_buffer(folded weight, {nb}B) failed with rc={bid}")
+            dptr = lib.mesh_graph_buffer_ptr(handle, bid)
+            if dptr and nb:
+                C.memmove(dptr, C.c_void_p(arr_c.ctypes.data), nb)
+            return bid
+
+        folded_ops: list[IRNode] = []
+        for _op in ops:
+            pk = _op.attrs.get("pack_domain") if _op.kind == MG_OP_AIR_KERNEL else None
+            if (
+                pk is not None
+                and _op.inputs
+                and _op.inputs[0] is not None
+                and _op.inputs[0] in vals
+                and _op.inputs[0] not in mutated_vals
+                and pk.get("kind") in ("pack_mixed_stratum", "quant_row_i8")
+            ):
+                src_nm = _op.inputs[0]
+                src_v = vals[src_nm]
+                if (
+                    src_v.domain == DataDomain.WEIGHT
+                    and src_v.buf_kind in (MG_BUF_WEIGHT, MG_BUF_VIEW)
+                    and src_v.buf_id >= 0
+                    and src_v.mg_dtype == MG_DTYPE_BF16
+                    and all(o is not None and o not in output_val_names for o in _op.outputs)
+                ):
+                    src_ptr = lib.mesh_graph_buffer_ptr(handle, src_v.buf_id)
+                    rows_p = int(pk["rows"])
+                    k_p = int(pk["K"])
+                    if src_ptr and rows_p > 0 and k_p > 0 and src_v.nbytes >= rows_p * k_p * 2:
+                        raw_u16 = _np.ctypeslib.as_array(
+                            (C.c_uint16 * (rows_p * k_p)).from_address(src_ptr)
+                        ).reshape(rows_p, k_p)
+                        w_f32 = (raw_u16.astype(_np.uint32) << 16).view(_np.float32)
+                        if pk["kind"] == "pack_mixed_stratum" and len(_op.outputs) == 3:
+                            k_bf = int(pk["k_bf16"])
+                            qb = int(pk.get("q_bits", 8))
+                            hi_u16 = _np.ascontiguousarray(raw_u16[:, :k_bf])
+                            lo_f = w_f32[:, k_bf:]
+                            qmax = 7.0 if qb == 4 else 127.0
+                            amax = _np.maximum(_np.max(_np.abs(lo_f), axis=1), 1.0e-8).astype(_np.float32)
+                            sc_f = (amax / qmax).astype(_np.float32)
+                            inv_sc = (1.0 / sc_f)[:, None]
+                            q_i8 = _np.clip(_np.rint(lo_f * inv_sc), -qmax, qmax).astype(_np.int8)
+                            if qb == 4:
+                                q_u8 = q_i8.view(_np.uint8)
+                                lo_arr = _np.ascontiguousarray(
+                                    (q_u8[:, 0::2] & _np.uint8(0x0F))
+                                    | ((q_u8[:, 1::2] & _np.uint8(0x0F)) << _np.uint8(4))
+                                )
+                            else:
+                                lo_arr = _np.ascontiguousarray(q_i8)
+                            for out_nm, arr in zip(_op.outputs, (hi_u16, lo_arr, sc_f)):
+                                ov = vals[out_nm]
+                                ov.buf_id = _alloc_weight_buf(arr)
+                                ov.buf_kind = MG_BUF_WEIGHT
+                                ov.is_persistent = True
+                                ov.domain = DataDomain.WEIGHT
+                                ov.nbytes = int(arr.nbytes)
+                                weight_bytes += int(arr.nbytes)
+                            folded_weight_packs += 1
+                            continue
+                        if pk["kind"] == "quant_row_i8" and len(_op.outputs) == 2:
+                            amax = _np.maximum(_np.max(_np.abs(w_f32), axis=1), 1.0e-8).astype(_np.float32)
+                            sc_f = (amax / 127.0).astype(_np.float32)
+                            inv_sc = (1.0 / sc_f)[:, None]
+                            q_i8 = _np.ascontiguousarray(
+                                _np.clip(_np.rint(w_f32 * inv_sc), -127.0, 127.0).astype(_np.int8)
+                            )
+                            for out_nm, arr in zip(_op.outputs, (q_i8, sc_f)):
+                                ov = vals[out_nm]
+                                ov.buf_id = _alloc_weight_buf(arr)
+                                ov.buf_kind = MG_BUF_WEIGHT
+                                ov.is_persistent = True
+                                ov.domain = DataDomain.WEIGHT
+                                ov.nbytes = int(arr.nbytes)
+                                weight_bytes += int(arr.nbytes)
+                            folded_weight_packs += 1
+                            continue
+            folded_ops.append(_op)
+        if folded_weight_packs:
+            ir_graph.nodes = folded_ops
+            ops = ir_graph.nodes
+            ir_graph.metadata["folded_weight_packs"] = folded_weight_packs
+
+    # 3a2. Apple M5 Max Split-KV rewrite for small-Q / long-KV 8@8 INT8 FA4:
+    #      When total_batch * ceil(Q_len / BQ) < 2 * gpu_cores and KV_len >= 512,
+    #      split KV across S in {2, 4, 8} threadgroups to saturate all 40 GPU cores,
+    #      followed by a 5-us LSE-weighted reduction kernel (temp buffers live in page table).
+    if ops:
+        from .air_target import resolve_air_capability as _res_cap_skv
+        from .numerics_ir import MG_OP_AIR_KERNEL as _MG_OP_AIR_SKV
+
+        _cap_skv = _res_cap_skv()
+        _gpu_cores = int(_cap_skv.gpu_cores) if _cap_skv is not None else 40
+        skv_nodes: list[IRNode] = []
+        skv_seq = 0
+        skv_rewrites = 0
+        for _op in ops:
+            if (
+                _op.kind == _MG_OP_AIR_SKV
+                and "streaming_softmax" in _op.attrs
+                and len(_op.inputs) == 5
+                and len(_op.outputs) == 1
+            ):
+                sc = _op.attrs["streaming_softmax"]
+                sched = getattr(sc, "schedule", None)
+                if (
+                    sched is not None
+                    and sc.q_domain is not None
+                    and sc.k_domain is not None
+                    and sc.q_domain.mma_flavor(sc.k_domain) == "8@8_i8"
+                    and not sc.causal
+                    and int(sc.window_size) == 0
+                    and not sc.save_lse
+                    and sc.index_gather is None
+                    and int(sc.D_v) <= 256
+                ):
+                    BQ = int(sched.bq)
+                    BKV = int(sched.bkv)
+                    Q_l, KV_l, D_v, TB = int(sc.Q_len), int(sc.KV_len), int(sc.D_v), int(sc.total_batch)
+                    q_tgs = TB * ((Q_l + BQ - 1) // BQ)
+                    if q_tgs < 2 * _gpu_cores and KV_l >= 512:
+                        num_splits = 1
+                        for cand_s in (8, 4, 2):
+                            if (
+                                (KV_l % (cand_s * BKV)) == 0
+                                and (KV_l // cand_s) >= 256
+                                and (q_tgs * cand_s) <= 4 * _gpu_cores
+                            ):
+                                num_splits = cand_s
+                                break
+                        if num_splits > 1:
+                            skv_seq += 1
+                            op_nm = f"__skv_opart_{skv_seq}"
+                            lse_nm = f"__skv_lse_{skv_seq}"
+                            vals[op_nm] = IRValue(
+                                op_nm,
+                                (TB * num_splits, Q_l, D_v),
+                                MG_DTYPE_F32,
+                                TB * num_splits * Q_l * D_v * 4,
+                            )
+                            vals[lse_nm] = IRValue(
+                                lse_nm,
+                                (TB * num_splits, Q_l),
+                                MG_DTYPE_F32,
+                                TB * num_splits * Q_l * 4,
+                            )
+                            skv_nodes.append(
+                                IRNode(
+                                    _MG_OP_AIR_SKV,
+                                    MG_DTYPE_F32,
+                                    inputs=list(_op.inputs),
+                                    outputs=[op_nm, lse_nm],
+                                    attrs={"streaming_softmax_splitkv": {"sc": sc, "num_splits": num_splits}},
+                                )
+                            )
+                            skv_nodes.append(
+                                IRNode(
+                                    _MG_OP_AIR_SKV,
+                                    MG_DTYPE_BF16,
+                                    inputs=[op_nm, lse_nm],
+                                    outputs=list(_op.outputs),
+                                    attrs={
+                                        "splitkv_reduce": {
+                                            "total_batch": TB,
+                                            "Q_len": Q_l,
+                                            "D_v": D_v,
+                                            "num_splits": num_splits,
+                                        }
+                                    },
+                                )
+                            )
+                            skv_rewrites += 1
+                            continue
+            skv_nodes.append(_op)
+        if skv_rewrites:
+            ir_graph.nodes = skv_nodes
+            ops = ir_graph.nodes
+            ir_graph.metadata["splitkv_rewrites"] = skv_rewrites
 
     # 3b. Actively consume PassTileAlgebraify annotations BEFORE unified page-table packing:
     #   - Elide tile_elidable_slice_pad ops and rewire consumer inputs to upstream padded buffers.
@@ -7109,42 +7444,29 @@ def _emit_compiled_metal_from_ir(
 
     from .air_emitter import lower_mesh_ir_to_air
     from .air_target import (
-        detect_host_gpu_cores,
-        detect_host_identity,
-        load_capabilities_db,
         resolve_air_capability,
         resolve_lowering_backend,
     )
+    from .multi_dtype_guard import verify_no_naive_pytorch_dtype_emissions
+
+    # Mandatory hard-crash gate on emitted packed multi-dtype buffer descriptors
+    emitted_buf_descs: dict[str, Any] = {}
+    for _vnm, _vv in vals.items():
+        if _vv.mg_dtype not in (MG_DTYPE_BF16, MG_DTYPE_F16, MG_DTYPE_F32):
+            emitted_buf_descs[_vnm] = _vv
+        elif _vv.storage_codec != StorageCodec.BF16:
+            emitted_buf_descs[_vnm] = _vv
+    if emitted_buf_descs:
+        verify_no_naive_pytorch_dtype_emissions(
+            emitted_buffers=emitted_buf_descs,
+            context="fx_metal._emit_compiled_metal_from_ir",
+        )
 
     eff_backend = resolve_lowering_backend(lowering_backend)
     air_artifact = None
     if eff_backend == "air":
         try:
             air_cap = resolve_air_capability()
-            if air_cap is None:
-                # Same-OS-major fallback (e.g. Apple M5 Max on macOS 26 shares macOS 26 AIR ABI v1).
-                ver, build, gpu = detect_host_identity()
-                os_maj = (ver or "").split(".")[0]
-                if os_maj:
-                    db = load_capabilities_db()
-                    for ck, crec in db.get("capabilities", {}).items():
-                        if str(crec.get("os_product_version", "")).split(".")[0] == os_maj:
-                            base_cap = resolve_air_capability(
-                                os_product_version=crec["os_product_version"],
-                                os_build_version=crec["os_build_version"],
-                                silicon_capability=crec["apple_silicon_capability"],
-                            )
-                            if base_cap is not None:
-                                import dataclasses as _dc
-
-                                live_cores = detect_host_gpu_cores()
-                                sil = gpu.lower().replace(" ", "_") if gpu else base_cap.apple_silicon_capability
-                                air_cap = _dc.replace(
-                                    base_cap,
-                                    key=f"{ver}:{build}:{sil}~{ck}",
-                                    gpu_cores=live_cores if live_cores > 0 else base_cap.gpu_cores,
-                                )
-                            break
             air_artifact = lower_mesh_ir_to_air(ir_graph, cap=air_cap)
             if air_artifact is not None:
                 rc_air = 0

@@ -7,7 +7,6 @@ PyTorch ops and zero `/tmp/` usage.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 import pytest
 
@@ -21,11 +20,6 @@ from mesh_compiler.codec_algebra import (
     AtomId,
     BasisKind,
     CodecDescriptor,
-    DebiasScheme,
-    LIBRARY_COMPUTE_ATOMS,
-    OP_SENSITIVITY_PROFILES,
-    OpKind,
-    OpSensitivityProfile,
     OrthoWrap,
     RoundingMode,
     ScaleFmt,
@@ -33,7 +27,6 @@ from mesh_compiler.codec_algebra import (
     evaluate_operator_moments,
     lower_expr_to_descriptor,
     recover_walsh_row64,
-    select_op_representation,
     verify_antithetic_pair_correlation,
     walsh_row_mask64,
 )
@@ -42,10 +35,8 @@ from mesh_compiler.codec_optimizer import (
     NoFeasiblePlanError,
     extract_codec_pack_spec,
     optimize_network_codecs,
-    solve_graph_representations,
 )
 from mesh_compiler.codec_registry import (
-    ExecCodomain,
     OrthoBasis,
     OrthoKind,
     RAD_FWHT64_BASIS,
@@ -70,21 +61,12 @@ from mesh_compiler.numerics_ir import (
     IRNode,
     IRValue,
     MG_DTYPE_BF16,
-    MG_DTYPE_F32,
-    MG_OP_AIR_KERNEL,
-    MG_OP_DRAFT_GATHER_GQA_FWD,
     MG_OP_INKLING2_SPLIT_ATTN_FWD,
     MG_OP_LINEAR,
-    MG_OP_LINEAR_DW,
-    MG_OP_LINEAR_DX,
-    MG_OP_LM_HEAD_CE_BWD,
-    MG_OP_OPT_ADAMW,
     MG_OP_OPT_MUON_NS,
     MG_OP_WCODEC_LINEAR,
     MeshIRGraph,
     PassLowerCodecExpr,
-    PassSelectExecCodomain,
-    PassSolveUniversalRepresentations,
 )
 
 
@@ -294,137 +276,7 @@ def test_p1_bf16_zero_enum_preserved_not_coerced() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Phase 2 Universal Bias-Sensitivity & Debiasing-Codec Solver (Zero FP16)
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class _DummyChunkedOnlineLSEContract:
-    name: str = "lm_head_lse"
-    m: int = 32
-    vocab_size: int = 32768
-    hidden_dim: int = 1024
-
-
-# Match exact class name checked by solve_graph_representations contract dispatch.
-_DummyChunkedOnlineLSEContract.__name__ = "ChunkedOnlineLSEContract"
-
-
-@dataclass(frozen=True)
-class _DummyStateUpdateContract:
-    name: str = "adamw_state"
-    num_elems: int = 1024 * 1024
-
-
-_DummyStateUpdateContract.__name__ = "StateUpdateContract"
-
-
-def test_phase2_universal_representation_solver_all_ops_zero_fp16() -> None:
-    """All 8 OpKinds solve strictly library dtypes + FP32 accum + DebiasScheme, ZERO FP16."""
-    assert AtomId.FP16 not in LIBRARY_COMPUTE_ATOMS
-
-    # Profile invariant rejects non-library FP16 at construction time.
-    with pytest.raises(ValueError, match="non-library atom FP16"):
-        OpSensitivityProfile(
-            op_kind=OpKind.NS_ITER,
-            bias_sensitivity=3.0,
-            variance_sensitivity=2.0,
-            outlier_risk=0.8,
-            accum_atom=AtomId.FP32,
-            admissible_storage=(AtomId.FP16,),
-            admissible_compute=(AtomId.FP16,),
-            preferred_debias=(DebiasScheme.NONE,),
-            max_bias_rms=0.01,
-            max_var_eps=0.01,
-        )
-
-    # Every canonical OpKind solves cleanly on both SM120 and M5 Ultra.
-    for target in ("sm120", "m5_ultra"):
-        for ok in OpKind:
-            rep = select_op_representation(ok, target=target)
-            assert rep.storage_atom in LIBRARY_COMPUTE_ATOMS
-            assert rep.compute_atom in LIBRARY_COMPUTE_ATOMS
-            assert rep.storage_atom != AtomId.FP16
-            assert rep.compute_atom != AtomId.FP16
-            assert rep.accum_atom == AtomId.FP32
-            assert isinstance(rep.debias_scheme, DebiasScheme)
-
-    # Build a full MeshIRGraph containing ALL numeric op kinds + AIR kernels.
-    graph = MeshIRGraph(
-        nodes=[
-            IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["x0", "w0"], ["h0"], u=[64, 1024, 1024, 0, 0, 0, 0, 0]),
-            IRNode(MG_OP_WCODEC_LINEAR, MG_DTYPE_BF16, ["h0", "w1"], ["h1"], u=[64, 1024, 1024, int(StorageCodec.HAD_INT8), int(ExecCodomain.AUTO), 0, 0, 0]),
-            IRNode(MG_OP_LINEAR_DX, MG_DTYPE_BF16, ["dy", "w0"], ["dx"], u=[64, 1024, 1024, 0, 0, 0, 0, 0]),
-            IRNode(MG_OP_LINEAR_DW, MG_DTYPE_F32, ["dy", "x0"], ["dw"], u=[64, 1024, 1024, 0, 0, 0, 0, 0]),
-            IRNode(MG_OP_DRAFT_GATHER_GQA_FWD, MG_DTYPE_BF16, ["q", "k", "v"], ["attn_qk"], u=[64, 1024, 128, 0, 0, 0, 0, 0]),
-            IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, ["p", "v"], ["attn_pv"], u=[64, 1024, 128, 0, 0, 0, 0, 0], attrs={"attn_stage": "pv"}),
-            IRNode(MG_OP_LM_HEAD_CE_BWD, MG_DTYPE_BF16, ["h1", "lm_w"], ["ce_loss"], u=[64, 32768, 1024, 0, 0, 0, 0, 0]),
-            IRNode(MG_OP_OPT_MUON_NS, MG_DTYPE_BF16, ["g_mat"], ["ns_out"], u=[64, 1024, 1024, 0, 0, 0, 0, 0]),
-            IRNode(MG_OP_OPT_ADAMW, MG_DTYPE_F32, ["param", "grad", "m1", "m2"], ["param_next"], u=[64, 1024, 1024, 0, 0, 0, 0, 0]),
-        ],
-        values={},
-    )
-
-    plan = solve_graph_representations(graph, target="sm120")
-    assert plan.feasible is True
-    assert len(plan.assignments) == 9
-    covered_kinds = {a.op_kind for a in plan.assignments}
-    assert covered_kinds == set(OpKind)
-
-    for asgn, node in zip(plan.assignments, graph.nodes):
-        assert asgn.storage_dtype != AtomId.FP16
-        assert asgn.compute_dtype != AtomId.FP16
-        assert asgn.accum_dtype == AtomId.FP32
-        assert "solved_representation" in node.attrs
-        assert node.attrs["accum_dtype"] == "FP32"
-        assert node.attrs["compute_dtype"] != "FP16"
-        assert node.attrs["storage_dtype"] != "FP16"
-
-    # Specifically verify NS_ITER & LM_HEAD_CE on SM120 select library FP8_E4M3 + DYNAMIC_PO2_GAUGE (or BF16), NEVER FP16!
-    by_kind = {a.op_kind: a for a in plan.assignments}
-    for critical_op in (OpKind.NS_ITER, OpKind.LM_HEAD_CE):
-        asgn = by_kind[critical_op]
-        assert asgn.compute_dtype in (AtomId.FP8_E4M3, AtomId.BF16)
-        if asgn.compute_dtype == AtomId.FP8_E4M3:
-            assert asgn.debias_scheme == DebiasScheme.DYNAMIC_PO2_GAUGE
-        assert asgn.accum_dtype == AtomId.FP32
-
-    # Under an ultra-tight bias budget, NS_ITER / LM_HEAD_CE cleanly upgrade to BF16 (still NEVER FP16).
-    tight_plan = solve_graph_representations(
-        [OpKind.NS_ITER, OpKind.LM_HEAD_CE, _DummyChunkedOnlineLSEContract(), _DummyStateUpdateContract()],
-        target="sm120",
-        bias_budget=1e-4,
-    )
-    assert tight_plan.feasible is True
-    for a in tight_plan.assignments:
-        assert a.compute_dtype in (AtomId.BF16, AtomId.FP32)
-        assert a.accum_dtype == AtomId.FP32
-
-    # Infeasible byte budget fails closed with NoFeasiblePlanError.
-    with pytest.raises(NoFeasiblePlanError, match="byte_budget_exceeded"):
-        solve_graph_representations(graph, target="sm120", byte_budget=1.0, fail_closed=True)
-
-    # PassSelectExecCodomain & PassSolveUniversalRepresentations wire through MeshIRGraph cleanly.
-    g2 = MeshIRGraph(
-        nodes=[
-            IRNode(MG_OP_OPT_MUON_NS, MG_DTYPE_BF16, ["g"], ["g_orth"], u=[64, 512, 512, 0, 0, 0, 0, 0]),
-            IRNode(MG_OP_OPT_ADAMW, MG_DTYPE_F32, ["w", "dw"], ["w_new"], u=[64, 512, 512, 0, 0, 0, 0, 0]),
-        ],
-        values={},
-    )
-    n_resolved = PassSelectExecCodomain(target="sm120_rtx5090").run(g2)
-    assert n_resolved == 2
-    assert g2.nodes[0].attrs["compute_dtype"] == "FP8_E4M3"
-    assert g2.nodes[0].attrs["debias_scheme"] == "dynamic_po2_gauge"
-    assert g2.nodes[1].attrs["accum_dtype"] == "FP32"
-    assert "universal_representation_plan" in g2.metadata
-
-    n_uni = PassSolveUniversalRepresentations(target="sm120").run(g2)
-    assert n_uni == 2
-
-
-# ---------------------------------------------------------------------------
-# 6. Phase 2 Native & IR Dtype Linter
+# 5. Native & IR Dtype Linter
 # ---------------------------------------------------------------------------
 
 

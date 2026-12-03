@@ -577,11 +577,228 @@ def lint_fx_manual_dtype_casts(
     return interior_float_casts
 
 
+_NAIVE_COMPILER_DTYPE_ATTRS = frozenset(
+    {
+        "bfloat16",
+        "float16",
+        "half",
+        "float32",
+        "float",
+        "float64",
+        "double",
+    }
+)
+
+_TENSOR_ALLOC_FUNCS = frozenset(
+    {
+        "empty",
+        "empty_like",
+        "empty_strided",
+        "zeros",
+        "zeros_like",
+        "ones",
+        "ones_like",
+        "full",
+        "full_like",
+        "randn",
+        "randn_like",
+        "rand",
+        "rand_like",
+        "tensor",
+        "as_tensor",
+        "arange",
+        "linspace",
+        "new_empty",
+        "new_zeros",
+        "new_ones",
+        "new_full",
+    }
+)
+
+# Single canonical type-authority boundary files permitted to reference naive PyTorch float dtypes.
+_TYPE_AUTHORITY_EXEMPT_FILES = frozenset(
+    {
+        "multi_dtype_guard.py",
+        "codec_registry.py",
+        "dtype_lint.py",
+    }
+)
+
+
+def _naive_torch_dtype_in_expr(expr: ast.AST) -> str | None:
+    if isinstance(expr, ast.Attribute) and expr.attr in _NAIVE_COMPILER_DTYPE_ATTRS:
+        if isinstance(expr.value, ast.Name) and expr.value.id in ("torch", "t"):
+            return f"{expr.value.id}.{expr.attr}"
+    return None
+
+
+def forbid_compiler_bf16_declarations(
+    source: str,
+    filename: str = "<string>",
+) -> list[DtypeLintFinding]:
+    """AST rule forbidding inlined ``torch.bfloat16``/``float16``/``float32``/``float64``
+    tensor allocations and casts inside compiler lowering/emitter files outside the single
+    type-authority boundary.
+    """
+    if Path(filename).name in _TYPE_AUTHORITY_EXEMPT_FILES:
+        return []
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError:
+        return []
+
+    lines = source.splitlines()
+
+    def _snip(lineno: int) -> str:
+        if 1 <= lineno <= len(lines):
+            return lines[lineno - 1].strip()
+        return ""
+
+    findings: list[DtypeLintFinding] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+
+        # 1. Method casts: x.bfloat16(), x.half(), x.float(), x.double(), x.to(torch.bfloat16)
+        if isinstance(node.func, ast.Attribute):
+            attr = node.func.attr
+            if attr in _CAST_METHODS and not node.args and not node.keywords:
+                findings.append(
+                    DtypeLintFinding(
+                        filename=filename,
+                        line=node.lineno,
+                        col=node.col_offset,
+                        kind="forbid_compiler_bf16_declarations",
+                        snippet=_snip(node.lineno),
+                        message=(
+                            f"Forbidden inlined `.{attr}()` cast in compiler lowering/emitter code: "
+                            "all tensor dtypes must flow from the single multi-dtype-per-tensor "
+                            "type authority (`multi_dtype_guard` / `codec_algebra` / `codec_optimizer`)."
+                        ),
+                    )
+                )
+                continue
+
+            if attr in ("to", "type"):
+                dt_hit: str | None = None
+                for arg in node.args:
+                    dt_hit = _naive_torch_dtype_in_expr(arg)
+                    if dt_hit:
+                        break
+                if dt_hit is None:
+                    for kw in node.keywords:
+                        if kw.arg == "dtype":
+                            dt_hit = _naive_torch_dtype_in_expr(kw.value)
+                            if dt_hit:
+                                break
+                if dt_hit is not None:
+                    findings.append(
+                        DtypeLintFinding(
+                            filename=filename,
+                            line=node.lineno,
+                            col=node.col_offset,
+                            kind="forbid_compiler_bf16_declarations",
+                            snippet=_snip(node.lineno),
+                            message=(
+                                f"Forbidden inlined `.{attr}({dt_hit})` in compiler lowering/emitter code: "
+                                "dense naive PyTorch float tensors are forbidden; emit certified "
+                                "multi-dtype-per-tensor packed buffers (`uint8`/`uint32` + scales)."
+                            ),
+                        )
+                    )
+                    continue
+
+            # 2. Tensor allocations: torch.empty/zeros/ones/full/randn/tensor(..., dtype=torch.bfloat16|float16|float32)
+            if attr in _TENSOR_ALLOC_FUNCS:
+                dt_hit = None
+                for kw in node.keywords:
+                    if kw.arg == "dtype":
+                        dt_hit = _naive_torch_dtype_in_expr(kw.value)
+                        if dt_hit:
+                            break
+                if dt_hit is None:
+                    for arg in node.args:
+                        dt_hit = _naive_torch_dtype_in_expr(arg)
+                        if dt_hit:
+                            break
+                if dt_hit is not None:
+                    findings.append(
+                        DtypeLintFinding(
+                            filename=filename,
+                            line=node.lineno,
+                            col=node.col_offset,
+                            kind="forbid_compiler_bf16_declarations",
+                            snippet=_snip(node.lineno),
+                            message=(
+                                f"Forbidden naive float tensor allocation `{attr}(..., dtype={dt_hit})` "
+                                "inside compiler lowering/emitter code: allocate packed multi-dtype "
+                                "buffers via `MultiDtypePackedBuffer` instead."
+                            ),
+                        )
+                    )
+                    continue
+
+        # 3. Any other call passing an explicit `dtype=torch.bfloat16/float16/float32/float64` kwarg
+        for kw in node.keywords:
+            if kw.arg == "dtype":
+                dt_hit = _naive_torch_dtype_in_expr(kw.value)
+                if dt_hit is not None:
+                    findings.append(
+                        DtypeLintFinding(
+                            filename=filename,
+                            line=kw.lineno,
+                            col=kw.col_offset,
+                            kind="forbid_compiler_bf16_declarations",
+                            snippet=_snip(kw.lineno),
+                            message=(
+                                f"Forbidden inlined `dtype={dt_hit}` declaration in compiler lowering/emitter code: "
+                                "consolidate all dtype authority in `multi_dtype_guard` / `codec_algebra`."
+                            ),
+                        )
+                    )
+                    break
+
+    findings.sort(key=lambda f: (f.line, f.col))
+    return findings
+
+
+def lint_compiler_no_naive_dtypes(
+    paths: str | Path | Iterable[str | Path],
+    *,
+    fail_on_findings: bool = False,
+) -> list[DtypeLintFinding]:
+    """Lint compiler lowering/emitter Python files for forbidden inlined naive PyTorch float declarations."""
+    path_list = [paths] if isinstance(paths, (str, Path)) else list(paths)
+    out: list[DtypeLintFinding] = []
+    for raw in path_list:
+        p = Path(raw)
+        if p.is_file():
+            files = [p] if p.suffix.lower() == ".py" else []
+        elif p.is_dir():
+            files = sorted(fp for fp in p.rglob("*.py") if fp.is_file())
+        else:
+            files = []
+        for fp in files:
+            try:
+                src = fp.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            out.extend(forbid_compiler_bf16_declarations(src, str(fp)))
+
+    out.sort(key=lambda f: (f.filename, f.line, f.col))
+    if fail_on_findings and out:
+        raise DtypeLintError(
+            f"Found {len(out)} forbidden naive PyTorch dtype declaration(s) in compiler code",
+            out,
+        )
+    return out
+
+
 def _main(argv: list[str] | None = None) -> int:
     import argparse
 
     ap = argparse.ArgumentParser(
-        description="Lint Python/IR and native files for hand-tuned or non-library f16 dtype casts."
+        description="Lint Python/IR and native files for hand-tuned, non-library f16, or naive compiler dtype declarations."
     )
     ap.add_argument("paths", nargs="+", help="Files or directories to lint.")
     ap.add_argument(
@@ -595,12 +812,19 @@ def _main(argv: list[str] | None = None) -> int:
         help="Run native + IR non-library f16 linter across .cu/.cuh/.h/.mm/.metal/.py files.",
     )
     ap.add_argument(
+        "--no-naive-dtypes",
+        action="store_true",
+        help="Forbid inlined torch.bfloat16/float16/float32 tensor allocations and casts in compiler code.",
+    )
+    ap.add_argument(
         "--strict",
         action="store_true",
         help="Exit with code 1 if any findings are reported.",
     )
     args = ap.parse_args(argv)
-    if args.native:
+    if args.no_naive_dtypes:
+        findings = lint_compiler_no_naive_dtypes(args.paths)
+    elif args.native:
         findings = lint_native_and_ir_dtypes(args.paths, strict=True)
     else:
         findings = lint_paths(

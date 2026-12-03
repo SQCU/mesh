@@ -258,11 +258,17 @@ def _build_kv_frontier(
     violations: list[str] | None = None,
 ) -> list[LayerCodecCandidate]:
     """Build Pareto lower-convex-hull over first-class ``KVCacheCodec`` (hot/cold/K=V) candidates."""
-    hot_opts: list[CodecExpr] = [ATOM_WIRE_BF16, OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8)]
-    cold_opts: list[CodecExpr] = [
-        ATOM_WIRE_BF16,
+    hp_kv = ATOM_FP8_E4M3 if node.supports_mma(HwOperand.FP8) else OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8)
+    hot_opts: list[CodecExpr] = [
+        hp_kv,
         OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8),
+        SparseOutlierSplit(2, 64, hp_kv, OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)),
+    ]
+    cold_opts: list[CodecExpr] = [
+        OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8),
+        SparseOutlierSplit(2, 64, hp_kv, OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)),
         OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6),
+        SparseOutlierSplit(2, 64, hp_kv, OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4)),
         OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4),
         ATOM_RVQ_27B,
     ]
@@ -365,15 +371,16 @@ def _build_wire_frontier(
             tuple(dict.fromkeys((*spec.comm_cut_left, *spec.comm_cut_right)))
         )
 
+    hp_wire = ATOM_FP8_E4M3 if node.supports_mma(HwOperand.FP8) else OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8)
     payloads: list[CodecExpr] = [
-        ATOM_WIRE_BF16,
+        SparseOutlierSplit(2, 64, hp_wire, OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)),
+        SparseOutlierSplit(2, 64, hp_wire, OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4)),
         OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8),
         OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6),
-        SparseOutlierSplit(2, 64, ATOM_FP32, OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)),
         OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4),
     ]
     if allow_lut_atoms:
-        payloads.append(OrthoWrap(RAD_FWHT64_BASIS, ATOM_LUT4_16))
+        payloads.append(SparseOutlierSplit(2, 64, hp_wire, OrthoWrap(RAD_FWHT64_BASIS, ATOM_LUT4_16)))
 
     n_elems = float(max(1, spec.m) * max(1, spec.n))
     pts: list[LayerCodecCandidate] = []
@@ -515,18 +522,22 @@ def _build_layer_frontier(
     g_fp4 = _g(a_fp4)
     g_fp8 = _g(a_fp8)
 
+    hp_outlier = g_fp8 if node.supports_mma(HwOperand.FP8) else fwht_i8
     base_leaves: list[CodecExpr] = [fwht_i4, g_fp4, fwht_fp4, fwht_i6, g_fp8, fwht_fp8, fwht_i8]
     if allow_lut_atoms:
         base_leaves.insert(1, fwht_lut4)
 
-    cands: list[CodecExpr] = list(base_leaves)
-    # Compositional SparseOutlierSplit(k) over EVERY terminal numeric atom (not hardcoded to INT4/INT6!)
+    # For multi-channel adaptive-optimization tensors (kt >= 64), ALWAYS emit
+    # multi-dtype-per-tensor stratified plans (SparseOutlierSplit / BlockSplitSum /
+    # ResidualCode / SubspaceSplitSum) — never naive uniform BF16 storage buffers!
+    cands: list[CodecExpr] = [] if kt >= 64 else list(base_leaves)
+    # Compositional SparseOutlierSplit(k) with certified non-BF16 outlier stratum over every bulk leaf
     for k_out in (1, 2, 4):
         for bulk_leaf in base_leaves:
-            cands.append(SparseOutlierSplit(k_out, 64, ATOM_WIRE_BF16, bulk_leaf))
-    sel2_i4 = SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, fwht_i4)
-    sel2_lut4 = SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, fwht_lut4)
-    sel2_i6 = SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, fwht_i6)
+            cands.append(SparseOutlierSplit(k_out, 64, hp_outlier, bulk_leaf))
+    sel2_i4 = SparseOutlierSplit(2, 64, hp_outlier, fwht_i4)
+    sel2_lut4 = SparseOutlierSplit(2, 64, hp_outlier, fwht_lut4)
+    sel2_i6 = SparseOutlierSplit(2, 64, hp_outlier, fwht_i6)
 
     # Higher-order ResidualCode (both low-rank SVD and 2-term full-rank)
     if min(nt, kt) >= 128:
@@ -539,17 +550,17 @@ def _build_layer_frontier(
                     cands.append(
                         ResidualCode(base=bc, residual=ATOM_INT8, rank_r=r, n_total=nt, k_total=kt, mmse_gauge=True)
                     )
-        cands.append(ResidualCode(base=g_fp4, residual=g_fp4, rank_r=0, n_total=nt, k_total=kt, mmse_gauge=True))
+        cands.append(ResidualCode(base=g_fp4, residual=g_fp8, rank_r=0, n_total=nt, k_total=kt, mmse_gauge=True))
 
-    # Higher-order SubspaceSplitSum (exact sensitive subspace + compressed complement)
+    # Higher-order SubspaceSplitSum (high-precision non-BF16 sensitive subspace + compressed complement)
     if spec.allow_subspace_split and kt >= 256:
         for r in (16, 32, 64):
             if r * 8 <= kt:
                 for comp in (fwht_i4, sel2_i4, fwht_lut4, sel2_lut4, fwht_i6, sel2_i6, g_fp4):
-                    cands.append(SubspaceSplitSum(rank_r=r, k_total=kt, subspace=ATOM_FP32, complement=comp))
+                    cands.append(SubspaceSplitSum(rank_r=r, k_total=kt, subspace=hp_outlier, complement=comp))
 
-    # Nested BlockSplitSum (including ResidualCode & SparseOutlierSplit bulk with k_hp=0 and k_hp>0)
-    if kt >= 256 and (kt % 64) == 0:
+    # Nested BlockSplitSum (multi-dtype-per-tensor stratified columns, zero dense BF16 strata)
+    if kt >= 128 and (kt % 64) == 0:
         bulk_opts: list[CodecExpr] = [fwht_i4, sel2_i4, g_fp4]
         if allow_lut_atoms:
             bulk_opts.extend([fwht_lut4, sel2_lut4])
@@ -572,15 +583,19 @@ def _build_layer_frontier(
                 k_mid = (int(rem * mf) // 64) * 64
                 k_bulk = ((rem - k_mid) // 64) * 64
                 k_hp_eff = kt - k_bulk - k_mid
-                if k_bulk <= 0 or k_mid <= 0:
+                if k_bulk <= 0 or (k_mid <= 0 and k_hp_eff <= 0):
                     continue
                 for bc in bulk_opts:
-                    for mc in (fwht_i6, sel2_i6, fwht_i8):
+                    if k_mid <= 0:
+                        strata = [BlockStratum("bulk", k_bulk, bc), BlockStratum("hp", k_hp_eff, hp_outlier)]
+                        cands.append(BlockSplitSum(strata=tuple(strata), perm_indices=ranked_asc, k_total=kt))
+                        continue
+                    for mc in (fwht_i6, sel2_i6, g_fp8, fwht_i8):
                         if effective_bpe(mc) <= effective_bpe(bc):
                             continue
                         strata = [BlockStratum("bulk", k_bulk, bc), BlockStratum("mid", k_mid, mc)]
                         if k_hp_eff > 0:
-                            strata.append(BlockStratum("hp", k_hp_eff, ATOM_WIRE_BF16))
+                            strata.append(BlockStratum("hp", k_hp_eff, hp_outlier))
                         cands.append(BlockSplitSum(strata=tuple(strata), perm_indices=ranked_asc, k_total=kt))
 
     n_params = float(nt * kt)

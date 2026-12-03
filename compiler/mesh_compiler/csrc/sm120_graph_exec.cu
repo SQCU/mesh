@@ -2,9 +2,9 @@
 // Whole-Graph Native C++ / CUDA-Graph Executor for Blackwell SM120 (sm_120a).
 // Executes an entire MeshIRGraph schedule (Sm120OpDesc[]) in ONE native C++
 // call (sm120_graph_run) with unified static GPU arena, zero-copy alias slots,
-// and optional native cudaGraphExec_t capture & replay.
-// ZERO Python per-node loop, ZERO eager PyTorch ops, ZERO fallbacks.
-// Strictly canonical library dtypes only: BF16, FP8_E4M3, FP32, INT32/INT64.
+// static Split-K scratch, typed BlockSplit pack/FA4/mixed-NVFP4 ops, and
+// optional native cudaGraphExec_t capture & replay.
+// Strictly canonical library dtypes only: BF16, FP8_E4M3, NVFP4, INT8, FP32, INT32/INT64.
 
 #include <algorithm>
 #include <cuda_bf16.h>
@@ -16,16 +16,17 @@
 #include <string.h>
 
 extern "C" {
-int sm120_einsum_gemm_bf16(
-    const void* A, const void* B, const void* C, void* O,
-    int32_t batch, int32_t M, int32_t N, int32_t K,
-    int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo,
-    int64_t ba, int64_t bb, int64_t bc, int64_t bo,
-    int32_t ta, int32_t tb, int32_t sym, float alpha, float beta, float softcap, int32_t act, void* stream_ptr);
-int sm120_einsum_gemm_fp8_e4m3(
+int64_t sm120_einsum_gemm_scratch_bytes(int32_t batch, int32_t M, int32_t N, int32_t K, int32_t ta, int32_t tb, int32_t sym);
+int sm120_einsum_gemm_bf16_ex(
+    const void* A, const void* B, const void* C, void* O, int32_t batch, int32_t M, int32_t N, int32_t K,
+    int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo, int64_t ba, int64_t bb, int64_t bc, int64_t bo,
+    int32_t ta, int32_t tb, int32_t sym, float alpha, float beta, float softcap, int32_t act,
+    void* scratch_ptr, int64_t scratch_bytes, void* stream_ptr);
+int sm120_einsum_gemm_fp8_e4m3_ex(
     const void* A, const void* B, const void* sa, const void* sb, const void* C, void* O,
     int32_t M, int32_t N, int32_t K, int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo,
-    int32_t sym, float alpha, float beta, void* stream_ptr);
+    int32_t sym, float alpha, float beta, float softcap, int32_t act,
+    void* scratch_ptr, int64_t scratch_bytes, void* stream_ptr);
 int sm120_polar_express_bf16(
     const void* g_ptr, void* out_ptr, void* scratch_ptr, int64_t scratch_bytes,
     int32_t rows, int32_t cols, int32_t steps, const void* coeffs_abc, float eps, int32_t use_fp8, void* stream_ptr);
@@ -65,8 +66,7 @@ typedef int (*Sm120Fa4QuantFn)(
     const void* Q, const void* K, const void* V, const void* sQ, const void* sK, void* O,
     int Q_len, int KV_len, int D, int total_batch, int ndim, const int* b_dims,
     const int64_t* b_sq, const int64_t* b_sk, const int64_t* b_sv, const int64_t* b_so,
-    int64_t sq_m, int64_t sk_l, int64_t sv_l, int64_t so_m,
-    float scale, int causal, int causal_diag, void* stream);
+    int64_t sq_m, int64_t sk_l, int64_t sv_l, int64_t so_m, float scale, int causal, int causal_diag, void* stream);
 typedef int (*Sm120Fa4MixedNvfp4Fn)(
     const void* Q_hi, const void* K_hi, const void* Q_fp4, const void* K_fp4,
     const void* sQ, const void* sK, const void* V, void* O,
@@ -119,11 +119,11 @@ static_assert(sizeof(Sm120OpDesc) == 136, "Sm120OpDesc ABI size must be 136 byte
 namespace {
 
 constexpr int64_t kGraphArenaAlign = 256;
+constexpr int64_t kMaxFp8SplitKBytes = 32LL << 20;
 
 __host__ __device__ __forceinline__ int64_t align_up_graph(int64_t v, int64_t a) {
     return (v <= 0) ? 0 : (((v + a - 1) / a) * a);
 }
-
 __device__ __forceinline__ float block_reduce_sum_256(float v) {
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
@@ -139,12 +139,15 @@ __device__ __forceinline__ float block_reduce_sum_256(float v) {
     __syncthreads();
     return sm[0];
 }
-
+__device__ __forceinline__ float warp_max_f32(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, o));
+    return v;
+}
 __device__ __forceinline__ float gelu_tanh_f32(float x) {
     return 0.5f * x * (1.0f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x)));
 }
 __device__ __forceinline__ float silu_f32(float x) { return x / (1.0f + expf(-x)); }
-
 __device__ __forceinline__ float eval_ew_op(int32_t sub, float a, float b, float c0, float c1) {
     switch (sub) {
         case SM120_EW_ADD:        return a + b;
@@ -173,18 +176,21 @@ __device__ __forceinline__ float eval_ew_op(int32_t sub, float a, float b, float
         default:                  return a;
     }
 }
-
 __device__ __forceinline__ float load_elem_f32(const void* ptr, int64_t idx, bool is_f32) {
-    return is_f32 ? reinterpret_cast<const float*>(ptr)[idx]
-                  : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(ptr)[idx]);
+    return is_f32 ? reinterpret_cast<const float*>(ptr)[idx] : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(ptr)[idx]);
 }
 __device__ __forceinline__ void store_elem_f32(void* ptr, int64_t idx, float v, bool is_f32) {
     if (is_f32) reinterpret_cast<float*>(ptr)[idx] = v;
     else reinterpret_cast<__nv_bfloat16*>(ptr)[idx] = __float2bfloat16(v);
 }
+__device__ __forceinline__ uint8_t f32_to_e2m1_nib(float v) {
+    const float a = fabsf(v);
+    const uint8_t idx = (a >= 0.25f) + (a >= 0.75f) + (a >= 1.25f) + (a >= 1.75f) + (a >= 2.5f) + (a >= 3.5f) + (a >= 5.0f);
+    return ((v < 0.0f) ? 8u : 0u) | idx;
+}
 
 // ============================================================================
-// Native Strictly-Library-Dtype General FX Kernels (BF16 + FP32 Accum)
+// Native Strictly-Library-Dtype General FX & Typed Pack Kernels
 // ============================================================================
 
 __global__ void sm120_rms_norm_bf16_kernel(
@@ -196,37 +202,29 @@ __global__ void sm120_rms_norm_bf16_kernel(
     if (r >= rows) return;
     const int tid = static_cast<int>(threadIdx.x);
     const bool gemma = (flags & 1) != 0, pre_add = (flags & 2) != 0;
-    const bool w1_f32 = (flags & 4) != 0, w2_f32 = (flags & 8) != 0;
-    const bool io_f32 = (flags & 16) != 0, sc_f32 = (flags & 32) != 0;
+    const bool w1_f32 = (flags & 4) != 0, w2_f32 = (flags & 8) != 0, io_f32 = (flags & 16) != 0, sc_f32 = (flags & 32) != 0;
     const int64_t base = r * dim;
-    const float sc_val = (scal_ptr != nullptr) ? load_elem_f32(scal_ptr, 0, sc_f32) : 1.0f;
+    const float sc_val = scal_ptr ? load_elem_f32(scal_ptr, 0, sc_f32) : 1.0f;
 
     if (pre_add) {
         float ss = 0.0f;
         for (int64_t c = tid; c < dim; c += blockDim.x) {
-            float xv = load_elem_f32(x_ptr, base + c, io_f32);
-            float hv = res_ptr ? (xv + load_elem_f32(res_ptr, base + c, io_f32)) : xv;
+            float hv = load_elem_f32(x_ptr, base + c, io_f32) + (res_ptr ? load_elem_f32(res_ptr, base + c, io_f32) : 0.0f);
             if (out2_ptr) store_elem_f32(out2_ptr, base + c, hv, io_f32);
             ss = fmaf(hv, hv, ss);
         }
         const float inv = rsqrtf(block_reduce_sum_256(ss) / static_cast<float>(dim) + eps);
         for (int64_t c = tid; c < dim; c += blockDim.x) {
             float hv = out2_ptr ? load_elem_f32(out2_ptr, base + c, io_f32)
-                : (res_ptr ? (load_elem_f32(x_ptr, base + c, io_f32) + load_elem_f32(res_ptr, base + c, io_f32))
-                           : load_elem_f32(x_ptr, base + c, io_f32));
+                : (load_elem_f32(x_ptr, base + c, io_f32) + (res_ptr ? load_elem_f32(res_ptr, base + c, io_f32) : 0.0f));
             float w = w1_ptr ? load_elem_f32(w1_ptr, c, w1_f32) : (gemma ? 0.0f : 1.0f);
             store_elem_f32(out1_ptr, base + c, hv * inv * (gemma ? (w + 1.0f) : w), io_f32);
         }
         return;
     }
-
     float ss1 = 0.0f;
-    for (int64_t c = tid; c < dim; c += blockDim.x) {
-        float xv = load_elem_f32(x_ptr, base + c, io_f32);
-        ss1 = fmaf(xv, xv, ss1);
-    }
+    for (int64_t c = tid; c < dim; c += blockDim.x) { float xv = load_elem_f32(x_ptr, base + c, io_f32); ss1 = fmaf(xv, xv, ss1); }
     const float inv1 = rsqrtf(block_reduce_sum_256(ss1) / static_cast<float>(dim) + eps);
-
     float ss2 = 0.0f;
     for (int64_t c = tid; c < dim; c += blockDim.x) {
         float xv = load_elem_f32(x_ptr, base + c, io_f32);
@@ -249,12 +247,9 @@ __global__ void sm120_rms_norm_bf16_kernel(
 __global__ void sm120_elementwise_bf16x2_kernel(
     const __nv_bfloat162* __restrict__ a, const __nv_bfloat162* __restrict__ b,
     __nv_bfloat162* __restrict__ out, int64_t n2, int32_t sub, float c0, float c1) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < n2; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        float2 fa = __bfloat1622float2(a[i]);
-        float2 fb = b ? __bfloat1622float2(b[i]) : make_float2(0.0f, 0.0f);
-        out[i] = __floats2bfloat162_rn(eval_ew_op(sub, fa.x, fb.x, c0, c1),
-                                       eval_ew_op(sub, fa.y, fb.y, c0, c1));
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n2; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        float2 fa = __bfloat1622float2(a[i]), fb = b ? __bfloat1622float2(b[i]) : make_float2(0.0f, 0.0f);
+        out[i] = __floats2bfloat162_rn(eval_ew_op(sub, fa.x, fb.x, c0, c1), eval_ew_op(sub, fa.y, fb.y, c0, c1));
     }
 }
 
@@ -263,30 +258,17 @@ __global__ void sm120_elementwise_general_kernel(
     int64_t numel, int32_t sub, int64_t u2, int64_t u3, float c0, float c1, int32_t flags) {
     const bool io_f32 = (flags & 1) != 0, b_f32 = ((flags & 2) != 0) || io_f32;
     const bool tile_slice = (flags & 4) != 0, tile_pad = (flags & 8) != 0;
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        if (sub == SM120_EW_CAST_BF16_F32) {
-            reinterpret_cast<float*>(out_ptr)[i] = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(a_ptr)[i]);
-            continue;
-        }
-        if (sub == SM120_EW_CAST_F32_BF16) {
-            reinterpret_cast<__nv_bfloat16*>(out_ptr)[i] = __float2bfloat16(reinterpret_cast<const float*>(a_ptr)[i]);
-            continue;
-        }
-        if (sub == SM120_EW_COPY && tile_slice && u2 > 0 && u3 > 0) {
-            store_elem_f32(out_ptr, i, load_elem_f32(a_ptr, (i / u2) * u3 + (i % u2), io_f32), io_f32);
-            continue;
-        }
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        if (sub == SM120_EW_CAST_BF16_F32) { reinterpret_cast<float*>(out_ptr)[i] = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(a_ptr)[i]); continue; }
+        if (sub == SM120_EW_CAST_F32_BF16) { reinterpret_cast<__nv_bfloat16*>(out_ptr)[i] = __float2bfloat16(reinterpret_cast<const float*>(a_ptr)[i]); continue; }
+        if (sub == SM120_EW_COPY && tile_slice && u2 > 0 && u3 > 0) { store_elem_f32(out_ptr, i, load_elem_f32(a_ptr, (i / u2) * u3 + (i % u2), io_f32), io_f32); continue; }
         if (sub == SM120_EW_COPY && tile_pad && u2 > 0 && u3 > 0) {
             const int64_t row = i / u3, col = i % u3;
             store_elem_f32(out_ptr, i, (col < u2) ? load_elem_f32(a_ptr, row * u2 + col, io_f32) : 0.0f, io_f32);
             continue;
         }
         float av = load_elem_f32(a_ptr, i, io_f32), bv = 0.0f;
-        if (b_ptr) {
-            const int64_t bi = (u2 == 1) ? 0 : ((u2 > 1 && u2 < numel) ? (i % u2) : i);
-            bv = load_elem_f32(b_ptr, bi, b_f32);
-        }
+        if (b_ptr) bv = load_elem_f32(b_ptr, (u2 == 1) ? 0 : ((u2 > 1 && u2 < numel) ? (i % u2) : i), b_f32);
         store_elem_f32(out_ptr, i, eval_ew_op(sub, av, bv, c0, c1), io_f32);
     }
 }
@@ -296,11 +278,9 @@ __global__ void sm120_embedding_bf16_kernel(
     int64_t B, int64_t D, int64_t V, float scale, int32_t flags) {
     const bool idx_i64 = (flags & 1) != 0, val_f32 = (flags & 2) != 0;
     const bool vec_ok = (!val_f32) && (scale == 1.0f) && ((D & 7) == 0)
-        && ((reinterpret_cast<uintptr_t>(table_ptr) & 15) == 0)
-        && ((reinterpret_cast<uintptr_t>(out_ptr) & 15) == 0);
+        && ((reinterpret_cast<uintptr_t>(table_ptr) & 15) == 0) && ((reinterpret_cast<uintptr_t>(out_ptr) & 15) == 0);
     for (int64_t r = static_cast<int64_t>(blockIdx.x); r < B; r += static_cast<int64_t>(gridDim.x)) {
-        const int64_t id = idx_i64 ? reinterpret_cast<const int64_t*>(idx_ptr)[r]
-                                   : static_cast<int64_t>(reinterpret_cast<const int32_t*>(idx_ptr)[r]);
+        const int64_t id = idx_i64 ? reinterpret_cast<const int64_t*>(idx_ptr)[r] : static_cast<int64_t>(reinterpret_cast<const int32_t*>(idx_ptr)[r]);
         const bool ok = (id >= 0) && (V <= 0 || id < V);
         if (vec_ok) {
             const int64_t d8 = D >> 3;
@@ -324,8 +304,7 @@ __global__ void sm120_head_norm_rope_kv_bf16_kernel(
     const int bi = static_cast<int>(blockIdx.x), hi = static_cast<int>(blockIdx.y);
     if (bi >= B_tot || head_dim <= 0 || head_dim > 1024) return;
     const int tid = static_cast<int>(threadIdx.x), half = head_dim >> 1, ql = (q_len > 0) ? q_len : 1;
-    const int64_t p0 = pos_ptr ? (pos_i64 ? reinterpret_cast<const int64_t*>(pos_ptr)[0]
-                                          : static_cast<int64_t>(reinterpret_cast<const int32_t*>(pos_ptr)[0])) : 0;
+    const int64_t p0 = pos_ptr ? (pos_i64 ? reinterpret_cast<const int64_t*>(pos_ptr)[0] : static_cast<int64_t>(reinterpret_cast<const int32_t*>(pos_ptr)[0])) : 0;
     const int64_t p_val = p0 + (bi % ql), slot_lim = static_cast<int64_t>(max_seq - 1);
     const int64_t slot_idx = (window > 0) ? (p_val % max_seq) : ((p_val < slot_lim) ? p_val : slot_lim);
     const bool is_q = (hi < h_q), is_k = (!is_q) && (hi < h_q + h_kv), is_v = (!is_q) && (!is_k);
@@ -342,27 +321,19 @@ __global__ void sm120_head_norm_rope_kv_bf16_kernel(
     for (int d = tid; d < head_dim; d += blockDim.x) { float v = __bfloat162float(src[d]); sh[d] = v; ss = fmaf(v, v, ss); }
     const float inv = rsqrtf(block_reduce_sum_256(ss) / static_cast<float>(head_dim) + eps);
     const __nv_bfloat16* wp = is_q ? w_q : (is_k ? w_k : nullptr);
-    for (int d = tid; d < head_dim; d += blockDim.x) {
-        float v = sh[d] * inv;
-        sh[d] = wp ? (v * __bfloat162float(wp[d])) : v;
-    }
+    for (int d = tid; d < head_dim; d += blockDim.x) { float v = sh[d] * inv; sh[d] = wp ? (v * __bfloat162float(wp[d])) : v; }
     __syncthreads();
     if (is_v) {
         __nv_bfloat16* dst = v_cache + ((static_cast<int64_t>(bi / ql) * h_kv + (hi - h_q - h_kv)) * max_seq + slot_idx) * head_dim;
         for (int d = tid; d < head_dim; d += blockDim.x) dst[d] = __float2bfloat16(sh[d]);
         return;
     }
-    __nv_bfloat16* dst = is_q
-        ? (q_out + (static_cast<int64_t>(bi) * h_q + hi) * head_dim)
-        : (k_cache + ((static_cast<int64_t>(bi / ql) * h_kv + (hi - h_q)) * max_seq + slot_idx) * head_dim);
-    if (rope_mode == 0) {
-        for (int d = tid; d < head_dim; d += blockDim.x) dst[d] = __float2bfloat16(sh[d]);
-        return;
-    }
+    __nv_bfloat16* dst = is_q ? (q_out + (static_cast<int64_t>(bi) * h_q + hi) * head_dim)
+                              : (k_cache + ((static_cast<int64_t>(bi / ql) * h_kv + (hi - h_q)) * max_seq + slot_idx) * head_dim);
+    if (rope_mode == 0) { for (int d = tid; d < head_dim; d += blockDim.x) dst[d] = __float2bfloat16(sh[d]); return; }
     for (int j = tid; j < half; j += blockDim.x) {
         float inv_f = (rope_mode == 1) ? exp2f(-log2_base * (static_cast<float>(j) / static_cast<float>(half))) : (1.0f / freqs[j]);
-        float theta = static_cast<float>(p_val) * inv_f, c = cosf(theta), s = sinf(theta);
-        float a = sh[j], b = sh[j + half];
+        float theta = static_cast<float>(p_val) * inv_f, c = cosf(theta), s = sinf(theta), a = sh[j], b = sh[j + half];
         dst[j] = __float2bfloat16(fmaf(a, c, -b * s));
         dst[j + half] = __float2bfloat16(fmaf(a, s, b * c));
     }
@@ -388,8 +359,7 @@ __global__ void sm120_standalone_rope_bf16_kernel(
     __syncthreads();
     const int64_t cs_off = static_cast<int64_t>(s) * half;
     for (int j = tid; j < half; j += blockDim.x) {
-        float c = load_elem_f32(cos_ptr, cs_off + j, cs_is_f32 != 0);
-        float sn = load_elem_f32(sin_ptr, cs_off + j, cs_is_f32 != 0);
+        float c = load_elem_f32(cos_ptr, cs_off + j, cs_is_f32 != 0), sn = load_elem_f32(sin_ptr, cs_off + j, cs_is_f32 != 0);
         float a = sh[j], b = sh[j + half];
         out[off + j] = __float2bfloat16(fmaf(a, c, -b * sn));
         out[off + j + half] = __float2bfloat16(fmaf(a, sn, b * c));
@@ -397,57 +367,21 @@ __global__ void sm120_standalone_rope_bf16_kernel(
 }
 
 template <typename T>
-__global__ void sm120_concat_typed_kernel(
-    const T* __restrict__ a, const T* __restrict__ b, T* __restrict__ out, int64_t M, int64_t K0, int64_t K1) {
+__global__ void sm120_concat_typed_kernel(const T* __restrict__ a, const T* __restrict__ b, T* __restrict__ out, int64_t M, int64_t K0, int64_t K1) {
     const int64_t K = K0 + K1, tot = M * K;
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < tot; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < tot; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         const int64_t r = i / K, c = i % K;
         out[i] = (c < K0) ? a[r * K0 + c] : b[r * K1 + (c - K0)];
     }
 }
 
 template <typename T>
-__global__ void sm120_transpose_typed_kernel(
-    const T* __restrict__ src, T* __restrict__ dst, int64_t batch, int64_t A, int64_t B, int64_t C) {
+__global__ void sm120_transpose_typed_kernel(const T* __restrict__ src, T* __restrict__ dst, int64_t batch, int64_t A, int64_t B, int64_t C) {
     const int64_t inner = A * B * C, tot = batch * inner;
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < tot; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < tot; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         const int64_t bt = i / inner, rem = i % inner, c = rem % C, t = rem / C;
         dst[((bt * B + (t % B)) * A + (t / B)) * C + c] = src[i];
     }
-}
-
-// ============================================================================
-// Whole-Graph Plan & Native C++ / CUDA-Graph Executor
-// ============================================================================
-
-struct Sm120GraphPlan {
-    Sm120OpDesc* ops;
-    int32_t num_ops, num_slots, num_io;
-    int64_t *slot_arena_off, *slot_alias_off, *aux_i64;
-    int32_t *slot_alias_base;
-    float   *aux_f32;
-    void   **slot_ptrs, **last_io_ptrs;
-    void    *arena_ptr, *scratch_ptr;
-    int64_t arena_bytes, scratch_bytes;
-    int32_t num_aux_i64, num_aux_f32, enable_cuda_graph, has_captured;
-    Sm120Fa4FnTable fa4_tbl;
-    cudaStream_t cap_stream;
-    cudaGraphExec_t graph_exec;
-};
-
-__device__ __forceinline__ float warp_max_f32(float v) {
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, o));
-    return v;
-}
-
-__device__ __forceinline__ uint8_t f32_to_e2m1_nib(float v) {
-    const uint8_t s = (v < 0.0f) ? 8u : 0u;
-    const float a = fabsf(v);
-    const uint8_t idx = (a >= 0.25f) + (a >= 0.75f) + (a >= 1.25f) + (a >= 1.75f) + (a >= 2.5f) + (a >= 3.5f) + (a >= 5.0f);
-    return s | idx;
 }
 
 template <int MODE>  // 0=row_fp8, 2=row_i8
@@ -458,20 +392,14 @@ __global__ void sm120_pack_row_kernel(const __nv_bfloat16* __restrict__ src, uin
     const __nv_bfloat16* rp = src + r * K;
     float am = 0.0f;
     for (int64_t c = lane; c < K; c += 32) am = fmaxf(am, fabsf(__bfloat162float(rp[c])));
-    am = warp_max_f32(am);
     const float qmax = (MODE == 0) ? 448.0f : 127.0f;
-    const float sc = fmaxf(am, 1e-8f) / qmax;
-    const float inv = 1.0f / sc;
+    const float sc = fmaxf(warp_max_f32(am), 1e-8f) / qmax, inv = 1.0f / sc;
     if (lane == 0) sc_out[r] = sc;
     uint8_t* dp = dst + r * K;
     for (int64_t c = lane; c < K; c += 32) {
         const float v = __bfloat162float(rp[c]) * inv;
-        if constexpr (MODE == 0) {
-            dp[c] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(v, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
-        } else {
-            const int qi = static_cast<int>(rintf(fminf(fmaxf(v, -127.0f), 127.0f)));
-            dp[c] = static_cast<uint8_t>(static_cast<int8_t>(qi));
-        }
+        if constexpr (MODE == 0) dp[c] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(v, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
+        else dp[c] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(rintf(fminf(fmaxf(v, -127.0f), 127.0f)))));
     }
 }
 
@@ -483,14 +411,11 @@ __global__ void sm120_pack_col_vt_fp8_kernel(const __nv_bfloat16* __restrict__ v
     const __nv_bfloat16* vb = v + b * S * D + d;
     float am = 0.0f;
     for (int64_t s = lane; s < S; s += 32) am = fmaxf(am, fabsf(__bfloat162float(vb[s * D])));
-    am = warp_max_f32(am);
-    const float sc = fmaxf(am, 1e-8f) / 448.0f, inv = 1.0f / sc;
+    const float sc = fmaxf(warp_max_f32(am), 1e-8f) / 448.0f, inv = 1.0f / sc;
     if (lane == 0) sv[bd] = sc;
     uint8_t* dp = vt + bd * S;
-    for (int64_t s = lane; s < S; s += 32) {
-        const float val = fminf(fmaxf(__bfloat162float(vb[s * D]) * inv, -448.0f), 448.0f);
-        dp[s] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(val, __NV_SATFINITE, __NV_E4M3));
-    }
+    for (int64_t s = lane; s < S; s += 32)
+        dp[s] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(__bfloat162float(vb[s * D]) * inv, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
 }
 
 __global__ void sm120_pack_mixed_bf16_nvfp4_kernel(
@@ -504,8 +429,7 @@ __global__ void sm120_pack_mixed_bf16_nvfp4_kernel(
         for (int64_t c = threadIdx.x; c < k_bf16; c += blockDim.x) hp[c] = rp[c];
     }
     const int64_t k_fp4 = K - k_bf16, nblk = k_fp4 >> 4;
-    uint8_t* fp = fp4 + r * (k_fp4 >> 1);
-    uint8_t* sp = sf + r * nblk;
+    uint8_t *fp = fp4 + r * (k_fp4 >> 1), *sp = sf + r * nblk;
     for (int64_t blk = threadIdx.x; blk < nblk; blk += blockDim.x) {
         const __nv_bfloat16* bp = rp + k_bf16 + (blk << 4);
         float vals[16], am = 0.0f;
@@ -517,9 +441,7 @@ __global__ void sm120_pack_mixed_bf16_nvfp4_kernel(
         sp[blk] = sf_u8;
         uint8_t* op = fp + (blk << 3);
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            op[j] = f32_to_e2m1_nib(vals[2 * j] * inv) | static_cast<uint8_t>(f32_to_e2m1_nib(vals[2 * j + 1] * inv) << 4);
-        }
+        for (int j = 0; j < 8; ++j) op[j] = f32_to_e2m1_nib(vals[2 * j] * inv) | static_cast<uint8_t>(f32_to_e2m1_nib(vals[2 * j + 1] * inv) << 4);
     }
 }
 
@@ -541,17 +463,41 @@ __global__ void sm120_pack_tensor_fp8_amax_kernel(const __nv_bfloat16* __restric
 
 __global__ void sm120_pack_tensor_fp8_quant_kernel(const __nv_bfloat16* __restrict__ src, uint8_t* __restrict__ dst, const float* __restrict__ sc_ptr, int64_t numel) {
     const float inv = 1.0f / fmaxf(*sc_ptr, 1e-12f);
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        const float v = fminf(fmaxf(__bfloat162float(src[i]) * inv, -448.0f), 448.0f);
-        dst[i] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
-    }
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x)
+        dst[i] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(__bfloat162float(src[i]) * inv, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
 }
 
-inline bool is_valid_graph_op_kind(int32_t k) {
-    return k >= SM120_GRAPH_OP_LINEAR && k <= SM120_GRAPH_OP_EINSUM_MIXED_NVFP4;
-}
-inline void* get_slot_ptr(const Sm120GraphPlan* p, int32_t s) {
-    return (s >= 0 && s < p->num_slots) ? p->slot_ptrs[s] : nullptr;
+// ============================================================================
+// Whole-Graph Plan & Native C++ / CUDA-Graph Executor
+// ============================================================================
+
+struct Sm120GraphPlan {
+    Sm120OpDesc* ops;
+    int32_t num_ops, num_slots, num_io;
+    int64_t *slot_arena_off, *slot_alias_off, *aux_i64;
+    int32_t *slot_alias_base;
+    float   *aux_f32;
+    void   **slot_ptrs, **last_io_ptrs;
+    void    *arena_ptr, *scratch_ptr;
+    int64_t arena_bytes, scratch_bytes;
+    int32_t num_aux_i64, num_aux_f32, enable_cuda_graph, has_captured;
+    Sm120Fa4FnTable fa4_tbl;
+    cudaStream_t cap_stream;
+    cudaGraphExec_t graph_exec;
+};
+
+inline bool is_valid_graph_op_kind(int32_t k) { return k >= SM120_GRAPH_OP_LINEAR && k <= SM120_GRAPH_OP_EINSUM_MIXED_NVFP4; }
+inline void* get_slot_ptr(const Sm120GraphPlan* p, int32_t s) { return (s >= 0 && s < p->num_slots) ? p->slot_ptrs[s] : nullptr; }
+
+inline int64_t estimate_fp8_splitk_scratch(int32_t M, int32_t N, int32_t K, int32_t sym) {
+    if (sym || M <= 0 || N <= 0 || K < 512) return 0;
+    const int64_t base64 = static_cast<int64_t>((M + 63) / 64) * ((N + 63) / 64);
+    if (base64 >= 170) return 0;
+    const int64_t out_f32 = static_cast<int64_t>(M) * N * 4;
+    if (out_f32 <= 0 || kMaxFp8SplitKBytes < out_f32 * 2) return 0;
+    const int32_t max_sk = static_cast<int32_t>(std::min<int64_t>(8, kMaxFp8SplitKBytes / out_f32));
+    const int32_t sk = std::min(max_sk, std::min(std::max(1, (K + 63) / 64), static_cast<int32_t>((340 + base64 - 1) / base64)));
+    return (sk > 1) ? align_up_graph(static_cast<int64_t>(sk) * out_f32, kGraphArenaAlign) : 0;
 }
 
 inline int launch_elementwise_op(
@@ -577,14 +523,15 @@ inline int launch_elementwise_op(
 
 int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
     void* st_vp = reinterpret_cast<void*>(st);
+    auto sp = [&](int32_t s) -> void* { return get_slot_ptr(p, s); };
     for (int32_t i = 0; i < p->num_ops; ++i) {
         const Sm120OpDesc& op = p->ops[i];
         int rc = 0;
         switch (op.op_kind) {
             case SM120_GRAPH_OP_LINEAR:
             case SM120_GRAPH_OP_EINSUM: {
-                const void *A = get_slot_ptr(p, op.in_slots[0]), *B = get_slot_ptr(p, op.in_slots[1]), *C = get_slot_ptr(p, op.in_slots[2]);
-                void* O = get_slot_ptr(p, op.out_slots[0]);
+                const void *A = sp(op.in_slots[0]), *B = sp(op.in_slots[1]), *C = sp(op.in_slots[2]);
+                void* O = sp(op.out_slots[0]);
                 const int32_t batch = static_cast<int32_t>(op.u[0] > 0 ? op.u[0] : 1);
                 const int32_t M = static_cast<int32_t>(op.u[1]), N = static_cast<int32_t>(op.u[2]), K = static_cast<int32_t>(op.u[3]);
                 const int64_t lda = op.u[4], ldb = op.u[5], ldc = op.u[6], ldo = op.u[7];
@@ -593,121 +540,97 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 int64_t ba = 0, bb = 0, bc = 0, bo = 0;
                 if (has_aux_bs) {
                     const int32_t aoff = static_cast<int32_t>((static_cast<uint32_t>(op.flags) >> 12) & 0x7FFFFu);
-                    if (aoff + 4 <= p->num_aux_i64) {
-                        ba = p->aux_i64[aoff]; bb = p->aux_i64[aoff + 1]; bc = p->aux_i64[aoff + 2]; bo = p->aux_i64[aoff + 3];
-                    }
+                    if (aoff + 4 <= p->num_aux_i64) { ba = p->aux_i64[aoff]; bb = p->aux_i64[aoff + 1]; bc = p->aux_i64[aoff + 2]; bo = p->aux_i64[aoff + 3]; }
                 } else if (batch > 1) {
                     ba = (ta ? static_cast<int64_t>(K) : static_cast<int64_t>(M)) * lda;
                     bb = (tb ? static_cast<int64_t>(N) : static_cast<int64_t>(K)) * ldb;
                     bo = static_cast<int64_t>(M) * ldo; bc = bo;
                 }
                 const float alpha = (op.f[0] != 0.0f) ? op.f[0] : 1.0f, beta = has_1d_bias ? 0.0f : op.f[1], softcap = op.f[2];
-                rc = sm120_einsum_gemm_bf16(
+                rc = sm120_einsum_gemm_bf16_ex(
                     A, B, has_1d_bias ? nullptr : C, O, batch, M, N, K, lda, ldb, ldc, ldo,
-                    ba, bb, bc, bo, ta, tb, sym, alpha, beta, has_1d_bias ? 0.0f : softcap, has_1d_bias ? 0 : act, st_vp);
+                    ba, bb, bc, bo, ta, tb, sym, alpha, beta, has_1d_bias ? 0.0f : softcap, has_1d_bias ? 0 : act,
+                    p->scratch_ptr, p->scratch_bytes, st_vp);
                 if (rc != 0) return rc;
                 if (has_1d_bias && C != nullptr) {
                     const int64_t tot = static_cast<int64_t>(batch) * M * N;
                     rc = launch_elementwise_op(O, C, O, tot, SM120_EW_ADD, N, 0, 0.0f, 0.0f, 0, st);
                     if (rc != 0) return rc;
-                    if (softcap > 0.0f) {
-                        rc = launch_elementwise_op(O, nullptr, O, tot, SM120_EW_SOFTCAP, 0, 0, softcap, 0.0f, 0, st);
-                        if (rc != 0) return rc;
-                    }
-                    if (act > 0) {
-                        const int32_t ew_act = (act == 1) ? SM120_EW_SILU : ((act == 2) ? SM120_EW_GELU : ((act == 3) ? SM120_EW_RELU : SM120_EW_TANH));
-                        rc = launch_elementwise_op(O, nullptr, O, tot, ew_act, 0, 0, 0.0f, 0.0f, 0, st);
-                    }
+                    if (softcap > 0.0f) { rc = launch_elementwise_op(O, nullptr, O, tot, SM120_EW_SOFTCAP, 0, 0, softcap, 0.0f, 0, st); if (rc != 0) return rc; }
+                    if (act > 0) rc = launch_elementwise_op(O, nullptr, O, tot, (act == 1) ? SM120_EW_SILU : ((act == 2) ? SM120_EW_GELU : ((act == 3) ? SM120_EW_RELU : SM120_EW_TANH)), 0, 0, 0.0f, 0.0f, 0, st);
                 }
                 break;
             }
-            case SM120_GRAPH_OP_EINSUM_FP8: {
-                rc = sm120_einsum_gemm_fp8_e4m3(
-                    get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]),
-                    get_slot_ptr(p, op.in_slots[2]), get_slot_ptr(p, op.in_slots[3]),
-                    get_slot_ptr(p, op.in_slots[4]), get_slot_ptr(p, op.out_slots[0]),
+            case SM120_GRAPH_OP_EINSUM_FP8:
+                rc = sm120_einsum_gemm_fp8_e4m3_ex(
+                    sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.in_slots[3]), sp(op.in_slots[4]), sp(op.out_slots[0]),
                     static_cast<int32_t>(op.u[1]), static_cast<int32_t>(op.u[2]), static_cast<int32_t>(op.u[3]),
-                    op.u[4], op.u[5], op.u[6], op.u[7], (op.flags >> 2) & 1,
-                    (op.f[0] != 0.0f) ? op.f[0] : 1.0f, op.f[1], st_vp);
+                    op.u[4], op.u[5], op.u[6], op.u[7], (op.flags >> 2) & 1, (op.f[0] != 0.0f) ? op.f[0] : 1.0f, op.f[1], op.f[2], (op.flags >> 4) & 0xF,
+                    p->scratch_ptr, p->scratch_bytes, st_vp);
                 break;
-            }
             case SM120_GRAPH_OP_GATE_UP_ACT: {
-                const void *X = get_slot_ptr(p, op.in_slots[0]), *Wg = get_slot_ptr(p, op.in_slots[1]), *Wu = get_slot_ptr(p, op.in_slots[2]);
-                void *Out = get_slot_ptr(p, op.out_slots[0]), *UpScr = get_slot_ptr(p, op.out_slots[1]);
+                const void *X = sp(op.in_slots[0]), *Wg = sp(op.in_slots[1]), *Wu = sp(op.in_slots[2]);
+                void *Out = sp(op.out_slots[0]), *UpScr = sp(op.out_slots[1]), *sk_ptr = p->scratch_ptr;
                 const int32_t M = static_cast<int32_t>(op.u[0]), N = static_cast<int32_t>(op.u[1]), K = static_cast<int32_t>(op.u[2]);
+                int64_t sk_bytes = p->scratch_bytes;
                 if (UpScr == nullptr) {
+                    const int64_t up_off = align_up_graph(static_cast<int64_t>(M) * N * 2, kGraphArenaAlign);
                     if (!p->scratch_ptr || p->scratch_bytes < static_cast<int64_t>(M) * N * 2) return static_cast<int>(cudaErrorInvalidValue);
                     UpScr = p->scratch_ptr;
+                    sk_ptr = (p->scratch_bytes > up_off) ? reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(p->scratch_ptr) + up_off) : nullptr;
+                    sk_bytes = std::max<int64_t>(0, p->scratch_bytes - up_off);
                 }
                 const int64_t ldx = (op.u[4] > 0) ? op.u[4] : K, ldg = (op.u[5] > 0) ? op.u[5] : K, ldu = (op.u[6] > 0) ? op.u[6] : K;
-                rc = sm120_einsum_gemm_bf16(X, Wg, nullptr, Out, 1, M, N, K, ldx, ldg, N, N, 0, 0, 0, 0, 0, op.flags & 1, 0, 1.0f, 0.0f, 0.0f, static_cast<int32_t>(op.u[3]), st_vp);
+                rc = sm120_einsum_gemm_bf16_ex(X, Wg, nullptr, Out, 1, M, N, K, ldx, ldg, N, N, 0, 0, 0, 0, 0, op.flags & 1, 0, 1.0f, 0.0f, 0.0f, static_cast<int32_t>(op.u[3]), sk_ptr, sk_bytes, st_vp);
                 if (rc != 0) return rc;
-                rc = sm120_einsum_gemm_bf16(X, Wu, nullptr, UpScr, 1, M, N, K, ldx, ldu, N, N, 0, 0, 0, 0, 0, (op.flags >> 1) & 1, 0, 1.0f, 0.0f, 0.0f, 0, st_vp);
+                rc = sm120_einsum_gemm_bf16_ex(X, Wu, nullptr, UpScr, 1, M, N, K, ldx, ldu, N, N, 0, 0, 0, 0, 0, (op.flags >> 1) & 1, 0, 1.0f, 0.0f, 0.0f, 0, sk_ptr, sk_bytes, st_vp);
                 if (rc != 0) return rc;
                 rc = launch_elementwise_op(Out, UpScr, Out, static_cast<int64_t>(M) * N, SM120_EW_MUL, 0, 0, 0.0f, 0.0f, 0, st);
                 break;
             }
             case SM120_GRAPH_OP_RMS_NORM:
-            case SM120_GRAPH_OP_CROSSING_SUM_NORM: {
+            case SM120_GRAPH_OP_CROSSING_SUM_NORM:
                 if (op.u[0] > 0 && op.u[1] > 0) {
                     sm120_rms_norm_bf16_kernel<<<static_cast<unsigned int>(op.u[0]), 256, 0, st>>>(
-                        get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]),
-                        get_slot_ptr(p, op.in_slots[2]), get_slot_ptr(p, op.in_slots[3]),
-                        get_slot_ptr(p, op.in_slots[4]), get_slot_ptr(p, op.out_slots[0]),
-                        get_slot_ptr(p, op.out_slots[1]), op.u[0], op.u[1], op.f[0], op.flags);
+                        sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.in_slots[3]), sp(op.in_slots[4]),
+                        sp(op.out_slots[0]), sp(op.out_slots[1]), op.u[0], op.u[1], op.f[0], op.flags);
                     rc = static_cast<int>(cudaGetLastError());
                 }
                 break;
-            }
-            case SM120_GRAPH_OP_HEAD_NORM_ROPE: {
+            case SM120_GRAPH_OP_HEAD_NORM_ROPE:
                 if ((op.flags & 1) != 0) {
                     const int32_t B = static_cast<int32_t>(op.u[0]), H = static_cast<int32_t>(op.u[1]), S = static_cast<int32_t>(op.u[2]), D = static_cast<int32_t>(op.u[3]);
                     if (B > 0 && H > 0 && S > 0 && D > 0) {
                         sm120_standalone_rope_bf16_kernel<<<dim3(B * H, S, 1), 256, 0, st>>>(
-                            reinterpret_cast<const __nv_bfloat16*>(get_slot_ptr(p, op.in_slots[0])),
-                            get_slot_ptr(p, op.in_slots[1]), get_slot_ptr(p, op.in_slots[2]),
-                            reinterpret_cast<const __nv_bfloat16*>(get_slot_ptr(p, op.in_slots[3])),
-                            reinterpret_cast<__nv_bfloat16*>(get_slot_ptr(p, op.out_slots[0])),
-                            B * H, S, D, op.f[0], (op.flags >> 1) & 1);
+                            reinterpret_cast<const __nv_bfloat16*>(sp(op.in_slots[0])), sp(op.in_slots[1]), sp(op.in_slots[2]),
+                            reinterpret_cast<const __nv_bfloat16*>(sp(op.in_slots[3])), reinterpret_cast<__nv_bfloat16*>(sp(op.out_slots[0])), B * H, S, D, op.f[0], (op.flags >> 1) & 1);
                         rc = static_cast<int>(cudaGetLastError());
                     }
                 } else {
                     const int32_t B_tot = static_cast<int32_t>(op.u[0]), h_q = static_cast<int32_t>(op.u[1]), h_kv = static_cast<int32_t>(op.u[2]);
-                    const int32_t D = static_cast<int32_t>(op.u[4]), rpack = static_cast<int32_t>(op.u[5]);
-                    const int32_t n_hd = h_q + 2 * h_kv;
+                    const int32_t D = static_cast<int32_t>(op.u[4]), rpack = static_cast<int32_t>(op.u[5]), n_hd = h_q + 2 * h_kv;
                     if (B_tot > 0 && n_hd > 0 && D > 0) {
                         sm120_head_norm_rope_kv_bf16_kernel<<<dim3(B_tot, n_hd, 1), 256, 0, st>>>(
-                            reinterpret_cast<const __nv_bfloat16*>(get_slot_ptr(p, op.in_slots[0])),
-                            reinterpret_cast<const __nv_bfloat16*>(get_slot_ptr(p, op.in_slots[1])),
-                            reinterpret_cast<const __nv_bfloat16*>(get_slot_ptr(p, op.in_slots[2])),
-                            get_slot_ptr(p, op.in_slots[3]), reinterpret_cast<const float*>(get_slot_ptr(p, op.in_slots[4])),
-                            reinterpret_cast<__nv_bfloat16*>(get_slot_ptr(p, op.out_slots[0])),
-                            reinterpret_cast<__nv_bfloat16*>(get_slot_ptr(p, op.out_slots[1])),
-                            reinterpret_cast<__nv_bfloat16*>(get_slot_ptr(p, op.out_slots[2])),
-                            B_tot, h_q, h_kv, D, rpack & 0x7F, (rpack & 0x80) ? 1 : 0,
-                            std::max<int32_t>(1, (rpack >> 8) & 0xFFFF), static_cast<int32_t>(op.u[6]),
-                            static_cast<int32_t>(op.u[7]), op.f[0], op.f[1], (op.flags >> 2) & 1);
+                            reinterpret_cast<const __nv_bfloat16*>(sp(op.in_slots[0])), reinterpret_cast<const __nv_bfloat16*>(sp(op.in_slots[1])),
+                            reinterpret_cast<const __nv_bfloat16*>(sp(op.in_slots[2])), sp(op.in_slots[3]), reinterpret_cast<const float*>(sp(op.in_slots[4])),
+                            reinterpret_cast<__nv_bfloat16*>(sp(op.out_slots[0])), reinterpret_cast<__nv_bfloat16*>(sp(op.out_slots[1])),
+                            reinterpret_cast<__nv_bfloat16*>(sp(op.out_slots[2])), B_tot, h_q, h_kv, D, rpack & 0x7F, (rpack & 0x80) ? 1 : 0,
+                            std::max<int32_t>(1, (rpack >> 8) & 0xFFFF), static_cast<int32_t>(op.u[6]), static_cast<int32_t>(op.u[7]), op.f[0], op.f[1], (op.flags >> 2) & 1);
                         rc = static_cast<int>(cudaGetLastError());
                     }
                 }
                 break;
-            }
-            case SM120_GRAPH_OP_ELEMENTWISE: {
-                rc = launch_elementwise_op(
-                    get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]), get_slot_ptr(p, op.out_slots[0]),
-                    op.u[0], static_cast<int32_t>(op.u[1]), op.u[2], op.u[3], op.f[0], op.f[1], op.flags, st);
+            case SM120_GRAPH_OP_ELEMENTWISE:
+                rc = launch_elementwise_op(sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.out_slots[0]), op.u[0], static_cast<int32_t>(op.u[1]), op.u[2], op.u[3], op.f[0], op.f[1], op.flags, st);
                 break;
-            }
             case SM120_GRAPH_OP_EMBEDDING:
             case SM120_GRAPH_OP_GATHER_ROWS: {
                 const bool is_emb = (op.op_kind == SM120_GRAPH_OP_EMBEDDING);
                 const int64_t B = op.u[0], D = is_emb ? op.u[1] : op.u[2], V = is_emb ? op.u[2] : op.u[1];
                 if (B > 0 && D > 0) {
-                    const int blks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(B, 65535)));
-                    sm120_embedding_bf16_kernel<<<blks, 256, 0, st>>>(
-                        get_slot_ptr(p, is_emb ? op.in_slots[0] : op.in_slots[1]),
-                        get_slot_ptr(p, is_emb ? op.in_slots[1] : op.in_slots[0]),
-                        get_slot_ptr(p, op.out_slots[0]), B, D, V, (is_emb && op.f[0] != 0.0f) ? op.f[0] : 1.0f, op.flags);
+                    sm120_embedding_bf16_kernel<<<static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(B, 65535))), 256, 0, st>>>(
+                        sp(is_emb ? op.in_slots[0] : op.in_slots[1]), sp(is_emb ? op.in_slots[1] : op.in_slots[0]),
+                        sp(op.out_slots[0]), B, D, V, (is_emb && op.f[0] != 0.0f) ? op.f[0] : 1.0f, op.flags);
                     rc = static_cast<int>(cudaGetLastError());
                 }
                 break;
@@ -716,40 +639,24 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 const int64_t M = op.u[0], K0 = op.u[1], K1 = op.u[2], eb = (op.u[3] > 0) ? op.u[3] : 2, tot = M * (K0 + K1);
                 if (tot > 0) {
                     const int blks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(2048, (tot + 255) / 256)));
-                    if (eb == 4)
-                        sm120_concat_typed_kernel<uint32_t><<<blks, 256, 0, st>>>(
-                            reinterpret_cast<const uint32_t*>(get_slot_ptr(p, op.in_slots[0])),
-                            reinterpret_cast<const uint32_t*>(get_slot_ptr(p, op.in_slots[1])),
-                            reinterpret_cast<uint32_t*>(get_slot_ptr(p, op.out_slots[0])), M, K0, K1);
-                    else
-                        sm120_concat_typed_kernel<uint16_t><<<blks, 256, 0, st>>>(
-                            reinterpret_cast<const uint16_t*>(get_slot_ptr(p, op.in_slots[0])),
-                            reinterpret_cast<const uint16_t*>(get_slot_ptr(p, op.in_slots[1])),
-                            reinterpret_cast<uint16_t*>(get_slot_ptr(p, op.out_slots[0])), M, K0, K1);
+                    if (eb == 4) sm120_concat_typed_kernel<uint32_t><<<blks, 256, 0, st>>>(reinterpret_cast<const uint32_t*>(sp(op.in_slots[0])), reinterpret_cast<const uint32_t*>(sp(op.in_slots[1])), reinterpret_cast<uint32_t*>(sp(op.out_slots[0])), M, K0, K1);
+                    else sm120_concat_typed_kernel<uint16_t><<<blks, 256, 0, st>>>(reinterpret_cast<const uint16_t*>(sp(op.in_slots[0])), reinterpret_cast<const uint16_t*>(sp(op.in_slots[1])), reinterpret_cast<uint16_t*>(sp(op.out_slots[0])), M, K0, K1);
                     rc = static_cast<int>(cudaGetLastError());
                 }
                 break;
             }
             case SM120_GRAPH_OP_TRANSPOSE: {
-                const int64_t A = op.u[0], B = op.u[1], C = (op.u[2] > 0) ? op.u[2] : 1;
-                const int64_t eb = (op.u[3] > 0) ? op.u[3] : 2, bt = (op.u[4] > 0) ? op.u[4] : 1, tot = bt * A * B * C;
+                const int64_t A = op.u[0], B = op.u[1], C = (op.u[2] > 0) ? op.u[2] : 1, eb = (op.u[3] > 0) ? op.u[3] : 2, bt = (op.u[4] > 0) ? op.u[4] : 1, tot = bt * A * B * C;
                 if (tot > 0) {
                     const int blks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(2048, (tot + 255) / 256)));
-                    if (eb == 4)
-                        sm120_transpose_typed_kernel<uint32_t><<<blks, 256, 0, st>>>(
-                            reinterpret_cast<const uint32_t*>(get_slot_ptr(p, op.in_slots[0])),
-                            reinterpret_cast<uint32_t*>(get_slot_ptr(p, op.out_slots[0])), bt, A, B, C);
-                    else
-                        sm120_transpose_typed_kernel<uint16_t><<<blks, 256, 0, st>>>(
-                            reinterpret_cast<const uint16_t*>(get_slot_ptr(p, op.in_slots[0])),
-                            reinterpret_cast<uint16_t*>(get_slot_ptr(p, op.out_slots[0])), bt, A, B, C);
+                    if (eb == 4) sm120_transpose_typed_kernel<uint32_t><<<blks, 256, 0, st>>>(reinterpret_cast<const uint32_t*>(sp(op.in_slots[0])), reinterpret_cast<uint32_t*>(sp(op.out_slots[0])), bt, A, B, C);
+                    else sm120_transpose_typed_kernel<uint16_t><<<blks, 256, 0, st>>>(reinterpret_cast<const uint16_t*>(sp(op.in_slots[0])), reinterpret_cast<uint16_t*>(sp(op.out_slots[0])), bt, A, B, C);
                     rc = static_cast<int>(cudaGetLastError());
                 }
                 break;
             }
             case SM120_GRAPH_OP_ZERO_F32: {
-                void* dst = get_slot_ptr(p, op.out_slots[0]);
-                const int64_t nb = op.u[0] * ((op.u[1] > 0) ? op.u[1] : 4);
+                void* dst = sp(op.out_slots[0]); const int64_t nb = op.u[0] * ((op.u[1] > 0) ? op.u[1] : 4);
                 if (dst && nb > 0) rc = static_cast<int>(cudaMemsetAsync(dst, 0, static_cast<size_t>(nb), st));
                 break;
             }
@@ -758,8 +665,7 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 const int64_t* ax = p->aux_i64 + op.u[7];
                 int b_dims[4] = { static_cast<int>(ax[1]), static_cast<int>(ax[2]), static_cast<int>(ax[3]), static_cast<int>(ax[4]) };
                 rc = p->fa4_tbl.fa4_bf16(
-                    get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]), get_slot_ptr(p, op.in_slots[2]),
-                    get_slot_ptr(p, op.out_slots[0]), get_slot_ptr(p, op.out_slots[1]),
+                    sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.out_slots[0]), sp(op.out_slots[1]),
                     static_cast<int>(op.u[0]), static_cast<int>(op.u[1]), static_cast<int>(op.u[2]), static_cast<int>(op.u[3]),
                     static_cast<int>(ax[0]), b_dims, ax + 5, ax + 9, ax + 13, ax + 17, ax[21], ax[22], ax[23], ax[24],
                     op.f[0], op.f[1], op.flags & 1, static_cast<int>(op.u[5]), static_cast<int>(op.u[4]), st_vp);
@@ -768,29 +674,21 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
             case SM120_GRAPH_OP_PACK_DOMAIN: {
                 const int32_t pk = static_cast<int32_t>(op.u[0]);
                 const int64_t rows = op.u[1], K = op.u[2], k_bf16 = op.u[3], batch = op.u[4], seq = op.u[5];
-                const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(get_slot_ptr(p, op.in_slots[0]));
+                const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(sp(op.in_slots[0]));
                 if (pk == 0 || pk == 2) {
                     const int blks = static_cast<int>((rows + 7) / 8);
-                    if (pk == 0) sm120_pack_row_kernel<0><<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(get_slot_ptr(p, op.out_slots[0])), reinterpret_cast<float*>(get_slot_ptr(p, op.out_slots[1])), rows, K);
-                    else sm120_pack_row_kernel<2><<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(get_slot_ptr(p, op.out_slots[0])), reinterpret_cast<float*>(get_slot_ptr(p, op.out_slots[1])), rows, K);
+                    if (pk == 0) sm120_pack_row_kernel<0><<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K);
+                    else sm120_pack_row_kernel<2><<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K);
                 } else if (pk == 1) {
-                    const int blks = static_cast<int>((batch * K + 7) / 8);
-                    sm120_pack_col_vt_fp8_kernel<<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(get_slot_ptr(p, op.out_slots[0])), reinterpret_cast<float*>(get_slot_ptr(p, op.out_slots[1])), batch, seq, K);
+                    sm120_pack_col_vt_fp8_kernel<<<static_cast<int>((batch * K + 7) / 8), 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), batch, seq, K);
                 } else if (pk == 3) {
-                    sm120_pack_mixed_bf16_nvfp4_kernel<<<static_cast<unsigned int>(rows), 256, 0, st>>>(
-                        src, reinterpret_cast<__nv_bfloat16*>(get_slot_ptr(p, op.out_slots[0])),
-                        reinterpret_cast<uint8_t*>(get_slot_ptr(p, op.out_slots[1])),
-                        reinterpret_cast<uint8_t*>(get_slot_ptr(p, op.out_slots[2])), rows, K, k_bf16);
+                    sm120_pack_mixed_bf16_nvfp4_kernel<<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, reinterpret_cast<__nv_bfloat16*>(sp(op.out_slots[0])), reinterpret_cast<uint8_t*>(sp(op.out_slots[1])), reinterpret_cast<uint8_t*>(sp(op.out_slots[2])), rows, K, k_bf16);
                 } else if (pk == 4) {
-                    float* sc_p = reinterpret_cast<float*>(get_slot_ptr(p, op.out_slots[1]));
-                    cudaMemsetAsync(sc_p, 0, sizeof(float), st);
-                    const int64_t tot = rows * K;
-                    const int blks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(512, (tot + 255) / 256)));
+                    float* sc_p = reinterpret_cast<float*>(sp(op.out_slots[1])); cudaMemsetAsync(sc_p, 0, sizeof(float), st);
+                    const int64_t tot = rows * K; const int blks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(512, (tot + 255) / 256)));
                     sm120_pack_tensor_fp8_amax_kernel<<<blks, 256, 0, st>>>(src, sc_p, tot);
-                    sm120_pack_tensor_fp8_quant_kernel<<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(get_slot_ptr(p, op.out_slots[0])), sc_p, tot);
-                } else {
-                    return static_cast<int>(cudaErrorInvalidValue);
-                }
+                    sm120_pack_tensor_fp8_quant_kernel<<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), sc_p, tot);
+                } else return static_cast<int>(cudaErrorInvalidValue);
                 rc = static_cast<int>(cudaGetLastError());
                 break;
             }
@@ -798,118 +696,75 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 const int32_t sub = (op.flags >> 4) & 0xF, causal = op.flags & 1;
                 if (sub == 1) {
                     if (!p->fa4_tbl.fa4_fp8_full) return static_cast<int>(cudaErrorInvalidValue);
-                    rc = p->fa4_tbl.fa4_fp8_full(
-                        get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]), get_slot_ptr(p, op.in_slots[2]),
-                        get_slot_ptr(p, op.in_slots[3]), get_slot_ptr(p, op.in_slots[4]), get_slot_ptr(p, op.in_slots[5]),
-                        get_slot_ptr(p, op.out_slots[0]),
-                        static_cast<int>(op.u[0]), static_cast<int>(op.u[1]), static_cast<int>(op.u[2]), static_cast<int>(op.u[3]),
-                        op.f[0], causal, static_cast<int>(op.u[5]), st_vp);
+                    rc = p->fa4_tbl.fa4_fp8_full(sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.in_slots[3]), sp(op.in_slots[4]), sp(op.in_slots[5]),
+                        sp(op.out_slots[0]), static_cast<int>(op.u[0]), static_cast<int>(op.u[1]), static_cast<int>(op.u[2]), static_cast<int>(op.u[3]), op.f[0], causal, static_cast<int>(op.u[5]), st_vp);
                 } else if (sub == 2 || sub == 3) {
                     Sm120Fa4QuantFn fn = (sub == 2) ? p->fa4_tbl.fa4_fp8 : p->fa4_tbl.fa4_i8;
                     if (!fn || op.u[7] < 0 || op.u[7] + 25 > p->num_aux_i64) return static_cast<int>(cudaErrorInvalidValue);
                     const int64_t* ax = p->aux_i64 + op.u[7];
                     int b_dims[4] = { static_cast<int>(ax[1]), static_cast<int>(ax[2]), static_cast<int>(ax[3]), static_cast<int>(ax[4]) };
-                    rc = fn(
-                        get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]), get_slot_ptr(p, op.in_slots[2]),
-                        get_slot_ptr(p, op.in_slots[3]), get_slot_ptr(p, op.in_slots[4]), get_slot_ptr(p, op.out_slots[0]),
+                    rc = fn(sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.in_slots[3]), sp(op.in_slots[4]), sp(op.out_slots[0]),
                         static_cast<int>(op.u[0]), static_cast<int>(op.u[1]), static_cast<int>(op.u[2]), static_cast<int>(op.u[3]),
-                        static_cast<int>(ax[0]), b_dims, ax + 5, ax + 9, ax + 13, ax + 17, ax[21], ax[22], ax[23], ax[24],
-                        op.f[0], causal, static_cast<int>(op.u[5]), st_vp);
+                        static_cast<int>(ax[0]), b_dims, ax + 5, ax + 9, ax + 13, ax + 17, ax[21], ax[22], ax[23], ax[24], op.f[0], causal, static_cast<int>(op.u[5]), st_vp);
                 } else if (sub == 4) {
                     if (!p->fa4_tbl.fa4_mixed_nvfp4) return static_cast<int>(cudaErrorInvalidValue);
-                    rc = p->fa4_tbl.fa4_mixed_nvfp4(
-                        get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]),
-                        get_slot_ptr(p, op.in_slots[2]), get_slot_ptr(p, op.in_slots[3]),
-                        get_slot_ptr(p, op.in_slots[4]), get_slot_ptr(p, op.in_slots[5]),
-                        get_slot_ptr(p, op.in_slots[6]), get_slot_ptr(p, op.out_slots[0]),
-                        static_cast<int>(op.u[0]), static_cast<int>(op.u[1]),
-                        static_cast<int>(op.u[4]), static_cast<int>(op.u[6]), static_cast<int>(op.u[2]),
-                        static_cast<int>(op.u[3]), op.f[0], causal, static_cast<int>(op.u[5]), st_vp);
-                } else {
-                    return static_cast<int>(cudaErrorInvalidValue);
-                }
+                    rc = p->fa4_tbl.fa4_mixed_nvfp4(sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.in_slots[3]), sp(op.in_slots[4]), sp(op.in_slots[5]), sp(op.in_slots[6]),
+                        sp(op.out_slots[0]), static_cast<int>(op.u[0]), static_cast<int>(op.u[1]), static_cast<int>(op.u[4]), static_cast<int>(op.u[6]),
+                        static_cast<int>(op.u[2]), static_cast<int>(op.u[3]), op.f[0], causal, static_cast<int>(op.u[5]), st_vp);
+                } else return static_cast<int>(cudaErrorInvalidValue);
                 break;
             }
-            case SM120_GRAPH_OP_EINSUM_MIXED_NVFP4: {
+            case SM120_GRAPH_OP_EINSUM_MIXED_NVFP4:
                 if (!p->fa4_tbl.einsum_mixed_nvfp4) return static_cast<int>(cudaErrorInvalidValue);
-                rc = p->fa4_tbl.einsum_mixed_nvfp4(
-                    get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]),
-                    get_slot_ptr(p, op.in_slots[2]), get_slot_ptr(p, op.in_slots[3]),
-                    get_slot_ptr(p, op.in_slots[4]), get_slot_ptr(p, op.in_slots[5]),
-                    get_slot_ptr(p, op.out_slots[0]),
-                    static_cast<int>(op.u[0]), static_cast<int>(op.u[1]), static_cast<int>(op.u[2]), static_cast<int>(op.u[3]),
+                rc = p->fa4_tbl.einsum_mixed_nvfp4(sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.in_slots[3]), sp(op.in_slots[4]), sp(op.in_slots[5]),
+                    sp(op.out_slots[0]), static_cast<int>(op.u[0]), static_cast<int>(op.u[1]), static_cast<int>(op.u[2]), static_cast<int>(op.u[3]),
                     (op.f[0] != 0.0f) ? op.f[0] : 1.0f, op.f[1], static_cast<int>(op.u[4]), st_vp);
                 break;
-            }
             case SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD: {
-                const int32_t nb = static_cast<int32_t>(op.u[0]), blk = static_cast<int32_t>(op.u[1]);
-                const int32_t h_q = static_cast<int32_t>(op.u[2]), h_kv = static_cast<int32_t>(op.u[3]);
-                const int32_t D = static_cast<int32_t>(op.u[4]), kctx = static_cast<int32_t>(op.u[5]);
-                const int32_t kbas = static_cast<int32_t>(op.u[6]), u7 = static_cast<int32_t>(op.u[7]);
+                const int32_t nb = static_cast<int32_t>(op.u[0]), blk = static_cast<int32_t>(op.u[1]), h_q = static_cast<int32_t>(op.u[2]), h_kv = static_cast<int32_t>(op.u[3]);
+                const int32_t D = static_cast<int32_t>(op.u[4]), kctx = static_cast<int32_t>(op.u[5]), kbas = static_cast<int32_t>(op.u[6]), u7 = static_cast<int32_t>(op.u[7]);
                 const int32_t G = (h_kv > 0) ? (h_q / h_kv) : 1;
                 const bool has_fb = ((u7 & 4) != 0) && (op.in_slots[7] >= 0), fb_3d = ((op.flags >> 1) & 1) != 0;
-                const int32_t fbm = has_fb ? (fb_3d ? 1 : 2) : 0;
-                const int32_t kfar = has_fb ? (fb_3d ? kctx : std::max<int32_t>(0, kctx - kbas)) : 0;
-                const int64_t fb_sb = has_fb ? (fb_3d ? static_cast<int64_t>(h_q) * kctx : static_cast<int64_t>(kfar)) : 0;
-                const int64_t fb_sh = (has_fb && fb_3d) ? static_cast<int64_t>(kctx) : 0;
+                const int32_t fbm = has_fb ? (fb_3d ? 1 : 2) : 0, kfar = has_fb ? (fb_3d ? kctx : std::max<int32_t>(0, kctx - kbas)) : 0;
+                const int64_t fb_sb = has_fb ? (fb_3d ? static_cast<int64_t>(h_q) * kctx : static_cast<int64_t>(kfar)) : 0, fb_sh = (has_fb && fb_3d) ? static_cast<int64_t>(kctx) : 0;
                 const int64_t qs0 = static_cast<int64_t>(blk) * h_q * D, qs1 = static_cast<int64_t>(G) * D, qs3 = static_cast<int64_t>(h_q) * D;
-                const int64_t kds0 = static_cast<int64_t>(blk) * h_kv * D, kds2 = static_cast<int64_t>(h_kv) * D;
-                const int64_t ls0 = static_cast<int64_t>(blk) * h_q;
-                void* lse_p = get_slot_ptr(p, op.out_slots[1]);
-                if (!lse_p) lse_p = p->scratch_ptr;
+                const int64_t kds0 = static_cast<int64_t>(blk) * h_kv * D, kds2 = static_cast<int64_t>(h_kv) * D, ls0 = static_cast<int64_t>(blk) * h_q;
+                void* lse_p = sp(op.out_slots[1]); if (!lse_p) lse_p = p->scratch_ptr;
                 rc = sm120_draft_gather_gqa_fwd_bf16(
-                    get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]), get_slot_ptr(p, op.in_slots[2]),
-                    get_slot_ptr(p, op.in_slots[3]), get_slot_ptr(p, op.in_slots[4]), get_slot_ptr(p, op.in_slots[5]),
-                    get_slot_ptr(p, op.in_slots[6]), has_fb ? get_slot_ptr(p, op.in_slots[7]) : nullptr,
-                    get_slot_ptr(p, op.out_slots[0]), lse_p, p->scratch_ptr, p->scratch_bytes,
-                    qs0, qs1, D, qs3, kds2, D, kds2, D, kds0, D, kds2, kds0, D, kds2,
-                    qs0, qs1, D, qs3, ls0, G, 1, h_q, kctx, fb_sb, fb_sh,
-                    op.f[0], nb, h_kv, G, blk, D, kctx, kbas, kfar, u7 & 3,
-                    std::max<int32_t>(1, (u7 >> 8) & 0xFF), fbm, op.flags & 1, st_vp);
+                    sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.in_slots[3]), sp(op.in_slots[4]),
+                    sp(op.in_slots[5]), sp(op.in_slots[6]), has_fb ? sp(op.in_slots[7]) : nullptr, sp(op.out_slots[0]), lse_p,
+                    p->scratch_ptr, p->scratch_bytes, qs0, qs1, D, qs3, kds2, D, kds2, D, kds0, D, kds2, kds0, D, kds2,
+                    qs0, qs1, D, qs3, ls0, G, 1, h_q, kctx, fb_sb, fb_sh, op.f[0], nb, h_kv, G, blk, D, kctx, kbas, kfar,
+                    u7 & 3, std::max<int32_t>(1, (u7 >> 8) & 0xFF), fbm, op.flags & 1, st_vp);
                 break;
             }
-            case SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD: {
+            case SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD:
                 rc = sm120_lm_head_topk_ce_bwd_bf16(
-                    get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]), get_slot_ptr(p, op.in_slots[2]),
-                    get_slot_ptr(p, op.in_slots[3]), get_slot_ptr(p, op.in_slots[4]),
-                    get_slot_ptr(p, op.out_slots[0]), get_slot_ptr(p, op.out_slots[1]), get_slot_ptr(p, op.out_slots[2]),
-                    p->scratch_ptr, p->scratch_bytes,
-                    static_cast<int32_t>(op.u[0]), static_cast<int32_t>(op.u[1]),
-                    static_cast<int32_t>(op.u[2]), static_cast<int32_t>(op.u[3]), op.f[0], op.flags & 1, st_vp);
+                    sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.in_slots[3]), sp(op.in_slots[4]),
+                    sp(op.out_slots[0]), sp(op.out_slots[1]), sp(op.out_slots[2]), p->scratch_ptr, p->scratch_bytes,
+                    static_cast<int32_t>(op.u[0]), static_cast<int32_t>(op.u[1]), static_cast<int32_t>(op.u[2]), static_cast<int32_t>(op.u[3]), op.f[0], op.flags & 1, st_vp);
                 break;
-            }
             case SM120_GRAPH_OP_OPT_ADAMW: {
                 if (op.u[4] < 0 || op.u[4] + 8 > p->num_aux_f32) return static_cast<int>(cudaErrorInvalidValue);
                 const float* fp = p->aux_f32 + op.u[4];
-                rc = sm120_fused_adamw_flat_bf16(
-                    get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]),
-                    get_slot_ptr(p, op.in_slots[2]), get_slot_ptr(p, op.in_slots[3]), get_slot_ptr(p, op.in_slots[4]),
-                    fp[0], fp[1], fp[2], fp[3], fp[4], fp[5], fp[6], fp[7],
-                    static_cast<int32_t>(op.u[1]), static_cast<int32_t>(op.u[2]), op.u[0], st_vp);
+                rc = sm120_fused_adamw_flat_bf16(sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.in_slots[3]), sp(op.in_slots[4]),
+                    fp[0], fp[1], fp[2], fp[3], fp[4], fp[5], fp[6], fp[7], static_cast<int32_t>(op.u[1]), static_cast<int32_t>(op.u[2]), op.u[0], st_vp);
                 break;
             }
             case SM120_GRAPH_OP_OPT_MUON_NS: {
-                const int32_t rows = static_cast<int32_t>(op.u[0]), cols = static_cast<int32_t>(op.u[1]);
-                const int32_t steps = static_cast<int32_t>(op.u[2] > 0 ? op.u[2] : 3);
+                const int32_t rows = static_cast<int32_t>(op.u[0]), cols = static_cast<int32_t>(op.u[1]), steps = static_cast<int32_t>(op.u[2] > 0 ? op.u[2] : 3);
                 if ((op.flags & 1) != 0) {
-                    rc = sm120_polar_express_bf16(
-                        get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.out_slots[0]),
-                        p->scratch_ptr, p->scratch_bytes, rows, cols, steps, nullptr,
-                        op.f[0] > 0.0f ? op.f[0] : 1e-7f, static_cast<int32_t>(op.u[5]), st_vp);
+                    rc = sm120_polar_express_bf16(sp(op.in_slots[0]), sp(op.out_slots[0]), p->scratch_ptr, p->scratch_bytes, rows, cols, steps, nullptr, op.f[0] > 0.0f ? op.f[0] : 1e-7f, static_cast<int32_t>(op.u[5]), st_vp);
                 } else {
                     if (op.u[6] < 0 || op.u[6] + 6 > p->num_aux_f32) return static_cast<int>(cudaErrorInvalidValue);
                     const float* fp = p->aux_f32 + op.u[6];
-                    rc = sm120_fused_muon_ns_step_bf16(
-                        get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]),
-                        get_slot_ptr(p, op.in_slots[2]), get_slot_ptr(p, op.in_slots[3]),
-                        p->scratch_ptr, p->scratch_bytes, rows, cols, steps, nullptr,
-                        fp[0], fp[1], fp[2], fp[3], fp[4], fp[5],
+                    rc = sm120_fused_muon_ns_step_bf16(sp(op.in_slots[0]), sp(op.in_slots[1]), sp(op.in_slots[2]), sp(op.in_slots[3]),
+                        p->scratch_ptr, p->scratch_bytes, rows, cols, steps, nullptr, fp[0], fp[1], fp[2], fp[3], fp[4], fp[5],
                         static_cast<int32_t>(op.u[3]), static_cast<int32_t>(op.u[4]), static_cast<int32_t>(op.u[5]), st_vp);
                 }
                 break;
             }
-            default:
-                return static_cast<int>(cudaErrorInvalidValue);
+            default: return static_cast<int>(cudaErrorInvalidValue);
         }
         if (rc != 0) return rc;
     }
@@ -943,28 +798,35 @@ void* sm120_graph_create(
     if (num_ops < 0 || num_slots < 0 || num_io < 0 || num_io > num_slots) return nullptr;
     if ((num_ops > 0 && !ops) || (num_slots > 0 && !slot_bytes)) return nullptr;
 
-    // Fail-closed validation before any GPU allocation.
+    int64_t need_scr = scratch_bytes;
     for (int32_t i = 0; i < num_ops; ++i) {
         const Sm120OpDesc& op = ops[i];
         if (!is_valid_graph_op_kind(op.op_kind)) return nullptr;
         if ((op.op_kind == SM120_GRAPH_OP_FA4_BF16 || op.op_kind == SM120_GRAPH_OP_FA4_TYPED || op.op_kind == SM120_GRAPH_OP_EINSUM_MIXED_NVFP4) && !fa4_bf16_fn) return nullptr;
         for (int k = 0; k < 8; ++k) if (op.in_slots[k] >= num_slots || op.in_slots[k] < -1) return nullptr;
         for (int k = 0; k < 4; ++k) if (op.out_slots[k] >= num_slots || op.out_slots[k] < -1) return nullptr;
+        if (op.op_kind == SM120_GRAPH_OP_LINEAR || op.op_kind == SM120_GRAPH_OP_EINSUM) {
+            const int32_t bt = static_cast<int32_t>(op.u[0] > 0 ? op.u[0] : 1);
+            need_scr = std::max(need_scr, sm120_einsum_gemm_scratch_bytes(bt, static_cast<int32_t>(op.u[1]), static_cast<int32_t>(op.u[2]), static_cast<int32_t>(op.u[3]), op.flags & 1, (op.flags >> 1) & 1, (op.flags >> 2) & 1));
+        } else if (op.op_kind == SM120_GRAPH_OP_GATE_UP_ACT) {
+            const int32_t M = static_cast<int32_t>(op.u[0]), N = static_cast<int32_t>(op.u[1]), K = static_cast<int32_t>(op.u[2]);
+            const int64_t up_off = (op.out_slots[1] < 0) ? align_up_graph(static_cast<int64_t>(M) * N * 2, kGraphArenaAlign) : 0;
+            const int64_t gs = std::max(sm120_einsum_gemm_scratch_bytes(1, M, N, K, 0, op.flags & 1, 0), sm120_einsum_gemm_scratch_bytes(1, M, N, K, 0, (op.flags >> 1) & 1, 0));
+            need_scr = std::max(need_scr, up_off + gs);
+        } else if (op.op_kind == SM120_GRAPH_OP_EINSUM_FP8) {
+            need_scr = std::max(need_scr, estimate_fp8_splitk_scratch(static_cast<int32_t>(op.u[1]), static_cast<int32_t>(op.u[2]), static_cast<int32_t>(op.u[3]), (op.flags >> 2) & 1));
+        }
     }
     if (slot_alias_base) {
         for (int32_t s = 0; s < num_slots; ++s) {
             int32_t cur = slot_alias_base[s], hops = 0;
-            while (cur >= 0) {
-                if (cur >= num_slots || cur == s || ++hops > num_slots) return nullptr;
-                cur = slot_alias_base[cur];
-            }
+            while (cur >= 0) { if (cur >= num_slots || cur == s || ++hops > num_slots) return nullptr; cur = slot_alias_base[cur]; }
         }
     }
 
     Sm120GraphPlan* p = reinterpret_cast<Sm120GraphPlan*>(calloc(1, sizeof(Sm120GraphPlan)));
     if (!p) return nullptr;
-    p->num_ops = num_ops; p->num_slots = num_slots; p->num_io = num_io;
-    p->enable_cuda_graph = enable_cuda_graph ? 1 : 0;
+    p->num_ops = num_ops; p->num_slots = num_slots; p->num_io = num_io; p->enable_cuda_graph = enable_cuda_graph ? 1 : 0;
     if (fa4_bf16_fn) p->fa4_tbl = *reinterpret_cast<const Sm120Fa4FnTable*>(fa4_bf16_fn);
     auto fail = [&]() -> void* { sm120_graph_destroy(p); return nullptr; };
 
@@ -983,33 +845,24 @@ void* sm120_graph_create(
         for (int32_t s = 0; s < num_slots; ++s) {
             p->slot_alias_base[s] = slot_alias_base ? slot_alias_base[s] : -1;
             p->slot_alias_off[s]  = slot_alias_offset ? slot_alias_offset[s] : 0;
-            if (s < num_io || p->slot_alias_base[s] >= 0) {
-                p->slot_arena_off[s] = -1;
-            } else {
-                p->slot_arena_off[s] = arena_cur;
-                arena_cur += std::max<int64_t>(kGraphArenaAlign, align_up_graph(slot_bytes[s], kGraphArenaAlign));
-            }
+            if (s < num_io || p->slot_alias_base[s] >= 0) p->slot_arena_off[s] = -1;
+            else { p->slot_arena_off[s] = arena_cur; arena_cur += std::max<int64_t>(kGraphArenaAlign, align_up_graph(slot_bytes[s], kGraphArenaAlign)); }
         }
         p->arena_bytes = arena_cur;
     }
-    if (num_io > 0) {
-        p->last_io_ptrs = reinterpret_cast<void**>(calloc(static_cast<size_t>(num_io), sizeof(void*)));
-        if (!p->last_io_ptrs) return fail();
-    }
+    if (num_io > 0) { p->last_io_ptrs = reinterpret_cast<void**>(calloc(static_cast<size_t>(num_io), sizeof(void*))); if (!p->last_io_ptrs) return fail(); }
     if (num_aux_i64 > 0 && aux_i64) {
         p->aux_i64 = reinterpret_cast<int64_t*>(malloc(static_cast<size_t>(num_aux_i64) * sizeof(int64_t)));
         if (!p->aux_i64) return fail();
-        memcpy(p->aux_i64, aux_i64, static_cast<size_t>(num_aux_i64) * sizeof(int64_t));
-        p->num_aux_i64 = num_aux_i64;
+        memcpy(p->aux_i64, aux_i64, static_cast<size_t>(num_aux_i64) * sizeof(int64_t)); p->num_aux_i64 = num_aux_i64;
     }
     if (num_aux_f32 > 0 && aux_f32) {
         p->aux_f32 = reinterpret_cast<float*>(malloc(static_cast<size_t>(num_aux_f32) * sizeof(float)));
         if (!p->aux_f32) return fail();
-        memcpy(p->aux_f32, aux_f32, static_cast<size_t>(num_aux_f32) * sizeof(float));
-        p->num_aux_f32 = num_aux_f32;
+        memcpy(p->aux_f32, aux_f32, static_cast<size_t>(num_aux_f32) * sizeof(float)); p->num_aux_f32 = num_aux_f32;
     }
     if (p->arena_bytes > 0 && cudaMalloc(&p->arena_ptr, static_cast<size_t>(p->arena_bytes)) != cudaSuccess) return fail();
-    p->scratch_bytes = align_up_graph(scratch_bytes, kGraphArenaAlign);
+    p->scratch_bytes = align_up_graph(need_scr, kGraphArenaAlign);
     if (p->scratch_bytes > 0 && cudaMalloc(&p->scratch_ptr, static_cast<size_t>(p->scratch_bytes)) != cudaSuccess) return fail();
     if (p->enable_cuda_graph && cudaStreamCreateWithFlags(&p->cap_stream, cudaStreamNonBlocking) != cudaSuccess) return fail();
     return reinterpret_cast<void*>(p);
@@ -1019,12 +872,10 @@ int sm120_graph_run(void* handle, void* const* io_ptrs, int32_t num_io, void* st
     Sm120GraphPlan* p = reinterpret_cast<Sm120GraphPlan*>(handle);
     if (!p || num_io != p->num_io || (num_io > 0 && !io_ptrs)) return static_cast<int>(cudaErrorInvalidValue);
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-
     if (p->enable_cuda_graph && p->has_captured && p->graph_exec) {
         if (num_io == 0 || memcmp(p->last_io_ptrs, io_ptrs, static_cast<size_t>(num_io) * sizeof(void*)) == 0)
             return static_cast<int>(cudaGraphLaunch(p->graph_exec, st));
     }
-
     uint8_t* arena_base = reinterpret_cast<uint8_t*>(p->arena_ptr);
     for (int32_t s = 0; s < p->num_slots; ++s) {
         if (p->slot_alias_base[s] >= 0) continue;
@@ -1037,9 +888,7 @@ int sm120_graph_run(void* handle, void* const* io_ptrs, int32_t num_io, void* st
         uint8_t* rp = reinterpret_cast<uint8_t*>(p->slot_ptrs[root]);
         p->slot_ptrs[s] = rp ? (rp + off) : nullptr;
     }
-
     if (!p->enable_cuda_graph) return sm120_graph_dispatch_ops(p, st);
-
     if (p->graph_exec) { cudaGraphExecDestroy(p->graph_exec); p->graph_exec = nullptr; p->has_captured = 0; }
     cudaStream_t cap_st = p->cap_stream ? p->cap_stream : st;
     cudaGraph_t graph = nullptr;
@@ -1061,17 +910,8 @@ int sm120_graph_run(void* handle, void* const* io_ptrs, int32_t num_io, void* st
     return static_cast<int>(cudaGraphLaunch(p->graph_exec, st));
 }
 
-int64_t sm120_graph_arena_bytes(const void* handle) {
-    const Sm120GraphPlan* p = reinterpret_cast<const Sm120GraphPlan*>(handle);
-    return p ? p->arena_bytes : 0;
-}
-int32_t sm120_graph_num_ops(const void* handle) {
-    const Sm120GraphPlan* p = reinterpret_cast<const Sm120GraphPlan*>(handle);
-    return p ? p->num_ops : 0;
-}
-int32_t sm120_graph_is_captured(const void* handle) {
-    const Sm120GraphPlan* p = reinterpret_cast<const Sm120GraphPlan*>(handle);
-    return p ? p->has_captured : 0;
-}
+int64_t sm120_graph_arena_bytes(const void* handle) { const auto* p = reinterpret_cast<const Sm120GraphPlan*>(handle); return p ? p->arena_bytes : 0; }
+int32_t sm120_graph_num_ops(const void* handle) { const auto* p = reinterpret_cast<const Sm120GraphPlan*>(handle); return p ? p->num_ops : 0; }
+int32_t sm120_graph_is_captured(const void* handle) { const auto* p = reinterpret_cast<const Sm120GraphPlan*>(handle); return p ? p->has_captured : 0; }
 
 }  // extern "C"
