@@ -10,6 +10,7 @@
 //   - MG_OP_DRAFT_GATHER_GQA_BWD   = 116 (exact FP32 reverse-mode adjoint)
 //   - MG_OP_LM_HEAD_TOPK_CE_BWD    = 117 (chunked-vocab top-k CE + d_hidden in SRAM)
 //   - MG_OP_DRAFT_GATHER_GQA_BWD_CTX = 118 (SSA context KV adjoint for own_draft/hybrid)
+//   - MG_OP_OPT_ADAMW              = 119 (decoupled FP32-moment AdamW on BF16 param)
 //
 // Zero eager PyTorch execution, zero [N, V] HBM logit allocation, exact FP32
 // accumulators, and zero future-slot gradient leak under CAUSAL / BLOCK_RECURRENT.
@@ -49,9 +50,18 @@ struct MgLmHeadTopkCeDesc {
   float softcap;
 };
 
+struct MgOptAdamwDesc {
+  uint32_t n_elems;
+  uint32_t flags; // bit0=grad_is_bf16 (0: F32, 1: BF16), bit1=unaligned_scalar_path
+  float beta1;
+  float beta2;
+  float eps;
+  float weight_decay;
+};
+
 inline std::string build_draft_kernels_msl() {
   std::string s;
-  s.reserve(28000);
+  s.reserve(34000);
   s += R"MSL(
 #include <metal_stdlib>
 using namespace metal;
@@ -1052,6 +1062,86 @@ struct MgLmHeadTopkCeDesc {
         d_hidden_out[hbase + d0 + dl] = bfloat(sm_dh[dl]);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+// ============================================================================
+// 5. MG_OP_OPT_ADAMW (119):
+//    Exact decoupled FP32-moment AdamW update on persistent BF16 param buffer
+//    with F32 (from MG_OP_LINEAR_DW) or BF16 (from RMSNorm/bias) gradient and
+//    16-byte dynamic opt_scalars = [lr, bc1_inv, bc2_inv, grad_scale].
+//    Vectorized 4-element per thread for coalesced Apple Silicon bandwidth.
+//    Grid: dispatchThreads((n_elems + 3) / 4, 1, 1)
+// ============================================================================
+struct MgOptAdamwDesc {
+  uint n_elems, flags;
+  float beta1, beta2, eps, weight_decay;
+};
+
+[[kernel]] void mg_draft_opt_adamw_bf16(
+    device bfloat*       param       [[buffer(0)]], // [n_elems] bf16 (in-place)
+    const device uchar*  grad_raw    [[buffer(1)]], // [n_elems] f32 or bf16
+    device float*        m_f32       [[buffer(2)]], // [n_elems] f32 (in-place)
+    device float*        v_f32       [[buffer(3)]], // [n_elems] f32 (in-place)
+    const device float*  opt_scalars [[buffer(4)]], // [4] f32: [lr, bc1_inv, bc2_inv, grad_scale]
+    constant MgOptAdamwDesc& p       [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]) {
+  const uint base = gid * 4u;
+  if (base >= p.n_elems) return;
+
+  const float lr         = opt_scalars[0];
+  const float bc1_inv    = opt_scalars[1];
+  const float bc2_inv    = opt_scalars[2];
+  const float grad_scale = opt_scalars[3];
+  const float beta1      = p.beta1;
+  const float beta2      = p.beta2;
+  const float one_m_b1   = 1.0f - beta1;
+  const float one_m_b2   = 1.0f - beta2;
+  const float decay_mul  = 1.0f - lr * p.weight_decay;
+  const float eps        = p.eps;
+  const bool grad_bf16   = ((p.flags & 1u) != 0u);
+  const bool unaligned   = ((p.flags & 2u) != 0u);
+
+  const device float*  g_f32 = reinterpret_cast<const device float*>(grad_raw);
+  const device bfloat* g_bf  = reinterpret_cast<const device bfloat*>(grad_raw);
+
+  if (!unaligned && (base + 4u <= p.n_elems)) {
+    device vec<bfloat, 4>* p4 = reinterpret_cast<device vec<bfloat, 4>*>(param + base);
+    device float4*         m4 = reinterpret_cast<device float4*>(m_f32 + base);
+    device float4*         v4 = reinterpret_cast<device float4*>(v_f32 + base);
+
+    float4 pv = float4(*p4);
+    float4 gv;
+    if (grad_bf16) {
+      const device vec<bfloat, 4>* gb4 = reinterpret_cast<const device vec<bfloat, 4>*>(g_bf + base);
+      gv = float4(*gb4) * grad_scale;
+    } else {
+      const device float4* gf4 = reinterpret_cast<const device float4*>(g_f32 + base);
+      gv = (*gf4) * grad_scale;
+    }
+    float4 mv = fma(float4(beta1), *m4, one_m_b1 * gv);
+    float4 vv = fma(float4(beta2), *v4, one_m_b2 * (gv * gv));
+    float4 m_hat = mv * bc1_inv;
+    float4 v_hat = vv * bc2_inv;
+    float4 p_new = pv * decay_mul - (lr * m_hat) / (sqrt(max(v_hat, float4(0.0f))) + eps);
+
+    *p4 = vec<bfloat, 4>(p_new);
+    *m4 = mv;
+    *v4 = vv;
+  } else {
+    const uint end = min(base + 4u, p.n_elems);
+    for (uint i = base; i < end; ++i) {
+      float pv = float(param[i]);
+      float gv = (grad_bf16 ? float(g_bf[i]) : g_f32[i]) * grad_scale;
+      float mv = fma(beta1, m_f32[i], one_m_b1 * gv);
+      float vv = fma(beta2, v_f32[i], one_m_b2 * (gv * gv));
+      float m_hat = mv * bc1_inv;
+      float v_hat = vv * bc2_inv;
+      float p_new = pv * decay_mul - (lr * m_hat) / (sqrt(max(v_hat, 0.0f)) + eps);
+      param[i] = bfloat(p_new);
+      m_f32[i] = mv;
+      v_f32[i] = vv;
     }
   }
 }

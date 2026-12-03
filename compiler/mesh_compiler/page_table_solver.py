@@ -31,6 +31,7 @@ from .numerics_ir import (
     MG_OP_MARKOV_CHAIN,
     MG_OP_MOE_GROUPED_WCODEC,
     MG_OP_MOE_GROUPED_WCODEC_PUBLISH,
+    MG_OP_OPT_ADAMW,
     MG_OP_PAGED_MIXED_ATTENTION,
     MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
     MG_OP_STOCHASTIC_SAMPLE_VERIFY,
@@ -203,7 +204,12 @@ def op_scratch_nbytes(op: IRNode) -> int:
         off = _aln256(off + B_chk * P_v * 8 * 4)
         off = _aln256(off + B_chk * P_v * 8 * 4)
         return off
-    if op.kind in (MG_OP_DRAFT_GATHER_GQA_FWD, MG_OP_DRAFT_GATHER_GQA_BWD, MG_OP_LM_HEAD_TOPK_CE_BWD):
+    if op.kind in (
+        MG_OP_DRAFT_GATHER_GQA_FWD,
+        MG_OP_DRAFT_GATHER_GQA_BWD,
+        MG_OP_LM_HEAD_TOPK_CE_BWD,
+        MG_OP_OPT_ADAMW,
+    ):
         return 0
     if op.kind == MG_OP_DRAFT_GATHER_GQA_BWD_CTX:
         n_ctx = int(op.u[6]) * int(op.u[3]) * int(op.u[4])

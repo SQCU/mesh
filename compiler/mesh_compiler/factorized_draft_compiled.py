@@ -151,7 +151,7 @@ class _AdjointTape:
 class _FactorizedDraftLayer(nn.Module):
     """Single factorized draft transformer block (meta-traceable AOT FX source DSL)."""
 
-    def __init__(self, cfg: FactorizedDraftConfig) -> None:
+    def __init__(self, cfg: FactorizedDraftConfig, *, include_optimizer_step: bool = False) -> None:
         super().__init__()
         d = cfg.hidden_size
         q_dim = cfg.num_heads * cfg.head_dim
@@ -159,52 +159,137 @@ class _FactorizedDraftLayer(nn.Module):
         inter = cfg.intermediate_size
 
         self.attn_norm_w = nn.Parameter(torch.ones(d, dtype=torch.bfloat16), requires_grad=False)
-        self.wq = nn.Parameter(torch.zeros(q_dim, d, dtype=torch.bfloat16), requires_grad=False)
-        self.wk = nn.Parameter(torch.zeros(kv_dim, d, dtype=torch.bfloat16), requires_grad=False)
-        self.wv = nn.Parameter(torch.zeros(kv_dim, d, dtype=torch.bfloat16), requires_grad=False)
-        self.wo = nn.Parameter(torch.zeros(d, q_dim, dtype=torch.bfloat16), requires_grad=False)
+        self.mlp_norm_w = nn.Parameter(torch.ones(d, dtype=torch.bfloat16), requires_grad=False)
+
+        def _reg_trainable(name: str, shape: tuple[int, ...]) -> None:
+            if include_optimizer_step:
+                self.register_buffer(name, torch.zeros(shape, dtype=torch.bfloat16))
+                self.register_buffer(f"{name}_m", torch.zeros(shape, dtype=torch.float32))
+                self.register_buffer(f"{name}_v", torch.zeros(shape, dtype=torch.float32))
+            else:
+                setattr(self, name, nn.Parameter(torch.zeros(shape, dtype=torch.bfloat16), requires_grad=False))
+                setattr(self, f"{name}_m", None)
+                setattr(self, f"{name}_v", None)
+
+        _reg_trainable("wq", (q_dim, d))
+        _reg_trainable("wk", (kv_dim, d))
+        _reg_trainable("wv", (kv_dim, d))
+        _reg_trainable("wo", (d, q_dim))
 
         if cfg.kv_source == "hybrid":
-            self.ctx_k_adapter = nn.Parameter(torch.zeros(kv_dim, kv_dim, dtype=torch.bfloat16), requires_grad=False)
-            self.ctx_v_adapter = nn.Parameter(torch.zeros(kv_dim, kv_dim, dtype=torch.bfloat16), requires_grad=False)
+            _reg_trainable("ctx_k_adapter", (kv_dim, kv_dim))
+            _reg_trainable("ctx_v_adapter", (kv_dim, kv_dim))
         else:
             self.ctx_k_adapter = None
+            self.ctx_k_adapter_m = None
+            self.ctx_k_adapter_v = None
             self.ctx_v_adapter = None
+            self.ctx_v_adapter_m = None
+            self.ctx_v_adapter_v = None
 
-        self.mlp_norm_w = nn.Parameter(torch.ones(d, dtype=torch.bfloat16), requires_grad=False)
-        self.w_gate = nn.Parameter(torch.zeros(inter, d, dtype=torch.bfloat16), requires_grad=False)
-        self.w_up = nn.Parameter(torch.zeros(inter, d, dtype=torch.bfloat16), requires_grad=False)
-        self.w_down = nn.Parameter(torch.zeros(d, inter, dtype=torch.bfloat16), requires_grad=False)
+        _reg_trainable("w_gate", (inter, d))
+        _reg_trainable("w_up", (inter, d))
+        _reg_trainable("w_down", (d, inter))
 
 
 class FactorizedDraftFwdBwdStep(nn.Module):
-    """Exportable fixed-shape factorized draft forward (+ optional exact `_AdjointTape` backward)."""
+    """Exportable fixed-shape factorized draft forward (+ optional `_AdjointTape` bwd & fused AdamW)."""
 
-    def __init__(self, cfg: FactorizedDraftConfig, *, compile_bwd: bool = True) -> None:
+    def __init__(
+        self,
+        cfg: FactorizedDraftConfig,
+        *,
+        compile_bwd: bool = True,
+        include_optimizer_step: bool = False,
+        opt_beta1: float = 0.9,
+        opt_beta2: float = 0.95,
+        opt_eps: float = 1e-8,
+        opt_weight_decay: float = 0.01,
+    ) -> None:
         super().__init__()
+        if include_optimizer_step and not compile_bwd:
+            raise ValueError("include_optimizer_step=True requires compile_bwd=True")
         self.cfg = cfg
         self.compile_bwd = bool(compile_bwd)
+        self.include_optimizer_step = bool(include_optimizer_step)
+        self.opt_beta1 = float(opt_beta1)
+        self.opt_beta2 = float(opt_beta2)
+        self.opt_eps = float(opt_eps)
+        self.opt_weight_decay = float(opt_weight_decay)
 
         d = cfg.hidden_size
         v = cfg.vocab_size
         self.embed_tokens = nn.Parameter(torch.zeros(v, d, dtype=torch.bfloat16), requires_grad=False)
-        self.input_proj = nn.Parameter(torch.zeros(d, 2 * d, dtype=torch.bfloat16), requires_grad=False)
-        self.layers = nn.ModuleList(_FactorizedDraftLayer(cfg) for _ in range(cfg.num_layers))
+
+        def _reg_trainable(name: str, shape: tuple[int, ...]) -> None:
+            if self.include_optimizer_step:
+                self.register_buffer(name, torch.zeros(shape, dtype=torch.bfloat16))
+                self.register_buffer(f"{name}_m", torch.zeros(shape, dtype=torch.float32))
+                self.register_buffer(f"{name}_v", torch.zeros(shape, dtype=torch.float32))
+            else:
+                setattr(self, name, nn.Parameter(torch.zeros(shape, dtype=torch.bfloat16), requires_grad=False))
+                setattr(self, f"{name}_m", None)
+                setattr(self, f"{name}_v", None)
+
+        _reg_trainable("input_proj", (d, 2 * d))
+        self.layers = nn.ModuleList(
+            _FactorizedDraftLayer(cfg, include_optimizer_step=self.include_optimizer_step)
+            for _ in range(cfg.num_layers)
+        )
 
         if cfg.topology == "parallel_block_markov":
             r = cfg.markov_rank
             self.markov_w1 = nn.Parameter(torch.zeros(v, r, dtype=torch.bfloat16), requires_grad=False)
-            self.markov_proj_x = nn.Parameter(torch.zeros(2 * r, d, dtype=torch.bfloat16), requires_grad=False)
-            self.markov_proj_tok = nn.Parameter(torch.zeros(2 * r, r, dtype=torch.bfloat16), requires_grad=False)
-            self.markov_out = nn.Parameter(torch.zeros(d, r, dtype=torch.bfloat16), requires_grad=False)
+            _reg_trainable("markov_proj_x", (2 * r, d))
+            _reg_trainable("markov_proj_tok", (2 * r, r))
+            _reg_trainable("markov_out", (d, r))
         else:
             self.markov_w1 = None
             self.markov_proj_x = None
+            self.markov_proj_x_m = None
+            self.markov_proj_x_v = None
             self.markov_proj_tok = None
+            self.markov_proj_tok_m = None
+            self.markov_proj_tok_v = None
             self.markov_out = None
+            self.markov_out_m = None
+            self.markov_out_v = None
 
         self.final_norm_w = nn.Parameter(torch.ones(d, dtype=torch.bfloat16), requires_grad=False)
         self.lm_head_weight = nn.Parameter(torch.zeros(v, d, dtype=torch.bfloat16), requires_grad=False)
+
+        if self.include_optimizer_step:
+            self.register_buffer("opt_scalars", torch.zeros(4, dtype=torch.float32))
+        else:
+            self.opt_scalars = None
+
+    def _maybe_dw_and_step(
+        self,
+        param: torch.Tensor,
+        dy: torch.Tensor,
+        x: torch.Tensor,
+        m_buf: torch.Tensor | None,
+        v_buf: torch.Tensor | None,
+        weight_grads: list[torch.Tensor],
+    ) -> None:
+        if not (self.cfg.compute_weight_grads or self.include_optimizer_step):
+            return
+        dw = torch.ops.mesh.linear_dw(dy, x)
+        if self.cfg.compute_weight_grads:
+            weight_grads.append(dw)
+        if self.include_optimizer_step:
+            assert m_buf is not None and v_buf is not None and self.opt_scalars is not None
+            torch.ops.mesh.opt_adamw_step(
+                param,
+                dw,
+                m_buf,
+                v_buf,
+                self.opt_scalars,
+                self.opt_beta1,
+                self.opt_beta2,
+                self.opt_eps,
+                self.opt_weight_decay,
+            )
 
     def forward(
         self,
@@ -342,17 +427,24 @@ class FactorizedDraftFwdBwdStep(nn.Module):
             assert self.markov_out is not None and self.markov_proj_x is not None and self.markov_proj_tok is not None
             d_x_m_out = tape.pop(x_pre_final)
             d_m_lat = torch.ops.mesh.linear_dx(d_x_m_out, self.markov_out)
-            if cfg.compute_weight_grads:
-                weight_grads.append(torch.ops.mesh.linear_dw(d_x_m_out, markov_cache["m_lat"]))
+            self._maybe_dw_and_step(
+                self.markov_out, d_x_m_out, markov_cache["m_lat"],
+                self.markov_out_m, self.markov_out_v, weight_grads,
+            )
             m_gate = markov_cache["m_gate"]
             m_cand = markov_cache["m_cand"]
             d_m_gate_pre = (d_m_lat * m_cand) * (m_gate * (1.0 - m_gate))
             d_m_cand_pre = (d_m_lat * m_gate) * (1.0 - m_cand * m_cand)
             d_m_raw = torch.cat([d_m_gate_pre, d_m_cand_pre], dim=-1)
             d_x_from_m = torch.ops.mesh.linear_dx(d_m_raw, self.markov_proj_x)
-            if cfg.compute_weight_grads:
-                weight_grads.append(torch.ops.mesh.linear_dw(d_m_raw, markov_cache["x_pre_markov"]))
-                weight_grads.append(torch.ops.mesh.linear_dw(d_m_raw, markov_cache["tok_lat"]))
+            self._maybe_dw_and_step(
+                self.markov_proj_x, d_m_raw, markov_cache["x_pre_markov"],
+                self.markov_proj_x_m, self.markov_proj_x_v, weight_grads,
+            )
+            self._maybe_dw_and_step(
+                self.markov_proj_tok, d_m_raw, markov_cache["tok_lat"],
+                self.markov_proj_tok_m, self.markov_proj_tok_v, weight_grads,
+            )
             tape.add(markov_cache["x_pre_markov"], d_x_m_out + d_x_from_m)
 
         d_ctx_k_layers: list[torch.Tensor] = []
@@ -373,15 +465,13 @@ class FactorizedDraftFwdBwdStep(nn.Module):
             d_m_norm = torch.ops.mesh.linear_dx(d_gate, layer.w_gate) + torch.ops.mesh.linear_dx(d_up, layer.w_up)
             d_x_post_attn = d_layer_out + torch.ops.mesh.rms_norm_bwd(d_m_norm, lc["x_post_attn"], layer.mlp_norm_w, eps)
 
-            if cfg.compute_weight_grads:
-                weight_grads.append(torch.ops.mesh.linear_dw(d_layer_out, lc["mid"]))
-                weight_grads.append(torch.ops.mesh.linear_dw(d_gate, lc["m_norm"]))
-                weight_grads.append(torch.ops.mesh.linear_dw(d_up, lc["m_norm"]))
+            self._maybe_dw_and_step(layer.w_down, d_layer_out, lc["mid"], layer.w_down_m, layer.w_down_v, weight_grads)
+            self._maybe_dw_and_step(layer.w_gate, d_gate, lc["m_norm"], layer.w_gate_m, layer.w_gate_v, weight_grads)
+            self._maybe_dw_and_step(layer.w_up, d_up, lc["m_norm"], layer.w_up_m, layer.w_up_v, weight_grads)
 
             # Attention backward
             d_attn_flat = torch.ops.mesh.linear_dx(d_x_post_attn, layer.wo)
-            if cfg.compute_weight_grads:
-                weight_grads.append(torch.ops.mesh.linear_dw(d_x_post_attn, lc["attn_flat"]))
+            self._maybe_dw_and_step(layer.wo, d_x_post_attn, lc["attn_flat"], layer.wo_m, layer.wo_v, weight_grads)
 
             d_q, d_k_draft, d_v_draft, d_fb_l = torch.ops.mesh.draft_gather_gqa_bwd(
                 d_attn_flat.reshape(n_tok, h_q, hd),
@@ -425,9 +515,14 @@ class FactorizedDraftFwdBwdStep(nn.Module):
                     d_cv_flat = d_cv.reshape(c_len, kv_dim)
                     d_ck_in = d_ck + torch.ops.mesh.linear_dx(d_ck_flat, layer.ctx_k_adapter).reshape(c_len, h_kv, hd)
                     d_cv_in = d_cv + torch.ops.mesh.linear_dx(d_cv_flat, layer.ctx_v_adapter).reshape(c_len, h_kv, hd)
-                    if cfg.compute_weight_grads:
-                        weight_grads.append(torch.ops.mesh.linear_dw(d_ck_flat, lc["ck_raw"].reshape(c_len, kv_dim)))
-                        weight_grads.append(torch.ops.mesh.linear_dw(d_cv_flat, lc["cv_raw"].reshape(c_len, kv_dim)))
+                    self._maybe_dw_and_step(
+                        layer.ctx_k_adapter, d_ck_flat, lc["ck_raw"].reshape(c_len, kv_dim),
+                        layer.ctx_k_adapter_m, layer.ctx_k_adapter_v, weight_grads,
+                    )
+                    self._maybe_dw_and_step(
+                        layer.ctx_v_adapter, d_cv_flat, lc["cv_raw"].reshape(c_len, kv_dim),
+                        layer.ctx_v_adapter_m, layer.ctx_v_adapter_v, weight_grads,
+                    )
                 else:
                     d_ck_in = d_ck
                     d_cv_in = d_cv
@@ -442,10 +537,9 @@ class FactorizedDraftFwdBwdStep(nn.Module):
                 + torch.ops.mesh.linear_dx(d_kd_flat, layer.wk)
                 + torch.ops.mesh.linear_dx(d_vd_flat, layer.wv)
             )
-            if cfg.compute_weight_grads:
-                weight_grads.append(torch.ops.mesh.linear_dw(d_q_flat, lc["h_norm"]))
-                weight_grads.append(torch.ops.mesh.linear_dw(d_kd_flat, lc["h_norm"]))
-                weight_grads.append(torch.ops.mesh.linear_dw(d_vd_flat, lc["h_norm"]))
+            self._maybe_dw_and_step(layer.wq, d_q_flat, lc["h_norm"], layer.wq_m, layer.wq_v, weight_grads)
+            self._maybe_dw_and_step(layer.wk, d_kd_flat, lc["h_norm"], layer.wk_m, layer.wk_v, weight_grads)
+            self._maybe_dw_and_step(layer.wv, d_vd_flat, lc["h_norm"], layer.wv_m, layer.wv_v, weight_grads)
 
             d_x_in = d_x_post_attn + torch.ops.mesh.rms_norm_bwd(d_h_norm, lc["x_in"], layer.attn_norm_w, eps)
             tape.add(lc["x_in"], d_x_in)
@@ -453,8 +547,7 @@ class FactorizedDraftFwdBwdStep(nn.Module):
         # Input fusion backward -> d_cond_hidden [N, D]
         d_x0 = tape.pop(layer_caches[0]["x_in"])
         d_in_pair = torch.ops.mesh.linear_dx(d_x0, self.input_proj)
-        if cfg.compute_weight_grads:
-            weight_grads.append(torch.ops.mesh.linear_dw(d_x0, in_pair))
+        self._maybe_dw_and_step(self.input_proj, d_x0, in_pair, self.input_proj_m, self.input_proj_v, weight_grads)
         d_in_pair_t = d_in_pair.reshape(n_tok, 2, d).transpose(0, 1).contiguous()
         d_cond_hidden = d_in_pair_t[1]
 
@@ -514,6 +607,10 @@ def _sample_meta_inputs(cfg: FactorizedDraftConfig, dev: str = "meta") -> tuple[
     )
 
 
+def _is_optimizer_state_key(name: str) -> bool:
+    return name == "opt_scalars" or name.endswith("_m") or name.endswith("_v")
+
+
 def make_numpy_weight_loader(
     mod: FactorizedDraftFwdBwdStep,
     *,
@@ -526,6 +623,9 @@ def make_numpy_weight_loader(
     weights_pt: dict[str, torch.Tensor] = {}
     for name, param in mod.state_dict().items():
         shape = tuple(int(s) for s in param.shape)
+        if _is_optimizer_state_key(name):
+            weights_pt[name] = torch.from_numpy(np.zeros(shape, dtype=np.float32)).contiguous()
+            continue
         if name.endswith("_norm_w"):
             arr = rng.uniform(0.85, 1.15, size=shape).astype(np.float32)
         else:
@@ -550,6 +650,19 @@ class CompiledFactorizedDraft:
     graph: CompiledFXMetal
     compile_bwd: bool
     weight_arrays_f64: dict[str, np.ndarray] | None = None
+    include_optimizer_step: bool = False
+    opt_beta1: float = 0.9
+    opt_beta2: float = 0.95
+    opt_eps: float = 1e-8
+    opt_weight_decay: float = 0.01
+    last_step_ms: float = 0.0
+    last_wall_ms: float = 0.0
+
+    def __post_init__(self) -> None:
+        self._tok_ce_np: np.ndarray = self.graph.output_views()[0].numpy()
+        self._opt_scalars_np: np.ndarray | None = (
+            self.graph.state_view("opt_scalars").numpy() if self.include_optimizer_step else None
+        )
 
     @property
     def stats(self) -> Any:
@@ -563,6 +676,97 @@ class CompiledFactorizedDraft:
 
     def state_view(self, name: str) -> torch.Tensor:
         return self.graph.state_view(name)
+
+    def load_batch(
+        self,
+        *,
+        draft_tok_ids: torch.Tensor | None = None,
+        cond_hidden: torch.Tensor | None = None,
+        ctx_k: torch.Tensor | None = None,
+        ctx_v: torch.Tensor | None = None,
+        ctx_idx: torch.Tensor | None = None,
+        ctx_valid: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        topk_probs: torch.Tensor | None = None,
+        row_weights: torch.Tensor | None = None,
+        far_bias: torch.Tensor | None = None,
+        prev_tok_ids: torch.Tensor | None = None,
+    ) -> None:
+        cg = self.graph
+        if draft_tok_ids is not None:
+            cg.state_view("draft_tok_ids").copy_(draft_tok_ids)
+        if cond_hidden is not None:
+            cg.state_view("cond_hidden").copy_(cond_hidden)
+        if ctx_k is not None:
+            cg.state_view("ctx_k").copy_(ctx_k)
+        if ctx_v is not None:
+            cg.state_view("ctx_v").copy_(ctx_v)
+        if ctx_idx is not None:
+            cg.state_view("ctx_idx").copy_(ctx_idx)
+        if ctx_valid is not None:
+            cg.state_view("ctx_valid").copy_(ctx_valid)
+        if topk_ids is not None:
+            cg.state_view("topk_ids").copy_(topk_ids)
+        if topk_probs is not None:
+            cg.state_view("topk_probs").copy_(topk_probs)
+        if row_weights is not None:
+            cg.state_view("row_weights").copy_(row_weights)
+        if self.cfg.use_far_bias and far_bias is not None:
+            cg.state_view("far_bias").copy_(far_bias)
+        if self.cfg.topology == "parallel_block_markov" and prev_tok_ids is not None:
+            cg.state_view("prev_tok_ids").copy_(prev_tok_ids)
+
+    def train_step(
+        self,
+        *,
+        draft_tok_ids: torch.Tensor | None = None,
+        cond_hidden: torch.Tensor | None = None,
+        ctx_k: torch.Tensor | None = None,
+        ctx_v: torch.Tensor | None = None,
+        ctx_idx: torch.Tensor | None = None,
+        ctx_valid: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        topk_probs: torch.Tensor | None = None,
+        row_weights: torch.Tensor | None = None,
+        far_bias: torch.Tensor | None = None,
+        prev_tok_ids: torch.Tensor | None = None,
+        step_idx: int = 1,
+        lr: float = 1e-3,
+        beta1: float = 0.9,
+        beta2: float = 0.95,
+        grad_scale: float = 1.0,
+    ) -> float:
+        """Execute ONE single-MTLCommandBuffer Fwd + Bwd + Linear_dW + AdamW step (zero eager PyTorch)."""
+        if not self.include_optimizer_step or self._opt_scalars_np is None:
+            raise RuntimeError(
+                "train_step() requires compiling with include_optimizer_step=True"
+            )
+        self.load_batch(
+            draft_tok_ids=draft_tok_ids,
+            cond_hidden=cond_hidden,
+            ctx_k=ctx_k,
+            ctx_v=ctx_v,
+            ctx_idx=ctx_idx,
+            ctx_valid=ctx_valid,
+            topk_ids=topk_ids,
+            topk_probs=topk_probs,
+            row_weights=row_weights,
+            far_bias=far_bias,
+            prev_tok_ids=prev_tok_ids,
+        )
+        step = max(1, int(step_idx))
+        b1 = float(beta1)
+        b2 = float(beta2)
+        sc = self._opt_scalars_np
+        sc[0] = float(lr)
+        sc[1] = 1.0 / max(1.0 - (b1 ** step), 1e-12)
+        sc[2] = 1.0 / max(1.0 - (b2 ** step), 1e-12)
+        sc[3] = float(grad_scale)
+
+        ms, wall_ms, _ = self.graph.run(1)
+        self.last_step_ms = float(ms)
+        self.last_wall_ms = float(wall_ms)
+        return float(np.sum(self._tok_ce_np))
 
     def run_step(
         self,
@@ -582,19 +786,19 @@ class CompiledFactorizedDraft:
         warm_steps: int = 0,
     ) -> dict[str, Any]:
         cg = self.graph
-        cg.state_view("draft_tok_ids").copy_(draft_tok_ids)
-        cg.state_view("cond_hidden").copy_(cond_hidden)
-        cg.state_view("ctx_k").copy_(ctx_k)
-        cg.state_view("ctx_v").copy_(ctx_v)
-        cg.state_view("ctx_idx").copy_(ctx_idx)
-        cg.state_view("ctx_valid").copy_(ctx_valid)
-        cg.state_view("topk_ids").copy_(topk_ids)
-        cg.state_view("topk_probs").copy_(topk_probs)
-        cg.state_view("row_weights").copy_(row_weights)
-        if self.cfg.use_far_bias and far_bias is not None:
-            cg.state_view("far_bias").copy_(far_bias)
-        if self.cfg.topology == "parallel_block_markov" and prev_tok_ids is not None:
-            cg.state_view("prev_tok_ids").copy_(prev_tok_ids)
+        self.load_batch(
+            draft_tok_ids=draft_tok_ids,
+            cond_hidden=cond_hidden,
+            ctx_k=ctx_k,
+            ctx_v=ctx_v,
+            ctx_idx=ctx_idx,
+            ctx_valid=ctx_valid,
+            topk_ids=topk_ids,
+            topk_probs=topk_probs,
+            row_weights=row_weights,
+            far_bias=far_bias,
+            prev_tok_ids=prev_tok_ids,
+        )
 
         ms, wall_ms, _ = cg.run(n_steps, warm_steps=warm_steps)
         vs = cg.output_views()
@@ -628,6 +832,11 @@ def compile_factorized_draft_metal(
     cfg: FactorizedDraftConfig,
     *,
     compile_bwd: bool = True,
+    include_optimizer_step: bool = False,
+    opt_beta1: float = 0.9,
+    opt_beta2: float = 0.95,
+    opt_eps: float = 1e-8,
+    opt_weight_decay: float = 0.01,
     weight_loader: Callable[[str], torch.Tensor] | None = None,
     seed: int = 1234,
     lowering_backend: str = "air",
@@ -635,13 +844,34 @@ def compile_factorized_draft_metal(
 ) -> CompiledFactorizedDraft:
     """Compile `FactorizedDraftFwdBwdStep` AOT via `meta` tracing -> `compile_fx_to_metal(lowering_backend='air')`."""
     with torch.device("meta"):
-        mod = FactorizedDraftFwdBwdStep(cfg, compile_bwd=compile_bwd)
+        mod = FactorizedDraftFwdBwdStep(
+            cfg,
+            compile_bwd=compile_bwd,
+            include_optimizer_step=include_optimizer_step,
+            opt_beta1=opt_beta1,
+            opt_beta2=opt_beta2,
+            opt_eps=opt_eps,
+            opt_weight_decay=opt_weight_decay,
+        )
     ep = torch.export.export(mod, _sample_meta_inputs(cfg, dev="meta"))
 
     weights_f64: dict[str, np.ndarray] | None = None
     eff_loader = weight_loader
     if eff_loader is None:
         eff_loader, weights_f64 = make_numpy_weight_loader(mod, seed=seed)
+    elif include_optimizer_step:
+        sd_shapes = {k: tuple(int(s) for s in v.shape) for k, v in mod.state_dict().items()}
+        user_loader = eff_loader
+
+        def _opt_wrapped_loader(name: str) -> torch.Tensor:
+            if _is_optimizer_state_key(name):
+                try:
+                    return user_loader(name)
+                except KeyError:
+                    return torch.from_numpy(np.zeros(sd_shapes[name], dtype=np.float32)).contiguous()
+            return user_loader(name)
+
+        eff_loader = _opt_wrapped_loader
 
     cid = comm_id or f"fdraft_{cfg.topology}_{cfg.kv_source}_l{cfg.num_layers}_b{cfg.block_size}"
     cg = compile_fx_to_metal(
@@ -657,6 +887,11 @@ def compile_factorized_draft_metal(
         graph=cg,
         compile_bwd=compile_bwd,
         weight_arrays_f64=weights_f64,
+        include_optimizer_step=include_optimizer_step,
+        opt_beta1=opt_beta1,
+        opt_beta2=opt_beta2,
+        opt_eps=opt_eps,
+        opt_weight_decay=opt_weight_decay,
     )
 
 
@@ -665,6 +900,11 @@ def compile_factorized_draft(
     *,
     backend: str = "auto",
     compile_bwd: bool = True,
+    include_optimizer_step: bool = False,
+    opt_beta1: float = 0.9,
+    opt_beta2: float = 0.95,
+    opt_eps: float = 1e-8,
+    opt_weight_decay: float = 0.01,
     weight_loader: Callable[[str], torch.Tensor] | None = None,
     seed: int = 1234,
     lowering_backend: str = "air",
@@ -685,6 +925,11 @@ def compile_factorized_draft(
         return compile_factorized_draft_metal(
             cfg,
             compile_bwd=compile_bwd,
+            include_optimizer_step=include_optimizer_step,
+            opt_beta1=opt_beta1,
+            opt_beta2=opt_beta2,
+            opt_eps=opt_eps,
+            opt_weight_decay=opt_weight_decay,
             weight_loader=weight_loader,
             seed=seed,
             lowering_backend=lowering_backend,
@@ -693,7 +938,15 @@ def compile_factorized_draft(
 
     if req in ("cuda", "sm120", "sass"):
         with torch.device("meta"):
-            mod = FactorizedDraftFwdBwdStep(cfg, compile_bwd=compile_bwd)
+            mod = FactorizedDraftFwdBwdStep(
+                cfg,
+                compile_bwd=compile_bwd,
+                include_optimizer_step=include_optimizer_step,
+                opt_beta1=opt_beta1,
+                opt_beta2=opt_beta2,
+                opt_eps=opt_eps,
+                opt_weight_decay=opt_weight_decay,
+            )
         ep = torch.export.export(mod, _sample_meta_inputs(cfg, dev="meta"))
         try:
             from . import sm120_draft_backend  # type: ignore[attr-defined]

@@ -166,7 +166,12 @@ enum mesh_graph_op_kind {
   MG_OP_DRAFT_GATHER_GQA_FWD     = 115, /* factorized draft gathered-context + intra-block GQA forward (out, lse) */
   MG_OP_DRAFT_GATHER_GQA_BWD     = 116, /* exact reverse-mode adjoint -> d_q, d_k_draft, d_v_draft[, d_far_bias] */
   MG_OP_LM_HEAD_TOPK_CE_BWD      = 117, /* chunked-vocab top-k distillation CE + exact d_hidden in SRAM (0 [N,V] HBM) */
-  MG_OP_DRAFT_GATHER_GQA_BWD_CTX = 118  /* SSA reverse-mode context KV adjoint -> d_ctx_k, d_ctx_v for own_draft/hybrid */
+  MG_OP_DRAFT_GATHER_GQA_BWD_CTX = 118, /* SSA reverse-mode context KV adjoint -> d_ctx_k, d_ctx_v for own_draft/hybrid */
+  MG_OP_OPT_ADAMW                = 119, /* fused decoupled FP32-moment AdamW step on BF16 param (f32 or bf16 grad) */
+  MG_OP_INKLING2_SPLIT_ATTN_FWD    = 120, /* split prefix-KV / suffix-QKV causal rel-bias GQA + optional AG & o_prem */
+  MG_OP_INKLING2_SPLIT_ATTN_BWD_Q  = 121, /* atomic-free split-KV Q-parallel bwd (+ d_ag_eff & d_o_prem) */
+  MG_OP_INKLING2_SPLIT_ATTN_BWD_KV = 122, /* atomic-free split-KV bwd -> dK_p(accum), dV_p(accum), dK_s, dV_s */
+  MG_OP_VOCAB_BOLTZMANN_SAMPLE     = 123  /* single-pass SRAM Gumbel-max on-policy / GWG Boltzmann vocab sampler */
 };
 
 enum mesh_draft_mask_mode {

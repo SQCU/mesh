@@ -55,6 +55,7 @@ MG_OP_LM_HEAD_TOPK_CE_BWD: int = int(
 MG_OP_DRAFT_GATHER_GQA_BWD_CTX: int = int(
     getattr(_numerics_ir, "MG_OP_DRAFT_GATHER_GQA_BWD_CTX", 118)
 )
+MG_OP_OPT_ADAMW: int = int(getattr(_numerics_ir, "MG_OP_OPT_ADAMW", 119))
 
 # Draft intra-block attention mask enum ints
 DRAFT_MASK_PARALLEL: int = 0
@@ -419,6 +420,78 @@ def _bind_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
         c_vp,  # stream
     ]
     lib.sm120_lm_head_topk_ce_bwd_bf16.restype = c_rc
+
+    if hasattr(lib, "sm120_grad_norm_sq_flat_bf16"):
+        lib.sm120_grad_norm_sq_flat_bf16.argtypes = [
+            c_vp,  # grad_flat_ptr
+            c_vp,  # grad_norm_sq_ptr
+            c_i64,  # total_numel
+            c_vp,  # stream
+        ]
+        lib.sm120_grad_norm_sq_flat_bf16.restype = c_rc
+
+    if hasattr(lib, "sm120_grad_norm_sq_multi_bf16"):
+        lib.sm120_grad_norm_sq_multi_bf16.argtypes = [
+            c_vp,  # grad_ptrs_dev
+            c_vp,  # numel_per_tensor
+            c_vp,  # block_to_tensor
+            c_vp,  # block_offsets
+            c_vp,  # param_is_fp32
+            c_vp,  # grad_norm_sq_ptr
+            c_i32,  # num_tensors
+            c_i32,  # num_blocks
+            c_vp,  # stream
+        ]
+        lib.sm120_grad_norm_sq_multi_bf16.restype = c_rc
+
+    if hasattr(lib, "sm120_fused_adamw_flat_bf16"):
+        lib.sm120_fused_adamw_flat_bf16.argtypes = [
+            c_vp,  # param_flat_ptr
+            c_vp,  # grad_flat_ptr
+            c_vp,  # m_flat_ptr
+            c_vp,  # v_flat_ptr
+            c_vp,  # grad_norm_sq_ptr
+            c_f32,  # max_grad_norm
+            c_f32,  # lr
+            c_f32,  # beta1
+            c_f32,  # beta2
+            c_f32,  # eps
+            c_f32,  # weight_decay
+            c_f32,  # bc1_inv
+            c_f32,  # bc2_inv
+            c_i32,  # moments_bf16
+            c_i32,  # zero_grad_after
+            c_i64,  # total_numel
+            c_vp,  # stream
+        ]
+        lib.sm120_fused_adamw_flat_bf16.restype = c_rc
+
+    if hasattr(lib, "sm120_fused_adamw_multi_bf16"):
+        lib.sm120_fused_adamw_multi_bf16.argtypes = [
+            c_vp,  # param_ptrs_dev
+            c_vp,  # grad_ptrs_dev
+            c_vp,  # m_ptrs_dev
+            c_vp,  # v_ptrs_dev
+            c_vp,  # numel_per_tensor
+            c_vp,  # block_to_tensor
+            c_vp,  # block_offsets
+            c_vp,  # param_is_fp32
+            c_vp,  # grad_norm_sq_ptr
+            c_f32,  # max_grad_norm
+            c_f32,  # lr
+            c_f32,  # beta1
+            c_f32,  # beta2
+            c_f32,  # eps
+            c_f32,  # weight_decay
+            c_f32,  # bc1_inv
+            c_f32,  # bc2_inv
+            c_i32,  # moments_bf16
+            c_i32,  # zero_grad_after
+            c_i32,  # num_tensors
+            c_i32,  # num_blocks
+            c_vp,  # stream
+        ]
+        lib.sm120_fused_adamw_multi_bf16.restype = c_rc
     return lib
 
 
@@ -535,16 +608,21 @@ def estimate_draft_gqa_bwd_scratch_bytes(
 
 
 def estimate_lm_head_topk_ce_scratch_bytes(n: int, d: int, v: int) -> int:
-    """Mirror C kernel L2-resident 1-pass chunked scratch (< 3 MiB for N=64, D=2816)."""
-    v_chunk = 16384
-    if n > 64:
-        v_chunk = 8192
-        if n > 128:
-            v_chunk = 4096
+    """Mirror C kernel L2-resident 1-pass chunked scratch (< 8 MiB for N<=256, D=2816)."""
+    v_chunk = 10880
+    if n > 128:
+        v_chunk = 9984
         if n > 256:
-            v_chunk = 2048
+            v_chunk = 4096
         if n > 512:
+            v_chunk = 2048
+        if n > 1024:
             v_chunk = 1024
+    if d > 0:
+        max_l2_v = ((64 * 1024 * 1024) // (2 * d) // 64) * 64
+        max_l2_v = max(64, max_l2_v)
+        if v_chunk > max_l2_v:
+            v_chunk = max_l2_v
     if v_chunk > v:
         v_chunk = ((v + 63) // 64) * 64
     v_chunk = max(64, v_chunk)
@@ -1387,6 +1465,431 @@ def lm_head_topk_ce_bwd(
 
 
 # ============================================================================
+# Single-Launch Fused SM120 AdamW + On-Device Global Grad-Norm Clip
+# (MG_OP_OPT_ADAMW = 119)
+# ============================================================================
+
+_ADAMW_BLOCK_ELEMS: int = 4096
+
+
+def opt_adamw_step(
+    param: torch.Tensor,
+    grad: torch.Tensor,
+    exp_avg: torch.Tensor,
+    exp_avg_sq: torch.Tensor,
+    grad_norm_sq: torch.Tensor | None = None,
+    *,
+    max_grad_norm: float = 1.0,
+    lr: float = 1e-4,
+    beta1: float = 0.9,
+    beta2: float = 0.95,
+    eps: float = 1e-8,
+    weight_decay: float = 0.01,
+    bc1_inv: float = 1.0,
+    bc2_inv: float = 1.0,
+    zero_grad_after: bool = False,
+) -> None:
+    """Single-launch SM120 fused decoupled AdamW step (``MG_OP_OPT_ADAMW = 119``).
+
+    Operates on contiguous flat BF16 ``param``/``grad`` with FP32 or BF16 moments
+    and optional on-device global grad-norm clipping (zero CPU-GPU sync).
+    """
+    if not param.is_cuda or param.dtype != torch.bfloat16:
+        raise ValueError(f"Expected CUDA bf16 param, got {param.dtype} on {param.device}")
+    if not param.is_contiguous() or not grad.is_contiguous():
+        raise ValueError("opt_adamw_step requires contiguous param and grad buffers")
+    if exp_avg.dtype != exp_avg_sq.dtype or exp_avg.dtype not in (
+        torch.float32,
+        torch.bfloat16,
+    ):
+        raise ValueError(
+            f"exp_avg/exp_avg_sq must both be float32 or bfloat16, got "
+            f"{exp_avg.dtype}/{exp_avg_sq.dtype}"
+        )
+    total_numel = int(param.numel())
+    if total_numel <= 0:
+        return
+    lib = load_sm120_draft_kernels_lib()
+    stream_ptr = _current_cuda_stream_ptr(param.device)
+    gnsq_ptr = (
+        int(grad_norm_sq.data_ptr())
+        if (grad_norm_sq is not None and grad_norm_sq.numel() > 0)
+        else 0
+    )
+    eff_max_norm = float(max_grad_norm) if (gnsq_ptr != 0 and max_grad_norm > 0.0) else 0.0
+    rc = lib.sm120_fused_adamw_flat_bf16(
+        param.data_ptr(),
+        grad.data_ptr(),
+        exp_avg.data_ptr(),
+        exp_avg_sq.data_ptr(),
+        gnsq_ptr,
+        eff_max_norm,
+        float(lr),
+        float(beta1),
+        float(beta2),
+        float(eps),
+        float(weight_decay),
+        float(bc1_inv),
+        float(bc2_inv),
+        1 if exp_avg.dtype == torch.bfloat16 else 0,
+        1 if zero_grad_after else 0,
+        total_numel,
+        stream_ptr,
+    )
+    _check_cuda_rc(rc, "sm120_fused_adamw_flat_bf16")
+
+
+class SM120FusedAdamW:
+    """Drop-in single-launch SM120 fused decoupled AdamW + on-device grad-norm clip.
+
+    Supports two modes:
+      - ``pack_flat_buffers=True`` (default): packs all BF16 parameters into a single
+        256B-aligned contiguous flat buffer (plus contiguous flat ``grad``, ``m``, ``v``
+        buffers) for peak 128-bit coalesced HBM streaming with zero pointer indirection.
+      - ``pack_flat_buffers=False``: keeps original parameter storage untouched and
+        dispatches a single-launch multi-tensor pointer-table kernel (precomputed once
+        at init, zero per-step host work, zero CPU-GPU sync).
+
+    Also supports ``moments_dtype=torch.float32`` (exact FP32 moments) or
+    ``moments_dtype=torch.bfloat16`` (1.5x lower HBM traffic).
+    """
+
+    def __init__(
+        self,
+        params: Any,
+        lr: float = 1e-4,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        *,
+        moments_dtype: torch.dtype = torch.float32,
+        pack_flat_buffers: bool = True,
+        zero_grad_after: bool = False,
+    ) -> None:
+        if moments_dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError(
+                f"moments_dtype must be torch.float32 or torch.bfloat16, got {moments_dtype}"
+            )
+        raw_params: list[torch.Tensor] = []
+        for item in params:
+            if isinstance(item, dict):
+                raw_params.extend(list(item["params"]))
+            else:
+                raw_params.append(item)
+
+        # Deduplicate tied parameters while preserving order
+        seen: set[int] = set()
+        unique_params: list[torch.Tensor] = []
+        for p in raw_params:
+            if not isinstance(p, torch.Tensor):
+                continue
+            if not p.requires_grad:
+                continue
+            pid = id(p)
+            if pid not in seen:
+                seen.add(pid)
+                unique_params.append(p)
+        if not unique_params:
+            raise ValueError("SM120FusedAdamW got an empty parameter list")
+
+        device = unique_params[0].device
+        for p in unique_params:
+            if not p.is_cuda or p.device != device:
+                raise ValueError(
+                    f"All parameters must be on the same CUDA device {device}, "
+                    f"got {p.device}"
+                )
+            if p.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError(
+                    f"SM120FusedAdamW supports bfloat16/float32 params, got {p.dtype}"
+                )
+
+        self.device = device
+        self.moments_dtype = moments_dtype
+        self.moments_bf16 = moments_dtype == torch.bfloat16
+        self.pack_flat_buffers = bool(pack_flat_buffers)
+        self.zero_grad_after = bool(zero_grad_after)
+        self._step = 0
+        self._params = unique_params
+        self.param_groups: list[dict[str, Any]] = [
+            {
+                "params": unique_params,
+                "lr": float(lr),
+                "betas": (float(betas[0]), float(betas[1])),
+                "eps": float(eps),
+                "weight_decay": float(weight_decay),
+            }
+        ]
+        self._grad_norm_sq = torch.zeros((1,), dtype=torch.float32, device=device)
+        self._lib = load_sm120_draft_kernels_lib()
+
+        # Flat buffer state (used when pack_flat_buffers=True and all params are BF16)
+        self._has_flat = False
+        self._param_flat: torch.Tensor | None = None
+        self._grad_flat: torch.Tensor | None = None
+        self._m_flat: torch.Tensor | None = None
+        self._v_flat: torch.Tensor | None = None
+        self._flat_grad_views: list[tuple[torch.Tensor, torch.Tensor, int]] = []
+
+        # Multi-tensor pointer-table state (precomputed once for fallback / non-packed mode)
+        self._m_list: list[torch.Tensor] = []
+        self._v_list: list[torch.Tensor] = []
+        self._param_ptrs_dev: torch.Tensor | None = None
+        self._grad_ptrs_dev: torch.Tensor | None = None
+        self._m_ptrs_dev: torch.Tensor | None = None
+        self._v_ptrs_dev: torch.Tensor | None = None
+        self._numel_dev: torch.Tensor | None = None
+        self._b2t_dev: torch.Tensor | None = None
+        self._boff_dev: torch.Tensor | None = None
+        self._is_fp32_dev: torch.Tensor | None = None
+        self._num_blocks: int = 0
+        self._last_grad_ptrs: tuple[int, ...] = ()
+
+        all_bf16 = all(p.dtype == torch.bfloat16 for p in unique_params)
+        if self.pack_flat_buffers and all_bf16:
+            self._init_flat_buffers()
+        else:
+            self._init_multi_buffers()
+
+    def _init_flat_buffers(self) -> None:
+        # 256B alignment = 128 BF16 elements (and 64 FP32 elements)
+        align_elems = 128
+        offsets: list[int] = []
+        cur = 0
+        for p in self._params:
+            offsets.append(cur)
+            n = int(p.numel())
+            cur += ((n + align_elems - 1) // align_elems) * align_elems
+        total_elems = cur
+
+        param_flat = torch.zeros((total_elems,), dtype=torch.bfloat16, device=self.device)
+        grad_flat = torch.zeros((total_elems,), dtype=torch.bfloat16, device=self.device)
+        m_flat = torch.zeros((total_elems,), dtype=self.moments_dtype, device=self.device)
+        v_flat = torch.zeros((total_elems,), dtype=self.moments_dtype, device=self.device)
+
+        views: list[tuple[torch.Tensor, torch.Tensor, int]] = []
+        m_list: list[torch.Tensor] = []
+        v_list: list[torch.Tensor] = []
+        with torch.no_grad():
+            for p, off in zip(self._params, offsets):
+                n = int(p.numel())
+                p_view = param_flat[off : off + n].view(p.shape)
+                p_view.copy_(p.data)
+                p.data = p_view
+                g_view = grad_flat[off : off + n].view(p.shape)
+                p.grad = g_view
+                views.append((p, g_view, int(g_view.data_ptr())))
+                m_list.append(m_flat[off : off + n].view(p.shape))
+                v_list.append(v_flat[off : off + n].view(p.shape))
+
+        self._has_flat = True
+        self._param_flat = param_flat
+        self._grad_flat = grad_flat
+        self._m_flat = m_flat
+        self._v_flat = v_flat
+        self._flat_grad_views = views
+        self._m_list = m_list
+        self._v_list = v_list
+
+    def _init_multi_buffers(self) -> None:
+        if not self._m_list:
+            for p in self._params:
+                m_dt = torch.float32 if p.dtype == torch.float32 else self.moments_dtype
+                self._m_list.append(torch.zeros_like(p, dtype=m_dt))
+                self._v_list.append(torch.zeros_like(p, dtype=m_dt))
+
+        self._build_multi_tables()
+
+    def _build_multi_tables(self) -> None:
+        param_ptrs: list[int] = []
+        m_ptrs: list[int] = []
+        v_ptrs: list[int] = []
+        numels: list[int] = []
+        is_fp32: list[int] = []
+        b2t: list[int] = []
+        boff: list[int] = []
+
+        for t_idx, (p, m, v) in enumerate(zip(self._params, self._m_list, self._v_list)):
+            n = int(p.numel())
+            param_ptrs.append(int(p.data_ptr()))
+            m_ptrs.append(int(m.data_ptr()))
+            v_ptrs.append(int(v.data_ptr()))
+            numels.append(n)
+            is_fp32.append(1 if p.dtype == torch.float32 else 0)
+            n_blk = (n + _ADAMW_BLOCK_ELEMS - 1) // _ADAMW_BLOCK_ELEMS
+            for b in range(n_blk):
+                b2t.append(t_idx)
+                boff.append(b * _ADAMW_BLOCK_ELEMS)
+
+        self._num_blocks = len(b2t)
+        self._param_ptrs_dev = torch.tensor(param_ptrs, dtype=torch.int64, device=self.device)
+        self._grad_ptrs_dev = torch.zeros((len(param_ptrs),), dtype=torch.int64, device=self.device)
+        self._m_ptrs_dev = torch.tensor(m_ptrs, dtype=torch.int64, device=self.device)
+        self._v_ptrs_dev = torch.tensor(v_ptrs, dtype=torch.int64, device=self.device)
+        self._numel_dev = torch.tensor(numels, dtype=torch.int64, device=self.device)
+        self._b2t_dev = torch.tensor(b2t, dtype=torch.int32, device=self.device)
+        self._boff_dev = torch.tensor(boff, dtype=torch.int64, device=self.device)
+        self._is_fp32_dev = torch.tensor(is_fp32, dtype=torch.uint8, device=self.device)
+        self._last_grad_ptrs = ()
+
+    @property
+    def grad_norm_sq(self) -> torch.Tensor:
+        """Device FP32 scalar holding ``sum_i ||grad_i||^2`` from the last clipped step."""
+        return self._grad_norm_sq
+
+    def zero_grad(self, set_to_none: bool = False) -> None:
+        if set_to_none:
+            for p in self._params:
+                p.grad = None
+            return
+        if self._has_flat and self._grad_flat is not None:
+            self._grad_flat.zero_()
+            for p, g_view, expected_ptr in self._flat_grad_views:
+                if p.grad is None or int(p.grad.data_ptr()) != expected_ptr:
+                    p.grad = g_view
+            return
+        for p in self._params:
+            if p.grad is not None:
+                p.grad.zero_()
+
+    def _can_use_flat_fastpath(self) -> bool:
+        if not self._has_flat:
+            return False
+        for p, _g_view, expected_ptr in self._flat_grad_views:
+            g = p.grad
+            if g is None or int(g.data_ptr()) != expected_ptr:
+                return False
+        return True
+
+    def step(self, *, max_grad_norm: float | None = 1.0) -> None:
+        """Execute 1 fused AdamW (+ optional global grad-norm clip) step with zero host sync."""
+        self._step += 1
+        grp = self.param_groups[0]
+        lr = float(grp["lr"])
+        beta1, beta2 = float(grp["betas"][0]), float(grp["betas"][1])
+        eps = float(grp["eps"])
+        weight_decay = float(grp["weight_decay"])
+        bc1_inv = 1.0 / (1.0 - (beta1**self._step))
+        bc2_inv = 1.0 / (1.0 - (beta2**self._step))
+        do_clip = max_grad_norm is not None and float(max_grad_norm) > 0.0
+        eff_max_norm = float(max_grad_norm) if do_clip else 0.0
+        stream_ptr = _current_cuda_stream_ptr(self.device)
+
+        if self._can_use_flat_fastpath():
+            assert self._param_flat is not None
+            assert self._grad_flat is not None
+            assert self._m_flat is not None
+            assert self._v_flat is not None
+            total_numel = int(self._param_flat.numel())
+            if do_clip:
+                rc_n = self._lib.sm120_grad_norm_sq_flat_bf16(
+                    self._grad_flat.data_ptr(),
+                    self._grad_norm_sq.data_ptr(),
+                    total_numel,
+                    stream_ptr,
+                )
+                _check_cuda_rc(rc_n, "sm120_grad_norm_sq_flat_bf16")
+            rc = self._lib.sm120_fused_adamw_flat_bf16(
+                self._param_flat.data_ptr(),
+                self._grad_flat.data_ptr(),
+                self._m_flat.data_ptr(),
+                self._v_flat.data_ptr(),
+                self._grad_norm_sq.data_ptr() if do_clip else 0,
+                eff_max_norm,
+                lr,
+                beta1,
+                beta2,
+                eps,
+                weight_decay,
+                bc1_inv,
+                bc2_inv,
+                1 if self.moments_bf16 else 0,
+                1 if self.zero_grad_after else 0,
+                total_numel,
+                stream_ptr,
+            )
+            _check_cuda_rc(rc, "sm120_fused_adamw_flat_bf16")
+            return
+
+        # Multi-tensor pointer-table path (zero per-step rebuild!)
+        if self._param_ptrs_dev is None:
+            self._build_multi_tables()
+        assert self._param_ptrs_dev is not None
+        assert self._grad_ptrs_dev is not None
+        assert self._m_ptrs_dev is not None
+        assert self._v_ptrs_dev is not None
+        assert self._numel_dev is not None
+        assert self._b2t_dev is not None
+        assert self._boff_dev is not None
+        assert self._is_fp32_dev is not None
+
+        grad_ptrs_list: list[int] = []
+        keep_alive: list[torch.Tensor] = []
+        any_grad = False
+        for p in self._params:
+            g = p.grad
+            if g is None:
+                grad_ptrs_list.append(0)
+            else:
+                any_grad = True
+                if g.dtype != p.dtype or not g.is_contiguous():
+                    g = g.to(p.dtype).contiguous()
+                    keep_alive.append(g)
+                grad_ptrs_list.append(int(g.data_ptr()))
+        if not any_grad:
+            return
+
+        grad_ptrs_tup = tuple(grad_ptrs_list)
+        if grad_ptrs_tup != self._last_grad_ptrs:
+            self._grad_ptrs_dev.copy_(
+                torch.tensor(grad_ptrs_list, dtype=torch.int64), non_blocking=True
+            )
+            self._last_grad_ptrs = grad_ptrs_tup
+
+        num_tensors = len(self._params)
+        if do_clip:
+            rc_n = self._lib.sm120_grad_norm_sq_multi_bf16(
+                self._grad_ptrs_dev.data_ptr(),
+                self._numel_dev.data_ptr(),
+                self._b2t_dev.data_ptr(),
+                self._boff_dev.data_ptr(),
+                self._is_fp32_dev.data_ptr(),
+                self._grad_norm_sq.data_ptr(),
+                num_tensors,
+                self._num_blocks,
+                stream_ptr,
+            )
+            _check_cuda_rc(rc_n, "sm120_grad_norm_sq_multi_bf16")
+
+        rc = self._lib.sm120_fused_adamw_multi_bf16(
+            self._param_ptrs_dev.data_ptr(),
+            self._grad_ptrs_dev.data_ptr(),
+            self._m_ptrs_dev.data_ptr(),
+            self._v_ptrs_dev.data_ptr(),
+            self._numel_dev.data_ptr(),
+            self._b2t_dev.data_ptr(),
+            self._boff_dev.data_ptr(),
+            self._is_fp32_dev.data_ptr(),
+            self._grad_norm_sq.data_ptr() if do_clip else 0,
+            eff_max_norm,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            bc1_inv,
+            bc2_inv,
+            1 if self.moments_bf16 else 0,
+            1 if self.zero_grad_after else 0,
+            num_tensors,
+            self._num_blocks,
+            stream_ptr,
+        )
+        _check_cuda_rc(rc, "sm120_fused_adamw_multi_bf16")
+        _ = keep_alive
+
+
+# ============================================================================
 # Autograd Functions
 # ============================================================================
 
@@ -1795,6 +2298,61 @@ def _(
     )
 
 
+@torch.library.custom_op(
+    "vllm_sasser::opt_adamw_step",
+    mutates_args=("param", "exp_avg", "exp_avg_sq"),
+)
+def _vllm_sasser_opt_adamw_step(
+    param: torch.Tensor,
+    grad: torch.Tensor,
+    exp_avg: torch.Tensor,
+    exp_avg_sq: torch.Tensor,
+    grad_norm_sq: torch.Tensor | None,
+    max_grad_norm: float,
+    lr: float,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+    bc1_inv: float,
+    bc2_inv: float,
+) -> None:
+    opt_adamw_step(
+        param,
+        grad,
+        exp_avg,
+        exp_avg_sq,
+        grad_norm_sq,
+        max_grad_norm=float(max_grad_norm),
+        lr=float(lr),
+        beta1=float(beta1),
+        beta2=float(beta2),
+        eps=float(eps),
+        weight_decay=float(weight_decay),
+        bc1_inv=float(bc1_inv),
+        bc2_inv=float(bc2_inv),
+    )
+
+
+@_vllm_sasser_opt_adamw_step.register_fake
+def _(
+    param: torch.Tensor,
+    grad: torch.Tensor,
+    exp_avg: torch.Tensor,
+    exp_avg_sq: torch.Tensor,
+    grad_norm_sq: torch.Tensor | None,
+    max_grad_norm: float,
+    lr: float,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+    bc1_inv: float,
+    bc2_inv: float,
+) -> None:
+    return None
+
+
 def _register_mesh_draft_ops_if_absent() -> None:
     """Register ``torch.ops.mesh.*`` draft ops iff not already registered by ``fx_metal``."""
     has_mesh = hasattr(torch.ops, "mesh")
@@ -2007,6 +2565,61 @@ def _register_mesh_draft_ops_if_absent() -> None:
                 torch.empty_like(hidden),
             )
 
+    if not (has_mesh and hasattr(torch.ops.mesh, "opt_adamw_step")):
+
+        @torch.library.custom_op(
+            "mesh::opt_adamw_step",
+            mutates_args=("param", "exp_avg", "exp_avg_sq"),
+        )
+        def _mesh_opt_adamw_step(
+            param: torch.Tensor,
+            grad: torch.Tensor,
+            exp_avg: torch.Tensor,
+            exp_avg_sq: torch.Tensor,
+            grad_norm_sq: torch.Tensor | None,
+            max_grad_norm: float,
+            lr: float,
+            beta1: float,
+            beta2: float,
+            eps: float,
+            weight_decay: float,
+            bc1_inv: float,
+            bc2_inv: float,
+        ) -> None:
+            _vllm_sasser_opt_adamw_step(
+                param,
+                grad,
+                exp_avg,
+                exp_avg_sq,
+                grad_norm_sq,
+                max_grad_norm,
+                lr,
+                beta1,
+                beta2,
+                eps,
+                weight_decay,
+                bc1_inv,
+                bc2_inv,
+            )
+
+        @_mesh_opt_adamw_step.register_fake
+        def _(
+            param: torch.Tensor,
+            grad: torch.Tensor,
+            exp_avg: torch.Tensor,
+            exp_avg_sq: torch.Tensor,
+            grad_norm_sq: torch.Tensor | None,
+            max_grad_norm: float,
+            lr: float,
+            beta1: float,
+            beta2: float,
+            eps: float,
+            weight_decay: float,
+            bc1_inv: float,
+            bc2_inv: float,
+        ) -> None:
+            return None
+
 
 _register_mesh_draft_ops_if_absent()
 
@@ -2170,11 +2783,13 @@ __all__ = [
     "MG_OP_DRAFT_GATHER_GQA_FWD",
     "MG_OP_LINEAR_DW",
     "MG_OP_LM_HEAD_TOPK_CE_BWD",
+    "MG_OP_OPT_ADAMW",
     "MG_OP_ZERO_F32",
     "CompiledSM120DraftStep",
     "DraftGatherGQAAutograd",
     "LMHeadTopKCEAutograd",
     "SM120DraftWorkspaceManager",
+    "SM120FusedAdamW",
     "compile_sm120_draft_kernels_lib",
     "draft_gather_gqa",
     "draft_gather_gqa_bwd",
@@ -2189,5 +2804,6 @@ __all__ = [
     "lm_head_topk_ce",
     "lm_head_topk_ce_bwd",
     "load_sm120_draft_kernels_lib",
+    "opt_adamw_step",
     "parse_draft_mask_mode",
 ]

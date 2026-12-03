@@ -16,14 +16,19 @@ import mesh_compiler  # noqa: F401 - arms EagerPyTorchGuardMode globally
 from mesh_compiler.eager_guard import eager_guard_status
 from mesh_compiler.factorized_draft_compiled import (
     FactorizedDraftConfig,
+    FactorizedDraftFwdBwdStep,
     compile_factorized_draft,
     compile_factorized_draft_metal,
 )
-from mesh_compiler.fx_metal import compile_fx_to_metal
+from mesh_compiler.fx_metal import compile_fx_to_metal, lower_fx_to_mesh_ir
 from mesh_compiler.numerics_ir import (
     MG_DRAFT_MASK_BLOCK_RECURRENT,
     MG_DRAFT_MASK_CAUSAL,
     MG_DRAFT_MASK_PARALLEL,
+    MG_OP_LINEAR,
+    MG_OP_LINEAR_DW,
+    MG_OP_LINEAR_DX,
+    MG_OP_OPT_ADAMW,
 )
 
 
@@ -751,3 +756,225 @@ def test_factorized_draft_apple_silicon_benchmark():
     st = eager_guard_status()
     assert st["installed"] is True and st["session_assented"] is False
     assert len(results) == 3
+
+
+@pytest.mark.parametrize("grad_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(32, 64), (13, 5)])
+def test_opt_adamw_5steps_vs_fp64_numpy(grad_dtype, shape):
+    """Verify MG_OP_OPT_ADAMW = 119 over 5 steps vs pure NumPy FP64 decoupled AdamW."""
+    beta1, beta2, eps, wd = 0.9, 0.95, 1e-8, 0.05
+    rng = np.random.default_rng(119 + shape[0] * 7 + (1 if grad_dtype == torch.bfloat16 else 0))
+
+    p0_q = _qbf(rng.standard_normal(shape) * 0.05)
+    m_ref = np.zeros(shape, dtype=np.float64)
+    v_ref = np.zeros(shape, dtype=np.float64)
+    p_ref = p0_q.copy()
+
+    class AdamwMod(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("param", torch.empty(shape, dtype=torch.bfloat16))
+            self.register_buffer("m_f32", torch.empty(shape, dtype=torch.float32))
+            self.register_buffer("v_f32", torch.empty(shape, dtype=torch.float32))
+            self.register_buffer("opt_scalars", torch.empty((4,), dtype=torch.float32))
+
+        def forward(self, grad):
+            return torch.ops.mesh.opt_adamw_step(
+                self.param, grad, self.m_f32, self.v_f32, self.opt_scalars,
+                beta1, beta2, eps, wd,
+            )
+
+    init_bufs = {
+        "param": _bf16(p0_q),
+        "m_f32": torch.from_numpy(np.zeros(shape, dtype=np.float32)),
+        "v_f32": torch.from_numpy(np.zeros(shape, dtype=np.float32)),
+        "opt_scalars": torch.from_numpy(np.zeros((4,), dtype=np.float32)),
+    }
+    with torch.device("meta"):
+        mod = AdamwMod()
+    cg = _compile_air(
+        mod,
+        (torch.empty(shape, dtype=grad_dtype, device="meta"),),
+        weight_loader=lambda k: init_bufs[k],
+    )
+    assert cg.stats.page_table_bytes == 0, f"Expected 0 scratch for MG_OP_OPT_ADAMW, got {cg.stats.page_table_bytes}"
+
+    sc_np = cg.state_view("opt_scalars").numpy()
+    for step in range(1, 6):
+        lr = 3e-3 * (1.0 - 0.05 * (step - 1))
+        grad_scale = 0.75 if (step % 2 == 0) else 1.0
+        bc1_inv = 1.0 / (1.0 - beta1 ** step)
+        bc2_inv = 1.0 / (1.0 - beta2 ** step)
+
+        raw_g = rng.standard_normal(shape) * 0.4
+        if grad_dtype == torch.bfloat16:
+            g_q = _qbf(raw_g)
+            g_t = _bf16(g_q)
+        else:
+            g_f32 = raw_g.astype(np.float32)
+            g_q = g_f32.astype(np.float64)
+            g_t = torch.from_numpy(g_f32).contiguous()
+
+        sc_np[0] = np.float32(lr)
+        sc_np[1] = np.float32(bc1_inv)
+        sc_np[2] = np.float32(bc2_inv)
+        sc_np[3] = np.float32(grad_scale)
+        cg.state_view("grad").copy_(g_t)
+        cg.run(1)
+
+        # Pure NumPy FP64 decoupled AdamW step
+        g_eff = g_q * grad_scale
+        m_ref = beta1 * m_ref + (1.0 - beta1) * g_eff
+        v_ref = beta2 * v_ref + (1.0 - beta2) * (g_eff * g_eff)
+        m_hat = m_ref * bc1_inv
+        v_hat = v_ref * bc2_inv
+        p_ref = p_ref * (1.0 - lr * wd) - lr * m_hat / (np.sqrt(v_hat) + eps)
+
+    p_got = _f32_np(cg.state_view("param")).astype(np.float64)
+    p_out = _f32_np(cg.output_views()[0]).astype(np.float64)
+    m_got = _f32_np(cg.state_view("m_f32")).astype(np.float64)
+    v_got = _f32_np(cg.state_view("v_f32")).astype(np.float64)
+    cg.close()
+
+    assert np.array_equal(p_got, p_out), "Aliased return tensor must match in-place param buffer"
+    p_err = float(np.max(np.abs(p_got - p_ref)))
+    m_err = float(np.max(np.abs(m_got - m_ref)))
+    v_err = float(np.max(np.abs(v_got - v_ref)))
+    assert p_err < 5e-3, f"BF16 param max_abs_diff={p_err:.6e} >= 5e-3"
+    assert m_err < 1e-5, f"FP32 m max_abs_diff={m_err:.6e} >= 1e-5"
+    assert v_err < 1e-5, f"FP32 v max_abs_diff={v_err:.6e} >= 1e-5"
+
+
+def test_opt_adamw_partial_order_preserves_war_and_raw():
+    """Verify MeshIRGraph.build_partial_order() strictly orders fwd -> bwd -> linear_dw -> opt_adamw."""
+    class FwdBwdOpt(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Parameter(torch.empty((32, 64), dtype=torch.bfloat16), requires_grad=False)
+            self.register_buffer("w_m", torch.empty((32, 64), dtype=torch.float32))
+            self.register_buffer("w_v", torch.empty((32, 64), dtype=torch.float32))
+            self.register_buffer("opt_scalars", torch.empty((4,), dtype=torch.float32))
+
+        def forward(self, x, dy):
+            y = torch.nn.functional.linear(x, self.w)
+            dx = torch.ops.mesh.linear_dx(dy, self.w)
+            dw = torch.ops.mesh.linear_dw(dy, x)
+            torch.ops.mesh.opt_adamw_step(self.w, dw, self.w_m, self.w_v, self.opt_scalars, 0.9, 0.95, 1e-8, 0.01)
+            return y, dx
+
+    with torch.device("meta"):
+        mod = FwdBwdOpt()
+    ep = torch.export.export(
+        mod,
+        (
+            torch.empty((16, 64), dtype=torch.bfloat16, device="meta"),
+            torch.empty((16, 32), dtype=torch.bfloat16, device="meta"),
+        ),
+    )
+    ir = lower_fx_to_mesh_ir(ep)
+    preds = ir.build_partial_order()
+
+    lin_idx = next(i for i, n in enumerate(ir.nodes) if n.kind == MG_OP_LINEAR)
+    dx_idx = next(i for i, n in enumerate(ir.nodes) if n.kind == MG_OP_LINEAR_DX)
+    dw_idx = next(i for i, n in enumerate(ir.nodes) if n.kind == MG_OP_LINEAR_DW)
+    opt_idx = next(i for i, n in enumerate(ir.nodes) if n.kind == MG_OP_OPT_ADAMW)
+
+    assert lin_idx in preds[opt_idx], "Missing WAR edge: MG_OP_LINEAR -> MG_OP_OPT_ADAMW"
+    assert dx_idx in preds[opt_idx], "Missing WAR edge: MG_OP_LINEAR_DX -> MG_OP_OPT_ADAMW"
+    assert dw_idx in preds[opt_idx], "Missing RAW edge: MG_OP_LINEAR_DW -> MG_OP_OPT_ADAMW"
+
+
+@pytest.mark.parametrize("topology", ["parallel_block", "short_recurrence", "parallel_block_markov"])
+def test_factorized_draft_single_cb_fwd_bwd_adamw_training(topology):
+    """End-to-end single-MTLCommandBuffer Fwd + Bwd + Linear_dW + AdamW training on Apple Silicon."""
+    st = eager_guard_status()
+    assert st["installed"] is True and st["session_assented"] is False
+
+    cfg = FactorizedDraftConfig(
+        topology=topology,
+        kv_source="target_shared",
+        hidden_size=512,
+        intermediate_size=1024,
+        vocab_size=16384,
+        num_heads=8,
+        num_kv_heads=4,
+        head_dim=64,
+        block_size=8,
+        sub_block_size=2,
+        num_layers=2,
+        softcap=30.0,
+        markov_rank=128,
+        num_blocks=2,
+        k_ctx=32,
+        ctx_len=64,
+        topk=8,
+    )
+    compiled = compile_factorized_draft_metal(
+        cfg,
+        compile_bwd=True,
+        include_optimizer_step=True,
+        opt_beta1=0.9,
+        opt_beta2=0.95,
+        opt_eps=1e-8,
+        opt_weight_decay=0.01,
+        seed=2026,
+    )
+    assert compiled.stats.lowering_backend == "air"
+    assert compiled.stats.air_ops_covered > 0
+
+    rng = np.random.default_rng(777)
+    n_tok = cfg.total_tokens
+    batch = {
+        "draft_tok_ids": torch.from_numpy(rng.integers(0, cfg.vocab_size, size=(n_tok,), dtype=np.int32)),
+        "cond_hidden": _bf16(rng.standard_normal((n_tok, cfg.hidden_size)) * 0.35),
+        "ctx_k": _bf16(rng.standard_normal((cfg.num_layers, cfg.ctx_len, cfg.num_kv_heads, cfg.head_dim)) * 0.35),
+        "ctx_v": _bf16(rng.standard_normal((cfg.num_layers, cfg.ctx_len, cfg.num_kv_heads, cfg.head_dim)) * 0.35),
+        "ctx_idx": torch.from_numpy(rng.integers(0, cfg.ctx_len, size=(cfg.num_blocks, cfg.k_ctx), dtype=np.int32)),
+        "ctx_valid": torch.ones((cfg.num_blocks, cfg.k_ctx), dtype=torch.int32),
+        "topk_ids": torch.from_numpy(rng.integers(0, cfg.vocab_size, size=(n_tok, cfg.topk), dtype=np.int32)),
+        "topk_probs": torch.full((n_tok, cfg.topk), 1.0 / cfg.topk, dtype=torch.float32),
+        "row_weights": torch.full((n_tok,), 1.0 / float(n_tok), dtype=torch.float32),
+        "prev_tok_ids": (
+            torch.from_numpy(rng.integers(0, cfg.vocab_size, size=(n_tok,), dtype=np.int32))
+            if topology == "parallel_block_markov"
+            else None
+        ),
+    }
+
+    w0_before = _f32_np(compiled.state_view("layers.0.wq")).copy()
+    compiled.load_batch(**batch)
+
+    losses: list[float] = []
+    step_ms: list[float] = []
+    for step in range(1, 9):
+        loss = compiled.train_step(step_idx=step, lr=5e-3, beta1=0.9, beta2=0.95)
+        assert math.isfinite(loss), f"{topology} step {step} produced non-finite loss={loss}"
+        losses.append(loss)
+        step_ms.append(compiled.last_step_ms)
+
+    # Strictly decreasing loss across all 8 steps!
+    for i in range(1, len(losses)):
+        assert losses[i] < losses[i - 1], (
+            f"{topology}: expected strict loss decrease at step {i + 1}: "
+            f"losses={[round(x, 5) for x in losses]}"
+        )
+
+    # Verify in-place GPU parameter + moment updates actually occurred
+    w0_after = _f32_np(compiled.state_view("layers.0.wq"))
+    m0_after = _f32_np(compiled.state_view("layers.0.wq_m"))
+    v0_after = _f32_np(compiled.state_view("layers.0.wq_v"))
+    assert float(np.max(np.abs(w0_after - w0_before))) > 1e-3
+    assert np.all(np.isfinite(m0_after)) and float(np.max(np.abs(m0_after))) > 0.0
+    assert np.all(np.isfinite(v0_after)) and float(np.max(v0_after)) > 0.0
+
+    # Steady-state benchmark timing (median of steps 3..8)
+    steady_ms = float(np.median(step_ms[2:]))
+    print(
+        f"[TRAIN-1CB] {topology:22s} | {steady_ms:.3f} ms/step | arena={compiled.arena_mib:.3f} MiB "
+        f"| AIR={compiled.stats.air_ops_covered}/{compiled.stats.fused_ops} ops "
+        f"| loss {losses[0]:.4f} -> {losses[-1]:.4f} ({[round(x, 4) for x in losses]})"
+    )
+    compiled.close()
+
+    st2 = eager_guard_status()
+    assert st2["installed"] is True and st2["session_assented"] is False

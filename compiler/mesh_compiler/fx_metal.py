@@ -114,6 +114,11 @@ from .numerics_ir import (
     MG_OP_DRAFT_GATHER_GQA_BWD,
     MG_OP_LM_HEAD_TOPK_CE_BWD,
     MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
+    MG_OP_OPT_ADAMW,
+    MG_OP_INKLING2_SPLIT_ATTN_FWD,
+    MG_OP_INKLING2_SPLIT_ATTN_BWD_Q,
+    MG_OP_INKLING2_SPLIT_ATTN_BWD_KV,
+    MG_OP_VOCAB_BOLTZMANN_SAMPLE,
     MG_OP_GATE_UP_ACT,
     MG_OP_HEAD_NORM_ROPE,
     MG_OP_INKLING2_QKVR_PREP,
@@ -2184,6 +2189,129 @@ def _(grad_e, embed_w, cur_ids, edit_mask, allowed_vocab, final_h, unembed_w, ls
     )
 
 
+@torch.library.custom_op("mesh::inkling2_split_attn_fwd", mutates_args=())
+def _mesh_inkling2_split_attn_fwd(
+    q_s: torch.Tensor,
+    k_p: torch.Tensor,
+    v_p: torch.Tensor,
+    k_s: torch.Tensor,
+    v_s: torch.Tensor,
+    rel_table: torch.Tensor,
+    gate: torch.Tensor,
+    sinks: torch.Tensor,
+    sliding_window: int,
+    is_local: bool,
+    scale: float,
+    write_ag_eff: bool,
+    write_o_prem: bool,
+    c_start: int = 0,
+    c_end: int = 0,
+    cur_pos: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::inkling2_split_attn_fwd is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_inkling2_split_attn_fwd.register_fake
+def _(q_s, k_p, v_p, k_s, v_s, rel_table, gate, sinks, sliding_window, is_local, scale, write_ag_eff, write_o_prem, c_start=0, c_end=0, cur_pos=None):
+    s_len, h_q, d = int(q_s.shape[0]), int(q_s.shape[1]), int(q_s.shape[2])
+    p_len = int(k_p.shape[0])
+    gated = torch.empty((s_len, h_q, d), dtype=q_s.dtype, device=q_s.device)
+    lse = torch.empty((s_len, h_q), dtype=torch.float32, device=q_s.device)
+    ag = torch.empty((h_q, s_len, p_len + s_len), dtype=q_s.dtype, device=q_s.device) if write_ag_eff else torch.empty((1,), dtype=q_s.dtype, device=q_s.device)
+    op = torch.empty((s_len, h_q, d), dtype=q_s.dtype, device=q_s.device) if write_o_prem else torch.empty((1,), dtype=q_s.dtype, device=q_s.device)
+    return (gated, lse, ag, op)
+
+
+@torch.library.custom_op("mesh::inkling2_split_attn_bwd_q", mutates_args=())
+def _mesh_inkling2_split_attn_bwd_q(
+    q_s: torch.Tensor,
+    k_p: torch.Tensor,
+    v_p: torch.Tensor,
+    k_s: torch.Tensor,
+    v_s: torch.Tensor,
+    rel_table: torch.Tensor,
+    gate: torch.Tensor,
+    sinks: torch.Tensor,
+    lse: torch.Tensor,
+    d_gated: torch.Tensor,
+    d_ag_eff: Optional[torch.Tensor],
+    d_o_prem: Optional[torch.Tensor],
+    sliding_window: int,
+    is_local: bool,
+    scale: float,
+    c_start: int = 0,
+    c_end: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::inkling2_split_attn_bwd_q is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_inkling2_split_attn_bwd_q.register_fake
+def _(q_s, k_p, v_p, k_s, v_s, rel_table, gate, sinks, lse, d_gated, d_ag_eff, d_o_prem, sliding_window, is_local, scale, c_start=0, c_end=0):
+    return (torch.empty_like(q_s), torch.empty_like(rel_table), torch.empty_like(gate), torch.empty_like(sinks))
+
+
+@torch.library.custom_op("mesh::inkling2_split_attn_bwd_kv", mutates_args=("dk_p_buf", "dv_p_buf"))
+def _mesh_inkling2_split_attn_bwd_kv(
+    q_s: torch.Tensor,
+    k_p: torch.Tensor,
+    v_p: torch.Tensor,
+    k_s: torch.Tensor,
+    v_s: torch.Tensor,
+    rel_table: torch.Tensor,
+    gate: torch.Tensor,
+    sinks: torch.Tensor,
+    lse: torch.Tensor,
+    d_gated: torch.Tensor,
+    d_ag_eff: Optional[torch.Tensor],
+    d_o_prem: Optional[torch.Tensor],
+    dk_p_buf: torch.Tensor,
+    dv_p_buf: torch.Tensor,
+    sliding_window: int,
+    is_local: bool,
+    scale: float,
+    accum_kv_p: bool = True,
+    c_start: int = 0,
+    c_end: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::inkling2_split_attn_bwd_kv is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_inkling2_split_attn_bwd_kv.register_fake
+def _(q_s, k_p, v_p, k_s, v_s, rel_table, gate, sinks, lse, d_gated, d_ag_eff, d_o_prem, dk_p_buf, dv_p_buf, sliding_window, is_local, scale, accum_kv_p=True, c_start=0, c_end=0):
+    return (torch.empty_like(k_s), torch.empty_like(v_s))
+
+
+@torch.library.custom_op("mesh::vocab_boltzmann_sample", mutates_args=())
+def _mesh_vocab_boltzmann_sample(
+    grad_e: Optional[torch.Tensor],
+    embed_w: Optional[torch.Tensor],
+    cur_ids: torch.Tensor,
+    edit_mask: torch.Tensor,
+    allowed_vocab: torch.Tensor,
+    final_h: torch.Tensor,
+    unembed_w: torch.Tensor,
+    lse_prev: Optional[torch.Tensor],
+    seed_buf: torch.Tensor,
+    beta: float,
+    inv_temp_prior: float,
+    softcap: float,
+    grad_clip: float = 12.0,
+    prev_h_shift: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::vocab_boltzmann_sample is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_vocab_boltzmann_sample.register_fake
+def _(grad_e, embed_w, cur_ids, edit_mask, allowed_vocab, final_h, unembed_w, lse_prev, seed_buf, beta, inv_temp_prior, softcap, grad_clip=12.0, prev_h_shift=True):
+    t_len = int(final_h.shape[0])
+    return (
+        torch.empty((t_len,), dtype=torch.int32, device=final_h.device),
+        torch.empty((t_len,), dtype=torch.float32, device=final_h.device),
+        torch.empty((t_len,), dtype=torch.float32, device=final_h.device),
+        torch.empty((t_len,), dtype=torch.float32, device=final_h.device),
+    )
+
+
 # ---- Factorized Speculative Draft & Weight-Grad Custom Ops (AOT-only, zero eager PyTorch!) ----
 @torch.library.custom_op("mesh::linear_dw", mutates_args=())
 def _mesh_linear_dw(
@@ -2314,6 +2442,36 @@ def _(hidden, weight, topk_ids, topk_probs, row_weights, softcap):
         torch.empty((n_rows,), dtype=torch.float32, device=hidden.device),
         torch.empty_like(hidden),
     )
+
+
+@torch.library.custom_op("mesh::opt_adamw_step", mutates_args=("param", "m_f32", "v_f32"))
+def _mesh_opt_adamw_step(
+    param: torch.Tensor,
+    grad: torch.Tensor,
+    m_f32: torch.Tensor,
+    v_f32: torch.Tensor,
+    opt_scalars: torch.Tensor,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+) -> torch.Tensor:
+    raise RuntimeError("mesh::opt_adamw_step is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_opt_adamw_step.register_fake
+def _(
+    param: torch.Tensor,
+    grad: torch.Tensor,
+    m_f32: torch.Tensor,
+    v_f32: torch.Tensor,
+    opt_scalars: torch.Tensor,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+) -> torch.Tensor:
+    return torch.empty_like(param)
 
 
 @torch.library.custom_op("mesh::sconv_dynamic_update", mutates_args=("state",))
@@ -3720,6 +3878,21 @@ def _lower_fx_to_ir_internal(
     #    weight_loader) and exposes each original weight target as a zero-copy MG_BUF_VIEW for shared_buffers!
     #    When `shared_buffers` is provided, reuses any already-packed W_cat from parent CompiledFXMetal zero-copy!
     nodes = list(gm.graph.nodes)
+    # Identify any placeholder mutated in-place by mesh::opt_adamw_step so it is NEVER
+    # horizontally packed or borrowed read-only, and is always allocated as MG_BUF_STATE.
+    adamw_mutated_placeholders: set[str] = set()
+    for n in nodes:
+        if _is_op(n, "mesh::opt_adamw_step"):
+            for arg_idx in (0, 2, 3):
+                if arg_idx < len(n.args) and isinstance(n.args[arg_idx], fx.Node):
+                    cur = n.args[arg_idx]
+                    while cur.op != "placeholder" and cur.args and isinstance(cur.args[0], fx.Node) and _is_op(
+                        cur, "aten::view", "aten::_unsafe_view", "aten::reshape", "aten::contiguous"
+                    ):
+                        cur = cur.args[0]
+                    if cur.op == "placeholder":
+                        adamw_mutated_placeholders.add(cur.name)
+
     horiz_first_node: dict[fx.Node, tuple[str, list[fx.Node], int]] = {}  # first_lin -> (w_cat_name, [lin_nodes], K)
     horiz_packed_group: dict[str, tuple[str, int]] = {}  # param_target -> (w_cat_name, byte_offset)
     horiz_wcat_members: dict[str, list[tuple[str, int, int]]] = {}  # w_cat_name -> [(target, n_rows, byte_off)]
@@ -3733,7 +3906,7 @@ def _lower_fx_to_ir_internal(
             x_n, w_n = _linear_args(n)
             if not (isinstance(x_n, fx.Node) and isinstance(w_n, fx.Node) and w_n.op == "placeholder"):
                 continue
-            if w_n.name not in input_kind_by_node:
+            if w_n.name not in input_kind_by_node or w_n.name in adamw_mutated_placeholders:
                 continue
             wk, wt = input_kind_by_node[w_n.name]
             if wk not in (InputKind.PARAMETER, InputKind.CONSTANT_TENSOR):
@@ -3877,6 +4050,8 @@ def _lower_fx_to_ir_internal(
             t_meta = sd[target] if target in sd else consts[target]
             t_dt = torch.int32 if t_meta.dtype == torch.int64 else t_meta.dtype
             t_bytes = t_meta.numel() * t_dt.itemsize
+            is_adamw_state = node.name in adamw_mutated_placeholders
+            alloc_kind = MG_BUF_STATE if is_adamw_state else MG_BUF_WEIGHT
             if target in horiz_packed_group:
                 wcat_nm, boff = horiz_packed_group[target]
                 wcat_bid = vals[wcat_nm].buf_id
@@ -3901,7 +4076,7 @@ def _lower_fx_to_ir_internal(
                     if t_loaded.dtype == torch.int64:
                         t_loaded = t_loaded.to(torch.int32)
                     t_bytes = t_loaded.numel() * t_loaded.element_size()
-                    bid = lib.mesh_graph_add_buffer(handle, t_bytes, MG_BUF_WEIGHT, None, -1, 0)
+                    bid = lib.mesh_graph_add_buffer(handle, t_bytes, alloc_kind, None, -1, 0)
                     dst_ptr = lib.mesh_graph_buffer_ptr(handle, bid)
                     if dst_ptr and t_bytes:
                         C.memmove(dst_ptr, C.c_void_p(t_loaded.data_ptr()), t_bytes)
@@ -3911,14 +4086,14 @@ def _lower_fx_to_ir_internal(
                     if t.dtype == torch.int64:
                         t = t.to(torch.int32)
                     t_bytes = t.numel() * t.element_size()
-                    bid = lib.mesh_graph_add_buffer(handle, t_bytes, MG_BUF_WEIGHT, C.c_void_p(t.data_ptr()), -1, 0)
-                    if (t.data_ptr() & 16383) == 0 and (t_bytes & 16383) == 0:
+                    bid = lib.mesh_graph_add_buffer(handle, t_bytes, alloc_kind, C.c_void_p(t.data_ptr()), -1, 0)
+                    if (not is_adamw_state) and (t.data_ptr() & 16383) == 0 and (t_bytes & 16383) == 0:
                         kept_weights.append(t)
             else:
                 bid = -1
             weight_bytes += t_bytes
             vals[node.name] = IRValue(
-                node.name, shape, mg_dt, t_bytes, buf_id=bid, buf_kind=MG_BUF_WEIGHT,
+                node.name, shape, mg_dt, t_bytes, buf_id=bid, buf_kind=alloc_kind,
                 is_persistent=True, domain=DataDomain.WEIGHT,
             )
             state_meta[target] = (bid, shape, t_dt)
@@ -5167,6 +5342,184 @@ def _lower_fx_to_ir_internal(
             ))
             continue
 
+        if _is_op(node, "mesh::inkling2_split_attn_fwd"):
+            (qs_n, kp_n, vp_n, ks_n, vs_n, rt_n, g_n, sk_n, sw, is_loc, scale, write_ag, write_op) = node.args[:13]
+            c_start = int(node.args[13]) if len(node.args) > 13 else int(node.kwargs.get("c_start", 0))
+            c_end = int(node.args[14]) if len(node.args) > 14 else int(node.kwargs.get("c_end", 0))
+            cp_n = node.args[15] if len(node.args) > 15 else node.kwargs.get("cur_pos", None)
+            qs_sh = _node_shape_dtype(qs_n)[0]
+            kp_sh = _node_shape_dtype(kp_n)[0]
+            rt_sh = _node_shape_dtype(rt_n)[0]
+            S_len, H_q, D = int(qs_sh[0]), int(qs_sh[1]), int(qs_sh[2])
+            P_len, H_kv = int(kp_sh[0]), int(kp_sh[1])
+            rel_ext = int(rt_sh[-1])
+            outs_g = [None, None, None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 4:
+                        outs_g[gi] = uu
+            def_specs = [
+                ((S_len, H_q, D), MG_DTYPE_BF16, 2),
+                ((S_len, H_q), MG_DTYPE_F32, 4),
+                ((H_q, S_len, P_len + S_len), MG_DTYPE_BF16, 2),
+                ((S_len, H_q, D), MG_DTYPE_BF16, 2),
+            ]
+            out_names: list[str | None] = []
+            for gi in range(4):
+                if (gi == 2 and not bool(write_ag)) or (gi == 3 and not bool(write_op)):
+                    if outs_g[gi] is not None:
+                        consumed.add(outs_g[gi])
+                    out_names.append(None)
+                elif outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            u6 = (int(sw) & 0xFFFF) | ((1 if bool(is_loc) else 0) << 16)
+            u7 = (c_start & 0xFFFF) | ((c_end & 0xFFFF) << 16)
+            ops.append(IRNode(
+                MG_OP_INKLING2_SPLIT_ATTN_FWD, MG_DTYPE_BF16,
+                inputs=[resolve(qs_n), resolve(kp_n), resolve(vp_n), resolve(ks_n), resolve(vs_n),
+                        resolve(rt_n), resolve(g_n), resolve(sk_n), resolve_opt(cp_n)],
+                outputs=out_names,
+                u=[P_len, S_len, H_q, H_kv, D, rel_ext, u6, u7],
+                f=[float(scale), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::inkling2_split_attn_bwd_q"):
+            (qs_n, kp_n, vp_n, ks_n, vs_n, rt_n, g_n, sk_n, lse_n, dg_n, dag_n, dop_n, sw, is_loc, scale) = node.args[:15]
+            c_start = int(node.args[15]) if len(node.args) > 15 else int(node.kwargs.get("c_start", 0))
+            c_end = int(node.args[16]) if len(node.args) > 16 else int(node.kwargs.get("c_end", 0))
+            qs_sh = _node_shape_dtype(qs_n)[0]
+            kp_sh = _node_shape_dtype(kp_n)[0]
+            rt_sh = _node_shape_dtype(rt_n)[0]
+            S_len, H_q, D = int(qs_sh[0]), int(qs_sh[1]), int(qs_sh[2])
+            P_len, H_kv = int(kp_sh[0]), int(kp_sh[1])
+            rel_ext = int(rt_sh[-1])
+            outs_g = [None, None, None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 4:
+                        outs_g[gi] = uu
+            def_shapes = [qs_sh, rt_sh, _node_shape_dtype(g_n)[0], _node_shape_dtype(sk_n)[0]]
+            out_names = []
+            for gi in range(4):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh = def_shapes[gi]
+                    vals[nm] = IRValue(nm, sh, MG_DTYPE_BF16, math.prod(sh) * 2)
+                    out_names.append(nm)
+            u6 = (int(sw) & 0xFFFF) | ((1 if bool(is_loc) else 0) << 16)
+            u7 = (c_start & 0xFFFF) | ((c_end & 0xFFFF) << 16)
+            ops.append(IRNode(
+                MG_OP_INKLING2_SPLIT_ATTN_BWD_Q, MG_DTYPE_BF16,
+                inputs=[resolve(qs_n), resolve(kp_n), resolve(vp_n), resolve(ks_n), resolve(vs_n),
+                        resolve(rt_n), resolve(g_n), resolve(sk_n), resolve(lse_n), resolve(dg_n),
+                        resolve_opt(dag_n), resolve_opt(dop_n)],
+                outputs=out_names,
+                u=[P_len, S_len, H_q, H_kv, D, rel_ext, u6, u7],
+                f=[float(scale), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::inkling2_split_attn_bwd_kv"):
+            (qs_n, kp_n, vp_n, ks_n, vs_n, rt_n, g_n, sk_n, lse_n, dg_n, dag_n, dop_n,
+             dkp_n, dvp_n, sw, is_loc, scale) = node.args[:17]
+            accum_kv_p = bool(node.args[17]) if len(node.args) > 17 else bool(node.kwargs.get("accum_kv_p", True))
+            c_start = int(node.args[18]) if len(node.args) > 18 else int(node.kwargs.get("c_start", 0))
+            c_end = int(node.args[19]) if len(node.args) > 19 else int(node.kwargs.get("c_end", 0))
+            qs_sh = _node_shape_dtype(qs_n)[0]
+            kp_sh = _node_shape_dtype(kp_n)[0]
+            ks_sh = _node_shape_dtype(ks_n)[0]
+            rt_sh = _node_shape_dtype(rt_n)[0]
+            S_len, H_q, D = int(qs_sh[0]), int(qs_sh[1]), int(qs_sh[2])
+            P_len, H_kv = int(kp_sh[0]), int(kp_sh[1])
+            rel_ext = int(rt_sh[-1])
+            outs_g = [None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 2:
+                        outs_g[gi] = uu
+            suf_out_names = []
+            for gi in range(2):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    suf_out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    vals[nm] = IRValue(nm, ks_sh, MG_DTYPE_BF16, math.prod(ks_sh) * 2)
+                    suf_out_names.append(nm)
+            u6 = (int(sw) & 0xFFFF) | ((1 if bool(is_loc) else 0) << 16) | ((4 if accum_kv_p else 0) << 24)
+            u7 = (c_start & 0xFFFF) | ((c_end & 0xFFFF) << 16)
+            ops.append(IRNode(
+                MG_OP_INKLING2_SPLIT_ATTN_BWD_KV, MG_DTYPE_BF16,
+                inputs=[resolve(qs_n), resolve(kp_n), resolve(vp_n), resolve(ks_n), resolve(vs_n),
+                        resolve(rt_n), resolve(g_n), resolve(sk_n), resolve(lse_n), resolve(dg_n),
+                        resolve_opt(dag_n), resolve_opt(dop_n)],
+                outputs=[resolve(dkp_n), resolve(dvp_n), suf_out_names[0], suf_out_names[1]],
+                u=[P_len, S_len, H_q, H_kv, D, rel_ext, u6, u7],
+                f=[float(scale), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::vocab_boltzmann_sample"):
+            (ge_n, ew_n, ci_n, em_n, av_n, fh_n, uw_n, lp_n, sd_n, beta, inv_tp, softcap) = node.args[:12]
+            grad_clip = float(node.args[12]) if len(node.args) > 12 else float(node.kwargs.get("grad_clip", 12.0))
+            prev_shift = bool(node.args[13]) if len(node.args) > 13 else bool(node.kwargs.get("prev_h_shift", True))
+            fh_sh = _node_shape_dtype(fh_n)[0]
+            uw_sh = _node_shape_dtype(uw_n)[0]
+            T, D = int(fh_sh[0]), int(fh_sh[1])
+            V = int(uw_sh[0])
+            outs_g = [None, None, None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 4:
+                        outs_g[gi] = uu
+            def_specs = [
+                ((T,), MG_DTYPE_I32, 4),
+                ((T,), MG_DTYPE_F32, 4),
+                ((T,), MG_DTYPE_F32, 4),
+                ((T,), MG_DTYPE_F32, 4),
+            ]
+            out_names = []
+            for gi in range(4):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            has_grad = 1 if (ge_n is not None and ew_n is not None) else 0
+            u3 = has_grad | (2 if prev_shift else 0)
+            ops.append(IRNode(
+                MG_OP_VOCAB_BOLTZMANN_SAMPLE, MG_DTYPE_BF16,
+                inputs=[
+                    resolve_opt(ge_n), resolve_opt(ew_n), resolve(ci_n), resolve(em_n), resolve(av_n),
+                    resolve(fh_n), resolve(uw_n), resolve_opt(lp_n), resolve(sd_n),
+                ],
+                outputs=out_names,
+                u=[T, D, V, u3, 0, 0, 0, 0],
+                f=[float(beta), float(inv_tp), float(softcap), float(grad_clip)],
+            ))
+            continue
+
         # ---- Factorized Speculative Draft & Weight-Grad Lowerings ----
         if _is_op(node, "mesh::linear_dw"):
             dy_n, x_n = node.args[0], node.args[1]
@@ -5381,6 +5734,38 @@ def _lower_fx_to_ir_internal(
                 outputs=out_names,
                 u=[N, D, V, K_top, flags, 0, 0, 0],
                 f=[float(softcap), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::opt_adamw_step"):
+            (p_n, g_n, m_n, v_n, s_n, beta1, beta2, eps_v, wd) = node.args[:9]
+            p_sh, p_dt = _node_shape_dtype(p_n)
+            g_sh, g_dt = _node_shape_dtype(g_n)
+            if p_dt != MG_DTYPE_BF16:
+                raise ValueError(f"mesh::opt_adamw_step requires BF16 param, got mg_dtype={p_dt}")
+            if g_dt not in (MG_DTYPE_F32, MG_DTYPE_BF16):
+                raise ValueError(f"mesh::opt_adamw_step requires F32 or BF16 grad, got mg_dtype={g_dt}")
+            n_elems = math.prod(p_sh)
+            if math.prod(g_sh) != n_elems:
+                raise ValueError(f"mesh::opt_adamw_step param/grad numel mismatch: {p_sh} vs {g_sh}")
+            p_res = resolve(p_n)
+            g_res = resolve(g_n)
+            m_res = resolve(m_n)
+            v_res = resolve(v_n)
+            s_res = resolve(s_n)
+            for rn in (p_res, m_res, v_res, s_res):
+                if rn in vals:
+                    vals[rn].is_persistent = True
+                    if vals[rn].buf_kind != MG_BUF_VIEW:
+                        vals[rn].buf_kind = MG_BUF_STATE
+            alias_map[node.name] = p_res
+            ops.append(IRNode(
+                MG_OP_OPT_ADAMW, MG_DTYPE_BF16,
+                inputs=[p_res, g_res, m_res, v_res, s_res],
+                outputs=[p_res, m_res, v_res],
+                u=[n_elems, 0, int(g_dt), 0, 0, 0, 0, 0],
+                f=[float(beta1), float(beta2), float(eps_v), float(wd)],
+                attrs={"mutates": (p_res, m_res, v_res)},
             ))
             continue
 
