@@ -418,23 +418,91 @@ __global__ void sm120_pack_col_vt_fp8_kernel(const __nv_bfloat16* __restrict__ v
         dp[s] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(__bfloat162float(vb[s * D]) * inv, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
 }
 
-__global__ void sm120_pack_mixed_bf16_nvfp4_kernel(
-    const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ hi,
-    uint8_t* __restrict__ fp4, uint8_t* __restrict__ sf, int64_t rows, int64_t K, int64_t k_bf16) {
+__device__ __forceinline__ float compute_row_inv_rms_256(const __nv_bfloat16* row_ptr, int64_t K_raw, float eps) {
+    float ss = 0.0f;
+    for (int64_t c = threadIdx.x; c < K_raw; c += blockDim.x) {
+        const float v = __bfloat162float(row_ptr[c]);
+        ss += v * v;
+    }
+    return rsqrtf(block_reduce_sum_256(ss) / static_cast<float>(K_raw > 0 ? K_raw : 1) + eps);
+}
+
+__device__ __forceinline__ float eval_pack_val(
+    int32_t prod_mode, int32_t flags, const __nv_bfloat16* src0, const void* src1,
+    const int32_t* perm, int64_t r, int64_t c, int64_t K_raw, float inv_rms) {
+    if (c >= K_raw) return 0.0f;
+    const int64_t sc = perm ? static_cast<int64_t>(perm[c]) : c;
+    if (prod_mode == 0) return __bfloat162float(src0[r * K_raw + sc]);
+    if (prod_mode == 1) {
+        float v = __bfloat162float(src0[r * K_raw + sc]) * inv_rms;
+        if (src1) {
+            const float w = (flags & 8) ? reinterpret_cast<const float*>(src1)[sc]
+                                        : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(src1)[sc]);
+            v *= (flags & 4) ? (w + 1.0f) : w;
+        }
+        return v;
+    }
+    const float g = __bfloat162float(src0[r * K_raw + sc]);
+    const float u = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(src1)[r * K_raw + sc]);
+    return ((flags & 4) ? silu_f32(g) : gelu_tanh_f32(g)) * u;
+}
+
+template <int MODE>  // 0=row_fp8, 2=row_i8 (fused producer / perm / K_raw pad, 1 block/row)
+__global__ void sm120_pack_row_fused_kernel(
+    const __nv_bfloat16* __restrict__ src0, const void* __restrict__ src1, const int32_t* __restrict__ perm,
+    uint8_t* __restrict__ dst, float* __restrict__ sc_out,
+    int64_t rows, int64_t K, int64_t K_raw, int32_t flags, float eps) {
     const int64_t r = blockIdx.x;
     if (r >= rows) return;
-    const __nv_bfloat16* rp = src + r * K;
+    const int32_t prod_mode = flags & 3;
+    const float inv_rms = (prod_mode == 1) ? compute_row_inv_rms_256(src0 + r * K_raw, K_raw, eps) : 1.0f;
+    float am = 0.0f;
+    for (int64_t c = threadIdx.x; c < K_raw; c += blockDim.x)
+        am = fmaxf(am, fabsf(eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms)));
+    am = warp_max_f32(am);
+    __shared__ float sm[8];
+    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = am;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bm = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) bm = fmaxf(bm, sm[w]);
+        sm[0] = fmaxf(bm, 1e-8f) / ((MODE == 0) ? 448.0f : 127.0f);
+        sc_out[r] = sm[0];
+    }
+    __syncthreads();
+    const float inv = 1.0f / sm[0];
+    uint8_t* dp = dst + r * K;
+    for (int64_t c = threadIdx.x; c < K; c += blockDim.x) {
+        const float v = eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms) * inv;
+        if constexpr (MODE == 0) dp[c] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(v, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
+        else dp[c] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(rintf(fminf(fmaxf(v, -127.0f), 127.0f)))));
+    }
+}
+
+__global__ void sm120_pack_mixed_bf16_nvfp4_kernel(
+    const __nv_bfloat16* __restrict__ src0, const void* __restrict__ src1, const int32_t* __restrict__ perm,
+    __nv_bfloat16* __restrict__ hi, uint8_t* __restrict__ fp4, uint8_t* __restrict__ sf,
+    int64_t rows, int64_t K, int64_t K_raw, int64_t k_bf16, int32_t flags, float eps) {
+    const int64_t r = blockIdx.x;
+    if (r >= rows) return;
+    const int32_t prod_mode = flags & 3;
+    const float inv_rms = (prod_mode == 1) ? compute_row_inv_rms_256(src0 + r * K_raw, K_raw, eps) : 1.0f;
     if (hi && k_bf16 > 0) {
         __nv_bfloat16* hp = hi + r * k_bf16;
-        for (int64_t c = threadIdx.x; c < k_bf16; c += blockDim.x) hp[c] = rp[c];
+        for (int64_t c = threadIdx.x; c < k_bf16; c += blockDim.x)
+            hp[c] = __float2bfloat16(eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms));
     }
     const int64_t k_fp4 = K - k_bf16, nblk = k_fp4 >> 4;
     uint8_t *fp = fp4 + r * (k_fp4 >> 1), *sp = sf + r * nblk;
     for (int64_t blk = threadIdx.x; blk < nblk; blk += blockDim.x) {
-        const __nv_bfloat16* bp = rp + k_bf16 + (blk << 4);
+        const int64_t c0 = k_bf16 + (blk << 4);
         float vals[16], am = 0.0f;
         #pragma unroll
-        for (int j = 0; j < 16; ++j) { vals[j] = __bfloat162float(bp[j]); am = fmaxf(am, fabsf(vals[j])); }
+        for (int j = 0; j < 16; ++j) {
+            vals[j] = eval_pack_val(prod_mode, flags, src0, src1, perm, r, c0 + j, K_raw, inv_rms);
+            am = fmaxf(am, fabsf(vals[j]));
+        }
         const uint8_t sf_u8 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(am / 6.0f, 1e-8f), 448.0f), __NV_SATFINITE, __NV_E4M3));
         __nv_fp8_e4m3 sf_e; sf_e.__x = sf_u8;
         const float inv = 1.0f / fmaxf(static_cast<float>(sf_e), 1e-8f);
@@ -442,6 +510,44 @@ __global__ void sm120_pack_mixed_bf16_nvfp4_kernel(
         uint8_t* op = fp + (blk << 3);
         #pragma unroll
         for (int j = 0; j < 8; ++j) op[j] = f32_to_e2m1_nib(vals[2 * j] * inv) | static_cast<uint8_t>(f32_to_e2m1_nib(vals[2 * j + 1] * inv) << 4);
+    }
+}
+
+__global__ void sm120_pack_tensor_fp8_fused_amax_kernel(
+    const __nv_bfloat16* __restrict__ src0, const void* __restrict__ src1, const int32_t* __restrict__ perm,
+    float* __restrict__ sc_out, int64_t rows, int64_t K_raw, int32_t flags, float eps) {
+    const int64_t r = blockIdx.x;
+    if (r >= rows) return;
+    const int32_t prod_mode = flags & 3;
+    const float inv_rms = (prod_mode == 1) ? compute_row_inv_rms_256(src0 + r * K_raw, K_raw, eps) : 1.0f;
+    float am = 0.0f;
+    for (int64_t c = threadIdx.x; c < K_raw; c += blockDim.x)
+        am = fmaxf(am, fabsf(eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms)));
+    am = warp_max_f32(am);
+    __shared__ float sm[8];
+    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = am;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bm = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) bm = fmaxf(bm, sm[w]);
+        atomicMax(reinterpret_cast<int*>(sc_out), __float_as_int(fmaxf(bm, 1e-8f) / 448.0f));
+    }
+}
+
+__global__ void sm120_pack_tensor_fp8_fused_quant_kernel(
+    const __nv_bfloat16* __restrict__ src0, const void* __restrict__ src1, const int32_t* __restrict__ perm,
+    uint8_t* __restrict__ dst, const float* __restrict__ sc_ptr,
+    int64_t rows, int64_t K, int64_t K_raw, int32_t flags, float eps) {
+    const int64_t r = blockIdx.x;
+    if (r >= rows) return;
+    const int32_t prod_mode = flags & 3;
+    const float inv_rms = (prod_mode == 1) ? compute_row_inv_rms_256(src0 + r * K_raw, K_raw, eps) : 1.0f;
+    const float inv = 1.0f / fmaxf(*sc_ptr, 1e-12f);
+    uint8_t* dp = dst + r * K;
+    for (int64_t c = threadIdx.x; c < K; c += blockDim.x) {
+        const float v = eval_pack_val(prod_mode, flags, src0, src1, perm, r, c, K_raw, inv_rms) * inv;
+        dp[c] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(v, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
     }
 }
 
@@ -674,20 +780,36 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
             case SM120_GRAPH_OP_PACK_DOMAIN: {
                 const int32_t pk = static_cast<int32_t>(op.u[0]);
                 const int64_t rows = op.u[1], K = op.u[2], k_bf16 = op.u[3], batch = op.u[4], seq = op.u[5];
+                const int64_t K_raw = (op.u[6] > 0) ? op.u[6] : K;
+                const int32_t prod_mode = op.flags & 3;
                 const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(sp(op.in_slots[0]));
+                const void* src1 = sp(op.in_slots[1]);
+                const int32_t* perm = reinterpret_cast<const int32_t*>(sp(op.in_slots[2]));
+                const float eps = (op.f[0] > 0.0f) ? op.f[0] : 1e-6f;
+                const bool need_fused = (prod_mode != 0) || (perm != nullptr) || (K_raw != K);
                 if (pk == 0 || pk == 2) {
-                    const int blks = static_cast<int>((rows + 7) / 8);
-                    if (pk == 0) sm120_pack_row_kernel<0><<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K);
-                    else sm120_pack_row_kernel<2><<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K);
+                    if (need_fused) {
+                        if (pk == 0) sm120_pack_row_fused_kernel<0><<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K, K_raw, op.flags, eps);
+                        else sm120_pack_row_fused_kernel<2><<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K, K_raw, op.flags, eps);
+                    } else {
+                        const int blks = static_cast<int>((rows + 7) / 8);
+                        if (pk == 0) sm120_pack_row_kernel<0><<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K);
+                        else sm120_pack_row_kernel<2><<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), rows, K);
+                    }
                 } else if (pk == 1) {
                     sm120_pack_col_vt_fp8_kernel<<<static_cast<int>((batch * K + 7) / 8), 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), reinterpret_cast<float*>(sp(op.out_slots[1])), batch, seq, K);
                 } else if (pk == 3) {
-                    sm120_pack_mixed_bf16_nvfp4_kernel<<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, reinterpret_cast<__nv_bfloat16*>(sp(op.out_slots[0])), reinterpret_cast<uint8_t*>(sp(op.out_slots[1])), reinterpret_cast<uint8_t*>(sp(op.out_slots[2])), rows, K, k_bf16);
+                    sm120_pack_mixed_bf16_nvfp4_kernel<<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, reinterpret_cast<__nv_bfloat16*>(sp(op.out_slots[0])), reinterpret_cast<uint8_t*>(sp(op.out_slots[1])), reinterpret_cast<uint8_t*>(sp(op.out_slots[2])), rows, K, K_raw, k_bf16, op.flags, eps);
                 } else if (pk == 4) {
                     float* sc_p = reinterpret_cast<float*>(sp(op.out_slots[1])); cudaMemsetAsync(sc_p, 0, sizeof(float), st);
-                    const int64_t tot = rows * K; const int blks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(512, (tot + 255) / 256)));
-                    sm120_pack_tensor_fp8_amax_kernel<<<blks, 256, 0, st>>>(src, sc_p, tot);
-                    sm120_pack_tensor_fp8_quant_kernel<<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), sc_p, tot);
+                    if (need_fused) {
+                        sm120_pack_tensor_fp8_fused_amax_kernel<<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, sc_p, rows, K_raw, op.flags, eps);
+                        sm120_pack_tensor_fp8_fused_quant_kernel<<<static_cast<unsigned int>(rows), 256, 0, st>>>(src, src1, perm, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), sc_p, rows, K, K_raw, op.flags, eps);
+                    } else {
+                        const int64_t tot = rows * K; const int blks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(512, (tot + 255) / 256)));
+                        sm120_pack_tensor_fp8_amax_kernel<<<blks, 256, 0, st>>>(src, sc_p, tot);
+                        sm120_pack_tensor_fp8_quant_kernel<<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(sp(op.out_slots[0])), sc_p, tot);
+                    }
                 } else return static_cast<int>(cudaErrorInvalidValue);
                 rc = static_cast<int>(cudaGetLastError());
                 break;

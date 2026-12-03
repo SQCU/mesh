@@ -1645,10 +1645,12 @@ class PassAutoBlockSplitLinear:
         rewrites = 0
         for idx, node in enumerate(graph.nodes):
             is_candidate = node.kind in (MG_OP_LINEAR, MG_OP_WCODEC_LINEAR)
-            kurtosis = float(node.attrs.get("kurtosis", 0.0))
-            explicit_bs = bool(node.attrs.get("block_split", False))
-            has_norms = node.attrs.get("channel_norms") is not None
-            if not (is_candidate and (explicit_bs or has_norms or kurtosis >= self.kurtosis_threshold)):
+            explicit_bs = bool(
+                node.attrs.get("block_split", False)
+                or node.attrs.get("block_split_plan") is not None
+                or node.attrs.get("w_bulk_buf") is not None
+            )
+            if not (is_candidate and explicit_bs):
                 new_nodes.append(node)
                 continue
 
@@ -5166,30 +5168,60 @@ class PassPlanAirLowering:
         if k == MG_OP_AIR_KERNEL:
             import hashlib as _hl
 
-            if "pack_domain" in nd.attrs:
-                ps = nd.attrs["pack_domain"]
-                pk = ps["kind"]
-                rows_p, k_p = int(ps["rows"]), int(ps["K"])
-                if pk == "quant_row_i8":
-                    kn = f"air_qrow_i8_{rows_p}x{k_p}"
+            if "bias_add" in nd.attrs:
+                ba = nd.attrs["bias_add"]
+                r_b, c_b = int(ba["rows"]), int(ba["cols"])
+                return AirOpPlan(
+                    kernel=f"air_bias_{r_b}x{c_b}",
+                    grid=(r_b, 1, 1),
+                    tg=(128, 1, 1),
+                    abi_tag=int(AirAbiTag.GENERIC_AIR),
+                    emitter_spec={"kind": "bias_add", "rows": r_b, "cols": c_b},
+                )
+            for _attr_k, _mode_k in (
+                ("pack_domain", "raw"),
+                ("rmsnorm_pack_domain", "rmsnorm"),
+                ("act_mul_pack_domain", "act_mul"),
+            ):
+                if _attr_k in nd.attrs:
+                    ps = nd.attrs[_attr_k]
+                    pk = ps["kind"]
+                    if pk not in ("quant_row_i8", "pack_mixed_stratum"):
+                        raise TypeError(f"Unsupported Apple AIR {_attr_k} kind={pk!r}")
+                    rows_p, k_p = int(ps["rows"]), int(ps["K"])
+                    k_raw = int(ps.get("K_raw", k_p))
+                    k_bf = int(ps.get("k_bf16", 0))
+                    qb = int(ps.get("q_bits", 8))
+                    has_perm = bool(ps.get("perm_buf"))
+                    has_w = (_mode_k == "rmsnorm" and len(nd.inputs) > 1 and nd.inputs[1] is not None)
+                    w_is_f32 = bool(ps.get("w_is_f32", False))
+                    eps = float(ps.get("eps", 1e-6))
+                    add_one = int(ps.get("add_one", 0))
+                    act_k = int(ps.get("act_kind", 1))
+                    if _mode_k == "raw" and not has_perm and k_raw == k_p:
+                        if pk == "quant_row_i8":
+                            return AirOpPlan(
+                                kernel=f"air_qrow_i8_{rows_p}x{k_p}",
+                                grid=(rows_p, 1, 1), tg=(32, 1, 1), abi_tag=int(AirAbiTag.GENERIC_AIR),
+                                emitter_spec={"kind": "quant_row_i8", "rows": rows_p, "K": k_p},
+                            )
+                        return AirOpPlan(
+                            kernel=f"air_pmix_{rows_p}x{k_p}_h{k_bf}_q{qb}",
+                            grid=(rows_p, 1, 1), tg=(32, 1, 1), abi_tag=int(AirAbiTag.GENERIC_AIR),
+                            emitter_spec={"kind": "pack_mixed_stratum", "rows": rows_p, "K": k_p, "k_bf16": k_bf, "q_bits": qb},
+                        )
+                    eps_tag = _hl.md5(f"{eps:.3e}".encode()).hexdigest()[:6] if _mode_k == "rmsnorm" else ""
+                    kn = f"air_fpk_{_mode_k}_{pk}_{rows_p}x{k_p}_r{k_raw}_h{k_bf}_q{qb}_p{int(has_perm)}_w{int(has_w)}{int(w_is_f32)}_a{add_one}{act_k}{eps_tag}"
                     return AirOpPlan(
                         kernel=kn,
-                        grid=(rows_p, 1, 1),
-                        tg=(32, 1, 1),
-                        abi_tag=int(AirAbiTag.GENERIC_AIR),
-                        emitter_spec={"kind": "quant_row_i8", "rows": rows_p, "K": k_p},
+                        grid=(rows_p, 1, 1), tg=(32, 1, 1), abi_tag=int(AirAbiTag.GENERIC_AIR),
+                        emitter_spec={
+                            "kind": "fused_pack", "mode": _mode_k, "pack_kind": pk,
+                            "rows": rows_p, "K": k_p, "K_raw": k_raw, "k_bf16": k_bf, "q_bits": qb,
+                            "has_perm": has_perm, "has_w": has_w, "w_is_f32": w_is_f32,
+                            "eps": eps, "add_one": add_one, "act_kind": act_k,
+                        },
                     )
-                if pk == "pack_mixed_stratum":
-                    k_bf, qb = int(ps["k_bf16"]), int(ps.get("q_bits", 8))
-                    kn = f"air_pmix_{rows_p}x{k_p}_h{k_bf}_q{qb}"
-                    return AirOpPlan(
-                        kernel=kn,
-                        grid=(rows_p, 1, 1),
-                        tg=(32, 1, 1),
-                        abi_tag=int(AirAbiTag.GENERIC_AIR),
-                        emitter_spec={"kind": "pack_mixed_stratum", "rows": rows_p, "K": k_p, "k_bf16": k_bf, "q_bits": qb},
-                    )
-                raise TypeError(f"Unsupported Apple AIR pack_domain kind={pk!r}")
             if "streaming_softmax" in nd.attrs:
                 sc = nd.attrs["streaming_softmax"]
                 sched = sc.schedule
@@ -5209,12 +5241,7 @@ class PassPlanAirLowering:
                     kind_s = "streaming_softmax_bf16"
                 else:
                     raise TypeError(f"Unsupported Apple AIR streaming_softmax domain flavor={flav!r}")
-                rf_sched = nd.attrs.get("roofline_schedule")
-                split_kv = (
-                    max(1, int(rf_sched.split_kv))
-                    if rf_sched is not None
-                    else max(1, int(nd.attrs.get("split_kv", 1)))
-                )
+                split_kv = max(1, int(nd.attrs.get("split_kv", 1)))
                 sig = _hl.blake2b(f"{kind_s}:{sc!r}:{sched!r}:skv{split_kv}".encode("utf-8"), digest_size=6).hexdigest()
                 kn = f"air_fa4_{'i8' if flav == '8@8_i8' else 'bf16'}_q{sc.Q_len}_k{sc.KV_len}_d{sc.D_k}x{sc.D_v}_{sig}"
                 return AirOpPlan(
@@ -5984,14 +6011,32 @@ class PassSynthesizeBlockSplitDomains:
         def _val_is_bf16(nm: str | None) -> bool:
             return nm is not None and nm in graph.values and graph.values[nm].mg_dtype == MG_DTYPE_BF16
 
+        def _ensure_perm_buf(perm: tuple[int, ...]) -> str | None:
+            if not perm:
+                return None
+            pkey = ("__perm__", perm)
+            if pkey in pack_cache:
+                return pack_cache[pkey][0]
+            pid = _next_id()
+            pnm = f"__td_perm_{pid}"
+            graph.values[pnm] = IRValue(
+                pnm, (len(perm),), MG_DTYPE_I32, len(perm) * 4,
+                buf_kind=MG_BUF_WEIGHT, is_persistent=True, domain=DataDomain.WEIGHT,
+            )
+            pack_cache[pkey] = (pnm,)
+            return pnm
+
         def _pack_operand(
             src_nm: str, pack_kind: str, rows: int, K: int, dom: MixedTensorDomain,
             *, k_bf16: int = 0, q_bits: int = 8, batch: int = 1, seq_len: int = 0,
+            k_raw: int = 0, perm_indices: tuple[int, ...] = (),
         ) -> tuple[str | None, ...]:
-            key = (src_nm, pack_kind, rows, K, k_bf16, q_bits, batch, seq_len)
+            eff_k_raw = int(k_raw) if k_raw > 0 else int(K)
+            key = (src_nm, pack_kind, rows, K, eff_k_raw, k_bf16, q_bits, batch, seq_len, perm_indices)
             if key in pack_cache:
                 return pack_cache[key]
             pid = _next_id()
+            perm_nm = _ensure_perm_buf(perm_indices)
             if pack_kind == "quant_row_i8":
                 q_nm, s_nm = f"__td_i8_{pid}", f"__td_si8_{pid}"
                 graph.values[q_nm] = IRValue(q_nm, (rows, K), MG_DTYPE_U32, rows * K, storage_codec=StorageCodec.HAD_INT8, codec_id="i8_sym", mixed_domain=dom)
@@ -6031,73 +6076,171 @@ class PassSynthesizeBlockSplitDomains:
                 outs = (hi_nm, lo_nm, s_nm)
             else:
                 raise ValueError(f"Unknown pack_domain kind={pack_kind!r}")
+            inps = [src_nm, perm_nm] if perm_nm is not None else [src_nm]
             new_nodes.append(IRNode(
                 kind=MG_OP_AIR_KERNEL,
                 mg_dtype=MG_DTYPE_U32,
-                inputs=[src_nm],
+                inputs=inps,
                 outputs=list(outs),
                 attrs={"pack_domain": {
-                    "kind": pack_kind, "rows": rows, "K": K,
+                    "kind": pack_kind, "rows": rows, "K": K, "K_raw": eff_k_raw,
                     "k_bf16": k_bf16, "q_bits": q_bits, "batch": batch, "seq_len": seq_len,
+                    "perm_indices": perm_indices, "perm_buf": perm_nm,
                 }},
             ))
             pack_cache[key] = outs
             return outs
 
+        _ACT_EW = {"silu": MG_EW_SILU, "gelu": MG_EW_GELU, "relu": MG_EW_RELU, "tanh": MG_EW_TANH}
+
+        def _emit_trailing_epilogue(
+            cur_nm: str, out_nm: str, M_i: int, N_i: int, *,
+            bias_nm: str | None = None, accum_nm: str | None = None,
+            alpha: float = 1.0, beta: float = 1.0,
+            softcap: float = 0.0, act: str = "",
+        ) -> list[IRNode]:
+            steps: list[tuple[str, Any]] = []
+            if abs(float(alpha) - 1.0) > 1e-7:
+                steps.append(("scale", float(alpha)))
+            if bias_nm is not None:
+                steps.append(("bias", bias_nm))
+            if accum_nm is not None:
+                steps.append(("accum", (accum_nm, float(beta))))
+            if float(softcap) > 0.0:
+                steps.append(("softcap", float(softcap)))
+            act_l = str(act or "").strip().lower()
+            if act_l in _ACT_EW:
+                steps.append(("act", _ACT_EW[act_l]))
+            out_nodes: list[IRNode] = []
+            numel = M_i * N_i
+            for si, (sk, sv) in enumerate(steps):
+                dst = out_nm if si == len(steps) - 1 else f"__td_ep_{_next_id()}"
+                if dst != out_nm:
+                    graph.values[dst] = IRValue(dst, (M_i, N_i), MG_DTYPE_BF16, numel * 2)
+                if sk == "scale":
+                    out_nodes.append(IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, [cur_nm, None], [dst], u=[numel, MG_EW_SCALE, 0, 0, 0, 0, 0, 0], f=[sv, 0.0, 0.0, 0.0]))
+                elif sk == "bias":
+                    out_nodes.append(IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [cur_nm, sv], [dst], attrs={"bias_add": {"rows": M_i, "cols": N_i}}))
+                elif sk == "accum":
+                    ac_nm, b_sc = sv
+                    if abs(b_sc - 1.0) > 1e-7:
+                        sc_nm = f"__td_sc_{_next_id()}"
+                        graph.values[sc_nm] = IRValue(sc_nm, (M_i, N_i), MG_DTYPE_BF16, numel * 2)
+                        out_nodes.append(IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, [ac_nm, None], [sc_nm], u=[numel, MG_EW_SCALE, 0, 0, 0, 0, 0, 0], f=[b_sc, 0.0, 0.0, 0.0]))
+                        ac_nm = sc_nm
+                    out_nodes.append(IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, [cur_nm, ac_nm], [dst], u=[numel, MG_EW_ADD, 0, 0, 0, 0, 0, 0]))
+                elif sk == "softcap":
+                    out_nodes.append(IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, [cur_nm, None], [dst], u=[numel, MG_EW_SOFTCAP, 0, 0, 0, 0, 0, 0], f=[sv, 0.0, 0.0, 0.0]))
+                elif sk == "act":
+                    out_nodes.append(IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, [cur_nm, None], [dst], u=[numel, int(sv), 0, 0, 0, 0, 0, 0]))
+                cur_nm = dst
+            return out_nodes
+
         def _rewrite_contraction(
             ec: Any, a_nm: str, b_nm: str, c_nm: str | None, out_nm: str, op_snr: float, norms: Any,
-        ) -> IRNode:
+            *, bias_nm: str | None = None,
+        ) -> list[IRNode]:
             nonlocal rewrites
-            dense_2d = (
+            M_i, N_i, K_raw = int(ec.M), int(ec.N), int(ec.K)
+            is_2d_bf16 = (
                 int(ec.total_batch) == 1
                 and not ec.trans_a
-                and ec.trans_b
-                and not ec.epilogue.act
-                and float(ec.epilogue.softcap) == 0.0
-                and c_nm is None
+                and not getattr(ec, "sym_upper_mirror", False)
                 and _val_is_bf16(a_nm)
                 and _val_is_bf16(b_nm)
             )
-            if ec.a_domain is None or ec.b_domain is None:
+            eff_b_nm = b_nm
+            eff_ec = ec
+            pre_nodes: list[IRNode] = []
+            # Decompose trans_b == False (B is [K, N]) via MG_OP_TRANSPOSE -> [N, K] so it gets full BlockSplit!
+            if is_2d_bf16 and not ec.trans_b and K_raw >= 64:
+                bt_key = ("__bt__", b_nm, K_raw, N_i)
+                if bt_key in pack_cache:
+                    eff_b_nm = pack_cache[bt_key][0]  # type: ignore[assignment]
+                else:
+                    bt_nm = f"__td_bt_{_next_id()}"
+                    graph.values[bt_nm] = IRValue(bt_nm, (N_i, K_raw), MG_DTYPE_BF16, N_i * K_raw * 2, domain=graph.values[b_nm].domain)
+                    pre_nodes.append(IRNode(MG_OP_TRANSPOSE, MG_DTYPE_BF16, [b_nm], [bt_nm], u=[K_raw, N_i, 1, 2, 1, 0, 0, 0]))
+                    pack_cache[bt_key] = (bt_nm,)
+                    eff_b_nm = bt_nm
+                eff_ec = _dc_replace(ec, trans_b=True, stride_b_k=1, stride_b_n=K_raw)
+
+            can_typed = is_2d_bf16 and eff_ec.trans_b and K_raw >= 64
+            if eff_ec.a_domain is None or eff_ec.b_domain is None:
                 ad, bd, _, _ = solve_optimal_gemm_domains(
-                    ec.K, ec.M, ec.N, target=target, abi_version=abi_ver, min_snr_db=op_snr,
-                    channel_norms=norms, can_mixed=dense_2d, can_i8=dense_2d, can_fp8=dense_2d,
+                    K_raw, M_i, N_i, target=target, abi_version=abi_ver, min_snr_db=op_snr,
+                    channel_norms=norms, can_mixed=can_typed, can_i8=can_typed, can_fp8=can_typed,
+                    node_arch=self.node_arch,
                 )
             else:
-                ad, bd = ec.a_domain, ec.b_domain
+                ad, bd = eff_ec.a_domain, eff_ec.b_domain
+
             flav = ad.mma_flavor(bd)
-            M_i, N_i, K_i = int(ec.M), int(ec.N), int(ec.K)
-            ec_typed = _dc_replace(ec, a_domain=ad, b_domain=bd)
-            if flav in ("mixed_strata", "4@4_nvfp4") and dense_2d:
-                k_bf16 = sum(int(s.col_extent) for s in ad.strata if s.atom == TensorAtom.BF16)
-                if target == "sm120_sass":
-                    ahi, alo, sa = _pack_operand(a_nm, "pack_mixed_bf16_nvfp4", M_i, K_i, ad, k_bf16=k_bf16)
-                    bhi, blo, sb = _pack_operand(b_nm, "pack_mixed_bf16_nvfp4", N_i, K_i, bd, k_bf16=k_bf16)
-                else:
-                    b_is_i4 = any(s.atom == TensorAtom.INT4_SYM for s in bd.strata)
-                    ahi, alo, sa = _pack_operand(a_nm, "pack_mixed_stratum", M_i, K_i, ad, k_bf16=k_bf16, q_bits=8)
-                    bhi, blo, sb = _pack_operand(b_nm, "pack_mixed_stratum", N_i, K_i, bd, k_bf16=k_bf16, q_bits=4 if b_is_i4 else 8)
-                rewrites += 1
-                return IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [ahi, bhi, alo, blo, sa, sb], [out_nm], attrs={"einsum_contract": ec_typed})
-            if flav == "8@8_i8" and dense_2d and target == "apple_air":
-                ai8, sa = _pack_operand(a_nm, "quant_row_i8", M_i, K_i, ad)
-                bi8, sb = _pack_operand(b_nm, "quant_row_i8", N_i, K_i, bd)
-                rewrites += 1
-                return IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [ai8, bi8, sa, sb], [out_nm], attrs={"einsum_contract": ec_typed})
-            if flav == "8@8_fp8" and dense_2d and target == "sm120_sass":
-                af8, sa = _pack_operand(a_nm, "quant_tensor_fp8", M_i, K_i, ad)
-                bf8, sb = _pack_operand(b_nm, "quant_tensor_fp8", N_i, K_i, bd)
-                rewrites += 1
-                return IRNode(
-                    MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [af8, bf8, sa, sb], [out_nm],
-                    attrs={"einsum_contract": _dc_replace(ec_typed, compute_atom=TensorAtom.FP8_E4M3)},
+            eff_alpha = float(eff_ec.epilogue.scale) * float(eff_ec.epilogue.scale_a)
+            eff_beta = float(eff_ec.epilogue.scale_b) if float(eff_ec.epilogue.scale_b) != 0.0 else 1.0
+            has_ep = (
+                bias_nm is not None
+                or c_nm is not None
+                or bool(eff_ec.epilogue.act)
+                or float(eff_ec.epilogue.softcap) != 0.0
+                or abs(eff_alpha - 1.0) > 1e-7
+            )
+            if flav != "16@16_bf16" and can_typed:
+                from .einsum_ir import EpilogueSpec
+                K_pad = int(ad.k_pad)
+                core_out = f"__td_mm_{_next_id()}" if has_ep else out_nm
+                if core_out != out_nm:
+                    graph.values[core_out] = IRValue(core_out, (M_i, N_i), MG_DTYPE_BF16, M_i * N_i * 2)
+                ec_clean = _dc_replace(
+                    eff_ec, K=K_pad, stride_a_m=K_pad, stride_b_n=K_pad,
+                    a_domain=ad, b_domain=bd, epilogue=EpilogueSpec(), accum_src=None,
                 )
+                perm = ad.perm_indices
+                new_nodes.extend(pre_nodes)
+                if flav in ("mixed_strata", "4@4_nvfp4"):
+                    k_bf16 = sum(int(s.col_extent) for s in ad.strata if s.atom == TensorAtom.BF16)
+                    if target == "sm120_sass":
+                        ahi, alo, sa = _pack_operand(a_nm, "pack_mixed_bf16_nvfp4", M_i, K_pad, ad, k_bf16=k_bf16, k_raw=K_raw, perm_indices=perm)
+                        bhi, blo, sb = _pack_operand(eff_b_nm, "pack_mixed_bf16_nvfp4", N_i, K_pad, bd, k_bf16=k_bf16, k_raw=K_raw, perm_indices=perm)
+                    else:
+                        b_is_i4 = any(s.atom == TensorAtom.INT4_SYM for s in bd.strata)
+                        ahi, alo, sa = _pack_operand(a_nm, "pack_mixed_stratum", M_i, K_pad, ad, k_bf16=k_bf16, q_bits=8, k_raw=K_raw, perm_indices=perm)
+                        bhi, blo, sb = _pack_operand(eff_b_nm, "pack_mixed_stratum", N_i, K_pad, bd, k_bf16=k_bf16, q_bits=4 if b_is_i4 else 8, k_raw=K_raw, perm_indices=perm)
+                    mm_node = IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [ahi, bhi, alo, blo, sa, sb], [core_out], attrs={"einsum_contract": ec_clean})
+                elif flav == "8@8_i8" and target == "apple_air":
+                    ai8, sa = _pack_operand(a_nm, "quant_row_i8", M_i, K_pad, ad, k_raw=K_raw, perm_indices=perm)
+                    bi8, sb = _pack_operand(eff_b_nm, "quant_row_i8", N_i, K_pad, bd, k_raw=K_raw, perm_indices=perm)
+                    mm_node = IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [ai8, bi8, sa, sb], [core_out], attrs={"einsum_contract": ec_clean})
+                elif flav == "8@8_fp8" and target == "sm120_sass":
+                    af8, sa = _pack_operand(a_nm, "quant_tensor_fp8", M_i, K_pad, ad, k_raw=K_raw, perm_indices=perm)
+                    bf8, sb = _pack_operand(eff_b_nm, "quant_tensor_fp8", N_i, K_pad, bd, k_raw=K_raw, perm_indices=perm)
+                    mm_node = IRNode(
+                        MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [af8, bf8, sa, sb], [core_out],
+                        attrs={"einsum_contract": _dc_replace(ec_clean, compute_atom=TensorAtom.FP8_E4M3)},
+                    )
+                else:
+                    mm_node = IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [a_nm, eff_b_nm], [core_out], attrs={"einsum_contract": ec_clean})
+                rewrites += 1
+                ep_nodes = _emit_trailing_epilogue(
+                    core_out, out_nm, M_i, N_i,
+                    bias_nm=bias_nm, accum_nm=c_nm,
+                    alpha=eff_alpha, beta=eff_beta,
+                    softcap=float(eff_ec.epilogue.softcap), act=eff_ec.epilogue.act,
+                ) if has_ep else []
+                return [mm_node, *ep_nodes]
+
+            ec_typed = _dc_replace(ec, a_domain=ad, b_domain=bd)
             for nm, dm in ((a_nm, ad), (b_nm, bd)):
                 if nm in graph.values:
                     graph.values[nm].mixed_domain = dm
             inps = [a_nm, b_nm] + ([c_nm] if c_nm is not None else [])
             rewrites += 1
-            return IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, inps, [out_nm], attrs={"einsum_contract": ec_typed})
+            mm_node = IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, inps, [out_nm if bias_nm is None else f"__td_mm_{_next_id()}"], attrs={"einsum_contract": ec_typed})
+            if bias_nm is not None:
+                core_out = mm_node.outputs[0]
+                graph.values[core_out] = IRValue(core_out, (M_i, N_i), MG_DTYPE_BF16, M_i * N_i * 2)
+                return [mm_node, *_emit_trailing_epilogue(core_out, out_nm, M_i, N_i, bias_nm=bias_nm)]
+            return [mm_node]
 
         for node in graph.nodes:
             op_snr = float(node.attrs.get("min_snr_db", self.min_snr_db))
@@ -6110,7 +6253,8 @@ class PassSynthesizeBlockSplitDomains:
                     continue
                 if sc.q_domain is None or sc.k_domain is None or sc.v_domain is None:
                     qd, kd, vd, _, _ = solve_optimal_attention_domains(
-                        sc, target=target, abi_version=abi_ver, min_snr_db=op_snr, channel_norms=norms
+                        sc, target=target, abi_version=abi_ver, min_snr_db=op_snr,
+                        channel_norms=norms, node_arch=self.node_arch,
                     )
                 else:
                     qd, kd, vd = sc.q_domain, sc.k_domain, sc.v_domain
@@ -6142,8 +6286,8 @@ class PassSynthesizeBlockSplitDomains:
                         node.inputs = [qf8, kf8, v_nm, sq, sk]
                     elif flav in ("4@4_nvfp4", "mixed_strata"):
                         d_bf16 = sum(int(s.col_extent) for s in qd.strata if s.atom == TensorAtom.BF16)
-                        qhi, qlo, sq = _pack_operand(q_nm, "pack_mixed_bf16_nvfp4", q_rows, dk, qd, k_bf16=d_bf16)
-                        khi, klo, sk = _pack_operand(k_nm, "pack_mixed_bf16_nvfp4", k_rows, dk, kd, k_bf16=d_bf16)
+                        qhi, qlo, sq = _pack_operand(q_nm, "pack_mixed_bf16_nvfp4", q_rows, dk, qd, k_bf16=d_bf16, perm_indices=qd.perm_indices)
+                        khi, klo, sk = _pack_operand(k_nm, "pack_mixed_bf16_nvfp4", k_rows, dk, kd, k_bf16=d_bf16, perm_indices=kd.perm_indices)
                         node.inputs = [qhi, khi, qlo, klo, sq, sk, v_nm]
                     else:
                         for nm, dm in ((q_nm, qd), (k_nm, kd), (v_nm, vd)):
@@ -6155,16 +6299,17 @@ class PassSynthesizeBlockSplitDomains:
             elif node.kind == MG_OP_AIR_KERNEL and "einsum_contract" in node.attrs:
                 ec = node.attrs["einsum_contract"]
                 c_nm = ec.accum_src if ec.accum_src else (node.inputs[2] if len(node.inputs) > 2 else None)
-                new_nodes.append(_rewrite_contraction(ec, node.inputs[0], node.inputs[1], c_nm, node.outputs[0], op_snr, norms))
+                new_nodes.extend(_rewrite_contraction(ec, node.inputs[0], node.inputs[1], c_nm, node.outputs[0], op_snr, norms))
 
             elif node.kind == MG_OP_AIR_KERNEL and "dual_contract_act" in node.attrs:
                 du = node.attrs["dual_contract_act"]
                 M_i, N_i, K_i = int(du.M), int(du.N), int(du.K)
-                can_low = du.trans_b_g and du.trans_b_u and _val_is_bf16(node.inputs[0]) and _val_is_bf16(node.inputs[1]) and _val_is_bf16(node.inputs[2])
+                can_low = du.trans_b_g and du.trans_b_u and K_i >= 64 and _val_is_bf16(node.inputs[0]) and _val_is_bf16(node.inputs[1]) and _val_is_bf16(node.inputs[2])
                 if du.x_domain is None or du.wg_domain is None or du.wu_domain is None:
                     xd, wd, _, _ = solve_optimal_gemm_domains(
                         K_i, M_i, N_i, target=target, abi_version=abi_ver, min_snr_db=op_snr,
                         channel_norms=norms, can_mixed=can_low, can_i8=can_low, can_fp8=can_low,
+                        node_arch=self.node_arch,
                     )
                 else:
                     xd, wd = du.x_domain, du.wg_domain
@@ -6177,8 +6322,8 @@ class PassSynthesizeBlockSplitDomains:
                     for tnm in (g_nm, ga_nm, u_nm):
                         graph.values[tnm] = IRValue(tnm, (M_i, N_i), MG_DTYPE_BF16, M_i * N_i * 2)
                     base_ec = _dc_replace(parse_binary_einsum("mk,nk->mn", (M_i, K_i), (N_i, K_i)), a_domain=xd, b_domain=wd)
-                    new_nodes.append(_rewrite_contraction(base_ec, x_nm, wg_nm, None, g_nm, op_snr, norms))
-                    new_nodes.append(_rewrite_contraction(base_ec, x_nm, wu_nm, None, u_nm, op_snr, norms))
+                    new_nodes.extend(_rewrite_contraction(base_ec, x_nm, wg_nm, None, g_nm, op_snr, norms))
+                    new_nodes.extend(_rewrite_contraction(base_ec, x_nm, wu_nm, None, u_nm, op_snr, norms))
                     ew_act = MG_EW_SILU if int(du.act_kind) == 1 else MG_EW_GELU
                     new_nodes.append(IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, [g_nm, None], [ga_nm], u=[M_i * N_i, ew_act, 0, 0, 0, 0, 0, 0]))
                     new_nodes.append(IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, [ga_nm, u_nm], [out_nm], u=[M_i * N_i, MG_EW_MUL, 0, 0, 0, 0, 0, 0]))
@@ -6190,12 +6335,47 @@ class PassSynthesizeBlockSplitDomains:
                     rewrites += 1
                     new_nodes.append(node)
 
+            elif node.kind == MG_OP_GATE_UP_ACT:
+                M_i, N_i, K_i, act_k = int(node.u[0]), int(node.u[1]), int(node.u[2]), int(node.u[3])
+                can_low = K_i >= 64 and _val_is_bf16(node.inputs[0]) and _val_is_bf16(node.inputs[1]) and _val_is_bf16(node.inputs[2])
+                xd, wd, _, _ = solve_optimal_gemm_domains(
+                    K_i, M_i, N_i, target=target, abi_version=abi_ver, min_snr_db=op_snr,
+                    channel_norms=norms, can_mixed=can_low, can_i8=can_low, can_fp8=can_low,
+                    node_arch=self.node_arch,
+                )
+                if xd.mma_flavor(wd) != "16@16_bf16" and can_low:
+                    x_nm, wg_nm, wu_nm = node.inputs[0], node.inputs[1], node.inputs[2]
+                    out_nm = node.outputs[0]
+                    pid = _next_id()
+                    g_nm, ga_nm, u_nm = f"__td_gug_{pid}", f"__td_guga_{pid}", f"__td_guu_{pid}"
+                    for tnm in (g_nm, ga_nm, u_nm):
+                        graph.values[tnm] = IRValue(tnm, (M_i, N_i), MG_DTYPE_BF16, M_i * N_i * 2)
+                    base_ec = _dc_replace(parse_binary_einsum("mk,nk->mn", (M_i, K_i), (N_i, K_i)), a_domain=xd, b_domain=wd)
+                    new_nodes.extend(_rewrite_contraction(base_ec, x_nm, wg_nm, None, g_nm, op_snr, norms))
+                    new_nodes.extend(_rewrite_contraction(base_ec, x_nm, wu_nm, None, u_nm, op_snr, norms))
+                    ew_act = MG_EW_SILU if act_k == 1 else MG_EW_GELU
+                    new_nodes.append(IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, [g_nm, None], [ga_nm], u=[M_i * N_i, ew_act, 0, 0, 0, 0, 0, 0]))
+                    new_nodes.append(IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, [ga_nm, u_nm], [out_nm], u=[M_i * N_i, MG_EW_MUL, 0, 0, 0, 0, 0, 0]))
+                else:
+                    node.attrs["linear_domain"] = (xd, wd)
+                    rewrites += 1
+                    new_nodes.append(node)
+
             elif node.kind == MG_OP_LINEAR:
                 M_i, N_i, K_i = int(node.u[0]), int(node.u[1]), int(node.u[2])
-                has_extra = (len(node.inputs) > 2 and node.inputs[2] is not None) or float(node.f[0]) != 0.0 or int(node.u[3]) != 0
-                if not has_extra and K_i >= 64 and (K_i % 64) == 0 and _val_is_bf16(node.inputs[0]) and _val_is_bf16(node.inputs[1]):
-                    ec_lin = parse_binary_einsum("mk,nk->mn", (M_i, K_i), (N_i, K_i))
-                    new_nodes.append(_rewrite_contraction(ec_lin, node.inputs[0], node.inputs[1], None, node.outputs[0], op_snr, norms))
+                bias_nm = node.inputs[2] if (len(node.inputs) > 2 and node.inputs[2] is not None) else None
+                softcap = float(node.f[0]) if node.f else 0.0
+                accum_nm = node.outputs[0] if int(node.u[3]) != 0 else None
+                if K_i >= 64 and _val_is_bf16(node.inputs[0]) and _val_is_bf16(node.inputs[1]):
+                    from .einsum_ir import EpilogueSpec
+                    ec_lin = _dc_replace(
+                        parse_binary_einsum("mk,nk->mn", (M_i, K_i), (N_i, K_i)),
+                        epilogue=EpilogueSpec(softcap=softcap),
+                    )
+                    new_nodes.extend(_rewrite_contraction(
+                        ec_lin, node.inputs[0], node.inputs[1], accum_nm, node.outputs[0], op_snr, norms,
+                        bias_nm=bias_nm,
+                    ))
                 else:
                     bf = MixedTensorDomain.uniform(max(1, K_i), TensorAtom.BF16)
                     node.attrs["linear_domain"] = (bf, bf)
@@ -6207,6 +6387,141 @@ class PassSynthesizeBlockSplitDomains:
         graph.nodes = new_nodes
         graph.pass_log.append(f"PassSynthesizeBlockSplitDomains(target={target},rewrites={rewrites},packs={len(pack_cache)})")
         return rewrites
+
+
+class PassFuseProducerPackDomain:
+    """Middle Dataflow Pass: Fuse single-consumer ``RMSNorm`` and ``SiLU/GeLU * Mul`` producers
+    directly into ``pack_domain`` so intermediate BF16 tensors never roundtrip through HBM."""
+
+    _FUSABLE_PACKS = frozenset({
+        "quant_row_i8", "quant_row_fp8", "quant_tensor_fp8",
+        "pack_mixed_stratum", "pack_mixed_bf16_nvfp4",
+    })
+
+    def run(self, graph: MeshIRGraph) -> int:
+        # Count every consumer of every IRValue across all nodes.
+        use_count: dict[str, int] = {}
+        for nd in graph.nodes:
+            for inp in nd.inputs:
+                if inp is not None:
+                    use_count[inp] = use_count.get(inp, 0) + 1
+
+        def _is_ephemeral_single_use(nm: str | None) -> bool:
+            if nm is None or nm not in graph.values:
+                return False
+            v = graph.values[nm]
+            return (not v.is_persistent) and (v.buf_kind != MG_BUF_STATE) and use_count.get(nm, 0) == 1
+
+        # Build producer index: value_name -> node index
+        prod_idx: dict[str, int] = {}
+        for i, nd in enumerate(graph.nodes):
+            for o in nd.outputs:
+                if o is not None:
+                    prod_idx[o] = i
+
+        dead_indices: set[int] = set()
+        replacements: dict[int, IRNode] = {}
+        fused_rms = 0
+        fused_act = 0
+
+        for i, nd in enumerate(graph.nodes):
+            if nd.kind != MG_OP_AIR_KERNEL or "pack_domain" not in nd.attrs:
+                continue
+            ps = nd.attrs["pack_domain"]
+            if ps.get("kind") not in self._FUSABLE_PACKS:
+                continue
+            src_nm = nd.inputs[0] if nd.inputs else None
+            if not _is_ephemeral_single_use(src_nm) or src_nm not in prod_idx:
+                continue
+            pi = prod_idx[src_nm]
+            if pi in dead_indices or pi in replacements:
+                continue
+            pnode = graph.nodes[pi]
+            perm_nm = nd.inputs[1] if len(nd.inputs) > 1 else None
+
+            # Pattern A: MG_OP_RMS_NORM(x, None, w, None, None) -> y -> pack_domain(y)
+            if (
+                pnode.kind == MG_OP_RMS_NORM
+                and pnode.mg_dtype == MG_DTYPE_BF16
+                and (len(pnode.inputs) < 2 or pnode.inputs[1] is None)
+                and (len(pnode.inputs) < 4 or pnode.inputs[3] is None)
+                and (len(pnode.outputs) < 2 or pnode.outputs[1] is None)
+                and int(pnode.u[0]) == int(ps["rows"])
+                and int(pnode.u[1]) == int(ps.get("K_raw", ps["K"]))
+            ):
+                x_nm = pnode.inputs[0]
+                w_nm = pnode.inputs[2] if len(pnode.inputs) > 2 else None
+                if x_nm is not None and x_nm in graph.values and graph.values[x_nm].mg_dtype == MG_DTYPE_BF16:
+                    w_is_f32 = (w_nm is not None and w_nm in graph.values and graph.values[w_nm].mg_dtype == MG_DTYPE_F32)
+                    eps = float(pnode.f[0]) if pnode.f and float(pnode.f[0]) > 0.0 else 1e-6
+                    add_one = 1 if bool(pnode.attrs.get("gemma_offset", False)) else 0
+                    dead_indices.add(pi)
+                    replacements[i] = IRNode(
+                        kind=MG_OP_AIR_KERNEL,
+                        mg_dtype=MG_DTYPE_U32,
+                        inputs=[x_nm, w_nm, perm_nm],
+                        outputs=list(nd.outputs),
+                        attrs={"rmsnorm_pack_domain": {
+                            **ps, "eps": eps, "add_one": add_one, "w_is_f32": w_is_f32,
+                        }},
+                    )
+                    fused_rms += 1
+                    continue
+
+            # Pattern B: SILU/GELU(g) -> ga; MUL(ga, u) -> y -> pack_domain(y)
+            if (
+                pnode.kind == MG_OP_ELEMENTWISE
+                and pnode.mg_dtype == MG_DTYPE_BF16
+                and int(pnode.u[1]) == MG_EW_MUL
+                and len(pnode.inputs) >= 2
+                and pnode.inputs[0] is not None
+                and pnode.inputs[1] is not None
+                and int(pnode.u[0]) == int(ps["rows"]) * int(ps.get("K_raw", ps["K"]))
+            ):
+                m_a, m_b = pnode.inputs[0], pnode.inputs[1]
+                act_idx: int | None = None
+                g_nm: str | None = None
+                u_nm: str | None = None
+                act_kind = -1
+                for cand_act, cand_other in ((m_a, m_b), (m_b, m_a)):
+                    if _is_ephemeral_single_use(cand_act) and cand_act in prod_idx:
+                        ai = prod_idx[cand_act]
+                        if ai not in dead_indices and ai not in replacements:
+                            anode = graph.nodes[ai]
+                            if (
+                                anode.kind == MG_OP_ELEMENTWISE
+                                and anode.mg_dtype == MG_DTYPE_BF16
+                                and int(anode.u[1]) in (MG_EW_SILU, MG_EW_GELU)
+                                and int(anode.u[0]) == int(pnode.u[0])
+                                and anode.inputs
+                                and anode.inputs[0] is not None
+                            ):
+                                act_idx = ai
+                                g_nm = anode.inputs[0]
+                                u_nm = cand_other
+                                act_kind = 1 if int(anode.u[1]) == MG_EW_SILU else 0
+                                break
+                if act_idx is not None and g_nm is not None and u_nm is not None:
+                    dead_indices.add(act_idx)
+                    dead_indices.add(pi)
+                    replacements[i] = IRNode(
+                        kind=MG_OP_AIR_KERNEL,
+                        mg_dtype=MG_DTYPE_U32,
+                        inputs=[g_nm, u_nm, perm_nm],
+                        outputs=list(nd.outputs),
+                        attrs={"act_mul_pack_domain": {**ps, "act_kind": act_kind}},
+                    )
+                    fused_act += 1
+
+        if dead_indices:
+            new_nodes: list[IRNode] = []
+            for i, nd in enumerate(graph.nodes):
+                if i in dead_indices:
+                    continue
+                new_nodes.append(replacements.get(i, nd))
+            graph.nodes = new_nodes
+        graph.pass_log.append(f"PassFuseProducerPackDomain(rmsnorm={fused_rms},act_mul={fused_act})")
+        return fused_rms + fused_act
 
 
 class PassVerifyTypedDomains:
@@ -6251,342 +6566,88 @@ class PassVerifyTypedDomains:
                 if du.x_domain is None or du.wg_domain is None or du.x_domain.mma_flavor(du.wg_domain) != "16@16_bf16":
                     raise TypeError(f"Node #{idx}: non-BF16 or untyped dual_contract_act survived into late lowering")
                 checked += 1
-            elif node.kind == MG_OP_LINEAR:
+            elif node.kind in (MG_OP_LINEAR, MG_OP_GATE_UP_ACT):
                 if "linear_domain" not in node.attrs:
-                    raise TypeError(f"Node #{idx}: untyped MG_OP_LINEAR reached late lowering")
+                    raise TypeError(f"Node #{idx}: untyped {node.kind} reached late lowering")
                 checked += 1
         graph.pass_log.append(f"PassVerifyTypedDomains(checked={checked})")
         return checked
 
 
-# ---------------------------------------------------------------------------
-# Unified Roofline, Occupancy, & Split-Reduction IR Transform (derived from hardware_model.NodeArch)
-# ---------------------------------------------------------------------------
+class PassSolveHardwareSchedule:
+    """Unified ``NodeArch``-driven hardware scheduling pass combining ExecCodomain selection,
+    HardwareTileAlgebra factorization/zero-pad cancellation, and ``derive_split_k`` occupancy."""
 
-from .multi_dtype_guard import (  # noqa: E402
-    EmittedNaiveDtypeForbiddenError,
-    verify_no_naive_pytorch_dtype_emissions as _verify_no_naive_dtypes,
-)
+    def __init__(
+        self,
+        *,
+        node_arch: str | NodeArch | None = None,
+        registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+        tile_algebra: Any = None,
+    ) -> None:
+        from .hardware_model import derive_split_k
+        from .tile_algebra import tile_algebra_for_target
 
-
-@dataclass(frozen=True)
-class HardwareRooflineSpec:
-    """Compact roofline view derived directly from ``hardware_model.NodeArch``."""
-
-    name: str
-    num_cores: int
-    bw_gbs: float
-    peak_tflops_bf16: float
-    peak_tflops_fp8: float
-    smem_bytes_per_core: int
-    target_waves: int = 2
-
-    @property
-    def is_sm120(self) -> bool:
-        low = self.name.lower()
-        return any(tok in low for tok in ("rtx", "5090", "sm120", "blackwell", "cuda"))
-
-    @property
-    def is_apple(self) -> bool:
-        return not self.is_sm120
-
-
-def resolve_roofline_spec(
-    target: str | NodeArch | HardwareRooflineSpec,
-    *,
-    gpu_cores: int = 0,
-) -> HardwareRooflineSpec:
-    """Resolve any target SKU / ``NodeArch`` into a ``HardwareRooflineSpec``.
-
-    Derives physical parameters directly from ``hardware_model.NodeArch`` (single
-    source of truth) and scales smoothly when live ``gpu_cores > 0`` is passed.
-    """
-    if isinstance(target, HardwareRooflineSpec):
-        base = target
-    else:
-        if isinstance(target, NodeArch):
-            node = target
-        else:
-            low = str(target or "").strip().lower().replace("-", "_")
-            if any(tok in low for tok in ("rtx", "5090", "sm120", "blackwell", "cuda")):
-                node = RTX_5090_NODE
-            elif "ultra" in low:
-                node = M5_ULTRA_NODE
-            elif "m4" in low or "as4" in low:
-                node = M4_PRO_NODE
-            else:
-                node = M5_MAX_NODE
-        bf16_tf = max(1.0, float(node.mma_tflops(HwOperand.BF16)))
-        fp8_tf = max(float(node.mma_tflops(HwOperand.FP8)), float(node.mma_tflops(HwOperand.I8)), bf16_tf)
-        base = HardwareRooflineSpec(
-            name=node.sku_id,
-            num_cores=int(node.total_cus),
-            bw_gbs=round(float(node.total_dram_bw_gbs), 2),
-            peak_tflops_bf16=round(bf16_tf, 2),
-            peak_tflops_fp8=round(fp8_tf, 2),
-            smem_bytes_per_core=int(node.primary_cu.sram_bytes),
-            target_waves=2,
+        self._derive_split_k = derive_split_k
+        self.arch = _resolve_node_arch_for_schedule(node_arch, registry)
+        self.algebra = (
+            tile_algebra_for_target(registry)
+            if tile_algebra is None
+            else tile_algebra_for_target(tile_algebra)
         )
-
-    cores = int(gpu_cores)
-    if cores > 0 and cores != base.num_cores:
-        scale = float(cores) / float(base.num_cores)
-        return HardwareRooflineSpec(
-            name=f"{base.name}_{cores}c",
-            num_cores=cores,
-            bw_gbs=round(base.bw_gbs * scale, 2),
-            peak_tflops_bf16=round(base.peak_tflops_bf16 * scale, 2),
-            peak_tflops_fp8=round(base.peak_tflops_fp8 * scale, 2),
-            smem_bytes_per_core=base.smem_bytes_per_core,
-            target_waves=base.target_waves,
-        )
-    return base
-
-
-@dataclass(frozen=True)
-class RooflineSchedule:
-    """Unified IR-level tile, occupancy, split-K / split-KV, and padding schedule."""
-
-    kernel_family: str
-    bm: int
-    bn: int
-    bk: int
-    split_k: int = 1
-    split_kv: int = 1
-    stages: int = 2
-    k_padded: int = 0
-    est_tflops: float = 0.0
-    est_bw_gbs: float = 0.0
-    est_us: float = 0.0
-    active_wgs: int = 0
-    occupancy_ratio: float = 0.0
-    atom_bpp: float = 0.0
-
-
-def _atom_roofline_params(atom: str, spec: HardwareRooflineSpec) -> tuple[float, float, bool, float]:
-    """Return ``(elem_bytes, peak_tflops, is_narrow, bpp)`` prioritizing multi-dtype 4.5-8.5 bpp."""
-    low = str(atom or "block_split").strip().lower()
-    if low in ("fp16", "float16", "half", "f16"):
-        raise ValueError("FP16 is not a canonical mesh_compiler library compute dtype")
-    if low in ("nvfp4", "nvfp4_e2m1", "4@4_nvfp4", "int4", "int4_sym", "i4", "had_i4", "4@4_i4"):
-        bpp = 4.5
-        return bpp / 8.0, spec.peak_tflops_fp8 * (1.35 if spec.is_sm120 else 1.0), True, bpp
-    if low in ("fp8", "fp8_e4m3", "8@8_fp8", "mxfp8", "int8", "int8_sym", "i8", "had_i8", "8@8_i8"):
-        bpp = 8.5
-        return bpp / 8.0, spec.peak_tflops_fp8, True, bpp
-    if low in ("bf16", "16@16_bf16"):
-        return 2.0, spec.peak_tflops_bf16, False, 16.0
-    if low in ("fp32", "f32"):
-        return 4.0, spec.peak_tflops_bf16 * 0.5, False, 32.0
-    # Default: multi-dtype-per-tensor BlockSplit (SM120 FP8+NVFP4 ~5.5 bpp; Apple HAD_I8+HAD_I4 ~6.0 bpp)
-    bpp = 5.5 if spec.is_sm120 else 6.0
-    return bpp / 8.0, spec.peak_tflops_fp8 * (1.15 if spec.is_sm120 else 1.0), True, bpp
-
-
-def solve_gemm_roofline_schedule(
-    M: int,
-    N: int,
-    K: int,
-    *,
-    spec: HardwareRooflineSpec,
-    atom: str = "block_split",
-    k_align: int = 64,
-) -> RooflineSchedule:
-    """Algebraic roofline, occupancy, and split-K solver for ALL GEMM/Linear/Einsum ops."""
-    m, n, k = max(1, int(M)), max(1, int(N)), max(1, int(K))
-    ka = max(1, int(k_align))
-    k_padded = ((k + ka - 1) // ka) * ka if (k % ka) != 0 else k
-    elem_bytes, peak_tflops, is_narrow, bpp = _atom_roofline_params(atom, spec)
-    target_wgs = max(1, int(spec.target_waves) * int(spec.num_cores))
-    max_sk_k = max(1, k // 256)
-
-    if spec.is_sm120:
-        if m <= 16:
-            family, bm, bn, bk, stages = "skinny_splitk", min(16, m), 64, 64, 2
-            base_wgs = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
-            split_k = min(16, max(1, (target_wgs + base_wgs - 1) // max(1, base_wgs)), max_sk_k)
-        elif m <= 256:
-            family, bm, bn, bk, stages = "mma_splitk", (32 if m <= 32 else 64), 64, (64 if is_narrow else 32), 2
-            base_wgs = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
-            split_k = min(16, max(1, (target_wgs + base_wgs - 1) // max(1, base_wgs)), max_sk_k)
-        else:
-            family, bm, bn, bk, stages = "mma_ridge", 128, 128, (64 if is_narrow else 32), 3
-            base_wgs = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
-            split_k = 2 if (base_wgs < spec.num_cores and k >= 512) else 1
-    else:
-        if m <= 16:
-            family, bm, bn, bk, stages = "skinny_splitk", 32, 32, 64, 2
-            base_wgs = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
-            split_k = min(4, max(1, (target_wgs + base_wgs - 1) // max(1, base_wgs)), max_sk_k) if (base_wgs < target_wgs and k >= 512) else 1
-        else:
-            bk, stages = (64 if is_narrow else 32), 2
-            max_tile_ai = (2.0 * 128.0 * 64.0) / 192.0
-            bm, bn, best = 64, 64, -1.0
-            for c_bm, c_bn in ((32, 32), (32, 64), (64, 64), (128, 64)):
-                if int((c_bm + c_bn) * bk * elem_bytes * stages) > spec.smem_bytes_per_core and (c_bm, c_bn) != (32, 32):
-                    continue
-                tgs = ((m + c_bm - 1) // c_bm) * ((n + c_bn - 1) // c_bn)
-                occ = min(1.0, float(tgs) / float(target_wgs))
-                ai_eff = ((2.0 * c_bm * c_bn) / float(c_bm + c_bn)) / max_tile_ai
-                tail_eff = float(m * n) / float(((m + c_bm - 1) // c_bm) * c_bm * ((n + c_bn - 1) // c_bn) * c_bn)
-                score = occ * ai_eff * (0.85 + 0.15 * tail_eff)
-                if score > best:
-                    bm, bn, best = c_bm, c_bn, score
-            base_wgs = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
-            split_k = min(4, max(1, (target_wgs + base_wgs - 1) // max(1, base_wgs)), max_sk_k) if (base_wgs < target_wgs and k >= 512) else 1
-            family = "mma_splitk" if split_k > 1 else "mma_ridge"
-
-    active_wgs = ((m + bm - 1) // bm) * ((n + bn - 1) // bn) * split_k
-    occ_ratio = min(1.0, float(active_wgs) / float(target_wgs))
-    occ_eff = max(0.05, min(1.0, float(active_wgs) / float(spec.num_cores)) * (0.85 + 0.15 * occ_ratio))
-    flops = 2.0 * m * n * k
-    total_bytes = elem_bytes * (m * k + n * k + m * n) + (0.0 if split_k <= 1 else float(split_k - 1) * float(m * n) * 8.0)
-    est_us = max((total_bytes / (spec.bw_gbs * occ_eff * 1e9)) * 1e6, (flops / (peak_tflops * occ_eff * 1e12)) * 1e6, 1e-3)
-    return RooflineSchedule(
-        kernel_family=family, bm=bm, bn=bn, bk=bk, split_k=split_k, split_kv=1, stages=stages,
-        k_padded=k_padded, est_tflops=round((flops / (est_us * 1e-6)) / 1e12, 2),
-        est_bw_gbs=round((total_bytes / (est_us * 1e-6)) / 1e9, 2), est_us=round(est_us, 3),
-        active_wgs=active_wgs, occupancy_ratio=round(occ_ratio, 4), atom_bpp=bpp,
-    )
-
-
-def solve_attention_roofline_schedule(
-    total_batch: int,
-    Q_len: int,
-    KV_len: int,
-    D: int,
-    *,
-    spec: HardwareRooflineSpec,
-    causal: bool = False,
-    window_size: int = 0,
-    atom: str = "block_split",
-) -> RooflineSchedule:
-    """Algebraic roofline & Split-KV occupancy solver for ALL attention ops."""
-    tb, q_len, kv_len, d = max(1, int(total_batch)), max(1, int(Q_len)), max(1, int(KV_len)), max(1, int(D))
-    elem_bytes, peak_tflops, _, bpp = _atom_roofline_params(atom, spec)
-    bq, bkv = 64, (64 if d <= 128 else 32)
-    base_wgs = tb * ((q_len + bq - 1) // bq)
-    eff_kv = min(kv_len, int(window_size)) if int(window_size) > 0 else kv_len
-    target_wgs = max(1, int(spec.target_waves) * int(spec.num_cores))
-
-    if base_wgs < target_wgs and eff_kv >= 512 and (q_len <= 256 or base_wgs < spec.num_cores):
-        split_kv = min(16, max(1, (target_wgs + base_wgs - 1) // max(1, base_wgs)), max(1, eff_kv // 128))
-        family = "fa4_splitkv" if split_kv > 1 else "fa4_streaming"
-    else:
-        split_kv, family = 1, "fa4_streaming"
-
-    active_wgs = base_wgs * split_kv
-    occ_ratio = min(1.0, float(active_wgs) / float(target_wgs))
-    occ_eff = max(0.05, min(1.0, float(active_wgs) / float(spec.num_cores)) * (0.85 + 0.15 * occ_ratio))
-    kv_work = eff_kv * 0.5 if (causal and q_len > 1) else float(eff_kv)
-    flops = 4.0 * tb * q_len * kv_work * d
-    total_bytes = 2.0 * tb * (q_len + eff_kv) * d * elem_bytes + (0.0 if split_kv <= 1 else float(tb * q_len * (d + 2) * 8 * split_kv))
-    est_us = max((total_bytes / (spec.bw_gbs * occ_eff * 1e9)) * 1e6, (flops / (peak_tflops * occ_eff * 1e12)) * 1e6, 1e-3)
-    return RooflineSchedule(
-        kernel_family=family, bm=bq, bn=bkv, bk=d, split_k=1, split_kv=split_kv, stages=2,
-        k_padded=((d + 63) // 64) * 64 if (d % 64) != 0 else d,
-        est_tflops=round((flops / (est_us * 1e-6)) / 1e12, 2),
-        est_bw_gbs=round((total_bytes / (est_us * 1e-6)) / 1e9, 2), est_us=round(est_us, 3),
-        active_wgs=active_wgs, occupancy_ratio=round(occ_ratio, 4), atom_bpp=bpp,
-    )
-
-
-class PassSolveRooflineSchedule:
-    """Single unified Roofline, Occupancy, & Split-Reduction IR Transform on ``MeshIRGraph``."""
-
-    def __init__(self, target: str = "sm120", gpu_cores: int = 0) -> None:
-        self.spec = resolve_roofline_spec(target, gpu_cores=gpu_cores)
-
-    @staticmethod
-    def _infer_atom(nd: IRNode) -> str:
-        from .codec_algebra import AtomId, CodecDescriptor
-
-        k = int(nd.kind)
-        if k in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH) and len(nd.u) > 3 and int(nd.u[3]) != 0:
-            cd = CodecDescriptor.from_legacy(int(nd.u[3]), int(nd.attrs.get("antithetic_depth_idx", 0)))
-            return {
-                AtomId.INT4_SYM: "int4_sym",
-                AtomId.INT8_SYM: "int8_sym",
-                AtomId.FP8_E4M3: "fp8_e4m3",
-                AtomId.FP4_E2M1: "nvfp4_e2m1",
-            }.get(cd.atom, "block_split")
-        if k == MG_OP_AIR_KERNEL:
-            for key, a_f, b_f in (
-                ("einsum_contract", "a_domain", "b_domain"),
-                ("dual_contract_act", "x_domain", "wg_domain"),
-                ("streaming_softmax", "q_domain", "k_domain"),
-            ):
-                if key in nd.attrs:
-                    obj = nd.attrs[key]
-                    da, db = getattr(obj, a_f, None), getattr(obj, b_f, None)
-                    if da is not None and db is not None:
-                        flav = da.mma_flavor(db)
-                        return "block_split" if flav in ("mixed_strata", "16@16_bf16") else flav
-        return "block_split"
-
-    @staticmethod
-    def _infer_mnk(nd: IRNode, graph: MeshIRGraph) -> tuple[int, int, int]:
-        m, n, k = (int(nd.u[i]) if len(nd.u) > i else 0 for i in range(3))
-        if m <= 0 or n <= 0 or k <= 0:
-            in0 = graph.values.get(nd.inputs[0]) if nd.inputs and nd.inputs[0] else None
-            in1 = graph.values.get(nd.inputs[1]) if len(nd.inputs) > 1 and nd.inputs[1] else None
-            out0 = graph.values.get(nd.outputs[0]) if nd.outputs and nd.outputs[0] else None
-            if m <= 0 and in0 is not None and in0.shape:
-                m = int(math.prod(in0.shape[:-1])) if len(in0.shape) >= 2 else int(in0.shape[0])
-            if k <= 0 and in0 is not None and in0.shape:
-                k = int(in0.shape[-1])
-            if n <= 0:
-                n = int(out0.shape[-1]) if (out0 is not None and out0.shape) else (int(in1.shape[0]) if (in1 is not None and in1.shape) else 1)
-        return max(1, m), max(1, n), max(1, k)
 
     def run(self, graph: MeshIRGraph) -> int:
+        PassSelectExecCodomain(node_arch=self.arch).run(graph)
+        PassTileAlgebraify(self.algebra).run(graph)
         scheduled = 0
         for nd in graph.nodes:
             k = int(nd.kind)
-            sched: RooflineSchedule | None = None
-            if k in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH, MG_OP_LINEAR_DX, MG_OP_LINEAR_DW, MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
-                m, n, kk = self._infer_mnk(nd, graph)
-                sched = solve_gemm_roofline_schedule(m, n, kk, spec=self.spec, atom=self._infer_atom(nd))
-            elif k == MG_OP_GATE_UP_ACT:
-                m, n, kk = self._infer_mnk(nd, graph)
-                sched = solve_gemm_roofline_schedule(m, 2 * n, kk, spec=self.spec, atom=self._infer_atom(nd))
-            elif k == MG_OP_AIR_KERNEL and "einsum_contract" in nd.attrs:
-                ec = nd.attrs["einsum_contract"]
-                sched = solve_gemm_roofline_schedule(max(1, int(ec.total_batch)) * max(1, int(ec.M)), int(ec.N), int(ec.K), spec=self.spec, atom=self._infer_atom(nd))
-            elif k == MG_OP_AIR_KERNEL and "dual_contract_act" in nd.attrs:
-                du = nd.attrs["dual_contract_act"]
-                sched = solve_gemm_roofline_schedule(int(du.M), 2 * int(du.N), int(du.K), spec=self.spec, atom=self._infer_atom(nd))
-            elif k == MG_OP_AIR_KERNEL and "streaming_softmax" in nd.attrs:
+            if k == MG_OP_AIR_KERNEL and "streaming_softmax" in nd.attrs:
                 sc = nd.attrs["streaming_softmax"]
-                sched = solve_attention_roofline_schedule(int(sc.total_batch), int(sc.Q_len), int(sc.KV_len), int(sc.D_k), spec=self.spec, causal=bool(sc.causal), window_size=int(sc.window_size), atom=self._infer_atom(nd))
-            elif k == MG_OP_KV_SDPA_DECODE:
-                sched = solve_attention_roofline_schedule(max(1, int(nd.u[0])) * max(1, int(nd.u[1])), max(1, int(nd.attrs.get("q_len", 1))), max(1, int(nd.u[4])), max(1, int(nd.u[3])), spec=self.spec, causal=True)
-            elif k == MG_OP_DRAFT_GATHER_GQA_FWD:
-                sched = solve_attention_roofline_schedule(max(1, int(nd.u[0])) * max(1, int(nd.u[2])), max(1, int(nd.u[1])), max(1, int(nd.u[5])), max(1, int(nd.u[4])), spec=self.spec, causal=True)
-
-            if sched is not None:
-                nd.attrs["roofline_schedule"] = sched
-                nd.attrs["split_k"] = sched.split_k
-                nd.attrs["split_kv"] = sched.split_kv
-                nd.attrs["k_padded"] = sched.k_padded
+                bq = 64
+                base_ctas = max(1, int(sc.total_batch)) * max(1, (int(sc.Q_len) + bq - 1) // bq)
+                eff_kv = min(int(sc.KV_len), int(sc.window_size)) if int(sc.window_size) > 0 else int(sc.KV_len)
+                skv = self._derive_split_k(self.arch, base_ctas=base_ctas, seq_len=eff_kv, tile_k=128, max_splits=16, target_waves=2) if (int(sc.Q_len) <= 256 or base_ctas < self.arch.total_cus) else 1
+                nd.attrs["split_kv"] = skv
+                nd.attrs["split_k"] = 1
+                nd.attrs["k_padded"] = ((int(sc.D_k) + 63) // 64) * 64 if (int(sc.D_k) % 64) != 0 else int(sc.D_k)
                 scheduled += 1
-        graph.pass_log.append(f"PassSolveRooflineSchedule(target={self.spec.name},scheduled={scheduled})")
+            elif k in (MG_OP_KV_SDPA_DECODE, MG_OP_DRAFT_GATHER_GQA_FWD):
+                tb = max(1, int(nd.u[0])) * max(1, int(nd.u[1] if k == MG_OP_KV_SDPA_DECODE else nd.u[2]))
+                seq_l = max(1, int(nd.u[4] if k == MG_OP_KV_SDPA_DECODE else nd.u[5]))
+                nd.attrs["split_kv"] = self._derive_split_k(self.arch, base_ctas=tb, seq_len=seq_l, tile_k=128, max_splits=16, target_waves=2)
+                scheduled += 1
+            elif "tile_factorization" in nd.attrs:
+                tf = nd.attrs["tile_factorization"]
+                ka = int(tf.get("k_aligned", 0))
+                mv = int(tf.get("m_valid", 1))
+                tm = max(1, int(tf.get("tile_m", 32)))
+                nt = max(1, int(tf.get("n_tiles_n", 1)))
+                nd.attrs["k_padded"] = ka
+                base_ctas = max(1, ((mv + tm - 1) // tm) * nt)
+                nd.attrs["split_k"] = self._derive_split_k(self.arch, base_ctas=base_ctas, seq_len=ka, tile_k=256, max_splits=16 if self.arch.backend == "cuda_sm120" else 4, target_waves=2)
+                nd.attrs["split_kv"] = 1
+                scheduled += 1
+        graph.pass_log.append(f"PassSolveHardwareSchedule(arch={self.arch.sku_id},scheduled={scheduled})")
         return scheduled
 
 
-class PassVerifyNoNaivePyTorchDtypes:
-    """Mandatory, non-bypassable post-lowering verification pass backed by
-    ``multi_dtype_guard.verify_no_naive_pytorch_dtype_emissions``."""
-
-    def __init__(self, *, context: str = "MeshIRGraph") -> None:
-        self.context = context
-
-    def run(self, graph: MeshIRGraph) -> int:
-        stats = _verify_no_naive_dtypes(ir_graph=graph, context=self.context)
-        graph.pass_log.append(
-            f"PassVerifyNoNaivePyTorchDtypes(checked={stats['checked_values']},certified={stats['multi_dtype_certified']})"
-        )
-        return int(stats["checked_values"])
+def _resolve_node_arch_for_schedule(
+    node_arch: str | NodeArch | None,
+    registry: tuple[AS5KernelSpec, ...],
+) -> NodeArch:
+    if isinstance(node_arch, NodeArch):
+        return node_arch
+    if registry is SM120_RTX5090_REGISTRY or any(
+        tok in str(node_arch or "").lower() for tok in ("rtx", "5090", "sm120", "blackwell", "cuda")
+    ):
+        return RTX_5090_NODE
+    if isinstance(node_arch, str) and node_arch.strip():
+        try:
+            return get_node_arch(node_arch)
+        except KeyError:
+            pass
+    return M5_ULTRA_NODE
 
 
 def run_numerics_ir_pipeline(
@@ -6603,8 +6664,6 @@ def run_numerics_ir_pipeline(
     enable_auto_residual_carry: bool = False,
 ) -> MeshIRGraph:
     """Run the complete two-transform typed numerics IR optimization pipeline."""
-    from .tile_algebra import tile_algebra_for_target
-
     # Stage 1: Front-end codec lowering & structural contraction fusion
     PassLowerCodecExpr().run(graph)
     PassAutoBlockSplitLinear(
@@ -6624,6 +6683,7 @@ def run_numerics_ir_pipeline(
     ).run(graph)
 
     # Middle dataflow passes operating ON the typed BlockSplit IR graph
+    PassFuseProducerPackDomain().run(graph)
     PassRewriteRecurrentCarry(enable_auto_residual_chains=enable_auto_residual_carry).run(graph)
     PassTypeRecurrentCodecs().run(graph)
     PassHoistOrthoBasisTransforms().run(graph)
@@ -6633,21 +6693,7 @@ def run_numerics_ir_pipeline(
     PassFuseSoftcapAndActivations().run(graph)
     PassCollapseAppendAndCopyBisim().run(graph)
     PassBridgeTypedBisimRewrites().run(graph)
-    PassSelectExecCodomain(node_arch=node_arch).run(graph)
-    eff_algebra = (
-        tile_algebra_for_target(registry)
-        if tile_algebra is None
-        else tile_algebra_for_target(tile_algebra)
-    )
-    PassTileAlgebraify(eff_algebra).run(graph)
-
-    # Unified Roofline, Occupancy, & Split-Reduction IR Schedule Transform
-    rf_target = (
-        "sm120"
-        if (registry is SM120_RTX5090_REGISTRY or any(t in str(node_arch or "").lower() for t in ("rtx", "5090", "sm120", "blackwell", "cuda")))
-        else (node_arch if isinstance(node_arch, NodeArch) else str(node_arch or "apple_m5_ultra"))
-    )
-    PassSolveRooflineSchedule(target=rf_target).run(graph)
+    PassSolveHardwareSchedule(node_arch=node_arch, registry=registry, tile_algebra=tile_algebra).run(graph)
 
     # Transform 2 (Late): Structural Typed-Domain Verification before backend codegen
     PassVerifyTypedDomains().run(graph)

@@ -75,10 +75,13 @@ class StratumSpec:
 class MixedTensorDomain:
     """Universal tensor domain covering uniform BF16/FP8/INT8/INT4/NVFP4 AND intra-tensor mixed strata.
 
-    All strata along the contracted axis accumulate directly into the same FP32
-    register tile before rescaling, softmax, or epilogue reprojection — zero HBM partial sums.
+    Isomorphic to ``codec_algebra.BlockSplitSum`` / ``CodecAtom``: carries exact channel permutation
+    ``perm_indices`` and logical unpadded width ``k_raw`` (zero-padded to ``k_pad`` inside ``pack_domain``).
+    All strata along the contracted axis accumulate directly into the same FP32 register tile.
     """
     strata: Tuple[StratumSpec, ...] = field(default_factory=tuple)
+    perm_indices: Tuple[int, ...] = ()
+    k_raw: int = 0
 
     @staticmethod
     def uniform(
@@ -89,20 +92,37 @@ class MixedTensorDomain:
         basis: str = "id",
         buf_slot: int = 0,
         scale_slot: int = -1,
+        perm_indices: Tuple[int, ...] = (),
+        k_raw: int = 0,
     ) -> "MixedTensorDomain":
+        ext = int(extent)
         return MixedTensorDomain(
             strata=(
                 StratumSpec(
                     col_start=0,
-                    col_extent=int(extent),
+                    col_extent=ext,
                     atom=atom,
                     scale_group=int(scale_group),
                     basis=basis,
                     buf_slot=int(buf_slot),
                     scale_slot=int(scale_slot),
                 ),
-            )
+            ),
+            perm_indices=tuple(int(i) for i in perm_indices),
+            k_raw=int(k_raw) if k_raw > 0 else ext,
         )
+
+    @property
+    def k_pad(self) -> int:
+        return sum(int(s.col_extent) for s in self.strata)
+
+    @property
+    def effective_k_raw(self) -> int:
+        return int(self.k_raw) if self.k_raw > 0 else self.k_pad
+
+    @property
+    def has_perm(self) -> bool:
+        return bool(self.perm_indices)
 
     @property
     def is_uniform(self) -> bool:
@@ -133,6 +153,76 @@ class MixedTensorDomain:
         if a == TensorAtom.NVFP4_E2M1 and b == TensorAtom.NVFP4_E2M1:
             return "4@4_nvfp4"
         return f"mixed_{a.name.lower()}_{b.name.lower()}"
+
+    def to_codec_expr(self) -> Any:
+        """Convert this ``MixedTensorDomain`` losslessly into a canonical ``CodecExpr``."""
+        from .codec_algebra import (
+            ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT8, ATOM_WIRE_BF16,
+            BlockSplitSum, BlockStratum, OrthoWrap,
+        )
+        from .codec_registry import RAD_FWHT64_BASIS
+
+        atom_map = {
+            TensorAtom.BF16: ATOM_WIRE_BF16,
+            TensorAtom.FP8_E4M3: ATOM_FP8_E4M3,
+            TensorAtom.INT8_SYM: ATOM_INT8,
+            TensorAtom.INT4_SYM: ATOM_INT4,
+            TensorAtom.NVFP4_E2M1: ATOM_FP4_E2M1,
+            TensorAtom.FP32: ATOM_FP32,
+        }
+
+        def _s_expr(s: StratumSpec) -> Any:
+            leaf = atom_map.get(s.atom, ATOM_WIRE_BF16)
+            return OrthoWrap(RAD_FWHT64_BASIS, leaf) if s.basis == "fwht64" else leaf
+
+        if not self.strata:
+            return ATOM_WIRE_BF16
+        if len(self.strata) == 1 and not self.perm_indices:
+            return _s_expr(self.strata[0])
+        return BlockSplitSum(
+            strata=tuple(BlockStratum(f"s{i}", int(s.col_extent), _s_expr(s)) for i, s in enumerate(self.strata)),
+            perm_indices=self.perm_indices,
+            k_total=self.k_pad,
+        )
+
+    @classmethod
+    def from_codec_expr(cls, expr: Any, k_total: int) -> "MixedTensorDomain":
+        """Project a ``CodecExpr`` (``CodecAtom``, ``OrthoWrap``, or ``BlockSplitSum``) into ``MixedTensorDomain``."""
+        from .codec_algebra import AtomKind, BlockSplitSum, CodecAtom, DiagonalGauge, OrthoWrap
+
+        kind_map = {
+            AtomKind.BF16: (TensorAtom.BF16, 0),
+            AtomKind.FP8_E4M3: (TensorAtom.FP8_E4M3, -1),
+            AtomKind.INT8: (TensorAtom.INT8_SYM, -1),
+            AtomKind.INT4: (TensorAtom.INT4_SYM, -1),
+            AtomKind.FP4_E2M1: (TensorAtom.NVFP4_E2M1, 16),
+            AtomKind.FP32: (TensorAtom.FP32, 0),
+        }
+
+        def _unwrap(e: Any) -> Tuple[TensorAtom, int, str]:
+            basis = "id"
+            cur = e
+            while isinstance(cur, (DiagonalGauge, OrthoWrap)):
+                if isinstance(cur, OrthoWrap) and cur.basis.is_hadamard:
+                    basis = "fwht64"
+                cur = cur.inner
+            if isinstance(cur, CodecAtom) and cur.kind in kind_map:
+                at, sg = kind_map[cur.kind]
+                return at, sg, basis
+            return TensorAtom.BF16, 0, basis
+
+        if isinstance(expr, BlockSplitSum):
+            specs: List[StratumSpec] = []
+            col = 0
+            for idx, bs in enumerate(expr.strata):
+                if bs.width <= 0:
+                    continue
+                at, sg, bas = _unwrap(bs.codec)
+                specs.append(StratumSpec(col, int(bs.width), at, sg, bas, buf_slot=idx, scale_slot=2 if idx > 0 else -1))
+                col += int(bs.width)
+            return cls(tuple(specs), perm_indices=tuple(int(i) for i in expr.perm_indices), k_raw=int(k_total))
+        at, sg, bas = _unwrap(expr)
+        return cls.uniform(int(k_total), at, scale_group=sg, basis=bas)
 
 
 @dataclass(frozen=True)
@@ -168,12 +258,116 @@ class StreamingSoftmaxSchedule:
         return 1.4426950408889634
 
 
-def _zipf_channel_energies(k_total: int, channel_norms: Optional[Sequence[float]] = None) -> List[float]:
-    if channel_norms is not None and len(channel_norms) == k_total:
-        e = [float(v) * float(v) for v in channel_norms]
-    else:
-        e = [10.0 / ((i + 1) ** 1.15) for i in range(k_total)]
-    return sorted(e, reverse=True)
+_ATOM_BPE: Dict[TensorAtom, float] = {
+    TensorAtom.BF16: 16.0,
+    TensorAtom.FP8_E4M3: 8.25,
+    TensorAtom.INT8_SYM: 8.25,
+    TensorAtom.INT4_SYM: 4.25,
+    TensorAtom.NVFP4_E2M1: 4.5,
+    TensorAtom.FP32: 32.0,
+}
+
+
+def _resolve_node_arch(target: str, abi_version: int, node_arch: Any = None) -> Any:
+    """Resolve ``NodeArch`` from ``hardware_model.py`` (single source of physical hardware truth)."""
+    from .hardware_model import M4_PRO_NODE, M5_ULTRA_NODE, NodeArch, RTX_5090_NODE, get_node_arch
+
+    if isinstance(node_arch, NodeArch):
+        return node_arch
+    if isinstance(node_arch, str) and node_arch.strip():
+        try:
+            return get_node_arch(node_arch)
+        except KeyError:
+            pass
+    if target == "sm120_sass":
+        return RTX_5090_NODE
+    return M4_PRO_NODE if int(abi_version) < 2 else M5_ULTRA_NODE
+
+
+def _stratum_hw_operand(atom_a: TensorAtom, atom_b: TensorAtom) -> Any:
+    from .hardware_model import HwOperand
+
+    if atom_a == TensorAtom.NVFP4_E2M1 and atom_b == TensorAtom.NVFP4_E2M1:
+        return HwOperand.FP4
+    if atom_a == TensorAtom.FP8_E4M3 and atom_b == TensorAtom.FP8_E4M3:
+        return HwOperand.FP8
+    if atom_a in (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM) and atom_b in (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM):
+        return HwOperand.I8
+    return HwOperand.BF16
+
+
+def _estimate_fused_gemm_us(
+    node: Any,
+    M: int,
+    N: int,
+    a_dom: MixedTensorDomain,
+    b_dom: MixedTensorDomain,
+    *,
+    dynamic_b: bool = False,
+) -> float:
+    """Pure ``NodeArch`` roofline latency (us) for a single fused multi-stratum contraction + dynamic pack."""
+    eff_bw = max(node.total_dram_bw_gbs * node.mem_bw_efficiency, 1.0)
+    alu_tf = max(node.alu_f32_tflops, 0.1)
+    t_body = 0.0
+    for sa, sb in zip(a_dom.strata, b_dom.strata):
+        ks = int(sa.col_extent)
+        if ks <= 0:
+            continue
+        op = _stratum_hw_operand(sa.atom, sb.atom)
+        mma = node.primary_cu.mma_for(op)
+        bpe_a, bpe_b = _ATOM_BPE[sa.atom], _ATOM_BPE[sb.atom]
+        mem_bytes = (float(M) * bpe_a + float(N) * bpe_b) * float(ks) / 8.0
+        t_mem = (mem_bytes / (eff_bw * 1e9)) * 1e6
+        if mma is not None:
+            m_pad = ((M + mma.tile_m - 1) // mma.tile_m) * mma.tile_m
+            flops = 2.0 * float(m_pad) * float(N) * float(ks)
+            t_mma = (flops / (max(node.mma_tflops(op), 0.1) * 1e12)) * 1e6
+        else:
+            # No native hardware MMA for this operand on this SKU (e.g. M4 Pro INT8) -> ALU path.
+            flops = 2.0 * float(M) * float(N) * float(ks)
+            t_mma = (flops / (alu_tf * 1e12)) * 1e6
+        # In-register 4-bit->8-bit unpack ALU overhead on Apple NAX (zero on SM120 native FP4)
+        unpack_ops = 1.5 if (sb.atom == TensorAtom.INT4_SYM and mma is not None) else 0.0
+        t_unpack = (float(N) * float(ks) * unpack_ops / (alu_tf * 1e12)) * 1e6 if unpack_ops > 0.0 else 0.0
+        t_body += max(t_mem, t_mma, t_unpack)
+    # Output write + dynamic activation pack (static weights fold at compile time -> 0 us)
+    o_bytes = float(M) * float(N) * 2.0
+    t_out = (o_bytes / (eff_bw * 1e9)) * 1e6
+    t_pack = 0.0
+    if not a_dom.is_uniform_bf16 or a_dom.has_perm or a_dom.k_pad != a_dom.effective_k_raw:
+        a_out_bpe = sum(int(s.col_extent) * _ATOM_BPE[s.atom] for s in a_dom.strata) / max(1, a_dom.k_pad)
+        pack_rows = float(M + (N if dynamic_b else 0))
+        pack_bytes = pack_rows * float(a_dom.k_pad) * (16.0 + a_out_bpe) / 8.0
+        t_pack = node.launch_alpha_us + (pack_bytes / (eff_bw * 1e9)) * 1e6
+    # Small multi-stratum register-transition overhead (no HBM roundtrip)
+    t_strata = 0.35 * max(0, len(a_dom.strata) - 1)
+    return node.launch_alpha_us + t_body + t_out + t_pack + t_strata
+
+
+def _eval_domain_snr(dom: MixedTensorDomain, raw_energies: Sequence[float]) -> float:
+    """Evaluate exact ``CodecExpr`` composite SNR (dB) via ``codec_algebra.evaluate_operator_moments``."""
+    from .codec_algebra import evaluate_operator_moments
+
+    expr = dom.to_codec_expr()
+    e_use = raw_energies[: len(dom.perm_indices)] if dom.perm_indices else raw_energies
+    return float(evaluate_operator_moments(expr, channel_energies=e_use).snr_db)
+
+
+def _compute_outlier_perm(
+    raw_energies: Sequence[float],
+    k_hp: int,
+    has_real_norms: bool,
+) -> Tuple[int, ...]:
+    """Return descending-energy channel permutation when real outliers sit outside the leading prefix."""
+    k_raw = len(raw_energies)
+    if not has_real_norms or k_hp <= 0 or k_hp >= k_raw:
+        return ()
+    order = sorted(range(k_raw), key=lambda i: (-raw_energies[i], i))
+    e_id = sum(raw_energies[:k_hp])
+    e_perm = sum(raw_energies[i] for i in order[:k_hp])
+    if e_perm > e_id * 1.05 + 1e-12:
+        return tuple(order)
+    return ()
 
 
 def solve_optimal_gemm_domains(
@@ -188,104 +382,138 @@ def solve_optimal_gemm_domains(
     can_mixed: bool = True,
     can_i8: bool = True,
     can_fp8: bool = True,
+    node_arch: Any = None,
 ) -> Tuple[MixedTensorDomain, MixedTensorDomain, float, float]:
-    """Solve the Pareto-optimal intra-tensor BlockSplit ``(a_domain, b_domain)`` for ANY contraction.
+    """Unified ``CodecExpr`` + ``NodeArch`` Pareto solver for ANY contraction.
 
-    Returns ``(a_domain, b_domain, predicted_snr_db, rel_cost)`` minimizing hardware execution time
-    subject to Zipf/channel-energy composite ``SNR >= min_snr_db``. Uniform BF16 is ONLY returned
-    when the Pareto solver proves it is the fastest feasible composition for the requested SNR bound.
+    Returns ``(a_domain, b_domain, predicted_snr_db, rel_cost)`` minimizing physical ``NodeArch``
+    roofline latency subject to ``CodecExpr`` composite ``SNR >= min_snr_db`` using real per-channel
+    weight energy norms (and computing exact ``perm_indices`` + ``K_raw -> K_pad`` alignment).
     """
-    kt = int(K)
-    energies = _zipf_channel_energies(kt, channel_norms)
-    tot_e = max(sum(energies), 1e-12)
-    pref = [0.0] * (kt + 1)
-    for i, ev in enumerate(energies):
-        pref[i + 1] = pref[i] + ev
-
-    eps_bf16 = 10.0 ** (-53.6 / 10.0)
-    eps_i8 = 10.0 ** (-44.0 / 10.0)
-    eps_fp8 = 10.0 ** (-35.0 / 10.0)
-    eps_fp4 = 10.0 ** (-26.5 / 10.0)
-    eps_i4 = 10.0 ** (-18.5 / 10.0)
-
-    def _comp_snr(k_hi: int, eps_hi: float, k_lo: int, eps_lo: float) -> float:
-        e_hi = pref[k_hi]
-        e_lo = tot_e - e_hi
-        noise = e_hi * eps_hi + e_lo * eps_lo
-        return 10.0 * math.log10(tot_e / max(noise, 1e-30))
-
-    cands: List[Tuple[float, float, MixedTensorDomain, MixedTensorDomain]] = []
-
-    if target == "sm120_sass":
-        # Candidate 1: Every [BF16_hi + 4@4 NVFP4_lo] BlockSplit (including pure 4@4 NVFP4 and pure 16@16 BF16!)
-        # Calibrated to live RTX 5090 sm_120a OMMA.SF.16864 vs HMMA.16816 throughput.
-        if can_mixed and kt >= 64 and (kt % 64) == 0:
-            step = 64 if kt <= 512 else 256
-            hp_grid = sorted(set([0, 64, 128, 256, 512, kt] + list(range(0, kt + 1, step))))
-            for k_hp in hp_grid:
-                if k_hp > kt or ((kt - k_hp) % 64) != 0:
-                    continue
-                k_fp4 = kt - k_hp
-                snr = _comp_snr(k_hp, eps_bf16, k_fp4, eps_fp4)
-                # Relative cost per K element: NVFP4 = 0.56, BF16 = 1.00 (+0.03 split overhead if 2 strata)
-                rel = (k_hp * 1.0 + k_fp4 * 0.56) / max(kt, 1) + (0.03 if (k_hp > 0 and k_fp4 > 0) else 0.0)
-                if k_hp == 0:
-                    dom = MixedTensorDomain.uniform(kt, TensorAtom.NVFP4_E2M1, scale_group=16)
-                elif k_fp4 == 0:
-                    dom = MixedTensorDomain.uniform(kt, TensorAtom.BF16)
-                else:
-                    dom = MixedTensorDomain((
-                        StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
-                        StratumSpec(k_hp, k_fp4, TensorAtom.NVFP4_E2M1, scale_group=16, buf_slot=1, scale_slot=2),
-                    ))
-                cands.append((rel, snr, dom, dom))
-        # Candidate 2: Pure 8@8 FP8 (QMMA.16832 via sm120_einsum_gemm_fp8_e4m3)
-        if can_fp8 and kt >= 32 and (kt % 32) == 0:
-            d_fp8 = MixedTensorDomain.uniform(kt, TensorAtom.FP8_E4M3)
-            cands.append((0.64, _comp_snr(0, eps_bf16, kt, eps_fp8), d_fp8, d_fp8))
-        # Candidate 3: Pure 16@16 BF16 (full-precision reference stratum at 53.6 dB)
-        d_bf = MixedTensorDomain.uniform(kt, TensorAtom.BF16)
-        cands.append((1.00, 53.6, d_bf, d_bf))
+    node = _resolve_node_arch(target, abi_version, node_arch)
+    k_raw = int(K)
+    k_pad = ((k_raw + 63) // 64) * 64 if k_raw > 0 else 64
+    has_real = channel_norms is not None and len(channel_norms) == k_raw
+    if has_real:
+        raw_e = [float(v) * float(v) for v in channel_norms] + [0.0] * (k_pad - k_raw)
     else:
-        # Apple AIR (M5 Ultra ABI v2: BF16=80 T/s, Mixed[BF16+8@8 INT8]=98.7 T/s, Mixed[BF16+8@4 INT4]=104.6 T/s;
-        # M4 Pro ABI v1: BF16 NAX faster than i8 scatter on large compute-bound tiles, i8 faster on BW-bound)
-        if (can_mixed or can_i8) and kt >= 64 and (kt % 64) == 0:
-            step = 64 if kt <= 512 else 256
-            hp_grid = sorted(set([0, 64, 128, 256, 512, kt] + list(range(0, kt + 1, step))))
+        raw_e = [1.0] * k_raw + [0.0] * (k_pad - k_raw)
+
+    d_bf = MixedTensorDomain.uniform(k_raw, TensorAtom.BF16, k_raw=k_raw)
+    bf_us = max(_estimate_fused_gemm_us(node, M, N, d_bf, d_bf), 1e-6)
+    cands: List[Tuple[float, float, MixedTensorDomain, MixedTensorDomain]] = [(1.0, _eval_domain_snr(d_bf, raw_e[:k_raw]), d_bf, d_bf)]
+
+    step = 64 if k_pad <= 512 else 256
+    hp_grid = sorted(set([0, 64, 128, 256, 512, k_pad] + list(range(0, k_pad + 1, step))))
+
+    if node.backend == "cuda_sm120":
+        if can_mixed and k_pad >= 64:
             for k_hp in hp_grid:
-                if k_hp > kt or ((kt - k_hp) % 64) != 0:
+                if k_hp > k_pad or ((k_pad - k_hp) % 64) != 0:
                     continue
-                k_q = kt - k_hp
-                snr8 = _comp_snr(k_hp, eps_bf16, k_q, eps_i8)
-                q8_cost = 0.81 if abi_version >= 2 else (0.72 if M <= 64 else 1.25)
-                rel8 = (k_hp * 1.0 + k_q * q8_cost) / max(kt, 1) + (0.04 if (k_hp > 0 and k_q > 0) else 0.0)
+                k_fp4 = k_pad - k_hp
+                if k_fp4 == 0:
+                    continue
+                perm = _compute_outlier_perm(raw_e[:k_raw], min(k_hp, k_raw), has_real)
+                if k_hp == 0:
+                    dom = MixedTensorDomain.uniform(k_pad, TensorAtom.NVFP4_E2M1, scale_group=16, perm_indices=perm, k_raw=k_raw)
+                else:
+                    dom = MixedTensorDomain(
+                        strata=(
+                            StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
+                            StratumSpec(k_hp, k_fp4, TensorAtom.NVFP4_E2M1, scale_group=16, buf_slot=1, scale_slot=2),
+                        ),
+                        perm_indices=perm,
+                        k_raw=k_raw,
+                    )
+                snr = _eval_domain_snr(dom, raw_e)
+                rel = _estimate_fused_gemm_us(node, M, N, dom, dom) / bf_us
+                cands.append((rel, snr, dom, dom))
+        if can_fp8 and k_pad >= 32:
+            k_fp8 = ((k_raw + 31) // 32) * 32
+            d_fp8 = MixedTensorDomain.uniform(k_fp8, TensorAtom.FP8_E4M3, scale_group=-1, k_raw=k_raw)
+            cands.append((_estimate_fused_gemm_us(node, M, N, d_fp8, d_fp8) / bf_us, _eval_domain_snr(d_fp8, raw_e[:k_raw]), d_fp8, d_fp8))
+    else:
+        from .hardware_model import HwOperand
+
+        has_nax_i8 = node.primary_cu.mma_for(HwOperand.I8) is not None
+        if (can_mixed or can_i8) and k_pad >= 64:
+            for k_hp in hp_grid:
+                if k_hp > k_pad or ((k_pad - k_hp) % 64) != 0:
+                    continue
+                k_q = k_pad - k_hp
+                if k_q == 0:
+                    continue
+                perm = _compute_outlier_perm(raw_e[:k_raw], min(k_hp, k_raw), has_real)
                 if k_hp == 0 and can_i8:
-                    d8 = MixedTensorDomain.uniform(kt, TensorAtom.INT8_SYM)
-                    cands.append((rel8, snr8, d8, d8))
-                elif k_q > 0 and k_hp > 0 and can_mixed and abi_version >= 2:
-                    d_a = MixedTensorDomain((
-                        StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
-                        StratumSpec(k_hp, k_q, TensorAtom.INT8_SYM, buf_slot=1, scale_slot=2),
-                    ))
-                    cands.append((rel8, snr8, d_a, d_a))
-                if can_mixed and abi_version >= 2 and k_q > 0 and k_hp > 0:
-                    snr4 = _comp_snr(k_hp, eps_bf16, k_q, eps_i4)
-                    rel4 = (k_hp * 1.0 + k_q * 0.64) / max(kt, 1) + 0.03
-                    d_a4 = MixedTensorDomain((
-                        StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
-                        StratumSpec(k_hp, k_q, TensorAtom.INT8_SYM, buf_slot=1, scale_slot=2),
-                    ))
-                    d_b4 = MixedTensorDomain((
-                        StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
-                        StratumSpec(k_hp, k_q, TensorAtom.INT4_SYM, buf_slot=1, scale_slot=2),
-                    ))
-                    cands.append((rel4, snr4, d_a4, d_b4))
-        d_bf = MixedTensorDomain.uniform(kt, TensorAtom.BF16)
-        cands.append((1.00, 53.6, d_bf, d_bf))
+                    d8 = MixedTensorDomain.uniform(k_pad, TensorAtom.INT8_SYM, scale_group=-1, k_raw=k_raw)
+                    cands.append((_estimate_fused_gemm_us(node, M, N, d8, d8) / bf_us, _eval_domain_snr(d8, raw_e), d8, d8))
+                elif k_hp > 0 and can_mixed and has_nax_i8:
+                    d_a8 = MixedTensorDomain(
+                        strata=(
+                            StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
+                            StratumSpec(k_hp, k_q, TensorAtom.INT8_SYM, scale_group=-1, buf_slot=1, scale_slot=2),
+                        ),
+                        perm_indices=perm,
+                        k_raw=k_raw,
+                    )
+                    cands.append((_estimate_fused_gemm_us(node, M, N, d_a8, d_a8) / bf_us, _eval_domain_snr(d_a8, raw_e), d_a8, d_a8))
+                    d_b4 = MixedTensorDomain(
+                        strata=(
+                            StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
+                            StratumSpec(k_hp, k_q, TensorAtom.INT4_SYM, scale_group=-1, buf_slot=1, scale_slot=2),
+                        ),
+                        perm_indices=perm,
+                        k_raw=k_raw,
+                    )
+                    cands.append((_estimate_fused_gemm_us(node, M, N, d_a8, d_b4) / bf_us, _eval_domain_snr(d_b4, raw_e), d_a8, d_b4))
 
     feasible = [c for c in cands if c[1] >= float(min_snr_db)]
     best = min(feasible, key=lambda c: (c[0], -c[1])) if feasible else max(cands, key=lambda c: c[1])
     return best[2], best[3], best[1], best[0]
+
+
+def _estimate_attention_us(
+    node: Any,
+    sc: "StreamingSoftmaxContract",
+    q_dom: MixedTensorDomain,
+    k_dom: MixedTensorDomain,
+    v_dom: MixedTensorDomain,
+) -> float:
+    """Pure ``NodeArch`` roofline latency (us) for online-monoid FlashAttention ``Q@K^T -> softmax -> P@V``."""
+    B = max(1, int(sc.total_batch))
+    Q, KV, Dk, Dv = int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.D_v)
+    c_mult = 0.5 if (sc.causal and Q == KV) else 1.0
+    eff_bw = max(node.total_dram_bw_gbs * node.mem_bw_efficiency, 1.0)
+    alu_tf = max(node.alu_f32_tflops, 0.1)
+
+    # Attention MMA duty cycle (~0.55 due to interleaved softmax SFU, rescale, and tile sync)
+    attn_mma_eff = 0.55
+    t_qk = 0.0
+    for sq, sk in zip(q_dom.strata, k_dom.strata):
+        op = _stratum_hw_operand(sq.atom, sk.atom)
+        flops = 2.0 * B * Q * KV * int(sq.col_extent) * c_mult
+        tf = (node.mma_tflops(op) * attn_mma_eff) if (node.primary_cu.mma_for(op) is not None) else alu_tf
+        t_qk += (flops / (max(tf, 0.1) * 1e12)) * 1e6
+
+    pv_op = _stratum_hw_operand(v_dom.primary_atom, v_dom.primary_atom)
+    pv_flops = 2.0 * B * Q * KV * Dv * c_mult
+    pv_tf = (node.mma_tflops(pv_op) * attn_mma_eff) if (node.primary_cu.mma_for(pv_op) is not None) else alu_tf
+    t_pv = (pv_flops / (max(pv_tf, 0.1) * 1e12)) * 1e6
+
+    q_bpe = sum(int(s.col_extent) * _ATOM_BPE[s.atom] for s in q_dom.strata) / max(1, Dk)
+    k_bpe = sum(int(s.col_extent) * _ATOM_BPE[s.atom] for s in k_dom.strata) / max(1, Dk)
+    v_bpe = _ATOM_BPE[v_dom.primary_atom]
+    hbm_bytes = B * (Q * Dk * q_bpe + KV * Dk * k_bpe + KV * Dv * v_bpe + Q * Dv * 16.0) / 8.0
+    t_mem = (hbm_bytes / (eff_bw * 1e9)) * 1e6
+
+    # Dynamic Q/K/(V) pack cost (reads BF16, writes packed bytes)
+    t_pack = 0.0
+    if not q_dom.is_uniform_bf16:
+        t_pack += node.launch_alpha_us + (B * (Q + KV) * Dk * (16.0 + q_bpe) / 8.0) / (eff_bw * 1e9) * 1e6
+    if not v_dom.is_uniform_bf16:
+        t_pack += node.launch_alpha_us + (B * KV * Dv * (16.0 + v_bpe) / 8.0) / (eff_bw * 1e9) * 1e6
+    return node.launch_alpha_us + max(t_mem, t_qk + t_pv) + t_pack
 
 
 def solve_optimal_attention_domains(
@@ -295,50 +523,49 @@ def solve_optimal_attention_domains(
     abi_version: int = 2,
     min_snr_db: float = 28.0,
     channel_norms: Optional[Sequence[float]] = None,
+    node_arch: Any = None,
 ) -> Tuple[MixedTensorDomain, MixedTensorDomain, MixedTensorDomain, float, float]:
-    """Solve the Pareto-optimal BlockSplit ``(q_domain, k_domain, v_domain)`` for ANY
-    ``StreamingSoftmaxContract``, calibrated to live SM120 SASS & Apple AIR measurements."""
+    """Unified ``CodecExpr`` + ``NodeArch`` Pareto solver for ANY ``StreamingSoftmaxContract``."""
+    from .hardware_model import HwOperand
+
+    node = _resolve_node_arch(target, abi_version, node_arch)
     dk, dv = int(sc.D_k), int(sc.D_v)
+    has_real = channel_norms is not None and len(channel_norms) == dk
+    raw_e = [float(v) * float(v) for v in channel_norms] if has_real else [1.0] * dk
     d_bf_k = MixedTensorDomain.uniform(dk, TensorAtom.BF16)
     d_bf_v = MixedTensorDomain.uniform(dv, TensorAtom.BF16)
-    cands: List[Tuple[float, float, MixedTensorDomain, MixedTensorDomain, MixedTensorDomain]] = []
+    bf_us = max(_estimate_attention_us(node, sc, d_bf_k, d_bf_k, d_bf_v), 1e-6)
+    bf_snr = _eval_domain_snr(d_bf_k, raw_e)
+    cands: List[Tuple[float, float, MixedTensorDomain, MixedTensorDomain, MixedTensorDomain]] = [
+        (1.0, bf_snr, d_bf_k, d_bf_k, d_bf_v)
+    ]
 
-    if target == "sm120_sass":
-        # Live RTX 5090 sm_120a measured throughput & SNR:
-        #  - Full 8@8 FP8 (QMMA both Q@K^T and P@V): 338 T/s (rel 0.61), 28.5 dB
-        #  - Literal 4@4 NVFP4 (OMMA.SF.16864):     285 T/s (rel 0.72), 30.3 dB
-        #  - Literal 8@8 INT8 (IMMA.16832):         237 T/s (rel 0.87), 49.0 dB
-        #  - Mixed [BF16:64 + 4@4 NVFP4:64]:        206 T/s (rel 0.99), Zipf-weighted ~36.5 dB
-        #  - TMA 4D 16@16 BF16 (HMMA.16816):        207 T/s (rel 1.00), 53.6 dB
-        if dk == 128 and dv == 128 and sc.softcap == 0.0 and sc.window_size == 0 and not sc.save_lse:
-            d_fp8 = MixedTensorDomain.uniform(dk, TensorAtom.FP8_E4M3)
-            cands.append((0.61, 28.5, d_fp8, d_fp8, d_fp8))
-            d_fp4 = MixedTensorDomain.uniform(dk, TensorAtom.NVFP4_E2M1, scale_group=16)
-            cands.append((0.72, 30.3, d_fp4, d_fp4, d_bf_v))
-            d_i8 = MixedTensorDomain.uniform(dk, TensorAtom.INT8_SYM)
-            cands.append((0.87, 49.0, d_i8, d_i8, d_bf_v))
-            # Intra-tensor mixed [BF16:64 + 4@4 NVFP4:64]
-            energies = _zipf_channel_energies(dk, channel_norms)
-            tot_e = max(sum(energies), 1e-12)
-            e_hi = sum(energies[:64])
-            e_lo = tot_e - e_hi
-            mx_snr = 10.0 * math.log10(tot_e / max(e_hi * (10.0 ** -5.36) + e_lo * (10.0 ** -3.03), 1e-30))
-            d_mx = MixedTensorDomain((
+    def _pair_snr(qd: MixedTensorDomain, vd: MixedTensorDomain) -> float:
+        e_qk = 10.0 ** (-_eval_domain_snr(qd, raw_e) / 10.0)
+        e_pv = 10.0 ** (-_eval_domain_snr(vd, [1.0] * dv) / 10.0)
+        return round(10.0 * math.log10(1.0 / max(e_qk + e_pv, 1e-30)), 2)
+
+    can_typed = dk == 128 and dv == 128 and sc.softcap == 0.0 and sc.window_size == 0 and not sc.save_lse
+    if can_typed and node.backend == "cuda_sm120":
+        d_fp8 = MixedTensorDomain.uniform(dk, TensorAtom.FP8_E4M3, scale_group=-1)
+        cands.append((_estimate_attention_us(node, sc, d_fp8, d_fp8, d_fp8) / bf_us, _pair_snr(d_fp8, d_fp8), d_fp8, d_fp8, d_fp8))
+        cands.append((_estimate_attention_us(node, sc, d_fp8, d_fp8, d_bf_v) / bf_us, _pair_snr(d_fp8, d_bf_v), d_fp8, d_fp8, d_bf_v))
+        d_fp4 = MixedTensorDomain.uniform(dk, TensorAtom.NVFP4_E2M1, scale_group=16)
+        cands.append((_estimate_attention_us(node, sc, d_fp4, d_fp4, d_bf_v) / bf_us, _pair_snr(d_fp4, d_bf_v), d_fp4, d_fp4, d_bf_v))
+        d_i8 = MixedTensorDomain.uniform(dk, TensorAtom.INT8_SYM, scale_group=-1)
+        cands.append((_estimate_attention_us(node, sc, d_i8, d_i8, d_bf_v) / bf_us, _pair_snr(d_i8, d_bf_v), d_i8, d_i8, d_bf_v))
+        d_mx = MixedTensorDomain(
+            strata=(
                 StratumSpec(0, 64, TensorAtom.BF16, buf_slot=0),
                 StratumSpec(64, 64, TensorAtom.NVFP4_E2M1, scale_group=16, buf_slot=1, scale_slot=2),
-            ))
-            cands.append((0.99, mx_snr, d_mx, d_mx, d_bf_v))
-        cands.append((1.00, 53.6, d_bf_k, d_bf_k, d_bf_v))
-    else:
-        # Live Apple M5 Ultra (ABI v2) & M4 Pro (ABI v1) measured throughput & SNR:
-        #  - M5 Ultra literal 8@8 INT8 (dv_i8_dv_i8_i32_v2 + TG-SRAM): 65.4-79.0 T/s (rel 0.96), 49.8 dB
-        #  - M5 Ultra 16@16 BF16 (dv_b16_dv_b16_f32_v2 + alpha_skip): 63.9-75.5 T/s (rel 1.00), 52.7 dB
-        #  - M4 Pro (ABI v1): BF16 5.47 T/s (rel 1.00) vs INT8 1.70 T/s (rel 3.20)
-        if dk == 128 and dv == 128 and sc.softcap == 0.0 and sc.window_size == 0 and not sc.save_lse:
-            d_i8 = MixedTensorDomain.uniform(dk, TensorAtom.INT8_SYM)
-            i8_cost = 0.96 if abi_version >= 2 else 3.20
-            cands.append((i8_cost, 49.8, d_i8, d_i8, d_bf_v))
-        cands.append((1.00, 52.7, d_bf_k, d_bf_k, d_bf_v))
+            ),
+            perm_indices=_compute_outlier_perm(raw_e, 64, has_real),
+            k_raw=dk,
+        )
+        cands.append((_estimate_attention_us(node, sc, d_mx, d_mx, d_bf_v) / bf_us, _pair_snr(d_mx, d_bf_v), d_mx, d_mx, d_bf_v))
+    elif can_typed and (node.primary_cu.mma_for(HwOperand.I8) is not None):
+        d_i8 = MixedTensorDomain.uniform(dk, TensorAtom.INT8_SYM, scale_group=-1)
+        cands.append((_estimate_attention_us(node, sc, d_i8, d_i8, d_bf_v) / bf_us, _pair_snr(d_i8, d_bf_v), d_i8, d_i8, d_bf_v))
 
     feasible = [c for c in cands if c[1] >= float(min_snr_db)]
     best = min(feasible, key=lambda c: (c[0], -c[1])) if feasible else max(cands, key=lambda c: c[1])

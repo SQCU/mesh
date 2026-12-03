@@ -14,9 +14,7 @@ Consumes the 4 generalized IR contracts from ``einsum_ir.py``:
                                      global grad-norm clip, Polyak EMA)
 
 Strictly canonical library dtypes only (BF16, FP8_E4M3 with DYNAMIC_PO2_GAUGE, INT8_SYM,
-NVFP4_E2M1, FP32). ``CompiledSM120MeshGraph`` backs emitted buffers/outputs with packed
-non-naive byte slabs / ``MultiDtypePackedBuffer`` descriptors and enforces the mandatory
-``verify_no_naive_pytorch_dtype_emissions`` hard-crash gate.
+NVFP4_E2M1, FP32), verified structurally by ``PassVerifyTypedDomains``.
 """
 
 from __future__ import annotations
@@ -47,11 +45,6 @@ from .einsum_ir import (
     TensorAtom,
     select_streaming_softmax_schedule,
     validate_library_compute_atom,
-)
-from .multi_dtype_guard import (
-    MultiDtypePackedBuffer,
-    StratumBufferSpec,
-    verify_no_naive_pytorch_dtype_emissions,
 )
 
 # Canonical IR opcodes, dtypes, and Native Whole-Graph Executor OpKinds (1..21 match sm120_graph_exec.cu)
@@ -1652,36 +1645,6 @@ def _append_fa4_aux_strides(aux_i64: list[int], sc: StreamingSoftmaxContract, *,
     return aoff
 
 
-def _build_certified_slot_descriptor(name: str, sid: int, nbytes: int, val: Any, folded_tensor: Optional[torch.Tensor] = None) -> Any:
-    """Build a packed non-naive buffer descriptor or ``MultiDtypePackedBuffer`` for a compiled SM120 slot."""
-    dom = getattr(val, "block_split_domain", None) or getattr(val, "mixed_domain", None)
-    strata = getattr(dom, "strata", None) if dom is not None else None
-    if strata:
-        non_bf16 = [s for s in strata if getattr(s, "atom", None) not in (None, TensorAtom.BF16)]
-        if len(non_bf16) == len(strata):
-            specs = tuple(
-                StratumBufferSpec(
-                    name=f"{name}_s{i}", atom=s.atom.name, col_start=int(s.col_start), col_extent=int(s.col_extent),
-                    data=folded_tensor if (folded_tensor is not None and folded_tensor.dtype == torch.uint8) else {"slot": sid, "nbytes": int(nbytes), "dtype": "uint8"},
-                    scale_group=max(1, int(getattr(s, "scale_group", 0) or 32)),
-                    basis=str(getattr(s, "basis", "id") or "id"),
-                )
-                for i, s in enumerate(strata)
-            )
-            sh = tuple(int(d) for d in (getattr(val, "shape", ()) or ()))
-            return MultiDtypePackedBuffer(name=name, logical_shape=sh, strata=specs, codec_label=f"sm120_slot_{sid}")
-    if folded_tensor is not None and folded_tensor.dtype in (torch.uint8, torch.int8, torch.int32, torch.int64):
-        return folded_tensor
-    if val is not None:
-        mg_dt = int(getattr(val, "mg_dtype", MG_DTYPE_U32))
-        if mg_dt == MG_DTYPE_I32:
-            return {"name": name, "slot": sid, "nbytes": int(nbytes), "role": "index", "dtype": "int32"}
-        sh = tuple(int(d) for d in (getattr(val, "shape", ()) or ()))
-        if mg_dt == MG_DTYPE_F32 and (len(sh) == 0 or math.prod(sh) <= 1 or "scale" in name.lower() or "lse" in name.lower() or "stfp8" in name.lower() or "sfp8" in name.lower()):
-            return {"name": name, "slot": sid, "nbytes": int(nbytes), "role": "scale", "dtype": "uint8"}
-    return {"name": name, "slot": sid, "nbytes": int(nbytes), "dtype": "uint8"}
-
-
 class _GraphModuleExportAdapter:
     """Minimal adapter exposing a plain ATen ``torch.fx.GraphModule`` as an ``ExportedProgram``."""
 
@@ -1835,20 +1798,9 @@ class CompiledSM120MeshGraph:
         self._needs_fa4 = False
         self._io_param_slots: list[tuple[int, str]] = []
         self._io_output_specs: list[tuple[int, str, tuple[int, ...], torch.dtype]] = []
-        self.emitted_buffers: dict[str, Any] = {}
-        self.emitted_outputs: dict[str, Any] = {}
 
         self._compile_ir_to_native_schedule()
         self.fused_ops = self.num_ops = len(self.op_descs)
-        self.emission_audit = self.verify_emissions()
-
-    def verify_emissions(self) -> dict[str, int]:
-        """Mandatory non-bypassable hard-crash gate rejecting naive PyTorch float emissions."""
-        return verify_no_naive_pytorch_dtype_emissions(
-            emitted_buffers=self.emitted_buffers,
-            emitted_outputs=self.emitted_outputs,
-            context="CompiledSM120MeshGraph",
-        )
 
     @staticmethod
     def _normalize_to_exported_program(graph_or_program: Any, sample_inputs: Sequence[torch.Tensor] | None) -> Any:
@@ -1890,7 +1842,7 @@ class CompiledSM120MeshGraph:
         return name, 0
 
     def _fold_static_weight_packs(self) -> None:
-        """Compile-time constant-folding of ``pack_domain`` ops on static parameters (zero runtime weight packing)."""
+        """Compile-time constant-folding of static ``MG_OP_TRANSPOSE`` + ``pack_domain`` ops (zero runtime weight packing)."""
         try:
             from .eager_guard import allow_compiler_frontend as _allow_fe
         except ImportError:
@@ -1898,28 +1850,62 @@ class CompiledSM120MeshGraph:
             _allow_fe = _ctxlib.nullcontext  # type: ignore[assignment]
         kept = []
         with _allow_fe("sm120_fold_static_weight_packs"):
+            # 1. Fold static 2D MG_OP_TRANSPOSE on parameter tensors (e.g. trans_b=False -> [N, K])
+            pre_nodes = []
             for nd in self.ir_graph.nodes:
+                if (
+                    int(nd.kind) == MG_OP_TRANSPOSE
+                    and nd.inputs
+                    and nd.inputs[0] in self.param_tensors
+                    and int(nd.u[2]) == 1
+                    and int(nd.u[4]) in (0, 1)
+                    and nd.outputs
+                    and nd.outputs[0] is not None
+                ):
+                    src_t = self.param_tensors[nd.inputs[0]].detach()
+                    a_d, b_d = int(nd.u[0]), int(nd.u[1])
+                    self.param_tensors[nd.outputs[0]] = src_t.reshape(a_d, b_d).t().contiguous()
+                    continue
+                pre_nodes.append(nd)
+
+            # 2. Materialize static int32 permutation buffers for any dynamic pack / fused pack node
+            for nd in pre_nodes:
+                for _ak in ("pack_domain", "rmsnorm_pack_domain", "act_mul_pack_domain"):
+                    ps = nd.attrs.get(_ak)
+                    if ps is not None and ps.get("perm_buf") and ps.get("perm_indices") and ps["perm_buf"] not in self.param_tensors:
+                        self.param_tensors[ps["perm_buf"]] = torch.tensor(list(ps["perm_indices"]), dtype=torch.int32)
+
+            # 3. Constant-fold pack_domain on static parameter tensors (applying perm_indices & K_raw -> K_pad!)
+            for nd in pre_nodes:
                 if "pack_domain" not in nd.attrs or not nd.inputs or nd.inputs[0] not in self.param_tensors:
                     kept.append(nd)
                     continue
                 ps = nd.attrs["pack_domain"]
                 pk, src = ps["kind"], self.param_tensors[nd.inputs[0]].detach()
                 rows, K, k_bf16 = int(ps["rows"]), int(ps["K"]), int(ps.get("k_bf16", 0))
+                K_raw = int(ps.get("K_raw", K))
+                perm_idx = ps.get("perm_indices") or ()
+                mat = src.reshape(rows, K_raw)
+                if perm_idx and len(perm_idx) == K_raw:
+                    mat = mat[:, torch.tensor(list(perm_idx), dtype=torch.long, device=mat.device)].contiguous()
+                if K_raw < K:
+                    pad_m = torch.zeros((rows, K), dtype=mat.dtype, device=mat.device)
+                    pad_m[:, :K_raw] = mat
+                    mat = pad_m
                 if pk == "pack_mixed_bf16_nvfp4":
-                    mat = src.reshape(rows, K)
                     if k_bf16 > 0 and nd.outputs[0] is not None:
                         self.param_tensors[nd.outputs[0]] = mat[:, :k_bf16].to(torch.bfloat16).contiguous()
                     fp4_p, sf_p, _ = quantize_nvfp4_blk16(mat[:, k_bf16:].contiguous())
                     self.param_tensors[nd.outputs[1]], self.param_tensors[nd.outputs[2]] = fp4_p, sf_p
                 elif pk == "quant_tensor_fp8":
-                    mat = src.reshape(rows, K).float()
-                    sc = (mat.abs().amax().clamp(min=1e-8) / 448.0).reshape(1).contiguous()
-                    q = (mat / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
+                    mat_f = mat.float()
+                    sc = (mat_f.abs().amax().clamp(min=1e-8) / 448.0).reshape(1).contiguous()
+                    q = (mat_f / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
                     self.param_tensors[nd.outputs[0]], self.param_tensors[nd.outputs[1]] = q, sc
                 elif pk == "quant_row_fp8":
-                    self.param_tensors[nd.outputs[0]], self.param_tensors[nd.outputs[1]] = quantize_per_row_fp8(src.reshape(rows, K))
+                    self.param_tensors[nd.outputs[0]], self.param_tensors[nd.outputs[1]] = quantize_per_row_fp8(mat)
                 elif pk == "quant_row_i8":
-                    self.param_tensors[nd.outputs[0]], self.param_tensors[nd.outputs[1]] = quantize_per_row_i8(src.reshape(rows, K))
+                    self.param_tensors[nd.outputs[0]], self.param_tensors[nd.outputs[1]] = quantize_per_row_i8(mat)
                 else:
                     kept.append(nd)
         self.ir_graph.nodes = kept
@@ -2061,13 +2047,43 @@ class CompiledSM120MeshGraph:
         for idx, nd in enumerate(nodes):
             attrs, kind = nd.attrs, int(nd.kind)
 
-            if "pack_domain" in attrs:
-                ps = attrs["pack_domain"]
+            if "bias_add" in attrs:
+                ba = attrs["bias_add"]
+                r_b, c_b = int(ba["rows"]), int(ba["cols"])
+                descs.append(_make_op_desc(
+                    SM120_GRAPH_OP_ELEMENTWISE, flags=0,
+                    in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1])],
+                    out_slots=[_ensure_slot(nd.outputs[0])],
+                    u=[r_b * c_b, SM120_EW_ADD, c_b, 0],
+                ))
+
+            elif "pack_domain" in attrs or "rmsnorm_pack_domain" in attrs or "act_mul_pack_domain" in attrs:
+                if "pack_domain" in attrs:
+                    ps, p_mode = attrs["pack_domain"], 0
+                    in0, in1, in_perm = nd.inputs[0], None, (nd.inputs[1] if len(nd.inputs) > 1 else None)
+                    p_flags, p_eps = 0, 0.0
+                elif "rmsnorm_pack_domain" in attrs:
+                    ps, p_mode = attrs["rmsnorm_pack_domain"], 1
+                    in0 = nd.inputs[0]
+                    in1 = nd.inputs[1] if len(nd.inputs) > 1 else None
+                    in_perm = nd.inputs[2] if len(nd.inputs) > 2 else None
+                    p_flags = 1 | (4 if int(ps.get("add_one", 0)) else 0) | (8 if bool(ps.get("w_is_f32", False)) else 0)
+                    p_eps = float(ps.get("eps", 1e-6))
+                else:
+                    ps, p_mode = attrs["act_mul_pack_domain"], 2
+                    in0 = nd.inputs[0]
+                    in1 = nd.inputs[1] if len(nd.inputs) > 1 else None
+                    in_perm = nd.inputs[2] if len(nd.inputs) > 2 else None
+                    p_flags = 2 | (4 if int(ps.get("act_kind", 1)) == 1 else 0)
+                    p_eps = 0.0
                 if (pk := ps["kind"]) not in _PACK_DOMAIN_CODE:
                     raise UnsupportedMeshIROpError(f"Node #{idx} unsupported SM120 pack_domain kind={pk!r}")
                 descs.append(_make_op_desc(
-                    SM120_GRAPH_OP_PACK_DOMAIN, in_slots=[_ensure_slot(nd.inputs[0])], out_slots=[_ensure_slot(o) for o in nd.outputs],
-                    u=[_PACK_DOMAIN_CODE[pk], int(ps["rows"]), int(ps["K"]), int(ps.get("k_bf16", 0)), int(ps.get("batch", 1)), int(ps.get("seq_len", 0))],
+                    SM120_GRAPH_OP_PACK_DOMAIN, flags=p_flags,
+                    in_slots=[_ensure_slot(in0), _ensure_slot(in1), _ensure_slot(in_perm)],
+                    out_slots=[_ensure_slot(o) for o in nd.outputs],
+                    u=[_PACK_DOMAIN_CODE[pk], int(ps["rows"]), int(ps["K"]), int(ps.get("k_bf16", 0)), int(ps.get("batch", 1)), int(ps.get("seq_len", 0)), int(ps.get("K_raw", ps["K"]))],
+                    f=[p_eps],
                 ))
 
             elif "streaming_softmax" in attrs:
@@ -2298,19 +2314,6 @@ class CompiledSM120MeshGraph:
         self.scratch_bytes = _align_up(max_scratch) if max_scratch > 0 else 0
         self.arena_bytes = sum(max(_ARENA_ALIGN_BYTES, _align_up(self.slot_bytes[s])) for s in range(self.num_io, self.num_slots) if self.slot_alias_base[s] < 0)
 
-        # Build packed non-naive buffer/output descriptors for mandatory emission gate
-        self.emitted_buffers = {}
-        for sid, nm in self._io_param_slots:
-            self.emitted_buffers[nm] = _build_certified_slot_descriptor(nm, sid, self.slot_bytes[sid], vals.get(nm), self.param_tensors.get(nm))
-        for sid in range(self.num_io, self.num_slots):
-            nm = self.slot_names[sid]
-            if self.slot_alias_base[sid] < 0 or getattr(vals.get(nm), "mixed_domain", None) is not None:
-                self.emitted_buffers[nm] = _build_certified_slot_descriptor(nm, sid, self.slot_bytes[sid], vals.get(nm))
-        self.emitted_outputs = {
-            out_nm: _build_certified_slot_descriptor(out_nm, sid, self.slot_bytes[sid], vals.get(out_nm))
-            for sid, out_nm, _sh, _dt in self._io_output_specs
-        }
-
     def _ensure_native_handle(self, device: torch.device) -> None:
         if self._handle != 0 and self._device == device:
             return
@@ -2373,10 +2376,6 @@ class CompiledSM120MeshGraph:
                     self._out_bufs.append(buf)
                     self._out_views.append(buf[: numel * eb].view(dt).view(sh) if sh else buf[:eb].view(dt).reshape(()))
                     self._io_ptrs_buf[sid] = int(buf.data_ptr())
-        verify_no_naive_pytorch_dtype_emissions(
-            emitted_outputs={nm: buf for (_sid, nm, _sh, _dt), buf in zip(self._io_output_specs, self._out_bufs)},
-            context="CompiledSM120MeshGraph._ensure_native_handle",
-        )
 
     @property
     def is_cuda_graph_captured(self) -> bool:
