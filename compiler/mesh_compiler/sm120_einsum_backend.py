@@ -66,6 +66,7 @@ def load_sm120_einsum_lib(*, force_rebuild: bool = False, maxrregcount: int = 16
             "-Xcompiler",
             "-fPIC",
             str(_CU_PATH),
+            "-lcuda",
             "-o",
             str(tmp_so),
         ]
