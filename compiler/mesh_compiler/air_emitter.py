@@ -8252,9 +8252,25 @@ def lower_mesh_ir_to_air(
                     )
                 else:
                     if qb_mx == 4 and resolved.abi_version < 2:
-                        # Double-buffered TG INT4 unpack + dv_i8_tg_i8_i32 achieves peak
-                        # throughput at 64x64 nsg=4 (69.8 TF at 2048x3840, 62.9 TF at 1024x4096).
-                        bm, bn, nsg = 64, 64, 4
+                        # TileMonoidIR Pareto tile selection for ABI v1 double-buffered TG INT4 unpack:
+                        # 32x64 nsg=2 for small M (2x TG parallelism across 40 cores), 64x64 nsg=4 for large M.
+                        from .einsum_ir import MixedTensorDomain, StratumSpec, TensorAtom, parse_binary_einsum
+                        from .hardware_model import M5_MAX_NODE
+                        from .tile_monoid_ir import compile_tile_monoid_program, lift_einsum_contract_to_tile_ir
+
+                        k_tot_mx = int(spec["K_bf16"]) + int(spec["K_q"])
+                        ec_mx = parse_binary_einsum("mk,nk->mn", (M_mx, k_tot_mx), (N_mx, k_tot_mx))
+                        if ec_mx is not None:
+                            prog_mx = compile_tile_monoid_program(
+                                lift_einsum_contract_to_tile_ir(ec_mx), M5_MAX_NODE
+                            )
+                            sp_mx = prog_mx.selected_plan
+                            if sp_mx is not None and sp_mx.bm == 32 and sp_mx.bn == 64:
+                                bm, bn, nsg = 32, 64, 2
+                            else:
+                                bm, bn, nsg = 64, 64, 4
+                        else:
+                            bm, bn, nsg = (32, 64, 2) if M_mx <= 32 else (64, 64, 4)
                     else:
                         bm, bn, nsg = resolved.select_tile("i8", M_mx, N_mx)
                     spec["BM"], spec["BN"], spec["nsg"] = bm, bn, nsg

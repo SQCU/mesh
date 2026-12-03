@@ -7083,16 +7083,12 @@ def _emit_compiled_metal_from_ir(
             ops = ir_graph.nodes
             ir_graph.metadata["folded_weight_packs"] = folded_weight_packs
 
-    # 3a2. Apple M5 Max Split-KV rewrite for small-Q / long-KV 8@8 INT8 FA4:
-    #      When total_batch * ceil(Q_len / BQ) < 2 * gpu_cores and KV_len >= 512,
-    #      split KV across S in {2, 4, 8} threadgroups to saturate all 40 GPU cores,
-    #      followed by a 5-us LSE-weighted reduction kernel (temp buffers live in page table).
+    # 3a2. MonoidFold Split-KV materialization driven by TileMonoidIR PassFactorMonoidFold (ALG_C1_LIFTED):
+    #      Reads sched.split_kv directly from the elaborated TileMonoidProgram instead of re-deriving
+    #      Split-KV heuristics inside the Metal frontend.
     if ops:
-        from .air_target import resolve_air_capability as _res_cap_skv
         from .numerics_ir import MG_OP_AIR_KERNEL as _MG_OP_AIR_SKV
 
-        _cap_skv = _res_cap_skv()
-        _gpu_cores = int(_cap_skv.gpu_cores) if _cap_skv is not None else 40
         skv_nodes: list[IRNode] = []
         skv_seq = 0
         skv_rewrites = 0
@@ -7116,63 +7112,58 @@ def _emit_compiled_metal_from_ir(
                     and sc.index_gather is None
                     and int(sc.D_v) <= 256
                 ):
-                    BQ = int(sched.bq)
                     BKV = int(sched.bkv)
                     Q_l, KV_l, D_v, TB = int(sc.Q_len), int(sc.KV_len), int(sc.D_v), int(sc.total_batch)
-                    q_tgs = TB * ((Q_l + BQ - 1) // BQ)
-                    if q_tgs < 2 * _gpu_cores and KV_l >= 512:
-                        num_splits = 1
-                        for cand_s in (8, 4, 2):
-                            if (
-                                (KV_l % (cand_s * BKV)) == 0
-                                and (KV_l // cand_s) >= 256
-                                and (q_tgs * cand_s) <= 4 * _gpu_cores
-                            ):
-                                num_splits = cand_s
-                                break
-                        if num_splits > 1:
-                            skv_seq += 1
-                            op_nm = f"__skv_opart_{skv_seq}"
-                            lse_nm = f"__skv_lse_{skv_seq}"
-                            vals[op_nm] = IRValue(
-                                op_nm,
-                                (TB * num_splits, Q_l, D_v),
+                    # Honor PassFactorMonoidFold's split_kv (clamped to exact power-of-2 BKV divisor)
+                    req_s = int(getattr(sched, "split_kv", 1))
+                    num_splits = 1
+                    for cand_s in (8, 4, 2):
+                        if cand_s <= req_s and (KV_l % (cand_s * BKV)) == 0 and (KV_l // cand_s) >= 256:
+                            num_splits = cand_s
+                            break
+                    if num_splits > 1:
+                        skv_seq += 1
+                        op_nm = f"__skv_opart_{skv_seq}"
+                        lse_nm = f"__skv_lse_{skv_seq}"
+                        vals[op_nm] = IRValue(
+                            op_nm,
+                            (TB * num_splits, Q_l, D_v),
+                            MG_DTYPE_F32,
+                            TB * num_splits * Q_l * D_v * 4,
+                        )
+                        vals[lse_nm] = IRValue(
+                            lse_nm,
+                            (TB * num_splits, Q_l),
+                            MG_DTYPE_F32,
+                            TB * num_splits * Q_l * 4,
+                        )
+                        skv_nodes.append(
+                            IRNode(
+                                _MG_OP_AIR_SKV,
                                 MG_DTYPE_F32,
-                                TB * num_splits * Q_l * D_v * 4,
+                                inputs=list(_op.inputs),
+                                outputs=[op_nm, lse_nm],
+                                attrs={"streaming_softmax_splitkv": {"sc": sc, "num_splits": num_splits}},
                             )
-                            vals[lse_nm] = IRValue(
-                                lse_nm,
-                                (TB * num_splits, Q_l),
-                                MG_DTYPE_F32,
-                                TB * num_splits * Q_l * 4,
+                        )
+                        skv_nodes.append(
+                            IRNode(
+                                _MG_OP_AIR_SKV,
+                                MG_DTYPE_BF16,
+                                inputs=[op_nm, lse_nm],
+                                outputs=list(_op.outputs),
+                                attrs={
+                                    "splitkv_reduce": {
+                                        "total_batch": TB,
+                                        "Q_len": Q_l,
+                                        "D_v": D_v,
+                                        "num_splits": num_splits,
+                                    }
+                                },
                             )
-                            skv_nodes.append(
-                                IRNode(
-                                    _MG_OP_AIR_SKV,
-                                    MG_DTYPE_F32,
-                                    inputs=list(_op.inputs),
-                                    outputs=[op_nm, lse_nm],
-                                    attrs={"streaming_softmax_splitkv": {"sc": sc, "num_splits": num_splits}},
-                                )
-                            )
-                            skv_nodes.append(
-                                IRNode(
-                                    _MG_OP_AIR_SKV,
-                                    MG_DTYPE_BF16,
-                                    inputs=[op_nm, lse_nm],
-                                    outputs=list(_op.outputs),
-                                    attrs={
-                                        "splitkv_reduce": {
-                                            "total_batch": TB,
-                                            "Q_len": Q_l,
-                                            "D_v": D_v,
-                                            "num_splits": num_splits,
-                                        }
-                                    },
-                                )
-                            )
-                            skv_rewrites += 1
-                            continue
+                        )
+                        skv_rewrites += 1
+                        continue
             skv_nodes.append(_op)
         if skv_rewrites:
             ir_graph.nodes = skv_nodes

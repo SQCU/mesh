@@ -257,6 +257,7 @@ def _bind_ops_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
         "sm120_einsum_gemm_bf16_ex": ([vp] * 4 + [i32] * 4 + [i64] * 8 + [i32] * 3 + [cf] * 3 + [i32, vp, i64, vp], ci),
         "sm120_einsum_gemm_fp8_e4m3": ([vp] * 6 + [i32] * 3 + [i64] * 4 + [i32, cf, cf, vp], ci),
         "sm120_einsum_gemm_fp8_e4m3_ex": ([vp] * 6 + [i32] * 3 + [i64] * 4 + [i32, cf, cf, cf, i32, vp, i64, vp], ci),
+        "sm120_einsum_gemm_fp8_e4m3_way": ([vp] * 6 + [i32] * 3 + [i64] * 4 + [i32, i32, cf, cf, cf, i32, vp, i64, vp], ci),
         "sm120_einsum_gemm_bf16_to_fp8_e4m3": ([vp] * 4 + [i32] * 3 + [i64] * 4 + [i32] * 3 + [cf] * 3 + [i32, vp], ci),
         "sm120_polar_express_bf16": ([vp, vp, vp, i64, i32, i32, i32, vp, cf, i32, vp], ci),
         "sm120_fused_muon_ns_step_bf16": ([vp] * 5 + [i64, i32, i32, i32, vp] + [cf] * 6 + [i32] * 3 + [vp], ci),
@@ -310,7 +311,7 @@ def compile_sm120_ops_lib(
     """Compile ``csrc/sm120_einsum_ops.cu`` + ``csrc/sm120_graph_exec.cu`` into ``libsm120_einsum_ops.so``."""
     return _build_cached_cuda_so(
         (_OPS_CU_PATH, _GRAPH_EXEC_CU_PATH), "libsm120_einsum_ops", arch,
-        output_path=output_path, arch=arch, nvcc=nvcc, force=force,
+        output_path=output_path, arch=arch, nvcc=nvcc, extra_flags=("-lcuda",), force=force,
     )
 
 
@@ -531,6 +532,93 @@ def quantize_nvfp4_blk16(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, t
 # ============================================================================
 
 
+_FP8_TMA_WAY_MAP: dict[tuple[int, int, int], int] = {
+    (64, 64, 64): 0,
+    (128, 64, 64): 1,
+    (64, 128, 64): 2,
+    (128, 128, 128): 3,
+    (64, 256, 64): 4,
+    (128, 128, 64): 5,
+}
+_FP8_TMA_PARETO_CACHE: dict[tuple[int, int, int, int, int], tuple[int, int]] = {}
+
+
+def select_fp8_tma_way_sm120(
+    ec: EinsumContract,
+    ops: ctypes.CDLL,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    sa: Optional[torch.Tensor],
+    sb: Optional[torch.Tensor],
+    c: Optional[torch.Tensor],
+    lda: int,
+    ldb: int,
+    ldc: int,
+    ldo: int,
+    alpha: float,
+    beta: float,
+    softcap: float,
+    act_kind: int,
+    stream: int,
+    allow_measure: bool = True,
+) -> tuple[int, int]:
+    """Select the Pareto-optimal SM120 TMA FP8 way via TileMonoidIR + cached AOT micro-timing."""
+    key = (int(ec.M), int(ec.N), int(ec.K), 1 if (c is not None and beta != 0.0) else 0, 1 if (softcap > 0.0 or act_kind != 0) else 0)
+    cached = _FP8_TMA_PARETO_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    from .hardware_model import RTX_5090_NODE
+    from .tile_monoid_ir import (
+        ParetoTilePlan,
+        compile_tile_monoid_program,
+        lift_einsum_contract_to_tile_ir,
+    )
+
+    can_measure = allow_measure and (not torch.cuda.is_current_stream_capturing())
+
+    def _measure_way(plan: ParetoTilePlan) -> float:
+        wid = _FP8_TMA_WAY_MAP.get((plan.bm, plan.bn, plan.bk), -1)
+        if wid < 0:
+            return float("inf")
+        sa_p = sa.data_ptr() if sa is not None else 0
+        sb_p = sb.data_ptr() if sb is not None else 0
+        c_p = c.data_ptr() if c is not None else 0
+        # 2 warmup + 8 timed launches for crisp AOT Pareto tie-breaking
+        for _ in range(2):
+            rc = ops.sm120_einsum_gemm_fp8_e4m3_way(
+                a.data_ptr(), b.data_ptr(), sa_p, sb_p, c_p, out.data_ptr(),
+                int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo,
+                wid, int(plan.split_factor), alpha, beta, softcap, act_kind, 0, 0, stream,
+            )
+            if rc != 0:
+                return float("inf")
+        ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        ev0.record()
+        for _ in range(8):
+            ops.sm120_einsum_gemm_fp8_e4m3_way(
+                a.data_ptr(), b.data_ptr(), sa_p, sb_p, c_p, out.data_ptr(),
+                int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo,
+                wid, int(plan.split_factor), alpha, beta, softcap, act_kind, 0, 0, stream,
+            )
+        ev1.record()
+        ev1.synchronize()
+        return float(ev0.elapsed_time(ev1)) * 1000.0 / 8.0
+
+    prog = compile_tile_monoid_program(
+        lift_einsum_contract_to_tile_ir(ec),
+        RTX_5090_NODE,
+        measure_fn=_measure_way if can_measure else None,
+    )
+    sel = prog.selected_plan
+    wid = _FP8_TMA_WAY_MAP.get((sel.bm, sel.bn, sel.bk), 3) if sel is not None else 3
+    sk = int(sel.split_factor) if sel is not None else 1
+    _FP8_TMA_PARETO_CACHE[key] = (wid, sk)
+    return wid, sk
+
+
 def run_einsum_contract_sm120(
     ec: EinsumContract,
     a: torch.Tensor,
@@ -578,6 +666,28 @@ def run_einsum_contract_sm120(
     fp8_dtypes = (torch.uint8, getattr(torch, "float8_e4m3fn", torch.uint8))
 
     if a.dtype in fp8_dtypes or (atom == TensorAtom.FP8_E4M3 and sa is not None and sb is not None):
+        tma_ok = (
+            sym == 0
+            and (a.data_ptr() & 15) == 0
+            and (b.data_ptr() & 15) == 0
+            and (lda & 15) == 0
+            and (ldb & 15) == 0
+            and int(ec.K) >= 16
+        )
+        if tma_ok:
+            wid, sk = select_fp8_tma_way_sm120(
+                ec, ops, a, b, out,
+                sa=sa, sb=sb, c=c, lda=lda, ldb=ldb, ldc=ldc, ldo=ldo,
+                alpha=alpha, beta=beta, softcap=softcap, act_kind=act_kind, stream=stream,
+            )
+            rc = ops.sm120_einsum_gemm_fp8_e4m3_way(
+                a.data_ptr(), b.data_ptr(), sa.data_ptr() if sa is not None else 0, sb.data_ptr() if sb is not None else 0,
+                c.data_ptr() if c is not None else 0, out.data_ptr(),
+                int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo, wid, sk,
+                alpha, beta, softcap, act_kind, 0, 0, stream,
+            )
+            _check_cuda_rc(rc, "sm120_einsum_gemm_fp8_e4m3_way")
+            return out
         rc = ops.sm120_einsum_gemm_fp8_e4m3_ex(
             a.data_ptr(), b.data_ptr(), sa.data_ptr() if sa is not None else 0, sb.data_ptr() if sb is not None else 0,
             c.data_ptr() if c is not None else 0, out.data_ptr(),

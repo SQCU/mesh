@@ -252,6 +252,9 @@ class StreamingSoftmaxSchedule:
     k_domain: Optional[MixedTensorDomain] = None
     v_domain: Optional[MixedTensorDomain] = None
     p_quant_atom: TensorAtom = TensorAtom.BF16  # BF16, FP8_E4M3, INT8_SYM, or NVFP4_E2M1 for literal P@V!
+    split_kv: int = 1
+    swizzle_bits: int = 3
+    tile_program: Any = None
 
     @property
     def log2e(self) -> float:
@@ -606,47 +609,48 @@ def select_streaming_softmax_schedule(
     else:
         pa = TensorAtom.BF16
 
-    if target == "sm120_sass":
-        # Matches cuDNN sm120 64x64x128 4x1x1 (168 regs, 3 CTAs/SM) — and scales to 64x128 for 4@4 / 8@8!
-        bq = 64
-        bkv = 64 if sc.D_k <= 128 else 32
-        stages = 2
-        return StreamingSoftmaxSchedule(
-            bq=bq,
-            bkv=bkv,
-            full_dv_resident=(sc.D_v <= 256),
-            use_exp2=True,
-            split_causal_loops=True,
-            conditional_rescale=True,
-            rescale_threshold=0.0,
-            reverse_causal_grid=sc.causal,
-            pipeline_stages=stages,
-            num_warps=4,
-            q_domain=qd,
-            k_domain=kd,
-            v_domain=vd,
-            p_quant_atom=pa,
-        )
+    from dataclasses import replace as _dc_replace
+    from .tile_monoid_ir import (
+        compile_tile_monoid_program,
+        lift_streaming_softmax_to_tile_ir,
+    )
 
-    # Apple AIR (M5 Ultra / M5 Max / M4 Pro): BQ=32, BKV=64 + full D_v residency -> 12.4 KB TG SRAM
-    # (2 concurrent TGs/core on Apple GPU, zero 2x Q@K^T redundancy, beats Apple MPS SDPA causal!).
-    bq = 32
-    bkv = 64 if sc.KV_len >= 64 else 32
+    node = _resolve_node_arch(target, abi_version, None)
+    sc_typed = _dc_replace(sc, q_domain=qd, k_domain=kd, v_domain=vd)
+    prog = compile_tile_monoid_program(lift_streaming_softmax_to_tile_ir(sc_typed), node)
+    plan = prog.selected_plan
+    assert plan is not None, "TileMonoidIR failed to produce a feasible ParetoTilePlan"
+
+    cu = node.primary_cu
+    full_dv_cap = 256 if cu.usable_sram_bytes >= 64 * 1024 else 128
+    bq = int(plan.bm)
+    bkv = int(plan.bk)
+    # Constrain to hardware kernel tile bounds when SRAM is tight
+    if cu.usable_sram_bytes < 64 * 1024:
+        bq = min(bq, 32)
+        bkv = 64 if sc.KV_len >= 64 else 32
+    else:
+        bq = min(bq, 64)
+        bkv = 64 if sc.D_k <= 128 else 32
+
     return StreamingSoftmaxSchedule(
         bq=bq,
         bkv=bkv,
-        full_dv_resident=(sc.D_v <= 128),
+        full_dv_resident=(sc.D_v <= full_dv_cap),
         use_exp2=True,
         split_causal_loops=True,
         conditional_rescale=True,
         rescale_threshold=0.0,
         reverse_causal_grid=sc.causal,
-        pipeline_stages=2,
-        num_warps=4,
+        pipeline_stages=int(plan.stages),
+        num_warps=int(plan.num_subgroups),
         q_domain=qd,
         k_domain=kd,
         v_domain=vd,
         p_quant_atom=pa,
+        split_kv=int(prog.fold.split_factor),
+        swizzle_bits=int(plan.swizzle_bits),
+        tile_program=prog,
     )
 
 

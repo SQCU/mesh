@@ -9,6 +9,7 @@
 //   - FP32 for accumulators, online softmax / LSE, norms, and optimizer moments.
 
 #include <algorithm>
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -40,6 +41,29 @@ __device__ __forceinline__ void cp_async_16B(void* dst, const void* src) {
 }
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N> __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory"); }
+__device__ __forceinline__ void mbar_init(uint64_t* mbar, uint32_t count) {
+    uint32_t addr = cvta_shared_u32(mbar);
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(addr), "r"(count) : "memory");
+}
+__device__ __forceinline__ void mbar_expect_tx(uint64_t* mbar, uint32_t tx_bytes) {
+    uint32_t addr = cvta_shared_u32(mbar);
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" :: "r"(addr), "r"(tx_bytes) : "memory");
+}
+__device__ __forceinline__ void mbar_wait_parity(uint64_t* mbar, uint32_t phase) {
+    uint32_t addr = cvta_shared_u32(mbar);
+    asm volatile(
+        "{\n.reg .pred P1;\nMBAR_W_%=:\n"
+        "mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1, 0x989680;\n"
+        "@!P1 bra MBAR_W_%=;\n}\n" :: "r"(addr), "r"(phase) : "memory");
+}
+__device__ __forceinline__ void tma_load_2d(
+    void* smem_dst, const CUtensorMap* tmap, uint64_t* mbar, int32_t c0, int32_t c1) {
+    uint32_t dst = cvta_shared_u32(smem_dst), mb = cvta_shared_u32(mbar);
+    asm volatile(
+        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
+        "[%0], [%1, {%3, %4}], [%2];\n"
+        :: "r"(dst), "l"(tmap), "r"(mb), "r"(c0), "r"(c1) : "memory");
+}
 __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
     uint32_t s = cvta_shared_u32(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(s));
@@ -211,6 +235,84 @@ __device__ __forceinline__ void store_warp_tile_bf16(
             __nv_bfloat16 b1 = __float2bfloat16(ep(r, c0 + 1, v1));
             Ob[static_cast<int64_t>(r) * ldo + c0 + 1] = b1;
             if constexpr (SYM_UPPER) { if (bm < bn && (c0 + 1) < M && r < N) Ob[static_cast<int64_t>(c0 + 1) * ldo + r] = b1; }
+        }
+    };
+    #pragma unroll
+    for (int mi = 0; mi < WARP_M16; ++mi) {
+        const int r0 = m_base + mi * 16 + gid, r1 = r0 + 8;
+        #pragma unroll
+        for (int nj = 0; nj < WARP_N16 * 2; ++nj) {
+            const int c0 = n_base + nj * 8 + tid4 * 2;
+            put_pair(r0, c0, acc[mi][nj][0], acc[mi][nj][1]);
+            put_pair(r1, c0, acc[mi][nj][2], acc[mi][nj][3]);
+        }
+    }
+}
+
+template <int WARP_M16, int WARP_N16, int BK>
+__device__ __forceinline__ void mma_warp_tile_fp8_bk(
+    const uint4* sA, const uint4* sB, float acc[WARP_M16][WARP_N16 * 2][4], int m_off, int n_off, int lane) {
+    constexpr int ROW_V4 = BK / 16;
+    constexpr int K_STEPS = BK / 32;
+    const int a_r = lane & 15, a_c = lane >> 4;
+    const int b_mat = lane >> 3, b_r = (b_mat >> 1) * 8 + (lane & 7), b_c = b_mat & 1;
+    #pragma unroll
+    for (int kt = 0; kt < K_STEPS; ++kt) {
+        uint32_t ra[WARP_M16][4];
+        uint32_t rb[2][4];
+        #pragma unroll
+        for (int mi = 0; mi < WARP_M16; ++mi) {
+            const int r = m_off + mi * 16 + a_r;
+            const int c16 = kt * 2 + a_c;
+            const int sc = (BK == 128) ? swz128(r, c16) : swz64(r, c16);
+            ldmatrix_x4(ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], &sA[r * ROW_V4 + sc]);
+        }
+        {
+            const int r0 = n_off + b_r;
+            const int c16 = kt * 2 + b_c;
+            const int sc = (BK == 128) ? swz128(r0, c16) : swz64(r0, c16);
+            ldmatrix_x4(rb[0][0], rb[0][1], rb[0][2], rb[0][3], &sB[r0 * ROW_V4 + sc]);
+        }
+        #pragma unroll
+        for (int np = 0; np < WARP_N16; ++np) {
+            const int cur = np & 1, nxt = cur ^ 1;
+            if (np + 1 < WARP_N16) {
+                const int rn = n_off + (np + 1) * 16 + b_r;
+                const int c16 = kt * 2 + b_c;
+                const int sc = (BK == 128) ? swz128(rn, c16) : swz64(rn, c16);
+                ldmatrix_x4(rb[nxt][0], rb[nxt][1], rb[nxt][2], rb[nxt][3], &sB[rn * ROW_V4 + sc]);
+            }
+            #pragma unroll
+            for (int mi = 0; mi < WARP_M16; ++mi) {
+                mma_fp8_m16n8k32(acc[mi][2 * np][0], acc[mi][2 * np][1], acc[mi][2 * np][2], acc[mi][2 * np][3], ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], rb[cur][0], rb[cur][1]);
+                mma_fp8_m16n8k32(acc[mi][2 * np + 1][0], acc[mi][2 * np + 1][1], acc[mi][2 * np + 1][2], acc[mi][2 * np + 1][3], ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], rb[cur][2], rb[cur][3]);
+            }
+        }
+    }
+}
+
+template <int WARP_M16, int WARP_N16, bool HAS_EPILOGUE, bool HAS_C>
+__device__ __forceinline__ void store_warp_tile_bf16_clean(
+    const float acc[WARP_M16][WARP_N16 * 2][4], const __nv_bfloat16* Cb, __nv_bfloat16* Ob,
+    int32_t M, int32_t N, int64_t ldc, int64_t ldo, int m_base, int n_base,
+    int gid, int tid4, float alpha, float beta, float softcap, int32_t act_kind) {
+    const bool vec_o = ((ldo & 1) == 0) && ((reinterpret_cast<uintptr_t>(Ob) & 3) == 0);
+    auto put_pair = [&](int r, int c0, float v0, float v1) {
+        if (r >= M || c0 >= N) return;
+        float o0 = alpha * v0, o1 = alpha * v1;
+        if constexpr (HAS_C) {
+            o0 = fmaf(beta, __bfloat162float(Cb[static_cast<int64_t>(r) * ldc + c0]), o0);
+            if (c0 + 1 < N) o1 = fmaf(beta, __bfloat162float(Cb[static_cast<int64_t>(r) * ldc + c0 + 1]), o1);
+        }
+        if constexpr (HAS_EPILOGUE) {
+            o0 = apply_act(o0, softcap, act_kind);
+            if (c0 + 1 < N) o1 = apply_act(o1, softcap, act_kind);
+        }
+        if (vec_o && c0 + 1 < N) {
+            *reinterpret_cast<uint32_t*>(Ob + static_cast<int64_t>(r) * ldo + c0) = pack_bf16x2(o0, o1);
+        } else {
+            Ob[static_cast<int64_t>(r) * ldo + c0] = __float2bfloat16(o0);
+            if (c0 + 1 < N) Ob[static_cast<int64_t>(r) * ldo + c0 + 1] = __float2bfloat16(o1);
         }
     };
     #pragma unroll
@@ -537,6 +639,166 @@ sm120_gemm_fp8_mma_kernel(
                                                                    m0 + wm * WM_TILE, n0 + wn * WN_TILE, lane >> 2, lane & 3,
                                                                    alpha * sc, beta, softcap, act_kind);
     }
+}
+
+// TileMonoidIR Multi-Way TMA FP8_E4M3 GEMM (UTMALDG.2D + mbarrier + 0-conflict swizzle + QMMA.16832)
+// Zero scalar LDG.E.U8, zero OOB branches, zero MUFU.TANH when HAS_EPILOGUE=false, 1 sync per K-tile.
+template <int BM, int BN, int BK, int STAGES, int WARPS_M, int WARPS_N, int MIN_CTAS, bool HAS_EPILOGUE, bool HAS_C>
+__global__ void __launch_bounds__(WARPS_M * WARPS_N * 32, MIN_CTAS)
+sm120_gemm_fp8_tma_kernel(
+    const __grid_constant__ CUtensorMap tmap_a,
+    const __grid_constant__ CUtensorMap tmap_b,
+    const float* __restrict__ sa_ptr,
+    const float* __restrict__ sb_ptr,
+    const __nv_bfloat16* __restrict__ C,
+    __nv_bfloat16* __restrict__ O,
+    float* __restrict__ partial,
+    int32_t M, int32_t N, int32_t K, int32_t split_k,
+    int64_t ldc, int64_t ldo,
+    float alpha, float beta, float softcap, int32_t act_kind) {
+    constexpr int WM_TILE = BM / WARPS_M, WN_TILE = BN / WARPS_N;
+    constexpr int WARP_M16 = WM_TILE / 16, WARP_N16 = WN_TILE / 16;
+    constexpr int kStageA4 = BM * (BK / 16);
+    constexpr int kStageB4 = BN * (BK / 16);
+    constexpr uint32_t kTxBytes = static_cast<uint32_t>((BM + BN) * BK);
+
+    const int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
+    int bm = static_cast<int>(blockIdx.y), bn = static_cast<int>(blockIdx.x);
+    swizzle_cta_group_m8(bm, bn, gm, gn);
+    const int m0 = bm * BM, n0 = bn * BN;
+    if (m0 >= M || n0 >= N) return;
+
+    const int32_t sk = static_cast<int32_t>(blockIdx.z);
+    const int nk_tot = (K + BK - 1) / BK;
+    const int kps = (nk_tot + split_k - 1) / split_k;
+    const int kt_beg = sk * kps;
+    const int kt_end = (kt_beg + kps < nk_tot) ? (kt_beg + kps) : nk_tot;
+    const int num_k = (kt_end > kt_beg) ? (kt_end - kt_beg) : 0;
+    const int k_beg = kt_beg * BK;
+
+    extern __shared__ uint8_t smem_raw[];
+    uint4* sA = reinterpret_cast<uint4*>(smem_raw);
+    uint4* sB = sA + STAGES * kStageA4;
+    uint64_t* mbar = reinterpret_cast<uint64_t*>(sB + STAGES * kStageB4);
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = warp / WARPS_N, wn = warp % WARPS_N;
+
+    if (tid == 0) {
+        #pragma unroll
+        for (int s = 0; s < STAGES; ++s) mbar_init(&mbar[s], 1);
+    }
+    __syncthreads();
+
+    const int preload = (num_k < STAGES - 1) ? num_k : (STAGES - 1);
+    if (tid == 0) {
+        for (int s = 0; s < preload; ++s) {
+            mbar_expect_tx(&mbar[s], kTxBytes);
+            tma_load_2d(sA + s * kStageA4, &tmap_a, &mbar[s], k_beg + s * BK, m0);
+            tma_load_2d(sB + s * kStageB4, &tmap_b, &mbar[s], k_beg + s * BK, n0);
+        }
+    }
+
+    float acc[WARP_M16][WARP_N16 * 2][4] = {};
+    for (int kt = 0; kt < num_k; ++kt) {
+        const int rd_s = kt % STAGES;
+        const uint32_t phase = static_cast<uint32_t>((kt / STAGES) & 1);
+        mbar_wait_parity(&mbar[rd_s], phase);
+        const int wr_kt = kt + (STAGES - 1);
+        if (tid == 0 && wr_kt < num_k) {
+            const int wr_s = wr_kt % STAGES;
+            mbar_expect_tx(&mbar[wr_s], kTxBytes);
+            tma_load_2d(sA + wr_s * kStageA4, &tmap_a, &mbar[wr_s], k_beg + wr_kt * BK, m0);
+            tma_load_2d(sB + wr_s * kStageB4, &tmap_b, &mbar[wr_s], k_beg + wr_kt * BK, n0);
+        }
+        mma_warp_tile_fp8_bk<WARP_M16, WARP_N16, BK>(
+            sA + rd_s * kStageA4, sB + rd_s * kStageB4, acc, wm * WM_TILE, wn * WN_TILE, lane);
+        __syncthreads();
+    }
+
+    const float sc = (sa_ptr ? *sa_ptr : 1.0f) * (sb_ptr ? *sb_ptr : 1.0f);
+    if (partial != nullptr) {
+        #pragma unroll
+        for (int mi = 0; mi < WARP_M16; ++mi)
+            #pragma unroll
+            for (int nj = 0; nj < WARP_N16 * 2; ++nj)
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) acc[mi][nj][q] *= sc;
+        store_warp_tile_partial_f32<WARP_M16, WARP_N16>(
+            acc, partial + static_cast<int64_t>(sk) * M * N, M, N,
+            m0 + wm * WM_TILE, n0 + wn * WN_TILE, lane >> 2, lane & 3);
+    } else {
+        store_warp_tile_bf16_clean<WARP_M16, WARP_N16, HAS_EPILOGUE, HAS_C>(
+            acc, C, O, M, N, ldc, ldo, m0 + wm * WM_TILE, n0 + wn * WN_TILE,
+            lane >> 2, lane & 3, alpha * sc, beta, softcap, act_kind);
+    }
+}
+
+struct Tma2dCacheEntry {
+    const void* ptr;
+    int32_t rows, cols, box_r, box_c;
+    int64_t ld;
+    CUtensorMap tmap;
+    bool valid;
+};
+
+static bool build_tma_2d_fp8(
+    const void* ptr, int32_t rows, int32_t cols, int64_t ld, int32_t box_r, int32_t box_c, CUtensorMap& out) {
+    if (!ptr || rows <= 0 || cols < 16 || ld < cols) return false;
+    if (((reinterpret_cast<uintptr_t>(ptr) & 15u) != 0) || ((static_cast<uint64_t>(ld) & 15u) != 0)) return false;
+    static Tma2dCacheEntry cache[32]{};
+    static int next_slot = 0;
+    for (int i = 0; i < 32; ++i) {
+        if (cache[i].valid && cache[i].ptr == ptr && cache[i].rows == rows && cache[i].cols == cols
+            && cache[i].ld == ld && cache[i].box_r == box_r && cache[i].box_c == box_c) {
+            out = cache[i].tmap;
+            return true;
+        }
+    }
+    uint64_t gdim[2] = {static_cast<uint64_t>(cols), static_cast<uint64_t>(rows)};
+    uint64_t gstr[1] = {static_cast<uint64_t>(ld)};
+    uint32_t bdim[2] = {static_cast<uint32_t>(box_c), static_cast<uint32_t>(box_r)};
+    uint32_t estr[2] = {1u, 1u};
+    CUtensorMapSwizzle swz = (box_c == 128) ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B;
+    CUresult r = cuTensorMapEncodeTiled(
+        &out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(ptr),
+        gdim, gstr, bdim, estr,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, swz,
+        CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (r != CUDA_SUCCESS) return false;
+    cache[next_slot] = {ptr, rows, cols, box_r, box_c, ld, out, true};
+    next_slot = (next_slot + 1) & 31;
+    return true;
+}
+
+template <int BM, int BN, int BK, int STAGES, int WARPS_M, int WARPS_N, int MIN_CTAS>
+static int launch_fp8_tma_way(
+    const void* A, const void* B, const float* sa, const float* sb,
+    const __nv_bfloat16* C, __nv_bfloat16* O, float* partial,
+    int32_t M, int32_t N, int32_t K, int32_t split_k, int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo,
+    float alpha, float beta, float softcap, int32_t act, bool hc, cudaStream_t st) {
+    CUtensorMap ta{}, tb{};
+    if (!build_tma_2d_fp8(A, M, K, lda, BM, BK, ta) || !build_tma_2d_fp8(B, N, K, ldb, BN, BK, tb)) return -1;
+    constexpr size_t kSmem = static_cast<size_t>(STAGES) * (BM + BN) * BK + static_cast<size_t>(STAGES) * sizeof(uint64_t);
+    constexpr int kThreads = WARPS_M * WARPS_N * 32;
+    const bool has_ep = (softcap > 0.0f || act != 0);
+    const bool use_c = hc && (partial == nullptr);
+    dim3 g((N + BN - 1) / BN, (M + BM - 1) / BM, split_k);
+    #define LAUNCH_TMA_CFG(EP, HC) do { \
+        auto fn = sm120_gemm_fp8_tma_kernel<BM, BN, BK, STAGES, WARPS_M, WARPS_N, MIN_CTAS, EP, HC>; \
+        static bool _init = false; \
+        if (!_init && kSmem > 48 * 1024) { \
+            cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)); \
+            _init = true; \
+        } \
+        fn<<<g, kThreads, kSmem, st>>>(ta, tb, sa, sb, HC ? C : nullptr, O, partial, M, N, K, split_k, ldc, ldo, alpha, beta, softcap, act); \
+    } while (0)
+    if (!has_ep && !use_c) { LAUNCH_TMA_CFG(false, false); }
+    else if (!has_ep && use_c) { LAUNCH_TMA_CFG(false, true); }
+    else if (has_ep && !use_c) { LAUNCH_TMA_CFG(true, false); }
+    else { LAUNCH_TMA_CFG(true, true); }
+    #undef LAUNCH_TMA_CFG
+    return static_cast<int>(cudaGetLastError());
 }
 
 void* get_persistent_gemm_scratch(int64_t need_bytes, cudaStream_t st, int64_t* cap_out) {
@@ -1493,6 +1755,55 @@ int sm120_einsum_gemm_bf16(
     int32_t ta, int32_t tb, int32_t sym, float alpha, float beta, float softcap, int32_t act, void* stream_ptr) {
     return sm120_einsum_gemm_bf16_ex(A, B, C, O, batch, M, N, K, lda, ldb, ldc, ldo, ba, bb, bc, bo, ta, tb, sym, alpha, beta, softcap, act, nullptr, 0, stream_ptr);
 }
+int sm120_einsum_gemm_fp8_e4m3_way(
+    const void* A, const void* B, const void* sa, const void* sb, const void* C, void* O,
+    int32_t M, int32_t N, int32_t K, int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo,
+    int32_t way_id, int32_t split_k_req, float alpha, float beta, float softcap, int32_t act,
+    void* scratch_ptr, int64_t scratch_bytes, void* stream_ptr) {
+    if (M <= 0 || N <= 0 || K <= 0) return 0;
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    const bool hc = (C != nullptr && beta != 0.0f);
+    const auto *sap = (const float*)sa, *sbp = (const float*)sb;
+    const auto *Cp = (const __nv_bfloat16*)C; auto *Op = (__nv_bfloat16*)O;
+
+    int32_t sk = (split_k_req > 1) ? split_k_req : 1;
+    const int32_t bk_way = (way_id == 3) ? 128 : 64;
+    if (sk > 1) {
+        const int32_t nk_tot = (K + bk_way - 1) / bk_way;
+        sk = std::max(1, std::min(sk, nk_tot));
+    }
+    float* partial = nullptr;
+    if (sk > 1) {
+        const int64_t out_f32 = static_cast<int64_t>(M) * N * 4;
+        const int64_t need = align_up_i64(static_cast<int64_t>(sk) * out_f32, kAlignBytes);
+        if (scratch_ptr != nullptr && scratch_bytes >= need) partial = reinterpret_cast<float*>(scratch_ptr);
+        else {
+            int64_t cap = 0; void* p = get_persistent_gemm_scratch(need, st, &cap);
+            if (p && cap >= need) partial = reinterpret_cast<float*>(p); else sk = 1;
+        }
+    }
+
+    int rc = -1;
+    switch (way_id) {
+        case 0: rc = launch_fp8_tma_way<64, 64, 64, 3, 2, 2, 4>(A, B, sap, sbp, Cp, Op, partial, M, N, K, sk, lda, ldb, ldc, ldo, alpha, beta, softcap, act, hc, st); break;
+        case 1: rc = launch_fp8_tma_way<128, 64, 64, 3, 2, 2, 2>(A, B, sap, sbp, Cp, Op, partial, M, N, K, sk, lda, ldb, ldc, ldo, alpha, beta, softcap, act, hc, st); break;
+        case 2: rc = launch_fp8_tma_way<64, 128, 64, 3, 2, 2, 2>(A, B, sap, sbp, Cp, Op, partial, M, N, K, sk, lda, ldb, ldc, ldo, alpha, beta, softcap, act, hc, st); break;
+        case 3: rc = launch_fp8_tma_way<128, 128, 128, 3, 2, 4, 1>(A, B, sap, sbp, Cp, Op, partial, M, N, K, sk, lda, ldb, ldc, ldo, alpha, beta, softcap, act, hc, st); break;
+        case 4: rc = launch_fp8_tma_way<64, 256, 64, 4, 2, 4, 1>(A, B, sap, sbp, Cp, Op, partial, M, N, K, sk, lda, ldb, ldc, ldo, alpha, beta, softcap, act, hc, st); break;
+        case 5: rc = launch_fp8_tma_way<128, 128, 64, 3, 2, 4, 2>(A, B, sap, sbp, Cp, Op, partial, M, N, K, sk, lda, ldb, ldc, ldo, alpha, beta, softcap, act, hc, st); break;
+        default: rc = -1; break;
+    }
+    if (rc < 0) return rc;
+    if (partial != nullptr) {
+        const int64_t work = ((N & 1) == 0) ? (static_cast<int64_t>(M) * (N >> 1)) : (static_cast<int64_t>(M) * N);
+        const int rblks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(1024, (work + 255) / 256)));
+        if (hc) sm120_splitk_reduce_bf16_kernel<true><<<rblks, 256, 0, st>>>(partial, Cp, Op, 1, M, N, sk, ldc, ldo, 0, 0, alpha, beta, softcap, act);
+        else sm120_splitk_reduce_bf16_kernel<false><<<rblks, 256, 0, st>>>(partial, nullptr, Op, 1, M, N, sk, ldc, ldo, 0, 0, alpha, beta, softcap, act);
+        return static_cast<int>(cudaGetLastError());
+    }
+    return rc;
+}
+
 int sm120_einsum_gemm_fp8_e4m3_ex(
     const void* A, const void* B, const void* sa, const void* sb, const void* C, void* O,
     int32_t M, int32_t N, int32_t K, int64_t lda, int64_t ldb, int64_t ldc, int64_t ldo,
@@ -1503,6 +1814,39 @@ int sm120_einsum_gemm_fp8_e4m3_ex(
     const auto *Ap = (const uint8_t*)A, *Bp = (const uint8_t*)B;
     const auto *sap = (const float*)sa, *sbp = (const float*)sb;
     const auto *Cp = (const __nv_bfloat16*)C; auto *Op = (__nv_bfloat16*)O;
+
+    // Fast path: Blackwell SM120 TMA Multi-Way QMMA.16832 (0 scalar LDG, 0 OOB branches, 1 sync/K)
+    if (!sym && (((reinterpret_cast<uintptr_t>(A) & 15u) == 0) && ((reinterpret_cast<uintptr_t>(B) & 15u) == 0)
+        && ((lda & 15) == 0) && ((ldb & 15) == 0) && K >= 16)) {
+        const int64_t ctas_128x128 = static_cast<int64_t>((M + 127) / 128) * ((N + 127) / 128);
+        const int64_t ctas_64x128 = static_cast<int64_t>((M + 63) / 64) * ((N + 127) / 128);
+        const int64_t ctas_128x64 = static_cast<int64_t>((M + 127) / 128) * ((N + 63) / 64);
+        const int64_t ctas_64x64 = static_cast<int64_t>((M + 63) / 64) * ((N + 63) / 64);
+        int32_t way = 0;
+        int32_t sk = 1;
+        if (M >= 512 && N >= 512 && ctas_128x128 >= 170) {
+            way = (K >= 256) ? 3 : 5;  // 128x128x128 3-stage 128B TMA or 128x128x64 4-stage TMA
+        } else if (M >= 256 && N >= 1024 && ctas_128x128 >= 64) {
+            way = (N >= 2 * M && ((M + 63) / 64) * ((N + 255) / 256) >= 120) ? 4 : 3;
+        } else if (ctas_64x128 >= 170 && N >= M) {
+            way = 2;  // 64x128x64 3-stage TMA (2 CTAs/SM)
+        } else if (ctas_128x64 >= 170 && M > N) {
+            way = 1;  // 128x64x64 3-stage TMA (2 CTAs/SM)
+        } else {
+            way = (N > M && ctas_64x128 >= 64) ? 2 : ((M > N && ctas_128x64 >= 64) ? 1 : 0);
+            const int64_t base_ctas = (way == 2) ? ctas_64x128 : ((way == 1) ? ctas_128x64 : ctas_64x64);
+            if (base_ctas < 170 && K >= 512) {
+                const int64_t out_f32 = static_cast<int64_t>(M) * N * 4;
+                const int64_t avail = (scratch_ptr != nullptr) ? scratch_bytes : kMaxSplitKBytes;
+                const int32_t max_sk = (out_f32 > 0 && avail >= out_f32 * 2) ? static_cast<int32_t>(std::min<int64_t>(8, avail / out_f32)) : 1;
+                sk = std::min(max_sk, std::min(std::max(1, (K + 63) / 64), static_cast<int32_t>((340 + base_ctas - 1) / base_ctas)));
+            }
+        }
+        int rc = sm120_einsum_gemm_fp8_e4m3_way(
+            A, B, sa, sb, C, O, M, N, K, lda, ldb, ldc, ldo, way, sk,
+            alpha, beta, softcap, act, scratch_ptr, scratch_bytes, stream_ptr);
+        if (rc >= 0) return rc;
+    }
 
     const int64_t ctas128 = static_cast<int64_t>((M + 127) / 128) * ((N + 127) / 128);
     if ((sym && M >= 256) || (M >= 256 && N >= 256 && ctas128 >= 64)) {
