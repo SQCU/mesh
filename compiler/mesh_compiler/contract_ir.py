@@ -1,39 +1,27 @@
-"""Algebraic Contraction & Tile-Schedule Descriptor Library for ``MeshIRGraph``.
+"""Canonical Typed Contraction, Domain, & Online-Monoid Descriptor Library for ``MeshIRGraph``.
 
-NOTE: This module is NOT a standalone IR and does NOT replace general PyTorch FX
-graph parsing. General ``torch.fx.GraphModule`` / ``ExportedProgram`` graphs are
-always lifted into the single canonical ``MeshIRGraph`` first; this library provides
-pure algebraic contraction, epilogue, online-monoid streaming softmax, and
-mixed-stratum tile-schedule descriptors consumed by ``MeshIRGraph`` lowering passes
-(``PassFuseEinsumAndStreamingChains``, ``PassSynthesizeBlockSplitDomains``, ``PassVerifyTypedDomains``):
-  - ``EinsumContract``: arbitrary strided batched 2-tensor contraction
-    ``O[B, M, N] = sum_K A[B, M, K] * B[B, K, N]`` supporting zero-copy
-    transposes, interleaved head layouts (BSHD / BHSD), and GQA broadcasts
-    (stride = 0 along group-shared axes).
-  - ``EpilogueSpec``: composable cooperative-tensor epilogue DAG
-    (scale, residual accumulation, softcap, SiLU/GeLU/ReLU/tanh).
-  - ``StreamingSoftmaxContract``: algebraic derivation of online-monoid
-    FlashAttention from ANY producer-consumer chain inside ``MeshIRGraph``
-      ``C1(Q, K) -> [scale / softcap / causal / window] -> softmax(L) -> C2(P, V)``
-    eliminating O(Q * KV) HBM materialization without naming ``sdpa``.
-  - ``DualContractionActSpec``: register-fused dual-accumulator contraction
-    ``act(X @ Wg^T) * (X @ Wu^T)`` derived from any sibling contraction pair.
+Provides purely geometric, domain-typed descriptors shared uniformly across all PyTorch
+contraction operations (``aten::mm``, ``aten::bmm``, ``aten::matmul``, ``aten::linear``,
+and frontend-desugared ``aten::einsum``) with zero frontend syntax strings in the IR:
+  - ``TensorAtom``, ``StratumSpec``, ``MixedTensorDomain``: uniform & BlockSplit domains.
+  - ``EpilogueSpec``: composable cooperative-tensor epilogue DAG.
+  - ``TensorContract``: strided batched 2D tensor contraction
+    ``O[B, M, N] = scale_a * sum_K A[B, M, K] * B[B, K, N] + scale_b * C[B, M, N]``.
+  - ``StreamingSoftmaxContract`` / ``StreamingSoftmaxSchedule``: online-monoid FlashAttention
+    derived algebraically from any ``C1(Q, K) -> softmax(L) -> C2(P, V)`` chain.
+  - ``DualContractionActSpec``, ``ChunkedOnlineLSEContract``, ``StateUpdateContract``.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dc_replace
 from enum import IntEnum
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 class TensorAtom(IntEnum):
-    """Canonical library storage / literal-MMA atom within a uniform or mixed-stratum tensor.
-
-    Non-library FP16 compute is intentionally excluded; use BF16 or FP8_E4M3 with
-    FP32 accumulation.
-    """
+    """Canonical library storage / literal-MMA atom within a uniform or mixed-stratum tensor."""
     BF16 = 0
     FP8_E4M3 = 2
     INT8_SYM = 3
@@ -73,12 +61,7 @@ class StratumSpec:
 
 @dataclass(frozen=True)
 class MixedTensorDomain:
-    """Universal tensor domain covering uniform BF16/FP8/INT8/INT4/NVFP4 AND intra-tensor mixed strata.
-
-    Isomorphic to ``codec_algebra.BlockSplitSum`` / ``CodecAtom``: carries exact channel permutation
-    ``perm_indices`` and logical unpadded width ``k_raw`` (zero-padded to ``k_pad`` inside ``pack_domain``).
-    All strata along the contracted axis accumulate directly into the same FP32 register tile.
-    """
+    """Universal tensor domain covering uniform BF16/FP8/INT8/INT4/NVFP4 AND intra-tensor mixed strata."""
     strata: Tuple[StratumSpec, ...] = field(default_factory=tuple)
     perm_indices: Tuple[int, ...] = ()
     k_raw: int = 0
@@ -227,17 +210,7 @@ class MixedTensorDomain:
 
 @dataclass(frozen=True)
 class StreamingSoftmaxSchedule:
-    """Unified FlashAttention-4-grade IR schedule lowered identically to Apple AIR and Blackwell SM120 SASS.
-
-    Captures all algorithmic optimizations at the IR level so both backends execute
-    the exact same loop structure, numeric algebra, and wave load-balancing:
-      1. Macro-tiling (bq, bkv, full_dv_resident=True -> zero redundant Q@K^T across D_v).
-      2. Algebraic base-2 softmax rewrite (scale_log2 = scale * log2(e) -> fast_exp2 / MUFU.EX2).
-      3. Causal / window loop splitting (unmasked interior loop + masked boundary + early exit).
-      4. FA4 conditional rescale elision (skip O *= alpha when running max does not jump).
-      5. Reverse-Q causal wave scheduling (longest causal blocks launch first).
-      6. Multi-stage async pipeline depth & mixed-dtype / BlockSplit Q,K,V domains.
-    """
+    """Unified FlashAttention-4-grade IR schedule lowered identically to Apple AIR and SM120 SASS."""
     bq: int = 64
     bkv: int = 64
     full_dv_resident: bool = True
@@ -251,7 +224,7 @@ class StreamingSoftmaxSchedule:
     q_domain: Optional[MixedTensorDomain] = None
     k_domain: Optional[MixedTensorDomain] = None
     v_domain: Optional[MixedTensorDomain] = None
-    p_quant_atom: TensorAtom = TensorAtom.BF16  # BF16, FP8_E4M3, INT8_SYM, or NVFP4_E2M1 for literal P@V!
+    p_quant_atom: TensorAtom = TensorAtom.BF16
     split_kv: int = 1
     swizzle_bits: int = 3
     tile_program: Any = None
@@ -269,6 +242,208 @@ _ATOM_BPE: Dict[TensorAtom, float] = {
     TensorAtom.NVFP4_E2M1: 4.5,
     TensorAtom.FP32: 32.0,
 }
+
+
+def row_major_strides(shape: Sequence[int]) -> Tuple[int, ...]:
+    if not shape:
+        return ()
+    strides = [1] * len(shape)
+    acc = 1
+    for i in range(len(shape) - 1, -1, -1):
+        strides[i] = acc
+        acc *= int(shape[i])
+    return tuple(strides)
+
+
+@dataclass(frozen=True)
+class EpilogueSpec:
+    """Composable elementwise epilogue fused directly into cooperative-tensor store."""
+    scale: float = 1.0
+    accum_out: bool = False
+    softcap: float = 0.0
+    act: str = ""  # "", "silu", "gelu", "relu", "tanh"
+    sym_upper_mirror: bool = False
+    accum_src: Optional[str] = None
+    scale_a: float = 1.0
+    scale_b: float = 0.0
+    debias_scheme: str = "none"
+
+    @property
+    def is_identity(self) -> bool:
+        return (
+            self.scale == 1.0
+            and not self.accum_out
+            and self.softcap == 0.0
+            and self.act == ""
+            and not self.sym_upper_mirror
+            and self.accum_src is None
+            and self.scale_a == 1.0
+            and self.scale_b == 0.0
+            and self.debias_scheme == "none"
+        )
+
+    def tag(self) -> str:
+        parts: List[str] = []
+        if self.accum_out:
+            parts.append("acc")
+        if self.sym_upper_mirror:
+            parts.append("sym")
+        if self.scale != 1.0:
+            parts.append(f"sc{abs(hash(round(self.scale, 6))) % 100000}")
+        if self.scale_a != 1.0 or self.scale_b != 0.0:
+            parts.append(f"ab{abs(hash((round(self.scale_a, 6), round(self.scale_b, 6)))) % 100000}")
+        if self.softcap != 0.0:
+            parts.append(f"cap{abs(hash(round(self.softcap, 6))) % 100000}")
+        if self.act:
+            parts.append(self.act)
+        if self.debias_scheme != "none":
+            parts.append(self.debias_scheme)
+        return "_".join(parts) if parts else "id"
+
+
+@dataclass(frozen=True)
+class TensorContract:
+    """Canonical strided batched 2D tensor contraction shared uniformly by all contraction ops.
+
+    Represents:
+        O[b, m, n] = scale_a * sum_{k=0..K-1} A[b, m, k] * B[b, k, n] + scale_b * C[b, m, n]
+    with exact element strides in A, B, and O (zero-copy for arbitrary transposes,
+    interleaved BSHD/BHSD layouts, symmetric upper-triangle mirror, and GQA broadcast
+    dimensions where stride == 0). Contains ZERO frontend syntax strings.
+    """
+    a_shape: Tuple[int, ...]
+    b_shape: Tuple[int, ...]
+    out_shape: Tuple[int, ...]
+    batch_dims: Tuple[int, ...]
+    batch_strides_a: Tuple[int, ...]
+    batch_strides_b: Tuple[int, ...]
+    batch_strides_o: Tuple[int, ...]
+    M: int
+    N: int
+    K: int
+    stride_a_m: int
+    stride_a_k: int
+    stride_b_k: int
+    stride_b_n: int
+    stride_o_m: int
+    stride_o_n: int
+    trans_a: bool
+    trans_b: bool
+    m_dims: Tuple[int, ...] = ()
+    m_strides_a: Tuple[int, ...] = ()
+    m_strides_o: Tuple[int, ...] = ()
+    epilogue: EpilogueSpec = field(default_factory=EpilogueSpec)
+    a_domain: Optional[MixedTensorDomain] = None
+    b_domain: Optional[MixedTensorDomain] = None
+    sym_upper_mirror: bool = False
+    accum_src: Optional[str] = None
+    scale_a: float = 1.0
+    scale_b: float = 0.0
+    debias_scheme: str = "none"
+    compute_atom: TensorAtom = TensorAtom.BF16
+
+    @property
+    def total_batch(self) -> int:
+        return math.prod(self.batch_dims) if self.batch_dims else 1
+
+    @property
+    def flops(self) -> int:
+        base = 2 * self.total_batch * self.M * self.N * self.K
+        return base // 2 if self.sym_upper_mirror else base
+
+    @classmethod
+    def from_matmul(
+        cls,
+        a_shape: Sequence[int],
+        b_shape: Sequence[int],
+        *,
+        a_strides: Optional[Sequence[int]] = None,
+        b_strides: Optional[Sequence[int]] = None,
+        trans_a: bool = False,
+        trans_b: bool = False,
+        epilogue: Optional[EpilogueSpec] = None,
+        a_domain: Optional[MixedTensorDomain] = None,
+        b_domain: Optional[MixedTensorDomain] = None,
+    ) -> "TensorContract":
+        """Directly build a canonical ``TensorContract`` for ``mm`` / ``bmm`` / ``matmul`` / ``linear``."""
+        sh_a = tuple(int(x) for x in a_shape)
+        sh_b = tuple(int(x) for x in b_shape)
+        if len(sh_a) < 2 or len(sh_b) < 2:
+            raise ValueError(f"TensorContract.from_matmul requires rank >= 2, got {sh_a} x {sh_b}")
+        st_a = tuple(int(x) for x in a_strides) if a_strides is not None else row_major_strides(sh_a)
+        st_b = tuple(int(x) for x in b_strides) if b_strides is not None else row_major_strides(sh_b)
+
+        if trans_a:
+            k_a, m_dim = sh_a[-2], sh_a[-1]
+            s_ak, s_am = st_a[-2], st_a[-1]
+        else:
+            m_dim, k_a = sh_a[-2], sh_a[-1]
+            s_am, s_ak = st_a[-2], st_a[-1]
+
+        if trans_b:
+            n_dim, k_b = sh_b[-2], sh_b[-1]
+            s_bn, s_bk = st_b[-2], st_b[-1]
+        else:
+            k_b, n_dim = sh_b[-2], sh_b[-1]
+            s_bk, s_bn = st_b[-2], st_b[-1]
+
+        if k_a != k_b:
+            raise ValueError(f"Matmul K mismatch: A={sh_a} (K={k_a}) vs B={sh_b} (K={k_b})")
+
+        ba_sh, ba_st = sh_a[:-2], st_a[:-2]
+        bb_sh, bb_st = sh_b[:-2], st_b[:-2]
+        nb = max(len(ba_sh), len(bb_sh))
+        pa_sh = (1,) * (nb - len(ba_sh)) + ba_sh
+        pa_st = (0,) * (nb - len(ba_st)) + ba_st
+        pb_sh = (1,) * (nb - len(bb_sh)) + bb_sh
+        pb_st = (0,) * (nb - len(bb_st)) + bb_st
+
+        b_dims: List[int] = []
+        b_st_a: List[int] = []
+        b_st_b: List[int] = []
+        for da, sa_i, db, sb_i in zip(pa_sh, pa_st, pb_sh, pb_st):
+            if da != db and da != 1 and db != 1:
+                raise ValueError(f"Incompatible batch dims {ba_sh} vs {bb_sh}")
+            b_dims.append(max(da, db))
+            b_st_a.append(sa_i if da > 1 else 0)
+            b_st_b.append(sb_i if db > 1 else 0)
+
+        out_shape = tuple(b_dims) + (m_dim, n_dim)
+        out_st = row_major_strides(out_shape)
+        eff_ta = (s_am == 1 and s_ak != 1) if (m_dim > 1 and k_a > 1) else False
+        eff_tb = (s_bk == 1 and s_bn != 1) if (n_dim > 1 and k_b > 1) else (s_bk <= s_bn)
+        ep = epilogue or EpilogueSpec()
+        return cls(
+            a_shape=sh_a,
+            b_shape=sh_b,
+            out_shape=out_shape,
+            batch_dims=tuple(b_dims),
+            batch_strides_a=tuple(b_st_a),
+            batch_strides_b=tuple(b_st_b),
+            batch_strides_o=out_st[:-2],
+            M=m_dim,
+            N=n_dim,
+            K=k_a,
+            stride_a_m=s_am if m_dim > 1 else k_a,
+            stride_a_k=s_ak if k_a > 1 else 1,
+            stride_b_k=s_bk if k_b > 1 else 1,
+            stride_b_n=s_bn if n_dim > 1 else k_b,
+            stride_o_m=out_st[-2] if m_dim > 1 else n_dim,
+            stride_o_n=out_st[-1] if n_dim > 1 else 1,
+            trans_a=eff_ta,
+            trans_b=eff_tb,
+            m_dims=(m_dim,),
+            m_strides_a=(s_am if m_dim > 1 else k_a,),
+            m_strides_o=(out_st[-2] if m_dim > 1 else n_dim,),
+            epilogue=ep,
+            a_domain=a_domain,
+            b_domain=b_domain,
+            sym_upper_mirror=ep.sym_upper_mirror,
+            accum_src=ep.accum_src,
+            scale_a=ep.scale_a,
+            scale_b=ep.scale_b,
+            debias_scheme=ep.debias_scheme,
+        )
 
 
 def _resolve_node_arch(target: str, abi_version: int, node_arch: Any = None) -> Any:
@@ -309,40 +484,17 @@ def _estimate_fused_gemm_us(
     dynamic_b: bool = False,
 ) -> float:
     """Unified ``TileMonoidProgram`` + ``NodeArch`` latency (us) for a contraction + dynamic pack."""
-    from .tile_monoid_ir import compile_tile_monoid_program, lift_einsum_contract_to_tile_ir
+    from .tile_monoid_ir import compile_tile_monoid_program, lift_contract_to_tile_ir
 
     k_tot = max(1, int(a_dom.k_pad))
-    ec = EinsumContract(
-        equation="mk,nk->mn",
-        a_sub="mk",
-        b_sub="nk",
-        out_sub="mn",
-        a_shape=(int(M), k_tot),
-        b_shape=(int(N), k_tot),
-        out_shape=(int(M), int(N)),
-        batch_axes=(),
-        m_axes=("m",),
-        n_axes=("n",),
-        k_axes=("k",),
-        batch_dims=(),
-        M=int(M),
-        N=int(N),
-        K=k_tot,
-        batch_strides_a=(),
-        batch_strides_b=(),
-        batch_strides_o=(),
-        stride_a_m=k_tot,
-        stride_a_k=1,
-        stride_b_k=1,
-        stride_b_n=k_tot,
-        stride_o_m=int(N),
-        stride_o_n=1,
-        trans_a=False,
+    ec = TensorContract.from_matmul(
+        (int(M), k_tot),
+        (int(N), k_tot),
         trans_b=True,
         a_domain=a_dom,
         b_domain=b_dom,
     )
-    prog = compile_tile_monoid_program(lift_einsum_contract_to_tile_ir(ec), node)
+    prog = compile_tile_monoid_program(lift_contract_to_tile_ir(ec), node)
     assert prog.selected_plan is not None
     eff_bw = max(node.total_dram_bw_gbs * node.mem_bw_efficiency, 1.0)
     t_pack = 0.0
@@ -395,12 +547,7 @@ def solve_optimal_gemm_domains(
     can_fp8: bool = True,
     node_arch: Any = None,
 ) -> Tuple[MixedTensorDomain, MixedTensorDomain, float, float]:
-    """Unified ``CodecExpr`` + ``NodeArch`` Pareto solver for ANY contraction.
-
-    Returns ``(a_domain, b_domain, predicted_snr_db, rel_cost)`` minimizing physical ``NodeArch``
-    roofline latency subject to ``CodecExpr`` composite ``SNR >= min_snr_db`` using real per-channel
-    weight energy norms (and computing exact ``perm_indices`` + ``K_raw -> K_pad`` alignment).
-    """
+    """Unified ``CodecExpr`` + ``NodeArch`` + ``TileMonoidProgram`` Pareto domain solver."""
     node = _resolve_node_arch(target, abi_version, node_arch)
     k_raw = int(K)
     k_pad = ((k_raw + 63) // 64) * 64 if k_raw > 0 else 64
@@ -495,7 +642,6 @@ def _estimate_attention_us(
     eff_bw = max(node.total_dram_bw_gbs * node.mem_bw_efficiency, 1.0)
     alu_tf = max(node.alu_f32_tflops, 0.1)
 
-    # Attention MMA duty cycle (~0.55 due to interleaved softmax SFU, rescale, and tile sync)
     attn_mma_eff = 0.55
     t_qk = 0.0
     for sq, sk in zip(q_dom.strata, k_dom.strata):
@@ -515,7 +661,6 @@ def _estimate_attention_us(
     hbm_bytes = B * (Q * Dk * q_bpe + KV * Dk * k_bpe + KV * Dv * v_bpe + Q * Dv * 16.0) / 8.0
     t_mem = (hbm_bytes / (eff_bw * 1e9)) * 1e6
 
-    # Dynamic Q/K/(V) pack cost (reads BF16, writes packed bytes)
     t_pack = 0.0
     if not q_dom.is_uniform_bf16:
         t_pack += node.launch_alpha_us + (B * (Q + KV) * Dk * (16.0 + q_bpe) / 8.0) / (eff_bw * 1e9) * 1e6
@@ -592,11 +737,7 @@ def select_streaming_softmax_schedule(
     p_quant_atom: Optional[TensorAtom] = None,
     node_arch: Any = None,
 ) -> StreamingSoftmaxSchedule:
-    """Select the canonical FA4-grade IR schedule for any StreamingSoftmaxContract & backend.
-
-    Never defaults silently to unsplit BF16: if operand domains were not already solved by
-    ``PassSynthesizeBlockSplitDomains``, invokes ``solve_optimal_attention_domains`` directly.
-    """
+    """Select the canonical FA4-grade IR schedule for any StreamingSoftmaxContract & backend."""
     node = _resolve_node_arch(target, abi_version, node_arch)
     if q_domain is None and sc.q_domain is None and k_domain is None and sc.k_domain is None:
         qd, kd, vd_auto, _, _ = solve_optimal_attention_domains(
@@ -608,7 +749,6 @@ def select_streaming_softmax_schedule(
         kd = k_domain or sc.k_domain or qd
         vd = v_domain or sc.v_domain or MixedTensorDomain.uniform(sc.D_v, TensorAtom.BF16)
 
-    # Choose P quantization atom to match V's literal MMA flavor (e.g. 4@4, 8@8, or 16@16)
     if p_quant_atom is not None:
         pa = p_quant_atom
     elif vd.is_uniform and vd.primary_atom in (TensorAtom.FP8_E4M3, TensorAtom.INT8_SYM, TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM):
@@ -616,11 +756,7 @@ def select_streaming_softmax_schedule(
     else:
         pa = TensorAtom.BF16
 
-    from dataclasses import replace as _dc_replace
-    from .tile_monoid_ir import (
-        compile_tile_monoid_program,
-        lift_streaming_softmax_to_tile_ir,
-    )
+    from .tile_monoid_ir import compile_tile_monoid_program, lift_streaming_softmax_to_tile_ir
 
     sc_typed = _dc_replace(sc, q_domain=qd, k_domain=kd, v_domain=vd)
     prog = compile_tile_monoid_program(lift_streaming_softmax_to_tile_ir(sc_typed), node)
@@ -653,433 +789,6 @@ def select_streaming_softmax_schedule(
     )
 
 
-def _row_major_strides(shape: Sequence[int]) -> Tuple[int, ...]:
-    if not shape:
-        return ()
-    strides = [1] * len(shape)
-    acc = 1
-    for i in range(len(shape) - 1, -1, -1):
-        strides[i] = acc
-        acc *= int(shape[i])
-    return tuple(strides)
-
-
-def _expand_ellipsis(sub: str, ndim: int, avail_letters: List[str]) -> Tuple[str, str]:
-    if "..." not in sub:
-        return sub, ""
-    before, after = sub.split("...", 1)
-    n_ell = ndim - (len(before) + len(after))
-    if n_ell < 0:
-        raise ValueError(f"Einsum subscript {sub!r} has too many dims for rank {ndim}")
-    ell = "".join(avail_letters[:n_ell])
-    return before + ell + after, ell
-
-
-def normalize_einsum_equation(
-    equation: str, shapes: Sequence[Tuple[int, ...]]
-) -> Tuple[List[str], str]:
-    """Normalize an Einstein equation (handle whitespace, implicit output, ellipsis)."""
-    eq = equation.replace(" ", "")
-    if "->" in eq:
-        lhs_s, out_s = eq.split("->", 1)
-        explicit_out = True
-    else:
-        lhs_s, out_s = eq, ""
-        explicit_out = False
-    in_subs = lhs_s.split(",")
-    if len(in_subs) != len(shapes):
-        raise ValueError(f"Einsum expects {len(in_subs)} operands, got {len(shapes)}")
-
-    used = set(lhs_s.replace(".", "").replace(",", "")) | set(out_s.replace(".", ""))
-    avail = [c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" if c not in used]
-
-    ell_letters = ""
-    norm_in: List[str] = []
-    for sub, sh in zip(in_subs, shapes):
-        if "..." in sub:
-            if not ell_letters:
-                exp, ell_letters = _expand_ellipsis(sub, len(sh), avail)
-            else:
-                exp = sub.replace("...", ell_letters)
-            norm_in.append(exp)
-        else:
-            norm_in.append(sub)
-
-    if explicit_out:
-        norm_out = out_s.replace("...", ell_letters)
-    else:
-        counts: Dict[str, int] = {}
-        for sub in norm_in:
-            for ch in sub:
-                counts[ch] = counts.get(ch, 0) + 1
-        norm_out = ell_letters + "".join(sorted(ch for ch, c in counts.items() if c == 1 and ch not in ell_letters))
-
-    return norm_in, norm_out
-
-
-@dataclass(frozen=True)
-class EpilogueSpec:
-    """Composable elementwise epilogue fused directly into cooperative-tensor store."""
-    scale: float = 1.0
-    accum_out: bool = False
-    softcap: float = 0.0
-    act: str = ""  # "", "silu", "gelu", "relu", "tanh"
-    sym_upper_mirror: bool = False
-    accum_src: Optional[str] = None
-    scale_a: float = 1.0
-    scale_b: float = 0.0
-    debias_scheme: str = "none"  # "none", "dynamic_po2_gauge", "per_tile_absmax"
-
-    @property
-    def is_identity(self) -> bool:
-        return (
-            self.scale == 1.0
-            and not self.accum_out
-            and self.softcap == 0.0
-            and not self.act
-            and not self.sym_upper_mirror
-            and self.accum_src is None
-            and self.scale_a == 1.0
-            and self.scale_b == 0.0
-            and self.debias_scheme == "none"
-        )
-
-    def tag(self) -> str:
-        parts = []
-        if self.accum_out:
-            parts.append("a1")
-        if self.sym_upper_mirror:
-            parts.append("sym")
-        if self.scale != 1.0:
-            parts.append(f"sc{abs(hash(round(self.scale, 8))) % 100000}")
-        if self.scale_a != 1.0 or self.scale_b != 0.0:
-            parts.append(f"ab{abs(hash((round(self.scale_a, 6), round(self.scale_b, 6)))) % 100000}")
-        if self.softcap != 0.0:
-            parts.append(f"cap{abs(hash(round(self.softcap, 6))) % 100000}")
-        if self.act:
-            parts.append(self.act)
-        if self.debias_scheme != "none":
-            parts.append(self.debias_scheme)
-        return "_".join(parts) if parts else "id"
-
-
-@dataclass(frozen=True)
-class EinsumContract:
-    """Canonical strided batched 2D tensor contraction parsed from any Einstein equation.
-
-    Represents:
-        O[b, m, n] = scale_a * sum_{k=0..K-1} A[b, m, k] * B[b, k, n] + scale_b * C[b, m, n]
-    with exact element strides in A, B, and O (zero-copy for arbitrary transposes,
-    interleaved BSHD/BHSD layouts, symmetric upper-triangle mirror for SYRK / Polar-Express,
-    and GQA broadcast dimensions where stride == 0).
-    """
-    equation: str
-    a_sub: str
-    b_sub: str
-    out_sub: str
-    a_shape: Tuple[int, ...]
-    b_shape: Tuple[int, ...]
-    out_shape: Tuple[int, ...]
-    batch_axes: str
-    m_axes: str
-    n_axes: str
-    k_axes: str
-    batch_dims: Tuple[int, ...]
-    batch_strides_a: Tuple[int, ...]
-    batch_strides_b: Tuple[int, ...]
-    batch_strides_o: Tuple[int, ...]
-    M: int
-    N: int
-    K: int
-    stride_a_m: int
-    stride_a_k: int
-    stride_b_k: int
-    stride_b_n: int
-    stride_o_m: int
-    stride_o_n: int
-    trans_a: bool
-    trans_b: bool
-    epilogue: EpilogueSpec = field(default_factory=EpilogueSpec)
-    a_domain: Optional[MixedTensorDomain] = None
-    b_domain: Optional[MixedTensorDomain] = None
-    sym_upper_mirror: bool = False
-    accum_src: Optional[str] = None
-    scale_a: float = 1.0
-    scale_b: float = 0.0
-    debias_scheme: str = "none"
-    compute_atom: TensorAtom = TensorAtom.BF16
-
-    @property
-    def total_batch(self) -> int:
-        return math.prod(self.batch_dims) if self.batch_dims else 1
-
-    @property
-    def flops(self) -> int:
-        base = 2 * self.total_batch * self.M * self.N * self.K
-        return base // 2 if self.sym_upper_mirror else base
-
-
-def _contiguous_group_stride(
-    axes_str: str,
-    sub: str,
-    shape: Tuple[int, ...],
-    strides: Tuple[int, ...],
-) -> Optional[Tuple[int, int]]:
-    """Verify that `axes_str` forms a single contiguous stride-regular block in `sub`.
-
-    Returns (size, base_stride) where iterating flat idx 0..size-1 steps by `base_stride`,
-    or None if non-contiguous / split across multiple non-adjacent strides.
-    """
-    if not axes_str:
-        return (1, 0)
-    pos = [sub.index(ch) for ch in axes_str]
-    # Axes must appear in strictly increasing order inside `sub` (so flattening preserves order)
-    # and form a contiguous block (ignoring size-1 dims between them).
-    if pos != sorted(pos):
-        return None
-    for i in range(len(pos) - 1):
-        for p_mid in range(pos[i] + 1, pos[i + 1]):
-            if shape[p_mid] != 1:
-                return None
-    size = 1
-    for p in pos:
-        size *= int(shape[p])
-    # Innermost (rightmost) axis determines element step stride.
-    base_stride = int(strides[pos[-1]]) if size > 1 else 0
-    # Verify outer axes match exact packed stride product
-    expected = base_stride
-    for p in reversed(pos):
-        d = int(shape[p])
-        if d > 1 and int(strides[p]) != expected:
-            return None
-        expected *= d
-    return (size, base_stride)
-
-
-def parse_binary_einsum(
-    equation: str,
-    a_shape: Tuple[int, ...],
-    b_shape: Tuple[int, ...],
-    *,
-    a_strides: Optional[Tuple[int, ...]] = None,
-    b_strides: Optional[Tuple[int, ...]] = None,
-    epilogue: Optional[EpilogueSpec] = None,
-) -> Optional[EinsumContract]:
-    """Parse any binary Einstein contraction into a zero-copy strided 2D+batch contract.
-
-    Returns ``None`` if the equation requires non-GEMM scatter/trace/non-contiguous
-    index flattening (caller can fall back or split).
-    """
-    norm_in, out_sub = normalize_einsum_equation(equation, [a_shape, b_shape])
-    a_sub, b_sub = norm_in[0], norm_in[1]
-    if len(set(a_sub)) != len(a_sub) or len(set(b_sub)) != len(b_sub) or len(set(out_sub)) != len(out_sub):
-        return None  # repeated index within a single operand (trace/diagonal)
-
-    a_st = a_strides if a_strides is not None else _row_major_strides(a_shape)
-    b_st = b_strides if b_strides is not None else _row_major_strides(b_shape)
-
-    # Resolve dimension sizes (supporting size-1 broadcast on batch axes!)
-    dim_map: Dict[str, int] = {}
-    for ch, d in zip(a_sub, a_shape):
-        dim_map[ch] = int(d)
-    for ch, d in zip(b_sub, b_shape):
-        d_i = int(d)
-        if ch in dim_map:
-            if dim_map[ch] != d_i:
-                if dim_map[ch] == 1:
-                    dim_map[ch] = d_i
-                elif d_i != 1:
-                    return None
-        else:
-            dim_map[ch] = d_i
-
-    out_shape = tuple(dim_map[ch] for ch in out_sub)
-    out_st = _row_major_strides(out_shape)
-
-    set_a, set_b, set_o = set(a_sub), set(b_sub), set(out_sub)
-    # Every contracted axis must appear in both A and B (no pure unary reduction here)
-    k_set = (set_a & set_b) - set_o
-    if not k_set:
-        return None
-    if (set_a - set_b - set_o) or (set_b - set_a - set_o):
-        return None  # pure uncontracted sum axis on one operand
-
-    # Classify output axes into batch, M (free-A), N (free-B)
-    batch_list = [ch for ch in out_sub if ch in set_a and ch in set_b]
-    m_list = [ch for ch in out_sub if ch in set_a and ch not in set_b]
-    n_list = [ch for ch in out_sub if ch in set_b and ch not in set_a]
-    # Keep K axes in A's order
-    k_list = [ch for ch in a_sub if ch in k_set]
-
-    # Note: for GQA like "bghqd,bgkd->bghqk", `h` is in A and Out (not B) -> classified as M!
-    # Check if moving any outer non-contiguous M axis (like `h` in "bghqd,bgkd->bghqk") into batch
-    # with stride_b = 0 makes M contiguous! That handles GQA ZERO-COPY automatically!
-    def _try_build(b_ax: List[str], m_ax: List[str], n_ax: List[str], k_ax: List[str]) -> Optional[EinsumContract]:
-        b_str = "".join(b_ax)
-        m_str = "".join(m_ax)
-        n_str = "".join(n_ax)
-        k_str = "".join(k_ax)
-
-        ma = _contiguous_group_stride(m_str, a_sub, a_shape, a_st)
-        ka = _contiguous_group_stride(k_str, a_sub, a_shape, a_st)
-        kb = _contiguous_group_stride(k_str, b_sub, b_shape, b_st)
-        nb = _contiguous_group_stride(n_str, b_sub, b_shape, b_st)
-        mo = _contiguous_group_stride(m_str, out_sub, out_shape, out_st)
-        no = _contiguous_group_stride(n_str, out_sub, out_shape, out_st)
-        if None in (ma, ka, kb, nb, mo, no):
-            return None
-        M, s_am = ma
-        K_a, s_ak = ka
-        K_b, s_bk = kb
-        N, s_bn = nb
-        M_o, s_om = mo
-        N_o, s_on = no
-        if K_a != K_b or M != M_o or N != N_o:
-            return None
-
-        # Determine hardware transpose flags from inner-most (unit-stride) dimension!
-        # Apple AIR matmul2d:
-        #   trans_a = False -> tA ext=(K, M), str=(s_ak, s_am) [fast dim is K]
-        #   trans_a = True  -> tA ext=(M, K), str=(s_am, s_ak) [fast dim is M]
-        #   trans_b = True  -> tB ext=(K, N), str=(s_bk, s_bn) [fast dim is K, computes A @ B^T]
-        #   trans_b = False -> tB ext=(N, K), str=(s_bn, s_bk) [fast dim is N, computes A @ B]
-        trans_a = (s_am == 1 and s_ak != 1) if (M > 1 and K_a > 1) else False
-        trans_b = (s_bk == 1 and s_bn != 1) if (N > 1 and K_b > 1) else (s_bk <= s_bn)
-
-        # Output must have unit stride along N (or M==1) for cooperative_tensor_store_dv_b16
-        # (Or if s_om == 1 and s_on > 1, we can still store transposed tY with ext=(M, N), str=(s_om, s_on)!)
-        if s_on != 1 and N > 1:
-            return None
-
-        b_dims = tuple(dim_map[ch] for ch in b_ax)
-        b_st_a = tuple(
-            (a_st[a_sub.index(ch)] if (ch in a_sub and a_shape[a_sub.index(ch)] > 1) else 0)
-            for ch in b_ax
-        )
-        b_st_b = tuple(
-            (b_st[b_sub.index(ch)] if (ch in b_sub and b_shape[b_sub.index(ch)] > 1) else 0)
-            for ch in b_ax
-        )
-        b_st_o = tuple(out_st[out_sub.index(ch)] for ch in b_ax)
-
-        ep = epilogue or EpilogueSpec()
-        return EinsumContract(
-            equation=f"{a_sub},{b_sub}->{out_sub}",
-            a_sub=a_sub,
-            b_sub=b_sub,
-            out_sub=out_sub,
-            a_shape=tuple(int(x) for x in a_shape),
-            b_shape=tuple(int(x) for x in b_shape),
-            out_shape=out_shape,
-            batch_axes=b_str,
-            m_axes=m_str,
-            n_axes=n_str,
-            k_axes=k_str,
-            batch_dims=b_dims,
-            batch_strides_a=b_st_a,
-            batch_strides_b=b_st_b,
-            batch_strides_o=b_st_o,
-            M=M,
-            N=N,
-            K=K_a,
-            stride_a_m=s_am if M > 1 else K_a,
-            stride_a_k=s_ak if K_a > 1 else 1,
-            stride_b_k=s_bk if K_b > 1 else 1,
-            stride_b_n=s_bn if N > 1 else K_b,
-            stride_o_m=s_om if M > 1 else N,
-            stride_o_n=s_on if N > 1 else 1,
-            trans_a=trans_a,
-            trans_b=trans_b,
-            epilogue=ep,
-            sym_upper_mirror=ep.sym_upper_mirror,
-            accum_src=ep.accum_src,
-            scale_a=ep.scale_a,
-            scale_b=ep.scale_b,
-            debias_scheme=ep.debias_scheme,
-        )
-
-    res = _try_build(batch_list, m_list, n_list, k_list)
-    if res is not None:
-        return res
-
-    # GQA / broadcast promotion: if an outer M axis (e.g. `h` in `bghqd,bgkd->bghqk`) is not
-    # contiguous with the inner M axis `q` in Out or A, promote leading M axes into batch_axes
-    # with stride_b = 0! (Zero-copy GQA without repeat_interleave!)
-    if len(m_list) > 1:
-        for split in range(1, len(m_list)):
-            res = _try_build(batch_list + m_list[:split], m_list[split:], n_list, k_list)
-            if res is not None:
-                return res
-    # Same for leading N axes
-    if len(n_list) > 1:
-        for split in range(1, len(n_list)):
-            res = _try_build(batch_list + n_list[:split], m_list, n_list[split:], k_list)
-            if res is not None:
-                return res
-    return None
-
-
-def decompose_multi_einsum(
-    equation: str, shapes: Sequence[Tuple[int, ...]]
-) -> List[Tuple[str, int, int]]:
-    """Decompose an N-operand einsum into a minimum-FLOP tree of binary contractions.
-
-    Returns list of ``(binary_eq, idx_a, idx_b)`` where operand indices ``>= len(shapes)``
-    refer to outputs of previous steps.
-    """
-    norm_in, out_sub = normalize_einsum_equation(equation, shapes)
-    if len(norm_in) == 2:
-        return [(f"{norm_in[0]},{norm_in[1]}->{out_sub}", 0, 1)]
-
-    dim_map: Dict[str, int] = {}
-    for sub, sh in zip(norm_in, shapes):
-        for ch, d in zip(sub, sh):
-            dim_map[ch] = max(dim_map.get(ch, 1), int(d))
-
-    active: List[Tuple[int, str]] = [(i, s) for i, s in enumerate(norm_in)]
-    steps: List[Tuple[str, int, int]] = []
-    next_id = len(norm_in)
-
-    while len(active) > 2:
-        best_cost = None
-        best_pair = (0, 1)
-        best_out = ""
-        for i in range(len(active)):
-            for j in range(i + 1, len(active)):
-                si, sj = active[i][1], active[j][1]
-                other_chars = set(out_sub)
-                for k in range(len(active)):
-                    if k != i and k != j:
-                        other_chars.update(active[k][1])
-                all_ij = []
-                for ch in si + sj:
-                    if ch not in all_ij:
-                        all_ij.append(ch)
-                inter_out = "".join(ch for ch in all_ij if ch in other_chars)
-                cost = math.prod(dim_map[ch] for ch in all_ij)
-                if best_cost is None or cost < best_cost:
-                    best_cost = cost
-                    best_pair = (i, j)
-                    best_out = inter_out
-        i, j = best_pair
-        id_a, sa = active[i]
-        id_b, sb = active[j]
-        # Order operands so the innermost output axis belongs to B (unit-stride N output)
-        if best_out and best_out[-1] in sa and best_out[-1] not in sb:
-            id_a, sa, id_b, sb = id_b, sb, id_a, sa
-        steps.append((f"{sa},{sb}->{best_out}", id_a, id_b))
-        active.pop(j)
-        active.pop(i)
-        active.append((next_id, best_out))
-        next_id += 1
-
-    (id_a, sa), (id_b, sb) = active[0], active[1]
-    if out_sub and out_sub[-1] in sa and out_sub[-1] not in sb:
-        id_a, sa, id_b, sb = id_b, sb, id_a, sa
-    steps.append((f"{sa},{sb}->{out_sub}", id_a, id_b))
-    return steps
-
-
 @dataclass(frozen=True)
 class IndexGatherSpec:
     """Indexed KV-pool gather + local self-KV topology for StreamingSoftmaxContract."""
@@ -1087,11 +796,11 @@ class IndexGatherSpec:
     ctx_valid_name: str = "ctx_valid"
     ctx_len: int = 0
     kv_head_stride: int = 0
-    topology: str = "parallel"  # "parallel" | "causal" | "block_recurrent"
+    topology: str = "parallel"
     block_size: int = 1
     sub_block_size: int = 1
     has_self_kv: bool = True
-    far_bias_mode: int = 0  # 0=none, 1=per_head_full, 2=shared_tail
+    far_bias_mode: int = 0
     k_base: int = 0
 
     @property
@@ -1108,14 +817,7 @@ class IndexGatherSpec:
 
 @dataclass(frozen=True)
 class StreamingSoftmaxContract:
-    """Fused online-monoid streaming contraction chain (derived algebraically from einsum).
-
-    Represents:
-        S[b, q, k] = E1(sum_d Q[b, q, d] * K[b, k, d])
-        P[b, q, k] = softmax_k(S[b, q, k])
-        O[b, q, v] = sum_k P[b, q, k] * V[b, k, v]
-    compiled into ONE zero-O(Q*KV) HBM kernel (dense FA4 or indexed gather-GQA fwd/bwd).
-    """
+    """Fused online-monoid streaming contraction chain ``C1(Q, K) -> softmax(L) -> C2(P, V)``."""
     batch_dims: Tuple[int, ...]
     batch_strides_q: Tuple[int, ...]
     batch_strides_k: Tuple[int, ...]
@@ -1136,7 +838,7 @@ class StreamingSoftmaxContract:
     scale: float = 1.0
     softcap: float = 0.0
     causal: bool = False
-    causal_diag: int = 1  # mask k >= q + causal_diag (matches torch.triu(diagonal=1)!)
+    causal_diag: int = 1
     window_size: int = 0
     save_lse: bool = False
     q_domain: Optional[MixedTensorDomain] = None
@@ -1152,19 +854,13 @@ class StreamingSoftmaxContract:
 
     @property
     def flops(self) -> int:
-        # 2 * B * Q * KV * (D_k + D_v), halved when causal & Q == KV
         base = 2 * self.total_batch * self.Q_len * self.KV_len * (self.D_k + self.D_v)
         return base // 2 if (self.causal and self.Q_len == self.KV_len) else base
 
 
 @dataclass(frozen=True)
 class ChunkedOnlineLSEContract:
-    """Zero-[N, V] logits HBM streaming LM-head CE / Top-K KL distillation fwd+bwd.
-
-    Streams the vocabulary axis V in L2-resident chunks using library BF16 or FP8_E4M3
-    MMA with FP32 online-LSE accumulation, producing exact FP32 ``loss`` / ``lse``,
-    ``dH``, and optional ``dW`` without ever materializing an ``[N, V]`` logits tensor.
-    """
+    """Zero-[N, V] logits HBM streaming LM-head CE / Top-K KL distillation fwd+bwd."""
     N: int
     D: int
     V: int
@@ -1174,7 +870,7 @@ class ChunkedOnlineLSEContract:
     compute_dw: bool = False
     save_lse: bool = False
     compute_atom: TensorAtom = TensorAtom.BF16
-    debias_scheme: str = "none"  # "none", "dynamic_po2_gauge"
+    debias_scheme: str = "none"
 
     def __post_init__(self) -> None:
         validate_library_compute_atom(self.compute_atom)
@@ -1187,16 +883,7 @@ class ChunkedOnlineLSEContract:
 
 @dataclass(frozen=True)
 class StateUpdateContract:
-    """Vectorized single-launch fused optimizer & moment state update.
-
-    Operates over a device descriptor table of ``num_tensors`` parameters so Python
-    never loops per parameter. Supports:
-      - ``"adamw"``: decoupled AdamW + bias correction + optional on-device grad-norm clip
-      - ``"muon_mom_prep"``: Nesterov momentum prep + Frobenius norm^2
-      - ``"muon_ns"``: batched Polar-Express / Newton-Schulz orthogonalized weight update
-      - ``"grad_norm_clip"``: global L2 grad-norm^2 reduction
-      - ``"polyak_ema"``: exponential moving average parameter shadow update
-    """
+    """Vectorized single-launch fused optimizer & moment state update."""
     op_kind: str = "adamw"
     num_tensors: int = 1
     total_numel: int = 0
@@ -1225,11 +912,7 @@ class StateUpdateContract:
 
 @dataclass(frozen=True)
 class DualContractionActSpec:
-    """Register-fused dual-accumulator contraction: O = act(X @ Wg^T) * (X @ Wu^T).
-
-    Loads X ONCE into cooperative-tensor registers, accumulates D_g and D_u in parallel,
-    applies act(D_g) * D_u in registers, and writes ONE output tensor (3x less activation HBM).
-    """
+    """Register-fused dual-accumulator contraction: O = act(X @ Wg^T) * (X @ Wu^T)."""
     M: int
     N: int
     K: int
@@ -1250,8 +933,8 @@ class DualContractionActSpec:
 
 
 def match_streaming_softmax_pair(
-    c1: EinsumContract,
-    c2: EinsumContract,
+    c1: TensorContract,
+    c2: TensorContract,
     softmax_dim: int,
     *,
     scale: float = 1.0,
@@ -1261,55 +944,38 @@ def match_streaming_softmax_pair(
     window_size: int = 0,
     save_lse: bool = False,
 ) -> Optional[StreamingSoftmaxContract]:
-    """Algebraically verify that ``C1(Q, K) -> softmax(dim) -> C2(P, V)`` forms a valid
-    online associative monoid streaming contraction over the reduction axis ``L``.
-
-    Works for ANY index letters, ANY batch/head/GQA layout (BHSD, BSHD, etc.),
-    and ANY D_k, D_v (no named ``sdpa`` op required).
-    """
+    """Algebraically verify ``C1(Q, K) -> softmax(dim) -> C2(P, V)`` purely from tensor geometry."""
     ndim_s = len(c1.out_shape)
     sm_ax = softmax_dim if softmax_dim >= 0 else (ndim_s + softmax_dim)
-    if sm_ax < 0 or sm_ax >= ndim_s or sm_ax >= len(c2.a_sub):
+    # Softmax must act on C1's innermost unit-stride N axis (which equals C2's innermost unit-stride K axis)
+    if sm_ax != ndim_s - 1 or c1.out_shape != c2.a_shape:
         return None
-    l_char_c1 = c1.out_sub[sm_ax]
-    l_char_c2 = c2.a_sub[sm_ax]
-
-    # Axis L (alpha-equivalent between c1 and c2!) must be C1's free-N axis AND C2's contracted-K axis!
-    if c1.n_axes != l_char_c1 or c2.k_axes != l_char_c2:
+    if int(c1.out_shape[sm_ax]) != c1.N or c1.N != c2.K:
         return None
-    # C1 and C2 must share identical batch dimensions and identical M (query) axis!
-    if c1.batch_dims != c2.batch_dims or c1.M != c2.M or c1.N != c2.K:
+    if c1.batch_dims != c2.batch_dims or c1.M != c2.M:
         return None
-    # C1 produces Q@K^T (K contracted over D_k, fast dim D_k on Q and K)
     if c1.trans_a or not c1.trans_b:
         return None
-    # C2 consumes P (row-major [Q, L]) and V (fast dim D_v: trans_b == False)
     if c2.trans_a or c2.trans_b:
         return None
-    if c1.stride_o_n != 1 or c2.stride_o_n != 1:
+    if c1.stride_o_n != 1 or c2.stride_o_n != 1 or c2.stride_a_k != 1:
         return None
 
-    # If causal masking applies to the innermost query axis while outer M axes exist
-    # (e.g. GQA "bghqd,bgkd->bghqk" where M folded "hq"), promote outer M axes into batch
-    # with stride_k = stride_v = 0 so q in [0, Q_len) matches causal_diag exactly!
     b_dims = list(c1.batch_dims)
     b_sq = list(c1.batch_strides_a)
     b_sk = list(c1.batch_strides_b)
     b_sv = list(c2.batch_strides_b)
     b_so = list(c2.batch_strides_o)
     q_len = c1.M
-    if len(c1.m_axes) > 1 and (causal or window_size > 0):
-        outer_m = c1.m_axes[:-1]
-        inner_q = c1.m_axes[-1]
-        q_len = int(c1.a_shape[c1.a_sub.index(inner_q)])
-        a_st = _row_major_strides(c1.a_shape)
-        o_st = _row_major_strides(c2.out_shape)
-        for ch in outer_m:
-            b_dims.append(int(c1.a_shape[c1.a_sub.index(ch)]))
-            b_sq.append(int(a_st[c1.a_sub.index(ch)]))
+    # Promote outer M dims (e.g. GQA group heads) into batch with stride_k=stride_v=0 when causal/windowed
+    if len(c1.m_dims) > 1 and (causal or window_size > 0):
+        q_len = int(c1.m_dims[-1])
+        for d_outer, st_a_o, st_o_o in zip(c1.m_dims[:-1], c1.m_strides_a[:-1], c2.m_strides_o[:-1]):
+            b_dims.append(int(d_outer))
+            b_sq.append(int(st_a_o))
             b_sk.append(0)
             b_sv.append(0)
-            b_so.append(int(o_st[c2.out_sub.index(ch)]))
+            b_so.append(int(st_o_o))
 
     return StreamingSoftmaxContract(
         batch_dims=tuple(b_dims),

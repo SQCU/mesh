@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unified Blackwell SM120 (sm_120a) Strictly-Library-Dtype Einsum, FA4, Draft & Optimizer Backend.
 
-Consumes the 4 generalized IR contracts from ``einsum_ir.py``:
-  1. ``EinsumContract``           -> ``libsm120_einsum_ops.so`` (3 roofline GEMM families:
+Consumes the 4 generalized IR contracts from ``contract_ir.py``:
+  1. ``TensorContract``           -> ``libsm120_einsum_ops.so`` (3 roofline GEMM families:
                                      skinny Split-K, medium Split-K MMA, 128x128 3-stage BF16 &
                                      FP8_E4M3 MMA + native PO2-gauge BF16->FP8 + Polar-Express)
                                      & ``libsm120_einsum_fa4.so`` (mixed BF16+NVFP4)
@@ -35,14 +35,14 @@ import torch
 from . import numerics_ir as _numerics_ir
 from .codec_registry import MemScope
 from .compiled_plan import ScopedWorkspaceOwner, ScopedWorkspacePlan, WorkspaceSlotSpec
-from .einsum_ir import (
+from .contract_ir import (
     ChunkedOnlineLSEContract,
     DualContractionActSpec,
-    EinsumContract,
     MixedTensorDomain,
     StateUpdateContract,
     StreamingSoftmaxContract,
     TensorAtom,
+    TensorContract,
     select_streaming_softmax_schedule,
     validate_library_compute_atom,
 )
@@ -531,7 +531,7 @@ def quantize_nvfp4_blk16(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, t
 
 
 # ============================================================================
-# CONTRACT 1: EinsumContract & Polar-Express / Newton-Schulz Orthogonalization
+# CONTRACT 1: TensorContract & Polar-Express / Newton-Schulz Orthogonalization
 # ============================================================================
 
 
@@ -624,198 +624,6 @@ def _estimate_fp8_splitk_scratch(
         return 0
     eff_sk = min(8, (32 << 20) // out_f32, max(1, (k + bk_way - 1) // bk_way), (256 + base - 1) // base)
     return _align_up(eff_sk * out_f32) if eff_sk > 1 else 0
-
-
-def select_fp8_tma_way_sm120(
-    ec: EinsumContract,
-    ops: ctypes.CDLL,
-    a: torch.Tensor,
-    b: torch.Tensor,
-    out: torch.Tensor,
-    *,
-    sa: Optional[torch.Tensor],
-    sb: Optional[torch.Tensor],
-    c: Optional[torch.Tensor],
-    lda: int,
-    ldb: int,
-    ldc: int,
-    ldo: int,
-    alpha: float,
-    beta: float,
-    softcap: float,
-    act_kind: int,
-    stream: int,
-    allow_measure: bool = True,
-) -> tuple[int, int]:
-    """Select the Pareto-optimal SM120 TMA FP8 way via TileMonoidIR + cached AOT micro-timing."""
-    key = (int(ec.M), int(ec.N), int(ec.K), 1 if (c is not None and beta != 0.0) else 0, 1 if (softcap > 0.0 or act_kind != 0) else 0)
-    cached = _FP8_TMA_PARETO_CACHE.get(key)
-    if cached is not None:
-        return cached
-
-    from .hardware_model import RTX_5090_NODE
-    from .tile_monoid_ir import (
-        ParetoTilePlan,
-        compile_tile_monoid_program,
-        lift_einsum_contract_to_tile_ir,
-    )
-
-    can_measure = allow_measure and (not torch.cuda.is_current_stream_capturing())
-
-    def _measure_way(plan: ParetoTilePlan) -> float:
-        is_gemv_p = str(getattr(plan, "exec_mode", "") or "").strip().lower() == "gemv"
-        wid = 6 if is_gemv_p else _FP8_TMA_WAY_MAP.get((plan.bm, plan.bn, plan.bk), -1)
-        if wid < 0 or (wid == 6 and int(ec.M) > 16):
-            return float("inf")
-        sa_p = sa.data_ptr() if sa is not None else 0
-        sb_p = sb.data_ptr() if sb is not None else 0
-        c_p = c.data_ptr() if c is not None else 0
-        # 2 warmup + 8 timed launches for crisp AOT Pareto tie-breaking
-        for _ in range(2):
-            rc = ops.sm120_einsum_gemm_fp8_e4m3_way(
-                a.data_ptr(), b.data_ptr(), sa_p, sb_p, c_p, out.data_ptr(),
-                int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo,
-                wid, int(plan.split_factor), alpha, beta, softcap, act_kind, 0, 0, stream,
-            )
-            if rc != 0:
-                return float("inf")
-        ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        ev0.record()
-        for _ in range(8):
-            ops.sm120_einsum_gemm_fp8_e4m3_way(
-                a.data_ptr(), b.data_ptr(), sa_p, sb_p, c_p, out.data_ptr(),
-                int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo,
-                wid, int(plan.split_factor), alpha, beta, softcap, act_kind, 0, 0, stream,
-            )
-        ev1.record()
-        ev1.synchronize()
-        return float(ev0.elapsed_time(ev1)) * 1000.0 / 8.0
-
-    prog = compile_tile_monoid_program(
-        lift_einsum_contract_to_tile_ir(ec),
-        RTX_5090_NODE,
-        measure_fn=_measure_way if can_measure else None,
-    )
-    sel = prog.selected_plan
-    is_gemv_s = sel is not None and str(getattr(sel, "exec_mode", "") or "").strip().lower() == "gemv" and int(ec.M) <= 16
-    wid = 6 if is_gemv_s else (_FP8_TMA_WAY_MAP.get((sel.bm, sel.bn, sel.bk), 3) if sel is not None else 3)
-    sk = int(sel.split_factor) if sel is not None else 1
-    _FP8_TMA_PARETO_CACHE[key] = (wid, sk)
-    return wid, sk
-
-
-def run_einsum_contract_sm120(
-    ec: EinsumContract,
-    a: torch.Tensor,
-    b: torch.Tensor,
-    out: Optional[torch.Tensor] = None,
-    *,
-    c: Optional[torch.Tensor] = None,
-    sa: Optional[torch.Tensor] = None,
-    sb: Optional[torch.Tensor] = None,
-    a_hi: Optional[torch.Tensor] = None,
-    b_hi: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """Execute an ``EinsumContract`` on SM120 via roofline BF16 / FP8_E4M3 / NVFP4 kernels."""
-    atom = validate_library_compute_atom(ec.compute_atom)
-    if out is None:
-        out = torch.empty(ec.out_shape, dtype=torch.bfloat16, device=a.device)
-    stream = _current_cuda_stream_ptr(out.device)
-    sym = 1 if (ec.sym_upper_mirror or ec.epilogue.sym_upper_mirror) else 0
-    alpha = float(ec.scale_a) * float(ec.epilogue.scale)
-    beta = float(ec.scale_b) if c is not None else 0.0
-    if beta == 0.0 and ec.epilogue.accum_out and c is not None:
-        beta = 1.0
-    softcap = float(ec.epilogue.softcap)
-    act_kind = _ACT_KIND_MAP.get(str(ec.epilogue.act).strip().lower(), 0)
-
-    ad, bd = ec.a_domain, ec.b_domain
-    flavor = ad.mma_flavor(bd) if (ad is not None and bd is not None) else ""
-    if flavor in ("4@4_nvfp4", "mixed_strata"):
-        assert sa is not None and sb is not None
-        fa4 = load_sm120_einsum_lib()
-        d_bf16 = int(a_hi.shape[-1]) if a_hi is not None else 0
-        bm, bn, _bk, stages, sk, exec_mode = _extract_tile_plan_fields(getattr(ec, "tile_program", None))
-        exec_flags = 0x80 if (exec_mode == "gemv" or (int(ec.M) <= 16 and exec_mode == "")) else 0
-        rc = fa4.sm120_launch_einsum_mixed_bf16_nvfp4(
-            a_hi.data_ptr() if a_hi is not None else 0, b_hi.data_ptr() if b_hi is not None else 0,
-            a.data_ptr(), b.data_ptr(), sa.data_ptr(), sb.data_ptr(), out.data_ptr(),
-            int(ec.M), int(ec.N), d_bf16, int(a.shape[-1]) * 2, alpha, softcap, act_kind,
-            bm, bn, stages, sk, exec_flags, 0, 0, stream,
-        )
-        _check_cuda_rc(rc, "sm120_launch_einsum_mixed_bf16_nvfp4")
-        return out
-
-    ops = load_sm120_ops_lib()
-    lda = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m)
-    ldb = int(ec.stride_b_n if ec.trans_b else ec.stride_b_k)
-    ldc = int(c.stride(-2)) if (c is not None and c.ndim >= 2) else int(ec.stride_o_m)
-    ldo = int(ec.stride_o_m)
-    fp8_dtypes = (torch.uint8, getattr(torch, "float8_e4m3fn", torch.uint8))
-
-    if a.dtype in fp8_dtypes or (atom == TensorAtom.FP8_E4M3 and sa is not None and sb is not None):
-        if sym == 0 and int(ec.M) <= 16:
-            rc = ops.sm120_einsum_gemm_fp8_e4m3_way(
-                a.data_ptr(), b.data_ptr(), sa.data_ptr() if sa is not None else 0, sb.data_ptr() if sb is not None else 0,
-                c.data_ptr() if c is not None else 0, out.data_ptr(),
-                int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo, 6, 0,
-                alpha, beta, softcap, act_kind, 0, 0, stream,
-            )
-            _check_cuda_rc(rc, "sm120_einsum_gemm_fp8_e4m3_way")
-            return out
-        tma_ok = (
-            sym == 0
-            and (a.data_ptr() & 15) == 0
-            and (b.data_ptr() & 15) == 0
-            and (lda & 15) == 0
-            and (ldb & 15) == 0
-            and int(ec.K) >= 16
-        )
-        if tma_ok:
-            wid, sk = select_fp8_tma_way_sm120(
-                ec, ops, a, b, out,
-                sa=sa, sb=sb, c=c, lda=lda, ldb=ldb, ldc=ldc, ldo=ldo,
-                alpha=alpha, beta=beta, softcap=softcap, act_kind=act_kind, stream=stream,
-            )
-            rc = ops.sm120_einsum_gemm_fp8_e4m3_way(
-                a.data_ptr(), b.data_ptr(), sa.data_ptr() if sa is not None else 0, sb.data_ptr() if sb is not None else 0,
-                c.data_ptr() if c is not None else 0, out.data_ptr(),
-                int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo, wid, sk,
-                alpha, beta, softcap, act_kind, 0, 0, stream,
-            )
-            _check_cuda_rc(rc, "sm120_einsum_gemm_fp8_e4m3_way")
-            return out
-        rc = ops.sm120_einsum_gemm_fp8_e4m3_ex(
-            a.data_ptr(), b.data_ptr(), sa.data_ptr() if sa is not None else 0, sb.data_ptr() if sb is not None else 0,
-            c.data_ptr() if c is not None else 0, out.data_ptr(),
-            int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo, sym, alpha, beta, softcap, act_kind, 0, 0, stream,
-        )
-        _check_cuda_rc(rc, "sm120_einsum_gemm_fp8_e4m3_ex")
-        return out
-
-    a_b = a if a.dtype == torch.bfloat16 else a.to(torch.bfloat16)
-    b_b = b if b.dtype == torch.bfloat16 else b.to(torch.bfloat16)
-    c_b = (c if c.dtype == torch.bfloat16 else c.to(torch.bfloat16)) if c is not None else None
-    if (atom == TensorAtom.FP8_E4M3 or flavor == "8@8_fp8") and int(ec.total_batch) == 1:
-        rc = ops.sm120_einsum_gemm_bf16_to_fp8_e4m3(
-            a_b.data_ptr(), b_b.data_ptr(), c_b.data_ptr() if c_b is not None else 0, out.data_ptr(),
-            int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo,
-            1 if ec.trans_a else 0, 1 if ec.trans_b else 0, sym, alpha, beta, softcap, act_kind, stream,
-        )
-        _check_cuda_rc(rc, "sm120_einsum_gemm_bf16_to_fp8_e4m3")
-        return out
-
-    ba = int(ec.batch_strides_a[-1]) if ec.batch_strides_a else 0
-    bb = int(ec.batch_strides_b[-1]) if ec.batch_strides_b else 0
-    bo = int(ec.batch_strides_o[-1]) if ec.batch_strides_o else 0
-    bc = int(c_b.stride(-3)) if (c_b is not None and c_b.ndim >= 3) else bo
-    rc = ops.sm120_einsum_gemm_bf16_ex(
-        a_b.data_ptr(), b_b.data_ptr(), c_b.data_ptr() if c_b is not None else 0, out.data_ptr(),
-        int(ec.total_batch), int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo, ba, bb, bc, bo,
-        1 if ec.trans_a else 0, 1 if ec.trans_b else 0, sym, alpha, beta, softcap, act_kind, 0, 0, stream,
-    )
-    _check_cuda_rc(rc, "sm120_einsum_gemm_bf16_ex")
-    return out
 
 
 POLAR_EXPRESS_COEFFS_3: tuple[tuple[float, float, float], ...] = (
@@ -1131,78 +939,6 @@ sm120_gather_gqa_fwd = draft_gather_gqa_fwd
 sm120_gather_gqa_bwd = draft_gather_gqa_bwd
 
 
-def run_streaming_softmax_sm120(
-    sc: StreamingSoftmaxContract, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: Optional[torch.Tensor] = None,
-    *, lse: Optional[torch.Tensor] = None, sq: Optional[torch.Tensor] = None, sk: Optional[torch.Tensor] = None,
-    sv: Optional[torch.Tensor] = None, q_hi: Optional[torch.Tensor] = None, k_hi: Optional[torch.Tensor] = None,
-    k_draft: Optional[torch.Tensor] = None, v_draft: Optional[torch.Tensor] = None,
-    ctx_idx: Optional[torch.Tensor] = None, ctx_valid: Optional[torch.Tensor] = None,
-    far_bias: Optional[torch.Tensor] = None, workspace: Optional[SM120DraftWorkspaceManager] = None,
-) -> torch.Tensor:
-    """Execute a ``StreamingSoftmaxContract`` on SM120 (dense FA4 OR indexed gather-GQA)."""
-    if sc.index_gather is not None:
-        ig = sc.index_gather
-        assert k_draft is not None and v_draft is not None and ctx_idx is not None and ctx_valid is not None
-        res_out, res_lse = draft_gather_gqa_fwd(
-            q, k, v, k_draft, v_draft, ctx_idx, ctx_valid, far_bias=far_bias,
-            k_base=int(ig.k_base), scale=float(sc.scale), mask_mode=int(ig.topology_id),
-            sub_block_size=int(ig.sub_block_size), workspace=workspace,
-        )
-        if out is not None and out.data_ptr() != res_out.data_ptr():
-            out.copy_(res_out)
-            res_out = out
-        if lse is not None:
-            lse.copy_(res_lse)
-        return res_out
-
-    assert out is not None
-    lib, sched, stream = load_sm120_einsum_lib(), sc.schedule or select_streaming_softmax_schedule(sc, target="sm120_sass"), _current_cuda_stream_ptr(out.device)
-    ndim, b_dims, b_sq, b_sk, b_sv, b_so = _make_batch_ctypes(sc)
-    qd, kd = sched.q_domain, sched.k_domain
-    flavor = qd.mma_flavor(kd) if (qd is not None and kd is not None) else "16@16_bf16"
-    causal = 1 if sc.causal else 0
-
-    if flavor == "16@16_bf16":
-        rc = lib.sm120_launch_fa4_bf16(
-            q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), lse.data_ptr() if lse is not None else 0,
-            sc.Q_len, sc.KV_len, sc.D_k, sc.total_batch, ndim, b_dims, b_sq, b_sk, b_sv, b_so,
-            sc.stride_q_m, sc.stride_k_l, sc.stride_v_l, sc.stride_o_m,
-            float(sc.scale), float(sc.softcap), causal, int(sc.causal_diag), int(sc.window_size), stream,
-        )
-    elif flavor == "8@8_fp8":
-        assert sq is not None and sk is not None
-        if sv is not None and v.dtype == torch.uint8:
-            rc = lib.sm120_launch_fa4_fp8_full(
-                q.data_ptr(), k.data_ptr(), v.data_ptr(), sq.data_ptr(), sk.data_ptr(), sv.data_ptr(), out.data_ptr(),
-                sc.Q_len, sc.KV_len, sc.D_k, sc.total_batch, float(sc.scale), causal, int(sc.causal_diag), stream,
-            )
-        else:
-            rc = lib.sm120_launch_fa4_fp8(
-                q.data_ptr(), k.data_ptr(), v.data_ptr(), sq.data_ptr(), sk.data_ptr(), out.data_ptr(),
-                sc.Q_len, sc.KV_len, sc.D_k, sc.total_batch, ndim, b_dims, b_sq, b_sk, b_sv, b_so,
-                sc.stride_q_m, sc.stride_k_l, sc.stride_v_l, sc.stride_o_m, float(sc.scale), causal, int(sc.causal_diag), stream,
-            )
-    elif flavor == "8@8_i8":
-        assert sq is not None and sk is not None
-        rc = lib.sm120_launch_fa4_i8(
-            q.data_ptr(), k.data_ptr(), v.data_ptr(), sq.data_ptr(), sk.data_ptr(), out.data_ptr(),
-            sc.Q_len, sc.KV_len, sc.D_k, sc.total_batch, ndim, b_dims, b_sq, b_sk, b_sv, b_so,
-            sc.stride_q_m, sc.stride_k_l, sc.stride_v_l, sc.stride_o_m, float(sc.scale), causal, int(sc.causal_diag), stream,
-        )
-    elif flavor in ("4@4_nvfp4", "mixed_strata"):
-        assert sq is not None and sk is not None
-        rc = lib.sm120_launch_fa4_mixed_bf16_nvfp4(
-            q_hi.data_ptr() if q_hi is not None else 0, k_hi.data_ptr() if k_hi is not None else 0,
-            q.data_ptr(), k.data_ptr(), sq.data_ptr(), sk.data_ptr(), v.data_ptr(), out.data_ptr(),
-            sc.Q_len, sc.KV_len, q_hi.shape[-1] if q_hi is not None else 0, q.shape[-1] * 2,
-            sc.D_v, sc.total_batch, float(sc.scale), causal, int(sc.causal_diag), stream,
-        )
-    else:
-        raise NotImplementedError(f"Unsupported SM120 FA4 flavor: {flavor}")
-    _check_cuda_rc(rc, f"SM120 FA4 ({flavor})")
-    return out
-
-
 # ============================================================================
 # CONTRACT 3: ChunkedOnlineLSEContract (Zero-[N,V] HBM Streaming Top-K CE)
 # ============================================================================
@@ -1237,14 +973,6 @@ def lm_head_topk_ce_bwd(
 
 
 sm120_lm_head_topk_ce_bwd = lm_head_topk_ce_bwd
-
-
-def run_chunked_online_lse_sm120(
-    lc: ChunkedOnlineLSEContract, hidden: torch.Tensor, weight: torch.Tensor, tids: torch.Tensor,
-    tprobs: torch.Tensor, row_w: torch.Tensor, *, workspace: Optional[SM120DraftWorkspaceManager] = None,
-) -> tuple[torch.Tensor, ...]:
-    validate_library_compute_atom(lc.compute_atom)
-    return lm_head_topk_ce_bwd(hidden, weight, tids, tprobs, row_w, softcap=float(lc.softcap), return_lse=bool(lc.save_lse), workspace=workspace)
 
 
 # ============================================================================
@@ -1317,40 +1045,6 @@ def polyak_ema_multi_step(shadows: Sequence[torch.Tensor], sources: Sequence[tor
     )
     _ = keep
     _check_cuda_rc(rc, "sm120_polyak_ema_multi_bf16")
-
-
-def run_state_update_sm120(
-    su: StateUpdateContract, *tensors: torch.Tensor, grad_norm_sq: Optional[torch.Tensor] = None,
-    bc1_inv: float = 1.0, bc2_inv: float = 1.0, decay: float = 0.999, workspace: Optional[SM120DraftWorkspaceManager] = None,
-) -> Optional[torch.Tensor]:
-    validate_library_compute_atom(su.compute_atom)
-    validate_library_compute_atom(su.moments_atom)
-    if su.op_kind == "adamw":
-        opt_adamw_step(
-            *tensors[:4], grad_norm_sq, max_grad_norm=float(su.max_grad_norm), lr=float(su.lr),
-            beta1=float(su.beta1), beta2=float(su.beta2), eps=float(su.eps), weight_decay=float(su.weight_decay),
-            bc1_inv=float(bc1_inv), bc2_inv=float(bc2_inv), zero_grad_after=bool(su.zero_grad_after),
-        )
-        return None
-    if su.op_kind in ("muon_ns", "muon_mom_prep"):
-        opt_muon_ns_step(
-            *tensors[:3], grad_norm_sq, lr=float(su.lr), momentum=float(su.momentum), weight_decay=float(su.weight_decay),
-            steps=int(su.ns_steps), rms_scale=float(su.rms_scale), max_grad_norm=float(su.max_grad_norm), eps=float(su.eps),
-            nesterov=bool(su.nesterov), zero_grad_after=bool(su.zero_grad_after),
-            use_fp8=(su.compute_atom == TensorAtom.FP8_E4M3), workspace=workspace,
-        )
-        return None
-    if su.op_kind == "grad_norm_clip":
-        grad = tensors[0]
-        out_sq = grad_norm_sq if grad_norm_sq is not None else torch.zeros((1,), dtype=torch.float32, device=grad.device)
-        rc = load_sm120_ops_lib().sm120_grad_norm_sq_flat_bf16(grad.data_ptr(), out_sq.data_ptr(), int(grad.numel()), _current_cuda_stream_ptr(grad.device))
-        _check_cuda_rc(rc, "sm120_grad_norm_sq_flat_bf16")
-        return out_sq
-    if su.op_kind == "polyak_ema":
-        half = len(tensors) // 2
-        polyak_ema_multi_step(tensors[:half], tensors[half:], decay=float(decay))
-        return None
-    raise ValueError(f"Unsupported StateUpdateContract op_kind={su.op_kind!r}")
 
 
 def _dedup_trainable_params(params: Any) -> list[torch.Tensor]:
@@ -1950,7 +1644,7 @@ class CompiledSM120MeshGraph:
         from .fx_metal import lower_fx_to_mesh_ir
         from .numerics_ir import (
             MeshIRGraph,
-            PassFuseEinsumAndStreamingChains,
+            PassFuseContractionChains,
             PassSynthesizeBlockSplitDomains,
             PassVerifyTypedDomains,
         )
@@ -1979,18 +1673,18 @@ class CompiledSM120MeshGraph:
             # Preserve explicitly pre-quantized FP8_E4M3 contractions ([A_fp8, B_fp8, sa, sb, ...])
             prepacked_fp8: dict[int, tuple[list[Any], Any]] = {}
             for ni, nd in enumerate(self.ir_graph.nodes):
-                ec_raw = nd.attrs.get("einsum_contract")
+                ec_raw = nd.attrs.get("contract")
                 if ec_raw is not None and ec_raw.compute_atom == TensorAtom.FP8_E4M3 and len(nd.inputs) >= 4:
                     dom_fp8 = MixedTensorDomain.uniform(int(ec_raw.K), TensorAtom.FP8_E4M3)
                     prepacked_fp8[ni] = (list(nd.inputs), _dc_replace(ec_raw, a_domain=dom_fp8, b_domain=dom_fp8))
-            if not any("PassFuseEinsumAndStreamingChains" in p for p in self.ir_graph.pass_log):
-                PassFuseEinsumAndStreamingChains().run(self.ir_graph)
+            if not any("PassFuseContractionChains" in p for p in self.ir_graph.pass_log):
+                PassFuseContractionChains().run(self.ir_graph)
             if not any("PassSynthesizeBlockSplitDomains" in p for p in self.ir_graph.pass_log):
                 PassSynthesizeBlockSplitDomains(min_snr_db=self.min_snr_db, node_arch="rtx5090").run(self.ir_graph)
             for ni, (orig_ins, typed_ec) in prepacked_fp8.items():
-                if ni < len(self.ir_graph.nodes) and "einsum_contract" in self.ir_graph.nodes[ni].attrs:
+                if ni < len(self.ir_graph.nodes) and "contract" in self.ir_graph.nodes[ni].attrs:
                     self.ir_graph.nodes[ni].inputs = orig_ins
-                    self.ir_graph.nodes[ni].attrs["einsum_contract"] = typed_ec
+                    self.ir_graph.nodes[ni].attrs["contract"] = typed_ec
             PassVerifyTypedDomains().run(self.ir_graph)
 
             produced = {o for nd in self.ir_graph.nodes for o in nd.outputs if o is not None}
@@ -2114,14 +1808,13 @@ class CompiledSM120MeshGraph:
             RED_SUM_F32,
             REGISTRY as ALG_REG,
         )
-        from .einsum_ir import parse_binary_einsum
         from .hardware_model import RTX_5090_NODE
         from .tile_monoid_ir import (
             WIRE_CODEC_HAD6_PK,
             WIRE_CODEC_HAD8_GATHER,
             ClusterCollectiveSpec,
             compile_tile_monoid_program,
-            lift_einsum_contract_to_tile_ir,
+            lift_contract_to_tile_ir,
         )
 
         req_alg = int(attrs.get("alg_class", ALG_C1_LIFTED if kind == "cp_softmax" else ALG_C0_COMM))
@@ -2146,10 +1839,9 @@ class CompiledSM120MeshGraph:
             pipeline_tiles=int(attrs.get("pipeline_tiles", 0)),
         )
         m_e, n_e, k_e = max(1, int(rows)), max(1, int(cols)), max(1, int(k_dim))
-        ec = parse_binary_einsum("mk,nk->mn", (m_e, k_e), (n_e, k_e))
-        assert ec is not None
+        ec = TensorContract.from_matmul((m_e, k_e), (n_e, k_e), trans_b=True)
         prog = compile_tile_monoid_program(
-            lift_einsum_contract_to_tile_ir(ec),
+            lift_contract_to_tile_ir(ec),
             RTX_5090_NODE,
             collective=spec,
         )
@@ -2466,15 +2158,15 @@ class CompiledSM120MeshGraph:
                 up_scr_slot = _ensure_slot(nd.outputs[1]) if (len(nd.outputs) > 1 and nd.outputs[1] is not None) else _alloc_arena_scratch_slot(f"__gate_up_scr_{idx}", M * N * 2)
                 descs.append(_make_op_desc(SM120_GRAPH_OP_GATE_UP_ACT, flags=flags, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(3)], out_slots=[_ensure_slot(nd.outputs[0]), up_scr_slot], u=[M, N, K, act_gemm, ldx, ldg, ldu, 0]))
 
-            elif "einsum_contract" in attrs or "einsum" in attrs:
-                ec: EinsumContract = attrs.get("einsum_contract") or attrs["einsum"]
+            elif "contract" in attrs:
+                ec: TensorContract = attrs["contract"]
                 atom = validate_library_compute_atom(ec.compute_atom)
                 ad, bd = ec.a_domain, ec.b_domain
                 flav = ad.mma_flavor(bd) if (ad is not None and bd is not None) else "16@16_bf16"
                 alpha, act_k = float(ec.scale_a) * float(ec.epilogue.scale), _ACT_KIND_MAP.get(str(ec.epilogue.act).strip().lower(), 0)
                 if flav in ("mixed_strata", "4@4_nvfp4"):
                     if len(nd.inputs) != 6:
-                        raise TypeError(f"Node #{idx} einsum_contract({flav}) requires 6 typed inputs, got {len(nd.inputs)}")
+                        raise TypeError(f"Node #{idx} contract({flav}) requires 6 typed inputs, got {len(nd.inputs)}")
                     k_bf16 = sum(int(s.col_extent) for s in ad.strata if s.atom == TensorAtom.BF16)
                     k_fp4 = int(ec.K) - k_bf16
                     bm, bn, _bk, stages, sk, exec_mode = _extract_tile_plan_fields(attrs.get("tile_program") or getattr(ec, "tile_program", None))
@@ -2996,7 +2688,6 @@ __all__ = [
     "load_sm120_draft_kernels_lib", "load_sm120_einsum_lib", "load_sm120_ops_lib",
     "opt_adamw_step", "opt_muon_ns_step", "parse_draft_mask_mode", "polyak_ema_multi_step",
     "quantize_nvfp4_blk16", "quantize_per_channel_vt_fp8", "quantize_per_row_fp8", "quantize_per_row_i8",
-    "run_chunked_online_lse_sm120", "run_einsum_contract_sm120", "run_state_update_sm120", "run_streaming_softmax_sm120",
     "sm120_fused_adamw", "sm120_gather_gqa_bwd", "sm120_gather_gqa_fwd",
     "sm120_lm_head_topk_ce_bwd", "sm120_polar_express_bf16", "sm120_polar_express_ns",
 ]

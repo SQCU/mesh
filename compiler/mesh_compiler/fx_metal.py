@@ -4412,13 +4412,13 @@ def _lower_fx_to_ir_internal(
                 continue
 
         # Native GPU 2D/3D transpose [A, B, C] -> [B, A, C], or zero-copy strided view into einsum/matmul!
-        if _is_op(node, "aten::transpose", "aten::permute", "aten::t"):
-            from .einsum_ir import _row_major_strides
+        if _is_op(node, "aten::transpose", "aten::permute", "aten::t", "aten::numpy_T"):
+            from .contract_ir import row_major_strides
 
             src_n = node.args[0]
             src_sh, _ = _node_shape_dtype(src_n)
             ndim_s = len(src_sh)
-            if _is_op(node, "aten::t"):
+            if _is_op(node, "aten::t", "aten::numpy_T"):
                 perm = list(reversed(range(ndim_s)))
             elif _is_op(node, "aten::transpose"):
                 d0 = int(node.args[1])
@@ -4443,7 +4443,7 @@ def _lower_fx_to_ir_internal(
                 else:
                     base_buf = resolve(src_n)
                     base_sh = tuple(int(x) for x in src_sh)
-                    base_st = _row_major_strides(base_sh)
+                    base_st = row_major_strides(base_sh)
                 new_sh = tuple(base_sh[p] for p in perm)
                 new_st = tuple(base_st[p] for p in perm)
                 strided_views[node.name] = (base_buf, new_sh, new_st)
@@ -6486,10 +6486,10 @@ def _lower_fx_to_ir_internal(
                         continue
 
         if _is_op(node, "aten::einsum", "aten::bmm", "aten::matmul", "aten::mm"):
-            from .einsum_ir import decompose_multi_einsum, parse_binary_einsum
+            from .contract_ir import TensorContract, row_major_strides
             from .numerics_ir import MG_OP_AIR_KERNEL
 
-            def _resolve_ein_op(op_n: fx.Node) -> tuple[str, tuple[int, ...], tuple[int, ...] | None]:
+            def _resolve_contract_op(op_n: fx.Node) -> tuple[str, tuple[int, ...], tuple[int, ...] | None]:
                 if op_n.name in strided_views:
                     return strided_views[op_n.name]
                 sh_n, _ = _node_shape_dtype(op_n)
@@ -6497,12 +6497,26 @@ def _lower_fx_to_ir_internal(
 
             ov = ensure_val(node)
             if _is_op(node, "aten::einsum"):
+                from .fx_einsum_desugar import (
+                    decompose_multi_einsum,
+                    desugar_binary_einsum,
+                    desugar_unary_einsum_permute,
+                )
+
                 eq = str(node.args[0])
                 op_nodes = list(node.args[1])
-                resolved_ops = [_resolve_ein_op(n) for n in op_nodes]
+                resolved_ops = [_resolve_contract_op(n) for n in op_nodes]
+                if len(resolved_ops) == 1:
+                    b0, sh0, st0 = resolved_ops[0]
+                    perm = desugar_unary_einsum_permute(eq, sh0)
+                    if perm is not None:
+                        base_st = st0 if st0 is not None else row_major_strides(sh0)
+                        strided_views[node.name] = (b0, tuple(sh0[p] for p in perm), tuple(base_st[p] for p in perm))
+                        continue
+                    raise NotImplementedError(f"Unsupported unary einsum {eq!r}")
                 if len(resolved_ops) == 2:
                     (b0, sh0, st0), (b1, sh1, st1) = resolved_ops
-                    contract = parse_binary_einsum(eq, sh0, sh1, a_strides=st0, b_strides=st1)
+                    contract = desugar_binary_einsum(eq, sh0, sh1, a_strides=st0, b_strides=st1)
                     if contract is None:
                         raise NotImplementedError(f"Unsupported einsum contraction {eq!r} on shapes {sh0}, {sh1}")
                     ops.append(IRNode(
@@ -6510,55 +6524,43 @@ def _lower_fx_to_ir_internal(
                         inputs=[b0, b1],
                         outputs=[node.name],
                         u=[0] * 8,
-                        attrs={"einsum_contract": contract},
+                        attrs={"contract": contract},
                     ))
                     continue
-                if len(resolved_ops) > 2:
-                    steps = decompose_multi_einsum(eq, [x[1] for x in resolved_ops])
-                    pool: list[tuple[str, tuple[int, ...], tuple[int, ...] | None]] = list(resolved_ops)
-                    eb = _dtype_itemsize(ov.mg_dtype)
-                    for si, (bin_eq, ia, ib) in enumerate(steps):
-                        ba, sha, sta = pool[ia]
-                        bb, shb, stb = pool[ib]
-                        c_step = parse_binary_einsum(bin_eq, sha, shb, a_strides=sta, b_strides=stb)
-                        if c_step is None:
-                            raise NotImplementedError(f"Unsupported decomposed einsum step {bin_eq!r} on {sha}, {shb}")
-                        is_last = si == (len(steps) - 1)
-                        out_nm = node.name if is_last else f"{node.name}__ein{si}"
-                        if not is_last:
-                            vals[out_nm] = IRValue(out_nm, c_step.out_shape, ov.mg_dtype, math.prod(c_step.out_shape) * eb)
-                        ops.append(IRNode(
-                            MG_OP_AIR_KERNEL, ov.mg_dtype,
-                            inputs=[ba, bb],
-                            outputs=[out_nm],
-                            u=[0] * 8,
-                            attrs={"einsum_contract": c_step},
-                        ))
-                        pool.append((out_nm, c_step.out_shape, None))
-                    continue
-                raise NotImplementedError(f"Unsupported unary einsum {eq!r}")
+                steps = decompose_multi_einsum(eq, [x[1] for x in resolved_ops])
+                pool: list[tuple[str, tuple[int, ...], tuple[int, ...] | None]] = list(resolved_ops)
+                eb = _dtype_itemsize(ov.mg_dtype)
+                for si, (bin_eq, ia, ib) in enumerate(steps):
+                    ba, sha, sta = pool[ia]
+                    bb, shb, stb = pool[ib]
+                    c_step = desugar_binary_einsum(bin_eq, sha, shb, a_strides=sta, b_strides=stb)
+                    if c_step is None:
+                        raise NotImplementedError(f"Unsupported decomposed einsum step {bin_eq!r} on {sha}, {shb}")
+                    is_last = si == (len(steps) - 1)
+                    out_nm = node.name if is_last else f"{node.name}__ein{si}"
+                    if not is_last:
+                        vals[out_nm] = IRValue(out_nm, c_step.out_shape, ov.mg_dtype, math.prod(c_step.out_shape) * eb)
+                    ops.append(IRNode(
+                        MG_OP_AIR_KERNEL, ov.mg_dtype,
+                        inputs=[ba, bb],
+                        outputs=[out_nm],
+                        u=[0] * 8,
+                        attrs={"contract": c_step},
+                    ))
+                    pool.append((out_nm, c_step.out_shape, None))
+                continue
             else:
-                (b0, sh0, st0) = _resolve_ein_op(node.args[0])
-                (b1, sh1, st1) = _resolve_ein_op(node.args[1])
-                r0, r1 = len(sh0), len(sh1)
-                if r0 < 2 or r1 < 2:
+                (b0, sh0, st0) = _resolve_contract_op(node.args[0])
+                (b1, sh1, st1) = _resolve_contract_op(node.args[1])
+                if len(sh0) < 2 or len(sh1) < 2:
                     raise NotImplementedError(f"Unsupported matmul ranks {sh0} x {sh1}")
-                nb0, nb1 = r0 - 2, r1 - 2
-                nb = max(nb0, nb1)
-                b_letters = "abcdefghijpqrstuvwxyz"[:nb]
-                eq_a = b_letters[nb - nb0 :] + "mk"
-                eq_b = b_letters[nb - nb1 :] + "kn"
-                eq_o = b_letters + "mn"
-                eq = f"{eq_a},{eq_b}->{eq_o}"
-                contract = parse_binary_einsum(eq, sh0, sh1, a_strides=st0, b_strides=st1)
-                if contract is None:
-                    raise NotImplementedError(f"Unsupported matmul/bmm contraction {eq!r} on shapes {sh0}, {sh1}")
+                contract = TensorContract.from_matmul(sh0, sh1, a_strides=st0, b_strides=st1)
                 ops.append(IRNode(
                     MG_OP_AIR_KERNEL, ov.mg_dtype,
                     inputs=[b0, b1],
                     outputs=[node.name],
                     u=[0] * 8,
-                    attrs={"einsum_contract": contract},
+                    attrs={"contract": contract},
                 ))
                 continue
 
@@ -6780,8 +6782,8 @@ def _lower_fx_to_ir_internal(
                 ns = _col_rms(_op.inputs[1], 0)
                 if ns is not None and len(ns) == int(_op.u[2]):
                     _op.attrs["channel_norms"] = ns
-            elif _op.kind == _MG_AIR_N and "einsum_contract" in _op.attrs and len(_op.inputs) >= 2:
-                ec_n = _op.attrs["einsum_contract"]
+            elif _op.kind == _MG_AIR_N and "contract" in _op.attrs and len(_op.inputs) >= 2:
+                ec_n = _op.attrs["contract"]
                 ns = _col_rms(_op.inputs[1], 0 if ec_n.trans_b else 1)
                 if ns is not None and len(ns) == int(ec_n.K):
                     _op.attrs["channel_norms"] = ns

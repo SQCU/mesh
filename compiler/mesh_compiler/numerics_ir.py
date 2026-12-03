@@ -3108,13 +3108,13 @@ class PassTileAlgebraify:
             out_names = [nm for nm in node.outputs if nm is not None]
             fam = self._matmul_ops.get(node.kind)
             if fam is None and node.kind == MG_OP_AIR_KERNEL:
-                if "einsum_contract" in node.attrs:
+                if "contract" in node.attrs:
                     fam = "linear"
                 elif "dual_contract_act" in node.attrs:
                     fam = "linear"
             if fam is not None:
-                if node.kind == MG_OP_AIR_KERNEL and "einsum_contract" in node.attrs:
-                    _ec = node.attrs["einsum_contract"]
+                if node.kind == MG_OP_AIR_KERNEL and "contract" in node.attrs:
+                    _ec = node.attrs["contract"]
                     m_dim, n_dim, k_dim = int(_ec.M), int(_ec.N), int(_ec.K)
                 elif node.kind == MG_OP_AIR_KERNEL and "dual_contract_act" in node.attrs:
                     _du = node.attrs["dual_contract_act"]
@@ -4555,11 +4555,11 @@ class PassLowerCodecExpr:
 MG_OP_AIR_KERNEL = 128
 
 
-class PassFuseEinsumAndStreamingChains:
-    """Algebraic IR fusion pass for general Einstein contractions & streaming online-monoid chains.
+class PassFuseContractionChains:
+    """Algebraic IR fusion pass for general tensor contractions & streaming online-monoid chains.
 
-    Operates purely on index-space semantics (no named ``sdpa`` / ``swiglu`` ops required):
-      A. Streaming Online-Softmax Contraction Fusion (FlashAttention from pure einsum):
+    Operates purely on geometric contraction semantics (no named ``sdpa`` / ``swiglu`` ops required):
+      A. Streaming Online-Softmax Contraction Fusion:
            ``C1(Q, K) -> [scale / softcap / causal / window] -> softmax(L) -> C2(P, V)``
          folds into ONE zero-O(Q*KV)-HBM ``MG_OP_AIR_KERNEL`` (``streaming_softmax``).
       B. Register-Fused Dual-Contraction Activation:
@@ -4567,12 +4567,12 @@ class PassFuseEinsumAndStreamingChains:
          folds into ONE ``MG_OP_AIR_KERNEL`` (``dual_contract_act``) loading X once.
       C. Composable Epilogue Folding:
            single-use ``scale`` / ``softcap`` / ``silu`` / ``gelu`` / ``relu`` / ``tanh``
-         folds directly into ``EinsumContract.epilogue`` (zero extra HBM round-trips).
+         folds directly into ``TensorContract.epilogue`` (zero extra HBM round-trips).
     """
 
     def run(self, graph: MeshIRGraph) -> int:
         from dataclasses import replace as _dc_replace
-        from .einsum_ir import (
+        from .contract_ir import (
             DualContractionActSpec,
             EpilogueSpec,
             match_streaming_softmax_pair,
@@ -4616,11 +4616,11 @@ class PassFuseEinsumAndStreamingChains:
                 continue
             c2_i = p_users[0]
             c2_nd = graph.nodes[c2_i]
-            if int(c2_nd.kind) != MG_OP_AIR_KERNEL or "einsum_contract" not in c2_nd.attrs:
+            if int(c2_nd.kind) != MG_OP_AIR_KERNEL or "contract" not in c2_nd.attrs:
                 continue
             if len(c2_nd.inputs) < 2 or c2_nd.inputs[0] != p_nm or c2_nd.inputs[1] is None:
                 continue
-            c2 = c2_nd.attrs["einsum_contract"]
+            c2 = c2_nd.attrs["contract"]
             if not c2.epilogue.is_identity:
                 continue
 
@@ -4648,7 +4648,7 @@ class PassFuseEinsumAndStreamingChains:
                     ok = False
                     break
                 pnd = graph.nodes[pi]
-                if int(pnd.kind) == MG_OP_AIR_KERNEL and "einsum_contract" in pnd.attrs:
+                if int(pnd.kind) == MG_OP_AIR_KERNEL and "contract" in pnd.attrs:
                     c1_i = pi
                     chain_vals.append(cur_val)
                     break
@@ -4719,7 +4719,7 @@ class PassFuseEinsumAndStreamingChains:
             if not ok or c1_i is None:
                 continue
             c1_nd = graph.nodes[c1_i]
-            c1 = c1_nd.attrs["einsum_contract"]
+            c1 = c1_nd.attrs["contract"]
             if not c1.epilogue.is_identity:
                 continue
             sc = match_streaming_softmax_pair(
@@ -4788,14 +4788,14 @@ class PassFuseEinsumAndStreamingChains:
                 if gi is None or gi in dead_idxs or gi == ui:
                     continue
                 gnd_ = graph.nodes[gi]
-                if int(gnd_.kind) != MG_OP_AIR_KERNEL or "einsum_contract" not in gnd_.attrs:
+                if int(gnd_.kind) != MG_OP_AIR_KERNEL or "contract" not in gnd_.attrs:
                     continue
-                if int(und_.kind) != MG_OP_AIR_KERNEL or "einsum_contract" not in und_.attrs:
+                if int(und_.kind) != MG_OP_AIR_KERNEL or "contract" not in und_.attrs:
                     continue
                 if gnd_.inputs[0] is None or gnd_.inputs[0] != und_.inputs[0]:
                     continue
-                cg = gnd_.attrs["einsum_contract"]
-                cu = und_.attrs["einsum_contract"]
+                cg = gnd_.attrs["contract"]
+                cu = und_.attrs["contract"]
                 if (
                     cg.total_batch != 1
                     or cu.total_batch != 1
@@ -4844,7 +4844,7 @@ class PassFuseEinsumAndStreamingChains:
             for dv in dead_vals:
                 graph.values.pop(dv, None)
 
-        # ---- Sub-pass C: Composable Epilogue Folding into EinsumContract ----
+        # ---- Sub-pass C: Composable Epilogue Folding into TensorContract ----
         prod, uses = _rebuild_maps()
         dead_idxs = set()
         dead_vals = set()
@@ -4855,9 +4855,9 @@ class PassFuseEinsumAndStreamingChains:
             MG_EW_TANH: "tanh",
         }
         for ci, cnd in enumerate(graph.nodes):
-            if ci in dead_idxs or int(cnd.kind) != MG_OP_AIR_KERNEL or "einsum_contract" not in cnd.attrs:
+            if ci in dead_idxs or int(cnd.kind) != MG_OP_AIR_KERNEL or "contract" not in cnd.attrs:
                 continue
-            c = cnd.attrs["einsum_contract"]
+            c = cnd.attrs["contract"]
             epi = c.epilogue
             cur_out = cnd.outputs[0]
             changed = False
@@ -4891,7 +4891,7 @@ class PassFuseEinsumAndStreamingChains:
                 else:
                     break
             if changed:
-                cnd.attrs["einsum_contract"] = _dc_replace(c, epilogue=epi)
+                cnd.attrs["contract"] = _dc_replace(c, epilogue=epi)
                 cnd.outputs[0] = cur_out
                 fused_epi += 1
 
@@ -4902,7 +4902,7 @@ class PassFuseEinsumAndStreamingChains:
 
         total = fused_flash + fused_dual + fused_epi
         graph.pass_log.append(
-            f"PassFuseEinsumAndStreamingChains(flash={fused_flash},dual={fused_dual},epilogue={fused_epi})"
+            f"PassFuseContractionChains(flash={fused_flash},dual={fused_dual},epilogue={fused_epi})"
         )
         return total
 
@@ -5288,32 +5288,33 @@ class PassPlanAirLowering:
                     abi_tag=int(AirAbiTag.GENERIC_AIR),
                     emitter_spec={"kind": "dual_contract_act_bf16", "dual": du, "BM": bm, "BN": bn, "nsg": nsg},
                 )
-            if "einsum_contract" in nd.attrs:
-                from .einsum_ir import TensorAtom
-                from .tile_monoid_ir import compile_tile_monoid_program, lift_einsum_contract_to_tile_ir
+            if "contract" in nd.attrs:
+                from .contract_ir import TensorAtom
+                from .tile_monoid_ir import compile_tile_monoid_program, lift_contract_to_tile_ir
 
-                c = nd.attrs["einsum_contract"]
+                c = nd.attrs["contract"]
                 ad, bd = c.a_domain, c.b_domain
                 if ad is None or bd is None:
-                    raise TypeError(f"Untyped einsum_contract reached Apple AIR lowering: {c!r}")
+                    raise TypeError(f"Untyped TensorContract reached Apple AIR lowering: {c!r}")
                 flav = ad.mma_flavor(bd)
                 prog = nd.attrs.get("tile_program")
                 if prog is None or prog.selected_plan is None:
                     prog = compile_tile_monoid_program(
-                        lift_einsum_contract_to_tile_ir(c),
+                        lift_contract_to_tile_ir(c),
                         _node_arch_from_air_cap(cap),
                     )
                     nd.attrs["tile_program"] = prog
                 plan = prog.selected_plan
                 assert plan is not None
                 exec_mode = str(plan.exec_mode)
+                split_k = int(prog.fold.split_factor)
                 bm_mma = max(32, min(int(plan.bm), 64))
                 bn_mma = max(32, min(int(plan.bn), 64))
                 nsg_mma = max(1, (bm_mma // 32) * (bn_mma // 32))
 
                 if flav == "mixed_strata":
                     if len(nd.inputs) != 6 or int(c.total_batch) != 1:
-                        raise TypeError(f"mixed_strata einsum requires 6 typed inputs and batch=1, got {len(nd.inputs)}")
+                        raise TypeError(f"mixed_strata contraction requires 6 typed inputs and batch=1, got {len(nd.inputs)}")
                     k_bf16 = sum(int(s.col_extent) for s in ad.strata if s.atom == TensorAtom.BF16)
                     k_q = int(c.K) - k_bf16
                     q_bits = 4 if any(s.atom == TensorAtom.INT4_SYM for s in bd.strata) else 8
@@ -5341,15 +5342,16 @@ class PassPlanAirLowering:
                                 "m_tile": m_tile,
                             },
                         )
+                    bm_mx, bn_mx, nsg_mx = (32, 64, 2) if (bm_mma == 64 and bn_mma == 32) else (bm_mma, bn_mma, nsg_mma)
                     sig = _hl.blake2b(
-                        f"mx:{c.M}x{c.N}x{k_bf16}+{k_q}:q{q_bits}:{bm_mma}x{bn_mma}:{nsg_mma}:{sc_val}".encode("utf-8"),
+                        f"mx:{c.M}x{c.N}x{k_bf16}+{k_q}:q{q_bits}:{bm_mx}x{bn_mx}:{nsg_mx}:{sc_val}".encode("utf-8"),
                         digest_size=6,
                     ).hexdigest()
-                    kn = f"air_mx_{bm_mma}x{bn_mma}_{c.M}x{c.N}_h{k_bf16}_q{k_q}_b{q_bits}_{sig}"
+                    kn = f"air_mx_{bm_mx}x{bn_mx}_{c.M}x{c.N}_h{k_bf16}_q{k_q}_b{q_bits}_{sig}"
                     return AirOpPlan(
                         kernel=kn,
-                        grid=((int(c.M) + bm_mma - 1) // bm_mma, (int(c.N) + bn_mma - 1) // bn_mma, 1),
-                        tg=(nsg_mma * 32, 1, 1),
+                        grid=((int(c.M) + bm_mx - 1) // bm_mx, (int(c.N) + bn_mx - 1) // bn_mx, 1),
+                        tg=(nsg_mx * 32, 1, 1),
                         abi_tag=int(AirAbiTag.GENERIC_AIR),
                         emitter_spec={
                             "kind": "mixed_stratum_air",
@@ -5359,14 +5361,14 @@ class PassPlanAirLowering:
                             "K_q": k_q,
                             "q_bits": q_bits,
                             "scale": sc_val,
-                            "BM": bm_mma,
-                            "BN": bn_mma,
-                            "nsg": nsg_mma,
+                            "BM": bm_mx,
+                            "BN": bn_mx,
+                            "nsg": nsg_mx,
                         },
                     )
                 if flav == "8@8_i8":
                     if len(nd.inputs) != 4 or int(c.total_batch) != 1:
-                        raise TypeError(f"8@8_i8 einsum requires 4 typed inputs and batch=1, got {len(nd.inputs)}")
+                        raise TypeError(f"8@8_i8 contraction requires 4 typed inputs and batch=1, got {len(nd.inputs)}")
                     if exec_mode == "gemv":
                         m_tile = min(int(c.M), max(1, int(plan.bm)))
                         kn = f"air_gemv_i8_{c.M}x{c.N}x{c.K}_mt{m_tile}"
@@ -5383,9 +5385,28 @@ class PassPlanAirLowering:
                                 "m_tile": m_tile,
                             },
                         )
+                    if split_k > 1 and (int(c.K) % 256) == 0 and cap.has_feature("nax_i8_i8_fullk"):
+                        pred = (int(c.M) % 32) != 0 or (int(c.N) % 32) != 0
+                        m_sfx = f"_m{c.M}" if pred else ""
+                        kn = f"air_i8_ks4_32x32{m_sfx}_k{c.K}_n{c.N}"
+                        return AirOpPlan(
+                            kernel=kn,
+                            grid=((int(c.M) + 31) // 32, (int(c.N) + 31) // 32, 1),
+                            tg=(128, 1, 1),
+                            abi_tag=int(AirAbiTag.GENERIC_AIR),
+                            emitter_spec={
+                                "kind": "gemm_i8_ks4",
+                                "K": int(c.K),
+                                "N": int(c.N),
+                                "b_is_i4": False,
+                                "accum_out": False,
+                                "M_exact": int(c.M) if pred else None,
+                                "has_softcap": False,
+                            },
+                        )
                     pred = (int(c.M) % bm_mma) != 0 or (int(c.N) % bn_mma) != 0
                     m_sfx = f"_m{c.M}" if pred else ""
-                    kn = f"air_ein_i8_{bm_mma}x{bn_mma}_k{c.K}_n{c.N}{m_sfx}"
+                    kn = f"air_mm_i8_{bm_mma}x{bn_mma}_k{c.K}_n{c.N}{m_sfx}"
                     return AirOpPlan(
                         kernel=kn,
                         grid=((int(c.M) + bm_mma - 1) // bm_mma, (int(c.N) + bn_mma - 1) // bn_mma, 1),
@@ -5405,10 +5426,9 @@ class PassPlanAirLowering:
                         },
                     )
                 if flav != "16@16_bf16":
-                    raise TypeError(f"Unsupported Apple AIR einsum_contract domain flavor={flav!r}")
-                can_gemv_bf16 = (
-                    exec_mode == "gemv"
-                    and int(c.total_batch) == 1
+                    raise TypeError(f"Unsupported Apple AIR contraction domain flavor={flav!r}")
+                is_dense_2d_nt = (
+                    int(c.total_batch) == 1
                     and bool(c.trans_b)
                     and not bool(c.trans_a)
                     and int(c.stride_a_k) == 1
@@ -5417,9 +5437,8 @@ class PassPlanAirLowering:
                     and c.epilogue.act == ""
                     and float(c.epilogue.softcap) == 0.0
                     and not bool(c.epilogue.sym_upper_mirror)
-                    and (int(c.K) % 64) == 0
                 )
-                if can_gemv_bf16:
+                if exec_mode == "gemv" and is_dense_2d_nt and (int(c.K) % 64) == 0:
                     m_tile = min(int(c.M), max(1, int(plan.bm)))
                     sc_val = float(c.scale_a) * float(c.epilogue.scale)
                     sig = _hl.blake2b(f"gbf16:{c.M}x{c.N}x{c.K}:mt{m_tile}:{sc_val}".encode("utf-8"), digest_size=6).hexdigest()
@@ -5438,14 +5457,39 @@ class PassPlanAirLowering:
                             "m_tile": m_tile,
                         },
                     )
+                if (
+                    split_k > 1
+                    and is_dense_2d_nt
+                    and c.epilogue.is_identity
+                    and (int(c.K) % 256) == 0
+                    and cap.has_feature("nax_b16_b16_fullk")
+                    and cap.has_feature("nax_i8_2x")
+                ):
+                    pred = (int(c.M) % 32) != 0 or (int(c.N) % 32) != 0
+                    m_sfx = f"_m{c.M}" if pred else ""
+                    kn = f"air_bf16_ks4_32x32{m_sfx}_k{c.K}_n{c.N}"
+                    return AirOpPlan(
+                        kernel=kn,
+                        grid=((int(c.M) + 31) // 32, (int(c.N) + 31) // 32, 1),
+                        tg=(128, 1, 1),
+                        abi_tag=int(AirAbiTag.GENERIC_AIR),
+                        emitter_spec={
+                            "kind": "gemm_bf16_ks4",
+                            "K": int(c.K),
+                            "N": int(c.N),
+                            "accum_out": False,
+                            "M_exact": int(c.M) if pred else None,
+                            "has_softcap": False,
+                        },
+                    )
                 sig = _hl.blake2b(f"{c!r}:{bm_mma}:{bn_mma}:{nsg_mma}".encode("utf-8"), digest_size=6).hexdigest()
-                kn = f"air_ein_{c.M}x{c.N}x{c.K}_{sig}"
+                kn = f"air_mm_{c.M}x{c.N}x{c.K}_{sig}"
                 return AirOpPlan(
                     kernel=kn,
                     grid=((int(c.M) + bm_mma - 1) // bm_mma, (int(c.N) + bn_mma - 1) // bn_mma, int(c.total_batch)),
                     tg=(nsg_mma * 32, 1, 1),
                     abi_tag=int(AirAbiTag.GENERIC_AIR),
-                    emitter_spec={"kind": "einsum_contract_bf16", "contract": c, "BM": bm_mma, "BN": bn_mma, "nsg": nsg_mma},
+                    emitter_spec={"kind": "strided_contract_bf16", "contract": c, "BM": bm_mma, "BN": bn_mma, "nsg": nsg_mma},
                 )
             return None
 
@@ -6071,7 +6115,7 @@ class PassSynthesizeBlockSplitDomains:
     """Transform 1 (Early): Unified BlockSplit Domain Synthesis & Typed Graph Rewriting.
 
     Solves ONE Pareto-optimal ``MixedTensorDomain`` for every contraction
-    (``StreamingSoftmaxContract``, ``EinsumContract``, ``DualContractionAct``,
+    (``StreamingSoftmaxContract``, ``TensorContract``, ``DualContractionAct``,
     uncompressed ``MG_OP_LINEAR``) and rewrites the IR graph in place with
     deduplicated, first-class ``pack_domain`` IR nodes so downstream passes
     (constant-folding, CSE, ortho-hoisting, fusion, transient hoisting) operate
@@ -6101,10 +6145,11 @@ class PassSynthesizeBlockSplitDomains:
 
     def run(self, graph: MeshIRGraph) -> int:
         from dataclasses import replace as _dc_replace
-        from .einsum_ir import (
+        from .contract_ir import (
+            EpilogueSpec,
             MixedTensorDomain,
             TensorAtom,
-            parse_binary_einsum,
+            TensorContract,
             select_streaming_softmax_schedule,
             solve_optimal_attention_domains,
             solve_optimal_gemm_domains,
@@ -6299,7 +6344,6 @@ class PassSynthesizeBlockSplitDomains:
                 or abs(eff_alpha - 1.0) > 1e-7
             )
             if flav != "16@16_bf16" and can_typed:
-                from .einsum_ir import EpilogueSpec
                 K_pad = int(ad.k_pad)
                 core_out = f"__td_mm_{_next_id()}" if has_ep else out_nm
                 if core_out != out_nm:
@@ -6319,20 +6363,20 @@ class PassSynthesizeBlockSplitDomains:
                         b_is_i4 = any(s.atom == TensorAtom.INT4_SYM for s in bd.strata)
                         ahi, alo, sa = _pack_operand(a_nm, "pack_mixed_stratum", M_i, K_pad, ad, k_bf16=k_bf16, q_bits=8, k_raw=K_raw, perm_indices=perm)
                         bhi, blo, sb = _pack_operand(eff_b_nm, "pack_mixed_stratum", N_i, K_pad, bd, k_bf16=k_bf16, q_bits=4 if b_is_i4 else 8, k_raw=K_raw, perm_indices=perm)
-                    mm_node = IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [ahi, bhi, alo, blo, sa, sb], [core_out], attrs={"einsum_contract": ec_clean})
+                    mm_node = IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [ahi, bhi, alo, blo, sa, sb], [core_out], attrs={"contract": ec_clean})
                 elif flav == "8@8_i8" and target == "apple_air":
                     ai8, sa = _pack_operand(a_nm, "quant_row_i8", M_i, K_pad, ad, k_raw=K_raw, perm_indices=perm)
                     bi8, sb = _pack_operand(eff_b_nm, "quant_row_i8", N_i, K_pad, bd, k_raw=K_raw, perm_indices=perm)
-                    mm_node = IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [ai8, bi8, sa, sb], [core_out], attrs={"einsum_contract": ec_clean})
+                    mm_node = IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [ai8, bi8, sa, sb], [core_out], attrs={"contract": ec_clean})
                 elif flav == "8@8_fp8" and target == "sm120_sass":
                     af8, sa = _pack_operand(a_nm, "quant_tensor_fp8", M_i, K_pad, ad, k_raw=K_raw, perm_indices=perm)
                     bf8, sb = _pack_operand(eff_b_nm, "quant_tensor_fp8", N_i, K_pad, bd, k_raw=K_raw, perm_indices=perm)
                     mm_node = IRNode(
                         MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [af8, bf8, sa, sb], [core_out],
-                        attrs={"einsum_contract": _dc_replace(ec_clean, compute_atom=TensorAtom.FP8_E4M3)},
+                        attrs={"contract": _dc_replace(ec_clean, compute_atom=TensorAtom.FP8_E4M3)},
                     )
                 else:
-                    mm_node = IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [a_nm, eff_b_nm], [core_out], attrs={"einsum_contract": ec_clean})
+                    mm_node = IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [a_nm, eff_b_nm], [core_out], attrs={"contract": ec_clean})
                 rewrites += 1
                 ep_nodes = _emit_trailing_epilogue(
                     core_out, out_nm, M_i, N_i,
@@ -6348,7 +6392,7 @@ class PassSynthesizeBlockSplitDomains:
                     graph.values[nm].mixed_domain = dm
             inps = [a_nm, b_nm] + ([c_nm] if c_nm is not None else [])
             rewrites += 1
-            mm_node = IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, inps, [out_nm if bias_nm is None else f"__td_mm_{_next_id()}"], attrs={"einsum_contract": ec_typed})
+            mm_node = IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, inps, [out_nm if bias_nm is None else f"__td_mm_{_next_id()}"], attrs={"contract": ec_typed})
             if bias_nm is not None:
                 core_out = mm_node.outputs[0]
                 graph.values[core_out] = IRValue(core_out, (M_i, N_i), MG_DTYPE_BF16, M_i * N_i * 2)
@@ -6409,8 +6453,8 @@ class PassSynthesizeBlockSplitDomains:
                 rewrites += 1
                 new_nodes.append(node)
 
-            elif node.kind == MG_OP_AIR_KERNEL and "einsum_contract" in node.attrs:
-                ec = node.attrs["einsum_contract"]
+            elif node.kind == MG_OP_AIR_KERNEL and "contract" in node.attrs:
+                ec = node.attrs["contract"]
                 c_nm = ec.accum_src if ec.accum_src else (node.inputs[2] if len(node.inputs) > 2 else None)
                 new_nodes.extend(_rewrite_contraction(ec, node.inputs[0], node.inputs[1], c_nm, node.outputs[0], op_snr, norms))
 
@@ -6434,7 +6478,7 @@ class PassSynthesizeBlockSplitDomains:
                     g_nm, ga_nm, u_nm = f"__td_dug_{pid}", f"__td_duga_{pid}", f"__td_duu_{pid}"
                     for tnm in (g_nm, ga_nm, u_nm):
                         graph.values[tnm] = IRValue(tnm, (M_i, N_i), MG_DTYPE_BF16, M_i * N_i * 2)
-                    base_ec = _dc_replace(parse_binary_einsum("mk,nk->mn", (M_i, K_i), (N_i, K_i)), a_domain=xd, b_domain=wd)
+                    base_ec = TensorContract.from_matmul((M_i, K_i), (N_i, K_i), trans_b=True, a_domain=xd, b_domain=wd)
                     new_nodes.extend(_rewrite_contraction(base_ec, x_nm, wg_nm, None, g_nm, op_snr, norms))
                     new_nodes.extend(_rewrite_contraction(base_ec, x_nm, wu_nm, None, u_nm, op_snr, norms))
                     ew_act = MG_EW_SILU if int(du.act_kind) == 1 else MG_EW_GELU
@@ -6463,7 +6507,7 @@ class PassSynthesizeBlockSplitDomains:
                     g_nm, ga_nm, u_nm = f"__td_gug_{pid}", f"__td_guga_{pid}", f"__td_guu_{pid}"
                     for tnm in (g_nm, ga_nm, u_nm):
                         graph.values[tnm] = IRValue(tnm, (M_i, N_i), MG_DTYPE_BF16, M_i * N_i * 2)
-                    base_ec = _dc_replace(parse_binary_einsum("mk,nk->mn", (M_i, K_i), (N_i, K_i)), a_domain=xd, b_domain=wd)
+                    base_ec = TensorContract.from_matmul((M_i, K_i), (N_i, K_i), trans_b=True, a_domain=xd, b_domain=wd)
                     new_nodes.extend(_rewrite_contraction(base_ec, x_nm, wg_nm, None, g_nm, op_snr, norms))
                     new_nodes.extend(_rewrite_contraction(base_ec, x_nm, wu_nm, None, u_nm, op_snr, norms))
                     ew_act = MG_EW_SILU if act_k == 1 else MG_EW_GELU
@@ -6480,10 +6524,8 @@ class PassSynthesizeBlockSplitDomains:
                 softcap = float(node.f[0]) if node.f else 0.0
                 accum_nm = node.outputs[0] if int(node.u[3]) != 0 else None
                 if K_i >= 64 and _val_is_bf16(node.inputs[0]) and _val_is_bf16(node.inputs[1]):
-                    from .einsum_ir import EpilogueSpec
-                    ec_lin = _dc_replace(
-                        parse_binary_einsum("mk,nk->mn", (M_i, K_i), (N_i, K_i)),
-                        epilogue=EpilogueSpec(softcap=softcap),
+                    ec_lin = TensorContract.from_matmul(
+                        (M_i, K_i), (N_i, K_i), trans_b=True, epilogue=EpilogueSpec(softcap=softcap)
                     )
                     new_nodes.extend(_rewrite_contraction(
                         ec_lin, node.inputs[0], node.inputs[1], accum_nm, node.outputs[0], op_snr, norms,
@@ -6645,7 +6687,7 @@ class PassVerifyTypedDomains:
     """
 
     def run(self, graph: MeshIRGraph) -> int:
-        from .einsum_ir import TensorAtom
+        from .contract_ir import TensorAtom
 
         checked = 0
         for idx, node in enumerate(graph.nodes):
@@ -6662,17 +6704,17 @@ class PassVerifyTypedDomains:
                 if len(node.inputs) != expected:
                     raise TypeError(f"Node #{idx}: streaming_softmax({flav}) expected {expected} typed inputs, got {len(node.inputs)}")
                 checked += 1
-            elif node.kind == MG_OP_AIR_KERNEL and "einsum_contract" in node.attrs:
-                ec = node.attrs["einsum_contract"]
+            elif node.kind == MG_OP_AIR_KERNEL and "contract" in node.attrs:
+                ec = node.attrs["contract"]
                 if ec.a_domain is None or ec.b_domain is None:
-                    raise TypeError(f"Node #{idx}: untyped einsum_contract reached late lowering")
+                    raise TypeError(f"Node #{idx}: untyped TensorContract reached late lowering")
                 flav = ec.a_domain.mma_flavor(ec.b_domain)
                 if flav in ("mixed_strata", "4@4_nvfp4") and len(node.inputs) != 6:
-                    raise TypeError(f"Node #{idx}: einsum_contract({flav}) expected 6 typed inputs, got {len(node.inputs)}")
+                    raise TypeError(f"Node #{idx}: contract({flav}) expected 6 typed inputs, got {len(node.inputs)}")
                 if flav == "8@8_i8" and len(node.inputs) != 4:
-                    raise TypeError(f"Node #{idx}: einsum_contract(8@8_i8) expected 4 typed inputs, got {len(node.inputs)}")
+                    raise TypeError(f"Node #{idx}: contract(8@8_i8) expected 4 typed inputs, got {len(node.inputs)}")
                 if flav == "8@8_fp8" and len(node.inputs) < 4:
-                    raise TypeError(f"Node #{idx}: einsum_contract(8@8_fp8) expected >=4 typed inputs, got {len(node.inputs)}")
+                    raise TypeError(f"Node #{idx}: contract(8@8_fp8) expected >=4 typed inputs, got {len(node.inputs)}")
                 checked += 1
             elif node.kind == MG_OP_AIR_KERNEL and "dual_contract_act" in node.attrs:
                 du = node.attrs["dual_contract_act"]
@@ -6712,7 +6754,7 @@ class PassSolveHardwareSchedule:
     def run(self, graph: MeshIRGraph) -> int:
         from .tile_monoid_ir import (
             compile_tile_monoid_program,
-            lift_einsum_contract_to_tile_ir,
+            lift_contract_to_tile_ir,
             lift_streaming_softmax_to_tile_ir,
         )
 
@@ -6721,9 +6763,9 @@ class PassSolveHardwareSchedule:
         scheduled = 0
         for nd in graph.nodes:
             k = int(nd.kind)
-            if k == MG_OP_AIR_KERNEL and "einsum_contract" in nd.attrs:
-                c = nd.attrs["einsum_contract"]
-                prog = compile_tile_monoid_program(lift_einsum_contract_to_tile_ir(c), self.arch)
+            if k == MG_OP_AIR_KERNEL and "contract" in nd.attrs:
+                c = nd.attrs["contract"]
+                prog = compile_tile_monoid_program(lift_contract_to_tile_ir(c), self.arch)
                 nd.attrs["tile_program"] = prog
                 nd.attrs["split_k"] = int(prog.fold.split_factor)
                 nd.attrs["split_kv"] = 1
@@ -6809,7 +6851,7 @@ def run_numerics_ir_pipeline(
         tp_rank=tp_rank,
         registry=registry,
     ).run(graph)
-    PassFuseEinsumAndStreamingChains().run(graph)
+    PassFuseContractionChains().run(graph)
 
     # Transform 1 (Early): Unified BlockSplit Domain Synthesis & Typed Graph Rewrite
     PassSynthesizeBlockSplitDomains(

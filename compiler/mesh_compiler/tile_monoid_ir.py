@@ -32,13 +32,13 @@ from .algebra import (
     REGISTRY as ALGEBRA_REGISTRY,
     AlgebraicOp,
 )
-from .einsum_ir import (
+from .contract_ir import (
     ChunkedOnlineLSEContract,
-    EinsumContract,
     MixedTensorDomain,
     StratumSpec,
     StreamingSoftmaxContract,
     TensorAtom,
+    TensorContract,
     validate_library_compute_atom,
 )
 from .hardware_model import (
@@ -1087,7 +1087,7 @@ class TileMonoidProgram:
 
 
 # ---------------------------------------------------------------------------
-# 5. Direct Lifters from MeshIR / einsum_ir Contracts into TileMonoidProgram
+# 5. Direct Lifters from MeshIR / contract_ir Contracts into TileMonoidProgram
 # ---------------------------------------------------------------------------
 
 
@@ -1249,13 +1249,13 @@ def lift_streaming_softmax_to_tile_ir(
     )
 
 
-def lift_einsum_contract_to_tile_ir(
-    ec: EinsumContract,
+def lift_contract_to_tile_ir(
+    ec: TensorContract,
     *,
     fp_contract: FpContract = FpContract.FMA_FUSED,
     out_domain: MixedTensorDomain | None = None,
 ) -> TileMonoidProgram:
-    """Lift ANY multi-stratum EinsumContract into a TileMonoidProgram (ALG_C0_COMM),
+    """Lift ANY multi-stratum TensorContract into a TileMonoidProgram (ALG_C0_COMM),
     preserving full stratum domains, permutation indices, K_raw, strides, and transpose flags."""
     B = max(1, int(ec.total_batch))
     M, N, K = int(ec.M), int(ec.N), int(ec.K)
@@ -1836,11 +1836,25 @@ def _evaluate_candidate_plan(
     bw_util = cu_util if total_tgs < node.total_cus else min(1.0, 0.70 + 0.30 * occ_eff)
     eff_bw = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * bw_util)
     t_mem_us = (total_bytes / (eff_bw * 1e9)) * 1e6
-    t_combine_us = (
-        (node.launch_alpha_us + (prog.batch * prog.m * prog.n * 4.0 * split_factor) / (eff_bw * 1e9) * 1e6)
-        if split_factor > 1
-        else 0.0
+    intra_tg_ks4 = (
+        prog.kind == "gemm"
+        and exec_mode == "mma"
+        and bm == 32
+        and bn == 32
+        and num_subgroups == 4
+        and cu.usable_sram_bytes < 64 * 1024
+        and prog.k >= 256
+        and (prog.k % 256) == 0
     )
+    if intra_tg_ks4:
+        split_factor = 4
+        t_combine_us = 0.0
+    else:
+        t_combine_us = (
+            (node.launch_alpha_us + (prog.batch * prog.m * prog.n * 4.0 * split_factor) / (eff_bw * 1e9) * 1e6)
+            if split_factor > 1
+            else 0.0
+        )
     est_us = node.launch_alpha_us + max(t_comp_us, t_mem_us) + t_combine_us
 
     bits, base, shift, deg = solve_zero_conflict_swizzle(
@@ -1923,6 +1937,7 @@ def pass_select_pareto_tile_plans(
 
         mma_shapes = (
             (32, 32, 64, 2, 1),
+            (32, 32, 64, 2, 4),
             (32, 64, 64, 2, 2),
             (64, 32, 64, 2, 2),
             (64, 64, 64, 2, 4),
