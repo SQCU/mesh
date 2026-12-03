@@ -466,7 +466,7 @@ do_store:
         for ci, off in enumerate((0, 4)):
             p = f"c{ci}"
             lines = [
-                f"  %{p}_col = add nuw i32 %c_base, {off}",
+                f"  %{p}_col = add nuw i32 %col_base, {off}",
                 f"  %{p}_e0 = or i32 %r_sh5, %{p}_col",
                 f"  %{p}_e0_64 = zext i32 %{p}_e0 to i64",
                 f"  %{p}_e1_64 = add nuw i64 %{p}_e0_64, 1024",
@@ -659,7 +659,7 @@ reduce:
   %r_loc = lshr i32 %tid, 2
   %r_sh5 = shl nuw i32 %r_loc, 5
   %c_grp = and i32 %tid, 3
-  %c_base = shl nuw i32 %c_grp, 3
+  %col_base = shl nuw i32 %c_grp, 3
   %r_loc64 = zext i32 %r_loc to i64
   %sxp_r = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sx}, i64 0, i64 %r_loc64
   %sx_s = load float, float addrspace(3)* %sxp_r, align 4
