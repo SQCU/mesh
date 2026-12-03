@@ -710,7 +710,7 @@ mesh_as4_ane_plan_t *mesh_as4_ane_create_gate_up_fp16(
   }
 }
 
-// In-place 64-element orthonormal FWHT + optional Walsh row sign flip (matches mesh-wcodec.h!)
+// In-place 64-element inverse Rademacher+Walsh+FWHT64 (exact inverse of Q = H64 * diag(rad_sign))
 static void fwht64_inv_inplace(float *v, int walsh_row) {
   for (int len = 1; len < 64; len <<= 1) {
     for (int i = 0; i < 64; i += (len << 1)) {
@@ -721,14 +721,11 @@ static void fwht64_inv_inplace(float *v, int walsh_row) {
       }
     }
   }
-  const float inv8 = 0.125f;
-  if (walsh_row > 0) {
-    for (int i = 0; i < 64; i++) {
-      float sign = (__builtin_parity(i & walsh_row) ? -1.0f : 1.0f);
-      v[i] *= inv8 * sign;
-    }
-  } else {
-    for (int i = 0; i < 64; i++) v[i] *= inv8;
+  const uint64_t rad_base = 0x965A3C69A5C3695AULL;
+  const int wr = walsh_row & 63;
+  for (int i = 0; i < 64; i++) {
+    const int bit = (int)((rad_base >> i) & 1ULL) ^ (__builtin_parity(i & wr) & 1);
+    v[i] *= bit ? -0.125f : 0.125f;
   }
 }
 
@@ -762,10 +759,11 @@ mesh_as4_ane_plan_t *mesh_as4_ane_create_reducer_w8a8(
     }
     free(row_tmp);
 
-    // Compute scale norms for Wg and Wu so we pass [2, 1, M] sx_vec = [SX*sc_g, SX*sc_u] as input 1!
+    // Compute scale norms for Wg and Wu so we pass [2, 1, M] z_sx2 = [SX*sc_g, SX*sc_u] as input 1!
+    // Note: ANE MIL compiler orders inputs alphabetically ("x" < "z_sx2"), so x is index 0, z_sx2 is index 1.
     NSMutableString *s = [NSMutableString stringWithFormat:
         @"program(1.3)\n[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}, {\"coremlc-version\", \"3505.4.1\"}})]\n{\n"
-        @"  func main<ios18>(tensor<fp16, [1, %d, 1, %d]> x, tensor<fp16, [1, 2, 1, %d]> sx2) {\n"
+        @"  func main<ios18>(tensor<fp16, [1, %d, 1, %d]> x, tensor<fp16, [1, 2, 1, %d]> z_sx2) {\n"
         @"    string pt = const()[name=string(\"pt\"), val=string(\"valid\")];\n"
         @"    tensor<int32, [2]> st = const()[name=string(\"st\"), val=tensor<int32, [2]>([1, 1])];\n"
         @"    tensor<int32, [4]> pd = const()[name=string(\"pd\"), val=tensor<int32, [4]>([0, 0, 0, 0])];\n"
@@ -779,8 +777,8 @@ mesh_as4_ane_plan_t *mesh_as4_ane_create_reducer_w8a8(
         @"    tensor<int32, [4]> sxe0 = const()[name=string(\"sxe0\"), val=tensor<int32, [4]>([1, 1, 1, %d])];\n"
         @"    tensor<int32, [4]> sxb1 = const()[name=string(\"sxb1\"), val=tensor<int32, [4]>([0, 1, 0, 0])];\n"
         @"    tensor<int32, [4]> sxe1 = const()[name=string(\"sxe1\"), val=tensor<int32, [4]>([1, 2, 1, %d])];\n"
-        @"    tensor<fp16, [1, 1, 1, %d]> sxg = slice_by_index(begin=sxb0, end=sxe0, x=sx2)[name=string(\"sxg\")];\n"
-        @"    tensor<fp16, [1, 1, 1, %d]> sxu = slice_by_index(begin=sxb1, end=sxe1, x=sx2)[name=string(\"sxu\")];\n",
+        @"    tensor<fp16, [1, 1, 1, %d]> sxg = slice_by_index(begin=sxb0, end=sxe0, x=z_sx2)[name=string(\"sxg\")];\n"
+        @"    tensor<fp16, [1, 1, 1, %d]> sxu = slice_by_index(begin=sxb1, end=sxe1, x=z_sx2)[name=string(\"sxu\")];\n",
         K_in, M, M, M, M, M, M];
     if (act_kind == 0) [s appendString:@"    string gmode = const()[name=string(\"gmode\"), val=string(\"TANH_APPROXIMATION\")];\n"];
 
@@ -790,9 +788,12 @@ mesh_as4_ane_plan_t *mesh_as4_ane_create_reducer_w8a8(
     NSString *u_raw = emit_quant_proj_mil(s, weights, "pu", Wu_i8, SWu, 0, M, K_in, 0, D_mid, kt, tile_k, &sc_u);
 
     [s appendFormat:
-        @"    tensor<fp16, [1, %d, 1, %d]> g_sc = mul(x=%@, y=sxg)[name=string(\"g_sc\")];\n"
-        @"    tensor<fp16, [1, %d, 1, %d]> u_sc = mul(x=%@, y=sxu)[name=string(\"u_sc\")];\n",
-        D_mid, M, g_raw, D_mid, M, u_raw];
+        @"    fp16 inv64 = const()[name=string(\"inv64\"), val=fp16(0.015625)];\n"
+        @"    tensor<fp16, [1, %d, 1, %d]> g_sc0 = mul(x=%@, y=sxg)[name=string(\"g_sc0\")];\n"
+        @"    tensor<fp16, [1, %d, 1, %d]> u_sc0 = mul(x=%@, y=sxu)[name=string(\"u_sc0\")];\n"
+        @"    tensor<fp16, [1, %d, 1, %d]> g_sc = mul(x=g_sc0, y=inv64)[name=string(\"g_sc\")];\n"
+        @"    tensor<fp16, [1, %d, 1, %d]> u_sc = mul(x=u_sc0, y=inv64)[name=string(\"u_sc\")];\n",
+        D_mid, M, g_raw, D_mid, M, u_raw, D_mid, M, D_mid, M];
     if (act_kind == 1) {
       [s appendFormat:
           @"    tensor<fp16, [1, %d, 1, %d]> sg = sigmoid(x=g_sc)[name=string(\"sig\")];\n"
@@ -918,8 +919,8 @@ int mesh_as4_ane_exec_reducer_w8a8(
   IOSurfaceLock(p->sin2, 0, NULL);
   _Float16 *sx2 = (_Float16 *)IOSurfaceGetBaseAddress(p->sin2);
   for (int m = 0; m < p->M; m++) {
-    sx2[m] = (_Float16)(SX[m] * p->scale_norm);
-    sx2[p->M + m] = (_Float16)(SX[m] * p->scale_norm2);
+    sx2[m] = (_Float16)(SX[m] * p->scale_norm * 64.0f);
+    sx2[p->M + m] = (_Float16)(SX[m] * p->scale_norm2 * 64.0f);
   }
   IOSurfaceUnlock(p->sin2, 0, NULL);
 

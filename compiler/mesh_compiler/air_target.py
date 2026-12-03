@@ -79,13 +79,13 @@ class AirCapability:
         """
         ane_scale = max(1.0, float(self.ane_cores) / 16.0)
         return {
-            "gpu_i8": max(1.0, float(self.gpu_cores) * 0.337),
-            "gpu_bf16": max(1.0, float(self.gpu_cores) * 0.375),
-            "sme_i8": max(1.0, float(self.sme_units) * 3.65),
-            "sme_bf16": max(1.0, float(self.sme_units) * 2.05),
-            "ane_i8": 11.5 * ane_scale,
-            "ane_i4": 15.0 * ane_scale,
-            "ane_bf16": 8.2 * ane_scale,
+            "gpu_i8": max(1.0, float(self.gpu_cores) * 0.365),
+            "gpu_bf16": max(1.0, float(self.gpu_cores) * 0.385),
+            "sme_i8": max(1.0, float(self.sme_units) * 3.45),
+            "sme_bf16": max(1.0, float(self.sme_units) * 2.15),
+            "ane_i8": 11.0 * ane_scale,
+            "ane_i4": 14.0 * ane_scale,
+            "ane_bf16": 8.0 * ane_scale,
         }
 
     @property

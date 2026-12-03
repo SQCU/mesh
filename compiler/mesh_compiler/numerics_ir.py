@@ -4715,7 +4715,7 @@ class PassPlanAirLowering:
                 continue
             do_rot = (u7 & 4) != 0
             wrow_red = ((u7 >> 16) & 63) if do_rot else -1
-            act_kind = 0  # SiLU (SWIGLU_QI8)
+            act_kind = 1  # SiLU (SWIGLU_QI8; matches MG_OP_GATE_UP_ACT: 1=SiLU, 0=GeLU)
             reducers.append((op_g, op_u, op_s, op_r, act_kind, wrow_red))
             used_ops.update((op_g, op_u, op_s, op_r))
         return reducers
@@ -5355,7 +5355,7 @@ class PassPlanAirLowering:
                     as4_n_gpu=0,
                 )
         tgs_64 = ((M + 63) // 64) * ((N + 63) // 64)
-        if tgs_64 < ks4_thresh and (K % 256) == 0:
+        if int(getattr(cap, "abi_version", 2)) >= 2 and tgs_64 < ks4_thresh and (K % 256) == 0:
             pred = ((M % 32) != 0) or ((N % 32) != 0)
             m_sfx = f"_m{M}" if pred else ""
             kn = f"air_bf16_ks4_32x32{m_sfx}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
