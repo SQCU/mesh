@@ -3304,7 +3304,6 @@ def compile_inkling2_mtp_drafter(
     max_kl: float = 0.0015,
     max_bpe: float | None = None,
     max_latency_us: float | None = None,
-    allow_block_split: bool = True,
     world_size: int = 1,
     rank: int = 0,
     vocab_parallel: bool = False,
@@ -3327,8 +3326,6 @@ def compile_inkling2_mtp_drafter(
     lib_path: str | Path | None = None,
 ) -> Inkling2MTPDrafter:
     """Export & compile the official DSpark `mtp.safetensors` drafter into single-CB Metal 4 graphs."""
-    if not allow_block_split:
-        raise ValueError("allow_block_split=False is forbidden: every op must use optimal BlockSplit composed dtypes")
     if cfg is None:
         assert model_dir is not None, "Either model_dir or cfg must be provided"
         cfg = Inkling2MTPConfig.from_model_dir(model_dir)

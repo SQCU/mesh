@@ -133,7 +133,6 @@ class CompiledShapeFamily:
         wm_int: int,
         lib_path: str | pathlib.Path | None,
         hardware: str,
-        enable_ir_passes: bool,
         enable_transient_heap: bool,
         kv_policy: MixedKVPolicy | None,
         unified_page_table: bool,
@@ -161,7 +160,6 @@ class CompiledShapeFamily:
         self._wm_int = int(wm_int)
         self._lib_path = lib_path
         self._hardware = str(hardware)
-        self._enable_ir_passes = bool(enable_ir_passes)
         self._enable_transient_heap = bool(enable_transient_heap)
         self._kv_policy = kv_policy
         self._unified_page_table = bool(unified_page_table)
@@ -242,15 +240,15 @@ class CompiledShapeFamily:
             return cached
 
         ir_graph = self._instantiate_ir(si)
-        if self._enable_ir_passes:
-            reg = AS5_HARDWARE_REGISTRIES.get(self._hardware, AS5_M5_ULTRA_REGISTRY)
-            run_numerics_ir_pipeline(
-                ir_graph,
-                enable_transient_heap=self._enable_transient_heap,
-                tp_size=max(1, self._world_size),
-                tp_rank=self._rank,
-                registry=reg,
-            )
+        reg = AS5_HARDWARE_REGISTRIES.get(self._hardware, AS5_M5_ULTRA_REGISTRY)
+        run_numerics_ir_pipeline(
+            ir_graph,
+            enable_transient_heap=self._enable_transient_heap,
+            tp_size=max(1, self._world_size),
+            tp_rank=self._rank,
+            registry=reg,
+            node_arch=self._hardware,
+        )
 
         lib = self._lib
         cid = f"{self._comm_id}_s{si}"
@@ -353,7 +351,6 @@ def compile_symbolic_shape_family(
     wire_mode: str | None = None,
     lib_path: str | pathlib.Path | None = None,
     hardware: str = "m5_ultra",
-    enable_ir_passes: bool = True,
     enable_transient_heap: bool = True,
     kv_policy: MixedKVPolicy | None = None,
     unified_page_table: bool = True,
@@ -366,8 +363,6 @@ def compile_symbolic_shape_family(
     """Lift `mod` ONCE into a fail-closed affine symbolic `MeshIRGraph` and return a `CompiledShapeFamily`."""
     import os
 
-    if not enable_ir_passes:
-        raise ValueError("enable_ir_passes=False is forbidden: every compiled shape family must run PassSolveOptimalBlockSplitDtypes")
     max_s = int(max_size)
     min_s = int(min_size)
     if probe_sizes is None:
@@ -540,7 +535,6 @@ def compile_symbolic_shape_family(
         wm_int=wm_int,
         lib_path=lib_path,
         hardware=hardware,
-        enable_ir_passes=enable_ir_passes,
         enable_transient_heap=enable_transient_heap,
         kv_policy=kv_policy,
         unified_page_table=unified_page_table,

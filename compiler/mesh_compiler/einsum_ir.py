@@ -5,7 +5,7 @@ graph parsing. General ``torch.fx.GraphModule`` / ``ExportedProgram`` graphs are
 always lifted into the single canonical ``MeshIRGraph`` first; this library provides
 pure algebraic contraction, epilogue, online-monoid streaming softmax, and
 mixed-stratum tile-schedule descriptors consumed by ``MeshIRGraph`` lowering passes
-(``PassFuseEinsumAndStreamingChains``, ``PassSolveOptimalBlockSplitDtypes``, etc.):
+(``PassFuseEinsumAndStreamingChains``, ``PassSynthesizeBlockSplitDomains``, ``PassVerifyTypedDomains``):
   - ``EinsumContract``: arbitrary strided batched 2-tensor contraction
     ``O[B, M, N] = sum_K A[B, M, K] * B[B, K, N]`` supporting zero-copy
     transposes, interleaved head layouts (BSHD / BHSD), and GQA broadcasts
@@ -185,6 +185,9 @@ def solve_optimal_gemm_domains(
     abi_version: int = 2,
     min_snr_db: float = 28.0,
     channel_norms: Optional[Sequence[float]] = None,
+    can_mixed: bool = True,
+    can_i8: bool = True,
+    can_fp8: bool = True,
 ) -> Tuple[MixedTensorDomain, MixedTensorDomain, float, float]:
     """Solve the Pareto-optimal intra-tensor BlockSplit ``(a_domain, b_domain)`` for ANY contraction.
 
@@ -216,7 +219,7 @@ def solve_optimal_gemm_domains(
     if target == "sm120_sass":
         # Candidate 1: Every [BF16_hi + 4@4 NVFP4_lo] BlockSplit (including pure 4@4 NVFP4 and pure 16@16 BF16!)
         # Calibrated to live RTX 5090 sm_120a OMMA.SF.16864 vs HMMA.16816 throughput.
-        if kt >= 64 and (kt % 64) == 0:
+        if can_mixed and kt >= 64 and (kt % 64) == 0:
             step = 64 if kt <= 512 else 256
             hp_grid = sorted(set([0, 64, 128, 256, 512, kt] + list(range(0, kt + 1, step))))
             for k_hp in hp_grid:
@@ -237,7 +240,7 @@ def solve_optimal_gemm_domains(
                     ))
                 cands.append((rel, snr, dom, dom))
         # Candidate 2: Pure 8@8 FP8 (QMMA.16832 via sm120_einsum_gemm_fp8_e4m3)
-        if kt >= 32 and (kt % 32) == 0:
+        if can_fp8 and kt >= 32 and (kt % 32) == 0:
             d_fp8 = MixedTensorDomain.uniform(kt, TensorAtom.FP8_E4M3)
             cands.append((0.64, _comp_snr(0, eps_bf16, kt, eps_fp8), d_fp8, d_fp8))
         # Candidate 3: Pure 16@16 BF16 (full-precision reference stratum at 53.6 dB)
@@ -246,42 +249,36 @@ def solve_optimal_gemm_domains(
     else:
         # Apple AIR (M5 Ultra ABI v2: BF16=80 T/s, Mixed[BF16+8@8 INT8]=98.7 T/s, Mixed[BF16+8@4 INT4]=104.6 T/s;
         # M4 Pro ABI v1: BF16 NAX faster than i8 scatter on large compute-bound tiles, i8 faster on BW-bound)
-        if kt >= 64 and (kt % 64) == 0:
+        if (can_mixed or can_i8) and kt >= 64 and (kt % 64) == 0:
             step = 64 if kt <= 512 else 256
             hp_grid = sorted(set([0, 64, 128, 256, 512, kt] + list(range(0, kt + 1, step))))
             for k_hp in hp_grid:
                 if k_hp > kt or ((kt - k_hp) % 64) != 0:
                     continue
                 k_q = kt - k_hp
-                # [BF16_hi + 8@8 INT8_lo] (ABI v1 & v2)
                 snr8 = _comp_snr(k_hp, eps_bf16, k_q, eps_i8)
                 q8_cost = 0.81 if abi_version >= 2 else (0.72 if M <= 64 else 1.25)
                 rel8 = (k_hp * 1.0 + k_q * q8_cost) / max(kt, 1) + (0.04 if (k_hp > 0 and k_q > 0) else 0.0)
-                if k_hp == 0:
+                if k_hp == 0 and can_i8:
                     d8 = MixedTensorDomain.uniform(kt, TensorAtom.INT8_SYM)
                     cands.append((rel8, snr8, d8, d8))
-                elif k_q > 0:
+                elif k_q > 0 and k_hp > 0 and can_mixed and abi_version >= 2:
                     d_a = MixedTensorDomain((
                         StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
                         StratumSpec(k_hp, k_q, TensorAtom.INT8_SYM, buf_slot=1, scale_slot=2),
                     ))
                     cands.append((rel8, snr8, d_a, d_a))
-                # [BF16_hi + 8@4 direct-HW INT4_lo] (ABI v2 M5 Ultra/Max!)
-                if abi_version >= 2 and k_q > 0:
+                if can_mixed and abi_version >= 2 and k_q > 0 and k_hp > 0:
                     snr4 = _comp_snr(k_hp, eps_bf16, k_q, eps_i4)
-                    rel4 = (k_hp * 1.0 + k_q * 0.64) / max(kt, 1) + (0.03 if k_hp > 0 else 0.0)
-                    if k_hp == 0:
-                        d_a4 = MixedTensorDomain.uniform(kt, TensorAtom.INT8_SYM)
-                        d_b4 = MixedTensorDomain.uniform(kt, TensorAtom.INT4_SYM)
-                    else:
-                        d_a4 = MixedTensorDomain((
-                            StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
-                            StratumSpec(k_hp, k_q, TensorAtom.INT8_SYM, buf_slot=1, scale_slot=2),
-                        ))
-                        d_b4 = MixedTensorDomain((
-                            StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
-                            StratumSpec(k_hp, k_q, TensorAtom.INT4_SYM, buf_slot=1, scale_slot=2),
-                        ))
+                    rel4 = (k_hp * 1.0 + k_q * 0.64) / max(kt, 1) + 0.03
+                    d_a4 = MixedTensorDomain((
+                        StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
+                        StratumSpec(k_hp, k_q, TensorAtom.INT8_SYM, buf_slot=1, scale_slot=2),
+                    ))
+                    d_b4 = MixedTensorDomain((
+                        StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
+                        StratumSpec(k_hp, k_q, TensorAtom.INT4_SYM, buf_slot=1, scale_slot=2),
+                    ))
                     cands.append((rel4, snr4, d_a4, d_b4))
         d_bf = MixedTensorDomain.uniform(kt, TensorAtom.BF16)
         cands.append((1.00, 53.6, d_bf, d_bf))
@@ -362,7 +359,7 @@ def select_streaming_softmax_schedule(
     """Select the canonical FA4-grade IR schedule for any StreamingSoftmaxContract & backend.
 
     Never defaults silently to unsplit BF16: if operand domains were not already solved by
-    ``PassSolveOptimalBlockSplitDtypes``, invokes ``solve_optimal_attention_domains`` directly.
+    ``PassSynthesizeBlockSplitDomains``, invokes ``solve_optimal_attention_domains`` directly.
     """
     if q_domain is None and sc.q_domain is None and k_domain is None and sc.k_domain is None:
         qd, kd, vd_auto, _, _ = solve_optimal_attention_domains(

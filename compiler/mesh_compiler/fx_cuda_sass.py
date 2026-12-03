@@ -183,7 +183,6 @@ class SasserCompileConfig:
     enable_fused_add_rmsnorm: bool = True
     enable_skinny_gemv: bool = True
     enable_tp2_p2p_ar_rmsnorm: bool = True
-    enable_block_split_gemv: bool = True
     enable_dual_p2p_post_ffn: bool = True
     enable_post_ffn_chain: bool = True
     enable_parallel_branch_overlap: bool = False
@@ -211,8 +210,6 @@ class SasserCompileConfig:
             raise ValueError("SasserCompileConfig.registry must be non-empty")
         if not any(s.codec == StorageCodec.BF16 for s in self.registry):
             raise ValueError("SasserCompileConfig.registry must include a StorageCodec.BF16 entry")
-        if not self.enable_block_split_gemv:
-            raise ValueError("enable_block_split_gemv=False is forbidden: every op must use optimal BlockSplit composed dtypes")
         if not 0 <= self.max_block_split_tiled_m <= BLOCK_SPLIT_TILED_MAX_M:
             raise ValueError("max_block_split_tiled_m must be between 0 and 16")
 
@@ -5367,7 +5364,7 @@ def compile_fx_cuda_sass(
 def compile_exported_program_sm120(exported_program: Any, *, min_snr_db: float = 28.0) -> Any:
     """Compile ANY general ``torch.fx.GraphModule`` / ``torch.export.ExportedProgram``
     via the canonical FX -> ``MeshIRGraph`` frontend (``PassFuseEinsumAndStreamingChains``
-    + unconditional ``PassSolveOptimalBlockSplitDtypes``) into a single native SM120
+    + ``PassSynthesizeBlockSplitDomains`` + ``PassVerifyTypedDomains``) into a single native SM120
     C++/CUDA-Graph schedule (``CompiledSM120MeshGraph``) with ZERO fallbacks."""
     from .sm120_einsum_backend import CompiledSM120MeshGraph
 

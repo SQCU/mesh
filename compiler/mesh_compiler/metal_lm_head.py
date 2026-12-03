@@ -658,7 +658,6 @@ def compile_metal_lm_head(
         rank=0,
         hardware=hardware,
         lib_path=lib_path,
-        enable_ir_passes=True,
     )
 
 

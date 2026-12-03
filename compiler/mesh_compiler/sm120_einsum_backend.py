@@ -93,6 +93,28 @@ SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD: int = 15
 SM120_GRAPH_OP_OPT_ADAMW: int = 16
 SM120_GRAPH_OP_OPT_MUON_NS: int = 17
 SM120_GRAPH_OP_EINSUM_FP8: int = 18
+SM120_GRAPH_OP_PACK_DOMAIN: int = 19
+SM120_GRAPH_OP_FA4_TYPED: int = 20
+SM120_GRAPH_OP_EINSUM_MIXED_NVFP4: int = 21
+
+_PACK_DOMAIN_CODE: dict[str, int] = {
+    "quant_row_fp8": 0,
+    "quant_col_vt_fp8": 1,
+    "quant_row_i8": 2,
+    "pack_mixed_bf16_nvfp4": 3,
+    "quant_tensor_fp8": 4,
+}
+
+
+class Sm120Fa4FnTable(ctypes.Structure):
+    _fields_ = [
+        ("fa4_bf16", ctypes.c_void_p),
+        ("fa4_fp8", ctypes.c_void_p),
+        ("fa4_fp8_full", ctypes.c_void_p),
+        ("fa4_i8", ctypes.c_void_p),
+        ("fa4_mixed_nvfp4", ctypes.c_void_p),
+        ("einsum_mixed_nvfp4", ctypes.c_void_p),
+    ]
 
 # Native Elementwise Sub-Ops (0..15 match MG_EW_*, 16..24 extended)
 SM120_EW_ADD: int = 0
@@ -687,36 +709,17 @@ def run_einsum_contract_sm120(
     ad, bd = ec.a_domain, ec.b_domain
     flavor = ad.mma_flavor(bd) if (ad is not None and bd is not None) else ""
     if flavor in ("4@4_nvfp4", "mixed_strata"):
-        if sa is not None and sb is not None:
-            fa4 = load_sm120_einsum_lib()
-            d_bf16 = int(a_hi.shape[-1]) if a_hi is not None else 0
-            rc = fa4.sm120_launch_einsum_mixed_bf16_nvfp4(
-                a_hi.data_ptr() if a_hi is not None else 0,
-                b_hi.data_ptr() if b_hi is not None else 0,
-                a.data_ptr(), b.data_ptr(), sa.data_ptr(), sb.data_ptr(), out.data_ptr(),
-                int(ec.M), int(ec.N), d_bf16, int(a.shape[-1]) * 2, alpha, softcap, act_kind, stream,
-            )
-            _check_cuda_rc(rc, "sm120_launch_einsum_mixed_bf16_nvfp4")
-            return out
-        if int(ec.total_batch) == 1 and c is None and int(ec.K) >= 64 and (int(ec.K) % 64) == 0 and act_kind in (0, 1):
-            k_bf16 = sum(int(s.col_extent) for s in ad.strata if s.atom == TensorAtom.BF16) if ad is not None else 0
-            k_fp4 = int(ec.K) - k_bf16
-            if k_fp4 > 0 and (k_fp4 % 64) == 0 and (k_bf16 % 32) == 0:
-                a_mat = (a.transpose(-2, -1) if ec.trans_a else a).reshape(int(ec.M), int(ec.K))
-                b_mat = (b if ec.trans_b else b.transpose(-2, -1)).reshape(int(ec.N), int(ec.K))
-                a_hi_p = a_mat[:, :k_bf16].to(torch.bfloat16).contiguous() if k_bf16 > 0 else None
-                b_hi_p = b_mat[:, :k_bf16].to(torch.bfloat16).contiguous() if k_bf16 > 0 else None
-                a_fp4, sa_p, _ = quantize_nvfp4_blk16(a_mat[:, k_bf16:].contiguous())
-                b_fp4, sb_p, _ = quantize_nvfp4_blk16(b_mat[:, k_bf16:].contiguous())
-                fa4 = load_sm120_einsum_lib()
-                rc = fa4.sm120_launch_einsum_mixed_bf16_nvfp4(
-                    a_hi_p.data_ptr() if a_hi_p is not None else 0,
-                    b_hi_p.data_ptr() if b_hi_p is not None else 0,
-                    a_fp4.data_ptr(), b_fp4.data_ptr(), sa_p.data_ptr(), sb_p.data_ptr(), out.data_ptr(),
-                    int(ec.M), int(ec.N), k_bf16, k_fp4, alpha, softcap, act_kind, stream,
-                )
-                _check_cuda_rc(rc, "sm120_launch_einsum_mixed_bf16_nvfp4")
-                return out
+        assert sa is not None and sb is not None
+        fa4 = load_sm120_einsum_lib()
+        d_bf16 = int(a_hi.shape[-1]) if a_hi is not None else 0
+        rc = fa4.sm120_launch_einsum_mixed_bf16_nvfp4(
+            a_hi.data_ptr() if a_hi is not None else 0,
+            b_hi.data_ptr() if b_hi is not None else 0,
+            a.data_ptr(), b.data_ptr(), sa.data_ptr(), sb.data_ptr(), out.data_ptr(),
+            int(ec.M), int(ec.N), d_bf16, int(a.shape[-1]) * 2, alpha, softcap, act_kind, stream,
+        )
+        _check_cuda_rc(rc, "sm120_launch_einsum_mixed_bf16_nvfp4")
+        return out
 
     ops = load_sm120_ops_lib()
     lda = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m)
@@ -724,36 +727,15 @@ def run_einsum_contract_sm120(
     ldc = int(c.stride(-2)) if (c is not None and c.ndim >= 2) else int(ec.stride_o_m)
     ldo = int(ec.stride_o_m)
 
-    if (
-        flavor == "8@8_fp8"
-        or atom == TensorAtom.FP8_E4M3
-        or (a.dtype == torch.uint8 and sa is not None and sb is not None)
-    ):
-        if a.dtype == torch.uint8 and sa is not None and sb is not None:
-            rc = ops.sm120_einsum_gemm_fp8_e4m3(
-                a.data_ptr(), b.data_ptr(),
-                sa.data_ptr(), sb.data_ptr(),
-                c.data_ptr() if c is not None else 0, out.data_ptr(),
-                int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo, sym, alpha, beta, stream,
-            )
-            _check_cuda_rc(rc, "sm120_einsum_gemm_fp8_e4m3")
-            return out
-        if int(ec.total_batch) == 1 and act_kind == 0 and softcap == 0.0 and int(ec.K) >= 32 and (int(ec.K) % 32) == 0:
-            a_mat = (a.transpose(-2, -1) if ec.trans_a else a).reshape(int(ec.M), int(ec.K))
-            b_mat = (b if ec.trans_b else b.transpose(-2, -1)).reshape(int(ec.N), int(ec.K))
-            sa_t = (a_mat.float().abs().amax().clamp(min=1e-8) / 448.0).reshape(1).contiguous()
-            sb_t = (b_mat.float().abs().amax().clamp(min=1e-8) / 448.0).reshape(1).contiguous()
-            a_u8 = (a_mat.float() / sa_t).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
-            b_u8 = (b_mat.float() / sb_t).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
-            c_b = (c if c.dtype == torch.bfloat16 else c.to(torch.bfloat16)) if c is not None else None
-            rc = ops.sm120_einsum_gemm_fp8_e4m3(
-                a_u8.data_ptr(), b_u8.data_ptr(),
-                sa_t.data_ptr(), sb_t.data_ptr(),
-                c_b.data_ptr() if c_b is not None else 0, out.data_ptr(),
-                int(ec.M), int(ec.N), int(ec.K), int(ec.K), int(ec.K), ldc, ldo, sym, alpha, beta, stream,
-            )
-            _check_cuda_rc(rc, "sm120_einsum_gemm_fp8_e4m3")
-            return out
+    if atom == TensorAtom.FP8_E4M3 or (a.dtype == torch.uint8 and sa is not None and sb is not None):
+        rc = ops.sm120_einsum_gemm_fp8_e4m3(
+            a.data_ptr(), b.data_ptr(),
+            sa.data_ptr() if sa is not None else 0, sb.data_ptr() if sb is not None else 0,
+            c.data_ptr() if c is not None else 0, out.data_ptr(),
+            int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo, sym, alpha, beta, stream,
+        )
+        _check_cuda_rc(rc, "sm120_einsum_gemm_fp8_e4m3")
+        return out
 
     a_b = a if a.dtype == torch.bfloat16 else a.to(torch.bfloat16)
     b_b = b if b.dtype == torch.bfloat16 else b.to(torch.bfloat16)
@@ -1223,21 +1205,7 @@ def run_streaming_softmax_sm120(
             float(sc.scale), float(sc.softcap), 1 if sc.causal else 0, int(sc.causal_diag), int(sc.window_size), stream,
         )
     elif flavor == "8@8_fp8":
-        if sq is None or sk is None:
-            q, sq = quantize_per_row_fp8(q)
-            k, sk = quantize_per_row_fp8(k)
-            b_sq = (ctypes.c_int64 * 4)(*[int(q.stride(i)) for i in range(ndim)] + [0] * (4 - ndim))
-            b_sk = (ctypes.c_int64 * 4)(*[int(k.stride(i)) for i in range(ndim)] + [0] * (4 - ndim))
-            if (
-                vd is not None
-                and len(vd.strata) == 1
-                and vd.strata[0].atom == TensorAtom.FP8_E4M3
-                and sc.D_k == 128
-                and sc.D_v == 128
-                and sc.softcap == 0.0
-                and sc.window_size == 0
-            ):
-                v, sv = quantize_per_channel_vt_fp8(v)
+        assert sq is not None and sk is not None
         if sv is not None and v.dtype == torch.uint8:
             rc = lib.sm120_launch_fa4_fp8_full(
                 q.data_ptr(), k.data_ptr(), v.data_ptr(), sq.data_ptr(), sk.data_ptr(), sv.data_ptr(), out.data_ptr(),
@@ -1247,28 +1215,19 @@ def run_streaming_softmax_sm120(
             rc = lib.sm120_launch_fa4_fp8(
                 q.data_ptr(), k.data_ptr(), v.data_ptr(), sq.data_ptr(), sk.data_ptr(), out.data_ptr(),
                 sc.Q_len, sc.KV_len, sc.D_k, sc.total_batch, ndim, b_dims, b_sq, b_sk, b_sv, b_so,
-                int(q.stride(-2)), int(k.stride(-2)), sc.stride_v_l, sc.stride_o_m,
+                sc.stride_q_m, sc.stride_k_l, sc.stride_v_l, sc.stride_o_m,
                 float(sc.scale), 1 if sc.causal else 0, int(sc.causal_diag), stream,
             )
     elif flavor == "8@8_i8":
-        if sq is None or sk is None:
-            q, sq = quantize_per_row_i8(q)
-            k, sk = quantize_per_row_i8(k)
-            b_sq = (ctypes.c_int64 * 4)(*[int(q.stride(i)) for i in range(ndim)] + [0] * (4 - ndim))
-            b_sk = (ctypes.c_int64 * 4)(*[int(k.stride(i)) for i in range(ndim)] + [0] * (4 - ndim))
+        assert sq is not None and sk is not None
         rc = lib.sm120_launch_fa4_i8(
             q.data_ptr(), k.data_ptr(), v.data_ptr(), sq.data_ptr(), sk.data_ptr(), out.data_ptr(),
             sc.Q_len, sc.KV_len, sc.D_k, sc.total_batch, ndim, b_dims, b_sq, b_sk, b_sv, b_so,
-            int(q.stride(-2)), int(k.stride(-2)), sc.stride_v_l, sc.stride_o_m,
+            sc.stride_q_m, sc.stride_k_l, sc.stride_v_l, sc.stride_o_m,
             float(sc.scale), 1 if sc.causal else 0, int(sc.causal_diag), stream,
         )
     elif flavor in ("4@4_nvfp4", "mixed_strata"):
-        if sq is None or sk is None:
-            d_bf16 = sum(int(s.col_extent) for s in qd.strata if s.atom == TensorAtom.BF16) if qd is not None else 0
-            q_hi = q[..., :d_bf16].to(torch.bfloat16).contiguous() if d_bf16 > 0 else None
-            k_hi = k[..., :d_bf16].to(torch.bfloat16).contiguous() if d_bf16 > 0 else None
-            q, sq, _ = quantize_nvfp4_blk16(q[..., d_bf16:].contiguous())
-            k, sk, _ = quantize_nvfp4_blk16(k[..., d_bf16:].contiguous())
+        assert sq is not None and sk is not None
         rc = lib.sm120_launch_fa4_mixed_bf16_nvfp4(
             q_hi.data_ptr() if q_hi is not None else 0, k_hi.data_ptr() if k_hi is not None else 0,
             q.data_ptr(), k.data_ptr(), sq.data_ptr(), sk.data_ptr(), v.data_ptr(), out.data_ptr(),
@@ -2315,8 +2274,8 @@ class CompiledSM120MeshGraph:
         from .numerics_ir import (
             MeshIRGraph,
             PassFuseEinsumAndStreamingChains,
-            PassSolveOptimalBlockSplitDtypes,
-            PassSolveUniversalRepresentations,
+            PassSynthesizeBlockSplitDomains,
+            PassVerifyTypedDomains,
         )
 
         self.min_snr_db = float(min_snr_db)
@@ -2339,11 +2298,11 @@ class CompiledSM120MeshGraph:
             self.ir_graph = graph_or_program
             if not any("PassFuseEinsumAndStreamingChains" in p for p in self.ir_graph.pass_log):
                 PassFuseEinsumAndStreamingChains().run(self.ir_graph)
-            if "block_split_audit" not in self.ir_graph.metadata:
-                PassSolveOptimalBlockSplitDtypes(
+            if not any("PassSynthesizeBlockSplitDomains" in p for p in self.ir_graph.pass_log):
+                PassSynthesizeBlockSplitDomains(
                     min_snr_db=self.min_snr_db, node_arch="rtx5090"
                 ).run(self.ir_graph)
-            PassSolveUniversalRepresentations(target="sm120").run(self.ir_graph)
+            PassVerifyTypedDomains().run(self.ir_graph)
 
             produced = {o for nd in self.ir_graph.nodes for o in nd.outputs if o is not None}
             consumed_order: list[str] = []
@@ -2364,7 +2323,6 @@ class CompiledSM120MeshGraph:
                 self.ir_graph = lower_fx_to_mesh_ir(
                     ep,
                     hardware="rtx5090",
-                    enable_ir_passes=True,
                     min_snr_db=self.min_snr_db,
                     world_size=self.world_size,
                 )
@@ -2372,7 +2330,6 @@ class CompiledSM120MeshGraph:
                 raise UnsupportedMeshIROpError(
                     f"Cannot lower FX graph to MeshIRGraph on SM120 (zero fallbacks allowed): {exc}"
                 ) from exc
-            PassSolveUniversalRepresentations(target="sm120").run(self.ir_graph)
 
             for fx_nd in ep.graph_module.graph.nodes:
                 v_meta = fx_nd.meta.get("val")
@@ -2404,9 +2361,6 @@ class CompiledSM120MeshGraph:
                 else ([flat_out.name] if hasattr(flat_out, "name") else [])
             )
 
-        self.block_split_audit = dict(self.ir_graph.metadata.get("block_split_audit", {}))
-        if not self.block_split_audit or int(self.block_split_audit.get("unsolved", 1)) != 0:
-            raise RuntimeError(f"BlockSplit audit failed on SM120 MeshIRGraph: {self.block_split_audit}")
         self.ir_passes = tuple(self.ir_graph.pass_log)
 
         # Native C++ whole-graph schedule state (compiled ONCE here; zero runtime Python lowering)
@@ -2489,7 +2443,44 @@ class CompiledSM120MeshGraph:
             cur = v.alias_of
         return name, 0
 
+    def _fold_static_weight_packs(self) -> None:
+        """Compile-time constant-folding of ``pack_domain`` ops on static parameters (zero runtime weight packing)."""
+        kept = []
+        for nd in self.ir_graph.nodes:
+            if "pack_domain" not in nd.attrs or not nd.inputs or nd.inputs[0] not in self.param_tensors:
+                kept.append(nd)
+                continue
+            ps = nd.attrs["pack_domain"]
+            pk = ps["kind"]
+            src = self.param_tensors[nd.inputs[0]].detach()
+            rows, K, k_bf16 = int(ps["rows"]), int(ps["K"]), int(ps.get("k_bf16", 0))
+            if pk == "pack_mixed_bf16_nvfp4":
+                mat = src.reshape(rows, K)
+                if k_bf16 > 0 and nd.outputs[0] is not None:
+                    self.param_tensors[nd.outputs[0]] = mat[:, :k_bf16].to(torch.bfloat16).contiguous()
+                fp4_p, sf_p, _ = quantize_nvfp4_blk16(mat[:, k_bf16:].contiguous())
+                self.param_tensors[nd.outputs[1]] = fp4_p
+                self.param_tensors[nd.outputs[2]] = sf_p
+            elif pk == "quant_tensor_fp8":
+                mat = src.reshape(rows, K).float()
+                sc = (mat.abs().amax().clamp(min=1e-8) / 448.0).reshape(1).contiguous()
+                q = (mat / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
+                self.param_tensors[nd.outputs[0]] = q
+                self.param_tensors[nd.outputs[1]] = sc
+            elif pk == "quant_row_fp8":
+                q, sc = quantize_per_row_fp8(src.reshape(rows, K))
+                self.param_tensors[nd.outputs[0]] = q
+                self.param_tensors[nd.outputs[1]] = sc
+            elif pk == "quant_row_i8":
+                q, sc = quantize_per_row_i8(src.reshape(rows, K))
+                self.param_tensors[nd.outputs[0]] = q
+                self.param_tensors[nd.outputs[1]] = sc
+            else:
+                kept.append(nd)
+        self.ir_graph.nodes = kept
+
     def _compile_ir_to_native_schedule(self) -> None:
+        self._fold_static_weight_packs()
         vals = self.ir_graph.values
         nodes = self.ir_graph.nodes
 
@@ -2647,7 +2638,26 @@ class CompiledSM120MeshGraph:
             attrs = nd.attrs
             kind = int(nd.kind)
 
-            if "streaming_softmax" in attrs:
+            if "pack_domain" in attrs:
+                ps = attrs["pack_domain"]
+                pk = ps["kind"]
+                if pk not in _PACK_DOMAIN_CODE:
+                    raise UnsupportedMeshIROpError(f"Node #{idx} unsupported SM120 pack_domain kind={pk!r}")
+                descs.append(_make_op_desc(
+                    SM120_GRAPH_OP_PACK_DOMAIN,
+                    in_slots=[_ensure_slot(nd.inputs[0])],
+                    out_slots=[_ensure_slot(o) for o in nd.outputs],
+                    u=[
+                        _PACK_DOMAIN_CODE[pk],
+                        int(ps["rows"]),
+                        int(ps["K"]),
+                        int(ps.get("k_bf16", 0)),
+                        int(ps.get("batch", 1)),
+                        int(ps.get("seq_len", 0)),
+                    ],
+                ))
+
+            elif "streaming_softmax" in attrs:
                 sc: StreamingSoftmaxContract = attrs["streaming_softmax"]
                 if sc.index_gather is not None:
                     ig = sc.index_gather
@@ -2696,34 +2706,90 @@ class CompiledSM120MeshGraph:
                 else:
                     if int(sc.D_k) not in (64, 128, 256) or int(sc.D_v) != int(sc.D_k):
                         raise UnsupportedMeshIROpError(
-                            f"Node #{idx} FA4 BF16 requires D_k==D_v in {{64,128,256}}, got ({sc.D_k}, {sc.D_v})"
+                            f"Node #{idx} FA4 requires D_k==D_v in {{64,128,256}}, got ({sc.D_k}, {sc.D_v})"
                         )
-                    ndim = len(sc.batch_dims)
-                    if ndim > 4:
-                        raise UnsupportedMeshIROpError(f"Node #{idx} FA4 supports <= 4 batch dims, got {ndim}")
-                    aoff = len(aux_i64)
-                    aux_i64.append(ndim)
-                    aux_i64.extend(list(sc.batch_dims) + [1] * (4 - ndim))
-                    aux_i64.extend(list(sc.batch_strides_q) + [0] * (4 - ndim))
-                    aux_i64.extend(list(sc.batch_strides_k) + [0] * (4 - ndim))
-                    aux_i64.extend(list(sc.batch_strides_v) + [0] * (4 - ndim))
-                    aux_i64.extend(list(sc.batch_strides_o) + [0] * (4 - ndim))
-                    aux_i64.extend([int(sc.stride_q_m), int(sc.stride_k_l), int(sc.stride_v_l), int(sc.stride_o_m)])
+                    qd, kd, vd = sc.q_domain, sc.k_domain, sc.v_domain
+                    if qd is None or kd is None or vd is None:
+                        raise TypeError(f"Node #{idx} untyped streaming_softmax reached SM120 lowering")
+                    flav = qd.mma_flavor(kd)
+                    if flav == "8@8_fp8" and vd.is_uniform and vd.primary_atom == TensorAtom.FP8_E4M3:
+                        flav = "8@8_fp8_full"
                     self._needs_fa4 = True
-                    descs.append(_make_op_desc(
-                        SM120_GRAPH_OP_FA4_BF16,
-                        flags=1 if sc.causal else 0,
-                        in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(nd.inputs[2])],
-                        out_slots=[
-                            _ensure_slot(nd.outputs[0]),
-                            _ensure_slot(nd.outputs[1]) if len(nd.outputs) > 1 else -1,
-                        ],
-                        u=[
-                            int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.total_batch),
-                            int(sc.window_size), int(sc.causal_diag), 0, aoff,
-                        ],
-                        f=[float(sc.scale), float(sc.softcap)],
-                    ))
+                    if flav == "8@8_fp8_full":
+                        descs.append(_make_op_desc(
+                            SM120_GRAPH_OP_FA4_TYPED,
+                            flags=(1 if sc.causal else 0) | (1 << 4),
+                            in_slots=[_ensure_slot(nd.inputs[k]) for k in range(6)],
+                            out_slots=[_ensure_slot(nd.outputs[0])],
+                            u=[int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.total_batch), 0, int(sc.causal_diag), 0, 0],
+                            f=[float(sc.scale), 0.0],
+                        ))
+                    elif flav in ("8@8_fp8", "8@8_i8"):
+                        ndim = len(sc.batch_dims)
+                        aoff = len(aux_i64)
+                        aux_i64.append(ndim)
+                        aux_i64.extend(list(sc.batch_dims) + [1] * (4 - ndim))
+                        # Packed Q/K are contiguous [B..., S, D]
+                        q_bs, k_bs = [], []
+                        sq_acc, sk_acc = int(sc.Q_len) * int(sc.D_k), int(sc.KV_len) * int(sc.D_k)
+                        for bd_i in reversed(sc.batch_dims):
+                            q_bs.append(sq_acc)
+                            k_bs.append(sk_acc)
+                            sq_acc *= int(bd_i)
+                            sk_acc *= int(bd_i)
+                        q_bs.reverse()
+                        k_bs.reverse()
+                        aux_i64.extend(q_bs + [0] * (4 - ndim))
+                        aux_i64.extend(k_bs + [0] * (4 - ndim))
+                        aux_i64.extend(list(sc.batch_strides_v) + [0] * (4 - ndim))
+                        aux_i64.extend(list(sc.batch_strides_o) + [0] * (4 - ndim))
+                        aux_i64.extend([int(sc.D_k), int(sc.D_k), int(sc.stride_v_l), int(sc.stride_o_m)])
+                        sub_code = 2 if flav == "8@8_fp8" else 3
+                        descs.append(_make_op_desc(
+                            SM120_GRAPH_OP_FA4_TYPED,
+                            flags=(1 if sc.causal else 0) | (sub_code << 4),
+                            in_slots=[_ensure_slot(nd.inputs[k]) for k in range(5)],
+                            out_slots=[_ensure_slot(nd.outputs[0])],
+                            u=[int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.total_batch), 0, int(sc.causal_diag), 0, aoff],
+                            f=[float(sc.scale), 0.0],
+                        ))
+                    elif flav in ("4@4_nvfp4", "mixed_strata"):
+                        d_bf16 = sum(int(s.col_extent) for s in qd.strata if s.atom == TensorAtom.BF16)
+                        d_fp4 = int(sc.D_k) - d_bf16
+                        descs.append(_make_op_desc(
+                            SM120_GRAPH_OP_FA4_TYPED,
+                            flags=(1 if sc.causal else 0) | (4 << 4),
+                            in_slots=[_ensure_slot(nd.inputs[k]) for k in range(7)],
+                            out_slots=[_ensure_slot(nd.outputs[0])],
+                            u=[int(sc.Q_len), int(sc.KV_len), int(sc.D_v), int(sc.total_batch), d_bf16, int(sc.causal_diag), d_fp4, 0],
+                            f=[float(sc.scale), 0.0],
+                        ))
+                    else:
+                        ndim = len(sc.batch_dims)
+                        if ndim > 4:
+                            raise UnsupportedMeshIROpError(f"Node #{idx} FA4 supports <= 4 batch dims, got {ndim}")
+                        aoff = len(aux_i64)
+                        aux_i64.append(ndim)
+                        aux_i64.extend(list(sc.batch_dims) + [1] * (4 - ndim))
+                        aux_i64.extend(list(sc.batch_strides_q) + [0] * (4 - ndim))
+                        aux_i64.extend(list(sc.batch_strides_k) + [0] * (4 - ndim))
+                        aux_i64.extend(list(sc.batch_strides_v) + [0] * (4 - ndim))
+                        aux_i64.extend(list(sc.batch_strides_o) + [0] * (4 - ndim))
+                        aux_i64.extend([int(sc.stride_q_m), int(sc.stride_k_l), int(sc.stride_v_l), int(sc.stride_o_m)])
+                        descs.append(_make_op_desc(
+                            SM120_GRAPH_OP_FA4_BF16,
+                            flags=1 if sc.causal else 0,
+                            in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(nd.inputs[2])],
+                            out_slots=[
+                                _ensure_slot(nd.outputs[0]),
+                                _ensure_slot(nd.outputs[1]) if len(nd.outputs) > 1 else -1,
+                            ],
+                            u=[
+                                int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.total_batch),
+                                int(sc.window_size), int(sc.causal_diag), 0, aoff,
+                            ],
+                            f=[float(sc.scale), float(sc.softcap)],
+                        ))
 
             elif "dual_contract_act" in attrs:
                 du: DualContractionActSpec = attrs["dual_contract_act"]
@@ -2764,19 +2830,30 @@ class CompiledSM120MeshGraph:
             elif "einsum_contract" in attrs or "einsum" in attrs:
                 ec: EinsumContract = attrs.get("einsum_contract") or attrs["einsum"]
                 atom = validate_library_compute_atom(ec.compute_atom)
-                lda = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m)
-                ldb = int(ec.stride_b_n if ec.trans_b else ec.stride_b_k)
-                ldo = int(ec.stride_o_m)
-                c_nm = ec.accum_src if ec.accum_src else (nd.inputs[2] if len(nd.inputs) > 2 else None)
-                ldc = ldo
-                sym = 1 if (ec.sym_upper_mirror or ec.epilogue.sym_upper_mirror) else 0
+                ad, bd = ec.a_domain, ec.b_domain
+                flav = ad.mma_flavor(bd) if (ad is not None and bd is not None) else "16@16_bf16"
                 alpha = float(ec.scale_a) * float(ec.epilogue.scale)
-                beta = float(ec.scale_b) if c_nm is not None else 0.0
-                if beta == 0.0 and ec.epilogue.accum_out and c_nm is not None:
-                    beta = 1.0
                 act_k = _ACT_KIND_MAP.get(str(ec.epilogue.act).strip().lower(), 0)
-                if atom == TensorAtom.FP8_E4M3 and len(nd.inputs) >= 4 and nd.inputs[2] is not None and nd.inputs[3] is not None:
+                if flav in ("mixed_strata", "4@4_nvfp4"):
+                    if len(nd.inputs) != 6:
+                        raise TypeError(f"Node #{idx} einsum_contract({flav}) requires 6 typed inputs, got {len(nd.inputs)}")
+                    k_bf16 = sum(int(s.col_extent) for s in ad.strata if s.atom == TensorAtom.BF16)
+                    k_fp4 = int(ec.K) - k_bf16
+                    self._needs_fa4 = True
+                    descs.append(_make_op_desc(
+                        SM120_GRAPH_OP_EINSUM_MIXED_NVFP4,
+                        in_slots=[_ensure_slot(nd.inputs[k]) for k in range(6)],
+                        out_slots=[_ensure_slot(nd.outputs[0])],
+                        u=[int(ec.M), int(ec.N), k_bf16, k_fp4, act_k],
+                        f=[alpha, float(ec.epilogue.softcap)],
+                    ))
+                elif flav == "8@8_fp8" or (atom == TensorAtom.FP8_E4M3 and len(nd.inputs) >= 4):
+                    lda = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m)
+                    ldb = int(ec.stride_b_n if ec.trans_b else ec.stride_b_k)
+                    ldo = int(ec.stride_o_m)
+                    sym = 1 if (ec.sym_upper_mirror or ec.epilogue.sym_upper_mirror) else 0
                     c_fp8 = nd.inputs[4] if len(nd.inputs) > 4 else None
+                    beta = float(ec.scale_b) if c_fp8 is not None else 0.0
                     descs.append(_make_op_desc(
                         SM120_GRAPH_OP_EINSUM_FP8,
                         flags=(sym << 2),
@@ -2786,10 +2863,19 @@ class CompiledSM120MeshGraph:
                             _ensure_slot(c_fp8),
                         ],
                         out_slots=[_ensure_slot(nd.outputs[0])],
-                        u=[1, int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldc, ldo],
+                        u=[1, int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldo, ldo],
                         f=[alpha, beta, 0.0, 0.0],
                     ))
                 else:
+                    lda = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m)
+                    ldb = int(ec.stride_b_n if ec.trans_b else ec.stride_b_k)
+                    ldo = int(ec.stride_o_m)
+                    c_nm = ec.accum_src if ec.accum_src else (nd.inputs[2] if len(nd.inputs) > 2 else None)
+                    ldc = ldo
+                    sym = 1 if (ec.sym_upper_mirror or ec.epilogue.sym_upper_mirror) else 0
+                    beta = float(ec.scale_b) if c_nm is not None else 0.0
+                    if beta == 0.0 and ec.epilogue.accum_out and c_nm is not None:
+                        beta = 1.0
                     flags = (1 if ec.trans_a else 0) | ((1 if ec.trans_b else 0) << 1) | (sym << 2) | (act_k << 4)
                     if int(ec.total_batch) > 1:
                         ba = int(ec.batch_strides_a[-1]) if ec.batch_strides_a else 0
@@ -3159,12 +3245,19 @@ class CompiledSM120MeshGraph:
         if self._handle != 0:
             self.close()
         lib = load_sm120_ops_lib()
-        fa4_fn_ptr = 0
+        fa4_tbl = None
         if self._needs_fa4:
             fa4_lib = load_sm120_einsum_lib()
-            fa4_fn_ptr = int(ctypes.cast(fa4_lib.sm120_launch_fa4_bf16, ctypes.c_void_p).value or 0)
-            if fa4_fn_ptr == 0:
-                raise RuntimeError("Failed to resolve sm120_launch_fa4_bf16 function pointer for whole-graph executor")
+            def _sym_ptr(sym: str) -> int:
+                return int(ctypes.cast(getattr(fa4_lib, sym), ctypes.c_void_p).value or 0)
+            fa4_tbl = Sm120Fa4FnTable(
+                fa4_bf16=_sym_ptr("sm120_launch_fa4_bf16"),
+                fa4_fp8=_sym_ptr("sm120_launch_fa4_fp8"),
+                fa4_fp8_full=_sym_ptr("sm120_launch_fa4_fp8_full"),
+                fa4_i8=_sym_ptr("sm120_launch_fa4_i8"),
+                fa4_mixed_nvfp4=_sym_ptr("sm120_launch_fa4_mixed_bf16_nvfp4"),
+                einsum_mixed_nvfp4=_sym_ptr("sm120_launch_einsum_mixed_bf16_nvfp4"),
+            )
 
         n_ops = len(self.op_descs)
         ops_arr = (Sm120OpDesc * max(1, n_ops))(*self.op_descs) if n_ops > 0 else None
@@ -3185,7 +3278,7 @@ class CompiledSM120MeshGraph:
                 ctypes.byref(ao_arr) if ao_arr is not None else None,
                 int(self.scratch_bytes),
                 1 if self.use_cuda_graph else 0,
-                ctypes.c_void_p(fa4_fn_ptr) if fa4_fn_ptr else None,
+                ctypes.byref(fa4_tbl) if fa4_tbl is not None else None,
                 ctypes.byref(ai_arr) if ai_arr is not None else None,
                 len(self.aux_i64),
                 ctypes.byref(af_arr) if af_arr is not None else None,

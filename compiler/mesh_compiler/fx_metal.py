@@ -3656,7 +3656,6 @@ class FXCompileStats:
     air_kernels_compiled: int = 0
     air_ops_covered: int = 0
     air_compile_ms: float = 0.0
-    block_split_audit: dict[str, Any] | None = None
 
 
 class CompiledFXMetal:
@@ -6783,15 +6782,12 @@ def lower_fx_to_mesh_ir(
     max_decode_steps: int = 128,
     hardware: str = "m5_ultra",
     node_arch: Any = None,
-    enable_ir_passes: bool = True,
     enable_transient_heap: bool = True,
     enable_auto_residual_carry: bool = False,
     kv_policy: MixedKVPolicy | None = None,
     min_snr_db: float = 28.0,
 ) -> MeshIRGraph:
     """Lower a torch.export.ExportedProgram into an optimized MeshIRGraph without needing Metal runtime."""
-    if not enable_ir_passes:
-        raise ValueError("enable_ir_passes=False is forbidden: every FX graph must run PassSolveOptimalBlockSplitDtypes")
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
     wm_int = WIRE_MODE_MAP[wm_str]
     ir_graph, _, _, _, _, _, _, _ = _lower_fx_to_ir_internal(
@@ -6802,7 +6798,7 @@ def lower_fx_to_mesh_ir(
         max_decode_steps=max_decode_steps,
         hardware=hardware,
         node_arch=node_arch,
-        enable_ir_passes=enable_ir_passes,
+        enable_ir_passes=True,
         enable_transient_heap=enable_transient_heap,
         enable_auto_residual_carry=enable_auto_residual_carry,
         kv_policy=kv_policy,
@@ -7239,11 +7235,7 @@ def _emit_compiled_metal_from_ir(
         air_kernels_compiled=len(air_artifact.kernels) if air_artifact is not None else 0,
         air_ops_covered=air_artifact.ops_covered if air_artifact is not None else 0,
         air_compile_ms=air_artifact.compile_ms if air_artifact is not None else 0.0,
-        block_split_audit=dict(ir_graph.metadata["block_split_audit"]) if "block_split_audit" in ir_graph.metadata else None,
     )
-    if stats.block_split_audit is None or int(stats.block_split_audit.get("unsolved", 1)) != 0:
-        lib.mesh_graph_destroy(handle)
-        raise RuntimeError(f"BlockSplit audit failed on compiled Metal FX graph: {stats.block_split_audit}")
     return CompiledFXMetal(
         lib,
         handle,
@@ -7271,7 +7263,6 @@ def compile_fx_to_metal(
     lib_path: str | pathlib.Path | None = None,
     hardware: str = "m5_ultra",
     node_arch: Any = None,
-    enable_ir_passes: bool = True,
     enable_transient_heap: bool = True,
     enable_auto_residual_carry: bool = False,
     kv_policy: MixedKVPolicy | None = None,
@@ -7287,8 +7278,6 @@ def compile_fx_to_metal(
     min_snr_db: float = 28.0,
 ) -> CompiledFXMetal:
     """Compile a torch.export.ExportedProgram end-to-end into ONE single native Metal command buffer."""
-    if not enable_ir_passes:
-        raise ValueError("enable_ir_passes=False is forbidden: every compiled FX graph must run PassSolveOptimalBlockSplitDtypes")
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
     if cluster_plan_bundle_path is not None:
         try:
@@ -7328,7 +7317,7 @@ def compile_fx_to_metal(
         handle=handle,
         hardware=hardware,
         node_arch=node_arch,
-        enable_ir_passes=enable_ir_passes,
+        enable_ir_passes=True,
         enable_transient_heap=enable_transient_heap,
         enable_auto_residual_carry=enable_auto_residual_carry,
         kv_policy=kv_policy,
@@ -7394,7 +7383,6 @@ def compile_compressed_module(
     norm_pairs: dict[str, str] | None = None,
     allow_ldlq: bool = True,
     allow_lut_atoms: bool = True,
-    allow_block_split: bool = True,
     enable_auto_residual_carry: bool = True,
     inplace: bool = False,
     compile_metal: bool = True,
@@ -7422,8 +7410,6 @@ def compile_compressed_module(
     )
     from .inkling2_draft import BlockSplitCompiledLinear, _fit_codec_expr_to_k
 
-    if not allow_block_split:
-        raise ValueError("allow_block_split=False is forbidden: every op must use optimal BlockSplit composed dtypes")
     work_mod = module if inplace else copy.deepcopy(module)
     work_mod.eval()
 

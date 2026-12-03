@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
@@ -57,6 +58,33 @@ typedef int (*Sm120Fa4Bf16Fn)(
     const int64_t* b_sq, const int64_t* b_sk, const int64_t* b_sv, const int64_t* b_so,
     int64_t sq_m, int64_t sk_l, int64_t sv_l, int64_t so_m,
     float scale, float softcap, int causal, int causal_diag, int window_size, void* stream);
+typedef int (*Sm120Fa4Fp8FullFn)(
+    const void* Q, const void* K, const void* Vt, const void* sQ, const void* sK, const void* sV, void* O,
+    int Q_len, int KV_len, int D, int total_batch, float scale, int causal, int causal_diag, void* stream);
+typedef int (*Sm120Fa4QuantFn)(
+    const void* Q, const void* K, const void* V, const void* sQ, const void* sK, void* O,
+    int Q_len, int KV_len, int D, int total_batch, int ndim, const int* b_dims,
+    const int64_t* b_sq, const int64_t* b_sk, const int64_t* b_sv, const int64_t* b_so,
+    int64_t sq_m, int64_t sk_l, int64_t sv_l, int64_t so_m,
+    float scale, int causal, int causal_diag, void* stream);
+typedef int (*Sm120Fa4MixedNvfp4Fn)(
+    const void* Q_hi, const void* K_hi, const void* Q_fp4, const void* K_fp4,
+    const void* sQ, const void* sK, const void* V, void* O,
+    int Q_len, int KV_len, int D_bf16, int D_fp4, int D_v, int total_batch,
+    float scale, int causal, int causal_diag, void* stream);
+typedef int (*Sm120EinsumMixedNvfp4Fn)(
+    const void* A_hi, const void* B_hi, const void* A_fp4, const void* B_fp4,
+    const void* sA, const void* sB, void* O,
+    int M, int N, int K_bf16, int K_fp4, float scale, float softcap, int act_kind, void* stream);
+
+struct Sm120Fa4FnTable {
+    Sm120Fa4Bf16Fn fa4_bf16;
+    Sm120Fa4QuantFn fa4_fp8;
+    Sm120Fa4Fp8FullFn fa4_fp8_full;
+    Sm120Fa4QuantFn fa4_i8;
+    Sm120Fa4MixedNvfp4Fn fa4_mixed_nvfp4;
+    Sm120EinsumMixedNvfp4Fn einsum_mixed_nvfp4;
+};
 
 enum Sm120GraphOpKind : int32_t {
     SM120_GRAPH_OP_LINEAR = 1, SM120_GRAPH_OP_EINSUM = 2, SM120_GRAPH_OP_GATE_UP_ACT = 3,
@@ -65,6 +93,7 @@ enum Sm120GraphOpKind : int32_t {
     SM120_GRAPH_OP_CONCAT = 10, SM120_GRAPH_OP_TRANSPOSE = 11, SM120_GRAPH_OP_ZERO_F32 = 12,
     SM120_GRAPH_OP_FA4_BF16 = 13, SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD = 14, SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD = 15,
     SM120_GRAPH_OP_OPT_ADAMW = 16, SM120_GRAPH_OP_OPT_MUON_NS = 17, SM120_GRAPH_OP_EINSUM_FP8 = 18,
+    SM120_GRAPH_OP_PACK_DOMAIN = 19, SM120_GRAPH_OP_FA4_TYPED = 20, SM120_GRAPH_OP_EINSUM_MIXED_NVFP4 = 21,
 };
 
 enum Sm120EwSubOp : int32_t {
@@ -403,13 +432,123 @@ struct Sm120GraphPlan {
     void    *arena_ptr, *scratch_ptr;
     int64_t arena_bytes, scratch_bytes;
     int32_t num_aux_i64, num_aux_f32, enable_cuda_graph, has_captured;
-    Sm120Fa4Bf16Fn fa4_bf16_fn;
+    Sm120Fa4FnTable fa4_tbl;
     cudaStream_t cap_stream;
     cudaGraphExec_t graph_exec;
 };
 
+__device__ __forceinline__ float warp_max_f32(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, o));
+    return v;
+}
+
+__device__ __forceinline__ uint8_t f32_to_e2m1_nib(float v) {
+    const uint8_t s = (v < 0.0f) ? 8u : 0u;
+    const float a = fabsf(v);
+    const uint8_t idx = (a >= 0.25f) + (a >= 0.75f) + (a >= 1.25f) + (a >= 1.75f) + (a >= 2.5f) + (a >= 3.5f) + (a >= 5.0f);
+    return s | idx;
+}
+
+template <int MODE>  // 0=row_fp8, 2=row_i8
+__global__ void sm120_pack_row_kernel(const __nv_bfloat16* __restrict__ src, uint8_t* __restrict__ dst, float* __restrict__ sc_out, int64_t rows, int64_t K) {
+    const int64_t r = (static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (r >= rows) return;
+    const int lane = threadIdx.x & 31;
+    const __nv_bfloat16* rp = src + r * K;
+    float am = 0.0f;
+    for (int64_t c = lane; c < K; c += 32) am = fmaxf(am, fabsf(__bfloat162float(rp[c])));
+    am = warp_max_f32(am);
+    const float qmax = (MODE == 0) ? 448.0f : 127.0f;
+    const float sc = fmaxf(am, 1e-8f) / qmax;
+    const float inv = 1.0f / sc;
+    if (lane == 0) sc_out[r] = sc;
+    uint8_t* dp = dst + r * K;
+    for (int64_t c = lane; c < K; c += 32) {
+        const float v = __bfloat162float(rp[c]) * inv;
+        if constexpr (MODE == 0) {
+            dp[c] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(v, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
+        } else {
+            const int qi = static_cast<int>(rintf(fminf(fmaxf(v, -127.0f), 127.0f)));
+            dp[c] = static_cast<uint8_t>(static_cast<int8_t>(qi));
+        }
+    }
+}
+
+__global__ void sm120_pack_col_vt_fp8_kernel(const __nv_bfloat16* __restrict__ v, uint8_t* __restrict__ vt, float* __restrict__ sv, int64_t batch, int64_t S, int64_t D) {
+    const int64_t bd = (static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (bd >= batch * D) return;
+    const int64_t b = bd / D, d = bd % D;
+    const int lane = threadIdx.x & 31;
+    const __nv_bfloat16* vb = v + b * S * D + d;
+    float am = 0.0f;
+    for (int64_t s = lane; s < S; s += 32) am = fmaxf(am, fabsf(__bfloat162float(vb[s * D])));
+    am = warp_max_f32(am);
+    const float sc = fmaxf(am, 1e-8f) / 448.0f, inv = 1.0f / sc;
+    if (lane == 0) sv[bd] = sc;
+    uint8_t* dp = vt + bd * S;
+    for (int64_t s = lane; s < S; s += 32) {
+        const float val = fminf(fmaxf(__bfloat162float(vb[s * D]) * inv, -448.0f), 448.0f);
+        dp[s] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(val, __NV_SATFINITE, __NV_E4M3));
+    }
+}
+
+__global__ void sm120_pack_mixed_bf16_nvfp4_kernel(
+    const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ hi,
+    uint8_t* __restrict__ fp4, uint8_t* __restrict__ sf, int64_t rows, int64_t K, int64_t k_bf16) {
+    const int64_t r = blockIdx.x;
+    if (r >= rows) return;
+    const __nv_bfloat16* rp = src + r * K;
+    if (hi && k_bf16 > 0) {
+        __nv_bfloat16* hp = hi + r * k_bf16;
+        for (int64_t c = threadIdx.x; c < k_bf16; c += blockDim.x) hp[c] = rp[c];
+    }
+    const int64_t k_fp4 = K - k_bf16, nblk = k_fp4 >> 4;
+    uint8_t* fp = fp4 + r * (k_fp4 >> 1);
+    uint8_t* sp = sf + r * nblk;
+    for (int64_t blk = threadIdx.x; blk < nblk; blk += blockDim.x) {
+        const __nv_bfloat16* bp = rp + k_bf16 + (blk << 4);
+        float vals[16], am = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) { vals[j] = __bfloat162float(bp[j]); am = fmaxf(am, fabsf(vals[j])); }
+        const uint8_t sf_u8 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(am / 6.0f, 1e-8f), 448.0f), __NV_SATFINITE, __NV_E4M3));
+        __nv_fp8_e4m3 sf_e; sf_e.__x = sf_u8;
+        const float inv = 1.0f / fmaxf(static_cast<float>(sf_e), 1e-8f);
+        sp[blk] = sf_u8;
+        uint8_t* op = fp + (blk << 3);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            op[j] = f32_to_e2m1_nib(vals[2 * j] * inv) | static_cast<uint8_t>(f32_to_e2m1_nib(vals[2 * j + 1] * inv) << 4);
+        }
+    }
+}
+
+__global__ void sm120_pack_tensor_fp8_amax_kernel(const __nv_bfloat16* __restrict__ src, float* __restrict__ sc_out, int64_t numel) {
+    float am = 0.0f;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x)
+        am = fmaxf(am, fabsf(__bfloat162float(src[i])));
+    am = warp_max_f32(am);
+    __shared__ float sm[8];
+    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = am;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bm = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) bm = fmaxf(bm, sm[w]);
+        atomicMax(reinterpret_cast<int*>(sc_out), __float_as_int(fmaxf(bm, 1e-8f) / 448.0f));
+    }
+}
+
+__global__ void sm120_pack_tensor_fp8_quant_kernel(const __nv_bfloat16* __restrict__ src, uint8_t* __restrict__ dst, const float* __restrict__ sc_ptr, int64_t numel) {
+    const float inv = 1.0f / fmaxf(*sc_ptr, 1e-12f);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < numel; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const float v = fminf(fmaxf(__bfloat162float(src[i]) * inv, -448.0f), 448.0f);
+        dst[i] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
+    }
+}
+
 inline bool is_valid_graph_op_kind(int32_t k) {
-    return k >= SM120_GRAPH_OP_LINEAR && k <= SM120_GRAPH_OP_EINSUM_FP8;
+    return k >= SM120_GRAPH_OP_LINEAR && k <= SM120_GRAPH_OP_EINSUM_MIXED_NVFP4;
 }
 inline void* get_slot_ptr(const Sm120GraphPlan* p, int32_t s) {
     return (s >= 0 && s < p->num_slots) ? p->slot_ptrs[s] : nullptr;
@@ -615,15 +754,91 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 break;
             }
             case SM120_GRAPH_OP_FA4_BF16: {
-                if (!p->fa4_bf16_fn || op.u[7] < 0 || op.u[7] + 25 > p->num_aux_i64) return static_cast<int>(cudaErrorInvalidValue);
+                if (!p->fa4_tbl.fa4_bf16 || op.u[7] < 0 || op.u[7] + 25 > p->num_aux_i64) return static_cast<int>(cudaErrorInvalidValue);
                 const int64_t* ax = p->aux_i64 + op.u[7];
                 int b_dims[4] = { static_cast<int>(ax[1]), static_cast<int>(ax[2]), static_cast<int>(ax[3]), static_cast<int>(ax[4]) };
-                rc = p->fa4_bf16_fn(
+                rc = p->fa4_tbl.fa4_bf16(
                     get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]), get_slot_ptr(p, op.in_slots[2]),
                     get_slot_ptr(p, op.out_slots[0]), get_slot_ptr(p, op.out_slots[1]),
                     static_cast<int>(op.u[0]), static_cast<int>(op.u[1]), static_cast<int>(op.u[2]), static_cast<int>(op.u[3]),
                     static_cast<int>(ax[0]), b_dims, ax + 5, ax + 9, ax + 13, ax + 17, ax[21], ax[22], ax[23], ax[24],
                     op.f[0], op.f[1], op.flags & 1, static_cast<int>(op.u[5]), static_cast<int>(op.u[4]), st_vp);
+                break;
+            }
+            case SM120_GRAPH_OP_PACK_DOMAIN: {
+                const int32_t pk = static_cast<int32_t>(op.u[0]);
+                const int64_t rows = op.u[1], K = op.u[2], k_bf16 = op.u[3], batch = op.u[4], seq = op.u[5];
+                const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(get_slot_ptr(p, op.in_slots[0]));
+                if (pk == 0 || pk == 2) {
+                    const int blks = static_cast<int>((rows + 7) / 8);
+                    if (pk == 0) sm120_pack_row_kernel<0><<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(get_slot_ptr(p, op.out_slots[0])), reinterpret_cast<float*>(get_slot_ptr(p, op.out_slots[1])), rows, K);
+                    else sm120_pack_row_kernel<2><<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(get_slot_ptr(p, op.out_slots[0])), reinterpret_cast<float*>(get_slot_ptr(p, op.out_slots[1])), rows, K);
+                } else if (pk == 1) {
+                    const int blks = static_cast<int>((batch * K + 7) / 8);
+                    sm120_pack_col_vt_fp8_kernel<<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(get_slot_ptr(p, op.out_slots[0])), reinterpret_cast<float*>(get_slot_ptr(p, op.out_slots[1])), batch, seq, K);
+                } else if (pk == 3) {
+                    sm120_pack_mixed_bf16_nvfp4_kernel<<<static_cast<unsigned int>(rows), 256, 0, st>>>(
+                        src, reinterpret_cast<__nv_bfloat16*>(get_slot_ptr(p, op.out_slots[0])),
+                        reinterpret_cast<uint8_t*>(get_slot_ptr(p, op.out_slots[1])),
+                        reinterpret_cast<uint8_t*>(get_slot_ptr(p, op.out_slots[2])), rows, K, k_bf16);
+                } else if (pk == 4) {
+                    float* sc_p = reinterpret_cast<float*>(get_slot_ptr(p, op.out_slots[1]));
+                    cudaMemsetAsync(sc_p, 0, sizeof(float), st);
+                    const int64_t tot = rows * K;
+                    const int blks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(512, (tot + 255) / 256)));
+                    sm120_pack_tensor_fp8_amax_kernel<<<blks, 256, 0, st>>>(src, sc_p, tot);
+                    sm120_pack_tensor_fp8_quant_kernel<<<blks, 256, 0, st>>>(src, reinterpret_cast<uint8_t*>(get_slot_ptr(p, op.out_slots[0])), sc_p, tot);
+                } else {
+                    return static_cast<int>(cudaErrorInvalidValue);
+                }
+                rc = static_cast<int>(cudaGetLastError());
+                break;
+            }
+            case SM120_GRAPH_OP_FA4_TYPED: {
+                const int32_t sub = (op.flags >> 4) & 0xF, causal = op.flags & 1;
+                if (sub == 1) {
+                    if (!p->fa4_tbl.fa4_fp8_full) return static_cast<int>(cudaErrorInvalidValue);
+                    rc = p->fa4_tbl.fa4_fp8_full(
+                        get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]), get_slot_ptr(p, op.in_slots[2]),
+                        get_slot_ptr(p, op.in_slots[3]), get_slot_ptr(p, op.in_slots[4]), get_slot_ptr(p, op.in_slots[5]),
+                        get_slot_ptr(p, op.out_slots[0]),
+                        static_cast<int>(op.u[0]), static_cast<int>(op.u[1]), static_cast<int>(op.u[2]), static_cast<int>(op.u[3]),
+                        op.f[0], causal, static_cast<int>(op.u[5]), st_vp);
+                } else if (sub == 2 || sub == 3) {
+                    Sm120Fa4QuantFn fn = (sub == 2) ? p->fa4_tbl.fa4_fp8 : p->fa4_tbl.fa4_i8;
+                    if (!fn || op.u[7] < 0 || op.u[7] + 25 > p->num_aux_i64) return static_cast<int>(cudaErrorInvalidValue);
+                    const int64_t* ax = p->aux_i64 + op.u[7];
+                    int b_dims[4] = { static_cast<int>(ax[1]), static_cast<int>(ax[2]), static_cast<int>(ax[3]), static_cast<int>(ax[4]) };
+                    rc = fn(
+                        get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]), get_slot_ptr(p, op.in_slots[2]),
+                        get_slot_ptr(p, op.in_slots[3]), get_slot_ptr(p, op.in_slots[4]), get_slot_ptr(p, op.out_slots[0]),
+                        static_cast<int>(op.u[0]), static_cast<int>(op.u[1]), static_cast<int>(op.u[2]), static_cast<int>(op.u[3]),
+                        static_cast<int>(ax[0]), b_dims, ax + 5, ax + 9, ax + 13, ax + 17, ax[21], ax[22], ax[23], ax[24],
+                        op.f[0], causal, static_cast<int>(op.u[5]), st_vp);
+                } else if (sub == 4) {
+                    if (!p->fa4_tbl.fa4_mixed_nvfp4) return static_cast<int>(cudaErrorInvalidValue);
+                    rc = p->fa4_tbl.fa4_mixed_nvfp4(
+                        get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]),
+                        get_slot_ptr(p, op.in_slots[2]), get_slot_ptr(p, op.in_slots[3]),
+                        get_slot_ptr(p, op.in_slots[4]), get_slot_ptr(p, op.in_slots[5]),
+                        get_slot_ptr(p, op.in_slots[6]), get_slot_ptr(p, op.out_slots[0]),
+                        static_cast<int>(op.u[0]), static_cast<int>(op.u[1]),
+                        static_cast<int>(op.u[4]), static_cast<int>(op.u[6]), static_cast<int>(op.u[2]),
+                        static_cast<int>(op.u[3]), op.f[0], causal, static_cast<int>(op.u[5]), st_vp);
+                } else {
+                    return static_cast<int>(cudaErrorInvalidValue);
+                }
+                break;
+            }
+            case SM120_GRAPH_OP_EINSUM_MIXED_NVFP4: {
+                if (!p->fa4_tbl.einsum_mixed_nvfp4) return static_cast<int>(cudaErrorInvalidValue);
+                rc = p->fa4_tbl.einsum_mixed_nvfp4(
+                    get_slot_ptr(p, op.in_slots[0]), get_slot_ptr(p, op.in_slots[1]),
+                    get_slot_ptr(p, op.in_slots[2]), get_slot_ptr(p, op.in_slots[3]),
+                    get_slot_ptr(p, op.in_slots[4]), get_slot_ptr(p, op.in_slots[5]),
+                    get_slot_ptr(p, op.out_slots[0]),
+                    static_cast<int>(op.u[0]), static_cast<int>(op.u[1]), static_cast<int>(op.u[2]), static_cast<int>(op.u[3]),
+                    (op.f[0] != 0.0f) ? op.f[0] : 1.0f, op.f[1], static_cast<int>(op.u[4]), st_vp);
                 break;
             }
             case SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD: {
@@ -732,7 +947,7 @@ void* sm120_graph_create(
     for (int32_t i = 0; i < num_ops; ++i) {
         const Sm120OpDesc& op = ops[i];
         if (!is_valid_graph_op_kind(op.op_kind)) return nullptr;
-        if (op.op_kind == SM120_GRAPH_OP_FA4_BF16 && !fa4_bf16_fn) return nullptr;
+        if ((op.op_kind == SM120_GRAPH_OP_FA4_BF16 || op.op_kind == SM120_GRAPH_OP_FA4_TYPED || op.op_kind == SM120_GRAPH_OP_EINSUM_MIXED_NVFP4) && !fa4_bf16_fn) return nullptr;
         for (int k = 0; k < 8; ++k) if (op.in_slots[k] >= num_slots || op.in_slots[k] < -1) return nullptr;
         for (int k = 0; k < 4; ++k) if (op.out_slots[k] >= num_slots || op.out_slots[k] < -1) return nullptr;
     }
@@ -750,7 +965,7 @@ void* sm120_graph_create(
     if (!p) return nullptr;
     p->num_ops = num_ops; p->num_slots = num_slots; p->num_io = num_io;
     p->enable_cuda_graph = enable_cuda_graph ? 1 : 0;
-    p->fa4_bf16_fn = reinterpret_cast<Sm120Fa4Bf16Fn>(fa4_bf16_fn);
+    if (fa4_bf16_fn) p->fa4_tbl = *reinterpret_cast<const Sm120Fa4FnTable*>(fa4_bf16_fn);
     auto fail = [&]() -> void* { sm120_graph_destroy(p); return nullptr; };
 
     if (num_ops > 0) {
