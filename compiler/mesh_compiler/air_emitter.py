@@ -3723,15 +3723,14 @@ entry:
         if act_kind == 1:
             # SiLU(g) * u: g / (1 + exp(-g)) * u
             act_ir = """  %ng = fneg fast <4 x float> %gf
-  %ngl = fmul fast <4 x float> %ng, <float 0x3FF7154760000000, float 0x3FF7154760000000, float 0x3FF7154760000000, float 0x3FF7154760000000>
-  %e0 = extractelement <4 x float> %ngl, i64 0
-  %e1 = extractelement <4 x float> %ngl, i64 1
-  %e2 = extractelement <4 x float> %ngl, i64 2
-  %e3 = extractelement <4 x float> %ngl, i64 3
-  %x0 = call fast float @air.fast_exp2.f32(float %e0) #11
-  %x1 = call fast float @air.fast_exp2.f32(float %e1) #11
-  %x2 = call fast float @air.fast_exp2.f32(float %e2) #11
-  %x3 = call fast float @air.fast_exp2.f32(float %e3) #11
+  %e0 = extractelement <4 x float> %ng, i64 0
+  %e1 = extractelement <4 x float> %ng, i64 1
+  %e2 = extractelement <4 x float> %ng, i64 2
+  %e3 = extractelement <4 x float> %ng, i64 3
+  %x0 = call fast float @air.fast_exp.f32(float %e0) #11
+  %x1 = call fast float @air.fast_exp.f32(float %e1) #11
+  %x2 = call fast float @air.fast_exp.f32(float %e2) #11
+  %x3 = call fast float @air.fast_exp.f32(float %e3) #11
   %ev0 = insertelement <4 x float> undef, float %x0, i64 0
   %ev1 = insertelement <4 x float> %ev0, float %x1, i64 1
   %ev2 = insertelement <4 x float> %ev1, float %x2, i64 2
