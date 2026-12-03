@@ -1788,6 +1788,42 @@ class _GraphModuleExportAdapter:
         self.graph_signature = _Sig(input_specs=specs)
 
 
+@dataclass(frozen=True)
+class SM120CollectiveBinding:
+    """Verified Level-2 async network collective binding lowered from TileMonoidIR.
+
+    Carries a statically verified linear CollectiveStageToken schedule (publish_tile ->
+    await_collective) over typed wire codecs (HAD6_PK / HAD8_GATHER) mapped directly to
+    native csrc/sm120_ep_ipc.cu P2P kernels.
+    """
+
+    op_index: int
+    kind: str  # "linear_publish" | "allreduce" | "crossing_sum_norm" | "cp_softmax"
+    alg_class: int
+    red_op: int
+    wire_codec: str
+    native_push_symbol: str
+    native_wait_symbol: str
+    slot_in: int
+    slot_out: int
+    rows: int
+    cols: int
+    pipeline_tiles: int
+    est_exposed_comm_us: float
+    collective_schedule: tuple[Any, ...]
+
+
+def _resolve_sm120_collective_symbols(alg_class: int, wire_codec_name: str) -> tuple[str, str]:
+    """Map (ALG_C0/C1/C2, wire_codec) -> native csrc/sm120_ep_ipc.cu P2P symbols (no naive bf16)."""
+    from .algebra import ALG_C1_LIFTED
+
+    if alg_class == ALG_C1_LIFTED:
+        return ("sm120_cp_softmax_p2p_push_had6_pk", "sm120_cp_softmax_p2p_wait_merge_had6_pk")
+    if wire_codec_name == "had8_gather":
+        return ("sm120_ep_ipc_combine_push_had8", "sm120_ep_ipc_combine_wait_add_had8")
+    return ("sm120_ep_ipc_combine_push_had6_pk", "sm120_ep_ipc_combine_wait_add_had6_pk")
+
+
 class CompiledSM120MeshGraph:
     """Canonical whole-graph native C++ / CUDA-Graph ``MeshIRGraph`` executor for Blackwell SM120.
 
@@ -1809,6 +1845,9 @@ class CompiledSM120MeshGraph:
         output_names: Sequence[str] | None = None,
         param_tensors: dict[str, torch.Tensor] | None = None,
         world_size: int = 1,
+        rank: int = 0,
+        wire_codec: str = "had6_pk",
+        collective_transport: Any = None,
         workspace: Optional[SM120DraftWorkspaceManager] = None,
     ) -> None:
         from .fx_metal import lower_fx_to_mesh_ir
@@ -1820,6 +1859,11 @@ class CompiledSM120MeshGraph:
         )
 
         self.min_snr_db, self.use_cuda_graph, self.world_size = float(min_snr_db), bool(use_cuda_graph), int(world_size)
+        self.rank = int(rank)
+        self.wire_codec_name = str(wire_codec)
+        self.collective_transport = collective_transport
+        self.collective_bindings: tuple[SM120CollectiveBinding, ...] = ()
+        self.total_exposed_comm_us: float = 0.0
         self.workspace = workspace or SM120DraftWorkspaceManager("compiled_sm120_mesh_graph")
         self._lib: Optional[ctypes.CDLL] = None
         self._handle: int = 0
@@ -1950,6 +1994,85 @@ class CompiledSM120MeshGraph:
             off += int(v.alias_byte_off)
             cur = v.alias_of
         return name, 0
+
+    def _elaborate_collective_binding(
+        self,
+        *,
+        op_index: int,
+        kind: str,
+        rows: int,
+        cols: int,
+        k_dim: int,
+        slot_in: int,
+        slot_out: int,
+        attrs: dict[str, Any],
+    ) -> SM120CollectiveBinding:
+        """Compile & linearly verify a Level-2 async collective binding via TileMonoidIR."""
+        from .algebra import (
+            ALG_C0_COMM,
+            ALG_C1_LIFTED,
+            ALG_C2_INTERVAL,
+            RED_AFFINE_SCAN_F32,
+            RED_ONLINE_SOFTMAX_F32,
+            RED_SUM_F32,
+            REGISTRY as ALG_REG,
+        )
+        from .einsum_ir import parse_binary_einsum
+        from .hardware_model import RTX_5090_NODE
+        from .tile_monoid_ir import (
+            WIRE_CODEC_HAD6_PK,
+            WIRE_CODEC_HAD8_GATHER,
+            ClusterCollectiveSpec,
+            compile_tile_monoid_program,
+            lift_einsum_contract_to_tile_ir,
+        )
+
+        req_alg = int(attrs.get("alg_class", ALG_C1_LIFTED if kind == "cp_softmax" else ALG_C0_COMM))
+        if req_alg == ALG_C1_LIFTED:
+            alg_op = ALG_REG[RED_ONLINE_SOFTMAX_F32]
+        elif req_alg == ALG_C2_INTERVAL:
+            alg_op = ALG_REG[RED_AFFINE_SCAN_F32]
+        else:
+            alg_op = ALG_REG[RED_SUM_F32]
+
+        wc_name = str(attrs.get("wire_codec", self.wire_codec_name)).strip().lower()
+        wire_codec = WIRE_CODEC_HAD8_GATHER if wc_name == "had8_gather" else WIRE_CODEC_HAD6_PK
+        spec = ClusterCollectiveSpec(
+            world_size=self.world_size,
+            rank=self.rank,
+            group_name=str(attrs.get("group_name", f"sm120_{kind}_ws{self.world_size}")),
+            transport=str(attrs.get("transport", "pcie_p2p")),
+            alg_op=alg_op,
+            wire_codec=wire_codec,
+            link_bw_gbs=float(attrs.get("link_bw_gbs", 56.0)),
+            link_latency_us=float(attrs.get("link_latency_us", 2.5)),
+            pipeline_tiles=int(attrs.get("pipeline_tiles", 0)),
+        )
+        m_e, n_e, k_e = max(1, int(rows)), max(1, int(cols)), max(1, int(k_dim))
+        ec = parse_binary_einsum("mk,nk->mn", (m_e, k_e), (n_e, k_e))
+        assert ec is not None
+        prog = compile_tile_monoid_program(
+            lift_einsum_contract_to_tile_ir(ec),
+            RTX_5090_NODE,
+            collective=spec,
+        )
+        push_sym, wait_sym = _resolve_sm120_collective_symbols(alg_op.alg_class, wire_codec.name)
+        return SM120CollectiveBinding(
+            op_index=int(op_index),
+            kind=kind,
+            alg_class=int(alg_op.alg_class),
+            red_op=int(alg_op.op),
+            wire_codec=wire_codec.name,
+            native_push_symbol=push_sym,
+            native_wait_symbol=wait_sym,
+            slot_in=int(slot_in),
+            slot_out=int(slot_out),
+            rows=m_e,
+            cols=n_e,
+            pipeline_tiles=int(prog.collective_spec.pipeline_tiles if prog.collective_spec else 1),
+            est_exposed_comm_us=float(prog.est_exposed_comm_us),
+            collective_schedule=prog.collective_schedule,
+        )
 
     def _fold_static_weight_packs(self) -> None:
         """Compile-time constant-folding of static ``MG_OP_TRANSPOSE`` + ``pack_domain`` ops (zero runtime weight packing)."""
@@ -2133,6 +2256,7 @@ class CompiledSM120MeshGraph:
 
         # 3. Lower EVERY IRNode -> Sm120OpDesc (FAIL CLOSED on any unsupported node!)
         descs: list[Sm120OpDesc] = []
+        collective_bindings: list[SM120CollectiveBinding] = []
         aux_i64: list[int] = []
         aux_f32: list[float] = []
         max_scratch = 0
@@ -2279,8 +2403,6 @@ class CompiledSM120MeshGraph:
                     descs.append(_make_op_desc(SM120_GRAPH_OP_EINSUM, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(c_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(ec.total_batch), int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldo, ldo], f=[alpha, beta, float(ec.epilogue.softcap), 0.0]))
 
             elif kind in (MG_OP_LINEAR, MG_OP_LINEAR_DX, MG_OP_LINEAR_DW, MG_OP_LINEAR_PUBLISH):
-                if kind == MG_OP_LINEAR_PUBLISH and self.world_size > 1:
-                    raise UnsupportedMeshIROpError(f"Node #{idx} MG_OP_LINEAR_PUBLISH with world_size={self.world_size} > 1 requires RDMA lowering")
                 if kind == MG_OP_LINEAR_DW and int(nd.mg_dtype) == MG_DTYPE_F32:
                     raise UnsupportedMeshIROpError(f"Node #{idx} MG_OP_LINEAR_DW with FP32 output is not supported by BF16 GEMM schedule")
                 M, N, K = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
@@ -2290,11 +2412,23 @@ class CompiledSM120MeshGraph:
                 ta, tb = (1 if kind == MG_OP_LINEAR_DW else 0), (0 if kind in (MG_OP_LINEAR_DX, MG_OP_LINEAR_DW) else 1)
                 act_k, softcap = int(attrs.get("act_kind", 0)), float(attrs.get("softcap", nd.f[0] if nd.f else 0.0))
                 flags = ta | (tb << 1) | (act_k << 4) | ((1 << 8) if has_1d_bias else 0)
-                descs.append(_make_op_desc(SM120_GRAPH_OP_LINEAR if kind in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH) else SM120_GRAPH_OP_EINSUM, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(c_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=[1, M, N, K, M if ta else K, K if tb else N, N, N], f=[1.0, 0.0 if (c_nm is None or has_1d_bias) else 1.0, softcap, 0.0]))
+                out_sid = _ensure_slot(nd.outputs[0])
+                descs.append(_make_op_desc(SM120_GRAPH_OP_LINEAR if kind in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH) else SM120_GRAPH_OP_EINSUM, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(c_nm)], out_slots=[out_sid], u=[1, M, N, K, M if ta else K, K if tb else N, N, N], f=[1.0, 0.0 if (c_nm is None or has_1d_bias) else 1.0, softcap, 0.0]))
+                if kind == MG_OP_LINEAR_PUBLISH and self.world_size > 1:
+                    collective_bindings.append(
+                        self._elaborate_collective_binding(
+                            op_index=len(descs) - 1,
+                            kind="linear_publish",
+                            rows=M,
+                            cols=N,
+                            k_dim=K,
+                            slot_in=out_sid,
+                            slot_out=out_sid,
+                            attrs=attrs,
+                        )
+                    )
 
             elif kind in (MG_OP_RMS_NORM, MG_OP_CROSSING_SUM_NORM):
-                if kind == MG_OP_CROSSING_SUM_NORM and self.world_size > 1:
-                    raise UnsupportedMeshIROpError(f"Node #{idx} MG_OP_CROSSING_SUM_NORM with world_size={self.world_size} > 1 requires collective lowering")
                 if kind == MG_OP_CROSSING_SUM_NORM:
                     rows, dim = int(nd.u[1]), int(nd.u[2])
                     x_nm, res_nm, w1_nm = (nd.inputs[k] if k < len(nd.inputs) else None for k in (0, 1, 2))
@@ -2304,7 +2438,22 @@ class CompiledSM120MeshGraph:
                     x_nm, res_nm, w1_nm, scal_nm, w2_nm = (nd.inputs[k] if k < len(nd.inputs) else None for k in range(5))
                 eps = float(nd.f[0]) if nd.f and float(nd.f[0]) > 0.0 else 1e-6
                 flags = (1 if attrs.get("gemma_offset", False) else 0) | (2 if attrs.get("pre_add_residual", False) else 0) | (4 if self._val_is_f32(w1_nm) else 0) | (8 if self._val_is_f32(w2_nm) else 0) | (16 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0) | (32 if self._val_is_f32(scal_nm) else 0)
-                descs.append(_make_op_desc(SM120_GRAPH_OP_CROSSING_SUM_NORM if kind == MG_OP_CROSSING_SUM_NORM else SM120_GRAPH_OP_RMS_NORM, flags=flags, in_slots=[_ensure_slot(s) for s in (x_nm, res_nm, w1_nm, scal_nm, w2_nm)], out_slots=[_ensure_slot(nd.outputs[0]), _ensure_slot(nd.outputs[1]) if len(nd.outputs) > 1 else -1], u=[rows, dim], f=[eps]))
+                in_s0 = _ensure_slot(x_nm)
+                out_s0 = _ensure_slot(nd.outputs[0])
+                descs.append(_make_op_desc(SM120_GRAPH_OP_CROSSING_SUM_NORM if kind == MG_OP_CROSSING_SUM_NORM else SM120_GRAPH_OP_RMS_NORM, flags=flags, in_slots=[in_s0, _ensure_slot(res_nm), _ensure_slot(w1_nm), _ensure_slot(scal_nm), _ensure_slot(w2_nm)], out_slots=[out_s0, _ensure_slot(nd.outputs[1]) if len(nd.outputs) > 1 else -1], u=[rows, dim], f=[eps]))
+                if kind == MG_OP_CROSSING_SUM_NORM and self.world_size > 1:
+                    collective_bindings.append(
+                        self._elaborate_collective_binding(
+                            op_index=len(descs) - 1,
+                            kind="crossing_sum_norm",
+                            rows=rows,
+                            cols=dim,
+                            k_dim=dim,
+                            slot_in=in_s0,
+                            slot_out=out_s0,
+                            attrs=attrs,
+                        )
+                    )
 
             elif kind == MG_OP_HEAD_NORM_ROPE:
                 if bool(attrs.get("standalone_rope", False)):
@@ -2348,9 +2497,24 @@ class CompiledSM120MeshGraph:
                 descs.append(_make_op_desc(SM120_GRAPH_OP_ZERO_F32, out_slots=[_ensure_slot(nd.outputs[0])], u=[int(nd.u[0]), _mg_dtype_itemsize(int(nd.mg_dtype))]))
 
             elif kind == MG_OP_ALLREDUCE:
+                ar_rows = max(1, int(nd.u[1]))
+                ar_cols = max(1, int(nd.u[2]))
+                in_sid = _ensure_slot(nd.inputs[0])
+                out_sid = _ensure_slot(nd.outputs[0])
+                descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=1 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0, in_slots=[in_sid], out_slots=[out_sid], u=[ar_rows * ar_cols, SM120_EW_COPY, 0, 0]))
                 if self.world_size > 1:
-                    raise UnsupportedMeshIROpError(f"Node #{idx} MG_OP_ALLREDUCE with world_size={self.world_size} > 1 requires collective lowering")
-                descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=1 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0, in_slots=[_ensure_slot(nd.inputs[0])], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(nd.u[1]) * max(1, int(nd.u[2])), SM120_EW_COPY, 0, 0]))
+                    collective_bindings.append(
+                        self._elaborate_collective_binding(
+                            op_index=len(descs) - 1,
+                            kind="cp_softmax" if int(attrs.get("alg_class", 0)) == 2 else "allreduce",
+                            rows=ar_rows,
+                            cols=ar_cols,
+                            k_dim=ar_cols,
+                            slot_in=in_sid,
+                            slot_out=out_sid,
+                            attrs=attrs,
+                        )
+                    )
 
             elif kind == MG_OP_DRAFT_GATHER_GQA_FWD:
                 nb, blk, h_q, h_kv, d, k_ctx = (int(nd.u[k]) for k in range(6))
@@ -2414,6 +2578,8 @@ class CompiledSM120MeshGraph:
             descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=1 if is_f32 else 0, in_slots=[_ensure_slot(src_nm)], out_slots=[dst_sid], u=[numel, SM120_EW_COPY, 0, 0]))
 
         self.op_descs = tuple(descs)
+        self.collective_bindings = tuple(collective_bindings)
+        self.total_exposed_comm_us = round(sum(cb.est_exposed_comm_us for cb in collective_bindings), 3)
         self.slot_names = tuple(slot_names)
         self.slot_bytes = tuple(slot_bytes)
         self.slot_alias_base = tuple(slot_alias_base)

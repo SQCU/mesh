@@ -27,6 +27,8 @@ from .algebra import (
     RED_AFFINE_SCAN_F32,
     RED_ONLINE_SOFTMAX_F32,
     RED_SUM_F32,
+    RED_SUM_HAD_I6,
+    RED_SUM_HAD_I8,
     REGISTRY as ALGEBRA_REGISTRY,
     AlgebraicOp,
 )
@@ -418,6 +420,111 @@ class AliasSlice:
     live_end: int
 
 
+# ---------------------------------------------------------------------------
+# 3b. Level-2 Cluster / Network Async Collective Typestate (RDMA / PCIe P2P / TB5)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WireCodecSpec:
+    """Typed network wire codec (replaces naive _bf16 collective boundaries)."""
+
+    name: str          # "had6_pk" | "had8_gather"
+    red_op: int        # algebra.RED_SUM_HAD_I6 | RED_SUM_HAD_I8 | RED_ONLINE_SOFTMAX_F32
+    bits_per_elem: float
+    basis: str = "fwht64"
+
+    @property
+    def bytes_per_elem(self) -> float:
+        return self.bits_per_elem / 8.0
+
+
+WIRE_CODEC_HAD6_PK = WireCodecSpec("had6_pk", RED_SUM_HAD_I6, 6.5, "fwht64")
+WIRE_CODEC_HAD8_GATHER = WireCodecSpec("had8_gather", RED_SUM_HAD_I8, 8.5, "fwht64")
+
+
+@dataclass(frozen=True)
+class ClusterCollectiveSpec:
+    """Declarative Level-2 async collective binding over a cluster interconnect."""
+
+    world_size: int
+    rank: int
+    group_name: str
+    transport: str                  # "pcie_p2p" | "tb5_rdma" | "mesh_switch"
+    alg_op: AlgebraicOp             # ALG_C0_COMM / ALG_C1_LIFTED / ALG_C2_INTERVAL
+    wire_codec: WireCodecSpec = WIRE_CODEC_HAD6_PK
+    link_bw_gbs: float = 56.0       # PCIe Gen5 x16 (~56 GB/s) or TB5 (~10 GB/s)
+    link_latency_us: float = 2.5
+    pipeline_tiles: int = 0         # 0 = auto-solved by pass_schedule_async_collectives
+
+
+@dataclass(frozen=True)
+class CollectiveStageToken:
+    """Linear async network collective token produced by publish_tile, consumed once by await."""
+
+    token_id: str
+    group_name: str
+    tile_id: int
+    slot_id: int
+    wire_codec: WireCodecSpec
+    alg_class: int
+    red_op: int
+    wire_bytes: int
+    interval_lo: int = 0   # Required for ALG_C2_INTERVAL contiguous merge verification
+    interval_hi: int = 0
+
+
+@dataclass(frozen=True)
+class CollectiveOp:
+    """Linearly-typed async network collective push or wait/merge op."""
+
+    kind: str  # "publish_tile" | "await_collective"
+    token: CollectiveStageToken
+    overlapped_with_compute: bool = True
+
+
+def verify_linear_collective_tokens(ops: Sequence[CollectiveOp]) -> None:
+    """Static linearity + C2-interval verifier for Level-2 async network collectives.
+
+    Proves:
+      1. Every publish_tile creates a unique CollectiveStageToken.
+      2. Every await_collective consumes an in-flight token exactly once (no double-wait).
+      3. Zero leaked/unawaited network tokens remain at kernel/graph boundary.
+      4. For ALG_C2_INTERVAL, awaited intervals are strictly contiguous and ordered.
+    """
+    in_flight: dict[str, CollectiveStageToken] = {}
+    consumed: set[str] = set()
+    c2_intervals: list[tuple[int, int]] = []
+    for op in ops:
+        tok = op.token
+        tid = tok.token_id
+        if op.kind == "publish_tile":
+            if tid in in_flight or tid in consumed:
+                raise LinearTypestateError(f"Duplicate collective token publish: {tid!r}")
+            in_flight[tid] = tok
+        elif op.kind == "await_collective":
+            if tid not in in_flight:
+                raise LinearTypestateError(
+                    f"Awaiting unproduced or already-consumed collective token: {tid!r}"
+                )
+            del in_flight[tid]
+            consumed.add(tid)
+            if tok.alg_class == ALG_C2_INTERVAL:
+                c2_intervals.append((tok.interval_lo, tok.interval_hi))
+        else:
+            raise LinearTypestateError(f"Unknown CollectiveOp kind: {op.kind!r}")
+    if in_flight:
+        raise LinearTypestateError(
+            f"Unawaited (leaked) network collective tokens: {sorted(in_flight.keys())}"
+        )
+    for i in range(1, len(c2_intervals)):
+        if c2_intervals[i][0] != c2_intervals[i - 1][1]:
+            raise LinearTypestateError(
+                f"Non-contiguous ALG_C2_INTERVAL collective merge: "
+                f"{c2_intervals[i - 1]} followed by {c2_intervals[i]}"
+            )
+
+
 def verify_linear_tokens(ops: Sequence[AsyncOp]) -> None:
     """Static linearity verifier: every token must be created once and awaited once."""
     live: dict[str, TileStageToken] = {}
@@ -492,6 +599,7 @@ class ParetoTilePlan:
     est_us: float
     uses_hw_oob_zero: bool
     bank_conflict_degree: int = 1
+    exec_mode: str = "mma"  # "gemv" | "mma"
 
 
 @dataclass(frozen=True)
@@ -514,6 +622,9 @@ class TileMonoidProgram:
     sram_layouts: tuple[tuple[str, LayoutMorphism], ...] = ()
     pareto_frontier: tuple[ParetoTilePlan, ...] = ()
     selected_plan: ParetoTilePlan | None = None
+    collective_spec: ClusterCollectiveSpec | None = None
+    collective_schedule: tuple[CollectiveOp, ...] = ()
+    est_exposed_comm_us: float = 0.0
     arch_name: str = ""
     metadata: tuple[tuple[str, Any], ...] = ()
 
@@ -685,22 +796,36 @@ def lift_einsum_contract_to_tile_ir(
     ec: EinsumContract,
     *,
     fp_contract: FpContract = FpContract.FMA_FUSED,
+    out_domain: MixedTensorDomain | None = None,
 ) -> TileMonoidProgram:
-    """Lift ANY multi-stratum EinsumContract into a TileMonoidProgram (ALG_C0_COMM)."""
+    """Lift ANY multi-stratum EinsumContract into a TileMonoidProgram (ALG_C0_COMM),
+    preserving full stratum domains, permutation indices, K_raw, strides, and transpose flags."""
     B = max(1, int(ec.total_batch))
     M, N, K = int(ec.M), int(ec.N), int(ec.K)
     default_atom = validate_library_compute_atom(ec.compute_atom)
     ad = ec.a_domain or MixedTensorDomain.uniform(K, default_atom)
     bd = ec.b_domain or MixedTensorDomain.uniform(K, default_atom)
+    od = out_domain or MixedTensorDomain.uniform(N, TensorAtom.BF16)
 
-    tA = TensorType("A", (B, M, K), ad, _row_major_layout((B, M, K), ad.primary_atom))
-    tB = TensorType("B", (B, N, K), bd, _row_major_layout((B, N, K), bd.primary_atom))
-    tO = TensorType(
-        "O",
-        (B, M, N),
-        MixedTensorDomain.uniform(N, TensorAtom.BF16),
-        _row_major_layout((B, M, N), TensorAtom.BF16),
+    a_layout = LayoutMorphism(
+        shape=(B, M, K),
+        strides=(int(ec.batch_strides_a[-1]) if ec.batch_strides_a else M * K, int(ec.stride_a_m), int(ec.stride_a_k)),
+        elem_bytes=_ATOM_BYTES.get(ad.primary_atom, 2),
     )
+    b_layout = LayoutMorphism(
+        shape=(B, N, K),
+        strides=(int(ec.batch_strides_b[-1]) if ec.batch_strides_b else N * K, int(ec.stride_b_n), int(ec.stride_b_k)),
+        elem_bytes=_ATOM_BYTES.get(bd.primary_atom, 2),
+    )
+    o_layout = LayoutMorphism(
+        shape=(B, M, N),
+        strides=(int(ec.batch_strides_o[-1]) if ec.batch_strides_o else M * N, int(ec.stride_o_m), int(ec.stride_o_n)),
+        elem_bytes=_ATOM_BYTES.get(od.primary_atom, 2),
+    )
+
+    tA = TensorType("A", (B, M, K), ad, a_layout)
+    tB = TensorType("B", (B, N, K), bd, b_layout)
+    tO = TensorType("O", (B, M, N), od, o_layout)
 
     c_node = ContractNode("gemm_k", tA, tB, m=M, n=N, k=K, fp_contract=fp_contract)
     fold = MonoidFoldNode(
@@ -737,6 +862,10 @@ def lift_einsum_contract_to_tile_ir(
         metadata=(
             ("sym_upper_mirror", bool(ec.sym_upper_mirror)),
             ("has_accum", bool(ec.accum_src is not None and (float(ec.scale_b) != 0.0 or ec.epilogue.accum_out))),
+            ("trans_a", bool(ec.trans_a)),
+            ("trans_b", bool(ec.trans_b)),
+            ("k_raw", int(ad.effective_k_raw)),
+            ("has_perm", bool(ad.has_perm)),
         ),
     )
 
@@ -814,7 +943,8 @@ def pass_elaborate_multi_stratum_domains(
     prog: TileMonoidProgram,
     node: NodeArch,
 ) -> TileMonoidProgram:
-    """Pass 1: Bilinearly elaborate every ContractNode across multi-stratum domains."""
+    """Pass 1: Bilinearly elaborate every ContractNode across ALL strata honestly
+    (never substituting BF16 MMA when a hardware CU lacks native MMA for a stratum)."""
     cu = node.primary_cu
     new_body: list[ContractNode | MapCoordNode] = []
     for item in prog.fold.body:
@@ -831,7 +961,8 @@ def pass_elaborate_multi_stratum_domains(
             validate_library_compute_atom(ls.atom)
             validate_library_compute_atom(rs.atom)
             hw_op = _stratum_pair_hw_operand(ls.atom, rs.atom)
-            mma = cu.mma_for(hw_op) or cu.mma_for(HwOperand.BF16)
+            # Honest hardware capability lookup: None when this CU has no native MMA for hw_op!
+            mma = cu.mma_for(hw_op)
             ops.append(
                 StratumMmaOp(
                     stratum_idx=idx,
@@ -856,7 +987,8 @@ def _solve_monoid_split_factor(
     bn: int,
     bk: int,
 ) -> int:
-    """Closed-form occupancy-driven split factor for ANY associative monoid (C0 / C1 / C2)."""
+    """Closed-form occupancy-driven split factor for ANY associative monoid (C0 / C1 / C2),
+    including causal/windowed C1 folds (empty tiles pruned by PassSplitAffineDomains)."""
     if not prog.fold.monoid.is_associative:
         return 1
     meta = dict(prog.metadata)
@@ -868,17 +1000,17 @@ def _solve_monoid_split_factor(
     target_tgs = num_cus * max(1, min(2, int(cu.max_resident_tgs_per_cu)))
 
     if prog.kind == "streaming_softmax":
-        if meta.get("causal", False) or int(meta.get("window_size", 0)) > 0:
-            return 1
         base_tgs = prog.batch * math.ceil(prog.m / max(1, bm))
         domain_len = prog.fold.domain_extent
+        if int(meta.get("window_size", 0)) > 0:
+            domain_len = min(domain_len, int(meta["window_size"]))
         min_chunk = max(256, bk * 4)
         max_splits = min(16, max(1, domain_len // min_chunk))
     elif prog.kind == "gemm":
         base_tgs = prog.batch * math.ceil(prog.m / max(1, bm)) * math.ceil(prog.n / max(1, bn))
         domain_len = prog.fold.domain_extent
         min_chunk = max(256, bk * 4)
-        max_splits = min(8, max(1, domain_len // min_chunk))
+        max_splits = min(16, max(1, domain_len // min_chunk))
     else:
         return 1
 
@@ -886,7 +1018,6 @@ def _solve_monoid_split_factor(
         return 1
 
     desired = math.ceil(target_tgs / max(1, base_tgs))
-    # Pick largest power-of-2 split <= min(max_splits, desired) that cleanly divides tile count
     best_s = 1
     cand = 2
     while cand <= max_splits and cand <= desired * 2:
@@ -1102,25 +1233,28 @@ def _evaluate_candidate_plan(
     num_subgroups: int,
     q_in_regs: bool,
     split_override: int | None = None,
+    exec_mode: str = "mma",
 ) -> ParetoTilePlan | None:
-    """Reflective ComputeUnitArch resource & roofline evaluator for one candidate tile way."""
+    """Reflective ComputeUnitArch resource & multi-stratum roofline evaluator for one candidate way.
+
+    Evaluates EVERY stratum in ``ContractNode.stratum_ops`` honestly (never collapsing to
+    ``stratum_ops[0]`` and never rejecting ``exec_mode == 'gemv'`` when ``M < mma.tile_m``).
+    """
     cu = node.primary_cu
     threads = num_subgroups * cu.warp_size
     if threads > cu.max_threads_per_tg or threads <= 0:
         return None
 
-    # Determine dominant HwOperand & MMA throughput from Pass 1's elaborated strata
     contract_nodes = [n for n in prog.fold.body if isinstance(n, ContractNode)]
-    primary_hw = HwOperand.BF16
-    if contract_nodes and contract_nodes[0].stratum_ops:
-        primary_hw = contract_nodes[0].stratum_ops[0].hw_operand
-    mma = cu.mma_for(primary_hw) or cu.mma_for(HwOperand.BF16)
-    if mma is None:
-        return None
-    if bm < mma.tile_m or bn < mma.tile_n:
-        return None
+    stratum_ops: tuple[StratumMmaOp, ...] = (
+        contract_nodes[0].stratum_ops if (contract_nodes and contract_nodes[0].stratum_ops) else ()
+    )
+    if exec_mode == "mma":
+        native_mmas = [sop.mma_spec for sop in stratum_ops if sop.mma_spec is not None]
+        ref_mma = native_mmas[0] if native_mmas else cu.mma_for(HwOperand.BF16)
+        if ref_mma is None or bm < ref_mma.tile_m or bn < ref_mma.tile_n:
+            return None
 
-    # Compute exact SRAM footprint
     if prog.kind == "streaming_softmax":
         meta = dict(prog.metadata)
         dk = int(meta.get("D_k", 128))
@@ -1129,24 +1263,25 @@ def _evaluate_candidate_plan(
         k_bpe = _domain_avg_bpe(prog.inputs[1].domain)
         v_bpe = _domain_avg_bpe(prog.inputs[2].domain)
         if cu.usable_sram_bytes < 64 * 1024:
-            # Cooperative-tensor / L1-direct tile engine (e.g. Apple NAX): only S[bm,bk] + P[bm,bk] + row stats live in TG SRAM
             sram_bytes = bm * bk * 6 + bm * 16 + 256
         else:
             q_sram = 0 if q_in_regs else int(math.ceil(bm * dk * q_bpe))
             kv_sram = int(math.ceil(stages * bk * (dk * k_bpe + dv * v_bpe)))
             red_sram = bm * 16 + stages * 8
             sram_bytes = q_sram + kv_sram + red_sram
-        # FP32 accumulator registers: O[bm, dv] + S[bm, bk] distributed across threads
         o_regs = math.ceil((bm * dv) / threads)
         s_regs = math.ceil((bm * bk) / threads)
         q_regs = math.ceil((bm * dk * q_bpe / 4.0) / threads) if q_in_regs else 0
         est_regs = min(cu.max_regs_per_thread + 64, o_regs + s_regs + q_regs + 40)
         row_bytes_for_swz = max(32, int(math.ceil(dk * k_bpe)))
+    elif exec_mode == "gemv":
+        sram_bytes = max(256, num_subgroups * 64)
+        est_regs = min(cu.max_regs_per_thread, max(24, bm * 4 + 24))
+        row_bytes_for_swz = 64
     else:
         a_bpe = _domain_avg_bpe(prog.inputs[0].domain)
         b_bpe = _domain_avg_bpe(prog.inputs[1].domain)
         if cu.usable_sram_bytes < 64 * 1024:
-            # L1-direct / TG-unpack cooperative-tensor tile engine
             sram_bytes = int(math.ceil(stages * bn * min(bk, 64) + (bm + bn) * 4))
         else:
             sram_bytes = int(math.ceil(stages * (bm * bk * a_bpe + bn * bk * b_bpe))) + stages * 8
@@ -1160,7 +1295,6 @@ def _evaluate_candidate_plan(
     if est_regs > cu.max_regs_per_thread:
         return None
 
-    # Exact occupancy from SRAM, register file, and warp limits
     reg_aligned = (
         math.ceil(est_regs / max(1, cu.reg_alloc_granularity)) * max(1, cu.reg_alloc_granularity)
     )
@@ -1174,47 +1308,65 @@ def _evaluate_candidate_plan(
         if split_override is not None
         else _solve_monoid_split_factor(prog, node, bm, bn, bk)
     )
+    alu_tf = max(0.1, node.alu_f32_tflops)
+    cap_tgs = max(1, node.total_cus * active_tgs)
+    pipe_eff = min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.90
+    occ_eff = min(1.0, 0.78 + 0.11 * min(active_tgs, 2))
+
     if prog.kind == "streaming_softmax":
         total_tgs = prog.batch * math.ceil(prog.m / bm) * split_factor
+        waves = math.ceil(total_tgs / cap_tgs)
+        wave_eff = total_tgs / max(1.0, waves * cap_tgs)
         meta = dict(prog.metadata)
         dk = int(meta.get("D_k", 128))
         dv = int(meta.get("D_v", 128))
         c_mult = 0.5 if (meta.get("causal", False) and prog.m == prog.k) else 1.0
-        flops = 2.0 * prog.batch * prog.m * prog.k * (dk + dv) * c_mult
-        bytes_tile = (bm * dk * _domain_avg_bpe(prog.inputs[0].domain)
-                      + bk * dk * _domain_avg_bpe(prog.inputs[1].domain)
-                      + bk * dv * _domain_avg_bpe(prog.inputs[2].domain))
+        t_qk_us = 0.0
+        for sop in stratum_ops or (StratumMmaOp(0, 0, dk, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),):
+            flops_s = 2.0 * prog.batch * prog.m * prog.k * sop.col_extent * c_mult
+            raw_tf = node.mma_tflops(sop.hw_operand) if sop.mma_spec is not None else alu_tf
+            eff_tf = max(0.1, raw_tf) * pipe_eff * occ_eff * (0.4 + 0.6 * wave_eff) * 0.62
+            t_qk_us += (flops_s / (eff_tf * 1e12)) * 1e6
+        pv_strata = contract_nodes[1].stratum_ops if (len(contract_nodes) > 1 and contract_nodes[1].stratum_ops) else ()
+        pv_op = pv_strata[0].hw_operand if pv_strata else HwOperand.BF16
+        pv_has_mma = (pv_strata[0].mma_spec is not None) if pv_strata else (cu.mma_for(HwOperand.BF16) is not None)
+        pv_tf = max(0.1, node.mma_tflops(pv_op) if pv_has_mma else alu_tf) * pipe_eff * occ_eff * (0.4 + 0.6 * wave_eff) * 0.62
+        t_pv_us = (2.0 * prog.batch * prog.m * prog.k * dv * c_mult / (pv_tf * 1e12)) * 1e6
+        t_comp_us = t_qk_us + t_pv_us
+        q_bpe = _domain_avg_bpe(prog.inputs[0].domain)
+        k_bpe = _domain_avg_bpe(prog.inputs[1].domain)
+        v_bpe = _domain_avg_bpe(prog.inputs[2].domain)
+        bytes_tile = bm * dk * q_bpe + bk * dk * k_bpe + bk * dv * v_bpe
         ai = (2.0 * bm * bk * (dk + dv)) / max(1.0, bytes_tile)
-        total_bytes = (
-            prog.batch
-            * (
-                prog.m * dk * _domain_avg_bpe(prog.inputs[0].domain)
-                + prog.k * dk * _domain_avg_bpe(prog.inputs[1].domain)
-                + prog.k * dv * _domain_avg_bpe(prog.inputs[2].domain)
-                + prog.m * dv * 2.0
-            )
-        )
+        total_bytes = prog.batch * (prog.m * dk * q_bpe + prog.k * dk * k_bpe + prog.k * dv * v_bpe + prog.m * dv * 2.0)
     else:
         total_tgs = prog.batch * math.ceil(prog.m / bm) * math.ceil(prog.n / bn) * split_factor
-        flops = 2.0 * prog.batch * prog.m * prog.n * prog.k
+        waves = math.ceil(total_tgs / cap_tgs)
+        wave_eff = total_tgs / max(1.0, waves * cap_tgs)
+        m_eff = prog.m if exec_mode == "gemv" else (math.ceil(prog.m / bm) * bm)
+        n_eff = prog.n if exec_mode == "gemv" else (math.ceil(prog.n / bn) * bn)
+        t_comp_us = 0.0
+        total_ab_bytes = 0.0
+        iter_strata = stratum_ops or (StratumMmaOp(0, 0, prog.k, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),)
+        weight_passes = math.ceil(prog.m / bm) if exec_mode == "gemv" else 1
+        for sop in iter_strata:
+            ks = int(sop.col_extent)
+            bpe_a = _ATOM_BPE.get(sop.lhs_atom, 2.0)
+            bpe_b = _ATOM_BPE.get(sop.rhs_atom, 2.0)
+            total_ab_bytes += prog.batch * (prog.m * ks * bpe_a + prog.n * ks * bpe_b * weight_passes)
+            flops_s = 2.0 * prog.batch * m_eff * n_eff * ks
+            raw_tf = alu_tf if (exec_mode == "gemv" or sop.mma_spec is None) else node.mma_tflops(sop.hw_operand)
+            eff_tf = max(0.1, raw_tf) * pipe_eff * occ_eff * (0.4 + 0.6 * wave_eff)
+            t_s = (flops_s / (eff_tf * 1e12)) * 1e6
+            if sop.rhs_atom == TensorAtom.INT4_SYM and exec_mode == "mma":
+                t_unpack = (prog.batch * n_eff * ks * 1.5 / (alu_tf * 1e12)) * 1e6
+                t_s = max(t_s, t_unpack)
+            t_comp_us += t_s
         a_bpe = _domain_avg_bpe(prog.inputs[0].domain)
         b_bpe = _domain_avg_bpe(prog.inputs[1].domain)
-        ai = (2.0 * bm * bn * bk) / max(1.0, bm * bk * a_bpe + bn * bk * b_bpe)
-        total_bytes = prog.batch * (
-            prog.m * prog.k * a_bpe + prog.n * prog.k * b_bpe + prog.m * prog.n * 2.0
-        )
+        ai = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * a_bpe + bn * bk * b_bpe)
+        total_bytes = total_ab_bytes + prog.batch * prog.m * prog.n * 2.0
 
-    # Wave quantization + occupancy efficiency model
-    cap_tgs = max(1, node.total_cus * active_tgs)
-    waves = math.ceil(total_tgs / cap_tgs)
-    wave_eff = total_tgs / max(1.0, waves * cap_tgs)
-    # Multi-stage latency hiding factor
-    pipe_eff = min(1.0, 0.72 + 0.08 * min(stages, 4))
-    occ_eff = min(1.0, 0.78 + 0.11 * min(active_tgs, 2))
-    mma_tf = max(0.1, node.mma_tflops(primary_hw)) * pipe_eff * occ_eff * (0.4 + 0.6 * wave_eff)
-    if prog.kind == "streaming_softmax":
-        mma_tf *= 0.62  # SFU exp2 + softmax reduction duty cycle
-    t_comp_us = (flops / (mma_tf * 1e12)) * 1e6
     eff_bw = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency) * (0.35 + 0.65 * min(1.0, total_tgs / max(1.0, node.total_cus)))
     t_mem_us = (total_bytes / (eff_bw * 1e9)) * 1e6
     t_combine_us = (
@@ -1229,7 +1381,7 @@ def _evaluate_candidate_plan(
         sram_banks=cu.sram_banks,
         bank_width_bytes=cu.sram_bank_width_bytes,
     )
-    way_tag = f"{bm}x{bn}x{bk}_s{stages}_sg{num_subgroups}_sk{split_factor}"
+    way_tag = f"{exec_mode}_{bm}x{bn}x{bk}_s{stages}_sg{num_subgroups}_sk{split_factor}"
     if q_in_regs:
         way_tag += "_qreg"
     return ParetoTilePlan(
@@ -1252,6 +1404,7 @@ def _evaluate_candidate_plan(
         est_us=round(est_us, 3),
         uses_hw_oob_zero=_cu_supports_hw_oob_zero(cu),
         bank_conflict_degree=deg,
+        exec_mode=exec_mode,
     )
 
 
@@ -1262,16 +1415,15 @@ def pass_select_pareto_tile_plans(
     max_frontier: int = 6,
     measure_fn: Callable[[ParetoTilePlan], float] | None = None,
 ) -> TileMonoidProgram:
-    """Pass 6: Reflectively prune dominated tiles -> 3..5 Pareto ways -> pick exact winner."""
+    """Pass 2: Reflectively generate & prune GEMV + MMA tile ways strictly from ComputeUnitArch."""
     cu = node.primary_cu
     candidates: list[ParetoTilePlan] = []
 
     if prog.kind == "streaming_softmax":
         dk = int(dict(prog.metadata).get("D_k", 128))
         dv = int(dict(prog.metadata).get("D_v", 128))
-        # Candidate space derived purely from SRAM capacity & subgroup limits
-        bqs = (32, 64) if cu.usable_sram_bytes < 64 * 1024 else (64, 128)
-        bkvs = (32, 64) if dk > 128 else (64, 128)
+        bqs = (32, 64, 128)
+        bkvs = (32, 64, 128)
         for bq in bqs:
             for bkv in bkvs:
                 if bkv > max(64, prog.k):
@@ -1286,22 +1438,39 @@ def pass_select_pareto_tile_plans(
                             if p is not None:
                                 candidates.append(p)
     else:
-        # Multi-way GEMM / Chunked LSE Pareto space: tall (128x64), wide (64x128, 64x256), square (64x64, 128x128)
-        if cu.usable_sram_bytes < 64 * 1024:
-            tile_shapes = ((32, 64, 64, 2, 2), (64, 32, 64, 2, 2), (64, 64, 64, 2, 4), (64, 128, 64, 2, 4))
-        else:
-            tile_shapes = (
-                (64, 64, 64, 3, 4),
-                (64, 128, 64, 3, 4),
-                (128, 64, 64, 3, 4),
-                (64, 256, 64, 4, 8),
-                (128, 128, 64, 3, 8),
-                (128, 128, 128, 3, 8),
-            )
-        for bm, bn, bk, stages, nsg in tile_shapes:
+        if prog.kind == "gemm" and prog.batch == 1 and prog.m <= 64:
+            for m_tile in sorted({min(prog.m, 4), min(prog.m, 8)}):
+                for bn_g in (4, 8):
+                    p_g = _evaluate_candidate_plan(
+                        prog, node, bm=m_tile, bn=bn_g, bk=min(prog.k, 128),
+                        stages=1, num_subgroups=4, q_in_regs=False, split_override=1, exec_mode="gemv",
+                    )
+                    if p_g is not None:
+                        candidates.append(p_g)
+                    p_gsk = _evaluate_candidate_plan(
+                        prog, node, bm=m_tile, bn=bn_g, bk=min(prog.k, 128),
+                        stages=1, num_subgroups=4, q_in_regs=False, exec_mode="gemv",
+                    )
+                    if p_gsk is not None and p_gsk.split_factor > 1:
+                        candidates.append(p_gsk)
+
+        mma_shapes = (
+            (32, 32, 64, 2, 1),
+            (32, 64, 64, 2, 2),
+            (64, 32, 64, 2, 2),
+            (64, 64, 64, 2, 4),
+            (64, 64, 64, 3, 4),
+            (64, 128, 64, 2, 4),
+            (64, 128, 64, 3, 4),
+            (128, 64, 64, 3, 4),
+            (64, 256, 64, 4, 8),
+            (128, 128, 64, 3, 8),
+            (128, 128, 128, 3, 8),
+        )
+        for bm, bn, bk, stages, nsg in mma_shapes:
             p = _evaluate_candidate_plan(
                 prog, node, bm=bm, bn=bn, bk=bk,
-                stages=stages, num_subgroups=nsg, q_in_regs=False,
+                stages=stages, num_subgroups=nsg, q_in_regs=False, exec_mode="mma",
             )
             if p is not None:
                 candidates.append(p)
@@ -1309,23 +1478,20 @@ def pass_select_pareto_tile_plans(
                     p_nosk = _evaluate_candidate_plan(
                         prog, node, bm=bm, bn=bn, bk=bk,
                         stages=stages, num_subgroups=nsg, q_in_regs=False,
-                        split_override=1,
+                        split_override=1, exec_mode="mma",
                     )
                     if p_nosk is not None:
                         candidates.append(p_nosk)
 
     if not candidates:
-        # Guaranteed minimal feasible tile derived from smallest MMA unit
         mma = cu.mma_units[0]
         fallback_p = _evaluate_candidate_plan(
             prog, node, bm=max(32, mma.tile_m), bn=max(32, mma.tile_n), bk=32,
-            stages=2, num_subgroups=4, q_in_regs=False,
+            stages=2, num_subgroups=4, q_in_regs=False, exec_mode="mma",
         )
         if fallback_p is not None:
             candidates.append(fallback_p)
 
-    # Deduplicate by (bm, bn, bk, stages, num_subgroups, q_in_regs) and extract Pareto frontier
-    # over (est_us minimized, active_tgs_per_cu maximized, arithmetic_intensity maximized)
     candidates.sort(key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))
     frontier: list[ParetoTilePlan] = []
     for c in candidates:
@@ -1339,8 +1505,6 @@ def pass_select_pareto_tile_plans(
         if len(frontier) >= max_frontier:
             break
 
-    # If caller provides an AOT measurement callback over the 3..5 surviving Pareto ways,
-    # measure each surviving way and serialize the exact empirical winner (zero tile cliffs!).
     selected = frontier[0] if frontier else None
     if measure_fn is not None and len(frontier) > 1:
         best_us = float("inf")
@@ -1366,19 +1530,115 @@ def pass_select_pareto_tile_plans(
     )
 
 
+def pass_schedule_async_collectives(
+    prog: TileMonoidProgram,
+    node: NodeArch,
+    collective: ClusterCollectiveSpec | None = None,
+) -> TileMonoidProgram:
+    """Pass 7 (Level-2 Hierarchy): Schedule & verify tile-pipelined async network collectives.
+
+    Unifies intra-SM TMA staging (L0), intra-node Split-K/KV (L1), and inter-node/GPU
+    async collectives (L2) under one linear typestate calculus over ALG_C0/C1/C2 + WireCodecSpec.
+    """
+    spec = collective or prog.collective_spec
+    if spec is None or int(spec.world_size) <= 1:
+        return replace(prog, collective_spec=spec, collective_schedule=(), est_exposed_comm_us=0.0)
+
+    alg_class = int(spec.alg_op.alg_class)
+    if alg_class not in (ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL):
+        raise LinearTypestateError(f"Unsupported collective algebraic class: {alg_class}")
+
+    # Compute total logical output elements transferred per rank under WireCodecSpec
+    if prog.kind == "streaming_softmax":
+        # ALG_C1_LIFTED: (O[B, Q, D_v] over wire_codec) + (m, l) FP32 stats [B, Q, 2]
+        out_elems = prog.batch * prog.m * prog.n
+        lifted_stat_bytes = prog.batch * prog.m * 8
+    else:
+        out_elems = prog.batch * prog.m * prog.n
+        lifted_stat_bytes = 0
+
+    total_wire_bytes = int(math.ceil(out_elems * spec.wire_codec.bytes_per_elem)) + lifted_stat_bytes
+    plan = prog.selected_plan
+    compute_us = plan.est_us if plan is not None else 50.0
+
+    # Solve optimal tile-pipeline depth P so network publish overlaps compute tiles:
+    # Comm per tile = link_latency_us + (wire_bytes / P) / link_bw_gbs.
+    # For ALG_C2_INTERVAL, chunks are contiguous ordered intervals [lo, hi).
+    if spec.pipeline_tiles > 0:
+        n_tiles = max(1, int(spec.pipeline_tiles))
+    else:
+        max_tiles = max(1, min(8, math.ceil(prog.m / max(1, plan.bm if plan else 64))))
+        best_p, best_exp = 1, float("inf")
+        for p in (1, 2, 4, 8):
+            if p > max_tiles:
+                break
+            chunk_b = total_wire_bytes / p
+            comm_per_chunk_us = spec.link_latency_us + (chunk_b / max(1.0, spec.link_bw_gbs * 1e9)) * 1e6
+            comp_per_chunk_us = compute_us / p
+            # Steady-state exposed comm = last chunk comm + max(0, (p-1)*(comm - comp))
+            exposed = comm_per_chunk_us + max(0.0, (p - 1) * (comm_per_chunk_us - comp_per_chunk_us))
+            if exposed < best_exp:
+                best_exp = exposed
+                best_p = p
+        n_tiles = best_p
+
+    chunk_bytes = max(64, math.ceil(total_wire_bytes / n_tiles))
+    comm_per_chunk_us = spec.link_latency_us + (chunk_bytes / max(1.0, spec.link_bw_gbs * 1e9)) * 1e6
+    comp_per_chunk_us = compute_us / n_tiles
+    exposed_comm_us = round(
+        comm_per_chunk_us + max(0.0, (n_tiles - 1) * (comm_per_chunk_us - comp_per_chunk_us)),
+        3,
+    )
+
+    # Build linear CollectiveStageToken ring: publish tiles 0..n_tiles-1 (overlapped with compute),
+    # await linearly in exact order (and exact contiguous intervals for ALG_C2_INTERVAL).
+    ops: list[CollectiveOp] = []
+    tokens: list[CollectiveStageToken] = []
+    span = max(1, math.ceil(prog.m / n_tiles))
+    for t in range(n_tiles):
+        lo = t * span
+        hi = min(prog.m, (t + 1) * span) if t + 1 < n_tiles else prog.m
+        tok = CollectiveStageToken(
+            token_id=f"{spec.group_name}_r{spec.rank}_t{t}",
+            group_name=spec.group_name,
+            tile_id=t,
+            slot_id=t & 1,  # double-buffered ping-pong P2P/RDMA slots
+            wire_codec=spec.wire_codec,
+            alg_class=alg_class,
+            red_op=int(spec.alg_op.op),
+            wire_bytes=chunk_bytes,
+            interval_lo=lo,
+            interval_hi=hi,
+        )
+        tokens.append(tok)
+        ops.append(CollectiveOp("publish_tile", tok, overlapped_with_compute=(n_tiles > 1)))
+    for tok in tokens:
+        ops.append(CollectiveOp("await_collective", tok, overlapped_with_compute=(n_tiles > 1)))
+
+    verify_linear_collective_tokens(ops)
+    return replace(
+        prog,
+        collective_spec=replace(spec, pipeline_tiles=n_tiles),
+        collective_schedule=tuple(ops),
+        est_exposed_comm_us=exposed_comm_us,
+    )
+
+
 def compile_tile_monoid_program(
     prog: TileMonoidProgram,
     node: NodeArch,
     *,
     measure_fn: Callable[[ParetoTilePlan], float] | None = None,
+    collective: ClusterCollectiveSpec | None = None,
 ) -> TileMonoidProgram:
-    """Run all 6 pure IR->IR elaboration passes in canonical order."""
+    """Run all pure IR->IR elaboration passes in canonical non-clobbering order
+    (L0 Multi-Stratum -> L1 Pareto Tile + Monoid Split -> Affine -> Swizzle -> Uniformity/Lifetimes -> L2 Collective)."""
     p = pass_elaborate_multi_stratum_domains(prog, node)
     p = pass_select_pareto_tile_plans(p, node, measure_fn=measure_fn)
-    p = pass_factor_monoid_fold(p, node)
     p = pass_split_affine_domains(p, node)
     p = pass_solve_sram_swizzle(p, node)
     p = pass_elaborate_uniformity_and_lifetimes(p, node)
+    p = pass_schedule_async_collectives(p, node, collective=collective)
     return p
 
 
@@ -1432,6 +1692,20 @@ def derive_row_reduce_xor_masks_from_morphism(
     return tuple(masks)
 
 
+def _dominant_mma_spec(prog: TileMonoidProgram, node: NodeArch) -> MmaUnitSpec:
+    """Pick dominant native MmaUnitSpec from prog's elaborated stratum_ops (weighted by col_extent)."""
+    cu = node.primary_cu
+    best_ext = -1
+    best_mma: MmaUnitSpec | None = None
+    for item in prog.fold.body:
+        if isinstance(item, ContractNode):
+            for sop in item.stratum_ops:
+                if sop.mma_spec is not None and sop.col_extent > best_ext:
+                    best_ext = sop.col_extent
+                    best_mma = sop.mma_spec
+    return best_mma if best_mma is not None else cu.mma_units[0]
+
+
 @dataclass(frozen=True)
 class SM120TileBackend:
     """Thin Blackwell SM120 TileMachineBackend implementation."""
@@ -1439,7 +1713,6 @@ class SM120TileBackend:
     node: NodeArch = RTX_5090_NODE
 
     def mma_morphism(self, spec: MmaUnitSpec, lane_id: int) -> tuple[tuple[int, int], ...]:
-        # SM80/SM120 m16n8k* C-fragment ownership: 4 consecutive lanes share each row (group = lane // 4)
         g = lane_id // 4
         t = lane_id % 4
         return ((g, t * 2), (g, t * 2 + 1), (g + 8, t * 2), (g + 8, t * 2 + 1))
@@ -1454,9 +1727,10 @@ class SM120TileBackend:
         plan = prog.selected_plan
         if plan is None:
             raise ValueError("TileMonoidProgram must be elaborated before lowering")
-        mma = self.node.primary_cu.mma_for(HwOperand.FP8) or self.node.primary_cu.mma_units[0]
+        mma = _dominant_mma_spec(prog, self.node)
         return {
             "backend": "cuda_sm120",
+            "exec_mode": plan.exec_mode,
             "way_tag": plan.way_tag,
             "bm": plan.bm,
             "bn": plan.bn,
@@ -1471,18 +1745,19 @@ class SM120TileBackend:
             "row_reduce_xor_masks": self.derive_row_reduce_xor_masks(mma),
             "domain_partitions": prog.fold.domain_partitions,
             "sram_bytes": plan.sram_bytes,
+            "collective_ops": len(prog.collective_schedule),
+            "collective_wire_codec": prog.collective_spec.wire_codec.name if prog.collective_spec else "none",
+            "est_exposed_comm_us": prog.est_exposed_comm_us,
         }
 
 
 @dataclass(frozen=True)
 class AppleAirTileBackend:
-    """Thin Apple M5 Max (applegpu_g17x) AIR/NAX TileMachineBackend implementation."""
+    """Thin Apple GPU AIR/NAX TileMachineBackend implementation (parameterized by NodeArch)."""
 
     node: NodeArch = M5_MAX_NODE
 
     def mma_morphism(self, spec: MmaUnitSpec, lane_id: int) -> tuple[tuple[int, int], ...]:
-        # Apple simdgroup_matrix 8x8 / NAX cooperative tensor row ownership across 32 lanes:
-        # 4 rows owned per 8-lane quad-pair, 8 lanes collaborating across each row
         r = lane_id // 8
         c = lane_id % 8
         return ((r, c), (r + 4, c))
@@ -1497,9 +1772,10 @@ class AppleAirTileBackend:
         plan = prog.selected_plan
         if plan is None:
             raise ValueError("TileMonoidProgram must be elaborated before lowering")
-        mma = self.node.primary_cu.mma_for(HwOperand.I8) or self.node.primary_cu.mma_units[0]
+        mma = _dominant_mma_spec(prog, self.node)
         return {
             "backend": "metal_air",
+            "exec_mode": plan.exec_mode,
             "way_tag": plan.way_tag,
             "bm": plan.bm,
             "bn": plan.bn,
@@ -1514,4 +1790,7 @@ class AppleAirTileBackend:
             "row_reduce_xor_masks": self.derive_row_reduce_xor_masks(mma),
             "domain_partitions": prog.fold.domain_partitions,
             "sram_bytes": plan.sram_bytes,
+            "collective_ops": len(prog.collective_schedule),
+            "collective_wire_codec": prog.collective_spec.wire_codec.name if prog.collective_spec else "none",
+            "est_exposed_comm_us": prog.est_exposed_comm_us,
         }

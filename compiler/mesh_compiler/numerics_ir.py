@@ -5234,22 +5234,20 @@ class PassPlanAirLowering:
                 if flav == "8@8_i8":
                     if len(nd.inputs) != 5:
                         raise TypeError(f"streaming_softmax 8@8_i8 requires 5 typed inputs, got {len(nd.inputs)}")
-                    kind_s = "streaming_softmax_i8"
                 elif flav == "16@16_bf16":
                     if len(nd.inputs) != 3:
                         raise TypeError(f"streaming_softmax 16@16_bf16 requires 3 inputs, got {len(nd.inputs)}")
-                    kind_s = "streaming_softmax_bf16"
                 else:
                     raise TypeError(f"Unsupported Apple AIR streaming_softmax domain flavor={flav!r}")
                 split_kv = max(1, int(nd.attrs.get("split_kv", 1)))
-                sig = _hl.blake2b(f"{kind_s}:{sc!r}:{sched!r}:skv{split_kv}".encode("utf-8"), digest_size=6).hexdigest()
+                sig = _hl.blake2b(f"streaming_softmax:{flav}:{sc!r}:{sched!r}:skv{split_kv}".encode("utf-8"), digest_size=6).hexdigest()
                 kn = f"air_fa4_{'i8' if flav == '8@8_i8' else 'bf16'}_q{sc.Q_len}_k{sc.KV_len}_d{sc.D_k}x{sc.D_v}_{sig}"
                 return AirOpPlan(
                     kernel=kn,
                     grid=((int(sc.Q_len) + BQ - 1) // BQ, (D_v + BV - 1) // BV, int(sc.total_batch)),
                     tg=(128, 1, 1),
                     abi_tag=int(AirAbiTag.GENERIC_AIR),
-                    emitter_spec={"kind": kind_s, "sc": sc, "split_kv": split_kv},
+                    emitter_spec={"kind": "streaming_softmax", "sc": sc, "split_kv": split_kv},
                 )
             if "dual_contract_act" in nd.attrs:
                 du = nd.attrs["dual_contract_act"]

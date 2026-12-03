@@ -5,7 +5,15 @@ from __future__ import annotations
 
 import pytest
 
-from mesh_compiler.algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL
+from mesh_compiler.algebra import (
+    ALG_C0_COMM,
+    ALG_C1_LIFTED,
+    ALG_C2_INTERVAL,
+    RED_AFFINE_SCAN_F32,
+    RED_ONLINE_SOFTMAX_F32,
+    RED_SUM_F32,
+    REGISTRY as ALGEBRA_REGISTRY,
+)
 from mesh_compiler.einsum_ir import (
     ChunkedOnlineLSEContract,
     MixedTensorDomain,
@@ -29,10 +37,15 @@ from mesh_compiler.tile_monoid_ir import (
     AliasSlice,
     AppleAirTileBackend,
     AsyncOp,
+    ClusterCollectiveSpec,
+    CollectiveOp,
+    CollectiveStageToken,
     LinearTypestateError,
     SM120TileBackend,
     TileRegion,
     TileStageToken,
+    WIRE_CODEC_HAD6_PK,
+    WIRE_CODEC_HAD8_GATHER,
     affine_scan_monoid,
     compile_tile_monoid_program,
     derive_row_reduce_xor_masks_from_morphism,
@@ -41,6 +54,7 @@ from mesh_compiler.tile_monoid_ir import (
     lift_streaming_softmax_to_tile_ir,
     solve_zero_conflict_swizzle,
     verify_disjoint_aliases,
+    verify_linear_collective_tokens,
     verify_linear_tokens,
 )
 
@@ -216,3 +230,89 @@ def test_select_streaming_softmax_schedule_delegates_to_tile_monoid_ir() -> None
     assert sched_sm.tile_program is not None
     assert sched_air.split_kv > 1
     assert sched_sm.split_kv > 1
+
+
+@pytest.mark.parametrize("node", [RTX_5090_NODE, M5_MAX_NODE, GENERIC_TILE_NODE])
+def test_three_level_monoid_and_async_network_collectives(node: NodeArch) -> None:
+    """Level-2 async network collectives (C0 TP Linear-Publish, C1 CP-Softmax, C2 Scan) verify linearly."""
+    ec = parse_binary_einsum("mk,nk->mn", (256, 4096), (4096, 4096))
+    assert ec is not None
+    c0_spec = ClusterCollectiveSpec(
+        world_size=4, rank=0, group_name="tp4", transport="pcie_p2p",
+        alg_op=ALGEBRA_REGISTRY[RED_SUM_F32], wire_codec=WIRE_CODEC_HAD6_PK,
+    )
+    prog_c0 = compile_tile_monoid_program(lift_einsum_contract_to_tile_ir(ec), node, collective=c0_spec)
+    assert prog_c0.collective_spec is not None
+    assert prog_c0.collective_spec.pipeline_tiles >= 2
+    assert len(prog_c0.collective_schedule) == 2 * prog_c0.collective_spec.pipeline_tiles
+    verify_linear_collective_tokens(prog_c0.collective_schedule)
+    assert prog_c0.est_exposed_comm_us > 0.0
+
+    sc = _sample_attn(Q=64, KV=4096, D=128, causal=False)
+    c1_spec = ClusterCollectiveSpec(
+        world_size=4, rank=1, group_name="cp4", transport="tb5_rdma",
+        alg_op=ALGEBRA_REGISTRY[RED_ONLINE_SOFTMAX_F32], wire_codec=WIRE_CODEC_HAD6_PK,
+        link_bw_gbs=10.0,
+    )
+    prog_c1 = compile_tile_monoid_program(lift_streaming_softmax_to_tile_ir(sc), node, collective=c1_spec)
+    verify_linear_collective_tokens(prog_c1.collective_schedule)
+    assert prog_c1.collective_schedule[0].token.alg_class == ALG_C1_LIFTED
+
+
+def test_linear_collective_typestate_rejects_leaks_and_c2_interval_gaps() -> None:
+    """verify_linear_collective_tokens catches leaked RDMA pushes and non-contiguous C2 intervals."""
+    t0 = CollectiveStageToken("g_t0", "g", 0, 0, WIRE_CODEC_HAD6_PK, ALG_C2_INTERVAL, RED_AFFINE_SCAN_F32, 1024, 0, 32)
+    t1_bad = CollectiveStageToken("g_t1", "g", 1, 1, WIRE_CODEC_HAD6_PK, ALG_C2_INTERVAL, RED_AFFINE_SCAN_F32, 1024, 48, 64)
+    with pytest.raises(LinearTypestateError):
+        verify_linear_collective_tokens([CollectiveOp("publish_tile", t0)])  # leaked
+    with pytest.raises(LinearTypestateError):
+        verify_linear_collective_tokens([
+            CollectiveOp("publish_tile", t0),
+            CollectiveOp("publish_tile", t1_bad),
+            CollectiveOp("await_collective", t0),
+            CollectiveOp("await_collective", t1_bad),  # gap [32, 48) forbidden for ALG_C2_INTERVAL!
+        ])
+
+
+def test_sm120_mesh_graph_lowers_world_size_collectives_via_collective_tokens() -> None:
+    """CompiledSM120MeshGraph lowers MG_OP_LINEAR_PUBLISH and MG_OP_ALLREDUCE (ws=4) with HAD6_PK bindings."""
+    from mesh_compiler.numerics_ir import (
+        IRNode,
+        IRValue,
+        MG_DTYPE_BF16,
+        MG_OP_ALLREDUCE,
+        MG_OP_LINEAR_PUBLISH,
+        MeshIRGraph,
+    )
+    from mesh_compiler.sm120_einsum_backend import CompiledSM120MeshGraph
+
+    g = MeshIRGraph(nodes=[], values={})
+    g.values["x"] = IRValue("x", (128, 512), MG_DTYPE_BF16, 128 * 512 * 2)
+    g.values["w"] = IRValue("w", (512, 512), MG_DTYPE_BF16, 512 * 512 * 2)
+    g.values["y"] = IRValue("y", (128, 512), MG_DTYPE_BF16, 128 * 512 * 2)
+    g.values["z"] = IRValue("z", (128, 512), MG_DTYPE_BF16, 128 * 512 * 2)
+    g.nodes.append(IRNode(MG_OP_LINEAR_PUBLISH, MG_DTYPE_BF16, ["x", "w"], ["y"], u=[128, 512, 512, 0, 0, 0, 0, 0]))
+    g.nodes.append(
+        IRNode(
+            MG_OP_ALLREDUCE, MG_DTYPE_BF16, ["y"], ["z"],
+            u=[0, 128, 512, 0, 0, 0, 0, 0],
+            attrs={"alg_class": ALG_C1_LIFTED, "wire_codec": "had6_pk"},
+        )
+    )
+    g.pass_log.extend(["PassFuseEinsumAndStreamingChains", "PassSynthesizeBlockSplitDomains"])
+
+    compiled = CompiledSM120MeshGraph(g, world_size=4, rank=0, wire_codec="had6_pk")
+    assert len(compiled.collective_bindings) == 2
+    b0, b1 = compiled.collective_bindings
+    assert b0.kind == "linear_publish"
+    assert b0.alg_class == ALG_C0_COMM
+    assert b0.native_push_symbol == "sm120_ep_ipc_combine_push_had6_pk"
+    assert b0.native_wait_symbol == "sm120_ep_ipc_combine_wait_add_had6_pk"
+    verify_linear_collective_tokens(b0.collective_schedule)
+    assert b1.kind == "cp_softmax"
+    assert b1.alg_class == ALG_C1_LIFTED
+    assert b1.native_push_symbol == "sm120_cp_softmax_p2p_push_had6_pk"
+    assert b1.native_wait_symbol == "sm120_cp_softmax_p2p_wait_merge_had6_pk"
+    verify_linear_collective_tokens(b1.collective_schedule)
+    assert compiled.total_exposed_comm_us > 0.0
+
