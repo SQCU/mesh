@@ -33,9 +33,12 @@
 #include "mesh-opt.h"
 #include "mesh-graphflow.h"
 #include "mesh-wcodec.h"
+#include "mesh-sme2.h"
+#include "mesh-as4-ane.h"
 #define MG_CODEC_IDS_DEFINED
 #include "mesh-kvcodec.h"
 #include "mesh-inkling2-bwd.h"
+#include "mesh-draft-kernels.h"
 extern "C" {
 #include "mesh-call.h"
 #include "mesh-codec.h"
@@ -3327,6 +3330,15 @@ struct GramNaxParams { int E, M_ent, D, R, accum; float inv_m; };
 
 } // namespace
 
+struct As4HeteroOpPlan {
+  uint32_t mode = 0;   // 1 = I8@I8 (ANE W8A8 + SME2 SMOPA + GPU), 2 = BF16 (ANE FP16 + SME2 BFMOPA + GPU)
+  uint32_t n_ane = 0;
+  uint32_t n_sme = 0;
+  uint32_t n_gpu = 0;
+  mesh_as4_ane_plan_t *ane = nullptr;
+  void *sme_wp = nullptr;
+};
+
 struct AirOpDispatchPlan {
   std::string kernel;
   uint32_t gx = 0, gy = 0, gz = 0;
@@ -3365,12 +3377,14 @@ struct mesh_graph {
   id<MTLLibrary> lib_wcodec = nil;
   id<MTLLibrary> lib_kvcodec = nil;
   id<MTLLibrary> lib_i2_bwd = nil;
+  id<MTLLibrary> lib_draft = nil;
   id<MTLLibrary> lib_air = nil;
   std::unordered_map<std::string, id<MTLComputePipelineState>> psos;
   std::unordered_map<std::string, id<MTLComputePipelineState>> air_psos;
   std::unordered_map<std::string, bool> air_miss;
   std::unordered_map<uint32_t, AirOpDispatchPlan> air_op_plans;
   std::unordered_map<int32_t, id<MTLBuffer>> air_wt_xor88_cache;
+  std::unordered_map<uint32_t, As4HeteroOpPlan> as4_hetero_plans;
 
   id<MTLBuffer> table_buf = nil;
   NSUInteger table_bias = 0;
@@ -3438,6 +3452,7 @@ struct SharedMetalCtx {
   id<MTLLibrary> lib_wcodec = nil;
   id<MTLLibrary> lib_kvcodec = nil;
   id<MTLLibrary> lib_i2_bwd = nil;
+  id<MTLLibrary> lib_draft = nil;
   id<MTLLibrary> lib_air = nil;
   std::unordered_map<std::string, id<MTLComputePipelineState>> psos;
   std::unordered_map<std::string, id<MTLComputePipelineState>> air_psos;
@@ -3502,7 +3517,7 @@ static void bind_shared_transient(mesh_graph *g) {
 static bool init_shared_metal(SharedMetalCtx &sc) {
   std::lock_guard<std::mutex> lk(sc.mu);
   if (sc.dev && sc.q && sc.lib_core && sc.lib_gemm && sc.lib_simdt && sc.lib_simdt_bwd && sc.lib_opt &&
-      sc.lib_graphflow && sc.lib_wcodec && sc.lib_kvcodec && sc.lib_i2_bwd) return true;
+      sc.lib_graphflow && sc.lib_wcodec && sc.lib_kvcodec && sc.lib_i2_bwd && sc.lib_draft) return true;
   sc.dev = MTLCreateSystemDefaultDevice();
   if (!sc.dev) {
     fprintf(stderr, "mesh-graph: no Metal device available\n");
@@ -3564,6 +3579,12 @@ static bool init_shared_metal(SharedMetalCtx &sc) {
   sc.lib_i2_bwd = [sc.dev newLibraryWithSource:src_i2b options:opts error:&err];
   if (!sc.lib_i2_bwd) {
     fprintf(stderr, "mesh-graph: inkling2_bwd MSL compile error: %s\n", err.localizedDescription.UTF8String);
+    return false;
+  }
+  NSString *src_draft = [NSString stringWithUTF8String:mesh_draft_kernels::build_draft_kernels_msl().c_str()];
+  sc.lib_draft = [sc.dev newLibraryWithSource:src_draft options:opts error:&err];
+  if (!sc.lib_draft) {
+    fprintf(stderr, "mesh-graph: draft_kernels MSL compile error: %s\n", err.localizedDescription.UTF8String);
     return false;
   }
   const char *air_path = getenv("MESH_AIR_METALLIB");
@@ -4574,7 +4595,8 @@ static void encode_hier_softmax(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
 
 static bool try_encode_op_air_plan(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
                                    const mesh_graph_op &op, size_t op_idx,
-                                   uint32_t g_slot, bool concurrent) {
+                                   uint32_t g_slot, bool concurrent,
+                                   bool defer_publish = false) {
   if (!g || !g->lib_air || g->air_op_plans.empty()) return false;
   auto it = g->air_op_plans.find(static_cast<uint32_t>(op_idx));
   if (it == g->air_op_plans.end()) return false;
@@ -4835,7 +4857,7 @@ static bool try_encode_op_air_plan(mesh_graph *g, id<MTLComputeCommandEncoder> e
         threadsPerThreadgroup:MTLSizeMake(plan.ptx, plan.pty, plan.ptz)];
   }
 
-  if (is_pub && op.out[0] >= 0) {
+  if (is_pub && !defer_publish && op.out[0] >= 0) {
     const BufSlot &by = g->bufs[op.out[0]];
     if (concurrent) emit_buf_barrier(enc, by.mtl);
     encode_publish_only(g, enc, by, pub_cid, g_slot, op.dtype);
@@ -5776,7 +5798,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &bdy = g->bufs[op.in[0]], &bw = g->bufs[op.in[1]], &bdx = g->bufs[op.out[0]];
         const int M = static_cast<int>(op.u[0]), N = static_cast<int>(op.u[1]), K = static_cast<int>(op.u[2]);
         const int accum = static_cast<int>(op.u[3]);
-        if (K >= 64 && (K % 64) == 0 && N >= 32) {
+        if (M >= 32 && (M % 32) == 0 && N >= 32 && (N % 32) == 0 && K >= 64 && (K % 64) == 0) {
           const bool use_64 = (M >= 64 && M % 64 == 0 && N >= 64 && N % 64 == 0);
           id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, use_64 ? "gemm_nt_nax_2_2_2_2_1" : "gemm_nt_nax_2_2_1_1_1");
           const int tm = use_64 ? (M / 64) : ((M + 31) / 32);
@@ -5806,19 +5828,30 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &bdy = g->bufs[op.in[0]], &bx = g->bufs[op.in[1]], &bdw = g->bufs[op.out[0]];
         const int M_out = static_cast<int>(op.u[0]), N_out = static_cast<int>(op.u[1]), K_red = static_cast<int>(op.u[2]);
         const int accum = static_cast<int>(op.u[3]);
-        const bool use_ks4 = (K_red >= 256);
-        id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, use_ks4 ? "gemm_gradw_nax_2_2_1_1_4" : "gemm_gradw_nax_2_2_1_1_1");
-        const int tm = (M_out + 31) / 32;
-        const int tn = (N_out + 31) / 32;
-        const int ks = use_ks4 ? 4 : 1;
-        const int k_iters = ((K_red + 63) / 64 + ks - 1) / ks;
-        const int params[10] = {M_out, N_out, K_red, M_out, N_out, N_out, tn, tm, k_iters, accum};
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:bdy.mtl offset:bdy.off atIndex:0];
-        [enc setBuffer:bx.mtl offset:bx.off atIndex:1];
-        [enc setBuffer:bdw.mtl offset:bdw.off atIndex:3];
-        [enc setBytes:params length:sizeof(params) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(tm * tn, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * ks, 1, 1)];
+        if (M_out >= 32 && (M_out % 32) == 0 && N_out >= 32 && (N_out % 32) == 0 && K_red >= 64 && (K_red % 64) == 0) {
+          const bool use_ks4 = (K_red >= 256);
+          id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, use_ks4 ? "gemm_gradw_nax_2_2_1_1_4" : "gemm_gradw_nax_2_2_1_1_1");
+          const int tm = (M_out + 31) / 32;
+          const int tn = (N_out + 31) / 32;
+          const int ks = use_ks4 ? 4 : 1;
+          const int k_iters = ((K_red + 63) / 64 + ks - 1) / ks;
+          const int params[10] = {M_out, N_out, K_red, M_out, N_out, N_out, tn, tm, k_iters, accum};
+          [enc setComputePipelineState:pso];
+          [enc setBuffer:bdy.mtl offset:bdy.off atIndex:0];
+          [enc setBuffer:bx.mtl offset:bx.off atIndex:1];
+          [enc setBuffer:bdw.mtl offset:bdw.off atIndex:3];
+          [enc setBytes:params length:sizeof(params) atIndex:4];
+          [enc dispatchThreadgroups:MTLSizeMake(tm * tn, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * ks, 1, 1)];
+        } else {
+          mesh_draft_kernels::MgLinearDwGenericDesc gd{op.u[0], op.u[1], op.u[2], op.u[3]};
+          [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_linear_dw_generic")];
+          [enc setBuffer:bdy.mtl offset:bdy.off atIndex:0];
+          [enc setBuffer:bx.mtl  offset:bx.off  atIndex:1];
+          [enc setBuffer:bdw.mtl offset:bdw.off atIndex:2];
+          [enc setBytes:&gd length:sizeof(gd) atIndex:3];
+          [enc dispatchThreads:MTLSizeMake(op.u[1], op.u[0], 1)
+              threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(op.u[1], 64u), 1, 1)];
+        }
         break;
       }
       case MG_OP_PLAN_LOSS_BWD: {
@@ -9271,7 +9304,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         // Stage 6: dX += d_logits @ router_w (Metal 4 NAX when E % 64 == 0, else exact generic!)
-        if (E >= 64u && (E % 64u) == 0u && D >= 32u) {
+        if (M >= 32u && (M % 32u) == 0u && D >= 32u && (D % 32u) == 0u && E >= 64u && (E % 64u) == 0u) {
           const int m_i = static_cast<int>(M), n_i = static_cast<int>(D), k_i = static_cast<int>(E);
           const bool use_64 = (m_i >= 64 && m_i % 64 == 0 && n_i >= 64 && n_i % 64 == 0);
           id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, use_64 ? "gemm_nt_nax_2_2_2_2_1" : "gemm_nt_nax_2_2_1_1_1");
@@ -9349,6 +9382,211 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         [enc setBuffer:bbg.mtl offset:bbg.off atIndex:9];
         [enc setBytes:&d length:sizeof(d) atIndex:10];
         [enc dispatchThreadgroups:MTLSizeMake(d.T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        break;
+      }
+      case MG_OP_DRAFT_GATHER_GQA_FWD: {
+        const BufSlot &bq  = g->bufs[op.in[0]];
+        const BufSlot &bkd = g->bufs[op.in[3]];
+        const BufSlot &bvd = g->bufs[op.in[4]];
+        const BufSlot &bck = (op.in[1] >= 0 ? g->bufs[op.in[1]] : bkd);
+        const BufSlot &bcv = (op.in[2] >= 0 ? g->bufs[op.in[2]] : bvd);
+        const BufSlot &bci = (op.in[5] >= 0 ? g->bufs[op.in[5]] : bq);
+        const BufSlot &bva = (op.in[6] >= 0 ? g->bufs[op.in[6]] : bq);
+        const BufSlot &bfb = (op.in[7] >= 0 ? g->bufs[op.in[7]] : bq);
+        const BufSlot &bo  = g->bufs[op.out[0]];
+        const BufSlot &bls = g->bufs[op.out[1]];
+        mesh_draft_kernels::MgDraftGatherGqaDesc p{};
+        p.nb = op.u[0]; p.blk = op.u[1]; p.H_q = op.u[2]; p.H_kv = op.u[3];
+        p.D = op.u[4]; p.K_ctx = op.u[5]; p.C = op.u[6];
+        const uint32_t mask_mode = op.u[7] & 3u;
+        const uint32_t has_fb = (op.in[7] >= 0 && p.K_ctx > 0u) ? 4u : 0u;
+        const uint32_t fb_f32 = ((op.u[7] & 8u) != 0u) ? 8u : 0u;
+        p.flags = mask_mode | has_fb | fb_f32;
+        p.sub_block_size = std::max<uint32_t>(1u, (op.u[7] >> 8u) & 0xFFu);
+        p.scale = (op.f[0] > 0.0f) ? op.f[0] : (1.0f / sqrtf(static_cast<float>(p.D)));
+        [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_gather_gqa_fwd")];
+        [enc setBuffer:bq.mtl  offset:bq.off  atIndex:0];
+        [enc setBuffer:bck.mtl offset:bck.off atIndex:1];
+        [enc setBuffer:bcv.mtl offset:bcv.off atIndex:2];
+        [enc setBuffer:bkd.mtl offset:bkd.off atIndex:3];
+        [enc setBuffer:bvd.mtl offset:bvd.off atIndex:4];
+        [enc setBuffer:bci.mtl offset:bci.off atIndex:5];
+        [enc setBuffer:bva.mtl offset:bva.off atIndex:6];
+        [enc setBuffer:bfb.mtl offset:bfb.off atIndex:7];
+        [enc setBuffer:bo.mtl  offset:bo.off  atIndex:8];
+        [enc setBuffer:bls.mtl offset:bls.off atIndex:9];
+        [enc setBytes:&p length:sizeof(p) atIndex:10];
+        [enc dispatchThreadgroups:MTLSizeMake(p.nb * p.blk * p.H_q, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        break;
+      }
+      case MG_OP_DRAFT_GATHER_GQA_BWD: {
+        const BufSlot &bdo = g->bufs[op.in[0]];
+        const BufSlot &bq  = g->bufs[op.in[1]];
+        const BufSlot &bo  = g->bufs[op.in[2]];
+        const BufSlot &bls = g->bufs[op.in[3]];
+        const BufSlot &bkd = g->bufs[op.in[6]];
+        const BufSlot &bvd = g->bufs[op.in[7]];
+        const BufSlot &bck = (op.in[4] >= 0 ? g->bufs[op.in[4]] : bkd);
+        const BufSlot &bcv = (op.in[5] >= 0 ? g->bufs[op.in[5]] : bvd);
+        const BufSlot &bci = (op.in[8] >= 0 ? g->bufs[op.in[8]] : bq);
+        const BufSlot &bva = (op.in[9] >= 0 ? g->bufs[op.in[9]] : bq);
+        const BufSlot &bfb = (op.in[10] >= 0 ? g->bufs[op.in[10]] : bq);
+        const BufSlot &bdq  = g->bufs[op.out[0]];
+        const BufSlot &bdkd = g->bufs[op.out[1]];
+        const BufSlot &bdvd = g->bufs[op.out[2]];
+        mesh_draft_kernels::MgDraftGatherGqaDesc p{};
+        p.nb = op.u[0]; p.blk = op.u[1]; p.H_q = op.u[2]; p.H_kv = op.u[3];
+        p.D = op.u[4]; p.K_ctx = op.u[5]; p.C = op.u[6];
+        const uint32_t mask_mode = op.u[7] & 3u;
+        const bool has_fb = (op.in[10] >= 0 && p.K_ctx > 0u);
+        const uint32_t fb_f32 = ((op.u[7] & 8u) != 0u) ? 8u : 0u;
+        p.flags = mask_mode | (has_fb ? 4u : 0u) | fb_f32;
+        p.sub_block_size = std::max<uint32_t>(1u, (op.u[7] >> 8u) & 0xFFu);
+        p.scale = (op.f[0] > 0.0f) ? op.f[0] : (1.0f / sqrtf(static_cast<float>(p.D)));
+
+        // Stage 1: atomic-free d_q
+        [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_gather_gqa_bwd_q")];
+        [enc setBuffer:bdo.mtl offset:bdo.off atIndex:0];
+        [enc setBuffer:bq.mtl  offset:bq.off  atIndex:1];
+        [enc setBuffer:bo.mtl  offset:bo.off  atIndex:2];
+        [enc setBuffer:bls.mtl offset:bls.off atIndex:3];
+        [enc setBuffer:bck.mtl offset:bck.off atIndex:4];
+        [enc setBuffer:bcv.mtl offset:bcv.off atIndex:5];
+        [enc setBuffer:bkd.mtl offset:bkd.off atIndex:6];
+        [enc setBuffer:bvd.mtl offset:bvd.off atIndex:7];
+        [enc setBuffer:bci.mtl offset:bci.off atIndex:8];
+        [enc setBuffer:bva.mtl offset:bva.off atIndex:9];
+        [enc setBuffer:bfb.mtl offset:bfb.off atIndex:10];
+        [enc setBuffer:bdq.mtl offset:bdq.off atIndex:11];
+        [enc setBytes:&p length:sizeof(p) atIndex:12];
+        [enc dispatchThreadgroups:MTLSizeMake(p.nb * p.blk * p.H_q, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        // Stage 2: atomic-free d_k_draft, d_v_draft (concurrent with Stage 1!)
+        [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_gather_gqa_bwd_draft_kv")];
+        [enc setBuffer:bdo.mtl  offset:bdo.off  atIndex:0];
+        [enc setBuffer:bq.mtl   offset:bq.off   atIndex:1];
+        [enc setBuffer:bo.mtl   offset:bo.off   atIndex:2];
+        [enc setBuffer:bls.mtl  offset:bls.off  atIndex:3];
+        [enc setBuffer:bkd.mtl  offset:bkd.off  atIndex:4];
+        [enc setBuffer:bvd.mtl  offset:bvd.off  atIndex:5];
+        [enc setBuffer:bdkd.mtl offset:bdkd.off atIndex:6];
+        [enc setBuffer:bdvd.mtl offset:bdvd.off atIndex:7];
+        [enc setBytes:&p length:sizeof(p) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(p.nb * p.blk * p.H_kv, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        // Stage 3: atomic-free d_far_bias (concurrent with Stages 1 & 2!)
+        if (has_fb && op.out[3] >= 0) {
+          const BufSlot &bdfb = g->bufs[op.out[3]];
+          const uint32_t total_fb = p.nb * p.H_q * p.K_ctx;
+          [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_gather_gqa_bwd_far_bias")];
+          [enc setBuffer:bdo.mtl  offset:bdo.off  atIndex:0];
+          [enc setBuffer:bq.mtl   offset:bq.off   atIndex:1];
+          [enc setBuffer:bo.mtl   offset:bo.off   atIndex:2];
+          [enc setBuffer:bls.mtl  offset:bls.off  atIndex:3];
+          [enc setBuffer:bck.mtl  offset:bck.off  atIndex:4];
+          [enc setBuffer:bcv.mtl  offset:bcv.off  atIndex:5];
+          [enc setBuffer:bci.mtl  offset:bci.off  atIndex:6];
+          [enc setBuffer:bva.mtl  offset:bva.off  atIndex:7];
+          [enc setBuffer:bfb.mtl  offset:bfb.off  atIndex:8];
+          [enc setBuffer:bdfb.mtl offset:bdfb.off atIndex:9];
+          [enc setBytes:&p length:sizeof(p) atIndex:10];
+          [enc dispatchThreadgroups:MTLSizeMake((total_fb + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        break;
+      }
+      case MG_OP_LM_HEAD_TOPK_CE_BWD: {
+        const BufSlot &bh  = g->bufs[op.in[0]];
+        const BufSlot &bw  = g->bufs[op.in[1]];
+        const BufSlot &bid = g->bufs[op.in[2]];
+        const BufSlot &bpr = g->bufs[op.in[3]];
+        const BufSlot &brw = g->bufs[op.in[4]];
+        const BufSlot &bce = g->bufs[op.out[0]];
+        const BufSlot &bdh = g->bufs[op.out[1]];
+        mesh_draft_kernels::MgLmHeadTopkCeDesc d{};
+        d.N = op.u[0]; d.D = op.u[1]; d.V = op.u[2]; d.K_top = op.u[3];
+        d.flags = op.u[4];
+        d.softcap = op.f[0];
+        [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_lm_head_topk_ce_bwd")];
+        [enc setBuffer:bh.mtl  offset:bh.off  atIndex:0];
+        [enc setBuffer:bw.mtl  offset:bw.off  atIndex:1];
+        [enc setBuffer:bid.mtl offset:bid.off atIndex:2];
+        [enc setBuffer:bpr.mtl offset:bpr.off atIndex:3];
+        [enc setBuffer:brw.mtl offset:brw.off atIndex:4];
+        [enc setBuffer:bce.mtl offset:bce.off atIndex:5];
+        [enc setBuffer:bdh.mtl offset:bdh.off atIndex:6];
+        [enc setBytes:&d length:sizeof(d) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(d.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        break;
+      }
+      case MG_OP_DRAFT_GATHER_GQA_BWD_CTX: {
+        const BufSlot &bdo  = g->bufs[op.in[0]];
+        const BufSlot &bq   = g->bufs[op.in[1]];
+        const BufSlot &bo   = g->bufs[op.in[2]];
+        const BufSlot &bls  = g->bufs[op.in[3]];
+        const BufSlot &bck  = g->bufs[op.in[4]];
+        const BufSlot &bcv  = g->bufs[op.in[5]];
+        const BufSlot &bci  = (op.in[6] >= 0 ? g->bufs[op.in[6]] : bq);
+        const BufSlot &bva  = (op.in[7] >= 0 ? g->bufs[op.in[7]] : bq);
+        const BufSlot &bfb  = (op.in[8] >= 0 ? g->bufs[op.in[8]] : bq);
+        const BufSlot &bdck = g->bufs[op.out[0]];
+        const BufSlot &bdcv = g->bufs[op.out[1]];
+        mesh_draft_kernels::MgDraftGatherGqaDesc p{};
+        p.nb = op.u[0]; p.blk = op.u[1]; p.H_q = op.u[2]; p.H_kv = op.u[3];
+        p.D = op.u[4]; p.K_ctx = op.u[5]; p.C = op.u[6];
+        const uint32_t mask_mode = op.u[7] & 3u;
+        const bool has_fb = (op.in[8] >= 0 && p.K_ctx > 0u);
+        const uint32_t fb_f32 = ((op.u[7] & 8u) != 0u) ? 8u : 0u;
+        p.flags = mask_mode | (has_fb ? 4u : 0u) | fb_f32;
+        p.sub_block_size = std::max<uint32_t>(1u, (op.u[7] >> 8u) & 0xFFu);
+        p.scale = (op.f[0] > 0.0f) ? op.f[0] : (1.0f / sqrtf(static_cast<float>(p.D)));
+
+        const uint32_t n_ctx = p.C * p.H_kv * p.D;
+        if (n_ctx == 0u) break;
+        const size_t half_bytes = ((static_cast<size_t>(n_ctx) * 4u) + 255u) & ~size_t(255u);
+        id<MTLBuffer> scr_mtl = (op.in[11] >= 0) ? g->bufs[op.in[11]].mtl : g->wcodec_scratch;
+        const NSUInteger scr_base = (op.in[11] >= 0) ? g->bufs[op.in[11]].off : 0u;
+
+        // Stage 1: zero FP32 scratch accumulators
+        [enc setComputePipelineState:get_pso(g, g->lib_simdt_bwd, "mg_zero_f32")];
+        [enc setBuffer:scr_mtl offset:scr_base atIndex:0];
+        [enc setBytes:&n_ctx length:sizeof(n_ctx) atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(n_ctx, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(n_ctx, 256u), 1, 1)];
+        [enc setBuffer:scr_mtl offset:(scr_base + half_bytes) atIndex:0];
+        [enc setBytes:&n_ctx length:sizeof(n_ctx) atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(n_ctx, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(n_ctx, 256u), 1, 1)];
+        if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        // Stage 2: scatter-accumulate exact FP32 d_ctx_k, d_ctx_v
+        const uint32_t total_ctx_work = p.nb * p.K_ctx * p.H_kv;
+        if (total_ctx_work > 0u) {
+          [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_gather_gqa_bwd_ctx_scatter")];
+          [enc setBuffer:bdo.mtl offset:bdo.off atIndex:0];
+          [enc setBuffer:bq.mtl  offset:bq.off  atIndex:1];
+          [enc setBuffer:bo.mtl  offset:bo.off  atIndex:2];
+          [enc setBuffer:bls.mtl offset:bls.off atIndex:3];
+          [enc setBuffer:bck.mtl offset:bck.off atIndex:4];
+          [enc setBuffer:bcv.mtl offset:bcv.off atIndex:5];
+          [enc setBuffer:bci.mtl offset:bci.off atIndex:6];
+          [enc setBuffer:bva.mtl offset:bva.off atIndex:7];
+          [enc setBuffer:bfb.mtl offset:bfb.off atIndex:8];
+          [enc setBuffer:scr_mtl offset:scr_base atIndex:9];
+          [enc setBuffer:scr_mtl offset:(scr_base + half_bytes) atIndex:10];
+          [enc setBytes:&p length:sizeof(p) atIndex:11];
+          [enc dispatchThreadgroups:MTLSizeMake((total_ctx_work + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+
+        // Stage 3: cast FP32 accumulators -> BF16 SSA outputs
+        [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_f32_to_bf16_pair")];
+        [enc setBuffer:scr_mtl  offset:scr_base atIndex:0];
+        [enc setBuffer:scr_mtl  offset:(scr_base + half_bytes) atIndex:1];
+        [enc setBuffer:bdck.mtl offset:bdck.off atIndex:2];
+        [enc setBuffer:bdcv.mtl offset:bdcv.off atIndex:3];
+        [enc setBytes:&n_ctx length:sizeof(n_ctx) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(n_ctx, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(n_ctx, 256u), 1, 1)];
         break;
       }
       default:
@@ -9614,7 +9852,7 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       if (op.u[3] != 0u) op_add_r(g, rw, op.out[0]);
       break;
     case MG_OP_LINEAR_DW:
-      op_add_r(g, rw, op.out[0]);
+      if (op.u[3] != 0u) op_add_r(g, rw, op.out[0]);
       break;
     case MG_OP_LINEAR_I8:
       if (op.u[3] == 1u || op.u[3] == 3u) op_add_r(g, rw, op.out[0]);
@@ -9874,6 +10112,16 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
       break;
     case MG_OP_LM_HEAD_CE_BWD:
       if (op.u[3] != 0u && op.out[0] >= 0) op_add_r(g, rw, op.out[0]);
+      break;
+    case MG_OP_DRAFT_GATHER_GQA_FWD:
+    case MG_OP_DRAFT_GATHER_GQA_BWD:
+      break;
+    case MG_OP_LM_HEAD_TOPK_CE_BWD:
+      if ((op.u[4] & 1u) != 0u && op.out[1] >= 0) op_add_r(g, rw, op.out[1]);
+      break;
+    case MG_OP_DRAFT_GATHER_GQA_BWD_CTX:
+      if (op.in[11] >= 0) op_add_rw(g, rw, op.in[11]);
+      else rw.uses_wcodec_scratch = true;
       break;
     default:
       break;
@@ -10275,6 +10523,184 @@ static void plan_transient_aliasing(mesh_graph *g) {
   }
 }
 
+static inline uint8_t *as4_buf_host_ptr(const BufSlot &b) {
+  if (b.host_ptr) return static_cast<uint8_t *>(b.host_ptr);
+  if (b.mtl) return static_cast<uint8_t *>([b.mtl contents]) + b.off;
+  return nullptr;
+}
+
+static void exec_step_as4_hetero(mesh_graph *g, uint32_t step_idx) {
+  bind_shared_transient(g);
+  const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
+  id<MTLCommandBuffer> cb = nil;
+  id<MTLComputeCommandEncoder> enc = nil;
+  bool prev_was_gpu = false;
+
+  auto flush_gpu = [&]() {
+    if (cb != nil) {
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      cb = nil;
+      enc = nil;
+    }
+    prev_was_gpu = false;
+  };
+
+  auto ensure_gpu = [&]() {
+    if (cb == nil) {
+      cb = [g->q commandBufferWithUnretainedReferences];
+      enc = g->use_concurrent
+          ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+          : [cb computeCommandEncoder];
+    }
+  };
+
+  const bool use_waves = g->use_concurrent && !g->waves.empty();
+  const size_t n_waves = use_waves ? g->waves.size() : g->ops.size();
+  dispatch_queue_t q_hi = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+  dispatch_group_t grp = dispatch_group_create();
+
+  std::vector<uint32_t> single_wave(1);
+  std::vector<uint32_t> hetero_ops;
+  std::vector<uint32_t> gpu_ops;
+
+  for (size_t wi = 0; wi < n_waves; wi++) {
+    const std::vector<uint32_t> *wops = nullptr;
+    if (use_waves) {
+      wops = &g->waves[wi];
+    } else {
+      single_wave[0] = static_cast<uint32_t>(wi);
+      wops = &single_wave;
+    }
+    hetero_ops.clear();
+    gpu_ops.clear();
+    for (uint32_t oi : *wops) {
+      if (g->as4_hetero_plans.find(oi) != g->as4_hetero_plans.end()) {
+        hetero_ops.push_back(oi);
+      } else {
+        gpu_ops.push_back(oi);
+      }
+    }
+
+    if (hetero_ops.empty()) {
+      ensure_gpu();
+      if (prev_was_gpu && g->use_concurrent) emit_wave_barrier(g, enc, wi);
+      for (uint32_t oi : gpu_ops) {
+        encode_one_op(g, enc, g->ops[oi], step_idx, g_slot, g->use_concurrent);
+      }
+      prev_was_gpu = true;
+      continue;
+    }
+
+    // Wave contains AS4 tri-engine op(s): retire preceding GPU ops so X is visible in unified memory.
+    flush_gpu();
+
+    // 1. Fire Metal GPU slice(s) + any concurrent non-hetero GPU ops in ONE non-blocking CB.
+    id<MTLCommandBuffer> gcb = nil;
+    id<MTLComputeCommandEncoder> genc = nil;
+    for (uint32_t oi : gpu_ops) {
+      if (!gcb) {
+        gcb = [g->q commandBufferWithUnretainedReferences];
+        genc = g->use_concurrent
+            ? [gcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+            : [gcb computeCommandEncoder];
+      }
+      encode_one_op(g, genc, g->ops[oi], step_idx, g_slot, g->use_concurrent);
+    }
+    for (uint32_t oi : hetero_ops) {
+      const auto &hp = g->as4_hetero_plans.at(oi);
+      if (hp.n_gpu > 0u) {
+        if (!gcb) {
+          gcb = [g->q commandBufferWithUnretainedReferences];
+          genc = g->use_concurrent
+              ? [gcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+              : [gcb computeCommandEncoder];
+        }
+        try_encode_op_air_plan(g, genc, g->ops[oi], oi, g_slot, g->use_concurrent, /*defer_publish=*/true);
+      }
+    }
+    if (gcb != nil) {
+      [genc endEncoding];
+      [gcb commit];
+    }
+
+    // 2. Fire ANE W8A8/FP16 on background high-QoS queue concurrently with GPU + SME2!
+    const std::vector<uint32_t> ane_list = hetero_ops;
+    dispatch_group_async(grp, q_hi, ^{
+      for (uint32_t oi : ane_list) {
+        auto it = g->as4_hetero_plans.find(oi);
+        if (it == g->as4_hetero_plans.end()) continue;
+        const As4HeteroOpPlan &hp = it->second;
+        if (!hp.ane || hp.n_ane == 0u) continue;
+        const mesh_graph_op &op = g->ops[oi];
+        const int N_tot = static_cast<int>(op.u[1]);
+        const int accum = (op.kind == MG_OP_WCODEC_LINEAR || op.kind == MG_OP_WCODEC_LINEAR_PUBLISH)
+            ? (op.u[5] != 0u ? 1 : 0) : 0;
+        const float sc = (op.kind == MG_OP_WCODEC_LINEAR || op.kind == MG_OP_WCODEC_LINEAR_PUBLISH)
+            ? op.f[0] : 0.0f;
+        uint16_t *yp = reinterpret_cast<uint16_t *>(as4_buf_host_ptr(g->bufs[op.out[0]]));
+        if (hp.mode == 1u) {
+          const int8_t *xp = reinterpret_cast<const int8_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
+          const float *sxp = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[op.in[5]]));
+          mesh_as4_ane_exec_w8a8(hp.ane, xp, sxp, yp, N_tot, accum, sc);
+        } else {
+          const uint16_t *xp = reinterpret_cast<const uint16_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
+          mesh_as4_ane_exec_fp16(hp.ane, xp, yp, N_tot, accum, sc);
+        }
+      }
+    });
+
+    // 3. Run CPU ARMv9 SME2 SMOPA/BFMOPA on calling thread (+ GCD worker pool) concurrently with ANE & GPU!
+    for (uint32_t oi : hetero_ops) {
+      const As4HeteroOpPlan &hp = g->as4_hetero_plans.at(oi);
+      if (!hp.sme_wp || hp.n_sme == 0u) continue;
+      const mesh_graph_op &op = g->ops[oi];
+      const int M = static_cast<int>(op.u[0]);
+      const int N_tot = static_cast<int>(op.u[1]);
+      const int K = static_cast<int>(op.u[2]);
+      const int accum = (op.kind == MG_OP_WCODEC_LINEAR || op.kind == MG_OP_WCODEC_LINEAR_PUBLISH)
+          ? (op.u[5] != 0u ? 1 : 0) : 0;
+      const float sc = (op.kind == MG_OP_WCODEC_LINEAR || op.kind == MG_OP_WCODEC_LINEAR_PUBLISH)
+          ? op.f[0] : 0.0f;
+      uint16_t *yp = reinterpret_cast<uint16_t *>(as4_buf_host_ptr(g->bufs[op.out[0]]));
+      if (hp.mode == 1u) {
+        const int8_t *xp = reinterpret_cast<const int8_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
+        const float *sxp = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[op.in[5]]));
+        const float *swp = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[op.in[2]]));
+        mesh_sme2_gemm_i8_bf16(
+            xp, static_cast<const int8_t *>(hp.sme_wp), sxp, swp, yp,
+            M, N_tot, static_cast<int>(hp.n_ane), static_cast<int>(hp.n_sme), K,
+            accum, sc, 4);
+      } else {
+        const uint16_t *xp = reinterpret_cast<const uint16_t *>(as4_buf_host_ptr(g->bufs[op.in[0]]));
+        mesh_sme2_gemm_bf16(
+            xp, static_cast<const uint16_t *>(hp.sme_wp), yp,
+            M, N_tot, static_cast<int>(hp.n_ane), static_cast<int>(hp.n_sme), K,
+            accum, sc, 4);
+      }
+    }
+
+    // 4. Join all three engines!
+    dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+    if (gcb != nil) {
+      [gcb waitUntilCompleted];
+    }
+
+    // 5. Deferred RDMA publish for streaming-reducer PUBLISH ops once all 3 engines finish writing Y.
+    for (uint32_t oi : hetero_ops) {
+      const mesh_graph_op &op = g->ops[oi];
+      if ((op.kind == MG_OP_WCODEC_LINEAR_PUBLISH || op.kind == MG_OP_LINEAR_PUBLISH) && op.out[0] >= 0) {
+        const uint32_t pub_cid = (op.kind == MG_OP_LINEAR_PUBLISH) ? op.u[3] : op.u[7];
+        ensure_gpu();
+        encode_publish_only(g, enc, g->bufs[op.out[0]], pub_cid, g_slot, op.dtype);
+        prev_was_gpu = true;
+      }
+    }
+  }
+  flush_gpu();
+}
+
 static id<MTLCommandBuffer> encode_step(mesh_graph *g, uint32_t step_idx) {
   bind_shared_transient(g);
   const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
@@ -10312,6 +10738,7 @@ mesh_graph_t *mesh_graph_create(int world_size, int rank, const char *comm_id, i
     g->lib_wcodec = sc.lib_wcodec;
     g->lib_kvcodec = sc.lib_kvcodec;
     g->lib_i2_bwd = sc.lib_i2_bwd;
+    g->lib_draft = sc.lib_draft;
     g->lib_air = sc.lib_air;
 
     if (g->world_size > 1) {
@@ -10596,7 +11023,7 @@ int mesh_graph_is_supported_op(uint32_t kind) {
   return ((kind >= MG_OP_EMBEDDING && kind <= MG_OP_STOCHASTIC_SAMPLE_VERIFY) ||
           (kind >= MG_OP_INKLING2_QKVR_PREP && kind <= MG_OP_CROSSING_SUM_SCONV) ||
           kind == MG_OP_CTRL_PAIR_DOWN || kind == MG_OP_CTRL_UP_GATE_NORM || ep_opcode(kind) ||
-          (kind >= MG_OP_MARKOV_CHAIN && kind <= MG_OP_VOCAB_GRAD_TOP1))
+          (kind >= MG_OP_MARKOV_CHAIN && kind <= MG_OP_DRAFT_GATHER_GQA_BWD_CTX))
              ? 1
              : 0;
 }
@@ -11320,6 +11747,11 @@ int mesh_graph_compile(mesh_graph_t *g) {
           off = aln256(off + B_chk * P_v * 8u * 4u);
           off = aln256(off + B_chk * P_v * 8u * 4u);
           if (off > max_wcodec_bytes) max_wcodec_bytes = off;
+        } else if (op.kind == MG_OP_DRAFT_GATHER_GQA_BWD_CTX) {
+          if (op.in[11] >= 0) continue;
+          const size_t n_ctx = static_cast<size_t>(op.u[6]) * op.u[3] * op.u[4];
+          const size_t need = 2u * aln256(n_ctx * 4u);
+          if (need > max_wcodec_bytes) max_wcodec_bytes = need;
         }
       }
       if (need_legacy_ctrl_scratch && !g->ctrl_scratch) {
@@ -11433,6 +11865,33 @@ double mesh_graph_run(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps,
                       int32_t *out_tokens, uint32_t out_tok_stride, double *out_wall_ms) {
   if (!g || n_steps == 0) return 0.0;
   @autoreleasepool {
+    if (!g->as4_hetero_plans.empty()) {
+      for (uint32_t w = 0; w < warm_steps; w++) exec_step_as4_hetero(g, 0);
+      if (g->world_size > 1) {
+        while (g->ret_head.load(std::memory_order_acquire) < g->db_encode_seq.load(std::memory_order_acquire)) usleep(5);
+        const int brc = mesh_graph_barrier(g);
+        if (brc != 0) {
+          if (out_wall_ms) *out_wall_ms = -1.0;
+          return -1.0;
+        }
+      }
+      std::vector<double> step_ms;
+      step_ms.reserve(n_steps);
+      const uint64_t t0 = now_ns();
+      for (uint32_t k = 0; k < n_steps; k++) {
+        const uint64_t s0 = now_ns();
+        exec_step_as4_hetero(g, k);
+        step_ms.push_back((now_ns() - s0) * 1e-6);
+      }
+      const double wall_ms = (now_ns() - t0) * 1e-6;
+      if (out_wall_ms) *out_wall_ms = wall_ms;
+      if (out_tokens && g->out_tok_buf_id >= 0 && out_tok_stride > 0) {
+        const void *src = mesh_graph_buffer_ptr(g, g->out_tok_buf_id);
+        if (src) memcpy(out_tokens, src, static_cast<size_t>(n_steps) * out_tok_stride * sizeof(int32_t));
+      }
+      std::sort(step_ms.begin(), step_ms.end());
+      return step_ms[step_ms.size() / 2];
+    }
     for (uint32_t w = 0; w < warm_steps; w++) {
       id<MTLCommandBuffer> cb = encode_step(g, 0);
       [cb commit];
@@ -11562,6 +12021,9 @@ double mesh_graph_run(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps,
 
 double mesh_graph_run_fused(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps, double *out_wall_ms) {
   if (!g || n_steps == 0) return 0.0;
+  if (!g->as4_hetero_plans.empty()) {
+    return mesh_graph_run(g, n_steps, warm_steps, nullptr, 0, out_wall_ms);
+  }
   @autoreleasepool {
     bind_shared_transient(g);
     if (warm_steps > 0) {
@@ -11681,6 +12143,11 @@ void mesh_graph_destroy(mesh_graph_t *g) {
       mesh_detach(&g->ctx);
       g->attached = false;
     }
+    for (auto &kv : g->as4_hetero_plans) {
+      if (kv.second.ane) mesh_as4_ane_destroy(kv.second.ane);
+      if (kv.second.sme_wp) free(kv.second.sme_wp);
+    }
+    g->as4_hetero_plans.clear();
     delete g;
   }
 }
@@ -12345,6 +12812,17 @@ void mesh_sample_ortho_noise_f32(uint64_t seed, int32_t B, int32_t G, int32_t N,
 int mesh_graph_run_fast(mesh_graph_t *g, uint32_t step_idx, double *out_ms) {
   if (!g) return -EINVAL;
   @autoreleasepool {
+    if (!g->as4_hetero_plans.empty()) {
+      const uint64_t t0 = now_ns();
+      exec_step_as4_hetero(g, step_idx);
+      if (g->world_size > 1) {
+        while (g->ret_head.load(std::memory_order_acquire) < g->db_encode_seq.load(std::memory_order_acquire)) {
+          asm volatile("yield");
+        }
+      }
+      if (out_ms) *out_ms = (now_ns() - t0) * 1e-6;
+      return 0;
+    }
     bind_shared_transient(g);
     const uint64_t t0 = now_ns();
     const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
@@ -12584,6 +13062,77 @@ int mesh_graph_set_op_air_plan(mesh_graph_t *g, uint32_t op_idx,
       }
     }
     g->air_op_plans[op_idx] = std::move(plan);
+    return 0;
+  }
+}
+
+int mesh_graph_set_op_as4_hetero(mesh_graph_t *g, uint32_t op_idx,
+                                 uint32_t mode,
+                                 uint32_t n_ane, uint32_t n_sme, uint32_t n_gpu) {
+  if (!g || op_idx >= g->ops.size() || (mode != 1u && mode != 2u)) return -EINVAL;
+  @autoreleasepool {
+    const mesh_graph_op &op = g->ops[op_idx];
+    const int M = static_cast<int>(op.u[0]);
+    const int N = static_cast<int>(op.u[1]);
+    const int K = static_cast<int>(op.u[2]);
+    if (M <= 0 || N <= 0 || K <= 0 || (n_ane + n_sme + n_gpu) != static_cast<uint32_t>(N)) {
+      return -EINVAL;
+    }
+    if (op.in[0] < 0 || op.in[1] < 0 || op.out[0] < 0) return -EINVAL;
+    if (mode == 1u && (op.in[2] < 0 || op.in[5] < 0)) return -EINVAL;
+    if (n_ane > 0u && !mesh_as4_ane_available()) return -ENOTSUP;
+    if (n_sme > 0u && !mesh_sme2_available()) return -ENOTSUP;
+
+    const uint8_t *w_raw = as4_buf_host_ptr(g->bufs[op.in[1]]);
+    if (!w_raw) return -EINVAL;
+
+    As4HeteroOpPlan hp{};
+    hp.mode = mode;
+    hp.n_ane = n_ane;
+    hp.n_sme = n_sme;
+    hp.n_gpu = n_gpu;
+
+    if (n_ane > 0u) {
+      if (mode == 1u) {
+        const float *sw_ptr = reinterpret_cast<const float *>(as4_buf_host_ptr(g->bufs[op.in[2]]));
+        if (!sw_ptr) return -EINVAL;
+        hp.ane = mesh_as4_ane_create_w8a8(
+            reinterpret_cast<const int8_t *>(w_raw), sw_ptr, M, K, 0, static_cast<int>(n_ane));
+      } else {
+        hp.ane = mesh_as4_ane_create_fp16(
+            reinterpret_cast<const uint16_t *>(w_raw), M, K, 0, static_cast<int>(n_ane));
+      }
+      if (!hp.ane) return -EIO;
+    }
+
+    if (n_sme > 0u) {
+      const size_t sz = (mode == 1u)
+          ? mesh_sme2_packed_i8_bytes(static_cast<int>(n_sme), K)
+          : mesh_sme2_packed_bf16_bytes(static_cast<int>(n_sme), K);
+      const size_t asz = (sz + 63u) & ~size_t(63u);
+      void *wp = nullptr;
+      if (posix_memalign(&wp, 64, std::max<size_t>(asz, 64u)) != 0 || !wp) {
+        if (hp.ane) mesh_as4_ane_destroy(hp.ane);
+        return -ENOMEM;
+      }
+      if (mode == 1u) {
+        mesh_sme2_pack_w_i8(
+            reinterpret_cast<const int8_t *>(w_raw), static_cast<int8_t *>(wp),
+            static_cast<int>(n_ane), static_cast<int>(n_sme), K);
+      } else {
+        mesh_sme2_pack_w_bf16(
+            reinterpret_cast<const uint16_t *>(w_raw), static_cast<uint16_t *>(wp),
+            static_cast<int>(n_ane), static_cast<int>(n_sme), K);
+      }
+      hp.sme_wp = wp;
+    }
+
+    auto prev = g->as4_hetero_plans.find(op_idx);
+    if (prev != g->as4_hetero_plans.end()) {
+      if (prev->second.ane) mesh_as4_ane_destroy(prev->second.ane);
+      if (prev->second.sme_wp) free(prev->second.sme_wp);
+    }
+    g->as4_hetero_plans[op_idx] = hp;
     return 0;
   }
 }

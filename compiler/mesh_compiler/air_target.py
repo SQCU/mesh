@@ -71,29 +71,43 @@ class AirCapability:
 
     @property
     def ks4_tgs64_threshold(self) -> int:
+        if not self.has_feature("nax_i8_2x") and self.gpu_cores <= 24:
+            return max(8, self.gpu_cores // 2)
         return max(32, int(round(2.5 * self.gpu_cores)))
 
     def select_tile(self, weight_kind: str, M: int, N: int) -> Tuple[int, int, int]:
         """Pick empirically optimal (BM, BN, nsg) for (weight_kind, M, N).
 
         Balances tile arithmetic intensity (128x64 / 64x64) against GPU core
-        saturation (32x64 / 32x32) scaled by ``self.gpu_cores``.
+        saturation (32x64 / 32x32) scaled by ``self.gpu_cores`` and architecture
+        features (``allow_128x64_tile``).
         """
         sat_tgs = max(32, 2 * self.gpu_cores)
+        allow_128 = self.has_feature("allow_128x64_tile")
         if weight_kind in ("i8", "i4_hw", "bf16"):
-            if M >= 512 and (M % 128) == 0 and (N % 64) == 0 and ((M // 128) * (N // 64)) >= sat_tgs:
+            if allow_128 and M >= 512 and (M % 128) == 0 and (N % 64) == 0 and ((M // 128) * (N // 64)) >= sat_tgs:
                 return 128, 64, 4
+            if not allow_128:
+                # On AS4 (16-core G16S), 32x64 (5.97 T/s) and 32x32 (5.92 T/s) match
+                # 64x64 (5.99 T/s) while eliminating tail waste on unaligned M and
+                # preserving occupancy on narrow MoE projections.
+                if (M % 64) != 0 or N <= 1024:
+                    if (N % 64) == 0 and ((M + 31) // 32) * (N // 64) >= sat_tgs:
+                        return 32, 64, 2
+                    return 32, 32, 1
             if (M % 64) == 0 and (N % 64) == 0 and ((M // 64) * (N // 64)) >= sat_tgs:
                 return 64, 64, 4
             if (M % 32) == 0 and (N % 64) == 0 and ((M // 32) * (N // 64)) >= sat_tgs:
                 return 32, 64, 2
             if (M % 32) == 0 and (N % 32) == 0:
                 return 32, 32, 1
-            if M >= 512:
+            if allow_128 and M >= 512:
                 return 128, 64, 4
-            if M >= 64:
+            if M >= 64 and (M % 64) == 0:
                 return 64, 64, 4
-            return 32, 64, 2
+            if (N % 64) == 0 and ((M + 31) // 32) * (N // 64) >= sat_tgs:
+                return 32, 64, 2
+            return 32, 32, 1
         entries = self.tile_policy.get(weight_kind, [])
         for entry in entries:
             bm, bn, nsg = int(entry["bm"]), int(entry["bn"]), int(entry["nsg"])

@@ -276,6 +276,11 @@ def _bind_metal_graph_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
             ctypes.c_int,
         ),
         (
+            "mesh_graph_set_op_as4_hetero",
+            [c_vp, c_u32, c_u32, c_u32, c_u32, c_u32],
+            ctypes.c_int,
+        ),
+        (
             "mesh_graph_run",
             [c_vp, c_u32, c_u32, ctypes.POINTER(c_i32), c_u32, ctypes.POINTER(c_dbl)],
             c_dbl,

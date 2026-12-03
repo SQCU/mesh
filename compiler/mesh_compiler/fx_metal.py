@@ -97,6 +97,8 @@ from .numerics_ir import (
     MG_OP_WEIGHT_RING_FETCH,
     MG_OP_RECURRENT_CARRY_STEP,
     MG_OP_LINEAR_DX,
+    MG_OP_LINEAR_DW,
+    MG_OP_ZERO_F32,
     MG_OP_RMS_NORM_BWD,
     MG_OP_ATTN_RES_MIX_BWD,
     MG_OP_LOOP_GATE_NORM_BWD,
@@ -108,6 +110,10 @@ from .numerics_ir import (
     MG_OP_MOE_GROUPED_WCODEC_BWD,
     MG_OP_LM_HEAD_CE_BWD,
     MG_OP_VOCAB_GRAD_TOP1,
+    MG_OP_DRAFT_GATHER_GQA_FWD,
+    MG_OP_DRAFT_GATHER_GQA_BWD,
+    MG_OP_LM_HEAD_TOPK_CE_BWD,
+    MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
     MG_OP_GATE_UP_ACT,
     MG_OP_HEAD_NORM_ROPE,
     MG_OP_INKLING2_QKVR_PREP,
@@ -2178,6 +2184,138 @@ def _(grad_e, embed_w, cur_ids, edit_mask, allowed_vocab, final_h, unembed_w, ls
     )
 
 
+# ---- Factorized Speculative Draft & Weight-Grad Custom Ops (AOT-only, zero eager PyTorch!) ----
+@torch.library.custom_op("mesh::linear_dw", mutates_args=())
+def _mesh_linear_dw(
+    d_y: torch.Tensor,
+    x: torch.Tensor,
+    grad_w_f32: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    raise RuntimeError("mesh::linear_dw is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_linear_dw.register_fake
+def _(
+    d_y: torch.Tensor,
+    x: torch.Tensor,
+    grad_w_f32: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    return torch.empty((int(d_y.shape[-1]), int(x.shape[-1])), dtype=torch.float32, device=d_y.device)
+
+
+@torch.library.custom_op("mesh::zero_f32", mutates_args=())
+def _mesh_zero_f32(like: torch.Tensor) -> torch.Tensor:
+    raise RuntimeError("mesh::zero_f32 is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_zero_f32.register_fake
+def _(like: torch.Tensor) -> torch.Tensor:
+    return torch.empty(tuple(int(s) for s in like.shape), dtype=torch.float32, device=like.device)
+
+
+@torch.library.custom_op("mesh::draft_gather_gqa_fwd", mutates_args=())
+def _mesh_draft_gather_gqa_fwd(
+    q: torch.Tensor,
+    ctx_k: torch.Tensor,
+    ctx_v: torch.Tensor,
+    k_draft: torch.Tensor,
+    v_draft: torch.Tensor,
+    ctx_idx: torch.Tensor,
+    ctx_valid: torch.Tensor,
+    far_bias: Optional[torch.Tensor],
+    scale: float,
+    block_size: int,
+    mask_mode: int,
+    sub_block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::draft_gather_gqa_fwd is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_draft_gather_gqa_fwd.register_fake
+def _(q, ctx_k, ctx_v, k_draft, v_draft, ctx_idx, ctx_valid, far_bias, scale, block_size, mask_mode, sub_block_size):
+    n_q, h_q, d = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    return (
+        torch.empty((n_q, h_q, d), dtype=q.dtype, device=q.device),
+        torch.empty((n_q, h_q), dtype=torch.float32, device=q.device),
+    )
+
+
+@torch.library.custom_op("mesh::draft_gather_gqa_bwd", mutates_args=())
+def _mesh_draft_gather_gqa_bwd(
+    d_out: torch.Tensor,
+    q: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    ctx_k: torch.Tensor,
+    ctx_v: torch.Tensor,
+    k_draft: torch.Tensor,
+    v_draft: torch.Tensor,
+    ctx_idx: torch.Tensor,
+    ctx_valid: torch.Tensor,
+    far_bias: Optional[torch.Tensor],
+    scale: float,
+    block_size: int,
+    mask_mode: int,
+    sub_block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::draft_gather_gqa_bwd is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_draft_gather_gqa_bwd.register_fake
+def _(d_out, q, out, lse, ctx_k, ctx_v, k_draft, v_draft, ctx_idx, ctx_valid, far_bias, scale, block_size, mask_mode, sub_block_size):
+    d_fb = (
+        torch.empty_like(far_bias)
+        if far_bias is not None
+        else torch.empty((1,), dtype=q.dtype, device=q.device)
+    )
+    return (torch.empty_like(q), torch.empty_like(k_draft), torch.empty_like(v_draft), d_fb)
+
+
+@torch.library.custom_op("mesh::draft_gather_gqa_bwd_ctx", mutates_args=())
+def _mesh_draft_gather_gqa_bwd_ctx(
+    d_out: torch.Tensor,
+    q: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    ctx_k: torch.Tensor,
+    ctx_v: torch.Tensor,
+    ctx_idx: torch.Tensor,
+    ctx_valid: torch.Tensor,
+    far_bias: Optional[torch.Tensor],
+    scale: float,
+    block_size: int,
+    mask_mode: int,
+    sub_block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::draft_gather_gqa_bwd_ctx is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_draft_gather_gqa_bwd_ctx.register_fake
+def _(d_out, q, out, lse, ctx_k, ctx_v, ctx_idx, ctx_valid, far_bias, scale, block_size, mask_mode, sub_block_size):
+    return (torch.empty_like(ctx_k), torch.empty_like(ctx_v))
+
+
+@torch.library.custom_op("mesh::lm_head_topk_ce_bwd", mutates_args=())
+def _mesh_lm_head_topk_ce_bwd(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_probs: torch.Tensor,
+    row_weights: torch.Tensor,
+    softcap: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::lm_head_topk_ce_bwd is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_lm_head_topk_ce_bwd.register_fake
+def _(hidden, weight, topk_ids, topk_probs, row_weights, softcap):
+    n_rows = int(hidden.shape[0])
+    return (
+        torch.empty((n_rows,), dtype=torch.float32, device=hidden.device),
+        torch.empty_like(hidden),
+    )
+
+
 @torch.library.custom_op("mesh::sconv_dynamic_update", mutates_args=("state",))
 def _mesh_sconv_dynamic_update(
     x: torch.Tensor,
@@ -4179,8 +4317,7 @@ def _lower_fx_to_ir_internal(
                 yv = ensure_val(node)
                 M = math.prod(yv.shape[:-1])
                 N = yv.shape[-1]
-                xv = vals[resolve(x_n)]
-                K = xv.shape[-1]
+                K = int(_node_shape_dtype(x_n)[0][-1])
                 cid_spec = (M * N, _dtype_itemsize(yv.mg_dtype), wm_int, 0)
 
                 ops.append(IRNode(
@@ -4214,7 +4351,7 @@ def _lower_fx_to_ir_internal(
                             ov = ensure_val(after_act)
                             B = math.prod(ov.shape[:-1])
                             N = ov.shape[-1]
-                            K = vals[resolve(x_n)].shape[-1]
+                            K = int(_node_shape_dtype(x_n)[0][-1])
                             scr_name = f"{after_act.name}__up_scr"
                             vals[scr_name] = IRValue(scr_name, ov.shape, ov.mg_dtype, ov.nbytes)
                             ops.append(IRNode(
@@ -4253,7 +4390,7 @@ def _lower_fx_to_ir_internal(
             yv = ensure_val(node)
             M = math.prod(yv.shape[:-1])
             N = yv.shape[-1]
-            K = vals[resolve(x_n)].shape[-1]
+            K = int(_node_shape_dtype(x_n)[0][-1])
             ops.append(IRNode(
                 MG_OP_LINEAR, yv.mg_dtype,
                 inputs=[resolve(x_n), resolve(w_n)],
@@ -4466,19 +4603,7 @@ def _lower_fx_to_ir_internal(
             else:
                 vals[os_nm] = IRValue(os_nm, (*hb_v.shape[:-1], n_blk), MG_DTYPE_F16, M * n_blk * 2)
             ops.append(IRNode(
-                MG_OP_RECURRENT_CARRY_STEP,
-    MG_OP_LINEAR_DX,
-    MG_OP_RMS_NORM_BWD,
-    MG_OP_ATTN_RES_MIX_BWD,
-    MG_OP_LOOP_GATE_NORM_BWD,
-    MG_OP_SCONV_BWD,
-    MG_OP_INKLING2_QKVR_PREP_BWD,
-    MG_OP_INKLING2_DENSE_ATTN_FWD,
-    MG_OP_INKLING2_DENSE_ATTN_BWD_Q,
-    MG_OP_INKLING2_DENSE_ATTN_BWD_KV,
-    MG_OP_MOE_GROUPED_WCODEC_BWD,
-    MG_OP_LM_HEAD_CE_BWD,
-    MG_OP_VOCAB_GRAD_TOP1, MG_DTYPE_BF16,
+                MG_OP_RECURRENT_CARRY_STEP, MG_DTYPE_BF16,
                 inputs=[resolve(hb_n), resolve_opt(hcq_n), resolve_opt(hcs_n), resolve(u_n), resolve_opt(dec_n)],
                 outputs=[ob_nm, oq_nm, os_nm],
                 u=[M, D, 4 if omd else 0, 0, 0, 0, 0, 0],
@@ -4686,13 +4811,14 @@ def _lower_fx_to_ir_internal(
 
         if _is_op(node, "mesh::attn_res_mix_bwd"):
             (stk_n, lst_n, add_n, q_n, nw_n, dy_n, eps, norm_vals) = node.args[:8]
-            lst_v = vals[resolve(lst_n)]
-            q_v = vals[resolve(q_n)]
-            dy_v = vals[resolve(dy_n)]
-            num_blocks = int(vals[resolve(stk_n)].shape[0]) if stk_n is not None else 0
-            T = int(lst_v.shape[0])
-            D = int(lst_v.shape[1])
-            Q_streams = int(q_v.shape[0]) if len(q_v.shape) >= 2 else 1
+            lst_sh = _node_shape_dtype(lst_n)[0]
+            q_sh = _node_shape_dtype(q_n)[0]
+            _, dy_mg_dt = _node_shape_dtype(dy_n)
+            stk_sh = _node_shape_dtype(stk_n)[0] if stk_n is not None else None
+            num_blocks = int(stk_sh[0]) if (stk_sh is not None and len(stk_sh) >= 3) else (1 if stk_sh is not None else 0)
+            T = int(lst_sh[0])
+            D = int(lst_sh[1])
+            Q_streams = int(q_sh[0]) if len(q_sh) >= 2 else 1
             outs_g = [None, None, None]
             for uu in list(node.users):
                 if uu.op == "call_function" and "getitem" in _target_name(uu.target):
@@ -4702,7 +4828,7 @@ def _lower_fx_to_ir_internal(
             out_names: list[Optional[str]] = []
             want = [stk_n is not None, True, add_n is not None]
             def_shapes = [
-                tuple(vals[resolve(stk_n)].shape) if stk_n is not None else (1,),
+                tuple(stk_sh) if stk_sh is not None else (1,),
                 (T, D),
                 (T, D) if add_n is not None else (1,),
             ]
@@ -4722,7 +4848,7 @@ def _lower_fx_to_ir_internal(
                         ensure_val(outs_g[gi])
                     out_names.append(None)
             ops.append(IRNode(
-                MG_OP_ATTN_RES_MIX_BWD, dy_v.mg_dtype,
+                MG_OP_ATTN_RES_MIX_BWD, dy_mg_dt,
                 inputs=[resolve_opt(stk_n), resolve(lst_n), resolve_opt(add_n), resolve(q_n), resolve_opt(nw_n), resolve(dy_n)],
                 outputs=out_names,
                 u=[num_blocks, T, D, 1 if bool(norm_vals) else 0, Q_streams, 0, 0, 0],
@@ -4732,9 +4858,9 @@ def _lower_fx_to_ir_internal(
 
         if _is_op(node, "mesh::loop_gate_norm_bwd"):
             (dy_n, dest_n, msg_n, gain_n, forg_n, nw_n, eps) = node.args[:7]
-            dv = vals[resolve(dest_n)]
-            T = math.prod(dv.shape[:-1])
-            D = int(dv.shape[-1])
+            d_sh = _node_shape_dtype(dest_n)[0]
+            T = math.prod(d_sh[:-1])
+            D = int(d_sh[-1])
             outs_g = [None, None, None, None]
             for uu in list(node.users):
                 if uu.op == "call_function" and "getitem" in _target_name(uu.target):
@@ -4749,7 +4875,7 @@ def _lower_fx_to_ir_internal(
                     out_names.append(outs_g[gi].name)
                 else:
                     nm = f"{node.name}__o{gi}"
-                    vals[nm] = IRValue(nm, dv.shape, MG_DTYPE_BF16, math.prod(dv.shape) * 2)
+                    vals[nm] = IRValue(nm, d_sh, MG_DTYPE_BF16, math.prod(d_sh) * 2)
                     out_names.append(nm)
             ops.append(IRNode(
                 MG_OP_LOOP_GATE_NORM_BWD, MG_DTYPE_BF16,
@@ -4762,11 +4888,11 @@ def _lower_fx_to_ir_internal(
 
         if _is_op(node, "mesh::sconv_bwd"):
             (dy_n, sw_n, dw_n, x_n, h_dyn, is_dyn, k_major, no_res, inv_norm) = node.args[:9]
-            dy_v = vals[resolve(dy_n)]
-            if len(dy_v.shape) == 3:
-                sc_b, sc_t, sc_c = int(dy_v.shape[0]), int(dy_v.shape[1]), int(dy_v.shape[2])
+            dy_sh = _node_shape_dtype(dy_n)[0]
+            if len(dy_sh) == 3:
+                sc_b, sc_t, sc_c = int(dy_sh[0]), int(dy_sh[1]), int(dy_sh[2])
             else:
-                sc_b, sc_t, sc_c = 1, int(dy_v.shape[0]), int(dy_v.shape[1])
+                sc_b, sc_t, sc_c = 1, int(dy_sh[0]), int(dy_sh[1])
             flags = (1 if bool(is_dyn) else 0) | (2 if bool(k_major) else 0) | (4 if bool(no_res) else 0)
             outs_g = [None, None]
             for uu in list(node.users):
@@ -4781,7 +4907,7 @@ def _lower_fx_to_ir_internal(
                 out_names.append(outs_g[0].name)
             else:
                 nm = f"{node.name}__o0"
-                vals[nm] = IRValue(nm, dy_v.shape, MG_DTYPE_BF16, math.prod(dy_v.shape) * 2)
+                vals[nm] = IRValue(nm, dy_sh, MG_DTYPE_BF16, math.prod(dy_sh) * 2)
                 out_names.append(nm)
             if bool(is_dyn) and dw_n is not None and outs_g[1] is not None:
                 consumed.add(outs_g[1])
@@ -4804,7 +4930,7 @@ def _lower_fx_to_ir_internal(
         if _is_op(node, "mesh::inkling2_qkvr_prep_bwd"):
             (qi_n, ki_n, vi_n, ri_n, qsc_n, rsc_n, tau_n, dqo_n, dko_n, dvo_n, dro_n,
              h_q, h_kv, hd, d_rel, qk_clip, rel_clip, eps) = node.args[:18]
-            t_len = int(vals[resolve(qi_n)].shape[0])
+            t_len = int(_node_shape_dtype(qi_n)[0][0])
             outs_g = [None, None, None, None]
             for uu in list(node.users):
                 if uu.op == "call_function" and "getitem" in _target_name(uu.target):
@@ -4820,7 +4946,7 @@ def _lower_fx_to_ir_internal(
                     out_names.append(outs_g[gi].name)
                 else:
                     nm = f"{node.name}__o{gi}"
-                    sh = vals[resolve(in_ns[gi])].shape
+                    sh = _node_shape_dtype(in_ns[gi])[0]
                     vals[nm] = IRValue(nm, sh, MG_DTYPE_BF16, math.prod(sh) * 2)
                     out_names.append(nm)
             ops.append(IRNode(
@@ -4838,12 +4964,12 @@ def _lower_fx_to_ir_internal(
 
         if _is_op(node, "mesh::inkling2_dense_attn_fwd"):
             (q_n, k_n, v_n, rt_n, g_n, sk_n, sw, is_loc, scale, write_ag) = node.args[:10]
-            qv = vals[resolve(q_n)]
-            kv = vals[resolve(k_n)]
-            rtv = vals[resolve(rt_n)]
-            T, H_q, D = int(qv.shape[0]), int(qv.shape[1]), int(qv.shape[2])
-            H_kv = int(kv.shape[1])
-            rel_ext = int(rtv.shape[-1])
+            q_sh = _node_shape_dtype(q_n)[0]
+            k_sh = _node_shape_dtype(k_n)[0]
+            rt_sh = _node_shape_dtype(rt_n)[0]
+            T, H_q, D = int(q_sh[0]), int(q_sh[1]), int(q_sh[2])
+            H_kv = int(k_sh[1])
+            rel_ext = int(rt_sh[-1])
             outs_g = [None, None, None]
             for uu in list(node.users):
                 if uu.op == "call_function" and "getitem" in _target_name(uu.target):
@@ -4878,19 +5004,19 @@ def _lower_fx_to_ir_internal(
 
         if _is_op(node, "mesh::inkling2_dense_attn_bwd_q"):
             (q_n, k_n, v_n, rt_n, g_n, sk_n, lse_n, dg_n, dag_n, sw, is_loc, scale) = node.args[:12]
-            qv = vals[resolve(q_n)]
-            kv = vals[resolve(k_n)]
-            rtv = vals[resolve(rt_n)]
-            T, H_q, D = int(qv.shape[0]), int(qv.shape[1]), int(qv.shape[2])
-            H_kv = int(kv.shape[1])
-            rel_ext = int(rtv.shape[-1])
+            q_sh = _node_shape_dtype(q_n)[0]
+            k_sh = _node_shape_dtype(k_n)[0]
+            rt_sh = _node_shape_dtype(rt_n)[0]
+            T, H_q, D = int(q_sh[0]), int(q_sh[1]), int(q_sh[2])
+            H_kv = int(k_sh[1])
+            rel_ext = int(rt_sh[-1])
             outs_g = [None, None, None, None]
             for uu in list(node.users):
                 if uu.op == "call_function" and "getitem" in _target_name(uu.target):
                     gi = int(uu.args[1])
                     if 0 <= gi < 4:
                         outs_g[gi] = uu
-            def_shapes = [qv.shape, rtv.shape, vals[resolve(g_n)].shape, vals[resolve(sk_n)].shape]
+            def_shapes = [q_sh, rt_sh, _node_shape_dtype(g_n)[0], _node_shape_dtype(sk_n)[0]]
             out_names = []
             for gi in range(4):
                 if outs_g[gi] is not None:
@@ -4916,12 +5042,12 @@ def _lower_fx_to_ir_internal(
 
         if _is_op(node, "mesh::inkling2_dense_attn_bwd_kv"):
             (q_n, k_n, v_n, rt_n, g_n, sk_n, lse_n, dg_n, dag_n, gf_n, sw, is_loc, scale) = node.args[:13]
-            qv = vals[resolve(q_n)]
-            kv = vals[resolve(k_n)]
-            rtv = vals[resolve(rt_n)]
-            T, H_q, D = int(qv.shape[0]), int(qv.shape[1]), int(qv.shape[2])
-            H_kv = int(kv.shape[1])
-            rel_ext = int(rtv.shape[-1])
+            q_sh = _node_shape_dtype(q_n)[0]
+            k_sh = _node_shape_dtype(k_n)[0]
+            rt_sh = _node_shape_dtype(rt_n)[0]
+            T, H_q, D = int(q_sh[0]), int(q_sh[1]), int(q_sh[2])
+            H_kv = int(k_sh[1])
+            rel_ext = int(rt_sh[-1])
             outs_g = [None, None]
             for uu in list(node.users):
                 if uu.op == "call_function" and "getitem" in _target_name(uu.target):
@@ -4936,7 +5062,7 @@ def _lower_fx_to_ir_internal(
                     out_names.append(outs_g[gi].name)
                 else:
                     nm = f"{node.name}__o{gi}"
-                    vals[nm] = IRValue(nm, kv.shape, MG_DTYPE_BF16, math.prod(kv.shape) * 2)
+                    vals[nm] = IRValue(nm, k_sh, MG_DTYPE_BF16, math.prod(k_sh) * 2)
                     out_names.append(nm)
             ops.append(IRNode(
                 MG_OP_INKLING2_DENSE_ATTN_BWD_KV, MG_DTYPE_BF16,
@@ -4957,8 +5083,8 @@ def _lower_fx_to_ir_internal(
             ov = ensure_val(node)
             M = math.prod(ov.shape[:-1])
             D = int(ov.shape[-1])
-            n_experts = int(vals[resolve(rw_n)].shape[0])
-            inter_dim = int(vals[resolve(wgu_n)].shape[1]) // 2
+            n_experts = int(_node_shape_dtype(rw_n)[0][0])
+            inter_dim = int(_node_shape_dtype(wgu_n)[0][1]) // 2
             ops.append(IRNode(
                 MG_OP_MOE_GROUPED_WCODEC_BWD, ov.mg_dtype,
                 inputs=[
@@ -4974,10 +5100,10 @@ def _lower_fx_to_ir_internal(
 
         if _is_op(node, "mesh::lm_head_ce_bwd"):
             (fh_n, uw_n, tg_n, cw_n, softcap) = node.args[:5]
-            fh_v = vals[resolve(fh_n)]
-            uw_v = vals[resolve(uw_n)]
-            T, D = int(fh_v.shape[0]), int(fh_v.shape[1])
-            V = int(uw_v.shape[0])
+            fh_sh = _node_shape_dtype(fh_n)[0]
+            uw_sh = _node_shape_dtype(uw_n)[0]
+            T, D = int(fh_sh[0]), int(fh_sh[1])
+            V = int(uw_sh[0])
             outs_g = [None, None, None]
             for uu in list(node.users):
                 if uu.op == "call_function" and "getitem" in _target_name(uu.target):
@@ -5007,10 +5133,10 @@ def _lower_fx_to_ir_internal(
 
         if _is_op(node, "mesh::vocab_grad_top1"):
             (ge_n, ew_n, ci_n, em_n, av_n, fh_n, uw_n, lp_n, use_flu, min_lp, softcap) = node.args[:11]
-            ge_v = vals[resolve(ge_n)]
-            ew_v = vals[resolve(ew_n)]
-            T, D = int(ge_v.shape[0]), int(ge_v.shape[1])
-            V = int(ew_v.shape[0])
+            ge_sh = _node_shape_dtype(ge_n)[0]
+            ew_sh = _node_shape_dtype(ew_n)[0]
+            T, D = int(ge_sh[0]), int(ge_sh[1])
+            V = int(ew_sh[0])
             outs_g = [None, None]
             for uu in list(node.users):
                 if uu.op == "call_function" and "getitem" in _target_name(uu.target):
@@ -5038,6 +5164,223 @@ def _lower_fx_to_ir_internal(
                 outputs=out_names,
                 u=[T, D, V, 1 if bool(use_flu) else 0, 0, 0, 0, 0],
                 f=[float(min_lp), float(softcap), 0.0, 0.0],
+            ))
+            continue
+
+        # ---- Factorized Speculative Draft & Weight-Grad Lowerings ----
+        if _is_op(node, "mesh::linear_dw"):
+            dy_n, x_n = node.args[0], node.args[1]
+            gw_n = node.args[2] if len(node.args) > 2 else node.kwargs.get("grad_w_f32", None)
+            ov = ensure_val(node)
+            dy_sh = _node_shape_dtype(dy_n)[0]
+            x_sh = _node_shape_dtype(x_n)[0]
+            M_red = math.prod(dy_sh[:-1])
+            N_out = int(dy_sh[-1])
+            K_in = int(x_sh[-1])
+            if gw_n is not None:
+                ops.append(IRNode(
+                    MG_OP_ELEMENTWISE, MG_DTYPE_F32,
+                    inputs=[resolve(gw_n), None],
+                    outputs=[node.name],
+                    u=[N_out * K_in, MG_EW_COPY, 0, 0, 0, 0, 0, 0],
+                ))
+            ops.append(IRNode(
+                MG_OP_LINEAR_DW, MG_DTYPE_F32,
+                inputs=[resolve(dy_n), resolve(x_n)],
+                outputs=[node.name],
+                u=[N_out, K_in, M_red, 1 if gw_n is not None else 0, 0, 0, 0, 0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::zero_f32"):
+            ov = ensure_val(node)
+            ops.append(IRNode(
+                MG_OP_ZERO_F32, MG_DTYPE_F32,
+                inputs=[],
+                outputs=[node.name],
+                u=[math.prod(ov.shape), 0, 0, 0, 0, 0, 0, 0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::draft_gather_gqa_fwd"):
+            (q_n, ck_n, cv_n, kd_n, vd_n, ci_n, va_n, fb_n, scale, blk_sz, mask_mode, sub_blk) = node.args[:12]
+            q_sh = _node_shape_dtype(q_n)[0]
+            ck_sh = _node_shape_dtype(ck_n)[0]
+            kd_sh = _node_shape_dtype(kd_n)[0]
+            ci_sh = _node_shape_dtype(ci_n)[0]
+            N_q, H_q, D = int(q_sh[0]), int(q_sh[1]), int(q_sh[2])
+            blk = int(blk_sz)
+            nb = N_q // blk
+            H_kv = int(kd_sh[1])
+            C_ctx = int(ck_sh[0])
+            K_ctx = int(ci_sh[1]) if len(ci_sh) >= 2 else 0
+            has_fb = (fb_n is not None) and (K_ctx > 0)
+            fb_is_f32 = has_fb and (_node_shape_dtype(fb_n)[1] == MG_DTYPE_F32)
+            u7 = (int(mask_mode) & 3) | (4 if has_fb else 0) | (8 if fb_is_f32 else 0) | ((max(1, int(sub_blk)) & 0xFF) << 8)
+            outs_g = [None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 2:
+                        outs_g[gi] = uu
+            def_specs = [((N_q, H_q, D), MG_DTYPE_BF16, 2), ((N_q, H_q), MG_DTYPE_F32, 4)]
+            out_names = []
+            for gi in range(2):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_DRAFT_GATHER_GQA_FWD, MG_DTYPE_BF16,
+                inputs=[
+                    resolve(q_n), resolve(ck_n), resolve(cv_n), resolve(kd_n), resolve(vd_n),
+                    resolve(ci_n), resolve(va_n), resolve_opt(fb_n),
+                ],
+                outputs=out_names,
+                u=[nb, blk, H_q, H_kv, D, K_ctx, C_ctx, u7],
+                f=[float(scale), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::draft_gather_gqa_bwd"):
+            (do_n, q_n, o_n, lse_n, ck_n, cv_n, kd_n, vd_n, ci_n, va_n, fb_n, scale, blk_sz, mask_mode, sub_blk) = node.args[:15]
+            q_sh = _node_shape_dtype(q_n)[0]
+            ck_sh = _node_shape_dtype(ck_n)[0]
+            kd_sh = _node_shape_dtype(kd_n)[0]
+            ci_sh = _node_shape_dtype(ci_n)[0]
+            N_q, H_q, D = int(q_sh[0]), int(q_sh[1]), int(q_sh[2])
+            blk = int(blk_sz)
+            nb = N_q // blk
+            H_kv = int(kd_sh[1])
+            C_ctx = int(ck_sh[0])
+            K_ctx = int(ci_sh[1]) if len(ci_sh) >= 2 else 0
+            has_fb = (fb_n is not None) and (K_ctx > 0)
+            fb_mg_dt = _node_shape_dtype(fb_n)[1] if has_fb else MG_DTYPE_BF16
+            fb_is_f32 = has_fb and (fb_mg_dt == MG_DTYPE_F32)
+            u7 = (int(mask_mode) & 3) | (4 if has_fb else 0) | (8 if fb_is_f32 else 0) | ((max(1, int(sub_blk)) & 0xFF) << 8)
+            outs_g = [None, None, None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 4:
+                        outs_g[gi] = uu
+            fb_sh = _node_shape_dtype(fb_n)[0] if has_fb else (1,)
+            def_specs = [
+                (q_sh, MG_DTYPE_BF16, 2),
+                (kd_sh, MG_DTYPE_BF16, 2),
+                (kd_sh, MG_DTYPE_BF16, 2),
+                (fb_sh, fb_mg_dt, 4 if fb_is_f32 else 2),
+            ]
+            out_names = []
+            for gi in range(4):
+                if gi == 3 and not has_fb:
+                    if outs_g[gi] is not None:
+                        consumed.add(outs_g[gi])
+                        ensure_val(outs_g[gi])
+                    out_names.append(None)
+                elif outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_DRAFT_GATHER_GQA_BWD, MG_DTYPE_BF16,
+                inputs=[
+                    resolve(do_n), resolve(q_n), resolve(o_n), resolve(lse_n),
+                    resolve(ck_n), resolve(cv_n), resolve(kd_n), resolve(vd_n),
+                    resolve(ci_n), resolve(va_n), resolve_opt(fb_n),
+                ],
+                outputs=out_names,
+                u=[nb, blk, H_q, H_kv, D, K_ctx, C_ctx, u7],
+                f=[float(scale), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::draft_gather_gqa_bwd_ctx"):
+            (do_n, q_n, o_n, lse_n, ck_n, cv_n, ci_n, va_n, fb_n, scale, blk_sz, mask_mode, sub_blk) = node.args[:13]
+            q_sh = _node_shape_dtype(q_n)[0]
+            ck_sh = _node_shape_dtype(ck_n)[0]
+            ci_sh = _node_shape_dtype(ci_n)[0]
+            N_q, H_q, D = int(q_sh[0]), int(q_sh[1]), int(q_sh[2])
+            blk = int(blk_sz)
+            nb = N_q // blk
+            C_ctx, H_kv = int(ck_sh[0]), int(ck_sh[1])
+            K_ctx = int(ci_sh[1]) if len(ci_sh) >= 2 else 0
+            has_fb = (fb_n is not None) and (K_ctx > 0)
+            fb_is_f32 = has_fb and (_node_shape_dtype(fb_n)[1] == MG_DTYPE_F32)
+            u7 = (int(mask_mode) & 3) | (4 if has_fb else 0) | (8 if fb_is_f32 else 0) | ((max(1, int(sub_blk)) & 0xFF) << 8)
+            outs_g = [None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 2:
+                        outs_g[gi] = uu
+            out_names = []
+            for gi in range(2):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    vals[nm] = IRValue(nm, ck_sh, MG_DTYPE_BF16, math.prod(ck_sh) * 2)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_DRAFT_GATHER_GQA_BWD_CTX, MG_DTYPE_BF16,
+                inputs=[
+                    resolve(do_n), resolve(q_n), resolve(o_n), resolve(lse_n),
+                    resolve(ck_n), resolve(cv_n), resolve(ci_n), resolve(va_n), resolve_opt(fb_n),
+                ],
+                outputs=out_names,
+                u=[nb, blk, H_q, H_kv, D, K_ctx, C_ctx, u7],
+                f=[float(scale), 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::lm_head_topk_ce_bwd"):
+            (h_n, w_n, id_n, pr_n, rw_n, softcap) = node.args[:6]
+            h_sh = _node_shape_dtype(h_n)[0]
+            w_sh = _node_shape_dtype(w_n)[0]
+            id_sh = _node_shape_dtype(id_n)[0]
+            pr_dt = _node_shape_dtype(pr_n)[1]
+            N = math.prod(h_sh[:-1])
+            D = int(h_sh[-1])
+            V = int(w_sh[0])
+            K_top = int(id_sh[-1])
+            flags = 2 if pr_dt == MG_DTYPE_BF16 else 0
+            outs_g = [None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 2:
+                        outs_g[gi] = uu
+            def_specs = [((N,), MG_DTYPE_F32, 4), (h_sh, MG_DTYPE_BF16, 2)]
+            out_names = []
+            for gi in range(2):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_LM_HEAD_TOPK_CE_BWD, MG_DTYPE_BF16,
+                inputs=[resolve(h_n), resolve(w_n), resolve(id_n), resolve(pr_n), resolve(rw_n)],
+                outputs=out_names,
+                u=[N, D, V, K_top, flags, 0, 0, 0],
+                f=[float(softcap), 0.0, 0.0, 0.0],
             ))
             continue
 
@@ -5619,6 +5962,26 @@ def _lower_fx_to_ir_internal(
         # ---- Pattern I: Elementwise (add, mul, div, scale, add_scale, gelu, silu, relu, tanh, copy) ----
         if _is_op(node, "aten::add"):
             a0, a1 = node.args[0], node.args[1]
+            if isinstance(a0, fx.Node) and isinstance(a1, (int, float)):
+                ov = ensure_val(node)
+                ops.append(IRNode(
+                    MG_OP_ELEMENTWISE, ov.mg_dtype,
+                    inputs=[resolve(a0), None],
+                    outputs=[node.name],
+                    u=[math.prod(ov.shape), MG_EW_ADD_CONST, 0, 0, 0, 0, 0, 0],
+                    f=[float(a1), 0.0, 0.0, 0.0],
+                ))
+                continue
+            if isinstance(a1, fx.Node) and isinstance(a0, (int, float)):
+                ov = ensure_val(node)
+                ops.append(IRNode(
+                    MG_OP_ELEMENTWISE, ov.mg_dtype,
+                    inputs=[resolve(a1), None],
+                    outputs=[node.name],
+                    u=[math.prod(ov.shape), MG_EW_ADD_CONST, 0, 0, 0, 0, 0, 0],
+                    f=[float(a0), 0.0, 0.0, 0.0],
+                ))
+                continue
             u1 = _single_user_chain(node)
             if u1 is not None and _is_op(u1, "aten::mul") and isinstance(u1.args[1], (int, float)):
                 consumed.add(u1)
@@ -6112,23 +6475,69 @@ def _emit_compiled_metal_from_ir(
     }
 
     from .air_emitter import lower_mesh_ir_to_air
-    from .air_target import resolve_lowering_backend
+    from .air_target import (
+        detect_host_gpu_cores,
+        detect_host_identity,
+        load_capabilities_db,
+        resolve_air_capability,
+        resolve_lowering_backend,
+    )
 
     eff_backend = resolve_lowering_backend(lowering_backend)
     air_artifact = None
     if eff_backend == "air":
         try:
-            air_artifact = lower_mesh_ir_to_air(ir_graph)
+            air_cap = resolve_air_capability()
+            if air_cap is None:
+                # Same-OS-major fallback (e.g. Apple M5 Max on macOS 26 shares macOS 26 AIR ABI v1).
+                ver, build, gpu = detect_host_identity()
+                os_maj = (ver or "").split(".")[0]
+                if os_maj:
+                    db = load_capabilities_db()
+                    for ck, crec in db.get("capabilities", {}).items():
+                        if str(crec.get("os_product_version", "")).split(".")[0] == os_maj:
+                            base_cap = resolve_air_capability(
+                                os_product_version=crec["os_product_version"],
+                                os_build_version=crec["os_build_version"],
+                                silicon_capability=crec["apple_silicon_capability"],
+                            )
+                            if base_cap is not None:
+                                import dataclasses as _dc
+
+                                live_cores = detect_host_gpu_cores()
+                                sil = gpu.lower().replace(" ", "_") if gpu else base_cap.apple_silicon_capability
+                                air_cap = _dc.replace(
+                                    base_cap,
+                                    key=f"{ver}:{build}:{sil}~{ck}",
+                                    gpu_cores=live_cores if live_cores > 0 else base_cap.gpu_cores,
+                                )
+                            break
+            air_artifact = lower_mesh_ir_to_air(ir_graph, cap=air_cap)
             if air_artifact is not None:
-                rc_air = lib.mesh_graph_load_air_metallib(
-                    handle,
-                    air_artifact.metallib_bytes,
-                    len(air_artifact.metallib_bytes),
-                )
+                rc_air = 0
+                if air_artifact.metallib_bytes:
+                    rc_air = lib.mesh_graph_load_air_metallib(
+                        handle,
+                        air_artifact.metallib_bytes,
+                        len(air_artifact.metallib_bytes),
+                    )
                 if rc_air != 0:
                     air_artifact = None
                 else:
                     for op_idx_air, plan in air_artifact.op_plans:
+                        if getattr(plan, "as4_hetero_mode", 0) > 0:
+                            rc_h = lib.mesh_graph_set_op_as4_hetero(
+                                handle,
+                                int(op_idx_air),
+                                int(plan.as4_hetero_mode),
+                                int(plan.as4_n_ane),
+                                int(plan.as4_n_sme),
+                                int(plan.as4_n_gpu),
+                            )
+                            if rc_h != 0:
+                                continue
+                            if not plan.kernel:
+                                continue
                         lib.mesh_graph_set_op_air_plan(
                             handle,
                             int(op_idx_air),

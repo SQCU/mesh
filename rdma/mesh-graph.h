@@ -162,7 +162,17 @@ enum mesh_graph_op_kind {
   MG_OP_INKLING2_DENSE_ATTN_BWD_KV = 111, /* atomic-free KV-parallel bwd -> dK, dV */
   MG_OP_MOE_GROUPED_WCODEC_BWD   = 112, /* register-streaming NVFP4/MXFP8 MoE backward -> dX (zero BF16 weight mat!) */
   MG_OP_LM_HEAD_CE_BWD           = 113, /* chunked-vocab softcapped LM-head CE + exact d_final_h + lse_out in SRAM */
-  MG_OP_VOCAB_GRAD_TOP1          = 114  /* pure Metal 4 GCG vocab gradient top-1 scorer with allowed & fluency masks */
+  MG_OP_VOCAB_GRAD_TOP1          = 114, /* pure Metal 4 GCG vocab gradient top-1 scorer with allowed & fluency masks */
+  MG_OP_DRAFT_GATHER_GQA_FWD     = 115, /* factorized draft gathered-context + intra-block GQA forward (out, lse) */
+  MG_OP_DRAFT_GATHER_GQA_BWD     = 116, /* exact reverse-mode adjoint -> d_q, d_k_draft, d_v_draft[, d_far_bias] */
+  MG_OP_LM_HEAD_TOPK_CE_BWD      = 117, /* chunked-vocab top-k distillation CE + exact d_hidden in SRAM (0 [N,V] HBM) */
+  MG_OP_DRAFT_GATHER_GQA_BWD_CTX = 118  /* SSA reverse-mode context KV adjoint -> d_ctx_k, d_ctx_v for own_draft/hybrid */
+};
+
+enum mesh_draft_mask_mode {
+  MG_DRAFT_MASK_PARALLEL        = 0, /* attend to all valid ctx keys + all intra-block draft keys */
+  MG_DRAFT_MASK_CAUSAL          = 1, /* attend to all valid ctx keys + intra-block draft keys dk <= q_slot */
+  MG_DRAFT_MASK_BLOCK_RECURRENT = 2  /* attend to all valid ctx keys + (dk / sub_block_size) <= (q_slot / sub_block_size) */
 };
 
 enum mesh_graph_ew_subop {
@@ -347,6 +357,9 @@ int  mesh_graph_set_op_air_plan(mesh_graph_t *g, uint32_t op_idx,
                                 uint32_t pgx, uint32_t pgy, uint32_t pgz,
                                 uint32_t ptx, uint32_t pty, uint32_t ptz,
                                 uint32_t post_abi_tag);
+int  mesh_graph_set_op_as4_hetero(mesh_graph_t *g, uint32_t op_idx,
+                                  uint32_t mode,
+                                  uint32_t n_ane, uint32_t n_sme, uint32_t n_gpu);
 int  mesh_graph_rank_info(mesh_graph_t *g, int *out_rank, int *out_world_size);
 int  mesh_graph_buf_info(mesh_graph_t *g, int32_t buf_id,
                          void **out_mtl_buf, uint64_t *out_off,

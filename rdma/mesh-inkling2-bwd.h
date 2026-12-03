@@ -146,14 +146,15 @@ inline float i2_tg_sum(float v, uint lane, uint sg, uint n_sg, threadgroup float
   float s = simd_sum(v);
   if (lane == 0u) sm[sg] = s;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float tot = 0.0f;
   if (sg == 0u) {
     float x = (lane < n_sg) ? sm[lane] : 0.0f;
-    tot = simd_sum(x);
-    if (lane == 0u) sm[0] = tot;
+    float tot = simd_sum(x);
+    if (lane == 0u) sm[8] = tot;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  return sm[0];
+  float res = sm[8];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return res;
 }
 
 // Exact FP8 E4M3FN & NVFP4 E2M1 decoders matching mesh-wcodec.h bit-for-bit.
@@ -872,18 +873,19 @@ inline void i2_nvfp4_decode16(uint2 pk, float sc, thread float4& f0, thread floa
     d_gate[qbase + tid] = bfloat(dg_out * out_d * sg_val * sig_g * (1.0f - sig_g));
   }
   float d_sg_from_out = i2_tg_sum((tid < p.D) ? (dg_out * out_d * sig_g) : 0.0f, lane, sg, 4u, sm);
-  if (tid == 0u) sm[0] = d_sg_from_out + d_sg_from_ag;
+  if (tid == 0u) sm[9] = d_sg_from_out + d_sg_from_ag;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float d_sg = sm[0];
+  float d_sg = sm[9];
   float d_lse_minus_sink = d_sg * sg_val * (1.0f - sg_val);
   if (tid == 0u) d_sinks[ulong(t) * p.H_q + h] = bfloat(-d_lse_minus_sink);
 
   // Softmax backward constant D_dot = sum_s w_s * (d_w_s_out + d_w_s_ag)
   // Note: sum_s w_s * (d_out . v_s) = d_out . out, and sum_s w_s * (d_ag_eff * sg_val) = d_sg_from_ag * sg_val!
   float d_dot_out = i2_tg_sum((tid < p.D) ? (d_out_d * out_d) : 0.0f, lane, sg, 4u, sm);
-  if (tid == 0u) sm[0] = d_dot_out + (has_dag ? (d_sg_from_ag * sg_val) : 0.0f);
+  if (tid == 0u) sm[10] = d_dot_out + (has_dag ? (d_sg_from_ag * sg_val) : 0.0f);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float D_dot = sm[0];
+  float D_dot = sm[10];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // Pass 2: d_score[s] = w_s * (d_w[s] - D_dot + d_lse_minus_sink) -> accumulate dQ and write d_rel_table!
   float dq_d = 0.0f;
@@ -970,9 +972,10 @@ inline void i2_nvfp4_decode16(uint2 pk, float sc, thread float4& f0, thread floa
           float rb2 = (d2 < p.rel_extent) ? float(rel_table[rbase + d2]) : 0.0f;
           if (tid == 0u) d_sg_from_ag += exp(qk2 + rb2 - lse) * dag_sp;
         }
-        if (tid == 0u) sm[0] = d_sg_from_ag;
+        if (tid == 0u) sm[9] = d_sg_from_ag;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        d_sg_from_ag = sm[0];
+        d_sg_from_ag = sm[9];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
       }
 
       float d_sg = (d_dot_out / max(sg_val, 1e-12f)) + d_sg_from_ag;
@@ -1575,6 +1578,7 @@ inline void i2_nvfp4_decode16(uint2 pk, float sc, thread float4& f0, thread floa
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float g_max = -1e30f;
   for (uint s = 0u; s < 8u; ++s) g_max = max(g_max, sm_red[s]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (lane == 0u) sm_red[sg] = local_sum * exp(local_max - g_max);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float g_sum = 0.0f;

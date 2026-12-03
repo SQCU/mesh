@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import IntEnum
 import math
+import os
 from typing import Any, Callable
 
 from .codec_registry import (
@@ -102,6 +103,8 @@ MG_OP_SPEC_VERIFY_COMMIT = 14
 MG_OP_WRITE_TOK_SLOT = 15
 MG_OP_MP_NORM = 18
 MG_OP_LINEAR_DX = 29
+MG_OP_LINEAR_DW = 30
+MG_OP_ZERO_F32 = 42
 
 # New SRAM-amortized weight/KV/wire/routing/speculation ops (67..78)
 MG_OP_WCODEC_LINEAR = 67
@@ -147,6 +150,16 @@ MG_OP_INKLING2_DENSE_ATTN_BWD_KV = 111
 MG_OP_MOE_GROUPED_WCODEC_BWD = 112
 MG_OP_LM_HEAD_CE_BWD = 113
 MG_OP_VOCAB_GRAD_TOP1 = 114
+
+# Factorized speculative draft AOT ops (115..118, matching rdma/mesh-graph.h)
+MG_OP_DRAFT_GATHER_GQA_FWD = 115
+MG_OP_DRAFT_GATHER_GQA_BWD = 116
+MG_OP_LM_HEAD_TOPK_CE_BWD = 117
+MG_OP_DRAFT_GATHER_GQA_BWD_CTX = 118
+
+MG_DRAFT_MASK_PARALLEL = 0
+MG_DRAFT_MASK_CAUSAL = 1
+MG_DRAFT_MASK_BLOCK_RECURRENT = 2
 
 # Reserved cross-backend MeshIR opcodes (87..92, matching rdma/mesh-graph.h)
 MG_OP_PARALLEL_FORK = 87
@@ -4554,6 +4567,10 @@ class AirOpPlan:
     post_abi_tag: int = 0
     emitter_spec: dict[str, Any] = field(default_factory=dict)
     post_emitter_spec: dict[str, Any] = field(default_factory=dict)
+    as4_hetero_mode: int = 0
+    as4_n_ane: int = 0
+    as4_n_sme: int = 0
+    as4_n_gpu: int = 0
 
 
 class PassPlanAirLowering:
@@ -4606,6 +4623,35 @@ class PassPlanAirLowering:
 
         graph.pass_log.append(f"PassPlanAirLowering(cap={cap.key},planned={planned}/{len(graph.nodes)})")
         return planned
+
+    @staticmethod
+    def _as4_split_cols(N: int, *, is_i8: bool, M: int) -> tuple[int, int, int]:
+        mode = os.environ.get("MESH_AS4_MODE", "tri").strip().lower()
+        if mode == "gpu" or N < 512 or (N % 64) != 0:
+            return 0, 0, N
+        if mode == "ane":
+            return N, 0, 0
+        if mode == "sme":
+            return 0, N, 0
+        if mode == "ane_sme":
+            fa = 0.70 if is_i8 else 0.78
+            n_ane = max(64, min(N - 64, ((int(round(N * fa)) + 32) // 64) * 64))
+            return n_ane, N - n_ane, 0
+        # Default tri-engine split (ANE + CPU SME2 + Metal GPU) proportional to measured M4 Pro rates
+        if is_i8:
+            fa = 0.56 if M >= 128 else 0.62
+            fs = 0.25
+        else:
+            fa = 0.50
+            fs = 0.19
+        n_ane = max(64, ((int(round(N * fa)) + 32) // 64) * 64)
+        n_sme = max(64, ((int(round(N * fs)) + 32) // 64) * 64)
+        if n_ane + n_sme > N:
+            n_ane = max(64, (N // 128) * 64)
+            n_sme = N - n_ane
+            return n_ane, n_sme, 0
+        n_gpu = N - n_ane - n_sme
+        return n_ane, n_sme, n_gpu
 
     def _plan_node(
         self,
@@ -4697,8 +4743,57 @@ class PassPlanAirLowering:
                     b_is_i4 = (cd.atom == AtomId.INT4_SYM)
                     wt_xform = int(AirWeightTransform.XOR_0X88_INT4_TC if b_is_i4 else AirWeightTransform.NONE)
                     wkind = "i4_hw" if b_is_i4 else "i8"
-                    tgs_64 = ((M + 63) // 64) * ((N + 63) // 64)
                     sc_sfx = "_sc" if has_sc else ""
+
+                    # AS4 Tri-Engine Heterogeneous Path (ANE W8A8 + CPU SME2 SMOPA + Metal GPU AIR)
+                    if (
+                        not b_is_i4
+                        and not has_sparse
+                        and x_dt == 3
+                        and cap.has_feature("as4_hetero_engine")
+                        and os.environ.get("MESH_AS4_HETERO", "1") != "0"
+                        and M >= 64
+                        and N >= 512
+                        and K >= 512
+                        and (N % 64) == 0
+                    ):
+                        n_ane, n_sme, n_gpu = self._as4_split_cols(N, is_i8=True, M=M)
+                        if n_ane > 0 or n_sme > 0:
+                            if n_gpu > 0:
+                                n_off = n_ane + n_sme
+                                bm, bn, nsg = cap.select_tile("i8", M, n_gpu)
+                                pred = ((M % bm) != 0) or ((n_gpu % bn) != 0)
+                                m_sfx = f"_m{M}" if pred else ""
+                                kn = f"{air_gemm_kernel_name('i8', bm, bn, K, N, accum_out)}_off{n_off}{m_sfx}{sc_sfx}"
+                                return AirOpPlan(
+                                    kernel=kn,
+                                    grid=((M + bm - 1) // bm, (n_gpu + bn - 1) // bn, 1),
+                                    tg=(nsg * 32, 1, 1),
+                                    abi_tag=abi_i8,
+                                    weight_transform=wt_xform,
+                                    emitter_spec={
+                                        "kind": "gemm_i8_fullk", "K": K, "N": N, "BM": bm, "BN": bn, "nsg": nsg,
+                                        "b_is_i4": False, "accum_out": accum_out,
+                                        "M_exact": M if pred else None, "has_softcap": has_sc,
+                                        "n_col_offset": n_off,
+                                    },
+                                    as4_hetero_mode=1,
+                                    as4_n_ane=n_ane,
+                                    as4_n_sme=n_sme,
+                                    as4_n_gpu=n_gpu,
+                                )
+                            return AirOpPlan(
+                                kernel="",
+                                grid=(0, 0, 0),
+                                tg=(0, 0, 0),
+                                abi_tag=abi_i8,
+                                as4_hetero_mode=1,
+                                as4_n_ane=n_ane,
+                                as4_n_sme=n_sme,
+                                as4_n_gpu=0,
+                            )
+
+                    tgs_64 = ((M + 63) // 64) * ((N + 63) // 64)
                     # 4-SG contiguous-quarter-K 32x32 for narrow MoE & small-M (M >= 9)
                     if M >= 9 and tgs_64 < ks4_thresh and (K % 256) == 0:
                         pred = ((M % 32) != 0) or ((N % 32) != 0)
@@ -4963,6 +5058,48 @@ class PassPlanAirLowering:
                     "accum_out": accum_out, "has_softcap": has_sc,
                 },
             )
+        # AS4 Tri-Engine Heterogeneous Path (ANE FP16 + CPU SME2 BFMOPA + Metal GPU BF16)
+        if (
+            cap.has_feature("as4_hetero_engine")
+            and os.environ.get("MESH_AS4_HETERO", "1") != "0"
+            and M >= 64
+            and N >= 512
+            and K >= 512
+            and (N % 64) == 0
+        ):
+            n_ane, n_sme, n_gpu = self._as4_split_cols(N, is_i8=False, M=M)
+            if n_ane > 0 or n_sme > 0:
+                if n_gpu > 0:
+                    n_off = n_ane + n_sme
+                    bm, bn, nsg = cap.select_tile("bf16", M, n_gpu)
+                    pred = ((M % bm) != 0) or ((n_gpu % bn) != 0)
+                    m_sfx = f"_m{M}" if pred else ""
+                    kn = f"{air_gemm_kernel_name('bf16', bm, bn, K, N, accum_out)}_off{n_off}{m_sfx}{sc_sfx}"
+                    return AirOpPlan(
+                        kernel=kn,
+                        grid=((M + bm - 1) // bm, (n_gpu + bn - 1) // bn, 1),
+                        tg=(nsg * 32, 1, 1),
+                        abi_tag=abi_bf,
+                        emitter_spec={
+                            "kind": "gemm_bf16_fullk", "K": K, "N": N, "BM": bm, "BN": bn, "nsg": nsg,
+                            "accum_out": accum_out, "M_exact": M if pred else None,
+                            "has_softcap": has_sc, "n_col_offset": n_off,
+                        },
+                        as4_hetero_mode=2,
+                        as4_n_ane=n_ane,
+                        as4_n_sme=n_sme,
+                        as4_n_gpu=n_gpu,
+                    )
+                return AirOpPlan(
+                    kernel="",
+                    grid=(0, 0, 0),
+                    tg=(0, 0, 0),
+                    abi_tag=abi_bf,
+                    as4_hetero_mode=2,
+                    as4_n_ane=n_ane,
+                    as4_n_sme=n_sme,
+                    as4_n_gpu=0,
+                )
         tgs_64 = ((M + 63) // 64) * ((N + 63) // 64)
         if tgs_64 < ks4_thresh and (K % 256) == 0:
             pred = ((M % 32) != 0) or ((N % 32) != 0)

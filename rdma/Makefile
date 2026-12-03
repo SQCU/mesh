@@ -57,10 +57,16 @@ NCCL_API = ncclMemAlloc ncclMemFree ncclGetVersion ncclGetUniqueId ncclCommInitR
 	mkdir -p .build
 	clang++ -O2 -std=c++17 -fobjc-arc -shared -fPIC -o $@ mesh-phase.mm -L.build -lmesh -Wl,-rpath,@loader_path \
 	  -framework Metal -framework MetalPerformanceShaders -framework Foundation
-.build/libmesh-graph.dylib: mesh-graph.mm mesh-graph.h mesh-simdt.h mesh-simdt-bwd.h mesh-opt.h mesh-graphflow.h mesh-wcodec.h mesh-kvcodec.h $(MESH_H) .build/libmesh.dylib Makefile
+.build/mesh-sme2.o: mesh-sme2.c mesh-sme2.h Makefile
 	mkdir -p .build
-	clang++ -O3 -std=c++20 -fobjc-arc -shared -fPIC -Wl,-install_name,@rpath/libmesh-graph.dylib -o $@ mesh-graph.mm -L.build -lmesh -Wl,-rpath,@loader_path \
-	  -framework Metal -framework MetalPerformanceShaders -framework Foundation
+	cc -O3 -mcpu=apple-m4 -fPIC -c mesh-sme2.c -o $@
+.build/mesh-as4-ane.o: mesh-as4-ane.mm mesh-as4-ane.h Makefile
+	mkdir -p .build
+	clang++ -O3 -std=c++20 -fobjc-arc -fPIC -c mesh-as4-ane.mm -o $@
+.build/libmesh-graph.dylib: mesh-graph.mm mesh-graph.h mesh-simdt.h mesh-simdt-bwd.h mesh-opt.h mesh-graphflow.h mesh-wcodec.h mesh-kvcodec.h mesh-inkling2-bwd.h mesh-sme2.h mesh-as4-ane.h $(MESH_H) .build/mesh-sme2.o .build/mesh-as4-ane.o .build/libmesh.dylib Makefile
+	mkdir -p .build
+	clang++ -O3 -std=c++20 -fobjc-arc -shared -fPIC -Wl,-install_name,@rpath/libmesh-graph.dylib -o $@ mesh-graph.mm .build/mesh-sme2.o .build/mesh-as4-ane.o -L.build -lmesh -Wl,-rpath,@loader_path \
+	  -framework Metal -framework MetalPerformanceShaders -framework Foundation -framework IOSurface
 .build/libmesh-weight-stream.dylib: mesh-weight-stream.c mesh-weight-stream.h $(MESH_H) .build/libmesh.dylib Makefile
 	mkdir -p .build
 	cc -O3 $(WARN) -dynamiclib -Wl,-install_name,@rpath/libmesh-weight-stream.dylib -o $@ mesh-weight-stream.c $(LIBMESH) -lpthread
