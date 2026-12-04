@@ -583,18 +583,27 @@ def solve_unified_page_table(
         MG_OP_HIER_SOFTMAX_REDUCE,
     }
     crossing_dma_roots: set[str] = set()
+    extended_horizon_roots: set[str] = set()
     crossing_op_waves: list[tuple[int, int]] = []  # (op_idx, wave)
     for oi, nd in enumerate(graph.nodes):
         if nd.kind not in _CROSSING_OPS and nd.crossing_spec is None:
             continue
-        if not (nd.kind == MG_OP_ALLREDUCE and len(nd.u) > 4 and int(nd.u[4]) == 1):
+        is_pub_only = (nd.kind == MG_OP_ALLREDUCE and len(nd.u) > 4 and int(nd.u[4]) == 1)
+        is_pairwise = int(nd.attrs.get("crossing_peer_mask", 0)) != 0
+        if not is_pub_only:
             crossing_op_waves.append((oi, op_waves[oi]))
         if nd.kind in (MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_MOE_GROUPED_WCODEC_PUBLISH):
             if nd.outputs and nd.outputs[0] is not None:
-                crossing_dma_roots.add(_root_alias(nd.outputs[0]))
+                rt = _root_alias(nd.outputs[0])
+                crossing_dma_roots.add(rt)
+                if is_pairwise:
+                    extended_horizon_roots.add(rt)
         elif nd.kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_ROUTER_SUBSPACE_ALLREDUCE):
             if nd.inputs and nd.inputs[0] is not None:
-                crossing_dma_roots.add(_root_alias(nd.inputs[0]))
+                rt = _root_alias(nd.inputs[0])
+                crossing_dma_roots.add(rt)
+                if is_pairwise or is_pub_only:
+                    extended_horizon_roots.add(rt)
         elif nd.kind in (MG_OP_EP_RDMA_DISPATCH, MG_OP_EP_RDMA_COMBINE):
             if len(nd.inputs) > 3 and nd.inputs[3] is not None:
                 crossing_dma_roots.add(_root_alias(nd.inputs[3]))
@@ -614,8 +623,15 @@ def solve_unified_page_table(
             continue
         cur_lw = last_w[r]
         cur_lo = last_op[r]
-        next_c = next(((coi, cw) for coi, cw in crossing_op_waves if cw > cur_lw), None)
-        if next_c is not None:
+        need_h = 4 if r in extended_horizon_roots else 1
+        seen_w: list[tuple[int, int]] = []
+        for coi, cw in crossing_op_waves:
+            if cw > cur_lw and (not seen_w or cw > seen_w[-1][1]):
+                seen_w.append((coi, cw))
+                if len(seen_w) >= need_h:
+                    break
+        if len(seen_w) >= need_h:
+            next_c = seen_w[-1]
             last_w[r] = max(cur_lw, next_c[1])
             last_op[r] = max(cur_lo, next_c[0])
         else:

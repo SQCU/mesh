@@ -12493,7 +12493,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
       std::sort(sorted_cw.begin(), sorted_cw.end());
       sorted_cw.erase(std::unique(sorted_cw.begin(), sorted_cw.end()), sorted_cw.end());
       for (size_t ci = 0; ci < nc; ++ci) {
-        const uint32_t horizon = (g->crossings[ci].peer_mask != 0u) ? 3u : 1u;
+        const uint32_t horizon = (g->crossings[ci].peer_mask != 0u || c_first_w[ci] < c_last_w[ci]) ? 4u : 1u;
         auto it = std::upper_bound(sorted_cw.begin(), sorted_cw.end(), c_last_w[ci]);
         for (uint32_t h = 1u; h < horizon && it != sorted_cw.end(); ++h) {
           auto nxt = std::next(it);
