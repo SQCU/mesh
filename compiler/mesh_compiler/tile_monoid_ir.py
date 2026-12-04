@@ -2854,8 +2854,8 @@ def solve_dependent_flow_chunks(
     cut_mult = 1.0 if world_size == 2 else (2.0 if world_size == 4 else float(world_size - 1) / max(1.0, world_size / 2.0))
     # Per-chunk command/doorbell dispatch overhead on GPU
     chunk_oh_us = 6.0 if is_packed_wire else 4.5
-    # Sustained bidirectional RDMA payload throughput is ~72% of raw cable link ceiling
-    bw_b_per_us = max(1.0, float(cut_bw_gbs) * 0.72 * 1e3)
+    # Fabric links already report effective RDMA throughput; apply a 0.88 bidirectional contention factor
+    bw_b_per_us = max(1.0, float(cut_bw_gbs) * 0.88 * 1e3)
 
     best_c = 1
     best_us = float("inf")
