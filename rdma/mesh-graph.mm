@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "mesh-graph.h"
+#include "mesh-fwht-traits.h"
 #include "mesh-simdt.h"
 #include "mesh-simdt-bwd.h"
 #include "mesh-opt.h"
@@ -306,10 +307,12 @@ std::string launch_instantiations() {
 }
 
 std::string build_core_msl() {
-  std::string s = R"MSL(
-#pragma METAL internals : enable
-#include <metal_stdlib>
-using namespace metal;
+  std::string s = std::string(
+      "#pragma METAL internals : enable\n"
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n") +
+      MESH_FWHT_CORE_MSL_BODY +
+      R"MSL(
 
 template <typename T>
 inline void mesh_sys_write(device uchar* p, ulong idx, T v) {
@@ -346,20 +349,7 @@ inline uint mesh_poll_land(const device ulong* W, uint idx, uint want_tag) {
   }
   return 0xffffffffu;
 }
-inline void fwht64_simd_pair(thread float& a, thread float& b, uint lane) {
-  float s = a + b, d = a - b;
-  a = s; b = d;
-  #pragma unroll
-  for (uint mask = 1u; mask <= 16u; mask <<= 1u) {
-    float oa = simd_shuffle_xor(a, mask);
-    float ob = simd_shuffle_xor(b, mask);
-    bool hi = (lane & mask) != 0u;
-    a = hi ? (oa - a) : (a + oa);
-    b = hi ? (ob - b) : (b + ob);
-  }
-  a *= 0.125f;
-  b *= 0.125f;
-}
+// fwht64_simd_pair is provided by canonical rdma/mesh-fwht-traits.h (MESH_FWHT_CORE_MSL_BODY).
 // EP packet layout matches encode_wire_packet: coefficients followed by scale.
 inline void ep_pack_had(device uchar *dst_raw, float a, float b, uint mode, uint lane) {
   coherent(system) device uchar *dst = (coherent(system) device uchar *)dst_raw;
@@ -2953,8 +2943,13 @@ inline void best_reduce(thread float& v, thread uint& at, uint lane, uint sg, ui
 }
 
 std::string build_gemm_msl() {
-  return std::string("#include <metal_stdlib>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n#pragma METAL internals : enable\n") + R"MSL(
-using namespace metal;
+  return std::string(
+      "#include <metal_stdlib>\n"
+      "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+      "#pragma METAL internals : enable\n"
+      "using namespace metal;\n") +
+      MESH_FWHT_CORE_MSL_BODY +
+      R"MSL(
 #define UNROLL_ALL _Pragma("clang loop unroll(full)")
 template <typename T>
 inline void mesh_sys_write(device uchar* p, ulong idx, T v) { ((volatile coherent(system) device T*)p)[idx] = v; }
@@ -3363,26 +3358,7 @@ template [[host_name("gemm_gradw_nax_2_2_1_1_4")]] [[kernel]] void gemm_gradw_na
 template [[host_name("gemm_gradw_nax_2_2_1_1_1")]] [[kernel]] void gemm_gradw_nax<bfloat, 2, 2, 1, 1, 1>(const device bfloat*, const device bfloat*, device float*, const constant BwdParams*, uint, uint3);
 
 // ---- Compressed Streaming Rademacher-FWHT-64 + Native M5 INT8@8 NAX GEMM ----
-// Exact same Rademacher sign mask & FWHT-64 butterfly as sm120_wcodec_gemm.cu / mesh-codec.h!
-inline float rad_sign64_mg(uint idx) {
-  constexpr ulong MASK = 0x965a3c69a5c3695aul;
-  return ((MASK >> (idx & 63u)) & 1ul) ? 1.0f : -1.0f;
-}
-
-inline void fwht64_simd_pair_mg(thread float& a, thread float& b, uint lane) {
-  float s = a + b, d = a - b;
-  a = s; b = d;
-  #pragma unroll
-  for (uint mask = 1u; mask <= 16u; mask <<= 1u) {
-    float oa = simd_shuffle_xor(a, ushort(mask));
-    float ob = simd_shuffle_xor(b, ushort(mask));
-    bool hi = (lane & mask) != 0u;
-    a = hi ? (oa - a) : (a + oa);
-    b = hi ? (ob - b) : (b + ob);
-  }
-  a *= 0.125f;
-  b *= 0.125f;
-}
+// Uses canonical fwht64_rad_sign & fwht64_simd_pair from rdma/mesh-fwht-traits.h!
 
 // Barrier-free 1-simdgroup-per-row fast path (K <= 512, 4 rows/TG, ZERO threadgroup barriers!)
 [[kernel]] void fwht64_pack_i8_sg(
@@ -3404,13 +3380,13 @@ inline void fwht64_simd_pair_mg(thread float& a, thread float& b, uint lane) {
     float a, b;
     if (!trans) {
       const ulong base = ulong(row) * ulong(K) + c0;
-      a = float(src[base]) * rad_sign64_mg(lane * 2u);
-      b = float(src[base + 1u]) * rad_sign64_mg(lane * 2u + 1u);
+      a = float(src[base]) * fwht64_rad_sign(lane * 2u);
+      b = float(src[base + 1u]) * fwht64_rad_sign(lane * 2u + 1u);
     } else {
-      a = float(src[ulong(c0) * ulong(M) + row]) * rad_sign64_mg(lane * 2u);
-      b = float(src[ulong(c0 + 1u) * ulong(M) + row]) * rad_sign64_mg(lane * 2u + 1u);
+      a = float(src[ulong(c0) * ulong(M) + row]) * fwht64_rad_sign(lane * 2u);
+      b = float(src[ulong(c0 + 1u) * ulong(M) + row]) * fwht64_rad_sign(lane * 2u + 1u);
     }
-    fwht64_simd_pair_mg(a, b, lane);
+    fwht64_simd_pair(a, b, lane);
     ra[blk] = a; rb[blk] = b;
     lmax = max(lmax, max(fabs(a), fabs(b)));
   }
@@ -3449,13 +3425,13 @@ inline void fwht64_simd_pair_mg(thread float& a, thread float& b, uint lane) {
       float a, b;
       if (!trans) {
         const ulong base = ulong(row) * ulong(K) + c0;
-        a = float(src[base]) * rad_sign64_mg(lane * 2u);
-        b = float(src[base + 1u]) * rad_sign64_mg(lane * 2u + 1u);
+        a = float(src[base]) * fwht64_rad_sign(lane * 2u);
+        b = float(src[base + 1u]) * fwht64_rad_sign(lane * 2u + 1u);
       } else {
-        a = float(src[ulong(c0) * ulong(M) + row]) * rad_sign64_mg(lane * 2u);
-        b = float(src[ulong(c0 + 1u) * ulong(M) + row]) * rad_sign64_mg(lane * 2u + 1u);
+        a = float(src[ulong(c0) * ulong(M) + row]) * fwht64_rad_sign(lane * 2u);
+        b = float(src[ulong(c0 + 1u) * ulong(M) + row]) * fwht64_rad_sign(lane * 2u + 1u);
       }
-      fwht64_simd_pair_mg(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
       ra[reg_i] = a; rb[reg_i] = b;
       lmax = max(lmax, max(fabs(a), fabs(b)));
     }
@@ -3480,13 +3456,13 @@ inline void fwht64_simd_pair_mg(thread float& a, thread float& b, uint lane) {
       float a, b;
       if (!trans) {
         const ulong base = ulong(row) * ulong(K) + c0;
-        a = float(src[base]) * rad_sign64_mg(lane * 2u);
-        b = float(src[base + 1u]) * rad_sign64_mg(lane * 2u + 1u);
+        a = float(src[base]) * fwht64_rad_sign(lane * 2u);
+        b = float(src[base + 1u]) * fwht64_rad_sign(lane * 2u + 1u);
       } else {
-        a = float(src[ulong(c0) * ulong(M) + row]) * rad_sign64_mg(lane * 2u);
-        b = float(src[ulong(c0 + 1u) * ulong(M) + row]) * rad_sign64_mg(lane * 2u + 1u);
+        a = float(src[ulong(c0) * ulong(M) + row]) * fwht64_rad_sign(lane * 2u);
+        b = float(src[ulong(c0 + 1u) * ulong(M) + row]) * fwht64_rad_sign(lane * 2u + 1u);
       }
-      fwht64_simd_pair_mg(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
       lmax = max(lmax, max(fabs(a), fabs(b)));
     }
     lmax = simd_max(lmax);
@@ -3502,13 +3478,13 @@ inline void fwht64_simd_pair_mg(thread float& a, thread float& b, uint lane) {
       float a, b;
       if (!trans) {
         const ulong base = ulong(row) * ulong(K) + c0;
-        a = float(src[base]) * rad_sign64_mg(lane * 2u);
-        b = float(src[base + 1u]) * rad_sign64_mg(lane * 2u + 1u);
+        a = float(src[base]) * fwht64_rad_sign(lane * 2u);
+        b = float(src[base + 1u]) * fwht64_rad_sign(lane * 2u + 1u);
       } else {
-        a = float(src[ulong(c0) * ulong(M) + row]) * rad_sign64_mg(lane * 2u);
-        b = float(src[ulong(c0 + 1u) * ulong(M) + row]) * rad_sign64_mg(lane * 2u + 1u);
+        a = float(src[ulong(c0) * ulong(M) + row]) * fwht64_rad_sign(lane * 2u);
+        b = float(src[ulong(c0 + 1u) * ulong(M) + row]) * fwht64_rad_sign(lane * 2u + 1u);
       }
-      fwht64_simd_pair_mg(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
       q2[blk * 32u + lane] = char2(
           char(clamp(int(rint(a * inv_s)), -127, 127)),
           char(clamp(int(rint(b * inv_s)), -127, 127)));
@@ -3537,9 +3513,9 @@ inline void fwht64_simd_pair_mg(thread float& a, thread float& b, uint lane) {
   for (uint c = sg; c < 64u; c += 4u) {
     const uint mc = m0 + c;
     if (mc < M) {
-      float a = float(sh[lane * 2u][c]) * rad_sign64_mg(lane * 2u);
-      float b = float(sh[lane * 2u + 1u][c]) * rad_sign64_mg(lane * 2u + 1u);
-      fwht64_simd_pair_mg(a, b, lane);
+      float a = float(sh[lane * 2u][c]) * fwht64_rad_sign(lane * 2u);
+      float b = float(sh[lane * 2u + 1u][c]) * fwht64_rad_sign(lane * 2u + 1u);
+      fwht64_simd_pair(a, b, lane);
       const float cmax = simd_max(max(fabs(a), fabs(b)));
       if (lane == 0u) {
         atomic_fetch_max_explicit(&s_u32[mc], as_type<uint>(cmax), memory_order_relaxed);
@@ -3570,9 +3546,9 @@ inline void fwht64_simd_pair_mg(thread float& a, thread float& b, uint lane) {
   for (uint c = sg; c < 64u; c += 4u) {
     const uint mc = m0 + c;
     if (mc < M) {
-      float a = float(sh[lane * 2u][c]) * rad_sign64_mg(lane * 2u);
-      float b = float(sh[lane * 2u + 1u][c]) * rad_sign64_mg(lane * 2u + 1u);
-      fwht64_simd_pair_mg(a, b, lane);
+      float a = float(sh[lane * 2u][c]) * fwht64_rad_sign(lane * 2u);
+      float b = float(sh[lane * 2u + 1u][c]) * fwht64_rad_sign(lane * 2u + 1u);
+      fwht64_simd_pair(a, b, lane);
       const float amax = max(s_in[mc], 1e-8f);
       const float inv_s = 127.0f / amax;
       device char2* q2 = reinterpret_cast<device char2*>(q_out + ulong(mc) * ulong(K) + ulong(k0));
@@ -14090,21 +14066,27 @@ int mesh_graph_compile(mesh_graph_t *g) {
           const bool slab_ok = (c_needs_tx_slab[ci] && c.src_base_page != MESH_PAGE_NONE);
           const bool is_hier_phase = (nr > 2u && c.peer_mask != 0u && static_cast<uint32_t>(__builtin_popcount(c.peer_mask)) < (nr - 1u));
           // Detect whether a StreamLutCode / ATOM_ZERO WCODEC_LINEAR_PUBLISH op targets this crossing
-          // and pick super-strip count <= 4 bounded by gpu_ring_slots / 4 across the entire graph!
+          // and pick super-strip count <= 4 bounded by gpu_ring_slots / 4 across the entire graph.
+          // Multi-strip direct_gpu_ring streaming is restricted to direct 2-node topologies (nr == 2)
+          // or small hierarchical phases (ppf < 128): on nr > 2 non-clique relays, large crossings
+          // (ppf >= 128) MUST use DB_GATHER Steiner multicast rather than flat static direct chains!
           uint32_t desired_strips = 0u;
-          for (const auto &op : g->ops) {
-            if (op.kind == MG_OP_WCODEC_LINEAR_PUBLISH && op.u[7] == ci) {
-              const MgCodecDesc cd = mg_codec_desc_decode(op.u[3], op.u[6]);
-              if (cd.atom == MG_ATOM_ZERO || cd.atom == MG_ATOM_STREAM_LUT_I8) {
-                const uint32_t op_m = op.u[0];
-                const uint32_t tsz_op = (op_m <= 16u && op.u[2] >= 128u) ? 16u : ((op_m <= 64u && op.u[2] >= 256u) ? 32u : 64u);
-                const uint32_t gx = (op_m + tsz_op - 1u) / tsz_op;
-                for (uint32_t cand : {4u, 2u}) {
-                  if (cand <= gx && (gx % cand) == 0u &&
-                      (c.pages_per_frame % cand) == 0u && ((c.pages_per_frame / cand) % 8u) == 0u &&
-                      (total_ring_pushes + cand) <= max_ring_pushes) {
-                    desired_strips = cand;
-                    break;
+          const bool strip_topo_ok = (nr == 2u) || (is_hier_phase && c.pages_per_frame < 128u);
+          if (strip_topo_ok) {
+            for (const auto &op : g->ops) {
+              if (op.kind == MG_OP_WCODEC_LINEAR_PUBLISH && op.u[7] == ci) {
+                const MgCodecDesc cd = mg_codec_desc_decode(op.u[3], op.u[6]);
+                if (cd.atom == MG_ATOM_ZERO || cd.atom == MG_ATOM_STREAM_LUT_I8) {
+                  const uint32_t op_m = op.u[0];
+                  const uint32_t tsz_op = (op_m <= 16u && op.u[2] >= 128u) ? 16u : ((op_m <= 64u && op.u[2] >= 256u) ? 32u : 64u);
+                  const uint32_t gx = (op_m + tsz_op - 1u) / tsz_op;
+                  for (uint32_t cand : {4u, 2u}) {
+                    if (cand <= gx && (gx % cand) == 0u &&
+                        (c.pages_per_frame % cand) == 0u && ((c.pages_per_frame / cand) % 8u) == 0u &&
+                        (total_ring_pushes + cand) <= max_ring_pushes) {
+                      desired_strips = cand;
+                      break;
+                    }
                   }
                 }
               }
@@ -14112,6 +14094,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
           }
           if (!gather_wire(c.wire_mode) || c.ep_crossing || c.is_argmax || c.ep_reduce ||
               c.prio > 0u || c.pacing_bulk8 > 0u ||
+              (nr > 2u && !is_hier_phase && c.wire_mode == MG_WIRE_GATHER && c.pages_per_frame >= 128u) ||
               (desired_strips == 0u && !is_hier_phase && c.wire_mode == MG_WIRE_GATHER && c.pages_per_frame >= 512u) ||
               (!zc_ok && !slab_ok)) continue;
           bool all_ok = true;
