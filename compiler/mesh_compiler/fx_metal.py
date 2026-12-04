@@ -7595,8 +7595,10 @@ def _emit_compiled_metal_from_ir(
                 and int(_n.u[3]) == 0
                 and int(_n.u[4]) == 0
                 and _n.crossing_spec is not None
-                and len(_n.inputs) == 1 and _n.inputs[0] is not None
-                and len(_n.outputs) == 1 and _n.outputs[0] is not None
+                and len(_n.inputs) >= 1 and _n.inputs[0] is not None
+                and all(_xi is None for _xi in _n.inputs[1:])
+                and len(_n.outputs) >= 1 and _n.outputs[0] is not None
+                and all(_xo is None for _xo in _n.outputs[1:])
             ):
                 _xnm = _n.inputs[0]
                 _ynm = _n.outputs[0]
@@ -7667,8 +7669,8 @@ def _emit_compiled_metal_from_ir(
             _c1_insert_after.setdefault(_max_prod, []).append(IRNode(
                 MG_OP_ALLREDUCE,
                 _dt_k,
-                inputs=[_tx_cat_nm],
-                outputs=[_yo_cat_nm],
+                inputs=[_tx_cat_nm, None, None, None],
+                outputs=[_yo_cat_nm, None],
                 u=[0, _tot_rows, _dim_k, 0, 0, 0, 0, 0],
                 f=list(_first_nd.f),
                 crossing_spec=(_tot_rows * _dim_k, _esz_k, _wm_k, 0),
