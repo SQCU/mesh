@@ -7408,7 +7408,7 @@ def _emit_compiled_metal_from_ir(
     _tp4_fab = ir_graph.metadata.get("resolved_fabric")
     if (
         world_size == 4
-        and os.environ.get("MESH_TP4_HIER", "1") != "0"
+        and os.environ.get("MESH_TP4_HIER", "0") == "1"
         and _tp4_fab is not None
         and len(ir_graph.metadata.get("fabric_participants", ())) == 4
     ):
