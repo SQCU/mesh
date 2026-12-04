@@ -2787,8 +2787,9 @@ def solve_fabric_rank_permutation(
     if n == 2:
         a, b = p_nodes[0], p_nodes[1]
         bw = direct_bw.get((a, b), 0.0)
-        for rn in relays:
-            bw += min(direct_bw.get((a, rn), 0.0), direct_bw.get((rn, b), 0.0))
+        if bw <= 0.0:
+            for rn in relays:
+                bw += min(direct_bw.get((a, rn), 0.0), direct_bw.get((rn, b), 0.0))
         return (0, 1), max(1.0, bw)
 
     if n == 4:
@@ -2834,8 +2835,8 @@ def solve_dependent_flow_chunks(
     wire_ratio: float,
     is_packed_wire: bool,
     cut_bw_gbs: float,
-    hop_latency_us: float = 15.0,
-    peak_tops: float = 184.4,
+    hop_latency_us: float = 7.0,
+    peak_tops: float = 165.0,
 ) -> int:
     """Algebraic joint compute+comm dependent-flow chunk solver.
 
@@ -2844,16 +2845,17 @@ def solve_dependent_flow_chunks(
         64x64 at 128 rows, ks4_32x32 at 64 rows) + 1-pass quant_row_i8 DRAM cost.
       - Network cost per chunk models exact cut traffic (Steiner multicast factor on TP4,
         direct link on TP2) + per-crossing kernel launch/doorbell overhead.
-      - Systolic layer makespan = max(C * gemm_c, C * wire_c) + tail(gemm_c, wire_c) + C * oh_c.
+      - Systolic layer makespan = C * max(gemm_c, wire_c) + min(gemm_c, wire_c) + C * oh_c.
     """
     if world_size <= 1 or rows < 256:
         return 1
 
-    # Steiner multicast cut amplification: TP2 sends 1x per rank; TP4 sends ~1.6x across min-cut
-    cut_mult = 1.0 if world_size == 2 else (1.65 if world_size == 4 else float(world_size - 1) / max(1.0, world_size / 2.0))
-    # Packed codecs pay extra pack/unpack kernel launch overhead per chunk (~12 us vs ~4 us zero-copy gather)
-    chunk_oh_us = 13.5 if is_packed_wire else 4.5
-    bw_b_per_us = max(1.0, float(cut_bw_gbs) * 1e3)
+    # Steiner multicast cut amplification: TP2 sends 1x per rank; TP4 sends ~2.0x across the asymmetric min-cut
+    cut_mult = 1.0 if world_size == 2 else (2.0 if world_size == 4 else float(world_size - 1) / max(1.0, world_size / 2.0))
+    # Per-chunk command/doorbell dispatch overhead on GPU
+    chunk_oh_us = 6.0 if is_packed_wire else 4.5
+    # Sustained bidirectional RDMA payload throughput is ~72% of raw cable link ceiling
+    bw_b_per_us = max(1.0, float(cut_bw_gbs) * 0.72 * 1e3)
 
     best_c = 1
     best_us = float("inf")
@@ -2863,31 +2865,32 @@ def solve_dependent_flow_chunks(
         mc = rows // cand_c
         if cand_c > 1 and (mc < 64 or ((mc * cols * 2) % 4096) != 0):
             continue
-        # NAX tile efficiency curve matching live M5 Ultra silicon (128x64 saturates >= 256 rows)
+        # NAX tile efficiency curve matching live M5 Ultra silicon (128x64 saturates >= 512 rows)
         if mc >= 512:
             eff = 0.96
         elif mc >= 256:
-            eff = 0.91
+            eff = 0.86
         elif mc >= 128:
-            eff = 0.78
+            eff = 0.80
         else:
-            eff = 0.56
+            eff = 0.54
         flops_c = 2.0 * mc * cols * cols
         gemm_c_us = max(22.0, (flops_c / (peak_tops * eff * 1e12)) * 1e6)
         pack_c_us = max(3.5, (mc * cols * 3.0) / (650.0 * 1e3))
         wire_bytes_c = mc * cols * float(wire_ratio)
-        # Packed wire also pays codec encode/decode time (~0.56-0.81 B/el over coherent(system) L2/SLC)
-        codec_c_us = (wire_bytes_c / (45.0 * 1e3) + 6.0) if is_packed_wire else 0.0
-        wire_c_us = (wire_bytes_c * cut_mult) / bw_b_per_us + hop_latency_us + codec_c_us
+        # Separate GPU-queue time vs async NIC-queue time:
+        # Packed wire executes pack + coherent(system) L2/SLC unpack kernels on the GPU queue (~10 us/chunk barrier+codec),
+        # while RDMA pages fly asynchronously on the TB5 NIC queue.
+        codec_gpu_c_us = (wire_bytes_c / (55.0 * 1e3) + 10.0) if is_packed_wire else 0.0
+        gpu_c_us = gemm_c_us + pack_c_us + codec_gpu_c_us + (chunk_oh_us if cand_c > 1 else 0.0)
+        nic_c_us = (wire_bytes_c * cut_mult) / bw_b_per_us + hop_latency_us
 
         if cand_c == 1:
-            layer_us = gemm_c_us + pack_c_us + wire_c_us
+            layer_us = gpu_c_us + nic_c_us
         else:
-            # Exact intra-layer double-buffered systolic pipeline makespan:
-            #   T(C) = gemm_c + (C - 1) * max(gemm_c, wire_c) + wire_c = C * max(g, w) + min(g, w)
-            step_us = max(gemm_c_us, wire_c_us) + 0.35 * pack_c_us + chunk_oh_us
-            tail_us = min(gemm_c_us, wire_c_us)
-            layer_us = cand_c * step_us + tail_us
+            # Exact intra-layer GPU||NIC systolic pipeline makespan:
+            #   T(C) = gpu_c + (C - 1) * max(gpu_c, nic_c) + nic_c = C * max(gpu_c, nic_c) + min(gpu_c, nic_c)
+            layer_us = cand_c * max(gpu_c_us, nic_c_us) + min(gpu_c_us, nic_c_us)
         if layer_us < best_us:
             best_us = layer_us
             best_c = cand_c
