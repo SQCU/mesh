@@ -1244,8 +1244,75 @@ def check_vreg_and_zero_numpy_oracle(*, repo_root: Path | None = None) -> Oracle
     )
 
 
+def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
+    """Suite 7: Multi-ISA LP/DP polytope closure & zero-heuristic EMITTERS table check."""
+    t0 = time.perf_counter()
+    from .contract_ir import MixedTensorDomain, TensorAtom, TensorContract
+    from .hardware_model import M5_MAX_NODE, RTX_5090_NODE
+    from .solver_dispatch import EMITTERS, solve_and_lower
+    from .tile_monoid_ir import (
+        LoweringISA,
+        lift_affine_scan_to_tile_ir,
+        lift_contract_to_tile_ir,
+        pass_select_pareto_tile_plans,
+    )
+
+    checks = 0
+    assert set(EMITTERS.keys()) == set(LoweringISA), "EMITTERS table missing LoweringISA member"
+    checks += 1
+
+    def _gemm(m: int) -> Any:
+        return lift_contract_to_tile_ir(
+            TensorContract(
+                a_shape=(m, 4096), b_shape=(4096, 4096), out_shape=(m, 4096),
+                batch_dims=(), batch_strides_a=(), batch_strides_b=(), batch_strides_o=(),
+                M=m, N=4096, K=4096,
+                stride_a_m=4096, stride_a_k=1, stride_b_k=1, stride_b_n=4096, stride_o_m=4096, stride_o_n=1,
+                trans_a=False, trans_b=True,
+                a_domain=MixedTensorDomain.uniform(4096, TensorAtom.BF16),
+                b_domain=MixedTensorDomain.uniform(4096, TensorAtom.BF16),
+            )
+        )
+
+    expected_plans = (
+        (_gemm(2048), M5_MAX_NODE, LoweringISA.APPLE_AIR_NAX_FULLK, 1),
+        (_gemm(64), M5_MAX_NODE, LoweringISA.APPLE_AIR_NAX_KS4, 4),
+        (_gemm(64), RTX_5090_NODE, LoweringISA.SM120_TC_JIT_SPLITK, None),
+        (_gemm(4096), RTX_5090_NODE, LoweringISA.SM120_TC_JIT_UNSPLIT, 1),
+        (lift_affine_scan_to_tile_ir(16, 2048, 256, is_block_scalar_gain=False), M5_MAX_NODE, LoweringISA.APPLE_AIR_C2_CHUNKED, None),
+        (lift_affine_scan_to_tile_ir(32, 2048, 256, is_block_scalar_gain=False), RTX_5090_NODE, LoweringISA.SM120_C2_CHUNKED, None),
+        (lift_affine_scan_to_tile_ir(128, 512, 4096, is_block_scalar_gain=False), RTX_5090_NODE, LoweringISA.SM120_SIMT_JIT, 1),
+    )
+    for prog, node, want_isa, want_sk in expected_plans:
+        plan = pass_select_pareto_tile_plans(prog, node).selected_plan
+        assert plan is not None, f"No plan for {prog.name} on {node.sku_id}"
+        assert plan.lowering_isa is want_isa, (
+            f"Solver regression on {node.sku_id} {prog.name}: got {plan.lowering_isa}, expected {want_isa}"
+        )
+        if want_sk is not None:
+            assert plan.split_factor == want_sk
+        else:
+            assert plan.split_factor > 1
+        checks += 1
+
+    # End-to-end solve_and_lower verification on SM120 Split-K & Chunked C2 (no GPU required)
+    art_sk = solve_and_lower(_gemm(64), RTX_5090_NODE)
+    assert art_sk.isa is LoweringISA.SM120_TC_JIT_SPLITK and art_sk.stage_count == 2 and len(art_sk.launch_contracts) == 2
+    art_c2 = solve_and_lower(lift_affine_scan_to_tile_ir(32, 2048, 256, is_block_scalar_gain=False), RTX_5090_NODE)
+    assert art_c2.isa is LoweringISA.SM120_C2_CHUNKED and art_c2.stage_count == 2 and len(art_c2.launch_contracts) == 2
+    checks += 2
+
+    return OracleSuiteResult(
+        name="7_multi_isa_solver_dispatch",
+        ok=True,
+        checks=checks,
+        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        detail=f"{len(EMITTERS)} LoweringISAs total + {checks - 1} multi-ISA dispatch & lowering checks",
+    )
+
+
 def run_ir_oracle(*, repo_root: Path | None = None) -> OracleReport:
-    """Execute all 6 pre-silicon IR & equational law oracle suites."""
+    """Execute all 7 pre-silicon IR & equational law oracle suites."""
     t0 = time.perf_counter()
     results = (
         check_abi_oracle(repo_root=repo_root),
@@ -1254,6 +1321,7 @@ def run_ir_oracle(*, repo_root: Path | None = None) -> OracleReport:
         check_adjoint_and_vjp_oracle(),
         check_layout_morphism_oracle(),
         check_vreg_and_zero_numpy_oracle(repo_root=repo_root),
+        check_multi_isa_solver_dispatch_oracle(),
     )
     total_ms = (time.perf_counter() - t0) * 1000.0
     return OracleReport(

@@ -2443,6 +2443,172 @@ def _emit_split_c2_affine_scan_kernels(
     return stage1, stage2
 
 
+def _emit_zero_scratch_c2_affine_scan_kernels(
+    prog: TileMonoidProgram,
+    splits: int,
+    ep_ops: tuple[EpilogueOp, ...],
+    base_kname: str,
+) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
+    """Emit zero-scratch 2-stage chunked associative ``C2_AFFINE_SCAN`` kernels.
+
+    Stage 1 scans each chunk in registers, writes only the tiny ``[B, SPLITS, D]``
+    ``(chunk_a, chunk_b)`` monoid summary (L2-resident, zero ``[B, L, D]`` scratch),
+    and emits ``Y_out`` directly for the boundary chunk whose incoming carry is 0.
+    Stage 2 computes each chunk's exact incoming carry in registers and streams
+    ``Y_out`` directly with any fused scalar epilogue.
+    """
+    direction, is_scalar_gain, fp_contract, b_bf16, o_bf16 = _extract_affine_scan_attrs(prog)
+    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
+    ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
+        "out_val", scalar_eps, col_expr="d", out_idx_expr="idx", res_is_bf16=o_bf16, indent="        "
+    )
+    b_ty, o_ty = _c_elem_type(b_bf16), _c_elem_type(o_bf16)
+    s1_name = _sanitize_ident(f"{base_kname}_z1_summary")
+    s2_name = _sanitize_ident(f"{base_kname}_z2_apply")
+
+    is_fwd = direction == "forward"
+    first_sp = "0" if is_fwd else "(SPLITS - 1)"
+    t_loop = "for (int32_t t = t_start; t < t_end; ++t)" if is_fwd else "for (int32_t t = t_end - 1; t >= t_start; --t)"
+    first_cond = "(t == 0)" if is_fwd else "(t == L - 1)"
+    a_expr = _affine_a_load_expr(direction, is_scalar_gain)
+    carry_loop = "for (int32_t k = 0; k < sp; ++k)" if is_fwd else "for (int32_t k = SPLITS - 1; k > sp; --k)"
+
+    chunk_coord = [
+        f"    constexpr int32_t SPLITS = {splits};",
+        "    const int32_t d = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);",
+        "    const int32_t sp = static_cast<int32_t>(blockIdx.y);",
+        "    const int32_t b = static_cast<int32_t>(blockIdx.z);",
+        "    if (b >= batch || sp >= SPLITS || d >= D || L <= 0) return;",
+        "    const int32_t chunk = (L + SPLITS - 1) / SPLITS;",
+        "    const int32_t t_start = sp * chunk;",
+        "    const int32_t t_end = (t_start + chunk < L) ? (t_start + chunk) : L;",
+        "    if (t_start >= L) return;",
+    ]
+
+    s1_params: list[tuple[str, str, str]] = [
+        ("const float* __restrict__ A_decay", "A_decay", "ptr"),
+        (f"const {b_ty}* __restrict__ B_input", "B_input", "ptr"),
+        ("float* __restrict__ chunk_a", "chunk_a", "ptr"),
+        ("float* __restrict__ chunk_b", "chunk_b", "ptr"),
+        (f"{o_ty}* __restrict__ Y_out", "Y_out", "ptr"),
+        ("int32_t batch", "batch", "i32"),
+        ("int32_t L", "L", "i32"),
+        ("int32_t D", "D", "i32"),
+        *ep_params,
+    ]
+    s1_sig = ",\n    ".join(p[0] for p in s1_params)
+    s1_body = [
+        f'extern "C" __global__ void {s1_name}(',
+        f"    {s1_sig}) {{",
+        *chunk_coord,
+        "    float prod_a = 1.0f, loc_s = 0.0f;",
+        f"    const bool is_first_chunk = (sp == {first_sp});",
+        f"    {t_loop} {{",
+        "        const int64_t idx = (static_cast<int64_t>(b) * L + t) * D + d;",
+        f"        const float bv = {_load_expr('B_input[idx]', b_bf16)};",
+        f"        const float av = {first_cond} ? 0.0f : {a_expr};",
+        "        prod_a *= av;",
+        f"        loc_s = {_fma_expr('av', 'loc_s', 'bv', fp_contract)};",
+        "        if (is_first_chunk) {",
+        "            float out_val = loc_s;",
+        *[f"    {st}" for st in ep_stmts],
+        f"            Y_out[idx] = {_store_expr('out_val', o_bf16)};",
+        "        }",
+        "    }",
+        "    const int64_t c_idx = (static_cast<int64_t>(b) * SPLITS + sp) * D + d;",
+        "    chunk_a[c_idx] = prod_a;",
+        "    chunk_b[c_idx] = loc_s;",
+        "}",
+    ]
+
+    s2_params: list[tuple[str, str, str]] = [
+        ("const float* __restrict__ A_decay", "A_decay", "ptr"),
+        (f"const {b_ty}* __restrict__ B_input", "B_input", "ptr"),
+        ("const float* __restrict__ chunk_a", "chunk_a", "ptr"),
+        ("const float* __restrict__ chunk_b", "chunk_b", "ptr"),
+        (f"{o_ty}* __restrict__ Y_out", "Y_out", "ptr"),
+        ("int32_t batch", "batch", "i32"),
+        ("int32_t L", "L", "i32"),
+        ("int32_t D", "D", "i32"),
+        *ep_params,
+    ]
+    s2_sig = ",\n    ".join(p[0] for p in s2_params)
+    s2_body = [
+        f'extern "C" __global__ void {s2_name}(',
+        f"    {s2_sig}) {{",
+        *chunk_coord,
+        f"    if (sp == {first_sp}) return;",
+        "    float carry = 0.0f;",
+        f"    {carry_loop} {{",
+        "        const int64_t ck = (static_cast<int64_t>(b) * SPLITS + k) * D + d;",
+        f"        carry = {_fma_expr('chunk_a[ck]', 'carry', 'chunk_b[ck]', fp_contract)};",
+        "    }",
+        "    float state = carry;",
+        f"    {t_loop} {{",
+        "        const int64_t idx = (static_cast<int64_t>(b) * L + t) * D + d;",
+        f"        const float bv = {_load_expr('B_input[idx]', b_bf16)};",
+        f"        const float av = {first_cond} ? 0.0f : {a_expr};",
+        f"        state = {_fma_expr('av', 'state', 'bv', fp_contract)};",
+        "        float out_val = state;",
+        *ep_stmts,
+        f"        Y_out[idx] = {_store_expr('out_val', o_bf16)};",
+        "    }",
+        "}",
+    ]
+
+    gain_tag = "scalar" if is_scalar_gain else "diag"
+    base_feats = [f"c2_affine_scan:{direction}:{gain_tag}", f"splits={splits}", "zero_scratch_chunked"]
+    helpers = [_NVRTC_TYPE_PRELUDE, *([_BF16_HELPERS] if (b_bf16 or o_bf16) else [])]
+    stage1 = _build_jit_source(
+        kernel_name=s1_name,
+        helpers=helpers,
+        body_lines=s1_body,
+        program_kind=f"{prog.kind}_chunked_s1",
+        monoid_kind="affine_scan",
+        epilogue_ops=ep_ops,
+        params=s1_params,
+        default_block=(128, 1, 1),
+        smem_bytes=0,
+        features=[*base_feats, "stage1:zero_scratch_summary", *ep_feats],
+    )
+    stage2 = _build_jit_source(
+        kernel_name=s2_name,
+        helpers=helpers,
+        body_lines=s2_body,
+        program_kind=f"{prog.kind}_chunked_s2",
+        monoid_kind="affine_scan",
+        epilogue_ops=ep_ops,
+        params=s2_params,
+        default_block=(128, 1, 1),
+        smem_bytes=0,
+        features=[*base_feats, "stage2:zero_scratch_prefix_apply", *ep_feats],
+    )
+    return stage1, stage2
+
+
+def lower_chunked_c2_affine_scan_to_sm120_cuda(
+    prog: TileMonoidProgram,
+    *,
+    splits: int = 16,
+    epilogue_ops: Sequence[Any] = (),
+    kernel_name: str | None = None,
+) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
+    """Lower a ``C2_AFFINE_SCAN`` program into a zero-scratch 2-stage chunked prefix scan."""
+    eff_splits = int(splits)
+    if eff_splits < 2:
+        raise ValueError(f"splits must be >= 2 for chunked C2 affine scan, got {eff_splits}")
+    type_check_program(prog)
+    mon_kind = str(prog.fold.monoid.combine_kind)
+    if mon_kind != "affine_scan":
+        raise ValueError(f"Expected affine_scan monoid, got {mon_kind!r}")
+    eff_eps = normalize_epilogue_ops(epilogue_ops)
+    ep_tag = "_".join(op.kind for op in eff_eps) if eff_eps else "id"
+    base_kname = _sanitize_ident(
+        kernel_name or f"sm120_jit_c2_chunked_{prog.name}_sp{eff_splits}_{ep_tag}"
+    )
+    return _emit_zero_scratch_c2_affine_scan_kernels(prog, eff_splits, eff_eps, base_kname)
+
+
 def lower_split_reduction_to_sm120_cuda(
     prog: TileMonoidProgram,
     *,
@@ -2539,6 +2705,7 @@ __all__ = [
     "Sm120JitKernelSource",
     "TransferNode",
     "get_default_sm120_jit_cache",
+    "lower_chunked_c2_affine_scan_to_sm120_cuda",
     "lower_split_reduction_to_sm120_cuda",
     "lower_tile_monoid_to_sm120_cuda",
     "normalize_epilogue_ops",

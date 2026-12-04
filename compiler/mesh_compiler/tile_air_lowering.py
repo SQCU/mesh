@@ -3719,6 +3719,223 @@ def compile_tile_monoid_air_metallib(
     return blob, [replace(r, metallib_bytes=nbytes) for r in raw_reports]
 
 
+def _lower_chunked_c2_affine_scan_air_pair(
+    prog: TileMonoidProgram,
+    splits: int,
+    base_kernel_name: str,
+    plan: _FusedEpiloguePlan,
+) -> tuple[tuple[AirKernelSpec, str], tuple[AirKernelSpec, str]]:
+    """Zero-scratch 2-stage chunked associative C2 affine scan in Metal 4 AIR.
+
+    Grid: ``(ceil(D / 32), splits, B)``, threadgroup ``(32, 1, 1)``, zero TGEMM SRAM.
+    Stage 1 scans each chunk in registers, writes ``[B, splits, D]`` ``(chunk_a, chunk_b)``,
+    and writes ``Y`` directly for the boundary chunk (``sp == 0`` fwd / ``splits-1`` rev).
+    Stage 2 skips the boundary chunk, computes exact ``carry`` from ``(chunk_a, chunk_b)``,
+    and streams ``Y`` directly.
+    """
+    meta, ep_params = dict(prog.metadata), dict(prog.epilogue.params)
+    _, maps = _find_nodes(prog.fold)
+    map_params = dict(maps[0].params) if maps else {}
+
+    B, L, D = int(prog.batch), int(prog.fold.domain_extent), int(prog.n)
+    S = int(splits)
+    chunk = (L + S - 1) // S
+    is_scalar = bool(prog.monoid.is_block_scalar_gain)
+    is_rev = str(meta.get("scan_direction", ep_params.get("direction", map_params.get("direction", "forward")))) != "forward"
+    first_sp = (S - 1) if is_rev else 0
+
+    a_atom = prog.inputs[0].primary_atom if len(prog.inputs) >= 1 else TensorAtom.FP32
+    b_atom = prog.inputs[1].primary_atom if len(prog.inputs) >= 2 else TensorAtom.BF16
+    y_atom = _out_atom(prog, b_atom)
+
+    common_args: tuple[tuple[str, str, str], ...] = (
+        ("buf_r", _atom_llvm_ty(a_atom)[1], "A"),
+        ("buf_r", _atom_llvm_ty(b_atom)[1], "B"),
+        ("buf_w", "float", "CA"),
+        ("buf_w", "float", "CB"),
+        ("buf_w", _atom_llvm_ty(y_atom)[1], "Y"),
+        ("lane", "", "lane"),
+        ("group_u3", "", "group"),
+    )
+    s2_args: tuple[tuple[str, str, str], ...] = (
+        ("buf_r", _atom_llvm_ty(a_atom)[1], "A"),
+        ("buf_r", _atom_llvm_ty(b_atom)[1], "B"),
+        ("buf_r", "float", "CA"),
+        ("buf_r", "float", "CB"),
+        ("buf_w", _atom_llvm_ty(y_atom)[1], "Y"),
+        ("lane", "", "lane"),
+        ("group_u3", "", "group"),
+    )
+
+    def _emit_step_a_and_b(
+        em: _AirFuncEmitter,
+        a_b_base: str,
+        b_b_base: str,
+        d64: str,
+        t_v: str,
+        pfx: str,
+    ) -> tuple[str, str, str]:
+        t64 = em.zext32(t_v, f"{pfx}_t64")
+        if is_rev:
+            is_first = em.i32_cmp("eq", t_v, L - 1, f"{pfx}_isf")
+            a_t64 = em.zext32(em.i32_sel(is_first, L - 1, em.i32_add(t_v, 1, f"{pfx}_tp1"), f"{pfx}_at"), f"{pfx}_at64")
+        else:
+            is_first = em.i32_cmp("eq", t_v, 0, f"{pfx}_isf")
+            a_t64 = t64
+        if is_scalar:
+            av_raw = em.load_elem_f32("%A", em.i64_add(a_b_base, a_t64, f"{pfx}_ai"), a_atom, f"{pfx}_ar")
+        else:
+            a_row = em.i64_add(a_b_base, em.i64_mul(a_t64, D, f"{pfx}_ao"), f"{pfx}_arb")
+            av_raw = em.load_elem_f32("%A", em.i64_add(a_row, d64, f"{pfx}_ai"), a_atom, f"{pfx}_ar")
+        av = em.f32_sel(is_first, _F32_ZERO, av_raw, f"{pfx}_av")
+        bd_idx = em.i64_add(em.i64_add(b_b_base, em.i64_mul(t64, D, f"{pfx}_bo"), f"{pfx}_brb"), d64, f"{pfx}_bi")
+        bv = em.load_elem_f32("%B", bd_idx, b_atom, f"{pfx}_bv")
+        return av, bv, bd_idx
+
+    # ---- Stage 1: zero-scratch register summary + direct write for boundary chunk ----
+    s1_name = _sanitize_ident(f"{base_kernel_name}_z1_summary")
+    em1 = _AirFuncEmitter(s1_name)
+    ret1 = em1.extract_group_and_guard(3, (("d_blk", None), ("sp_idx", S), ("b_idx", B)), do_pfx="s1")
+    em1.emit("  %d_base = shl nuw i32 %d_blk, 5")
+    em1.emit("  %d_idx = add nuw i32 %d_base, %lane")
+    d_ok1 = em1.i32_cmp("ult", "%d_idx", D, "s1_dok")
+
+    def _s1_body() -> None:
+        d64 = em1.zext32("%d_idx", "s1_d64")
+        t_start = em1.i32_mul("%sp_idx", chunk, "s1_ts")
+        ts_ok = em1.i32_cmp("ult", t_start, L, "s1_tsok")
+
+        def _s1_run() -> None:
+            t_end_raw = em1.i32_add(t_start, chunk, "s1_ter")
+            te_lt = em1.i32_cmp("ult", t_end_raw, L, "s1_telt")
+            t_end = em1.i32_sel(te_lt, t_end_raw, L, "s1_te")
+            n_steps = em1.i32_sub(t_end, t_start, "s1_ns")
+            a_b_base = em1.linear_offset_i64([("%b_idx", L * (1 if is_scalar else D))], "s1_ab")
+            b_b_base = em1.linear_offset_i64([("%b_idx", L * D)], "s1_bb")
+            is_first_chk = em1.i32_cmp("eq", "%sp_idx", first_sp, "s1_ifc")
+
+            def _s1_step(step_phi: str, c: tuple[str, ...]) -> tuple[str, str]:
+                t_v = em1.i32_sub(em1.i32_sub(t_end, 1, "s1_tm1"), step_phi, "s1_tv") if is_rev else em1.i32_add(t_start, step_phi, "s1_tv")
+                av, bv, bd_idx = _emit_step_a_and_b(em1, a_b_base, b_b_base, d64, t_v, "s1")
+                pa_n = em1.f32_mul(c[0], av, "s1_pan")
+                ls_n = em1.f32_add(em1.f32_mul(av, c[1], "s1_ah"), bv, "s1_lsn")
+                em1.emit_if(
+                    is_first_chk,
+                    lambda: em1.store_elem_f32("%Y", bd_idx, _emit_fused_epilogue_f32(em1, ls_n, plan, pfx="s1_ep"), y_atom, "s1_st"),
+                    pfx="s1_wy",
+                )
+                return pa_n, ls_n
+
+            pa_fin, ls_fin = em1.emit_for_loop(
+                0, n_steps, 1, _s1_step,
+                carried=(("pa", "float", _F32_ONE), ("ls", "float", _F32_ZERO)),
+                pfx="s1_lp",
+            )
+            c_base = em1.linear_offset_i64([("%b_idx", S * D), ("%sp_idx", D)], "s1_cb")
+            c_idx = em1.i64_add(c_base, d64, "s1_ci")
+            em1.store_elem_f32("%CA", c_idx, pa_fin, TensorAtom.FP32, "s1_sca")
+            em1.store_elem_f32("%CB", c_idx, ls_fin, TensorAtom.FP32, "s1_scb")
+
+        em1.emit_if(ts_ok, _s1_run, pfx="s1_tsg")
+
+    em1.emit_if(d_ok1, _s1_body, pfx="s1_dg", done_lbl=ret1)
+    k1 = em1.finish_kernel(common_args, ret1)
+
+    # ---- Stage 2: carry combine in registers + stream final Y ----
+    s2_name = _sanitize_ident(f"{base_kernel_name}_z2_apply")
+    em2 = _AirFuncEmitter(s2_name)
+    ret2 = em2.extract_group_and_guard(3, (("d_blk", None), ("sp_idx", S), ("b_idx", B)), do_pfx="s2")
+    em2.emit("  %d_base = shl nuw i32 %d_blk, 5")
+    em2.emit("  %d_idx = add nuw i32 %d_base, %lane")
+    d_ok2 = em2.i32_cmp("ult", "%d_idx", D, "s2_dok")
+    not_first = em2.i32_cmp("ne", "%sp_idx", first_sp, "s2_nf")
+    run_ok2 = em2.op("s2_ok", f"and i1 {d_ok2}, {not_first}")
+
+    def _s2_body() -> None:
+        d64 = em2.zext32("%d_idx", "s2_d64")
+        t_start = em2.i32_mul("%sp_idx", chunk, "s2_ts")
+        ts_ok = em2.i32_cmp("ult", t_start, L, "s2_tsok")
+
+        def _s2_run() -> None:
+            t_end_raw = em2.i32_add(t_start, chunk, "s2_ter")
+            te_lt = em2.i32_cmp("ult", t_end_raw, L, "s2_telt")
+            t_end = em2.i32_sel(te_lt, t_end_raw, L, "s2_te")
+            n_steps = em2.i32_sub(t_end, t_start, "s2_ns")
+            c_b_base = em2.linear_offset_i64([("%b_idx", S * D)], "s2_cb")
+            n_carry = em2.i32_sub(S - 1, "%sp_idx", "s2_nc") if is_rev else "%sp_idx"
+
+            def _carry_step(k_phi: str, c: tuple[str, ...]) -> tuple[str]:
+                k_sp = em2.i32_sub(S - 1, k_phi, "s2_ksp") if is_rev else k_phi
+                ck = em2.i64_add(em2.i64_add(c_b_base, em2.i64_mul(em2.zext32(k_sp, "s2_k64"), D, "s2_ko"), "s2_kr"), d64, "s2_ci")
+                ca_v = em2.load_elem_f32("%CA", ck, TensorAtom.FP32, "s2_ca")
+                cb_v = em2.load_elem_f32("%CB", ck, TensorAtom.FP32, "s2_cbv")
+                return (em2.f32_add(em2.f32_mul(ca_v, c[0], "s2_cam"), cb_v, "s2_cn"),)
+
+            (carry_val,) = em2.emit_for_loop(0, n_carry, 1, _carry_step, carried=(("cy", "float", _F32_ZERO),), pfx="s2_cy")
+            a_b_base = em2.linear_offset_i64([("%b_idx", L * (1 if is_scalar else D))], "s2_ab")
+            b_b_base = em2.linear_offset_i64([("%b_idx", L * D)], "s2_bb")
+
+            def _s2_step(step_phi: str, c: tuple[str, ...]) -> tuple[str]:
+                t_v = em2.i32_sub(em2.i32_sub(t_end, 1, "s2_tm1"), step_phi, "s2_tv") if is_rev else em2.i32_add(t_start, step_phi, "s2_tv")
+                av, bv, bd_idx = _emit_step_a_and_b(em2, a_b_base, b_b_base, d64, t_v, "s2")
+                st_n = em2.f32_add(em2.f32_mul(av, c[0], "s2_ah"), bv, "s2_stn")
+                em2.store_elem_f32("%Y", bd_idx, _emit_fused_epilogue_f32(em2, st_n, plan, pfx="s2_ep"), y_atom, "s2_st")
+                return (st_n,)
+
+            em2.emit_for_loop(0, n_steps, 1, _s2_step, carried=(("st", "float", carry_val),), pfx="s2_lp")
+
+        em2.emit_if(ts_ok, _s2_run, pfx="s2_tsg")
+
+    em2.emit_if(run_ok2, _s2_body, pfx="s2_dg", done_lbl=ret2)
+    k2 = em2.finish_kernel(s2_args, ret2)
+    return k1, k2
+
+
+def compile_chunked_c2_affine_scan_air_metallib(
+    prog: TileMonoidProgram,
+    *,
+    splits: int = 16,
+    kernel_prefix: str | None = None,
+    epilogue_expr: TileOpExpr | None = None,
+    cap: AirCapability | None = None,
+    validate: bool = True,
+) -> tuple[bytes, list[TileAirLoweringReport]]:
+    """Compile a zero-scratch 2-stage chunked associative C2 affine scan into ONE validated ``.metallib``."""
+    type_check_program(prog)
+    eff_splits = int(splits)
+    if eff_splits < 2:
+        raise ValueError(f"splits must be >= 2 for chunked C2 AIR scan, got {eff_splits}")
+    if prog.monoid.combine_kind != "affine_scan":
+        raise ValueError(f"Expected affine_scan monoid, got {prog.monoid.combine_kind!r}")
+    c = cap if cap is not None else resolve_air_capability()
+    pfx = _sanitize_ident(kernel_prefix or f"air_tm_c2_chunked_{prog.name}_sp{eff_splits}")
+    plan = _extract_epilogue_plan(prog, epilogue_expr)
+    (sp1, ir1), (sp2, ir2) = _lower_chunked_c2_affine_scan_air_pair(prog, eff_splits, pfx, plan)
+    mb = AirModuleBuilder(c, module_name="mesh_tile_monoid_c2_chunked_air")
+    mb._register(sp1, ir1)
+    mb._register(sp2, ir2)
+    mlib = compile_air_metallib(mb.build_ir(), c, validate=validate)
+    nbytes = len(mlib)
+    reps: list[TileAirLoweringReport] = []
+    for stage_idx, (sp, ir_txt) in enumerate(((sp1, ir1), (sp2, ir2)), start=1):
+        reps.append(
+            TileAirLoweringReport(
+                kernel_name=sp.name,
+                monoid_kind="affine_scan",
+                alg_class=prog.monoid.alg_class,
+                has_contract=False,
+                has_fwht64=plan.has_fwht64,
+                skip_fwht=False,
+                ir_lines=len(ir_txt.splitlines()),
+                metallib_bytes=nbytes,
+                max_wg_size=sp.max_wg_size,
+                arg_schema=sp.dyn_args,
+                split_stage=stage_idx,
+            )
+        )
+    return mlib, reps
+
+
 def compile_split_reduction_air_metallib(
     split_plan: SplitReductionPlan,
     *,
@@ -3825,5 +4042,6 @@ __all__ = [
     "lower_coded_ir_to_air",
     "lower_tile_monoid_to_air",
     "compile_tile_monoid_air_metallib",
+    "compile_chunked_c2_affine_scan_air_metallib",
     "compile_split_reduction_air_metallib",
 ]

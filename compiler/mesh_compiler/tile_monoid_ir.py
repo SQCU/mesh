@@ -762,6 +762,30 @@ class EpilogueNode:
 # ---------------------------------------------------------------------------
 
 
+class LoweringISA(str, Enum):
+    """Closed sum type of concrete backend lowering ISAs / ABIs solved by LP/DP.
+
+    Satisfies Rule 3 of ``design/SPEC-parametric-aot-solver-closure.md``: every
+    lowering dispatch indexes ``EMITTERS[plan.lowering_isa]`` with zero
+    imperative numeric threshold branches in emitters.
+    """
+
+    APPLE_AIR_NAX_FULLK = "apple_air_nax_fullk"
+    APPLE_AIR_NAX_KS4 = "apple_air_nax_ks4"
+    APPLE_AIR_SG8X8 = "apple_air_sg8x8"
+    APPLE_AIR_SPLIT_REDUCE = "apple_air_split_reduce"
+    APPLE_AIR_C2_CHUNKED = "apple_air_c2_chunked"
+    APPLE_AIR_SIMT = "apple_air_simt"
+    SM120_AOT_FA4 = "sm120_aot_fa4"
+    SM120_TC_JIT_UNSPLIT = "sm120_tc_jit_unsplit"
+    SM120_TC_JIT_SPLITK = "sm120_tc_jit_splitk"
+    SM120_TC_FA = "sm120_tc_fa"
+    SM120_TC_SPLITKV_FA = "sm120_tc_splitkv_fa"
+    SM120_C2_CHUNKED = "sm120_c2_chunked"
+    SM120_SIMT_JIT = "sm120_simt_jit"
+    SM120_VREG_SASS = "sm120_vreg_sass"
+
+
 @dataclass(frozen=True)
 class ParetoTilePlan:
     """One Pareto-optimal hardware execution way solved reflectively from ComputeUnitArch."""
@@ -785,7 +809,8 @@ class ParetoTilePlan:
     est_us: float
     uses_hw_oob_zero: bool
     bank_conflict_degree: int = 1
-    exec_mode: str = "mma"  # "gemv" | "mma"
+    exec_mode: str = "mma"  # "gemv" | "mma" | "vector"
+    lowering_isa: LoweringISA = LoweringISA.SM120_TC_JIT_UNSPLIT
 
 
 @dataclass(frozen=True)
@@ -2460,6 +2485,57 @@ def pass_elaborate_uniformity_and_lifetimes(
     )
 
 
+def _is_apple_gpu_node(node: NodeArch) -> bool:
+    return node.primary_cu.usable_sram_bytes < 64 * 1024
+
+
+def _is_nax_contract_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
+    """True iff ``prog`` is a uniform C0 contract supported by Apple Metal 4 NAX cooperative tensors."""
+    if not _is_apple_gpu_node(node):
+        return False
+    if prog.batch != 1 or prog.indirect_domain is not None:
+        return False
+    mon = prog.monoid
+    if mon.alg_class != ALG_C0_COMM or mon.combine_kind != "sum":
+        return False
+    contract_nodes = [n for n in prog.fold.body if isinstance(n, ContractNode)]
+    if len(contract_nodes) != 1 or len(prog.inputs) < 2:
+        return False
+    if prog.epilogue.expr_kind not in ("identity", "linear_epilogue"):
+        return False
+    ep_params = dict(prog.epilogue.params)
+    if ep_params.get("ops"):
+        return False
+    a_dom = prog.inputs[0].domain
+    b_dom = prog.inputs[1].domain
+    if len(a_dom.strata) != 1 or len(b_dom.strata) != 1:
+        return False
+    a_atom = a_dom.strata[0].atom
+    b_atom = b_dom.strata[0].atom
+    return (a_atom, b_atom) in (
+        (TensorAtom.BF16, TensorAtom.BF16),
+        (TensorAtom.INT8_SYM, TensorAtom.INT8_SYM),
+        (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM),
+    )
+
+
+def _is_sm120_aot_fa4_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
+    """True iff ``prog`` can dispatch directly to hand-tuned AOT ``libsm120_fa4_ops.so``."""
+    if _is_apple_gpu_node(node):
+        return False
+    if prog.indirect_domain is not None or prog.dual_view_morphism is not None:
+        return False
+    meta = dict(prog.metadata)
+    dk = int(meta.get("D_k", 128))
+    dv = int(meta.get("D_v", dk))
+    if dk not in (64, 128) or dv != dk:
+        return False
+    ep_params = dict(prog.epilogue.params)
+    if ep_params.get("ops"):
+        return False
+    return True
+
+
 def _evaluate_candidate_plan(
     prog: TileMonoidProgram,
     node: NodeArch,
@@ -2471,13 +2547,18 @@ def _evaluate_candidate_plan(
     q_in_regs: bool,
     split_override: int | None = None,
     exec_mode: str = "mma",
+    lowering_isa: LoweringISA | None = None,
 ) -> ParetoTilePlan | None:
     """Reflective ComputeUnitArch resource & multi-stratum roofline evaluator for one candidate way.
 
     Evaluates EVERY stratum in ``ContractNode.stratum_ops`` honestly (never collapsing to
     ``stratum_ops[0]`` and never rejecting ``exec_mode == 'gemv'`` when ``M < mma.tile_m``).
+    Also evaluates the concrete ``LoweringISA`` decision variable so competing piecewise-optimal
+    ISAs (Apple NAX vs SG8x8, SM120 AOT FA4 vs TC-FA, unsplit vs Split-K, serial vs Chunked-L C2)
+    compete directly under a single closed-form hardware cost functional.
     """
     cu = node.primary_cu
+    is_apple = _is_apple_gpu_node(node)
     threads = num_subgroups * cu.warp_size
     if threads > cu.max_threads_per_tg or threads <= 0:
         return None
@@ -2489,6 +2570,11 @@ def _evaluate_candidate_plan(
         mon.requires_rescaling
         and mon.combine_kind == "online_softmax"
         and len(prog.inputs) >= 3
+    )
+    is_c2_affine_scan = (
+        not has_contracts
+        and mon.alg_class == ALG_C2_INTERVAL
+        and mon.combine_kind == "affine_scan"
     )
     stratum_ops: tuple[StratumMmaOp, ...] = (
         contract_nodes[0].stratum_ops if (contract_nodes and contract_nodes[0].stratum_ops) else ()
@@ -2507,7 +2593,7 @@ def _evaluate_candidate_plan(
         k_bpe = _domain_avg_bpe(prog.inputs[1].domain)
         v_bpe = _domain_avg_bpe(prog.inputs[2].domain)
         aux_row = max(16, mon.aux_bytes_per_row * 2)
-        if cu.usable_sram_bytes < 64 * 1024:
+        if is_apple:
             sram_bytes = bm * bk * 6 + bm * aux_row + 256
         else:
             q_sram = 0 if q_in_regs else int(math.ceil(bm * dk * q_bpe))
@@ -2519,6 +2605,11 @@ def _evaluate_candidate_plan(
         q_regs = math.ceil((bm * dk * q_bpe / 4.0) / threads) if q_in_regs else 0
         est_regs = min(cu.max_regs_per_thread + 64, o_regs + s_regs + q_regs + 40)
         row_bytes_for_swz = max(32, int(math.ceil(dk * k_bpe)))
+    elif is_c2_affine_scan:
+        # Streaming chunked C2 affine scan holds state purely in registers (zero TGEMM SRAM!)
+        sram_bytes = 0
+        est_regs = 24
+        row_bytes_for_swz = 64
     elif not has_contracts:
         in_bpe_sum = sum(_domain_avg_bpe(inp.domain) for inp in prog.inputs) or 2.0
         sram_bytes = int(
@@ -2531,13 +2622,12 @@ def _evaluate_candidate_plan(
         row_bytes_for_swz = max(32, int(math.ceil(min(bk, 64) * in_bpe_sum)))
     elif exec_mode == "gemv":
         sram_bytes = max(256, num_subgroups * 64)
-        # Model per-lane accumulators + activation/weight unpack registers accurately (Apple9 M=16 m_tile=8 spills)
         est_regs = min(cu.max_regs_per_thread + 32, max(24, bm * 12 + 32))
         row_bytes_for_swz = 64
     else:
         a_bpe = _domain_avg_bpe(prog.inputs[0].domain)
         b_bpe = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else a_bpe
-        if cu.usable_sram_bytes < 64 * 1024:
+        if is_apple:
             sram_bytes = int(math.ceil(stages * bn * min(bk, 64) + (bm + bn) * 4))
         else:
             has_fp4 = any(sop.rhs_atom == TensorAtom.NVFP4_E2M1 for sop in stratum_ops)
@@ -2570,27 +2660,53 @@ def _evaluate_candidate_plan(
     )
     alu_tf = max(0.1, node.alu_f32_tflops)
     cap_tgs = max(1, node.total_cus * active_tgs)
-    apple_nax = (exec_mode == "mma" and cu.usable_sram_bytes < 64 * 1024)
-    pipe_eff = 0.92 if apple_nax else (min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92)
-    intra_tg_ks4 = (
-        mon.alg_class == ALG_C0_COMM
-        and mon.combine_kind == "sum"
-        and has_contracts
-        and exec_mode == "mma"
-        and bm == 32
-        and bn == 32
-        and num_subgroups == 4
-        and cu.usable_sram_bytes < 64 * 1024
-        and prog.k >= 256
-        and (prog.k % 64) == 0
-    )
+
+    # Resolve concrete LoweringISA when caller did not specify one explicitly
+    if lowering_isa is None:
+        if is_rescaling_attn:
+            if is_apple:
+                lowering_isa = LoweringISA.APPLE_AIR_SPLIT_REDUCE if split_factor > 1 else LoweringISA.APPLE_AIR_SG8X8
+            else:
+                lowering_isa = LoweringISA.SM120_TC_SPLITKV_FA if split_factor > 1 else LoweringISA.SM120_TC_FA
+        elif is_c2_affine_scan:
+            if is_apple:
+                lowering_isa = LoweringISA.APPLE_AIR_C2_CHUNKED if split_factor > 1 else LoweringISA.APPLE_AIR_SIMT
+            else:
+                lowering_isa = LoweringISA.SM120_C2_CHUNKED if split_factor > 1 else LoweringISA.SM120_SIMT_JIT
+        elif not has_contracts:
+            if is_apple:
+                lowering_isa = LoweringISA.APPLE_AIR_SPLIT_REDUCE if split_factor > 1 else LoweringISA.APPLE_AIR_SIMT
+            else:
+                lowering_isa = LoweringISA.SM120_SIMT_JIT
+        elif exec_mode == "gemv":
+            lowering_isa = LoweringISA.APPLE_AIR_SIMT if is_apple else LoweringISA.SM120_SIMT_JIT
+        elif is_apple:
+            if _is_nax_contract_eligible(prog, node) and bm == 32 and bn == 32 and num_subgroups == 4 and prog.k >= 256 and (prog.k % 64) == 0:
+                lowering_isa = LoweringISA.APPLE_AIR_NAX_KS4
+            elif _is_nax_contract_eligible(prog, node) and split_factor == 1:
+                lowering_isa = LoweringISA.APPLE_AIR_NAX_FULLK
+            elif split_factor > 1:
+                lowering_isa = LoweringISA.APPLE_AIR_SPLIT_REDUCE
+            else:
+                lowering_isa = LoweringISA.APPLE_AIR_SG8X8
+        else:
+            lowering_isa = LoweringISA.SM120_TC_JIT_SPLITK if split_factor > 1 else LoweringISA.SM120_TC_JIT_UNSPLIT
+
+    apple_nax = lowering_isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4)
+    intra_tg_ks4 = lowering_isa is LoweringISA.APPLE_AIR_NAX_KS4
     if intra_tg_ks4:
         split_factor = 4
+    pipe_eff = 0.92 if apple_nax else (min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92)
 
-    if is_rescaling_attn or not has_contracts:
+    if is_c2_affine_scan:
+        # C2 affine scan parallelizes across (batch, ceil(D / tg_threads), split_l)
+        tg_d = threads
+        total_tgs = prog.batch * math.ceil(max(1, prog.n) / tg_d) * split_factor
+    elif is_rescaling_attn or not has_contracts:
         total_tgs = prog.batch * math.ceil(prog.m / bm) * split_factor
     else:
         total_tgs = prog.batch * math.ceil(prog.m / bm) * math.ceil(prog.n / bn) * (1 if intra_tg_ks4 else split_factor)
+
     cu_util = min(1.0, total_tgs / max(1.0, node.total_cus))
     waves = math.ceil(total_tgs / cap_tgs)
     if total_tgs < node.total_cus:
@@ -2604,21 +2720,28 @@ def _evaluate_candidate_plan(
     actual_warps = actual_tgs_per_cu * num_subgroups
     occ_eff = min(1.0, 0.50 + 0.50 * min(1.0, actual_warps / max(4.0, cu.max_warps_per_cu * 0.25)))
 
+    t_dep_floor_us = 0.0
     if is_rescaling_attn:
         meta = dict(prog.metadata)
         dk = int(meta.get("D_k", 128))
         dv = int(meta.get("D_v", 128))
         c_mult = 0.5 if (meta.get("causal", False) and prog.m == prog.k) else 1.0
+        # Hand-tuned AOT FA4 achieves higher MMA utilization and has built-in Split-KV on small Q
+        attn_mma_eff = 0.86 if lowering_isa is LoweringISA.SM120_AOT_FA4 else (0.78 if not is_apple else 0.35)
+        if lowering_isa is LoweringISA.SM120_AOT_FA4 and prog.m <= 16 and prog.k >= 512:
+            # Built-in Split-KV saturates all SMs on decode!
+            wave_eff = min(1.0, max(wave_eff, 0.94))
+            occ_eff = min(1.0, max(occ_eff, 0.92))
         t_qk_us = 0.0
         for sop in stratum_ops or (StratumMmaOp(0, 0, dk, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),):
             flops_s = 2.0 * prog.batch * prog.m * prog.k * sop.col_extent * c_mult
             raw_tf = node.mma_tflops(sop.hw_operand) if sop.mma_spec is not None else alu_tf
-            eff_tf = max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff * 0.62
+            eff_tf = max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff * attn_mma_eff
             t_qk_us += (flops_s / (eff_tf * 1e12)) * 1e6
         pv_strata = contract_nodes[1].stratum_ops if (len(contract_nodes) > 1 and contract_nodes[1].stratum_ops) else ()
         pv_op = pv_strata[0].hw_operand if pv_strata else HwOperand.BF16
         pv_has_mma = (pv_strata[0].mma_spec is not None) if pv_strata else (cu.mma_for(HwOperand.BF16) is not None)
-        pv_tf = max(0.1, node.mma_tflops(pv_op) if pv_has_mma else alu_tf) * pipe_eff * occ_eff * wave_eff * 0.62
+        pv_tf = max(0.1, node.mma_tflops(pv_op) if pv_has_mma else alu_tf) * pipe_eff * occ_eff * wave_eff * attn_mma_eff
         t_pv_us = (2.0 * prog.batch * prog.m * prog.k * dv * c_mult / (pv_tf * 1e12)) * 1e6
         t_comp_us = t_qk_us + t_pv_us
         q_bpe = _domain_avg_bpe(prog.inputs[0].domain)
@@ -2627,8 +2750,36 @@ def _evaluate_candidate_plan(
         bytes_tile = bm * dk * q_bpe + bk * dk * k_bpe + bk * dv * v_bpe
         ai = (2.0 * bm * bk * (dk + dv)) / max(1.0, bytes_tile)
         total_bytes = prog.batch * (prog.m * dk * q_bpe + prog.k * dk * k_bpe + prog.k * dv * v_bpe + prog.m * dv * 2.0)
+    elif is_c2_affine_scan:
+        L_ext = max(1, int(prog.fold.domain_extent))
+        D_ext = max(1, int(prog.n))
+        a_bpe = _domain_avg_bpe(prog.inputs[0].domain) if len(prog.inputs) >= 1 else 4.0
+        b_bpe = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) >= 2 else 2.0
+        out_bpe = _domain_avg_bpe(prog.epilogue.out_type.domain) if prog.epilogue.out_type is not None else b_bpe
+        in_bpe_eff = (a_bpe / max(1, D_ext) if mon.is_block_scalar_gain else a_bpe) + b_bpe
+        # Zero-scratch 2-stage chunked C2 scan reads (A,B) in Stage 1 (writing tiny [B,S,D] summary)
+        # and reads (A,B) + writes Y in Stage 2 (skipping chunk 0 in Stage 2 -> (2 - 1/S) input passes).
+        if split_factor > 1:
+            in_passes = 2.0 - (1.0 / float(split_factor))
+            summary_bytes = float(prog.batch * split_factor * D_ext) * 16.0
+        else:
+            in_passes = 1.0
+            summary_bytes = 0.0
+        total_bytes = float(prog.batch * L_ext * D_ext) * (in_passes * in_bpe_eff + out_bpe) + summary_bytes
+        flops_tot = 4.0 * float(prog.batch * L_ext * D_ext) * (2.0 if split_factor > 1 else 1.0)
+        eff_tf = max(0.1, alu_tf) * pipe_eff * occ_eff * wave_eff
+        t_comp_us = (flops_tot / (eff_tf * 1e12)) * 1e6
+        # Little's Law latency hiding for dependent sequential scan: a single thread's
+        # recurrence h_t = a_t * h_{t-1} + b_t has 1 in-flight load chain, so hiding DRAM
+        # latency requires >= half of CU max_warps_per_cu resident warps.
+        l_chunk = math.ceil(L_ext / max(1, split_factor))
+        clk_ghz = max(0.5, float(getattr(cu, "clock_ghz", 1.5)))
+        t_dep_floor_us = (float(l_chunk) * 6.0) / (clk_ghz * 1e3)
+        lat_hide_warps = max(8.0, cu.max_warps_per_cu * 0.50)
+        occ_eff = min(1.0, actual_warps / lat_hide_warps)
+        ai = flops_tot / max(1.0, total_bytes)
     elif not has_contracts:
-        ops_per_elem = 6.0 if mon.alg_class == ALG_C2_INTERVAL else 5.0
+        ops_per_elem = 5.0
         flops_tot = ops_per_elem * prog.batch * prog.m * prog.n
         eff_tf = max(0.1, alu_tf) * pipe_eff * occ_eff * wave_eff
         t_comp_us = (flops_tot / (eff_tf * 1e12)) * 1e6
@@ -2658,12 +2809,19 @@ def _evaluate_candidate_plan(
             bpe_b = _ATOM_BPE.get(sop.rhs_atom, 2.0)
             total_ab_bytes += prog.batch * (prog.m * ks * bpe_a * eff_a_passes + prog.n * ks * bpe_b * eff_w_passes)
             flops_s = 2.0 * prog.batch * m_eff * n_eff * ks
-            raw_tf = alu_tf if (exec_mode == "gemv" or sop.mma_spec is None) else node.mma_tflops(sop.hw_operand)
-            if exec_mode == "gemv" and sop.rhs_atom != TensorAtom.BF16:
-                raw_tf = raw_tf / 2.5
+            if exec_mode == "gemv" or sop.mma_spec is None:
+                # Honest SIMT GEMV throughput (BF16->FP32 unpack + scalar FMA without tensor core)
+                raw_tf = alu_tf * 0.48
+                if sop.rhs_atom != TensorAtom.BF16:
+                    raw_tf = raw_tf / 2.2
+            elif lowering_isa in (LoweringISA.APPLE_AIR_SG8X8, LoweringISA.APPLE_AIR_SPLIT_REDUCE):
+                # Honest simdgroup_matrix_8x8 ceiling (~0.88 * ALU FP32), NOT NAX 54 TFLOP/s!
+                raw_tf = alu_tf * 0.88
+            else:
+                raw_tf = node.mma_tflops(sop.hw_operand)
             if apple_nax:
                 smem_rf_eff = min(1.0, 0.72 + 0.28 * (float(bm * bn) / max(1.0, float(bm + bn) * 42.6667)))
-            elif exec_mode == "mma" and cu.usable_sram_bytes >= 64 * 1024 and sop.rhs_atom == TensorAtom.NVFP4_E2M1:
+            elif exec_mode == "mma" and (not is_apple) and sop.rhs_atom == TensorAtom.NVFP4_E2M1:
                 smem_rf_eff = min(1.0, float(bm * bn) / max(1.0, float(bm + bn) * 48.0))
             else:
                 smem_rf_eff = 1.0
@@ -2678,28 +2836,31 @@ def _evaluate_candidate_plan(
         ai = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * a_bpe + bn * bk * b_bpe)
         total_bytes = total_ab_bytes + prog.batch * prog.m * prog.n * 2.0
 
-    bw_util = wave_eff * min(1.0, 0.70 + 0.30 * occ_eff)
+    bw_util = wave_eff * (occ_eff if is_c2_affine_scan else min(1.0, 0.70 + 0.30 * occ_eff))
     eff_bw = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * bw_util)
     t_mem_us = (total_bytes / (eff_bw * 1e9)) * 1e6
     if intra_tg_ks4:
-        # Honest intra-TG Split-K combine cost: 4 SGs each flush 32x32 partials to TGEM + barrier + sum
-        # plus 2x lower L1/register operand reuse vs 64x64 when the GPU is already saturated.
         tg_reduce_ops = float(total_tgs) * float(bm * bn * 4) * 4.0
         t_combine_us = (tg_reduce_ops / (alu_tf * 1e12)) * 1e6 + 0.03 * max(t_comp_us, t_mem_us)
+    elif is_c2_affine_scan:
+        # Stage-2 launch overhead for 2-stage zero-scratch chunked scan (traffic already accounted in total_bytes)
+        t_combine_us = node.launch_alpha_us if split_factor > 1 else 0.0
     else:
+        # Honest 2-stage Split-K/Split-KV combine cost: Stage 1 writes FP32 partials (4B*S) +
+        # Stage 2 reads FP32 partials (4B*S) + Stage 2 launch overhead.
         t_combine_us = (
-            (node.launch_alpha_us + (prog.batch * prog.m * prog.n * 4.0 * split_factor) / (eff_bw * 1e9) * 1e6)
+            (node.launch_alpha_us + (prog.batch * prog.m * prog.n * 8.0 * split_factor) / (eff_bw * 1e9) * 1e6)
             if split_factor > 1
             else 0.0
         )
-    est_us = node.launch_alpha_us + max(t_comp_us, t_mem_us) + t_combine_us
+    est_us = node.launch_alpha_us + max(t_comp_us, t_mem_us, t_dep_floor_us) + t_combine_us
 
     bits, base, shift, deg = solve_zero_conflict_swizzle(
         row_bytes=row_bytes_for_swz,
         sram_banks=cu.sram_banks,
         bank_width_bytes=cu.sram_bank_width_bytes,
     )
-    way_tag = f"{exec_mode}_{bm}x{bn}x{bk}_s{stages}_sg{num_subgroups}_sk{split_factor}"
+    way_tag = f"{lowering_isa.value}_{bm}x{bn}x{bk}_s{stages}_sg{num_subgroups}_sk{split_factor}"
     if q_in_regs:
         way_tag += "_qreg"
     return ParetoTilePlan(
@@ -2723,6 +2884,7 @@ def _evaluate_candidate_plan(
         uses_hw_oob_zero=_cu_supports_hw_oob_zero(cu),
         bank_conflict_degree=deg,
         exec_mode=exec_mode,
+        lowering_isa=lowering_isa,
     )
 
 
@@ -2733,14 +2895,20 @@ def pass_select_pareto_tile_plans(
     max_frontier: int = 6,
     measure_fn: Callable[[ParetoTilePlan], float] | None = None,
 ) -> TileMonoidProgram:
-    """Pass 2: Reflectively generate & prune GEMV + MMA + vector/scan tile ways strictly from ComputeUnitArch."""
+    """Pass 2: Reflectively generate & prune multi-ISA polytope plans strictly from ComputeUnitArch."""
     cu = node.primary_cu
+    is_apple = _is_apple_gpu_node(node)
     mon = prog.monoid
     has_contracts = any(isinstance(n, ContractNode) for n in prog.fold.body)
     is_rescaling_attn = (
         mon.requires_rescaling
         and mon.combine_kind == "online_softmax"
         and len(prog.inputs) >= 3
+    )
+    is_c2_affine_scan = (
+        not has_contracts
+        and mon.alg_class == ALG_C2_INTERVAL
+        and mon.combine_kind == "affine_scan"
     )
     candidates: list[ParetoTilePlan] = []
 
@@ -2756,6 +2924,14 @@ def pass_select_pareto_tile_plans(
                 bkvs = aligned_bkvs
             elif ps >= 16:
                 bkvs = (ps, ps * 2)
+        if _is_sm120_aot_fa4_eligible(prog, node):
+            p_aot = _evaluate_candidate_plan(
+                prog, node, bm=64, bn=dv, bk=64,
+                stages=2, num_subgroups=4, q_in_regs=True, split_override=1,
+                exec_mode="mma", lowering_isa=LoweringISA.SM120_AOT_FA4,
+            )
+            if p_aot is not None:
+                candidates.append(p_aot)
         for bq in bqs:
             for bkv in bkvs:
                 if bkv > max(64, prog.k):
@@ -2763,77 +2939,128 @@ def pass_select_pareto_tile_plans(
                 for stages in (2, 3):
                     for nsg in (4, 8):
                         for q_reg in (False, True):
-                            p = _evaluate_candidate_plan(
-                                prog, node, bm=bq, bn=dv, bk=bkv,
-                                stages=stages, num_subgroups=nsg, q_in_regs=q_reg,
-                            )
-                            if p is not None:
-                                candidates.append(p)
+                            for sp_k in (1, 2, 4, 8):
+                                if sp_k > 1 and prog.k < sp_k * bkv:
+                                    continue
+                                isa_a = (
+                                    (LoweringISA.APPLE_AIR_SPLIT_REDUCE if sp_k > 1 else LoweringISA.APPLE_AIR_SG8X8)
+                                    if is_apple
+                                    else (LoweringISA.SM120_TC_SPLITKV_FA if sp_k > 1 else LoweringISA.SM120_TC_FA)
+                                )
+                                p = _evaluate_candidate_plan(
+                                    prog, node, bm=bq, bn=dv, bk=bkv,
+                                    stages=stages, num_subgroups=nsg, q_in_regs=q_reg,
+                                    split_override=sp_k, exec_mode="mma", lowering_isa=isa_a,
+                                )
+                                if p is not None:
+                                    candidates.append(p)
+    elif is_c2_affine_scan:
+        L_ext = max(1, int(prog.fold.domain_extent))
+        nsg_scan = 1 if is_apple else 4  # 32-thread simdgroup on Apple AIR, 128-thread CTA on SM120
+        for sp_l in (1, 2, 4, 8, 16, 32):
+            if sp_l > 1 and (L_ext // sp_l) < 32:
+                continue
+            isa_c2 = (
+                (LoweringISA.APPLE_AIR_C2_CHUNKED if sp_l > 1 else LoweringISA.APPLE_AIR_SIMT)
+                if is_apple
+                else (LoweringISA.SM120_C2_CHUNKED if sp_l > 1 else LoweringISA.SM120_SIMT_JIT)
+            )
+            p = _evaluate_candidate_plan(
+                prog, node, bm=32, bn=min(64, max(1, prog.n)), bk=64,
+                stages=1, num_subgroups=nsg_scan, q_in_regs=False,
+                split_override=sp_l, exec_mode="vector", lowering_isa=isa_c2,
+            )
+            if p is not None:
+                candidates.append(p)
     elif not has_contracts:
-        # Vector / scan / lifted-stats monoid folds (e.g. welford, affine_scan, gumbel_max)
         for bm in (16, 32, 64):
             for bk in (32, 64, 128):
                 if bk > max(64, prog.k):
                     continue
                 for stages in (1, 2):
                     for nsg in (2, 4, 8):
+                        isa_v = LoweringISA.APPLE_AIR_SIMT if is_apple else LoweringISA.SM120_SIMT_JIT
                         p = _evaluate_candidate_plan(
                             prog, node, bm=bm, bn=min(64, max(1, prog.n)), bk=bk,
-                            stages=stages, num_subgroups=nsg, q_in_regs=False, exec_mode="vector",
+                            stages=stages, num_subgroups=nsg, q_in_regs=False,
+                            exec_mode="vector", lowering_isa=isa_v,
                         )
                         if p is not None:
                             candidates.append(p)
     else:
+        # C0 Contract multi-ISA polytope: GEMV + Apple NAX (FullK & KS4) + SG8x8 + Split-K + SM120 TC (unsplit & Split-K)
         if mon.alg_class == ALG_C0_COMM and mon.combine_kind == "sum" and prog.batch == 1 and prog.m <= 64:
-            gemv_nsg = 8 if cu.usable_sram_bytes >= 64 * 1024 else 4
+            gemv_nsg = 8 if not is_apple else 4
+            isa_gemv = LoweringISA.APPLE_AIR_SIMT if is_apple else LoweringISA.SM120_SIMT_JIT
             for m_tile in sorted({min(prog.m, 4), min(prog.m, 8)}):
-                for bn_g in ((8,) if cu.usable_sram_bytes >= 64 * 1024 else (4, 8)):
+                for bn_g in ((8,) if not is_apple else (4, 8)):
                     p_g = _evaluate_candidate_plan(
                         prog, node, bm=m_tile, bn=bn_g, bk=min(prog.k, 128),
-                        stages=1, num_subgroups=gemv_nsg, q_in_regs=False, split_override=1, exec_mode="gemv",
+                        stages=1, num_subgroups=gemv_nsg, q_in_regs=False,
+                        split_override=1, exec_mode="gemv", lowering_isa=isa_gemv,
                     )
                     if p_g is not None:
                         candidates.append(p_g)
-                    p_gsk = _evaluate_candidate_plan(
-                        prog, node, bm=m_tile, bn=bn_g, bk=min(prog.k, 128),
-                        stages=1, num_subgroups=gemv_nsg, q_in_regs=False, exec_mode="gemv",
-                    )
-                    if p_gsk is not None and p_gsk.split_factor > 1:
-                        candidates.append(p_gsk)
 
-        min_cta_mn = 64 if cu.usable_sram_bytes >= 64 * 1024 else 32
-        mma_shapes = (
-            (32, 32, 64, 2, 1),
-            (32, 32, 64, 2, 4),
-            (32, 64, 64, 2, 2),
-            (64, 32, 64, 2, 2),
-            (64, 64, 64, 2, 4),
-            (64, 64, 64, 3, 4),
-            (64, 128, 64, 2, 4),
-            (64, 128, 64, 3, 4),
-            (128, 64, 64, 3, 4),
-            (64, 256, 64, 4, 8),
-            (128, 128, 64, 2, 8),
-            (128, 128, 64, 3, 8),
-            (128, 128, 128, 3, 8),
-        )
-        for bm, bn, bk, stages, nsg in mma_shapes:
-            if bm < min_cta_mn or bn < min_cta_mn:
-                continue
-            p = _evaluate_candidate_plan(
-                prog, node, bm=bm, bn=bn, bk=bk,
-                stages=stages, num_subgroups=nsg, q_in_regs=False, exec_mode="mma",
+        if is_apple:
+            nax_ok = _is_nax_contract_eligible(prog, node)
+            if nax_ok:
+                # 1. Metal 4 NAX Full-K cooperative tensor candidates (54T BF16 / 92T I8)
+                for bm, bn, bk, nsg in ((32, 32, 64, 1), (32, 64, 64, 2), (64, 32, 64, 2), (64, 64, 64, 4)):
+                    p_nax = _evaluate_candidate_plan(
+                        prog, node, bm=bm, bn=bn, bk=bk, stages=2, num_subgroups=nsg,
+                        q_in_regs=False, split_override=1, exec_mode="mma",
+                        lowering_isa=LoweringISA.APPLE_AIR_NAX_FULLK,
+                    )
+                    if p_nax is not None:
+                        candidates.append(p_nax)
+                # 2. Metal 4 NAX 32x32 intra-TG Split-K=4 candidate (4 SGs cooperating along K!)
+                if prog.k >= 256 and (prog.k % 64) == 0:
+                    p_ks4 = _evaluate_candidate_plan(
+                        prog, node, bm=32, bn=32, bk=64, stages=2, num_subgroups=4,
+                        q_in_regs=False, split_override=4, exec_mode="mma",
+                        lowering_isa=LoweringISA.APPLE_AIR_NAX_KS4,
+                    )
+                    if p_ks4 is not None:
+                        candidates.append(p_ks4)
+            # 3. Apple SG8x8 & 2-stage Split-K candidates (honestly priced at SG8x8 ceiling!)
+            for bm, bn, bk, nsg in ((32, 32, 32, 1), (64, 64, 32, 4)):
+                for sp_k in (1, 2, 4, 8):
+                    if sp_k > 1 and prog.k < sp_k * 64:
+                        continue
+                    isa_sg = LoweringISA.APPLE_AIR_SPLIT_REDUCE if sp_k > 1 else LoweringISA.APPLE_AIR_SG8X8
+                    p_sg = _evaluate_candidate_plan(
+                        prog, node, bm=bm, bn=bn, bk=bk, stages=2, num_subgroups=nsg,
+                        q_in_regs=False, split_override=sp_k, exec_mode="mma",
+                        lowering_isa=isa_sg,
+                    )
+                    if p_sg is not None:
+                        candidates.append(p_sg)
+        else:
+            # SM120 TC-MMA polytope: enumerate BOTH unsplit (sk=1) AND Split-K (sk=2,4,8) across bk=32,64!
+            sm120_mma_shapes = (
+                (64, 64, 32, 2, 4),
+                (64, 64, 64, 2, 4),
+                (64, 64, 64, 3, 4),
+                (64, 128, 64, 2, 4),
+                (64, 128, 64, 3, 4),
+                (128, 64, 64, 3, 4),
+                (64, 256, 64, 4, 8),
+                (128, 128, 64, 2, 8),
+                (128, 128, 64, 3, 8),
             )
-            if p is not None:
-                candidates.append(p)
-                if p.split_factor > 1:
-                    p_nosk = _evaluate_candidate_plan(
+            for bm, bn, bk, stages, nsg in sm120_mma_shapes:
+                for sp_k in (1, 2, 4, 8):
+                    if sp_k > 1 and (prog.k < sp_k * bk or (prog.k % (sp_k * bk)) != 0):
+                        continue
+                    isa_tc = LoweringISA.SM120_TC_JIT_SPLITK if sp_k > 1 else LoweringISA.SM120_TC_JIT_UNSPLIT
+                    p = _evaluate_candidate_plan(
                         prog, node, bm=bm, bn=bn, bk=bk,
                         stages=stages, num_subgroups=nsg, q_in_regs=False,
-                        split_override=1, exec_mode="mma",
+                        split_override=sp_k, exec_mode="mma", lowering_isa=isa_tc,
                     )
-                    if p_nosk is not None:
-                        candidates.append(p_nosk)
+                    if p is not None:
+                        candidates.append(p)
 
     if not candidates:
         mma = cu.mma_units[0]
