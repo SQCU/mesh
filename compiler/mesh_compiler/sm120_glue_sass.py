@@ -22,6 +22,7 @@ from __future__ import annotations
 from functools import lru_cache
 
 from .sm120_assembler import AssembledCubin, KernelParam, SasserProgram
+from .sm120_vreg_ir import compose_vreg_row_pipeline
 from .sm120_isa import (
     RZ,
     SM120_DESC_CBANK_OFFSET,
@@ -1139,9 +1140,46 @@ def build_stage_dual_p2p_slot_bf16_cubin() -> AssembledCubin:
     return prog.assemble()
 
 
+@lru_cache(maxsize=32)
+def build_composed_glue_cubin(
+    name: str,
+    *,
+    has_peer: bool = False,
+    has_residual: bool = False,
+    has_rms_norm: bool = False,
+    has_fwht64: bool = False,
+    has_spin: bool = False,
+    has_swiglu: bool = False,
+    emit_res_out: bool | None = None,
+) -> AssembledCubin:
+    """Compile a composed SM120 glue kernel purely via ``sm120_vreg_ir.compose_vreg_row_pipeline``.
+
+    Zero hardcoded physical registers: the virtual-register SSA IR + alignment-aware
+    linear-scan allocator assigns all GPRs, aligned 64b/128b bundles, predicates,
+    and uniform registers automatically.
+    """
+    stages: list[str] = []
+    if has_spin:
+        stages.append("p2p_spin")
+    if has_peer:
+        stages.append("p2p_ar")
+    if has_residual:
+        stages.append("add")
+    if has_rms_norm:
+        stages.append("rmsnorm")
+    if has_swiglu:
+        stages.append("swiglu")
+    if has_fwht64:
+        stages.append("fwht64")
+    if not stages:
+        stages.append("identity")
+    return compose_vreg_row_pipeline(name, stages, emit_res_out=emit_res_out)
+
+
 __all__ = [
     "GLUE_MAX_H",
     "GLUE_THREADS_PER_CTA",
+    "build_composed_glue_cubin",
     "build_dual_norm_post_ffn_bf16_cubin",
     "build_dual_p2p_ar_norm_post_ffn_bf16_cubin",
     "build_dual_p2p_ar_norm_post_ffn_spin_bf16_cubin",

@@ -4075,11 +4075,60 @@ class Sm120NicRailTransport:
             self._handle = ctypes.c_void_p(0)
 
 
+from .sm120_jit_codegen import (  # noqa: E402
+    EpilogueOp,
+    Sm120CompiledKernel,
+    Sm120JitCache,
+    Sm120JitKernelSource,
+    get_default_sm120_jit_cache,
+    lower_tile_monoid_to_sm120_cuda,
+)
+
+
+def lower_custom_tile_monoid_fold(
+    prog: Any,
+    *,
+    epilogue_ops: tuple[Any, ...] = (),
+    kernel_name: str | None = None,
+    transfer_node: Any | None = None,
+) -> Sm120JitKernelSource:
+    """Lower a custom ``TileMonoidProgram`` fold/epilogue into a specialized SM120 kernel."""
+    return lower_tile_monoid_to_sm120_cuda(
+        prog,
+        epilogue_ops=epilogue_ops,
+        kernel_name=kernel_name,
+        transfer_node=transfer_node,
+    )
+
+
+def compile_custom_tile_monoid_fold(
+    prog: Any,
+    *,
+    epilogue_ops: tuple[Any, ...] = (),
+    kernel_name: str | None = None,
+    transfer_node: Any | None = None,
+    cache: Sm120JitCache | None = None,
+    device: int = 0,
+    arch: str | None = None,
+) -> Sm120CompiledKernel:
+    """JIT-compile a custom ``TileMonoidProgram`` fold/epilogue via NVRTC/PTX cache."""
+    jit = cache if cache is not None else get_default_sm120_jit_cache()
+    return jit.compile_program(
+        prog,
+        epilogue_ops=epilogue_ops,
+        kernel_name=kernel_name,
+        transfer_node=transfer_node,
+        device=device,
+        arch=arch,
+    )
+
+
 __all__ = [
     "DEFAULT_DISPATCH_HAD6_MIN_M",
     "DEFAULT_MIN_COMPRESS_BYTES",
     "DEFAULT_NVFP4_DISPATCH_MIN_M_POST",
     "EpIpcPlanError",
+    "EpilogueOp",
     "MeshIpcP2pEpAll2AllManager",
     "SM120_TILE_CODEC_BF16",
     "SM120_TILE_CODEC_HAD6_PK",
@@ -4100,6 +4149,9 @@ __all__ = [
     "SM120_TILE_MONOID_C1_WELFORD",
     "SM120_TILE_MONOID_C2_AFFINE_SCAN",
     "SM120_TILE_MONOID_OVERWRITE",
+    "Sm120CompiledKernel",
+    "Sm120JitCache",
+    "Sm120JitKernelSource",
     "Sm120NicRailTransport",
     "Sm120NicRailVcPtrs",
     "Sm120TileAwaitFoldDesc",
@@ -4108,10 +4160,12 @@ __all__ = [
     "build_ep_ipc_compiled_plan",
     "build_moe_prepare_finalize",
     "compact_peer_mask_cpu",
+    "compile_custom_tile_monoid_fold",
     "compile_sm120_ep_ipc_lib",
     "decode_combine_fwht64",
     "encode_combine_fwht64",
     "fwht64_orthonormal",
+    "get_default_sm120_jit_cache",
     "launch_sm120_fwht64_antithetic_pack",
     "launch_sm120_lut4_16_gemv",
     "launch_sm120_recurrent_carry_step",
@@ -4120,4 +4174,6 @@ __all__ = [
     "launch_sm120_tile_await_fold",
     "launch_sm120_tile_publish",
     "load_sm120_ep_ipc_lib",
+    "lower_custom_tile_monoid_fold",
+    "lower_tile_monoid_to_sm120_cuda",
 ]

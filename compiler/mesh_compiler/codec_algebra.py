@@ -160,8 +160,15 @@ class AtomKind(str, Enum):
     FP32 = "fp32"
 
 
+class _MicroIRMixin:
+    """Thin delegation mixin exposing ``.to_micro_ir(...)`` on every ``CodecExpr``."""
+
+    def to_micro_ir(self, *, direction: str = "decode", skip_fwht: bool = False) -> Any:
+        return lower_to_micro_ir(self, direction=direction, skip_fwht=skip_fwht)  # type: ignore[arg-type]
+
+
 @dataclass(frozen=True)
-class CodecAtom:
+class CodecAtom(_MicroIRMixin):
     """Hardware-independent leaf numeric atom with data-only distortion & rounding mode.
 
     Zero silicon TFLOP/s or GB/s fields: hardware performance is derived
@@ -295,7 +302,7 @@ ATOM_FP4_E2M1 = CodecAtom(
 
 
 @dataclass(frozen=True)
-class DiagonalGauge:
+class DiagonalGauge(_MicroIRMixin):
     """SmoothQuant / AWQ-style diagonal gauge W' = W D, X' = X D^{-1}.
 
     When ``folded_into_norm=True``, D^{-1} is absorbed into the preceding
@@ -313,7 +320,7 @@ class DiagonalGauge:
 
 
 @dataclass(frozen=True)
-class OrthoWrap:
+class OrthoWrap(_MicroIRMixin):
     """Orthogonal basis whitening wrapper: U @ x before inner CodecExpr."""
 
     basis: OrthoBasis
@@ -328,7 +335,7 @@ class OrthoWrap:
 
 
 @dataclass(frozen=True)
-class SparseOutlierSplit:
+class SparseOutlierSplit(_MicroIRMixin):
     """Per-block sparse top-k outlier extraction: k_outliers in `outlier`, rest in `bulk`."""
 
     k_outliers: int
@@ -365,7 +372,7 @@ class BlockStratum:
 
 
 @dataclass(frozen=True)
-class BlockSplitSum:
+class BlockSplitSum(_MicroIRMixin):
     """Recursive direct-sum partition X = (+) P_s^T Q_s(P_s X) over arbitrary nested CodecExprs."""
 
     strata: tuple[BlockStratum, ...]
@@ -380,7 +387,7 @@ class BlockSplitSum:
 
 
 @dataclass(frozen=True)
-class SubspaceSplitSum:
+class SubspaceSplitSum(_MicroIRMixin):
     """Low-rank exact subspace projection + arbitrary CodecExpr on orthogonal complement."""
 
     rank_r: int
@@ -395,7 +402,7 @@ class SubspaceSplitSum:
 
 
 @dataclass(frozen=True)
-class ResidualCode:
+class ResidualCode(_MicroIRMixin):
     """Recursive multi-stage static residual codec: W ≈ g * (Q_base(W) + Q_res(W - Q_base(W))).
 
     When `rank_r > 0`, `residual` encodes a rank-`r` spectral factor (U_r @ V_r^T) of the
@@ -421,7 +428,7 @@ class ResidualCode:
 
 
 @dataclass(frozen=True)
-class RecurrentCarryCodec:
+class RecurrentCarryCodec(_MicroIRMixin):
     """Recurrently-typed ΣΔ error-feedback product state H_t = (c_t, ξ_t) ∈ C_base × C_carry.
 
     Applies uniformly to ANY gated affine recurrence `h_{t+1} = a_t ⊙ h_t + u_t`:
@@ -448,7 +455,7 @@ class RecurrentCarryCodec:
 
 
 @dataclass(frozen=True)
-class KVCacheCodec:
+class KVCacheCodec(_MicroIRMixin):
     """First-class KV-cache domain combinator for arbitrary per-layer attention geometries.
 
     Supports every KV topology without model-specific special cases:
@@ -508,7 +515,7 @@ class KVCacheCodec:
 
 
 @dataclass(frozen=True)
-class WireCodecExpr:
+class WireCodecExpr(_MicroIRMixin):
     """First-class collective wire domain combinator over physical fabric links.
 
     Couples a payload ``CodecExpr`` with the runtime-evaluable physical link cut
@@ -2157,6 +2164,18 @@ def can_absorb_ortho_into_weight(op_name: str) -> bool:
     return str(op_name).strip().lower() in _WEIGHT_ABSORBABLE_OPS
 
 
+def lower_to_micro_ir(
+    expr: CodecExpr,
+    *,
+    direction: str = "decode",
+    skip_fwht: bool = False,
+) -> Any:
+    """Thin delegation helper lowering any ``CodecExpr`` to ``CodecMicroProgram``."""
+    from .codec_micro_ir import lower_codec_expr
+
+    return lower_codec_expr(expr, direction=direction, skip_fwht=skip_fwht)
+
+
 __all__ = [
     "ATOM_FP32",
     "ATOM_FP4_E2M1",
@@ -2200,6 +2219,7 @@ __all__ = [
     "is_ortho_invariant_op",
     "lower_atom_to_storage_codec",
     "lower_expr_to_descriptor",
+    "lower_to_micro_ir",
     "measure_tensor_moments",
     "prove_bf16_suboptimality",
     "recover_walsh_row64",
