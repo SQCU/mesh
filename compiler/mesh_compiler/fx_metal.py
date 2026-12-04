@@ -4351,7 +4351,16 @@ def _lower_fx_to_ir_internal(
             elif isinstance(flat_out, fx.Node):
                 output_nodes = [flat_out]
 
-    def _emit_crossing_tail(prod_name: str, yv: IRValue, M: int, N: int, u1: fx.Node) -> None:
+    def _emit_crossing_tail(
+        prod_name: str,
+        yv: IRValue,
+        M: int,
+        N: int,
+        u1: fx.Node,
+        *,
+        published: int = 1,
+        crossing_spec: tuple[int, int, int, int] | None = None,
+    ) -> None:
         u2 = _single_user_chain(u1)
         rn1 = _resolve_rms_norm_weight(u2) if u2 is not None else None
         u3 = _single_user_chain(u2) if rn1 is not None else None
@@ -4377,18 +4386,20 @@ def _lower_fx_to_ir_internal(
                     MG_OP_CROSSING_SUM_NORM, yv.mg_dtype,
                     inputs=[prod_name, resolve(res_n), resolve(w1_n), resolve(w2_n)],
                     outputs=[u3.name, w2_node.name],
-                    u=[0, M, N, 1, wm_int, 0, 0, 0],
+                    u=[0, M, N, int(published), wm_int, 0, 0, 0],
                     f=[eps1, 0.0, 0.0, 0.0],
                     attrs={"wire_mode": wm_int},
+                    crossing_spec=crossing_spec,
                 ))
             else:
                 ops.append(IRNode(
                     MG_OP_CROSSING_SUM_NORM, yv.mg_dtype,
                     inputs=[prod_name, resolve(res_n), resolve(w1_n), None],
                     outputs=[u3.name, None],
-                    u=[0, M, N, 1, wm_int, 0, 0, 0],
+                    u=[0, M, N, int(published), wm_int, 0, 0, 0],
                     f=[eps1, 0.0, 0.0, 0.0],
                     attrs={"wire_mode": wm_int},
+                    crossing_spec=crossing_spec,
                 ))
         elif (
             u2 is not None
@@ -4406,9 +4417,10 @@ def _lower_fx_to_ir_internal(
                 MG_OP_CROSSING_SUM_SCONV, yv.mg_dtype,
                 inputs=[prod_name, resolve(w_n), None, None],
                 outputs=[u2.name, resolve(st_n)],
-                u=[0, M, N, 1, wm_int, 0, 0, 0],
+                u=[0, M, N, int(published), wm_int, 0, 0, 0],
                 f=[0.0, 0.0, 0.0, 0.0],
                 attrs={"wire_mode": wm_int},
+                crossing_spec=crossing_spec,
             ))
         else:
             ensure_val(u1)
@@ -4416,8 +4428,9 @@ def _lower_fx_to_ir_internal(
                 MG_OP_ALLREDUCE, yv.mg_dtype,
                 inputs=[prod_name, None, None, None],
                 outputs=[u1.name, None],
-                u=[0, M, N, 1, 0, 0, 0, 0],
+                u=[0, M, N, int(published), 0, 0, 0, 0],
                 attrs={"wire_mode": wm_int},
+                crossing_spec=crossing_spec,
             ))
 
     for idx, node in enumerate(nodes):
@@ -4669,22 +4682,24 @@ def _lower_fx_to_ir_internal(
             u1 = _single_user_chain(node)
 
             # Check B1: Row-parallel Linear + mesh::all_reduce_sum!
+            # Emit a standard MG_OP_LINEAR (so it goes through 100% of the typed IR -> AIR/SM120 pipeline
+            # with zero exemptions!) followed by the crossing tail publishing via zero-copy /mesh0 or wire codec.
             if u1 is not None and _is_op(u1, "mesh::all_reduce_sum", "c10d_functional::all_reduce"):
                 consumed.add(u1)
                 yv = ensure_val(node)
                 M = math.prod(yv.shape[:-1])
                 N = yv.shape[-1]
                 K = int(_node_shape_dtype(x_n)[0][-1])
-                cid_spec = (M * N, _dtype_itemsize(yv.mg_dtype), wm_int, 0)
-
+                cid_spec = (M * N, _dtype_itemsize(yv.mg_dtype), wm_int, 0) if world_size > 1 else None
+                bias_n_b1 = _linear_bias(node)
+                inps_b1 = [resolve(x_n), resolve(w_n)] + ([resolve(bias_n_b1)] if bias_n_b1 is not None else [])
                 ops.append(IRNode(
-                    MG_OP_LINEAR_PUBLISH, yv.mg_dtype,
-                    inputs=[resolve(x_n), resolve(w_n)],
+                    MG_OP_LINEAR, yv.mg_dtype,
+                    inputs=inps_b1,
                     outputs=[node.name],
                     u=[M, N, K, 0, 0, 0, 0, 0],
-                    crossing_spec=cid_spec,
                 ))
-                _emit_crossing_tail(node.name, yv, M, N, u1)
+                _emit_crossing_tail(node.name, yv, M, N, u1, published=0, crossing_spec=cid_spec)
                 continue
 
             # Check B2: Fused Gate+Up GeGLU/SwiGLU: mul(act(linear(x, Wg)), linear(x, Wu))
@@ -7496,7 +7511,7 @@ def _emit_compiled_metal_from_ir(
                 op.u[5] = cid
             elif op.kind == MG_OP_VOCAB_ARGMAX:
                 op.u[3] = cid
-            elif op.kind in (MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE):
+            elif op.kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_ROUTER_SUBSPACE_ALLREDUCE):
                 op.u[0] = cid
         elif op.kind in (MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_ALLREDUCE) and op.crossing_spec is None and world_size > 1:
             op.u[0] = last_cid
@@ -7561,8 +7576,8 @@ def _emit_compiled_metal_from_ir(
     eff_backend = resolve_lowering_backend(lowering_backend)
     air_artifact = None
     if eff_backend == "air":
-        try:
-            air_cap = resolve_air_capability()
+        air_cap = resolve_air_capability()
+        if air_cap is not None:
             air_artifact = lower_mesh_ir_to_air(ir_graph, cap=air_cap)
             if air_artifact is not None:
                 rc_air = 0
@@ -7573,52 +7588,50 @@ def _emit_compiled_metal_from_ir(
                         len(air_artifact.metallib_bytes),
                     )
                 if rc_air != 0:
-                    air_artifact = None
-                else:
-                    fused_reducer_ops: set[int] = set()
-                    for (op_g, op_u, op_s, op_r, act_kind, wrow_red) in ir_graph.metadata.get("as4_fused_reducers", ()):
-                        rc_fr = lib.mesh_graph_set_as4_fused_reducer(
-                            handle,
-                            int(op_g),
-                            int(op_u),
-                            int(op_s),
-                            int(op_r),
-                            int(act_kind),
-                            int(wrow_red),
-                        )
-                        if rc_fr == 0:
-                            fused_reducer_ops.update((int(op_g), int(op_u), int(op_s), int(op_r)))
-                    for op_idx_air, plan in air_artifact.op_plans:
-                        if int(op_idx_air) in fused_reducer_ops:
-                            continue
-                        if getattr(plan, "as4_hetero_mode", 0) > 0:
-                            rc_h = lib.mesh_graph_set_op_as4_hetero(
-                                handle,
-                                int(op_idx_air),
-                                int(plan.as4_hetero_mode),
-                                int(plan.as4_n_ane),
-                                int(plan.as4_n_sme),
-                                int(plan.as4_n_gpu),
-                            )
-                            if rc_h != 0:
-                                continue
-                            if not plan.kernel:
-                                continue
-                        lib.mesh_graph_set_op_air_plan(
+                    lib.mesh_graph_destroy(handle)
+                    raise RuntimeError(f"mesh_graph_load_air_metallib failed with rc={rc_air}")
+                fused_reducer_ops: set[int] = set()
+                for (op_g, op_u, op_s, op_r, act_kind, wrow_red) in ir_graph.metadata.get("as4_fused_reducers", ()):
+                    rc_fr = lib.mesh_graph_set_as4_fused_reducer(
+                        handle,
+                        int(op_g),
+                        int(op_u),
+                        int(op_s),
+                        int(op_r),
+                        int(act_kind),
+                        int(wrow_red),
+                    )
+                    if rc_fr == 0:
+                        fused_reducer_ops.update((int(op_g), int(op_u), int(op_s), int(op_r)))
+                for op_idx_air, plan in air_artifact.op_plans:
+                    if int(op_idx_air) in fused_reducer_ops:
+                        continue
+                    if getattr(plan, "as4_hetero_mode", 0) > 0:
+                        rc_h = lib.mesh_graph_set_op_as4_hetero(
                             handle,
                             int(op_idx_air),
-                            plan.kernel.encode("utf-8"),
-                            int(plan.grid[0]), int(plan.grid[1]), int(plan.grid[2]),
-                            int(plan.tg[0]), int(plan.tg[1]), int(plan.tg[2]),
-                            int(plan.abi_tag),
-                            int(plan.weight_transform),
-                            plan.post_kernel.encode("utf-8") if plan.post_kernel else b"",
-                            int(plan.post_grid[0]), int(plan.post_grid[1]), int(plan.post_grid[2]),
-                            int(plan.post_tg[0]), int(plan.post_tg[1]), int(plan.post_tg[2]),
-                            int(plan.post_abi_tag),
+                            int(plan.as4_hetero_mode),
+                            int(plan.as4_n_ane),
+                            int(plan.as4_n_sme),
+                            int(plan.as4_n_gpu),
                         )
-        except Exception:
-            air_artifact = None
+                        if rc_h != 0:
+                            continue
+                        if not plan.kernel:
+                            continue
+                    lib.mesh_graph_set_op_air_plan(
+                        handle,
+                        int(op_idx_air),
+                        plan.kernel.encode("utf-8"),
+                        int(plan.grid[0]), int(plan.grid[1]), int(plan.grid[2]),
+                        int(plan.tg[0]), int(plan.tg[1]), int(plan.tg[2]),
+                        int(plan.abi_tag),
+                        int(plan.weight_transform),
+                        plan.post_kernel.encode("utf-8") if plan.post_kernel else b"",
+                        int(plan.post_grid[0]), int(plan.post_grid[1]), int(plan.post_grid[2]),
+                        int(plan.post_tg[0]), int(plan.post_tg[1]), int(plan.post_tg[2]),
+                        int(plan.post_abi_tag),
+                    )
 
     rc = lib.mesh_graph_compile(handle)
     if rc != 0:

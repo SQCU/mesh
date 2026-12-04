@@ -5748,7 +5748,7 @@ class PassPlanAirLowering:
             if cd.atom == AtomId.BF16 and not has_sparse:
                 return self._plan_bf16_linear(
                     M, N, K, accum_out=accum_out, has_sc=has_sc, cap=cap,
-                    ks4_thresh=ks4_thresh, air_gemm_kernel_name=air_gemm_kernel_name,
+                    air_gemm_kernel_name=air_gemm_kernel_name,
                 )
 
             # (c) Block-64 FP16-scale BF16 NAX (BLK64_FP16 x {INT4, INT6, INT8}, with optional SEL2 sparse!)
@@ -5853,7 +5853,7 @@ class PassPlanAirLowering:
                 k_pad = int(nd.attrs.get("k_padded", ((K + 63) // 64) * 64 if (K % 64) != 0 else K))
                 return self._plan_bf16_linear(
                     M, N, K, accum_out=False, has_sc=False, cap=cap,
-                    ks4_thresh=ks4_thresh, air_gemm_kernel_name=air_gemm_kernel_name,
+                    air_gemm_kernel_name=air_gemm_kernel_name,
                     k_padded=k_pad,
                 )
             return None
@@ -5914,6 +5914,25 @@ class PassPlanAirLowering:
                         as4_n_sme=n_sme,
                         as4_n_gpu=0,
                     )
+            if nd.mg_dtype == MG_DTYPE_BF16 and M > 0 and N > 0 and K >= 64 and (K % 64) == 0:
+                from .contract_ir import DualContractionAct, MixedTensorDomain, TensorAtom
+
+                bf_d = MixedTensorDomain.uniform(K, TensorAtom.BF16)
+                du = DualContractionAct(
+                    M=M, N=N, K=K, act_kind=act_kind,
+                    trans_b_g=True, trans_b_u=True,
+                    x_domain=bf_d, wg_domain=bf_d, wu_domain=bf_d,
+                )
+                bm, bn, nsg, _ = _solve_air_tile_from_monoid(cap, "bf16", M, N, K)
+                sig = _hl.blake2b(f"{du!r}:{bm}:{bn}:{nsg}".encode("utf-8"), digest_size=6).hexdigest()
+                kn = f"air_dual_{M}x{N}x{K}_{sig}"
+                return AirOpPlan(
+                    kernel=kn,
+                    grid=((M + bm - 1) // bm, (N + bn - 1) // bn, 1),
+                    tg=(nsg * 32, 1, 1),
+                    abi_tag=int(AirAbiTag.GENERIC_AIR),
+                    emitter_spec={"kind": "dual_contract_act_bf16", "dual": du, "BM": bm, "BN": bn, "nsg": nsg},
+                )
             return None
 
         # ---- 3. RMS_NORM (+ optional FWHT64 + optional INT8 quant) ----
@@ -6036,7 +6055,6 @@ class PassPlanAirLowering:
         accum_out: bool,
         has_sc: bool,
         cap: Any,
-        ks4_thresh: int,
         air_gemm_kernel_name: Any,
         k_padded: int = 0,
     ) -> AirOpPlan:
@@ -6542,12 +6560,28 @@ class PassSynthesizeBlockSplitDomains:
                     rewrites += 1
                     new_nodes.append(node)
 
-            elif node.kind == MG_OP_LINEAR:
+            elif node.kind in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH):
                 M_i, N_i, K_i = int(node.u[0]), int(node.u[1]), int(node.u[2])
-                bias_nm = node.inputs[2] if (len(node.inputs) > 2 and node.inputs[2] is not None) else None
+                is_lin_pub = (node.kind == MG_OP_LINEAR_PUBLISH)
+                bias_nm = None if is_lin_pub else (node.inputs[2] if (len(node.inputs) > 2 and node.inputs[2] is not None) else None)
                 softcap = float(node.f[0]) if node.f else 0.0
-                accum_nm = node.outputs[0] if int(node.u[3]) != 0 else None
+                accum_nm = None if is_lin_pub else (node.outputs[0] if int(node.u[3]) != 0 else None)
                 if K_i >= 64 and _val_is_bf16(node.inputs[0]) and _val_is_bf16(node.inputs[1]):
+                    # Uniform typed lowering for BOTH MG_OP_LINEAR and MG_OP_LINEAR_PUBLISH:
+                    # transfer any crossing_spec onto its downstream crossing op (published=0) so
+                    # row-parallel TP GEMMs go through the exact same typed I8/Mixed/AIR pipeline!
+                    if is_lin_pub and node.crossing_spec is not None and node.outputs:
+                        out_val = node.outputs[0]
+                        for cand in graph.nodes:
+                            if (
+                                cand.kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV)
+                                and cand.inputs
+                                and cand.inputs[0] == out_val
+                            ):
+                                if cand.crossing_spec is None:
+                                    cand.crossing_spec = node.crossing_spec
+                                cand.u[3] = 0  # consumer publishes via zero-copy /mesh0 or packed wire
+                                break
                     ec_lin = TensorContract.from_matmul(
                         (M_i, K_i), (N_i, K_i), trans_b=True, epilogue=EpilogueSpec(softcap=softcap)
                     )
@@ -6745,7 +6779,7 @@ class PassVerifyTypedDomains:
                 if du.x_domain is None or du.wg_domain is None or du.x_domain.mma_flavor(du.wg_domain) != "16@16_bf16":
                     raise TypeError(f"Node #{idx}: non-BF16 or untyped dual_contract_act survived into late lowering")
                 checked += 1
-            elif node.kind in (MG_OP_LINEAR, MG_OP_GATE_UP_ACT):
+            elif node.kind in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH, MG_OP_GATE_UP_ACT):
                 if "linear_domain" not in node.attrs:
                     raise TypeError(f"Node #{idx}: untyped {node.kind} reached late lowering")
                 checked += 1
