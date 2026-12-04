@@ -23,6 +23,8 @@
 #include <thread>
 #include <vector>
 
+#include "sm120_tile_abi.h"
+
 namespace {
 
 constexpr int kBlockThreads = 256;
@@ -555,34 +557,10 @@ __device__ __forceinline__ void decode_had6_pk_warp_block(
 // ============================================================================
 // Orthogonal Composable Tile-Transport Primitives:
 //   Fold(MonoidOp, Decode(WireCodec, IndexMap(Transport(VC, Encode(WireCodec, IndexMap(src))))))
-// Replaces the 19 copy-pasted {dispatch,combine,cp_softmax} x {bf16,had8,had6_pk}
-// x {contig,gather,scatter} kernels with 4 orthogonal traits + 2 C entry points.
-// ============================================================================
-
-enum Sm120TileWireCodec : int32_t {
-    SM120_TILE_CODEC_RAW_U8 = 0,
-    SM120_TILE_CODEC_BF16 = 1,
-    SM120_TILE_CODEC_HAD8 = 2,
-    SM120_TILE_CODEC_HAD6_PK = 3,
-};
-
-enum Sm120TileIndexMode : int32_t {
-    SM120_TILE_IDX_CONTIG = 0,
-    SM120_TILE_IDX_GATHER = 1,
-    SM120_TILE_IDX_SCATTER = 2,
-};
-
-enum Sm120TileMonoidOp : int32_t {
-    SM120_TILE_MONOID_OVERWRITE = 0,
-    SM120_TILE_MONOID_C0_ADD = 1,
-    SM120_TILE_MONOID_C1_ONLINE_SOFTMAX = 2,
-    SM120_TILE_MONOID_C2_AFFINE_SCAN = 3,
-    SM120_TILE_MONOID_C0_MAX = 4,         // Elementwise fmaxf fold (non-linear; forces skip_fwht=false)
-    SM120_TILE_MONOID_C0_MIN = 5,         // Elementwise fminf fold (non-linear; forces skip_fwht=false)
-    SM120_TILE_MONOID_C1_WELFORD = 6,     // Chan parallel Welford combine over aux[row*3 + {0:count, 1:mean, 2:m2}]
-    SM120_TILE_MONOID_C1_ONLINE_LSE = 7,  // Log-sum-exp in aux[row] (+ argmax payload pass-through)
-};
-
+// Canonical enums & POD descriptors (Sm120TileWireCodec, Sm120TileIndexMode,
+// Sm120TileMonoidOp, Sm120TileFlags, Sm120TilePublishDesc, Sm120TileAwaitFoldDesc)
+// are defined solely in "sm120_tile_abi.h" (generated from abi_schema.py).
+//
 // Aux buffer FP32 layouts (lockstep with Metal 4 rdma/mesh-tile-transfer.h):
 //   - C1_ONLINE_SOFTMAX: aux[row]                 (1 float/row: LSE in log2 or ln via FLAG_LSE_BASE_E)
 //   - C1_ONLINE_LSE:     aux[row]                 (1 float/row: LSE; payload selects argmax side if local_src != nullptr)
@@ -593,55 +571,7 @@ enum Sm120TileMonoidOp : int32_t {
 //       * FLAG_C2_DIAG_GAIN != 0: aux[row*row_elems + col]   (per-channel diagonal gain a; forces skip_fwht=false)
 //       * FLAG_C2_LOCAL_LEFT == 0: peer (+) local = (a_p * a_l, a_p * b_l + b_p)
 //       * FLAG_C2_LOCAL_LEFT != 0: local (+) peer = (a_l * a_p, a_l * b_p + b_l)
-enum Sm120TileFlags : int32_t {
-    SM120_TILE_FLAG_LSE_BASE_E = 1 << 0,     // C1 online softmax / LSE in natural log (else log2)
-    SM120_TILE_FLAG_SKIP_FWHT = 1 << 1,      // Basis-preserving Hadamard-domain publish/fold
-    SM120_TILE_FLAG_C2_LOCAL_LEFT = 1 << 2,  // C2_AFFINE_SCAN: local (+) peer = (a_l * a_p, a_l * b_p + b_l)
-    SM120_TILE_FLAG_C2_DIAG_GAIN = 1 << 3,   // C2_AFFINE_SCAN: per-channel diagonal gain aux[row*row_elems + col] (forces skip_fwht=false)
-};
-
-struct Sm120TilePublishDesc {
-    const void* src;
-    void* local_dst;
-    void* peer_dst;
-    int64_t num_rows;
-    int64_t row_elems;
-    int32_t wire_codec;
-    int32_t index_mode;
-    const void* row_indices;
-    const void* dev_row_count;
-    void* peer_count_dst;
-    int64_t src_row_limit;
-    int32_t num_aux;
-    const void* aux_src[3];
-    void* aux_local_dst[3];
-    void* aux_peer_dst[3];
-    int64_t aux_row_bytes[3];
-    int32_t vc_id;
-    int32_t flags;  // Reclaims 4B struct padding after vc_id (zero ABI size change)
-    const void* dev_seq;
-    void* dev_done;
-    void* peer_flag;
-};
-
-struct Sm120TileAwaitFoldDesc {
-    void* out;
-    const void* local_src;
-    const void* peer_src;
-    const void* local_aux;
-    const void* peer_aux;
-    void* out_aux;
-    const void* row_indices;
-    int64_t num_rows;
-    int64_t row_elems;
-    int32_t wire_codec;
-    int32_t index_mode;
-    int32_t monoid_op;
-    int32_t flags;
-    int32_t vc_id;
-    const void* local_flag;
-    void* dev_seq;
-};
+// ============================================================================
 
 __device__ __forceinline__ bool is_finite_f32(float x) {
     return (__float_as_uint(x) & 0x7F800000U) != 0x7F800000U;
@@ -2344,16 +2274,7 @@ struct NicRailFrameHdr {
     uint64_t payload_bytes;
 };
 
-struct Sm120NicRailVcPtrs {
-    void* tx_buf;
-    void* rx_buf;
-    void* tx_doorbell_base;
-    void* rx_doorbell_base;
-    void* tx_seq_dev;
-    void* tx_done_dev;
-    void* rx_seq_dev;
-    uint64_t slot_bytes;
-};
+// Sm120NicRailVcPtrs is defined solely in "sm120_tile_abi.h".
 
 static bool send_all_fd(int fd, const void* buf, size_t n) {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
@@ -2708,27 +2629,8 @@ int sm120_nic_rail_bind_vc_rail(void* handle, int vc_id, int rail_idx) {
     return static_cast<int>(cudaSuccess);
 }
 
-// CUDA-Graph-capturable descriptor for cross-node pinned-ring NIC publish & await-fold.
+// CUDA-Graph-capturable descriptor (Sm120NicRailGraphOpDesc) is defined solely in "sm120_tile_abi.h".
 // Executes zero-copy GPU kernels directly on stream_ptr with ZERO host blocking/sync.
-struct Sm120NicRailGraphOpDesc {
-    void* nic_handle;
-    void* out;
-    const void* local_src;
-    const void* local_aux;
-    void* out_aux;
-    const void* row_indices;
-    int64_t num_rows;
-    int64_t row_elems;
-    int64_t aux_row_bytes;
-    int32_t wire_codec;
-    int32_t index_mode;
-    int32_t monoid_op;
-    int32_t flags;
-    int32_t vc_id;
-    int32_t rail_idx;
-};
-static_assert(sizeof(Sm120NicRailGraphOpDesc) == 96, "Sm120NicRailGraphOpDesc ABI size must be 96 bytes");
-
 int sm120_nic_rail_publish_graph_op(const Sm120NicRailGraphOpDesc* desc, void* stream_ptr) {
     if (desc == nullptr || desc->nic_handle == nullptr) {
         return static_cast<int>(cudaErrorInvalidValue);

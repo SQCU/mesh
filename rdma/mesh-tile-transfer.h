@@ -104,3 +104,5 @@ int mg_tile_run_batch(
 #ifdef __cplusplus
 }
 #endif
+
+#include "mesh-tile-abi-check.h"

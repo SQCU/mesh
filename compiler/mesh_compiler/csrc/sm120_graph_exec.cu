@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "sm120_tile_abi.h"
+
 extern "C" {
 int64_t sm120_contract_gemm_scratch_bytes(int32_t batch, int32_t M, int32_t N, int32_t K, int32_t ta, int32_t tb, int32_t sym);
 int sm120_contract_gemm_bf16_ex(
@@ -101,100 +103,10 @@ struct Sm120Fa4FnTable {
     Sm120TileTransportFn tile_publish;
     Sm120TileTransportFn tile_await_fold;
 };
+static_assert(sizeof(Sm120Fa4FnTable) == 64, "Sm120Fa4FnTable ABI sizeof mismatch");
 
-struct Sm120NicRailGraphOpDesc {
-    void* nic_handle;
-    void* out;
-    const void* local_src;
-    const void* local_aux;
-    void* out_aux;
-    const void* row_indices;
-    int64_t num_rows;
-    int64_t row_elems;
-    int64_t aux_row_bytes;
-    int32_t wire_codec;
-    int32_t index_mode;
-    int32_t monoid_op;
-    int32_t flags;
-    int32_t vc_id;
-    int32_t rail_idx;
-};
-static_assert(sizeof(Sm120NicRailGraphOpDesc) == 96, "Sm120NicRailGraphOpDesc ABI size must be 96 bytes");
-
-struct Sm120TilePublishDesc {
-    const void* src;
-    void* local_dst;
-    void* peer_dst;
-    int64_t num_rows;
-    int64_t row_elems;
-    int32_t wire_codec;
-    int32_t index_mode;
-    const void* row_indices;
-    const void* dev_row_count;
-    void* peer_count_dst;
-    int64_t src_row_limit;
-    int32_t num_aux;
-    const void* aux_src[3];
-    void* aux_local_dst[3];
-    void* aux_peer_dst[3];
-    int64_t aux_row_bytes[3];
-    int32_t vc_id;
-    int32_t flags;  // bit 1: SM120_TILE_FLAG_SKIP_FWHT (reclaims 4B padding after vc_id)
-    const void* dev_seq;
-    void* dev_done;
-    void* peer_flag;
-};
-
-struct Sm120TileAwaitFoldDesc {
-    void* out;
-    const void* local_src;
-    const void* peer_src;
-    const void* local_aux;
-    const void* peer_aux;
-    void* out_aux;
-    const void* row_indices;
-    int64_t num_rows;
-    int64_t row_elems;
-    int32_t wire_codec;
-    int32_t index_mode;
-    int32_t monoid_op;
-    int32_t flags;
-    int32_t vc_id;
-    const void* local_flag;
-    void* dev_seq;
-};
-
-enum Sm120GraphOpKind : int32_t {
-    SM120_GRAPH_OP_LINEAR = 1, SM120_GRAPH_OP_CONTRACT = 2, SM120_GRAPH_OP_GATE_UP_ACT = 3,
-    SM120_GRAPH_OP_RMS_NORM = 4, SM120_GRAPH_OP_CROSSING_SUM_NORM = 5, SM120_GRAPH_OP_HEAD_NORM_ROPE = 6,
-    SM120_GRAPH_OP_ELEMENTWISE = 7, SM120_GRAPH_OP_EMBEDDING = 8, SM120_GRAPH_OP_GATHER_ROWS = 9,
-    SM120_GRAPH_OP_CONCAT = 10, SM120_GRAPH_OP_TRANSPOSE = 11, SM120_GRAPH_OP_ZERO_F32 = 12,
-    SM120_GRAPH_OP_FA4_BF16 = 13, SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD = 14, SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD = 15,
-    SM120_GRAPH_OP_OPT_ADAMW = 16, SM120_GRAPH_OP_OPT_MUON_NS = 17, SM120_GRAPH_OP_CONTRACT_FP8 = 18,
-    SM120_GRAPH_OP_PACK_DOMAIN = 19, SM120_GRAPH_OP_FA4_TYPED = 20, SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4 = 21,
-    SM120_GRAPH_OP_TILE_PUBLISH = 22, SM120_GRAPH_OP_TILE_AWAIT_FOLD = 23, SM120_GRAPH_OP_STREAM_JOIN = 24,
-    SM120_GRAPH_OP_NIC_PUBLISH = 25, SM120_GRAPH_OP_NIC_AWAIT_FOLD = 26,
-};
-
-enum Sm120EwSubOp : int32_t {
-    SM120_EW_ADD = 0, SM120_EW_MUL = 1, SM120_EW_SCALE = 2, SM120_EW_ADD_SCALE = 3,
-    SM120_EW_GELU = 4, SM120_EW_SILU = 5, SM120_EW_RELU = 6, SM120_EW_COPY = 7,
-    SM120_EW_MUL_SLICE = 8, SM120_EW_RES_SCALE = 9, SM120_EW_TANH = 10, SM120_EW_SOFTCAP = 11,
-    SM120_EW_SIGMOID = 12, SM120_EW_SUB = 13, SM120_EW_ADD_CONST = 14, SM120_EW_RSUB_CONST = 15,
-    SM120_EW_DIV = 16, SM120_EW_EXP = 17, SM120_EW_RSQRT = 18, SM120_EW_NEG = 19,
-    SM120_EW_CLAMP = 20, SM120_EW_SILU_MUL = 21, SM120_EW_GELU_MUL = 22,
-    SM120_EW_CAST_BF16_F32 = 23, SM120_EW_CAST_F32_BF16 = 24,
-};
-
-struct Sm120OpDesc {
-    int32_t op_kind;
-    int32_t flags;
-    int32_t in_slots[8];
-    int32_t out_slots[4];
-    int64_t u[8];
-    float   f[4];
-};
-static_assert(sizeof(Sm120OpDesc) == 136, "Sm120OpDesc ABI size must be 136 bytes");
+// Sm120NicRailGraphOpDesc, Sm120TilePublishDesc, Sm120TileAwaitFoldDesc,
+// Sm120GraphOpKind, Sm120EwSubOp, and Sm120OpDesc are defined solely in "sm120_tile_abi.h".
 
 namespace {
 
@@ -800,7 +712,7 @@ __global__ void sm120_pack_tensor_fp8_single_block_kernel(
 // Whole-Graph Plan & Native C++ / CUDA-Graph Executor
 // ============================================================================
 
-constexpr int32_t kGraphMaxAuxStreams = 7;
+constexpr int32_t kGraphMaxAuxStreams = SM120_GRAPH_MAX_AUX_STREAMS;
 
 struct Sm120GraphPlan {
     Sm120OpDesc* ops;
@@ -1019,10 +931,10 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
              op.op_kind == SM120_GRAPH_OP_TILE_AWAIT_FOLD ||
              op.op_kind == SM120_GRAPH_OP_NIC_PUBLISH ||
              op.op_kind == SM120_GRAPH_OP_NIC_AWAIT_FOLD);
-        const int32_t tile_lane = is_tile_op ? ((op.flags >> 24) & 0x7) : 0;
+        const int32_t tile_lane = is_tile_op ? sm120_unpack_tile_stream_lane(op.flags) : 0;
         // Main-stream compute ops after an active aux wave implicitly see completed aux joins
         // ONLY when bit 27 (explicit join) is set on a tile op or when a non-tile op has bit 30 set.
-        if (!is_tile_op && active_aux_mask != 0u && ((op.flags & (1 << 30)) != 0)) {
+        if (!is_tile_op && active_aux_mask != 0u && ((op.flags & (1 << SM120_GRAPH_NON_TILE_JOIN_BIT)) != 0)) {
             rc = join_aux_streams(0x7Fu);
             if (rc != 0) return rc;
         }
@@ -1327,12 +1239,13 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 d.src_row_limit = op.u[2];
                 d.aux_row_bytes[0] = op.u[3];
                 d.num_aux = (d.aux_src[0] && d.aux_row_bytes[0] > 0) ? 1 : 0;
-                d.wire_codec = op.flags & 0xF;
-                d.index_mode = (op.flags >> 4) & 0xF;
-                d.vc_id = (op.flags >> 8) & 0xFF;
-                d.flags = (op.flags >> 16) & 0xF;
+                const Sm120UnpackedTilePubFlags uf = sm120_unpack_tile_pub_flags(op.flags);
+                d.wire_codec = uf.wire_codec;
+                d.index_mode = uf.index_mode;
+                d.vc_id = uf.vc_id;
+                d.flags = uf.tile_flags;
                 rc = p->fa4_tbl.tile_publish(&d, op_st_vp);
-                if (rc == 0 && tile_lane > 0 && ((op.flags & (1 << 27)) != 0)) {
+                if (rc == 0 && tile_lane > 0 && uf.explicit_join) {
                     rc = join_aux_streams(1u << (tile_lane - 1));
                 }
                 break;
@@ -1354,13 +1267,14 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 d.dev_seq = sp(op.in_slots[6]);
                 d.num_rows = op.u[0];
                 d.row_elems = op.u[1];
-                d.wire_codec = op.flags & 0xF;
-                d.index_mode = (op.flags >> 4) & 0xF;
-                d.monoid_op = (op.flags >> 8) & 0xF;
-                d.vc_id = (op.flags >> 12) & 0xFF;
-                d.flags = (op.flags >> 20) & 0xF;
+                const Sm120UnpackedTileFoldFlags uf = sm120_unpack_tile_fold_flags(op.flags);
+                d.wire_codec = uf.wire_codec;
+                d.index_mode = uf.index_mode;
+                d.monoid_op = uf.monoid_op;
+                d.vc_id = uf.vc_id;
+                d.flags = uf.tile_flags;
                 rc = p->fa4_tbl.tile_await_fold(&d, op_st_vp);
-                if (rc == 0 && tile_lane > 0 && ((op.flags & (1 << 27)) != 0)) {
+                if (rc == 0 && tile_lane > 0 && uf.explicit_join) {
                     rc = join_aux_streams(1u << (tile_lane - 1));
                 }
                 break;
@@ -1386,13 +1300,14 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 d.row_elems = op.u[1];
                 d.aux_row_bytes = op.u[2];
                 d.rail_idx = static_cast<int32_t>(op.u[3]);
-                d.wire_codec = op.flags & 0xF;
-                d.index_mode = (op.flags >> 4) & 0xF;
-                d.monoid_op = (op.flags >> 8) & 0xF;
-                d.vc_id = (op.flags >> 12) & 0xFF;
-                d.flags = (op.flags >> 20) & 0xF;
+                const Sm120UnpackedTileFoldFlags uf = sm120_unpack_tile_fold_flags(op.flags);
+                d.wire_codec = uf.wire_codec;
+                d.index_mode = uf.index_mode;
+                d.monoid_op = uf.monoid_op;
+                d.vc_id = uf.vc_id;
+                d.flags = uf.tile_flags;
                 rc = fn(&d, op_st_vp);
-                if (rc == 0 && tile_lane > 0 && ((op.flags & (1 << 27)) != 0)) {
+                if (rc == 0 && tile_lane > 0 && uf.explicit_join) {
                     rc = join_aux_streams(1u << (tile_lane - 1));
                 }
                 break;
@@ -1533,7 +1448,7 @@ void* sm120_graph_create(
             ops[i].op_kind == SM120_GRAPH_OP_TILE_AWAIT_FOLD ||
             ops[i].op_kind == SM120_GRAPH_OP_NIC_PUBLISH ||
             ops[i].op_kind == SM120_GRAPH_OP_NIC_AWAIT_FOLD) {
-            const int32_t lane = (ops[i].flags >> 24) & 0x7;
+            const int32_t lane = sm120_unpack_tile_stream_lane(ops[i].flags);
             if (lane > 0 && lane <= kGraphMaxAuxStreams) needed_lanes |= (1u << (lane - 1));
         }
     }

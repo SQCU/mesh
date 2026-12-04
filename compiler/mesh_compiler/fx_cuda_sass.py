@@ -98,107 +98,42 @@ SM120_OP_FUSED_ADD_RMS_NORM = 1001
 SM120_OP_SKINNY_GEMV_BF16 = 1002
 SM120_OP_OPAQUE_USE = 1004
 
-# Native SM120 Whole-Graph Executor tile/NIC transport op kinds (matches sm120_graph_exec.cu)
-SM120_GRAPH_OP_TILE_PUBLISH = 22
-SM120_GRAPH_OP_TILE_AWAIT_FOLD = 23
-SM120_GRAPH_OP_STREAM_JOIN = 24
-SM120_GRAPH_OP_NIC_PUBLISH = 25
-SM120_GRAPH_OP_NIC_AWAIT_FOLD = 26
-
-# Wire codec, index mode, extended monoid (0..7), and flag (bits 0..3) enums (matches sm120_ep_ipc.cu)
-SM120_TILE_CODEC_RAW_U8 = 0
-SM120_TILE_CODEC_BF16 = 1
-SM120_TILE_CODEC_HAD8 = 2
-SM120_TILE_CODEC_HAD6_PK = 3
-
-SM120_TILE_IDX_CONTIG = 0
-SM120_TILE_IDX_GATHER = 1
-SM120_TILE_IDX_SCATTER = 2
-
-SM120_TILE_MONOID_OVERWRITE = 0
-SM120_TILE_MONOID_C0_ADD = 1
-SM120_TILE_MONOID_C1_ONLINE_SOFTMAX = 2
-SM120_TILE_MONOID_C2_AFFINE_SCAN = 3
-SM120_TILE_MONOID_C0_MAX = 4
-SM120_TILE_MONOID_C0_MIN = 5
-SM120_TILE_MONOID_C1_WELFORD = 6
-SM120_TILE_MONOID_C1_ONLINE_LSE = 7
-
-SM120_TILE_FLAG_LSE_BASE_E = 1 << 0
-SM120_TILE_FLAG_SKIP_FWHT = 1 << 1
-SM120_TILE_FLAG_C2_LOCAL_LEFT = 1 << 2
-SM120_TILE_FLAG_C2_DIAG_GAIN = 1 << 3
-
-_SM120_NON_FWHT_MONOIDS = frozenset({
+# Canonical SM120 graph-op, wire-codec, index-mode, monoid, flag enums, and
+# verified non-overlapping bitfield packers (single source of truth: .abi_schema).
+from .abi_schema import (
+    NON_FWHT_MONOID_OPS as _SM120_NON_FWHT_MONOIDS,
+    SM120_GRAPH_OP_NIC_AWAIT_FOLD,
+    SM120_GRAPH_OP_NIC_PUBLISH,
+    SM120_GRAPH_OP_STREAM_JOIN,
+    SM120_GRAPH_OP_TILE_AWAIT_FOLD,
+    SM120_GRAPH_OP_TILE_PUBLISH,
+    SM120_TILE_CODEC_BF16,
+    SM120_TILE_CODEC_HAD6_PK,
+    SM120_TILE_CODEC_HAD8,
+    SM120_TILE_CODEC_RAW_U8,
+    SM120_TILE_FLAG_C2_DIAG_GAIN,
+    SM120_TILE_FLAG_C2_LOCAL_LEFT,
+    SM120_TILE_FLAG_LSE_BASE_E,
+    SM120_TILE_FLAG_SKIP_FWHT,
+    SM120_TILE_IDX_CONTIG,
+    SM120_TILE_IDX_GATHER,
+    SM120_TILE_IDX_SCATTER,
+    SM120_TILE_MONOID_C0_ADD,
     SM120_TILE_MONOID_C0_MAX,
     SM120_TILE_MONOID_C0_MIN,
-})
-
-
-def pack_sm120_tile_flags(
-    *,
-    lse_base_e: bool = False,
-    skip_fwht: bool = False,
-    c2_local_left: bool = False,
-    c2_diag_gain: bool = False,
-    monoid_op: int = SM120_TILE_MONOID_OVERWRITE,
-) -> int:
-    """Pack 4-bit ``Sm120TileFlags`` enforcing FWHT soundness on non-homomorphic ops."""
-    flags = 0
-    if lse_base_e:
-        flags |= SM120_TILE_FLAG_LSE_BASE_E
-    if c2_local_left:
-        flags |= SM120_TILE_FLAG_C2_LOCAL_LEFT
-    if c2_diag_gain:
-        flags |= SM120_TILE_FLAG_C2_DIAG_GAIN
-    if skip_fwht and not c2_diag_gain and int(monoid_op) not in _SM120_NON_FWHT_MONOIDS:
-        flags |= SM120_TILE_FLAG_SKIP_FWHT
-    return flags & 0xF
-
-
-def pack_sm120_tile_publish_op_flags(
-    *,
-    wire_codec: int = SM120_TILE_CODEC_BF16,
-    index_mode: int = SM120_TILE_IDX_CONTIG,
-    vc_id: int = 0,
-    tile_flags: int = 0,
-    stream_lane: int = 0,
-    explicit_join: bool = False,
-) -> int:
-    """Pack ``Sm120OpDesc.flags`` for ``SM120_GRAPH_OP_TILE_PUBLISH``."""
-    return (
-        (int(wire_codec) & 0xF)
-        | ((int(index_mode) & 0xF) << 4)
-        | ((int(vc_id) & 0xFF) << 8)
-        | ((int(tile_flags) & 0xF) << 16)
-        | ((int(stream_lane) & 0x7) << 24)
-        | ((1 << 27) if explicit_join else 0)
-    )
-
-
-def pack_sm120_tile_fold_op_flags(
-    *,
-    wire_codec: int = SM120_TILE_CODEC_BF16,
-    index_mode: int = SM120_TILE_IDX_CONTIG,
-    monoid_op: int = SM120_TILE_MONOID_OVERWRITE,
-    vc_id: int = 0,
-    tile_flags: int = 0,
-    stream_lane: int = 0,
-    explicit_join: bool = False,
-) -> int:
-    """Pack ``Sm120OpDesc.flags`` for ``TILE_AWAIT_FOLD``, ``NIC_PUBLISH``, and ``NIC_AWAIT_FOLD``."""
-    eff_flags = int(tile_flags) & 0xF
-    if (eff_flags & SM120_TILE_FLAG_C2_DIAG_GAIN) or int(monoid_op) in _SM120_NON_FWHT_MONOIDS:
-        eff_flags &= ~SM120_TILE_FLAG_SKIP_FWHT
-    return (
-        (int(wire_codec) & 0xF)
-        | ((int(index_mode) & 0xF) << 4)
-        | ((int(monoid_op) & 0xF) << 8)
-        | ((int(vc_id) & 0xFF) << 12)
-        | (eff_flags << 20)
-        | ((int(stream_lane) & 0x7) << 24)
-        | ((1 << 27) if explicit_join else 0)
-    )
+    SM120_TILE_MONOID_C1_ONLINE_LSE,
+    SM120_TILE_MONOID_C1_ONLINE_SOFTMAX,
+    SM120_TILE_MONOID_C1_WELFORD,
+    SM120_TILE_MONOID_C2_AFFINE_SCAN,
+    SM120_TILE_MONOID_OVERWRITE,
+    TileMonoidOp,
+    pack_sm120_tile_flags,
+    pack_sm120_tile_fold_op_flags,
+    pack_sm120_tile_publish_op_flags,
+    resolve_tile_index_mode,
+    resolve_tile_monoid_op,
+    resolve_tile_wire_codec,
+)
 
 
 def build_sm120_tile_publish_op(
@@ -489,42 +424,15 @@ class _FlowTransferUnit:
 
 
 def _map_wire_codec_to_sm120(codec_name: str) -> int:
-    name = str(codec_name).lower()
-    if name == "raw_u8":
-        return SM120_TILE_CODEC_RAW_U8
-    if name in ("had8", "had8_gather"):
-        return SM120_TILE_CODEC_HAD8
-    if name == "had6_pk":
-        return SM120_TILE_CODEC_HAD6_PK
-    return SM120_TILE_CODEC_BF16
+    return int(resolve_tile_wire_codec(codec_name))
 
 
 def _map_index_kind_to_sm120(kind_val: str) -> int:
-    kv = str(kind_val).lower()
-    if kv == "gather":
-        return SM120_TILE_IDX_GATHER
-    if kv == "scatter":
-        return SM120_TILE_IDX_SCATTER
-    return SM120_TILE_IDX_CONTIG
+    return int(resolve_tile_index_mode(kind_val))
 
 
 def _map_monoid_kind_to_sm120(monoid_kind: str) -> int:
-    mk = str(monoid_kind).lower()
-    if mk in ("c0_add", "c0_sum", "sum", "add"):
-        return SM120_TILE_MONOID_C0_ADD
-    if mk in ("c1_online_softmax", "online_softmax"):
-        return SM120_TILE_MONOID_C1_ONLINE_SOFTMAX
-    if mk in ("c2_affine_scan", "affine_scan", "c2_matrix_scan", "matrix_scan"):
-        return SM120_TILE_MONOID_C2_AFFINE_SCAN
-    if mk in ("c0_max", "max"):
-        return SM120_TILE_MONOID_C0_MAX
-    if mk in ("c0_min", "min"):
-        return SM120_TILE_MONOID_C0_MIN
-    if mk in ("welford", "c1_welford"):
-        return SM120_TILE_MONOID_C1_WELFORD
-    if mk in ("online_lse", "c1_online_lse"):
-        return SM120_TILE_MONOID_C1_ONLINE_LSE
-    return SM120_TILE_MONOID_OVERWRITE
+    return int(resolve_tile_monoid_op(monoid_kind, default=TileMonoidOp.OVERWRITE))
 
 
 def _edge_is_nic_tier(edge: Any, link: Any | None) -> bool:

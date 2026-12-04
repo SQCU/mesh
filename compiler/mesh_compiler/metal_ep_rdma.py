@@ -33,6 +33,30 @@ from typing import Any
 
 import torch
 
+from .abi_schema import (
+    MG_TILE_CODEC_BF16,
+    MG_TILE_CODEC_HAD6_PK,
+    MG_TILE_CODEC_HAD8,
+    MG_TILE_FLAG_AUX_WELFORD3,
+    MG_TILE_FLAG_C2_DIAG_GAIN,
+    MG_TILE_FLAG_C2_LOCAL_LEFT,
+    MG_TILE_FLAG_LSE_BASE_E,
+    MG_TILE_FLAG_SKIP_FWHT,
+    MG_TILE_FLAG_SPIN_WAIT,
+    MG_TILE_IDX_CONTIG,
+    MG_TILE_IDX_GATHER,
+    MG_TILE_IDX_SCATTER,
+    MG_TILE_MONOID_C0_ADD,
+    MG_TILE_MONOID_C0_MAX,
+    MG_TILE_MONOID_C0_MIN,
+    MG_TILE_MONOID_C1_ONLINE_LSE,
+    MG_TILE_MONOID_C1_ONLINE_SOFTMAX,
+    MG_TILE_MONOID_C1_WELFORD,
+    MG_TILE_MONOID_C2_AFFINE_SCAN,
+    MG_TILE_MONOID_OVERWRITE,
+    MgTileAwaitFoldDesc,
+    MgTilePublishDesc,
+)
 from .algebra import ALG_C1_LIFTED, RED_ONLINE_SOFTMAX_F32
 from .codec import CODEC_BF16, CODEC_HAD_INT6_PK, CODEC_HAD_INT8
 from .codec_registry import (
@@ -2990,66 +3014,8 @@ def schedule_metal_tile_transfers(
     )
 
 
-class MgTilePublishDesc(ctypes.Structure):
-    """Exact ctypes mirror of ``MgTilePublishDesc`` in ``rdma/mesh-tile-transfer.h``."""
-
-    _fields_ = [
-        ("src", ctypes.c_void_p),
-        ("peer_wire", ctypes.c_void_p),
-        ("aux_src", ctypes.c_void_p),
-        ("aux_peer", ctypes.c_void_p),
-        ("row_indices", ctypes.c_void_p),
-        ("num_rows", ctypes.c_uint32),
-        ("row_elems", ctypes.c_uint32),
-        ("wire_codec", ctypes.c_uint32),
-        ("index_mode", ctypes.c_uint32),
-        ("vc_id", ctypes.c_uint32),
-        ("ring_slot", ctypes.c_uint32),
-        ("seq_val", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-    ]
-
-
-class MgTileAwaitFoldDesc(ctypes.Structure):
-    """Exact ctypes mirror of ``MgTileAwaitFoldDesc`` in ``rdma/mesh-tile-transfer.h``."""
-
-    _fields_ = [
-        ("out", ctypes.c_void_p),
-        ("local_src", ctypes.c_void_p),
-        ("peer_wire", ctypes.c_void_p),
-        ("local_aux", ctypes.c_void_p),
-        ("peer_aux", ctypes.c_void_p),
-        ("out_aux", ctypes.c_void_p),
-        ("row_indices", ctypes.c_void_p),
-        ("num_rows", ctypes.c_uint32),
-        ("row_elems", ctypes.c_uint32),
-        ("wire_codec", ctypes.c_uint32),
-        ("index_mode", ctypes.c_uint32),
-        ("monoid_op", ctypes.c_uint32),
-        ("vc_id", ctypes.c_uint32),
-        ("ring_slot", ctypes.c_uint32),
-        ("seq_val", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-    ]
-
-
-MG_TILE_CODEC_BF16, MG_TILE_CODEC_HAD8, MG_TILE_CODEC_HAD6_PK = 1, 2, 3
-MG_TILE_IDX_CONTIG, MG_TILE_IDX_GATHER, MG_TILE_IDX_SCATTER = 0, 1, 2
-MG_TILE_MONOID_OVERWRITE = 0
-MG_TILE_MONOID_C0_ADD = 1
-MG_TILE_MONOID_C1_ONLINE_SOFTMAX = 2
-MG_TILE_MONOID_C2_AFFINE_SCAN = 3
-MG_TILE_MONOID_C0_MAX = 4
-MG_TILE_MONOID_C0_MIN = 5
-MG_TILE_MONOID_C1_WELFORD = 6
-MG_TILE_MONOID_C1_ONLINE_LSE = 7
-
-MG_TILE_FLAG_LSE_BASE_E = 1 << 0
-MG_TILE_FLAG_SKIP_FWHT = 1 << 1
-MG_TILE_FLAG_C2_LOCAL_LEFT = 1 << 2
-MG_TILE_FLAG_C2_DIAG_GAIN = 1 << 3
-MG_TILE_FLAG_AUX_WELFORD3 = 1 << 4
-MG_TILE_FLAG_SPIN_WAIT = 1 << 16
+# Canonical Metal 4 POD descriptors (MgTilePublishDesc, MgTileAwaitFoldDesc) and
+# MG_TILE_* lockstep constants are imported from .abi_schema (single source of truth).
 
 _METAL_TILE_CODEC_MAP: dict[str | int, int] = {
     "bf16": MG_TILE_CODEC_BF16,

@@ -59,60 +59,73 @@ MG_OP_DRAFT_GATHER_GQA_FWD, MG_OP_DRAFT_GATHER_GQA_BWD = _ir("MG_OP_DRAFT_GATHER
 MG_OP_LM_HEAD_TOPK_CE_BWD, MG_OP_DRAFT_GATHER_GQA_BWD_CTX = _ir("MG_OP_LM_HEAD_TOPK_CE_BWD", 117), _ir("MG_OP_DRAFT_GATHER_GQA_BWD_CTX", 118)
 MG_OP_OPT_ADAMW, MG_OP_OPT_MUON_NS, MG_OP_AIR_KERNEL = _ir("MG_OP_OPT_ADAMW", 119), _ir("MG_OP_OPT_MUON_NS", 125), _ir("MG_OP_AIR_KERNEL", 128)
 
-(
-    SM120_GRAPH_OP_LINEAR, SM120_GRAPH_OP_CONTRACT, SM120_GRAPH_OP_GATE_UP_ACT,
-    SM120_GRAPH_OP_RMS_NORM, SM120_GRAPH_OP_CROSSING_SUM_NORM, SM120_GRAPH_OP_HEAD_NORM_ROPE,
-    SM120_GRAPH_OP_ELEMENTWISE, SM120_GRAPH_OP_EMBEDDING, SM120_GRAPH_OP_GATHER_ROWS,
-    SM120_GRAPH_OP_CONCAT, SM120_GRAPH_OP_TRANSPOSE, SM120_GRAPH_OP_ZERO_F32,
-    SM120_GRAPH_OP_FA4_BF16, SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD, SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD,
-    SM120_GRAPH_OP_OPT_ADAMW, SM120_GRAPH_OP_OPT_MUON_NS, SM120_GRAPH_OP_CONTRACT_FP8,
-    SM120_GRAPH_OP_PACK_DOMAIN, SM120_GRAPH_OP_FA4_TYPED, SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4,
-    SM120_GRAPH_OP_TILE_PUBLISH, SM120_GRAPH_OP_TILE_AWAIT_FOLD,
-) = range(1, 24)
+from .abi_schema import (
+    SM120_EW_ADD,
+    SM120_EW_ADD_CONST,
+    SM120_EW_ADD_SCALE,
+    SM120_EW_CAST_BF16_F32,
+    SM120_EW_CAST_F32_BF16,
+    SM120_EW_CLAMP,
+    SM120_EW_COPY,
+    SM120_EW_DIV,
+    SM120_EW_EXP,
+    SM120_EW_GELU,
+    SM120_EW_GELU_MUL,
+    SM120_EW_MUL,
+    SM120_EW_MUL_SLICE,
+    SM120_EW_NEG,
+    SM120_EW_RELU,
+    SM120_EW_RES_SCALE,
+    SM120_EW_RSQRT,
+    SM120_EW_RSUB_CONST,
+    SM120_EW_SCALE,
+    SM120_EW_SIGMOID,
+    SM120_EW_SILU,
+    SM120_EW_SILU_MUL,
+    SM120_EW_SOFTCAP,
+    SM120_EW_SUB,
+    SM120_EW_TANH,
+    SM120_GRAPH_OP_CONCAT,
+    SM120_GRAPH_OP_CONTRACT,
+    SM120_GRAPH_OP_CONTRACT_FP8,
+    SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4,
+    SM120_GRAPH_OP_CROSSING_SUM_NORM,
+    SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD,
+    SM120_GRAPH_OP_ELEMENTWISE,
+    SM120_GRAPH_OP_EMBEDDING,
+    SM120_GRAPH_OP_FA4_BF16,
+    SM120_GRAPH_OP_FA4_TYPED,
+    SM120_GRAPH_OP_GATE_UP_ACT,
+    SM120_GRAPH_OP_GATHER_ROWS,
+    SM120_GRAPH_OP_HEAD_NORM_ROPE,
+    SM120_GRAPH_OP_LINEAR,
+    SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD,
+    SM120_GRAPH_OP_NIC_AWAIT_FOLD,
+    SM120_GRAPH_OP_NIC_PUBLISH,
+    SM120_GRAPH_OP_OPT_ADAMW,
+    SM120_GRAPH_OP_OPT_MUON_NS,
+    SM120_GRAPH_OP_PACK_DOMAIN,
+    SM120_GRAPH_OP_RMS_NORM,
+    SM120_GRAPH_OP_STREAM_JOIN,
+    SM120_GRAPH_OP_TILE_AWAIT_FOLD,
+    SM120_GRAPH_OP_TILE_PUBLISH,
+    SM120_GRAPH_OP_TRANSPOSE,
+    SM120_GRAPH_OP_ZERO_F32,
+    SM120_TILE_IDX_CONTIG,
+    Sm120Fa4FnTable,
+    Sm120OpDesc,
+    pack_sm120_tile_flags,
+    pack_sm120_tile_fold_op_flags,
+    pack_sm120_tile_publish_op_flags,
+    resolve_tile_monoid_op,
+    resolve_tile_wire_codec,
+)
 
 _PACK_DOMAIN_CODE: dict[str, int] = {"quant_row_fp8": 0, "quant_col_vt_fp8": 1, "quant_row_i8": 2, "pack_mixed_bf16_nvfp4": 3, "quant_tensor_fp8": 4}
 
 
-class Sm120Fa4FnTable(ctypes.Structure):
-    _fields_ = [
-        ("fa4_bf16", ctypes.c_void_p),
-        ("fa4_fp8", ctypes.c_void_p),
-        ("fa4_fp8_full", ctypes.c_void_p),
-        ("fa4_i8", ctypes.c_void_p),
-        ("fa4_mixed_nvfp4", ctypes.c_void_p),
-        ("contract_mixed_nvfp4", ctypes.c_void_p),
-        ("tile_publish", ctypes.c_void_p),
-        ("tile_await_fold", ctypes.c_void_p),
-    ]
-
-
-# Native Elementwise Sub-Ops (0..15 match MG_EW_*, 16..24 extended)
-(
-    SM120_EW_ADD, SM120_EW_MUL, SM120_EW_SCALE, SM120_EW_ADD_SCALE,
-    SM120_EW_GELU, SM120_EW_SILU, SM120_EW_RELU, SM120_EW_COPY,
-    SM120_EW_MUL_SLICE, SM120_EW_RES_SCALE, SM120_EW_TANH, SM120_EW_SOFTCAP,
-    SM120_EW_SIGMOID, SM120_EW_SUB, SM120_EW_ADD_CONST, SM120_EW_RSUB_CONST,
-    SM120_EW_DIV, SM120_EW_EXP, SM120_EW_RSQRT, SM120_EW_NEG,
-    SM120_EW_CLAMP, SM120_EW_SILU_MUL, SM120_EW_GELU_MUL,
-    SM120_EW_CAST_BF16_F32, SM120_EW_CAST_F32_BF16,
-) = range(25)
-
-
 class UnsupportedMeshIROpError(RuntimeError):
     """Fail-closed compile-time error raised when a MeshIRGraph node cannot be lowered to SM120."""
-
-
-class Sm120OpDesc(ctypes.Structure):
-    """Flat POD C++ descriptor matching ``struct Sm120OpDesc`` in ``csrc/sm120_graph_exec.cu``."""
-
-    _fields_ = [
-        ("op_kind", ctypes.c_int32),
-        ("flags", ctypes.c_int32),
-        ("in_slots", ctypes.c_int32 * 8),
-        ("out_slots", ctypes.c_int32 * 4),
-        ("u", ctypes.c_int64 * 8),
-        ("f", ctypes.c_float * 4),
-    ]
 
 
 assert ctypes.sizeof(Sm120OpDesc) == 136, f"Sm120OpDesc ABI mismatch: {ctypes.sizeof(Sm120OpDesc)}"
@@ -129,6 +142,7 @@ _CSRC_DIR = Path(__file__).resolve().parent / "csrc"
 _FA4_CU_PATH = _CSRC_DIR / "sm120_fa4_ops.cu"
 _OPS_CU_PATH = _CSRC_DIR / "sm120_contract_ops.cu"
 _GRAPH_EXEC_CU_PATH = _CSRC_DIR / "sm120_graph_exec.cu"
+_TILE_ABI_H_PATH = _CSRC_DIR / "sm120_tile_abi.h"
 _CACHE_DIR = Path.home() / ".cache" / "mesh" / "sm120"
 
 _LIB_LOCK = threading.Lock()
@@ -201,12 +215,13 @@ def _build_cached_cuda_so(
     arch: str = "sm_120a",
     nvcc: str = "nvcc",
     extra_flags: Sequence[str] = (),
+    hash_deps: Sequence[Path] = (),
     force: bool = False,
 ) -> Path:
-    for src in sources:
+    for src in (*sources, *hash_deps):
         if not src.is_file():
             raise FileNotFoundError(f"Missing SM120 CUDA source: {src}")
-    h = _sources_sha256(sources, tag)
+    h = _sources_sha256((*sources, *hash_deps), tag)
     so_path = Path(output_path) if output_path is not None else (_CACHE_DIR / f"{lib_stem}_{h}.so")
     so_path.parent.mkdir(parents=True, exist_ok=True)
     if not force and so_path.is_file():
@@ -312,9 +327,10 @@ def compile_sm120_ops_lib(
     output_path: str | Path | None = None, *, arch: str = "sm_120a", nvcc: str = "nvcc", force: bool = False,
 ) -> Path:
     """Compile ``csrc/sm120_contract_ops.cu`` + ``csrc/sm120_graph_exec.cu`` into ``libsm120_contract_ops.so``."""
+    deps = (_TILE_ABI_H_PATH,) if _TILE_ABI_H_PATH.is_file() else ()
     return _build_cached_cuda_so(
         (_OPS_CU_PATH, _GRAPH_EXEC_CU_PATH), "libsm120_contract_ops", arch,
-        output_path=output_path, arch=arch, nvcc=nvcc, extra_flags=("-lcuda",), force=force,
+        output_path=output_path, arch=arch, nvcc=nvcc, extra_flags=("-lcuda",), hash_deps=deps, force=force,
     )
 
 
@@ -324,7 +340,12 @@ def _candidate_ops_lib_paths(lib_path: str | Path | None = None, arch: str = "sm
         if v := os.environ.get(k):
             cands.append(Path(v))
     if _OPS_CU_PATH.is_file() and _GRAPH_EXEC_CU_PATH.is_file():
-        cands.append(_CACHE_DIR / f"libsm120_contract_ops_{_sources_sha256((_OPS_CU_PATH, _GRAPH_EXEC_CU_PATH), arch)}.so")
+        hash_srcs = (
+            (_OPS_CU_PATH, _GRAPH_EXEC_CU_PATH, _TILE_ABI_H_PATH)
+            if _TILE_ABI_H_PATH.is_file()
+            else (_OPS_CU_PATH, _GRAPH_EXEC_CU_PATH)
+        )
+        cands.append(_CACHE_DIR / f"libsm120_contract_ops_{_sources_sha256(hash_srcs, arch)}.so")
     cands.extend((_CSRC_DIR / "libsm120_contract_ops.so", Path(__file__).resolve().parent / "libsm120_contract_ops.so", Path("/usr/local/lib/libsm120_contract_ops.so")))
     return tuple(cands)
 
@@ -1609,33 +1630,11 @@ class SM120CollectiveBinding:
 
 
 def _sm120_tile_codec_id(codec_name: str) -> int:
-    nm = str(codec_name).strip().lower()
-    if nm == "had6_pk":
-        return 3
-    if nm in ("had8", "had8_gather"):
-        return 2
-    if nm == "raw_u8":
-        return 0
-    return 1
+    return int(resolve_tile_wire_codec(codec_name))
 
 
 def _sm120_tile_monoid_id(monoid_kind: str) -> int:
-    mk = str(monoid_kind).strip().lower()
-    if mk == "overwrite":
-        return 0
-    if mk in ("online_softmax", "c1_online_softmax"):
-        return 2
-    if mk in ("affine_scan", "c2_affine_scan", "matrix_scan", "c2_matrix_scan"):
-        return 3
-    if mk in ("max", "c0_max"):
-        return 4
-    if mk in ("min", "c0_min"):
-        return 5
-    if mk in ("welford", "c1_welford"):
-        return 6
-    if mk in ("online_lse", "c1_online_lse"):
-        return 7
-    return 1
+    return int(resolve_tile_monoid_op(monoid_kind))
 
 
 def _resolve_sm120_collective_descriptor_ids(
@@ -2386,7 +2385,11 @@ class CompiledSM120MeshGraph:
                             vc_id = int(tok.vc.vc_id) & 0xFF
                             chunk_rows = max(1, int(tok.row_hi - tok.row_lo))
                             if fop.kind == "tile_publish":
-                                flags = (wc_id & 0xF) | (0 << 4) | (vc_id << 8)
+                                flags = pack_sm120_tile_publish_op_flags(
+                                    wire_codec=wc_id,
+                                    index_mode=SM120_TILE_IDX_CONTIG,
+                                    vc_id=vc_id,
+                                )
                                 descs.append(
                                     _make_op_desc(
                                         SM120_GRAPH_OP_TILE_PUBLISH,
@@ -2398,7 +2401,12 @@ class CompiledSM120MeshGraph:
                                 )
                             else:
                                 mon_id = _sm120_tile_monoid_id(edge.monoid_kind)
-                                flags = (wc_id & 0xF) | (0 << 4) | ((mon_id & 0xF) << 8) | (vc_id << 12)
+                                flags = pack_sm120_tile_fold_op_flags(
+                                    wire_codec=wc_id,
+                                    index_mode=SM120_TILE_IDX_CONTIG,
+                                    monoid_op=mon_id,
+                                    vc_id=vc_id,
+                                )
                                 descs.append(
                                     _make_op_desc(
                                         SM120_GRAPH_OP_TILE_AWAIT_FOLD,
@@ -2807,7 +2815,12 @@ def build_welford_tile_fold_desc(
     prog = lift_welford_to_tile_ir(int(batch), int(rows), int(cols), eps=float(eps))
     wc_id = _sm120_tile_codec_id(wire_codec)
     mon_id = _sm120_tile_monoid_id("welford")
-    flags = (wc_id & 0xF) | (0 << 4) | ((mon_id & 0xF) << 8) | ((int(vc_id) & 0xFF) << 12)
+    flags = pack_sm120_tile_fold_op_flags(
+        wire_codec=wc_id,
+        index_mode=SM120_TILE_IDX_CONTIG,
+        monoid_op=mon_id,
+        vc_id=int(vc_id) & 0xFF,
+    )
     desc = _make_op_desc(
         SM120_GRAPH_OP_TILE_AWAIT_FOLD,
         flags=flags,
@@ -2847,7 +2860,12 @@ def build_online_lse_tile_fold_desc(
     prog = lift_chunked_lse_to_tile_ir(ce_contract)
     wc_id = _sm120_tile_codec_id(wire_codec)
     mon_id = _sm120_tile_monoid_id("online_lse")
-    flags = (wc_id & 0xF) | (0 << 4) | ((mon_id & 0xF) << 8) | ((int(vc_id) & 0xFF) << 12)
+    flags = pack_sm120_tile_fold_op_flags(
+        wire_codec=wc_id,
+        index_mode=SM120_TILE_IDX_CONTIG,
+        monoid_op=mon_id,
+        vc_id=int(vc_id) & 0xFF,
+    )
     desc = _make_op_desc(
         SM120_GRAPH_OP_TILE_AWAIT_FOLD,
         flags=flags,
@@ -2920,14 +2938,27 @@ def build_c2_prefix_scan_tile_fold_descs(
     )
     wc_id = _sm120_tile_codec_id(wire_codec)
     mon_id = _sm120_tile_monoid_id("c2_affine_scan")
-    diag_flag = 0 if is_scalar else (1 << 3)  # SM120_TILE_FLAG_C2_DIAG_GAIN
     descs: list[Sm120OpDesc] = []
     for idx, edge in enumerate(tgraph.edges):
         vc_id = int(edge.tier) & 0xFF
-        local_left_flag = (1 << 2) if edge.operand_order == "local_left" else 0  # SM120_TILE_FLAG_C2_LOCAL_LEFT
-        tile_flags = (local_left_flag | diag_flag) & 0xF
-        pub_flags = (wc_id & 0xF) | (0 << 4) | (vc_id << 8) | (tile_flags << 16)
-        fold_flags = (wc_id & 0xF) | (0 << 4) | ((mon_id & 0xF) << 8) | (vc_id << 12) | (tile_flags << 20)
+        tile_flags = pack_sm120_tile_flags(
+            c2_local_left=(edge.operand_order == "local_left"),
+            c2_diag_gain=(not is_scalar),
+            monoid_op=mon_id,
+        )
+        pub_flags = pack_sm120_tile_publish_op_flags(
+            wire_codec=wc_id,
+            index_mode=SM120_TILE_IDX_CONTIG,
+            vc_id=vc_id,
+            tile_flags=tile_flags,
+        )
+        fold_flags = pack_sm120_tile_fold_op_flags(
+            wire_codec=wc_id,
+            index_mode=SM120_TILE_IDX_CONTIG,
+            monoid_op=mon_id,
+            vc_id=vc_id,
+            tile_flags=tile_flags,
+        )
         descs.append(
             _make_op_desc(
                 SM120_GRAPH_OP_TILE_PUBLISH,
@@ -2975,8 +3006,9 @@ __all__ = [
     "SM120_GRAPH_OP_ELEMENTWISE", "SM120_GRAPH_OP_EMBEDDING", "SM120_GRAPH_OP_FA4_BF16",
     "SM120_GRAPH_OP_FA4_TYPED", "SM120_GRAPH_OP_GATE_UP_ACT", "SM120_GRAPH_OP_GATHER_ROWS",
     "SM120_GRAPH_OP_HEAD_NORM_ROPE", "SM120_GRAPH_OP_LINEAR", "SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD",
+    "SM120_GRAPH_OP_NIC_AWAIT_FOLD", "SM120_GRAPH_OP_NIC_PUBLISH",
     "SM120_GRAPH_OP_OPT_ADAMW", "SM120_GRAPH_OP_OPT_MUON_NS", "SM120_GRAPH_OP_PACK_DOMAIN",
-    "SM120_GRAPH_OP_RMS_NORM", "SM120_GRAPH_OP_TILE_AWAIT_FOLD", "SM120_GRAPH_OP_TILE_PUBLISH",
+    "SM120_GRAPH_OP_RMS_NORM", "SM120_GRAPH_OP_STREAM_JOIN", "SM120_GRAPH_OP_TILE_AWAIT_FOLD", "SM120_GRAPH_OP_TILE_PUBLISH",
     "SM120_GRAPH_OP_TRANSPOSE", "SM120_GRAPH_OP_ZERO_F32",
     "CompiledFactorizedDraftCUDA", "CompiledSM120DraftStep", "CompiledSM120MeshGraph",
     "DraftGatherGQAAutograd", "LMHeadTopKCEAutograd",

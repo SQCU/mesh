@@ -24,6 +24,30 @@ from typing import Any
 
 import torch
 
+from .abi_schema import (
+    SM120_TILE_CODEC_BF16,
+    SM120_TILE_CODEC_HAD6_PK,
+    SM120_TILE_CODEC_HAD8,
+    SM120_TILE_CODEC_RAW_U8,
+    SM120_TILE_FLAG_C2_DIAG_GAIN,
+    SM120_TILE_FLAG_C2_LOCAL_LEFT,
+    SM120_TILE_FLAG_LSE_BASE_E,
+    SM120_TILE_FLAG_SKIP_FWHT,
+    SM120_TILE_IDX_CONTIG,
+    SM120_TILE_IDX_GATHER,
+    SM120_TILE_IDX_SCATTER,
+    SM120_TILE_MONOID_C0_ADD,
+    SM120_TILE_MONOID_C0_MAX,
+    SM120_TILE_MONOID_C0_MIN,
+    SM120_TILE_MONOID_C1_ONLINE_LSE,
+    SM120_TILE_MONOID_C1_ONLINE_SOFTMAX,
+    SM120_TILE_MONOID_C1_WELFORD,
+    SM120_TILE_MONOID_C2_AFFINE_SCAN,
+    SM120_TILE_MONOID_OVERWRITE,
+    Sm120NicRailVcPtrs,
+    Sm120TileAwaitFoldDesc,
+    Sm120TilePublishDesc,
+)
 from .codec_registry import (
     ALG_C0_COMM,
     CollectiveEffect,
@@ -438,72 +462,8 @@ def _bind_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
-class Sm120TilePublishDesc(ctypes.Structure):
-    """POD descriptor for ``sm120_tile_publish`` (WireCodec x IndexMap x Aux x VirtualChannel)."""
-
-    _fields_ = [
-        ("src", ctypes.c_void_p),
-        ("local_dst", ctypes.c_void_p),
-        ("peer_dst", ctypes.c_void_p),
-        ("num_rows", ctypes.c_int64),
-        ("row_elems", ctypes.c_int64),
-        ("wire_codec", ctypes.c_int32),
-        ("index_mode", ctypes.c_int32),
-        ("row_indices", ctypes.c_void_p),
-        ("dev_row_count", ctypes.c_void_p),
-        ("peer_count_dst", ctypes.c_void_p),
-        ("src_row_limit", ctypes.c_int64),
-        ("num_aux", ctypes.c_int32),
-        ("aux_src", ctypes.c_void_p * 3),
-        ("aux_local_dst", ctypes.c_void_p * 3),
-        ("aux_peer_dst", ctypes.c_void_p * 3),
-        ("aux_row_bytes", ctypes.c_int64 * 3),
-        ("vc_id", ctypes.c_int32),
-        ("flags", ctypes.c_int32),
-        ("dev_seq", ctypes.c_void_p),
-        ("dev_done", ctypes.c_void_p),
-        ("peer_flag", ctypes.c_void_p),
-    ]
-
-
-class Sm120TileAwaitFoldDesc(ctypes.Structure):
-    """POD descriptor for ``sm120_tile_await_fold`` (VirtualChannel x WireCodec x IndexMap x MonoidOp)."""
-
-    _fields_ = [
-        ("out", ctypes.c_void_p),
-        ("local_src", ctypes.c_void_p),
-        ("peer_src", ctypes.c_void_p),
-        ("local_aux", ctypes.c_void_p),
-        ("peer_aux", ctypes.c_void_p),
-        ("out_aux", ctypes.c_void_p),
-        ("row_indices", ctypes.c_void_p),
-        ("num_rows", ctypes.c_int64),
-        ("row_elems", ctypes.c_int64),
-        ("wire_codec", ctypes.c_int32),
-        ("index_mode", ctypes.c_int32),
-        ("monoid_op", ctypes.c_int32),
-        ("flags", ctypes.c_int32),
-        ("vc_id", ctypes.c_int32),
-        ("local_flag", ctypes.c_void_p),
-        ("dev_seq", ctypes.c_void_p),
-    ]
-
-
-SM120_TILE_CODEC_RAW_U8, SM120_TILE_CODEC_BF16, SM120_TILE_CODEC_HAD8, SM120_TILE_CODEC_HAD6_PK = 0, 1, 2, 3
-SM120_TILE_IDX_CONTIG, SM120_TILE_IDX_GATHER, SM120_TILE_IDX_SCATTER = 0, 1, 2
-SM120_TILE_MONOID_OVERWRITE = 0
-SM120_TILE_MONOID_C0_ADD = 1
-SM120_TILE_MONOID_C1_ONLINE_SOFTMAX = 2
-SM120_TILE_MONOID_C2_AFFINE_SCAN = 3
-SM120_TILE_MONOID_C0_MAX = 4
-SM120_TILE_MONOID_C0_MIN = 5
-SM120_TILE_MONOID_C1_WELFORD = 6
-SM120_TILE_MONOID_C1_ONLINE_LSE = 7
-
-SM120_TILE_FLAG_LSE_BASE_E = 1 << 0
-SM120_TILE_FLAG_SKIP_FWHT = 1 << 1
-SM120_TILE_FLAG_C2_LOCAL_LEFT = 1 << 2
-SM120_TILE_FLAG_C2_DIAG_GAIN = 1 << 3
+# Canonical POD descriptors (Sm120TilePublishDesc, Sm120TileAwaitFoldDesc) and
+# SM120_TILE_* enum constants are imported from .abi_schema (single source of truth).
 
 
 def _wire_codec_to_tile_enum(codec: str | int) -> int:
@@ -3693,19 +3653,7 @@ def launch_sm120_recurrent_carry_step(
     )
 
 
-class Sm120NicRailVcPtrs(ctypes.Structure):
-    """Device-accessible pinned-ring pointers for one cross-node NIC VirtualChannel."""
-
-    _fields_ = [
-        ("tx_buf", ctypes.c_void_p),
-        ("rx_buf", ctypes.c_void_p),
-        ("tx_doorbell_base", ctypes.c_void_p),
-        ("rx_doorbell_base", ctypes.c_void_p),
-        ("tx_seq_dev", ctypes.c_void_p),
-        ("tx_done_dev", ctypes.c_void_p),
-        ("rx_seq_dev", ctypes.c_void_p),
-        ("slot_bytes", ctypes.c_uint64),
-    ]
+# Sm120NicRailVcPtrs is imported from .abi_schema (single source of truth).
 
 
 class Sm120NicRailTransport:
