@@ -16,6 +16,7 @@ import hashlib
 import math
 import struct
 import threading
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -72,99 +73,102 @@ from .sm120_moe_sass import (
     build_moe_nvfp4_fc2_reduce_cubin,
     moe_sass_smem_bytes,
 )
+from .sm120_nvrtc_runtime import (
+    CUDA_SUCCESS as _CUDA_SUCCESS,
+    CudaDriverBinding,
+    find_library,
+    pack_kernel_args,
+)
+from .vreg_verifier import KernelLaunchContract, KernelLaunchContractError
 
-_LIBCUDA: ctypes.CDLL | None = None
+_CUDA_DRIVER: CudaDriverBinding | None = None
 _LIBCUDART: ctypes.CDLL | None = None
+_DRIVER_LOCK = threading.Lock()
 _P2P_LOCK = threading.Lock()
 _P2P_ACCESS_CACHE: dict[tuple[int, int], bool] = {}
 
-_CUDA_SUCCESS = 0
 _CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 704
 
 
+def _get_cuda_driver() -> CudaDriverBinding:
+    """Return the shared ``CudaDriverBinding`` singleton from ``sm120_nvrtc_runtime``."""
+    global _CUDA_DRIVER
+    if _CUDA_DRIVER is None:
+        with _DRIVER_LOCK:
+            if _CUDA_DRIVER is None:
+                drv = CudaDriverBinding()
+                lib = drv.lib
+                if hasattr(lib, "cuGetErrorName"):
+                    lib.cuGetErrorName.argtypes = [
+                        ctypes.c_int,
+                        ctypes.POINTER(ctypes.c_char_p),
+                    ]
+                    lib.cuGetErrorName.restype = ctypes.c_int
+                if hasattr(lib, "cuMemsetD8_v2"):
+                    lib.cuMemsetD8_v2.argtypes = [
+                        ctypes.c_uint64,
+                        ctypes.c_ubyte,
+                        ctypes.c_size_t,
+                    ]
+                    lib.cuMemsetD8_v2.restype = ctypes.c_int
+                _CUDA_DRIVER = drv
+    return _CUDA_DRIVER
+
+
 def _get_libcuda() -> ctypes.CDLL:
-    global _LIBCUDA
-    if _LIBCUDA is None:
-        lib = ctypes.CDLL("libcuda.so.1")
-        lib.cuCtxGetCurrent.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-        lib.cuCtxGetCurrent.restype = ctypes.c_int
-        lib.cuModuleLoadData.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_void_p,
-        ]
-        lib.cuModuleLoadData.restype = ctypes.c_int
-        lib.cuModuleGetFunction.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_void_p,
-            ctypes.c_char_p,
-        ]
-        lib.cuModuleGetFunction.restype = ctypes.c_int
-        lib.cuModuleUnload.argtypes = [ctypes.c_void_p]
-        lib.cuModuleUnload.restype = ctypes.c_int
-        lib.cuLaunchKernel.argtypes = [
-            ctypes.c_void_p,  # f
-            ctypes.c_uint,  # gridDimX
-            ctypes.c_uint,  # gridDimY
-            ctypes.c_uint,  # gridDimZ
-            ctypes.c_uint,  # blockDimX
-            ctypes.c_uint,  # blockDimY
-            ctypes.c_uint,  # blockDimZ
-            ctypes.c_uint,  # sharedMemBytes
-            ctypes.c_void_p,  # hStream
-            ctypes.POINTER(ctypes.c_void_p),  # kernelParams
-            ctypes.POINTER(ctypes.c_void_p),  # extra
-        ]
-        lib.cuLaunchKernel.restype = ctypes.c_int
-        lib.cuGetErrorName.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
-        lib.cuGetErrorName.restype = ctypes.c_int
-        lib.cuMemsetD8_v2.argtypes = [
-            ctypes.c_uint64,
-            ctypes.c_ubyte,
-            ctypes.c_size_t,
-        ]
-        lib.cuMemsetD8_v2.restype = ctypes.c_int
-        _LIBCUDA = lib
-    return _LIBCUDA
+    return _get_cuda_driver().lib
 
 
 def _get_libcudart() -> ctypes.CDLL | None:
     global _LIBCUDART
     if _LIBCUDART is None:
-        for cand in ("libcudart.so", "libcudart.so.13", "libcudart.so.12"):
-            try:
-                lib = ctypes.CDLL(cand)
-                lib.cudaDeviceCanAccessPeer.argtypes = [
-                    ctypes.POINTER(ctypes.c_int),
-                    ctypes.c_int,
-                    ctypes.c_int,
-                ]
-                lib.cudaDeviceCanAccessPeer.restype = ctypes.c_int
-                lib.cudaDeviceEnablePeerAccess.argtypes = [ctypes.c_int, ctypes.c_uint]
-                lib.cudaDeviceEnablePeerAccess.restype = ctypes.c_int
-                lib.cudaGetLastError.argtypes = []
-                lib.cudaGetLastError.restype = ctypes.c_int
-                _LIBCUDART = lib
-                break
-            except OSError:
-                continue
+        lib = find_library(
+            "SM120_CUDART_LIB",
+            ("libcudart.so", "libcudart.so.13", "libcudart.so.12"),
+        )
+        if lib is not None:
+            lib.cudaDeviceCanAccessPeer.argtypes = [
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            lib.cudaDeviceCanAccessPeer.restype = ctypes.c_int
+            lib.cudaDeviceEnablePeerAccess.argtypes = [ctypes.c_int, ctypes.c_uint]
+            lib.cudaDeviceEnablePeerAccess.restype = ctypes.c_int
+            lib.cudaGetLastError.argtypes = []
+            lib.cudaGetLastError.restype = ctypes.c_int
+            _LIBCUDART = lib
     return _LIBCUDART
 
 
 def _check_cu(rc: int, op: str) -> None:
-    if rc == 0:
+    if rc == _CUDA_SUCCESS:
         return
     lib = _get_libcuda()
-    name = ctypes.c_char_p()
-    lib.cuGetErrorName(rc, ctypes.byref(name))
-    err_str = name.value.decode() if name.value else f"code={rc}"
+    err_str = f"code={rc}"
+    if hasattr(lib, "cuGetErrorName"):
+        name = ctypes.c_char_p()
+        lib.cuGetErrorName(rc, ctypes.byref(name))
+        if name.value:
+            err_str = name.value.decode()
     raise RuntimeError(f"CUDA Driver API {op} failed: {err_str} ({rc})")
 
 
 def _current_ctx_id() -> int:
-    lib = _get_libcuda()
     ctx = ctypes.c_void_p()
-    _check_cu(lib.cuCtxGetCurrent(ctypes.byref(ctx)), "cuCtxGetCurrent")
+    _check_cu(_get_libcuda().cuCtxGetCurrent(ctypes.byref(ctx)), "cuCtxGetCurrent")
     return int(ctx.value or 0)
+
+
+def _ensure_cuda_ctx_id(device_index: int) -> int:
+    """Ensure PyTorch has initialized a CUDA context on ``device_index`` and return its handle."""
+    if not torch.cuda.is_initialized():
+        torch.cuda.init()
+    ctx_id = _current_ctx_id()
+    if ctx_id == 0:
+        _ = torch.empty(1, device=f"cuda:{device_index}")
+        ctx_id = _current_ctx_id()
+    return ctx_id
 
 
 def is_sm120_cuda_device(device: torch.device | int | None = None) -> bool:
@@ -238,8 +242,41 @@ class LoadedKernel:
     cubin_ref: bytes
 
 
+_PARAM_LAYOUT_TO_CTYPE: dict[str, str] = {"u64": "ptr", "u32": "u32", "f32": "f32"}
+
+
+def _pack_assembled_params(
+    assembled: AssembledCubin, param_values: Mapping[str, Any]
+) -> list[ctypes._SimpleCData]:
+    """Validate bounds and pack ``AssembledCubin.param_layout`` via ``pack_kernel_args``."""
+    kinds: list[str] = []
+    vals: list[Any] = []
+    for p in assembled.param_layout.params:
+        val = param_values[p.name]
+        if p.kind == "u64":
+            iv = int(val)
+            if not (0 <= iv <= 0xFFFFFFFFFFFFFFFF):
+                raise OverflowError(f"u64 param {p.name!r} out of range: {iv}")
+            vals.append(iv)
+        elif p.kind == "u32":
+            iv = int(val)
+            if not (0 <= iv <= 0xFFFFFFFF):
+                raise OverflowError(f"u32 param {p.name!r} out of range: {iv}")
+            vals.append(iv)
+        elif p.kind == "f32":
+            vals.append(float(val))
+        else:
+            raise ValueError(f"Unsupported param kind {p.kind!r}")
+        kinds.append(_PARAM_LAYOUT_TO_CTYPE[p.kind])
+    return pack_kernel_args(kinds, vals, label=assembled.name)
+
+
 class Sm120KernelCache:
-    """Thread-safe per-(cubin_sha256, name, device_index, cu_context) cache of loaded SM120 cubins."""
+    """Thread-safe per-(cubin_sha256, name, device_index, cu_context) cache of loaded SM120 cubins.
+
+    Delegates module loading, ``KernelLaunchContract`` enforcement, argument
+    packing, and ``cuLaunchKernel`` to ``sm120_nvrtc_runtime.CudaDriverBinding``.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -247,12 +284,7 @@ class Sm120KernelCache:
 
     def get_or_load(self, assembled: AssembledCubin, device_index: int) -> LoadedKernel:
         with torch.cuda.device(device_index):
-            if not torch.cuda.is_initialized():
-                torch.cuda.init()
-            ctx_id = _current_ctx_id()
-            if ctx_id == 0:
-                _ = torch.empty(1, device=f"cuda:{device_index}")
-                ctx_id = _current_ctx_id()
+            ctx_id = _ensure_cuda_ctx_id(device_index)
             key = (assembled.cubin_sha256, assembled.name, device_index, ctx_id)
             loaded = self._cache.get(key)
             if loaded is not None:
@@ -266,28 +298,16 @@ class Sm120KernelCache:
                         f"SM120 SASS kernel {assembled.name!r} was not preloaded before "
                         "CUDA graph capture; call preload_sm120_kernels() before capture."
                     )
-                lib = _get_libcuda()
-                mod = ctypes.c_void_p()
-                buf = ctypes.create_string_buffer(assembled.cubin)
-                _check_cu(
-                    lib.cuModuleLoadData(ctypes.byref(mod), ctypes.cast(buf, ctypes.c_void_p)),
-                    f"cuModuleLoadData({assembled.name})",
+                mod_h, fn_h = _get_cuda_driver().load_module_data(
+                    assembled.cubin,
+                    assembled.name,
+                    smem_bytes=0,
+                    use_ex=False,
                 )
-                fn = ctypes.c_void_p()
-                try:
-                    _check_cu(
-                        lib.cuModuleGetFunction(
-                            ctypes.byref(fn), mod, assembled.name.encode("ascii")
-                        ),
-                        f"cuModuleGetFunction({assembled.name})",
-                    )
-                except Exception:
-                    lib.cuModuleUnload(mod)
-                    raise
                 loaded = LoadedKernel(
                     assembled=assembled,
-                    module_handle=int(mod.value or 0),
-                    func_handle=int(fn.value or 0),
+                    module_handle=mod_h,
+                    func_handle=fn_h,
                     cubin_ref=assembled.cubin,
                 )
                 self._cache[key] = loaded
@@ -299,9 +319,12 @@ class Sm120KernelCache:
         device_index: int,
         grid: tuple[int, int, int],
         block: tuple[int, int, int],
-        param_values: dict[str, Any],
+        param_values: Mapping[str, Any],
         stream_ptr: int | None = None,
         smem_bytes: int = 0,
+        *,
+        ptr_addrs: Mapping[str, int] | None = None,
+        shape_dims: Mapping[str, int] | None = None,
     ) -> None:
         if any(g <= 0 for g in grid) or any(b <= 0 for b in block):
             raise ValueError(f"Grid {grid} and block {block} dimensions must be positive")
@@ -313,47 +336,25 @@ class Sm120KernelCache:
             assembled.launch_contract.validate_launch(
                 block_dim=block,
                 smem_bytes=int(smem_bytes),
+                ptr_addrs=ptr_addrs,
+                shape_dims=shape_dims,
             )
+        c_vals = _pack_assembled_params(assembled, param_values)
         # Keep the target device context current across lookup, stream query, AND launch!
         with torch.cuda.device(device_index):
             loaded = self.get_or_load(assembled, device_index)
-            layout = loaded.assembled.param_layout
-            c_vals: list[Any] = []
-            for p in layout.params:
-                val = param_values[p.name]
-                if p.kind == "u64":
-                    iv = int(val)
-                    if not (0 <= iv <= 0xFFFFFFFFFFFFFFFF):
-                        raise OverflowError(f"u64 param {p.name!r} out of range: {iv}")
-                    c_vals.append(ctypes.c_uint64(iv))
-                elif p.kind == "u32":
-                    iv = int(val)
-                    if not (0 <= iv <= 0xFFFFFFFF):
-                        raise OverflowError(f"u32 param {p.name!r} out of range: {iv}")
-                    c_vals.append(ctypes.c_uint32(iv))
-                elif p.kind == "f32":
-                    c_vals.append(ctypes.c_float(float(val)))
-                else:
-                    raise ValueError(f"Unsupported param kind {p.kind!r}")
-            arg_ptrs = (ctypes.c_void_p * len(c_vals))(*(ctypes.addressof(v) for v in c_vals))
             if stream_ptr is None:
                 stream_ptr = int(torch.cuda.current_stream(device_index).cuda_stream)
-            lib = _get_libcuda()
-            _check_cu(
-                lib.cuLaunchKernel(
-                    ctypes.c_void_p(loaded.func_handle),
-                    grid[0],
-                    grid[1],
-                    grid[2],
-                    block[0],
-                    block[1],
-                    block[2],
-                    int(smem_bytes),
-                    ctypes.c_void_p(stream_ptr),
-                    arg_ptrs,
-                    None,
-                ),
-                f"cuLaunchKernel({loaded.assembled.name})",
+            _get_cuda_driver().launch_kernel(
+                loaded.func_handle,
+                grid,
+                block,
+                c_vals,
+                smem_bytes=int(smem_bytes),
+                stream=int(stream_ptr),
+                contract=assembled.launch_contract,
+                ptr_addrs=ptr_addrs,
+                shape_dims=shape_dims,
             )
 
 
@@ -406,6 +407,144 @@ def _is_raw_bf16_launchable(
         and not t.is_conj()
         and (t.data_ptr() % align_bytes) == 0
     )
+
+
+def _is_valid_layer_scalar(t: torch.Tensor, expected_device: torch.device) -> bool:
+    return (t.numel() == 0) or (
+        t.is_cuda
+        and t.device == expected_device
+        and t.dtype in (torch.bfloat16, torch.float32)
+        and t.numel() == 1
+        and not t.is_neg()
+        and not t.is_conj()
+    )
+
+
+def _is_valid_1d_bf16_weight(
+    w: torch.Tensor, h_dim: int, expected_device: torch.device, *, optional: bool = False
+) -> bool:
+    if optional and w.numel() == 0:
+        return True
+    return (
+        w.ndim == 1
+        and int(w.shape[0]) == h_dim
+        and _is_raw_bf16_launchable(w, expected_device=expected_device)
+    )
+
+
+def _can_p2p_peer(
+    local_dev: torch.device,
+    *peer_tensors: torch.Tensor,
+    bidirectional: bool = False,
+) -> tuple[bool, bool]:
+    """Return ``(same_device, can_p2p)`` for one or more peer tensors on a common peer device."""
+    peer_dev = peer_tensors[0].device
+    same_dev = all(t.device == local_dev for t in peer_tensors)
+    if same_dev:
+        return True, True
+    can_p2p = (
+        local_dev.type == "cuda"
+        and all(t.is_cuda and t.device == peer_dev for t in peer_tensors)
+        and enable_p2p_peer_access(
+            int(local_dev.index), int(peer_dev.index), bidirectional=bidirectional
+        )
+    )
+    return False, can_p2p
+
+
+def _alloc_post_ffn_outputs(
+    shape: tuple[int, ...], has_next: bool, dtype: torch.dtype, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out_res = torch.empty(shape, dtype=dtype, device=device)
+    out_next = (
+        torch.empty(shape, dtype=dtype, device=device)
+        if has_next
+        else torch.empty((0,), dtype=dtype, device=device)
+    )
+    return out_res, out_next
+
+
+def _post_ffn_common_params(
+    residual: torch.Tensor,
+    w_post: torch.Tensor,
+    layer_scalar: torch.Tensor,
+    w_next: torch.Tensor,
+    out_res: torch.Tensor,
+    out_next: torch.Tensor,
+    h_dim: int,
+    eps: float,
+) -> dict[str, int]:
+    has_scalar = layer_scalar.numel() > 0
+    has_next = w_next.numel() > 0
+    return {
+        "p_res": residual.data_ptr(),
+        "p_w_post": w_post.data_ptr(),
+        "p_scalar": layer_scalar.data_ptr() if has_scalar else 0,
+        "p_w_next": w_next.data_ptr() if has_next else 0,
+        "p_out_res": out_res.data_ptr(),
+        "p_out_next": out_next.data_ptr() if has_next else 0,
+        "h_dim": h_dim,
+        "eps_bits": _f32_bits(eps),
+        "inv_h_bits": _f32_bits(1.0 / float(h_dim)),
+        "has_next_norm": 1 if has_next else 0,
+        "has_scalar": 1 if has_scalar else 0,
+        "scalar_is_bf16": (
+            1 if (has_scalar and layer_scalar.dtype == torch.bfloat16) else 0
+        ),
+    }
+
+
+def _launch_with_peer_events(
+    local_stream: torch.cuda.Stream,
+    peer_tensors: Sequence[torch.Tensor],
+    same_device: bool,
+    launch_fn: Callable[[], None],
+) -> None:
+    """Bracket a P2P consumer kernel launch with cross-GPU producer-ready & consumer-done events."""
+    peer_stream = None
+    if not same_device:
+        peer_stream = torch.cuda.current_stream(peer_tensors[0].device.index)
+        ready_evt = torch.cuda.Event()
+        ready_evt.record(peer_stream)
+        local_stream.wait_event(ready_evt)
+    launch_fn()
+    if peer_stream is not None:
+        for pt in peer_tensors:
+            pt.record_stream(local_stream)
+        done_evt = torch.cuda.Event()
+        done_evt.record(local_stream)
+        peer_stream.wait_event(done_evt)
+
+
+def _launch_monotonic_spin_phases(
+    cubin: AssembledCubin,
+    dev_idx: int,
+    m: int,
+    base_params: Mapping[str, Any],
+    stream_ptr: int,
+    smem_bytes: int,
+) -> None:
+    """Launch 1-phase (M=1) or 3-phase (M>1) device-monotonic N_SLOTS=2 spin-poll kernel."""
+    phases = ((1, 7),) if m == 1 else ((1, 1), (m, 2), (1, 4))
+    for grid_m, pmask in phases:
+        _KERNEL_CACHE.launch(
+            cubin,
+            dev_idx,
+            grid=(grid_m, 1, 1),
+            block=(GLUE_THREADS_PER_CTA, 1, 1),
+            param_values={**base_params, "phase_mask": pmask},
+            stream_ptr=stream_ptr,
+            smem_bytes=smem_bytes,
+        )
+
+
+def _rms_norm_bf16(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    xf = x.float()
+    return (
+        xf
+        * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+        * weight.float()
+    ).to(x.dtype)
 
 
 def _ref_fused_add_rmsnorm(
@@ -604,23 +743,16 @@ def tp2_p2p_ar_rmsnorm_bf16(
             torch.empty(out_shape, dtype=local_x.dtype, device=local_x.device),
         )
 
-    same_device = local_x.device == peer_x.device
-    can_p2p = same_device or (
-        local_x.is_cuda
-        and peer_x.is_cuda
-        and enable_p2p_peer_access(local_x.device.index, peer_x.device.index, bidirectional=False)
-    )
+    same_device, can_p2p = _can_p2p_peer(local_x.device, peer_x, bidirectional=False)
     if (
         can_p2p
         and local_x.shape == peer_x.shape == residual.shape
-        and weight.ndim == 1
-        and int(weight.shape[0]) == h
         and is_sm120_cuda_device(local_x.device)
         and (h % 8) == 0
+        and _is_valid_1d_bf16_weight(weight, h, local_x.device)
         and _is_raw_bf16_launchable(local_x, expected_device=local_x.device)
         and _is_raw_bf16_launchable(peer_x, expected_device=peer_x.device)
         and _is_raw_bf16_launchable(residual, expected_device=local_x.device)
-        and _is_raw_bf16_launchable(weight, expected_device=local_x.device)
     ):
         lx2 = local_x.reshape(m, h)
         px2 = peer_x.reshape(m, h)
@@ -629,44 +761,30 @@ def tp2_p2p_ar_rmsnorm_bf16(
         out_res = torch.empty((m, h), dtype=torch.bfloat16, device=local_x.device)
         dev_idx = local_x.device.index
         local_stream = torch.cuda.current_stream(dev_idx)
-
-        # Explicit cross-GPU producer-ready & consumer-done event synchronization:
-        # 1) Order remote producer writes on peer_stream BEFORE local P2P LDG.E.128.STRONG.SYS.
-        # 2) Retain peer_x storage lifetime until local_stream finishes reading.
-        # 3) Order subsequent peer_stream overwrites/reuse AFTER consumer completion.
-        peer_stream = None
-        if not same_device:
-            peer_stream = torch.cuda.current_stream(peer_x.device.index)
-            ready_evt = torch.cuda.Event()
-            ready_evt.record(peer_stream)
-            local_stream.wait_event(ready_evt)
-
-        _KERNEL_CACHE.launch(
-            build_tp2_p2p_ar_rmsnorm_bf16_cubin(),
-            dev_idx,
-            grid=(m, 1, 1),
-            block=(128, 1, 1),
-            param_values={
-                "p_local_x": lx2.data_ptr(),
-                "p_peer_x": px2.data_ptr(),
-                "p_res": r2.data_ptr(),
-                "p_w": weight.data_ptr(),
-                "p_out_y": out_y.data_ptr(),
-                "p_out_res": out_res.data_ptr(),
-                "h_vecs": h // 8,
-                "row_stride_bytes": h * 2,
-                "inv_h": 1.0 / float(h),
-                "eps": float(eps),
-            },
-            stream_ptr=int(local_stream.cuda_stream),
+        _launch_with_peer_events(
+            local_stream,
+            (peer_x,),
+            same_device,
+            lambda: _KERNEL_CACHE.launch(
+                build_tp2_p2p_ar_rmsnorm_bf16_cubin(),
+                dev_idx,
+                grid=(m, 1, 1),
+                block=(128, 1, 1),
+                param_values={
+                    "p_local_x": lx2.data_ptr(),
+                    "p_peer_x": px2.data_ptr(),
+                    "p_res": r2.data_ptr(),
+                    "p_w": weight.data_ptr(),
+                    "p_out_y": out_y.data_ptr(),
+                    "p_out_res": out_res.data_ptr(),
+                    "h_vecs": h // 8,
+                    "row_stride_bytes": h * 2,
+                    "inv_h": 1.0 / float(h),
+                    "eps": float(eps),
+                },
+                stream_ptr=int(local_stream.cuda_stream),
+            ),
         )
-
-        if peer_stream is not None:
-            peer_x.record_stream(local_stream)
-            done_evt = torch.cuda.Event()
-            done_evt.record(local_stream)
-            peer_stream.wait_event(done_evt)
-
         return out_y.reshape(orig_shape), out_res.reshape(orig_shape)
 
     return _ref_tp2_p2p_ar_rmsnorm(local_x, peer_x, residual, weight, eps)
@@ -1585,24 +1703,16 @@ def _ref_post_ffn_chain(
     has_next = w_next.numel() > 0
     s = (h1.float() + h2.float()).to(h1.dtype)
     sf = s.float()
-    y_norm = (
-        sf
-        * torch.rsqrt(sf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
-        * w_post.float()
-    )
+    y_norm = sf * torch.rsqrt(sf.pow(2).mean(dim=-1, keepdim=True) + float(eps)) * w_post.float()
     y_sum = y_norm + residual.float()
     if has_scalar:
         y_sum = y_sum * layer_scalar.float()
     out_res = y_sum.to(h1.dtype).contiguous()
-    if has_next:
-        rf = out_res.float()
-        out_next = (
-            rf
-            * torch.rsqrt(rf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
-            * w_next.float()
-        ).to(h1.dtype).contiguous()
-    else:
-        out_next = torch.empty((0,), dtype=h1.dtype, device=h1.device)
+    out_next = (
+        _rms_norm_bf16(out_res, w_next, eps).contiguous()
+        if has_next
+        else torch.empty((0,), dtype=h1.dtype, device=h1.device)
+    )
     return out_res, out_next
 
 
@@ -1624,18 +1734,8 @@ def _ref_dual_p2p_ar_norm_post_ffn(
     p2 = h2_peer.to(dev) if h2_peer.device != dev else h2_peer
     x1 = (h1_local.float() + p1.float()).to(residual.dtype)
     x2 = (h2_local.float() + p2.float()).to(residual.dtype)
-    x1f = x1.float()
-    x2f = x2.float()
-    n1 = (
-        x1f
-        * torch.rsqrt(x1f.pow(2).mean(dim=-1, keepdim=True) + float(eps))
-        * w1.float()
-    ).to(residual.dtype)
-    n2 = (
-        x2f
-        * torch.rsqrt(x2f.pow(2).mean(dim=-1, keepdim=True) + float(eps))
-        * w2.float()
-    ).to(residual.dtype)
+    n1 = _rms_norm_bf16(x1, w1, eps)
+    n2 = _rms_norm_bf16(x2, w2, eps)
     return _ref_post_ffn_chain(n1, n2, residual, w_post, layer_scalar, w_next, eps)
 
 
@@ -1654,72 +1754,33 @@ def post_ffn_fused_chain_bf16(
     h_dim = int(orig_shape[-1])
     m = math.prod(int(s) for s in orig_shape[:-1]) if len(orig_shape) > 1 else 1
     has_next = w_next.numel() > 0
-    has_scalar = layer_scalar.numel() > 0
     if m == 0 or h_dim == 0:
-        out_res = torch.empty(orig_shape, dtype=h1.dtype, device=h1.device)
-        out_next = (
-            torch.empty(orig_shape, dtype=h1.dtype, device=h1.device)
-            if has_next
-            else torch.empty((0,), dtype=h1.dtype, device=h1.device)
-        )
-        return out_res, out_next
+        return _alloc_post_ffn_outputs(tuple(orig_shape), has_next, h1.dtype, h1.device)
 
-    scalar_ok = (not has_scalar) or (
-        layer_scalar.is_cuda
-        and layer_scalar.device == h1.device
-        and layer_scalar.dtype in (torch.bfloat16, torch.float32)
-        and layer_scalar.numel() == 1
-        and not layer_scalar.is_neg()
-        and not layer_scalar.is_conj()
-    )
+    dev = h1.device
     if (
-        is_sm120_cuda_device(h1.device)
+        is_sm120_cuda_device(dev)
         and (h_dim % 8) == 0
         and h_dim <= GLUE_MAX_H
         and h1.shape == h2.shape == residual.shape
-        and w_post.ndim == 1
-        and int(w_post.shape[0]) == h_dim
-        and _is_raw_bf16_launchable(h1, expected_device=h1.device)
-        and _is_raw_bf16_launchable(h2, expected_device=h1.device)
-        and _is_raw_bf16_launchable(residual, expected_device=h1.device)
-        and _is_raw_bf16_launchable(w_post, expected_device=h1.device)
-        and scalar_ok
-        and (
-            not has_next
-            or (
-                w_next.ndim == 1
-                and int(w_next.shape[0]) == h_dim
-                and _is_raw_bf16_launchable(w_next, expected_device=h1.device)
-            )
-        )
+        and _is_raw_bf16_launchable(h1, expected_device=dev)
+        and _is_raw_bf16_launchable(h2, expected_device=dev)
+        and _is_raw_bf16_launchable(residual, expected_device=dev)
+        and _is_valid_1d_bf16_weight(w_post, h_dim, dev)
+        and _is_valid_layer_scalar(layer_scalar, dev)
+        and _is_valid_1d_bf16_weight(w_next, h_dim, dev, optional=True)
     ):
-        out_res = torch.empty((m, h_dim), dtype=torch.bfloat16, device=h1.device)
-        out_next = (
-            torch.empty((m, h_dim), dtype=torch.bfloat16, device=h1.device)
-            if has_next
-            else torch.empty((0,), dtype=torch.bfloat16, device=h1.device)
-        )
+        out_res, out_next = _alloc_post_ffn_outputs((m, h_dim), has_next, torch.bfloat16, dev)
         _KERNEL_CACHE.launch(
             build_post_ffn_fused_chain_bf16_cubin(),
-            h1.device.index,
+            dev.index,
             grid=(m, 1, 1),
             block=(GLUE_THREADS_PER_CTA, 1, 1),
             param_values={
                 "p_h1": h1.data_ptr(),
                 "p_h2": h2.data_ptr(),
-                "p_res": residual.data_ptr(),
-                "p_w_post": w_post.data_ptr(),
-                "p_scalar": layer_scalar.data_ptr() if has_scalar else 0,
-                "p_w_next": w_next.data_ptr() if has_next else 0,
-                "p_out_res": out_res.data_ptr(),
-                "p_out_next": out_next.data_ptr() if has_next else 0,
-                "h_dim": h_dim,
-                "eps_bits": _f32_bits(eps),
-                "inv_h_bits": _f32_bits(1.0 / float(h_dim)),
-                "has_next_norm": 1 if has_next else 0,
-                "has_scalar": 1 if has_scalar else 0,
-                "scalar_is_bf16": (
-                    1 if (has_scalar and layer_scalar.dtype == torch.bfloat16) else 0
+                **_post_ffn_common_params(
+                    residual, w_post, layer_scalar, w_next, out_res, out_next, h_dim, eps
                 ),
             },
             smem_bytes=post_ffn_chain_smem_bytes(h_dim),
@@ -1963,18 +2024,9 @@ def tp2_p2p_ar_rmsnorm_monotonic_spin_bf16(
         "inv_h_bits": _f32_bits(1.0 / float(h_dim)),
         "slot_stride_bytes": slot_stride_bytes,
     }
-    smem = post_ffn_chain_smem_bytes(h_dim)
-    phases = ((1, 7),) if m == 1 else ((1, 1), (m, 2), (1, 4))
-    for grid_m, pmask in phases:
-        _KERNEL_CACHE.launch(
-            cubin,
-            dev_idx,
-            grid=(grid_m, 1, 1),
-            block=(GLUE_THREADS_PER_CTA, 1, 1),
-            param_values={**base_params, "phase_mask": pmask},
-            stream_ptr=stream_ptr,
-            smem_bytes=smem,
-        )
+    _launch_monotonic_spin_phases(
+        cubin, dev_idx, m, base_params, stream_ptr, post_ffn_chain_smem_bytes(h_dim)
+    )
     return out_norm.reshape(orig_shape), out_res.reshape(orig_shape)
 
 
@@ -2016,133 +2068,62 @@ def dual_p2p_ar_norm_post_ffn_bf16(
     h_dim = int(orig_shape[-1])
     m = math.prod(int(s) for s in orig_shape[:-1]) if len(orig_shape) > 1 else 1
     has_next = w_next.numel() > 0
-    has_scalar = layer_scalar.numel() > 0
     if m == 0 or h_dim == 0:
-        out_res = torch.empty(orig_shape, dtype=residual.dtype, device=residual.device)
-        out_next = (
-            torch.empty(orig_shape, dtype=residual.dtype, device=residual.device)
-            if has_next
-            else torch.empty((0,), dtype=residual.dtype, device=residual.device)
-        )
-        return out_res, out_next
+        return _alloc_post_ffn_outputs(tuple(orig_shape), has_next, residual.dtype, residual.device)
 
     dev = residual.device
     peer_dev = h1_peer.device
-    same_device = dev == peer_dev and dev == h2_peer.device
-    can_p2p = same_device or (
-        h1_local.is_cuda
-        and h1_peer.is_cuda
-        and h2_peer.is_cuda
-        and peer_dev == h2_peer.device
-        and enable_p2p_peer_access(dev.index, peer_dev.index, bidirectional=False)
-    )
-    scalar_ok = (not has_scalar) or (
-        layer_scalar.is_cuda
-        and layer_scalar.device == dev
-        and layer_scalar.dtype in (torch.bfloat16, torch.float32)
-        and layer_scalar.numel() == 1
-        and not layer_scalar.is_neg()
-        and not layer_scalar.is_conj()
-    )
+    same_device, can_p2p = _can_p2p_peer(dev, h1_peer, h2_peer, bidirectional=False)
     if (
         can_p2p
         and is_sm120_cuda_device(dev)
         and (h_dim % 8) == 0
         and h_dim <= GLUE_MAX_H
         and h1_local.shape == h1_peer.shape == h2_local.shape == h2_peer.shape == orig_shape
-        and w1.ndim == 1
-        and w2.ndim == 1
-        and w_post.ndim == 1
-        and int(w1.shape[0]) == h_dim
-        and int(w2.shape[0]) == h_dim
-        and int(w_post.shape[0]) == h_dim
         and _is_raw_bf16_launchable(h1_local, expected_device=dev)
         and _is_raw_bf16_launchable(h2_local, expected_device=dev)
         and _is_raw_bf16_launchable(h1_peer, expected_device=peer_dev)
         and _is_raw_bf16_launchable(h2_peer, expected_device=peer_dev)
         and _is_raw_bf16_launchable(residual, expected_device=dev)
-        and _is_raw_bf16_launchable(w1, expected_device=dev)
-        and _is_raw_bf16_launchable(w2, expected_device=dev)
-        and _is_raw_bf16_launchable(w_post, expected_device=dev)
-        and scalar_ok
-        and (
-            not has_next
-            or (
-                w_next.ndim == 1
-                and int(w_next.shape[0]) == h_dim
-                and _is_raw_bf16_launchable(w_next, expected_device=dev)
-            )
-        )
+        and _is_valid_1d_bf16_weight(w1, h_dim, dev)
+        and _is_valid_1d_bf16_weight(w2, h_dim, dev)
+        and _is_valid_1d_bf16_weight(w_post, h_dim, dev)
+        and _is_valid_layer_scalar(layer_scalar, dev)
+        and _is_valid_1d_bf16_weight(w_next, h_dim, dev, optional=True)
     ):
-        out_res = torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
-        out_next = (
-            torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
-            if has_next
-            else torch.empty((0,), dtype=torch.bfloat16, device=dev)
-        )
+        out_res, out_next = _alloc_post_ffn_outputs((m, h_dim), has_next, torch.bfloat16, dev)
         local_stream = torch.cuda.current_stream(dev.index)
-        peer_stream = None
-        if not same_device:
-            peer_stream = torch.cuda.current_stream(peer_dev.index)
-            ready_evt = torch.cuda.Event()
-            ready_evt.record(peer_stream)
-            local_stream.wait_event(ready_evt)
-
-        _KERNEL_CACHE.launch(
-            build_dual_p2p_ar_norm_post_ffn_bf16_cubin(),
-            dev.index,
-            grid=(m, 1, 1),
-            block=(GLUE_THREADS_PER_CTA, 1, 1),
-            param_values={
-                "p_h1_local": h1_local.data_ptr(),
-                "p_h1_peer": h1_peer.data_ptr(),
-                "p_h2_local": h2_local.data_ptr(),
-                "p_h2_peer": h2_peer.data_ptr(),
-                "p_res": residual.data_ptr(),
-                "p_w1": w1.data_ptr(),
-                "p_w2": w2.data_ptr(),
-                "p_w_post": w_post.data_ptr(),
-                "p_scalar": layer_scalar.data_ptr() if has_scalar else 0,
-                "p_w_next": w_next.data_ptr() if has_next else 0,
-                "p_out_res": out_res.data_ptr(),
-                "p_out_next": out_next.data_ptr() if has_next else 0,
-                "h_dim": h_dim,
-                "eps_bits": _f32_bits(eps),
-                "inv_h_bits": _f32_bits(1.0 / float(h_dim)),
-                "has_next_norm": 1 if has_next else 0,
-                "has_scalar": 1 if has_scalar else 0,
-                "scalar_is_bf16": (
-                    1 if (has_scalar and layer_scalar.dtype == torch.bfloat16) else 0
-                ),
-            },
-            stream_ptr=int(local_stream.cuda_stream),
-            smem_bytes=dual_p2p_smem_bytes(h_dim),
+        _launch_with_peer_events(
+            local_stream,
+            (h1_peer, h2_peer),
+            same_device,
+            lambda: _KERNEL_CACHE.launch(
+                build_dual_p2p_ar_norm_post_ffn_bf16_cubin(),
+                dev.index,
+                grid=(m, 1, 1),
+                block=(GLUE_THREADS_PER_CTA, 1, 1),
+                param_values={
+                    "p_h1_local": h1_local.data_ptr(),
+                    "p_h1_peer": h1_peer.data_ptr(),
+                    "p_h2_local": h2_local.data_ptr(),
+                    "p_h2_peer": h2_peer.data_ptr(),
+                    "p_w1": w1.data_ptr(),
+                    "p_w2": w2.data_ptr(),
+                    **_post_ffn_common_params(
+                        residual, w_post, layer_scalar, w_next, out_res, out_next, h_dim, eps
+                    ),
+                },
+                stream_ptr=int(local_stream.cuda_stream),
+                smem_bytes=dual_p2p_smem_bytes(h_dim),
+            ),
         )
-
-        if peer_stream is not None:
-            h1_peer.record_stream(local_stream)
-            h2_peer.record_stream(local_stream)
-            done_evt = torch.cuda.Event()
-            done_evt.record(local_stream)
-            peer_stream.wait_event(done_evt)
-
         return (
             out_res.reshape(orig_shape),
             out_next.reshape(orig_shape) if has_next else out_next,
         )
 
     return _ref_dual_p2p_ar_norm_post_ffn(
-        h1_local,
-        h1_peer,
-        h2_local,
-        h2_peer,
-        residual,
-        w1,
-        w2,
-        w_post,
-        layer_scalar,
-        w_next,
-        eps,
+        h1_local, h1_peer, h2_local, h2_peer, residual, w1, w2, w_post, layer_scalar, w_next, eps
     )
 
 
@@ -2196,36 +2177,14 @@ def dual_p2p_ar_norm_post_ffn_spin_bf16(
     h_dim = int(orig_shape[-1])
     m = math.prod(int(s) for s in orig_shape[:-1]) if len(orig_shape) > 1 else 1
     has_next = w_next.numel() > 0
-    has_scalar = layer_scalar.numel() > 0
     if m == 0 or h_dim == 0:
-        out_res = torch.empty(orig_shape, dtype=residual.dtype, device=residual.device)
-        out_next = (
-            torch.empty(orig_shape, dtype=residual.dtype, device=residual.device)
-            if has_next
-            else torch.empty((0,), dtype=residual.dtype, device=residual.device)
-        )
-        return out_res, out_next
+        return _alloc_post_ffn_outputs(tuple(orig_shape), has_next, residual.dtype, residual.device)
 
     s1_ok, slot_stride_1 = _resolve_slot_tensors(h1_local, h1_peer, residual)
     s2_ok, slot_stride_2 = _resolve_slot_tensors(h2_local, h2_peer, residual)
     dev = residual.device
     peer_dev = h1_peer.device
-    same_device = dev == peer_dev and dev == h2_peer.device
-    can_p2p = same_device or (
-        h1_local.is_cuda
-        and h1_peer.is_cuda
-        and h2_peer.is_cuda
-        and peer_dev == h2_peer.device
-        and enable_p2p_peer_access(dev.index, peer_dev.index, bidirectional=True)
-    )
-    scalar_ok = (not has_scalar) or (
-        layer_scalar.is_cuda
-        and layer_scalar.device == dev
-        and layer_scalar.dtype in (torch.bfloat16, torch.float32)
-        and layer_scalar.numel() == 1
-        and not layer_scalar.is_neg()
-        and not layer_scalar.is_conj()
-    )
+    _, can_p2p = _can_p2p_peer(dev, h1_peer, h2_peer, bidirectional=True)
     if not (
         can_p2p
         and s1_ok
@@ -2234,34 +2193,21 @@ def dual_p2p_ar_norm_post_ffn_spin_bf16(
         and is_sm120_cuda_device(dev)
         and (h_dim % 8) == 0
         and h_dim <= GLUE_MAX_H
-        and w1.ndim == 1
-        and w2.ndim == 1
-        and w_post.ndim == 1
-        and int(w1.shape[0]) == h_dim
-        and int(w2.shape[0]) == h_dim
-        and int(w_post.shape[0]) == h_dim
         and _is_raw_bf16_launchable(h1_local, expected_device=dev)
         and _is_raw_bf16_launchable(h2_local, expected_device=dev)
         and _is_raw_bf16_launchable(h1_peer, expected_device=peer_dev)
         and _is_raw_bf16_launchable(h2_peer, expected_device=peer_dev)
         and _is_raw_bf16_launchable(residual, expected_device=dev)
-        and _is_raw_bf16_launchable(w1, expected_device=dev)
-        and _is_raw_bf16_launchable(w2, expected_device=dev)
-        and _is_raw_bf16_launchable(w_post, expected_device=dev)
-        and scalar_ok
+        and _is_valid_1d_bf16_weight(w1, h_dim, dev)
+        and _is_valid_1d_bf16_weight(w2, h_dim, dev)
+        and _is_valid_1d_bf16_weight(w_post, h_dim, dev)
+        and _is_valid_layer_scalar(layer_scalar, dev)
+        and _is_valid_1d_bf16_weight(w_next, h_dim, dev, optional=True)
         and _is_valid_int32_flag(local_gen, expected_device=dev, min_numel=1)
         and _is_valid_int32_flag(local_pub_flag, expected_device=dev, min_numel=2)
         and _is_valid_int32_flag(peer_pub_flag, expected_device=peer_dev, min_numel=2)
         and _is_valid_int32_flag(local_retire_flag, expected_device=dev, min_numel=2)
         and _is_valid_int32_flag(peer_retire_flag, expected_device=peer_dev, min_numel=2)
-        and (
-            not has_next
-            or (
-                w_next.ndim == 1
-                and int(w_next.shape[0]) == h_dim
-                and _is_raw_bf16_launchable(w_next, expected_device=dev)
-            )
-        )
     ):
         raise ValueError(
             "dual_p2p_ar_norm_post_ffn_spin_bf16 requires SM120 P2P-enabled "
@@ -2269,54 +2215,32 @@ def dual_p2p_ar_norm_post_ffn_spin_bf16(
             "local_gen[1], and N_SLOTS=2 pub/retire flags."
         )
 
-    out_res = torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
-    out_next = (
-        torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
-        if has_next
-        else torch.empty((0,), dtype=torch.bfloat16, device=dev)
-    )
-    cubin = build_dual_p2p_ar_norm_post_ffn_spin_bf16_cubin()
-    stream_ptr = int(torch.cuda.current_stream(dev.index).cuda_stream)
+    out_res, out_next = _alloc_post_ffn_outputs((m, h_dim), has_next, torch.bfloat16, dev)
     base_params = {
         "p_h1_local": h1_local.data_ptr(),
         "p_h1_peer": h1_peer.data_ptr(),
         "p_h2_local": h2_local.data_ptr(),
         "p_h2_peer": h2_peer.data_ptr(),
-        "p_res": residual.data_ptr(),
         "p_w1": w1.data_ptr(),
         "p_w2": w2.data_ptr(),
-        "p_w_post": w_post.data_ptr(),
-        "p_scalar": layer_scalar.data_ptr() if has_scalar else 0,
-        "p_w_next": w_next.data_ptr() if has_next else 0,
-        "p_out_res": out_res.data_ptr(),
-        "p_out_next": out_next.data_ptr() if has_next else 0,
         "p_local_gen": local_gen.data_ptr(),
         "p_local_pub_flag": local_pub_flag.data_ptr(),
         "p_peer_pub_flag": peer_pub_flag.data_ptr(),
         "p_local_retire_flag": local_retire_flag.data_ptr(),
         "p_peer_retire_flag": peer_retire_flag.data_ptr(),
-        "h_dim": h_dim,
-        "eps_bits": _f32_bits(eps),
-        "inv_h_bits": _f32_bits(1.0 / float(h_dim)),
-        "has_next_norm": 1 if has_next else 0,
-        "has_scalar": 1 if has_scalar else 0,
-        "scalar_is_bf16": (
-            1 if (has_scalar and layer_scalar.dtype == torch.bfloat16) else 0
-        ),
         "slot_stride_bytes": slot_stride_1,
+        **_post_ffn_common_params(
+            residual, w_post, layer_scalar, w_next, out_res, out_next, h_dim, eps
+        ),
     }
-    smem = dual_p2p_smem_bytes(h_dim)
-    phases = ((1, 7),) if m == 1 else ((1, 1), (m, 2), (1, 4))
-    for grid_m, pmask in phases:
-        _KERNEL_CACHE.launch(
-            cubin,
-            dev.index,
-            grid=(grid_m, 1, 1),
-            block=(GLUE_THREADS_PER_CTA, 1, 1),
-            param_values={**base_params, "phase_mask": pmask},
-            stream_ptr=stream_ptr,
-            smem_bytes=smem,
-        )
+    _launch_monotonic_spin_phases(
+        build_dual_p2p_ar_norm_post_ffn_spin_bf16_cubin(),
+        dev.index,
+        m,
+        base_params,
+        int(torch.cuda.current_stream(dev.index).cuda_stream),
+        dual_p2p_smem_bytes(h_dim),
+    )
     return (
         out_res.reshape(orig_shape),
         out_next.reshape(orig_shape) if has_next else out_next,
@@ -2429,15 +2353,6 @@ def _maybe_get_dual_p2p_workspace(
         return None
 
 
-def _rms_norm_bf16(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    xf = x.float()
-    return (
-        xf
-        * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
-        * weight.float()
-    ).to(x.dtype)
-
-
 @torch.library.custom_op("vllm_sasser::tp2_group_dual_p2p_ar_norm_post_ffn_bf16", mutates_args=())
 def tp2_group_dual_p2p_ar_norm_post_ffn_bf16(
     h1: torch.Tensor,
@@ -2469,26 +2384,11 @@ def tp2_group_dual_p2p_ar_norm_post_ffn_bf16(
     h_dim = int(orig_shape[-1])
     m = math.prod(int(s) for s in orig_shape[:-1]) if len(orig_shape) > 1 else 1
     has_next = w_next.numel() > 0
-    has_scalar = layer_scalar.numel() > 0
     if m == 0 or h_dim == 0:
-        out_res = torch.empty(orig_shape, dtype=residual.dtype, device=residual.device)
-        out_next = (
-            torch.empty(orig_shape, dtype=residual.dtype, device=residual.device)
-            if has_next
-            else torch.empty((0,), dtype=residual.dtype, device=residual.device)
-        )
-        return out_res, out_next
+        return _alloc_post_ffn_outputs(tuple(orig_shape), has_next, residual.dtype, residual.device)
 
     dev = residual.device
     payload_bytes = m * h_dim * 2
-    scalar_ok = (not has_scalar) or (
-        layer_scalar.is_cuda
-        and layer_scalar.device == dev
-        and layer_scalar.dtype in (torch.bfloat16, torch.float32)
-        and layer_scalar.numel() == 1
-        and not layer_scalar.is_neg()
-        and not layer_scalar.is_conj()
-    )
     can_sass_spin = (
         is_sm120_cuda_device(dev)
         and (h_dim % 8) == 0
@@ -2497,18 +2397,11 @@ def tp2_group_dual_p2p_ar_norm_post_ffn_bf16(
         and _is_raw_bf16_launchable(h1, expected_device=dev)
         and _is_raw_bf16_launchable(h2, expected_device=dev)
         and _is_raw_bf16_launchable(residual, expected_device=dev)
-        and _is_raw_bf16_launchable(w1, expected_device=dev)
-        and _is_raw_bf16_launchable(w2, expected_device=dev)
-        and _is_raw_bf16_launchable(w_post, expected_device=dev)
-        and scalar_ok
-        and (
-            not has_next
-            or (
-                w_next.ndim == 1
-                and int(w_next.shape[0]) == h_dim
-                and _is_raw_bf16_launchable(w_next, expected_device=dev)
-            )
-        )
+        and _is_valid_1d_bf16_weight(w1, h_dim, dev)
+        and _is_valid_1d_bf16_weight(w2, h_dim, dev)
+        and _is_valid_1d_bf16_weight(w_post, h_dim, dev)
+        and _is_valid_layer_scalar(layer_scalar, dev)
+        and _is_valid_1d_bf16_weight(w_next, h_dim, dev, optional=True)
     )
     ws = (
         _maybe_get_dual_p2p_workspace(group, dev, payload_bytes)
@@ -2535,51 +2428,32 @@ def tp2_group_dual_p2p_ar_norm_post_ffn_bf16(
             },
             stream_ptr=stream_ptr,
         )
-        out_res = torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
-        out_next = (
-            torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
-            if has_next
-            else torch.empty((0,), dtype=torch.bfloat16, device=dev)
-        )
-        cubin = build_dual_p2p_ar_norm_post_ffn_spin_bf16_cubin()
-        base_params = {
-            "p_h1_local": ws.h1_stage_ptrs[rank],
-            "p_h1_peer": ws.h1_stage_ptrs[peer],
-            "p_h2_local": ws.h2_stage_ptrs[rank],
-            "p_h2_peer": ws.h2_stage_ptrs[peer],
-            "p_res": residual.data_ptr(),
-            "p_w1": w1.data_ptr(),
-            "p_w2": w2.data_ptr(),
-            "p_w_post": w_post.data_ptr(),
-            "p_scalar": layer_scalar.data_ptr() if has_scalar else 0,
-            "p_w_next": w_next.data_ptr() if has_next else 0,
-            "p_out_res": out_res.data_ptr(),
-            "p_out_next": out_next.data_ptr() if has_next else 0,
-            "p_local_gen": ws.local_gen.data_ptr(),
-            "p_local_pub_flag": ws.flags_ptrs[rank],
-            "p_peer_pub_flag": ws.flags_ptrs[peer],
-            "p_local_retire_flag": ws.flags_ptrs[rank] + 8,
-            "p_peer_retire_flag": ws.flags_ptrs[peer] + 8,
-            "h_dim": h_dim,
-            "eps_bits": _f32_bits(eps),
-            "inv_h_bits": _f32_bits(1.0 / float(h_dim)),
-            "has_next_norm": 1 if has_next else 0,
-            "has_scalar": 1 if has_scalar else 0,
-            "scalar_is_bf16": (
-                1 if (has_scalar and layer_scalar.dtype == torch.bfloat16) else 0
-            ),
-            "slot_stride_bytes": payload_bytes,
-            "phase_mask": 7,
-        }
-        smem = dual_p2p_smem_bytes(h_dim)
+        out_res, out_next = _alloc_post_ffn_outputs((m, h_dim), has_next, torch.bfloat16, dev)
         _KERNEL_CACHE.launch(
-            cubin,
+            build_dual_p2p_ar_norm_post_ffn_spin_bf16_cubin(),
             dev.index,
             grid=(1, 1, 1),
             block=(GLUE_THREADS_PER_CTA, 1, 1),
-            param_values=base_params,
+            param_values={
+                "p_h1_local": ws.h1_stage_ptrs[rank],
+                "p_h1_peer": ws.h1_stage_ptrs[peer],
+                "p_h2_local": ws.h2_stage_ptrs[rank],
+                "p_h2_peer": ws.h2_stage_ptrs[peer],
+                "p_w1": w1.data_ptr(),
+                "p_w2": w2.data_ptr(),
+                "p_local_gen": ws.local_gen.data_ptr(),
+                "p_local_pub_flag": ws.flags_ptrs[rank],
+                "p_peer_pub_flag": ws.flags_ptrs[peer],
+                "p_local_retire_flag": ws.flags_ptrs[rank] + 8,
+                "p_peer_retire_flag": ws.flags_ptrs[peer] + 8,
+                "slot_stride_bytes": payload_bytes,
+                "phase_mask": 7,
+                **_post_ffn_common_params(
+                    residual, w_post, layer_scalar, w_next, out_res, out_next, h_dim, eps
+                ),
+            },
             stream_ptr=stream_ptr,
-            smem_bytes=smem,
+            smem_bytes=dual_p2p_smem_bytes(h_dim),
         )
         return (
             out_res.reshape(orig_shape),
@@ -2596,12 +2470,7 @@ def tp2_group_dual_p2p_ar_norm_post_ffn_bf16(
 
     if can_sass_spin and _is_raw_bf16_launchable(h1_ar, expected_device=dev) and _is_raw_bf16_launchable(h2_ar, expected_device=dev):
         stream_ptr = int(torch.cuda.current_stream(dev.index).cuda_stream)
-        out_res = torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
-        out_next = (
-            torch.empty((m, h_dim), dtype=torch.bfloat16, device=dev)
-            if has_next
-            else torch.empty((0,), dtype=torch.bfloat16, device=dev)
-        )
+        out_res, out_next = _alloc_post_ffn_outputs((m, h_dim), has_next, torch.bfloat16, dev)
         _KERNEL_CACHE.launch(
             build_dual_norm_post_ffn_bf16_cubin(),
             dev.index,
@@ -2610,21 +2479,10 @@ def tp2_group_dual_p2p_ar_norm_post_ffn_bf16(
             param_values={
                 "p_h1_local": h1_ar.data_ptr(),
                 "p_h2_local": h2_ar.data_ptr(),
-                "p_res": residual.data_ptr(),
                 "p_w1": w1.data_ptr(),
                 "p_w2": w2.data_ptr(),
-                "p_w_post": w_post.data_ptr(),
-                "p_scalar": layer_scalar.data_ptr() if has_scalar else 0,
-                "p_w_next": w_next.data_ptr() if has_next else 0,
-                "p_out_res": out_res.data_ptr(),
-                "p_out_next": out_next.data_ptr() if has_next else 0,
-                "h_dim": h_dim,
-                "eps_bits": _f32_bits(eps),
-                "inv_h_bits": _f32_bits(1.0 / float(h_dim)),
-                "has_next_norm": 1 if has_next else 0,
-                "has_scalar": 1 if has_scalar else 0,
-                "scalar_is_bf16": (
-                    1 if (has_scalar and layer_scalar.dtype == torch.bfloat16) else 0
+                **_post_ffn_common_params(
+                    residual, w_post, layer_scalar, w_next, out_res, out_next, h_dim, eps
                 ),
             },
             stream_ptr=stream_ptr,
@@ -2669,7 +2527,11 @@ def _(
 
 
 class Sm120PtxKernelCache:
-    """Thread-safe CUDA Driver API PTX -> CUBIN JIT cache via ``cuModuleLoadData``."""
+    """Thread-safe CUDA Driver API PTX -> CUBIN JIT cache via ``CudaDriverBinding``.
+
+    Enforces ``KernelLaunchContract.validate_launch`` prior to ``cuLaunchKernel``
+    and delegates module loading + argument packing to ``sm120_nvrtc_runtime``.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -2683,58 +2545,81 @@ class Sm120PtxKernelCache:
         *,
         grid: tuple[int, int, int],
         block: tuple[int, int, int],
-        c_args: list[Any],
+        c_args: Sequence[ctypes._SimpleCData] | None = None,
+        param_ctypes: Sequence[str] | None = None,
+        args: Sequence[Any] | None = None,
         stream_ptr: int,
         smem_bytes: int = 0,
+        contract: KernelLaunchContract | None = None,
+        ptr_addrs: Mapping[str, int] | None = None,
+        shape_dims: Mapping[str, int] | None = None,
     ) -> None:
+        if any(g <= 0 for g in grid) or any(b <= 0 for b in block):
+            raise ValueError(f"Grid {grid} and block {block} dimensions must be positive")
+        if contract is not None:
+            contract.validate_launch(
+                block_dim=block,
+                smem_bytes=int(smem_bytes),
+                ptr_addrs=ptr_addrs,
+                shape_dims=shape_dims,
+            )
+        if c_args is not None:
+            packed = list(c_args)
+        elif param_ctypes is not None and args is not None:
+            packed = pack_kernel_args(param_ctypes, args, label=kernel_name)
+        else:
+            raise ValueError("Sm120PtxKernelCache.launch requires c_args or (param_ctypes, args)")
+
         ptx_bytes = ptx_src.encode("utf-8") + b"\x00"
         digest = hashlib.sha256(ptx_bytes).hexdigest()
         with torch.cuda.device(device_index):
-            if not torch.cuda.is_initialized():
-                torch.cuda.init()
-            ctx_id = _current_ctx_id()
+            ctx_id = _ensure_cuda_ctx_id(device_index)
             key = (digest, kernel_name, int(device_index), ctx_id)
+            driver = _get_cuda_driver()
             with self._lock:
                 entry = self._cache.get(key)
                 if entry is None:
-                    lib = _get_libcuda()
-                    mod = ctypes.c_void_p()
-                    _check_cu(
-                        lib.cuModuleLoadData(ctypes.byref(mod), ptx_bytes),
-                        f"cuModuleLoadData({kernel_name})",
+                    mod_h, fn_h = driver.load_module_data(
+                        ptx_bytes, kernel_name, smem_bytes=int(smem_bytes), use_ex=False
                     )
-                    fn = ctypes.c_void_p()
-                    _check_cu(
-                        lib.cuModuleGetFunction(
-                            ctypes.byref(fn), mod, kernel_name.encode("utf-8")
-                        ),
-                        f"cuModuleGetFunction({kernel_name})",
-                    )
-                    entry = (int(mod.value or 0), int(fn.value or 0), ptx_bytes)
+                    entry = (mod_h, fn_h, ptx_bytes)
                     self._cache[key] = entry
             _, fn_ptr, _ = entry
-            param_ptrs = (ctypes.c_void_p * len(c_args))(
-                *(ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in c_args)
-            )
-            _check_cu(
-                _get_libcuda().cuLaunchKernel(
-                    ctypes.c_void_p(fn_ptr),
-                    int(grid[0]),
-                    int(grid[1]),
-                    int(grid[2]),
-                    int(block[0]),
-                    int(block[1]),
-                    int(block[2]),
-                    int(smem_bytes),
-                    ctypes.c_void_p(int(stream_ptr)),
-                    param_ptrs,
-                    None,
-                ),
-                f"cuLaunchKernel({kernel_name})",
+            driver.launch_kernel(
+                fn_ptr,
+                grid,
+                block,
+                packed,
+                smem_bytes=int(smem_bytes),
+                stream=int(stream_ptr),
+                contract=contract,
+                ptr_addrs=ptr_addrs,
+                shape_dims=shape_dims,
             )
 
 
 _PTX_KERNEL_CACHE = Sm120PtxKernelCache()
+
+_PTX_RECURRENT_CARRY_CONTRACT = KernelLaunchContract(
+    kernel_name="sm120_recurrent_carry_step_bf16_i8",
+    required_block_dim=(64, 1, 1),
+    min_smem_bytes=0,
+    min_ptr_align_bytes=2,
+)
+_PTX_FWHT64_PACK_CONTRACT = KernelLaunchContract(
+    kernel_name="sm120_fwht64_antithetic_pack_bf16",
+    required_block_dim=(32, 1, 1),
+    min_smem_bytes=0,
+    min_ptr_align_bytes=2,
+    divisibility_constraints=(("K", 64),),
+)
+_PTX_WCODEC_GEMV_CONTRACT = KernelLaunchContract(
+    kernel_name="sm120_wcodec_blk64_gemv",
+    required_block_dim=(128, 1, 1),
+    min_smem_bytes=0,
+    min_ptr_align_bytes=2,
+    divisibility_constraints=(("K", 64),),
+)
 
 
 def emit_sm120_fwht64_antithetic_pack_ptx() -> str:
@@ -3147,26 +3032,30 @@ def recurrent_carry_step_bf16_i8(
     decay: torch.Tensor | None = None,
     one_minus_decay: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """SM120 PTX 8.7 decay-aware ΣΔ carry step (``cuModuleLoadData`` on SM120, exact fallback elsewhere)."""
+    """SM120 PTX 8.7 decay-aware ΣΔ carry step (fail-closed contract on SM120, CPU ref elsewhere)."""
     orig_shape = h_base.shape
     d_dim = int(orig_shape[-1])
     m_rows = int(h_base.numel() // max(1, d_dim))
     n_blk = (d_dim + 63) // 64
 
-    if (
-        is_sm120_cuda_device(h_base.device)
-        and h_base.dtype == torch.bfloat16
-        and u_in.dtype == torch.bfloat16
-        and h_base.is_contiguous()
-        and u_in.is_contiguous()
-        and (decay is None or (decay.dtype == torch.bfloat16 and decay.is_contiguous()))
-    ):
+    if is_sm120_cuda_device(h_base.device):
+        if not (
+            h_base.dtype == torch.bfloat16
+            and u_in.dtype == torch.bfloat16
+            and h_base.is_contiguous()
+            and u_in.is_contiguous()
+            and (decay is None or (decay.dtype == torch.bfloat16 and decay.is_contiguous()))
+        ):
+            raise KernelLaunchContractError(
+                "SM120 recurrent_carry_step_bf16_i8 requires contiguous BF16 tensors; "
+                "refusing silent eager CUDA fallback."
+            )
         from .fx_cuda_sass import emit_sm120_recurrent_carry_ptx
 
         out_b = torch.empty(orig_shape, dtype=torch.bfloat16, device=h_base.device)
         out_q = torch.empty(orig_shape, dtype=torch.int8, device=h_base.device)
         out_s = torch.empty((*orig_shape[:-1], n_blk), dtype=torch.float16, device=h_base.device)
-        has_carry = (h_carry_q is not None and h_carry_scale is not None)
+        has_carry = h_carry_q is not None and h_carry_scale is not None
         flags = (1 if decay is not None else 0) | (0 if has_carry else 2) | (4 if one_minus_decay else 0)
         stream_ptr = int(torch.cuda.current_stream(h_base.device.index).cuda_stream)
         _PTX_KERNEL_CACHE.launch(
@@ -3175,20 +3064,23 @@ def recurrent_carry_step_bf16_i8(
             int(h_base.device.index),
             grid=(n_blk, m_rows, 1),
             block=(64, 1, 1),
-            c_args=[
-                ctypes.c_uint64(h_base.data_ptr()),
-                ctypes.c_uint64(h_carry_q.data_ptr() if has_carry else 0),
-                ctypes.c_uint64(h_carry_scale.data_ptr() if has_carry else 0),
-                ctypes.c_uint64(u_in.data_ptr()),
-                ctypes.c_uint64(decay.data_ptr() if decay is not None else 0),
-                ctypes.c_uint64(out_b.data_ptr()),
-                ctypes.c_uint64(out_q.data_ptr()),
-                ctypes.c_uint64(out_s.data_ptr()),
-                ctypes.c_uint32(m_rows),
-                ctypes.c_uint32(d_dim),
-                ctypes.c_uint32(flags),
-            ],
+            param_ctypes=("ptr", "ptr", "ptr", "ptr", "ptr", "ptr", "ptr", "ptr", "u32", "u32", "u32"),
+            args=(
+                h_base,
+                h_carry_q if has_carry else 0,
+                h_carry_scale if has_carry else 0,
+                u_in,
+                decay if decay is not None else 0,
+                out_b,
+                out_q,
+                out_s,
+                m_rows,
+                d_dim,
+                flags,
+            ),
             stream_ptr=stream_ptr,
+            contract=_PTX_RECURRENT_CARRY_CONTRACT,
+            ptr_addrs={"h_base": h_base.data_ptr(), "u_in": u_in.data_ptr(), "out_b": out_b.data_ptr()},
         )
         return out_b, out_q, out_s
 
@@ -3239,12 +3131,12 @@ def fwht64_antithetic_pack_bf16(x: torch.Tensor, walsh_row: int = 0) -> torch.Te
     orig_shape = x.shape
     k_dim = int(orig_shape[-1])
     m_rows = int(x.numel() // max(1, k_dim))
-    if (
-        is_sm120_cuda_device(x.device)
-        and x.dtype == torch.bfloat16
-        and x.is_contiguous()
-        and (k_dim % 64) == 0
-    ):
+    if is_sm120_cuda_device(x.device):
+        if not (x.dtype == torch.bfloat16 and x.is_contiguous()):
+            raise KernelLaunchContractError(
+                "SM120 fwht64_antithetic_pack_bf16 requires contiguous BF16 input; "
+                "refusing silent eager CUDA fallback."
+            )
         mask = int(RAD_FWHT64_BASIS.rad_sign_mask) ^ int(walsh_row_mask64(d_idx))
         out = torch.empty(orig_shape, dtype=torch.bfloat16, device=x.device)
         stream_ptr = int(torch.cuda.current_stream(x.device.index).cuda_stream)
@@ -3252,17 +3144,14 @@ def fwht64_antithetic_pack_bf16(x: torch.Tensor, walsh_row: int = 0) -> torch.Te
             emit_sm120_fwht64_antithetic_pack_ptx(),
             "sm120_fwht64_antithetic_pack_bf16",
             int(x.device.index),
-            grid=(k_dim // 64, m_rows, 1),
+            grid=(max(1, k_dim // 64), m_rows, 1),
             block=(32, 1, 1),
-            c_args=[
-                ctypes.c_uint64(x.data_ptr()),
-                ctypes.c_uint64(out.data_ptr()),
-                ctypes.c_uint32(m_rows),
-                ctypes.c_uint32(k_dim),
-                ctypes.c_uint32(mask & 0xFFFFFFFF),
-                ctypes.c_uint32((mask >> 32) & 0xFFFFFFFF),
-            ],
+            param_ctypes=("ptr", "ptr", "u32", "u32", "u32", "u32"),
+            args=(x, out, m_rows, k_dim, mask & 0xFFFFFFFF, (mask >> 32) & 0xFFFFFFFF),
             stream_ptr=stream_ptr,
+            contract=_PTX_FWHT64_PACK_CONTRACT,
+            ptr_addrs={"x": x.data_ptr(), "out": out.data_ptr()},
+            shape_dims={"K": k_dim},
         )
         return out
     return fwht64_antithetic_torch(x, depth_idx=d_idx, inverse=False).to(x.dtype).contiguous()
@@ -3302,16 +3191,12 @@ def wcodec_blk64_linear(
         AtomId.INT6_SYM,
         AtomId.INT8_SYM,
     )
-    if (
-        is_sm120_cuda_device(x.device)
-        and x.dtype == torch.bfloat16
-        and x.is_contiguous()
-        and (int(k_in) % 64) == 0
-        and m_rows >= 1
-        and float(softcap) == 0.0
-        and cd.atom in _ptx_atoms
-        and w_scale is not None
-    ):
+    if is_sm120_cuda_device(x.device) and float(softcap) == 0.0 and cd.atom in _ptx_atoms:
+        if not (x.dtype == torch.bfloat16 and x.is_contiguous() and w_scale is not None and m_rows >= 1):
+            raise KernelLaunchContractError(
+                "SM120 wcodec_blk64_linear requires contiguous BF16 input, non-null w_scale, "
+                "and M >= 1; refusing silent eager CUDA fallback."
+            )
         need_rot = cd.is_rotated and not skip_fwht
         x_eff = fwht64_antithetic_pack_bf16(x, int(cd.walsh_row) & 63) if need_rot else x
         ptx_src, entry_name = emit_sm120_codec_descriptor_gemv_ptx(cd)
@@ -3323,21 +3208,16 @@ def wcodec_blk64_linear(
             int(x.device.index),
             grid=((int(n_out) + 3) // 4, m_rows, 1),
             block=(128, 1, 1),
-            c_args=[
-                ctypes.c_uint64(x_eff.data_ptr()),
-                ctypes.c_uint64(w_data.data_ptr()),
-                ctypes.c_uint64(w_scale.data_ptr()),
-                ctypes.c_uint64(w_meta.data_ptr() if w_meta is not None else 0),
-                ctypes.c_uint64(out.data_ptr()),
-                ctypes.c_uint32(m_rows),
-                ctypes.c_uint32(int(n_out)),
-                ctypes.c_uint32(int(k_in)),
-            ],
+            param_ctypes=("ptr", "ptr", "ptr", "ptr", "ptr", "u32", "u32", "u32"),
+            args=(x_eff, w_data, w_scale, w_meta if w_meta is not None else 0, out, m_rows, int(n_out), int(k_in)),
             stream_ptr=stream_ptr,
+            contract=_PTX_WCODEC_GEMV_CONTRACT,
+            ptr_addrs={"x": x_eff.data_ptr(), "out": out.data_ptr()},
+            shape_dims={"K": int(k_in)},
         )
         return out
 
-    # Exact fallback (handles pre-rotated X when skip_fwht=True by undoing rotation on X or dequanting in rotated basis).
+    # CPU / non-SM120 reference (or unsupported atom/softcap)
     if skip_fwht and cd.is_rotated:
         from .codec_optimizer import fwht64_antithetic_torch
         x_unrot = fwht64_antithetic_torch(x, depth_idx=int(cd.walsh_row) & 63, inverse=True)
@@ -3476,6 +3356,7 @@ class Sm120UnifiedCompilerDispatcher:
             "jit_codegen": 0,
             "vreg_ir": 0,
             "flow_graph": 0,
+            "whole_graph": 0,
         }
 
     def _record(self, target: str) -> None:
@@ -3907,6 +3788,31 @@ class Sm120UnifiedCompilerDispatcher:
             arena_plan=plan.arena_plan,
         )
 
+    def dispatch_whole_graph(
+        self,
+        graph_or_program: Any,
+        *,
+        sample_inputs: Sequence[torch.Tensor] | None = None,
+        use_cuda_graph: bool = True,
+        **compile_kwargs: Any,
+    ) -> Sm120DispatchResult:
+        """Canonical SM120 whole-graph compiled fast path (``CompiledSM120MeshGraph`` + CUDA Graph replay)."""
+        from .sm120_backend import CompiledSM120MeshGraph
+
+        compiled = CompiledSM120MeshGraph(
+            graph_or_program,
+            sample_inputs=sample_inputs,
+            use_cuda_graph=bool(use_cuda_graph),
+            **compile_kwargs,
+        )
+        self._record("whole_graph")
+        return Sm120DispatchResult(
+            target="whole_graph",
+            reason=f"CompiledSM120MeshGraph (cuda_graph={bool(use_cuda_graph)})",
+            artifact=compiled,
+            kernel_name="sm120_compiled_mesh_graph",
+        )
+
 
 _DEFAULT_UNIFIED_DISPATCHER = Sm120UnifiedCompilerDispatcher()
 
@@ -3914,6 +3820,22 @@ _DEFAULT_UNIFIED_DISPATCHER = Sm120UnifiedCompilerDispatcher()
 def get_default_unified_dispatcher() -> Sm120UnifiedCompilerDispatcher:
     """Return the process-wide default ``Sm120UnifiedCompilerDispatcher``."""
     return _DEFAULT_UNIFIED_DISPATCHER
+
+
+def compile_sm120_mesh_graph(
+    graph_or_program: Any,
+    *,
+    sample_inputs: Sequence[torch.Tensor] | None = None,
+    use_cuda_graph: bool = True,
+    **compile_kwargs: Any,
+) -> Any:
+    """Compile a ``MeshIRGraph`` / ``ExportedProgram`` / ``GraphModule`` / ``nn.Module`` onto ``CompiledSM120MeshGraph``."""
+    return _DEFAULT_UNIFIED_DISPATCHER.dispatch_whole_graph(
+        graph_or_program,
+        sample_inputs=sample_inputs,
+        use_cuda_graph=use_cuda_graph,
+        **compile_kwargs,
+    ).artifact
 
 
 def dispatch_tile_monoid_program(

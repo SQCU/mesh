@@ -18,6 +18,30 @@ import torch.fx as fx
 from torch.export.graph_signature import InputKind
 
 from . import graph_solver
+from .fx_lower import (
+    dtype_itemsize as _dtype_itemsize,
+    is_cast_op as _is_cast_op,
+    is_gelu_op as _is_gelu_op,
+    is_linear_op as _is_linear_op,
+    is_op as _is_op,
+    is_silu_op as _is_silu_op,
+    is_view_op as _is_view_op,
+    lift_fx_to_mesh_ir,
+    linear_args as _linear_args,
+    linear_bias as _linear_bias,
+    match_decomposed_softmax as _match_decomposed_softmax,
+    node_nbytes as _node_nbytes,
+    node_shape_dtype as _node_shape_dtype,
+    pack_stream_lut_tile_plan_u6 as _pack_stream_lut_tile_plan_u6,
+    resolve_ir_edge_codec as _resolve_ir_edge_codec,
+    resolve_node_arch_safe as _resolve_node_arch_safe,
+    resolve_rms_norm_weight as _resolve_rms_norm_weight,
+    single_user_chain as _single_user_chain,
+    target_name as _target_name,
+    torch_nbytes as _torch_nbytes,
+    torch_to_mg_dtype as _torch_to_mg_dtype_canonical,
+    unwrap_cast as _unwrap_cast,
+)
 from .page_table_solver import (
     RingWeightTransfer,
     UnifiedPageTablePlan,
@@ -2989,92 +3013,6 @@ def _bind_optional_crossing_transport(lib: Any) -> bool:
     return True
 
 
-def _resolve_node_arch_safe(node_arch: Any, hardware: str = "m5_ultra") -> NodeArch:
-    if isinstance(node_arch, NodeArch):
-        return node_arch
-    try:
-        return get_node_arch(node_arch if node_arch is not None else hardware)
-    except KeyError:
-        return M5_ULTRA_NODE
-
-
-def _resolve_ir_edge_codec(
-    edge_name: str,
-    domain: DataDomain,
-    coded_ir: Any = None,
-    *,
-    target_name: str | None = None,
-) -> tuple[StorageCodec, Any]:
-    from .codec_algebra import (
-        DEFAULT_MINIMAL_ACT_CODEC,
-        DEFAULT_MINIMAL_WEIGHT_CODEC,
-        lower_atom_to_storage_codec,
-        lower_expr_to_descriptor,
-    )
-
-    if coded_ir is not None:
-        reps = getattr(coded_ir, "representations", None)
-        if isinstance(reps, dict):
-            cand_keys = [edge_name]
-            if target_name:
-                cand_keys.extend((target_name, f"w_{target_name.replace('.', '_')}"))
-                if target_name.endswith(".weight"):
-                    mod_stem = target_name[:-7].replace(".", "_")
-                    cand_keys.extend((mod_stem, f"w_{mod_stem}"))
-            for k in cand_keys:
-                rep = reps.get(k)
-                if rep is not None:
-                    expr = rep.codec
-                    sc = lower_atom_to_storage_codec(expr)
-                    if sc is None:
-                        desc = lower_expr_to_descriptor(expr)
-                        if desc is not None:
-                            sc = desc.to_legacy_storage_codec()
-                    return (sc if sc is not None else StorageCodec.STREAM_LUT_I8), expr
-    default_expr = (
-        DEFAULT_MINIMAL_WEIGHT_CODEC
-        if domain == DataDomain.WEIGHT
-        else DEFAULT_MINIMAL_ACT_CODEC
-    )
-    return StorageCodec.STREAM_LUT_I8, default_expr
-
-
-def _pack_stream_lut_tile_plan_u6(
-    u6: int,
-    codec_id: int,
-    node_arch: NodeArch,
-    M: int,
-    N: int,
-    K: int,
-    *,
-    depth_idx: int = 0,
-    existing_plan: Any = None,
-) -> tuple[int, TilePlan | None]:
-    """Pack AOT-solved ``tile_plan.tile_plan_id`` into ``op.u[6]`` bits 16..18 for
-    ``StreamLutCode`` / ``ATOM_ZERO`` linear ops.
-    """
-    from .codec_algebra import AtomId, CODEC_DESC_MAGIC, CodecDescriptor
-
-    cid_i = int(codec_id)
-    if cid_i & CODEC_DESC_MAGIC:
-        cdesc = CodecDescriptor.unpack_u32(cid_i)
-    else:
-        try:
-            cdesc = CodecDescriptor.from_legacy(cid_i, depth_idx)
-        except Exception:
-            return int(u6), None
-    if cdesc.atom not in (AtomId.STREAM_LUT_I8, AtomId.ZERO):
-        return int(u6), None
-    b_bits = 0.0 if cdesc.atom == AtomId.ZERO else float(((int(u6) >> 22) & 0x7) or 2)
-    tp = (
-        existing_plan
-        if isinstance(existing_plan, TilePlan)
-        else solve_tile_plan(node_arch, M, N, K, bpe=b_bits)
-    )
-    packed = (int(u6) & ~(0x7 << 16)) | ((int(tp.tile_plan_id) & 0x7) << 16)
-    return packed, tp
-
-
 def _cluster_graph_from_interconnect_fabric(
     eff_fab: Any,
     eff_parts: Sequence[Any],
@@ -3902,26 +3840,7 @@ def compile_bucketed_metal_plan(
 
 
 def _torch_to_mg_dtype(dt: torch.dtype) -> int:
-    if dt == torch.bfloat16:
-        return MG_DTYPE_BF16
-    if dt == torch.float16:  # mesh-dtype-allow: C ABI dtype tag mapping
-        return MG_DTYPE_F16
-    if dt == torch.float32:
-        return MG_DTYPE_F32
-    if dt in (torch.int32, torch.int64):
-        return MG_DTYPE_I32
-    if dt in (torch.uint8, torch.int8, torch.bool, getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None)):
-        return MG_DTYPE_U32
-    raise ValueError(f"Unsupported dtype for mesh-graph Metal lowering: {dt}")
-
-
-def _torch_nbytes(shape: tuple[int, ...], dt: torch.dtype) -> int:
-    itemsize = 4 if dt == torch.int64 else dt.itemsize
-    return math.prod(shape) * itemsize
-
-
-def _dtype_itemsize(mg_dt: int) -> int:
-    return 2 if mg_dt in (MG_DTYPE_BF16, MG_DTYPE_F16) else 4
+    return _torch_to_mg_dtype_canonical(dt, strict=True)
 
 
 @dataclass
@@ -4340,113 +4259,6 @@ class CompiledFXMetal:
 
     def __del__(self):
         self.close()
-
-
-def _node_shape_dtype(node: fx.Node) -> tuple[tuple[int, ...], int]:
-    val = node.meta.get("val")
-    if isinstance(val, torch.Tensor):
-        return tuple(int(s) for s in val.shape), _torch_to_mg_dtype(val.dtype)
-    raise RuntimeError(f"FX node {node.name} ({node.target}) missing FakeTensor metadata")
-
-
-def _node_nbytes(node: fx.Node) -> int:
-    val = node.meta.get("val")
-    if isinstance(val, torch.Tensor):
-        return _torch_nbytes(tuple(int(s) for s in val.shape), val.dtype)
-    sh, dt = _node_shape_dtype(node)
-    return math.prod(sh) * _dtype_itemsize(dt)
-
-
-def _target_name(target: Any) -> str:
-    if isinstance(target, str):
-        return target
-    if hasattr(target, "name"):
-        return str(target.name())
-    return str(target)
-
-
-def _is_op(node: fx.Node, *suffixes: str) -> bool:
-    if node.op != "call_function":
-        return False
-    tn = _target_name(node.target)
-    return any(tn == s or tn.startswith(s + ".") for s in suffixes)
-
-
-def _is_linear_op(node: fx.Node) -> bool:
-    if _is_op(node, "aten::linear"):
-        return True
-    if (
-        _is_op(node, "aten::mm", "aten::matmul")
-        and isinstance(node.args[1], fx.Node)
-        and _is_op(node.args[1], "aten::t", "aten::transpose")
-    ):
-        w_orig = node.args[1].args[0]
-        w_val = w_orig.meta.get("val") if isinstance(w_orig, fx.Node) else None
-        if w_val is not None and len(w_val.shape) > 2:
-            return False
-        return True
-    return False
-
-
-def _linear_args(node: fx.Node) -> tuple[fx.Node, fx.Node]:
-    if _is_op(node, "aten::linear"):
-        return node.args[0], node.args[1]
-    return node.args[0], node.args[1].args[0]
-
-
-def _linear_bias(node: fx.Node) -> fx.Node | None:
-    if _is_op(node, "aten::linear") and len(node.args) > 2 and isinstance(node.args[2], fx.Node):
-        return node.args[2]
-    return None
-
-
-def _is_view_op(node: fx.Node) -> bool:
-    return _is_op(
-        node,
-        "aten::view",
-        "aten::_unsafe_view",
-        "aten::reshape",
-        "aten::squeeze",
-        "aten::unsqueeze",
-        "aten::flatten",
-        "aten::unflatten",
-        "aten::alias",
-        "aten::contiguous",
-    )
-
-
-def _single_user_chain(node: fx.Node) -> fx.Node | None:
-    users = [u for u in node.users if u.op != "output"]
-    return users[0] if len(users) == 1 else None
-
-
-def _is_gelu_op(node: fx.Node) -> bool:
-    return _is_op(node, "aten::gelu")
-
-
-def _is_silu_op(node: fx.Node) -> bool:
-    return _is_op(node, "aten::silu")
-
-
-def _is_cast_op(node: fx.Node) -> bool:
-    return _is_op(node, "aten::_to_copy", "aten::to", "prims::convert_element_type")
-
-
-def _unwrap_cast(node: fx.Node) -> fx.Node:
-    while isinstance(node, fx.Node) and _is_cast_op(node):
-        node = node.args[0]
-    return node
-
-
-def _resolve_rms_norm_weight(node: fx.Node) -> tuple[fx.Node, fx.Node, float] | None:
-    if _is_op(node, "mesh::rms_norm"):
-        return node.args[0], node.args[1], float(node.args[2])
-    if _is_op(node, "aten::rms_norm"):
-        x = node.args[0]
-        w = node.args[2] if len(node.args) > 2 else None
-        eps = float(node.args[3]) if len(node.args) > 3 and node.args[3] is not None else 1e-6
-        return x, w, eps
-    return None
 
 
 def _lower_fx_to_ir_internal(
@@ -7385,46 +7197,21 @@ def _lower_fx_to_ir_internal(
                 ))
                 continue
 
-        # Weak-bisimulation canonicalization of decomposed softmax:
-        #   m = amax(x, [dim], keepdim=True) -> e = exp(x - m) -> p = e / sum(e, [dim], keepdim=True)
-        # Canonicalizes directly into `softmax_dim` so ANY graph weak-bisimulation equivalent to SDPA
-        # lowers identically through StreamingSoftmaxContract to Apple AIR and Blackwell SM120 SASS!
-        if _is_op(node, "aten::amax"):
-            x_n = node.args[0]
-            dims_a = node.args[1] if len(node.args) > 1 else [-1]
-            dim_i = int(dims_a[0]) if isinstance(dims_a, (list, tuple)) and len(dims_a) == 1 else None
-            sub_u = _single_user_chain(node)
-            if (
-                dim_i is not None
-                and sub_u is not None
-                and _is_op(sub_u, "aten::sub")
-                and sub_u.args[0] is x_n
-                and sub_u.args[1] is node
-            ):
-                exp_u = _single_user_chain(sub_u)
-                if exp_u is not None and _is_op(exp_u, "aten::exp"):
-                    exp_users = list(exp_u.users)
-                    sum_u = next((u for u in exp_users if _is_op(u, "aten::sum")), None)
-                    div_u = next((u for u in exp_users if _is_op(u, "aten::div")), None)
-                    if (
-                        sum_u is not None
-                        and div_u is not None
-                        and div_u.args[0] is exp_u
-                        and div_u.args[1] is sum_u
-                    ):
-                        from .numerics_ir import MG_OP_AIR_KERNEL
+        # Weak-bisimulation canonicalization of decomposed softmax (canonical matcher: .fx_lower)
+        if (dm := _match_decomposed_softmax(node)) is not None:
+            from .numerics_ir import MG_OP_AIR_KERNEL
 
-                        for cn in (sub_u, exp_u, sum_u, div_u):
-                            consumed.add(cn)
-                        ov = ensure_val(div_u)
-                        ops.append(IRNode(
-                            MG_OP_AIR_KERNEL, ov.mg_dtype,
-                            inputs=[resolve(x_n)],
-                            outputs=[div_u.name],
-                            u=[0] * 8,
-                            attrs={"softmax_dim": dim_i},
-                        ))
-                        continue
+            x_n, dim_i, div_u, sm_consumed = dm
+            consumed.update(sm_consumed)
+            ov = ensure_val(div_u)
+            ops.append(IRNode(
+                MG_OP_AIR_KERNEL, ov.mg_dtype,
+                inputs=[resolve(x_n)],
+                outputs=[div_u.name],
+                u=[0] * 8,
+                attrs={"softmax_dim": dim_i},
+            ))
+            continue
 
         if _is_op(node, "aten::einsum", "aten::bmm", "aten::matmul", "aten::mm"):
             from .contract_ir import TensorContract, row_major_strides

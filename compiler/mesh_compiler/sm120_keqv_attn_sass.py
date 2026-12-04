@@ -1,27 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SM120 literal-SASS split-K online-softmax merge & Entry-B keqv_had6 CompiledOpPlan.
-
-Provides:
-  1. ``build_keqv_online_softmax_merge_bf16_cubin``:
-     Pure-Python emitted SM120 (sm_120a) ELF64 cubin implementing
-     ``MG_OP_ATTN_SPLIT_MERGE`` (``ALG_C1_LIFTED``, ``RED_ONLINE_SOFTMAX_F32``)
-     with empty-partition safety (zero NaN on ``seg_l <= 0`` or non-finite
-     ``seg_m``, exact ``0.0`` BF16 when all splits are empty), ``MUFU.EX2``,
-     ``MUFU.RCP``, FP32 accumulation, and ``F2FP.BF16.F32.PACK_AB`` stores.
-  2. ``vllm_sasser::keqv_online_softmax_merge_bf16`` custom op + zero-alloc
-     ``launch_keqv_online_softmax_merge_bf16`` helper for CUDA-graph capture.
-  3. ``build_keqv_had6_compiled_plan`` & ``select_keqv_num_splits``:
-     Fail-closed Entry-B ``CompiledOpPlan`` builder binding Gemma-4
-     ``SHARED_PAYLOAD_DUAL_VIEW`` (``V = U``, ``K = RoPE(k_norm(U))``),
-     ``MG_OP_PAGED_MIXED_ATTENTION`` -> ``MG_OP_ATTN_SPLIT_MERGE``, and a
-     256B-aligned per-(device, stream, scope) ``ScopedWorkspacePlan``.
-"""
+"""SM120 VReg-SASS split-K online-softmax merge & Entry-B keqv_had6 CompiledOpPlan."""
 
 from __future__ import annotations
 
 import math
 import struct
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
 
@@ -50,7 +35,7 @@ from .compiled_plan import (
     WorkspaceSlotSpec,
     build_compiled_op_plan,
 )
-from .hardware_model import HwOperand, NodeArch, RTX_5090_NODE, get_node_arch
+from .hardware_model import RTX_5090_NODE, HwOperand, NodeArch, get_node_arch
 from .numerics_ir import (
     MG_BUF_TRANSIENT,
     MG_DTYPE_BF16,
@@ -61,52 +46,25 @@ from .numerics_ir import (
     IRValue,
     MeshIRGraph,
 )
-from .sm120_assembler import AssembledCubin, KernelParam, SasserProgram
-from .sm120_isa import (
-    RZ,
-    SM120_DESC_CBANK_OFFSET,
-    CmpOp,
-    MemWidth,
-    SpecialReg,
-    insn_bra,
-    insn_bssy,
-    insn_bsync,
-    insn_exit,
-    insn_f2fp_bf16_pack,
-    insn_fadd,
-    insn_ffma,
-    insn_fmnmx,
-    insn_fmul,
-    insn_fmul_imm,
-    insn_fsel,
-    insn_fsetp_geu_abs_imm,
-    insn_iadd64_imm,
-    insn_iadd_imm,
-    insn_imad_imm,
-    insn_imad_reg,
-    insn_imad_wide_u32_imm,
-    insn_imad_wide_u32_reg,
-    insn_isetp_u32_imm,
-    insn_isetp_u32_reg,
-    insn_ldc,
-    insn_ldcu,
-    insn_ldg_e,
-    insn_lop3_and_imm,
-    insn_mov_imm,
-    insn_mov_reg,
-    insn_mufu_ex2,
-    insn_mufu_rcp,
-    insn_s2r,
-    insn_shfl_bfly,
-    insn_stg_e,
-)
+from .sm120_assembler import AssembledCubin, KernelParam
+from .sm120_isa import CmpOp, MemWidth, SpecialReg
 from .sm120_runtime import _KERNEL_CACHE, is_sm120_cuda_device
+from .sm120_vreg_ir import (
+    VRZ,
+    VPred,
+    VReg,
+    VRegBundle,
+    VRegProgram,
+    VURegBundle,
+    stage_warp_reduce_sum,
+)
 from .tile_algebra import (
     ROPE_LAYOUT_PROPORTIONAL_NEOX,
     fractional_rope_geometry,
     kv_slot_bytes,
     normalize_rope_layout,
 )
+from .vreg_verifier import KernelLaunchContract
 
 KEQV_MERGE_THREADS_PER_CTA = 256
 KEQV_DEFAULT_TARGET = "sm120_rtx5090"
@@ -125,276 +83,205 @@ def _align_up(value: int, align: int = 256) -> int:
     return ((value + align - 1) // align) * align
 
 
-def _prev_pow2(value: int) -> int:
-    if value <= 1:
-        return 1
-    return 1 << (value.bit_length() - 1)
+def _emit_split_valid_preds(prog: VRegProgram, v_ms: VReg, v_ls: VReg, tag: str) -> tuple[VPred, VPred]:
+    p_l = prog.isetp_u32_imm(
+        prog.new_pred(f"{tag}_lok"), CmpOp.LT, prog.iadd_imm(prog.new_vreg(f"{tag}_lm1"), v_ls, 0xFFFFFFFF), _F32_FIN_POS_BOUND
+    )
+    p_m = prog.isetp_u32_imm(
+        prog.new_pred(f"{tag}_mok"), CmpOp.LT, prog.lop3_and_imm(prog.new_vreg(f"{tag}_ma"), v_ms, _F32_ABS_MASK), _F32_INF_BITS
+    )
+    return p_l, p_m
 
 
-def _next_pow2(value: int) -> int:
-    if value <= 1:
-        return 1
-    return 1 << (value - 1).bit_length()
+def _emit_exp_diff(prog: VRegProgram, v_ms: VReg, v_m_max: VReg, tag: str) -> VReg:
+    v_d = prog.fadd(prog.new_vreg(f"{tag}_md"), v_ms, v_m_max, neg_b=True)
+    return prog.mufu_ex2(prog.new_vreg(f"{tag}_ex2"), prog.fmul_imm(prog.new_vreg(f"{tag}_ms"), v_d, _F32_LOG2E_BITS))
+
+
+def _emit_warp_split_loop(
+    prog: VRegProgram,
+    u_desc: VURegBundle,
+    v_lane: VReg,
+    v_s: VReg,
+    p_m_base: VRegBundle,
+    p_l_base: VRegBundle,
+    tag: str,
+    body_fn: Callable[[VReg, VReg, VPred, VPred], None],
+) -> None:
+    """Warp-strided loop over ``s in [lane, S)`` with BSSY/BSYNC reconvergence."""
+    v_si = prog.mov_reg(prog.new_vreg(f"{tag}_s"), v_lane)
+    p_mc, p_lc = prog.new_bundle(2, align=2, name=f"{tag}_pm"), prog.new_bundle(2, align=2, name=f"{tag}_pl")
+    prog.imad_wide_u32_imm(p_mc, v_lane, 4, p_m_base)
+    prog.imad_wide_u32_imm(p_lc, v_lane, 4, p_l_base)
+    prog.bssy(f"{tag}_reconv")
+    prog.bra(f"{tag}_done", pred=prog.isetp_u32_reg(prog.new_pred(f"{tag}_skip"), CmpOp.GE, v_si, v_s))
+    prog.label(f"{tag}_loop")
+    v_ms = prog.ldg_e(prog.new_vreg(f"{tag}_ms"), p_mc, u_desc, width=MemWidth.B32)
+    v_ls = prog.ldg_e(prog.new_vreg(f"{tag}_ls"), p_lc, u_desc, width=MemWidth.B32)
+    assert isinstance(v_ms, VReg) and isinstance(v_ls, VReg)
+    p_lok, p_mok = _emit_split_valid_preds(prog, v_ms, v_ls, tag)
+    body_fn(v_ms, v_ls, p_lok, p_mok)
+    prog.iadd_imm(v_si, v_si, 32)
+    prog.iadd64_imm(p_mc, p_mc, 128)
+    prog.iadd64_imm(p_lc, p_lc, 128)
+    prog.bra(f"{tag}_loop", pred=prog.isetp_u32_reg(prog.new_pred(f"{tag}_cont"), CmpOp.LT, v_si, v_s))
+    prog.label(f"{tag}_done")
+    prog.bsync()
+    prog.label(f"{tag}_reconv")
 
 
 @lru_cache(maxsize=2)
 def build_keqv_online_softmax_merge_bf16_cubin() -> AssembledCubin:
-    """Emit SM120 literal-SASS empty-partition-safe online-softmax split-K merge.
-
-    Implements ``MG_OP_ATTN_SPLIT_MERGE`` (``ALG_C1_LIFTED``,
-    ``RED_ONLINE_SOFTMAX_F32``):
-      - Inputs: ``seg_o [M, H_q, S, D]`` (fp32), ``seg_m [M, H_q, S]`` (fp32),
-        ``seg_l [M, H_q, S]`` (fp32), ``out [M, H_q, D]`` (bf16),
-        dims ``(M, H_q, S, D)`` (even ``D``, e.g. 256 / 512).
-      - Grid: ``(M, H_q, 1)``, Block: ``(256, 1, 1)`` (100% CTA-uniform).
-      - Empty partitions (``seg_l <= 0.0f`` or non-finite ``seg_m`` / ``seg_l``)
-        are skipped cleanly with zero ``(-inf) - (-inf)`` NaNs. If all splits
-        are empty (``total_l <= 0.0f``), exact ``0.0`` BF16 is written.
-    """
-    prog = SasserProgram(
-        name="sass_keqv_online_softmax_merge_bf16",
+    """Emit SM120 ``VRegProgram`` empty-partition-safe online-softmax split-K merge."""
+    kname = "sass_keqv_online_softmax_merge_bf16"
+    prog = VRegProgram(
+        name=kname,
         params=[
-            KernelParam("p_seg_o", "u64"),
-            KernelParam("p_seg_m", "u64"),
-            KernelParam("p_seg_l", "u64"),
-            KernelParam("p_out", "u64"),
-            KernelParam("m_dim", "u32"),
-            KernelParam("hq_dim", "u32"),
-            KernelParam("num_splits", "u32"),
-            KernelParam("head_dim", "u32"),
+            *(KernelParam(n, "u64") for n in ("p_seg_o", "p_seg_m", "p_seg_l", "p_out")),
+            *(KernelParam(n, "u32") for n in ("m_dim", "hq_dim", "num_splits", "head_dim")),
         ],
         user_smem_bytes=0,
         required_block_dim=(KEQV_MERGE_THREADS_PER_CTA, 1, 1),
+        launch_contract=KernelLaunchContract(
+            kernel_name=kname,
+            required_block_dim=(KEQV_MERGE_THREADS_PER_CTA, 1, 1),
+            min_smem_bytes=0,
+            min_ptr_align_bytes=4,
+            divisibility_constraints=(("head_dim", 2),),
+        ),
     )
 
-    # Register Map:
-    #   UR6:UR7 = global memory descriptor
-    #   R0 = tid, R1 = m_idx, R2 = hq_idx, R3 = lane (tid & 31)
-    #   R4 = m_dim, R5 = hq_dim, R6 = S, R7 = D
-    #   R8 = row (m_idx * hq_dim + hq_idx), R9 = sbase (row * S)
-    #   R10 = m_max (f32), R11 = inv_l (f32)
-    #   R12:R13 = p_seg_m_base, R14:R15 = p_seg_l_base
-    #   R16:R17 = p_seg_o_base, R18:R19 = p_out_base
-    #   R20:R21 = LDG.E.64 (o0, o1), R22:R23 = p_m_cur, R24:R25 = p_l_cur
-    #   R26:R27 = p_o_cur, R28:R29 = p_out_cur
-    #   R30 = d_idx, R31 = s_idx, R32 = acc0 / tot_l, R33 = acc1
-    #   R34 = m_s, R35 = l_s, R36 = w_s, R37..R38 = temps
-    #   R39 = D * 4 (seg_o split stride), R40 = D * 2 (out row stride)
-    #   R41 = 0xFF800000 (-inf), R42 = 0 (write_zero fill)
+    u_desc = prog.ensure_global_desc()
+    v_tid = prog.s2r(prog.new_vreg("tid"), SpecialReg.TID_X)
+    v_m_idx = prog.s2r(prog.new_vreg("m_idx"), SpecialReg.CTAID_X)
+    v_hq_idx = prog.s2r(prog.new_vreg("hq_idx"), SpecialReg.CTAID_Y)
+    v_lane = prog.lop3_and_imm(prog.new_vreg("lane"), v_tid, 0x1F)
+    v_m_dim, v_hq_dim, v_s, v_d = (prog.ldc_param(k) for k in ("m_dim", "hq_dim", "num_splits", "head_dim"))
+    assert isinstance(v_m_dim, VReg) and isinstance(v_hq_dim, VReg) and isinstance(v_s, VReg) and isinstance(v_d, VReg)
 
-    prog.emit(insn_ldcu(6, SM120_DESC_CBANK_OFFSET, width=MemWidth.B64))
-    prog.emit(insn_s2r(0, SpecialReg.TID_X))
-    prog.emit(insn_s2r(1, SpecialReg.CTAID_X))
-    prog.emit(insn_s2r(2, SpecialReg.CTAID_Y))
-    prog.emit(insn_lop3_and_imm(3, 0, 0x1F))
+    prog.exit(pred=prog.isetp_u32_reg(prog.new_pred("oob_m"), CmpOp.GE, v_m_idx, v_m_dim))
+    prog.exit(pred=prog.isetp_u32_reg(prog.new_pred("oob_hq"), CmpOp.GE, v_hq_idx, v_hq_dim))
+    prog.exit(pred=prog.isetp_u32_imm(prog.new_pred("zero_d"), CmpOp.EQ, v_d, 0))
 
-    prog.emit(insn_ldc(4, prog.cbank_off("m_dim")))
-    prog.emit(insn_ldc(5, prog.cbank_off("hq_dim")))
-    prog.emit(insn_ldc(6, prog.cbank_off("num_splits")))
-    prog.emit(insn_ldc(7, prog.cbank_off("head_dim")))
+    v_row = prog.imad_reg(prog.new_vreg("row"), v_m_idx, v_hq_dim, v_hq_idx)
+    v_sbase = prog.imad_reg(prog.new_vreg("sbase"), v_row, v_s, VRZ)
+    v_d4 = prog.imad_imm(prog.new_vreg("d4"), v_d, 4, VRZ)
+    p_out_raw = prog.ldc_param("p_out", width=MemWidth.B64)
+    assert isinstance(p_out_raw, VRegBundle)
+    p_out_base = prog.new_bundle(2, align=2, name="p_out_base")
+    prog.imad_wide_u32_reg(p_out_base, v_row, prog.imad_imm(prog.new_vreg("d2"), v_d, 2, VRZ), p_out_raw)
+    prog.bra("write_zero", pred=prog.isetp_u32_imm(prog.new_pred("zero_s"), CmpOp.EQ, v_s, 0))
 
-    # CTA-uniform bounds guards
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 1, 4))
-    prog.emit(insn_exit(pred=0))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 2, 5))
-    prog.emit(insn_exit(pred=0))
-    prog.emit(insn_isetp_u32_imm(0, CmpOp.EQ, 7, 0))
-    prog.emit(insn_exit(pred=0))
+    p_m_raw, p_l_raw, p_o_raw = (prog.ldc_param(k, width=MemWidth.B64) for k in ("p_seg_m", "p_seg_l", "p_seg_o"))
+    assert isinstance(p_m_raw, VRegBundle) and isinstance(p_l_raw, VRegBundle) and isinstance(p_o_raw, VRegBundle)
+    p_m_base = prog.new_bundle(2, align=2, name="p_m_base")
+    p_l_base = prog.new_bundle(2, align=2, name="p_l_base")
+    p_o_base = prog.new_bundle(2, align=2, name="p_o_base")
+    prog.imad_wide_u32_imm(p_m_base, v_sbase, 4, p_m_raw)
+    prog.imad_wide_u32_imm(p_l_base, v_sbase, 4, p_l_raw)
+    prog.imad_wide_u32_reg(p_o_base, v_sbase, v_d4, p_o_raw)
 
-    prog.emit(insn_imad_reg(8, 1, 5, 2))  # row = m_idx * hq_dim + hq_idx
-    prog.emit(insn_imad_reg(9, 8, 6, RZ))  # sbase = row * S
+    # PASS 1: Warp-parallel max m_max across active splits
+    v_neg_inf = prog.mov_imm(prog.new_vreg("neg_inf"), _F32_NEG_INF_BITS)
+    v_m_max = prog.mov_reg(prog.new_vreg("m_max"), v_neg_inf)
 
-    prog.emit(insn_imad_imm(39, 7, 4, RZ))  # D * 4
-    prog.emit(insn_imad_imm(40, 7, 2, RZ))  # D * 2
-    prog.emit(insn_ldc(18, prog.cbank_off("p_out"), width=MemWidth.B64))
-    prog.emit(insn_imad_wide_u32_reg(18, 8, 40, 18))
+    def _p1_body(v_ms: VReg, _v_ls: VReg, p_lok: VPred, p_mok: VPred) -> None:
+        v_f = prog.fsel(prog.new_vreg("p1_f2"), prog.fsel(prog.new_vreg("p1_f1"), v_ms, v_neg_inf, p_lok), v_neg_inf, p_mok)
+        prog.fmnmx(v_m_max, v_m_max, v_f, is_max=True)
 
-    # CTA-uniform S == 0 -> exact 0.0 BF16
-    prog.emit(insn_isetp_u32_imm(0, CmpOp.EQ, 6, 0))
-    prog.emit(insn_bra("write_zero", pred=0))
-
-    prog.emit(insn_ldc(12, prog.cbank_off("p_seg_m"), width=MemWidth.B64))
-    prog.emit(insn_imad_wide_u32_imm(12, 9, 4, 12))
-    prog.emit(insn_ldc(14, prog.cbank_off("p_seg_l"), width=MemWidth.B64))
-    prog.emit(insn_imad_wide_u32_imm(14, 9, 4, 14))
-    prog.emit(insn_ldc(16, prog.cbank_off("p_seg_o"), width=MemWidth.B64))
-    prog.emit(insn_imad_wide_u32_reg(16, 9, 39, 16))
-
-    # =========================================================================
-    # PASS 1: Warp-parallel max m_max across active splits (empty -> -inf)
-    # =========================================================================
-    prog.emit(insn_mov_imm(41, _F32_NEG_INF_BITS))
-    prog.emit(insn_mov_reg(10, 41))
-    prog.emit(insn_mov_reg(31, 3))  # s_idx = lane
-    prog.emit(insn_imad_wide_u32_imm(22, 3, 4, 12))
-    prog.emit(insn_imad_wide_u32_imm(24, 3, 4, 14))
-
-    prog.emit(insn_bssy("p1_reconv"))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 31, 6))
-    prog.emit(insn_bra("p1_done", pred=0))
-
-    prog.label("p1_loop")
-    prog.emit(insn_ldg_e(34, 22, 6, width=MemWidth.B32))  # m_s
-    prog.emit(insn_ldg_e(35, 24, 6, width=MemWidth.B32))  # l_s
-
-    # P1: 0 < l_s < +inf; P2: |m_s| < +inf
-    prog.emit(insn_iadd_imm(37, 35, 0xFFFFFFFF))
-    prog.emit(insn_isetp_u32_imm(1, CmpOp.LT, 37, _F32_FIN_POS_BOUND))
-    prog.emit(insn_lop3_and_imm(38, 34, _F32_ABS_MASK))
-    prog.emit(insn_isetp_u32_imm(2, CmpOp.LT, 38, _F32_INF_BITS))
-
-    prog.emit(insn_fsel(34, 34, 41, 1))
-    prog.emit(insn_fsel(34, 34, 41, 2))
-    prog.emit(insn_fmnmx(10, 10, 34, is_max=True))
-
-    prog.emit(insn_iadd_imm(31, 31, 32))
-    prog.emit(insn_iadd64_imm(22, 22, 128))
-    prog.emit(insn_iadd64_imm(24, 24, 128))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 31, 6))
-    prog.emit(insn_bra("p1_loop", pred=0))
-
-    prog.label("p1_done")
-    prog.emit(insn_bsync())
-    prog.label("p1_reconv")
+    _emit_warp_split_loop(prog, u_desc, v_lane, v_s, p_m_base, p_l_base, "p1", _p1_body)
     for delta in (16, 8, 4, 2, 1):
-        prog.emit(insn_shfl_bfly(37, 10, delta))
-        prog.emit(insn_fmnmx(10, 10, 37, is_max=True))
+        v_m_max = prog.fmnmx(
+            prog.new_vreg(f"p1_mx_{delta}"), v_m_max, prog.shfl_bfly(prog.new_vreg(f"p1_sh_{delta}"), v_m_max, delta), is_max=True
+        )
+    prog.bra(
+        "write_zero",
+        pred=prog.isetp_u32_imm(
+            prog.new_pred("all_empty"), CmpOp.GE, prog.lop3_and_imm(prog.new_vreg("mm_a"), v_m_max, _F32_ABS_MASK), _F32_INF_BITS
+        ),
+    )
 
-    # CTA-uniform all-empty check: non-finite m_max (-inf) => no active splits
-    prog.emit(insn_lop3_and_imm(38, 10, _F32_ABS_MASK))
-    prog.emit(insn_isetp_u32_imm(0, CmpOp.GE, 38, _F32_INF_BITS))
-    prog.emit(insn_bra("write_zero", pred=0))
-
-    # =========================================================================
     # PASS 2: Warp-parallel total_l = sum(l_s * exp2((m_s - m_max) * log2(e)))
-    # =========================================================================
-    prog.emit(insn_mov_imm(32, 0))  # l_part = 0.0f
-    prog.emit(insn_mov_reg(31, 3))
-    prog.emit(insn_imad_wide_u32_imm(22, 3, 4, 12))
-    prog.emit(insn_imad_wide_u32_imm(24, 3, 4, 14))
+    v_tot_l = prog.mov_imm(prog.new_vreg("tot_l"), 0)
 
-    prog.emit(insn_bssy("p2_reconv"))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 31, 6))
-    prog.emit(insn_bra("p2_done", pred=0))
+    def _p2_body(v_ms: VReg, v_ls: VReg, p_lok: VPred, p_mok: VPred) -> None:
+        v_msf = prog.fsel(prog.new_vreg("p2_m2"), prog.fsel(prog.new_vreg("p2_m1"), v_ms, v_m_max, p_lok), v_m_max, p_mok)
+        v_lsf = prog.fsel(prog.new_vreg("p2_l2"), prog.fsel(prog.new_vreg("p2_l1"), v_ls, VRZ, p_lok), VRZ, p_mok)
+        v_w = _emit_exp_diff(prog, v_msf, v_m_max, "p2")
+        v_w = prog.fsel(prog.new_vreg("p2_w2"), prog.fsel(prog.new_vreg("p2_w1"), v_w, VRZ, p_lok), VRZ, p_mok)
+        prog.ffma(v_tot_l, v_lsf, v_w, v_tot_l)
 
-    prog.label("p2_loop")
-    prog.emit(insn_ldg_e(34, 22, 6, width=MemWidth.B32))
-    prog.emit(insn_ldg_e(35, 24, 6, width=MemWidth.B32))
+    _emit_warp_split_loop(prog, u_desc, v_lane, v_s, p_m_base, p_l_base, "p2", _p2_body)
+    v_tot_l = stage_warp_reduce_sum(prog, v_tot_l)
+    prog.bra(
+        "write_zero",
+        pred=prog.isetp_u32_imm(
+            prog.new_pred("tl_ok"), CmpOp.LT, prog.iadd_imm(prog.new_vreg("tl_m1"), v_tot_l, 0xFFFFFFFF), _F32_FIN_POS_BOUND
+        ),
+        neg=True,
+    )
 
-    prog.emit(insn_iadd_imm(37, 35, 0xFFFFFFFF))
-    prog.emit(insn_isetp_u32_imm(1, CmpOp.LT, 37, _F32_FIN_POS_BOUND))
-    prog.emit(insn_lop3_and_imm(38, 34, _F32_ABS_MASK))
-    prog.emit(insn_isetp_u32_imm(2, CmpOp.LT, 38, _F32_INF_BITS))
+    p_norm = prog.fsetp_geu_abs_imm(prog.new_pred("tl_norm"), v_tot_l, _F32_MIN_NORMAL_BITS)
+    v_tl_sc = prog.mov_reg(prog.new_vreg("tl_sc"), v_tot_l)
+    prog.fmul_imm(v_tl_sc, v_tl_sc, _F32_SCALE_UP_BITS, pred=p_norm, neg=True)
+    v_inv_l = prog.mufu_rcp(prog.new_vreg("inv_l"), v_tl_sc)
+    prog.fmul_imm(v_inv_l, v_inv_l, _F32_SCALE_UP_BITS, pred=p_norm, neg=True)
 
-    # Mask inactive splits to finite m_max & 0.0f BEFORE subtraction/EX2/FFMA
-    prog.emit(insn_fsel(36, 34, 10, 1))
-    prog.emit(insn_fsel(36, 36, 10, 2))
-    prog.emit(insn_fsel(35, 35, RZ, 1))
-    prog.emit(insn_fsel(35, 35, RZ, 2))
-
-    prog.emit(insn_fadd(36, 36, 10, neg_b=True))
-    prog.emit(insn_fmul_imm(36, 36, _F32_LOG2E_BITS))
-    prog.emit(insn_mufu_ex2(36, 36))
-    prog.emit(insn_fsel(36, 36, RZ, 1))
-    prog.emit(insn_fsel(36, 36, RZ, 2))
-    prog.emit(insn_ffma(32, 35, 36, 32))
-
-    prog.emit(insn_iadd_imm(31, 31, 32))
-    prog.emit(insn_iadd64_imm(22, 22, 128))
-    prog.emit(insn_iadd64_imm(24, 24, 128))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 31, 6))
-    prog.emit(insn_bra("p2_loop", pred=0))
-
-    prog.label("p2_done")
-    prog.emit(insn_bsync())
-    prog.label("p2_reconv")
-    for delta in (16, 8, 4, 2, 1):
-        prog.emit(insn_shfl_bfly(37, 32, delta))
-        prog.emit(insn_fadd(32, 32, 37))
-
-    # CTA-uniform check: 0 < total_l < +inf
-    prog.emit(insn_iadd_imm(37, 32, 0xFFFFFFFF))
-    prog.emit(insn_isetp_u32_imm(0, CmpOp.LT, 37, _F32_FIN_POS_BOUND))
-    prog.emit(insn_bra("write_zero", pred=0, neg=True))
-
-    # Subnormal-safe MUFU.RCP: inv_l = 1.0f / total_l
-    prog.emit(insn_fsetp_geu_abs_imm(1, 32, _F32_MIN_NORMAL_BITS))
-    prog.emit(insn_fmul_imm(32, 32, _F32_SCALE_UP_BITS, pred=1, neg=True))
-    prog.emit(insn_mufu_rcp(11, 32))
-    prog.emit(insn_fmul_imm(11, 11, _F32_SCALE_UP_BITS, pred=1, neg=True))
-
-    # =========================================================================
-    # PASS 3: Accumulate seg_o * exp2((m_s - m_max) * log2(e)), normalize, pack BF16
-    # =========================================================================
-    prog.emit(insn_imad_imm(30, 0, 2, RZ))  # d_idx = 2 * tid
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 30, 7))
-    prog.emit(insn_exit(pred=0))
-
+    # PASS 3: Accumulate seg_o * w, normalize, pack BF16
+    v_d_idx = prog.imad_imm(prog.new_vreg("d_idx"), v_tid, 2, VRZ)
+    prog.exit(pred=prog.isetp_u32_reg(prog.new_pred("d_oob"), CmpOp.GE, v_d_idx, v_d))
     prog.label("d_loop")
-    prog.emit(insn_mov_imm(32, 0))  # acc0
-    prog.emit(insn_mov_imm(33, 0))  # acc1
-    prog.emit(insn_mov_imm(31, 0))  # s_idx = 0
-    prog.emit(insn_mov_reg(22, 12))
-    prog.emit(insn_mov_reg(23, 13))
-    prog.emit(insn_mov_reg(24, 14))
-    prog.emit(insn_mov_reg(25, 15))
-    # p_o_cur = p_seg_o_base + d_idx * 4
-    prog.emit(insn_imad_wide_u32_imm(26, 30, 4, 16))
+    v_acc0, v_acc1, v_s3 = prog.mov_imm(prog.new_vreg("acc0"), 0), prog.mov_imm(prog.new_vreg("acc1"), 0), prog.mov_imm(prog.new_vreg("s3"), 0)
+    p_m3, p_l3, p_o3 = prog.new_bundle(2, align=2, name="p_m3"), prog.new_bundle(2, align=2, name="p_l3"), prog.new_bundle(2, align=2, name="p_o3")
+    for dst, src in ((p_m3, p_m_base), (p_l3, p_l_base)):
+        prog.mov_reg(dst[0], src[0])
+        prog.mov_reg(dst[1], src[1])
+    prog.imad_wide_u32_imm(p_o3, v_d_idx, 4, p_o_base)
 
     prog.label("s_o_loop")
-    prog.emit(insn_ldg_e(34, 22, 6, width=MemWidth.B32))
-    prog.emit(insn_ldg_e(35, 24, 6, width=MemWidth.B32))
-
-    prog.emit(insn_iadd_imm(37, 35, 0xFFFFFFFF))
-    prog.emit(insn_isetp_u32_imm(1, CmpOp.LT, 37, _F32_FIN_POS_BOUND))
-    prog.emit(insn_bra("s_o_next", pred=1, neg=True))
-    prog.emit(insn_lop3_and_imm(38, 34, _F32_ABS_MASK))
-    prog.emit(insn_isetp_u32_imm(2, CmpOp.LT, 38, _F32_INF_BITS))
-    prog.emit(insn_bra("s_o_next", pred=2, neg=True))
-
-    prog.emit(insn_ldg_e(20, 26, 6, width=MemWidth.B64))
-    prog.emit(insn_fadd(36, 34, 10, neg_b=True))
-    prog.emit(insn_fmul_imm(36, 36, _F32_LOG2E_BITS))
-    prog.emit(insn_mufu_ex2(36, 36))
-    prog.emit(insn_ffma(32, 20, 36, 32))
-    prog.emit(insn_ffma(33, 21, 36, 33))
+    v_ms3 = prog.ldg_e(prog.new_vreg("ms3"), p_m3, u_desc, width=MemWidth.B32)
+    v_ls3 = prog.ldg_e(prog.new_vreg("ls3"), p_l3, u_desc, width=MemWidth.B32)
+    assert isinstance(v_ms3, VReg) and isinstance(v_ls3, VReg)
+    p_lok3, p_mok3 = _emit_split_valid_preds(prog, v_ms3, v_ls3, "p3")
+    prog.bra("s_o_next", pred=p_lok3, neg=True)
+    prog.bra("s_o_next", pred=p_mok3, neg=True)
+    v_opair = prog.ldg_e(prog.new_bundle(2, align=2, name="o_pair"), p_o3, u_desc, width=MemWidth.B64)
+    assert isinstance(v_opair, VRegBundle)
+    v_w3 = _emit_exp_diff(prog, v_ms3, v_m_max, "p3")
+    prog.ffma(v_acc0, v_opair[0], v_w3, v_acc0)
+    prog.ffma(v_acc1, v_opair[1], v_w3, v_acc1)
 
     prog.label("s_o_next")
-    prog.emit(insn_iadd_imm(31, 31, 1))
-    prog.emit(insn_iadd64_imm(22, 22, 4))
-    prog.emit(insn_iadd64_imm(24, 24, 4))
-    prog.emit(insn_imad_wide_u32_imm(26, 39, 1, 26))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 31, 6))
-    prog.emit(insn_bra("s_o_loop", pred=0))
+    prog.iadd_imm(v_s3, v_s3, 1)
+    prog.iadd64_imm(p_m3, p_m3, 4)
+    prog.iadd64_imm(p_l3, p_l3, 4)
+    prog.imad_wide_u32_imm(p_o3, v_d4, 1, p_o3)
+    prog.bra("s_o_loop", pred=prog.isetp_u32_reg(prog.new_pred("p3_cont"), CmpOp.LT, v_s3, v_s))
 
-    prog.emit(insn_fmul(32, 32, 11))
-    prog.emit(insn_fmul(33, 33, 11))
-    prog.emit(insn_f2fp_bf16_pack(37, 33, 32))
-    prog.emit(insn_imad_wide_u32_imm(28, 30, 2, 18))
-    prog.emit(insn_stg_e(28, 37, 6, width=MemWidth.B32))
+    v_pk = prog.f2fp_bf16_pack(
+        prog.new_vreg("out_pk"),
+        prog.fmul(prog.new_vreg("n1"), v_acc1, v_inv_l),
+        prog.fmul(prog.new_vreg("n0"), v_acc0, v_inv_l),
+    )
+    p_out_cur = prog.new_bundle(2, align=2, name="p_out_cur")
+    prog.imad_wide_u32_imm(p_out_cur, v_d_idx, 2, p_out_base)
+    prog.stg_e(p_out_cur, v_pk, u_desc, width=MemWidth.B32)
+    prog.iadd_imm(v_d_idx, v_d_idx, 512)
+    prog.bra("d_loop", pred=prog.isetp_u32_reg(prog.new_pred("d_cont"), CmpOp.LT, v_d_idx, v_d))
+    prog.exit()
 
-    prog.emit(insn_iadd_imm(30, 30, 512))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 30, 7))
-    prog.emit(insn_bra("d_loop", pred=0))
-    prog.emit(insn_exit())
-
-    # =========================================================================
     # ALL-EMPTY FAST PATH: Write exact +0.0 BF16 across D
-    # =========================================================================
     prog.label("write_zero")
-    prog.emit(insn_mov_imm(42, 0))
-    prog.emit(insn_imad_imm(30, 0, 2, RZ))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 30, 7))
-    prog.emit(insn_exit(pred=0))
-
+    v_zero = prog.mov_imm(prog.new_vreg("z_fill"), 0)
+    v_dz = prog.imad_imm(prog.new_vreg("dz"), v_tid, 2, VRZ)
+    prog.exit(pred=prog.isetp_u32_reg(prog.new_pred("dz_oob"), CmpOp.GE, v_dz, v_d))
     prog.label("zero_loop")
-    prog.emit(insn_imad_wide_u32_imm(28, 30, 2, 18))
-    prog.emit(insn_stg_e(28, 42, 6, width=MemWidth.B32))
-    prog.emit(insn_iadd_imm(30, 30, 512))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 30, 7))
-    prog.emit(insn_bra("zero_loop", pred=0))
-    prog.emit(insn_exit())
-
+    p_oz = prog.new_bundle(2, align=2, name="p_oz")
+    prog.imad_wide_u32_imm(p_oz, v_dz, 2, p_out_base)
+    prog.stg_e(p_oz, v_zero, u_desc, width=MemWidth.B32)
+    prog.iadd_imm(v_dz, v_dz, 512)
+    prog.bra("zero_loop", pred=prog.isetp_u32_reg(prog.new_pred("dz_cont"), CmpOp.LT, v_dz, v_d))
+    prog.exit()
     return prog.assemble()
 
 
@@ -403,113 +290,57 @@ def preload_keqv_sass_kernels(device: torch.device | int | None = None) -> None:
     if not is_sm120_cuda_device(device):
         return
     if isinstance(device, torch.device):
-        dev_idx = (
-            torch.cuda.current_device() if device.index is None else int(device.index)
-        )
-    elif device is None:
-        dev_idx = torch.cuda.current_device()
+        dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
     else:
-        dev_idx = int(device)
+        dev_idx = torch.cuda.current_device() if device is None else int(device)
     _KERNEL_CACHE.get_or_load(build_keqv_online_softmax_merge_bf16_cubin(), dev_idx)
 
 
 def _validate_merge_inputs(
-    seg_o: torch.Tensor,
-    seg_m: torch.Tensor,
-    seg_l: torch.Tensor,
+    seg_o: torch.Tensor, seg_m: torch.Tensor, seg_l: torch.Tensor
 ) -> tuple[int, int, int, int]:
     if seg_o.ndim != 4:
-        raise ValueError(
-            f"Expected seg_o.ndim == 4 [M, H_q, S, D], got {tuple(seg_o.shape)}"
-        )
+        raise ValueError(f"Expected seg_o.ndim == 4 [M, H_q, S, D], got {tuple(seg_o.shape)}")
     if seg_m.ndim != 3 or seg_l.ndim != 3:
-        raise ValueError(
-            f"Expected seg_m/seg_l.ndim == 3 [M, H_q, S], got "
-            f"{tuple(seg_m.shape)} and {tuple(seg_l.shape)}"
-        )
+        raise ValueError(f"Expected seg_m/seg_l.ndim == 3 [M, H_q, S], got {tuple(seg_m.shape)} and {tuple(seg_l.shape)}")
     m_dim, h_q, num_splits, head_dim = (int(x) for x in seg_o.shape)
-    expected_ml = (m_dim, h_q, num_splits)
-    if tuple(seg_m.shape) != expected_ml or tuple(seg_l.shape) != expected_ml:
-        raise ValueError(
-            f"Shape mismatch: seg_o={tuple(seg_o.shape)}, "
-            f"seg_m={tuple(seg_m.shape)}, seg_l={tuple(seg_l.shape)}"
-        )
+    if tuple(seg_m.shape) != (m_dim, h_q, num_splits) or tuple(seg_l.shape) != (m_dim, h_q, num_splits):
+        raise ValueError(f"Shape mismatch: seg_o={tuple(seg_o.shape)}, seg_m={tuple(seg_m.shape)}, seg_l={tuple(seg_l.shape)}")
     return m_dim, h_q, num_splits, head_dim
 
 
 def _ref_keqv_online_softmax_merge_bf16(
-    seg_o: torch.Tensor,
-    seg_m: torch.Tensor,
-    seg_l: torch.Tensor,
+    seg_o: torch.Tensor, seg_m: torch.Tensor, seg_l: torch.Tensor
 ) -> torch.Tensor:
     """Exact FP32 empty-partition-safe online-softmax split-K merge -> BF16."""
     m_dim, h_q, num_splits, head_dim = _validate_merge_inputs(seg_o, seg_m, seg_l)
     if m_dim == 0 or h_q == 0 or num_splits == 0 or head_dim == 0:
-        return torch.zeros(
-            (m_dim, h_q, head_dim), dtype=torch.bfloat16, device=seg_o.device
-        )
-
-    m_f = seg_m.float()
-    l_f = seg_l.float()
-    o_f = seg_o.float()
+        return torch.zeros((m_dim, h_q, head_dim), dtype=torch.bfloat16, device=seg_o.device)
+    m_f, l_f, o_f = seg_m.float(), seg_l.float(), seg_o.float()
     active = (l_f > 0.0) & torch.isfinite(l_f) & torch.isfinite(m_f)
-    neg_inf = torch.tensor(-float("inf"), dtype=torch.float32, device=seg_o.device)
-    m_masked = torch.where(active, m_f, neg_inf)
-    m_max = m_masked.max(dim=-1, keepdim=True).values
+    m_max = torch.where(active, m_f, -math.inf).max(dim=-1, keepdim=True).values
     has_active = torch.isfinite(m_max)
-
-    # Guard against (-inf) - (-inf) and NaN * 0.0 on dead or all-empty partitions.
     safe_m_max = torch.where(has_active, m_max, 0.0)
-    safe_m = torch.where(active, m_f, safe_m_max)
-    w = torch.where(active, torch.exp(safe_m - safe_m_max), 0.0)
-    safe_l = torch.where(active, l_f, 0.0)
-    total_l = (safe_l * w).sum(dim=-1, keepdim=True)
-    valid_out = has_active & (total_l > 0.0) & torch.isfinite(total_l)
-    safe_inv_l = torch.where(valid_out, 1.0 / total_l.clamp_min(1e-38), 0.0)
-    safe_o = torch.where(active.unsqueeze(-1), o_f, 0.0)
-    acc = (safe_o * w.unsqueeze(-1)).sum(dim=2) * safe_inv_l
-    out_f = torch.where(valid_out, acc, 0.0)
-    return out_f.to(torch.bfloat16).contiguous()
+    w = torch.where(active, torch.exp(torch.where(active, m_f, safe_m_max) - safe_m_max), 0.0)
+    total_l = (torch.where(active, l_f, 0.0) * w).sum(dim=-1, keepdim=True)
+    valid = has_active & (total_l > 0.0) & torch.isfinite(total_l)
+    inv_l = torch.where(valid, 1.0 / total_l.clamp_min(1e-38), 0.0)
+    acc = (torch.where(active.unsqueeze(-1), o_f, 0.0) * w.unsqueeze(-1)).sum(dim=2) * inv_l
+    return torch.where(valid, acc, 0.0).to(torch.bfloat16).contiguous()
 
 
 def _is_sass_merge_launchable(
-    seg_o: torch.Tensor,
-    seg_m: torch.Tensor,
-    seg_l: torch.Tensor,
-    out: torch.Tensor,
+    seg_o: torch.Tensor, seg_m: torch.Tensor, seg_l: torch.Tensor, out: torch.Tensor
 ) -> bool:
     dev = seg_o.device
-    head_dim = int(seg_o.shape[3])
     return (
         is_sm120_cuda_device(dev)
-        and (head_dim % 2) == 0
-        and seg_o.is_cuda
-        and seg_m.is_cuda
-        and seg_l.is_cuda
-        and out.is_cuda
-        and seg_m.device == dev
-        and seg_l.device == dev
-        and out.device == dev
-        and seg_o.dtype == torch.float32
-        and seg_m.dtype == torch.float32
-        and seg_l.dtype == torch.float32
+        and (int(seg_o.shape[3]) % 2) == 0
+        and all(t.is_cuda and t.device == dev and t.is_contiguous() and not t.is_neg() and not t.is_conj() for t in (seg_o, seg_m, seg_l, out))
+        and seg_o.dtype == seg_m.dtype == seg_l.dtype == torch.float32
         and out.dtype == torch.bfloat16
-        and seg_o.is_contiguous()
-        and seg_m.is_contiguous()
-        and seg_l.is_contiguous()
-        and out.is_contiguous()
-        and not seg_o.is_neg()
-        and not seg_m.is_neg()
-        and not seg_l.is_neg()
-        and not out.is_neg()
-        and not seg_o.is_conj()
-        and not seg_m.is_conj()
-        and not seg_l.is_conj()
-        and not out.is_conj()
         and (seg_o.data_ptr() % 8) == 0
-        and (seg_m.data_ptr() % 4) == 0
-        and (seg_l.data_ptr() % 4) == 0
-        and (out.data_ptr() % 4) == 0
+        and all((t.data_ptr() % 4) == 0 for t in (seg_m, seg_l, out))
     )
 
 
@@ -521,28 +352,17 @@ def launch_keqv_online_softmax_merge_bf16(
     out: torch.Tensor | None = None,
     require_sm120: bool = False,
 ) -> torch.Tensor:
-    """Launch split-K online-softmax merge into ``out`` with zero extra allocations.
-
-    When ``out`` is supplied on SM120 with contiguous 8B/4B-aligned buffers,
-    executes the literal-SASS cubin directly into ``out`` without any
-    ``torch.empty`` call (safe inside CUDA graph capture).
-    """
+    """Launch split-K online-softmax merge into ``out`` with zero extra allocations."""
     m_dim, h_q, num_splits, head_dim = _validate_merge_inputs(seg_o, seg_m, seg_l)
     if out is None:
-        out_buf = torch.empty(
-            (m_dim, h_q, head_dim), dtype=torch.bfloat16, device=seg_o.device
-        )
+        out_buf = torch.empty((m_dim, h_q, head_dim), dtype=torch.bfloat16, device=seg_o.device)
     else:
         if tuple(out.shape) != (m_dim, h_q, head_dim):
-            raise ValueError(
-                f"out shape {tuple(out.shape)} != expected {(m_dim, h_q, head_dim)}"
-            )
+            raise ValueError(f"out shape {tuple(out.shape)} != expected {(m_dim, h_q, head_dim)}")
         if out.dtype != torch.bfloat16:
             raise ValueError(f"out dtype {out.dtype} != torch.bfloat16")
         if out.device != seg_o.device:
-            raise ValueError(
-                f"out device {out.device} != seg_o device {seg_o.device}"
-            )
+            raise ValueError(f"out device {out.device} != seg_o device {seg_o.device}")
         out_buf = out
 
     if m_dim == 0 or h_q == 0 or head_dim == 0:
@@ -560,30 +380,18 @@ def launch_keqv_online_softmax_merge_bf16(
             grid=(m_dim, h_q, 1),
             block=(KEQV_MERGE_THREADS_PER_CTA, 1, 1),
             param_values={
-                "p_seg_o": seg_o.data_ptr(),
-                "p_seg_m": seg_m.data_ptr(),
-                "p_seg_l": seg_l.data_ptr(),
-                "p_out": out_buf.data_ptr(),
-                "m_dim": m_dim,
-                "hq_dim": h_q,
-                "num_splits": num_splits,
-                "head_dim": head_dim,
+                "p_seg_o": seg_o.data_ptr(), "p_seg_m": seg_m.data_ptr(),
+                "p_seg_l": seg_l.data_ptr(), "p_out": out_buf.data_ptr(),
+                "m_dim": m_dim, "hq_dim": h_q, "num_splits": num_splits, "head_dim": head_dim,
             },
         )
         return out_buf
 
     if require_sm120:
-        contig_flags = (
-            seg_o.is_contiguous(),
-            seg_m.is_contiguous(),
-            seg_l.is_contiguous(),
-            out_buf.is_contiguous(),
-        )
+        contig = tuple(t.is_contiguous() for t in (seg_o, seg_m, seg_l, out_buf))
         raise NoFeasiblePlanError(
-            "SM120 literal-SASS keqv_online_softmax_merge_bf16 contract violated "
-            f"(device={seg_o.device}, head_dim={head_dim}, contiguous={contig_flags})"
+            f"SM120 literal-SASS keqv_online_softmax_merge_bf16 contract violated (device={seg_o.device}, head_dim={head_dim}, contiguous={contig})"
         )
-
     ref = _ref_keqv_online_softmax_merge_bf16(seg_o, seg_m, seg_l)
     if out is None:
         return ref
@@ -592,25 +400,15 @@ def launch_keqv_online_softmax_merge_bf16(
 
 
 @torch.library.custom_op("vllm_sasser::keqv_online_softmax_merge_bf16", mutates_args=())
-def keqv_online_softmax_merge_bf16(
-    seg_o: torch.Tensor,
-    seg_m: torch.Tensor,
-    seg_l: torch.Tensor,
-) -> torch.Tensor:
+def keqv_online_softmax_merge_bf16(seg_o: torch.Tensor, seg_m: torch.Tensor, seg_l: torch.Tensor) -> torch.Tensor:
     """Empty-partition-safe online-softmax split-K merge -> BF16 [M, H_q, D]."""
     return launch_keqv_online_softmax_merge_bf16(seg_o, seg_m, seg_l)
 
 
 @keqv_online_softmax_merge_bf16.register_fake
-def _(
-    seg_o: torch.Tensor,
-    seg_m: torch.Tensor,
-    seg_l: torch.Tensor,
-) -> torch.Tensor:
-    m_dim, h_q, _num_splits, head_dim = _validate_merge_inputs(seg_o, seg_m, seg_l)
-    return torch.empty(
-        (m_dim, h_q, head_dim), dtype=torch.bfloat16, device=seg_o.device
-    )
+def _(seg_o: torch.Tensor, seg_m: torch.Tensor, seg_l: torch.Tensor) -> torch.Tensor:
+    m_dim, h_q, _, head_dim = _validate_merge_inputs(seg_o, seg_m, seg_l)
+    return torch.empty((m_dim, h_q, head_dim), dtype=torch.bfloat16, device=seg_o.device)
 
 
 def solve_keqv_split_k(
@@ -625,84 +423,42 @@ def solve_keqv_split_k(
     codec_id: str = "keqv_had6",
     tile_k: int | None = None,
 ) -> int:
-    """Closed-form occupancy + merge-overhead DP minimizing ``T_kv_scan(S) + T_merge(S)``.
-
-    Evaluates every candidate split count ``S in [1, max_splits]`` using ``node.total_cus``
-    wave saturation ``ceil(base_ctas * S / node.total_cus)`` (where ``base_ctas = num_tokens * num_heads``
-    or ``num_tokens * num_kv_heads`` for GQA), per-CU HBM/MMA roofline rates, and exact
-    Stage-2 online-softmax merge launch + FP32 partial reduction traffic.
-    """
+    """Closed-form occupancy + merge-overhead DP minimizing ``T_kv_scan(S) + T_merge(S)``."""
     arch = get_node_arch(node)
-    m = int(num_tokens)
-    hq = int(num_heads)
-    seq = int(max_seq_len)
-    d = int(head_dim)
-    cap = int(max_splits)
+    m, hq, seq, d, cap = int(num_tokens), int(num_heads), int(max_seq_len), int(head_dim), int(max_splits)
     if m <= 0 or hq <= 0 or seq <= 0 or d <= 0 or cap <= 1:
         return 1
 
     eff_kv = max(1, int(num_kv_heads)) if num_kv_heads is not None else hq
     gqa = max(1.0, float(hq) / float(eff_kv))
-    base_ctas = m * eff_kv
-    total_cus = max(1, int(arch.total_cus))
-    eff_bw_gbs = max(1.0, float(arch.total_dram_bw_gbs) * float(arch.mem_bw_efficiency))
-    bw_per_cu_b_per_us = (eff_bw_gbs / float(total_cus)) * 1e3
-
+    base_ctas, total_cus = m * eff_kv, max(1, int(arch.total_cus))
+    bw_cu = (max(1.0, float(arch.total_dram_bw_gbs) * float(arch.mem_bw_efficiency)) / float(total_cus)) * 1e3
     bf16_mma = arch.primary_cu.mma_for(HwOperand.BF16)
-    mma_tf = arch.mma_tflops(HwOperand.BF16) or float(arch.alu_f32_tflops)
-    mma_flops_per_cu_per_us = max(1e3, (mma_tf / float(total_cus)) * 1e6)
-    alu_flops_per_cu_per_us = max(1e3, (float(arch.alu_f32_tflops) / float(total_cus)) * 1e6)
-    eff_tile_k = (
-        max(1, int(tile_k))
-        if tile_k is not None
-        else max(1, int(bf16_mma.tile_k) if bf16_mma is not None else int(arch.primary_cu.warp_size))
-    )
-
+    mma_cu = max(1e3, ((arch.mma_tflops(HwOperand.BF16) or float(arch.alu_f32_tflops)) / float(total_cus)) * 1e6)
+    alu_cu = max(1e3, (float(arch.alu_f32_tflops) / float(total_cus)) * 1e6)
+    eff_tk = max(1, int(tile_k)) if tile_k is not None else max(1, int(bf16_mma.tile_k) if bf16_mma else int(arch.primary_cu.warp_size))
     try:
-        slot_bytes = float(kv_slot_bytes(codec_id, d))
+        slot_b = float(kv_slot_bytes(codec_id, d))
     except ValueError:
-        slot_bytes = float(d) * 2.0
-    q_bytes = gqa * float(d) * 2.0
-    o_bf16_bytes = gqa * float(d) * 2.0
-    seg_f32_bytes = gqa * float(d + 2) * 4.0
+        slot_b = float(d) * 2.0
+    q_b = o_b = gqa * float(d) * 2.0
+    seg_b = gqa * float(d + 2) * 4.0
     launch_us = float(arch.launch_alpha_us)
 
-    max_useful_s = min(cap, max(1, (seq + eff_tile_k - 1) // eff_tile_k))
-    best_s = 1
-    best_t = math.inf
-    merge_ctas = m * hq
-    waves_merge = (merge_ctas + total_cus - 1) // total_cus
-
-    for s in range(1, max_useful_s + 1):
-        seq_per_split = (seq + s - 1) // s
-        waves_scan = (base_ctas * s + total_cus - 1) // total_cus
-        cta_bytes_scan = (
-            q_bytes
-            + float(seq_per_split) * slot_bytes
-            + (seg_f32_bytes if s > 1 else o_bf16_bytes)
+    best_s, best_t = 1, math.inf
+    waves_merge = (m * hq + total_cus - 1) // total_cus
+    for s in range(1, min(cap, max(1, (seq + eff_tk - 1) // eff_tk)) + 1):
+        sps = (seq + s - 1) // s
+        t_scan = launch_us + float((base_ctas * s + total_cus - 1) // total_cus) * max(
+            (q_b + float(sps) * slot_b + (seg_b if s > 1 else o_b)) / bw_cu,
+            (4.0 * gqa * float(sps) * float(d)) / mma_cu,
         )
-        cta_flops_scan = 4.0 * gqa * float(seq_per_split) * float(d)
-        t_cta_scan = max(
-            cta_bytes_scan / bw_per_cu_b_per_us,
-            cta_flops_scan / mma_flops_per_cu_per_us,
+        t_merge = 0.0 if s == 1 else launch_us + float(waves_merge) * max(
+            (float(s) * float(d + 2) * 4.0 + float(d) * 2.0) / bw_cu,
+            (float(s) * (2.0 * float(d) + 8.0) + float(d)) / alu_cu,
         )
-        t_kv_scan = launch_us + float(waves_scan) * t_cta_scan
-
-        if s == 1:
-            t_merge = 0.0
-        else:
-            cta_bytes_merge = float(s) * float(d + 2) * 4.0 + float(d) * 2.0
-            cta_flops_merge = float(s) * (2.0 * float(d) + 8.0) + float(d)
-            t_cta_merge = max(
-                cta_bytes_merge / bw_per_cu_b_per_us,
-                cta_flops_merge / alu_flops_per_cu_per_us,
-            )
-            t_merge = launch_us + float(waves_merge) * t_cta_merge
-
-        total_t = t_kv_scan + t_merge
-        if total_t < best_t - 1e-9:
-            best_t = total_t
-            best_s = s
+        if t_scan + t_merge < best_t - 1e-9:
+            best_t, best_s = t_scan + t_merge, s
     return best_s
 
 
@@ -721,20 +477,8 @@ def select_keqv_num_splits(
     _ = target_waves
     if num_tokens <= 0 or num_heads <= 0 or max_seq_len <= 0 or max_splits <= 1:
         return 1
-    eff_kv = (
-        max(1, int(num_kv_heads))
-        if num_kv_heads is not None
-        else max(1, (int(num_heads) + 7) // 8)
-    )
-    return solve_keqv_split_k(
-        node_arch,
-        num_tokens,
-        num_heads,
-        max_seq_len,
-        head_dim,
-        max_splits,
-        num_kv_heads=eff_kv,
-    )
+    eff_kv = max(1, int(num_kv_heads)) if num_kv_heads is not None else max(1, (int(num_heads) + 7) // 8)
+    return solve_keqv_split_k(node_arch, num_tokens, num_heads, max_seq_len, head_dim, max_splits, num_kv_heads=eff_kv)
 
 
 def build_keqv_had6_compiled_plan(
@@ -758,26 +502,13 @@ def build_keqv_had6_compiled_plan(
     stream_key: str = "default",
     digest: str = "",
 ) -> CompiledOpPlan:
-    """Build and fail-closed verify an Entry-B ``CompiledOpPlan`` for ``keqv_had6``.
-
-    Enforces Gemma-4's ``SHARED_PAYLOAD_DUAL_VIEW`` contract (``V = U``,
-    ``K = RoPE(k_norm(U))``), ``RAD_FWHT64_BASIS`` ``HAD_INT6`` storage,
-    certified WMMA ``TILE_Q={4,8} x GQA`` Stage 1 -> ``MG_OP_ATTN_SPLIT_MERGE``
-    Stage 2, and a 256B-aligned static ``ScopedWorkspacePlan``.
-    """
+    """Build and fail-closed verify an Entry-B ``CompiledOpPlan`` for ``keqv_had6``."""
     if num_heads <= 0 or num_kv_heads <= 0 or (num_heads % num_kv_heads) != 0:
-        raise NoFeasiblePlanError(
-            f"Invalid head geometry num_heads={num_heads}, num_kv_heads={num_kv_heads}"
-        )
+        raise NoFeasiblePlanError(f"Invalid head geometry num_heads={num_heads}, num_kv_heads={num_kv_heads}")
     if head_dim <= 0 or (head_dim % 64) != 0:
-        raise NoFeasiblePlanError(
-            f"keqv_had6 requires head_dim > 0 and head_dim % 64 == 0, got {head_dim}"
-        )
+        raise NoFeasiblePlanError(f"keqv_had6 requires head_dim > 0 and head_dim % 64 == 0, got {head_dim}")
     if max_batch <= 0 or max_splits <= 0:
-        raise NoFeasiblePlanError(
-            f"Workspace geometry requires max_batch > 0 and max_splits > 0, "
-            f"got ({max_batch}, {max_splits})"
-        )
+        raise NoFeasiblePlanError(f"Workspace geometry requires max_batch > 0 and max_splits > 0, got ({max_batch}, {max_splits})")
 
     eff_rotary_dim = head_dim // 4 if rotary_dim is None else int(rotary_dim)
     try:
@@ -786,305 +517,96 @@ def build_keqv_had6_compiled_plan(
     except ValueError as exc:
         raise NoFeasiblePlanError(str(exc)) from exc
 
-    view = (
-        kv_view_spec
-        if kv_view_spec is not None
-        else KVViewSpec(
-            mode=KVViewMode.SHARED_PAYLOAD_DUAL_VIEW,
-            k_norm_eps=float(k_norm_eps),
-            rope_theta=float(rope_theta),
-            has_k_norm=True,
-            has_k_rope=True,
-        )
+    view = kv_view_spec or KVViewSpec(
+        mode=KVViewMode.SHARED_PAYLOAD_DUAL_VIEW, k_norm_eps=float(k_norm_eps),
+        rope_theta=float(rope_theta), has_k_norm=True, has_k_rope=True,
     )
     view.validate()
-    if view.mode != KVViewMode.SHARED_PAYLOAD_DUAL_VIEW or not (
-        view.has_k_norm and view.has_k_rope
-    ):
+    if view.mode != KVViewMode.SHARED_PAYLOAD_DUAL_VIEW or not (view.has_k_norm and view.has_k_rope):
         raise NoFeasiblePlanError(
-            "keqv_had6 requires KVViewMode.SHARED_PAYLOAD_DUAL_VIEW with "
-            "has_k_norm=True and has_k_rope=True (V=U != K=RoPE(k_norm(U))); "
-            f"got {view}"
+            f"keqv_had6 requires KVViewMode.SHARED_PAYLOAD_DUAL_VIEW with has_k_norm=True and has_k_rope=True; got {view}"
         )
 
-    eff_contract = (
-        contract
-        if contract is not None
-        else WorkloadContract(
-            numerics=NumericsContract.APPROX_VARIANT,
-            mandatory_features=("softcap", "cudagraph"),
-        )
-    )
-
+    eff_contract = contract or WorkloadContract(numerics=NumericsContract.APPROX_VARIANT, mandatory_features=("softcap", "cudagraph"))
     is_bs46 = codec_id in ("keqv_bs46_v1", "keqv_bs46")
-    slot_bytes = kv_slot_bytes(
-        codec_id,
-        head_dim,
-        rotary_dim=eff_rotary_dim,
-        rope_layout=eff_rope_layout,
-    )
+    slot_bytes = kv_slot_bytes(codec_id, head_dim, rotary_dim=eff_rotary_dim, rope_layout=eff_rope_layout)
     sc = StorageCodec.BS46 if is_bs46 else StorageCodec.HAD_INT6
-    is_legacy_512 = (
-        head_dim == 512
-        and eff_rotary_dim == 128
-        and eff_rope_layout == ROPE_LAYOUT_PROPORTIONAL_NEOX
+    is_legacy_512 = head_dim == 512 and eff_rotary_dim == 128 and eff_rope_layout == ROPE_LAYOUT_PROPORTIONAL_NEOX
+    ksym = (
+        ("sm120_keqv_bs46_paged_attn_split" if is_bs46 else "sm120_keqv_had6_paged_attn_amortized")
+        if is_legacy_512
+        else ("sm120_keqv_bs46_paged_attn_hd" if is_bs46 else "sm120_keqv_had6_paged_attn_hd")
     )
-    if is_legacy_512:
-        ksym = (
-            "sm120_keqv_bs46_paged_attn_split"
-            if is_bs46
-            else "sm120_keqv_had6_paged_attn_amortized"
-        )
-    else:
-        ksym = (
-            "sm120_keqv_bs46_paged_attn_hd"
-            if is_bs46
-            else "sm120_keqv_had6_paged_attn_hd"
-        )
-    gqa = num_heads // num_kv_heads
     merge_cubin = build_keqv_online_softmax_merge_bf16_cubin()
-    tag = "keqv_bs46" if is_bs46 else "keqv_had6"
-    eff_digest = digest or f"{tag}:{merge_cubin.cubin_sha256[:16]}"
+    eff_digest = digest or f"{'keqv_bs46' if is_bs46 else 'keqv_had6'}:{merge_cubin.cubin_sha256[:16]}"
 
-    seg_o_bytes = int(max_batch) * int(num_heads) * int(max_splits) * int(head_dim) * 4
     seg_m_bytes = int(max_batch) * int(num_heads) * int(max_splits) * 4
-    seg_l_bytes = seg_m_bytes
-
-    off_o = 0
-    off_m = _align_up(off_o + seg_o_bytes, 256)
-    off_l = _align_up(off_m + seg_m_bytes, 256)
-    total_bytes = _align_up(off_l + seg_l_bytes, 256)
-
+    seg_o_bytes = seg_m_bytes * int(head_dim)
+    off_m = _align_up(seg_o_bytes)
+    off_l = _align_up(off_m + seg_m_bytes)
+    ws_slots = tuple(
+        WorkspaceSlotSpec(slot_id=i, byte_offset=o, nbytes=nb, align=256, value_names=(vn,), mem_scope=MemScope.TRANSIENT_ARENA)
+        for i, (vn, o, nb) in enumerate((("seg_o", 0, seg_o_bytes), ("seg_m", off_m, seg_m_bytes), ("seg_l", off_l, seg_m_bytes)))
+    )
     workspace_plan = ScopedWorkspacePlan(
-        scope_id=scope_id,
-        stream_key=stream_key,
-        capture_safe=True,
-        total_bytes=total_bytes,
-        slots=(
-            WorkspaceSlotSpec(
-                slot_id=0,
-                byte_offset=off_o,
-                nbytes=seg_o_bytes,
-                align=256,
-                value_names=("seg_o",),
-                mem_scope=MemScope.TRANSIENT_ARENA,
-            ),
-            WorkspaceSlotSpec(
-                slot_id=1,
-                byte_offset=off_m,
-                nbytes=seg_m_bytes,
-                align=256,
-                value_names=("seg_m",),
-                mem_scope=MemScope.TRANSIENT_ARENA,
-            ),
-            WorkspaceSlotSpec(
-                slot_id=2,
-                byte_offset=off_l,
-                nbytes=seg_l_bytes,
-                align=256,
-                value_names=("seg_l",),
-                mem_scope=MemScope.TRANSIENT_ARENA,
-            ),
-        ),
+        scope_id=scope_id, stream_key=stream_key, capture_safe=True,
+        total_bytes=_align_up(off_l + seg_m_bytes), slots=ws_slots,
         escaped_values=("q", "kv_cache", "k_norm_w", "rope_cos_sin", "out"),
     )
 
+    q_bytes = max_batch * num_heads * head_dim * 2
     values = {
-        "q": IRValue(
-            "q",
-            (max_batch, num_heads, head_dim),
-            MG_DTYPE_BF16,
-            max_batch * num_heads * head_dim * 2,
-            is_persistent=True,
-            domain=DataDomain.RESIDUAL_ACT,
-            mem_scope=MemScope.LOCAL_HBM,
-        ),
-        "kv_cache": IRValue(
-            "kv_cache",
-            (1, num_kv_heads, 1, slot_bytes),
-            MG_DTYPE_BF16,
-            num_kv_heads * slot_bytes,
-            is_persistent=True,
-            domain=DataDomain.KV_HOT,
-            storage_codec=sc,
-            basis=RAD_FWHT64_BASIS,
-            mem_scope=MemScope.KV_POOL,
-            codec_id=codec_id,
-        ),
-        "k_norm_w": IRValue(
-            "k_norm_w",
-            (head_dim,),
-            MG_DTYPE_BF16,
-            head_dim * 2,
-            is_persistent=True,
-            domain=DataDomain.WEIGHT,
-            mem_scope=MemScope.LOCAL_HBM,
-        ),
-        "rope_cos_sin": IRValue(
-            "rope_cos_sin",
-            (1, max(eff_rotary_dim, 0)),
-            MG_DTYPE_BF16,
-            max(eff_rotary_dim, 0) * 2,
-            is_persistent=True,
-            domain=DataDomain.WEIGHT,
-            mem_scope=MemScope.LOCAL_HBM,
-        ),
-        "seg_o": IRValue(
-            "seg_o",
-            (max_batch, num_heads, max_splits, head_dim),
-            MG_DTYPE_F32,
-            seg_o_bytes,
-            buf_kind=MG_BUF_TRANSIENT,
-            mem_scope=MemScope.TRANSIENT_ARENA,
-        ),
-        "seg_m": IRValue(
-            "seg_m",
-            (max_batch, num_heads, max_splits),
-            MG_DTYPE_F32,
-            seg_m_bytes,
-            buf_kind=MG_BUF_TRANSIENT,
-            mem_scope=MemScope.TRANSIENT_ARENA,
-        ),
-        "seg_l": IRValue(
-            "seg_l",
-            (max_batch, num_heads, max_splits),
-            MG_DTYPE_F32,
-            seg_l_bytes,
-            buf_kind=MG_BUF_TRANSIENT,
-            mem_scope=MemScope.TRANSIENT_ARENA,
-        ),
-        "out": IRValue(
-            "out",
-            (max_batch, num_heads, head_dim),
-            MG_DTYPE_BF16,
-            max_batch * num_heads * head_dim * 2,
-            is_persistent=True,
-            domain=DataDomain.RESIDUAL_ACT,
-            mem_scope=MemScope.LOCAL_HBM,
-        ),
+        "q": IRValue("q", (max_batch, num_heads, head_dim), MG_DTYPE_BF16, q_bytes, is_persistent=True, domain=DataDomain.RESIDUAL_ACT, mem_scope=MemScope.LOCAL_HBM),
+        "kv_cache": IRValue("kv_cache", (1, num_kv_heads, 1, slot_bytes), MG_DTYPE_BF16, num_kv_heads * slot_bytes, is_persistent=True, domain=DataDomain.KV_HOT, storage_codec=sc, basis=RAD_FWHT64_BASIS, mem_scope=MemScope.KV_POOL, codec_id=codec_id),
+        "k_norm_w": IRValue("k_norm_w", (head_dim,), MG_DTYPE_BF16, head_dim * 2, is_persistent=True, domain=DataDomain.WEIGHT, mem_scope=MemScope.LOCAL_HBM),
+        "rope_cos_sin": IRValue("rope_cos_sin", (1, max(eff_rotary_dim, 0)), MG_DTYPE_BF16, max(eff_rotary_dim, 0) * 2, is_persistent=True, domain=DataDomain.WEIGHT, mem_scope=MemScope.LOCAL_HBM),
+        "seg_o": IRValue("seg_o", (max_batch, num_heads, max_splits, head_dim), MG_DTYPE_F32, seg_o_bytes, buf_kind=MG_BUF_TRANSIENT, mem_scope=MemScope.TRANSIENT_ARENA),
+        "seg_m": IRValue("seg_m", (max_batch, num_heads, max_splits), MG_DTYPE_F32, seg_m_bytes, buf_kind=MG_BUF_TRANSIENT, mem_scope=MemScope.TRANSIENT_ARENA),
+        "seg_l": IRValue("seg_l", (max_batch, num_heads, max_splits), MG_DTYPE_F32, seg_m_bytes, buf_kind=MG_BUF_TRANSIENT, mem_scope=MemScope.TRANSIENT_ARENA),
+        "out": IRValue("out", (max_batch, num_heads, head_dim), MG_DTYPE_BF16, q_bytes, is_persistent=True, domain=DataDomain.RESIDUAL_ACT, mem_scope=MemScope.LOCAL_HBM),
     }
 
-    w_approx = EquivalenceWitness(
-        kind="approx_variant",
-        rule="keqv_had6_shared_payload_dual_view",
-        achieved_snr_db=32.4,
-        eps_kl=0.0015,
-        cast_points=("kv_store_had6", "wmma_qk_pv_bf16"),
-    )
-    w_merge = EquivalenceWitness(
-        kind="bounded_rounding",
-        rule="alg_c1_lifted_empty_partition_safe_online_softmax_merge",
-        achieved_snr_db=52.0,
-        eps_kl=0.0,
-        cast_points=("mufu_ex2_rcp_f32", "merge_epilogue_bf16"),
-    )
+    w_approx = EquivalenceWitness("approx_variant", "keqv_had6_shared_payload_dual_view", achieved_snr_db=32.4, eps_kl=0.0015, cast_points=("kv_store_had6", "wmma_qk_pv_bf16"))
+    w_merge = EquivalenceWitness("bounded_rounding", "alg_c1_lifted_empty_partition_safe_online_softmax_merge", achieved_snr_db=52.0, eps_kl=0.0, cast_points=("mufu_ex2_rcp_f32", "merge_epilogue_bf16"))
 
     attn_node = IRNode(
-        kind=MG_OP_PAGED_MIXED_ATTENTION,
-        mg_dtype=MG_DTYPE_BF16,
-        inputs=["q", "kv_cache", "k_norm_w", "rope_cos_sin"],
-        outputs=["seg_o", "seg_m", "seg_l"],
-        u=[
-            max_batch,
-            num_heads,
-            num_kv_heads,
-            head_dim,
-            max_splits,
-            int(sc),
-            int(ExecCodomain.MPP_F16),
-            int(ExecCodomain.MPP_F16),
-        ],
-        f=[
-            float(view.k_norm_eps),
-            float(view.rope_theta),
-            float(softcap),
-            0.0,
-        ],
-        effects=EffectSpec(
-            reads=("q", "kv_cache", "k_norm_w", "rope_cos_sin"),
-            writes=("seg_o", "seg_m", "seg_l"),
-        ),
+        kind=MG_OP_PAGED_MIXED_ATTENTION, mg_dtype=MG_DTYPE_BF16,
+        inputs=["q", "kv_cache", "k_norm_w", "rope_cos_sin"], outputs=["seg_o", "seg_m", "seg_l"],
+        u=[max_batch, num_heads, num_kv_heads, head_dim, max_splits, int(sc), int(ExecCodomain.MPP_F16), int(ExecCodomain.MPP_F16)],
+        f=[float(view.k_norm_eps), float(view.rope_theta), float(softcap), 0.0],
+        effects=EffectSpec(reads=("q", "kv_cache", "k_norm_w", "rope_cos_sin"), writes=("seg_o", "seg_m", "seg_l")),
         numerics=NumericsContract.APPROX_VARIANT,
         attrs={
-            "codec_id": codec_id,
-            "storage_codec": sc.name,
-            "exec_codomain": int(ExecCodomain.MPP_F16),
-            "ortho_basis": RAD_FWHT64_BASIS,
-            "kv_view_mode": view.mode.value,
+            "codec_id": codec_id, "storage_codec": sc.name, "exec_codomain": int(ExecCodomain.MPP_F16),
+            "ortho_basis": RAD_FWHT64_BASIS, "kv_view_mode": view.mode.value,
             "kv_view_spec": {
-                "mode": view.mode.value,
-                "k_norm_eps": float(view.k_norm_eps),
-                "rope_theta": float(view.rope_theta),
-                "has_k_norm": bool(view.has_k_norm),
-                "has_k_rope": bool(view.has_k_rope),
+                "mode": view.mode.value, "k_norm_eps": float(view.k_norm_eps),
+                "rope_theta": float(view.rope_theta), "has_k_norm": bool(view.has_k_norm), "has_k_rope": bool(view.has_k_rope),
             },
-            "tile_q_schedule": (4, 8),
-            "gqa": gqa,
-            "rotary_dim": eff_rotary_dim,
-            "rope_layout": eff_rope_layout,
-            "rope_layout_code": rope_geom.rope_layout_code,
-            "rotary_block_mask": rope_geom.rotary_block_mask,
-            "slot_bytes": slot_bytes,
-            "profile_id": profile_id,
-            "kernel_symbol": ksym,
+            "tile_q_schedule": (4, 8), "gqa": num_heads // num_kv_heads, "rotary_dim": eff_rotary_dim,
+            "rope_layout": eff_rope_layout, "rope_layout_code": rope_geom.rope_layout_code,
+            "rotary_block_mask": rope_geom.rotary_block_mask, "slot_bytes": slot_bytes,
+            "profile_id": profile_id, "kernel_symbol": ksym,
         },
-        cert=LoweringCertificate(
-            node_idx=0,
-            witnesses=(w_approx,),
-            uniform_barrier_ok=True,
-            alignment_ok=True,
-            workspace_scope_id=scope_id,
-        ),
+        cert=LoweringCertificate(node_idx=0, witnesses=(w_approx,), uniform_barrier_ok=True, alignment_ok=True, workspace_scope_id=scope_id),
     )
-
     merge_node = IRNode(
-        kind=MG_OP_ATTN_SPLIT_MERGE,
-        mg_dtype=MG_DTYPE_BF16,
-        inputs=["seg_o", "seg_m", "seg_l"],
-        outputs=["out"],
-        u=[
-            max_batch,
-            num_heads,
-            max_splits,
-            head_dim,
-            ALG_C1_LIFTED,
-            RED_ONLINE_SOFTMAX_F32,
-            1,
-            0,
-        ],
-        effects=EffectSpec(
-            reads=("seg_o", "seg_m", "seg_l"),
-            writes=("out",),
-        ),
+        kind=MG_OP_ATTN_SPLIT_MERGE, mg_dtype=MG_DTYPE_BF16,
+        inputs=["seg_o", "seg_m", "seg_l"], outputs=["out"],
+        u=[max_batch, num_heads, max_splits, head_dim, ALG_C1_LIFTED, RED_ONLINE_SOFTMAX_F32, 1, 0],
+        effects=EffectSpec(reads=("seg_o", "seg_m", "seg_l"), writes=("out",)),
         numerics=NumericsContract.BOUNDED_ROUNDING,
         attrs={
-            "alg_class": ALG_C1_LIFTED,
-            "red_op": RED_ONLINE_SOFTMAX_F32,
-            "empty_partition_safe": True,
-            "cubin_name": merge_cubin.name,
-            "cubin_sha256": merge_cubin.cubin_sha256,
+            "alg_class": ALG_C1_LIFTED, "red_op": RED_ONLINE_SOFTMAX_F32, "empty_partition_safe": True,
+            "cubin_name": merge_cubin.name, "cubin_sha256": merge_cubin.cubin_sha256,
         },
-        cert=LoweringCertificate(
-            node_idx=1,
-            witnesses=(w_merge,),
-            uniform_barrier_ok=True,
-            alignment_ok=True,
-            workspace_scope_id=scope_id,
-        ),
+        cert=LoweringCertificate(node_idx=1, witnesses=(w_merge,), uniform_barrier_ok=True, alignment_ok=True, workspace_scope_id=scope_id),
     )
-
     ir_graph = MeshIRGraph(nodes=[attn_node, merge_node], values=values)
     ir_graph.build_partial_order()
-
     return build_compiled_op_plan(
-        op_kind="attn_keqv_had6",
-        target=target,
-        contract=eff_contract,
-        profile_id=profile_id,
-        ir_graph=ir_graph,
-        workspace_plan=workspace_plan,
-        witnesses=(w_approx, w_merge),
-        digest=eff_digest,
+        op_kind="attn_keqv_had6", target=target, contract=eff_contract, profile_id=profile_id,
+        ir_graph=ir_graph, workspace_plan=workspace_plan, witnesses=(w_approx, w_merge), digest=eff_digest,
     )
 
 
@@ -1097,49 +619,26 @@ def acquire_keqv_split_workspace(
     device: Any = None,
     stream_key: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Slice contiguous `(seg_o, seg_m, seg_l)` views from a scoped workspace."""
+    """Slice contiguous ``(seg_o, seg_m, seg_l)`` views from a scoped workspace."""
     if num_reqs <= 0 or num_splits <= 0:
-        raise ValueError(
-            f"num_reqs and num_splits must be positive, got ({num_reqs}, {num_splits})"
-        )
+        raise ValueError(f"num_reqs and num_splits must be positive, got ({num_reqs}, {num_splits})")
     merge_node = plan.ir_graph.nodes[-1]
-    num_heads = int(merge_node.u[1])
-    head_dim = int(merge_node.u[3])
+    num_heads, head_dim = int(merge_node.u[1]), int(merge_node.u[3])
     need = int(num_reqs) * num_heads * int(num_splits)
-
-    so_flat = owner.slot_view(
-        plan.workspace_plan,
-        0,
-        dtype=torch.float32,
-        device=device,
-        stream_key=stream_key,
+    so_flat, sm_flat, sl_flat = (
+        owner.slot_view(plan.workspace_plan, i, dtype=torch.float32, device=device, stream_key=stream_key)
+        for i in (0, 1, 2)
     )
-    sm_flat = owner.slot_view(
-        plan.workspace_plan,
-        1,
-        dtype=torch.float32,
-        device=device,
-        stream_key=stream_key,
-    )
-    sl_flat = owner.slot_view(
-        plan.workspace_plan,
-        2,
-        dtype=torch.float32,
-        device=device,
-        stream_key=stream_key,
-    )
-
     cap = int(sm_flat.numel())
     if need > cap or need * head_dim > int(so_flat.numel()):
         raise NoFeasiblePlanError(
-            f"Requested split workspace ({num_reqs} x {num_heads} x {num_splits}) "
-            f"exceeds scoped plan capacity ({cap} slots)"
+            f"Requested split workspace ({num_reqs} x {num_heads} x {num_splits}) exceeds scoped plan capacity ({cap} slots)"
         )
-
-    seg_o = so_flat[: need * head_dim].view(num_reqs, num_heads, num_splits, head_dim)
-    seg_m = sm_flat[:need].view(num_reqs, num_heads, num_splits)
-    seg_l = sl_flat[:need].view(num_reqs, num_heads, num_splits)
-    return seg_o, seg_m, seg_l
+    return (
+        so_flat[: need * head_dim].view(num_reqs, num_heads, num_splits, head_dim),
+        sm_flat[:need].view(num_reqs, num_heads, num_splits),
+        sl_flat[:need].view(num_reqs, num_heads, num_splits),
+    )
 
 
 __all__ = [

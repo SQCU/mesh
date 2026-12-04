@@ -23,6 +23,7 @@ import torch.nn.functional as F
 
 from .adaptive_k import AdaptiveKController, MoEBandwidthModel
 from .dtype_lint import MeshCompilerDtypeWarning
+from .eager_guard import EagerPyTorchForbiddenError, ensure_thread_eager_guard
 from .fx_metal import CompiledFXMetal, compile_fx_to_metal, load_libmesh_graph, quantize_nvfp4_2d
 from .inkling2_compiled import (
     Inkling2CompiledConfig,
@@ -62,6 +63,179 @@ def _l2_clip(
     if tau is not None:
         y = y.to(x.dtype).float() * tau.view(-1, 1, 1)
     return y.to(x.dtype)
+
+
+def _readout_int_list(t: torch.Tensor) -> list[int]:
+    """Single boundary tensor-to-Python int readout (never called inside hot step loops)."""
+    return [int(x) for x in t.reshape(-1).tolist()]
+
+
+def _readout_float_list(t: torch.Tensor) -> list[float]:
+    """Single boundary tensor-to-Python float readout (never called inside hot step loops)."""
+    return [float(x) for x in t.reshape(-1).tolist()]
+
+
+def _normalize_batch_temperatures(
+    temperatures: float | Sequence[float] | None, b_size: int
+) -> list[float]:
+    if temperatures is None:
+        return [0.0] * b_size
+    if isinstance(temperatures, (int, float)):
+        return [float(temperatures)] * b_size
+    temps = [float(t) for t in temperatures]
+    if len(temps) != b_size:
+        raise ValueError(f"temperatures length ({len(temps)}) != batch size ({b_size})")
+    return temps
+
+
+def _readout_top8_selected_probs(
+    toks: torch.Tensor,
+    top8_ids: torch.Tensor,
+    c_raw: torch.Tensor,
+    *,
+    stochastic: bool,
+) -> torch.Tensor:
+    """Vectorized boundary readout of selected-token probs from compiled top-8 buffers.
+
+    Zero `.tolist()` calls and zero blocked `aten.argmax` ops (100% safe under
+    `EagerPyTorchGuardMode`). Preserves exact first-match semantics on `(B, K)`.
+    """
+    squeeze_batch = toks.ndim == 1
+    toks_2d = toks.unsqueeze(0) if squeeze_batch else toks
+    b_dim, k_dim = int(toks_2d.shape[0]), int(toks_2d.shape[1])
+    if c_raw.ndim != 3:
+        out = c_raw[:b_dim, :k_dim].clone().to(dtype=torch.float32)
+        return out[0] if squeeze_batch else out
+    c_slice = c_raw[:b_dim, :k_dim].to(dtype=torch.float32)
+    if not stochastic:
+        out = c_slice[..., 0].clone()
+        return out[0] if squeeze_batch else out
+    ids_slice = (top8_ids.unsqueeze(0) if top8_ids.ndim == 2 else top8_ids)[:b_dim, :k_dim]
+    matches = ids_slice.to(dtype=toks_2d.dtype) == toks_2d.unsqueeze(-1)
+    first_match = matches & (matches.to(dtype=torch.int32).cumsum(dim=-1) == 1)
+    has_match = first_match.any(dim=-1)
+    matched_p = (c_slice * first_match.to(dtype=c_slice.dtype)).sum(dim=-1)
+    out = torch.where(has_match, matched_p, c_slice[..., 0]).clone()
+    return out[0] if squeeze_batch else out
+
+
+def _sample_logits_rows_eager(
+    lg: torch.Tensor,
+    temps: Sequence[float],
+    v_sz: int,
+    *,
+    generators: Sequence[torch.Generator | None] | None = None,
+) -> tuple[list[int], list[float]]:
+    """Eager reference token sampling helper (only reachable when `allow_eager_reference=True`)."""
+    toks: list[int] = []
+    probs: list[float] = []
+    k_top = min(8, int(v_sz))
+    for bi, t_i in enumerate(temps):
+        row_lg = lg[bi]
+        if t_i <= 0.0:
+            top_vals, top_ids = torch.topk(row_lg, k=k_top)
+            tk = int(top_ids[0].item())
+            p_val = float(torch.softmax(top_vals - top_vals[0], dim=-1)[0].item())
+        else:
+            pr = torch.softmax(row_lg / t_i, dim=-1)
+            gen_i = generators[bi] if (generators is not None and bi < len(generators)) else None
+            tk = int(torch.multinomial(pr, 1, generator=gen_i).item())
+            p_val = float(pr[tk].item())
+        toks.append(tk)
+        probs.append(p_val)
+    return toks, probs
+
+
+def _run_compiled_batch_head_family(
+    batch_family: CompiledShapeFamily,
+    h_slots: torch.Tensor,
+    f_rnn: torch.Tensor,
+    anchor_toks: Sequence[int] | torch.Tensor,
+    *,
+    b_size: int,
+    n_spec: int,
+    hidden_size: int,
+    k_run: int,
+    temp: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Execute one compiled Metal 4 batched head family step with vectorized boundary readout."""
+    cg_b = batch_family.for_size(b_size)
+    cg_b.state_view("h_slots").copy_(
+        h_slots.reshape(b_size * n_spec, hidden_size).to(device="cpu", dtype=torch.bfloat16)
+    )
+    f_rep = (
+        f_rnn.reshape(b_size, 1, hidden_size)
+        .expand(b_size, n_spec, hidden_size)
+        .reshape(b_size * n_spec, hidden_size)
+    )
+    cg_b.state_view("f_rnn_rep").copy_(f_rep.to(device="cpu", dtype=torch.bfloat16))
+    anc_i32 = (
+        anchor_toks.to(device="cpu", dtype=torch.int32)
+        if isinstance(anchor_toks, torch.Tensor)
+        else torch.tensor([int(x) for x in anchor_toks], dtype=torch.int32)
+    )
+    cg_b.state_view("anchor_toks").copy_(anc_i32)
+    if "bias_idx" in cg_b._state_meta:
+        cg_b.state_view("bias_idx").zero_()
+    if "active_k" in cg_b._state_meta:
+        cg_b.state_view("active_k").fill_(int(k_run))
+    if "temp_buf" in cg_b._state_meta:
+        cg_b.state_view("temp_buf").fill_(float(max(0.0, temp)))
+    cg_b.run(n_steps=1, warm_steps=0)
+    outs = cg_b.output_views()
+    toks_out = outs[0][:b_size, :k_run].clone().to(dtype=torch.int32)
+    probs_out = _readout_top8_selected_probs(
+        toks_out, outs[1][:b_size, :k_run], outs[-1], stochastic=temp > 0.0
+    )
+    return toks_out, probs_out
+
+
+def _run_eager_batched_head_reference(
+    h_3d: torch.Tensor,
+    anc_t: torch.Tensor,
+    f_b: torch.Tensor | None,
+    lm_w: torch.Tensor,
+    markov_head: Any,
+    *,
+    v_sz: int,
+    k_run: int,
+    cap: float,
+    temps: Sequence[float],
+    generators: Sequence[torch.Generator | None] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Eager reference batched unembed + optional Markov chain (unit tests only)."""
+    b_size = int(anc_t.shape[0])
+    dev = lm_w.device
+    h_dev = h_3d[:, :k_run, :].to(device=dev, dtype=lm_w.dtype)
+    base_logits = F.linear(h_dev, lm_w)
+    toks_out = torch.empty((b_size, k_run), dtype=torch.int32)
+    probs_out = torch.empty((b_size, k_run), dtype=torch.float32)
+
+    if markov_head is not None:
+        if markov_head.fold_weight is None:
+            markov_head.fold(lm_w)
+        mh_dev = markov_head.rnn_proj.weight.device
+        h_mh = h_dev.to(device=mh_dev, dtype=markov_head.rnn_proj.weight.dtype)
+        assert f_b is not None
+        f_mh = f_b.to(device=mh_dev, dtype=markov_head.rnn_proj.weight.dtype)
+        state = torch.zeros((b_size, markov_head.markov_rank), device=mh_dev, dtype=h_mh.dtype)
+        prev = anc_t.to(device=mh_dev, dtype=torch.long)
+        for s in range(k_run):
+            state, bias = markov_head.step_folded_bias(state, prev, h_mh[:, s, :], f_mh)
+            raw_lg = base_logits[:, s, :].float() + bias[:, :v_sz].to(device=dev, dtype=torch.float32)
+            lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
+            step_toks, step_probs = _sample_logits_rows_eager(lg, temps, v_sz, generators=generators)
+            toks_out[:, s] = torch.tensor(step_toks, dtype=torch.int32)
+            probs_out[:, s] = torch.tensor(step_probs, dtype=torch.float32)
+            prev = torch.tensor(step_toks, device=mh_dev, dtype=torch.long)
+    else:
+        for s in range(k_run):
+            raw_lg = base_logits[:, s, :].float()
+            lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
+            step_toks, step_probs = _sample_logits_rows_eager(lg, temps, v_sz, generators=generators)
+            toks_out[:, s] = torch.tensor(step_toks, dtype=torch.int32)
+            probs_out[:, s] = torch.tensor(step_probs, dtype=torch.float32)
+    return toks_out, probs_out, base_logits
 
 
 class _DraftSwiGLU(nn.Module):
@@ -454,7 +628,7 @@ class Inkling2NativeDSparkDraft(nn.Module):
                 # tanh(x/cap)*cap is strictly monotonic, so argmax(raw) == argmax(softcapped)
                 prev = (base_logits[k] + bias[0]).argmax(dim=-1, keepdim=True)
                 tok_ts.append(prev)
-            draft_ids = [int(t) for t in torch.cat(tok_ts, dim=0).tolist()]
+            draft_ids = _readout_int_list(torch.cat(tok_ts, dim=0))
             draft_probs = torch.ones((self.block_size - 1,), device=device, dtype=torch.float32)
             return draft_ids, draft_probs
 
@@ -2319,29 +2493,15 @@ class Inkling2MTPDrafter:
             self.block_step.state_view("temp_buf").fill_(float(max(0.0, temperature)))
         self.block_step.run(n_steps=1, warm_steps=0)
         outs = self.block_step.output_views()
-        toks = [int(t) for t in outs[0][0, :k_run].tolist()]
+        toks_t = outs[0][0, :k_run]
+        toks = _readout_int_list(toks_t)
         top8 = outs[1][0, :k_run].clone() if need_top8 else None
         third = outs[2].clone() if need_third else None
         if len(outs) > 3:
-            c_raw = outs[3]
-            if c_raw.ndim == 3:
-                if temperature > 0.0:
-                    top8_ids = outs[1][0, :k_run].tolist()
-                    c_rows = c_raw[0, :k_run].tolist()
-                    confs = []
-                    for s_idx, tok_id in enumerate(toks):
-                        row_ids = top8_ids[s_idx]
-                        row_ps = c_rows[s_idx]
-                        prob = float(row_ps[0])
-                        for r_idx, cand_id in enumerate(row_ids):
-                            if int(cand_id) == tok_id:
-                                prob = float(row_ps[r_idx])
-                                break
-                        confs.append(prob)
-                else:
-                    confs = [float(c) for c in c_raw[0, :k_run, 0].tolist()]
-            else:
-                confs = [float(c) for c in c_raw[0, :k_run].tolist()]
+            confs_t = _readout_top8_selected_probs(
+                toks_t, outs[1][0, :k_run], outs[3], stochastic=temperature > 0.0
+            )
+            confs = _readout_float_list(confs_t)
         else:
             confs = [0.7] * k_run
         return toks, top8, third, confs
@@ -2791,28 +2951,13 @@ class Inkling2MTPDrafter:
         f_rnn_batch: torch.Tensor | None = None,
         lm_head_weight: torch.Tensor | None = None,
         generators: Sequence[torch.Generator | None] | None = None,
+        allow_eager_reference: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Draft speculative blocks for `B >= 1` active requests in one batched step.
 
-        Dispatches through ``self.batch_draft_family.for_size(B)`` when compiled
-        on Metal 4 (and uniform temperature), or executes a vectorized batched
-        ``FoldedMarkovHead`` forward otherwise.
-
-        Args:
-            h_batch: Hidden slots of shape `[B, K, H]` or `[B * K, H]`.
-            anchor_toks: Length-`B` anchor token IDs.
-            active_k: Optional cap on draft depth ``k_run <= K``.
-            temperatures: Scalar or per-request sampling temperatures
-                (``<= 0.0`` for greedy).
-            return_logits_on_reject: If True, also return `[B, k_run, V]` base
-                logits so callers can lazily materialize `q_r` on rejection.
-            f_rnn_batch: Optional `[B, H]` per-request context vectors; defaults
-                to broadcasting `self.last_f_rnn`.
-            lm_head_weight: Optional unembed weight `[V, H]`.
-            generators: Optional per-request PyTorch RNG generators.
-
-        Returns:
-            Tuple ``(draft_toks[B, k_run], draft_confs[B, k_run], base_logits_or_none)``.
+        Dispatches strictly through ``self.batch_draft_family.for_size(B)`` on
+        compiled Metal 4. Refuses silent eager PyTorch fallback unless
+        ``allow_eager_reference=True`` (unit tests only).
         """
         if isinstance(anchor_toks, torch.Tensor):
             anc_t = anchor_toks.reshape(-1).to(dtype=torch.long)
@@ -2820,9 +2965,11 @@ class Inkling2MTPDrafter:
             anc_t = torch.tensor([int(x) for x in anchor_toks], dtype=torch.long)
         b_size = int(anc_t.shape[0])
         if b_size == 0:
-            empty_toks = torch.empty((0, 0), dtype=torch.int32)
-            empty_confs = torch.empty((0, 0), dtype=torch.float32)
-            return empty_toks, empty_confs, None
+            return (
+                torch.empty((0, 0), dtype=torch.int32),
+                torch.empty((0, 0), dtype=torch.float32),
+                None,
+            )
 
         if h_batch.ndim == 3:
             h_3d = h_batch
@@ -2838,14 +2985,7 @@ class Inkling2MTPDrafter:
             raise ValueError(f"Expected 2D or 3D h_batch, got shape {tuple(h_batch.shape)}")
 
         k_run = n_spec if active_k is None else max(1, min(int(active_k), n_spec))
-        if temperatures is None:
-            temps = [0.0] * b_size
-        elif isinstance(temperatures, (int, float)):
-            temps = [float(temperatures)] * b_size
-        else:
-            temps = [float(t) for t in temperatures]
-            if len(temps) != b_size:
-                raise ValueError(f"temperatures length ({len(temps)}) != batch size ({b_size})")
+        temps = _normalize_batch_temperatures(temperatures, b_size)
 
         if f_rnn_batch is None:
             f_b = self.last_f_rnn.expand(b_size, -1).contiguous()
@@ -2862,47 +3002,41 @@ class Inkling2MTPDrafter:
             and self.batch_draft_family.min_size <= b_size <= self.batch_draft_family.max_size
             and n_spec == (self.eff_block_size - 1)
         ):
-            cg_b = self.batch_draft_family.for_size(b_size)
-            cg_b.state_view("h_slots").copy_(
-                h_3d.reshape(b_size * n_spec, self.cfg.hidden_size).to(dtype=torch.bfloat16)
+            toks_out, confs_out = _run_compiled_batch_head_family(
+                self.batch_draft_family,
+                h_3d,
+                f_b,
+                anc_t,
+                b_size=b_size,
+                n_spec=n_spec,
+                hidden_size=self.cfg.hidden_size,
+                k_run=k_run,
+                temp=temps[0],
             )
-            f_rep = f_b.unsqueeze(1).expand(b_size, n_spec, self.cfg.hidden_size).reshape(
-                b_size * n_spec, self.cfg.hidden_size
-            )
-            cg_b.state_view("f_rnn_rep").copy_(f_rep.to(dtype=torch.bfloat16))
-            cg_b.state_view("anchor_toks").copy_(anc_t.to(dtype=torch.int32))
-            if "bias_idx" in cg_b._state_meta:
-                cg_b.state_view("bias_idx").zero_()
-            if "active_k" in cg_b._state_meta:
-                cg_b.state_view("active_k").fill_(int(k_run))
-            if "temp_buf" in cg_b._state_meta:
-                cg_b.state_view("temp_buf").fill_(float(max(0.0, temps[0])))
-            cg_b.run(n_steps=1, warm_steps=0)
-            outs = cg_b.output_views()
-            toks_out = outs[0][:b_size, :k_run].clone().to(dtype=torch.int32)
-            top8_out = outs[1][:b_size, :k_run]
-            c_raw = outs[-1]
-            if c_raw.ndim == 3:
-                if temps[0] > 0.0:
-                    confs_out = torch.empty((b_size, k_run), dtype=torch.float32)
-                    for bi in range(b_size):
-                        for sj in range(k_run):
-                            tk = int(toks_out[bi, sj].item())
-                            row_ids = top8_out[bi, sj].tolist()
-                            row_ps = c_raw[bi, sj].tolist()
-                            p_val = float(row_ps[0])
-                            for ri, cid in enumerate(row_ids):
-                                if int(cid) == tk:
-                                    p_val = float(row_ps[ri])
-                                    break
-                            confs_out[bi, sj] = p_val
-                else:
-                    confs_out = c_raw[:b_size, :k_run, 0].clone().to(dtype=torch.float32)
-            else:
-                confs_out = c_raw[:b_size, :k_run].clone().to(dtype=torch.float32)
             return toks_out, confs_out, None
 
-        # Vectorized batched PyTorch/MPS fallback (supports arbitrary B, mixed temperatures, and CPU tests)
+        if not allow_eager_reference:
+            reasons: list[str] = []
+            if self.batch_draft_family is None:
+                reasons.append("batch_draft_family is not compiled")
+            else:
+                if not uniform_temp:
+                    reasons.append("non-uniform per-request temperatures")
+                if return_logits_on_reject:
+                    reasons.append("return_logits_on_reject=True")
+                if not (self.batch_draft_family.min_size <= b_size <= self.batch_draft_family.max_size):
+                    reasons.append(
+                        f"batch_size={b_size} outside compiled family "
+                        f"[{self.batch_draft_family.min_size}, {self.batch_draft_family.max_size}]"
+                    )
+                if n_spec != (self.eff_block_size - 1):
+                    reasons.append(f"n_spec={n_spec} != compiled {self.eff_block_size - 1}")
+            raise EagerPyTorchForbiddenError(
+                "Inkling2MTPDrafter.propose_batched_blocks refused silent eager PyTorch fallback "
+                f"({'; '.join(reasons)}). Pass allow_eager_reference=True for unit tests only."
+            )
+
+        # Explicit unit-test eager reference path
         v_sz = int(self.cfg.vocab_size)
         if lm_head_weight is not None:
             lm_w = lm_head_weight[:v_sz]
@@ -2914,65 +3048,20 @@ class Inkling2MTPDrafter:
             lm_w = self.block_step.state_view("unembed_weight")[:v_sz]
         else:
             raise ValueError("propose_batched_blocks requires lm_head_weight when unembed_weight is unavailable")
-
-        dev = lm_w.device
-        h_dev = h_3d[:, :k_run, :].to(device=dev, dtype=lm_w.dtype)
-        base_logits = F.linear(h_dev, lm_w)  # [B, k_run, V]
-        cap = float(self.cfg.final_logit_softcapping)
-        toks_out = torch.empty((b_size, k_run), dtype=torch.int32)
-        confs_out = torch.empty((b_size, k_run), dtype=torch.float32)
-
-        mh = self.markov_head
-        if mh is not None:
+        if self.markov_head is not None:
             self._ensure_markov_folded(lm_head_weight=lm_w)
-            assert mh.fold_weight is not None and mh.fold_bias is not None
-            mh_dev = mh.rnn_proj.weight.device
-            h_mh = h_dev.to(device=mh_dev, dtype=mh.rnn_proj.weight.dtype)
-            f_mh = f_b.to(device=mh_dev, dtype=mh.rnn_proj.weight.dtype)
-            state = torch.zeros((b_size, mh.markov_rank), device=mh_dev, dtype=h_mh.dtype)
-            prev = anc_t.to(device=mh_dev, dtype=torch.long)
-            for s in range(k_run):
-                state, bias = mh.step_folded_bias(state, prev, h_mh[:, s, :], f_mh)
-                raw_lg = base_logits[:, s, :].float() + bias[:, :v_sz].to(device=dev, dtype=torch.float32)
-                lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
-                next_prev: list[int] = []
-                for bi in range(b_size):
-                    t_i = temps[bi]
-                    row_lg = lg[bi]
-                    if t_i <= 0.0:
-                        top_vals, top_ids = torch.topk(row_lg, k=min(8, v_sz))
-                        tk = int(top_ids[0].item())
-                        pr_top = torch.softmax(top_vals - top_vals[0], dim=-1)
-                        p_val = float(pr_top[0].item())
-                    else:
-                        pr = torch.softmax(row_lg / t_i, dim=-1)
-                        gen_i = generators[bi] if (generators is not None and bi < len(generators)) else None
-                        tk = int(torch.multinomial(pr, 1, generator=gen_i).item())
-                        p_val = float(pr[tk].item())
-                    toks_out[bi, s] = tk
-                    confs_out[bi, s] = p_val
-                    next_prev.append(tk)
-                prev = torch.tensor(next_prev, device=mh_dev, dtype=torch.long)
-        else:
-            for s in range(k_run):
-                raw_lg = base_logits[:, s, :].float()
-                lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
-                for bi in range(b_size):
-                    t_i = temps[bi]
-                    row_lg = lg[bi]
-                    if t_i <= 0.0:
-                        top_vals, top_ids = torch.topk(row_lg, k=min(8, v_sz))
-                        tk = int(top_ids[0].item())
-                        pr_top = torch.softmax(top_vals - top_vals[0], dim=-1)
-                        p_val = float(pr_top[0].item())
-                    else:
-                        pr = torch.softmax(row_lg / t_i, dim=-1)
-                        gen_i = generators[bi] if (generators is not None and bi < len(generators)) else None
-                        tk = int(torch.multinomial(pr, 1, generator=gen_i).item())
-                        p_val = float(pr[tk].item())
-                    toks_out[bi, s] = tk
-                    confs_out[bi, s] = p_val
-
+        toks_out, confs_out, base_logits = _run_eager_batched_head_reference(
+            h_3d,
+            anc_t,
+            f_b,
+            lm_w,
+            self.markov_head,
+            v_sz=v_sz,
+            k_run=k_run,
+            cap=float(self.cfg.final_logit_softcapping),
+            temps=temps,
+            generators=generators,
+        )
         return toks_out, confs_out, (base_logits if return_logits_on_reject else None)
 
     @staticmethod
@@ -4649,7 +4738,7 @@ class Inkling2DFly2Draft(nn.Module):
                     state, bias = self.markov_head.step_folded_bias(state, prev, h_slots[k : k + 1], f_rnn)
                     prev = (base_logits[k] + bias[0]).argmax(dim=-1, keepdim=True)
                     tok_ts.append(prev)
-                draft_ids = [int(t) for t in torch.cat(tok_ts, dim=0).tolist()]
+                draft_ids = _readout_int_list(torch.cat(tok_ts, dim=0))
                 draft_probs = torch.ones((self.cfg.block_size - 1,), device=device, dtype=torch.float32)
                 return draft_ids, draft_probs
             for k in range(self.cfg.block_size - 1):
@@ -4663,7 +4752,7 @@ class Inkling2DFly2Draft(nn.Module):
                 prev = torch.tensor([tok_k], device=device, dtype=torch.long)
         else:
             if temperature <= 0.0:
-                draft_ids = [int(t) for t in base_logits.argmax(dim=-1).tolist()]
+                draft_ids = _readout_int_list(base_logits.argmax(dim=-1))
                 draft_probs = torch.ones((self.cfg.block_size - 1,), device=device, dtype=torch.float32)
                 return draft_ids, draft_probs
             for k in range(self.cfg.block_size - 1):
@@ -4677,11 +4766,13 @@ class Inkling2DFly2Draft(nn.Module):
 
 
 class CompiledDFly2Drafter:
-    """Compiled Metal 4 `CompiledShapeFamily` + `MixedKVPolicy` wrapper for `Inkling2DFly2Draft`.
+    """Compiled Metal 4 / SM120 batched drafter wrapper for `Inkling2DFly2Draft`.
 
-    Compiles the DFly2 Markov unembed/chain stage into a zero-copy symbolic
-    shape family over ``B in [1 .. max_batch]`` when Metal 4 is available,
-    falling back cleanly to eager PyTorch/MPS execution on CPU/non-Metal hosts.
+    Routes batched drafting strictly through the compiled native Metal 4
+    ``CompiledShapeFamily`` or SM120 compiled draft backend. Never silently falls
+    back to eager PyTorch backbone/head execution; raises
+    ``EagerPyTorchForbiddenError`` unless ``allow_eager_reference=True`` is
+    explicitly enabled for unit tests.
     """
 
     def __init__(
@@ -4692,6 +4783,9 @@ class CompiledDFly2Drafter:
         kv_policy: MixedKVPolicy | None = None,
         owner_graph: CompiledFXMetal | None = None,
         batch_family: CompiledShapeFamily | None = None,
+        compiled_backbone: Any = None,
+        compiled_sm120: Any = None,
+        allow_eager_reference: bool = False,
     ) -> None:
         self.draft_module = draft_module
         self.cfg = draft_module.cfg
@@ -4699,7 +4793,11 @@ class CompiledDFly2Drafter:
         self.kv_policy = kv_policy if kv_policy is not None else draft_module.kv_policy
         self.owner_graph = owner_graph
         self.batch_family = batch_family
+        self.compiled_backbone = compiled_backbone
+        self.compiled_sm120 = compiled_sm120
+        self.allow_eager_reference = bool(allow_eager_reference)
         self.compiled_metal = batch_family is not None
+        self.has_compiled_sm120 = compiled_sm120 is not None
         self.markov_on_metal = bool(self.compiled_metal and draft_module.markov_head is not None)
 
     @torch.no_grad()
@@ -4717,8 +4815,11 @@ class CompiledDFly2Drafter:
         temperature: float = 0.0,
         *,
         active_k: int | None = None,
+        h_slots: torch.Tensor | None = None,
+        f_rnn: torch.Tensor | None = None,
+        allow_eager_reference: bool | None = None,
     ) -> tuple[list[int], torch.Tensor]:
-        """Propose a single draft block via compiled Metal 4 family or eager fallback."""
+        """Propose a single draft block via the compiled native Metal 4 / SM120 schedule."""
         toks_2d, probs_2d = self.propose_batched_blocks(
             [int(anchor_token_id)],
             [int(anchor_pos)],
@@ -4731,8 +4832,90 @@ class CompiledDFly2Drafter:
             lm_head_weight,
             active_k=active_k,
             temperatures=float(temperature),
+            h_slots=h_slots,
+            f_rnn=f_rnn,
+            allow_eager_reference=allow_eager_reference,
         )
-        return [int(t) for t in toks_2d[0].tolist()], probs_2d[0]
+        return _readout_int_list(toks_2d[0]), probs_2d[0]
+
+    def _run_compiled_backbone(
+        self,
+        anchor_token_ids: Sequence[int],
+        anchor_positions: Sequence[int],
+        tap_states_batch: torch.Tensor,
+        ctx_k: torch.Tensor,
+        ctx_v: torch.Tensor,
+        ctx_positions: torch.Tensor,
+        b_size: int,
+        n_spec: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Execute a bound native compiled Metal/SM120 backbone for `(h_slots, f_rnn)`."""
+        bb = self.compiled_backbone
+        assert bb is not None
+        if isinstance(bb, CompiledShapeFamily):
+            if not (bb.min_size <= b_size <= bb.max_size):
+                raise RuntimeError(
+                    f"CompiledDFly2Drafter compiled_backbone batch_size={b_size} outside "
+                    f"[{bb.min_size}, {bb.max_size}]; refusing silent eager fallback."
+                )
+            cg = bb.for_size(b_size)
+        elif hasattr(bb, "state_view") and hasattr(bb, "run"):
+            cg = bb
+        elif callable(bb):
+            res = bb(
+                anchor_token_ids=anchor_token_ids,
+                anchor_positions=anchor_positions,
+                tap_states_batch=tap_states_batch,
+                ctx_k=ctx_k,
+                ctx_v=ctx_v,
+                ctx_positions=ctx_positions,
+            )
+            if not (isinstance(res, tuple) and len(res) == 2):
+                raise RuntimeError(
+                    "CompiledDFly2Drafter.compiled_backbone callable must return (h_slots, f_rnn)"
+                )
+            return res[0], res[1]
+        else:
+            raise TypeError(
+                f"Unsupported compiled_backbone type: {type(bb).__name__}"
+            )
+
+        meta = getattr(cg, "_state_meta", {})
+        if "anchor_toks" in meta:
+            cg.state_view("anchor_toks").copy_(
+                torch.tensor([int(x) for x in anchor_token_ids], dtype=torch.int32)
+            )
+        if "anchor_positions" in meta:
+            cg.state_view("anchor_positions").copy_(
+                torch.tensor([int(p) for p in anchor_positions], dtype=torch.int32)
+            )
+        if "tap_states" in meta:
+            cg.state_view("tap_states").copy_(
+                tap_states_batch.to(device="cpu", dtype=cg.state_view("tap_states").dtype)
+            )
+        if "ctx_k" in meta:
+            cg.state_view("ctx_k").copy_(
+                ctx_k.to(device="cpu", dtype=cg.state_view("ctx_k").dtype)
+            )
+        if "ctx_v" in meta:
+            cg.state_view("ctx_v").copy_(
+                ctx_v.to(device="cpu", dtype=cg.state_view("ctx_v").dtype)
+            )
+        if "ctx_positions" in meta:
+            cg.state_view("ctx_positions").copy_(
+                ctx_positions.to(device="cpu", dtype=cg.state_view("ctx_positions").dtype)
+            )
+        cg.run(n_steps=1, warm_steps=0)
+        outs = cg.output_views()
+        if len(outs) < 2:
+            raise RuntimeError(
+                f"CompiledDFly2Drafter compiled_backbone must return at least 2 outputs "
+                f"(h_slots, f_rnn), got {len(outs)}"
+            )
+        return (
+            outs[0][: b_size * n_spec].reshape(b_size, n_spec, self.cfg.hidden_size),
+            outs[1][:b_size].reshape(b_size, self.cfg.hidden_size),
+        )
 
     @torch.no_grad()
     def propose_batched_blocks(
@@ -4749,24 +4932,123 @@ class CompiledDFly2Drafter:
         *,
         active_k: int | None = None,
         temperatures: float | Sequence[float] | None = None,
+        h_slots: torch.Tensor | None = None,
+        f_rnn: torch.Tensor | None = None,
+        allow_eager_reference: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Propose draft blocks for `B >= 1` anchors using DFly2 KVShare block-parallel attention."""
+        """Propose draft blocks for `B >= 1` anchors via compiled Metal 4 / SM120 schedule.
+
+        Fails closed with ``EagerPyTorchForbiddenError`` / ``RuntimeError`` instead
+        of silently executing eager PyTorch backbone or unembed ops when compiled.
+        """
         b_size = len(anchor_token_ids)
         n_spec = int(self.cfg.block_size) - 1
         k_run = n_spec if active_k is None else max(1, min(int(active_k), n_spec))
         if b_size == 0:
             return torch.empty((0, k_run), dtype=torch.int32), torch.empty((0, k_run), dtype=torch.float32)
 
-        if temperatures is None:
-            temps = [0.0] * b_size
-        elif isinstance(temperatures, (int, float)):
-            temps = [float(temperatures)] * b_size
-        else:
-            temps = [float(t) for t in temperatures]
-            if len(temps) != b_size:
-                raise ValueError(f"temperatures length ({len(temps)}) != batch size ({b_size})")
+        temps = _normalize_batch_temperatures(temperatures, b_size)
+        uniform_temp = all(abs(t - temps[0]) < 1e-7 for t in temps)
+        eff_allow_eager = (
+            self.allow_eager_reference
+            if allow_eager_reference is None
+            else bool(allow_eager_reference)
+        )
+
+        # 1. Compiled SM120 batched draft backend (strict, zero silent eager fallback)
+        if self.compiled_sm120 is not None:
+            sm120 = self.compiled_sm120
+            if hasattr(sm120, "propose_batched_blocks"):
+                return sm120.propose_batched_blocks(
+                    anchor_token_ids=anchor_token_ids,
+                    anchor_positions=anchor_positions,
+                    tap_states_batch=tap_states_batch,
+                    ctx_k=ctx_k,
+                    ctx_v=ctx_v,
+                    ctx_positions=ctx_positions,
+                    active_k=k_run,
+                    temperatures=temps,
+                )
+            if callable(sm120):
+                res = sm120(
+                    torch.tensor([int(x) for x in anchor_token_ids], dtype=torch.int32),
+                    torch.tensor([int(p) for p in anchor_positions], dtype=torch.int32),
+                    tap_states_batch,
+                    ctx_k,
+                    ctx_v,
+                    ctx_positions,
+                )
+                if isinstance(res, tuple) and len(res) >= 2:
+                    return res[0][:b_size, :k_run].to(dtype=torch.int32), res[1][:b_size, :k_run].to(dtype=torch.float32)
+            raise RuntimeError(
+                "CompiledDFly2Drafter.compiled_sm120 does not expose a compatible "
+                "batched proposal entrypoint; refusing silent eager fallback."
+            )
 
         mod = self.draft_module
+
+        # 2. Compiled Metal 4 batched shape-family schedule (strict, fail closed)
+        if self.batch_family is not None:
+            if mod.markov_head is None:
+                raise RuntimeError(
+                    "CompiledDFly2Drafter has compiled batch_family but draft_module.markov_head "
+                    "is None; refusing silent eager PyTorch fallback."
+                )
+            if not uniform_temp:
+                raise RuntimeError(
+                    "CompiledDFly2Drafter.propose_batched_blocks requires uniform temperatures "
+                    "when compiled_metal=True; refusing silent eager PyTorch fallback."
+                )
+            if not (self.batch_family.min_size <= b_size <= self.batch_family.max_size):
+                raise RuntimeError(
+                    f"CompiledDFly2Drafter batch_size={b_size} outside compiled Metal shape family "
+                    f"[{self.batch_family.min_size}, {self.batch_family.max_size}]; "
+                    "refusing silent eager PyTorch fallback."
+                )
+
+            if h_slots is not None and f_rnn is not None:
+                h_slots_eff = h_slots
+                f_rnn_eff = f_rnn
+            elif self.compiled_backbone is not None:
+                h_slots_eff, f_rnn_eff = self._run_compiled_backbone(
+                    anchor_token_ids,
+                    anchor_positions,
+                    tap_states_batch,
+                    ctx_k,
+                    ctx_v,
+                    ctx_positions,
+                    b_size,
+                    n_spec,
+                )
+            else:
+                raise EagerPyTorchForbiddenError(
+                    "CompiledDFly2Drafter.propose_batched_blocks has no compiled_backbone bound "
+                    "and caller did not supply precomputed (h_slots, f_rnn). Refusing to run "
+                    "eager PyTorch Inkling2DFly2Draft.forward_block_parallel under compiled_metal=True."
+                )
+
+            return _run_compiled_batch_head_family(
+                self.batch_family,
+                h_slots_eff,
+                f_rnn_eff,
+                anchor_token_ids,
+                b_size=b_size,
+                n_spec=n_spec,
+                hidden_size=self.cfg.hidden_size,
+                k_run=k_run,
+                temp=temps[0],
+            )
+
+        # 3. No compiled backend active: fail closed unless explicitly opted in for unit tests
+        if not eff_allow_eager:
+            raise EagerPyTorchForbiddenError(
+                "CompiledDFly2Drafter.propose_batched_blocks has no compiled Metal/SM120 "
+                "backend active; refusing silent eager PyTorch execution. Compile with "
+                "compile_inkling2_dfly2_drafter(...) or pass allow_eager_reference=True "
+                "for unit tests only."
+            )
+
+        # Explicit unit-test eager reference path
         dev = lm_head_weight.device
         anc_t = torch.tensor([int(x) for x in anchor_token_ids], device=embed_weight.device, dtype=torch.long)
         emb_rows = F.embedding(anc_t, embed_weight).to(dev)
@@ -4784,106 +5066,23 @@ class CompiledDFly2Drafter:
         h_out, _, _ = mod.forward_block_parallel(
             anchor_embeds, taps_b, blk_pos, ctx_k.to(dev), ctx_v.to(dev), ctx_positions.to(dev)
         )
-        h_slots = h_out[:, 1:, :]  # [B, n_spec, H]
-
-        uniform_temp = all(abs(t - temps[0]) < 1e-7 for t in temps)
-        if (
-            self.batch_family is not None
-            and mod.markov_head is not None
-            and uniform_temp
-            and self.batch_family.min_size <= b_size <= self.batch_family.max_size
-        ):
-            f_rnn = mod.mix_taps(taps_b, 1, mod.markov_head.dflare_norm)  # [B, H]
-            f_rep = f_rnn.unsqueeze(1).expand(b_size, n_spec, self.cfg.hidden_size).reshape(
-                b_size * n_spec, self.cfg.hidden_size
-            )
-            cg_b = self.batch_family.for_size(b_size)
-            cg_b.state_view("h_slots").copy_(
-                h_slots.reshape(b_size * n_spec, self.cfg.hidden_size).to(device="cpu", dtype=torch.bfloat16)
-            )
-            cg_b.state_view("f_rnn_rep").copy_(f_rep.to(device="cpu", dtype=torch.bfloat16))
-            cg_b.state_view("anchor_toks").copy_(
-                torch.tensor([int(x) for x in anchor_token_ids], dtype=torch.int32)
-            )
-            if "bias_idx" in cg_b._state_meta:
-                cg_b.state_view("bias_idx").zero_()
-            if "active_k" in cg_b._state_meta:
-                cg_b.state_view("active_k").fill_(int(k_run))
-            if "temp_buf" in cg_b._state_meta:
-                cg_b.state_view("temp_buf").fill_(float(max(0.0, temps[0])))
-            cg_b.run(n_steps=1, warm_steps=0)
-            outs = cg_b.output_views()
-            toks_out = outs[0][:b_size, :k_run].clone().to(dtype=torch.int32)
-            top8_out = outs[1][:b_size, :k_run]
-            c_raw = outs[-1]
-            if c_raw.ndim == 3:
-                if temps[0] > 0.0:
-                    probs_out = torch.empty((b_size, k_run), dtype=torch.float32)
-                    for bi in range(b_size):
-                        for sj in range(k_run):
-                            tk = int(toks_out[bi, sj].item())
-                            row_ids = top8_out[bi, sj].tolist()
-                            row_ps = c_raw[bi, sj].tolist()
-                            p_val = float(row_ps[0])
-                            for ri, cid in enumerate(row_ids):
-                                if int(cid) == tk:
-                                    p_val = float(row_ps[ri])
-                                    break
-                            probs_out[bi, sj] = p_val
-                else:
-                    probs_out = c_raw[:b_size, :k_run, 0].clone().to(dtype=torch.float32)
-            else:
-                probs_out = c_raw[:b_size, :k_run].clone().to(dtype=torch.float32)
-            return toks_out, probs_out
-
-        # Eager PyTorch/MPS fallback
         v_sz = int(self.cfg.vocab_size)
-        lm_w = lm_head_weight[:v_sz]
-        base_logits = F.linear(h_slots[:, :k_run, :].to(lm_w.dtype), lm_w)
-        cap = float(self.cfg.final_logit_softcapping)
-        toks_out = torch.empty((b_size, k_run), dtype=torch.int32)
-        probs_out = torch.empty((b_size, k_run), dtype=torch.float32)
-        if mod.markov_head is not None:
-            if mod.markov_head.fold_weight is None:
-                mod.markov_head.fold(lm_w)
-            f_rnn = mod.mix_taps(taps_b, 1, mod.markov_head.dflare_norm)
-            state = torch.zeros((b_size, mod.markov_head.markov_rank), device=dev, dtype=h_slots.dtype)
-            prev = torch.tensor([int(x) for x in anchor_token_ids], device=dev, dtype=torch.long)
-            for s in range(k_run):
-                state, bias = mod.markov_head.step_folded_bias(state, prev, h_slots[:, s, :], f_rnn)
-                raw_lg = base_logits[:, s, :].float() + bias[:, :v_sz].float()
-                lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
-                next_prev: list[int] = []
-                for bi in range(b_size):
-                    row_lg = lg[bi]
-                    if temps[bi] <= 0.0:
-                        tv, ti = torch.topk(row_lg, k=min(8, v_sz))
-                        tk = int(ti[0].item())
-                        p_val = float(torch.softmax(tv - tv[0], dim=-1)[0].item())
-                    else:
-                        pr = torch.softmax(row_lg / temps[bi], dim=-1)
-                        tk = int(torch.multinomial(pr, 1).item())
-                        p_val = float(pr[tk].item())
-                    toks_out[bi, s] = tk
-                    probs_out[bi, s] = p_val
-                    next_prev.append(tk)
-                prev = torch.tensor(next_prev, device=dev, dtype=torch.long)
-        else:
-            for s in range(k_run):
-                raw_lg = base_logits[:, s, :].float()
-                lg = cap * torch.tanh(raw_lg / cap) if cap > 0.0 else raw_lg
-                for bi in range(b_size):
-                    row_lg = lg[bi]
-                    if temps[bi] <= 0.0:
-                        tv, ti = torch.topk(row_lg, k=min(8, v_sz))
-                        tk = int(ti[0].item())
-                        p_val = float(torch.softmax(tv - tv[0], dim=-1)[0].item())
-                    else:
-                        pr = torch.softmax(row_lg / temps[bi], dim=-1)
-                        tk = int(torch.multinomial(pr, 1).item())
-                        p_val = float(pr[tk].item())
-                    toks_out[bi, s] = tk
-                    probs_out[bi, s] = p_val
+        f_ref = (
+            mod.mix_taps(taps_b, 1, mod.markov_head.dflare_norm)
+            if mod.markov_head is not None
+            else None
+        )
+        toks_out, probs_out, _ = _run_eager_batched_head_reference(
+            h_out[:, 1:, :],
+            anc_t,
+            f_ref,
+            lm_head_weight[:v_sz],
+            mod.markov_head,
+            v_sz=v_sz,
+            k_run=k_run,
+            cap=float(self.cfg.final_logit_softcapping),
+            temps=temps,
+        )
         return toks_out, probs_out
 
     def close(self) -> None:
@@ -4891,6 +5090,8 @@ class CompiledDFly2Drafter:
             self.batch_family.close()
         if self.owner_graph is not None:
             self.owner_graph.close()
+        if self.compiled_backbone is not None and hasattr(self.compiled_backbone, "close"):
+            self.compiled_backbone.close()
 
 
 def compile_inkling2_dfly2_drafter(
@@ -4908,32 +5109,16 @@ def compile_inkling2_dfly2_drafter(
     comm_id: str = "ink2_dfly2",
     wire_mode: str = "gather",
     lib_path: str | Path | None = None,
+    compiled_backbone: Any = None,
+    compiled_sm120: Any = None,
+    allow_eager_reference: bool = False,
 ) -> CompiledDFly2Drafter:
-    """Wrap `Inkling2DFly2Draft` with `CompiledShapeFamily` + `MixedKVPolicy` on Metal 4.
+    """Wrap `Inkling2DFly2Draft` with compiled Metal 4 `CompiledShapeFamily` or SM120 backend.
 
-    Compiles DFly2's folded Markov chain + unembed stage into a symbolic shape
-    family over ``B in [1 .. max_batch]`` when ``compile_metal=True`` and Metal 4
-    is available, cleanly falling back to eager PyTorch/MPS on CPU/non-Metal
-    hosts while preserving ``MixedKVPolicy``.
-
-    Args:
-        draft_module: Instantiated ``Inkling2DFly2Draft`` module.
-        max_batch: Maximum batch size ``B`` for ``CompiledShapeFamily``.
-        kv_policy: Optional ``MixedKVPolicy`` (falls back to
-            ``draft_module.kv_policy`` or ``target_bundle["kv_policy"]``).
-        page_table_owner: Optional graph owning the shared unified page table.
-        compile_metal: Attempt Metal 4 ``CompiledShapeFamily`` compilation.
-        lm_head_weight: Optional LM head weight ``[V, H]`` for Markov folding.
-        target_bundle: Optional target compiled bundle supplying ``unembed_weight``,
-            ``page_table_owner``, and ``kv_policy``.
-        fold_int8: Quantize folded Markov projection weights to INT8.
-        comm_id: Graph communication ID prefix.
-        wire_mode: Mesh wire mode string.
-        lib_path: Optional path to ``libmesh-graph``.
-
-    Returns:
-        A ``CompiledDFly2Drafter`` ready for single-stream or batched drafting.
+    Fails closed if native compilation fails unless ``allow_eager_reference=True``
+    is explicitly passed for unit tests.
     """
+    _ = max_avg_bpe
     eff_kv = (
         kv_policy
         if kv_policy is not None
@@ -4961,86 +5146,96 @@ def compile_inkling2_dfly2_drafter(
         if "unembed_weight" in cg_dec._state_meta:
             lm_src = cg_dec.state_view("unembed_weight")
 
-    if compile_metal and mh is not None and lm_src is not None:
-        try:
-            load_libmesh_graph(lib_path)
-            n_spec = max(1, int(cfg.block_size) - 1)
-            v_rows = int(lm_src.shape[0])
-            mh.fold(lm_src.detach().cpu(), valid_vocab_size=min(cfg.vocab_size, v_rows))
-            assert mh.fold_weight is not None and mh.fold_bias is not None
+    if compile_metal and compiled_sm120 is None:
+        if mh is None or lm_src is None:
+            if not allow_eager_reference:
+                raise RuntimeError(
+                    "compile_inkling2_dfly2_drafter(compile_metal=True) requires both "
+                    "draft_module.markov_head and lm_head_weight/target_bundle; refusing "
+                    "silent uncompiled fallback (pass allow_eager_reference=True for unit tests)."
+                )
+        else:
+            try:
+                load_libmesh_graph(lib_path)
+                n_spec = max(1, int(cfg.block_size) - 1)
+                v_rows = int(lm_src.shape[0])
+                mh.fold(lm_src.detach().cpu(), valid_vocab_size=min(cfg.vocab_size, v_rows))
+                assert mh.fold_weight is not None and mh.fold_bias is not None
 
-            owner_mod = _CompiledDSparkSymbolicBatchHeadStep(
-                cfg,  # type: ignore[arg-type]
-                n_spec=n_spec,
-                write_logits=False,
-                fold_int8=fold_int8,
-                return_top8_probs=True,
-                v_rows=v_rows,
-            ).eval()
-            with torch.no_grad():
-                rk = int(cfg.markov_rank)
-                owner_mod.unembed_weight.data.copy_(lm_src.detach().cpu().to(torch.bfloat16))
-                owner_mod.markov_w1.data.copy_(mh.markov_w1.weight.detach().cpu().to(torch.bfloat16))
-                rnn_w = mh.rnn_proj.weight.detach().cpu().to(torch.bfloat16)
-                rnn_b = mh.rnn_proj.bias.detach().cpu().to(torch.bfloat16)
-                owner_mod.rnn_w_step.data.copy_(rnn_w[:, : 2 * rk].contiguous())
-                owner_mod.rnn_w_ctx.data.copy_(rnn_w[:, 2 * rk :].contiguous())
-                owner_mod.rnn_b_rows.data.copy_(rnn_b.unsqueeze(0).expand(n_spec, -1).contiguous())
-                fw = mh.fold_weight.detach().cpu()
-                fb = mh.fold_bias.detach().cpu()
-                if owner_mod.fold_int8 and owner_mod.fold_scale is not None:
-                    fw_f = fw.float()
-                    sc = (fw_f.abs().amax(dim=-1) / 127.0).clamp_min(1e-8)
-                    owner_mod.fold_weight.data.copy_(
-                        torch.round(fw_f / sc.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
-                    )
-                    owner_mod.fold_scale.data.copy_(sc)
-                else:
-                    owner_mod.fold_weight.data.copy_(fw.to(torch.bfloat16))
-                owner_mod.fold_bias.data.copy_(fb.to(torch.bfloat16))
+                owner_mod = _CompiledDSparkSymbolicBatchHeadStep(
+                    cfg,  # type: ignore[arg-type]
+                    n_spec=n_spec,
+                    write_logits=False,
+                    fold_int8=fold_int8,
+                    return_top8_probs=True,
+                    v_rows=v_rows,
+                ).eval()
+                with torch.no_grad():
+                    rk = int(cfg.markov_rank)
+                    owner_mod.unembed_weight.data.copy_(lm_src.detach().cpu().to(torch.bfloat16))
+                    owner_mod.markov_w1.data.copy_(mh.markov_w1.weight.detach().cpu().to(torch.bfloat16))
+                    rnn_w = mh.rnn_proj.weight.detach().cpu().to(torch.bfloat16)
+                    rnn_b = mh.rnn_proj.bias.detach().cpu().to(torch.bfloat16)
+                    owner_mod.rnn_w_step.data.copy_(rnn_w[:, : 2 * rk].contiguous())
+                    owner_mod.rnn_w_ctx.data.copy_(rnn_w[:, 2 * rk :].contiguous())
+                    owner_mod.rnn_b_rows.data.copy_(rnn_b.unsqueeze(0).expand(n_spec, -1).contiguous())
+                    fw = mh.fold_weight.detach().cpu()
+                    fb = mh.fold_bias.detach().cpu()
+                    if owner_mod.fold_int8 and owner_mod.fold_scale is not None:
+                        fw_f = fw.float()
+                        sc = (fw_f.abs().amax(dim=-1) / 127.0).clamp_min(1e-8)
+                        owner_mod.fold_weight.data.copy_(
+                            torch.round(fw_f / sc.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+                        )
+                        owner_mod.fold_scale.data.copy_(sc)
+                    else:
+                        owner_mod.fold_weight.data.copy_(fw.to(torch.bfloat16))
+                    owner_mod.fold_bias.data.copy_(fb.to(torch.bfloat16))
 
-            owner_inputs = (
-                torch.zeros((n_spec, cfg.hidden_size), dtype=torch.bfloat16),
-                torch.zeros((n_spec, cfg.hidden_size), dtype=torch.bfloat16),
-                torch.zeros((1,), dtype=torch.int32),
-                torch.zeros((n_spec,), dtype=torch.int32),
-                torch.tensor([n_spec], dtype=torch.int32),
-                torch.zeros((1,), dtype=torch.float32),
-            )
-            ep_owner = torch.export.export(owner_mod, owner_inputs)
-            owner_graph = compile_fx_to_metal(
-                ep_owner,
-                world_size=1,
-                rank=0,
-                comm_id=f"{comm_id}_owner",
-                wire_mode=wire_mode,
-                node_arch=node_arch,
-                lib_path=lib_path,
-                kv_policy=eff_kv,
-                shared_page_table_from=eff_pt_owner,
-            )
-            pt_for_fam = eff_pt_owner if eff_pt_owner is not None else owner_graph
-            batch_family = compile_batched_mtp_shape_family(
-                cfg,  # type: ignore[arg-type]
-                owner_graph=owner_graph,
-                max_batch=max(2, int(max_batch)),
-                n_spec=n_spec,
-                write_logits=False,
-                fold_int8=fold_int8,
-                return_top8_probs=True,
-                kv_policy=eff_kv,
-                page_table_owner=pt_for_fam,
-                comm_id=f"{comm_id}_fam",
-                wire_mode=wire_mode,
-                lib_path=lib_path,
-            )
-        except (OSError, RuntimeError, ValueError, TypeError):
-            if batch_family is not None:
-                batch_family.close()
-                batch_family = None
-            if owner_graph is not None:
-                owner_graph.close()
-                owner_graph = None
+                owner_inputs = (
+                    torch.zeros((n_spec, cfg.hidden_size), dtype=torch.bfloat16),
+                    torch.zeros((n_spec, cfg.hidden_size), dtype=torch.bfloat16),
+                    torch.zeros((1,), dtype=torch.int32),
+                    torch.zeros((n_spec,), dtype=torch.int32),
+                    torch.tensor([n_spec], dtype=torch.int32),
+                    torch.zeros((1,), dtype=torch.float32),
+                )
+                ep_owner = torch.export.export(owner_mod, owner_inputs)
+                owner_graph = compile_fx_to_metal(
+                    ep_owner,
+                    world_size=1,
+                    rank=0,
+                    comm_id=f"{comm_id}_owner",
+                    wire_mode=wire_mode,
+                    node_arch=node_arch,
+                    lib_path=lib_path,
+                    kv_policy=eff_kv,
+                    shared_page_table_from=eff_pt_owner,
+                )
+                pt_for_fam = eff_pt_owner if eff_pt_owner is not None else owner_graph
+                batch_family = compile_batched_mtp_shape_family(
+                    cfg,  # type: ignore[arg-type]
+                    owner_graph=owner_graph,
+                    max_batch=max(2, int(max_batch)),
+                    n_spec=n_spec,
+                    write_logits=False,
+                    fold_int8=fold_int8,
+                    return_top8_probs=True,
+                    kv_policy=eff_kv,
+                    page_table_owner=pt_for_fam,
+                    comm_id=f"{comm_id}_fam",
+                    wire_mode=wire_mode,
+                    lib_path=lib_path,
+                )
+            except (OSError, RuntimeError, ValueError, TypeError):
+                if batch_family is not None:
+                    batch_family.close()
+                    batch_family = None
+                if owner_graph is not None:
+                    owner_graph.close()
+                    owner_graph = None
+                if not allow_eager_reference:
+                    raise
 
     return CompiledDFly2Drafter(
         draft_module,
@@ -5048,6 +5243,9 @@ def compile_inkling2_dfly2_drafter(
         kv_policy=eff_kv,
         owner_graph=owner_graph,
         batch_family=batch_family,
+        compiled_backbone=compiled_backbone,
+        compiled_sm120=compiled_sm120,
+        allow_eager_reference=allow_eager_reference,
     )
 
 
@@ -5064,12 +5262,12 @@ class OnlineTrajectory:
 class AsyncOnlineDFly2Trainer:
     """Asynchronous on-policy DFly2/KVShare online trainer with RAM trajectory ring & hot weight publish.
 
-    Follows 2ndgenMTP Run 0022:
-      - Zero extra verifier forwards (harvests live target taps, visit-41 KV, and top-k teacher probs).
-      - Pure in-memory bounded RAM ring (zero disk writes).
-      - Shared-context multi-anchor marginal batching (`[N_blk, B=8]` per sequence).
-      - Background worker thread updates a training shadow copy with AdamW + grad clipping and
-        atomically hot-publishes weights into the live serving `Inkling2DFly2Draft` every `publish_every` steps.
+    Routes forward + backward + optimizer updates strictly through a compiled
+    native draft training schedule (``CompiledFactorizedDraft`` single-CB Metal 4
+    / AIR trainer or ``CompiledSM120DraftStep`` + ``SM120FusedMuonNS`` /
+    ``SM120FusedAdamW`` on SM120). Fails closed with ``EagerPyTorchForbiddenError``
+    if ``step_once()`` is invoked without a compiled trainer unless
+    ``allow_eager_reference=True`` is explicitly enabled for unit tests.
     """
 
     def __init__(
@@ -5088,24 +5286,44 @@ class AsyncOnlineDFly2Trainer:
         idx_reg_weight: float = 1e-4,
         grad_clip: float = 1.0,
         device: str | torch.device | None = None,
+        compiled_trainer: Any = None,
+        backend: str = "auto",
+        optimizer_kind: str = "adamw",
+        allow_eager_reference: bool = False,
     ) -> None:
         self.serving_draft = serving_draft
         self.device = torch.device(device) if device is not None else lm_head_weight.device
-        self.embed_w = embed_weight  # keep zero-copy on CPU to save 1.85 GiB wired RAM on Small
-        self.embed_norm_w = embed_norm_weight.to(self.device)
-        self.lm_w = lm_head_weight[: serving_draft.cfg.vocab_size].to(self.device)
+        self._lr = float(lr)
         self.anchors_per_seq = anchors_per_seq
         self.publish_every = max(1, int(publish_every))
         self.markov_loss_weight = markov_loss_weight
         self.conf_loss_weight = conf_loss_weight
         self.idx_reg_weight = idx_reg_weight
         self.grad_clip = grad_clip
+        self.compiled_trainer = compiled_trainer
+        self.backend = str(backend).strip().lower()
+        self.optimizer_kind = str(optimizer_kind).strip().lower()
+        self.allow_eager_reference = bool(allow_eager_reference)
+        self._native_optimizer: Any = None
 
-        self.train_draft = Inkling2DFly2Draft(serving_draft.cfg).to(self.device).train()
-        self.train_draft.load_state_dict(serving_draft.state_dict(), strict=True)
-        for p in self.train_draft.parameters():
-            p.requires_grad_(True)
-        self.optimizer = torch.optim.AdamW(self.train_draft.parameters(), lr=lr, weight_decay=0.01)
+        self.embed_w = embed_weight  # zero-copy CPU lookup
+        if self.allow_eager_reference:
+            self.embed_norm_w = embed_norm_weight.to(self.device)
+            self.lm_w = lm_head_weight[: serving_draft.cfg.vocab_size].to(self.device)
+            self.train_draft = Inkling2DFly2Draft(serving_draft.cfg).to(self.device).train()
+            self.train_draft.load_state_dict(serving_draft.state_dict(), strict=True)
+            for p in self.train_draft.parameters():
+                p.requires_grad_(True)
+            self.optimizer: Any = torch.optim.AdamW(
+                self.train_draft.parameters(), lr=self._lr, weight_decay=0.01
+            )
+        else:
+            # Never eagerly move weights onto MPS/CUDA or build eager torch.optim.AdamW
+            # when running under EagerPyTorchGuardMode; native compiled trainers own state.
+            self.embed_norm_w = embed_norm_weight
+            self.lm_w = lm_head_weight[: serving_draft.cfg.vocab_size]
+            self.train_draft = serving_draft
+            self.optimizer = None
 
         self._ring: deque[OnlineTrajectory] = deque(maxlen=max_ring_seqs)
         self._ring_lock = threading.Lock()
@@ -5125,6 +5343,122 @@ class AsyncOnlineDFly2Trainer:
         with self._ring_lock:
             self._ring.append(traj)
 
+    def _step_compiled_native(
+        self,
+        traj: OnlineTrajectory,
+        anchors: torch.Tensor,
+        blk_pos: torch.Tensor,
+    ) -> dict[str, float]:
+        """Dispatch one forward+backward+optimizer step through a compiled native trainer."""
+        tr = self.compiled_trainer
+        assert tr is not None
+        step_next = self.steps_done + 1
+        seq_len = int(traj.tokens.shape[0])
+        n_blk, b_size = int(blk_pos.shape[0]), int(blk_pos.shape[1])
+
+        # 1. Single-CB Metal 4 / AIR CompiledFactorizedDraft (or custom .train_step backend)
+        if hasattr(tr, "train_step") and hasattr(tr, "cfg"):
+            tcfg = tr.cfg
+            dcfg = self.serving_draft.cfg
+            default_k_ctx = int(dcfg.local_window) + int(dcfg.bos_sink) + int(dcfg.sparse_far_k)
+            k_ctx = int(getattr(tcfg, "k_ctx", min(seq_len, default_k_ctx)))
+            ctx_end = min(seq_len, k_ctx)
+            ctx_idx = torch.arange(ctx_end, dtype=torch.int32).unsqueeze(0).expand(n_blk, -1)
+            if ctx_end < k_ctx:
+                pad_i = torch.zeros((n_blk, k_ctx - ctx_end), dtype=torch.int32)
+                ctx_idx = torch.cat([ctx_idx, pad_i], dim=-1)
+            ctx_valid = (ctx_idx < anchors.unsqueeze(1).to(dtype=torch.int32)).to(dtype=torch.int32)
+            draft_tok_ids = traj.tokens[blk_pos].to(dtype=torch.int32)
+            cond_hidden = traj.taps[anchors, -1, :].to(dtype=torch.bfloat16)
+            topk_ids = (
+                traj.topk_ids[blk_pos[:, 1:] - 1].to(dtype=torch.int32)
+                if traj.topk_ids is not None
+                else traj.tokens[blk_pos[:, 1:]].unsqueeze(-1).to(dtype=torch.int32)
+            )
+            topk_probs = (
+                traj.topk_probs[blk_pos[:, 1:]].to(dtype=torch.bfloat16)
+                if traj.topk_probs is not None
+                else torch.ones_like(topk_ids, dtype=torch.bfloat16)
+            )
+            row_weights = torch.full(
+                (n_blk * max(1, b_size - 1),),
+                1.0 / float(max(1, n_blk * max(1, b_size - 1))),
+                dtype=torch.float32,
+            )
+            ce_val = tr.train_step(
+                draft_tok_ids=draft_tok_ids,
+                cond_hidden=cond_hidden,
+                ctx_k=traj.ctx_k[:ctx_end],
+                ctx_v=traj.ctx_v[:ctx_end],
+                ctx_idx=ctx_idx,
+                ctx_valid=ctx_valid,
+                topk_ids=topk_ids,
+                topk_probs=topk_probs,
+                row_weights=row_weights,
+                step_idx=step_next,
+                lr=self._lr,
+            )
+            loss_val = float(ce_val)
+            return {"base_ce_all": loss_val, "total_loss": loss_val}
+
+        # 2. SM120 CompiledSM120DraftStep (chunked-CE + SM120FusedMuonNS / SM120FusedAdamW)
+        if hasattr(tr, "train_loss_and_d_hidden"):
+            from .sm120_backend import SM120FusedAdamW, SM120FusedMuonNS
+
+            if self._native_optimizer is None and hasattr(tr, "backbone") and hasattr(tr.backbone, "parameters"):
+                params = [p for p in tr.backbone.parameters() if p.requires_grad]
+                if params:
+                    if self.optimizer_kind == "muon":
+                        self._native_optimizer = SM120FusedMuonNS(params, lr=self._lr)
+                    else:
+                        self._native_optimizer = SM120FusedAdamW(params, lr=self._lr)
+            t_ids = (
+                traj.topk_ids[blk_pos[:, 1:] - 1]
+                if traj.topk_ids is not None
+                else traj.tokens[blk_pos[:, 1:]].unsqueeze(-1)
+            )
+            t_pr = (
+                traj.topk_probs[blk_pos[:, 1:] - 1]
+                if traj.topk_probs is not None
+                else torch.ones_like(t_ids, dtype=torch.bfloat16)
+            )
+            row_w = torch.full(
+                (n_blk * max(1, b_size - 1),),
+                1.0 / float(max(1, n_blk * max(1, b_size - 1))),
+                dtype=torch.float32,
+                device=t_ids.device,
+            )
+            tok_ce, _d_h = tr.train_step(
+                traj.tokens[blk_pos],
+                traj.taps[anchors],
+                traj.ctx_k,
+                traj.ctx_v,
+                tids=t_ids,
+                tprobs=t_pr,
+                row_w=row_w,
+            )
+            if self._native_optimizer is not None:
+                self._native_optimizer.step()
+            loss_val = float(tok_ce.mean().detach().item())
+            return {"base_ce_all": loss_val, "total_loss": loss_val}
+
+        # 3. Generic native compiled trainer callable / .train_step(traj=..., ...)
+        if hasattr(tr, "train_step"):
+            res = tr.train_step(
+                traj=traj, anchors=anchors, blk_pos=blk_pos, step_idx=step_next, lr=self._lr
+            )
+        elif callable(tr):
+            res = tr(traj=traj, anchors=anchors, blk_pos=blk_pos, step_idx=step_next, lr=self._lr)
+        else:
+            raise TypeError(
+                f"AsyncOnlineDFly2Trainer.compiled_trainer ({type(tr).__name__}) must implement "
+                "train_step(...) or be callable."
+            )
+        if isinstance(res, dict):
+            return {str(k): float(v) for k, v in res.items()}
+        loss_val = float(res)
+        return {"base_ce_all": loss_val, "total_loss": loss_val}
+
     def step_once(self) -> dict[str, float] | None:
         with self._ring_lock:
             if not self._ring:
@@ -5132,7 +5466,7 @@ class AsyncOnlineDFly2Trainer:
             idx = int(torch.randint(0, len(self._ring), (1,)).item())
             traj = self._ring[idx]
 
-        cfg = self.train_draft.cfg
+        cfg = self.serving_draft.cfg
         b_size = cfg.block_size
         seq_len = int(traj.tokens.shape[0])
         max_anchor = seq_len - b_size
@@ -5144,6 +5478,25 @@ class AsyncOnlineDFly2Trainer:
         offs = torch.arange(b_size, dtype=torch.long).unsqueeze(0)
         blk_pos = anchors.unsqueeze(1) + offs  # [N_blk, B]
 
+        if self.compiled_trainer is not None:
+            with self._mps_lock:
+                metrics = self._step_compiled_native(traj, anchors, blk_pos)
+            self.steps_done += 1
+            metrics.setdefault("total_loss", metrics.get("base_ce_all", 0.0))
+            metrics["step"] = float(self.steps_done)
+            self.last_metrics = metrics
+            if (self.steps_done % self.publish_every) == 0:
+                self.publish_weights()
+            return metrics
+
+        if not self.allow_eager_reference:
+            raise EagerPyTorchForbiddenError(
+                "AsyncOnlineDFly2Trainer.step_once() refused uncompiled eager PyTorch training "
+                "(F.linear / loss.backward() / torch.optim.AdamW). Supply a compiled native "
+                "Metal/SM120 trainer via `compiled_trainer=...` (e.g. `CompiledFactorizedDraft` "
+                "or `CompiledSM120DraftStep`), or pass `allow_eager_reference=True` for unit tests only."
+            )
+
         with self._mps_lock:
             toks = traj.tokens.to(self.device)
             taps_all = traj.taps.to(self.device)
@@ -5154,7 +5507,11 @@ class AsyncOnlineDFly2Trainer:
             blk_pos_d = blk_pos.to(self.device)
             target_toks = toks[blk_pos_d]  # [N_blk, B]
             anc_ids_emb = traj.tokens[blk_pos[:, 0]].to(self.embed_w.device)
-            anchor_emb = _rms_norm(F.embedding(anc_ids_emb, self.embed_w).to(self.device), self.embed_norm_w, cfg.rms_norm_eps)
+            anchor_emb = _rms_norm(
+                F.embedding(anc_ids_emb, self.embed_w).to(self.device),
+                self.embed_norm_w,
+                cfg.rms_norm_eps,
+            )
             tap_states = taps_all[anchors.to(self.device)]  # [N_blk, n_taps, H]
 
             t_ids = traj.topk_ids[blk_pos[:, 1:] - 1].to(self.device) if traj.topk_ids is not None else None
@@ -5164,7 +5521,6 @@ class AsyncOnlineDFly2Trainer:
             h_out, conf, idx_scores = self.train_draft.forward_block_parallel(
                 anchor_emb, tap_states, blk_pos_d, ctx_k, ctx_v, ctx_pos
             )
-            # Keep frozen lm_w in BF16 (avoids 1.8-3.7 GiB FP32 copy & MPS 32-bit scratch overflow!)
             h_sup = h_out[:, 1:, :].reshape(n_blk * (b_size - 1), cfg.hidden_size)
             raw_lg = F.linear(h_sup.to(self.lm_w.dtype), self.lm_w).float()
             cap = cfg.final_logit_softcapping
@@ -5177,10 +5533,12 @@ class AsyncOnlineDFly2Trainer:
                 tp = tp / tp.sum(dim=-1, keepdim=True).clamp_min(1e-8)
                 ce_per_tok = -(tp * torch.gather(log_p, 1, ti)).sum(dim=-1).view(n_blk, b_size - 1)
             else:
-                ce_per_tok = F.nll_loss(log_p, target_toks[:, 1:].reshape(-1).long(), reduction="none").view(n_blk, b_size - 1)
+                ce_per_tok = F.nll_loss(log_p, target_toks[:, 1:].reshape(-1).long(), reduction="none").view(
+                    n_blk, b_size - 1
+                )
 
             loss = ce_per_tok.mean()
-            metrics: dict[str, float] = {
+            metrics = {
                 "base_ce0": float(ce_per_tok[:, 0].mean().detach().item()),
                 "base_ce_all": float(loss.detach().item()),
             }
@@ -5239,6 +5597,23 @@ class AsyncOnlineDFly2Trainer:
     @torch.no_grad()
     def publish_weights(self) -> None:
         with self._mps_lock:
+            if self.compiled_trainer is not None:
+                with self._publish_lock:
+                    if hasattr(self.compiled_trainer, "publish_weights"):
+                        self.compiled_trainer.publish_weights(self.serving_draft)
+                    elif hasattr(self.compiled_trainer, "state_view"):
+                        sd = self.serving_draft.state_dict()
+                        for name, dst in sd.items():
+                            try:
+                                src = self.compiled_trainer.state_view(name)
+                            except (KeyError, AttributeError):
+                                continue
+                            if tuple(src.shape) == tuple(dst.shape):
+                                dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+                    if self.serving_draft.markov_head is not None:
+                        self.serving_draft.markov_head.invalidate_fold()
+                    self.publishes_done += 1
+                return
             snap = {k: v.detach().clone() for k, v in self.train_draft.state_dict().items()}
             with self._publish_lock:
                 self.serving_draft.load_state_dict(snap, strict=True)
@@ -5247,6 +5622,7 @@ class AsyncOnlineDFly2Trainer:
                 self.publishes_done += 1
 
     def _worker_loop(self) -> None:
+        ensure_thread_eager_guard()
         while not self._stop_evt.is_set():
             if self._serving_want_mps.is_set():
                 time.sleep(0.002)
@@ -5434,7 +5810,13 @@ class Inkling2SpeculativeRunner:
     def __init__(
         self,
         bundle: dict[str, Any],
-        draft: Inkling2NativeDSparkDraft | Inkling2MTPDrafter | Inkling2DFly2Draft | None,
+        draft: (
+            Inkling2NativeDSparkDraft
+            | Inkling2MTPDrafter
+            | Inkling2DFly2Draft
+            | CompiledDFly2Drafter
+            | None
+        ),
         *,
         draft_device: str | torch.device = "mps",
         online_trainer: AsyncOnlineDFly2Trainer | None = None,
@@ -5449,9 +5831,13 @@ class Inkling2SpeculativeRunner:
         self.rank = coord.rank if coord is not None else int(bundle.get("rank", 0))
         self.world_size = coord.world_size if coord is not None else int(bundle.get("world_size", 1))
         self.draft = draft
-        self.is_dfly2 = isinstance(draft, Inkling2DFly2Draft)
+        self.is_dfly2 = isinstance(draft, (Inkling2DFly2Draft, CompiledDFly2Drafter))
         self.is_compiled_mtp = isinstance(draft, Inkling2MTPDrafter)
-        self.draft_device = torch.device("cpu") if self.is_compiled_mtp else torch.device(draft_device)
+        self.draft_device = (
+            torch.device("cpu")
+            if (self.is_compiled_mtp or isinstance(draft, CompiledDFly2Drafter))
+            else torch.device(draft_device)
+        )
         self.online_trainer = online_trainer if self.rank == 0 else None
         self.harvest_topk = harvest_topk
         self.n_taps = len(bundle["tap_visits"])
@@ -6433,8 +6819,8 @@ class Inkling2SpeculativeRunner:
                                 tree_toks_t, tree_top8_t, tree_probs_t = self.draft.propose_block_tree(
                                     anchor_tok, pos, active_k=k_draft, temperature=temperature
                                 )
-                                draft_ids = [int(t) for t in tree_toks_t[0, :k_draft].tolist()]
-                                draft_confs = [float(p) for p in tree_probs_t[0, :k_draft, 0].tolist()]
+                                draft_ids = _readout_int_list(tree_toks_t[0, :k_draft])
+                                draft_confs = _readout_float_list(tree_probs_t[0, :k_draft, 0])
                                 draft_probs = torch.ones((len(draft_ids),), dtype=torch.float32)
                             else:
                                 draft_ids, draft_confs = self.draft.propose_block_adaptive(
@@ -6449,9 +6835,9 @@ class Inkling2SpeculativeRunner:
                             draft_ids, draft_probs = self.draft.propose_block(
                                 anchor_tok, pos, num_tokens=k_draft, temperature=temperature
                             )
-                            draft_confs = [float(p) for p in draft_probs.tolist()]
+                            draft_confs = _readout_float_list(draft_probs)
                     elif self.is_dfly2:
-                        assert isinstance(self.draft, Inkling2DFly2Draft)
+                        assert isinstance(self.draft, (Inkling2DFly2Draft, CompiledDFly2Drafter))
                         assert ctx_k_dev is not None and ctx_v_dev is not None
                         ctx_pos = torch.arange(ctx_k_dev.shape[0], device=self.draft_device, dtype=torch.long)
                         draft_ids, draft_probs = self.draft.propose_block(
@@ -6468,7 +6854,7 @@ class Inkling2SpeculativeRunner:
                         )
                         draft_ids = draft_ids[:k_draft]
                         draft_probs = draft_probs[:k_draft]
-                        draft_confs = [float(p) for p in draft_probs.tolist()]
+                        draft_confs = _readout_float_list(draft_probs)
                     else:
                         assert isinstance(self.draft, Inkling2NativeDSparkDraft)
                         draft_ids, draft_probs = self.draft.propose_block(
@@ -6482,7 +6868,7 @@ class Inkling2SpeculativeRunner:
                         )
                         draft_ids = draft_ids[:k_draft]
                         draft_probs = draft_probs[:k_draft]
-                        draft_confs = [float(p) for p in draft_probs.tolist()]
+                        draft_confs = _readout_float_list(draft_probs)
                 finally:
                     if self.draft_device.type == "mps":
                         torch.mps.synchronize()

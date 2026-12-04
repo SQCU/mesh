@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import operator
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
@@ -22,26 +23,50 @@ from typing import Any
 import torch
 from torch import fx
 
-from . import numerics_ir as _numerics_ir
 from . import sm120_runtime as _sm120_runtime  # noqa: F401
 from .compiled_plan import ScopedWorkspacePlan, WorkspaceSlotSpec
+from .fx_lower import (
+    DRAFT_GATHER_GQA_BWD_CTX_TARGETS as _DRAFT_GATHER_GQA_BWD_CTX_TARGETS,
+    DRAFT_GATHER_GQA_BWD_TARGETS as _DRAFT_GATHER_GQA_BWD_TARGETS,
+    DRAFT_GATHER_GQA_FWD_TARGETS as _DRAFT_GATHER_GQA_FWD_TARGETS,
+    FUNCTIONAL_ADD_TARGETS as _FUNCTIONAL_ADD_TARGETS,
+    FUNCTIONAL_LINEAR_TARGETS as _FUNCTIONAL_LINEAR_TARGETS,
+    FUNCTIONAL_MM_TARGETS as _FUNCTIONAL_MM_TARGETS,
+    FUNCTIONAL_MUL_TARGETS as _FUNCTIONAL_MUL_TARGETS,
+    FUNCTIONAL_RMS_NORM_TARGETS as _FUNCTIONAL_RMS_NORM_TARGETS,
+    FX_OP_OPAQUE_USE as SM120_OP_OPAQUE_USE,
+    LM_HEAD_TOPK_CE_BWD_TARGETS as _LM_HEAD_TOPK_CE_BWD_TARGETS,
+    MG_OP_DRAFT_GATHER_GQA_BWD,
+    MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
+    MG_OP_DRAFT_GATHER_GQA_FWD,
+    MG_OP_LM_HEAD_TOPK_CE_BWD,
+    MG_OP_OPT_ADAMW,
+    MG_OP_OPT_MUON_NS,
+    OPT_ADAMW_TARGETS as _OPT_ADAMW_TARGETS,
+    OPT_MUON_NS_TARGETS as _OPT_MUON_NS_TARGETS,
+    collect_fx_node_inputs as _collect_fx_node_inputs,
+    decode_codec_descriptor as _decode_desc_sm120,
+    extract_2d_transpose_source as _extract_2d_transpose_source,
+    extract_const_float as _extract_const_float,
+    is_exact_target as _is_exact_target,
+    is_potentially_mutating as _is_potentially_mutating,
+    leading_m_from_dims as _leading_m_from_dims,
+    lift_fx_to_mesh_ir as _lift_fx_to_mesh_ir_canonical,
+    lower_fx_to_mesh_ir,
+    node_meta_info as _node_meta_info,
+    node_meta_info_sym as _node_meta_info_sym,
+    shape_nbytes as _shape_nbytes,
+    shapes_structurally_equal as _shapes_structurally_equal,
+    target_name as _target_name,
+    torch_to_mg_dtype as _torch_to_mg_dtype,
+)
 from .hardware_model import RTX_5090_NODE
 from .numerics_ir import (
-    MG_BUF_ARENA,
     MG_BUF_TRANSIENT,
     MG_BUF_WEIGHT,
     MG_DTYPE_BF16,
     MG_DTYPE_F16,
-    MG_DTYPE_F32,
-    MG_DTYPE_I32,
-    MG_DTYPE_U32,
     MG_EW_ADD,
-    MG_EW_ADD_CONST,
-    MG_EW_MUL,
-    MG_EW_RSUB_CONST,
-    MG_EW_SCALE,
-    MG_EW_SIGMOID,
-    MG_EW_SUB,
     MG_OP_BLOCK_SPLIT_PACK,
     MG_OP_ELEMENTWISE,
     MG_OP_LINEAR,
@@ -50,7 +75,6 @@ from .numerics_ir import (
     MG_OP_WCODEC_LINEAR,
     SM120_RTX5090_REGISTRY,
     AS5KernelSpec,
-    DataDomain,
     EquivalenceWitness,
     ExecCodomain,
     IRNode,
@@ -77,26 +101,9 @@ from .sm120_runtime import (
     preload_sm120_kernels,
 )
 
-# Canonical factorized draft opcodes (dynamic lookup avoids merge races)
-MG_OP_DRAFT_GATHER_GQA_FWD: int = int(
-    getattr(_numerics_ir, "MG_OP_DRAFT_GATHER_GQA_FWD", 115)
-)
-MG_OP_DRAFT_GATHER_GQA_BWD: int = int(
-    getattr(_numerics_ir, "MG_OP_DRAFT_GATHER_GQA_BWD", 116)
-)
-MG_OP_LM_HEAD_TOPK_CE_BWD: int = int(
-    getattr(_numerics_ir, "MG_OP_LM_HEAD_TOPK_CE_BWD", 117)
-)
-MG_OP_DRAFT_GATHER_GQA_BWD_CTX: int = int(
-    getattr(_numerics_ir, "MG_OP_DRAFT_GATHER_GQA_BWD_CTX", 118)
-)
-MG_OP_OPT_ADAMW: int = int(getattr(_numerics_ir, "MG_OP_OPT_ADAMW", 119))
-MG_OP_OPT_MUON_NS: int = int(getattr(_numerics_ir, "MG_OP_OPT_MUON_NS", 125))
-
 # SM120-private IR op kinds (non-colliding with native mesh-graph.h opcodes 1..999)
 SM120_OP_FUSED_ADD_RMS_NORM = 1001
 SM120_OP_SKINNY_GEMV_BF16 = 1002
-SM120_OP_OPAQUE_USE = 1004
 
 # Canonical SM120 graph-op, wire-codec, index-mode, monoid, flag enums, and
 # verified non-overlapping bitfield packers (single source of truth: .abi_schema).
@@ -1159,6 +1166,10 @@ class SasserLoweringReport:
     tile_algebra_summary: dict[str, Any] = field(default_factory=dict)
     recurrent_codec_certificate: dict[str, Any] = field(default_factory=dict)
     hoisted_fwht_ops: int = 0
+    whole_graph_compiled: bool = False
+    whole_graph_num_ops: int = 0
+    whole_graph_arena_bytes: int = 0
+    whole_graph_fallback_reason: str | None = None
 
     @property
     def total_matches(self) -> int:
@@ -1172,1076 +1183,16 @@ class SasserLoweringReport:
         )
 
 
-# Exact functional overload whitelists (NEVER match .out / .maybe_inplace / in-place ops!)
-_FUNCTIONAL_ADD_TARGETS = frozenset({
-    "aten::add.Tensor",
-    "aten::add",
-    "torch.add",
-    "operator.add",
-})
-_FUNCTIONAL_MUL_TARGETS = frozenset({
-    "aten::mul.Tensor",
-    "aten::mul",
-    "torch.mul",
-    "operator.mul",
-})
-_FUNCTIONAL_RMS_NORM_TARGETS = frozenset({
-    "vllm_ir::rms_norm.default",
-    "vllm_ir::rms_norm",
-    "mesh::rms_norm.default",
-    "mesh::rms_norm",
-})
-_FUNCTIONAL_LINEAR_TARGETS = frozenset({
-    "aten::linear.default",
-    "aten::linear",
-    "torch._C._nn.linear",
-    "linear",
-})
-_FUNCTIONAL_MM_TARGETS = frozenset({
-    "aten::mm.default",
-    "aten::mm",
-    "aten::matmul.default",
-    "aten::matmul",
-})
-_DRAFT_GATHER_GQA_FWD_TARGETS = frozenset({
-    "mesh::draft_gather_gqa_fwd.default",
-    "mesh::draft_gather_gqa_fwd",
-    "vllm_sasser::draft_gather_gqa_fwd.default",
-    "vllm_sasser::draft_gather_gqa_fwd",
-})
-_DRAFT_GATHER_GQA_BWD_TARGETS = frozenset({
-    "mesh::draft_gather_gqa_bwd.default",
-    "mesh::draft_gather_gqa_bwd",
-    "vllm_sasser::draft_gather_gqa_bwd.default",
-    "vllm_sasser::draft_gather_gqa_bwd",
-})
-_DRAFT_GATHER_GQA_BWD_CTX_TARGETS = frozenset({
-    "mesh::draft_gather_gqa_bwd_ctx.default",
-    "mesh::draft_gather_gqa_bwd_ctx",
-    "vllm_sasser::draft_gather_gqa_bwd_ctx.default",
-    "vllm_sasser::draft_gather_gqa_bwd_ctx",
-})
-_LM_HEAD_TOPK_CE_BWD_TARGETS = frozenset({
-    "mesh::lm_head_topk_ce_bwd.default",
-    "mesh::lm_head_topk_ce_bwd",
-    "vllm_sasser::lm_head_topk_ce_bwd.default",
-    "vllm_sasser::lm_head_topk_ce_bwd",
-})
-_OPT_ADAMW_TARGETS = frozenset({
-    "mesh::opt_adamw_step.default",
-    "mesh::opt_adamw_step",
-    "vllm_sasser::opt_adamw_step.default",
-    "vllm_sasser::opt_adamw_step",
-})
-_OPT_MUON_NS_TARGETS = frozenset({
-    "mesh::opt_muon_ns_step.default",
-    "mesh::opt_muon_ns_step",
-    "vllm_sasser::opt_muon_ns_step.default",
-    "vllm_sasser::opt_muon_ns_step",
-})
-
-
-def _torch_to_mg_dtype(dt: torch.dtype | None) -> int:
-    if dt == torch.bfloat16:
-        return MG_DTYPE_BF16
-    if dt == torch.float16:  # mesh-dtype-allow: metadata classifier for fail-closed rejection
-        return MG_DTYPE_F16
-    if dt == torch.float32:
-        return MG_DTYPE_F32
-    if dt in (torch.int32, torch.int64):
-        return MG_DTYPE_I32
-    return MG_DTYPE_U32
-
-
-def _target_name(target: Any) -> str:
-    if target is operator.add:
-        return "operator.add"
-    if target is operator.mul:
-        return "operator.mul"
-    if target is torch.add:
-        return "torch.add"
-    if target is torch.mul:
-        return "torch.mul"
-    if target is torch.nn.functional.linear:
-        return "aten::linear.default"
-    if isinstance(target, str):
-        return target
-    if hasattr(target, "name"):
-        try:
-            return str(target.name())
-        except TypeError:
-            pass
-    if hasattr(target, "_qualified_op_name"):
-        return str(target._qualified_op_name)
-    return getattr(target, "__qualname__", str(target))
-
-
-def _is_exact_target(node: fx.Node, allowed: frozenset[str]) -> bool:
-    return node.op == "call_function" and _target_name(node.target) in allowed
-
-
-def _is_potentially_mutating(node: fx.Node) -> bool:
-    """Conservatively detect FX ops that mutate inputs or alias storage."""
-    if node.op == "call_method":
-        return str(node.target).endswith("_")
-    if node.op != "call_function":
-        return False
-    schema = getattr(node.target, "_schema", None)
-    if schema is not None:
-        return bool(schema.is_mutable)
-    tn = _target_name(node.target)
-    base = tn.split(".")[0]
-    return base.endswith("_") or ".out" in tn or "inplace" in tn
-
-
-def _node_meta_info(
-    node: fx.Node,
-) -> tuple[tuple[int, ...] | None, torch.dtype | None, torch.device | None]:
-    """Extract concrete integer shape, dtype, and device safely without specializing SymInts."""
-    dims_sym, dt, dev, _ = _node_meta_info_sym(node)
-    if dims_sym is None or any(d is None for d in dims_sym):
-        return None, dt, dev
-    return tuple(int(d) for d in dims_sym if d is not None), dt, dev
-
-
-def _node_meta_info_sym(
-    node: fx.Node,
-) -> tuple[
-    tuple[int | None, ...] | None,
-    torch.dtype | None,
-    torch.device | None,
-    tuple[Any, ...] | None,
-]:
-    """Extract shape preserving concrete ints while marking SymInts as None."""
-    val = node.meta.get("val")
-    if isinstance(val, torch.Tensor):
-        raw = tuple(val.shape)
-        dims = tuple(
-            int(s) if (isinstance(s, int) and not isinstance(s, bool)) else None
-            for s in raw
-        )
-        return dims, val.dtype, val.device, raw
-    tm = node.meta.get("tensor_meta")
-    if tm is not None and hasattr(tm, "shape"):
-        raw = tuple(tm.shape)
-        dims = tuple(
-            int(s) if (isinstance(s, int) and not isinstance(s, bool)) else None
-            for s in raw
-        )
-        return dims, getattr(tm, "dtype", None), getattr(tm, "device", None), raw
-    return None, None, None, None
-
-
-def _leading_m_from_dims(dims: tuple[int | None, ...]) -> int:
-    """Return concrete leading rows M, or -1 if any leading dim is symbolic."""
-    if len(dims) <= 1:
-        return 1
-    lead = dims[:-1]
-    if any(d is None for d in lead):
-        return -1
-    return math.prod(int(d) for d in lead if d is not None)
-
-
-def _shapes_structurally_equal(
-    raw_a: tuple[Any, ...] | None, raw_b: tuple[Any, ...] | None
-) -> bool:
-    if raw_a is None or raw_b is None or len(raw_a) != len(raw_b):
-        return False
-    for a, b in zip(raw_a, raw_b):
-        if a is b:
-            continue
-        if isinstance(a, int) and isinstance(b, int):
-            if a != b:
-                return False
-        elif str(a) != str(b):
-            return False
-    return True
-
-
-def _shape_nbytes(shape: tuple[int, ...] | None, dt: torch.dtype | None) -> int:
-    if not shape or any(s < 0 for s in shape):
-        return 0
-    itemsize = dt.itemsize if dt is not None else 2
-    return math.prod(shape) * itemsize
-
-
-def _extract_2d_transpose_source(node: fx.Node) -> fx.Node | None:
-    """Return underlying 2D matrix W iff ``node`` is an exact 2D transpose of W."""
-    if node.op != "call_function":
-        return None
-    tn = _target_name(node.target)
-    if tn in ("aten::t.default", "aten::t") and len(node.args) == 1:
-        src = node.args[0]
-        if isinstance(src, fx.Node):
-            sh, _, _ = _node_meta_info(src)
-            if sh is not None and len(sh) == 2:
-                return src
-        return None
-    if tn in ("aten::transpose.int", "aten::transpose") and len(node.args) >= 3:
-        src, d0, d1 = node.args[0], node.args[1], node.args[2]
-        if (
-            isinstance(src, fx.Node)
-            and isinstance(d0, int)
-            and isinstance(d1, int)
-        ):
-            sh, _, _ = _node_meta_info(src)
-            if sh is not None and len(sh) == 2:
-                nd0 = d0 if d0 >= 0 else d0 + 2
-                nd1 = d1 if d1 >= 0 else d1 + 2
-                if {nd0, nd1} == {0, 1}:
-                    return src
-    if tn in ("aten::permute.default", "aten::permute") and len(node.args) >= 2:
-        src, pdims = node.args[0], node.args[1]
-        if isinstance(src, fx.Node) and isinstance(pdims, (list, tuple)) and len(pdims) == 2:
-            d_a, d_b = pdims[0], pdims[1]
-            if isinstance(d_a, int) and isinstance(d_b, int):
-                sh, _, _ = _node_meta_info(src)
-                if sh is not None and len(sh) == 2:
-                    nd0 = d_a if d_a >= 0 else d_a + 2
-                    nd1 = d_b if d_b >= 0 else d_b + 2
-                    if (nd0, nd1) == (1, 0):
-                        return src
-    return None
-
-
-def _extract_const_float(val: Any) -> float | None:
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        f = float(val)
-        if math.isfinite(f):
-            return f
-    return None
-
-
-def _collect_fx_node_inputs(obj: Any, out: list[str]) -> None:
-    if isinstance(obj, fx.Node):
-        out.append(obj.name)
-    elif isinstance(obj, (tuple, list)):
-        for x in obj:
-            _collect_fx_node_inputs(x, out)
-    elif isinstance(obj, dict):
-        for x in obj.values():
-            _collect_fx_node_inputs(x, out)
-
-
-# ---- Direct FX Graph -> MeshIRGraph Lifter ----
-
-
-def _decode_desc_sm120(codec_id: int, depth_idx: int = 0):
-    from .codec_algebra import CodecDescriptor
-
-    return CodecDescriptor.from_legacy(int(codec_id), depth_idx=int(depth_idx) & 63)
+# ---- Direct FX Graph -> MeshIRGraph Lifter (canonical frontend: .fx_lower) ----
 
 
 def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]]:
-    """Lift a PyTorch FX Graph directly into ``MeshIRGraph`` without PyTorch Inductor."""
-    values: dict[str, IRValue] = {}
-    nodes: list[IRNode] = []
-    fx_map: dict[str, fx.Node] = {}
-
-    for fx_node in graph.nodes:
-        fx_map[fx_node.name] = fx_node
-        shape, dt, dev = _node_meta_info(fx_node)
-        mg_dt = _torch_to_mg_dtype(dt)
-        nbytes = _shape_nbytes(shape, dt)
-        cur_region = 0
-        cur_branch = int(fx_node.meta.get("branch_id", 0))
-
-        if fx_node.op in ("placeholder", "get_attr"):
-            is_weight = fx_node.op == "get_attr" or "weight" in fx_node.name
-            values[fx_node.name] = IRValue(
-                name=fx_node.name,
-                shape=shape or (),
-                mg_dtype=mg_dt,
-                nbytes=nbytes,
-                buf_kind=MG_BUF_WEIGHT if is_weight else MG_BUF_ARENA,
-                is_persistent=True,
-                domain=DataDomain.WEIGHT if is_weight else DataDomain.RESIDUAL_ACT,
-                storage_codec=StorageCodec.BF16,
-            )
-            continue
-
-        if fx_node.op == "output":
-            # Record graph outputs as persistent escapes for accurate arena liveness!
-            esc: list[str] = []
-            _collect_fx_node_inputs(fx_node.args, esc)
-            for nm in esc:
-                if nm in values:
-                    values[nm].is_persistent = True
-            nodes.append(
-                IRNode(
-                    kind=SM120_OP_OPAQUE_USE,
-                    mg_dtype=MG_DTYPE_U32,
-                    inputs=list(esc),
-                    outputs=[],
-                    region_id=cur_region,
-                    branch_id=cur_branch,
-                    attrs={"fx_node": fx_node.name, "is_graph_output": True},
-                )
-            )
-            continue
-
-        values[fx_node.name] = IRValue(
-            name=fx_node.name,
-            shape=shape or (),
-            mg_dtype=mg_dt,
-            nbytes=nbytes,
-            buf_kind=MG_BUF_TRANSIENT,
-            is_persistent=False,
-            domain=DataDomain.RESIDUAL_ACT,
-            storage_codec=StorageCodec.BF16,
-        )
-
-        if fx_node.op != "call_function":
-            raw_inps: list[str] = []
-            _collect_fx_node_inputs(fx_node.args, raw_inps)
-            _collect_fx_node_inputs(fx_node.kwargs, raw_inps)
-            nodes.append(
-                IRNode(
-                    kind=SM120_OP_OPAQUE_USE,
-                    mg_dtype=mg_dt,
-                    inputs=list(raw_inps),
-                    outputs=[fx_node.name],
-                    region_id=cur_region,
-                    branch_id=cur_branch,
-                    attrs={"fx_node": fx_node.name},
-                )
-            )
-            continue
-
-        matched = False
-
-        # 1. Exact functional elementwise add (alpha == 1, structurally equal shapes, same device)
-        if _is_exact_target(fx_node, _FUNCTIONAL_ADD_TARGETS):
-            alpha = fx_node.kwargs.get("alpha", 1)
-            if (
-                alpha == 1
-                and len(fx_node.args) == 2
-                and isinstance(fx_node.args[0], fx.Node)
-                and isinstance(fx_node.args[1], fx.Node)
-            ):
-                a0, a1 = fx_node.args[0], fx_node.args[1]
-                s0, dt0, dev0, r0 = _node_meta_info_sym(a0)
-                s1, dt1, dev1, r1 = _node_meta_info_sym(a1)
-                if (
-                    s0 is not None
-                    and _shapes_structurally_equal(r0, r1)
-                    and dt0 == dt1
-                    and dev0 == dev1
-                ):
-                    nodes.append(
-                        IRNode(
-                            kind=MG_OP_ELEMENTWISE,
-                            mg_dtype=_torch_to_mg_dtype(dt0),
-                            inputs=[a0.name, a1.name],
-                            outputs=[fx_node.name],
-                            u=[math.prod(shape) if shape else 0, MG_EW_ADD, 0, 0, 0, 0, 0, 0],
-                            region_id=cur_region,
-                            branch_id=cur_branch,
-                            attrs={
-                                "fx_node": fx_node.name,
-                                "torch_dtype": dt0,
-                                "device": dev0,
-                                "shape": s0,
-                            },
-                        )
-                    )
-                    matched = True
-
-        # 1b. Exact functional elementwise mul / scalar mul (layer_scalar / scaling)
-        elif _is_exact_target(fx_node, _FUNCTIONAL_MUL_TARGETS):
-            if len(fx_node.args) == 2 and not fx_node.kwargs:
-                raw0, raw1 = fx_node.args[0], fx_node.args[1]
-                const1 = _extract_const_float(raw1)
-                const0 = _extract_const_float(raw0)
-                if isinstance(raw0, fx.Node) and isinstance(raw1, fx.Node):
-                    s0, dt0, dev0, r0 = _node_meta_info_sym(raw0)
-                    s1, dt1, dev1, r1 = _node_meta_info_sym(raw1)
-                    if s0 is not None and s1 is not None and dev0 == dev1:
-                        same_shape = _shapes_structurally_equal(r0, r1) and dt0 == dt1
-                        s1_scalar = all(d == 1 for d in s1) and dt1 in (
-                            torch.bfloat16,
-                            torch.float32,
-                        )
-                        s0_scalar = all(d == 1 for d in s0) and dt0 in (
-                            torch.bfloat16,
-                            torch.float32,
-                        )
-                        if same_shape or s1_scalar or s0_scalar:
-                            x_nd, sc_nd = (raw1, raw0) if (s0_scalar and not s1_scalar) else (raw0, raw1)
-                            out_dt = dt or (dt1 if (s0_scalar and not s1_scalar) else dt0)
-                            nodes.append(
-                                IRNode(
-                                    kind=MG_OP_ELEMENTWISE,
-                                    mg_dtype=_torch_to_mg_dtype(out_dt),
-                                    inputs=[x_nd.name, sc_nd.name],
-                                    outputs=[fx_node.name],
-                                    u=[math.prod(shape) if shape else 0, MG_EW_MUL, 0, 0, 0, 0, 0, 0],
-                                    region_id=cur_region,
-                                    branch_id=cur_branch,
-                                    attrs={
-                                        "fx_node": fx_node.name,
-                                        "torch_dtype": out_dt,
-                                        "device": dev0,
-                                        "shape": shape or s0,
-                                        "is_scalar_broadcast": bool(
-                                            (s1_scalar or s0_scalar) and not same_shape
-                                        ),
-                                    },
-                                )
-                            )
-                            matched = True
-                elif isinstance(raw0, fx.Node) and const1 is not None:
-                    s0, dt0, dev0, _ = _node_meta_info_sym(raw0)
-                    if s0 is not None:
-                        nodes.append(
-                            IRNode(
-                                kind=MG_OP_ELEMENTWISE,
-                                mg_dtype=_torch_to_mg_dtype(dt or dt0),
-                                inputs=[raw0.name],
-                                outputs=[fx_node.name],
-                                u=[0, MG_EW_SCALE, 0, 0, 0, 0, 0, 0],
-                                f=[const1, 0.0, 0.0, 0.0],
-                                region_id=cur_region,
-                                branch_id=cur_branch,
-                                attrs={
-                                    "fx_node": fx_node.name,
-                                    "torch_dtype": dt or dt0,
-                                    "device": dev0,
-                                    "shape": s0,
-                                },
-                            )
-                        )
-                        matched = True
-                elif isinstance(raw1, fx.Node) and const0 is not None:
-                    s1, dt1, dev1, _ = _node_meta_info_sym(raw1)
-                    if s1 is not None:
-                        nodes.append(
-                            IRNode(
-                                kind=MG_OP_ELEMENTWISE,
-                                mg_dtype=_torch_to_mg_dtype(dt or dt1),
-                                inputs=[raw1.name],
-                                outputs=[fx_node.name],
-                                u=[0, MG_EW_SCALE, 0, 0, 0, 0, 0, 0],
-                                f=[const0, 0.0, 0.0, 0.0],
-                                region_id=cur_region,
-                                branch_id=cur_branch,
-                                attrs={
-                                    "fx_node": fx_node.name,
-                                    "torch_dtype": dt or dt1,
-                                    "device": dev1,
-                                    "shape": s1,
-                                },
-                            )
-                        )
-                        matched = True
-
-        # 2. Exact functional RMSNorm (variance_size is None, constant eps, concrete 1D weight)
-        elif _is_exact_target(fx_node, _FUNCTIONAL_RMS_NORM_TARGETS):
-            var_sz = fx_node.kwargs.get("variance_size")
-            if len(fx_node.args) >= 4:
-                var_sz = fx_node.args[3]
-            if var_sz is None and len(fx_node.args) >= 2:
-                x_arg = fx_node.args[0]
-                w_arg = fx_node.args[1]
-                eps_raw = (
-                    fx_node.args[2]
-                    if len(fx_node.args) >= 3
-                    else fx_node.kwargs.get("epsilon", fx_node.kwargs.get("eps", 1e-6))
-                )
-                eps = _extract_const_float(eps_raw)
-                if (
-                    eps is not None
-                    and isinstance(x_arg, fx.Node)
-                    and isinstance(w_arg, fx.Node)
-                ):
-                    x_sh, x_dt, x_dev, _ = _node_meta_info_sym(x_arg)
-                    w_sh, w_dt, w_dev = _node_meta_info(w_arg)
-                    if (
-                        x_sh is not None
-                        and w_sh is not None
-                        and len(x_sh) >= 1
-                        and x_sh[-1] is not None
-                        and len(w_sh) == 1
-                        and w_sh[0] == x_sh[-1]
-                        and x_dt == w_dt
-                        and x_dev == w_dev
-                    ):
-                        h = int(x_sh[-1])
-                        m = _leading_m_from_dims(x_sh)
-                        nodes.append(
-                            IRNode(
-                                kind=MG_OP_RMS_NORM,
-                                mg_dtype=_torch_to_mg_dtype(x_dt),
-                                inputs=[x_arg.name, None, w_arg.name],
-                                outputs=[fx_node.name],
-                                u=[m, h, 0, 0, 0, 0, 0, 0],
-                                f=[eps, 0.0, 0.0, 0.0],
-                                region_id=cur_region,
-                                branch_id=cur_branch,
-                                attrs={
-                                    "fx_node": fx_node.name,
-                                    "torch_dtype": x_dt,
-                                    "device": x_dev,
-                                    "shape": x_sh,
-                                },
-                            )
-                        )
-                        matched = True
-
-        # 4. Exact bias-free functional linear or mm/matmul(x, transpose_2d(w))
-        elif _is_exact_target(fx_node, _FUNCTIONAL_LINEAR_TARGETS | _FUNCTIONAL_MM_TARGETS):
-            x_arg = fx_node.args[0] if len(fx_node.args) >= 1 else None
-            w_raw = fx_node.args[1] if len(fx_node.args) >= 2 else None
-            bias_pos = fx_node.args[2] if len(fx_node.args) >= 3 else None
-            bias_kw = fx_node.kwargs.get("bias")
-            has_bias = (bias_pos is not None) or (bias_kw is not None)
-            w_arg_lin: fx.Node | None = None
-            via_mm_t = False
-            if not has_bias and isinstance(x_arg, fx.Node) and isinstance(w_raw, fx.Node):
-                if _is_exact_target(fx_node, _FUNCTIONAL_LINEAR_TARGETS):
-                    w_arg_lin = w_raw
-                else:
-                    w_arg_lin = _extract_2d_transpose_source(w_raw)
-                    via_mm_t = w_arg_lin is not None
-            if w_arg_lin is not None and isinstance(x_arg, fx.Node):
-                x_sh, x_dt, x_dev, _ = _node_meta_info_sym(x_arg)
-                w_sh, w_dt, w_dev = _node_meta_info(w_arg_lin)
-                if (
-                    x_sh is not None
-                    and w_sh is not None
-                    and len(x_sh) >= 1
-                    and x_sh[-1] is not None
-                    and len(w_sh) == 2
-                    and x_sh[-1] == w_sh[1]
-                    and x_dt == w_dt
-                    and x_dev == w_dev
-                ):
-                    m = _leading_m_from_dims(x_sh)
-                    n_out, k_in = w_sh[0], w_sh[1]
-                    nodes.append(
-                        IRNode(
-                            kind=MG_OP_LINEAR,
-                            mg_dtype=_torch_to_mg_dtype(x_dt),
-                            inputs=[x_arg.name, w_arg_lin.name],
-                            outputs=[fx_node.name],
-                            u=[
-                                m,
-                                n_out,
-                                k_in,
-                                int(StorageCodec.BF16),
-                                int(ExecCodomain.AUTO),
-                                0,
-                                0,
-                                0,
-                            ],
-                            region_id=cur_region,
-                            branch_id=cur_branch,
-                            attrs={
-                                "fx_node": fx_node.name,
-                                "torch_dtype": x_dt,
-                                "weight_dtype": w_dt,
-                                "device": x_dev,
-                                "via_mm_t": via_mm_t,
-                            },
-                        )
-                    )
-                    matched = True
-
-        # 7. Uniform decay-aware ΣΔ recurrent carry step (minGRU, ResNet, SSM)
-        elif _target_name(fx_node.target) in (
-            "mesh::recurrent_carry_step.default",
-            "mesh::recurrent_carry_step",
-        ):
-            hb_arg = fx_node.args[0]
-            hcq_arg = fx_node.args[1] if len(fx_node.args) > 1 else None
-            hcs_arg = fx_node.args[2] if len(fx_node.args) > 2 else None
-            u_arg = fx_node.args[3]
-            dec_arg = fx_node.args[4] if len(fx_node.args) > 4 else fx_node.kwargs.get("decay")
-            omd = bool(fx_node.args[5]) if len(fx_node.args) > 5 else bool(fx_node.kwargs.get("one_minus_decay", False))
-            if isinstance(hb_arg, fx.Node) and isinstance(u_arg, fx.Node):
-                hb_sh, _, hb_dev, _ = _node_meta_info_sym(hb_arg)
-                d_dim = int(hb_sh[-1]) if (hb_sh and hb_sh[-1] is not None) else 0
-                m_dim = _leading_m_from_dims(hb_sh) if hb_sh else 1
-                nodes.append(
-                    IRNode(
-                        kind=MG_OP_RECURRENT_CARRY_STEP,
-                        mg_dtype=MG_DTYPE_BF16,
-                        inputs=[
-                            hb_arg.name,
-                            hcq_arg.name if isinstance(hcq_arg, fx.Node) else None,
-                            hcs_arg.name if isinstance(hcs_arg, fx.Node) else None,
-                            u_arg.name,
-                            dec_arg.name if isinstance(dec_arg, fx.Node) else None,
-                        ],
-                        outputs=[fx_node.name],
-                        u=[m_dim, d_dim, 4 if omd else 0, 0, 0, 0, 0, 0],
-                        region_id=cur_region,
-                        branch_id=cur_branch,
-                        attrs={"fx_node": fx_node.name, "device": hb_dev, "one_minus_decay": omd},
-                    )
-                )
-                matched = True
-
-        # 8. Composable static ResidualCode(Base ⊕ LowRank(r)) linear
-        elif _target_name(fx_node.target) in (
-            "mesh::residual_codec_linear.default",
-            "mesh::residual_codec_linear",
-        ):
-            x_arg, wp_arg, ws_arg, wm_arg, ur_arg, vr_arg = fx_node.args[:6]
-            codec_id = int(fx_node.args[6])
-            n_out = int(fx_node.args[7])
-            k_in = int(fx_node.args[8])
-            softcap = float(fx_node.args[9]) if len(fx_node.args) > 9 else 0.0
-            depth_idx = int(fx_node.args[10]) if len(fx_node.args) > 10 else int(fx_node.kwargs.get("depth_idx", 0))
-            if isinstance(x_arg, fx.Node) and isinstance(wp_arg, fx.Node) and isinstance(vr_arg, fx.Node):
-                x_sh, x_dt, x_dev, _ = _node_meta_info_sym(x_arg)
-                vr_sh, _, _ = _node_meta_info(vr_arg)
-                m_dim = _leading_m_from_dims(x_sh) if x_sh else 1
-                rank_r = int(vr_sh[0]) if (vr_sh and len(vr_sh) >= 1) else 0
-                nodes.append(
-                    IRNode(
-                        kind=MG_OP_WCODEC_LINEAR,
-                        mg_dtype=_torch_to_mg_dtype(x_dt),
-                        inputs=[
-                            x_arg.name,
-                            wp_arg.name,
-                            ws_arg.name if isinstance(ws_arg, fx.Node) else None,
-                            wm_arg.name if isinstance(wm_arg, fx.Node) else None,
-                            None,
-                            None,
-                            ur_arg.name if isinstance(ur_arg, fx.Node) else None,
-                            vr_arg.name,
-                        ],
-                        outputs=[fx_node.name],
-                        u=[m_dim, n_out, k_in, codec_id, int(ExecCodomain.AUTO), 0, 0, 0],
-                        f=[softcap, 0.0, 0.0, 0.0],
-                        region_id=cur_region,
-                        branch_id=cur_branch,
-                        attrs={
-                            "fx_node": fx_node.name,
-                            "codec_desc": _decode_desc_sm120(codec_id, depth_idx),
-                            "codec": _decode_desc_sm120(codec_id, depth_idx).to_legacy_storage_codec() or StorageCodec.LUT4_16,
-                            "residual_rank": rank_r,
-                            "antithetic_depth_idx": depth_idx & 63,
-                            "device": x_dev,
-                        },
-                    )
-                )
-                matched = True
-
-        # 9. Generic mesh::wcodec_linear
-        elif _target_name(fx_node.target) in ("mesh::wcodec_linear.default", "mesh::wcodec_linear"):
-            x_arg, wp_arg, ws_arg, wm_arg = fx_node.args[:4]
-            codec_id = int(fx_node.args[4])
-            exec_cd = int(fx_node.args[5])
-            n_out = int(fx_node.args[6])
-            k_in = int(fx_node.args[7])
-            acc_arg = fx_node.args[8] if len(fx_node.args) > 8 else None
-            softcap = float(fx_node.args[9]) if len(fx_node.args) > 9 else 0.0
-            depth_idx = int(fx_node.args[10]) if len(fx_node.args) > 10 else int(fx_node.kwargs.get("depth_idx", 0))
-            if isinstance(x_arg, fx.Node) and isinstance(wp_arg, fx.Node):
-                x_sh, x_dt, x_dev, _ = _node_meta_info_sym(x_arg)
-                m_dim = _leading_m_from_dims(x_sh) if x_sh else 1
-                nodes.append(
-                    IRNode(
-                        kind=MG_OP_WCODEC_LINEAR,
-                        mg_dtype=_torch_to_mg_dtype(x_dt),
-                        inputs=[
-                            x_arg.name,
-                            wp_arg.name,
-                            ws_arg.name if isinstance(ws_arg, fx.Node) else None,
-                            wm_arg.name if isinstance(wm_arg, fx.Node) else None,
-                            acc_arg.name if isinstance(acc_arg, fx.Node) else None,
-                        ],
-                        outputs=[fx_node.name],
-                        u=[m_dim, n_out, k_in, codec_id, exec_cd, 1 if isinstance(acc_arg, fx.Node) else 0, 0, 0],
-                        f=[softcap, 0.0, 0.0, 0.0],
-                        region_id=cur_region,
-                        branch_id=cur_branch,
-                        attrs={
-                            "fx_node": fx_node.name,
-                            "codec_desc": _decode_desc_sm120(codec_id, depth_idx),
-                            "codec": _decode_desc_sm120(codec_id, depth_idx).to_legacy_storage_codec() or StorageCodec.LUT4_16,
-                            "antithetic_depth_idx": depth_idx & 63,
-                            "device": x_dev,
-                        },
-                    )
-                )
-                matched = True
-
-        # 11. Generic elementwise sigmoid / sub / rsub (minGRU / gating probes)
-        elif _target_name(fx_node.target) in (
-            "aten::sigmoid.default",
-            "aten::sigmoid",
-            "aten::sub.Tensor",
-            "aten::sub.Scalar",
-            "aten::rsub.Scalar",
-        ):
-            tname = _target_name(fx_node.target)
-            a_arg = fx_node.args[0]
-            if tname.startswith("aten::sigmoid") and isinstance(a_arg, fx.Node):
-                nodes.append(
-                    IRNode(
-                        kind=MG_OP_ELEMENTWISE,
-                        mg_dtype=mg_dt,
-                        inputs=[a_arg.name, None],
-                        outputs=[fx_node.name],
-                        u=[math.prod(shape) if shape else 0, MG_EW_SIGMOID, 0, 0, 0, 0, 0, 0],
-                        region_id=cur_region,
-                        branch_id=cur_branch,
-                        attrs={"fx_node": fx_node.name},
-                    )
-                )
-                matched = True
-            elif len(fx_node.args) >= 2 and isinstance(a_arg, fx.Node):
-                b_arg = fx_node.args[1]
-                is_rsub = tname.startswith("aten::rsub")
-                if isinstance(b_arg, fx.Node):
-                    nodes.append(
-                        IRNode(
-                            kind=MG_OP_ELEMENTWISE,
-                            mg_dtype=mg_dt,
-                            inputs=[b_arg.name if is_rsub else a_arg.name, a_arg.name if is_rsub else b_arg.name],
-                            outputs=[fx_node.name],
-                            u=[math.prod(shape) if shape else 0, MG_EW_SUB, 0, 0, 0, 0, 0, 0],
-                            region_id=cur_region,
-                            branch_id=cur_branch,
-                            attrs={"fx_node": fx_node.name},
-                        )
-                    )
-                    matched = True
-                elif isinstance(b_arg, (int, float)):
-                    sub_op = MG_EW_RSUB_CONST if is_rsub else MG_EW_ADD_CONST
-                    cval = float(b_arg) if is_rsub else -float(b_arg)
-                    nodes.append(
-                        IRNode(
-                            kind=MG_OP_ELEMENTWISE,
-                            mg_dtype=mg_dt,
-                            inputs=[a_arg.name, None],
-                            outputs=[fx_node.name],
-                            u=[math.prod(shape) if shape else 0, sub_op, 0, 0, 0, 0, 0, 0],
-                            f=[cval, 0.0, 0.0, 0.0],
-                            region_id=cur_region,
-                            branch_id=cur_branch,
-                            attrs={"fx_node": fx_node.name},
-                        )
-                    )
-                    matched = True
-
-        # 13. Factorized SM120 draft ops (MG_OP_DRAFT_GATHER_GQA_FWD/BWD/BWD_CTX, MG_OP_LM_HEAD_TOPK_CE_BWD)
-        elif _is_exact_target(fx_node, _DRAFT_GATHER_GQA_FWD_TARGETS):
-            from .sm120_backend import (
-                estimate_draft_gqa_fwd_scratch_bytes,
-                parse_draft_mask_mode,
-            )
-
-            inps = []
-            _collect_fx_node_inputs(fx_node.args, inps)
-            _collect_fx_node_inputs(fx_node.kwargs, inps)
-            q_node = fx_node.args[0] if len(fx_node.args) > 0 and isinstance(fx_node.args[0], fx.Node) else None
-            kd_node = fx_node.args[3] if len(fx_node.args) > 3 and isinstance(fx_node.args[3], fx.Node) else None
-            ci_node = fx_node.args[5] if len(fx_node.args) > 5 and isinstance(fx_node.args[5], fx.Node) else None
-            q_sh, q_dt, q_dev = _node_meta_info(q_node) if q_node is not None else (None, None, None)
-            kd_sh, _, _ = _node_meta_info(kd_node) if kd_node is not None else (None, None, None)
-            ci_sh, _, _ = _node_meta_info(ci_node) if ci_node is not None else (None, None, None)
-            nb_i = int(ci_sh[0]) if ci_sh and len(ci_sh) >= 2 else 1
-            k_ctx_i = int(ci_sh[1]) if ci_sh and len(ci_sh) >= 2 else 0
-            h_q_i = int(q_sh[1]) if q_sh and len(q_sh) >= 3 else 0
-            d_i = int(q_sh[2]) if q_sh and len(q_sh) >= 3 else 0
-            h_kv_i = int(kd_sh[1]) if kd_sh and len(kd_sh) >= 3 else h_q_i
-            scale_f = float(fx_node.args[8]) if len(fx_node.args) > 8 and isinstance(fx_node.args[8], (int, float)) else float(fx_node.kwargs.get("scale", (d_i**-0.5) if d_i > 0 else 1.0))
-            blk_arg = fx_node.args[9] if len(fx_node.args) > 9 else fx_node.kwargs.get("block_size", None)
-            blk_i = int(blk_arg) if isinstance(blk_arg, int) and blk_arg > 0 else ((int(q_sh[0]) // nb_i) if (q_sh and len(q_sh) >= 3 and nb_i > 0) else 1)
-            g_i = (h_q_i // h_kv_i) if (h_q_i > 0 and h_kv_i > 0) else 1
-            raw_mm = fx_node.args[10] if len(fx_node.args) > 10 else fx_node.kwargs.get("mask_mode", 0)
-            mm_i = parse_draft_mask_mode(raw_mm)
-            sb_i = int(fx_node.args[11]) if len(fx_node.args) > 11 and isinstance(fx_node.args[11], int) else int(fx_node.kwargs.get("sub_block_size", 1))
-            scratch_b = (
-                estimate_draft_gqa_fwd_scratch_bytes(nb_i, h_kv_i, g_i, blk_i, k_ctx_i, d_i)
-                if d_i > 0 and h_kv_i > 0
-                else 256
-            )
-            nodes.append(
-                IRNode(
-                    kind=MG_OP_DRAFT_GATHER_GQA_FWD,
-                    mg_dtype=_torch_to_mg_dtype(q_dt) if q_dt is not None else mg_dt,
-                    inputs=list(inps),
-                    outputs=[fx_node.name],
-                    u=[nb_i, blk_i, h_q_i, h_kv_i, d_i, k_ctx_i, mm_i, sb_i],
-                    f=[scale_f, 0.0, 0.0, 0.0],
-                    region_id=cur_region,
-                    branch_id=cur_branch,
-                    attrs={
-                        "fx_node": fx_node.name,
-                        "device": q_dev or dev,
-                        "scratch_bytes": scratch_b,
-                        "mask_mode": mm_i,
-                        "sub_block_size": sb_i,
-                    },
-                )
-            )
-            matched = True
-
-        elif _is_exact_target(fx_node, _DRAFT_GATHER_GQA_BWD_TARGETS):
-            from .sm120_backend import (
-                estimate_draft_gqa_bwd_scratch_bytes,
-                parse_draft_mask_mode,
-            )
-
-            inps = []
-            _collect_fx_node_inputs(fx_node.args, inps)
-            _collect_fx_node_inputs(fx_node.kwargs, inps)
-            # Canonical schema: (d_out, q, out, lse, ctx_k, ctx_v, k_draft, v_draft, ctx_idx, ctx_valid, far_bias, scale, block_size, mask_mode, sub_block_size)
-            q_node = fx_node.args[1] if len(fx_node.args) > 1 and isinstance(fx_node.args[1], fx.Node) else None
-            kd_node = fx_node.args[6] if len(fx_node.args) > 6 and isinstance(fx_node.args[6], fx.Node) else None
-            ci_node = fx_node.args[8] if len(fx_node.args) > 8 and isinstance(fx_node.args[8], fx.Node) else None
-            q_sh, q_dt, q_dev = _node_meta_info(q_node) if q_node is not None else (None, None, None)
-            kd_sh, _, _ = _node_meta_info(kd_node) if kd_node is not None else (None, None, None)
-            ci_sh, _, _ = _node_meta_info(ci_node) if ci_node is not None else (None, None, None)
-            nb_i = int(ci_sh[0]) if ci_sh and len(ci_sh) >= 2 else 1
-            k_ctx_i = int(ci_sh[1]) if ci_sh and len(ci_sh) >= 2 else 0
-            h_q_i = int(q_sh[1]) if q_sh and len(q_sh) >= 3 else 0
-            d_i = int(q_sh[2]) if q_sh and len(q_sh) >= 3 else 0
-            h_kv_i = int(kd_sh[1]) if kd_sh and len(kd_sh) >= 3 else h_q_i
-            scale_f = float(fx_node.args[11]) if len(fx_node.args) > 11 and isinstance(fx_node.args[11], (int, float)) else float(fx_node.kwargs.get("scale", (d_i**-0.5) if d_i > 0 else 1.0))
-            blk_arg = fx_node.args[12] if len(fx_node.args) > 12 else fx_node.kwargs.get("block_size", None)
-            blk_i = int(blk_arg) if isinstance(blk_arg, int) and blk_arg > 0 else ((int(q_sh[0]) // nb_i) if (q_sh and len(q_sh) >= 3 and nb_i > 0) else 1)
-            g_i = (h_q_i // h_kv_i) if (h_q_i > 0 and h_kv_i > 0) else 1
-            raw_mm = fx_node.args[13] if len(fx_node.args) > 13 else fx_node.kwargs.get("mask_mode", 0)
-            mm_i = parse_draft_mask_mode(raw_mm)
-            sb_i = int(fx_node.args[14]) if len(fx_node.args) > 14 and isinstance(fx_node.args[14], int) else int(fx_node.kwargs.get("sub_block_size", 1))
-            scratch_b = (
-                estimate_draft_gqa_bwd_scratch_bytes(nb_i, h_kv_i, g_i, blk_i, k_ctx_i, d_i)
-                if d_i > 0 and h_kv_i > 0
-                else 256
-            )
-            nodes.append(
-                IRNode(
-                    kind=MG_OP_DRAFT_GATHER_GQA_BWD,
-                    mg_dtype=_torch_to_mg_dtype(q_dt) if q_dt is not None else mg_dt,
-                    inputs=list(inps),
-                    outputs=[fx_node.name],
-                    u=[nb_i, blk_i, h_q_i, h_kv_i, d_i, k_ctx_i, mm_i, sb_i],
-                    f=[scale_f, 0.0, 0.0, 0.0],
-                    region_id=cur_region,
-                    branch_id=cur_branch,
-                    attrs={
-                        "fx_node": fx_node.name,
-                        "device": q_dev or dev,
-                        "scratch_bytes": scratch_b,
-                        "mask_mode": mm_i,
-                        "sub_block_size": sb_i,
-                        "need_ctx_grad": False,
-                    },
-                )
-            )
-            matched = True
-
-        elif _is_exact_target(fx_node, _DRAFT_GATHER_GQA_BWD_CTX_TARGETS):
-            from .sm120_backend import (
-                estimate_draft_gqa_bwd_scratch_bytes,
-                parse_draft_mask_mode,
-            )
-
-            inps = []
-            _collect_fx_node_inputs(fx_node.args, inps)
-            _collect_fx_node_inputs(fx_node.kwargs, inps)
-            # Canonical schema: (d_out, q, out, lse, ctx_k, ctx_v, ctx_idx, ctx_valid, far_bias, scale, block_size, mask_mode, sub_block_size)
-            q_node = fx_node.args[1] if len(fx_node.args) > 1 and isinstance(fx_node.args[1], fx.Node) else None
-            ck_node = fx_node.args[4] if len(fx_node.args) > 4 and isinstance(fx_node.args[4], fx.Node) else None
-            ci_node = fx_node.args[6] if len(fx_node.args) > 6 and isinstance(fx_node.args[6], fx.Node) else None
-            q_sh, q_dt, q_dev = _node_meta_info(q_node) if q_node is not None else (None, None, None)
-            ck_sh, _, _ = _node_meta_info(ck_node) if ck_node is not None else (None, None, None)
-            ci_sh, _, _ = _node_meta_info(ci_node) if ci_node is not None else (None, None, None)
-            nb_i = int(ci_sh[0]) if ci_sh and len(ci_sh) >= 2 else 1
-            k_ctx_i = int(ci_sh[1]) if ci_sh and len(ci_sh) >= 2 else 0
-            h_q_i = int(q_sh[1]) if q_sh and len(q_sh) >= 3 else 0
-            d_i = int(q_sh[2]) if q_sh and len(q_sh) >= 3 else 0
-            h_kv_i = int(ck_sh[1]) if ck_sh and len(ck_sh) >= 3 else h_q_i
-            scale_f = float(fx_node.args[9]) if len(fx_node.args) > 9 and isinstance(fx_node.args[9], (int, float)) else float(fx_node.kwargs.get("scale", (d_i**-0.5) if d_i > 0 else 1.0))
-            blk_arg = fx_node.args[10] if len(fx_node.args) > 10 else fx_node.kwargs.get("block_size", None)
-            blk_i = int(blk_arg) if isinstance(blk_arg, int) and blk_arg > 0 else ((int(q_sh[0]) // nb_i) if (q_sh and len(q_sh) >= 3 and nb_i > 0) else 1)
-            g_i = (h_q_i // h_kv_i) if (h_q_i > 0 and h_kv_i > 0) else 1
-            raw_mm = fx_node.args[11] if len(fx_node.args) > 11 else fx_node.kwargs.get("mask_mode", 0)
-            mm_i = parse_draft_mask_mode(raw_mm)
-            sb_i = int(fx_node.args[12]) if len(fx_node.args) > 12 and isinstance(fx_node.args[12], int) else int(fx_node.kwargs.get("sub_block_size", 1))
-            scratch_b = (
-                estimate_draft_gqa_bwd_scratch_bytes(nb_i, h_kv_i, g_i, blk_i, k_ctx_i, d_i)
-                if d_i > 0 and h_kv_i > 0
-                else 256
-            )
-            nodes.append(
-                IRNode(
-                    kind=MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
-                    mg_dtype=_torch_to_mg_dtype(q_dt) if q_dt is not None else mg_dt,
-                    inputs=list(inps),
-                    outputs=[fx_node.name],
-                    u=[nb_i, blk_i, h_q_i, h_kv_i, d_i, k_ctx_i, mm_i, sb_i],
-                    f=[scale_f, 0.0, 1.0, 0.0],
-                    region_id=cur_region,
-                    branch_id=cur_branch,
-                    attrs={
-                        "fx_node": fx_node.name,
-                        "device": q_dev or dev,
-                        "scratch_bytes": scratch_b,
-                        "mask_mode": mm_i,
-                        "sub_block_size": sb_i,
-                        "need_ctx_grad": True,
-                    },
-                )
-            )
-            matched = True
-
-        elif _is_exact_target(fx_node, _LM_HEAD_TOPK_CE_BWD_TARGETS):
-            from .sm120_backend import estimate_lm_head_topk_ce_scratch_bytes
-
-            inps = []
-            _collect_fx_node_inputs(fx_node.args, inps)
-            _collect_fx_node_inputs(fx_node.kwargs, inps)
-            h_node = fx_node.args[0] if len(fx_node.args) > 0 and isinstance(fx_node.args[0], fx.Node) else None
-            w_node = fx_node.args[1] if len(fx_node.args) > 1 and isinstance(fx_node.args[1], fx.Node) else None
-            t_node = fx_node.args[2] if len(fx_node.args) > 2 and isinstance(fx_node.args[2], fx.Node) else None
-            h_sh, h_dt, h_dev = _node_meta_info(h_node) if h_node is not None else (None, None, None)
-            w_sh, _, _ = _node_meta_info(w_node) if w_node is not None else (None, None, None)
-            t_sh, _, _ = _node_meta_info(t_node) if t_node is not None else (None, None, None)
-            d_i = int(h_sh[-1]) if h_sh and len(h_sh) >= 1 else 0
-            n_i = (math.prod(h_sh[:-1]) if len(h_sh) > 1 else 1) if h_sh else 0
-            v_i = int(w_sh[0]) if w_sh and len(w_sh) >= 2 else 0
-            k_i = int(t_sh[-1]) if t_sh and len(t_sh) >= 1 else 0
-            sc_f = float(fx_node.args[5]) if len(fx_node.args) > 5 and isinstance(fx_node.args[5], (int, float)) else float(fx_node.kwargs.get("softcap", 30.0))
-            scratch_b = (
-                estimate_lm_head_topk_ce_scratch_bytes(n_i, d_i, v_i)
-                if n_i > 0 and d_i > 0 and v_i > 0
-                else 256
-            )
-            nodes.append(
-                IRNode(
-                    kind=MG_OP_LM_HEAD_TOPK_CE_BWD,
-                    mg_dtype=_torch_to_mg_dtype(h_dt) if h_dt is not None else mg_dt,
-                    inputs=list(inps),
-                    outputs=[fx_node.name],
-                    u=[n_i, d_i, v_i, k_i, 0, 0, 0, 0],
-                    f=[sc_f, 0.0, 0.0, 0.0],
-                    region_id=cur_region,
-                    branch_id=cur_branch,
-                    attrs={
-                        "fx_node": fx_node.name,
-                        "device": h_dev or dev,
-                        "scratch_bytes": scratch_b,
-                        "softcap": sc_f,
-                    },
-                )
-            )
-            matched = True
-
-        elif _is_exact_target(fx_node, _OPT_ADAMW_TARGETS):
-            inps = []
-            _collect_fx_node_inputs(fx_node.args, inps)
-            _collect_fx_node_inputs(fx_node.kwargs, inps)
-            p_node = (
-                fx_node.args[0]
-                if len(fx_node.args) > 0 and isinstance(fx_node.args[0], fx.Node)
-                else None
-            )
-            p_sh, p_dt, p_dev = (
-                _node_meta_info(p_node) if p_node is not None else (None, None, None)
-            )
-            numel_i = int(math.prod(p_sh)) if p_sh else 0
-            lr_f = (
-                float(fx_node.args[6])
-                if len(fx_node.args) > 6 and isinstance(fx_node.args[6], (int, float))
-                else float(fx_node.kwargs.get("lr", 1e-4))
-            )
-            nodes.append(
-                IRNode(
-                    kind=MG_OP_OPT_ADAMW,
-                    mg_dtype=_torch_to_mg_dtype(p_dt) if p_dt is not None else mg_dt,
-                    inputs=list(inps),
-                    outputs=[fx_node.name],
-                    u=[numel_i, 0, 0, 0, 0, 0, 0, 0],
-                    f=[lr_f, 0.0, 0.0, 0.0],
-                    region_id=cur_region,
-                    branch_id=cur_branch,
-                    attrs={
-                        "fx_node": fx_node.name,
-                        "device": p_dev or dev,
-                        "scratch_bytes": 0,
-                        "lr": lr_f,
-                    },
-                )
-            )
-            matched = True
-
-        elif _is_exact_target(fx_node, _OPT_MUON_NS_TARGETS):
-            inps = []
-            _collect_fx_node_inputs(fx_node.args, inps)
-            _collect_fx_node_inputs(fx_node.kwargs, inps)
-            p_node = (
-                fx_node.args[0]
-                if len(fx_node.args) > 0 and isinstance(fx_node.args[0], fx.Node)
-                else None
-            )
-            p_sh, p_dt, p_dev = (
-                _node_meta_info(p_node) if p_node is not None else (None, None, None)
-            )
-            from .sm120_backend import estimate_muon_ns_scratch_bytes
-
-            rows_i = int(p_sh[0]) if (p_sh and len(p_sh) >= 2) else 0
-            cols_i = int(p_sh[1]) if (p_sh and len(p_sh) >= 2) else 0
-            sb_est = (
-                estimate_muon_ns_scratch_bytes(rows_i, cols_i)
-                if (rows_i > 0 and cols_i > 0)
-                else 0
-            )
-            lr_f = (
-                float(fx_node.args[4])
-                if len(fx_node.args) > 4 and isinstance(fx_node.args[4], (int, float))
-                else float(fx_node.kwargs.get("lr", 0.02))
-            )
-            steps_i = (
-                int(fx_node.args[7])
-                if len(fx_node.args) > 7 and isinstance(fx_node.args[7], int)
-                else int(fx_node.kwargs.get("steps", 3))
-            )
-            nodes.append(
-                IRNode(
-                    kind=MG_OP_OPT_MUON_NS,
-                    mg_dtype=_torch_to_mg_dtype(p_dt) if p_dt is not None else mg_dt,
-                    inputs=list(inps),
-                    outputs=[fx_node.name],
-                    u=[rows_i, cols_i, steps_i, 0, 0, 0, 0, 0],
-                    f=[lr_f, 0.0, 0.0, 0.0],
-                    region_id=cur_region,
-                    branch_id=cur_branch,
-                    attrs={
-                        "fx_node": fx_node.name,
-                        "device": p_dev or dev,
-                        "scratch_bytes": sb_est,
-                        "lr": lr_f,
-                        "steps": steps_i,
-                    },
-                )
-            )
-            matched = True
-
-        if not matched:
-            opaque_inps: list[str] = []
-            _collect_fx_node_inputs(fx_node.args, opaque_inps)
-            _collect_fx_node_inputs(fx_node.kwargs, opaque_inps)
-            nodes.append(
-                IRNode(
-                    kind=SM120_OP_OPAQUE_USE,
-                    mg_dtype=mg_dt,
-                    inputs=list(opaque_inps),
-                    outputs=[fx_node.name],
-                    region_id=cur_region,
-                    branch_id=cur_branch,
-                    attrs={"fx_node": fx_node.name, "op_name": _target_name(fx_node.target)},
-                )
-            )
-
-    ir_graph = MeshIRGraph(nodes=nodes, values=values)
-    return ir_graph, fx_map
+    """Lift a PyTorch FX Graph directly into ``MeshIRGraph`` via canonical ``fx_lower``."""
+    return _lift_fx_to_mesh_ir_canonical(
+        graph,
+        opaque_op_kind=SM120_OP_OPAQUE_USE,
+        fuse_gated_ffn=False,
+    )
 
 
 # ---- Composable SM120 IR Passes ----
@@ -3494,12 +2445,170 @@ DONE:
 """
 
 
+def _analyze_fx_graph_for_sm120(
+    graph: fx.Graph,
+    cfg: SasserCompileConfig,
+) -> SasserLoweringReport:
+    """Non-mutating SM120 IR lift + pass analysis used prior to whole-graph execution."""
+    fx_count = len(list(graph.nodes))
+    ir_graph, _ = lift_fx_to_mesh_ir(graph)
+    ir_graph, arena_plan = run_sm120_ir_pipeline(ir_graph, cfg)
+
+    matched_add_rms = 0
+    matched_gemv = 0
+    matched_recurrent_carry = 0
+    matched_fwht_pack = 0
+    matched_wcodec_blk64 = 0
+    matched_draft_ops = 0
+    rejected_reasons: list[str] = []
+
+    draft_kinds = (
+        MG_OP_DRAFT_GATHER_GQA_FWD,
+        MG_OP_DRAFT_GATHER_GQA_BWD,
+        MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
+        MG_OP_LM_HEAD_TOPK_CE_BWD,
+        MG_OP_OPT_ADAMW,
+        MG_OP_OPT_MUON_NS,
+    )
+    for ir_node in ir_graph.nodes:
+        lt = ir_node.attrs.get("lowering_target")
+        if ir_node.kind in _SM120_LOWERABLE_CANDIDATE_KINDS and lt == LoweringTarget.REJECTED:
+            fx_label = (
+                ir_node.attrs.get("fx_node")
+                or ir_node.attrs.get("fx_norm_node")
+                or f"kind={int(ir_node.kind)}"
+            )
+            reason = str(ir_node.attrs.get("rejection_reason", "rejected_by_sm120_selector"))
+            rejected_reasons.append(f"{fx_label}(kind={int(ir_node.kind)}): {reason}")
+        elif ir_node.kind == SM120_OP_FUSED_ADD_RMS_NORM and lt == LoweringTarget.SM120_LITERAL_SASS:
+            matched_add_rms += 1
+        elif ir_node.kind == SM120_OP_SKINNY_GEMV_BF16 and lt == LoweringTarget.SM120_LITERAL_SASS:
+            matched_gemv += 1
+        elif cfg.enable_sm120_draft_kernels and ir_node.kind in draft_kinds and lt == LoweringTarget.SM120_CERTIFIED_TC_CUDA:
+            matched_draft_ops += 1
+        elif cfg.enable_wcodec_blk64 and ir_node.kind == MG_OP_BLOCK_SPLIT_PACK and ir_node.attrs.get("hoisted_fwht64"):
+            matched_fwht_pack += 1
+        elif cfg.enable_wcodec_blk64 and ir_node.kind == MG_OP_WCODEC_LINEAR:
+            matched_wcodec_blk64 += 1
+        elif cfg.enable_recurrent_carry and ir_node.kind == MG_OP_RECURRENT_CARRY_STEP:
+            matched_recurrent_carry += 1
+
+    return SasserLoweringReport(
+        fx_nodes_before=fx_count,
+        fx_nodes_after=fx_count,
+        ir_nodes=len(ir_graph.nodes),
+        matched_add_rmsnorm=matched_add_rms,
+        matched_skinny_gemv=matched_gemv,
+        matched_recurrent_carry=matched_recurrent_carry,
+        matched_fwht_pack=matched_fwht_pack,
+        matched_wcodec_blk64=matched_wcodec_blk64,
+        matched_draft_ops=matched_draft_ops,
+        rejected_ops=len(rejected_reasons),
+        rejected_reasons=tuple(rejected_reasons),
+        pass_log=tuple(ir_graph.pass_log),
+        arena_plan=arena_plan,
+        workspace_scope_id=(
+            arena_plan.workspace_plan.scope_id
+            if arena_plan.workspace_plan is not None
+            else None
+        ),
+        certificates=tuple(n.cert for n in ir_graph.nodes if n.cert is not None),
+        tile_algebra_summary=dict(ir_graph.metadata.get("tile_algebra_stats", {})),
+        recurrent_codec_certificate=dict(
+            ir_graph.metadata.get("recurrent_codec_certificate", {})
+        ),
+        hoisted_fwht_ops=sum(1 for n in ir_graph.nodes if n.attrs.get("hoisted_fwht64")),
+    )
+
+
 def compile_fx_cuda_sass(
-    gm: fx.GraphModule,
+    gm: fx.GraphModule | Any,
     config: SasserCompileConfig | None = None,
-) -> tuple[fx.GraphModule, SasserLoweringReport]:
-    """Direct FX GraphModule -> SM120 literal SASS compiler (strict fail-closed, zero fallbacks)."""
+    *,
+    use_whole_graph: bool = True,
+    require_whole_graph: bool = False,
+    use_cuda_graph: bool = False,
+    min_snr_db: float = 28.0,
+    sample_inputs: Sequence[torch.Tensor] | None = None,
+    world_size: int = 1,
+    rank: int = 0,
+    wire_codec: str = "had6_pk",
+    fabric: Any = None,
+    participants: Sequence[Any] | None = None,
+) -> tuple[Any, SasserLoweringReport]:
+    """Compile an FX GraphModule / ExportedProgram to SM120 native execution (fail-closed).
+
+    When ``use_whole_graph=True`` (default), lowers the entire graph non-destructively
+    into a single-call C++/CUDA-Graph ``CompiledSM120MeshGraph`` (``sm120_graph_exec.cu``)
+    with zero ``gm.recompile()`` mutation and zero per-op Python dispatch loops.
+    Pass ``use_whole_graph=False`` to explicitly request the in-place FX rewrite
+    diagnostic plan.
+    """
     cfg = config or SasserCompileConfig()
+
+    if use_whole_graph:
+        from .sm120_backend import CompiledSM120MeshGraph, UnsupportedMeshIROpError
+
+        fx_graph: fx.Graph | None = (
+            gm.graph
+            if isinstance(gm, fx.GraphModule)
+            else (gm.graph_module.graph if hasattr(gm, "graph_module") else None)
+        )
+        report = _analyze_fx_graph_for_sm120(fx_graph, cfg) if fx_graph is not None else None
+        if report is not None and cfg.strict_fail_closed and report.rejected_ops > 0:
+            reasons = "; ".join(report.rejected_reasons)
+            raise UnsupportedSm120OpError(
+                f"SM120 fail-closed compilation rejected {report.rejected_ops} candidate op(s) "
+                f"(zero fallbacks): {reasons}"
+            )
+        try:
+            compiled = CompiledSM120MeshGraph(
+                gm,
+                min_snr_db=min_snr_db,
+                use_cuda_graph=use_cuda_graph,
+                sample_inputs=sample_inputs,
+                world_size=world_size,
+                rank=rank,
+                wire_codec=wire_codec,
+                fabric=fabric,
+                participants=participants,
+            )
+            if report is None:
+                report = SasserLoweringReport(
+                    fx_nodes_before=0,
+                    fx_nodes_after=0,
+                    ir_nodes=len(compiled.ir_graph.nodes),
+                    pass_log=tuple(compiled.ir_passes),
+                )
+            report.whole_graph_compiled = True
+            report.whole_graph_num_ops = int(compiled.num_ops)
+            report.whole_graph_arena_bytes = int(compiled.arena_bytes)
+            return compiled, report
+        except (UnsupportedMeshIROpError, NotImplementedError, ValueError, TypeError) as exc:
+            if require_whole_graph or not isinstance(gm, fx.GraphModule):
+                raise UnsupportedSm120OpError(
+                    f"SM120 whole-graph compilation failed (zero fallbacks): {exc}"
+                ) from exc
+            # Backwards-compatible FX rewrite diagnostic fallback for FX-rewrite-only
+            # GraphModules (e.g. symbolic shapes or backward draft ops not yet in sm120_graph_exec.cu).
+            rw_report = lower_fx_graph_to_sm120_sass(gm.graph, config=cfg)
+            if cfg.strict_fail_closed and rw_report.rejected_ops > 0:
+                reasons = "; ".join(rw_report.rejected_reasons)
+                raise UnsupportedSm120OpError(
+                    f"SM120 fail-closed compilation rejected {rw_report.rejected_ops} candidate op(s) "
+                    f"(zero fallbacks): {reasons}"
+                ) from exc
+            rw_report.whole_graph_fallback_reason = str(exc)
+            gm.recompile()
+            return gm, rw_report
+
+    if not isinstance(gm, fx.GraphModule):
+        if hasattr(gm, "graph_module") and isinstance(gm.graph_module, fx.GraphModule):
+            gm = gm.graph_module
+        else:
+            raise TypeError(
+                f"use_whole_graph=False requires fx.GraphModule or ExportedProgram; got {type(gm).__name__}"
+            )
     report = lower_fx_graph_to_sm120_sass(gm.graph, config=cfg)
     if cfg.strict_fail_closed and report.rejected_ops > 0:
         reasons = "; ".join(report.rejected_reasons)
@@ -3509,6 +2618,14 @@ def compile_fx_cuda_sass(
         )
     gm.recompile()
     return gm, report
+
+
+def __getattr__(name: str) -> Any:
+    if name == "CompiledSM120MeshGraph":
+        from .sm120_backend import CompiledSM120MeshGraph
+
+        return CompiledSM120MeshGraph
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [
@@ -3545,6 +2662,7 @@ __all__ = [
     "SM120_TILE_MONOID_C2_AFFINE_SCAN",
     "SM120_TILE_MONOID_OVERWRITE",
     "ArenaSlotPlan",
+    "CompiledSM120MeshGraph",
     "LoweringTarget",
     "PassBuildPartialOrderAndEffects",
     "PassMatchStereotypicalPatterns",
@@ -3566,6 +2684,7 @@ __all__ = [
     "lift_fx_to_mesh_ir",
     "lower_flow_schedule_to_sm120_graph_ops",
     "lower_fx_graph_to_sm120_sass",
+    "lower_fx_to_mesh_ir",
     "pack_sm120_tile_flags",
     "pack_sm120_tile_fold_op_flags",
     "pack_sm120_tile_publish_op_flags",

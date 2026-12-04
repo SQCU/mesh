@@ -42,7 +42,6 @@
 #include "mesh-kvcodec.h"
 #include "mesh-agcache.h"
 #include "mesh-inkling2-bwd.h"
-#include "mesh-draft-kernels.h"
 extern "C" {
 #include "mesh-call.h"
 #include "mesh-codec.h"
@@ -3026,9 +3025,572 @@ inline void best_reduce(thread float& v, thread uint& at, uint lane, uint sg, ui
     constant uint* u [[buffer(2)]], uint i [[thread_position_in_grid]]) {
   if (i == 0u) dst[u[0]] = src[0];
 }
+
+// ---- 9. Factorized Draft GQA / Top-K CE / Generic dW / AdamW Kernels ----
+inline float draft_tanh_safe(float x) {
+  return (x > 18.0f) ? 1.0f : ((x < -18.0f) ? -1.0f : tanh(x));
+}
+inline bool draft_key_allowed(uint q_slot, uint dk, uint mask_mode, uint sub_blk) {
+  if (mask_mode == 0u) return true;
+  if (mask_mode == 1u) return dk <= q_slot;
+  uint sb = max(sub_blk, 1u);
+  return (dk / sb) <= (q_slot / sb);
+}
+inline float draft_load_fb(const device uchar* raw, ulong idx, bool is_f32) {
+  return is_f32 ? reinterpret_cast<const device float*>(raw)[idx]
+                : float(reinterpret_cast<const device bfloat*>(raw)[idx]);
+}
+inline void draft_reduce4_store_bf16(
+    threadgroup float* sm, thread const float (&acc)[8], device bfloat* dst,
+    uint D, uint tid, uint sg, uint lane) {
+  for (uint r = 0u; r < 8u; ++r) {
+    uint d = lane + r * 32u;
+    if (d < D) sm[sg * 256u + d] = acc[r];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint d = tid; d < D; d += 128u) {
+    dst[d] = bfloat(sm[d] + sm[256u + d] + sm[512u + d] + sm[768u + d]);
+  }
+}
+inline void draft_gqa_fwd_step(
+    thread const float (&q_reg)[8], const device bfloat* kp, const device bfloat* vp,
+    uint D, uint lane, float scale, float bias,
+    thread float& sg_m, thread float& sg_l, thread float (&acc)[8]) {
+  float qk = 0.0f;
+  for (uint r = 0u; r < 8u; ++r) {
+    uint d = lane + r * 32u;
+    if (d < D) qk = fma(q_reg[r], float(kp[d]), qk);
+  }
+  float score = simd_sum(qk) * scale + bias;
+  float mn = (sg_l == 0.0f) ? score : max(sg_m, score);
+  float a = (sg_l == 0.0f) ? 0.0f : exp(sg_m - mn);
+  float w = (sg_l == 0.0f) ? 1.0f : exp(score - mn);
+  sg_l = fma(sg_l, a, w);
+  sg_m = mn;
+  for (uint r = 0u; r < 8u; ++r) {
+    uint d = lane + r * 32u;
+    if (d < D) acc[r] = fma(w, float(vp[d]), acc[r] * a);
+  }
+}
+inline void draft_gqa_bwd_q_step(
+    thread const float (&q_reg)[8], thread const float (&do_reg)[8],
+    const device bfloat* kp, const device bfloat* vp, uint D, uint lane,
+    float scale, float bias, float q_lse, float D_sh, thread float (&dq_acc)[8]) {
+  float qk = 0.0f, dp = 0.0f, k_tmp[8];
+  for (uint r = 0u; r < 8u; ++r) {
+    uint d = lane + r * 32u;
+    float kv = (d < D) ? float(kp[d]) : 0.0f;
+    k_tmp[r] = kv;
+    if (d < D) {
+      qk = fma(q_reg[r], kv, qk);
+      dp = fma(do_reg[r], float(vp[d]), dp);
+    }
+  }
+  float s_ds = exp(simd_sum(qk) * scale + bias - q_lse) * (simd_sum(dp) - D_sh) * scale;
+  for (uint r = 0u; r < 8u; ++r) dq_acc[r] = fma(s_ds, k_tmp[r], dq_acc[r]);
+}
+template <bool AccumKV>
+inline float draft_gqa_bwd_kv_step(
+    const device bfloat* d_out, const device bfloat* q, const device bfloat* out,
+    const device float* lse, ulong q_idx, uint D, uint lane, float scale, float bias,
+    thread const float (&k_reg)[8], thread const float (&v_reg)[8],
+    thread float (&dk_acc)[8], thread float (&dv_acc)[8]) {
+  const ulong qbase = q_idx * D;
+  float qk = 0.0f, dp = 0.0f, dsh = 0.0f, q_tmp[8], do_tmp[8];
+  for (uint r = 0u; r < 8u; ++r) {
+    uint d = lane + r * 32u;
+    float qv = (d < D) ? float(q[qbase + d]) : 0.0f;
+    float dov = (d < D) ? float(d_out[qbase + d]) : 0.0f;
+    q_tmp[r] = qv; do_tmp[r] = dov;
+    if (d < D) {
+      qk = fma(qv, k_reg[r], qk);
+      dp = fma(dov, v_reg[r], dp);
+      dsh = fma(dov, float(out[qbase + d]), dsh);
+    }
+  }
+  float prob = exp(simd_sum(qk) * scale + bias - lse[q_idx]);
+  float ds = prob * (simd_sum(dp) - simd_sum(dsh));
+  if (AccumKV) {
+    float s_ds = ds * scale;
+    for (uint r = 0u; r < 8u; ++r) {
+      dk_acc[r] = fma(s_ds, q_tmp[r], dk_acc[r]);
+      dv_acc[r] = fma(prob, do_tmp[r], dv_acc[r]);
+    }
+  }
+  return ds;
+}
+inline float draft_lm_dot(
+    bool cache_h, const threadgroup bfloat* sm_h, const device bfloat* h_dev,
+    const device bfloat* wrow, uint D, uint lane) {
+  const uint D4 = D >> 2u, D_rem = D4 << 2u;
+  const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(wrow);
+  float acc = 0.0f;
+  if (cache_h) {
+    const threadgroup vec<bfloat, 4>* h4 = reinterpret_cast<const threadgroup vec<bfloat, 4>*>(sm_h);
+    for (uint d4 = lane; d4 < D4; d4 += 32u) acc += dot(float4(h4[d4]), float4(w4[d4]));
+    for (uint d = D_rem + lane; d < D; d += 32u) acc = fma(float(sm_h[d]), float(wrow[d]), acc);
+  } else {
+    const device vec<bfloat, 4>* h4 = reinterpret_cast<const device vec<bfloat, 4>*>(h_dev);
+    for (uint d4 = lane; d4 < D4; d4 += 32u) acc += dot(float4(h4[d4]), float4(w4[d4]));
+    for (uint d = D_rem + lane; d < D; d += 32u) acc = fma(float(h_dev[d]), float(wrow[d]), acc);
+  }
+  return simd_sum(acc);
+}
+inline float draft_topk_match(
+    bool cache_tk, const threadgroup int* sm_tid, const threadgroup float* sm_tp,
+    const device int* tk_ids, const device uchar* tk_probs, ulong tk_base,
+    bool probs_bf16, uint K_top, int v) {
+  float pm = 0.0f;
+  if (cache_tk) {
+    for (uint j = 0u; j < K_top; ++j) if (sm_tid[j] == v) pm += sm_tp[j];
+  } else {
+    for (uint j = 0u; j < K_top; ++j) {
+      if (tk_ids[tk_base + j] == v) pm += draft_load_fb(tk_probs, tk_base + j, !probs_bf16);
+    }
+  }
+  return pm;
+}
+template <typename V>
+inline V draft_adamw_update(V pv, V gv, thread V& mv, thread V& vv,
+    float b1, float b2, float ob1, float ob2, float bc1, float bc2,
+    float lr, float dec, float eps) {
+  mv = fma(V(b1), mv, ob1 * gv);
+  vv = fma(V(b2), vv, ob2 * (gv * gv));
+  return pv * dec - (lr * (mv * bc1)) / (sqrt(max(vv * bc2, V(0.0f))) + eps);
+}
+
+struct MgDraftGatherGqaDesc {
+  uint nb, blk, H_q, H_kv, D, K_ctx, C, flags, sub_block_size;
+  float scale;
+};
+struct MgLmHeadTopkCeDesc {
+  uint N, D, V, K_top, flags;
+  float softcap;
+};
+struct MgOptAdamwDesc {
+  uint n_elems, flags;
+  float beta1, beta2, eps, weight_decay;
+};
+
+[[kernel]] void mg_draft_linear_dw_generic(
+    const device bfloat* dy [[buffer(0)]], const device bfloat* x [[buffer(1)]],
+    device float* grad_w [[buffer(2)]], constant uint* u [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint N_out = u[0], K_in = u[1], M_red = u[2], accum = u[3];
+  const uint k = gid.x, n = gid.y;
+  if (n >= N_out || k >= K_in) return;
+  float acc = accum ? grad_w[ulong(n) * K_in + k] : 0.0f;
+  for (uint m = 0u; m < M_red; ++m) {
+    acc = fma(float(dy[ulong(m) * N_out + n]), float(x[ulong(m) * K_in + k]), acc);
+  }
+  grad_w[ulong(n) * K_in + k] = acc;
+}
+
+[[kernel]] void mg_draft_gather_gqa_fwd(
+    const device bfloat* q [[buffer(0)]], const device bfloat* ctx_k [[buffer(1)]],
+    const device bfloat* ctx_v [[buffer(2)]], const device bfloat* k_draft [[buffer(3)]],
+    const device bfloat* v_draft [[buffer(4)]], const device int* ctx_idx [[buffer(5)]],
+    const device int* ctx_valid [[buffer(6)]], const device uchar* far_bias_raw [[buffer(7)]],
+    device bfloat* out [[buffer(8)]], device float* lse_out [[buffer(9)]],
+    constant MgDraftGatherGqaDesc& p [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]], uint3 tg_pos [[threadgroup_position_in_grid]]) {
+  const uint q_idx = tg_pos.x;
+  if (q_idx >= p.nb * p.blk * p.H_q) return;
+  const uint hq = q_idx % p.H_q, q_row = q_idx / p.H_q, b = q_row / p.blk, s = q_row % p.blk;
+  const uint hkv = hq / (p.H_q / p.H_kv), mask_mode = p.flags & 3u;
+  const bool has_fb = (p.flags & 4u) != 0u, fb_f32 = (p.flags & 8u) != 0u;
+  const uint sub_blk = max(p.sub_block_size, 1u), sg = tid >> 5u, lane = tid & 31u;
+  threadgroup float sm_q[256], sm_m[4], sm_l[4], sm_o[4 * 256];
+  const ulong qbase = (ulong(q_row) * p.H_q + hq) * p.D;
+  for (uint d = tid; d < p.D; d += 128u) sm_q[d] = float(q[qbase + d]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float q_reg[8], acc[8];
+  for (uint r = 0u; r < 8u; ++r) {
+    uint d = lane + r * 32u;
+    q_reg[r] = (d < p.D) ? sm_q[d] : 0.0f;
+    acc[r] = 0.0f;
+  }
+  float sg_m = -1e30f, sg_l = 0.0f;
+  const ulong fb_base = (ulong(b) * p.H_q + hq) * p.K_ctx;
+  for (uint j = sg; j < p.K_ctx; j += 4u) {
+    const ulong cj_off = ulong(b) * p.K_ctx + j;
+    if (ctx_valid[cj_off] == 0) continue;
+    int ci = ctx_idx[cj_off];
+    if (ci < 0 || uint(ci) >= p.C) continue;
+    const ulong cbase = (ulong(ci) * p.H_kv + hkv) * p.D;
+    float bias = has_fb ? draft_load_fb(far_bias_raw, fb_base + j, fb_f32) : 0.0f;
+    draft_gqa_fwd_step(q_reg, ctx_k + cbase, ctx_v + cbase, p.D, lane, p.scale, bias, sg_m, sg_l, acc);
+  }
+  for (uint dk = sg; dk < p.blk; dk += 4u) {
+    if (!draft_key_allowed(s, dk, mask_mode, sub_blk)) continue;
+    const ulong dbase = (ulong(b * p.blk + dk) * p.H_kv + hkv) * p.D;
+    draft_gqa_fwd_step(q_reg, k_draft + dbase, v_draft + dbase, p.D, lane, p.scale, 0.0f, sg_m, sg_l, acc);
+  }
+  if (lane == 0u) { sm_m[sg] = sg_m; sm_l[sg] = sg_l; }
+  for (uint r = 0u; r < 8u; ++r) {
+    uint d = lane + r * 32u;
+    if (d < p.D) sm_o[sg * 256u + d] = acc[r];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float g_m = -1e30f, sw[4], g_l = 0.0f;
+  for (uint u = 0u; u < 4u; ++u) if (sm_l[u] > 0.0f) g_m = max(g_m, sm_m[u]);
+  for (uint u = 0u; u < 4u; ++u) {
+    sw[u] = (sm_l[u] > 0.0f) ? exp(sm_m[u] - g_m) : 0.0f;
+    g_l += sm_l[u] * sw[u];
+  }
+  const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+  for (uint d = tid; d < p.D; d += 128u) {
+    float v = 0.0f;
+    for (uint u = 0u; u < 4u; ++u) v = fma(sw[u], sm_o[u * 256u + d], v);
+    out[qbase + d] = bfloat(v * inv_l);
+  }
+  if (tid == 0u) lse_out[ulong(q_row) * p.H_q + hq] = (g_l > 0.0f) ? (g_m + log(g_l)) : -1e30f;
+}
+
+[[kernel]] void mg_draft_gather_gqa_bwd_q(
+    const device bfloat* d_out [[buffer(0)]], const device bfloat* q [[buffer(1)]],
+    const device bfloat* out [[buffer(2)]], const device float* lse [[buffer(3)]],
+    const device bfloat* ctx_k [[buffer(4)]], const device bfloat* ctx_v [[buffer(5)]],
+    const device bfloat* k_draft [[buffer(6)]], const device bfloat* v_draft [[buffer(7)]],
+    const device int* ctx_idx [[buffer(8)]], const device int* ctx_valid [[buffer(9)]],
+    const device uchar* far_bias_raw [[buffer(10)]], device bfloat* d_q_out [[buffer(11)]],
+    constant MgDraftGatherGqaDesc& p [[buffer(12)]],
+    uint tid [[thread_index_in_threadgroup]], uint3 tg_pos [[threadgroup_position_in_grid]]) {
+  const uint q_idx = tg_pos.x;
+  if (q_idx >= p.nb * p.blk * p.H_q) return;
+  const uint hq = q_idx % p.H_q, q_row = q_idx / p.H_q, b = q_row / p.blk, s = q_row % p.blk;
+  const uint hkv = hq / (p.H_q / p.H_kv), mask_mode = p.flags & 3u;
+  const bool has_fb = (p.flags & 4u) != 0u, fb_f32 = (p.flags & 8u) != 0u;
+  const uint sub_blk = max(p.sub_block_size, 1u), sg = tid >> 5u, lane = tid & 31u;
+  threadgroup float sm_q[256], sm_do[256], sm_red[4], sm_dq[4 * 256];
+  const ulong qbase = (ulong(q_row) * p.H_q + hq) * p.D;
+  float local_D = 0.0f;
+  for (uint d = tid; d < p.D; d += 128u) {
+    float dov = float(d_out[qbase + d]);
+    sm_q[d] = float(q[qbase + d]);
+    sm_do[d] = dov;
+    local_D = fma(dov, float(out[qbase + d]), local_D);
+  }
+  local_D = simd_sum(local_D);
+  if (lane == 0u) sm_red[sg] = local_D;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float D_sh = sm_red[0] + sm_red[1] + sm_red[2] + sm_red[3];
+  const float q_lse = lse[ulong(q_row) * p.H_q + hq];
+  float q_reg[8], do_reg[8], dq_acc[8];
+  for (uint r = 0u; r < 8u; ++r) {
+    uint d = lane + r * 32u;
+    q_reg[r] = (d < p.D) ? sm_q[d] : 0.0f;
+    do_reg[r] = (d < p.D) ? sm_do[d] : 0.0f;
+    dq_acc[r] = 0.0f;
+  }
+  const ulong fb_base = (ulong(b) * p.H_q + hq) * p.K_ctx;
+  for (uint j = sg; j < p.K_ctx; j += 4u) {
+    const ulong cj_off = ulong(b) * p.K_ctx + j;
+    if (ctx_valid[cj_off] == 0) continue;
+    int ci = ctx_idx[cj_off];
+    if (ci < 0 || uint(ci) >= p.C) continue;
+    const ulong cbase = (ulong(ci) * p.H_kv + hkv) * p.D;
+    float bias = has_fb ? draft_load_fb(far_bias_raw, fb_base + j, fb_f32) : 0.0f;
+    draft_gqa_bwd_q_step(q_reg, do_reg, ctx_k + cbase, ctx_v + cbase, p.D, lane, p.scale, bias, q_lse, D_sh, dq_acc);
+  }
+  for (uint dk = sg; dk < p.blk; dk += 4u) {
+    if (!draft_key_allowed(s, dk, mask_mode, sub_blk)) continue;
+    const ulong dbase = (ulong(b * p.blk + dk) * p.H_kv + hkv) * p.D;
+    draft_gqa_bwd_q_step(q_reg, do_reg, k_draft + dbase, v_draft + dbase, p.D, lane, p.scale, 0.0f, q_lse, D_sh, dq_acc);
+  }
+  draft_reduce4_store_bf16(sm_dq, dq_acc, d_q_out + qbase, p.D, tid, sg, lane);
+}
+
+[[kernel]] void mg_draft_gather_gqa_bwd_draft_kv(
+    const device bfloat* d_out [[buffer(0)]], const device bfloat* q [[buffer(1)]],
+    const device bfloat* out [[buffer(2)]], const device float* lse [[buffer(3)]],
+    const device bfloat* k_draft [[buffer(4)]], const device bfloat* v_draft [[buffer(5)]],
+    device bfloat* d_k_draft [[buffer(6)]], device bfloat* d_v_draft [[buffer(7)]],
+    constant MgDraftGatherGqaDesc& p [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]], uint3 tg_pos [[threadgroup_position_in_grid]]) {
+  const uint k_idx = tg_pos.x;
+  if (k_idx >= p.nb * p.blk * p.H_kv) return;
+  const uint hkv = k_idx % p.H_kv, k_row = k_idx / p.H_kv, b = k_row / p.blk, dk = k_row % p.blk;
+  const uint gqa = p.H_q / p.H_kv, mask_mode = p.flags & 3u;
+  const uint sub_blk = max(p.sub_block_size, 1u), sg = tid >> 5u, lane = tid & 31u;
+  threadgroup float sm_k[256], sm_v[256], sm_buf[4 * 256];
+  const ulong kbase = (ulong(k_row) * p.H_kv + hkv) * p.D;
+  for (uint d = tid; d < p.D; d += 128u) {
+    sm_k[d] = float(k_draft[kbase + d]);
+    sm_v[d] = float(v_draft[kbase + d]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float k_reg[8], v_reg[8], dk_acc[8], dv_acc[8];
+  for (uint r = 0u; r < 8u; ++r) {
+    uint d = lane + r * 32u;
+    k_reg[r] = (d < p.D) ? sm_k[d] : 0.0f;
+    v_reg[r] = (d < p.D) ? sm_v[d] : 0.0f;
+    dk_acc[r] = 0.0f; dv_acc[r] = 0.0f;
+  }
+  for (uint idx = sg; idx < p.blk * gqa; idx += 4u) {
+    const uint s = idx / gqa;
+    if (!draft_key_allowed(s, dk, mask_mode, sub_blk)) continue;
+    const uint hq = hkv * gqa + (idx % gqa);
+    draft_gqa_bwd_kv_step<true>(
+        d_out, q, out, lse, ulong(b * p.blk + s) * p.H_q + hq,
+        p.D, lane, p.scale, 0.0f, k_reg, v_reg, dk_acc, dv_acc);
+  }
+  draft_reduce4_store_bf16(sm_buf, dk_acc, d_k_draft + kbase, p.D, tid, sg, lane);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  draft_reduce4_store_bf16(sm_buf, dv_acc, d_v_draft + kbase, p.D, tid, sg, lane);
+}
+
+[[kernel]] void mg_draft_gather_gqa_bwd_far_bias(
+    const device bfloat* d_out [[buffer(0)]], const device bfloat* q [[buffer(1)]],
+    const device bfloat* out [[buffer(2)]], const device float* lse [[buffer(3)]],
+    const device bfloat* ctx_k [[buffer(4)]], const device bfloat* ctx_v [[buffer(5)]],
+    const device int* ctx_idx [[buffer(6)]], const device int* ctx_valid [[buffer(7)]],
+    const device uchar* far_bias_raw [[buffer(8)]], device uchar* d_fb_raw [[buffer(9)]],
+    constant MgDraftGatherGqaDesc& p [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]], uint3 tg_pos [[threadgroup_position_in_grid]]) {
+  const uint sg = tid >> 5u, lane = tid & 31u, flat = tg_pos.x * 4u + sg;
+  if (flat >= p.nb * p.H_q * p.K_ctx) return;
+  const uint j = flat % p.K_ctx, bh = flat / p.K_ctx, hq = bh % p.H_q, b = bh / p.H_q;
+  const uint hkv = hq / (p.H_q / p.H_kv);
+  const bool fb_f32 = (p.flags & 8u) != 0u;
+  const ulong cj_off = ulong(b) * p.K_ctx + j;
+  float d_fb_sum = 0.0f;
+  int valid = ctx_valid[cj_off], ci = ctx_idx[cj_off];
+  if (valid != 0 && ci >= 0 && uint(ci) < p.C) {
+    const float fb = draft_load_fb(far_bias_raw, flat, fb_f32);
+    const ulong cbase = (ulong(ci) * p.H_kv + hkv) * p.D;
+    float k_reg[8], v_reg[8], unused[8] = {0.0f};
+    for (uint r = 0u; r < 8u; ++r) {
+      uint d = lane + r * 32u;
+      k_reg[r] = (d < p.D) ? float(ctx_k[cbase + d]) : 0.0f;
+      v_reg[r] = (d < p.D) ? float(ctx_v[cbase + d]) : 0.0f;
+    }
+    for (uint s = 0u; s < p.blk; ++s) {
+      float ds = draft_gqa_bwd_kv_step<false>(
+          d_out, q, out, lse, ulong(b * p.blk + s) * p.H_q + hq,
+          p.D, lane, p.scale, fb, k_reg, v_reg, unused, unused);
+      if (lane == 0u) d_fb_sum += ds;
+    }
+  }
+  if (lane == 0u) {
+    if (fb_f32) reinterpret_cast<device float*>(d_fb_raw)[flat] = d_fb_sum;
+    else reinterpret_cast<device bfloat*>(d_fb_raw)[flat] = bfloat(d_fb_sum);
+  }
+}
+
+[[kernel]] void mg_draft_gather_gqa_bwd_ctx_scatter(
+    const device bfloat* d_out [[buffer(0)]], const device bfloat* q [[buffer(1)]],
+    const device bfloat* out [[buffer(2)]], const device float* lse [[buffer(3)]],
+    const device bfloat* ctx_k [[buffer(4)]], const device bfloat* ctx_v [[buffer(5)]],
+    const device int* ctx_idx [[buffer(6)]], const device int* ctx_valid [[buffer(7)]],
+    const device uchar* far_bias_raw [[buffer(8)]],
+    device atomic_float* d_ctx_k_f32 [[buffer(9)]], device atomic_float* d_ctx_v_f32 [[buffer(10)]],
+    constant MgDraftGatherGqaDesc& p [[buffer(11)]],
+    uint tid [[thread_index_in_threadgroup]], uint3 tg_pos [[threadgroup_position_in_grid]]) {
+  const uint sg = tid >> 5u, lane = tid & 31u, flat = tg_pos.x * 4u + sg;
+  if (flat >= p.nb * p.K_ctx * p.H_kv) return;
+  const uint hkv = flat % p.H_kv, bj = flat / p.H_kv, j = bj % p.K_ctx, b = bj / p.K_ctx;
+  const uint gqa = p.H_q / p.H_kv;
+  const bool has_fb = (p.flags & 4u) != 0u, fb_f32 = (p.flags & 8u) != 0u;
+  const ulong cj_off = ulong(b) * p.K_ctx + j;
+  if (ctx_valid[cj_off] == 0) return;
+  int ci = ctx_idx[cj_off];
+  if (ci < 0 || uint(ci) >= p.C) return;
+  const ulong cbase = (ulong(ci) * p.H_kv + hkv) * p.D;
+  float k_reg[8], v_reg[8], dk_acc[8], dv_acc[8];
+  for (uint r = 0u; r < 8u; ++r) {
+    uint d = lane + r * 32u;
+    k_reg[r] = (d < p.D) ? float(ctx_k[cbase + d]) : 0.0f;
+    v_reg[r] = (d < p.D) ? float(ctx_v[cbase + d]) : 0.0f;
+    dk_acc[r] = 0.0f; dv_acc[r] = 0.0f;
+  }
+  for (uint s = 0u; s < p.blk; ++s) {
+    for (uint g = 0u; g < gqa; ++g) {
+      const uint hq = hkv * gqa + g;
+      float bias = has_fb ? draft_load_fb(far_bias_raw, (ulong(b) * p.H_q + hq) * p.K_ctx + j, fb_f32) : 0.0f;
+      draft_gqa_bwd_kv_step<true>(
+          d_out, q, out, lse, ulong(b * p.blk + s) * p.H_q + hq,
+          p.D, lane, p.scale, bias, k_reg, v_reg, dk_acc, dv_acc);
+    }
+  }
+  for (uint r = 0u; r < 8u; ++r) {
+    uint d = lane + r * 32u;
+    if (d < p.D) {
+      if (dk_acc[r] != 0.0f) atomic_fetch_add_explicit(&d_ctx_k_f32[cbase + d], dk_acc[r], memory_order_relaxed);
+      if (dv_acc[r] != 0.0f) atomic_fetch_add_explicit(&d_ctx_v_f32[cbase + d], dv_acc[r], memory_order_relaxed);
+    }
+  }
+}
+
+[[kernel]] void mg_draft_f32_to_bf16_pair(
+    const device float* src0 [[buffer(0)]], const device float* src1 [[buffer(1)]],
+    device bfloat* dst0 [[buffer(2)]], device bfloat* dst1 [[buffer(3)]],
+    constant uint& n [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+  if (gid >= n) return;
+  dst0[gid] = bfloat(src0[gid]);
+  dst1[gid] = bfloat(src1[gid]);
+}
+
+[[kernel]] void mg_draft_lm_head_topk_ce_bwd(
+    const device bfloat* hidden [[buffer(0)]], const device bfloat* weight [[buffer(1)]],
+    const device int* topk_ids [[buffer(2)]], const device uchar* topk_probs_r [[buffer(3)]],
+    const device float* row_weights [[buffer(4)]], device float* tok_ce_out [[buffer(5)]],
+    device bfloat* d_hidden_out [[buffer(6)]], constant MgLmHeadTopkCeDesc& p [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]], uint3 tg_pos [[threadgroup_position_in_grid]]) {
+  const uint r = tg_pos.x;
+  if (r >= p.N) return;
+  const uint sg = tid >> 5u, lane = tid & 31u;
+  const bool accum = (p.flags & 1u) != 0u, probs_bf16 = (p.flags & 2u) != 0u;
+  const float rw = row_weights[r];
+  const ulong hbase = ulong(r) * p.D;
+  if (rw == 0.0f) {
+    if (tid == 0u) tok_ce_out[r] = 0.0f;
+    if (!accum) for (uint d = tid; d < p.D; d += 256u) d_hidden_out[hbase + d] = bfloat(0.0f);
+    return;
+  }
+  threadgroup bfloat sm_h[4096];
+  threadgroup float sm_dh[4096], sm_tp[128], sm_red[24], sm_dr[8];
+  threadgroup int sm_tid[128];
+  threadgroup uint sm_v[8];
+  const bool cache_h = (p.D <= 4096u), cache_tk = (p.K_top <= 128u);
+  if (cache_h) for (uint d = tid; d < p.D; d += 256u) sm_h[d] = hidden[hbase + d];
+  const ulong tk_base = ulong(r) * p.K_top;
+  if (cache_tk) {
+    for (uint j = tid; j < p.K_top; j += 256u) {
+      int idv = topk_ids[tk_base + j];
+      bool ok = (idv >= 0 && uint(idv) < p.V);
+      sm_tid[j] = ok ? idv : -1;
+      sm_tp[j] = ok ? draft_load_fb(topk_probs_r, tk_base + j, !probs_bf16) : 0.0f;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float p_sum = 0.0f;
+  if (cache_tk) {
+    for (uint j = 0u; j < p.K_top; ++j) p_sum += sm_tp[j];
+  } else {
+    for (uint j = 0u; j < p.K_top; ++j) {
+      int idv = topk_ids[tk_base + j];
+      if (idv >= 0 && uint(idv) < p.V) p_sum += draft_load_fb(topk_probs_r, tk_base + j, !probs_bf16);
+    }
+  }
+  float local_max = -1e30f, local_sum = 0.0f, local_tdot = 0.0f;
+  for (uint v = sg; v < p.V; v += 8u) {
+    float raw_lg = draft_lm_dot(cache_h, sm_h, hidden + hbase, weight + ulong(v) * p.D, p.D, lane);
+    if (lane == 0u) {
+      float lg = (p.softcap > 0.0f) ? (p.softcap * draft_tanh_safe(raw_lg / p.softcap)) : raw_lg;
+      float mn = (local_sum == 0.0f) ? lg : max(local_max, lg);
+      local_sum = (local_sum == 0.0f) ? 1.0f : (local_sum * exp(local_max - mn) + exp(lg - mn));
+      local_max = mn;
+      float pm = draft_topk_match(cache_tk, sm_tid, sm_tp, topk_ids, topk_probs_r, tk_base, probs_bf16, p.K_top, int(v));
+      if (pm != 0.0f) local_tdot = fma(pm, lg, local_tdot);
+    }
+  }
+  if (lane == 0u) { sm_red[sg] = local_max; sm_red[8u + sg] = local_sum; sm_red[16u + sg] = local_tdot; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float g_max = -1e30f, g_sum = 0.0f, g_tdot = 0.0f;
+  for (uint u = 0u; u < 8u; ++u) if (sm_red[8u + u] > 0.0f) g_max = max(g_max, sm_red[u]);
+  for (uint u = 0u; u < 8u; ++u) {
+    if (sm_red[8u + u] > 0.0f) g_sum += sm_red[8u + u] * exp(sm_red[u] - g_max);
+    g_tdot += sm_red[16u + u];
+  }
+  const float lse = g_max + log(max(g_sum, 1e-30f));
+  if (tid == 0u) tok_ce_out[r] = rw * (p_sum * lse - g_tdot);
+  const uint n_chunks = (p.V + 7u) / 8u;
+  for (uint d0 = 0u; d0 < p.D; d0 += 4096u) {
+    const uint d_len = min(4096u, p.D - d0);
+    for (uint dl = tid; dl < d_len; dl += 256u) {
+      sm_dh[dl] = accum ? float(d_hidden_out[hbase + d0 + dl]) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint ch = 0u; ch < n_chunks; ++ch) {
+      uint v = ch * 8u + sg;
+      float d_raw = 0.0f;
+      if (v < p.V) {
+        float raw_lg = draft_lm_dot(cache_h, sm_h, hidden + hbase, weight + ulong(v) * p.D, p.D, lane);
+        if (lane == 0u) {
+          float tv = (p.softcap > 0.0f) ? draft_tanh_safe(raw_lg / p.softcap) : 0.0f;
+          float lg = (p.softcap > 0.0f) ? (p.softcap * tv) : raw_lg;
+          float pm = draft_topk_match(cache_tk, sm_tid, sm_tp, topk_ids, topk_probs_r, tk_base, probs_bf16, p.K_top, int(v));
+          float d_lg = rw * (p_sum * exp(lg - lse) - pm);
+          d_raw = d_lg * ((p.softcap > 0.0f) ? (1.0f - tv * tv) : 1.0f);
+        }
+      }
+      if (lane == 0u) { sm_v[sg] = v; sm_dr[sg] = d_raw; }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint k = 0u; k < 8u; ++k) {
+        float dr = sm_dr[k];
+        uint vk = sm_v[k];
+        if (vk < p.V && dr != 0.0f) {
+          const device bfloat* wk = weight + ulong(vk) * p.D + d0;
+          for (uint dl = tid; dl < d_len; dl += 256u) sm_dh[dl] = fma(dr, float(wk[dl]), sm_dh[dl]);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint dl = tid; dl < d_len; dl += 256u) d_hidden_out[hbase + d0 + dl] = bfloat(sm_dh[dl]);
+    if (!cache_h) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+[[kernel]] void mg_draft_opt_adamw_bf16(
+    device bfloat* param [[buffer(0)]], const device uchar* grad_raw [[buffer(1)]],
+    device float* m_f32 [[buffer(2)]], device float* v_f32 [[buffer(3)]],
+    const device float* opt_scalars [[buffer(4)]], constant MgOptAdamwDesc& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]) {
+  const uint base = gid * 4u;
+  if (base >= p.n_elems) return;
+  const float lr = opt_scalars[0], bc1 = opt_scalars[1], bc2 = opt_scalars[2], gsc = opt_scalars[3];
+  const float b1 = p.beta1, b2 = p.beta2, ob1 = 1.0f - b1, ob2 = 1.0f - b2;
+  const float dec = 1.0f - lr * p.weight_decay, eps = p.eps;
+  const bool grad_bf16 = (p.flags & 1u) != 0u, unaligned = (p.flags & 2u) != 0u;
+  if (!unaligned && (base + 4u <= p.n_elems)) {
+    device vec<bfloat, 4>* p4 = reinterpret_cast<device vec<bfloat, 4>*>(param + base);
+    device float4* m4 = reinterpret_cast<device float4*>(m_f32 + base);
+    device float4* v4 = reinterpret_cast<device float4*>(v_f32 + base);
+    float4 gv = grad_bf16
+        ? float4(*reinterpret_cast<const device vec<bfloat, 4>*>(reinterpret_cast<const device bfloat*>(grad_raw) + base)) * gsc
+        : (*reinterpret_cast<const device float4*>(reinterpret_cast<const device float*>(grad_raw) + base)) * gsc;
+    float4 mv = *m4, vv = *v4;
+    *p4 = vec<bfloat, 4>(draft_adamw_update(float4(*p4), gv, mv, vv, b1, b2, ob1, ob2, bc1, bc2, lr, dec, eps));
+    *m4 = mv;
+    *v4 = vv;
+  } else {
+    const uint end = min(base + 4u, p.n_elems);
+    for (uint i = base; i < end; ++i) {
+      float gv = draft_load_fb(grad_raw, i, !grad_bf16) * gsc;
+      float mv = m_f32[i], vv = v_f32[i];
+      param[i] = bfloat(draft_adamw_update(float(param[i]), gv, mv, vv, b1, b2, ob1, ob2, bc1, bc2, lr, dec, eps));
+      m_f32[i] = mv;
+      v_f32[i] = vv;
+    }
+  }
+}
 )MSL";
   s += launch_instantiations();
   return s;
+}
+
+struct MgDraftGatherGqaDesc {
+  uint32_t nb, blk, H_q, H_kv, D, K_ctx, C, flags, sub_block_size;
+  float scale;
+};
+struct MgLmHeadTopkCeDesc {
+  uint32_t N, D, V, K_top, flags;
+  float softcap;
+};
+struct MgOptAdamwDesc {
+  uint32_t n_elems, flags;
+  float beta1, beta2, eps, weight_decay;
+};
+static inline MgDraftGatherGqaDesc make_draft_gqa_desc(const mesh_graph_op &op, int fb_in_idx) {
+  MgDraftGatherGqaDesc p{};
+  p.nb = op.u[0]; p.blk = op.u[1]; p.H_q = op.u[2]; p.H_kv = op.u[3];
+  p.D = op.u[4]; p.K_ctx = op.u[5]; p.C = op.u[6];
+  const bool has_fb = (fb_in_idx >= 0 && op.in[fb_in_idx] >= 0 && p.K_ctx > 0u);
+  p.flags = (op.u[7] & 3u) | (has_fb ? 4u : 0u) | (op.u[7] & 8u);
+  p.sub_block_size = std::max<uint32_t>(1u, (op.u[7] >> 8u) & 0xFFu);
+  p.scale = (op.f[0] > 0.0f) ? op.f[0] : (1.0f / sqrtf(static_cast<float>(p.D)));
+  return p;
 }
 
 std::string build_gemm_msl() {
@@ -4184,7 +4746,6 @@ struct mesh_graph {
   id<MTLLibrary> lib_wcodec = nil;
   id<MTLLibrary> lib_kvcodec = nil;
   id<MTLLibrary> lib_i2_bwd = nil;
-  id<MTLLibrary> lib_draft = nil;
   id<MTLLibrary> lib_air = nil;
   std::unordered_map<std::string, id<MTLComputePipelineState>> psos;
   std::unordered_map<std::string, id<MTLComputePipelineState>> air_psos;
@@ -4282,7 +4843,6 @@ struct SharedMetalCtx {
   id<MTLLibrary> lib_wcodec = nil;
   id<MTLLibrary> lib_kvcodec = nil;
   id<MTLLibrary> lib_i2_bwd = nil;
-  id<MTLLibrary> lib_draft = nil;
   id<MTLLibrary> lib_air = nil;
   std::unordered_map<std::string, id<MTLComputePipelineState>> psos;
   std::unordered_map<std::string, id<MTLComputePipelineState>> air_psos;
@@ -4347,7 +4907,7 @@ static void bind_shared_transient(mesh_graph *g) {
 static bool init_shared_metal(SharedMetalCtx &sc) {
   std::lock_guard<std::mutex> lk(sc.mu);
   if (sc.dev && sc.q && sc.lib_core && sc.lib_gemm && sc.lib_simdt && sc.lib_simdt_bwd && sc.lib_opt &&
-      sc.lib_graphflow && sc.lib_wcodec && sc.lib_kvcodec && sc.lib_i2_bwd && sc.lib_draft) return true;
+      sc.lib_graphflow && sc.lib_wcodec && sc.lib_kvcodec && sc.lib_i2_bwd) return true;
   sc.dev = MTLCreateSystemDefaultDevice();
   if (!sc.dev) {
     fprintf(stderr, "mesh-graph: no Metal device available\n");
@@ -4411,12 +4971,6 @@ static bool init_shared_metal(SharedMetalCtx &sc) {
   sc.lib_i2_bwd = [sc.dev newLibraryWithSource:src_i2b options:opts error:&err];
   if (!sc.lib_i2_bwd) {
     fprintf(stderr, "mesh-graph: inkling2_bwd MSL compile error: %s\n", err.localizedDescription.UTF8String);
-    return false;
-  }
-  NSString *src_draft = [NSString stringWithUTF8String:mesh_draft_kernels::build_draft_kernels_msl().c_str()];
-  sc.lib_draft = [sc.dev newLibraryWithSource:src_draft options:opts error:&err];
-  if (!sc.lib_draft) {
-    fprintf(stderr, "mesh-graph: draft_kernels MSL compile error: %s\n", err.localizedDescription.UTF8String);
     return false;
   }
   const char *air_path = getenv("MESH_AIR_METALLIB");
@@ -7191,12 +7745,12 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBytes:params length:sizeof(params) atIndex:4];
           [enc dispatchThreadgroups:MTLSizeMake(tm * tn, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * ks, 1, 1)];
         } else {
-          mesh_draft_kernels::MgLinearDwGenericDesc gd{op.u[0], op.u[1], op.u[2], op.u[3]};
-          [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_linear_dw_generic")];
+          const uint32_t gd[4] = {op.u[0], op.u[1], op.u[2], op.u[3]};
+          [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_draft_linear_dw_generic")];
           [enc setBuffer:bdy.mtl offset:bdy.off atIndex:0];
           [enc setBuffer:bx.mtl  offset:bx.off  atIndex:1];
           [enc setBuffer:bdw.mtl offset:bdw.off atIndex:2];
-          [enc setBytes:&gd length:sizeof(gd) atIndex:3];
+          [enc setBytes:gd length:sizeof(gd) atIndex:3];
           [enc dispatchThreads:MTLSizeMake(op.u[1], op.u[0], 1)
               threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(op.u[1], 64u), 1, 1)];
         }
@@ -10920,16 +11474,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &bfb = (op.in[7] >= 0 ? g->bufs[op.in[7]] : bq);
         const BufSlot &bo  = g->bufs[op.out[0]];
         const BufSlot &bls = g->bufs[op.out[1]];
-        mesh_draft_kernels::MgDraftGatherGqaDesc p{};
-        p.nb = op.u[0]; p.blk = op.u[1]; p.H_q = op.u[2]; p.H_kv = op.u[3];
-        p.D = op.u[4]; p.K_ctx = op.u[5]; p.C = op.u[6];
-        const uint32_t mask_mode = op.u[7] & 3u;
-        const uint32_t has_fb = (op.in[7] >= 0 && p.K_ctx > 0u) ? 4u : 0u;
-        const uint32_t fb_f32 = ((op.u[7] & 8u) != 0u) ? 8u : 0u;
-        p.flags = mask_mode | has_fb | fb_f32;
-        p.sub_block_size = std::max<uint32_t>(1u, (op.u[7] >> 8u) & 0xFFu);
-        p.scale = (op.f[0] > 0.0f) ? op.f[0] : (1.0f / sqrtf(static_cast<float>(p.D)));
-        [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_gather_gqa_fwd")];
+        const MgDraftGatherGqaDesc p = make_draft_gqa_desc(op, 7);
+        [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_draft_gather_gqa_fwd")];
         [enc setBuffer:bq.mtl  offset:bq.off  atIndex:0];
         [enc setBuffer:bck.mtl offset:bck.off atIndex:1];
         [enc setBuffer:bcv.mtl offset:bcv.off atIndex:2];
@@ -10959,18 +11505,11 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &bdq  = g->bufs[op.out[0]];
         const BufSlot &bdkd = g->bufs[op.out[1]];
         const BufSlot &bdvd = g->bufs[op.out[2]];
-        mesh_draft_kernels::MgDraftGatherGqaDesc p{};
-        p.nb = op.u[0]; p.blk = op.u[1]; p.H_q = op.u[2]; p.H_kv = op.u[3];
-        p.D = op.u[4]; p.K_ctx = op.u[5]; p.C = op.u[6];
-        const uint32_t mask_mode = op.u[7] & 3u;
-        const bool has_fb = (op.in[10] >= 0 && p.K_ctx > 0u);
-        const uint32_t fb_f32 = ((op.u[7] & 8u) != 0u) ? 8u : 0u;
-        p.flags = mask_mode | (has_fb ? 4u : 0u) | fb_f32;
-        p.sub_block_size = std::max<uint32_t>(1u, (op.u[7] >> 8u) & 0xFFu);
-        p.scale = (op.f[0] > 0.0f) ? op.f[0] : (1.0f / sqrtf(static_cast<float>(p.D)));
+        const MgDraftGatherGqaDesc p = make_draft_gqa_desc(op, 10);
+        const bool has_fb = (p.flags & 4u) != 0u;
 
         // Stage 1: atomic-free d_q
-        [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_gather_gqa_bwd_q")];
+        [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_draft_gather_gqa_bwd_q")];
         [enc setBuffer:bdo.mtl offset:bdo.off atIndex:0];
         [enc setBuffer:bq.mtl  offset:bq.off  atIndex:1];
         [enc setBuffer:bo.mtl  offset:bo.off  atIndex:2];
@@ -10987,7 +11526,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         [enc dispatchThreadgroups:MTLSizeMake(p.nb * p.blk * p.H_q, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         // Stage 2: atomic-free d_k_draft, d_v_draft (concurrent with Stage 1!)
-        [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_gather_gqa_bwd_draft_kv")];
+        [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_draft_gather_gqa_bwd_draft_kv")];
         [enc setBuffer:bdo.mtl  offset:bdo.off  atIndex:0];
         [enc setBuffer:bq.mtl   offset:bq.off   atIndex:1];
         [enc setBuffer:bo.mtl   offset:bo.off   atIndex:2];
@@ -11003,7 +11542,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         if (has_fb && op.out[3] >= 0) {
           const BufSlot &bdfb = g->bufs[op.out[3]];
           const uint32_t total_fb = p.nb * p.H_q * p.K_ctx;
-          [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_gather_gqa_bwd_far_bias")];
+          [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_draft_gather_gqa_bwd_far_bias")];
           [enc setBuffer:bdo.mtl  offset:bdo.off  atIndex:0];
           [enc setBuffer:bq.mtl   offset:bq.off   atIndex:1];
           [enc setBuffer:bo.mtl   offset:bo.off   atIndex:2];
@@ -11027,11 +11566,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &brw = g->bufs[op.in[4]];
         const BufSlot &bce = g->bufs[op.out[0]];
         const BufSlot &bdh = g->bufs[op.out[1]];
-        mesh_draft_kernels::MgLmHeadTopkCeDesc d{};
-        d.N = op.u[0]; d.D = op.u[1]; d.V = op.u[2]; d.K_top = op.u[3];
-        d.flags = op.u[4];
-        d.softcap = op.f[0];
-        [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_lm_head_topk_ce_bwd")];
+        MgLmHeadTopkCeDesc d{op.u[0], op.u[1], op.u[2], op.u[3], op.u[4], op.f[0]};
+        [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_draft_lm_head_topk_ce_bwd")];
         [enc setBuffer:bh.mtl  offset:bh.off  atIndex:0];
         [enc setBuffer:bw.mtl  offset:bw.off  atIndex:1];
         [enc setBuffer:bid.mtl offset:bid.off atIndex:2];
@@ -11055,15 +11591,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &bfb  = (op.in[8] >= 0 ? g->bufs[op.in[8]] : bq);
         const BufSlot &bdck = g->bufs[op.out[0]];
         const BufSlot &bdcv = g->bufs[op.out[1]];
-        mesh_draft_kernels::MgDraftGatherGqaDesc p{};
-        p.nb = op.u[0]; p.blk = op.u[1]; p.H_q = op.u[2]; p.H_kv = op.u[3];
-        p.D = op.u[4]; p.K_ctx = op.u[5]; p.C = op.u[6];
-        const uint32_t mask_mode = op.u[7] & 3u;
-        const bool has_fb = (op.in[8] >= 0 && p.K_ctx > 0u);
-        const uint32_t fb_f32 = ((op.u[7] & 8u) != 0u) ? 8u : 0u;
-        p.flags = mask_mode | (has_fb ? 4u : 0u) | fb_f32;
-        p.sub_block_size = std::max<uint32_t>(1u, (op.u[7] >> 8u) & 0xFFu);
-        p.scale = (op.f[0] > 0.0f) ? op.f[0] : (1.0f / sqrtf(static_cast<float>(p.D)));
+        const MgDraftGatherGqaDesc p = make_draft_gqa_desc(op, 8);
 
         const uint32_t n_ctx = p.C * p.H_kv * p.D;
         if (n_ctx == 0u) break;
@@ -11086,7 +11614,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         // Stage 2: scatter-accumulate exact FP32 d_ctx_k, d_ctx_v
         const uint32_t total_ctx_work = p.nb * p.K_ctx * p.H_kv;
         if (total_ctx_work > 0u) {
-          [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_gather_gqa_bwd_ctx_scatter")];
+          [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_draft_gather_gqa_bwd_ctx_scatter")];
           [enc setBuffer:bdo.mtl offset:bdo.off atIndex:0];
           [enc setBuffer:bq.mtl  offset:bq.off  atIndex:1];
           [enc setBuffer:bo.mtl  offset:bo.off  atIndex:2];
@@ -11104,7 +11632,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         }
 
         // Stage 3: cast FP32 accumulators -> BF16 SSA outputs
-        [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_f32_to_bf16_pair")];
+        [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_draft_f32_to_bf16_pair")];
         [enc setBuffer:scr_mtl  offset:scr_base atIndex:0];
         [enc setBuffer:scr_mtl  offset:(scr_base + half_bytes) atIndex:1];
         [enc setBuffer:bdck.mtl offset:bdck.off atIndex:2];
@@ -11120,18 +11648,12 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &bm  = g->bufs[op.in[2]];
         const BufSlot &bv  = g->bufs[op.in[3]];
         const BufSlot &bsc = g->bufs[op.in[4]];
-        mesh_draft_kernels::MgOptAdamwDesc d{};
-        d.n_elems = op.u[0];
         const uint32_t grad_bf16 = (op.u[2] == MG_DTYPE_BF16) ? 1u : 0u;
         const uint32_t unaligned = (((bp.off | bg.off | bm.off | bv.off) & 15u) != 0u) ? 2u : 0u;
-        d.flags = grad_bf16 | unaligned;
-        d.beta1 = op.f[0];
-        d.beta2 = op.f[1];
-        d.eps = op.f[2];
-        d.weight_decay = op.f[3];
+        MgOptAdamwDesc d{op.u[0], grad_bf16 | unaligned, op.f[0], op.f[1], op.f[2], op.f[3]};
         const uint32_t n_threads = (d.n_elems + 3u) / 4u;
         if (n_threads > 0u) {
-          [enc setComputePipelineState:get_pso(g, g->lib_draft, "mg_draft_opt_adamw_bf16")];
+          [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_draft_opt_adamw_bf16")];
           [enc setBuffer:bp.mtl  offset:bp.off  atIndex:0];
           [enc setBuffer:bg.mtl  offset:bg.off  atIndex:1];
           [enc setBuffer:bm.mtl  offset:bm.off  atIndex:2];
@@ -13165,7 +13687,6 @@ mesh_graph_t *mesh_graph_create(int world_size, int rank, const char *comm_id, i
     g->lib_wcodec = sc.lib_wcodec;
     g->lib_kvcodec = sc.lib_kvcodec;
     g->lib_i2_bwd = sc.lib_i2_bwd;
-    g->lib_draft = sc.lib_draft;
     g->lib_air = sc.lib_air;
 
     if (mesh_attach(&g->ctx) == 0) {

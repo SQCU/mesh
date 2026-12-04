@@ -3762,7 +3762,7 @@ def emit_codec_ptx(
                     ib_base = buf_regs[op.sparse_idx_buf]
                     vb_base = buf_regs[op.sparse_val_buf]
                     body.append(f"    // Metal 4 FC_SPARSE_OUTLIER={op.sparse_k} parity: mg_wcodec_sparse_outlier_dot_i8")
-                    for si in range(op.sparse_k):
+                    for sp_idx in range(op.sparse_k):
                         ia = reg.alloc("u64")
                         va_p = reg.alloc("u64")
                         ix = reg.alloc("u32")
@@ -3772,8 +3772,8 @@ def emit_codec_ptx(
                         d0, d1 = reg.alloc("f32"), reg.alloc("f32")
                         ta, tb = reg.alloc("f32"), reg.alloc("f32")
                         body.extend([
-                            f"    add.u64 {ia}, {ib_base}, {si};",
-                            f"    add.u64 {va_p}, {vb_base}, {si};",
+                            f"    add.u64 {ia}, {ib_base}, {sp_idx};",
+                            f"    add.u64 {va_p}, {vb_base}, {sp_idx};",
                             f"    ld.global.u8 {ix}, [{ia}];",
                             f"    and.b32 {ix}, {ix}, 63;",
                             f"    ld.global.s8 {vs}, [{va_p}];",
