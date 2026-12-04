@@ -171,6 +171,7 @@ WIRE_MODE_MAP = {
     "had8g": MG_WIRE_HAD8_GATHER,
     "had_int8": MG_WIRE_HAD8_GATHER,
     "had_int6_pk": MG_WIRE_HAD6_PK,
+    "had6_pk": MG_WIRE_HAD6_PK,
     "nvfp4_wire_v1": MG_WIRE_NVFP4_PK,
     "nvfp4_pk": MG_WIRE_NVFP4_PK,
     "nvfp4": MG_WIRE_NVFP4_PK,
@@ -2901,6 +2902,7 @@ def lower_metal_ep_rdma_plan_to_graph(
         "bf16": MG_WIRE_GATHER,
         "had_int8": MG_WIRE_HAD8_GATHER,
         "had_int6_pk": MG_WIRE_HAD6_PK,
+        "had6_pk": MG_WIRE_HAD6_PK,
         "nvfp4_wire_v1": MG_WIRE_NVFP4_PK,
     }.get(spec.wire_codec)
     if spec.transport != METAL_EP_TRANSPORT or mode is None:

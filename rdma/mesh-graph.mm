@@ -4360,10 +4360,11 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
           threadsPerThreadgroup:MTLSizeMake(32 * (kl / 8), 1, 1)];
       return;
     }
-    // 3. M>=16, N%32==0, K%64==0: Metal 4 MPP NAX tensor ops (arbitrary M>=16 for non-publish / packed)!
-    const bool nax_m_ok = (!do_pub || is_packed) ? (M >= 16) : (M == 16 || (M >= 32 && M % 32 == 0));
+    // 3. M>=16, N%32==0, K%64==0: Metal 4 MPP NAX tensor ops (zero-copy /mesh0 page table unlocks fast 64x64 NAX!).
+    const bool inline_pub = do_pub && !is_packed && (zc_by_page == MESH_PAGE_NONE);
+    const bool nax_m_ok = (!inline_pub) ? (M >= 16) : (M == 16 || (M >= 32 && M % 32 == 0));
     if (nax_m_ok && N % 32 == 0 && K % 64 == 0) {
-      if (!do_pub && M >= 128 && M % 64 == 0 && N >= 64 && N % 64 == 0) {
+      if (!inline_pub && M >= 128 && M % 64 == 0 && N >= 64 && N % 64 == 0) {
         id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, "gemm_rows_nax_2_2_2_2_1");
         const int tm = static_cast<int>(M) / 64;
         const int tn = static_cast<int>(N) / 64;
@@ -4376,6 +4377,10 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         [enc setBuffer:by.mtl offset:by.off atIndex:3];
         [enc setBytes:params length:sizeof(params) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(tm * tn, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
+          if (concurrent) emit_buf_barrier(enc, by.mtl);
+          encode_doorbell_pub(g, enc, db_slot, seq);
+        }
         return;
       }
       const int um = (M == 16) ? 1 : 2;
@@ -4383,14 +4388,14 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       if (M > 128) {
         sm = (M % 128 == 0) ? 4 : ((M % 64 == 0) ? 2 : 1);
         ks = 1;
-      } else if ((!do_pub || is_packed) && M > 32 && M <= 64 && N >= 64) {
+      } else if ((!inline_pub) && M > 32 && M <= 64 && N >= 64) {
         sm = 2;
         ks = 3;
       } else {
         sm = (um == 2 && N > 64 && M > 64) ? std::min<int>(8, (static_cast<int>(M) + 31) / 32) : 1;
         ks = (sm == 1) ? 4 : 1 + 4 / sm;
       }
-      const std::string kn = std::string((do_pub && !is_packed) ? "gemm_publish_nax_" : "gemm_rows_nax_") +
+      const std::string kn = std::string(inline_pub ? "gemm_publish_nax_" : "gemm_rows_nax_") +
                              std::to_string(um) + "_" + std::to_string(sm) + "_" + std::to_string(ks);
       id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, kn);
       const int tsm = 16 * um;
@@ -4404,7 +4409,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
       [enc setBuffer:by.mtl offset:by.off atIndex:3];
       [enc setBytes:params length:sizeof(params) atIndex:4];
-      if (do_pub && !is_packed) {
+      if (inline_pub) {
         [enc setBuffer:g->arena_buf offset:send_off atIndex:5];
         [enc setBuffer:g->db_buf offset:0 atIndex:6];
         [enc setBuffer:g->counter_buf offset:done_off atIndex:7];
@@ -4412,6 +4417,10 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         [enc setBytes:pcfg length:sizeof(pcfg) atIndex:8];
       }
       [enc dispatchThreadgroups:MTLSizeMake(tm * tn, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * sm * ks, 1, 1)];
+      if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
+        if (concurrent) emit_buf_barrier(enc, by.mtl);
+        encode_doorbell_pub(g, enc, db_slot, seq);
+      }
       return;
     }
   }
