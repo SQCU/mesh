@@ -474,6 +474,7 @@ kernel void mg_nvfp4_gather_sum(const device ulong *table [[buffer(0)]], const d
     tg_phys[i] = active ? mesh_poll_land(table, land[lbase + i * ppf + pg], 0u) : 0xffffffffu;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  mesh_sys_fence();
   const uint blk0 = pg * 113u;
   const uint blk1 = min(blk0 + 113u, total_blocks);
   for (uint block = blk0 + sg; block < blk1; block += 8u) {
@@ -511,6 +512,7 @@ kernel void mg_had6_gather_sum(const device ulong *table [[buffer(0)]], const de
     tg_phys[i] = active ? mesh_poll_land(table, land[lbase + i * ppf + pg], 0u) : 0xffffffffu;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  mesh_sys_fence();
   const uint blk0 = pg * 78u;
   const uint blk1 = min(blk0 + 78u, total_blocks);
   for (uint block = blk0 + sg; block < blk1; block += 8u) {
@@ -1055,8 +1057,10 @@ template [[host_name("mg_write_pub_f32")]] [[kernel]] void mg_write_pub<float>(d
       ((device char2 *)(dst + 4ul))[lane] = char2(clamp(int(rint(a * inv_s)), -127, 127), clamp(int(rint(b * inv_s)), -127, 127));
     }
   }
+  mesh_sys_fence();
   threadgroup_barrier(mem_flags::mem_device);
   if (i == 0u) {
+    mesh_sys_fence();
     if (atomic_fetch_add_explicit(done, 1u, memory_order_relaxed) == groups - 1u) {
       atomic_store_explicit(done, 0u, memory_order_relaxed);
       ulong seq = ulong(cfg[2]) | (ulong(cfg[3]) << 32);
