@@ -13724,9 +13724,12 @@ int mesh_graph_compile(mesh_graph_t *g) {
             uint32_t pheads[8];
             for (uint32_t p = 0; p < 8u; ++p) pheads[p] = MESH_PAGE_NONE;
             uint32_t thead = MESH_PAGE_NONE;
-            const int rc_d = mesh_static_direct_build(&g->ctx, xfers.data(), static_cast<uint32_t>(xfers.size()),
-                                                      pheads, g->direct_num_ports, &thead,
-                                                      dpages.data(), max_d, &nd);
+            const int rc_d = (c.peer_mask != 0u || xfers.size() < 2048u)
+                                 ? mesh_static_direct_build(&g->ctx, xfers.data(), static_cast<uint32_t>(xfers.size()),
+                                                            pheads, g->direct_num_ports, &thead,
+                                                            dpages.data(), max_d, &nd)
+                                 : ((thead = mesh_static_desc_build(&g->ctx, xfers.data(), static_cast<uint32_t>(xfers.size()),
+                                                                    dpages.data(), max_d, &nd)) != MESH_PAGE_NONE ? 0 : -1);
             if (rc_d != 0 || nd == 0u) { all_ok = false; break; }
             for (uint32_t k = 0; k < nd; ++k) g->static_desc_pages.push_back(dpages[k]);
             for (const auto &x : xfers) {
