@@ -128,8 +128,10 @@ Every `HOLE` below must be `CLOSED` before deleting legacy template-matching for
 
 ## 5. Phased Execution Plan & Quantitative Closure Criteria
 
-1. **Stage 1 — Bit-Width-Independent `StreamLutCode → INT8@INT8` + `ATOM_ZERO` + `2@4 → INT@INT` Default:**
-   - Implement `ATOM_ZERO` (`NullSupport`), `StreamLutCode(bits_per_index, group_dim, stages, codebook_codomain=INT8, basis=GF2_FWHT64)` (with `LatticeCoset` & `MealyRans` hooks), `ExecCodomain.INT_MMA`, and the canonical `2@4 → INT@INT` default pair in `codec_algebra.py`, `codec_registry.py`, and `codec_micro_ir.py` (emitting threadgroup/SIMD `int8` LUT decode → `dv_i8_tg_i8_i32_v2` in AIR & MSL).
+1. **Stage 1 — Bit-Width-Independent `StreamLutCode → INT8@INT8` + `ATOM_ZERO` + `2@4 → INT@INT` Default:** *(CLOSED)*
+   - Implemented `ATOM_ZERO` (`NullSupport`, `0.00 bpe`, 0 input buffers), `StreamLutCode(bits_per_index, group_dim, stages, codebook_codomain=INT8, basis=GF2_FWHT64)`, `SparseDtype.INT8`, `LutKind.LUT_I8_SRAM`, and canonical `2@4 → INT@INT` defaults (`DEFAULT_MINIMAL_WEIGHT_CODEC` = `2.50 bpe`, `DEFAULT_MINIMAL_ACT_CODEC` = `4.75 bpe`; 4096-wide block-split `2.52 bpe` W / `4.80 bpe` A) in `codec_algebra.py`, `codec_registry.py`, and `codec_micro_ir.py`.
+   - Added direct integer-codomain emitters `emit_codec_msl_i8` (SIMD-lane `simd_shuffle` / `threadgroup const char*` LUT, zero dynamic private arrays) and `emit_codec_air_ssa_i8` (`i8 addrspace(3)*` SRAM LUT → `dv_i8_tg_i8_i32_v2`).
+   - Analytical M5 Ultra `4096×4096, M=16` ladder for `StreamLutCode(b, int8)`: `b=1: 1.00 bpe / 6.69 µs`, `b=2: 2.00 bpe / 10.53 µs`, `b=3: 3.00 bpe / 14.37 µs`, `b=4: 4.00 bpe / 18.21 µs`, `b=6: 6.00 bpe / 25.89 µs (34.9 dB, KL=0.0046)`.
 2. **Stage 2 — Phase-Indexed IR & Sealed `CodedIR` Boundary:**
    - Strip `dtype` from `algebra.py` and `contract_ir.py`; delete all `= TensorAtom.BF16` / `= MG_WIRE_GATHER` defaults.
    - Introduce `AlgIR[Unencoded]` (with Container-Erasure lift at `io_boundary`) and module-sealed `CodedIR[_SEAL_TOKEN]`.

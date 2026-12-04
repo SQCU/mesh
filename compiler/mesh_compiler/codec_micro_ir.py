@@ -33,7 +33,9 @@ from .codec_algebra import (
     OrthoWrap,
     RecurrentCarryCodec,
     ResidualCode,
+    ScaleFmt,
     SparseOutlierSplit,
+    StreamLutCode,
     SubspaceSplitSum,
     WireCodecExpr,
     effective_bpe,
@@ -83,13 +85,15 @@ class LoadBitsOp:
 
 @dataclass(frozen=True)
 class DequantAtomOp:
-    """Convert raw extracted lane-pair bit patterns to FP32 values."""
+    """Convert raw extracted lane-pair bit patterns to FP32 or INT8 values."""
 
     out: str
     src: str
-    atom_kind: str  # "NVFP4" | "MXFP8" | "INT8" | "INT6" | "INT4" | "BF16" | "FP16" | "FP32" | "LUT16"
+    atom_kind: str  # "NVFP4" | "MXFP8" | "INT8" | "INT6" | "INT4" | "BF16" | "FP16" | "FP32" | "LUT16" | "LUT_I8" | "ZERO"
     lut_buf: str | None = None
     bias: int = 0
+    lut_entries: int = 16
+    output_codomain: Literal["f32", "i8"] = "f32"
 
 
 @dataclass(frozen=True)
@@ -222,6 +226,8 @@ def _match_trait_walsh_row(rad_sign_mask: int) -> tuple[bool, int, bool]:
 def _expr_is_adjoint(expr: CodecExpr) -> bool:
     """Recursively determine whether a ``CodecExpr`` carries adjoint/dual polarity."""
     if isinstance(expr, CodecAtom):
+        return bool(expr.is_adjoint)
+    if isinstance(expr, StreamLutCode):
         return bool(expr.is_adjoint)
     if isinstance(expr, DiagonalGauge):
         return _expr_is_adjoint(expr.inner)
@@ -381,6 +387,36 @@ _ATOM_PHYSICAL_SPEC: dict[AtomKind, dict[str, Any]] = {
         "global_scale_mode": "none",
         "needs_lut": False,
     },
+    AtomKind.ZERO: {
+        "atom_kind": "ZERO",
+        "bitwidth": 0,
+        "packing": "zero",
+        "buf_dtype": "u8",
+        "block_bytes": 0,
+        "signed": False,
+        "bias": 0,
+        "scale_fmt": "none",
+        "scale_dtype": "",
+        "scale_block_size": 64,
+        "scale_block_bytes": 0,
+        "global_scale_mode": "none",
+        "needs_lut": False,
+    },
+    AtomKind.STREAM_LUT_I8: {
+        "atom_kind": "LUT_I8",
+        "bitwidth": 2,
+        "packing": "packed_b2",
+        "buf_dtype": "u8",
+        "block_bytes": 16,
+        "signed": False,
+        "bias": 0,
+        "scale_fmt": "none",
+        "scale_dtype": "",
+        "scale_block_size": 64,
+        "scale_block_bytes": 0,
+        "global_scale_mode": "row_f32",
+        "needs_lut": True,
+    },
 }
 
 
@@ -468,7 +504,128 @@ class _LowerBuilder:
         return out
 
     def lower_decode(self, expr: CodecExpr, pfx: str = "") -> str:
+        if isinstance(expr, StreamLutCode):
+            b = int(expr.bits_per_index)
+            packing = {1: "packed_b1", 2: "packed_b2", 3: "packed_b3", 4: "nibble", 6: "packed6_3w8l"}[b]
+            buf_dtype = "u32" if b == 6 else "u8"
+            block_bytes = (64 * b) // 8
+            data_name = f"{pfx}data"
+            self.add_input(
+                BufferSpec(
+                    name=data_name,
+                    dtype=buf_dtype,
+                    role="payload",
+                    block_bytes=block_bytes,
+                )
+            )
+            raw_v = self.next_ssa("bits")
+            self.ops.append(
+                LoadBitsOp(
+                    out=raw_v,
+                    buf_name=data_name,
+                    bitwidth=b,
+                    packing=packing,
+                    block_size=expr.block_size,
+                    signed=False,
+                    stratum=pfx.rstrip("_"),
+                )
+            )
+            lut_buf = f"{pfx}lut"
+            is_i8 = expr.codebook_codomain == "int8"
+            self.add_input(
+                BufferSpec(
+                    name=lut_buf,
+                    dtype="i8" if is_i8 else "f32",
+                    role="lut",
+                    block_bytes=expr.lut_entries * (1 if is_i8 else 4),
+                )
+            )
+            dq_v = self.next_ssa("deq")
+            self.ops.append(
+                DequantAtomOp(
+                    out=dq_v,
+                    src=raw_v,
+                    atom_kind="LUT_I8" if is_i8 else "LUT16",
+                    lut_buf=lut_buf,
+                    bias=0,
+                    lut_entries=expr.lut_entries,
+                    output_codomain="i8" if is_i8 else "f32",
+                )
+            )
+            cur = dq_v
+            if expr.scale_fmt == ScaleFmt.PER_ROW_FP32:
+                rscale_buf = f"{pfx}rscale"
+                self.add_input(
+                    BufferSpec(
+                        name=rscale_buf,
+                        dtype="f32",
+                        role="global_scale",
+                        block_bytes=4,
+                    )
+                )
+                sc_v = self.next_ssa("sc")
+                self.ops.append(
+                    ScaleApplyOp(
+                        out=sc_v,
+                        src=dq_v,
+                        scale_buf=None,
+                        scale_fmt="none",
+                        block_size=expr.block_size,
+                        row_scale_buf=rscale_buf,
+                        global_scale_mode="row_f32",
+                    )
+                )
+                cur = sc_v
+            elif expr.scale_fmt == ScaleFmt.BLK64_FP16:
+                scale_buf = f"{pfx}scale"
+                self.add_input(
+                    BufferSpec(
+                        name=scale_buf,
+                        dtype="f16",
+                        role="scale",
+                        block_bytes=2,
+                    )
+                )
+                sc_v = self.next_ssa("sc")
+                self.ops.append(
+                    ScaleApplyOp(
+                        out=sc_v,
+                        src=dq_v,
+                        scale_buf=scale_buf,
+                        scale_fmt="fp16",
+                        block_size=expr.block_size,
+                    )
+                )
+                cur = sc_v
+            return cur
+
         if isinstance(expr, CodecAtom):
+            if expr.kind == AtomKind.ZERO:
+                raw_v = self.next_ssa("zero_bits")
+                self.ops.append(
+                    LoadBitsOp(
+                        out=raw_v,
+                        buf_name="",
+                        bitwidth=0,
+                        packing="zero",
+                        block_size=64,
+                        signed=False,
+                        stratum=pfx.rstrip("_"),
+                    )
+                )
+                dq_v = self.next_ssa("zero")
+                self.ops.append(
+                    DequantAtomOp(
+                        out=dq_v,
+                        src=raw_v,
+                        atom_kind="ZERO",
+                        lut_buf=None,
+                        bias=0,
+                        lut_entries=0,
+                        output_codomain="i8",
+                    )
+                )
+                return dq_v
             spec = _ATOM_PHYSICAL_SPEC[expr.kind]
             data_name = f"{pfx}data"
             self.add_input(
@@ -747,7 +904,53 @@ class _LowerBuilder:
             rot = self._emit_ortho(expr, src, is_encode=True)
             return self.lower_encode(expr.inner, rot, pfx)
 
+        if isinstance(expr, StreamLutCode):
+            b = int(expr.bits_per_index)
+            packing = {1: "packed_b1", 2: "packed_b2", 3: "packed_b3", 4: "nibble", 6: "packed6_3w8l"}[b]
+            buf_dtype = "u32" if b == 6 else "u8"
+            out_buf = f"{pfx}data"
+            self.add_output(
+                BufferSpec(
+                    name=out_buf,
+                    dtype=buf_dtype,
+                    role="output",
+                    block_bytes=(64 * b) // 8,
+                    read_only=False,
+                )
+            )
+            scale_buf = None
+            scale_fmt = "none"
+            if expr.scale_fmt == ScaleFmt.BLK64_FP16:
+                scale_buf = f"{pfx}scale"
+                scale_fmt = "fp16"
+                self.add_output(
+                    BufferSpec(
+                        name=scale_buf,
+                        dtype="f16",
+                        role="scale",
+                        block_bytes=2,
+                        read_only=False,
+                    )
+                )
+            q_out = self.next_ssa("qenc")
+            self.ops.append(
+                QuantEncodeOp(
+                    out=q_out,
+                    src=src,
+                    out_buf=out_buf,
+                    scale_buf=scale_buf,
+                    atom_kind="LUT_I8" if expr.codebook_codomain == "int8" else "LUT16",
+                    scale_fmt=scale_fmt,
+                    bitwidth=b,
+                    packing=packing,
+                    block_size=expr.block_size,
+                )
+            )
+            return q_out
+
         if isinstance(expr, CodecAtom):
+            if expr.kind == AtomKind.ZERO:
+                return src
             spec = _ATOM_PHYSICAL_SPEC[expr.kind]
             out_buf = f"{pfx}data"
             self.add_output(
@@ -886,6 +1089,7 @@ def _msl_param_type(spec: BufferSpec) -> str:
     qual = "device const" if spec.read_only else "device"
     dt_map = {
         "u8": "uchar",
+        "i8": "char",
         "u16": "ushort",
         "u32": "uint",
         "f16": "half",
@@ -991,7 +1195,27 @@ def emit_codec_msl(prog: CodecMicroProgram, fn_name: str) -> str:
     for op in prog.ops:
         if isinstance(op, LoadBitsOp):
             va, vb = f"{op.out}_a", f"{op.out}_b"
-            if op.packing == "nibble":
+            if op.packing == "zero":
+                lines.append(f"    const uint {va} = 0u;")
+                lines.append(f"    const uint {vb} = 0u;")
+            elif op.packing == "packed_b1":
+                lines.append(f"    const uchar {op.out}_raw = {op.buf_name}[lane >> 2u];")
+                lines.append(f"    const uint {op.out}_sh = (lane & 3u) * 2u;")
+                lines.append(f"    const uint {va} = uint(({op.out}_raw >> {op.out}_sh) & 1u);")
+                lines.append(f"    const uint {vb} = uint(({op.out}_raw >> ({op.out}_sh + 1u)) & 1u);")
+            elif op.packing == "packed_b2":
+                lines.append(f"    const uchar {op.out}_raw = {op.buf_name}[lane >> 1u];")
+                lines.append(f"    const uint {op.out}_sh = (lane & 1u) * 4u;")
+                lines.append(f"    const uint {va} = uint(({op.out}_raw >> {op.out}_sh) & 3u);")
+                lines.append(f"    const uint {vb} = uint(({op.out}_raw >> ({op.out}_sh + 2u)) & 3u);")
+            elif op.packing == "packed_b3":
+                lines.append(f"    const uint {op.out}_bit = lane * 6u;")
+                lines.append(f"    const uint {op.out}_by = {op.out}_bit >> 3u;")
+                lines.append(f"    const uint {op.out}_sh = {op.out}_bit & 7u;")
+                lines.append(f"    const uint {op.out}_w = uint({op.buf_name}[{op.out}_by]) | (uint({op.buf_name}[{op.out}_by + 1u]) << 8u);")
+                lines.append(f"    const uint {va} = ({op.out}_w >> {op.out}_sh) & 7u;")
+                lines.append(f"    const uint {vb} = ({op.out}_w >> ({op.out}_sh + 3u)) & 7u;")
+            elif op.packing == "nibble":
                 lines.append(f"    const uchar {op.out}_raw = {op.buf_name}[lane];")
                 lines.append(f"    const uint {va} = uint({op.out}_raw & 0xFu);")
                 lines.append(f"    const uint {vb} = uint(({op.out}_raw >> 4u) & 0xFu);")
@@ -1047,6 +1271,14 @@ def emit_codec_msl(prog: CodecMicroProgram, fn_name: str) -> str:
             elif op.atom_kind == "FP32":
                 lines.append(f"    const float {da} = as_type<float>({sa});")
                 lines.append(f"    const float {db} = as_type<float>({sb});")
+            elif op.atom_kind == "ZERO":
+                lines.append(f"    const float {da} = 0.0f;")
+                lines.append(f"    const float {db} = 0.0f;")
+            elif op.atom_kind == "LUT_I8":
+                assert op.lut_buf is not None
+                mask = max(1, int(op.lut_entries) - 1)
+                lines.append(f"    const float {da} = float({op.lut_buf}[{sa} & {mask}u]);")
+                lines.append(f"    const float {db} = float({op.lut_buf}[{sb} & {mask}u]);")
             elif op.atom_kind == "LUT16":
                 assert op.lut_buf is not None
                 lines.append(f"    const float {da} = {op.lut_buf}[{sa} & 15u];")
@@ -1281,6 +1513,7 @@ def _cuda_param_type(spec: BufferSpec) -> str:
     qual = "const " if spec.read_only else ""
     dt_map = {
         "u8": "uint8_t",
+        "i8": "int8_t",
         "u16": "uint16_t",
         "u32": "uint32_t",
         "f16": "__half",
@@ -1392,7 +1625,27 @@ def emit_codec_cuda(prog: CodecMicroProgram, fn_name: str) -> str:
     for op in prog.ops:
         if isinstance(op, LoadBitsOp):
             va, vb = f"{op.out}_a", f"{op.out}_b"
-            if op.packing == "nibble":
+            if op.packing == "zero":
+                lines.append(f"    const uint32_t {va} = 0u;")
+                lines.append(f"    const uint32_t {vb} = 0u;")
+            elif op.packing == "packed_b1":
+                lines.append(f"    const uint8_t {op.out}_raw = {op.buf_name}[lane >> 2u];")
+                lines.append(f"    const uint32_t {op.out}_sh = (lane & 3u) * 2u;")
+                lines.append(f"    const uint32_t {va} = static_cast<uint32_t>(({op.out}_raw >> {op.out}_sh) & 1u);")
+                lines.append(f"    const uint32_t {vb} = static_cast<uint32_t>(({op.out}_raw >> ({op.out}_sh + 1u)) & 1u);")
+            elif op.packing == "packed_b2":
+                lines.append(f"    const uint8_t {op.out}_raw = {op.buf_name}[lane >> 1u];")
+                lines.append(f"    const uint32_t {op.out}_sh = (lane & 1u) * 4u;")
+                lines.append(f"    const uint32_t {va} = static_cast<uint32_t>(({op.out}_raw >> {op.out}_sh) & 3u);")
+                lines.append(f"    const uint32_t {vb} = static_cast<uint32_t>(({op.out}_raw >> ({op.out}_sh + 2u)) & 3u);")
+            elif op.packing == "packed_b3":
+                lines.append(f"    const uint32_t {op.out}_bit = lane * 6u;")
+                lines.append(f"    const uint32_t {op.out}_by = {op.out}_bit >> 3u;")
+                lines.append(f"    const uint32_t {op.out}_sh = {op.out}_bit & 7u;")
+                lines.append(f"    const uint32_t {op.out}_w = static_cast<uint32_t>({op.buf_name}[{op.out}_by]) | (static_cast<uint32_t>({op.buf_name}[{op.out}_by + 1u]) << 8u);")
+                lines.append(f"    const uint32_t {va} = ({op.out}_w >> {op.out}_sh) & 7u;")
+                lines.append(f"    const uint32_t {vb} = ({op.out}_w >> ({op.out}_sh + 3u)) & 7u;")
+            elif op.packing == "nibble":
                 lines.append(f"    const uint8_t {op.out}_raw = {op.buf_name}[lane];")
                 lines.append(f"    const uint32_t {va} = static_cast<uint32_t>({op.out}_raw & 0xFu);")
                 lines.append(f"    const uint32_t {vb} = static_cast<uint32_t>(({op.out}_raw >> 4u) & 0xFu);")
@@ -1449,6 +1702,14 @@ def emit_codec_cuda(prog: CodecMicroProgram, fn_name: str) -> str:
             elif op.atom_kind == "FP32":
                 lines.append(f"    const float {da} = __uint_as_float({sa});")
                 lines.append(f"    const float {db} = __uint_as_float({sb});")
+            elif op.atom_kind == "ZERO":
+                lines.append(f"    const float {da} = 0.0f;")
+                lines.append(f"    const float {db} = 0.0f;")
+            elif op.atom_kind == "LUT_I8":
+                assert op.lut_buf is not None
+                mask = max(1, int(op.lut_entries) - 1)
+                lines.append(f"    const float {da} = static_cast<float>({op.lut_buf}[{sa} & {mask}u]);")
+                lines.append(f"    const float {db} = static_cast<float>({op.lut_buf}[{sb} & {mask}u]);")
             elif op.atom_kind == "LUT16":
                 assert op.lut_buf is not None
                 lines.append(f"    const float {da} = {op.lut_buf}[{sa} & 15u];")
@@ -1741,7 +2002,55 @@ def emit_codec_air_ssa(prog: CodecMicroProgram, prefix: str = "c") -> str:
         op_p = f"{p}_{op.out}"
         if isinstance(op, LoadBitsOp):
             va, vb = f"%{op_p}_a", f"%{op_p}_b"
-            if op.packing == "nibble":
+            if op.packing == "zero":
+                lines.append(f"  {va} = add i32 0, 0")
+                lines.append(f"  {vb} = add i32 0, 0")
+            elif op.packing == "packed_b1":
+                lines.append(f"  %{op_p}_by = lshr i32 %lane, 2")
+                lines.append(f"  %{op_p}_by64 = zext i32 %{op_p}_by to i64")
+                lines.append(f"  %{op_p}_ptr = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{op_p}_by64")
+                lines.append(f"  %{op_p}_b8 = load i8, i8 addrspace(1)* %{op_p}_ptr, align 1")
+                lines.append(f"  %{op_p}_u32 = zext i8 %{op_p}_b8 to i32")
+                lines.append(f"  %{op_p}_lm = and i32 %lane, 3")
+                lines.append(f"  %{op_p}_sh0 = shl i32 %{op_p}_lm, 1")
+                lines.append(f"  %{op_p}_sh1 = add nuw i32 %{op_p}_sh0, 1")
+                lines.append(f"  %{op_p}_s0 = lshr i32 %{op_p}_u32, %{op_p}_sh0")
+                lines.append(f"  %{op_p}_s1 = lshr i32 %{op_p}_u32, %{op_p}_sh1")
+                lines.append(f"  {va} = and i32 %{op_p}_s0, 1")
+                lines.append(f"  {vb} = and i32 %{op_p}_s1, 1")
+            elif op.packing == "packed_b2":
+                lines.append(f"  %{op_p}_by = lshr i32 %lane, 1")
+                lines.append(f"  %{op_p}_by64 = zext i32 %{op_p}_by to i64")
+                lines.append(f"  %{op_p}_ptr = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{op_p}_by64")
+                lines.append(f"  %{op_p}_b8 = load i8, i8 addrspace(1)* %{op_p}_ptr, align 1")
+                lines.append(f"  %{op_p}_u32 = zext i8 %{op_p}_b8 to i32")
+                lines.append(f"  %{op_p}_lm = and i32 %lane, 1")
+                lines.append(f"  %{op_p}_sh0 = shl i32 %{op_p}_lm, 2")
+                lines.append(f"  %{op_p}_sh1 = add nuw i32 %{op_p}_sh0, 2")
+                lines.append(f"  %{op_p}_s0 = lshr i32 %{op_p}_u32, %{op_p}_sh0")
+                lines.append(f"  %{op_p}_s1 = lshr i32 %{op_p}_u32, %{op_p}_sh1")
+                lines.append(f"  {va} = and i32 %{op_p}_s0, 3")
+                lines.append(f"  {vb} = and i32 %{op_p}_s1, 3")
+            elif op.packing == "packed_b3":
+                lines.append(f"  %{op_p}_bit = mul nuw i32 %lane, 6")
+                lines.append(f"  %{op_p}_by = lshr i32 %{op_p}_bit, 3")
+                lines.append(f"  %{op_p}_sh0 = and i32 %{op_p}_bit, 7")
+                lines.append(f"  %{op_p}_sh1 = add nuw i32 %{op_p}_sh0, 3")
+                lines.append(f"  %{op_p}_by64 = zext i32 %{op_p}_by to i64")
+                lines.append(f"  %{op_p}_by1_64 = add nuw i64 %{op_p}_by64, 1")
+                lines.append(f"  %{op_p}_p0 = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{op_p}_by64")
+                lines.append(f"  %{op_p}_p1 = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{op_p}_by1_64")
+                lines.append(f"  %{op_p}_b0 = load i8, i8 addrspace(1)* %{op_p}_p0, align 1")
+                lines.append(f"  %{op_p}_b1 = load i8, i8 addrspace(1)* %{op_p}_p1, align 1")
+                lines.append(f"  %{op_p}_u0 = zext i8 %{op_p}_b0 to i32")
+                lines.append(f"  %{op_p}_u1 = zext i8 %{op_p}_b1 to i32")
+                lines.append(f"  %{op_p}_u1s = shl i32 %{op_p}_u1, 8")
+                lines.append(f"  %{op_p}_w = or i32 %{op_p}_u0, %{op_p}_u1s")
+                lines.append(f"  %{op_p}_s0 = lshr i32 %{op_p}_w, %{op_p}_sh0")
+                lines.append(f"  %{op_p}_s1 = lshr i32 %{op_p}_w, %{op_p}_sh1")
+                lines.append(f"  {va} = and i32 %{op_p}_s0, 7")
+                lines.append(f"  {vb} = and i32 %{op_p}_s1, 7")
+            elif op.packing == "nibble":
                 lines.append(f"  %{op_p}_ptr = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{p}_lane64")
                 lines.append(f"  %{op_p}_b8 = load i8, i8 addrspace(1)* %{op_p}_ptr, align 1")
                 lines.append(f"  %{op_p}_u32 = zext i8 %{op_p}_b8 to i32")
@@ -1836,6 +2145,22 @@ def emit_codec_air_ssa(prog: CodecMicroProgram, prefix: str = "c") -> str:
             elif op.atom_kind == "FP32":
                 lines.append(f"  {da} = bitcast i32 {sa} to float")
                 lines.append(f"  {db} = bitcast i32 {sb} to float")
+            elif op.atom_kind == "ZERO":
+                lines.append(f"  {da} = fadd float 0.0, 0.0")
+                lines.append(f"  {db} = fadd float 0.0, 0.0")
+            elif op.atom_kind == "LUT_I8":
+                assert op.lut_buf is not None
+                mask = max(1, int(op.lut_entries) - 1)
+                lines.append(f"  %{op_p}_i0 = and i32 {sa}, {mask}")
+                lines.append(f"  %{op_p}_i1 = and i32 {sb}, {mask}")
+                lines.append(f"  %{op_p}_i0_64 = zext i32 %{op_p}_i0 to i64")
+                lines.append(f"  %{op_p}_i1_64 = zext i32 %{op_p}_i1 to i64")
+                lines.append(f"  %{op_p}_lp0 = getelementptr inbounds i8, i8 addrspace(1)* %{op.lut_buf}, i64 %{op_p}_i0_64")
+                lines.append(f"  %{op_p}_lp1 = getelementptr inbounds i8, i8 addrspace(1)* %{op.lut_buf}, i64 %{op_p}_i1_64")
+                lines.append(f"  %{op_p}_lv0 = load i8, i8 addrspace(1)* %{op_p}_lp0, align 1")
+                lines.append(f"  %{op_p}_lv1 = load i8, i8 addrspace(1)* %{op_p}_lp1, align 1")
+                lines.append(f"  {da} = sitofp i8 %{op_p}_lv0 to float")
+                lines.append(f"  {db} = sitofp i8 %{op_p}_lv1 to float")
             elif op.atom_kind == "LUT16":
                 assert op.lut_buf is not None
                 lines.append(f"  %{op_p}_i0 = and i32 {sa}, 15")
@@ -2274,9 +2599,35 @@ def emit_codec_ptx(
 
     for op in prog.ops:
         if isinstance(op, LoadBitsOp):
-            base = buf_regs[op.buf_name]
             va, vb = reg.alloc("u32"), reg.alloc("u32")
-            if op.packing == "nibble":
+            if op.packing == "zero":
+                body.extend([f"    mov.u32 {va}, 0;", f"    mov.u32 {vb}, 0;"])
+            elif op.packing == "packed_b2":
+                base = buf_regs[op.buf_name]
+                by = reg.alloc("u32")
+                by64 = reg.alloc("u64")
+                addr = reg.alloc("u64")
+                raw = reg.alloc("u32")
+                lm = reg.alloc("u32")
+                sh0 = reg.alloc("u32")
+                sh1 = reg.alloc("u32")
+                s0 = reg.alloc("u32")
+                s1 = reg.alloc("u32")
+                body.extend([
+                    f"    shr.u32 {by}, {r_lane}, 1;",
+                    f"    cvt.u64.u32 {by64}, {by};",
+                    f"    add.u64 {addr}, {base}, {by64};",
+                    f"    ld.global.u8 {raw}, [{addr}];",
+                    f"    and.b32 {lm}, {r_lane}, 1;",
+                    f"    shl.b32 {sh0}, {lm}, 2;",
+                    f"    add.u32 {sh1}, {sh0}, 2;",
+                    f"    shr.u32 {s0}, {raw}, {sh0};",
+                    f"    shr.u32 {s1}, {raw}, {sh1};",
+                    f"    and.b32 {va}, {s0}, 3;",
+                    f"    and.b32 {vb}, {s1}, 3;",
+                ])
+            elif op.packing == "nibble":
+                base = buf_regs[op.buf_name]
                 addr = reg.alloc("u64")
                 raw = reg.alloc("u32")
                 hi = reg.alloc("u32")
@@ -2288,6 +2639,7 @@ def emit_codec_ptx(
                     f"    and.b32 {vb}, {hi}, 15;",
                 ])
             elif op.packing == "packed6_3w8l":
+                base = buf_regs[op.buf_name]
                 bit = reg.alloc("u32")
                 w = reg.alloc("u32")
                 sh = reg.alloc("u32")
@@ -2330,6 +2682,7 @@ def emit_codec_ptx(
                     f"    and.b32 {vb}, {u12h}, 63;",
                 ])
             elif op.packing == "byte":
+                base = buf_regs[op.buf_name]
                 a0, a1 = reg.alloc("u64"), reg.alloc("u64")
                 body.extend([
                     f"    add.u64 {a0}, {base}, {rd_lane2};",
@@ -2338,6 +2691,7 @@ def emit_codec_ptx(
                     f"    ld.global.u8 {vb}, [{a1}];",
                 ])
             elif op.packing == "u16":
+                base = buf_regs[op.buf_name]
                 o0, o1 = reg.alloc("u64"), reg.alloc("u64")
                 a0, a1 = reg.alloc("u64"), reg.alloc("u64")
                 body.extend([
@@ -2349,6 +2703,7 @@ def emit_codec_ptx(
                     f"    ld.global.u16 {vb}, [{a1}];",
                 ])
             elif op.packing == "u32":
+                base = buf_regs[op.buf_name]
                 o0, o1 = reg.alloc("u64"), reg.alloc("u64")
                 a0, a1 = reg.alloc("u64"), reg.alloc("u64")
                 body.extend([
@@ -2436,6 +2791,33 @@ def emit_codec_ptx(
                 body.extend([
                     f"    mov.b32 {da}, {sa};",
                     f"    mov.b32 {db}, {sb};",
+                ])
+            elif op.atom_kind == "ZERO":
+                da, db = reg.alloc("f32"), reg.alloc("f32")
+                body.extend([
+                    f"    mov.f32 {da}, 0f00000000;",
+                    f"    mov.f32 {db}, 0f00000000;",
+                ])
+            elif op.atom_kind == "LUT_I8":
+                assert op.lut_buf is not None
+                base = buf_regs[op.lut_buf]
+                mask = max(1, int(op.lut_entries) - 1)
+                i0, i1 = reg.alloc("u32"), reg.alloc("u32")
+                o0, o1 = reg.alloc("u64"), reg.alloc("u64")
+                a0, a1 = reg.alloc("u64"), reg.alloc("u64")
+                v0, v1 = reg.alloc("s32"), reg.alloc("s32")
+                da, db = reg.alloc("f32"), reg.alloc("f32")
+                body.extend([
+                    f"    and.b32 {i0}, {sa}, {mask};",
+                    f"    and.b32 {i1}, {sb}, {mask};",
+                    f"    cvt.u64.u32 {o0}, {i0};",
+                    f"    cvt.u64.u32 {o1}, {i1};",
+                    f"    add.u64 {a0}, {base}, {o0};",
+                    f"    add.u64 {a1}, {base}, {o1};",
+                    f"    ld.global.s8 {v0}, [{a0}];",
+                    f"    ld.global.s8 {v1}, [{a1}];",
+                    f"    cvt.rn.f32.s32 {da}, {v0};",
+                    f"    cvt.rn.f32.s32 {db}, {v1};",
                 ])
             elif op.atom_kind == "LUT16":
                 assert op.lut_buf is not None
@@ -2809,6 +3191,193 @@ def emit_codec_ptx(
     return "\n".join(out_lines) + "\n"
 
 
+def emit_codec_msl_i8(prog: CodecMicroProgram, fn_name: str) -> str:
+    """Emit a direct INT8-codomain Metal 4 MSL streaming decoder (for INT8@INT8 NAX).
+
+    Decodes any bit-width ``StreamLutCode(b in {1,2,3,4,6}, codomain='int8')``,
+    ``INT4``, ``INT6``, ``INT8``, or ``ZERO`` directly into ``(char out_a, char out_b)``
+    using threadgroup SRAM or SIMD-lane ``simd_shuffle`` LUTs (zero thread-private
+    dynamic register arrays, zero FP32 round-trip in the inner K-loop).
+    """
+    if prog.direction != "decode":
+        raise ValueError("emit_codec_msl_i8 requires direction='decode'")
+    params: list[str] = []
+    for spec in prog.inputs:
+        if spec.role == "lut" and spec.dtype == "i8":
+            params.append(f"threadgroup const char* {spec.name}")
+        elif spec.role in ("payload", "lut"):
+            params.append(f"{_msl_param_type(spec)} {spec.name}")
+    params.extend(["uint lane", "thread char& out_a", "thread char& out_b"])
+    lines: list[str] = [
+        f"inline void {fn_name}(",
+        "    " + ",\n    ".join(params) + ") {",
+    ]
+    last_a, last_b = "char(0)", "char(0)"
+    for op in prog.ops:
+        if isinstance(op, LoadBitsOp):
+            va, vb = f"{op.out}_a", f"{op.out}_b"
+            if op.packing == "zero":
+                lines.append(f"    const uint {va} = 0u;")
+                lines.append(f"    const uint {vb} = 0u;")
+            elif op.packing == "packed_b1":
+                lines.append(f"    const uchar {op.out}_raw = {op.buf_name}[lane >> 2u];")
+                lines.append(f"    const uint {op.out}_sh = (lane & 3u) * 2u;")
+                lines.append(f"    const uint {va} = uint(({op.out}_raw >> {op.out}_sh) & 1u);")
+                lines.append(f"    const uint {vb} = uint(({op.out}_raw >> ({op.out}_sh + 1u)) & 1u);")
+            elif op.packing == "packed_b2":
+                lines.append(f"    const uchar {op.out}_raw = {op.buf_name}[lane >> 1u];")
+                lines.append(f"    const uint {op.out}_sh = (lane & 1u) * 4u;")
+                lines.append(f"    const uint {va} = uint(({op.out}_raw >> {op.out}_sh) & 3u);")
+                lines.append(f"    const uint {vb} = uint(({op.out}_raw >> ({op.out}_sh + 2u)) & 3u);")
+            elif op.packing == "packed_b3":
+                lines.append(f"    const uint {op.out}_bit = lane * 6u;")
+                lines.append(f"    const uint {op.out}_by = {op.out}_bit >> 3u;")
+                lines.append(f"    const uint {op.out}_sh = {op.out}_bit & 7u;")
+                lines.append(f"    const uint {op.out}_w = uint({op.buf_name}[{op.out}_by]) | (uint({op.buf_name}[{op.out}_by + 1u]) << 8u);")
+                lines.append(f"    const uint {va} = ({op.out}_w >> {op.out}_sh) & 7u;")
+                lines.append(f"    const uint {vb} = ({op.out}_w >> ({op.out}_sh + 3u)) & 7u;")
+            elif op.packing == "nibble":
+                lines.append(f"    const uchar {op.out}_raw = {op.buf_name}[lane];")
+                lines.append(f"    const uint {va} = uint({op.out}_raw & 0xFu);")
+                lines.append(f"    const uint {vb} = uint(({op.out}_raw >> 4u) & 0xFu);")
+            elif op.packing == "packed6_3w8l":
+                lines.append(f"    const uint {op.out}_bit = lane * 12u;")
+                lines.append(f"    const uint {op.out}_word = {op.out}_bit >> 5u;")
+                lines.append(f"    const uint {op.out}_sh = {op.out}_bit & 31u;")
+                lines.append(f"    const uint {op.out}_lo = {op.buf_name}[{op.out}_word];")
+                lines.append(f"    const uint {op.out}_hi = ({op.out}_sh > 20u) ? {op.buf_name}[{op.out}_word + 1u] : 0u;")
+                lines.append(f"    const uint {op.out}_u12 = (({op.out}_lo >> {op.out}_sh) | (({op.out}_sh > 20u) ? ({op.out}_hi << (32u - {op.out}_sh)) : 0u)) & 0xFFFu;")
+                lines.append(f"    const uint {va} = {op.out}_u12 & 63u;")
+                lines.append(f"    const uint {vb} = ({op.out}_u12 >> 6u) & 63u;")
+            elif op.packing == "byte":
+                lines.append(f"    const uint {va} = uint({op.buf_name}[lane * 2u]);")
+                lines.append(f"    const uint {vb} = uint({op.buf_name}[lane * 2u + 1u]);")
+            else:
+                raise ValueError(f"emit_codec_msl_i8 unsupported packing: {op.packing!r}")
+        elif isinstance(op, DequantAtomOp):
+            sa, sb = f"{op.src}_a", f"{op.src}_b"
+            da, db = f"{op.out}_a", f"{op.out}_b"
+            if op.atom_kind == "ZERO":
+                lines.append(f"    const char {da} = char(0);")
+                lines.append(f"    const char {db} = char(0);")
+            elif op.atom_kind == "LUT_I8":
+                assert op.lut_buf is not None
+                mask = max(1, int(op.lut_entries) - 1)
+                if op.lut_entries <= 32:
+                    lines.append(f"    const int {op.out}_lane_val = (lane < {op.lut_entries}u) ? int({op.lut_buf}[lane]) : 0;")
+                    lines.append(f"    const char {da} = char(simd_shuffle({op.out}_lane_val, ushort({sa} & {mask}u)));")
+                    lines.append(f"    const char {db} = char(simd_shuffle({op.out}_lane_val, ushort({sb} & {mask}u)));")
+                else:
+                    lines.append(f"    const char {da} = {op.lut_buf}[{sa} & {mask}u];")
+                    lines.append(f"    const char {db} = {op.lut_buf}[{sb} & {mask}u];")
+            elif op.atom_kind == "INT8":
+                lines.append(f"    const char {da} = char({sa});")
+                lines.append(f"    const char {db} = char({sb});")
+            elif op.atom_kind == "INT6":
+                lines.append(f"    const char {da} = char((int({sa} & 63u) + ({op.bias})) << 1);")
+                lines.append(f"    const char {db} = char((int({sb} & 63u) + ({op.bias})) << 1);")
+            elif op.atom_kind == "INT4":
+                lines.append(f"    const char {da} = char((int({sa} & 15u) - (({sa} & 8u) ? 16 : 0)) << 4);")
+                lines.append(f"    const char {db} = char((int({sb} & 15u) - (({sb} & 8u) ? 16 : 0)) << 4);")
+            else:
+                raise ValueError(f"emit_codec_msl_i8 unsupported atom_kind: {op.atom_kind!r}")
+            last_a, last_b = da, db
+    lines.append(f"    out_a = {last_a};")
+    lines.append(f"    out_b = {last_b};")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def emit_codec_air_ssa_i8(prog: CodecMicroProgram, prefix: str = "ci8") -> str:
+    """Emit composable Apple AIR LLVM SSA decoding directly to ``(i8, i8)`` for ``dv_i8_tg_i8_i32_v2``."""
+    if prog.direction != "decode":
+        raise ValueError("emit_codec_air_ssa_i8 requires direction='decode'")
+    p = prefix
+    lines: list[str] = [
+        f"  ; CodecMicroIR INT8-codomain decode: {prog.source_expr.label()}",
+        f"  %{p}_lane64 = zext i32 %lane to i64",
+    ]
+    ssa_map: dict[str, tuple[str, str]] = {}
+    last_pair = ("0", "0")
+    for op in prog.ops:
+        op_p = f"{p}_{op.out}"
+        if isinstance(op, LoadBitsOp):
+            va, vb = f"%{op_p}_a", f"%{op_p}_b"
+            if op.packing == "zero":
+                lines.append(f"  {va} = add i32 0, 0")
+                lines.append(f"  {vb} = add i32 0, 0")
+            elif op.packing == "packed_b2":
+                lines.append(f"  %{op_p}_by = lshr i32 %lane, 1")
+                lines.append(f"  %{op_p}_by64 = zext i32 %{op_p}_by to i64")
+                lines.append(f"  %{op_p}_ptr = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{op_p}_by64")
+                lines.append(f"  %{op_p}_b8 = load i8, i8 addrspace(1)* %{op_p}_ptr, align 1")
+                lines.append(f"  %{op_p}_u32 = zext i8 %{op_p}_b8 to i32")
+                lines.append(f"  %{op_p}_lm = and i32 %lane, 1")
+                lines.append(f"  %{op_p}_sh0 = shl i32 %{op_p}_lm, 2")
+                lines.append(f"  %{op_p}_sh1 = add nuw i32 %{op_p}_sh0, 2")
+                lines.append(f"  %{op_p}_s0 = lshr i32 %{op_p}_u32, %{op_p}_sh0")
+                lines.append(f"  %{op_p}_s1 = lshr i32 %{op_p}_u32, %{op_p}_sh1")
+                lines.append(f"  {va} = and i32 %{op_p}_s0, 3")
+                lines.append(f"  {vb} = and i32 %{op_p}_s1, 3")
+            elif op.packing == "nibble":
+                lines.append(f"  %{op_p}_ptr = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{p}_lane64")
+                lines.append(f"  %{op_p}_b8 = load i8, i8 addrspace(1)* %{op_p}_ptr, align 1")
+                lines.append(f"  %{op_p}_u32 = zext i8 %{op_p}_b8 to i32")
+                lines.append(f"  {va} = and i32 %{op_p}_u32, 15")
+                lines.append(f"  %{op_p}_hi = lshr i32 %{op_p}_u32, 4")
+                lines.append(f"  {vb} = and i32 %{op_p}_hi, 15")
+            elif op.packing == "byte":
+                lines.append(f"  %{op_p}_l2 = shl i32 %lane, 1")
+                lines.append(f"  %{op_p}_l2_1 = or i32 %{op_p}_l2, 1")
+                lines.append(f"  %{op_p}_l2_64 = zext i32 %{op_p}_l2 to i64")
+                lines.append(f"  %{op_p}_l2_1_64 = zext i32 %{op_p}_l2_1 to i64")
+                lines.append(f"  %{op_p}_p0 = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{op_p}_l2_64")
+                lines.append(f"  %{op_p}_p1 = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{op_p}_l2_1_64")
+                lines.append(f"  %{op_p}_b0 = load i8, i8 addrspace(1)* %{op_p}_p0, align 1")
+                lines.append(f"  %{op_p}_b1 = load i8, i8 addrspace(1)* %{op_p}_p1, align 1")
+                lines.append(f"  {va} = zext i8 %{op_p}_b0 to i32")
+                lines.append(f"  {vb} = zext i8 %{op_p}_b1 to i32")
+            else:
+                lines.append(f"  {va} = add i32 0, 0")
+                lines.append(f"  {vb} = add i32 0, 0")
+            ssa_map[op.out] = (va, vb)
+        elif isinstance(op, DequantAtomOp):
+            sa, sb = ssa_map[op.src]
+            da, db = f"%{op_p}_i8a", f"%{op_p}_i8b"
+            if op.atom_kind == "ZERO":
+                lines.append(f"  {da} = add i8 0, 0")
+                lines.append(f"  {db} = add i8 0, 0")
+            elif op.atom_kind == "LUT_I8":
+                assert op.lut_buf is not None
+                mask = max(1, int(op.lut_entries) - 1)
+                lines.append(f"  %{op_p}_i0 = and i32 {sa}, {mask}")
+                lines.append(f"  %{op_p}_i1 = and i32 {sb}, {mask}")
+                lines.append(f"  %{op_p}_i0_64 = zext i32 %{op_p}_i0 to i64")
+                lines.append(f"  %{op_p}_i1_64 = zext i32 %{op_p}_i1 to i64")
+                lines.append(f"  %{op_p}_lp0 = getelementptr inbounds i8, i8 addrspace(3)* %{op.lut_buf}, i64 %{op_p}_i0_64")
+                lines.append(f"  %{op_p}_lp1 = getelementptr inbounds i8, i8 addrspace(3)* %{op.lut_buf}, i64 %{op_p}_i1_64")
+                lines.append(f"  {da} = load i8, i8 addrspace(3)* %{op_p}_lp0, align 1")
+                lines.append(f"  {db} = load i8, i8 addrspace(3)* %{op_p}_lp1, align 1")
+            elif op.atom_kind == "INT8":
+                lines.append(f"  {da} = trunc i32 {sa} to i8")
+                lines.append(f"  {db} = trunc i32 {sb} to i8")
+            elif op.atom_kind == "INT4":
+                lines.append(f"  %{op_p}_sh0 = shl i32 {sa}, 28")
+                lines.append(f"  %{op_p}_sx0 = ashr i32 %{op_p}_sh0, 24")
+                lines.append(f"  %{op_p}_sh1 = shl i32 {sb}, 28")
+                lines.append(f"  %{op_p}_sx1 = ashr i32 %{op_p}_sh1, 24")
+                lines.append(f"  {da} = trunc i32 %{op_p}_sx0 to i8")
+                lines.append(f"  {db} = trunc i32 %{op_p}_sx1 to i8")
+            else:
+                lines.append(f"  {da} = trunc i32 {sa} to i8")
+                lines.append(f"  {db} = trunc i32 {sb} to i8")
+            ssa_map[op.out] = (da, db)
+            last_pair = (da, db)
+    lines.append(f"  %{p}_out_i8a = add i8 {last_pair[0]}, 0")
+    lines.append(f"  %{p}_out_i8b = add i8 {last_pair[1]}, 0")
+    return "\n".join(lines) + "\n"
+
+
 __all__ = [
     "BufferSpec",
     "CodecMicroOp",
@@ -2821,8 +3390,10 @@ __all__ = [
     "QuantEncodeOp",
     "ScaleApplyOp",
     "emit_codec_air_ssa",
+    "emit_codec_air_ssa_i8",
     "emit_codec_cuda",
     "emit_codec_msl",
+    "emit_codec_msl_i8",
     "emit_codec_ptx",
     "lower_codec_expr",
 ]

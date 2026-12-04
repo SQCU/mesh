@@ -158,6 +158,8 @@ class AtomKind(str, Enum):
     RVQ_27B = "rvq_27b"
     BF16 = "bf16"
     FP32 = "fp32"
+    ZERO = "zero"
+    STREAM_LUT_I8 = "stream_lut_i8"
 
 
 class _MicroIRMixin:
@@ -224,6 +226,8 @@ _ATOM_TO_STORAGE: dict[AtomKind, StorageCodec] = {
     AtomKind.LUT4_16: StorageCodec.LUT4_16,
     AtomKind.RVQ_27B: StorageCodec.RVQ_27B,
     AtomKind.BF16: StorageCodec.BF16,
+    AtomKind.ZERO: StorageCodec.ZERO,
+    AtomKind.STREAM_LUT_I8: StorageCodec.STREAM_LUT_I8,
 }
 
 
@@ -299,6 +303,119 @@ ATOM_FP4_E2M1 = CodecAtom(
     exec_codomain=ExecCodomain.MPP_F16,
     is_orthogonal_friendly=False,
 )
+# Measure-zero / NullSupport atom: 0 payload bytes on DRAM and wire regardless of nominal frontend precision.
+ATOM_ZERO = CodecAtom(
+    kind=AtomKind.ZERO,
+    bpe=0.0,
+    snr_db=140.0,
+    kl_weight=0.0,
+    exec_codomain=ExecCodomain.MPP_I8,
+    is_orthogonal_friendly=True,
+)
+
+
+class ScaleFmt(IntEnum):
+    """Per-block or per-row scale tensor format orthogonal to terminal atom."""
+
+    NONE = 0
+    BLK64_FP16 = 1
+    BLK16_FP8_E4M3 = 2
+    BLK32_E8M0 = 3
+    BLK64_FP16_ZP = 4
+    PER_ROW_FP32 = 5
+
+
+# Canonical signed dyadic 4-entry int8 codebook ({-64, 0, +32, +64})
+# representing minimal halving/doubling/noop/zeroing discrete multiplicative algebra.
+DYADIC_LUT2_I8: tuple[int, int, int, int] = (-64, 0, 32, 64)
+
+
+@dataclass(frozen=True)
+class StreamLutCode(_MicroIRMixin):
+    """Bit-width-independent SRAM/SIMD-register LUT codec feeding INT8@INT8 NAX.
+
+    Decouples streaming LUT / VQ / lattice / rANS coding from fixed bit-widths:
+    any ``bits_per_index`` in ``{1, 2, 3, 4, 6}`` decodes from threadgroup SRAM or
+    SIMD-lane ``simd_shuffle`` tables directly into ``int8`` inside the GF(2)^6
+    FWHT-64 basis so per-row scales factor outside the inner K-loop (unlocking
+    122-139 dTOPS ``dv_i8_tg_i8_i32_v2`` INT8@INT8 NAX on M5 Ultra).
+    """
+
+    bits_per_index: int = 2
+    group_dim: int = 1
+    stages: int = 1
+    codebook_codomain: str = "int8"  # "int8" (MPP_I8 NAX) | "f32"
+    dyadic_default: bool = True
+    lattice_coset: str | None = None  # None | "e8" | "d8"
+    entropy_wrap: str | None = None  # None | "mealy_rans"
+    block_size: int = 64
+    scale_fmt: ScaleFmt = ScaleFmt.PER_ROW_FP32
+    is_adjoint: bool = False
+
+    def __post_init__(self) -> None:
+        if self.bits_per_index not in (1, 2, 3, 4, 6):
+            raise ValueError(f"StreamLutCode bits_per_index must be in (1,2,3,4,6), got {self.bits_per_index}")
+        if self.group_dim not in (1, 2, 4, 8):
+            raise ValueError(f"StreamLutCode group_dim must be in (1,2,4,8), got {self.group_dim}")
+        if self.stages < 1 or self.stages > 4:
+            raise ValueError(f"StreamLutCode stages must be in 1..4, got {self.stages}")
+        if self.codebook_codomain not in ("int8", "f32"):
+            raise ValueError(f"Unsupported codebook_codomain: {self.codebook_codomain!r}")
+
+    @property
+    def lut_entries(self) -> int:
+        return 1 << int(self.bits_per_index)
+
+    @property
+    def effective_rate_bpe(self) -> float:
+        raw = float(self.bits_per_index * self.stages) / float(self.group_dim)
+        if self.entropy_wrap == "mealy_rans":
+            raw *= 0.85
+        scale_bpe = 0.0 if self.scale_fmt in (ScaleFmt.NONE, ScaleFmt.PER_ROW_FP32) else (16.0 / max(1, self.block_size))
+        coset_bpe = (1.0 / float(self.group_dim)) if self.lattice_coset else 0.0
+        return raw + scale_bpe + coset_bpe
+
+    @property
+    def estimated_snr_db(self) -> float:
+        r = max(0.5, float(self.bits_per_index * self.stages) / float(self.group_dim))
+        # Lloyd-Max Gaussian optimal distortion scaling (~5.6 dB/bit) + lattice shaping gain
+        shaping_db = 1.4 if self.lattice_coset == "e8" else (0.8 if self.lattice_coset == "d8" else 0.0)
+        dyadic_penalty = 1.2 if (self.dyadic_default and self.bits_per_index <= 2) else 0.0
+        return max(6.0, 6.02 * r - 1.2 + shaping_db - dyadic_penalty)
+
+    @property
+    def exec_codomain(self) -> ExecCodomain:
+        return ExecCodomain.MPP_I8 if self.codebook_codomain == "int8" else ExecCodomain.MPP_F16
+
+    def codec_structure(self) -> CodecStructure:
+        bpe = self.effective_rate_bpe
+        unpack_i8 = 1.2 + 0.35 * float(self.stages) + (0.8 if self.entropy_wrap else 0.0)
+        lut_bytes = self.lut_entries * self.group_dim * self.stages * (1 if self.codebook_codomain == "int8" else 4)
+        return CodecStructure(
+            bpe_payload=bpe,
+            block_elems=self.block_size,
+            k_align=self.block_size,
+            basis_ops_per_elem=18.0,
+            unpack_ops_by_operand=(
+                (HwOperand.I8, unpack_i8),
+                (HwOperand.BF16, unpack_i8 + 2.0),
+                (HwOperand.F16, unpack_i8 + 2.0),
+            ),
+            pack_ops_per_elem=14000.0,
+            sram_lut_bytes=max(4, lut_bytes),
+            requires_aot=True,
+            supports_had_passthrough=True,
+            load_efficiency=0.97,
+            store_efficiency=0.85,
+        )
+
+    def label(self) -> str:
+        s_tag = f"x{self.stages}" if self.stages > 1 else ""
+        d_tag = f"v{self.group_dim}" if self.group_dim > 1 else ""
+        lat = f"+{self.lattice_coset}" if self.lattice_coset else ""
+        ent = f"+{self.entropy_wrap}" if self.entropy_wrap else ""
+        adj = "^T" if self.is_adjoint else ""
+        return f"stream_lut{self.bits_per_index}b{s_tag}{d_tag}_{self.codebook_codomain}{lat}{ent}{adj}"
 
 
 @dataclass(frozen=True)
@@ -540,6 +657,7 @@ class WireCodecExpr(_MicroIRMixin):
 
 CodecExpr = (
     CodecAtom
+    | StreamLutCode
     | DiagonalGauge
     | OrthoWrap
     | SparseOutlierSplit
@@ -590,6 +708,8 @@ def effective_bpe(expr: CodecExpr) -> float:
     """Exact storage bits-per-element by structural recursion."""
     if isinstance(expr, CodecAtom):
         return expr.bpe
+    if isinstance(expr, StreamLutCode):
+        return expr.effective_rate_bpe
     if isinstance(expr, DiagonalGauge):
         # Folded into preceding RMSNorm weight gamma -> +0.00 bpe!
         return effective_bpe(expr.inner)
@@ -643,6 +763,8 @@ def _leaf_moments(
         if tensor_moments is not None and expr.kind not in (AtomKind.FP32, AtomKind.BF16):
             peak_r2, e_top = tensor_moments.lookup(rotated=inside_basis, k_outliers=inside_sparse_k)
             tail_mult = max(0.15, (peak_r2 / 7.3) * (1.0 - e_top))
+        if expr.kind == AtomKind.ZERO:
+            return (0.0, 0.0, 0.0, 0.0)
         if expr.kind == AtomKind.FP32:
             return (0.0, 1e-14, 0.0, 0.0)
         if expr.kind == AtomKind.BF16:
@@ -660,6 +782,14 @@ def _leaf_moments(
             return (b_rms, eps * ldlq_var_mult * tail_mult, 0.12, 0.0035 * math.sqrt(eps * tail_mult) * 10.0 * ldlq_bias_mult)
         b_rms = math.sqrt(eps * tail_mult) * 0.14 * ldlq_bias_mult
         return (b_rms, eps * ldlq_var_mult * tail_mult, 0.15, 0.004 * math.sqrt(eps * tail_mult) * 10.0 * ldlq_bias_mult)
+    if isinstance(expr, StreamLutCode):
+        eps = 10.0 ** (-expr.estimated_snr_db / 10.0)
+        tail_mult = 1.0
+        if tensor_moments is not None:
+            peak_r2, e_top = tensor_moments.lookup(rotated=inside_basis, k_outliers=inside_sparse_k)
+            tail_mult = max(0.15, (peak_r2 / 7.3) * (1.0 - e_top))
+        b_rms = math.sqrt(eps * tail_mult) * 0.10
+        return (b_rms, eps * tail_mult, 0.10, 0.003 * math.sqrt(eps * tail_mult) * 10.0)
     if isinstance(expr, DiagonalGauge):
         b_in, eps_in, rho_in, lyap_in = _leaf_moments(
             expr.inner,
@@ -874,6 +1004,8 @@ def _codec_expr_structure(expr: CodecExpr) -> CodecStructure:
     if isinstance(expr, DiagonalGauge):
         return _codec_expr_structure(expr.inner)
     if isinstance(expr, CodecAtom):
+        return expr.codec_structure()
+    if isinstance(expr, StreamLutCode):
         return expr.codec_structure()
     if isinstance(expr, OrthoWrap):
         base = _codec_expr_structure(expr.inner)
@@ -1116,17 +1248,8 @@ class AtomId(IntEnum):
     QJL_1B = 9
     FP16 = 10
     FP32 = 11
-
-
-class ScaleFmt(IntEnum):
-    """Per-block or per-row scale tensor format orthogonal to terminal atom."""
-
-    NONE = 0
-    BLK64_FP16 = 1
-    BLK16_FP8_E4M3 = 2
-    BLK32_E8M0 = 3
-    BLK64_FP16_ZP = 4
-    PER_ROW_FP32 = 5
+    ZERO = 12
+    STREAM_LUT_I8 = 13
 
 
 class BasisKind(IntEnum):
@@ -1143,6 +1266,7 @@ class SparseDtype(IntEnum):
     BF16 = 0
     FP16 = 1
     FP32 = 2
+    INT8 = 3
 
 
 class LutKind(IntEnum):
@@ -1151,6 +1275,7 @@ class LutKind(IntEnum):
     NONE = 0
     LUT16_F32 = 1      # 16 x float32 = 64 bytes (1 cache line)
     NVFP4_GSCALE = 2   # 1 x float32 padded to 16 bytes
+    LUT_I8_SRAM = 3    # 2^b x int8 SRAM/SIMD-shuffle codebook for StreamLutCode
 
 
 _ATOM_KIND_TO_ID: dict[AtomKind, AtomId] = {
@@ -1163,6 +1288,8 @@ _ATOM_KIND_TO_ID: dict[AtomKind, AtomId] = {
     AtomKind.FP8_E4M3: AtomId.FP8_E4M3,
     AtomKind.RVQ_27B: AtomId.RVQ_27B,
     AtomKind.FP32: AtomId.FP32,
+    AtomKind.ZERO: AtomId.ZERO,
+    AtomKind.STREAM_LUT_I8: AtomId.STREAM_LUT_I8,
 }
 
 _ATOM_ID_TO_KIND: dict[AtomId, AtomKind] = {v: k for k, v in _ATOM_KIND_TO_ID.items()}
@@ -1180,11 +1307,14 @@ _ATOM_DEFAULT_SCALE: dict[AtomId, ScaleFmt] = {
     AtomId.INT4_ASYM_ZP: ScaleFmt.BLK64_FP16_ZP,
     AtomId.RVQ_27B: ScaleFmt.BLK64_FP16,
     AtomId.QJL_1B: ScaleFmt.BLK64_FP16,
+    AtomId.ZERO: ScaleFmt.NONE,
+    AtomId.STREAM_LUT_I8: ScaleFmt.PER_ROW_FP32,
 }
 
 _ATOM_DEFAULT_LUT: dict[AtomId, LutKind] = {
     AtomId.LUT4_16: LutKind.LUT16_F32,
     AtomId.FP4_E2M1: LutKind.NVFP4_GSCALE,
+    AtomId.STREAM_LUT_I8: LutKind.LUT_I8_SRAM,
 }
 
 
@@ -1264,7 +1394,11 @@ class CodecDescriptor:
             return cls(AtomId.INT4_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
         if sc == StorageCodec.ROUTER_SUBSPACE_6B:
             return cls(AtomId.INT6_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
-        return cls(AtomId.INT4_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
+        if sc == StorageCodec.ZERO:
+            return cls(AtomId.ZERO, ScaleFmt.NONE, BasisKind.IDENTITY, 0)
+        if sc == StorageCodec.STREAM_LUT_I8:
+            return cls(AtomId.STREAM_LUT_I8, ScaleFmt.PER_ROW_FP32, BasisKind.FWHT64, wr, lut_kind=LutKind.LUT_I8_SRAM)
+        return cls(AtomId.STREAM_LUT_I8, ScaleFmt.PER_ROW_FP32, BasisKind.FWHT64, wr, sparse_k=2, lut_kind=LutKind.LUT_I8_SRAM)
 
     @property
     def is_rotated(self) -> bool:
@@ -1272,7 +1406,11 @@ class CodecDescriptor:
 
     @property
     def sparse_val_bytes(self) -> int:
-        return 4 if self.sparse_dt == SparseDtype.FP32 else 2
+        if self.sparse_dt == SparseDtype.FP32:
+            return 4
+        if self.sparse_dt == SparseDtype.INT8:
+            return 1
+        return 2
 
     def block64_data_bytes(self) -> int:
         return {
@@ -1288,6 +1426,8 @@ class CodecDescriptor:
             AtomId.FP8_E4M3: 64,
             AtomId.RVQ_27B: 27,
             AtomId.QJL_1B: 8,
+            AtomId.ZERO: 0,
+            AtomId.STREAM_LUT_I8: 16,
         }[self.atom]
 
     def block64_scale_bytes(self) -> int:
@@ -1305,6 +1445,8 @@ class CodecDescriptor:
             return 64
         if self.lut_kind == LutKind.NVFP4_GSCALE:
             return 16
+        if self.lut_kind == LutKind.LUT_I8_SRAM:
+            return 64
         return 0
 
     def block64_sparse_bytes(self) -> int:
@@ -1336,6 +1478,10 @@ class CodecDescriptor:
         return "+".join(parts)
 
     def to_legacy_storage_codec(self) -> StorageCodec | None:
+        if self.atom == AtomId.ZERO:
+            return StorageCodec.ZERO
+        if self.atom == AtomId.STREAM_LUT_I8:
+            return StorageCodec.STREAM_LUT_I8
         if self.scale_fmt == ScaleFmt.PER_ROW_FP32:
             return None
         if self.sparse_k == 0 and self.basis == BasisKind.IDENTITY:
@@ -1474,7 +1620,9 @@ def lower_expr_to_descriptor(expr: CodecExpr) -> CodecDescriptor | None:
             if cur.block_size != 64 or cur.k_outliers < 0 or cur.k_outliers > 7:
                 return None
             sparse_k = int(cur.k_outliers)
-            if isinstance(cur.outlier, CodecAtom) and cur.outlier.kind == AtomKind.FP32:
+            if isinstance(cur.outlier, CodecAtom) and cur.outlier.kind == AtomKind.INT8:
+                sparse_dt = SparseDtype.INT8
+            elif isinstance(cur.outlier, CodecAtom) and cur.outlier.kind == AtomKind.FP32:
                 # Default Metal/CUDA sparse overlay stores BF16 (2B) unless FP32 explicitly requested via 32b meta
                 sparse_dt = (
                     SparseDtype.FP32
@@ -1487,6 +1635,16 @@ def lower_expr_to_descriptor(expr: CodecExpr) -> CodecDescriptor | None:
         else:
             break
 
+    if isinstance(cur, StreamLutCode):
+        return CodecDescriptor(
+            atom=AtomId.STREAM_LUT_I8,
+            scale_fmt=cur.scale_fmt,
+            basis=basis,
+            walsh_row=walsh_row,
+            sparse_k=sparse_k,
+            sparse_dt=sparse_dt,
+            lut_kind=LutKind.LUT_I8_SRAM if cur.codebook_codomain == "int8" else LutKind.LUT16_F32,
+        )
     if not isinstance(cur, CodecAtom):
         return None
     atom_id = _ATOM_KIND_TO_ID.get(cur.kind)
@@ -1950,6 +2108,8 @@ def adjoint_codec_expr(expr: CodecExpr) -> CodecExpr:
     """
     if isinstance(expr, CodecAtom):
         return replace(expr, is_adjoint=not expr.is_adjoint)
+    if isinstance(expr, StreamLutCode):
+        return replace(expr, is_adjoint=not expr.is_adjoint)
     if isinstance(expr, DiagonalGauge):
         return DiagonalGauge(
             inner=adjoint_codec_expr(expr.inner),
@@ -2176,6 +2336,90 @@ def lower_to_micro_ir(
     return lower_codec_expr(expr, direction=direction, skip_fwht=skip_fwht)
 
 
+# Bottom-of-lattice honest computable default (2-bit SRAM/SIMD LUT weight @ 4-bit split activation -> INT@INT).
+# Any internal pass or uncontracted edge that has no authority to negotiate distortion with downstream
+# numerics-users lands here rather than receiving a silent BF16/FP32 bailout.
+DEFAULT_MINIMAL_WEIGHT_CODEC: CodecExpr = OrthoWrap(
+    RAD_FWHT64_BASIS,
+    SparseOutlierSplit(
+        k_outliers=2,
+        block_size=64,
+        outlier=ATOM_INT8,
+        bulk=StreamLutCode(
+            bits_per_index=2,
+            group_dim=1,
+            stages=1,
+            codebook_codomain="int8",
+            dyadic_default=True,
+            block_size=64,
+            scale_fmt=ScaleFmt.PER_ROW_FP32,
+        ),
+    ),
+)
+
+DEFAULT_MINIMAL_ACT_CODEC: CodecExpr = OrthoWrap(
+    RAD_FWHT64_BASIS,
+    SparseOutlierSplit(
+        k_outliers=2,
+        block_size=64,
+        outlier=ATOM_INT8,
+        bulk=ATOM_INT4,
+    ),
+)
+
+
+def make_default_minimal_weight_codec(k_total: int = 0, *, depth_idx: int = 0) -> CodecExpr:
+    """Construct the canonical 2-bit SRAM-LUT + outlier/block-split weight default."""
+    basis = antithetic_fwht64_basis(depth_idx) if depth_idx > 0 else RAD_FWHT64_BASIS
+    bulk_lut = StreamLutCode(
+        bits_per_index=2,
+        group_dim=1,
+        stages=1,
+        codebook_codomain="int8",
+        dyadic_default=True,
+        block_size=64,
+        scale_fmt=ScaleFmt.PER_ROW_FP32,
+    )
+    single = OrthoWrap(basis, SparseOutlierSplit(k_outliers=2, block_size=64, outlier=ATOM_INT8, bulk=bulk_lut))
+    if k_total >= 128 and (k_total % 64) == 0:
+        hi_w = min(64, max(64, (k_total // 16) // 64 * 64))
+        lo_w = k_total - hi_w
+        if lo_w >= 64:
+            hi_lut = StreamLutCode(
+                bits_per_index=4,
+                group_dim=1,
+                stages=1,
+                codebook_codomain="int8",
+                dyadic_default=False,
+                block_size=64,
+                scale_fmt=ScaleFmt.PER_ROW_FP32,
+            )
+            return BlockSplitSum(
+                strata=(
+                    BlockStratum(name="outlier_hi", width=hi_w, codec=OrthoWrap(basis, hi_lut)),
+                    BlockStratum(name="bulk_lo", width=lo_w, codec=single),
+                ),
+            )
+    return single
+
+
+def make_default_minimal_act_codec(k_total: int = 0, *, depth_idx: int = 0) -> CodecExpr:
+    """Construct the canonical 4-bit split-block + outlier-split activation default."""
+    basis = antithetic_fwht64_basis(depth_idx) if depth_idx > 0 else RAD_FWHT64_BASIS
+    single = OrthoWrap(basis, SparseOutlierSplit(k_outliers=2, block_size=64, outlier=ATOM_INT8, bulk=ATOM_INT4))
+    if k_total >= 128 and (k_total % 64) == 0:
+        hi_w = min(64, max(64, (k_total // 16) // 64 * 64))
+        lo_w = k_total - hi_w
+        if lo_w >= 64:
+            return BlockSplitSum(
+                strata=(
+                    BlockStratum(name="outlier_hi", width=hi_w, codec=OrthoWrap(basis, ATOM_INT8)),
+                    BlockStratum(name="bulk_lo", width=lo_w, codec=single),
+                ),
+            )
+    return single
+
+
 __all__ = [
     "ATOM_FP32",
     "ATOM_FP4_E2M1",
@@ -2186,6 +2430,7 @@ __all__ = [
     "ATOM_LUT4_16",
     "ATOM_RVQ_27B",
     "ATOM_WIRE_BF16",
+    "ATOM_ZERO",
     "AtomId",
     "AtomKind",
     "BasisKind",
@@ -2195,6 +2440,9 @@ __all__ = [
     "CodecDescriptor",
     "CodecExpr",
     "CodecSynthesisResult",
+    "DEFAULT_MINIMAL_ACT_CODEC",
+    "DEFAULT_MINIMAL_WEIGHT_CODEC",
+    "DYADIC_LUT2_I8",
     "DiagonalGauge",
     "KVCacheCodec",
     "LutKind",
@@ -2206,6 +2454,7 @@ __all__ = [
     "ScaleFmt",
     "SparseDtype",
     "SparseOutlierSplit",
+    "StreamLutCode",
     "SubspaceSplitSum",
     "TensorMoments",
     "WireCodecExpr",
@@ -2220,6 +2469,8 @@ __all__ = [
     "lower_atom_to_storage_codec",
     "lower_expr_to_descriptor",
     "lower_to_micro_ir",
+    "make_default_minimal_act_codec",
+    "make_default_minimal_weight_codec",
     "measure_tensor_moments",
     "prove_bf16_suboptimality",
     "recover_walsh_row64",

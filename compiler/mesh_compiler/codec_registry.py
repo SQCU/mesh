@@ -50,6 +50,8 @@ class StorageCodec(IntEnum):
     SEL2_HAD_INT6 = 12
     ROUTER_SUBSPACE_4B = 13
     ROUTER_SUBSPACE_6B = 14
+    ZERO = 15
+    STREAM_LUT_I8 = 16
 
 
 class ExecCodomain(IntEnum):
@@ -504,6 +506,32 @@ CODEC_DEFINITIONS: dict[str, CodecDefinition] = {
         kl_ref=0.0005,
         snr_db=34.0,
     ),
+    "zero_null_v1": CodecDefinition(
+        canonical_id="zero_null_v1",
+        family="weight",
+        avg_bpe_payload=0.0,
+        block_elems=64,
+        block_bytes=0,
+        k_align=1,
+        basis=IDENTITY_BASIS,
+        abi_ids=MappingProxyType({"mesh_wcodec_h": 15}),
+        storage_codec=StorageCodec.ZERO,
+        kl_ref=0.0,
+        snr_db=140.0,
+    ),
+    "stream_lut_i8_b2_v1": CodecDefinition(
+        canonical_id="stream_lut_i8_b2_v1",
+        family="weight",
+        avg_bpe_payload=2.0,
+        block_elems=64,
+        block_bytes=16,
+        k_align=64,
+        basis=RAD_FWHT64_BASIS,
+        abi_ids=MappingProxyType({"mesh_wcodec_h": 16}),
+        storage_codec=StorageCodec.STREAM_LUT_I8,
+        kl_ref=0.085,
+        snr_db=15.5,
+    ),
     "keqv_had6_v1": CodecDefinition(
         canonical_id="keqv_had6_v1",
         family="kv_cache",
@@ -884,6 +912,7 @@ STORAGE_CODEC_STRUCTURES: dict[StorageCodec, CodecStructure] = {
         k_align=64,
         basis_ops_per_elem=18.0,
         unpack_ops_by_operand=(
+            (HwOperand.I8, 2.0),
             (HwOperand.FP8, 4.5),
             (HwOperand.BF16, 4.5),
             (HwOperand.F16, 4.5),
@@ -891,6 +920,7 @@ STORAGE_CODEC_STRUCTURES: dict[StorageCodec, CodecStructure] = {
         pack_ops_per_elem=12000.0,
         sram_lut_bytes=64,
         requires_aot=True,
+        supports_had_passthrough=True,
         load_efficiency=0.95,
         store_efficiency=0.80,
     ),
@@ -928,12 +958,48 @@ STORAGE_CODEC_STRUCTURES: dict[StorageCodec, CodecStructure] = {
         block_elems=64,
         k_align=64,
         basis_ops_per_elem=0.0,
-        unpack_ops_by_operand=((HwOperand.BF16, 3.0), (HwOperand.F16, 3.0)),
+        unpack_ops_by_operand=(
+            (HwOperand.I8, 3.0),
+            (HwOperand.BF16, 3.0),
+            (HwOperand.F16, 3.0),
+        ),
         pack_ops_per_elem=15000.0,
         sram_lut_bytes=4096,
         requires_aot=True,
         load_efficiency=0.96,
         store_efficiency=0.80,
+    ),
+    StorageCodec.ZERO: CodecStructure(
+        bpe_payload=0.0,
+        block_elems=64,
+        k_align=1,
+        basis_ops_per_elem=0.0,
+        unpack_ops_by_operand=(
+            (HwOperand.I8, 0.0),
+            (HwOperand.BF16, 0.0),
+            (HwOperand.F16, 0.0),
+        ),
+        pack_ops_per_elem=0.0,
+        supports_had_passthrough=True,
+        load_efficiency=1.0,
+        store_efficiency=1.0,
+    ),
+    StorageCodec.STREAM_LUT_I8: CodecStructure(
+        bpe_payload=2.0,
+        block_elems=64,
+        k_align=64,
+        basis_ops_per_elem=18.0,
+        unpack_ops_by_operand=(
+            (HwOperand.I8, 1.5),
+            (HwOperand.BF16, 3.5),
+            (HwOperand.F16, 3.5),
+        ),
+        pack_ops_per_elem=14000.0,
+        sram_lut_bytes=64,
+        requires_aot=True,
+        supports_had_passthrough=True,
+        load_efficiency=0.97,
+        store_efficiency=0.85,
     ),
     StorageCodec.BS46: CodecStructure(
         bpe_payload=5.25,
@@ -1036,6 +1102,8 @@ STORAGE_CODEC_TO_CANONICAL: dict[StorageCodec, str] = {
     StorageCodec.BS46: "keqv_bs46_v1",
     StorageCodec.ROUTER_SUBSPACE_4B: "router_subspace_5b_v1",
     StorageCodec.ROUTER_SUBSPACE_6B: "router_subspace_7b_v1",
+    StorageCodec.ZERO: "zero_null_v1",
+    StorageCodec.STREAM_LUT_I8: "stream_lut_i8_b2_v1",
 }
 
 
