@@ -7558,6 +7558,17 @@ def _emit_compiled_metal_from_ir(
                     and _a0.outputs[0] not in _out_set_fq
                     and _cc_fq.get(_a0.outputs[0], 0) == 1
                     and int(_a0.u[2]) <= 8192 and (int(_a0.u[2]) % 64) == 0
+                    and (
+                        int(_a0.u[1]) < 256
+                        or os.environ.get("MESH_STREAM_ALLREDUCE", "1") == "0"
+                        or (
+                            int(_a0.u[1]) >= 1024
+                            and (
+                                (_a0.crossing_spec is not None and int(_a0.crossing_spec[2]) == MG_WIRE_GATHER)
+                                or ((_a0.crossing_spec is None or int(_a0.crossing_spec[2]) < 0) and wm_str == "gather")
+                            )
+                        )
+                    )
                     and _p1.kind == _MG_AIR_FQ
                     and "pack_domain" in _p1.attrs
                     and _p1.attrs["pack_domain"].get("kind") == "quant_row_i8"

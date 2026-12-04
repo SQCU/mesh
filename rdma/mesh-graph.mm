@@ -371,18 +371,12 @@ inline void ep_pack_had(device uchar *dst_raw, float a, float b, uint mode, uint
   }
 }
 inline float2 ep_had_coeff(const device uchar *src_raw, uint mode, uint lane) {
+  const coherent(system) device uchar *src = (const coherent(system) device uchar *)src_raw;
   if (mode == 6u) {
-    uint w = (lane < 13u) ? ((const coherent(system) device uint *)src_raw)[lane] : 0u;
-    uint off = (lane >> 1u) * 3u;
-    uint wi = off >> 2u;
-    uint sh = (off & 3u) << 3u;
-    uint w0 = simd_shuffle(w, ushort(wi));
-    uint w1 = simd_shuffle(w, ushort(min(wi + 1u, 11u)));
-    uint word24 = (sh == 0u) ? (w0 & 0xFFFFFFu) : (((w0 >> sh) | (w1 << (32u - sh))) & 0xFFFFFFu);
-    uint sc_w = simd_shuffle(w, ushort(12u));
-    float sc = float(as_type<half2>(sc_w).x);
-    uint pair = word24 >> (12u * (lane & 1u));
-    return float2(int(pair & 63u) - 31, int((pair >> 6) & 63u) - 31) * sc;
+    uint off = (lane / 2u) * 3u;
+    uint word = uint(src[off]) | (uint(src[off + 1u]) << 8) | (uint(src[off + 2u]) << 16);
+    uint pair = word >> (12u * (lane & 1u));
+    return float2(int(pair & 63u) - 31, int((pair >> 6) & 63u) - 31) * float(((const coherent(system) device half *)(src_raw + 48))[0]);
   }
   return float2(((const coherent(system) device char2 *)src_raw)[lane]) * ((const coherent(system) device float *)(src_raw + 64))[0];
 }
@@ -453,39 +447,27 @@ inline uchar ep_e4m3_encode(float v) {
 }
 // Block-16 NVFP4 wire packet: 9 bytes per 16 elems ([8B E2M1 data, 1B E4M3 scale]) -> 36B / 64 elems (0.5625 B/elem).
 inline void ep_pack_nvfp4(device uchar *dst_raw, float a, float b, uint lane) {
+  coherent(system) device uchar *dst = (coherent(system) device uchar *)dst_raw;
   float sb_amax = ep_subblock16_max(max(fabs(a), fabs(b)));
   uchar sf_u8 = ep_e4m3_encode(clamp(sb_amax * (1.0f / 6.0f), 0.0f, 448.0f));
   float sf_val = ep_e4m3_decode(sf_u8);
   float inv_q = (sf_val > 0.0f) ? (1.0f / sf_val) : 0.0f;
   uint fa = ep_e2m1_encode(a * inv_q);
   uint fb = ep_e2m1_encode(b * inv_q);
-  uint pk = (fa & 0xFu) | ((fb & 0xFu) << 4u);
-  uint sf = uint(sf_u8);
-  uint out_w = 0u;
-  uint base_pos = min(lane, 8u) * 4u;
-  #pragma unroll
-  for (uint k = 0u; k < 4u; ++k) {
-    uint pos = base_pos + k;
-    uint sb_p = pos / 9u;
-    uint sl_p = pos % 9u;
-    uint v_pk = simd_shuffle(pk, ushort(sb_p * 8u + min(sl_p, 7u)));
-    uint v_sf = simd_shuffle(sf, ushort(sb_p * 8u));
-    uint bv = (sl_p == 8u) ? v_sf : v_pk;
-    out_w |= (bv << (k * 8u));
-  }
-  if (lane < 9u) ((coherent(system) device uint *)dst_raw)[lane] = out_w;
-}
-inline float2 ep_nvfp4_decode(const device uchar *src_raw, uint lane) {
-  uint w = (lane < 9u) ? ((const coherent(system) device uint *)src_raw)[lane] : 0u;
   uint sb = lane >> 3u;
   uint sl = lane & 7u;
-  uint pk_pos = sb * 9u + sl;
-  uint sf_pos = sb * 9u + 8u;
-  uint pk_w = simd_shuffle(w, ushort(pk_pos >> 2u));
-  uchar pk = uchar((pk_w >> ((pk_pos & 3u) << 3u)) & 0xFFu);
-  uint sf_w = simd_shuffle(w, ushort(sf_pos >> 2u));
-  uchar sf_u8 = uchar((sf_w >> ((sf_pos & 3u) << 3u)) & 0xFFu);
-  return float2(ep_e2m1_decode(uint(pk) & 0xFu), ep_e2m1_decode((uint(pk) >> 4u) & 0xFu)) * ep_e4m3_decode(sf_u8);
+  dst[sb * 9u + sl] = uchar((fa & 0xFu) | ((fb & 0xFu) << 4u));
+  if (sl == 0u) {
+    dst[sb * 9u + 8u] = sf_u8;
+  }
+}
+inline float2 ep_nvfp4_decode(const device uchar *src_raw, uint lane) {
+  const coherent(system) device uchar *src = (const coherent(system) device uchar *)src_raw;
+  uint sb = lane >> 3u;
+  uint sl = lane & 7u;
+  uchar pk = src[sb * 9u + sl];
+  float sf_val = ep_e4m3_decode(src[sb * 9u + 8u]);
+  return float2(ep_e2m1_decode(uint(pk) & 0xFu), ep_e2m1_decode((uint(pk) >> 4u) & 0xFu)) * sf_val;
 }
 kernel void mg_nvfp4_gather_sum(const device ulong *table [[buffer(0)]], const device uchar *arena [[buffer(1)]],
                                 const device uint *land [[buffer(2)]], const device bfloat2 *own [[buffer(3)]],
@@ -504,7 +486,6 @@ kernel void mg_nvfp4_gather_sum(const device ulong *table [[buffer(0)]], const d
     tg_phys[i] = active ? mesh_poll_land(table, land[lbase + i * ppf + pg], 0u) : 0xffffffffu;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  mesh_sys_fence();
   const uint blk0 = pg * 113u;
   const uint blk1 = min(blk0 + 113u, total_blocks);
   for (uint block = blk0 + sg; block < blk1; block += 8u) {
@@ -544,7 +525,6 @@ kernel void mg_had6_gather_sum(const device ulong *table [[buffer(0)]], const de
     tg_phys[i] = active ? mesh_poll_land(table, land[lbase + i * ppf + pg], 0u) : 0xffffffffu;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  mesh_sys_fence();
   const uint blk0 = pg * 78u;
   const uint blk1 = min(blk0 + 78u, total_blocks);
   for (uint block = blk0 + sg; block < blk1; block += 8u) {
@@ -1227,7 +1207,6 @@ template [[host_name("mg_write_pub_f32")]] [[kernel]] void mg_write_pub<float>(d
       ((device char2 *)(dst + 4ul))[lane] = char2(clamp(int(rint(a * inv_s)), -127, 127), clamp(int(rint(b * inv_s)), -127, 127));
     }
   }
-  mesh_sys_fence();
   threadgroup_barrier(mem_flags::mem_device);
   if (i == 0u) {
     mesh_sys_fence();
