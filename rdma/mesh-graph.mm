@@ -6,6 +6,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <unistd.h>
 
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include "mesh-graph.h"
+#include "mesh-caps.h"
 #include "mesh-fwht-traits.h"
 #include "mesh-simdt.h"
 #include "mesh-simdt-bwd.h"
@@ -210,7 +212,61 @@ struct CrossingSlot {
   uint32_t strip_pages = 0;
   uint32_t strip_port_heads[kGenSlots][kMaxRowStrips][8] = {};
   uint32_t strip_tail_head[kGenSlots][kMaxRowStrips] = {};
+  uint32_t pinned_transport_mode = MG_TRANSPORT_AUTO;
+  uint32_t pinned_strip_count = 0u;
+  uint32_t pinned_multipath = 0u;
+  uint32_t solved_transport_mode = MG_TRANSPORT_DB_GATHER;
+  uint32_t solved_multipath = 0u;
 };
+
+struct StreamLutKernelDesc {
+  const char *kbase;
+  uint32_t tile_m;
+  uint32_t tg_threads;
+};
+
+static constexpr StreamLutKernelDesc kStreamLutKernels[4] = {
+    {nullptr, 0u, 0u},
+    {"mg_wcodec_stream_lut_i8_nax_16_ks2", 16u, 64u},
+    {"mg_wcodec_stream_lut_i8_nax_32_ks4", 32u, 128u},
+    {"mg_wcodec_stream_lut_i8_nax_64",     64u, 128u},
+};
+
+static uint32_t query_local_gpu_cores() {
+  static uint32_t cached = 0u;
+  if (cached != 0u) return cached;
+  uint32_t cores = 40u;
+  void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+  if (iokit) {
+    using MatchFn = CFMutableDictionaryRef (*)(const char *);
+    using GetSvcFn = uint32_t (*)(uint32_t, CFDictionaryRef);
+    using CreatePropFn = CFTypeRef (*)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t);
+    using ReleaseFn = int (*)(uint32_t);
+    auto fn_match = reinterpret_cast<MatchFn>(dlsym(iokit, "IOServiceMatching"));
+    auto fn_get = reinterpret_cast<GetSvcFn>(dlsym(iokit, "IOServiceGetMatchingService"));
+    auto fn_prop = reinterpret_cast<CreatePropFn>(dlsym(iokit, "IORegistryEntryCreateCFProperty"));
+    auto fn_rel = reinterpret_cast<ReleaseFn>(dlsym(iokit, "IOObjectRelease"));
+    if (fn_match && fn_get && fn_prop && fn_rel) {
+      CFMutableDictionaryRef dict = fn_match("AGXAccelerator");
+      if (dict) {
+        const uint32_t svc = fn_get(0u, dict);
+        if (svc != 0u) {
+          CFTypeRef prop = fn_prop(svc, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0u);
+          if (prop) {
+            NSNumber *num = (__bridge_transfer NSNumber *)prop;
+            if ([num isKindOfClass:[NSNumber class]]) {
+              const int v = [num intValue];
+              if (v > 0 && v <= 512) cores = static_cast<uint32_t>(v);
+            }
+          }
+          fn_rel(svc);
+        }
+      }
+    }
+  }
+  cached = cores;
+  return cached;
+}
 
 struct RingWeightSlot {
   uint32_t donor_rank = 0;
@@ -4172,6 +4228,7 @@ struct mesh_graph {
   bool use_concurrent = false;
   uint32_t fused_i8_count = 0;
   std::vector<uint32_t> op_wave;
+  std::vector<uint8_t> op_tile_plan_id;
   std::vector<std::vector<uint32_t>> waves;
   std::vector<std::vector<int>> wave_bar_bufs;
   std::vector<uint8_t> wave_bar_flags;
@@ -8382,10 +8439,23 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               const uint32_t b_bits = (cdesc.atom == MG_ATOM_ZERO)
                   ? 0u
                   : ((((op.u[6] >> 22u) & 0x7u) != 0u) ? ((op.u[6] >> 22u) & 0x7u) : 2u);
-              const bool use_ks2_16 = (M <= 16u && (K >= 128u));
-              const bool use_ks4_32 = (!use_ks2_16 && M <= 64u && (K >= 256u));
-              const uint32_t tsz_l = use_ks2_16 ? 16u : (use_ks4_32 ? 32u : 64u);
-              const uint32_t tg_th = use_ks2_16 ? 64u : 128u;
+              const ptrdiff_t op_i = &op - g->ops.data();
+              uint32_t tile_plan_id =
+                  (op_i >= 0 && static_cast<size_t>(op_i) < g->op_tile_plan_id.size() &&
+                   g->op_tile_plan_id[static_cast<size_t>(op_i)] != MESH_TILE_PLAN_AUTO)
+                      ? static_cast<uint32_t>(g->op_tile_plan_id[static_cast<size_t>(op_i)])
+                      : ((op.u[6] >> 16u) & 0x7u);
+              if (tile_plan_id == MESH_TILE_PLAN_AUTO || tile_plan_id > MESH_TILE_PLAN_64x64_DB) {
+                const uint32_t sram_b = g->dev
+                    ? static_cast<uint32_t>([g->dev maxThreadgroupMemoryLength])
+                    : 32768u;
+                const struct mesh_tile_plan tp = mesh_caps_solve_tile_plan(
+                    query_local_gpu_cores(), sram_b ? sram_b : 32768u, M, N, K, b_bits);
+                tile_plan_id = tp.tile_plan_id;
+              }
+              const StreamLutKernelDesc &kd = kStreamLutKernels[tile_plan_id];
+              const uint32_t tsz_l = kd.tile_m;
+              const uint32_t tg_th = kd.tg_threads;
               const uint32_t grid_x = (M + tsz_l - 1u) / tsz_l;
               const uint32_t grid_y = (N + tsz_l - 1u) / tsz_l;
 
@@ -8436,9 +8506,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               }
 
               const uint32_t fpub_fc = fused_pub ? 1u : 0u;
-              const char* kbase = use_ks2_16 ? "mg_wcodec_stream_lut_i8_nax_16_ks2"
-                                             : (use_ks4_32 ? "mg_wcodec_stream_lut_i8_nax_32_ks4"
-                                                           : "mg_wcodec_stream_lut_i8_nax_64");
+              const char *kbase = kd.kbase;
               std::string key = std::string(kbase) + "_b" + std::to_string(b_bits) + "_p" + std::to_string(fpub_fc);
               id<MTLComputePipelineState> lut_pso = nil;
               auto it_p = g->psos.find(key);
@@ -13251,6 +13319,34 @@ int mesh_graph_set_crossing_qos(mesh_graph_t *g, int cid, uint32_t coflow_id,
   return 0;
 }
 
+int mesh_graph_set_crossing_transport(mesh_graph_t *g, int cid, uint32_t transport_mode,
+                                      uint32_t strip_count, uint32_t multipath) {
+  if (!g || cid < 0 || static_cast<size_t>(cid) >= g->crossings.size()) return -EINVAL;
+  if (transport_mode > MG_TRANSPORT_DIRECT_RING || multipath > 1u) return -EINVAL;
+  if (strip_count > CrossingSlot::kMaxRowStrips) return -EINVAL;
+  CrossingSlot &c = g->crossings[static_cast<size_t>(cid)];
+  c.pinned_transport_mode = transport_mode;
+  c.pinned_strip_count = strip_count;
+  c.pinned_multipath = multipath;
+  return 0;
+}
+
+int mesh_graph_query_dma_caps(mesh_graph_t *g, struct mesh_dma_caps *out_caps) {
+  if (!out_caps) return -EINVAL;
+  const uint32_t gpu_cores = query_local_gpu_cores();
+  const uint32_t sram_bytes = (g && g->dev)
+      ? static_cast<uint32_t>([g->dev maxThreadgroupMemoryLength])
+      : 32768u;
+  mesh_switch_query_dma_caps((g && g->attached) ? &g->ctx : nullptr,
+                             kGenSlots, CrossingSlot::kMaxRowStrips,
+                             gpu_cores, sram_bytes ? sram_bytes : 32768u,
+                             out_caps);
+  if (g && g->gpu_ring_slots > 0u) {
+    out_caps->direct_ring_slots = g->gpu_ring_slots;
+  }
+  return 0;
+}
+
 int mesh_graph_add_ring_weight_slot(mesh_graph_t *g, uint32_t donor_rank,
                                     uint32_t dst_rank, uint32_t nbytes) {
   if (!g || nbytes == 0u) return -EINVAL;
@@ -13856,6 +13952,27 @@ int mesh_graph_compile(mesh_graph_t *g) {
     }
     fuse_pack_i8_pass(g);
     build_concurrent_waves(g);
+    struct mesh_dma_caps dma_caps{};
+    mesh_graph_query_dma_caps(g, &dma_caps);
+    g->op_tile_plan_id.assign(g->ops.size(), MESH_TILE_PLAN_AUTO);
+    std::vector<float> op_compute_us(g->ops.size(), 0.0f);
+    for (size_t oi = 0; oi < g->ops.size(); ++oi) {
+      const auto &op = g->ops[oi];
+      if (op.kind != MG_OP_WCODEC_LINEAR && op.kind != MG_OP_WCODEC_LINEAR_PUBLISH) continue;
+      const MgCodecDesc cd = mg_codec_desc_decode(op.u[3], op.u[6]);
+      if (cd.atom != MG_ATOM_ZERO && cd.atom != MG_ATOM_STREAM_LUT_I8) continue;
+      const uint32_t raw_tid = (op.u[6] >> 16u) & 0x7u;
+      if (raw_tid > MESH_TILE_PLAN_64x64_DB) return -EINVAL;
+      const uint32_t b_bits = (cd.atom == MG_ATOM_ZERO)
+          ? 0u
+          : ((((op.u[6] >> 22u) & 0x7u) != 0u) ? ((op.u[6] >> 22u) & 0x7u) : 2u);
+      const struct mesh_tile_plan tp = (raw_tid == MESH_TILE_PLAN_AUTO)
+          ? mesh_caps_solve_tile_plan(dma_caps.gpu_cores, dma_caps.gpu_sram_bytes, op.u[0], op.u[1], op.u[2], b_bits)
+          : mesh_caps_tile_plan_for_id(raw_tid, dma_caps.gpu_cores, dma_caps.gpu_sram_bytes, op.u[0], op.u[1], op.u[2], b_bits);
+      if (tp.sram_bytes > dma_caps.gpu_sram_bytes) return -EINVAL;
+      g->op_tile_plan_id[oi] = static_cast<uint8_t>(tp.tile_plan_id);
+      op_compute_us[oi] = tp.est_us;
+    }
     if (g->world_size > 1 && !g->crossings.empty()) {
       // Exact wave-liveness interval coloring of /mesh0 crossing TX + landing slabs
       // (replaces blind kCrossingRing=8 heuristic: sequential layers use 2 slabs instead of 8,
@@ -14054,49 +14171,80 @@ int mesh_graph_compile(mesh_graph_t *g) {
           c.land[r].assign(base, base + cnt);
         }
       }
-      if (g->gpu_ring_id >= 0) {
+      {
         std::unordered_set<uint32_t> pinned_set(g->static_pinned_pages.begin(), g->static_pinned_pages.end());
         const uint32_t me = static_cast<uint32_t>(g->rank);
         const uint32_t nr = static_cast<uint32_t>(g->world_size);
-        const uint32_t max_ring_pushes = std::max<uint32_t>(1u, g->gpu_ring_slots / 4u);
-        uint32_t total_ring_pushes = 0u;
-        for (size_t ci = 0; ci < g->crossings.size(); ++ci) {
+        const size_t n_cx = g->crossings.size();
+        std::vector<struct mesh_crossing_spec> specs(n_cx);
+        std::vector<struct mesh_crossing_plan> pinned_plans(n_cx);
+        std::vector<struct mesh_crossing_plan> solved_plans(n_cx);
+        for (size_t ci = 0; ci < n_cx; ++ci) {
           auto &c = g->crossings[ci];
+          struct mesh_crossing_spec sp{};
+          sp.pages_per_frame = c.pages_per_frame;
+          uint32_t dst_nodes[kMaxRanks] = {};
+          uint32_t n_dst = 0u;
+          if (!c.route_edges.empty()) {
+            for (const auto &re : c.route_edges) {
+              if (re.dst_rank >= nr || re.dst_rank == me) continue;
+              const uint32_t dn = g->nodes[re.dst_rank];
+              bool dup = false;
+              for (uint32_t k = 0u; k < n_dst; ++k) if (dst_nodes[k] == dn) { dup = true; break; }
+              if (!dup && n_dst < kMaxRanks) dst_nodes[n_dst++] = dn;
+            }
+          } else {
+            for (uint32_t r = 0u; r < nr; ++r) {
+              if (r == me) continue;
+              if (c.peer_mask != 0u && ((c.peer_mask >> r) & 1u) == 0u) continue;
+              if (n_dst < kMaxRanks) dst_nodes[n_dst++] = g->nodes[r];
+            }
+          }
+          mesh_switch_query_link_summary(&g->ctx, dst_nodes, n_dst, &sp.link);
           const bool zc_ok = (!c_needs_tx_slab[ci] && !c_zc_tx_conflict[ci] && c_zc_tx_page[ci] != MESH_PAGE_NONE && g->page_table_owns_mesh0);
           const bool slab_ok = (c_needs_tx_slab[ci] && c.src_base_page != MESH_PAGE_NONE);
-          const bool is_hier_phase = (nr > 2u && c.peer_mask != 0u && static_cast<uint32_t>(__builtin_popcount(c.peer_mask)) < (nr - 1u));
-          // Detect whether a StreamLutCode / ATOM_ZERO WCODEC_LINEAR_PUBLISH op targets this crossing
-          // and pick super-strip count <= 4 bounded by gpu_ring_slots / 4 across the entire graph.
-          // Multi-strip direct_gpu_ring streaming is restricted to direct 2-node topologies (nr == 2)
-          // or small hierarchical phases (ppf < 128): on nr > 2 non-clique relays, large crossings
-          // (ppf >= 128) MUST use DB_GATHER Steiner multicast rather than flat static direct chains!
-          uint32_t desired_strips = 0u;
-          const bool strip_topo_ok = (nr == 2u) || (is_hier_phase && c.pages_per_frame < 128u);
-          if (strip_topo_ok) {
-            for (const auto &op : g->ops) {
-              if (op.kind == MG_OP_WCODEC_LINEAR_PUBLISH && op.u[7] == ci) {
-                const MgCodecDesc cd = mg_codec_desc_decode(op.u[3], op.u[6]);
-                if (cd.atom == MG_ATOM_ZERO || cd.atom == MG_ATOM_STREAM_LUT_I8) {
-                  const uint32_t op_m = op.u[0];
-                  const uint32_t tsz_op = (op_m <= 16u && op.u[2] >= 128u) ? 16u : ((op_m <= 64u && op.u[2] >= 256u) ? 32u : 64u);
-                  const uint32_t gx = (op_m + tsz_op - 1u) / tsz_op;
-                  for (uint32_t cand : {4u, 2u}) {
-                    if (cand <= gx && (gx % cand) == 0u &&
-                        (c.pages_per_frame % cand) == 0u && ((c.pages_per_frame / cand) % 8u) == 0u &&
-                        (total_ring_pushes + cand) <= max_ring_pushes) {
-                      desired_strips = cand;
-                      break;
-                    }
-                  }
-                }
+          sp.can_direct_ring = (g->gpu_ring_id >= 0 && gather_wire(c.wire_mode) && !c.ep_crossing &&
+                                !c.is_argmax && !c.ep_reduce && c.prio == 0u && c.pacing_bulk8 == 0u &&
+                                (zc_ok || slab_ok) && sp.link.n_peers > 0u) ? 1u : 0u;
+          for (size_t oi = 0; oi < g->ops.size(); ++oi) {
+            const auto &op = g->ops[oi];
+            if (op.kind == MG_OP_WCODEC_LINEAR_PUBLISH && op.u[7] == ci) {
+              const uint32_t tid = g->op_tile_plan_id[oi];
+              if (tid >= MESH_TILE_PLAN_16x16_KS2 && tid <= MESH_TILE_PLAN_64x64_DB) {
+                const uint32_t tsz_op = kStreamLutKernels[tid].tile_m;
+                sp.can_strip = 1u;
+                sp.grid_x = (op.u[0] + tsz_op - 1u) / tsz_op;
+                sp.compute_us = op_compute_us[oi];
+                break;
               }
             }
           }
-          if (!gather_wire(c.wire_mode) || c.ep_crossing || c.is_argmax || c.ep_reduce ||
-              c.prio > 0u || c.pacing_bulk8 > 0u ||
-              (nr > 2u && !is_hier_phase && c.wire_mode == MG_WIRE_GATHER && c.pages_per_frame >= 128u) ||
-              (desired_strips == 0u && !is_hier_phase && c.wire_mode == MG_WIRE_GATHER && c.pages_per_frame >= 512u) ||
-              (!zc_ok && !slab_ok)) continue;
+          specs[ci] = sp;
+          pinned_plans[ci] = mesh_crossing_plan{
+              .transport_mode = c.pinned_transport_mode,
+              .strip_count = c.pinned_strip_count,
+              .multipath = c.pinned_multipath,
+              .est_us = 0.0f,
+          };
+        }
+        const int solve_rc = mesh_caps_solve_graph_transport(
+            &dma_caps, specs.data(), pinned_plans.data(),
+            static_cast<uint32_t>(n_cx), solved_plans.data());
+        if (solve_rc != 0) {
+          fprintf(stderr, "mesh-graph: crossing transport plan infeasible (rc=%d)\n", solve_rc);
+          return solve_rc;
+        }
+        for (size_t ci = 0; ci < n_cx; ++ci) {
+          auto &c = g->crossings[ci];
+          const struct mesh_crossing_plan &plan = solved_plans[ci];
+          c.solved_transport_mode = plan.transport_mode;
+          c.solved_multipath = plan.multipath;
+          c.direct_gpu_ring = false;
+          c.strip_count = 0u;
+          c.strip_pages = 0u;
+          if (plan.transport_mode != MG_TRANSPORT_DIRECT_RING) continue;
+          const bool zc_ok = (!c_needs_tx_slab[ci] && !c_zc_tx_conflict[ci] && c_zc_tx_page[ci] != MESH_PAGE_NONE && g->page_table_owns_mesh0);
+          const uint32_t desired_strips = (plan.strip_count > 1u) ? plan.strip_count : 0u;
           bool all_ok = true;
           const uint32_t ppf = c.pages_per_frame;
           for (uint32_t g_slot = 0; g_slot < kGenSlots; ++g_slot) {
@@ -14150,12 +14298,10 @@ int mesh_graph_compile(mesh_graph_t *g) {
             uint32_t pheads[8];
             for (uint32_t p = 0; p < 8u; ++p) pheads[p] = MESH_PAGE_NONE;
             uint32_t thead = MESH_PAGE_NONE;
-            const int rc_d = (c.peer_mask != 0u || xfers.size() < 2048u)
-                                 ? mesh_static_direct_build(&g->ctx, xfers.data(), static_cast<uint32_t>(xfers.size()),
-                                                            pheads, g->direct_num_ports, &thead,
-                                                            dpages.data(), max_d, &nd)
-                                 : ((thead = mesh_static_desc_build(&g->ctx, xfers.data(), static_cast<uint32_t>(xfers.size()),
-                                                                    dpages.data(), max_d, &nd)) != MESH_PAGE_NONE ? 0 : -1);
+            const int rc_d = mesh_static_direct_build_ex(
+                &g->ctx, xfers.data(), static_cast<uint32_t>(xfers.size()),
+                static_cast<int>(plan.multipath), pheads, g->direct_num_ports, &thead,
+                dpages.data(), max_d, &nd);
             if (rc_d != 0 || nd == 0u) { all_ok = false; break; }
             for (uint32_t k = 0; k < nd; ++k) g->static_desc_pages.push_back(dpages[k]);
             for (const auto &x : xfers) {
@@ -14164,7 +14310,6 @@ int mesh_graph_compile(mesh_graph_t *g) {
             for (uint32_t p = 0; p < 8u; ++p) c.direct_port_heads[g_slot][p] = pheads[p];
             c.direct_tail_head[g_slot] = thead;
             c.static_src_page[g_slot] = src0;
-            // Build per-row-strip streaming static descriptor chains when desired_strips >= 2!
             if (desired_strips >= 2u) {
               const uint32_t sp = ppf / desired_strips;
               bool strips_ok = true;
@@ -14173,20 +14318,42 @@ int mesh_graph_compile(mesh_graph_t *g) {
                 const uint32_t p_hi = p_lo + sp;
                 std::vector<struct mesh_xfer> sxfers;
                 sxfers.reserve(static_cast<size_t>(sp) * (nr - 1u));
-                for (uint32_t p0 = p_lo; p0 < p_hi; p0 += 8u) {
-                  const uint32_t p1 = std::min<uint32_t>(p_hi, p0 + 8u);
-                  for (uint32_t r = 0; r < nr; ++r) {
-                    if (r == me) continue;
-                    if (c.peer_mask != 0u && ((c.peer_mask >> r) & 1u) == 0u) continue;
-                    const uint32_t dst_node = g->nodes[r];
-                    const uint32_t *dland = c.land[r].data() + frame_off;
-                    for (uint32_t p = p0; p < p1; ++p) {
-                      sxfers.push_back(mesh_xfer{
-                          .src_page = src0 + (c.tx_frames > 1 ? r * ppf : 0u) + p,
-                          .bytes = (p + 1u == ppf) ? c.last_page_bytes : MESH_PAGE_BYTES,
-                          .dst_node = dst_node,
-                          .dst_index = dland[p],
-                      });
+                if (!c.route_edges.empty()) {
+                  for (uint32_t p0 = p_lo; p0 < p_hi; p0 += 8u) {
+                    const uint32_t p1 = std::min<uint32_t>(p_hi, p0 + 8u);
+                    for (const auto &re : c.route_edges) {
+                      if (re.dst_rank >= nr || re.dst_rank == me) continue;
+                      const uint32_t rs = std::max<uint32_t>(p0, re.page_start);
+                      const uint32_t re_end = std::min<uint32_t>(p1, std::min<uint32_t>(ppf, re.page_start + re.page_count));
+                      if (rs >= re_end) continue;
+                      const uint32_t dst_node = g->nodes[re.dst_rank];
+                      const uint32_t *dland = c.land[re.dst_rank].data() + frame_off;
+                      for (uint32_t p = rs; p < re_end; ++p) {
+                        sxfers.push_back(mesh_xfer{
+                            .src_page = src0 + (c.tx_frames > 1 ? re.dst_rank * ppf : 0u) + p,
+                            .bytes = (p + 1u == ppf) ? c.last_page_bytes : MESH_PAGE_BYTES,
+                            .dst_node = dst_node,
+                            .dst_index = dland[p],
+                        });
+                      }
+                    }
+                  }
+                } else {
+                  for (uint32_t p0 = p_lo; p0 < p_hi; p0 += 8u) {
+                    const uint32_t p1 = std::min<uint32_t>(p_hi, p0 + 8u);
+                    for (uint32_t r = 0; r < nr; ++r) {
+                      if (r == me) continue;
+                      if (c.peer_mask != 0u && ((c.peer_mask >> r) & 1u) == 0u) continue;
+                      const uint32_t dst_node = g->nodes[r];
+                      const uint32_t *dland = c.land[r].data() + frame_off;
+                      for (uint32_t p = p0; p < p1; ++p) {
+                        sxfers.push_back(mesh_xfer{
+                            .src_page = src0 + (c.tx_frames > 1 ? r * ppf : 0u) + p,
+                            .bytes = (p + 1u == ppf) ? c.last_page_bytes : MESH_PAGE_BYTES,
+                            .dst_node = dst_node,
+                            .dst_index = dland[p],
+                        });
+                      }
                     }
                   }
                 }
@@ -14196,9 +14363,9 @@ int mesh_graph_compile(mesh_graph_t *g) {
                 uint32_t spheads[8];
                 for (uint32_t p = 0; p < 8u; ++p) spheads[p] = MESH_PAGE_NONE;
                 uint32_t sthead = MESH_PAGE_NONE;
-                if (mesh_static_direct_build(&g->ctx, sxfers.data(), static_cast<uint32_t>(sxfers.size()),
-                                             spheads, g->direct_num_ports, &sthead,
-                                             sdpages.data(), smax_d, &snd) != 0 || snd == 0u) {
+                if (mesh_static_direct_build_ex(&g->ctx, sxfers.data(), static_cast<uint32_t>(sxfers.size()),
+                                                static_cast<int>(plan.multipath), spheads, g->direct_num_ports,
+                                                &sthead, sdpages.data(), smax_d, &snd) != 0 || snd == 0u) {
                   strips_ok = false;
                   break;
                 }
@@ -14215,7 +14382,6 @@ int mesh_graph_compile(mesh_graph_t *g) {
             }
           }
           c.direct_gpu_ring = all_ok;
-          if (all_ok) total_ring_pushes += (c.strip_count > 1u ? c.strip_count : 1u);
         }
       }
     }

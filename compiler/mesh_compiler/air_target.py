@@ -16,7 +16,7 @@ import json
 import os
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -62,7 +62,7 @@ class AirCapability:
     dtype_codes: Dict[str, int]
     tensor_dtype_codes: Dict[str, int]
     features: Dict[str, bool]
-    tile_policy: Dict[str, List[Dict[str, int]]]
+    tile_policy: Dict[str, List[Dict[str, int]]] = field(default_factory=dict)
     sme_units: int = 2
     ane_cores: int = 16
 
@@ -260,7 +260,7 @@ def resolve_air_capability(
         return None
 
     abi = rec["tensorops_abi"]
-    gpu_cores = live_cores if live_cores > 0 else int(rec.get("gpu_cores", 64))
+    gpu_cores = live_cores if live_cores > 0 else int(rec.get("gpu_cores", 80))
     live_sme = detect_host_sme_units() if live_cores > 0 else 0
     live_ane = detect_host_ane_cores() if live_cores > 0 else 0
     sme_units = live_sme if live_sme > 0 else int(rec.get("sme_units", 2))
@@ -281,10 +281,56 @@ def resolve_air_capability(
         dtype_codes=dict(abi["dtype_codes"]),
         tensor_dtype_codes=dict(abi["tensor_dtype_codes"]),
         features=dict(abi["features"]),
-        tile_policy=dict(rec["tile_policy"]),
+        tile_policy=dict(rec.get("tile_policy", {})),
         sme_units=sme_units,
         ane_cores=ane_cores,
     )
+
+
+def _node_arch_for_air_cap(cap: Optional[AirCapability]) -> Any:
+    """Map an ``AirCapability`` record onto a declarative ``NodeArch`` without imperative tables."""
+    from .hardware_model import M4_PRO_NODE, M5_MAX_NODE, M5_ULTRA_NODE
+
+    if cap is None:
+        return M5_ULTRA_NODE
+    sil = str(cap.apple_silicon_capability or "").lower()
+    if "m5_ultra" in sil:
+        base = M5_ULTRA_NODE
+    elif "m5" in sil or "m6" in sil:
+        base = M5_MAX_NODE
+    elif "m4" in sil:
+        base = M4_PRO_NODE
+    else:
+        base = M5_ULTRA_NODE
+
+    target_cores = max(1, int(cap.gpu_cores))
+    if target_cores == base.total_cus:
+        return base
+    n_dies = max(1, base.num_dies)
+    per_die = max(1, target_cores // n_dies)
+    rem = max(0, target_cores - per_die * n_dies)
+    dies = tuple(
+        replace(d, cus_per_die=per_die + (1 if idx < rem else 0))
+        for idx, d in enumerate(base.dies)
+    )
+    return replace(base, sku_id=sil or base.sku_id, dies=dies)
+
+
+def solve_air_tile_from_caps(
+    cap: Optional[AirCapability],
+    M: int,
+    N: int,
+    K: int,
+    bpe: float = 2.0,
+) -> Any:
+    """Solve optimal NAX tile geometry directly from ``AirCapability`` via ``solve_tile_plan``.
+
+    Replaces imperative JSON ``tile_policy`` ``max_m`` tables with closed-form DP over ``NodeArch``.
+    """
+    from .hardware_model import solve_tile_plan
+
+    node = _node_arch_for_air_cap(cap)
+    return solve_tile_plan(node, M, N, K, bpe=bpe)
 
 
 @lru_cache(maxsize=4)

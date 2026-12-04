@@ -1578,12 +1578,755 @@ def rebalance_cluster_from_observations(
     return cal_cluster, shares, units
 
 
+# ---------------------------------------------------------------------------
+# Parametric AOT DMA/Tile/Transport Capability Model & Exact DP/Flow Solvers
+# ---------------------------------------------------------------------------
+
+TRANSPORT_DB_GATHER: int = 1
+TRANSPORT_DIRECT_RING: int = 2
+
+TILE_PLAN_16X16_KS2: int = 1
+TILE_PLAN_32X32_KS4: int = 2
+TILE_PLAN_64X64_DB: int = 3
+
+
+@dataclass(frozen=True)
+class DmaDriverCaps:
+    """Declarative RDMA/DMA switch driver capability record mirroring
+    ``rdma/mesh-caps.h:struct mesh_dma_caps`` verbatim.
+    """
+
+    page_bytes: int = 4096
+    bulk_stride_pages: int = 8
+    direct_ring_slots: int = 256
+    gpu_ring_slots: int = 256
+    gen_slots: int = 4
+    desc_flush_entries: int = 240
+    max_wrs_per_desc: int = 24
+    lane_wr_depth: int = 64
+    max_row_strips: int = 16
+    hop_alpha_us: float = 3.5
+    doorbell_alpha_us: float = 1.2
+    db_gather_alpha_us: float = 8.0
+
+    @classmethod
+    def default_mesh0(cls) -> DmaDriverCaps:
+        return cls()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "page_bytes": int(self.page_bytes),
+            "bulk_stride_pages": int(self.bulk_stride_pages),
+            "direct_ring_slots": int(self.direct_ring_slots),
+            "gpu_ring_slots": int(self.gpu_ring_slots),
+            "gen_slots": int(self.gen_slots),
+            "desc_flush_entries": int(self.desc_flush_entries),
+            "max_wrs_per_desc": int(self.max_wrs_per_desc),
+            "lane_wr_depth": int(self.lane_wr_depth),
+            "max_row_strips": int(self.max_row_strips),
+            "hop_alpha_us": float(self.hop_alpha_us),
+            "doorbell_alpha_us": float(self.doorbell_alpha_us),
+            "db_gather_alpha_us": float(self.db_gather_alpha_us),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DmaDriverCaps:
+        return cls(
+            page_bytes=int(data.get("page_bytes", 16384)),
+            bulk_stride_pages=int(data.get("bulk_stride_pages", 8)),
+            direct_ring_slots=int(data.get("direct_ring_slots", 256)),
+            gpu_ring_slots=int(data.get("gpu_ring_slots", 256)),
+            gen_slots=int(data.get("gen_slots", 2)),
+            desc_flush_entries=int(data.get("desc_flush_entries", 240)),
+            max_wrs_per_desc=int(data.get("max_wrs_per_desc", 24)),
+            lane_wr_depth=int(data.get("lane_wr_depth", 64)),
+            max_row_strips=int(data.get("max_row_strips", 16)),
+            hop_alpha_us=float(data.get("hop_alpha_us", 3.5)),
+            doorbell_alpha_us=float(data.get("doorbell_alpha_us", 1.2)),
+            db_gather_alpha_us=float(data.get("db_gather_alpha_us", 8.0)),
+        )
+
+
+@dataclass(frozen=True)
+class TilePlan:
+    """AOT-solved discrete NAX tile geometry & residency certificate."""
+
+    tile_plan_id: int  # 1=16x16_ks2, 2=32x32_ks4, 3=64x64_db
+    tile_m: int
+    tile_n: int
+    split_k: int
+    n_sg: int
+    sram_bytes: int
+    est_us: float
+
+
+_NAX_TILE_GEOMETRIES: tuple[tuple[int, int, int, int, int], ...] = (
+    (TILE_PLAN_16X16_KS2, 16, 16, 2, 2),
+    (TILE_PLAN_32X32_KS4, 32, 32, 4, 4),
+    (TILE_PLAN_64X64_DB, 64, 64, 1, 4),
+)
+
+
+def solve_tile_plan(
+    node: NodeArch,
+    M: int,
+    N: int,
+    K: int,
+    bpe: float = 2.0,
+) -> TilePlan:
+    """Closed-form discrete DP over hardware-legal NAX geometries on ``NodeArch``.
+
+    Minimizes exact SRAM-bounded residency + wave count + NAX/DRAM/unpack roofline
+    + K-loop synchronization & split-K reduction latency with zero magic ``M`` cutoffs.
+    """
+    m_v = max(1, int(M))
+    n_v = max(1, int(N))
+    k_v = max(1, int(K))
+    bpe_v = max(0.0, float(bpe))
+
+    cu = node.primary_cu
+    k_step = max(1, int(node.fwht_quantum))
+    n_cores = max(1, int(node.total_cus))
+    clock_ghz = max(0.1, float(node.primary_die.clock_ghz))
+    mma_spec = (
+        cu.mma_for(HwOperand.I8)
+        or cu.mma_for(HwOperand.BF16)
+        or cu.mma_for(HwOperand.F16)
+        or cu.mma_units[0]
+    )
+    cu_mma_ops_per_us = float(mma_spec.ops_per_cycle) * clock_ghz * 1e3
+    cu_alu_ops_per_us = float(cu.alu_f32_ops_per_cycle) * clock_ghz * 1e3
+    sram_bytes_per_us = float(cu.sram_bw_bytes_per_cycle) * clock_ghz * 1e3
+    dram_bw_gbs = max(1e-6, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency))
+    l2_bw_gbs = max(dram_bw_gbs, float(sum(d.l2_bw_gbs for d in node.dies)))
+
+    w_tot = float(n_v) * float(k_v) * (bpe_v / 8.0)
+    x_tot = float(m_v) * float(k_v)
+    y_tot = float(m_v) * float(n_v) * 2.0
+    l2_hit = min(1.0, float(node.total_l2_bytes) / max(w_tot + x_tot, 1.0))
+    eff_mem_bw_gbs = l2_hit * l2_bw_gbs + (1.0 - l2_hit) * dram_bw_gbs
+    cu_mem_bytes_per_us = (eff_mem_bw_gbs * 1e3) / float(n_cores)
+    t_cold_dram = (w_tot + x_tot + y_tot) / (dram_bw_gbs * 1e3)
+
+    barrier_us = 64.0 / (clock_ghz * 1e3)
+    hide_target = max(1.0, float(cu.warp_schedulers) / 2.0)
+    n_k_steps = (k_v + k_step - 1) // k_step
+
+    best: TilePlan | None = None
+    for plan_id, tm, tn, ks, n_sg in _NAX_TILE_GEOMETRIES:
+        stages = 2 if ks == 1 else ks
+        red_bytes = (ks * tm * tn * 4) if ks > 1 else 0
+        sram_bytes = stages * tn * k_step + red_bytes + 64 + (tm + tn) * 4
+        if sram_bytes > cu.usable_sram_bytes:
+            continue
+        if ks > 1 and k_v < ks * k_step:
+            continue
+
+        sram_res = cu.usable_sram_bytes // max(1, sram_bytes)
+        warp_res = cu.max_warps_per_cu // max(1, n_sg)
+        w_res = max(1, min(cu.max_resident_tgs_per_cu, sram_res, warp_res))
+
+        grid_m = (m_v + tm - 1) // tm
+        grid_n = (n_v + tn - 1) // tn
+        total_tgs = grid_m * grid_n
+        tgs_per_cu = (total_tgs + n_cores - 1) // n_cores
+        occ_tgs_cu = min(float(w_res), float(total_tgs) / float(n_cores))
+
+        sched_eff = min(
+            1.0,
+            (max(1.0, occ_tgs_cu) * float(n_sg)) / float(max(1, cu.warp_schedulers)),
+        )
+        pipe_eff = min(1.0, (occ_tgs_cu * float(ks)) / hide_target)
+        cu_eff = sched_eff * (0.55 + 0.45 * pipe_eff)
+
+        t_mma_tile = (2.0 * float(tm) * float(tn) * float(k_v)) / max(cu_mma_ops_per_us * cu_eff, 1e-6)
+        t_unpack_tile = (float(tn) * float(k_v) * (4.0 + bpe_v)) / max(cu_alu_ops_per_us * cu_eff, 1e-6)
+        tile_mem_bytes = float(tm) * float(k_v) + float(tn) * float(k_v) * (bpe_v / 8.0) + float(tm) * float(tn) * 2.0
+        t_dram_tile = tile_mem_bytes / max(cu_mem_bytes_per_us * cu_eff, 1e-6)
+
+        if ks == 1:
+            t_body = max(t_mma_tile, t_dram_tile, t_unpack_tile)
+            t_sync = (float(n_k_steps) * barrier_us) / max(1.0, occ_tgs_cu)
+            t_ks_red = 0.0
+        else:
+            t_body = max(t_mma_tile, t_dram_tile) + t_unpack_tile
+            t_sync = barrier_us / max(1.0, occ_tgs_cu)
+            t_ks_red = (
+                (2.0 * float(ks) * float(tm) * float(tn) * 4.0) / max(sram_bytes_per_us, 1e-6)
+                + (float(ks) * float(tm) * float(tn)) / max(cu_alu_ops_per_us, 1e-6)
+            )
+
+        est_us = float(node.launch_alpha_us) + max(
+            float(tgs_per_cu) * (t_body + t_sync + t_ks_red),
+            t_cold_dram,
+        )
+        cand = TilePlan(
+            tile_plan_id=plan_id,
+            tile_m=tm,
+            tile_n=tn,
+            split_k=ks,
+            n_sg=n_sg,
+            sram_bytes=sram_bytes,
+            est_us=round(est_us, 4),
+        )
+        if best is None or cand.est_us < best.est_us - 1e-9 or (
+            abs(cand.est_us - best.est_us) <= 1e-9 and cand.tile_plan_id > best.tile_plan_id
+        ):
+            best = cand
+
+    if best is None:
+        raise ValueError(
+            f"No SRAM-feasible NAX tile geometry for node={node.sku_id!r} "
+            f"(usable_sram={cu.usable_sram_bytes}, M={M}, N={N}, K={K})"
+        )
+    return best
+
+
+@dataclass(frozen=True)
+class CrossingLinkSummary:
+    """Pure link-graph metrics extracted from ``ClusterGraph`` for one crossing source."""
+
+    src_rank: Any
+    peer_ranks: tuple[Any, ...]
+    n_peers: int
+    min_hop: int
+    max_hop: int
+    n_relayed_peers: int
+    n_direct_ports: int
+    min_hop_bw_gbs: float
+    mp_bw_gbs: float
+    extra_mp_hops: int
+    db_gather_bw_gbs: float
+
+
+@dataclass(frozen=True)
+class CrossingSpec:
+    """Declarative input specification for one collective crossing in a compiled graph."""
+
+    crossing_id: int
+    pages_per_frame: int
+    grid_x: int
+    compute_us: float
+    link_summary: CrossingLinkSummary
+    allow_direct_ring: bool = True
+    allow_strips: bool = True
+
+
+@dataclass(frozen=True)
+class CrossingTransportPlan:
+    """AOT-solved, certificate-verified transport plan for one graph crossing."""
+
+    crossing_id: int
+    transport_mode: int  # 1=DB_GATHER, 2=DIRECT_RING
+    strip_count: int
+    multipath: int
+    est_us: float
+    ring_slots_used: int
+    certificate_ok: bool
+
+
+def _resolve_cluster_node(cluster: ClusterGraph, rank_or_node: Any) -> Any:
+    if rank_or_node in cluster.topology.nodes:
+        return rank_or_node
+    if isinstance(rank_or_node, int) and 0 <= rank_or_node < len(cluster.node_ids):
+        return cluster.node_ids[rank_or_node]
+    raise KeyError(f"Node/rank {rank_or_node!r} not found in ClusterGraph {cluster.node_ids}")
+
+
+def _shortest_path_bottleneck_bw(topo: TopologyGraph, src: Any, dst: Any, target_hop: int) -> float:
+    """Maximum bottleneck bandwidth among all shortest paths of exact length ``target_hop``."""
+    if src == dst or target_hop <= 0:
+        return math.inf
+    if target_hop == 1:
+        lk = topo.adj.get(src, {}).get(dst)
+        return float(lk.rate_gbs) if lk is not None else 0.0
+    dist_from_src = topo.hop_distances()
+    best_bw: dict[Any, float] = {src: math.inf}
+    layer: set[Any] = {src}
+    for d in range(target_hop):
+        nxt_layer: set[Any] = set()
+        for u in layer:
+            u_bw = best_bw[u]
+            for v, lk in topo.adj.get(u, {}).items():
+                if dist_from_src.get((src, v)) == d + 1:
+                    cand = min(u_bw, float(lk.rate_gbs))
+                    if cand > best_bw.get(v, 0.0):
+                        best_bw[v] = cand
+                    nxt_layer.add(v)
+        layer = nxt_layer
+    return best_bw.get(dst, 0.0)
+
+
+def _min_alt_hop_without_direct(topo: TopologyGraph, src: Any, dst: Any) -> int | None:
+    """Shortest hop distance from ``src`` to ``dst`` excluding direct edge ``(src, dst)``."""
+    from collections import deque
+
+    seen = {src: 0}
+    q = deque([src])
+    while q:
+        u = q.popleft()
+        du = seen[u]
+        for v in topo.adj.get(u, {}):
+            if u == src and v == dst:
+                continue
+            if v == dst:
+                return du + 1
+            if v not in seen:
+                seen[v] = du + 1
+                q.append(v)
+    return None
+
+
+def extract_link_summary_from_cluster(
+    cluster: ClusterGraph,
+    src_rank: int | Any,
+    peer_ranks: Sequence[int | Any],
+) -> CrossingLinkSummary:
+    """Extract exact hop, relay, port, min-hop BW, and disjoint-path max-flow summary."""
+    topo = cluster.topology
+    src = _resolve_cluster_node(cluster, src_rank)
+    peers = tuple(
+        dict.fromkeys(
+            _resolve_cluster_node(cluster, p)
+            for p in peer_ranks
+            if _resolve_cluster_node(cluster, p) != src
+        )
+    )
+    if not peers:
+        return CrossingLinkSummary(
+            src_rank=src,
+            peer_ranks=(),
+            n_peers=0,
+            min_hop=0,
+            max_hop=0,
+            n_relayed_peers=0,
+            n_direct_ports=1,
+            min_hop_bw_gbs=math.inf,
+            mp_bw_gbs=math.inf,
+            extra_mp_hops=0,
+            db_gather_bw_gbs=math.inf,
+        )
+
+    dist = topo.hop_distances()
+    peer_hops: list[int] = []
+    minhop_bws: list[float] = []
+    mp_bws: list[float] = []
+    extra_hops_list: list[int] = []
+    direct_cables_list: list[int] = []
+    relayed = 0
+
+    for p in peers:
+        h = dist.get((src, p))
+        if h is None:
+            raise ValueError(f"Peer {p!r} is unreachable from {src!r} in ClusterGraph")
+        peer_hops.append(h)
+        lk = topo.adj.get(src, {}).get(p)
+        mf = float(topo.max_flow([src], [p]))
+        if lk is not None and h == 1:
+            cables = max(1, int(lk.cables))
+            direct_cables_list.append(cables)
+            single_bw = float(lk.rate_gbs) / float(cables)
+            if cables >= 2:
+                # Single-cable min-hop vs parallel multi-cable direct striping (0 extra hops)
+                minhop_bws.append(single_bw)
+                if mf > float(lk.rate_gbs) + 1e-6:
+                    alt_h = _min_alt_hop_without_direct(topo, src, p)
+                    mp_bws.append(mf)
+                    extra_hops_list.append(max(1, (alt_h - 1)) if alt_h is not None else 1)
+                else:
+                    mp_bws.append(float(lk.rate_gbs))
+                    extra_hops_list.append(0)
+            else:
+                minhop_bws.append(float(lk.rate_gbs))
+                if mf > float(lk.rate_gbs) + 1e-6:
+                    alt_h = _min_alt_hop_without_direct(topo, src, p)
+                    mp_bws.append(mf)
+                    extra_hops_list.append(max(1, (alt_h - 1)) if alt_h is not None else 1)
+                else:
+                    mp_bws.append(float(lk.rate_gbs))
+                    extra_hops_list.append(0)
+        else:
+            relayed += 1
+            sp_bw = _shortest_path_bottleneck_bw(topo, src, p, h)
+            minhop_bws.append(max(sp_bw, 1e-6))
+            mp_bws.append(max(mf, sp_bw, 1e-6))
+            # Disjoint relay paths at the same shortest hop length add 0 extra hops; longer add 1.
+            extra_hops_list.append(0 if mf <= sp_bw + 1e-6 else 1)
+
+    egress_cap = max(1e-6, float(topo.egress_capacity(src)))
+    # Multi-peer multicast/gather splits source egress or saturates peer bottleneck cut.
+    min_hop_bw = min(min(minhop_bws), egress_cap)
+    mp_bw = min(min(mp_bws), egress_cap)
+    sub = (src, *peers)
+    db_bw = max(1e-6, min(egress_cap, float(topo.bottleneck_rate_gbs(sub))))
+    n_direct_ports = (
+        min(direct_cables_list)
+        if (direct_cables_list and relayed == 0)
+        else max(1, sum(int(lk.cables) for lk in topo.adj.get(src, {}).values()))
+    )
+    return CrossingLinkSummary(
+        src_rank=src,
+        peer_ranks=peers,
+        n_peers=len(peers),
+        min_hop=min(peer_hops),
+        max_hop=max(peer_hops),
+        n_relayed_peers=relayed,
+        n_direct_ports=max(1, n_direct_ports),
+        min_hop_bw_gbs=round(min_hop_bw, 4),
+        mp_bw_gbs=round(mp_bw, 4),
+        extra_mp_hops=max(extra_hops_list) if extra_hops_list else 0,
+        db_gather_bw_gbs=round(db_bw, 4),
+    )
+
+
+def solve_multipath_flow(
+    caps: DmaDriverCaps,
+    strip_pages: int,
+    min_hop: int,
+    min_hop_bw_gbs: float,
+    mp_bw_gbs: float,
+    extra_mp_hops: int,
+) -> tuple[int, float]:
+    """Exact multi-commodity flow comparison deciding ``multipath ∈ {0, 1}``.
+
+    Selects ``multipath = 1`` iff ``T_mp(B_s, G) < T_minhop(B_s, G)``.
+    Zero ``unique_bulk8 >= 8`` thresholds.
+    """
+    b_strip = float(max(1, int(strip_pages))) * float(caps.page_bytes)
+    h_min = max(0, int(min_hop))
+    dh = max(0, int(extra_mp_hops))
+    bw_mh = max(1e-6, float(min_hop_bw_gbs))
+    bw_mp = max(1e-6, float(mp_bw_gbs))
+
+    t_minhop = float(h_min) * float(caps.hop_alpha_us) + b_strip / (bw_mh * 1e3)
+    t_mp = float(h_min + dh) * float(caps.hop_alpha_us) + b_strip / (bw_mp * 1e3)
+    if bw_mp > bw_mh + 1e-9 and t_mp < t_minhop - 1e-9:
+        return (1, round(t_mp, 4))
+    return (0, round(t_minhop, 4))
+
+
+def _coerce_crossing_spec(item: CrossingSpec | Mapping[str, Any], default_idx: int) -> CrossingSpec:
+    if isinstance(item, CrossingSpec):
+        return item
+    cid = int(item.get("crossing_id", default_idx))
+    ppf = max(1, int(item["pages_per_frame"]))
+    grid_x = max(1, int(item.get("grid_x", 1)))
+    compute_us = max(0.0, float(item.get("compute_us", 0.0)))
+    ls = item.get("link_summary")
+    if ls is None:
+        if "cluster" in item:
+            ls = extract_link_summary_from_cluster(
+                item["cluster"],
+                item.get("src_rank", 0),
+                item.get("peer_ranks", ()),
+            )
+        else:
+            n_peers = max(1, int(item.get("n_peers", 1)))
+            max_hop = max(1, int(item.get("max_hop", 1)))
+            min_hop = max(1, int(item.get("min_hop", 1)))
+            n_relayed = int(item.get("n_relayed_peers", 0 if max_hop <= 1 else 1))
+            n_ports = max(1, int(item.get("n_direct_ports", 1)))
+            mh_bw = float(item.get("min_hop_bw_gbs", 10.0))
+            mp_bw = float(item.get("mp_bw_gbs", mh_bw))
+            extra_h = int(item.get("extra_mp_hops", 0))
+            db_bw = float(item.get("db_gather_bw_gbs", mp_bw))
+            ls = CrossingLinkSummary(
+                src_rank=item.get("src_rank", 0),
+                peer_ranks=tuple(item.get("peer_ranks", tuple(range(1, n_peers + 1)))),
+                n_peers=n_peers,
+                min_hop=min_hop,
+                max_hop=max_hop,
+                n_relayed_peers=n_relayed,
+                n_direct_ports=n_ports,
+                min_hop_bw_gbs=mh_bw,
+                mp_bw_gbs=mp_bw,
+                extra_mp_hops=extra_h,
+                db_gather_bw_gbs=db_bw,
+            )
+    return CrossingSpec(
+        crossing_id=cid,
+        pages_per_frame=ppf,
+        grid_x=grid_x,
+        compute_us=compute_us,
+        link_summary=ls,
+        allow_direct_ring=bool(item.get("allow_direct_ring", True)),
+        allow_strips=bool(item.get("allow_strips", True)),
+    )
+
+
+def _check_single_crossing_direct_ring(
+    spec: CrossingSpec,
+    strip_count: int,
+    caps: DmaDriverCaps,
+) -> tuple[bool, tuple[str, ...]]:
+    """Verify per-crossing credit and divisibility certificates for ``DIRECT_RING``."""
+    reasons: list[str] = []
+    s_c = int(strip_count)
+    ppf = int(spec.pages_per_frame)
+    gx = int(spec.grid_x)
+    link = spec.link_summary
+    bulk = max(1, int(caps.bulk_stride_pages))
+
+    if not spec.allow_direct_ring:
+        reasons.append(f"crossing[{spec.crossing_id}]: direct_ring disallowed by spec")
+    if s_c < 1 or s_c > int(caps.max_row_strips):
+        reasons.append(
+            f"crossing[{spec.crossing_id}]: strip_count={s_c} outside [1, {caps.max_row_strips}]"
+        )
+    if s_c > 1:
+        if not spec.allow_strips:
+            reasons.append(f"crossing[{spec.crossing_id}]: strips disallowed by spec")
+        if (gx % s_c) != 0:
+            reasons.append(f"crossing[{spec.crossing_id}]: grid_x={gx} not divisible by S_c={s_c}")
+        if (ppf % s_c) != 0:
+            reasons.append(f"crossing[{spec.crossing_id}]: pages_per_frame={ppf} not divisible by S_c={s_c}")
+        elif ((ppf // s_c) % bulk) != 0:
+            reasons.append(
+                f"crossing[{spec.crossing_id}]: strip_pages={ppf // s_c} not divisible by bulk_stride={bulk}"
+            )
+
+    # Certificate 2: Send-Lane Credit & Acyclic Direct-Chain Certificate.
+    # Direct-clique (max_hop <= 1) has zero relay cycles; non-clique (max_hop > 1) requires
+    # total in-flight WRs across peers to fit strictly inside the non-blocking lane window.
+    if link.max_hop > 1:
+        credit_window = int(caps.lane_wr_depth) // max(
+            1, int(caps.gen_slots) * max(1, int(link.n_relayed_peers))
+        )
+        wrs_per_peer_frame = (ppf + bulk - 1) // bulk
+        total_wrs_in_flight = max(1, int(link.n_peers)) * wrs_per_peer_frame
+        strip_pages = max(1, ppf // max(1, s_c))
+        total_wrs_per_strip = max(1, int(link.n_peers)) * ((strip_pages + bulk - 1) // bulk)
+        if total_wrs_per_strip > credit_window or total_wrs_in_flight > credit_window:
+            reasons.append(
+                f"crossing[{spec.crossing_id}]: relay WR credit exceeded "
+                f"(wrs_strip={total_wrs_per_strip}, wrs_frame={total_wrs_in_flight} > limit={credit_window})"
+            )
+
+    return (len(reasons) == 0, tuple(reasons))
+
+
+def verify_crossing_plan(
+    plans: CrossingTransportPlan | Sequence[CrossingTransportPlan],
+    crossings_spec: CrossingSpec | Mapping[str, Any] | Sequence[CrossingSpec | Mapping[str, Any]],
+    caps: DmaDriverCaps | None = None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Fail-closed verifier checking ALL 3 formal crossing transport certificates:
+
+    1. Global ring-slot conservation: ``gen_slots * sum(S_c for DIRECT_RING) < direct_ring_slots``.
+    2. Per-crossing send-lane credit & acyclic relay certificate.
+    3. Per-crossing exact ``grid_x``, ``pages_per_frame``, and ``bulk_stride`` divisibility.
+    """
+    eff_caps = caps if caps is not None else DmaDriverCaps.default_mesh0()
+    plan_list = (plans,) if isinstance(plans, CrossingTransportPlan) else tuple(plans)
+    spec_raw = (
+        (crossings_spec,)
+        if isinstance(crossings_spec, (CrossingSpec, Mapping))
+        else tuple(crossings_spec)
+    )
+    if len(plan_list) != len(spec_raw):
+        return (False, (f"plan count {len(plan_list)} != crossing spec count {len(spec_raw)}",))
+
+    specs = tuple(_coerce_crossing_spec(s, idx) for idx, s in enumerate(spec_raw))
+    violations: list[str] = []
+    total_direct_strips = 0
+
+    for pl, sp in zip(plan_list, specs):
+        if pl.transport_mode == TRANSPORT_DB_GATHER:
+            if pl.strip_count != 1:
+                violations.append(
+                    f"crossing[{sp.crossing_id}]: DB_GATHER requires strip_count=1, got {pl.strip_count}"
+                )
+            if pl.ring_slots_used != 0:
+                violations.append(
+                    f"crossing[{sp.crossing_id}]: DB_GATHER requires ring_slots_used=0, got {pl.ring_slots_used}"
+                )
+        elif pl.transport_mode == TRANSPORT_DIRECT_RING:
+            ok_c, reasons = _check_single_crossing_direct_ring(sp, pl.strip_count, eff_caps)
+            if not ok_c:
+                violations.extend(reasons)
+            total_direct_strips += int(pl.strip_count)
+        else:
+            violations.append(
+                f"crossing[{sp.crossing_id}]: unknown transport_mode={pl.transport_mode}"
+            )
+
+    total_ring_slots = int(eff_caps.gen_slots) * total_direct_strips
+    if total_ring_slots >= int(eff_caps.direct_ring_slots):
+        violations.append(
+            f"ring_slot_conservation violated: gen_slots*sum(S_c)={total_ring_slots} "
+            f">= direct_ring_slots={eff_caps.direct_ring_slots}"
+        )
+
+    return (len(violations) == 0, tuple(violations))
+
+
+def solve_graph_transport_plan(
+    crossings_spec: Sequence[CrossingSpec | Mapping[str, Any]],
+    caps: DmaDriverCaps | None = None,
+) -> tuple[CrossingTransportPlan, ...]:
+    """Exact 1D Knapsack DP across all graph crossings under shared ring-slot capacity
+    ``R_budget = (caps.direct_ring_slots - 1) // caps.gen_slots``.
+
+    Jointly selects ``(transport_mode, strip_count, multipath)`` per crossing subject
+    to all 3 formal certificates (ring-slot conservation, send-lane credit acyclicity,
+    and exact tile/Bulk8 divisibility).
+    """
+    eff_caps = caps if caps is not None else DmaDriverCaps.default_mesh0()
+    specs = tuple(_coerce_crossing_spec(s, idx) for idx, s in enumerate(crossings_spec))
+    if not specs:
+        return ()
+
+    r_budget = max(0, (int(eff_caps.direct_ring_slots) - 1) // max(1, int(eff_caps.gen_slots)))
+    bulk = max(1, int(eff_caps.bulk_stride_pages))
+
+    # Build feasible (cost_r, est_us, CrossingTransportPlan) menu for each crossing.
+    menus: list[list[tuple[int, float, CrossingTransportPlan]]] = []
+    for sp in specs:
+        link = sp.link_summary
+        ppf = int(sp.pages_per_frame)
+        c_us = float(sp.compute_us)
+        opts: list[tuple[int, float, CrossingTransportPlan]] = []
+
+        # Option 0: DB_GATHER (always credit-safe, 0 direct-ring slots).
+        db_mp, _ = solve_multipath_flow(
+            eff_caps,
+            ppf,
+            link.min_hop,
+            link.min_hop_bw_gbs,
+            link.mp_bw_gbs,
+            link.extra_mp_hops,
+        )
+        t_wire_db = (
+            float(link.max_hop) * float(eff_caps.hop_alpha_us)
+            + (float(ppf) * float(eff_caps.page_bytes)) / (max(1e-6, float(link.db_gather_bw_gbs)) * 1e3)
+        )
+        t_db = c_us + t_wire_db + float(eff_caps.db_gather_alpha_us)
+        opts.append(
+            (
+                0,
+                t_db,
+                CrossingTransportPlan(
+                    crossing_id=sp.crossing_id,
+                    transport_mode=TRANSPORT_DB_GATHER,
+                    strip_count=1,
+                    multipath=db_mp,
+                    est_us=round(t_db, 4),
+                    ring_slots_used=0,
+                    certificate_ok=True,
+                ),
+            )
+        )
+
+        # Direct-ring options over all certificate-passing strip counts S_c in 1..max_row_strips.
+        max_s = min(int(eff_caps.max_row_strips), r_budget) if sp.allow_strips else min(1, r_budget)
+        k_ports = max(1, int(link.n_direct_ports))
+        for s_c in range(1, max_s + 1):
+            ok_c, _ = _check_single_crossing_direct_ring(sp, s_c, eff_caps)
+            if not ok_c:
+                continue
+            strip_pages = max(1, ppf // s_c)
+            n_bulk8_strip = max(1, strip_pages // bulk)
+            k_eff = min(k_ports, n_bulk8_strip)
+            if k_eff < k_ports and link.extra_mp_hops == 0:
+                eff_mp_bw = float(link.mp_bw_gbs) * (float(k_eff) / float(k_ports))
+                eff_mh_bw = min(float(link.min_hop_bw_gbs), eff_mp_bw)
+            else:
+                eff_mp_bw = float(link.mp_bw_gbs)
+                eff_mh_bw = float(link.min_hop_bw_gbs)
+
+            mp, _ = solve_multipath_flow(
+                eff_caps,
+                strip_pages,
+                link.min_hop,
+                eff_mh_bw,
+                eff_mp_bw,
+                link.extra_mp_hops,
+            )
+            eff_bw = eff_mp_bw if mp else eff_mh_bw
+            eff_hops = int(link.min_hop) + (int(link.extra_mp_hops) if mp else 0)
+            t_wire = (
+                float(eff_hops) * float(eff_caps.hop_alpha_us)
+                + (float(ppf) * float(eff_caps.page_bytes)) / (max(1e-6, eff_bw) * 1e3)
+            )
+            # Each strip pushes k_eff port rings + 1 tail completion ring.
+            db_pushes = k_eff + 1
+            overlap = (float(s_c - 1) / float(s_c)) * min(c_us, t_wire)
+            t_dir = c_us + t_wire + float(s_c * db_pushes) * float(eff_caps.doorbell_alpha_us) - overlap
+            opts.append(
+                (
+                    s_c,
+                    t_dir,
+                    CrossingTransportPlan(
+                        crossing_id=sp.crossing_id,
+                        transport_mode=TRANSPORT_DIRECT_RING,
+                        strip_count=s_c,
+                        multipath=mp,
+                        est_us=round(t_dir, 4),
+                        ring_slots_used=int(eff_caps.gen_slots) * s_c,
+                        certificate_ok=True,
+                    ),
+                )
+            )
+        menus.append(opts)
+
+    # Exact 1D Knapsack DP over r in [0, r_budget].
+    n_cross = len(specs)
+    dp: list[float] = [math.inf] * (r_budget + 1)
+    dp[0] = 0.0
+    back: list[list[tuple[int, CrossingTransportPlan] | None]] = []
+
+    for i in range(n_cross):
+        ndp: list[float] = [math.inf] * (r_budget + 1)
+        b_row: list[tuple[int, CrossingTransportPlan] | None] = [None] * (r_budget + 1)
+        opts = menus[i]
+        for r_prev in range(r_budget + 1):
+            base_cost = dp[r_prev]
+            if not math.isfinite(base_cost):
+                continue
+            for cost_r, est_us, pl in opts:
+                r_new = r_prev + cost_r
+                if r_new > r_budget:
+                    continue
+                cand_cost = base_cost + est_us
+                if cand_cost < ndp[r_new] - 1e-9:
+                    ndp[r_new] = cand_cost
+                    b_row[r_new] = (r_prev, pl)
+        dp = ndp
+        back.append(b_row)
+
+    best_r = 0
+    best_total = math.inf
+    for r in range(r_budget + 1):
+        if dp[r] < best_total - 1e-9:
+            best_total = dp[r]
+            best_r = r
+
+    chosen: list[CrossingTransportPlan] = []
+    cur_r = best_r
+    for i in range(n_cross - 1, -1, -1):
+        step = back[i][cur_r]
+        assert step is not None
+        prev_r, pl = step
+        chosen.append(pl)
+        cur_r = prev_r
+    chosen.reverse()
+
+    ok_all, viols = verify_crossing_plan(chosen, specs, eff_caps)
+    if not ok_all:
+        raise ValueError(f"Crossing transport certificate violation: {viols}")
+    return tuple(chosen)
+
+
 __all__ = [
     "ClusterGraph",
     "CodecStructure",
     "ComputeUnitArch",
+    "CrossingLinkSummary",
+    "CrossingSpec",
+    "CrossingTransportPlan",
     "CutCommCost",
     "DieArch",
+    "DmaDriverCaps",
     "HwOperand",
     "LocalKernelCost",
     "M4_PRO_NODE",
@@ -1593,6 +2336,12 @@ __all__ = [
     "NODE_REGISTRY",
     "NodeArch",
     "RTX_5090_NODE",
+    "TILE_PLAN_16X16_KS2",
+    "TILE_PLAN_32X32_KS4",
+    "TILE_PLAN_64X64_DB",
+    "TRANSPORT_DB_GATHER",
+    "TRANSPORT_DIRECT_RING",
+    "TilePlan",
     "TilingFeasibility",
     "calibrate_node_arch_from_points",
     "derive_active_die_bw",
@@ -1603,8 +2352,13 @@ __all__ = [
     "derive_local_linear_cost",
     "derive_split_k",
     "derive_tiling_and_occupancy",
+    "extract_link_summary_from_cluster",
     "get_node_arch",
     "load_node_registry_json",
     "rebalance_cluster_from_observations",
     "register_node_arch",
+    "solve_graph_transport_plan",
+    "solve_multipath_flow",
+    "solve_tile_plan",
+    "verify_crossing_plan",
 ]

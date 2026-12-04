@@ -25,7 +25,17 @@ from .page_table_solver import (
 )
 from .cluster_solver import RuntimeCapabilityMatrix
 from .codec_registry import STORAGE_CODEC_STRUCTURES
-from .hardware_model import M5_ULTRA_NODE, derive_gemv_mma_crossover_m
+from .hardware_model import (
+    ClusterGraph,
+    DmaDriverCaps,
+    M5_ULTRA_NODE,
+    NodeArch,
+    TilePlan,
+    derive_gemv_mma_crossover_m,
+    get_node_arch,
+    solve_tile_plan,
+)
+from .topology import DirectedLink, TopologyGraph
 from .metal_ep_rdma import (
     METAL_EP_BACKEND,
     METAL_EP_TRANSPORT,
@@ -2959,8 +2969,105 @@ def _(logits, draft_tokens, hidden, pos_buf, anchor_pos_buf, stats_buf, seed, te
 
 
 # ---- Native library loader ----
+def _bind_optional_crossing_transport(lib: Any) -> bool:
+    """Bind optional ``mesh_graph_set_crossing_transport`` ctypes prototype when exported."""
+    if lib is None or not hasattr(lib, "mesh_graph_set_crossing_transport"):
+        return False
+    fn = lib.mesh_graph_set_crossing_transport
+    if getattr(fn, "argtypes", None) is None:
+        fn.argtypes = [C.c_void_p, C.c_int, C.c_uint32, C.c_uint32, C.c_uint32]
+        fn.restype = C.c_int
+    return True
+
+
+def _resolve_node_arch_safe(node_arch: Any, hardware: str = "m5_ultra") -> NodeArch:
+    if isinstance(node_arch, NodeArch):
+        return node_arch
+    try:
+        return get_node_arch(node_arch if node_arch is not None else hardware)
+    except KeyError:
+        return M5_ULTRA_NODE
+
+
+def _pack_stream_lut_tile_plan_u6(
+    u6: int,
+    codec_id: int,
+    node_arch: NodeArch,
+    M: int,
+    N: int,
+    K: int,
+    *,
+    depth_idx: int = 0,
+    existing_plan: Any = None,
+) -> tuple[int, TilePlan | None]:
+    """Pack AOT-solved ``tile_plan.tile_plan_id`` into ``op.u[6]`` bits 16..18 for
+    ``StreamLutCode`` / ``ATOM_ZERO`` linear ops.
+    """
+    from .codec_algebra import AtomId, CODEC_DESC_MAGIC, CodecDescriptor
+
+    cid_i = int(codec_id)
+    if cid_i & CODEC_DESC_MAGIC:
+        cdesc = CodecDescriptor.unpack_u32(cid_i)
+    else:
+        try:
+            cdesc = CodecDescriptor.from_legacy(cid_i, depth_idx)
+        except Exception:
+            return int(u6), None
+    if cdesc.atom not in (AtomId.STREAM_LUT_I8, AtomId.ZERO):
+        return int(u6), None
+    b_bits = 0.0 if cdesc.atom == AtomId.ZERO else float(((int(u6) >> 22) & 0x7) or 2)
+    tp = (
+        existing_plan
+        if isinstance(existing_plan, TilePlan)
+        else solve_tile_plan(node_arch, M, N, K, bpe=b_bits)
+    )
+    packed = (int(u6) & ~(0x7 << 16)) | ((int(tp.tile_plan_id) & 0x7) << 16)
+    return packed, tp
+
+
+def _cluster_graph_from_interconnect_fabric(
+    eff_fab: Any,
+    eff_parts: Sequence[Any],
+    node_arch: NodeArch,
+) -> ClusterGraph | None:
+    """Convert an ``InterconnectFabric`` + participants into a declarative ``ClusterGraph``."""
+    if eff_fab is None or not getattr(eff_fab, "links", None):
+        return None
+    part_ids = tuple(dict.fromkeys(int(p.node_id) for p in eff_parts)) if eff_parts else ()
+    all_ids = tuple(
+        sorted(
+            set(part_ids)
+            | {int(lk.src_node) for lk in eff_fab.links}
+            | {int(lk.dst_node) for lk in eff_fab.links}
+        )
+    )
+    if len(all_ids) <= 1:
+        return None
+    agg: dict[tuple[int, int], tuple[int, float, float]] = {}
+    for lk in eff_fab.links:
+        u, v = int(lk.src_node), int(lk.dst_node)
+        if u == v:
+            continue
+        bw = float(getattr(lk, "bw_gbs", getattr(lk, "rate_gbs", 10.0)))
+        lat = float(getattr(lk, "latency_us", 1.5))
+        cables = max(1, int(getattr(lk, "cables", 1)))
+        prev = agg.get((u, v))
+        if prev is None:
+            agg[(u, v)] = (cables, bw, lat)
+        else:
+            agg[(u, v)] = (prev[0] + cables, prev[1] + bw, min(prev[2], lat))
+    dlinks = [
+        DirectedLink(u, v, c, rate, lat)
+        for (u, v), (c, rate, lat) in agg.items()
+    ]
+    topo = TopologyGraph(all_ids, dlinks)
+    return ClusterGraph(tuple((nid, node_arch) for nid in all_ids), topo)
+
+
 def load_libmesh_graph(path: str | pathlib.Path | None = None) -> C.CDLL:
-    return load_metal_graph_lib(path)
+    lib = load_metal_graph_lib(path)
+    _bind_optional_crossing_transport(lib)
+    return lib
 
 
 @dataclass(frozen=True)
@@ -4309,6 +4416,7 @@ def _lower_fx_to_ir_internal(
     enable_auto_residual_carry: bool = False,
     kv_policy: MixedKVPolicy | None = None,
     min_snr_db: float = 28.0,
+    allow_air_casts: bool = True,
 ) -> tuple[
     MeshIRGraph,
     list[fx.Node],
@@ -5019,13 +5127,35 @@ def _lower_fx_to_ir_internal(
                     ))
                     continue
 
-        # Skip pure dtype casts that are folded into elementwise/gelu/rms_norm patterns
+        # Lower genuine BF16 <-> FP32 float casts as explicit Metal 4 AIR kernels;
+        # keep same-dtype casts and fused gelu/silu wrappers zero-copy aliased.
         if _is_cast_op(node):
-            u = _single_user_chain(node)
-            if u is not None and (_is_gelu_op(u) or _is_silu_op(u) or _is_cast_op(u) or _is_op(u, "aten::mul", "aten::add")):
-                alias_map[node.name] = resolve(node.args[0])
-                continue
             src = resolve(node.args[0])
+            sv = vals[src]
+            _, dst_dt = _node_shape_dtype(node)
+            u = _single_user_chain(node)
+            if sv.mg_dtype == dst_dt or (u is not None and (_is_gelu_op(u) or _is_silu_op(u))):
+                alias_map[node.name] = src
+                continue
+            if allow_air_casts and {sv.mg_dtype, dst_dt} == {MG_DTYPE_BF16, MG_DTYPE_F32}:
+                from .numerics_ir import MG_OP_AIR_KERNEL
+
+                ov = ensure_val(node)
+                ops.append(
+                    IRNode(
+                        MG_OP_AIR_KERNEL,
+                        dst_dt,
+                        inputs=[src],
+                        outputs=[node.name],
+                        attrs={
+                            "cast_float": {
+                                "src_f32": sv.mg_dtype == MG_DTYPE_F32,
+                                "n_elems": math.prod(ov.shape),
+                            }
+                        },
+                    )
+                )
+                continue
             alias_map[node.name] = src
             continue
 
@@ -5166,6 +5296,12 @@ def _lower_fx_to_ir_internal(
             }
             if _legacy_b3 is not None:
                 _b3_attrs["codec"] = _legacy_b3
+            _eff_node_b3 = _resolve_node_arch_safe(node_arch, hardware)
+            _u6_b3, _tp_b3 = _pack_stream_lut_tile_plan_u6(
+                0, int(codec_id), _eff_node_b3, M, N, K, depth_idx=depth_idx
+            )
+            if _tp_b3 is not None:
+                _b3_attrs["tile_plan"] = _tp_b3
             u1 = _single_user_chain(node)
             if u1 is not None and _is_op(u1, "mesh::all_reduce_sum", "c10d_functional::all_reduce"):
                 consumed.add(u1)
@@ -5174,7 +5310,7 @@ def _lower_fx_to_ir_internal(
                     MG_OP_WCODEC_LINEAR_PUBLISH, yv.mg_dtype,
                     inputs=[resolve(x_n), resolve(wp_n), resolve_opt(ws_n), resolve_opt(wm_n), resolve_opt(acc_n)],
                     outputs=[node.name],
-                    u=[M, N, K, int(codec_id), int(exec_cd), 1 if acc_n is not None else 0, 0, 0],
+                    u=[M, N, K, int(codec_id), int(exec_cd), 1 if acc_n is not None else 0, _u6_b3, 0],
                     f=[float(softcap), 0.0, 0.0, 0.0],
                     crossing_spec=cid_spec,
                     attrs=dict(_b3_attrs),
@@ -5249,7 +5385,7 @@ def _lower_fx_to_ir_internal(
                 MG_OP_WCODEC_LINEAR, yv.mg_dtype,
                 inputs=[resolve(x_n), resolve(wp_n), resolve_opt(ws_n), resolve_opt(wm_n), resolve_opt(acc_n)],
                 outputs=[node.name],
-                u=[M, N, K, int(codec_id), int(exec_cd), 1 if acc_n is not None else 0, 0, 0],
+                u=[M, N, K, int(codec_id), int(exec_cd), 1 if acc_n is not None else 0, _u6_b3, 0],
                 f=[float(softcap), 0.0, 0.0, 0.0],
                 attrs=dict(_b3_attrs),
             ))
@@ -7540,6 +7676,7 @@ def _lower_fx_to_ir_internal(
                     _op.attrs["channel_norms"] = [math.sqrt(0.5 * (a * a + b * b)) for a, b in zip(ng, nu)]
 
     ir_graph = MeshIRGraph(nodes=ops, values=vals)
+    ir_graph.metadata["node_arch"] = _resolve_node_arch_safe(node_arch, hardware)
     if enable_ir_passes:
         eff_arch = node_arch if node_arch is not None else hardware
         if isinstance(eff_arch, str) and eff_arch in AS5_HARDWARE_REGISTRIES:
@@ -7593,6 +7730,7 @@ def lower_fx_to_mesh_ir(
         enable_auto_residual_carry=enable_auto_residual_carry,
         kv_policy=kv_policy,
         min_snr_db=min_snr_db,
+        allow_air_casts=True,
     )
     if world_size > 1:
         _schedule_mesh_ir_fabric_collectives(ir_graph, world_size, fabric=fabric, participants=participants)
@@ -9066,6 +9204,31 @@ def _emit_compiled_metal_from_ir(
         _ensure_alias_buf(nm)
 
     # 5. Allocate flat-DMA crossings & emit flat C MeshGraphOpStruct tape!
+    _eff_emit_node = _resolve_node_arch_safe(ir_graph.metadata.get("node_arch"), "m5_ultra")
+    _has_transport_api = _bind_optional_crossing_transport(lib)
+    if world_size > 1:
+        _eff_fab_m = ir_graph.metadata.get("resolved_fabric")
+        _eff_parts_m = ir_graph.metadata.get("fabric_participants", ())
+        _eff_cluster = _cluster_graph_from_interconnect_fabric(_eff_fab_m, _eff_parts_m, _eff_emit_node)
+        _src_node_id: Any = int(rank)
+        if _eff_parts_m and 0 <= int(rank) < len(_eff_parts_m):
+            _src_node_id = int(_eff_parts_m[int(rank)].node_id)
+        _dag_tile_plans, _dag_crossing_plans = graph_solver.solve_crossing_transports_for_dag(
+            ir_graph,
+            cluster=_eff_cluster,
+            node_arch=_eff_emit_node,
+            dma_caps=DmaDriverCaps.default_mesh0(),
+            src_rank=_src_node_id,
+            world_size=int(world_size),
+        )
+        ir_graph.metadata["crossing_transport_plans"] = _dag_crossing_plans
+        for _oi, _nd in enumerate(ops):
+            _ok = f"op_{_oi}"
+            if _ok in _dag_tile_plans and "tile_plan" not in _nd.attrs:
+                _nd.attrs["tile_plan"] = _dag_tile_plans[_ok]
+            if _ok in _dag_crossing_plans and "crossing_transport_plan" not in _nd.attrs:
+                _nd.attrs["crossing_transport_plan"] = _dag_crossing_plans[_ok]
+
     crossing_count = 0
     last_cid = -1
     crossing_id_by_node: dict[int, int] = {}
@@ -9112,6 +9275,15 @@ def _emit_compiled_metal_from_ir(
             cf_pace = int(op.attrs.get("coflow_pacing_bulk8", 0))
             if cf_id != 0 or cf_prio != 0 or cf_pace != 0:
                 lib.mesh_graph_set_crossing_qos(handle, cid, cf_id, cf_prio, cf_pace)
+            cplan = op.attrs.get("crossing_transport_plan")
+            if cplan is not None and _has_transport_api:
+                lib.mesh_graph_set_crossing_transport(
+                    handle,
+                    cid,
+                    int(cplan.transport_mode),
+                    int(cplan.strip_count),
+                    int(cplan.multipath),
+                )
             if op.kind == MG_OP_LINEAR_PUBLISH:
                 op.u[3] = cid
             elif op.kind == MG_OP_WCODEC_LINEAR_PUBLISH:
@@ -9151,6 +9323,21 @@ def _emit_compiled_metal_from_ir(
             st.out_buf[k] = vals[op.outputs[k]].buf_id if (k < len(op.outputs) and op.outputs[k] is not None) else -1
         for k in range(8):
             st.u[k] = op.u[k]
+        if op.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+            _u6_packed, _tp_emit = _pack_stream_lut_tile_plan_u6(
+                int(st.u[6]),
+                int(st.u[3]),
+                _eff_emit_node,
+                int(st.u[0]),
+                int(st.u[1]),
+                int(st.u[2]),
+                depth_idx=int(op.attrs.get("antithetic_depth_idx", 0)),
+                existing_plan=op.attrs.get("tile_plan"),
+            )
+            if _tp_emit is not None:
+                st.u[6] = _u6_packed
+                op.u[6] = _u6_packed
+                op.attrs["tile_plan"] = _tp_emit
         if "tile_valid_extent" in op.attrs:
             valid_ext = int(op.attrs["tile_valid_extent"])
             aligned_ext = int(op.attrs.get("tile_aligned_extent", valid_ext))
@@ -9380,6 +9567,7 @@ def compile_fx_to_metal(
         enable_auto_residual_carry=enable_auto_residual_carry,
         kv_policy=kv_policy,
         min_snr_db=min_snr_db,
+        allow_air_casts=(lowering_backend != "msl"),
     )
     output_specs = [
         (on.name, on.name, torch.int32 if on.meta["val"].dtype == torch.int64 else on.meta["val"].dtype)
@@ -9722,6 +9910,9 @@ def compile_algebraic_to_metal(
     temperature: float = 0.7,
     link_gbs: float = 10.0,
     link_latency_us: float = 1.5,
+    cluster: ClusterGraph | None = None,
+    dma_caps: DmaDriverCaps | None = None,
+    src_rank: Any = 0,
 ) -> tuple[Any, dict[str, Any]]:
     """Closed compiler pipeline: ``AlgIR[Unencoded] -> solve_representations -> CodedIR -> AIR``."""
     from .codec_optimizer import solve_representations
@@ -9734,6 +9925,9 @@ def compile_algebraic_to_metal(
         temperature=temperature,
         link_gbs=link_gbs,
         link_latency_us=link_latency_us,
+        cluster=cluster,
+        dma_caps=dma_caps,
+        src_rank=src_rank,
     )
     air_plan = lower_coded_ir_to_air(coded_ir)
     return coded_ir, air_plan

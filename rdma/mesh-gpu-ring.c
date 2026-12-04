@@ -1,4 +1,5 @@
 #include "mesh-switched.h"
+#include "mesh-caps.h"
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -212,9 +213,10 @@ static uint32_t resolve_multipath_ports(const struct mesh_switch_view *v,const u
   return n;
 }
 
-int mesh_static_direct_build(struct mesh_ctx *ctx,const struct mesh_xfer *xfers,uint32_t count,
-                             uint32_t *out_port_heads,uint32_t num_ports,uint32_t *out_tail_head,
-                             uint32_t *out_desc_pages,uint32_t max_desc_pages,uint32_t *out_desc_count){
+int mesh_static_direct_build_ex(struct mesh_ctx *ctx,const struct mesh_xfer *xfers,uint32_t count,
+                                int allow_multipath,uint32_t *out_port_heads,uint32_t num_ports,
+                                uint32_t *out_tail_head,uint32_t *out_desc_pages,
+                                uint32_t max_desc_pages,uint32_t *out_desc_count){
   struct hdr *m=ctx?ctx->M:NULL;
   if(!m || !xfers || !count || !out_port_heads || !out_tail_head || !out_desc_pages || !out_desc_count)return EINVAL;
   const uint32_t np_out=num_ports<MESH_PORTS?num_ports:MESH_PORTS;
@@ -230,18 +232,7 @@ int mesh_static_direct_build(struct mesh_ctx *ctx,const struct mesh_xfer *xfers,
 
   uint32_t head_dp[MESH_PORTS],cur_dp[MESH_PORTS],cur_n[MESH_PORTS],cur_wrs[MESH_PORTS];
   for(uint32_t p=0;p<MESH_PORTS;p++){head_dp[p]=cur_dp[p]=MESH_PAGE_NONE;cur_n[p]=cur_wrs[p]=0;}
-  /* Count unique bulk8 chunks to decide latency-mode (<8 chunks = min-hop) vs bandwidth-mode (>=8 chunks = max-flow multipath). */
-  uint32_t unique_bulk8=0;
-  for(uint32_t i=0;i<count;){
-    if(i+8u<=count && xfer_is_bulk8(xfers+i,pages)){
-      const uint32_t s=xfers[i].src_page;
-      uint32_t g=1u;
-      while(i+(g+1u)*8u<=count && g<MESH_DESTS && xfers[i+g*8u].src_page==s && xfer_is_bulk8(xfers+i+g*8u,pages))g++;
-      unique_bulk8++;
-      i+=g*8u;
-    }else i++;
-  }
-  const int allow_mp=(unique_bulk8>=8u);
+  const int allow_mp=(allow_multipath!=0);
 
   /* Per-destination round-robin cursor so parallel cables & disjoint relays stripe evenly! */
   uint32_t dst_ids[MESH_DESTS]={0},dst_rr[MESH_DESTS]={0},n_dsts=0;
@@ -373,6 +364,185 @@ fail:
   *out_tail_head=MESH_PAGE_NONE;
   *out_desc_count=0;
   return ENOMEM;
+}
+
+int mesh_static_direct_build(struct mesh_ctx *ctx,const struct mesh_xfer *xfers,uint32_t count,
+                             uint32_t *out_port_heads,uint32_t num_ports,uint32_t *out_tail_head,
+                             uint32_t *out_desc_pages,uint32_t max_desc_pages,uint32_t *out_desc_count){
+  return mesh_static_direct_build_ex(ctx,xfers,count,1,out_port_heads,num_ports,out_tail_head,
+                                     out_desc_pages,max_desc_pages,out_desc_count);
+}
+
+void mesh_switch_query_dma_caps(struct mesh_ctx *ctx,uint32_t gen_slots,uint32_t max_row_strips,
+                                uint32_t gpu_cores,uint32_t gpu_sram_bytes,
+                                struct mesh_dma_caps *out){
+  (void)ctx;
+  if(!out)return;
+  out->page_bytes=MESH_PAGE_BYTES;
+  out->bulk_stride_pages=8u;
+  out->direct_ring_slots=MESH_DIRECT_SLOTS;
+  out->gpu_ring_slots=MESH_GPU_RING_SLOTS;
+  out->gen_slots=gen_slots?gen_slots:4u;
+  out->desc_flush_entries=MESH_DESC_FLUSH;
+  out->max_wrs_per_desc=24u;
+  out->lane_wr_depth=MESH_SWITCH_FLIGHT/(2u*MESH_LINK_STREAMS*8u);
+  out->max_row_strips=max_row_strips?max_row_strips:16u;
+  out->hop_alpha_us=3.5f;
+  out->doorbell_alpha_us=1.2f;
+  out->db_gather_alpha_us=8.0f;
+  out->gpu_cores=gpu_cores?gpu_cores:40u;
+  out->gpu_sram_bytes=gpu_sram_bytes?gpu_sram_bytes:32768u;
+}
+
+int mesh_switch_query_link_summary(struct mesh_ctx *ctx,const uint32_t *dst_nodes,uint32_t n_dst,
+                                   struct mesh_link_summary *out){
+  if(!out)return -EINVAL;
+  memset(out,0,sizeof *out);
+  struct hdr *m=ctx?ctx->M:NULL;
+  if(!m || !dst_nodes || n_dst==0u)return 0;
+
+  struct mesh_switch *sw=mesh_switch_of(m);
+  uint64_t line[MESH_PORTS];
+  mesh_switch_ports_read(sw,line);
+  const struct mesh_switch_view *v=sw->view+mesh_switch_published(&sw->view_version);
+  const uint32_t self=m->node;
+
+  uint32_t peers[MESH_NODES],n_peers=0u;
+  for(uint32_t i=0u;i<n_dst && n_peers<MESH_NODES;i++){
+    const uint32_t dn=dst_nodes[i];
+    if(!dn || dn==self)continue;
+    int dup=0;
+    for(uint32_t j=0u;j<n_peers;j++)if(peers[j]==dn){dup=1;break;}
+    if(!dup)peers[n_peers++]=dn;
+  }
+  if(!n_peers)return 0;
+
+  double port_rate[MESH_PORTS];
+  for(uint32_t p=0u;p<MESH_PORTS;p++){
+    port_rate[p]=0.0;
+    if(mesh_port_state(line[p])!=CHILD_SERVING)continue;
+    const uint32_t peer=mesh_port_peer(line[p]);
+    const struct mesh_switch_link *k=mesh_switch_link_of((struct mesh_switch_view *)v,v->self,peer);
+    const double nominal=(k && k->rate>0.0)?(k->rate/(double)(k->cables?k->cables:1u)):0.0;
+    const double measured=(double)atomic_load_explicit(&sw->cable[p].rate,memory_order_relaxed);
+    port_rate[p]=measured>0.0?measured:(nominal>0.0?nominal:8.5);
+  }
+
+  const uint32_t v_nodes_raw=__atomic_load_n(&v->nodes,__ATOMIC_RELAXED);
+  const uint32_t v_n=v_nodes_raw<MESH_SWITCH_N?v_nodes_raw:MESH_SWITCH_N;
+  const uint32_t self_idx=mesh_switch_index(v,self);
+  uint32_t hop_dist[MESH_SWITCH_N];
+  for(uint32_t i=0u;i<MESH_SWITCH_N;i++)hop_dist[i]=UINT32_MAX;
+  if(self_idx<v_n){
+    uint32_t q[MESH_SWITCH_N],qh=0u,qt=0u;
+    hop_dist[self_idx]=0u;
+    q[qt++]=self_idx;
+    while(qh<qt){
+      const uint32_t u=q[qh++];
+      const uint32_t unode=v->node[u];
+      for(uint32_t l=0u;l<v->links && l<MESH_SWITCH_LINKS;l++){
+        const struct mesh_switch_link *lk=v->link+l;
+        uint32_t nb_node=0u;
+        if(lk->from==unode)nb_node=lk->to;
+        else if(lk->to==unode)nb_node=lk->from;
+        else continue;
+        const uint32_t nb_i=mesh_switch_index(v,nb_node);
+        if(nb_i<v_n && hop_dist[nb_i]==UINT32_MAX){
+          hop_dist[nb_i]=hop_dist[u]+1u;
+          q[qt++]=nb_i;
+        }
+      }
+    }
+  }
+
+  uint32_t n_direct=0u,n_relayed=0u,max_hop=0u,extra_mp_hops=0u,used_port_mask=0u;
+  double min_mh_bw=INFINITY,min_mp_bw=INFINITY;
+
+  for(uint32_t i=0u;i<n_peers;i++){
+    const uint32_t dn=peers[i];
+    uint32_t n_dir=0u;
+    double dir_bw=0.0,max_single_dir=0.0;
+    for(uint32_t p=0u;p<MESH_PORTS;p++){
+      if(mesh_port_state(line[p])==CHILD_SERVING && mesh_port_peer(line[p])==dn){
+        n_dir++;
+        dir_bw+=port_rate[p];
+        if(port_rate[p]>max_single_dir)max_single_dir=port_rate[p];
+        used_port_mask|=1u<<p;
+      }
+    }
+    uint32_t seen_nb[MESH_PORTS],n_seen=0u,relay_mask=0u;
+    double best_relay_bw=0.0,sum_relay_bw=0.0;
+    for(uint32_t p=0u;p<MESH_PORTS;p++){
+      if(mesh_port_state(line[p])!=CHILD_SERVING)continue;
+      const uint32_t nb=mesh_port_peer(line[p]);
+      if(!nb || nb==self || nb==dn)continue;
+      int dup=0;
+      for(uint32_t u=0u;u<n_seen;u++)if(seen_nb[u]==nb){dup=1;break;}
+      if(dup)continue;
+      seen_nb[n_seen++]=nb;
+
+      double bw_us=0.0;
+      uint32_t nb_pmask=0u;
+      for(uint32_t q=0u;q<MESH_PORTS;q++){
+        if(mesh_port_state(line[q])==CHILD_SERVING && mesh_port_peer(line[q])==nb){
+          bw_us+=port_rate[q];
+          nb_pmask|=1u<<q;
+        }
+      }
+      double bw_them_fwd=0.0,bw_them_rev=0.0;
+      for(uint32_t l=0u;l<v->links && l<MESH_SWITCH_LINKS;l++){
+        const struct mesh_switch_link *lk=v->link+l;
+        const double lrate=(lk->rate>0.0)?lk->rate:(8.5*(double)(lk->cables?lk->cables:1u));
+        if(lk->from==nb && lk->to==dn)bw_them_fwd+=lrate;
+        else if(lk->to==nb && lk->from==dn)bw_them_rev+=lrate;
+      }
+      const double bw_them=(bw_them_fwd>0.0)?bw_them_fwd:bw_them_rev;
+      if(bw_them<=0.0)continue;
+      const double bn=(bw_us<bw_them)?bw_us:bw_them;
+      if(bn>best_relay_bw)best_relay_bw=bn;
+      sum_relay_bw+=bn;
+      relay_mask|=nb_pmask;
+    }
+
+    uint32_t peer_hops=1u,peer_extra_h=0u;
+    double peer_mh_bw=8.5,peer_mp_bw=8.5;
+    if(n_dir>0u){
+      n_direct++;
+      peer_hops=1u;
+      if(n_dir>=2u){
+        peer_mh_bw=max_single_dir;
+        peer_mp_bw=dir_bw;
+        peer_extra_h=0u;
+      }else{
+        peer_mh_bw=dir_bw;
+        peer_mp_bw=dir_bw+sum_relay_bw;
+        peer_extra_h=(sum_relay_bw>0.0)?1u:0u;
+        if(sum_relay_bw>0.0)used_port_mask|=relay_mask;
+      }
+    }else{
+      n_relayed++;
+      const uint32_t di=mesh_switch_index(v,dn);
+      peer_hops=(di<v_n && hop_dist[di]<UINT32_MAX && hop_dist[di]>=2u)?hop_dist[di]:2u;
+      peer_mh_bw=(best_relay_bw>0.0)?best_relay_bw:8.5;
+      peer_mp_bw=(sum_relay_bw>0.0)?sum_relay_bw:peer_mh_bw;
+      peer_extra_h=0u;
+      used_port_mask|=relay_mask;
+    }
+    if(peer_hops>max_hop)max_hop=peer_hops;
+    if(peer_extra_h>extra_mp_hops)extra_mp_hops=peer_extra_h;
+    if(peer_mh_bw<min_mh_bw)min_mh_bw=peer_mh_bw;
+    if(peer_mp_bw<min_mp_bw)min_mp_bw=peer_mp_bw;
+  }
+
+  out->n_peers=n_peers;
+  out->n_direct_peers=n_direct;
+  out->n_relayed_peers=n_relayed;
+  out->max_hop=max_hop?max_hop:1u;
+  out->min_hop_bw_gbs=(float)(isfinite(min_mh_bw)?min_mh_bw:8.5);
+  out->multipath_bw_gbs=(float)(isfinite(min_mp_bw)?min_mp_bw:out->min_hop_bw_gbs);
+  out->extra_mp_hops=extra_mp_hops;
+  out->active_direct_ports=(uint32_t)__builtin_popcount(used_port_mask);
+  return 0;
 }
 
 void mesh_static_desc_free(struct mesh_ctx *ctx,const uint32_t *desc_pages,uint32_t desc_count,

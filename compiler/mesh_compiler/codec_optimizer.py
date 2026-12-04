@@ -84,11 +84,15 @@ from .codec_registry import (
 )
 from .hardware_model import (
     ClusterGraph,
+    CrossingTransportPlan,
+    DmaDriverCaps,
     HwOperand,
     M5_ULTRA_NODE,
     NodeArch,
+    TilePlan,
     derive_cut_comm_cost,
     get_node_arch,
+    solve_tile_plan,
 )
 
 # Exact 16-level standard-Gaussian Lloyd-Max codebook matching rdma/mesh-kvcodec.h:353
@@ -1909,6 +1913,9 @@ def solve_representations(
     link_latency_us: float = 1.5,
     allow_ldlq: bool = True,
     allow_lut_atoms: bool = True,
+    cluster: ClusterGraph | None = None,
+    dma_caps: DmaDriverCaps | None = None,
+    src_rank: Any = 0,
 ) -> Any:
     """Sole sealed solver transforming ``AlgIR[Unencoded] -> CodedIR``.
 
@@ -1925,12 +1932,15 @@ def solve_representations(
              releasing distortion budget ``ε`` to compress critical-path bottlenecks harder.
            - Critical-path edges minimize ``shadow_price * bytes_e + excess_us`` under the
              remaining KL budget.
+      4. Jointly attaches AOT-solved ``TilePlan`` and certificate-verified
+         ``CrossingTransportPlan`` metadata via ``graph_solver.solve_crossing_transports_for_dag``.
     """
-    from .graph_solver import extract_edge_timing_duals
+    from .graph_solver import extract_edge_timing_duals, solve_crossing_transports_for_dag
     from .magnitude_ir import (
         AlgContractNode,
         AlgCrossingNode,
         AlgOnlineMonoidNode,
+        CodedIR,
         EdgeRepresentation,
         EdgeTimingDual,
         _mint_coded_ir,
@@ -2330,8 +2340,30 @@ def solve_representations(
                 used_honest_default=rep.used_honest_default,
                 is_measure_zero=rep.is_measure_zero,
             )
+    eff_dma_caps = dma_caps if dma_caps is not None else DmaDriverCaps.default_mesh0()
+    tile_plans, crossing_plans = solve_crossing_transports_for_dag(
+        alg_ir,
+        cluster=cluster,
+        node_arch=node,
+        dma_caps=eff_dma_caps,
+        src_rank=src_rank,
+        link_gbs=link_gbs,
+        link_latency_us=link_latency_us,
+        edge_bytes=edge_bytes,
+        edge_durations_us=edge_us,
+    )
+    edge_tile_map: dict[str, TilePlan] = {}
+    for nd in alg_ir.nodes:
+        if isinstance(nd, AlgContractNode) and nd.node_id in tile_plans:
+            tp_nd = tile_plans[nd.node_id]
+            edge_tile_map[nd.rhs] = tp_nd
+            edge_tile_map[nd.out] = tp_nd
+    for eid, rep in reps.items():
+        object.__setattr__(rep, "tile_plan", edge_tile_map.get(eid))
+        object.__setattr__(rep, "crossing_plan", crossing_plans.get(eid))
+
     total_kl = sum(r.analytical_kl for r in reps.values())
-    return _mint_coded_ir(
+    base_coded = _mint_coded_ir(
         alg_ir=alg_ir.with_timing_duals(final_duals) if final_duals else alg_ir,
         representations=reps,
         target_name=node.sku_id,
@@ -2339,6 +2371,25 @@ def solve_representations(
         predicted_makespan_us=final_makespan,
         fixed_point_iters=iters_run,
     )
+
+    class _CertifiedCodedIR(CodedIR):
+        __slots__ = ("tile_plans", "crossing_plans", "dma_caps")
+
+        def __init__(self) -> None:
+            super().__init__(
+                _seal=base_coded._seal,
+                alg_ir=base_coded.alg_ir,
+                representations=base_coded.representations,
+                target_name=base_coded.target_name,
+                total_kl=base_coded.total_kl,
+                predicted_makespan_us=base_coded.predicted_makespan_us,
+                fixed_point_iters=base_coded.fixed_point_iters,
+            )
+            self.tile_plans: dict[str, TilePlan] = dict(tile_plans)
+            self.crossing_plans: dict[str, CrossingTransportPlan] = dict(crossing_plans)
+            self.dma_caps: DmaDriverCaps = eff_dma_caps
+
+    return _CertifiedCodedIR()
 
 
 __all__ = [

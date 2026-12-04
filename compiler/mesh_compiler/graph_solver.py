@@ -45,6 +45,20 @@ from .codec_registry import (
     NoFeasiblePlanError,
     effects_conflict,
 )
+from .hardware_model import (
+    ClusterGraph,
+    CrossingLinkSummary,
+    CrossingSpec,
+    CrossingTransportPlan,
+    DmaDriverCaps,
+    M5_ULTRA_NODE,
+    NodeArch,
+    TilePlan,
+    extract_link_summary_from_cluster,
+    solve_graph_transport_plan,
+    solve_tile_plan,
+    verify_crossing_plan,
+)
 from .placement_ir import (
     AdjointCollectiveDecomposition,
     CollectiveKind,
@@ -1845,3 +1859,175 @@ def extract_edge_timing_duals(
                 )
 
     return makespan, duals
+
+
+def solve_crossing_transports_for_dag(
+    dag: Any,
+    *,
+    cluster: ClusterGraph | None = None,
+    node_arch: NodeArch = M5_ULTRA_NODE,
+    dma_caps: DmaDriverCaps | None = None,
+    src_rank: Any = 0,
+    world_size: int | None = None,
+    link_gbs: float = 10.0,
+    link_latency_us: float = 1.5,
+    edge_bytes: Mapping[str, float] | None = None,
+    edge_durations_us: Mapping[str, float] | None = None,
+    default_bpe: float = 2.0,
+) -> tuple[dict[str, TilePlan], dict[str, CrossingTransportPlan]]:
+    """Solve certified AOT tile plans and joint ring-slot Knapsack crossing transports for a DAG.
+
+    Supports both ``magnitude_ir.AlgIR`` (``AlgContractNode`` / ``AlgCrossingNode``) and
+    ``numerics_ir.MeshIRGraph`` (``IRNode`` with ``crossing_spec``).
+    """
+    from .magnitude_ir import AlgContractNode, AlgCrossingNode
+
+    caps = dma_caps if dma_caps is not None else DmaDriverCaps.default_mesh0()
+    eb_map = edge_bytes or {}
+    ed_map = edge_durations_us or {}
+    nodes = list(getattr(dag, "nodes", ()))
+
+    tile_plans: dict[str, TilePlan] = {}
+    producer_tile: dict[str, tuple[int, TilePlan]] = {}
+    crossing_keys: list[str] = []
+    crossing_specs: list[CrossingSpec] = []
+
+    def _fallback_link_summary(
+        peers_override: Sequence[Any] | None = None,
+        n_peers_hint: int | None = None,
+    ) -> CrossingLinkSummary:
+        if cluster is not None and cluster.world_size > 1:
+            if peers_override:
+                peers = tuple(peers_override)
+            else:
+                peers = cluster.node_ids
+            return extract_link_summary_from_cluster(cluster, src_rank, peers)
+        ws = max(2, int(world_size) if world_size is not None else ((n_peers_hint or 1) + 1))
+        n_p = max(1, (n_peers_hint if n_peers_hint is not None else (ws - 1)))
+        max_h = 1 if n_p <= 1 else 2
+        bw = max(1e-6, float(link_gbs))
+        return CrossingLinkSummary(
+            src_rank=src_rank,
+            peer_ranks=tuple(r for r in range(ws) if r != src_rank)[:n_p],
+            n_peers=n_p,
+            min_hop=1,
+            max_hop=max_h,
+            n_relayed_peers=0 if max_h <= 1 else max(1, n_p - 1),
+            n_direct_ports=1,
+            min_hop_bw_gbs=bw,
+            mp_bw_gbs=bw,
+            extra_mp_hops=0,
+            db_gather_bw_gbs=bw,
+        )
+
+    cid_seq = 0
+    for idx, nd in enumerate(nodes):
+        if isinstance(nd, AlgContractNode):
+            bpe_w = default_bpe
+            if nd.rhs in eb_map and nd.n > 0 and nd.k > 0:
+                bpe_w = max(0.0, (float(eb_map[nd.rhs]) * 8.0) / float(nd.n * nd.k))
+            tp = solve_tile_plan(node_arch, nd.m, nd.n, nd.k, bpe=bpe_w)
+            tile_plans[nd.node_id] = tp
+            producer_tile[nd.out] = (int(nd.m), tp)
+        elif isinstance(nd, AlgCrossingNode):
+            n_bytes = float(eb_map.get(nd.node_id, eb_map.get(nd.src, float(nd.num_elems) * 2.0)))
+            ppf = max(1, ceil(n_bytes / float(caps.page_bytes)))
+            prod = producer_tile.get(nd.src)
+            if prod is not None:
+                m_val, tp = prod
+                gx = max(1, (m_val + tp.tile_m - 1) // tp.tile_m)
+                c_us = float(ed_map.get(nd.src, tp.est_us))
+            else:
+                gx = 1
+                c_us = float(ed_map.get(nd.src, 0.0))
+            cut_peers = tuple(dict.fromkeys((*nd.comm_cut_left, *nd.comm_cut_right)))
+            if cluster is not None and cut_peers:
+                ls = extract_link_summary_from_cluster(cluster, src_rank, cut_peers)
+            else:
+                ls = _fallback_link_summary(
+                    peers_override=cut_peers if cut_peers else None,
+                    n_peers_hint=max(1, len(cut_peers) - 1) if len(cut_peers) > 1 else None,
+                )
+            crossing_keys.append(nd.node_id)
+            crossing_specs.append(
+                CrossingSpec(
+                    crossing_id=cid_seq,
+                    pages_per_frame=ppf,
+                    grid_x=gx,
+                    compute_us=c_us,
+                    link_summary=ls,
+                )
+            )
+            cid_seq += 1
+        elif hasattr(nd, "kind") and hasattr(nd, "u"):
+            # MeshIRGraph IRNode path
+            op_key = f"op_{idx}"
+            u = nd.u
+            attrs = getattr(nd, "attrs", {}) or {}
+            # Linear / WCodecLinear compute nodes
+            if len(u) >= 3 and int(u[0]) > 0 and int(u[1]) > 0 and int(u[2]) > 0:
+                kind_v = int(nd.kind)
+                if kind_v in (2, 3, 67, 68):  # LINEAR, LINEAR_PUBLISH, WCODEC_LINEAR, WCODEC_LINEAR_PUBLISH
+                    bpe_u = default_bpe
+                    if len(u) >= 7:
+                        b_bits = (int(u[6]) >> 22) & 0x7
+                        if b_bits > 0:
+                            bpe_u = float(b_bits)
+                    tp = attrs.get("tile_plan")
+                    if not isinstance(tp, TilePlan):
+                        tp = solve_tile_plan(node_arch, int(u[0]), int(u[1]), int(u[2]), bpe=bpe_u)
+                    tile_plans[op_key] = tp
+                    for out_nm in getattr(nd, "outputs", ()):
+                        if out_nm is not None:
+                            producer_tile[out_nm] = (int(u[0]), tp)
+            cspec = getattr(nd, "crossing_spec", None)
+            if cspec is not None:
+                n_el, esz, _wm, is_arg = cspec
+                n_bytes = max(1, int(n_el)) * max(1, int(esz))
+                ppf = max(1, ceil(float(n_bytes) / float(caps.page_bytes)))
+                tp_cur = tile_plans.get(op_key)
+                if tp_cur is not None:
+                    m_val = int(u[0])
+                    gx = max(1, (m_val + tp_cur.tile_m - 1) // tp_cur.tile_m)
+                    c_us = tp_cur.est_us
+                else:
+                    gx = 1
+                    c_us = 0.0
+                    for in_nm in getattr(nd, "inputs", ()):
+                        if in_nm in producer_tile:
+                            m_val, tp_p = producer_tile[in_nm]
+                            gx = max(1, (m_val + tp_p.tile_m - 1) // tp_p.tile_m)
+                            c_us = tp_p.est_us
+                            break
+                pmask = int(attrs.get("crossing_peer_mask", 0))
+                peers_from_mask: list[Any] | None = None
+                if pmask != 0 and cluster is not None:
+                    peers_from_mask = [
+                        cluster.node_ids[r]
+                        for r in range(len(cluster.node_ids))
+                        if (pmask >> r) & 1
+                    ]
+                ls = _fallback_link_summary(peers_override=peers_from_mask)
+                allow_dir = not bool(is_arg)
+                allow_str = allow_dir and (int(nd.kind) == 68)
+                crossing_keys.append(op_key)
+                crossing_specs.append(
+                    CrossingSpec(
+                        crossing_id=cid_seq,
+                        pages_per_frame=ppf,
+                        grid_x=gx,
+                        compute_us=c_us,
+                        link_summary=ls,
+                        allow_direct_ring=allow_dir,
+                        allow_strips=allow_str,
+                    )
+                )
+                cid_seq += 1
+
+    crossing_plans: dict[str, CrossingTransportPlan] = {}
+    if crossing_specs:
+        solved = solve_graph_transport_plan(crossing_specs, caps)
+        for key, plan in zip(crossing_keys, solved):
+            crossing_plans[key] = plan
+
+    return tile_plans, crossing_plans

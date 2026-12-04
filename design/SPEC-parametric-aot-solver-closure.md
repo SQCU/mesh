@@ -34,11 +34,11 @@ A single C header (`rdma/mesh-caps.h`) shared verbatim by C/Objective-C++ (`mesh
 
 ```c
 struct mesh_dma_caps {
-  uint32_t page_bytes;         /* MESH_PAGE_BYTES (16384) */
+  uint32_t page_bytes;         /* MESH_PAGE_BYTES (4096) */
   uint32_t bulk_stride_pages;  /* BULK8 contiguous extent (8) */
   uint32_t direct_ring_slots;  /* MESH_DIRECT_SLOTS (256) */
   uint32_t gpu_ring_slots;     /* MESH_GPU_RING_SLOTS (256) */
-  uint32_t gen_slots;          /* pipelined CB generations (kGenSlots = 2) */
+  uint32_t gen_slots;          /* pipelined CB generations (kGenSlots = 4) */
   uint32_t desc_flush_entries; /* MESH_DESC_FLUSH (240) */
   uint32_t max_wrs_per_desc;   /* max signaled WR batch per desc page (24) */
   uint32_t lane_wr_depth;      /* per-port RDMA send-lane WR credit depth */
@@ -70,7 +70,7 @@ Every emitted plan MUST satisfy **all** of the following exact integer/graph con
 
 1. **Ring-Slot Conservation Certificate (Global Across Graph):**
    $$k_{\text{gen}} \cdot \sum_{c : \text{DIRECT\_RING}} S_c \;<\; \text{direct\_ring\_slots}$$
-   Guarantees FIFO direct-ring consumers in `mesh-link.c` can **never** wrap onto unread entries even with $k_{\text{gen}} = 2$ command buffers in flight.
+   Guarantees FIFO direct-ring consumers in `mesh-link.c` can **never** wrap onto unread entries even with $k_{\text{gen}} = 4$ command buffers in flight.
 2. **Send-Lane Credit & Acyclic Direct-Chain Certificate (Per Crossing):**
    For a crossing $c$ with $P_c$ active peers, `pages_per_frame` $= F_c$, strip size $F_s = F_c / S_c$, and `wrs_per_strip_port` $= \lceil F_s / (\text{bulk\_stride} \cdot k_{\text{ports}}) \rceil$:
    - **Direct-clique case** (every destination peer in `peer_mask` has a 1-hop direct link in `mesh_switch_view`, i.e., `max_hop == 1`): `DIRECT_RING` is deadlock-free for any strip count because there are zero multi-hop relay cycles (`switch_sends` drains directly into remote RQ).

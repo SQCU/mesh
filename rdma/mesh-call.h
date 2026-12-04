@@ -114,6 +114,10 @@ void mesh_direct_ring_release(struct mesh_ctx *ctx, int ring_id, uint64_t gpu_pr
                               const uint64_t *port_prod, uint32_t num_ports);
 uint32_t mesh_static_desc_build(struct mesh_ctx *ctx, const struct mesh_xfer *xfers, uint32_t count,
                                 uint32_t *out_desc_pages, uint32_t max_desc_pages, uint32_t *out_desc_count);
+int mesh_static_direct_build_ex(struct mesh_ctx *ctx, const struct mesh_xfer *xfers, uint32_t count,
+                                int allow_multipath, uint32_t *out_port_heads, uint32_t num_ports,
+                                uint32_t *out_tail_head, uint32_t *out_desc_pages,
+                                uint32_t max_desc_pages, uint32_t *out_desc_count);
 int mesh_static_direct_build(struct mesh_ctx *ctx, const struct mesh_xfer *xfers, uint32_t count,
                              uint32_t *out_port_heads, uint32_t num_ports, uint32_t *out_tail_head,
                              uint32_t *out_desc_pages, uint32_t max_desc_pages, uint32_t *out_desc_count);

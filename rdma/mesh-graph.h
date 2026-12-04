@@ -2,6 +2,7 @@
 #define MESH_GRAPH_H
 #include <stddef.h>
 #include <stdint.h>
+#include "mesh-caps.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -238,6 +239,9 @@ int           mesh_graph_set_crossing_route(mesh_graph_t *g, int cid, uint32_t p
                                             uint32_t n_edges);
 int           mesh_graph_set_crossing_qos(mesh_graph_t *g, int cid, uint32_t coflow_id,
                                           uint32_t prio, uint32_t pacing_bulk8);
+int           mesh_graph_set_crossing_transport(mesh_graph_t *g, int cid, uint32_t transport_mode,
+                                                uint32_t strip_count, uint32_t multipath);
+int           mesh_graph_query_dma_caps(mesh_graph_t *g, struct mesh_dma_caps *out_caps);
 int           mesh_graph_add_ring_weight_slot(mesh_graph_t *g, uint32_t donor_rank,
                                               uint32_t dst_rank, uint32_t nbytes);
 int           mesh_graph_set_ring_weight_qos(mesh_graph_t *g, int rw_id, uint32_t coflow_id,
