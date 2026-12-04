@@ -481,7 +481,8 @@ __device__ __forceinline__ void decode_had8_warp_block(
     const uint8_t* __restrict__ src_blk,
     unsigned int lane,
     float& a,
-    float& b) {
+    float& b,
+    bool skip_fwht = false) {
     // src_blk is inside 16B-aligned SMEM tile with 68B stride (4B aligned).
     const uint16_t scale_bits = static_cast<uint16_t>(
         *reinterpret_cast<const uint32_t*>(src_blk + 64) & 0xFFFFU);
@@ -492,14 +493,17 @@ __device__ __forceinline__ void decode_had8_warp_block(
     const int8_t qb = static_cast<int8_t>(pair_u16 >> 8U);
     a = static_cast<float>(qa) * scale_f;
     b = static_cast<float>(qb) * scale_f;
-    fwht64_warp_pair(a, b, lane);
+    if (!skip_fwht) {
+        fwht64_warp_pair(a, b, lane);
+    }
 }
 
 __device__ __forceinline__ void decode_had6_pk_warp_block(
     const uint8_t* __restrict__ src_blk,
     unsigned int lane,
     float& a,
-    float& b) {
+    float& b,
+    bool skip_fwht = false) {
     // src_blk is inside 16B-aligned SMEM tile with 52B stride (4B aligned).
     const unsigned int g = lane >> 3U;
     const unsigned int sub = lane & 7U;
@@ -543,7 +547,9 @@ __device__ __forceinline__ void decode_had6_pk_warp_block(
     a = static_cast<float>(static_cast<int32_t>(u12 & 63U) - 31) * scale_f;
     b = static_cast<float>(static_cast<int32_t>((u12 >> 6U) & 63U) - 31) *
         scale_f;
-    fwht64_warp_pair(a, b, lane);
+    if (!skip_fwht) {
+        fwht64_warp_pair(a, b, lane);
+    }
 }
 
 // ============================================================================
@@ -573,6 +579,11 @@ enum Sm120TileMonoidOp : int32_t {
     SM120_TILE_MONOID_C2_AFFINE_SCAN = 3,
 };
 
+enum Sm120TileFlags : int32_t {
+    SM120_TILE_FLAG_LSE_BASE_E = 1 << 0,  // C1 online softmax LSE in natural log (else log2)
+    SM120_TILE_FLAG_SKIP_FWHT = 1 << 1,   // Basis-preserving Hadamard-domain publish/fold
+};
+
 struct Sm120TilePublishDesc {
     const void* src;
     void* local_dst;
@@ -591,6 +602,7 @@ struct Sm120TilePublishDesc {
     void* aux_peer_dst[3];
     int64_t aux_row_bytes[3];
     int32_t vc_id;
+    int32_t flags;  // Reclaims 4B struct padding after vc_id (zero ABI size change)
     const void* dev_seq;
     void* dev_done;
     void* peer_flag;
@@ -677,10 +689,13 @@ __device__ __forceinline__ void encode_had8_warp_block(
     int64_t row_elems,
     int64_t col0,
     unsigned int lane,
-    uint8_t* __restrict__ dst_blk) {
+    uint8_t* __restrict__ dst_blk,
+    bool skip_fwht = false) {
     float a = 0.0f, b = 0.0f;
     load_bf16_pair(row_ptr, row_elems, col0, a, b);
-    fwht64_warp_pair(a, b, lane);
+    if (!skip_fwht) {
+        fwht64_warp_pair(a, b, lane);
+    }
 
     const float amax = warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
     const float raw_scale =
@@ -714,14 +729,17 @@ __device__ __forceinline__ void encode_had6_pk_warp_block(
     int64_t row_elems,
     int64_t col0,
     unsigned int lane,
-    uint8_t* __restrict__ dst_blk) {
+    uint8_t* __restrict__ dst_blk,
+    bool skip_fwht = false) {
     const unsigned int g = lane >> 3U;
     const unsigned int sub = lane & 7U;
     const int b0 = static_cast<int>(g << 3U);
 
     float a = 0.0f, b = 0.0f;
     load_bf16_pair(row_ptr, row_elems, col0, a, b);
-    fwht64_warp_pair(a, b, lane);
+    if (!skip_fwht) {
+        fwht64_warp_pair(a, b, lane);
+    }
 
     const float amax = warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
     const float raw_scale =
@@ -770,12 +788,12 @@ struct WireCodecTrait<SM120_TILE_CODEC_HAD8> {
     static constexpr int64_t kBlockBytes = kHad8BlockBytes;
     static __device__ __forceinline__ void encode(
         const __nv_bfloat16* row_ptr, int64_t row_elems, int64_t col0,
-        unsigned int lane, uint8_t* dst_blk) {
-        encode_had8_warp_block(row_ptr, row_elems, col0, lane, dst_blk);
+        unsigned int lane, uint8_t* dst_blk, bool skip_fwht = false) {
+        encode_had8_warp_block(row_ptr, row_elems, col0, lane, dst_blk, skip_fwht);
     }
     static __device__ __forceinline__ void decode(
-        const uint8_t* src_blk, unsigned int lane, float& a, float& b) {
-        decode_had8_warp_block(src_blk, lane, a, b);
+        const uint8_t* src_blk, unsigned int lane, float& a, float& b, bool skip_fwht = false) {
+        decode_had8_warp_block(src_blk, lane, a, b, skip_fwht);
     }
 };
 
@@ -784,12 +802,12 @@ struct WireCodecTrait<SM120_TILE_CODEC_HAD6_PK> {
     static constexpr int64_t kBlockBytes = kHad6PkBlockBytes;
     static __device__ __forceinline__ void encode(
         const __nv_bfloat16* row_ptr, int64_t row_elems, int64_t col0,
-        unsigned int lane, uint8_t* dst_blk) {
-        encode_had6_pk_warp_block(row_ptr, row_elems, col0, lane, dst_blk);
+        unsigned int lane, uint8_t* dst_blk, bool skip_fwht = false) {
+        encode_had6_pk_warp_block(row_ptr, row_elems, col0, lane, dst_blk, skip_fwht);
     }
     static __device__ __forceinline__ void decode(
-        const uint8_t* src_blk, unsigned int lane, float& a, float& b) {
-        decode_had6_pk_warp_block(src_blk, lane, a, b);
+        const uint8_t* src_blk, unsigned int lane, float& a, float& b, bool skip_fwht = false) {
+        decode_had6_pk_warp_block(src_blk, lane, a, b, skip_fwht);
     }
 };
 
@@ -1022,7 +1040,8 @@ __global__ void sm120_tile_publish_had_kernel(Sm120TilePublishDesc d) {
                         d.row_elems,
                         col0,
                         lane,
-                        smem_tile + warp_in_cta * Trait::kBlockBytes);
+                        smem_tile + warp_in_cta * Trait::kBlockBytes,
+                        (d.flags & SM120_TILE_FLAG_SKIP_FWHT) != 0);
                 }
             }
             __syncthreads();
@@ -1095,13 +1114,14 @@ __global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
             if (dst_row >= 0) {
                 __nv_bfloat16* out_row = output + dst_row * d.row_elems;
 
+                const bool skip_fwht = (d.flags & SM120_TILE_FLAG_SKIP_FWHT) != 0;
                 if constexpr (MonoidOp == SM120_TILE_MONOID_OVERWRITE) {
                     float a = 0.0f, b = 0.0f;
-                    Trait::decode(src_blk, lane, a, b);
+                    Trait::decode(src_blk, lane, a, b, skip_fwht);
                     store_bf16_add_pair(out_row, nullptr, d.row_elems, col0, a, b);
                 } else if constexpr (MonoidOp == SM120_TILE_MONOID_C0_ADD) {
                     float a = 0.0f, b = 0.0f;
-                    Trait::decode(src_blk, lane, a, b);
+                    Trait::decode(src_blk, lane, a, b, skip_fwht);
                     const __nv_bfloat16* base_row =
                         (IndexMode == SM120_TILE_IDX_SCATTER)
                             ? out_row
@@ -1117,7 +1137,7 @@ __global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
                     }
                     float ob_a = 0.0f, ob_b = 0.0f;
                     if (wb > 0.0f) {
-                        Trait::decode(src_blk, lane, ob_a, ob_b);
+                        Trait::decode(src_blk, lane, ob_a, ob_b, skip_fwht);
                     }
                     float oa_a = 0.0f, oa_b = 0.0f;
                     if (wa > 0.0f && local_src != nullptr) {
@@ -1136,7 +1156,7 @@ __global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
                         out_aux[dst_row] = a_peer * a_loc;
                     }
                     float bp_a = 0.0f, bp_b = 0.0f;
-                    Trait::decode(src_blk, lane, bp_a, bp_b);
+                    Trait::decode(src_blk, lane, bp_a, bp_b, skip_fwht);
                     float bl_a = 0.0f, bl_b = 0.0f;
                     if (local_src != nullptr) {
                         load_bf16_pair(
@@ -2396,6 +2416,7 @@ struct Sm120NicRailCtx {
     uint32_t* rx_seq_dev = nullptr;
 
     std::atomic<uint64_t> vc_tx_bytes[kNicMaxVcs];
+    std::atomic<int> vc_rail_map[kNicMaxVcs];
     uint32_t tx_seen[kNicMaxVcs] = {};
     std::atomic<bool> stop{false};
     std::thread tx_threads[kNicMaxRails];
@@ -2406,7 +2427,10 @@ static void nic_rail_tx_loop(Sm120NicRailCtx* ctx, int rail_idx) {
     const int fd = ctx->rail_fds[rail_idx];
     while (!ctx->stop.load(std::memory_order_relaxed)) {
         bool sent_any = false;
-        for (int vc = rail_idx; vc < ctx->num_vcs; vc += ctx->num_rails) {
+        for (int vc = 0; vc < ctx->num_vcs; ++vc) {
+            if (ctx->vc_rail_map[vc].load(std::memory_order_acquire) != rail_idx) {
+                continue;
+            }
             const uint32_t cur = __atomic_load_n(&ctx->tx_db_h[vc], __ATOMIC_ACQUIRE);
             if (cur > ctx->tx_seen[vc]) {
                 const uint64_t nbytes = ctx->vc_tx_bytes[vc].load(std::memory_order_acquire);
@@ -2467,6 +2491,7 @@ int sm120_nic_rail_create(
     ctx->num_rails = num_rails;
     for (int v = 0; v < kNicMaxVcs; ++v) {
         ctx->vc_tx_bytes[v].store(0ULL, std::memory_order_relaxed);
+        ctx->vc_rail_map[v].store(v % num_rails, std::memory_order_relaxed);
     }
 
     const size_t ring_bytes = static_cast<size_t>(num_vcs) * ctx->slot_bytes;
@@ -2566,6 +2591,16 @@ int sm120_nic_rail_set_vc_bytes(void* handle, int vc_id, uint64_t payload_bytes)
         return static_cast<int>(cudaErrorInvalidValue);
     }
     ctx->vc_tx_bytes[vc_id].store(payload_bytes, std::memory_order_release);
+    return static_cast<int>(cudaSuccess);
+}
+
+int sm120_nic_rail_bind_vc_rail(void* handle, int vc_id, int rail_idx) {
+    if (handle == nullptr) return static_cast<int>(cudaErrorInvalidValue);
+    auto* ctx = reinterpret_cast<Sm120NicRailCtx*>(handle);
+    if (vc_id < 0 || vc_id >= ctx->num_vcs || rail_idx < 0 || rail_idx >= ctx->num_rails) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    ctx->vc_rail_map[vc_id].store(rail_idx, std::memory_order_release);
     return static_cast<int>(cudaSuccess);
 }
 

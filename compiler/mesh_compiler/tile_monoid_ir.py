@@ -735,6 +735,10 @@ class TileTransferEdge:
     stream_depends_on: tuple[str, ...] = ()  # Cut-through per-chunk streaming predecessors (chunk c awaits chunk c)
     row_offset: int = 0             # Logical row slice start offset for multi-path striping
     hop_parent_id: str = ""         # Logical collective provenance across hops/rails
+    src_basis: str = "identity"     # Producer basis: "identity" | "had64"
+    dst_basis: str = "identity"     # Consumer basis: "identity" | "had64"
+    skip_encode_fwht: bool = False  # True when src_basis == "had64" cancels publish FWHT64
+    skip_decode_fwht: bool = False  # True when dst_basis == "had64" folds in Hadamard domain
 
     @property
     def is_local_fusable(self) -> bool:
@@ -752,19 +756,69 @@ class TileTransferEdge:
         """Represent this transfer edge explicitly as nested ``IR_OP(IR_OP(...))``."""
         x = ir_source(self.edge_id, self.src)
         x = TileOpExpr("index_map", (("side", "src"), ("kind", self.src_index_map.kind.value)), child=x)
-        x = TileOpExpr("wire_encode", (("codec", self.wire_codec.name),), child=x)
+        x = TileOpExpr(
+            "wire_encode",
+            (("codec", self.wire_codec.name), ("skip_fwht", self.skip_encode_fwht)),
+            child=x,
+        )
         x = TileOpExpr(
             "transport_vc",
             (("link", vc.link_id), ("vc", vc.vc_id), ("slots", vc.ring_slots)),
             child=x,
         )
-        x = TileOpExpr("wire_decode", (("codec", self.wire_codec.name),), child=x)
+        x = TileOpExpr(
+            "wire_decode",
+            (("codec", self.wire_codec.name), ("skip_fwht", self.skip_decode_fwht)),
+            child=x,
+        )
         x = TileOpExpr("index_map", (("side", "dst"), ("kind", self.dst_index_map.kind.value)), child=x)
         return TileOpExpr(
             "monoid_fold",
-            (("kind", self.monoid_kind), ("alg_class", self.alg_class)),
+            (("kind", self.monoid_kind), ("alg_class", self.alg_class), ("basis", self.dst_basis)),
             child=x,
         )
+
+
+_HAD64_HOMOMORPHIC_MONOIDS = frozenset(
+    {"overwrite", "c0_add", "sum", "add", "c1_online_softmax", "online_softmax", "c2_affine_scan", "affine_scan"}
+)
+
+
+def pass_cancel_ortho_basis_transfers(
+    edges: Sequence[TileTransferEdge],
+    *,
+    producer_bases: Optional[dict[str, str]] = None,
+    consumer_bases: Optional[dict[str, str]] = None,
+) -> tuple[TileTransferEdge, ...]:
+    """Exploit the exact FWHT64 linear monoid homomorphism ``H(a (+) b) = H(a) (+) H(b)``.
+
+    Because ``H = FWHT64`` is orthogonal and linear, it commutes with all three algebraic
+    monoid classes (C0 add, C1 online softmax weighted combination, C2 affine scan) and
+    preserves L2 norms (``||Hx||_2 == ||x||_2``). When a producer or consumer already
+    operates in ``had64`` basis over a ``fwht64`` wire codec, we cancel the redundant
+    encode and/or decode FWHT64 transforms completely (zero extra rotation + zero
+    round-trip quantization loss).
+    """
+    pb = producer_bases or {}
+    cb = consumer_bases or {}
+    out: list[TileTransferEdge] = []
+    for e in edges:
+        s_basis = pb.get(e.edge_id, pb.get(e.hop_parent_id, e.src_basis))
+        d_basis = cb.get(e.edge_id, cb.get(e.hop_parent_id, e.dst_basis))
+        uses_fwht = (e.wire_codec.basis == "fwht64")
+        homomorphic = (e.monoid_kind.lower() in _HAD64_HOMOMORPHIC_MONOIDS)
+        skip_enc = bool(e.skip_encode_fwht or (uses_fwht and s_basis == "had64"))
+        skip_dec = bool(e.skip_decode_fwht or (uses_fwht and homomorphic and d_basis == "had64"))
+        out.append(
+            replace(
+                e,
+                src_basis=s_basis,
+                dst_basis=d_basis,
+                skip_encode_fwht=skip_enc,
+                skip_decode_fwht=skip_dec,
+            )
+        )
+    return tuple(out)
 
 
 @dataclass(frozen=True)

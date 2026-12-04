@@ -115,6 +115,7 @@ struct Sm120TilePublishDesc {
     void* aux_peer_dst[3];
     int64_t aux_row_bytes[3];
     int32_t vc_id;
+    int32_t flags;  // bit 1: SM120_TILE_FLAG_SKIP_FWHT (reclaims 4B padding after vc_id)
     const void* dev_seq;
     void* dev_done;
     void* peer_flag;
@@ -147,7 +148,7 @@ enum Sm120GraphOpKind : int32_t {
     SM120_GRAPH_OP_FA4_BF16 = 13, SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD = 14, SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD = 15,
     SM120_GRAPH_OP_OPT_ADAMW = 16, SM120_GRAPH_OP_OPT_MUON_NS = 17, SM120_GRAPH_OP_CONTRACT_FP8 = 18,
     SM120_GRAPH_OP_PACK_DOMAIN = 19, SM120_GRAPH_OP_FA4_TYPED = 20, SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4 = 21,
-    SM120_GRAPH_OP_TILE_PUBLISH = 22, SM120_GRAPH_OP_TILE_AWAIT_FOLD = 23,
+    SM120_GRAPH_OP_TILE_PUBLISH = 22, SM120_GRAPH_OP_TILE_AWAIT_FOLD = 23, SM120_GRAPH_OP_STREAM_JOIN = 24,
 };
 
 enum Sm120EwSubOp : int32_t {
@@ -774,6 +775,8 @@ __global__ void sm120_pack_tensor_fp8_single_block_kernel(
 // Whole-Graph Plan & Native C++ / CUDA-Graph Executor
 // ============================================================================
 
+constexpr int32_t kGraphMaxAuxStreams = 7;
+
 struct Sm120GraphPlan {
     Sm120OpDesc* ops;
     int32_t num_ops, num_slots, num_io;
@@ -786,10 +789,13 @@ struct Sm120GraphPlan {
     int32_t num_aux_i64, num_aux_f32, enable_cuda_graph, has_captured;
     Sm120Fa4FnTable fa4_tbl;
     cudaStream_t cap_stream;
+    cudaStream_t aux_streams[kGraphMaxAuxStreams];
+    cudaEvent_t  fork_ev;
+    cudaEvent_t  join_evs[kGraphMaxAuxStreams];
     cudaGraphExec_t graph_exec;
 };
 
-inline bool is_valid_graph_op_kind(int32_t k) { return k >= SM120_GRAPH_OP_LINEAR && k <= SM120_GRAPH_OP_TILE_AWAIT_FOLD; }
+inline bool is_valid_graph_op_kind(int32_t k) { return k >= SM120_GRAPH_OP_LINEAR && k <= SM120_GRAPH_OP_STREAM_JOIN; }
 inline void* get_slot_ptr(const Sm120GraphPlan* p, int32_t s) { return (s >= 0 && s < p->num_slots) ? p->slot_ptrs[s] : nullptr; }
 
 inline int64_t estimate_fp8_splitk_scratch(
@@ -893,9 +899,71 @@ inline int launch_elementwise_op(
 int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
     void* st_vp = reinterpret_cast<void*>(st);
     auto sp = [&](int32_t s) -> void* { return get_slot_ptr(p, s); };
+    uint32_t active_aux_mask = 0u;
+    uint32_t forked_aux_mask = 0u;
+    auto join_aux_streams = [&](uint32_t mask) -> int {
+        uint32_t to_join = active_aux_mask & mask;
+        if (to_join == 0u) return 0;
+        for (int k = 0; k < kGraphMaxAuxStreams; ++k) {
+            if ((to_join & (1u << k)) == 0u) continue;
+            cudaError_t e1 = cudaEventRecord(p->join_evs[k], p->aux_streams[k]);
+            if (e1 != cudaSuccess) return static_cast<int>(e1);
+            cudaError_t e2 = cudaStreamWaitEvent(st, p->join_evs[k], 0);
+            if (e2 != cudaSuccess) return static_cast<int>(e2);
+        }
+        active_aux_mask &= ~to_join;
+        forked_aux_mask &= ~to_join;
+        return 0;
+    };
+    auto select_tile_stream = [&](int32_t lane, void*& out_st_vp) -> int {
+        if (lane <= 0 || lane > kGraphMaxAuxStreams) {
+            out_st_vp = st_vp;
+            return 0;
+        }
+        const int idx = lane - 1;
+        if (!p->aux_streams[idx]) {
+            cudaError_t ce = cudaStreamCreateWithFlags(&p->aux_streams[idx], cudaStreamNonBlocking);
+            if (ce != cudaSuccess) return static_cast<int>(ce);
+        }
+        if (!p->fork_ev) {
+            cudaError_t ce = cudaEventCreateWithFlags(&p->fork_ev, cudaEventDisableTiming);
+            if (ce != cudaSuccess) return static_cast<int>(ce);
+        }
+        if (!p->join_evs[idx]) {
+            cudaError_t ce = cudaEventCreateWithFlags(&p->join_evs[idx], cudaEventDisableTiming);
+            if (ce != cudaSuccess) return static_cast<int>(ce);
+        }
+        if ((forked_aux_mask & (1u << idx)) == 0u) {
+            if (forked_aux_mask == 0u) {
+                cudaError_t e1 = cudaEventRecord(p->fork_ev, st);
+                if (e1 != cudaSuccess) return static_cast<int>(e1);
+            }
+            cudaError_t e2 = cudaStreamWaitEvent(p->aux_streams[idx], p->fork_ev, 0);
+            if (e2 != cudaSuccess) return static_cast<int>(e2);
+            forked_aux_mask |= (1u << idx);
+        }
+        active_aux_mask |= (1u << idx);
+        out_st_vp = reinterpret_cast<void*>(p->aux_streams[idx]);
+        return 0;
+    };
     for (int32_t i = 0; i < p->num_ops; ++i) {
         const Sm120OpDesc& op = p->ops[i];
         int rc = 0;
+        if (op.op_kind == SM120_GRAPH_OP_STREAM_JOIN) {
+            const uint32_t jmask = (op.u[0] > 0) ? static_cast<uint32_t>(op.u[0]) : 0x7Fu;
+            rc = join_aux_streams(jmask);
+            if (rc != 0) return rc;
+            continue;
+        }
+        const bool is_tile_op =
+            (op.op_kind == SM120_GRAPH_OP_TILE_PUBLISH || op.op_kind == SM120_GRAPH_OP_TILE_AWAIT_FOLD);
+        const int32_t tile_lane = is_tile_op ? ((op.flags >> 24) & 0x7) : 0;
+        // Main-stream compute ops after an active aux wave implicitly see completed aux joins
+        // ONLY when bit 27 (explicit join) is set on a tile op or when a non-tile op has bit 30 set.
+        if (!is_tile_op && active_aux_mask != 0u && ((op.flags & (1 << 30)) != 0)) {
+            rc = join_aux_streams(0x7Fu);
+            if (rc != 0) return rc;
+        }
         switch (op.op_kind) {
             case SM120_GRAPH_OP_LINEAR:
             case SM120_GRAPH_OP_CONTRACT: {
@@ -1178,6 +1246,9 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
             }
             case SM120_GRAPH_OP_TILE_PUBLISH: {
                 if (!p->fa4_tbl.tile_publish) return static_cast<int>(cudaErrorInvalidValue);
+                void* op_st_vp = st_vp;
+                rc = select_tile_stream(tile_lane, op_st_vp);
+                if (rc != 0) return rc;
                 Sm120TilePublishDesc d{};
                 d.src = sp(op.in_slots[0]);
                 d.local_dst = sp(op.out_slots[0]);
@@ -1197,11 +1268,18 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 d.wire_codec = op.flags & 0xF;
                 d.index_mode = (op.flags >> 4) & 0xF;
                 d.vc_id = (op.flags >> 8) & 0xFF;
-                rc = p->fa4_tbl.tile_publish(&d, st_vp);
+                d.flags = (op.flags >> 16) & 0xF;
+                rc = p->fa4_tbl.tile_publish(&d, op_st_vp);
+                if (rc == 0 && tile_lane > 0 && ((op.flags & (1 << 27)) != 0)) {
+                    rc = join_aux_streams(1u << (tile_lane - 1));
+                }
                 break;
             }
             case SM120_GRAPH_OP_TILE_AWAIT_FOLD: {
                 if (!p->fa4_tbl.tile_await_fold) return static_cast<int>(cudaErrorInvalidValue);
+                void* op_st_vp = st_vp;
+                rc = select_tile_stream(tile_lane, op_st_vp);
+                if (rc != 0) return rc;
                 Sm120TileAwaitFoldDesc d{};
                 d.out = sp(op.out_slots[0]);
                 d.out_aux = sp(op.out_slots[1]);
@@ -1219,11 +1297,18 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 d.monoid_op = (op.flags >> 8) & 0xF;
                 d.vc_id = (op.flags >> 12) & 0xFF;
                 d.flags = (op.flags >> 20) & 0xF;
-                rc = p->fa4_tbl.tile_await_fold(&d, st_vp);
+                rc = p->fa4_tbl.tile_await_fold(&d, op_st_vp);
+                if (rc == 0 && tile_lane > 0 && ((op.flags & (1 << 27)) != 0)) {
+                    rc = join_aux_streams(1u << (tile_lane - 1));
+                }
                 break;
             }
             default: return static_cast<int>(cudaErrorInvalidValue);
         }
+        if (rc != 0) return rc;
+    }
+    if (active_aux_mask != 0u) {
+        int rc = join_aux_streams(0x7Fu);
         if (rc != 0) return rc;
     }
     return 0;
@@ -1242,6 +1327,11 @@ void sm120_graph_destroy(void* handle) {
     if (!p) return;
     if (p->graph_exec) cudaGraphExecDestroy(p->graph_exec);
     if (p->cap_stream) cudaStreamDestroy(p->cap_stream);
+    if (p->fork_ev) cudaEventDestroy(p->fork_ev);
+    for (int k = 0; k < kGraphMaxAuxStreams; ++k) {
+        if (p->aux_streams[k]) cudaStreamDestroy(p->aux_streams[k]);
+        if (p->join_evs[k]) cudaEventDestroy(p->join_evs[k]);
+    }
     if (p->arena_ptr) cudaFree(p->arena_ptr);
     if (p->scratch_ptr) cudaFree(p->scratch_ptr);
     free(p->ops); free(p->slot_arena_off); free(p->slot_alias_base); free(p->slot_alias_off);
@@ -1334,6 +1424,21 @@ void* sm120_graph_create(
     p->scratch_bytes = align_up_graph(need_scr, kGraphArenaAlign);
     if (p->scratch_bytes > 0 && cudaMalloc(&p->scratch_ptr, static_cast<size_t>(p->scratch_bytes)) != cudaSuccess) return fail();
     if (p->enable_cuda_graph && cudaStreamCreateWithFlags(&p->cap_stream, cudaStreamNonBlocking) != cudaSuccess) return fail();
+    uint32_t needed_lanes = 0u;
+    for (int32_t i = 0; i < num_ops; ++i) {
+        if (ops[i].op_kind == SM120_GRAPH_OP_TILE_PUBLISH || ops[i].op_kind == SM120_GRAPH_OP_TILE_AWAIT_FOLD) {
+            const int32_t lane = (ops[i].flags >> 24) & 0x7;
+            if (lane > 0 && lane <= kGraphMaxAuxStreams) needed_lanes |= (1u << (lane - 1));
+        }
+    }
+    if (needed_lanes != 0u) {
+        if (cudaEventCreateWithFlags(&p->fork_ev, cudaEventDisableTiming) != cudaSuccess) return fail();
+        for (int k = 0; k < kGraphMaxAuxStreams; ++k) {
+            if ((needed_lanes & (1u << k)) == 0u) continue;
+            if (cudaStreamCreateWithFlags(&p->aux_streams[k], cudaStreamNonBlocking) != cudaSuccess) return fail();
+            if (cudaEventCreateWithFlags(&p->join_evs[k], cudaEventDisableTiming) != cudaSuccess) return fail();
+        }
+    }
     return reinterpret_cast<void*>(p);
 }
 

@@ -593,6 +593,7 @@ def _bind_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
         ],
         "sm120_nic_rail_get_vc_ptrs": [c_vp, ctypes.c_int, c_vp],
         "sm120_nic_rail_set_vc_bytes": [c_vp, ctypes.c_int, c_u64],
+        "sm120_nic_rail_bind_vc_rail": [c_vp, ctypes.c_int, ctypes.c_int],
         "sm120_nic_rail_destroy": [c_vp],
         "sm120_fwht64_antithetic_pack_bf16": [c_vp, c_vp, c_i64, c_i64, c_u32, c_vp],
         "sm120_sel2_had_int4_encode": [c_vp, c_vp, c_vp, c_vp, c_i64, c_i64, c_u32, c_vp],
@@ -633,6 +634,7 @@ class Sm120TilePublishDesc(ctypes.Structure):
         ("aux_peer_dst", ctypes.c_void_p * 3),
         ("aux_row_bytes", ctypes.c_int64 * 3),
         ("vc_id", ctypes.c_int32),
+        ("flags", ctypes.c_int32),
         ("dev_seq", ctypes.c_void_p),
         ("dev_done", ctypes.c_void_p),
         ("peer_flag", ctypes.c_void_p),
@@ -665,6 +667,7 @@ class Sm120TileAwaitFoldDesc(ctypes.Structure):
 SM120_TILE_CODEC_RAW_U8, SM120_TILE_CODEC_BF16, SM120_TILE_CODEC_HAD8, SM120_TILE_CODEC_HAD6_PK = 0, 1, 2, 3
 SM120_TILE_IDX_CONTIG, SM120_TILE_IDX_GATHER, SM120_TILE_IDX_SCATTER = 0, 1, 2
 SM120_TILE_MONOID_OVERWRITE, SM120_TILE_MONOID_C0_ADD, SM120_TILE_MONOID_C1_ONLINE_SOFTMAX, SM120_TILE_MONOID_C2_AFFINE_SCAN = 0, 1, 2, 3
+SM120_TILE_FLAG_LSE_BASE_E, SM120_TILE_FLAG_SKIP_FWHT = 1, 2
 
 
 def _wire_codec_to_tile_enum(codec: str) -> int:
@@ -3723,6 +3726,13 @@ class Sm120NicRailTransport:
     def vc_ptrs(self, vc_id: int) -> Sm120NicRailVcPtrs:
         return self._vc_ptrs[int(vc_id)]
 
+    def bind_vc_rail(self, vc_id: int, rail_idx: int) -> None:
+        """Bind ``vc_id`` explicitly to physical NIC rail ``rail_idx`` (from FabricTileTransferSchedule)."""
+        _check_cuda_rc(
+            self._lib.sm120_nic_rail_bind_vc_rail(self._handle, int(vc_id), int(rail_idx)),
+            f"sm120_nic_rail_bind_vc_rail(vc={vc_id},rail={rail_idx})",
+        )
+
     def publish(
         self,
         local_src: torch.Tensor,
@@ -3730,6 +3740,7 @@ class Sm120NicRailTransport:
         vc_id: int = 0,
         wire_codec: str = "had_int6_pk",
         local_aux: torch.Tensor | None = None,
+        skip_fwht: bool = False,
         stream: torch.cuda.Stream | None = None,
     ) -> int:
         """Async non-blocking publish of ``local_src`` (+ optional FP32 aux) onto NIC rail(s)."""
@@ -3762,6 +3773,7 @@ class Sm120NicRailTransport:
             pub.aux_peer_dst[0] = ctypes.c_void_p(int(ptrs.tx_buf) + aux_off)
             pub.aux_row_bytes[0] = aux_bytes
         pub.vc_id = int(vc_id)
+        pub.flags = 2 if skip_fwht else 0
         pub.dev_seq = ctypes.c_void_p(int(ptrs.tx_seq_dev))
         pub.dev_done = ctypes.c_void_p(int(ptrs.tx_done_dev))
         pub.peer_flag = ctypes.c_void_p(int(ptrs.tx_doorbell_base))
@@ -3782,6 +3794,7 @@ class Sm120NicRailTransport:
         local_aux: torch.Tensor | None = None,
         out_aux: torch.Tensor | None = None,
         flags: int = 1,
+        skip_fwht: bool = False,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Await peer NIC arrival on ``vc_id`` and fold into ``out`` (+ optional ``out_aux``)."""
@@ -3810,7 +3823,7 @@ class Sm120NicRailTransport:
         fold.wire_codec = codec_id
         fold.index_mode = SM120_TILE_IDX_CONTIG
         fold.monoid_op = int(monoid_op)
-        fold.flags = int(flags)
+        fold.flags = int(flags) | (2 if skip_fwht else 0)
         fold.vc_id = int(vc_id)
         fold.local_flag = ctypes.c_void_p(int(ptrs.rx_doorbell_base))
         fold.dev_seq = ctypes.c_void_p(int(ptrs.rx_seq_dev))
@@ -3830,6 +3843,7 @@ class Sm120NicRailTransport:
         local_aux: torch.Tensor | None = None,
         out_aux: torch.Tensor | None = None,
         flags: int = 1,
+        skip_fwht: bool = False,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Publish ``local_src`` (+ optional FP32 aux) across NIC rail(s) and fold peer into ``out``."""
@@ -3838,6 +3852,7 @@ class Sm120NicRailTransport:
             vc_id=vc_id,
             wire_codec=wire_codec,
             local_aux=local_aux,
+            skip_fwht=skip_fwht,
             stream=stream,
         )
         self.await_fold(
@@ -3849,6 +3864,7 @@ class Sm120NicRailTransport:
             local_aux=local_aux,
             out_aux=out_aux,
             flags=flags,
+            skip_fwht=skip_fwht,
             stream=stream,
         )
 

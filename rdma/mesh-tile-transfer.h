@@ -30,6 +30,11 @@ enum MgTileMonoidOp : uint32_t {
     MG_TILE_MONOID_C2_AFFINE_SCAN    = 3u,
 };
 
+enum MgTileFlags : uint32_t {
+    MG_TILE_FLAG_LSE_BASE_E = 1u << 0,  // C1 online softmax LSE in natural log (else log2)
+    MG_TILE_FLAG_SKIP_FWHT  = 1u << 1,  // Basis-preserving Hadamard-domain publish/fold (H(a (+) b) = H(a) (+) H(b))
+};
+
 typedef struct MgTilePublishDesc {
     const void* src;          // BF16 [num_rows, row_elems]
     void*       peer_wire;    // Encoded wire buffer
