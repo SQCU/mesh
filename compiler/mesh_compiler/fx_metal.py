@@ -7416,7 +7416,7 @@ def _emit_compiled_metal_from_ir(
         _direct_bw: dict[tuple[int, int], float] = {}
         for _lk in _tp4_fab.links:
             _k2 = (int(_lk.src_node), int(_lk.dst_node))
-            _direct_bw[_k2] = _direct_bw.get(_k2, 0.0) + float(_lk.bw_gb_s)
+            _direct_bw[_k2] = _direct_bw.get(_k2, 0.0) + float(_lk.bandwidth_gbs)
         _pair_w = [
             [_direct_bw.get((_p_nodes[i], _p_nodes[j]), 0.0) for j in range(4)]
             for i in range(4)
