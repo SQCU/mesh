@@ -278,6 +278,39 @@ from .eager_guard import (
 install_eager_pytorch_guard()
 install_numpy_tensor_guard()
 
+from .codec_optimizer import (
+    solve_representations,
+)
+from .graph_solver import (
+    extract_edge_timing_duals,
+)
+from .magnitude_ir import (
+    AlgContractNode,
+    AlgCrossingNode,
+    AlgIR,
+    AlgOnlineMonoidNode,
+    CodedIR,
+    DistortionContract,
+    EdgeRepresentation,
+    EdgeTimingDual,
+    MagnitudeValue,
+    MonoidKind,
+    PURE_MONOIDS,
+    PureMonoid,
+    Unencoded,
+    lift_host_tensor,
+    require_coded_ir,
+)
+from .tile_air_lowering import (
+    lower_coded_ir_to_air,
+)
+from .codec_algebra import (
+    ATOM_ZERO,
+    DEFAULT_MINIMAL_ACT_CODEC,
+    DEFAULT_MINIMAL_WEIGHT_CODEC,
+    StreamLutCode,
+)
+
 __all__ = [
     "CompiledInkling2FwdBwd",
     "Inkling2FwdBwdStep",
@@ -495,4 +528,26 @@ __all__ = [
     "load_node_registry_json",
     "rebalance_cluster_from_observations",
     "register_node_arch",
+    "ATOM_ZERO",
+    "AlgContractNode",
+    "AlgCrossingNode",
+    "AlgIR",
+    "AlgOnlineMonoidNode",
+    "CodedIR",
+    "DEFAULT_MINIMAL_ACT_CODEC",
+    "DEFAULT_MINIMAL_WEIGHT_CODEC",
+    "DistortionContract",
+    "EdgeRepresentation",
+    "EdgeTimingDual",
+    "MagnitudeValue",
+    "MonoidKind",
+    "PURE_MONOIDS",
+    "PureMonoid",
+    "StreamLutCode",
+    "Unencoded",
+    "extract_edge_timing_duals",
+    "lift_host_tensor",
+    "lower_coded_ir_to_air",
+    "require_coded_ir",
+    "solve_representations",
 ]

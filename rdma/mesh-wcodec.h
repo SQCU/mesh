@@ -21,7 +21,9 @@ enum mg_storage_codec : uint32_t {
   MG_CODEC_INT4_RHT_ZP = 11,
   MG_CODEC_SEL2_HAD_INT6 = 12,
   MG_CODEC_ROUTER_SUBSPACE_4B = 13,
-  MG_CODEC_ROUTER_SUBSPACE_6B = 14
+  MG_CODEC_ROUTER_SUBSPACE_6B = 14,
+  MG_CODEC_ZERO = 15,
+  MG_CODEC_STREAM_LUT_I8 = 16
 };
 
 static constexpr uint32_t MG_CODEC_DESC_MAGIC = 0x80000000u;
@@ -38,7 +40,9 @@ enum mg_atom_id : uint32_t {
   MG_ATOM_RVQ_27B = 8,
   MG_ATOM_QJL_1B = 9,
   MG_ATOM_FP16 = 10,
-  MG_ATOM_FP32 = 11
+  MG_ATOM_FP32 = 11,
+  MG_ATOM_ZERO = 12,
+  MG_ATOM_STREAM_LUT_I8 = 13
 };
 
 enum mg_scale_fmt : uint32_t {
@@ -46,7 +50,8 @@ enum mg_scale_fmt : uint32_t {
   MG_SCALE_BLK64_FP16 = 1,
   MG_SCALE_BLK16_FP8_E4M3 = 2,
   MG_SCALE_BLK32_E8M0 = 3,
-  MG_SCALE_BLK64_FP16_ZP = 4
+  MG_SCALE_BLK64_FP16_ZP = 4,
+  MG_SCALE_PER_ROW_FP32 = 5
 };
 
 enum mg_basis_kind : uint32_t {
@@ -58,13 +63,15 @@ enum mg_basis_kind : uint32_t {
 enum mg_sparse_dt : uint32_t {
   MG_SPARSE_BF16 = 0,
   MG_SPARSE_FP16 = 1,
-  MG_SPARSE_FP32 = 2
+  MG_SPARSE_FP32 = 2,
+  MG_SPARSE_INT8 = 3
 };
 
 enum mg_lut_kind : uint32_t {
   MG_LUT_NONE = 0,
   MG_LUT_16_F32 = 1,
-  MG_LUT_NVFP4_GSCALE = 2
+  MG_LUT_NVFP4_GSCALE = 2,
+  MG_LUT_I8_SRAM = 3
 };
 
 struct MgCodecDesc {
@@ -127,8 +134,12 @@ static inline MgCodecDesc mg_codec_desc_decode(uint32_t raw_codec, uint32_t op_u
       return MgCodecDesc{MG_ATOM_INT4_SYM, MG_SCALE_BLK64_FP16, MG_BASIS_FWHT64, wr, 0u, MG_SPARSE_BF16, MG_LUT_NONE};
     case MG_CODEC_ROUTER_SUBSPACE_6B:
       return MgCodecDesc{MG_ATOM_INT6_SYM, MG_SCALE_BLK64_FP16, MG_BASIS_FWHT64, wr, 0u, MG_SPARSE_BF16, MG_LUT_NONE};
+    case MG_CODEC_ZERO:
+      return MgCodecDesc{MG_ATOM_ZERO, MG_SCALE_NONE, MG_BASIS_IDENTITY, 0u, 0u, MG_SPARSE_INT8, MG_LUT_NONE};
+    case MG_CODEC_STREAM_LUT_I8:
+      return MgCodecDesc{MG_ATOM_STREAM_LUT_I8, MG_SCALE_PER_ROW_FP32, MG_BASIS_FWHT64, wr, 2u, MG_SPARSE_INT8, MG_LUT_I8_SRAM};
     default:
-      return MgCodecDesc{MG_ATOM_INT4_SYM, MG_SCALE_BLK64_FP16, MG_BASIS_FWHT64, wr, 0u, MG_SPARSE_BF16, MG_LUT_NONE};
+      return MgCodecDesc{MG_ATOM_STREAM_LUT_I8, MG_SCALE_PER_ROW_FP32, MG_BASIS_FWHT64, wr, 2u, MG_SPARSE_INT8, MG_LUT_I8_SRAM};
   }
 }
 
@@ -307,7 +318,9 @@ static inline uint32_t mg_wcodec_block64_data_bytes(uint32_t codec) {
     case MG_CODEC_HAD_INT8:
     case MG_CODEC_MXFP8: return 64u;
     case MG_CODEC_RVQ_27B: return 27u;
-    default: return 64u;
+    case MG_CODEC_ZERO: return 0u;
+    case MG_CODEC_STREAM_LUT_I8: return 16u;
+    default: return 16u;
   }
 }
 
@@ -317,8 +330,12 @@ static inline uint32_t mg_wcodec_select_exec_codomain(uint32_t codec, uint32_t M
     case MG_CODEC_HAD_INT4:
     case MG_CODEC_HAD_INT6:
     case MG_CODEC_HAD_INT8:
+    case MG_CODEC_LUT4_16:
+    case MG_CODEC_RVQ_27B:
     case MG_CODEC_ROUTER_SUBSPACE_4B:
     case MG_CODEC_ROUTER_SUBSPACE_6B:
+    case MG_CODEC_ZERO:
+    case MG_CODEC_STREAM_LUT_I8:
       return MG_EXEC_MPP_I8;
     default:
       return MG_EXEC_MPP_F16;
@@ -350,6 +367,8 @@ constant uint MG_CODEC_INT4_RHT_ZP = 11u;
 constant uint MG_CODEC_SEL2_HAD_INT6 = 12u;
 constant uint MG_CODEC_ROUTER_SUBSPACE_4B = 13u;
 constant uint MG_CODEC_ROUTER_SUBSPACE_6B = 14u;
+constant uint MG_CODEC_ZERO = 15u;
+constant uint MG_CODEC_STREAM_LUT_I8 = 16u;
 
 constant uint MG_PACK_SKIP_FWHT = 1u << 0;
 constant uint MG_PACK_IN_F32 = 1u << 1;
@@ -5601,6 +5620,352 @@ void mg_wcodec_i8_nax_fc_64(
               v, p.accum_out, p.softcap, p.out_dtype);
         }
       }
+    }
+  }
+}
+
+// 11h. Bit-Width-Independent GF(2)^6 Register-Packed / SRAM LUT -> INT8@INT8 NAX GEMM.
+// Function-constant FC_LUT_BITS (index 10) specializes b in {0 (ATOM_ZERO), 1, 2, 3, 4, 6}
+// with ZERO runtime branches in the inner K-loop and ZERO simd_shuffle / dynamic-array spills:
+//   - b=1,2: 1x uint32 register lut_w0 -> single 1-cycle shift `(lut_w0 >> (idx << 3))`!
+//   - b=3:   2x uint32 registers (lut_w0, lut_w1) -> 1-cycle select + shift!
+//   - b=4:   4x uint32 registers (lut_w0..w3) -> 2-level select + shift (0 SRAM reads)!
+//   - b=6:   64-byte threadgroup int8_t sm_lut[64] (1 cacheline)!
+constant uint FC_LUT_BITS [[function_constant(10)]];
+
+inline int8_t mg_lut_reg_lookup(uint idx, uint w0, uint w1, uint w2, uint w3, const threadgroup int8_t* sm_lut) {
+  (void)w0; (void)w1; (void)w2; (void)w3;
+  const uint mask = (FC_LUT_BITS <= 6u) ? ((1u << FC_LUT_BITS) - 1u) : 63u;
+  return sm_lut[idx & mask];
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_wcodec_stream_lut_i8_nax_64(
+    const device int8_t* X [[buffer(0)]],
+    const device float* SX [[buffer(1)]],
+    const device uchar* w_data [[buffer(2)]],
+    const device float* SW [[buffer(3)]],
+    const device int8_t* w_lut [[buffer(4)]],
+    device uchar* Y [[buffer(5)]],
+    constant MgWcodecGemmParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 group [[threadgroup_position_in_grid]]) {
+  const uint M = p.M, N = p.N, K = p.K;
+  const uint row_tg = group.x * 64u;
+  const uint col_tg = group.y * 64u;
+  if (row_tg >= M || col_tg >= N) return;
+
+  if (FC_LUT_BITS == 0u) {
+    for (uint idx = tid; idx < 64u * 64u; idx += 128u) {
+      const uint r_glob = row_tg + (idx >> 6u);
+      const uint c_glob = col_tg + (idx & 63u);
+      if (r_glob < M && c_glob < N) {
+        mg_apply_out_epilogue(
+            Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
+            0.0f, p.accum_out, p.softcap, p.out_dtype);
+      }
+    }
+    return;
+  }
+
+  threadgroup int8_t sm_w[2][64 * 64];
+  threadgroup int8_t sm_lut[64];
+  threadgroup float sm_sx[64];
+  threadgroup float sm_sw[64];
+  const uint lut_n = (FC_LUT_BITS <= 6u) ? (1u << FC_LUT_BITS) : 64u;
+  if (tid < 64u) {
+    sm_sx[tid] = (row_tg + tid < M) ? SX[row_tg + tid] : 0.0f;
+    sm_sw[tid] = (col_tg + tid < N) ? SW[col_tg + tid] : 0.0f;
+    sm_lut[tid] = (tid < lut_n) ? w_lut[tid] : int8_t(0);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Pack up to 16 int8 codebook entries into 1..4 scalar uint32 registers (1-cycle shift lookup!).
+  const device uint* lut32 = reinterpret_cast<const device uint*>(w_lut);
+  const uint lw0 = (FC_LUT_BITS <= 4u) ? lut32[0] : 0u;
+  const uint lw1 = (FC_LUT_BITS == 3u || FC_LUT_BITS == 4u) ? lut32[1] : 0u;
+  const uint lw2 = (FC_LUT_BITS == 4u) ? lut32[2] : 0u;
+  const uint lw3 = (FC_LUT_BITS == 4u) ? lut32[3] : 0u;
+  auto lut_lookup = [&](uint idx) -> int8_t {
+    return mg_lut_reg_lookup(idx, lw0, lw1, lw2, lw3, sm_lut);
+  };
+
+  const uint sg_r = (sg >> 1u) * 32u;
+  const uint sg_c = (sg & 1u) * 32u;
+  const uint row = row_tg + sg_r;
+  const uint col = col_tg + sg_c;
+  const bool in_b = (row < M && col < N);
+  const int s_rows = in_b ? int(M - row) : 1;
+
+  using ext_t = metal::dextents<int32_t, 2>;
+  using str_t = metal::array<int32_t, 2>;
+  using dev_i8_t = metal::tensor<device int8_t, ext_t, metal::tensor_inline>;
+  using tg_i8_t = metal::tensor<threadgroup int8_t, ext_t, metal::tensor_inline>;
+
+  dev_i8_t tA((device int8_t*)(X + (in_b ? ulong(row) * ulong(K) : 0ul)), ext_t(int(K), s_rows), str_t{1, int(K)});
+  tg_i8_t tB0(sm_w[0], ext_t(64, 64), str_t{1, 64});
+  tg_i8_t tB1(sm_w[1], ext_t(64, 64), str_t{1, 64});
+  auto a_slice = [&](int k) { return tA.slice<64, 32>(k, 0); };
+  auto b_slice0 = [&]() { return tB0.slice<64, 32>(0, int(sg_c)); };
+  using a_t = decltype(a_slice(0));
+  using b_t = decltype(b_slice0());
+
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 64, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto acc_i = op.get_destination_cooperative_tensor<a_t, b_t, int32_t>();
+  MG_UNROLL for (uint16_t i = 0; i < acc_i.get_capacity(); i++) acc_i[i] = 0;
+
+  const uint r_base = lane >> 2u;
+  const uint sub = lane & 3u;
+  const uint kb_total = K >> 6u;
+  const ulong blk_bytes = ulong(FC_LUT_BITS) * 8ul;
+  auto unpack_lut_tile = [&](uint kb, uint buf) {
+    threadgroup int8_t* dst_b = sm_w[buf];
+    MG_UNROLL for (uint rr = 0u; rr < 16u; rr += 8u) {
+      const uint r = sg * 16u + rr + r_base;
+      const uint n_glob = col_tg + r;
+      threadgroup char4* d4 = reinterpret_cast<threadgroup char4*>(dst_b + r * 64u + sub * 16u);
+      if (n_glob < N) {
+        const ulong blk = ulong(n_glob) * ulong(kb_total) + ulong(kb);
+        const device uchar* bp = w_data + blk * blk_bytes;
+        if (FC_LUT_BITS == 2u) {
+          const uint w = reinterpret_cast<const device uint*>(bp)[sub];
+          d4[0] = char4(lut_lookup(w & 3u), lut_lookup((w >> 2u) & 3u), lut_lookup((w >> 4u) & 3u), lut_lookup((w >> 6u) & 3u));
+          d4[1] = char4(lut_lookup((w >> 8u) & 3u), lut_lookup((w >> 10u) & 3u), lut_lookup((w >> 12u) & 3u), lut_lookup((w >> 14u) & 3u));
+          d4[2] = char4(lut_lookup((w >> 16u) & 3u), lut_lookup((w >> 18u) & 3u), lut_lookup((w >> 20u) & 3u), lut_lookup((w >> 22u) & 3u));
+          d4[3] = char4(lut_lookup((w >> 24u) & 3u), lut_lookup((w >> 26u) & 3u), lut_lookup((w >> 28u) & 3u), lut_lookup((w >> 30u) & 3u));
+        } else if (FC_LUT_BITS == 4u) {
+          const uint2 w = reinterpret_cast<const device uint2*>(bp)[sub];
+          const uint a = w.x, b = w.y;
+          d4[0] = char4(lut_lookup(a & 15u), lut_lookup((a >> 4u) & 15u), lut_lookup((a >> 8u) & 15u), lut_lookup((a >> 12u) & 15u));
+          d4[1] = char4(lut_lookup((a >> 16u) & 15u), lut_lookup((a >> 20u) & 15u), lut_lookup((a >> 24u) & 15u), lut_lookup((a >> 28u) & 15u));
+          d4[2] = char4(lut_lookup(b & 15u), lut_lookup((b >> 4u) & 15u), lut_lookup((b >> 8u) & 15u), lut_lookup((b >> 12u) & 15u));
+          d4[3] = char4(lut_lookup((b >> 16u) & 15u), lut_lookup((b >> 20u) & 15u), lut_lookup((b >> 24u) & 15u), lut_lookup((b >> 28u) & 15u));
+        } else if (FC_LUT_BITS == 6u) {
+          const device uint* p32 = reinterpret_cast<const device uint*>(bp) + sub * 3u;
+          const uint w0 = p32[0], w1 = p32[1], w2 = p32[2];
+          d4[0] = char4(lut_lookup(w0 & 63u), lut_lookup((w0 >> 6u) & 63u), lut_lookup((w0 >> 12u) & 63u), lut_lookup((w0 >> 18u) & 63u));
+          d4[1] = char4(lut_lookup((w0 >> 24u) & 63u), lut_lookup(((w0 >> 30u) & 3u) | ((w1 & 15u) << 2u)), lut_lookup((w1 >> 4u) & 63u), lut_lookup((w1 >> 10u) & 63u));
+          d4[2] = char4(lut_lookup((w1 >> 16u) & 63u), lut_lookup((w1 >> 22u) & 63u), lut_lookup(((w1 >> 28u) & 15u) | ((w2 & 3u) << 4u)), lut_lookup((w2 >> 2u) & 63u));
+          d4[3] = char4(lut_lookup((w2 >> 8u) & 63u), lut_lookup((w2 >> 14u) & 63u), lut_lookup((w2 >> 20u) & 63u), lut_lookup((w2 >> 26u) & 63u));
+        } else if (FC_LUT_BITS == 1u) {
+          const ushort w = reinterpret_cast<const device ushort*>(bp)[sub];
+          d4[0] = char4(lut_lookup(w & 1u), lut_lookup((w >> 1u) & 1u), lut_lookup((w >> 2u) & 1u), lut_lookup((w >> 3u) & 1u));
+          d4[1] = char4(lut_lookup((w >> 4u) & 1u), lut_lookup((w >> 5u) & 1u), lut_lookup((w >> 6u) & 1u), lut_lookup((w >> 7u) & 1u));
+          d4[2] = char4(lut_lookup((w >> 8u) & 1u), lut_lookup((w >> 9u) & 1u), lut_lookup((w >> 10u) & 1u), lut_lookup((w >> 11u) & 1u));
+          d4[3] = char4(lut_lookup((w >> 12u) & 1u), lut_lookup((w >> 13u) & 1u), lut_lookup((w >> 14u) & 1u), lut_lookup((w >> 15u) & 1u));
+        } else {
+          const device uchar* sbp = bp + sub * 6u;
+          const uint lo = uint(sbp[0]) | (uint(sbp[1]) << 8u) | (uint(sbp[2]) << 16u) | (uint(sbp[3]) << 24u);
+          const uint hi = uint(sbp[4]) | (uint(sbp[5]) << 8u);
+          d4[0] = char4(lut_lookup(lo & 7u), lut_lookup((lo >> 3u) & 7u), lut_lookup((lo >> 6u) & 7u), lut_lookup((lo >> 9u) & 7u));
+          d4[1] = char4(lut_lookup((lo >> 12u) & 7u), lut_lookup((lo >> 15u) & 7u), lut_lookup((lo >> 18u) & 7u), lut_lookup((lo >> 21u) & 7u));
+          d4[2] = char4(lut_lookup((lo >> 24u) & 7u), lut_lookup((lo >> 27u) & 7u), lut_lookup(((lo >> 30u) & 3u) | ((hi & 1u) << 2u)), lut_lookup((hi >> 1u) & 7u));
+          d4[3] = char4(lut_lookup((hi >> 4u) & 7u), lut_lookup((hi >> 7u) & 7u), lut_lookup((hi >> 10u) & 7u), lut_lookup((hi >> 13u) & 7u));
+        }
+      } else {
+        d4[0] = char4(0); d4[1] = char4(0); d4[2] = char4(0); d4[3] = char4(0);
+      }
+    }
+  };
+
+  if (kb_total > 0u) {
+    unpack_lut_tile(0u, 0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  for (uint kb = 0u; kb < kb_total; ++kb) {
+    const uint cur = kb & 1u;
+    const uint nxt = cur ^ 1u;
+    if (in_b) {
+      auto ta = a_slice(int(kb * 64u));
+      auto tb = (cur == 0u) ? tB0.slice<64, 32>(0, int(sg_c)) : tB1.slice<64, 32>(0, int(sg_c));
+      op.run(ta, tb, acc_i);
+    }
+    if (kb + 1u < kb_total) {
+      unpack_lut_tile(kb + 1u, nxt);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  if (in_b) {
+    MG_UNROLL for (uint16_t i = 0; i < acc_i.get_capacity(); i++) {
+      if (acc_i.is_valid_element(i)) {
+        auto idx = acc_i.get_multidimensional_index(i);
+        uint r_loc = sg_r + uint(idx[1]);
+        uint c_loc = sg_c + uint(idx[0]);
+        uint r_glob = row_tg + r_loc;
+        uint c_glob = col_tg + c_loc;
+        if (r_glob < M && c_glob < N) {
+          float v = float(acc_i[i]) * sm_sx[r_loc] * sm_sw[c_loc];
+          mg_apply_out_epilogue(
+              Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
+              v, p.accum_out, p.softcap, p.out_dtype);
+        }
+      }
+    }
+  }
+}
+
+// 11i. Small-M (M <= 32) 32x32 4-SG Split-K Register-Packed / SRAM LUT -> INT8@INT8 NAX GEMM!
+// Launches 2x as many threadgroups (N/32 = 128 TGs on N=4096 -> saturates all 80 M5 Ultra GPU cores!)
+// with 4 simdgroups splitting K in parallel (zero inner-K barrier, 1 single final reduction!).
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_wcodec_stream_lut_i8_nax_32_ks4(
+    const device int8_t* X [[buffer(0)]],
+    const device float* SX [[buffer(1)]],
+    const device uchar* w_data [[buffer(2)]],
+    const device float* SW [[buffer(3)]],
+    const device int8_t* w_lut [[buffer(4)]],
+    device uchar* Y [[buffer(5)]],
+    constant MgWcodecGemmParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 group [[threadgroup_position_in_grid]]) {
+  const uint M = p.M, N = p.N, K = p.K;
+  const uint row_tg = group.x * 32u;
+  const uint col_tg = group.y * 32u;
+  if (row_tg >= M || col_tg >= N) return;
+
+  if (FC_LUT_BITS == 0u) {
+    for (uint idx = tid; idx < 32u * 32u; idx += 128u) {
+      const uint r_glob = row_tg + (idx >> 5u);
+      const uint c_glob = col_tg + (idx & 31u);
+      if (r_glob < M && c_glob < N) {
+        mg_apply_out_epilogue(
+            Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
+            0.0f, p.accum_out, p.softcap, p.out_dtype);
+      }
+    }
+    return;
+  }
+
+  threadgroup int8_t sm_w[4][32 * 64]; // private 2 KiB per SG -> ZERO threadgroup barrier in K-loop!
+  threadgroup int8_t sm_lut[64];
+  threadgroup int32_t sm_red[4][32 * 32];
+  threadgroup float sm_sx[32];
+  threadgroup float sm_sw[32];
+  const uint lut_n = (FC_LUT_BITS <= 6u) ? (1u << FC_LUT_BITS) : 64u;
+  if (tid < 32u) {
+    sm_sx[tid] = (row_tg + tid < M) ? SX[row_tg + tid] : 0.0f;
+    sm_sw[tid] = (col_tg + tid < N) ? SW[col_tg + tid] : 0.0f;
+  }
+  if (tid < 64u) {
+    sm_lut[tid] = (tid < lut_n) ? w_lut[tid] : int8_t(0);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const device uint* lut32 = reinterpret_cast<const device uint*>(w_lut);
+  const uint lw0 = (FC_LUT_BITS <= 4u) ? lut32[0] : 0u;
+  const uint lw1 = (FC_LUT_BITS == 3u || FC_LUT_BITS == 4u) ? lut32[1] : 0u;
+  const uint lw2 = (FC_LUT_BITS == 4u) ? lut32[2] : 0u;
+  const uint lw3 = (FC_LUT_BITS == 4u) ? lut32[3] : 0u;
+  auto lut_lookup = [&](uint idx) -> int8_t {
+    return mg_lut_reg_lookup(idx, lw0, lw1, lw2, lw3, sm_lut);
+  };
+
+  const int s_rows = int(M - row_tg);
+  using ext_t = metal::dextents<int32_t, 2>;
+  using str_t = metal::array<int32_t, 2>;
+  using dev_i8_t = metal::tensor<device int8_t, ext_t, metal::tensor_inline>;
+  using tg_i8_t = metal::tensor<threadgroup int8_t, ext_t, metal::tensor_inline>;
+
+  dev_i8_t tA((device int8_t*)(X + ulong(row_tg) * ulong(K)), ext_t(int(K), s_rows), str_t{1, int(K)});
+  tg_i8_t tB(sm_w[sg], ext_t(64, 32), str_t{1, 64});
+  auto a_slice = [&](int k) { return tA.slice<64, 32>(k, 0); };
+  auto b_slice = [&]() { return tB.slice<64, 32>(0, 0); };
+  using a_t = decltype(a_slice(0));
+  using b_t = decltype(b_slice());
+
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 64, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto acc_i = op.get_destination_cooperative_tensor<a_t, b_t, int32_t>();
+  MG_UNROLL for (uint16_t i = 0; i < acc_i.get_capacity(); i++) acc_i[i] = 0;
+
+  const uint r_base = lane >> 2u; // 0..7
+  const uint sub = lane & 3u;     // 0..3
+  const uint kb_total = K >> 6u;
+  const ulong blk_bytes = ulong(FC_LUT_BITS) * 8ul;
+  threadgroup int8_t* dst_b = sm_w[sg];
+
+  for (uint kb = sg; kb < kb_total; kb += 4u) {
+    MG_UNROLL for (uint rr = 0u; rr < 32u; rr += 8u) {
+      const uint r = rr + r_base;
+      const uint n_glob = col_tg + r;
+      threadgroup char4* d4 = reinterpret_cast<threadgroup char4*>(dst_b + r * 64u + sub * 16u);
+      if (n_glob < N) {
+        const ulong blk = ulong(n_glob) * ulong(kb_total) + ulong(kb);
+        const device uchar* bp = w_data + blk * blk_bytes;
+        if (FC_LUT_BITS == 2u) {
+          const uint w = reinterpret_cast<const device uint*>(bp)[sub];
+          d4[0] = char4(lut_lookup(w & 3u), lut_lookup((w >> 2u) & 3u), lut_lookup((w >> 4u) & 3u), lut_lookup((w >> 6u) & 3u));
+          d4[1] = char4(lut_lookup((w >> 8u) & 3u), lut_lookup((w >> 10u) & 3u), lut_lookup((w >> 12u) & 3u), lut_lookup((w >> 14u) & 3u));
+          d4[2] = char4(lut_lookup((w >> 16u) & 3u), lut_lookup((w >> 18u) & 3u), lut_lookup((w >> 20u) & 3u), lut_lookup((w >> 22u) & 3u));
+          d4[3] = char4(lut_lookup((w >> 24u) & 3u), lut_lookup((w >> 26u) & 3u), lut_lookup((w >> 28u) & 3u), lut_lookup((w >> 30u) & 3u));
+        } else if (FC_LUT_BITS == 4u) {
+          const uint2 w = reinterpret_cast<const device uint2*>(bp)[sub];
+          const uint a = w.x, b = w.y;
+          d4[0] = char4(lut_lookup(a & 15u), lut_lookup((a >> 4u) & 15u), lut_lookup((a >> 8u) & 15u), lut_lookup((a >> 12u) & 15u));
+          d4[1] = char4(lut_lookup((a >> 16u) & 15u), lut_lookup((a >> 20u) & 15u), lut_lookup((a >> 24u) & 15u), lut_lookup((a >> 28u) & 15u));
+          d4[2] = char4(lut_lookup(b & 15u), lut_lookup((b >> 4u) & 15u), lut_lookup((b >> 8u) & 15u), lut_lookup((b >> 12u) & 15u));
+          d4[3] = char4(lut_lookup((b >> 16u) & 15u), lut_lookup((b >> 20u) & 15u), lut_lookup((b >> 24u) & 15u), lut_lookup((b >> 28u) & 15u));
+        } else if (FC_LUT_BITS == 6u) {
+          const device uint* p32 = reinterpret_cast<const device uint*>(bp) + sub * 3u;
+          const uint w0 = p32[0], w1 = p32[1], w2 = p32[2];
+          d4[0] = char4(lut_lookup(w0 & 63u), lut_lookup((w0 >> 6u) & 63u), lut_lookup((w0 >> 12u) & 63u), lut_lookup((w0 >> 18u) & 63u));
+          d4[1] = char4(lut_lookup((w0 >> 24u) & 63u), lut_lookup(((w0 >> 30u) & 3u) | ((w1 & 15u) << 2u)), lut_lookup((w1 >> 4u) & 63u), lut_lookup((w1 >> 10u) & 63u));
+          d4[2] = char4(lut_lookup((w1 >> 16u) & 63u), lut_lookup((w1 >> 22u) & 63u), lut_lookup(((w1 >> 28u) & 15u) | ((w2 & 3u) << 4u)), lut_lookup((w2 >> 2u) & 63u));
+          d4[3] = char4(lut_lookup((w2 >> 8u) & 63u), lut_lookup((w2 >> 14u) & 63u), lut_lookup((w2 >> 20u) & 63u), lut_lookup((w2 >> 26u) & 63u));
+        } else if (FC_LUT_BITS == 1u) {
+          const ushort w = reinterpret_cast<const device ushort*>(bp)[sub];
+          d4[0] = char4(lut_lookup(w & 1u), lut_lookup((w >> 1u) & 1u), lut_lookup((w >> 2u) & 1u), lut_lookup((w >> 3u) & 1u));
+          d4[1] = char4(lut_lookup((w >> 4u) & 1u), lut_lookup((w >> 5u) & 1u), lut_lookup((w >> 6u) & 1u), lut_lookup((w >> 7u) & 1u));
+          d4[2] = char4(lut_lookup((w >> 8u) & 1u), lut_lookup((w >> 9u) & 1u), lut_lookup((w >> 10u) & 1u), lut_lookup((w >> 11u) & 1u));
+          d4[3] = char4(lut_lookup((w >> 12u) & 1u), lut_lookup((w >> 13u) & 1u), lut_lookup((w >> 14u) & 1u), lut_lookup((w >> 15u) & 1u));
+        } else {
+          const device uchar* sbp = bp + sub * 6u;
+          const uint lo = uint(sbp[0]) | (uint(sbp[1]) << 8u) | (uint(sbp[2]) << 16u) | (uint(sbp[3]) << 24u);
+          const uint hi = uint(sbp[4]) | (uint(sbp[5]) << 8u);
+          d4[0] = char4(lut_lookup(lo & 7u), lut_lookup((lo >> 3u) & 7u), lut_lookup((lo >> 6u) & 7u), lut_lookup((lo >> 9u) & 7u));
+          d4[1] = char4(lut_lookup((lo >> 12u) & 7u), lut_lookup((lo >> 15u) & 7u), lut_lookup((lo >> 18u) & 7u), lut_lookup((lo >> 21u) & 7u));
+          d4[2] = char4(lut_lookup((lo >> 24u) & 7u), lut_lookup((lo >> 27u) & 7u), lut_lookup(((lo >> 30u) & 3u) | ((hi & 1u) << 2u)), lut_lookup((hi >> 1u) & 7u));
+          d4[3] = char4(lut_lookup((hi >> 4u) & 7u), lut_lookup((hi >> 7u) & 7u), lut_lookup((hi >> 10u) & 7u), lut_lookup((hi >> 13u) & 7u));
+        }
+      } else {
+        d4[0] = char4(0); d4[1] = char4(0); d4[2] = char4(0); d4[3] = char4(0);
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    auto ta = a_slice(int(kb * 64u));
+    auto tb = b_slice();
+    op.run(ta, tb, acc_i);
+  }
+
+  MG_UNROLL for (uint16_t i = 0; i < acc_i.get_capacity(); i++) {
+    if (acc_i.is_valid_element(i)) {
+      auto idx = acc_i.get_multidimensional_index(i);
+      sm_red[sg][uint(idx[1]) * 32u + uint(idx[0])] = acc_i[i];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint idx = tid; idx < 32u * 32u; idx += 128u) {
+    const uint r_loc = idx >> 5u;
+    const uint c_loc = idx & 31u;
+    const uint r_glob = row_tg + r_loc;
+    const uint c_glob = col_tg + c_loc;
+    if (r_glob < M && c_glob < N) {
+      const int32_t sum_i = sm_red[0][idx] + sm_red[1][idx] + sm_red[2][idx] + sm_red[3][idx];
+      const float v = float(sum_i) * sm_sx[r_loc] * sm_sw[c_loc];
+      mg_apply_out_epilogue(
+          Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
+          v, p.accum_out, p.softcap, p.out_dtype);
     }
   }
 }

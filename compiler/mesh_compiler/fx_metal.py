@@ -9641,3 +9641,99 @@ def compile_compressed_module(
         **compile_kwargs,
     )
     return ir, plan, work_mod
+
+
+def lift_module_to_alg_ir(
+    module: torch.nn.Module,
+    example_inputs: tuple[Any, ...],
+    *,
+    name: str = "module",
+    distortion_contracts: dict[str, Any] | None = None,
+    sensitivities: dict[str, float] | None = None,
+) -> Any:
+    """Container-Erasure frontend lift: strip host float containers into ``AlgIR[Unencoded]``.
+
+    All ``nn.Linear`` weights and example activations are lifted strictly through
+    ``magnitude_ir.lift_host_tensor`` so nominal container types (``fp16``/``bf16``/
+    ``fp32``/``fp64``) are erased before any compiler transform or solver runs.
+    """
+    from .magnitude_ir import AlgContractNode, AlgIR, lift_host_tensor
+
+    values: dict[str, Any] = {}
+    nodes: list[Any] = []
+    contracts = distortion_contracts or {}
+    sens = sensitivities or {}
+
+    m_dim = 16
+    first_act = "x_in"
+    for idx, t in enumerate(example_inputs):
+        if isinstance(t, torch.Tensor) and t.ndim >= 2 and t.is_floating_point():
+            m_dim = int(math.prod(t.shape[:-1]))
+            first_act = f"x_in_{idx}"
+            values[first_act] = lift_host_tensor(
+                first_act,
+                t,
+                domain=DataDomain.RESIDUAL_ACT,
+                distortion_contract=contracts.get(first_act),
+                sensitivity=float(sens.get(first_act, 1.0)),
+                lineage="module_input",
+            )
+            break
+
+    cur_act = first_act
+    layer_idx = 0
+    for mod_name, sub in module.named_modules():
+        if isinstance(sub, torch.nn.Linear):
+            w_id = f"w_{mod_name.replace('.', '_')}"
+            out_id = f"y_{mod_name.replace('.', '_')}"
+            values[w_id] = lift_host_tensor(
+                w_id,
+                sub.weight,
+                domain=DataDomain.WEIGHT,
+                distortion_contract=contracts.get(mod_name) or contracts.get(w_id),
+                sensitivity=float(sens.get(mod_name, sens.get(w_id, 1.0))),
+                lineage=f"linear:{mod_name}",
+            )
+            nodes.append(
+                AlgContractNode(
+                    node_id=f"lin_{layer_idx}_{mod_name.replace('.', '_')}",
+                    lhs=cur_act,
+                    rhs=w_id,
+                    out=out_id,
+                    m=m_dim,
+                    n=int(sub.out_features),
+                    k=int(sub.in_features),
+                    layer_idx=layer_idx,
+                    distortion_contract=contracts.get(mod_name),
+                    sensitivity=float(sens.get(mod_name, 1.0)),
+                )
+            )
+            cur_act = out_id
+            layer_idx += 1
+
+    return AlgIR(name=name, values=values, nodes=tuple(nodes))
+
+
+def compile_algebraic_to_metal(
+    alg_ir: Any,
+    *,
+    target: str | NodeArch = M5_ULTRA_NODE,
+    max_total_kl: float | None = None,
+    temperature: float = 0.7,
+    link_gbs: float = 10.0,
+    link_latency_us: float = 1.5,
+) -> tuple[Any, dict[str, Any]]:
+    """Closed compiler pipeline: ``AlgIR[Unencoded] -> solve_representations -> CodedIR -> AIR``."""
+    from .codec_optimizer import solve_representations
+    from .tile_air_lowering import lower_coded_ir_to_air
+
+    coded_ir = solve_representations(
+        alg_ir,
+        target=target,
+        max_total_kl=max_total_kl,
+        temperature=temperature,
+        link_gbs=link_gbs,
+        link_latency_us=link_latency_us,
+    )
+    air_plan = lower_coded_ir_to_air(coded_ir)
+    return coded_ir, air_plan

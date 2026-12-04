@@ -8063,7 +8063,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const bool is_had = (codec == MG_CODEC_HAD_INT4 || codec == MG_CODEC_SEL2_HAD_INT4 ||
                              codec == MG_CODEC_HAD_INT6 || codec == MG_CODEC_HAD_INT8 ||
                              codec == MG_CODEC_LUT4_16 || codec == MG_CODEC_SEL2_HAD_INT6 ||
-                             codec == MG_CODEC_ROUTER_SUBSPACE_4B || codec == MG_CODEC_ROUTER_SUBSPACE_6B);
+                             codec == MG_CODEC_ROUTER_SUBSPACE_4B || codec == MG_CODEC_ROUTER_SUBSPACE_6B ||
+                             codec == MG_CODEC_STREAM_LUT_I8);
         const uint32_t out_dt = (op.dtype == MG_DTYPE_F32) ? 2u : (op.dtype == MG_DTYPE_F16 ? 1u : 0u);
         const bool x_is_f32_flag = ((op.u[6] & 16u) != 0u);
         const bool w_is_f32_flag = ((op.u[6] & 32u) != 0u);
@@ -8260,11 +8261,16 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             break;
           }
         }
+        const bool is_stream_lut_or_zero =
+            (cdesc.atom == MG_ATOM_ZERO || cdesc.atom == MG_ATOM_STREAM_LUT_I8);
         const bool is_i8_atom =
-            (cdesc.atom == MG_ATOM_INT4_SYM || cdesc.atom == MG_ATOM_INT6_SYM || cdesc.atom == MG_ATOM_INT8_SYM);
-        const bool is_wscale_per_row = (op.in[2] >= 0 && bs.nbytes == static_cast<size_t>(N) * sizeof(float));
-        if (exec_cd == MG_EXEC_MPP_I8 && act_mode == 0u && M >= 32u && (K % 64u == 0u) &&
-            is_i8_atom && cdesc.sparse_k == 0u && is_wscale_per_row && out_dt == 0u) {
+            (cdesc.atom == MG_ATOM_INT4_SYM || cdesc.atom == MG_ATOM_INT6_SYM ||
+             cdesc.atom == MG_ATOM_INT8_SYM || is_stream_lut_or_zero);
+        const bool is_wscale_per_row = (cdesc.atom == MG_ATOM_ZERO) ||
+            (op.in[2] >= 0 && bs.nbytes == static_cast<size_t>(N) * sizeof(float));
+        const uint32_t min_i8_m = is_stream_lut_or_zero ? 16u : 32u;
+        if (exec_cd == MG_EXEC_MPP_I8 && act_mode == 0u && M >= min_i8_m && (K % 64u == 0u) &&
+            is_i8_atom && (cdesc.sparse_k == 0u || is_stream_lut_or_zero) && is_wscale_per_row && out_dt == 0u) {
           id<MTLBuffer> xi8_buf = bx.mtl;
           NSUInteger xi8_off = bx.off;
           id<MTLBuffer> sx_buf = (op.in[5] >= 0) ? g->bufs[op.in[5]].mtl : nil;
@@ -8368,6 +8374,54 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             }
             gp.x_dtype = 3u;
             gp.flags |= MG_GEMM_WSCALE_PER_ROW;
+            if (is_stream_lut_or_zero) {
+              const uint32_t b_bits = (cdesc.atom == MG_ATOM_ZERO)
+                  ? 0u
+                  : ((((op.u[6] >> 22u) & 0x7u) != 0u) ? ((op.u[6] >> 22u) & 0x7u) : 2u);
+              const bool use_ks4_32 = (M <= 64u && (K >= 256u));
+              const char* kbase = use_ks4_32 ? "mg_wcodec_stream_lut_i8_nax_32_ks4" : "mg_wcodec_stream_lut_i8_nax_64";
+              std::string key = std::string(kbase) + "_b" + std::to_string(b_bits);
+              id<MTLComputePipelineState> lut_pso = nil;
+              auto it_p = g->psos.find(key);
+              if (it_p != g->psos.end()) {
+                lut_pso = it_p->second;
+              } else {
+                MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
+                [fcv setConstantValue:&b_bits type:MTLDataTypeUInt atIndex:10];
+                NSError* ferr = nil;
+                id<MTLFunction> fn = [g->lib_wcodec newFunctionWithName:[NSString stringWithUTF8String:kbase]
+                                                         constantValues:fcv error:&ferr];
+                if (!fn) {
+                  fprintf(stderr, "mesh-graph: stream_lut fn %s failed: %s\n", kbase,
+                          ferr ? [[ferr localizedDescription] UTF8String] : "unknown");
+                  break;
+                }
+                lut_pso = [g->dev newComputePipelineStateWithFunction:fn error:&ferr];
+                if (!lut_pso) {
+                  fprintf(stderr, "mesh-graph: stream_lut pso %s failed: %s\n", kbase,
+                          ferr ? [[ferr localizedDescription] UTF8String] : "unknown");
+                  break;
+                }
+                g->psos[key] = lut_pso;
+              }
+              const auto& blut = (op.in[3] >= 0) ? g->bufs[op.in[3]] : bw;
+              [enc setComputePipelineState:lut_pso];
+              [enc setBuffer:xi8_buf offset:xi8_off atIndex:0];
+              [enc setBuffer:sx_buf offset:sx_off atIndex:1];
+              [enc setBuffer:bw.mtl offset:bw.off atIndex:2];
+              [enc setBuffer:bs.mtl offset:bs.off atIndex:3];
+              [enc setBuffer:blut.mtl offset:blut.off atIndex:4];
+              [enc setBuffer:by.mtl offset:by.off atIndex:5];
+              [enc setBytes:&gp length:sizeof(gp) atIndex:6];
+              const uint32_t tsz_l = use_ks4_32 ? 32u : 64u;
+              [enc dispatchThreadgroups:MTLSizeMake((M + tsz_l - 1u) / tsz_l, (N + tsz_l - 1u) / tsz_l, 1)
+                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+              if (do_pub && !is_packed) {
+                if (concurrent) emit_buf_barrier(enc, by.mtl);
+                encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
+              }
+              break;
+            }
             const uint32_t tgs_64 = ((M + 63u) / 64u) * ((N + 63u) / 64u);
             const bool use_direct_32 = (cdesc.atom == MG_ATOM_INT8_SYM && tgs_64 < 160u && (K >= 256u));
             if (use_direct_32) {
