@@ -8459,25 +8459,27 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               const uint32_t grid_x = (M + tsz_l - 1u) / tsz_l;
               const uint32_t grid_y = (N + tsz_l - 1u) / tsz_l;
 
-              // Check if we can fuse zero-copy / coherent multi-port direct_rings publish (with optional row-strip streaming!).
+              // Unified zero-copy / coherent fused publish epilogue (both DIRECT_RING & DB_GATHER!).
               bool fused_pub = false;
               uint32_t pub_cfg_words[4 + CrossingSlot::kMaxRowStrips * (2 + 9 * 3)] = {};
               uint32_t pub_cfg_len = 0;
               id<MTLBuffer> send_buf = by.mtl;
               NSUInteger send_off = by.off;
-              if (do_pub && !is_packed && g->gpu_ring_id >= 0) {
+              id<MTLBuffer> pub_ring_buf = g->gpu_ring_buf;
+              NSUInteger pub_ring_off = g->gpu_ring_bias;
+              if (do_pub && !is_packed) {
                 CrossingSlot &c = g->crossings[cid];
                 const bool widen = (c.wire_mode == MG_WIRE_F32 && op.dtype == MG_DTYPE_BF16);
-                if (!widen && c.direct_gpu_ring) {
+                if (!widen) {
                   const uint32_t zc_page = buf_mesh0_page_at(g, by.mtl, by.off, static_cast<uint64_t>(c.n_elems) * c.esize);
                   const uint32_t src_page = (zc_page != MESH_PAGE_NONE)
                       ? zc_page
                       : ((c.src_base_page != MESH_PAGE_NONE) ? (c.src_base_page + g_slot * c.pages_per_frame * c.tx_frames) : MESH_PAGE_NONE);
-                  if (c.static_src_page[g_slot] == src_page) {
+                  const bool write_send = (zc_page == MESH_PAGE_NONE);
+                  if (g->gpu_ring_id >= 0 && c.direct_gpu_ring && c.static_src_page[g_slot] == src_page) {
                     const uint16_t ep = crossing_epoch(g, cid);
                     c.active_db_slot = 0xffffffffu;
                     c.active_db_seq = ep;
-                    const bool write_send = (zc_page == MESH_PAGE_NONE);
                     if (write_send) send_buf = crossing_send_buf(g, c, g_slot, send_off);
                     const bool use_strips = (c.strip_count > 1u && (grid_x % c.strip_count) == 0u);
                     const uint32_t n_strips = use_strips ? c.strip_count : 1u;
@@ -8500,6 +8502,27 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                       }
                     }
                     pub_cfg_len = cur_w;
+                    fused_pub = true;
+                  } else if (g->db_buf != nil) {
+                    uint64_t seq = 0;
+                    const uint32_t kind = (c.wire_mode == MG_WIRE_GATHER) ? DB_GATHER : DB_REDUCE;
+                    const uint32_t db_slot = alloc_db(g, kind, cid, g_slot, c.pages_per_frame, c.last_page_bytes,
+                                                      c.red_op, seq, false, zc_page);
+                    c.active_db_slot = db_slot;
+                    c.active_db_seq = seq;
+                    if (write_send) send_buf = crossing_send_buf(g, c, g_slot, send_off);
+                    pub_ring_buf = g->db_buf;
+                    pub_ring_off = 0;
+                    pub_cfg_words[0] = 1u;
+                    pub_cfg_words[1] = grid_x * grid_y;
+                    pub_cfg_words[2] = write_send ? 1u : 0u;
+                    pub_cfg_words[3] = 1u;
+                    pub_cfg_words[4] = 6u;
+                    pub_cfg_words[5] = 1u;
+                    pub_cfg_words[6] = db_slot * 8u;
+                    pub_cfg_words[7] = static_cast<uint32_t>(seq);
+                    pub_cfg_words[8] = static_cast<uint32_t>(seq >> 32);
+                    pub_cfg_len = 9u;
                     fused_pub = true;
                   }
                 }
@@ -8544,7 +8567,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               if (fused_pub) {
                 const NSUInteger done_off = static_cast<NSUInteger>(cid & 63u) * 64u;
                 [enc setBuffer:send_buf offset:send_off atIndex:7];
-                [enc setBuffer:g->gpu_ring_buf offset:g->gpu_ring_bias atIndex:8];
+                [enc setBuffer:pub_ring_buf offset:pub_ring_off atIndex:8];
                 [enc setBuffer:g->counter_buf offset:done_off atIndex:9];
                 [enc setBytes:pub_cfg_words length:static_cast<NSUInteger>(pub_cfg_len) * sizeof(uint32_t) atIndex:10];
               }
