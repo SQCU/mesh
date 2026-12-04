@@ -7793,6 +7793,21 @@ def _emit_compiled_metal_from_ir(
                             mm_inputs[2] = sx_c_nm
                         else:
                             mm_inputs[0] = x_c_nm
+                            if len(mm_inputs) >= 4 and mm_inputs[2] is not None:
+                                sx_in_nm = mm_inputs[2]
+                                sx_in_v = vals.get(sx_in_nm)
+                                if sx_in_v is not None and math.prod(sx_in_v.shape) == M_tot:
+                                    sx_in_c_nm = f"{sx_in_nm}{tag}_sxi"
+                                    vals[sx_in_c_nm] = IRValue(
+                                        name=sx_in_c_nm,
+                                        shape=(Mc,),
+                                        mg_dtype=MG_DTYPE_F32,
+                                        nbytes=Mc * 4,
+                                        buf_kind=MG_BUF_VIEW,
+                                        alias_of=sx_in_nm,
+                                        alias_byte_off=ci * Mc * 4,
+                                    )
+                                    mm_inputs[2] = sx_in_c_nm
 
                         c_sub = _dc_replace(c_mm, M=Mc)
                         mm_u = list(nd_mm.u)
@@ -7825,7 +7840,7 @@ def _emit_compiled_metal_from_ir(
                             MG_OP_ALLREDUCE,
                             nd_ar.mg_dtype,
                             inputs=[y_loc_nm],
-                            outputs=[y_out_c_nm],
+                            outputs=wait_outputs,
                             u=[0, Mc, N_tot, 1, 2, 0, 0, 0],
                             f=list(nd_ar.f),
                             crossing_spec=None,
