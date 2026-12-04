@@ -904,6 +904,117 @@ kernel void mg_had6_gather_res_norm(const device ulong *table [[buffer(0)]], con
     }
   }
 }
+kernel void mg_gather_res_norm_bf16(const device ulong *table [[buffer(0)]], const device uchar *arena [[buffer(1)]],
+                                    const device uint *land [[buffer(2)]], const device bfloat2 *own [[buffer(3)]],
+                                    const device bfloat2 *residual [[buffer(4)]], const device bfloat2 *w_norm [[buffer(5)]],
+                                    device bfloat2 *out_h [[buffer(6)]], device uchar *out_n [[buffer(7)]],
+                                    device float *out_scale [[buffer(8)]], constant uint *cfg [[buffer(9)]],
+                                    constant float &eps [[buffer(10)]], device ulong *db [[buffer(11)]],
+                                    device atomic_uint *rdone [[buffer(12)]],
+                                    uint row [[threadgroup_position_in_grid]],
+                                    uint i [[thread_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint ranks = cfg[0], me = cfg[1], ppf = cfg[2], lbase = cfg[3], rows = cfg[4];
+  const uint pmask_raw = cfg[8], bpr = cfg[9], rn_flags = cfg[10];
+  const bool skip_own = (pmask_raw & 0x80000000u) != 0u;
+  const uint pmask = pmask_raw & 0x7fffffffu;
+  const bool has_res = (rn_flags & 1u) != 0u;
+  const bool has_norm = (rn_flags & 2u) != 0u;
+  const bool emit_qi8 = (rn_flags & 4u) != 0u;
+  const bool do_wait = (ranks > 1u);
+  const uint dim = bpr * 64u;
+  const ulong row_bytes = ulong(row) * ulong(dim) * 2ul;
+  const uint pg0 = uint(row_bytes >> 12);
+  const uint pg1 = uint((row_bytes + ulong(dim) * 2ul - 1ul) >> 12);
+  const uint npg = pg1 - pg0 + 1u;
+  threadgroup uint tg_phys[64];
+  threadgroup bfloat2 tg_row[4096];
+  if (do_wait) {
+    const uint total_polls = ranks * npg;
+    for (uint idx = i; idx < total_polls; idx += 256u) {
+      const uint r = idx / npg;
+      const uint po = idx % npg;
+      const bool active = (r != me) && (pmask == 0u || ((pmask >> r) & 1u) != 0u);
+      tg_phys[r * 8u + po] = active ? mesh_poll_land(table, land[lbase + r * ppf + pg0 + po], 0u) : 0xffffffffu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i == 0u) mesh_sys_fence();
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const uint blk0 = row * bpr;
+  float ss = 0.0f;
+  for (uint b = sg; b < bpr; b += 8u) {
+    const uint pair = (blk0 + b) * 32u + lane;
+    float2 sum = skip_own ? float2(0.0f) : float2(own[pair]);
+    if (do_wait) {
+      const ulong boff = ulong(pair) * 4ul;
+      const uint po = uint(boff >> 12) - pg0;
+      const uint in_pg = uint(boff & 4095u);
+      for (uint r = 0u; r < ranks; ++r) {
+        const uint phys = tg_phys[r * 8u + po];
+        if (phys != 0xffffffffu) {
+          sum += float2(((const coherent(system) device bfloat2 *)(arena + ulong(phys) * 4096ul + in_pg))[0]);
+        }
+      }
+    }
+    const bfloat2 h_bf = bfloat2((has_res ? float2(residual[pair]) : float2(0.0f)) + float2(bfloat2(sum)));
+    out_h[pair] = h_bf;
+    if (has_norm) {
+      tg_row[b * 32u + lane] = h_bf;
+      const float2 hf = float2(h_bf);
+      ss += hf.x * hf.x + hf.y * hf.y;
+    }
+  }
+  if (has_norm) {
+    ss = simd_sum(ss);
+    threadgroup float tg_red[8];
+    if (lane == 0u) tg_red[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot_ss = simd_sum((lane < 8u) ? tg_red[lane] : 0.0f);
+    const float inv_rms = metal::precise::rsqrt(tot_ss / float(dim) + eps);
+    if (emit_qi8) {
+      float am = 0.0f;
+      for (uint b = sg; b < bpr; b += 8u) {
+        const uint kpair = b * 32u + lane;
+        const float2 hv = float2(tg_row[kpair]);
+        const float2 nv = float2(bfloat2(hv * inv_rms)) * float2(w_norm[kpair]);
+        tg_row[kpair] = bfloat2(nv);
+        am = max(am, max(fabs(nv.x), fabs(nv.y)));
+      }
+      am = simd_max(am);
+      if (lane == 0u) tg_red[sg] = am;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const float ram = simd_max((lane < 8u) ? tg_red[lane] : 0.0f);
+      const float sc = max(ram, 1.0e-8f) * (1.0f / 127.0f);
+      const float inv_s = 1.0f / sc;
+      if (i == 0u) out_scale[row] = sc;
+      device char2 *out_i8 = (device char2 *)out_n;
+      for (uint b = sg; b < bpr; b += 8u) {
+        const float2 nv = float2(tg_row[b * 32u + lane]);
+        const uint pair = (blk0 + b) * 32u + lane;
+        out_i8[pair] = char2(clamp(rint(nv * inv_s), -127.0f, 127.0f));
+      }
+    } else {
+      device bfloat2 *out_bf = (device bfloat2 *)out_n;
+      for (uint b = sg; b < bpr; b += 8u) {
+        const uint kpair = b * 32u + lane;
+        const float2 hv = float2(tg_row[kpair]);
+        const uint pair = (blk0 + b) * 32u + lane;
+        out_bf[pair] = bfloat2(float2(bfloat2(hv * inv_rms)) * float2(w_norm[kpair]));
+      }
+    }
+  }
+  if (do_wait) {
+    threadgroup_barrier(mem_flags::mem_device);
+    if (i == 0u) {
+      if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u) {
+        atomic_store_explicit(rdone, 0u, memory_order_relaxed);
+        mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+      }
+    }
+  }
+}
 kernel void mg_crossing_retire(device ulong *db [[buffer(0)]], constant ulong2 &args [[buffer(1)]]) {
   mesh_ring_ret(db, uint(args.x), args.y);
 }
@@ -5861,6 +5972,30 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBytes:&sd length:sizeof(sd) atIndex:5];
             [enc dispatchThreads:MTLSizeMake(dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(dim, 256), 1, 1)];
           }
+        } else if (pre_norm && op.dtype == MG_DTYPE_BF16 && (!has_net || c->wire_mode == MG_WIRE_GATHER) &&
+                   (dim % 64u) == 0u && dim <= 8192u) {
+          const uint32_t bpr = dim / 64u;
+          const uint32_t rn_flags = (op.in[1] >= 0 ? 1u : 0u) | (has_w2 ? 2u : 0u) | (emit_qi8 ? 4u : 0u);
+          const uint32_t args_rn[11] = {
+              has_net ? uint32_t(g->world_size) : 1u, uint32_t(g->rank), ppf, lbase,
+              rows, dbs, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32),
+              (has_net ? c->peer_mask : 0u) | (skip_own ? 0x80000000u : 0u), bpr, rn_flags,
+          };
+          [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_gather_res_norm_bf16")];
+          [enc setBuffer:(has_net ? g->table_buf : by.mtl) offset:(has_net ? g->table_bias : 0) atIndex:0];
+          [enc setBuffer:(has_net ? g->arena_buf : by.mtl) offset:(has_net ? g->arena_bias : 0) atIndex:1];
+          [enc setBuffer:(has_net ? c->land_buf : by.mtl) offset:0 atIndex:2];
+          [enc setBuffer:by.mtl offset:by.off atIndex:3];
+          [enc setBuffer:bres.mtl offset:bres.off atIndex:4];
+          [enc setBuffer:bw2.mtl offset:bw2.off atIndex:5];
+          [enc setBuffer:bh.mtl offset:bh.off atIndex:6];
+          [enc setBuffer:bn.mtl offset:bn.off atIndex:7];
+          [enc setBuffer:bscal.mtl offset:bscal.off atIndex:8];
+          [enc setBytes:args_rn length:sizeof(args_rn) atIndex:9];
+          [enc setBytes:&eps length:sizeof(eps) atIndex:10];
+          [enc setBuffer:(has_net ? g->db_buf : by.mtl) offset:0 atIndex:11];
+          [enc setBuffer:(has_net ? g->counter_buf : by.mtl) offset:(has_net ? rdone_off : 0) atIndex:12];
+          [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
           const bool w8 = (dim > 4096u);
           const char *kname = op.dtype == MG_DTYPE_F32
