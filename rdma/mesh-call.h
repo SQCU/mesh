@@ -97,10 +97,26 @@ int mesh_entry_red(struct mesh_ctx *ctx, uint32_t index, struct mesh_entry_info 
 void *mesh_page_ptr(struct mesh_ctx *ctx, uint32_t page);
 uint32_t mesh_nodes_reached(struct hdr *M, struct mesh_reach *out, uint32_t room);
 
+struct mesh_direct_ring_info {
+  int ring_id;
+  uint32_t num_slots;
+  uint32_t num_ports;
+  void *base_ptr;
+  size_t map_bytes;
+  uint32_t gpu_ring_u64_off;
+  uint32_t port_u64_off[8];
+};
+
 int mesh_gpu_ring_acquire(struct mesh_ctx *ctx, int *out_ring_id, void **out_slots, uint32_t *out_num_slots);
 void mesh_gpu_ring_release(struct mesh_ctx *ctx, int ring_id, uint64_t prod);
+int mesh_direct_ring_acquire(struct mesh_ctx *ctx, struct mesh_direct_ring_info *out);
+void mesh_direct_ring_release(struct mesh_ctx *ctx, int ring_id, uint64_t gpu_prod,
+                              const uint64_t *port_prod, uint32_t num_ports);
 uint32_t mesh_static_desc_build(struct mesh_ctx *ctx, const struct mesh_xfer *xfers, uint32_t count,
                                 uint32_t *out_desc_pages, uint32_t max_desc_pages, uint32_t *out_desc_count);
+int mesh_static_direct_build(struct mesh_ctx *ctx, const struct mesh_xfer *xfers, uint32_t count,
+                             uint32_t *out_port_heads, uint32_t num_ports, uint32_t *out_tail_head,
+                             uint32_t *out_desc_pages, uint32_t max_desc_pages, uint32_t *out_desc_count);
 void mesh_static_desc_free(struct mesh_ctx *ctx, const uint32_t *desc_pages, uint32_t desc_count,
                            const uint32_t *pinned_src_pages, uint32_t pinned_count);
 

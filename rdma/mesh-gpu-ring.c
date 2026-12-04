@@ -1,6 +1,8 @@
 #include "mesh-switched.h"
 #include <pthread.h>
 #include <signal.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 static inline uint32_t gpu_ring_seed(void){
@@ -57,6 +59,57 @@ void mesh_gpu_ring_release(struct mesh_ctx *ctx,int ring_id,uint64_t prod){
   if(prod>0)usleep(500);
 }
 
+int mesh_direct_ring_acquire(struct mesh_ctx *ctx,struct mesh_direct_ring_info *out){
+  struct hdr *m=ctx?ctx->M:NULL;
+  if(!m || !out)return EINVAL;
+  int r_id=-1;
+  void *gr_slots=NULL;
+  uint32_t gr_num=0;
+  const int rc=mesh_gpu_ring_acquire(ctx,&r_id,&gr_slots,&gr_num);
+  if(rc!=0)return rc;
+  struct mesh_switch *sw=mesh_switch_of(m);
+  const uint64_t self=(uint64_t)getpid();
+  for(uint32_t p=0;p<MESH_PORTS;p++){
+    struct mesh_direct_ring *dr=&sw->direct_rings[p][r_id];
+    atomic_store_explicit(&dr->owner,UINT64_MAX,memory_order_release);
+    for(uint32_t s=0;s<MESH_DIRECT_SLOTS;s++)
+      atomic_store_explicit(&dr->slots[s],0u,memory_order_relaxed);
+    atomic_store_explicit(&dr->cons,0u,memory_order_relaxed);
+    atomic_store_explicit(&dr->owner,self,memory_order_release);
+  }
+  const uintptr_t base=(uintptr_t)&sw->gpu_rings[0];
+  const uintptr_t end=(uintptr_t)(&sw->direct_rings[MESH_PORTS-1][MESH_GPU_RINGS-1]+1);
+  out->ring_id=r_id;
+  out->num_slots=MESH_DIRECT_SLOTS;
+  out->num_ports=MESH_PORTS;
+  out->base_ptr=(void *)base;
+  out->map_bytes=(size_t)(end-base);
+  out->gpu_ring_u64_off=(uint32_t)(((uintptr_t)sw->gpu_rings[r_id].slots-base)/sizeof(uint64_t));
+  for(uint32_t p=0;p<8u;p++){
+    out->port_u64_off[p]=(p<MESH_PORTS)
+      ?(uint32_t)(((uintptr_t)sw->direct_rings[p][r_id].slots-base)/sizeof(uint64_t)):0u;
+  }
+  return 0;
+}
+
+void mesh_direct_ring_release(struct mesh_ctx *ctx,int ring_id,uint64_t gpu_prod,
+                              const uint64_t *port_prod,uint32_t num_ports){
+  struct hdr *m=ctx?ctx->M:NULL;
+  if(!m || ring_id<0 || (uint32_t)ring_id>=MESH_GPU_RINGS)return;
+  struct mesh_switch *sw=mesh_switch_of(m);
+  uint64_t any_prod=gpu_prod;
+  const uint32_t np=num_ports<MESH_PORTS?num_ports:MESH_PORTS;
+  for(uint32_t p=0;p<np;p++){
+    const uint64_t pr=port_prod?port_prod[p]:0u;
+    any_prod+=pr;
+    struct mesh_direct_ring *dr=&sw->direct_rings[p][ring_id];
+    for(uint32_t tries=0;tries<400 && atomic_load_explicit(&dr->cons,memory_order_acquire)<pr;tries++)usleep(50);
+    atomic_store_explicit(&dr->owner,0u,memory_order_release);
+  }
+  mesh_gpu_ring_release(ctx,ring_id,gpu_prod);
+  if(any_prod>0 && gpu_prod==0)usleep(500);
+}
+
 uint32_t mesh_static_desc_build(struct mesh_ctx *ctx,const struct mesh_xfer *xfers,uint32_t count,
                                 uint32_t *out_desc_pages,uint32_t max_desc_pages,uint32_t *out_desc_count){
   struct hdr *m=ctx?ctx->M:NULL;
@@ -99,6 +152,190 @@ fail:
   }
   *out_desc_count=0;
   return MESH_PAGE_NONE;
+}
+
+static inline int xfer_is_bulk8(const struct mesh_xfer *x,uint32_t pages){
+  const uint32_t s=x[0].src_page,dn=x[0].dst_node;
+  if(s+8u>pages)return 0;
+  if((s/(MESH_DMA_EXTENT/MESH_PAGE_BYTES))!=((s+7u)/(MESH_DMA_EXTENT/MESH_PAGE_BYTES)))return 0;
+  for(uint32_t k=1u;k<8u;k++)if(x[k].dst_node!=dn || x[k].src_page!=s+k)return 0;
+  return 1;
+}
+
+static uint32_t resolve_next_hop(const struct mesh_switch_view *v,const uint64_t *line,uint32_t dst_node,
+                                 uint32_t *out_ports,uint32_t *out_nb){
+  uint32_t np=0;
+  for(uint32_t p=0;p<MESH_PORTS;p++){
+    if(mesh_port_state(line[p])==CHILD_SERVING && mesh_port_peer(line[p])==dst_node)
+      out_ports[np++]=p;
+  }
+  if(np){*out_nb=dst_node;return np;}
+  /* Best 1-hop relay neighbor ranked by min(our_cables_to_nb, nb_cables_to_dst), tie-broken by sum. */
+  uint32_t best_nb=0,best_score=0;
+  for(uint32_t p=0;p<MESH_PORTS;p++){
+    if(mesh_port_state(line[p])!=CHILD_SERVING)continue;
+    const uint32_t nb=mesh_port_peer(line[p]);
+    if(!nb || nb==v->self)continue;
+    uint32_t c_us=0,c_them=0;
+    for(uint32_t q=0;q<MESH_PORTS;q++)
+      if(mesh_port_state(line[q])==CHILD_SERVING && mesh_port_peer(line[q])==nb)c_us++;
+    for(uint32_t l=0;l<v->links;l++){
+      const struct mesh_switch_link *lk=v->link+l;
+      if((lk->from==nb && lk->to==dst_node) || (lk->to==nb && lk->from==dst_node))c_them+=lk->cables;
+    }
+    if(!c_them)continue;
+    const uint32_t bn=c_us<c_them?c_us:c_them;
+    const uint32_t score=(bn<<8)+(c_us+c_them);
+    if(score>best_score){best_score=score;best_nb=nb;}
+  }
+  if(!best_nb)return 0;
+  for(uint32_t p=0;p<MESH_PORTS;p++){
+    if(mesh_port_state(line[p])==CHILD_SERVING && mesh_port_peer(line[p])==best_nb)
+      out_ports[np++]=p;
+  }
+  *out_nb=best_nb;
+  return np;
+}
+
+int mesh_static_direct_build(struct mesh_ctx *ctx,const struct mesh_xfer *xfers,uint32_t count,
+                             uint32_t *out_port_heads,uint32_t num_ports,uint32_t *out_tail_head,
+                             uint32_t *out_desc_pages,uint32_t max_desc_pages,uint32_t *out_desc_count){
+  struct hdr *m=ctx?ctx->M:NULL;
+  if(!m || !xfers || !count || !out_port_heads || !out_tail_head || !out_desc_pages || !out_desc_count)return EINVAL;
+  const uint32_t np_out=num_ports<MESH_PORTS?num_ports:MESH_PORTS;
+  for(uint32_t p=0;p<np_out;p++)out_port_heads[p]=MESH_PAGE_NONE;
+  *out_tail_head=MESH_PAGE_NONE;
+  *out_desc_count=0;
+
+  struct mesh_switch *sw=mesh_switch_of(m);
+  uint64_t line[MESH_PORTS];
+  mesh_switch_ports_read(sw,line);
+  const struct mesh_switch_view *v=sw->view+mesh_switch_published(&sw->view_version);
+  const uint32_t pages=mesh_flat_pages(m),self=m->node;
+
+  uint32_t head_dp[MESH_PORTS],cur_dp[MESH_PORTS],cur_n[MESH_PORTS],cur_wrs[MESH_PORTS];
+  for(uint32_t p=0;p<MESH_PORTS;p++){head_dp[p]=cur_dp[p]=MESH_PAGE_NONE;cur_n[p]=cur_wrs[p]=0;}
+  /* Per-neighbor round-robin cursor so parallel cables to each neighbor stripe evenly! */
+  uint32_t nb_ids[MESH_PORTS]={0},nb_rr[MESH_PORTS]={0},n_nbs=0;
+  uint32_t n_desc=0;
+
+  struct mesh_xfer *tail_x=(struct mesh_xfer *)malloc((size_t)count*sizeof *tail_x);
+  if(!tail_x)return ENOMEM;
+  uint32_t n_tail=0;
+
+  for(uint32_t i=0;i<count;){
+    if(i+8u<=count && xfer_is_bulk8(xfers+i,pages)){
+      const uint32_t s=xfers[i].src_page;
+      uint32_t g=1u;
+      while(i+(g+1u)*8u<=count && g<MESH_DESTS && xfers[i+g*8u].src_page==s && xfer_is_bulk8(xfers+i+g*8u,pages))g++;
+      /* Resolve each peer's next-hop neighbor & assign ONE port per unique next-hop for this 8-page chunk! */
+      uint32_t grp_nb[MESH_DESTS],grp_port[MESH_DESTS];
+      uint32_t chosen_nb[MESH_DESTS],chosen_port[MESH_DESTS],n_chosen=0;
+      for(uint32_t b=0;b<g;b++){
+        uint32_t plist[MESH_PORTS],nb=0;
+        const uint32_t pc=resolve_next_hop(v,line,xfers[i+b*8u].dst_node,plist,&nb);
+        if(!pc){grp_port[b]=UINT32_MAX;grp_nb[b]=0;continue;}
+        uint32_t tp=UINT32_MAX;
+        for(uint32_t c=0;c<n_chosen;c++)if(chosen_nb[c]==nb){tp=chosen_port[c];break;}
+        if(tp==UINT32_MAX){
+          uint32_t ni=n_nbs;
+          for(uint32_t u=0;u<n_nbs;u++)if(nb_ids[u]==nb){ni=u;break;}
+          if(ni==n_nbs && n_nbs<MESH_PORTS){nb_ids[n_nbs]=nb;nb_rr[n_nbs]=0;n_nbs++;}
+          const uint32_t rr=(ni<MESH_PORTS)?(nb_rr[ni]++):0u;
+          tp=plist[rr%pc];
+          chosen_nb[n_chosen]=nb;chosen_port[n_chosen]=tp;n_chosen++;
+        }
+        grp_nb[b]=nb;grp_port[b]=tp;
+      }
+      for(uint32_t b=0;b<g;b++){
+        const struct mesh_xfer *ge=xfers+i+b*8u;
+        const uint32_t tp=grp_port[b];
+        if(tp>=np_out){
+          for(uint32_t k=0;k<8u;k++)tail_x[n_tail++]=ge[k];
+          continue;
+        }
+        /* Flush dp if full (keep SAME_DATA groups in the same dp; never exceed 240 entries or 24 WRs!) */
+        int will_same=0;
+        if(cur_dp[tp]!=MESH_PAGE_NONE && cur_n[tp]>=8u && mesh_desc_at(m,cur_dp[tp])->e[cur_n[tp]-8u].src_page==s)
+          will_same=1;
+        if(cur_dp[tp]!=MESH_PAGE_NONE && (cur_n[tp]+8u>MESH_DESC_FLUSH || (!will_same && cur_wrs[tp]>=24u))){
+          mesh_desc_at(m,cur_dp[tp])->count=cur_n[tp];
+          cur_dp[tp]=MESH_PAGE_NONE;cur_n[tp]=0;cur_wrs[tp]=0;
+          will_same=0;
+        }
+        if(cur_dp[tp]==MESH_PAGE_NONE){
+          if(n_desc+2u>max_desc_pages)goto fail;
+          const uint32_t dp=mesh_page_alloc_run(m,2u,gpu_ring_seed());
+          if(dp==MESH_PAGE_NONE)goto fail;
+          struct mesh_wire_desc *bd=mesh_desc_at(m,dp);
+          bd->origin_node=self;bd->from_node=self;
+          bd->count=0;
+          bd->e[254].bytes=0;
+          atomic_store_explicit(&bd->next,0u,memory_order_relaxed);
+          mesh_tail_at(m,dp)->count=MESH_TAIL_BULK_DESC;
+          mesh_bp_at(m,dp)->magic=0u;
+          mesh_page_pin_static(m,dp);
+          mesh_page_pin_static(m,dp+1u);
+          out_desc_pages[n_desc++]=dp;
+          out_desc_pages[n_desc++]=dp+1u;
+          if(head_dp[tp]==MESH_PAGE_NONE){
+            head_dp[tp]=dp;
+          }else{
+            /* Link tail of existing chain to new dp */
+            uint32_t walk=head_dp[tp];
+            for(;;){
+              const uint32_t nx=atomic_load_explicit(&mesh_desc_at(m,walk)->next,memory_order_relaxed);
+              if(!nx){atomic_store_explicit(&mesh_desc_at(m,walk)->next,dp+1u,memory_order_release);break;}
+              walk=nx-1u;
+            }
+          }
+          cur_dp[tp]=dp;cur_n[tp]=0;cur_wrs[tp]=0;
+        }
+        struct mesh_wire_desc *bd=mesh_desc_at(m,cur_dp[tp]);
+        uint8_t fl=(uint8_t)(MESH_WIRE_BULK8|MESH_WIRE_EPOCH|(will_same?MESH_WIRE_SAME_DATA:0u));
+        if(!will_same)cur_wrs[tp]++;
+        for(uint32_t k=0;k<8u;k++){
+          mesh_page_pin_static(m,s+k);
+          bd->e[cur_n[tp]+k]=(struct mesh_wire_entry){
+            .dst_node=ge[k].dst_node,.dst_index=ge[k].dst_index,
+            .bytes=(uint16_t)(ge[k].bytes<=MESH_PAGE_BYTES?ge[k].bytes:MESH_PAGE_BYTES),
+            .flags=(k==0u)?fl:0u,.hops=0,.src_page=s+k
+          };
+        }
+        cur_n[tp]+=8u;
+      }
+      i+=g*8u;
+      continue;
+    }
+    tail_x[n_tail++]=xfers[i++];
+  }
+
+  for(uint32_t p=0;p<np_out;p++){
+    if(cur_dp[p]!=MESH_PAGE_NONE)mesh_desc_at(m,cur_dp[p])->count=cur_n[p];
+    out_port_heads[p]=head_dp[p];
+  }
+
+  if(n_tail>0u){
+    uint32_t tail_nd=0;
+    const uint32_t tq=mesh_static_desc_build(ctx,tail_x,n_tail,out_desc_pages+n_desc,max_desc_pages-n_desc,&tail_nd);
+    if(tq==MESH_PAGE_NONE)goto fail;
+    n_desc+=tail_nd;
+    *out_tail_head=tq;
+  }
+  free(tail_x);
+  *out_desc_count=n_desc;
+  return 0;
+
+fail:
+  free(tail_x);
+  for(uint32_t k=0;k<n_desc;k++){
+    mesh_page_unpin_static(m,out_desc_pages[k]);
+    mesh_page_release(m,out_desc_pages[k]);
+  }
+  for(uint32_t p=0;p<np_out;p++)out_port_heads[p]=MESH_PAGE_NONE;
+  *out_tail_head=MESH_PAGE_NONE;
+  *out_desc_count=0;
+  return ENOMEM;
 }
 
 void mesh_static_desc_free(struct mesh_ctx *ctx,const uint32_t *desc_pages,uint32_t desc_count,

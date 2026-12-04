@@ -200,6 +200,8 @@ struct CrossingSlot {
   uint64_t active_db_seq = 0;
   bool direct_gpu_ring = false;
   uint32_t static_desc_head[kGenSlots] = {MESH_PAGE_NONE, MESH_PAGE_NONE, MESH_PAGE_NONE, MESH_PAGE_NONE};
+  uint32_t direct_port_heads[kGenSlots][8] = {};
+  uint32_t direct_tail_head[kGenSlots] = {MESH_PAGE_NONE, MESH_PAGE_NONE, MESH_PAGE_NONE, MESH_PAGE_NONE};
   uint32_t static_src_page[kGenSlots] = {MESH_PAGE_NONE, MESH_PAGE_NONE, MESH_PAGE_NONE, MESH_PAGE_NONE};
 };
 
@@ -1053,6 +1055,16 @@ kernel void mg_gpu_direct_push(device ulong *ring_slots [[buffer(0)]], constant 
   ((volatile coherent(system) device ulong *)ring_slots)[args.x] = args.y;
   mesh_sys_fence();
 }
+kernel void mg_gpu_direct_push_multi(device ulong *rings [[buffer(0)]], constant uint *cfg [[buffer(1)]],
+                                     uint tid [[thread_position_in_grid]]) {
+  const uint cnt = cfg[0];
+  mesh_sys_fence();
+  if (tid < cnt) {
+    const ulong tok = ulong(cfg[2u + tid * 3u]) | (ulong(cfg[3u + tid * 3u]) << 32);
+    ((volatile coherent(system) device ulong *)rings)[ulong(cfg[1u + tid * 3u])] = tok;
+  }
+  mesh_sys_fence();
+}
 // The rank offsets bind row ownership for this bucket. Router metadata follows
 // the activation in each dispatch row, so a single doorbell publishes all three operands.
 struct EpConfig {
@@ -1527,11 +1539,15 @@ template <typename T>
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (i == 0 && last) {
     atomic_store_explicit(done, 0u, memory_order_relaxed);
-    ulong seq = ulong(cfg[2]) | (ulong(cfg[3]) << 32);
     if (direct_push) {
-      ((volatile coherent(system) device ulong*)db)[ulong(cfg[1])] = seq;
+      const uint cnt = cfg[1];
+      for (uint c_i = 0u; c_i < cnt; c_i++) {
+        const ulong tok = ulong(cfg[6u + c_i * 3u]) | (ulong(cfg[7u + c_i * 3u]) << 32);
+        ((volatile coherent(system) device ulong*)db)[ulong(cfg[5u + c_i * 3u])] = tok;
+      }
       mesh_sys_fence();
     } else {
+      ulong seq = ulong(cfg[2]) | (ulong(cfg[3]) << 32);
       mesh_ring_pub(db, cfg[1], seq);
     }
   }
@@ -1584,11 +1600,15 @@ template [[host_name("mg_write_pub_f32")]] [[kernel]] void mg_write_pub<float>(d
     mesh_sys_fence();
     if (atomic_fetch_add_explicit(done, 1u, memory_order_relaxed) == groups - 1u) {
       atomic_store_explicit(done, 0u, memory_order_relaxed);
-      ulong seq = ulong(cfg[2]) | (ulong(cfg[3]) << 32);
       if (direct_push) {
-        ((volatile coherent(system) device ulong*)db)[ulong(cfg[1])] = seq;
+        const uint cnt = cfg[1];
+        for (uint c_i = 0u; c_i < cnt; c_i++) {
+          const ulong tok = ulong(cfg[6u + c_i * 3u]) | (ulong(cfg[7u + c_i * 3u]) << 32);
+          ((volatile coherent(system) device ulong*)db)[ulong(cfg[5u + c_i * 3u])] = tok;
+        }
         mesh_sys_fence();
       } else {
+        ulong seq = ulong(cfg[2]) | (ulong(cfg[3]) << 32);
         mesh_ring_pub(db, cfg[1], seq);
       }
     }
@@ -2956,8 +2976,18 @@ inline void group_arrive_db(device ulong* db, device atomic_uint* done, constant
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (last && i == 0) {
     atomic_store_explicit(done, 0u, memory_order_relaxed);
-    ulong seq = ulong(pub_cfg[1]) | (ulong(pub_cfg[2]) << 32);
-    mesh_ring_pub(db, pub_cfg[0], seq);
+    if (pub_cfg[3] == 0x8000u) {
+      const uint cnt = pub_cfg[0];
+      mesh_sys_fence();
+      for (uint c_i = 0u; c_i < cnt; c_i++) {
+        const ulong tok = ulong(pub_cfg[5u + c_i * 3u]) | (ulong(pub_cfg[6u + c_i * 3u]) << 32);
+        ((volatile coherent(system) device ulong*)db)[ulong(pub_cfg[4u + c_i * 3u])] = tok;
+      }
+      mesh_sys_fence();
+    } else {
+      ulong seq = ulong(pub_cfg[1]) | (ulong(pub_cfg[2]) << 32);
+      mesh_ring_pub(db, pub_cfg[0], seq);
+    }
   }
 }
 
@@ -3191,7 +3221,7 @@ template <typename T, int UM, int UN, int SM, int SN, int KS>
     }
   }
   threadgroup bool last;
-  if (wmode < 3u) group_arrive_db(db, done, pub_cfg, tgpg.x, i, last, true);
+  if (wmode < 3u || wmode == 0x8000u) group_arrive_db(db, done, pub_cfg, tgpg.x, i, last, true);
 }
 
 #define WIDE(NV, KL) template [[host_name("gemm_rows_wide_" #NV "_" #KL)]] [[kernel]] void gemm_rows_wide<bfloat, NV, KL>(const device bfloat*, const device bfloat*, device bfloat*, constant int*, uint3, uint3, uint, uint);
@@ -4116,7 +4146,11 @@ struct mesh_graph {
   id<MTLBuffer> gpu_ring_buf = nil;
   NSUInteger gpu_ring_bias = 0;
   uint32_t gpu_ring_slots = 0;
+  uint32_t gpu_ring_u64_off = 0;
+  uint32_t direct_port_u64_off[8] = {};
+  uint32_t direct_num_ports = 0;
   uint64_t gpu_ring_prod = 0;
+  uint64_t direct_port_prod[8] = {};
   std::vector<uint32_t> static_desc_pages;
   std::vector<uint32_t> static_pinned_pages;
   id<MTLBuffer> counter_buf = nil; // [0..4095]: pub_done, [4096..8191]: ret_done, [8192..16383]: moe_route_done
@@ -5018,13 +5052,48 @@ static inline id<MTLBuffer> crossing_send_buf(const mesh_graph *g, const Crossin
   return g->arena_buf;
 }
 
-static inline void encode_gpu_direct_push(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
-                                          uint32_t rslot, uint64_t tok) {
-  const uint64_t args[2] = {rslot, tok};
-  [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_gpu_direct_push")];
+struct DirectPushBatch {
+  uint32_t count = 0;
+  uint32_t off[9] = {};
+  uint64_t tok[9] = {};
+};
+
+static inline DirectPushBatch build_direct_push_batch(mesh_graph *g, const CrossingSlot &c, uint32_t g_slot, uint16_t ep) {
+  DirectPushBatch b{};
+  const uint32_t mask = g->gpu_ring_slots - 1u;
+  const uint32_t np = std::min<uint32_t>(g->direct_num_ports, 8u);
+  for (uint32_t p = 0; p < np; ++p) {
+    const uint32_t dp = c.direct_port_heads[g_slot][p];
+    if (dp == MESH_PAGE_NONE) continue;
+    const uint32_t rslot = static_cast<uint32_t>((g->direct_port_prod[p]++) & mask);
+    b.off[b.count] = g->direct_port_u64_off[p] + rslot;
+    b.tok[b.count] = (static_cast<uint64_t>(ep) << 32) | static_cast<uint64_t>(dp + 1u);
+    b.count++;
+  }
+  const uint32_t tq = c.direct_tail_head[g_slot];
+  if (tq != MESH_PAGE_NONE && b.count < 9u) {
+    const uint32_t rslot = static_cast<uint32_t>((g->gpu_ring_prod++) & mask);
+    b.off[b.count] = g->gpu_ring_u64_off + rslot;
+    b.tok[b.count] = (static_cast<uint64_t>(ep) << 32) | static_cast<uint64_t>(tq + 1u);
+    b.count++;
+  }
+  return b;
+}
+
+static inline void encode_gpu_direct_push_batch(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
+                                                const DirectPushBatch &b) {
+  if (b.count == 0u) return;
+  uint32_t cfg[1 + 9 * 3] = {};
+  cfg[0] = b.count;
+  for (uint32_t k = 0; k < b.count; ++k) {
+    cfg[1u + k * 3u] = b.off[k];
+    cfg[2u + k * 3u] = static_cast<uint32_t>(b.tok[k]);
+    cfg[3u + k * 3u] = static_cast<uint32_t>(b.tok[k] >> 32);
+  }
+  [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_gpu_direct_push_multi")];
   [enc setBuffer:g->gpu_ring_buf offset:g->gpu_ring_bias atIndex:0];
-  [enc setBytes:args length:sizeof(args) atIndex:1];
-  [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+  [enc setBytes:cfg length:sizeof(uint32_t) * (1u + b.count * 3u) atIndex:1];
+  [enc dispatchThreads:MTLSizeMake(b.count, 1, 1) threadsPerThreadgroup:MTLSizeMake(b.count, 1, 1)];
 }
 
 static inline void emit_buf_barrier(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> b) {
@@ -5052,11 +5121,9 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
                                   ? buf_mesh0_page_at(g, by.mtl, by.off, uint64_t(M) * N * (op.dtype == MG_DTYPE_F32 ? 4u : 2u))
                                   : MESH_PAGE_NONE;
 
-  uint32_t direct_rslot = 0;
-  uint64_t direct_tok = 0;
+  DirectPushBatch direct_batch{};
   const bool use_direct_ring = do_pub && !is_packed && (zc_by_page != MESH_PAGE_NONE) &&
                                g->gpu_ring_id >= 0 && c->direct_gpu_ring &&
-                               c->static_desc_head[g_slot] != MESH_PAGE_NONE &&
                                c->static_src_page[g_slot] == zc_by_page;
 
   if (do_pub && !is_packed) {
@@ -5064,8 +5131,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       const uint16_t ep = crossing_epoch(g, op.u[3]);
       c->active_db_slot = 0xffffffffu;
       c->active_db_seq = ep;
-      direct_rslot = static_cast<uint32_t>((g->gpu_ring_prod++) & (g->gpu_ring_slots - 1u));
-      direct_tok = (static_cast<uint64_t>(ep) << 32) | static_cast<uint64_t>(c->static_desc_head[g_slot] + 1u);
+      direct_batch = build_direct_push_batch(g, *c, g_slot, ep);
     } else {
       const uint32_t kind = (c->wire_mode == MG_WIRE_GATHER) ? DB_GATHER : DB_REDUCE;
       db_slot = alloc_db(g, kind, op.u[3], g_slot, c->pages_per_frame, c->last_page_bytes, c->red_op, seq, false, zc_by_page);
@@ -5111,7 +5177,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
                 threadsPerThreadgroup:MTLSizeMake(cands[ci].ntg, 1, 1)];
             if (do_pub && zc_by_page != MESH_PAGE_NONE) {
               if (concurrent) emit_buf_barrier(enc, by.mtl);
-              if (use_direct_ring) encode_gpu_direct_push(g, enc, direct_rslot, direct_tok);
+              if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
               else encode_doorbell_pub(g, enc, db_slot, seq);
             }
             return;
@@ -5155,7 +5221,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         [enc dispatchThreadgroups:MTLSizeMake(N / rows_per_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * l.sg, 1, 1)];
         if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
           if (concurrent) emit_buf_barrier(enc, by.mtl);
-          if (use_direct_ring) encode_gpu_direct_push(g, enc, direct_rslot, direct_tok);
+          if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
           else encode_doorbell_pub(g, enc, db_slot, seq);
         }
         return;
@@ -5187,7 +5253,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
           threadsPerThreadgroup:MTLSizeMake(32 * (kl / 8), 1, 1)];
       if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
         if (concurrent) emit_buf_barrier(enc, by.mtl);
-        if (use_direct_ring) encode_gpu_direct_push(g, enc, direct_rslot, direct_tok);
+        if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
         else encode_doorbell_pub(g, enc, db_slot, seq);
       }
       return;
@@ -5210,7 +5276,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         [enc dispatchThreadgroups:MTLSizeMake(tm * tn, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
           if (concurrent) emit_buf_barrier(enc, by.mtl);
-          if (use_direct_ring) encode_gpu_direct_push(g, enc, direct_rslot, direct_tok);
+          if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
           else encode_doorbell_pub(g, enc, db_slot, seq);
         }
         return;
@@ -5227,7 +5293,9 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         sm = (um == 2 && N > 64 && M > 64) ? std::min<int>(8, (static_cast<int>(M) + 31) / 32) : 1;
         ks = (sm == 1) ? 4 : 1 + 4 / sm;
       }
-      const std::string kn = std::string(inline_pub ? "gemm_publish_nax_" : "gemm_rows_nax_") +
+      const bool fused_direct_nax = (!inline_pub) && use_direct_ring && (M == 16 || (M >= 32 && M % 32 == 0));
+      const bool use_pub_nax = inline_pub || fused_direct_nax;
+      const std::string kn = std::string(use_pub_nax ? "gemm_publish_nax_" : "gemm_rows_nax_") +
                              std::to_string(um) + "_" + std::to_string(sm) + "_" + std::to_string(ks);
       id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, kn);
       const int tsm = 16 * um;
@@ -5241,7 +5309,21 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
       [enc setBuffer:by.mtl offset:by.off atIndex:3];
       [enc setBytes:params length:sizeof(params) atIndex:4];
-      if (inline_pub) {
+      if (fused_direct_nax) {
+        const NSUInteger d_off = static_cast<NSUInteger>(op.u[3] & 63u) * 64u;
+        uint32_t pcfg[4 + 9 * 3] = {};
+        pcfg[0] = direct_batch.count;
+        pcfg[3] = 0x8000u;
+        for (uint32_t k = 0; k < direct_batch.count; ++k) {
+          pcfg[4u + k * 3u] = direct_batch.off[k];
+          pcfg[5u + k * 3u] = static_cast<uint32_t>(direct_batch.tok[k]);
+          pcfg[6u + k * 3u] = static_cast<uint32_t>(direct_batch.tok[k] >> 32);
+        }
+        [enc setBuffer:by.mtl offset:by.off atIndex:5];
+        [enc setBuffer:g->gpu_ring_buf offset:g->gpu_ring_bias atIndex:6];
+        [enc setBuffer:g->counter_buf offset:d_off atIndex:7];
+        [enc setBytes:pcfg length:sizeof(uint32_t) * (4u + direct_batch.count * 3u) atIndex:8];
+      } else if (inline_pub) {
         [enc setBuffer:send_buf offset:send_off atIndex:5];
         [enc setBuffer:g->db_buf offset:0 atIndex:6];
         [enc setBuffer:g->counter_buf offset:done_off atIndex:7];
@@ -5249,9 +5331,9 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         [enc setBytes:pcfg length:sizeof(pcfg) atIndex:8];
       }
       [enc dispatchThreadgroups:MTLSizeMake(tm * tn, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * sm * ks, 1, 1)];
-      if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
+      if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE && !fused_direct_nax) {
         if (concurrent) emit_buf_barrier(enc, by.mtl);
-        if (use_direct_ring) encode_gpu_direct_push(g, enc, direct_rslot, direct_tok);
+        if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
         else encode_doorbell_pub(g, enc, db_slot, seq);
       }
       return;
@@ -5270,7 +5352,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
   if (do_pub && !is_packed) {
     if (concurrent) emit_buf_barrier(enc, by.mtl);
     if (zc_by_page != MESH_PAGE_NONE) {
-      if (use_direct_ring) encode_gpu_direct_push(g, enc, direct_rslot, direct_tok);
+      if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
       else encode_doorbell_pub(g, enc, db_slot, seq);
       return;
     }
@@ -5302,18 +5384,15 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
           ? zc_page
           : ((c.src_base_page != MESH_PAGE_NONE) ? (c.src_base_page + g_slot * c.pages_per_frame * c.tx_frames) : MESH_PAGE_NONE);
   const bool use_direct_ring = (g->gpu_ring_id >= 0) && c.direct_gpu_ring &&
-                               c.static_desc_head[g_slot] != MESH_PAGE_NONE &&
                                c.static_src_page[g_slot] == src_page_for_slot;
   uint32_t db_slot = 0;
   uint64_t seq = 0;
-  uint32_t direct_rslot = 0;
-  uint64_t direct_tok = 0;
+  DirectPushBatch direct_batch{};
   if (use_direct_ring) {
     const uint16_t ep = crossing_epoch(g, cid);
     c.active_db_slot = 0xffffffffu;
     c.active_db_seq = ep;
-    direct_rslot = static_cast<uint32_t>((g->gpu_ring_prod++) & (g->gpu_ring_slots - 1u));
-    direct_tok = (static_cast<uint64_t>(ep) << 32) | static_cast<uint64_t>(c.static_desc_head[g_slot] + 1u);
+    direct_batch = build_direct_push_batch(g, c, g_slot, ep);
   } else {
     db_slot = alloc_db(g, is_gather ? DB_GATHER : DB_REDUCE, cid, g_slot,
                        c.pages_per_frame, c.last_page_bytes, c.red_op, seq, false, zc_page);
@@ -5321,7 +5400,7 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
     c.active_db_seq = seq;
   }
   if (zc_page != MESH_PAGE_NONE) {
-    if (use_direct_ring) encode_gpu_direct_push(g, enc, direct_rslot, direct_tok);
+    if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
     else encode_doorbell_pub(g, enc, db_slot, seq);
     return;
   }
@@ -5330,9 +5409,6 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
   const NSUInteger done_off = static_cast<NSUInteger>(cid & 255u) * 64u;
   id<MTLBuffer> push_buf = use_direct_ring ? g->gpu_ring_buf : g->db_buf;
   const NSUInteger push_off = use_direct_ring ? g->gpu_ring_bias : 0;
-  const uint32_t push_slot = use_direct_ring ? direct_rslot : db_slot;
-  const uint64_t push_val = use_direct_ring ? direct_tok : seq;
-  const uint32_t direct_bit = use_direct_ring ? 0x8000u : 0u;
   if (packed_wire(c.wire_mode)) {
     const uint32_t n_blks = c.n_elems / 64u;
     const uint32_t n_pgs = c.pages_per_frame;
@@ -5341,9 +5417,22 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:send_buf offset:send_off atIndex:1];
     [enc setBuffer:push_buf offset:push_off atIndex:2];
     [enc setBuffer:g->counter_buf offset:done_off atIndex:3];
-    const uint32_t cfg[5] = {n_blks, push_slot, static_cast<uint32_t>(push_val), static_cast<uint32_t>(push_val >> 32),
-                             static_cast<uint32_t>(c.wire_mode) | direct_bit};
-    [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
+    if (use_direct_ring) {
+      uint32_t cfg[5 + 9 * 3] = {};
+      cfg[0] = n_blks;
+      cfg[1] = direct_batch.count;
+      cfg[4] = static_cast<uint32_t>(c.wire_mode) | 0x8000u;
+      for (uint32_t k = 0; k < direct_batch.count; ++k) {
+        cfg[5u + k * 3u] = direct_batch.off[k];
+        cfg[6u + k * 3u] = static_cast<uint32_t>(direct_batch.tok[k]);
+        cfg[7u + k * 3u] = static_cast<uint32_t>(direct_batch.tok[k] >> 32);
+      }
+      [enc setBytes:cfg length:sizeof(uint32_t) * (5u + direct_batch.count * 3u) atIndex:4];
+    } else {
+      const uint32_t cfg[5] = {n_blks, db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32),
+                               static_cast<uint32_t>(c.wire_mode)};
+      [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
+    }
     [enc dispatchThreadgroups:MTLSizeMake(n_pgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   } else {
     [enc setComputePipelineState:get_pso(g, g->lib_core, dtype == MG_DTYPE_F32 ? "mg_write_pub_f32" : "mg_write_pub_bf16")];
@@ -5351,9 +5440,22 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:send_buf offset:send_off atIndex:1];
     [enc setBuffer:push_buf offset:push_off atIndex:2];
     [enc setBuffer:g->counter_buf offset:done_off atIndex:3];
-    const uint32_t cfg[5] = {c.n_elems, push_slot, static_cast<uint32_t>(push_val), static_cast<uint32_t>(push_val >> 32),
-                             (widen ? 1u : 0u) | direct_bit};
-    [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
+    if (use_direct_ring) {
+      uint32_t cfg[5 + 9 * 3] = {};
+      cfg[0] = c.n_elems;
+      cfg[1] = direct_batch.count;
+      cfg[4] = (widen ? 1u : 0u) | 0x8000u;
+      for (uint32_t k = 0; k < direct_batch.count; ++k) {
+        cfg[5u + k * 3u] = direct_batch.off[k];
+        cfg[6u + k * 3u] = static_cast<uint32_t>(direct_batch.tok[k]);
+        cfg[7u + k * 3u] = static_cast<uint32_t>(direct_batch.tok[k] >> 32);
+      }
+      [enc setBytes:cfg length:sizeof(uint32_t) * (5u + direct_batch.count * 3u) atIndex:4];
+    } else {
+      const uint32_t cfg[5] = {c.n_elems, db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32),
+                               widen ? 1u : 0u};
+      [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
+    }
     const NSUInteger n4 = c.n_elems / 4u;
     [enc dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(n4, 256), 1, 1)];
   }
@@ -12563,20 +12665,23 @@ mesh_graph_t *mesh_graph_create(int world_size, int rank, const char *comm_id, i
       memset(g->db, 0, kDbRingSize * sizeof(Doorbell));
       const char *gd_env = getenv("MESH_GPU_DIRECT_RING");
       if (!gd_env || gd_env[0] != '0') {
-        void *gr_slots = nullptr;
-        uint32_t gr_num = 0;
-        if (mesh_gpu_ring_acquire(&g->ctx, &g->gpu_ring_id, &gr_slots, &gr_num) == 0 && gr_slots && gr_num > 0u) {
-          const uintptr_t r_addr = reinterpret_cast<uintptr_t>(gr_slots);
+        struct mesh_direct_ring_info dri{};
+        if (mesh_direct_ring_acquire(&g->ctx, &dri) == 0 && dri.base_ptr && dri.num_slots > 0u) {
+          const uintptr_t r_addr = reinterpret_cast<uintptr_t>(dri.base_ptr);
           const uintptr_t r_aln = r_addr & ~static_cast<uintptr_t>(16383u);
-          const size_t r_bytes = ((static_cast<size_t>(gr_num) * sizeof(uint64_t) + (r_addr - r_aln) + 16383u) & ~static_cast<size_t>(16383u));
+          const size_t r_bytes = ((dri.map_bytes + (r_addr - r_aln) + 16383u) & ~static_cast<size_t>(16383u));
+          g->gpu_ring_id = dri.ring_id;
           g->gpu_ring_bias = static_cast<NSUInteger>(r_addr - r_aln);
-          g->gpu_ring_slots = gr_num;
+          g->gpu_ring_slots = dri.num_slots;
+          g->gpu_ring_u64_off = dri.gpu_ring_u64_off;
+          g->direct_num_ports = dri.num_ports;
+          for (uint32_t p = 0; p < 8u; ++p) g->direct_port_u64_off[p] = dri.port_u64_off[p];
           g->gpu_ring_buf = [g->dev newBufferWithBytesNoCopy:reinterpret_cast<void *>(r_aln)
                                                      length:r_bytes
                                                     options:MTLResourceStorageModeShared
                                                 deallocator:nil];
           if (!g->gpu_ring_buf) {
-            mesh_gpu_ring_release(&g->ctx, g->gpu_ring_id, 0u);
+            mesh_direct_ring_release(&g->ctx, g->gpu_ring_id, 0u, g->direct_port_prod, g->direct_num_ports);
             g->gpu_ring_id = -1;
           }
         }
@@ -13613,17 +13718,22 @@ int mesh_graph_compile(mesh_graph_t *g) {
               }
             }
             if (xfers.empty()) { all_ok = false; break; }
-            const uint32_t max_d = static_cast<uint32_t>((xfers.size() + 239u) / 240u) + 2u;
+            const uint32_t max_d = static_cast<uint32_t>((xfers.size() + 239u) / 240u) * 2u + 32u;
             std::vector<uint32_t> dpages(max_d, MESH_PAGE_NONE);
             uint32_t nd = 0;
-            const uint32_t head_q = mesh_static_desc_build(&g->ctx, xfers.data(), static_cast<uint32_t>(xfers.size()),
-                                                           dpages.data(), max_d, &nd);
-            if (head_q == MESH_PAGE_NONE || nd == 0u) { all_ok = false; break; }
+            uint32_t pheads[8];
+            for (uint32_t p = 0; p < 8u; ++p) pheads[p] = MESH_PAGE_NONE;
+            uint32_t thead = MESH_PAGE_NONE;
+            const int rc_d = mesh_static_direct_build(&g->ctx, xfers.data(), static_cast<uint32_t>(xfers.size()),
+                                                      pheads, g->direct_num_ports, &thead,
+                                                      dpages.data(), max_d, &nd);
+            if (rc_d != 0 || nd == 0u) { all_ok = false; break; }
             for (uint32_t k = 0; k < nd; ++k) g->static_desc_pages.push_back(dpages[k]);
             for (const auto &x : xfers) {
               if (pinned_set.insert(x.src_page).second) g->static_pinned_pages.push_back(x.src_page);
             }
-            c.static_desc_head[g_slot] = head_q;
+            for (uint32_t p = 0; p < 8u; ++p) c.direct_port_heads[g_slot][p] = pheads[p];
+            c.direct_tail_head[g_slot] = thead;
             c.static_src_page[g_slot] = src0;
           }
           c.direct_gpu_ring = all_ok;
@@ -14165,7 +14275,7 @@ void mesh_graph_destroy(mesh_graph_t *g) {
     }
     if (g->attached) {
       if (g->gpu_ring_id >= 0) {
-        mesh_gpu_ring_release(&g->ctx, g->gpu_ring_id, g->gpu_ring_prod);
+        mesh_direct_ring_release(&g->ctx, g->gpu_ring_id, g->gpu_ring_prod, g->direct_port_prod, g->direct_num_ports);
         g->gpu_ring_id = -1;
         g->gpu_ring_buf = nil;
       }
