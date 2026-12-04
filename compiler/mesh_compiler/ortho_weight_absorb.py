@@ -26,6 +26,7 @@ from typing import Any, Mapping, Sequence
 
 import torch
 
+from .basis_gauge_types import check_tile_transfer_edge
 from .bisim_rewrites import (
     HadamardLayerDecision,
     HadamardResidualIsland,
@@ -469,25 +470,25 @@ def pass_optimize_hadamard_islands(
             ortho_probe, mk, block_scalar_gain=block_scalar_gain
         )
         if homomorphic:
-            rewritten_edges.append(
-                replace(
-                    edge,
-                    src_basis="had64",
-                    dst_basis="had64",
-                    skip_encode_fwht=True,
-                    skip_decode_fwht=True,
-                )
+            new_edge = replace(
+                edge,
+                src_basis="had64",
+                dst_basis="had64",
+                skip_encode_fwht=True,
+                skip_decode_fwht=True,
             )
+            check_tile_transfer_edge(new_edge)
+            rewritten_edges.append(new_edge)
             rewritten_ids.append(edge.edge_id)
         else:
-            rewritten_edges.append(
-                replace(
-                    edge,
-                    dst_basis="identity",
-                    skip_encode_fwht=False,
-                    skip_decode_fwht=False,
-                )
+            new_edge = replace(
+                edge,
+                dst_basis="identity",
+                skip_encode_fwht=False,
+                skip_decode_fwht=False,
             )
+            check_tile_transfer_edge(new_edge)
+            rewritten_edges.append(new_edge)
             refused_ids.append(edge.edge_id)
             refusal_reasons.append(
                 (
@@ -1080,13 +1081,13 @@ def pass_absorb_diagonal_gauge(
             edge, strictly_positive=strictly_positive
         )
         if commutes:
-            annotated_edges.append(
-                replace(
-                    edge,
-                    src_basis="diag_gauge",
-                    dst_basis="diag_gauge",
-                )
+            new_edge = replace(
+                edge,
+                src_basis="diag_gauge",
+                dst_basis="diag_gauge",
             )
+            check_tile_transfer_edge(new_edge, gauge_positive=strictly_positive)
+            annotated_edges.append(new_edge)
             commuting_ids.append(edge.edge_id)
             witnesses.append(
                 EquivalenceWitness(
@@ -1097,12 +1098,12 @@ def pass_absorb_diagonal_gauge(
                 )
             )
         else:
-            annotated_edges.append(
-                replace(
-                    edge,
-                    dst_basis="identity",
-                )
+            new_edge = replace(
+                edge,
+                dst_basis="identity",
             )
+            check_tile_transfer_edge(new_edge, gauge_positive=strictly_positive)
+            annotated_edges.append(new_edge)
             refused_ids.append(edge.edge_id)
             refusal_reasons.append((edge.edge_id, reason))
 

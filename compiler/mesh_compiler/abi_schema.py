@@ -1145,20 +1145,20 @@ def render_metal_tile_abi_check_h() -> str:
         "// Lockstep SM120 <-> Metal 4 wire-codec, index-mode, monoid, and flag parity",
     ]
 
-    for m in (TileWireCodec.BF16, TileWireCodec.HAD8, TileWireCodec.HAD6_PK):
+    for codec_m in (TileWireCodec.BF16, TileWireCodec.HAD8, TileWireCodec.HAD6_PK):
         lines.append(
-            f'MG_ABI_STATIC_ASSERT(MG_TILE_CODEC_{m.name} == {int(m)}u, '
-            f'"MG_TILE_CODEC_{m.name} drifted from abi_schema.py");'
+            f'MG_ABI_STATIC_ASSERT(MG_TILE_CODEC_{codec_m.name} == {int(codec_m)}u, '
+            f'"MG_TILE_CODEC_{codec_m.name} drifted from abi_schema.py");'
         )
-    for m in TileIndexMode:
+    for idx_m in TileIndexMode:
         lines.append(
-            f'MG_ABI_STATIC_ASSERT(MG_TILE_IDX_{m.name} == {int(m)}u, '
-            f'"MG_TILE_IDX_{m.name} drifted from abi_schema.py");'
+            f'MG_ABI_STATIC_ASSERT(MG_TILE_IDX_{idx_m.name} == {int(idx_m)}u, '
+            f'"MG_TILE_IDX_{idx_m.name} drifted from abi_schema.py");'
         )
-    for m in TileMonoidOp:
+    for mon_m in TileMonoidOp:
         lines.append(
-            f'MG_ABI_STATIC_ASSERT(MG_TILE_MONOID_{m.name} == {int(m)}u, '
-            f'"MG_TILE_MONOID_{m.name} drifted from abi_schema.py");'
+            f'MG_ABI_STATIC_ASSERT(MG_TILE_MONOID_{mon_m.name} == {int(mon_m)}u, '
+            f'"MG_TILE_MONOID_{mon_m.name} drifted from abi_schema.py");'
         )
     for flag_name in (
         "LSE_BASE_E",

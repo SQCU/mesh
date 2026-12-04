@@ -648,12 +648,12 @@ class _LowerBuilder:
                     stratum=pfx.rstrip("_"),
                 )
             )
-            lut_buf: str | None = None
+            atom_lut_buf: str | None = None
             if spec["needs_lut"]:
-                lut_buf = f"{pfx}lut"
+                atom_lut_buf = f"{pfx}lut"
                 self.add_input(
                     BufferSpec(
-                        name=lut_buf,
+                        name=atom_lut_buf,
                         dtype="f32",
                         role="lut",
                         block_bytes=64,
@@ -665,17 +665,17 @@ class _LowerBuilder:
                     out=dq_v,
                     src=raw_v,
                     atom_kind=spec["atom_kind"],
-                    lut_buf=lut_buf,
+                    lut_buf=atom_lut_buf,
                     bias=spec["bias"],
                 )
             )
             cur = dq_v
             if spec["scale_fmt"] != "none" or spec["global_scale_mode"] != "none":
-                scale_buf = f"{pfx}scale" if spec["scale_fmt"] != "none" else None
-                if scale_buf is not None:
+                atom_scale_buf: str | None = f"{pfx}scale" if spec["scale_fmt"] != "none" else None
+                if atom_scale_buf is not None:
                     self.add_input(
                         BufferSpec(
-                            name=scale_buf,
+                            name=atom_scale_buf,
                             dtype=spec["scale_dtype"],
                             role="scale",
                             block_bytes=spec["scale_block_bytes"],
@@ -697,7 +697,7 @@ class _LowerBuilder:
                     ScaleApplyOp(
                         out=sc_v,
                         src=cur,
-                        scale_buf=scale_buf,
+                        scale_buf=atom_scale_buf,
                         scale_fmt=spec["scale_fmt"],
                         block_size=spec["scale_block_size"],
                         row_scale_buf=gscale_buf,
@@ -962,12 +962,12 @@ class _LowerBuilder:
                     read_only=False,
                 )
             )
-            scale_buf: str | None = None
+            enc_scale_buf: str | None = None
             if spec["scale_fmt"] != "none":
-                scale_buf = f"{pfx}scale"
+                enc_scale_buf = f"{pfx}scale"
                 self.add_output(
                     BufferSpec(
-                        name=scale_buf,
+                        name=enc_scale_buf,
                         dtype=spec["scale_dtype"],
                         role="scale",
                         block_bytes=spec["scale_block_bytes"],
@@ -992,7 +992,7 @@ class _LowerBuilder:
                     out=q_out,
                     src=src,
                     out_buf=out_buf,
-                    scale_buf=scale_buf,
+                    scale_buf=enc_scale_buf,
                     atom_kind=spec["atom_kind"],
                     scale_fmt=spec["scale_fmt"],
                     bitwidth=spec["bitwidth"],
@@ -1049,6 +1049,7 @@ def lower_codec_expr(
         raise ValueError(f"direction must be 'decode' or 'encode', got {direction!r}")
     dir_lit: Literal["decode", "encode"] = "decode" if direction == "decode" else "encode"
     builder = _LowerBuilder(direction=dir_lit, skip_fwht=skip_fwht)
+    outputs: tuple[BufferSpec, ...]
     if dir_lit == "decode":
         res = builder.lower_decode(expr)
         outputs = (
@@ -3024,18 +3025,18 @@ def emit_codec_ptx(
             elif op.op == "add":
                 pairs: list[tuple[str, str]] = []
                 if op.stratum_ranges and len(op.stratum_ranges) == len(op.sources):
-                    for src_name, (lo, hi) in zip(op.sources, op.stratum_ranges):
+                    for src_name, (r_lo, r_hi) in zip(op.sources, op.stratum_ranges):
                         sa, sb = ssa[src_name]
                         pge0, plt0, pin0 = reg.alloc("pred"), reg.alloc("pred"), reg.alloc("pred")
                         pge1, plt1, pin1 = reg.alloc("pred"), reg.alloc("pred"), reg.alloc("pred")
                         m0, m1 = reg.alloc("f32"), reg.alloc("f32")
                         body.extend([
-                            f"    setp.ge.u32 {pge0}, {r_lane2}, {lo};",
-                            f"    setp.lt.u32 {plt0}, {r_lane2}, {hi};",
+                            f"    setp.ge.u32 {pge0}, {r_lane2}, {r_lo};",
+                            f"    setp.lt.u32 {plt0}, {r_lane2}, {r_hi};",
                             f"    and.pred {pin0}, {pge0}, {plt0};",
                             f"    selp.f32 {m0}, {sa}, {_ptx_f32(0.0)}, {pin0};",
-                            f"    setp.ge.u32 {pge1}, {r_lane2_1}, {lo};",
-                            f"    setp.lt.u32 {plt1}, {r_lane2_1}, {hi};",
+                            f"    setp.ge.u32 {pge1}, {r_lane2_1}, {r_lo};",
+                            f"    setp.lt.u32 {plt1}, {r_lane2_1}, {r_hi};",
                             f"    and.pred {pin1}, {pge1}, {plt1};",
                             f"    selp.f32 {m1}, {sb}, {_ptx_f32(0.0)}, {pin1};",
                         ])

@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .basis_gauge_types import type_check_program
 from .codec_algebra import ATOM_FP4_E2M1, CodecExpr
 from .codec_micro_ir import (
     BufferSpec,
@@ -671,6 +672,7 @@ def lower_tc_gemm_to_sm120_cuda(
     )
 
     if prog is not None:
+        type_check_program(prog, skip_fwht=skip_fwht, weight_codec=weight_codec)
         c_node = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
         if c_node is None:
             raise ValueError(
@@ -1110,6 +1112,7 @@ def lower_tc_fp8_gemm_to_sm120_cuda(
         )
 
     if prog is not None:
+        type_check_program(prog)
         c_node = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
         if c_node is None:
             raise ValueError(
@@ -1527,6 +1530,8 @@ def lower_tc_fa_to_sm120_cuda(
         raise ValueError(f"bq must be 64 (4 warps x 16 Q-rows), got bq={bq}")
     if bkv not in (32, 64):
         raise ValueError(f"bkv must be in {{32, 64}}, got bkv={bkv}")
+    if prog is not None:
+        type_check_program(prog)
 
     # Extract IR attributes from TileMonoidProgram when provided; explicit kwargs override
     ir_hd = 64
@@ -3367,6 +3372,7 @@ def lower_tc_splitk_gemm_to_sm120_cuda(
         raise ValueError(f"stages must be in [2, 4], got stages={stages}")
 
     if prog is not None:
+        type_check_program(prog)
         if out_bf16 is None:
             o_atom = (
                 prog.epilogue.out_type.primary_atom
@@ -3741,6 +3747,8 @@ def lower_tc_splitkv_fa_to_sm120_cuda(
         raise ValueError(f"bq must be 64 (4 warps x 16 Q-rows), got bq={bq}")
     if bkv not in (32, 64):
         raise ValueError(f"bkv must be in {{32, 64}}, got bkv={bkv}")
+    if prog is not None:
+        type_check_program(prog)
 
     ir_hd = 64
     ir_causal = True
@@ -4461,6 +4469,8 @@ def lower_tc_multistratum_gemm_to_sm120_cuda(
         raise ValueError(f"stages must be in [2, 4], got stages={stages}")
     if int(k_bf16) < 0 or int(k_low) < 0:
         raise ValueError(f"k_bf16 and k_low must be >= 0, got k_bf16={k_bf16}, k_low={k_low}")
+    if prog is not None:
+        type_check_program(prog, skip_fwht=skip_fwht)
 
     low_is_fp8 = False
     low_micro: CodecMicroProgram | None = None
@@ -4483,6 +4493,7 @@ def lower_tc_multistratum_gemm_to_sm120_cuda(
         low_tag = f"codec{int(round(low_micro.effective_bpe * 100))}"
 
     if prog is not None:
+        type_check_program(prog)
         if out_bf16 is None:
             o_atom = (
                 prog.epilogue.out_type.primary_atom
@@ -5110,6 +5121,8 @@ def lower_tc_dual_view_fa_to_sm120_cuda(
     r_style = str(rope_style).strip().lower()
     if r_style not in ("neox", "interleaved"):
         raise ValueError(f"rope_style must be 'neox' or 'interleaved', got {rope_style!r}")
+    if prog is not None:
+        type_check_program(prog)
 
     ir_hd = 64
     ir_causal = True

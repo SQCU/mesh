@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from enum import Enum
 import math
 import threading
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -220,7 +221,7 @@ REGISTRY = {
 ALGEBRAIC_OPS = REGISTRY
 
 
-def op_for_aten(target, dtype: torch.dtype) -> int | None:
+def op_for_aten(target: Any, dtype: torch.dtype) -> int | None:
     aten = torch.ops.aten
     if target in (aten.add.Tensor, aten.sum.dim_IntList, aten.mm.default, aten.bmm.default, aten.addmm.default):
         if dtype == torch.float32:
@@ -304,7 +305,7 @@ def apply_affine_scan_reference(
     direction: str = "forward",
     inclusive: bool = True,
     return_all: bool = False,
-):
+) -> Any:
     """Exact reference for ``RED_AFFINE_SCAN_F32`` over scalar-gain or diagonal-gain ``(a, b)``.
 
     Supports both ``"forward"`` (left-to-right ``f_{N-1} o ... o f_0``) and ``"reverse"``
@@ -317,7 +318,7 @@ def apply_affine_scan_reference(
     if n == 0:
         raise ValueError("apply_affine_scan_reference requires at least one part")
 
-    def _identity_like(sample: Tensor | tuple[Tensor, Tensor]):
+    def _identity_like(sample: Tensor | tuple[Tensor, Tensor]) -> Tensor | tuple[Tensor, Tensor]:
         a0, b0, is_tup = _as_affine_pair(sample)
         id_a = torch.ones_like(a0)
         id_b = torch.zeros_like(b0)
@@ -510,7 +511,7 @@ def apply_matrix_scan_reference(
     direction: str = "forward",
     inclusive: bool = True,
     return_all: bool = False,
-):
+) -> tuple[Tensor, Tensor] | list[tuple[Tensor, Tensor]]:
     """Exact reference for ``RED_MATRIX_SCAN_F32`` over matrix transitions ``(A_i, B_i)``.
 
     Args:
@@ -577,39 +578,45 @@ def apply_matrix_scan_reference(
     return out
 
 
-def apply_reference(op: int, parts: list[Tensor | tuple[Tensor, Tensor]]):
+def apply_reference(op: int, parts: list[Tensor | tuple[Tensor, Tensor]]) -> Any:
     """Reference semantics of algebraic page morphism over ordered list of shard tensors."""
     if op == RED_AFFINE_SCAN_F32:
         return apply_affine_scan_reference(parts, direction="forward", return_all=False)
     if op == RED_MATRIX_SCAN_F32:
-        return apply_matrix_scan_reference(parts, direction="forward", return_all=False)
+        pair_parts: list[tuple[Tensor, Tensor]] = [p for p in parts if isinstance(p, tuple)]
+        if len(pair_parts) != len(parts):
+            raise TypeError("RED_MATRIX_SCAN_F32 expects list of (A, B) tensor tuples")
+        return apply_matrix_scan_reference(pair_parts, direction="forward", return_all=False)
     if len(parts) == 1:
         return parts[0]
+    tparts: list[Tensor] = [p for p in parts if isinstance(p, Tensor)]
+    if len(tparts) != len(parts):
+        raise TypeError(f"Algebraic op {op:#x} expects Tensor parts, got tuple element")
     if op in (RED_SUM_F32, RED_SUM_I32, RED_SUM_I64):
-        out = parts[0].clone()
-        for p in parts[1:]:
+        out = tparts[0].clone()
+        for p in tparts[1:]:
             out = out + p
         return out
     if op in (RED_SUM_F16, RED_SUM_BF16):
-        out = parts[0].to(torch.float32)
-        for p in parts[1:]:
-            out = (out + p.to(torch.float32)).to(parts[0].dtype).to(torch.float32)
-        return out.to(parts[0].dtype)
+        out = tparts[0].to(torch.float32)
+        for p in tparts[1:]:
+            out = (out + p.to(torch.float32)).to(tparts[0].dtype).to(torch.float32)
+        return out.to(tparts[0].dtype)
     if op in (RED_MAX_F32, RED_MAX_F16, RED_MAX_BF16):
-        out = parts[0].clone()
-        for p in parts[1:]:
+        out = tparts[0].clone()
+        for p in tparts[1:]:
             out = torch.maximum(out, p)
         return out
     if op in (RED_MIN_F32, RED_MIN_F16, RED_MIN_BF16):
-        out = parts[0].clone()
-        for p in parts[1:]:
+        out = tparts[0].clone()
+        for p in tparts[1:]:
             out = torch.minimum(out, p)
         return out
     if op == RED_ONLINE_SOFTMAX_F32:
         # Last dim is 128 floats (or general >=2 when ndim >= 2): [m, l, o_0..]
-        row_w = parts[0].shape[-1] if (parts[0].ndim >= 2 and parts[0].shape[-1] >= 2) else 128
-        acc = parts[0].reshape(-1, row_w).clone()
-        for p in parts[1:]:
+        row_w = tparts[0].shape[-1] if (tparts[0].ndim >= 2 and tparts[0].shape[-1] >= 2) else 128
+        acc = tparts[0].reshape(-1, row_w).clone()
+        for p in tparts[1:]:
             b = p.reshape(-1, row_w)
             m = torch.maximum(acc[:, 0:1], b[:, 0:1])
             finite = torch.isfinite(m)
@@ -625,12 +632,12 @@ def apply_reference(op: int, parts: list[Tensor | tuple[Tensor, Tensor]]):
             )
             acc[:, 0:1] = m
             acc[:, 1:] = acc[:, 1:] * ea + b[:, 1:] * eb
-        return acc.reshape_as(parts[0])
+        return acc.reshape_as(tparts[0])
     if op == RED_WELFORD_F32:
         # Chan's parallel Welford monoid: last dim is 3 floats [count, mean, m2]
-        orig_dtype = parts[0].dtype
-        acc = parts[0].reshape(-1, 3).to(torch.float64).clone()
-        for p in parts[1:]:
+        orig_dtype = tparts[0].dtype
+        acc = tparts[0].reshape(-1, 3).to(torch.float64).clone()
+        for p in tparts[1:]:
             b = p.reshape(-1, 3).to(torch.float64)
             n_a, mu_a, m2_a = acc[:, 0], acc[:, 1], acc[:, 2]
             n_b, mu_b, m2_b = b[:, 0], b[:, 1], b[:, 2]
@@ -660,12 +667,12 @@ def apply_reference(op: int, parts: list[Tensor | tuple[Tensor, Tensor]]):
                 ),
             )
             acc = torch.stack((n, mu, m2), dim=-1)
-        return acc.to(orig_dtype).reshape_as(parts[0])
+        return acc.to(orig_dtype).reshape_as(tparts[0])
     if op == RED_ONLINE_LSE_F32:
         # Online log-sum-exp monoid: last dim is 2 floats [max, sum_exp]
-        orig_dtype = parts[0].dtype
-        acc = parts[0].reshape(-1, 2).to(torch.float64).clone()
-        for p in parts[1:]:
+        orig_dtype = tparts[0].dtype
+        acc = tparts[0].reshape(-1, 2).to(torch.float64).clone()
+        for p in tparts[1:]:
             b = p.reshape(-1, 2).to(torch.float64)
             m_a, l_a = acc[:, 0], acc[:, 1]
             m_b, l_b = b[:, 0], b[:, 1]
@@ -683,12 +690,12 @@ def apply_reference(op: int, parts: list[Tensor | tuple[Tensor, Tensor]]):
             )
             l = l_a * ea + l_b * eb
             acc = torch.stack((m, l), dim=-1)
-        return acc.to(orig_dtype).reshape_as(parts[0])
+        return acc.to(orig_dtype).reshape_as(tparts[0])
     if op == RED_GUMBEL_MAX_F32:
         # Split Boltzmann / Gumbel-max sampling monoid: last dim is 3 floats [key_max, win_id, lse]
-        orig_dtype = parts[0].dtype
-        acc = parts[0].reshape(-1, 3).to(torch.float64).clone()
-        for p in parts[1:]:
+        orig_dtype = tparts[0].dtype
+        acc = tparts[0].reshape(-1, 3).to(torch.float64).clone()
+        for p in tparts[1:]:
             b = p.reshape(-1, 3).to(torch.float64)
             k_a, w_a, lse_a = acc[:, 0], acc[:, 1], acc[:, 2]
             k_b, w_b, lse_b = b[:, 0], b[:, 1], b[:, 2]
@@ -700,7 +707,7 @@ def apply_reference(op: int, parts: list[Tensor | tuple[Tensor, Tensor]]):
             w_out = torch.where(take_b, w_b, w_a)
             lse_out = torch.logaddexp(lse_a, lse_b)
             acc = torch.stack((k_out, w_out, lse_out), dim=-1)
-        return acc.to(orig_dtype).reshape_as(parts[0])
+        return acc.to(orig_dtype).reshape_as(tparts[0])
     raise ValueError(f"unsupported algebraic op {op:#x}")
 
 
@@ -740,15 +747,15 @@ REDUCE_SEND = torch.ops.mesh_algebra.reduce_send.default
 REDUCE_RECV = torch.ops.mesh_algebra.reduce_recv.default
 
 
-def is_reduce_send(node) -> bool:
+def is_reduce_send(node: Any) -> bool:
     return getattr(node, "target", None) is REDUCE_SEND
 
 
-def is_reduce_recv(node) -> bool:
+def is_reduce_recv(node: Any) -> bool:
     return getattr(node, "target", None) is REDUCE_RECV
 
 
-def reduce_group_of(node):
+def reduce_group_of(node: Any) -> Any:
     if is_reduce_send(node):
         return node.args[1]
     return node.args[0] if is_reduce_recv(node) else None

@@ -23,6 +23,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import struct
 
+from .basis_gauge_types import type_check_codec_micro_program
 from .codec_algebra import CodecExpr
 from .codec_micro_ir import (
     BufferSpec,
@@ -3466,6 +3467,7 @@ def lower_codec_micro_ir_to_vreg(
         raise ValueError(
             f"lower_codec_micro_ir_to_vreg requires direction='decode', got {micro.direction!r}"
         )
+    type_check_codec_micro_program(micro)
 
     u_desc = prog.ensure_global_desc()
     if v_lane is None:

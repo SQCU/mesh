@@ -32,8 +32,18 @@ import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Sequence, assert_never
 
+from .basis_gauge_types import (
+    IndirectMode,
+    MonoidKind,
+    ScanDirection,
+    parse_indirect_mode,
+    parse_monoid_kind,
+    parse_scan_direction,
+    parse_tile_monoid_metadata,
+    type_check_program,
+)
 from .codec_algebra import CodecExpr
 from .codec_micro_ir import (
     BufferSpec,
@@ -2971,8 +2981,15 @@ def lower_tile_monoid_to_sm120_cuda(
     spliced ``CodecMicroIR`` decode pipelines, and composed epilogue ops present
     in ``prog`` + ``epilogue_ops`` appear in the output.
     """
+    type_check_program(
+        prog,
+        skip_fwht=skip_fwht,
+        weight_codec=weight_codec,
+        kv_codec=kv_codec,
+    )
     eff_eps = _collect_effective_epilogues(prog, epilogue_ops)
     mon_kind = str(prog.fold.monoid.combine_kind).lower()
+    mon_enum = parse_monoid_kind(mon_kind)
     tx_mode = _resolve_transfer_mode(prog, transfer_node)
 
     weight_micro = (
@@ -2987,11 +3004,12 @@ def lower_tile_monoid_to_sm120_cuda(
     )
 
     ep_sig = "_".join(op.kind for op in eff_eps) if eff_eps else "id"
-    _meta = dict(prog.metadata)
+    _meta = parse_tile_monoid_metadata(prog.metadata)
     _step_nd = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
     _st_pd = dict(_step_nd.params) if _step_nd is not None else {}
-    _dir = str(_st_pd.get("direction", _meta.get("scan_direction", _meta.get("direction", "forward")))).lower()
-    dir_sig = "_rev" if _dir == "reverse" else ""
+    _dir_raw = str(_st_pd.get("direction", _meta.get("scan_direction", _meta.get("direction", "forward"))))
+    _dir_enum = parse_scan_direction(_dir_raw)
+    dir_sig = "_rev" if _dir_enum == ScanDirection.REVERSE else ""
     ind = prog.indirect_domain
     ind_sig = f"_{ind.mode}_{ind.direction}" if ind is not None else ""
     codec_sig = ""
@@ -3004,42 +3022,49 @@ def lower_tile_monoid_to_sm120_cuda(
     )
 
     if ind is not None:
-        if ind.mode == "grouped_moe":
+        ind_mode = parse_indirect_mode(ind.mode)
+        if ind_mode == IndirectMode.GROUPED_MOE:
             return _emit_indirect_grouped_moe_kernel(
                 prog, eff_eps, kname, tx_mode, weight_micro=weight_micro
             )
-        if ind.mode == "paged_kv" and mon_kind == "online_softmax":
-            return _emit_indirect_paged_kv_kernel(
-                prog, eff_eps, kname, tx_mode, kv_micro=kv_micro
-            )
-        if ind.mode == "ragged_ep":
+        if ind_mode == IndirectMode.PAGED_KV:
+            if mon_enum == MonoidKind.C1_ONLINE_SOFTMAX:
+                return _emit_indirect_paged_kv_kernel(
+                    prog, eff_eps, kname, tx_mode, kv_micro=kv_micro
+                )
+        elif ind_mode == IndirectMode.RAGGED_EP:
             return _emit_indirect_ragged_ep_kernel(prog, eff_eps, kname, tx_mode)
+        else:
+            assert_never(ind_mode)
 
-    if mon_kind == "online_softmax":
+    if mon_enum == MonoidKind.C1_ONLINE_SOFTMAX:
         return _emit_c1_online_softmax_kernel(
             prog, eff_eps, kname, tx_mode, kv_micro=kv_micro
         )
-    if mon_kind == "welford":
+    if mon_enum == MonoidKind.C1_WELFORD:
         return _emit_c1_welford_kernel(prog, eff_eps, kname, tx_mode)
-    if mon_kind == "online_lse":
+    if mon_enum == MonoidKind.C1_ONLINE_LSE:
         return _emit_c1_online_lse_kernel(prog, eff_eps, kname, tx_mode)
-    if mon_kind == "affine_scan":
+    if mon_enum == MonoidKind.C2_AFFINE_SCAN:
         return _emit_c2_affine_scan_kernel(prog, eff_eps, kname, tx_mode)
-    if mon_kind == "matrix_scan":
+    if mon_enum == MonoidKind.C2_MATRIX_SCAN:
         return _emit_c2_matrix_scan_kernel(prog, eff_eps, kname, tx_mode)
-    if mon_kind in ("max", "min"):
-        return _emit_c0_row_reduce_kernel(prog, mon_kind, eff_eps, kname, tx_mode)
-    if mon_kind == "sum":
+    if mon_enum in (MonoidKind.C0_MAX, MonoidKind.C0_MIN):
+        return _emit_c0_row_reduce_kernel(
+            prog, "max" if mon_enum == MonoidKind.C0_MAX else "min", eff_eps, kname, tx_mode
+        )
+    if mon_enum == MonoidKind.C0_ADD:
         contract = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
         if contract is not None:
             return _emit_contract_c0_kernel(
                 prog, contract, eff_eps, kname, tx_mode, weight_micro=weight_micro
             )
         return _emit_c0_row_reduce_kernel(prog, "sum", eff_eps, kname, tx_mode)
-
-    raise ValueError(
-        f"Unsupported TileMonoidProgram monoid combine_kind={mon_kind!r} in program {prog.name!r}"
-    )
+    if mon_enum == MonoidKind.OVERWRITE:
+        raise ValueError(
+            f"Unsupported TileMonoidProgram monoid combine_kind={mon_kind!r} in program {prog.name!r}"
+        )
+    assert_never(mon_enum)
 
 
 # ---------------------------------------------------------------------------

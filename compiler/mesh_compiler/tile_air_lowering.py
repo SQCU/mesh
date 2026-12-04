@@ -37,6 +37,7 @@ from .air_emitter import (
 )
 from .air_target import AirCapability, resolve_air_capability
 from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL
+from .basis_gauge_types import type_check_program
 from .codec_algebra import CodecExpr
 from .codec_micro_ir import (
     BufferSpec,
@@ -7407,6 +7408,12 @@ def lower_tile_monoid_to_air(
         ``(ir_text, report)`` where ``ir_text`` is a complete AIR LLVM IR module ready for
         ``compile_air_metallib(ir_text, cap, validate=True)``.
     """
+    type_check_program(
+        prog,
+        skip_fwht=skip_fwht,
+        weight_codec=weight_codec,
+        kv_codec=kv_codec,
+    )
     resolved = cap or resolve_air_capability()
     if resolved is None:
         raise RuntimeError("No profiled Apple Silicon AirCapability available for current host")
@@ -7502,6 +7509,12 @@ def compile_tile_monoid_air_metallib(
     raw_reports: list[TileAirLoweringReport] = []
 
     for idx, prog in enumerate(programs):
+        type_check_program(
+            prog,
+            skip_fwht=skip_fwht,
+            weight_codec=w_codecs[idx],
+            kv_codec=k_codecs[idx],
+        )
         req_name = kernel_names[idx] if kernel_names is not None else None
         ep_expr = epilogues[idx] if epilogues is not None else None
         base_name = _sanitize_ident(req_name or f"air_tm_{prog.name}")

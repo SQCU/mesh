@@ -36,6 +36,25 @@ from .algebra import (
     REGISTRY as ALGEBRA_REGISTRY,
     AlgebraicOp,
 )
+from .basis_gauge_types import (
+    AlgebraicFrame,
+    BasisGaugeCheckReport,
+    BasisGaugeTypeError,
+    IndirectMode,
+    MonoidKind,
+    ScanDirection,
+    ScanGainMode,
+    TileMonoidMetadataDict,
+    TypedLinearWeight,
+    TypedTensor,
+    check_tile_transfer_edge,
+    parse_indirect_mode,
+    parse_monoid_kind,
+    parse_scan_direction,
+    parse_scan_gain_mode,
+    parse_tile_monoid_metadata,
+    type_check_program,
+)
 from .contract_ir import (
     ChunkedOnlineLSEContract,
     MixedTensorDomain,
@@ -1182,15 +1201,15 @@ def pass_cancel_ortho_basis_transfers(
             eff_d_basis = "identity"
 
         resolved_dst_basis[e.edge_id] = eff_d_basis
-        out.append(
-            replace(
-                e,
-                src_basis=s_basis,
-                dst_basis=eff_d_basis,
-                skip_encode_fwht=skip_enc,
-                skip_decode_fwht=skip_dec,
-            )
+        new_edge = replace(
+            e,
+            src_basis=s_basis,
+            dst_basis=eff_d_basis,
+            skip_encode_fwht=skip_enc,
+            skip_decode_fwht=skip_dec,
         )
+        check_tile_transfer_edge(new_edge)
+        out.append(new_edge)
     return tuple(out)
 
 
@@ -3574,14 +3593,14 @@ class RaggedExtent:
             raise ValueError(f"RaggedExtent.total_extent must be >= 0, got {self.total_extent}")
 
 
-_INDIRECT_DOMAIN_MODES = frozenset({"grouped_moe", "paged_kv", "ragged_ep"})
+_INDIRECT_DOMAIN_MODES = frozenset(m.value for m in IndirectMode)
 
 
 @dataclass(frozen=True)
 class IndirectTileDomain:
     """First-class ragged/indirect tile domain descriptor (grouped MoE, paged KV, ragged EP)."""
 
-    mode: str  # "grouped_moe" | "paged_kv" | "ragged_ep"
+    mode: str | IndirectMode  # IndirectMode: "grouped_moe" | "paged_kv" | "ragged_ep"
     group_count: int
     ragged_extent: RaggedExtent
     page_table_buf: str = ""
@@ -3595,9 +3614,10 @@ class IndirectTileDomain:
             raise ValueError(
                 f"IndirectTileDomain.mode must be one of {sorted(_INDIRECT_DOMAIN_MODES)}, got {self.mode!r}"
             )
+        resolved_mode = parse_indirect_mode(self.mode)
         if int(self.group_count) < 1:
             raise ValueError(f"IndirectTileDomain.group_count must be >= 1, got {self.group_count}")
-        if self.mode == "paged_kv" and int(self.page_size) < 1:
+        if resolved_mode == IndirectMode.PAGED_KV and int(self.page_size) < 1:
             raise ValueError(f"IndirectTileDomain(mode='paged_kv') requires page_size >= 1, got {self.page_size}")
 
 

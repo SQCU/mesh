@@ -37,6 +37,21 @@ import math
 from typing import Any
 
 from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, RED_SUM_F32
+from .basis_gauge_types import (
+    FWHT64_FRAME,
+    IDENTITY_BASIS_TYPE,
+    AlgebraicFrame,
+    BasisGaugeTypeError,
+    CollectiveAxisPayload,
+    DiagGauge,
+    DiagonalGaugePayload,
+    ENodePayload,
+    FoldMonoidPayload,
+    GenericENodePayload,
+    OrthoBasisPayload,
+    check_monoid_fold,
+    parse_enode_payload,
+)
 from .codec_algebra import (
     ATOM_FP4_E2M1,
     ATOM_FP8_E4M3,
@@ -535,9 +550,33 @@ def adjoint_op(op_name: str) -> str | None:
 
 
 def _payload_to_dict(payload: Any) -> dict[str, Any]:
-    """Safely convert an ENode payload (tuple-of-pairs, dict, or scalar/str) into a dict."""
+    """Safely convert an ENode payload (typed ENodePayload, tuple-of-pairs, dict, or str) into a dict."""
     if not payload:
         return {}
+    if isinstance(payload, FoldMonoidPayload):
+        return {
+            "monoid_kind": payload.monoid_kind.value,
+            "scan_gain_mode": payload.scan_gain_mode.value,
+            "block_scalar_gain": payload.block_scalar_gain,
+            "codec_expr": payload.codec_expr,
+            "positive": payload.positive,
+        }
+    if isinstance(payload, DiagonalGaugePayload):
+        return {
+            "scale_id": payload.scale_id,
+            "positive": payload.positive,
+            "folded_into_norm": payload.folded_into_norm,
+        }
+    if isinstance(payload, OrthoBasisPayload):
+        return {"basis": payload.basis, "group_size": payload.group_size}
+    if isinstance(payload, CollectiveAxisPayload):
+        return {
+            "axis": payload.axis,
+            "group_name": payload.group_name,
+            "wire_codec": payload.wire_codec,
+        }
+    if isinstance(payload, GenericENodePayload):
+        return {k: v for k, v in payload.items}
     if isinstance(payload, dict):
         return dict(payload)
     if isinstance(payload, (tuple, list)):
@@ -566,30 +605,27 @@ def _same_collective_group(
 
 
 def _fold_monoid_is_fwht_homomorphic(fold_nd: ENode) -> tuple[bool, str]:
-    """Check ``fold_monoid`` against ``codec_algebra.is_homomorphic_for_monoid``."""
+    """Check ``fold_monoid`` against phantom ``basis_gauge_types`` and ``codec_algebra``."""
     pdict = _payload_to_dict(fold_nd.payload)
-    monoid_kind = str(
+    raw_mk = str(
         pdict.get("monoid_kind", pdict.get("monoid", pdict.get("kind", "c0_add")))
     )
-    if "block_scalar_gain" in pdict:
-        block_scalar_gain = bool(pdict["block_scalar_gain"])
-    elif "scalar_gain" in pdict:
-        block_scalar_gain = bool(pdict["scalar_gain"])
-    elif str(
-        pdict.get("gain_kind", pdict.get("scan_gain_mode", ""))
-    ).strip().lower() in (
-        "diagonal",
-        "diag",
-        "per_channel",
-        "vector",
-        "matrix_wy",
-        "matrix",
-    ):
-        block_scalar_gain = False
-    else:
-        block_scalar_gain = True
+    typed = parse_enode_payload("fold_monoid", fold_nd.payload)
+    if not isinstance(typed, FoldMonoidPayload):
+        return False, raw_mk
 
-    raw_expr = pdict.get("codec_expr")
+    # 1. Phantom Basis x Gauge judgment (fail-closed on FWHT64 + C0_MAX/C0_MIN/C2_DIAG/C2_MATRIX)
+    try:
+        check_monoid_fold(
+            FWHT64_FRAME,
+            typed.monoid_kind,
+            gain_mode=typed.scan_gain_mode,
+        )
+    except BasisGaugeTypeError:
+        return False, raw_mk
+
+    # 2. Inner codec homomorphism check (e.g. OrthoWrap / WireCodecExpr)
+    raw_expr = typed.codec_expr
     if isinstance(raw_expr, (OrthoWrap, WireCodecExpr)):
         ortho_expr: CodecExpr = raw_expr
     elif raw_expr is not None:
@@ -597,9 +633,9 @@ def _fold_monoid_is_fwht_homomorphic(fold_nd: ENode) -> tuple[bool, str]:
     else:
         ortho_expr = OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16)
     ok = is_homomorphic_for_monoid(
-        ortho_expr, monoid_kind, block_scalar_gain=block_scalar_gain
+        ortho_expr, raw_mk, block_scalar_gain=typed.block_scalar_gain
     )
-    return ok, monoid_kind
+    return ok, raw_mk
 
 
 def _fold_monoid_is_diag_gauge_homomorphic(
@@ -619,16 +655,29 @@ def _fold_monoid_is_diag_gauge_homomorphic(
     monoid_kind = str(
         pdict.get("monoid_kind", pdict.get("monoid", pdict.get("kind", "c0_add")))
     ).strip().lower()
-    gain_mode = str(
-        pdict.get("gain_kind", pdict.get("scan_gain_mode", ""))
-    ).strip().lower()
-    if monoid_kind in ("c2_matrix_scan", "matrix_scan") or gain_mode in (
-        "matrix_wy",
-        "matrix",
-    ):
+    typed_fold = parse_enode_payload("fold_monoid", fold_nd.payload)
+    typed_gauge = parse_enode_payload("diag_gauge", gauge_payload)
+    if not isinstance(typed_fold, FoldMonoidPayload):
         return False, monoid_kind
-    positive = bool(gdict.get("positive", pdict.get("positive", True)))
-    if monoid_kind in ("c0_max", "max", "c0_min", "min") and not positive:
+    positive = (
+        bool(typed_gauge.positive)
+        if isinstance(typed_gauge, DiagonalGaugePayload) and ("positive" in gdict or isinstance(gauge_payload, DiagonalGaugePayload))
+        else bool(gdict.get("positive", pdict.get("positive", True)))
+    )
+    diag_frame = AlgebraicFrame(
+        basis=IDENTITY_BASIS_TYPE,
+        gauge=DiagGauge(
+            scale_id=typed_gauge.scale_id if isinstance(typed_gauge, DiagonalGaugePayload) else "default",
+            positive=positive,
+        ),
+    )
+    try:
+        check_monoid_fold(
+            diag_frame,
+            typed_fold.monoid_kind,
+            gain_mode=typed_fold.scan_gain_mode,
+        )
+    except BasisGaugeTypeError:
         return False, monoid_kind
     diag_probe = DiagonalGauge(ATOM_WIRE_BF16, alpha=0.5, folded_into_norm=True)
     ok = is_homomorphic_for_monoid(diag_probe, monoid_kind, block_scalar_gain=False)
@@ -639,7 +688,11 @@ def _fold_monoid_is_diag_gauge_homomorphic(
 class ENode:
     op: str
     children: tuple[int, ...] = ()
-    payload: tuple[tuple[str, object], ...] = ()
+    payload: tuple[tuple[str, object], ...] | ENodePayload = ()
+
+    def typed_payload(self) -> ENodePayload:
+        """Return the closed ``ENodePayload`` ADT view of ``self.payload``."""
+        return parse_enode_payload(self.op, self.payload)
 
 
 @dataclass(frozen=True)
