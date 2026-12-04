@@ -143,3 +143,9 @@ Every emitted plan MUST satisfy **all** of the following exact integer/graph con
   - **Live 2-Phase 1-Hop Acyclic `DIRECT_RING` vs Flat `DB_GATHER` on 4× M5 Ultra Studios (Exact Cross-Rank AllReduce):**
     - `TP4 M=256 lut2`: **2-phase 1-hop `DIRECT_RING` = `1.576 ms` (`197.0 µs/L`, `174.4 cluster dTOPS`, `max_rel_err = 0.00265`)** — beats flat `DB_GATHER` (`1.742 ms`, `217.8 µs/L`) by **`1.105×`** because both phases satisfy `wrs_per_port <= lane_wr_depth (64)`.
     - `TP4 M=1024 lut2`: flat multipath `DB_GATHER` = **`762.4 µs/L` (`180.3 dTOPS`, `err = 0.00367`)** beats 2-phase 1-hop (`1282.0 µs/L`, `err = 0.00367`) because Phase 1 `{1↔3}` funnels 8 MiB over a single 80 Gbps cable (`800 µs`) and exceeds `wrs_per_port <= 64` (`256 > 64`). Enforcing `wrs_per_port <= lane_wr_depth` on 1-hop links in `rdma/mesh-caps.h` + `hardware_model.py` (and keeping 1-hop link summaries strictly 1-hop in `rdma/mesh-gpu-ring.c`) eliminates the deadlock and lets the AOT cost model select the exact Pareto winner at each batch size.
+
+- **Buckets 1–6 Full LP/DP Closure Verification (`736ff41cf`):**
+  - **All 6 buckets integrated & built cleanly:** `make -C rdma graph` (0 errors, 0 warnings), strict `-Wall -Wextra -Werror` on `rdma/mesh-link.c` / `mesh-dataflow.c` / `mesh-call.c`, `bin/mesh-no-numpy-guard.py --check compiler/mesh_compiler rdma examples` → **0 violations**, `ir_oracle.run_ir_oracle()` → **`ok=True` across all 7 suites**.
+  - **Live 4× M5 Ultra Chordal Interval-Graph TX-Slab Coloring Proof (`L=8`, 16 crossings, `M=1024`, 2-phase TP4):**
+    - Previously failed `mesh_graph_compile` (`rc=-1`) attempting a linear `512 MiB` contiguous TX slab (`655,360` raw `/mesh0` pages).
+    - Now compiles and executes cleanly in **2 seconds** (`crossing_pages = 172,032` vs `raw_pages = 655,360`, **`3.81×` total `/mesh0` reduction, `16×` contiguous TX-slab compression: `512 MiB → 32 MiB`**).
