@@ -5226,11 +5226,12 @@ class PassPlanAirLowering:
                                     "nsg_per_row": 1,
                                 },
                             )
-                        return AirOpPlan(
-                            kernel=f"air_pmix_{rows_p}x{k_p}_h{k_bf}_q{qb}",
-                            grid=(rows_p, 1, 1), tg=(32, 1, 1), abi_tag=int(AirAbiTag.GENERIC_AIR),
-                            emitter_spec={"kind": "pack_mixed_stratum", "rows": rows_p, "K": k_p, "k_bf16": k_bf, "q_bits": qb},
-                        )
+                        if rows_p > 64 or k_p < 1024:
+                            return AirOpPlan(
+                                kernel=f"air_pmix_{rows_p}x{k_p}_h{k_bf}_q{qb}",
+                                grid=(rows_p, 1, 1), tg=(32, 1, 1), abi_tag=int(AirAbiTag.GENERIC_AIR),
+                                emitter_spec={"kind": "pack_mixed_stratum", "rows": rows_p, "K": k_p, "k_bf16": k_bf, "q_bits": qb},
+                            )
                     nsg_fpk = 8 if (rows_p <= 64 and k_p >= 1024) else 1
                     eps_tag = _hl.md5(f"{eps:.3e}".encode()).hexdigest()[:6] if _mode_k == "rmsnorm" else ""
                     kn = f"air_fpk_{_mode_k}_{pk}_{rows_p}x{k_p}_r{k_raw}_h{k_bf}_q{qb}_p{int(has_perm)}_w{int(has_w)}{int(w_is_f32)}_a{add_one}{act_k}_s{nsg_fpk}{eps_tag}"

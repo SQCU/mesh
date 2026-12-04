@@ -6334,7 +6334,7 @@ exit:
         K_main = (K // 32) * 32
         K_rem = K - K_main
         if K_main > 0:
-            if is_i8 and (K_main % 512) == 0:
+            if is_i8 and mt <= 2 and (K_main % 512) == 0:
                 v, v_sh, k_sh = 16, 4, 9
             elif (K_main % 256) == 0:
                 v, v_sh, k_sh = 8, 3, 8
