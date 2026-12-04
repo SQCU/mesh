@@ -2934,6 +2934,109 @@ def solve_dependent_flow_chunks(
     return best_c
 
 
+def solve_tp4_hierarchical_plan(
+    rows: int,
+    cols: int,
+    *,
+    wire_ratio: float,
+    is_packed_wire: bool,
+    fabric: InterconnectFabric,
+    participants: Sequence[Placement],
+    rank_perm: tuple[int, ...] | None = None,
+    hop_latency_us: float = 7.0,
+    peak_tops: float = 165.0,
+) -> tuple[bool, int, tuple[int, int, int, int]]:
+    """Cost-model solver deciding between flat Steiner TP4 streaming vs. 4-stage pipelined hierarchical TP4.
+
+    On asymmetric 4-node fabrics (e.g. 4-3-2-1-0 TB5 + Mini relay), 3-phase Reduce-Scatter ->
+    Cut-Exchange -> AllGather sends 0.5x cut traffic (vs 2.0x flat Steiner) while running
+    Phase 1/3 on intra-pair cables physically disjoint from Phase 2's cut cables.
+    Returns ``(use_hier, C_chunks, (p0a, p0b, p1a, p1b))`` where ``(p0a, p1a)`` and ``(p0b, p1b)``
+    are the oriented cut partners.
+    """
+    if len(participants) != 4:
+        return False, 1, (0, 1, 2, 3)
+    p_nodes = [int(p.node_id) for p in participants]
+    direct_bw: dict[tuple[int, int], float] = {}
+    all_nodes: set[int] = set()
+    for lk in fabric.links:
+        s, d = int(lk.src_node), int(lk.dst_node)
+        all_nodes.add(s)
+        all_nodes.add(d)
+        direct_bw[(s, d)] = direct_bw.get((s, d), 0.0) + float(lk.effective_bw_gbs("rdma"))
+    relays = sorted(nd for nd in all_nodes if nd not in set(p_nodes))
+
+    if rank_perm is not None and len(rank_perm) == 4 and len(set(rank_perm)) == 4:
+        p0a, p0b, p1a, p1b = (int(rank_perm[0]), int(rank_perm[1]), int(rank_perm[2]), int(rank_perm[3]))
+    else:
+        perm, _ = solve_fabric_rank_permutation(fabric, participants)
+        p0a, p0b, p1a, p1b = perm[0], perm[1], perm[2], perm[3]
+
+    def _dir(i: int, j: int) -> float:
+        return direct_bw.get((p_nodes[i], p_nodes[j]), 0.0)
+
+    def _cut_cap(i: int, j: int) -> float:
+        nu, nv = p_nodes[i], p_nodes[j]
+        cap = direct_bw.get((nu, nv), 0.0)
+        for rn in relays:
+            cap += min(direct_bw.get((nu, rn), 0.0), direct_bw.get((rn, nv), 0.0))
+        return cap
+
+    # Orient cut partners maximizing min(cut_cap(p0a, p1a), cut_cap(p0b, p1b))
+    ori_a = min(_cut_cap(p0a, p1a), _cut_cap(p0b, p1b)) * 1000.0 + _cut_cap(p0a, p1a) + _cut_cap(p0b, p1b)
+    ori_b = min(_cut_cap(p0a, p1b), _cut_cap(p0b, p1a)) * 1000.0 + _cut_cap(p0a, p1b) + _cut_cap(p0b, p1a)
+    if ori_b > ori_a:
+        p1a, p1b = p1b, p1a
+    oriented = (p0a, p0b, p1a, p1b)
+
+    intra_bw = min(_dir(p0a, p0b), _dir(p1a, p1b))
+    cut_pair_bw = min(_cut_cap(p0a, p1a), _cut_cap(p0b, p1b))
+    # Require genuine intra-pair advantage and minimum chunkable size (C >= 2 -> mh >= 128 rows)
+    if intra_bw <= cut_pair_bw or cut_pair_bw <= 0.0 or rows < 512 or is_packed_wire:
+        return False, 1, oriented
+
+    _, cut_bw_flat = solve_fabric_rank_permutation(fabric, participants)
+    cut_eff = solve_fabric_cut_efficiency(fabric, participants, (p0a, p0b, p1a, p1b))
+    flat_c = solve_dependent_flow_chunks(
+        rows, cols, world_size=4, wire_ratio=wire_ratio, is_packed_wire=is_packed_wire,
+        cut_bw_gbs=cut_bw_flat, cut_efficiency=cut_eff, hop_latency_us=hop_latency_us, peak_tops=peak_tops,
+    )
+    # Estimate flat makespan using the exact same two-queue model
+    mc_f = rows // flat_c
+    eff_f = 0.96 if mc_f >= 512 else (0.86 if mc_f >= 256 else (0.80 if mc_f >= 128 else 0.54))
+    g_f = max(22.0, (2.0 * mc_f * cols * cols / (peak_tops * eff_f * 1e12)) * 1e6) + max(3.5, (mc_f * cols * 3.0) / 650e3) + (4.5 if flat_c > 1 else 0.0)
+    n_f = (mc_f * cols * float(wire_ratio) * 2.0) / max(1.0, cut_bw_flat * cut_eff * 1e3) + hop_latency_us
+    flat_us = (g_f + n_f) if flat_c == 1 else (flat_c * max(g_f, n_f) + min(g_f, n_f))
+
+    # Evaluate 4-stage diagonal pipelined hierarchical TP4 over C in {2, 4}
+    best_h_c = 0
+    best_h_us = float("inf")
+    for cand_c in (2, 4):
+        if (rows % (cand_c * 2)) != 0:
+            continue
+        mc = rows // cand_c
+        mh = mc // 2
+        if mh < 64 or ((mh * cols * 2) % 4096) != 0 or ((mh * cols) % 64) != 0:
+            continue
+        eff_h = 0.96 if mc >= 512 else (0.86 if mc >= 256 else (0.80 if mc >= 128 else 0.54))
+        g_c = max(22.0, (2.0 * mc * cols * cols / (peak_tops * eff_h * 1e12)) * 1e6) + max(3.5, (mc * cols * 3.0) / 650e3) + 4.5
+        half_bytes = mh * cols * float(wire_ratio)
+        # Intra-pair (4x/3x TB5) and cut-partner (2x TB5 || 1x + Mini) are physically disjoint cables
+        p1_c = half_bytes / max(1.0, intra_bw * 0.88 * 1e3) + hop_latency_us + 8.0
+        p2_c = half_bytes / max(1.0, cut_pair_bw * 0.85 * 1e3) + hop_latency_us + 8.0
+        p3_c = p1_c
+        # P1(c+1) and P3(c-1) share intra-pair cables concurrently with P2(c) on disjoint cut cables
+        steady = max(g_c, p1_c + p3_c, p2_c)
+        hier_us = g_c + p1_c + (cand_c - 1) * steady + p2_c + p3_c
+        if hier_us < best_h_us:
+            best_h_us = hier_us
+            best_h_c = cand_c
+
+    if best_h_c >= 2 and best_h_us < flat_us * 0.96:
+        return True, best_h_c, oriented
+    return False, flat_c, oriented
+
+
 def solve_coflow_and_dependent_flows(
     flow_nodes: Sequence[CoflowNodeSpec],
     fabric: InterconnectFabric,
