@@ -13669,8 +13669,9 @@ int mesh_graph_compile(mesh_graph_t *g) {
           auto &c = g->crossings[ci];
           const bool zc_ok = (!c_needs_tx_slab[ci] && !c_zc_tx_conflict[ci] && c_zc_tx_page[ci] != MESH_PAGE_NONE && g->page_table_owns_mesh0);
           const bool slab_ok = (c_needs_tx_slab[ci] && c.src_base_page != MESH_PAGE_NONE);
+          const bool is_hier_phase = (c.peer_mask != 0u && static_cast<uint32_t>(__builtin_popcount(c.peer_mask)) < nr);
           if (!gather_wire(c.wire_mode) || c.ep_crossing || c.is_argmax || c.ep_reduce ||
-              c.prio > 0u || c.pacing_bulk8 > 0u || (c.peer_mask == 0u && c.pages_per_frame >= 2048u) ||
+              c.prio > 0u || c.pacing_bulk8 > 0u || (!is_hier_phase && c.pages_per_frame >= 2048u) ||
               (!zc_ok && !slab_ok)) continue;
           bool all_ok = true;
           const uint32_t ppf = c.pages_per_frame;
