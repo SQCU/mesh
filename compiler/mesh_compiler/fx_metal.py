@@ -4541,8 +4541,8 @@ def _lower_fx_to_ir_internal(
                 ops.append(IRNode(
                     MG_OP_CROSSING_SUM_NORM, yv.mg_dtype,
                     inputs=[prod_name, resolve(res_n), resolve(w1_n), resolve(w2_n)],
-                    outputs=[u3.name, w2_node.name],
-                    u=[0, M, N, int(published), wm_int, 0, 0, 0],
+                    outputs=[u3.name, w2_node.name, None],
+                    u=[0, M, N, int(published), 0, 0, 0, 0],
                     f=[eps1, 0.0, 0.0, 0.0],
                     attrs={"wire_mode": wm_int},
                     crossing_spec=crossing_spec,
@@ -4551,9 +4551,70 @@ def _lower_fx_to_ir_internal(
                 ops.append(IRNode(
                     MG_OP_CROSSING_SUM_NORM, yv.mg_dtype,
                     inputs=[prod_name, resolve(res_n), resolve(w1_n), None],
-                    outputs=[u3.name, None],
-                    u=[0, M, N, int(published), wm_int, 0, 0, 0],
+                    outputs=[u3.name, None, None],
+                    u=[0, M, N, int(published), 0, 0, 0, 0],
                     f=[eps1, 0.0, 0.0, 0.0],
+                    attrs={"wire_mode": wm_int},
+                    crossing_spec=crossing_spec,
+                ))
+        elif (
+            u2 is not None
+            and _is_op(u2, "aten::add")
+            and u1 not in output_nodes
+            and len(u2.args) >= 2
+            and isinstance(u2.args[0], fx.Node)
+            and isinstance(u2.args[1], fx.Node)
+        ):
+            # Pre-Norm Transformer boundary: h = res + all_reduce(x), optionally followed by normed = rmsnorm(h, w2)
+            a0, a1 = u2.args[0], u2.args[1]
+            res_n = a1 if a0 is u1 else a0
+            res_shape, res_dt = _node_shape_dtype(res_n)
+            res_flat_m = math.prod(res_shape[:-1]) if len(res_shape) >= 2 else (res_shape[0] if res_shape else 0)
+            res_flat_n = res_shape[-1] if res_shape else 0
+            if res_flat_m == M and res_flat_n == N and res_dt == yv.mg_dtype:
+                consumed.add(u2)
+                ensure_val(u2)
+                w2_node = None
+                w2_n = None
+                eps2 = 1e-6
+                for uu in list(u2.users):
+                    if uu in consumed:
+                        continue
+                    rn2 = _resolve_rms_norm_weight(uu)
+                    if rn2 is not None and rn2[1] is not None:
+                        w2_node = uu
+                        w2_n = rn2[1]
+                        eps2 = float(rn2[2])
+                        break
+                if w2_node is not None:
+                    consumed.add(w2_node)
+                    ensure_val(w2_node)
+                    ops.append(IRNode(
+                        MG_OP_CROSSING_SUM_NORM, yv.mg_dtype,
+                        inputs=[prod_name, resolve(res_n), None, resolve(w2_n)],
+                        outputs=[u2.name, w2_node.name, None],
+                        u=[0, M, N, int(published) | 4, 0, 0, 0, 0],
+                        f=[eps2, 0.0, 0.0, 0.0],
+                        attrs={"wire_mode": wm_int},
+                        crossing_spec=crossing_spec,
+                    ))
+                else:
+                    ops.append(IRNode(
+                        MG_OP_CROSSING_SUM_NORM, yv.mg_dtype,
+                        inputs=[prod_name, resolve(res_n), None, None],
+                        outputs=[u2.name, None, None],
+                        u=[0, M, N, int(published) | 4, 0, 0, 0, 0],
+                        f=[1e-6, 0.0, 0.0, 0.0],
+                        attrs={"wire_mode": wm_int},
+                        crossing_spec=crossing_spec,
+                    ))
+            else:
+                ensure_val(u1)
+                ops.append(IRNode(
+                    MG_OP_ALLREDUCE, yv.mg_dtype,
+                    inputs=[prod_name, None, None, None],
+                    outputs=[u1.name, None],
+                    u=[0, M, N, int(published), 0, 0, 0, 0],
                     attrs={"wire_mode": wm_int},
                     crossing_spec=crossing_spec,
                 ))
@@ -6675,13 +6736,10 @@ def _lower_fx_to_ir_internal(
             ov = ensure_val(node)
             rows = math.prod(ov.shape[:-1]) if len(ov.shape) > 1 else 1
             dim = ov.shape[-1]
-            ops.append(IRNode(
-                MG_OP_ALLREDUCE, ov.mg_dtype,
-                inputs=[resolve(x_n), None, None, None],
-                outputs=[node.name, None],
-                u=[0, rows, dim, 0, 0, 0, 0, 0],
+            _emit_crossing_tail(
+                resolve(x_n), ov, rows, dim, node, published=0,
                 crossing_spec=(rows * dim, _dtype_itemsize(ov.mg_dtype), wm_int, 0),
-            ))
+            )
             continue
 
         if _is_op(node, "mesh::router_subspace_allreduce"):
@@ -7885,7 +7943,7 @@ def _emit_compiled_metal_from_ir(
                 ops = ir_graph.nodes
                 ir_graph.metadata["tp4_hier_rewrites"] = h4_rewrites
 
-    # 3b3. Fuse MG_OP_ALLREDUCE -> quant_row_i8 directly into AllReduce epilogue (world_size > 1):
+    # 3b3. Fuse MG_OP_ALLREDUCE / MG_OP_CROSSING_SUM_NORM -> quant_row_i8 directly into crossing epilogue:
     #      Eliminates interior BF16 DRAM writes/reads, all interior quant_row_i8 dispatches & wave
     #      barriers, and collapses the systolic streaming loop from 4 waves/layer -> 3 waves/layer!
     if world_size > 1 and os.environ.get("MESH_FUSE_AR_QI8", "1") != "0":
@@ -7893,48 +7951,71 @@ def _emit_compiled_metal_from_ir(
 
         _out_set_fq = {resolve_name(on) for on, _, _ in output_specs}
         _cc_fq: dict[str, int] = {}
-        for _n in ops:
+        _qi8_by_in: dict[str, int] = {}
+        for _oi_fq, _n in enumerate(ops):
             for _inp in _n.inputs:
                 if _inp is not None:
                     _cc_fq[_inp] = _cc_fq.get(_inp, 0) + 1
-        _fq_nodes: list[IRNode] = []
+            if (
+                _n.kind == _MG_AIR_FQ
+                and "pack_domain" in _n.attrs
+                and _n.attrs["pack_domain"].get("kind") == "quant_row_i8"
+                and not _n.attrs["pack_domain"].get("perm_buf")
+                and len(_n.inputs) >= 1 and _n.inputs[0] is not None
+                and len(_n.outputs) >= 2 and _n.outputs[0] is not None and _n.outputs[1] is not None
+            ):
+                _qi8_by_in[_n.inputs[0]] = _oi_fq
+        _skip_fq: set[int] = set()
         _fq_fused = 0
-        _fi = 0
-        while _fi < len(ops):
-            if _fi + 1 < len(ops):
-                _a0, _p1 = ops[_fi], ops[_fi + 1]
-                if (
-                    _a0.kind == MG_OP_ALLREDUCE
-                    and _a0.mg_dtype == MG_DTYPE_BF16
-                    and int(_a0.u[4]) == 0
-                    and (int(_a0.u[3]) & 2) == 0
-                    and len(_a0.outputs) >= 1 and _a0.outputs[0] is not None
-                    and _a0.outputs[0] not in _out_set_fq
-                    and _cc_fq.get(_a0.outputs[0], 0) == 1
-                    and int(_a0.u[2]) <= 8192 and (int(_a0.u[2]) % 64) == 0
-                    and _p1.kind == _MG_AIR_FQ
-                    and "pack_domain" in _p1.attrs
-                    and _p1.attrs["pack_domain"].get("kind") == "quant_row_i8"
-                    and not _p1.attrs["pack_domain"].get("perm_buf")
-                    and len(_p1.inputs) >= 1 and _p1.inputs[0] == _a0.outputs[0]
-                    and len(_p1.outputs) >= 2 and _p1.outputs[0] is not None and _p1.outputs[1] is not None
-                    and int(_p1.attrs["pack_domain"].get("rows", 0)) == int(_a0.u[1])
-                    and int(_p1.attrs["pack_domain"].get("K", 0)) == int(_a0.u[2])
-                    and (_a0.crossing_spec is None or int(_a0.crossing_spec[2]) in (-1, MG_WIRE_GATHER, MG_WIRE_HAD6_PK, MG_WIRE_NVFP4_PK))
-                    and not (
-                        (_a0.crossing_spec is None or int(_a0.crossing_spec[2]) < 0)
-                        and wm_str not in ("gather", "had6_pk", "nvfp4_pk")
-                    )
-                ):
-                    _a0.outputs = [None, _p1.outputs[0], _p1.outputs[1]]
-                    _fq_nodes.append(_a0)
-                    _fq_fused += 1
-                    _fi += 2
-                    continue
-            _fq_nodes.append(ops[_fi])
-            _fi += 1
+        for _fi, _a0 in enumerate(ops):
+            if _fi in _skip_fq:
+                continue
+            _is_ar_fq = (_a0.kind == MG_OP_ALLREDUCE)
+            _is_csn_fq = (_a0.kind == MG_OP_CROSSING_SUM_NORM)
+            if not (_is_ar_fq or _is_csn_fq):
+                continue
+            if (
+                _a0.mg_dtype != MG_DTYPE_BF16
+                or int(_a0.u[4]) != 0
+                or (_is_ar_fq and (int(_a0.u[3]) & 2) != 0)
+                or int(_a0.u[2]) > 8192 or (int(_a0.u[2]) % 64) != 0
+            ):
+                continue
+            _tgt_out = (_a0.outputs[0] if len(_a0.outputs) >= 1 else None) if _is_ar_fq else (
+                _a0.outputs[1] if len(_a0.outputs) >= 2 else None
+            )
+            if (
+                _tgt_out is None
+                or _tgt_out in _out_set_fq
+                or _cc_fq.get(_tgt_out, 0) != 1
+                or _tgt_out not in _qi8_by_in
+            ):
+                continue
+            _pj = _qi8_by_in[_tgt_out]
+            if _pj <= _fi or _pj in _skip_fq:
+                continue
+            _p1 = ops[_pj]
+            if (
+                int(_p1.attrs["pack_domain"].get("rows", 0)) != int(_a0.u[1])
+                or int(_p1.attrs["pack_domain"].get("K", 0)) != int(_a0.u[2])
+            ):
+                continue
+            if not (
+                (_a0.crossing_spec is None or int(_a0.crossing_spec[2]) in (-1, MG_WIRE_GATHER, MG_WIRE_HAD6_PK, MG_WIRE_NVFP4_PK))
+                and not (
+                    (_a0.crossing_spec is None or int(_a0.crossing_spec[2]) < 0)
+                    and wm_str not in ("gather", "had6_pk", "nvfp4_pk")
+                )
+            ):
+                continue
+            if _is_ar_fq:
+                _a0.outputs = [None, _p1.outputs[0], _p1.outputs[1]]
+            else:
+                _a0.outputs = [_a0.outputs[0], _p1.outputs[0], _p1.outputs[1]]
+            _skip_fq.add(_pj)
+            _fq_fused += 1
         if _fq_fused:
-            ir_graph.nodes = _fq_nodes
+            ir_graph.nodes = [_n for _oi_fq, _n in enumerate(ops) if _oi_fq not in _skip_fq]
             ops = ir_graph.nodes
             ir_graph.metadata["fused_allreduce_qi8"] = _fq_fused
 
@@ -7966,6 +8047,13 @@ def _emit_compiled_metal_from_ir(
             nd_mm: IRNode | None = None
             nd_ar: IRNode | None = None
             advance = 1
+            def _is_streamable_crossing(nd_c: IRNode) -> bool:
+                if nd_c.kind == MG_OP_ALLREDUCE:
+                    return int(nd_c.u[3]) == 0 and int(nd_c.u[4]) == 0
+                if nd_c.kind == MG_OP_CROSSING_SUM_NORM:
+                    return (int(nd_c.u[3]) & 4) != 0 and (int(nd_c.u[3]) & 1) == 0 and int(nd_c.u[4]) == 0
+                return False
+
             if idx_i + 2 < n_ops:
                 p0, p1, p2 = ops[idx_i], ops[idx_i + 1], ops[idx_i + 2]
                 if (
@@ -7982,9 +8070,7 @@ def _emit_compiled_metal_from_ir(
                     and p1.inputs[2] == p0.outputs[1]
                     and consumer_counts.get(p0.outputs[0], 0) == 1
                     and consumer_counts.get(p0.outputs[1], 0) == 1
-                    and p2.kind == MG_OP_ALLREDUCE
-                    and int(p2.u[3]) == 0
-                    and int(p2.u[4]) == 0
+                    and _is_streamable_crossing(p2)
                     and p2.inputs and p2.inputs[0] == p1.outputs[0]
                     and consumer_counts.get(p1.outputs[0], 0) == 1
                 ):
@@ -7995,9 +8081,7 @@ def _emit_compiled_metal_from_ir(
                     p1.kind == _MG_AIR_ST
                     and "contract" in p1.attrs
                     and len(p1.inputs) >= 2 and p1.inputs[0] is not None
-                    and p2.kind == MG_OP_ALLREDUCE
-                    and int(p2.u[3]) == 0
-                    and int(p2.u[4]) == 0
+                    and _is_streamable_crossing(p2)
                     and p2.inputs and p2.inputs[0] == p1.outputs[0]
                     and consumer_counts.get(p1.outputs[0], 0) == 1
                 ):
@@ -8040,9 +8124,9 @@ def _emit_compiled_metal_from_ir(
                         cut_efficiency=_cut_eff,
                     )
                 Mc = M_tot // C_chunks
+                _is_csn_st = (nd_ar.kind == MG_OP_CROSSING_SUM_NORM)
                 _ar_is_qi8 = (
                     len(nd_ar.outputs) >= 3
-                    and nd_ar.outputs[0] is None
                     and nd_ar.outputs[1] is not None
                     and nd_ar.outputs[2] is not None
                 )
@@ -8065,7 +8149,9 @@ def _emit_compiled_metal_from_ir(
                     x_esize = max(1, int(x_src_v.nbytes) // max(1, math.prod(x_src_v.shape)))
                     y_loc_v = vals[nd_mm.outputs[0]]
                     y_loc_esize = _dtype_itemsize(y_loc_v.mg_dtype)
-                    y_out_nm = nd_ar.outputs[0] if _ar_has_bf16 else nd_ar.outputs[1]
+                    y_out_nm = nd_ar.outputs[1] if (_is_csn_st and len(nd_ar.outputs) >= 2 and nd_ar.outputs[1] is not None) else (
+                        nd_ar.outputs[0] if _ar_has_bf16 else nd_ar.outputs[1]
+                    )
 
                     pack_chunk_ops: list[IRNode] = []
                     mm_chunk_ops: list[IRNode] = []
@@ -8091,7 +8177,83 @@ def _emit_compiled_metal_from_ir(
                             nbytes=Mc * N_tot * y_loc_esize,
                             buf_kind=MG_BUF_TRANSIENT,
                         )
-                        if _ar_is_qi8:
+                        if _is_csn_st:
+                            res_in_nm = nd_ar.inputs[1] if len(nd_ar.inputs) >= 2 else None
+                            res_c_nm: str | None = None
+                            if res_in_nm is not None:
+                                res_v = vals[res_in_nm]
+                                res_es = _dtype_itemsize(res_v.mg_dtype)
+                                res_c_nm = f"{res_in_nm}{tag}_res"
+                                vals[res_c_nm] = IRValue(
+                                    name=res_c_nm,
+                                    shape=(Mc, N_tot),
+                                    mg_dtype=res_v.mg_dtype,
+                                    nbytes=Mc * N_tot * res_es,
+                                    buf_kind=MG_BUF_VIEW,
+                                    alias_of=res_in_nm,
+                                    alias_byte_off=ci * Mc * N_tot * res_es,
+                                )
+                            h_out_nm = nd_ar.outputs[0]
+                            h_v = vals[h_out_nm]
+                            h_es = _dtype_itemsize(h_v.mg_dtype)
+                            h_c_nm = f"{h_out_nm}{tag}_ho"
+                            vals[h_c_nm] = IRValue(
+                                name=h_c_nm,
+                                shape=(Mc, N_tot),
+                                mg_dtype=h_v.mg_dtype,
+                                nbytes=Mc * N_tot * h_es,
+                                buf_kind=MG_BUF_VIEW,
+                                alias_of=h_out_nm,
+                                alias_byte_off=ci * Mc * N_tot * h_es,
+                            )
+                            if _ar_is_qi8:
+                                xo_i8_nm = nd_ar.outputs[1]
+                                xo_sx_nm = nd_ar.outputs[2]
+                                yi8_c_nm = f"{xo_i8_nm}{tag}_yi8"
+                                ysx_c_nm = f"{xo_sx_nm}{tag}_ysx"
+                                vals[yi8_c_nm] = IRValue(
+                                    name=yi8_c_nm,
+                                    shape=(Mc, N_tot),
+                                    mg_dtype=vals[xo_i8_nm].mg_dtype,
+                                    nbytes=Mc * N_tot,
+                                    buf_kind=MG_BUF_VIEW,
+                                    alias_of=xo_i8_nm,
+                                    alias_byte_off=ci * Mc * N_tot,
+                                )
+                                vals[ysx_c_nm] = IRValue(
+                                    name=ysx_c_nm,
+                                    shape=(Mc,),
+                                    mg_dtype=MG_DTYPE_F32,
+                                    nbytes=Mc * 4,
+                                    buf_kind=MG_BUF_VIEW,
+                                    alias_of=xo_sx_nm,
+                                    alias_byte_off=ci * Mc * 4,
+                                )
+                                wait_outputs: list[str | None] = [h_c_nm, yi8_c_nm, ysx_c_nm]
+                            elif len(nd_ar.outputs) >= 2 and nd_ar.outputs[1] is not None:
+                                nrm_out_nm = nd_ar.outputs[1]
+                                nrm_v = vals[nrm_out_nm]
+                                nrm_es = _dtype_itemsize(nrm_v.mg_dtype)
+                                nrm_c_nm = f"{nrm_out_nm}{tag}_no"
+                                vals[nrm_c_nm] = IRValue(
+                                    name=nrm_c_nm,
+                                    shape=(Mc, N_tot),
+                                    mg_dtype=nrm_v.mg_dtype,
+                                    nbytes=Mc * N_tot * nrm_es,
+                                    buf_kind=MG_BUF_VIEW,
+                                    alias_of=nrm_out_nm,
+                                    alias_byte_off=ci * Mc * N_tot * nrm_es,
+                                )
+                                wait_outputs = [h_c_nm, nrm_c_nm, None]
+                            else:
+                                wait_outputs = [h_c_nm, None, None]
+                            wait_inputs: list[str | None] = [
+                                y_loc_nm,
+                                res_c_nm,
+                                nd_ar.inputs[2] if len(nd_ar.inputs) >= 3 else None,
+                                nd_ar.inputs[3] if len(nd_ar.inputs) >= 4 else None,
+                            ]
+                        elif _ar_is_qi8:
                             xo_i8_nm = nd_ar.outputs[1]
                             xo_sx_nm = nd_ar.outputs[2]
                             yi8_c_nm = f"{xo_i8_nm}{tag}_yi8"
@@ -8114,7 +8276,8 @@ def _emit_compiled_metal_from_ir(
                                 alias_of=xo_sx_nm,
                                 alias_byte_off=ci * Mc * 4,
                             )
-                            wait_outputs: list[str | None] = [None, yi8_c_nm, ysx_c_nm]
+                            wait_outputs = [None, yi8_c_nm, ysx_c_nm]
+                            wait_inputs = [y_loc_nm]
                         else:
                             y_out_v = vals[y_out_nm]
                             y_esize = _dtype_itemsize(y_out_v.mg_dtype)
@@ -8129,6 +8292,7 @@ def _emit_compiled_metal_from_ir(
                                 alias_byte_off=ci * Mc * N_tot * y_esize,
                             )
                             wait_outputs = [y_out_c_nm]
+                            wait_inputs = [y_loc_nm]
                         mm_inputs = list(nd_mm.inputs)
                         if nd_pack is not None:
                             xi8_c_nm = f"{nd_pack.outputs[0]}{tag}_xi8"
@@ -8209,11 +8373,11 @@ def _emit_compiled_metal_from_ir(
                             attrs=pub_attrs,
                         )
                         wait_nd = IRNode(
-                            MG_OP_ALLREDUCE,
+                            nd_ar.kind,
                             nd_ar.mg_dtype,
-                            inputs=[y_loc_nm],
+                            inputs=wait_inputs,
                             outputs=wait_outputs,
-                            u=[0, Mc, N_tot, 1, 2, 0, 0, 0],
+                            u=[0, Mc, N_tot, int(nd_ar.u[3]) | 1, 2, 0, 0, 0],
                             f=list(nd_ar.f),
                             crossing_spec=None,
                             attrs={"shared_crossing_node": pub_nd},
