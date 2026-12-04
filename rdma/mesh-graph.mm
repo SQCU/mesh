@@ -11895,6 +11895,28 @@ int mesh_graph_add_crossing(mesh_graph_t *g, uint32_t n_elems, uint32_t esize,
   return cid;
 }
 
+int mesh_graph_set_crossing_route(mesh_graph_t *g, int cid, uint32_t peer_mask,
+                                  const uint32_t *dst_ranks, const uint32_t *relay_nodes,
+                                  const uint32_t *page_starts, const uint32_t *page_counts,
+                                  uint32_t n_edges) {
+  if (!g || cid < 0 || static_cast<size_t>(cid) >= g->crossings.size()) return -EINVAL;
+  CrossingSlot &c = g->crossings[static_cast<size_t>(cid)];
+  c.peer_mask = peer_mask;
+  c.route_edges.clear();
+  if (n_edges > 0u && dst_ranks && page_starts && page_counts) {
+    c.route_edges.reserve(n_edges);
+    for (uint32_t i = 0; i < n_edges; ++i) {
+      c.route_edges.push_back(CrossingRouteEdge{
+          .dst_rank = dst_ranks[i],
+          .relay_node = relay_nodes ? relay_nodes[i] : 0u,
+          .page_start = page_starts[i],
+          .page_count = page_counts[i],
+      });
+    }
+  }
+  return 0;
+}
+
 int mesh_graph_is_supported_op(uint32_t kind) {
   if (kind == MG_OP_AIR_KERNEL) return 1;
   return ((kind >= MG_OP_EMBEDDING && kind <= MG_OP_STOCHASTIC_SAMPLE_VERIFY) ||
