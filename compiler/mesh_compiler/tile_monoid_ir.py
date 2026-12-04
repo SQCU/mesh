@@ -2971,9 +2971,7 @@ def _evaluate_candidate_plan(
     apple_nax = (exec_mode == "mma" and cu.usable_sram_bytes < 64 * 1024)
     pipe_eff = 0.92 if apple_nax else (min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92)
     intra_tg_ks4 = (
-        mon.alg_class == ALG_C0_COMM
-        and mon.combine_kind == "sum"
-        and has_contracts
+        prog.kind == "gemm"
         and exec_mode == "mma"
         and bm == 32
         and bn == 32
