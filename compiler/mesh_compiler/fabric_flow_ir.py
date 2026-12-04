@@ -41,6 +41,26 @@ from .algebra import (
     AlgebraicOp,
 )
 from .basis_gauge_types import check_tile_transfer_edge
+from .codec import (
+    CODEC_BF16,
+    CODEC_HAD_INT6_PK,
+    CODEC_HAD_INT8,
+    CodecPolicy,
+    build_wire_codec_table,
+    select_codec_route,
+)
+from .hardware_model import (
+    CrossingLinkSummary,
+    CrossingSpec,
+    DmaDriverCaps,
+    HwOperand,
+    M5_ULTRA_NODE,
+    NodeArch,
+    RTX_5090_NODE,
+    get_node_arch,
+    solve_graph_transport_plan,
+    solve_tile_plan,
+)
 from .topology import (
     AcyclicDirectPhase,
     AcyclicDirectSchedule,
@@ -1093,6 +1113,7 @@ def pass_schedule_concurrent_tile_transfers(
     link: InterconnectLink,
     *,
     ring_slots: int = 2,
+    dma_caps: Optional[DmaDriverCaps] = None,
 ) -> ConcurrentTileTransferSchedule:
     """IR->IR topology pass: co-schedule multiple concurrent collectives over one physical link.
 
@@ -1110,6 +1131,34 @@ def pass_schedule_concurrent_tile_transfers(
             f"but hardware provides only {link.num_virtual_channels}"
         )
 
+    eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.default_mesh0()
+    page_bytes = max(1, int(eff_caps.page_bytes))
+    crossing_specs = tuple(
+        CrossingSpec(
+            crossing_id=vc_idx,
+            pages_per_frame=max(1, int(math.ceil(edge.wire_bytes / page_bytes))),
+            grid_x=max(1, int(edge.num_rows)),
+            compute_us=max(0.0, float(edge.compute_overlap_us)),
+            link_summary=CrossingLinkSummary(
+                src_rank=edge.src.node_id,
+                peer_ranks=(edge.dst.node_id,),
+                n_peers=1,
+                min_hop=1,
+                max_hop=1,
+                n_relayed_peers=0,
+                n_direct_ports=1,
+                min_hop_bw_gbs=max(1e-6, float(link.effective_bw_gbs(edge.transfer_mechanism))),
+                mp_bw_gbs=max(1e-6, float(link.effective_bw_gbs(edge.transfer_mechanism))),
+                extra_mp_hops=0,
+                db_gather_bw_gbs=max(1e-6, float(link.effective_bw_gbs(edge.transfer_mechanism))),
+            ),
+            allow_direct_ring=True,
+            allow_strips=True,
+        )
+        for vc_idx, edge in enumerate(remote_edges)
+    )
+    transport_plans = solve_graph_transport_plan(crossing_specs, eff_caps)
+
     vc_assignments: list[tuple[str, VirtualChannel]] = []
     per_edge_chunks: list[tuple[TileTransferEdge, VirtualChannel, list[TileTransferToken]]] = []
     total_wire_bytes = 0
@@ -1118,8 +1167,10 @@ def pass_schedule_concurrent_tile_transfers(
     for vc_idx, edge in enumerate(remote_edges):
         vc = VirtualChannel(link.link_id, vc_idx, max(1, int(ring_slots)))
         vc_assignments.append((edge.edge_id, vc))
-        n_chunks = edge.preferred_chunks if edge.preferred_chunks > 0 else (
-            min(4, max(1, edge.num_rows // 32)) if edge.wire_bytes >= 32 * 1024 else 1
+        n_chunks = (
+            max(1, min(edge.num_rows, int(edge.preferred_chunks)))
+            if edge.preferred_chunks > 0
+            else max(1, min(edge.num_rows, int(transport_plans[vc_idx].strip_count)))
         )
         span = max(1, math.ceil(edge.num_rows / n_chunks))
         toks: list[TileTransferToken] = []
@@ -1568,23 +1619,54 @@ def build_tb5_fabric(
     return InterconnectFabric(fabric_id, links, tuple((int(n), float(s)) for n, s in node_shares))
 
 
+def _link_node_arch(link: InterconnectLink) -> NodeArch:
+    if (
+        link.sync_domain == SyncDomain.SYS_RELEASE_ACQUIRE
+        or link.transport in ("pcie_p2p", "nvlink")
+    ):
+        return RTX_5090_NODE
+    return M5_ULTRA_NODE
+
+
 def _select_edge_codec(
     link: InterconnectLink,
     num_rows: int,
     row_elems: int,
     *,
     is_relay_or_bottleneck: bool,
-    min_compress_bytes: int = 8192,
+    min_compress_bytes: Optional[int] = None,
+    node: str | NodeArch | None = None,
 ) -> WireCodecSpec:
-    """Per-edge codec selection: keep BF16 on ultra-fast local/direct hops, tighten on slow/relay hops."""
-    raw_bytes = num_rows * row_elems * 2
-    if raw_bytes < min_compress_bytes or (row_elems % 64) != 0:
+    """Per-edge codec selection via ``codec.select_codec_route`` against link BW & ``NodeArch``."""
+    raw_bytes = max(0, int(num_rows)) * max(0, int(row_elems)) * 2
+    arch = get_node_arch(node) if node is not None else _link_node_arch(link)
+    fwht_quantum = max(1, int(arch.fwht_quantum))
+    if raw_bytes <= 0 or (row_elems % fwht_quantum) != 0:
         return WIRE_CODEC_BF16
-    if link.is_intra_node and link.effective_bw_gbs() >= 40.0 and not is_relay_or_bottleneck:
-        return WIRE_CODEC_HAD8 if raw_bytes >= 65536 else WIRE_CODEC_BF16
-    if is_relay_or_bottleneck or link.effective_bw_gbs() <= 12.0:
+    if min_compress_bytes is not None and raw_bytes < int(min_compress_bytes):
+        return WIRE_CODEC_BF16
+    wire_table = tuple(
+        spec
+        for spec in build_wire_codec_table(arch)
+        if spec.codec_id in (CODEC_BF16, CODEC_HAD_INT8, CODEC_HAD_INT6_PK)
+    )
+    policy = CodecPolicy(
+        mode="sync",
+        max_kl=0.01,
+        require_in_switch_reduce=not is_relay_or_bottleneck,
+    )
+    decision = select_codec_route(
+        raw_bytes,
+        max(1e-6, float(link.effective_bw_gbs())) * 8.0,
+        policy,
+        table=wire_table,
+        node=arch,
+    )
+    if decision.codec_id == CODEC_HAD_INT6_PK:
         return WIRE_CODEC_HAD6_PK
-    return WIRE_CODEC_HAD8
+    if decision.codec_id == CODEC_HAD_INT8:
+        return WIRE_CODEC_HAD8
+    return WIRE_CODEC_BF16
 
 
 def pass_decompose_hierarchical_collective(
@@ -1705,15 +1787,50 @@ def pass_decompose_hierarchical_collective(
         """Emit EVERY hop of a (possibly relay-switched) path with cut-through per-chunk streaming."""
         n_hops = len(path)
         eff_chunks = stream_chunks
-        if eff_chunks <= 0 and n_hops > 1 and r_rows >= 4:
-            eff_chunks = min(8, max(2, r_rows // 16))
+        if eff_chunks <= 0 and n_hops > 1 and r_rows > 1:
+            caps_mh = DmaDriverCaps.default_mesh0()
+            max_mh_c = min(int(caps_mh.max_row_strips), int(r_rows))
+            hop_codecs = tuple(
+                _select_edge_codec(
+                    lk,
+                    r_rows,
+                    row_elems,
+                    is_relay_or_bottleneck=(
+                        (hi + 1 < n_hops)
+                        or (lk.src_node not in leaders)
+                        or (lk.dst_node not in leaders)
+                    ),
+                )
+                for hi, lk in enumerate(path)
+            )
+            hop_wire_us = tuple(
+                (
+                    math.ceil(r_rows * row_elems * hc.bytes_per_elem)
+                    + r_rows * aux_bytes_per_row
+                )
+                / max(1e-3, lk.effective_bw_gbs() * 1e3)
+                for lk, hc in zip(path, hop_codecs)
+            )
+            sum_lat = sum(float(lk.latency_us) for lk in path)
+            db_alpha = float(caps_mh.doorbell_alpha_us)
+            best_c = 1
+            best_t = float("inf")
+            cand_c = 1
+            while cand_c <= max_mh_c:
+                stages = tuple((w / cand_c) + db_alpha for w in hop_wire_us)
+                pipe_t = sum_lat + sum(stages) + (cand_c - 1) * max(stages)
+                if pipe_t < best_t:
+                    best_t = pipe_t
+                    best_c = cand_c
+                cand_c *= 2
+            eff_chunks = best_c
         prev_eid = ""
         for hi, lk in enumerate(path):
             is_last = (hi + 1 == n_hops)
             eid = f"{prefix}_h{hi}_n{lk.src_node}_to_n{lk.dst_node}"
             is_relay_hop = (not is_last) or (lk.src_node not in leaders) or (lk.dst_node not in leaders)
             codec = _select_edge_codec(
-                lk, r_rows, row_elems, is_relay_or_bottleneck=(is_relay_hop or lk.effective_bw_gbs() <= 12.0)
+                lk, r_rows, row_elems, is_relay_or_bottleneck=is_relay_hop
             )
             edges.append(
                 TileTransferEdge(
@@ -2035,19 +2152,19 @@ def solve_joint_wave_chunk_count(
         raw_us = link.latency_us + (edge.wire_bytes / max(1.0, bw * 1e9)) * 1e6
         return nc, max(link.latency_us, raw_us - edge.compute_overlap_us)
 
+    eff_caps = DmaDriverCaps.default_mesh0()
     bw_bytes_per_us = max(1e-3, link.effective_bw_gbs(edge.transfer_mechanism) * 1e3)
     wire_us = edge.wire_bytes / bw_bytes_per_us
     comp_us = max(0.0, float(edge.compute_overlap_us))
-    # Per-chunk launch/doorbell overhead (~15% of link RTT, floored at 0.8 us)
-    alpha_chunk_us = max(0.8, 0.15 * link.latency_us)
-    max_chunks = min(16, max(1, edge.num_rows))
+    alpha_chunk_us = float(eff_caps.doorbell_alpha_us)
+    max_chunks = min(int(eff_caps.max_row_strips), max(1, edge.num_rows))
     best_nc = 1
     best_cost = float("inf")
-    for nc in (1, 2, 4, 8, 16):
-        if nc > max_chunks:
-            continue
+    nc = 1
+    while nc <= max_chunks:
         chunk_bytes = math.ceil(edge.wire_bytes / nc)
         if chunk_bytes * max(1, ring_slots) > staging_vram_cap_bytes and nc < max_chunks:
+            nc *= 2
             continue
         # Steady-state pipeline makespan: first wave compute + max(wire, compute)*(nc-1)/nc + last chunk wire + launch alpha
         if comp_us > 0.0 and nc > 1:
@@ -2060,6 +2177,7 @@ def solve_joint_wave_chunk_count(
         if exposed_us < best_cost:
             best_cost = exposed_us
             best_nc = nc
+        nc *= 2
     return best_nc, round(best_cost, 3)
 
 
@@ -2692,6 +2810,39 @@ def solve_fabric_rank_permutation(
     return tuple(range(n)), max(1.0, total_bw / max(2, n))
 
 
+def _chunk_gpu_cost_us(
+    mc: int,
+    cols: int,
+    *,
+    node: NodeArch,
+    caps: DmaDriverCaps,
+    is_packed_wire: bool,
+    multi_chunk: bool,
+    peak_tops: Optional[float] = None,
+) -> float:
+    """Functional per-chunk GPU compute + pack + wire-codec cost from ``NodeArch`` & ``DmaDriverCaps``."""
+    tp = solve_tile_plan(node, mc, cols, cols, bpe=8.5)
+    gemm_c_us = float(tp.est_us)
+    if peak_tops is not None and float(peak_tops) > 0.0:
+        node_tops = node.mma_tflops(HwOperand.I8) or node.mma_tflops(HwOperand.BF16) or node.alu_f32_tflops
+        if node_tops > 0.0:
+            gemm_c_us *= float(node_tops) / float(peak_tops)
+    mem_b_per_us = max(1.0, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency) * 1e3)
+    pack_c_us = float(node.launch_alpha_us) + (mc * cols * 3.0) / mem_b_per_us
+    codec_gpu_c_us = 0.0
+    if is_packed_wire:
+        tbl = {c.codec_id: c for c in build_wire_codec_table(node)}
+        cs = tbl[CODEC_HAD_INT8]
+        bf16_bytes_c = float(mc * cols * 2)
+        t_enc = cs.alpha_enc_us + (bf16_bytes_c / (cs.enc_gbps_bf16 * 1e3) if cs.enc_gbps_bf16 > 0.0 else 0.0)
+        t_dec = cs.alpha_dec_us + (bf16_bytes_c / (cs.dec_gbps_bf16 * 1e3) if cs.dec_gbps_bf16 > 0.0 else 0.0)
+        codec_gpu_c_us = t_enc + t_dec
+    chunk_oh_us = (
+        float(caps.doorbell_alpha_us) * (2.0 if is_packed_wire else 1.0) + float(node.launch_alpha_us)
+    ) if multi_chunk else 0.0
+    return gemm_c_us + pack_c_us + codec_gpu_c_us + chunk_oh_us
+
+
 def solve_dependent_flow_chunks(
     rows: int,
     cols: int,
@@ -2702,64 +2853,55 @@ def solve_dependent_flow_chunks(
     cut_bw_gbs: float,
     cut_efficiency: float = 0.88,
     hop_latency_us: float = 7.0,
-    peak_tops: float = 165.0,
+    peak_tops: Optional[float] = None,
+    node: str | NodeArch | None = None,
+    dma_caps: Optional[DmaDriverCaps] = None,
 ) -> int:
     """Algebraic joint compute+comm dependent-flow chunk solver.
 
-    Evaluates candidate chunk counts C in {1, 2, 4} over the systolic dependent-flow DAG:
-      - Compute cost per chunk models Apple NAX tile-efficiency cliff (128x64 >= 256 rows,
-        64x64 at 128 rows, ks4_32x32 at 64 rows) + 1-pass quant_row_i8 DRAM cost.
-      - Network cost per chunk models exact cut traffic (Steiner multicast factor on TP4,
-        direct link on TP2) + per-crossing kernel launch/doorbell overhead.
-      - Systolic layer makespan = C * max(gemm_c, wire_c) + min(gemm_c, wire_c) + C * oh_c.
+    Evaluates candidate chunk counts ``C`` up to ``DmaDriverCaps.gen_slots`` over the
+    systolic dependent-flow DAG using ``solve_tile_plan(node, mc, cols, cols)`` and
+    ``DmaDriverCaps`` page alignment & doorbell alpha (zero magic row/efficiency cliffs).
     """
-    if world_size <= 1 or rows < 256:
+    if world_size <= 1 or rows <= 0 or cols <= 0:
         return 1
+
+    eff_node = get_node_arch(node) if node is not None else M5_ULTRA_NODE
+    eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.default_mesh0()
+    page_bytes = max(1, int(eff_caps.page_bytes))
+    max_chunks = max(1, min(int(eff_caps.gen_slots), int(eff_caps.max_row_strips), int(rows)))
 
     # Steiner multicast cut amplification: TP2 sends 1x per rank; TP4 sends ~2.0x across the asymmetric min-cut
     cut_mult = 1.0 if world_size == 2 else (2.0 if world_size == 4 else float(world_size - 1) / max(1.0, world_size / 2.0))
-    # Per-chunk command/doorbell dispatch overhead on GPU
-    chunk_oh_us = 6.0 if is_packed_wire else 4.5
-    # Apply topology-derived bidirectional contention factor (0.90 clean direct TP2, ~0.72 asymmetric TP4 cut)
     bw_b_per_us = max(1.0, float(cut_bw_gbs) * max(0.5, min(1.0, float(cut_efficiency))) * 1e3)
 
     best_c = 1
     best_us = float("inf")
-    for cand_c in (1, 2, 4):
-        if (rows % cand_c) != 0:
-            continue
-        mc = rows // cand_c
-        if cand_c > 1 and (mc < 64 or ((mc * cols * 2) % 4096) != 0):
-            continue
-        # NAX tile efficiency curve matching live M5 Ultra silicon (128x64 saturates >= 512 rows)
-        if mc >= 512:
-            eff = 0.96
-        elif mc >= 256:
-            eff = 0.86
-        elif mc >= 128:
-            eff = 0.80
-        else:
-            eff = 0.54
-        flops_c = 2.0 * mc * cols * cols
-        gemm_c_us = max(22.0, (flops_c / (peak_tops * eff * 1e12)) * 1e6)
-        pack_c_us = max(3.5, (mc * cols * 3.0) / (650.0 * 1e3))
-        wire_bytes_c = mc * cols * float(wire_ratio)
-        # Separate GPU-queue time vs async NIC-queue time:
-        # Packed wire executes pack + coherent(system) L2/SLC unpack kernels on the GPU queue (~10 us/chunk barrier+codec),
-        # while RDMA pages fly asynchronously on the TB5 NIC queue.
-        codec_gpu_c_us = (wire_bytes_c / (55.0 * 1e3) + 10.0) if is_packed_wire else 0.0
-        gpu_c_us = gemm_c_us + pack_c_us + codec_gpu_c_us + (chunk_oh_us if cand_c > 1 else 0.0)
-        nic_c_us = (wire_bytes_c * cut_mult) / bw_b_per_us + hop_latency_us
+    cand_c = 1
+    while cand_c <= max_chunks:
+        if (rows % cand_c) == 0:
+            mc = rows // cand_c
+            if cand_c == 1 or ((mc * cols * 2) % page_bytes) == 0:
+                gpu_c_us = _chunk_gpu_cost_us(
+                    mc,
+                    cols,
+                    node=eff_node,
+                    caps=eff_caps,
+                    is_packed_wire=is_packed_wire,
+                    multi_chunk=(cand_c > 1),
+                    peak_tops=peak_tops,
+                )
+                wire_bytes_c = mc * cols * float(wire_ratio)
+                nic_c_us = (wire_bytes_c * cut_mult) / bw_b_per_us + hop_latency_us
 
-        if cand_c == 1:
-            layer_us = gpu_c_us + nic_c_us
-        else:
-            # Exact intra-layer GPU||NIC systolic pipeline makespan:
-            #   T(C) = gpu_c + (C - 1) * max(gpu_c, nic_c) + nic_c = C * max(gpu_c, nic_c) + min(gpu_c, nic_c)
-            layer_us = cand_c * max(gpu_c_us, nic_c_us) + min(gpu_c_us, nic_c_us)
-        if layer_us < best_us:
-            best_us = layer_us
-            best_c = cand_c
+                if cand_c == 1:
+                    layer_us = gpu_c_us + nic_c_us
+                else:
+                    layer_us = cand_c * max(gpu_c_us, nic_c_us) + min(gpu_c_us, nic_c_us)
+                if layer_us < best_us:
+                    best_us = layer_us
+                    best_c = cand_c
+        cand_c *= 2
     return best_c
 
 
@@ -2773,7 +2915,9 @@ def solve_tp4_hierarchical_plan(
     participants: Sequence[Placement],
     rank_perm: tuple[int, ...] | None = None,
     hop_latency_us: float = 7.0,
-    peak_tops: float = 165.0,
+    peak_tops: Optional[float] = None,
+    node: str | NodeArch | None = None,
+    dma_caps: Optional[DmaDriverCaps] = None,
 ) -> tuple[bool, int, tuple[int, int, int, int]]:
     """Cost-model solver deciding between flat Steiner TP4 streaming vs. 4-stage pipelined hierarchical TP4.
 
@@ -2785,6 +2929,12 @@ def solve_tp4_hierarchical_plan(
     """
     if len(participants) != 4:
         return False, 1, (0, 1, 2, 3)
+    eff_node = get_node_arch(node) if node is not None else M5_ULTRA_NODE
+    eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.default_mesh0()
+    page_bytes = max(1, int(eff_caps.page_bytes))
+    fwht_quantum = max(1, int(eff_node.fwht_quantum))
+    max_chunks = max(1, min(int(eff_caps.gen_slots), int(eff_caps.max_row_strips)))
+
     p_nodes = [int(p.node_id) for p in participants]
     direct_bw: dict[tuple[int, int], float] = {}
     all_nodes: set[int] = set()
@@ -2820,46 +2970,63 @@ def solve_tp4_hierarchical_plan(
 
     intra_bw = min(_dir(p0a, p0b), _dir(p1a, p1b))
     cut_pair_bw = min(_cut_cap(p0a, p1a), _cut_cap(p0b, p1b))
-    # Require genuine intra-pair advantage and minimum chunkable size (C >= 2 -> mh >= 128 rows)
-    if intra_bw <= cut_pair_bw or cut_pair_bw <= 0.0 or rows < 512 or is_packed_wire:
+    if intra_bw <= cut_pair_bw or cut_pair_bw <= 0.0 or rows <= 0 or cols <= 0 or is_packed_wire:
         return False, 1, oriented
 
     _, cut_bw_flat = solve_fabric_rank_permutation(fabric, participants)
     cut_eff = solve_fabric_cut_efficiency(fabric, participants, (p0a, p0b, p1a, p1b))
     flat_c = solve_dependent_flow_chunks(
         rows, cols, world_size=4, wire_ratio=wire_ratio, is_packed_wire=is_packed_wire,
-        cut_bw_gbs=cut_bw_flat, cut_efficiency=cut_eff, hop_latency_us=hop_latency_us, peak_tops=peak_tops,
+        cut_bw_gbs=cut_bw_flat, cut_efficiency=cut_eff, hop_latency_us=hop_latency_us,
+        peak_tops=peak_tops, node=eff_node, dma_caps=eff_caps,
     )
-    # Estimate flat makespan using the exact same two-queue model
     mc_f = rows // flat_c
-    eff_f = 0.96 if mc_f >= 512 else (0.86 if mc_f >= 256 else (0.80 if mc_f >= 128 else 0.54))
-    g_f = max(22.0, (2.0 * mc_f * cols * cols / (peak_tops * eff_f * 1e12)) * 1e6) + max(3.5, (mc_f * cols * 3.0) / 650e3) + (4.5 if flat_c > 1 else 0.0)
+    g_f = _chunk_gpu_cost_us(
+        mc_f,
+        cols,
+        node=eff_node,
+        caps=eff_caps,
+        is_packed_wire=is_packed_wire,
+        multi_chunk=(flat_c > 1),
+        peak_tops=peak_tops,
+    )
     n_f = (mc_f * cols * float(wire_ratio) * 2.0) / max(1.0, cut_bw_flat * cut_eff * 1e3) + hop_latency_us
     flat_us = (g_f + n_f) if flat_c == 1 else (flat_c * max(g_f, n_f) + min(g_f, n_f))
 
-    # Evaluate 4-stage diagonal pipelined hierarchical TP4 over C in {2, 4}
+    # Evaluate 4-stage diagonal pipelined hierarchical TP4 over powers of 2 in [2, max_chunks]
+    phase_oh_us = float(eff_caps.db_gather_alpha_us)
     best_h_c = 0
     best_h_us = float("inf")
-    for cand_c in (2, 4):
-        if (rows % (cand_c * 2)) != 0:
-            continue
-        mc = rows // cand_c
-        mh = mc // 2
-        if mh < 64 or ((mh * cols * 2) % 4096) != 0 or ((mh * cols) % 64) != 0:
-            continue
-        eff_h = 0.96 if mc >= 512 else (0.86 if mc >= 256 else (0.80 if mc >= 128 else 0.54))
-        g_c = max(22.0, (2.0 * mc * cols * cols / (peak_tops * eff_h * 1e12)) * 1e6) + max(3.5, (mc * cols * 3.0) / 650e3) + 4.5
-        half_bytes = mh * cols * float(wire_ratio)
-        # Intra-pair (4x/3x TB5) and cut-partner (2x TB5 || 1x + Mini) are physically disjoint cables
-        p1_c = half_bytes / max(1.0, intra_bw * 0.88 * 1e3) + hop_latency_us + 8.0
-        p2_c = half_bytes / max(1.0, cut_pair_bw * 0.85 * 1e3) + hop_latency_us + 8.0
-        p3_c = p1_c
-        # P1(c+1) and P3(c-1) share intra-pair cables concurrently with P2(c) on disjoint cut cables
-        steady = max(g_c, p1_c + p3_c, p2_c)
-        hier_us = g_c + p1_c + (cand_c - 1) * steady + p2_c + p3_c
-        if hier_us < best_h_us:
-            best_h_us = hier_us
-            best_h_c = cand_c
+    cand_c = 2
+    while cand_c <= max_chunks:
+        if (rows % (cand_c * 2)) == 0:
+            mc = rows // cand_c
+            mh = mc // 2
+            tp_h = solve_tile_plan(eff_node, mc, cols, cols, bpe=8.5)
+            if (
+                mh >= int(tp_h.tile_m)
+                and ((mh * cols * 2) % page_bytes) == 0
+                and ((mh * cols) % fwht_quantum) == 0
+            ):
+                g_c = _chunk_gpu_cost_us(
+                    mc,
+                    cols,
+                    node=eff_node,
+                    caps=eff_caps,
+                    is_packed_wire=is_packed_wire,
+                    multi_chunk=True,
+                    peak_tops=peak_tops,
+                )
+                half_bytes = mh * cols * float(wire_ratio)
+                p1_c = half_bytes / max(1.0, intra_bw * 0.88 * 1e3) + hop_latency_us + phase_oh_us
+                p2_c = half_bytes / max(1.0, cut_pair_bw * 0.85 * 1e3) + hop_latency_us + phase_oh_us
+                p3_c = p1_c
+                steady = max(g_c, p1_c + p3_c, p2_c)
+                hier_us = g_c + p1_c + (cand_c - 1) * steady + p2_c + p3_c
+                if hier_us < best_h_us:
+                    best_h_us = hier_us
+                    best_h_c = cand_c
+        cand_c *= 2
 
     if best_h_c >= 2 and best_h_us < flat_us * 0.96:
         return True, best_h_c, oriented
@@ -2885,6 +3052,7 @@ def solve_coflow_and_dependent_flows(
          preempt slack-positive background prefetches on shared TB5 cables.
       6. Joint compute+comm dependent-flow chunk count C for every streamable TP AllReduce.
     """
+    eff_caps = dma_caps if isinstance(dma_caps, DmaDriverCaps) else DmaDriverCaps.default_mesh0()
     rank_perm, cut_bw_gbs = solve_fabric_rank_permutation(fabric, participants)
     cut_eff = solve_fabric_cut_efficiency(fabric, participants, rank_perm)
     ref_msg_bytes = max((int(fn.wire_bytes) for fn in flow_nodes if not fn.is_prefetch), default=8 * 1024 * 1024)
@@ -2892,7 +3060,7 @@ def solve_coflow_and_dependent_flows(
         solve_fabric_acyclic_direct_phases(
             fabric,
             participants,
-            msg_bytes=max(4096, ref_msg_bytes),
+            msg_bytes=max(int(eff_caps.page_bytes), ref_msg_bytes),
             dma_caps=dma_caps,
         )
         if len(participants) >= 2
@@ -2958,7 +3126,8 @@ def solve_coflow_and_dependent_flows(
     coflows: list[CoflowGroup] = []
     op_to_cf: list[tuple[int, int]] = []
     coalesced: list[tuple[int, ...]] = []
-    has_critical = any((not fn.is_prefetch) and slack_us[fn.op_idx] <= 20.0 for fn in flow_nodes)
+    critical_slack_us = float(min_lat_us) + float(eff_caps.db_gather_alpha_us) + float(eff_caps.hop_alpha_us)
+    has_critical = any((not fn.is_prefetch) and slack_us[fn.op_idx] <= critical_slack_us for fn in flow_nodes)
 
     cid_seq = 0
     for (_w, pmask, kind), members in sorted(wave_buckets.items()):
@@ -2973,15 +3142,15 @@ def solve_coflow_and_dependent_flows(
         if any(m.is_prefetch for m in members):
             fcls = FlowClass.BACKGROUND_PREFETCH
             prio = 2
-            # Yield at 1 bulk8 burst (32 KB = ~1.5 us) whenever critical TP coflows share the fabric
+            # Yield at 1 bulk8 burst whenever critical TP coflows share the fabric
             pacing = 1 if has_critical else 0
-        elif cf_slack <= 20.0 and len(members) == 1:
+        elif cf_slack <= critical_slack_us and len(members) == 1:
             fcls = FlowClass.CRITICAL_DEPENDENT
             prio = 0
             pacing = 0
         else:
             fcls = FlowClass.COFLOW_BARRIER
-            prio = 0 if cf_slack <= 20.0 else 1
+            prio = 0 if cf_slack <= critical_slack_us else 1
             pacing = 0 if prio == 0 else (2 if has_critical else 0)
 
         if len(members) > 1 and kind == "allreduce":
@@ -2999,6 +3168,7 @@ def solve_coflow_and_dependent_flows(
                 cut_bw_gbs=cut_bw_gbs,
                 cut_efficiency=cut_eff,
                 hop_latency_us=min_lat_us,
+                dma_caps=eff_caps,
             )
 
         coflows.append(

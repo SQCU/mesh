@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field, replace as _dc_replace
 from enum import IntEnum
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 
 class TensorAtom(IntEnum):
@@ -787,6 +787,168 @@ def solve_optimal_attention_domains(
     return best[2], best[3], best[4], best[1], best[0]
 
 
+class AttentionSramTiling(NamedTuple):
+    """Exact SRAM-packed FlashAttention tile plan derived from ``ComputeUnitArch``."""
+    bq: int
+    bkv: int
+    full_dv_resident: bool
+    sram_bytes: int
+    ctas_per_cu: int
+    arithmetic_intensity: float
+
+
+def _ceil_pow2(val: int) -> int:
+    v = int(val)
+    return 1 if v <= 1 else 1 << (v - 1).bit_length()
+
+
+def _floor_pow2(val: int) -> int:
+    v = int(val)
+    return 1 if v <= 1 else 1 << (v.bit_length() - 1)
+
+
+def solve_attention_sram_tiling(
+    cu: Any,
+    head_dim: int,
+    elem_bytes: float,
+    plan_bm: int,
+    *,
+    d_v: Optional[int] = None,
+    plan_bk: Optional[int] = None,
+    num_warps: Optional[int] = None,
+) -> AttentionSramTiling:
+    """Closed-form SRAM bin-packing DP for FlashAttention Q/K/V/O tiling on ``ComputeUnitArch``.
+
+    Enforces ``(bq * d_k + bkv * (d_k + bv)) * elem_bytes + bq * bkv * 4 <= cu.usable_sram_bytes``
+    and register-file capacity via ``cu.max_regs_per_thread_for``, maximizing effective
+    arithmetic intensity, compute efficiency, and CU warp residency across power-of-2 tiles.
+    """
+    from .hardware_model import HwOperand
+
+    dk = max(1, int(head_dim))
+    dv = max(1, int(head_dim if d_v is None else d_v))
+    eb = max(0.5, float(elem_bytes))
+    usable_sram = max(1, int(cu.usable_sram_bytes))
+    warp_size = max(1, int(cu.warp_size))
+    sched = max(1, int(cu.warp_schedulers))
+    warps_cta = max(sched, int(num_warps)) if (num_warps is not None and int(num_warps) > 0) else sched
+    cta_threads = warps_cta * warp_size
+
+    min_mma_m = min((int(m.tile_m) for m in cu.mma_units), default=sched)
+    min_mma_n = min((int(m.tile_n) for m in cu.mma_units), default=sched)
+    min_bq = _ceil_pow2(max(min_mma_m, sched))
+    min_bkv = _ceil_pow2(max(warp_size, min_mma_n))
+
+    sram_bq_cap = _floor_pow2(max(min_bq, int(usable_sram // max(1.0, dk * eb))))
+    max_bq = min(_floor_pow2(max(min_bq, int(plan_bm))), sram_bq_cap) if int(plan_bm) > 0 else sram_bq_cap
+    sram_bkv_cap = _floor_pow2(max(min_bkv, int(usable_sram // max(1.0, dk * eb))))
+    if plan_bk is not None and int(plan_bk) > 0:
+        max_bkv = min(_floor_pow2(max(min_bkv, int(plan_bk))), sram_bkv_cap)
+    else:
+        max_bkv = sram_bkv_cap
+
+    bq_cands: List[int] = []
+    v = min_bq
+    while v <= max_bq:
+        bq_cands.append(v)
+        v <<= 1
+    if not bq_cands:
+        bq_cands = [min_bq]
+
+    bkv_cands: List[int] = []
+    v = min_bkv
+    while v <= max_bkv:
+        bkv_cands.append(v)
+        v <<= 1
+    if not bkv_cands:
+        bkv_cands = [min_bkv]
+
+    min_bv = min(dv, _ceil_pow2(max(warp_size, min_mma_n)))
+    bv_cands: List[int] = [dv]
+    bv_cur = _floor_pow2(dv - 1) if dv > 1 else 1
+    while bv_cur >= min_bv:
+        if bv_cur not in bv_cands:
+            bv_cands.append(bv_cur)
+        bv_cur >>= 1
+
+    mma_ops = max(
+        (float(m.ops_per_cycle) for m in cu.mma_units if m.operand == HwOperand.BF16),
+        default=max(float(cu.alu_f32_ops_per_cycle), 1.0),
+    )
+    sfu_ops = max(float(cu.sfu_ops_per_cycle), 1.0)
+    alu_ops = max(float(cu.alu_f32_ops_per_cycle), 1.0)
+    max_ctas_by_warps = max(1, min(int(cu.max_resident_tgs_per_cu), int(cu.max_warps_per_cu) // warps_cta))
+    addr_regs = 2 * max(1, int(cu.reg_alloc_granularity))
+
+    best_key: Optional[Tuple[float, bool, float, int, int, int]] = None
+    best_plan: Optional[AttentionSramTiling] = None
+
+    for bq in bq_cands:
+        for bkv in bkv_cands:
+            score_sram = bq * bkv * 4
+            for bv in bv_cands:
+                sram_req = int(math.ceil((bq * dk + bkv * (dk + bv)) * eb)) + score_sram
+                if sram_req > usable_sram:
+                    continue
+                o_words = (bq * bv + 2 * bq + cta_threads - 1) // cta_threads
+                sp_words = (bq * bkv + cta_threads - 1) // cta_threads
+                regs_req = o_words + sp_words + addr_regs
+                if regs_req > cu.max_regs_per_thread_for(warps_cta, 1):
+                    continue
+                ctas = 1
+                for c in range(2, max_ctas_by_warps + 1):
+                    if sram_req <= cu.sram_per_cta(c) and regs_req <= cu.max_regs_per_thread_for(warps_cta, c):
+                        ctas = c
+                    else:
+                        break
+                v_passes = (dv + bv - 1) // bv
+                useful_flops = 2.0 * bq * bkv * (dk + dv)
+                eff_hbm_bytes = (v_passes * (bq * dk + bkv * dk) + bkv * dv) * eb
+                ai = useful_flops / max(eff_hbm_bytes, 1.0)
+                t_mma = (2.0 * bq * bkv * (v_passes * dk + dv)) / mma_ops
+                t_sfu = (bq * bkv * v_passes) / sfu_ops
+                t_alu = (bq * dv + 2.0 * bq * bkv * v_passes) / alu_ops
+                compute_eff = t_mma / max(t_mma + t_sfu + t_alu, 1e-9)
+                res_warps = ctas * warps_cta
+                hiding = res_warps / (res_warps + float(sched))
+                score = ai * compute_eff * hiding
+                full_dv = bv == dv
+                key = (score, full_dv, ai, bkv, bq, -regs_req)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_plan = AttentionSramTiling(
+                        bq=bq,
+                        bkv=bkv,
+                        full_dv_resident=full_dv,
+                        sram_bytes=sram_req,
+                        ctas_per_cu=ctas,
+                        arithmetic_intensity=round(ai, 4),
+                    )
+
+    if best_plan is not None:
+        return best_plan
+
+    # Fallback when head_dim itself exceeds usable SRAM: stream along d_k sub-tiles
+    bk_d = _floor_pow2(dk - 1) if dk > 1 else 1
+    score_sram = min_bq * min_bkv * 4
+    while bk_d > min_bv:
+        sram_req = int(math.ceil((min_bq * bk_d + min_bkv * (bk_d + min_bv)) * eb)) + score_sram
+        if sram_req <= usable_sram:
+            break
+        bk_d >>= 1
+    sram_req = int(math.ceil((min_bq * bk_d + min_bkv * (bk_d + min_bv)) * eb)) + score_sram
+    useful_flops = 2.0 * min_bq * min_bkv * (bk_d + min_bv)
+    eff_hbm_bytes = max((min_bq * bk_d + min_bkv * (bk_d + min_bv)) * eb, 1.0)
+    return AttentionSramTiling(
+        bq=min_bq,
+        bkv=min_bkv,
+        full_dv_resident=False,
+        sram_bytes=sram_req,
+        ctas_per_cu=1,
+        arithmetic_intensity=round(useful_flops / eff_hbm_bytes, 4),
+    )
+
+
 def select_streaming_softmax_schedule(
     sc: "StreamingSoftmaxContract",
     *,
@@ -826,14 +988,24 @@ def select_streaming_softmax_schedule(
     assert plan is not None, "TileMonoidIR failed to produce a feasible ParetoTilePlan"
 
     cu = node.primary_cu
-    full_dv_cap = 256 if cu.usable_sram_bytes >= 64 * 1024 else 128
-    bq = min(int(plan.bm), 32 if cu.usable_sram_bytes < 64 * 1024 else 64)
-    bkv = min(int(plan.bk), 64 if sc.D_k <= 128 else 32)
+    q_bpe = sum(int(s.col_extent) * _ATOM_BPE.get(s.atom, 16.0) for s in qd.strata) / max(1, int(sc.D_k))
+    k_bpe = sum(int(s.col_extent) * _ATOM_BPE.get(s.atom, 16.0) for s in kd.strata) / max(1, int(sc.D_k))
+    v_bpe = sum(int(s.col_extent) * _ATOM_BPE.get(s.atom, 16.0) for s in vd.strata) / max(1, int(sc.D_v))
+    elem_bytes = max(q_bpe, k_bpe, v_bpe) / 8.0
+    tiling = solve_attention_sram_tiling(
+        cu,
+        int(sc.D_k),
+        elem_bytes,
+        int(plan.bm),
+        d_v=int(sc.D_v),
+        plan_bk=int(plan.bk),
+        num_warps=int(plan.num_subgroups),
+    )
 
     return StreamingSoftmaxSchedule(
-        bq=bq,
-        bkv=bkv,
-        full_dv_resident=(sc.D_v <= full_dv_cap),
+        bq=tiling.bq,
+        bkv=tiling.bkv,
+        full_dv_resident=tiling.full_dv_resident,
         use_exp2=True,
         split_causal_loops=True,
         conditional_rescale=True,

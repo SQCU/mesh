@@ -185,6 +185,7 @@ struct CrossingSlot {
   uint32_t pages_per_frame = 1;
   uint32_t last_page_bytes = 4096;
   uint32_t src_base_page = MESH_PAGE_NONE;
+  uint32_t tx_gen_stride = 0;
   uint32_t total_src_pages = 0;
   uint32_t tx_frames = 1;
   uint32_t ep_offsets[5] = {};  // EP2/EP4 static row ownership
@@ -354,6 +355,10 @@ Launch launch_for(uint32_t world, const char *kernel, uint32_t N, uint32_t K) {
     }
   }
   return kWideRows;
+}
+
+static inline bool tiled_rows_has_batch(uint32_t B) {
+  return B == 1u || B == 2u;
 }
 
 std::string launch_name(const char *kernel, uint32_t B, const Launch &l) {
@@ -4791,7 +4796,7 @@ static bool submit_db_range(mesh_graph *g, const Doorbell &d, uint32_t p_start, 
   const uint32_t pe = std::min<uint32_t>(ppf, p_end);
   const uint32_t src0 = (d.src_page_override != MESH_PAGE_NONE)
                             ? d.src_page_override
-                            : (c.src_base_page + d.g_slot * ppf * c.tx_frames);
+                            : (c.src_base_page + d.g_slot * ((c.tx_gen_stride != 0u) ? c.tx_gen_stride : (ppf * c.tx_frames)));
 
   if (d.kind == DB_REDUCE) {
     rxfers.clear();
@@ -5104,9 +5109,14 @@ static inline uint16_t crossing_epoch(const mesh_graph *g, uint32_t cid) {
   return static_cast<uint16_t>(0x8000u | seq);
 }
 
+static inline uint32_t crossing_tx_src_page(const CrossingSlot &c, uint32_t g_slot) {
+  const uint32_t stride = (c.tx_gen_stride != 0u) ? c.tx_gen_stride : (c.pages_per_frame * c.tx_frames);
+  return c.src_base_page + g_slot * stride;
+}
+
 static inline id<MTLBuffer> crossing_send_buf(const mesh_graph *g, const CrossingSlot &c, uint32_t g_slot,
                                               NSUInteger &out_off) {
-  const uint32_t pg = c.src_base_page + g_slot * c.pages_per_frame * c.tx_frames;
+  const uint32_t pg = crossing_tx_src_page(c, g_slot);
   if (g->tx_slab_buf != nil && pg >= g->tx_slab_base_page) {
     out_off = g->tx_slab_bias + static_cast<NSUInteger>(pg - g->tx_slab_base_page) * MESH_PAGE_BYTES;
     return g->tx_slab_buf;
@@ -5235,7 +5245,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
   if (op.dtype == MG_DTYPE_BF16) {
     const uint32_t gpu_cores = query_local_gpu_cores();
     const uint32_t sram_b = query_local_sram_bytes(g->dev);
-    if ((!do_pub || zc_by_page != MESH_PAGE_NONE) && g->lib_air && M >= 32u && (K % 64u == 0u)) {
+    if ((!do_pub || zc_by_page != MESH_PAGE_NONE) && g->lib_air && M > 0u && (K % 64u == 0u)) {
       struct mesh_air_tile_cand cands[4];
       mesh_caps_rank_air_tiles(gpu_cores, sram_b, M, N, K, 0u, cands);
       for (int ci = 0; ci < 4; ++ci) {
@@ -5261,83 +5271,64 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         }
       }
     }
-    // 0. Small K <= 64 (e.g. loop controller gain/forget [D, 64]): sub-warp k_lanes=8, 100% lane utilization!
-    if (!do_pub && M <= 2u && K <= 64u && K >= 8u && (K & 3u) == 0u) {
-      id<MTLComputePipelineState> pso = get_pso(g, g->lib_core, "mg_gemv_smallk_bf16");
-      [enc setComputePipelineState:pso];
-      [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
-      [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
-      [enc setBuffer:by.mtl offset:by.off atIndex:2];
-      const uint32_t su[3] = {M, N, K};
-      [enc setBytes:su length:sizeof(su) atIndex:3];
-      [enc dispatchThreadgroups:MTLSizeMake((N + 15u) / 16u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-      return;
-    }
-    // 1. M=1,2: M5-Ultra tuned tiled_rows (gemv_rows / gemv_publish)
-    if (M <= 2 && K % 32 == 0) {
-      const char *kbase = inline_pub ? "gemv_publish" : "gemv_rows";
-      const Launch l = launch_for(static_cast<uint32_t>(g->world_size), kbase, N, K);
-      const uint32_t rows_per_tg = (l.sg / l.s) * l.rows;
-      if (N % rows_per_tg == 0 && K % (l.s * l.vec) == 0) {
-        id<MTLComputePipelineState> pso = get_pso(g, g->lib_core, launch_name(kbase, M, l));
+    const uint32_t bf16_path = mesh_caps_solve_bf16_linear_path(
+        gpu_cores, sram_b, M, N, K, inline_pub ? 1u : 0u);
+    if (bf16_path == MESH_BF16_PATH_GEMV_SUBWARP) {
+      if (!do_pub && K > 0u && (K & 3u) == 0u && mesh_caps_prefer_smallk_subwarp(gpu_cores, M, N, K)) {
+        id<MTLComputePipelineState> pso = get_pso(g, g->lib_core, "mg_gemv_smallk_bf16");
         [enc setComputePipelineState:pso];
         [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
         [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
         [enc setBuffer:by.mtl offset:by.off atIndex:2];
-        if (inline_pub) {
-          [enc setBuffer:send_buf offset:send_off atIndex:3];
-          [enc setBuffer:g->db_buf offset:0 atIndex:4];
-          [enc setBuffer:g->counter_buf offset:done_off atIndex:5];
-          const uint32_t dims[6] = {N, K, db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), wmode};
-          [enc setBytes:dims length:sizeof(dims) atIndex:6];
-        } else {
-          const uint32_t dims[2] = {N, K};
-          [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        const uint32_t su[3] = {M, N, K};
+        [enc setBytes:su length:sizeof(su) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 15u) / 16u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+      }
+      if (tiled_rows_has_batch(M) && K > 0u && (K % 32u == 0u)) {
+        const char *kbase = inline_pub ? "gemv_publish" : "gemv_rows";
+        const Launch l = launch_for(static_cast<uint32_t>(g->world_size), kbase, N, K);
+        const uint32_t rows_per_tg = (l.sg / l.s) * l.rows;
+        if (N % rows_per_tg == 0 && K % (l.s * l.vec) == 0) {
+          id<MTLComputePipelineState> pso = get_pso(g, g->lib_core, launch_name(kbase, M, l));
+          [enc setComputePipelineState:pso];
+          [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+          [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
+          [enc setBuffer:by.mtl offset:by.off atIndex:2];
+          if (inline_pub) {
+            [enc setBuffer:send_buf offset:send_off atIndex:3];
+            [enc setBuffer:g->db_buf offset:0 atIndex:4];
+            [enc setBuffer:g->counter_buf offset:done_off atIndex:5];
+            const uint32_t dims[6] = {N, K, db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), wmode};
+            [enc setBytes:dims length:sizeof(dims) atIndex:6];
+          } else {
+            const uint32_t dims[2] = {N, K};
+            [enc setBytes:dims length:sizeof(dims) atIndex:3];
+          }
+          [enc dispatchThreadgroups:MTLSizeMake(N / rows_per_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * l.sg, 1, 1)];
+          if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
+            if (concurrent) emit_buf_barrier(enc, by.mtl);
+            if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
+            else encode_doorbell_pub(g, enc, db_slot, seq);
+          }
+          return;
         }
-        [enc dispatchThreadgroups:MTLSizeMake(N / rows_per_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * l.sg, 1, 1)];
-        if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
-          if (concurrent) emit_buf_barrier(enc, by.mtl);
-          if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
-          else encode_doorbell_pub(g, enc, db_slot, seq);
-        }
+      }
+      if (!do_pub && K > 0u && (K & 3u) == 0u) {
+        id<MTLComputePipelineState> pso = get_pso(g, g->lib_core, "mg_gemv_smallk_bf16");
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+        [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
+        [enc setBuffer:by.mtl offset:by.off atIndex:2];
+        const uint32_t su[3] = {M, N, K};
+        [enc setBytes:su length:sizeof(su) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 15u) / 16u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
       }
     }
-    // 2. M=3..15: single-pass (M<=8) or 2-pass (M=9..15) gemm_rows_wide / gemm_publish_wide
-    if (M >= 3 && M <= 15 && K % 4 == 0) {
-      const int passes = static_cast<int>((M + 7) / 8);
-      const int nv = static_cast<int>((M + passes - 1) / passes);
-      const int kl = (passes == 1) ? 32 : 16;
-      const std::string kn = std::string(inline_pub ? "gemm_publish_wide_" : "gemm_rows_wide_") +
-                             std::to_string(nv) + "_" + std::to_string(kl);
-      id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, kn);
-      [enc setComputePipelineState:pso];
-      [enc setBuffer:bw.mtl offset:bw.off atIndex:0];
-      [enc setBuffer:bx.mtl offset:bx.off atIndex:1];
-      [enc setBuffer:by.mtl offset:by.off atIndex:3];
-      const int dims[5] = {static_cast<int>(K), static_cast<int>(N), static_cast<int>(M), static_cast<int>(K), static_cast<int>(K)};
-      [enc setBytes:dims length:sizeof(dims) atIndex:4];
-      if (inline_pub) {
-        [enc setBuffer:send_buf offset:send_off atIndex:5];
-        [enc setBuffer:g->db_buf offset:0 atIndex:6];
-        [enc setBuffer:g->counter_buf offset:done_off atIndex:7];
-        const uint32_t pcfg[4] = {db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), wmode};
-        [enc setBytes:pcfg length:sizeof(pcfg) atIndex:8];
-      }
-      const int rows_per_tg = (32 / kl) * (kl / 8);
-      [enc dispatchThreadgroups:MTLSizeMake(passes, (static_cast<int>(N) + rows_per_tg - 1) / rows_per_tg, 1)
-          threadsPerThreadgroup:MTLSizeMake(32 * (kl / 8), 1, 1)];
-      if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
-        if (concurrent) emit_buf_barrier(enc, by.mtl);
-        if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
-        else encode_doorbell_pub(g, enc, db_slot, seq);
-      }
-      return;
-    }
-    // 3. M>=16, N%32==0, K%64==0: Metal 4 MPP NAX tensor ops (zero-copy /mesh0 page table unlocks fast 64x64 NAX!).
-    const bool nax_m_ok = (!inline_pub) ? (M >= 16) : (M == 16 || (M >= 32 && M % 32 == 0));
-    if (nax_m_ok && N % 32 == 0 && K % 64 == 0) {
-      if (!inline_pub && M >= 128 && M % 64 == 0 && N >= 64 && N % 64 == 0) {
+    const bool nax_m_ok = (!inline_pub) ? (M > 0u) : (M == 16u || (M > 0u && (M % 32u == 0u)));
+    if (bf16_path >= MESH_BF16_PATH_NAX_32 && nax_m_ok && N > 0u && (N % 32u == 0u) && K > 0u && (K % 64u == 0u)) {
+      if (bf16_path == MESH_BF16_PATH_NAX_128 && !inline_pub && (M % 64u == 0u) && (N % 64u == 0u)) {
         id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, "gemm_rows_nax_2_2_2_2_1");
         const int tm = static_cast<int>(M) / 64;
         const int tn = static_cast<int>(N) / 64;
@@ -5357,21 +5348,23 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         }
         return;
       }
-      const uint32_t nax_tm = mesh_caps_solve_nax_tile_m(
-          gpu_cores, sram_b, M, N, K, 16u, (M == 16u) ? 1u : 0u, 1u, 1u);
-      const int um = (M == 16u) ? 1 : 2;
-      int sm = 1, ks = 4;
-      if (M > 128u) {
+      int um = 2, sm = 1, ks = 4;
+      if (bf16_path == MESH_BF16_PATH_NAX_32) {
+        um = (((M + 15u) / 16u) == 1u) ? 1 : 2;
+        sm = 1;
+        ks = 4;
+      } else if (bf16_path == MESH_BF16_PATH_NAX_64) {
+        um = 2;
+        sm = (inline_pub && (M % 64u != 0u)) ? 1 : 2;
+        const uint64_t grid_64 = static_cast<uint64_t>((M + 63u) / 64u) * static_cast<uint64_t>(N / 32u);
+        ks = (sm == 1) ? 4 : ((!inline_pub && grid_64 < static_cast<uint64_t>(gpu_cores) && sram_b >= 16384u) ? 3 : 1);
+      } else {
+        um = 2;
         sm = (M % 128u == 0u) ? 4 : ((M % 64u == 0u) ? 2 : 1);
         ks = 1;
-      } else if (um == 2 && M > 64u && N > 64u) {
-        sm = std::min<int>(8, (static_cast<int>(M) + 31) / 32);
-        ks = (sm == 1) ? 4 : 1 + 4 / sm;
-      } else if ((!inline_pub) && um == 2 && M > 32u && N >= 64u && nax_tm >= 64u) {
-        sm = 2;
-        ks = 3;
       }
-      const bool fused_direct_nax = (!inline_pub) && use_direct_ring && (M == 16 || (M >= 32 && M % 32 == 0));
+      const uint32_t tile_m_stride = static_cast<uint32_t>(16 * um * sm);
+      const bool fused_direct_nax = (!inline_pub) && use_direct_ring && (M % tile_m_stride == 0u);
       const bool use_pub_nax = inline_pub || fused_direct_nax;
       const std::string kn = std::string(use_pub_nax ? "gemm_publish_nax_" : "gemm_rows_nax_") +
                              std::to_string(um) + "_" + std::to_string(sm) + "_" + std::to_string(ks);
@@ -5410,6 +5403,36 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       }
       [enc dispatchThreadgroups:MTLSizeMake(tm * tn, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * sm * ks, 1, 1)];
       if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE && !fused_direct_nax) {
+        if (concurrent) emit_buf_barrier(enc, by.mtl);
+        if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
+        else encode_doorbell_pub(g, enc, db_slot, seq);
+      }
+      return;
+    }
+    if (M >= 2u && K > 0u && (K % 4u == 0u)) {
+      const int passes = static_cast<int>((M + 7u) / 8u);
+      const int nv = static_cast<int>((M + static_cast<uint32_t>(passes) - 1u) / static_cast<uint32_t>(passes));
+      const int kl = (passes == 1) ? 32 : 16;
+      const std::string kn = std::string(inline_pub ? "gemm_publish_wide_" : "gemm_rows_wide_") +
+                             std::to_string(nv) + "_" + std::to_string(kl);
+      id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, kn);
+      [enc setComputePipelineState:pso];
+      [enc setBuffer:bw.mtl offset:bw.off atIndex:0];
+      [enc setBuffer:bx.mtl offset:bx.off atIndex:1];
+      [enc setBuffer:by.mtl offset:by.off atIndex:3];
+      const int dims[5] = {static_cast<int>(K), static_cast<int>(N), static_cast<int>(M), static_cast<int>(K), static_cast<int>(K)};
+      [enc setBytes:dims length:sizeof(dims) atIndex:4];
+      if (inline_pub) {
+        [enc setBuffer:send_buf offset:send_off atIndex:5];
+        [enc setBuffer:g->db_buf offset:0 atIndex:6];
+        [enc setBuffer:g->counter_buf offset:done_off atIndex:7];
+        const uint32_t pcfg[4] = {db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), wmode};
+        [enc setBytes:pcfg length:sizeof(pcfg) atIndex:8];
+      }
+      const int rows_per_tg = (32 / kl) * (kl / 8);
+      [enc dispatchThreadgroups:MTLSizeMake(passes, (static_cast<int>(N) + rows_per_tg - 1) / rows_per_tg, 1)
+          threadsPerThreadgroup:MTLSizeMake(32 * (kl / 8), 1, 1)];
+      if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
         if (concurrent) emit_buf_barrier(enc, by.mtl);
         if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
         else encode_doorbell_pub(g, enc, db_slot, seq);
@@ -5460,7 +5483,7 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
   const uint32_t src_page_for_slot =
       (zc_page != MESH_PAGE_NONE)
           ? zc_page
-          : ((c.src_base_page != MESH_PAGE_NONE) ? (c.src_base_page + g_slot * c.pages_per_frame * c.tx_frames) : MESH_PAGE_NONE);
+          : ((c.src_base_page != MESH_PAGE_NONE) ? crossing_tx_src_page(c, g_slot) : MESH_PAGE_NONE);
   const bool use_direct_ring = (g->gpu_ring_id >= 0) && c.direct_gpu_ring &&
                                c.static_src_page[g_slot] == src_page_for_slot;
   uint32_t db_slot = 0;
@@ -5613,15 +5636,15 @@ static void encode_ep(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const mes
     c.active_db_slot = alloc_db(g, c.ep_reduce ? DB_REDUCE : DB_GATHER, op.u[0], slot, cfg.pages, c.last_page_bytes,
                                 c.red_op, c.active_db_seq, event_wait, zc_ep_page);
     if (zc_ep_page == MESH_PAGE_NONE) {
-      const NSUInteger tx =
-          g->arena_bias + (c.src_base_page + NSUInteger(slot) * cfg.pages * c.tx_frames) * MESH_PAGE_BYTES;
+      NSUInteger tx = 0;
+      id<MTLBuffer> tx_buf = crossing_send_buf(g, c, slot, tx);
       [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ep_send_pages")];
       [enc setBuffer:ring.mtl offset:ring_off atIndex:0];
-      [enc setBuffer:g->arena_buf offset:tx atIndex:1];
+      [enc setBuffer:tx_buf offset:tx atIndex:1];
       [enc setBytes:&cfg length:sizeof(cfg) atIndex:2];
       [enc dispatchThreads:MTLSizeMake(NSUInteger(cfg.pages) * (MESH_PAGE_BYTES / 2), c.tx_frames, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-      emit_buf_barrier(enc, g->arena_buf);
+      emit_buf_barrier(enc, tx_buf);
     }
     bell(0);
     return;
@@ -6564,7 +6587,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
       case MG_OP_GATE_UP_ACT: {
         const BufSlot &bx = g->bufs[op.in[0]], &bwg = g->bufs[op.in[1]], &bwu = g->bufs[op.in[2]], &bo = g->bufs[op.out[0]];
         const uint32_t B = op.u[0], N = op.u[1], K = op.u[2], act_kind = op.u[3];
-        if (B <= 2 && K % 32 == 0) {
+        const uint32_t gpu_cores = query_local_gpu_cores();
+        const uint32_t sram_b = query_local_sram_bytes(g->dev);
+        if (tiled_rows_has_batch(B) && K > 0u && (K % 32u == 0u) &&
+            mesh_caps_prefer_simd_gemv(gpu_cores, sram_b, B, N, K, 16u, 32u)) {
           const Launch l = launch_for(static_cast<uint32_t>(g->world_size), "gate_up_geglu", N, K);
           const uint32_t rows_per_tg = (l.sg / l.s) * l.rows;
           [enc setComputePipelineState:get_pso(g, g->lib_core, launch_name("gate_up_act", B, l))];
@@ -6613,7 +6639,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
       case MG_OP_PLE_GATE: {
         const BufSlot &bx = g->bufs[op.in[0]], &bwg = g->bufs[op.in[1]], &bpli = g->bufs[op.in[2]], &bo = g->bufs[op.out[0]];
         const uint32_t B = op.u[0], N = op.u[1], K = op.u[2], stride = op.u[3], layer = op.u[4];
-        if (B <= 2 && K % 32 == 0) {
+        const uint32_t gpu_cores = query_local_gpu_cores();
+        const uint32_t sram_b = query_local_sram_bytes(g->dev);
+        if (tiled_rows_has_batch(B) && K > 0u && (K % 32u == 0u) &&
+            mesh_caps_prefer_simd_gemv(gpu_cores, sram_b, B, N, K, 16u, 32u)) {
           const Launch l = launch_for(static_cast<uint32_t>(g->world_size), "ple_gate", N, K);
           const uint32_t rows_per_tg = (l.sg / l.s) * l.rows;
           [enc setComputePipelineState:get_pso(g, g->lib_core, launch_name("ple_gate", B, l))];
@@ -6703,16 +6732,17 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         uint64_t seq = 0;
         CrossingSlot *c = has_net ? &g->crossings[cid] : nullptr;
         NSUInteger send_off = 0;
+        id<MTLBuffer> send_buf = blbest.mtl;
         if (has_net) {
           db_slot = alloc_db(g, DB_ARGMAX, cid, g_slot, 1u, B * 8u, 0u, seq);
-          send_off = g->arena_bias + static_cast<NSUInteger>(c->src_base_page + g_slot) * MESH_PAGE_BYTES;
+          send_buf = crossing_send_buf(g, *c, g_slot, send_off);
         }
         const uint32_t gp[8] = {P, offset, B, static_cast<uint32_t>(g->world_size), db_slot,
                                 static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), upd};
         [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_argmax_pick_pub")];
         [enc setBuffer:bpart.mtl offset:bpart.off atIndex:0];
         [enc setBuffer:blbest.mtl offset:blbest.off atIndex:1];
-        [enc setBuffer:(has_net ? g->arena_buf : blbest.mtl) offset:send_off atIndex:2];
+        [enc setBuffer:send_buf offset:send_off atIndex:2];
         [enc setBuffer:(has_net ? g->db_buf : blbest.mtl) offset:0 atIndex:3];
         [enc setBuffer:bout.mtl offset:out_off atIndex:4];
         [enc setBuffer:btok.mtl offset:btok.off atIndex:5];
@@ -7112,8 +7142,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &bdy = g->bufs[op.in[0]], &bw = g->bufs[op.in[1]], &bdx = g->bufs[op.out[0]];
         const int M = static_cast<int>(op.u[0]), N = static_cast<int>(op.u[1]), K = static_cast<int>(op.u[2]);
         const int accum = static_cast<int>(op.u[3]);
-        if (M >= 32 && (M % 32) == 0 && N >= 32 && (N % 32) == 0 && K >= 64 && (K % 64) == 0) {
-          const bool use_64 = (M >= 64 && M % 64 == 0 && N >= 64 && N % 64 == 0);
+        const uint32_t bwd_mode = mesh_caps_prefer_nax_bwd(
+            query_local_gpu_cores(), query_local_sram_bytes(g->dev), op.u[0], op.u[1], op.u[2], 0u);
+        if (bwd_mode != MESH_BWD_GENERIC) {
+          const bool use_64 = (bwd_mode == MESH_BWD_NAX_64_OR_KS4);
           id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, use_64 ? "gemm_nt_nax_2_2_2_2_1" : "gemm_nt_nax_2_2_1_1_1");
           const int tm = use_64 ? (M / 64) : ((M + 31) / 32);
           const int tn = use_64 ? (N / 64) : ((N + 31) / 32);
@@ -7142,8 +7174,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const BufSlot &bdy = g->bufs[op.in[0]], &bx = g->bufs[op.in[1]], &bdw = g->bufs[op.out[0]];
         const int M_out = static_cast<int>(op.u[0]), N_out = static_cast<int>(op.u[1]), K_red = static_cast<int>(op.u[2]);
         const int accum = static_cast<int>(op.u[3]);
-        if (M_out >= 32 && (M_out % 32) == 0 && N_out >= 32 && (N_out % 32) == 0 && K_red >= 64 && (K_red % 64) == 0) {
-          const bool use_ks4 = (K_red >= 256);
+        const uint32_t bwd_mode = mesh_caps_prefer_nax_bwd(
+            query_local_gpu_cores(), query_local_sram_bytes(g->dev), op.u[0], op.u[1], op.u[2], 1u);
+        if (bwd_mode != MESH_BWD_GENERIC) {
+          const bool use_ks4 = (bwd_mode == MESH_BWD_NAX_64_OR_KS4);
           id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, use_ks4 ? "gemm_gradw_nax_2_2_1_1_4" : "gemm_gradw_nax_2_2_1_1_1");
           const int tm = (M_out + 31) / 32;
           const int tn = (N_out + 31) / 32;
@@ -7502,7 +7536,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBuffer:bs.mtl offset:bs.off atIndex:0];
           [enc setBytes:op.u length:sizeof(op.u) atIndex:1];
           [enc dispatchThreads:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(M, 256u), 1, 1)];
-        } else if (K <= 512u) {
+        } else if (mesh_caps_solve_reduce_sgs(query_local_gpu_cores(), query_local_sram_bytes(g->dev), K) == 1u) {
           [enc setComputePipelineState:get_pso(g, g->lib_gemm, "fwht64_pack_i8_sg")];
           [enc setBuffer:bsrc.mtl offset:bsrc.off atIndex:0];
           [enc setBuffer:bq.mtl offset:bq.off atIndex:1];
@@ -8231,7 +8265,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             const uint32_t db_slot = alloc_db(g, kind, cid, g_slot, c->pages_per_frame, c->last_page_bytes, c->red_op, seq);
             c->active_db_slot = db_slot;
             c->active_db_seq = seq;
-            const NSUInteger send_off = g->arena_bias + static_cast<NSUInteger>(c->src_base_page + g_slot * c->pages_per_frame) * MESH_PAGE_BYTES;
+            NSUInteger send_off = 0;
+            id<MTLBuffer> send_buf = crossing_send_buf(g, *c, g_slot, send_off);
             const NSUInteger done_off = static_cast<NSUInteger>(cid & 63u) * 64u;
             const uint32_t pcfg[4] = {db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), static_cast<uint32_t>(c->wire_mode)};
             [enc setComputePipelineState:get_pso(g, g->lib_wcodec,
@@ -8242,7 +8277,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBuffer:bm.mtl offset:bm.off atIndex:3];
             [enc setBuffer:by.mtl offset:by.off atIndex:4];
             [enc setBytes:&gp length:sizeof(gp) atIndex:5];
-            [enc setBuffer:g->arena_buf offset:send_off atIndex:6];
+            [enc setBuffer:send_buf offset:send_off atIndex:6];
             [enc setBuffer:g->db_buf offset:0 atIndex:7];
             [enc setBuffer:g->counter_buf offset:done_off atIndex:8];
             [enc setBytes:pcfg length:sizeof(pcfg) atIndex:9];
@@ -8311,7 +8346,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         // sparse_k == 0, and atom in {INT4_SYM, INT6_SYM, INT8_SYM}!
         if (g->lib_air && cdesc.atom == MG_ATOM_BF16 && cdesc.sparse_k == 0u &&
             act_mode == 0u && gp.softcap == 0.0f && x_dt == 0u && out_dt == 0u &&
-            M >= 32u && (K % 64u == 0u)) {
+            M > 0u && (K % 64u == 0u)) {
           const uint32_t acc = gp.accum_out ? 1u : 0u;
           struct mesh_air_tile_cand cands[4];
           mesh_caps_rank_air_tiles(gpu_cores, sram_b, M, N, K, 0u, cands);
@@ -8482,7 +8517,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                   const uint32_t zc_page = buf_mesh0_page_at(g, by.mtl, by.off, static_cast<uint64_t>(c.n_elems) * c.esize);
                   const uint32_t src_page = (zc_page != MESH_PAGE_NONE)
                       ? zc_page
-                      : ((c.src_base_page != MESH_PAGE_NONE) ? (c.src_base_page + g_slot * c.pages_per_frame * c.tx_frames) : MESH_PAGE_NONE);
+                      : ((c.src_base_page != MESH_PAGE_NONE) ? crossing_tx_src_page(c, g_slot) : MESH_PAGE_NONE);
                   const bool write_send = (zc_page == MESH_PAGE_NONE);
                   if (g->gpu_ring_id >= 0 && c.direct_gpu_ring && c.static_src_page[g_slot] == src_page) {
                     const uint16_t ep = crossing_epoch(g, cid);
@@ -9106,10 +9141,13 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         rp.bm_tile = 64u; rp.n_tiles_0 = n_tiles_0; rp.n_tiles_1 = n_tiles_1;
         rp.route_scale = (op.f[1] > 0.0f) ? op.f[1] : 1.0f;
 
-        if (M <= 16u && !is_lut) {
+        const uint32_t moe_gpu_cores = query_local_gpu_cores();
+        const uint32_t moe_sram_b = query_local_sram_bytes(g->dev);
+        const uint32_t rtr_path = mesh_caps_solve_moe_router_path(moe_gpu_cores, moe_sram_b, M, E, D);
+        if (rtr_path != MESH_MOE_ROUTER_INDIRECT_BATCH && !is_lut) {
           const bool use_grouped_smallm = (M >= 2u && total_slots <= 256u && E <= 512u &&
                                            (codec == MG_CODEC_NVFP4 || codec == MG_CODEC_MXFP8));
-          if (M == 1u && (D % 32u == 0u) && (E % 2u == 0u) && E <= 512u) {
+          if (rtr_path == MESH_MOE_ROUTER_FUSED_M1 && M == 1u && (D % 32u == 0u) && (E % 2u == 0u) && E <= 512u) {
             // Fused high-occupancy multi-TG router GEMV + atomic-last-TG top-k in ONE kernel!
             const NSUInteger route_done_off = 8192u + static_cast<NSUInteger>((op.u[5] + op.in[1]) & 63u) * 64u;
             [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_moe_route_gemv_topk_multi")];
@@ -9125,9 +9163,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc dispatchThreadgroups:MTLSizeMake(E / 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
           } else {
-            // Stage 0: high-occupancy vectorized router GEMV/GEMM (M=2..16)
+            // Stage 0: high-occupancy vectorized router GEMV/GEMM
             bool did_fast_rtr = false;
-            if (M <= 2u && (D % 32u == 0u) && (E % 4u == 0u)) {
+            if ((rtr_path == MESH_MOE_ROUTER_GEMV_TILED || rtr_path == MESH_MOE_ROUTER_FUSED_M1) &&
+                tiled_rows_has_batch(M) && (D % 32u == 0u) && (E % 4u == 0u)) {
               const Launch rl = launch_for(static_cast<uint32_t>(g->world_size), "gemv_rows", E, D);
               const uint32_t rptg = (rl.sg / rl.s) * rl.rows;
               if (E % rptg == 0u && D % (rl.s * rl.vec) == 0u) {
@@ -9140,7 +9179,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                 [enc dispatchThreadgroups:MTLSizeMake(E / rptg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32u * rl.sg, 1, 1)];
                 did_fast_rtr = true;
               }
-            } else if (M >= 3u && M <= 16u && (D % 4u == 0u)) {
+            }
+            if (!did_fast_rtr && M >= 2u && (D % 4u == 0u)) {
               const int passes = static_cast<int>((M + 7u) / 8u);
               const int nv = static_cast<int>((M + static_cast<uint32_t>(passes) - 1u) / static_cast<uint32_t>(passes));
               const int kl = (passes == 1) ? 32 : 16;
@@ -9262,13 +9302,14 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             const bool fuse_pub = do_pub && !is_packed && (zc_moe_page == MESH_PAGE_NONE);
             uint32_t db_slot = 0u, wmode = 3u;
             uint64_t seq = 0u;
-            NSUInteger send_off = 0u, done_off = 0u;
+            NSUInteger send_off = by.off, done_off = 0u;
+            id<MTLBuffer> send_buf = by.mtl;
             if (fuse_pub) {
               const uint32_t kind = (c->wire_mode == MG_WIRE_GATHER) ? DB_GATHER : DB_REDUCE;
               db_slot = alloc_db(g, kind, cid, g_slot, c->pages_per_frame, c->last_page_bytes, c->red_op, seq);
               c->active_db_slot = db_slot;
               c->active_db_seq = seq;
-              send_off = g->arena_bias + static_cast<NSUInteger>(c->src_base_page + g_slot * c->pages_per_frame) * MESH_PAGE_BYTES;
+              send_buf = crossing_send_buf(g, *c, g_slot, send_off);
               done_off = static_cast<NSUInteger>(cid & 63u) * 64u;
               wmode = static_cast<uint32_t>(c->wire_mode);
             }
@@ -9277,7 +9318,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBuffer:scr offset:off_exp_out atIndex:0];
             [enc setBuffer:scr offset:off_tw atIndex:1];
             [enc setBuffer:by.mtl offset:by.off atIndex:2];
-            [enc setBuffer:(fuse_pub ? g->arena_buf : by.mtl) offset:(fuse_pub ? send_off : by.off) atIndex:3];
+            [enc setBuffer:send_buf offset:send_off atIndex:3];
             [enc setBuffer:(fuse_pub ? g->db_buf : g->counter_buf) offset:0 atIndex:4];
             [enc setBuffer:g->counter_buf offset:done_off atIndex:5];
             [enc setBytes:rcfg length:sizeof(rcfg) atIndex:6];
@@ -9321,7 +9362,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             const uint32_t db_slot = alloc_db(g, kind, cid, g_slot, c->pages_per_frame, c->last_page_bytes, c->red_op, seq);
             c->active_db_slot = db_slot;
             c->active_db_seq = seq;
-            const NSUInteger send_off = g->arena_bias + static_cast<NSUInteger>(c->src_base_page + g_slot * c->pages_per_frame) * MESH_PAGE_BYTES;
+            NSUInteger send_off = 0;
+            id<MTLBuffer> send_buf = crossing_send_buf(g, *c, g_slot, send_off);
             const NSUInteger done_off = static_cast<NSUInteger>(cid & 63u) * 64u;
             const uint32_t wmode = static_cast<uint32_t>(c->wire_mode);
             const uint32_t pcfg[4] = {db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), wmode};
@@ -9337,7 +9379,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBuffer:by.mtl offset:by.off atIndex:6];
             [enc setBytes:&mp1 length:sizeof(mp1) atIndex:7];
             [enc setBytes:&top_k length:sizeof(top_k) atIndex:8];
-            [enc setBuffer:g->arena_buf offset:send_off atIndex:9];
+            [enc setBuffer:send_buf offset:send_off atIndex:9];
             [enc setBuffer:g->db_buf offset:0 atIndex:10];
             [enc setBuffer:g->counter_buf offset:done_off atIndex:11];
             [enc setBytes:pcfg length:sizeof(pcfg) atIndex:12];
@@ -10784,10 +10826,12 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(D, 256u), 1, 1)];
         if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // Stage 6: dX += d_logits @ router_w (Metal 4 NAX when E % 64 == 0, else exact generic!)
-        if (M >= 32u && (M % 32u) == 0u && D >= 32u && (D % 32u) == 0u && E >= 64u && (E % 64u) == 0u) {
+        // Stage 6: dX += d_logits @ router_w (Metal 4 NAX via physics solver, else exact generic!)
+        const uint32_t moe_bwd_mode = mesh_caps_prefer_nax_bwd(
+            query_local_gpu_cores(), query_local_sram_bytes(g->dev), M, D, E, 0u);
+        if (moe_bwd_mode != MESH_BWD_GENERIC) {
           const int m_i = static_cast<int>(M), n_i = static_cast<int>(D), k_i = static_cast<int>(E);
-          const bool use_64 = (m_i >= 64 && m_i % 64 == 0 && n_i >= 64 && n_i % 64 == 0);
+          const bool use_64 = (moe_bwd_mode == MESH_BWD_NAX_64_OR_KS4);
           id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, use_64 ? "gemm_nt_nax_2_2_2_2_1" : "gemm_nt_nax_2_2_1_1_1");
           const int tm = use_64 ? (m_i / 64) : ((m_i + 31) / 32);
           const int tn = use_64 ? (n_i / 64) : ((n_i + 31) / 32);
@@ -14017,9 +14061,8 @@ int mesh_graph_compile(mesh_graph_t *g) {
       op_compute_us[oi] = tp.est_us;
     }
     if (g->world_size > 1 && !g->crossings.empty()) {
-      // Exact wave-liveness interval coloring of /mesh0 crossing TX + landing slabs
-      // (replaces blind kCrossingRing=8 heuristic: sequential layers use 2 slabs instead of 8,
-      // while concurrent waves get exact conflict-free slabs even above 8).
+      // Exact chordal interval-graph coloring of /mesh0 crossing TX slabs (strict [first_op, last_op]
+      // wave intervals) plus causal wave-liveness coloring of landing slabs.
       const size_t nc = g->crossings.size();
       std::vector<uint32_t> c_first_w(nc, UINT32_MAX), c_last_w(nc, 0u);
       std::vector<bool> c_needs_tx_slab(nc, false);
@@ -14072,15 +14115,37 @@ int mesh_graph_compile(mesh_graph_t *g) {
       }
       for (size_t ci = 0; ci < nc; ++ci) {
         if (!c_seen_tx[ci]) c_needs_tx_slab[ci] = true;
+        if (c_first_w[ci] == UINT32_MAX) {
+          c_first_w[ci] = static_cast<uint32_t>(g->ops.size() + ci);
+          c_last_w[ci] = c_first_w[ci];
+        }
       }
-      // Extend each crossing's liveness to the next causal crossing wave so peer RDMA completes
-      // strictly before any physical TX/landing slab is reused.
+      // Snapshot exact [first_op, last_op] intervals for chordal TX slab coloring before landing horizon extension.
+      const std::vector<uint32_t> c_tx_first_w = c_first_w;
+      const std::vector<uint32_t> c_tx_last_w = c_last_w;
+      std::vector<uint32_t> tx_slab_pages_per_gen(nc, 0u);
+      for (size_t ci = 0; ci < nc; ++ci) {
+        const auto &c = g->crossings[ci];
+        tx_slab_pages_per_gen[ci] = c_needs_tx_slab[ci] ? (c.pages_per_frame * c.tx_frames) : 0u;
+      }
+      std::vector<uint32_t> tx_color(nc, UINT32_MAX);
+      std::vector<uint32_t> tx_color_max_pages(nc, 0u);
+      std::vector<uint32_t> tx_color_offset(nc, 0u);
+      uint32_t n_tx_colors = 0u;
+      uint32_t total_tx_pages = 0u;
+      const int tx_col_rc = mesh_caps_color_crossing_tx_slabs(
+          static_cast<uint32_t>(nc),
+          c_tx_first_w.data(), c_tx_last_w.data(),
+          tx_slab_pages_per_gen.data(), kGenSlots,
+          tx_color.data(), tx_color_max_pages.data(), tx_color_offset.data(),
+          &n_tx_colors, &total_tx_pages);
+      if (tx_col_rc != 0) return tx_col_rc;
+
+      // Extend each crossing's landing liveness to the next causal crossing wave so peer RDMA completes
+      // strictly before any physical landing slab is reused.
       std::vector<uint32_t> sorted_cw;
       sorted_cw.reserve(nc);
-      for (size_t ci = 0; ci < nc; ++ci) {
-        if (c_first_w[ci] == UINT32_MAX) { c_first_w[ci] = static_cast<uint32_t>(ci); c_last_w[ci] = static_cast<uint32_t>(ci); }
-        sorted_cw.push_back(c_last_w[ci]);
-      }
+      for (size_t ci = 0; ci < nc; ++ci) sorted_cw.push_back(c_last_w[ci]);
       std::sort(sorted_cw.begin(), sorted_cw.end());
       sorted_cw.erase(std::unique(sorted_cw.begin(), sorted_cw.end()), sorted_cw.end());
       for (size_t ci = 0; ci < nc; ++ci) {
@@ -14095,9 +14160,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
       }
 
       struct PhysCrossingSlab {
-        uint32_t total_src_pages = 0;
         uint32_t land_per_gen = 0;
-        uint32_t src_base_page = MESH_PAGE_NONE;
         uint32_t land_off = 0;
         id<MTLBuffer> decoded_sum = nil;
         uint32_t max_decoded_bytes = 0;
@@ -14109,8 +14172,6 @@ int mesh_graph_compile(mesh_graph_t *g) {
       uint32_t raw_tx_pages = 0, raw_land_idx = 0;
       for (size_t ci = 0; ci < nc; ++ci) {
         auto &c = g->crossings[ci];
-        // Zero-copy crossings whose TX activation lives in the /mesh0 unified page table need 0 separate TX pages!
-        c.total_src_pages = c_needs_tx_slab[ci] ? (kGenSlots * c.pages_per_frame * c.tx_frames) : 0u;
         const bool is_gather = c.is_argmax || (gather_wire(c.wire_mode) && !c.ep_reduce);
         c.land_per_gen = is_gather ? (static_cast<uint32_t>(g->world_size) * c.pages_per_frame) : c.pages_per_frame;
         raw_tx_pages += kGenSlots * c.pages_per_frame * c.tx_frames;
@@ -14119,7 +14180,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
         const bool packable = !c.ep_crossing && !c.is_argmax;
         uint32_t slab_idx = UINT32_MAX;
         if (packable) {
-          const uint64_t key = (uint64_t(c.total_src_pages) << 32) | (uint64_t(c.tx_frames) << 16) | uint64_t(c.land_per_gen);
+          const uint64_t key = (uint64_t(c.tx_frames) << 32) | uint64_t(c.land_per_gen);
           auto &cand = key_slabs[key];
           const uint32_t fw = c_first_w[ci], lw = c_last_w[ci];
           for (uint32_t si : cand) {
@@ -14132,7 +14193,6 @@ int mesh_graph_compile(mesh_graph_t *g) {
           if (slab_idx == UINT32_MAX) {
             slab_idx = static_cast<uint32_t>(slabs.size());
             PhysCrossingSlab s{};
-            s.total_src_pages = c.total_src_pages;
             s.land_per_gen = c.land_per_gen;
             slabs.push_back(std::move(s));
             cand.push_back(slab_idx);
@@ -14141,7 +14201,6 @@ int mesh_graph_compile(mesh_graph_t *g) {
         } else {
           slab_idx = static_cast<uint32_t>(slabs.size());
           PhysCrossingSlab s{};
-          s.total_src_pages = c.total_src_pages;
           s.land_per_gen = c.land_per_gen;
           slabs.push_back(std::move(s));
         }
@@ -14151,10 +14210,8 @@ int mesh_graph_compile(mesh_graph_t *g) {
         crossing_to_slab[ci] = slab_idx;
       }
 
-      uint32_t total_tx_pages = 0;
       uint32_t total_land_idx = 0;
       for (auto &s : slabs) {
-        total_tx_pages += s.total_src_pages;
         s.land_off = total_land_idx;
         total_land_idx += kGenSlots * s.land_per_gen;
         if (s.max_decoded_bytes > 0u) {
@@ -14165,25 +14222,20 @@ int mesh_graph_compile(mesh_graph_t *g) {
       g->crossing_raw_pages = raw_tx_pages + raw_land_idx;
       g->crossing_alloc_pages = total_tx_pages + total_land_idx;
 
+      uint32_t tx_base_page = MESH_PAGE_NONE;
       if (total_tx_pages > 0u) {
         void *tx_base = nullptr;
         if (mesh_alloc_contiguous(&g->ctx, total_tx_pages, nullptr, &tx_base) != 0) return -1;
-        uint32_t p_cur = mesh0_page_index(&g->ctx, tx_base);
+        tx_base_page = mesh0_page_index(&g->ctx, tx_base);
         const uintptr_t tx_addr = reinterpret_cast<uintptr_t>(tx_base);
         const uintptr_t tx_aln = tx_addr & ~static_cast<uintptr_t>(16383u);
         const size_t tx_bytes = ((static_cast<size_t>(total_tx_pages) * MESH_PAGE_BYTES + (tx_addr - tx_aln) + 16383u) & ~static_cast<size_t>(16383u));
-        g->tx_slab_base_page = p_cur;
+        g->tx_slab_base_page = tx_base_page;
         g->tx_slab_bias = static_cast<NSUInteger>(tx_addr - tx_aln);
         g->tx_slab_buf = [g->dev newBufferWithBytesNoCopy:reinterpret_cast<void *>(tx_aln)
                                                   length:tx_bytes
                                                  options:MTLResourceStorageModeShared
                                              deallocator:nil];
-        for (auto &s : slabs) {
-          if (s.total_src_pages > 0u) {
-            s.src_base_page = p_cur;
-            p_cur += s.total_src_pages;
-          }
-        }
       }
 
       std::vector<uint32_t> my_all_land(total_land_idx, 0);
@@ -14205,7 +14257,16 @@ int mesh_graph_compile(mesh_graph_t *g) {
       for (size_t ci = 0; ci < g->crossings.size(); ++ci) {
         auto &c = g->crossings[ci];
         const auto &s = slabs[crossing_to_slab[ci]];
-        c.src_base_page = s.src_base_page;
+        if (tx_color[ci] != UINT32_MAX && tx_base_page != MESH_PAGE_NONE) {
+          const uint32_t col = tx_color[ci];
+          c.src_base_page = tx_base_page + tx_color_offset[col];
+          c.tx_gen_stride = tx_color_max_pages[col];
+          c.total_src_pages = kGenSlots * tx_color_max_pages[col];
+        } else {
+          c.src_base_page = MESH_PAGE_NONE;
+          c.tx_gen_stride = 0u;
+          c.total_src_pages = 0u;
+        }
         c.decoded_sum = s.decoded_sum;
         c.land_buf = slab_land_bufs[crossing_to_slab[ci]];
         const uint32_t cnt = kGenSlots * c.land_per_gen;
@@ -14291,7 +14352,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
           bool all_ok = true;
           const uint32_t ppf = c.pages_per_frame;
           for (uint32_t g_slot = 0; g_slot < kGenSlots; ++g_slot) {
-            const uint32_t src0 = zc_ok ? c_zc_tx_page[ci] : (c.src_base_page + g_slot * ppf * c.tx_frames);
+            const uint32_t src0 = zc_ok ? c_zc_tx_page[ci] : crossing_tx_src_page(c, g_slot);
             const size_t frame_off = static_cast<size_t>(g_slot) * nr * ppf + static_cast<size_t>(me) * ppf;
             std::vector<struct mesh_xfer> xfers;
             xfers.reserve(static_cast<size_t>(ppf) * (nr - 1u));

@@ -3,6 +3,7 @@
 # and rdma/mesh-graph.h (MG_BUF_TRANSIENT=4, MG_OP_WCODEC_LINEAR=67 .. MG_OP_STOCHASTIC_SAMPLE_VERIFY=78).
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 import math
@@ -60,8 +61,10 @@ from .hardware_model import (
     RTX_5090_NODE,
     derive_codec_bw,
     derive_gemv_mma_crossover_m,
+    derive_local_linear_cost,
     derive_tiling_and_occupancy,
     get_node_arch,
+    solve_tile_plan,
 )
 
 # ---- Buffer, dtype, wire, and op constants matching rdma/mesh-graph.h ----
@@ -2198,13 +2201,323 @@ class PassFuseSoftcapAndActivations:
         return rewrites
 
 
+def solve_norm_sg_count(
+    node: NodeArch,
+    K: int,
+    row_bytes_per_elem: int = 2,
+) -> int:
+    """Closed-form ``NodeArch`` DP solving optimal simdgroup count ``n_sg in {1, 2, 4, 8}``
+    for row-wise norms and fused row pipelines by minimizing ``T_mem + T_tree_reduce(n_sg)``
+    subject to ``n_sg * warp_size <= cu.max_threads_per_tg`` and ``K >= n_sg * warp_size``.
+    """
+    cu = node.primary_cu
+    warp_size = max(1, int(cu.warp_size))
+    k_v = max(1, int(K))
+    elem_bytes = max(1, int(row_bytes_per_elem))
+    feasible = [
+        sg
+        for sg in (1, 2, 4, 8)
+        if sg * warp_size <= int(cu.max_threads_per_tg) and k_v >= sg * warp_size
+    ]
+    if not feasible:
+        return 1
+
+    clock_ghz = max(0.1, float(node.primary_die.clock_ghz))
+    n_cores = max(1, int(node.total_cus))
+    dram_bw_gbs = max(1e-6, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency))
+    cu_mem_bytes_per_us = (dram_bw_gbs * 1e3) / float(n_cores)
+    sram_bytes_per_us = max(1e-6, float(cu.sram_bw_bytes_per_cycle) * clock_ghz * 1e3)
+    cacheline = max(1, int(cu.cacheline_bytes))
+    target_warps = float(
+        max(1, min(int(cu.max_warps_per_cu), 2 * max(1, int(cu.warp_schedulers))))
+    )
+
+    t_warp_red = (math.log2(max(2, warp_size)) * 2.0) / (clock_ghz * 1e3)
+    t_barrier = 64.0 / (clock_ghz * 1e3)
+    raw_row_bytes = float(k_v * elem_bytes)
+
+    best_sg = feasible[0]
+    best_us = math.inf
+    for n_sg in feasible:
+        per_warp_bytes = raw_row_bytes / float(n_sg)
+        warp_fetch_bytes = math.ceil(per_warp_bytes / float(cacheline)) * float(cacheline)
+        eff_row_bytes = 2.0 * float(n_sg) * warp_fetch_bytes
+        mlp = min(1.0, float(n_sg) / target_warps)
+        t_mem = eff_row_bytes / max(cu_mem_bytes_per_us * mlp, 1e-6)
+
+        if n_sg == 1:
+            t_tree_reduce = t_warp_red
+        else:
+            t_sram = (2.0 * float(n_sg) * 4.0) / sram_bytes_per_us
+            t_tree = (float(n_sg.bit_length() - 1) * 4.0) / (clock_ghz * 1e3)
+            t_tree_reduce = t_warp_red + t_barrier + t_sram + t_tree
+
+        total_us = t_mem + t_tree_reduce
+        if total_us < best_us - 1e-12:
+            best_us = total_us
+            best_sg = n_sg
+    return best_sg
+
+
+def _tri_engine_rates_for_node(
+    node: NodeArch,
+    kind: str,
+    rates: Mapping[str, float] | None = None,
+) -> tuple[float, float, float]:
+    """Derive sustained ``(r_ane, r_sme, r_gpu)`` in T/s from ``NodeArch`` or capability rates."""
+    if rates is not None:
+        if kind == "i8":
+            return float(rates["ane_i8"]), float(rates["sme_i8"]), float(rates["gpu_i8"])
+        if kind == "i4":
+            return float(rates["ane_i4"]), float(rates["sme_i8"]), float(rates["gpu_i8"]) * 0.85
+        if kind == "db64":
+            return float(rates["ane_bf16"]), float(rates["sme_bf16"]), float(rates["gpu_bf16"]) * 0.82
+        return float(rates["ane_bf16"]), float(rates["sme_bf16"]), float(rates["gpu_bf16"])
+
+    if node.memory_model != "unified_zero_copy" or "as5" not in node.backend:
+        r_gpu_only = (
+            node.mma_tflops(HwOperand.I8)
+            or node.mma_tflops(HwOperand.BF16)
+            or node.mma_tflops(HwOperand.F16)
+            or node.alu_f32_tflops
+        )
+        return 0.0, 0.0, max(1e-6, float(r_gpu_only))
+
+    ane_scale = float(max(1, node.num_dies))
+    sme_units = float(2 * max(1, node.num_dies))
+    if kind == "i8":
+        r_gpu = node.mma_tflops(HwOperand.I8) or node.mma_tflops(HwOperand.BF16) or node.alu_f32_tflops
+        return 11.0 * ane_scale, 3.45 * sme_units, max(1e-6, float(r_gpu))
+    if kind == "i4":
+        r_gpu = (node.mma_tflops(HwOperand.I8) or node.mma_tflops(HwOperand.BF16) or node.alu_f32_tflops) * 0.85
+        return 14.0 * ane_scale, 3.45 * sme_units, max(1e-6, float(r_gpu))
+    if kind == "db64":
+        r_gpu = (node.mma_tflops(HwOperand.BF16) or node.mma_tflops(HwOperand.F16) or node.alu_f32_tflops) * 0.82
+        return 8.0 * ane_scale, 2.15 * sme_units, max(1e-6, float(r_gpu))
+    r_gpu = node.mma_tflops(HwOperand.BF16) or node.mma_tflops(HwOperand.F16) or node.alu_f32_tflops
+    return 8.0 * ane_scale, 2.15 * sme_units, max(1e-6, float(r_gpu))
+
+
+def _solve_tri_engine_plan(
+    node: NodeArch,
+    M: int,
+    N: int,
+    K: int,
+    *,
+    kind: str = "bf16",
+    rates: Mapping[str, float] | None = None,
+    op_mult: int = 1,
+) -> tuple[bool, int, int, int, float, float]:
+    """Closed-form heterogeneous makespan comparison ``T_hetero(gpu, sme, ane) < T_gpu_only``.
+
+    Models shared unified DRAM bandwidth, MMA ``tile_m`` padding, per-engine dispatch/sync
+    overhead derived from ``node.launch_alpha_us``, and exact water-filling column allocation
+    quantized to ``node.fwht_quantum``.
+    Returns ``(feasible, n_ane, n_sme, n_gpu, t_hetero_us, t_gpu_only_us)``.
+    """
+    m_v, n_v, k_v = int(M), int(N), int(K)
+    col_grain = max(1, int(node.fwht_quantum))
+    if m_v <= 0 or n_v <= 0 or k_v <= 0 or (n_v % col_grain) != 0:
+        return (False, 0, 0, max(0, n_v), math.inf, math.inf)
+
+    r_ane, r_sme, r_gpu = _tri_engine_rates_for_node(node, kind, rates)
+    bw_gbs = max(1e-6, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency))
+    w_bpe = 1.0 if kind in ("i8", "db64") else (0.5 if kind == "i4" else 2.0)
+    x_bpe = 1.0 if kind in ("i8", "i4") else 2.0
+    y_bpe = 2.0
+    mult = float(max(1, int(op_mult)))
+
+    cu = node.primary_cu
+    mma_op = HwOperand.I8 if kind in ("i8", "i4") else HwOperand.BF16
+    mma_spec = (
+        cu.mma_for(mma_op)
+        or cu.mma_for(HwOperand.BF16)
+        or cu.mma_for(HwOperand.F16)
+        or cu.mma_units[0]
+    )
+    m_pad_gpu = ((m_v + int(mma_spec.tile_m) - 1) // int(mma_spec.tile_m)) * int(mma_spec.tile_m)
+
+    alpha_gpu = float(node.launch_alpha_us)
+    alpha_sme = 4.0 * alpha_gpu
+    alpha_ane = 25.0 * alpha_gpu
+
+    gpu_comp_only = (2.0 * mult * float(m_pad_gpu) * float(n_v) * float(k_v)) / (max(r_gpu, 1e-6) * 1e6)
+    gpu_bytes_only = (
+        mult * float(n_v) * float(k_v) * w_bpe
+        + float(m_v) * float(k_v) * x_bpe
+        + float(m_v) * float(n_v) * y_bpe
+    )
+    gpu_mem_only = gpu_bytes_only / (bw_gbs * 1e3)
+    t_gpu_only = alpha_gpu + max(gpu_comp_only, gpu_mem_only)
+
+    if n_v < 2 * col_grain or (r_ane <= 0.0 and r_sme <= 0.0):
+        return (False, 0, 0, n_v, t_gpu_only, t_gpu_only)
+
+    denom_m = max(1e-6, 2.0 * mult * float(m_v) * float(k_v))
+    denom_gpu = max(1e-6, 2.0 * mult * float(m_pad_gpu) * float(k_v))
+    c_map = {
+        "ane": (r_ane * 1e6) / denom_m if r_ane > 0.0 else 0.0,
+        "sme": (r_sme * 1e6) / denom_m if r_sme > 0.0 else 0.0,
+        "gpu": (r_gpu * 1e6) / denom_gpu if r_gpu > 0.0 else 0.0,
+    }
+    a_map = {"ane": alpha_ane, "sme": alpha_sme, "gpu": alpha_gpu}
+
+    def _eval_split(na: int, ns: int, ng: int) -> float:
+        active = (1 if na > 0 else 0) + (1 if ns > 0 else 0) + (1 if ng > 0 else 0)
+        shared_bytes = (
+            mult * float(n_v) * float(k_v) * w_bpe
+            + float(active) * float(m_v) * float(k_v) * x_bpe
+            + float(m_v) * float(n_v) * y_bpe
+        )
+        t_dram = shared_bytes / (bw_gbs * 1e3)
+        sync_us = alpha_gpu if active > 1 else 0.0
+        t_e = 0.0
+        if na > 0:
+            t_e = max(t_e, alpha_ane + (float(na) / max(c_map["ane"], 1e-9)))
+        if ns > 0:
+            t_e = max(t_e, alpha_sme + (float(ns) / max(c_map["sme"], 1e-9)))
+        if ng > 0:
+            t_e = max(t_e, alpha_gpu + (float(ng) / max(c_map["gpu"], 1e-9)))
+        return max(t_e, alpha_gpu + t_dram) + sync_us
+
+    def _q_grain(val: float) -> int:
+        return max(col_grain, ((int(round(val)) + (col_grain // 2)) // col_grain) * col_grain)
+
+    best_t = t_gpu_only
+    best_split = (0, 0, n_v)
+
+    for subset in (("ane", "sme", "gpu"), ("ane", "gpu"), ("sme", "gpu"), ("ane", "sme")):
+        if len(subset) * col_grain > n_v:
+            continue
+        if any(c_map[e] <= 0.0 for e in subset):
+            continue
+        c_sum = sum(c_map[e] for e in subset)
+        t_star = (float(n_v) + sum(a_map[e] * c_map[e] for e in subset)) / c_sum
+        if any(t_star <= a_map[e] for e in subset):
+            continue
+
+        raw = {e: (t_star - a_map[e]) * c_map[e] for e in subset}
+        na = _q_grain(raw["ane"]) if "ane" in subset else 0
+        ns = _q_grain(raw["sme"]) if "sme" in subset else 0
+        if "gpu" in subset:
+            if na + ns > n_v - col_grain:
+                avail = n_v - col_grain
+                if na > 0 and ns > 0:
+                    na = max(col_grain, min(avail - col_grain, _q_grain(avail * raw["ane"] / max(raw["ane"] + raw["sme"], 1e-9))))
+                    ns = avail - na
+                elif na > 0:
+                    na = avail
+                else:
+                    ns = avail
+            ng = n_v - na - ns
+        else:
+            if na > 0 and ns > 0:
+                na = max(col_grain, min(n_v - col_grain, na))
+                ns = n_v - na
+            elif na > 0:
+                na = n_v
+            else:
+                ns = n_v
+            ng = 0
+
+        if na < 0 or ns < 0 or ng < 0 or (na + ns + ng) != n_v:
+            continue
+        t_cand = _eval_split(na, ns, ng)
+        if t_cand < best_t - 1e-6:
+            best_t = t_cand
+            best_split = (na, ns, ng)
+
+    feasible = best_t < t_gpu_only - 1e-6 and (best_split[0] > 0 or best_split[1] > 0)
+    return (feasible, best_split[0], best_split[1], best_split[2], best_t, t_gpu_only)
+
+
+def solve_tri_engine_feasible(
+    node: NodeArch,
+    M: int,
+    N: int,
+    K: int,
+    *,
+    kind: str = "bf16",
+    rates: Mapping[str, float] | None = None,
+    op_mult: int = 1,
+) -> bool:
+    """Return ``True`` iff heterogeneous ``(GPU, SME, ANE)`` makespan strictly beats ``T_gpu_only``."""
+    feasible, _, _, _, _, _ = _solve_tri_engine_plan(
+        node, M, N, K, kind=kind, rates=rates, op_mult=op_mult
+    )
+    return feasible
+
+
+def _ctrl_pair_down_feasible(arch: NodeArch, M: int, R: int, D: int) -> bool:
+    """Closed-form ``NodeArch`` feasibility & makespan check for ``MG_OP_CTRL_PAIR_DOWN``."""
+    if M < 1 or R < 1 or D < 1:
+        return False
+    cu = arch.primary_cu
+    max_r = max(1, (int(cu.sram_banks) * int(cu.sram_bank_width_bytes) * 4) // 4)
+    if R > max_r:
+        return False
+    bf16_struct = STORAGE_CODEC_STRUCTURES[StorageCodec.BF16]
+    bw = max(1e-6, float(arch.total_dram_bw_gbs) * float(arch.mem_bw_efficiency))
+    l2_bw = max(bw, float(sum(d.l2_bw_gbs for d in arch.dies)))
+    c_lin = derive_local_linear_cost(arch, bf16_struct, M, R, 2 * D)
+    t_norm = float(arch.launch_alpha_us) + (4.0 * float(M) * float(D) * 2.0) / (bw * 1e3)
+    t_unfused = c_lin.time_us + t_norm
+    t_f_dram = (2.0 * float(R) * float(D) * 2.0 + 2.0 * float(M) * float(D) * 2.0 + float(M) * float(R) * 2.0) / (bw * 1e3)
+    t_f_l2 = (float(M) * 2.0 * float(R) * float(D) * 2.0) / (l2_bw * 1e3)
+    t_f_alu = (4.0 * float(M) * float(R) * float(D)) / (max(arch.alu_f32_tflops, 1e-6) * 1e6)
+    t_fused = float(arch.launch_alpha_us) + max(t_f_dram, t_f_l2, t_f_alu)
+    return t_fused < t_unfused
+
+
+def _ctrl_up_gate_norm_feasible(
+    arch: NodeArch,
+    M: int,
+    D: int,
+    R: int,
+    *,
+    separate_weights: bool = False,
+) -> bool:
+    """Closed-form ``NodeArch`` SRAM capacity & makespan check for ``MG_OP_CTRL_UP_GATE_NORM``."""
+    if M < 1 or D < 1 or R < 1:
+        return False
+    cu = arch.primary_cu
+    max_m_slot = max(1, int(cu.max_threads_per_tg) // (2 * max(1, int(cu.warp_size))))
+    if M > max_m_slot:
+        return False
+    red_reserve_bytes = int(cu.usable_sram_bytes) // 16
+    if (D * 4 + red_reserve_bytes) > int(cu.usable_sram_bytes):
+        return False
+    max_r = max(1, (2 * int(cu.cacheline_bytes)) // 4)
+    if R > max_r:
+        return False
+    bf16_struct = STORAGE_CODEC_STRUCTURES[StorageCodec.BF16]
+    bw = max(1e-6, float(arch.total_dram_bw_gbs) * float(arch.mem_bw_efficiency))
+    l2_bw = max(bw, float(sum(d.l2_bw_gbs for d in arch.dies)))
+    if separate_weights:
+        t_lin = 2.0 * derive_local_linear_cost(arch, bf16_struct, M, D, R).time_us
+    else:
+        t_lin = derive_local_linear_cost(arch, bf16_struct, M, 2 * D, R).time_us
+    t_lgn = float(arch.launch_alpha_us) + (5.0 * float(M) * float(D) * 2.0 + float(D) * 2.0) / (bw * 1e3)
+    t_unfused = t_lin + t_lgn
+    t_f_dram = (2.0 * float(D) * float(R) * 2.0 + 3.0 * float(M) * float(D) * 2.0 + float(M) * float(R) * 2.0 + float(D) * 2.0) / (bw * 1e3)
+    t_f_l2 = (float(M) * 2.0 * float(D) * float(R) * 2.0) / (l2_bw * 1e3)
+    t_f_alu = (4.0 * float(M) * float(D) * float(R)) / (max(arch.alu_f32_tflops, 1e-6) * 1e6)
+    t_fused = 2.0 * float(arch.launch_alpha_us) + max(t_f_dram, t_f_l2, t_f_alu)
+    return t_fused < t_unfused
+
+
 class PassCSEAndFuseNormPairCat:
     """General AOT pass:
     1) CSE identical pure MG_OP_MP_NORM(x, eps) ops (eliminating duplicate destination norms).
     2) Fuse MG_OP_MP_NORM(a, eps) + MG_OP_MP_NORM(b, eps) + MG_OP_CONCAT(na, nb) along last dim
        into a single-pass MG_OP_MP_NORM_PAIR_CAT(a, b, eps), pruning dead unary norms."""
 
+    def __init__(self, *, node_arch: str | NodeArch | None = None) -> None:
+        self.node_arch = node_arch
+
     def run(self, graph: MeshIRGraph) -> int:
+        arch = _resolve_node_arch_for_schedule(self.node_arch or graph.metadata.get("node_arch"))
+        cu = arch.primary_cu
         cse_hits = 0
         fused_pairs = 0
 
@@ -2296,8 +2609,9 @@ class PassCSEAndFuseNormPairCat:
             M, R, K = int(node.u[0]), int(node.u[1]), int(node.u[2])
             D = int(pn.u[1])
             if (
-                1 <= M <= 16 and int(pn.u[0]) == M and K == 2 * D and (D % 4 == 0)
-                and R <= 128 and node.mg_dtype == MG_DTYPE_BF16 and pn.mg_dtype == MG_DTYPE_BF16
+                int(pn.u[0]) == M and K == 2 * D and (D % 4 == 0)
+                and node.mg_dtype == MG_DTYPE_BF16 and pn.mg_dtype == MG_DTYPE_BF16
+                and _ctrl_pair_down_feasible(arch, M, R, D)
             ):
                 node.kind = MG_OP_CTRL_PAIR_DOWN
                 node.inputs = [pn.inputs[0], pn.inputs[1], node.inputs[1]]
@@ -2306,20 +2620,21 @@ class PassCSEAndFuseNormPairCat:
                 dead_idx.add(pi)
                 ctrl_down_fused += 1
 
-        # 5. Fuse controller up-projections -> MG_OP_LOOP_GATE_NORM into MG_OP_CTRL_UP_GATE_NORM for M<=16!
-        #    Supports BOTH horizontally-packed W_gf (M==1) AND separate (W_gain, W_forget) (M=1..16).
+        # 5. Fuse controller up-projections -> MG_OP_LOOP_GATE_NORM into MG_OP_CTRL_UP_GATE_NORM
+        #    when SRAM capacity and NodeArch fused-vs-unfused makespan admit it.
         lin_prod: dict[str, int] = {}
         for i, node in enumerate(graph.nodes):
             if i not in dead_idx and node.kind == MG_OP_LINEAR and node.outputs and node.outputs[0] is not None:
                 lin_prod[node.outputs[0]] = i
 
+        ctrl_red_reserve = int(cu.usable_sram_bytes) // 16
         ctrl_up_fused = 0
         for i, node in enumerate(graph.nodes):
             if node.kind != MG_OP_LOOP_GATE_NORM or len(node.inputs) < 5 or not node.outputs:
                 continue
             dest_nm, msg_nm, g_nm, f_nm, nw_nm = node.inputs[:5]
             M, D = int(node.u[0]), int(node.u[1])
-            if not (1 <= M <= 16 and (D % 4 == 0) and D <= 7680 and node.mg_dtype == MG_DTYPE_BF16):
+            if not (M >= 1 and (D % 4 == 0) and (D * 4 + ctrl_red_reserve) <= int(cu.usable_sram_bytes) and node.mg_dtype == MG_DTYPE_BF16):
                 continue
             if g_nm in graph.values and f_nm in graph.values:
                 gv, fv = graph.values[g_nm], graph.values[f_nm]
@@ -2330,9 +2645,10 @@ class PassCSEAndFuseNormPairCat:
                         ln = graph.nodes[li]
                         lM, lN, lK = int(ln.u[0]), int(ln.u[1]), int(ln.u[2])
                         if (
-                            lM == 1 and lM == M and lN == 2 * D and lK <= 64 and (lK % 4 == 0)
+                            lM == 1 and lM == M and lN == 2 * D and (lK % 4 == 0)
                             and gv.alias_byte_off == 0 and fv.alias_byte_off == D * 2
                             and ln.mg_dtype == MG_DTYPE_BF16
+                            and _ctrl_up_gate_norm_feasible(arch, M, D, lK, separate_weights=False)
                         ):
                             node.kind = MG_OP_CTRL_UP_GATE_NORM
                             node.inputs = [dest_nm, msg_nm, ln.inputs[0], ln.inputs[1], ln.inputs[1], nw_nm]
@@ -2346,16 +2662,18 @@ class PassCSEAndFuseNormPairCat:
             ):
                 gi, fi = lin_prod[g_nm], lin_prod[f_nm]
                 gn, fn = graph.nodes[gi], graph.nodes[fi]
+                rk = int(gn.u[2])
                 if (
                     gn.inputs[0] == fn.inputs[0]
                     and int(gn.u[0]) == M and int(fn.u[0]) == M
                     and int(gn.u[1]) == D and int(fn.u[1]) == D
-                    and int(gn.u[2]) == int(fn.u[2]) and int(gn.u[2]) <= 64 and (int(gn.u[2]) % 4 == 0)
+                    and rk == int(fn.u[2]) and (rk % 4 == 0)
                     and gn.mg_dtype == MG_DTYPE_BF16 and fn.mg_dtype == MG_DTYPE_BF16
+                    and _ctrl_up_gate_norm_feasible(arch, M, D, rk, separate_weights=True)
                 ):
                     node.kind = MG_OP_CTRL_UP_GATE_NORM
                     node.inputs = [dest_nm, msg_nm, gn.inputs[0], gn.inputs[1], fn.inputs[1], nw_nm]
-                    node.u = [M, D, int(gn.u[2]), ctrl_up_fused & 15, 0, 0, 0, 0]
+                    node.u = [M, D, rk, ctrl_up_fused & 15, 0, 0, 0, 0]
                     dead_idx.add(gi)
                     dead_idx.add(fi)
                     ctrl_up_fused += 1
@@ -3651,8 +3969,15 @@ class PassHoistOrthoBasisTransforms:
         StorageCodec.LUT4_16,
     )
 
+    def __init__(self, *, node_arch: str | NodeArch | None = None) -> None:
+        self.node_arch = node_arch
+
     def run(self, graph: MeshIRGraph) -> int:
         from .codec_algebra import ScaleFmt, antithetic_fwht64_basis
+
+        arch = _resolve_node_arch_for_schedule(self.node_arch or graph.metadata.get("node_arch"))
+        cu_sram = int(arch.primary_cu.usable_sram_bytes)
+        fwht_q = max(1, int(arch.fwht_quantum))
 
         # Pre-scan standalone RMSNorm producers so PER_ROW_FP32 MPP_I8 ops still hoist when fusable into RMSNorm+FWHT64,
         # while unfusable single-consumer PER_ROW_FP32 ops let mg_wcodec_rot_quant_x_i8 fuse FWHT64+INT8 in 1 pass!
@@ -3932,8 +4257,8 @@ class PassHoistOrthoBasisTransforms:
                 and len(rnd2.inputs) >= 3
                 and rnd2.inputs[2] is not None
                 and (len(rnd2.inputs) < 2 or rnd2.inputs[1] is None)
-                and (int(rnd2.u[1]) % 512) == 0
-                and int(rnd2.u[1]) <= 8192
+                and (int(rnd2.u[1]) % (8 * fwht_q)) == 0
+                and int(rnd2.u[1]) * 4 <= cu_sram
             ):
                 rnd2.u[3] = int(rnd2.u[3]) | 2
                 while len(rnd2.outputs) < 2:
@@ -3963,7 +4288,7 @@ class PassHoistOrthoBasisTransforms:
             if qnd.kind != MG_OP_BLOCK_SPLIT_PACK or not qnd.attrs.get("hoisted_i8_quant"):
                 continue
             K_q = int(qnd.u[1])
-            if (K_q % 64) != 0 or K_q > 16384:
+            if (K_q % fwht_q) != 0 or K_q * 2 > cu_sram:
                 continue
             act_nm = qnd.inputs[0] if qnd.inputs else None
             if act_nm is None or act_nm in persistent or act_nm in aliased or use_c3.get(act_nm, 0) != 1:
@@ -5123,9 +5448,15 @@ class PassPlanAirLowering:
                 continue
             if (nd_g.f and float(nd_g.f[0]) != 0.0) or (nd_u.f and float(nd_u.f[0]) != 0.0):
                 continue
+            node_arch = _node_arch_from_air_cap(cap)
+            q = max(1, int(node_arch.fwht_quantum))
+            cu_sram = int(node_arch.primary_cu.usable_sram_bytes)
             if not (
-                M >= 128 and 512 <= D_in <= 4096 and 512 <= D_mid <= 4096 and 256 <= D_out <= 4096
-                and (D_in % 64) == 0 and (D_mid % 64) == 0 and (D_out % 64) == 0
+                (D_in % q) == 0 and (D_mid % q) == 0 and (D_out % q) == 0
+                and max(D_in, D_mid, D_out) * 8 <= cu_sram
+                and solve_tri_engine_feasible(
+                    node_arch, M, D_mid, D_in, kind="i8", rates=cap.as4_ridgeline_rates, op_mult=2
+                )
             ):
                 continue
             ok_codecs = True
@@ -5144,45 +5475,52 @@ class PassPlanAirLowering:
         return reducers
 
     @staticmethod
-    def _as4_split_cols(N: int, cap: Any, *, kind: str, M: int) -> tuple[int, int, int]:
+    def _as4_split_cols(
+        N: int,
+        cap: Any,
+        *,
+        kind: str,
+        M: int,
+        K: int = 0,
+        op_mult: int = 1,
+    ) -> tuple[int, int, int]:
+        node_arch = _node_arch_from_air_cap(cap)
+        col_grain = max(1, int(node_arch.fwht_quantum))
         mode = os.environ.get("MESH_AS4_MODE", "tri").strip().lower()
-        if mode == "gpu" or N < 512 or (N % 64) != 0:
+        if mode == "gpu" or (N % col_grain) != 0:
             return 0, 0, N
         if mode == "ane":
             return N, 0, 0
         if mode == "sme":
             return 0, N, 0
         rates = cap.as4_ridgeline_rates
-        if kind == "i8":
-            r_ane, r_sme, r_gpu = rates["ane_i8"], rates["sme_i8"], rates["gpu_i8"]
-        elif kind == "i4":
-            r_ane, r_sme, r_gpu = rates["ane_i4"], rates["sme_i8"], rates["gpu_i8"] * 0.85
-        elif kind == "db64":
-            r_ane, r_sme, r_gpu = rates["ane_bf16"], rates["sme_bf16"], rates["gpu_bf16"] * 0.82
-        else:  # bf16
-            r_ane, r_sme, r_gpu = rates["ane_bf16"], rates["sme_bf16"], rates["gpu_bf16"]
+        r_ane, r_sme, r_gpu = _tri_engine_rates_for_node(node_arch, kind, rates)
         if mode == "ane_sme":
+            if N < 2 * col_grain:
+                return 0, 0, N
             fa = r_ane / max(1e-6, r_ane + r_sme)
-            n_ane = max(64, min(N - 64, ((int(round(N * fa)) + 32) // 64) * 64))
+            n_ane = max(
+                col_grain,
+                min(N - col_grain, ((int(round(N * fa)) + (col_grain // 2)) // col_grain) * col_grain),
+            )
             return n_ane, N - n_ane, 0
-        # Default tri-engine split derived dynamically from host (gpu_cores, sme_units, ane_cores).
-        # Scales cleanly across M4 (10c/1-SME/16c), M4 Pro (16-20c/2-SME/16c), M4 Max (32-40c/2-SME/16c),
-        # and hypothetical M4 Ultra (64-80c/4-SME/32c). Override with MESH_AS4_SPLIT="fa,fs".
         custom = os.environ.get("MESH_AS4_SPLIT", "").strip()
         if custom and "," in custom:
             parts = custom.split(",")
             fa, fs = float(parts[0]), float(parts[1])
-        else:
-            tot = max(1e-6, r_ane + r_sme + r_gpu)
-            fa = r_ane / tot
-            fs = r_sme / tot
-        n_ane = max(64, ((int(round(N * fa)) + 32) // 64) * 64) if fa > 0.0 else 0
-        n_sme = max(64, ((int(round(N * fs)) + 32) // 64) * 64) if fs > 0.0 else 0
-        if n_ane + n_sme > N:
-            n_ane = max(64, (N // 128) * 64)
-            n_sme = N - n_ane
-            return n_ane, n_sme, 0
-        n_gpu = N - n_ane - n_sme
+            n_ane = max(col_grain, ((int(round(N * fa)) + (col_grain // 2)) // col_grain) * col_grain) if fa > 0.0 else 0
+            n_sme = max(col_grain, ((int(round(N * fs)) + (col_grain // 2)) // col_grain) * col_grain) if fs > 0.0 else 0
+            if n_ane + n_sme > N:
+                n_ane = max(col_grain, (N // (2 * col_grain)) * col_grain)
+                n_sme = N - n_ane
+                return n_ane, n_sme, 0
+            return n_ane, n_sme, N - n_ane - n_sme
+        k_eff = int(K) if int(K) > 0 else N
+        feasible, n_ane, n_sme, n_gpu, _, _ = _solve_tri_engine_plan(
+            node_arch, M, N, k_eff, kind=kind, rates=rates, op_mult=op_mult
+        )
+        if not feasible:
+            return 0, 0, N
         return n_ane, n_sme, n_gpu
 
     def _plan_node(
@@ -5202,6 +5540,10 @@ class PassPlanAirLowering:
         air_concat_name: Any,
     ) -> AirOpPlan | None:
         k = int(nd.kind)
+        node_arch = _node_arch_from_air_cap(cap)
+        cu = node_arch.primary_cu
+        fwht_q = max(1, int(node_arch.fwht_quantum))
+        warp_sz = max(1, int(cu.warp_size))
 
         # ---- 0. Op-agnostic compiler-synthesized AIR kernels (strictly typed lowering) ----
         if k == MG_OP_AIR_KERNEL:
@@ -5655,27 +5997,33 @@ class PassPlanAirLowering:
                     }
                 abi_i8 = int(AirAbiTag.GEMM_I8_SC if has_sc else AirAbiTag.GEMM_I8)
 
-                # Regime 1: Small-batch decode GEMV (1 <= M <= 8; 2 cols/SG for M <= 4 when N%8==0)
-                if M <= 8 and cd.atom in (AtomId.INT8_SYM, AtomId.INT4_SYM):
-                    a_tag = "i8" if cd.atom == AtomId.INT8_SYM else "i4"
-                    sc_sfx = "_sc" if has_sc else ""
-                    use_2c = (M <= 4 and (N % 8) == 0)
-                    cps = 2 if use_2c else 1
-                    c_sfx = "_2c" if use_2c else ""
-                    kn = f"air_gemv_{a_tag}{c_sfx}_m{M}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
-                    return AirOpPlan(
-                        kernel=kn,
-                        grid=((N // 8) if use_2c else ((N + 3) // 4), 1, 1),
-                        tg=(128, 1, 1),
-                        abi_tag=abi_i8,
-                        weight_transform=int(AirWeightTransform.NONE),
-                        post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
-                        emitter_spec={
-                            "kind": "gemv_i8", "atom": int(cd.atom), "M": M, "K": K, "N": N,
-                            "accum_out": accum_out, "has_softcap": has_sc, "cols_per_sg": cps,
-                        },
-                        post_emitter_spec=post_spec,
+                # Regime 1: Small-batch decode GEMV derived from NodeArch GEMV-vs-MMA crossover
+                if cd.atom in (AtomId.INT8_SYM, AtomId.INT4_SYM):
+                    sc_gemv = StorageCodec.HAD_INT8 if cd.atom == AtomId.INT8_SYM else StorageCodec.HAD_INT4
+                    m_cross_i8 = derive_gemv_mma_crossover_m(
+                        node_arch, STORAGE_CODEC_STRUCTURES[sc_gemv], max(N, fwht_q), max(K, fwht_q)
                     )
+                    if M < m_cross_i8:
+                        a_tag = "i8" if cd.atom == AtomId.INT8_SYM else "i4"
+                        sc_sfx = "_sc" if has_sc else ""
+                        m_2c_cap = max(1, cu.max_regs_per_thread_for(4, 2) // 32)
+                        use_2c = (M <= m_2c_cap and (N % 8) == 0)
+                        cps = 2 if use_2c else 1
+                        c_sfx = "_2c" if use_2c else ""
+                        kn = f"air_gemv_{a_tag}{c_sfx}_m{M}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
+                        return AirOpPlan(
+                            kernel=kn,
+                            grid=((N // 8) if use_2c else ((N + 3) // 4), 1, 1),
+                            tg=(4 * warp_sz, 1, 1),
+                            abi_tag=abi_i8,
+                            weight_transform=int(AirWeightTransform.NONE),
+                            post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
+                            emitter_spec={
+                                "kind": "gemv_i8", "atom": int(cd.atom), "M": M, "K": K, "N": N,
+                                "accum_out": accum_out, "has_softcap": has_sc, "cols_per_sg": cps,
+                            },
+                            post_emitter_spec=post_spec,
+                        )
 
                 # Regime 2 & 3: INT8_SYM or Direct-HW INT4_SYM (via compile-time XOR 0x88 bijection!)
                 if cd.atom == AtomId.INT8_SYM or (cd.atom == AtomId.INT4_SYM and hw_i4):
@@ -5684,21 +6032,16 @@ class PassPlanAirLowering:
                     wkind = "i4_hw" if b_is_i4 else "i8"
                     sc_sfx = "_sc" if has_sc else ""
 
-                    # AS4 Tri-Engine Heterogeneous Path (ANE W8A8 + CPU SME2 SMOPA + Metal GPU AIR)
-                    # Roofline gate: cross-engine sync pays off when M*N*K >= 128*4096*4096 (>=4.3 GFLOP).
+                    # AS4 Tri-Engine Heterogeneous Path (exact NodeArch makespan T_hetero < T_gpu_only)
                     if (
                         not b_is_i4
                         and not has_sparse
                         and x_dt == 3
                         and cap.has_feature("as4_hetero_engine")
                         and os.environ.get("MESH_AS4_HETERO", "1") != "0"
-                        and M >= 128
-                        and N >= 512
-                        and K >= 512
-                        and (M * N * K) >= (128 * 4096 * 4096)
-                        and (N % 64) == 0
+                        and (N % fwht_q) == 0
                     ):
-                        n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="i8", M=M)
+                        n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="i8", M=M, K=K)
                         if n_ane > 0 or n_sme > 0:
                             if n_gpu > 0:
                                 n_off = n_ane + n_sme
@@ -5734,15 +6077,22 @@ class PassPlanAirLowering:
                                 as4_n_gpu=0,
                             )
 
-                    bm_wc, bn_wc, nsg_wc, use_ks4_wc = _solve_air_tile_from_monoid(cap, wkind, M, N, K)
-                    if M >= 9 and use_ks4_wc and K >= 256 and (K % 64) == 0:
+                    tp_wc = solve_tile_plan(node_arch, M, N, K, bpe=4.0 if b_is_i4 else 8.0)
+                    bm_wc, bn_wc, nsg_wc, _ = _solve_air_tile_from_monoid(cap, wkind, M, N, K)
+                    use_ks4_wc = (
+                        tp_wc.split_k > 1
+                        and (K % fwht_q) == 0
+                        and K >= 4 * fwht_q
+                        and tp_wc.sram_bytes <= int(cu.usable_sram_bytes)
+                    )
+                    if use_ks4_wc:
                         pred = ((M % 32) != 0) or ((N % 32) != 0)
                         m_sfx = f"_m{M}" if pred else ""
                         kn = f"air_{wkind}_ks4_32x32{m_sfx}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
                         return AirOpPlan(
                             kernel=kn,
                             grid=((M + 31) // 32, (N + 31) // 32, 1),
-                            tg=(128, 1, 1),
+                            tg=(4 * warp_sz, 1, 1),
                             abi_tag=abi_i8,
                             weight_transform=wt_xform,
                             post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
@@ -5752,29 +6102,28 @@ class PassPlanAirLowering:
                             },
                             post_emitter_spec=post_spec,
                         )
-                    if M >= 9:
-                        bm, bn, nsg = bm_wc, bn_wc, nsg_wc
-                        pred = ((M % bm) != 0) or ((N % bn) != 0)
-                        m_sfx = f"_m{M}" if pred else ""
-                        kn = f"{air_gemm_kernel_name(wkind, bm, bn, K, N, accum_out)}{m_sfx}{sc_sfx}"
-                        return AirOpPlan(
-                            kernel=kn,
-                            grid=((M + bm - 1) // bm, (N + bn - 1) // bn, 1),
-                            tg=(nsg * 32, 1, 1),
-                            abi_tag=abi_i8,
-                            weight_transform=wt_xform,
-                            post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
-                            emitter_spec={
-                                "kind": "gemm_i8_fullk", "K": K, "N": N, "BM": bm, "BN": bn, "nsg": nsg,
-                                "b_is_i4": b_is_i4, "accum_out": accum_out,
-                                "M_exact": M if pred else None, "has_softcap": has_sc,
-                            },
-                            post_emitter_spec=post_spec,
-                        )
+                    bm, bn, nsg = bm_wc, bn_wc, nsg_wc
+                    pred = ((M % bm) != 0) or ((N % bn) != 0)
+                    m_sfx = f"_m{M}" if pred else ""
+                    kn = f"{air_gemm_kernel_name(wkind, bm, bn, K, N, accum_out)}{m_sfx}{sc_sfx}"
+                    return AirOpPlan(
+                        kernel=kn,
+                        grid=((M + bm - 1) // bm, (N + bn - 1) // bn, 1),
+                        tg=(nsg * warp_sz, 1, 1),
+                        abi_tag=abi_i8,
+                        weight_transform=wt_xform,
+                        post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
+                        emitter_spec={
+                            "kind": "gemm_i8_fullk", "K": K, "N": N, "BM": bm, "BN": bn, "nsg": nsg,
+                            "b_is_i4": b_is_i4, "accum_out": accum_out,
+                            "M_exact": M if pred else None, "has_softcap": has_sc,
+                        },
+                        post_emitter_spec=post_spec,
+                    )
 
                 # Regime 4: Double-buffered inlined-SSA 64x64 (INT6, or INT4 on ABI v1 / M4 Pro)
                 if cd.atom in (AtomId.INT6_SYM, AtomId.INT4_SYM) and (M % 64) == 0 and (N % 64) == 0 and (K % 128) == 0 and not has_sc:
-                    # AS4 Tri-Engine W4A8 Path (ANE native int4 W4A8 + CPU SME2 INT4->SMOPA + GPU i4_fc)
+                    # AS4 Tri-Engine W4A8 Path (exact NodeArch makespan T_hetero < T_gpu_only)
                     if (
                         cd.atom == AtomId.INT4_SYM
                         and not has_sparse
@@ -5782,12 +6131,8 @@ class PassPlanAirLowering:
                         and cap.has_feature("as4_hetero_engine")
                         and cap.has_feature("ane_w4a8")
                         and os.environ.get("MESH_AS4_HETERO", "1") != "0"
-                        and M >= 128
-                        and N >= 512
-                        and K >= 512
-                        and (M * N * K) >= (128 * 4096 * 4096)
                     ):
-                        n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="i4", M=M)
+                        n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="i4", M=M, K=K)
                         if n_ane > 0 or n_sme > 0:
                             if n_gpu > 0:
                                 n_off = n_ane + n_sme
@@ -5853,21 +6198,26 @@ class PassPlanAirLowering:
                         "kind": "sel2_accum", "x_is_i8": False, "M": M, "K": K, "N": N,
                         "sparse_k": int(cd.sparse_k), "sparse_dt": int(cd.sparse_dt),
                     }
-                if M <= 8 and cd.atom in (AtomId.INT4_SYM, AtomId.INT8_SYM):
-                    sc_sfx = "_sc" if has_sc else ""
-                    kn = f"air_gemv_db64_a{int(cd.atom)}_m{M}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
-                    return AirOpPlan(
-                        kernel=kn,
-                        grid=((N + 3) // 4, 1, 1),
-                        tg=(128, 1, 1),
-                        abi_tag=int(AirAbiTag.GEMM_DB64_SC if has_sc else AirAbiTag.GEMM_DB64),
-                        post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
-                        emitter_spec={
-                            "kind": "gemv_db64", "atom": int(cd.atom), "M": M, "K": K, "N": N,
-                            "accum_out": accum_out, "has_softcap": has_sc,
-                        },
-                        post_emitter_spec=post_spec,
+                if cd.atom in (AtomId.INT4_SYM, AtomId.INT8_SYM):
+                    sc_db64 = StorageCodec.HAD_INT4 if cd.atom == AtomId.INT4_SYM else StorageCodec.HAD_INT8
+                    m_cross_db64 = derive_gemv_mma_crossover_m(
+                        node_arch, STORAGE_CODEC_STRUCTURES[sc_db64], max(N, fwht_q), max(K, fwht_q)
                     )
+                    if M < m_cross_db64:
+                        sc_sfx = "_sc" if has_sc else ""
+                        kn = f"air_gemv_db64_a{int(cd.atom)}_m{M}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
+                        return AirOpPlan(
+                            kernel=kn,
+                            grid=((N + 3) // 4, 1, 1),
+                            tg=(4 * warp_sz, 1, 1),
+                            abi_tag=int(AirAbiTag.GEMM_DB64_SC if has_sc else AirAbiTag.GEMM_DB64),
+                            post_kernel=post_kernel, post_grid=post_grid, post_tg=post_tg, post_abi_tag=post_abi,
+                            emitter_spec={
+                                "kind": "gemv_db64", "atom": int(cd.atom), "M": M, "K": K, "N": N,
+                                "accum_out": accum_out, "has_softcap": has_sc,
+                            },
+                            post_emitter_spec=post_spec,
+                        )
                 if (M % 64) == 0 and (N % 64) == 0 and (K % 128) == 0 and not has_sc:
                     if has_sparse:
                         kn = f"{air_bf16_db64_kernel_name(int(cd.atom), K, N, accum_out)}_s{cd.sparse_k}_dt{int(cd.sparse_dt)}"
@@ -5881,17 +6231,13 @@ class PassPlanAirLowering:
                                 "accum_out": accum_out, "sparse_k": int(cd.sparse_k), "sparse_dt": int(cd.sparse_dt),
                             },
                         )
-                    # AS4 Tri-Engine BLK64_FP16 Path (ANE db64->FP16 + CPU SME2 BFMOPA + GPU bf16_db64)
+                    # AS4 Tri-Engine BLK64_FP16 Path (exact NodeArch makespan T_hetero < T_gpu_only)
                     if (
                         cd.atom in (AtomId.INT4_SYM, AtomId.INT8_SYM)
                         and cap.has_feature("as4_hetero_engine")
                         and os.environ.get("MESH_AS4_HETERO", "1") != "0"
-                        and M >= 128
-                        and N >= 512
-                        and K >= 512
-                        and (M * N * K) >= (128 * 4096 * 4096)
                     ):
-                        n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="db64", M=M)
+                        n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="db64", M=M, K=K)
                         if n_ane > 0 or n_sme > 0:
                             if n_gpu > 0:
                                 n_off = n_ane + n_sme
@@ -5951,14 +6297,10 @@ class PassPlanAirLowering:
                 nd.mg_dtype == MG_DTYPE_BF16
                 and cap.has_feature("as4_hetero_engine")
                 and os.environ.get("MESH_AS4_HETERO", "1") != "0"
-                and M >= 128
-                and N >= 512
-                and K >= 512
-                and (2 * M * N * K) >= (128 * 4096 * 4096)
-                and (N % 64) == 0
-                and (K % 64) == 0
+                and (N % fwht_q) == 0
+                and (K % fwht_q) == 0
             ):
-                n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="bf16", M=M)
+                n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="bf16", M=M, K=K, op_mult=2)
                 if n_ane > 0 or n_sme > 0:
                     if n_gpu > 0:
                         n_off = n_ane + n_sme
@@ -6028,36 +6370,37 @@ class PassPlanAirLowering:
             has_res = len(nd.inputs) > 1 and nd.inputs[1] is not None
             has_w1 = len(nd.inputs) > 2 and nd.inputs[2] is not None
             has_out1 = len(nd.outputs) > 1 and nd.outputs[1] is not None
-            if nd.mg_dtype == MG_DTYPE_BF16 and not has_res and has_w1 and (dim % 64) == 0:
+            if nd.mg_dtype == MG_DTYPE_BF16 and not has_res and has_w1 and (dim % fwht_q) == 0:
                 wrow = (fwht_flags >> 8) & 63
-                if (fwht_flags & 3) == 3 and has_out1 and (dim % 512) == 0 and dim <= 8192:
+                if (fwht_flags & 3) == 3 and has_out1 and (dim % (8 * fwht_q)) == 0 and dim * 4 <= int(cu.usable_sram_bytes):
                     kn = air_rmsnorm_fwht_qi8_name(dim, wrow)
+                    n_sg = solve_norm_sg_count(node_arch, dim, row_bytes_per_elem=2)
                     return AirOpPlan(
-                        kernel=kn, grid=(rows, 1, 1), tg=(256, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_QI8),
+                        kernel=kn, grid=(rows, 1, 1), tg=(n_sg * warp_sz, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_QI8),
                         emitter_spec={"kind": "rmsnorm_fwht_qi8", "K": dim, "walsh_row": wrow},
                     )
                 if (fwht_flags & 1) != 0 and not has_out1:
                     kn = air_rmsnorm_bf16_name(dim, fwht=True, walsh_row=wrow)
-                    n_sg = min(8, max(1, dim // 64))
+                    n_sg = solve_norm_sg_count(node_arch, dim, row_bytes_per_elem=2)
                     return AirOpPlan(
-                        kernel=kn, grid=(rows, 1, 1), tg=(n_sg * 32, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_BF16),
+                        kernel=kn, grid=(rows, 1, 1), tg=(n_sg * warp_sz, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_BF16),
                         emitter_spec={"kind": "rmsnorm_bf16", "K": dim, "fwht": True, "walsh_row": wrow},
                     )
                 if (fwht_flags & 3) == 0 and not has_out1:
                     kn = air_rmsnorm_bf16_name(dim, fwht=False, walsh_row=0)
-                    n_sg = min(8, max(1, dim // 64))
+                    n_sg = solve_norm_sg_count(node_arch, dim, row_bytes_per_elem=2)
                     return AirOpPlan(
-                        kernel=kn, grid=(rows, 1, 1), tg=(n_sg * 32, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_BF16),
+                        kernel=kn, grid=(rows, 1, 1), tg=(n_sg * warp_sz, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_BF16),
                         emitter_spec={"kind": "rmsnorm_bf16", "K": dim, "fwht": False, "walsh_row": 0},
                     )
             has_in3 = len(nd.inputs) > 3 and nd.inputs[3] is not None
             has_in4 = len(nd.inputs) > 4 and nd.inputs[4] is not None
             if (fwht_flags & 3) == 0 and not has_in3 and not has_in4 and nd.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F32) and rows > 0 and dim > 0:
                 is_f32 = (nd.mg_dtype == MG_DTYPE_F32)
-                nsg_g = 8 if dim >= 512 else (4 if dim >= 128 else 1)
+                nsg_g = solve_norm_sg_count(node_arch, dim, row_bytes_per_elem=4 if is_f32 else 2)
                 kn = f"air_rmsnorm_gen_{'f32' if is_f32 else 'bf16'}_{dim}_r{int(has_res)}_w{int(has_w1)}_o{int(has_out1)}"
                 return AirOpPlan(
-                    kernel=kn, grid=(rows, 1, 1), tg=(nsg_g * 32, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_BF16),
+                    kernel=kn, grid=(rows, 1, 1), tg=(nsg_g * warp_sz, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_BF16),
                     emitter_spec={
                         "kind": "rmsnorm_general", "K": dim,
                         "has_res": has_res, "has_w": has_w1, "has_out1": has_out1, "is_f32": is_f32,
@@ -6073,22 +6416,22 @@ class PassPlanAirLowering:
             wrow = (u7 >> 16) & 63
             has_in1 = len(nd.inputs) > 1 and nd.inputs[1] is not None
             has_out1 = len(nd.outputs) > 1 and nd.outputs[1] is not None
-            if (K % 64) != 0 or M <= 0:
+            if (K % fwht_q) != 0 or M <= 0:
                 return None
-            if (u7 & 8) != 0 and has_in1 and has_out1 and K <= 16384:
+            if (u7 & 8) != 0 and has_in1 and has_out1 and K * 2 <= int(cu.usable_sram_bytes):
                 do_rot = (u7 & 4) != 0
                 kn = air_swiglu_fwht_qi8_name(K, do_rot=do_rot, walsh_row=wrow)
-                n_sg = 8 if ((K % 512) == 0 and K <= 4096) else min(8, max(1, K // 64))
+                n_sg = solve_norm_sg_count(node_arch, K, row_bytes_per_elem=2)
                 return AirOpPlan(
-                    kernel=kn, grid=(M, 1, 1), tg=(n_sg * 32, 1, 1), abi_tag=int(AirAbiTag.SWIGLU_QI8),
+                    kernel=kn, grid=(M, 1, 1), tg=(n_sg * warp_sz, 1, 1), abi_tag=int(AirAbiTag.SWIGLU_QI8),
                     emitter_spec={"kind": "swiglu_qi8", "K": K, "do_rot": do_rot, "walsh_row": wrow},
                 )
-            if (u7 & 2) != 0 and not has_in1 and has_out1 and K <= 16384:
+            if (u7 & 2) != 0 and not has_in1 and has_out1 and K * 2 <= int(cu.usable_sram_bytes):
                 do_rot = (u7 & 4) != 0
                 kn = air_rot_quant_x_i8_name(K, do_rot=do_rot, walsh_row=wrow)
-                n_sg = 8 if ((K % 512) == 0 and K <= 4096) else min(8, max(1, K // 64))
+                n_sg = solve_norm_sg_count(node_arch, K, row_bytes_per_elem=2)
                 return AirOpPlan(
-                    kernel=kn, grid=(M, 1, 1), tg=(n_sg * 32, 1, 1), abi_tag=int(AirAbiTag.ROT_QI8),
+                    kernel=kn, grid=(M, 1, 1), tg=(n_sg * warp_sz, 1, 1), abi_tag=int(AirAbiTag.ROT_QI8),
                     emitter_spec={"kind": "rot_qi8", "K": K, "do_rot": do_rot, "walsh_row": wrow},
                 )
             if (
@@ -6190,34 +6533,37 @@ class PassPlanAirLowering:
         air_gemm_kernel_name: Any,
         k_padded: int = 0,
     ) -> AirOpPlan:
+        node_arch = _node_arch_from_air_cap(cap)
+        cu = node_arch.primary_cu
+        fwht_q = max(1, int(node_arch.fwht_quantum))
+        warp_sz = max(1, int(cu.warp_size))
         abi_bf = int(AirAbiTag.GEMM_BF16_SC if has_sc else AirAbiTag.GEMM_BF16)
         sc_sfx = "_sc" if has_sc else ""
-        k_aligned_64 = (K % 64) == 0
-        eff_k_padded = int(k_padded) if int(k_padded) >= K else (((K + 63) // 64) * 64 if not k_aligned_64 else K)
-        if M <= 8 and k_aligned_64:
+        k_aligned_64 = (K % fwht_q) == 0
+        eff_k_padded = int(k_padded) if int(k_padded) >= K else (((K + fwht_q - 1) // fwht_q) * fwht_q if not k_aligned_64 else K)
+        m_cross_bf = derive_gemv_mma_crossover_m(
+            node_arch, STORAGE_CODEC_STRUCTURES[StorageCodec.BF16], max(N, fwht_q), max(K, fwht_q)
+        )
+        if M < m_cross_bf and k_aligned_64:
             kn = f"air_gemv_bf16_m{M}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
             return AirOpPlan(
                 kernel=kn,
                 grid=((N + 3) // 4, 1, 1),
-                tg=(128, 1, 1),
+                tg=(4 * warp_sz, 1, 1),
                 abi_tag=abi_bf,
                 emitter_spec={
                     "kind": "gemv_bf16", "M": M, "K": K, "N": N,
                     "accum_out": accum_out, "has_softcap": has_sc,
                 },
             )
-        # AS4 Tri-Engine Heterogeneous Path (ANE + CPU SME2 BFMOPA + Metal GPU)
+        # AS4 Tri-Engine Heterogeneous Path (exact NodeArch makespan T_hetero < T_gpu_only)
         if (
             k_aligned_64
             and cap.has_feature("as4_hetero_engine")
             and os.environ.get("MESH_AS4_HETERO", "1") != "0"
-            and M >= 128
-            and N >= 512
-            and K >= 512
-            and (M * N * K) >= (128 * 4096 * 4096)
-            and (N % 64) == 0
+            and (N % fwht_q) == 0
         ):
-            n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="bf16", M=M)
+            n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="bf16", M=M, K=K)
             if n_ane > 0 or n_sme > 0:
                 if n_gpu > 0:
                     n_off = n_ane + n_sme
@@ -6228,7 +6574,7 @@ class PassPlanAirLowering:
                     return AirOpPlan(
                         kernel=kn,
                         grid=((M + bm - 1) // bm, (n_gpu + bn - 1) // bn, 1),
-                        tg=(nsg * 32, 1, 1),
+                        tg=(nsg * warp_sz, 1, 1),
                         abi_tag=abi_bf,
                         emitter_spec={
                             "kind": "gemm_bf16_fullk", "K": K, "N": N, "BM": bm, "BN": bn, "nsg": nsg,
@@ -6250,15 +6596,22 @@ class PassPlanAirLowering:
                     as4_n_sme=n_sme,
                     as4_n_gpu=0,
                 )
-        bm, bn, nsg, use_ks4_bf = _solve_air_tile_from_monoid(cap, "bf16", M, N, K)
-        if use_ks4_bf and K >= 256 and (K % 64) == 0:
+        tp_bf = solve_tile_plan(node_arch, M, N, K, bpe=16.0)
+        bm, bn, nsg, _ = _solve_air_tile_from_monoid(cap, "bf16", M, N, K)
+        use_ks4_bf = (
+            tp_bf.split_k > 1
+            and k_aligned_64
+            and K >= 4 * fwht_q
+            and tp_bf.sram_bytes <= int(cu.usable_sram_bytes)
+        )
+        if use_ks4_bf:
             pred = ((M % 32) != 0) or ((N % 32) != 0)
             m_sfx = f"_m{M}" if pred else ""
             kn = f"air_bf16_ks4_32x32{m_sfx}_{K}x{N}_a{1 if accum_out else 0}{sc_sfx}"
             return AirOpPlan(
                 kernel=kn,
                 grid=((M + 31) // 32, (N + 31) // 32, 1),
-                tg=(128, 1, 1),
+                tg=(4 * warp_sz, 1, 1),
                 abi_tag=abi_bf,
                 emitter_spec={
                     "kind": "gemm_bf16_ks4", "K": K, "N": N,
@@ -7007,10 +7360,12 @@ def _node_arch_from_air_cap(cap: Any) -> NodeArch:
     if cap is None:
         return M5_ULTRA_NODE
     sil = str(getattr(cap, "apple_silicon_capability", "") or getattr(cap, "key", "")).lower()
-    if "m4" in sil or int(getattr(cap, "abi_version", 2)) < 2:
-        base = M4_PRO_NODE
-    elif "m5_max" in sil:
+    if "m5_ultra" in sil:
+        base = M5_ULTRA_NODE
+    elif "m5" in sil or "m6" in sil:
         base = M5_MAX_NODE
+    elif "m4" in sil or int(getattr(cap, "abi_version", 2)) < 2:
+        base = M4_PRO_NODE
     else:
         base = M5_ULTRA_NODE
     det_cores = int(getattr(cap, "gpu_cores", 0) or 0)
@@ -7129,10 +7484,10 @@ def run_numerics_ir_pipeline(
     PassFuseProducerPackDomain().run(graph)
     PassRewriteRecurrentCarry(enable_auto_residual_chains=enable_auto_residual_carry).run(graph)
     PassTypeRecurrentCodecs().run(graph)
-    PassHoistOrthoBasisTransforms().run(graph)
+    PassHoistOrthoBasisTransforms(node_arch=eff_node).run(graph)
     PassFuseWcodecResidualAdd().run(graph)
     PassCancelOrthogonalTransforms().run(graph)
-    PassCSEAndFuseNormPairCat().run(graph)
+    PassCSEAndFuseNormPairCat(node_arch=eff_node).run(graph)
     PassFuseSoftcapAndActivations().run(graph)
     PassCollapseAppendAndCopyBisim().run(graph)
     PassBridgeTypedBisimRewrites().run(graph)

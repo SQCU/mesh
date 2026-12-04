@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any, Generic, Protocol, TypeVar
 
 from .codec_micro_ir import BufferSpec, CodecMicroProgram
+from .hardware_model import ComputeUnitArch, get_node_arch
 from .tile_monoid_ir import (
     AffineGuard,
     LayoutMorphism,
@@ -53,9 +54,17 @@ from .vreg_verifier import KernelLaunchContract
 CUDA_SUCCESS = 0
 NVRTC_SUCCESS = 0
 CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
+# CUDA Driver API enum matching ``cudaDevAttrMaxSharedMemoryPerBlock``:
+# default per-block static/dynamic SMEM ceiling above which CUDA requires
+# explicit ``CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`` opt-in.
+CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK = 8
+# Architectural fallback for ``cudaDevAttrMaxSharedMemoryPerBlock`` on SM120
+# when querying a live device attribute is unavailable.
+SM120_STATIC_SMEM_LIMIT_BYTES = 48 * 1024
 
 SM120_BACKEND = SM120TileBackend()
-SM120_WARP_SIZE = SM120_BACKEND.node.primary_cu.warp_size
+SM120_CU: ComputeUnitArch = get_node_arch("sm120_rtx5090").primary_cu
+SM120_WARP_SIZE = SM120_CU.warp_size
 SM120_QUAD_XOR_MASKS: tuple[int, ...] = SM120_BACKEND.derive_row_reduce_xor_masks(
     SM120_BACKEND.node.primary_cu.mma_units[0]
 )
@@ -106,27 +115,37 @@ def make_smem_layout_morphism(
     elem_bytes: int,
     *,
     swizzle_base: int = 4,
+    cu: ComputeUnitArch | None = None,
 ) -> LayoutMorphism:
-    """Construct an SM120 bank-conflict-free ``LayoutMorphism`` for a 2D SMEM tile."""
+    """Construct an SM120 bank-conflict-free ``LayoutMorphism`` for a 2D SMEM tile.
+
+    Swizzle width and shift are derived directly from ``cu.cacheline_bytes``
+    (defaulting to ``get_node_arch("sm120_rtx5090").primary_cu``) and the
+    ``2**swizzle_base``-byte vector access quantum.
+    """
+    target_cu = cu if cu is not None else SM120_CU
+    cacheline_bytes = max(1, int(target_cu.cacheline_bytes))
+    cacheline_log2 = int(round(math.log2(cacheline_bytes)))
+    vec_bytes = 1 << int(swizzle_base)
     row_bytes = cols * elem_bytes
-    if row_bytes < 16 or (row_bytes & (row_bytes - 1)) != 0:
+    if row_bytes < vec_bytes or (row_bytes & (row_bytes - 1)) != 0:
         return LayoutMorphism(
             shape=(rows, cols),
             strides=(cols, 1),
             elem_bytes=elem_bytes,
             swizzle_bits=0,
             swizzle_base=swizzle_base,
-            swizzle_shift=7,
+            swizzle_shift=cacheline_log2,
         )
     row_log2 = int(round(math.log2(row_bytes)))
-    if row_bytes >= 128:
-        swizzle_bits = 3
+    if row_bytes >= cacheline_bytes:
+        swizzle_bits = max(0, cacheline_log2 - int(swizzle_base))
         swizzle_shift = row_log2
-    elif row_bytes == 64:
-        swizzle_bits = 2
-        swizzle_shift = 7
+    elif row_bytes == (cacheline_bytes // 2):
+        swizzle_bits = max(0, row_log2 - int(swizzle_base))
+        swizzle_shift = cacheline_log2
     else:
-        swizzle_bits = max(0, row_log2 - swizzle_base)
+        swizzle_bits = max(0, row_log2 - int(swizzle_base))
         swizzle_shift = row_log2
     return LayoutMorphism(
         shape=(rows, cols),
@@ -705,6 +724,12 @@ class CudaDriverBinding:
         lib.cuInit.restype = c_int
         lib.cuDeviceGet.argtypes = [ctypes.POINTER(c_int), c_int]
         lib.cuDeviceGet.restype = c_int
+        if hasattr(lib, "cuDeviceGetAttribute"):
+            lib.cuDeviceGetAttribute.argtypes = [ctypes.POINTER(c_int), c_int, c_int]
+            lib.cuDeviceGetAttribute.restype = c_int
+        if hasattr(lib, "cuCtxGetDevice"):
+            lib.cuCtxGetDevice.argtypes = [ctypes.POINTER(c_int)]
+            lib.cuCtxGetDevice.restype = c_int
         lib.cuDevicePrimaryCtxRetain.argtypes = [ctypes.POINTER(c_vp), c_int]
         lib.cuDevicePrimaryCtxRetain.restype = c_int
         lib.cuCtxGetCurrent.argtypes = [ctypes.POINTER(c_vp)]
@@ -756,6 +781,35 @@ class CudaDriverBinding:
         lib.cuMemcpyDtoH_v2.argtypes = [c_vp, c_u64, c_size]
         lib.cuMemcpyDtoH_v2.restype = c_int
         self._initialized = False
+        self._static_smem_limit_by_dev: dict[int, int] = {}
+
+    def static_smem_limit_bytes(self) -> int:
+        """Query the active device's ``cudaDevAttrMaxSharedMemoryPerBlock`` ABI ceiling.
+
+        Dynamic shared memory allocations exceeding this limit require explicit
+        ``CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`` opt-in via
+        ``cuFuncSetAttribute``. Falls back to ``SM120_STATIC_SMEM_LIMIT_BYTES``.
+        """
+        if hasattr(self.lib, "cuCtxGetDevice") and hasattr(
+            self.lib, "cuDeviceGetAttribute"
+        ):
+            dev = ctypes.c_int(-1)
+            if self.lib.cuCtxGetDevice(ctypes.byref(dev)) == CUDA_SUCCESS:
+                dev_id = int(dev.value)
+                cached = self._static_smem_limit_by_dev.get(dev_id)
+                if cached is not None:
+                    return cached
+                limit = ctypes.c_int(0)
+                rc = self.lib.cuDeviceGetAttribute(
+                    ctypes.byref(limit),
+                    CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+                    dev_id,
+                )
+                if rc == CUDA_SUCCESS and int(limit.value) > 0:
+                    val = int(limit.value)
+                    self._static_smem_limit_by_dev[dev_id] = val
+                    return val
+        return SM120_STATIC_SMEM_LIMIT_BYTES
 
     def _check(self, rc: int, op: str) -> None:
         if rc != CUDA_SUCCESS:
@@ -823,7 +877,7 @@ class CudaDriverBinding:
             raise RuntimeError(
                 f"cuModuleGetFunction({kernel_name!r}) failed (CUresult={rc})"
             )
-        if smem_bytes > 48 * 1024:
+        if smem_bytes > self.static_smem_limit_bytes():
             rc = self.lib.cuFuncSetAttribute(
                 fn,
                 CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
@@ -1368,6 +1422,7 @@ __all__ = [
     "BF16_ATOMIC_ADD_HELPER",
     "BF16_CONVERT_HELPERS",
     "CUDA_SUCCESS",
+    "CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK",
     "CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES",
     "CudaDriverBinding",
     "FP8_FP4_CONVERT_HELPERS",
@@ -1379,9 +1434,11 @@ __all__ = [
     "NvrtcBinding",
     "ONLINE_LSE_PAIR_HELPER",
     "SM120_BACKEND",
+    "SM120_CU",
     "SM120_FULL_WARP_XOR_MASKS_ASC",
     "SM120_FULL_WARP_XOR_MASKS_DESC",
     "SM120_QUAD_XOR_MASKS",
+    "SM120_STATIC_SMEM_LIMIT_BYTES",
     "SM120_WARP_SIZE",
     "Sm120CompiledKernelBase",
     "Sm120NvrtcCacheBase",

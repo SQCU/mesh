@@ -898,7 +898,7 @@ static int link_receive(struct link *l,uint32_t served,const uint64_t *line){
 
 static inline int is_bulk8_run(const struct mesh_wire_entry *e,uint32_t pages){
   const uint32_t s=e[0].src_page,dn=e[0].dst_node;
-  if(s+8u>pages)return 0;
+  if(s>=pages || pages-s<8u)return 0;
   if((s/(MESH_DMA_EXTENT/MESH_PAGE_BYTES))!=((s+7u)/(MESH_DMA_EXTENT/MESH_PAGE_BYTES)))return 0;
   for(uint32_t k=1u;k<8u;k++)if(e[k].dst_node!=dn || e[k].src_page!=s+k)return 0;
   return 1;
@@ -943,7 +943,7 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
   uint64_t now_tk=0;
   struct mesh_switch_terms terms[MESH_PORTS];
   mesh_switch_terms_read(sw,v,line,terms);
-  uint32_t inl_dp[MESH_PORTS],inl_n[MESH_PORTS]={0},inl_src[MESH_PORTS][2];
+  uint32_t inl_dp[MESH_PORTS],inl_n[MESH_PORTS]={0},inl_src[MESH_PORTS][MESH_INLINE_MAX_PAGES];
   uint32_t bulk_dp[MESH_PORTS],bulk_n[MESH_PORTS]={0},bulk_wrs[MESH_PORTS]={0};
   for(uint32_t p=0;p<MESH_PORTS;p++){
     inl_dp[p]=bulk_dp[p]=MESH_PAGE_NONE;
@@ -968,76 +968,59 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
     taken+=cnt;
     MESH_SWITCH_COUNT(sw,l->index,taken,cnt);
 
-    /* Fast path: <= 2 unique non-empty src_pages (plus any number of 0-byte sparse identities) fitting in 8 KiB */
-    if(cnt<=MESH_TAIL_MAX){
-      uint32_t up[2]={MESH_PAGE_NONE,MESH_PAGE_NONE},ub[2]={0,0},nup=0;
-      int fits=1,has_zero=0;
+    /* Fast path: declarative inline framing plan (O(1) reject for declared bulk/reduce/no-inline descriptors) */
+    struct mesh_inline_plan plan;
+    if(mesh_wire_desc_inline_plan(d,cnt,&plan)){
+      uint32_t udst[MESH_TAIL_MAX],nd=0,uport[MESH_TAIL_MAX];
       for(uint32_t i=0;i<cnt;i++){
-        const uint32_t sp=d->e[i].src_page,b=d->e[i].bytes<=MESH_PAGE_BYTES?d->e[i].bytes:MESH_PAGE_BYTES;
-        if(sp==MESH_PAGE_NONE && b==0u){has_zero=1;continue;}
-        if(nup>=1u && up[0]==sp){if(b>ub[0])ub[0]=b;continue;}
-        if(nup>=2u && up[1]==sp){if(b>ub[1])ub[1]=b;continue;}
-        if(nup<2u){up[nup]=sp;ub[nup]=b;nup++;}
-        else{fits=0;break;}
+        uint32_t fnd=0;
+        for(uint32_t u=0;u<nd;u++)if(udst[u]==d->e[i].dst_node){fnd=1;break;}
+        if(!fnd)udst[nd++]=d->e[i].dst_node;
       }
-      if(fits && nup==2u && ub[1]>MESH_TAIL_SLOT1_MAX){
-        if(ub[0]<=MESH_TAIL_SLOT1_MAX){
-          uint32_t tp_=up[0];up[0]=up[1];up[1]=tp_;
-          uint32_t tb_=ub[0];ub[0]=ub[1];ub[1]=tb_;
-        }else fits=0;
-      }
-      if(fits && (nup>0u || has_zero)){
-        uint32_t udst[MESH_TAIL_MAX],nd=0,uport[MESH_TAIL_MAX];
-        for(uint32_t i=0;i<cnt;i++){
-          uint32_t fnd=0;
-          for(uint32_t u=0;u<nd;u++)if(udst[u]==d->e[i].dst_node){fnd=1;break;}
-          if(!fnd)udst[nd++]=d->e[i].dst_node;
+      route_multicast_group(sw,v,now_tk,line,terms,udst,nd,M->node,M->node,(uint64_t)MESH_INLINE_MAX_PAGES*MESH_PAGE_BYTES,uport);
+      uint32_t fdp[MESH_PORTS],fn[MESH_PORTS]={0};
+      for(uint32_t p=0;p<MESH_PORTS;p++)fdp[p]=MESH_PAGE_NONE;
+      int ok=1;
+      for(uint32_t i=0;i<cnt;i++){
+        uint32_t tp=UINT32_MAX;
+        for(uint32_t u=0;u<nd;u++)if(udst[u]==d->e[i].dst_node){tp=uport[u];break;}
+        if(tp>=MESH_PORTS)continue;
+        if(fdp[tp]==MESH_PAGE_NONE){
+          fdp[tp]=mesh_page_alloc_run(M,MESH_INLINE_MAX_PAGES,poller_seed(l));
+          if(fdp[tp]==MESH_PAGE_NONE){ok=0;break;}
+          struct mesh_wire_tail *it=mesh_tail_at(M,fdp[tp]);
+          it->origin_node=M->node;it->from_node=M->node;
+          if(plan.nup>=1u && plan.ub[0])memcpy(mesh_page_at(M,fdp[tp]),mesh_page_at(M,plan.up[0]),plan.ub[0]);
+          if(plan.nup==MESH_INLINE_MAX_PAGES && plan.ub[1])memcpy(mesh_page_at(M,fdp[tp]+1u),mesh_page_at(M,plan.up[1]),plan.ub[1]);
         }
-        route_multicast_group(sw,v,now_tk,line,terms,udst,nd,M->node,M->node,(uint64_t)2u*MESH_PAGE_BYTES,uport);
-        uint32_t fdp[MESH_PORTS],fn[MESH_PORTS]={0};
-        for(uint32_t p=0;p<MESH_PORTS;p++)fdp[p]=MESH_PAGE_NONE;
-        int ok=1;
+        struct mesh_wire_tail *it=mesh_tail_at(M,fdp[tp]);
+        const uint32_t sl=(d->e[i].src_page==MESH_PAGE_NONE && d->e[i].bytes==0u)?MESH_INLINE_MAX_PAGES:((d->e[i].src_page==plan.up[0])?0u:1u);
+        const uint32_t idx=fn[tp]++;
+        it->e[idx]=(struct mesh_wire_entry){
+          .dst_node=d->e[i].dst_node,.dst_index=d->e[i].dst_index,.bytes=d->e[i].bytes,
+          .flags=(uint8_t)(MESH_WIRE_INLINE|(red_op?MESH_WIRE_REDUCE:ep_flag)),.hops=0,.src_page=sl
+        };
+        it->red_op[idx]=red_op;
+        it->red_tag[idx]=eff_tag;
+      }
+      if(ok){
         for(uint32_t i=0;i<cnt;i++){
           uint32_t tp=UINT32_MAX;
           for(uint32_t u=0;u<nd;u++)if(udst[u]==d->e[i].dst_node){tp=uport[u];break;}
-          if(tp>=MESH_PORTS)continue;
-          if(fdp[tp]==MESH_PAGE_NONE){
-            fdp[tp]=mesh_page_alloc_run(M,2u,poller_seed(l));
-            if(fdp[tp]==MESH_PAGE_NONE){ok=0;break;}
-            struct mesh_wire_tail *it=mesh_tail_at(M,fdp[tp]);
-            it->origin_node=M->node;it->from_node=M->node;
-            if(nup>=1u && ub[0])memcpy(mesh_page_at(M,fdp[tp]),mesh_page_at(M,up[0]),ub[0]);
-            if(nup==2u && ub[1])memcpy(mesh_page_at(M,fdp[tp]+1u),mesh_page_at(M,up[1]),ub[1]);
-          }
-          struct mesh_wire_tail *it=mesh_tail_at(M,fdp[tp]);
-          const uint32_t sl=(d->e[i].src_page==MESH_PAGE_NONE && d->e[i].bytes==0u)?2u:((d->e[i].src_page==up[0])?0u:1u);
-          const uint32_t idx=fn[tp]++;
-          it->e[idx]=(struct mesh_wire_entry){
-            .dst_node=d->e[i].dst_node,.dst_index=d->e[i].dst_index,.bytes=d->e[i].bytes,
-            .flags=(uint8_t)(MESH_WIRE_INLINE|(red_op?MESH_WIRE_REDUCE:ep_flag)),.hops=0,.src_page=sl
-          };
-          it->red_op[idx]=red_op;
-          it->red_tag[idx]=eff_tag;
+          if(tp>=MESH_PORTS)MESH_SWITCH_COUNT(sw,l->index,unreachable,1);
+          else MESH_SWITCH_COUNT(sw,l->index,forwards,1);
+          if(d->e[i].src_page!=MESH_PAGE_NONE)mesh_page_release(M,d->e[i].src_page);
         }
-        if(ok){
-          for(uint32_t i=0;i<cnt;i++){
-            uint32_t tp=UINT32_MAX;
-            for(uint32_t u=0;u<nd;u++)if(udst[u]==d->e[i].dst_node){tp=uport[u];break;}
-            if(tp>=MESH_PORTS)MESH_SWITCH_COUNT(sw,l->index,unreachable,1);
-            else MESH_SWITCH_COUNT(sw,l->index,forwards,1);
-            if(d->e[i].src_page!=MESH_PAGE_NONE)mesh_page_release(M,d->e[i].src_page);
-          }
-          for(uint32_t tp=0;tp<MESH_PORTS;tp++){
-            if(fdp[tp]==MESH_PAGE_NONE)continue;
-            mesh_tail_at(M,fdp[tp])->count=fn[tp];
-            port_enqueue_desc(l,sw,tp,MESH_CLS_INLINE,fdp[tp],0u);
-            MESH_SWITCH_COUNT(sw,l->index,groups,1);
-          }
-          mesh_page_release(M,q);
-          continue;
+        for(uint32_t tp=0;tp<MESH_PORTS;tp++){
+          if(fdp[tp]==MESH_PAGE_NONE)continue;
+          mesh_tail_at(M,fdp[tp])->count=fn[tp];
+          port_enqueue_desc(l,sw,tp,MESH_CLS_INLINE,fdp[tp],0u);
+          MESH_SWITCH_COUNT(sw,l->index,groups,1);
         }
-        for(uint32_t tp=0;tp<MESH_PORTS;tp++)if(fdp[tp]!=MESH_PAGE_NONE)mesh_page_release_run(M,fdp[tp],2u);
+        mesh_page_release(M,q);
+        continue;
       }
+      for(uint32_t tp=0;tp<MESH_PORTS;tp++)if(fdp[tp]!=MESH_PAGE_NONE)mesh_page_release_run(M,fdp[tp],MESH_INLINE_MAX_PAGES);
     }
 
     /* Walk entries: 8-page contiguous bulk blocks -> cls 1 (32 KiB); all else -> cls 0 (8 KiB inline) */
@@ -1108,14 +1091,15 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
       if(!red_op)while(i+g<cnt && g<MESH_DESTS && d->e[i+g].src_page==sp)g++;
       uint32_t gdst[MESH_DESTS],gport[MESH_DESTS];
       for(uint32_t b=0;b<g;b++)gdst[b]=d->e[i+b].dst_node;
-      route_multicast_group(sw,v,now_tk,line,terms,gdst,g,M->node,M->node,(uint64_t)2u*MESH_PAGE_BYTES,gport);
+      route_multicast_group(sw,v,now_tk,line,terms,gdst,g,M->node,M->node,(uint64_t)MESH_INLINE_MAX_PAGES*MESH_PAGE_BYTES,gport);
       for(uint32_t b=0;b<g;b++){
         const struct mesh_wire_entry ent=d->e[i+b];
+        const int is_zero=(ent.src_page==MESH_PAGE_NONE && ent.bytes==0u);
         const uint32_t tp=gport[b];
-        if(tp>=MESH_PORTS){mesh_page_release(M,ent.src_page);MESH_SWITCH_COUNT(sw,l->index,unreachable,1);continue;}
+        if(tp>=MESH_PORTS){if(!is_zero)mesh_page_release(M,ent.src_page);MESH_SWITCH_COUNT(sw,l->index,unreachable,1);continue;}
         const uint32_t nb=ent.bytes<=MESH_PAGE_BYTES?ent.bytes:MESH_PAGE_BYTES;
         if(inl_dp[tp]!=MESH_PAGE_NONE){
-          const int fits=(inl_src[tp][0]==sp || inl_src[tp][1]==sp ||
+          const int fits=is_zero || (inl_src[tp][0]==sp || inl_src[tp][1]==sp ||
                           inl_src[tp][0]==MESH_PAGE_NONE ||
                           (inl_src[tp][1]==MESH_PAGE_NONE && nb<=MESH_TAIL_SLOT1_MAX));
           if(!fits || inl_n[tp]>=MESH_TAIL_MAX){
@@ -1127,24 +1111,26 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
           }
         }
         if(inl_dp[tp]==MESH_PAGE_NONE){
-          inl_dp[tp]=mesh_page_alloc_run(M,2u,poller_seed(l));
-          if(inl_dp[tp]==MESH_PAGE_NONE){mesh_page_release(M,ent.src_page);MESH_SWITCH_COUNT(sw,l->index,lost,1);continue;}
+          inl_dp[tp]=mesh_page_alloc_run(M,MESH_INLINE_MAX_PAGES,poller_seed(l));
+          if(inl_dp[tp]==MESH_PAGE_NONE){if(!is_zero)mesh_page_release(M,ent.src_page);MESH_SWITCH_COUNT(sw,l->index,lost,1);continue;}
           struct mesh_wire_tail *ot=mesh_tail_at(M,inl_dp[tp]);
           ot->origin_node=M->node;ot->from_node=M->node;
           inl_n[tp]=0;
           inl_src[tp][0]=inl_src[tp][1]=MESH_PAGE_NONE;
         }
-        uint32_t sl=0;
-        if(inl_src[tp][0]==sp)sl=0u;
-        else if(inl_src[tp][1]==sp)sl=1u;
-        else if(inl_src[tp][0]==MESH_PAGE_NONE){
-          sl=0u;inl_src[tp][0]=sp;
-          if(nb)memcpy(mesh_page_at(M,inl_dp[tp]),mesh_page_at(M,sp),nb);
-        }else{
-          sl=1u;inl_src[tp][1]=sp;
-          if(nb)memcpy(mesh_page_at(M,inl_dp[tp]+1u),mesh_page_at(M,sp),nb);
+        uint32_t sl=MESH_INLINE_MAX_PAGES;
+        if(!is_zero){
+          if(inl_src[tp][0]==sp)sl=0u;
+          else if(inl_src[tp][1]==sp)sl=1u;
+          else if(inl_src[tp][0]==MESH_PAGE_NONE){
+            sl=0u;inl_src[tp][0]=sp;
+            if(nb)memcpy(mesh_page_at(M,inl_dp[tp]),mesh_page_at(M,sp),nb);
+          }else{
+            sl=1u;inl_src[tp][1]=sp;
+            if(nb)memcpy(mesh_page_at(M,inl_dp[tp]+1u),mesh_page_at(M,sp),nb);
+          }
+          mesh_page_release(M,ent.src_page);
         }
-        mesh_page_release(M,ent.src_page);
         struct mesh_wire_tail *ot=mesh_tail_at(M,inl_dp[tp]);
         const uint32_t idx=inl_n[tp]++;
         ot->e[idx]=(struct mesh_wire_entry){.dst_node=ent.dst_node,.dst_index=ent.dst_index,.bytes=ent.bytes,

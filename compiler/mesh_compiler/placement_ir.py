@@ -55,6 +55,7 @@ from .codec_registry import (
 DEFAULT_STORAGE_CODEC_ID: str = STORAGE_CODEC_TO_CANONICAL[StorageCodec.STREAM_LUT_I8]
 from .hardware_model import (
     ClusterGraph,
+    DmaDriverCaps,
     HwOperand,
     M5_ULTRA_NODE,
     NodeArch,
@@ -796,7 +797,15 @@ class ReshardMorphism:
             return "overwrite", ALG_C0_COMM
         return "add", ALG_C0_COMM
 
-    def estimate_comm_us(self, mesh: DeviceMesh, logical_bytes: float) -> float:
+    def estimate_comm_us(
+        self,
+        mesh: DeviceMesh,
+        logical_bytes: float,
+        *,
+        tensor_shape: Sequence[int] | None = None,
+        elem_bytes: float = 2.0,
+        dma_caps: DmaDriverCaps | None = None,
+    ) -> float:
         """Estimate communication latency in microseconds via ``InterconnectFabric`` max-flow & ``NodeArch``."""
         node_bw_gbs = max(1.0, float(mesh.rank_node_arch(0).total_dram_bw_gbs))
         if self.kind in (
@@ -837,8 +846,17 @@ class ReshardMorphism:
             fab = mesh.interconnect_fabric
             if fab.links:
                 groups = list(mesh._rank_groups(self.axes))
-                row_elems = 4096 if logical_bytes >= 8192 else max(64, int(logical_bytes // 2))
-                num_rows = max(1, int(round(logical_bytes / max(1.0, 2.0 * row_elems))))
+                eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.default_mesh0()
+                elem_b = max(1e-6, float(elem_bytes))
+                page_elems = max(1, int(eff_caps.page_bytes // elem_b))
+                if tensor_shape:
+                    shape_dims = tuple(max(1, int(d)) for d in tensor_shape)
+                    row_elems = shape_dims[-1]
+                    num_rows = max(1, math.prod(shape_dims[:-1])) if len(shape_dims) > 1 else 1
+                else:
+                    total_elems = max(1, int(round(logical_bytes / elem_b)))
+                    row_elems = min(total_elems, page_elems)
+                    num_rows = max(1, int(math.ceil(total_elems / max(1, row_elems))))
                 monoid_kind, eff_alg = self._tile_monoid_kind_and_alg()
                 aux_bpr = self.aux_bytes_per_row(row_elems)
                 bcast = self.kind in (

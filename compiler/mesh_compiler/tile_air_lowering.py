@@ -47,6 +47,7 @@ from .codec_micro_ir import (
     lower_codec_expr,
 )
 from .contract_ir import EpilogueSpec, TensorAtom
+from .hardware_model import NODE_REGISTRY, HwOperand, NodeArch
 from .tile_monoid_ir import (
     AffineGuard,
     AppleAirTileBackend,
@@ -2524,25 +2525,399 @@ def _emit_sg8x8_tg_tile_copy(
         em.emit_if(em.i32_cmp("ult", idx_v, total_el, f"{pfx}_ie_{ci}") if need_idx_guard else "true", _do_el, pfx=f"{pfx}_el{ci}")
 
 
-def _select_sg8x8_gemm_tile(M: int, N: int) -> tuple[int, int, int]:
-    """Select ``(BM, BN, nsg)`` for Apple M5 Max ``simdgroup_matrix_8x8`` GEMM."""
-    if M <= 16 and N <= 16:
-        return 16, 16, 1
-    if M <= 16:
-        return 16, 32, 1
-    if N <= 16:
-        return 32, 16, 1
-    if M >= 512 and N >= 512:
-        return 64, 64, 4
-    if M <= 32 or N <= 32 or (M <= 256 and N <= 256):
-        return 32, 32, 1
-    return 32, 64, 2
+def _resolve_node_arch_from_cap(cap: AirCapability | None) -> NodeArch:
+    """Resolve physical ``NodeArch`` descriptor from ``AirCapability`` via ``NODE_REGISTRY``."""
+    if cap is not None:
+        raw = cap.apple_silicon_capability.strip().lower().replace("-", "_")
+        for key in (raw, raw.removeprefix("apple_")):
+            if key in NODE_REGISTRY:
+                return NODE_REGISTRY[key]
+    return AppleAirTileBackend().node
+
+
+def _sg8x8_subgroup_grid(
+    bm: int,
+    bn: int,
+    n_sg: int,
+    *,
+    mma_m: int = 8,
+    mma_n: int = 8,
+) -> tuple[int, int] | None:
+    """Select the register-reuse-optimal power-of-2 ``(sg_m, sg_n)`` grid for ``(bm, bn, n_sg)``."""
+    best: tuple[tuple[int, int, int, int], int, int] | None = None
+    sg_m = 1
+    while sg_m <= n_sg:
+        if (n_sg % sg_m) == 0:
+            sg_n = n_sg // sg_m
+            if (bm % (sg_m * mma_m)) == 0 and (bn % (sg_n * mma_n)) == 0:
+                tm, tn = bm // sg_m, bn // sg_n
+                key = (tm + tn, abs(tm - tn), abs(sg_m - sg_n), sg_m)
+                if best is None or key < best[0]:
+                    best = (key, sg_m, sg_n)
+        sg_m *= 2
+    return (best[1], best[2]) if best is not None else None
+
+
+def _sg8x8_hw_rates(arch: NodeArch) -> tuple[int, float, float, float, float, float, float, float, int, int]:
+    """Extract per-CU and chip-wide ``sg8x8`` roofline rates strictly from ``NodeArch``."""
+    cu = arch.primary_cu
+    n_cores = max(1, sum(d.cus_per_die for d in arch.dies))
+    clock_ghz = max(0.1, float(arch.primary_die.clock_ghz))
+    mma_spec = cu.mma_for(HwOperand.BF16) or cu.mma_for(HwOperand.F16) or cu.mma_units[0]
+    if mma_spec.tile_m <= 8 and mma_spec.tile_n <= 8:
+        sg8x8_ops_cyc = float(mma_spec.ops_per_cycle)
+    else:
+        sg8x8_ops_cyc = min(float(mma_spec.ops_per_cycle), float(cu.alu_f32_ops_per_cycle) * 0.88)
+    cu_mma_ops_per_us = sg8x8_ops_cyc * clock_ghz * 1e3
+    cu_alu_ops_per_us = float(cu.alu_f32_ops_per_cycle) * clock_ghz * 1e3
+    sram_bytes_per_us = float(cu.sram_bw_bytes_per_cycle) * clock_ghz * 1e3
+    dram_bw_gbs = max(1e-6, float(arch.total_dram_bw_gbs) * float(arch.mem_bw_efficiency))
+    l2_bw_gbs = max(dram_bw_gbs, float(sum(d.l2_bw_gbs for d in arch.dies)))
+    l2_bytes = float(max(1, arch.total_l2_bytes))
+    barrier_us = 64.0 / (clock_ghz * 1e3)
+    reg_file_words = cu.reg_file_bytes // max(1, int(cu.reg_word_bytes))
+    reg_gran = max(1, int(cu.reg_alloc_granularity))
+    return (
+        n_cores,
+        cu_mma_ops_per_us,
+        cu_alu_ops_per_us,
+        sram_bytes_per_us,
+        dram_bw_gbs,
+        l2_bw_gbs,
+        l2_bytes,
+        barrier_us,
+        reg_file_words,
+        reg_gran,
+    )
+
+
+def _select_sg8x8_gemm_tile(
+    M: int,
+    N: int,
+    K: int,
+    *,
+    batch: int = 1,
+    node: NodeArch | None = None,
+    a_bytes: int = 2,
+    b_bytes: int = 2,
+    o_bytes: int = 2,
+) -> tuple[int, int, int, int]:
+    """Closed-form SRAM/register/wave-occupancy DP for ``simdgroup_matrix_8x8`` GEMM.
+
+    Evaluates hardware-legal ``(BM, BN, BK, n_sg)`` candidates strictly against ``NodeArch``
+    (``cus_per_die * len(dies)``, ``cu.usable_sram_bytes``, ``cu.reg_file_bytes``,
+    ``cu.mma_units``, wave occupancy ``ceil(grid / (n_cores * w_res))``, and tile-padded
+    MMA + DRAM/L2 + SRAM staging/barrier roofline).
+    """
+    m_v = max(1, int(M))
+    n_v = max(1, int(N))
+    k_v = max(1, int(K))
+    b_v = max(1, int(batch))
+    arch = node if node is not None else AppleAirTileBackend().node
+    cu = arch.primary_cu
+    (
+        n_cores,
+        cu_mma_ops_per_us,
+        cu_alu_ops_per_us,
+        sram_bytes_per_us,
+        dram_bw_gbs,
+        l2_bw_gbs,
+        l2_bytes,
+        barrier_us,
+        reg_file_words,
+        reg_gran,
+    ) = _sg8x8_hw_rates(arch)
+
+    a_tot = float(b_v * m_v * k_v * a_bytes)
+    b_tot = float(b_v * n_v * k_v * b_bytes)
+    o_tot = float(b_v * m_v * n_v * o_bytes)
+    l2_hit_a = min(0.95, l2_bytes / max(1.0, a_tot))
+    l2_hit_b = min(0.95, l2_bytes / max(1.0, b_tot))
+    eff_bw_a = l2_hit_a * l2_bw_gbs + (1.0 - l2_hit_a) * dram_bw_gbs
+    eff_bw_b = l2_hit_b * l2_bw_gbs + (1.0 - l2_hit_b) * dram_bw_gbs
+    cu_mem_a_per_us = (eff_bw_a * 1e3) / float(n_cores)
+    cu_mem_b_per_us = (eff_bw_b * 1e3) / float(n_cores)
+    cu_mem_o_per_us = (dram_bw_gbs * 1e3) / float(n_cores)
+
+    best: tuple[float, float, int, int, int, int, int, int, int] | None = None
+    for BM in (8, 16, 32, 64):
+        for BN in (8, 16, 32, 64):
+            for BK in (8, 16, 32):
+                LD = BK + 8
+                v_ld = BK // 4
+                n_k_steps = (k_v + BK - 1) // BK
+                k_eff = n_k_steps * BK
+                pred_k = (k_v % BK) != 0
+                for n_sg in (1, 2, 4):
+                    max_wg = n_sg * cu.warp_size
+                    if max_wg > cu.max_threads_per_tg or n_sg > cu.max_warps_per_cu:
+                        continue
+                    sg_grid = _sg8x8_subgroup_grid(BM, BN, n_sg)
+                    if sg_grid is None:
+                        continue
+                    sg_m, sg_n = sg_grid
+                    tm, tn = BM // sg_m, BN // sg_n
+                    mr, nr = tm // 8, tn // 8
+
+                    smA_elems = max(BM * LD, n_sg * 128)
+                    smB_elems = BN * LD
+                    sram_bytes = (smA_elems + smB_elems) * 2
+                    if sram_bytes > cu.usable_sram_bytes:
+                        continue
+
+                    regs_raw = 24 + 2 * (mr * nr) + (mr + nr)
+                    regs_per_thread = ((regs_raw + reg_gran - 1) // reg_gran) * reg_gran
+                    if regs_per_thread > cu.max_regs_per_thread:
+                        continue
+                    reg_res = reg_file_words // max(1, regs_per_thread * n_sg * cu.warp_size)
+                    sram_res = cu.usable_sram_bytes // max(1, sram_bytes)
+                    warp_res = cu.max_warps_per_cu // max(1, n_sg)
+                    w_res = min(cu.max_resident_tgs_per_cu, sram_res, warp_res, reg_res)
+                    if w_res < 1:
+                        continue
+
+                    grid_m = (m_v + BM - 1) // BM
+                    grid_n = (n_v + BN - 1) // BN
+                    grid = b_v * grid_m * grid_n
+                    cap_tgs = n_cores * w_res
+                    n_waves = math.ceil(grid / cap_tgs)
+                    full_waves = grid // cap_tgs
+                    rem_tgs = grid - full_waves * cap_tgs
+
+                    use_vec_a = (
+                        a_bytes == 2
+                        and (not pred_k)
+                        and v_ld >= 2
+                        and (LD % v_ld) == 0
+                        and ((BM * 4) % max_wg) == 0
+                    )
+                    use_vec_b = (
+                        b_bytes == 2
+                        and (not pred_k)
+                        and v_ld >= 2
+                        and (LD % v_ld) == 0
+                        and ((BN * 4) % max_wg) == 0
+                    )
+                    vec_eff_a = min(1.0, (2.0 * float(v_ld)) / 16.0) if use_vec_a else 0.25
+                    vec_eff_b = min(1.0, (2.0 * float(v_ld)) / 16.0) if use_vec_b else 0.25
+                    ops_a = (2.0 * float(BM * BK) / float(v_ld)) if use_vec_a else (4.0 * float(BM * BK))
+                    ops_b = (2.0 * float(BN * BK) / float(v_ld)) if use_vec_b else (4.0 * float(BN * BK))
+                    stage_ops_tg = float(n_k_steps) * (ops_a + ops_b)
+                    sram_bytes_tg = float(n_k_steps) * 2.0 * float(BK) * float(BM + BN + sg_n * BM + sg_m * BN)
+                    dram_time_tg_base = (
+                        (float(BM) * float(k_eff) * float(a_bytes)) / (cu_mem_a_per_us * (0.5 + 0.5 * vec_eff_a))
+                        + (float(BN) * float(k_eff) * float(b_bytes)) / (cu_mem_b_per_us * (0.5 + 0.5 * vec_eff_b))
+                        + (float(BM) * float(BN) * float(o_bytes)) / cu_mem_o_per_us
+                    )
+                    n_barriers = max(1, 2 * n_k_steps - 1)
+
+                    def _tg_us(occ_tgs: float) -> float:
+                        sched_eff = min(1.0, (max(1.0, occ_tgs) * float(n_sg)) / float(max(1, cu.warp_schedulers)))
+                        hide_eff = min(1.0, (max(1.0, occ_tgs) * float(n_sg)) / float(max(1, 2 * cu.warp_schedulers)))
+                        cu_eff = sched_eff * (0.55 + 0.45 * hide_eff)
+                        t_mma = (2.0 * float(BM) * float(BN) * float(k_eff)) / max(cu_mma_ops_per_us * cu_eff, 1e-6)
+                        t_sram = (
+                            sram_bytes_tg / max(sram_bytes_per_us * cu_eff, 1e-6)
+                            + stage_ops_tg / max(cu_alu_ops_per_us * cu_eff, 1e-6)
+                        )
+                        t_dram = dram_time_tg_base / max(cu_eff, 1e-6)
+                        t_sync = (float(n_barriers) * barrier_us) / max(1.0, occ_tgs)
+                        return max(t_mma, t_dram, t_sram) + t_sync
+
+                    cu_time_us = 0.0
+                    if full_waves > 0:
+                        cu_time_us += float(full_waves * w_res) * _tg_us(float(w_res))
+                    if rem_tgs > 0:
+                        tail_tgs_cu = (rem_tgs + n_cores - 1) // n_cores
+                        tail_occ = min(float(w_res), float(rem_tgs) / float(n_cores))
+                        cu_time_us += float(tail_tgs_cu) * _tg_us(max(1.0, tail_occ))
+
+                    eff_passes_b = 1.0 + max(0, grid_m - 1) * (1.0 - l2_hit_b)
+                    eff_passes_a = 1.0 + max(0, grid_n - 1) * (1.0 - l2_hit_a)
+                    load_bw_eff = 0.65 + 0.35 * min(vec_eff_a, vec_eff_b)
+                    t_global_dram = (a_tot * eff_passes_a + b_tot * eff_passes_b + o_tot) / (dram_bw_gbs * load_bw_eff * 1e3)
+                    t_global_l2 = (float(grid_n) * a_tot + float(grid_m) * b_tot + o_tot) / (l2_bw_gbs * load_bw_eff * 1e3)
+                    est_us = float(arch.launch_alpha_us) + max(cu_time_us, t_global_dram, t_global_l2)
+
+                    cand = (est_us, cu_time_us, n_waves, -BK, sram_bytes, BM, BN, BK, n_sg)
+                    if best is None or cand[0] < best[0] - 1e-9 or (
+                        abs(cand[0] - best[0]) <= 1e-9 and cand[1:] < best[1:]
+                    ):
+                        best = cand
+
+    if best is None:
+        raise ValueError(
+            f"No SRAM-feasible sg8x8 GEMM tile for node={arch.sku_id!r} "
+            f"(usable_sram={cu.usable_sram_bytes}, M={M}, N={N}, K={K})"
+        )
+    return best[5], best[6], best[7], best[8]
+
+
+def _select_sg8x8_attention_tile(
+    Q_len: int,
+    KV_len: int,
+    D_k: int,
+    D_v: int,
+    *,
+    batch: int = 1,
+    node: NodeArch | None = None,
+    q_bytes: int = 2,
+    k_bytes: int = 2,
+    v_bytes: int = 2,
+    o_bytes: int = 2,
+) -> tuple[int, int, int, int]:
+    """Closed-form SRAM/register/wave-occupancy DP for ``sg8x8`` online-softmax attention.
+
+    Returns hardware-legal ``(n_sg, BKV, BK_d, BV_d)`` with ``BQ = n_sg * 8``.
+    """
+    q_v = max(1, int(Q_len))
+    kv_v = max(1, int(KV_len))
+    dk_v = max(1, int(D_k))
+    dv_v = max(1, int(D_v))
+    b_v = max(1, int(batch))
+    dv_pad = ((dv_v + 7) // 8) * 8
+    n_dv_8 = dv_pad // 8
+
+    arch = node if node is not None else AppleAirTileBackend().node
+    cu = arch.primary_cu
+    (
+        n_cores,
+        cu_mma_ops_per_us,
+        cu_alu_ops_per_us,
+        sram_bytes_per_us,
+        dram_bw_gbs,
+        l2_bw_gbs,
+        l2_bytes,
+        barrier_us,
+        reg_file_words,
+        reg_gran,
+    ) = _sg8x8_hw_rates(arch)
+
+    kv_tot = float(b_v * kv_v * (dk_v * k_bytes + dv_v * v_bytes))
+    l2_hit_kv = min(0.95, l2_bytes / max(1.0, kv_tot))
+    eff_bw_kv = l2_hit_kv * l2_bw_gbs + (1.0 - l2_hit_kv) * dram_bw_gbs
+    cu_mem_kv_per_us = (eff_bw_kv * 1e3) / float(n_cores)
+    cu_mem_qo_per_us = (dram_bw_gbs * 1e3) / float(n_cores)
+
+    best: tuple[float, float, int, int, int, int, int, int] | None = None
+    for n_sg in (1, 2, 4):
+        BQ = n_sg * 8
+        max_wg = n_sg * cu.warp_size
+        if max_wg > cu.max_threads_per_tg or n_sg > cu.max_warps_per_cu:
+            continue
+        for BKV in (8, 16, 32):
+            if BKV > cu.warp_size:
+                continue
+            n_kv_8 = BKV // 8
+            LD_p = BKV + 8
+            n_kv_tiles = (kv_v + BKV - 1) // BKV
+            kv_eff = n_kv_tiles * BKV
+            for BK_d in (8, 16, 32):
+                LD_d = BK_d + 8
+                v_ld_k = BK_d // 4
+                n_dk_steps = (dk_v + BK_d - 1) // BK_d
+                dk_eff = n_dk_steps * BK_d
+                pred_dk = (dk_v % BK_d) != 0
+                for BV_d in (8, 16, 32):
+                    LD_v = BV_d + 8
+                    v_ld_v = BV_d // 4
+                    n_dv_steps = (dv_pad + BV_d - 1) // BV_d
+                    dv_eff = n_dv_steps * BV_d
+                    pred_dv = (dv_v % BV_d) != 0
+
+                    sram_bytes = (
+                        (BQ * LD_d + BKV * LD_d + BKV * LD_v + BQ * LD_p) * 2
+                        + (n_sg * n_kv_8 * 64 + 3 * BQ) * 4
+                    )
+                    if sram_bytes > cu.usable_sram_bytes:
+                        continue
+
+                    regs_raw = 24 + 2 * n_dv_8 + 2 * n_kv_8
+                    regs_per_thread = ((regs_raw + reg_gran - 1) // reg_gran) * reg_gran
+                    if regs_per_thread > cu.max_regs_per_thread:
+                        continue
+                    reg_res = reg_file_words // max(1, regs_per_thread * n_sg * cu.warp_size)
+                    sram_res = cu.usable_sram_bytes // max(1, sram_bytes)
+                    warp_res = cu.max_warps_per_cu // max(1, n_sg)
+                    w_res = min(cu.max_resident_tgs_per_cu, sram_res, warp_res, reg_res)
+                    if w_res < 1:
+                        continue
+
+                    grid_q = (q_v + BQ - 1) // BQ
+                    grid = b_v * grid_q
+                    cap_tgs = n_cores * w_res
+                    n_waves = math.ceil(grid / cap_tgs)
+                    full_waves = grid // cap_tgs
+                    rem_tgs = grid - full_waves * cap_tgs
+
+                    vec_q = (q_bytes == 2) and (not pred_dk) and (v_ld_k >= 2) and ((LD_d % v_ld_k) == 0) and (((BQ * 4) % max_wg) == 0)
+                    vec_k = (k_bytes == 2) and (not pred_dk) and (v_ld_k >= 2) and ((LD_d % v_ld_k) == 0) and (((BKV * 4) % max_wg) == 0)
+                    vec_v = (v_bytes == 2) and (not pred_dv) and (v_ld_v >= 2) and ((LD_v % v_ld_v) == 0) and (((BKV * 4) % max_wg) == 0)
+                    eff_k = min(1.0, (2.0 * float(v_ld_k)) / 16.0) if (vec_q and vec_k) else 0.25
+                    eff_v = min(1.0, (2.0 * float(v_ld_v)) / 16.0) if vec_v else 0.25
+
+                    mma_flops_tg = 2.0 * float(BQ) * float(kv_eff) * float(dk_eff + dv_eff)
+                    sram_bytes_tg = float(n_kv_tiles) * (
+                        float(n_dk_steps) * 2.0 * float(BK_d) * float(BQ + BKV + BQ + n_sg * BKV)
+                        + float(n_dv_steps) * 2.0 * float(BV_d) * float(BKV + n_sg * BKV)
+                        + float(BQ * BKV) * 4.0
+                    )
+                    dram_time_tg_base = (
+                        (float(BQ) * float(dk_eff) * float(q_bytes) + float(BQ) * float(dv_eff) * float(o_bytes)) / cu_mem_qo_per_us
+                        + (float(kv_eff) * float(dk_eff) * float(k_bytes)) / (cu_mem_kv_per_us * (0.5 + 0.5 * eff_k))
+                        + (float(kv_eff) * float(dv_eff) * float(v_bytes)) / (cu_mem_kv_per_us * (0.5 + 0.5 * eff_v))
+                    )
+                    n_barriers = 1 + n_kv_tiles * (2 * n_dk_steps + 2 + n_dv_steps + 2 * n_dv_8)
+                    softmax_ops_tg = float(BQ * kv_eff) * 8.0
+
+                    def _tg_us(occ_tgs: float) -> float:
+                        sched_eff = min(1.0, (max(1.0, occ_tgs) * float(n_sg)) / float(max(1, cu.warp_schedulers)))
+                        hide_eff = min(1.0, (max(1.0, occ_tgs) * float(n_sg)) / float(max(1, 2 * cu.warp_schedulers)))
+                        cu_eff = sched_eff * (0.55 + 0.45 * hide_eff)
+                        t_mma = mma_flops_tg / max(cu_mma_ops_per_us * cu_eff, 1e-6)
+                        t_sram = (
+                            sram_bytes_tg / max(sram_bytes_per_us * cu_eff, 1e-6)
+                            + softmax_ops_tg / max(cu_alu_ops_per_us * cu_eff, 1e-6)
+                        )
+                        t_dram = dram_time_tg_base / max(cu_eff, 1e-6)
+                        t_sync = (float(n_barriers) * barrier_us) / max(1.0, occ_tgs)
+                        return max(t_mma, t_dram, t_sram) + t_sync
+
+                    cu_time_us = 0.0
+                    if full_waves > 0:
+                        cu_time_us += float(full_waves * w_res) * _tg_us(float(w_res))
+                    if rem_tgs > 0:
+                        tail_tgs_cu = (rem_tgs + n_cores - 1) // n_cores
+                        tail_occ = min(float(w_res), float(rem_tgs) / float(n_cores))
+                        cu_time_us += float(tail_tgs_cu) * _tg_us(max(1.0, tail_occ))
+
+                    qo_tot = float(b_v * q_v * (dk_v * q_bytes + dv_v * o_bytes))
+                    eff_passes_kv = 1.0 + max(0, grid_q - 1) * (1.0 - l2_hit_kv)
+                    load_bw_eff = 0.65 + 0.35 * min(eff_k, eff_v)
+                    t_global_dram = (qo_tot + kv_tot * eff_passes_kv) / (dram_bw_gbs * load_bw_eff * 1e3)
+                    t_global_l2 = (qo_tot + float(grid_q) * kv_tot) / (l2_bw_gbs * load_bw_eff * 1e3)
+                    est_us = float(arch.launch_alpha_us) + max(cu_time_us, t_global_dram, t_global_l2)
+
+                    cand = (est_us, cu_time_us, n_waves, sram_bytes, n_sg, BKV, BK_d, BV_d)
+                    if best is None or cand[0] < best[0] - 1e-9 or (
+                        abs(cand[0] - best[0]) <= 1e-9 and cand[1:] < best[1:]
+                    ):
+                        best = cand
+
+    if best is None:
+        raise ValueError(
+            f"No SRAM-feasible sg8x8 attention tile for node={arch.sku_id!r} "
+            f"(usable_sram={cu.usable_sram_bytes}, Q={Q_len}, KV={KV_len}, D_k={D_k}, D_v={D_v})"
+        )
+    return best[4], best[5], best[6], best[7]
 
 
 def _lower_c0_contract_sg8x8_kernel(
     prog: TileMonoidProgram,
     kernel_name: str,
     plan: _FusedEpiloguePlan,
+    *,
+    node: NodeArch | None = None,
 ) -> tuple[AirKernelSpec, str, int, int]:
     """Lower ``ALG_C0_COMM`` ``ContractNode`` using Apple ``air.simdgroup_matrix_8x8`` hardware MMA."""
     contracts, maps = _find_nodes(prog.fold)
@@ -2552,19 +2927,23 @@ def _lower_c0_contract_sg8x8_kernel(
     B, M, N, K = int(prog.batch), int(cn.m), int(cn.n), int(cn.k)
 
     a_atom, b_atom, o_atom = cn.lhs.primary_atom, cn.rhs.primary_atom, _out_atom(prog)
-    _, a_dty, _ = _atom_llvm_ty(a_atom)
-    _, b_dty, _ = _atom_llvm_ty(b_atom)
-    _, o_dty, _ = _atom_llvm_ty(o_atom)
+    _, a_dty, a_al = _atom_llvm_ty(a_atom)
+    _, b_dty, b_al = _atom_llvm_ty(b_atom)
+    _, o_dty, o_al = _atom_llvm_ty(o_atom)
     sa_b, sa_m, sa_k = _unpack_3d_strides(cn.lhs.layout, M * K, K, 1)
     sb_b, sb_n, sb_k = _unpack_3d_strides(cn.rhs.layout, N * K, K, 1)
     so_b, so_m, so_n = _unpack_3d_strides(prog.epilogue.out_type.layout if prog.epilogue.out_type else None, M * N, N, 1)
 
-    BM, BN, nsg = _select_sg8x8_gemm_tile(M, N)
+    BM, BN, BK, nsg = _select_sg8x8_gemm_tile(
+        M, N, K, batch=B, node=node, a_bytes=a_al, b_bytes=b_al, o_bytes=o_al,
+    )
     max_wg = nsg * 32
-    BK = 32 if (K >= 32 and (K % 32) == 0) else (16 if (K >= 16 and (K % 16) == 0) else 8)
     LD = BK + 8
     pred_m, pred_n, pred_k = (M % BM) != 0, (N % BN) != 0, (K % BK) != 0
-    sg_m, sg_n = (1, 1) if nsg == 1 else (((2, 1) if BM > BN else (1, 2)) if nsg == 2 else (2, 2))
+    sg_grid = _sg8x8_subgroup_grid(BM, BN, nsg)
+    if sg_grid is None:
+        raise ValueError(f"Infeasible sg8x8 subgroup grid for BM={BM}, BN={BN}, nsg={nsg}")
+    sg_m, sg_n = sg_grid
     tm, tn = BM // sg_m, BN // sg_n
     mr, nr, k_steps = tm // 8, tn // 8, BK // 8
 
@@ -2709,6 +3088,8 @@ def _lower_c1_online_softmax_sg8x8_kernel(
     prog: TileMonoidProgram,
     kernel_name: str,
     plan: _FusedEpiloguePlan,
+    *,
+    node: NodeArch | None = None,
 ) -> tuple[AirKernelSpec, str, int, int]:
     """Lower ``ALG_C1_LIFTED`` ``online_softmax`` using ``air.simdgroup_matrix_8x8`` for both ``QK^T`` and ``PV``."""
     contracts, maps = _find_nodes(prog.fold)
@@ -2720,21 +3101,25 @@ def _lower_c1_online_softmax_sg8x8_kernel(
     save_lse = _save_lse_flag(prog)
 
     q_atom, k_atom, v_atom, o_atom = qk_node.lhs.primary_atom, qk_node.rhs.primary_atom, pv_node.rhs.primary_atom, _out_atom(prog)
-    nsg = 4 if Q_len >= 32 else (2 if Q_len >= 16 else 1)
+    _, q_dty, q_al = _atom_llvm_ty(q_atom)
+    _, k_dty, k_al = _atom_llvm_ty(k_atom)
+    _, v_dty, v_al = _atom_llvm_ty(v_atom)
+    _, o_dty, o_al = _atom_llvm_ty(o_atom)
+    nsg, BKV, BK_d, BV_d = _select_sg8x8_attention_tile(
+        Q_len, KV_len, D_k, D_v, batch=B, node=node,
+        q_bytes=q_al, k_bytes=k_al, v_bytes=v_al, o_bytes=o_al,
+    )
     BQ, max_wg = nsg * 8, nsg * 32
-    BKV = 32 if KV_len >= 32 else (16 if KV_len >= 16 else 8)
     n_kv_8 = BKV // 8
-    BK_d = 32 if D_k >= 32 else (16 if D_k >= 16 else 8)
-    BV_d = 32 if D_v >= 32 else (16 if D_v >= 16 else 8)
     D_v_pad = ((D_v + 7) // 8) * 8
     n_dv_8 = D_v_pad // 8
     LD_d, LD_p, LD_v = BK_d + 8, BKV + 8, BV_d + 8
 
     dyn_args_l: list[tuple[str, str, str]] = [
-        ("buf_r", _atom_llvm_ty(q_atom)[1], "Q"),
-        ("buf_r", _atom_llvm_ty(k_atom)[1], "K"),
-        ("buf_r", _atom_llvm_ty(v_atom)[1], "V"),
-        ("buf_w", _atom_llvm_ty(o_atom)[1], "O"),
+        ("buf_r", q_dty, "Q"),
+        ("buf_r", k_dty, "K"),
+        ("buf_r", v_dty, "V"),
+        ("buf_w", o_dty, "O"),
     ]
     if save_lse:
         dyn_args_l.append(("buf_w", "float", "LSE"))
@@ -3470,13 +3855,17 @@ def _resolve_matrix_unit_choice(
     n: int,
     k: int,
     eligible: bool,
+    node: NodeArch | None = None,
 ) -> bool:
     if not eligible or use_matrix_units is False:
         return False
     if use_matrix_units is True or use_simdgroup_matrix:
         return True
     if isinstance(use_matrix_units, str) and use_matrix_units.strip().lower() == "auto":
-        return (m >= 16) and (n >= 16) and (k >= 16)
+        arch = node if node is not None else AppleAirTileBackend().node
+        cu = arch.primary_cu
+        mma = cu.mma_for(HwOperand.BF16) or cu.mma_for(HwOperand.F16) or cu.mma_units[0]
+        return (m >= mma.tile_m) and (n >= mma.tile_n) and (k >= mma.tile_k)
     return False
 
 
@@ -3493,6 +3882,7 @@ def _lower_program_into_builder(
     use_matrix_units: bool | str | None = None,
 ) -> TileAirLoweringReport:
     """Recursively lower one ``TileMonoidProgram`` into ``mb`` and return its report."""
+    node = _resolve_node_arch_from_cap(mb.cap)
     kname = _sanitize_ident(kernel_name or f"air_tm_{prog.name}")
     plan = _extract_epilogue_plan(prog, epilogue_expr)
     contracts, _ = _find_nodes(prog.fold)
@@ -3553,8 +3943,9 @@ def _lower_program_into_builder(
             n=int(cn0.n) if cn0 is not None else 0,
             k=int(cn0.k) if cn0 is not None else 0,
             eligible=eligible,
+            node=node,
         ):
-            spec, fn_ir, tile_m, tile_n = _lower_c0_contract_sg8x8_kernel(prog, kname, plan)
+            spec, fn_ir, tile_m, tile_n = _lower_c0_contract_sg8x8_kernel(prog, kname, plan, node=node)
             uses_sg8x8 = True
         else:
             spec, fn_ir = _lower_c0_contract_kernel(prog, kname, plan, weight_micro=weight_micro)
@@ -3570,8 +3961,9 @@ def _lower_program_into_builder(
             n=int(qk0.n) if qk0 is not None else 0,
             k=int(qk0.k) if qk0 is not None else 0,
             eligible=eligible,
+            node=node,
         ):
-            spec, fn_ir, tile_m, tile_n = _lower_c1_online_softmax_sg8x8_kernel(prog, kname, plan)
+            spec, fn_ir, tile_m, tile_n = _lower_c1_online_softmax_sg8x8_kernel(prog, kname, plan, node=node)
             uses_sg8x8 = True
         else:
             spec, fn_ir = _lower_c1_online_softmax_kernel(prog, kname, plan, kv_micro=kv_micro)
@@ -3583,7 +3975,7 @@ def _lower_program_into_builder(
         raise ValueError(f"Unsupported TileMonoidProgram monoid: alg_class={alg_cls}, combine_kind={mk!r}")
 
     if uses_sg8x8:
-        air_backend = AppleAirTileBackend()
+        air_backend = AppleAirTileBackend(node=node)
         xor_masks = air_backend.derive_row_reduce_xor_masks(air_backend.node.primary_cu.mma_units[0])
     else:
         xor_masks = _resolve_row_reduce_xor_masks(32)

@@ -18,9 +18,16 @@
 #define MESH_SWITCH_CLASSES 2u
 #define MESH_CLS_INLINE 0u
 #define MESH_CLS_BULK8  1u
+#define MESH_INLINE_MAX_PAGES 2u
+#define MESH_INLINE_MAX_BYTES (MESH_PAGE_BYTES+MESH_TAIL_SLOT1_MAX)
+#define MESH_WIRE_NO_INLINE   64u
+#define MESH_WIRE_NON_INLINE_MASK (MESH_WIRE_BULK8|MESH_WIRE_REDUCE|MESH_WIRE_NO_INLINE)
 
 _Static_assert(MESH_SWITCH_N<=64 && MESH_SWITCH_N<=MESH_NODES,"a node a bit");
 _Static_assert(!(MESH_SWITCH_FLIGHT&(MESH_SWITCH_FLIGHT-1)) && MESH_SWITCH_FLIGHT<=(UINT64_C(1)<<48),"flight size");
+_Static_assert((MESH_WIRE_NO_INLINE&(MESH_WIRE_SAME_DATA|MESH_WIRE_INLINE|MESH_WIRE_BULK8|MESH_WIRE_REDUCE|MESH_WIRE_SKIP|MESH_WIRE_EPOCH))==0u,"MESH_WIRE_NO_INLINE distinct");
+_Static_assert(MESH_INLINE_MAX_PAGES==2u,"inline lane is 2 frames");
+_Static_assert(MESH_INLINE_MAX_BYTES==MESH_PAGE_BYTES+MESH_TAIL_SLOT1_MAX,"inline max bytes");
 
 struct mesh_switch_link { uint32_t from,to,cables,ends; double rate,latency; };
 struct mesh_switch_fabric_link { uint32_t from,to,cables; double rate,latency; };
@@ -643,6 +650,62 @@ static inline uint32_t mesh_switch_route_reduce(struct mesh_switch *sw,const str
   const uint32_t tp=nc>1u?cports[(dst_index>>3)%nc]:chosen;
   t[tp].backlog+=(double)unit_bytes/t[tp].rate;
   return tp;
+}
+
+struct mesh_inline_plan {
+  uint32_t up[MESH_INLINE_MAX_PAGES];
+  uint32_t ub[MESH_INLINE_MAX_PAGES];
+  uint32_t nup;
+  uint32_t total_bytes;
+  int has_zero;
+};
+
+/* Declarative O(1) framing predicate: 1 iff `d` is eligible for inline tail framing. */
+static inline int mesh_wire_desc_allows_inline(const struct mesh_wire_desc *d,uint32_t cnt){
+  if(!d || !cnt || cnt>MESH_TAIL_MAX)return 0;
+  return (d->e[0].flags&MESH_WIRE_NON_INLINE_MASK)==0u;
+}
+
+/* Pure-functional inline framing planner: rejects declared bulk/reduce/no-inline descriptors in O(1),
+   otherwise verifies unique src_pages and payload bounds against MESH_TAIL_MAX, MESH_INLINE_MAX_PAGES,
+   MESH_TAIL_SLOT1_MAX, and MESH_INLINE_MAX_BYTES. */
+static inline int mesh_wire_desc_inline_plan(const struct mesh_wire_desc *d,uint32_t cnt,struct mesh_inline_plan *out){
+  if(!out || !mesh_wire_desc_allows_inline(d,cnt))return 0;
+  uint32_t up[MESH_INLINE_MAX_PAGES],ub[MESH_INLINE_MAX_PAGES];
+  for(uint32_t k=0;k<MESH_INLINE_MAX_PAGES;k++){up[k]=MESH_PAGE_NONE;ub[k]=0u;}
+  uint32_t nup=0u;
+  int has_zero=0;
+  for(uint32_t i=0;i<cnt;i++){
+    const uint32_t sp=d->e[i].src_page;
+    const uint32_t b=d->e[i].bytes<=MESH_PAGE_BYTES?d->e[i].bytes:MESH_PAGE_BYTES;
+    if(sp==MESH_PAGE_NONE){
+      if(b==0u){has_zero=1;continue;}
+      return 0;
+    }
+    uint32_t slot=MESH_INLINE_MAX_PAGES;
+    for(uint32_t k=0;k<nup;k++){
+      if(up[k]==sp){if(b>ub[k])ub[k]=b;slot=k;break;}
+    }
+    if(slot<MESH_INLINE_MAX_PAGES)continue;
+    if(nup<MESH_INLINE_MAX_PAGES){up[nup]=sp;ub[nup]=b;nup++;}
+    else return 0;
+  }
+  if(!nup && !has_zero)return 0;
+  if(nup==MESH_INLINE_MAX_PAGES && ub[1]>MESH_TAIL_SLOT1_MAX){
+    if(ub[0]<=MESH_TAIL_SLOT1_MAX){
+      const uint32_t tp=up[0],tb=ub[0];
+      up[0]=up[1];ub[0]=ub[1];
+      up[1]=tp;ub[1]=tb;
+    }else return 0;
+  }
+  uint32_t total_bytes=0u;
+  for(uint32_t k=0;k<nup;k++)total_bytes+=ub[k];
+  if(total_bytes>MESH_INLINE_MAX_BYTES)return 0;
+  for(uint32_t k=0;k<MESH_INLINE_MAX_PAGES;k++){out->up[k]=up[k];out->ub[k]=ub[k];}
+  out->nup=nup;
+  out->total_bytes=total_bytes;
+  out->has_zero=has_zero;
+  return 1;
 }
 
 /* Count data WRs a DESC page requires on the wire for class `cls`. */

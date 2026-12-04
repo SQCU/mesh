@@ -23,6 +23,21 @@ extern "C" {
 #define MESH_CAPS_MAX_RING_BUDGET 256u
 #define MESH_CAPS_MAX_STRIP_CANDS 20u
 
+#define MESH_BF16_PATH_GEMV_SUBWARP 0u
+#define MESH_BF16_PATH_SMALL_M_SIMD 1u
+#define MESH_BF16_PATH_NAX_32       2u
+#define MESH_BF16_PATH_NAX_64       3u
+#define MESH_BF16_PATH_NAX_128      4u
+
+#define MESH_BWD_GENERIC            0u
+#define MESH_BWD_NAX_32_KS1         1u
+#define MESH_BWD_NAX_64_OR_KS4      2u
+
+#define MESH_MOE_ROUTER_FUSED_M1       0u
+#define MESH_MOE_ROUTER_GEMV_TILED     1u
+#define MESH_MOE_ROUTER_WIDE_SIMD      2u
+#define MESH_MOE_ROUTER_INDIRECT_BATCH 3u
+
 struct mesh_dma_caps {
   uint32_t page_bytes;         /* MESH_PAGE_BYTES (4096) */
   uint32_t bulk_stride_pages;  /* BULK8 contiguous extent (8) */
@@ -735,6 +750,473 @@ static inline int mesh_caps_solve_graph_transport(const struct mesh_dma_caps *ca
   free(dp_cur);
   free(dp_nxt);
   return rc;
+}
+
+static inline float mesh_caps_eval_bf16_nax_us(uint32_t gpu_cores, uint32_t sram_bytes,
+                                               uint32_t M, uint32_t N, uint32_t K,
+                                               uint32_t bm, uint32_t bn, uint32_t ks,
+                                               uint32_t nsg, uint32_t sram_req) {
+  const uint32_t cores = gpu_cores ? gpu_cores : 1u;
+  const uint32_t sram = sram_bytes ? sram_bytes : 32768u;
+  if (sram_req > sram) return INFINITY;
+
+  const uint32_t m_eff = M ? M : 1u;
+  const uint32_t n_eff = N ? N : 1u;
+  const uint32_t k_eff = K ? K : 64u;
+  const uint32_t ks_eff = ks ? ks : 1u;
+  const uint32_t nsg_eff = nsg ? nsg : 1u;
+
+  const uint32_t gx = (m_eff + bm - 1u) / bm;
+  const uint32_t gy = (n_eff + bn - 1u) / bn;
+  const uint64_t grid = (uint64_t)gx * (uint64_t)gy;
+  const uint32_t m_pad = gx * bm;
+  const uint32_t n_pad = gy * bn;
+
+  uint32_t w_res_sram = (sram_req > 0u) ? (sram / sram_req) : 8u;
+  if (w_res_sram == 0u) w_res_sram = 1u;
+  uint32_t w_res_sg = 16u / nsg_eff;
+  if (w_res_sg == 0u) w_res_sg = 1u;
+  uint32_t w_res = (w_res_sram < w_res_sg) ? w_res_sram : w_res_sg;
+  if (w_res > 8u) w_res = 8u;
+
+  const uint64_t tgs_cu = (grid + (uint64_t)cores - 1u) / (uint64_t)cores;
+  const uint32_t r_act = (tgs_cu < (uint64_t)w_res) ? (uint32_t)tgs_cu : w_res;
+  const float active_sg = (float)(r_act * nsg_eff);
+  const float f_core = ((float)grid < (float)cores) ? ((float)grid / (float)cores) : 1.0f;
+
+  const float occ_eff = active_sg / (active_sg + 1.5f);
+  float sg_sat = (active_sg + 0.5f) * 0.25f;
+  if (sg_sat > 1.0f) sg_sat = 1.0f;
+
+  const float mma_cu = 1350.0f;
+  const float l2_cu = 36.0f;
+  const float dram_chip = (float)cores * 10.0f;
+  const float l2_chip = (float)cores * l2_cu;
+  const float l2_bytes = (float)cores * 1200000.0f;
+  const float sram_b_us = 256.0f * 1.4f * 1000.0f;
+  const float bar_us = 0.04f;
+
+  const uint32_t kb_tot = (k_eff + 63u) / 64u;
+  const uint32_t kb_sg = (kb_tot + ks_eff - 1u) / ks_eff;
+  const float k_pad = (float)(kb_sg * ks_eff * 64u);
+
+  const float w_bytes = (float)n_eff * (float)k_eff * 2.0f;
+  const float x_bytes = (float)m_eff * (float)k_eff * 2.0f;
+  const float y_bytes = (float)m_eff * (float)n_eff * 2.0f;
+  const float l2_hit = (w_bytes > 1.0f && l2_bytes < w_bytes) ? (l2_bytes / w_bytes) : 1.0f;
+  const float bw_reuse = dram_chip * (1.0f - l2_hit) + l2_chip * l2_hit;
+
+  const float flops_tot = 2.0f * (float)m_pad * (float)n_pad * k_pad;
+  const float t_mma = flops_tot / ((float)cores * mma_cu * f_core * sg_sat * occ_eff * 1000.0f);
+  const float l2_bytes_tot = (float)grid * (((float)(bm + bn) * (float)k_eff * 2.0f) + ((float)bm * (float)bn * 2.0f));
+  const float t_l2 = l2_bytes_tot / ((float)cores * l2_cu * f_core * occ_eff * 1000.0f);
+  const float t_dram = (w_bytes + x_bytes + y_bytes) / (dram_chip * f_core * 1000.0f)
+                     + ((float)(gx - 1u) * w_bytes) / (bw_reuse * f_core * 1000.0f);
+  const float t_ks = (ks_eff > 1u)
+                         ? ((float)tgs_cu * (2.0f * bar_us + (2.0f * (float)(ks_eff - 1u) * (float)bm * (float)bn * 4.0f) / sram_b_us))
+                         : 0.0f;
+
+  float t_roof = t_mma;
+  if (t_l2 > t_roof) t_roof = t_l2;
+  if (t_dram > t_roof) t_roof = t_dram;
+  return 2.0f + t_roof + 0.15f * t_l2 + t_ks;
+}
+
+static inline uint32_t mesh_caps_prefer_smallk_subwarp(uint32_t gpu_cores,
+                                                       uint32_t M, uint32_t N, uint32_t K) {
+  if (K == 0u || (K & 3u) != 0u) return 0u;
+  if ((K % 32u) != 0u) return 1u;
+
+  const uint32_t cores = gpu_cores ? gpu_cores : 1u;
+  const uint32_t m_eff = M ? M : 1u;
+  const uint32_t n_eff = N ? N : 1u;
+
+  const float alu_chip = (float)cores * 358.0f;
+  const float dram_chip = (float)cores * 10.0f;
+  const float l2_chip = (float)cores * 36.0f;
+  const float l2_bytes = (float)cores * 1200000.0f;
+  const float w_bytes = (float)n_eff * (float)K * 2.0f;
+  const float l2_hit = (w_bytes > 1.0f && l2_bytes < w_bytes) ? (l2_bytes / w_bytes) : 1.0f;
+  const float bw_reuse = dram_chip * (1.0f - l2_hit) + l2_chip * l2_hit;
+
+  const uint32_t iters_sk = (K + 31u) / 32u;
+  const float util_sk = (K < 32u) ? ((float)K / 32.0f) : 1.0f;
+  const uint64_t grid_sk = (uint64_t)((n_eff + 15u) / 16u) * (uint64_t)m_eff;
+  const float f_sk = ((float)grid_sk < (float)cores) ? ((float)grid_sk / (float)cores) : 1.0f;
+  const float row_cl = (float)K / 64.0f;
+  const float burst_sk = 0.85f + 0.15f / ((row_cl > 1.0f) ? row_cl : 1.0f);
+  const float t_sk_mem = w_bytes / (dram_chip * burst_sk * f_sk * 1000.0f)
+                       + ((float)(m_eff - 1u) * w_bytes) / (bw_reuse * f_sk * 1000.0f);
+  const float t_sk_alu = (2.0f * (float)m_eff * (float)n_eff * (float)(iters_sk * 32u))
+                       / (alu_chip * f_sk * util_sk * 1000.0f);
+  const float t_sk = ((t_sk_mem > t_sk_alu) ? t_sk_mem : t_sk_alu) + 0.06f;
+
+  if (m_eff != 1u && m_eff != 2u) return 1u;
+  const uint32_t iters_tr = (K + 127u) / 128u;
+  const float util_tr = (K < 128u) ? ((float)K / 128.0f) : 1.0f;
+  const uint64_t grid_tr = (uint64_t)((n_eff + 3u) / 4u);
+  const float f_tr = ((float)grid_tr < (float)cores) ? ((float)grid_tr / (float)cores) : 1.0f;
+  const float t_tr_mem = w_bytes / (dram_chip * f_tr * 1000.0f);
+  const float t_tr_alu = (2.0f * (float)m_eff * (float)n_eff * (float)(iters_tr * 128u))
+                       / (alu_chip * f_tr * util_tr * 1000.0f);
+  const float t_tr = ((t_tr_mem > t_tr_alu) ? t_tr_mem : t_tr_alu) + 0.14f;
+  return (t_sk < t_tr) ? 1u : 0u;
+}
+
+static inline uint32_t mesh_caps_solve_bf16_linear_path(uint32_t gpu_cores, uint32_t sram_bytes,
+                                                        uint32_t M, uint32_t N, uint32_t K,
+                                                        uint32_t inline_pub) {
+  const uint32_t cores = gpu_cores ? gpu_cores : 1u;
+  const uint32_t sram = sram_bytes ? sram_bytes : 32768u;
+  const uint32_t m_eff = M ? M : 1u;
+  const uint32_t n_eff = N ? N : 1u;
+  const uint32_t k_eff = K ? K : 64u;
+
+  const float alu_chip = (float)cores * 358.0f;
+  const float dram_chip = (float)cores * 10.0f;
+  const float l2_chip = (float)cores * 36.0f;
+  const float l2_bytes = (float)cores * 1200000.0f;
+  const float w_bytes = (float)n_eff * (float)k_eff * 2.0f;
+  const float x_bytes = (float)m_eff * (float)k_eff * 2.0f;
+  const float y_bytes = (float)m_eff * (float)n_eff * 2.0f;
+  const float l2_hit = (w_bytes > 1.0f && l2_bytes < w_bytes) ? (l2_bytes / w_bytes) : 1.0f;
+  const float bw_reuse = dram_chip * (1.0f - l2_hit) + l2_chip * l2_hit;
+
+  float cost[5];
+  for (uint32_t i = 0u; i < 5u; ++i) cost[i] = INFINITY;
+
+  /* 0: GEMV_SUBWARP (tiled_rows for structural B in {1,2}, else subwarp small-K when !inline_pub) */
+  if (m_eff == 1u || m_eff == 2u) {
+    const uint64_t grid = (uint64_t)((n_eff + 3u) / 4u);
+    const float f_core = ((float)grid < (float)cores) ? ((float)grid / (float)cores) : 1.0f;
+    const float t_mem = (w_bytes + x_bytes + y_bytes) / (dram_chip * f_core * 1000.0f);
+    const float t_alu = (2.0f * (float)m_eff * (float)n_eff * (float)k_eff) / (alu_chip * f_core * 1000.0f);
+    cost[MESH_BF16_PATH_GEMV_SUBWARP] = 0.4f + ((t_mem > t_alu) ? t_mem : t_alu);
+  } else if (inline_pub == 0u) {
+    const uint64_t grid = (uint64_t)((n_eff + 15u) / 16u) * (uint64_t)m_eff;
+    const float f_core = ((float)grid < (float)cores) ? ((float)grid / (float)cores) : 1.0f;
+    const float t_mem = (w_bytes + x_bytes + y_bytes) / (dram_chip * f_core * 1000.0f)
+                      + ((float)(m_eff - 1u) * w_bytes) / (bw_reuse * f_core * 1000.0f);
+    const float t_alu = (2.0f * (float)m_eff * (float)n_eff * (float)k_eff) / (alu_chip * f_core * 1000.0f);
+    cost[MESH_BF16_PATH_GEMV_SUBWARP] = 0.8f + ((t_mem > t_alu) ? t_mem : t_alu);
+  }
+
+  /* 1: SMALL_M_SIMD (gemm_rows_wide / gemm_publish_wide: structural NV in 2..8) */
+  if (m_eff >= 2u) {
+    const uint32_t passes = (m_eff + 7u) / 8u;
+    const uint64_t grid = (uint64_t)passes * (uint64_t)((n_eff + 3u) / 4u);
+    const float f_core = ((float)grid < (float)cores) ? ((float)grid / (float)cores) : 1.0f;
+    const float alu_eff = (passes == 1u) ? 1.0f : 0.85f;
+    const float t_mem = (w_bytes + x_bytes + y_bytes) / (dram_chip * f_core * 1000.0f)
+                      + ((float)(passes - 1u) * w_bytes) / (bw_reuse * f_core * 1000.0f);
+    const float t_alu = (2.0f * (float)m_eff * (float)n_eff * (float)k_eff)
+                      / (alu_chip * alu_eff * f_core * 1000.0f);
+    cost[MESH_BF16_PATH_SMALL_M_SIMD] = 0.7f + ((t_mem > t_alu) ? t_mem : t_alu);
+  }
+
+  /* 2..4: NAX tensor-op paths (structural N%32==0 && K%64==0) */
+  if ((n_eff % 32u) == 0u && (k_eff % 64u) == 0u) {
+    const uint32_t bm32 = (((m_eff + 15u) / 16u) == 1u) ? 16u : 32u;
+    const uint32_t nax32_pub_ok = (inline_pub == 0u || m_eff == 16u || (m_eff % 32u) == 0u) ? 1u : 0u;
+    if (nax32_pub_ok != 0u) {
+      cost[MESH_BF16_PATH_NAX_32] = mesh_caps_eval_bf16_nax_us(
+          cores, sram, m_eff, n_eff, k_eff, bm32, 32u, 4u, 4u, 3u * bm32 * 32u * 4u);
+    }
+
+    const uint32_t nax64_pub_ok = (inline_pub == 0u || (m_eff % 64u) == 0u) ? 1u : 0u;
+    if (nax64_pub_ok != 0u) {
+      const uint32_t ks64 = (inline_pub == 0u) ? 3u : 1u;
+      const uint32_t sram64 = (ks64 > 1u) ? ((ks64 - 1u) * 64u * 32u * 4u) : 0u;
+      cost[MESH_BF16_PATH_NAX_64] = mesh_caps_eval_bf16_nax_us(
+          cores, sram, m_eff, n_eff, k_eff, 64u, 32u, ks64, 2u * ks64, sram64);
+    }
+
+    if (inline_pub == 0u && (m_eff % 64u) == 0u && (n_eff % 64u) == 0u) {
+      cost[MESH_BF16_PATH_NAX_128] = mesh_caps_eval_bf16_nax_us(
+          cores, sram, m_eff, n_eff, k_eff, 64u, 64u, 1u, 4u, 0u);
+    } else if (inline_pub == 0u || (m_eff % 128u) == 0u) {
+      cost[MESH_BF16_PATH_NAX_128] = mesh_caps_eval_bf16_nax_us(
+          cores, sram, m_eff, n_eff, k_eff, 128u, 32u, 1u, 4u, 0u);
+    }
+  }
+
+  uint32_t best = MESH_BF16_PATH_GEMV_SUBWARP;
+  float best_us = cost[0];
+  for (uint32_t i = 1u; i < 5u; ++i) {
+    if (cost[i] < best_us) {
+      best_us = cost[i];
+      best = i;
+    }
+  }
+  return best;
+}
+
+static inline uint32_t mesh_caps_prefer_nax_bwd(uint32_t gpu_cores, uint32_t sram_bytes,
+                                                uint32_t M, uint32_t N, uint32_t K,
+                                                uint32_t is_dw) {
+  if (M == 0u || N == 0u || K == 0u || (M % 32u) != 0u || (N % 32u) != 0u || (K % 64u) != 0u) {
+    return MESH_BWD_GENERIC;
+  }
+  const uint32_t cores = gpu_cores ? gpu_cores : 1u;
+  const uint32_t sram = sram_bytes ? sram_bytes : 32768u;
+  const float l2_cu = 36.0f;
+
+  const uint64_t grid_gen = (uint64_t)((N + 63u) / 64u) * (uint64_t)M;
+  const float f_gen = ((float)grid_gen < (float)cores) ? ((float)grid_gen / (float)cores) : 1.0f;
+  const float t_gen_alu = (2.0f * (float)M * (float)N * (float)K) / ((float)cores * 128.0f * f_gen * 1000.0f);
+  const float t_gen_l2 = ((float)M * (float)N * (float)K * 4.0f) / ((float)cores * l2_cu * f_gen * 1000.0f);
+  const float t_gen = 0.5f + ((t_gen_alu > t_gen_l2) ? t_gen_alu : t_gen_l2);
+
+  const float t_nax_32 = mesh_caps_eval_bf16_nax_us(cores, sram, M, N, K, 32u, 32u, 1u, 1u, 0u);
+  float t_nax_hi = INFINITY;
+  if (is_dw == 0u) {
+    if ((M % 64u) == 0u && (N % 64u) == 0u) {
+      t_nax_hi = mesh_caps_eval_bf16_nax_us(cores, sram, M, N, K, 64u, 64u, 1u, 4u, 0u);
+    }
+  } else {
+    t_nax_hi = mesh_caps_eval_bf16_nax_us(cores, sram, M, N, K, 32u, 32u, 4u, 4u, 3u * 32u * 32u * 4u);
+  }
+
+  uint32_t best = MESH_BWD_GENERIC;
+  float best_us = t_gen;
+  if (t_nax_32 < best_us) {
+    best_us = t_nax_32;
+    best = MESH_BWD_NAX_32_KS1;
+  }
+  if (t_nax_hi < best_us) {
+    best = MESH_BWD_NAX_64_OR_KS4;
+  }
+  return best;
+}
+
+static inline uint32_t mesh_caps_solve_reduce_sgs(uint32_t gpu_cores, uint32_t sram_bytes, uint32_t K) {
+  const uint32_t cores = gpu_cores ? gpu_cores : 1u;
+  const uint32_t sram = sram_bytes ? sram_bytes : 32768u;
+  const uint32_t n_blk = (K + 63u) / 64u;
+  const float l2_cu = 36.0f;
+  const float bar_us = 0.04f;
+  const float shuf_us = 0.015f;
+  const float cu_scale = 1.0f / (1.0f + 0.002f * (float)cores);
+
+  /* Candidate 1: 1 simdgroup/row (4 rows/TG, zero TG barriers, register cache capacity = 8 blocks/lane) */
+  float cost_1 = INFINITY;
+  if (n_blk <= 8u) {
+    const float reg_occ_1 = 32.0f / (32.0f + (float)(n_blk * 2u));
+    const float t_work_1 = ((float)n_blk * 192.0f) / (l2_cu * reg_occ_1 * 1000.0f) + (float)n_blk * shuf_us;
+    cost_1 = 0.25f * (t_work_1 + shuf_us) * cu_scale;
+  }
+
+  /* Candidate 4: 4 simdgroups/row (1 row/TG, 1 TG barrier + 16B sg_max[4] SRAM) */
+  const uint32_t blks_sg = (n_blk + 3u) / 4u;
+  const uint32_t passes = (n_blk <= 16u) ? 1u : 2u;
+  const uint32_t reg_blks = (blks_sg < 4u) ? blks_sg : 4u;
+  const float reg_occ_4 = 32.0f / (32.0f + (float)(reg_blks * 2u));
+  const float sram_occ_4 = (sram >= 16u) ? 1.0f : 0.5f;
+  const float t_work_4 = ((float)blks_sg * (float)passes * 192.0f) / (l2_cu * reg_occ_4 * sram_occ_4 * 1000.0f)
+                       + (float)blks_sg * shuf_us;
+  const float cost_4 = (t_work_4 + shuf_us + bar_us) * cu_scale;
+
+  return (cost_1 <= cost_4) ? 1u : 4u;
+}
+
+static inline uint32_t mesh_caps_solve_moe_router_path(uint32_t gpu_cores, uint32_t sram_bytes,
+                                                       uint32_t M, uint32_t E, uint32_t D) {
+  const uint32_t cores = gpu_cores ? gpu_cores : 1u;
+  const uint32_t sram = sram_bytes ? sram_bytes : 32768u;
+  const uint32_t m_eff = M ? M : 1u;
+  const uint32_t e_eff = E ? E : 1u;
+  const uint32_t d_eff = D ? D : 64u;
+
+  const float alu_chip = (float)cores * 358.0f;
+  const float dram_chip = (float)cores * 10.0f;
+  const float l2_chip = (float)cores * 36.0f;
+  const float l2_bytes = (float)cores * 1200000.0f;
+  const float rw_bytes = (float)e_eff * (float)d_eff * 2.0f;
+  const float l2_hit = (rw_bytes > 1.0f && l2_bytes < rw_bytes) ? (l2_bytes / rw_bytes) : 1.0f;
+  const float bw_reuse = dram_chip * (1.0f - l2_hit) + l2_chip * l2_hit;
+
+  /* Expected expert-stage cost: direct/smallm SIMD decode vs 1-launch indirect 64-row NAX grouped */
+  const uint32_t top_k_est = (e_eff < 4u) ? e_eff : 4u;
+  const uint32_t total_slots = m_eff * top_k_est;
+  const float p_miss = powf(1.0f - 1.0f / (float)e_eff, (float)total_slots);
+  const float active_exp_f = (float)e_eff * (1.0f - p_miss);
+  const uint32_t active_exp = (active_exp_f >= 1.0f) ? (uint32_t)(active_exp_f + 0.5f) : 1u;
+  const uint32_t m_exp = (total_slots + active_exp - 1u) / active_exp;
+  const float exp_w_bytes = (float)d_eff * (float)d_eff * 0.5f;
+
+  const float t_exp_simd_mem = ((float)total_slots * exp_w_bytes) / (dram_chip * 1000.0f);
+  const float t_exp_simd_alu = (2.0f * (float)total_slots * (float)d_eff * (float)d_eff) / (alu_chip * 1000.0f);
+  const float t_exp_simd = (t_exp_simd_mem > t_exp_simd_alu) ? t_exp_simd_mem : t_exp_simd_alu;
+
+  const uint32_t tiles_m_exp = (m_exp + 63u) / 64u;
+  const uint64_t grid_ind = (uint64_t)active_exp * (uint64_t)tiles_m_exp * (uint64_t)((d_eff + 63u) / 64u);
+  const float f_ind = ((float)grid_ind < (float)cores) ? ((float)grid_ind / (float)cores) : 1.0f;
+  const uint32_t w_res_sram = (sram >= 8192u) ? (sram / 8192u) : 1u;
+  const float sram_eff = (w_res_sram >= 2u) ? 1.0f : 0.85f;
+  const float mma_chip = (float)cores * 1350.0f;
+  const float t_ind_mem = ((float)active_exp * (float)tiles_m_exp * exp_w_bytes) / (dram_chip * f_ind * sram_eff * 1000.0f);
+  const float t_ind_mma = (2.0f * (float)active_exp * (float)(tiles_m_exp * 64u) * (float)d_eff * (float)d_eff)
+                        / (mma_chip * f_ind * sram_eff * 1000.0f);
+  const float t_compact = 6.0f + ((float)m_eff * (float)e_eff) / 256000.0f;
+  const float t_exp_indirect = t_compact + ((t_ind_mem > t_ind_mma) ? t_ind_mem : t_ind_mma);
+
+  float cost[4];
+  for (uint32_t i = 0u; i < 4u; ++i) cost[i] = INFINITY;
+
+  /* 0: FUSED_M1 (single-token fused multi-TG router GEMV + top-k, saves topk launch + barrier) */
+  if (m_eff == 1u) {
+    const uint64_t grid = (uint64_t)((e_eff + 1u) / 2u);
+    const float f_core = ((float)grid < (float)cores) ? ((float)grid / (float)cores) : 1.0f;
+    const float t_mem = rw_bytes / (dram_chip * f_core * 1000.0f);
+    const float t_alu = (2.0f * (float)e_eff * (float)d_eff) / (alu_chip * f_core * 1000.0f);
+    cost[MESH_MOE_ROUTER_FUSED_M1] = 0.4f + ((t_mem > t_alu) ? t_mem : t_alu) + t_exp_simd;
+  }
+
+  /* 1: GEMV_TILED (structural B in {1, 2}) */
+  if (m_eff == 1u || m_eff == 2u) {
+    const uint64_t grid = (uint64_t)((e_eff + 3u) / 4u);
+    const float f_core = ((float)grid < (float)cores) ? ((float)grid / (float)cores) : 1.0f;
+    const float t_mem = rw_bytes / (dram_chip * f_core * 1000.0f);
+    const float t_alu = (2.0f * (float)m_eff * (float)e_eff * (float)d_eff) / (alu_chip * f_core * 1000.0f);
+    cost[MESH_MOE_ROUTER_GEMV_TILED] = 2.6f + ((t_mem > t_alu) ? t_mem : t_alu) + t_exp_simd;
+  }
+
+  /* 2: WIDE_SIMD (gemm_rows_wide, structural NV in 2..8, plus direct/grouped small-M experts) */
+  if (m_eff >= 2u) {
+    const uint32_t passes = (m_eff + 7u) / 8u;
+    const uint64_t grid = (uint64_t)passes * (uint64_t)((e_eff + 3u) / 4u);
+    const float f_core = ((float)grid < (float)cores) ? ((float)grid / (float)cores) : 1.0f;
+    const float t_mem = rw_bytes / (dram_chip * f_core * 1000.0f)
+                      + ((float)(passes - 1u) * rw_bytes) / (bw_reuse * f_core * 1000.0f);
+    const float t_alu = (2.0f * (float)m_eff * (float)e_eff * (float)d_eff) / (alu_chip * f_core * 1000.0f);
+    cost[MESH_MOE_ROUTER_WIDE_SIMD] = 2.9f + ((t_mem > t_alu) ? t_mem : t_alu) + t_exp_simd;
+  }
+
+  /* 3: INDIRECT_BATCH (compacted indirect-dispatch NAX grouped experts) */
+  {
+    const uint64_t grid = (uint64_t)((e_eff + 3u) / 4u) * (uint64_t)m_eff;
+    const float f_core = ((float)grid < (float)cores) ? ((float)grid / (float)cores) : 1.0f;
+    const float t_rtr_mem = rw_bytes / (dram_chip * f_core * 1000.0f)
+                          + ((float)(m_eff - 1u) * rw_bytes) / (bw_reuse * f_core * 1000.0f);
+    const float t_rtr_alu = (2.0f * (float)m_eff * (float)e_eff * (float)d_eff) / (alu_chip * f_core * 1000.0f);
+    const float t_rtr = (t_rtr_mem > t_rtr_alu) ? t_rtr_mem : t_rtr_alu;
+    cost[MESH_MOE_ROUTER_INDIRECT_BATCH] = 2.0f + t_rtr + t_exp_indirect;
+  }
+
+  uint32_t best = MESH_MOE_ROUTER_INDIRECT_BATCH;
+  float best_us = cost[MESH_MOE_ROUTER_INDIRECT_BATCH];
+  for (uint32_t i = 0u; i < 3u; ++i) {
+    if (cost[i] < best_us) {
+      best_us = cost[i];
+      best = i;
+    }
+  }
+  return best;
+}
+
+static inline int mesh_caps_color_crossing_tx_slabs(
+    uint32_t n_crossings,
+    const uint32_t *first_op,
+    const uint32_t *last_op,
+    const uint32_t *slab_pages_per_gen,
+    uint32_t gen_slots,
+    uint32_t *out_color,
+    uint32_t *out_color_max_pages,
+    uint32_t *out_color_offset,
+    uint32_t *out_n_colors,
+    uint32_t *out_total_tx_pages) {
+  if (!out_n_colors || !out_total_tx_pages) return -EINVAL;
+  if (n_crossings == 0u) {
+    *out_n_colors = 0u;
+    *out_total_tx_pages = 0u;
+    return 0;
+  }
+  if (!first_op || !last_op || !slab_pages_per_gen ||
+      !out_color || !out_color_max_pages || !out_color_offset) {
+    return -EINVAL;
+  }
+
+  const uint32_t gs = gen_slots ? gen_slots : 1u;
+  uint32_t *order = (uint32_t *)malloc((size_t)n_crossings * sizeof(*order));
+  uint32_t *color_end_op = (uint32_t *)malloc((size_t)n_crossings * sizeof(*color_end_op));
+  if (!order || !color_end_op) {
+    free(order);
+    free(color_end_op);
+    return -ENOMEM;
+  }
+
+  uint32_t n_active = 0u;
+  for (uint32_t ci = 0u; ci < n_crossings; ++ci) {
+    out_color[ci] = UINT32_MAX;
+    if (slab_pages_per_gen[ci] > 0u) {
+      order[n_active++] = ci;
+    }
+  }
+
+  /* Sort active crossings by (first_op, last_op, index) ascending for exact chordal interval coloring. */
+  for (uint32_t i = 1u; i < n_active; ++i) {
+    const uint32_t key = order[i];
+    const uint32_t kf = first_op[key];
+    const uint32_t kl = (last_op[key] >= kf) ? last_op[key] : kf;
+    uint32_t j = i;
+    while (j > 0u) {
+      const uint32_t prev = order[j - 1u];
+      const uint32_t pf = first_op[prev];
+      const uint32_t pl = (last_op[prev] >= pf) ? last_op[prev] : pf;
+      if (kf < pf || (kf == pf && (kl < pl || (kl == pl && key < prev)))) {
+        order[j] = prev;
+        --j;
+      } else {
+        break;
+      }
+    }
+    order[j] = key;
+  }
+
+  uint32_t n_colors = 0u;
+  for (uint32_t i = 0u; i < n_active; ++i) {
+    const uint32_t ci = order[i];
+    const uint32_t f_op = first_op[ci];
+    const uint32_t l_op = (last_op[ci] >= f_op) ? last_op[ci] : f_op;
+    const uint32_t pages = slab_pages_per_gen[ci];
+
+    uint32_t chosen = UINT32_MAX;
+    for (uint32_t col = 0u; col < n_colors; ++col) {
+      if (color_end_op[col] < f_op) {
+        chosen = col;
+        break;
+      }
+    }
+    if (chosen == UINT32_MAX) {
+      chosen = n_colors++;
+      color_end_op[chosen] = l_op;
+      out_color_max_pages[chosen] = pages;
+    } else {
+      color_end_op[chosen] = l_op;
+      if (pages > out_color_max_pages[chosen]) {
+        out_color_max_pages[chosen] = pages;
+      }
+    }
+    out_color[ci] = chosen;
+  }
+
+  uint32_t off = 0u;
+  for (uint32_t col = 0u; col < n_colors; ++col) {
+    out_color_offset[col] = off;
+    const uint64_t slot_pages = (uint64_t)out_color_max_pages[col] * (uint64_t)gs;
+    if (slot_pages > (uint64_t)UINT32_MAX - (uint64_t)off) {
+      free(order);
+      free(color_end_op);
+      return -ERANGE;
+    }
+    off += (uint32_t)slot_pages;
+  }
+
+  *out_n_colors = n_colors;
+  *out_total_tx_pages = off;
+  free(order);
+  free(color_end_op);
+  return 0;
 }
 
 struct mesh_ctx;

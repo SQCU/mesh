@@ -19,6 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+from .codec import CodecPolicy, select_codec_route
 from .codec_registry import CODEC_DEFINITIONS
 from .hardware_model import (
     ClusterGraph,
@@ -137,15 +138,42 @@ class BucketPushPlan:
         return f"piecewise({self.n_1push}x1p+{self.n_2push}x2p)"
 
 
+def _resolve_hw_node_arch(hw: HardwareProfile) -> NodeArch:
+    if hw.node_arch is not None:
+        return hw.node_arch
+    try:
+        return get_node_arch(hw.name)
+    except KeyError:
+        return get_node_arch("m5_ultra")
+
+
 def _crossing_us(M: int, d_model: int, world_size: int, hw: HardwareProfile) -> float:
     if world_size <= 1:
         return 0.0
-    # BF16 for up to two pages, HAD8 for larger frames.
     raw_bytes = M * d_model * 2
-    wire_bytes = raw_bytes if raw_bytes <= 8192 else int(M * d_model * 1.0625)
+    node = _resolve_hw_node_arch(hw)
+    link_gbps = max(hw.wire_bw_gbs, 1e-6) * 8.0
+    if (d_model % max(1, int(node.fwht_quantum))) == 0:
+        policy = CodecPolicy(mode="sync", max_kl=0.01, require_in_switch_reduce=True)
+        decision = select_codec_route(raw_bytes, link_gbps, policy, node=node)
+        codec_struct = CODEC_DEFINITIONS[decision.codec_name].codec_structure()
+        wire_bytes = codec_struct.header_bytes_fixed + (
+            M * d_model * (codec_struct.bpe_payload / 8.0)
+        )
+        transfer_us = (
+            decision.predicted_us
+            if link_gbps >= 1.0
+            else (wire_bytes / (max(hw.wire_bw_gbs, 1e-6) * 1e3))
+        )
+    else:
+        bf16_struct = CODEC_DEFINITIONS["bf16"].codec_structure()
+        wire_bytes = bf16_struct.header_bytes_fixed + (
+            M * d_model * (bf16_struct.bpe_payload / 8.0)
+        )
+        transfer_us = wire_bytes / (max(hw.wire_bw_gbs, 1e-6) * 1e3)
     # Ring/tree fan-out adds 1.5 us per doubling beyond two ranks.
     hop_us = 1.5 * max(0, (world_size - 1).bit_length() - 1)
-    return hw.crossing_base_us + hop_us + (wire_bytes / (hw.wire_bw_gbs * 1e3))
+    return hw.crossing_base_us + hop_us + transfer_us
 
 
 def _attention_cost(

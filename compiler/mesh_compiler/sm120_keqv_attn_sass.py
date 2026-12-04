@@ -50,7 +50,7 @@ from .compiled_plan import (
     WorkspaceSlotSpec,
     build_compiled_op_plan,
 )
-from .hardware_model import NodeArch, RTX_5090_NODE, derive_split_k, get_node_arch
+from .hardware_model import HwOperand, NodeArch, RTX_5090_NODE, get_node_arch
 from .numerics_ir import (
     MG_BUF_TRANSIENT,
     MG_DTYPE_BF16,
@@ -613,39 +613,127 @@ def _(
     )
 
 
+def solve_keqv_split_k(
+    node: str | NodeArch,
+    num_tokens: int,
+    num_heads: int,
+    max_seq_len: int,
+    head_dim: int,
+    max_splits: int = 64,
+    *,
+    num_kv_heads: int | None = None,
+    codec_id: str = "keqv_had6",
+    tile_k: int | None = None,
+) -> int:
+    """Closed-form occupancy + merge-overhead DP minimizing ``T_kv_scan(S) + T_merge(S)``.
+
+    Evaluates every candidate split count ``S in [1, max_splits]`` using ``node.total_cus``
+    wave saturation ``ceil(base_ctas * S / node.total_cus)`` (where ``base_ctas = num_tokens * num_heads``
+    or ``num_tokens * num_kv_heads`` for GQA), per-CU HBM/MMA roofline rates, and exact
+    Stage-2 online-softmax merge launch + FP32 partial reduction traffic.
+    """
+    arch = get_node_arch(node)
+    m = int(num_tokens)
+    hq = int(num_heads)
+    seq = int(max_seq_len)
+    d = int(head_dim)
+    cap = int(max_splits)
+    if m <= 0 or hq <= 0 or seq <= 0 or d <= 0 or cap <= 1:
+        return 1
+
+    eff_kv = max(1, int(num_kv_heads)) if num_kv_heads is not None else hq
+    gqa = max(1.0, float(hq) / float(eff_kv))
+    base_ctas = m * eff_kv
+    total_cus = max(1, int(arch.total_cus))
+    eff_bw_gbs = max(1.0, float(arch.total_dram_bw_gbs) * float(arch.mem_bw_efficiency))
+    bw_per_cu_b_per_us = (eff_bw_gbs / float(total_cus)) * 1e3
+
+    bf16_mma = arch.primary_cu.mma_for(HwOperand.BF16)
+    mma_tf = arch.mma_tflops(HwOperand.BF16) or float(arch.alu_f32_tflops)
+    mma_flops_per_cu_per_us = max(1e3, (mma_tf / float(total_cus)) * 1e6)
+    alu_flops_per_cu_per_us = max(1e3, (float(arch.alu_f32_tflops) / float(total_cus)) * 1e6)
+    eff_tile_k = (
+        max(1, int(tile_k))
+        if tile_k is not None
+        else max(1, int(bf16_mma.tile_k) if bf16_mma is not None else int(arch.primary_cu.warp_size))
+    )
+
+    try:
+        slot_bytes = float(kv_slot_bytes(codec_id, d))
+    except ValueError:
+        slot_bytes = float(d) * 2.0
+    q_bytes = gqa * float(d) * 2.0
+    o_bf16_bytes = gqa * float(d) * 2.0
+    seg_f32_bytes = gqa * float(d + 2) * 4.0
+    launch_us = float(arch.launch_alpha_us)
+
+    max_useful_s = min(cap, max(1, (seq + eff_tile_k - 1) // eff_tile_k))
+    best_s = 1
+    best_t = math.inf
+    merge_ctas = m * hq
+    waves_merge = (merge_ctas + total_cus - 1) // total_cus
+
+    for s in range(1, max_useful_s + 1):
+        seq_per_split = (seq + s - 1) // s
+        waves_scan = (base_ctas * s + total_cus - 1) // total_cus
+        cta_bytes_scan = (
+            q_bytes
+            + float(seq_per_split) * slot_bytes
+            + (seg_f32_bytes if s > 1 else o_bf16_bytes)
+        )
+        cta_flops_scan = 4.0 * gqa * float(seq_per_split) * float(d)
+        t_cta_scan = max(
+            cta_bytes_scan / bw_per_cu_b_per_us,
+            cta_flops_scan / mma_flops_per_cu_per_us,
+        )
+        t_kv_scan = launch_us + float(waves_scan) * t_cta_scan
+
+        if s == 1:
+            t_merge = 0.0
+        else:
+            cta_bytes_merge = float(s) * float(d + 2) * 4.0 + float(d) * 2.0
+            cta_flops_merge = float(s) * (2.0 * float(d) + 8.0) + float(d)
+            t_cta_merge = max(
+                cta_bytes_merge / bw_per_cu_b_per_us,
+                cta_flops_merge / alu_flops_per_cu_per_us,
+            )
+            t_merge = launch_us + float(waves_merge) * t_cta_merge
+
+        total_t = t_kv_scan + t_merge
+        if total_t < best_t - 1e-9:
+            best_t = total_t
+            best_s = s
+    return best_s
+
+
 def select_keqv_num_splits(
     num_tokens: int,
     num_heads: int,
     max_seq_len: int,
     max_splits: int = 64,
     *,
+    head_dim: int = 512,
     num_kv_heads: int | None = None,
     node_arch: str | NodeArch = RTX_5090_NODE,
     target_waves: int = 3,
 ) -> int:
-    """Select power-of-2 split-K factor functionally from ``node_arch.total_cus``.
-
-    Replaces the hardcoded 170-SM occupancy ladder: works uniformly across
-    RTX 5090 (170 SMs), M5 Ultra (2x40 CUs), M5 Max (40 CUs), M4 Pro (20 CUs),
-    and any future accelerator registered in ``NODE_REGISTRY``.
-    """
-    if num_tokens <= 0 or num_heads <= 0 or max_seq_len <= 512 or max_splits <= 1:
+    """Select optimal split-K factor via ``solve_keqv_split_k`` over ``node_arch``."""
+    _ = target_waves
+    if num_tokens <= 0 or num_heads <= 0 or max_seq_len <= 0 or max_splits <= 1:
         return 1
-    node = get_node_arch(node_arch)
     eff_kv = (
         max(1, int(num_kv_heads))
         if num_kv_heads is not None
         else max(1, (int(num_heads) + 7) // 8)
     )
-    base_ctas = int(num_tokens) * eff_kv
-    return derive_split_k(
-        node,
-        base_ctas=base_ctas,
-        seq_len=int(max_seq_len),
-        tile_k=16,
-        max_splits=int(max_splits),
-        target_waves=target_waves,
-        min_seq_for_split=512,
+    return solve_keqv_split_k(
+        node_arch,
+        num_tokens,
+        num_heads,
+        max_seq_len,
+        head_dim,
+        max_splits,
+        num_kv_heads=eff_kv,
     )
 
 
@@ -1065,4 +1153,5 @@ __all__ = [
     "launch_keqv_online_softmax_merge_bf16",
     "preload_keqv_sass_kernels",
     "select_keqv_num_splits",
+    "solve_keqv_split_k",
 ]
