@@ -4200,10 +4200,13 @@ static uint32_t alloc_db(mesh_graph *g, uint32_t kind, uint32_t cid, uint32_t g_
 }
 
 static inline uint32_t buf_mesh0_page_at(const mesh_graph *g, id<MTLBuffer> mtl, uint64_t off, uint64_t nbytes) {
-  if (!g || !g->attached || !g->arena_buf || mtl != g->arena_buf || nbytes == 0u) return MESH_PAGE_NONE;
-  if (off < g->arena_bias || ((off - g->arena_bias) % MESH_PAGE_BYTES) != 0u) return MESH_PAGE_NONE;
-  if ((off + nbytes) > [g->arena_buf length]) return MESH_PAGE_NONE;
-  return static_cast<uint32_t>((off - g->arena_bias) / MESH_PAGE_BYTES);
+  if (!g || !g->attached || !mtl || nbytes == 0u) return MESH_PAGE_NONE;
+  if (mtl != g->arena_buf && !(g->page_table_is_mesh0 && mtl == g->page_table_buf)) return MESH_PAGE_NONE;
+  const uintptr_t d_addr = reinterpret_cast<uintptr_t>(g->ctx.M) + static_cast<uintptr_t>(hdr_data_off(g->ctx.M));
+  const uintptr_t d_end = reinterpret_cast<uintptr_t>(g->ctx.M) + static_cast<uintptr_t>(hdr_length(g->ctx.M));
+  const uintptr_t b_addr = reinterpret_cast<uintptr_t>([mtl contents]) + static_cast<uintptr_t>(off);
+  if (b_addr < d_addr || b_addr + nbytes > d_end || ((b_addr - d_addr) % MESH_PAGE_BYTES) != 0u) return MESH_PAGE_NONE;
+  return static_cast<uint32_t>((b_addr - d_addr) / MESH_PAGE_BYTES);
 }
 
 static inline void encode_doorbell_pub(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
@@ -11536,7 +11539,9 @@ mesh_graph_t *mesh_graph_create(int world_size, int rank, const char *comm_id, i
       const uintptr_t d_addr = reinterpret_cast<uintptr_t>(g->ctx.M) + static_cast<uintptr_t>(hdr_data_off(g->ctx.M));
       const uintptr_t d_aln = d_addr & ~static_cast<uintptr_t>(16383u);
       const uintptr_t d_end = reinterpret_cast<uintptr_t>(g->ctx.M) + static_cast<uintptr_t>(hdr_length(g->ctx.M));
-      const size_t d_bytes = (d_end > d_aln) ? (static_cast<size_t>(d_end - d_aln) & ~static_cast<size_t>(16383u)) : 0u;
+      const size_t d_raw = (d_end > d_aln) ? (static_cast<size_t>(d_end - d_aln) & ~static_cast<size_t>(16383u)) : 0u;
+      const size_t max_buf = static_cast<size_t>([g->dev maxBufferLength]) & ~static_cast<size_t>(16383u);
+      const size_t d_bytes = (max_buf > 0u && d_raw > max_buf) ? max_buf : d_raw;
       g->arena_bias = static_cast<NSUInteger>(d_addr - d_aln);
       g->arena_buf = [g->dev newBufferWithBytesNoCopy:reinterpret_cast<void *>(d_aln)
                                               length:d_bytes
@@ -11651,19 +11656,33 @@ int mesh_graph_set_page_table_pool(mesh_graph_t *g, uint64_t total_pages,
       g->page_table_owns_mesh0 = false;
       g->page_table_mesh0_pages = 0u;
     }
-    if (g->attached && g->arena_buf) {
+    if (g->attached) {
       const uint32_t m0_pages = static_cast<uint32_t>((total_bytes + MESH_PAGE_BYTES - 1u) / MESH_PAGE_BYTES);
       void *base_ptr = nullptr;
       if (mesh_alloc_contiguous(&g->ctx, m0_pages, nullptr, &base_ptr) == 0 && base_ptr) {
         const uintptr_t p_addr = reinterpret_cast<uintptr_t>(base_ptr);
-        const uintptr_t a_addr = reinterpret_cast<uintptr_t>([g->arena_buf contents]);
-        if (p_addr >= a_addr && (p_addr + total_bytes) <= (a_addr + [g->arena_buf length])) {
+        const uintptr_t a_addr = g->arena_buf ? reinterpret_cast<uintptr_t>([g->arena_buf contents]) : 0u;
+        id<MTLBuffer> pt_mtl = nil;
+        NSUInteger pt_off = 0;
+        if (g->arena_buf && p_addr >= a_addr && (p_addr + total_bytes) <= (a_addr + [g->arena_buf length])) {
+          pt_mtl = g->arena_buf;
+          pt_off = static_cast<NSUInteger>(p_addr - a_addr);
+        } else {
+          const uintptr_t p_aln = p_addr & ~static_cast<uintptr_t>(16383u);
+          const size_t p_len = ((static_cast<size_t>(p_addr + total_bytes - p_aln) + 16383u) & ~static_cast<size_t>(16383u));
+          pt_mtl = [g->dev newBufferWithBytesNoCopy:reinterpret_cast<void *>(p_aln)
+                                            length:p_len
+                                           options:MTLResourceStorageModeShared
+                                       deallocator:nil];
+          pt_off = static_cast<NSUInteger>(p_addr - p_aln);
+        }
+        if (pt_mtl) {
           g->page_table_is_mesh0 = true;
           g->page_table_owns_mesh0 = true;
           g->page_table_mesh0_base = mesh0_page_index(&g->ctx, base_ptr);
           g->page_table_mesh0_pages = m0_pages;
-          g->page_table_buf = g->arena_buf;
-          g->page_table_off = static_cast<NSUInteger>(p_addr - a_addr);
+          g->page_table_buf = pt_mtl;
+          g->page_table_off = pt_off;
           g->page_table_bytes = total_bytes;
           return mesh_graph_add_buffer(g, total_bytes, MG_BUF_PAGETABLE, nullptr, -1, 0);
         }
