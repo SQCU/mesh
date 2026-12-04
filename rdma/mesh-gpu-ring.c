@@ -162,39 +162,54 @@ static inline int xfer_is_bulk8(const struct mesh_xfer *x,uint32_t pages){
   return 1;
 }
 
-static uint32_t resolve_next_hop(const struct mesh_switch_view *v,const uint64_t *line,uint32_t dst_node,
-                                 uint32_t *out_ports,uint32_t *out_nb){
-  uint32_t np=0;
-  for(uint32_t p=0;p<MESH_PORTS;p++){
-    if(mesh_port_state(line[p])==CHILD_SERVING && mesh_port_peer(line[p])==dst_node)
-      out_ports[np++]=p;
+static uint32_t resolve_multipath_ports(const struct mesh_switch_view *v,const uint64_t *line,uint32_t dst_node,
+                                        int allow_multipath,uint32_t *out_ports,uint32_t *out_nbs,uint32_t max_out){
+  uint32_t n=0,n_dir=0;
+  for(uint32_t p=0;p<MESH_PORTS && n<max_out;p++){
+    if(mesh_port_state(line[p])==CHILD_SERVING && mesh_port_peer(line[p])==dst_node){
+      out_ports[n]=p;out_nbs[n]=dst_node;n++;n_dir++;
+    }
   }
-  if(np){*out_nb=dst_node;return np;}
-  /* Best 1-hop relay neighbor ranked by min(our_cables_to_nb, nb_cables_to_dst), tie-broken by sum. */
+  if(n_dir>0u && (!allow_multipath || n_dir>=2u))return n;
+  /* Collect 1-hop relay neighbors with direct links to dst_node, weighted by min(c_us, c_them). */
+  uint32_t seen_nb[MESH_PORTS]={0},n_seen=0;
   uint32_t best_nb=0,best_score=0;
   for(uint32_t p=0;p<MESH_PORTS;p++){
     if(mesh_port_state(line[p])!=CHILD_SERVING)continue;
     const uint32_t nb=mesh_port_peer(line[p]);
-    if(!nb || nb==v->self)continue;
-    uint32_t c_us=0,c_them=0;
+    if(!nb || nb==v->self || nb==dst_node)continue;
+    int dup=0;
+    for(uint32_t u=0;u<n_seen;u++)if(seen_nb[u]==nb){dup=1;break;}
+    if(dup)continue;
+    seen_nb[n_seen++]=nb;
+    uint32_t plist[MESH_PORTS],c_us=0,c_them=0;
     for(uint32_t q=0;q<MESH_PORTS;q++)
-      if(mesh_port_state(line[q])==CHILD_SERVING && mesh_port_peer(line[q])==nb)c_us++;
+      if(mesh_port_state(line[q])==CHILD_SERVING && mesh_port_peer(line[q])==nb)plist[c_us++]=q;
     for(uint32_t l=0;l<v->links;l++){
       const struct mesh_switch_link *lk=v->link+l;
       if((lk->from==nb && lk->to==dst_node) || (lk->to==nb && lk->from==dst_node))c_them+=lk->cables;
     }
     if(!c_them)continue;
     const uint32_t bn=c_us<c_them?c_us:c_them;
-    const uint32_t score=(bn<<8)+(c_us+c_them);
-    if(score>best_score){best_score=score;best_nb=nb;}
+    if(allow_multipath){
+      for(uint32_t k=0;k<bn && n<max_out;k++){
+        out_ports[n]=plist[k%c_us];
+        out_nbs[n]=nb;
+        n++;
+      }
+    }else{
+      const uint32_t score=(bn<<8)+(c_us+c_them);
+      if(score>best_score){best_score=score;best_nb=nb;}
+    }
   }
-  if(!best_nb)return 0;
-  for(uint32_t p=0;p<MESH_PORTS;p++){
-    if(mesh_port_state(line[p])==CHILD_SERVING && mesh_port_peer(line[p])==best_nb)
-      out_ports[np++]=p;
+  if(!allow_multipath && n_dir==0u && best_nb){
+    for(uint32_t p=0;p<MESH_PORTS && n<max_out;p++){
+      if(mesh_port_state(line[p])==CHILD_SERVING && mesh_port_peer(line[p])==best_nb){
+        out_ports[n]=p;out_nbs[n]=best_nb;n++;
+      }
+    }
   }
-  *out_nb=best_nb;
-  return np;
+  return n;
 }
 
 int mesh_static_direct_build(struct mesh_ctx *ctx,const struct mesh_xfer *xfers,uint32_t count,
@@ -215,8 +230,21 @@ int mesh_static_direct_build(struct mesh_ctx *ctx,const struct mesh_xfer *xfers,
 
   uint32_t head_dp[MESH_PORTS],cur_dp[MESH_PORTS],cur_n[MESH_PORTS],cur_wrs[MESH_PORTS];
   for(uint32_t p=0;p<MESH_PORTS;p++){head_dp[p]=cur_dp[p]=MESH_PAGE_NONE;cur_n[p]=cur_wrs[p]=0;}
-  /* Per-neighbor round-robin cursor so parallel cables to each neighbor stripe evenly! */
-  uint32_t nb_ids[MESH_PORTS]={0},nb_rr[MESH_PORTS]={0},n_nbs=0;
+  /* Count unique bulk8 chunks to decide latency-mode (<8 chunks = min-hop) vs bandwidth-mode (>=8 chunks = max-flow multipath). */
+  uint32_t unique_bulk8=0;
+  for(uint32_t i=0;i<count;){
+    if(i+8u<=count && xfer_is_bulk8(xfers+i,pages)){
+      const uint32_t s=xfers[i].src_page;
+      uint32_t g=1u;
+      while(i+(g+1u)*8u<=count && g<MESH_DESTS && xfers[i+g*8u].src_page==s && xfer_is_bulk8(xfers+i+g*8u,pages))g++;
+      unique_bulk8++;
+      i+=g*8u;
+    }else i++;
+  }
+  const int allow_mp=(unique_bulk8>=8u);
+
+  /* Per-destination round-robin cursor so parallel cables & disjoint relays stripe evenly! */
+  uint32_t dst_ids[MESH_DESTS]={0},dst_rr[MESH_DESTS]={0},n_dsts=0;
   uint32_t n_desc=0;
 
   struct mesh_xfer *tail_x=(struct mesh_xfer *)malloc((size_t)count*sizeof *tail_x);
@@ -228,24 +256,33 @@ int mesh_static_direct_build(struct mesh_ctx *ctx,const struct mesh_xfer *xfers,
       const uint32_t s=xfers[i].src_page;
       uint32_t g=1u;
       while(i+(g+1u)*8u<=count && g<MESH_DESTS && xfers[i+g*8u].src_page==s && xfer_is_bulk8(xfers+i+g*8u,pages))g++;
-      /* Resolve each peer's next-hop neighbor & assign ONE port per unique next-hop for this 8-page chunk! */
-      uint32_t grp_nb[MESH_DESTS],grp_port[MESH_DESTS];
+      /* Two-pass per chunk: first place direct peers so 2-hop relay peers can piggyback SAME_DATA on their chosen port! */
+      uint32_t grp_port[MESH_DESTS];
       uint32_t chosen_nb[MESH_DESTS],chosen_port[MESH_DESTS],n_chosen=0;
-      for(uint32_t b=0;b<g;b++){
-        uint32_t plist[MESH_PORTS],nb=0;
-        const uint32_t pc=resolve_next_hop(v,line,xfers[i+b*8u].dst_node,plist,&nb);
-        if(!pc){grp_port[b]=UINT32_MAX;grp_nb[b]=0;continue;}
-        uint32_t tp=UINT32_MAX;
-        for(uint32_t c=0;c<n_chosen;c++)if(chosen_nb[c]==nb){tp=chosen_port[c];break;}
-        if(tp==UINT32_MAX){
-          uint32_t ni=n_nbs;
-          for(uint32_t u=0;u<n_nbs;u++)if(nb_ids[u]==nb){ni=u;break;}
-          if(ni==n_nbs && n_nbs<MESH_PORTS){nb_ids[n_nbs]=nb;nb_rr[n_nbs]=0;n_nbs++;}
-          const uint32_t rr=(ni<MESH_PORTS)?(nb_rr[ni]++):0u;
-          tp=plist[rr%pc];
-          chosen_nb[n_chosen]=nb;chosen_port[n_chosen]=tp;n_chosen++;
+      for(uint32_t b=0;b<g;b++)grp_port[b]=UINT32_MAX;
+      for(int pass=0;pass<2;pass++){
+        for(uint32_t b=0;b<g;b++){
+          if(grp_port[b]!=UINT32_MAX)continue;
+          const uint32_t dn=xfers[i+b*8u].dst_node;
+          uint32_t plist[16],nblist[16];
+          const uint32_t pc=resolve_multipath_ports(v,line,dn,allow_mp,plist,nblist,16u);
+          if(!pc)continue;
+          const int has_direct=(nblist[0]==dn);
+          if(pass==0 && !has_direct)continue;
+          uint32_t di=n_dsts;
+          for(uint32_t u=0;u<n_dsts;u++)if(dst_ids[u]==dn){di=u;break;}
+          if(di==n_dsts && n_dsts<MESH_DESTS){dst_ids[n_dsts]=dn;dst_rr[n_dsts]=0;n_dsts++;}
+          const uint32_t rr=(di<MESH_DESTS)?(dst_rr[di]++):0u;
+          const uint32_t sel=rr%pc;
+          const uint32_t nb=nblist[sel];
+          uint32_t tp=plist[sel];
+          /* If another peer in this chunk already chose a port to next-hop nb, share that exact port for SAME_DATA! */
+          for(uint32_t c=0;c<n_chosen;c++)if(chosen_nb[c]==nb){tp=chosen_port[c];break;}
+          int seen_c=0;
+          for(uint32_t c=0;c<n_chosen;c++)if(chosen_nb[c]==nb){seen_c=1;break;}
+          if(!seen_c && n_chosen<MESH_DESTS){chosen_nb[n_chosen]=nb;chosen_port[n_chosen]=tp;n_chosen++;}
+          grp_port[b]=tp;
         }
-        grp_nb[b]=nb;grp_port[b]=tp;
       }
       for(uint32_t b=0;b<g;b++){
         const struct mesh_xfer *ge=xfers+i+b*8u;
