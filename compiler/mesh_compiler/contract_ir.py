@@ -28,6 +28,8 @@ class TensorAtom(IntEnum):
     INT4_SYM = 4
     NVFP4_E2M1 = 5
     FP32 = 6
+    ZERO = 7
+    STREAM_LUT_I8 = 8
 
 
 def validate_library_compute_atom(atom: Any) -> TensorAtom:
@@ -49,14 +51,36 @@ def validate_library_compute_atom(atom: Any) -> TensorAtom:
 
 @dataclass(frozen=True)
 class StratumSpec:
-    """One dtype/scale stratum inside a single logical tensor (supports BlockSplit / intra-tensor mixed dtypes)."""
+    """One codec/scale stratum inside a single logical tensor (supports BlockSplit / intra-tensor mixed codecs).
+
+    Defaults to ``TensorAtom.STREAM_LUT_I8`` (bottom-of-lattice 2@4 SRAM-LUT -> INT@INT honest default)
+    rather than silent ``BF16``.
+    """
     col_start: int
     col_extent: int
-    atom: TensorAtom = TensorAtom.BF16
-    scale_group: int = 0   # 0=unscaled, -1=per-row f32, 16=nvfp4 blk16, 32=blk32, 64=blk64
-    basis: str = "id"      # "id" or "fwht64"
+    atom: TensorAtom = TensorAtom.STREAM_LUT_I8
+    scale_group: int = -1  # 0=unscaled, -1=per-row f32, 16=nvfp4 blk16, 32=blk32, 64=blk64
+    basis: str = "fwht64"  # "id" or "fwht64"
     buf_slot: int = 0
     scale_slot: int = -1
+    codec_expr: Any = None
+
+
+@dataclass(frozen=True)
+class AlgebraicContract:
+    """Representation-opaque bilinear contraction ``O[B, M, N] = A[B, M, K] @ B[B, N, K]^T``.
+
+    Structurally carries ZERO ``TensorAtom``, ``buf_slot``, or ``scale_slot`` fields.
+    """
+    M: int
+    N: int
+    K: int
+    B: int = 1
+    scale_a: float = 1.0
+    scale_b: float = 0.0
+    has_bias: bool = False
+    has_residual: bool = False
+    layer_idx: int = 0
 
 
 @dataclass(frozen=True)
@@ -69,7 +93,7 @@ class MixedTensorDomain:
     @staticmethod
     def uniform(
         extent: int,
-        atom: TensorAtom = TensorAtom.BF16,
+        atom: TensorAtom = TensorAtom.STREAM_LUT_I8,
         *,
         scale_group: int = 0,
         basis: str = "id",
@@ -77,6 +101,7 @@ class MixedTensorDomain:
         scale_slot: int = -1,
         perm_indices: Tuple[int, ...] = (),
         k_raw: int = 0,
+        codec_expr: Any = None,
     ) -> "MixedTensorDomain":
         ext = int(extent)
         return MixedTensorDomain(
@@ -89,6 +114,7 @@ class MixedTensorDomain:
                     basis=basis,
                     buf_slot=int(buf_slot),
                     scale_slot=int(scale_slot),
+                    codec_expr=codec_expr,
                 ),
             ),
             perm_indices=tuple(int(i) for i in perm_indices),
@@ -113,16 +139,20 @@ class MixedTensorDomain:
 
     @property
     def is_uniform_bf16(self) -> bool:
-        return (not self.strata) or (len(self.strata) == 1 and self.strata[0].atom == TensorAtom.BF16)
+        return len(self.strata) == 1 and self.strata[0].atom == TensorAtom.BF16
 
     @property
     def primary_atom(self) -> TensorAtom:
-        return self.strata[0].atom if self.strata else TensorAtom.BF16
+        return self.strata[0].atom if self.strata else TensorAtom.STREAM_LUT_I8
 
     def mma_flavor(self, other: "MixedTensorDomain") -> str:
         if not self.is_uniform or not other.is_uniform:
             return "mixed_strata"
         a, b = self.primary_atom, other.primary_atom
+        if a == TensorAtom.ZERO or b == TensorAtom.ZERO:
+            return "zero_elided"
+        if a == TensorAtom.STREAM_LUT_I8 or b == TensorAtom.STREAM_LUT_I8:
+            return "2@4_lut_i8_nax"
         if a == TensorAtom.BF16 and b == TensorAtom.BF16:
             return "16@16_bf16"
         if a == TensorAtom.FP8_E4M3 and b == TensorAtom.FP8_E4M3:
@@ -140,8 +170,9 @@ class MixedTensorDomain:
     def to_codec_expr(self) -> Any:
         """Convert this ``MixedTensorDomain`` losslessly into a canonical ``CodecExpr``."""
         from .codec_algebra import (
-            ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT8, ATOM_WIRE_BF16,
-            BlockSplitSum, BlockStratum, OrthoWrap,
+            ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT8,
+            ATOM_WIRE_BF16, ATOM_ZERO, DEFAULT_MINIMAL_WEIGHT_CODEC,
+            BlockSplitSum, BlockStratum, OrthoWrap, StreamLutCode,
         )
         from .codec_registry import RAD_FWHT64_BASIS
 
@@ -152,14 +183,18 @@ class MixedTensorDomain:
             TensorAtom.INT4_SYM: ATOM_INT4,
             TensorAtom.NVFP4_E2M1: ATOM_FP4_E2M1,
             TensorAtom.FP32: ATOM_FP32,
+            TensorAtom.ZERO: ATOM_ZERO,
+            TensorAtom.STREAM_LUT_I8: StreamLutCode(bits_per_index=2, codebook_codomain="int8"),
         }
 
         def _s_expr(s: StratumSpec) -> Any:
-            leaf = atom_map.get(s.atom, ATOM_WIRE_BF16)
+            if s.codec_expr is not None:
+                return s.codec_expr
+            leaf = atom_map.get(s.atom, DEFAULT_MINIMAL_WEIGHT_CODEC)
             return OrthoWrap(RAD_FWHT64_BASIS, leaf) if s.basis == "fwht64" else leaf
 
         if not self.strata:
-            return ATOM_WIRE_BF16
+            return DEFAULT_MINIMAL_WEIGHT_CODEC
         if len(self.strata) == 1 and not self.perm_indices:
             return _s_expr(self.strata[0])
         return BlockSplitSum(
@@ -170,8 +205,11 @@ class MixedTensorDomain:
 
     @classmethod
     def from_codec_expr(cls, expr: Any, k_total: int) -> "MixedTensorDomain":
-        """Project a ``CodecExpr`` (``CodecAtom``, ``OrthoWrap``, or ``BlockSplitSum``) into ``MixedTensorDomain``."""
-        from .codec_algebra import AtomKind, BlockSplitSum, CodecAtom, DiagonalGauge, OrthoWrap
+        """Project any ``CodecExpr`` losslessly into ``MixedTensorDomain`` (zero silent BF16 fallback)."""
+        from .codec_algebra import (
+            AtomKind, BlockSplitSum, CodecAtom, DiagonalGauge, OrthoWrap,
+            SparseOutlierSplit, StreamLutCode, WireCodecExpr,
+        )
 
         kind_map = {
             AtomKind.BF16: (TensorAtom.BF16, 0),
@@ -180,19 +218,32 @@ class MixedTensorDomain:
             AtomKind.INT4: (TensorAtom.INT4_SYM, -1),
             AtomKind.FP4_E2M1: (TensorAtom.NVFP4_E2M1, 16),
             AtomKind.FP32: (TensorAtom.FP32, 0),
+            AtomKind.ZERO: (TensorAtom.ZERO, 0),
+            AtomKind.STREAM_LUT_I8: (TensorAtom.STREAM_LUT_I8, -1),
         }
 
         def _unwrap(e: Any) -> Tuple[TensorAtom, int, str]:
             basis = "id"
             cur = e
-            while isinstance(cur, (DiagonalGauge, OrthoWrap)):
-                if isinstance(cur, OrthoWrap) and cur.basis.is_hadamard:
-                    basis = "fwht64"
-                cur = cur.inner
+            while True:
+                if isinstance(cur, DiagonalGauge):
+                    cur = cur.inner
+                elif isinstance(cur, WireCodecExpr):
+                    cur = cur.payload
+                elif isinstance(cur, OrthoWrap):
+                    if cur.basis.is_hadamard:
+                        basis = "fwht64"
+                    cur = cur.inner
+                elif isinstance(cur, SparseOutlierSplit):
+                    cur = cur.bulk
+                else:
+                    break
+            if isinstance(cur, StreamLutCode):
+                return TensorAtom.STREAM_LUT_I8, -1, basis
             if isinstance(cur, CodecAtom) and cur.kind in kind_map:
                 at, sg = kind_map[cur.kind]
                 return at, sg, basis
-            return TensorAtom.BF16, 0, basis
+            return TensorAtom.STREAM_LUT_I8, -1, basis
 
         if isinstance(expr, BlockSplitSum):
             specs: List[StratumSpec] = []
@@ -201,11 +252,22 @@ class MixedTensorDomain:
                 if bs.width <= 0:
                     continue
                 at, sg, bas = _unwrap(bs.codec)
-                specs.append(StratumSpec(col, int(bs.width), at, sg, bas, buf_slot=idx, scale_slot=2 if idx > 0 else -1))
+                specs.append(
+                    StratumSpec(
+                        col,
+                        int(bs.width),
+                        at,
+                        sg,
+                        bas,
+                        buf_slot=idx,
+                        scale_slot=2 if idx > 0 else -1,
+                        codec_expr=bs.codec,
+                    )
+                )
                 col += int(bs.width)
             return cls(tuple(specs), perm_indices=tuple(int(i) for i in expr.perm_indices), k_raw=int(k_total))
         at, sg, bas = _unwrap(expr)
-        return cls.uniform(int(k_total), at, scale_group=sg, basis=bas)
+        return cls.uniform(int(k_total), at, scale_group=sg, basis=bas, codec_expr=expr)
 
 
 @dataclass(frozen=True)

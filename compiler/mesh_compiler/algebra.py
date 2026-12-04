@@ -1,6 +1,7 @@
 # Switch-side algebraic page morphisms (Pages^k -> Pages^m) mirroring rdma/mesh-call.h & rdma/mesh-reduce.h.
 # Ticket T1: explicit algebraic reduction IR and effectful custom ops for AOT placement & schedule lowering.
 from dataclasses import dataclass
+from enum import Enum
 import math
 import threading
 
@@ -13,6 +14,44 @@ ALG_NONE = 0
 ALG_C0_COMM = 1      # Commutative monoid: any order, any Steiner merge tree; tag = leaf weight
 ALG_C1_LIFTED = 2    # Lifted commutative monoid (e.g. online softmax (m,l,o)); tag = leaf weight
 ALG_C2_INTERVAL = 3  # Associative non-commutative monoid; tag = lo | (hi << 8) contiguous interval
+
+
+class MonoidKind(str, Enum):
+    """Dtype-free algebraic reduction monoid (separated from physical bit serialization)."""
+
+    NONE = "none"
+    SUM = "sum"
+    MAX = "max"
+    MIN = "min"
+    ONLINE_SOFTMAX = "online_softmax"
+    WELFORD = "welford"
+    ONLINE_LSE = "online_lse"
+    GUMBEL_MAX = "gumbel_max"
+    AFFINE_SCAN = "affine_scan"
+    MATRIX_SCAN = "matrix_scan"
+
+
+@dataclass(frozen=True)
+class PureMonoid:
+    """Representation-opaque algebraic monoid (structurally carries NO C-style dtype)."""
+
+    kind: MonoidKind
+    alg_class: int
+    identity: tuple[float, ...]
+    wire_amp_ideal: float = 1.0
+
+
+PURE_MONOIDS: dict[MonoidKind, PureMonoid] = {
+    MonoidKind.SUM: PureMonoid(MonoidKind.SUM, ALG_C0_COMM, (0.0,), 1.0),
+    MonoidKind.MAX: PureMonoid(MonoidKind.MAX, ALG_C0_COMM, (-math.inf,), 1.0),
+    MonoidKind.MIN: PureMonoid(MonoidKind.MIN, ALG_C0_COMM, (math.inf,), 1.0),
+    MonoidKind.ONLINE_SOFTMAX: PureMonoid(MonoidKind.ONLINE_SOFTMAX, ALG_C1_LIFTED, (-math.inf, 0.0, 0.0), 1.0),
+    MonoidKind.WELFORD: PureMonoid(MonoidKind.WELFORD, ALG_C1_LIFTED, (0.0, 0.0, 0.0), 1.0),
+    MonoidKind.ONLINE_LSE: PureMonoid(MonoidKind.ONLINE_LSE, ALG_C1_LIFTED, (-math.inf, 0.0), 1.0),
+    MonoidKind.GUMBEL_MAX: PureMonoid(MonoidKind.GUMBEL_MAX, ALG_C1_LIFTED, (-math.inf, 0.0), 1.0),
+    MonoidKind.AFFINE_SCAN: PureMonoid(MonoidKind.AFFINE_SCAN, ALG_C2_INTERVAL, (1.0, 0.0), 1.0),
+    MonoidKind.MATRIX_SCAN: PureMonoid(MonoidKind.MATRIX_SCAN, ALG_C2_INTERVAL, (1.0, 0.0), 1.0),
+}
 
 
 def red_op(alg: int, op_id: int) -> int:
@@ -68,6 +107,70 @@ LINEAR_SUM_OPS = frozenset(
 def is_linear_coalescable_sum(op: int) -> bool:
     """Return True iff ``op`` is an ALG_C0_COMM linear-coalescable sum op."""
     return red_alg(op) == ALG_C0_COMM and op in LINEAR_SUM_OPS
+
+
+_OP_TO_MONOID_KIND: dict[int, MonoidKind] = {
+    RED_NONE: MonoidKind.NONE,
+    RED_SUM_F32: MonoidKind.SUM,
+    RED_SUM_F16: MonoidKind.SUM,
+    RED_SUM_BF16: MonoidKind.SUM,
+    RED_SUM_I32: MonoidKind.SUM,
+    RED_SUM_I64: MonoidKind.SUM,
+    RED_SUM_HAD_I8: MonoidKind.SUM,
+    RED_SUM_HAD_I6: MonoidKind.SUM,
+    RED_MAX_F32: MonoidKind.MAX,
+    RED_MAX_F16: MonoidKind.MAX,
+    RED_MAX_BF16: MonoidKind.MAX,
+    RED_MIN_F32: MonoidKind.MIN,
+    RED_MIN_F16: MonoidKind.MIN,
+    RED_MIN_BF16: MonoidKind.MIN,
+    RED_ONLINE_SOFTMAX_F32: MonoidKind.ONLINE_SOFTMAX,
+    RED_WELFORD_F32: MonoidKind.WELFORD,
+    RED_ONLINE_LSE_F32: MonoidKind.ONLINE_LSE,
+    RED_GUMBEL_MAX_F32: MonoidKind.GUMBEL_MAX,
+    RED_AFFINE_SCAN_F32: MonoidKind.AFFINE_SCAN,
+    RED_MATRIX_SCAN_F32: MonoidKind.MATRIX_SCAN,
+}
+
+
+def monoid_of_op(op: int) -> PureMonoid:
+    """Strip physical wire-dtype bits from a legacy wire op ID into a pure ``PureMonoid``."""
+    kind = _OP_TO_MONOID_KIND.get(int(op), MonoidKind.SUM)
+    return PURE_MONOIDS.get(kind, PURE_MONOIDS[MonoidKind.SUM])
+
+
+def resolve_wire_op(monoid: PureMonoid | MonoidKind, codec_expr: object) -> int:
+    """Sealed lowering helper: bind a dtype-free ``PureMonoid`` + solved ``CodecExpr`` to wire op."""
+    from .codec_algebra import AtomId, lower_expr_to_descriptor
+
+    kind = monoid.kind if isinstance(monoid, PureMonoid) else monoid
+    if kind == MonoidKind.ONLINE_SOFTMAX:
+        return RED_ONLINE_SOFTMAX_F32
+    if kind == MonoidKind.WELFORD:
+        return RED_WELFORD_F32
+    if kind == MonoidKind.ONLINE_LSE:
+        return RED_ONLINE_LSE_F32
+    if kind == MonoidKind.GUMBEL_MAX:
+        return RED_GUMBEL_MAX_F32
+    if kind == MonoidKind.AFFINE_SCAN:
+        return RED_AFFINE_SCAN_F32
+    if kind == MonoidKind.MATRIX_SCAN:
+        return RED_MATRIX_SCAN_F32
+    desc = lower_expr_to_descriptor(codec_expr)  # type: ignore[arg-type]
+    atom = desc.atom if desc is not None else AtomId.STREAM_LUT_I8
+    if kind == MonoidKind.SUM:
+        if atom == AtomId.INT6_SYM:
+            return RED_SUM_HAD_I6
+        if atom in (AtomId.INT8_SYM, AtomId.INT4_SYM, AtomId.STREAM_LUT_I8, AtomId.ZERO):
+            return RED_SUM_HAD_I8
+        if atom == AtomId.BF16:
+            return RED_SUM_BF16
+        return RED_SUM_F32
+    if kind == MonoidKind.MAX:
+        return RED_MAX_BF16 if atom == AtomId.BF16 else RED_MAX_F32
+    if kind == MonoidKind.MIN:
+        return RED_MIN_BF16 if atom == AtomId.BF16 else RED_MIN_F32
+    return RED_NONE
 
 
 @dataclass(frozen=True)

@@ -132,9 +132,10 @@ Every `HOLE` below must be `CLOSED` before deleting legacy template-matching for
    - Implemented `ATOM_ZERO` (`NullSupport`, `0.00 bpe`, 0 input buffers), `StreamLutCode(bits_per_index, group_dim, stages, codebook_codomain=INT8, basis=GF2_FWHT64)`, `SparseDtype.INT8`, `LutKind.LUT_I8_SRAM`, and canonical `2@4 → INT@INT` defaults (`DEFAULT_MINIMAL_WEIGHT_CODEC` = `2.50 bpe`, `DEFAULT_MINIMAL_ACT_CODEC` = `4.75 bpe`; 4096-wide block-split `2.52 bpe` W / `4.80 bpe` A) in `codec_algebra.py`, `codec_registry.py`, and `codec_micro_ir.py`.
    - Added direct integer-codomain emitters `emit_codec_msl_i8` (SIMD-lane `simd_shuffle` / `threadgroup const char*` LUT, zero dynamic private arrays) and `emit_codec_air_ssa_i8` (`i8 addrspace(3)*` SRAM LUT → `dv_i8_tg_i8_i32_v2`).
    - Analytical M5 Ultra `4096×4096, M=16` ladder for `StreamLutCode(b, int8)`: `b=1: 1.00 bpe / 6.69 µs`, `b=2: 2.00 bpe / 10.53 µs`, `b=3: 3.00 bpe / 14.37 µs`, `b=4: 4.00 bpe / 18.21 µs`, `b=6: 6.00 bpe / 25.89 µs (34.9 dB, KL=0.0046)`.
-2. **Stage 2 — Phase-Indexed IR & Sealed `CodedIR` Boundary:**
-   - Strip `dtype` from `algebra.py` and `contract_ir.py`; delete all `= TensorAtom.BF16` / `= MG_WIRE_GATHER` defaults.
-   - Introduce `AlgIR[Unencoded]` (with Container-Erasure lift at `io_boundary`) and module-sealed `CodedIR[_SEAL_TOKEN]`.
+2. **Stage 2 — Phase-Indexed IR & Sealed `CodedIR` Boundary:** *(CLOSED)*
+   - Added `compiler/mesh_compiler/magnitude_ir.py`: uninhabited `Unencoded` phase marker, dtype-free `MagnitudeValue`, Container-Erasure boundary `lift_host_tensor` (verified byte-identical `extensive_digest` and `AlgIR.structural_hash()` across `fp16`/`bf16`/`fp32`/`fp64` for both non-zero and `0.000...` tensors), pure `AlgIR[R]`, and unforgeable `_SEAL_TOKEN`-guarded `CodedIR` + `require_coded_ir`.
+   - Added dtype-free `MonoidKind` / `PureMonoid` / `monoid_of_op` / `resolve_wire_op` in `algebra.py`.
+   - Added `TensorAtom.ZERO`, `TensorAtom.STREAM_LUT_I8`, and pure `AlgebraicContract` to `contract_ir.py`, replacing all silent `TensorAtom.BF16` defaults in `StratumSpec`, `MixedTensorDomain.uniform`, `primary_atom`, `to_codec_expr`, and `from_codec_expr` with `TensorAtom.STREAM_LUT_I8` (`2@4 → INT@INT`).
 3. **Stage 3 — Fixed-Point Schedule–Codec Solver Coupling:**
    - Export `EdgeTimingDual(shadow_price_us_per_byte, slack_us, contended_units)` from `graph_solver.py` / `cluster_solver.py` into `codec_optimizer.py` and run the 2–3 iteration fixed-point solve as the sole producer of `CodedIR` (defaulting any uncontracted edge to `2@4 → INT@INT`).
 4. **Stage 4 — Close `tile_air_lowering` & Collapse the C-ABI / `fx_metal` Monolith:**
