@@ -338,7 +338,8 @@ inline void fwht64_simd_pair(thread float& a, thread float& b, uint lane) {
   b *= 0.125f;
 }
 // EP packet layout matches encode_wire_packet: coefficients followed by scale.
-inline void ep_pack_had(device uchar *dst, float a, float b, uint mode, uint lane) {
+inline void ep_pack_had(device uchar *dst_raw, float a, float b, uint mode, uint lane) {
+  coherent(system) device uchar *dst = (coherent(system) device uchar *)dst_raw;
   fwht64_simd_pair(a, b, lane);
   float peak = simd_max(max(fabs(a), fabs(b)));
   if (mode == 6u) {
@@ -355,22 +356,23 @@ inline void ep_pack_had(device uchar *dst, float a, float b, uint mode, uint lan
       dst[off + 1u] = uchar((word >> 8u) & 0xFFu);
       dst[off + 2u] = uchar((word >> 16u) & 0xFFu);
     }
-    if (lane == 0) ((device half2 *)(dst + 48))[0] = half2(scale, 0);
+    if (lane == 0) ((coherent(system) device half2 *)(dst_raw + 48))[0] = half2(scale, 0);
   } else {
     float scale = peak / 127.0f;
     float denom = max(scale, 1e-12f);
-    ((device char2 *)dst)[lane] = char2(clamp(rint(float2(a, b) / denom), -127.0f, 127.0f));
-    if (lane == 0) ((device float *)(dst + 64))[0] = scale;
+    ((coherent(system) device char2 *)dst_raw)[lane] = char2(clamp(rint(float2(a, b) / denom), -127.0f, 127.0f));
+    if (lane == 0) ((coherent(system) device float *)(dst_raw + 64))[0] = scale;
   }
 }
-inline float2 ep_had_coeff(const device uchar *src, uint mode, uint lane) {
+inline float2 ep_had_coeff(const device uchar *src_raw, uint mode, uint lane) {
+  const coherent(system) device uchar *src = (const coherent(system) device uchar *)src_raw;
   if (mode == 6u) {
     uint off = (lane / 2u) * 3u;
     uint word = uint(src[off]) | (uint(src[off + 1u]) << 8) | (uint(src[off + 2u]) << 16);
     uint pair = word >> (12u * (lane & 1u));
-    return float2(int(pair & 63u) - 31, int((pair >> 6) & 63u) - 31) * float(((const device half *)(src + 48))[0]);
+    return float2(int(pair & 63u) - 31, int((pair >> 6) & 63u) - 31) * float(((const coherent(system) device half *)(src_raw + 48))[0]);
   }
-  return float2(((const device char2 *)src)[lane]) * ((const device float *)(src + 64))[0];
+  return float2(((const coherent(system) device char2 *)src_raw)[lane]) * ((const coherent(system) device float *)(src_raw + 64))[0];
 }
 inline float ep_subblock16_max(float v) {
   v = max(v, simd_shuffle_xor(v, ushort(4u)));
@@ -438,7 +440,8 @@ inline uchar ep_e4m3_encode(float v) {
   return uchar(sign | (uint(exp) << 3u) | man);
 }
 // Block-16 NVFP4 wire packet: 9 bytes per 16 elems ([8B E2M1 data, 1B E4M3 scale]) -> 36B / 64 elems (0.5625 B/elem).
-inline void ep_pack_nvfp4(device uchar *dst, float a, float b, uint lane) {
+inline void ep_pack_nvfp4(device uchar *dst_raw, float a, float b, uint lane) {
+  coherent(system) device uchar *dst = (coherent(system) device uchar *)dst_raw;
   float sb_amax = ep_subblock16_max(max(fabs(a), fabs(b)));
   uchar sf_u8 = ep_e4m3_encode(clamp(sb_amax * (1.0f / 6.0f), 0.0f, 448.0f));
   float sf_val = ep_e4m3_decode(sf_u8);
@@ -452,7 +455,8 @@ inline void ep_pack_nvfp4(device uchar *dst, float a, float b, uint lane) {
     dst[sb * 9u + 8u] = sf_u8;
   }
 }
-inline float2 ep_nvfp4_decode(const device uchar *src, uint lane) {
+inline float2 ep_nvfp4_decode(const device uchar *src_raw, uint lane) {
+  const coherent(system) device uchar *src = (const coherent(system) device uchar *)src_raw;
   uint sb = lane >> 3u;
   uint sl = lane & 7u;
   uchar pk = src[sb * 9u + sl];
