@@ -34,6 +34,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
+from .codec_algebra import CodecExpr
+from .codec_micro_ir import (
+    BufferSpec,
+    CodecMicroProgram,
+    emit_codec_cuda,
+    lower_codec_expr,
+)
 from .contract_ir import TensorAtom
 from .tile_monoid_ir import (
     AffineGuard,
@@ -155,6 +162,7 @@ class Sm120JitKernelSource:
 
 _NVRTC_TYPE_PRELUDE = """\
 #if defined(__CUDACC_RTC__)
+typedef signed char int8_t;
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
@@ -163,6 +171,27 @@ typedef int int32_t;
 typedef long long int64_t;
 #else
 #include <stdint.h>
+#endif
+"""
+
+_NVRTC_FP16_HELPERS = """\
+#if defined(__CUDACC_RTC__)
+struct __half { uint16_t __x; };
+__device__ __forceinline__ __half __ushort_as_half(uint16_t bits) {
+    __half h;
+    h.__x = bits;
+    return h;
+}
+__device__ __forceinline__ uint16_t __half_as_ushort(__half h) {
+    return h.__x;
+}
+__device__ __forceinline__ float __half2float(__half h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h.__x));
+    return f;
+}
+#else
+#include <cuda_fp16.h>
 #endif
 """
 
@@ -441,13 +470,200 @@ def _transfer_tail_params_and_stmt(
 # ---------------------------------------------------------------------------
 
 
+def _cuda_codec_spec_type(spec: BufferSpec) -> tuple[str, int]:
+    """Map ``BufferSpec.dtype`` to ``(cuda_c_type, elem_bytes)``."""
+    dt_map = {
+        "u8": ("uint8_t", 1),
+        "u16": ("uint16_t", 2),
+        "bf16": ("uint16_t", 2),
+        "u32": ("uint32_t", 4),
+        "u32_scalar": ("uint32_t", 4),
+        "f16": ("__half", 2),
+        "f32": ("float", 4),
+    }
+    if spec.dtype not in dt_map:
+        raise ValueError(f"Unsupported CodecMicroIR BufferSpec dtype for CUDA: {spec.dtype!r}")
+    return dt_map[spec.dtype]
+
+
+def _cuda_codec_params_and_call_args(
+    micro: CodecMicroProgram,
+    arg_prefix: str,
+    blk_idx_expr: str,
+    k_blk_expr: str,
+) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """Derive SM120 kernel params and block-offset call args from ``CodecMicroProgram.inputs``."""
+    params: list[tuple[str, str, str]] = []
+    call_args: list[str] = []
+    for spec in micro.inputs:
+        pname = f"{arg_prefix}{spec.name}"
+        cty, eb = _cuda_codec_spec_type(spec)
+        if spec.is_scalar:
+            params.append((f"uint32_t {pname}", pname, "u32"))
+            call_args.append(pname)
+            continue
+        params.append((f"const {cty}* __restrict__ {pname}", pname, "ptr"))
+        elems_per_blk = max(1, spec.block_bytes // eb)
+        if spec.role in ("global_scale", "lut"):
+            call_args.append(pname)
+        else:
+            idx_expr = k_blk_expr if spec.role == "diag" else blk_idx_expr
+            if elems_per_blk == 1:
+                call_args.append(f"{pname} + ({idx_expr})")
+            else:
+                call_args.append(f"{pname} + ({idx_expr}) * {elems_per_blk}LL")
+    return params, call_args
+
+
+def _emit_contract_c0_codec_kernel(
+    prog: TileMonoidProgram,
+    c_node: ContractNode,
+    ep_ops: tuple[EpilogueOp, ...],
+    kernel_name: str,
+    transfer_mode: str,
+    weight_micro: CodecMicroProgram,
+) -> Sm120JitKernelSource:
+    a_bf16 = _atom_is_bf16(c_node.lhs.primary_atom)
+    o_atom = (
+        prog.epilogue.out_type.primary_atom
+        if prog.epilogue.out_type
+        else c_node.lhs.primary_atom
+    )
+    o_bf16 = _atom_is_bf16(o_atom)
+    need_bf16 = a_bf16 or o_bf16
+
+    a_strides = c_node.lhs.layout.strides
+    o_strides = (
+        prog.epilogue.out_type.layout.strides
+        if prog.epilogue.out_type
+        else (prog.m * prog.n, prog.n, 1)
+    )
+    sa_b, sa_m, sa_k = (
+        (int(a_strides[0]), int(a_strides[1]), int(a_strides[2]))
+        if len(a_strides) == 3
+        else (prog.m * prog.k, prog.k, 1)
+    )
+    so_b, so_m, so_n = (
+        (int(o_strides[0]), int(o_strides[1]), int(o_strides[2]))
+        if len(o_strides) == 3
+        else (prog.m * prog.n, prog.n, 1)
+    )
+
+    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
+    ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
+        "acc",
+        scalar_eps,
+        col_expr="col",
+        out_idx_expr="out_idx",
+        res_is_bf16=o_bf16,
+        indent="        ",
+    )
+    tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
+    codec_params, codec_call_args = _cuda_codec_params_and_call_args(
+        weight_micro, "W_", "blk_idx", "static_cast<int64_t>(kb)"
+    )
+
+    a_ty = _c_elem_type(a_bf16)
+    o_ty = _c_elem_type(o_bf16)
+    params: list[tuple[str, str, str]] = [
+        (f"const {a_ty}* __restrict__ A", "A", "ptr"),
+        *codec_params,
+        (f"{o_ty}* __restrict__ O", "O", "ptr"),
+        ("int32_t batch", "batch", "i32"),
+        ("int32_t M", "M", "i32"),
+        ("int32_t N", "N", "i32"),
+        ("int32_t K", "K", "i32"),
+    ]
+    params.extend(ep_params)
+    params.extend(tx_params)
+
+    codec_fn_name = f"{kernel_name}_decode_w"
+    helpers: list[str] = [
+        _NVRTC_TYPE_PRELUDE,
+        _NVRTC_FP16_HELPERS,
+        _WARP_SUM_HELPER,
+    ]
+    if need_bf16:
+        helpers.append(_BF16_HELPERS)
+    if transfer_mode != "none":
+        helpers.append(_TRANSFER_SYS_HELPERS)
+    helpers.append(emit_codec_cuda(weight_micro, codec_fn_name))
+
+    sig_params = ",\n    ".join(p[0] for p in params)
+    call_str = ", ".join([*codec_call_args, "lane", "wa", "wb"])
+    body_lines = [
+        f'extern "C" __global__ void {kernel_name}(',
+        f"    {sig_params}) {{",
+        "    const int32_t b = static_cast<int32_t>(blockIdx.z);",
+        "    const int32_t row = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(blockDim.y) + static_cast<int32_t>(threadIdx.y);",
+        "    const int32_t col = static_cast<int32_t>(blockIdx.x);",
+        "    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);",
+        "    if (b >= batch || row >= M || col >= N) return;",
+        f"    const int64_t a_base = static_cast<int64_t>(b) * {sa_b}LL + static_cast<int64_t>(row) * {sa_m}LL;",
+        "    const int32_t n_blocks = K >> 6;",
+        "    const int64_t w_row_blk = (static_cast<int64_t>(b) * N + col) * n_blocks;",
+        "    float acc = 0.0f;",
+        "    for (int32_t kb = 0; kb < n_blocks; ++kb) {",
+        "        const int64_t blk_idx = w_row_blk + kb;",
+        "        float wa = 0.0f;",
+        "        float wb = 0.0f;",
+        f"        {codec_fn_name}({call_str});",
+        "        const int32_t k0 = (kb << 6) + static_cast<int32_t>(lane << 1);",
+        f"        const float aa = {_load_expr(f'A[a_base + static_cast<int64_t>(k0) * {sa_k}LL]', a_bf16)};",
+        f"        const float ab = {_load_expr(f'A[a_base + static_cast<int64_t>(k0 + 1) * {sa_k}LL]', a_bf16)};",
+        f"        acc = {_fma_expr('aa', 'wa', 'acc', c_node.fp_contract)};",
+        f"        acc = {_fma_expr('ab', 'wb', 'acc', c_node.fp_contract)};",
+        "    }",
+        "    acc = warp_reduce_sum(acc);",
+        "    if (lane == 0U) {",
+        f"        const int64_t out_idx = static_cast<int64_t>(b) * {so_b}LL + static_cast<int64_t>(row) * {so_m}LL + static_cast<int64_t>(col) * {so_n}LL;",
+        "        (void)out_idx;",
+        *ep_stmts,
+        f"        O[out_idx] = {_store_expr('acc', o_bf16)};",
+        "    }",
+        *tx_tail,
+        "}",
+    ]
+    cuda_source = "\n".join(helpers + body_lines) + "\n"
+    sha = hashlib.sha256(cuda_source.encode("utf-8")).hexdigest()
+    features = tuple(
+        [
+            "contract_codec_micro_ir",
+            f"codec_bpe:{weight_micro.effective_bpe:.3f}",
+            f"fp:{c_node.fp_contract.value}",
+        ]
+        + ep_feats
+        + tx_feats
+    )
+    return Sm120JitKernelSource(
+        kernel_name=kernel_name,
+        cuda_source=cuda_source,
+        source_sha256=sha,
+        program_kind=prog.kind,
+        monoid_kind=prog.monoid.combine_kind,
+        epilogue_ops=ep_ops,
+        param_names=tuple(p[1] for p in params),
+        param_ctypes=tuple(p[2] for p in params),
+        default_block=(32, 4, 1),
+        smem_bytes=0,
+        features=features,
+        transfer_emit_mode=transfer_mode,
+    )
+
+
 def _emit_contract_c0_kernel(
     prog: TileMonoidProgram,
     c_node: ContractNode,
     ep_ops: tuple[EpilogueOp, ...],
     kernel_name: str,
     transfer_mode: str,
+    *,
+    weight_micro: CodecMicroProgram | None = None,
 ) -> Sm120JitKernelSource:
+    if weight_micro is not None:
+        return _emit_contract_c0_codec_kernel(
+            prog, c_node, ep_ops, kernel_name, transfer_mode, weight_micro
+        )
     a_bf16 = _atom_is_bf16(c_node.lhs.primary_atom)
     b_bf16 = _atom_is_bf16(c_node.rhs.primary_atom)
     o_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else c_node.lhs.primary_atom
@@ -1081,12 +1297,249 @@ __device__ __forceinline__ void online_lse_pair(
     )
 
 
+def _emit_c1_online_softmax_codec_kernel(
+    prog: TileMonoidProgram,
+    ep_ops: tuple[EpilogueOp, ...],
+    kernel_name: str,
+    transfer_mode: str,
+    kv_micro: CodecMicroProgram,
+) -> Sm120JitKernelSource:
+    meta = dict(prog.metadata)
+    ep_pd = dict(prog.epilogue.params)
+    dk = int(meta.get("D_k", prog.inputs[0].shape[-1] if prog.inputs else 64))
+    dv = int(meta.get("D_v", prog.n))
+    if dk <= 0 or (dk % 64) != 0 or dv <= 0 or (dv % 64) != 0:
+        raise ValueError(
+            f"Codec-fused online_softmax requires D_k and D_v multiples of 64, got D_k={dk}, D_v={dv}"
+        )
+    dk_blks = dk // 64
+    dv_blks = dv // 64
+
+    q_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if len(prog.inputs) > 0 else TensorAtom.FP32)
+    o_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32
+    o_bf16 = _atom_is_bf16(o_atom)
+    need_bf16 = q_bf16 or o_bf16
+
+    score_node = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
+    sm_params = dict(score_node.params) if score_node is not None else {}
+    scale = float(sm_params.get("scale", 1.0 / math.sqrt(max(1, dk))))
+    softcap = float(sm_params.get("softcap", meta.get("softcap", 0.0)))
+    has_causal, causal_diag, window_size = (
+        _extract_guard_bounds(score_node.guard)
+        if score_node is not None
+        else (bool(meta.get("causal", False)), 1, int(meta.get("window_size", 0)))
+    )
+    if "causal" in sm_params:
+        has_causal = bool(sm_params["causal"])
+    if "causal_diag" in sm_params:
+        causal_diag = int(sm_params["causal_diag"])
+    if "window_size" in sm_params:
+        window_size = int(sm_params["window_size"])
+    save_lse = bool(ep_pd.get("save_lse", meta.get("save_lse", False)))
+    fp_contract = score_node.fp_contract if score_node is not None else FpContract.FMA_FUSED
+
+    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
+    ep_stmts_a, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
+        "out_a",
+        scalar_eps,
+        col_expr="d0",
+        out_idx_expr="out_idx0",
+        res_is_bf16=o_bf16,
+        indent="        ",
+    )
+    ep_stmts_b, _, _ = _emit_scalar_epilogue_stmts(
+        "out_b",
+        scalar_eps,
+        col_expr="d1",
+        out_idx_expr="out_idx1",
+        res_is_bf16=o_bf16,
+        indent="        ",
+    )
+    tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
+    k_params, k_call_args = _cuda_codec_params_and_call_args(
+        kv_micro, "K_", "k_blk_idx", "static_cast<int64_t>(kb)"
+    )
+    v_params, v_call_args = _cuda_codec_params_and_call_args(
+        kv_micro, "V_", "v_blk_idx", "static_cast<int64_t>(vb)"
+    )
+
+    q_ty = _c_elem_type(q_bf16)
+    o_ty = _c_elem_type(o_bf16)
+    params: list[tuple[str, str, str]] = [
+        (f"const {q_ty}* __restrict__ Q", "Q", "ptr"),
+        *k_params,
+        *v_params,
+        (f"{o_ty}* __restrict__ O", "O", "ptr"),
+    ]
+    if save_lse:
+        params.append(("float* __restrict__ LSE", "LSE", "ptr"))
+    params.extend([
+        ("int32_t batch", "batch", "i32"),
+        ("int32_t Q_len", "Q_len", "i32"),
+        ("int32_t KV_len", "KV_len", "i32"),
+    ])
+    params.extend(ep_params)
+    params.extend(tx_params)
+
+    codec_fn_name = f"{kernel_name}_decode_kv"
+    helpers: list[str] = [
+        _NVRTC_TYPE_PRELUDE,
+        _NVRTC_FP16_HELPERS,
+        _WARP_SUM_HELPER,
+    ]
+    if need_bf16:
+        helpers.append(_BF16_HELPERS)
+    if transfer_mode != "none":
+        helpers.append(_TRANSFER_SYS_HELPERS)
+    helpers.append(emit_codec_cuda(kv_micro, codec_fn_name))
+
+    feats: list[str] = [
+        "c1_online_softmax_codec",
+        f"kv_codec_bpe:{kv_micro.effective_bpe:.3f}",
+        f"dk={dk}",
+        f"dv={dv}",
+    ]
+    bound_stmts: list[str] = ["    int32_t k_start = 0;", "    int32_t k_end = KV_len;"]
+    if has_causal:
+        bound_stmts.append(f"    const int32_t c_end = q_idx + {causal_diag};")
+        bound_stmts.append("    if (c_end < k_end) k_end = c_end;")
+        feats.append(f"causal(diag={causal_diag})")
+    if window_size > 0:
+        bound_stmts.append(f"    const int32_t w_lo = q_idx - {window_size};")
+        bound_stmts.append(f"    const int32_t w_hi = q_idx + {window_size} + 1;")
+        bound_stmts.append("    if (w_lo > k_start) k_start = w_lo;")
+        bound_stmts.append("    if (w_hi < k_end) k_end = w_hi;")
+        feats.append(f"window({window_size})")
+
+    score_mod_lines: list[str] = []
+    if scale != 1.0:
+        score_mod_lines.append(f"        s *= {_fmt_f32(scale)};")
+        feats.append(f"scale({scale:g})")
+    if softcap > 0.0:
+        score_mod_lines.append(
+            f"        s = {_fmt_f32(softcap)} * tanhf(s * {_fmt_f32(1.0 / softcap)});"
+        )
+        feats.append(f"softcap({softcap:g})")
+
+    lse_store_lines: list[str] = []
+    if save_lse:
+        feats.append("save_lse")
+        lse_store_lines = [
+            "    if (lane == 0U && LSE != nullptr) {",
+            "        LSE[static_cast<int64_t>(b) * Q_len + q_idx] = (l_i > 0.0f) ? (m_i + logf(l_i)) : -__uint_as_float(0x7F800000U);",
+            "    }",
+        ]
+
+    sig_params = ",\n    ".join(p[0] for p in params)
+    k_call_str = ", ".join([*k_call_args, "lane", "ka", "kb_val"])
+    v_call_str = ", ".join([*v_call_args, "lane", "va", "vb_val"])
+    body_lines = [
+        f'extern "C" __global__ void {kernel_name}(',
+        f"    {sig_params}) {{",
+        f"    constexpr int32_t DK = {dk};",
+        f"    constexpr int32_t DV = {dv};",
+        f"    constexpr int32_t DK_BLKS = {dk_blks};",
+        f"    constexpr int32_t DV_BLKS = {dv_blks};",
+        "    const int32_t q_idx = static_cast<int32_t>(blockIdx.x);",
+        "    const int32_t b = static_cast<int32_t>(blockIdx.y);",
+        "    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);",
+        "    if (b >= batch || q_idx >= Q_len) return;",
+        f"    const {q_ty}* q_ptr = Q + (static_cast<int64_t>(b) * Q_len + q_idx) * DK;",
+        "    float q_a[DK_BLKS];",
+        "    float q_b[DK_BLKS];",
+        "    #pragma unroll",
+        "    for (int32_t kb = 0; kb < DK_BLKS; ++kb) {",
+        "        const int32_t d0 = (kb << 6) + static_cast<int32_t>(lane << 1);",
+        f"        q_a[kb] = {_load_expr('q_ptr[d0]', q_bf16)};",
+        f"        q_b[kb] = {_load_expr('q_ptr[d0 + 1]', q_bf16)};",
+        "    }",
+        "    float acc_o_a[DV_BLKS];",
+        "    float acc_o_b[DV_BLKS];",
+        "    #pragma unroll",
+        "    for (int32_t vb = 0; vb < DV_BLKS; ++vb) { acc_o_a[vb] = 0.0f; acc_o_b[vb] = 0.0f; }",
+        "    float m_i = -__uint_as_float(0x7F800000U);",
+        "    float l_i = 0.0f;",
+        *bound_stmts,
+        "    for (int32_t k_idx = k_start; k_idx < k_end; ++k_idx) {",
+        "        const int64_t k_row_blk = (static_cast<int64_t>(b) * KV_len + k_idx) * DK_BLKS;",
+        "        float dot = 0.0f;",
+        "        #pragma unroll",
+        "        for (int32_t kb = 0; kb < DK_BLKS; ++kb) {",
+        "            const int64_t k_blk_idx = k_row_blk + kb;",
+        "            float ka = 0.0f;",
+        "            float kb_val = 0.0f;",
+        f"            {codec_fn_name}({k_call_str});",
+        f"            dot = {_fma_expr('q_a[kb]', 'ka', 'dot', fp_contract)};",
+        f"            dot = {_fma_expr('q_b[kb]', 'kb_val', 'dot', fp_contract)};",
+        "        }",
+        "        float s = warp_reduce_sum(dot);",
+        *score_mod_lines,
+        "        const float m_new = fmaxf(m_i, s);",
+        "        const float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;",
+        "        const float p = expf(s - m_new);",
+        "        l_i = l_i * alpha + p;",
+        "        m_i = m_new;",
+        "        const int64_t v_row_blk = (static_cast<int64_t>(b) * KV_len + k_idx) * DV_BLKS;",
+        "        #pragma unroll",
+        "        for (int32_t vb = 0; vb < DV_BLKS; ++vb) {",
+        "            const int64_t v_blk_idx = v_row_blk + vb;",
+        "            float va = 0.0f;",
+        "            float vb_val = 0.0f;",
+        f"            {codec_fn_name}({v_call_str});",
+        "            acc_o_a[vb] = fmaf(p, va, acc_o_a[vb] * alpha);",
+        "            acc_o_b[vb] = fmaf(p, vb_val, acc_o_b[vb] * alpha);",
+        "        }",
+        "    }",
+        "    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;",
+        "    const int64_t o_row_off = (static_cast<int64_t>(b) * Q_len + q_idx) * DV;",
+        "    #pragma unroll",
+        "    for (int32_t vb = 0; vb < DV_BLKS; ++vb) {",
+        "        const int32_t d0 = (vb << 6) + static_cast<int32_t>(lane << 1);",
+        "        const int32_t d1 = d0 + 1;",
+        "        float out_a = acc_o_a[vb] * inv_l;",
+        "        float out_b = acc_o_b[vb] * inv_l;",
+        "        const int64_t out_idx0 = o_row_off + d0;",
+        "        const int64_t out_idx1 = o_row_off + d1;",
+        "        (void)out_idx0; (void)out_idx1;",
+        *ep_stmts_a,
+        *ep_stmts_b,
+        f"        O[out_idx0] = {_store_expr('out_a', o_bf16)};",
+        f"        O[out_idx1] = {_store_expr('out_b', o_bf16)};",
+        "    }",
+        *lse_store_lines,
+        *tx_tail,
+        "}",
+    ]
+    cuda_source = "\n".join(helpers + body_lines) + "\n"
+    sha = hashlib.sha256(cuda_source.encode("utf-8")).hexdigest()
+    return Sm120JitKernelSource(
+        kernel_name=kernel_name,
+        cuda_source=cuda_source,
+        source_sha256=sha,
+        program_kind=prog.kind,
+        monoid_kind="online_softmax",
+        epilogue_ops=ep_ops,
+        param_names=tuple(p[1] for p in params),
+        param_ctypes=tuple(p[2] for p in params),
+        default_block=(32, 1, 1),
+        smem_bytes=0,
+        features=tuple(feats + ep_feats + tx_feats),
+        transfer_emit_mode=transfer_mode,
+    )
+
+
 def _emit_c1_online_softmax_kernel(
     prog: TileMonoidProgram,
     ep_ops: tuple[EpilogueOp, ...],
     kernel_name: str,
     transfer_mode: str,
+    *,
+    kv_micro: CodecMicroProgram | None = None,
 ) -> Sm120JitKernelSource:
+    if kv_micro is not None:
+        return _emit_c1_online_softmax_codec_kernel(
+            prog, ep_ops, kernel_name, transfer_mode, kv_micro
+        )
     meta = dict(prog.metadata)
     ep_pd = dict(prog.epilogue.params)
     dk = int(meta.get("D_k", prog.inputs[0].shape[-1] if prog.inputs else 64))
@@ -1575,16 +2028,31 @@ def lower_tile_monoid_to_sm120_cuda(
     epilogue_ops: Sequence[Any] = (),
     kernel_name: str | None = None,
     transfer_node: TileTransferEdge | None = None,
+    weight_codec: CodecExpr | None = None,
+    kv_codec: CodecExpr | None = None,
+    skip_fwht: bool = False,
 ) -> Sm120JitKernelSource:
     """Lower a ``TileMonoidProgram`` AST into a single minimal specialized SM120 CUDA kernel.
 
     Emits ZERO AOT template Cartesian products and ZERO dead runtime branches: only
-    the exact contraction, monoid combine, coordinate guards, transfer fences, and
-    composed epilogue ops present in ``prog`` + ``epilogue_ops`` appear in the output.
+    the exact contraction, monoid combine, coordinate guards, transfer fences,
+    spliced ``CodecMicroIR`` decode pipelines, and composed epilogue ops present
+    in ``prog`` + ``epilogue_ops`` appear in the output.
     """
     eff_eps = _collect_effective_epilogues(prog, epilogue_ops)
     mon_kind = str(prog.fold.monoid.combine_kind).lower()
     tx_mode = _resolve_transfer_mode(prog, transfer_node)
+
+    weight_micro = (
+        lower_codec_expr(weight_codec, direction="decode", skip_fwht=skip_fwht)
+        if weight_codec is not None
+        else None
+    )
+    kv_micro = (
+        lower_codec_expr(kv_codec, direction="decode", skip_fwht=skip_fwht)
+        if kv_codec is not None
+        else None
+    )
 
     ep_sig = "_".join(op.kind for op in eff_eps) if eff_eps else "id"
     _meta = dict(prog.metadata)
@@ -1592,12 +2060,19 @@ def lower_tile_monoid_to_sm120_cuda(
     _st_pd = dict(_step_nd.params) if _step_nd is not None else {}
     _dir = str(_st_pd.get("direction", _meta.get("scan_direction", _meta.get("direction", "forward")))).lower()
     dir_sig = "_rev" if _dir == "reverse" else ""
+    codec_sig = ""
+    if weight_micro is not None:
+        codec_sig += f"_wc{int(round(weight_micro.effective_bpe * 100))}"
+    if kv_micro is not None:
+        codec_sig += f"_kvc{int(round(kv_micro.effective_bpe * 100))}"
     kname = _sanitize_ident(
-        kernel_name or f"sm120_jit_{prog.name}_{mon_kind}{dir_sig}_{ep_sig}"
+        kernel_name or f"sm120_jit_{prog.name}_{mon_kind}{dir_sig}{codec_sig}_{ep_sig}"
     )
 
     if mon_kind == "online_softmax":
-        return _emit_c1_online_softmax_kernel(prog, eff_eps, kname, tx_mode)
+        return _emit_c1_online_softmax_kernel(
+            prog, eff_eps, kname, tx_mode, kv_micro=kv_micro
+        )
     if mon_kind == "welford":
         return _emit_c1_welford_kernel(prog, eff_eps, kname, tx_mode)
     if mon_kind == "online_lse":
@@ -1611,7 +2086,9 @@ def lower_tile_monoid_to_sm120_cuda(
     if mon_kind == "sum":
         contract = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
         if contract is not None:
-            return _emit_contract_c0_kernel(prog, contract, eff_eps, kname, tx_mode)
+            return _emit_contract_c0_kernel(
+                prog, contract, eff_eps, kname, tx_mode, weight_micro=weight_micro
+            )
         return _emit_c0_row_reduce_kernel(prog, "sum", eff_eps, kname, tx_mode)
 
     raise ValueError(
@@ -2141,6 +2618,9 @@ class Sm120JitCache:
         epilogue_ops: Sequence[Any] = (),
         kernel_name: str | None = None,
         transfer_node: TileTransferEdge | None = None,
+        weight_codec: CodecExpr | None = None,
+        kv_codec: CodecExpr | None = None,
+        skip_fwht: bool = False,
         device: int = 0,
         arch: str | None = None,
     ) -> Sm120CompiledKernel:
@@ -2150,6 +2630,9 @@ class Sm120JitCache:
             epilogue_ops=epilogue_ops,
             kernel_name=kernel_name,
             transfer_node=transfer_node,
+            weight_codec=weight_codec,
+            kv_codec=kv_codec,
+            skip_fwht=skip_fwht,
         )
         return self.get_or_compile(src, device=device, arch=arch)
 

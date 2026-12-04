@@ -21,7 +21,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+import struct
 
+from .codec_algebra import CodecExpr
+from .codec_micro_ir import (
+    BufferSpec,
+    CodecMicroProgram,
+    CombineStrataOp,
+    DequantAtomOp,
+    DiagonalGaugeOp,
+    LoadBitsOp,
+    OrthoTransformOp,
+    ScaleApplyOp,
+    lower_codec_expr,
+)
 from .sm120_assembler import AssembledCubin, KernelParam, SasserProgram
 from .sm120_isa import (
     PT,
@@ -40,6 +53,8 @@ from .sm120_isa import (
     insn_cctl_ivall,
     insn_exit,
     insn_f2fp_bf16_pack,
+    insn_f2fp_f16_e2m1,
+    insn_f2fp_f16_e4m3,
     insn_fadd,
     insn_ffma,
     insn_fmnmx,
@@ -48,6 +63,7 @@ from .sm120_isa import (
     insn_fsel,
     insn_fsetp_geu_abs_imm,
     insn_fsetp_reg,
+    insn_hadd2_f32_cvt,
     insn_iadd64_imm,
     insn_iadd_imm,
     insn_iadd_reg,
@@ -1768,6 +1784,79 @@ class VRegProgram:
         )
         return rd
 
+    def f2fp_f16_e2m1(
+        self,
+        rd: VReg,
+        rb: VReg,
+        pred: VPred | None = None,
+        neg: bool = False,
+    ) -> VReg:
+        gp = _norm_pred(pred)
+        self.emit(
+            VRegInsn(
+                "F2FP.F16.E2M1",
+                lambda m: insn_f2fp_f16_e2m1(
+                    m.r(rd), m.r(rb), pred=m.p(gp), neg=neg
+                ),
+                reads_r=_filter_r(rb),
+                writes_r=_filter_r(rd),
+                reads_p=_filter_p(gp),
+                pred_guard=gp,
+                pred_neg=neg,
+            )
+        )
+        return rd
+
+    def f2fp_f16_e4m3(
+        self,
+        rd: VReg,
+        rb: VReg,
+        *,
+        hi_half: bool = False,
+        pred: VPred | None = None,
+        neg: bool = False,
+    ) -> VReg:
+        gp = _norm_pred(pred)
+        self.emit(
+            VRegInsn(
+                "F2FP.F16.E4M3.H1" if hi_half else "F2FP.F16.E4M3",
+                lambda m: insn_f2fp_f16_e4m3(
+                    m.r(rd), m.r(rb), hi_half=hi_half, pred=m.p(gp), neg=neg
+                ),
+                reads_r=_filter_r(rb),
+                writes_r=_filter_r(rd),
+                reads_p=_filter_p(gp),
+                pred_guard=gp,
+                pred_neg=neg,
+            )
+        )
+        return rd
+
+    def hadd2_f32_cvt(
+        self,
+        rd: VReg,
+        rb: VReg,
+        *,
+        hi_half: bool = False,
+        pred: VPred | None = None,
+        neg: bool = False,
+    ) -> VReg:
+        gp = _norm_pred(pred)
+        self.emit(
+            VRegInsn(
+                "HADD2.F32.H1" if hi_half else "HADD2.F32.H0",
+                lambda m: insn_hadd2_f32_cvt(
+                    m.r(rd), m.r(rb), hi_half=hi_half, pred=m.p(gp), neg=neg
+                ),
+                reads_r=_filter_r(rb),
+                writes_r=_filter_r(rd),
+                reads_p=_filter_p(gp),
+                pred_guard=gp,
+                pred_neg=neg,
+            )
+        )
+        return rd
+
     def shfl_bfly(
         self,
         rd: VReg,
@@ -2871,6 +2960,622 @@ def compose_vreg_row_pipeline(
     return prog.assemble()
 
 
+# ---- CodecMicroIR -> Physical-Register-Free VRegSASS Lowering ----
+
+
+def _f32_bits(val: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", float(val)))[0]
+
+
+def _emit_rad_sign_flip_vreg(
+    prog: VRegProgram,
+    v_a: VReg,
+    v_b: VReg,
+    v_lane: VReg,
+    mask64: int,
+) -> tuple[VReg, VReg]:
+    """Apply 64-bit Rademacher +/-1 sign mask to lane pair ``(2*lane, 2*lane+1)``."""
+    m = int(mask64) & ((1 << 64) - 1)
+    lo32 = m & 0xFFFFFFFF
+    hi32 = (m >> 32) & 0xFFFFFFFF
+
+    p_hi16 = prog.isetp_u32_imm(prog.new_pred("rad_hi16"), CmpOp.GE, v_lane, 16)
+    v_bits = prog.mov_imm(prog.new_vreg("rad_m32"), lo32)
+    prog.mov_imm(v_bits, hi32, pred=p_hi16)
+
+    for bit_mask, shift_amt in ((8, 16), (4, 8), (2, 4), (1, 2)):
+        v_t = prog.lop3_and_imm(prog.new_vreg(f"rad_b{bit_mask}"), v_lane, bit_mask)
+        p_s = prog.isetp_u32_imm(prog.new_pred(f"rad_p{bit_mask}"), CmpOp.NE, v_t, 0)
+        prog.shf_r_u32(v_bits, v_bits, shift_amt, pred=p_s)
+
+    v_b0 = prog.lop3_and_imm(prog.new_vreg("rad_bit0"), v_bits, 1)
+    p_neg0 = prog.isetp_u32_imm(prog.new_pred("rad_neg0"), CmpOp.EQ, v_b0, 0)
+    out_a = prog.mov_reg(prog.new_vreg("rad_a"), v_a)
+    prog.lop3_imm(out_a, out_a, 0x80000000, VRZ, 0x3C, pred=p_neg0)
+
+    v_b1 = prog.lop3_and_imm(prog.new_vreg("rad_bit1"), v_bits, 2)
+    p_neg1 = prog.isetp_u32_imm(prog.new_pred("rad_neg1"), CmpOp.EQ, v_b1, 0)
+    out_b = prog.mov_reg(prog.new_vreg("rad_b"), v_b)
+    prog.lop3_imm(out_b, out_b, 0x80000000, VRZ, 0x3C, pred=p_neg1)
+    return out_a, out_b
+
+
+def _emit_packed6_load_vreg(
+    prog: VRegProgram,
+    bp: VRegBundle,
+    v_lane: VReg,
+    u_desc: VURegBundle,
+) -> tuple[VReg, VReg]:
+    """Load 2x6-bit values per lane from 3 u32 words per 8-lane group (48B / 64 elems)."""
+    v_grp = prog.shf_r_u32(prog.new_vreg("p6_grp"), v_lane, 3)
+    v_sub = prog.lop3_and_imm(prog.new_vreg("p6_sub"), v_lane, 7)
+    v_gaddr = prog.new_bundle(2, align=2, name="p6_gaddr")
+    prog.imad_wide_u32_imm(v_gaddr, v_grp, 12, bp)
+
+    w0 = prog.ldg_e(prog.new_vreg("p6_w0"), v_gaddr, u_desc, width=MemWidth.B32, offset=0)
+    w1 = prog.ldg_e(prog.new_vreg("p6_w1"), v_gaddr, u_desc, width=MemWidth.B32, offset=4)
+    w2 = prog.ldg_e(prog.new_vreg("p6_w2"), v_gaddr, u_desc, width=MemWidth.B32, offset=8)
+    assert isinstance(w0, VReg) and isinstance(w1, VReg) and isinstance(w2, VReg)
+
+    u12 = prog.lop3_and_imm(prog.new_vreg("p6_u12"), w0, 0xFFF)
+
+    # sub == 1: (w0 >> 12) & 0xFFF
+    p1 = prog.isetp_u32_imm(prog.new_pred("p6_s1"), CmpOp.EQ, v_sub, 1)
+    prog.shf_r_u32(u12, w0, 12, pred=p1)
+    # sub == 2: (w0 >> 24) | ((w1 & 0xF) << 8)
+    p2 = prog.isetp_u32_imm(prog.new_pred("p6_s2"), CmpOp.EQ, v_sub, 2)
+    t2_lo = prog.shf_r_u32(prog.new_vreg("p6_2l"), w0, 24)
+    t2_hi = prog.imad_imm(prog.new_vreg("p6_2h"), w1, 256, VRZ)
+    prog.lop3_reg(u12, t2_lo, t2_hi, VRZ, 0xFC, pred=p2)
+    # sub == 3: (w1 >> 4) & 0xFFF
+    p3 = prog.isetp_u32_imm(prog.new_pred("p6_s3"), CmpOp.EQ, v_sub, 3)
+    prog.shf_r_u32(u12, w1, 4, pred=p3)
+    # sub == 4: (w1 >> 16) & 0xFFF
+    p4 = prog.isetp_u32_imm(prog.new_pred("p6_s4"), CmpOp.EQ, v_sub, 4)
+    prog.shf_r_u32(u12, w1, 16, pred=p4)
+    # sub == 5: (w1 >> 28) | ((w2 & 0xFF) << 4)
+    p5 = prog.isetp_u32_imm(prog.new_pred("p6_s5"), CmpOp.EQ, v_sub, 5)
+    t5_lo = prog.shf_r_u32(prog.new_vreg("p6_5l"), w1, 28)
+    t5_hi = prog.imad_imm(prog.new_vreg("p6_5h"), w2, 16, VRZ)
+    prog.lop3_reg(u12, t5_lo, t5_hi, VRZ, 0xFC, pred=p5)
+    # sub == 6: (w2 >> 8) & 0xFFF
+    p6 = prog.isetp_u32_imm(prog.new_pred("p6_s6"), CmpOp.EQ, v_sub, 6)
+    prog.shf_r_u32(u12, w2, 8, pred=p6)
+    # sub == 7: (w2 >> 20) & 0xFFF
+    p7 = prog.isetp_u32_imm(prog.new_pred("p6_s7"), CmpOp.EQ, v_sub, 7)
+    prog.shf_r_u32(u12, w2, 20, pred=p7)
+
+    va = prog.lop3_and_imm(prog.new_vreg("p6_va"), u12, 63)
+    vb_s = prog.shf_r_u32(prog.new_vreg("p6_vbs"), u12, 6)
+    vb = prog.lop3_and_imm(prog.new_vreg("p6_vb"), vb_s, 63)
+    return va, vb
+
+
+def lower_codec_micro_ir_to_vreg(
+    prog: VRegProgram,
+    micro: CodecMicroProgram,
+    buf_ptrs: dict[str, VRegBundle],
+    v_lane: VReg | None = None,
+    *,
+    v_blk_idx: VReg | None = None,
+    v_k_blk: VReg | None = None,
+    scalars: dict[str, VReg] | None = None,
+) -> tuple[VReg, VReg]:
+    """Recursively lower a decode ``CodecMicroProgram`` into physical-register-free ``VRegProgram`` ops.
+
+    Supports ``LoadBitsOp``, ``DequantAtomOp`` (``NVFP4``, ``MXFP8``, ``INT8``, ``INT6``,
+    ``INT4``, ``BF16``, ``FP16``, ``FP32``, ``LUT16``), ``ScaleApplyOp`` (``e4m3``,
+    ``e8m0``, ``fp16``, ``fp32``, ``none`` + ``global_scale``), ``DiagonalGaugeOp``,
+    ``OrthoTransformOp`` (via ``stage_fwht64_warp_pair`` + Rademacher sign masks), and
+    ``CombineStrataOp`` (``BlockSplitSum``, ``ResidualCode``, ``KVCacheCodec``, etc.).
+
+    Returns:
+        ``(v_out_a, v_out_b)`` holding decoded FP32 elements ``(2*lane, 2*lane + 1)``
+        of the 64-element block.
+    """
+    if micro.direction != "decode":
+        raise ValueError(
+            f"lower_codec_micro_ir_to_vreg requires direction='decode', got {micro.direction!r}"
+        )
+
+    u_desc = prog.ensure_global_desc()
+    if v_lane is None:
+        v_lane = prog.s2r(prog.new_vreg("c_lane"), SpecialReg.LANEID)
+    v_lane2 = prog.imad_imm(prog.new_vreg("c_lane2"), v_lane, 2, VRZ)
+    v_lane2_1 = prog.iadd_imm(prog.new_vreg("c_lane2_1"), v_lane2, 1)
+
+    spec_by_name: dict[str, BufferSpec] = {sp.name: sp for sp in micro.inputs}
+    blk_ptr_cache: dict[str, VRegBundle] = {}
+
+    def _block_ptr(buf_name: str) -> VRegBundle:
+        cached = blk_ptr_cache.get(buf_name)
+        if cached is not None:
+            return cached
+        base = buf_ptrs[buf_name]
+        spec = spec_by_name[buf_name]
+        if v_blk_idx is None or spec.role in ("global_scale", "lut"):
+            blk_ptr_cache[buf_name] = base
+            return base
+        idx_v = v_k_blk if (spec.role == "diag" and v_k_blk is not None) else v_blk_idx
+        bp = prog.new_bundle(2, align=2, name=f"bp_{buf_name}")
+        prog.imad_wide_u32_imm(bp, idx_v, spec.block_bytes, base)
+        blk_ptr_cache[buf_name] = bp
+        return bp
+
+    ssa: dict[str, tuple[VReg, VReg]] = {}
+    packed_raw: dict[str, tuple[str, VReg]] = {}
+
+    for op in micro.ops:
+        if isinstance(op, LoadBitsOp):
+            bp = _block_ptr(op.buf_name)
+            if op.packing == "nibble":
+                addr = prog.new_bundle(2, align=2, name=f"{op.out}_addr")
+                prog.imad_wide_u32_imm(addr, v_lane, 1, bp)
+                raw = prog.ldg_e(
+                    prog.new_vreg(f"{op.out}_raw"), addr, u_desc, width=MemWidth.U8
+                )
+                assert isinstance(raw, VReg)
+                va = prog.lop3_and_imm(prog.new_vreg(f"{op.out}_a"), raw, 0xF)
+                vb_s = prog.shf_r_u32(prog.new_vreg(f"{op.out}_bs"), raw, 4)
+                vb = prog.lop3_and_imm(prog.new_vreg(f"{op.out}_b"), vb_s, 0xF)
+                packed_raw[op.out] = ("nibble_u8", raw)
+                ssa[op.out] = (va, vb)
+            elif op.packing == "byte":
+                addr = prog.new_bundle(2, align=2, name=f"{op.out}_addr")
+                prog.imad_wide_u32_imm(addr, v_lane, 2, bp)
+                raw16 = prog.ldg_e(
+                    prog.new_vreg(f"{op.out}_raw16"), addr, u_desc, width=MemWidth.U16
+                )
+                assert isinstance(raw16, VReg)
+                va = prog.lop3_and_imm(prog.new_vreg(f"{op.out}_a"), raw16, 0xFF)
+                vb = prog.shf_r_u32(prog.new_vreg(f"{op.out}_b"), raw16, 8)
+                packed_raw[op.out] = ("byte_u16", raw16)
+                ssa[op.out] = (va, vb)
+            elif op.packing == "u16":
+                addr = prog.new_bundle(2, align=2, name=f"{op.out}_addr")
+                prog.imad_wide_u32_imm(addr, v_lane, 4, bp)
+                raw32 = prog.ldg_e(
+                    prog.new_vreg(f"{op.out}_raw32"), addr, u_desc, width=MemWidth.B32
+                )
+                assert isinstance(raw32, VReg)
+                va = prog.lop3_and_imm(prog.new_vreg(f"{op.out}_a"), raw32, 0xFFFF)
+                vb = prog.shf_r_u32(prog.new_vreg(f"{op.out}_b"), raw32, 16)
+                packed_raw[op.out] = ("u16_b32", raw32)
+                ssa[op.out] = (va, vb)
+            elif op.packing == "u32":
+                addr = prog.new_bundle(2, align=2, name=f"{op.out}_addr")
+                prog.imad_wide_u32_imm(addr, v_lane, 8, bp)
+                raw64 = prog.ldg_e(
+                    prog.new_bundle(2, align=2, name=f"{op.out}_raw64"),
+                    addr,
+                    u_desc,
+                    width=MemWidth.B64,
+                )
+                assert isinstance(raw64, VRegBundle)
+                ssa[op.out] = (raw64[0], raw64[1])
+            elif op.packing == "packed6_3w8l":
+                ssa[op.out] = _emit_packed6_load_vreg(prog, bp, v_lane, u_desc)
+            else:
+                raise ValueError(f"Unsupported LoadBitsOp packing in VReg lowering: {op.packing!r}")
+
+        elif isinstance(op, DequantAtomOp):
+            sa, sb = ssa[op.src]
+            pk = packed_raw.get(op.src)
+            if op.atom_kind == "NVFP4":
+                if pk is not None and pk[0] == "nibble_u8":
+                    raw_n = pk[1]
+                else:
+                    raw_n = prog.imad_imm(prog.new_vreg(f"{op.out}_pk"), sb, 16, sa)
+                h2 = prog.f2fp_f16_e2m1(prog.new_vreg(f"{op.out}_h2"), raw_n)
+                da = prog.hadd2_f32_cvt(prog.new_vreg(f"{op.out}_a"), h2, hi_half=False)
+                db = prog.hadd2_f32_cvt(prog.new_vreg(f"{op.out}_b"), h2, hi_half=True)
+            elif op.atom_kind == "MXFP8":
+                if pk is not None and pk[0] == "byte_u16":
+                    raw_b = pk[1]
+                else:
+                    raw_b = prog.imad_imm(prog.new_vreg(f"{op.out}_pk"), sb, 256, sa)
+                h2 = prog.f2fp_f16_e4m3(
+                    prog.new_vreg(f"{op.out}_h2"), raw_b, hi_half=False
+                )
+                da = prog.hadd2_f32_cvt(prog.new_vreg(f"{op.out}_a"), h2, hi_half=False)
+                db = prog.hadd2_f32_cvt(prog.new_vreg(f"{op.out}_b"), h2, hi_half=True)
+            elif op.atom_kind == "INT8":
+                # Exact IEEE-754 int8 -> f32: (2^23 + (u8 ^ 0x80)) - (2^23 + 128)
+                v_bias = prog.mov_imm(prog.new_vreg(f"{op.out}_b8"), 0x4B000080)
+                ma = prog.lop3_imm(prog.new_vreg(f"{op.out}_ma"), sa, 0x4B000080, VRZ, 0x3C)
+                mb = prog.lop3_imm(prog.new_vreg(f"{op.out}_mb"), sb, 0x4B000080, VRZ, 0x3C)
+                da = prog.fadd(prog.new_vreg(f"{op.out}_a"), ma, v_bias, neg_b=True)
+                db = prog.fadd(prog.new_vreg(f"{op.out}_b"), mb, v_bias, neg_b=True)
+            elif op.atom_kind == "INT4":
+                # Exact IEEE-754 int4 -> f32: (2^23 + (u4 ^ 0x8)) - (2^23 + 8)
+                v_bias = prog.mov_imm(prog.new_vreg(f"{op.out}_b4"), 0x4B000008)
+                ma = prog.lop3_imm(prog.new_vreg(f"{op.out}_ma"), sa, 0x4B000008, VRZ, 0x3C)
+                mb = prog.lop3_imm(prog.new_vreg(f"{op.out}_mb"), sb, 0x4B000008, VRZ, 0x3C)
+                da = prog.fadd(prog.new_vreg(f"{op.out}_a"), ma, v_bias, neg_b=True)
+                db = prog.fadd(prog.new_vreg(f"{op.out}_b"), mb, v_bias, neg_b=True)
+            elif op.atom_kind == "INT6":
+                bias_bits = _f32_bits(8388608.0 - float(op.bias))
+                v_bias = prog.mov_imm(prog.new_vreg(f"{op.out}_b6"), bias_bits)
+                ma = prog.lop3_imm(prog.new_vreg(f"{op.out}_ma"), sa, 0x4B000000, VRZ, 0xFC)
+                mb = prog.lop3_imm(prog.new_vreg(f"{op.out}_mb"), sb, 0x4B000000, VRZ, 0xFC)
+                da = prog.fadd(prog.new_vreg(f"{op.out}_a"), ma, v_bias, neg_b=True)
+                db = prog.fadd(prog.new_vreg(f"{op.out}_b"), mb, v_bias, neg_b=True)
+            elif op.atom_kind == "BF16":
+                if pk is not None and pk[0] == "u16_b32":
+                    da = prog.prmt_imm(prog.new_vreg(f"{op.out}_a"), pk[1], 0x1044, VRZ)
+                    db = prog.prmt_imm(prog.new_vreg(f"{op.out}_b"), pk[1], 0x3244, VRZ)
+                else:
+                    da = prog.prmt_imm(prog.new_vreg(f"{op.out}_a"), sa, 0x1044, VRZ)
+                    db = prog.prmt_imm(prog.new_vreg(f"{op.out}_b"), sb, 0x1044, VRZ)
+            elif op.atom_kind == "FP16":
+                if pk is not None and pk[0] == "u16_b32":
+                    da = prog.hadd2_f32_cvt(prog.new_vreg(f"{op.out}_a"), pk[1], hi_half=False)
+                    db = prog.hadd2_f32_cvt(prog.new_vreg(f"{op.out}_b"), pk[1], hi_half=True)
+                else:
+                    da = prog.hadd2_f32_cvt(prog.new_vreg(f"{op.out}_a"), sa, hi_half=False)
+                    db = prog.hadd2_f32_cvt(prog.new_vreg(f"{op.out}_b"), sb, hi_half=False)
+            elif op.atom_kind == "FP32":
+                da, db = sa, sb
+            elif op.atom_kind == "LUT16":
+                assert op.lut_buf is not None
+                lbp = _block_ptr(op.lut_buf)
+                aa = prog.new_bundle(2, align=2, name=f"{op.out}_la")
+                ab = prog.new_bundle(2, align=2, name=f"{op.out}_lb")
+                prog.imad_wide_u32_imm(aa, sa, 4, lbp)
+                prog.imad_wide_u32_imm(ab, sb, 4, lbp)
+                da_r = prog.ldg_e(prog.new_vreg(f"{op.out}_a"), aa, u_desc, width=MemWidth.B32)
+                db_r = prog.ldg_e(prog.new_vreg(f"{op.out}_b"), ab, u_desc, width=MemWidth.B32)
+                assert isinstance(da_r, VReg) and isinstance(db_r, VReg)
+                da, db = da_r, db_r
+            else:
+                raise ValueError(f"Unsupported DequantAtomOp atom_kind in VReg lowering: {op.atom_kind!r}")
+            ssa[op.out] = (da, db)
+
+        elif isinstance(op, ScaleApplyOp):
+            sa, sb = ssa[op.src]
+            v_sc: VReg | None = None
+            if op.scale_fmt != "none":
+                assert op.scale_buf is not None
+                sbp = _block_ptr(op.scale_buf)
+                eb = 1 if op.scale_fmt in ("e4m3", "e8m0") else (2 if op.scale_fmt == "fp16" else 4)
+                if op.block_size >= 64:
+                    saddr = sbp
+                else:
+                    shift = (op.block_size // 2).bit_length() - 1
+                    v_si = prog.shf_r_u32(prog.new_vreg(f"{op.out}_si"), v_lane, shift)
+                    saddr = prog.new_bundle(2, align=2, name=f"{op.out}_sa")
+                    prog.imad_wide_u32_imm(saddr, v_si, eb, sbp)
+
+                if op.scale_fmt == "e4m3":
+                    r_u8 = prog.ldg_e(
+                        prog.new_vreg(f"{op.out}_su8"), saddr, u_desc, width=MemWidth.U8
+                    )
+                    assert isinstance(r_u8, VReg)
+                    r_h = prog.f2fp_f16_e4m3(
+                        prog.new_vreg(f"{op.out}_sh"), r_u8, hi_half=False
+                    )
+                    v_sc = prog.hadd2_f32_cvt(
+                        prog.new_vreg(f"{op.out}_sc"), r_h, hi_half=False
+                    )
+                elif op.scale_fmt == "e8m0":
+                    r_e8 = prog.ldg_e(
+                        prog.new_vreg(f"{op.out}_se8"), saddr, u_desc, width=MemWidth.U8
+                    )
+                    assert isinstance(r_e8, VReg)
+                    v_sc = prog.imad_imm(
+                        prog.new_vreg(f"{op.out}_sc"), r_e8, 0x00800000, VRZ
+                    )
+                    p_z = prog.isetp_u32_imm(prog.new_pred(f"{op.out}_ez"), CmpOp.EQ, r_e8, 0)
+                    p_n = prog.isetp_u32_imm(prog.new_pred(f"{op.out}_en"), CmpOp.EQ, r_e8, 255)
+                    prog.mov_imm(v_sc, 0x00400000, pred=p_z)
+                    prog.mov_imm(v_sc, 0, pred=p_n)
+                elif op.scale_fmt == "fp16":
+                    r_u16 = prog.ldg_e(
+                        prog.new_vreg(f"{op.out}_sf16"), saddr, u_desc, width=MemWidth.U16
+                    )
+                    assert isinstance(r_u16, VReg)
+                    v_sc = prog.hadd2_f32_cvt(
+                        prog.new_vreg(f"{op.out}_sc"), r_u16, hi_half=False
+                    )
+                elif op.scale_fmt == "fp32":
+                    r_f32 = prog.ldg_e(
+                        prog.new_vreg(f"{op.out}_sc"), saddr, u_desc, width=MemWidth.B32
+                    )
+                    assert isinstance(r_f32, VReg)
+                    v_sc = r_f32
+                else:
+                    raise ValueError(f"Unsupported ScaleApplyOp scale_fmt: {op.scale_fmt!r}")
+
+            if op.row_scale_buf is not None and op.global_scale_mode != "none":
+                gbp = _block_ptr(op.row_scale_buf)
+                v_gs = prog.ldg_e(
+                    prog.new_vreg(f"{op.out}_gs"), gbp, u_desc, width=MemWidth.B32
+                )
+                assert isinstance(v_gs, VReg)
+                if v_sc is None:
+                    v_sc = v_gs
+                else:
+                    v_sc = prog.fmul(prog.new_vreg(f"{op.out}_sct"), v_sc, v_gs)
+
+            if v_sc is None:
+                ssa[op.out] = (sa, sb)
+            else:
+                da = prog.fmul(prog.new_vreg(f"{op.out}_a"), sa, v_sc)
+                db = prog.fmul(prog.new_vreg(f"{op.out}_b"), sb, v_sc)
+                ssa[op.out] = (da, db)
+
+        elif isinstance(op, DiagonalGaugeOp):
+            sa, sb = ssa[op.src]
+            dbp = _block_ptr(op.diag_buf)
+            daddr = prog.new_bundle(2, align=2, name=f"{op.out}_da")
+            prog.imad_wide_u32_imm(daddr, v_lane, 8, dbp)
+            dpair = prog.ldg_e(
+                prog.new_bundle(2, align=2, name=f"{op.out}_dp"),
+                daddr,
+                u_desc,
+                width=MemWidth.B64,
+            )
+            assert isinstance(dpair, VRegBundle)
+            d0, d1 = dpair[0], dpair[1]
+            if op.inverse:
+                outs: list[VReg] = []
+                for sv, dv, tag in ((sa, d0, "a"), (sb, d1, "b")):
+                    p_nz = prog.fsetp_reg(
+                        prog.new_pred(f"{op.out}_nz{tag}"), CmpOp.NE, dv, VRZ
+                    )
+                    inv = prog.mufu_rcp(prog.new_vreg(f"{op.out}_rcp{tag}"), dv)
+                    qv = prog.fmul(prog.new_vreg(f"{op.out}_{tag}"), sv, inv)
+                    prog.mov_imm(qv, 0, pred=p_nz, neg=True)
+                    outs.append(qv)
+                ssa[op.out] = (outs[0], outs[1])
+            else:
+                da = prog.fmul(prog.new_vreg(f"{op.out}_a"), sa, d0)
+                db = prog.fmul(prog.new_vreg(f"{op.out}_b"), sb, d1)
+                ssa[op.out] = (da, db)
+
+        elif isinstance(op, OrthoTransformOp):
+            ca, cb = ssa[op.src]
+            if op.kind in ("fwht64", "ifwht64"):
+                ca, cb = stage_fwht64_warp_pair(prog, ca, cb, v_lane)
+            elif op.kind in ("rad_fwht64", "rad_ifwht64"):
+                if op.apply_pre_sign:
+                    ca, cb = _emit_rad_sign_flip_vreg(prog, ca, cb, v_lane, op.rad_sign_mask)
+                ca, cb = stage_fwht64_warp_pair(prog, ca, cb, v_lane)
+                if op.apply_post_sign:
+                    ca, cb = _emit_rad_sign_flip_vreg(prog, ca, cb, v_lane, op.rad_sign_mask)
+            ssa[op.out] = (ca, cb)
+
+        elif isinstance(op, CombineStrataOp):
+            if op.op == "select":
+                assert op.selector is not None and len(op.sources) == 2
+                if scalars is None or op.selector not in scalars:
+                    raise KeyError(f"Missing scalar VReg for CombineStrataOp selector {op.selector!r}")
+                p_sel = prog.isetp_u32_imm(
+                    prog.new_pred(f"{op.out}_sel"), CmpOp.NE, scalars[op.selector], 0
+                )
+                (s0a, s0b), (s1a, s1b) = ssa[op.sources[0]], ssa[op.sources[1]]
+                da = prog.fsel(prog.new_vreg(f"{op.out}_a"), s0a, s1a, p_sel)
+                db = prog.fsel(prog.new_vreg(f"{op.out}_b"), s0b, s1b, p_sel)
+                ssa[op.out] = (da, db)
+            elif op.op == "add":
+                pairs: list[tuple[VReg, VReg]] = []
+                if op.stratum_ranges and len(op.stratum_ranges) == len(op.sources):
+                    for idx, (src_name, (lo, hi)) in enumerate(
+                        zip(op.sources, op.stratum_ranges)
+                    ):
+                        sa, sb = ssa[src_name]
+                        masked: list[VReg] = []
+                        for sv, lvar, tag in ((sa, v_lane2, "a"), (sb, v_lane2_1, "b")):
+                            mv = prog.mov_imm(prog.new_vreg(f"{op.out}_m{idx}_{tag}"), 0)
+                            if lo == 0 and hi >= 64:
+                                prog.mov_reg(mv, sv)
+                            elif lo == 0:
+                                p_lt = prog.isetp_u32_imm(
+                                    prog.new_pred(f"{op.out}_lt{idx}_{tag}"), CmpOp.LT, lvar, hi
+                                )
+                                prog.mov_reg(mv, sv, pred=p_lt)
+                            elif hi >= 64:
+                                p_ge = prog.isetp_u32_imm(
+                                    prog.new_pred(f"{op.out}_ge{idx}_{tag}"), CmpOp.GE, lvar, lo
+                                )
+                                prog.mov_reg(mv, sv, pred=p_ge)
+                            else:
+                                p_ge = prog.isetp_u32_imm(
+                                    prog.new_pred(f"{op.out}_ge{idx}_{tag}"), CmpOp.GE, lvar, lo
+                                )
+                                p_lt = prog.isetp_u32_imm(
+                                    prog.new_pred(f"{op.out}_lt{idx}_{tag}"), CmpOp.LT, lvar, hi
+                                )
+                                prog.mov_reg(mv, sv, pred=p_ge)
+                                prog.mov_imm(mv, 0, pred=p_lt, neg=True)
+                            masked.append(mv)
+                        pairs.append((masked[0], masked[1]))
+                else:
+                    pairs = [ssa[s] for s in op.sources]
+                acc_a, acc_b = pairs[0]
+                for idx, (na, nb) in enumerate(pairs[1:], start=1):
+                    acc_a = prog.fadd(prog.new_vreg(f"{op.out}_sa{idx}"), acc_a, na)
+                    acc_b = prog.fadd(prog.new_vreg(f"{op.out}_sb{idx}"), acc_b, nb)
+                ssa[op.out] = (acc_a, acc_b)
+            else:
+                raise ValueError(f"Unsupported CombineStrataOp op: {op.op!r}")
+
+        else:
+            raise TypeError(f"Unsupported CodecMicroOp in VReg decode lowering: {type(op)}")
+
+    return ssa[micro.result_ssa]
+
+
+def build_vreg_codec_gemv_program(
+    name: str,
+    weight_codec: CodecExpr,
+    *,
+    activation: str | None = None,
+    skip_fwht: bool = False,
+    softcap: float = 0.0,
+    max_regs: int = _SM120_MAX_USABLE_GPRS,
+) -> VRegProgram:
+    """Build a physical-register-free ``VRegProgram`` for ``CodecMicroIR decode ∘ FMA dot ∘ warp_reduce_sum``.
+
+    Computes ``Y[m, n] = epilogue(sum_{k=0}^{K-1} X[m, k] * decode(W)[n, k])`` for
+    FP32 ``X[M, K]``, codec-encoded ``W[N, K]`` (``K = 64 * num_k_blocks``), and FP32 ``Y[M, N]``.
+
+    Launch geometry:
+      - ``block = (128, 1, 1)`` (4 warps/CTA; 1 warp per output element ``(m, n)``)
+      - ``grid = ((N + 3) // 4, M, 1)``
+    """
+    micro = lower_codec_expr(weight_codec, direction="decode", skip_fwht=skip_fwht)
+
+    params: list[KernelParam] = [KernelParam("p_x", "u64")]
+    for spec in micro.inputs:
+        if spec.is_scalar:
+            params.append(KernelParam(f"w_{spec.name}", "u32"))
+        else:
+            params.append(KernelParam(f"p_w_{spec.name}", "u64"))
+    params.extend([
+        KernelParam("p_y", "u64"),
+        KernelParam("M", "u32"),
+        KernelParam("N", "u32"),
+        KernelParam("num_k_blocks", "u32"),
+    ])
+
+    prog = VRegProgram(
+        name=name,
+        params=params,
+        user_smem_bytes=0,
+        required_block_dim=(VREG_THREADS_PER_CTA, 1, 1),
+        max_regs=max_regs,
+    )
+
+    u_desc = prog.ensure_global_desc()
+    v_tid = prog.s2r(prog.new_vreg("tid"), SpecialReg.TID_X)
+    v_warp = prog.shf_r_u32(prog.new_vreg("warp_id"), v_tid, 5)
+    v_lane = prog.lop3_and_imm(prog.new_vreg("lane_id"), v_tid, 0x1F)
+    v_ctax = prog.s2r(prog.new_vreg("ctax"), SpecialReg.CTAID_X)
+    v_m = prog.s2r(prog.new_vreg("row_m"), SpecialReg.CTAID_Y)
+    v_n = prog.imad_imm(prog.new_vreg("col_n"), v_ctax, 4, v_warp)
+
+    v_M = prog.ldc_param("M")
+    v_N = prog.ldc_param("N")
+    v_num_kb = prog.ldc_param("num_k_blocks")
+    assert isinstance(v_M, VReg) and isinstance(v_N, VReg) and isinstance(v_num_kb, VReg)
+
+    p_oob_m = prog.isetp_u32_reg(prog.new_pred("p_oob_m"), CmpOp.GE, v_m, v_M)
+    prog.exit(pred=p_oob_m)
+    p_oob_n = prog.isetp_u32_reg(prog.new_pred("p_oob_n"), CmpOp.GE, v_n, v_N)
+    prog.exit(pred=p_oob_n)
+    p_zero_k = prog.isetp_u32_imm(prog.new_pred("p_zero_k"), CmpOp.EQ, v_num_kb, 0)
+    prog.exit(pred=p_zero_k)
+
+    # Row base pointer for X[m, :] (K floats = num_k_blocks * 256 bytes)
+    p_x_base = prog.ldc_param("p_x", width=MemWidth.B64, name="p_x")
+    assert isinstance(p_x_base, VRegBundle)
+    v_x_row_stride = prog.imad_imm(prog.new_vreg("x_stride"), v_num_kb, 256, VRZ)
+    p_x_row = prog.new_bundle(2, align=2, name="p_x_row")
+    prog.imad_wide_u32_reg(p_x_row, v_m, v_x_row_stride, p_x_base)
+    v_x_off = prog.imad_imm(prog.new_vreg("x_off"), v_lane, 8, VRZ)
+
+    buf_ptrs: dict[str, VRegBundle] = {}
+    scalars: dict[str, VReg] = {}
+    for spec in micro.inputs:
+        if spec.is_scalar:
+            sv = prog.ldc_param(f"w_{spec.name}", width=MemWidth.B32, name=f"w_{spec.name}")
+            assert isinstance(sv, VReg)
+            scalars[spec.name] = sv
+        else:
+            pv = prog.ldc_param(f"p_w_{spec.name}", width=MemWidth.B64, name=f"p_w_{spec.name}")
+            assert isinstance(pv, VRegBundle)
+            buf_ptrs[spec.name] = pv
+
+    v_blk_idx = prog.imad_reg(prog.new_vreg("blk_idx"), v_n, v_num_kb, VRZ)
+    v_kb = prog.mov_imm(prog.new_vreg("kb"), 0)
+    v_acc = prog.mov_imm(prog.new_vreg("acc"), 0)
+
+    lbl_k_loop = prog.fresh_label("codec_k_loop")
+    prog.label(lbl_k_loop)
+
+    w_a, w_b = lower_codec_micro_ir_to_vreg(
+        prog,
+        micro,
+        buf_ptrs,
+        v_lane,
+        v_blk_idx=v_blk_idx,
+        v_k_blk=v_kb,
+        scalars=scalars,
+    )
+
+    x_addr = prog.new_bundle(2, align=2, name="x_addr")
+    prog.imad_wide_u32_imm(x_addr, v_x_off, 1, p_x_row)
+    x_pair = prog.ldg_e(
+        prog.new_bundle(2, align=2, name="x_pair"),
+        x_addr,
+        u_desc,
+        width=MemWidth.B64,
+    )
+    assert isinstance(x_pair, VRegBundle)
+    prog.ffma(v_acc, x_pair[0], w_a, v_acc)
+    prog.ffma(v_acc, x_pair[1], w_b, v_acc)
+
+    prog.iadd_imm(v_x_off, v_x_off, 256)
+    prog.iadd_imm(v_blk_idx, v_blk_idx, 1)
+    prog.iadd_imm(v_kb, v_kb, 1)
+    p_cont = prog.isetp_u32_reg(prog.new_pred("p_k_cont"), CmpOp.LT, v_kb, v_num_kb)
+    prog.bra(lbl_k_loop, pred=p_cont)
+
+    v_tot = stage_warp_reduce_sum(prog, v_acc)
+
+    if softcap > 0.0:
+        v_sc_in = prog.fmul_imm(prog.new_vreg("sc_in"), v_tot, _f32_bits(1.0 / softcap))
+        v_sc_th = prog.mufu_tanh(prog.new_vreg("sc_th"), v_sc_in)
+        v_tot = prog.fmul_imm(prog.new_vreg("sc_out"), v_sc_th, _f32_bits(softcap))
+
+    if activation is not None:
+        act = activation.strip().lower()
+        if act == "silu":
+            v_one = prog.mov_imm(prog.new_vreg("act_one"), _F32_ONE_BITS)
+            v_hg = prog.fmul_imm(prog.new_vreg("act_hg"), v_tot, _F32_HALF_BITS)
+            v_th = prog.mufu_tanh(prog.new_vreg("act_th"), v_hg)
+            v_sp = prog.fadd(prog.new_vreg("act_sp"), v_th, v_one)
+            v_tot = prog.fmul(prog.new_vreg("act_silu"), v_hg, v_sp)
+        elif act == "relu":
+            v_tot = prog.fmnmx(prog.new_vreg("act_relu"), v_tot, VRZ, is_max=True)
+        elif act == "tanh":
+            v_tot = prog.mufu_tanh(prog.new_vreg("act_tanh"), v_tot)
+        elif act not in ("", "none", "identity"):
+            raise ValueError(f"Unsupported activation in compose_vreg_codec_gemv_cubin: {activation!r}")
+
+    p_y_base = prog.ldc_param("p_y", width=MemWidth.B64, name="p_y")
+    assert isinstance(p_y_base, VRegBundle)
+    v_y_idx = prog.imad_reg(prog.new_vreg("y_idx"), v_m, v_N, v_n)
+    v_y_addr = prog.new_bundle(2, align=2, name="y_addr")
+    prog.imad_wide_u32_imm(v_y_addr, v_y_idx, 4, p_y_base)
+    p_l0 = prog.isetp_u32_imm(prog.new_pred("p_l0"), CmpOp.EQ, v_lane, 0)
+    prog.stg_e(v_y_addr, v_tot, u_desc, width=MemWidth.B32, pred=p_l0)
+    prog.exit()
+    return prog
+
+
+def compose_vreg_codec_gemv_cubin(
+    name: str,
+    weight_codec: CodecExpr,
+    *,
+    activation: str | None = None,
+    skip_fwht: bool = False,
+    softcap: float = 0.0,
+    max_regs: int = _SM120_MAX_USABLE_GPRS,
+) -> AssembledCubin:
+    """Compose ``CodecMicroIR decode ∘ FMA dot ∘ warp_reduce_sum`` into an SM120 ELF64 cubin."""
+    prog = build_vreg_codec_gemv_program(
+        name,
+        weight_codec,
+        activation=activation,
+        skip_fwht=skip_fwht,
+        softcap=softcap,
+        max_regs=max_regs,
+    )
+    return prog.assemble()
+
+
 __all__ = [
     "AllocationReport",
     "BasicBlock",
@@ -2890,8 +3595,11 @@ __all__ = [
     "VURegBundle",
     "allocate_registers",
     "analyze_liveness",
+    "build_vreg_codec_gemv_program",
     "build_vreg_row_pipeline_program",
+    "compose_vreg_codec_gemv_cubin",
     "compose_vreg_row_pipeline",
+    "lower_codec_micro_ir_to_vreg",
     "stage_bf16x8_add_f32",
     "stage_cta_reduce_sum_to_inv_rms",
     "stage_f32x8_accum_sq",

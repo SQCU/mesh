@@ -54,8 +54,14 @@ CP_DEFAULT_PROFILE_ID = "sm120_act_wire_comm_v1"
 DEFAULT_CP_MIN_COMPRESS_BYTES = 64 * 1024
 _ALIGN_BYTES = 256
 _CP_IPC_SUPPORTED_SIZE = 2
-_CP_WIRE_ALIASES = {"had_int6_wire_v1": "had_int6_pk"}
-_CP_SUPPORTED_WIRE_CODECS = frozenset({"bf16", "had_int6_pk", *_CP_WIRE_ALIASES})
+_CP_WIRE_ALIASES = {
+    "had_int6_wire_v1": "had_int6_pk",
+    "had_int8_wire_v1": "had_int8",
+}
+_CP_HADAMARD_WIRE_CODECS = frozenset({"had_int6_pk", "had_int8"})
+_CP_SUPPORTED_WIRE_CODECS = frozenset(
+    {"bf16", *_CP_HADAMARD_WIRE_CODECS, *_CP_WIRE_ALIASES}
+)
 _CP_SIM_WAIT_TIMEOUT_S = 5.0
 _CP_NUM_SLOTS = 2
 _CP_FLAG_BYTES = 256
@@ -764,9 +770,9 @@ def _validate_cp_reducer_options(
             f"expected one of {sorted(_CP_SUPPORTED_WIRE_CODECS)}"
         )
     norm_codec = _normalize_cp_wire_codec(wire_codec)
-    if norm_codec == "had_int6_pk" and (int(head_dim) % 64) != 0:
+    if norm_codec in _CP_HADAMARD_WIRE_CODECS and (int(head_dim) % 64) != 0:
         raise CpSoftmaxPlanError(
-            f"CP softmax had_int6_pk requires head_dim % 64 == 0, got {head_dim}"
+            f"CP softmax {norm_codec} requires head_dim % 64 == 0, got {head_dim}"
         )
     if (
         isinstance(min_compress_bytes, bool)
@@ -781,6 +787,7 @@ def _validate_cp_reducer_options(
 
 
 def _bind_cp_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
+    """Bind exclusively the unified ``sm120_tile_publish`` / ``sm120_tile_await_fold`` symbols."""
     c_vp = ctypes.c_void_p
     c_rc = ctypes.c_int
     lib.sm120_tile_publish.argtypes = [c_vp, c_vp]
@@ -788,6 +795,100 @@ def _bind_cp_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.sm120_tile_await_fold.argtypes = [c_vp, c_vp]
     lib.sm120_tile_await_fold.restype = c_rc
     return lib
+
+
+def build_cp_softmax_tile_descriptors(
+    *,
+    num_rows: int,
+    head_dim: int,
+    wire_codec: str,
+    push_o_ptr: int = 0,
+    push_lse_ptr: int = 0,
+    local_o_ptr: int = 0,
+    local_lse_ptr: int = 0,
+    out_o_ptr: int = 0,
+    out_lse_ptr: int = 0,
+    peer_o_dst_ptr: int = 0,
+    peer_lse_dst_ptr: int = 0,
+    local_o_src_ptr: int = 0,
+    local_lse_src_ptr: int = 0,
+    dev_seq_ptr: int = 0,
+    peer_flag_ptr: int = 0,
+    local_flag_ptr: int = 0,
+    vc_id: int = 0,
+    is_lse_base_on_e: bool = True,
+    skip_encode_fwht: bool = False,
+    skip_decode_fwht: bool = False,
+) -> tuple[Any, Any]:
+    """Build unified ``(Sm120TilePublishDesc, Sm120TileAwaitFoldDesc)`` for CP online-softmax.
+
+    Uses ``SM120_TILE_MONOID_C1_ONLINE_SOFTMAX``, ``SM120_TILE_CODEC_{HAD6_PK,HAD8,BF16}``,
+    ``SM120_TILE_FLAG_LSE_BASE_E``, and homomorphic ``SM120_TILE_FLAG_SKIP_FWHT``.
+    """
+    from .sm120_ep_ipc import (
+        SM120_TILE_CODEC_BF16,
+        SM120_TILE_CODEC_HAD6_PK,
+        SM120_TILE_CODEC_HAD8,
+        SM120_TILE_FLAG_LSE_BASE_E,
+        SM120_TILE_FLAG_SKIP_FWHT,
+        SM120_TILE_IDX_CONTIG,
+        SM120_TILE_MONOID_C1_ONLINE_SOFTMAX,
+        Sm120TileAwaitFoldDesc,
+        Sm120TilePublishDesc,
+    )
+
+    norm_codec = _normalize_cp_wire_codec(wire_codec)
+    if norm_codec not in ("bf16", "had_int6_pk", "had_int8"):
+        raise CpSoftmaxPlanError(
+            f"Unsupported CP softmax wire_codec={wire_codec!r}; "
+            f"expected one of {sorted(_CP_SUPPORTED_WIRE_CODECS)}"
+        )
+    if norm_codec == "had_int6_pk":
+        codec_id = SM120_TILE_CODEC_HAD6_PK
+    elif norm_codec == "had_int8":
+        codec_id = SM120_TILE_CODEC_HAD8
+    else:
+        codec_id = SM120_TILE_CODEC_BF16
+
+    is_had = norm_codec in _CP_HADAMARD_WIRE_CODECS
+    pub_flags = SM120_TILE_FLAG_SKIP_FWHT if (skip_encode_fwht and is_had) else 0
+    fold_flags = (SM120_TILE_FLAG_LSE_BASE_E if is_lse_base_on_e else 0) | (
+        SM120_TILE_FLAG_SKIP_FWHT if (skip_decode_fwht and is_had) else 0
+    )
+
+    pub = Sm120TilePublishDesc()
+    pub.src = ctypes.c_void_p(push_o_ptr if num_rows > 0 else 0)
+    pub.peer_dst = ctypes.c_void_p(peer_o_dst_ptr)
+    pub.num_rows = int(num_rows)
+    pub.row_elems = int(head_dim)
+    pub.wire_codec = codec_id
+    pub.index_mode = SM120_TILE_IDX_CONTIG
+    pub.num_aux = 1
+    pub.aux_src[0] = ctypes.c_void_p(push_lse_ptr if num_rows > 0 else 0)
+    pub.aux_peer_dst[0] = ctypes.c_void_p(peer_lse_dst_ptr)
+    pub.aux_row_bytes[0] = int(num_rows) * 4
+    pub.vc_id = int(vc_id)
+    pub.flags = int(pub_flags)
+    pub.dev_seq = ctypes.c_void_p(dev_seq_ptr)
+    pub.peer_flag = ctypes.c_void_p(peer_flag_ptr)
+
+    fold = Sm120TileAwaitFoldDesc()
+    fold.out = ctypes.c_void_p(out_o_ptr if num_rows > 0 else 0)
+    fold.local_src = ctypes.c_void_p(local_o_ptr if num_rows > 0 else 0)
+    fold.peer_src = ctypes.c_void_p(local_o_src_ptr)
+    fold.local_aux = ctypes.c_void_p(local_lse_ptr if num_rows > 0 else 0)
+    fold.peer_aux = ctypes.c_void_p(local_lse_src_ptr)
+    fold.out_aux = ctypes.c_void_p(out_lse_ptr)
+    fold.num_rows = int(num_rows)
+    fold.row_elems = int(head_dim)
+    fold.wire_codec = codec_id
+    fold.index_mode = SM120_TILE_IDX_CONTIG
+    fold.monoid_op = SM120_TILE_MONOID_C1_ONLINE_SOFTMAX
+    fold.flags = int(fold_flags)
+    fold.vc_id = int(vc_id)
+    fold.local_flag = ctypes.c_void_p(local_flag_ptr)
+    fold.dev_seq = ctypes.c_void_p(dev_seq_ptr)
+    return pub, fold
 
 
 def merge_lse_pair(
@@ -921,6 +1022,9 @@ class MeshIpcCpSoftmaxReducer:
         lib_path: str | Path | None = None,
         compiled_plan: CpSoftmaxCompiledPlan | None = None,
         vc_id: int = 0,
+        skip_fwht: bool = False,
+        skip_encode_fwht: bool | None = None,
+        skip_decode_fwht: bool | None = None,
         _cpu_sim_state: dict[str, Any] | None = None,
     ) -> None:
         norm_codec = _validate_cp_reducer_options(
@@ -941,6 +1045,8 @@ class MeshIpcCpSoftmaxReducer:
         self.min_compress_bytes = int(min_compress_bytes)
         self.bundle_digest = str(bundle_digest)
         self.vc_id = int(vc_id)
+        self.skip_encode_fwht = bool(skip_fwht if skip_encode_fwht is None else skip_encode_fwht)
+        self.skip_decode_fwht = bool(skip_fwht if skip_decode_fwht is None else skip_decode_fwht)
         self.compiled_plan = (
             compiled_plan
             if compiled_plan is not None
@@ -1060,6 +1166,10 @@ class MeshIpcCpSoftmaxReducer:
         wire_codec: str = "bf16",
         min_compress_bytes: int = DEFAULT_CP_MIN_COMPRESS_BYTES,
         bundle_digest: str = "",
+        vc_id: int = 0,
+        skip_fwht: bool = False,
+        skip_encode_fwht: bool | None = None,
+        skip_decode_fwht: bool | None = None,
     ) -> tuple[MeshIpcCpSoftmaxReducer, MeshIpcCpSoftmaxReducer]:
         """Construct a paired two-rank CPU-simulated CP=2 softmax reducer."""
         norm_codec = _validate_cp_reducer_options(
@@ -1094,6 +1204,10 @@ class MeshIpcCpSoftmaxReducer:
             min_compress_bytes=min_compress_bytes,
             bundle_digest=bundle_digest,
             compiled_plan=plan,
+            vc_id=vc_id,
+            skip_fwht=skip_fwht,
+            skip_encode_fwht=skip_encode_fwht,
+            skip_decode_fwht=skip_decode_fwht,
             _cpu_sim_state={
                 "rank": 0,
                 "local_arena": arena0,
@@ -1110,6 +1224,10 @@ class MeshIpcCpSoftmaxReducer:
             min_compress_bytes=min_compress_bytes,
             bundle_digest=bundle_digest,
             compiled_plan=plan,
+            vc_id=vc_id,
+            skip_fwht=skip_fwht,
+            skip_encode_fwht=skip_encode_fwht,
+            skip_decode_fwht=skip_decode_fwht,
             _cpu_sim_state={
                 "rank": 1,
                 "local_arena": arena1,
@@ -1128,15 +1246,64 @@ class MeshIpcCpSoftmaxReducer:
     ) -> str:
         bf16_bytes = num_rows * head_dim * 2
         if (
-            self.wire_codec == "had_int6_pk"
+            self.wire_codec in _CP_HADAMARD_WIRE_CODECS
             and dtype == torch.bfloat16
             and num_rows > 0
             and head_dim > 0
             and (head_dim % 64) == 0
             and bf16_bytes >= self.min_compress_bytes
         ):
-            return "had_int6_pk"
+            return self.wire_codec
         return "bf16"
+
+    def build_tile_descriptors(
+        self,
+        *,
+        num_rows: int,
+        head_dim: int,
+        codec: str | None = None,
+        slot_parity: int = 0,
+        push_o_ptr: int = 0,
+        push_lse_ptr: int = 0,
+        local_o_ptr: int = 0,
+        local_lse_ptr: int = 0,
+        out_o_ptr: int = 0,
+        out_lse_ptr: int = 0,
+        is_lse_base_on_e: bool = True,
+        skip_encode_fwht: bool | None = None,
+        skip_decode_fwht: bool | None = None,
+    ) -> tuple[Any, Any]:
+        """Construct unified ``(Sm120TilePublishDesc, Sm120TileAwaitFoldDesc)`` for this reducer."""
+        slot_off = (int(slot_parity) & 1) * self._layout.slot_stride_bytes
+        o_off = slot_off
+        lse_off = slot_off + self._layout.lse_slot_offset_in_slot
+        local_base = int(getattr(self, "_local_base_ptr", 0))
+        peer_base = int(getattr(self, "_peer_base_ptr", 0))
+        eff_codec = self.wire_codec if codec is None else codec
+        eff_skip_enc = self.skip_encode_fwht if skip_encode_fwht is None else bool(skip_encode_fwht)
+        eff_skip_dec = self.skip_decode_fwht if skip_decode_fwht is None else bool(skip_decode_fwht)
+        return build_cp_softmax_tile_descriptors(
+            num_rows=num_rows,
+            head_dim=head_dim,
+            wire_codec=eff_codec,
+            push_o_ptr=push_o_ptr,
+            push_lse_ptr=push_lse_ptr,
+            local_o_ptr=local_o_ptr,
+            local_lse_ptr=local_lse_ptr,
+            out_o_ptr=out_o_ptr,
+            out_lse_ptr=out_lse_ptr,
+            peer_o_dst_ptr=peer_base + o_off,
+            peer_lse_dst_ptr=peer_base + lse_off,
+            local_o_src_ptr=local_base + o_off,
+            local_lse_src_ptr=local_base + lse_off,
+            dev_seq_ptr=int(getattr(self, "_dev_seq_ptr", 0)),
+            peer_flag_ptr=int(getattr(self, "_peer_flag_ptr", 0)),
+            local_flag_ptr=int(getattr(self, "_local_flag_ptr", 0)),
+            vc_id=self.vc_id,
+            is_lse_base_on_e=is_lse_base_on_e,
+            skip_encode_fwht=eff_skip_enc,
+            skip_decode_fwht=eff_skip_dec,
+        )
 
     def _sim_barrier_exchange(self) -> None:
         assert self.ctrl_local is not None
@@ -1199,24 +1366,29 @@ class MeshIpcCpSoftmaxReducer:
         codec: str,
         return_lse: bool,
         is_lse_base_on_e: bool,
+        skip_encode_fwht: bool = False,
+        skip_decode_fwht: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         from .sm120_ep_ipc import (
             _wire_row_bytes,
             decode_combine_fwht64,
             encode_combine_fwht64,
+            fwht64_orthonormal,
         )
 
         num_rows = batch * h_out
         o_elem_bytes = local_o.element_size()
         o_raw_bytes = num_rows * head_dim * o_elem_bytes
+        is_had = codec in _CP_HADAMARD_WIRE_CODECS
         o_wire_bytes = (
-            num_rows * _wire_row_bytes(head_dim, "had_int6_pk")
-            if codec == "had_int6_pk"
+            num_rows * _wire_row_bytes(head_dim, codec)
+            if is_had
             else o_raw_bytes
         )
         lse_bytes = num_rows * 4
 
-        slot_off = self._slot_parity * self._layout.slot_stride_bytes
+        cur_parity = self._slot_parity
+        slot_off = cur_parity * self._layout.slot_stride_bytes
         self._slot_parity ^= 1
         o_off = slot_off
         lse_off = slot_off + self._layout.lse_slot_offset_in_slot
@@ -1228,10 +1400,13 @@ class MeshIpcCpSoftmaxReducer:
         if self._backend == "cpu_sim":
             assert self.symm_arena is not None and self.peer_arena is not None
             if num_rows > 0 and head_dim > 0:
-                if codec == "had_int6_pk":
-                    pkt = encode_combine_fwht64(
-                        push_o.reshape(num_rows, head_dim), "had_int6_pk"
-                    )
+                if is_had:
+                    enc_in = push_o.reshape(num_rows, head_dim)
+                    if skip_encode_fwht:
+                        # Input is already in FWHT-64 basis; pre-applying H cancels
+                        # encode_combine_fwht64's internal FWHT (H^2 = I) before quant.
+                        enc_in = fwht64_orthonormal(enc_in).to(push_o.dtype)
+                    pkt = encode_combine_fwht64(enc_in, codec)
                     self.peer_arena[o_off : o_off + int(pkt.numel())].copy_(pkt)
                 else:
                     self.peer_arena[o_off : o_off + o_raw_bytes].copy_(
@@ -1256,14 +1431,18 @@ class MeshIpcCpSoftmaxReducer:
                 .view(torch.float32)
                 .reshape((batch, h_out))
             )
-            if codec == "had_int6_pk":
-                peer_o = decode_combine_fwht64(
+            if is_had:
+                peer_o_2d = decode_combine_fwht64(
                     self.symm_arena[o_off : o_off + o_wire_bytes],
-                    "had_int6_pk",
+                    codec,
                     num_rows,
                     head_dim,
                     out_dtype=local_o.dtype,
-                ).reshape((batch, h_out, head_dim))
+                )
+                if skip_decode_fwht:
+                    # Keep peer payload in Hadamard domain for homomorphic C1 fold.
+                    peer_o_2d = fwht64_orthonormal(peer_o_2d).to(local_o.dtype)
+                peer_o = peer_o_2d.reshape((batch, h_out, head_dim))
             else:
                 peer_o = (
                     self.symm_arena[o_off : o_off + o_raw_bytes]
@@ -1285,16 +1464,7 @@ class MeshIpcCpSoftmaxReducer:
                 f"got {local_o.dtype}"
             )
         assert self._lib is not None
-        from .sm120_ep_ipc import (
-            SM120_TILE_CODEC_BF16,
-            SM120_TILE_CODEC_HAD6_PK,
-            SM120_TILE_CODEC_HAD8,
-            SM120_TILE_IDX_CONTIG,
-            SM120_TILE_MONOID_C1_ONLINE_SOFTMAX,
-            Sm120TileAwaitFoldDesc,
-            Sm120TilePublishDesc,
-            _check_cuda_rc,
-        )
+        from .sm120_ep_ipc import _check_cuda_rc
 
         stream = ctypes.c_void_p(
             int(torch.cuda.current_stream(self.device).cuda_stream)
@@ -1308,46 +1478,25 @@ class MeshIpcCpSoftmaxReducer:
             else None
         )
         out_lse_ptr = int(out_lse.data_ptr()) if out_lse is not None else 0
-        base_e_flag = 1 if is_lse_base_on_e else 0
-        codec_id = (
-            SM120_TILE_CODEC_HAD6_PK
-            if codec == "had_int6_pk"
-            else (SM120_TILE_CODEC_HAD8 if codec == "had_int8" else SM120_TILE_CODEC_BF16)
-        )
 
-        pub = Sm120TilePublishDesc()
-        pub.src = ctypes.c_void_p(int(push_o.data_ptr()) if num_rows > 0 else 0)
-        pub.peer_dst = ctypes.c_void_p(self._peer_base_ptr + o_off)
-        pub.num_rows = num_rows
-        pub.row_elems = head_dim
-        pub.wire_codec = codec_id
-        pub.index_mode = SM120_TILE_IDX_CONTIG
-        pub.num_aux = 1
-        pub.aux_src[0] = ctypes.c_void_p(int(push_lse.data_ptr()) if num_rows > 0 else 0)
-        pub.aux_peer_dst[0] = ctypes.c_void_p(self._peer_base_ptr + lse_off)
-        pub.aux_row_bytes[0] = num_rows * 4
-        pub.vc_id = self.vc_id
-        pub.dev_seq = ctypes.c_void_p(self._dev_seq_ptr)
-        pub.peer_flag = ctypes.c_void_p(self._peer_flag_ptr)
+        pub, fold = self.build_tile_descriptors(
+            num_rows=num_rows,
+            head_dim=head_dim,
+            codec=codec,
+            slot_parity=cur_parity,
+            push_o_ptr=int(push_o.data_ptr()) if num_rows > 0 else 0,
+            push_lse_ptr=int(push_lse.data_ptr()) if num_rows > 0 else 0,
+            local_o_ptr=int(local_o.data_ptr()) if num_rows > 0 else 0,
+            local_lse_ptr=int(local_lse.data_ptr()) if num_rows > 0 else 0,
+            out_o_ptr=int(out_o.data_ptr()) if num_rows > 0 else 0,
+            out_lse_ptr=out_lse_ptr,
+            is_lse_base_on_e=is_lse_base_on_e,
+            skip_encode_fwht=skip_encode_fwht,
+            skip_decode_fwht=skip_decode_fwht,
+        )
         rc = self._lib.sm120_tile_publish(ctypes.byref(pub), stream)
         _check_cuda_rc(rc, f"sm120_tile_publish(cp_softmax,{codec},vc={self.vc_id})")
 
-        fold = Sm120TileAwaitFoldDesc()
-        fold.out = ctypes.c_void_p(int(out_o.data_ptr()) if num_rows > 0 else 0)
-        fold.local_src = ctypes.c_void_p(int(local_o.data_ptr()) if num_rows > 0 else 0)
-        fold.peer_src = ctypes.c_void_p(self._local_base_ptr + o_off)
-        fold.local_aux = ctypes.c_void_p(int(local_lse.data_ptr()) if num_rows > 0 else 0)
-        fold.peer_aux = ctypes.c_void_p(self._local_base_ptr + lse_off)
-        fold.out_aux = ctypes.c_void_p(out_lse_ptr)
-        fold.num_rows = num_rows
-        fold.row_elems = head_dim
-        fold.wire_codec = codec_id
-        fold.index_mode = SM120_TILE_IDX_CONTIG
-        fold.monoid_op = SM120_TILE_MONOID_C1_ONLINE_SOFTMAX
-        fold.flags = base_e_flag
-        fold.vc_id = self.vc_id
-        fold.local_flag = ctypes.c_void_p(self._local_flag_ptr)
-        fold.dev_seq = ctypes.c_void_p(self._dev_seq_ptr)
         rc = self._lib.sm120_tile_await_fold(ctypes.byref(fold), stream)
         _check_cuda_rc(rc, f"sm120_tile_await_fold(cp_softmax,{codec},vc={self.vc_id})")
 
@@ -1364,6 +1513,8 @@ class MeshIpcCpSoftmaxReducer:
         reduce_scatter_heads: bool = False,
         return_lse: bool = False,
         is_lse_base_on_e: bool = True,
+        skip_encode_fwht: bool | None = None,
+        skip_decode_fwht: bool | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Exchange and merge CP=2 attention outputs ``[B, H, D]`` and LSE ``[B, H]``.
 
@@ -1373,6 +1524,8 @@ class MeshIpcCpSoftmaxReducer:
         batches with ``B > tile_batch`` transparently strip-mine along dim 0.
         """
         self._ensure_alive()
+        eff_skip_enc = self.skip_encode_fwht if skip_encode_fwht is None else bool(skip_encode_fwht)
+        eff_skip_dec = self.skip_decode_fwht if skip_decode_fwht is None else bool(skip_decode_fwht)
         if cp_attn_out.ndim != 3:
             raise CpSoftmaxPlanError(
                 f"cp_attn_out must be 3D [B, H, D], got {tuple(cp_attn_out.shape)}"
@@ -1424,6 +1577,8 @@ class MeshIpcCpSoftmaxReducer:
                 codec=codec,
                 return_lse=return_lse,
                 is_lse_base_on_e=is_lse_base_on_e,
+                skip_encode_fwht=eff_skip_enc,
+                skip_decode_fwht=eff_skip_dec,
             )
 
         if self._backend == "cuda" and torch.cuda.is_current_stream_capturing():
@@ -1471,6 +1626,8 @@ class MeshIpcCpSoftmaxReducer:
                 codec=codec,
                 return_lse=return_lse,
                 is_lse_base_on_e=is_lse_base_on_e,
+                skip_encode_fwht=eff_skip_enc,
+                skip_decode_fwht=eff_skip_dec,
             )
             total_wire_bytes += self.last_wire_bytes
             total_bf16_bytes += self.last_bf16_baseline_bytes
@@ -1510,6 +1667,10 @@ def build_cp_softmax_reducer(
     bundle_digest: str = "",
     device: torch.device | str | None = None,
     lib_path: str | Path | None = None,
+    vc_id: int = 0,
+    skip_fwht: bool = False,
+    skip_encode_fwht: bool | None = None,
+    skip_decode_fwht: bool | None = None,
 ) -> MeshIpcCpSoftmaxReducer:
     """Compiler entrypoint constructing a plan-attested ``MeshIpcCpSoftmaxReducer``.
 
@@ -1542,6 +1703,10 @@ def build_cp_softmax_reducer(
         device=device,
         lib_path=lib_path,
         compiled_plan=plan,
+        vc_id=vc_id,
+        skip_fwht=skip_fwht,
+        skip_encode_fwht=skip_encode_fwht,
+        skip_decode_fwht=skip_decode_fwht,
     )
 
 
@@ -1554,6 +1719,7 @@ __all__ = [
     "MeshIpcCpSoftmaxReducer",
     "build_cp_softmax_compiled_plan",
     "build_cp_softmax_reducer",
+    "build_cp_softmax_tile_descriptors",
     "compute_cp_chunk_partials",
     "cp_attention_reference_and_reduce",
     "hier_softmax_reduce_tree",

@@ -21,10 +21,24 @@ Pure PyTorch tensor operations only (zero ``numpy`` imports).
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import dataclass
-from typing import Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, Mapping, Sequence
 
 import torch
+
+from .bisim_rewrites import (
+    HadamardLayerDecision,
+    HadamardResidualIsland,
+    discover_hadamard_absorbable_layers,
+)
+from .codec_algebra import (
+    ATOM_WIRE_BF16,
+    CodecExpr,
+    OrthoWrap,
+    is_homomorphic_for_monoid,
+)
+from .codec_registry import EquivalenceWitness, RAD_FWHT64_BASIS
+from .tile_monoid_ir import TileTransferEdge
 
 try:
     from .eager_guard import allow_compiler_frontend as _allow_frontend
@@ -316,11 +330,195 @@ def pass_absorb_residual_fwht64(
     return out, report
 
 
+@dataclass(frozen=True)
+class HadamardIslandReport:
+    """End-to-end report from ``pass_optimize_hadamard_islands``."""
+
+    islands: tuple[HadamardResidualIsland, ...]
+    layer_decisions: tuple[HadamardLayerDecision, ...]
+    absorption_reports: tuple[OrthoAbsorptionReport, ...]
+    selected_layer_indices: tuple[int, ...]
+    selected_codec: str
+    baseline_cost_us: float
+    optimized_cost_us: float
+    estimated_latency_gain_us: float
+    rewritten_edge_ids: tuple[str, ...]
+    refused_edge_ids: tuple[str, ...]
+    refusal_reasons: tuple[tuple[str, str], ...]
+    witnesses: tuple[EquivalenceWitness, ...]
+
+
+def _match_edge_layer_index(
+    edge: TileTransferEdge,
+    layer_specs: Sequence[ResidualLayerOrthoSpec],
+) -> int | None:
+    candidates = sorted(
+        (
+            (idx, spec.layer_name)
+            for idx, spec in enumerate(layer_specs)
+            if spec.layer_name
+        ),
+        key=lambda kv: len(kv[1]),
+        reverse=True,
+    )
+    haystacks = (edge.edge_id, edge.hop_parent_id)
+    for idx, lname in candidates:
+        for h in haystacks:
+            if h and lname in h:
+                return idx
+    return None
+
+
+def pass_optimize_hadamard_islands(
+    weights: Mapping[str, torch.Tensor],
+    layer_specs: Sequence[ResidualLayerOrthoSpec],
+    tile_transfer_edges: Sequence[TileTransferEdge],
+    fabric_or_mesh: Any,
+    *,
+    codec_exprs: Mapping[str, CodecExpr] | None = None,
+    logical_bytes: float | None = None,
+    max_kl_budget: float | None = None,
+    embed_weight_key: str | None = None,
+    lm_head_weight_key: str | None = None,
+    final_norm_weight_key: str | None = None,
+) -> tuple[dict[str, torch.Tensor], tuple[TileTransferEdge, ...], HadamardIslandReport]:
+    """End-to-end Hadamard residual island discovery, weight absorption, and edge rewriting.
+
+    1. Calls ``bisim_rewrites.discover_hadamard_absorbable_layers(...)`` to discover
+       maximal contiguous Hadamard-invariant residual islands with strict fabric
+       latency wins under ``FabricCodecCostModel`` and ``max_kl_budget``.
+    2. Calls ``pass_absorb_residual_fwht64(...)`` to physically pre-rotate static
+       weights ``W_in' = (W_in * diag(gamma)) @ H^T`` and ``W_out' = H @ W_out``
+       for every selected island.
+    3. Rewrites every enclosed homomorphic ``TileTransferEdge`` (``c0_add``,
+       ``c1_online_softmax``, scalar-gain ``c2_affine_scan``) to set
+       ``skip_encode_fwht=True, skip_decode_fwht=True``, while **strictly refusing**
+       non-homomorphic edges (diagonal-gain ``c2_affine_scan``, ``c2_matrix_scan``,
+       ``c0_max``, ``c0_min``) via ``codec_algebra.is_homomorphic_for_monoid``.
+    """
+    if logical_bytes is None:
+        if tile_transfer_edges:
+            eff_logical_bytes = float(
+                max(max(1, int(e.num_rows) * int(e.row_elems) * 2) for e in tile_transfer_edges)
+            )
+        else:
+            eff_logical_bytes = 1024.0 * 1024.0
+    else:
+        eff_logical_bytes = float(logical_bytes)
+
+    discovery = discover_hadamard_absorbable_layers(
+        layer_specs,
+        fabric_or_mesh,
+        codec_exprs=codec_exprs,
+        logical_bytes=eff_logical_bytes,
+        max_kl_budget=max_kl_budget,
+    )
+
+    cur_weights: dict[str, torch.Tensor] = dict(weights)
+    absorption_reports: list[OrthoAbsorptionReport] = []
+    n_layers = len(layer_specs)
+
+    for island in discovery.islands:
+        island_specs = [layer_specs[i] for i in island.layer_indices]
+        isl_embed = embed_weight_key if (0 in island.layer_indices) else None
+        isl_lm = lm_head_weight_key if ((n_layers - 1) in island.layer_indices) else None
+        isl_final_norm = (
+            final_norm_weight_key if ((n_layers - 1) in island.layer_indices) else None
+        )
+        cur_weights, abs_report = pass_absorb_residual_fwht64(
+            cur_weights,
+            island_specs,
+            embed_weight_key=isl_embed,
+            lm_head_weight_key=isl_lm,
+            final_norm_weight_key=isl_final_norm,
+        )
+        absorption_reports.append(abs_report)
+
+    selected_layer_set = set(discovery.absorbable_layer_indices)
+    has_any_island = len(discovery.islands) > 0
+    ortho_probe = OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16)
+
+    rewritten_edges: list[TileTransferEdge] = []
+    rewritten_ids: list[str] = []
+    refused_ids: list[str] = []
+    refusal_reasons: list[tuple[str, str]] = []
+
+    for edge in tile_transfer_edges:
+        matched_idx = _match_edge_layer_index(edge, layer_specs)
+        enclosed = (
+            (matched_idx in selected_layer_set)
+            if matched_idx is not None
+            else has_any_island
+        )
+        if not enclosed:
+            rewritten_edges.append(edge)
+            continue
+
+        mk = str(edge.monoid_kind).strip().lower()
+        gain_mode = str(edge.scan_gain_mode).strip().lower()
+        block_scalar_gain = bool(edge.is_block_scalar_gain) and gain_mode not in (
+            "diag",
+            "diagonal",
+            "per_channel",
+            "vector",
+            "matrix_wy",
+            "matrix",
+        )
+        homomorphic = is_homomorphic_for_monoid(
+            ortho_probe, mk, block_scalar_gain=block_scalar_gain
+        )
+        if homomorphic:
+            rewritten_edges.append(
+                replace(
+                    edge,
+                    src_basis="had64",
+                    dst_basis="had64",
+                    skip_encode_fwht=True,
+                    skip_decode_fwht=True,
+                )
+            )
+            rewritten_ids.append(edge.edge_id)
+        else:
+            rewritten_edges.append(
+                replace(
+                    edge,
+                    dst_basis="identity",
+                    skip_encode_fwht=False,
+                    skip_decode_fwht=False,
+                )
+            )
+            refused_ids.append(edge.edge_id)
+            refusal_reasons.append(
+                (
+                    edge.edge_id,
+                    f"non_homomorphic:{mk}:block_scalar_gain={block_scalar_gain}:scan_gain_mode={gain_mode}",
+                )
+            )
+
+    report = HadamardIslandReport(
+        islands=discovery.islands,
+        layer_decisions=discovery.layer_decisions,
+        absorption_reports=tuple(absorption_reports),
+        selected_layer_indices=discovery.absorbable_layer_indices,
+        selected_codec=discovery.selected_codec,
+        baseline_cost_us=discovery.total_baseline_cost_us,
+        optimized_cost_us=discovery.total_optimized_cost_us,
+        estimated_latency_gain_us=discovery.total_latency_gain_us,
+        rewritten_edge_ids=tuple(rewritten_ids),
+        refused_edge_ids=tuple(refused_ids),
+        refusal_reasons=tuple(refusal_reasons),
+        witnesses=discovery.witnesses,
+    )
+    return cur_weights, tuple(rewritten_edges), report
+
+
 __all__ = [
+    "HadamardIslandReport",
     "OrthoAbsorptionReport",
     "ResidualLayerOrthoSpec",
     "absorb_fwht64_into_linear_weight",
     "fwht64_blocks",
     "pass_absorb_residual_fwht64",
+    "pass_optimize_hadamard_islands",
     "rotate_bias_fwht64",
 ]

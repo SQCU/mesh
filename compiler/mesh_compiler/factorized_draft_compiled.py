@@ -26,17 +26,20 @@ Key guarantees:
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 import platform
 from typing import Any, Callable
 
-import numpy as np
 import torch
+import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .adjoint_tape import _AdjointTape
+from . import adjoint_tape as _adjoint_tape
+from .adjoint_tape import _AdjointTape, build_adjoint_fx_graph
+from .eager_guard import allow_compiler_frontend as _allow_frontend
 from .fx_metal import CompiledFXMetal, compile_fx_to_metal
 from .numerics_ir import (
     MG_DRAFT_MASK_BLOCK_RECURRENT,
@@ -168,8 +171,199 @@ class _FactorizedDraftLayer(nn.Module):
         _reg_trainable("w_down", (d, inter))
 
 
+class _DraftMlpResidualFwd(nn.Module):
+    """Stateless single-layer RMSNorm + SwiGLU + Linear residual forward for auto-adjoint tracing."""
+
+    def __init__(self, eps: float) -> None:
+        super().__init__()
+        self.eps = float(eps)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        mlp_norm_w: torch.Tensor,
+        w_gate: torch.Tensor,
+        w_up: torch.Tensor,
+        w_down: torch.Tensor,
+    ) -> torch.Tensor:
+        m_norm = _adjoint_tape.rms_norm(x, mlp_norm_w, self.eps)
+        gate = F.linear(m_norm, w_gate)
+        up = F.linear(m_norm, w_up)
+        mid = _adjoint_tape.swiglu(gate, up)
+        return x + F.linear(mid, w_down)
+
+
+class _DraftFinalNormFwd(nn.Module):
+    """Stateless RMSNorm forward for auto-adjoint tracing."""
+
+    def __init__(self, eps: float) -> None:
+        super().__init__()
+        self.eps = float(eps)
+
+    def forward(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        return _adjoint_tape.rms_norm(x, weight, self.eps)
+
+
+class _FactorizedDraftResidualBlock(nn.Module):
+    """Pure-forward residual / RMSNorm / Linear / SwiGLU / optional FWHT-64 layer."""
+
+    def __init__(
+        self,
+        cfg: FactorizedDraftConfig,
+        *,
+        use_fwht64: bool = False,
+        dtype: torch.dtype = torch.float32,
+        device: torch.device | str | None = None,
+    ) -> None:
+        super().__init__()
+        d = cfg.hidden_size
+        q_dim = cfg.num_heads * cfg.head_dim
+        inter = cfg.intermediate_size
+        self.eps = float(cfg.rms_norm_eps)
+        self.use_fwht64 = bool(use_fwht64)
+
+        kw: dict[str, Any] = {"dtype": dtype}
+        if device is not None:
+            kw["device"] = device
+
+        self.attn_norm_w = nn.Parameter(torch.ones(d, **kw))
+        self.wq = nn.Parameter(torch.empty((q_dim, d), **kw))
+        self.wo = nn.Parameter(torch.empty((d, q_dim), **kw))
+        self.mlp_norm_w = nn.Parameter(torch.ones(d, **kw))
+        self.w_gate = nn.Parameter(torch.empty((inter, d), **kw))
+        self.w_up = nn.Parameter(torch.empty((inter, d), **kw))
+        self.w_down = nn.Parameter(torch.empty((d, inter), **kw))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h_norm = _adjoint_tape.rms_norm(x, self.attn_norm_w, self.eps)
+        q = F.linear(h_norm, self.wq)
+        attn_proj = F.linear(q, self.wo)
+        x_post_attn = x + attn_proj
+
+        m_norm = _adjoint_tape.rms_norm(x_post_attn, self.mlp_norm_w, self.eps)
+        gate = F.linear(m_norm, self.w_gate)
+        up = F.linear(m_norm, self.w_up)
+        mid = _adjoint_tape.swiglu(gate, up)
+        mlp_out = F.linear(mid, self.w_down)
+        if self.use_fwht64:
+            mlp_out = _adjoint_tape.fwht64(mlp_out)
+        return x_post_attn + mlp_out
+
+
+class FactorizedDraftResidualForward(nn.Module):
+    """Forward-only residual/RMSNorm/SwiGLU/Linear/FWHT stack for ``build_adjoint_fx_graph``."""
+
+    def __init__(
+        self,
+        cfg: FactorizedDraftConfig,
+        *,
+        use_fwht64: bool | None = None,
+        dtype: torch.dtype = torch.float32,
+        device: torch.device | str | None = None,
+        seed: int = 1234,
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        eff_fwht = (cfg.hidden_size % 64 == 0) if use_fwht64 is None else bool(use_fwht64)
+        if eff_fwht and (cfg.hidden_size % 64) != 0:
+            raise ValueError(
+                f"use_fwht64=True requires hidden_size divisible by 64, got {cfg.hidden_size}"
+            )
+        self.use_fwht64 = eff_fwht
+        self.eps = float(cfg.rms_norm_eps)
+
+        kw: dict[str, Any] = {"dtype": dtype}
+        if device is not None:
+            kw["device"] = device
+
+        self.layers = nn.ModuleList(
+            _FactorizedDraftResidualBlock(
+                cfg,
+                use_fwht64=eff_fwht,
+                dtype=dtype,
+                device=device,
+            )
+            for _ in range(cfg.num_layers)
+        )
+        self.final_norm_w = nn.Parameter(torch.ones(cfg.hidden_size, **kw))
+
+        # Deterministically populate non-meta parameters without eager compute ops.
+        if self.final_norm_w.device.type != "meta":
+            with _allow_frontend("factorized_draft.init_auto_adjoint_params"), torch.no_grad():
+                gen = torch.Generator(device="cpu")
+                gen.manual_seed(int(seed))
+                for name, p in self.named_parameters():
+                    if name.endswith("_norm_w"):
+                        vals = torch.empty(p.shape, dtype=torch.float32).uniform_(
+                            0.85, 1.15, generator=gen
+                        )
+                    else:
+                        fan_in = int(p.shape[-1]) if p.ndim >= 2 else 1
+                        std = min(0.08, 0.5 / math.sqrt(max(fan_in, 1)))
+                        vals = torch.randn(p.shape, dtype=torch.float32, generator=gen) * std
+                    p.copy_(vals.to(device=p.device, dtype=p.dtype))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = x
+        for layer in self.layers:
+            h = layer(h)
+        return _adjoint_tape.rms_norm(h, self.final_norm_w, self.eps)
+
+
+def build_factorized_draft_auto_adjoint_graph(
+    cfg_or_mod: FactorizedDraftConfig | FactorizedDraftFwdBwdStep,
+    *,
+    use_fwht64: bool | None = None,
+    dtype: torch.dtype = torch.float32,
+    device: torch.device | str | None = None,
+    seed: int = 1234,
+    placement_map: Mapping[str, Any] | None = None,
+    codec_map: Mapping[str, Any] | None = None,
+    custom_vjps: Mapping[str, Any] | None = None,
+) -> fx.GraphModule:
+    """Trace forward residual/RMSNorm/SwiGLU/Linear/FWHT blocks and auto-generate joint fwd+bwd FX graph.
+
+    Uses ``adjoint_tape.build_adjoint_fx_graph`` with zero hand-coded reverse-mode
+    mirror for the traced blocks. Passes cleanly under ``EagerPyTorchGuardMode`` and
+    ``meta`` tracing.
+    """
+    src_mod: FactorizedDraftFwdBwdStep | None = None
+    if isinstance(cfg_or_mod, FactorizedDraftFwdBwdStep):
+        src_mod = cfg_or_mod
+        cfg = cfg_or_mod.cfg
+    else:
+        cfg = cfg_or_mod
+
+    fwd_mod = FactorizedDraftResidualForward(
+        cfg,
+        use_fwht64=use_fwht64,
+        dtype=dtype,
+        device=device,
+        seed=seed,
+    )
+    if src_mod is not None and fwd_mod.final_norm_w.device.type != "meta":
+        with _allow_frontend("factorized_draft.copy_weights_to_auto_adjoint"), torch.no_grad():
+            for dst_l, src_l in zip(fwd_mod.layers, src_mod.layers):
+                for attr in ("attn_norm_w", "wq", "wo", "mlp_norm_w", "w_gate", "w_up", "w_down"):
+                    src_t = getattr(src_l, attr)
+                    if src_t.device.type != "meta":
+                        getattr(dst_l, attr).copy_(src_t.to(device=fwd_mod.final_norm_w.device, dtype=dtype))
+            if src_mod.final_norm_w.device.type != "meta":
+                fwd_mod.final_norm_w.copy_(
+                    src_mod.final_norm_w.to(device=fwd_mod.final_norm_w.device, dtype=dtype)
+                )
+
+    fwd_gm = fx.symbolic_trace(fwd_mod)
+    return build_adjoint_fx_graph(
+        fwd_gm,
+        placement_map=placement_map,
+        codec_map=codec_map,
+        custom_vjps=custom_vjps,
+    )
+
+
 class FactorizedDraftFwdBwdStep(nn.Module):
-    """Exportable fixed-shape factorized draft forward (+ optional `_AdjointTape` bwd & fused AdamW)."""
+    """Exportable fixed-shape factorized draft forward (+ optional `_AdjointTape` / auto-adjoint bwd & fused AdamW)."""
 
     def __init__(
         self,
@@ -177,6 +371,7 @@ class FactorizedDraftFwdBwdStep(nn.Module):
         *,
         compile_bwd: bool = True,
         include_optimizer_step: bool = False,
+        use_auto_adjoint: bool = False,
         opt_beta1: float = 0.9,
         opt_beta2: float = 0.95,
         opt_eps: float = 1e-8,
@@ -188,6 +383,7 @@ class FactorizedDraftFwdBwdStep(nn.Module):
         self.cfg = cfg
         self.compile_bwd = bool(compile_bwd)
         self.include_optimizer_step = bool(include_optimizer_step)
+        self.use_auto_adjoint = bool(use_auto_adjoint)
         self.opt_beta1 = float(opt_beta1)
         self.opt_beta2 = float(opt_beta2)
         self.opt_eps = float(opt_eps)
@@ -238,6 +434,66 @@ class FactorizedDraftFwdBwdStep(nn.Module):
             self.register_buffer("opt_scalars", torch.zeros(4, dtype=torch.float32))
         else:
             self.opt_scalars = None
+
+        if self.use_auto_adjoint:
+            self._auto_mlp_joint_gm: fx.GraphModule | None = build_adjoint_fx_graph(
+                fx.symbolic_trace(_DraftMlpResidualFwd(cfg.rms_norm_eps))
+            )
+            self._auto_final_norm_joint_gm: fx.GraphModule | None = build_adjoint_fx_graph(
+                fx.symbolic_trace(_DraftFinalNormFwd(cfg.rms_norm_eps))
+            )
+        else:
+            self._auto_mlp_joint_gm = None
+            self._auto_final_norm_joint_gm = None
+
+    def build_auto_adjoint_graph(
+        self,
+        *,
+        use_fwht64: bool | None = None,
+        dtype: torch.dtype = torch.float32,
+        device: torch.device | str | None = None,
+        seed: int = 1234,
+        placement_map: Mapping[str, Any] | None = None,
+        codec_map: Mapping[str, Any] | None = None,
+        custom_vjps: Mapping[str, Any] | None = None,
+    ) -> fx.GraphModule:
+        """Build an auto-generated joint fwd+bwd ``torch.fx.GraphModule`` for this module's residual stack."""
+        return build_factorized_draft_auto_adjoint_graph(
+            self,
+            use_fwht64=use_fwht64,
+            dtype=dtype,
+            device=device,
+            seed=seed,
+            placement_map=placement_map,
+            codec_map=codec_map,
+            custom_vjps=custom_vjps,
+        )
+
+    def _apply_precomputed_dw_and_step(
+        self,
+        param: torch.Tensor,
+        dw: torch.Tensor,
+        m_buf: torch.Tensor | None,
+        v_buf: torch.Tensor | None,
+        weight_grads: list[torch.Tensor],
+    ) -> None:
+        if not (self.cfg.compute_weight_grads or self.include_optimizer_step):
+            return
+        if self.cfg.compute_weight_grads:
+            weight_grads.append(dw)
+        if self.include_optimizer_step:
+            assert m_buf is not None and v_buf is not None and self.opt_scalars is not None
+            torch.ops.mesh.opt_adamw_step(
+                param,
+                dw,
+                m_buf,
+                v_buf,
+                self.opt_scalars,
+                self.opt_beta1,
+                self.opt_beta2,
+                self.opt_eps,
+                self.opt_weight_decay,
+            )
 
     def _maybe_dw_and_step(
         self,
@@ -392,9 +648,15 @@ class FactorizedDraftFwdBwdStep(nn.Module):
         if not self.compile_bwd:
             return (tok_ce, h_final)
 
-        # ---- Exact Reverse-Mode Adjoint Pass (_AdjointTape) ----
+        # ---- Exact Reverse-Mode Adjoint Pass (_AdjointTape / auto-adjoint FX) ----
         tape = _AdjointTape()
-        d_x = torch.ops.mesh.rms_norm_bwd(d_h_final, x_pre_final, self.final_norm_w, eps)
+        if self.use_auto_adjoint and self._auto_final_norm_joint_gm is not None:
+            _, fn_grads = self._auto_final_norm_joint_gm(
+                x_pre_final, self.final_norm_w, d_h_final
+            )
+            d_x = fn_grads[0]
+        else:
+            d_x = torch.ops.mesh.rms_norm_bwd(d_h_final, x_pre_final, self.final_norm_w, eps)
         tape.add(x_pre_final, d_x)
 
         weight_grads: list[torch.Tensor] = []
@@ -432,18 +694,32 @@ class FactorizedDraftFwdBwdStep(nn.Module):
             lc = layer_caches[lid]
             d_layer_out = tape.pop(lc["x_post_attn"] if lid == -1 else (layer_caches[lid + 1]["x_in"] if lid + 1 < cfg.num_layers else (markov_cache["x_pre_markov"] if markov_cache is not None else x_pre_final)))
 
-            # MLP backward
-            d_mid = torch.ops.mesh.linear_dx(d_layer_out, layer.w_down)
-            d_up = d_mid * lc["silu_g"]
-            d_silu_g = d_mid * lc["up"]
-            sig_g = lc["sig_g"]
-            d_gate = d_silu_g * (sig_g * (1.0 + lc["gate"] * (1.0 - sig_g)))
-            d_m_norm = torch.ops.mesh.linear_dx(d_gate, layer.w_gate) + torch.ops.mesh.linear_dx(d_up, layer.w_up)
-            d_x_post_attn = d_layer_out + torch.ops.mesh.rms_norm_bwd(d_m_norm, lc["x_post_attn"], layer.mlp_norm_w, eps)
+            # MLP backward (auto-generated via adjoint_tape.build_adjoint_fx_graph when enabled)
+            if self.use_auto_adjoint and self._auto_mlp_joint_gm is not None:
+                _, mlp_grads = self._auto_mlp_joint_gm(
+                    lc["x_post_attn"],
+                    layer.mlp_norm_w,
+                    layer.w_gate,
+                    layer.w_up,
+                    layer.w_down,
+                    d_layer_out,
+                )
+                d_x_post_attn = mlp_grads[0]
+                self._apply_precomputed_dw_and_step(layer.w_down, mlp_grads[4], layer.w_down_m, layer.w_down_v, weight_grads)
+                self._apply_precomputed_dw_and_step(layer.w_gate, mlp_grads[2], layer.w_gate_m, layer.w_gate_v, weight_grads)
+                self._apply_precomputed_dw_and_step(layer.w_up, mlp_grads[3], layer.w_up_m, layer.w_up_v, weight_grads)
+            else:
+                d_mid = torch.ops.mesh.linear_dx(d_layer_out, layer.w_down)
+                d_up = d_mid * lc["silu_g"]
+                d_silu_g = d_mid * lc["up"]
+                sig_g = lc["sig_g"]
+                d_gate = d_silu_g * (sig_g * (1.0 + lc["gate"] * (1.0 - sig_g)))
+                d_m_norm = torch.ops.mesh.linear_dx(d_gate, layer.w_gate) + torch.ops.mesh.linear_dx(d_up, layer.w_up)
+                d_x_post_attn = d_layer_out + torch.ops.mesh.rms_norm_bwd(d_m_norm, lc["x_post_attn"], layer.mlp_norm_w, eps)
 
-            self._maybe_dw_and_step(layer.w_down, d_layer_out, lc["mid"], layer.w_down_m, layer.w_down_v, weight_grads)
-            self._maybe_dw_and_step(layer.w_gate, d_gate, lc["m_norm"], layer.w_gate_m, layer.w_gate_v, weight_grads)
-            self._maybe_dw_and_step(layer.w_up, d_up, lc["m_norm"], layer.w_up_m, layer.w_up_v, weight_grads)
+                self._maybe_dw_and_step(layer.w_down, d_layer_out, lc["mid"], layer.w_down_m, layer.w_down_v, weight_grads)
+                self._maybe_dw_and_step(layer.w_gate, d_gate, lc["m_norm"], layer.w_gate_m, layer.w_gate_v, weight_grads)
+                self._maybe_dw_and_step(layer.w_up, d_up, lc["m_norm"], layer.w_up_m, layer.w_up_v, weight_grads)
 
             # Attention backward
             d_attn_flat = torch.ops.mesh.linear_dx(d_x_post_attn, layer.wo)
@@ -592,25 +868,29 @@ def make_numpy_weight_loader(
     *,
     seed: int = 1234,
     scale: float = 0.04,
-) -> tuple[Callable[[str], torch.Tensor], dict[str, np.ndarray]]:
-    """Create a deterministic zero-eager-PyTorch weight loader backed by pure NumPy FP32->BF16 arrays."""
-    rng = np.random.default_rng(seed)
-    weights_f64: dict[str, np.ndarray] = {}
+) -> tuple[Callable[[str], torch.Tensor], dict[str, torch.Tensor]]:
+    """Create a deterministic CPU weight loader backed by pure PyTorch FP32->BF16 tensors (zero NumPy)."""
+    weights_f64: dict[str, torch.Tensor] = {}
     weights_pt: dict[str, torch.Tensor] = {}
-    for name, param in mod.state_dict().items():
-        shape = tuple(int(s) for s in param.shape)
-        if _is_optimizer_state_key(name):
-            weights_pt[name] = torch.from_numpy(np.zeros(shape, dtype=np.float32)).contiguous()
-            continue
-        if name.endswith("_norm_w"):
-            arr = rng.uniform(0.85, 1.15, size=shape).astype(np.float32)
-        else:
-            fan_in = shape[-1] if len(shape) >= 2 else 1
-            std = min(scale, 0.5 / math.sqrt(max(fan_in, 1)))
-            arr = (rng.standard_normal(shape) * std).astype(np.float32)
-        t_bf16 = torch.from_numpy(arr).to(torch.bfloat16).contiguous()
-        weights_pt[name] = t_bf16
-        weights_f64[name] = t_bf16.to(torch.float32).numpy().astype(np.float64)
+    with _allow_frontend("factorized_draft.weight_loader"):
+        gen = torch.Generator(device="cpu")
+        gen.manual_seed(int(seed))
+        for name, param in mod.state_dict().items():
+            shape = tuple(int(s) for s in param.shape)
+            if _is_optimizer_state_key(name):
+                weights_pt[name] = torch.zeros(shape, dtype=torch.float32).contiguous()
+                continue
+            if name.endswith("_norm_w"):
+                t_f32 = torch.empty(shape, dtype=torch.float32).uniform_(
+                    0.85, 1.15, generator=gen
+                )
+            else:
+                fan_in = shape[-1] if len(shape) >= 2 else 1
+                std = min(scale, 0.5 / math.sqrt(max(fan_in, 1)))
+                t_f32 = torch.randn(shape, dtype=torch.float32, generator=gen) * std
+            t_bf16 = t_f32.to(torch.bfloat16).contiguous()
+            weights_pt[name] = t_bf16
+            weights_f64[name] = t_bf16.to(torch.float64).contiguous()
 
     def _loader(name: str) -> torch.Tensor:
         return weights_pt[name]
@@ -625,7 +905,7 @@ class CompiledFactorizedDraft:
     cfg: FactorizedDraftConfig
     graph: CompiledFXMetal
     compile_bwd: bool
-    weight_arrays_f64: dict[str, np.ndarray] | None = None
+    weight_arrays_f64: dict[str, Any] | None = None
     include_optimizer_step: bool = False
     opt_beta1: float = 0.9
     opt_beta2: float = 0.95
@@ -635,9 +915,9 @@ class CompiledFactorizedDraft:
     last_wall_ms: float = 0.0
 
     def __post_init__(self) -> None:
-        self._tok_ce_np: np.ndarray = self.graph.output_views()[0].numpy()
-        self._opt_scalars_np: np.ndarray | None = (
-            self.graph.state_view("opt_scalars").numpy() if self.include_optimizer_step else None
+        self._tok_ce_view: torch.Tensor = self.graph.output_views()[0]
+        self._opt_scalars_view: torch.Tensor | None = (
+            self.graph.state_view("opt_scalars") if self.include_optimizer_step else None
         )
 
     @property
@@ -713,7 +993,7 @@ class CompiledFactorizedDraft:
         grad_scale: float = 1.0,
     ) -> float:
         """Execute ONE single-MTLCommandBuffer Fwd + Bwd + Linear_dW + AdamW step (zero eager PyTorch)."""
-        if not self.include_optimizer_step or self._opt_scalars_np is None:
+        if not self.include_optimizer_step or self._opt_scalars_view is None:
             raise RuntimeError(
                 "train_step() requires compiling with include_optimizer_step=True"
             )
@@ -733,7 +1013,7 @@ class CompiledFactorizedDraft:
         step = max(1, int(step_idx))
         b1 = float(beta1)
         b2 = float(beta2)
-        sc = self._opt_scalars_np
+        sc = self._opt_scalars_view
         sc[0] = float(lr)
         sc[1] = 1.0 / max(1.0 - (b1 ** step), 1e-12)
         sc[2] = 1.0 / max(1.0 - (b2 ** step), 1e-12)
@@ -742,7 +1022,7 @@ class CompiledFactorizedDraft:
         ms, wall_ms, _ = self.graph.run(1)
         self.last_step_ms = float(ms)
         self.last_wall_ms = float(wall_ms)
-        return float(np.sum(self._tok_ce_np))
+        return float(self._tok_ce_view.sum().item())
 
     def run_step(
         self,
@@ -809,6 +1089,7 @@ def compile_factorized_draft_metal(
     *,
     compile_bwd: bool = True,
     include_optimizer_step: bool = False,
+    use_auto_adjoint: bool = False,
     opt_beta1: float = 0.9,
     opt_beta2: float = 0.95,
     opt_eps: float = 1e-8,
@@ -824,6 +1105,7 @@ def compile_factorized_draft_metal(
             cfg,
             compile_bwd=compile_bwd,
             include_optimizer_step=include_optimizer_step,
+            use_auto_adjoint=use_auto_adjoint,
             opt_beta1=opt_beta1,
             opt_beta2=opt_beta2,
             opt_eps=opt_eps,
@@ -831,7 +1113,7 @@ def compile_factorized_draft_metal(
         )
     ep = torch.export.export(mod, _sample_meta_inputs(cfg, dev="meta"))
 
-    weights_f64: dict[str, np.ndarray] | None = None
+    weights_f64: dict[str, Any] | None = None
     eff_loader = weight_loader
     if eff_loader is None:
         eff_loader, weights_f64 = make_numpy_weight_loader(mod, seed=seed)
@@ -844,7 +1126,7 @@ def compile_factorized_draft_metal(
                 try:
                     return user_loader(name)
                 except KeyError:
-                    return torch.from_numpy(np.zeros(sd_shapes[name], dtype=np.float32)).contiguous()
+                    return torch.zeros(sd_shapes[name], dtype=torch.float32).contiguous()
             return user_loader(name)
 
         eff_loader = _opt_wrapped_loader
@@ -877,6 +1159,7 @@ def compile_factorized_draft(
     backend: str = "auto",
     compile_bwd: bool = True,
     include_optimizer_step: bool = False,
+    use_auto_adjoint: bool = False,
     opt_beta1: float = 0.9,
     opt_beta2: float = 0.95,
     opt_eps: float = 1e-8,
@@ -902,6 +1185,7 @@ def compile_factorized_draft(
             cfg,
             compile_bwd=compile_bwd,
             include_optimizer_step=include_optimizer_step,
+            use_auto_adjoint=use_auto_adjoint,
             opt_beta1=opt_beta1,
             opt_beta2=opt_beta2,
             opt_eps=opt_eps,
@@ -918,6 +1202,7 @@ def compile_factorized_draft(
                 cfg,
                 compile_bwd=compile_bwd,
                 include_optimizer_step=include_optimizer_step,
+                use_auto_adjoint=use_auto_adjoint,
                 opt_beta1=opt_beta1,
                 opt_beta2=opt_beta2,
                 opt_eps=opt_eps,

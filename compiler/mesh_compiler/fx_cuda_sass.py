@@ -442,6 +442,719 @@ def build_sm120_stream_join_op(lane_mask: int = 0x7F) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True)
+class Sm120FlowGraphPlan:
+    """SM120 multi-stream CUDA-Graph op plan lowered from a coflow or fabric systolic schedule."""
+
+    ops: tuple[dict[str, Any], ...]
+    arena_plan: Any  # WaveArenaPlan
+    slab_lifetimes: tuple[Any, ...]  # tuple[WaveSlabLifetime, ...]
+    op_wave_ids: tuple[int, ...]
+    op_lanes: tuple[int, ...]
+    op_slab_indices: tuple[int, ...]
+    num_waves: int
+    num_intra_ops: int
+    num_nic_ops: int
+    num_stream_joins: int
+    used_aux_lanes: tuple[int, ...]
+    join_masks: tuple[int, ...]
+    slab_safety_verified: bool
+
+
+@dataclass(frozen=True)
+class _FlowTransferUnit:
+    unit_id: str
+    edge_id: str
+    chunk_id: int
+    slab_id: str
+    wave: int
+    tier: int
+    is_nic: bool
+    rail_idx: int
+    num_rows: int
+    row_elems: int
+    aux_bytes_per_row: int
+    wire_bytes: int
+    wire_codec: int
+    src_index_mode: int
+    dst_index_mode: int
+    monoid_op: int
+    vc_id: int
+    pub_tile_flags: int
+    await_tile_flags: int
+    peer_mask: int
+    dep_unit_ids: tuple[str, ...]
+    src_index_buf: str = ""
+    dst_index_buf: str = ""
+
+
+def _map_wire_codec_to_sm120(codec_name: str) -> int:
+    name = str(codec_name).lower()
+    if name == "raw_u8":
+        return SM120_TILE_CODEC_RAW_U8
+    if name in ("had8", "had8_gather"):
+        return SM120_TILE_CODEC_HAD8
+    if name == "had6_pk":
+        return SM120_TILE_CODEC_HAD6_PK
+    return SM120_TILE_CODEC_BF16
+
+
+def _map_index_kind_to_sm120(kind_val: str) -> int:
+    kv = str(kind_val).lower()
+    if kv == "gather":
+        return SM120_TILE_IDX_GATHER
+    if kv == "scatter":
+        return SM120_TILE_IDX_SCATTER
+    return SM120_TILE_IDX_CONTIG
+
+
+def _map_monoid_kind_to_sm120(monoid_kind: str) -> int:
+    mk = str(monoid_kind).lower()
+    if mk in ("c0_add", "c0_sum", "sum", "add"):
+        return SM120_TILE_MONOID_C0_ADD
+    if mk in ("c1_online_softmax", "online_softmax"):
+        return SM120_TILE_MONOID_C1_ONLINE_SOFTMAX
+    if mk in ("c2_affine_scan", "affine_scan", "c2_matrix_scan", "matrix_scan"):
+        return SM120_TILE_MONOID_C2_AFFINE_SCAN
+    if mk in ("c0_max", "max"):
+        return SM120_TILE_MONOID_C0_MAX
+    if mk in ("c0_min", "min"):
+        return SM120_TILE_MONOID_C0_MIN
+    if mk in ("welford", "c1_welford"):
+        return SM120_TILE_MONOID_C1_WELFORD
+    if mk in ("online_lse", "c1_online_lse"):
+        return SM120_TILE_MONOID_C1_ONLINE_LSE
+    return SM120_TILE_MONOID_OVERWRITE
+
+
+def _edge_is_nic_tier(edge: Any, link: Any | None) -> bool:
+    from .tile_monoid_ir import TransferMechanism
+
+    if int(edge.src.node_id) != int(edge.dst.node_id):
+        return True
+    mech = getattr(edge, "transfer_mechanism", None)
+    if mech in (
+        TransferMechanism.HOST_PINNED_SOCKET_RAIL,
+        TransferMechanism.RDMA_WRITE_IMM,
+        TransferMechanism.TB5_MESH0_RDMA_WRITE,
+    ):
+        return True
+    if link is not None:
+        if not link.is_intra_node:
+            return True
+        if str(link.transport).lower() in ("tb_ip_rail", "eth_rail", "roce_rdma", "tb5_rdma"):
+            return True
+    return False
+
+
+def _edge_peer_mask(edge: Any) -> int:
+    if int(edge.src.node_id) != int(edge.dst.node_id):
+        return (1 << (int(edge.src.node_id) & 31)) | (1 << (int(edge.dst.node_id) & 31))
+    if int(edge.src.device_id) != int(edge.dst.device_id):
+        return (1 << (int(edge.src.device_id) & 31)) | (1 << (int(edge.dst.device_id) & 31))
+    return 0
+
+
+def _normalize_flow_schedule_units(schedule: Any) -> list[_FlowTransferUnit]:
+    """Normalize any tile_monoid_ir transfer/coflow schedule into wave-ordered transfer units."""
+    from .algebra import ALG_C2_INTERVAL
+    from .tile_monoid_ir import (
+        CoflowSchedulePlan,
+        ConcurrentTileTransferSchedule,
+        FabricTileTransferSchedule,
+        TileTransferGraph,
+    )
+
+    if isinstance(schedule, (FabricTileTransferSchedule, ConcurrentTileTransferSchedule)):
+        pub_ops = [op for op in schedule.ops if op.kind == "tile_publish"]
+        if not pub_ops:
+            return []
+
+        fabric = schedule.fabric if isinstance(schedule, FabricTileTransferSchedule) else None
+        fixed_link = schedule.link if isinstance(schedule, ConcurrentTileTransferSchedule) else None
+
+        by_edge_chunks: dict[str, list[int]] = {}
+        edge_map: dict[str, Any] = {}
+        tok_map: dict[tuple[str, int], Any] = {}
+        for op in pub_ops:
+            eid = op.edge.edge_id
+            cid = int(op.token.chunk_id)
+            by_edge_chunks.setdefault(eid, []).append(cid)
+            edge_map[eid] = op.edge
+            tok_map[(eid, cid)] = op.token
+
+        unit_wave: dict[tuple[str, int], int] = {}
+
+        def _compute_wave(eid: str, cid: int, visiting: set[tuple[str, int]]) -> int:
+            key = (eid, cid)
+            if key in unit_wave:
+                return unit_wave[key]
+            if key in visiting:
+                return max(0, int(edge_map[eid].tier)) + cid
+            visiting.add(key)
+            e = edge_map[eid]
+            base_w = max(0, int(e.tier))
+            for dep in e.depends_on:
+                if dep in by_edge_chunks:
+                    for dcid in by_edge_chunks[dep]:
+                        base_w = max(base_w, _compute_wave(dep, dcid, visiting) + 1)
+            w = base_w + cid
+            for sdep in e.stream_depends_on:
+                if sdep in by_edge_chunks:
+                    target_cid = cid if (sdep, cid) in tok_map else by_edge_chunks[sdep][-1]
+                    w = max(w, _compute_wave(sdep, target_cid, visiting) + 1)
+            visiting.discard(key)
+            unit_wave[key] = w
+            return w
+
+        for op in pub_ops:
+            _compute_wave(op.edge.edge_id, int(op.token.chunk_id), set())
+
+        nic_rail_map: dict[str, int] = {}
+        units: list[_FlowTransferUnit] = []
+        for op in pub_ops:
+            e = op.edge
+            tok = op.token
+            cid = int(tok.chunk_id)
+            lk = (
+                fabric.link_by_id(e.link_id)
+                if (fabric is not None and e.link_id)
+                else (fabric.fastest_link(e.src, e.dst) if fabric is not None else fixed_link)
+            )
+            is_nic = _edge_is_nic_tier(e, lk)
+            rail_idx = -1
+            if is_nic:
+                rail_key = (
+                    (lk.transport if lk is not None else "") or e.link_id or f"n{e.src.node_id}_n{e.dst.node_id}"
+                )
+                if rail_key not in nic_rail_map:
+                    nic_rail_map[rail_key] = len(nic_rail_map)
+                rail_idx = nic_rail_map[rail_key]
+
+            mon_op = _map_monoid_kind_to_sm120(e.monoid_kind)
+            c2_diag = bool((not e.effective_scalar_gain) and int(e.alg_class) == ALG_C2_INTERVAL)
+            c2_local = bool(e.operand_order == "local_left")
+            pub_flags = pack_sm120_tile_flags(
+                skip_fwht=bool(e.skip_encode_fwht),
+                c2_local_left=c2_local,
+                c2_diag_gain=c2_diag,
+                monoid_op=mon_op,
+            )
+            await_flags = pack_sm120_tile_flags(
+                skip_fwht=bool(e.skip_decode_fwht),
+                c2_local_left=c2_local,
+                c2_diag_gain=c2_diag,
+                monoid_op=mon_op,
+            )
+
+            deps: list[str] = []
+            if cid == 0:
+                for dep in e.depends_on:
+                    for dcid in by_edge_chunks.get(dep, ()):
+                        deps.append(tok_map[(dep, dcid)].token_id)
+            for sdep in e.stream_depends_on:
+                if sdep in by_edge_chunks:
+                    target_cid = cid if (sdep, cid) in tok_map else by_edge_chunks[sdep][-1]
+                    deps.append(tok_map[(sdep, target_cid)].token_id)
+
+            chunk_rows = max(1, int(tok.row_hi) - int(tok.row_lo))
+            units.append(
+                _FlowTransferUnit(
+                    unit_id=tok.token_id,
+                    edge_id=e.edge_id,
+                    chunk_id=cid,
+                    slab_id=tok.token_id,
+                    wave=unit_wave[(e.edge_id, cid)],
+                    tier=int(e.tier),
+                    is_nic=is_nic,
+                    rail_idx=rail_idx,
+                    num_rows=chunk_rows,
+                    row_elems=max(1, int(e.row_elems)),
+                    aux_bytes_per_row=max(0, int(e.aux_bytes_per_row)),
+                    wire_bytes=max(64, int(tok.wire_bytes)),
+                    wire_codec=_map_wire_codec_to_sm120(e.wire_codec.name),
+                    src_index_mode=_map_index_kind_to_sm120(e.src_index_map.kind.value),
+                    dst_index_mode=_map_index_kind_to_sm120(e.dst_index_map.kind.value),
+                    monoid_op=mon_op,
+                    vc_id=int(tok.vc.vc_id),
+                    pub_tile_flags=pub_flags,
+                    await_tile_flags=await_flags,
+                    peer_mask=_edge_peer_mask(e),
+                    dep_unit_ids=tuple(deps),
+                    src_index_buf=str(e.src_index_map.index_buf),
+                    dst_index_buf=str(e.dst_index_map.index_buf),
+                )
+            )
+        return units
+
+    if isinstance(schedule, TileTransferGraph):
+        edges = tuple(schedule.edges)
+        if not edges:
+            return []
+        by_id = {e.edge_id: e for e in edges}
+        edge_wave: dict[str, int] = {}
+
+        def _g_wave(eid: str, visiting: set[str]) -> int:
+            if eid in edge_wave:
+                return edge_wave[eid]
+            if eid in visiting:
+                return max(0, int(by_id[eid].tier))
+            visiting.add(eid)
+            e = by_id[eid]
+            w = max(0, int(e.tier))
+            for d in e.depends_on + e.stream_depends_on:
+                if d in by_id:
+                    w = max(w, _g_wave(d, visiting) + 1)
+            visiting.discard(eid)
+            edge_wave[eid] = w
+            return w
+
+        for e in edges:
+            _g_wave(e.edge_id, set())
+
+        vc_counter: dict[str, int] = {}
+        nic_rail_map = {}
+        units = []
+        for e in edges:
+            is_nic = _edge_is_nic_tier(e, None)
+            rail_idx = -1
+            if is_nic:
+                rk = e.link_id or f"n{e.src.node_id}_n{e.dst.node_id}"
+                if rk not in nic_rail_map:
+                    nic_rail_map[rk] = len(nic_rail_map)
+                rail_idx = nic_rail_map[rk]
+            lk_key = e.link_id or f"{e.src.node_id}:{e.src.device_id}->{e.dst.node_id}:{e.dst.device_id}"
+            vc_id = vc_counter.get(lk_key, 0)
+            vc_counter[lk_key] = vc_id + 1
+            mon_op = _map_monoid_kind_to_sm120(e.monoid_kind)
+            c2_diag = bool((not e.effective_scalar_gain) and int(e.alg_class) == ALG_C2_INTERVAL)
+            c2_local = bool(e.operand_order == "local_left")
+            pub_flags = pack_sm120_tile_flags(
+                skip_fwht=bool(e.skip_encode_fwht),
+                c2_local_left=c2_local,
+                c2_diag_gain=c2_diag,
+                monoid_op=mon_op,
+            )
+            await_flags = pack_sm120_tile_flags(
+                skip_fwht=bool(e.skip_decode_fwht),
+                c2_local_left=c2_local,
+                c2_diag_gain=c2_diag,
+                monoid_op=mon_op,
+            )
+            units.append(
+                _FlowTransferUnit(
+                    unit_id=e.edge_id,
+                    edge_id=e.edge_id,
+                    chunk_id=0,
+                    slab_id=e.edge_id,
+                    wave=edge_wave[e.edge_id],
+                    tier=int(e.tier),
+                    is_nic=is_nic,
+                    rail_idx=rail_idx,
+                    num_rows=max(1, int(e.num_rows)),
+                    row_elems=max(1, int(e.row_elems)),
+                    aux_bytes_per_row=max(0, int(e.aux_bytes_per_row)),
+                    wire_bytes=max(64, int(e.wire_bytes)),
+                    wire_codec=_map_wire_codec_to_sm120(e.wire_codec.name),
+                    src_index_mode=_map_index_kind_to_sm120(e.src_index_map.kind.value),
+                    dst_index_mode=_map_index_kind_to_sm120(e.dst_index_map.kind.value),
+                    monoid_op=mon_op,
+                    vc_id=vc_id,
+                    pub_tile_flags=pub_flags,
+                    await_tile_flags=await_flags,
+                    peer_mask=_edge_peer_mask(e),
+                    dep_unit_ids=tuple(d for d in (e.depends_on + e.stream_depends_on) if d in by_id),
+                    src_index_buf=str(e.src_index_map.index_buf),
+                    dst_index_buf=str(e.dst_index_map.index_buf),
+                )
+            )
+        return units
+
+    if isinstance(schedule, CoflowSchedulePlan):
+        if not schedule.coflows:
+            return []
+        fid_low = str(schedule.fabric_id).lower()
+        is_intra_only = ("pcie" in fid_low or "intra" in fid_low) and not any(
+            k in fid_low for k in ("ws1_ws2", "tb5", "rdma", "nic", "dual_rail")
+        )
+        # Bucket coflows by earliest_start_us (rounded to 1 us) so concurrent coflows share a wave.
+        start_buckets = sorted({round(float(cf.earliest_start_us), 1) for cf in schedule.coflows})
+        bucket_to_wave = {b: idx for idx, b in enumerate(start_buckets)}
+        prev_wave_crit_units: dict[int, list[str]] = {}
+        units = []
+        for idx, cf in enumerate(sorted(schedule.coflows, key=lambda g: (g.earliest_start_us, g.priority, g.coflow_id))):
+            base_w = bucket_to_wave[round(float(cf.earliest_start_us), 1)]
+            n_chunks = max(1, int(cf.recommended_chunks))
+            chunk_bytes = max(64, int(math.ceil(max(64, int(cf.wire_bytes)) / n_chunks)))
+            row_elems = 256
+            num_rows = max(1, int(math.ceil(chunk_bytes / (row_elems * 2))))
+            deps_for_w = tuple(prev_wave_crit_units.get(base_w - 1, ())) if base_w > 0 else ()
+            for c in range(n_chunks):
+                uid = f"coflow_{cf.coflow_id}_c{c}"
+                w = base_w + c
+                is_nic = not is_intra_only
+                units.append(
+                    _FlowTransferUnit(
+                        unit_id=uid,
+                        edge_id=f"coflow_{cf.coflow_id}",
+                        chunk_id=c,
+                        slab_id=uid,
+                        wave=w,
+                        tier=1 if is_nic else 0,
+                        is_nic=is_nic,
+                        rail_idx=(idx % 2) if is_nic else -1,
+                        num_rows=num_rows,
+                        row_elems=row_elems,
+                        aux_bytes_per_row=0,
+                        wire_bytes=chunk_bytes,
+                        wire_codec=SM120_TILE_CODEC_HAD6_PK if is_nic else SM120_TILE_CODEC_BF16,
+                        src_index_mode=SM120_TILE_IDX_CONTIG,
+                        dst_index_mode=SM120_TILE_IDX_CONTIG,
+                        monoid_op=SM120_TILE_MONOID_C0_ADD,
+                        vc_id=idx & 0x7,
+                        pub_tile_flags=0,
+                        await_tile_flags=0,
+                        peer_mask=int(cf.peer_mask),
+                        dep_unit_ids=deps_for_w if c == 0 else (),
+                    )
+                )
+                if cf.priority <= 1:
+                    prev_wave_crit_units.setdefault(w, []).append(uid)
+        return units
+
+    raise TypeError(
+        f"Unsupported flow schedule type for SM120 graph lowering: {type(schedule).__name__}. "
+        f"Expected FabricTileTransferSchedule, ConcurrentTileTransferSchedule, TileTransferGraph, or CoflowSchedulePlan."
+    )
+
+
+def lower_flow_schedule_to_sm120_graph_ops(
+    schedule: Any,
+    *,
+    arena_plan: Any | None = None,
+    slot_map: dict[Any, int] | None = None,
+    max_aux_lanes: int = 7,
+) -> Sm120FlowGraphPlan:
+    """Lower a coflow / dependent-flow systolic schedule into SM120 multi-stream CUDA-Graph ops.
+
+    - Assigns concurrent independent edges/chunks in each wave to non-colliding aux stream lanes
+      ``1..max_aux_lanes`` (clamped to ``1..7``, matching ``kGraphMaxAuxStreams`` in ``sm120_graph_exec.cu``).
+    - Routes intra-node edges to ``SM120_GRAPH_OP_TILE_PUBLISH`` / ``SM120_GRAPH_OP_TILE_AWAIT_FOLD``
+      and cross-node NIC-tier edges to ``SM120_GRAPH_OP_NIC_PUBLISH`` / ``SM120_GRAPH_OP_NIC_AWAIT_FOLD``.
+    - Automatically calls ``wave_arena_ir.pass_allocate_wave_arena_slots`` when ``arena_plan is None``
+      to assign provably race-free physical crossing-slab indices and verifies them via
+      ``wave_arena_ir.verify_wave_slab_safety``.
+    - Emits exact wave-boundary ``SM120_GRAPH_OP_STREAM_JOIN`` bitmasks (bit ``lane - 1``) only where
+      dependent waves require synchronization, allowing independent concurrent flows to overlap.
+    """
+    from .wave_arena_ir import (
+        WaveArenaPlan,
+        WaveSlabLifetime,
+        pass_allocate_wave_arena_slots,
+        verify_wave_slab_safety,
+    )
+
+    lanes_cap = max(1, min(7, int(max_aux_lanes)))
+    smap = dict(slot_map) if slot_map is not None else {}
+    units = _normalize_flow_schedule_units(schedule)
+
+    if not units:
+        empty_plan = (
+            arena_plan
+            if arena_plan is not None
+            else WaveArenaPlan((), (), 0, 0, 0, 0, ())
+        )
+        return Sm120FlowGraphPlan(
+            ops=(),
+            arena_plan=empty_plan,
+            slab_lifetimes=(),
+            op_wave_ids=(),
+            op_lanes=(),
+            op_slab_indices=(),
+            num_waves=0,
+            num_intra_ops=0,
+            num_nic_ops=0,
+            num_stream_joins=0,
+            used_aux_lanes=(),
+            join_masks=(),
+            slab_safety_verified=True,
+        )
+
+    # 1. Derive per-unit WaveSlabLifetimes and allocate/verify race-free physical slabs.
+    # Crossing slabs remain live through peer retirement (retire_lag waves after publish_wave:
+    # 2 waves for NIC/pairwise phases -> 3-wave ring with guard=1, matching commit 61e4f3260).
+    slab_lifetimes: list[WaveSlabLifetime] = []
+    for u in units:
+        retire_lag = 2 if (u.is_nic or u.peer_mask != 0) else 1
+        retire_w = int(u.wave) + retire_lag
+        slab_lifetimes.append(
+            WaveSlabLifetime(
+                slab_id=u.slab_id,
+                size_bytes=max(64, int(u.wire_bytes)),
+                publish_wave=int(u.wave),
+                max_peer_retire_wave=retire_w,
+                vc_id=int(u.vc_id),
+                peer_mask=int(u.peer_mask),
+            )
+        )
+
+    if arena_plan is None:
+        eff_arena_plan = pass_allocate_wave_arena_slots(
+            (),
+            slab_lifetimes,
+            retire_guard_waves=1,
+        )
+        is_safe, errs = verify_wave_slab_safety(
+            eff_arena_plan,
+            (),
+            slab_lifetimes,
+            retire_guard_waves=1,
+        )
+        if not is_safe:
+            raise RuntimeError(f"Wave slab safety check failed: {'; '.join(errs)}")
+    else:
+        eff_arena_plan = arena_plan
+        existing_ids = {s.slab_id for s in eff_arena_plan.slab_slots}
+        covered_lts = [lt for lt in slab_lifetimes if lt.slab_id in existing_ids]
+        is_safe, _errs = verify_wave_slab_safety(
+            eff_arena_plan,
+            (),
+            covered_lts,
+            retire_guard_waves=1,
+        )
+
+    slab_idx_by_id: dict[str, int] = {
+        s.slab_id: int(s.physical_slab_idx) for s in eff_arena_plan.slab_slots
+    }
+
+    # 2. Group transfer units by topological wave, sub-batching any wave exceeding lanes_cap
+    # so every execution wave has strictly non-colliding aux lanes in 1..lanes_cap.
+    raw_waves_map: dict[int, list[_FlowTransferUnit]] = {}
+    for u in units:
+        raw_waves_map.setdefault(u.wave, []).append(u)
+    exec_waves: list[tuple[int, list[_FlowTransferUnit]]] = []
+    exec_wave_idx = 0
+    for rw in sorted(raw_waves_map.keys()):
+        w_list = raw_waves_map[rw]
+        for start in range(0, len(w_list), lanes_cap):
+            exec_waves.append((exec_wave_idx, w_list[start : start + lanes_cap]))
+            exec_wave_idx += 1
+
+    # Preserve stable lane affinity per edge across systolic chunks while guaranteeing
+    # zero lane collisions among concurrent units in the same execution wave.
+    edge_preferred_lane: dict[str, int] = {}
+    unit_lane: dict[str, int] = {}
+    active_lanes_mask = 0
+    unjoined_unit_lanes: dict[str, int] = {}
+
+    ops: list[dict[str, Any]] = []
+    op_wave_ids: list[int] = []
+    op_lanes: list[int] = []
+    op_slab_indices: list[int] = []
+    join_masks: list[int] = []
+    used_lanes_set: set[int] = set()
+    num_intra_ops = 0
+    num_nic_ops = 0
+
+    def _resolve_slot(keys: tuple[Any, ...], default: int) -> int:
+        for k in keys:
+            if k in smap:
+                return int(smap[k])
+        return int(default)
+
+    for w, wave_units in exec_waves:
+
+        # Check if any unit in this wave depends on an unjoined unit from an earlier wave.
+        dep_lanes_mask = 0
+        for u in wave_units:
+            for dep_id in u.dep_unit_ids:
+                dl = unjoined_unit_lanes.get(dep_id)
+                if dl is not None and dl > 0:
+                    dep_lanes_mask |= 1 << (dl - 1)
+
+        if dep_lanes_mask != 0:
+            # Join exact active predecessor lanes (if all active lanes need joining to reset
+            # fork_ev cleanly in sm120_graph_exec.cu, join active_lanes_mask; otherwise join dep_lanes_mask).
+            jmask = (active_lanes_mask if (active_lanes_mask & dep_lanes_mask) == active_lanes_mask else dep_lanes_mask) & 0x7F
+            if jmask != 0:
+                ops.append(build_sm120_stream_join_op(jmask))
+                op_wave_ids.append(w)
+                op_lanes.append(0)
+                op_slab_indices.append(-1)
+                join_masks.append(jmask)
+                active_lanes_mask &= ~jmask
+                unjoined_unit_lanes = {
+                    uid: ln
+                    for uid, ln in unjoined_unit_lanes.items()
+                    if ((1 << (ln - 1)) & jmask) == 0
+                }
+
+        # Assign disjoint aux lanes 1..lanes_cap to concurrent units in wave w.
+        wave_used_lanes: set[int] = set()
+        next_rr = 0
+        for u in wave_units:
+            pref = edge_preferred_lane.get(u.edge_id)
+            if pref is not None and pref not in wave_used_lanes and 1 <= pref <= lanes_cap:
+                lane = pref
+            else:
+                lane = 0
+                for cand in range(1, lanes_cap + 1):
+                    if cand not in wave_used_lanes:
+                        lane = cand
+                        break
+                if lane == 0:
+                    lane = (next_rr % lanes_cap) + 1
+                    next_rr += 1
+            wave_used_lanes.add(lane)
+            edge_preferred_lane[u.edge_id] = lane
+            unit_lane[u.unit_id] = lane
+            used_lanes_set.add(lane)
+
+        # Emit all PUBLISH ops in wave w across disjoint aux lanes BEFORE AWAIT_FOLD ops
+        # (prevents eager-stream publish/await ordering hazards while preserving per-lane FIFO).
+        wave_pub_records: list[tuple[dict[str, Any], int, int]] = []
+        wave_await_records: list[tuple[dict[str, Any], int, int, str]] = []
+        for u in wave_units:
+            lane = unit_lane[u.unit_id]
+            phys_slab = slab_idx_by_id.get(
+                u.slab_id,
+                slab_idx_by_id.get(u.edge_id, 0),
+            )
+            src_slot = _resolve_slot(((u.edge_id, "src"), f"{u.edge_id}:src", u.edge_id), phys_slab)
+            peer_dst_slot = _resolve_slot(
+                ((u.edge_id, "peer_dst"), f"slab_{phys_slab}", "peer_dst"),
+                100 + phys_slab,
+            )
+            peer_src_slot = _resolve_slot(
+                ((u.edge_id, "peer_src"), f"slab_{phys_slab}", "peer_src"),
+                100 + phys_slab,
+            )
+            out_slot = _resolve_slot(
+                ((u.edge_id, "out"), f"{u.edge_id}:out", "out"),
+                200 + phys_slab,
+            )
+            local_src_slot = _resolve_slot(
+                ((u.edge_id, "local_src"), f"{u.edge_id}:local_src"),
+                src_slot,
+            )
+            src_idx_slot = _resolve_slot((u.src_index_buf,), -1) if u.src_index_buf else -1
+            dst_idx_slot = _resolve_slot((u.dst_index_buf,), -1) if u.dst_index_buf else -1
+            nic_handle_slot = _resolve_slot(((u.edge_id, "nic_handle"), "nic_handle"), -1)
+            nic_handle_ptr = int(smap.get("nic_handle_ptr", 0))
+
+            if u.is_nic:
+                pub_op = build_sm120_nic_publish_op(
+                    local_src_slot=src_slot,
+                    num_rows=u.num_rows,
+                    row_elems=u.row_elems,
+                    nic_handle_slot=nic_handle_slot,
+                    nic_handle_ptr=nic_handle_ptr,
+                    row_indices_slot=src_idx_slot,
+                    local_dst_slot=peer_dst_slot,
+                    aux_row_bytes=u.aux_bytes_per_row,
+                    wire_codec=u.wire_codec,
+                    index_mode=u.src_index_mode,
+                    monoid_op=u.monoid_op,
+                    vc_id=u.vc_id,
+                    rail_idx=u.rail_idx,
+                    tile_flags=u.pub_tile_flags,
+                    stream_lane=lane,
+                    explicit_join=False,
+                )
+                await_op = build_sm120_nic_await_fold_op(
+                    out_slot=out_slot,
+                    num_rows=u.num_rows,
+                    row_elems=u.row_elems,
+                    nic_handle_slot=nic_handle_slot,
+                    nic_handle_ptr=nic_handle_ptr,
+                    local_src_slot=local_src_slot,
+                    row_indices_slot=dst_idx_slot,
+                    aux_row_bytes=u.aux_bytes_per_row,
+                    wire_codec=u.wire_codec,
+                    index_mode=u.dst_index_mode,
+                    monoid_op=u.monoid_op,
+                    vc_id=u.vc_id,
+                    rail_idx=u.rail_idx,
+                    tile_flags=u.await_tile_flags,
+                    stream_lane=lane,
+                    explicit_join=False,
+                )
+                num_nic_ops += 2
+            else:
+                pub_op = build_sm120_tile_publish_op(
+                    src_slot=src_slot,
+                    peer_dst_slot=peer_dst_slot,
+                    num_rows=u.num_rows,
+                    row_elems=u.row_elems,
+                    row_indices_slot=src_idx_slot,
+                    aux_bytes=u.aux_bytes_per_row,
+                    wire_codec=u.wire_codec,
+                    index_mode=u.src_index_mode,
+                    vc_id=u.vc_id,
+                    tile_flags=u.pub_tile_flags,
+                    stream_lane=lane,
+                    explicit_join=False,
+                )
+                await_op = build_sm120_tile_await_fold_op(
+                    out_slot=out_slot,
+                    peer_src_slot=peer_src_slot,
+                    num_rows=u.num_rows,
+                    row_elems=u.row_elems,
+                    local_src_slot=local_src_slot,
+                    row_indices_slot=dst_idx_slot,
+                    wire_codec=u.wire_codec,
+                    index_mode=u.dst_index_mode,
+                    monoid_op=u.monoid_op,
+                    vc_id=u.vc_id,
+                    tile_flags=u.await_tile_flags,
+                    stream_lane=lane,
+                    explicit_join=False,
+                )
+                num_intra_ops += 2
+
+            wave_pub_records.append((pub_op, lane, phys_slab))
+            wave_await_records.append((await_op, lane, phys_slab, u.unit_id))
+
+        for pub_op, lane, phys_slab in wave_pub_records:
+            ops.append(pub_op)
+            op_wave_ids.append(w)
+            op_lanes.append(lane)
+            op_slab_indices.append(phys_slab)
+
+        for await_op, lane, phys_slab, uid in wave_await_records:
+            ops.append(await_op)
+            op_wave_ids.append(w)
+            op_lanes.append(lane)
+            op_slab_indices.append(phys_slab)
+            active_lanes_mask |= 1 << (lane - 1)
+            unjoined_unit_lanes[uid] = lane
+
+    # Final wave-end STREAM_JOIN for all still-active aux lanes so main stream sees all results.
+    if active_lanes_mask != 0:
+        final_mask = active_lanes_mask & 0x7F
+        ops.append(build_sm120_stream_join_op(final_mask))
+        op_wave_ids.append(exec_waves[-1][0])
+        op_lanes.append(0)
+        op_slab_indices.append(-1)
+        join_masks.append(final_mask)
+
+    return Sm120FlowGraphPlan(
+        ops=tuple(ops),
+        arena_plan=eff_arena_plan,
+        slab_lifetimes=tuple(slab_lifetimes),
+        op_wave_ids=tuple(op_wave_ids),
+        op_lanes=tuple(op_lanes),
+        op_slab_indices=tuple(op_slab_indices),
+        num_waves=len(exec_waves),
+        num_intra_ops=num_intra_ops,
+        num_nic_ops=num_nic_ops,
+        num_stream_joins=len(join_masks),
+        used_aux_lanes=tuple(sorted(used_lanes_set)),
+        join_masks=tuple(join_masks),
+        slab_safety_verified=bool(is_safe),
+    )
+
+
 class UnsupportedSm120OpError(RuntimeError):
     """Raised at compile time when SM120 fail-closed lowering rejects a candidate op."""
 
@@ -2926,6 +3639,7 @@ __all__ = [
     "SasserCompileConfig",
     "SasserLoweringReport",
     "ScopedWorkspacePlan",
+    "Sm120FlowGraphPlan",
     "UnsupportedSm120OpError",
     "WorkspaceSlotSpec",
     "build_sm120_nic_await_fold_op",
@@ -2936,6 +3650,7 @@ __all__ = [
     "compile_fx_cuda_sass",
     "emit_sm120_recurrent_carry_ptx",
     "lift_fx_to_mesh_ir",
+    "lower_flow_schedule_to_sm120_graph_ops",
     "lower_fx_graph_to_sm120_sass",
     "pack_sm120_tile_flags",
     "pack_sm120_tile_fold_op_flags",

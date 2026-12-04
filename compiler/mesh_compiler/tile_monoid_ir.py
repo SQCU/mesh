@@ -3254,11 +3254,54 @@ class ParetoTilePlan:
 
 
 @dataclass(frozen=True)
+class RaggedExtent:
+    """Variable group/sequence extent metadata for ragged and indirect tile domains."""
+
+    offsets_buf: str
+    counts_buf: str
+    max_extent: int
+    total_extent: int
+
+    def __post_init__(self) -> None:
+        if int(self.max_extent) < 0:
+            raise ValueError(f"RaggedExtent.max_extent must be >= 0, got {self.max_extent}")
+        if int(self.total_extent) < 0:
+            raise ValueError(f"RaggedExtent.total_extent must be >= 0, got {self.total_extent}")
+
+
+_INDIRECT_DOMAIN_MODES = frozenset({"grouped_moe", "paged_kv", "ragged_ep"})
+
+
+@dataclass(frozen=True)
+class IndirectTileDomain:
+    """First-class ragged/indirect tile domain descriptor (grouped MoE, paged KV, ragged EP)."""
+
+    mode: str  # "grouped_moe" | "paged_kv" | "ragged_ep"
+    group_count: int
+    ragged_extent: RaggedExtent
+    page_table_buf: str = ""
+    page_size: int = 0
+    gather_indices_buf: str = ""
+    scatter_indices_buf: str = ""
+    direction: str = "forward"  # "forward" | "backward" | "dispatch" | "combine"
+
+    def __post_init__(self) -> None:
+        if self.mode not in _INDIRECT_DOMAIN_MODES:
+            raise ValueError(
+                f"IndirectTileDomain.mode must be one of {sorted(_INDIRECT_DOMAIN_MODES)}, got {self.mode!r}"
+            )
+        if int(self.group_count) < 1:
+            raise ValueError(f"IndirectTileDomain.group_count must be >= 1, got {self.group_count}")
+        if self.mode == "paged_kv" and int(self.page_size) < 1:
+            raise ValueError(f"IndirectTileDomain(mode='paged_kv') requires page_size >= 1, got {self.page_size}")
+
+
+@dataclass(frozen=True)
 class TileMonoidProgram:
     """Complete typed IR program passed through all 6 pure IR->IR elaboration passes."""
 
     name: str
-    kind: str  # "streaming_softmax" | "gemm" | "chunked_lse" | "affine_scan"
+    kind: str  # "streaming_softmax" | "gemm" | "chunked_lse" | "affine_scan" | "grouped_moe" | "paged_attention" | "ragged_ep_dispatch"
     batch: int
     m: int
     n: int
@@ -3279,6 +3322,7 @@ class TileMonoidProgram:
     est_exposed_comm_us: float = 0.0
     arch_name: str = ""
     metadata: tuple[tuple[str, Any], ...] = ()
+    indirect_domain: IndirectTileDomain | None = None
 
     @property
     def monoid(self) -> MonoidSpec:
@@ -3820,6 +3864,403 @@ def lift_welford_to_tile_ir(
     )
 
 
+def lift_grouped_moe_to_tile_ir(
+    num_tokens: int,
+    hidden_dim: int,
+    inter_dim: int,
+    num_experts: int,
+    top_k: int,
+    *,
+    activation: str = "swiglu",
+    atom: TensorAtom = TensorAtom.BF16,
+    weight_atom: TensorAtom | None = None,
+    fp_contract: FpContract = FpContract.FMA_FUSED,
+    offsets_buf: str = "expert_offsets",
+    counts_buf: str = "expert_counts",
+    gather_indices_buf: str = "token_perm_idx",
+    scatter_indices_buf: str = "token_unperm_idx",
+    name: str | None = None,
+) -> TileMonoidProgram:
+    """Lift a ragged grouped-MoE MLP into a typed ``TileMonoidProgram`` with ``IndirectTileDomain``."""
+    T = max(1, int(num_tokens))
+    H = max(1, int(hidden_dim))
+    I = max(1, int(inter_dim))
+    E = max(1, int(num_experts))
+    K_top = max(1, int(top_k))
+    act_str = str(activation).lower()
+    w_atom = weight_atom if weight_atom is not None else atom
+
+    total_routed = T * K_top
+    max_per_expert = min(total_routed, T)
+    m_per_expert = max(1, math.ceil(total_routed / E))
+    n_out = 2 * I if act_str in ("swiglu", "geglu") else I
+
+    x_dom = MixedTensorDomain.uniform(H, atom)
+    w_dom = MixedTensorDomain.uniform(H, w_atom)
+    o_dom = MixedTensorDomain.uniform(n_out, TensorAtom.BF16)
+
+    tX = TensorType(
+        "X_routed",
+        (E, m_per_expert, H),
+        x_dom,
+        _row_major_layout((E, m_per_expert, H), atom),
+    )
+    tW = TensorType(
+        "W_experts",
+        (E, n_out, H),
+        w_dom,
+        _row_major_layout((E, n_out, H), w_atom),
+    )
+    tO = TensorType(
+        "O_moe",
+        (E, m_per_expert, n_out),
+        o_dom,
+        _row_major_layout((E, m_per_expert, n_out), TensorAtom.BF16),
+    )
+
+    c_node = ContractNode(
+        "grouped_moe_gemm",
+        tX,
+        tW,
+        m=m_per_expert,
+        n=n_out,
+        k=H,
+        fp_contract=fp_contract,
+    )
+    act_node = MapCoordNode(
+        name="moe_act",
+        src_name="grouped_moe_gemm",
+        coord_vars=("expert_idx", "tok_idx", "col_idx"),
+        expr_kind="act",
+        params=(
+            ("activation", act_str),
+            ("top_k", K_top),
+            ("direction", "forward"),
+            ("gather_scatter_mode", "gather_gemm_scatter"),
+        ),
+        guard=AffineGuard.bounds(H),
+        fp_contract=fp_contract,
+    )
+    fold = MonoidFoldNode(
+        name="grouped_moe_k_fold",
+        axis="k_blk",
+        domain_extent=H,
+        tile_size=min(64, max(1, H)),
+        monoid=sum_monoid(m_per_expert, n_out),
+        body=(c_node, act_node),
+    )
+    ep = EpilogueNode(
+        name="grouped_moe_ep",
+        inputs=("acc",),
+        expr_kind="grouped_moe_epilogue",
+        params=(
+            ("activation", act_str),
+            ("top_k", K_top),
+            ("num_experts", E),
+            ("direction", "forward"),
+        ),
+        out_type=tO,
+    )
+    ind_dom = IndirectTileDomain(
+        mode="grouped_moe",
+        group_count=E,
+        ragged_extent=RaggedExtent(
+            offsets_buf=offsets_buf,
+            counts_buf=counts_buf,
+            max_extent=max_per_expert,
+            total_extent=total_routed,
+        ),
+        page_table_buf="",
+        page_size=0,
+        gather_indices_buf=gather_indices_buf,
+        scatter_indices_buf=scatter_indices_buf,
+        direction="forward",
+    )
+    return TileMonoidProgram(
+        name=name or f"grouped_moe_t{T}_h{H}_i{I}_e{E}_k{K_top}_{act_str}",
+        kind="grouped_moe",
+        batch=E,
+        m=m_per_expert,
+        n=n_out,
+        k=H,
+        inputs=(tX, tW),
+        fold=fold,
+        epilogue=ep,
+        metadata=(
+            ("num_tokens", T),
+            ("hidden_dim", H),
+            ("inter_dim", I),
+            ("num_experts", E),
+            ("top_k", K_top),
+            ("activation", act_str),
+            ("total_routed", total_routed),
+            ("direction", "forward"),
+        ),
+        indirect_domain=ind_dom,
+    )
+
+
+def lift_paged_attention_to_tile_ir(
+    batch: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    max_seq_len: int,
+    page_size: int = 16,
+    *,
+    causal: bool = True,
+    softcap: float = 0.0,
+    q_len: int = 1,
+    window_size: int = 0,
+    save_lse: bool = False,
+    scale: float | None = None,
+    atom: TensorAtom = TensorAtom.BF16,
+    kv_atom: TensorAtom | None = None,
+    fp_contract: FpContract = FpContract.FMA_FUSED,
+    offsets_buf: str = "kv_cu_seqlens",
+    counts_buf: str = "kv_seq_lens",
+    page_table_buf: str = "block_tables",
+    name: str | None = None,
+) -> TileMonoidProgram:
+    """Lift paged-KV GQA/MHA attention into a typed ``TileMonoidProgram`` with ``IndirectTileDomain``."""
+    B = max(1, int(batch))
+    Hq = max(1, int(num_q_heads))
+    Hkv = max(1, int(num_kv_heads))
+    D = max(1, int(head_dim))
+    S = max(1, int(max_seq_len))
+    P = max(1, int(page_size))
+    Q = max(1, int(q_len))
+    total_batch = B * Hq
+    kv_a = kv_atom if kv_atom is not None else atom
+    eff_scale = float(scale) if scale is not None else (1.0 / math.sqrt(float(D)))
+    gqa_ratio = max(1, Hq // Hkv)
+    max_pages_per_seq = math.ceil(S / P)
+
+    qd = MixedTensorDomain.uniform(D, atom)
+    kd = MixedTensorDomain.uniform(D, kv_a)
+    vd = MixedTensorDomain.uniform(D, kv_a)
+
+    tQ = TensorType("Q", (total_batch, Q, D), qd, _row_major_layout((total_batch, Q, D), atom))
+    tK = TensorType("K_paged", (total_batch, S, D), kd, _row_major_layout((total_batch, S, D), kv_a))
+    tV = TensorType("V_paged", (total_batch, S, D), vd, _row_major_layout((total_batch, S, D), kv_a))
+    p_atom = (
+        kv_a
+        if kv_a in (TensorAtom.FP8_E4M3, TensorAtom.INT8_SYM, TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM)
+        else TensorAtom.BF16
+    )
+    tP = TensorType(
+        "P",
+        (total_batch, Q, S),
+        MixedTensorDomain.uniform(S, p_atom),
+        _row_major_layout((total_batch, Q, S), p_atom),
+    )
+    tO = TensorType(
+        "O",
+        (total_batch, Q, D),
+        MixedTensorDomain.uniform(D, TensorAtom.BF16),
+        _row_major_layout((total_batch, Q, D), TensorAtom.BF16),
+    )
+
+    causal_diag = (S - Q + 1) if Q < S else 1
+    guards: list[AffineGuard] = [AffineGuard.bounds(S)]
+    if causal:
+        guards.append(AffineGuard.causal(causal_diag))
+    if int(window_size) > 0:
+        guards.append(AffineGuard.window(int(window_size)))
+    guard = AffineGuard.combine(*guards)
+
+    qk = ContractNode("S_qk_paged", tQ, tK, m=Q, n=S, k=D, fp_contract=fp_contract)
+    score_mod = MapCoordNode(
+        name="S_mod_paged",
+        src_name="S_qk_paged",
+        coord_vars=("q_idx", "kv_page_idx", "page_off"),
+        expr_kind="score_mod",
+        params=(
+            ("scale", eff_scale),
+            ("softcap", float(softcap)),
+            ("causal", bool(causal)),
+            ("causal_diag", int(causal_diag)),
+            ("window_size", int(window_size)),
+            ("page_size", P),
+        ),
+        guard=guard,
+        fp_contract=fp_contract,
+    )
+    pv = ContractNode("O_pv_paged", tP, tV, m=Q, n=D, k=S, fp_contract=fp_contract)
+    fold = MonoidFoldNode(
+        name="paged_kv_fold",
+        axis="kv_page_blk",
+        domain_extent=S,
+        tile_size=max(P, 64),
+        monoid=online_softmax_monoid(Q, D),
+        body=(qk, score_mod, pv),
+    )
+    ep = EpilogueNode(
+        name="paged_norm_lse",
+        inputs=("acc_o", "row_max", "row_sum"),
+        expr_kind="normalize_lse",
+        params=(
+            ("save_lse", bool(save_lse)),
+            ("paged_kv", True),
+            ("page_size", P),
+        ),
+        out_type=tO,
+    )
+    ind_dom = IndirectTileDomain(
+        mode="paged_kv",
+        group_count=B,
+        ragged_extent=RaggedExtent(
+            offsets_buf=offsets_buf,
+            counts_buf=counts_buf,
+            max_extent=S,
+            total_extent=B * S,
+        ),
+        page_table_buf=page_table_buf,
+        page_size=P,
+        gather_indices_buf=page_table_buf,
+        scatter_indices_buf="",
+        direction="forward",
+    )
+    return TileMonoidProgram(
+        name=name or f"paged_attn_b{B}_hq{Hq}_hkv{Hkv}_d{D}_s{S}_p{P}",
+        kind="paged_attention",
+        batch=total_batch,
+        m=Q,
+        n=D,
+        k=S,
+        inputs=(tQ, tK, tV),
+        fold=fold,
+        epilogue=ep,
+        metadata=(
+            ("batch_seqs", B),
+            ("num_q_heads", Hq),
+            ("num_kv_heads", Hkv),
+            ("gqa_ratio", gqa_ratio),
+            ("D_k", D),
+            ("D_v", D),
+            ("max_seq_len", S),
+            ("page_size", P),
+            ("max_pages_per_seq", max_pages_per_seq),
+            ("causal", bool(causal)),
+            ("window_size", int(window_size)),
+            ("softcap", float(softcap)),
+            ("save_lse", bool(save_lse)),
+            ("p_atom", int(p_atom)),
+        ),
+        indirect_domain=ind_dom,
+    )
+
+
+def lift_ragged_ep_dispatch_to_tile_ir(
+    max_tokens: int,
+    hidden_dim: int,
+    num_ranks: int,
+    top_k: int,
+    *,
+    direction: str = "dispatch",
+    atom: TensorAtom = TensorAtom.BF16,
+    wire_codec: WireCodecSpec = WIRE_CODEC_HAD6_PK,
+    fp_contract: FpContract = FpContract.FMA_FUSED,
+    offsets_buf: str = "ep_rank_offsets",
+    counts_buf: str = "ep_rank_counts",
+    gather_indices_buf: str = "ep_dispatch_idx",
+    scatter_indices_buf: str = "ep_combine_idx",
+    name: str | None = None,
+) -> TileMonoidProgram:
+    """Lift ragged Expert-Parallelism token dispatch (or combine) into a ``TileMonoidProgram``.
+
+    Adjoint functor maps ``dispatch <-> combine`` as a strict involution
+    (``adjoint_tile_monoid_program(adjoint_tile_monoid_program(p)) == p``).
+    """
+    if direction not in ("dispatch", "combine"):
+        raise ValueError(f"direction must be 'dispatch' or 'combine', got {direction!r}")
+    T = max(1, int(max_tokens))
+    H = max(1, int(hidden_dim))
+    R = max(1, int(num_ranks))
+    K_top = max(1, int(top_k))
+    total_routed = T * K_top
+
+    tok_dom = MixedTensorDomain.uniform(H, atom)
+    tTok = TensorType("X_tokens", (T, H), tok_dom, _row_major_layout((T, H), atom))
+    tRouted = TensorType("X_ep_routed", (total_routed, H), tok_dom, _row_major_layout((total_routed, H), atom))
+
+    is_dispatch = direction == "dispatch"
+    tIn = tTok if is_dispatch else tRouted
+    tOut = tRouted if is_dispatch else tTok
+    m_rows = total_routed if is_dispatch else T
+
+    route_step = MapCoordNode(
+        name="ep_route",
+        src_name=tIn.name,
+        coord_vars=("rank_idx", "tok_idx", "h_idx"),
+        expr_kind="ep_dispatch" if is_dispatch else "ep_combine",
+        params=(
+            ("direction", direction),
+            ("index_map_kind", "gather" if is_dispatch else "scatter"),
+            ("top_k", K_top),
+            ("num_ranks", R),
+            ("wire_codec", wire_codec.name),
+        ),
+        guard=AffineGuard.bounds(total_routed),
+        fp_contract=fp_contract,
+    )
+    fold = MonoidFoldNode(
+        name="ep_rank_fold",
+        axis="rank_tok_blk",
+        domain_extent=total_routed,
+        tile_size=min(64, max(1, total_routed)),
+        monoid=sum_monoid(m_rows, H),
+        body=(route_step,),
+    )
+    ep = EpilogueNode(
+        name="ep_epilogue",
+        inputs=("acc",),
+        expr_kind="ep_dispatch_pack" if is_dispatch else "ep_combine_reduce",
+        params=(
+            ("direction", direction),
+            ("top_k", K_top),
+            ("wire_codec", wire_codec.name),
+        ),
+        out_type=tOut,
+    )
+    ind_dom = IndirectTileDomain(
+        mode="ragged_ep",
+        group_count=R,
+        ragged_extent=RaggedExtent(
+            offsets_buf=offsets_buf,
+            counts_buf=counts_buf,
+            max_extent=total_routed,
+            total_extent=total_routed,
+        ),
+        page_table_buf="",
+        page_size=0,
+        gather_indices_buf=gather_indices_buf if is_dispatch else scatter_indices_buf,
+        scatter_indices_buf=scatter_indices_buf if is_dispatch else gather_indices_buf,
+        direction=direction,
+    )
+    return TileMonoidProgram(
+        name=name or f"ragged_ep_{direction}_t{T}_h{H}_r{R}_k{K_top}",
+        kind="ragged_ep_dispatch" if is_dispatch else "ragged_ep_combine",
+        batch=1,
+        m=m_rows,
+        n=H,
+        k=total_routed,
+        inputs=(tIn,),
+        fold=fold,
+        epilogue=ep,
+        metadata=(
+            ("max_tokens", T),
+            ("hidden_dim", H),
+            ("num_ranks", R),
+            ("top_k", K_top),
+            ("total_routed", total_routed),
+            ("ep_direction", direction),
+            ("wire_codec", wire_codec.name),
+        ),
+        indirect_domain=ind_dom,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 6. Six Pure IR -> IR Type-Elaboration & Algebraic Rewrite Passes
 # ---------------------------------------------------------------------------
@@ -3963,7 +4404,8 @@ def pass_split_affine_domains(
         region = combined.evaluate_tile(0, q_tile_hi, k_lo, k_hi)
         # If only a bounds guard caused BOUNDARY and hardware TMA does OOB zero-fill,
         # no software predicate branch is needed inside the hot load path.
-        only_bounds = combined.kind == "bounds"
+        # Dynamic ragged/indirect domains always retain boundary predicates.
+        only_bounds = (combined.kind == "bounds") and (prog.indirect_domain is None)
         needs_mask = (region == TileRegion.BOUNDARY) and not (only_bounds and hw_oob)
         if runs and runs[-1].region == region and runs[-1].needs_mask == needs_mask:
             prev = runs[-1]
@@ -4064,12 +4506,25 @@ def pass_elaborate_uniformity_and_lifetimes(
     bn = plan.bn if plan else 64
     bk = plan.bk if plan else 64
 
-    uniform_vals = ("batch_idx", "tile_m_idx", "tile_n_idx", "split_idx", "k_tile_iter", "phase_bit")
-    lane_vals = tuple(
+    uniform_list = ["batch_idx", "tile_m_idx", "tile_n_idx", "split_idx", "k_tile_iter", "phase_bit"]
+    lane_list = (
         list(prog.fold.monoid.carrier_names)
         + [item.name for item in prog.fold.body]
         + [prog.epilogue.name]
     )
+    if prog.indirect_domain is not None:
+        ind = prog.indirect_domain
+        uniform_list.extend(
+            ["group_idx", ind.ragged_extent.offsets_buf, ind.ragged_extent.counts_buf]
+        )
+        if ind.page_table_buf:
+            uniform_list.append(ind.page_table_buf)
+        if ind.gather_indices_buf and ind.gather_indices_buf != ind.page_table_buf:
+            lane_list.append(ind.gather_indices_buf)
+        if ind.scatter_indices_buf and ind.scatter_indices_buf != ind.page_table_buf:
+            lane_list.append(ind.scatter_indices_buf)
+    uniform_vals = tuple(uniform_list)
+    lane_vals = tuple(lane_list)
 
     # Construct linear pipeline async token trace for steady-state ring of `stages` buffers
     async_ops: list[AsyncOp] = []
@@ -4418,6 +4873,13 @@ def pass_select_pareto_tile_plans(
         dv = int(dict(prog.metadata).get("D_v", 128))
         bqs = (32, 64, 128)
         bkvs = (32, 64, 128)
+        if prog.indirect_domain is not None and prog.indirect_domain.mode == "paged_kv":
+            ps = max(1, int(prog.indirect_domain.page_size))
+            aligned_bkvs = tuple(b for b in bkvs if (b % ps) == 0)
+            if aligned_bkvs:
+                bkvs = aligned_bkvs
+            elif ps >= 16:
+                bkvs = (ps, ps * 2)
         for bq in bqs:
             for bkv in bkvs:
                 if bkv > max(64, prog.k):
@@ -4745,16 +5207,159 @@ def _flip_direction_params(params: tuple[tuple[str, Any], ...]) -> tuple[tuple[s
     return tuple(out)
 
 
+def _flip_indirect_params(params: tuple[tuple[str, Any], ...]) -> tuple[tuple[str, Any], ...]:
+    out: list[tuple[str, Any]] = []
+    for k, v in params:
+        if k in ("direction", "ep_direction") and v in ("dispatch", "combine"):
+            out.append((k, "combine" if v == "dispatch" else "dispatch"))
+        elif k == "direction" and v in ("forward", "backward"):
+            out.append((k, "backward" if v == "forward" else "forward"))
+        elif k == "index_map_kind" and v in ("gather", "scatter"):
+            out.append((k, "scatter" if v == "gather" else "gather"))
+        elif k == "gather_scatter_mode" and v in ("gather_gemm_scatter", "scatter_gemm_gather_bwd"):
+            out.append((k, "scatter_gemm_gather_bwd" if v == "gather_gemm_scatter" else "gather_gemm_scatter"))
+        else:
+            out.append((k, v))
+    return tuple(out)
+
+
 def adjoint_tile_monoid_program(prog: TileMonoidProgram) -> TileMonoidProgram:
     """First-class adjoint functor on a ``TileMonoidProgram``.
 
     - ``C2_AFFINE_SCAN`` / ``C2_MATRIX_SCAN``: flips ``scan_direction`` (``"forward" <-> "reverse"``)
       and ``transition_transpose`` across fold body, epilogue, and metadata while preserving
       ``is_block_scalar_gain`` / ``scan_gain_mode`` (exact involution ``adjoint(adjoint(p)) == p``).
+    - ``IndirectTileDomain(mode="ragged_ep")``: exact involution ``dispatch <-> combine`` swapping
+      gather/scatter index buffers, input/output shapes, and epilogue pack/reduce.
+    - ``IndirectTileDomain(mode="grouped_moe")``: maps forward grouped MoE <-> transposed grouped
+      gather-scatter backward (``dX`` scatter-add + grouped ``dW``).
+    - ``IndirectTileDomain(mode="paged_kv")``: maps forward ``C1`` paged-KV attention into
+      ``C0_ADD`` ``dQ`` + indirect ``dK/dV`` scatter-add via ``page_table_buf``.
     - ``C1_ONLINE_SOFTMAX``: maps forward ``C1`` fold & collective into ``C0_ADD``
       backward ``dQ`` / ``dK, dV`` accumulation.
     - ``C0_COMM`` linear sum programs: self-adjoint involution (``adjoint(adjoint(p)) == p``).
     """
+    ind = prog.indirect_domain
+    if ind is not None and ind.mode == "ragged_ep":
+        is_dispatch = ind.direction == "dispatch"
+        new_dir = "combine" if is_dispatch else "dispatch"
+        new_ind = replace(
+            ind,
+            gather_indices_buf=ind.scatter_indices_buf,
+            scatter_indices_buf=ind.gather_indices_buf,
+            direction=new_dir,
+        )
+        new_in = prog.epilogue.out_type if prog.epilogue.out_type is not None else prog.inputs[0]
+        new_out = prog.inputs[0] if prog.inputs else prog.epilogue.out_type
+        new_m = int(new_out.shape[0]) if (new_out is not None and new_out.shape) else prog.m
+        new_body = tuple(
+            replace(
+                node,
+                src_name=new_in.name,
+                expr_kind="ep_combine" if is_dispatch else "ep_dispatch",
+                params=_flip_indirect_params(node.params),
+            )
+            if isinstance(node, MapCoordNode)
+            else node
+            for node in prog.fold.body
+        )
+        new_fold = replace(
+            prog.fold,
+            monoid=sum_monoid(new_m, prog.n),
+            body=new_body,
+        )
+        new_ep = replace(
+            prog.epilogue,
+            expr_kind="ep_combine_reduce" if is_dispatch else "ep_dispatch_pack",
+            params=_flip_indirect_params(prog.epilogue.params),
+            out_type=new_out,
+        )
+        return replace(
+            prog,
+            kind="ragged_ep_combine" if is_dispatch else "ragged_ep_dispatch",
+            m=new_m,
+            inputs=(new_in,),
+            fold=new_fold,
+            epilogue=new_ep,
+            metadata=_flip_indirect_params(prog.metadata),
+            indirect_domain=new_ind,
+        )
+
+    if ind is not None and ind.mode == "grouped_moe":
+        is_fwd = ind.direction == "forward"
+        new_dir = "backward" if is_fwd else "forward"
+        new_ind = replace(
+            ind,
+            gather_indices_buf=ind.scatter_indices_buf,
+            scatter_indices_buf=ind.gather_indices_buf,
+            direction=new_dir,
+        )
+        new_n = int(prog.k)
+        new_k = int(prog.n)
+        t_in0 = prog.epilogue.out_type if prog.epilogue.out_type is not None else prog.inputs[0]
+        t_out0 = prog.inputs[0]
+        w_orig = prog.inputs[1] if len(prog.inputs) > 1 else prog.inputs[0]
+        w_atom = w_orig.primary_atom
+        t_w_adj = TensorType(
+            w_orig.name,
+            (prog.batch, new_n, new_k),
+            MixedTensorDomain.uniform(new_k, w_atom),
+            _row_major_layout((prog.batch, new_n, new_k), w_atom),
+            uniformity=w_orig.uniformity,
+        )
+        new_body_moe: list[ContractNode | MapCoordNode] = []
+        for node in prog.fold.body:
+            if isinstance(node, ContractNode):
+                new_body_moe.append(
+                    replace(
+                        node,
+                        lhs=t_in0,
+                        rhs=t_w_adj,
+                        m=prog.m,
+                        n=new_n,
+                        k=new_k,
+                        stratum_ops=(),
+                    )
+                )
+            else:
+                new_body_moe.append(
+                    replace(
+                        node,
+                        params=_flip_indirect_params(node.params),
+                        guard=AffineGuard.bounds(new_k),
+                    )
+                )
+        new_fold = replace(
+            prog.fold,
+            domain_extent=new_k,
+            monoid=sum_monoid(prog.m, new_n),
+            body=tuple(new_body_moe),
+        )
+        new_ep = replace(
+            prog.epilogue,
+            expr_kind="grouped_moe_bwd_scatter_add" if is_fwd else "grouped_moe_epilogue",
+            params=_flip_indirect_params(prog.epilogue.params),
+            out_type=t_out0,
+        )
+        meta_dict = dict(_flip_indirect_params(prog.metadata))
+        if is_fwd:
+            meta_dict["adjoint_of"] = "grouped_moe"
+            meta_dict["grad_roles"] = ("dX_scatter_add", "dW_grouped")
+        else:
+            meta_dict.pop("adjoint_of", None)
+            meta_dict.pop("grad_roles", None)
+        return replace(
+            prog,
+            kind="grouped_moe_bwd" if is_fwd else "grouped_moe",
+            n=new_n,
+            k=new_k,
+            inputs=(t_in0, t_w_adj),
+            fold=new_fold,
+            epilogue=new_ep,
+            metadata=tuple(meta_dict.items()),
+            indirect_domain=new_ind,
+        )
+
     mon = prog.monoid
     if mon.alg_class == ALG_C2_INTERVAL or mon.combine_kind in ("affine_scan", "matrix_scan"):
         new_body = tuple(
@@ -4780,17 +5385,46 @@ def adjoint_tile_monoid_program(prog: TileMonoidProgram) -> TileMonoidProgram:
             prog.fold,
             monoid=sum_monoid(prog.m, prog.n),
         )
-        new_ep = replace(
-            prog.epilogue,
-            inputs=("acc_dq", "acc_dk", "acc_dv"),
-            expr_kind="softmax_bwd_dq_dkv",
-        )
         new_coll = (
             replace(prog.collective_spec, alg_op=ALGEBRA_REGISTRY[RED_SUM_F32])
             if prog.collective_spec is not None
             else None
         )
         meta_dict = dict(prog.metadata)
+        if ind is not None and ind.mode == "paged_kv":
+            new_ind = replace(
+                ind,
+                scatter_indices_buf=ind.page_table_buf,
+                direction="backward",
+            )
+            new_ep = replace(
+                prog.epilogue,
+                inputs=("acc_dq", "acc_dk_scatter", "acc_dv_scatter"),
+                expr_kind="paged_softmax_bwd_dq_dkv_scatter_add",
+                params=(
+                    ("page_table_buf", ind.page_table_buf),
+                    ("page_size", int(ind.page_size)),
+                    ("scatter_add_dkv", True),
+                ),
+            )
+            meta_dict["adjoint_of"] = "paged_kv_online_softmax"
+            meta_dict["grad_roles"] = ("dQ_c0_add", "dK_dV_indirect_scatter_add")
+            meta_dict["indirect_scatter_buf"] = ind.page_table_buf
+            return replace(
+                prog,
+                kind="paged_attention_bwd_c0",
+                fold=new_fold,
+                epilogue=new_ep,
+                collective_spec=new_coll,
+                metadata=tuple(meta_dict.items()),
+                indirect_domain=new_ind,
+            )
+
+        new_ep = replace(
+            prog.epilogue,
+            inputs=("acc_dq", "acc_dk", "acc_dv"),
+            expr_kind="softmax_bwd_dq_dkv",
+        )
         meta_dict["adjoint_of"] = "c1_online_softmax"
         meta_dict["grad_roles"] = ("dQ", "dK_dV")
         return replace(
@@ -4912,6 +5546,7 @@ class SM120TileBackend:
             "collective_ops": len(prog.collective_schedule),
             "collective_wire_codec": prog.collective_spec.wire_codec.name if prog.collective_spec else "none",
             "est_exposed_comm_us": prog.est_exposed_comm_us,
+            "indirect_mode": prog.indirect_domain.mode if prog.indirect_domain is not None else "dense",
         }
 
 
@@ -4957,4 +5592,5 @@ class AppleAirTileBackend:
             "collective_ops": len(prog.collective_schedule),
             "collective_wire_codec": prog.collective_spec.wire_codec.name if prog.collective_spec else "none",
             "est_exposed_comm_us": prog.est_exposed_comm_us,
+            "indirect_mode": prog.indirect_domain.mode if prog.indirect_domain is not None else "dense",
         }

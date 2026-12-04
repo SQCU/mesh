@@ -38,6 +38,8 @@ from typing import Any
 
 from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, RED_SUM_F32
 from .codec_algebra import (
+    ATOM_INT6,
+    ATOM_INT8,
     ATOM_WIRE_BF16,
     CodecExpr,
     OrthoWrap,
@@ -554,10 +556,15 @@ def _fold_monoid_is_fwht_homomorphic(fold_nd: ENode) -> tuple[bool, str]:
         block_scalar_gain = bool(pdict["block_scalar_gain"])
     elif "scalar_gain" in pdict:
         block_scalar_gain = bool(pdict["scalar_gain"])
-    elif str(pdict.get("gain_kind", "")).strip().lower() in (
+    elif str(
+        pdict.get("gain_kind", pdict.get("scan_gain_mode", ""))
+    ).strip().lower() in (
         "diagonal",
+        "diag",
         "per_channel",
         "vector",
+        "matrix_wy",
+        "matrix",
     ):
         block_scalar_gain = False
     else:
@@ -782,23 +789,31 @@ class FabricCodecCostModel:
 
         wire_bytes = n_bytes * (bpe / 16.0)
         dram_us_2x = launch_us + (2.0 * n_bytes / (dram_bw_gbs * 1e9)) * 1e6
+        skip_fwht = bool(pdict.get("skip_fwht", False))
+        has_explicit_fwht = any(c.op in _FWHT_OPS for c in child_nodes)
 
         if op in ("allreduce_sum", "allreduce"):
             steps = 2.0 * max(1, p - 1)
             comm_us = steps * alpha_us + (2.0 * ring_factor * wire_bytes / (bw_gbs * 1e9)) * 1e6
-            enc_dec_us = 0.0 if (bpe >= 16.0 or inherited) else dram_us_2x
+            enc_dec_us = (
+                0.0 if (bpe >= 16.0 or inherited or skip_fwht or has_explicit_fwht) else dram_us_2x
+            )
             return comm_us + enc_dec_us + kl_pen
 
         if op in ("reducescatter_sum", "reducescatter", "allgather", "alltoall", "alltoall_t", "ep_dispatch"):
             steps = float(max(1, p - 1))
             comm_us = steps * alpha_us + (ring_factor * wire_bytes / (bw_gbs * 1e9)) * 1e6
-            enc_dec_us = 0.0 if (bpe >= 16.0 or inherited) else dram_us_2x
+            enc_dec_us = (
+                0.0 if (bpe >= 16.0 or inherited or skip_fwht or has_explicit_fwht) else dram_us_2x
+            )
             return comm_us + enc_dec_us + kl_pen
 
         if op == "broadcast":
             steps = float(max(1, math.ceil(math.log2(max(2, p)))))
             comm_us = steps * alpha_us + (wire_bytes / (bw_gbs * 1e9)) * 1e6
-            enc_dec_us = 0.0 if (bpe >= 16.0 or inherited) else dram_us_2x
+            enc_dec_us = (
+                0.0 if (bpe >= 16.0 or inherited or skip_fwht or has_explicit_fwht) else dram_us_2x
+            )
             return comm_us + enc_dec_us + kl_pen
 
         if op in ("affine_scan_fwd", "affine_scan_rev"):
@@ -1168,11 +1183,17 @@ class EGraph:
                     if en_ortho:
                         # Involution: fwht64(fwht64(x)) -> x, ifwht64(fwht64(x)) -> x, etc.
                         if nd.op in ("fwht64", "ifwht64") and len(nd.children) == 1:
+                            nd_axis = _payload_to_dict(nd.payload).get("axis")
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if (
                                     cnd.op in ("fwht64", "ifwht64")
                                     and len(cnd.children) == 1
-                                    and nd.payload == cnd.payload
+                                    and (
+                                        nd.payload == cnd.payload
+                                        or not nd.payload
+                                        or not cnd.payload
+                                        or nd_axis == _payload_to_dict(cnd.payload).get("axis")
+                                    )
                                 ):
                                     pending.append(
                                         (cid, ENode("id", (cnd.children[0],)), "egraph:fwht64_involution")
@@ -1255,6 +1276,82 @@ class EGraph:
                                         f"egraph:absorb_fwht64:{nd.op}",
                                     )
                                 )
+
+                        # Output-side weight absorption:
+                        #   fwht64(linear(W, x)) -> linear(absorb_fwht64(W, side="out"), x)
+                        if nd.op in ("fwht64", "ifwht64") and len(nd.children) == 1:
+                            for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                if can_absorb_ortho_into_weight(cnd.op) and len(cnd.children) == 2:
+                                    w_cid = self.find(cnd.children[0])
+                                    already_out_abs = any(
+                                        wn.op == "absorb_fwht64"
+                                        and _payload_to_dict(wn.payload).get("side") == "out"
+                                        for wn in self._classes.get(w_cid, ())
+                                    )
+                                    if not already_out_abs:
+                                        w_out_abs = self.add(
+                                            ENode(
+                                                "absorb_fwht64",
+                                                (w_cid,),
+                                                (("side", "out"),),
+                                            )
+                                        )
+                                        pending.append(
+                                            (
+                                                cid,
+                                                ENode(cnd.op, (w_out_abs, cnd.children[1]), cnd.payload),
+                                                f"egraph:absorb_fwht64_out:{cnd.op}",
+                                            )
+                                        )
+
+                        # Homomorphic fold lift (unary fold over decoded Hadamard wire):
+                        #   fold_monoid(ifwht64(u)) -> ifwht64(fold_monoid[skip_fwht=True](u))
+                        # Guarded strictly by codec_algebra.is_homomorphic_for_monoid!
+                        if nd.op == "fold_monoid" and len(nd.children) == 1:
+                            pdict = _payload_to_dict(nd.payload)
+                            if not pdict.get("skip_fwht", False):
+                                ok, mk = _fold_monoid_is_fwht_homomorphic(nd)
+                                if ok:
+                                    for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                        if cnd.op in ("ifwht64", "fwht64", "inv_fwht") and len(cnd.children) == 1:
+                                            lifted_payload = tuple(
+                                                sorted({**pdict, "skip_fwht": True}.items())
+                                            )
+                                            inner_fold = self.add(
+                                                ENode("fold_monoid", (cnd.children[0],), lifted_payload)
+                                            )
+                                            pending.append(
+                                                (
+                                                    cid,
+                                                    ENode(cnd.op, (inner_fold,), cnd.payload),
+                                                    f"egraph:homomorphic_skip_fwht:{mk}",
+                                                )
+                                            )
+
+                        # Mark collective as skip_fwht=True once its input linear absorbed FWHT64:
+                        if nd.op in _COLLECTIVE_OPS and len(nd.children) == 1:
+                            pdict = _payload_to_dict(nd.payload)
+                            if not pdict.get("skip_fwht", False):
+                                has_abs_producer = any(
+                                    can_absorb_ortho_into_weight(cnd.op)
+                                    and len(cnd.children) == 2
+                                    and any(
+                                        wn.op == "absorb_fwht64"
+                                        for wn in self._classes.get(self.find(cnd.children[0]), ())
+                                    )
+                                    for cnd in self._classes.get(self.find(nd.children[0]), ())
+                                )
+                                if has_abs_producer:
+                                    skip_payload = tuple(
+                                        sorted({**pdict, "skip_fwht": True}.items())
+                                    )
+                                    pending.append(
+                                        (
+                                            cid,
+                                            ENode(nd.op, nd.children, skip_payload),
+                                            f"egraph:skip_encode_fwht:{nd.op}",
+                                        )
+                                    )
 
                         # Homomorphic transfer cancellation:
                         #   ifwht64(fold_monoid(fwht64(x), fwht64(y))) -> fold_monoid(x, y)
@@ -1514,3 +1611,404 @@ class EGraph:
     @property
     def witnesses(self) -> tuple[EquivalenceWitness, ...]:
         return tuple(self._witnesses)
+
+
+# ============================================================================
+# End-to-End Hadamard-Invariant Residual Island Discovery via EGraph + CostModel
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class HadamardLayerDecision:
+    """Per-layer E-graph + ``FabricCodecCostModel`` Hadamard absorption decision."""
+
+    layer_index: int
+    layer_name: str
+    absorbable: bool
+    homomorphic_collective: bool
+    monoid_kind: str
+    selected_codec: str
+    baseline_cost_us: float
+    optimized_cost_us: float
+    latency_gain_us: float
+    extracted_expr: ExtractedExpr
+    witnesses: tuple[EquivalenceWitness, ...]
+    reason: str = "absorbed_hadamard_win"
+
+
+@dataclass(frozen=True)
+class HadamardResidualIsland:
+    """Maximal contiguous Hadamard-invariant residual island with strict latency win."""
+
+    island_id: int
+    start_layer: int
+    end_layer: int
+    layer_indices: tuple[int, ...]
+    layer_names: tuple[str, ...]
+    selected_codec: str
+    baseline_cost_us: float
+    optimized_cost_us: float
+    latency_gain_us: float
+    witnesses: tuple[EquivalenceWitness, ...]
+
+
+@dataclass(frozen=True)
+class HadamardIslandDiscovery:
+    """Result of ``discover_hadamard_absorbable_layers`` across a layer stack."""
+
+    islands: tuple[HadamardResidualIsland, ...]
+    layer_decisions: tuple[HadamardLayerDecision, ...]
+    absorbable_layer_indices: tuple[int, ...]
+    total_baseline_cost_us: float
+    total_optimized_cost_us: float
+    total_latency_gain_us: float
+    selected_codec: str
+    witnesses: tuple[EquivalenceWitness, ...]
+
+
+def _spec_attr(spec: Any, key: str, default: Any = None) -> Any:
+    if isinstance(spec, Mapping):
+        return spec.get(key, default)
+    return getattr(spec, key, default)
+
+
+def _codec_uses_fwht(expr: CodecExpr) -> bool:
+    cur: Any = expr
+    if isinstance(cur, WireCodecExpr):
+        cur = cur.payload
+    return isinstance(cur, OrthoWrap) and cur.basis != IDENTITY_BASIS
+
+
+def _monoid_to_collective_op(monoid_kind: str) -> str:
+    mk = str(monoid_kind).strip().lower()
+    if mk in ("c1_online_softmax", "online_softmax"):
+        return "online_softmax_cp"
+    if mk in ("c2_affine_scan", "affine_scan", "c2_matrix_scan", "matrix_scan"):
+        return "affine_scan_fwd"
+    return "allreduce_sum"
+
+
+def _default_hadamard_codec_exprs(fabric_or_mesh: Any) -> dict[str, CodecExpr]:
+    probe = FabricCodecCostModel(fabric=fabric_or_mesh)
+    bw_gbs, alpha_us, _, _, _ = probe.fabric_params()
+    return {
+        "bf16": WireCodecExpr(ATOM_WIRE_BF16, link_gbs=bw_gbs, latency_us=alpha_us),
+        "had8": WireCodecExpr(
+            OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8),
+            link_gbs=bw_gbs,
+            latency_us=alpha_us,
+        ),
+        "had6_pk": WireCodecExpr(
+            OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6),
+            link_gbs=bw_gbs,
+            latency_us=alpha_us,
+        ),
+    }
+
+
+def _extract_codec_from_tree(
+    tree: ExtractedExpr, codec_map: Mapping[str, CodecExpr]
+) -> str | None:
+    pdict = _payload_to_dict(tree.payload)
+    for k in ("codec", "wire_codec"):
+        v = pdict.get(k)
+        if isinstance(v, str) and v in codec_map:
+            return v
+    for child in tree.children:
+        found = _extract_codec_from_tree(child, codec_map)
+        if found is not None:
+            return found
+    return None
+
+
+def _tree_has_skip_fwht(tree: ExtractedExpr) -> bool:
+    pdict = _payload_to_dict(tree.payload)
+    if pdict.get("skip_fwht") is True:
+        return True
+    return any(_tree_has_skip_fwht(c) for c in tree.children)
+
+
+def discover_hadamard_absorbable_layers(
+    layer_specs: Sequence[Any],
+    fabric_or_mesh: Any,
+    *,
+    codec_exprs: Mapping[str, CodecExpr] | None = None,
+    logical_bytes: float = 1024.0 * 1024.0,
+    max_kl_budget: float | None = None,
+    require_lyapunov_stable: bool = True,
+    max_iters: int = 8,
+) -> HadamardIslandDiscovery:
+    """Discover maximal contiguous Hadamard-invariant residual islands via ``EGraph``.
+
+    Encodes each layer's ``(norm -> linear_in -> collective -> linear_out)`` into an
+    ``EGraph``, runs ``saturate_weak_bisim()`` + ``extract_with_model(FabricCodecCostModel)``,
+    and selects maximal contiguous runs of Hadamard-absorbable layers where
+    ``absorb_fwht64`` + homomorphic ``SKIP_FWHT`` strictly reduces fabric latency
+    within ``max_kl_budget`` and Lyapunov stability bounds.
+    """
+    eff_codecs: dict[str, CodecExpr] = (
+        dict(codec_exprs)
+        if codec_exprs is not None
+        else _default_hadamard_codec_exprs(fabric_or_mesh)
+    )
+    base_codec = "bf16" if "bf16" in eff_codecs else next(
+        (k for k, v in eff_codecs.items() if not _codec_uses_fwht(v)),
+        next(iter(eff_codecs), "bf16"),
+    )
+
+    decisions: list[HadamardLayerDecision] = []
+    all_witnesses: list[EquivalenceWitness] = []
+    seen_witnesses: set[EquivalenceWitness] = set()
+
+    for idx, spec in enumerate(layer_specs):
+        layer_name = str(_spec_attr(spec, "layer_name", f"layer_{idx}"))
+        norm_op = str(_spec_attr(spec, "norm_op", _spec_attr(spec, "norm_kind", "rms_norm"))).strip().lower()
+        breaks_island = bool(_spec_attr(spec, "breaks_ortho_island", False))
+        has_collective = bool(_spec_attr(spec, "has_tp_allreduce", True))
+        monoid_kind = str(_spec_attr(spec, "monoid_kind", "c0_add")).strip().lower()
+        raw_scalar_gain = _spec_attr(
+            spec, "is_block_scalar_gain", _spec_attr(spec, "block_scalar_gain", True)
+        )
+        scan_gain_mode = str(_spec_attr(spec, "scan_gain_mode", "scalar")).strip().lower()
+        block_scalar_gain = bool(raw_scalar_gain) and scan_gain_mode not in (
+            "diag",
+            "diagonal",
+            "per_channel",
+            "vector",
+            "matrix_wy",
+            "matrix",
+        )
+        axis = _spec_attr(spec, "axis", None)
+        layer_bytes = float(_spec_attr(spec, "logical_bytes", logical_bytes))
+        coll_op = str(
+            _spec_attr(spec, "collective_op", _monoid_to_collective_op(monoid_kind))
+        ).strip().lower()
+
+        cost_model = FabricCodecCostModel(
+            fabric=fabric_or_mesh,
+            logical_bytes=layer_bytes,
+            codec_exprs=eff_codecs,
+            max_kl_budget=max_kl_budget,
+            require_lyapunov_stable=require_lyapunov_stable,
+        )
+
+        norm_is_ortho = is_ortho_invariant_op(norm_op) and not breaks_island
+        homomorphic = is_homomorphic_for_monoid(
+            OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16),
+            monoid_kind,
+            block_scalar_gain=block_scalar_gain,
+        )
+
+        # 1. Baseline (unabsorbed identity-basis BF16 / baseline codec) EGraph cost.
+        base_eg = EGraph()
+        bx = base_eg.add(ENode("x"))
+        bnorm = base_eg.add(ENode(norm_op, (bx,)))
+        bw_in = base_eg.add(ENode(f"w_in_{idx}"))
+        bh_in = base_eg.add(ENode("linear", (bw_in, bnorm), (("logical_bytes", layer_bytes),)))
+        bw_out = base_eg.add(ENode(f"w_out_{idx}"))
+        if has_collective:
+            base_coll_p: dict[str, Any] = {
+                "codec": base_codec,
+                "logical_bytes": layer_bytes,
+            }
+            if axis is not None:
+                base_coll_p["axis"] = axis
+            base_expr = eff_codecs.get(base_codec)
+            if base_expr is not None and _codec_uses_fwht(base_expr):
+                b_enc = base_eg.add(ENode("fwht64", (bh_in,), (("logical_bytes", layer_bytes),)))
+                b_coll = base_eg.add(ENode(coll_op, (b_enc,), tuple(sorted(base_coll_p.items()))))
+                b_dec = base_eg.add(ENode("ifwht64", (b_coll,), (("logical_bytes", layer_bytes),)))
+                b_fold_in = b_dec
+            else:
+                b_fold_in = base_eg.add(ENode(coll_op, (bh_in,), tuple(sorted(base_coll_p.items()))))
+            b_fold = base_eg.add(
+                ENode(
+                    "fold_monoid",
+                    (b_fold_in,),
+                    (
+                        ("block_scalar_gain", block_scalar_gain),
+                        ("logical_bytes", layer_bytes),
+                        ("monoid_kind", monoid_kind),
+                    ),
+                )
+            )
+            b_root = base_eg.add(ENode("linear", (bw_out, b_fold), (("logical_bytes", layer_bytes),)))
+        else:
+            b_root = base_eg.add(ENode("linear", (bw_out, bh_in), (("logical_bytes", layer_bytes),)))
+        baseline_cost_us, _, _ = base_eg.extract_with_model(b_root, cost_model)
+
+        # 2. Full candidate EGraph: encode (norm -> linear_in -> collective -> linear_out)
+        #    with candidate wire codecs unioned, then saturate + extract with FabricCodecCostModel.
+        eg = EGraph()
+        x = eg.add(ENode("x"))
+        h_norm = eg.add(ENode(norm_op, (x,)))
+        w_in = eg.add(ENode(f"w_in_{idx}"))
+        h_in = eg.add(ENode("linear", (w_in, h_norm), (("logical_bytes", layer_bytes),)))
+        w_out = eg.add(ENode(f"w_out_{idx}"))
+        if has_collective:
+            first_fold: int | None = None
+            for cname, cexpr in eff_codecs.items():
+                coll_p: dict[str, Any] = {
+                    "codec": cname,
+                    "logical_bytes": layer_bytes,
+                }
+                if axis is not None:
+                    coll_p["axis"] = axis
+                if _codec_uses_fwht(cexpr):
+                    enc = eg.add(ENode("fwht64", (h_in,), (("logical_bytes", layer_bytes),)))
+                    coll = eg.add(ENode(coll_op, (enc,), tuple(sorted(coll_p.items()))))
+                    dec = eg.add(ENode("ifwht64", (coll,), (("logical_bytes", layer_bytes),)))
+                    fold_in = dec
+                else:
+                    fold_in = eg.add(ENode(coll_op, (h_in,), tuple(sorted(coll_p.items()))))
+                cand_fold = eg.add(
+                    ENode(
+                        "fold_monoid",
+                        (fold_in,),
+                        (
+                            ("block_scalar_gain", block_scalar_gain),
+                            ("logical_bytes", layer_bytes),
+                            ("monoid_kind", monoid_kind),
+                        ),
+                    )
+                )
+                if first_fold is None:
+                    first_fold = cand_fold
+                else:
+                    eg.union(first_fold, cand_fold, rule=f"egraph:wire_codec_alt:{cname}")
+            assert first_fold is not None
+            root = eg.add(ENode("linear", (w_out, first_fold), (("logical_bytes", layer_bytes),)))
+        else:
+            root = eg.add(ENode("linear", (w_out, h_in), (("logical_bytes", layer_bytes),)))
+
+        eg.saturate_weak_bisim(max_iters=max_iters)
+        opt_cost_us, best_tree, layer_witnesses = eg.extract_with_model(root, cost_model)
+
+        sel_codec = _extract_codec_from_tree(best_tree, eff_codecs) or base_codec
+        sel_expr = eff_codecs.get(sel_codec)
+        sel_is_fwht = sel_expr is not None and _codec_uses_fwht(sel_expr)
+        uses_absorb = best_tree.contains_op("absorb_fwht64")
+        has_runtime_fwht = best_tree.contains_op("fwht64") or best_tree.contains_op("ifwht64")
+        has_skip_fwht = _tree_has_skip_fwht(best_tree)
+        gain_us = (
+            max(0.0, baseline_cost_us - opt_cost_us)
+            if (math.isfinite(baseline_cost_us) and math.isfinite(opt_cost_us))
+            else 0.0
+        )
+
+        if not norm_is_ortho:
+            absorbable = False
+            reason = "non_ortho_invariant_norm"
+        elif not math.isfinite(opt_cost_us):
+            absorbable = False
+            reason = "kl_budget_infeasible"
+        elif has_collective:
+            if not homomorphic:
+                absorbable = False
+                reason = f"non_homomorphic_monoid:{monoid_kind}"
+            elif not (sel_is_fwht and uses_absorb and has_skip_fwht and not has_runtime_fwht):
+                absorbable = False
+                reason = "kl_or_cost_prefers_identity"
+            elif opt_cost_us >= baseline_cost_us:
+                absorbable = False
+                reason = "no_latency_gain"
+            else:
+                absorbable = True
+                reason = "absorbed_hadamard_win"
+        else:
+            absorbable = True
+            reason = "ortho_invariant_bridge"
+
+        decisions.append(
+            HadamardLayerDecision(
+                layer_index=idx,
+                layer_name=layer_name,
+                absorbable=absorbable,
+                homomorphic_collective=homomorphic,
+                monoid_kind=monoid_kind,
+                selected_codec=sel_codec,
+                baseline_cost_us=round(baseline_cost_us, 4)
+                if math.isfinite(baseline_cost_us)
+                else baseline_cost_us,
+                optimized_cost_us=round(opt_cost_us, 4)
+                if math.isfinite(opt_cost_us)
+                else opt_cost_us,
+                latency_gain_us=round(gain_us, 4),
+                extracted_expr=best_tree,
+                witnesses=layer_witnesses,
+                reason=reason,
+            )
+        )
+        for w in layer_witnesses:
+            if w not in seen_witnesses:
+                seen_witnesses.add(w)
+                all_witnesses.append(w)
+
+    # 3. Group maximal contiguous absorbable runs into HadamardResidualIslands
+    #    requiring strict positive latency gain across each island.
+    islands: list[HadamardResidualIsland] = []
+    run: list[HadamardLayerDecision] = []
+
+    def _flush_run(cur_run: list[HadamardLayerDecision]) -> None:
+        if not cur_run:
+            return
+        b_tot = sum(d.baseline_cost_us for d in cur_run if math.isfinite(d.baseline_cost_us))
+        o_tot = sum(d.optimized_cost_us for d in cur_run if math.isfinite(d.optimized_cost_us))
+        g_tot = sum(d.latency_gain_us for d in cur_run)
+        if g_tot <= 0.0:
+            return
+        isl_witnesses: list[EquivalenceWitness] = []
+        isl_seen: set[EquivalenceWitness] = set()
+        for d in cur_run:
+            for w in d.witnesses:
+                if w not in isl_seen:
+                    isl_seen.add(w)
+                    isl_witnesses.append(w)
+        # Pick primary selected Hadamard codec from collective-bearing layers in run.
+        isl_codec = next(
+            (
+                d.selected_codec
+                for d in cur_run
+                if d.selected_codec in eff_codecs and _codec_uses_fwht(eff_codecs[d.selected_codec])
+            ),
+            cur_run[0].selected_codec,
+        )
+        islands.append(
+            HadamardResidualIsland(
+                island_id=len(islands),
+                start_layer=cur_run[0].layer_index,
+                end_layer=cur_run[-1].layer_index + 1,
+                layer_indices=tuple(d.layer_index for d in cur_run),
+                layer_names=tuple(d.layer_name for d in cur_run),
+                selected_codec=isl_codec,
+                baseline_cost_us=round(b_tot, 4),
+                optimized_cost_us=round(o_tot, 4),
+                latency_gain_us=round(g_tot, 4),
+                witnesses=tuple(isl_witnesses),
+            )
+        )
+
+    for dec in decisions:
+        if dec.absorbable:
+            run.append(dec)
+        else:
+            _flush_run(run)
+            run = []
+    _flush_run(run)
+
+    selected_indices = tuple(i for isl in islands for i in isl.layer_indices)
+    total_base = sum(d.baseline_cost_us for d in decisions if math.isfinite(d.baseline_cost_us))
+    total_opt = sum(d.optimized_cost_us for d in decisions if math.isfinite(d.optimized_cost_us))
+    total_gain = sum(isl.latency_gain_us for isl in islands)
+    primary_codec = islands[0].selected_codec if islands else base_codec
+
+    return HadamardIslandDiscovery(
+        islands=tuple(islands),
+        layer_decisions=tuple(decisions),
+        absorbable_layer_indices=selected_indices,
+        total_baseline_cost_us=round(total_base, 4),
+        total_optimized_cost_us=round(total_opt, 4),
+        total_latency_gain_us=round(total_gain, 4),
+        selected_codec=primary_codec,
+        witnesses=tuple(all_witnesses),
+    )
