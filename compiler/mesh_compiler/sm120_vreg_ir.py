@@ -103,6 +103,10 @@ from .sm120_isa import (
     insn_ulea,
     insn_umov_imm,
 )
+from .tile_monoid_ir import (
+    LayoutMorphism,
+    derive_row_reduce_xor_masks_from_morphism,
+)
 
 # IEEE-754 bit constants for SM120 FP32 math
 _F32_MIN_NORMAL_BITS = 0x00800000  # 1.17549435e-38f
@@ -2255,16 +2259,175 @@ def stage_f32x8_accum_sq(
     return v_sum_sq
 
 
-def stage_warp_reduce_sum(prog: VRegProgram, v_acc: VReg) -> VReg:
-    """32-lane in-warp butterfly FP32 sum reduction (all lanes receive warp total)."""
+def stage_warp_reduce_sum(
+    prog: VRegProgram,
+    v_acc: VReg,
+    *,
+    xor_masks: Sequence[int] | None = None,
+    mma_morphism: Callable[[int], tuple[tuple[int, int], ...]] | None = None,
+    warp_size: int = 32,
+) -> VReg:
+    """In-warp butterfly FP32 sum reduction (full warp or derived from ``mma_morphism``).
+
+    Defaults to full 32-lane warp reduction ``(16, 8, 4, 2, 1)``. When ``mma_morphism``
+    is supplied, XOR shuffle masks are derived mechanically via
+    ``tile_monoid_ir.derive_row_reduce_xor_masks_from_morphism``.
+    """
+    if xor_masks is not None and mma_morphism is not None:
+        raise ValueError("Specify at most one of xor_masks or mma_morphism")
+    if mma_morphism is not None:
+        derived = derive_row_reduce_xor_masks_from_morphism(warp_size, mma_morphism)
+        masks: tuple[int, ...] = tuple(reversed(derived))
+    elif xor_masks is not None:
+        masks = tuple(int(m) for m in xor_masks)
+    else:
+        masks = (16, 8, 4, 2, 1)
+
     v_cur = v_acc
-    for delta in (16, 8, 4, 2, 1):
+    for delta in masks:
         v_other = prog.new_vreg(f"shfl_{delta}")
         v_next = prog.new_vreg(f"wsum_{delta}")
         prog.shfl_bfly(v_other, v_cur, delta)
         prog.fadd(v_next, v_cur, v_other)
         v_cur = v_next
     return v_cur
+
+
+def stage_layout_swizzle_offset(
+    prog: VRegProgram,
+    v_byte_off: VReg,
+    layout: LayoutMorphism,
+) -> VReg:
+    """Apply exact GF(2)^k XOR bank swizzle from ``LayoutMorphism`` to ``v_byte_off``.
+
+    Emits ``byte_off ^ (((byte_off >> swizzle_shift) & ((1 << swizzle_bits) - 1)) << swizzle_base)``
+    in at most two SM120 instructions (shift + ``LOP3.LUT 0x6A``).
+    """
+    bits = int(layout.swizzle_bits)
+    if bits <= 0:
+        return v_byte_off
+    base = int(layout.swizzle_base)
+    shift = int(layout.swizzle_shift)
+    if base < 0 or shift < 0:
+        raise ValueError(
+            f"LayoutMorphism swizzle_base ({base}) and swizzle_shift ({shift}) must be >= 0"
+        )
+    if base >= 32 or shift >= 32:
+        return v_byte_off
+    mask = (1 << min(bits, 32)) - 1
+    shifted_mask = (mask << base) & 0xFFFFFFFF
+    if shifted_mask == 0:
+        return v_byte_off
+
+    if shift > base:
+        net_rshift = shift - base
+        if net_rshift >= 32:
+            return v_byte_off
+        v_shifted = prog.shf_r_u32(
+            prog.new_vreg("swz_shr"), v_byte_off, net_rshift
+        )
+    elif shift < base:
+        net_lshift = base - shift
+        if net_lshift >= 32:
+            return v_byte_off
+        v_shifted = prog.imad_imm(
+            prog.new_vreg("swz_shl"), v_byte_off, 1 << net_lshift, VRZ
+        )
+    else:
+        v_shifted = v_byte_off
+
+    return prog.lop3_imm(
+        prog.new_vreg("swz_off"), v_shifted, shifted_mask, v_byte_off, 0x6A
+    )
+
+
+def stage_rope_2d_f32(
+    prog: VRegProgram,
+    v_even: VReg,
+    v_odd: VReg,
+    v_cos: VReg,
+    v_sin: VReg,
+    *,
+    inverse: bool = False,
+) -> tuple[VReg, VReg]:
+    """Exact SO(2) 2D pairwise RoPE rotation ``R(+theta)`` or adjoint ``R(-theta)``.
+
+    Forward (``inverse=False``):
+      ``out_even = v_even * v_cos - v_odd * v_sin``
+      ``out_odd  = v_odd  * v_cos + v_even * v_sin``
+    Adjoint / inverse (``inverse=True``):
+      ``out_even = v_even * v_cos + v_odd * v_sin``
+      ``out_odd  = v_odd  * v_cos - v_even * v_sin``
+    """
+    v_nsin = prog.lop3_imm(
+        prog.new_vreg("rope_nsin"), v_sin, 0x80000000, VRZ, 0x3C
+    )
+    t_ec = prog.fmul(prog.new_vreg("rope_ec"), v_even, v_cos)
+    t_oc = prog.fmul(prog.new_vreg("rope_oc"), v_odd, v_cos)
+    if inverse:
+        out_even = prog.ffma(prog.new_vreg("rope_e"), v_odd, v_sin, t_ec)
+        out_odd = prog.ffma(prog.new_vreg("rope_o"), v_even, v_nsin, t_oc)
+    else:
+        out_even = prog.ffma(prog.new_vreg("rope_e"), v_odd, v_nsin, t_ec)
+        out_odd = prog.ffma(prog.new_vreg("rope_o"), v_even, v_sin, t_oc)
+    return out_even, out_odd
+
+
+def stage_rope_2d_bf16x8(
+    prog: VRegProgram,
+    v_in4: VRegBundle,
+    v_cos4: VRegBundle | Sequence[VReg],
+    v_sin4: VRegBundle | Sequence[VReg],
+    *,
+    inverse: bool = False,
+) -> VRegBundle:
+    """Apply exact 4x SO(2) RoPE rotation to a BF16x8 bundle (4 adjacent pairs)."""
+    if len(v_cos4) != 4 or len(v_sin4) != 4:
+        raise ValueError(
+            "stage_rope_2d_bf16x8 expects 4 cos and 4 sin FP32 VRegs, "
+            f"got {len(v_cos4)} and {len(v_sin4)}"
+        )
+    v_out4 = prog.new_bundle(4, align=4, name="rope_bf16x8")
+    for k in range(4):
+        v_even = prog.prmt_imm(prog.new_vreg(f"rp_e_{k}"), v_in4[k], 0x1044, VRZ)
+        v_odd = prog.prmt_imm(prog.new_vreg(f"rp_o_{k}"), v_in4[k], 0x3244, VRZ)
+        r_even, r_odd = stage_rope_2d_f32(
+            prog, v_even, v_odd, v_cos4[k], v_sin4[k], inverse=inverse
+        )
+        prog.f2fp_bf16_pack(v_out4[k], r_odd, r_even)
+    return v_out4
+
+
+def stage_diagonal_gauge_f32(
+    prog: VRegProgram,
+    vals: Sequence[VReg],
+    scales: Sequence[VReg],
+    *,
+    inverse: bool = False,
+) -> list[VReg]:
+    """Apply SmoothQuant / Po2 diagonal gauge scaling ``D`` or ``D^{-1}`` in FP32.
+
+    Computes ``vals[i] * scales[i]`` when ``inverse=False`` and zero-safe
+    ``vals[i] / scales[i]`` via ``MUFU.RCP`` when ``inverse=True``.
+    """
+    if len(vals) != len(scales):
+        raise ValueError(
+            "stage_diagonal_gauge_f32 length mismatch: "
+            f"{len(vals)} vals vs {len(scales)} scales"
+        )
+    out: list[VReg] = []
+    for idx, (sv, dv) in enumerate(zip(vals, scales)):
+        if inverse:
+            p_nz = prog.fsetp_reg(
+                prog.new_pred(f"dg_nz_{idx}"), CmpOp.NE, dv, VRZ
+            )
+            v_inv = prog.mufu_rcp(prog.new_vreg(f"dg_rcp_{idx}"), dv)
+            qv = prog.fmul(prog.new_vreg(f"dg_out_{idx}"), sv, v_inv)
+            prog.mov_imm(qv, 0, pred=p_nz, neg=True)
+            out.append(qv)
+        else:
+            out.append(prog.fmul(prog.new_vreg(f"dg_out_{idx}"), sv, dv))
+    return out
 
 
 def stage_cta_reduce_sum_to_inv_rms(
@@ -2960,6 +3123,232 @@ def compose_vreg_row_pipeline(
     return prog.assemble()
 
 
+def build_vreg_norm_rope_program(
+    name: str,
+    *,
+    inverse_rope: bool = False,
+    apply_gauge: bool = False,
+    apply_rms_norm: bool = True,
+    inverse_gauge: bool = False,
+    max_regs: int = _SM120_MAX_USABLE_GPRS,
+) -> VRegProgram:
+    """Build a physical-register-free ``VRegProgram`` for ``[RMSNorm] -> RoPE(+-theta) -> [DiagonalGauge]``.
+
+    Implements the Gemma-4 dual-view K-prepare / RoPE forward & adjoint kernel with
+    zero hardcoded physical registers.
+
+    KernelParam ABI (in order):
+      - ``p_x`` (u64): input BF16 ``[M, H]``
+      - ``p_w`` (u64, if ``apply_rms_norm``): RMSNorm weight BF16 ``[H]``
+      - ``p_cos`` (u64): RoPE cosine table FP32 ``[M, H // 2]``
+      - ``p_sin`` (u64): RoPE sine table FP32 ``[M, H // 2]``
+      - ``p_gauge`` (u64, if ``apply_gauge``): diagonal gauge FP32 ``[H]``
+      - ``p_out_y`` (u64): output BF16 ``[M, H]``
+      - ``h_vecs`` (u32): ``H // 8``
+      - ``row_stride_bytes`` (u32): ``H * 2``
+      - ``inv_h`` (f32, if ``apply_rms_norm``): ``1.0 / H``
+      - ``eps`` (f32, if ``apply_rms_norm``): RMSNorm epsilon
+
+    Grid: ``(M, 1, 1)``, Block: ``(128, 1, 1)`` (1 CTA per row, requires ``H % 8 == 0``).
+    """
+    params: list[KernelParam] = [KernelParam("p_x", "u64")]
+    if apply_rms_norm:
+        params.append(KernelParam("p_w", "u64"))
+    params.append(KernelParam("p_cos", "u64"))
+    params.append(KernelParam("p_sin", "u64"))
+    if apply_gauge:
+        params.append(KernelParam("p_gauge", "u64"))
+    params.append(KernelParam("p_out_y", "u64"))
+    params.append(KernelParam("h_vecs", "u32"))
+    params.append(KernelParam("row_stride_bytes", "u32"))
+    if apply_rms_norm:
+        params.append(KernelParam("inv_h", "f32"))
+        params.append(KernelParam("eps", "f32"))
+
+    prog = VRegProgram(
+        name=name,
+        params=params,
+        user_smem_bytes=16 if apply_rms_norm else 0,
+        required_block_dim=(VREG_THREADS_PER_CTA, 1, 1),
+        max_regs=max_regs,
+    )
+
+    u_desc = prog.ensure_global_desc()
+    v_tid = prog.s2r(prog.new_vreg("tid"), SpecialReg.TID_X)
+    v_row = prog.s2r(prog.new_vreg("row_m"), SpecialReg.CTAID_X)
+    v_h_vecs = prog.ldc_param("h_vecs")
+    v_row_stride = prog.ldc_param("row_stride_bytes")
+    assert isinstance(v_h_vecs, VReg) and isinstance(v_row_stride, VReg)
+
+    def _row_ptr(param_name: str, lbl: str) -> VRegBundle:
+        base = prog.ldc_param(param_name, width=MemWidth.B64, name=lbl)
+        assert isinstance(base, VRegBundle)
+        row_p = prog.new_bundle(2, align=2, name=f"{lbl}_row")
+        prog.imad_wide_u32_reg(row_p, v_row, v_row_stride, base)
+        return row_p
+
+    p_x_row = _row_ptr("p_x", "x")
+    v_inv_rms: VReg | None = None
+
+    if apply_rms_norm:
+        v_vec1 = prog.mov_reg(prog.new_vreg("nr_vec1"), v_tid)
+        v_off1 = prog.imad_imm(prog.new_vreg("nr_off1"), v_tid, 16, VRZ)
+        v_sum_sq = prog.mov_imm(prog.new_vreg("nr_sum_sq"), 0)
+
+        lbl_p1_reconv = prog.fresh_label("nr_p1_reconv")
+        lbl_p1_done = prog.fresh_label("nr_p1_done")
+        lbl_p1_loop = prog.fresh_label("nr_p1_loop")
+
+        prog.bssy(lbl_p1_reconv)
+        p_skip1 = prog.isetp_u32_reg(
+            prog.new_pred("p_nr_skip1"), CmpOp.GE, v_vec1, v_h_vecs
+        )
+        prog.bra(lbl_p1_done, pred=p_skip1)
+
+        prog.label(lbl_p1_loop)
+        v_x4_p1 = stage_load_bf16x8(prog, p_x_row, v_off1)
+        for k in range(4):
+            xl = prog.prmt_imm(prog.new_vreg(f"p1_xl_{k}"), v_x4_p1[k], 0x1044, VRZ)
+            xh = prog.prmt_imm(prog.new_vreg(f"p1_xh_{k}"), v_x4_p1[k], 0x3244, VRZ)
+            prog.ffma(v_sum_sq, xl, xl, v_sum_sq)
+            prog.ffma(v_sum_sq, xh, xh, v_sum_sq)
+
+        prog.iadd_imm(v_vec1, v_vec1, VREG_THREADS_PER_CTA)
+        prog.iadd_imm(v_off1, v_off1, VREG_THREADS_PER_CTA * 16)
+        p_cont1 = prog.isetp_u32_reg(
+            prog.new_pred("p_nr_cont1"), CmpOp.LT, v_vec1, v_h_vecs
+        )
+        prog.bra(lbl_p1_loop, pred=p_cont1)
+
+        prog.label(lbl_p1_done)
+        prog.bsync()
+        prog.label(lbl_p1_reconv)
+
+        v_inv_h = prog.ldc_param("inv_h")
+        v_eps = prog.ldc_param("eps")
+        assert isinstance(v_inv_h, VReg) and isinstance(v_eps, VReg)
+        v_inv_rms = stage_cta_reduce_sum_to_inv_rms(
+            prog, v_sum_sq, v_inv_h, v_eps, v_tid, smem_off=0
+        )
+
+    p_cos_row = _row_ptr("p_cos", "cos")
+    p_sin_row = _row_ptr("p_sin", "sin")
+    p_out_y_row = _row_ptr("p_out_y", "out_y")
+    p_w_base = (
+        prog.ldc_param("p_w", width=MemWidth.B64, name="w")
+        if apply_rms_norm
+        else None
+    )
+    p_gauge_base = (
+        prog.ldc_param("p_gauge", width=MemWidth.B64, name="gauge")
+        if apply_gauge
+        else None
+    )
+
+    v_vec2 = prog.mov_reg(prog.new_vreg("nr_vec2"), v_tid)
+    v_off2 = prog.imad_imm(prog.new_vreg("nr_off2"), v_tid, 16, VRZ)
+    p_exit2 = prog.isetp_u32_reg(
+        prog.new_pred("p_nr_exit2"), CmpOp.GE, v_vec2, v_h_vecs
+    )
+    prog.exit(pred=p_exit2)
+
+    lbl_p2_loop = prog.fresh_label("nr_p2_loop")
+    prog.label(lbl_p2_loop)
+
+    v_x4 = stage_load_bf16x8(prog, p_x_row, v_off2)
+    v_cos4 = stage_load_bf16x8(prog, p_cos_row, v_off2)
+    v_sin4 = stage_load_bf16x8(prog, p_sin_row, v_off2)
+
+    if not apply_rms_norm and not apply_gauge:
+        v_out4 = stage_rope_2d_bf16x8(
+            prog, v_x4, v_cos4, v_sin4, inverse=inverse_rope
+        )
+    else:
+        v_w4: VRegBundle | None = None
+        if apply_rms_norm:
+            assert isinstance(p_w_base, VRegBundle)
+            v_w4 = stage_load_bf16x8(prog, p_w_base, v_off2)
+
+        v_g_addr: VRegBundle | None = None
+        if apply_gauge:
+            assert isinstance(p_gauge_base, VRegBundle)
+            v_g_off = prog.imad_imm(prog.new_vreg("nr_g_off"), v_off2, 2, VRZ)
+            v_g_addr = prog.new_bundle(2, align=2, name="nr_g_addr")
+            prog.imad_wide_u32_imm(v_g_addr, v_g_off, 1, p_gauge_base)
+
+        v_out4 = prog.new_bundle(4, align=4, name="nr_out")
+        v_g_cur: VRegBundle | None = None
+        for k in range(4):
+            if apply_gauge and (k % 2 == 0):
+                assert v_g_addr is not None
+                g_ld = prog.ldg_e(
+                    prog.new_bundle(4, align=4, name=f"nr_g_{k}"),
+                    v_g_addr,
+                    u_desc,
+                    width=MemWidth.B128,
+                    offset=0 if k == 0 else 16,
+                )
+                assert isinstance(g_ld, VRegBundle)
+                v_g_cur = g_ld
+
+            xe = prog.prmt_imm(prog.new_vreg(f"nr_xe_{k}"), v_x4[k], 0x1044, VRZ)
+            xo = prog.prmt_imm(prog.new_vreg(f"nr_xo_{k}"), v_x4[k], 0x3244, VRZ)
+            if apply_rms_norm:
+                assert v_inv_rms is not None and v_w4 is not None
+                we = prog.prmt_imm(prog.new_vreg(f"nr_we_{k}"), v_w4[k], 0x1044, VRZ)
+                wo = prog.prmt_imm(prog.new_vreg(f"nr_wo_{k}"), v_w4[k], 0x3244, VRZ)
+                xe = prog.fmul(prog.new_vreg(f"nr_nxe_{k}"), xe, v_inv_rms)
+                xo = prog.fmul(prog.new_vreg(f"nr_nxo_{k}"), xo, v_inv_rms)
+                xe = prog.fmul(prog.new_vreg(f"nr_wxe_{k}"), xe, we)
+                xo = prog.fmul(prog.new_vreg(f"nr_wxo_{k}"), xo, wo)
+
+            re, ro = stage_rope_2d_f32(
+                prog, xe, xo, v_cos4[k], v_sin4[k], inverse=inverse_rope
+            )
+            if apply_gauge:
+                assert v_g_cur is not None
+                g_sub = 2 * (k % 2)
+                re, ro = stage_diagonal_gauge_f32(
+                    prog,
+                    (re, ro),
+                    (v_g_cur[g_sub], v_g_cur[g_sub + 1]),
+                    inverse=inverse_gauge,
+                )
+            prog.f2fp_bf16_pack(v_out4[k], ro, re)
+
+    stage_store_bf16x8(prog, p_out_y_row, v_off2, v_out4)
+
+    prog.iadd_imm(v_vec2, v_vec2, VREG_THREADS_PER_CTA)
+    prog.iadd_imm(v_off2, v_off2, VREG_THREADS_PER_CTA * 16)
+    p_cont2 = prog.isetp_u32_reg(
+        prog.new_pred("p_nr_cont2"), CmpOp.LT, v_vec2, v_h_vecs
+    )
+    prog.bra(lbl_p2_loop, pred=p_cont2)
+    prog.exit()
+    return prog
+
+
+def compose_vreg_norm_rope_cubin(
+    name: str,
+    *,
+    inverse_rope: bool = False,
+    apply_gauge: bool = False,
+    apply_rms_norm: bool = True,
+    inverse_gauge: bool = False,
+    max_regs: int = _SM120_MAX_USABLE_GPRS,
+) -> AssembledCubin:
+    """Compose ``[RMSNorm] -> RoPE(+-theta) -> [DiagonalGauge]`` into an SM120 ELF64 cubin."""
+    prog = build_vreg_norm_rope_program(
+        name,
+        inverse_rope=inverse_rope,
+        apply_gauge=apply_gauge,
+        apply_rms_norm=apply_rms_norm,
+        inverse_gauge=inverse_gauge,
+        max_regs=max_regs,
+    )
+    return prog.assemble()
+
+
 # ---- CodecMicroIR -> Physical-Register-Free VRegSASS Lowering ----
 
 
@@ -3596,18 +3985,24 @@ __all__ = [
     "allocate_registers",
     "analyze_liveness",
     "build_vreg_codec_gemv_program",
+    "build_vreg_norm_rope_program",
     "build_vreg_row_pipeline_program",
     "compose_vreg_codec_gemv_cubin",
+    "compose_vreg_norm_rope_cubin",
     "compose_vreg_row_pipeline",
     "lower_codec_micro_ir_to_vreg",
     "stage_bf16x8_add_f32",
     "stage_cta_reduce_sum_to_inv_rms",
+    "stage_diagonal_gauge_f32",
     "stage_f32x8_accum_sq",
     "stage_fwht64_warp_pair",
+    "stage_layout_swizzle_offset",
     "stage_load_bf16x8",
     "stage_p2p_spin_wait",
     "stage_pack_f32x8_bf16",
     "stage_rms_scale_bf16x8",
+    "stage_rope_2d_bf16x8",
+    "stage_rope_2d_f32",
     "stage_store_bf16x8",
     "stage_swiglu_bf16x8",
     "stage_unpack_bf16x8_f32",

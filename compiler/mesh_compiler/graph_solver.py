@@ -35,7 +35,7 @@ from .cluster_solver import (
     QualityBudgetContract,
     RuntimeCapabilityMatrix,
 )
-from .codec_algebra import CodecExpr
+from .codec_algebra import ATOM_FP4_E2M1, CodecExpr, DiagonalGauge
 from .codec_registry import (
     CODEC_DEFINITIONS,
     CollectiveEffect,
@@ -568,6 +568,63 @@ def _moe_regime_accepts_nvfp4(n, c, mesh, regime):
     return group_rows > int(min_m)
 
 
+_DEFAULT_NVFP4_COMMUTE_CODEC: CodecExpr = DiagonalGauge(ATOM_FP4_E2M1)
+
+
+def decide_nvfp4_commutation_with_egraph(
+    fabric: Any,
+    *,
+    num_tokens: int,
+    hidden_dim: int,
+    top_k: int = 1,
+    ep_axis: str | None = None,
+    nvfp4_codec_expr: CodecExpr | None = None,
+    max_kl_budget: float | None = None,
+    require_lyapunov_stable: bool = True,
+    max_lyapunov_shift: float = 0.015,
+) -> bool:
+    """Decide ``ep_dispatch(quant_nvfp4(x))`` vs ``quant_nvfp4(ep_dispatch(x))`` via EGraph.
+
+    Saturates ``weak_bisim`` commutation on a compact ``bisim_rewrites.EGraph``
+    and extracts the lower-latency plan under ``FabricCodecCostModel`` while
+    enforcing ``lyapunov_stable()`` and ``max_kl_budget``.
+    """
+    if num_tokens <= 0 or hidden_dim <= 0 or (hidden_dim % 16) != 0:
+        return False
+    eff_top_k = max(1, int(top_k))
+    base_bytes = float(int(num_tokens) * int(hidden_dim) * 2)
+    dispatch_bytes = float(int(num_tokens) * eff_top_k * int(hidden_dim) * 2)
+    codec_expr = (
+        nvfp4_codec_expr
+        if nvfp4_codec_expr is not None
+        else _DEFAULT_NVFP4_COMMUTE_CODEC
+    )
+    cost_model = FabricCodecCostModel(
+        fabric=fabric,
+        logical_bytes=dispatch_bytes,
+        codec_exprs={"nvfp4": codec_expr},
+        max_kl_budget=max_kl_budget,
+        require_lyapunov_stable=require_lyapunov_stable,
+        max_lyapunov_shift=max_lyapunov_shift,
+    )
+    eg = EGraph()
+    x = eg.add(ENode("x"))
+    disp_items: list[tuple[str, object]] = [("logical_bytes", dispatch_bytes)]
+    if ep_axis is not None:
+        disp_items.append(("axis", ep_axis))
+    disp = eg.add(ENode("ep_dispatch", (x,), tuple(sorted(disp_items))))
+    root = eg.add(ENode("quant_nvfp4", (disp,), (("logical_bytes", base_bytes),)))
+    eg.saturate_weak_bisim(max_iters=4, rule_groups={"weak_bisim"})
+    best_cost, best_tree, _ = eg.extract_with_model(root, cost_model)
+    if not isfinite(best_cost):
+        return False
+    return (
+        best_tree.op == "ep_dispatch"
+        and len(best_tree.children) == 1
+        and best_tree.children[0].op == "quant_nvfp4"
+    )
+
+
 def _will_commute_nvfp4(n, c, mesh, regime):
     if not c.ep and n.attrs.get("ep_dispatch") is not True:
         return False
@@ -579,11 +636,32 @@ def _will_commute_nvfp4(n, c, mesh, regime):
         return False
     if bool(n.attrs.get("cross_row_input_op", False)):
         return False
-    return not (
-        n.in_types
-        and n.in_types[0].shape
-        and isinstance(n.in_types[0].shape[-1], int)
-        and n.in_types[0].shape[-1] % 16 != 0
+    hidden_dim = 2048
+    if n.in_types and n.in_types[0].shape:
+        raw_h = n.in_types[0].shape[-1]
+        if isinstance(raw_h, int):
+            hidden_dim = raw_h
+        else:
+            with suppress(PlacementTypeError):
+                hidden_dim = int(_extent(raw_h, regime, n.attrs))
+    if hidden_dim <= 0 or (hidden_dim % 16) != 0:
+        return False
+    outer = tuple(ax for ax in c.dp if ax not in c.ep)
+    group_rows = (
+        ceil(regime.batch_seqs * mesh.max_share_for_axes(outer))
+        * regime.query_tokens_per_seq
+    )
+    top_k = max(1, int(n.attrs.get("top_k", getattr(n, "top_k", 1)) or 1))
+    ep_axis = c.ep[0] if len(c.ep) == 1 else None
+    return decide_nvfp4_commutation_with_egraph(
+        mesh,
+        num_tokens=group_rows,
+        hidden_dim=hidden_dim,
+        top_k=top_k,
+        ep_axis=ep_axis,
+        nvfp4_codec_expr=n.attrs.get("nvfp4_codec_expr"),
+        max_kl_budget=n.attrs.get("max_kl_budget"),
+        require_lyapunov_stable=bool(n.attrs.get("require_lyapunov_stable", True)),
     )
 
 

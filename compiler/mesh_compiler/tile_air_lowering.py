@@ -21,8 +21,9 @@ any family-specific monolithic string emitters or ``numpy`` dependencies.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import math
 import re
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .air_emitter import (
     AirKernelSpec,
@@ -46,20 +47,26 @@ from .codec_micro_ir import (
 from .contract_ir import EpilogueSpec, TensorAtom
 from .tile_monoid_ir import (
     AffineGuard,
+    AppleAirTileBackend,
     ContractNode,
+    DualViewPayloadMorphism,
+    LayoutMorphism,
     MapCoordNode,
     MonoidFoldNode,
     MonoidSpec,
     OrthoTransformKind,
+    SplitReductionPlan,
     TensorType,
     TileMonoidProgram,
     TileOpExpr,
+    derive_row_reduce_xor_masks_from_morphism,
 )
 
 # Finite sentinel used inside fast-math AIR kernels so (-inf) - (-inf) can never produce NaN.
 _NEG_SENTINEL_F32 = _f32_llvm_hex(-1.0e30)
 _NEG_EMPTY_THRESH_F32 = _f32_llvm_hex(-1.0e29)
 _NEG_INF_I32_BITS = -8388608  # 0xFF800000 as signed i32
+_E2M1_TABLE_U32 = 0xC8643210  # Packed 2x magnitudes {0,1,2,3,4,6,8,12} -> *0.5 = {0,0.5,1,1.5,2,3,4,6}
 
 
 # ---------------------------------------------------------------------------
@@ -87,6 +94,11 @@ class TileAirLoweringReport:
     tile_m: int = 0
     tile_n: int = 0
     indirect_mode: str = ""
+    is_dual_view_kv: bool = False
+    num_strata: int = 1
+    split_stage: int = 0
+    row_reduce_xor_masks: tuple[int, ...] = ()
+    sram_swizzle_bits: int = 0
 
 
 @dataclass(frozen=True)
@@ -413,6 +425,24 @@ class _AirFuncEmitter:
                 acc = nxt
         return acc if acc is not None else "0"
 
+    def layout_offset_i64(
+        self,
+        layout: LayoutMorphism,
+        coord_vars: Sequence[str],
+        pfx: str = "loff",
+    ) -> str:
+        """Compute exact element offset from a ``LayoutMorphism`` (including ``offset_bytes``)."""
+        terms = list(zip(coord_vars, layout.strides))
+        lin = self.linear_offset_i64(terms, pfx)
+        off_elems = int(layout.offset_bytes) // max(1, int(layout.elem_bytes))
+        if off_elems == 0:
+            return lin
+        if lin == "0":
+            return str(off_elems)
+        tot = self.ssa(f"{pfx}_b")
+        self.emit(f"  {tot} = add nuw i64 {lin}, {off_elems}")
+        return tot
+
     def finalize_function(
         self,
         dyn_args: Sequence[tuple[str, str, str]],
@@ -734,15 +764,239 @@ def _emit_c1_welford_combine(
     return c_out, mu_out, m2_out
 
 
+def _resolve_row_reduce_xor_masks(
+    warp_size: int = 32,
+    *,
+    mma_morphism_fn: Callable[[int], tuple[tuple[int, int], ...]] | None = None,
+) -> tuple[int, ...]:
+    """Derive exact butterfly XOR shuffle masks via ``derive_row_reduce_xor_masks_from_morphism``."""
+    fn = mma_morphism_fn or (lambda lane: ((0, lane),))
+    masks = derive_row_reduce_xor_masks_from_morphism(warp_size, fn)
+    return tuple(reversed(masks))
+
+
+def _emit_layout_swizzle_elem_offset(
+    em: _AirFuncEmitter,
+    layout: LayoutMorphism,
+    elem_off_i32: str,
+    pfx: str = "swz",
+) -> str:
+    """Emit canonical AIR GF(2)^k XOR swizzle via ``LayoutMorphism.emit_swizzle_expr(..., lang='air')``."""
+    if layout.swizzle_bits <= 0:
+        return elem_off_i32
+    eb = max(1, int(layout.elem_bytes))
+    if eb == 1:
+        byte_v = elem_off_i32
+    elif (eb & (eb - 1)) == 0:
+        sh = eb.bit_length() - 1
+        byte_v = em.ssa(f"{pfx}_b")
+        em.emit(f"  {byte_v} = shl nuw i32 {elem_off_i32}, {sh}")
+    else:
+        byte_v = em.ssa(f"{pfx}_b")
+        em.emit(f"  {byte_v} = mul nuw i32 {elem_off_i32}, {eb}")
+    swz_b = em.ssa(f"{pfx}_sb")
+    em.emit_block(layout.emit_swizzle_expr(byte_v, lang="air", int_ty="i32", out_var=swz_b))
+    if eb == 1:
+        return swz_b
+    out_e = em.ssa(f"{pfx}_e")
+    if (eb & (eb - 1)) == 0:
+        sh = eb.bit_length() - 1
+        em.emit(f"  {out_e} = lshr i32 {swz_b}, {sh}")
+    else:
+        em.emit(f"  {out_e} = udiv i32 {swz_b}, {eb}")
+    return out_e
+
+
+def _emit_fast_sincos_f32(
+    em: _AirFuncEmitter,
+    angle_f32: str,
+    pfx: str = "sc",
+) -> tuple[str, str]:
+    """Branchless FP32 Cody-Waite range-reduced ``(cos(angle), sin(angle))`` in pure AIR SSA."""
+    # Exact 3-part Cody-Waite split of pi/2 (no fast-math reassoc on range reduction!)
+    inv_pi2 = _f32_llvm_hex(2.0 / math.pi)
+    pi2_hi = _f32_llvm_hex(1.5703125)
+    pi2_mid = _f32_llvm_hex(16232.0 / float(1 << 25))
+    pi2_lo = _f32_llvm_hex(math.pi / 2.0 - 1.5703125 - (16232.0 / float(1 << 25)))
+
+    q_raw = em.ssa(f"{pfx}_qr")
+    q_flt = em.ssa(f"{pfx}_qf")
+    q_i32 = em.ssa(f"{pfx}_qi")
+    t0 = em.ssa(f"{pfx}_t0")
+    r0 = em.ssa(f"{pfx}_r0")
+    t1 = em.ssa(f"{pfx}_t1")
+    r1 = em.ssa(f"{pfx}_r1")
+    t2 = em.ssa(f"{pfx}_t2")
+    r = em.ssa(f"{pfx}_r")
+    r2 = em.ssa(f"{pfx}_r2")
+
+    em.emit(f"  {q_raw} = fmul fast float {angle_f32}, {inv_pi2}")
+    em.emit(f"  {q_flt} = call fast float @air.fast_rint.f32(float {q_raw}) #11")
+    em.emit(f"  {q_i32} = fptosi float {q_flt} to i32")
+    em.emit(f"  {t0} = fmul float {q_flt}, {pi2_hi}")
+    em.emit(f"  {r0} = fsub float {angle_f32}, {t0}")
+    em.emit(f"  {t1} = fmul float {q_flt}, {pi2_mid}")
+    em.emit(f"  {r1} = fsub float {r0}, {t1}")
+    em.emit(f"  {t2} = fmul float {q_flt}, {pi2_lo}")
+    em.emit(f"  {r} = fsub float {r1}, {t2}")
+    em.emit(f"  {r2} = fmul fast float {r}, {r}")
+
+    # Degree-9 Taylor/Horner for sin(r) on [-pi/4, pi/4]
+    s3 = em.ssa(f"{pfx}_s3")
+    s3a = em.ssa(f"{pfx}_s3a")
+    s2 = em.ssa(f"{pfx}_s2")
+    s2a = em.ssa(f"{pfx}_s2a")
+    s1 = em.ssa(f"{pfx}_s1")
+    s1a = em.ssa(f"{pfx}_s1a")
+    r3 = em.ssa(f"{pfx}_r3")
+    sp = em.ssa(f"{pfx}_sp")
+    s_poly = em.ssa(f"{pfx}_s")
+    em.emit(f"  {s3} = fmul fast float {r2}, {_f32_llvm_hex(1.0 / 362880.0)}")
+    em.emit(f"  {s3a} = fadd fast float {s3}, {_f32_llvm_hex(-1.0 / 5040.0)}")
+    em.emit(f"  {s2} = fmul fast float {r2}, {s3a}")
+    em.emit(f"  {s2a} = fadd fast float {s2}, {_f32_llvm_hex(1.0 / 120.0)}")
+    em.emit(f"  {s1} = fmul fast float {r2}, {s2a}")
+    em.emit(f"  {s1a} = fadd fast float {s1}, {_f32_llvm_hex(-1.0 / 6.0)}")
+    em.emit(f"  {r3} = fmul fast float {r}, {r2}")
+    em.emit(f"  {sp} = fmul fast float {r3}, {s1a}")
+    em.emit(f"  {s_poly} = fadd fast float {r}, {sp}")
+
+    # Degree-8 Taylor/Horner for cos(r) on [-pi/4, pi/4]
+    c3 = em.ssa(f"{pfx}_c3")
+    c3a = em.ssa(f"{pfx}_c3a")
+    c2 = em.ssa(f"{pfx}_c2")
+    c2a = em.ssa(f"{pfx}_c2a")
+    c1 = em.ssa(f"{pfx}_c1")
+    c1a = em.ssa(f"{pfx}_c1a")
+    cp = em.ssa(f"{pfx}_cp")
+    c_poly = em.ssa(f"{pfx}_c")
+    em.emit(f"  {c3} = fmul fast float {r2}, {_f32_llvm_hex(1.0 / 40320.0)}")
+    em.emit(f"  {c3a} = fadd fast float {c3}, {_f32_llvm_hex(-1.0 / 720.0)}")
+    em.emit(f"  {c2} = fmul fast float {r2}, {c3a}")
+    em.emit(f"  {c2a} = fadd fast float {c2}, {_f32_llvm_hex(1.0 / 24.0)}")
+    em.emit(f"  {c1} = fmul fast float {r2}, {c2a}")
+    em.emit(f"  {c1a} = fadd fast float {c1}, {_f32_llvm_hex(-0.5)}")
+    em.emit(f"  {cp} = fmul fast float {r2}, {c1a}")
+    em.emit(f"  {c_poly} = fadd fast float 1.000000e+00, {cp}")
+
+    # Exact branchless quadrant reconstruction
+    quad = em.ssa(f"{pfx}_qd")
+    qb0 = em.ssa(f"{pfx}_qb0")
+    swap = em.ssa(f"{pfx}_swp")
+    c_abs = em.ssa(f"{pfx}_ca")
+    s_abs = em.ssa(f"{pfx}_sa")
+    qp1 = em.ssa(f"{pfx}_qp1")
+    ncb = em.ssa(f"{pfx}_ncb")
+    neg_c = em.ssa(f"{pfx}_nc")
+    nsb = em.ssa(f"{pfx}_nsb")
+    neg_s = em.ssa(f"{pfx}_ns")
+    c_neg = em.ssa(f"{pfx}_cn")
+    s_neg = em.ssa(f"{pfx}_sn")
+    cos_v = em.ssa(f"{pfx}_cos")
+    sin_v = em.ssa(f"{pfx}_sin")
+    em.emit(f"  {quad} = and i32 {q_i32}, 3")
+    em.emit(f"  {qb0} = and i32 {quad}, 1")
+    em.emit(f"  {swap} = icmp ne i32 {qb0}, 0")
+    em.emit(f"  {c_abs} = select i1 {swap}, float {s_poly}, float {c_poly}")
+    em.emit(f"  {s_abs} = select i1 {swap}, float {c_poly}, float {s_poly}")
+    em.emit(f"  {qp1} = add i32 {quad}, 1")
+    em.emit(f"  {ncb} = and i32 {qp1}, 2")
+    em.emit(f"  {neg_c} = icmp ne i32 {ncb}, 0")
+    em.emit(f"  {nsb} = and i32 {quad}, 2")
+    em.emit(f"  {neg_s} = icmp ne i32 {nsb}, 0")
+    em.emit(f"  {c_neg} = fneg fast float {c_abs}")
+    em.emit(f"  {s_neg} = fneg fast float {s_abs}")
+    em.emit(f"  {cos_v} = select i1 {neg_c}, float {c_neg}, float {c_abs}")
+    em.emit(f"  {sin_v} = select i1 {neg_s}, float {s_neg}, float {s_abs}")
+    return cos_v, sin_v
+
+
+def _emit_e2m1_decode_f32(em: _AirFuncEmitter, nib_i32: str, pfx: str = "e2m1") -> str:
+    """Exact NVFP4 E2M1 4-bit nibble -> FP32 decode via packed LUT ``0xC8643210``."""
+    m = em.ssa(f"{pfx}_m")
+    sh = em.ssa(f"{pfx}_sh")
+    lut = em.ssa(f"{pfx}_lut")
+    m2 = em.ssa(f"{pfx}_m2")
+    mf = em.ssa(f"{pfx}_mf")
+    pos = em.ssa(f"{pfx}_pos")
+    neg = em.ssa(f"{pfx}_neg")
+    sb = em.ssa(f"{pfx}_sb")
+    isneg = em.ssa(f"{pfx}_in")
+    out = em.ssa(f"{pfx}_v")
+    em.emit(f"  {m} = and i32 {nib_i32}, 7")
+    em.emit(f"  {sh} = shl nuw i32 {m}, 2")
+    em.emit(f"  {lut} = lshr i32 {_E2M1_TABLE_U32}, {sh}")
+    em.emit(f"  {m2} = and i32 {lut}, 15")
+    em.emit(f"  {mf} = uitofp i32 {m2} to float")
+    em.emit(f"  {pos} = fmul fast float {mf}, {_f32_llvm_hex(0.5)}")
+    em.emit(f"  {neg} = fneg fast float {pos}")
+    em.emit(f"  {sb} = and i32 {nib_i32}, 8")
+    em.emit(f"  {isneg} = icmp ne i32 {sb}, 0")
+    em.emit(f"  {out} = select i1 {isneg}, float {neg}, float {pos}")
+    return out
+
+
+def _emit_e4m3_decode_f32(em: _AirFuncEmitter, u32_val: str, pfx: str = "e4m3") -> str:
+    """Exact FP8 E4M3FN byte (zero-extended i32) -> FP32 decode."""
+    sb = em.ssa(f"{pfx}_sb")
+    s31 = em.ssa(f"{pfx}_s31")
+    e0 = em.ssa(f"{pfx}_e0")
+    e = em.ssa(f"{pfx}_e")
+    m = em.ssa(f"{pfx}_m")
+    issub = em.ssa(f"{pfx}_sub")
+    e15 = em.ssa(f"{pfx}_e15")
+    m7 = em.ssa(f"{pfx}_m7")
+    isnan = em.ssa(f"{pfx}_nan")
+    mf = em.ssa(f"{pfx}_mf")
+    smag = em.ssa(f"{pfx}_smag")
+    sneg = em.ssa(f"{pfx}_sneg")
+    hs = em.ssa(f"{pfx}_hs")
+    subv = em.ssa(f"{pfx}_subv")
+    ep = em.ssa(f"{pfx}_ep")
+    es = em.ssa(f"{pfx}_es")
+    ms = em.ssa(f"{pfx}_ms")
+    nb0 = em.ssa(f"{pfx}_nb0")
+    nb = em.ssa(f"{pfx}_nb")
+    nv = em.ssa(f"{pfx}_nv")
+    v0 = em.ssa(f"{pfx}_v0")
+    out = em.ssa(f"{pfx}_v")
+    em.emit(f"  {sb} = and i32 {u32_val}, 128")
+    em.emit(f"  {s31} = shl i32 {sb}, 24")
+    em.emit(f"  {e0} = lshr i32 {u32_val}, 3")
+    em.emit(f"  {e} = and i32 {e0}, 15")
+    em.emit(f"  {m} = and i32 {u32_val}, 7")
+    em.emit(f"  {issub} = icmp eq i32 {e}, 0")
+    em.emit(f"  {e15} = icmp eq i32 {e}, 15")
+    em.emit(f"  {m7} = icmp eq i32 {m}, 7")
+    em.emit(f"  {isnan} = and i1 {e15}, {m7}")
+    em.emit(f"  {mf} = uitofp i32 {m} to float")
+    em.emit(f"  {smag} = fmul fast float {mf}, {_f32_llvm_hex(1.0 / 512.0)}")
+    em.emit(f"  {sneg} = fneg fast float {smag}")
+    em.emit(f"  {hs} = icmp ne i32 {sb}, 0")
+    em.emit(f"  {subv} = select i1 {hs}, float {sneg}, float {smag}")
+    em.emit(f"  {ep} = add nuw i32 {e}, 120")
+    em.emit(f"  {es} = shl i32 {ep}, 23")
+    em.emit(f"  {ms} = shl i32 {m}, 20")
+    em.emit(f"  {nb0} = or i32 {s31}, {es}")
+    em.emit(f"  {nb} = or i32 {nb0}, {ms}")
+    em.emit(f"  {nv} = bitcast i32 {nb} to float")
+    em.emit(f"  {v0} = select i1 {issub}, float {subv}, float {nv}")
+    em.emit(f"  {out} = select i1 {isnan}, float 0.000000e+00, float {v0}")
+    return out
+
+
 def _emit_c1_simd_butterfly_reduce(
     em: _AirFuncEmitter,
     combine_kind: str,
     carriers: tuple[str, ...],
     pfx: str = "bfly",
+    *,
+    xor_masks: Sequence[int] | None = None,
 ) -> tuple[str, ...]:
-    """Unified 5-step in-register SIMD-group butterfly tree reduction for ANY ``ALG_C1_LIFTED`` monoid."""
+    """Unified in-register SIMD-group butterfly tree reduction with morphism-derived XOR masks."""
+    masks = tuple(int(m) for m in xor_masks) if xor_masks is not None else _resolve_row_reduce_xor_masks(32)
     cur = carriers
-    for st, mask in enumerate((16, 8, 4, 2, 1)):
+    for st, mask in enumerate(masks):
         peers: list[str] = []
         for ci, cvar in enumerate(cur):
             pv = em.ssa(f"{pfx}_s{st}_c{ci}")
@@ -951,6 +1205,439 @@ def _lower_c0_contract_codec_kernel(
     return spec, em.finalize_function(dyn_args)
 
 
+def _lower_c0_multi_stratum_contract_kernel(
+    prog: TileMonoidProgram,
+    kernel_name: str,
+    plan: _FusedEpiloguePlan,
+) -> tuple[AirKernelSpec, str]:
+    """Lower multi-stratum mixed-precision ``ContractNode`` (e.g. ``BF16 [0..K_hi) + NVFP4/INT8 [K_hi..K)``)
+    accumulating ALL strata into ONE FP32 accumulator."""
+    contracts, maps = _find_nodes(prog.fold)
+    if not contracts:
+        raise ValueError(f"C0 program {prog.name!r} has no ContractNode in fold.body")
+    cn = contracts[0]
+    B, M, N, K = int(prog.batch), int(cn.m), int(cn.n), int(cn.k)
+    strata = cn.rhs.domain.strata
+    if not strata:
+        raise ValueError(f"Multi-stratum ContractNode {cn.name!r} has empty rhs strata")
+
+    a_atom = cn.lhs.primary_atom
+    o_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else TensorAtom.BF16
+    _, a_dty, _ = _atom_llvm_ty(a_atom)
+    _, o_dty, _ = _atom_llvm_ty(o_atom)
+
+    a_st = cn.lhs.layout.strides
+    o_st = prog.epilogue.out_type.layout.strides if prog.epilogue.out_type is not None else (M * N, N, 1)
+    sa_b, sa_m, sa_k = (a_st[-3] if len(a_st) >= 3 else M * K, a_st[-2] if len(a_st) >= 2 else K, a_st[-1])
+    so_b, so_m, so_n = (o_st[-3] if len(o_st) >= 3 else M * N, o_st[-2] if len(o_st) >= 2 else N, o_st[-1])
+    a_off_elems = int(cn.lhs.layout.offset_bytes) // max(1, int(cn.lhs.layout.elem_bytes))
+    o_off_elems = (
+        int(prog.epilogue.out_type.layout.offset_bytes)
+        // max(1, int(prog.epilogue.out_type.layout.elem_bytes))
+        if prog.epilogue.out_type is not None
+        else 0
+    )
+
+    dyn_args_l: list[tuple[str, str, str]] = [("buf_r", a_dty, "A")]
+    stratum_bufs: list[dict[str, Any]] = []
+    for si, st in enumerate(strata):
+        col_start = int(st.col_start)
+        col_ext = int(st.col_extent)
+        atom = st.atom
+        sg = int(st.scale_group)
+        info: dict[str, Any] = {
+            "idx": si,
+            "col_start": col_start,
+            "col_ext": col_ext,
+            "atom": atom,
+            "scale_group": sg,
+            "data_arg": "",
+            "scale_arg": None,
+            "n_groups": 0,
+            "eff_sg": 0,
+        }
+        if atom in (TensorAtom.BF16, TensorAtom.FP32):
+            _, s_dty, _ = _atom_llvm_ty(atom)
+            nm = f"B_S{si}"
+            dyn_args_l.append(("buf_r", s_dty, nm))
+            info["data_arg"] = nm
+        elif atom in (TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM):
+            if (col_ext % 2) != 0:
+                raise ValueError(f"Packed 4-bit stratum {si} requires even col_extent, got {col_ext}")
+            dnm = f"B_S{si}_DATA"
+            dyn_args_l.append(("buf_r", "u8", dnm))
+            info["data_arg"] = dnm
+            if sg != 0:
+                eff_sg = col_ext if sg < 0 else sg
+                n_groups = 1 if sg < 0 else (col_ext + eff_sg - 1) // eff_sg
+                snm = f"B_S{si}_SCALE"
+                dyn_args_l.append(("buf_r", "float", snm))
+                info["scale_arg"] = snm
+                info["n_groups"] = n_groups
+                info["eff_sg"] = eff_sg
+        elif atom in (TensorAtom.INT8_SYM, TensorAtom.FP8_E4M3):
+            dnm = f"B_S{si}_DATA"
+            dyn_args_l.append(("buf_r", "u8", dnm))
+            info["data_arg"] = dnm
+            if sg != 0:
+                eff_sg = col_ext if sg < 0 else sg
+                n_groups = 1 if sg < 0 else (col_ext + eff_sg - 1) // eff_sg
+                snm = f"B_S{si}_SCALE"
+                dyn_args_l.append(("buf_r", "float", snm))
+                info["scale_arg"] = snm
+                info["n_groups"] = n_groups
+                info["eff_sg"] = eff_sg
+        else:
+            raise ValueError(f"Unsupported multi-stratum atom: {atom!r}")
+        stratum_bufs.append(info)
+
+    dyn_args_l.append(("buf_w", o_dty, "O"))
+    if plan.has_bias:
+        dyn_args_l.append(("buf_r", "float", "BIAS"))
+    if plan.has_residual:
+        dyn_args_l.append(("buf_r", o_dty, "RES"))
+    dyn_args_l.extend([("lane", "", "lane"), ("group_u3", "", "group")])
+    dyn_args = tuple(dyn_args_l)
+
+    em = _AirFuncEmitter(kernel_name)
+    em.emit("  %m_idx = extractelement <3 x i32> %group, i64 0")
+    em.emit("  %n_blk = extractelement <3 x i32> %group, i64 1")
+    em.emit("  %b_idx = extractelement <3 x i32> %group, i64 2")
+
+    m_ok = em.ssa("m_ok")
+    b_ok = em.ssa("b_ok")
+    mb_ok = em.ssa("mb_ok")
+    em.emit(f"  {m_ok} = icmp ult i32 %m_idx, {M}")
+    em.emit(f"  {b_ok} = icmp ult i32 %b_idx, {B}")
+    em.emit(f"  {mb_ok} = and i1 {m_ok}, {b_ok}")
+    do_row = em.lbl("do_row")
+    ret_blk = em.lbl("ret")
+    em.emit(f"  br i1 {mb_ok}, label %{do_row}, label %{ret_blk}")
+
+    em.label(do_row)
+    a_base = em.linear_offset_i64([("%b_idx", sa_b), ("%m_idx", sa_m)], "ab")
+    if a_off_elems != 0:
+        ab_adj = em.ssa("ab_off")
+        em.emit(f"  {ab_adj} = add nuw i64 {a_base}, {a_off_elems}")
+        a_base = ab_adj
+
+    def _emit_a_load(k_i32: str, pfx: str) -> str:
+        k64 = em.ssa(f"{pfx}_k64")
+        em.emit(f"  {k64} = zext i32 {k_i32} to i64")
+        if sa_k == 1:
+            a_off = k64
+        else:
+            a_off = em.ssa(f"{pfx}_ao")
+            em.emit(f"  {a_off} = mul nuw i64 {k64}, {int(sa_k)}")
+        a_idx = em.ssa(f"{pfx}_ai")
+        em.emit(f"  {a_idx} = add nuw i64 {a_base}, {a_off}")
+        return em.load_elem_f32("%A", a_idx, a_atom, f"{pfx}_a")
+
+    def _compute_one_col(n_var: str, pfx: str) -> tuple[str, str]:
+        n_ok = em.ssa(f"{pfx}_nok")
+        em.emit(f"  {n_ok} = icmp ult i32 {n_var}, {N}")
+        do_c = em.lbl(f"{pfx}_do")
+        mg_c = em.lbl(f"{pfx}_mg")
+        skip_pred = em.cur_block
+        em.emit(f"  br i1 {n_ok}, label %{do_c}, label %{mg_c}")
+
+        em.label(do_c)
+        acc_cur = "0.000000e+00"
+        for info in stratum_bufs:
+            si = info["idx"]
+            col_start = info["col_start"]
+            col_ext = info["col_ext"]
+            atom = info["atom"]
+            data_buf = f"%{info['data_arg']}"
+            scale_arg = info["scale_arg"]
+            n_groups = info["n_groups"]
+            eff_sg = info["eff_sg"]
+            spfx = f"{pfx}_s{si}"
+
+            if col_ext <= 0:
+                continue
+
+            if atom in (TensorAtom.BF16, TensorAtom.FP32):
+                b_base = em.linear_offset_i64([("%b_idx", N * col_ext), (n_var, col_ext)], f"{spfx}_bb")
+                hdr = em.lbl(f"{spfx}_hdr")
+                body = em.lbl(f"{spfx}_body")
+                done = em.lbl(f"{spfx}_done")
+                pred = em.cur_block
+                em.emit(f"  br label %{hdr}")
+                em.label(hdr)
+                j_phi = em.ssa(f"{spfx}_j")
+                a_phi = em.ssa(f"{spfx}_acc")
+                j_nxt = em.ssa(f"{spfx}_jn")
+                a_nxt = em.ssa(f"{spfx}_an")
+                em.emit(f"  {j_phi} = phi i32 [ 0, %{pred} ], [ {j_nxt}, %{body} ]")
+                em.emit(f"  {a_phi} = phi float [ {acc_cur}, %{pred} ], [ {a_nxt}, %{body} ]")
+                cond = em.ssa(f"{spfx}_cnd")
+                em.emit(f"  {cond} = icmp ult i32 {j_phi}, {col_ext}")
+                em.emit(f"  br i1 {cond}, label %{body}, label %{done}")
+
+                em.label(body)
+                if col_start == 0:
+                    k_var = j_phi
+                else:
+                    k_var = em.ssa(f"{spfx}_kg")
+                    em.emit(f"  {k_var} = add nuw i32 {j_phi}, {col_start}")
+                av = _emit_a_load(k_var, f"{spfx}_al")
+                j64 = em.ssa(f"{spfx}_j64")
+                b_idx = em.ssa(f"{spfx}_bi")
+                em.emit(f"  {j64} = zext i32 {j_phi} to i64")
+                em.emit(f"  {b_idx} = add nuw i64 {b_base}, {j64}")
+                bv = em.load_elem_f32(data_buf, b_idx, atom, f"{spfx}_bl")
+                prd = em.ssa(f"{spfx}_p")
+                em.emit(f"  {prd} = fmul fast float {av}, {bv}")
+                em.emit(f"  {a_nxt} = fadd fast float {a_phi}, {prd}")
+                em.emit(f"  {j_nxt} = add nuw i32 {j_phi}, 1")
+                em.emit(f"  br label %{hdr}")
+                em.label(done)
+                acc_cur = a_phi
+
+            elif atom in (TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM):
+                n_bytes = col_ext // 2
+                d_base = em.linear_offset_i64([("%b_idx", N * n_bytes), (n_var, n_bytes)], f"{spfx}_db")
+                s_base = (
+                    em.linear_offset_i64([("%b_idx", N * n_groups), (n_var, n_groups)], f"{spfx}_sb")
+                    if scale_arg is not None
+                    else None
+                )
+                hdr = em.lbl(f"{spfx}_hdr")
+                body = em.lbl(f"{spfx}_body")
+                done = em.lbl(f"{spfx}_done")
+                pred = em.cur_block
+                em.emit(f"  br label %{hdr}")
+                em.label(hdr)
+                bi_phi = em.ssa(f"{spfx}_bi")
+                a_phi = em.ssa(f"{spfx}_acc")
+                bi_nxt = em.ssa(f"{spfx}_bin")
+                a_nxt = em.ssa(f"{spfx}_an")
+                em.emit(f"  {bi_phi} = phi i32 [ 0, %{pred} ], [ {bi_nxt}, %{body} ]")
+                em.emit(f"  {a_phi} = phi float [ {acc_cur}, %{pred} ], [ {a_nxt}, %{body} ]")
+                cond = em.ssa(f"{spfx}_cnd")
+                em.emit(f"  {cond} = icmp ult i32 {bi_phi}, {n_bytes}")
+                em.emit(f"  br i1 {cond}, label %{body}, label %{done}")
+
+                em.label(body)
+                bi64 = em.ssa(f"{spfx}_bi64")
+                d_idx = em.ssa(f"{spfx}_di")
+                d_ptr = em.ssa(f"{spfx}_dp")
+                raw_b = em.ssa(f"{spfx}_rb")
+                u32_b = em.ssa(f"{spfx}_u32")
+                lo_nib = em.ssa(f"{spfx}_lo")
+                hi_nib = em.ssa(f"{spfx}_hi")
+                em.emit(f"  {bi64} = zext i32 {bi_phi} to i64")
+                em.emit(f"  {d_idx} = add nuw i64 {d_base}, {bi64}")
+                em.emit(f"  {d_ptr} = getelementptr inbounds i8, i8 addrspace(1)* {data_buf}, i64 {d_idx}")
+                em.emit(f"  {raw_b} = load i8, i8 addrspace(1)* {d_ptr}, align 1")
+                em.emit(f"  {u32_b} = zext i8 {raw_b} to i32")
+                em.emit(f"  {lo_nib} = and i32 {u32_b}, 15")
+                em.emit(f"  {hi_nib} = lshr i32 {u32_b}, 4")
+
+                if atom == TensorAtom.NVFP4_E2M1:
+                    w0 = _emit_e2m1_decode_f32(em, lo_nib, f"{spfx}_w0")
+                    w1 = _emit_e2m1_decode_f32(em, hi_nib, f"{spfx}_w1")
+                else:
+                    sh0 = em.ssa(f"{spfx}_sh0")
+                    sx0 = em.ssa(f"{spfx}_sx0")
+                    w0 = em.ssa(f"{spfx}_w0")
+                    sh1 = em.ssa(f"{spfx}_sh1")
+                    sx1 = em.ssa(f"{spfx}_sx1")
+                    w1 = em.ssa(f"{spfx}_w1")
+                    em.emit(f"  {sh0} = shl i32 {lo_nib}, 28")
+                    em.emit(f"  {sx0} = ashr i32 {sh0}, 28")
+                    em.emit(f"  {w0} = sitofp i32 {sx0} to float")
+                    em.emit(f"  {sh1} = shl i32 {hi_nib}, 28")
+                    em.emit(f"  {sx1} = ashr i32 {sh1}, 28")
+                    em.emit(f"  {w1} = sitofp i32 {sx1} to float")
+
+                k_loc0 = em.ssa(f"{spfx}_kl0")
+                em.emit(f"  {k_loc0} = shl nuw i32 {bi_phi}, 1")
+                if scale_arg is not None and s_base is not None:
+                    if n_groups == 1:
+                        sc_idx = s_base
+                    else:
+                        g_i32 = em.ssa(f"{spfx}_g")
+                        if (eff_sg & (eff_sg - 1)) == 0:
+                            em.emit(f"  {g_i32} = lshr i32 {k_loc0}, {eff_sg.bit_length() - 1}")
+                        else:
+                            em.emit(f"  {g_i32} = udiv i32 {k_loc0}, {eff_sg}")
+                        g64 = em.ssa(f"{spfx}_g64")
+                        sc_idx = em.ssa(f"{spfx}_si")
+                        em.emit(f"  {g64} = zext i32 {g_i32} to i64")
+                        em.emit(f"  {sc_idx} = add nuw i64 {s_base}, {g64}")
+                    sc_v = em.load_elem_f32(f"%{scale_arg}", sc_idx, TensorAtom.FP32, f"{spfx}_sc")
+                    w0_s = em.ssa(f"{spfx}_w0s")
+                    w1_s = em.ssa(f"{spfx}_w1s")
+                    em.emit(f"  {w0_s} = fmul fast float {w0}, {sc_v}")
+                    em.emit(f"  {w1_s} = fmul fast float {w1}, {sc_v}")
+                    w0, w1 = w0_s, w1_s
+
+                if col_start == 0:
+                    kg0 = k_loc0
+                else:
+                    kg0 = em.ssa(f"{spfx}_kg0")
+                    em.emit(f"  {kg0} = add nuw i32 {k_loc0}, {col_start}")
+                kg1 = em.ssa(f"{spfx}_kg1")
+                em.emit(f"  {kg1} = add nuw i32 {kg0}, 1")
+                a0 = _emit_a_load(kg0, f"{spfx}_a0")
+                a1 = _emit_a_load(kg1, f"{spfx}_a1")
+                p0 = em.ssa(f"{spfx}_p0")
+                p1 = em.ssa(f"{spfx}_p1")
+                a_mid = em.ssa(f"{spfx}_am")
+                em.emit(f"  {p0} = fmul fast float {a0}, {w0}")
+                em.emit(f"  {p1} = fmul fast float {a1}, {w1}")
+                em.emit(f"  {a_mid} = fadd fast float {a_phi}, {p0}")
+                em.emit(f"  {a_nxt} = fadd fast float {a_mid}, {p1}")
+                em.emit(f"  {bi_nxt} = add nuw i32 {bi_phi}, 1")
+                em.emit(f"  br label %{hdr}")
+                em.label(done)
+                acc_cur = a_phi
+
+            elif atom in (TensorAtom.INT8_SYM, TensorAtom.FP8_E4M3):
+                d_base = em.linear_offset_i64([("%b_idx", N * col_ext), (n_var, col_ext)], f"{spfx}_db")
+                s_base = (
+                    em.linear_offset_i64([("%b_idx", N * n_groups), (n_var, n_groups)], f"{spfx}_sb")
+                    if scale_arg is not None
+                    else None
+                )
+                hdr = em.lbl(f"{spfx}_hdr")
+                body = em.lbl(f"{spfx}_body")
+                done = em.lbl(f"{spfx}_done")
+                pred = em.cur_block
+                em.emit(f"  br label %{hdr}")
+                em.label(hdr)
+                j_phi = em.ssa(f"{spfx}_j")
+                a_phi = em.ssa(f"{spfx}_acc")
+                j_nxt = em.ssa(f"{spfx}_jn")
+                a_nxt = em.ssa(f"{spfx}_an")
+                em.emit(f"  {j_phi} = phi i32 [ 0, %{pred} ], [ {j_nxt}, %{body} ]")
+                em.emit(f"  {a_phi} = phi float [ {acc_cur}, %{pred} ], [ {a_nxt}, %{body} ]")
+                cond = em.ssa(f"{spfx}_cnd")
+                em.emit(f"  {cond} = icmp ult i32 {j_phi}, {col_ext}")
+                em.emit(f"  br i1 {cond}, label %{body}, label %{done}")
+
+                em.label(body)
+                j64 = em.ssa(f"{spfx}_j64")
+                d_idx = em.ssa(f"{spfx}_di")
+                d_ptr = em.ssa(f"{spfx}_dp")
+                raw_b = em.ssa(f"{spfx}_rb")
+                em.emit(f"  {j64} = zext i32 {j_phi} to i64")
+                em.emit(f"  {d_idx} = add nuw i64 {d_base}, {j64}")
+                em.emit(f"  {d_ptr} = getelementptr inbounds i8, i8 addrspace(1)* {data_buf}, i64 {d_idx}")
+                em.emit(f"  {raw_b} = load i8, i8 addrspace(1)* {d_ptr}, align 1")
+                if atom == TensorAtom.INT8_SYM:
+                    wv = em.ssa(f"{spfx}_wv")
+                    em.emit(f"  {wv} = sitofp i8 {raw_b} to float")
+                else:
+                    u32_b = em.ssa(f"{spfx}_u32")
+                    em.emit(f"  {u32_b} = zext i8 {raw_b} to i32")
+                    wv = _emit_e4m3_decode_f32(em, u32_b, f"{spfx}_fp8")
+                if scale_arg is not None and s_base is not None:
+                    if n_groups == 1:
+                        sc_idx = s_base
+                    else:
+                        g_i32 = em.ssa(f"{spfx}_g")
+                        if (eff_sg & (eff_sg - 1)) == 0:
+                            em.emit(f"  {g_i32} = lshr i32 {j_phi}, {eff_sg.bit_length() - 1}")
+                        else:
+                            em.emit(f"  {g_i32} = udiv i32 {j_phi}, {eff_sg}")
+                        g64 = em.ssa(f"{spfx}_g64")
+                        sc_idx = em.ssa(f"{spfx}_si")
+                        em.emit(f"  {g64} = zext i32 {g_i32} to i64")
+                        em.emit(f"  {sc_idx} = add nuw i64 {s_base}, {g64}")
+                    sc_v = em.load_elem_f32(f"%{scale_arg}", sc_idx, TensorAtom.FP32, f"{spfx}_sc")
+                    wvs = em.ssa(f"{spfx}_wvs")
+                    em.emit(f"  {wvs} = fmul fast float {wv}, {sc_v}")
+                    wv = wvs
+                if col_start == 0:
+                    k_var = j_phi
+                else:
+                    k_var = em.ssa(f"{spfx}_kg")
+                    em.emit(f"  {k_var} = add nuw i32 {j_phi}, {col_start}")
+                av = _emit_a_load(k_var, f"{spfx}_al")
+                prd = em.ssa(f"{spfx}_p")
+                em.emit(f"  {prd} = fmul fast float {av}, {wv}")
+                em.emit(f"  {a_nxt} = fadd fast float {a_phi}, {prd}")
+                em.emit(f"  {j_nxt} = add nuw i32 {j_phi}, 1")
+                em.emit(f"  br label %{hdr}")
+                em.label(done)
+                acc_cur = a_phi
+
+        val = acc_cur
+        for mi, mnode in enumerate(maps):
+            val = _emit_map_coord_value_f32(em, mnode, val, f"{pfx}_mc{mi}")
+        bias_idx = em.linear_offset_i64([(n_var, 1)], f"{pfx}_bi") if plan.has_bias else None
+        res_idx = (
+            em.linear_offset_i64([("%b_idx", so_b), ("%m_idx", so_m), (n_var, so_n)], f"{pfx}_ri")
+            if plan.has_residual
+            else None
+        )
+        val = _emit_fused_epilogue_f32(
+            em, val, plan,
+            bias_buf="%BIAS" if plan.has_bias else None,
+            bias_idx64=bias_idx,
+            bias_atom=TensorAtom.FP32,
+            res_buf="%RES" if plan.has_residual else None,
+            res_idx64=res_idx,
+            res_atom=o_atom,
+            pfx=f"{pfx}_ep",
+        )
+        done_pred = em.cur_block
+        em.emit(f"  br label %{mg_c}")
+
+        em.label(mg_c)
+        v_phi = em.ssa(f"{pfx}_v")
+        em.emit(f"  {v_phi} = phi float [ 0.000000e+00, %{skip_pred} ], [ {val}, %{done_pred} ]")
+        return v_phi, n_ok
+
+    def _emit_o_store(n_var: str, val_f32: str, pfx: str) -> None:
+        o_idx = em.linear_offset_i64([("%b_idx", so_b), ("%m_idx", so_m), (n_var, so_n)], f"{pfx}_oi")
+        if o_off_elems != 0:
+            o_adj = em.ssa(f"{pfx}_oa")
+            em.emit(f"  {o_adj} = add nuw i64 {o_idx}, {o_off_elems}")
+            o_idx = o_adj
+        em.store_elem_f32("%O", o_idx, val_f32, o_atom, f"{pfx}_st")
+
+    if plan.emit_fwht64:
+        em.emit("  %lane2 = shl nuw i32 %lane, 1")
+        em.emit_block(_emit_rad_sign_hoist(_effective_rad_walsh_mask(plan.walsh_row)))
+        em.emit("  %n_base = shl nuw i32 %n_blk, 6")
+        em.emit("  %n0 = add nuw i32 %n_base, %lane2")
+        em.emit("  %n1 = or i32 %n0, 1")
+        v0, ok0 = _compute_one_col("%n0", "c0")
+        v1, ok1 = _compute_one_col("%n1", "c1")
+        fwht_ir, z0, z1 = _emit_fwht64_ssa(v0, v1, "%lane", "fwht", apply_sign=True)
+        em.emit_block(fwht_ir)
+        st0 = em.lbl("st0")
+        chk1 = em.lbl("chk1")
+        st1 = em.lbl("st1")
+        em.emit(f"  br i1 {ok0}, label %{st0}, label %{chk1}")
+        em.label(st0)
+        _emit_o_store("%n0", z0, "s0")
+        em.emit(f"  br label %{chk1}")
+        em.label(chk1)
+        em.emit(f"  br i1 {ok1}, label %{st1}, label %{ret_blk}")
+        em.label(st1)
+        _emit_o_store("%n1", z1, "s1")
+        em.emit(f"  br label %{ret_blk}")
+    else:
+        em.emit("  %n_base = shl nuw i32 %n_blk, 5")
+        em.emit("  %n_idx = add nuw i32 %n_base, %lane")
+        v0, ok0 = _compute_one_col("%n_idx", "c0")
+        st0 = em.lbl("st0")
+        em.emit(f"  br i1 {ok0}, label %{st0}, label %{ret_blk}")
+        em.label(st0)
+        _emit_o_store("%n_idx", v0, "s0")
+        em.emit(f"  br label %{ret_blk}")
+
+    em.label(ret_blk)
+    em.emit("  ret void")
+    spec = AirKernelSpec(kernel_name, "air_dyn", 32, dyn_args)
+    return spec, em.finalize_function(dyn_args)
+
+
 def _lower_c0_contract_kernel(
     prog: TileMonoidProgram,
     kernel_name: str,
@@ -965,6 +1652,8 @@ def _lower_c0_contract_kernel(
     if not contracts:
         raise ValueError(f"C0 program {prog.name!r} has no ContractNode in fold.body")
     cn = contracts[0]
+    if cn.rhs.is_multi_stratum or cn.rhs.primary_atom not in (TensorAtom.BF16, TensorAtom.FP32):
+        return _lower_c0_multi_stratum_contract_kernel(prog, kernel_name, plan)
     B, M, N, K = int(prog.batch), int(cn.m), int(cn.n), int(cn.k)
 
     a_atom = cn.lhs.primary_atom
@@ -981,6 +1670,14 @@ def _lower_c0_contract_kernel(
     sa_b, sa_m, sa_k = (a_st[-3] if len(a_st) >= 3 else M * K, a_st[-2] if len(a_st) >= 2 else K, a_st[-1])
     sb_b, sb_n, sb_k = (b_st[-3] if len(b_st) >= 3 else N * K, b_st[-2] if len(b_st) >= 2 else K, b_st[-1])
     so_b, so_m, so_n = (o_st[-3] if len(o_st) >= 3 else M * N, o_st[-2] if len(o_st) >= 2 else N, o_st[-1])
+    a_off_elems = int(cn.lhs.layout.offset_bytes) // max(1, int(cn.lhs.layout.elem_bytes))
+    b_off_elems = int(cn.rhs.layout.offset_bytes) // max(1, int(cn.rhs.layout.elem_bytes))
+    o_off_elems = (
+        int(prog.epilogue.out_type.layout.offset_bytes)
+        // max(1, int(prog.epilogue.out_type.layout.elem_bytes))
+        if prog.epilogue.out_type is not None
+        else 0
+    )
 
     dyn_args_l: list[tuple[str, str, str]] = [
         ("buf_r", a_dty, "A"),
@@ -1011,6 +1708,10 @@ def _lower_c0_contract_kernel(
 
     em.label(do_row)
     a_base = em.linear_offset_i64([("%b_idx", sa_b), ("%m_idx", sa_m)], "ab")
+    if a_off_elems != 0:
+        ab_adj = em.ssa("ab_off")
+        em.emit(f"  {ab_adj} = add nuw i64 {a_base}, {a_off_elems}")
+        a_base = ab_adj
 
     def _compute_one_col(n_var: str, pfx: str) -> tuple[str, str]:
         n_ok = em.ssa(f"{pfx}_nok")
@@ -1022,6 +1723,10 @@ def _lower_c0_contract_kernel(
 
         em.label(do_c)
         b_base = em.linear_offset_i64([("%b_idx", sb_b), (n_var, sb_n)], f"{pfx}_bb")
+        if b_off_elems != 0:
+            bb_adj = em.ssa(f"{pfx}_bbo")
+            em.emit(f"  {bb_adj} = add nuw i64 {b_base}, {b_off_elems}")
+            b_base = bb_adj
         val = _emit_contract_dot_f32(
             em, "%A", a_base, sa_k, a_atom, "%B", b_base, sb_k, b_atom, K,
             cooperative_simd=False, pfx=f"{pfx}_dot",
@@ -1069,12 +1774,20 @@ def _lower_c0_contract_kernel(
         em.emit(f"  br i1 {ok0}, label %{st0}, label %{chk1}")
         em.label(st0)
         o0_idx = em.linear_offset_i64([("%b_idx", so_b), ("%m_idx", so_m), ("%n0", so_n)], "o0")
+        if o_off_elems != 0:
+            o0_adj = em.ssa("o0_off")
+            em.emit(f"  {o0_adj} = add nuw i64 {o0_idx}, {o_off_elems}")
+            o0_idx = o0_adj
         em.store_elem_f32("%O", o0_idx, z0, o_atom, "s0")
         em.emit(f"  br label %{chk1}")
         em.label(chk1)
         em.emit(f"  br i1 {ok1}, label %{st1}, label %{ret_blk}")
         em.label(st1)
         o1_idx = em.linear_offset_i64([("%b_idx", so_b), ("%m_idx", so_m), ("%n1", so_n)], "o1")
+        if o_off_elems != 0:
+            o1_adj = em.ssa("o1_off")
+            em.emit(f"  {o1_adj} = add nuw i64 {o1_idx}, {o_off_elems}")
+            o1_idx = o1_adj
         em.store_elem_f32("%O", o1_idx, z1, o_atom, "s1")
         em.emit(f"  br label %{ret_blk}")
     else:
@@ -1086,6 +1799,10 @@ def _lower_c0_contract_kernel(
         em.emit(f"  br i1 {ok0}, label %{st0}, label %{ret_blk}")
         em.label(st0)
         o_idx = em.linear_offset_i64([("%b_idx", so_b), ("%m_idx", so_m), ("%n_idx", so_n)], "o0")
+        if o_off_elems != 0:
+            o_adj = em.ssa("o0_off")
+            em.emit(f"  {o_adj} = add nuw i64 {o_idx}, {o_off_elems}")
+            o_idx = o_adj
         em.store_elem_f32("%O", o_idx, v0, o_atom, "s0")
         em.emit(f"  br label %{ret_blk}")
 
@@ -1648,6 +2365,460 @@ def _lower_c1_online_softmax_codec_kernel(
     return spec, em.finalize_function(dyn_args)
 
 
+def _lower_c1_online_softmax_dual_view_kernel(
+    prog: TileMonoidProgram,
+    kernel_name: str,
+    plan: _FusedEpiloguePlan,
+) -> tuple[AirKernelSpec, str]:
+    """Lower Gemma-4 ``DualViewPayloadMorphism`` FlashAttention over ONE shared pool ``U``.
+
+    Materializes logical ``K = RoPE(RMSNorm(U, w_k))`` on the fly in registers/TG memory
+    and reuses logical ``V = U`` directly with zero duplicate K/V storage.
+    """
+    dv = prog.dual_view_kv
+    if dv is None:
+        raise ValueError(f"Dual-view lowerer requires prog.dual_view_kv, got None on {prog.name!r}")
+    contracts, maps = _find_nodes(prog.fold)
+    if len(contracts) < 2:
+        raise ValueError(f"Dual-view online_softmax program {prog.name!r} requires QK and PV ContractNodes")
+    qk_node, pv_node = contracts[0], contracts[1]
+    score_map = maps[0] if maps else None
+
+    B = int(prog.batch)
+    Q_len = int(qk_node.m)
+    KV_len = int(qk_node.n)
+    D = int(qk_node.k)
+    if D != int(pv_node.n):
+        raise ValueError(f"Dual-view attention requires D_k == D_v, got {D} vs {pv_node.n}")
+    if (D % 2) != 0:
+        raise ValueError(f"Dual-view attention requires even head dim D, got D={D}")
+    half_d = D // 2
+    n_pair_iters = (half_d + 31) // 32
+    save_lse = bool(dict(prog.epilogue.params).get("save_lse", dict(prog.metadata).get("save_lse", False)))
+
+    q_atom = qk_node.lhs.primary_atom
+    u_atom = qk_node.rhs.primary_atom
+    o_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else TensorAtom.BF16
+    wk_atom = prog.inputs[2].primary_atom if (dv.apply_k_norm and len(prog.inputs) >= 3) else TensorAtom.FP32
+
+    _, q_dty, _ = _atom_llvm_ty(q_atom)
+    _, u_dty, _ = _atom_llvm_ty(u_atom)
+    _, o_dty, _ = _atom_llvm_ty(o_atom)
+    _, wk_dty, _ = _atom_llvm_ty(wk_atom)
+
+    dyn_args_l: list[tuple[str, str, str]] = [
+        ("buf_r", q_dty, "Q"),
+        ("buf_r", u_dty, "U"),
+    ]
+    if dv.apply_k_norm:
+        dyn_args_l.append(("buf_r", wk_dty, "W_K"))
+    dyn_args_l.append(("buf_w", o_dty, "O"))
+    if save_lse:
+        dyn_args_l.append(("buf_w", "float", "LSE"))
+    dyn_args_l.extend([("lane", "", "lane"), ("group_u2", "", "group")])
+    dyn_args = tuple(dyn_args_l)
+
+    # Check if prog.sram_layouts supplies a bijective XOR-swizzled TG layout for U
+    sram_u_layout: LayoutMorphism | None = None
+    for sname, lm in prog.sram_layouts:
+        if sname in (f"s_{dv.shared_pool_name}", "s_U", "s_K", "s_V"):
+            span = 1 << (lm.swizzle_base + lm.swizzle_bits)
+            if (
+                lm.swizzle_bits > 0
+                and lm.swizzle_base >= 2
+                and lm.swizzle_shift >= (lm.swizzle_base + lm.swizzle_bits)
+                and ((D * 4) % span) == 0
+            ):
+                sram_u_layout = replace(lm, elem_bytes=4)
+                break
+
+    em = _AirFuncEmitter(kernel_name)
+    tg_u_sym = em.add_tg_array("dv_u", D, "float") if sram_u_layout is not None else None
+
+    em.emit("  %q_idx = extractelement <2 x i32> %group, i64 0")
+    em.emit("  %b_idx = extractelement <2 x i32> %group, i64 1")
+    q_ok = em.ssa("q_ok")
+    b_ok = em.ssa("b_ok")
+    qb_ok = em.ssa("qb_ok")
+    em.emit(f"  {q_ok} = icmp ult i32 %q_idx, {Q_len}")
+    em.emit(f"  {b_ok} = icmp ult i32 %b_idx, {B}")
+    em.emit(f"  {qb_ok} = and i1 {q_ok}, {b_ok}")
+    do_row = em.lbl("do_q")
+    ret_blk = em.lbl("ret")
+    em.emit(f"  br i1 {qb_ok}, label %{do_row}, label %{ret_blk}")
+
+    em.label(do_row)
+    q_base = em.linear_offset_i64([("%b_idx", Q_len * D), ("%q_idx", D)], "qb")
+    u_b_base = em.linear_offset_i64([("%b_idx", KV_len * D)], "ub")
+    o_base = em.linear_offset_i64([("%b_idx", Q_len * D), ("%q_idx", D)], "ob")
+
+    # Two FP32 output accumulator slots per pair iteration (covering d0 and d1 of each RoPE pair)
+    o_slots_0: list[str] = []
+    o_slots_1: list[str] = []
+    for pi in range(n_pair_iters):
+        a0 = em.ssa(f"o0_reg_{pi}")
+        a1 = em.ssa(f"o1_reg_{pi}")
+        em.emit(f"  {a0} = alloca float, align 4")
+        em.emit(f"  store float 0.000000e+00, float* {a0}, align 4")
+        em.emit(f"  {a1} = alloca float, align 4")
+        em.emit(f"  store float 0.000000e+00, float* {a1}, align 4")
+        o_slots_0.append(a0)
+        o_slots_1.append(a1)
+
+    kv_hdr = em.lbl("kv_hdr")
+    kv_chk = em.lbl("kv_chk")
+    kv_body = em.lbl("kv_body")
+    kv_latch = em.lbl("kv_latch")
+    kv_done = em.lbl("kv_done")
+    pred_blk = em.cur_block
+    em.emit(f"  br label %{kv_hdr}")
+
+    em.label(kv_hdr)
+    k_phi = em.ssa("k_idx")
+    m_phi = em.ssa("m_cur")
+    l_phi = em.ssa("l_cur")
+    k_next = em.ssa("k_next")
+    m_latch = em.ssa("m_lat")
+    l_latch = em.ssa("l_lat")
+    em.emit(f"  {k_phi} = phi i32 [ 0, %{pred_blk} ], [ {k_next}, %{kv_latch} ]")
+    em.emit(f"  {m_phi} = phi float [ {_NEG_SENTINEL_F32}, %{pred_blk} ], [ {m_latch}, %{kv_latch} ]")
+    em.emit(f"  {l_phi} = phi float [ 0.000000e+00, %{pred_blk} ], [ {l_latch}, %{kv_latch} ]")
+    k_in = em.ssa("k_in")
+    em.emit(f"  {k_in} = icmp ult i32 {k_phi}, {KV_len}")
+    em.emit(f"  br i1 {k_in}, label %{kv_chk}, label %{kv_done}")
+
+    em.label(kv_chk)
+    guard_ok = (
+        _emit_affine_guard_i1(em, score_map.guard, "%q_idx", k_phi, "dv_g")
+        if score_map is not None
+        else "true"
+    )
+    chk_pred = em.cur_block
+    if guard_ok == "true":
+        em.emit(f"  br label %{kv_body}")
+    else:
+        em.emit(f"  br i1 {guard_ok}, label %{kv_body}, label %{kv_latch}")
+
+    em.label(kv_body)
+    u_row_off = em.linear_offset_i64([(k_phi, D)], "ur")
+    u_row_base = em.ssa("urb")
+    em.emit(f"  {u_row_base} = add nuw i64 {u_b_base}, {u_row_off}")
+
+    # Pass A: load shared payload U[b, k, :] ONCE (in pairs) and accumulate sum(u^2) for RMSNorm
+    u0_vars: list[str] = []
+    u1_vars: list[str] = []
+    d0_vars: list[str] = []
+    d1_vars: list[str] = []
+    p_vars: list[str] = []
+    pok_vars: list[str] = []
+    sq_acc = "0.000000e+00"
+    for pi in range(n_pair_iters):
+        p_var = "%lane" if pi == 0 else em.ssa(f"p_{pi}")
+        if pi > 0:
+            em.emit(f"  {p_var} = add nuw i32 %lane, {pi * 32}")
+        p_ok = em.ssa(f"pok_{pi}")
+        em.emit(f"  {p_ok} = icmp ult i32 {p_var}, {half_d}")
+        if dv.rope_layout == "half":
+            d0_v = p_var
+            d1_v = em.ssa(f"d1_{pi}")
+            em.emit(f"  {d1_v} = add nuw i32 {p_var}, {half_d}")
+        else:
+            d0_v = em.ssa(f"d0_{pi}")
+            d1_v = em.ssa(f"d1_{pi}")
+            em.emit(f"  {d0_v} = shl nuw i32 {p_var}, 1")
+            em.emit(f"  {d1_v} = or i32 {d0_v}, 1")
+        p_vars.append(p_var)
+        pok_vars.append(p_ok)
+        d0_vars.append(d0_v)
+        d1_vars.append(d1_v)
+
+        ld_b = em.lbl(f"ldu_{pi}")
+        mg_b = em.lbl(f"mgu_{pi}")
+        spred = em.cur_block
+        em.emit(f"  br i1 {p_ok}, label %{ld_b}, label %{mg_b}")
+        em.label(ld_b)
+        d0_64 = em.ssa(f"d0_64_{pi}")
+        d1_64 = em.ssa(f"d1_64_{pi}")
+        ui0 = em.ssa(f"ui0_{pi}")
+        ui1 = em.ssa(f"ui1_{pi}")
+        em.emit(f"  {d0_64} = zext i32 {d0_v} to i64")
+        em.emit(f"  {d1_64} = zext i32 {d1_v} to i64")
+        em.emit(f"  {ui0} = add nuw i64 {u_row_base}, {d0_64}")
+        em.emit(f"  {ui1} = add nuw i64 {u_row_base}, {d1_64}")
+        u0_ld = em.load_elem_f32("%U", ui0, u_atom, f"u0_{pi}")
+        u1_ld = em.load_elem_f32("%U", ui1, u_atom, f"u1_{pi}")
+        if tg_u_sym is not None and sram_u_layout is not None:
+            sw0 = _emit_layout_swizzle_elem_offset(em, sram_u_layout, d0_v, f"swu0_{pi}")
+            sw1 = _emit_layout_swizzle_elem_offset(em, sram_u_layout, d1_v, f"swu1_{pi}")
+            sw0_64 = em.ssa(f"sw0_64_{pi}")
+            sw1_64 = em.ssa(f"sw1_64_{pi}")
+            tp0 = em.ssa(f"tp0_{pi}")
+            tp1 = em.ssa(f"tp1_{pi}")
+            em.emit(f"  {sw0_64} = zext i32 {sw0} to i64")
+            em.emit(f"  {sw1_64} = zext i32 {sw1} to i64")
+            em.emit(f"  {tp0} = getelementptr inbounds [{D} x float], [{D} x float] addrspace(3)* {tg_u_sym}, i64 0, i64 {sw0_64}")
+            em.emit(f"  {tp1} = getelementptr inbounds [{D} x float], [{D} x float] addrspace(3)* {tg_u_sym}, i64 0, i64 {sw1_64}")
+            em.emit(f"  store float {u0_ld}, float addrspace(3)* {tp0}, align 4")
+            em.emit(f"  store float {u1_ld}, float addrspace(3)* {tp1}, align 4")
+            u0_rd = em.ssa(f"u0_tg_{pi}")
+            u1_rd = em.ssa(f"u1_tg_{pi}")
+            em.emit(f"  {u0_rd} = load float, float addrspace(3)* {tp0}, align 4")
+            em.emit(f"  {u1_rd} = load float, float addrspace(3)* {tp1}, align 4")
+            u0_ld, u1_ld = u0_rd, u1_rd
+        ld_pred = em.cur_block
+        em.emit(f"  br label %{mg_b}")
+        em.label(mg_b)
+        u0_v = em.ssa(f"u0_{pi}")
+        u1_v = em.ssa(f"u1_{pi}")
+        em.emit(f"  {u0_v} = phi float [ 0.000000e+00, %{spred} ], [ {u0_ld}, %{ld_pred} ]")
+        em.emit(f"  {u1_v} = phi float [ 0.000000e+00, %{spred} ], [ {u1_ld}, %{ld_pred} ]")
+        u0_vars.append(u0_v)
+        u1_vars.append(u1_v)
+        if dv.apply_k_norm:
+            sq0 = em.ssa(f"sq0_{pi}")
+            sq1 = em.ssa(f"sq1_{pi}")
+            sqp = em.ssa(f"sqp_{pi}")
+            em.emit(f"  {sq0} = fmul fast float {u0_v}, {u0_v}")
+            em.emit(f"  {sq1} = fmul fast float {u1_v}, {u1_v}")
+            em.emit(f"  {sqp} = fadd fast float {sq0}, {sq1}")
+            if sq_acc == "0.000000e+00":
+                sq_acc = sqp
+            else:
+                sq_n = em.ssa(f"sqn_{pi}")
+                em.emit(f"  {sq_n} = fadd fast float {sq_acc}, {sqp}")
+                sq_acc = sq_n
+
+    inv_rms: str | None = None
+    if dv.apply_k_norm:
+        row_sq = em.ssa("row_sq")
+        mean_sq = em.ssa("mean_sq")
+        msq_eps = em.ssa("msq_eps")
+        inv_rms = em.ssa("inv_rms")
+        em.emit(f"  {row_sq} = call fast float @air.simd_sum.f32(float {sq_acc}) #15")
+        em.emit(f"  {mean_sq} = fmul fast float {row_sq}, {_f32_llvm_hex(1.0 / float(D))}")
+        em.emit(f"  {msq_eps} = fadd fast float {mean_sq}, {_f32_llvm_hex(float(dv.norm_eps))}")
+        em.emit(f"  {inv_rms} = call fast float @air.fast_rsqrt.f32(float {msq_eps}) #11")
+
+    # Pass B: materialize K = RoPE(RMSNorm(U, W_K)) on the fly & dot with Q
+    k_pos_f: str | None = None
+    neg_log2_theta_over_d = _f32_llvm_hex(-2.0 * math.log2(float(dv.rope_theta)) / float(D))
+    if dv.apply_k_rope:
+        k_pos_f = em.ssa("kpos_f")
+        em.emit(f"  {k_pos_f} = uitofp i32 {k_phi} to float")
+
+    dot_acc = "0.000000e+00"
+    for pi in range(n_pair_iters):
+        p_var = p_vars[pi]
+        p_ok = pok_vars[pi]
+        d0_v = d0_vars[pi]
+        d1_v = d1_vars[pi]
+        u0_v = u0_vars[pi]
+        u1_v = u1_vars[pi]
+
+        do_p = em.lbl(f"dvp_{pi}")
+        mg_p = em.lbl(f"dvm_{pi}")
+        spred = em.cur_block
+        em.emit(f"  br i1 {p_ok}, label %{do_p}, label %{mg_p}")
+        em.label(do_p)
+        d0_64 = em.ssa(f"kd0_64_{pi}")
+        d1_64 = em.ssa(f"kd1_64_{pi}")
+        em.emit(f"  {d0_64} = zext i32 {d0_v} to i64")
+        em.emit(f"  {d1_64} = zext i32 {d1_v} to i64")
+
+        k0, k1 = u0_v, u1_v
+        if dv.apply_k_norm and inv_rms is not None:
+            wk0 = em.load_elem_f32("%W_K", d0_64, wk_atom, f"wk0_{pi}")
+            wk1 = em.load_elem_f32("%W_K", d1_64, wk_atom, f"wk1_{pi}")
+            kn0 = em.ssa(f"kn0_{pi}")
+            kn1 = em.ssa(f"kn1_{pi}")
+            kw0 = em.ssa(f"kw0_{pi}")
+            kw1 = em.ssa(f"kw1_{pi}")
+            em.emit(f"  {kn0} = fmul fast float {k0}, {inv_rms}")
+            em.emit(f"  {kn1} = fmul fast float {k1}, {inv_rms}")
+            em.emit(f"  {kw0} = fmul fast float {kn0}, {wk0}")
+            em.emit(f"  {kw1} = fmul fast float {kn1}, {wk1}")
+            k0, k1 = kw0, kw1
+
+        if dv.apply_k_rope and k_pos_f is not None:
+            pf = em.ssa(f"pf_{pi}")
+            earg = em.ssa(f"earg_{pi}")
+            invf = em.ssa(f"invf_{pi}")
+            ang = em.ssa(f"ang_{pi}")
+            em.emit(f"  {pf} = uitofp i32 {p_var} to float")
+            em.emit(f"  {earg} = fmul fast float {pf}, {neg_log2_theta_over_d}")
+            em.emit(f"  {invf} = call fast float @air.fast_exp2.f32(float {earg}) #11")
+            em.emit(f"  {ang} = fmul fast float {k_pos_f}, {invf}")
+            if dv.rope_inverse:
+                nang = em.ssa(f"nang_{pi}")
+                em.emit(f"  {nang} = fneg fast float {ang}")
+                ang = nang
+            cos_a, sin_a = _emit_fast_sincos_f32(em, ang, f"rp{pi}")
+            k0c = em.ssa(f"k0c_{pi}")
+            k1s = em.ssa(f"k1s_{pi}")
+            rk0 = em.ssa(f"rk0_{pi}")
+            k0s = em.ssa(f"k0s_{pi}")
+            k1c = em.ssa(f"k1c_{pi}")
+            rk1 = em.ssa(f"rk1_{pi}")
+            em.emit(f"  {k0c} = fmul fast float {k0}, {cos_a}")
+            em.emit(f"  {k1s} = fmul fast float {k1}, {sin_a}")
+            em.emit(f"  {rk0} = fsub fast float {k0c}, {k1s}")
+            em.emit(f"  {k0s} = fmul fast float {k0}, {sin_a}")
+            em.emit(f"  {k1c} = fmul fast float {k1}, {cos_a}")
+            em.emit(f"  {rk1} = fadd fast float {k0s}, {k1c}")
+            k0, k1 = rk0, rk1
+
+        qi0 = em.ssa(f"qi0_{pi}")
+        qi1 = em.ssa(f"qi1_{pi}")
+        em.emit(f"  {qi0} = add nuw i64 {q_base}, {d0_64}")
+        em.emit(f"  {qi1} = add nuw i64 {q_base}, {d1_64}")
+        q0 = em.load_elem_f32("%Q", qi0, q_atom, f"q0_{pi}")
+        q1 = em.load_elem_f32("%Q", qi1, q_atom, f"q1_{pi}")
+        dp0 = em.ssa(f"dp0_{pi}")
+        dp1 = em.ssa(f"dp1_{pi}")
+        dpp = em.ssa(f"dpp_{pi}")
+        em.emit(f"  {dp0} = fmul fast float {q0}, {k0}")
+        em.emit(f"  {dp1} = fmul fast float {q1}, {k1}")
+        em.emit(f"  {dpp} = fadd fast float {dp0}, {dp1}")
+        dp_pred = em.cur_block
+        em.emit(f"  br label %{mg_p}")
+        em.label(mg_p)
+        dp_phi = em.ssa(f"dphi_{pi}")
+        em.emit(f"  {dp_phi} = phi float [ 0.000000e+00, %{spred} ], [ {dpp}, %{dp_pred} ]")
+        if dot_acc == "0.000000e+00":
+            dot_acc = dp_phi
+        else:
+            dn = em.ssa(f"dn_{pi}")
+            em.emit(f"  {dn} = fadd fast float {dot_acc}, {dp_phi}")
+            dot_acc = dn
+
+    score = em.ssa("qk_score")
+    em.emit(f"  {score} = call fast float @air.simd_sum.f32(float {dot_acc}) #15")
+
+    if score_map is not None:
+        score = _emit_map_coord_value_f32(em, score_map, score, "smod")
+
+    # Online softmax update
+    has_prev = em.ssa("hprev")
+    m_cand = em.ssa("mcand")
+    m_new = em.ssa("mnew")
+    dm_old = em.ssa("dmo")
+    dm_new = em.ssa("dmn")
+    a_raw = em.ssa("araw")
+    alpha = em.ssa("alpha")
+    p_raw = em.ssa("praw")
+    p_val = em.ssa("pval")
+    l_scaled = em.ssa("lsc")
+    l_new = em.ssa("lnew")
+    em.emit(f"  {has_prev} = fcmp ogt float {l_phi}, 0.000000e+00")
+    em.emit(f"  {m_cand} = call fast float @air.fast_fmax.f32(float {m_phi}, float {score}) #11")
+    em.emit(f"  {m_new} = select i1 {has_prev}, float {m_cand}, float {score}")
+    em.emit(f"  {dm_old} = fsub fast float {m_phi}, {m_new}")
+    em.emit(f"  {dm_new} = fsub fast float {score}, {m_new}")
+    em.emit(f"  {a_raw} = call fast float @air.fast_exp.f32(float {dm_old}) #11")
+    em.emit(f"  {alpha} = select i1 {has_prev}, float {a_raw}, float 0.000000e+00")
+    em.emit(f"  {p_raw} = call fast float @air.fast_exp.f32(float {dm_new}) #11")
+    em.emit(f"  {p_val} = select i1 {has_prev}, float {p_raw}, float 1.000000e+00")
+    em.emit(f"  {l_scaled} = fmul fast float {l_phi}, {alpha}")
+    em.emit(f"  {l_new} = fadd fast float {l_scaled}, {p_val}")
+
+    # Pass C: V = U directly from already-loaded u0_vars / u1_vars (zero duplicate reads!)
+    for pi in range(n_pair_iters):
+        for slot, uval, tag in (
+            (o_slots_0[pi], u0_vars[pi], f"0_{pi}"),
+            (o_slots_1[pi], u1_vars[pi], f"1_{pi}"),
+        ):
+            o_old = em.ssa(f"oo_{tag}")
+            o_sc = em.ssa(f"osc_{tag}")
+            pv_p = em.ssa(f"pvp_{tag}")
+            o_upd = em.ssa(f"ou_{tag}")
+            em.emit(f"  {o_old} = load float, float* {slot}, align 4")
+            em.emit(f"  {o_sc} = fmul fast float {o_old}, {alpha}")
+            em.emit(f"  {pv_p} = fmul fast float {p_val}, {uval}")
+            em.emit(f"  {o_upd} = fadd fast float {o_sc}, {pv_p}")
+            em.emit(f"  store float {o_upd}, float* {slot}, align 4")
+
+    body_pred = em.cur_block
+    em.emit(f"  br label %{kv_latch}")
+
+    em.label(kv_latch)
+    if guard_ok == "true":
+        em.emit(f"  {m_latch} = fadd fast float {m_new}, 0.000000e+00")
+        em.emit(f"  {l_latch} = fadd fast float {l_new}, 0.000000e+00")
+    else:
+        em.emit(f"  {m_latch} = phi float [ {m_phi}, %{chk_pred} ], [ {m_new}, %{body_pred} ]")
+        em.emit(f"  {l_latch} = phi float [ {l_phi}, %{chk_pred} ], [ {l_new}, %{body_pred} ]")
+    em.emit(f"  {k_next} = add nuw i32 {k_phi}, 1")
+    em.emit(f"  br label %{kv_hdr}")
+
+    em.label(kv_done)
+    row_ok = em.ssa("row_nonempty")
+    l_safe = em.ssa("l_safe")
+    inv_raw = em.ssa("inv_raw")
+    inv_l = em.ssa("inv_l")
+    em.emit(f"  {row_ok} = fcmp ogt float {l_phi}, 0.000000e+00")
+    em.emit(f"  {l_safe} = call fast float @air.fast_fmax.f32(float {l_phi}, float {_f32_llvm_hex(1e-30)}) #11")
+    em.emit(f"  {inv_raw} = fdiv fast float 1.000000e+00, {l_safe}")
+    em.emit(f"  {inv_l} = select i1 {row_ok}, float {inv_raw}, float 0.000000e+00")
+
+    for pi in range(n_pair_iters):
+        p_var = "%lane" if pi == 0 else em.ssa(f"op_{pi}")
+        if pi > 0:
+            em.emit(f"  {p_var} = add nuw i32 %lane, {pi * 32}")
+        p_ok = em.ssa(f"opok_{pi}")
+        do_s = em.lbl(f"sto_p{pi}")
+        nx_s = em.lbl(f"nxo_p{pi}")
+        em.emit(f"  {p_ok} = icmp ult i32 {p_var}, {half_d}")
+        em.emit(f"  br i1 {p_ok}, label %{do_s}, label %{nx_s}")
+        em.label(do_s)
+        if dv.rope_layout == "half":
+            sd0 = p_var
+            sd1 = em.ssa(f"sd1_{pi}")
+            em.emit(f"  {sd1} = add nuw i32 {p_var}, {half_d}")
+        else:
+            sd0 = em.ssa(f"sd0_{pi}")
+            sd1 = em.ssa(f"sd1_{pi}")
+            em.emit(f"  {sd0} = shl nuw i32 {p_var}, 1")
+            em.emit(f"  {sd1} = or i32 {sd0}, 1")
+        for slot, dv_var, tag in ((o_slots_0[pi], sd0, f"0_{pi}"), (o_slots_1[pi], sd1, f"1_{pi}")):
+            ov = em.ssa(f"ov_{tag}")
+            on = em.ssa(f"on_{tag}")
+            em.emit(f"  {ov} = load float, float* {slot}, align 4")
+            em.emit(f"  {on} = fmul fast float {ov}, {inv_l}")
+            on = _emit_fused_epilogue_f32(em, on, plan, pfx=f"oep{tag}")
+            d64 = em.ssa(f"od64_{tag}")
+            o_idx = em.ssa(f"oi_{tag}")
+            em.emit(f"  {d64} = zext i32 {dv_var} to i64")
+            em.emit(f"  {o_idx} = add nuw i64 {o_base}, {d64}")
+            em.store_elem_f32("%O", o_idx, on, o_atom, f"sto{tag}")
+        em.emit(f"  br label %{nx_s}")
+        em.label(nx_s)
+
+    if save_lse:
+        is_l0 = em.ssa("isl0")
+        st_lse = em.lbl("st_lse")
+        em.emit(f"  {is_l0} = icmp eq i32 %lane, 0")
+        em.emit(f"  br i1 {is_l0}, label %{st_lse}, label %{ret_blk}")
+        em.label(st_lse)
+        lg = em.ssa("lg")
+        lse_v = em.ssa("lsev")
+        ninf = em.ssa("ninf")
+        lse_fin = em.ssa("lsefin")
+        lse_idx = em.linear_offset_i64([("%b_idx", Q_len), ("%q_idx", 1)], "lsei")
+        em.emit(f"  {lg} = call fast float @air.fast_log.f32(float {l_safe}) #11")
+        em.emit(f"  {lse_v} = fadd fast float {m_phi}, {lg}")
+        em.emit(f"  {ninf} = bitcast i32 {_NEG_INF_I32_BITS} to float")
+        em.emit(f"  {lse_fin} = select i1 {row_ok}, float {lse_v}, float {ninf}")
+        em.store_elem_f32("%LSE", lse_idx, lse_fin, TensorAtom.FP32, "stlse")
+        em.emit(f"  br label %{ret_blk}")
+    else:
+        em.emit(f"  br label %{ret_blk}")
+
+    em.label(ret_blk)
+    em.emit("  ret void")
+    spec = AirKernelSpec(kernel_name, "air_dyn", 32, dyn_args)
+    return spec, em.finalize_function(dyn_args)
+
+
 def _lower_c1_online_softmax_kernel(
     prog: TileMonoidProgram,
     kernel_name: str,
@@ -1658,6 +2829,8 @@ def _lower_c1_online_softmax_kernel(
     """Lower ``ALG_C1_LIFTED`` ``online_softmax`` (streaming Q@K^T -> guard/softcap -> rescale -> P@V)."""
     if kv_micro is not None:
         return _lower_c1_online_softmax_codec_kernel(prog, kernel_name, plan, kv_micro)
+    if prog.dual_view_kv is not None:
+        return _lower_c1_online_softmax_dual_view_kernel(prog, kernel_name, plan)
     contracts, maps = _find_nodes(prog.fold)
     if len(contracts) < 2:
         raise ValueError(f"online_softmax program {prog.name!r} requires QK and PV ContractNodes")
@@ -4965,6 +6138,1049 @@ def _lower_indirect_ragged_ep_kernel(
 
 
 # ---------------------------------------------------------------------------
+# 5c. 2-Stage Split-Reduction Lowerers (Split-K GEMM, Split-KV FlashDecoding, Split-Vocab LSE)
+# ---------------------------------------------------------------------------
+
+
+def _lower_split_c0_stage1_kernel(
+    prog: TileMonoidProgram,
+    kernel_name: str,
+) -> tuple[AirKernelSpec, str]:
+    """Lower Stage 1 of Split-K GEMM (``C0_ADD``) with deferred epilogue -> FP32 ``PARTIAL[B, S, M, N]``."""
+    contracts, maps = _find_nodes(prog.fold)
+    if not contracts:
+        raise ValueError(f"Split-K Stage 1 program {prog.name!r} has no ContractNode in fold.body")
+    cn = contracts[0]
+    meta = dict(prog.metadata)
+    B, M, N, K = int(prog.batch), int(cn.m), int(cn.n), int(cn.k)
+    splits = max(1, int(meta.get("split_factor", prog.fold.split_factor)))
+    chunk = max(1, int(meta.get("split_chunk", math.ceil(K / splits))))
+
+    a_atom = cn.lhs.primary_atom
+    b_atom = cn.rhs.primary_atom
+    _, a_dty, _ = _atom_llvm_ty(a_atom)
+    _, b_dty, _ = _atom_llvm_ty(b_atom)
+
+    a_st = cn.lhs.layout.strides
+    b_st = cn.rhs.layout.strides
+    sa_b, sa_m, sa_k = (a_st[-3] if len(a_st) >= 3 else M * K, a_st[-2] if len(a_st) >= 2 else K, a_st[-1])
+    sb_b, sb_n, sb_k = (b_st[-3] if len(b_st) >= 3 else N * K, b_st[-2] if len(b_st) >= 2 else K, b_st[-1])
+    a_off_elems = int(cn.lhs.layout.offset_bytes) // max(1, int(cn.lhs.layout.elem_bytes))
+    b_off_elems = int(cn.rhs.layout.offset_bytes) // max(1, int(cn.rhs.layout.elem_bytes))
+
+    dyn_args: tuple[tuple[str, str, str], ...] = (
+        ("buf_r", a_dty, "A"),
+        ("buf_r", b_dty, "B"),
+        ("buf_w", "float", "PARTIAL"),
+        ("lane", "", "lane"),
+        ("group_u3", "", "group"),
+    )
+
+    em = _AirFuncEmitter(kernel_name)
+    em.emit("  %m_idx = extractelement <3 x i32> %group, i64 0")
+    em.emit("  %n_blk = extractelement <3 x i32> %group, i64 1")
+    em.emit("  %bs_idx = extractelement <3 x i32> %group, i64 2")
+    em.emit(f"  %b_idx = udiv i32 %bs_idx, {splits}")
+    em.emit(f"  %s_idx = urem i32 %bs_idx, {splits}")
+    em.emit("  %n_base = shl nuw i32 %n_blk, 5")
+    em.emit("  %n_idx = add nuw i32 %n_base, %lane")
+
+    m_ok = em.ssa("m_ok")
+    n_ok = em.ssa("n_ok")
+    b_ok = em.ssa("b_ok")
+    mn_ok = em.ssa("mn_ok")
+    all_ok = em.ssa("all_ok")
+    em.emit(f"  {m_ok} = icmp ult i32 %m_idx, {M}")
+    em.emit(f"  {n_ok} = icmp ult i32 %n_idx, {N}")
+    em.emit(f"  {b_ok} = icmp ult i32 %b_idx, {B}")
+    em.emit(f"  {mn_ok} = and i1 {m_ok}, {n_ok}")
+    em.emit(f"  {all_ok} = and i1 {mn_ok}, {b_ok}")
+    do_work = em.lbl("do_s1")
+    ret_blk = em.lbl("ret")
+    em.emit(f"  br i1 {all_ok}, label %{do_work}, label %{ret_blk}")
+
+    em.label(do_work)
+    k_start = em.ssa("k_start")
+    k_end_raw = em.ssa("k_eraw")
+    k_lt = em.ssa("k_lt")
+    k_end = em.ssa("k_end")
+    em.emit(f"  {k_start} = mul nuw i32 %s_idx, {chunk}")
+    em.emit(f"  {k_end_raw} = add nuw i32 {k_start}, {chunk}")
+    em.emit(f"  {k_lt} = icmp ult i32 {k_end_raw}, {K}")
+    em.emit(f"  {k_end} = select i1 {k_lt}, i32 {k_end_raw}, i32 {K}")
+
+    a_base = em.linear_offset_i64([("%b_idx", sa_b), ("%m_idx", sa_m)], "ab")
+    if a_off_elems != 0:
+        ab_adj = em.ssa("ab_o")
+        em.emit(f"  {ab_adj} = add nuw i64 {a_base}, {a_off_elems}")
+        a_base = ab_adj
+    b_base = em.linear_offset_i64([("%b_idx", sb_b), ("%n_idx", sb_n)], "bb")
+    if b_off_elems != 0:
+        bb_adj = em.ssa("bb_o")
+        em.emit(f"  {bb_adj} = add nuw i64 {b_base}, {b_off_elems}")
+        b_base = bb_adj
+
+    hdr = em.lbl("sk_hdr")
+    body = em.lbl("sk_body")
+    done = em.lbl("sk_done")
+    pred = em.cur_block
+    em.emit(f"  br label %{hdr}")
+
+    em.label(hdr)
+    k_phi = em.ssa("k")
+    acc_phi = em.ssa("acc")
+    k_nxt = em.ssa("kn")
+    acc_nxt = em.ssa("an")
+    em.emit(f"  {k_phi} = phi i32 [ {k_start}, %{pred} ], [ {k_nxt}, %{body} ]")
+    em.emit(f"  {acc_phi} = phi float [ 0.000000e+00, %{pred} ], [ {acc_nxt}, %{body} ]")
+    k_cond = em.ssa("kc")
+    em.emit(f"  {k_cond} = icmp ult i32 {k_phi}, {k_end}")
+    em.emit(f"  br i1 {k_cond}, label %{body}, label %{done}")
+
+    em.label(body)
+    k64 = em.ssa("k64")
+    em.emit(f"  {k64} = zext i32 {k_phi} to i64")
+    a_off = k64 if sa_k == 1 else em.ssa("ao")
+    if sa_k != 1:
+        em.emit(f"  {a_off} = mul nuw i64 {k64}, {sa_k}")
+    a_idx = em.ssa("ai")
+    em.emit(f"  {a_idx} = add nuw i64 {a_base}, {a_off}")
+    av = em.load_elem_f32("%A", a_idx, a_atom, "a")
+
+    b_off = k64 if sb_k == 1 else em.ssa("bo")
+    if sb_k != 1:
+        em.emit(f"  {b_off} = mul nuw i64 {k64}, {sb_k}")
+    b_idx = em.ssa("bi")
+    em.emit(f"  {b_idx} = add nuw i64 {b_base}, {b_off}")
+    bv = em.load_elem_f32("%B", b_idx, b_atom, "b")
+
+    prd = em.ssa("prd")
+    em.emit(f"  {prd} = fmul fast float {av}, {bv}")
+    em.emit(f"  {acc_nxt} = fadd fast float {acc_phi}, {prd}")
+    em.emit(f"  {k_nxt} = add nuw i32 {k_phi}, 1")
+    em.emit(f"  br label %{hdr}")
+
+    em.label(done)
+    val = acc_phi
+    for mi, mnode in enumerate(maps):
+        val = _emit_map_coord_value_f32(em, mnode, val, f"s1mc{mi}")
+    p_idx = em.linear_offset_i64(
+        [("%b_idx", splits * M * N), ("%s_idx", M * N), ("%m_idx", N), ("%n_idx", 1)], "pi"
+    )
+    em.store_elem_f32("%PARTIAL", p_idx, val, TensorAtom.FP32, "stp")
+    em.emit(f"  br label %{ret_blk}")
+
+    em.label(ret_blk)
+    em.emit("  ret void")
+    spec = AirKernelSpec(kernel_name, "air_dyn", 32, dyn_args)
+    return spec, em.finalize_function(dyn_args)
+
+
+def _lower_split_c0_stage2_kernel(
+    prog: TileMonoidProgram,
+    kernel_name: str,
+    plan: _FusedEpiloguePlan,
+) -> tuple[AirKernelSpec, str]:
+    """Lower Stage 2 of Split-K GEMM (``C0_ADD``) summing ``splits`` FP32 partials + fused epilogue."""
+    meta = dict(prog.metadata)
+    B, M, N = int(prog.batch), int(prog.m), int(prog.n)
+    splits = max(1, int(meta.get("split_factor", prog.fold.domain_extent)))
+    o_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else TensorAtom.BF16
+    _, o_dty, _ = _atom_llvm_ty(o_atom)
+    o_st = prog.epilogue.out_type.layout.strides if prog.epilogue.out_type is not None else (M * N, N, 1)
+    so_b, so_m, so_n = (o_st[-3] if len(o_st) >= 3 else M * N, o_st[-2] if len(o_st) >= 2 else N, o_st[-1])
+
+    dyn_args_l: list[tuple[str, str, str]] = [
+        ("buf_r", "float", "PARTIAL"),
+        ("buf_w", o_dty, "O"),
+    ]
+    if plan.has_bias:
+        dyn_args_l.append(("buf_r", "float", "BIAS"))
+    if plan.has_residual:
+        dyn_args_l.append(("buf_r", o_dty, "RES"))
+    dyn_args_l.extend([("lane", "", "lane"), ("group_u3", "", "group")])
+    dyn_args = tuple(dyn_args_l)
+
+    em = _AirFuncEmitter(kernel_name)
+    em.emit("  %m_idx = extractelement <3 x i32> %group, i64 0")
+    em.emit("  %n_blk = extractelement <3 x i32> %group, i64 1")
+    em.emit("  %b_idx = extractelement <3 x i32> %group, i64 2")
+
+    m_ok = em.ssa("m_ok")
+    b_ok = em.ssa("b_ok")
+    mb_ok = em.ssa("mb_ok")
+    em.emit(f"  {m_ok} = icmp ult i32 %m_idx, {M}")
+    em.emit(f"  {b_ok} = icmp ult i32 %b_idx, {B}")
+    em.emit(f"  {mb_ok} = and i1 {m_ok}, {b_ok}")
+    do_row = em.lbl("do_row")
+    ret_blk = em.lbl("ret")
+    em.emit(f"  br i1 {mb_ok}, label %{do_row}, label %{ret_blk}")
+
+    em.label(do_row)
+
+    def _combine_col(n_var: str, pfx: str) -> tuple[str, str]:
+        n_ok = em.ssa(f"{pfx}_nok")
+        em.emit(f"  {n_ok} = icmp ult i32 {n_var}, {N}")
+        do_c = em.lbl(f"{pfx}_do")
+        mg_c = em.lbl(f"{pfx}_mg")
+        skip_pred = em.cur_block
+        em.emit(f"  br i1 {n_ok}, label %{do_c}, label %{mg_c}")
+
+        em.label(do_c)
+        base_mn = em.linear_offset_i64([("%b_idx", splits * M * N), ("%m_idx", N), (n_var, 1)], f"{pfx}_pb")
+        hdr = em.lbl(f"{pfx}_sh")
+        body = em.lbl(f"{pfx}_sb")
+        done = em.lbl(f"{pfx}_sd")
+        pred = em.cur_block
+        em.emit(f"  br label %{hdr}")
+        em.label(hdr)
+        s_phi = em.ssa(f"{pfx}_s")
+        a_phi = em.ssa(f"{pfx}_a")
+        s_nxt = em.ssa(f"{pfx}_sn")
+        a_nxt = em.ssa(f"{pfx}_an")
+        em.emit(f"  {s_phi} = phi i32 [ 0, %{pred} ], [ {s_nxt}, %{body} ]")
+        em.emit(f"  {a_phi} = phi float [ 0.000000e+00, %{pred} ], [ {a_nxt}, %{body} ]")
+        scnd = em.ssa(f"{pfx}_sc")
+        em.emit(f"  {scnd} = icmp ult i32 {s_phi}, {splits}")
+        em.emit(f"  br i1 {scnd}, label %{body}, label %{done}")
+
+        em.label(body)
+        s64 = em.ssa(f"{pfx}_s64")
+        soff = em.ssa(f"{pfx}_so")
+        pidx = em.ssa(f"{pfx}_pi")
+        em.emit(f"  {s64} = zext i32 {s_phi} to i64")
+        em.emit(f"  {soff} = mul nuw i64 {s64}, {M * N}")
+        em.emit(f"  {pidx} = add nuw i64 {base_mn}, {soff}")
+        pv = em.load_elem_f32("%PARTIAL", pidx, TensorAtom.FP32, f"{pfx}_p")
+        em.emit(f"  {a_nxt} = fadd fast float {a_phi}, {pv}")
+        em.emit(f"  {s_nxt} = add nuw i32 {s_phi}, 1")
+        em.emit(f"  br label %{hdr}")
+
+        em.label(done)
+        bias_idx = em.linear_offset_i64([(n_var, 1)], f"{pfx}_bi") if plan.has_bias else None
+        res_idx = (
+            em.linear_offset_i64([("%b_idx", so_b), ("%m_idx", so_m), (n_var, so_n)], f"{pfx}_ri")
+            if plan.has_residual
+            else None
+        )
+        val = _emit_fused_epilogue_f32(
+            em, a_phi, plan,
+            bias_buf="%BIAS" if plan.has_bias else None,
+            bias_idx64=bias_idx,
+            bias_atom=TensorAtom.FP32,
+            res_buf="%RES" if plan.has_residual else None,
+            res_idx64=res_idx,
+            res_atom=o_atom,
+            pfx=f"{pfx}_ep",
+        )
+        done_pred = em.cur_block
+        em.emit(f"  br label %{mg_c}")
+        em.label(mg_c)
+        v_phi = em.ssa(f"{pfx}_v")
+        em.emit(f"  {v_phi} = phi float [ 0.000000e+00, %{skip_pred} ], [ {val}, %{done_pred} ]")
+        return v_phi, n_ok
+
+    if plan.emit_fwht64:
+        em.emit("  %lane2 = shl nuw i32 %lane, 1")
+        em.emit_block(_emit_rad_sign_hoist(_effective_rad_walsh_mask(plan.walsh_row)))
+        em.emit("  %n_base = shl nuw i32 %n_blk, 6")
+        em.emit("  %n0 = add nuw i32 %n_base, %lane2")
+        em.emit("  %n1 = or i32 %n0, 1")
+        v0, ok0 = _combine_col("%n0", "c0")
+        v1, ok1 = _combine_col("%n1", "c1")
+        fwht_ir, z0, z1 = _emit_fwht64_ssa(v0, v1, "%lane", "fwht", apply_sign=True)
+        em.emit_block(fwht_ir)
+        st0 = em.lbl("st0")
+        chk1 = em.lbl("chk1")
+        st1 = em.lbl("st1")
+        em.emit(f"  br i1 {ok0}, label %{st0}, label %{chk1}")
+        em.label(st0)
+        o0_idx = em.linear_offset_i64([("%b_idx", so_b), ("%m_idx", so_m), ("%n0", so_n)], "o0")
+        em.store_elem_f32("%O", o0_idx, z0, o_atom, "s0")
+        em.emit(f"  br label %{chk1}")
+        em.label(chk1)
+        em.emit(f"  br i1 {ok1}, label %{st1}, label %{ret_blk}")
+        em.label(st1)
+        o1_idx = em.linear_offset_i64([("%b_idx", so_b), ("%m_idx", so_m), ("%n1", so_n)], "o1")
+        em.store_elem_f32("%O", o1_idx, z1, o_atom, "s1")
+        em.emit(f"  br label %{ret_blk}")
+    else:
+        em.emit("  %n_base = shl nuw i32 %n_blk, 5")
+        em.emit("  %n_idx = add nuw i32 %n_base, %lane")
+        v0, ok0 = _combine_col("%n_idx", "c0")
+        st0 = em.lbl("st0")
+        em.emit(f"  br i1 {ok0}, label %{st0}, label %{ret_blk}")
+        em.label(st0)
+        o_idx = em.linear_offset_i64([("%b_idx", so_b), ("%m_idx", so_m), ("%n_idx", so_n)], "o0")
+        em.store_elem_f32("%O", o_idx, v0, o_atom, "s0")
+        em.emit(f"  br label %{ret_blk}")
+
+    em.label(ret_blk)
+    em.emit("  ret void")
+    spec = AirKernelSpec(kernel_name, "air_dyn", 32, dyn_args)
+    return spec, em.finalize_function(dyn_args)
+
+
+def _lower_split_c1_softmax_stage1_kernel(
+    prog: TileMonoidProgram,
+    kernel_name: str,
+) -> tuple[AirKernelSpec, str]:
+    """Lower Stage 1 of Split-KV FlashDecoding (``C1_ONLINE_SOFTMAX``) -> partial ``(O_s, LSE_s)``."""
+    contracts, maps = _find_nodes(prog.fold)
+    if len(contracts) < 2:
+        raise ValueError(f"Split-KV Stage 1 program {prog.name!r} requires QK and PV ContractNodes")
+    qk_node, pv_node = contracts[0], contracts[1]
+    score_map = maps[0] if maps else None
+    meta = dict(prog.metadata)
+
+    B = int(prog.batch)
+    Q_len = int(qk_node.m)
+    KV_len = int(qk_node.n)
+    D_k = int(qk_node.k)
+    D_v = int(pv_node.n)
+    splits = max(1, int(meta.get("split_factor", prog.fold.split_factor)))
+    chunk = max(1, int(meta.get("split_chunk", math.ceil(KV_len / splits))))
+
+    q_atom = qk_node.lhs.primary_atom
+    k_atom = qk_node.rhs.primary_atom
+    v_atom = pv_node.rhs.primary_atom
+    _, q_dty, _ = _atom_llvm_ty(q_atom)
+    _, k_dty, _ = _atom_llvm_ty(k_atom)
+    _, v_dty, _ = _atom_llvm_ty(v_atom)
+
+    dyn_args: tuple[tuple[str, str, str], ...] = (
+        ("buf_r", q_dty, "Q"),
+        ("buf_r", k_dty, "K"),
+        ("buf_r", v_dty, "V"),
+        ("buf_w", "float", "PARTIAL_O"),
+        ("buf_w", "float", "PARTIAL_LSE"),
+        ("lane", "", "lane"),
+        ("group_u3", "", "group"),
+    )
+
+    em = _AirFuncEmitter(kernel_name)
+    em.emit("  %q_idx = extractelement <3 x i32> %group, i64 0")
+    em.emit("  %s_idx = extractelement <3 x i32> %group, i64 1")
+    em.emit("  %b_idx = extractelement <3 x i32> %group, i64 2")
+
+    q_ok = em.ssa("q_ok")
+    s_ok = em.ssa("s_ok")
+    b_ok = em.ssa("b_ok")
+    qs_ok = em.ssa("qs_ok")
+    all_ok = em.ssa("all_ok")
+    em.emit(f"  {q_ok} = icmp ult i32 %q_idx, {Q_len}")
+    em.emit(f"  {s_ok} = icmp ult i32 %s_idx, {splits}")
+    em.emit(f"  {b_ok} = icmp ult i32 %b_idx, {B}")
+    em.emit(f"  {qs_ok} = and i1 {q_ok}, {s_ok}")
+    em.emit(f"  {all_ok} = and i1 {qs_ok}, {b_ok}")
+    do_row = em.lbl("do_q")
+    ret_blk = em.lbl("ret")
+    em.emit(f"  br i1 {all_ok}, label %{do_row}, label %{ret_blk}")
+
+    em.label(do_row)
+    k_start = em.ssa("k_start")
+    k_eraw = em.ssa("k_eraw")
+    k_lt = em.ssa("k_lt")
+    k_end = em.ssa("k_end")
+    em.emit(f"  {k_start} = mul nuw i32 %s_idx, {chunk}")
+    em.emit(f"  {k_eraw} = add nuw i32 {k_start}, {chunk}")
+    em.emit(f"  {k_lt} = icmp ult i32 {k_eraw}, {KV_len}")
+    em.emit(f"  {k_end} = select i1 {k_lt}, i32 {k_eraw}, i32 {KV_len}")
+
+    q_base = em.linear_offset_i64([("%b_idx", Q_len * D_k), ("%q_idx", D_k)], "qb")
+    k_b_base = em.linear_offset_i64([("%b_idx", KV_len * D_k)], "kb")
+    v_b_base = em.linear_offset_i64([("%b_idx", KV_len * D_v)], "vb")
+    po_base = em.linear_offset_i64(
+        [("%b_idx", splits * Q_len * D_v), ("%s_idx", Q_len * D_v), ("%q_idx", D_v)], "pob"
+    )
+    pl_idx = em.linear_offset_i64([("%b_idx", splits * Q_len), ("%s_idx", Q_len), ("%q_idx", 1)], "pli")
+
+    n_d_iters = (D_v + 31) // 32
+    o_slots: list[str] = []
+    for di in range(n_d_iters):
+        al = em.ssa(f"o_reg_{di}")
+        em.emit(f"  {al} = alloca float, align 4")
+        em.emit(f"  store float 0.000000e+00, float* {al}, align 4")
+        o_slots.append(al)
+
+    kv_hdr = em.lbl("kv_hdr")
+    kv_chk = em.lbl("kv_chk")
+    kv_body = em.lbl("kv_body")
+    kv_latch = em.lbl("kv_latch")
+    kv_done = em.lbl("kv_done")
+    pred_blk = em.cur_block
+    em.emit(f"  br label %{kv_hdr}")
+
+    em.label(kv_hdr)
+    k_phi = em.ssa("k_idx")
+    m_phi = em.ssa("m_cur")
+    l_phi = em.ssa("l_cur")
+    k_next = em.ssa("k_next")
+    m_latch = em.ssa("m_lat")
+    l_latch = em.ssa("l_lat")
+    em.emit(f"  {k_phi} = phi i32 [ {k_start}, %{pred_blk} ], [ {k_next}, %{kv_latch} ]")
+    em.emit(f"  {m_phi} = phi float [ {_NEG_SENTINEL_F32}, %{pred_blk} ], [ {m_latch}, %{kv_latch} ]")
+    em.emit(f"  {l_phi} = phi float [ 0.000000e+00, %{pred_blk} ], [ {l_latch}, %{kv_latch} ]")
+    k_in = em.ssa("k_in")
+    em.emit(f"  {k_in} = icmp ult i32 {k_phi}, {k_end}")
+    em.emit(f"  br i1 {k_in}, label %{kv_chk}, label %{kv_done}")
+
+    em.label(kv_chk)
+    guard_ok = (
+        _emit_affine_guard_i1(em, score_map.guard, "%q_idx", k_phi, "skv_g")
+        if score_map is not None
+        else "true"
+    )
+    chk_pred = em.cur_block
+    if guard_ok == "true":
+        em.emit(f"  br label %{kv_body}")
+    else:
+        em.emit(f"  br i1 {guard_ok}, label %{kv_body}, label %{kv_latch}")
+
+    em.label(kv_body)
+    k_row_off = em.linear_offset_i64([(k_phi, D_k)], "kr")
+    k_row_base = em.ssa("krb")
+    em.emit(f"  {k_row_base} = add nuw i64 {k_b_base}, {k_row_off}")
+    score = _emit_contract_dot_f32(
+        em, "%Q", q_base, 1, q_atom, "%K", k_row_base, 1, k_atom, D_k,
+        cooperative_simd=True, lane_var="%lane", pfx="qk",
+    )
+    if score_map is not None:
+        score = _emit_map_coord_value_f32(em, score_map, score, "smod")
+
+    has_prev = em.ssa("hprev")
+    m_cand = em.ssa("mcand")
+    m_new = em.ssa("mnew")
+    dm_old = em.ssa("dmo")
+    dm_new = em.ssa("dmn")
+    a_raw = em.ssa("araw")
+    alpha = em.ssa("alpha")
+    p_raw = em.ssa("praw")
+    p_val = em.ssa("pval")
+    l_scaled = em.ssa("lsc")
+    l_new = em.ssa("lnew")
+    em.emit(f"  {has_prev} = fcmp ogt float {l_phi}, 0.000000e+00")
+    em.emit(f"  {m_cand} = call fast float @air.fast_fmax.f32(float {m_phi}, float {score}) #11")
+    em.emit(f"  {m_new} = select i1 {has_prev}, float {m_cand}, float {score}")
+    em.emit(f"  {dm_old} = fsub fast float {m_phi}, {m_new}")
+    em.emit(f"  {dm_new} = fsub fast float {score}, {m_new}")
+    em.emit(f"  {a_raw} = call fast float @air.fast_exp.f32(float {dm_old}) #11")
+    em.emit(f"  {alpha} = select i1 {has_prev}, float {a_raw}, float 0.000000e+00")
+    em.emit(f"  {p_raw} = call fast float @air.fast_exp.f32(float {dm_new}) #11")
+    em.emit(f"  {p_val} = select i1 {has_prev}, float {p_raw}, float 1.000000e+00")
+    em.emit(f"  {l_scaled} = fmul fast float {l_phi}, {alpha}")
+    em.emit(f"  {l_new} = fadd fast float {l_scaled}, {p_val}")
+
+    v_row_off = em.linear_offset_i64([(k_phi, D_v)], "vr")
+    v_row_base = em.ssa("vrb")
+    em.emit(f"  {v_row_base} = add nuw i64 {v_b_base}, {v_row_off}")
+    for di in range(n_d_iters):
+        d_var = "%lane" if di == 0 else em.ssa(f"dv_{di}")
+        if di > 0:
+            em.emit(f"  {d_var} = add nuw i32 %lane, {di * 32}")
+        d_ok = em.ssa(f"dok_{di}")
+        do_d = em.lbl(f"pv_d{di}")
+        nx_d = em.lbl(f"pv_n{di}")
+        em.emit(f"  {d_ok} = icmp ult i32 {d_var}, {D_v}")
+        em.emit(f"  br i1 {d_ok}, label %{do_d}, label %{nx_d}")
+        em.label(do_d)
+        d64 = em.ssa(f"d64_{di}")
+        v_idx = em.ssa(f"vi_{di}")
+        em.emit(f"  {d64} = zext i32 {d_var} to i64")
+        em.emit(f"  {v_idx} = add nuw i64 {v_row_base}, {d64}")
+        vv = em.load_elem_f32("%V", v_idx, v_atom, f"v{di}")
+        o_old = em.ssa(f"oo_{di}")
+        o_sc = em.ssa(f"osc_{di}")
+        pv_p = em.ssa(f"pvp_{di}")
+        o_upd = em.ssa(f"ou_{di}")
+        em.emit(f"  {o_old} = load float, float* {o_slots[di]}, align 4")
+        em.emit(f"  {o_sc} = fmul fast float {o_old}, {alpha}")
+        em.emit(f"  {pv_p} = fmul fast float {p_val}, {vv}")
+        em.emit(f"  {o_upd} = fadd fast float {o_sc}, {pv_p}")
+        em.emit(f"  store float {o_upd}, float* {o_slots[di]}, align 4")
+        em.emit(f"  br label %{nx_d}")
+        em.label(nx_d)
+
+    body_pred = em.cur_block
+    em.emit(f"  br label %{kv_latch}")
+
+    em.label(kv_latch)
+    if guard_ok == "true":
+        em.emit(f"  {m_latch} = fadd fast float {m_new}, 0.000000e+00")
+        em.emit(f"  {l_latch} = fadd fast float {l_new}, 0.000000e+00")
+    else:
+        em.emit(f"  {m_latch} = phi float [ {m_phi}, %{chk_pred} ], [ {m_new}, %{body_pred} ]")
+        em.emit(f"  {l_latch} = phi float [ {l_phi}, %{chk_pred} ], [ {l_new}, %{body_pred} ]")
+    em.emit(f"  {k_next} = add nuw i32 {k_phi}, 1")
+    em.emit(f"  br label %{kv_hdr}")
+
+    em.label(kv_done)
+    row_ok = em.ssa("row_nonempty")
+    l_safe = em.ssa("l_safe")
+    inv_raw = em.ssa("inv_raw")
+    inv_l = em.ssa("inv_l")
+    em.emit(f"  {row_ok} = fcmp ogt float {l_phi}, 0.000000e+00")
+    em.emit(f"  {l_safe} = call fast float @air.fast_fmax.f32(float {l_phi}, float {_f32_llvm_hex(1e-30)}) #11")
+    em.emit(f"  {inv_raw} = fdiv fast float 1.000000e+00, {l_safe}")
+    em.emit(f"  {inv_l} = select i1 {row_ok}, float {inv_raw}, float 0.000000e+00")
+
+    for di in range(n_d_iters):
+        d_var = "%lane" if di == 0 else em.ssa(f"od_{di}")
+        if di > 0:
+            em.emit(f"  {d_var} = add nuw i32 %lane, {di * 32}")
+        d_ok = em.ssa(f"odok_{di}")
+        do_s = em.lbl(f"st_d{di}")
+        nx_s = em.lbl(f"nx_d{di}")
+        em.emit(f"  {d_ok} = icmp ult i32 {d_var}, {D_v}")
+        em.emit(f"  br i1 {d_ok}, label %{do_s}, label %{nx_s}")
+        em.label(do_s)
+        ov = em.ssa(f"ov_{di}")
+        on = em.ssa(f"on_{di}")
+        d64 = em.ssa(f"od64_{di}")
+        po_idx = em.ssa(f"poi_{di}")
+        em.emit(f"  {ov} = load float, float* {o_slots[di]}, align 4")
+        em.emit(f"  {on} = fmul fast float {ov}, {inv_l}")
+        em.emit(f"  {d64} = zext i32 {d_var} to i64")
+        em.emit(f"  {po_idx} = add nuw i64 {po_base}, {d64}")
+        em.store_elem_f32("%PARTIAL_O", po_idx, on, TensorAtom.FP32, f"stpo{di}")
+        em.emit(f"  br label %{nx_s}")
+        em.label(nx_s)
+
+    is_l0 = em.ssa("isl0")
+    st_lse = em.lbl("st_plse")
+    em.emit(f"  {is_l0} = icmp eq i32 %lane, 0")
+    em.emit(f"  br i1 {is_l0}, label %{st_lse}, label %{ret_blk}")
+    em.label(st_lse)
+    lg = em.ssa("lg")
+    lse_v = em.ssa("lsev")
+    ninf = em.ssa("ninf")
+    lse_fin = em.ssa("lsefin")
+    em.emit(f"  {lg} = call fast float @air.fast_log.f32(float {l_safe}) #11")
+    em.emit(f"  {lse_v} = fadd fast float {m_phi}, {lg}")
+    em.emit(f"  {ninf} = bitcast i32 {_NEG_INF_I32_BITS} to float")
+    em.emit(f"  {lse_fin} = select i1 {row_ok}, float {lse_v}, float {ninf}")
+    em.store_elem_f32("%PARTIAL_LSE", pl_idx, lse_fin, TensorAtom.FP32, "stpl")
+    em.emit(f"  br label %{ret_blk}")
+
+    em.label(ret_blk)
+    em.emit("  ret void")
+    spec = AirKernelSpec(kernel_name, "air_dyn", 32, dyn_args)
+    return spec, em.finalize_function(dyn_args)
+
+
+def _lower_split_c1_softmax_stage2_kernel(
+    prog: TileMonoidProgram,
+    kernel_name: str,
+    plan: _FusedEpiloguePlan,
+) -> tuple[AirKernelSpec, str]:
+    """Lower Stage 2 of Split-KV FlashDecoding: exact LSE-weighted combine of ``(O_s, LSE_s)``."""
+    meta = dict(prog.metadata)
+    B = int(prog.batch)
+    Q_len = int(prog.m)
+    D_v = int(meta.get("D_v", prog.n))
+    splits = max(1, int(meta.get("split_factor", prog.fold.domain_extent)))
+    save_lse = bool(dict(prog.epilogue.params).get("save_lse", meta.get("save_lse", False)))
+    o_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else TensorAtom.BF16
+    _, o_dty, _ = _atom_llvm_ty(o_atom)
+
+    dyn_args_l: list[tuple[str, str, str]] = [
+        ("buf_r", "float", "PARTIAL_O"),
+        ("buf_r", "float", "PARTIAL_LSE"),
+        ("buf_w", o_dty, "O"),
+    ]
+    if save_lse:
+        dyn_args_l.append(("buf_w", "float", "LSE"))
+    dyn_args_l.extend([("lane", "", "lane"), ("group_u2", "", "group")])
+    dyn_args = tuple(dyn_args_l)
+
+    em = _AirFuncEmitter(kernel_name)
+    em.emit("  %q_idx = extractelement <2 x i32> %group, i64 0")
+    em.emit("  %b_idx = extractelement <2 x i32> %group, i64 1")
+    q_ok = em.ssa("q_ok")
+    b_ok = em.ssa("b_ok")
+    qb_ok = em.ssa("qb_ok")
+    em.emit(f"  {q_ok} = icmp ult i32 %q_idx, {Q_len}")
+    em.emit(f"  {b_ok} = icmp ult i32 %b_idx, {B}")
+    em.emit(f"  {qb_ok} = and i1 {q_ok}, {b_ok}")
+    do_row = em.lbl("do_q")
+    ret_blk = em.lbl("ret")
+    em.emit(f"  br i1 {qb_ok}, label %{do_row}, label %{ret_blk}")
+
+    em.label(do_row)
+    po_b_base = em.linear_offset_i64([("%b_idx", splits * Q_len * D_v), ("%q_idx", D_v)], "pob")
+    pl_b_base = em.linear_offset_i64([("%b_idx", splits * Q_len), ("%q_idx", 1)], "plb")
+    o_base = em.linear_offset_i64([("%b_idx", Q_len * D_v), ("%q_idx", D_v)], "ob")
+
+    n_d_iters = (D_v + 31) // 32
+    o_slots: list[str] = []
+    for di in range(n_d_iters):
+        al = em.ssa(f"o_reg_{di}")
+        em.emit(f"  {al} = alloca float, align 4")
+        em.emit(f"  store float 0.000000e+00, float* {al}, align 4")
+        o_slots.append(al)
+
+    s_hdr = em.lbl("s_hdr")
+    s_chk = em.lbl("s_chk")
+    s_body = em.lbl("s_body")
+    s_latch = em.lbl("s_latch")
+    s_done = em.lbl("s_done")
+    pred_blk = em.cur_block
+    em.emit(f"  br label %{s_hdr}")
+
+    em.label(s_hdr)
+    s_phi = em.ssa("s_idx")
+    m_phi = em.ssa("m_cur")
+    l_phi = em.ssa("l_cur")
+    s_next = em.ssa("s_next")
+    m_latch = em.ssa("m_lat")
+    l_latch = em.ssa("l_lat")
+    em.emit(f"  {s_phi} = phi i32 [ 0, %{pred_blk} ], [ {s_next}, %{s_latch} ]")
+    em.emit(f"  {m_phi} = phi float [ {_NEG_SENTINEL_F32}, %{pred_blk} ], [ {m_latch}, %{s_latch} ]")
+    em.emit(f"  {l_phi} = phi float [ 0.000000e+00, %{pred_blk} ], [ {l_latch}, %{s_latch} ]")
+    s_in = em.ssa("s_in")
+    em.emit(f"  {s_in} = icmp ult i32 {s_phi}, {splits}")
+    em.emit(f"  br i1 {s_in}, label %{s_chk}, label %{s_done}")
+
+    em.label(s_chk)
+    s64 = em.ssa("s64")
+    pl_off = em.ssa("pl_off")
+    pl_idx = em.ssa("pl_idx")
+    em.emit(f"  {s64} = zext i32 {s_phi} to i64")
+    em.emit(f"  {pl_off} = mul nuw i64 {s64}, {Q_len}")
+    em.emit(f"  {pl_idx} = add nuw i64 {pl_b_base}, {pl_off}")
+    lse_s = em.load_elem_f32("%PARTIAL_LSE", pl_idx, TensorAtom.FP32, "lses")
+    lbits = em.ssa("lbits")
+    is_ninf = em.ssa("isninf")
+    is_tiny = em.ssa("istiny")
+    is_dead = em.ssa("isdead")
+    is_valid = em.ssa("isval")
+    em.emit(f"  {lbits} = bitcast float {lse_s} to i32")
+    em.emit(f"  {is_ninf} = icmp eq i32 {lbits}, {_NEG_INF_I32_BITS}")
+    em.emit(f"  {is_tiny} = fcmp ole float {lse_s}, {_NEG_EMPTY_THRESH_F32}")
+    em.emit(f"  {is_dead} = or i1 {is_ninf}, {is_tiny}")
+    em.emit(f"  {is_valid} = xor i1 {is_dead}, true")
+    chk_pred = em.cur_block
+    em.emit(f"  br i1 {is_valid}, label %{s_body}, label %{s_latch}")
+
+    em.label(s_body)
+    has_prev = em.ssa("hprev")
+    m_cand = em.ssa("mcand")
+    m_new = em.ssa("mnew")
+    dm_old = em.ssa("dmo")
+    dm_new = em.ssa("dmn")
+    a_raw = em.ssa("araw")
+    alpha = em.ssa("alpha")
+    w_raw = em.ssa("wraw")
+    w_s = em.ssa("ws")
+    l_scaled = em.ssa("lsc")
+    l_new = em.ssa("lnew")
+    em.emit(f"  {has_prev} = fcmp ogt float {l_phi}, 0.000000e+00")
+    em.emit(f"  {m_cand} = call fast float @air.fast_fmax.f32(float {m_phi}, float {lse_s}) #11")
+    em.emit(f"  {m_new} = select i1 {has_prev}, float {m_cand}, float {lse_s}")
+    em.emit(f"  {dm_old} = fsub fast float {m_phi}, {m_new}")
+    em.emit(f"  {dm_new} = fsub fast float {lse_s}, {m_new}")
+    em.emit(f"  {a_raw} = call fast float @air.fast_exp.f32(float {dm_old}) #11")
+    em.emit(f"  {alpha} = select i1 {has_prev}, float {a_raw}, float 0.000000e+00")
+    em.emit(f"  {w_raw} = call fast float @air.fast_exp.f32(float {dm_new}) #11")
+    em.emit(f"  {w_s} = select i1 {has_prev}, float {w_raw}, float 1.000000e+00")
+    em.emit(f"  {l_scaled} = fmul fast float {l_phi}, {alpha}")
+    em.emit(f"  {l_new} = fadd fast float {l_scaled}, {w_s}")
+
+    po_soff = em.ssa("po_so")
+    po_row = em.ssa("po_row")
+    em.emit(f"  {po_soff} = mul nuw i64 {s64}, {Q_len * D_v}")
+    em.emit(f"  {po_row} = add nuw i64 {po_b_base}, {po_soff}")
+    for di in range(n_d_iters):
+        d_var = "%lane" if di == 0 else em.ssa(f"dv_{di}")
+        if di > 0:
+            em.emit(f"  {d_var} = add nuw i32 %lane, {di * 32}")
+        d_ok = em.ssa(f"dok_{di}")
+        do_d = em.lbl(f"cb_d{di}")
+        nx_d = em.lbl(f"cb_n{di}")
+        em.emit(f"  {d_ok} = icmp ult i32 {d_var}, {D_v}")
+        em.emit(f"  br i1 {d_ok}, label %{do_d}, label %{nx_d}")
+        em.label(do_d)
+        d64 = em.ssa(f"d64_{di}")
+        po_idx = em.ssa(f"poi_{di}")
+        em.emit(f"  {d64} = zext i32 {d_var} to i64")
+        em.emit(f"  {po_idx} = add nuw i64 {po_row}, {d64}")
+        po_v = em.load_elem_f32("%PARTIAL_O", po_idx, TensorAtom.FP32, f"po{di}")
+        o_old = em.ssa(f"oo_{di}")
+        o_sc = em.ssa(f"osc_{di}")
+        w_po = em.ssa(f"wpo_{di}")
+        o_upd = em.ssa(f"ou_{di}")
+        em.emit(f"  {o_old} = load float, float* {o_slots[di]}, align 4")
+        em.emit(f"  {o_sc} = fmul fast float {o_old}, {alpha}")
+        em.emit(f"  {w_po} = fmul fast float {w_s}, {po_v}")
+        em.emit(f"  {o_upd} = fadd fast float {o_sc}, {w_po}")
+        em.emit(f"  store float {o_upd}, float* {o_slots[di]}, align 4")
+        em.emit(f"  br label %{nx_d}")
+        em.label(nx_d)
+
+    body_pred = em.cur_block
+    em.emit(f"  br label %{s_latch}")
+
+    em.label(s_latch)
+    em.emit(f"  {m_latch} = phi float [ {m_phi}, %{chk_pred} ], [ {m_new}, %{body_pred} ]")
+    em.emit(f"  {l_latch} = phi float [ {l_phi}, %{chk_pred} ], [ {l_new}, %{body_pred} ]")
+    em.emit(f"  {s_next} = add nuw i32 {s_phi}, 1")
+    em.emit(f"  br label %{s_hdr}")
+
+    em.label(s_done)
+    row_ok = em.ssa("row_nonempty")
+    l_safe = em.ssa("l_safe")
+    inv_raw = em.ssa("inv_raw")
+    inv_l = em.ssa("inv_l")
+    em.emit(f"  {row_ok} = fcmp ogt float {l_phi}, 0.000000e+00")
+    em.emit(f"  {l_safe} = call fast float @air.fast_fmax.f32(float {l_phi}, float {_f32_llvm_hex(1e-30)}) #11")
+    em.emit(f"  {inv_raw} = fdiv fast float 1.000000e+00, {l_safe}")
+    em.emit(f"  {inv_l} = select i1 {row_ok}, float {inv_raw}, float 0.000000e+00")
+
+    for di in range(n_d_iters):
+        d_var = "%lane" if di == 0 else em.ssa(f"od_{di}")
+        if di > 0:
+            em.emit(f"  {d_var} = add nuw i32 %lane, {di * 32}")
+        d_ok = em.ssa(f"odok_{di}")
+        do_s = em.lbl(f"st_d{di}")
+        nx_s = em.lbl(f"nx_d{di}")
+        em.emit(f"  {d_ok} = icmp ult i32 {d_var}, {D_v}")
+        em.emit(f"  br i1 {d_ok}, label %{do_s}, label %{nx_s}")
+        em.label(do_s)
+        ov = em.ssa(f"ov_{di}")
+        on = em.ssa(f"on_{di}")
+        em.emit(f"  {ov} = load float, float* {o_slots[di]}, align 4")
+        em.emit(f"  {on} = fmul fast float {ov}, {inv_l}")
+        on = _emit_fused_epilogue_f32(em, on, plan, pfx=f"oep{di}")
+        d64 = em.ssa(f"od64_{di}")
+        o_idx = em.ssa(f"oi_{di}")
+        em.emit(f"  {d64} = zext i32 {d_var} to i64")
+        em.emit(f"  {o_idx} = add nuw i64 {o_base}, {d64}")
+        em.store_elem_f32("%O", o_idx, on, o_atom, f"sto{di}")
+        em.emit(f"  br label %{nx_s}")
+        em.label(nx_s)
+
+    if save_lse:
+        is_l0 = em.ssa("isl0")
+        st_lse = em.lbl("st_lse")
+        em.emit(f"  {is_l0} = icmp eq i32 %lane, 0")
+        em.emit(f"  br i1 {is_l0}, label %{st_lse}, label %{ret_blk}")
+        em.label(st_lse)
+        lg = em.ssa("lg")
+        lse_v = em.ssa("lsev")
+        ninf = em.ssa("ninf")
+        lse_fin = em.ssa("lsefin")
+        lse_idx = em.linear_offset_i64([("%b_idx", Q_len), ("%q_idx", 1)], "lsei")
+        em.emit(f"  {lg} = call fast float @air.fast_log.f32(float {l_safe}) #11")
+        em.emit(f"  {lse_v} = fadd fast float {m_phi}, {lg}")
+        em.emit(f"  {ninf} = bitcast i32 {_NEG_INF_I32_BITS} to float")
+        em.emit(f"  {lse_fin} = select i1 {row_ok}, float {lse_v}, float {ninf}")
+        em.store_elem_f32("%LSE", lse_idx, lse_fin, TensorAtom.FP32, "stlse")
+        em.emit(f"  br label %{ret_blk}")
+    else:
+        em.emit(f"  br label %{ret_blk}")
+
+    em.label(ret_blk)
+    em.emit("  ret void")
+    spec = AirKernelSpec(kernel_name, "air_dyn", 32, dyn_args)
+    return spec, em.finalize_function(dyn_args)
+
+
+def _lower_split_c1_lse_stage1_kernel(
+    prog: TileMonoidProgram,
+    kernel_name: str,
+) -> tuple[AirKernelSpec, str]:
+    """Lower Stage 1 of Split-Vocab Online-LSE (``C1_ONLINE_LSE``) -> ``PARTIAL_LSE[B, S, M]``."""
+    contracts, maps = _find_nodes(prog.fold)
+    has_contract = bool(contracts)
+    meta = dict(prog.metadata)
+    B = int(prog.batch)
+    M = int(prog.m)
+    dom_n = int(prog.fold.domain_extent)
+    splits = max(1, int(meta.get("split_factor", prog.fold.split_factor)))
+    chunk = max(1, int(meta.get("split_chunk", math.ceil(dom_n / splits))))
+
+    if has_contract:
+        cn = contracts[0]
+        h_atom = cn.lhs.primary_atom
+        w_atom = cn.rhs.primary_atom
+        D = int(cn.k)
+        _, h_dty, _ = _atom_llvm_ty(h_atom)
+        _, w_dty, _ = _atom_llvm_ty(w_atom)
+        dyn_args: tuple[tuple[str, str, str], ...] = (
+            ("buf_r", h_dty, "H"),
+            ("buf_r", w_dty, "W"),
+            ("buf_w", "float", "PARTIAL_LSE"),
+            ("lane", "", "lane"),
+            ("group_u3", "", "group"),
+        )
+    else:
+        x_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32
+        _, x_dty, _ = _atom_llvm_ty(x_atom)
+        dyn_args = (
+            ("buf_r", x_dty, "X"),
+            ("buf_w", "float", "PARTIAL_LSE"),
+            ("lane", "", "lane"),
+            ("group_u3", "", "group"),
+        )
+
+    em = _AirFuncEmitter(kernel_name)
+    em.emit("  %m_idx = extractelement <3 x i32> %group, i64 0")
+    em.emit("  %s_idx = extractelement <3 x i32> %group, i64 1")
+    em.emit("  %b_idx = extractelement <3 x i32> %group, i64 2")
+
+    m_ok = em.ssa("m_ok")
+    s_ok = em.ssa("s_ok")
+    b_ok = em.ssa("b_ok")
+    ms_ok = em.ssa("ms_ok")
+    all_ok = em.ssa("all_ok")
+    em.emit(f"  {m_ok} = icmp ult i32 %m_idx, {M}")
+    em.emit(f"  {s_ok} = icmp ult i32 %s_idx, {splits}")
+    em.emit(f"  {b_ok} = icmp ult i32 %b_idx, {B}")
+    em.emit(f"  {ms_ok} = and i1 {m_ok}, {s_ok}")
+    em.emit(f"  {all_ok} = and i1 {ms_ok}, {b_ok}")
+    do_row = em.lbl("do_row")
+    ret_blk = em.lbl("ret")
+    em.emit(f"  br i1 {all_ok}, label %{do_row}, label %{ret_blk}")
+
+    em.label(do_row)
+    v_start = em.ssa("v_start")
+    v_eraw = em.ssa("v_eraw")
+    v_lt = em.ssa("v_lt")
+    v_end = em.ssa("v_end")
+    j_init = em.ssa("j_init")
+    em.emit(f"  {v_start} = mul nuw i32 %s_idx, {chunk}")
+    em.emit(f"  {v_eraw} = add nuw i32 {v_start}, {chunk}")
+    em.emit(f"  {v_lt} = icmp ult i32 {v_eraw}, {dom_n}")
+    em.emit(f"  {v_end} = select i1 {v_lt}, i32 {v_eraw}, i32 {dom_n}")
+    em.emit(f"  {j_init} = add nuw i32 {v_start}, %lane")
+
+    pl_idx = em.linear_offset_i64([("%b_idx", splits * M), ("%s_idx", M), ("%m_idx", 1)], "pli")
+    if has_contract:
+        cn = contracts[0]
+        h_atom = cn.lhs.primary_atom
+        w_atom = cn.rhs.primary_atom
+        D = int(cn.k)
+        h_base = em.linear_offset_i64([("%b_idx", M * D), ("%m_idx", D)], "hb")
+    else:
+        x_base = em.linear_offset_i64([("%b_idx", M * dom_n), ("%m_idx", dom_n)], "xb")
+
+    hdr = em.lbl("sl_hdr")
+    body = em.lbl("sl_body")
+    done = em.lbl("sl_done")
+    pred_blk = em.cur_block
+    em.emit(f"  br label %{hdr}")
+
+    em.label(hdr)
+    j_phi = em.ssa("j")
+    m_phi = em.ssa("m_acc")
+    l_phi = em.ssa("l_acc")
+    j_nxt = em.ssa("jn")
+    m_nxt = em.ssa("m_upd")
+    l_nxt = em.ssa("l_upd")
+    em.emit(f"  {j_phi} = phi i32 [ {j_init}, %{pred_blk} ], [ {j_nxt}, %{body}_latch ]")
+    em.emit(f"  {m_phi} = phi float [ {_NEG_SENTINEL_F32}, %{pred_blk} ], [ {m_nxt}, %{body}_latch ]")
+    em.emit(f"  {l_phi} = phi float [ 0.000000e+00, %{pred_blk} ], [ {l_nxt}, %{body}_latch ]")
+    j_in = em.ssa("j_in")
+    em.emit(f"  {j_in} = icmp ult i32 {j_phi}, {v_end}")
+    em.emit(f"  br i1 {j_in}, label %{body}, label %{done}")
+
+    em.label(body)
+    if has_contract:
+        cn = contracts[0]
+        w_base = em.linear_offset_i64([(j_phi, int(cn.k))], "wb")
+        elem = _emit_contract_dot_f32(
+            em, "%H", h_base, 1, cn.lhs.primary_atom, "%W", w_base, 1, cn.rhs.primary_atom, int(cn.k),
+            cooperative_simd=False, pfx="slse_dot",
+        )
+    else:
+        x_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32
+        j64 = em.ssa("j64")
+        x_idx = em.ssa("xi")
+        em.emit(f"  {j64} = zext i32 {j_phi} to i64")
+        em.emit(f"  {x_idx} = add nuw i64 {x_base}, {j64}")
+        elem = em.load_elem_f32("%X", x_idx, x_atom, "x")
+
+    guard_ok = "true"
+    for mi, mnode in enumerate(maps):
+        g_i = _emit_affine_guard_i1(em, mnode.guard, "%m_idx", j_phi, f"mg{mi}")
+        if g_i != "true":
+            if guard_ok == "true":
+                guard_ok = g_i
+            else:
+                comb_g = em.ssa(f"gand{mi}")
+                em.emit(f"  {comb_g} = and i1 {guard_ok}, {g_i}")
+                guard_ok = comb_g
+        if mnode.expr_kind in ("softcap", "score_mod", "act"):
+            elem = _emit_map_coord_value_f32(em, mnode, elem, f"mc{mi}")
+
+    xbits = em.ssa("xbits")
+    is_ninf = em.ssa("isninf")
+    is_tiny = em.ssa("istiny")
+    is_dead = em.ssa("isdead")
+    valid_e = em.ssa("eval")
+    em.emit(f"  {xbits} = bitcast float {elem} to i32")
+    em.emit(f"  {is_ninf} = icmp eq i32 {xbits}, {_NEG_INF_I32_BITS}")
+    em.emit(f"  {is_tiny} = fcmp ole float {elem}, {_NEG_EMPTY_THRESH_F32}")
+    em.emit(f"  {is_dead} = or i1 {is_ninf}, {is_tiny}")
+    if guard_ok == "true":
+        em.emit(f"  {valid_e} = xor i1 {is_dead}, true")
+    else:
+        nd = em.ssa("nd")
+        em.emit(f"  {nd} = xor i1 {is_dead}, true")
+        em.emit(f"  {valid_e} = and i1 {nd}, {guard_ok}")
+    leaf_m = em.ssa("lm")
+    leaf_l = em.ssa("ll")
+    em.emit(f"  {leaf_m} = select i1 {valid_e}, float {elem}, float {_NEG_SENTINEL_F32}")
+    em.emit(f"  {leaf_l} = select i1 {valid_e}, float 1.000000e+00, float 0.000000e+00")
+    nm, nl = _emit_c1_lse_combine(em, m_phi, l_phi, leaf_m, leaf_l, "slse_st")
+    em.emit(f"  br label %{body}_latch")
+    em.label(f"{body}_latch")
+    em.emit(f"  {m_nxt} = fadd fast float {nm}, 0.000000e+00")
+    em.emit(f"  {l_nxt} = fadd fast float {nl}, 0.000000e+00")
+    em.emit(f"  {j_nxt} = add nuw i32 {j_phi}, 32")
+    em.emit(f"  br label %{hdr}")
+
+    em.label(done)
+    fin_m, fin_l = _emit_c1_simd_butterfly_reduce(em, "online_lse", (m_phi, l_phi), "slse_bf")
+    is_l0 = em.ssa("isl0")
+    st_blk = em.lbl("st_pl")
+    em.emit(f"  {is_l0} = icmp eq i32 %lane, 0")
+    em.emit(f"  br i1 {is_l0}, label %{st_blk}, label %{ret_blk}")
+    em.label(st_blk)
+    has_any = em.ssa("has_any")
+    l_safe = em.ssa("lsafe")
+    log_l = em.ssa("logl")
+    lse_fin = em.ssa("lse_fin")
+    ninf_f = em.ssa("ninff")
+    lse_out = em.ssa("lse_out")
+    em.emit(f"  {has_any} = fcmp ogt float {fin_l}, 0.000000e+00")
+    em.emit(f"  {l_safe} = call fast float @air.fast_fmax.f32(float {fin_l}, float {_f32_llvm_hex(1e-30)}) #11")
+    em.emit(f"  {log_l} = call fast float @air.fast_log.f32(float {l_safe}) #11")
+    em.emit(f"  {lse_fin} = fadd fast float {fin_m}, {log_l}")
+    em.emit(f"  {ninf_f} = bitcast i32 {_NEG_INF_I32_BITS} to float")
+    em.emit(f"  {lse_out} = select i1 {has_any}, float {lse_fin}, float {ninf_f}")
+    em.store_elem_f32("%PARTIAL_LSE", pl_idx, lse_out, TensorAtom.FP32, "stpl")
+    em.emit(f"  br label %{ret_blk}")
+
+    em.label(ret_blk)
+    em.emit("  ret void")
+    spec = AirKernelSpec(kernel_name, "air_dyn", 32, dyn_args)
+    return spec, em.finalize_function(dyn_args)
+
+
+def _lower_split_c1_lse_stage2_kernel(
+    prog: TileMonoidProgram,
+    kernel_name: str,
+) -> tuple[AirKernelSpec, str]:
+    """Lower Stage 2 of Split-Vocab Online-LSE (``C1_ONLINE_LSE``): combine ``PARTIAL_LSE[B, S, M]`` -> ``LSE[B, M]``."""
+    meta = dict(prog.metadata)
+    B = int(prog.batch)
+    M = int(prog.m)
+    splits = max(1, int(meta.get("split_factor", prog.fold.domain_extent)))
+
+    dyn_args: tuple[tuple[str, str, str], ...] = (
+        ("buf_r", "float", "PARTIAL_LSE"),
+        ("buf_w", "float", "LSE"),
+        ("lane", "", "lane"),
+        ("group_u2", "", "group"),
+    )
+
+    em = _AirFuncEmitter(kernel_name)
+    em.emit("  %m_idx = extractelement <2 x i32> %group, i64 0")
+    em.emit("  %b_idx = extractelement <2 x i32> %group, i64 1")
+    m_ok = em.ssa("m_ok")
+    b_ok = em.ssa("b_ok")
+    mb_ok = em.ssa("mb_ok")
+    em.emit(f"  {m_ok} = icmp ult i32 %m_idx, {M}")
+    em.emit(f"  {b_ok} = icmp ult i32 %b_idx, {B}")
+    em.emit(f"  {mb_ok} = and i1 {m_ok}, {b_ok}")
+    do_row = em.lbl("do_row")
+    ret_blk = em.lbl("ret")
+    em.emit(f"  br i1 {mb_ok}, label %{do_row}, label %{ret_blk}")
+
+    em.label(do_row)
+    pl_base = em.linear_offset_i64([("%b_idx", splits * M), ("%m_idx", 1)], "plb")
+    row_flat = em.linear_offset_i64([("%b_idx", M), ("%m_idx", 1)], "rflat")
+
+    hdr = em.lbl("s2_hdr")
+    body = em.lbl("s2_body")
+    done = em.lbl("s2_done")
+    pred_blk = em.cur_block
+    em.emit(f"  br label %{hdr}")
+
+    em.label(hdr)
+    s_phi = em.ssa("s")
+    m_phi = em.ssa("m_acc")
+    l_phi = em.ssa("l_acc")
+    s_nxt = em.ssa("sn")
+    m_nxt = em.ssa("m_upd")
+    l_nxt = em.ssa("l_upd")
+    em.emit(f"  {s_phi} = phi i32 [ %lane, %{pred_blk} ], [ {s_nxt}, %{body}_latch ]")
+    em.emit(f"  {m_phi} = phi float [ {_NEG_SENTINEL_F32}, %{pred_blk} ], [ {m_nxt}, %{body}_latch ]")
+    em.emit(f"  {l_phi} = phi float [ 0.000000e+00, %{pred_blk} ], [ {l_nxt}, %{body}_latch ]")
+    s_in = em.ssa("s_in")
+    em.emit(f"  {s_in} = icmp ult i32 {s_phi}, {splits}")
+    em.emit(f"  br i1 {s_in}, label %{body}, label %{done}")
+
+    em.label(body)
+    s64 = em.ssa("s64")
+    soff = em.ssa("soff")
+    pidx = em.ssa("pidx")
+    em.emit(f"  {s64} = zext i32 {s_phi} to i64")
+    em.emit(f"  {soff} = mul nuw i64 {s64}, {M}")
+    em.emit(f"  {pidx} = add nuw i64 {pl_base}, {soff}")
+    elem = em.load_elem_f32("%PARTIAL_LSE", pidx, TensorAtom.FP32, "pe")
+    xbits = em.ssa("xbits")
+    is_ninf = em.ssa("isninf")
+    is_tiny = em.ssa("istiny")
+    is_dead = em.ssa("isdead")
+    valid_e = em.ssa("eval")
+    em.emit(f"  {xbits} = bitcast float {elem} to i32")
+    em.emit(f"  {is_ninf} = icmp eq i32 {xbits}, {_NEG_INF_I32_BITS}")
+    em.emit(f"  {is_tiny} = fcmp ole float {elem}, {_NEG_EMPTY_THRESH_F32}")
+    em.emit(f"  {is_dead} = or i1 {is_ninf}, {is_tiny}")
+    em.emit(f"  {valid_e} = xor i1 {is_dead}, true")
+    leaf_m = em.ssa("lm")
+    leaf_l = em.ssa("ll")
+    em.emit(f"  {leaf_m} = select i1 {valid_e}, float {elem}, float {_NEG_SENTINEL_F32}")
+    em.emit(f"  {leaf_l} = select i1 {valid_e}, float 1.000000e+00, float 0.000000e+00")
+    nm, nl = _emit_c1_lse_combine(em, m_phi, l_phi, leaf_m, leaf_l, "s2_st")
+    em.emit(f"  br label %{body}_latch")
+    em.label(f"{body}_latch")
+    em.emit(f"  {m_nxt} = fadd fast float {nm}, 0.000000e+00")
+    em.emit(f"  {l_nxt} = fadd fast float {nl}, 0.000000e+00")
+    em.emit(f"  {s_nxt} = add nuw i32 {s_phi}, 32")
+    em.emit(f"  br label %{hdr}")
+
+    em.label(done)
+    fin_m, fin_l = _emit_c1_simd_butterfly_reduce(em, "online_lse", (m_phi, l_phi), "s2lse_bf")
+    is_l0 = em.ssa("isl0")
+    st_blk = em.lbl("st_lse")
+    em.emit(f"  {is_l0} = icmp eq i32 %lane, 0")
+    em.emit(f"  br i1 {is_l0}, label %{st_blk}, label %{ret_blk}")
+    em.label(st_blk)
+    has_any = em.ssa("has_any")
+    l_safe = em.ssa("lsafe")
+    log_l = em.ssa("logl")
+    lse_fin = em.ssa("lse_fin")
+    ninf_f = em.ssa("ninff")
+    lse_out = em.ssa("lse_out")
+    em.emit(f"  {has_any} = fcmp ogt float {fin_l}, 0.000000e+00")
+    em.emit(f"  {l_safe} = call fast float @air.fast_fmax.f32(float {fin_l}, float {_f32_llvm_hex(1e-30)}) #11")
+    em.emit(f"  {log_l} = call fast float @air.fast_log.f32(float {l_safe}) #11")
+    em.emit(f"  {lse_fin} = fadd fast float {fin_m}, {log_l}")
+    em.emit(f"  {ninf_f} = bitcast i32 {_NEG_INF_I32_BITS} to float")
+    em.emit(f"  {lse_out} = select i1 {has_any}, float {lse_fin}, float {ninf_f}")
+    em.store_elem_f32("%LSE", row_flat, lse_out, TensorAtom.FP32, "stlse")
+    em.emit(f"  br label %{ret_blk}")
+
+    em.label(ret_blk)
+    em.emit("  ret void")
+    spec = AirKernelSpec(kernel_name, "air_dyn", 32, dyn_args)
+    return spec, em.finalize_function(dyn_args)
+
+
+# ---------------------------------------------------------------------------
 # 6. Unified Dispatcher & Public API
 # ---------------------------------------------------------------------------
 
@@ -5008,6 +7224,8 @@ def _lower_program_into_builder(
     mon = prog.monoid
     alg_cls = int(mon.alg_class)
     mk = mon.combine_kind
+    meta = dict(prog.metadata)
+    split_stage = int(meta.get("split_stage", 0))
 
     eff_skip_fwht = bool(skip_fwht or plan.skip_fwht)
     weight_micro = (
@@ -5026,8 +7244,35 @@ def _lower_program_into_builder(
     tile_n = 0
     ind = prog.indirect_domain
     indirect_mode = ind.mode if ind is not None else ""
+    num_strata = max(
+        (len(c.rhs.domain.strata) for c in contracts if c.rhs.domain.strata),
+        default=1,
+    )
+    sram_swizzle_bits = max((lm.swizzle_bits for _, lm in prog.sram_layouts), default=0)
 
-    if ind is not None:
+    if split_stage == 1:
+        if alg_cls == ALG_C0_COMM and mk == "sum":
+            spec, fn_ir = _lower_split_c0_stage1_kernel(prog, kname)
+        elif alg_cls == ALG_C1_LIFTED and mk == "online_softmax":
+            spec, fn_ir = _lower_split_c1_softmax_stage1_kernel(prog, kname)
+        elif alg_cls == ALG_C1_LIFTED and mk == "online_lse":
+            spec, fn_ir = _lower_split_c1_lse_stage1_kernel(prog, kname)
+        else:
+            raise ValueError(
+                f"Unsupported SplitReduction Stage 1 monoid: alg_class={alg_cls}, combine_kind={mk!r}"
+            )
+    elif split_stage == 2:
+        if alg_cls == ALG_C0_COMM and mk == "sum":
+            spec, fn_ir = _lower_split_c0_stage2_kernel(prog, kname, plan)
+        elif alg_cls == ALG_C1_LIFTED and mk == "online_softmax":
+            spec, fn_ir = _lower_split_c1_softmax_stage2_kernel(prog, kname, plan)
+        elif alg_cls == ALG_C1_LIFTED and mk == "online_lse":
+            spec, fn_ir = _lower_split_c1_lse_stage2_kernel(prog, kname)
+        else:
+            raise ValueError(
+                f"Unsupported SplitReduction Stage 2 monoid: alg_class={alg_cls}, combine_kind={mk!r}"
+            )
+    elif ind is not None:
         if ind.mode == "grouped_moe":
             spec, fn_ir = _lower_indirect_grouped_moe_kernel(
                 prog, kname, plan, weight_micro=weight_micro
@@ -5045,6 +7290,8 @@ def _lower_program_into_builder(
         eligible = (
             cn0 is not None
             and weight_micro is None
+            and not cn0.rhs.is_multi_stratum
+            and cn0.rhs.primary_atom in (TensorAtom.BF16, TensorAtom.FP32)
             and not plan.emit_fwht64
             and int(cn0.k) >= 8
         )
@@ -5069,6 +7316,7 @@ def _lower_program_into_builder(
             qk0 is not None
             and pv0 is not None
             and kv_micro is None
+            and prog.dual_view_kv is None
             and int(qk0.k) >= 8
             and int(pv0.n) >= 8
         )
@@ -5093,6 +7341,12 @@ def _lower_program_into_builder(
             f"Unsupported TileMonoidProgram monoid: alg_class={alg_cls}, combine_kind={mk!r}"
         )
 
+    if uses_sg8x8:
+        air_backend = AppleAirTileBackend()
+        xor_masks = air_backend.derive_row_reduce_xor_masks(air_backend.node.primary_cu.mma_units[0])
+    else:
+        xor_masks = _resolve_row_reduce_xor_masks(32)
+
     mb._register(spec, fn_ir)
     return TileAirLoweringReport(
         kernel_name=spec.name,
@@ -5111,6 +7365,11 @@ def _lower_program_into_builder(
         tile_m=tile_m,
         tile_n=tile_n,
         indirect_mode=indirect_mode,
+        is_dual_view_kv=(prog.dual_view_kv is not None),
+        num_strata=num_strata,
+        split_stage=split_stage,
+        row_reduce_xor_masks=xor_masks,
+        sram_swizzle_bits=sram_swizzle_bits,
     )
 
 
@@ -5270,8 +7529,38 @@ def compile_tile_monoid_air_metallib(
     return blob, reports
 
 
+def compile_split_reduction_air_metallib(
+    split_plan: SplitReductionPlan,
+    *,
+    kernel_prefix: str | None = None,
+    epilogue_expr: TileOpExpr | None = None,
+    cap: AirCapability | None = None,
+    validate: bool = True,
+) -> tuple[bytes, list[TileAirLoweringReport]]:
+    """Lower and compile BOTH stages of a ``SplitReductionPlan`` into ONE validated ``.metallib``.
+
+    Compiles Stage 1 (parallel partial fold with deferred epilogue) and Stage 2
+    (monoid reduction across ``splits`` partials + fused original epilogue & optional
+    ``epilogue_expr``) for Split-K GEMM (``C0_ADD``), Split-KV FlashDecoding
+    (``C1_ONLINE_SOFTMAX``), and Split-Vocab Online-LSE (``C1_ONLINE_LSE``).
+    """
+    if not isinstance(split_plan, SplitReductionPlan):
+        raise TypeError(f"Expected SplitReductionPlan, got {type(split_plan)}")
+    pfx = _sanitize_ident(kernel_prefix or f"air_tm_{split_plan.original_prog.name}_split{split_plan.splits}")
+    knames = (f"{pfx}_stage1", f"{pfx}_stage2")
+    # Epilogue is strictly deferred to Stage 2
+    return compile_tile_monoid_air_metallib(
+        (split_plan.stage1_partial_prog, split_plan.stage2_combine_prog),
+        kernel_names=knames,
+        epilogues=(None, epilogue_expr),
+        cap=cap,
+        validate=validate,
+    )
+
+
 __all__ = [
     "TileAirLoweringReport",
     "lower_tile_monoid_to_air",
     "compile_tile_monoid_air_metallib",
+    "compile_split_reduction_air_metallib",
 ]

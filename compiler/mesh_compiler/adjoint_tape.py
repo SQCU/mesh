@@ -28,6 +28,9 @@ VJP_REGISTRY: dict[str, VjpRule] = {}
 
 ADJOINT_DUAL_OPS: dict[str, str] = {
     "fwht64": "fwht64",
+    "rope": "rope_inv",
+    "rope_inv": "rope",
+    "diag_gauge": "diag_gauge",
     "all_gather": "reduce_scatter",
     "reduce_scatter": "all_gather",
     "all_reduce": "all_reduce",
@@ -213,6 +216,79 @@ def fwht64(x: torch.Tensor) -> torch.Tensor:
 
 
 @fx.wrap
+def rope_apply(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    inverse: bool = False,
+) -> torch.Tensor:
+    """Exact pairwise 2D rotary position embedding ``R(theta) in SO(2)^{D/2}``.
+
+    For each consecutive pair ``(x_{2i}, x_{2i+1})`` along the last dimension:
+      - ``inverse=False``: ``(x_{2i} cos - x_{2i+1} sin, x_{2i} sin + x_{2i+1} cos)``
+      - ``inverse=True``:  ``(x_{2i} cos + x_{2i+1} sin, -x_{2i} sin + x_{2i+1} cos) = R(-theta) x``
+
+    Accepts ``cos`` / ``sin`` of trailing width ``D // 2`` (or duplicated width ``D``).
+    """
+    if isinstance(x, fx.Proxy):
+        return x.tracer.create_proxy(
+            "call_function", rope_apply, (x, cos, sin), {"inverse": inverse}
+        )
+    if x.ndim == 0 or (x.shape[-1] % 2) != 0:
+        raise ValueError(
+            f"rope_apply requires last dim to be even, got shape={tuple(x.shape)}"
+        )
+    half_d = x.shape[-1] // 2
+    xf = x.float()
+    x0 = xf[..., 0::2]
+    x1 = xf[..., 1::2]
+
+    c = cos.to(device=x.device, dtype=torch.float32)
+    s = sin.to(device=x.device, dtype=torch.float32)
+    if c.shape[-1] == x.shape[-1]:
+        c = c[..., 0::2]
+    elif c.shape[-1] != half_d:
+        raise ValueError(
+            f"rope_apply cos last dim must be {half_d} or {x.shape[-1]}, got {c.shape[-1]}"
+        )
+    if s.shape[-1] == x.shape[-1]:
+        s = s[..., 0::2]
+    elif s.shape[-1] != half_d:
+        raise ValueError(
+            f"rope_apply sin last dim must be {half_d} or {x.shape[-1]}, got {s.shape[-1]}"
+        )
+
+    if inverse:
+        y0 = x0 * c + x1 * s
+        y1 = -x0 * s + x1 * c
+    else:
+        y0 = x0 * c - x1 * s
+        y1 = x0 * s + x1 * c
+    return torch.stack((y0, y1), dim=-1).reshape(x.shape).to(x.dtype)
+
+
+@fx.wrap
+def dual_view_kv_project(
+    u: torch.Tensor,
+    k_norm_w: torch.Tensor | None,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dual-view shared-KV projection: ``V = u``, ``K = R(theta)(RMSNorm(u, k_norm_w, eps))``."""
+    if isinstance(u, fx.Proxy):
+        res = u.tracer.create_proxy(
+            "call_function", dual_view_kv_project, (u, k_norm_w, cos, sin, eps), {}
+        )
+        return (res[0], res[1])
+    k_normed = rms_norm(u, k_norm_w, eps)
+    k = rope_apply(k_normed, cos, sin, inverse=False)
+    v = u
+    return (k, v)
+
+
+@fx.wrap
 def collective_all_gather(x: torch.Tensor, gather_dim: int = 1) -> torch.Tensor:
     """Multi-rank reference ``all_gather`` on rank-0-stacked tensor ``[W, ...]``."""
     w = x.shape[0]
@@ -355,6 +431,75 @@ def _vjp_fwht64(ctx: Mapping[str, Any] | None, grad_outputs: tuple[Any, ...]) ->
     if signs is not None:
         dx = dx * signs
     return (dx,)
+
+
+@register_vjp("rope")
+@register_vjp("rope_apply")
+def _vjp_rope(ctx: Mapping[str, Any], grad_outputs: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Exact zero-transpose pullback for RoPE ``R(theta)^T = R(-theta)``."""
+    dy = _unwrap_single(grad_outputs)
+    cos = ctx["cos"]
+    sin = ctx["sin"]
+    inverse = bool(ctx.get("inverse", False))
+    dx = rope_apply(dy, cos, sin, inverse=not inverse)
+    return (dx,)
+
+
+@register_vjp("rope_inv")
+def _vjp_rope_inv(ctx: Mapping[str, Any], grad_outputs: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Exact zero-transpose pullback for inverse RoPE ``R(-theta)^T = R(theta)``."""
+    dy = _unwrap_single(grad_outputs)
+    cos = ctx["cos"]
+    sin = ctx["sin"]
+    inverse = bool(ctx.get("inverse", True))
+    dx = rope_apply(dy, cos, sin, inverse=not inverse)
+    return (dx,)
+
+
+@register_vjp("dual_view_kv")
+@register_vjp("dual_view_kv_project")
+def _vjp_dual_view_kv(
+    ctx: Mapping[str, Any], grad_outputs: tuple[Any, ...]
+) -> tuple[Any, ...]:
+    """Exact pullback for ``dual_view_kv_project(u, k_norm_w, cos, sin, eps)``.
+
+    Combines ``dV`` directly into ``dU`` and ``RMSNorm^*(R(-theta)(dK))`` into ``dU``
+    (plus ``d(k_norm_w)`` when ``k_norm_w`` is present).
+    """
+    if not isinstance(grad_outputs, tuple) or len(grad_outputs) != 2:
+        raise ValueError(
+            f"dual_view_kv VJP expects a 2-tuple (dk, dv), got {type(grad_outputs).__name__}"
+        )
+    dk, dv = grad_outputs
+    u: torch.Tensor = ctx["u"]
+    k_norm_w: torch.Tensor | None = ctx.get("k_norm_w")
+    cos: torch.Tensor = ctx["cos"]
+    sin: torch.Tensor = ctx["sin"]
+    eps = float(ctx.get("eps", 1e-6))
+
+    du_k: torch.Tensor | None = None
+    dk_norm_w: torch.Tensor | None = None
+    if dk is not None:
+        dk_unrot = rope_apply(dk, cos, sin, inverse=True)
+        norm_grads = _as_tuple(
+            get_vjp("rms_norm")({"x": u, "w": k_norm_w, "eps": eps}, (dk_unrot,))
+        )
+        du_k = norm_grads[0]
+        if k_norm_w is not None:
+            dk_norm_w = norm_grads[1]
+
+    if du_k is not None and dv is not None:
+        du: torch.Tensor | None = (du_k.float() + dv.float()).to(u.dtype)
+    elif du_k is not None:
+        du = du_k
+    elif dv is not None:
+        du = dv.to(u.dtype)
+    else:
+        du = None
+
+    if k_norm_w is not None:
+        return (du, dk_norm_w)
+    return (du,)
 
 
 @register_vjp("all_gather")
@@ -721,6 +866,34 @@ def _fx_adjoint_fwht64(dy: torch.Tensor) -> torch.Tensor:
     return _as_tuple(get_vjp("fwht64")({}, (dy,)))[0]
 
 
+def _fx_adjoint_rope(
+    dy: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    inverse: bool = False,
+) -> torch.Tensor:
+    return _as_tuple(
+        get_vjp("rope")({"cos": cos, "sin": sin, "inverse": inverse}, (dy,))
+    )[0]
+
+
+def _fx_vjp_dual_view_kv(
+    dk: torch.Tensor | None,
+    dv: torch.Tensor | None,
+    u: torch.Tensor,
+    k_norm_w: torch.Tensor | None,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[Any, ...]:
+    return _as_tuple(
+        get_vjp("dual_view_kv")(
+            {"u": u, "k_norm_w": k_norm_w, "cos": cos, "sin": sin, "eps": eps},
+            (dk, dv),
+        )
+    )
+
+
 def _fx_adjoint_reduce_scatter(dy: torch.Tensor, gather_dim: int = 1) -> torch.Tensor:
     return _as_tuple(get_vjp("all_gather")({"gather_dim": gather_dim}, (dy,)))[0]
 
@@ -853,6 +1026,10 @@ def _canonical_fx_op_name(node: fx.Node, root_module: torch.nn.Module) -> str | 
         return "rms_norm"
     if tgt is fwht64:
         return "fwht64"
+    if tgt is rope_apply:
+        return "rope"
+    if tgt is dual_view_kv_project:
+        return "dual_view_kv"
     if tgt is collective_all_gather:
         return "all_gather"
     if tgt is collective_reduce_scatter:
@@ -901,6 +1078,12 @@ def _canonical_fx_op_name(node: fx.Node, root_module: torch.nn.Module) -> str | 
         return "rms_norm"
     if "fwht64" in base_name:
         return "fwht64"
+    if "dual_view_kv" in base_name:
+        return "dual_view_kv"
+    if "rope_inv" in base_name:
+        return "rope_inv"
+    if "rope" in base_name:
+        return "rope"
     if "all_gather" in base_name:
         return "all_gather"
     if "reduce_scatter" in base_name:
@@ -1105,7 +1288,49 @@ def build_adjoint_fx_graph(
             if dy is not None and isinstance(node.args[0], fx.Node):
                 src = node.args[0]
                 item_idx = int(node.args[1])
-                tuple_item_grads.setdefault(src, {})[item_idx] = dy
+                slot = tuple_item_grads.setdefault(src, {})
+                if item_idx not in slot:
+                    slot[item_idx] = dy
+                else:
+                    acc = joint_graph.call_function(operator.add, (slot[item_idx], dy))
+                    acc.meta["grad_accum_of"] = f"{src.name}[{item_idx}]"
+                    acc.meta["adjoint_op"] = "grad_accumulate"
+                    slot[item_idx] = acc
+            continue
+
+        if op_name == "dual_view_kv":
+            item_map = tuple_item_grads.get(node)
+            if not item_map:
+                continue
+            dk_n = item_map.get(0, None)
+            dv_n = item_map.get(1, None)
+            if dk_n is None and dv_n is None:
+                continue
+            u_n = node.args[0]
+            w_n = node.args[1] if len(node.args) > 1 else node.kwargs.get("k_norm_w")
+            cos_n = node.args[2] if len(node.args) > 2 else node.kwargs["cos"]
+            sin_n = node.args[3] if len(node.args) > 3 else node.kwargs["sin"]
+            raw_eps = node.args[4] if len(node.args) > 4 else node.kwargs.get("eps", 1e-6)
+            eps_val = float(1e-6 if raw_eps is None else raw_eps)
+            w_arg = fwd_env[w_n] if isinstance(w_n, fx.Node) else None
+
+            raw_p = pmap.get(node.name, node.meta.get("placement"))
+            raw_c = cmap.get(node.name, node.meta.get("codec_expr"))
+            adj_p = _derive_adjoint_placement(raw_p)
+            adj_c = _derive_adjoint_codec(raw_c)
+
+            res = joint_graph.call_function(
+                _fx_vjp_dual_view_kv,
+                (dk_n, dv_n, fwd_env[u_n], w_arg, fwd_env[cos_n], fwd_env[sin_n], eps_val),
+            )
+            _tag_bwd_meta(res, node, "vjp_dual_view_kv", adj_placement=adj_p, adj_codec=adj_c)
+            du = joint_graph.call_function(operator.getitem, (res, 0))
+            _tag_bwd_meta(du, node, "vjp_dual_view_kv", adj_placement=adj_p, adj_codec=adj_c)
+            _acc_grad(u_n, du)
+            if isinstance(w_n, fx.Node) and dk_n is not None:
+                dw = joint_graph.call_function(operator.getitem, (res, 1))
+                _tag_bwd_meta(dw, node, "vjp_dual_view_kv", adj_placement=adj_p, adj_codec=adj_c)
+                _acc_grad(w_n, dw)
             continue
 
         if op_name == "chunk":
@@ -1310,6 +1535,23 @@ def build_adjoint_fx_graph(
             _tag_bwd_meta(dx, node, "fwht64", adj_placement=adj_p, adj_codec=adj_c)
             _acc_grad(x_n, dx)
 
+        elif op_name in ("rope", "rope_inv"):
+            x_n = node.args[0]
+            cos_n = node.args[1] if len(node.args) > 1 else node.kwargs["cos"]
+            sin_n = node.args[2] if len(node.args) > 2 else node.kwargs["sin"]
+            default_inv = op_name == "rope_inv"
+            inv_flag = bool(
+                node.kwargs.get(
+                    "inverse", node.args[3] if len(node.args) > 3 else default_inv
+                )
+            )
+            dx = joint_graph.call_function(
+                _fx_adjoint_rope, (dy, fwd_env[cos_n], fwd_env[sin_n], inv_flag)
+            )
+            dual_op = ADJOINT_DUAL_OPS["rope_inv" if inv_flag else "rope"]
+            _tag_bwd_meta(dx, node, dual_op, adj_placement=adj_p, adj_codec=adj_c)
+            _acc_grad(x_n, dx)
+
         elif op_name == "all_gather":
             x_n = node.args[0]
             gdim = int(node.kwargs.get("gather_dim", node.args[1] if len(node.args) > 1 else 1))
@@ -1428,10 +1670,12 @@ __all__ = [
     "collective_all_reduce",
     "collective_broadcast",
     "collective_reduce_scatter",
+    "dual_view_kv_project",
     "fwht64",
     "get_vjp",
     "register_vjp",
     "registered_vjps",
     "rms_norm",
+    "rope_apply",
     "swiglu",
 ]

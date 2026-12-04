@@ -96,12 +96,13 @@ class LayoutMorphism:
     swizzle_bits: int = 0
     swizzle_base: int = 4   # log2(16B) vector access granularity
     swizzle_shift: int = 7  # log2(row_bytes) shift for XOR bank permutation
+    offset_bytes: int = 0
 
     def linear_byte_offset(self, coord: Sequence[int]) -> int:
         off = 0
         for c, s in zip(coord, self.strides):
             off += int(c) * int(s)
-        return off * self.elem_bytes
+        return int(self.offset_bytes) + off * int(self.elem_bytes)
 
     def swizzle_byte_offset(self, byte_offset: int) -> int:
         if self.swizzle_bits <= 0:
@@ -112,6 +113,207 @@ class LayoutMorphism:
 
     def physical_byte_offset(self, coord: Sequence[int]) -> int:
         return self.swizzle_byte_offset(self.linear_byte_offset(coord))
+
+    def transpose(self, perm: Sequence[int] | None = None) -> "LayoutMorphism":
+        """Exact zero-copy axis permutation (defaults to full axis reversal)."""
+        rank = len(self.shape)
+        if perm is None:
+            p = tuple(range(rank - 1, -1, -1))
+        else:
+            p = tuple(int(i) for i in perm)
+            if len(p) != rank or sorted(p) != list(range(rank)):
+                raise ValueError(f"Invalid transpose permutation {perm!r} for rank {rank}")
+        return LayoutMorphism(
+            shape=tuple(self.shape[i] for i in p),
+            strides=tuple(self.strides[i] for i in p),
+            elem_bytes=self.elem_bytes,
+            swizzle_bits=self.swizzle_bits,
+            swizzle_base=self.swizzle_base,
+            swizzle_shift=self.swizzle_shift,
+            offset_bytes=self.offset_bytes,
+        )
+
+    def subtile(self, starts: Sequence[int], shape: Sequence[int]) -> "LayoutMorphism":
+        """Exact zero-copy slice accumulating base offset into ``offset_bytes``."""
+        rank = len(self.shape)
+        if len(starts) != rank or len(shape) != rank:
+            raise ValueError(
+                f"subtile starts/shape rank mismatch: expected {rank}, got {len(starts)} and {len(shape)}"
+            )
+        delta_elems = 0
+        new_shape: list[int] = []
+        for dim, st, sr, ext in zip(self.shape, starts, self.strides, shape):
+            s_i = int(st)
+            e_i = int(ext)
+            if s_i < 0 or e_i < 0:
+                raise ValueError(f"subtile start ({s_i}) and extent ({e_i}) must be non-negative")
+            if dim > 0 and s_i + e_i > dim:
+                raise ValueError(f"subtile [{s_i}, {s_i + e_i}) exceeds dimension {dim}")
+            delta_elems += s_i * int(sr)
+            new_shape.append(e_i)
+        return replace(
+            self,
+            shape=tuple(new_shape),
+            offset_bytes=int(self.offset_bytes) + delta_elems * int(self.elem_bytes),
+        )
+
+    def broadcast(self, axis: int, size: int) -> "LayoutMorphism":
+        """Exact zero-copy stride-0 broadcast along ``axis`` (replaces size-1 axis or inserts new axis)."""
+        sz = int(size)
+        if sz < 1:
+            raise ValueError(f"broadcast size must be >= 1, got {size}")
+        rank = len(self.shape)
+        ax = int(axis)
+        if ax < 0:
+            ax += rank + 1
+        if ax < 0 or ax > rank:
+            raise ValueError(f"broadcast axis {axis} out of range for rank {rank}")
+        if ax < rank and int(self.shape[ax]) == 1:
+            new_shape = list(self.shape)
+            new_strides = list(self.strides)
+            new_shape[ax] = sz
+            new_strides[ax] = 0
+            return replace(self, shape=tuple(new_shape), strides=tuple(new_strides))
+        new_shape = list(self.shape)
+        new_strides = list(self.strides)
+        new_shape.insert(ax, sz)
+        new_strides.insert(ax, 0)
+        return replace(self, shape=tuple(new_shape), strides=tuple(new_strides))
+
+    def with_swizzle(
+        self,
+        swizzle_bits: int,
+        swizzle_base: int = 4,
+        swizzle_shift: int = 7,
+    ) -> "LayoutMorphism":
+        """Return a new ``LayoutMorphism`` with updated GF(2)^k XOR swizzle parameters."""
+        sb = int(swizzle_bits)
+        sbase = int(swizzle_base)
+        sshift = int(swizzle_shift)
+        if sb < 0 or sbase < 0 or sshift < 0:
+            raise ValueError(f"Swizzle parameters must be non-negative: {(sb, sbase, sshift)}")
+        return replace(
+            self,
+            swizzle_bits=sb,
+            swizzle_base=sbase,
+            swizzle_shift=sshift,
+        )
+
+    def compose(self, outer: "LayoutMorphism") -> "LayoutMorphism":
+        """Exact affine + view composition ``(self o outer)(c) = self(unravel(outer(c)))``."""
+        eb = max(1, int(self.elem_bytes))
+        outer_eb = max(1, int(outer.elem_bytes))
+        if int(outer.offset_bytes) % outer_eb != 0:
+            raise ValueError(
+                f"outer.offset_bytes ({outer.offset_bytes}) must be divisible by outer.elem_bytes ({outer_eb})"
+            )
+        outer_off_elems = int(outer.offset_bytes) // outer_eb
+        inner_shape = tuple(max(1, int(d)) for d in self.shape)
+
+        def _unravel(flat_idx: int) -> tuple[int, ...]:
+            rem = int(flat_idx)
+            coords: list[int] = [0] * len(inner_shape)
+            for idx_i in range(len(inner_shape) - 1, 0, -1):
+                dim_i = inner_shape[idx_i]
+                coords[idx_i] = rem % dim_i
+                rem //= dim_i
+            if inner_shape:
+                coords[0] = rem
+            return tuple(coords)
+
+        base_bytes = self.linear_byte_offset(_unravel(outer_off_elems))
+        new_strides: list[int] = []
+        for ext_i, st_i in zip(outer.shape, outer.strides):
+            ext = int(ext_i)
+            st = int(st_i)
+            if ext <= 1 or st == 0:
+                new_strides.append(0)
+                continue
+            step1_bytes = self.linear_byte_offset(_unravel(outer_off_elems + st))
+            delta_bytes = step1_bytes - base_bytes
+            if delta_bytes % eb != 0:
+                raise ValueError(f"Non-element-aligned composed stride: delta_bytes={delta_bytes}, elem_bytes={eb}")
+            if ext > 2:
+                end_bytes = self.linear_byte_offset(_unravel(outer_off_elems + (ext - 1) * st))
+                if end_bytes != base_bytes + (ext - 1) * delta_bytes:
+                    raise ValueError(
+                        f"Non-affine layout composition across strided boundary: "
+                        f"inner={self}, outer={outer}, ext={ext}, st={st}"
+                    )
+                mid = ext // 2
+                mid_bytes = self.linear_byte_offset(_unravel(outer_off_elems + mid * st))
+                if mid_bytes != base_bytes + mid * delta_bytes:
+                    raise ValueError(
+                        f"Non-affine layout composition at midpoint {mid}: "
+                        f"inner={self}, outer={outer}"
+                    )
+            new_strides.append(delta_bytes // eb)
+
+        if self.swizzle_bits > 0:
+            sw_bits, sw_base, sw_shift = self.swizzle_bits, self.swizzle_base, self.swizzle_shift
+        else:
+            sw_bits, sw_base, sw_shift = outer.swizzle_bits, outer.swizzle_base, outer.swizzle_shift
+
+        return LayoutMorphism(
+            shape=tuple(int(d) for d in outer.shape),
+            strides=tuple(new_strides),
+            elem_bytes=eb,
+            swizzle_bits=sw_bits,
+            swizzle_base=sw_base,
+            swizzle_shift=sw_shift,
+            offset_bytes=base_bytes,
+        )
+
+    def is_zero_copy_contiguous(self) -> bool:
+        """True iff unswizzled and row-major contiguous across all non-trivial dimensions."""
+        if self.swizzle_bits != 0:
+            return False
+        expected = 1
+        for dim, st in zip(reversed(self.shape), reversed(self.strides)):
+            d_i = int(dim)
+            if d_i <= 1:
+                continue
+            if int(st) != expected:
+                return False
+            expected *= d_i
+        return True
+
+    def emit_swizzle_expr(
+        self,
+        byte_off_var: str,
+        lang: str = "cuda",
+        *,
+        int_ty: str = "i32",
+        out_var: str | None = None,
+    ) -> str:
+        """Canonical GF(2)^k XOR swizzle expression generator for ``cuda``, ``msl``, or ``air``."""
+        target = lang.strip().lower()
+        if target not in ("cuda", "msl", "air"):
+            raise ValueError(f"Unsupported swizzle lang {lang!r}; expected 'cuda', 'msl', or 'air'")
+        if target in ("cuda", "msl"):
+            if self.swizzle_bits <= 0:
+                return str(byte_off_var)
+            mask = (1 << self.swizzle_bits) - 1
+            return (
+                f"(({byte_off_var}) ^ "
+                f"(((({byte_off_var}) >> {self.swizzle_shift}) & {mask}) << {self.swizzle_base}))"
+            )
+        var = byte_off_var if byte_off_var.startswith("%") else f"%{byte_off_var}"
+        stem = var.lstrip("%")
+        dst = out_var or f"%{stem}_swz"
+        if not dst.startswith("%"):
+            dst = f"%{dst}"
+        if self.swizzle_bits <= 0:
+            return f"  {dst} = add {int_ty} {var}, 0"
+        mask = (1 << self.swizzle_bits) - 1
+        return "\n".join(
+            (
+                f"  %{stem}_swz_shr = lshr {int_ty} {var}, {self.swizzle_shift}",
+                f"  %{stem}_swz_msk = and {int_ty} %{stem}_swz_shr, {mask}",
+                f"  %{stem}_swz_shl = shl {int_ty} %{stem}_swz_msk, {self.swizzle_base}",
+                f"  {dst} = xor {int_ty} {var}, %{stem}_swz_shl",
+            )
+        )
 
     def bank_conflict_degree(
         self,
@@ -3400,6 +3602,43 @@ class IndirectTileDomain:
 
 
 @dataclass(frozen=True)
+class DualViewPayloadMorphism:
+    """Gemma-4 ``KVViewMode.SHARED_PAYLOAD_DUAL_VIEW`` morphism over ONE physical pool ``U``.
+
+    Logical ``V = U`` (zero-copy identity view); logical ``K = RoPE(RMSNorm(U, w_k))``
+    materialized on the fly inside the attention kernel with zero duplicate K/V storage.
+    """
+
+    shared_pool_name: str = "U"
+    apply_k_norm: bool = True
+    apply_k_rope: bool = True
+    norm_eps: float = 1e-6
+    rope_theta: float = 10000.0
+    rope_inverse: bool = False
+    rope_layout: str = "half"  # "half" (NeoX/Gemma-4 split-half) | "interleaved"
+
+    def __post_init__(self) -> None:
+        if not self.shared_pool_name:
+            raise ValueError("DualViewPayloadMorphism.shared_pool_name must be non-empty")
+        if float(self.norm_eps) <= 0.0:
+            raise ValueError(f"DualViewPayloadMorphism.norm_eps must be > 0, got {self.norm_eps}")
+        if float(self.rope_theta) <= 0.0:
+            raise ValueError(f"DualViewPayloadMorphism.rope_theta must be > 0, got {self.rope_theta}")
+        if self.rope_layout not in ("half", "interleaved"):
+            raise ValueError(
+                f"DualViewPayloadMorphism.rope_layout must be 'half' or 'interleaved', got {self.rope_layout!r}"
+            )
+
+    @property
+    def storage_compression_ratio(self) -> float:
+        return 2.0
+
+    @property
+    def rope_sign(self) -> float:
+        return -1.0 if self.rope_inverse else 1.0
+
+
+@dataclass(frozen=True)
 class TileMonoidProgram:
     """Complete typed IR program passed through all 6 pure IR->IR elaboration passes."""
 
@@ -3426,6 +3665,7 @@ class TileMonoidProgram:
     arch_name: str = ""
     metadata: tuple[tuple[str, Any], ...] = ()
     indirect_domain: IndirectTileDomain | None = None
+    dual_view_kv: DualViewPayloadMorphism | None = None
 
     @property
     def monoid(self) -> MonoidSpec:
@@ -3593,6 +3833,91 @@ def lift_streaming_softmax_to_tile_ir(
             ("save_lse", bool(sc.save_lse)),
             ("p_atom", int(p_atom)),
         ),
+    )
+
+
+def lift_dual_view_attention_to_tile_ir(
+    sc: StreamingSoftmaxContract,
+    *,
+    dual_view: DualViewPayloadMorphism | None = None,
+    shared_pool_name: str = "U",
+    apply_k_norm: bool = True,
+    apply_k_rope: bool = True,
+    norm_eps: float = 1e-6,
+    rope_theta: float = 10000.0,
+    rope_inverse: bool = False,
+    rope_layout: str = "half",
+    k_norm_atom: TensorAtom = TensorAtom.FP32,
+    fp_contract: FpContract = FpContract.FMA_FUSED,
+    name: str | None = None,
+) -> TileMonoidProgram:
+    """Lift Gemma-4 ``SHARED_PAYLOAD_DUAL_VIEW`` attention into a single ``TileMonoidProgram``.
+
+    Stores ONE shared physical KV payload tensor ``U`` (shape ``(B, KV, D)``):
+    logical ``V = U`` (zero-copy) and logical ``K = RoPE(RMSNorm(U, w_k))``.
+    """
+    Dk, Dv = int(sc.D_k), int(sc.D_v)
+    if Dk != Dv:
+        raise ValueError(
+            f"DualViewPayloadMorphism requires D_k == D_v (shared pool U), got D_k={Dk}, D_v={Dv}"
+        )
+    dv = dual_view or DualViewPayloadMorphism(
+        shared_pool_name=shared_pool_name,
+        apply_k_norm=apply_k_norm,
+        apply_k_rope=apply_k_rope,
+        norm_eps=norm_eps,
+        rope_theta=rope_theta,
+        rope_inverse=rope_inverse,
+        rope_layout=rope_layout,
+    )
+    if dv.apply_k_rope and (Dk % 2 != 0):
+        raise ValueError(f"DualViewPayloadMorphism with apply_k_rope=True requires even D, got D={Dk}")
+
+    base = lift_streaming_softmax_to_tile_ir(sc, fp_contract=fp_contract)
+    B, Q, KV = int(base.batch), int(base.m), int(base.k)
+    tQ = base.inputs[0]
+    u_dom = sc.v_domain or sc.k_domain or MixedTensorDomain.uniform(Dk, TensorAtom.BF16)
+    tU = TensorType(
+        dv.shared_pool_name,
+        (B, KV, Dk),
+        u_dom,
+        _row_major_layout((B, KV, Dk), u_dom.primary_atom),
+    )
+
+    qk_old, score_mod, pv_old = base.fold.body
+    assert isinstance(qk_old, ContractNode) and isinstance(pv_old, ContractNode)
+    qk_new = replace(qk_old, rhs=tU)
+    pv_new = replace(pv_old, rhs=tU)
+    new_fold = replace(base.fold, body=(qk_new, score_mod, pv_new))
+
+    if dv.apply_k_norm:
+        wk_dom = MixedTensorDomain.uniform(Dk, k_norm_atom)
+        tWk = TensorType("W_k", (Dk,), wk_dom, _row_major_layout((Dk,), k_norm_atom))
+        inputs: tuple[TensorType, ...] = (tQ, tU, tWk)
+    else:
+        inputs = (tQ, tU)
+
+    meta = dict(base.metadata)
+    meta.update(
+        {
+            "dual_view_kv": True,
+            "kv_view_mode": "shared_payload_dual_view",
+            "shared_pool_name": dv.shared_pool_name,
+            "apply_k_norm": bool(dv.apply_k_norm),
+            "apply_k_rope": bool(dv.apply_k_rope),
+            "norm_eps": float(dv.norm_eps),
+            "rope_theta": float(dv.rope_theta),
+            "rope_inverse": bool(dv.rope_inverse),
+            "rope_layout": dv.rope_layout,
+        }
+    )
+    return replace(
+        base,
+        name=name or f"dual_view_attn_b{B}_q{Q}_kv{KV}_d{Dk}",
+        inputs=inputs,
+        fold=new_fold,
+        dual_view_kv=dv,
+        metadata=tuple(meta.items()),
     )
 
 
@@ -4480,6 +4805,223 @@ def pass_factor_monoid_fold(
     return replace(
         prog,
         fold=replace(prog.fold, split_factor=s, requires_combine=(s > 1)),
+    )
+
+
+@dataclass(frozen=True)
+class SplitReductionPlan:
+    """Algebraic 2-stage factorization of a ``MonoidFoldNode`` along its reduction axis.
+
+    Guarantees exact mathematical equivalence ``stage2(stage1(x)) == original_prog(x)``
+    across all associative monoids:
+      - ``C0_ADD`` (Split-K GEMM with deferred epilogue)
+      - ``C1_ONLINE_SOFTMAX`` (Split-KV FlashDecoding: partial ``(O_s, LSE_s)`` -> LSE-weighted combine)
+      - ``C1_ONLINE_LSE`` (Split-Vocab CE / Online-LSE)
+      - ``C1_WELFORD`` (Split-K parallel Welford)
+      - ``C2_AFFINE_SCAN`` / ``C2_MATRIX_SCAN`` (ordered interval prefix combine)
+    """
+
+    original_prog: TileMonoidProgram
+    splits: int
+    axis: str
+    partition_ranges: tuple[tuple[int, int], ...]
+    stage1_partial_prog: TileMonoidProgram
+    stage2_combine_prog: TileMonoidProgram
+    monoid: MonoidSpec
+    is_ordered_interval: bool = False
+
+
+def pass_split_reduction_axis(
+    prog: TileMonoidProgram,
+    splits: int,
+    *,
+    axis: str | None = None,
+) -> SplitReductionPlan:
+    """Algebraically factor ANY associative ``MonoidFoldNode`` into a 2-stage IR pair.
+
+    Stage 1 (``stage1_partial_prog``) evaluates ``splits`` parallel partial folds over
+    disjoint contiguous partitions of ``prog.fold.domain_extent`` with a **deferred
+    epilogue**, materializing the raw FP32 monoid carrier ``(partial_out, partial_aux)``.
+
+    Stage 2 (``stage2_combine_prog``) reduces the ``splits`` partials using the exact
+    same ``prog.monoid`` (respecting interval ordering when ``alg_class == ALG_C2_INTERVAL``)
+    and then applies the original ``prog.epilogue``.
+    """
+    n_splits = int(splits)
+    if n_splits < 1:
+        raise ValueError(f"splits must be >= 1, got {splits}")
+    mon = prog.monoid
+    if not mon.is_associative:
+        raise ValueError(
+            f"Cannot factor non-associative monoid {mon.combine_kind!r} (alg_class={mon.alg_class})"
+        )
+
+    eff_axis = str(axis or prog.fold.axis)
+    dom_ext = max(0, int(prog.fold.domain_extent))
+    chunk = max(1, math.ceil(dom_ext / n_splits)) if dom_ext > 0 else 0
+    ranges: list[tuple[int, int]] = []
+    for s in range(n_splits):
+        lo = min(s * chunk, dom_ext)
+        hi = min((s + 1) * chunk, dom_ext)
+        ranges.append((lo, hi))
+    partition_ranges = tuple(ranges)
+
+    B = int(prog.batch)
+    M = int(prog.m)
+    N = int(prog.n)
+    mk = mon.combine_kind
+    is_ordered = bool(mon.requires_contiguous_intervals)
+    orig_meta = dict(prog.metadata)
+
+    # Construct typed FP32 partial carrier tensors bridging Stage 1 -> Stage 2
+    if mk == "sum":
+        p_shape = (B, n_splits, M, N)
+        p_dom = MixedTensorDomain.uniform(N, TensorAtom.FP32)
+        t_part_out = TensorType("PARTIAL", p_shape, p_dom, _row_major_layout(p_shape, TensorAtom.FP32))
+        s2_inputs: tuple[TensorType, ...] = (t_part_out,)
+        s1_out_type = t_part_out
+    elif mk == "online_softmax":
+        dv = int(orig_meta.get("D_v", N))
+        po_shape = (B, n_splits, M, dv)
+        pl_shape = (B, n_splits, M)
+        t_part_o = TensorType(
+            "PARTIAL_O", po_shape, MixedTensorDomain.uniform(dv, TensorAtom.FP32),
+            _row_major_layout(po_shape, TensorAtom.FP32),
+        )
+        t_part_lse = TensorType(
+            "PARTIAL_LSE", pl_shape, MixedTensorDomain.uniform(1, TensorAtom.FP32),
+            _row_major_layout(pl_shape, TensorAtom.FP32),
+        )
+        s2_inputs = (t_part_o, t_part_lse)
+        s1_out_type = t_part_o
+    elif mk == "online_lse":
+        pl_shape = (B, n_splits, M)
+        t_part_lse = TensorType(
+            "PARTIAL_LSE", pl_shape, MixedTensorDomain.uniform(1, TensorAtom.FP32),
+            _row_major_layout(pl_shape, TensorAtom.FP32),
+        )
+        s2_inputs = (t_part_lse,)
+        s1_out_type = t_part_lse
+    elif mk == "welford":
+        pw_shape = (B, n_splits, M)
+        p_dom = MixedTensorDomain.uniform(1, TensorAtom.FP32)
+        p_lay = _row_major_layout(pw_shape, TensorAtom.FP32)
+        t_pc = TensorType("PARTIAL_COUNT", pw_shape, p_dom, p_lay)
+        t_pm = TensorType("PARTIAL_MEAN", pw_shape, p_dom, p_lay)
+        t_pm2 = TensorType("PARTIAL_M2", pw_shape, p_dom, p_lay)
+        s2_inputs = (t_pc, t_pm, t_pm2)
+        s1_out_type = t_pm
+    elif mk == "affine_scan":
+        d_state = int(orig_meta.get("D_state", N))
+        a_cols = 1 if mon.is_block_scalar_gain else d_state
+        pa_shape = (B, n_splits, a_cols)
+        pb_shape = (B, n_splits, d_state)
+        t_pa = TensorType(
+            "PARTIAL_A", pa_shape, MixedTensorDomain.uniform(a_cols, TensorAtom.FP32),
+            _row_major_layout(pa_shape, TensorAtom.FP32),
+        )
+        t_pb = TensorType(
+            "PARTIAL_B", pb_shape, MixedTensorDomain.uniform(d_state, TensorAtom.FP32),
+            _row_major_layout(pb_shape, TensorAtom.FP32),
+        )
+        s2_inputs = (t_pa, t_pb)
+        s1_out_type = t_pb
+    else:
+        p_shape = (B, n_splits, M, max(1, N))
+        t_part = TensorType(
+            "PARTIAL_CARRIER", p_shape, MixedTensorDomain.uniform(max(1, N), TensorAtom.FP32),
+            _row_major_layout(p_shape, TensorAtom.FP32),
+        )
+        s2_inputs = (t_part,)
+        s1_out_type = t_part
+
+    # Stage 1: parallel partial fold over [start_s, end_s) with DEFERRED epilogue
+    s1_fold = replace(
+        prog.fold,
+        name=f"{prog.fold.name}_split{n_splits}_s1",
+        axis=eff_axis,
+        split_factor=n_splits,
+        requires_combine=True,
+    )
+    s1_epilogue = EpilogueNode(
+        name=f"{prog.epilogue.name}_partial_carrier",
+        inputs=mon.carrier_names,
+        expr_kind="store_partial_carrier",
+        params=(
+            ("splits", n_splits),
+            ("deferred_epilogue", True),
+            ("original_epilogue_kind", prog.epilogue.expr_kind),
+        ),
+        out_type=s1_out_type,
+    )
+    s1_meta = dict(orig_meta)
+    # Strip post-fold epilogue flags from Stage 1 so epilogue is strictly deferred to Stage 2
+    for ep_key in ("has_bias", "has_accum"):
+        s1_meta.pop(ep_key, None)
+    if mk == "sum":
+        s1_meta.pop("softcap", None)
+    s1_meta.update(
+        {
+            "split_stage": 1,
+            "split_factor": n_splits,
+            "split_axis": eff_axis,
+            "split_chunk": chunk,
+            "split_domain_extent": dom_ext,
+            "split_partition_ranges": partition_ranges,
+            "deferred_epilogue": True,
+            "is_ordered_interval": is_ordered,
+        }
+    )
+    stage1_prog = replace(
+        prog,
+        name=f"{prog.name}_split{n_splits}_stage1",
+        fold=s1_fold,
+        epilogue=s1_epilogue,
+        metadata=tuple(s1_meta.items()),
+    )
+
+    # Stage 2: monoid combine over splits using EXACT same prog.monoid + original prog.epilogue
+    s2_fold = MonoidFoldNode(
+        name=f"{prog.fold.name}_split{n_splits}_combine",
+        axis="split_idx",
+        domain_extent=n_splits,
+        tile_size=n_splits,
+        monoid=mon,
+        body=(),
+        split_factor=1,
+        requires_combine=False,
+    )
+    s2_meta = dict(orig_meta)
+    s2_meta.update(
+        {
+            "split_stage": 2,
+            "split_factor": n_splits,
+            "split_axis": eff_axis,
+            "split_chunk": chunk,
+            "split_domain_extent": dom_ext,
+            "split_partition_ranges": partition_ranges,
+            "is_ordered_interval": is_ordered,
+        }
+    )
+    stage2_prog = replace(
+        prog,
+        name=f"{prog.name}_split{n_splits}_stage2",
+        k=n_splits,
+        inputs=s2_inputs,
+        fold=s2_fold,
+        epilogue=prog.epilogue,
+        metadata=tuple(s2_meta.items()),
+    )
+
+    return SplitReductionPlan(
+        original_prog=prog,
+        splits=n_splits,
+        axis=eff_axis,
+        partition_ranges=partition_ranges,
+        stage1_partial_prog=stage1_prog,
+        stage2_combine_prog=stage2_prog,
+        monoid=mon,
+        is_ordered_interval=is_ordered,
     )
 
 

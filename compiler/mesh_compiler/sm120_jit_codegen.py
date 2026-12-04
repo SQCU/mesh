@@ -47,15 +47,146 @@ from .tile_monoid_ir import (
     ContractNode,
     EpilogueNode,
     FpContract,
+    LayoutMorphism,
     MapCoordNode,
     MonoidFoldNode,
+    SM120TileBackend,
     TileMonoidProgram,
     TileTransferEdge,
+    derive_row_reduce_xor_masks_from_morphism,
 )
 
 # Public AST aliases matching the compositional TileMonoidIR vocabulary.
 ReduceNode = MonoidFoldNode
 TransferNode = TileTransferEdge
+
+_SM120_BACKEND = SM120TileBackend()
+_SM120_WARP_SIZE = _SM120_BACKEND.node.primary_cu.warp_size
+_SM120_QUAD_XOR_MASKS: tuple[int, ...] = _SM120_BACKEND.derive_row_reduce_xor_masks(
+    _SM120_BACKEND.node.primary_cu.mma_units[0]
+)
+_SM120_FULL_WARP_XOR_MASKS_ASC: tuple[int, ...] = (
+    derive_row_reduce_xor_masks_from_morphism(
+        _SM120_WARP_SIZE,
+        lambda lane: ((0, lane),),
+    )
+)
+_SM120_FULL_WARP_XOR_MASKS_DESC: tuple[int, ...] = tuple(
+    reversed(_SM120_FULL_WARP_XOR_MASKS_ASC)
+)
+
+
+def _make_smem_layout_morphism(
+    rows: int,
+    cols: int,
+    elem_bytes: int,
+    *,
+    swizzle_base: int = 4,
+) -> LayoutMorphism:
+    """Construct an SM120 bank-conflict-free ``LayoutMorphism`` for a 2D SMEM tile."""
+    row_bytes = cols * elem_bytes
+    if row_bytes < 16 or (row_bytes & (row_bytes - 1)) != 0:
+        return LayoutMorphism(
+            shape=(rows, cols),
+            strides=(cols, 1),
+            elem_bytes=elem_bytes,
+            swizzle_bits=0,
+            swizzle_base=swizzle_base,
+            swizzle_shift=7,
+        )
+    row_log2 = int(round(math.log2(row_bytes)))
+    if row_bytes >= 128:
+        swizzle_bits = 3
+        swizzle_shift = row_log2
+    elif row_bytes == 64:
+        swizzle_bits = 2
+        swizzle_shift = 7
+    else:
+        swizzle_bits = max(0, row_log2 - swizzle_base)
+        swizzle_shift = row_log2
+    return LayoutMorphism(
+        shape=(rows, cols),
+        strides=(cols, 1),
+        elem_bytes=elem_bytes,
+        swizzle_bits=swizzle_bits,
+        swizzle_base=swizzle_base,
+        swizzle_shift=swizzle_shift,
+    )
+
+
+def _emit_smem_swizzle_fn(fn_name: str, layout: LayoutMorphism) -> tuple[str, str]:
+    """Emit a 16B-vector SMEM XOR swizzle helper directly from ``LayoutMorphism``."""
+    if layout.swizzle_bits <= 0:
+        return (
+            f"__device__ __forceinline__ int {fn_name}(int r, int c16) {{ (void)r; return c16; }}",
+            "swz_none",
+        )
+    row_bytes = int(layout.strides[0]) * int(layout.elem_bytes)
+    mask = (1 << int(layout.swizzle_bits)) - 1
+    base = int(layout.swizzle_base)
+    shift = int(layout.swizzle_shift)
+    is_pow2 = row_bytes >= 16 and (row_bytes & (row_bytes - 1)) == 0
+    row_log2 = int(round(math.log2(row_bytes))) if is_pow2 else -1
+    if is_pow2 and base == 4 and shift >= row_log2:
+        r_shift = shift - row_log2
+        row_term = f"(r & {mask})" if r_shift == 0 else f"((r >> {r_shift}) & {mask})"
+        fn_str = (
+            f"__device__ __forceinline__ int {fn_name}(int r, int c16) "
+            f"{{ return c16 ^ {row_term}; }}"
+        )
+    else:
+        fn_str = (
+            f"__device__ __forceinline__ int {fn_name}(int r, int c16) {{\n"
+            f"    const int byte_off = r * {row_bytes} + (c16 << {base});\n"
+            f"    const int swz_off = byte_off ^ (((byte_off >> {shift}) & {mask}) << {base});\n"
+            f"    return (swz_off - r * {row_bytes}) >> {base};\n"
+            f"}}"
+        )
+    tag = f"swz{16 << int(layout.swizzle_bits)}_xor"
+    return fn_str, tag
+
+
+def _emit_warp_reduce_helper(fn_name: str, op: str, masks: Sequence[int]) -> str:
+    """Emit a warp-level butterfly reduction helper driven by derived XOR masks."""
+    lines = [f"__device__ __forceinline__ float {fn_name}(float v) {{"]
+    for m in masks:
+        if op == "sum":
+            lines.append(f"    v += __shfl_xor_sync(0xFFFFFFFFU, v, {int(m)});")
+        elif op == "max":
+            lines.append(f"    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFU, v, {int(m)}));")
+        elif op == "min":
+            lines.append(f"    v = fminf(v, __shfl_xor_sync(0xFFFFFFFFU, v, {int(m)}));")
+        else:
+            raise ValueError(f"Unsupported warp reduce op: {op!r}")
+    lines.append("    return v;")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def _emit_fwht64_helper(masks: Sequence[int]) -> str:
+    """Emit the 64-element warp-pair FWHT helper driven by derived XOR butterfly masks."""
+    lines = [
+        "__device__ __forceinline__ void fwht64_warp_pair(float& a, float& b, unsigned int lane) {",
+        "    const float s = a + b;",
+        "    const float d = a - b;",
+        "    a = s;",
+        "    b = d;",
+    ]
+    for m in masks:
+        im = int(m)
+        lines.extend(
+            [
+                "    {",
+                f"        const float oa = __shfl_xor_sync(0xFFFFFFFFU, a, {im});",
+                f"        const float ob = __shfl_xor_sync(0xFFFFFFFFU, b, {im});",
+                f"        const bool hi = (lane & {im}U) != 0U;",
+                "        a = hi ? (oa - a) : (a + oa);",
+                "        b = hi ? (ob - b) : (b + ob);",
+                "    }",
+            ]
+        )
+    lines.extend(["    a *= 0.125f;", "    b *= 0.125f;", "}"])
+    return "\n".join(lines) + "\n"
 
 _CUDA_SUCCESS = 0
 _NVRTC_SUCCESS = 0
@@ -231,54 +362,16 @@ __device__ __forceinline__ void atomicAdd_bf16(uint16_t* addr, float val) {
 }
 """
 
-_FWHT64_HELPER = """\
-__device__ __forceinline__ void fwht64_warp_pair(float& a, float& b, unsigned int lane) {
-    const float s = a + b;
-    const float d = a - b;
-    a = s;
-    b = d;
-    #pragma unroll
-    for (unsigned int mask = 1U; mask <= 16U; mask <<= 1U) {
-        const float oa = __shfl_xor_sync(0xFFFFFFFFU, a, static_cast<int>(mask));
-        const float ob = __shfl_xor_sync(0xFFFFFFFFU, b, static_cast<int>(mask));
-        const bool hi = (lane & mask) != 0U;
-        a = hi ? (oa - a) : (a + oa);
-        b = hi ? (ob - b) : (b + ob);
-    }
-    a *= 0.125f;
-    b *= 0.125f;
-}
-"""
-
-_WARP_SUM_HELPER = """\
-__device__ __forceinline__ float warp_reduce_sum(float v) {
-    #pragma unroll
-    for (int mask = 16; mask >= 1; mask >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFU, v, mask);
-    }
-    return v;
-}
-"""
-
-_WARP_MAX_HELPER = """\
-__device__ __forceinline__ float warp_reduce_max(float v) {
-    #pragma unroll
-    for (int mask = 16; mask >= 1; mask >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFU, v, mask));
-    }
-    return v;
-}
-"""
-
-_WARP_MIN_HELPER = """\
-__device__ __forceinline__ float warp_reduce_min(float v) {
-    #pragma unroll
-    for (int mask = 16; mask >= 1; mask >>= 1) {
-        v = fminf(v, __shfl_xor_sync(0xFFFFFFFFU, v, mask));
-    }
-    return v;
-}
-"""
+_FWHT64_HELPER = _emit_fwht64_helper(_SM120_FULL_WARP_XOR_MASKS_ASC)
+_WARP_SUM_HELPER = _emit_warp_reduce_helper(
+    "warp_reduce_sum", "sum", _SM120_FULL_WARP_XOR_MASKS_DESC
+)
+_WARP_MAX_HELPER = _emit_warp_reduce_helper(
+    "warp_reduce_max", "max", _SM120_FULL_WARP_XOR_MASKS_DESC
+)
+_WARP_MIN_HELPER = _emit_warp_reduce_helper(
+    "warp_reduce_min", "min", _SM120_FULL_WARP_XOR_MASKS_DESC
+)
 
 _TRANSFER_SYS_HELPERS = """\
 __device__ __forceinline__ unsigned long long to_global_addr(const void* ptr) {
@@ -1072,13 +1165,18 @@ __device__ __forceinline__ void chan_welford_combine(
         "        const float delta2 = x - m;",
         "        m2 += delta * delta2;",
         "    }",
-        "    #pragma unroll",
-        "    for (int mask = 16; mask >= 1; mask >>= 1) {",
-        "        const float oc = __shfl_xor_sync(0xFFFFFFFFU, c, mask);",
-        "        const float om = __shfl_xor_sync(0xFFFFFFFFU, m, mask);",
-        "        const float om2 = __shfl_xor_sync(0xFFFFFFFFU, m2, mask);",
-        "        chan_welford_combine(c, m, m2, oc, om, om2);",
-        "    }",
+        *[
+            line
+            for mask in _SM120_FULL_WARP_XOR_MASKS_DESC
+            for line in (
+                "    {",
+                f"        const float oc = __shfl_xor_sync(0xFFFFFFFFU, c, {int(mask)});",
+                f"        const float om = __shfl_xor_sync(0xFFFFFFFFU, m, {int(mask)});",
+                f"        const float om2 = __shfl_xor_sync(0xFFFFFFFFU, m2, {int(mask)});",
+                "        chan_welford_combine(c, m, m2, oc, om, om2);",
+                "    }",
+            )
+        ],
         "    if (lane == 0) {",
         "        sm_c[warp] = c;",
         "        sm_m[warp] = m;",
@@ -1221,12 +1319,17 @@ __device__ __forceinline__ void online_lse_pair(
             *mod_stmts,
             "        online_lse_pair(m_loc, s_loc, val, 1.0f);",
             "    }",
-            "    #pragma unroll",
-            "    for (int mask = 16; mask >= 1; mask >>= 1) {",
-            "        const float om = __shfl_xor_sync(0xFFFFFFFFU, m_loc, mask);",
-            "        const float os = __shfl_xor_sync(0xFFFFFFFFU, s_loc, mask);",
-            "        online_lse_pair(m_loc, s_loc, om, os);",
-            "    }",
+            *[
+                line
+                for mask in _SM120_FULL_WARP_XOR_MASKS_DESC
+                for line in (
+                    "    {",
+                    f"        const float om = __shfl_xor_sync(0xFFFFFFFFU, m_loc, {int(mask)});",
+                    f"        const float os = __shfl_xor_sync(0xFFFFFFFFU, s_loc, {int(mask)});",
+                    "        online_lse_pair(m_loc, s_loc, om, os);",
+                    "    }",
+                )
+            ],
             "    if (lane == 0) { sm_m[warp] = m_loc; sm_s[warp] = s_loc; }",
             "    __syncthreads();",
             "    if (tid == 0) {",
@@ -1280,12 +1383,17 @@ __device__ __forceinline__ void online_lse_pair(
             *mod_stmts,
             "        online_lse_pair(m_loc, s_loc, val, 1.0f);",
             "    }",
-            "    #pragma unroll",
-            "    for (int mask = 16; mask >= 1; mask >>= 1) {",
-            "        const float om = __shfl_xor_sync(0xFFFFFFFFU, m_loc, mask);",
-            "        const float os = __shfl_xor_sync(0xFFFFFFFFU, s_loc, mask);",
-            "        online_lse_pair(m_loc, s_loc, om, os);",
-            "    }",
+            *[
+                line
+                for mask in _SM120_FULL_WARP_XOR_MASKS_DESC
+                for line in (
+                    "    {",
+                    f"        const float om = __shfl_xor_sync(0xFFFFFFFFU, m_loc, {int(mask)});",
+                    f"        const float os = __shfl_xor_sync(0xFFFFFFFFU, s_loc, {int(mask)});",
+                    "        online_lse_pair(m_loc, s_loc, om, os);",
+                    "    }",
+                )
+            ],
             "    if (lane == 0) { sm_m[warp] = m_loc; sm_s[warp] = s_loc; }",
             "    __syncthreads();",
             "    if (tid == 0) {",
@@ -2935,6 +3043,525 @@ def lower_tile_monoid_to_sm120_cuda(
 
 
 # ---------------------------------------------------------------------------
+# 2-Stage Split-Reduction Lowering (C1_ONLINE_LSE & C2_AFFINE_SCAN)
+# ---------------------------------------------------------------------------
+
+
+def _emit_split_c1_online_lse_kernels(
+    prog: TileMonoidProgram,
+    splits: int,
+    ep_ops: tuple[EpilogueOp, ...],
+    base_kname: str,
+) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
+    """Emit 2-stage Split-Vocab ``C1_ONLINE_LSE`` kernels (``ALG_C1_LIFTED``)."""
+    contract_node = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
+    map_nodes = [n for n in prog.fold.body if isinstance(n, MapCoordNode)]
+    meta = dict(prog.metadata)
+
+    softcap = float(meta.get("softcap", 0.0))
+    scale = 1.0
+    for mn in map_nodes:
+        mp = dict(mn.params)
+        if "softcap" in mp and float(mp["softcap"]) > 0.0:
+            softcap = float(mp["softcap"])
+        if "scale" in mp:
+            scale = float(mp["scale"])
+
+    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
+    ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
+        "lse",
+        scalar_eps,
+        col_expr="row",
+        out_idx_expr="out_idx",
+        res_is_bf16=False,
+        indent="    ",
+    )
+
+    lse_combine_helper = """\
+__device__ __forceinline__ void online_lse_pair(
+    float& m_a, float& s_a, float m_b, float s_b) {
+    if (s_b <= 0.0f) return;
+    if (s_a <= 0.0f) {
+        m_a = m_b; s_a = s_b;
+        return;
+    }
+    const float m = fmaxf(m_a, m_b);
+    s_a = s_a * expf(m_a - m) + s_b * expf(m_b - m);
+    m_a = m;
+}
+"""
+    warp_lse_lines = [
+        line
+        for mask in _SM120_FULL_WARP_XOR_MASKS_DESC
+        for line in (
+            "    {",
+            f"        const float om = __shfl_xor_sync(0xFFFFFFFFU, m_loc, {int(mask)});",
+            f"        const float os = __shfl_xor_sync(0xFFFFFFFFU, s_loc, {int(mask)});",
+            "        online_lse_pair(m_loc, s_loc, om, os);",
+            "    }",
+        )
+    ]
+
+    mod_stmts: list[str] = []
+    feats_common: list[str] = ["c1_online_lse", f"splits={splits}"]
+    if scale != 1.0:
+        mod_stmts.append(f"        val *= {_fmt_f32(scale)};")
+        feats_common.append(f"scale({scale:g})")
+    if softcap > 0.0:
+        mod_stmts.append(
+            f"        val = {_fmt_f32(softcap)} * tanhf(val * {_fmt_f32(1.0 / softcap)});"
+        )
+        feats_common.append(f"softcap({softcap:g})")
+
+    s1_name = _sanitize_ident(f"{base_kname}_s1_partial")
+    s2_name = _sanitize_ident(f"{base_kname}_s2_combine")
+
+    if contract_node is not None:
+        h_bf16 = _atom_is_bf16(contract_node.lhs.primary_atom)
+        w_bf16 = _atom_is_bf16(contract_node.rhs.primary_atom)
+        need_bf16 = h_bf16 or w_bf16
+        h_ty = _c_elem_type(h_bf16)
+        w_ty = _c_elem_type(w_bf16)
+        feats_common.append("fused_contract_lse")
+
+        s1_params: list[tuple[str, str, str]] = [
+            (f"const {h_ty}* __restrict__ H", "H", "ptr"),
+            (f"const {w_ty}* __restrict__ W", "W", "ptr"),
+            ("float* __restrict__ partial_m", "partial_m", "ptr"),
+            ("float* __restrict__ partial_s", "partial_s", "ptr"),
+            ("int32_t M", "M", "i32"),
+            ("int32_t V", "V", "i32"),
+            ("int32_t D", "D", "i32"),
+        ]
+        s1_helpers = [_NVRTC_TYPE_PRELUDE, lse_combine_helper]
+        if need_bf16:
+            s1_helpers.append(_BF16_HELPERS)
+        s1_sig = ",\n    ".join(p[0] for p in s1_params)
+        s1_body = [
+            f'extern "C" __global__ void {s1_name}(',
+            f"    {s1_sig}) {{",
+            f"    constexpr int32_t SPLITS = {splits};",
+            "    __shared__ float sm_m[4];",
+            "    __shared__ float sm_s[4];",
+            "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+            "    const int32_t sp = static_cast<int32_t>(blockIdx.y);",
+            "    if (row >= M || sp >= SPLITS) return;",
+            "    const int32_t tid = static_cast<int32_t>(threadIdx.x);",
+            "    const int32_t warp = tid >> 5;",
+            "    const int32_t lane = tid & 31;",
+            "    const int32_t chunk = (V + SPLITS - 1) / SPLITS;",
+            "    const int32_t v_start = sp * chunk;",
+            "    const int32_t v_end = (v_start + chunk < V) ? (v_start + chunk) : V;",
+            f"    const {h_ty}* h_row = H + static_cast<int64_t>(row) * D;",
+            "    float m_loc = -__uint_as_float(0x7F800000U);",
+            "    float s_loc = 0.0f;",
+            "    for (int32_t v = v_start + tid; v < v_end; v += static_cast<int32_t>(blockDim.x)) {",
+            f"        const {w_ty}* w_row = W + static_cast<int64_t>(v) * D;",
+            "        float val = 0.0f;",
+            "        for (int32_t d = 0; d < D; ++d) {",
+            f"            val = {_fma_expr(_load_expr('h_row[d]', h_bf16), _load_expr('w_row[d]', w_bf16), 'val', contract_node.fp_contract)};",
+            "        }",
+            *mod_stmts,
+            "        online_lse_pair(m_loc, s_loc, val, 1.0f);",
+            "    }",
+            *warp_lse_lines,
+            "    if (lane == 0) { sm_m[warp] = m_loc; sm_s[warp] = s_loc; }",
+            "    __syncthreads();",
+            "    if (tid == 0) {",
+            "        float tm = sm_m[0], ts = sm_s[0];",
+            "        #pragma unroll",
+            "        for (int w = 1; w < 4; ++w) online_lse_pair(tm, ts, sm_m[w], sm_s[w]);",
+            "        const int64_t part_idx = static_cast<int64_t>(row) * SPLITS + sp;",
+            "        partial_m[part_idx] = tm;",
+            "        partial_s[part_idx] = ts;",
+            "    }",
+            "}",
+        ]
+
+        s2_params: list[tuple[str, str, str]] = [
+            ("const float* __restrict__ partial_m", "partial_m", "ptr"),
+            ("const float* __restrict__ partial_s", "partial_s", "ptr"),
+            ("float* __restrict__ out_lse", "out_lse", "ptr"),
+            ("int32_t M", "M", "i32"),
+            *ep_params,
+        ]
+        s2_sig = ",\n    ".join(p[0] for p in s2_params)
+        s2_body = [
+            f'extern "C" __global__ void {s2_name}(',
+            f"    {s2_sig}) {{",
+            f"    constexpr int32_t SPLITS = {splits};",
+            "    const int32_t row = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);",
+            "    if (row >= M) return;",
+            "    const int64_t base = static_cast<int64_t>(row) * SPLITS;",
+            "    float tm = -__uint_as_float(0x7F800000U);",
+            "    float ts = 0.0f;",
+            "    #pragma unroll",
+            "    for (int32_t sp = 0; sp < SPLITS; ++sp) {",
+            "        online_lse_pair(tm, ts, partial_m[base + sp], partial_s[base + sp]);",
+            "    }",
+            "    float lse = (ts > 0.0f) ? (tm + logf(ts)) : -__uint_as_float(0x7F800000U);",
+            "    const int64_t out_idx = static_cast<int64_t>(row);",
+            "    (void)out_idx;",
+            *ep_stmts,
+            "    out_lse[out_idx] = lse;",
+            "}",
+        ]
+    else:
+        in_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32)
+        in_ty = _c_elem_type(in_bf16)
+        s1_params = [
+            (f"const {in_ty}* __restrict__ X", "X", "ptr"),
+            ("float* __restrict__ partial_m", "partial_m", "ptr"),
+            ("float* __restrict__ partial_s", "partial_s", "ptr"),
+            ("int32_t batch", "batch", "i32"),
+            ("int32_t M", "M", "i32"),
+            ("int32_t K", "K", "i32"),
+        ]
+        s1_helpers = [_NVRTC_TYPE_PRELUDE, lse_combine_helper]
+        if in_bf16:
+            s1_helpers.append(_BF16_HELPERS)
+        s1_sig = ",\n    ".join(p[0] for p in s1_params)
+        s1_body = [
+            f'extern "C" __global__ void {s1_name}(',
+            f"    {s1_sig}) {{",
+            f"    constexpr int32_t SPLITS = {splits};",
+            "    __shared__ float sm_m[4];",
+            "    __shared__ float sm_s[4];",
+            "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+            "    const int32_t sp = static_cast<int32_t>(blockIdx.y);",
+            "    const int32_t b = static_cast<int32_t>(blockIdx.z);",
+            "    if (b >= batch || row >= M || sp >= SPLITS) return;",
+            "    const int32_t tid = static_cast<int32_t>(threadIdx.x);",
+            "    const int32_t warp = tid >> 5;",
+            "    const int32_t lane = tid & 31;",
+            "    const int32_t chunk = (K + SPLITS - 1) / SPLITS;",
+            "    const int32_t k_start = sp * chunk;",
+            "    const int32_t k_end = (k_start + chunk < K) ? (k_start + chunk) : K;",
+            "    const int64_t row_off = (static_cast<int64_t>(b) * M + row) * K;",
+            "    float m_loc = -__uint_as_float(0x7F800000U);",
+            "    float s_loc = 0.0f;",
+            "    for (int32_t k = k_start + tid; k < k_end; k += static_cast<int32_t>(blockDim.x)) {",
+            f"        float val = {_load_expr('X[row_off + k]', in_bf16)};",
+            *mod_stmts,
+            "        online_lse_pair(m_loc, s_loc, val, 1.0f);",
+            "    }",
+            *warp_lse_lines,
+            "    if (lane == 0) { sm_m[warp] = m_loc; sm_s[warp] = s_loc; }",
+            "    __syncthreads();",
+            "    if (tid == 0) {",
+            "        float tm = sm_m[0], ts = sm_s[0];",
+            "        #pragma unroll",
+            "        for (int w = 1; w < 4; ++w) online_lse_pair(tm, ts, sm_m[w], sm_s[w]);",
+            "        const int64_t part_idx = (static_cast<int64_t>(b) * M + row) * SPLITS + sp;",
+            "        partial_m[part_idx] = tm;",
+            "        partial_s[part_idx] = ts;",
+            "    }",
+            "}",
+        ]
+
+        s2_params = [
+            ("const float* __restrict__ partial_m", "partial_m", "ptr"),
+            ("const float* __restrict__ partial_s", "partial_s", "ptr"),
+            ("float* __restrict__ out_lse", "out_lse", "ptr"),
+            ("int32_t batch", "batch", "i32"),
+            ("int32_t M", "M", "i32"),
+            *ep_params,
+        ]
+        s2_sig = ",\n    ".join(p[0] for p in s2_params)
+        s2_body = [
+            f'extern "C" __global__ void {s2_name}(',
+            f"    {s2_sig}) {{",
+            f"    constexpr int32_t SPLITS = {splits};",
+            "    const int32_t row = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);",
+            "    const int32_t b = static_cast<int32_t>(blockIdx.y);",
+            "    if (b >= batch || row >= M) return;",
+            "    const int64_t base = (static_cast<int64_t>(b) * M + row) * SPLITS;",
+            "    float tm = -__uint_as_float(0x7F800000U);",
+            "    float ts = 0.0f;",
+            "    #pragma unroll",
+            "    for (int32_t sp = 0; sp < SPLITS; ++sp) {",
+            "        online_lse_pair(tm, ts, partial_m[base + sp], partial_s[base + sp]);",
+            "    }",
+            "    float lse = (ts > 0.0f) ? (tm + logf(ts)) : -__uint_as_float(0x7F800000U);",
+            "    const int64_t out_idx = static_cast<int64_t>(b) * M + row;",
+            "    (void)out_idx;",
+            *ep_stmts,
+            "    out_lse[out_idx] = lse;",
+            "}",
+        ]
+
+    s1_src_str = "\n".join(s1_helpers + s1_body) + "\n"
+    s2_src_str = "\n".join([_NVRTC_TYPE_PRELUDE, lse_combine_helper] + s2_body) + "\n"
+
+    stage1 = Sm120JitKernelSource(
+        kernel_name=s1_name,
+        cuda_source=s1_src_str,
+        source_sha256=hashlib.sha256(s1_src_str.encode("utf-8")).hexdigest(),
+        program_kind=f"{prog.kind}_split_s1",
+        monoid_kind="online_lse",
+        epilogue_ops=(),
+        param_names=tuple(p[1] for p in s1_params),
+        param_ctypes=tuple(p[2] for p in s1_params),
+        default_block=(128, 1, 1),
+        smem_bytes=32,
+        features=tuple(feats_common + ["stage1:split_vocab_lse", "deferred_epilogue"]),
+    )
+    stage2 = Sm120JitKernelSource(
+        kernel_name=s2_name,
+        cuda_source=s2_src_str,
+        source_sha256=hashlib.sha256(s2_src_str.encode("utf-8")).hexdigest(),
+        program_kind=f"{prog.kind}_split_s2",
+        monoid_kind="online_lse",
+        epilogue_ops=ep_ops,
+        param_names=tuple(p[1] for p in s2_params),
+        param_ctypes=tuple(p[2] for p in s2_params),
+        default_block=(128, 1, 1),
+        smem_bytes=0,
+        features=tuple(feats_common + ["stage2:c1_lifted_lse_combine"] + ep_feats),
+    )
+    return stage1, stage2
+
+
+def _emit_split_c2_affine_scan_kernels(
+    prog: TileMonoidProgram,
+    splits: int,
+    ep_ops: tuple[EpilogueOp, ...],
+    base_kname: str,
+) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
+    """Emit 2-stage Split-Seq ``C2_AFFINE_SCAN`` kernels (ordered prefix combine)."""
+    meta = dict(prog.metadata)
+    ep_pd = dict(prog.epilogue.params)
+    step_node = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
+    st_pd = dict(step_node.params) if step_node is not None else {}
+
+    direction = str(
+        st_pd.get("direction", ep_pd.get("direction", meta.get("scan_direction", "forward")))
+    ).lower()
+    if direction not in ("forward", "reverse"):
+        raise ValueError(f"Unsupported affine scan direction: {direction!r}")
+    is_scalar_gain = bool(prog.fold.monoid.is_block_scalar_gain)
+    fp_contract = step_node.fp_contract if step_node is not None else FpContract.FMA_FUSED
+
+    b_atom = prog.inputs[1].primary_atom if len(prog.inputs) > 1 else TensorAtom.FP32
+    o_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else b_atom
+    b_bf16 = _atom_is_bf16(b_atom)
+    o_bf16 = _atom_is_bf16(o_atom)
+
+    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
+    ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
+        "out_val",
+        scalar_eps,
+        col_expr="d",
+        out_idx_expr="idx",
+        res_is_bf16=o_bf16,
+        indent="        ",
+    )
+
+    b_ty = _c_elem_type(b_bf16)
+    o_ty = _c_elem_type(o_bf16)
+    s1_name = _sanitize_ident(f"{base_kname}_s1_chunk")
+    s2_name = _sanitize_ident(f"{base_kname}_s2_prefix")
+
+    s1_params: list[tuple[str, str, str]] = [
+        ("const float* __restrict__ A_decay", "A_decay", "ptr"),
+        (f"const {b_ty}* __restrict__ B_input", "B_input", "ptr"),
+        ("float* __restrict__ Y_local", "Y_local", "ptr"),
+        ("float* __restrict__ A_prefix", "A_prefix", "ptr"),
+        ("float* __restrict__ chunk_a", "chunk_a", "ptr"),
+        ("float* __restrict__ chunk_b", "chunk_b", "ptr"),
+        ("int32_t batch", "batch", "i32"),
+        ("int32_t L", "L", "i32"),
+        ("int32_t D", "D", "i32"),
+    ]
+    s1_sig = ",\n    ".join(p[0] for p in s1_params)
+    s1_helpers = [_NVRTC_TYPE_PRELUDE]
+    if b_bf16:
+        s1_helpers.append(_BF16_HELPERS)
+
+    if direction == "forward":
+        a_load = (
+            "A_decay[static_cast<int64_t>(b) * L + t]"
+            if is_scalar_gain
+            else "A_decay[(static_cast<int64_t>(b) * L + t) * D + d]"
+        )
+        s1_scan_lines = [
+            "    float prod_a = 1.0f;",
+            "    float loc_h = 0.0f;",
+            "    for (int32_t t = t_start; t < t_end; ++t) {",
+            "        const int64_t idx = (static_cast<int64_t>(b) * L + t) * D + d;",
+            f"        const float bv = {_load_expr('B_input[idx]', b_bf16)};",
+            f"        const float av = (t == 0) ? 0.0f : {a_load};",
+            "        prod_a *= av;",
+            f"        loc_h = {_fma_expr('av', 'loc_h', 'bv', fp_contract)};",
+            "        A_prefix[idx] = prod_a;",
+            "        Y_local[idx] = loc_h;",
+            "    }",
+            "    const int64_t c_idx = (static_cast<int64_t>(b) * SPLITS + sp) * D + d;",
+            "    chunk_a[c_idx] = prod_a;",
+            "    chunk_b[c_idx] = loc_h;",
+        ]
+        s2_prefix_lines = [
+            "    float carry = 0.0f;",
+            "    for (int32_t k = 0; k < sp; ++k) {",
+            "        const int64_t ck = (static_cast<int64_t>(b) * SPLITS + k) * D + d;",
+            f"        carry = {_fma_expr('chunk_a[ck]', 'carry', 'chunk_b[ck]', fp_contract)};",
+            "    }",
+        ]
+    else:
+        a_next_load = (
+            "A_decay[static_cast<int64_t>(b) * L + (t + 1)]"
+            if is_scalar_gain
+            else "A_decay[(static_cast<int64_t>(b) * L + (t + 1)) * D + d]"
+        )
+        s1_scan_lines = [
+            "    float prod_a = 1.0f;",
+            "    float loc_z = 0.0f;",
+            "    for (int32_t t = t_end - 1; t >= t_start; --t) {",
+            "        const int64_t idx = (static_cast<int64_t>(b) * L + t) * D + d;",
+            f"        const float gv = {_load_expr('B_input[idx]', b_bf16)};",
+            f"        const float av = (t == L - 1) ? 0.0f : {a_next_load};",
+            "        prod_a *= av;",
+            f"        loc_z = {_fma_expr('av', 'loc_z', 'gv', fp_contract)};",
+            "        A_prefix[idx] = prod_a;",
+            "        Y_local[idx] = loc_z;",
+            "    }",
+            "    const int64_t c_idx = (static_cast<int64_t>(b) * SPLITS + sp) * D + d;",
+            "    chunk_a[c_idx] = prod_a;",
+            "    chunk_b[c_idx] = loc_z;",
+        ]
+        s2_prefix_lines = [
+            "    float carry = 0.0f;",
+            "    for (int32_t k = SPLITS - 1; k > sp; --k) {",
+            "        const int64_t ck = (static_cast<int64_t>(b) * SPLITS + k) * D + d;",
+            f"        carry = {_fma_expr('chunk_a[ck]', 'carry', 'chunk_b[ck]', fp_contract)};",
+            "    }",
+        ]
+
+    s1_body = [
+        f'extern "C" __global__ void {s1_name}(',
+        f"    {s1_sig}) {{",
+        f"    constexpr int32_t SPLITS = {splits};",
+        "    const int32_t d = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);",
+        "    const int32_t sp = static_cast<int32_t>(blockIdx.y);",
+        "    const int32_t b = static_cast<int32_t>(blockIdx.z);",
+        "    if (b >= batch || sp >= SPLITS || d >= D || L <= 0) return;",
+        "    const int32_t chunk = (L + SPLITS - 1) / SPLITS;",
+        "    const int32_t t_start = sp * chunk;",
+        "    const int32_t t_end = (t_start + chunk < L) ? (t_start + chunk) : L;",
+        *s1_scan_lines,
+        "}",
+    ]
+
+    s2_params: list[tuple[str, str, str]] = [
+        ("const float* __restrict__ Y_local", "Y_local", "ptr"),
+        ("const float* __restrict__ A_prefix", "A_prefix", "ptr"),
+        ("const float* __restrict__ chunk_a", "chunk_a", "ptr"),
+        ("const float* __restrict__ chunk_b", "chunk_b", "ptr"),
+        (f"{o_ty}* __restrict__ Y_out", "Y_out", "ptr"),
+        ("int32_t batch", "batch", "i32"),
+        ("int32_t L", "L", "i32"),
+        ("int32_t D", "D", "i32"),
+        *ep_params,
+    ]
+    s2_sig = ",\n    ".join(p[0] for p in s2_params)
+    s2_helpers = [_NVRTC_TYPE_PRELUDE]
+    if o_bf16:
+        s2_helpers.append(_BF16_HELPERS)
+    s2_body = [
+        f'extern "C" __global__ void {s2_name}(',
+        f"    {s2_sig}) {{",
+        f"    constexpr int32_t SPLITS = {splits};",
+        "    const int32_t d = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);",
+        "    const int32_t sp = static_cast<int32_t>(blockIdx.y);",
+        "    const int32_t b = static_cast<int32_t>(blockIdx.z);",
+        "    if (b >= batch || sp >= SPLITS || d >= D || L <= 0) return;",
+        "    const int32_t chunk = (L + SPLITS - 1) / SPLITS;",
+        "    const int32_t t_start = sp * chunk;",
+        "    const int32_t t_end = (t_start + chunk < L) ? (t_start + chunk) : L;",
+        *s2_prefix_lines,
+        "    for (int32_t t = t_start; t < t_end; ++t) {",
+        "        const int64_t idx = (static_cast<int64_t>(b) * L + t) * D + d;",
+        f"        float out_val = {_fma_expr('A_prefix[idx]', 'carry', 'Y_local[idx]', fp_contract)};",
+        *ep_stmts,
+        f"        Y_out[idx] = {_store_expr('out_val', o_bf16)};",
+        "    }",
+        "}",
+    ]
+
+    s1_src_str = "\n".join(s1_helpers + s1_body) + "\n"
+    s2_src_str = "\n".join(s2_helpers + s2_body) + "\n"
+    gain_tag = "scalar" if is_scalar_gain else "diag"
+    base_feats = [f"c2_affine_scan:{direction}:{gain_tag}", f"splits={splits}"]
+
+    stage1 = Sm120JitKernelSource(
+        kernel_name=s1_name,
+        cuda_source=s1_src_str,
+        source_sha256=hashlib.sha256(s1_src_str.encode("utf-8")).hexdigest(),
+        program_kind=f"{prog.kind}_split_s1",
+        monoid_kind="affine_scan",
+        epilogue_ops=(),
+        param_names=tuple(p[1] for p in s1_params),
+        param_ctypes=tuple(p[2] for p in s1_params),
+        default_block=(128, 1, 1),
+        smem_bytes=0,
+        features=tuple(base_feats + ["stage1:split_seq_chunk_scan", "deferred_epilogue"]),
+    )
+    stage2 = Sm120JitKernelSource(
+        kernel_name=s2_name,
+        cuda_source=s2_src_str,
+        source_sha256=hashlib.sha256(s2_src_str.encode("utf-8")).hexdigest(),
+        program_kind=f"{prog.kind}_split_s2",
+        monoid_kind="affine_scan",
+        epilogue_ops=ep_ops,
+        param_names=tuple(p[1] for p in s2_params),
+        param_ctypes=tuple(p[2] for p in s2_params),
+        default_block=(128, 1, 1),
+        smem_bytes=0,
+        features=tuple(base_feats + ["stage2:c2_ordered_prefix_combine"] + ep_feats),
+    )
+    return stage1, stage2
+
+
+def lower_split_reduction_to_sm120_cuda(
+    prog: TileMonoidProgram,
+    *,
+    splits: int = 4,
+    epilogue_ops: Sequence[Any] = (),
+    kernel_name: str | None = None,
+) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
+    """Lower a ``TileMonoidProgram`` into a 2-stage split-reduction kernel pair ``(stage1, stage2)``.
+
+    Supports:
+      - Split-Vocab ``C1_ONLINE_LSE`` (``monoid='online_lse'``): Stage 1 reduces vocab
+        chunks into lifted ``(partial_m, partial_s)``; Stage 2 performs exact
+        ``ALG_C1_LIFTED`` LSE combine and applies deferred ``epilogue_ops``.
+      - Split-Seq ``C2_AFFINE_SCAN`` (``monoid='affine_scan'``): Stage 1 computes
+        parallel per-chunk affine scans + chunk summaries ``(chunk_a, chunk_b)``;
+        Stage 2 performs exact ordered prefix combine across ``splits`` chunks
+        (forward or reverse) and applies deferred ``epilogue_ops``.
+    """
+    eff_splits = int(splits)
+    if eff_splits < 1:
+        raise ValueError(f"splits must be >= 1, got splits={splits}")
+
+    eff_eps = _collect_effective_epilogues(prog, epilogue_ops)
+    mon_kind = str(prog.fold.monoid.combine_kind).lower()
+    ep_sig = "_".join(op.kind for op in eff_eps) if eff_eps else "id"
+    base_kname = _sanitize_ident(
+        kernel_name or f"sm120_jit_split{eff_splits}_{prog.name}_{mon_kind}_{ep_sig}"
+    )
+
+    if mon_kind == "online_lse":
+        return _emit_split_c1_online_lse_kernels(prog, eff_splits, eff_eps, base_kname)
+    if mon_kind == "affine_scan":
+        return _emit_split_c2_affine_scan_kernels(prog, eff_splits, eff_eps, base_kname)
+    raise ValueError(
+        f"lower_split_reduction_to_sm120_cuda supports 'online_lse' and 'affine_scan', "
+        f"got monoid={mon_kind!r} in program {prog.name!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Low-Level ctypes NVRTC + CUDA Driver API Runtime & SHA-256 JIT Cache
 # ---------------------------------------------------------------------------
 
@@ -3512,6 +4139,7 @@ __all__ = [
     "Sm120JitKernelSource",
     "TransferNode",
     "get_default_sm120_jit_cache",
+    "lower_split_reduction_to_sm120_cuda",
     "lower_tile_monoid_to_sm120_cuda",
     "normalize_epilogue_ops",
 ]

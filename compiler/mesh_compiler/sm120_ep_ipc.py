@@ -44,6 +44,7 @@ from .compiled_plan import (
     WorkspaceSlotSpec,
     build_compiled_op_plan,
 )
+from .graph_solver import decide_nvfp4_commutation_with_egraph
 from .numerics_ir import (
     MG_BUF_TRANSIENT,
     MG_DTYPE_BF16,
@@ -55,6 +56,7 @@ from .numerics_ir import (
     IRValue,
     MeshIRGraph,
 )
+from .placement_ir import DeviceMesh
 
 try:
     from vllm.distributed.device_communicators.base_device_communicator import (
@@ -89,6 +91,14 @@ _LIB_CACHE: dict[Path, ctypes.CDLL] = {}
 _P2P_LOCK = threading.Lock()
 _P2P_ENABLED_DEVICES: set[tuple[int, int]] = set()
 _LIBCUDART_CACHE: ctypes.CDLL | None = None
+_DEFAULT_SM120_EP_MESH: DeviceMesh | None = None
+
+
+def _get_default_sm120_ep_mesh() -> DeviceMesh:
+    global _DEFAULT_SM120_EP_MESH
+    if _DEFAULT_SM120_EP_MESH is None:
+        _DEFAULT_SM120_EP_MESH = DeviceMesh.rtx5090_cluster()
+    return _DEFAULT_SM120_EP_MESH
 
 _CUDA_SUCCESS = 0
 _CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 704
@@ -2053,12 +2063,20 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
         defer_input_quant: bool,
         is_sequence_parallel: bool,
         num_experts: int | None = None,
+        top_k: int = 1,
+        fabric: Any = None,
+        ep_axis: str | None = None,
+        nvfp4_codec_expr: Any = None,
+        max_kl_budget: float | None = None,
+        require_lyapunov_stable: bool = True,
     ) -> bool:
-        """Rank-symmetric gate for ``PassCommuteQuantBeforeDispatch`` (zero sync).
+        """Rank-symmetric E-graph + ``FabricCodecCostModel`` gate for NVFP4 commutation.
 
         Uses exact synchronized global DP sizes ``sum(sizes)`` so both ranks
         always make identical pre-dispatch quantization decisions even under
-        skewed per-rank token counts.
+        skewed per-rank token counts, consulting ``bisim_rewrites.EGraph`` and
+        ``FabricCodecCostModel`` to compare ``ep_dispatch(quant_nvfp4(x))``
+        against ``quant_nvfp4(ep_dispatch(x))``.
         """
         if not defer_input_quant:
             return False
@@ -2075,15 +2093,29 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
             return False
         sizes = self._get_sizes(int(a1.shape[0]), is_sequence_parallel)
         m_post = sizes[0] + sizes[1]
-        threshold = self.nvfp4_dispatch_min_m_post
+        if m_post <= 0:
+            return False
         if (
-            num_experts is not None
-            and num_experts >= 32
-            and threshold == DEFAULT_NVFP4_DISPATCH_MIN_M_POST
+            self.nvfp4_dispatch_min_m_post != DEFAULT_NVFP4_DISPATCH_MIN_M_POST
+            and m_post <= self.nvfp4_dispatch_min_m_post
         ):
-            # Sparse MoE compiled plan uses SIMD_GEMV (m_post <= 4) then MPP_FP4.
-            threshold = 4
-        return m_post > threshold
+            return False
+        if fabric is None:
+            eff_fabric: Any = _get_default_sm120_ep_mesh()
+            eff_axis: str | None = "gpu" if ep_axis is None else ep_axis
+        else:
+            eff_fabric = fabric
+            eff_axis = ep_axis
+        return decide_nvfp4_commutation_with_egraph(
+            eff_fabric,
+            num_tokens=m_post,
+            hidden_dim=int(a1.shape[1]),
+            top_k=max(1, int(top_k)),
+            ep_axis=eff_axis,
+            nvfp4_codec_expr=nvfp4_codec_expr,
+            max_kl_budget=max_kl_budget,
+            require_lyapunov_stable=require_lyapunov_stable,
+        )
 
     def _gather_segments_had6_pk(
         self,
@@ -3150,6 +3182,7 @@ def _make_prepare_finalize_instance(
                 defer_input_quant=defer_input_quant,
                 is_sequence_parallel=self.is_sequence_parallel,
                 num_experts=num_experts,
+                top_k=int(topk_ids.shape[1]) if topk_ids.ndim >= 2 else 1,
             )
             eff_defer = False if commute_nvfp4 else defer_input_quant
             a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
