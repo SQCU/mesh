@@ -5198,7 +5198,7 @@ class PassPlanAirLowering:
                     act_k = int(ps.get("act_kind", 1))
                     if _mode_k == "raw" and not has_perm and k_raw == k_p:
                         if pk == "quant_row_i8":
-                            if rows_p <= 128 and k_p >= 1024 and (k_p % 1024) == 0:
+                            if 1024 <= k_p <= 8192 and (k_p % 1024) == 0:
                                 return AirOpPlan(
                                     kernel=f"air_qrow_i8_{rows_p}x{k_p}_s8",
                                     grid=(rows_p, 1, 1),

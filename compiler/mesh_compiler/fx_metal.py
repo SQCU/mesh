@@ -7531,6 +7531,59 @@ def _emit_compiled_metal_from_ir(
                 ops = ir_graph.nodes
                 ir_graph.metadata["tp4_hier_rewrites"] = h4_rewrites
 
+    # 3b3. Fuse MG_OP_ALLREDUCE -> quant_row_i8 directly into AllReduce epilogue (world_size > 1):
+    #      Eliminates interior BF16 DRAM writes/reads, all interior quant_row_i8 dispatches & wave
+    #      barriers, and collapses the systolic streaming loop from 4 waves/layer -> 3 waves/layer!
+    if world_size > 1 and os.environ.get("MESH_FUSE_AR_QI8", "1") != "0":
+        from .numerics_ir import MG_OP_AIR_KERNEL as _MG_AIR_FQ
+
+        _out_set_fq = {resolve_name(on) for on, _, _ in output_specs}
+        _cc_fq: dict[str, int] = {}
+        for _n in ops:
+            for _inp in _n.inputs:
+                if _inp is not None:
+                    _cc_fq[_inp] = _cc_fq.get(_inp, 0) + 1
+        _fq_nodes: list[IRNode] = []
+        _fq_fused = 0
+        _fi = 0
+        while _fi < len(ops):
+            if _fi + 1 < len(ops):
+                _a0, _p1 = ops[_fi], ops[_fi + 1]
+                if (
+                    _a0.kind == MG_OP_ALLREDUCE
+                    and _a0.mg_dtype == MG_DTYPE_BF16
+                    and int(_a0.u[4]) == 0
+                    and (int(_a0.u[3]) & 2) == 0
+                    and len(_a0.outputs) >= 1 and _a0.outputs[0] is not None
+                    and _a0.outputs[0] not in _out_set_fq
+                    and _cc_fq.get(_a0.outputs[0], 0) == 1
+                    and int(_a0.u[2]) <= 8192 and (int(_a0.u[2]) % 64) == 0
+                    and _p1.kind == _MG_AIR_FQ
+                    and "pack_domain" in _p1.attrs
+                    and _p1.attrs["pack_domain"].get("kind") == "quant_row_i8"
+                    and not _p1.attrs["pack_domain"].get("perm_buf")
+                    and len(_p1.inputs) >= 1 and _p1.inputs[0] == _a0.outputs[0]
+                    and len(_p1.outputs) >= 2 and _p1.outputs[0] is not None and _p1.outputs[1] is not None
+                    and int(_p1.attrs["pack_domain"].get("rows", 0)) == int(_a0.u[1])
+                    and int(_p1.attrs["pack_domain"].get("K", 0)) == int(_a0.u[2])
+                    and (_a0.crossing_spec is None or int(_a0.crossing_spec[2]) in (-1, MG_WIRE_GATHER, MG_WIRE_HAD6_PK, MG_WIRE_NVFP4_PK))
+                    and not (
+                        (_a0.crossing_spec is None or int(_a0.crossing_spec[2]) < 0)
+                        and wm_str not in ("gather", "had6_pk", "nvfp4_pk")
+                    )
+                ):
+                    _a0.outputs = [None, _p1.outputs[0], _p1.outputs[1]]
+                    _fq_nodes.append(_a0)
+                    _fq_fused += 1
+                    _fi += 2
+                    continue
+            _fq_nodes.append(ops[_fi])
+            _fi += 1
+        if _fq_fused:
+            ir_graph.nodes = _fq_nodes
+            ops = ir_graph.nodes
+            ir_graph.metadata["fused_allreduce_qi8"] = _fq_fused
+
     # 3c. Row-Tile Streaming Overlap Pass (world_size > 1):
     #     Decomposes large row-parallel [pack ->] AIR GEMM -> AllReduce chains into C=4 staggered
     #     zero-copy row chunks with split PUBLISH_ONLY / AWAIT_REDUCE_ONLY ops so chunk c's TB5 RDMA
@@ -7616,6 +7669,13 @@ def _emit_compiled_metal_from_ir(
                 else:
                     C_chunks = 1
                 Mc = M_tot // C_chunks
+                _ar_is_qi8 = (
+                    len(nd_ar.outputs) >= 3
+                    and nd_ar.outputs[0] is None
+                    and nd_ar.outputs[1] is not None
+                    and nd_ar.outputs[2] is not None
+                )
+                _ar_has_bf16 = len(nd_ar.outputs) >= 1 and nd_ar.outputs[0] is not None
                 if (
                     C_chunks > 1
                     and int(c_mm.total_batch) == 1
@@ -7623,18 +7683,18 @@ def _emit_compiled_metal_from_ir(
                     and not bool(c_mm.trans_a)
                     and (Mc >= 64)
                     and ((Mc * N_tot * 2) % 4096) == 0
-                    and ((Mc * K_tot * 2) % 64) == 0
+                    and ((Mc * K_tot) % 64) == 0
                     and nd_ar.crossing_spec is not None
-                    and len(nd_ar.outputs) >= 1 and nd_ar.outputs[0] is not None
+                    and (_ar_has_bf16 or _ar_is_qi8)
                 ):
                     st_seq += 1
                     _, esz_ar, wm_ar, is_arg_ar = nd_ar.crossing_spec
-                    y_out_nm = nd_ar.outputs[0]
-                    y_out_v = vals[y_out_nm]
                     x_src_nm = nd_pack.inputs[0] if nd_pack is not None else nd_mm.inputs[0]
                     x_src_v = vals[x_src_nm]
-                    x_esize = _dtype_itemsize(x_src_v.mg_dtype)
-                    y_esize = _dtype_itemsize(y_out_v.mg_dtype)
+                    x_esize = max(1, int(x_src_v.nbytes) // max(1, math.prod(x_src_v.shape)))
+                    y_loc_v = vals[nd_mm.outputs[0]]
+                    y_loc_esize = _dtype_itemsize(y_loc_v.mg_dtype)
+                    y_out_nm = nd_ar.outputs[0] if _ar_has_bf16 else nd_ar.outputs[1]
 
                     pack_chunk_ops: list[IRNode] = []
                     mm_chunk_ops: list[IRNode] = []
@@ -7656,20 +7716,48 @@ def _emit_compiled_metal_from_ir(
                         vals[y_loc_nm] = IRValue(
                             name=y_loc_nm,
                             shape=(Mc, N_tot),
-                            mg_dtype=y_out_v.mg_dtype,
-                            nbytes=Mc * N_tot * y_esize,
+                            mg_dtype=y_loc_v.mg_dtype,
+                            nbytes=Mc * N_tot * y_loc_esize,
                             buf_kind=MG_BUF_TRANSIENT,
                         )
-                        y_out_c_nm = f"{y_out_nm}{tag}_yo"
-                        vals[y_out_c_nm] = IRValue(
-                            name=y_out_c_nm,
-                            shape=(Mc, N_tot),
-                            mg_dtype=y_out_v.mg_dtype,
-                            nbytes=Mc * N_tot * y_esize,
-                            buf_kind=MG_BUF_VIEW,
-                            alias_of=y_out_nm,
-                            alias_byte_off=ci * Mc * N_tot * y_esize,
-                        )
+                        if _ar_is_qi8:
+                            xo_i8_nm = nd_ar.outputs[1]
+                            xo_sx_nm = nd_ar.outputs[2]
+                            yi8_c_nm = f"{xo_i8_nm}{tag}_yi8"
+                            ysx_c_nm = f"{xo_sx_nm}{tag}_ysx"
+                            vals[yi8_c_nm] = IRValue(
+                                name=yi8_c_nm,
+                                shape=(Mc, N_tot),
+                                mg_dtype=vals[xo_i8_nm].mg_dtype,
+                                nbytes=Mc * N_tot,
+                                buf_kind=MG_BUF_VIEW,
+                                alias_of=xo_i8_nm,
+                                alias_byte_off=ci * Mc * N_tot,
+                            )
+                            vals[ysx_c_nm] = IRValue(
+                                name=ysx_c_nm,
+                                shape=(Mc,),
+                                mg_dtype=MG_DTYPE_F32,
+                                nbytes=Mc * 4,
+                                buf_kind=MG_BUF_VIEW,
+                                alias_of=xo_sx_nm,
+                                alias_byte_off=ci * Mc * 4,
+                            )
+                            wait_outputs: list[str | None] = [None, yi8_c_nm, ysx_c_nm]
+                        else:
+                            y_out_v = vals[y_out_nm]
+                            y_esize = _dtype_itemsize(y_out_v.mg_dtype)
+                            y_out_c_nm = f"{y_out_nm}{tag}_yo"
+                            vals[y_out_c_nm] = IRValue(
+                                name=y_out_c_nm,
+                                shape=(Mc, N_tot),
+                                mg_dtype=y_out_v.mg_dtype,
+                                nbytes=Mc * N_tot * y_esize,
+                                buf_kind=MG_BUF_VIEW,
+                                alias_of=y_out_nm,
+                                alias_byte_off=ci * Mc * N_tot * y_esize,
+                            )
+                            wait_outputs = [y_out_c_nm]
                         mm_inputs = list(nd_mm.inputs)
                         if nd_pack is not None:
                             xi8_c_nm = f"{nd_pack.outputs[0]}{tag}_xi8"

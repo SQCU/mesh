@@ -7071,6 +7071,93 @@ exit:
             sm_nm = f"@sm_qr_{name}"
             n_blks = K // (nsg_per_row * 128)
             stride_sh = _log2_exact(nsg_per_row * 128)
+            if n_blks <= 8:
+                # 1-Pass Register-Cached Quantizer: loads each <4 x bfloat> ONCE into SSA registers,
+                # computes row_amax across the threadgroup, and quantizes directly from registers
+                # (eliminates the entire second DRAM read pass -> -40% DRAM traffic!).
+                ld_lines = []
+                am_cur = "0.000000e+00"
+                for bi in range(n_blks):
+                    koff = bi * (nsg_per_row * 128)
+                    ld_lines.append(f"  %off_{bi} = add nuw i64 %tid4_64, {koff}")
+                    ld_lines.append(f"  %idx_{bi} = add nuw nsw i64 %base, %off_{bi}")
+                    ld_lines.append(f"  %px_{bi} = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %idx_{bi}")
+                    ld_lines.append(f"  %pxv_{bi} = bitcast bfloat addrspace(1)* %px_{bi} to <4 x bfloat> addrspace(1)*")
+                    ld_lines.append(f"  %xv_{bi} = load <4 x bfloat>, <4 x bfloat> addrspace(1)* %pxv_{bi}, align 8")
+                    for ej in range(4):
+                        ld_lines.append(f"  %xb_{bi}_{ej} = extractelement <4 x bfloat> %xv_{bi}, i64 {ej}")
+                        ld_lines.append(f"  %f_{bi}_{ej} = fpext bfloat %xb_{bi}_{ej} to float")
+                        ld_lines.append(f"  %a_{bi}_{ej} = call fast float @air.fast_fabs.f32(float %f_{bi}_{ej}) #11")
+                    ld_lines.append(f"  %m01_{bi} = call fast float @air.fast_fmax.f32(float %a_{bi}_0, float %a_{bi}_1) #11")
+                    ld_lines.append(f"  %m23_{bi} = call fast float @air.fast_fmax.f32(float %a_{bi}_2, float %a_{bi}_3) #11")
+                    ld_lines.append(f"  %m4_{bi} = call fast float @air.fast_fmax.f32(float %m01_{bi}, float %m23_{bi}) #11")
+                    if bi == 0:
+                        am_cur = "%m4_0"
+                    else:
+                        ld_lines.append(f"  %am_{bi} = call fast float @air.fast_fmax.f32(float {am_cur}, float %m4_{bi}) #11")
+                        am_cur = f"%am_{bi}"
+                st_lines = []
+                for bi in range(n_blks):
+                    for ej in range(4):
+                        st_lines.append(f"  %s_{bi}_{ej} = fmul fast float %f_{bi}_{ej}, %inv")
+                        st_lines.append(f"  %r_{bi}_{ej} = call fast float @air.fast_rint.f32(float %s_{bi}_{ej}) #11")
+                        st_lines.append(f"  %c_{bi}_{ej} = call fast float @air.fast_clamp.f32(float %r_{bi}_{ej}, float -1.270000e+02, float 1.270000e+02) #11")
+                        st_lines.append(f"  %q_{bi}_{ej} = call i8 @air.convert.s.i8.f.f32(float %c_{bi}_{ej}) #11")
+                    st_lines.append(f"  %qv0_{bi} = insertelement <4 x i8> undef, i8 %q_{bi}_0, i32 0")
+                    st_lines.append(f"  %qv1_{bi} = insertelement <4 x i8> %qv0_{bi}, i8 %q_{bi}_1, i32 1")
+                    st_lines.append(f"  %qv2_{bi} = insertelement <4 x i8> %qv1_{bi}, i8 %q_{bi}_2, i32 2")
+                    st_lines.append(f"  %qv3_{bi} = insertelement <4 x i8> %qv2_{bi}, i8 %q_{bi}_3, i32 3")
+                    st_lines.append(f"  %py_{bi} = getelementptr inbounds i8, i8 addrspace(1)* %Y, i64 %idx_{bi}")
+                    st_lines.append(f"  %pyv_{bi} = bitcast i8 addrspace(1)* %py_{bi} to <4 x i8> addrspace(1)*")
+                    st_lines.append(f"  store <4 x i8> %qv3_{bi}, <4 x i8> addrspace(1)* %pyv_{bi}, align 4")
+                ir = f"""
+{sm_nm} = internal unnamed_addr addrspace(3) global [{nsg_per_row} x float] undef, align 16
+define void @{name}(bfloat addrspace(1)* noundef "air-buffer-no-alias" %X, i8 addrspace(1)* noundef "air-buffer-no-alias" %Y, float addrspace(1)* noundef "air-buffer-no-alias" %SX, i32 noundef %lane, i32 noundef %sg, i32 noundef %group) local_unnamed_addr #0 {{
+entry:
+  %oob = icmp uge i32 %group, {rows}
+  br i1 %oob, label %done, label %body
+body:
+  %row64 = zext i32 %group to i64
+  %base = mul nuw nsw i64 %row64, {K}
+  %sg32 = shl nuw i32 %sg, 5
+  %tid = or i32 %sg32, %lane
+  %tid64 = zext i32 %tid to i64
+  %tid4_64 = shl nuw i64 %tid64, 2
+{chr(10).join(ld_lines)}
+  %ram_sg = call fast float @air.simd_max.f32(float {am_cur}) #15
+  %isl0 = icmp eq i32 %lane, 0
+  br i1 %isl0, label %st_sm, label %sync_sm
+st_sm:
+  %sg64 = zext i32 %sg to i64
+  %psm = getelementptr inbounds [{nsg_per_row} x float], [{nsg_per_row} x float] addrspace(3)* {sm_nm}, i64 0, i64 %sg64
+  store float %ram_sg, float addrspace(3)* %psm, align 4
+  br label %sync_sm
+sync_sm:
+  call void @air.wg.barrier(i32 2, i32 1) #12
+  %in_sg = icmp ult i32 %lane, {nsg_per_row}
+  %ldi = select i1 %in_sg, i32 %lane, i32 0
+  %ldi64 = zext i32 %ldi to i64
+  %psm2 = getelementptr inbounds [{nsg_per_row} x float], [{nsg_per_row} x float] addrspace(3)* {sm_nm}, i64 0, i64 %ldi64
+  %v_sm = load float, float addrspace(3)* %psm2, align 4
+  %v_in = select i1 %in_sg, float %v_sm, float 0.000000e+00
+  %ram = call fast float @air.simd_max.f32(float %v_in) #15
+  %ram_c = call fast float @air.fast_fmax.f32(float %ram, float {eps_hex}) #11
+  %sc = fmul fast float %ram_c, {inv127_hex}
+  %inv = fdiv fast float 1.000000e+00, %sc
+  %is0 = icmp eq i32 %tid, 0
+  br i1 %is0, label %wr_s, label %st_q
+wr_s:
+  %ps = getelementptr inbounds float, float addrspace(1)* %SX, i64 %row64
+  store float %sc, float addrspace(1)* %ps, align 4
+  br label %st_q
+st_q:
+{chr(10).join(st_lines)}
+  br label %done
+done:
+  ret void
+}}
+"""
+                return self._register(AirKernelSpec(name, kind, max_wg), ir)
             ir = f"""
 {sm_nm} = internal unnamed_addr addrspace(3) global [{nsg_per_row} x float] undef, align 16
 define void @{name}(bfloat addrspace(1)* noundef "air-buffer-no-alias" %X, i8 addrspace(1)* noundef "air-buffer-no-alias" %Y, float addrspace(1)* noundef "air-buffer-no-alias" %SX, i32 noundef %lane, i32 noundef %sg, i32 noundef %group) local_unnamed_addr #0 {{
