@@ -98,6 +98,349 @@ SM120_OP_FUSED_ADD_RMS_NORM = 1001
 SM120_OP_SKINNY_GEMV_BF16 = 1002
 SM120_OP_OPAQUE_USE = 1004
 
+# Native SM120 Whole-Graph Executor tile/NIC transport op kinds (matches sm120_graph_exec.cu)
+SM120_GRAPH_OP_TILE_PUBLISH = 22
+SM120_GRAPH_OP_TILE_AWAIT_FOLD = 23
+SM120_GRAPH_OP_STREAM_JOIN = 24
+SM120_GRAPH_OP_NIC_PUBLISH = 25
+SM120_GRAPH_OP_NIC_AWAIT_FOLD = 26
+
+# Wire codec, index mode, extended monoid (0..7), and flag (bits 0..3) enums (matches sm120_ep_ipc.cu)
+SM120_TILE_CODEC_RAW_U8 = 0
+SM120_TILE_CODEC_BF16 = 1
+SM120_TILE_CODEC_HAD8 = 2
+SM120_TILE_CODEC_HAD6_PK = 3
+
+SM120_TILE_IDX_CONTIG = 0
+SM120_TILE_IDX_GATHER = 1
+SM120_TILE_IDX_SCATTER = 2
+
+SM120_TILE_MONOID_OVERWRITE = 0
+SM120_TILE_MONOID_C0_ADD = 1
+SM120_TILE_MONOID_C1_ONLINE_SOFTMAX = 2
+SM120_TILE_MONOID_C2_AFFINE_SCAN = 3
+SM120_TILE_MONOID_C0_MAX = 4
+SM120_TILE_MONOID_C0_MIN = 5
+SM120_TILE_MONOID_C1_WELFORD = 6
+SM120_TILE_MONOID_C1_ONLINE_LSE = 7
+
+SM120_TILE_FLAG_LSE_BASE_E = 1 << 0
+SM120_TILE_FLAG_SKIP_FWHT = 1 << 1
+SM120_TILE_FLAG_C2_LOCAL_LEFT = 1 << 2
+SM120_TILE_FLAG_C2_DIAG_GAIN = 1 << 3
+
+_SM120_NON_FWHT_MONOIDS = frozenset({
+    SM120_TILE_MONOID_C0_MAX,
+    SM120_TILE_MONOID_C0_MIN,
+})
+
+
+def pack_sm120_tile_flags(
+    *,
+    lse_base_e: bool = False,
+    skip_fwht: bool = False,
+    c2_local_left: bool = False,
+    c2_diag_gain: bool = False,
+    monoid_op: int = SM120_TILE_MONOID_OVERWRITE,
+) -> int:
+    """Pack 4-bit ``Sm120TileFlags`` enforcing FWHT soundness on non-homomorphic ops."""
+    flags = 0
+    if lse_base_e:
+        flags |= SM120_TILE_FLAG_LSE_BASE_E
+    if c2_local_left:
+        flags |= SM120_TILE_FLAG_C2_LOCAL_LEFT
+    if c2_diag_gain:
+        flags |= SM120_TILE_FLAG_C2_DIAG_GAIN
+    if skip_fwht and not c2_diag_gain and int(monoid_op) not in _SM120_NON_FWHT_MONOIDS:
+        flags |= SM120_TILE_FLAG_SKIP_FWHT
+    return flags & 0xF
+
+
+def pack_sm120_tile_publish_op_flags(
+    *,
+    wire_codec: int = SM120_TILE_CODEC_BF16,
+    index_mode: int = SM120_TILE_IDX_CONTIG,
+    vc_id: int = 0,
+    tile_flags: int = 0,
+    stream_lane: int = 0,
+    explicit_join: bool = False,
+) -> int:
+    """Pack ``Sm120OpDesc.flags`` for ``SM120_GRAPH_OP_TILE_PUBLISH``."""
+    return (
+        (int(wire_codec) & 0xF)
+        | ((int(index_mode) & 0xF) << 4)
+        | ((int(vc_id) & 0xFF) << 8)
+        | ((int(tile_flags) & 0xF) << 16)
+        | ((int(stream_lane) & 0x7) << 24)
+        | ((1 << 27) if explicit_join else 0)
+    )
+
+
+def pack_sm120_tile_fold_op_flags(
+    *,
+    wire_codec: int = SM120_TILE_CODEC_BF16,
+    index_mode: int = SM120_TILE_IDX_CONTIG,
+    monoid_op: int = SM120_TILE_MONOID_OVERWRITE,
+    vc_id: int = 0,
+    tile_flags: int = 0,
+    stream_lane: int = 0,
+    explicit_join: bool = False,
+) -> int:
+    """Pack ``Sm120OpDesc.flags`` for ``TILE_AWAIT_FOLD``, ``NIC_PUBLISH``, and ``NIC_AWAIT_FOLD``."""
+    eff_flags = int(tile_flags) & 0xF
+    if (eff_flags & SM120_TILE_FLAG_C2_DIAG_GAIN) or int(monoid_op) in _SM120_NON_FWHT_MONOIDS:
+        eff_flags &= ~SM120_TILE_FLAG_SKIP_FWHT
+    return (
+        (int(wire_codec) & 0xF)
+        | ((int(index_mode) & 0xF) << 4)
+        | ((int(monoid_op) & 0xF) << 8)
+        | ((int(vc_id) & 0xFF) << 12)
+        | (eff_flags << 20)
+        | ((int(stream_lane) & 0x7) << 24)
+        | ((1 << 27) if explicit_join else 0)
+    )
+
+
+def build_sm120_tile_publish_op(
+    *,
+    src_slot: int,
+    peer_dst_slot: int,
+    num_rows: int,
+    row_elems: int,
+    local_dst_slot: int = -1,
+    row_indices_slot: int = -1,
+    dev_row_count_slot: int = -1,
+    dev_seq_slot: int = -1,
+    dev_done_slot: int = -1,
+    peer_flag_slot: int = -1,
+    aux_src_slot: int = -1,
+    aux_peer_dst_slot: int = -1,
+    src_row_limit: int = 0,
+    aux_bytes: int = 0,
+    wire_codec: int = SM120_TILE_CODEC_BF16,
+    index_mode: int = SM120_TILE_IDX_CONTIG,
+    vc_id: int = 0,
+    tile_flags: int = 0,
+    stream_lane: int = 0,
+    explicit_join: bool = False,
+) -> dict[str, Any]:
+    """Build a canonical ``SM120_GRAPH_OP_TILE_PUBLISH`` descriptor dictionary."""
+    return {
+        "op_kind": SM120_GRAPH_OP_TILE_PUBLISH,
+        "flags": pack_sm120_tile_publish_op_flags(
+            wire_codec=wire_codec,
+            index_mode=index_mode,
+            vc_id=vc_id,
+            tile_flags=tile_flags,
+            stream_lane=stream_lane,
+            explicit_join=explicit_join,
+        ),
+        "in_slots": [
+            int(src_slot),
+            int(row_indices_slot),
+            int(dev_row_count_slot),
+            int(dev_seq_slot),
+            int(dev_done_slot),
+            int(aux_src_slot),
+            -1,
+            -1,
+        ],
+        "out_slots": [
+            int(local_dst_slot),
+            int(peer_dst_slot),
+            int(peer_flag_slot),
+            int(aux_peer_dst_slot),
+        ],
+        "u": [
+            int(num_rows),
+            int(row_elems),
+            int(src_row_limit),
+            int(aux_bytes),
+            0,
+            0,
+            0,
+            0,
+        ],
+        "f": [0.0, 0.0, 0.0, 0.0],
+    }
+
+
+def build_sm120_tile_await_fold_op(
+    *,
+    out_slot: int,
+    peer_src_slot: int,
+    num_rows: int,
+    row_elems: int,
+    local_src_slot: int = -1,
+    local_aux_slot: int = -1,
+    peer_aux_slot: int = -1,
+    out_aux_slot: int = -1,
+    row_indices_slot: int = -1,
+    local_flag_slot: int = -1,
+    dev_seq_slot: int = -1,
+    wire_codec: int = SM120_TILE_CODEC_BF16,
+    index_mode: int = SM120_TILE_IDX_CONTIG,
+    monoid_op: int = SM120_TILE_MONOID_OVERWRITE,
+    vc_id: int = 0,
+    tile_flags: int = 0,
+    stream_lane: int = 0,
+    explicit_join: bool = False,
+) -> dict[str, Any]:
+    """Build a canonical ``SM120_GRAPH_OP_TILE_AWAIT_FOLD`` descriptor dictionary."""
+    return {
+        "op_kind": SM120_GRAPH_OP_TILE_AWAIT_FOLD,
+        "flags": pack_sm120_tile_fold_op_flags(
+            wire_codec=wire_codec,
+            index_mode=index_mode,
+            monoid_op=monoid_op,
+            vc_id=vc_id,
+            tile_flags=tile_flags,
+            stream_lane=stream_lane,
+            explicit_join=explicit_join,
+        ),
+        "in_slots": [
+            int(local_src_slot),
+            int(peer_src_slot),
+            int(local_aux_slot),
+            int(peer_aux_slot),
+            int(row_indices_slot),
+            int(local_flag_slot),
+            int(dev_seq_slot),
+            -1,
+        ],
+        "out_slots": [int(out_slot), int(out_aux_slot), -1, -1],
+        "u": [int(num_rows), int(row_elems), 0, 0, 0, 0, 0, 0],
+        "f": [0.0, 0.0, 0.0, 0.0],
+    }
+
+
+def build_sm120_nic_publish_op(
+    *,
+    local_src_slot: int,
+    num_rows: int,
+    row_elems: int,
+    nic_handle_slot: int = -1,
+    nic_handle_ptr: int = 0,
+    local_aux_slot: int = -1,
+    row_indices_slot: int = -1,
+    local_dst_slot: int = -1,
+    aux_local_dst_slot: int = -1,
+    aux_row_bytes: int = 0,
+    wire_codec: int = SM120_TILE_CODEC_HAD6_PK,
+    index_mode: int = SM120_TILE_IDX_CONTIG,
+    monoid_op: int = SM120_TILE_MONOID_OVERWRITE,
+    vc_id: int = 0,
+    rail_idx: int = -1,
+    tile_flags: int = 0,
+    stream_lane: int = 0,
+    explicit_join: bool = False,
+) -> dict[str, Any]:
+    """Build a canonical CUDA-Graph-capturable ``SM120_GRAPH_OP_NIC_PUBLISH`` descriptor."""
+    return {
+        "op_kind": SM120_GRAPH_OP_NIC_PUBLISH,
+        "flags": pack_sm120_tile_fold_op_flags(
+            wire_codec=wire_codec,
+            index_mode=index_mode,
+            monoid_op=monoid_op,
+            vc_id=vc_id,
+            tile_flags=tile_flags,
+            stream_lane=stream_lane,
+            explicit_join=explicit_join,
+        ),
+        "in_slots": [
+            int(local_src_slot),
+            int(local_aux_slot),
+            int(row_indices_slot),
+            int(nic_handle_slot),
+            -1,
+            -1,
+            -1,
+            -1,
+        ],
+        "out_slots": [int(local_dst_slot), int(aux_local_dst_slot), -1, -1],
+        "u": [
+            int(num_rows),
+            int(row_elems),
+            int(aux_row_bytes),
+            int(rail_idx),
+            int(nic_handle_ptr),
+            0,
+            0,
+            0,
+        ],
+        "f": [0.0, 0.0, 0.0, 0.0],
+    }
+
+
+def build_sm120_nic_await_fold_op(
+    *,
+    out_slot: int,
+    num_rows: int,
+    row_elems: int,
+    nic_handle_slot: int = -1,
+    nic_handle_ptr: int = 0,
+    local_src_slot: int = -1,
+    local_aux_slot: int = -1,
+    out_aux_slot: int = -1,
+    row_indices_slot: int = -1,
+    aux_row_bytes: int = 0,
+    wire_codec: int = SM120_TILE_CODEC_HAD6_PK,
+    index_mode: int = SM120_TILE_IDX_CONTIG,
+    monoid_op: int = SM120_TILE_MONOID_C0_ADD,
+    vc_id: int = 0,
+    rail_idx: int = -1,
+    tile_flags: int = 0,
+    stream_lane: int = 0,
+    explicit_join: bool = False,
+) -> dict[str, Any]:
+    """Build a canonical CUDA-Graph-capturable ``SM120_GRAPH_OP_NIC_AWAIT_FOLD`` descriptor."""
+    return {
+        "op_kind": SM120_GRAPH_OP_NIC_AWAIT_FOLD,
+        "flags": pack_sm120_tile_fold_op_flags(
+            wire_codec=wire_codec,
+            index_mode=index_mode,
+            monoid_op=monoid_op,
+            vc_id=vc_id,
+            tile_flags=tile_flags,
+            stream_lane=stream_lane,
+            explicit_join=explicit_join,
+        ),
+        "in_slots": [
+            int(local_src_slot),
+            int(local_aux_slot),
+            int(row_indices_slot),
+            int(nic_handle_slot),
+            -1,
+            -1,
+            -1,
+            -1,
+        ],
+        "out_slots": [int(out_slot), int(out_aux_slot), -1, -1],
+        "u": [
+            int(num_rows),
+            int(row_elems),
+            int(aux_row_bytes),
+            int(rail_idx),
+            int(nic_handle_ptr),
+            0,
+            0,
+            0,
+        ],
+        "f": [0.0, 0.0, 0.0, 0.0],
+    }
+
+
+def build_sm120_stream_join_op(lane_mask: int = 0x7F) -> dict[str, Any]:
+    """Build a canonical ``SM120_GRAPH_OP_STREAM_JOIN`` descriptor for aux stream lanes ``1..7``."""
+    return {
+        "op_kind": SM120_GRAPH_OP_STREAM_JOIN,
+        "flags": 0,
+        "in_slots": [-1, -1, -1, -1, -1, -1, -1, -1],
+        "out_slots": [-1, -1, -1, -1],
+        "u": [int(lane_mask) & 0x7F, 0, 0, 0, 0, 0, 0, 0],
+        "f": [0.0, 0.0, 0.0, 0.0],
+    }
+
 
 class UnsupportedSm120OpError(RuntimeError):
     """Raised at compile time when SM120 fail-closed lowering rejects a candidate op."""
@@ -2548,8 +2891,32 @@ __all__ = [
     "MG_OP_LM_HEAD_TOPK_CE_BWD",
     "MG_OP_OPT_ADAMW",
     "MG_OP_OPT_MUON_NS",
+    "SM120_GRAPH_OP_NIC_AWAIT_FOLD",
+    "SM120_GRAPH_OP_NIC_PUBLISH",
+    "SM120_GRAPH_OP_STREAM_JOIN",
+    "SM120_GRAPH_OP_TILE_AWAIT_FOLD",
+    "SM120_GRAPH_OP_TILE_PUBLISH",
     "SM120_OP_FUSED_ADD_RMS_NORM",
     "SM120_OP_SKINNY_GEMV_BF16",
+    "SM120_TILE_CODEC_BF16",
+    "SM120_TILE_CODEC_HAD6_PK",
+    "SM120_TILE_CODEC_HAD8",
+    "SM120_TILE_CODEC_RAW_U8",
+    "SM120_TILE_FLAG_C2_DIAG_GAIN",
+    "SM120_TILE_FLAG_C2_LOCAL_LEFT",
+    "SM120_TILE_FLAG_LSE_BASE_E",
+    "SM120_TILE_FLAG_SKIP_FWHT",
+    "SM120_TILE_IDX_CONTIG",
+    "SM120_TILE_IDX_GATHER",
+    "SM120_TILE_IDX_SCATTER",
+    "SM120_TILE_MONOID_C0_ADD",
+    "SM120_TILE_MONOID_C0_MAX",
+    "SM120_TILE_MONOID_C0_MIN",
+    "SM120_TILE_MONOID_C1_ONLINE_LSE",
+    "SM120_TILE_MONOID_C1_ONLINE_SOFTMAX",
+    "SM120_TILE_MONOID_C1_WELFORD",
+    "SM120_TILE_MONOID_C2_AFFINE_SCAN",
+    "SM120_TILE_MONOID_OVERWRITE",
     "ArenaSlotPlan",
     "LoweringTarget",
     "PassBuildPartialOrderAndEffects",
@@ -2561,9 +2928,17 @@ __all__ = [
     "ScopedWorkspacePlan",
     "UnsupportedSm120OpError",
     "WorkspaceSlotSpec",
+    "build_sm120_nic_await_fold_op",
+    "build_sm120_nic_publish_op",
+    "build_sm120_stream_join_op",
+    "build_sm120_tile_await_fold_op",
+    "build_sm120_tile_publish_op",
     "compile_fx_cuda_sass",
     "emit_sm120_recurrent_carry_ptx",
     "lift_fx_to_mesh_ir",
     "lower_fx_graph_to_sm120_sass",
+    "pack_sm120_tile_flags",
+    "pack_sm120_tile_fold_op_flags",
+    "pack_sm120_tile_publish_op_flags",
     "run_sm120_ir_pipeline",
 ]

@@ -50,6 +50,7 @@ RED_WELFORD_F32 = red_op(ALG_C1_LIFTED, 2)
 RED_ONLINE_LSE_F32 = red_op(ALG_C1_LIFTED, 3)
 RED_GUMBEL_MAX_F32 = red_op(ALG_C1_LIFTED, 4)
 RED_AFFINE_SCAN_F32 = red_op(ALG_C2_INTERVAL, 1)
+RED_MATRIX_SCAN_F32 = red_op(ALG_C2_INTERVAL, 2)
 
 LINEAR_SUM_OPS = frozenset(
     {
@@ -107,6 +108,9 @@ REGISTRY = {
     ),
     RED_AFFINE_SCAN_F32: AlgebraicOp(
         "affine_scan_f32", RED_AFFINE_SCAN_F32, ALG_C2_INTERVAL, torch.float32, (1.0, 0.0), 1.0
+    ),
+    RED_MATRIX_SCAN_F32: AlgebraicOp(
+        "matrix_scan_f32", RED_MATRIX_SCAN_F32, ALG_C2_INTERVAL, torch.float32, (1.0, 0.0), 1.0
     ),
 }
 
@@ -263,10 +267,219 @@ def apply_affine_scan_reference(
     return out
 
 
+def _wy_chunk_core(
+    alpha: Tensor,
+    beta: Tensor,
+    k: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Shared exact UT/Compact-WY core for Gated DeltaNet / DeltaNet / KDA / RWKV-7 / TTT-Linear.
+
+    Convention (left-acting matrix recurrence over state ``S_t`` of shape ``(..., d_k, d_v)``):
+        ``S_t = A_t @ S_{t-1} + B_t``
+    where:
+        ``A_t = alpha_t * (I_{d_k} - beta_t * k_t @ k_t^T)`` in ``(..., d_k, d_k)``,
+        ``B_t = beta_t * k_t @ v_t^T`` in ``(..., d_k, d_v)``.
+
+    Over a chunk of length ``C``, the exact lower-triangular UT factor ``T`` solves
+        ``(I_C + tril(diag(beta) @ K @ K^T, -1)) @ T = diag(beta)``
+    unconditionally (unit diagonal, safe even when ``beta_t == 0`` or ``alpha_t == 0``),
+    yielding:
+        - ``alpha_prod = prod_{t=0}^{C-1} alpha_t`` of shape ``(...,)``
+        - ``KT_T = K^T @ T`` of shape ``(..., d_k, C)``
+        - ``Y = K^T`` of shape ``(..., d_k, C)``
+    """
+    if k.ndim < 2:
+        raise ValueError(f"k must have shape (..., C, d_k), got {tuple(k.shape)}")
+    a = alpha.squeeze(-1) if (alpha.ndim == k.ndim and alpha.shape[-1] == 1) else alpha
+    b = beta.squeeze(-1) if (beta.ndim == k.ndim and beta.shape[-1] == 1) else beta
+    batch_shape = k.shape[:-2]
+    c_len, d_k = k.shape[-2], k.shape[-1]
+    if a.shape != batch_shape + (c_len,) or b.shape != batch_shape + (c_len,):
+        raise ValueError(
+            f"alpha/beta shape mismatch for k={tuple(k.shape)}: "
+            f"alpha={tuple(alpha.shape)}, beta={tuple(beta.shape)}"
+        )
+    if c_len == 0:
+        alpha_prod = torch.ones(batch_shape, dtype=k.dtype, device=k.device)
+        empty = torch.zeros(batch_shape + (d_k, 0), dtype=k.dtype, device=k.device)
+        return alpha_prod, empty, empty
+
+    k_t = k.transpose(-1, -2)
+    gram = torch.matmul(k, k_t)
+    eye_c = torch.eye(c_len, dtype=k.dtype, device=k.device)
+    m_mat = eye_c + torch.tril(b.unsqueeze(-1) * gram, diagonal=-1)
+    rhs = torch.diag_embed(b.to(dtype=k.dtype))
+    t_mat = torch.linalg.solve_triangular(m_mat, rhs, upper=False, unitriangular=True)
+    kt_t = torch.matmul(k_t, t_mat)
+    alpha_prod = torch.prod(a.to(dtype=k.dtype), dim=-1)
+    return alpha_prod, kt_t, k_t
+
+
+def wy_compact_factors(
+    alpha: Tensor,
+    beta: Tensor,
+    k: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Compute exact Compact-WY factors ``(alpha_prod, W, Y)`` for a GDN/DeltaNet chunk.
+
+    Satisfies the exact algebraic identity:
+        ``A_chunk = prod_{t=C-1}^{0} alpha_t (I - beta_t k_t k_t^T) = alpha_prod * I - W @ Y^T``
+    where ``W = alpha_prod * K^T @ T`` and ``Y = K^T`` have shape ``(..., d_k, C)``.
+    """
+    alpha_prod, kt_t, k_t = _wy_chunk_core(alpha, beta, k)
+    w_mat = kt_t * alpha_prod.unsqueeze(-1).unsqueeze(-1)
+    return alpha_prod, w_mat, k_t
+
+
+def wy_chunk_transition(
+    alpha: Tensor,
+    beta: Tensor,
+    k: Tensor,
+    v: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Compute exact chunk transition ``(A_chunk, B_chunk)`` for ``S_t = A_t S_{t-1} + B_t``.
+
+    For ``A_t = alpha_t (I - beta_t k_t k_t^T)`` and ``B_t = beta_t k_t v_t^T`` over a chunk
+    of length ``C`` (with ``k: (..., C, d_k)``, ``v: (..., C, d_v)``):
+        ``A_chunk = alpha_prod * I - W @ Y^T`` of shape ``(..., d_k, d_k)``
+        ``B_chunk = (K^T @ T) @ (gamma[:, None] * V)`` of shape ``(..., d_k, d_v)``
+    where ``gamma_s = prod_{t=s+1}^{C-1} alpha_t`` (division-free, exact even at ``alpha_t == 0``).
+    """
+    if v.ndim < 2 or v.shape[:-1] != k.shape[:-1]:
+        raise ValueError(
+            f"v must match k leading/chunk dims (..., C, d_v): k={tuple(k.shape)}, v={tuple(v.shape)}"
+        )
+    a = alpha.squeeze(-1) if (alpha.ndim == k.ndim and alpha.shape[-1] == 1) else alpha
+    c_len, d_k = k.shape[-2], k.shape[-1]
+    d_v = v.shape[-1]
+    alpha_prod, kt_t, k_t = _wy_chunk_core(alpha, beta, k)
+    eye_dk = torch.eye(d_k, dtype=k.dtype, device=k.device)
+    if c_len == 0:
+        a_chunk = eye_dk.expand(k.shape[:-2] + (d_k, d_k)).clone()
+        b_chunk = torch.zeros(k.shape[:-2] + (d_k, d_v), dtype=k.dtype, device=k.device)
+        return a_chunk, b_chunk
+
+    w_mat = kt_t * alpha_prod.unsqueeze(-1).unsqueeze(-1)
+    a_chunk = alpha_prod.unsqueeze(-1).unsqueeze(-1) * eye_dk - torch.matmul(w_mat, k_t.transpose(-1, -2))
+    a_cast = a.to(dtype=k.dtype)
+    ones = torch.ones_like(a_cast[..., :1])
+    if c_len > 1:
+        suffix = torch.flip(torch.cumprod(torch.flip(a_cast[..., 1:], dims=(-1,)), dim=-1), dims=(-1,))
+        gamma = torch.cat((suffix, ones), dim=-1)
+    else:
+        gamma = ones
+    b_chunk = torch.matmul(kt_t, gamma.unsqueeze(-1) * v.to(dtype=k.dtype))
+    return a_chunk, b_chunk
+
+
+def matrix_scan_compose(
+    left: tuple[Tensor, Tensor],
+    right: tuple[Tensor, Tensor],
+) -> tuple[Tensor, Tensor]:
+    """Associative non-commutative matrix-scan monoid product ``right o left``.
+
+    Given earlier chunk ``left = (A_1, B_1)`` and later chunk ``right = (A_2, B_2)``, returns
+        ``(A_2 @ A_1, A_2 @ B_1 + B_2)``.
+    """
+    a_l, b_l = left
+    a_r, b_r = right
+    return torch.matmul(a_r, a_l), torch.matmul(a_r, b_l) + b_r
+
+
+def matrix_scan_adjoint_compose(
+    left: tuple[Tensor, Tensor],
+    right: tuple[Tensor, Tensor],
+) -> tuple[Tensor, Tensor]:
+    """Exact associative reverse-time matrix-transpose adjoint product ``left o right``.
+
+    Given earlier adjoint element ``left = (A_1^T, Delta_1)`` and later adjoint element
+    ``right = (A_2^T, Delta_2)``, returns
+        ``(A_1^T @ A_2^T, A_1^T @ Delta_2 + Delta_1)``.
+    """
+    at_l, d_l = left
+    at_r, d_r = right
+    return torch.matmul(at_l, at_r), torch.matmul(at_l, d_r) + d_l
+
+
+def apply_matrix_scan_reference(
+    chunks: list[tuple[Tensor, Tensor]] | tuple[tuple[Tensor, Tensor], ...],
+    *,
+    direction: str = "forward",
+    inclusive: bool = True,
+    return_all: bool = False,
+):
+    """Exact reference for ``RED_MATRIX_SCAN_F32`` over matrix transitions ``(A_i, B_i)``.
+
+    Args:
+        chunks: Ordered sequence of ``(A_i, B_i)`` pairs (for ``"forward"``) or reverse-time
+            transposed adjoint pairs ``(A_i^T, Delta_i)`` (for ``"reverse"``).
+        direction: ``"forward"`` composes left-to-right via ``matrix_scan_compose``;
+            ``"reverse"`` composes right-to-left via ``matrix_scan_adjoint_compose``.
+        inclusive: When ``return_all=True``, return inclusive vs exclusive prefix/suffix scan.
+        return_all: If ``False``, return only the full interval reduction; if ``True``,
+            return the length-``N`` scan list.
+    """
+    if direction not in ("forward", "reverse"):
+        raise ValueError(f"direction must be 'forward' or 'reverse', got {direction!r}")
+    n = len(chunks)
+    if n == 0:
+        raise ValueError("apply_matrix_scan_reference requires at least one chunk")
+
+    def _identity_like(sample: tuple[Tensor, Tensor]) -> tuple[Tensor, Tensor]:
+        a0, b0 = sample
+        d_k = a0.shape[-1]
+        eye = torch.eye(d_k, dtype=a0.dtype, device=a0.device).expand_as(a0).clone()
+        return (eye, torch.zeros_like(b0))
+
+    if not return_all:
+        if n == 1:
+            return (chunks[0][0].clone(), chunks[0][1].clone())
+        if direction == "forward":
+            acc = chunks[0]
+            for c in chunks[1:]:
+                acc = matrix_scan_compose(acc, c)
+            return acc
+        acc = chunks[-1]
+        for c in reversed(chunks[:-1]):
+            acc = matrix_scan_adjoint_compose(c, acc)
+        return acc
+
+    out: list = [None] * n
+    if direction == "forward":
+        if inclusive:
+            acc = (chunks[0][0].clone(), chunks[0][1].clone())
+            out[0] = acc
+            for i in range(1, n):
+                acc = matrix_scan_compose(acc, chunks[i])
+                out[i] = acc
+        else:
+            acc = _identity_like(chunks[0])
+            out[0] = acc
+            for i in range(1, n):
+                acc = matrix_scan_compose(acc, chunks[i - 1])
+                out[i] = acc
+    else:
+        if inclusive:
+            acc = (chunks[-1][0].clone(), chunks[-1][1].clone())
+            out[-1] = acc
+            for i in range(n - 2, -1, -1):
+                acc = matrix_scan_adjoint_compose(chunks[i], acc)
+                out[i] = acc
+        else:
+            acc = _identity_like(chunks[-1])
+            out[-1] = acc
+            for i in range(n - 2, -1, -1):
+                acc = matrix_scan_adjoint_compose(chunks[i + 1], acc)
+                out[i] = acc
+    return out
+
+
 def apply_reference(op: int, parts: list[Tensor | tuple[Tensor, Tensor]]):
     """Reference semantics of algebraic page morphism over ordered list of shard tensors."""
     if op == RED_AFFINE_SCAN_F32:
         return apply_affine_scan_reference(parts, direction="forward", return_all=False)
+    if op == RED_MATRIX_SCAN_F32:
+        return apply_matrix_scan_reference(parts, direction="forward", return_all=False)
     if len(parts) == 1:
         return parts[0]
     if op in (RED_SUM_F32, RED_SUM_I32, RED_SUM_I64):

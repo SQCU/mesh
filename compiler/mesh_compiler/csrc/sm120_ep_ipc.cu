@@ -2714,10 +2714,12 @@ struct Sm120NicRailCtx {
     uint8_t* rx_ring_h = nullptr;
     uint32_t* tx_db_h = nullptr;
     uint32_t* rx_db_h = nullptr;
+    uint64_t* tx_frame_bytes_h = nullptr;
     void* tx_ring_d = nullptr;
     void* rx_ring_d = nullptr;
     void* tx_db_d = nullptr;
     void* rx_db_d = nullptr;
+    void* tx_frame_bytes_d = nullptr;
 
     // Device-side sequence/done arrays (100% CUDA-Graph capturable)
     uint32_t* tx_seq_dev = nullptr;
@@ -2732,6 +2734,48 @@ struct Sm120NicRailCtx {
     std::thread rx_threads[kNicMaxRails];
 };
 
+__global__ void sm120_nic_rail_set_tx_meta_kernel(
+    uint64_t* __restrict__ tx_frame_bytes_d,
+    int32_t vc_id,
+    uint64_t frame_bytes) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        tx_frame_bytes_d[vc_id] = frame_bytes;
+    }
+}
+
+static inline int64_t sm120_nic_wire_row_bytes(int64_t row_elems, int32_t wire_codec) {
+    if (row_elems <= 0) return 0;
+    const int64_t blocks = (row_elems + kHadBlockElems - 1) / kHadBlockElems;
+    switch (wire_codec) {
+        case SM120_TILE_CODEC_RAW_U8:  return row_elems;
+        case SM120_TILE_CODEC_BF16:    return row_elems * 2LL;
+        case SM120_TILE_CODEC_HAD8:    return blocks * kHad8BlockBytes;
+        case SM120_TILE_CODEC_HAD6_PK: return blocks * kHad6PkBlockBytes;
+        default:                       return -1;
+    }
+}
+
+static inline int64_t sm120_nic_resolve_aux_row_bytes(
+    int64_t explicit_aux_row_bytes,
+    int64_t row_elems,
+    int32_t monoid_op,
+    int32_t flags) {
+    if (explicit_aux_row_bytes > 0) return explicit_aux_row_bytes;
+    switch (monoid_op) {
+        case SM120_TILE_MONOID_C1_WELFORD:
+            return 12LL;
+        case SM120_TILE_MONOID_C1_ONLINE_SOFTMAX:
+        case SM120_TILE_MONOID_C1_ONLINE_LSE:
+            return 4LL;
+        case SM120_TILE_MONOID_C2_AFFINE_SCAN:
+            return ((flags & SM120_TILE_FLAG_C2_DIAG_GAIN) != 0)
+                       ? (row_elems * 4LL)
+                       : 4LL;
+        default:
+            return 0LL;
+    }
+}
+
 static void nic_rail_tx_loop(Sm120NicRailCtx* ctx, int rail_idx) {
     const int fd = ctx->rail_fds[rail_idx];
     while (!ctx->stop.load(std::memory_order_relaxed)) {
@@ -2742,7 +2786,13 @@ static void nic_rail_tx_loop(Sm120NicRailCtx* ctx, int rail_idx) {
             }
             const uint32_t cur = __atomic_load_n(&ctx->tx_db_h[vc], __ATOMIC_ACQUIRE);
             if (cur > ctx->tx_seen[vc]) {
-                const uint64_t nbytes = ctx->vc_tx_bytes[vc].load(std::memory_order_acquire);
+                const uint64_t dev_nbytes =
+                    ctx->tx_frame_bytes_h
+                        ? __atomic_load_n(&ctx->tx_frame_bytes_h[vc], __ATOMIC_ACQUIRE)
+                        : 0ULL;
+                const uint64_t nbytes =
+                    (dev_nbytes > 0ULL) ? dev_nbytes
+                                        : ctx->vc_tx_bytes[vc].load(std::memory_order_acquire);
                 const uint64_t clamped = (nbytes <= ctx->slot_bytes) ? nbytes : ctx->slot_bytes;
                 NicRailFrameHdr hdr{static_cast<uint32_t>(vc), cur, clamped};
                 if (!send_all_fd(fd, &hdr, sizeof(hdr))) return;
@@ -2805,18 +2855,22 @@ int sm120_nic_rail_create(
 
     const size_t ring_bytes = static_cast<size_t>(num_vcs) * ctx->slot_bytes;
     const size_t db_bytes = static_cast<size_t>(kNicMaxVcs) * sizeof(uint32_t);
+    const size_t meta_bytes = static_cast<size_t>(kNicMaxVcs) * sizeof(uint64_t);
     cudaError_t err = cudaHostAlloc(&ctx->tx_ring_h, ring_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
     if (err == cudaSuccess) err = cudaHostAlloc(&ctx->rx_ring_h, ring_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
     if (err == cudaSuccess) err = cudaHostAlloc(&ctx->tx_db_h, db_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
     if (err == cudaSuccess) err = cudaHostAlloc(&ctx->rx_db_h, db_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (err == cudaSuccess) err = cudaHostAlloc(&ctx->tx_frame_bytes_h, meta_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
     if (err == cudaSuccess) {
         std::memset(ctx->tx_db_h, 0, db_bytes);
         std::memset(ctx->rx_db_h, 0, db_bytes);
+        std::memset(ctx->tx_frame_bytes_h, 0, meta_bytes);
         err = cudaHostGetDevicePointer(&ctx->tx_ring_d, ctx->tx_ring_h, 0);
     }
     if (err == cudaSuccess) err = cudaHostGetDevicePointer(&ctx->rx_ring_d, ctx->rx_ring_h, 0);
     if (err == cudaSuccess) err = cudaHostGetDevicePointer(&ctx->tx_db_d, ctx->tx_db_h, 0);
     if (err == cudaSuccess) err = cudaHostGetDevicePointer(&ctx->rx_db_d, ctx->rx_db_h, 0);
+    if (err == cudaSuccess) err = cudaHostGetDevicePointer(&ctx->tx_frame_bytes_d, ctx->tx_frame_bytes_h, 0);
     if (err == cudaSuccess) err = cudaMalloc(&ctx->tx_seq_dev, db_bytes);
     if (err == cudaSuccess) err = cudaMalloc(&ctx->tx_done_dev, db_bytes);
     if (err == cudaSuccess) err = cudaMalloc(&ctx->rx_seq_dev, db_bytes);
@@ -2830,6 +2884,7 @@ int sm120_nic_rail_create(
         if (ctx->rx_ring_h) cudaFreeHost(ctx->rx_ring_h);
         if (ctx->tx_db_h) cudaFreeHost(ctx->tx_db_h);
         if (ctx->rx_db_h) cudaFreeHost(ctx->rx_db_h);
+        if (ctx->tx_frame_bytes_h) cudaFreeHost(ctx->tx_frame_bytes_h);
         if (ctx->tx_seq_dev) cudaFree(ctx->tx_seq_dev);
         if (ctx->tx_done_dev) cudaFree(ctx->tx_done_dev);
         if (ctx->rx_seq_dev) cudaFree(ctx->rx_seq_dev);
@@ -2862,6 +2917,7 @@ int sm120_nic_rail_create(
         cudaFreeHost(ctx->rx_ring_h);
         cudaFreeHost(ctx->tx_db_h);
         cudaFreeHost(ctx->rx_db_h);
+        cudaFreeHost(ctx->tx_frame_bytes_h);
         cudaFree(ctx->tx_seq_dev);
         cudaFree(ctx->tx_done_dev);
         cudaFree(ctx->rx_seq_dev);
@@ -2900,6 +2956,9 @@ int sm120_nic_rail_set_vc_bytes(void* handle, int vc_id, uint64_t payload_bytes)
         return static_cast<int>(cudaErrorInvalidValue);
     }
     ctx->vc_tx_bytes[vc_id].store(payload_bytes, std::memory_order_release);
+    if (ctx->tx_frame_bytes_h != nullptr) {
+        __atomic_store_n(&ctx->tx_frame_bytes_h[vc_id], payload_bytes, __ATOMIC_RELEASE);
+    }
     return static_cast<int>(cudaSuccess);
 }
 
@@ -2911,6 +2970,169 @@ int sm120_nic_rail_bind_vc_rail(void* handle, int vc_id, int rail_idx) {
     }
     ctx->vc_rail_map[vc_id].store(rail_idx, std::memory_order_release);
     return static_cast<int>(cudaSuccess);
+}
+
+// CUDA-Graph-capturable descriptor for cross-node pinned-ring NIC publish & await-fold.
+// Executes zero-copy GPU kernels directly on stream_ptr with ZERO host blocking/sync.
+struct Sm120NicRailGraphOpDesc {
+    void* nic_handle;
+    void* out;
+    const void* local_src;
+    const void* local_aux;
+    void* out_aux;
+    const void* row_indices;
+    int64_t num_rows;
+    int64_t row_elems;
+    int64_t aux_row_bytes;
+    int32_t wire_codec;
+    int32_t index_mode;
+    int32_t monoid_op;
+    int32_t flags;
+    int32_t vc_id;
+    int32_t rail_idx;
+};
+static_assert(sizeof(Sm120NicRailGraphOpDesc) == 96, "Sm120NicRailGraphOpDesc ABI size must be 96 bytes");
+
+int sm120_nic_rail_publish_graph_op(const Sm120NicRailGraphOpDesc* desc, void* stream_ptr) {
+    if (desc == nullptr || desc->nic_handle == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    auto* ctx = reinterpret_cast<Sm120NicRailCtx*>(desc->nic_handle);
+    if (desc->vc_id < 0 || desc->vc_id >= ctx->num_vcs ||
+        desc->num_rows < 0 || desc->row_elems < 0 || desc->aux_row_bytes < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (desc->rail_idx >= 0) {
+        if (desc->rail_idx >= ctx->num_rails) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        ctx->vc_rail_map[desc->vc_id].store(desc->rail_idx, std::memory_order_release);
+    }
+    const int64_t row_wire = sm120_nic_wire_row_bytes(desc->row_elems, desc->wire_codec);
+    if (row_wire < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t main_wire = (desc->num_rows > 0) ? (desc->num_rows * row_wire) : 0LL;
+    const int64_t aux_off = (main_wire + 15LL) & ~15LL;
+    const int64_t per_row_aux = sm120_nic_resolve_aux_row_bytes(
+        desc->aux_row_bytes, desc->row_elems, desc->monoid_op, desc->flags);
+    const int64_t total_aux =
+        (desc->local_aux != nullptr && desc->num_rows > 0 && per_row_aux > 0)
+            ? (desc->num_rows * per_row_aux)
+            : 0LL;
+    const int64_t total_frame = (total_aux > 0) ? (aux_off + total_aux) : main_wire;
+    if (static_cast<uint64_t>(total_frame) > ctx->slot_bytes) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    ctx->vc_tx_bytes[desc->vc_id].store(static_cast<uint64_t>(total_frame), std::memory_order_release);
+    const cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (ctx->tx_frame_bytes_d != nullptr) {
+        sm120_nic_rail_set_tx_meta_kernel<<<1, 1, 0, stream>>>(
+            reinterpret_cast<uint64_t*>(ctx->tx_frame_bytes_d),
+            desc->vc_id,
+            static_cast<uint64_t>(total_frame));
+        const cudaError_t meta_err = cudaGetLastError();
+        if (meta_err != cudaSuccess) {
+            return static_cast<int>(meta_err);
+        }
+    }
+
+    uint8_t* tx_slot =
+        reinterpret_cast<uint8_t*>(ctx->tx_ring_d) +
+        static_cast<size_t>(desc->vc_id) * ctx->slot_bytes;
+
+    Sm120TilePublishDesc pub{};
+    pub.src = desc->local_src;
+    pub.local_dst = desc->out;
+    pub.peer_dst = tx_slot;
+    pub.num_rows = desc->num_rows;
+    pub.row_elems = desc->row_elems;
+    pub.wire_codec = desc->wire_codec;
+    pub.index_mode = desc->index_mode;
+    pub.row_indices = desc->row_indices;
+    pub.src_row_limit = desc->num_rows;
+    if (total_aux > 0) {
+        pub.num_aux = 1;
+        pub.aux_src[0] = desc->local_aux;
+        pub.aux_local_dst[0] = desc->out_aux;
+        pub.aux_peer_dst[0] = tx_slot + aux_off;
+        pub.aux_row_bytes[0] =
+            (desc->index_mode == SM120_TILE_IDX_GATHER) ? per_row_aux : total_aux;
+    }
+    int32_t pub_flags = desc->flags & 0xF;
+    if ((pub_flags & SM120_TILE_FLAG_C2_DIAG_GAIN) != 0 ||
+        desc->monoid_op == SM120_TILE_MONOID_C0_MAX ||
+        desc->monoid_op == SM120_TILE_MONOID_C0_MIN) {
+        pub_flags &= ~SM120_TILE_FLAG_SKIP_FWHT;
+    }
+    pub.vc_id = desc->vc_id;
+    pub.flags = pub_flags;
+    pub.dev_seq = ctx->tx_seq_dev;
+    pub.dev_done = ctx->tx_done_dev;
+    pub.peer_flag = ctx->tx_db_d;
+    return sm120_tile_publish(&pub, stream);
+}
+
+int sm120_nic_rail_await_fold_graph_op(const Sm120NicRailGraphOpDesc* desc, void* stream_ptr) {
+    if (desc == nullptr || desc->nic_handle == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    auto* ctx = reinterpret_cast<Sm120NicRailCtx*>(desc->nic_handle);
+    if (desc->vc_id < 0 || desc->vc_id >= ctx->num_vcs ||
+        desc->num_rows < 0 || desc->row_elems < 0 || desc->aux_row_bytes < 0 ||
+        desc->monoid_op < SM120_TILE_MONOID_OVERWRITE ||
+        desc->monoid_op > SM120_TILE_MONOID_C1_ONLINE_LSE) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t row_wire = sm120_nic_wire_row_bytes(desc->row_elems, desc->wire_codec);
+    if (row_wire < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t main_wire = (desc->num_rows > 0) ? (desc->num_rows * row_wire) : 0LL;
+    const int64_t aux_off = (main_wire + 15LL) & ~15LL;
+    const int64_t per_row_aux = sm120_nic_resolve_aux_row_bytes(
+        desc->aux_row_bytes, desc->row_elems, desc->monoid_op, desc->flags);
+    const int64_t total_aux =
+        ((desc->local_aux != nullptr || desc->out_aux != nullptr) &&
+         desc->num_rows > 0 && per_row_aux > 0)
+            ? (desc->num_rows * per_row_aux)
+            : 0LL;
+    const int64_t total_frame = (total_aux > 0) ? (aux_off + total_aux) : main_wire;
+    if (static_cast<uint64_t>(total_frame) > ctx->slot_bytes) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    uint8_t* rx_slot =
+        reinterpret_cast<uint8_t*>(ctx->rx_ring_d) +
+        static_cast<size_t>(desc->vc_id) * ctx->slot_bytes;
+
+    Sm120TileAwaitFoldDesc fold{};
+    fold.out = desc->out;
+    fold.local_src = desc->local_src;
+    fold.peer_src = rx_slot;
+    if (total_aux > 0) {
+        fold.local_aux = desc->local_aux;
+        fold.peer_aux = rx_slot + aux_off;
+    }
+    fold.out_aux = desc->out_aux;
+    fold.row_indices = desc->row_indices;
+    fold.num_rows = desc->num_rows;
+    fold.row_elems = desc->row_elems;
+    fold.wire_codec = desc->wire_codec;
+    fold.index_mode = desc->index_mode;
+    fold.monoid_op = desc->monoid_op;
+    int32_t fold_flags = desc->flags & 0xF;
+    if ((fold_flags & SM120_TILE_FLAG_C2_DIAG_GAIN) != 0 ||
+        desc->monoid_op == SM120_TILE_MONOID_C0_MAX ||
+        desc->monoid_op == SM120_TILE_MONOID_C0_MIN) {
+        fold_flags &= ~SM120_TILE_FLAG_SKIP_FWHT;
+    }
+    fold.flags = fold_flags;
+    fold.vc_id = desc->vc_id;
+    fold.local_flag = ctx->rx_db_d;
+    fold.dev_seq = ctx->tx_seq_dev;
+    return sm120_tile_await_fold(&fold, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
 int sm120_nic_rail_destroy(void* handle) {
@@ -2931,6 +3153,7 @@ int sm120_nic_rail_destroy(void* handle) {
     if (ctx->rx_ring_h) cudaFreeHost(ctx->rx_ring_h);
     if (ctx->tx_db_h) cudaFreeHost(ctx->tx_db_h);
     if (ctx->rx_db_h) cudaFreeHost(ctx->rx_db_h);
+    if (ctx->tx_frame_bytes_h) cudaFreeHost(ctx->tx_frame_bytes_h);
     if (ctx->tx_seq_dev) cudaFree(ctx->tx_seq_dev);
     if (ctx->tx_done_dev) cudaFree(ctx->tx_done_dev);
     if (ctx->rx_seq_dev) cudaFree(ctx->rx_seq_dev);

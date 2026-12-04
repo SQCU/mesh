@@ -26,6 +26,7 @@ from .algebra import (
     ALG_C2_INTERVAL,
     RED_AFFINE_SCAN_F32,
     RED_GUMBEL_MAX_F32,
+    RED_MATRIX_SCAN_F32,
     RED_ONLINE_LSE_F32,
     RED_ONLINE_SOFTMAX_F32,
     RED_SUM_F32,
@@ -255,6 +256,39 @@ def affine_scan_monoid(d: int, *, is_block_scalar_gain: bool = True) -> MonoidSp
         carrier_shapes=((1,) if scalar else (d,), (d,)),
         aux_bytes_per_row=4 if scalar else int(d) * 4,
         is_block_scalar_gain=scalar,
+        requires_rescaling=False,
+    )
+
+
+def matrix_scan_monoid(
+    d_k: int,
+    d_v: int,
+    wy_rank: int | None = None,
+) -> MonoidSpec:
+    """First-class non-commutative matrix/Compact-WY ``ALG_C2_INTERVAL`` monoid.
+
+    Represents chunk transitions ``(A_chunk, B_chunk)`` with ``A_chunk = alpha_prod * I - W @ Y^T``
+    (for Gated DeltaNet / DeltaNet / KDA / RWKV-7 / TTT-Linear). Always sets
+    ``is_block_scalar_gain=False`` since ``H A H^T != A`` in general.
+    """
+    dk = int(d_k)
+    dv = int(d_v)
+    if wy_rank is not None and int(wy_rank) > 0:
+        rk = int(wy_rank)
+        carriers = ("wy_w", "wy_y", "state")
+        shapes: tuple[tuple[int, ...], ...] = ((dk, rk), (dk, rk), (dk, dv))
+        aux_bpr = 2 * rk * dk * 4
+    else:
+        carriers = ("transition", "state")
+        shapes = ((dk, dk), (dk, dv))
+        aux_bpr = dk * dk * 4
+    return MonoidSpec(
+        alg_op=ALGEBRA_REGISTRY[RED_MATRIX_SCAN_F32],
+        combine_kind="matrix_scan",
+        carrier_names=carriers,
+        carrier_shapes=shapes,
+        aux_bytes_per_row=aux_bpr,
+        is_block_scalar_gain=False,
         requires_rescaling=False,
     )
 
@@ -786,11 +820,16 @@ class TileTransferEdge:
     scan_direction: str = "forward"     # "forward" | "reverse" (for C2 associative prefix/suffix scan)
     operand_order: str = "peer_left"    # "peer_left" (forward) | "local_left" (reverse adjoint)
     interval: tuple[int, int] | None = None  # Explicit [lo, hi) rank/tile interval for ALG_C2_INTERVAL
-    scan_gain_mode: str = "scalar"      # "scalar" | "diag" (per-channel diagonal gain D_a)
+    scan_gain_mode: str = "scalar"      # "scalar" | "diag" | "matrix_wy"
+    transition_transpose: bool = False  # True on reverse-time adjoint matrix-scan edges (A^T)
 
     @property
     def effective_scalar_gain(self) -> bool:
-        return bool(self.is_block_scalar_gain and self.scan_gain_mode != "diag")
+        return bool(
+            self.is_block_scalar_gain
+            and self.scan_gain_mode not in ("diag", "matrix_wy")
+            and self.monoid_kind.lower() not in _C2_MATRIX_SCAN_MONOIDS
+        )
 
     @property
     def is_local_fusable(self) -> bool:
@@ -841,6 +880,8 @@ _ALWAYS_HAD64_HOMOMORPHIC_MONOIDS = frozenset(
     {"overwrite", "c0_add", "c0_sum", "sum", "add", "c1_online_softmax", "online_softmax"}
 )
 _C2_AFFINE_SCAN_MONOIDS = frozenset({"c2_affine_scan", "affine_scan"})
+_C2_MATRIX_SCAN_MONOIDS = frozenset({"c2_matrix_scan", "matrix_scan"})
+_C2_SCAN_MONOIDS = _C2_AFFINE_SCAN_MONOIDS | _C2_MATRIX_SCAN_MONOIDS
 _HAD64_HOMOMORPHIC_MONOIDS = _ALWAYS_HAD64_HOMOMORPHIC_MONOIDS | _C2_AFFINE_SCAN_MONOIDS
 
 # Endpoints invariant under self-adjoint orthogonal involution H^T = H = H^{-1}:
@@ -865,11 +906,13 @@ def _edge_is_had64_homomorphic(edge: TileTransferEdge) -> bool:
     """Exact soundness check for folding ``edge`` directly in the FWHT64 orthogonal basis.
 
     For ``c2_affine_scan``, ``H(a * x + b) = a * H(x) + H(b)`` holds ONLY when the gain ``a``
-    is block-scalar (``edge.is_block_scalar_gain and edge.scan_gain_mode != 'diag'``).
-    For per-channel diagonal gain ``D_a``, ``H D_a H^T != D_a`` so Hadamard-domain folding
-    is strictly refused.
+    is block-scalar (``edge.is_block_scalar_gain and edge.scan_gain_mode == 'scalar'``).
+    For per-channel diagonal gain ``D_a`` (``H D_a H^T != D_a``) and matrix/Compact-WY scan
+    ``A`` (``H A H^T != A``), Hadamard-domain folding is strictly refused.
     """
     mk = edge.monoid_kind.lower()
+    if mk in _C2_MATRIX_SCAN_MONOIDS or edge.scan_gain_mode == "matrix_wy":
+        return False
     if mk in _ALWAYS_HAD64_HOMOMORPHIC_MONOIDS:
         return True
     if mk in _C2_AFFINE_SCAN_MONOIDS or edge.alg_class == ALG_C2_INTERVAL:
@@ -980,6 +1023,7 @@ def pass_schedule_prefix_scan_c2(
     row_elems: int = 64,
     direction: str = "forward",
     gain_mode: str = "scalar",
+    wy_rank: int | None = None,
     fabric: Optional[InterconnectFabric] = None,
     wire_codec: WireCodecSpec = WIRE_CODEC_BF16,
     collective_id: str = "c2_prefix_scan",
@@ -993,13 +1037,14 @@ def pass_schedule_prefix_scan_c2(
         the exact contiguous exclusive suffix ``(r, P) = [r + 1, P)`` (with rank ``P - 1`` receiving identity).
 
     Every edge carries an explicit contiguous ``interval=(lo, hi)``, causal ``depends_on`` barriers,
-    exact ``aux_bytes_per_row`` (4B for scalar gain, ``row_elems * 4`` for diagonal gain), and
+    exact ``aux_bytes_per_row`` (4B for scalar gain, ``row_elems * 4`` for diagonal gain,
+    ``2 * wy_rank * row_elems * 4`` or ``row_elems * row_elems * 4`` for ``matrix_wy``), and
     sound ``is_block_scalar_gain`` metadata.
     """
     if direction not in ("forward", "reverse"):
         raise ValueError(f"direction must be 'forward' or 'reverse', got {direction!r}")
-    if gain_mode not in ("scalar", "diag"):
-        raise ValueError(f"gain_mode must be 'scalar' or 'diag', got {gain_mode!r}")
+    if gain_mode not in ("scalar", "diag", "matrix_wy"):
+        raise ValueError(f"gain_mode must be 'scalar', 'diag', or 'matrix_wy', got {gain_mode!r}")
 
     if isinstance(ranks, int):
         parts = tuple(Placement(node_id=r, device_id=0, space=MemorySpace.HBM) for r in range(ranks))
@@ -1014,8 +1059,20 @@ def pass_schedule_prefix_scan_c2(
 
     p = len(parts)
     is_scalar = (gain_mode == "scalar")
-    aux_bpr = 4 if is_scalar else int(row_elems) * 4
+    is_matrix_wy = (gain_mode == "matrix_wy")
+    edge_monoid_kind = "c2_matrix_scan" if is_matrix_wy else "c2_affine_scan"
+    if is_matrix_wy:
+        if wy_rank is not None and int(wy_rank) > 0:
+            aux_bpr = 2 * int(wy_rank) * int(row_elems) * 4
+        else:
+            aux_bpr = int(row_elems) * int(row_elems) * 4
+    else:
+        aux_bpr = 4 if is_scalar else int(row_elems) * 4
     op_order = "peer_left" if direction == "forward" else "local_left"
+    trans_t = bool(is_matrix_wy and direction == "reverse")
+    base_meta: list[tuple[str, Any]] = [("rounds", 0), ("operand_order", op_order)]
+    if is_matrix_wy and wy_rank is not None:
+        base_meta.append(("wy_rank", int(wy_rank)))
 
     if p <= 1:
         return TileTransferGraph(
@@ -1023,10 +1080,10 @@ def pass_schedule_prefix_scan_c2(
             edges=(),
             participants=parts,
             alg_class=ALG_C2_INTERVAL,
-            monoid_kind="c2_affine_scan",
+            monoid_kind=edge_monoid_kind,
             scan_direction=direction,
             scan_gain_mode=gain_mode,
-            metadata=(("rounds", 0), ("operand_order", op_order)),
+            metadata=tuple(base_meta),
         )
 
     num_rounds = math.ceil(math.log2(p))
@@ -1076,7 +1133,7 @@ def pass_schedule_prefix_scan_c2(
                         num_rows=int(num_rows),
                         row_elems=int(row_elems),
                         wire_codec=wire_codec,
-                        monoid_kind="c2_affine_scan",
+                        monoid_kind=edge_monoid_kind,
                         alg_class=ALG_C2_INTERVAL,
                         aux_bytes_per_row=aux_bpr,
                         transfer_mechanism=mech,
@@ -1090,6 +1147,7 @@ def pass_schedule_prefix_scan_c2(
                         operand_order="peer_left",
                         interval=(lo, hi),
                         scan_gain_mode=gain_mode,
+                        transition_transpose=trans_t,
                     )
                 )
                 round_recvs.append((dst_idx, eid))
@@ -1132,7 +1190,7 @@ def pass_schedule_prefix_scan_c2(
                         num_rows=int(num_rows),
                         row_elems=int(row_elems),
                         wire_codec=wire_codec,
-                        monoid_kind="c2_affine_scan",
+                        monoid_kind=edge_monoid_kind,
                         alg_class=ALG_C2_INTERVAL,
                         aux_bytes_per_row=aux_bpr,
                         transfer_mechanism=mech,
@@ -1146,6 +1204,7 @@ def pass_schedule_prefix_scan_c2(
                         operand_order="local_left",
                         interval=(lo, hi),
                         scan_gain_mode=gain_mode,
+                        transition_transpose=trans_t,
                     )
                 )
                 round_recvs.append((dst_idx, eid))
@@ -1153,15 +1212,18 @@ def pass_schedule_prefix_scan_c2(
         for dst_idx, eid in round_recvs:
             recv_edges_at[dst_idx].append(eid)
 
+    graph_meta: list[tuple[str, Any]] = [("rounds", num_rounds), ("operand_order", op_order)]
+    if is_matrix_wy and wy_rank is not None:
+        graph_meta.append(("wy_rank", int(wy_rank)))
     return TileTransferGraph(
         graph_id=f"{collective_id}_{direction}_{gain_mode}_p{p}",
         edges=tuple(edges),
         participants=parts,
         alg_class=ALG_C2_INTERVAL,
-        monoid_kind="c2_affine_scan",
+        monoid_kind=edge_monoid_kind,
         scan_direction=direction,
         scan_gain_mode=gain_mode,
-        metadata=(("rounds", num_rounds), ("operand_order", op_order)),
+        metadata=tuple(graph_meta),
     )
 
 
@@ -1225,9 +1287,11 @@ def adjoint_tile_transfer_edge(
         )
         return (dq_edge, dkv_edge)
 
-    if mk in _C2_AFFINE_SCAN_MONOIDS or edge.alg_class == ALG_C2_INTERVAL:
+    if mk in _C2_SCAN_MONOIDS or edge.alg_class == ALG_C2_INTERVAL:
         new_dir = "reverse" if edge.scan_direction == "forward" else "forward"
         new_order = "local_left" if edge.operand_order == "peer_left" else "peer_left"
+        is_mat = mk in _C2_MATRIX_SCAN_MONOIDS or edge.scan_gain_mode == "matrix_wy"
+        new_trans = (not edge.transition_transpose) if is_mat else edge.transition_transpose
         return replace(
             edge,
             src=edge.dst,
@@ -1242,6 +1306,7 @@ def adjoint_tile_transfer_edge(
             operand_order=new_order,
             scan_gain_mode=edge.scan_gain_mode,
             is_block_scalar_gain=edge.is_block_scalar_gain,
+            transition_transpose=new_trans,
         )
 
     return replace(
@@ -1313,7 +1378,7 @@ def adjoint_tile_transfer_graph(graph: TileTransferGraph) -> TileTransferGraph:
         new_monoid = "c0_add"
         new_alg = ALG_C0_COMM
         new_dir = graph.scan_direction
-    elif graph.alg_class == ALG_C2_INTERVAL or graph.monoid_kind.lower() in _C2_AFFINE_SCAN_MONOIDS:
+    elif graph.alg_class == ALG_C2_INTERVAL or graph.monoid_kind.lower() in _C2_SCAN_MONOIDS:
         new_monoid = graph.monoid_kind
         new_alg = ALG_C2_INTERVAL
         new_dir = "reverse" if graph.scan_direction == "forward" else "forward"
@@ -3169,6 +3234,113 @@ def lift_affine_scan_to_tile_ir(
     )
 
 
+def lift_matrix_scan_to_tile_ir(
+    batch: int,
+    seq_len: int,
+    d_k: int,
+    d_v: int,
+    *,
+    wy_rank: int | None = None,
+    direction: str = "forward",
+    atom: TensorAtom = TensorAtom.BF16,
+    fp_contract: FpContract = FpContract.FMA_FUSED,
+    name: str | None = None,
+) -> TileMonoidProgram:
+    """Lift a matrix-valued / Compact-WY recurrence (GDN / DeltaNet / KDA / RWKV-7 / TTT-Linear)
+    into a typed ``TileMonoidProgram`` (``ALG_C2_INTERVAL``, ``RED_MATRIX_SCAN_F32``).
+
+    Models chunk-level transitions ``S_t = A_t @ S_{t-1} + B_t`` (or Compact-WY
+    ``A = alpha_prod * I - W @ Y^T``) with an explicit ``ContractNode`` for the
+    matrix transition contraction so ``compile_tile_monoid_program`` elaborates native
+    MMA tile plans cleanly across both ``RTX_5090_NODE`` and ``M5_MAX_NODE``.
+    """
+    if direction not in ("forward", "reverse"):
+        raise ValueError(f"direction must be 'forward' or 'reverse', got {direction!r}")
+    B = max(1, int(batch))
+    L = max(1, int(seq_len))
+    Dk = max(1, int(d_k))
+    Dv = max(1, int(d_v))
+    rk = int(wy_rank) if (wy_rank is not None and int(wy_rank) > 0) else None
+    k_inner = rk if rk is not None else Dk
+
+    lhs_dom = MixedTensorDomain.uniform(k_inner, atom)
+    rhs_dom = MixedTensorDomain.uniform(Dv, atom)
+    out_dom = MixedTensorDomain.uniform(Dv, atom)
+
+    if rk is not None:
+        tW = TensorType("WY_W", (B, Dk, rk), lhs_dom, _row_major_layout((B, Dk, rk), atom))
+        tY = TensorType("WY_Y", (B, Dk, rk), lhs_dom, _row_major_layout((B, Dk, rk), atom))
+        tS = TensorType("S_state", (B, rk, Dv), rhs_dom, _row_major_layout((B, rk, Dv), atom))
+        tOut = TensorType("S_out", (B, Dk, Dv), out_dom, _row_major_layout((B, Dk, Dv), atom))
+        inputs: tuple[TensorType, ...] = (tW, tS, tY)
+        c_node = ContractNode("wy_state_contract", tW, tS, m=Dk, n=Dv, k=rk, fp_contract=fp_contract)
+    else:
+        tA = TensorType("A_transition", (B, Dk, Dk), lhs_dom, _row_major_layout((B, Dk, Dk), atom))
+        tS = TensorType("S_state", (B, Dk, Dv), rhs_dom, _row_major_layout((B, Dk, Dv), atom))
+        tOut = TensorType("S_out", (B, Dk, Dv), out_dom, _row_major_layout((B, Dk, Dv), atom))
+        inputs = (tA, tS)
+        c_node = ContractNode("matrix_state_contract", tA, tS, m=Dk, n=Dv, k=Dk, fp_contract=fp_contract)
+
+    step = MapCoordNode(
+        name="matrix_scan_step",
+        src_name=c_node.name,
+        coord_vars=("t_idx", "dk_idx", "dv_idx"),
+        expr_kind="matrix_scan_step",
+        params=(
+            ("direction", direction),
+            ("is_block_scalar_gain", False),
+            ("gain_mode", "matrix_wy"),
+            ("wy_rank", rk or 0),
+            ("transition_transpose", direction == "reverse"),
+        ),
+        guard=AffineGuard.bounds(L),
+        fp_contract=fp_contract,
+    )
+    mon = matrix_scan_monoid(Dk, Dv, wy_rank=rk)
+    fold = MonoidFoldNode(
+        name="matrix_scan_fold",
+        axis="t_blk",
+        domain_extent=L,
+        tile_size=min(64, max(1, rk or L)),
+        monoid=mon,
+        body=(c_node, step),
+    )
+    ep = EpilogueNode(
+        name="matrix_scan_readout",
+        inputs=mon.carrier_names,
+        expr_kind="scan_readout",
+        params=(
+            ("direction", direction),
+            ("is_block_scalar_gain", False),
+            ("wy_rank", rk or 0),
+            ("transition_transpose", direction == "reverse"),
+        ),
+        out_type=tOut,
+    )
+    tag = f"wy{rk}" if rk is not None else "full"
+    return TileMonoidProgram(
+        name=name or f"matrix_scan_b{B}_l{L}_dk{Dk}_dv{Dv}_{tag}",
+        kind="matrix_scan",
+        batch=B,
+        m=Dk,
+        n=Dv,
+        k=k_inner,
+        inputs=inputs,
+        fold=fold,
+        epilogue=ep,
+        metadata=(
+            ("D_k", Dk),
+            ("D_v", Dv),
+            ("seq_len", L),
+            ("wy_rank", rk or 0),
+            ("is_block_scalar_gain", False),
+            ("scan_gain_mode", "matrix_wy"),
+            ("scan_direction", direction),
+            ("transition_transpose", direction == "reverse"),
+        ),
+    )
+
+
 def lift_welford_to_tile_ir(
     batch: int,
     m: int,
@@ -3997,6 +4169,9 @@ def pass_schedule_async_collectives(
         monoid_kind, aux_bpr = "online_lse", 8
     elif int(spec.alg_op.op) == RED_ONLINE_SOFTMAX_F32 or alg_class == ALG_C1_LIFTED:
         monoid_kind, aux_bpr = "online_softmax", 8
+    elif int(spec.alg_op.op) == RED_MATRIX_SCAN_F32:
+        monoid_kind = "c2_matrix_scan"
+        aux_bpr = int(mon.aux_bytes_per_row) if mon.combine_kind == "matrix_scan" else row_elems * row_elems * 4
     elif alg_class == ALG_C2_INTERVAL or int(spec.alg_op.op) == RED_AFFINE_SCAN_F32:
         monoid_kind = "affine_scan"
         aux_bpr = 4 if mon.is_block_scalar_gain else row_elems * 4
@@ -4142,6 +4317,8 @@ def _flip_direction_params(params: tuple[tuple[str, Any], ...]) -> tuple[tuple[s
     for k, v in params:
         if k in ("direction", "scan_direction") and v in ("forward", "reverse"):
             out.append((k, "reverse" if v == "forward" else "forward"))
+        elif k == "transition_transpose" and isinstance(v, bool):
+            out.append((k, not v))
         else:
             out.append((k, v))
     return tuple(out)
@@ -4150,15 +4327,15 @@ def _flip_direction_params(params: tuple[tuple[str, Any], ...]) -> tuple[tuple[s
 def adjoint_tile_monoid_program(prog: TileMonoidProgram) -> TileMonoidProgram:
     """First-class adjoint functor on a ``TileMonoidProgram``.
 
-    - ``C2_AFFINE_SCAN``: flips ``scan_direction`` (``"forward" <-> "reverse"``) across
-      fold body, epilogue, and metadata while preserving ``is_block_scalar_gain`` /
-      ``scan_gain_mode`` (exact involution ``adjoint(adjoint(p)) == p``).
+    - ``C2_AFFINE_SCAN`` / ``C2_MATRIX_SCAN``: flips ``scan_direction`` (``"forward" <-> "reverse"``)
+      and ``transition_transpose`` across fold body, epilogue, and metadata while preserving
+      ``is_block_scalar_gain`` / ``scan_gain_mode`` (exact involution ``adjoint(adjoint(p)) == p``).
     - ``C1_ONLINE_SOFTMAX``: maps forward ``C1`` fold & collective into ``C0_ADD``
       backward ``dQ`` / ``dK, dV`` accumulation.
     - ``C0_COMM`` linear sum programs: self-adjoint involution (``adjoint(adjoint(p)) == p``).
     """
     mon = prog.monoid
-    if mon.alg_class == ALG_C2_INTERVAL or mon.combine_kind == "affine_scan":
+    if mon.alg_class == ALG_C2_INTERVAL or mon.combine_kind in ("affine_scan", "matrix_scan"):
         new_body = tuple(
             replace(node, params=_flip_direction_params(node.params))
             if isinstance(node, MapCoordNode)

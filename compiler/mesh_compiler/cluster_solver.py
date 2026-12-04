@@ -10,8 +10,28 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass, replace
 from itertools import product
+from typing import TYPE_CHECKING, Mapping
 
+from .algebra import (
+    ALG_C0_COMM,
+    ALG_C1_LIFTED,
+    ALG_NONE,
+    RED_NONE,
+    RED_ONLINE_SOFTMAX_F32,
+    RED_SUM_F32,
+)
 from .bisim_rewrites import run_weak_bisim_rewrites
+from .codec_algebra import (
+    ATOM_FP8_E4M3,
+    ATOM_INT4,
+    ATOM_INT6,
+    ATOM_INT8,
+    ATOM_WIRE_BF16,
+    RAD_FWHT64_BASIS,
+    CodecExpr,
+    OrthoWrap,
+    WireCodecExpr,
+)
 from .codec_registry import (
     CODEC_DEFINITIONS,
     STORAGE_CODEC_STRUCTURES,
@@ -33,7 +53,9 @@ from .hardware_model import (
 )
 from .numerics_ir import IRNode, MeshIRGraph, build_node_kernel_specs
 from .placement_ir import (
+    AdjointCollectiveDecomposition,
     CollectiveKind,
+    CollectivePlan,
     DeviceMesh,
     OpAlgebraicKind,
     PlacementSpec,
@@ -42,7 +64,9 @@ from .placement_ir import (
     TensorType,
     TypedIRNode,
     TypedLayerGraph,
+    adjoint_collective_plan,
 )
+from .tile_monoid_ir import TileTransferGraph, pass_schedule_prefix_scan_c2
 from .vram_capacity import (
     ModelWeightSpec,
     TenancyConfig,
@@ -52,6 +76,9 @@ from .vram_capacity import (
     ipc_peer_workspace,
     kv_slot_bytes_per_head,
 )
+
+if TYPE_CHECKING:
+    from .graph_solver import AdjointSchedulePlan, EGraphOptimizedCommPlan
 
 
 @dataclass(frozen=True)
@@ -1259,4 +1286,312 @@ def solve_heterogeneous_cluster_plan(
         subgroup_plans=sub_plans,
         global_cut_plan=global_plan,
         step_time_us=round(step_us, 3),
+    )
+
+
+# ============================================================================
+# Paired Forward + Automatically Derived Adjoint Backward Cluster Plan
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class ClusterFwdBwdPlan:
+    """Paired forward + automatically derived adjoint backward cluster execution plan.
+
+    Composes:
+      - Forward ``ClusterPlan`` (VRAM & quality-budget certified),
+      - TP ``AllGather <-> ReduceScatter`` adjoint collective schedules,
+      - CP ``C1_ONLINE_SOFTMAX -> (C0_ADD dQ, RS dK/dV)`` VJP decomposition,
+      - Recurrent / SSM ``C2`` associative prefix scan forward + reverse adjoint,
+      - E-graph ``FabricCodecCostModel`` wire-codec optimization for fwd & bwd.
+    """
+
+    mesh: DeviceMesh
+    forward_plan: ClusterPlan
+    tp_fwd_plan: CollectivePlan
+    tp_bwd_plan: CollectivePlan
+    cp_fwd_plan: CollectivePlan | None
+    cp_bwd_plan: CollectivePlan | None
+    cp_decompositions: tuple[AdjointCollectiveDecomposition, ...]
+    ssm_scan_fwd: TileTransferGraph | None
+    ssm_scan_bwd: TileTransferGraph | None
+    sliding_adjoint: AdjointSchedulePlan
+    global_adjoint: AdjointSchedulePlan
+    egraph_fwd_comm: EGraphOptimizedCommPlan
+    egraph_bwd_comm: EGraphOptimizedCommPlan
+    selected_fwd_wire_codec: str
+    selected_bwd_wire_codec: str
+    fwd_step_ms: float
+    bwd_step_ms: float
+    total_step_ms: float
+    witnesses: tuple[EquivalenceWitness, ...]
+
+
+def _default_wire_codec_exprs(mesh: DeviceMesh) -> dict[str, CodecExpr]:
+    """Construct canonical Lyapunov-checked wire ``CodecExpr`` candidates for ``mesh``."""
+    ref_ax = mesh.axes[0] if mesh.axes else None
+    link_gbs = float(ref_ax.bw_gBps) if ref_ax is not None else 29.5
+    lat_us = float(ref_ax.latency_us) if ref_ax is not None else 1.5
+    return {
+        "bf16": WireCodecExpr(
+            payload=ATOM_WIRE_BF16, link_gbs=link_gbs, latency_us=lat_us
+        ),
+        "had_int8": WireCodecExpr(
+            payload=OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8),
+            link_gbs=link_gbs,
+            latency_us=lat_us,
+        ),
+        "had_int6": WireCodecExpr(
+            payload=OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6),
+            link_gbs=link_gbs,
+            latency_us=lat_us,
+        ),
+        "had_int4": WireCodecExpr(
+            payload=OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4),
+            link_gbs=link_gbs,
+            latency_us=lat_us,
+        ),
+        "fp8": WireCodecExpr(
+            payload=ATOM_FP8_E4M3, link_gbs=link_gbs, latency_us=lat_us
+        ),
+    }
+
+
+def solve_cluster_fwd_bwd_plan(
+    model: ModelWeightSpec,
+    mesh: DeviceMesh,
+    regimes: tuple[WorkloadRegime, ...],
+    *,
+    quality_contract: QualityBudgetContract | None = None,
+    capabilities: RuntimeCapabilityMatrix | None = None,
+    assignments: tuple[AxisAssignment, ...] | None = None,
+    fwd_plan: ClusterPlan | None = None,
+    tp_axes: tuple[str, ...] | None = None,
+    cp_axes: tuple[str, ...] | None = None,
+    include_cp: bool = True,
+    include_ssm_scan: bool = True,
+    ssm_d_state: int = 64,
+    ssm_gain_mode: str = "scalar",
+    codec_exprs: Mapping[str, CodecExpr] | None = None,
+    max_kl_budget: float | None = None,
+    require_lyapunov_stable: bool = True,
+) -> ClusterFwdBwdPlan:
+    """Solve a paired forward + automatically derived adjoint backward cluster plan.
+
+    Preserves 100% backwards compatibility with ``solve_cluster_plans`` while
+    composing TP ``AllGather <-> ReduceScatter``, CP ``C1_ONLINE_SOFTMAX ->
+    (C0_ADD dQ, RS dK/dV)``, recurrent/SSM ``pass_schedule_prefix_scan_c2``
+    forward + reverse adjoint, and E-graph ``FabricCodecCostModel`` wire-codec
+    optimization.
+    """
+    from .graph_solver import derive_adjoint_schedule, optimize_comm_plan_with_egraph
+
+    if not regimes:
+        raise ValueError("regimes must be non-empty")
+    q_contract = quality_contract or QualityBudgetContract()
+    eff_kl = q_contract.max_total_kl if max_kl_budget is None else float(max_kl_budget)
+
+    if fwd_plan is None:
+        plans = solve_cluster_plans(
+            model,
+            mesh,
+            regimes,
+            quality_contract=q_contract,
+            capabilities=capabilities,
+            assignments=assignments,
+        )
+        forward_plan = plans[0]
+    else:
+        forward_plan = fwd_plan
+
+    reg0 = regimes[0]
+    bs_rep = max(
+        1,
+        (reg0.batch_seqs + forward_plan.tenancy.dp_size - 1)
+        // max(1, forward_plan.tenancy.dp_size),
+    )
+    m_tokens = max(1, bs_rep * reg0.query_tokens_per_seq)
+    logical_bytes = float(max(4096, m_tokens * model.hidden_size * 2))
+
+    # 1. Derive adjoint schedules for sliding and global layer edge morphisms.
+    sw_ops = tuple(
+        m
+        for _, _, ms in forward_plan.sliding_edges
+        for m in ms
+        if m.kind != CollectiveKind.LOCAL_SLICE
+    )
+    gl_ops = tuple(
+        m
+        for _, _, ms in forward_plan.global_edges
+        for m in ms
+        if m.kind != CollectiveKind.LOCAL_SLICE
+    )
+    sliding_adj = derive_adjoint_schedule(
+        CollectivePlan(f"{forward_plan.label}_sliding", sw_ops),
+        mesh=mesh,
+        logical_bytes=logical_bytes,
+    )
+    global_adj = derive_adjoint_schedule(
+        CollectivePlan(f"{forward_plan.label}_global", gl_ops),
+        mesh=mesh,
+        logical_bytes=logical_bytes,
+    )
+
+    # 2. TP AllGather <-> ReduceScatter paired forward/adjoint collective plan.
+    active_axes = tuple(ax.name for ax in mesh.axes if ax.size > 1)
+    if tp_axes is not None:
+        eff_tp = tp_axes
+    elif forward_plan.assignment.tp_axes:
+        eff_tp = forward_plan.assignment.tp_axes
+    else:
+        # Use tightest communication axis (last axis in hierarchical meshes) for TP.
+        eff_tp = (active_axes[-1],) if active_axes else ()
+
+    if eff_tp and mesh.group_size(eff_tp) > 1:
+        tp_fwd_plan = CollectivePlan(
+            name=f"{model.model_id}_tp_fwd",
+            ops=(
+                ReshardMorphism(
+                    kind=CollectiveKind.ALL_GATHER,
+                    axes=eff_tp,
+                    dim=-1,
+                    alg_class=ALG_NONE,
+                    wire_codec=forward_plan.wire_codec,
+                    red_op=RED_NONE,
+                ),
+                ReshardMorphism(
+                    kind=CollectiveKind.REDUCE_SCATTER,
+                    axes=eff_tp,
+                    dim=0,
+                    alg_class=ALG_C0_COMM,
+                    wire_codec=forward_plan.wire_codec,
+                    red_op=RED_SUM_F32,
+                ),
+            ),
+        )
+        tp_bwd_plan = adjoint_collective_plan(tp_fwd_plan)
+    else:
+        tp_fwd_plan = CollectivePlan(name=f"{model.model_id}_tp_none", ops=())
+        tp_bwd_plan = CollectivePlan(name=f"{model.model_id}_tp_none", ops=())
+
+    # 3. CP C1_ONLINE_SOFTMAX -> (ALL_REDUCE C0_SUM dQ, REDUCE_SCATTER C0_SUM dK/dV).
+    if cp_axes is not None:
+        eff_cp = cp_axes
+    elif forward_plan.assignment.cp_axes:
+        eff_cp = forward_plan.assignment.cp_axes
+    elif include_cp and active_axes:
+        eff_cp = active_axes
+    else:
+        eff_cp = ()
+
+    cp_fwd_plan: CollectivePlan | None = None
+    cp_bwd_plan: CollectivePlan | None = None
+    cp_decompositions: tuple[AdjointCollectiveDecomposition, ...] = ()
+    if include_cp and eff_cp and mesh.group_size(eff_cp) > 1:
+        cp_fwd_plan = CollectivePlan(
+            name=f"{model.model_id}_cp_c1_fwd",
+            ops=(
+                ReshardMorphism(
+                    kind=CollectiveKind.HIER_SOFTMAX_REDUCE,
+                    axes=eff_cp,
+                    dim=1,
+                    alg_class=ALG_C1_LIFTED,
+                    wire_codec=forward_plan.wire_codec,
+                    red_op=RED_ONLINE_SOFTMAX_F32,
+                ),
+            ),
+        )
+        cp_adj = derive_adjoint_schedule(
+            cp_fwd_plan, mesh=mesh, logical_bytes=logical_bytes
+        )
+        cp_bwd_plan = cp_adj.backward_collective_plans[0]
+        cp_decompositions = cp_adj.decompositions
+
+    # 4. Recurrent / SSM C2 associative affine prefix scan (forward + reverse adjoint).
+    ssm_scan_fwd: TileTransferGraph | None = None
+    ssm_scan_bwd: TileTransferGraph | None = None
+    if include_ssm_scan and int(ssm_d_state) > 0:
+        ssm_scan_fwd = pass_schedule_prefix_scan_c2(
+            ranks=mesh.world_size,
+            num_rows=m_tokens,
+            row_elems=int(ssm_d_state),
+            direction="forward",
+            gain_mode=ssm_gain_mode,
+            fabric=mesh.interconnect_fabric,
+            collective_id=f"{model.model_id}_ssm_c2",
+        )
+        ssm_adj = derive_adjoint_schedule(ssm_scan_fwd)
+        ssm_scan_bwd = ssm_adj.backward_tile_graphs[0]
+
+    # 5. E-graph FabricCodecCostModel wire-codec optimization for fwd & bwd collectives.
+    eff_codecs = (
+        dict(codec_exprs)
+        if codec_exprs is not None
+        else _default_wire_codec_exprs(mesh)
+    )
+    fwd_comm_ops: tuple[ReshardMorphism, ...] = (
+        *tp_fwd_plan.ops,
+        *(cp_fwd_plan.ops if cp_fwd_plan is not None else ()),
+    )
+    bwd_comm_ops: tuple[ReshardMorphism, ...] = (
+        *tp_bwd_plan.ops,
+        *(cp_bwd_plan.ops if cp_bwd_plan is not None else ()),
+    )
+    egraph_fwd = optimize_comm_plan_with_egraph(
+        fwd_comm_ops,
+        mesh,
+        eff_codecs,
+        logical_bytes=logical_bytes,
+        max_kl_budget=eff_kl,
+        require_lyapunov_stable=require_lyapunov_stable,
+    )
+    egraph_bwd = optimize_comm_plan_with_egraph(
+        bwd_comm_ops,
+        mesh,
+        eff_codecs,
+        logical_bytes=logical_bytes,
+        max_kl_budget=eff_kl,
+        require_lyapunov_stable=require_lyapunov_stable,
+    )
+
+    m0 = forward_plan.metric(reg0.name)
+    fwd_step_ms = float(m0.step_ms)
+    n_layers = max(1, model.num_sliding_layers + model.num_global_layers)
+    bwd_comm_ms = max(
+        float(m0.comm_ms),
+        (n_layers * egraph_bwd.extracted_cost_us) / 1000.0,
+    )
+    bwd_step_ms = round(
+        2.0 * float(m0.compute_ms)
+        + 1.5 * float(m0.kv_attn_ms)
+        + bwd_comm_ms
+        + float(m0.lm_head_ms),
+        4,
+    )
+    all_witnesses = (
+        *forward_plan.witnesses,
+        *egraph_fwd.witnesses,
+        *egraph_bwd.witnesses,
+    )
+
+    return ClusterFwdBwdPlan(
+        mesh=mesh,
+        forward_plan=forward_plan,
+        tp_fwd_plan=tp_fwd_plan,
+        tp_bwd_plan=tp_bwd_plan,
+        cp_fwd_plan=cp_fwd_plan,
+        cp_bwd_plan=cp_bwd_plan,
+        cp_decompositions=cp_decompositions,
+        ssm_scan_fwd=ssm_scan_fwd,
+        ssm_scan_bwd=ssm_scan_bwd,
+        sliding_adjoint=sliding_adj,
+        global_adjoint=global_adj,
+        egraph_fwd_comm=egraph_fwd,
+        egraph_bwd_comm=egraph_bwd,
+        selected_fwd_wire_codec=egraph_fwd.selected_codec,
+        selected_bwd_wire_codec=egraph_bwd.selected_codec,
+        fwd_step_ms=round(fwd_step_ms, 4),
+        bwd_step_ms=bwd_step_ms,
+        total_step_ms=round(fwd_step_ms + bwd_step_ms, 4),
+        witnesses=all_witnesses,
     )

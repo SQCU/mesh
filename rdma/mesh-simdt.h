@@ -6,13 +6,12 @@
 #include <cstdint>
 #include <string>
 
+#include "mesh-fwht-traits.h"
+
 namespace mesh_simdt {
 
 inline std::string build_simdt_msl() {
-  return std::string(R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-
+  return std::string(kMeshFwhtCoreMSL) + R"MSL(
 #define UNROLL_ALL _Pragma("clang loop unroll(full)")
 
 inline float safe_tanh(float x) {
@@ -337,28 +336,152 @@ inline float simdt_philox_u01(ulong seed, ulong counter, ulong idx, ulong salt) 
   }
 }
 
-// ---- 3. MG_OP_MP_NORM (1 simdgroup = 32 threads per row, 4 rows per TG, ZERO TG barriers!) ----
-inline float simdt_rad_sign64(uint idx) {
-  constexpr ulong MASK = 0x965a3c69a5c3695aul;
-  return ((MASK >> (idx & 63u)) & 1ul) ? 1.0f : -1.0f;
+// ---- 3-5. MG_OP_MP_NORM, MG_OP_MP_LERP, MG_OP_MP_SWIGLU (BF16 + fused Rademacher-FWHT-64 INT8 via traits) ----
+inline float simdt_mp_lerp_elem(
+    float av, float bv_raw, bool norm_b, float inv_b, float t, float lerp_inv) {
+  const float bv = norm_b ? float(bfloat(bv_raw * inv_b)) : bv_raw;
+  return float(bfloat(((1.0f - t) * av + t * bv) * lerp_inv));
 }
 
-inline void simdt_fwht64_pair(thread float& a, thread float& b, uint lane) {
-  float s = a + b, d = a - b;
-  a = s; b = d;
-  #pragma unroll
-  for (uint mask = 1u; mask <= 16u; mask <<= 1u) {
-    float oa = simd_shuffle_xor(a, ushort(mask));
-    float ob = simd_shuffle_xor(b, ushort(mask));
-    bool hi = (lane & mask) != 0u;
-    a = hi ? (oa - a) : (a + oa);
-    b = hi ? (ob - b) : (b + ob);
+inline void simdt_zero_i8_row_sg(
+    device int8_t* out_q, device float* out_s, uint row, uint D, uint lane) {
+  const uint n_blk = D >> 6u;
+  device char2* q2 = reinterpret_cast<device char2*>(out_q + ulong(row) * ulong(D));
+  if (lane == 0u) out_s[row] = 0.0f;
+  for (uint blk = 0u; blk < n_blk; blk++) q2[blk * 32u + lane] = char2(0, 0);
+}
+
+struct SimdtRowBf16Trait {
+  float reg[8];
+  uint n_el;
+
+  inline float load_ss(const device bfloat* src, uint D, uint lane) {
+    n_el = min(8u, (D + 31u) / 32u);
+    float ss = 0.0f;
+    for (uint i = 0u; i < n_el; i++) {
+      const uint c = lane + i * 32u;
+      const float v = (c < D) ? float(src[c]) : 0.0f;
+      reg[i] = v;
+      ss += v * v;
+    }
+    return ss;
   }
-  a *= 0.125f;
-  b *= 0.125f;
+
+  inline float lerp_ss(const device bfloat* ar, uint D, uint lane,
+                       bool norm_b, float inv_b, float t, float lerp_inv) {
+    float sso = 0.0f;
+    for (uint i = 0u; i < n_el; i++) {
+      const uint c = lane + i * 32u;
+      if (c < D) {
+        const float hv = simdt_mp_lerp_elem(float(ar[c]), reg[i], norm_b, inv_b, t, lerp_inv);
+        reg[i] = hv;
+        sso += hv * hv;
+      }
+    }
+    return sso;
+  }
+
+  inline void store(float scale, device bfloat* yr, device int8_t*, device float*,
+                    uint, uint D, uint lane) {
+    for (uint i = 0u; i < n_el; i++) {
+      const uint c = lane + i * 32u;
+      if (c < D) yr[c] = bfloat(reg[i] * scale);
+    }
+  }
+};
+
+struct SimdtRowI8Trait {
+  float ra[8];
+  float rb[8];
+  uint n_blk;
+
+  inline float load_ss(const device bfloat* src, uint D, uint lane) {
+    n_blk = D >> 6u;
+    float ss = 0.0f;
+    for (uint blk = 0u; blk < n_blk; blk++) {
+      const uint c0 = blk * 64u + lane * 2u;
+      const float a = float(src[c0]);
+      const float b = float(src[c0 + 1u]);
+      ra[blk] = a; rb[blk] = b;
+      ss += a * a + b * b;
+    }
+    return ss;
+  }
+
+  inline float lerp_ss(const device bfloat* ar, uint D, uint lane,
+                       bool norm_b, float inv_b, float t, float lerp_inv) {
+    float sso = 0.0f;
+    for (uint blk = 0u; blk < n_blk; blk++) {
+      const uint c0 = blk * 64u + lane * 2u;
+      const float ha = simdt_mp_lerp_elem(float(ar[c0]), ra[blk], norm_b, inv_b, t, lerp_inv);
+      const float hb = simdt_mp_lerp_elem(float(ar[c0 + 1u]), rb[blk], norm_b, inv_b, t, lerp_inv);
+      ra[blk] = ha; rb[blk] = hb;
+      sso += ha * ha + hb * hb;
+    }
+    return sso;
+  }
+
+  inline void store(float scale, device bfloat* yr, device int8_t* out_q, device float* out_s,
+                    uint row, uint D, uint lane) {
+    float lmax = 0.0f;
+    for (uint blk = 0u; blk < n_blk; blk++) {
+      const uint c0 = blk * 64u + lane * 2u;
+      float a = float(bfloat(ra[blk] * scale));
+      float b = float(bfloat(rb[blk] * scale));
+      yr[c0] = bfloat(a);
+      yr[c0 + 1u] = bfloat(b);
+      fwht64_rad_simd_pair(a, b, lane);
+      ra[blk] = a; rb[blk] = b;
+      lmax = max(lmax, max(fabs(a), fabs(b)));
+    }
+    const float amax = max(simd_max(lmax), 1e-8f);
+    const float inv_s = 127.0f / amax;
+    if (lane == 0u) out_s[row] = amax / 127.0f;
+    device char2* q2 = reinterpret_cast<device char2*>(out_q + ulong(row) * ulong(D));
+    for (uint blk = 0u; blk < n_blk; blk++) {
+      q2[blk * 32u + lane] = char2(
+          char(clamp(int(rint(ra[blk] * inv_s)), -127, 127)),
+          char(clamp(int(rint(rb[blk] * inv_s)), -127, 127)));
+    }
+  }
+};
+
+struct SimdtSwigluEvalTrait {
+  static inline float eval(float g, float up, float inv_sc) {
+    const float ms = float(bfloat((g / (1.0f + exp(-g))) * inv_sc));
+    return float(bfloat(ms * up));
+  }
+};
+
+template <typename RowTrait>
+inline void simdt_mp_norm_exec(
+    const device bfloat* x, device bfloat* out_bf, device int8_t* out_q, device float* out_s,
+    uint row, uint D, float eps_in, uint lane) {
+  RowTrait st;
+  const float ss = st.load_ss(x + ulong(row) * D, D, lane);
+  const float inv = rsqrt(simd_sum(ss) / float(D) + max(eps_in, 1e-4f));
+  st.store(inv, out_bf + ulong(row) * D, out_q, out_s, row, D, lane);
 }
 
-[[kernel]] void mg_mp_norm(
+template <typename RowTrait>
+inline void simdt_mp_lerp_exec(
+    const device bfloat* a_in, const device bfloat* b_in, const device float* scalars,
+    device bfloat* out_bf, device int8_t* out_q, device float* out_s,
+    uint row, uint D, uint sc_idx, bool norm_b, float eps_n_in, float eps_l_in, uint lane) {
+  const float eps_n = max(eps_n_in, 1e-4f);
+  const float eps_l = max(eps_l_in, 1e-4f);
+  const float t = clamp(scalars[sc_idx], 0.0f, 1.0f);
+  const float lerp_inv = rsqrt((1.0f - t) * (1.0f - t) + t * t + eps_l);
+  RowTrait st;
+  const float ssb = st.load_ss(b_in + ulong(row) * D, D, lane);
+  const float inv_b = norm_b ? rsqrt(simd_sum(ssb) / float(D) + eps_n) : 1.0f;
+  const float sso = st.lerp_ss(a_in + ulong(row) * D, D, lane, norm_b, inv_b, t, lerp_inv);
+  const float inv_o = rsqrt(simd_sum(sso) / float(D) + eps_n);
+  st.store(inv_o, out_bf + ulong(row) * D, out_q, out_s, row, D, lane);
+}
+
+template <typename RowTrait>
+[[kernel]] void mg_mp_norm_t(
     const device bfloat* x [[buffer(0)]],
     device bfloat* out [[buffer(1)]],
     constant uint* u [[buffer(2)]],  // [rows, D]
@@ -369,27 +492,11 @@ inline void simdt_fwht64_pair(thread float& a, thread float& b, uint lane) {
   const uint rows = u[0], D = u[1];
   const uint row = tgp * 4u + sg;
   if (row >= rows) return;
-  const float eps = max(f[0], 1e-4f);
-  const device bfloat* xr = x + ulong(row) * D;
-  device bfloat* yr = out + ulong(row) * D;
-  float reg[8];
-  const uint n_el = min(8u, (D + 31u) / 32u);
-  float ss = 0.0f;
-  for (uint i = 0; i < n_el; i++) {
-    const uint c = lane + i * 32u;
-    float v = (c < D) ? float(xr[c]) : 0.0f;
-    reg[i] = v;
-    ss += v * v;
-  }
-  const float inv = rsqrt(simd_sum(ss) / float(D) + eps);
-  for (uint i = 0; i < n_el; i++) {
-    const uint c = lane + i * 32u;
-    if (c < D) yr[c] = bfloat(reg[i] * inv);
-  }
+  simdt_mp_norm_exec<RowTrait>(x, out, nullptr, nullptr, row, D, f[0], lane);
 }
 
-// Fused mp_norm + Rademacher-FWHT-64 + per-row dynamic int8_t pack (D <= 512, D%64==0, ZERO extra DRAM reads!)
-[[kernel]] void mg_mp_norm_i8(
+template <typename RowTrait>
+[[kernel]] void mg_mp_norm_t(
     const device bfloat* x [[buffer(0)]],
     device bfloat* out_bf [[buffer(1)]],
     device int8_t* out_q [[buffer(2)]],
@@ -402,51 +509,15 @@ inline void simdt_fwht64_pair(thread float& a, thread float& b, uint lane) {
   const uint rows = u[0], D = u[1], rows_pad = max(u[0], u[2]);
   const uint row = tgp * 4u + sg;
   if (row >= rows_pad) return;
-  const uint n_blk = D >> 6u;
-  device char2* q2 = reinterpret_cast<device char2*>(out_q + ulong(row) * ulong(D));
   if (row >= rows) {
-    if (lane == 0u) out_s[row] = 0.0f;
-    for (uint blk = 0u; blk < n_blk; blk++) q2[blk * 32u + lane] = char2(0, 0);
+    simdt_zero_i8_row_sg(out_q, out_s, row, D, lane);
     return;
   }
-  const float eps = max(f[0], 1e-4f);
-  const device bfloat* xr = x + ulong(row) * D;
-  device bfloat* yr = out_bf + ulong(row) * D;
-  float ra[8], rb[8];
-  float ss = 0.0f;
-  for (uint blk = 0u; blk < n_blk; blk++) {
-    const uint c0 = blk * 64u + lane * 2u;
-    float a = float(xr[c0]);
-    float b = float(xr[c0 + 1u]);
-    ra[blk] = a; rb[blk] = b;
-    ss += a * a + b * b;
-  }
-  const float inv = rsqrt(simd_sum(ss) / float(D) + eps);
-  float lmax = 0.0f;
-  for (uint blk = 0u; blk < n_blk; blk++) {
-    const uint c0 = blk * 64u + lane * 2u;
-    float a = float(bfloat(ra[blk] * inv));
-    float b = float(bfloat(rb[blk] * inv));
-    yr[c0] = bfloat(a);
-    yr[c0 + 1u] = bfloat(b);
-    a *= simdt_rad_sign64(lane * 2u);
-    b *= simdt_rad_sign64(lane * 2u + 1u);
-    simdt_fwht64_pair(a, b, lane);
-    ra[blk] = a; rb[blk] = b;
-    lmax = max(lmax, max(fabs(a), fabs(b)));
-  }
-  const float amax = max(simd_max(lmax), 1e-8f);
-  const float inv_s = 127.0f / amax;
-  if (lane == 0u) out_s[row] = amax / 127.0f;
-  for (uint blk = 0u; blk < n_blk; blk++) {
-    q2[blk * 32u + lane] = char2(
-        char(clamp(int(rint(ra[blk] * inv_s)), -127, 127)),
-        char(clamp(int(rint(rb[blk] * inv_s)), -127, 127)));
-  }
+  simdt_mp_norm_exec<RowTrait>(x, out_bf, out_q, out_s, row, D, f[0], lane);
 }
 
-// ---- 4. MG_OP_MP_LERP (1 simdgroup = 32 threads per row, 4 rows per TG, ZERO TG barriers!) ----
-[[kernel]] void mg_mp_lerp(
+template <typename RowTrait>
+[[kernel]] void mg_mp_lerp_t(
     const device bfloat* a_in [[buffer(0)]],
     const device bfloat* b_in [[buffer(1)]],
     const device float* scalars [[buffer(2)]],
@@ -459,46 +530,12 @@ inline void simdt_fwht64_pair(thread float& a, thread float& b, uint lane) {
   const uint rows = u[0], D = u[1], sc_idx = u[2], norm_b = u[3];
   const uint row = tgp * 4u + sg;
   if (row >= rows) return;
-  const float eps_n = max(f[0], 1e-4f);
-  const float eps_l = max(f[1], 1e-4f);
-  const float t = clamp(scalars[sc_idx], 0.0f, 1.0f);
-  const float lerp_inv = rsqrt((1.0f - t) * (1.0f - t) + t * t + eps_l);
-
-  const device bfloat* ar = a_in + ulong(row) * D;
-  const device bfloat* br = b_in + ulong(row) * D;
-  device bfloat* yr = out + ulong(row) * D;
-
-  float rb[8];
-  const uint n_el = min(8u, (D + 31u) / 32u);
-  float ssb = 0.0f;
-  for (uint i = 0; i < n_el; i++) {
-    const uint c = lane + i * 32u;
-    float v = (c < D) ? float(br[c]) : 0.0f;
-    rb[i] = v;
-    ssb += v * v;
-  }
-  const float inv_b = norm_b ? rsqrt(simd_sum(ssb) / float(D) + eps_n) : 1.0f;
-
-  float sso = 0.0f;
-  for (uint i = 0; i < n_el; i++) {
-    const uint c = lane + i * 32u;
-    if (c < D) {
-      float av = float(ar[c]);
-      float bv = norm_b ? float(bfloat(rb[i] * inv_b)) : rb[i];
-      float hv = float(bfloat(((1.0f - t) * av + t * bv) * lerp_inv));
-      rb[i] = hv;
-      sso += hv * hv;
-    }
-  }
-  const float inv_o = rsqrt(simd_sum(sso) / float(D) + eps_n);
-  for (uint i = 0; i < n_el; i++) {
-    const uint c = lane + i * 32u;
-    if (c < D) yr[c] = bfloat(rb[i] * inv_o);
-  }
+  simdt_mp_lerp_exec<RowTrait>(
+      a_in, b_in, scalars, out, nullptr, nullptr, row, D, sc_idx, norm_b != 0u, f[0], f[1], lane);
 }
 
-// Fused mp_lerp + Rademacher-FWHT-64 + per-row dynamic int8_t pack (D <= 512, D%64==0, ZERO extra DRAM reads!)
-[[kernel]] void mg_mp_lerp_i8(
+template <typename RowTrait>
+[[kernel]] void mg_mp_lerp_t(
     const device bfloat* a_in [[buffer(0)]],
     const device bfloat* b_in [[buffer(1)]],
     const device float* scalars [[buffer(2)]],
@@ -513,70 +550,16 @@ inline void simdt_fwht64_pair(thread float& a, thread float& b, uint lane) {
   const uint rows = u[0], D = u[1], sc_idx = u[2], norm_b = u[3], rows_pad = max(u[0], u[4]);
   const uint row = tgp * 4u + sg;
   if (row >= rows_pad) return;
-  const uint n_blk = D >> 6u;
-  device char2* q2 = reinterpret_cast<device char2*>(out_q + ulong(row) * ulong(D));
   if (row >= rows) {
-    if (lane == 0u) out_s[row] = 0.0f;
-    for (uint blk = 0u; blk < n_blk; blk++) q2[blk * 32u + lane] = char2(0, 0);
+    simdt_zero_i8_row_sg(out_q, out_s, row, D, lane);
     return;
   }
-  const float eps_n = max(f[0], 1e-4f);
-  const float eps_l = max(f[1], 1e-4f);
-  const float t = clamp(scalars[sc_idx], 0.0f, 1.0f);
-  const float lerp_inv = rsqrt((1.0f - t) * (1.0f - t) + t * t + eps_l);
-
-  const device bfloat* ar = a_in + ulong(row) * D;
-  const device bfloat* br = b_in + ulong(row) * D;
-  device bfloat* yr = out_bf + ulong(row) * D;
-
-  float rba[8], rbb[8];
-  float ssb = 0.0f;
-  for (uint blk = 0u; blk < n_blk; blk++) {
-    const uint c0 = blk * 64u + lane * 2u;
-    float va = float(br[c0]), vb = float(br[c0 + 1u]);
-    rba[blk] = va; rbb[blk] = vb;
-    ssb += va * va + vb * vb;
-  }
-  const float inv_b = norm_b ? rsqrt(simd_sum(ssb) / float(D) + eps_n) : 1.0f;
-
-  float sso = 0.0f;
-  for (uint blk = 0u; blk < n_blk; blk++) {
-    const uint c0 = blk * 64u + lane * 2u;
-    float ba = norm_b ? float(bfloat(rba[blk] * inv_b)) : rba[blk];
-    float bb = norm_b ? float(bfloat(rbb[blk] * inv_b)) : rbb[blk];
-    float ha = float(bfloat(((1.0f - t) * float(ar[c0]) + t * ba) * lerp_inv));
-    float hb = float(bfloat(((1.0f - t) * float(ar[c0 + 1u]) + t * bb) * lerp_inv));
-    rba[blk] = ha; rbb[blk] = hb;
-    sso += ha * ha + hb * hb;
-  }
-  const float inv_o = rsqrt(simd_sum(sso) / float(D) + eps_n);
-
-  float lmax = 0.0f;
-  for (uint blk = 0u; blk < n_blk; blk++) {
-    const uint c0 = blk * 64u + lane * 2u;
-    float ya = float(bfloat(rba[blk] * inv_o));
-    float yb = float(bfloat(rbb[blk] * inv_o));
-    yr[c0] = bfloat(ya);
-    yr[c0 + 1u] = bfloat(yb);
-    ya *= simdt_rad_sign64(lane * 2u);
-    yb *= simdt_rad_sign64(lane * 2u + 1u);
-    simdt_fwht64_pair(ya, yb, lane);
-    rba[blk] = ya; rbb[blk] = yb;
-    lmax = max(lmax, max(fabs(ya), fabs(yb)));
-  }
-  const float amax = max(simd_max(lmax), 1e-8f);
-  const float inv_s = 127.0f / amax;
-  if (lane == 0u) out_s[row] = amax / 127.0f;
-  for (uint blk = 0u; blk < n_blk; blk++) {
-    q2[blk * 32u + lane] = char2(
-        char(clamp(int(rint(rba[blk] * inv_s)), -127, 127)),
-        char(clamp(int(rint(rbb[blk] * inv_s)), -127, 127)));
-  }
+  simdt_mp_lerp_exec<RowTrait>(
+      a_in, b_in, scalars, out_bf, out_q, out_s, row, D, sc_idx, norm_b != 0u, f[0], f[1], lane);
 }
 
-// ---- 5. MG_OP_MP_SWIGLU ----
-// Input: gate_up [rows, 2*H] BF16 (packed [gate(H), up(H)] per row); Output: hid [rows, H] BF16
-[[kernel]] void mg_mp_swiglu(
+template <typename EvalTrait>
+[[kernel]] void mg_mp_swiglu_t(
     const device bfloat* gu [[buffer(0)]],
     device bfloat* hid [[buffer(1)]],
     constant uint* u [[buffer(2)]],  // [rows, H]
@@ -586,15 +569,11 @@ inline void simdt_fwht64_pair(thread float& a, thread float& b, uint lane) {
   const uint col = gid.x, row = gid.y;
   if (row >= rows || col >= H) return;
   const ulong base = ulong(row) * (2ul * H);
-  const float g = float(gu[base + col]);
-  const float up = float(gu[base + H + col]);
-  const float sg = g / (1.0f + exp(-g));
-  const float ms = float(bfloat(sg * f[0]));
-  hid[ulong(row) * H + col] = bfloat(ms * up);
+  hid[ulong(row) * H + col] = bfloat(EvalTrait::eval(float(gu[base + col]), float(gu[base + H + col]), f[0]));
 }
 
-// Fused mp_swiglu + Rademacher-FWHT-64 + per-row dynamic int8_t pack (1 TG = 128 th per row, H <= 1024, ZERO extra DRAM reads!)
-[[kernel]] void mg_mp_swiglu_i8(
+template <typename EvalTrait>
+[[kernel]] void mg_mp_swiglu_t(
     const device bfloat* gu [[buffer(0)]],
     device bfloat* hid_bf [[buffer(1)]],
     device int8_t* hid_q [[buffer(2)]],
@@ -623,17 +602,13 @@ inline void simdt_fwht64_pair(thread float& a, thread float& b, uint lane) {
   uint ri = 0u;
   for (uint blk = sg; blk < n_blk; blk += 4u, ri++) {
     const uint c0 = blk * 64u + lane * 2u;
-    const float g0 = float(gu[gbase + c0]), up0 = float(gu[gbase + H + c0]);
-    const float g1 = float(gu[gbase + c0 + 1u]), up1 = float(gu[gbase + H + c0 + 1u]);
-    float h0 = float(bfloat(float(bfloat((g0 / (1.0f + exp(-g0))) * inv_sc)) * up0));
-    float h1 = float(bfloat(float(bfloat((g1 / (1.0f + exp(-g1))) * inv_sc)) * up1));
+    float h0 = EvalTrait::eval(float(gu[gbase + c0]), float(gu[gbase + H + c0]), inv_sc);
+    float h1 = EvalTrait::eval(float(gu[gbase + c0 + 1u]), float(gu[gbase + H + c0 + 1u]), inv_sc);
     if (write_bf) {
       hrow[c0] = bfloat(h0);
       hrow[c0 + 1u] = bfloat(h1);
     }
-    h0 *= simdt_rad_sign64(lane * 2u);
-    h1 *= simdt_rad_sign64(lane * 2u + 1u);
-    simdt_fwht64_pair(h0, h1, lane);
+    fwht64_rad_simd_pair(h0, h1, lane);
     ra[ri] = h0; rb[ri] = h1;
     lmax = max(lmax, max(fabs(h0), fabs(h1)));
   }
@@ -650,6 +625,20 @@ inline void simdt_fwht64_pair(thread float& a, thread float& b, uint lane) {
         char(clamp(int(rint(rb[ri] * inv_s)), -127, 127)));
   }
 }
+
+template [[host_name("mg_mp_norm")]] [[kernel]] void mg_mp_norm_t<SimdtRowBf16Trait>(
+    const device bfloat*, device bfloat*, constant uint*, constant float*, uint, uint, uint);
+template [[host_name("mg_mp_norm_i8")]] [[kernel]] void mg_mp_norm_t<SimdtRowI8Trait>(
+    const device bfloat*, device bfloat*, device int8_t*, device float*, constant uint*, constant float*, uint, uint, uint);
+template [[host_name("mg_mp_lerp")]] [[kernel]] void mg_mp_lerp_t<SimdtRowBf16Trait>(
+    const device bfloat*, const device bfloat*, const device float*, device bfloat*, constant uint*, constant float*, uint, uint, uint);
+template [[host_name("mg_mp_lerp_i8")]] [[kernel]] void mg_mp_lerp_t<SimdtRowI8Trait>(
+    const device bfloat*, const device bfloat*, const device float*, device bfloat*, device int8_t*, device float*,
+    constant uint*, constant float*, uint, uint, uint);
+template [[host_name("mg_mp_swiglu")]] [[kernel]] void mg_mp_swiglu_t<SimdtSwigluEvalTrait>(
+    const device bfloat*, device bfloat*, constant uint*, constant float*, uint2);
+template [[host_name("mg_mp_swiglu_i8")]] [[kernel]] void mg_mp_swiglu_t<SimdtSwigluEvalTrait>(
+    const device bfloat*, device bfloat*, device int8_t*, device float*, constant uint*, constant float*, uint, uint, uint, uint);
 
 // ---- 6. MG_OP_CGT_GRAM_STAGE1 ----
 // Sub-kernel 6a-fast (M_ent <= 48): Associative G = (r @ r^T) * inv_m -> global_raw = G @ v_norm!
@@ -2566,7 +2555,7 @@ inline int cart_nearest_wp_dev(uint j, float s_val, const device uchar* wb, cons
     wm_out_out[idx] = is_pwa[p_t0];
   }
 }
-)MSL");
+)MSL";
 }
 
 } // namespace mesh_simdt

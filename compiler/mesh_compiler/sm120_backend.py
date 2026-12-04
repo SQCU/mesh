@@ -1620,10 +1620,18 @@ def _sm120_tile_monoid_id(monoid_kind: str) -> int:
     mk = str(monoid_kind).strip().lower()
     if mk == "overwrite":
         return 0
-    if mk == "online_softmax":
+    if mk in ("online_softmax", "c1_online_softmax"):
         return 2
-    if mk == "affine_scan":
+    if mk in ("affine_scan", "c2_affine_scan", "matrix_scan", "c2_matrix_scan"):
         return 3
+    if mk in ("max", "c0_max"):
+        return 4
+    if mk in ("min", "c0_min"):
+        return 5
+    if mk in ("welford", "c1_welford"):
+        return 6
+    if mk in ("online_lse", "c1_online_lse"):
+        return 7
     return 1
 
 
@@ -2725,6 +2733,216 @@ def compile_factorized_draft_cuda(
     )
 
 
+def prepare_absorbed_fwht64_weights(
+    weights: dict[str, torch.Tensor],
+    layer_specs: Sequence[Any],
+    *,
+    embed_weight_key: str | None = None,
+    lm_head_weight_key: str | None = None,
+    final_norm_weight_key: str | None = None,
+) -> tuple[dict[str, torch.Tensor], Any]:
+    """Offline-absorb block-64 FWHT and RMSNorm scales for SM120 zero-transform residual execution."""
+    from .ortho_weight_absorb import pass_absorb_residual_fwht64
+
+    return pass_absorb_residual_fwht64(
+        weights,
+        layer_specs,
+        embed_weight_key=embed_weight_key,
+        lm_head_weight_key=lm_head_weight_key,
+        final_norm_weight_key=final_norm_weight_key,
+    )
+
+
+@dataclass(frozen=True)
+class SM120TileFoldDescriptor:
+    """Thin descriptor bundle pairing lifted ``TileMonoidProgram`` metadata with ``Sm120OpDesc``s."""
+
+    kind: str  # "welford" | "online_lse" | "c2_affine_scan"
+    alg_class: int
+    red_op: int
+    monoid_id: int
+    wire_codec: str
+    op_descs: tuple[Sm120OpDesc, ...]
+    tile_program: Any
+    transfer_graph: Any = None
+    aux_bytes_per_row: int = 0
+
+
+def build_welford_tile_fold_desc(
+    batch: int,
+    rows: int,
+    cols: int,
+    *,
+    in_slot: int = 0,
+    peer_slot: int = 1,
+    out_slot: int = 2,
+    flag_slot: int = -1,
+    seq_slot: int = -1,
+    eps: float = 1e-5,
+    wire_codec: str = "bf16",
+    vc_id: int = 0,
+    slot_id: int = 0,
+) -> SM120TileFoldDescriptor:
+    """Emit a ``Welford`` (``ALG_C1_LIFTED`` / ``RED_WELFORD_F32``) SM120 tile-fold descriptor."""
+    from .algebra import ALG_C1_LIFTED, RED_WELFORD_F32
+    from .tile_monoid_ir import lift_welford_to_tile_ir
+
+    prog = lift_welford_to_tile_ir(int(batch), int(rows), int(cols), eps=float(eps))
+    wc_id = _sm120_tile_codec_id(wire_codec)
+    mon_id = _sm120_tile_monoid_id("welford")
+    flags = (wc_id & 0xF) | (0 << 4) | ((mon_id & 0xF) << 8) | ((int(vc_id) & 0xFF) << 12)
+    desc = _make_op_desc(
+        SM120_GRAPH_OP_TILE_AWAIT_FOLD,
+        flags=flags,
+        in_slots=[in_slot, peer_slot, -1, -1, -1, flag_slot, seq_slot, -1],
+        out_slots=[out_slot, -1, -1, -1],
+        u=[max(1, int(batch) * int(rows)), max(1, int(cols)), 0, int(slot_id)],
+        f=[float(eps)],
+    )
+    return SM120TileFoldDescriptor(
+        kind="welford",
+        alg_class=ALG_C1_LIFTED,
+        red_op=RED_WELFORD_F32,
+        monoid_id=mon_id,
+        wire_codec=wire_codec,
+        op_descs=(desc,),
+        tile_program=prog,
+        aux_bytes_per_row=12,  # (count, mean, m2) FP32 triple
+    )
+
+
+def build_online_lse_tile_fold_desc(
+    ce_contract: ChunkedOnlineLSEContract,
+    *,
+    in_slot: int = 0,
+    peer_slot: int = 1,
+    out_slot: int = 2,
+    flag_slot: int = -1,
+    seq_slot: int = -1,
+    wire_codec: str = "had6_pk",
+    vc_id: int = 0,
+    slot_id: int = 0,
+) -> SM120TileFoldDescriptor:
+    """Emit an ``OnlineLSE`` (``ALG_C1_LIFTED`` / ``RED_ONLINE_LSE_F32``) SM120 tile-fold descriptor."""
+    from .algebra import ALG_C1_LIFTED, RED_ONLINE_LSE_F32
+    from .tile_monoid_ir import lift_chunked_lse_to_tile_ir
+
+    prog = lift_chunked_lse_to_tile_ir(ce_contract)
+    wc_id = _sm120_tile_codec_id(wire_codec)
+    mon_id = _sm120_tile_monoid_id("online_lse")
+    flags = (wc_id & 0xF) | (0 << 4) | ((mon_id & 0xF) << 8) | ((int(vc_id) & 0xFF) << 12)
+    desc = _make_op_desc(
+        SM120_GRAPH_OP_TILE_AWAIT_FOLD,
+        flags=flags,
+        in_slots=[in_slot, peer_slot, -1, -1, -1, flag_slot, seq_slot, -1],
+        out_slots=[out_slot, -1, -1, -1],
+        u=[max(1, int(ce_contract.N)), max(1, int(ce_contract.D)), 0, int(slot_id)],
+        f=[float(ce_contract.softcap)],
+    )
+    return SM120TileFoldDescriptor(
+        kind="online_lse",
+        alg_class=ALG_C1_LIFTED,
+        red_op=RED_ONLINE_LSE_F32,
+        monoid_id=mon_id,
+        wire_codec=wire_codec,
+        op_descs=(desc,),
+        tile_program=prog,
+        aux_bytes_per_row=8,  # (row_max, row_lse) FP32 pair
+    )
+
+
+def build_c2_prefix_scan_tile_fold_descs(
+    ranks: int,
+    *,
+    batch: int = 1,
+    seq_len: int = 64,
+    d_state: int = 64,
+    direction: str = "forward",
+    gain_mode: str = "scalar",
+    in_slot: int = 0,
+    peer_slot: int = 1,
+    out_slot: int = 2,
+    flag_slot: int = -1,
+    seq_slot: int = -1,
+    done_slot: int = -1,
+    wire_codec: str = "bf16",
+    fabric: Any = None,
+) -> SM120TileFoldDescriptor:
+    """Emit ``C2`` associative affine prefix/suffix scan SM120 tile publish+fold descriptors."""
+    from .algebra import ALG_C2_INTERVAL, RED_AFFINE_SCAN_F32
+    from .tile_monoid_ir import (
+        WIRE_CODEC_BF16,
+        WIRE_CODEC_HAD6_PK,
+        WIRE_CODEC_HAD8_GATHER,
+        lift_affine_scan_to_tile_ir,
+        pass_schedule_prefix_scan_c2,
+    )
+
+    is_scalar = str(gain_mode).strip().lower() == "scalar"
+    wc_key = str(wire_codec).strip().lower()
+    wc_spec = (
+        WIRE_CODEC_HAD6_PK
+        if wc_key == "had6_pk"
+        else (WIRE_CODEC_HAD8_GATHER if wc_key in ("had8", "had8_gather") else WIRE_CODEC_BF16)
+    )
+    prog = lift_affine_scan_to_tile_ir(
+        int(batch),
+        int(seq_len),
+        int(d_state),
+        is_block_scalar_gain=is_scalar,
+        direction=direction,
+    )
+    tgraph = pass_schedule_prefix_scan_c2(
+        int(ranks),
+        num_rows=max(1, int(batch)),
+        row_elems=max(1, int(d_state)),
+        direction=direction,
+        gain_mode="scalar" if is_scalar else "diag",
+        fabric=fabric,
+        wire_codec=wc_spec,
+    )
+    wc_id = _sm120_tile_codec_id(wire_codec)
+    mon_id = _sm120_tile_monoid_id("c2_affine_scan")
+    diag_flag = 0 if is_scalar else (1 << 3)  # SM120_TILE_FLAG_C2_DIAG_GAIN
+    descs: list[Sm120OpDesc] = []
+    for idx, edge in enumerate(tgraph.edges):
+        vc_id = int(edge.tier) & 0xFF
+        local_left_flag = (1 << 2) if edge.operand_order == "local_left" else 0  # SM120_TILE_FLAG_C2_LOCAL_LEFT
+        tile_flags = (local_left_flag | diag_flag) & 0xF
+        pub_flags = (wc_id & 0xF) | (0 << 4) | (vc_id << 8) | (tile_flags << 16)
+        fold_flags = (wc_id & 0xF) | (0 << 4) | ((mon_id & 0xF) << 8) | (vc_id << 12) | (tile_flags << 20)
+        descs.append(
+            _make_op_desc(
+                SM120_GRAPH_OP_TILE_PUBLISH,
+                flags=pub_flags,
+                in_slots=[in_slot, -1, -1, seq_slot, done_slot, -1, -1, -1],
+                out_slots=[out_slot, peer_slot, flag_slot, -1],
+                u=[int(edge.num_rows), int(edge.row_elems), int(edge.num_rows), int(edge.aux_bytes_per_row), 0, idx],
+            )
+        )
+        descs.append(
+            _make_op_desc(
+                SM120_GRAPH_OP_TILE_AWAIT_FOLD,
+                flags=fold_flags,
+                in_slots=[in_slot, peer_slot, -1, -1, -1, flag_slot, seq_slot, -1],
+                out_slots=[out_slot, -1, -1, -1],
+                u=[int(edge.num_rows), int(edge.row_elems), 0, idx],
+            )
+        )
+    aux_bpr = 4 if is_scalar else int(d_state) * 4
+    return SM120TileFoldDescriptor(
+        kind="c2_affine_scan",
+        alg_class=ALG_C2_INTERVAL,
+        red_op=RED_AFFINE_SCAN_F32,
+        monoid_id=mon_id,
+        wire_codec=wire_codec,
+        op_descs=tuple(descs),
+        tile_program=prog,
+        transfer_graph=tgraph,
+        aux_bytes_per_row=aux_bpr,
+    )
+
+
 __all__ = [
     "DRAFT_MASK_BLOCK_RECURRENT", "DRAFT_MASK_CAUSAL", "DRAFT_MASK_PARALLEL",
     "MG_OP_DRAFT_GATHER_GQA_BWD", "MG_OP_DRAFT_GATHER_GQA_BWD_CTX", "MG_OP_DRAFT_GATHER_GQA_FWD",
@@ -2741,11 +2959,14 @@ __all__ = [
     "SM120_GRAPH_OP_FA4_TYPED", "SM120_GRAPH_OP_GATE_UP_ACT", "SM120_GRAPH_OP_GATHER_ROWS",
     "SM120_GRAPH_OP_HEAD_NORM_ROPE", "SM120_GRAPH_OP_LINEAR", "SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD",
     "SM120_GRAPH_OP_OPT_ADAMW", "SM120_GRAPH_OP_OPT_MUON_NS", "SM120_GRAPH_OP_PACK_DOMAIN",
-    "SM120_GRAPH_OP_RMS_NORM", "SM120_GRAPH_OP_TRANSPOSE", "SM120_GRAPH_OP_ZERO_F32",
+    "SM120_GRAPH_OP_RMS_NORM", "SM120_GRAPH_OP_TILE_AWAIT_FOLD", "SM120_GRAPH_OP_TILE_PUBLISH",
+    "SM120_GRAPH_OP_TRANSPOSE", "SM120_GRAPH_OP_ZERO_F32",
     "CompiledFactorizedDraftCUDA", "CompiledSM120DraftStep", "CompiledSM120MeshGraph",
     "DraftGatherGQAAutograd", "LMHeadTopKCEAutograd",
     "SM120DraftWorkspaceManager", "SM120FusedAdamW", "SM120FusedMuonNS",
-    "SM120PolarMuonOptimizer", "SM120WorkspaceManager", "Sm120Fa4FnTable", "Sm120OpDesc", "UnsupportedMeshIROpError",
+    "SM120PolarMuonOptimizer", "SM120TileFoldDescriptor", "SM120WorkspaceManager",
+    "Sm120Fa4FnTable", "Sm120OpDesc", "UnsupportedMeshIROpError",
+    "build_c2_prefix_scan_tile_fold_descs", "build_online_lse_tile_fold_desc", "build_welford_tile_fold_desc",
     "compile_factorized_draft_cuda", "compile_sm120_draft_kernels_lib",
     "compile_sm120_fa4_lib", "compile_sm120_ops_lib",
     "draft_gather_gqa", "draft_gather_gqa_bwd", "draft_gather_gqa_fwd",
@@ -2756,6 +2977,7 @@ __all__ = [
     "lm_head_topk_ce", "lm_head_topk_ce_bwd",
     "load_sm120_draft_kernels_lib", "load_sm120_fa4_lib", "load_sm120_ops_lib",
     "opt_adamw_step", "opt_muon_ns_step", "parse_draft_mask_mode", "polyak_ema_multi_step",
+    "prepare_absorbed_fwht64_weights",
     "quantize_nvfp4_blk16", "quantize_per_channel_vt_fp8", "quantize_per_row_fp8", "quantize_per_row_i8",
     "sm120_fused_adamw", "sm120_gather_gqa_bwd", "sm120_gather_gqa_fwd",
     "sm120_lm_head_topk_ce_bwd", "sm120_polar_express_bf16", "sm120_polar_express_ns",

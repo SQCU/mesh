@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <string>
 
+#include "mesh-fwht-traits.h"
+
 #ifndef MG_CODEC_IDS_DEFINED
 #define MG_CODEC_IDS_DEFINED
 enum mg_codec_id : uint32_t {
@@ -278,10 +280,8 @@ static inline uint32_t mg_act_wire_block_bytes(uint32_t codec_id) {
 static inline std::string mesh_kvcodec_metal_source() {
   std::string s;
   s.reserve(56000);
+  s += kMeshFwhtCoreMSL;
   s += R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-
 constant uint MG_CODEC_BF16               = 0u;
 constant uint MG_CODEC_HAD_INT4           = 1u;
 constant uint MG_CODEC_SEL2_HAD_INT4      = 2u;
@@ -513,23 +513,7 @@ struct MgSpecVerifyDesc {
 // ---- Shared SIMD, Math, Bit-Pack & PRNG Primitives ----
 
 inline float mg_rad_sign(uint idx) {
-  return ((MG_RAD_MASK >> (idx & 63u)) & 1ul) ? 1.0f : -1.0f;
-}
-
-inline void mg_fwht64_simd_pair(thread float& a, thread float& b, uint lane) {
-  float s = a + b;
-  float d = a - b;
-  a = s;
-  b = d;
-  for (uint mask = 1u; mask <= 16u; mask <<= 1u) {
-    float oa = simd_shuffle_xor(a, ushort(mask));
-    float ob = simd_shuffle_xor(b, ushort(mask));
-    bool hi = (lane & mask) != 0u;
-    a = hi ? (oa - a) : (a + oa);
-    b = hi ? (ob - b) : (b + ob);
-  }
-  a *= 0.125f;
-  b *= 0.125f;
+  return fwht64_rad_sign(idx);
 }
 
 inline void mg_simd_argmax_pair(thread float& val, thread uint& idx) {
@@ -825,7 +809,7 @@ inline void mg_store_vec_codec(
       uint base = blk * 64u + lane * 2u;
       float a = float(src[base]);
       float b = float(src[base + 1u]);
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
       float amax = max(simd_max(max(fabs(a), fabs(b))), 1e-8f);
       half sc_h = half(amax / 127.0f);
       float inv_s = 1.0f / max(float(sc_h), 1e-8f);
@@ -842,7 +826,7 @@ inline void mg_store_vec_codec(
       uint base = blk * 64u + lane * 2u;
       float a = float(src[base]);
       float b = float(src[base + 1u]);
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
       float amax = max(simd_max(max(fabs(a), fabs(b))), 1e-8f);
       half sc_h = half(amax / 31.0f);
       float inv_s = 1.0f / max(float(sc_h), 1e-8f);
@@ -856,7 +840,7 @@ inline void mg_store_vec_codec(
       uint base = blk * 64u + lane * 2u;
       float a = float(src[base]);
       float b = float(src[base + 1u]);
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
       float amax = max(simd_max(max(fabs(a), fabs(b))), 1e-8f);
       half sc_h = half(amax / 7.0f);
       float inv_s = 1.0f / max(float(sc_h), 1e-8f);
@@ -877,7 +861,7 @@ inline void mg_store_vec_codec(
       mg_extract_top2_outliers(a, b, lane, idx0, val0, idx1, val1);
       a *= mg_rad_sign(lane * 2u);
       b *= mg_rad_sign(lane * 2u + 1u);
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
       float amax = simd_max(max(fabs(a), fabs(b)));
       float sc = (amax > 0.0f) ? (amax / 7.0f) : 0.0f;
       float inv_s = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
@@ -902,7 +886,7 @@ inline void mg_store_vec_codec(
       mg_extract_top2_outliers(a, b, lane, idx0, val0, idx1, val1);
       a *= mg_rad_sign(lane * 2u);
       b *= mg_rad_sign(lane * 2u + 1u);
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
       float amax = simd_max(max(fabs(a), fabs(b)));
       float sc = (amax > 0.0f) ? (amax / 31.0f) : 0.0f;
       float inv_s = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
@@ -924,7 +908,7 @@ inline void mg_store_vec_codec(
       uint base = blk * 64u + lane * 2u;
       float a = float(src[base]);
       float b = float(src[base + 1u]);
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
       float amax = max(simd_max(max(fabs(a), fabs(b))), 1e-8f);
       bool is_hi = ((em >> blk) & 1u) != 0u;
       uint r_idx = popcount(em & ((1u << blk) - 1u));
@@ -951,7 +935,7 @@ inline void mg_store_vec_codec(
         uint base = blk * 64u + lane * 2u;
         float a = float(src[base]) * mg_rad_sign(lane * 2u);
         float b = float(src[base + 1u]) * mg_rad_sign(lane * 2u + 1u);
-        mg_fwht64_simd_pair(a, b, lane);
+        fwht64_simd_pair(a, b, lane);
         float ss = simd_sum(a * a + b * b);
         float rms = max(sqrt(ss * (1.0f / 64.0f)), 1e-8f);
         half sc_h = half(rms);
@@ -1004,7 +988,7 @@ inline void mg_store_vec_codec(
       if (!rht_zp_no_rht) {
         a *= mg_rad_sign(lane * 2u);
         b *= mg_rad_sign(lane * 2u + 1u);
-        mg_fwht64_simd_pair(a, b, lane);
+        fwht64_simd_pair(a, b, lane);
       }
       if (blk == sg) {
         ra0 = a;
@@ -1035,7 +1019,7 @@ inline void mg_store_vec_codec(
         if (!rht_zp_no_rht) {
           a *= mg_rad_sign(lane * 2u);
           b *= mg_rad_sign(lane * 2u + 1u);
-          mg_fwht64_simd_pair(a, b, lane);
+          fwht64_simd_pair(a, b, lane);
         }
       }
       float sa = a * inv_s + zp_f;
@@ -1205,7 +1189,7 @@ inline void mg_decode_kv_block_to_smem(
     float a = float(mg_load_bf16_unaligned(slot_ptr + base * 2u));
     float b = float(mg_load_bf16_unaligned(slot_ptr + (base + 1u) * 2u));
     if (ortho_cancelled) {
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
     }
     sm_dst[lane * 2u] = a;
     sm_dst[lane * 2u + 1u] = b;
@@ -1216,7 +1200,7 @@ inline void mg_decode_kv_block_to_smem(
     float a = float(char(slot_ptr[blk * 64u + lane * 2u])) * s;
     float b = float(char(slot_ptr[blk * 64u + lane * 2u + 1u])) * s;
     if (!ortho_cancelled) {
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
     }
     sm_dst[lane * 2u] = a;
     sm_dst[lane * 2u + 1u] = b;
@@ -1227,7 +1211,7 @@ inline void mg_decode_kv_block_to_smem(
     float a, b;
     mg_unpack_int6_pair_u8(slot_ptr + blk * 48u, lane, s, a, b);
     if (!ortho_cancelled) {
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
     }
     sm_dst[lane * 2u] = a;
     sm_dst[lane * 2u + 1u] = b;
@@ -1239,7 +1223,7 @@ inline void mg_decode_kv_block_to_smem(
     float a = float(int(byte & 0xFu) - 8) * s;
     float b = float(int((byte >> 4u) & 0xFu) - 8) * s;
     if (!ortho_cancelled) {
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
     }
     sm_dst[lane * 2u] = a;
     sm_dst[lane * 2u + 1u] = b;
@@ -1251,14 +1235,14 @@ inline void mg_decode_kv_block_to_smem(
     uchar byte = bp[lane];
     float a = float(int(byte & 0xFu) - 7) * s;
     float b = float(int((byte >> 4u) & 0xFu) - 7) * s;
-    mg_fwht64_simd_pair(a, b, lane);
+    fwht64_simd_pair(a, b, lane);
     uint ia = lane * 2u;
     uint ib = lane * 2u + 1u;
     a *= mg_rad_sign(ia);
     b *= mg_rad_sign(ib);
     mg_add_top2_meta(bp + 36u, ia, ib, a, b);
     if (ortho_cancelled) {
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
     }
     sm_dst[ia] = a;
     sm_dst[ib] = b;
@@ -1269,14 +1253,14 @@ inline void mg_decode_kv_block_to_smem(
     float s = mg_load_f32_unaligned(bp + 48u);
     float a, b;
     mg_unpack_int6_pair_u8(bp, lane, s, a, b);
-    mg_fwht64_simd_pair(a, b, lane);
+    fwht64_simd_pair(a, b, lane);
     uint ia = lane * 2u;
     uint ib = lane * 2u + 1u;
     a *= mg_rad_sign(ia);
     b *= mg_rad_sign(ib);
     mg_add_top2_meta(bp + 52u, ia, ib, a, b);
     if (ortho_cancelled) {
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
     }
     sm_dst[ia] = a;
     sm_dst[ib] = b;
@@ -1300,7 +1284,7 @@ inline void mg_decode_kv_block_to_smem(
       b = float(int((byte >> 4u) & 0xFu) - 8) * s;
     }
     if (!ortho_cancelled) {
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
     }
     sm_dst[lane * 2u] = a;
     sm_dst[lane * 2u + 1u] = b;
@@ -1313,7 +1297,7 @@ inline void mg_decode_kv_block_to_smem(
       float s = float(mg_load_f16_unaligned(slot_ptr + n_blks * 32u + blk * 2u));
       a = MG_LLOYD_MAX_G16[byte & 0xFu] * s;
       b = MG_LLOYD_MAX_G16[(byte >> 4u) & 0xFu] * s;
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
       a *= mg_rad_sign(lane * 2u);
       b *= mg_rad_sign(lane * 2u + 1u);
     } else {
@@ -1323,7 +1307,7 @@ inline void mg_decode_kv_block_to_smem(
       b = float((byte >> 4u) & 0xFu) * s + mn;
     }
     if (ortho_cancelled) {
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
     }
     sm_dst[lane * 2u] = a;
     sm_dst[lane * 2u + 1u] = b;
@@ -1337,12 +1321,12 @@ inline void mg_decode_kv_block_to_smem(
     float a = (float(byte & 0xFu) - zp) * s;
     float b = (float((byte >> 4u) & 0xFu) - zp) * s;
     if (!rht_no_rht) {
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
       a *= mg_rad_sign(lane * 2u);
       b *= mg_rad_sign(lane * 2u + 1u);
     }
     if (ortho_cancelled) {
-      mg_fwht64_simd_pair(a, b, lane);
+      fwht64_simd_pair(a, b, lane);
     }
     sm_dst[lane * 2u] = a;
     sm_dst[lane * 2u + 1u] = b;
@@ -1470,7 +1454,7 @@ inline void mg_decode_kv_block_to_smem(
       for (uint blk = 0u; blk < n_blks; ++blk) {
         float qa = q_reg[qi][blk * 2u];
         float qb = q_reg[qi][blk * 2u + 1u];
-        mg_fwht64_simd_pair(qa, qb, lane);
+        fwht64_simd_pair(qa, qb, lane);
         q_reg[qi][blk * 2u] = qa;
         q_reg[qi][blk * 2u + 1u] = qb;
       }
@@ -1811,10 +1795,10 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
         : float4(0.0f);
     if (ortho_cancelled && head_active) {
       float qa = q_reg[qi].x, qb = q_reg[qi].y;
-      mg_fwht64_simd_pair(qa, qb, lane);
+      fwht64_simd_pair(qa, qb, lane);
       q_reg[qi].x = qa; q_reg[qi].y = qb;
       float qc = q_reg[qi].z, qd = q_reg[qi].w;
-      mg_fwht64_simd_pair(qc, qd, lane);
+      fwht64_simd_pair(qc, qd, lane);
       q_reg[qi].z = qc; q_reg[qi].w = qd;
     }
     acc[qi] = float4(0.0f);
@@ -2004,10 +1988,10 @@ static inline void mg_paged_mixed_flash_decode_split_d128_impl(
       float4 ov = acc[0] * inv_denom;
       if (ortho_cancelled) {
         float oa = ov.x, ob = ov.y;
-        mg_fwht64_simd_pair(oa, ob, lane);
+        fwht64_simd_pair(oa, ob, lane);
         ov.x = oa; ov.y = ob;
         float oc = ov.z, od = ov.w;
-        mg_fwht64_simd_pair(oc, od, lane);
+        fwht64_simd_pair(oc, od, lane);
         ov.z = oc; ov.w = od;
       }
       device bfloat* dst = out_bf16 + row_h * 128ul;
@@ -2186,7 +2170,7 @@ template [[host_name("mg_paged_mixed_flash_decode_split_d128_q8")]] [[kernel]] v
       }
       float y0 = acc0 * inv_denom;
       float y1 = acc1 * inv_denom;
-      mg_fwht64_simd_pair(y0, y1, lane);
+      fwht64_simd_pair(y0, y1, lane);
       if (use_gate) {
         y0 *= 1.0f / (1.0f + exp(-float(gptr[d0])));
         y1 *= 1.0f / (1.0f + exp(-float(gptr[d1])));
@@ -3093,7 +3077,7 @@ inline void mg_wire_pack_blk64(
   if (use_had) {
     a *= mg_rad_sign(lane * 2u);
     b *= mg_rad_sign(lane * 2u + 1u);
-    mg_fwht64_simd_pair(a, b, lane);
+    fwht64_simd_pair(a, b, lane);
   }
   float amax = simd_max(max(fabs(a), fabs(b)));
   if (codec_id == MG_CODEC_HAD_INT8) {
@@ -3205,7 +3189,7 @@ inline uint mg_wire_bpb_dev(uint codec_id) {
   uint ia = lane * 2u;
   uint ib = lane * 2u + 1u;
   if (use_had) {
-    mg_fwht64_simd_pair(a, b, lane);
+    fwht64_simd_pair(a, b, lane);
     a *= mg_rad_sign(ia);
     b *= mg_rad_sign(ib);
   }
@@ -3364,7 +3348,7 @@ inline uint mg_wire_bpb_dev(uint codec_id) {
       for (uint blk = sg; blk < n_blks; blk += 8u) {
         float a, b;
         mg_wire_decode_had_domain_blk64(pkt_row + ulong(blk) * bpb, pcodec, lane, a, b);
-        mg_fwht64_simd_pair(a, b, lane);
+        fwht64_simd_pair(a, b, lane);
         uint ia = lane * 2u;
         uint ib = lane * 2u + 1u;
         a *= mg_rad_sign(ia);
@@ -3432,7 +3416,7 @@ inline uint mg_wire_bpb_dev(uint codec_id) {
           uint blk = b0 + sg;
           float a, b;
           mg_wire_decode_had_domain_blk64(pkt_row + ulong(blk) * bpb, pcodec, lane, a, b);
-          mg_fwht64_simd_pair(a, b, lane);
+          fwht64_simd_pair(a, b, lane);
           uint ia = lane * 2u;
           uint ib = lane * 2u + 1u;
           a *= mg_rad_sign(ia);
@@ -3462,7 +3446,7 @@ inline uint mg_wire_bpb_dev(uint codec_id) {
       for (uint blk = sg; blk < n_blks; blk += 8u) {
         float a, b;
         mg_wire_decode_had_domain_blk64(pkt_row + ulong(blk) * bpb, pcodec, lane, a, b);
-        mg_fwht64_simd_pair(a, b, lane);
+        fwht64_simd_pair(a, b, lane);
         uint ia = lane * 2u;
         uint ib = lane * 2u + 1u;
         a *= mg_rad_sign(ia);
@@ -3493,7 +3477,7 @@ inline uint mg_wire_bpb_dev(uint codec_id) {
       for (uint blk = sg; blk < n_blks; blk += 8u) {
         float a, b;
         mg_wire_decode_had_domain_blk64(pkt_row + ulong(blk) * bpb, pcodec, lane, a, b);
-        mg_fwht64_simd_pair(a, b, lane);
+        fwht64_simd_pair(a, b, lane);
         uint ia = lane * 2u;
         uint ib = lane * 2u + 1u;
         a *= mg_rad_sign(ia);

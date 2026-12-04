@@ -21,13 +21,21 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from itertools import product
 from math import ceil, isfinite, prod
+from typing import Any, Mapping, Sequence
 
-from .bisim_rewrites import run_weak_bisim_rewrites
+from .bisim_rewrites import (
+    EGraph,
+    ENode,
+    ExtractedExpr,
+    FabricCodecCostModel,
+    run_weak_bisim_rewrites,
+)
 from .cluster_solver import (
     AxisAssignment,
     QualityBudgetContract,
     RuntimeCapabilityMatrix,
 )
+from .codec_algebra import CodecExpr
 from .codec_registry import (
     CODEC_DEFINITIONS,
     CollectiveEffect,
@@ -38,7 +46,9 @@ from .codec_registry import (
     effects_conflict,
 )
 from .placement_ir import (
+    AdjointCollectiveDecomposition,
     CollectiveKind,
+    CollectivePlan,
     DeviceMesh,
     PlacementSpec,
     PlacementTypeError,
@@ -47,12 +57,14 @@ from .placement_ir import (
     TensorType,
     TypedIRNode,
     TypedLayerGraph,
+    adjoint_collective_plan,
     type_check_graph,
 )
 from .placement_ir import (
     OpAlgebraicKind as Op,
 )
 from .push_mode_solver import HardwareProfile, _attention_cost
+from .tile_monoid_ir import TileTransferGraph, adjoint_tile_transfer_graph
 from .vram_capacity import WorkloadRegime, ipc_peer_workspace
 
 Strata = tuple[tuple[str, int, TypedLayerGraph], ...]
@@ -1231,3 +1243,407 @@ def solve_bucketed_ir_graph(
     if best is None:
         raise NoFeasiblePlanError("No resident weight tenancy fits all buckets")
     return best
+
+
+# ============================================================================
+# Adjoint Schedule Derivation & E-Graph Fabric+Codec Optimization
+# ============================================================================
+
+_EGRAPH_COLLECTIVE_OPS: frozenset[str] = frozenset(
+    {
+        "allreduce",
+        "allreduce_sum",
+        "reducescatter",
+        "reducescatter_sum",
+        "allgather",
+        "broadcast",
+        "alltoall",
+        "alltoall_t",
+        "ep_dispatch",
+        "online_softmax_cp",
+        "c0_sum_dq_rs_dkv",
+        "affine_scan_fwd",
+        "affine_scan_rev",
+    }
+)
+
+
+@dataclass(frozen=True)
+class AdjointSchedulePlan:
+    """Paired forward & automatically derived adjoint backward collective/tile plans."""
+
+    forward_collective_plans: tuple[CollectivePlan, ...]
+    backward_collective_plans: tuple[CollectivePlan, ...]
+    forward_tile_graphs: tuple[TileTransferGraph, ...]
+    backward_tile_graphs: tuple[TileTransferGraph, ...]
+    decompositions: tuple[AdjointCollectiveDecomposition, ...]
+    estimated_fwd_comm_us: float
+    estimated_bwd_comm_us: float
+    is_involutive: bool
+    metadata: tuple[tuple[str, Any], ...] = ()
+
+
+def _extract_plans_and_tiles(
+    fwd_plans: Any,
+    tile_transfer_graphs: Sequence[TileTransferGraph],
+) -> tuple[list[CollectivePlan], list[TileTransferGraph]]:
+    c_plans: list[CollectivePlan] = []
+    t_graphs: list[TileTransferGraph] = list(tile_transfer_graphs)
+
+    def _collect(item: Any) -> None:
+        if item is None:
+            return
+        if isinstance(item, CollectivePlan):
+            c_plans.append(item)
+        elif isinstance(item, TileTransferGraph):
+            t_graphs.append(item)
+        elif isinstance(item, ReshardMorphism):
+            c_plans.append(CollectivePlan("collective_plan", (item,)))
+        elif isinstance(item, SolvedIRGraph):
+            ops = tuple(
+                m
+                for ms in item.edge_morphisms.values()
+                for m in ms
+                if m.kind != CollectiveKind.LOCAL_SLICE
+            )
+            c_plans.append(CollectivePlan(item.lowered_graph.name, ops))
+        elif isinstance(item, Mapping):
+            ops = tuple(
+                m
+                for ms in item.values()
+                for m in (ms if isinstance(ms, (tuple, list)) else (ms,))
+                if isinstance(m, ReshardMorphism)
+                and m.kind != CollectiveKind.LOCAL_SLICE
+            )
+            c_plans.append(CollectivePlan("edge_morphisms", ops))
+        elif isinstance(item, (tuple, list)):
+            if item and all(isinstance(x, ReshardMorphism) for x in item):
+                ops = tuple(
+                    m for m in item if m.kind != CollectiveKind.LOCAL_SLICE
+                )
+                c_plans.append(CollectivePlan("collective_plan", ops))
+            else:
+                for sub in item:
+                    _collect(sub)
+        else:
+            raise TypeError(
+                f"derive_adjoint_schedule received unsupported plan type: {type(item).__name__}"
+            )
+
+    _collect(fwd_plans)
+    return c_plans, t_graphs
+
+
+def _estimate_plan_comm_us(
+    plans: Sequence[CollectivePlan],
+    mesh: DeviceMesh | None,
+    logical_bytes: float,
+) -> float:
+    if mesh is None:
+        return 0.0
+    total = 0.0
+    for plan in plans:
+        for m in plan.ops:
+            if m.kind == CollectiveKind.LOCAL_SLICE or not m.axes:
+                continue
+            us = m.estimate_comm_us(mesh, logical_bytes)
+            if isfinite(us):
+                total += us
+    return total
+
+
+def derive_adjoint_schedule(
+    fwd_plans: Any,
+    *,
+    tile_transfer_graphs: Sequence[TileTransferGraph] = (),
+    mesh: DeviceMesh | None = None,
+    logical_bytes: float | None = None,
+) -> AdjointSchedulePlan:
+    """Derive exact reverse-mode backward collective & tile-transfer schedules.
+
+    Applies ``placement_ir.adjoint_collective_plan`` to all forward collective
+    plans and ``tile_monoid_ir.adjoint_tile_transfer_graph`` to all forward
+    ``TileTransferGraph``s, capturing non-linear C1 online-softmax VJP
+    decompositions and checking strict involution for involutive schedules.
+    """
+    c_plans, t_graphs = _extract_plans_and_tiles(fwd_plans, tile_transfer_graphs)
+    bwd_c_plans: list[CollectivePlan] = []
+    decomps: list[AdjointCollectiveDecomposition] = []
+    involutive = True
+
+    for cp in c_plans:
+        bwd_cp = adjoint_collective_plan(cp)
+        bwd_c_plans.append(bwd_cp)
+        cp_decomps: tuple[AdjointCollectiveDecomposition, ...] = ()
+        for k, v in bwd_cp.metadata:
+            if k == "decompositions":
+                cp_decomps = tuple(v)
+        if cp_decomps:
+            decomps.extend(cp_decomps)
+            involutive = False
+        else:
+            roundtrip = adjoint_collective_plan(bwd_cp)
+            if roundtrip.ops != cp.ops:
+                involutive = False
+
+    bwd_t_graphs: list[TileTransferGraph] = []
+    for tg in t_graphs:
+        bwd_tg = adjoint_tile_transfer_graph(tg)
+        bwd_t_graphs.append(bwd_tg)
+        has_c1 = any(
+            e.monoid_kind.lower() in ("c1_online_softmax", "online_softmax")
+            for e in tg.edges
+        )
+        if has_c1:
+            involutive = False
+        elif adjoint_tile_transfer_graph(bwd_tg) != tg:
+            involutive = False
+
+    eff_bytes = float(1024 * 1024 if logical_bytes is None else logical_bytes)
+    fwd_us = _estimate_plan_comm_us(c_plans, mesh, eff_bytes)
+    bwd_us = _estimate_plan_comm_us(bwd_c_plans, mesh, eff_bytes)
+
+    return AdjointSchedulePlan(
+        forward_collective_plans=tuple(c_plans),
+        backward_collective_plans=tuple(bwd_c_plans),
+        forward_tile_graphs=tuple(t_graphs),
+        backward_tile_graphs=tuple(bwd_t_graphs),
+        decompositions=tuple(decomps),
+        estimated_fwd_comm_us=round(fwd_us, 4),
+        estimated_bwd_comm_us=round(bwd_us, 4),
+        is_involutive=involutive,
+        metadata=(
+            ("num_collective_plans", len(c_plans)),
+            ("num_tile_graphs", len(t_graphs)),
+            ("num_decompositions", len(decomps)),
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class EGraphOptimizedCommPlan:
+    """Cost-optimal collective, wire-codec, and Hadamard plan extracted via ``EGraph``."""
+
+    extracted_expr: ExtractedExpr
+    pretty_plan: str
+    extracted_cost_us: float
+    baseline_cost_us: float
+    selected_codec: str
+    selected_codec_expr: CodecExpr | None
+    selected_bpe: float
+    selected_kl: float
+    lyapunov_stable: bool
+    witnesses: tuple[EquivalenceWitness, ...]
+    egraph_iters: int
+    feasible: bool
+
+
+def _reshard_to_egraph_step(
+    m: ReshardMorphism,
+) -> tuple[str, dict[str, Any]] | None:
+    if m.kind == CollectiveKind.LOCAL_SLICE:
+        return None
+    kind_map = {
+        CollectiveKind.ALL_REDUCE: "allreduce_sum",
+        CollectiveKind.ALL_GATHER: "allgather",
+        CollectiveKind.REDUCE_SCATTER: "reducescatter_sum",
+        CollectiveKind.BROADCAST: "broadcast",
+        CollectiveKind.ALL_TO_ALL: "alltoall",
+        CollectiveKind.ALL_TO_ALL_DISPATCH: "ep_dispatch",
+        CollectiveKind.ALL_TO_ALL_COMBINE: "alltoall_t",
+        CollectiveKind.HIER_SOFTMAX_REDUCE: "online_softmax_cp",
+        CollectiveKind.BASIS_TRANSFORM: "fwht64",
+    }
+    if m.kind == CollectiveKind.AFFINE_SCAN:
+        op_name = (
+            "affine_scan_rev" if m.scan_direction == "reverse" else "affine_scan_fwd"
+        )
+    else:
+        op_name = kind_map.get(m.kind, m.kind.value)
+    payload: dict[str, Any] = {}
+    if m.axes and op_name in _EGRAPH_COLLECTIVE_OPS:
+        payload["axis"] = m.axes[0]
+    if m.wire_codec and op_name in _EGRAPH_COLLECTIVE_OPS:
+        payload["codec"] = m.wire_codec
+    return (op_name, payload)
+
+
+def _normalize_comm_ops(
+    comm_ops: Any,
+) -> list[tuple[str, dict[str, Any]]]:
+    raw_items: Sequence[Any]
+    if isinstance(comm_ops, CollectivePlan):
+        raw_items = comm_ops.ops
+    elif isinstance(comm_ops, ReshardMorphism):
+        raw_items = (comm_ops,)
+    elif isinstance(comm_ops, str):
+        raw_items = (comm_ops,)
+    else:
+        raw_items = tuple(comm_ops)
+
+    steps: list[tuple[str, dict[str, Any]]] = []
+    for item in raw_items:
+        if isinstance(item, ReshardMorphism):
+            step = _reshard_to_egraph_step(item)
+            if step is not None:
+                steps.append(step)
+        elif isinstance(item, str):
+            steps.append((item, {}))
+        elif isinstance(item, Mapping):
+            op_name = str(item["op"])
+            pdict = {str(k): v for k, v in item.items() if k != "op"}
+            steps.append((op_name, pdict))
+        elif isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str):
+            pdict = dict(item[1]) if isinstance(item[1], Mapping) else {}
+            steps.append((item[0], pdict))
+        else:
+            raise TypeError(f"Unsupported comm_ops entry: {item!r}")
+    return steps
+
+
+def _extract_selected_codec_name(
+    tree: ExtractedExpr,
+    codec_exprs: Mapping[str, CodecExpr],
+) -> str | None:
+    pdict = dict(tree.payload)
+    for k in ("codec", "wire_codec"):
+        v = pdict.get(k)
+        if isinstance(v, str) and v in codec_exprs:
+            return v
+    for child in tree.children:
+        found = _extract_selected_codec_name(child, codec_exprs)
+        if found is not None:
+            return found
+    return None
+
+
+def optimize_comm_plan_with_egraph(
+    comm_ops: Any,
+    fabric_or_mesh: Any,
+    codec_exprs: Mapping[str, CodecExpr],
+    *,
+    logical_bytes: float,
+    max_kl_budget: float | None = None,
+    require_lyapunov_stable: bool = True,
+    max_iters: int = 8,
+    rule_groups: set[str] | frozenset[str] | Sequence[str] | None = None,
+    depth_L: int = 3,
+    temperature: float = 0.7,
+    kl_penalty_weight: float = 100.0,
+) -> EGraphOptimizedCommPlan:
+    """Rewrite and extract a cost-optimal collective/wire/Hadamard plan via ``EGraph``.
+
+    Uses ``bisim_rewrites.EGraph`` saturation and ``FabricCodecCostModel`` with
+    ``extract_with_model()`` to jointly optimize collective algebra, Hadamard
+    cancellation/absorption, and Lyapunov-stable wire-codec selection under
+    ``max_kl_budget``.
+    """
+    codec_map = dict(codec_exprs)
+    steps = _normalize_comm_ops(comm_ops)
+    cost_model = FabricCodecCostModel(
+        fabric=fabric_or_mesh,
+        logical_bytes=float(logical_bytes),
+        codec_exprs=codec_map,
+        max_kl_budget=max_kl_budget,
+        require_lyapunov_stable=require_lyapunov_stable,
+        depth_L=depth_L,
+        temperature=temperature,
+        kl_penalty_weight=kl_penalty_weight,
+    )
+
+    if not steps:
+        leaf = ExtractedExpr(op="input_x", eclass_id=0, node_cost=0.0, total_cost=0.0)
+        default_codec = "bf16" if "bf16" in codec_map else next(iter(codec_map), "bf16")
+        default_expr = codec_map.get(default_codec)
+        bpe, kl, feasible = (
+            cost_model.evaluate_codec(default_expr)
+            if default_expr is not None
+            else (16.0, 0.0, True)
+        )
+        return EGraphOptimizedCommPlan(
+            extracted_expr=leaf,
+            pretty_plan=leaf.pretty(),
+            extracted_cost_us=0.0,
+            baseline_cost_us=0.0,
+            selected_codec=default_codec,
+            selected_codec_expr=default_expr,
+            selected_bpe=bpe,
+            selected_kl=kl,
+            lyapunov_stable=feasible,
+            witnesses=(),
+            egraph_iters=0,
+            feasible=True,
+        )
+
+    # 1. Build unsaturated baseline EGraph (BF16 / original codec) for cost reference.
+    base_eg = EGraph()
+    base_cur = base_eg.add(ENode("input_x"))
+    base_codec = "bf16" if "bf16" in codec_map else next(iter(codec_map), None)
+    for idx, (op_name, pdict) in enumerate(steps):
+        bp = dict(pdict)
+        if op_name in _EGRAPH_COLLECTIVE_OPS and base_codec is not None:
+            if bp.get("codec") not in codec_map:
+                bp["codec"] = base_codec
+        payload = tuple(sorted(bp.items()))
+        if op_name in ("linear", "matmul"):
+            w_id = base_eg.add(ENode(f"weight_{idx}"))
+            base_cur = base_eg.add(ENode(op_name, (w_id, base_cur), payload))
+        else:
+            base_cur = base_eg.add(ENode(op_name, (base_cur,), payload))
+    baseline_cost_us, _, _ = base_eg.extract_with_model(base_cur, cost_model)
+
+    # 2. Build full EGraph with candidate wire-codec alternatives unioned per collective.
+    eg = EGraph()
+    cur = eg.add(ENode("input_x"))
+    for idx, (op_name, pdict) in enumerate(steps):
+        if op_name in ("linear", "matmul"):
+            w_id = eg.add(ENode(f"weight_{idx}"))
+            payload = tuple(sorted(pdict.items()))
+            cur = eg.add(ENode(op_name, (w_id, cur), payload))
+        elif op_name in _EGRAPH_COLLECTIVE_OPS and codec_map:
+            base_p = {k: v for k, v in pdict.items() if k not in ("codec", "wire_codec")}
+            first_eid: int | None = None
+            for cname in codec_map:
+                cand_p = tuple(sorted({**base_p, "codec": cname}.items()))
+                cand_eid = eg.add(ENode(op_name, (cur,), cand_p))
+                if first_eid is None:
+                    first_eid = cand_eid
+                else:
+                    eg.union(first_eid, cand_eid, rule=f"egraph:wire_codec_alt:{cname}")
+            assert first_eid is not None
+            cur = eg.find(first_eid)
+        else:
+            payload = tuple(sorted(pdict.items()))
+            cur = eg.add(ENode(op_name, (cur,), payload))
+
+    iters = eg.saturate_weak_bisim(max_iters=max_iters, rule_groups=rule_groups)
+    best_cost, tree, witnesses = eg.extract_with_model(cur, cost_model)
+    if not isfinite(best_cost):
+        raise NoFeasiblePlanError(
+            f"No feasible E-graph comm plan under max_kl_budget={max_kl_budget}, "
+            f"require_lyapunov_stable={require_lyapunov_stable}"
+        )
+
+    sel_name = _extract_selected_codec_name(tree, codec_map)
+    if sel_name is None:
+        sel_name = base_codec or "bf16"
+    sel_expr = codec_map.get(sel_name)
+    if sel_expr is not None:
+        bpe, kl_val, stable_ok = cost_model.evaluate_codec(sel_expr)
+    else:
+        bpe, kl_val, stable_ok = (16.0, 0.0, True)
+
+    return EGraphOptimizedCommPlan(
+        extracted_expr=tree,
+        pretty_plan=tree.pretty(),
+        extracted_cost_us=round(best_cost, 4),
+        baseline_cost_us=round(baseline_cost_us, 4) if isfinite(baseline_cost_us) else baseline_cost_us,
+        selected_codec=sel_name,
+        selected_codec_expr=sel_expr,
+        selected_bpe=bpe,
+        selected_kl=kl_val,
+        lyapunov_stable=stable_ok,
+        witnesses=witnesses,
+        egraph_iters=iters,
+        feasible=True,
+    )

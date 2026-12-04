@@ -6,10 +6,14 @@
 // optional native cudaGraphExec_t capture & replay.
 // Strictly canonical library dtypes only: BF16, FP8_E4M3, NVFP4, INT8, FP32, INT32/INT64.
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <algorithm>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -85,6 +89,7 @@ typedef int (*Sm120ContractMixedNvfp4Fn)(
     void* scratch_ptr, int64_t scratch_bytes, void* stream);
 
 typedef int (*Sm120TileTransportFn)(const void* desc_ptr, void* stream);
+typedef int (*Sm120NicRailGraphOpFn)(const void* desc_ptr, void* stream);
 
 struct Sm120Fa4FnTable {
     Sm120Fa4Bf16Fn fa4_bf16;
@@ -96,6 +101,25 @@ struct Sm120Fa4FnTable {
     Sm120TileTransportFn tile_publish;
     Sm120TileTransportFn tile_await_fold;
 };
+
+struct Sm120NicRailGraphOpDesc {
+    void* nic_handle;
+    void* out;
+    const void* local_src;
+    const void* local_aux;
+    void* out_aux;
+    const void* row_indices;
+    int64_t num_rows;
+    int64_t row_elems;
+    int64_t aux_row_bytes;
+    int32_t wire_codec;
+    int32_t index_mode;
+    int32_t monoid_op;
+    int32_t flags;
+    int32_t vc_id;
+    int32_t rail_idx;
+};
+static_assert(sizeof(Sm120NicRailGraphOpDesc) == 96, "Sm120NicRailGraphOpDesc ABI size must be 96 bytes");
 
 struct Sm120TilePublishDesc {
     const void* src;
@@ -149,6 +173,7 @@ enum Sm120GraphOpKind : int32_t {
     SM120_GRAPH_OP_OPT_ADAMW = 16, SM120_GRAPH_OP_OPT_MUON_NS = 17, SM120_GRAPH_OP_CONTRACT_FP8 = 18,
     SM120_GRAPH_OP_PACK_DOMAIN = 19, SM120_GRAPH_OP_FA4_TYPED = 20, SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4 = 21,
     SM120_GRAPH_OP_TILE_PUBLISH = 22, SM120_GRAPH_OP_TILE_AWAIT_FOLD = 23, SM120_GRAPH_OP_STREAM_JOIN = 24,
+    SM120_GRAPH_OP_NIC_PUBLISH = 25, SM120_GRAPH_OP_NIC_AWAIT_FOLD = 26,
 };
 
 enum Sm120EwSubOp : int32_t {
@@ -788,6 +813,8 @@ struct Sm120GraphPlan {
     int64_t arena_bytes, scratch_bytes;
     int32_t num_aux_i64, num_aux_f32, enable_cuda_graph, has_captured;
     Sm120Fa4FnTable fa4_tbl;
+    Sm120NicRailGraphOpFn nic_publish;
+    Sm120NicRailGraphOpFn nic_await_fold;
     cudaStream_t cap_stream;
     cudaStream_t aux_streams[kGraphMaxAuxStreams];
     cudaEvent_t  fork_ev;
@@ -795,8 +822,40 @@ struct Sm120GraphPlan {
     cudaGraphExec_t graph_exec;
 };
 
-inline bool is_valid_graph_op_kind(int32_t k) { return k >= SM120_GRAPH_OP_LINEAR && k <= SM120_GRAPH_OP_STREAM_JOIN; }
+inline bool is_valid_graph_op_kind(int32_t k) { return k >= SM120_GRAPH_OP_LINEAR && k <= SM120_GRAPH_OP_NIC_AWAIT_FOLD; }
 inline void* get_slot_ptr(const Sm120GraphPlan* p, int32_t s) { return (s >= 0 && s < p->num_slots) ? p->slot_ptrs[s] : nullptr; }
+
+static void resolve_nic_rail_graph_fns(
+    const Sm120Fa4FnTable& tbl,
+    Sm120NicRailGraphOpFn& out_pub,
+    Sm120NicRailGraphOpFn& out_await) {
+    out_pub = nullptr;
+    out_await = nullptr;
+    const void* anchor = tbl.tile_publish
+        ? reinterpret_cast<const void*>(tbl.tile_publish)
+        : reinterpret_cast<const void*>(tbl.tile_await_fold);
+    if (anchor != nullptr) {
+        Dl_info info{};
+        if (dladdr(anchor, &info) != 0 && info.dli_fname != nullptr) {
+            void* h = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+            if (h != nullptr) {
+                out_pub = reinterpret_cast<Sm120NicRailGraphOpFn>(
+                    dlsym(h, "sm120_nic_rail_publish_graph_op"));
+                out_await = reinterpret_cast<Sm120NicRailGraphOpFn>(
+                    dlsym(h, "sm120_nic_rail_await_fold_graph_op"));
+                dlclose(h);
+            }
+        }
+    }
+    if (!out_pub) {
+        out_pub = reinterpret_cast<Sm120NicRailGraphOpFn>(
+            dlsym(RTLD_DEFAULT, "sm120_nic_rail_publish_graph_op"));
+    }
+    if (!out_await) {
+        out_await = reinterpret_cast<Sm120NicRailGraphOpFn>(
+            dlsym(RTLD_DEFAULT, "sm120_nic_rail_await_fold_graph_op"));
+    }
+}
 
 inline int64_t estimate_fp8_splitk_scratch(
     int32_t M, int32_t N, int32_t K, int32_t sym,
@@ -956,7 +1015,10 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
             continue;
         }
         const bool is_tile_op =
-            (op.op_kind == SM120_GRAPH_OP_TILE_PUBLISH || op.op_kind == SM120_GRAPH_OP_TILE_AWAIT_FOLD);
+            (op.op_kind == SM120_GRAPH_OP_TILE_PUBLISH ||
+             op.op_kind == SM120_GRAPH_OP_TILE_AWAIT_FOLD ||
+             op.op_kind == SM120_GRAPH_OP_NIC_PUBLISH ||
+             op.op_kind == SM120_GRAPH_OP_NIC_AWAIT_FOLD);
         const int32_t tile_lane = is_tile_op ? ((op.flags >> 24) & 0x7) : 0;
         // Main-stream compute ops after an active aux wave implicitly see completed aux joins
         // ONLY when bit 27 (explicit join) is set on a tile op or when a non-tile op has bit 30 set.
@@ -1303,6 +1365,38 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 }
                 break;
             }
+            case SM120_GRAPH_OP_NIC_PUBLISH:
+            case SM120_GRAPH_OP_NIC_AWAIT_FOLD: {
+                const bool is_pub = (op.op_kind == SM120_GRAPH_OP_NIC_PUBLISH);
+                Sm120NicRailGraphOpFn fn = is_pub ? p->nic_publish : p->nic_await_fold;
+                if (!fn) return static_cast<int>(cudaErrorInvalidValue);
+                void* op_st_vp = st_vp;
+                rc = select_tile_stream(tile_lane, op_st_vp);
+                if (rc != 0) return rc;
+                Sm120NicRailGraphOpDesc d{};
+                d.nic_handle = (op.in_slots[3] >= 0)
+                    ? sp(op.in_slots[3])
+                    : reinterpret_cast<void*>(static_cast<uintptr_t>(op.u[4]));
+                d.local_src = sp(op.in_slots[0]);
+                d.local_aux = sp(op.in_slots[1]);
+                d.row_indices = sp(op.in_slots[2]);
+                d.out = sp(op.out_slots[0]);
+                d.out_aux = sp(op.out_slots[1]);
+                d.num_rows = op.u[0];
+                d.row_elems = op.u[1];
+                d.aux_row_bytes = op.u[2];
+                d.rail_idx = static_cast<int32_t>(op.u[3]);
+                d.wire_codec = op.flags & 0xF;
+                d.index_mode = (op.flags >> 4) & 0xF;
+                d.monoid_op = (op.flags >> 8) & 0xF;
+                d.vc_id = (op.flags >> 12) & 0xFF;
+                d.flags = (op.flags >> 20) & 0xF;
+                rc = fn(&d, op_st_vp);
+                if (rc == 0 && tile_lane > 0 && ((op.flags & (1 << 27)) != 0)) {
+                    rc = join_aux_streams(1u << (tile_lane - 1));
+                }
+                break;
+            }
             default: return static_cast<int>(cudaErrorInvalidValue);
         }
         if (rc != 0) return rc;
@@ -1347,9 +1441,12 @@ void* sm120_graph_create(
     if ((num_ops > 0 && !ops) || (num_slots > 0 && !slot_bytes)) return nullptr;
 
     int64_t need_scr = scratch_bytes;
+    bool needs_nic_pub = false, needs_nic_await = false;
     for (int32_t i = 0; i < num_ops; ++i) {
         const Sm120OpDesc& op = ops[i];
         if (!is_valid_graph_op_kind(op.op_kind)) return nullptr;
+        if (op.op_kind == SM120_GRAPH_OP_NIC_PUBLISH) needs_nic_pub = true;
+        if (op.op_kind == SM120_GRAPH_OP_NIC_AWAIT_FOLD) needs_nic_await = true;
         if ((op.op_kind == SM120_GRAPH_OP_FA4_BF16 || op.op_kind == SM120_GRAPH_OP_FA4_TYPED || op.op_kind == SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4 || op.op_kind == SM120_GRAPH_OP_TILE_PUBLISH || op.op_kind == SM120_GRAPH_OP_TILE_AWAIT_FOLD) && !fa4_bf16_fn) return nullptr;
         for (int k = 0; k < 8; ++k) if (op.in_slots[k] >= num_slots || op.in_slots[k] < -1) return nullptr;
         for (int k = 0; k < 4; ++k) if (op.out_slots[k] >= num_slots || op.out_slots[k] < -1) return nullptr;
@@ -1388,6 +1485,12 @@ void* sm120_graph_create(
     p->num_ops = num_ops; p->num_slots = num_slots; p->num_io = num_io; p->enable_cuda_graph = enable_cuda_graph ? 1 : 0;
     if (fa4_bf16_fn) p->fa4_tbl = *reinterpret_cast<const Sm120Fa4FnTable*>(fa4_bf16_fn);
     auto fail = [&]() -> void* { sm120_graph_destroy(p); return nullptr; };
+    if (needs_nic_pub || needs_nic_await) {
+        resolve_nic_rail_graph_fns(p->fa4_tbl, p->nic_publish, p->nic_await_fold);
+        if ((needs_nic_pub && !p->nic_publish) || (needs_nic_await && !p->nic_await_fold)) {
+            return fail();
+        }
+    }
 
     if (num_ops > 0) {
         p->ops = reinterpret_cast<Sm120OpDesc*>(malloc(static_cast<size_t>(num_ops) * sizeof(Sm120OpDesc)));
@@ -1426,7 +1529,10 @@ void* sm120_graph_create(
     if (p->enable_cuda_graph && cudaStreamCreateWithFlags(&p->cap_stream, cudaStreamNonBlocking) != cudaSuccess) return fail();
     uint32_t needed_lanes = 0u;
     for (int32_t i = 0; i < num_ops; ++i) {
-        if (ops[i].op_kind == SM120_GRAPH_OP_TILE_PUBLISH || ops[i].op_kind == SM120_GRAPH_OP_TILE_AWAIT_FOLD) {
+        if (ops[i].op_kind == SM120_GRAPH_OP_TILE_PUBLISH ||
+            ops[i].op_kind == SM120_GRAPH_OP_TILE_AWAIT_FOLD ||
+            ops[i].op_kind == SM120_GRAPH_OP_NIC_PUBLISH ||
+            ops[i].op_kind == SM120_GRAPH_OP_NIC_AWAIT_FOLD) {
             const int32_t lane = (ops[i].flags >> 24) & 0x7;
             if (lane > 0 && lane <= kGraphMaxAuxStreams) needed_lanes |= (1u << (lane - 1));
         }

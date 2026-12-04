@@ -6,12 +6,11 @@
 //   - rdma/mesh-phase.mm         (page-self-contained /mesh0 layout: 60 blks/page x 68B Had8,
 //                                 78 blks/page x 52B Had6 matching rdma/mesh-codec.h)
 //   - rdma/mesh-tile-transfer.mm (tile-packed layout: 68B Had8, 52B Had6 matching sm120_ep_ipc.cu)
+//   - rdma/mesh-kvcodec.h, mesh-simdt.h, mesh-simdt-bwd.h, mesh-wcodec.h (core FWHT-64 + Rademacher)
 #pragma once
 
-static const char* const kMeshFwhtTraitsMSL = R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-
+#define MESH_FWHT_CORE_MSL_BODY \
+R"MSL(
 // Orthonormal block-64 Walsh-Hadamard transform (H_64 / 8) across one 32-lane simdgroup
 // (2 elements per lane). Self-inverse: fwht64(fwht64(x)) == x.
 inline void fwht64_simd_pair(thread float& a, thread float& b, uint lane) {
@@ -30,6 +29,49 @@ inline void fwht64_simd_pair(thread float& a, thread float& b, uint lane) {
     a *= 0.125f;
     b *= 0.125f;
 }
+
+inline float fwht64_rad_sign(uint idx) {
+    constexpr ulong MASK = 0x965a3c69a5c3695aul;
+    return ((MASK >> (idx & 63u)) & 1ul) ? 1.0f : -1.0f;
+}
+
+inline float fwht64_rad_sign_walsh(uint idx, uint walsh_row) {
+    constexpr ulong MASK = 0x965a3c69a5c3695aul;
+    const uint j = idx & 63u;
+    const uint base_bit = uint((MASK >> j) & 1ul);
+    const uint walsh_bit = popcount(walsh_row & j) & 1u;
+    return (base_bit ^ walsh_bit) ? 1.0f : -1.0f;
+}
+
+inline void fwht64_rad_simd_pair(
+    thread float& a,
+    thread float& b,
+    uint lane,
+    bool apply_pre_sign = true,
+    bool apply_post_sign = false,
+    uint walsh_row = 0u) {
+    if (apply_pre_sign) {
+        a *= fwht64_rad_sign_walsh(lane * 2u, walsh_row);
+        b *= fwht64_rad_sign_walsh(lane * 2u + 1u, walsh_row);
+    }
+    fwht64_simd_pair(a, b, lane);
+    if (apply_post_sign) {
+        a *= fwht64_rad_sign_walsh(lane * 2u, walsh_row);
+        b *= fwht64_rad_sign_walsh(lane * 2u + 1u, walsh_row);
+    }
+}
+)MSL"
+
+static const char* const kMeshFwhtCoreMSL =
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+MESH_FWHT_CORE_MSL_BODY;
+
+static const char* const kMeshFwhtTraitsMSL =
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+MESH_FWHT_CORE_MSL_BODY
+R"MSL(
 
 // Shared 6-bit ([-31, 31] -> unsigned [0, 62]) 64-element bit-packer/unpacker into 12 uint32 words.
 inline void had6_pack_words(device uint* dw, float a, float b, float inv_s, uint lane) {
@@ -218,6 +260,10 @@ struct Had6WireCodec {
     }
 };
 )MSL";
+
+static inline const char* mesh_fwht_core_msl(void) {
+    return kMeshFwhtCoreMSL;
+}
 
 static inline const char* mesh_fwht_traits_msl(void) {
     return kMeshFwhtTraitsMSL;

@@ -3,13 +3,12 @@
 
 #include <string>
 
+#include "mesh-fwht-traits.h"
+
 namespace mesh_simdt {
 
 inline std::string build_simdt_bwd_msl() {
-  return std::string(R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-
+  return std::string(kMeshFwhtCoreMSL) + R"MSL(
 inline void atomic_add_f32(device atomic_float* addr, float val) {
   atomic_fetch_add_explicit(addr, val, memory_order_relaxed);
 }
@@ -623,26 +622,6 @@ inline float tg_mp_norm_bwd_elem(
 }
 
 // ---- 6. MG_OP_MP_SWIGLU_BWD (plain BF16 + fused Rademacher-FWHT-64 INT8 via trait templates) ----
-inline float bwd_rad_sign64(uint idx) {
-  constexpr ulong MASK = 0x965a3c69a5c3695aul;
-  return ((MASK >> (idx & 63u)) & 1ul) ? 1.0f : -1.0f;
-}
-
-inline void bwd_fwht64_pair(thread float& a, thread float& b, uint lane) {
-  float s = a + b, d = a - b;
-  a = s; b = d;
-  #pragma unroll
-  for (uint mask = 1u; mask <= 16u; mask <<= 1u) {
-    float oa = simd_shuffle_xor(a, ushort(mask));
-    float ob = simd_shuffle_xor(b, ushort(mask));
-    bool hi = (lane & mask) != 0u;
-    a = hi ? (oa - a) : (a + oa);
-    b = hi ? (ob - b) : (b + ob);
-  }
-  a *= 0.125f;
-  b *= 0.125f;
-}
-
 struct MgMpSwigluLoadBf16Trait {
   static inline void load_and_eval(
       const device bfloat* gu, const device bfloat* d_hid,
@@ -739,9 +718,8 @@ template <typename LoadTrait>
     d_gu[base + H + c0] = bfloat(du0);
     d_gu[base + H + c0 + 1u] = bfloat(du1);
 
-    const float s0 = bwd_rad_sign64(lane * 2u), s1 = bwd_rad_sign64(lane * 2u + 1u);
-    dg0 *= s0; dg1 *= s1; bwd_fwht64_pair(dg0, dg1, lane);
-    du0 *= s0; du1 *= s1; bwd_fwht64_pair(du0, du1, lane);
+    fwht64_rad_simd_pair(dg0, dg1, lane);
+    fwht64_rad_simd_pair(du0, du1, lane);
     rga[ri] = dg0; rgb[ri] = dg1;
     rua[ri] = du0; rub[ri] = du1;
     lmax = max(lmax, max(max(fabs(dg0), fabs(dg1)), max(fabs(du0), fabs(du1))));
@@ -1440,7 +1418,7 @@ template [[host_name("mg_mp_swiglu_bwd_i8")]] [[kernel]] void mg_mp_swiglu_bwd_t
     uint i [[thread_position_in_grid]]) {
   if (i < u[0]) buf[i] = 0.0f;
 }
-)MSL");
+)MSL";
 }
 
 } // namespace mesh_simdt

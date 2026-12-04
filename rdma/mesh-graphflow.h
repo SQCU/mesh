@@ -982,6 +982,74 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
   for (uint i = 0; i < n_el; i++) { uint c = lane + i * 32u; if (c < D) dst[c] = src[c]; }
 }
 
+inline float gf_load_row_norm_inv(
+    const device bfloat* src, uint D, uint n_el, uint lane, float eps_n, thread float* reg) {
+  float ss = 0.0f;
+  for (uint i = 0u; i < n_el; i++) {
+    const uint c = lane + i * 32u;
+    const float v = (c < D) ? float(src[c]) : 0.0f;
+    reg[i] = v;
+    ss += v * v;
+  }
+  return rsqrt(simd_sum(ss) / float(D) + eps_n);
+}
+
+inline uint gf_dpp_gather_team_idx(
+    const device int* ent_meta, uint N, uint M_ent, uint e, int my_tid,
+    threadgroup uint* sh_idx, threadgroup uint& sh_cnt, uint tid) {
+  if (tid == 0u) {
+    uint cnt = 0u;
+    for (uint n = 0u; n < N; n++) {
+      if (ent_meta[ulong(e) * M_ent + n] == my_tid) sh_idx[cnt++] = n;
+    }
+    sh_cnt = cnt;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return sh_cnt;
+}
+
+inline void gf_dpp_gram_cholesky(
+    const threadgroup float* sh_B, threadgroup float* sh_L, threadgroup float* sh_invL,
+    uint nk, uint R, uint tid) {
+  for (uint pq = tid; pq < R * R; pq += 128u) {
+    const uint p = pq / R, q = pq % R;
+    float s = (p == q) ? 1.0f : 0.0f;
+    for (uint i = 0u; i < nk; i++) s += sh_B[i * R + p] * sh_B[i * R + q];
+    sh_L[pq] = s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    for (uint i = 0u; i < R; i++) {
+      for (uint j = 0u; j <= i; j++) {
+        float s = sh_L[i * R + j];
+        for (uint p = 0u; p < j; p++) s -= sh_L[i * R + p] * sh_L[j * R + p];
+        if (i == j) {
+          const float diag = sqrt(max(s, 1e-6f));
+          sh_L[i * R + i] = diag;
+          sh_invL[i] = 1.0f / diag;
+        } else {
+          sh_L[i * R + j] = s * sh_invL[j];
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline void gf_dpp_cholesky_solve(
+    const threadgroup float* sh_L, const threadgroup float* sh_invL, thread float* v, uint R) {
+  for (uint i = 0u; i < R; i++) {
+    float s = v[i];
+    for (uint p = 0u; p < i; p++) s -= sh_L[i * R + p] * v[p];
+    v[i] = s * sh_invL[i];
+  }
+  for (int i = int(R) - 1; i >= 0; i--) {
+    float s = v[i];
+    for (uint p = uint(i + 1); p < R; p++) s -= sh_L[p * R + uint(i)] * v[p];
+    v[i] = s * sh_invL[uint(i)];
+  }
+}
+
 [[kernel]] void mg_dpp_gram_m2(
     const device bfloat* in0 [[buffer(0)]],
     const device bfloat* in1 [[buffer(1)]],
@@ -1008,13 +1076,7 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
   const float bd = clamp(scalars[aux], 0.0f, 1.0f);
   const float inv_l = rsqrt((1.0f - bd) * (1.0f - bd) + bd * bd + eps_l);
   float dv[8];
-  float ss = 0.0f;
-  for (uint i = 0; i < n_el; i++) {
-    uint c = lane + i * 32u;
-    float v = (c < D) ? float(dr[c]) : 0.0f;
-    dv[i] = v; ss += v * v;
-  }
-  const float inv_d = rsqrt(simd_sum(ss) / float(D) + eps_n);
+  const float inv_d = gf_load_row_norm_inv(dr, D, n_el, lane, eps_n, dv);
   for (uint i = 0; i < n_el; i++) {
     uint c = lane + i * 32u;
     if (c < D) dst[c] = bfloat(((1.0f - bd) * float(xr[c]) + bd * (dv[i] * inv_d)) * inv_l);
@@ -1045,15 +1107,7 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
   threadgroup float sh_L[16 * 16];
   threadgroup float sh_invL[16];
 
-  if (tid == 0u) {
-    uint cnt = 0u;
-    for (uint n = 0; n < N; n++) {
-      if (ent_meta[ulong(e) * M_ent + n] == my_tid) sh_idx[cnt++] = n;
-    }
-    sh_cnt = cnt;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint nk = sh_cnt;
+  const uint nk = gf_dpp_gather_team_idx(ent_meta, N, M_ent, e, my_tid, sh_idx, sh_cnt, tid);
   if (nk == 0u) return;
 
   const float eps_n = max(f[0], 1e-4f);
@@ -1066,30 +1120,7 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint pq = tid; pq < R * R; pq += 128u) {
-    const uint p = pq / R, q = pq % R;
-    float s = (p == q) ? 1.0f : 0.0f;
-    for (uint i = 0; i < nk; i++) s += sh_B[i * R + p] * sh_B[i * R + q];
-    sh_L[pq] = s;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (tid == 0u) {
-    for (uint i = 0; i < R; i++) {
-      for (uint j = 0; j <= i; j++) {
-        float s = sh_L[i * R + j];
-        for (uint p = 0; p < j; p++) s -= sh_L[i * R + p] * sh_L[j * R + p];
-        if (i == j) {
-          const float diag = sqrt(max(s, 1e-6f));
-          sh_L[i * R + i] = diag;
-          sh_invL[i] = 1.0f / diag;
-        } else {
-          sh_L[i * R + j] = s * sh_invL[j];
-        }
-      }
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  gf_dpp_gram_cholesky(sh_B, sh_L, sh_invL, nk, R, tid);
 
   for (uint d = tid; d < D; d += 128u) {
     float z[16];
@@ -1098,16 +1129,7 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
       const float vi = float(in1[(ulong(e) * N + sh_idx[i]) * D + d]);
       for (uint r = 0; r < R; r++) z[r] += sh_B[i * R + r] * vi;
     }
-    for (uint i = 0; i < R; i++) {
-      float s = z[i];
-      for (uint p = 0; p < i; p++) s -= sh_L[i * R + p] * z[p];
-      z[i] = s * sh_invL[i];
-    }
-    for (int i = int(R) - 1; i >= 0; i--) {
-      float s = z[i];
-      for (uint p = uint(i + 1); p < R; p++) s -= sh_L[p * R + uint(i)] * z[p];
-      z[i] = s * sh_invL[uint(i)];
-    }
+    gf_dpp_cholesky_solve(sh_L, sh_invL, z, R);
     for (uint i = 0; i < nk; i++) {
       float yv = 0.0f;
       for (uint r = 0; r < R; r++) yv += sh_B[i * R + r] * z[r];
@@ -1169,13 +1191,7 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
   const float den = (1.0f - bd) * (1.0f - bd) + bd * bd + eps_l;
   const float inv_l = rsqrt(den);
   float dv[8];
-  float ss = 0.0f;
-  for (uint i = 0; i < n_el; i++) {
-    uint c = lane + i * 32u;
-    float v = (c < D) ? float(dr[c]) : 0.0f;
-    dv[i] = v; ss += v * v;
-  }
-  const float inv_d = rsqrt(simd_sum(ss) / float(D) + eps_n);
+  const float inv_d = gf_load_row_norm_inv(dr, D, n_el, lane, eps_n, dv);
   float db_norm[8];
   float dot_bd = 0.0f, dot_d = 0.0f;
   for (uint i = 0; i < n_el; i++) {
@@ -1198,8 +1214,9 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
   }
 }
 
-// Fast <16 KB TG-SRAM exact analytical DPP backward for N <= 64 (register dB + coalesced simd_sum + zero bank conflicts!)
-[[kernel]] void mg_dpp_gram_bwd_m1_64(
+// Exact analytical DPP backward parameterized by MAX_N (64: <16 KB TG-SRAM via register dB; 128: TG-SRAM dB)
+template <uint MAX_N>
+[[kernel]] void mg_dpp_gram_bwd_m1_t(
     const device bfloat* in0 [[buffer(0)]],
     const device bfloat* in1 [[buffer(1)]],
     const device bfloat* in2 [[buffer(2)]],
@@ -1212,6 +1229,7 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint tgp [[threadgroup_position_in_grid]]) {
+  constexpr bool USE_REG_DB = (MAX_N <= 64u);
   const uint E = u[0], N = u[1], M_ent = u[2], K = u[3], D = u[4], R = u[5];
   const uint ek = tgp;
   if (ek >= E * K) return;
@@ -1219,23 +1237,18 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
   const int my_tid = ent_meta[ulong(E) * M_ent + ulong(e) * K + k];
   const float inv_sr = rsqrt(float(max(1u, R)));
 
-  threadgroup uint sh_idx[64];
+  threadgroup uint sh_idx[MAX_N];
   threadgroup uint sh_cnt;
-  threadgroup float sh_B[64 * 16];
-  threadgroup float sh_L[16 * 16];
-  threadgroup float sh_invL[16];
-  threadgroup float sh_M[16 * 16];
-  threadgroup float sh_invB[64];
-  threadgroup float sh_Zc[16 * 65];
-  threadgroup float sh_Wc[16 * 65];
+  threadgroup float sh_B[MAX_N * 16u];
+  threadgroup float sh_L[16u * 16u];
+  threadgroup float sh_invL[16u];
+  threadgroup float sh_M[16u * 16u];
+  threadgroup float sh_dB[USE_REG_DB ? 1u : (MAX_N * 16u)];
+  threadgroup float sh_invB[MAX_N];
+  threadgroup float sh_Zc[16u * 65u];
+  threadgroup float sh_Wc[16u * 65u];
 
-  if (tid == 0u) {
-    uint cnt = 0u;
-    for (uint n = 0; n < N; n++) if (ent_meta[ulong(e) * M_ent + n] == my_tid) sh_idx[cnt++] = n;
-    sh_cnt = cnt;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint nk = sh_cnt;
+  const uint nk = gf_dpp_gather_team_idx(ent_meta, N, M_ent, e, my_tid, sh_idx, sh_cnt, tid);
   if (nk == 0u) return;
 
   const float eps_n = max(f[0], 1e-4f);
@@ -1245,38 +1258,20 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
     const float ss = simd_sum((lane < R) ? (v * v) : 0.0f);
     const float inv = rsqrt(ss / float(max(1u, R)) + eps_n);
     if (lane == 0u) sh_invB[i] = inv;
-    if (lane < R) sh_B[i * R + lane] = (v * inv) * inv_sr;
+    if (lane < R) {
+      sh_B[i * R + lane] = (v * inv) * inv_sr;
+      if (!USE_REG_DB) sh_dB[USE_REG_DB ? 0u : (i * R + lane)] = 0.0f;
+    }
   }
   for (uint pq = tid; pq < R * R; pq += 128u) sh_M[pq] = 0.0f;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint pq = tid; pq < R * R; pq += 128u) {
-    const uint p = pq / R, q = pq % R;
-    float s = (p == q) ? 1.0f : 0.0f;
-    for (uint i = 0; i < nk; i++) s += sh_B[i * R + p] * sh_B[i * R + q];
-    sh_L[pq] = s;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  gf_dpp_gram_cholesky(sh_B, sh_L, sh_invL, nk, R, tid);
 
-  if (tid == 0u) {
-    for (uint i = 0; i < R; i++) {
-      for (uint j = 0; j <= i; j++) {
-        float s = sh_L[i * R + j];
-        for (uint p = 0; p < j; p++) s -= sh_L[i * R + p] * sh_L[j * R + p];
-        if (i == j) {
-          const float diag = sqrt(max(s, 1e-6f));
-          sh_L[i * R + i] = diag;
-          sh_invL[i] = 1.0f / diag;
-        } else {
-          sh_L[i * R + j] = s * sh_invL[j];
-        }
-      }
-    }
+  float reg_dB[USE_REG_DB ? 16u : 1u];
+  if (USE_REG_DB) {
+    for (uint ki = 0u; ki < 16u; ki++) reg_dB[USE_REG_DB ? ki : 0u] = 0.0f;
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  float reg_dB[16];
-  for (uint ki = 0u; ki < 16u; ki++) reg_dB[ki] = 0.0f;
 
   for (uint d0 = 0; d0 < D; d0 += 64u) {
     const uint d_len = min(64u, D - d0);
@@ -1291,16 +1286,7 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
         const float xi = is_w ? float(in2[off]) : float(in1[off]);
         for (uint r = 0; r < R; r++) v[r] += sh_B[i * R + r] * xi;
       }
-      for (uint i = 0; i < R; i++) {
-        float sv = v[i];
-        for (uint p = 0; p < i; p++) sv -= sh_L[i * R + p] * v[p];
-        v[i] = sv * sh_invL[i];
-      }
-      for (int i = int(R) - 1; i >= 0; i--) {
-        float sv = v[i];
-        for (uint p = uint(i + 1); p < R; p++) sv -= sh_L[p * R + uint(i)] * v[p];
-        v[i] = sv * sh_invL[uint(i)];
-      }
+      gf_dpp_cholesky_solve(sh_L, sh_invL, v, R);
       if (!is_w) {
         for (uint r = 0; r < R; r++) sh_Zc[r * 65u + loc_d] = v[r];
       } else {
@@ -1337,7 +1323,11 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
         const float w0 = lo ? sh_Wc[r * 65u + lane] : 0.0f;
         const float w1 = hi ? sh_Wc[r * 65u + 32u + lane] : 0.0f;
         const float s = simd_sum(dy0 * z0 + dy1 * z1 + v0 * w0 + v1 * w1);
-        if (lane == r) reg_dB[ki] += s;
+        if (USE_REG_DB) {
+          if (lane == r) reg_dB[USE_REG_DB ? ki : 0u] += s;
+        } else {
+          if (lane == 0u) sh_dB[USE_REG_DB ? 0u : (i * R + r)] += s;
+        }
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1356,7 +1346,8 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
     if (lane < R) {
       float sub = 0.0f;
       for (uint p = 0; p < R; p++) sub += sh_B[i * R + p] * sh_M[p * R + lane];
-      d_bn = (reg_dB[ki] - sub) * inv_sr;
+      const float db_val = USE_REG_DB ? reg_dB[USE_REG_DB ? ki : 0u] : sh_dB[USE_REG_DB ? 0u : (i * R + lane)];
+      d_bn = (db_val - sub) * inv_sr;
       bn = sh_B[i * R + lane] * sqrt(float(max(1u, R)));
     }
     const float dot = simd_sum((lane < R) ? (d_bn * bn) : 0.0f) / float(max(1u, R));
@@ -1366,174 +1357,12 @@ inline void gf_tau_embed(float tau, thread float out[8]) {
   }
 }
 
-// Bounds-safe exact analytical DPP backward for N in 65..128 (coalesced simd_sum + zero bank conflicts)
-[[kernel]] void mg_dpp_gram_bwd_m1_128(
-    const device bfloat* in0 [[buffer(0)]],
-    const device bfloat* in1 [[buffer(1)]],
-    const device bfloat* in2 [[buffer(2)]],
-    const device int* ent_meta [[buffer(3)]],
-    device bfloat* out0 [[buffer(5)]],
-    device bfloat* out1 [[buffer(6)]],
-    constant uint* u [[buffer(8)]],
-    constant float* f [[buffer(9)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint tgp [[threadgroup_position_in_grid]]) {
-  const uint E = u[0], N = u[1], M_ent = u[2], K = u[3], D = u[4], R = u[5];
-  const uint ek = tgp;
-  if (ek >= E * K) return;
-  const uint e = ek / K, k = ek % K;
-  const int my_tid = ent_meta[ulong(E) * M_ent + ulong(e) * K + k];
-  const float inv_sr = rsqrt(float(max(1u, R)));
-
-  threadgroup uint sh_idx[128];
-  threadgroup uint sh_cnt;
-  threadgroup float sh_B[128 * 16];
-  threadgroup float sh_L[16 * 16];
-  threadgroup float sh_invL[16];
-  threadgroup float sh_M[16 * 16];
-  threadgroup float sh_dB[128 * 16];
-  threadgroup float sh_invB[128];
-  threadgroup float sh_Zc[16 * 65];
-  threadgroup float sh_Wc[16 * 65];
-
-  if (tid == 0u) {
-    uint cnt = 0u;
-    for (uint n = 0; n < N; n++) if (ent_meta[ulong(e) * M_ent + n] == my_tid) sh_idx[cnt++] = n;
-    sh_cnt = cnt;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint nk = sh_cnt;
-  if (nk == 0u) return;
-
-  const float eps_n = max(f[0], 1e-4f);
-  for (uint i = sg; i < nk; i += 4u) {
-    const device bfloat* br = in0 + (ulong(e) * N + sh_idx[i]) * 64ul;
-    const float v = (lane < R) ? float(br[lane]) : 0.0f;
-    const float ss = simd_sum((lane < R) ? (v * v) : 0.0f);
-    const float inv = rsqrt(ss / float(max(1u, R)) + eps_n);
-    if (lane == 0u) sh_invB[i] = inv;
-    if (lane < R) {
-      sh_B[i * R + lane] = (v * inv) * inv_sr;
-      sh_dB[i * R + lane] = 0.0f;
-    }
-  }
-  for (uint pq = tid; pq < R * R; pq += 128u) sh_M[pq] = 0.0f;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  for (uint pq = tid; pq < R * R; pq += 128u) {
-    const uint p = pq / R, q = pq % R;
-    float s = (p == q) ? 1.0f : 0.0f;
-    for (uint i = 0; i < nk; i++) s += sh_B[i * R + p] * sh_B[i * R + q];
-    sh_L[pq] = s;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (tid == 0u) {
-    for (uint i = 0; i < R; i++) {
-      for (uint j = 0; j <= i; j++) {
-        float s = sh_L[i * R + j];
-        for (uint p = 0; p < j; p++) s -= sh_L[i * R + p] * sh_L[j * R + p];
-        if (i == j) {
-          const float diag = sqrt(max(s, 1e-6f));
-          sh_L[i * R + i] = diag;
-          sh_invL[i] = 1.0f / diag;
-        } else {
-          sh_L[i * R + j] = s * sh_invL[j];
-        }
-      }
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  for (uint d0 = 0; d0 < D; d0 += 64u) {
-    const uint d_len = min(64u, D - d0);
-    const uint loc_d = tid & 63u;
-    if (loc_d < d_len) {
-      const uint d = d0 + loc_d;
-      const bool is_w = (tid >= 64u);
-      float v[16];
-      for (uint r = 0; r < R; r++) v[r] = 0.0f;
-      for (uint i = 0; i < nk; i++) {
-        const ulong off = (ulong(e) * N + sh_idx[i]) * D + d;
-        const float xi = is_w ? float(in2[off]) : float(in1[off]);
-        for (uint r = 0; r < R; r++) v[r] += sh_B[i * R + r] * xi;
-      }
-      for (uint i = 0; i < R; i++) {
-        float sv = v[i];
-        for (uint p = 0; p < i; p++) sv -= sh_L[i * R + p] * v[p];
-        v[i] = sv * sh_invL[i];
-      }
-      for (int i = int(R) - 1; i >= 0; i--) {
-        float sv = v[i];
-        for (uint p = uint(i + 1); p < R; p++) sv -= sh_L[p * R + uint(i)] * v[p];
-        v[i] = sv * sh_invL[uint(i)];
-      }
-      if (!is_w) {
-        for (uint r = 0; r < R; r++) sh_Zc[r * 65u + loc_d] = v[r];
-      } else {
-        for (uint r = 0; r < R; r++) sh_Wc[r * 65u + loc_d] = v[r];
-        for (uint i = 0; i < nk; i++) {
-          float dv = 0.0f;
-          for (uint r = 0; r < R; r++) dv += sh_B[i * R + r] * v[r];
-          out1[(ulong(e) * N + sh_idx[i]) * D + d] = bfloat(dv);
-        }
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint pq = tid; pq < R * R; pq += 128u) {
-      const uint p = pq / R, q = pq % R;
-      if (p <= q) {
-        float acc = 0.0f;
-        for (uint dc = 0; dc < d_len; dc++) {
-          acc += sh_Zc[p * 65u + dc] * sh_Wc[q * 65u + dc] + sh_Wc[p * 65u + dc] * sh_Zc[q * 65u + dc];
-        }
-        sh_M[pq] += acc;
-      }
-    }
-    for (uint i = sg; i < nk; i += 4u) {
-      const ulong base = (ulong(e) * N + sh_idx[i]) * D + d0;
-      const bool lo = (lane < d_len), hi = (lane + 32u < d_len);
-      const float dy0 = lo ? float(in2[base + lane]) : 0.0f;
-      const float dy1 = hi ? float(in2[base + 32u + lane]) : 0.0f;
-      const float v0  = lo ? float(in1[base + lane]) : 0.0f;
-      const float v1  = hi ? float(in1[base + 32u + lane]) : 0.0f;
-      for (uint r = 0; r < R; r++) {
-        const float z0 = lo ? sh_Zc[r * 65u + lane] : 0.0f;
-        const float z1 = hi ? sh_Zc[r * 65u + 32u + lane] : 0.0f;
-        const float w0 = lo ? sh_Wc[r * 65u + lane] : 0.0f;
-        const float w1 = hi ? sh_Wc[r * 65u + 32u + lane] : 0.0f;
-        const float s = simd_sum(dy0 * z0 + dy1 * z1 + v0 * w0 + v1 * w1);
-        if (lane == 0u) sh_dB[i * R + r] += s;
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  for (uint pq = tid; pq < R * R; pq += 128u) {
-    const uint p = pq / R, q = pq % R;
-    if (p > q) sh_M[pq] = sh_M[q * R + p];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  for (uint i = sg; i < nk; i += 4u) {
-    const ulong row = ulong(e) * N + sh_idx[i];
-    device bfloat* dst = out0 + row * 64ul;
-    float d_bn = 0.0f, bn = 0.0f;
-    if (lane < R) {
-      float sub = 0.0f;
-      for (uint p = 0; p < R; p++) sub += sh_B[i * R + p] * sh_M[p * R + lane];
-      d_bn = (sh_dB[i * R + lane] - sub) * inv_sr;
-      bn = sh_B[i * R + lane] * sqrt(float(max(1u, R)));
-    }
-    const float dot = simd_sum((lane < R) ? (d_bn * bn) : 0.0f) / float(max(1u, R));
-    const float inv = sh_invB[i];
-    dst[lane] = (lane < R) ? bfloat((d_bn - bn * dot) * inv) : bfloat(0.0f);
-    dst[32u + lane] = bfloat(0.0f);
-  }
-}
+template [[host_name("mg_dpp_gram_bwd_m1_64")]] [[kernel]] void mg_dpp_gram_bwd_m1_t<64u>(
+    const device bfloat*, const device bfloat*, const device bfloat*, const device int*,
+    device bfloat*, device bfloat*, constant uint*, constant float*, uint, uint, uint, uint);
+template [[host_name("mg_dpp_gram_bwd_m1_128")]] [[kernel]] void mg_dpp_gram_bwd_m1_t<128u>(
+    const device bfloat*, const device bfloat*, const device bfloat*, const device int*,
+    device bfloat*, device bfloat*, constant uint*, constant float*, uint, uint, uint, uint);
 
 // ============================================================================
 // 6. MG_OP_GRAPH_SLICE_NORM & BWD
