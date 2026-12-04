@@ -2086,20 +2086,29 @@ def _check_single_crossing_direct_ring(
             )
 
     # Certificate 2: Send-Lane Credit & Acyclic Direct-Chain Certificate.
-    # Direct-clique (max_hop <= 1) has zero relay cycles; non-clique (max_hop > 1) requires
-    # total in-flight WRs across peers to fit strictly inside the non-blocking lane window.
+    # Direct-clique (max_hop <= 1) requires each single strip push to fit within per-port
+    # lane_wr_depth; non-clique (max_hop > 1) requires total in-flight WRs across peers to
+    # fit strictly inside the non-blocking multi-gen relay window.
+    strip_pages = max(1, ppf // max(1, s_c))
+    total_wrs_per_strip = max(1, int(link.n_peers)) * ((strip_pages + bulk - 1) // bulk)
     if link.max_hop > 1:
         credit_window = int(caps.lane_wr_depth) // max(
             1, int(caps.gen_slots) * max(1, int(link.n_relayed_peers))
         )
         wrs_per_peer_frame = (ppf + bulk - 1) // bulk
         total_wrs_in_flight = max(1, int(link.n_peers)) * wrs_per_peer_frame
-        strip_pages = max(1, ppf // max(1, s_c))
-        total_wrs_per_strip = max(1, int(link.n_peers)) * ((strip_pages + bulk - 1) // bulk)
         if total_wrs_per_strip > credit_window or total_wrs_in_flight > credit_window:
             reasons.append(
                 f"crossing[{spec.crossing_id}]: relay WR credit exceeded "
                 f"(wrs_strip={total_wrs_per_strip}, wrs_frame={total_wrs_in_flight} > limit={credit_window})"
+            )
+    else:
+        ports = max(1, int(link.n_direct_ports))
+        wrs_per_port = (total_wrs_per_strip + ports - 1) // ports
+        if wrs_per_port > int(caps.lane_wr_depth):
+            reasons.append(
+                f"crossing[{spec.crossing_id}]: direct-port WR depth exceeded "
+                f"(wrs_per_port={wrs_per_port} > lane_wr_depth={caps.lane_wr_depth})"
             )
 
     return (len(reasons) == 0, tuple(reasons))

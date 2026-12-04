@@ -554,14 +554,18 @@ static inline int mesh_caps_verify_crossing_plan(const struct mesh_dma_caps *cap
   }
 
   /* Certificate 2: Direct-clique or credit-safe RDMA send-lane WR depth. */
+  const uint32_t f_s = (s > 1u) ? (ppf / s) : ppf;
+  const uint32_t n_peers = spec->link.n_peers ? spec->link.n_peers : 1u;
+  const uint32_t chunks_per_peer = (f_s + bulk_stride - 1u) / bulk_stride;
+  const uint32_t total_wrs_per_strip = chunks_per_peer * n_peers;
   if (spec->link.max_hop > 1u) {
-    const uint32_t f_s = (s > 1u) ? (ppf / s) : ppf;
-    const uint32_t n_peers = spec->link.n_peers ? spec->link.n_peers : 1u;
-    const uint32_t chunks_per_peer = (f_s + bulk_stride - 1u) / bulk_stride;
-    const uint32_t total_wrs_per_strip = chunks_per_peer * n_peers;
     const uint32_t rel = spec->link.n_relayed_peers > 0u ? spec->link.n_relayed_peers : 1u;
     const uint32_t wr_budget = caps->lane_wr_depth / (gen_slots * rel);
     if (total_wrs_per_strip > wr_budget) return -EINVAL;
+  } else {
+    const uint32_t ports = spec->link.active_direct_ports ? spec->link.active_direct_ports : 1u;
+    const uint32_t wrs_per_port = (total_wrs_per_strip + ports - 1u) / ports;
+    if (wrs_per_port > caps->lane_wr_depth) return -EINVAL;
   }
   return 0;
 }
