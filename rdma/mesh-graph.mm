@@ -8406,8 +8406,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               const uint32_t b_bits = (cdesc.atom == MG_ATOM_ZERO)
                   ? 0u
                   : ((((op.u[6] >> 22u) & 0x7u) != 0u) ? ((op.u[6] >> 22u) & 0x7u) : 2u);
-              const bool use_ks4_32 = (M <= 64u && (K >= 256u));
-              const uint32_t tsz_l = use_ks4_32 ? 32u : 64u;
+              const bool use_ks2_16 = (M <= 16u && (K >= 128u));
+              const bool use_ks4_32 = (!use_ks2_16 && M <= 64u && (K >= 256u));
+              const uint32_t tsz_l = use_ks2_16 ? 16u : (use_ks4_32 ? 32u : 64u);
+              const uint32_t tg_th = use_ks2_16 ? 64u : 128u;
               const uint32_t grid_x = (M + tsz_l - 1u) / tsz_l;
               const uint32_t grid_y = (N + tsz_l - 1u) / tsz_l;
 
@@ -8457,7 +8459,9 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               }
 
               const uint32_t fpub_fc = fused_pub ? 1u : 0u;
-              const char* kbase = use_ks4_32 ? "mg_wcodec_stream_lut_i8_nax_32_ks4" : "mg_wcodec_stream_lut_i8_nax_64";
+              const char* kbase = use_ks2_16 ? "mg_wcodec_stream_lut_i8_nax_16_ks2"
+                                             : (use_ks4_32 ? "mg_wcodec_stream_lut_i8_nax_32_ks4"
+                                                           : "mg_wcodec_stream_lut_i8_nax_64");
               std::string key = std::string(kbase) + "_b" + std::to_string(b_bits) + "_p" + std::to_string(fpub_fc);
               id<MTLComputePipelineState> lut_pso = nil;
               auto it_p = g->psos.find(key);
@@ -8500,7 +8504,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                 [enc setBytes:pub_cfg_words length:static_cast<NSUInteger>(pub_cfg_len) * sizeof(uint32_t) atIndex:10];
               }
               [enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, 1)
-                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                  threadsPerThreadgroup:MTLSizeMake(tg_th, 1, 1)];
               if (do_pub && !is_packed && !fused_pub) {
                 if (concurrent) emit_buf_barrier(enc, by.mtl);
                 encode_publish_only(g, enc, by, cid, g_slot, op.dtype);

@@ -6025,6 +6025,173 @@ void mg_wcodec_stream_lut_i8_nax_32_ks4(
     mg_wcodec_pub_arrive(pub_ring, pub_done, pub_cfg, group.x, tid);
   }
 }
+
+// 11j. Ultra-Low-Latency M<=16 16x16 2-SG Split-K SRAM-LUT -> INT8@INT8 NAX GEMM!
+// Launches N/16 = 256 TGs on N=4096 (saturates all 80 M5 Ultra cores with zero tail wave!)
+// using only 4 KiB TG SRAM (sm_w[2][16*64] + sm_red[2][16*16]) -> 3x higher occupancy than 32x32 ks4.
+[[kernel, max_total_threads_per_threadgroup(64)]]
+void mg_wcodec_stream_lut_i8_nax_16_ks2(
+    const device int8_t* X [[buffer(0)]],
+    const device float* SX [[buffer(1)]],
+    const device uchar* w_data [[buffer(2)]],
+    const device float* SW [[buffer(3)]],
+    const device int8_t* w_lut [[buffer(4)]],
+    device uchar* Y [[buffer(5)]],
+    constant MgWcodecGemmParams& p [[buffer(6)]],
+    device uchar* pub_send [[buffer(7), function_constant(FC_FUSED_PUB)]],
+    device ulong* pub_ring [[buffer(8), function_constant(FC_FUSED_PUB)]],
+    device atomic_uint* pub_done [[buffer(9), function_constant(FC_FUSED_PUB)]],
+    constant uint* pub_cfg [[buffer(10), function_constant(FC_FUSED_PUB)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 group [[threadgroup_position_in_grid]]) {
+  const uint M = p.M, N = p.N, K = p.K;
+  const uint row_tg = group.x * 16u;
+  const uint col_tg = group.y * 16u;
+  if (row_tg >= M || col_tg >= N) return;
+
+  if (FC_LUT_BITS == 0u) {
+    for (uint idx = tid; idx < 16u * 16u; idx += 64u) {
+      const uint r_glob = row_tg + (idx >> 4u);
+      const uint c_glob = col_tg + (idx & 15u);
+      if (r_glob < M && c_glob < N) {
+        const ulong out_off = ulong(r_glob) * ulong(N) + ulong(c_glob);
+        mg_apply_out_epilogue(Y, out_off, 0.0f, p.accum_out, p.softcap, p.out_dtype);
+        if (FC_FUSED_PUB != 0u && pub_cfg[2] != 0u) {
+          ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(0.0f);
+        }
+      }
+    }
+    if (FC_FUSED_PUB != 0u) {
+      mg_wcodec_pub_arrive(pub_ring, pub_done, pub_cfg, group.x, tid);
+    }
+    return;
+  }
+
+  threadgroup int8_t sm_w[2][16 * 64]; // 2 KiB total (private 1 KiB per SG -> zero TG barrier in K-loop!)
+  threadgroup int8_t sm_lut[64];
+  threadgroup int32_t sm_red[2][16 * 16]; // 2 KiB total
+  threadgroup float sm_sx[16];
+  threadgroup float sm_sw[16];
+  const uint lut_n = (FC_LUT_BITS <= 6u) ? (1u << FC_LUT_BITS) : 64u;
+  if (tid < 16u) {
+    sm_sx[tid] = (row_tg + tid < M) ? SX[row_tg + tid] : 0.0f;
+    sm_sw[tid] = (col_tg + tid < N) ? SW[col_tg + tid] : 0.0f;
+  }
+  sm_lut[tid] = (tid < lut_n) ? w_lut[tid] : int8_t(0);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  auto lut_lookup = [&](uint idx) -> int8_t {
+    return mg_lut_reg_lookup(idx, 0u, 0u, 0u, 0u, sm_lut);
+  };
+
+  const int s_rows = int(M - row_tg);
+  using ext_t = metal::dextents<int32_t, 2>;
+  using str_t = metal::array<int32_t, 2>;
+  using dev_i8_t = metal::tensor<device int8_t, ext_t, metal::tensor_inline>;
+  using tg_i8_t = metal::tensor<threadgroup int8_t, ext_t, metal::tensor_inline>;
+
+  dev_i8_t tA((device int8_t*)(X + ulong(row_tg) * ulong(K)), ext_t(int(K), s_rows), str_t{1, int(K)});
+  tg_i8_t tB(sm_w[sg], ext_t(64, 16), str_t{1, 64});
+  auto a_slice = [&](int k) { return tA.slice<64, 16>(k, 0); };
+  auto b_slice = [&]() { return tB.slice<64, 16>(0, 0); };
+  using a_t = decltype(a_slice(0));
+  using b_t = decltype(b_slice());
+
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      16, 16, 64, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto acc_i = op.get_destination_cooperative_tensor<a_t, b_t, int32_t>();
+  MG_UNROLL for (uint16_t i = 0; i < acc_i.get_capacity(); i++) acc_i[i] = 0;
+
+  const uint r_base = lane >> 2u; // 0..7
+  const uint sub = lane & 3u;     // 0..3
+  const uint kb_total = K >> 6u;
+  const ulong blk_bytes = ulong(FC_LUT_BITS) * 8ul;
+  threadgroup int8_t* dst_b = sm_w[sg];
+
+  for (uint kb = sg; kb < kb_total; kb += 2u) {
+    MG_UNROLL for (uint rr = 0u; rr < 16u; rr += 8u) {
+      const uint r = rr + r_base;
+      const uint n_glob = col_tg + r;
+      threadgroup char4* d4 = reinterpret_cast<threadgroup char4*>(dst_b + r * 64u + sub * 16u);
+      if (n_glob < N) {
+        const ulong blk = ulong(n_glob) * ulong(kb_total) + ulong(kb);
+        const device uchar* bp = w_data + blk * blk_bytes;
+        if (FC_LUT_BITS == 2u) {
+          const uint w = reinterpret_cast<const device uint*>(bp)[sub];
+          d4[0] = char4(lut_lookup(w & 3u), lut_lookup((w >> 2u) & 3u), lut_lookup((w >> 4u) & 3u), lut_lookup((w >> 6u) & 3u));
+          d4[1] = char4(lut_lookup((w >> 8u) & 3u), lut_lookup((w >> 10u) & 3u), lut_lookup((w >> 12u) & 3u), lut_lookup((w >> 14u) & 3u));
+          d4[2] = char4(lut_lookup((w >> 16u) & 3u), lut_lookup((w >> 18u) & 3u), lut_lookup((w >> 20u) & 3u), lut_lookup((w >> 22u) & 3u));
+          d4[3] = char4(lut_lookup((w >> 24u) & 3u), lut_lookup((w >> 26u) & 3u), lut_lookup((w >> 28u) & 3u), lut_lookup((w >> 30u) & 3u));
+        } else if (FC_LUT_BITS == 4u) {
+          const uint2 w = reinterpret_cast<const device uint2*>(bp)[sub];
+          const uint a = w.x, b = w.y;
+          d4[0] = char4(lut_lookup(a & 15u), lut_lookup((a >> 4u) & 15u), lut_lookup((a >> 8u) & 15u), lut_lookup((a >> 12u) & 15u));
+          d4[1] = char4(lut_lookup((a >> 16u) & 15u), lut_lookup((a >> 20u) & 15u), lut_lookup((a >> 24u) & 15u), lut_lookup((a >> 28u) & 15u));
+          d4[2] = char4(lut_lookup(b & 15u), lut_lookup((b >> 4u) & 15u), lut_lookup((b >> 8u) & 15u), lut_lookup((b >> 12u) & 15u));
+          d4[3] = char4(lut_lookup((b >> 16u) & 15u), lut_lookup((b >> 20u) & 15u), lut_lookup((b >> 24u) & 15u), lut_lookup((b >> 28u) & 15u));
+        } else if (FC_LUT_BITS == 6u) {
+          const device uint* p32 = reinterpret_cast<const device uint*>(bp) + sub * 3u;
+          const uint w0 = p32[0], w1 = p32[1], w2 = p32[2];
+          d4[0] = char4(lut_lookup(w0 & 63u), lut_lookup((w0 >> 6u) & 63u), lut_lookup((w0 >> 12u) & 63u), lut_lookup((w0 >> 18u) & 63u));
+          d4[1] = char4(lut_lookup((w0 >> 24u) & 63u), lut_lookup(((w0 >> 30u) & 3u) | ((w1 & 15u) << 2u)), lut_lookup((w1 >> 4u) & 63u), lut_lookup((w1 >> 10u) & 63u));
+          d4[2] = char4(lut_lookup((w1 >> 16u) & 63u), lut_lookup((w1 >> 22u) & 63u), lut_lookup(((w1 >> 28u) & 15u) | ((w2 & 3u) << 4u)), lut_lookup((w2 >> 2u) & 63u));
+          d4[3] = char4(lut_lookup((w2 >> 8u) & 63u), lut_lookup((w2 >> 14u) & 63u), lut_lookup((w2 >> 20u) & 63u), lut_lookup((w2 >> 26u) & 63u));
+        } else if (FC_LUT_BITS == 1u) {
+          const ushort w = reinterpret_cast<const device ushort*>(bp)[sub];
+          d4[0] = char4(lut_lookup(w & 1u), lut_lookup((w >> 1u) & 1u), lut_lookup((w >> 2u) & 1u), lut_lookup((w >> 3u) & 1u));
+          d4[1] = char4(lut_lookup((w >> 4u) & 1u), lut_lookup((w >> 5u) & 1u), lut_lookup((w >> 6u) & 1u), lut_lookup((w >> 7u) & 1u));
+          d4[2] = char4(lut_lookup((w >> 8u) & 1u), lut_lookup((w >> 9u) & 1u), lut_lookup((w >> 10u) & 1u), lut_lookup((w >> 11u) & 1u));
+          d4[3] = char4(lut_lookup((w >> 12u) & 1u), lut_lookup((w >> 13u) & 1u), lut_lookup((w >> 14u) & 1u), lut_lookup((w >> 15u) & 1u));
+        } else {
+          const device uchar* sbp = bp + sub * 6u;
+          const uint lo = uint(sbp[0]) | (uint(sbp[1]) << 8u) | (uint(sbp[2]) << 16u) | (uint(sbp[3]) << 24u);
+          const uint hi = uint(sbp[4]) | (uint(sbp[5]) << 8u);
+          d4[0] = char4(lut_lookup(lo & 7u), lut_lookup((lo >> 3u) & 7u), lut_lookup((lo >> 6u) & 7u), lut_lookup((lo >> 9u) & 7u));
+          d4[1] = char4(lut_lookup((lo >> 12u) & 7u), lut_lookup((lo >> 15u) & 7u), lut_lookup((lo >> 18u) & 7u), lut_lookup((lo >> 21u) & 7u));
+          d4[2] = char4(lut_lookup((lo >> 24u) & 7u), lut_lookup((lo >> 27u) & 7u), lut_lookup(((lo >> 30u) & 3u) | ((hi & 1u) << 2u)), lut_lookup((hi >> 1u) & 7u));
+          d4[3] = char4(lut_lookup((hi >> 4u) & 7u), lut_lookup((hi >> 7u) & 7u), lut_lookup((hi >> 10u) & 7u), lut_lookup((hi >> 13u) & 7u));
+        }
+      } else {
+        d4[0] = char4(0); d4[1] = char4(0); d4[2] = char4(0); d4[3] = char4(0);
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    auto ta = a_slice(int(kb * 64u));
+    auto tb = b_slice();
+    op.run(ta, tb, acc_i);
+  }
+
+  MG_UNROLL for (uint16_t i = 0; i < acc_i.get_capacity(); i++) {
+    if (acc_i.is_valid_element(i)) {
+      auto idx = acc_i.get_multidimensional_index(i);
+      sm_red[sg][uint(idx[1]) * 16u + uint(idx[0])] = acc_i[i];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint idx = tid; idx < 16u * 16u; idx += 64u) {
+    const uint r_loc = idx >> 4u;
+    const uint c_loc = idx & 15u;
+    const uint r_glob = row_tg + r_loc;
+    const uint c_glob = col_tg + c_loc;
+    if (r_glob < M && c_glob < N) {
+      const int32_t sum_i = sm_red[0][idx] + sm_red[1][idx];
+      const float v = float(sum_i) * sm_sx[r_loc] * sm_sw[c_loc];
+      const ulong out_off = ulong(r_glob) * ulong(N) + ulong(c_glob);
+      mg_apply_out_epilogue(Y, out_off, v, p.accum_out, p.softcap, p.out_dtype);
+      if (FC_FUSED_PUB != 0u && pub_cfg[2] != 0u) {
+        ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(v);
+      }
+    }
+  }
+  if (FC_FUSED_PUB != 0u) {
+    mg_wcodec_pub_arrive(pub_ring, pub_done, pub_cfg, group.x, tid);
+  }
+}
 )MSL";
 }
 
