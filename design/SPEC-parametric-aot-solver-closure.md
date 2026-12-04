@@ -134,3 +134,12 @@ Every emitted plan MUST satisfy **all** of the following exact integer/graph con
   - `TP4 M=256 lut2`: `2.053 ms` (prior `unique_bulk8 < 8` regression) → `1.845 ms` (`DB_GATHER` via credit certificate) → **`1.742 ms` (`157.8 cluster dTOPS`, `max_rel_err = 0.00265`)** with unified fused epilogue.
   - `TP4 M=1024 lut2`: **`6.099 ms` (`180.3 cluster dTOPS`, `max_rel_err = 0.00367`)**, zero deadlock (`DB_GATHER` selected by credit certificate).
   - `TP4 M=1024 zero`: **`6.702 ms` (`max_rel_err = 0.00000`)**.
+
+- **Streams A–E Live Verification (`aea110ba5` → `7f6631f4a`):**
+  - **Repo-wide Zero-NumPy Audit:** `bin/mesh-no-numpy-guard.py --check compiler/mesh_compiler rdma examples` → **0 violations** (down from 79 in `rdma/` + `examples/` and 2 in `compiler/mesh_compiler/`).
+  - **IR Oracle:** `ir_oracle.run_ir_oracle()` → **`ok=True` across all 7 suites**.
+  - **Zero-Heuristic `rdma/mesh-graph.mm`:** 0 remaining `M <= 4/8/16/64` / `tgs_64 < 160` / `tgs_128x64 >= 128` linear/wcodec heuristics (all 19 replaced by closed-form DP in `rdma/mesh-caps.h`); `etc/air-capabilities.json` has 0 `"tile_policy"` blocks.
+  - **Metal 4.0 Outlier Split & Bridged Shaders:** `FC_SPARSE_OUTLIER` (`[[function_constant(12)]]`), `mg_wcodec_stream_lut_rvq2_i8_nax_64`, `mg_wcodec_lattice_{e8,d4}_unpack_i8`, `mg_wcodec_dual_rvq_unpack_i8`, and `mg_wcodec_{mealy_,}rans_decode_i8` all compile with **0 errors** under `metal -std=metal4.0`.
+  - **Live 2-Phase 1-Hop Acyclic `DIRECT_RING` vs Flat `DB_GATHER` on 4× M5 Ultra Studios (Exact Cross-Rank AllReduce):**
+    - `TP4 M=256 lut2`: **2-phase 1-hop `DIRECT_RING` = `1.576 ms` (`197.0 µs/L`, `174.4 cluster dTOPS`, `max_rel_err = 0.00265`)** — beats flat `DB_GATHER` (`1.742 ms`, `217.8 µs/L`) by **`1.105×`** because both phases satisfy `wrs_per_port <= lane_wr_depth (64)`.
+    - `TP4 M=1024 lut2`: flat multipath `DB_GATHER` = **`762.4 µs/L` (`180.3 dTOPS`, `err = 0.00367`)** beats 2-phase 1-hop (`1282.0 µs/L`, `err = 0.00367`) because Phase 1 `{1↔3}` funnels 8 MiB over a single 80 Gbps cable (`800 µs`) and exceeds `wrs_per_port <= 64` (`256 > 64`). Enforcing `wrs_per_port <= lane_wr_depth` on 1-hop links in `rdma/mesh-caps.h` + `hardware_model.py` (and keeping 1-hop link summaries strictly 1-hop in `rdma/mesh-gpu-ring.c`) eliminates the deadlock and lets the AOT cost model select the exact Pareto winner at each batch size.
