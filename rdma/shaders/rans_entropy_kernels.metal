@@ -202,3 +202,49 @@ kernel void rans32_compact_encode_had_int6(
     out_states[ulong(row) * 32u + lane] = state;
     out_counts[ulong(row) * 32u + lane] = uint16_t(count);
 }
+
+kernel void rans32_decode_lut_i8(
+    device const uint16_t* in_words [[buffer(0)]],
+    device const uint32_t* in_states [[buffer(1)]],
+    device const uint16_t* in_counts [[buffer(2)]],
+    device const uint32_t* dec_slot_lut [[buffer(3)]],
+    device const int8_t* w_lut [[buffer(4)]],
+    device int8_t* out_q [[buffer(5)]],
+    constant uint& rows [[buffer(6)]],
+    constant uint& cols [[buffer(7)]],
+    constant uint& max_words_per_lane [[buffer(8)]],
+    constant uint& lut_mask [[buffer(9)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (row >= rows) return;
+
+    threadgroup uint32_t tg_lut[RANS_M];
+    threadgroup int8_t sm_lut[64];
+    for (uint i = lane; i < RANS_M; i += 32u) {
+        tg_lut[i] = dec_slot_lut[i];
+    }
+    for (uint i = lane; i < 64u; i += 32u) {
+        sm_lut[i] = w_lut[i];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const uint16_t* src = in_words + ulong(row) * 32ul * max_words_per_lane + lane;
+    uint state = in_states[ulong(row) * 32ul + lane];
+    int ptr = int(in_counts[ulong(row) * 32ul + lane]);
+    device int8_t* dst = out_q + ulong(row) * cols;
+    const uint steps = cols >> 5u;
+
+    for (uint s = 0u; s < steps; ++s) {
+        const uint slot = state & (RANS_M - 1u);
+        const uint packed = tg_lut[slot];
+        const uint sym = packed & 0xFFu;
+        const uint freq = (packed >> 8u) & 0xFFFu;
+        const uint bias = packed >> 20u;
+        state = freq * (state >> RANS_M_BITS) + bias;
+        if (state < RANS_L) {
+            state = (state << 16u) | uint(src[(--ptr) << 5u]);
+        }
+        dst[(s << 5u) + lane] = sm_lut[sym & lut_mask];
+    }
+}

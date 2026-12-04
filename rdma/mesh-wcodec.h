@@ -5633,6 +5633,168 @@ void mg_wcodec_i8_nax_fc_64(
 //   - b=6:   64-byte threadgroup int8_t sm_lut[64] (1 cacheline)!
 constant uint FC_LUT_BITS [[function_constant(10)]];
 constant uint FC_FUSED_PUB [[function_constant(11)]];
+constant uint FC_SPARSE_OUTLIER [[function_constant(12)]];
+constant bool FC_HAS_SPARSE_OUTLIER =
+    is_function_constant_defined(FC_SPARSE_OUTLIER) && (FC_SPARSE_OUTLIER != 0u);
+constant uint FC_SPARSE_OUTLIER_K =
+    is_function_constant_defined(FC_SPARSE_OUTLIER) ? FC_SPARSE_OUTLIER : 0u;
+
+constant uint MG_RANS_M_BITS = 10u;
+constant uint MG_RANS_M = 1u << MG_RANS_M_BITS;
+constant uint MG_RANS_L = 1u << 16u;
+constant int MG_MEALY_ALPHA_Q4[8] = { 0, 4, 8, 10, 12, 14, 15, 16 };
+
+inline int32_t mg_wcodec_sparse_outlier_dot_i8(
+    const device int8_t* X_row,
+    const device uchar* sp_idx,
+    const device int8_t* sp_val,
+    uint n_glob,
+    uint K,
+    uint k_out) {
+  const uint kb_total = K >> 6u;
+  const ulong row_base = ulong(n_glob) * ulong(kb_total) * ulong(k_out);
+  int32_t acc = 0;
+  for (uint kb = 0u; kb < kb_total; ++kb) {
+    const uint k_base = kb << 6u;
+    const ulong blk_base = row_base + ulong(kb) * ulong(k_out);
+    for (uint si = 0u; si < k_out; ++si) {
+      const uint col = k_base + uint(sp_idx[blk_base + si] & 63u);
+      acc += int32_t(X_row[col]) * int32_t(sp_val[blk_base + si]);
+    }
+  }
+  return acc;
+}
+
+// Bridged Metal 4 int8-codomain unpack/decode helpers for E8/D4 lattice coset,
+// dual-stage / 4-stage RVQ, and warp-parallel rANS / Mealy-rANS streams.
+inline void mg_wcodec_lattice_e8_unpack_i8(
+    const device int8_t* in_z,
+    uchar coset_bit,
+    thread char4& out_lo,
+    thread char4& out_hi) {
+  const int c = int(coset_bit & 1u);
+  out_lo = char4(
+      int8_t(clamp((int(in_z[0]) << 1) + c, -127, 127)),
+      int8_t(clamp((int(in_z[1]) << 1) + c, -127, 127)),
+      int8_t(clamp((int(in_z[2]) << 1) + c, -127, 127)),
+      int8_t(clamp((int(in_z[3]) << 1) + c, -127, 127)));
+  out_hi = char4(
+      int8_t(clamp((int(in_z[4]) << 1) + c, -127, 127)),
+      int8_t(clamp((int(in_z[5]) << 1) + c, -127, 127)),
+      int8_t(clamp((int(in_z[6]) << 1) + c, -127, 127)),
+      int8_t(clamp((int(in_z[7]) << 1) + c, -127, 127)));
+}
+
+inline void mg_wcodec_lattice_e8_unpack_i8(
+    int z0,
+    int z1,
+    uchar coset_bit,
+    thread char& out_a,
+    thread char& out_b) {
+  const int c = int(coset_bit & 1u);
+  out_a = char(clamp((z0 << 1) + c, -127, 127));
+  out_b = char(clamp((z1 << 1) + c, -127, 127));
+}
+
+inline void mg_wcodec_lattice_d4_unpack_i8(
+    const device int8_t* in_z,
+    uchar coset_bit,
+    thread char4& out_v) {
+  const int c = int(coset_bit & 1u);
+  out_v = char4(
+      int8_t(clamp((int(in_z[0]) << 1) + c, -127, 127)),
+      int8_t(clamp((int(in_z[1]) << 1) + c, -127, 127)),
+      int8_t(clamp((int(in_z[2]) << 1) + c, -127, 127)),
+      int8_t(clamp((int(in_z[3]) << 1) + c, -127, 127)));
+}
+
+inline void mg_wcodec_lattice_d4_unpack_i8(
+    int z0,
+    int z1,
+    uchar coset_bit,
+    thread char& out_a,
+    thread char& out_b) {
+  const int c = int(coset_bit & 1u);
+  out_a = char(clamp((z0 << 1) + c, -127, 127));
+  out_b = char(clamp((z1 << 1) + c, -127, 127));
+}
+
+inline int8_t mg_wcodec_dual_rvq_unpack_i8(
+    const threadgroup int8_t* sm_lut0,
+    const threadgroup int8_t* sm_lut1,
+    uint i0,
+    uint i1,
+    uint mask) {
+  return int8_t(clamp(int(sm_lut0[i0 & mask]) + int(sm_lut1[i1 & mask]), -127, 127));
+}
+
+inline char mg_wcodec_dual_rvq_unpack_i8(
+    const threadgroup char* sm_lut0,
+    const threadgroup char* sm_lut1,
+    uint i0,
+    uint i1,
+    uint mask) {
+  return char(clamp(int(sm_lut0[i0 & mask]) + int(sm_lut1[i1 & mask]), -127, 127));
+}
+
+inline char4 mg_wcodec_dual_rvq_unpack_i8(
+    const threadgroup char4* tg0,
+    const threadgroup char4* tg1,
+    uint i0,
+    uint i1) {
+  return char4(clamp(int4(tg0[i0]) + int4(tg1[i1]), int4(-127), int4(127)));
+}
+
+inline void mg_wcodec_dual_rvq4_unpack_i8(
+    const threadgroup char4* tg0,
+    const threadgroup char4* tg1,
+    const threadgroup char4* tg2,
+    const threadgroup char4* tg3,
+    uchar4 idx,
+    thread char4& out_lo,
+    thread char4& out_hi) {
+  const uint i0 = uint(idx.x) << 1u;
+  const uint i1 = uint(idx.y) << 1u;
+  const uint i2 = uint(idx.z) << 1u;
+  const uint i3 = uint(idx.w) << 1u;
+  out_lo = char4(clamp(int4(tg0[i0]) + int4(tg1[i1]) + int4(tg2[i2]) + int4(tg3[i3]), int4(-127), int4(127)));
+  out_hi = char4(clamp(int4(tg0[i0 + 1u]) + int4(tg1[i1 + 1u]) + int4(tg2[i2 + 1u]) + int4(tg3[i3 + 1u]), int4(-127), int4(127)));
+}
+
+inline int8_t mg_wcodec_rans_decode_i8(
+    thread uint& state,
+    thread int& ptr,
+    const device uint16_t* src_lane,
+    const threadgroup uint32_t* tg_lut) {
+  const uint slot = state & (MG_RANS_M - 1u);
+  const uint packed = tg_lut[slot];
+  const int8_t val = int8_t(packed & 0xFFu);
+  const uint freq = (packed >> 8u) & 0xFFFu;
+  const uint bias = packed >> 20u;
+  state = freq * (state >> MG_RANS_M_BITS) + bias;
+  if (state < MG_RANS_L) {
+    state = (state << 16u) | uint(src_lane[(--ptr) << 5u]);
+  }
+  return val;
+}
+
+inline int8_t mg_wcodec_mealy_rans_decode_i8(
+    thread uint& state,
+    thread int& ptr,
+    const device uint16_t* src_lane,
+    const threadgroup uint32_t* tg_lut_ctx0,
+    const threadgroup uint32_t* tg_lut_ctx1,
+    int8_t prev_i8,
+    uint alpha_idx,
+    int ctx_thresh_i8,
+    bool is_key) {
+  const int pv = is_key ? 0 : int(prev_i8);
+  const bool use_hi = is_key || (abs(pv) > ctx_thresh_i8);
+  const threadgroup uint32_t* tbl = use_hi ? tg_lut_ctx1 : tg_lut_ctx0;
+  const int8_t q = mg_wcodec_rans_decode_i8(state, ptr, src_lane, tbl);
+  const int pred = (MG_MEALY_ALPHA_Q4[alpha_idx & 7u] * pv) >> 4;
+  return int8_t(clamp(pred + int(q), -127, 127));
+}
 
 inline void mg_wcodec_pub_arrive(
     device ulong* pub_ring,
@@ -5671,6 +5833,22 @@ inline int8_t mg_lut_reg_lookup(uint idx, uint w0, uint w1, uint w2, uint w3, co
   return sm_lut[idx & mask];
 }
 
+inline int8_t mg_lut_rvq2_lookup(
+    uint i0,
+    uint i1,
+    uint w0_s0,
+    uint w0_s1,
+    const threadgroup int8_t* sm_lut0,
+    const threadgroup int8_t* sm_lut1) {
+  if (FC_LUT_BITS <= 2u) {
+    const int v0 = int(int8_t((w0_s0 >> ((i0 & 3u) << 3u)) & 0xFFu));
+    const int v1 = int(int8_t((w0_s1 >> ((i1 & 3u) << 3u)) & 0xFFu));
+    return int8_t(clamp(v0 + v1, -127, 127));
+  }
+  const uint mask = (FC_LUT_BITS <= 6u) ? ((1u << FC_LUT_BITS) - 1u) : 63u;
+  return mg_wcodec_dual_rvq_unpack_i8(sm_lut0, sm_lut1, i0, i1, mask);
+}
+
 [[kernel, max_total_threads_per_threadgroup(128)]]
 void mg_wcodec_stream_lut_i8_nax_64(
     const device int8_t* X [[buffer(0)]],
@@ -5684,6 +5862,8 @@ void mg_wcodec_stream_lut_i8_nax_64(
     device ulong* pub_ring [[buffer(8), function_constant(FC_FUSED_PUB)]],
     device atomic_uint* pub_done [[buffer(9), function_constant(FC_FUSED_PUB)]],
     constant uint* pub_cfg [[buffer(10), function_constant(FC_FUSED_PUB)]],
+    const device uchar* sp_idx [[buffer(11), function_constant(FC_HAS_SPARSE_OUTLIER)]],
+    const device int8_t* sp_val [[buffer(12), function_constant(FC_HAS_SPARSE_OUTLIER)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -5698,10 +5878,16 @@ void mg_wcodec_stream_lut_i8_nax_64(
       const uint r_glob = row_tg + (idx >> 6u);
       const uint c_glob = col_tg + (idx & 63u);
       if (r_glob < M && c_glob < N) {
+        float v = 0.0f;
+        if (FC_HAS_SPARSE_OUTLIER) {
+          const int32_t sp_i = mg_wcodec_sparse_outlier_dot_i8(
+              X + ulong(r_glob) * ulong(K), sp_idx, sp_val, c_glob, K, FC_SPARSE_OUTLIER_K);
+          v = float(sp_i) * SX[r_glob] * SW[c_glob];
+        }
         const ulong out_off = ulong(r_glob) * ulong(N) + ulong(c_glob);
-        mg_apply_out_epilogue(Y, out_off, 0.0f, p.accum_out, p.softcap, p.out_dtype);
+        mg_apply_out_epilogue(Y, out_off, v, p.accum_out, p.softcap, p.out_dtype);
         if (FC_FUSED_PUB != 0u && pub_cfg[2] != 0u) {
-          ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(0.0f);
+          ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(v);
         }
       }
     }
@@ -5841,7 +6027,12 @@ void mg_wcodec_stream_lut_i8_nax_64(
         uint r_glob = row_tg + r_loc;
         uint c_glob = col_tg + c_loc;
         if (r_glob < M && c_glob < N) {
-          float v = float(acc_i[i]) * sm_sx[r_loc] * sm_sw[c_loc];
+          int32_t total_i = acc_i[i];
+          if (FC_HAS_SPARSE_OUTLIER) {
+            total_i += mg_wcodec_sparse_outlier_dot_i8(
+                X + ulong(r_glob) * ulong(K), sp_idx, sp_val, c_glob, K, FC_SPARSE_OUTLIER_K);
+          }
+          float v = float(total_i) * sm_sx[r_loc] * sm_sw[c_loc];
           const ulong out_off = ulong(r_glob) * ulong(N) + ulong(c_glob);
           mg_apply_out_epilogue(Y, out_off, v, p.accum_out, p.softcap, p.out_dtype);
           if (FC_FUSED_PUB != 0u && pub_cfg[2] != 0u) {
@@ -5872,6 +6063,8 @@ void mg_wcodec_stream_lut_i8_nax_32_ks4(
     device ulong* pub_ring [[buffer(8), function_constant(FC_FUSED_PUB)]],
     device atomic_uint* pub_done [[buffer(9), function_constant(FC_FUSED_PUB)]],
     constant uint* pub_cfg [[buffer(10), function_constant(FC_FUSED_PUB)]],
+    const device uchar* sp_idx [[buffer(11), function_constant(FC_HAS_SPARSE_OUTLIER)]],
+    const device int8_t* sp_val [[buffer(12), function_constant(FC_HAS_SPARSE_OUTLIER)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -5886,10 +6079,16 @@ void mg_wcodec_stream_lut_i8_nax_32_ks4(
       const uint r_glob = row_tg + (idx >> 5u);
       const uint c_glob = col_tg + (idx & 31u);
       if (r_glob < M && c_glob < N) {
+        float v = 0.0f;
+        if (FC_HAS_SPARSE_OUTLIER) {
+          const int32_t sp_i = mg_wcodec_sparse_outlier_dot_i8(
+              X + ulong(r_glob) * ulong(K), sp_idx, sp_val, c_glob, K, FC_SPARSE_OUTLIER_K);
+          v = float(sp_i) * SX[r_glob] * SW[c_glob];
+        }
         const ulong out_off = ulong(r_glob) * ulong(N) + ulong(c_glob);
-        mg_apply_out_epilogue(Y, out_off, 0.0f, p.accum_out, p.softcap, p.out_dtype);
+        mg_apply_out_epilogue(Y, out_off, v, p.accum_out, p.softcap, p.out_dtype);
         if (FC_FUSED_PUB != 0u && pub_cfg[2] != 0u) {
-          ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(0.0f);
+          ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(v);
         }
       }
     }
@@ -6016,7 +6215,11 @@ void mg_wcodec_stream_lut_i8_nax_32_ks4(
     const uint r_glob = row_tg + r_loc;
     const uint c_glob = col_tg + c_loc;
     if (r_glob < M && c_glob < N) {
-      const int32_t sum_i = sm_red[0][idx] + sm_red[1][idx] + sm_red[2][idx] + sm_red[3][idx];
+      int32_t sum_i = sm_red[0][idx] + sm_red[1][idx] + sm_red[2][idx] + sm_red[3][idx];
+      if (FC_HAS_SPARSE_OUTLIER) {
+        sum_i += mg_wcodec_sparse_outlier_dot_i8(
+            X + ulong(r_glob) * ulong(K), sp_idx, sp_val, c_glob, K, FC_SPARSE_OUTLIER_K);
+      }
       const float v = float(sum_i) * sm_sx[r_loc] * sm_sw[c_loc];
       const ulong out_off = ulong(r_glob) * ulong(N) + ulong(c_glob);
       mg_apply_out_epilogue(Y, out_off, v, p.accum_out, p.softcap, p.out_dtype);
@@ -6046,6 +6249,8 @@ void mg_wcodec_stream_lut_i8_nax_16_ks2(
     device ulong* pub_ring [[buffer(8), function_constant(FC_FUSED_PUB)]],
     device atomic_uint* pub_done [[buffer(9), function_constant(FC_FUSED_PUB)]],
     constant uint* pub_cfg [[buffer(10), function_constant(FC_FUSED_PUB)]],
+    const device uchar* sp_idx [[buffer(11), function_constant(FC_HAS_SPARSE_OUTLIER)]],
+    const device int8_t* sp_val [[buffer(12), function_constant(FC_HAS_SPARSE_OUTLIER)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -6060,10 +6265,16 @@ void mg_wcodec_stream_lut_i8_nax_16_ks2(
       const uint r_glob = row_tg + (idx >> 4u);
       const uint c_glob = col_tg + (idx & 15u);
       if (r_glob < M && c_glob < N) {
+        float v = 0.0f;
+        if (FC_HAS_SPARSE_OUTLIER) {
+          const int32_t sp_i = mg_wcodec_sparse_outlier_dot_i8(
+              X + ulong(r_glob) * ulong(K), sp_idx, sp_val, c_glob, K, FC_SPARSE_OUTLIER_K);
+          v = float(sp_i) * SX[r_glob] * SW[c_glob];
+        }
         const ulong out_off = ulong(r_glob) * ulong(N) + ulong(c_glob);
-        mg_apply_out_epilogue(Y, out_off, 0.0f, p.accum_out, p.softcap, p.out_dtype);
+        mg_apply_out_epilogue(Y, out_off, v, p.accum_out, p.softcap, p.out_dtype);
         if (FC_FUSED_PUB != 0u && pub_cfg[2] != 0u) {
-          ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(0.0f);
+          ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(v);
         }
       }
     }
@@ -6184,12 +6395,253 @@ void mg_wcodec_stream_lut_i8_nax_16_ks2(
     const uint r_glob = row_tg + r_loc;
     const uint c_glob = col_tg + c_loc;
     if (r_glob < M && c_glob < N) {
-      const int32_t sum_i = sm_red[0][idx] + sm_red[1][idx];
+      int32_t sum_i = sm_red[0][idx] + sm_red[1][idx];
+      if (FC_HAS_SPARSE_OUTLIER) {
+        sum_i += mg_wcodec_sparse_outlier_dot_i8(
+            X + ulong(r_glob) * ulong(K), sp_idx, sp_val, c_glob, K, FC_SPARSE_OUTLIER_K);
+      }
       const float v = float(sum_i) * sm_sx[r_loc] * sm_sw[c_loc];
       const ulong out_off = ulong(r_glob) * ulong(N) + ulong(c_glob);
       mg_apply_out_epilogue(Y, out_off, v, p.accum_out, p.softcap, p.out_dtype);
       if (FC_FUSED_PUB != 0u && pub_cfg[2] != 0u) {
         ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(v);
+      }
+    }
+  }
+  if (FC_FUSED_PUB != 0u) {
+    mg_wcodec_pub_arrive(pub_ring, pub_done, pub_cfg, group.x, tid);
+  }
+}
+
+// 11k. 2-Stage RVQ StreamLutCode -> INT8@INT8 NAX 64x64 GEMM!
+// Composes two int8 LUT codebooks (w_lut[0..lut_n-1] + w_lut[lut_n..2*lut_n-1]) directly
+// in int8 TG SRAM via mg_lut_rvq2_lookup / mg_wcodec_dual_rvq_unpack_i8 before mpp::matmul2d,
+// with optional FC_SPARSE_OUTLIER residual accumulation and FC_FUSED_PUB epilogue.
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_wcodec_stream_lut_rvq2_i8_nax_64(
+    const device int8_t* X [[buffer(0)]],
+    const device float* SX [[buffer(1)]],
+    const device uchar* w_data [[buffer(2)]],
+    const device float* SW [[buffer(3)]],
+    const device int8_t* w_lut [[buffer(4)]],
+    device uchar* Y [[buffer(5)]],
+    constant MgWcodecGemmParams& p [[buffer(6)]],
+    device uchar* pub_send [[buffer(7), function_constant(FC_FUSED_PUB)]],
+    device ulong* pub_ring [[buffer(8), function_constant(FC_FUSED_PUB)]],
+    device atomic_uint* pub_done [[buffer(9), function_constant(FC_FUSED_PUB)]],
+    constant uint* pub_cfg [[buffer(10), function_constant(FC_FUSED_PUB)]],
+    const device uchar* sp_idx [[buffer(11), function_constant(FC_HAS_SPARSE_OUTLIER)]],
+    const device int8_t* sp_val [[buffer(12), function_constant(FC_HAS_SPARSE_OUTLIER)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 group [[threadgroup_position_in_grid]]) {
+  const uint M = p.M, N = p.N, K = p.K;
+  const uint row_tg = group.x * 64u;
+  const uint col_tg = group.y * 64u;
+  if (row_tg >= M || col_tg >= N) return;
+
+  if (FC_LUT_BITS == 0u) {
+    for (uint idx = tid; idx < 64u * 64u; idx += 128u) {
+      const uint r_glob = row_tg + (idx >> 6u);
+      const uint c_glob = col_tg + (idx & 63u);
+      if (r_glob < M && c_glob < N) {
+        float v = 0.0f;
+        if (FC_HAS_SPARSE_OUTLIER) {
+          const int32_t sp_i = mg_wcodec_sparse_outlier_dot_i8(
+              X + ulong(r_glob) * ulong(K), sp_idx, sp_val, c_glob, K, FC_SPARSE_OUTLIER_K);
+          v = float(sp_i) * SX[r_glob] * SW[c_glob];
+        }
+        const ulong out_off = ulong(r_glob) * ulong(N) + ulong(c_glob);
+        mg_apply_out_epilogue(Y, out_off, v, p.accum_out, p.softcap, p.out_dtype);
+        if (FC_FUSED_PUB != 0u && pub_cfg[2] != 0u) {
+          ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(v);
+        }
+      }
+    }
+    if (FC_FUSED_PUB != 0u) {
+      mg_wcodec_pub_arrive(pub_ring, pub_done, pub_cfg, group.x, tid);
+    }
+    return;
+  }
+
+  threadgroup int8_t sm_w[2][64 * 64];
+  threadgroup int8_t sm_lut0[64];
+  threadgroup int8_t sm_lut1[64];
+  threadgroup float sm_sx[64];
+  threadgroup float sm_sw[64];
+  const uint lut_n = (FC_LUT_BITS <= 6u) ? (1u << FC_LUT_BITS) : 64u;
+  if (tid < 64u) {
+    sm_sx[tid] = (row_tg + tid < M) ? SX[row_tg + tid] : 0.0f;
+    sm_sw[tid] = (col_tg + tid < N) ? SW[col_tg + tid] : 0.0f;
+    sm_lut0[tid] = (tid < lut_n) ? w_lut[tid] : int8_t(0);
+    sm_lut1[tid] = (tid < lut_n) ? w_lut[lut_n + tid] : int8_t(0);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint lw0_s0 = (FC_LUT_BITS <= 2u)
+      ? (uint(uchar(sm_lut0[0])) | (uint(uchar(sm_lut0[1])) << 8u) |
+         (uint(uchar(sm_lut0[2])) << 16u) | (uint(uchar(sm_lut0[3])) << 24u))
+      : 0u;
+  const uint lw0_s1 = (FC_LUT_BITS <= 2u)
+      ? (uint(uchar(sm_lut1[0])) | (uint(uchar(sm_lut1[1])) << 8u) |
+         (uint(uchar(sm_lut1[2])) << 16u) | (uint(uchar(sm_lut1[3])) << 24u))
+      : 0u;
+  auto rvq2_lookup = [&](uint i0, uint i1) -> int8_t {
+    return mg_lut_rvq2_lookup(i0, i1, lw0_s0, lw0_s1, sm_lut0, sm_lut1);
+  };
+
+  const uint sg_r = (sg >> 1u) * 32u;
+  const uint sg_c = (sg & 1u) * 32u;
+  const uint row = row_tg + sg_r;
+  const uint col = col_tg + sg_c;
+  const bool in_b = (row < M && col < N);
+  const int s_rows = in_b ? int(M - row) : 1;
+
+  using ext_t = metal::dextents<int32_t, 2>;
+  using str_t = metal::array<int32_t, 2>;
+  using dev_i8_t = metal::tensor<device int8_t, ext_t, metal::tensor_inline>;
+  using tg_i8_t = metal::tensor<threadgroup int8_t, ext_t, metal::tensor_inline>;
+
+  dev_i8_t tA((device int8_t*)(X + (in_b ? ulong(row) * ulong(K) : 0ul)), ext_t(int(K), s_rows), str_t{1, int(K)});
+  tg_i8_t tB0(sm_w[0], ext_t(64, 64), str_t{1, 64});
+  tg_i8_t tB1(sm_w[1], ext_t(64, 64), str_t{1, 64});
+  auto a_slice = [&](int k) { return tA.slice<64, 32>(k, 0); };
+  auto b_slice0 = [&]() { return tB0.slice<64, 32>(0, int(sg_c)); };
+  using a_t = decltype(a_slice(0));
+  using b_t = decltype(b_slice0());
+
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 64, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto acc_i = op.get_destination_cooperative_tensor<a_t, b_t, int32_t>();
+  MG_UNROLL for (uint16_t i = 0; i < acc_i.get_capacity(); i++) acc_i[i] = 0;
+
+  const uint r_base = lane >> 2u;
+  const uint sub = lane & 3u;
+  const uint kb_total = K >> 6u;
+  const ulong blk_bytes = ulong(FC_LUT_BITS) * 8ul;
+  auto unpack_rvq2_tile = [&](uint kb, uint buf) {
+    threadgroup int8_t* dst_b = sm_w[buf];
+    MG_UNROLL for (uint rr = 0u; rr < 16u; rr += 8u) {
+      const uint r = sg * 16u + rr + r_base;
+      const uint n_glob = col_tg + r;
+      threadgroup char4* d4 = reinterpret_cast<threadgroup char4*>(dst_b + r * 64u + sub * 16u);
+      if (n_glob < N) {
+        const ulong blk = ulong(n_glob) * ulong(kb_total) + ulong(kb);
+        const device uchar* bp0 = w_data + blk * (2ul * blk_bytes);
+        const device uchar* bp1 = bp0 + blk_bytes;
+        if (FC_LUT_BITS == 2u) {
+          const uint w0 = reinterpret_cast<const device uint*>(bp0)[sub];
+          const uint w1 = reinterpret_cast<const device uint*>(bp1)[sub];
+          d4[0] = char4(rvq2_lookup(w0 & 3u, w1 & 3u), rvq2_lookup((w0 >> 2u) & 3u, (w1 >> 2u) & 3u),
+                        rvq2_lookup((w0 >> 4u) & 3u, (w1 >> 4u) & 3u), rvq2_lookup((w0 >> 6u) & 3u, (w1 >> 6u) & 3u));
+          d4[1] = char4(rvq2_lookup((w0 >> 8u) & 3u, (w1 >> 8u) & 3u), rvq2_lookup((w0 >> 10u) & 3u, (w1 >> 10u) & 3u),
+                        rvq2_lookup((w0 >> 12u) & 3u, (w1 >> 12u) & 3u), rvq2_lookup((w0 >> 14u) & 3u, (w1 >> 14u) & 3u));
+          d4[2] = char4(rvq2_lookup((w0 >> 16u) & 3u, (w1 >> 16u) & 3u), rvq2_lookup((w0 >> 18u) & 3u, (w1 >> 18u) & 3u),
+                        rvq2_lookup((w0 >> 20u) & 3u, (w1 >> 20u) & 3u), rvq2_lookup((w0 >> 22u) & 3u, (w1 >> 22u) & 3u));
+          d4[3] = char4(rvq2_lookup((w0 >> 24u) & 3u, (w1 >> 24u) & 3u), rvq2_lookup((w0 >> 26u) & 3u, (w1 >> 26u) & 3u),
+                        rvq2_lookup((w0 >> 28u) & 3u, (w1 >> 28u) & 3u), rvq2_lookup((w0 >> 30u) & 3u, (w1 >> 30u) & 3u));
+        } else if (FC_LUT_BITS == 4u) {
+          const uint2 p0 = reinterpret_cast<const device uint2*>(bp0)[sub];
+          const uint2 p1 = reinterpret_cast<const device uint2*>(bp1)[sub];
+          d4[0] = char4(rvq2_lookup(p0.x & 15u, p1.x & 15u), rvq2_lookup((p0.x >> 4u) & 15u, (p1.x >> 4u) & 15u),
+                        rvq2_lookup((p0.x >> 8u) & 15u, (p1.x >> 8u) & 15u), rvq2_lookup((p0.x >> 12u) & 15u, (p1.x >> 12u) & 15u));
+          d4[1] = char4(rvq2_lookup((p0.x >> 16u) & 15u, (p1.x >> 16u) & 15u), rvq2_lookup((p0.x >> 20u) & 15u, (p1.x >> 20u) & 15u),
+                        rvq2_lookup((p0.x >> 24u) & 15u, (p1.x >> 24u) & 15u), rvq2_lookup((p0.x >> 28u) & 15u, (p1.x >> 28u) & 15u));
+          d4[2] = char4(rvq2_lookup(p0.y & 15u, p1.y & 15u), rvq2_lookup((p0.y >> 4u) & 15u, (p1.y >> 4u) & 15u),
+                        rvq2_lookup((p0.y >> 8u) & 15u, (p1.y >> 8u) & 15u), rvq2_lookup((p0.y >> 12u) & 15u, (p1.y >> 12u) & 15u));
+          d4[3] = char4(rvq2_lookup((p0.y >> 16u) & 15u, (p1.y >> 16u) & 15u), rvq2_lookup((p0.y >> 20u) & 15u, (p1.y >> 20u) & 15u),
+                        rvq2_lookup((p0.y >> 24u) & 15u, (p1.y >> 24u) & 15u), rvq2_lookup((p0.y >> 28u) & 15u, (p1.y >> 28u) & 15u));
+        } else if (FC_LUT_BITS == 6u) {
+          const device uint* q0 = reinterpret_cast<const device uint*>(bp0) + sub * 3u;
+          const device uint* q1 = reinterpret_cast<const device uint*>(bp1) + sub * 3u;
+          const uint a0 = q0[0], a1 = q0[1], a2 = q0[2];
+          const uint b0 = q1[0], b1 = q1[1], b2 = q1[2];
+          d4[0] = char4(rvq2_lookup(a0 & 63u, b0 & 63u), rvq2_lookup((a0 >> 6u) & 63u, (b0 >> 6u) & 63u),
+                        rvq2_lookup((a0 >> 12u) & 63u, (b0 >> 12u) & 63u), rvq2_lookup((a0 >> 18u) & 63u, (b0 >> 18u) & 63u));
+          d4[1] = char4(rvq2_lookup((a0 >> 24u) & 63u, (b0 >> 24u) & 63u),
+                        rvq2_lookup(((a0 >> 30u) & 3u) | ((a1 & 15u) << 2u), ((b0 >> 30u) & 3u) | ((b1 & 15u) << 2u)),
+                        rvq2_lookup((a1 >> 4u) & 63u, (b1 >> 4u) & 63u), rvq2_lookup((a1 >> 10u) & 63u, (b1 >> 10u) & 63u));
+          d4[2] = char4(rvq2_lookup((a1 >> 16u) & 63u, (b1 >> 16u) & 63u), rvq2_lookup((a1 >> 22u) & 63u, (b1 >> 22u) & 63u),
+                        rvq2_lookup(((a1 >> 28u) & 15u) | ((a2 & 3u) << 4u), ((b1 >> 28u) & 15u) | ((b2 & 3u) << 4u)),
+                        rvq2_lookup((a2 >> 2u) & 63u, (b2 >> 2u) & 63u));
+          d4[3] = char4(rvq2_lookup((a2 >> 8u) & 63u, (b2 >> 8u) & 63u), rvq2_lookup((a2 >> 14u) & 63u, (b2 >> 14u) & 63u),
+                        rvq2_lookup((a2 >> 20u) & 63u, (b2 >> 20u) & 63u), rvq2_lookup((a2 >> 26u) & 63u, (b2 >> 26u) & 63u));
+        } else if (FC_LUT_BITS == 1u) {
+          const ushort w0 = reinterpret_cast<const device ushort*>(bp0)[sub];
+          const ushort w1 = reinterpret_cast<const device ushort*>(bp1)[sub];
+          d4[0] = char4(rvq2_lookup(w0 & 1u, w1 & 1u), rvq2_lookup((w0 >> 1u) & 1u, (w1 >> 1u) & 1u),
+                        rvq2_lookup((w0 >> 2u) & 1u, (w1 >> 2u) & 1u), rvq2_lookup((w0 >> 3u) & 1u, (w1 >> 3u) & 1u));
+          d4[1] = char4(rvq2_lookup((w0 >> 4u) & 1u, (w1 >> 4u) & 1u), rvq2_lookup((w0 >> 5u) & 1u, (w1 >> 5u) & 1u),
+                        rvq2_lookup((w0 >> 6u) & 1u, (w1 >> 6u) & 1u), rvq2_lookup((w0 >> 7u) & 1u, (w1 >> 7u) & 1u));
+          d4[2] = char4(rvq2_lookup((w0 >> 8u) & 1u, (w1 >> 8u) & 1u), rvq2_lookup((w0 >> 9u) & 1u, (w1 >> 9u) & 1u),
+                        rvq2_lookup((w0 >> 10u) & 1u, (w1 >> 10u) & 1u), rvq2_lookup((w0 >> 11u) & 1u, (w1 >> 11u) & 1u));
+          d4[3] = char4(rvq2_lookup((w0 >> 12u) & 1u, (w1 >> 12u) & 1u), rvq2_lookup((w0 >> 13u) & 1u, (w1 >> 13u) & 1u),
+                        rvq2_lookup((w0 >> 14u) & 1u, (w1 >> 14u) & 1u), rvq2_lookup((w0 >> 15u) & 1u, (w1 >> 15u) & 1u));
+        } else {
+          const device uchar* s0 = bp0 + sub * 6u;
+          const device uchar* s1 = bp1 + sub * 6u;
+          const uint lo0 = uint(s0[0]) | (uint(s0[1]) << 8u) | (uint(s0[2]) << 16u) | (uint(s0[3]) << 24u);
+          const uint hi0 = uint(s0[4]) | (uint(s0[5]) << 8u);
+          const uint lo1 = uint(s1[0]) | (uint(s1[1]) << 8u) | (uint(s1[2]) << 16u) | (uint(s1[3]) << 24u);
+          const uint hi1 = uint(s1[4]) | (uint(s1[5]) << 8u);
+          d4[0] = char4(rvq2_lookup(lo0 & 7u, lo1 & 7u), rvq2_lookup((lo0 >> 3u) & 7u, (lo1 >> 3u) & 7u),
+                        rvq2_lookup((lo0 >> 6u) & 7u, (lo1 >> 6u) & 7u), rvq2_lookup((lo0 >> 9u) & 7u, (lo1 >> 9u) & 7u));
+          d4[1] = char4(rvq2_lookup((lo0 >> 12u) & 7u, (lo1 >> 12u) & 7u), rvq2_lookup((lo0 >> 15u) & 7u, (lo1 >> 15u) & 7u),
+                        rvq2_lookup((lo0 >> 18u) & 7u, (lo1 >> 18u) & 7u), rvq2_lookup((lo0 >> 21u) & 7u, (lo1 >> 21u) & 7u));
+          d4[2] = char4(rvq2_lookup((lo0 >> 24u) & 7u, (lo1 >> 24u) & 7u), rvq2_lookup((lo0 >> 27u) & 7u, (lo1 >> 27u) & 7u),
+                        rvq2_lookup(((lo0 >> 30u) & 3u) | ((hi0 & 1u) << 2u), ((lo1 >> 30u) & 3u) | ((hi1 & 1u) << 2u)),
+                        rvq2_lookup((hi0 >> 1u) & 7u, (hi1 >> 1u) & 7u));
+          d4[3] = char4(rvq2_lookup((hi0 >> 4u) & 7u, (hi1 >> 4u) & 7u), rvq2_lookup((hi0 >> 7u) & 7u, (hi1 >> 7u) & 7u),
+                        rvq2_lookup((hi0 >> 10u) & 7u, (hi1 >> 10u) & 7u), rvq2_lookup((hi0 >> 13u) & 7u, (hi1 >> 13u) & 7u));
+        }
+      } else {
+        d4[0] = char4(0); d4[1] = char4(0); d4[2] = char4(0); d4[3] = char4(0);
+      }
+    }
+  };
+
+  if (kb_total > 0u) {
+    unpack_rvq2_tile(0u, 0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  for (uint kb = 0u; kb < kb_total; ++kb) {
+    const uint cur = kb & 1u;
+    const uint nxt = cur ^ 1u;
+    if (in_b) {
+      auto ta = a_slice(int(kb * 64u));
+      auto tb = (cur == 0u) ? tB0.slice<64, 32>(0, int(sg_c)) : tB1.slice<64, 32>(0, int(sg_c));
+      op.run(ta, tb, acc_i);
+    }
+    if (kb + 1u < kb_total) {
+      unpack_rvq2_tile(kb + 1u, nxt);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  if (in_b) {
+    MG_UNROLL for (uint16_t i = 0; i < acc_i.get_capacity(); i++) {
+      if (acc_i.is_valid_element(i)) {
+        auto idx = acc_i.get_multidimensional_index(i);
+        uint r_loc = sg_r + uint(idx[1]);
+        uint c_loc = sg_c + uint(idx[0]);
+        uint r_glob = row_tg + r_loc;
+        uint c_glob = col_tg + c_loc;
+        if (r_glob < M && c_glob < N) {
+          int32_t total_i = acc_i[i];
+          if (FC_HAS_SPARSE_OUTLIER) {
+            total_i += mg_wcodec_sparse_outlier_dot_i8(
+                X + ulong(r_glob) * ulong(K), sp_idx, sp_val, c_glob, K, FC_SPARSE_OUTLIER_K);
+          }
+          float v = float(total_i) * sm_sx[r_loc] * sm_sw[c_loc];
+          const ulong out_off = ulong(r_glob) * ulong(N) + ulong(c_glob);
+          mg_apply_out_epilogue(Y, out_off, v, p.accum_out, p.softcap, p.out_dtype);
+          if (FC_FUSED_PUB != 0u && pub_cfg[2] != 0u) {
+            ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(v);
+          }
+        }
       }
     }
   }

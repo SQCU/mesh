@@ -244,17 +244,16 @@ class Ane(Engine):
         return None
 
     def prepare_linear(self, op, start, end):
-        return _Compiled('linear', (op.weight[start:end].detach().to('cpu', torch.float16).numpy(),))
+        return _Compiled('linear', (op.weight[start:end].detach().to('cpu', torch.float16).contiguous(),))
 
     def prepare_ffn(self, op, start, end):
-        numpy = lambda t: t.detach().to('cpu', torch.float16).contiguous().numpy()
-        return _Compiled('ffn', (numpy(op.gate[start:end]), numpy(op.up[start:end]), numpy(op.down[:, start:end])))
+        half = lambda t: t.detach().to('cpu', torch.float16).contiguous()
+        return _Compiled('ffn', (half(op.gate[start:end]), half(op.up[start:end]), half(op.down[:, start:end])))
 
     def ready(self, shard, rows):
         return rows in shard.models
 
     def load(self, shard, rows):
-        import numpy as np
         tile = self.tile
         width = shard.arrays[0].shape[1]
         n = shard.arrays[0].shape[0] if shard.kind == 'linear' else shard.arrays[2].shape[0]
@@ -284,7 +283,12 @@ class Ane(Engine):
         where the binding loads, else through coremltools (a copy each way)."""
         model, name, output, handle, n = shard.models[source.shape[0]]
         if handle is None:
-            target.copy_(torch.from_numpy(model.predict({name: source.numpy()})[output]))
+            src = source.detach().to('cpu', torch.float16).contiguous()
+            nbytes = src.numel() * src.element_size()
+            raw = (ctypes.c_uint8 * nbytes).from_address(src.data_ptr()) if nbytes else bytearray()
+            mv = memoryview(raw).cast('e', tuple(src.shape)) if nbytes else memoryview(raw).cast('e')
+            pred = model.predict({name: mv})[output]
+            target.copy_(torch.from_dlpack(pred) if hasattr(pred, '__dlpack__') else torch.as_tensor(pred))
             return
         shape_in = (ctypes.c_int64 * 2)(*source.shape)
         shape_out = (ctypes.c_int64 * 2)(*target.shape)
@@ -306,6 +310,24 @@ class Ane(Engine):
         return self._run(shard, x, out)
 
 
+def _as_half_tensor(array):
+    if isinstance(array, torch.Tensor):
+        return array.detach().to('cpu', torch.float16).contiguous()
+    if hasattr(array, '__dlpack__'):
+        return torch.from_dlpack(array).to('cpu', torch.float16).contiguous()
+    mv = memoryview(array)
+    raw = mv.tobytes() if not mv.c_contiguous else mv.cast('B')
+    return torch.frombuffer(bytearray(raw) if isinstance(raw, bytes) else raw, dtype=torch.float16).view(mv.shape).clone()
+
+
+def _raw_bytes(array):
+    if isinstance(array, torch.Tensor):
+        t = array.detach().cpu().contiguous()
+        nbytes = t.numel() * t.element_size()
+        return bytes((ctypes.c_uint8 * nbytes).from_address(t.data_ptr())) if nbytes else b''
+    return memoryview(array).tobytes()
+
+
 def neural_engine_model(kind, arrays, rows, tile=128, block=None):
     """A Neural Engine share as a Core ML program (coremltools; fp16): `kind` 'linear' (arrays: W [N, K]) or 'ffn'
     (arrays: Wg, Wu [I, K], Wd [K, I]: down(gelu_tanh(x Wg^T) * (x Wu^T))), its input x [rows, K] and output [rows, N or
@@ -317,44 +339,55 @@ def neural_engine_model(kind, arrays, rows, tile=128, block=None):
     module's Ane engine and the metal-microbench engine's prepared shares (tools/mesh/neural_engine.py) both build it
     here."""
     import coremltools as ct
-    import numpy as np
-    from coremltools.converters.mil import Builder as mb
     from coremltools.converters.mil.mil import types
-    width = arrays[0].shape[1]
-    units = arrays[0].shape[0]
+    tensors = [_as_half_tensor(a).float() for a in arrays]
+    width = tensors[0].shape[1]
+    units = tensors[0].shape[0]
+    n_out = tensors[0].shape[0] if kind == 'linear' else tensors[2].shape[0]
     block = units if not block or block >= units else int(block)
     spans = [(b, min(b + block, units)) for b in range(0, units, block)]
-    conv = lambda array: mb.const(val=np.ascontiguousarray(array).reshape(array.shape[0], array.shape[1], 1, 1))
 
-    @mb.program(input_specs=[mb.TensorSpec(shape=(rows, width), dtype=types.fp16)], opset_version=ct.target.macOS15)
-    def program(x):
-        if kind == 'linear':
-            weights = [(conv(arrays[0][a:b]),) for a, b in spans]
-        else:
-            weights = [(conv(arrays[0][a:b]), conv(arrays[1][a:b]), conv(arrays[2][:, a:b])) for a, b in spans]
-        channels = mb.reshape(x=mb.transpose(x=x, perm=[1, 0]), shape=[1, width, 1, rows])
-        if rows <= tile:
-            pieces = [channels]
-        elif rows % tile:
-            pieces = mb.split(x=channels, split_sizes=[tile] * (rows // tile) + [rows % tile], axis=3)
-        else:
-            pieces = mb.split(x=channels, num_splits=rows // tile, axis=3)
-        outputs = []
-        for p in pieces:
-            if kind == 'linear':
-                parts = [mb.conv(x=p, weight=w[0]) for w in weights]
-                outputs.append(mb.concat(values=parts, axis=1) if len(parts) > 1 else parts[0])
+    class _Share(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            for idx, (a, b) in enumerate(spans):
+                if kind == 'linear':
+                    self.register_buffer(f'w_{idx}', tensors[0][a:b].contiguous().reshape(b - a, width, 1, 1))
+                else:
+                    self.register_buffer(f'g_{idx}', tensors[0][a:b].contiguous().reshape(b - a, width, 1, 1))
+                    self.register_buffer(f'u_{idx}', tensors[1][a:b].contiguous().reshape(b - a, width, 1, 1))
+                    self.register_buffer(f'd_{idx}', tensors[2][:, a:b].contiguous().reshape(n_out, b - a, 1, 1))
+
+        def forward(self, x):
+            channels = x.transpose(0, 1).reshape(1, width, 1, rows)
+            if rows <= tile:
+                pieces = (channels,)
             else:
-                total = None
-                for g, u, d in weights:
-                    h = mb.mul(x=mb.gelu(x=mb.conv(x=p, weight=g), mode='TANH_APPROXIMATION'), y=mb.conv(x=p, weight=u))
-                    part = mb.conv(x=h, weight=d)
-                    total = part if total is None else mb.add(x=total, y=part)
-                outputs.append(total)
-        y = mb.concat(values=outputs, axis=3) if len(outputs) > 1 else outputs[0]
-        n = arrays[0].shape[0] if kind == 'linear' else arrays[2].shape[0]
-        return mb.transpose(x=mb.reshape(x=y, shape=[n, rows]), perm=[1, 0])
-    return ct.convert(program, convert_to='mlprogram', compute_units=ct.ComputeUnit.CPU_AND_NE,
+                sizes = [tile] * (rows // tile) + ([rows % tile] if rows % tile else [])
+                pieces = torch.split(channels, sizes, dim=3)
+            outputs = []
+            for p in pieces:
+                if kind == 'linear':
+                    parts = [torch.nn.functional.conv2d(p, getattr(self, f'w_{idx}')) for idx in range(len(spans))]
+                    outputs.append(torch.cat(parts, dim=1) if len(parts) > 1 else parts[0])
+                else:
+                    total = None
+                    for idx in range(len(spans)):
+                        g = torch.nn.functional.conv2d(p, getattr(self, f'g_{idx}'))
+                        u = torch.nn.functional.conv2d(p, getattr(self, f'u_{idx}'))
+                        h = torch.nn.functional.gelu(g, approximate='tanh') * u
+                        part = torch.nn.functional.conv2d(h, getattr(self, f'd_{idx}'))
+                        total = part if total is None else total + part
+                    outputs.append(total)
+            y = torch.cat(outputs, dim=3) if len(outputs) > 1 else outputs[0]
+            return y.reshape(n_out, rows).transpose(0, 1)
+
+    with torch.no_grad():
+        traced = torch.jit.trace(_Share().eval(), torch.zeros(rows, width, dtype=torch.float32))
+    return ct.convert(traced,
+                      inputs=[ct.TensorType(name='x', shape=(rows, width), dtype=types.fp16)],
+                      outputs=[ct.TensorType(dtype=types.fp16)],
+                      convert_to='mlprogram', compute_units=ct.ComputeUnit.CPU_AND_NE,
                       compute_precision=ct.precision.FLOAT16, minimum_deployment_target=ct.target.macOS15)
 
 
@@ -369,11 +402,10 @@ def neural_engine_share(kind, arrays, rows, tile, block):
     stated fact of the configuration).  (compiled .mlmodelc path, block, its operations' devices)."""
     import collections
     import coremltools as ct
-    import numpy as np
     from coremltools.models.compute_plan import MLComputePlan
     cache = Path(os.path.expanduser('~/.cache/mesh-engines'))
     cache.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha1(b''.join(np.ascontiguousarray(a).tobytes() for a in arrays) + f'{kind} {rows} {tile}'.encode()).hexdigest()
+    digest = hashlib.sha1(b''.join(_raw_bytes(a) for a in arrays) + f'{kind} {rows} {tile}'.encode()).hexdigest()
     native = _coreml()
     if native is None:
         raise RuntimeError('Neural Engine share: rdma/libmesh-coreml.dylib does not load')

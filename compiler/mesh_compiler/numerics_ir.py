@@ -221,12 +221,14 @@ HADAMARD_CODECS: frozenset[StorageCodec] = frozenset({
     StorageCodec.BS46,
     StorageCodec.INT4_RHT_ZP,
     StorageCodec.SEL2_HAD_INT6,
+    StorageCodec.STREAM_LUT_I8,
 })
 
 MPP_I8_CODECS: frozenset[StorageCodec] = frozenset({
     StorageCodec.HAD_INT4,
     StorageCodec.HAD_INT6,
     StorageCodec.HAD_INT8,
+    StorageCodec.STREAM_LUT_I8,
 })
 
 MPP_F16_CODECS: frozenset[StorageCodec] = frozenset({
@@ -258,6 +260,7 @@ CODEC_BPE: dict[StorageCodec, float] = {
     StorageCodec.SEL2_HAD_INT6: 7.00,
     StorageCodec.ROUTER_SUBSPACE_4B: 5.00,
     StorageCodec.ROUTER_SUBSPACE_6B: 7.00,
+    StorageCodec.STREAM_LUT_I8: 2.00,
 }
 
 CODEC_SNR_DB: dict[StorageCodec, float] = {
@@ -276,6 +279,7 @@ CODEC_SNR_DB: dict[StorageCodec, float] = {
     StorageCodec.SEL2_HAD_INT6: 34.5,
     StorageCodec.ROUTER_SUBSPACE_4B: 23.0,
     StorageCodec.ROUTER_SUBSPACE_6B: 33.0,
+    StorageCodec.STREAM_LUT_I8: 15.5,
 }
 
 
@@ -541,6 +545,11 @@ _CODEC_QUALITY_PRIORS: tuple[_CodecQualityPrior, ...] = (
         (DataDomain.ROUTER_ACT, DataDomain.WIRE_COMM),
         7.06, 0.00120, 0.00001, 0.00150, 0.0, 36.0, True,
     ),
+    _CodecQualityPrior(
+        "stream_lut_i8_b2", StorageCodec.STREAM_LUT_I8, ExecCodomain.MPP_I8, HwOperand.I8,
+        (DataDomain.WEIGHT, DataDomain.KV_COLD),
+        4.25, 0.08500, 0.08500, 0.02500, 0.09500, 15.5, False,
+    ),
 )
 
 
@@ -664,6 +673,16 @@ def get_hardware_registry(target: str | NodeArch) -> tuple[AS5KernelSpec, ...]:
     if key in AS5_HARDWARE_REGISTRIES:
         return AS5_HARDWARE_REGISTRIES[key]
     return build_node_kernel_specs(get_node_arch(key))
+
+
+def _resolve_kernel_registry(
+    registry: tuple[AS5KernelSpec, ...] | None = None,
+    node: str | NodeArch | None = None,
+) -> tuple[AS5KernelSpec, ...]:
+    """Derive the active ``AS5KernelSpec`` table from ``NodeArch`` unless explicitly supplied."""
+    if registry is not None:
+        return registry
+    return get_hardware_registry(node if node is not None else M5_ULTRA_NODE)
 
 
 def resolve_exec_codomain(
@@ -792,7 +811,8 @@ def select_as5_codec(
     max_bpe: float | None = None,
     max_latency_us: float | None = None,
     allowed_codecs: frozenset[StorageCodec] | None = None,
-    registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+    registry: tuple[AS5KernelSpec, ...] | None = None,
+    node: str | NodeArch | None = None,
     skip_had_enc: bool = False,
     pipelined: bool = True,
     fail_closed: bool = False,
@@ -807,6 +827,7 @@ def select_as5_codec(
       - WEIGHT: minimizes linear GEMV/MPP roofline latency subject to min_snr_db, max_kl, and wired-memory max_bpe.
       - RESIDUAL_ACT / WIRE_COMM: optimizes encode + wire + decode on link_gbps with async slack_us.
     """
+    eff_registry = _resolve_kernel_registry(registry, node)
     eff_fail_closed = fail_closed or (
         contract is not None and not contract.allow_bf16_auto
     )
@@ -816,7 +837,7 @@ def select_as5_codec(
     eff_allow_aot = allow_aot and (domain in (DataDomain.WEIGHT, DataDomain.KV_COLD))
     cands = [
         c
-        for c in registry
+        for c in eff_registry
         if domain in c.domains
         and c.kl_for_domain(domain) <= max_kl
         and (min_snr_db is None or c.snr_db >= float(min_snr_db))
@@ -864,7 +885,7 @@ def select_as5_codec(
         if max_bpe is not None:
             fit_bpe = [
                 c
-                for c in registry
+                for c in eff_registry
                 if domain in c.domains
                 and c.bpe_storage <= float(max_bpe)
                 and (allowed_codecs is None or c.codec in allowed_codecs)
@@ -874,7 +895,7 @@ def select_as5_codec(
                 best_kl = min(c.kl_for_domain(domain) for c in fit_bpe)
                 cands = [c for c in fit_bpe if c.kl_for_domain(domain) <= max(best_kl * 1.35, best_kl + 1e-4)]
         if not cands:
-            cands = [c for c in registry if c.codec == StorageCodec.BF16]
+            cands = [c for c in eff_registry if c.codec == StorageCodec.BF16]
         if not cands:
             raise NoFeasiblePlanError(
                 f"No feasible codec and no BF16 entry in registry for domain={domain.value}"
@@ -897,6 +918,8 @@ def select_as5_codec(
     if domain == DataDomain.WEIGHT:
         m = int(shape[0]) if len(shape) == 3 else 1
         ec = resolve_exec_codomain(best.codec, m)
+        if node is not None and ec == ExecCodomain.MPP_I8 and not get_node_arch(node).supports_mma(HwOperand.I8):
+            ec = best.exec_codomain
     elif domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
         ec = ExecCodomain.ADC_LUT if best.codec == StorageCodec.RVQ_27B else best.exec_codomain
     else:
@@ -969,7 +992,8 @@ def solve_as5_block_split(
     hp_codec: StorageCodec = StorageCodec.BF16,
     align_bulk: int = 64,
     align_mid: int = 64,
-    registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+    registry: tuple[AS5KernelSpec, ...] | None = None,
+    node: str | NodeArch | None = None,
     fail_closed: bool = False,
     contract: WorkloadContract | None = None,
 ) -> AS5BlockSplitPlan:
@@ -978,6 +1002,7 @@ def solve_as5_block_split(
     Remainder channels are ALWAYS promoted upward (bulk -> mid -> hp), never demoted to a
     lower-precision tier, guaranteeing SNR >= min_snr_db and identical tier alignment across TP ranks.
     """
+    eff_registry = _resolve_kernel_registry(registry, node)
     eff_fail_closed = fail_closed or (contract is not None)
     tp = max(1, int(tp_size))
     rank = max(0, min(int(tp_rank), tp - 1))
@@ -1008,9 +1033,9 @@ def solve_as5_block_split(
     for i, e in enumerate(energies_desc):
         pref[i + 1] = pref[i] + e
 
-    spec_bulk = _find_codec_spec(bulk_codec, registry, fail_closed=eff_fail_closed)
-    spec_mid = _find_codec_spec(mid_codec, registry, fail_closed=eff_fail_closed)
-    spec_hp = _find_codec_spec(hp_codec, registry, fail_closed=eff_fail_closed)
+    spec_bulk = _find_codec_spec(bulk_codec, eff_registry, fail_closed=eff_fail_closed)
+    spec_mid = _find_codec_spec(mid_codec, eff_registry, fail_closed=eff_fail_closed)
+    spec_hp = _find_codec_spec(hp_codec, eff_registry, fail_closed=eff_fail_closed)
 
     eps_bulk = 10.0 ** (-spec_bulk.snr_db / 10.0)
     eps_mid = 10.0 ** (-spec_mid.snr_db / 10.0)
@@ -1121,21 +1146,25 @@ class MixedKVPolicy:
         allow_aot: bool = True,
         hot_window_pages: int = 8,
         column_split_hi_blocks: int = 1,
-        registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+        registry: tuple[AS5KernelSpec, ...] | None = None,
+        node: str | NodeArch | None = None,
     ) -> MixedKVPolicy:
+        eff_registry = _resolve_kernel_registry(registry, node)
         hot_sel = select_as5_codec(
             DataDomain.KV_HOT,
             (1, 1, min(kv_len, hot_window_pages * 16), n_q, n_kv, head_dim),
             max_kl=max_kl_hot,
             allow_aot=False,
-            registry=registry,
+            registry=eff_registry,
+            node=node,
         )
         cold_sel = select_as5_codec(
             DataDomain.KV_COLD,
             (1, 1, kv_len, n_q, n_kv, head_dim),
             max_kl=max_kl_cold,
             allow_aot=allow_aot,
-            registry=registry,
+            registry=eff_registry,
+            node=node,
         )
         return cls(
             bos_codec=StorageCodec.BF16,
@@ -1206,14 +1235,14 @@ class IRValue:
     alias_of: str | None = None
     alias_byte_off: int = 0
     domain: DataDomain = DataDomain.RESIDUAL_ACT
-    storage_codec: StorageCodec = StorageCodec.BF16
+    storage_codec: StorageCodec = StorageCodec.STREAM_LUT_I8
     in_hadamard_basis: bool = False
     basis: OrthoBasis = IDENTITY_BASIS
     shard: ShardSpec | None = None
     mem_scope: MemScope = MemScope.LOCAL_HBM
     tied_param_id: str | None = None
     provenance: NumericalProvenance | None = None
-    codec_id: str = "bf16"
+    codec_id: str = STORAGE_CODEC_TO_CANONICAL[StorageCodec.STREAM_LUT_I8]
     codec_expr: Any = None
     mixed_domain: Any = None
 
@@ -1222,10 +1251,15 @@ class IRValue:
             self.basis = RAD_FWHT64_BASIS
         elif not self.in_hadamard_basis and self.basis.is_hadamard:
             self.in_hadamard_basis = True
-        if self.codec_id == "bf16" and self.storage_codec != StorageCodec.BF16:
+        default_cid = STORAGE_CODEC_TO_CANONICAL[StorageCodec.STREAM_LUT_I8]
+        if self.codec_id == default_cid and self.storage_codec != StorageCodec.STREAM_LUT_I8:
             self.codec_id = STORAGE_CODEC_TO_CANONICAL.get(
                 self.storage_codec, self.codec_id
             )
+        elif self.storage_codec == StorageCodec.STREAM_LUT_I8 and self.codec_id != default_cid:
+            cdef = CODEC_DEFINITIONS.get(self.codec_id)
+            if cdef is not None and cdef.storage_codec is not None:
+                self.storage_codec = cdef.storage_codec
 
 
 @dataclass
@@ -1637,13 +1671,15 @@ class PassAutoBlockSplitLinear:
         min_snr_db: float = 28.0,
         tp_size: int = 1,
         tp_rank: int = 0,
-        registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+        registry: tuple[AS5KernelSpec, ...] | None = None,
+        node: str | NodeArch | None = None,
     ) -> None:
         self.kurtosis_threshold = kurtosis_threshold
         self.min_snr_db = min_snr_db
         self.tp_size = tp_size
         self.tp_rank = tp_rank
-        self.registry = registry
+        self.node = node
+        self.registry = _resolve_kernel_registry(registry, node)
 
     def run(self, graph: MeshIRGraph) -> int:
         new_nodes: list[IRNode] = []
@@ -2434,7 +2470,7 @@ class PassSelectExecCodomain:
                     admit_storage_codec_pair(codec, cur_ec, target=target)
             elif node.kind == MG_OP_PAGED_MIXED_ATTENTION:
                 if int(node.u[7]) == int(ExecCodomain.AUTO):
-                    cold_c = node.attrs.get("cold_codec", StorageCodec.BF16)
+                    cold_c = node.attrs.get("cold_codec", StorageCodec.STREAM_LUT_I8)
                     ec = ExecCodomain.ADC_LUT if cold_c == StorageCodec.RVQ_27B else ExecCodomain.MPP_F16
                     node.u[7] = int(ec)
                     node.attrs["exec_codomain"] = ec
@@ -4398,7 +4434,7 @@ class PassLowerCodecExpr:
                 for s_i, st in enumerate(active):
                     st_core, _, st_walsh, st_basis = _unwrap_gauge_and_ortho(st.codec, eff_x, node, idx)
                     sc_resolved = lower_atom_to_storage_codec(st_core)
-                    sc = sc_resolved if sc_resolved is not None else StorageCodec.BF16
+                    sc = sc_resolved if sc_resolved is not None else StorageCodec.STREAM_LUT_I8
                     act_s = f"{eff_x}__cs_{idx}_{s_i}"
                     st_dtype = MG_DTYPE_F32 if sc == StorageCodec.BF16 and getattr(st_core, "kind", None) == "fp32" else MG_DTYPE_BF16
                     graph.values[act_s] = IRValue(
@@ -4453,7 +4489,7 @@ class PassLowerCodecExpr:
                 base_expr = core.base if isinstance(core, ResidualCode) else core.complement
                 base_core, _, base_walsh, base_basis = _unwrap_gauge_and_ortho(base_expr, eff_x, node, idx)
                 base_sc_resolved = lower_atom_to_storage_codec(base_core)
-                base_sc = base_sc_resolved if base_sc_resolved is not None else StorageCodec.HAD_INT6
+                base_sc = base_sc_resolved if base_sc_resolved is not None else StorageCodec.STREAM_LUT_I8
                 ec = resolve_exec_codomain(base_sc, M)
                 mmse_gain = float(node.attrs.get("mmse_gain", 1.0)) if getattr(core, "mmse_gauge", False) else 1.0
                 eff_scale = (scale * mmse_gain) if scale != 0.0 else (mmse_gain if abs(mmse_gain - 1.0) > 1e-6 else 0.0)
@@ -4540,7 +4576,7 @@ class PassLowerCodecExpr:
             else:
                 # Single-stratum composed leaf (DiagonalGauge ∘ OrthoWrap(antithetic) ∘ Atom/SparseOutlierSplit)
                 sc_resolved = lower_atom_to_storage_codec(core)
-                sc = sc_resolved if sc_resolved is not None else StorageCodec.HAD_INT6
+                sc = sc_resolved if sc_resolved is not None else StorageCodec.STREAM_LUT_I8
                 node.kind = MG_OP_WCODEC_LINEAR
                 node.inputs[0] = eff_x
                 node.u[3] = int(sc)
@@ -5306,11 +5342,33 @@ class PassPlanAirLowering:
                     abi_tag=int(AirAbiTag.GENERIC_AIR),
                     emitter_spec={"kind": "dual_contract_act_bf16", "dual": du, "BM": bm, "BN": bn, "nsg": nsg},
                 )
+            if "cast_float" in nd.attrs:
+                cf = nd.attrs["cast_float"]
+                src_f32 = bool(cf["src_f32"])
+                n_el = int(cf["n_elems"])
+                tag = "f32_bf16" if src_f32 else "bf16_f32"
+                return AirOpPlan(
+                    kernel=f"air_cast_{tag}_n{n_el}",
+                    grid=((n_el + 255) // 256, 1, 1),
+                    tg=(256, 1, 1),
+                    abi_tag=int(AirAbiTag.GENERIC_AIR),
+                    emitter_spec={"kind": "cast_float", "src_f32": src_f32, "n_elems": n_el},
+                )
             if "contract" in nd.attrs:
                 from .contract_ir import TensorAtom
                 from .tile_monoid_ir import compile_tile_monoid_program, lift_contract_to_tile_ir
 
                 c = nd.attrs["contract"]
+                if int(nd.mg_dtype) == MG_DTYPE_F32:
+                    sig = _hl.blake2b(f"f32:{c!r}".encode("utf-8"), digest_size=6).hexdigest()
+                    kn = f"air_mm_f32_{c.M}x{c.N}x{c.K}_{sig}"
+                    return AirOpPlan(
+                        kernel=kn,
+                        grid=((int(c.M) + 7) // 8, (int(c.N) + 7) // 8, int(c.total_batch)),
+                        tg=(64, 1, 1),
+                        abi_tag=int(AirAbiTag.GENERIC_AIR),
+                        emitter_spec={"kind": "strided_contract_f32", "contract": c},
+                    )
                 ad, bd = c.a_domain, c.b_domain
                 if ad is None or bd is None:
                     raise TypeError(f"Untyped TensorContract reached Apple AIR lowering: {c!r}")
@@ -6242,20 +6300,29 @@ class PassSynthesizeBlockSplitDomains:
         self,
         *,
         min_snr_db: float = 28.0,
-        registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
-        node_arch: Any = None,
+        registry: tuple[AS5KernelSpec, ...] | None = None,
+        node_arch: str | NodeArch | None = None,
+        node: str | NodeArch | None = None,
     ) -> None:
+        eff_node = node if node is not None else node_arch
         self.min_snr_db = float(min_snr_db)
-        self.registry = registry
-        self.node_arch = node_arch
+        self.node_arch = eff_node
+        self.registry = _resolve_kernel_registry(registry, eff_node)
 
     def _resolve_target(self) -> tuple[str, int]:
+        if isinstance(self.node_arch, NodeArch):
+            if self.node_arch.backend == "cuda_sm120":
+                return "sm120_sass", 2
+            if not self.node_arch.supports_mma(HwOperand.I8):
+                return "apple_air", 1
+            return "apple_air", 2
         arch_s = str(self.node_arch or "").lower()
-        if self.registry is SM120_RTX5090_REGISTRY or any(
+        first_reg = str(self.registry[0].name).lower() if self.registry else ""
+        if self.registry is SM120_RTX5090_REGISTRY or "sm120" in first_reg or any(
             tok in arch_s for tok in ("rtx", "5090", "sm120", "blackwell", "cuda")
         ):
             return "sm120_sass", 2
-        if any(tok in arch_s for tok in ("m4", "as4")):
+        if "m4pro" in first_reg or any(tok in arch_s for tok in ("m4", "as4")):
             return "apple_air", 1
         return "apple_air", 2
 
@@ -6492,7 +6559,8 @@ class PassSynthesizeBlockSplitDomains:
                         attrs={"contract": _dc_replace(ec_clean, compute_atom=TensorAtom.FP8_E4M3)},
                     )
                 else:
-                    mm_node = IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, [a_nm, eff_b_nm], [core_out], attrs={"contract": ec_clean})
+                    eff_out_dt = graph.values[out_nm].mg_dtype if out_nm in graph.values else MG_DTYPE_BF16
+                    mm_node = IRNode(MG_OP_AIR_KERNEL, eff_out_dt, [a_nm, eff_b_nm], [core_out], attrs={"contract": ec_clean})
                 rewrites += 1
                 ep_nodes = _emit_trailing_epilogue(
                     core_out, out_nm, M_i, N_i,
@@ -6508,10 +6576,11 @@ class PassSynthesizeBlockSplitDomains:
                     graph.values[nm].mixed_domain = dm
             inps = [a_nm, b_nm] + ([c_nm] if c_nm is not None else [])
             rewrites += 1
-            mm_node = IRNode(MG_OP_AIR_KERNEL, MG_DTYPE_BF16, inps, [out_nm if bias_nm is None else f"__td_mm_{_next_id()}"], attrs={"contract": ec_typed})
+            eff_out_dt = graph.values[out_nm].mg_dtype if out_nm in graph.values else MG_DTYPE_BF16
+            mm_node = IRNode(MG_OP_AIR_KERNEL, eff_out_dt, inps, [out_nm if bias_nm is None else f"__td_mm_{_next_id()}"], attrs={"contract": ec_typed})
             if bias_nm is not None:
                 core_out = mm_node.outputs[0]
-                graph.values[core_out] = IRValue(core_out, (M_i, N_i), MG_DTYPE_BF16, M_i * N_i * 2)
+                graph.values[core_out] = IRValue(core_out, (M_i, N_i), eff_out_dt, M_i * N_i * (4 if eff_out_dt == MG_DTYPE_F32 else 2))
                 return [mm_node, *_emit_trailing_epilogue(core_out, out_nm, M_i, N_i, bias_nm=bias_nm)]
             return [mm_node]
 
@@ -6869,16 +6938,19 @@ class PassSolveHardwareSchedule:
         self,
         *,
         node_arch: str | NodeArch | None = None,
-        registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+        node: str | NodeArch | None = None,
+        registry: tuple[AS5KernelSpec, ...] | None = None,
         tile_algebra: Any = None,
     ) -> None:
         from .hardware_model import derive_split_k
         from .tile_algebra import tile_algebra_for_target
 
         self._derive_split_k = derive_split_k
-        self.arch = _resolve_node_arch_for_schedule(node_arch, registry)
+        eff_node = node if node is not None else node_arch
+        eff_registry = _resolve_kernel_registry(registry, eff_node)
+        self.arch = _resolve_node_arch_for_schedule(eff_node, eff_registry)
         self.algebra = (
-            tile_algebra_for_target(registry)
+            tile_algebra_for_target(self.arch)
             if tile_algebra is None
             else tile_algebra_for_target(tile_algebra)
         )
@@ -6996,11 +7068,12 @@ def _solve_air_tile_from_monoid(
 
 def _resolve_node_arch_for_schedule(
     node_arch: str | NodeArch | None,
-    registry: tuple[AS5KernelSpec, ...],
+    registry: tuple[AS5KernelSpec, ...] | None = None,
 ) -> NodeArch:
     if isinstance(node_arch, NodeArch):
         return node_arch
-    if registry is SM120_RTX5090_REGISTRY or any(
+    first_reg = str(registry[0].name).lower() if registry else ""
+    if registry is SM120_RTX5090_REGISTRY or "sm120" in first_reg or any(
         tok in str(node_arch or "").lower() for tok in ("rtx", "5090", "sm120", "blackwell", "cuda")
     ):
         return RTX_5090_NODE
@@ -7009,6 +7082,11 @@ def _resolve_node_arch_for_schedule(
             return get_node_arch(node_arch)
         except KeyError:
             pass
+    if "m4pro" in first_reg or "m4_pro" in first_reg:
+        return M4_PRO_NODE
+    if first_reg and not first_reg.startswith("m5ultra") and not first_reg.startswith("m5_ultra"):
+        if first_reg.startswith("m5_max") or first_reg == "bf16":
+            return M5_MAX_NODE
     return M5_ULTRA_NODE
 
 
@@ -7019,12 +7097,15 @@ def run_numerics_ir_pipeline(
     min_snr_db: float = 28.0,
     tp_size: int = 1,
     tp_rank: int = 0,
-    registry: tuple[AS5KernelSpec, ...] = AS5_M5_ULTRA_REGISTRY,
+    registry: tuple[AS5KernelSpec, ...] | None = None,
     tile_algebra: Any = None,
     node_arch: str | NodeArch | None = None,
+    node: str | NodeArch | None = None,
     enable_auto_residual_carry: bool = False,
 ) -> MeshIRGraph:
     """Run the complete two-transform typed numerics IR optimization pipeline."""
+    eff_node = node if node is not None else node_arch
+    eff_registry = _resolve_kernel_registry(registry, eff_node)
     # Stage 1: Front-end codec lowering & structural contraction fusion
     PassLowerCodecExpr().run(graph)
     PassAutoBlockSplitLinear(
@@ -7032,15 +7113,16 @@ def run_numerics_ir_pipeline(
         min_snr_db=min_snr_db,
         tp_size=tp_size,
         tp_rank=tp_rank,
-        registry=registry,
+        registry=eff_registry,
+        node=eff_node,
     ).run(graph)
     PassFuseContractionChains().run(graph)
 
     # Transform 1 (Early): Unified BlockSplit Domain Synthesis & Typed Graph Rewrite
     PassSynthesizeBlockSplitDomains(
         min_snr_db=min_snr_db,
-        registry=registry,
-        node_arch=node_arch,
+        registry=eff_registry,
+        node_arch=eff_node,
     ).run(graph)
 
     # Middle dataflow passes operating ON the typed BlockSplit IR graph
@@ -7054,7 +7136,7 @@ def run_numerics_ir_pipeline(
     PassFuseSoftcapAndActivations().run(graph)
     PassCollapseAppendAndCopyBisim().run(graph)
     PassBridgeTypedBisimRewrites().run(graph)
-    PassSolveHardwareSchedule(node_arch=node_arch, registry=registry, tile_algebra=tile_algebra).run(graph)
+    PassSolveHardwareSchedule(node_arch=eff_node, registry=eff_registry, tile_algebra=tile_algebra).run(graph)
 
     # Transform 2 (Late): Structural Typed-Domain Verification before backend codegen
     PassVerifyTypedDomains().run(graph)
@@ -7062,6 +7144,9 @@ def run_numerics_ir_pipeline(
     PassHoistTransientBuffers().run(graph)
     PassBuildPartialOrderAndEffects().run(graph)
     return graph
+
+
+solve_numerics_plan = run_numerics_ir_pipeline
 
 
 from .compiled_plan import (  # noqa: E402, F401

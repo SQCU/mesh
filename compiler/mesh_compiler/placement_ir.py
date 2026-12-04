@@ -42,12 +42,17 @@ from .algebra import (
 from .codec_registry import (
     CODEC_DEFINITIONS,
     IDENTITY_BASIS,
+    RAD_FWHT64_BASIS,
+    STORAGE_CODEC_TO_CANONICAL,
     ExecCodomain,
     KVViewSpec,
     MemScope,
     NoFeasiblePlanError,
     OrthoBasis,
+    StorageCodec,
 )
+
+DEFAULT_STORAGE_CODEC_ID: str = STORAGE_CODEC_TO_CANONICAL[StorageCodec.STREAM_LUT_I8]
 from .hardware_model import (
     ClusterGraph,
     HwOperand,
@@ -652,10 +657,19 @@ class TensorType:
     shape: tuple[int | str, ...]
     placement: PlacementSpec = field(default_factory=PlacementSpec.replicated)
     reduction: ReductionState = field(default_factory=ReductionState.concrete)
-    storage_codec: str = "bf16"
-    ortho_basis: OrthoBasis = IDENTITY_BASIS
+    storage_codec: str = DEFAULT_STORAGE_CODEC_ID
+    ortho_basis: OrthoBasis | None = None
     mem_scope: MemScope = MemScope.LOCAL_HBM
     kv_view: KVViewSpec | None = None
+
+    def __post_init__(self) -> None:
+        if self.ortho_basis is None:
+            cdef = CODEC_DEFINITIONS.get(self.storage_codec)
+            object.__setattr__(
+                self,
+                "ortho_basis",
+                cdef.basis if cdef is not None else RAD_FWHT64_BASIS,
+            )
 
     def validate(self, mesh: DeviceMesh) -> None:
         """Check mesh axes, reduction state and registered codec basis."""
@@ -720,7 +734,7 @@ class ReshardMorphism:
     axes: tuple[str, ...] = ()
     dim: int | str | None = None
     alg_class: int = ALG_NONE
-    wire_codec: str = "bf16"
+    wire_codec: str = DEFAULT_STORAGE_CODEC_ID
     top_k: int = 1  # used for MoE AllToAllDispatch / AllToAllCombine
 
     token_axes: tuple[str, ...] = ()
@@ -934,7 +948,7 @@ def derive_reshard_path(
     dst: TensorType,
     mesh: DeviceMesh,
     *,
-    wire_codec: str = "bf16",
+    wire_codec: str = DEFAULT_STORAGE_CODEC_ID,
     top_k: int = 8,
 ) -> tuple[ReshardMorphism, ...]:
     """Derive the minimal legal typed resharding path from ``src`` to ``dst``.
@@ -1118,7 +1132,7 @@ class TypedIRNode:
     in_types: tuple[TensorType, ...]
     out_type: TensorType
     allow_partial_input: bool = False
-    wire_codec: str = "bf16"
+    wire_codec: str = DEFAULT_STORAGE_CODEC_ID
     top_k: int = 8
     attrs: dict[str, Any] = field(default_factory=dict)
 

@@ -268,6 +268,34 @@ static uint32_t query_local_gpu_cores() {
   return cached;
 }
 
+static inline uint32_t query_local_sram_bytes(id<MTLDevice> dev) {
+  const uint32_t s = dev ? static_cast<uint32_t>([dev maxThreadgroupMemoryLength]) : 32768u;
+  return s ? s : 32768u;
+}
+
+static inline uint32_t wcodec_atom_bpe(uint32_t atom, uint32_t op_u6) {
+  switch (atom) {
+    case MG_ATOM_BF16:
+    case MG_ATOM_FP16: return 16u;
+    case MG_ATOM_FP32: return 32u;
+    case MG_ATOM_INT8_SYM:
+    case MG_ATOM_FP8_E4M3: return 8u;
+    case MG_ATOM_INT6_SYM: return 6u;
+    case MG_ATOM_INT4_SYM:
+    case MG_ATOM_LUT4_16:
+    case MG_ATOM_FP4_E2M1:
+    case MG_ATOM_INT4_ASYM_ZP: return 4u;
+    case MG_ATOM_RVQ_27B: return 3u;
+    case MG_ATOM_QJL_1B: return 1u;
+    case MG_ATOM_ZERO: return 0u;
+    case MG_ATOM_STREAM_LUT_I8: {
+      const uint32_t b = (op_u6 >> 22u) & 0x7u;
+      return b ? b : 2u;
+    }
+    default: return 4u;
+  }
+}
+
 struct RingWeightSlot {
   uint32_t donor_rank = 0;
   uint32_t dst_rank = 0;
@@ -5205,21 +5233,11 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
   const NSUInteger done_off = inline_pub ? (static_cast<NSUInteger>(op.u[3] & 63u) * 64u) : 0;
 
   if (op.dtype == MG_DTYPE_BF16) {
+    const uint32_t gpu_cores = query_local_gpu_cores();
+    const uint32_t sram_b = query_local_sram_bytes(g->dev);
     if ((!do_pub || zc_by_page != MESH_PAGE_NONE) && g->lib_air && M >= 32u && (K % 64u == 0u)) {
-      struct AirCand { uint32_t bm, bn, ntg; };
-      AirCand cands[4];
-      const uint32_t tgs_128x64 = (M / 128u) * (N / 64u);
-      const uint32_t tgs_64x64  = (M / 64u) * (N / 64u);
-      const uint32_t tgs_32x64  = (M / 32u) * (N / 64u);
-      if (M >= 512u && tgs_128x64 >= 128u) {
-        cands[0] = {128u, 64u, 128u}; cands[1] = {64u, 64u, 128u}; cands[2] = {32u, 64u, 64u}; cands[3] = {32u, 32u, 32u};
-      } else if (tgs_64x64 >= 128u) {
-        cands[0] = {64u, 64u, 128u}; cands[1] = {32u, 64u, 64u}; cands[2] = {32u, 32u, 32u}; cands[3] = {128u, 64u, 128u};
-      } else if (tgs_32x64 >= 128u) {
-        cands[0] = {32u, 64u, 64u}; cands[1] = {32u, 32u, 32u}; cands[2] = {64u, 64u, 128u}; cands[3] = {128u, 64u, 128u};
-      } else {
-        cands[0] = {32u, 32u, 32u}; cands[1] = {32u, 64u, 64u}; cands[2] = {64u, 64u, 128u}; cands[3] = {128u, 64u, 128u};
-      }
+      struct mesh_air_tile_cand cands[4];
+      mesh_caps_rank_air_tiles(gpu_cores, sram_b, M, N, K, 0u, cands);
       for (int ci = 0; ci < 4; ++ci) {
         if ((M % cands[ci].bm) == 0u && (N % cands[ci].bn) == 0u) {
           std::string kn = "air_bf16_" + std::to_string(cands[ci].bm) + "x" +
@@ -5339,17 +5357,19 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         }
         return;
       }
-      const int um = (M == 16) ? 1 : 2;
+      const uint32_t nax_tm = mesh_caps_solve_nax_tile_m(
+          gpu_cores, sram_b, M, N, K, 16u, (M == 16u) ? 1u : 0u, 1u, 1u);
+      const int um = (M == 16u) ? 1 : 2;
       int sm = 1, ks = 4;
-      if (M > 128) {
-        sm = (M % 128 == 0) ? 4 : ((M % 64 == 0) ? 2 : 1);
+      if (M > 128u) {
+        sm = (M % 128u == 0u) ? 4 : ((M % 64u == 0u) ? 2 : 1);
         ks = 1;
-      } else if ((!inline_pub) && M > 32 && M <= 64 && N >= 64) {
+      } else if (um == 2 && M > 64u && N > 64u) {
+        sm = std::min<int>(8, (static_cast<int>(M) + 31) / 32);
+        ks = (sm == 1) ? 4 : 1 + 4 / sm;
+      } else if ((!inline_pub) && um == 2 && M > 32u && N >= 64u && nax_tm >= 64u) {
         sm = 2;
         ks = 3;
-      } else {
-        sm = (um == 2 && N > 64 && M > 64) ? std::min<int>(8, (static_cast<int>(M) + 31) / 32) : 1;
-        ks = (sm == 1) ? 4 : 1 + 4 / sm;
       }
       const bool fused_direct_nax = (!inline_pub) && use_direct_ring && (M == 16 || (M >= 32 && M % 32 == 0));
       const bool use_pub_nax = inline_pub || fused_direct_nax;
@@ -8155,14 +8175,28 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const bool is_packed = do_pub && packed_wire(c->wire_mode);
 
         const uint32_t sg_hint_global = (op.u[6] >> 8u) & 15u;
-        // Fast-path 1: Fused NVFP4 Gate+Up+GeGLU/SwiGLU (M <= 4, BF16 IO, K % 16 == 0)
-        if (act_mode != 0u && codec == MG_CODEC_NVFP4 && M <= 4u && (K % 16u == 0u) && x_dt == 0u && out_dt == 0u) {
+        const MgCodecDesc cdesc = mg_codec_desc_decode(codec, op.u[6]);
+        const uint32_t gpu_cores = query_local_gpu_cores();
+        const uint32_t sram_b = query_local_sram_bytes(g->dev);
+        const uint32_t codec_bpe = wcodec_atom_bpe(cdesc.atom, op.u[6]);
+        constexpr uint32_t kBlk64Tm4 = 4u;
+        constexpr uint32_t kBlk64Tm8 = 8u;
+        const bool prefer_nvfp4_gemv = (codec == MG_CODEC_NVFP4) &&
+            (mesh_caps_prefer_simd_gemv(gpu_cores, sram_b, M, N, K, 4u, 64u) != 0u);
+        const bool prefer_mxfp8_gemv = (codec == MG_CODEC_MXFP8) &&
+            (mesh_caps_prefer_simd_gemv(gpu_cores, sram_b, M, N, K, 8u, 64u) != 0u);
+        const bool prefer_bf16_gemv = (codec == MG_CODEC_BF16 && !w_is_f32) &&
+            (mesh_caps_prefer_simd_gemv(gpu_cores, sram_b, M, N, K, 16u, 64u) != 0u);
+
+        // Fast-path 1: Fused NVFP4 Gate+Up+GeGLU/SwiGLU (roofline SIMD-GEMV crossover, BF16 IO, K % 16 == 0)
+        if (act_mode != 0u && codec == MG_CODEC_NVFP4 && (K % 16u == 0u) && x_dt == 0u && out_dt == 0u &&
+            (prefer_nvfp4_gemv || (K % 64u != 0u) || M > kBlk64Tm8)) {
           const BufSlot &bwu = g->bufs[op.in[4]];
           const BufSlot &bsu = (op.in[5] >= 0 ? g->bufs[op.in[5]] : bwu);
           const BufSlot &bmu = (op.in[6] >= 0 ? g->bufs[op.in[6]] : bwu);
           const bool use_32l = (M == 1u && (K % 512u == 0u));
           const uint32_t sg_tg = (sg_hint_global == 1u || sg_hint_global == 2u || sg_hint_global == 4u)
-                               ? sg_hint_global : ((N <= 8192u) ? 2u : 4u);
+                               ? sg_hint_global : mesh_caps_solve_gemv_sgs(gpu_cores, N, use_32l ? 1u : 2u);
           const uint32_t rows_tg = use_32l ? sg_tg : (sg_tg * 2u);
           [enc setComputePipelineState:get_pso(g, g->lib_wcodec,
               use_32l ? "mg_wcodec_nvfp4_gate_up_act_32l_bf16" : "mg_wcodec_nvfp4_gate_up_act_bf16")];
@@ -8181,11 +8215,11 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           break;
         }
 
-        // Fast-path 2: Specialized NVFP4 GEMV (+ fused /mesh0 publish!) for M <= 4 (or K % 64 != 0 && M <= 8)
-        if (codec == MG_CODEC_NVFP4 && (M <= 4u || (M <= 8u && (K % 64u != 0u))) && (K % 16u == 0u) && x_dt == 0u && out_dt == 0u) {
+        // Fast-path 2: Specialized NVFP4 GEMV (+ fused /mesh0 publish!) via closed-form SIMD-GEMV vs NAX roofline
+        if (codec == MG_CODEC_NVFP4 && prefer_nvfp4_gemv && (K % 16u == 0u) && x_dt == 0u && out_dt == 0u) {
           const bool use_32l = (M == 1u && (K % 512u == 0u));
           const uint32_t sg_tg = (sg_hint_global == 1u || sg_hint_global == 2u || sg_hint_global == 4u)
-                               ? sg_hint_global : ((N <= 8192u) ? 2u : 4u);
+                               ? sg_hint_global : mesh_caps_solve_gemv_sgs(gpu_cores, N, use_32l ? 1u : 2u);
           const uint32_t rows_tg = use_32l ? sg_tg : (sg_tg * 2u);
           const uint32_t zc_w_page =
               (do_pub && !is_packed && c->wire_mode != MG_WIRE_F32)
@@ -8233,10 +8267,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           break;
         }
 
-        // Fast-path 2b: Specialized 16-lane sub-warp MXFP8 GEMV (M <= 4, or M <= 16 when K % 64 != 0, BF16 IO)
-        if (codec == MG_CODEC_MXFP8 && (M <= 4u || (M <= 16u && (K % 64u != 0u))) && (K % 32u == 0u) && x_dt == 0u && out_dt == 0u) {
+        // Fast-path 2b: Specialized 16-lane sub-warp MXFP8 GEMV via closed-form SIMD-GEMV vs NAX roofline
+        if (codec == MG_CODEC_MXFP8 && prefer_mxfp8_gemv && (K % 32u == 0u) && x_dt == 0u && out_dt == 0u) {
           const uint32_t sg_tg = (sg_hint_global == 1u || sg_hint_global == 2u || sg_hint_global == 4u)
-                               ? sg_hint_global : ((N <= 8192u) ? 2u : 4u);
+                               ? sg_hint_global : mesh_caps_solve_gemv_sgs(gpu_cores, N, 2u);
           const uint32_t rows_tg = sg_tg * 2u;
           [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_mxfp8_gemv_bf16")];
           [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
@@ -8253,10 +8287,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           break;
         }
 
-        // Fast-path 2c: Specialized 16-lane sub-warp BF16 GEMV (M <= 4, or M <= 64 when K % 64 != 0, BF16 IO)
-        if (codec == MG_CODEC_BF16 && !w_is_f32 && (M <= 4u || (M <= 64u && (K % 64u != 0u))) && (K % 16u == 0u) && x_dt == 0u && out_dt == 0u) {
+        // Fast-path 2c: Specialized 16-lane sub-warp BF16 GEMV via closed-form SIMD-GEMV vs NAX roofline
+        if (codec == MG_CODEC_BF16 && !w_is_f32 && prefer_bf16_gemv && (K % 16u == 0u) && x_dt == 0u && out_dt == 0u) {
           const uint32_t sg_tg = (sg_hint_global == 1u || sg_hint_global == 2u || sg_hint_global == 4u)
-                               ? sg_hint_global : ((N <= 8192u) ? 2u : 4u);
+                               ? sg_hint_global : mesh_caps_solve_gemv_sgs(gpu_cores, N, 2u);
           const uint32_t rows_tg = sg_tg * 2u;
           [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_bf16_gemv_bf16")];
           [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
@@ -8273,27 +8307,14 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         }
 
         // Fast-path 2c5: True mode::multiply_accumulate 64x64 INT8@INT8 NAX (~130-165 dTOPS on M5 Ultra!)
-        // Fires when ExecCodomain == MPP_I8, M >= 64, per-row FP32 weight scales (bs.nbytes == N * 4),
+        // Fires when ExecCodomain == MPP_I8, per-row FP32 weight scales (bs.nbytes == N * 4),
         // sparse_k == 0, and atom in {INT4_SYM, INT6_SYM, INT8_SYM}!
-        const MgCodecDesc cdesc = mg_codec_desc_decode(codec, op.u[6]);
         if (g->lib_air && cdesc.atom == MG_ATOM_BF16 && cdesc.sparse_k == 0u &&
             act_mode == 0u && gp.softcap == 0.0f && x_dt == 0u && out_dt == 0u &&
             M >= 32u && (K % 64u == 0u)) {
           const uint32_t acc = gp.accum_out ? 1u : 0u;
-          struct AirCand { uint32_t bm, bn, ntg; };
-          AirCand cands[4];
-          const uint32_t tgs_128x64 = (M / 128u) * (N / 64u);
-          const uint32_t tgs_64x64  = (M / 64u) * (N / 64u);
-          const uint32_t tgs_32x64  = (M / 32u) * (N / 64u);
-          if (M >= 512u && tgs_128x64 >= 128u) {
-            cands[0] = {128u, 64u, 128u}; cands[1] = {64u, 64u, 128u}; cands[2] = {32u, 64u, 64u}; cands[3] = {32u, 32u, 32u};
-          } else if (tgs_64x64 >= 128u) {
-            cands[0] = {64u, 64u, 128u}; cands[1] = {32u, 64u, 64u}; cands[2] = {32u, 32u, 32u}; cands[3] = {128u, 64u, 128u};
-          } else if (tgs_32x64 >= 128u) {
-            cands[0] = {32u, 64u, 64u}; cands[1] = {32u, 32u, 32u}; cands[2] = {64u, 64u, 128u}; cands[3] = {128u, 64u, 128u};
-          } else {
-            cands[0] = {32u, 32u, 32u}; cands[1] = {32u, 64u, 64u}; cands[2] = {64u, 64u, 128u}; cands[3] = {128u, 64u, 128u};
-          }
+          struct mesh_air_tile_cand cands[4];
+          mesh_caps_rank_air_tiles(gpu_cores, sram_b, M, N, K, 0u, cands);
           id<MTLComputePipelineState> air_pso = nil;
           uint32_t air_bm = 64u, air_bn = 64u, air_ntg = 128u;
           for (int ci = 0; ci < 4; ++ci) {
@@ -8370,8 +8391,9 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               id<MTLComputePipelineState> air_pso = nil;
               uint32_t air_bm = 64u, air_bn = 64u, air_ntg = 128u;
               if (cdesc.atom == MG_ATOM_INT8_SYM) {
-                const uint32_t tgs_64x64  = (M / 64u) * (N / 64u);
-                if (tgs_64x64 < 160u && (M % 32u) == 0u && (N % 32u) == 0u && (K % 256u) == 0u) {
+                const uint32_t i8_tile_m = mesh_caps_solve_nax_tile_m(
+                    gpu_cores, sram_b, M, N, K, 8u, 0u, 1u, 1u);
+                if (i8_tile_m == 32u && (M % 32u) == 0u && (N % 32u) == 0u && (K % 256u) == 0u) {
                   std::string kn_ks4 = "air_i8_ks4_32x32_" + std::to_string(K) + "x" +
                                        std::to_string(N) + "_a" + std::to_string(acc);
                   air_pso = try_get_air_pso(g, kn_ks4);
@@ -8380,19 +8402,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                   }
                 }
                 if (!air_pso) {
-                  struct AirCand { uint32_t bm, bn, ntg; };
-                  AirCand cands[4];
-                  const uint32_t tgs_128x64 = (M / 128u) * (N / 64u);
-                  const uint32_t tgs_32x64  = (M / 32u) * (N / 64u);
-                  if (M >= 512u && tgs_128x64 >= 128u) {
-                    cands[0] = {128u, 64u, 128u}; cands[1] = {64u, 64u, 128u}; cands[2] = {32u, 64u, 64u}; cands[3] = {32u, 32u, 32u};
-                  } else if (tgs_64x64 >= 128u) {
-                    cands[0] = {64u, 64u, 128u}; cands[1] = {32u, 64u, 64u}; cands[2] = {32u, 32u, 32u}; cands[3] = {128u, 64u, 128u};
-                  } else if (tgs_32x64 >= 128u) {
-                    cands[0] = {32u, 64u, 64u}; cands[1] = {32u, 32u, 32u}; cands[2] = {64u, 64u, 128u}; cands[3] = {128u, 64u, 128u};
-                  } else {
-                    cands[0] = {32u, 32u, 32u}; cands[1] = {32u, 64u, 64u}; cands[2] = {64u, 64u, 128u}; cands[3] = {128u, 64u, 128u};
-                  }
+                  struct mesh_air_tile_cand cands[4];
+                  mesh_caps_rank_air_tiles(gpu_cores, sram_b, M, N, K, 1u, cands);
                   for (int ci = 0; ci < 4; ++ci) {
                     if ((M % cands[ci].bm) == 0u && (N % cands[ci].bn) == 0u) {
                       std::string kn = "air_i8_" + std::to_string(cands[ci].bm) + "x" +
@@ -8446,11 +8457,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                       ? static_cast<uint32_t>(g->op_tile_plan_id[static_cast<size_t>(op_i)])
                       : ((op.u[6] >> 16u) & 0x7u);
               if (tile_plan_id == MESH_TILE_PLAN_AUTO || tile_plan_id > MESH_TILE_PLAN_64x64_DB) {
-                const uint32_t sram_b = g->dev
-                    ? static_cast<uint32_t>([g->dev maxThreadgroupMemoryLength])
-                    : 32768u;
                 const struct mesh_tile_plan tp = mesh_caps_solve_tile_plan(
-                    query_local_gpu_cores(), sram_b ? sram_b : 32768u, M, N, K, b_bits);
+                    gpu_cores, sram_b, M, N, K, b_bits);
                 tile_plan_id = tp.tile_plan_id;
               }
               const StreamLutKernelDesc &kd = kStreamLutKernels[tile_plan_id];
@@ -8579,8 +8587,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               }
               break;
             }
-            const uint32_t tgs_64 = ((M + 63u) / 64u) * ((N + 63u) / 64u);
-            const bool use_direct_32 = (cdesc.atom == MG_ATOM_INT8_SYM && tgs_64 < 160u && (K >= 256u));
+            const bool use_direct_32 = (cdesc.atom == MG_ATOM_INT8_SYM && (K >= 256u) &&
+                mesh_caps_solve_nax_tile_m(gpu_cores, sram_b, M, N, K, 8u, 0u, 1u, 1u) == 32u);
             if (use_direct_32) {
               [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_i8_nax_direct_32")];
             } else if (cdesc.atom == MG_ATOM_INT8_SYM) {
@@ -8605,26 +8613,28 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           }
         }
 
-        // Fast-path 2d & 3d: Compositional Function-Constant Block-64 GEMV (M<=8),
-        // Fused Gate+Up+Act (M<=8), zero-barrier KS=4 MPP NAX (M=9..255), &
-        // Double-Buffered 64x64 2x-weight-reuse MPP NAX (M>=256 or >=240 TGs)!
+        // Fast-path 2d & 3d: Compositional Function-Constant Block-64 GEMV, Fused Gate+Up+Act,
+        // zero-barrier KS=4 MPP NAX, & Double-Buffered 64x64 2x-weight-reuse MPP NAX via closed-form DP!
         const bool is_desc_mode = (codec & MG_CODEC_DESC_MAGIC) != 0u;
         const bool is_blk64_atom = (cdesc.atom <= MG_ATOM_INT4_ASYM_ZP);
         const bool is_blk64_legacy =
             (codec == MG_CODEC_HAD_INT4 || codec == MG_CODEC_SEL2_HAD_INT4 ||
              codec == MG_CODEC_HAD_INT6 || codec == MG_CODEC_SEL2_HAD_INT6 ||
              codec == MG_CODEC_HAD_INT8 || codec == MG_CODEC_LUT4_16);
-        const bool is_nvfp4_mxfp8_m58 =
+        const bool prefer_blk64_gemv =
+            (M <= kBlk64Tm8) &&
+            (mesh_caps_prefer_simd_gemv(gpu_cores, sram_b, M, N, K, codec_bpe, 64u) != 0u);
+        const bool is_nvfp4_mxfp8_blk64_gemv =
             ((codec == MG_CODEC_NVFP4 && op.in[3] >= 0) || codec == MG_CODEC_MXFP8) &&
-            M >= 5u && M <= 8u && (K % 64u == 0u);
+            prefer_blk64_gemv && (K % 64u == 0u);
         const uint32_t sg_hint = (op.u[6] >> 8u) & 15u;
         const bool compiler_exec = (op.u[6] & 0x1000u) != 0u;
         const uint32_t tsm_hint = (op.u[6] >> 13u) & 3u;
         const bool need_inline_rot = (cdesc.basis != MG_BASIS_IDENTITY) && !skip_fwd_fwht;
         const bool can_blk64_fc =
             is_blk64_atom && (K % 64u == 0u) && x_dt == 0u && out_dt == 0u &&
-            (is_desc_mode || (is_blk64_legacy && skip_fwd_fwht) || is_nvfp4_mxfp8_m58 ||
-             (act_mode != 0u && M <= 8u && (codec == MG_CODEC_NVFP4 || codec == MG_CODEC_MXFP8)));
+            (is_desc_mode || (is_blk64_legacy && skip_fwd_fwht) || is_nvfp4_mxfp8_blk64_gemv ||
+             (act_mode != 0u && M <= kBlk64Tm8 && (codec == MG_CODEC_NVFP4 || codec == MG_CODEC_MXFP8)));
         if (can_blk64_fc) {
           id<MTLBuffer> x_use = bx.mtl;
           NSUInteger x_use_off = bx.off;
@@ -8647,13 +8657,14 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               x_use_off = rot_off;
             }
           }
-          const uint32_t sg_tg = (sg_hint == 1u || sg_hint == 2u || sg_hint == 4u) ? sg_hint : 4u;
-          if (act_mode != 0u && M <= 8u) {
+          const uint32_t sg_tg = (sg_hint == 1u || sg_hint == 2u || sg_hint == 4u)
+                               ? sg_hint : mesh_caps_solve_gemv_sgs(gpu_cores, N, 1u);
+          if (act_mode != 0u && M <= kBlk64Tm8) {
             const BufSlot &bwu = g->bufs[op.in[4]];
             const BufSlot &bsu = (op.in[5] >= 0 ? g->bufs[op.in[5]] : bwu);
             const BufSlot &bmu = (op.in[6] >= 0 ? g->bufs[op.in[6]] : bwu);
-            const uint32_t var = (M <= 4u) ? 3u : 4u;
-            const uint32_t sg_glu = (M > 4u) ? 2u : sg_tg;
+            const uint32_t var = (M <= kBlk64Tm4) ? 3u : 4u;
+            const uint32_t sg_glu = (var == 4u) ? std::min<uint32_t>(sg_tg, 2u) : sg_tg;
             [enc setComputePipelineState:get_wcodec_blk64_pso(g, var, 16u, cdesc)];
             [enc setBuffer:x_use offset:x_use_off atIndex:0];
             [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
@@ -8669,10 +8680,14 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                 threadsPerThreadgroup:MTLSizeMake(sg_glu * 32u, 1, 1)];
             break;
           }
-          const bool use_gemv = compiler_exec ? (exec_cd == MG_EXEC_SIMD_GEMV && M <= 8u) : (M <= 8u);
+          const bool use_gemv = compiler_exec
+              ? (exec_cd == MG_EXEC_SIMD_GEMV && M <= kBlk64Tm8)
+              : prefer_blk64_gemv;
           if (use_gemv) {
-            const uint32_t var = (M <= 4u) ? 0u : 2u;
-            const uint32_t sg_gv = (M > 4u && N <= 4096u) ? 2u : sg_tg;
+            const uint32_t var = (M <= kBlk64Tm4) ? 0u : 2u;
+            const uint32_t sg_gv = (var == 2u)
+                ? ((sg_hint == 1u || sg_hint == 2u || sg_hint == 4u) ? sg_hint : mesh_caps_solve_gemv_sgs(gpu_cores, N, 2u))
+                : sg_tg;
             [enc setComputePipelineState:get_wcodec_blk64_pso(g, var, 16u, cdesc)];
             [enc setBuffer:x_use offset:x_use_off atIndex:0];
             [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
@@ -8706,8 +8721,9 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                 break;
               }
             }
-            const uint32_t tgs_64 = ((M + 63u) / 64u) * ((N + 63u) / 64u);
-            const bool use_db64 = (M >= 64u && tgs_64 >= 240u);
+            const uint32_t solved_tm = mesh_caps_solve_nax_tile_m(
+                gpu_cores, sram_b, M, N, K, codec_bpe, 1u, 1u, 1u);
+            const bool use_db64 = (tsm_hint == 0u && solved_tm == 64u);
             if (use_db64) {
               [enc setComputePipelineState:get_wcodec_blk64_pso(g, 5u, 64u, cdesc)];
               [enc setBuffer:x_use offset:x_use_off atIndex:0];
@@ -8719,7 +8735,9 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               [enc dispatchThreadgroups:MTLSizeMake((M + 63u) / 64u, (N + 63u) / 64u, 1)
                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
-              const uint32_t tsm = (tsm_hint == 1u) ? 16u : ((tsm_hint == 2u) ? 32u : ((M <= 16u) ? 16u : 32u));
+              const uint32_t tsm = (tsm_hint == 1u) ? 16u
+                                 : ((tsm_hint == 2u) ? 32u
+                                 : ((solved_tm == 16u) ? 16u : 32u));
               [enc setComputePipelineState:get_wcodec_blk64_pso(g, 1u, tsm, cdesc)];
               [enc setBuffer:x_use offset:x_use_off atIndex:0];
               [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
@@ -8738,16 +8756,15 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           break;
         }
 
-        // Fast-path 3: Metal 4 MPP NAX NVFP4 SRAM-Decompress GEMM (M >= 5, K % 64 == 0, BF16 X)
-        // Small/medium M or <240 64x64 TGs: zero-TG-barrier KS=4 NAX; High M (>=240 64x64 TGs): 64x64 2x-weight-reuse NAX!
-        if (codec == MG_CODEC_NVFP4 && M >= 5u && (K % 64u == 0u) && x_dt == 0u) {
-          const uint32_t tgs_64 = ((M + 63u) / 64u) * ((N + 63u) / 64u);
-          const bool use_64 = (M > 64u && tgs_64 >= 240u);
-          const char *kn = (M <= 16u) ? "mg_wcodec_nvfp4_nax_16_1_4"
-                         : (!use_64)  ? "mg_wcodec_nvfp4_nax_32_1_4"
-                                      : "mg_wcodec_nvfp4_gemm_sram_bf16_mpp";
-          const uint32_t tsm = (M <= 16u) ? 16u : (!use_64 ? 32u : 64u);
-          const uint32_t tsn_tg = (!use_64) ? 32u : 64u;
+        // Fast-path 3: Metal 4 MPP NAX NVFP4 SRAM-Decompress GEMM (K % 64 == 0, BF16 X)
+        if (codec == MG_CODEC_NVFP4 && !prefer_nvfp4_gemv && (K % 64u == 0u) && x_dt == 0u) {
+          const uint32_t tsm = mesh_caps_solve_nax_tile_m(
+              gpu_cores, sram_b, M, N, K, 4u, 1u, 1u, 1u);
+          const bool use_64 = (tsm == 64u);
+          const char *kn = (tsm == 16u) ? "mg_wcodec_nvfp4_nax_16_1_4"
+                         : (!use_64)    ? "mg_wcodec_nvfp4_nax_32_1_4"
+                                        : "mg_wcodec_nvfp4_gemm_sram_bf16_mpp";
+          const uint32_t tsn_tg = use_64 ? 64u : 32u;
           [enc setComputePipelineState:get_pso(g, g->lib_wcodec, kn)];
           [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
           [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
@@ -8764,10 +8781,11 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           break;
         }
 
-        // Fast-path 3b: Metal 4 MPP NAX MXFP8 SRAM-Decompress GEMM (M >= 5, K % 64 == 0, BF16 X)
-        if (codec == MG_CODEC_MXFP8 && M >= 5u && (K % 64u == 0u) && x_dt == 0u) {
-          const char *kn = (M <= 16u) ? "mg_wcodec_mxfp8_nax_16_1_4" : "mg_wcodec_mxfp8_nax_32_1_4";
-          const uint32_t tsm = (M <= 16u) ? 16u : 32u;
+        // Fast-path 3b: Metal 4 MPP NAX MXFP8 SRAM-Decompress GEMM (K % 64 == 0, BF16 X)
+        if (codec == MG_CODEC_MXFP8 && !prefer_mxfp8_gemv && (K % 64u == 0u) && x_dt == 0u) {
+          const uint32_t tsm = mesh_caps_solve_nax_tile_m(
+              gpu_cores, sram_b, M, N, K, 8u, 1u, 1u, 0u);
+          const char *kn = (tsm == 16u) ? "mg_wcodec_mxfp8_nax_16_1_4" : "mg_wcodec_mxfp8_nax_32_1_4";
           [enc setComputePipelineState:get_pso(g, g->lib_wcodec, kn)];
           [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
           [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
@@ -8783,10 +8801,11 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           break;
         }
 
-        // Fast-path 3c: Metal 4 MPP NAX BF16 GEMM with accum_out + softcap (M >= 5, K % 64 == 0, BF16 X)
-        if (codec == MG_CODEC_BF16 && !w_is_f32 && M >= 5u && (K % 64u == 0u) && x_dt == 0u) {
-          const char *kn = (M <= 16u) ? "mg_wcodec_bf16_nax_16_1_4" : "mg_wcodec_bf16_nax_32_1_4";
-          const uint32_t tsm = (M <= 16u) ? 16u : 32u;
+        // Fast-path 3c: Metal 4 MPP NAX BF16 GEMM with accum_out + softcap (K % 64 == 0, BF16 X)
+        if (codec == MG_CODEC_BF16 && !w_is_f32 && !prefer_bf16_gemv && (K % 64u == 0u) && x_dt == 0u) {
+          const uint32_t tsm = mesh_caps_solve_nax_tile_m(
+              gpu_cores, sram_b, M, N, K, 16u, 1u, 1u, 0u);
+          const char *kn = (tsm == 16u) ? "mg_wcodec_bf16_nax_16_1_4" : "mg_wcodec_bf16_nax_32_1_4";
           [enc setComputePipelineState:get_pso(g, g->lib_wcodec, kn)];
           [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
           [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
@@ -8801,7 +8820,8 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           break;
         }
 
-        if (w_is_f32 || exec_cd == MG_EXEC_SIMD_GEMV || M <= 8u) {
+        if (w_is_f32 || exec_cd == MG_EXEC_SIMD_GEMV ||
+            mesh_caps_prefer_simd_gemv(gpu_cores, sram_b, M, N, K, codec_bpe, 64u) != 0u) {
           const BufSlot &bsx = (op.in[5] >= 0 ? g->bufs[op.in[5]] : bx);
           [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_wcodec_gemv_small_m")];
           [enc setBuffer:bx.mtl offset:bx.off atIndex:0];

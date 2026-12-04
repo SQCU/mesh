@@ -1,8 +1,11 @@
 # Ticket T3: Graph-aware topology engine for AOT placement (C2 locality), switch-aligned emission order,
 # and exact min-cut / Steiner capacity bounds for heterogeneous compute-share derivation (shares.py).
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import combinations
 import math
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -337,4 +340,429 @@ def switch_aligned_order(
             -dist.get((rec["src"], rec["dst"]), 0),
             rec.get("group", 0),
         ),
+    )
+
+
+@dataclass(frozen=True)
+class DirectPhaseEdge:
+    src: object
+    dst: object
+    cables: int
+    rate_gbs: float
+    latency_us: float
+
+
+@dataclass(frozen=True)
+class AcyclicDirectPhase:
+    phase_idx: int
+    peer_masks: dict[int, int]
+    edges: tuple[DirectPhaseEdge, ...]
+    bottleneck_bw_gbs: float
+    max_hop: int
+
+
+@dataclass(frozen=True)
+class AcyclicDirectSchedule:
+    phases: tuple[AcyclicDirectPhase, ...]
+    covers_all_pairs: bool
+    total_phases: int
+    est_reduce_us: float
+    flat_db_gather_us: float
+    speedup_vs_flat: float
+
+
+def _is_laminar_masks(masks: Sequence[int]) -> bool:
+    distinct = tuple(set(masks))
+    k = len(distinct)
+    for i in range(k):
+        a = distinct[i]
+        for j in range(i + 1, k):
+            b = distinct[j]
+            inter = a & b
+            if inter != 0 and inter != a and inter != b:
+                return False
+    return True
+
+
+def _solve_phase_matching(
+    known: list[int],
+    direct_links: dict[tuple[int, int], DirectedLink],
+    n: int,
+) -> list[tuple[int, int, str, float, float]]:
+    candidates: list[tuple[int, int, str, int, float, float]] = []
+    for u in range(n):
+        ku = known[u]
+        for v in range(u + 1, n):
+            kv = known[v]
+            if ku == kv:
+                continue
+            inter = ku & kv
+            if inter == 0:
+                lk_uv = direct_links.get((u, v))
+                lk_vu = direct_links.get((v, u))
+                if lk_uv is not None and lk_vu is not None:
+                    gain = ku.bit_count() + kv.bit_count()
+                    bw = min(float(lk_uv.rate_gbs), float(lk_vu.rate_gbs))
+                    lat = max(float(lk_uv.latency_us), float(lk_vu.latency_us))
+                    candidates.append((u, v, "sym", gain, bw, lat))
+            elif inter == ku:
+                lk_vu = direct_links.get((v, u))
+                if lk_vu is not None:
+                    gain = kv.bit_count() - ku.bit_count()
+                    candidates.append((u, v, "v2u", gain, float(lk_vu.rate_gbs), float(lk_vu.latency_us)))
+            elif inter == kv:
+                lk_uv = direct_links.get((u, v))
+                if lk_uv is not None:
+                    gain = ku.bit_count() - kv.bit_count()
+                    candidates.append((u, v, "u2v", gain, float(lk_uv.rate_gbs), float(lk_uv.latency_us)))
+
+    if not candidates:
+        return []
+
+    if n <= 8:
+        adj_cands: list[list[int]] = [[] for _ in range(n)]
+        for idx, (u, v, _mode, _gain, _bw, _lat) in enumerate(candidates):
+            adj_cands[u].append(idx)
+
+        best_key: tuple[int, int, float, float, float] | None = None
+        best_pick: list[int] = []
+        chosen: list[int] = []
+
+        def _dfs(u_idx: int, used_mask: int, cur_known: list[int], tot_gain: int, n_sym: int, min_bw: float, sum_bw: float, max_lat: float) -> None:
+            nonlocal best_key, best_pick
+            while u_idx < n and (used_mask & (1 << u_idx)):
+                u_idx += 1
+            if u_idx >= n:
+                if chosen and _is_laminar_masks(cur_known):
+                    key = (tot_gain, n_sym, min_bw, sum_bw, -max_lat)
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        best_pick = list(chosen)
+                return
+
+            # Option 1: match u_idx with an unused neighbor v > u_idx
+            for cidx in adj_cands[u_idx]:
+                u, v, mode, gain, bw, lat = candidates[cidx]
+                if used_mask & (1 << v):
+                    continue
+                old_u, old_v = cur_known[u], cur_known[v]
+                if mode == "sym":
+                    merged = old_u | old_v
+                    cur_known[u] = merged
+                    cur_known[v] = merged
+                elif mode == "v2u":
+                    cur_known[u] = old_v
+                else:
+                    cur_known[v] = old_u
+                chosen.append(cidx)
+                _dfs(
+                    u_idx + 1,
+                    used_mask | (1 << u) | (1 << v),
+                    cur_known,
+                    tot_gain + gain,
+                    n_sym + (1 if mode == "sym" else 0),
+                    min(min_bw, bw),
+                    sum_bw + bw,
+                    max(max_lat, lat),
+                )
+                chosen.pop()
+                cur_known[u], cur_known[v] = old_u, old_v
+
+            # Option 2: leave u_idx unmatched in this phase
+            _dfs(u_idx + 1, used_mask, cur_known, tot_gain, n_sym, min_bw, sum_bw, max_lat)
+
+        _dfs(0, 0, list(known), 0, 0, math.inf, 0.0, 0.0)
+        return [
+            (candidates[i][0], candidates[i][1], candidates[i][2], candidates[i][4], candidates[i][5])
+            for i in best_pick
+        ]
+
+    # Greedy laminar maximum-weight matching for |ranks| > 8
+    ordered = sorted(
+        candidates,
+        key=lambda c: (-c[3], 0 if c[2] == "sym" else 1, -c[4], c[5], c[0], c[1]),
+    )
+    used_mask = 0
+    cur_known = list(known)
+    picked: list[tuple[int, int, str, float, float]] = []
+    for u, v, mode, _gain, bw, lat in ordered:
+        if used_mask & ((1 << u) | (1 << v)):
+            continue
+        old_u, old_v = cur_known[u], cur_known[v]
+        if mode == "sym":
+            merged = old_u | old_v
+            cur_known[u] = merged
+            cur_known[v] = merged
+        elif mode == "v2u":
+            cur_known[u] = old_v
+        else:
+            cur_known[v] = old_u
+        if _is_laminar_masks(cur_known):
+            used_mask |= (1 << u) | (1 << v)
+            picked.append((u, v, mode, bw, lat))
+        else:
+            cur_known[u], cur_known[v] = old_u, old_v
+    return picked
+
+
+def _flat_db_gather_makespan_us(
+    topology: TopologyGraph,
+    rank_list: tuple[object, ...],
+    msg_bytes: int,
+    hop_alpha_us: float,
+    db_gather_alpha_us: float,
+) -> float:
+    n = len(rank_list)
+    if n <= 1 or msg_bytes <= 0:
+        return 0.0
+    dist = topology.hop_distances()
+    max_hop = 0
+    for u in rank_list:
+        for v in rank_list:
+            if u == v:
+                continue
+            d = dist.get((u, v))
+            if d is None:
+                return math.inf
+            if d > max_hop:
+                max_hop = d
+
+    # Exact physical lower bound for flat all-to-all DB_GATHER:
+    # 1. Per-rank egress/ingress carrying (n - 1) peer frames,
+    # 2. Balanced bisection cut carrying |S| * |T| cross-cut frames.
+    wire_us = 0.0
+    for u in rank_list:
+        cap = min(float(topology.egress_capacity(u)), float(topology.ingress_capacity(u)))
+        if cap <= 0.0:
+            return math.inf
+        wire_us = max(wire_us, (float(n - 1) * float(msg_bytes)) / (cap * 1e3))
+
+    mid = n // 2
+    if mid > 0:
+        if n <= 10:
+            rest = rank_list[1:]
+            for pick in combinations(rest, mid - 1):
+                left = (rank_list[0],) + pick
+                left_set = set(left)
+                right = tuple(x for x in rank_list if x not in left_set)
+                cut_bw = float(topology.max_flow(left, right))
+                if not math.isfinite(cut_bw) or cut_bw <= 0.0:
+                    return math.inf
+                cut_bytes = float(len(left) * len(right)) * float(msg_bytes)
+                wire_us = max(wire_us, cut_bytes / (cut_bw * 1e3))
+        else:
+            cut_bw = float(topology.max_flow(rank_list[:mid], rank_list[mid:]))
+            if not math.isfinite(cut_bw) or cut_bw <= 0.0:
+                return math.inf
+            cut_bytes = float(mid * (n - mid)) * float(msg_bytes)
+            wire_us = max(wire_us, cut_bytes / (cut_bw * 1e3))
+
+    return float(max_hop) * float(hop_alpha_us) + float(db_gather_alpha_us) + wire_us
+
+
+def solve_acyclic_direct_phases(
+    topology: TopologyGraph,
+    ranks: Sequence[int],
+    msg_bytes: int = 8 * 1024 * 1024,
+    dma_caps: Any = None,
+    *,
+    compute_us: float | None = None,
+) -> AcyclicDirectSchedule:
+    """Exact AOT k-phase 1-hop acyclic matching decomposition for non-clique topologies.
+
+    Partitions an all-reduce / all-gather over ``ranks`` into disjoint 1-hop matching phases
+    (``max_hop == 1`` on every phase), satisfying the direct-clique send-lane credit
+    certificate and unlocking 4-strip fused ``DIRECT_RING`` overlap on non-clique fabrics.
+    """
+    rank_list = tuple(ranks)
+    n = len(rank_list)
+    if n <= 1:
+        return AcyclicDirectSchedule(
+            phases=(),
+            covers_all_pairs=True,
+            total_phases=0,
+            est_reduce_us=0.0,
+            flat_db_gather_us=0.0,
+            speedup_vs_flat=1.0,
+        )
+
+    use_int_bits = all(
+        isinstance(r, int) and not isinstance(r, bool) and 0 <= r < 31
+        for r in rank_list
+    )
+    bit_of = [int(r) if use_int_bits else i for i, r in enumerate(rank_list)]
+
+    direct_links: dict[tuple[int, int], DirectedLink] = {}
+    for i, u in enumerate(rank_list):
+        adj_u = topology.adj.get(u, {})
+        for j, v in enumerate(rank_list):
+            if i == j:
+                continue
+            lk = adj_u.get(v)
+            if lk is not None and float(lk.rate_gbs) > 0.0:
+                direct_links[(i, j)] = lk
+
+    known = [1 << i for i in range(n)]
+    full_mask = (1 << n) - 1
+    phases: list[AcyclicDirectPhase] = []
+
+    while any(k != full_mask for k in known):
+        matching = _solve_phase_matching(known, direct_links, n)
+        if not matching:
+            break
+
+        peer_masks: dict[int, int] = {bit_of[i]: (1 << bit_of[i]) for i in range(n)}
+        phase_edges: list[DirectPhaseEdge] = []
+        next_known = list(known)
+
+        for u, v, mode, _bw, _lat in matching:
+            bu, bv = bit_of[u], bit_of[v]
+            peer_masks[bu] |= (1 << bv)
+            peer_masks[bv] |= (1 << bu)
+            if mode == "sym":
+                lk_uv = direct_links[(u, v)]
+                lk_vu = direct_links[(v, u)]
+                phase_edges.append(
+                    DirectPhaseEdge(
+                        src=lk_uv.src,
+                        dst=lk_uv.dst,
+                        cables=int(lk_uv.cables),
+                        rate_gbs=float(lk_uv.rate_gbs),
+                        latency_us=float(lk_uv.latency_us),
+                    )
+                )
+                phase_edges.append(
+                    DirectPhaseEdge(
+                        src=lk_vu.src,
+                        dst=lk_vu.dst,
+                        cables=int(lk_vu.cables),
+                        rate_gbs=float(lk_vu.rate_gbs),
+                        latency_us=float(lk_vu.latency_us),
+                    )
+                )
+                merged = known[u] | known[v]
+                next_known[u] = merged
+                next_known[v] = merged
+            elif mode == "v2u":
+                lk_vu = direct_links[(v, u)]
+                phase_edges.append(
+                    DirectPhaseEdge(
+                        src=lk_vu.src,
+                        dst=lk_vu.dst,
+                        cables=int(lk_vu.cables),
+                        rate_gbs=float(lk_vu.rate_gbs),
+                        latency_us=float(lk_vu.latency_us),
+                    )
+                )
+                next_known[u] = known[v]
+            else:
+                lk_uv = direct_links[(u, v)]
+                phase_edges.append(
+                    DirectPhaseEdge(
+                        src=lk_uv.src,
+                        dst=lk_uv.dst,
+                        cables=int(lk_uv.cables),
+                        rate_gbs=float(lk_uv.rate_gbs),
+                        latency_us=float(lk_uv.latency_us),
+                    )
+                )
+                next_known[v] = known[u]
+
+        known = next_known
+        bn_bw = min(e.rate_gbs for e in phase_edges)
+        phases.append(
+            AcyclicDirectPhase(
+                phase_idx=len(phases),
+                peer_masks=peer_masks,
+                edges=tuple(phase_edges),
+                bottleneck_bw_gbs=round(bn_bw, 4),
+                max_hop=1,
+            )
+        )
+
+    covers_all = all(k == full_mask for k in known)
+    k_phases = len(phases)
+
+    page_bytes = int(getattr(dma_caps, "page_bytes", 4096)) if dma_caps is not None else 4096
+    bulk_stride = int(getattr(dma_caps, "bulk_stride_pages", 8)) if dma_caps is not None else 8
+    direct_ring_slots = int(getattr(dma_caps, "direct_ring_slots", 256)) if dma_caps is not None else 256
+    gen_slots = int(getattr(dma_caps, "gen_slots", 4)) if dma_caps is not None else 4
+    max_row_strips = int(getattr(dma_caps, "max_row_strips", 16)) if dma_caps is not None else 16
+    hop_alpha_us = float(getattr(dma_caps, "hop_alpha_us", 3.5)) if dma_caps is not None else 3.5
+    doorbell_alpha_us = float(getattr(dma_caps, "doorbell_alpha_us", 1.2)) if dma_caps is not None else 1.2
+    db_gather_alpha_us = float(getattr(dma_caps, "db_gather_alpha_us", 8.0)) if dma_caps is not None else 8.0
+
+    flat_us = _flat_db_gather_makespan_us(
+        topology,
+        rank_list,
+        max(0, int(msg_bytes)),
+        hop_alpha_us,
+        db_gather_alpha_us,
+    )
+
+    if not covers_all or k_phases == 0:
+        return AcyclicDirectSchedule(
+            phases=tuple(phases),
+            covers_all_pairs=False,
+            total_phases=k_phases,
+            est_reduce_us=math.inf,
+            flat_db_gather_us=round(flat_us, 4) if math.isfinite(flat_us) else math.inf,
+            speedup_vs_flat=0.0,
+        )
+
+    if msg_bytes <= 0:
+        return AcyclicDirectSchedule(
+            phases=tuple(phases),
+            covers_all_pairs=True,
+            total_phases=k_phases,
+            est_reduce_us=0.0,
+            flat_db_gather_us=0.0,
+            speedup_vs_flat=1.0,
+        )
+
+    # Certificate-verified strip count S_c in {4, 2, 1} respecting ring-slot conservation
+    # and Bulk8 divisibility (SPEC-parametric-aot-solver-closure.md §3.2).
+    ppf = max(1, (int(msg_bytes) + max(1, page_bytes) - 1) // max(1, page_bytes))
+    r_budget = max(1, (direct_ring_slots - 1) // max(1, gen_slots))
+    strip_count = 1
+    for cand_s in (4, 2, 1):
+        if cand_s > max_row_strips or (k_phases * cand_s) > r_budget:
+            continue
+        if cand_s == 1 or ((ppf % cand_s) == 0 and ((ppf // cand_s) % max(1, bulk_stride)) == 0):
+            strip_count = cand_s
+            break
+
+    # Closed-form S-strip cut-through pipeline across k 1-hop DIRECT_RING phases
+    # overlapped against compute (exact shared-edge bottleneck serialization if any edge repeats).
+    t_strip_list: list[float] = []
+    edge_strip_load: dict[tuple[object, object], float] = {}
+    for ph in phases:
+        hop_lat = max(hop_alpha_us, max((e.latency_us for e in ph.edges), default=hop_alpha_us))
+        t_wire_p = hop_lat + float(msg_bytes) / (max(1e-6, ph.bottleneck_bw_gbs) * 1e3)
+        t_strip_p = (t_wire_p / float(strip_count)) + doorbell_alpha_us
+        t_strip_list.append(t_strip_p)
+        for e in ph.edges:
+            key = (e.src, e.dst)
+            edge_strip_load[key] = edge_strip_load.get(key, 0.0) + t_strip_p
+
+    bottleneck_strip = max(max(t_strip_list), max(edge_strip_load.values(), default=0.0))
+    t_comp_strip = (
+        max(0.0, float(compute_us)) / float(strip_count)
+        if compute_us is not None
+        else t_strip_list[0]
+    )
+    est_reduce_us = sum(t_strip_list) + float(strip_count - 1) * max(0.0, bottleneck_strip - t_comp_strip)
+    speedup = (
+        (flat_us / est_reduce_us)
+        if (math.isfinite(flat_us) and est_reduce_us > 0.0)
+        else 0.0
+    )
+
+    return AcyclicDirectSchedule(
+        phases=tuple(phases),
+        covers_all_pairs=True,
+        total_phases=k_phases,
+        est_reduce_us=round(est_reduce_us, 4),
+        flat_db_gather_us=round(flat_us, 4) if math.isfinite(flat_us) else math.inf,
+        speedup_vs_flat=round(speedup, 4),
     )

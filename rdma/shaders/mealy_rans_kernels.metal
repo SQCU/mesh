@@ -189,3 +189,72 @@ kernel void mealy_rans32_decode_block(
         }
     }
 }
+
+constant int MEALY_ALPHA_Q4[8] = { 0, 4, 8, 10, 12, 14, 15, 16 };
+
+kernel void mealy_rans32_decode_block_i8(
+    device const uint16_t* in_words [[buffer(0)]],
+    device const uint32_t* in_states [[buffer(1)]],
+    device const uint16_t* in_counts [[buffer(2)]],
+    device const MealyOp* ops [[buffer(3)]],
+    device const uint32_t* dec_lut [[buffer(4)]],
+    device int8_t* out_q [[buffer(5)]],
+    device int8_t* blk_recon_i8 [[buffer(6)]],
+    constant uint& num_blocks [[buffer(7)]],
+    constant uint& block_rows [[buffer(8)]],
+    constant uint& cols [[buffer(9)]],
+    constant uint& tile_steps [[buffer(10)]],
+    constant uint& num_tiles [[buffer(11)]],
+    constant uint& max_words_per_lane [[buffer(12)]],
+    constant int& ctx_thresh_i8 [[buffer(13)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint blk = tgid.x;
+    const uint tile = tgid.y;
+    if (blk >= num_blocks || tile >= num_tiles) return;
+
+    threadgroup uint32_t tg_lut[2][RANS_M];
+    for (uint i = lane; i < 2u * RANS_M; i += 32u) {
+        tg_lut[i >> RANS_M_BITS][i & (RANS_M - 1u)] = dec_lut[i];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint total_steps = cols >> 5u;
+    const uint s_beg = tile * tile_steps;
+    const uint s_end = min(s_beg + tile_steps, total_steps);
+    const uint n_s = (s_end > s_beg) ? (s_end - s_beg) : 0u;
+
+    const ulong blk_row_base = ulong(blk) * block_rows;
+    const ulong stream_idx = ulong(blk) * num_tiles + tile;
+    device const uint16_t* src = in_words + stream_idx * 32ul * max_words_per_lane + lane;
+    uint state = in_states[stream_idx * 32ul + lane];
+    int ptr = int(in_counts[stream_idx * 32ul + lane]);
+
+    for (uint li = 0u; li < block_rows; ++li) {
+        const MealyOp op = ops[blk_row_base + li];
+        const int alpha_q4 = MEALY_ALPHA_Q4[op.alpha_idx & 7u];
+        device const int8_t* hpar = blk_recon_i8 + (blk_row_base + op.parent_li) * cols;
+        device int8_t* hcur = blk_recon_i8 + (blk_row_base + li) * cols;
+        device int8_t* dst = out_q + ulong(op.perm_row) * cols;
+
+        const bool is_key = (li == 0u) || (op.alpha_idx == 0u);
+        for (uint j = 0u; j < n_s; ++j) {
+            const uint col = ((s_beg + j) << 5u) + lane;
+            const int pv = is_key ? 0 : int(hpar[col]);
+            const uint ctx = (is_key || (abs(pv) > ctx_thresh_i8)) ? 1u : 0u;
+            const uint slot = state & (RANS_M - 1u);
+            const uint packed = tg_lut[ctx][slot];
+            const int q = int(int8_t(packed & 0xFFu));
+            const uint freq = (packed >> 8u) & 0xFFFu;
+            const uint bias = packed >> 20u;
+            state = freq * (state >> RANS_M_BITS) + bias;
+            if (state < RANS_L) {
+                state = (state << 16u) | uint(src[(--ptr) << 5u]);
+            }
+            const int8_t recon = int8_t(clamp(((alpha_q4 * pv) >> 4) + q, -127, 127));
+            hcur[col] = recon;
+            dst[col] = recon;
+        }
+    }
+}

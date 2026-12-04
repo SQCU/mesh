@@ -216,13 +216,19 @@ def select_codec_route(
     *,
     slack_us: float = 0.0,
     base_op: int = RED_NONE,
-    table: tuple[CodecSpec, ...] = M5_CODEC_TABLE,
+    table: tuple[CodecSpec, ...] | None = None,
+    node: str | NodeArch | None = None,
 ) -> CodecRouteDecision:
     """Pure O(K) lower-envelope codec selector matching rdma/mesh-codec.h bit-for-bit."""
     if policy.mode not in ("sync", "async"):
         raise ValueError(f"mode must be 'sync' or 'async', got {policy.mode!r}")
 
-    by_id = {c.codec_id: c for c in table}
+    eff_table = (
+        table
+        if table is not None
+        else build_wire_codec_table(node if node is not None else "m5_max")
+    )
+    by_id = {c.codec_id: c for c in eff_table}
     link_Bps = max(link_gbps, 1.0) * 1e9 / 8.0
     raw_us = (float(nbytes_bf16) / link_Bps) * 1e6
     early_sensitive = (
@@ -261,7 +267,7 @@ def select_codec_route(
 
     best = by_id[CODEC_BF16]
     best_t = math.inf
-    for spec in table:
+    for spec in eff_table:
         if policy.require_in_switch_reduce and (spec.in_switch_op is None or spec.sw_red_gbps_bf16 <= 0.0):
             continue
         if spec.requires_aot and not policy.allow_aot:
@@ -286,3 +292,6 @@ def select_codec_route(
         round(best_t, 3),
         _resolve_op(best),
     )
+
+
+select_wire_codec = select_codec_route

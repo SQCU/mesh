@@ -10,7 +10,7 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass, replace
 from itertools import product
-from typing import TYPE_CHECKING, Mapping
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from .algebra import (
     ALG_C0_COMM,
@@ -67,6 +67,13 @@ from .placement_ir import (
     adjoint_collective_plan,
 )
 from .tile_monoid_ir import TileTransferGraph, pass_schedule_prefix_scan_c2
+from .topology import (
+    AcyclicDirectPhase,
+    AcyclicDirectSchedule,
+    DirectPhaseEdge,
+    TopologyGraph,
+    solve_acyclic_direct_phases,
+)
 from .vram_capacity import (
     ModelWeightSpec,
     TenancyConfig,
@@ -580,10 +587,18 @@ class ClusterPlan:
     witnesses: tuple[EquivalenceWitness, ...]
     capabilities: RuntimeCapabilityMatrix = RuntimeCapabilityMatrix()
     model_spec: ModelWeightSpec | None = None
+    acyclic_direct_schedule: AcyclicDirectSchedule | None = None
 
     @property
     def ep_backend(self) -> str:
         return self.tenancy.ep_backend
+
+    @property
+    def phase_peer_masks(self) -> tuple[dict[int, int], ...]:
+        """Export per-phase rank -> peer_mask maps for multi-phase 1-hop DIRECT_RING crossings."""
+        if self.acyclic_direct_schedule is None:
+            return ()
+        return tuple(dict(p.peer_masks) for p in self.acyclic_direct_schedule.phases)
 
     @property
     def digest(self) -> str:
@@ -898,6 +913,7 @@ def solve_cluster_plans(
     ),
     assignments: tuple[AxisAssignment, ...] | None = None,
     capabilities: RuntimeCapabilityMatrix | None = None,
+    dma_caps: Any = None,
 ) -> list[ClusterPlan]:
     """Enumerate, type-check, filter, and rank all feasible ``ClusterPlan``s."""
     if not regimes:
@@ -950,6 +966,22 @@ def solve_cluster_plans(
                     dense_assigns.append(a)
             cand_assigns = tuple(dense_assigns)
     feasible: list[ClusterPlan] = []
+    reg0 = regimes[0]
+    mesh_acyclic_sched: AcyclicDirectSchedule | None = None
+    if mesh.topology is not None and len(mesh.topology.nodes) >= 2:
+        topo_nodes = mesh.topology.nodes
+        if all(r in topo_nodes for r in range(mesh.world_size)):
+            topo_ranks: tuple[Any, ...] = tuple(range(mesh.world_size))
+        else:
+            topo_ranks = topo_nodes[: mesh.world_size]
+        ref_tokens = max(1, reg0.batch_seqs * reg0.query_tokens_per_seq)
+        ref_msg_bytes = max(4096, ref_tokens * model.hidden_size * 2)
+        mesh_acyclic_sched = solve_acyclic_direct_phases(
+            mesh.topology,
+            topo_ranks,
+            msg_bytes=ref_msg_bytes,
+            dma_caps=dma_caps,
+        )
 
     for assign in cand_assigns:
         tp_sz = mesh.group_size(assign.tp_axes)
@@ -1087,6 +1119,7 @@ def solve_cluster_plans(
                     witnesses=witnesses,
                     capabilities=capabilities,
                     model_spec=model,
+                    acyclic_direct_schedule=mesh_acyclic_sched if has_comm else None,
                 )
                 feasible.append(plan)
 
@@ -1153,6 +1186,54 @@ class HeterogeneousClusterPlan:
     subgroup_plans: tuple[HeterogeneousCutPlan, ...]
     global_cut_plan: HeterogeneousCutPlan
     step_time_us: float
+    acyclic_direct_schedule: AcyclicDirectSchedule | None = None
+
+    @property
+    def phase_peer_masks(self) -> tuple[dict[int, int], ...]:
+        """Export per-phase rank -> peer_mask maps for multi-phase 1-hop DIRECT_RING crossings."""
+        if self.acyclic_direct_schedule is None:
+            return ()
+        return tuple(dict(p.peer_masks) for p in self.acyclic_direct_schedule.phases)
+
+
+def solve_cluster_acyclic_direct_schedule(
+    cluster_or_mesh: ClusterGraph | DeviceMesh | TopologyGraph,
+    *,
+    ranks: Sequence[Any] | None = None,
+    msg_bytes: int = 8 * 1024 * 1024,
+    dma_caps: Any = None,
+    compute_us: float | None = None,
+) -> AcyclicDirectSchedule:
+    """Solve exact k-phase 1-hop acyclic ``DIRECT_RING`` matching schedule on any cluster/mesh/topology."""
+    if isinstance(cluster_or_mesh, TopologyGraph):
+        topo = cluster_or_mesh
+        eff_ranks: tuple[Any, ...] = tuple(topo.nodes if ranks is None else ranks)
+    elif isinstance(cluster_or_mesh, ClusterGraph):
+        topo = cluster_or_mesh.topology
+        eff_ranks = tuple(cluster_or_mesh.node_ids if ranks is None else ranks)
+    else:
+        topo = cluster_or_mesh.topology
+        if topo is None:
+            return solve_acyclic_direct_phases(
+                TopologyGraph((), []),
+                (),
+                msg_bytes=msg_bytes,
+                dma_caps=dma_caps,
+                compute_us=compute_us,
+            )
+        if ranks is not None:
+            eff_ranks = tuple(ranks)
+        elif all(r in topo.nodes for r in range(cluster_or_mesh.world_size)):
+            eff_ranks = tuple(range(cluster_or_mesh.world_size))
+        else:
+            eff_ranks = tuple(topo.nodes[: cluster_or_mesh.world_size])
+    return solve_acyclic_direct_phases(
+        topo,
+        eff_ranks,
+        msg_bytes=msg_bytes,
+        dma_caps=dma_caps,
+        compute_us=compute_us,
+    )
 
 
 def solve_heterogeneous_cluster_plan(
@@ -1181,6 +1262,7 @@ def solve_heterogeneous_cluster_plan(
         "router_subspace_7b_v1",
     ),
     basis_hoisted: bool = True,
+    dma_caps: Any = None,
 ) -> HeterogeneousClusterPlan:
     """Solve per-node codec, memory-bounded shares, and per-cut wire codec on ``cluster``.
 
@@ -1275,7 +1357,15 @@ def solve_heterogeneous_cluster_plan(
 
     sub_plans = tuple(_best_wire_for(g, "tight_tp") for g in tight)
     global_plan = _best_wire_for(ids, "thin_cut_comm")
-    step_us = max(local_us.values(), default=0.0) + global_plan.comm_time_us
+    max_local_us = max(local_us.values(), default=0.0)
+    acyclic_sched = solve_acyclic_direct_phases(
+        cluster.topology,
+        ids,
+        msg_bytes=max(4096, int(m) * int(k) * 2),
+        dma_caps=dma_caps,
+        compute_us=max_local_us,
+    )
+    step_us = max_local_us + global_plan.comm_time_us
 
     return HeterogeneousClusterPlan(
         connected=True,
@@ -1286,6 +1376,7 @@ def solve_heterogeneous_cluster_plan(
         subgroup_plans=sub_plans,
         global_cut_plan=global_plan,
         step_time_us=round(step_us, 3),
+        acyclic_direct_schedule=acyclic_sched,
     )
 
 

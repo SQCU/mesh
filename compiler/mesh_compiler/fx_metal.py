@@ -73,6 +73,7 @@ from .numerics_ir import (
     MG_DTYPE_F32,
     MG_DTYPE_I32,
     MG_DTYPE_U32,
+    build_node_kernel_specs,
     MG_EW_ADD,
     MG_EW_ADD_SCALE,
     MG_EW_COPY,
@@ -982,7 +983,7 @@ class WCodecCompiledLinear(torch.nn.Module):
         in_features: int,
         out_features: int,
         *,
-        codec: StorageCodec | Any = StorageCodec.LUT4_16,
+        codec: StorageCodec | Any = None,
         depth_idx: int = 0,
         use_ldlq: bool = True,
         bias: bool = False,
@@ -990,21 +991,26 @@ class WCodecCompiledLinear(torch.nn.Module):
         exec_codomain: ExecCodomain = ExecCodomain.AUTO,
     ) -> None:
         super().__init__()
-        from .codec_algebra import CodecDescriptor, lower_expr_to_descriptor
+        from .codec_algebra import (
+            DEFAULT_MINIMAL_WEIGHT_CODEC,
+            CodecDescriptor,
+            lower_expr_to_descriptor,
+        )
 
         self.in_features = int(in_features)
         self.out_features = int(out_features)
-        if isinstance(codec, CodecDescriptor):
-            desc = codec
-        elif hasattr(codec, "label") and not isinstance(codec, (StorageCodec, int)):
-            desc = lower_expr_to_descriptor(codec)
+        eff_codec = DEFAULT_MINIMAL_WEIGHT_CODEC if codec is None else codec
+        if isinstance(eff_codec, CodecDescriptor):
+            desc = eff_codec
+        elif hasattr(eff_codec, "label") and not isinstance(eff_codec, (StorageCodec, int)):
+            desc = lower_expr_to_descriptor(eff_codec)
             if desc is None:
-                raise ValueError(f"WCodecCompiledLinear requires single-term CodecExpr; use CompiledCodecLinear for {codec}")
+                raise ValueError(f"WCodecCompiledLinear requires single-term CodecExpr; use CompiledCodecLinear for {eff_codec}")
         else:
-            desc = CodecDescriptor.from_legacy(codec, depth_idx=int(depth_idx) & 63)
+            desc = CodecDescriptor.from_legacy(eff_codec, depth_idx=int(depth_idx) & 63)
         self.codec_desc = desc
         legacy_sc = desc.to_legacy_storage_codec()
-        self.codec = legacy_sc if legacy_sc is not None else StorageCodec.LUT4_16
+        self.codec = legacy_sc if legacy_sc is not None else StorageCodec.STREAM_LUT_I8
         # Use packed 32-bit CodecDescriptor whenever composed (e.g. SEL2+LUT4_16, SEL4+*, SEL2+NVFP4)
         # or explicitly passed as CodecDescriptor; keep legacy ID for plain NVFP4/MXFP8/BF16 fast paths.
         from .codec_algebra import AtomId
@@ -1088,7 +1094,7 @@ class CompiledCodecLinear(torch.nn.Module):
         self,
         in_features: int,
         out_features: int,
-        expr: Any,
+        expr: Any = None,
         *,
         use_ldlq: bool = True,
         bias: bool = False,
@@ -1097,6 +1103,7 @@ class CompiledCodecLinear(torch.nn.Module):
     ) -> None:
         super().__init__()
         from .codec_algebra import (
+            DEFAULT_MINIMAL_WEIGHT_CODEC,
             BlockSplitSum,
             DiagonalGauge,
             OrthoWrap,
@@ -1105,6 +1112,8 @@ class CompiledCodecLinear(torch.nn.Module):
             lower_expr_to_descriptor,
         )
 
+        if expr is None:
+            expr = DEFAULT_MINIMAL_WEIGHT_CODEC
         self.in_features = int(in_features)
         self.out_features = int(out_features)
         self.expr = expr
@@ -2989,6 +2998,47 @@ def _resolve_node_arch_safe(node_arch: Any, hardware: str = "m5_ultra") -> NodeA
         return M5_ULTRA_NODE
 
 
+def _resolve_ir_edge_codec(
+    edge_name: str,
+    domain: DataDomain,
+    coded_ir: Any = None,
+    *,
+    target_name: str | None = None,
+) -> tuple[StorageCodec, Any]:
+    from .codec_algebra import (
+        DEFAULT_MINIMAL_ACT_CODEC,
+        DEFAULT_MINIMAL_WEIGHT_CODEC,
+        lower_atom_to_storage_codec,
+        lower_expr_to_descriptor,
+    )
+
+    if coded_ir is not None:
+        reps = getattr(coded_ir, "representations", None)
+        if isinstance(reps, dict):
+            cand_keys = [edge_name]
+            if target_name:
+                cand_keys.extend((target_name, f"w_{target_name.replace('.', '_')}"))
+                if target_name.endswith(".weight"):
+                    mod_stem = target_name[:-7].replace(".", "_")
+                    cand_keys.extend((mod_stem, f"w_{mod_stem}"))
+            for k in cand_keys:
+                rep = reps.get(k)
+                if rep is not None:
+                    expr = rep.codec
+                    sc = lower_atom_to_storage_codec(expr)
+                    if sc is None:
+                        desc = lower_expr_to_descriptor(expr)
+                        if desc is not None:
+                            sc = desc.to_legacy_storage_codec()
+                    return (sc if sc is not None else StorageCodec.STREAM_LUT_I8), expr
+    default_expr = (
+        DEFAULT_MINIMAL_WEIGHT_CODEC
+        if domain == DataDomain.WEIGHT
+        else DEFAULT_MINIMAL_ACT_CODEC
+    )
+    return StorageCodec.STREAM_LUT_I8, default_expr
+
+
 def _pack_stream_lut_tile_plan_u6(
     u6: int,
     codec_id: int,
@@ -4417,6 +4467,7 @@ def _lower_fx_to_ir_internal(
     kv_policy: MixedKVPolicy | None = None,
     min_snr_db: float = 28.0,
     allow_air_casts: bool = True,
+    coded_ir: Any = None,
 ) -> tuple[
     MeshIRGraph,
     list[fx.Node],
@@ -4600,9 +4651,11 @@ def _lower_fx_to_ir_internal(
             if wcat_nm not in wcat_import_src:
                 weight_bytes += tot_bytes
             horiz_packed_meta[ctup] = (wcat_bid, tot_N, K0)
+            wcat_sc, wcat_expr = _resolve_ir_edge_codec(wcat_nm, DataDomain.WEIGHT, coded_ir)
             vals[wcat_nm] = IRValue(
                 wcat_nm, (tot_N, K0), MG_DTYPE_BF16, tot_bytes, buf_id=wcat_bid,
                 buf_kind=MG_BUF_WEIGHT, is_persistent=True, domain=DataDomain.WEIGHT,
+                storage_codec=wcat_sc, codec_expr=wcat_expr,
             )
 
     # 1. Bind placeholders (weights, buffers, constants, user inputs) as explicit Metal buffers.
@@ -4630,9 +4683,11 @@ def _lower_fx_to_ir_internal(
                     if (lib is not None and handle and wcat_bid >= 0)
                     else -1
                 )
+                w_sc, w_expr = _resolve_ir_edge_codec(node.name, DataDomain.WEIGHT, coded_ir, target_name=target)
                 vals[node.name] = IRValue(
                     node.name, shape, mg_dt, t_bytes, buf_id=bid, buf_kind=MG_BUF_VIEW,
                     is_persistent=True, domain=DataDomain.WEIGHT,
+                    storage_codec=w_sc, codec_expr=w_expr,
                 )
                 state_meta[target] = (bid, shape, t_dt)
                 continue
@@ -4662,9 +4717,11 @@ def _lower_fx_to_ir_internal(
             else:
                 bid = -1
             weight_bytes += t_bytes
+            w_sc, w_expr = _resolve_ir_edge_codec(node.name, DataDomain.WEIGHT, coded_ir, target_name=target)
             vals[node.name] = IRValue(
                 node.name, shape, mg_dt, t_bytes, buf_id=bid, buf_kind=alloc_kind,
                 is_persistent=True, domain=DataDomain.WEIGHT,
+                storage_codec=w_sc, codec_expr=w_expr,
             )
             state_meta[target] = (bid, shape, t_dt)
         elif kind == InputKind.BUFFER:
@@ -4698,9 +4755,11 @@ def _lower_fx_to_ir_internal(
                     bid = lib.mesh_graph_add_buffer(handle, t_bytes, MG_BUF_STATE, C.c_void_p(t.data_ptr()), -1, 0)
             else:
                 bid = -1
+            b_sc, b_expr = _resolve_ir_edge_codec(node.name, DataDomain.RESIDUAL_ACT, coded_ir, target_name=target)
             vals[node.name] = IRValue(
                 node.name, shape, mg_dt, t_bytes, buf_id=bid, buf_kind=MG_BUF_STATE,
                 is_persistent=True, domain=DataDomain.RESIDUAL_ACT,
+                storage_codec=b_sc, codec_expr=b_expr,
             )
             state_meta[target] = (bid, shape, t_dt)
         else:
@@ -4720,9 +4779,11 @@ def _lower_fx_to_ir_internal(
                     bid = lib.mesh_graph_add_buffer(handle, t_bytes, MG_BUF_STATE, None, -1, 0)
             else:
                 bid = -1
+            in_sc, in_expr = _resolve_ir_edge_codec(node.name, DataDomain.RESIDUAL_ACT, coded_ir)
             vals[node.name] = IRValue(
                 node.name, shape, mg_dt, t_bytes, buf_id=bid, buf_kind=MG_BUF_STATE,
                 is_persistent=True, domain=DataDomain.RESIDUAL_ACT,
+                storage_codec=in_sc, codec_expr=in_expr,
             )
             state_meta[node.name] = (bid, shape, dt)
 
@@ -4745,7 +4806,11 @@ def _lower_fx_to_ir_internal(
     def ensure_val(n: fx.Node) -> IRValue:
         if n.name not in vals:
             sh, dt = _node_shape_dtype(n)
-            vals[n.name] = IRValue(n.name, sh, dt, _node_nbytes(n))
+            v_sc, v_expr = _resolve_ir_edge_codec(n.name, DataDomain.RESIDUAL_ACT, coded_ir)
+            vals[n.name] = IRValue(
+                n.name, sh, dt, _node_nbytes(n),
+                storage_codec=v_sc, codec_expr=v_expr,
+            )
         return vals[n.name]
 
     # Pre-scan: identify transpose(2D weight) nodes only used by unbatched aten.mm/matmul so they don't emit ops
@@ -6845,7 +6910,7 @@ def _lower_fx_to_ir_internal(
             ov = ensure_val(node)
             B_tot = ov.shape[0]
             packed_cfg = (int(window) & 0xFFFF) | ((max(1, int(q_len)) & 0x7FFF) << 16) | ((1 if k_eq_v else 0) << 31)
-            cold_c = kv_policy.cold_codec if kv_policy is not None else StorageCodec.BF16
+            cold_c = kv_policy.cold_codec if kv_policy is not None else StorageCodec.STREAM_LUT_I8
             compact_aflag = 8 if (kv_policy is not None and bool(getattr(kv_policy, "compact_slots", False))) else 0
             aflags = (1 if int(window) > 0 else 0) | compact_aflag | (16 << 8)
             sink_res = resolve_opt(sink_n)
@@ -7675,25 +7740,18 @@ def _lower_fx_to_ir_internal(
                 if ng is not None and nu is not None and len(ng) == int(du_n.K) == len(nu):
                     _op.attrs["channel_norms"] = [math.sqrt(0.5 * (a * a + b * b)) for a, b in zip(ng, nu)]
 
+    resolved_arch = _resolve_node_arch_safe(node_arch, hardware)
     ir_graph = MeshIRGraph(nodes=ops, values=vals)
-    ir_graph.metadata["node_arch"] = _resolve_node_arch_safe(node_arch, hardware)
+    ir_graph.metadata["node_arch"] = resolved_arch
     if enable_ir_passes:
-        eff_arch = node_arch if node_arch is not None else hardware
-        if isinstance(eff_arch, str) and eff_arch in AS5_HARDWARE_REGISTRIES:
-            reg = AS5_HARDWARE_REGISTRIES[eff_arch]
-        else:
-            from .numerics_ir import build_node_kernel_specs
-            try:
-                reg = build_node_kernel_specs(eff_arch)
-            except KeyError:
-                reg = AS5_M5_ULTRA_REGISTRY
+        reg = build_node_kernel_specs(resolved_arch)
         run_numerics_ir_pipeline(
             ir_graph,
             min_snr_db=min_snr_db,
             tp_size=max(1, int(world_size)),
             tp_rank=int(rank),
             registry=reg,
-            node_arch=eff_arch,
+            node_arch=resolved_arch,
             enable_auto_residual_carry=enable_auto_residual_carry,
         )
 
@@ -7714,6 +7772,7 @@ def lower_fx_to_mesh_ir(
     min_snr_db: float = 28.0,
     fabric: Any = None,
     participants: Sequence[Any] | None = None,
+    coded_ir: Any = None,
 ) -> MeshIRGraph:
     """Lower a torch.export.ExportedProgram into an optimized MeshIRGraph without needing Metal runtime."""
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
@@ -7731,6 +7790,7 @@ def lower_fx_to_mesh_ir(
         kv_policy=kv_policy,
         min_snr_db=min_snr_db,
         allow_air_casts=True,
+        coded_ir=coded_ir,
     )
     if world_size > 1:
         _schedule_mesh_ir_fabric_collectives(ir_graph, world_size, fabric=fabric, participants=participants)
@@ -7762,6 +7822,7 @@ def _emit_compiled_metal_from_ir(
     min_snr_db: float = 28.0,
     fabric: Any = None,
     participants: Sequence[Any] | None = None,
+    coded_ir: Any = None,
 ) -> CompiledFXMetal:
     """Emit a native Metal command-buffer graph (`CompiledFXMetal`) from an optimized `MeshIRGraph`."""
     fabric_schedules, est_exposed_comm_us, fabric_relay_edges = _schedule_mesh_ir_fabric_collectives(
@@ -9513,6 +9574,7 @@ def compile_fx_to_metal(
     min_snr_db: float = 28.0,
     fabric: Any = None,
     participants: Sequence[Any] | None = None,
+    coded_ir: Any = None,
 ) -> CompiledFXMetal:
     """Compile a torch.export.ExportedProgram end-to-end into ONE single native Metal command buffer."""
     if hardware is None and node_arch is None:
@@ -9568,6 +9630,7 @@ def compile_fx_to_metal(
         kv_policy=kv_policy,
         min_snr_db=min_snr_db,
         allow_air_casts=(lowering_backend != "msl"),
+        coded_ir=coded_ir,
     )
     output_specs = [
         (on.name, on.name, torch.int32 if on.meta["val"].dtype == torch.int64 else on.meta["val"].dtype)

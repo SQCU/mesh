@@ -251,21 +251,31 @@ class FunctionFlow:
         identifies the first single-share sample; later share variation supplies
         the slope. Delivery tails are the observation's own, not GPU contention.
         """
-        import numpy as np
-        from scipy.optimize import nnls
         from allocate import equal_finish
         spec = self.decisions['compute']
         total, n = spec['total'], len(spec['parts'])
-        weights = np.asarray([0.97 ** (len(self.compute_samples) - 1 - k) for k in range(len(self.compute_samples))])
+        weights = [0.97 ** (len(self.compute_samples) - 1 - k) for k in range(len(self.compute_samples))]
+        weight_sum = sum(weights)
+        ridge = 0.03 * 0.03
         fixed, slopes, tails = [], [], []
         for i in range(n):
-            x = np.asarray([s['parts'][i] / total for s in self.compute_samples])
-            y = np.asarray([s['seconds'][i] for s in self.compute_samples])
-            prior = [0.0, float(y[0] / x[0])] if self.compute_model is None else [self.compute_model['fixed'][i], self.compute_model['slopes'][i] * total]
-            matrix = np.column_stack((np.ones(len(x)), x)) * np.sqrt(weights)[:, None]
-            coef, _ = nnls(np.vstack((matrix, np.eye(2) * 0.03)), np.r_[y * np.sqrt(weights), np.asarray(prior) * 0.03])
-            fixed.append(float(coef[0])); slopes.append(max(float(coef[1]) / total, 1e-12))
-            tails.append(float(np.average([s['tails'][i] for s in self.compute_samples], weights=weights)))
+            xs = [s['parts'][i] / total for s in self.compute_samples]
+            ys = [s['seconds'][i] for s in self.compute_samples]
+            p0, p1 = (0.0, float(ys[0] / xs[0])) if self.compute_model is None else (self.compute_model['fixed'][i], self.compute_model['slopes'][i] * total)
+            g00 = weight_sum + ridge
+            g01 = sum(w * x for w, x in zip(weights, xs))
+            g11 = sum(w * x * x for w, x in zip(weights, xs)) + ridge
+            r0 = sum(w * y for w, y in zip(weights, ys)) + ridge * p0
+            r1 = sum(w * x * y for w, x, y in zip(weights, xs, ys)) + ridge * p1
+            det = g00 * g11 - g01 * g01
+            c0 = (g11 * r0 - g01 * r1) / det
+            c1 = (g00 * r1 - g01 * r0) / det
+            if c0 < 0.0 or c1 < 0.0:
+                a0 = max(0.0, r0 / g00)
+                a1 = max(0.0, r1 / g11)
+                c0, c1 = (a0, 0.0) if g00 * a0 * a0 >= g11 * a1 * a1 else (0.0, a1)
+            fixed.append(float(c0)); slopes.append(max(float(c1) / total, 1e-12))
+            tails.append(sum(s['tails'][i] * w for s, w in zip(self.compute_samples, weights)) / weight_sum)
         # A smaller producer can still publish late because its own inputs
         # arrived later. Subtract its measured producer duration from observed
         # publication time to isolate that input-release delay. Do not add a

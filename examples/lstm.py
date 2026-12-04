@@ -1,6 +1,6 @@
+import math
 import os
 
-import numpy as np
 import torch
 import torch_mesh
 from torch_mesh import partition
@@ -73,14 +73,16 @@ class Tick:
 
 # docs/writing-a-service.md#the-lstm
 def inputs(config, steps, rows):
-    g, H, KIN = np.random.default_rng(0), config['width'], config['input_width']
-    k, part, scratch = 1 / np.sqrt(H), config['weights'] + '.part', chain.host(chain.CHUNK, torch.float64)
-    normal = lambda b: g.standard_normal(out=b)
-    uniform = lambda b: np.add(np.multiply(g.random(out=b), 2 * k, out=b), -k, out=b)
-    np.save(config['input'], chain._drawn(chain.host((steps, rows, KIN), torch.half), normal, scratch))
+    g, H, KIN = torch.Generator().manual_seed(0), config['width'], config['input_width']
+    k, part, scratch = 1 / math.sqrt(H), config['weights'] + '.part', chain.host(chain.CHUNK, torch.float64)
+    normal = lambda b: torch.randn(b.shape, dtype=b.dtype, generator=g, out=b)
+    uniform = lambda b: torch.rand(b.shape, dtype=b.dtype, generator=g, out=b).mul_(2 * k).add_(-k)
+    chain.save_npy(config['input'], chain._drawn(chain.host((steps, rows, KIN), torch.half), normal, scratch))
     os.makedirs(part, exist_ok=True)
     for l in range(config['layers']):
         for name, columns in ((f'w_ih_{l}', KIN if l == 0 else H), (f'w_hh_{l}', H)):
-            np.save(f'{part}/{name}.npy', chain._drawn(chain.host((4 * H, columns), torch.half), uniform, scratch))
-        np.save(f'{part}/b_{l}.npy', (g.uniform(-k, k, 4 * H) + g.uniform(-k, k, 4 * H)).astype(np.float16))
+            chain.save_npy(f'{part}/{name}.npy', chain._drawn(chain.host((4 * H, columns), torch.half), uniform, scratch))
+        b1 = torch.empty(4 * H, dtype=torch.float64).uniform_(-k, k, generator=g)
+        b2 = torch.empty(4 * H, dtype=torch.float64).uniform_(-k, k, generator=g)
+        chain.save_npy(f'{part}/b_{l}.npy', (b1 + b2).to(torch.float16))
     os.replace(part, config['weights'])

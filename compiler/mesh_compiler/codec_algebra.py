@@ -346,8 +346,8 @@ class StreamLutCode(_MicroIRMixin):
     stages: int = 1
     codebook_codomain: str = "int8"  # "int8" (MPP_I8 NAX) | "f32"
     dyadic_default: bool = True
-    lattice_coset: str | None = None  # None | "e8" | "d8"
-    entropy_wrap: str | None = None  # None | "mealy_rans"
+    lattice_coset: str | None = None  # None | "e8" | "d8" | "d4"
+    entropy_wrap: str | None = None  # None | "mealy_rans" | "rans"
     block_size: int = 64
     scale_fmt: ScaleFmt = ScaleFmt.PER_ROW_FP32
     is_adjoint: bool = False
@@ -361,26 +361,64 @@ class StreamLutCode(_MicroIRMixin):
             raise ValueError(f"StreamLutCode stages must be in 1..4, got {self.stages}")
         if self.codebook_codomain not in ("int8", "f32"):
             raise ValueError(f"Unsupported codebook_codomain: {self.codebook_codomain!r}")
+        if self.lattice_coset not in (None, "e8", "d8", "d4"):
+            raise ValueError(f"Unsupported lattice_coset: {self.lattice_coset!r}")
+        if self.entropy_wrap not in (None, "mealy_rans", "rans"):
+            raise ValueError(f"Unsupported entropy_wrap: {self.entropy_wrap!r}")
 
     @property
     def lut_entries(self) -> int:
         return 1 << int(self.bits_per_index)
 
     @property
+    def metal4_kernel_name(self) -> str:
+        if self.stages == 2:
+            return "mg_wcodec_stream_lut_rvq2_i8_nax_64"
+        return "mg_wcodec_stream_lut_i8_nax_64"
+
+    @property
+    def metal4_helper_names(self) -> tuple[str, ...]:
+        helpers: list[str] = []
+        if self.stages == 2:
+            helpers.append("mg_wcodec_dual_rvq_unpack_i8")
+        elif self.stages == 4:
+            helpers.append("mg_wcodec_dual_rvq4_unpack_i8")
+        if self.lattice_coset in ("e8", "d8"):
+            helpers.append("mg_wcodec_lattice_e8_unpack_i8")
+        elif self.lattice_coset == "d4":
+            helpers.append("mg_wcodec_lattice_d4_unpack_i8")
+        if self.entropy_wrap == "mealy_rans":
+            helpers.append("mg_wcodec_mealy_rans_decode_i8")
+        elif self.entropy_wrap == "rans":
+            helpers.append("mg_wcodec_rans_decode_i8")
+        return tuple(helpers)
+
+    @property
     def effective_rate_bpe(self) -> float:
         raw = float(self.bits_per_index * self.stages) / float(self.group_dim)
         if self.entropy_wrap == "mealy_rans":
             raw *= 0.85
+        elif self.entropy_wrap == "rans":
+            raw *= 0.90
         scale_bpe = 0.0 if self.scale_fmt in (ScaleFmt.NONE, ScaleFmt.PER_ROW_FP32) else (16.0 / max(1, self.block_size))
-        coset_bpe = (1.0 / float(self.group_dim)) if self.lattice_coset else 0.0
+        if self.lattice_coset in ("e8", "d8"):
+            coset_bpe = 1.0 / float(max(8, self.group_dim))
+        elif self.lattice_coset == "d4":
+            coset_bpe = 1.0 / float(max(4, self.group_dim))
+        else:
+            coset_bpe = 0.0
         return raw + scale_bpe + coset_bpe
 
     @property
     def estimated_snr_db(self) -> float:
         r = max(0.5, float(self.bits_per_index * self.stages) / float(self.group_dim))
         # Lloyd-Max Gaussian optimal distortion scaling (~5.6 dB/bit) + lattice shaping gain
-        shaping_db = 1.4 if self.lattice_coset == "e8" else (0.8 if self.lattice_coset == "d8" else 0.0)
-        dyadic_penalty = 1.2 if (self.dyadic_default and self.bits_per_index <= 2) else 0.0
+        shaping_db = (
+            1.4
+            if self.lattice_coset == "e8"
+            else (0.8 if self.lattice_coset == "d8" else (0.5 if self.lattice_coset == "d4" else 0.0))
+        )
+        dyadic_penalty = 1.2 if (self.dyadic_default and self.bits_per_index <= 2 and self.stages == 1) else 0.0
         return max(6.0, 6.02 * r - 1.2 + shaping_db - dyadic_penalty)
 
     @property
@@ -2219,6 +2257,12 @@ def is_homomorphic_for_monoid(
         if mk in _ELEMENTWISE_NONLINEAR_MONOIDS:
             # Vector-quantized RVQ_27B mixes coordinates across elements; scalar atoms preserve order.
             return expr.kind != AtomKind.RVQ_27B
+        return True
+    if isinstance(expr, StreamLutCode):
+        if mk in _OVERWRITE_MONOIDS:
+            return True
+        if mk in _ELEMENTWISE_NONLINEAR_MONOIDS:
+            return expr.group_dim == 1 and expr.lattice_coset is None and expr.entropy_wrap is None
         return True
     if isinstance(expr, OrthoWrap):
         if expr.basis == IDENTITY_BASIS or expr.basis.kind == OrthoKind.NONE:

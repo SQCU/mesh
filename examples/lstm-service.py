@@ -4,7 +4,6 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np
 import torch
 import torch.distributed as dist
 import torch_mesh
@@ -24,14 +23,14 @@ def weights(config):
     bias [4, H], in host tensors, read memory-mapped (rank 0's, before the communicator exists, so no peer's wait
     spans this host work)."""
     L, KIN, H, folder = config['layers'], config['input_width'], config['width'], Path(config['weights'])
-    load = lambda name: np.load(folder / f'{name}.npy', mmap_mode='r')
+    load = lambda name: chain.load_npy(folder / f'{name}.npy')
     made = []
     for l in range(L):
         w_ih, w_hh = load(f'w_ih_{l}'), load(f'w_hh_{l}')
         W = torch_mesh.empty(4, H, w_ih.shape[1] + H, dtype=torch.half)
         for c in range(0, 4 * H, CHUNK):
-            W.view(4 * H, -1)[c:c + CHUNK].copy_(torch.from_numpy(np.concatenate([w_ih[c:c + CHUNK], w_hh[c:c + CHUNK]], 1)))
-        made.append((W, torch_mesh.empty(4, H, dtype=torch.half).copy_(torch.from_numpy(load(f'b_{l}').reshape(4, H).copy()))))
+            W.view(4 * H, -1)[c:c + CHUNK].copy_(torch.cat([w_ih[c:c + CHUNK], w_hh[c:c + CHUNK]], 1))
+        made.append((W, torch_mesh.empty(4, H, dtype=torch.half).copy_(load(f'b_{l}').reshape(4, H))))
     return made
 
 
@@ -61,7 +60,7 @@ def main():
     tick.reset()
     t.fill_(L - 1)
     if rank == 0:
-        X.copy_(torch.from_numpy(inputs[:]))
+        X.copy_(inputs)
     torch_mesh.check_memory()
     torch.mps.synchronize()
     dist.barrier()
@@ -80,7 +79,7 @@ def main():
     seconds = time.perf_counter() - began
     steady = middle.elapsed_time(end) / 1e3 / (steps - half)
     if O is not None:
-        torch.from_numpy(np.lib.format.open_memmap(config['output'], 'w+', np.float16, (steps, rows, H))).copy_(O)
+        chain.save_npy(config['output'], O)
     blocks = partition.split(mesh, 'tp', H)
     summary = dict(rank=rank, size=size, blocks=blocks, steps_per_replay=k, layers=L, rows=rows,
                    input_width=KIN, width=H, steps=steps, ticks=ticks, seconds=seconds,

@@ -311,3 +311,69 @@ kernel void kalomaze_27b_adc_qk_sram(
         }
     }
 }
+
+kernel void dual_rvq2_decode_i8(
+    device const uchar2* in_idx [[buffer(0)]],
+    device const char4* C0 [[buffer(1)]],
+    device const char4* C1 [[buffer(2)]],
+    device char4* out_q [[buffer(3)]],
+    constant uint& num_vecs4 [[buffer(4)]],
+    uint gid [[thread_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tgs [[threads_per_threadgroup]]
+) {
+    threadgroup char4 tg0[256];
+    threadgroup char4 tg1[256];
+    for (uint i = tid; i < 256u; i += tgs) {
+        tg0[i] = C0[i];
+        tg1[i] = C1[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid >= num_vecs4) return;
+    const uchar2 idx = in_idx[gid];
+    out_q[gid] = char4(clamp(int4(tg0[idx.x]) + int4(tg1[idx.y]), int4(-127), int4(127)));
+}
+
+kernel void dual_rvq_a4_decode_body_i8(
+    device const uchar4* in_idx [[buffer(0)]],
+    device const uint16_t* row_src [[buffer(1)]],
+    device const char4* B0 [[buffer(2)]],
+    device const char4* B1 [[buffer(3)]],
+    device const char4* B2 [[buffer(4)]],
+    device const char4* B3 [[buffer(5)]],
+    device char4* out_q [[buffer(6)]],
+    constant uint& rows [[buffer(7)]],
+    constant uint& vecs8_per_row [[buffer(8)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tgs [[threads_per_threadgroup]]
+) {
+    threadgroup char4 tg0[512];
+    threadgroup char4 tg1[512];
+    threadgroup char4 tg2[512];
+    threadgroup char4 tg3[512];
+
+    const uint stride = tgs.x * tgs.y;
+    for (uint i = tid; i < 512u; i += stride) {
+        tg0[i] = B0[i];
+        tg1[i] = B1[i];
+        tg2[i] = B2[i];
+        tg3[i] = B3[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint v = gid.x;
+    const uint r = gid.y;
+    if (v >= vecs8_per_row || r >= rows) return;
+
+    const uint src_r = uint(row_src[r]);
+    const uchar4 idx = in_idx[ulong(src_r) * vecs8_per_row + v];
+    const uint i0 = uint(idx.x) << 1u;
+    const uint i1 = uint(idx.y) << 1u;
+    const uint i2 = uint(idx.z) << 1u;
+    const uint i3 = uint(idx.w) << 1u;
+
+    const ulong dst = (ulong(r) * vecs8_per_row + v) * 2ul;
+    out_q[dst] = char4(clamp(int4(tg0[i0]) + int4(tg1[i1]) + int4(tg2[i2]) + int4(tg3[i3]), int4(-127), int4(127)));
+    out_q[dst + 1ul] = char4(clamp(int4(tg0[i0 + 1u]) + int4(tg1[i1 + 1u]) + int4(tg2[i2 + 1u]) + int4(tg3[i3 + 1u]), int4(-127), int4(127)));
+}

@@ -174,3 +174,42 @@ kernel void aot_rvq4_decode(
     float4 rec = (float4(tg_c1[idx.x]) + float4(tg_c2[idx.y])) * res_std;
     out_X[gid] = half4(rec);
 }
+
+kernel void e8_lattice_decode_i8(
+    device const int8_t* in_z [[buffer(0)]],
+    device const uint8_t* in_coset [[buffer(1)]],
+    device char4* out_q [[buffer(2)]],
+    constant uint& num_vecs [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= num_vecs) return;
+    const int c = int(in_coset[gid] & 1u);
+    device const int8_t* zp = in_z + ulong(gid) * 8ul;
+    out_q[ulong(gid) * 2ul] = char4(
+        int8_t(clamp((int(zp[0]) << 1) + c, -127, 127)),
+        int8_t(clamp((int(zp[1]) << 1) + c, -127, 127)),
+        int8_t(clamp((int(zp[2]) << 1) + c, -127, 127)),
+        int8_t(clamp((int(zp[3]) << 1) + c, -127, 127)));
+    out_q[ulong(gid) * 2ul + 1ul] = char4(
+        int8_t(clamp((int(zp[4]) << 1) + c, -127, 127)),
+        int8_t(clamp((int(zp[5]) << 1) + c, -127, 127)),
+        int8_t(clamp((int(zp[6]) << 1) + c, -127, 127)),
+        int8_t(clamp((int(zp[7]) << 1) + c, -127, 127)));
+}
+
+kernel void d4_lattice_decode_i8(
+    device const int8_t* in_z [[buffer(0)]],
+    device const uint8_t* in_coset [[buffer(1)]],
+    device char4* out_q [[buffer(2)]],
+    constant uint& num_vecs4 [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= num_vecs4) return;
+    const int c = int(in_coset[gid] & 1u);
+    device const int8_t* zp = in_z + ulong(gid) * 4ul;
+    out_q[gid] = char4(
+        int8_t(clamp((int(zp[0]) << 1) + c, -127, 127)),
+        int8_t(clamp((int(zp[1]) << 1) + c, -127, 127)),
+        int8_t(clamp((int(zp[2]) << 1) + c, -127, 127)),
+        int8_t(clamp((int(zp[3]) << 1) + c, -127, 127)));
+}

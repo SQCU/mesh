@@ -1168,20 +1168,22 @@ def attention_fit(rows):
     """Each plan's time on the node at each head dimension at the engine's part count (parts 0) as c0 + c1 MB of KV read,
     by least squares on relative error (c1 at least 0: a plan's time does not fall with the bytes it reads; c0 alone where
     the free line's c1 is negative), with its median error: keys 'plan dims'."""
-    import numpy as np
     out = {}
     for plan in PLANS:
         for dims in sorted({r['dims'] for r in rows}):
             seen = [r for r in rows if r['plan'] == plan and r['dims'] == dims and not r.get('parts', 0)]
             if len(seen) < 2:
                 continue
-            X = np.array([[1.0, r['reads'] / 1e6] for r in seen])
-            y = np.array([r['best_us'] for r in seen])
-            c = np.linalg.lstsq(X / y[:, None], np.ones(len(y)), rcond=None)[0]
-            if c[1] < 0:
-                c = np.array([np.sum(1 / y) / np.sum(1 / y ** 2), 0.0])
+            X = torch.tensor([[1.0, r['reads'] / 1e6] for r in seen], dtype=torch.float64)
+            y = torch.tensor([r['best_us'] for r in seen], dtype=torch.float64)
+            c = torch.linalg.lstsq(X / y[:, None], torch.ones(len(y), dtype=torch.float64), driver='gelsd').solution
+            if float(c[1]) < 0.0:
+                c = torch.tensor([float((1.0 / y).sum() / (1.0 / (y * y)).sum()), 0.0], dtype=torch.float64)
+            errs = sorted(abs(math.log(v)) for v in ((X @ c) / y).tolist())
+            mid = len(errs) // 2
+            median = errs[mid] if len(errs) % 2 else 0.5 * (errs[mid - 1] + errs[mid])
             out[f'{plan} {dims}'] = {'c0': float(c[0]), 'mb': float(c[1]), 'count': len(seen),
-                                     'median_log_error': float(np.median(np.abs(np.log((X @ c) / y))))}
+                                     'median_log_error': float(median)}
     return out
 
 

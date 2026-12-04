@@ -41,6 +41,14 @@ from .algebra import (
     AlgebraicOp,
 )
 from .basis_gauge_types import check_tile_transfer_edge
+from .topology import (
+    AcyclicDirectPhase,
+    AcyclicDirectSchedule,
+    DirectPhaseEdge,
+    DirectedLink,
+    TopologyGraph,
+    solve_acyclic_direct_phases,
+)
 
 
 class LinearTypestateError(TypeError):
@@ -1386,6 +1394,76 @@ class InterconnectFabric:
         results.sort(key=lambda item: (len(item[0]), -item[1]))
         return tuple(results)
 
+    def to_topology_graph(
+        self,
+        node_ids: Sequence[int] | None = None,
+        *,
+        include_intra_node: bool = False,
+    ) -> TopologyGraph:
+        """Project this ``InterconnectFabric`` onto an aggregate ``TopologyGraph``.
+
+        Aggregates parallel physical links per directed pair into ``DirectedLink``
+        entries (preserving exact cable count, aggregate effective bandwidth, and
+        minimum base latency) with zero hardcoded topology assumptions.
+        """
+        if include_intra_node:
+            grouped_dev: dict[tuple[tuple[int, int], tuple[int, int]], list[InterconnectLink]] = {}
+            nodes_seen: list[tuple[int, int]] = []
+            seen_set: set[tuple[int, int]] = set()
+            for lk in self.links:
+                u = (int(lk.src_node), int(lk.src_device))
+                v = (int(lk.dst_node), int(lk.dst_device))
+                if u == v:
+                    continue
+                for pt in (u, v):
+                    if pt not in seen_set:
+                        seen_set.add(pt)
+                        nodes_seen.append(pt)
+                grouped_dev.setdefault((u, v), []).append(lk)
+            links_dev = [
+                DirectedLink(
+                    src=u,
+                    dst=v,
+                    cables=len(lks),
+                    rate_gbs=sum(lk.effective_bw_gbs() for lk in lks),
+                    latency_us=min(float(lk.latency_us) for lk in lks),
+                )
+                for (u, v), lks in grouped_dev.items()
+            ]
+            return TopologyGraph(tuple(nodes_seen), links_dev)
+
+        grouped: dict[tuple[int, int], list[InterconnectLink]] = {}
+        discovered: list[int] = []
+        disc_set: set[int] = set()
+        if node_ids is not None:
+            for nid in node_ids:
+                ni = int(nid)
+                if ni not in disc_set:
+                    disc_set.add(ni)
+                    discovered.append(ni)
+        for lk in self.links:
+            if lk.is_intra_node:
+                continue
+            s, d = int(lk.src_node), int(lk.dst_node)
+            if s == d:
+                continue
+            for ni in (s, d):
+                if ni not in disc_set:
+                    disc_set.add(ni)
+                    discovered.append(ni)
+            grouped.setdefault((s, d), []).append(lk)
+        links = [
+            DirectedLink(
+                src=s,
+                dst=d,
+                cables=len(lks),
+                rate_gbs=sum(lk.effective_bw_gbs() for lk in lks),
+                latency_us=min(float(lk.latency_us) for lk in lks),
+            )
+            for (s, d), lks in grouped.items()
+        ]
+        return TopologyGraph(tuple(discovered), links)
+
 
 def build_ws1_ws2_fabric(
     *,
@@ -2366,6 +2444,152 @@ class CoflowSchedulePlan:
     est_total_cct_us: float
     est_exposed_comm_us: float
     cut_efficiency: float = 0.88
+    acyclic_direct_schedule: AcyclicDirectSchedule | None = None
+
+    @property
+    def phase_peer_masks(self) -> tuple[dict[int, int], ...]:
+        """Export per-phase rank -> peer_mask maps for multi-phase 1-hop DIRECT_RING crossings."""
+        if self.acyclic_direct_schedule is None:
+            return ()
+        return tuple(dict(p.peer_masks) for p in self.acyclic_direct_schedule.phases)
+
+
+def solve_fabric_acyclic_direct_phases(
+    fabric: InterconnectFabric,
+    participants: Sequence[Placement] | Sequence[int],
+    *,
+    msg_bytes: int = 8 * 1024 * 1024,
+    dma_caps: Any = None,
+    compute_us: float | None = None,
+) -> AcyclicDirectSchedule:
+    """Solve exact k-phase 1-hop acyclic ``DIRECT_RING`` decomposition over ``fabric``.
+
+    Returns an ``AcyclicDirectSchedule`` exporting per-phase ``peer_masks`` so multi-phase
+    crossings can be emitted over arbitrary non-clique fabrics without topology hardcoding.
+    """
+    raw = tuple(participants)
+    if len(raw) <= 1:
+        return solve_acyclic_direct_phases(
+            TopologyGraph((), []),
+            (),
+            msg_bytes=msg_bytes,
+            dma_caps=dma_caps,
+            compute_us=compute_us,
+        )
+    if isinstance(raw[0], Placement):
+        places = tuple(raw)  # type: ignore[arg-type]
+        node_ids = tuple(int(p.node_id) for p in places)
+        if len(set(node_ids)) == len(places):
+            topo = fabric.to_topology_graph(node_ids)
+            return solve_acyclic_direct_phases(
+                topo,
+                node_ids,
+                msg_bytes=msg_bytes,
+                dma_caps=dma_caps,
+                compute_us=compute_us,
+            )
+        if len(set(node_ids)) == 1:
+            # All participants on a single node: project intra-node device links.
+            nid = node_ids[0]
+            dev_ids = tuple(int(p.device_id) for p in places)
+            grouped: dict[tuple[int, int], list[InterconnectLink]] = {}
+            for lk in fabric.links:
+                if lk.is_intra_node and int(lk.src_node) == nid and int(lk.dst_node) == nid:
+                    grouped.setdefault((int(lk.src_device), int(lk.dst_device)), []).append(lk)
+            dlinks = [
+                DirectedLink(
+                    src=s,
+                    dst=d,
+                    cables=len(lks),
+                    rate_gbs=sum(lk.effective_bw_gbs() for lk in lks),
+                    latency_us=min(float(lk.latency_us) for lk in lks),
+                )
+                for (s, d), lks in grouped.items()
+            ]
+            topo = TopologyGraph(dev_ids, dlinks)
+            return solve_acyclic_direct_phases(
+                topo,
+                dev_ids,
+                msg_bytes=msg_bytes,
+                dma_caps=dma_caps,
+                compute_us=compute_us,
+            )
+        # Multi-node with multiple devices per node: solve over unique inter-node leaders.
+        unique_nodes = tuple(dict.fromkeys(node_ids))
+        topo = fabric.to_topology_graph(unique_nodes)
+        return solve_acyclic_direct_phases(
+            topo,
+            unique_nodes,
+            msg_bytes=msg_bytes,
+            dma_caps=dma_caps,
+            compute_us=compute_us,
+        )
+
+    rank_nodes = tuple(int(r) for r in raw)
+    topo = fabric.to_topology_graph(rank_nodes)
+    return solve_acyclic_direct_phases(
+        topo,
+        rank_nodes,
+        msg_bytes=msg_bytes,
+        dma_caps=dma_caps,
+        compute_us=compute_us,
+    )
+
+
+def emit_acyclic_direct_phase_edges(
+    collective_id: str,
+    participants: Sequence[Placement],
+    schedule: AcyclicDirectSchedule,
+    *,
+    num_rows: int,
+    row_elems: int,
+    fabric: InterconnectFabric,
+    monoid_kind: str = "c0_sum",
+    alg_class: int = ALG_C0_COMM,
+    wire_codec: WireCodecSpec = WIRE_CODEC_BF16,
+    aux_bytes_per_row: int = 0,
+    compute_overlap_us: float = 0.0,
+) -> tuple[TileTransferEdge, ...]:
+    """Lower a solved ``AcyclicDirectSchedule`` into tier-ordered 1-hop ``TileTransferEdge``s."""
+    if not schedule.phases or num_rows <= 0 or row_elems <= 0:
+        return ()
+    by_node: dict[object, Placement] = {}
+    for p in participants:
+        by_node.setdefault(int(p.node_id), p)
+    edges: list[TileTransferEdge] = []
+    last_recv_at: dict[object, list[str]] = {}
+
+    for ph in schedule.phases:
+        next_recv_at: dict[object, list[str]] = {k: list(v) for k, v in last_recv_at.items()}
+        for ei, pe in enumerate(ph.edges):
+            src_p = by_node.get(pe.src, Placement(int(pe.src), 0, MemorySpace.HBM))
+            dst_p = by_node.get(pe.dst, Placement(int(pe.dst), 0, MemorySpace.HBM))
+            lk = fabric.fastest_link(src_p, dst_p)
+            deps = tuple(dict.fromkeys(last_recv_at.get(pe.src, ())))
+            eid = f"{collective_id}_adp{ph.phase_idx}_e{ei}_n{src_p.node_id}_to_n{dst_p.node_id}"
+            edges.append(
+                TileTransferEdge(
+                    edge_id=eid,
+                    src=src_p,
+                    dst=dst_p,
+                    num_rows=int(num_rows),
+                    row_elems=int(row_elems),
+                    wire_codec=wire_codec,
+                    monoid_kind=monoid_kind,
+                    alg_class=alg_class,
+                    aux_bytes_per_row=int(aux_bytes_per_row),
+                    compute_overlap_us=float(compute_overlap_us) if ph.phase_idx == 0 else 0.0,
+                    transfer_mechanism=lk.preferred_mechanism if lk is not None else None,
+                    sync_domain=lk.sync_domain if lk is not None else None,
+                    link_id=lk.link_id if lk is not None else "",
+                    tier=int(ph.phase_idx),
+                    depends_on=deps,
+                    hop_parent_id=collective_id,
+                )
+            )
+            next_recv_at.setdefault(pe.dst, []).append(eid)
+        last_recv_at = next_recv_at
+    return tuple(edges)
 
 
 def solve_fabric_cut_efficiency(
@@ -2648,19 +2872,32 @@ def solve_coflow_and_dependent_flows(
     participants: Sequence[Placement],
     *,
     world_size: int,
+    dma_caps: Any = None,
 ) -> CoflowSchedulePlan:
     """Global Coflow vs. Dependent-Flow Placement, Slack, QoS, and Chunking Pass.
 
     Jointly solves:
       1. Coflow-aware rank placement & effective fabric cut bandwidth (including 2-hop Mini relays).
-      2. Same-wave coflow grouping & coalescing candidates (identical peer_mask, zero mutual dependency).
-      3. Forward/backward critical-path slack (EST/LFT/slack_us) across compute + comm + ring-weight prefetches.
-      4. Varys SEBF priority + bulk8 preemption pacing so zero-slack critical TP dependent flows
+      2. Exact k-phase 1-hop acyclic DIRECT_RING matching decomposition & per-phase ``peer_masks``.
+      3. Same-wave coflow grouping & coalescing candidates (identical peer_mask, zero mutual dependency).
+      4. Forward/backward critical-path slack (EST/LFT/slack_us) across compute + comm + ring-weight prefetches.
+      5. Varys SEBF priority + bulk8 preemption pacing so zero-slack critical TP dependent flows
          preempt slack-positive background prefetches on shared TB5 cables.
-      5. Joint compute+comm dependent-flow chunk count C for every streamable TP AllReduce.
+      6. Joint compute+comm dependent-flow chunk count C for every streamable TP AllReduce.
     """
     rank_perm, cut_bw_gbs = solve_fabric_rank_permutation(fabric, participants)
     cut_eff = solve_fabric_cut_efficiency(fabric, participants, rank_perm)
+    ref_msg_bytes = max((int(fn.wire_bytes) for fn in flow_nodes if not fn.is_prefetch), default=8 * 1024 * 1024)
+    acyclic_sched = (
+        solve_fabric_acyclic_direct_phases(
+            fabric,
+            participants,
+            msg_bytes=max(4096, ref_msg_bytes),
+            dma_caps=dma_caps,
+        )
+        if len(participants) >= 2
+        else None
+    )
     if not flow_nodes:
         return CoflowSchedulePlan(
             fabric_id=fabric.fabric_id,
@@ -2672,6 +2909,7 @@ def solve_coflow_and_dependent_flows(
             est_total_cct_us=0.0,
             est_exposed_comm_us=0.0,
             cut_efficiency=cut_eff,
+            acyclic_direct_schedule=acyclic_sched,
         )
 
     bw_b_per_us = max(1.0, cut_bw_gbs * 1e3)
@@ -2799,6 +3037,7 @@ def solve_coflow_and_dependent_flows(
         est_total_cct_us=round(total_cct, 3),
         est_exposed_comm_us=round(exposed, 3),
         cut_efficiency=cut_eff,
+        acyclic_direct_schedule=acyclic_sched,
     )
 
 
@@ -2932,6 +3171,8 @@ def verify_disjoint_aliases(slices: Sequence[AliasSlice]) -> None:
 
 
 __all__ = [
+    'AcyclicDirectPhase',
+    'AcyclicDirectSchedule',
     'AliasSlice',
     'AsyncOp',
     'ClusterCollectiveSpec',
@@ -2941,6 +3182,7 @@ __all__ = [
     'CollectiveOp',
     'CollectiveStageToken',
     'ConcurrentTileTransferSchedule',
+    'DirectPhaseEdge',
     'FabricTileTransferSchedule',
     'FlowClass',
     'InterconnectFabric',
@@ -2976,6 +3218,7 @@ __all__ = [
     'build_tb5_fabric',
     'build_ws1_ws2_fabric',
     'decompose_row_pipeline',
+    'emit_acyclic_direct_phase_edges',
     'ir_ortho',
     'ir_pack',
     'ir_row_op',
@@ -2985,8 +3228,10 @@ __all__ = [
     'pass_schedule_concurrent_tile_transfers',
     'pass_schedule_fabric_tile_transfers',
     'pass_schedule_prefix_scan_c2',
+    'solve_acyclic_direct_phases',
     'solve_coflow_and_dependent_flows',
     'solve_dependent_flow_chunks',
+    'solve_fabric_acyclic_direct_phases',
     'solve_fabric_cut_efficiency',
     'solve_fabric_rank_permutation',
     'solve_joint_wave_chunk_count',
