@@ -131,10 +131,7 @@ _F32_NEG_1 = struct.unpack("<I", struct.pack("<f", -1.0))[0]
 _F32_0125 = struct.unpack("<I", struct.pack("<f", 0.125))[0]
 
 
-def _emit_warp_reduce_sum(prog: SasserProgram, r_acc: int, r_tmp: int) -> None:
-    for mask in (16, 8, 4, 2, 1):
-        prog.emit(insn_shfl_bfly(r_tmp, r_acc, mask))
-        prog.emit(insn_fadd(r_acc, r_acc, r_tmp))
+from .sm120_kernels import _emit_warp_reduce_sum
 
 
 def _emit_fwht64_warp_pair(

@@ -981,138 +981,101 @@ def _emit_dual_p2p_norm_post_ffn_compute(
     prog.emit(insn_bra(done_label))
 
 
-@lru_cache(maxsize=2)
+_DUAL_POST_FFN_COMMON_PARAMS = [
+    KernelParam("p_res", "u64"),
+    KernelParam("p_w1", "u64"),
+    KernelParam("p_w2", "u64"),
+    KernelParam("p_w_post", "u64"),
+    KernelParam("p_scalar", "u64"),
+    KernelParam("p_w_next", "u64"),
+    KernelParam("p_out_res", "u64"),
+    KernelParam("p_out_next", "u64"),
+]
+_DUAL_POST_FFN_SCALAR_PARAMS = [
+    KernelParam("h_dim", "u32"),
+    KernelParam("eps_bits", "u32"),
+    KernelParam("inv_h_bits", "u32"),
+    KernelParam("has_next_norm", "u32"),
+    KernelParam("has_scalar", "u32"),
+    KernelParam("scalar_is_bf16", "u32"),
+]
+_MONOTONIC_SPIN_PTR_PARAMS = [
+    KernelParam("p_local_gen", "u64"),
+    KernelParam("p_local_pub_flag", "u64"),
+    KernelParam("p_peer_pub_flag", "u64"),
+    KernelParam("p_local_retire_flag", "u64"),
+    KernelParam("p_peer_retire_flag", "u64"),
+]
+_MONOTONIC_SPIN_TAIL_PARAMS = [
+    KernelParam("slot_stride_bytes", "u32"),
+    KernelParam("phase_mask", "u32"),
+]
+
+
+@lru_cache(maxsize=4)
+def build_dual_post_ffn_cubin(*, has_peer: bool, monotonic_spin: bool) -> AssembledCubin:
+    """Parameterized builder for Dual RMSNorm + Post-FFN + Next-Norm over (has_peer x monotonic_spin)."""
+    if monotonic_spin and not has_peer:
+        raise ValueError("monotonic_spin requires has_peer=True")
+    name = (
+        "sass_dual_p2p_ar_norm_post_ffn_spin_bf16"
+        if monotonic_spin
+        else ("sass_dual_p2p_ar_norm_post_ffn_bf16" if has_peer else "sass_dual_norm_post_ffn_bf16")
+    )
+    head_params = (
+        [
+            KernelParam("p_h1_local", "u64"),
+            KernelParam("p_h1_peer", "u64"),
+            KernelParam("p_h2_local", "u64"),
+            KernelParam("p_h2_peer", "u64"),
+        ]
+        if has_peer
+        else [KernelParam("p_h1_local", "u64"), KernelParam("p_h2_local", "u64")]
+    )
+    params = (
+        head_params
+        + _DUAL_POST_FFN_COMMON_PARAMS
+        + (_MONOTONIC_SPIN_PTR_PARAMS if monotonic_spin else [])
+        + _DUAL_POST_FFN_SCALAR_PARAMS
+        + (_MONOTONIC_SPIN_TAIL_PARAMS if monotonic_spin else [])
+    )
+    prog = SasserProgram(
+        name=name,
+        params=params,
+        user_smem_bytes=0,
+        required_block_dim=(GLUE_THREADS_PER_CTA, 1, 1),
+    )
+    _emit_common_glue_prologue(prog)
+    if monotonic_spin:
+        prog.emit(insn_ldc(56, prog.cbank_off("phase_mask")))
+        _emit_monotonic_spin_entry(prog, skip_label="entry_skip")
+        prog.emit(insn_lop3_and_imm(40, 56, 2))
+        prog.emit(insn_isetp_u32_imm(0, CmpOp.EQ, 40, 0))
+        prog.emit(insn_bra("phase_retire", pred=0))
+        _emit_dual_p2p_norm_post_ffn_compute(
+            prog, has_slot_offset=True, done_label="phase_retire", has_peer=True
+        )
+        _emit_monotonic_spin_retire(prog, label_name="phase_retire")
+    else:
+        done_lbl = "dual_ev_done" if has_peer else "dual_local_done"
+        _emit_dual_p2p_norm_post_ffn_compute(
+            prog, has_slot_offset=False, done_label=done_lbl, has_peer=has_peer
+        )
+        prog.label(done_lbl)
+        prog.emit(insn_exit())
+    return prog.assemble()
+
+
 def build_dual_p2p_ar_norm_post_ffn_bf16_cubin() -> AssembledCubin:
-    """Stage 4a: Dual-payload P2P AR + Dual RMSNorm + Post-FFN + Next Input Norm (BF16).
-
-    Grid: (M, 1, 1), Block: (128, 1, 1), Dynamic SMEM: dual_p2p_smem_bytes(H).
-    """
-    prog = SasserProgram(
-        name="sass_dual_p2p_ar_norm_post_ffn_bf16",
-        params=[
-            KernelParam("p_h1_local", "u64"),
-            KernelParam("p_h1_peer", "u64"),
-            KernelParam("p_h2_local", "u64"),
-            KernelParam("p_h2_peer", "u64"),
-            KernelParam("p_res", "u64"),
-            KernelParam("p_w1", "u64"),
-            KernelParam("p_w2", "u64"),
-            KernelParam("p_w_post", "u64"),
-            KernelParam("p_scalar", "u64"),
-            KernelParam("p_w_next", "u64"),
-            KernelParam("p_out_res", "u64"),
-            KernelParam("p_out_next", "u64"),
-            KernelParam("h_dim", "u32"),
-            KernelParam("eps_bits", "u32"),
-            KernelParam("inv_h_bits", "u32"),
-            KernelParam("has_next_norm", "u32"),
-            KernelParam("has_scalar", "u32"),
-            KernelParam("scalar_is_bf16", "u32"),
-        ],
-        user_smem_bytes=0,
-        required_block_dim=(GLUE_THREADS_PER_CTA, 1, 1),
-    )
-    _emit_common_glue_prologue(prog)
-    _emit_dual_p2p_norm_post_ffn_compute(
-        prog, has_slot_offset=False, done_label="dual_ev_done"
-    )
-    prog.label("dual_ev_done")
-    prog.emit(insn_exit())
-    return prog.assemble()
+    return build_dual_post_ffn_cubin(has_peer=True, monotonic_spin=False)
 
 
-@lru_cache(maxsize=2)
 def build_dual_norm_post_ffn_bf16_cubin() -> AssembledCubin:
-    """Single-launch Dual RMSNorm + Post-FFN + Scalar + Next Input Norm (already-reduced BF16).
-
-    Grid: (M, 1, 1), Block: (128, 1, 1), Dynamic SMEM: dual_p2p_smem_bytes(H).
-    """
-    prog = SasserProgram(
-        name="sass_dual_norm_post_ffn_bf16",
-        params=[
-            KernelParam("p_h1_local", "u64"),
-            KernelParam("p_h2_local", "u64"),
-            KernelParam("p_res", "u64"),
-            KernelParam("p_w1", "u64"),
-            KernelParam("p_w2", "u64"),
-            KernelParam("p_w_post", "u64"),
-            KernelParam("p_scalar", "u64"),
-            KernelParam("p_w_next", "u64"),
-            KernelParam("p_out_res", "u64"),
-            KernelParam("p_out_next", "u64"),
-            KernelParam("h_dim", "u32"),
-            KernelParam("eps_bits", "u32"),
-            KernelParam("inv_h_bits", "u32"),
-            KernelParam("has_next_norm", "u32"),
-            KernelParam("has_scalar", "u32"),
-            KernelParam("scalar_is_bf16", "u32"),
-        ],
-        user_smem_bytes=0,
-        required_block_dim=(GLUE_THREADS_PER_CTA, 1, 1),
-    )
-    _emit_common_glue_prologue(prog)
-    _emit_dual_p2p_norm_post_ffn_compute(
-        prog, has_slot_offset=False, done_label="dual_local_done", has_peer=False
-    )
-    prog.label("dual_local_done")
-    prog.emit(insn_exit())
-    return prog.assemble()
+    return build_dual_post_ffn_cubin(has_peer=False, monotonic_spin=False)
 
 
-@lru_cache(maxsize=2)
 def build_dual_p2p_ar_norm_post_ffn_spin_bf16_cubin() -> AssembledCubin:
-    """Stage 4b: Replay-safe device-monotonic N_SLOTS=2 spin-poll dual P2P + post-FFN.
-
-    Implements full 2-phase rendezvous:
-      Publish(slot, gen) -> Acquire(slot, gen) [exact ==] -> Consume -> Retire(slot, gen).
-    Grid: (M, 1, 1) for M==1 (phase_mask=7) or 3-phase capture-safe launches for M>1.
-    """
-    prog = SasserProgram(
-        name="sass_dual_p2p_ar_norm_post_ffn_spin_bf16",
-        params=[
-            KernelParam("p_h1_local", "u64"),
-            KernelParam("p_h1_peer", "u64"),
-            KernelParam("p_h2_local", "u64"),
-            KernelParam("p_h2_peer", "u64"),
-            KernelParam("p_res", "u64"),
-            KernelParam("p_w1", "u64"),
-            KernelParam("p_w2", "u64"),
-            KernelParam("p_w_post", "u64"),
-            KernelParam("p_scalar", "u64"),
-            KernelParam("p_w_next", "u64"),
-            KernelParam("p_out_res", "u64"),
-            KernelParam("p_out_next", "u64"),
-            KernelParam("p_local_gen", "u64"),
-            KernelParam("p_local_pub_flag", "u64"),
-            KernelParam("p_peer_pub_flag", "u64"),
-            KernelParam("p_local_retire_flag", "u64"),
-            KernelParam("p_peer_retire_flag", "u64"),
-            KernelParam("h_dim", "u32"),
-            KernelParam("eps_bits", "u32"),
-            KernelParam("inv_h_bits", "u32"),
-            KernelParam("has_next_norm", "u32"),
-            KernelParam("has_scalar", "u32"),
-            KernelParam("scalar_is_bf16", "u32"),
-            KernelParam("slot_stride_bytes", "u32"),
-            KernelParam("phase_mask", "u32"),
-        ],
-        user_smem_bytes=0,
-        required_block_dim=(GLUE_THREADS_PER_CTA, 1, 1),
-    )
-    _emit_common_glue_prologue(prog)
-    prog.emit(insn_ldc(56, prog.cbank_off("phase_mask")))
-
-    _emit_monotonic_spin_entry(prog, skip_label="entry_skip")
-
-    prog.emit(insn_lop3_and_imm(40, 56, 2))
-    prog.emit(insn_isetp_u32_imm(0, CmpOp.EQ, 40, 0))
-    prog.emit(insn_bra("phase_retire", pred=0))
-
-    _emit_dual_p2p_norm_post_ffn_compute(
-        prog, has_slot_offset=True, done_label="phase_retire"
-    )
-    _emit_monotonic_spin_retire(prog, label_name="phase_retire")
-    return prog.assemble()
+    return build_dual_post_ffn_cubin(has_peer=True, monotonic_spin=True)
 
 
 @lru_cache(maxsize=2)
