@@ -1704,7 +1704,7 @@ def optimize_comm_plan_with_egraph(
 
     sel_name = _extract_selected_codec_name(tree, codec_map)
     if sel_name is None:
-        sel_name = base_codec or "bf16"
+        sel_name = base_codec or "stream_lut_i8_b2_v1"
     sel_expr = codec_map.get(sel_name)
     if sel_expr is not None:
         bpe, kl_val, stable_ok = cost_model.evaluate_codec(sel_expr)
@@ -1725,3 +1725,123 @@ def optimize_comm_plan_with_egraph(
         egraph_iters=iters,
         feasible=True,
     )
+
+
+def extract_edge_timing_duals(
+    alg_ir: Any,
+    edge_durations_us: dict[str, float],
+    edge_bytes: dict[str, float],
+    *,
+    dram_bw_gbs: float = 819.0,
+    link_gbs: float = 10.0,
+    link_latency_us: float = 1.5,
+) -> tuple[float, dict[str, Any]]:
+    """Compute exact ASAP/ALAP critical-path makespan and per-edge timing duals for ``AlgIR``.
+
+    Models concurrent compute/DRAM and RDMA fabric streams so any edge hidden behind
+    concurrent work receives ``shadow_price_us_per_byte == 0.0`` and positive
+    ``slack_us``, enabling ``codec_optimizer.solve_representations`` to allocate
+    free extra rate to slack edges and spend distortion budget on critical-path
+    bottlenecks (latency-concealing concurrency of representations).
+    """
+    from .magnitude_ir import AlgContractNode, AlgCrossingNode, AlgOnlineMonoidNode, EdgeTimingDual
+
+    nodes = list(alg_ir.nodes)
+    if not nodes:
+        return 0.0, {}
+
+    # Build data-dependency DAG over SSA value names.
+    producer_of: dict[str, int] = {}
+    preds: dict[int, set[int]] = {i: set() for i in range(len(nodes))}
+    succs: dict[int, set[int]] = {i: set() for i in range(len(nodes))}
+    node_edges: dict[int, list[str]] = {}
+    node_is_comm: dict[int, bool] = {}
+
+    for idx, nd in enumerate(nodes):
+        if isinstance(nd, AlgContractNode):
+            in_names = (nd.lhs, nd.rhs)
+            out_name = nd.out
+            node_edges[idx] = [nd.rhs, nd.lhs, nd.out]
+            node_is_comm[idx] = False
+        elif isinstance(nd, AlgOnlineMonoidNode):
+            in_names = nd.inputs
+            out_name = nd.out
+            node_edges[idx] = list(nd.inputs) + [nd.out]
+            node_is_comm[idx] = False
+        elif isinstance(nd, AlgCrossingNode):
+            in_names = (nd.src,)
+            out_name = nd.dst
+            node_edges[idx] = [nd.node_id, nd.src, nd.dst]
+            node_is_comm[idx] = True
+        else:
+            in_names = ()
+            out_name = ""
+            node_edges[idx] = []
+            node_is_comm[idx] = False
+        for nm in in_names:
+            if nm in producer_of:
+                p = producer_of[nm]
+                preds[idx].add(p)
+                succs[p].add(idx)
+        if out_name:
+            producer_of[out_name] = idx
+
+    # Node duration = max of its own critical operand transfer/compute durations.
+    dur: dict[int, float] = {}
+    for idx, nd in enumerate(nodes):
+        d = max(
+            (float(edge_durations_us.get(eid, 0.0)) for eid in node_edges[idx]),
+            default=0.0,
+        )
+        d = max(d, float(edge_durations_us.get(nd.node_id, 0.0)))
+        dur[idx] = max(0.0, d)
+
+    # Forward ASAP pass (compute stream and RDMA stream execute concurrently!).
+    es: dict[int, float] = {}
+    ef: dict[int, float] = {}
+    for idx in range(len(nodes)):
+        es[idx] = max((ef[p] for p in preds[idx]), default=0.0)
+        ef[idx] = es[idx] + dur[idx]
+    makespan = max(ef.values(), default=0.0)
+
+    # Backward ALAP pass for exact per-node slack.
+    lf: dict[int, float] = {}
+    ls: dict[int, float] = {}
+    for idx in range(len(nodes) - 1, -1, -1):
+        lf[idx] = min((ls[s] for s in succs[idx]), default=makespan)
+        ls[idx] = lf[idx] - dur[idx]
+
+    # Map node slack & shadow price back onto every value/crossing edge.
+    duals: dict[str, EdgeTimingDual] = {}
+    dram_us_per_b = 1e6 / max(dram_bw_gbs * 1e9, 1.0)
+    wire_us_per_b = 1e6 / max(link_gbs * 1e9, 1.0)
+
+    for idx, nd in enumerate(nodes):
+        node_slack = max(0.0, lf[idx] - ef[idx])
+        is_comm = node_is_comm[idx]
+        unit = ("tb5_dma",) if is_comm else ("dram", "nax_i8")
+        base_us_per_b = wire_us_per_b if is_comm else dram_us_per_b
+        cand_ids = [nd.node_id] + node_edges[idx]
+        for eid in cand_ids:
+            if not eid:
+                continue
+            ed = float(edge_durations_us.get(eid, 0.0))
+            eb = float(edge_bytes.get(eid, 0.0))
+            # Edge-local slack inside its owning node plus node slack in the DAG.
+            inner_slack = max(0.0, dur[idx] - ed)
+            tot_slack = node_slack + inner_slack
+            is_crit = tot_slack <= 1e-6 and dur[idx] > 0.0
+            sp = (max(ed / eb, base_us_per_b) if eb > 0.0 else base_us_per_b) if is_crit else 0.0
+            prev = duals.get(eid)
+            if prev is None or (is_crit and not prev.is_critical) or sp > prev.shadow_price_us_per_byte:
+                duals[eid] = EdgeTimingDual(
+                    edge_id=eid,
+                    shadow_price_us_per_byte=sp,
+                    slack_us=tot_slack,
+                    contended_units=unit,
+                    link_gbs=link_gbs if is_comm else 0.0,
+                    link_latency_us=link_latency_us if is_comm else 0.0,
+                    is_critical=is_crit,
+                )
+
+    return makespan, duals

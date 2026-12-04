@@ -1481,7 +1481,7 @@ class CodecDescriptor:
         if self.atom == AtomId.ZERO:
             return StorageCodec.ZERO
         if self.atom == AtomId.STREAM_LUT_I8:
-            return StorageCodec.STREAM_LUT_I8
+            return None
         if self.scale_fmt == ScaleFmt.PER_ROW_FP32:
             return None
         if self.sparse_k == 0 and self.basis == BasisKind.IDENTITY:

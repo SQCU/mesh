@@ -38,12 +38,16 @@ from .codec_algebra import (
     ATOM_LUT4_16,
     ATOM_RVQ_27B,
     ATOM_WIRE_BF16,
+    ATOM_ZERO,
     AtomId,
     BasisKind,
     BlockSplitSum,
     BlockStratum,
+    CodecAtom,
     CodecDescriptor,
     CodecExpr,
+    DEFAULT_MINIMAL_ACT_CODEC,
+    DEFAULT_MINIMAL_WEIGHT_CODEC,
     DiagonalGauge,
     KVCacheCodec,
     LutKind,
@@ -54,6 +58,7 @@ from .codec_algebra import (
     ScaleFmt,
     SparseDtype,
     SparseOutlierSplit,
+    StreamLutCode,
     SubspaceSplitSum,
     TensorMoments,
     WireCodecExpr,
@@ -62,6 +67,8 @@ from .codec_algebra import (
     evaluate_codec_expr,
     evaluate_operator_moments,
     lower_expr_to_descriptor,
+    make_default_minimal_act_codec,
+    make_default_minimal_weight_codec,
     measure_tensor_moments,
     recover_walsh_row64,
     resolve_target_node,
@@ -526,6 +533,20 @@ def _build_layer_frontier(
     base_leaves: list[CodecExpr] = [fwht_i4, g_fp4, fwht_fp4, fwht_i6, g_fp8, fwht_fp8, fwht_i8]
     if allow_lut_atoms:
         base_leaves.insert(1, fwht_lut4)
+        for b_lut in (2, 3, 4, 6):
+            base_leaves.append(
+                _g(
+                    OrthoWrap(
+                        basis,
+                        StreamLutCode(
+                            bits_per_index=b_lut,
+                            codebook_codomain="int8",
+                            dyadic_default=(b_lut <= 2),
+                            scale_fmt=ScaleFmt.PER_ROW_FP32,
+                        ),
+                    )
+                )
+            )
 
     # For multi-channel adaptive-optimization tensors (kt >= 64), ALWAYS emit
     # multi-dtype-per-tensor stratified plans (SparseOutlierSplit / BlockSplitSum /
@@ -1877,6 +1898,449 @@ def extract_codec_pack_spec(
     }
 
 
+def solve_representations(
+    alg_ir: Any,
+    target: str | NodeArch = M5_ULTRA_NODE,
+    *,
+    max_total_kl: float | None = None,
+    temperature: float = 0.7,
+    max_fixed_point_iters: int = 3,
+    link_gbs: float = 10.0,
+    link_latency_us: float = 1.5,
+    allow_ldlq: bool = True,
+    allow_lut_atoms: bool = True,
+) -> Any:
+    """Sole sealed solver transforming ``AlgIR[Unencoded] -> CodedIR``.
+
+    Implements Sections 2.2, 2.4, 2.5, and 2.6 of
+    ``design/SPEC-total-closure-extensive-magnitudes.md``:
+      1. Measure-zero values (``is_measure_zero=True``) receive ``ATOM_ZERO`` (0 payload bytes).
+      2. Uncontracted edges (no ``DistortionContract`` on value or consumer and no global
+         ``max_total_kl``) receive the honest bottom-of-lattice default:
+         2-bit SRAM-LUT weight @ 4-bit split activation -> ``INT8@INT8`` NAX
+         (never silent ``BF16`` or ``FP32``).
+      3. Contracted edges run a concurrency-aware dual-price fixed-point loop coupled
+         with ``graph_solver.extract_edge_timing_duals``:
+           - Off-critical-path slack edges absorb free extra rate (``D_e -> 0`` at ``ΔT = 0``),
+             releasing distortion budget ``ε`` to compress critical-path bottlenecks harder.
+           - Critical-path edges minimize ``shadow_price * bytes_e + excess_us`` under the
+             remaining KL budget.
+    """
+    from .graph_solver import extract_edge_timing_duals
+    from .magnitude_ir import (
+        AlgContractNode,
+        AlgCrossingNode,
+        AlgOnlineMonoidNode,
+        EdgeRepresentation,
+        EdgeTimingDual,
+        _mint_coded_ir,
+    )
+
+    node = resolve_target_node(target)
+    depth_L = max(1, len(alg_ir.nodes))
+
+    # Map each value/crossing edge to its geometry and optional distortion contract.
+    edge_meta: dict[str, dict[str, Any]] = {}
+    for vid, mv in alg_ir.values.items():
+        m_dim = int(mv.shape[0]) if len(mv.shape) >= 2 else 1
+        k_dim = int(mv.shape[-1]) if len(mv.shape) >= 1 else 64
+        n_dim = int(mv.shape[-2]) if len(mv.shape) >= 2 else max(1, mv.numel // max(1, k_dim))
+        edge_meta[vid] = {
+            "kind": "value",
+            "domain": mv.domain,
+            "m": m_dim,
+            "n": n_dim,
+            "k": k_dim,
+            "numel": mv.numel,
+            "layer_idx": 0,
+            "is_zero": mv.is_measure_zero,
+            "moments": mv.moments,
+            "contract": mv.distortion_contract,
+            "sensitivity": mv.sensitivity,
+        }
+
+    for nd in alg_ir.nodes:
+        if isinstance(nd, AlgContractNode):
+            for role, eid, dom in (("weight", nd.rhs, DataDomain.WEIGHT), ("act", nd.lhs, DataDomain.RESIDUAL_ACT)):
+                if eid in edge_meta:
+                    edge_meta[eid]["m"] = nd.m
+                    edge_meta[eid]["n"] = nd.n
+                    edge_meta[eid]["k"] = nd.k
+                    edge_meta[eid]["layer_idx"] = nd.layer_idx
+                    if edge_meta[eid]["contract"] is None and nd.distortion_contract is not None:
+                        edge_meta[eid]["contract"] = nd.distortion_contract
+                    if role == "weight":
+                        edge_meta[eid]["domain"] = DataDomain.WEIGHT
+                else:
+                    edge_meta[eid] = {
+                        "kind": "value",
+                        "domain": dom,
+                        "m": nd.m,
+                        "n": nd.n,
+                        "k": nd.k,
+                        "numel": (nd.n * nd.k) if role == "weight" else (nd.m * nd.k),
+                        "layer_idx": nd.layer_idx,
+                        "is_zero": False,
+                        "moments": TensorMoments(),
+                        "contract": nd.distortion_contract,
+                        "sensitivity": nd.sensitivity,
+                    }
+            if nd.out not in edge_meta:
+                edge_meta[nd.out] = {
+                    "kind": "value",
+                    "domain": DataDomain.RESIDUAL_ACT,
+                    "m": nd.m,
+                    "n": nd.n,
+                    "k": nd.n,
+                    "numel": nd.m * nd.n,
+                    "layer_idx": nd.layer_idx,
+                    "is_zero": False,
+                    "moments": TensorMoments(),
+                    "contract": nd.distortion_contract,
+                    "sensitivity": nd.sensitivity,
+                }
+        elif isinstance(nd, AlgCrossingNode):
+            src_zero = bool(edge_meta.get(nd.src, {}).get("is_zero", False))
+            edge_meta[nd.node_id] = {
+                "kind": "crossing",
+                "domain": DataDomain.WIRE_COMM,
+                "m": 1,
+                "n": nd.num_elems,
+                "k": 64,
+                "numel": nd.num_elems,
+                "layer_idx": nd.layer_idx,
+                "is_zero": src_zero,
+                "moments": edge_meta.get(nd.src, {}).get("moments", TensorMoments()),
+                "contract": nd.distortion_contract or edge_meta.get(nd.src, {}).get("contract"),
+                "sensitivity": float(edge_meta.get(nd.src, {}).get("sensitivity", 1.0)),
+            }
+
+    def _candidate_pool(meta: dict[str, Any], dual: EdgeTimingDual | None) -> list[tuple[CodecExpr, float, float, float, float, ExecCodomain]]:
+        """Return ``(expr, bpe, snr_db, kl, time_us, exec_codomain)`` ordered by bpe ascending."""
+        dom = meta["domain"]
+        d_idx = int(meta["layer_idx"]) & 63
+        basis = antithetic_fwht64_basis(d_idx) if d_idx > 0 else RAD_FWHT64_BASIS
+        m_v, n_v, k_v = max(1, int(meta["m"])), max(1, int(meta["n"])), max(64, int(meta["k"]))
+        mom = meta["moments"]
+        eff_link_gbs = dual.link_gbs if (dual is not None and dual.link_gbs > 0.0) else link_gbs
+        eff_link_lat = dual.link_latency_us if (dual is not None and dual.link_latency_us > 0.0) else link_latency_us
+
+        exprs: list[CodecExpr] = []
+        if dom == DataDomain.WIRE_COMM:
+            for leaf in (
+                StreamLutCode(bits_per_index=2, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.PER_ROW_FP32),
+                ATOM_FP4_E2M1,
+                OrthoWrap(basis, ATOM_INT4),
+                OrthoWrap(basis, ATOM_INT6),
+                OrthoWrap(basis, ATOM_INT8),
+                ATOM_WIRE_BF16,
+            ):
+                exprs.append(WireCodecExpr(payload=leaf, link_gbs=eff_link_gbs, latency_us=eff_link_lat))
+        elif dom == DataDomain.WEIGHT:
+            exprs.append(make_default_minimal_weight_codec(k_v, depth_idx=d_idx))
+            for b_lut in (2, 3, 4, 6):
+                lut_c = OrthoWrap(basis, StreamLutCode(bits_per_index=b_lut, codebook_codomain="int8", dyadic_default=(b_lut <= 2)))
+                exprs.append(lut_c)
+                exprs.append(SparseOutlierSplit(2, 64, ATOM_INT8, lut_c))
+            exprs.extend([
+                OrthoWrap(basis, ATOM_INT4),
+                SparseOutlierSplit(2, 64, ATOM_INT8, OrthoWrap(basis, ATOM_INT4)),
+                ATOM_FP4_E2M1,
+                OrthoWrap(basis, ATOM_INT6),
+                OrthoWrap(basis, ATOM_INT8),
+                ATOM_FP8_E4M3,
+            ])
+        else:
+            exprs.append(make_default_minimal_act_codec(k_v, depth_idx=d_idx))
+            exprs.extend([
+                OrthoWrap(basis, ATOM_INT4),
+                ATOM_FP4_E2M1,
+                OrthoWrap(basis, ATOM_INT6),
+                OrthoWrap(basis, ATOM_INT8),
+                ATOM_FP8_E4M3,
+                ATOM_WIRE_BF16,
+            ])
+
+        out: list[tuple[CodecExpr, float, float, float, float, ExecCodomain]] = []
+        eff_dram_bw = max(node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e9, 1.0)
+        for ex in exprs:
+            bpe, snr, kl, t_us = evaluate_codec_expr(
+                ex,
+                tensor_moments=mom,
+                m=m_v,
+                n=n_v,
+                k=k_v,
+                node_arch=node,
+                depth_L=depth_L,
+                temperature=temperature,
+            )
+            if dom == DataDomain.WIRE_COMM:
+                wire_bytes = float(meta["numel"]) * (bpe / 8.0)
+                t_us = eff_link_lat + (wire_bytes / max(eff_link_gbs * 1e9, 1.0)) * 1e6
+            elif dom != DataDomain.WEIGHT:
+                act_bytes = float(meta["numel"]) * (bpe / 8.0)
+                t_us = (act_bytes / eff_dram_bw) * 1e6
+            ec = ExecCodomain.MPP_I8
+            if isinstance(ex, CodecAtom):
+                ec = ex.exec_codomain
+            elif isinstance(ex, StreamLutCode):
+                ec = ex.exec_codomain
+            elif isinstance(ex, WireCodecExpr) and isinstance(ex.payload, CodecAtom):
+                ec = ex.payload.exec_codomain
+            out.append((ex, bpe, snr, kl * float(meta["sensitivity"]), t_us, ec))
+        out.sort(key=lambda r: (r[1], r[4], r[3]))
+        return out
+
+    # Seed initial representations (measure-zero -> ATOM_ZERO; uncontracted -> 2@4 honest default).
+    reps: dict[str, EdgeRepresentation] = {}
+    edge_us: dict[str, float] = {}
+    edge_bytes: dict[str, float] = {}
+
+    for eid, meta in edge_meta.items():
+        if meta["is_zero"]:
+            reps[eid] = EdgeRepresentation(
+                edge_id=eid,
+                codec=ATOM_ZERO,
+                exec_codomain=ExecCodomain.MPP_I8,
+                effective_bpe=0.0,
+                predicted_us=0.0,
+                analytical_kl=0.0,
+                snr_db=140.0,
+                used_honest_default=False,
+                is_measure_zero=True,
+            )
+            edge_us[eid] = 0.0
+            edge_bytes[eid] = 0.0
+            continue
+
+        pool = _candidate_pool(meta, alg_ir.timing_duals.get(eid))
+        if meta["contract"] is None and max_total_kl is None:
+            # Honest bottom-of-lattice default (2-bit SRAM-LUT weight w/ outlier+block split
+            # @ 4-bit split-block activation -> INT@INT).
+            d_idx = int(meta["layer_idx"]) & 63
+            k_v = max(64, int(meta["k"]))
+            if meta["domain"] == DataDomain.WEIGHT:
+                def_ex = make_default_minimal_weight_codec(k_v, depth_idx=d_idx)
+            elif meta["domain"] == DataDomain.WIRE_COMM:
+                def_ex = WireCodecExpr(
+                    payload=make_default_minimal_act_codec(k_v, depth_idx=d_idx),
+                    link_gbs=link_gbs,
+                    latency_us=link_latency_us,
+                )
+            else:
+                def_ex = make_default_minimal_act_codec(k_v, depth_idx=d_idx)
+            bpe, snr, kl, t_us = evaluate_codec_expr(
+                def_ex,
+                tensor_moments=meta["moments"],
+                m=max(1, int(meta["m"])),
+                n=max(1, int(meta["n"])),
+                k=k_v,
+                node_arch=node,
+                depth_L=depth_L,
+                temperature=temperature,
+            )
+            if meta["domain"] == DataDomain.WIRE_COMM:
+                t_us = link_latency_us + (float(meta["numel"]) * (bpe / 8.0) / max(link_gbs * 1e9, 1.0)) * 1e6
+            elif meta["domain"] != DataDomain.WEIGHT:
+                t_us = (float(meta["numel"]) * (bpe / 8.0) / max(node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e9, 1.0)) * 1e6
+            reps[eid] = EdgeRepresentation(
+                edge_id=eid,
+                codec=def_ex,
+                exec_codomain=ExecCodomain.MPP_I8,
+                effective_bpe=bpe,
+                predicted_us=t_us,
+                analytical_kl=kl * float(meta["sensitivity"]),
+                snr_db=snr,
+                used_honest_default=True,
+                is_measure_zero=False,
+            )
+        else:
+            # Initial feasible point meeting local contract (refined by dual-price fixed point below).
+            c = meta["contract"]
+            chosen = pool[-1]
+            for cand in pool:
+                if c is None or (cand[3] <= c.max_kl and cand[2] >= c.min_snr_db):
+                    chosen = cand
+                    break
+            ex, bpe, snr, kl, t_us, ec = chosen
+            reps[eid] = EdgeRepresentation(
+                edge_id=eid,
+                codec=ex,
+                exec_codomain=ec,
+                effective_bpe=bpe,
+                predicted_us=t_us,
+                analytical_kl=kl,
+                snr_db=snr,
+                used_honest_default=False,
+                is_measure_zero=False,
+            )
+        edge_us[eid] = reps[eid].predicted_us
+        edge_bytes[eid] = float(meta["numel"]) * (reps[eid].effective_bpe / 8.0)
+
+    # Fixed-point schedule-codec loop (latency-concealing concurrency via timing duals).
+    makespan_us = 0.0
+    iters_run = 0
+    for it in range(max(1, int(max_fixed_point_iters))):
+        iters_run = it + 1
+        makespan_us, duals = extract_edge_timing_duals(
+            alg_ir,
+            edge_us,
+            edge_bytes,
+            dram_bw_gbs=node.total_dram_bw_gbs * node.mem_bw_efficiency,
+            link_gbs=link_gbs,
+            link_latency_us=link_latency_us,
+        )
+        # Preserve explicit pre-supplied timing duals if AlgIR has no nodes.
+        if not duals and alg_ir.timing_duals:
+            duals = dict(alg_ir.timing_duals)
+            makespan_us = max(edge_us.values(), default=0.0)
+
+        changed = False
+        # Step A: Slack edges get FREE extra rate up to their slack cap (D_e -> 0 at ΔT = 0!).
+        slack_kl_used = 0.0
+        crit_eids: list[str] = []
+        for eid, meta in edge_meta.items():
+            rep = reps[eid]
+            if rep.is_measure_zero or rep.used_honest_default:
+                continue
+            d = duals.get(eid)
+            c = meta["contract"]
+            pool = _candidate_pool(meta, d)
+            if d is not None and not d.is_critical and d.slack_us > 1e-6:
+                max_t = rep.predicted_us + d.slack_us
+                feasible_slack = [cand for cand in pool if cand[4] <= max_t + 1e-6]
+                best = min(feasible_slack, key=lambda r: (r[3], -r[2], r[4])) if feasible_slack else pool[0]
+                ex, bpe, snr, kl, t_us, ec = best
+                if ex != rep.codec or abs(d.slack_us - rep.slack_us) > 1e-6:
+                    changed = changed or (ex != rep.codec)
+                reps[eid] = EdgeRepresentation(
+                    edge_id=eid,
+                    codec=ex,
+                    exec_codomain=ec,
+                    effective_bpe=bpe,
+                    predicted_us=t_us,
+                    analytical_kl=kl,
+                    snr_db=snr,
+                    shadow_price_us_per_byte=0.0,
+                    slack_us=d.slack_us,
+                    used_honest_default=False,
+                    is_measure_zero=False,
+                )
+                edge_us[eid] = t_us
+                edge_bytes[eid] = float(meta["numel"]) * (bpe / 8.0)
+                slack_kl_used += kl
+            else:
+                crit_eids.append(eid)
+
+        # Step B: Critical-path edges minimize latency under remaining global + per-edge KL budget.
+        rem_kl = (float(max_total_kl) - slack_kl_used) if max_total_kl is not None else None
+        if crit_eids:
+            # Start each critical edge at its fastest (lowest-time) locally-SNR-feasible point,
+            # then greedily upgrade highest (-ΔKL / Δt_us) slope until total KL <= rem_kl.
+            crit_pools: dict[str, list[tuple[CodecExpr, float, float, float, float, ExecCodomain]]] = {}
+            crit_idx: dict[str, int] = {}
+            for eid in crit_eids:
+                meta = edge_meta[eid]
+                d = duals.get(eid)
+                c = meta["contract"]
+                pool = _candidate_pool(meta, d)
+                # Filter by local per-edge contract when specified; sort by time_us ascending.
+                filt = [r for r in pool if (c is None or (r[3] <= c.max_kl and r[2] >= c.min_snr_db))]
+                if not filt:
+                    filt = [min(pool, key=lambda r: (r[3], r[4]))]
+                filt.sort(key=lambda r: (r[4], r[3]))
+                crit_pools[eid] = filt
+                crit_idx[eid] = 0
+
+            if rem_kl is not None:
+                cur_kl = sum(crit_pools[eid][crit_idx[eid]][3] for eid in crit_eids)
+                while cur_kl > rem_kl + 1e-12:
+                    best_eid: str | None = None
+                    best_next: int = -1
+                    best_ratio = -1.0
+                    for eid in crit_eids:
+                        p_list = crit_pools[eid]
+                        ci = crit_idx[eid]
+                        cur_c = p_list[ci]
+                        for ni in range(ci + 1, len(p_list)):
+                            nxt_c = p_list[ni]
+                            dkl = cur_c[3] - nxt_c[3]
+                            if dkl <= 1e-12:
+                                continue
+                            dt = max(nxt_c[4] - cur_c[4], 1e-4)
+                            ratio = dkl / dt
+                            if ratio > best_ratio:
+                                best_ratio = ratio
+                                best_eid = eid
+                                best_next = ni
+                    if best_eid is None:
+                        break
+                    cur_kl -= crit_pools[best_eid][crit_idx[best_eid]][3] - crit_pools[best_eid][best_next][3]
+                    crit_idx[best_eid] = best_next
+
+            for eid in crit_eids:
+                meta = edge_meta[eid]
+                d = duals.get(eid)
+                ex, bpe, snr, kl, t_us, ec = crit_pools[eid][crit_idx[eid]]
+                if ex != reps[eid].codec:
+                    changed = True
+                reps[eid] = EdgeRepresentation(
+                    edge_id=eid,
+                    codec=ex,
+                    exec_codomain=ec,
+                    effective_bpe=bpe,
+                    predicted_us=t_us,
+                    analytical_kl=kl,
+                    snr_db=snr,
+                    shadow_price_us_per_byte=d.shadow_price_us_per_byte if d is not None else 0.0,
+                    slack_us=0.0,
+                    used_honest_default=False,
+                    is_measure_zero=False,
+                )
+                edge_us[eid] = t_us
+                edge_bytes[eid] = float(meta["numel"]) * (bpe / 8.0)
+
+        if not changed and it >= 1:
+            break
+
+    final_makespan, final_duals = extract_edge_timing_duals(
+        alg_ir,
+        edge_us,
+        edge_bytes,
+        dram_bw_gbs=node.total_dram_bw_gbs * node.mem_bw_efficiency,
+        link_gbs=link_gbs,
+        link_latency_us=link_latency_us,
+    )
+    if not final_duals and alg_ir.timing_duals:
+        final_makespan = max(edge_us.values(), default=0.0)
+        final_duals = dict(alg_ir.timing_duals)
+    for eid, rep in list(reps.items()):
+        fd = final_duals.get(eid)
+        if fd is not None:
+            reps[eid] = EdgeRepresentation(
+                edge_id=rep.edge_id,
+                codec=rep.codec,
+                exec_codomain=rep.exec_codomain,
+                effective_bpe=rep.effective_bpe,
+                predicted_us=rep.predicted_us,
+                analytical_kl=rep.analytical_kl,
+                snr_db=rep.snr_db,
+                shadow_price_us_per_byte=fd.shadow_price_us_per_byte,
+                slack_us=fd.slack_us,
+                used_honest_default=rep.used_honest_default,
+                is_measure_zero=rep.is_measure_zero,
+            )
+    total_kl = sum(r.analytical_kl for r in reps.values())
+    return _mint_coded_ir(
+        alg_ir=alg_ir.with_timing_duals(final_duals) if final_duals else alg_ir,
+        representations=reps,
+        target_name=node.sku_id,
+        total_kl=total_kl,
+        predicted_makespan_us=final_makespan,
+        fixed_point_iters=iters_run,
+    )
+
+
 __all__ = [
     "LLOYD_MAX_G16",
     "LayerCodecAssignment",
@@ -1896,4 +2360,5 @@ __all__ = [
     "pack_wcodec_2d",
     "quantize_block64_ldlq",
     "solve_diagonal_gauge",
+    "solve_representations",
 ]
