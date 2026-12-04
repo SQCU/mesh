@@ -490,7 +490,7 @@ kernel void mg_nvfp4_gather_sum(const device ulong *table [[buffer(0)]], const d
   }
   threadgroup_barrier(mem_flags::mem_device);
   if (i == 0u) {
-    if (atomic_fetch_add_explicit(rdone, 1u, memory_order_release) == ppf - 1u) {
+    if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == ppf - 1u) {
       atomic_store_explicit(rdone, 0u, memory_order_relaxed);
       mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
     }
@@ -529,7 +529,7 @@ kernel void mg_had6_gather_sum(const device ulong *table [[buffer(0)]], const de
   }
   threadgroup_barrier(mem_flags::mem_device);
   if (i == 0u) {
-    if (atomic_fetch_add_explicit(rdone, 1u, memory_order_release) == ppf - 1u) {
+    if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == ppf - 1u) {
       atomic_store_explicit(rdone, 0u, memory_order_relaxed);
       mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
     }
@@ -1057,7 +1057,7 @@ template [[host_name("mg_write_pub_f32")]] [[kernel]] void mg_write_pub<float>(d
   }
   threadgroup_barrier(mem_flags::mem_device);
   if (i == 0u) {
-    if (atomic_fetch_add_explicit(done, 1u, memory_order_release) == groups - 1u) {
+    if (atomic_fetch_add_explicit(done, 1u, memory_order_relaxed) == groups - 1u) {
       atomic_store_explicit(done, 0u, memory_order_relaxed);
       ulong seq = ulong(cfg[2]) | (ulong(cfg[3]) << 32);
       mesh_ring_pub(db, cfg[1], seq);
@@ -1235,7 +1235,7 @@ template <typename T, uint READS = 4>
   if (do_wait) {
     threadgroup_barrier(mem_flags::mem_device);
     if (i == 0) {
-      if (atomic_fetch_add_explicit(rdone, 1u, memory_order_release) == rows - 1u) {
+      if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u) {
         atomic_store_explicit(rdone, 0u, memory_order_relaxed);
         ulong seq = ulong(cfg[10]) | (ulong(cfg[11]) << 32);
         mesh_ring_ret(db, cfg[9], seq);
@@ -1410,7 +1410,7 @@ template [[host_name("mg_sum_norm_f32_w8")]] [[kernel]] void mg_sum_norm<float, 
   if (do_wait) {
     threadgroup_barrier(mem_flags::mem_device);
     if (i == 0) {
-      if (atomic_fetch_add_explicit(rdone, 1u, memory_order_release) == rows - 1u) {
+      if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u) {
         atomic_store_explicit(rdone, 0u, memory_order_relaxed);
         ulong seq = ulong(cfg[10]) | (ulong(cfg[11]) << 32);
         mesh_ring_ret(db, cfg[9], seq);
