@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from .basis_gauge_types import type_check_program
+from .vreg_verifier import KernelLaunchContract
 from .codec_algebra import ATOM_FP4_E2M1, CodecExpr
 from .codec_micro_ir import (
     BufferSpec,
@@ -285,6 +286,20 @@ class Sm120TcKernelSource:
     default_block: tuple[int, int, int]
     smem_bytes: int
     features: tuple[str, ...]
+    launch_contract: KernelLaunchContract | None = None
+
+    def __post_init__(self) -> None:
+        if self.launch_contract is None:
+            object.__setattr__(
+                self,
+                "launch_contract",
+                KernelLaunchContract(
+                    kernel_name=self.kernel_name,
+                    required_block_dim=self.default_block,
+                    min_smem_bytes=max(0, int(self.smem_bytes)),
+                    min_ptr_align_bytes=16,
+                ),
+            )
 
 
 # ---------------------------------------------------------------------------

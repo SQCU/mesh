@@ -38,6 +38,7 @@ from .air_emitter import (
 from .air_target import AirCapability, resolve_air_capability
 from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL
 from .basis_gauge_types import type_check_program
+from .vreg_verifier import KernelLaunchContract
 from .codec_algebra import CodecExpr
 from .codec_micro_ir import (
     BufferSpec,
@@ -97,6 +98,21 @@ class TileAirLoweringReport:
     indirect_mode: str = ""
     is_dual_view_kv: bool = False
     num_strata: int = 1
+    launch_contract: KernelLaunchContract | None = None
+
+    def __post_init__(self) -> None:
+        if self.launch_contract is None:
+            wg = max(1, int(self.max_wg_size))
+            object.__setattr__(
+                self,
+                "launch_contract",
+                KernelLaunchContract(
+                    kernel_name=self.kernel_name,
+                    required_block_dim=(wg, 1, 1),
+                    min_smem_bytes=0,
+                    min_ptr_align_bytes=16,
+                ),
+            )
     split_stage: int = 0
     row_reduce_xor_masks: tuple[int, ...] = ()
     sram_swizzle_bits: int = 0

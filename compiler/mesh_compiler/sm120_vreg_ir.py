@@ -37,6 +37,7 @@ from .codec_micro_ir import (
     lower_codec_expr,
 )
 from .sm120_assembler import AssembledCubin, KernelParam, SasserProgram
+from .vreg_verifier import KernelLaunchContract, verify_vreg_program
 from .sm120_isa import (
     PT,
     RZ,
@@ -812,6 +813,7 @@ class VRegProgram:
     user_smem_bytes: int = 0
     required_block_dim: tuple[int, int, int] | None = (VREG_THREADS_PER_CTA, 1, 1)
     max_regs: int = _SM120_MAX_USABLE_GPRS
+    launch_contract: KernelLaunchContract | None = None
     _insns: list[VRegInsn] = field(default_factory=list)
     _labels: dict[str, int] = field(default_factory=dict)
     _vregs: list[VReg] = field(default_factory=list)
@@ -2106,7 +2108,8 @@ class VRegProgram:
     def lower(
         self, *, max_regs: int | None = None
     ) -> tuple[SasserProgram, AllocationReport]:
-        """Allocate physical registers and lower into a ready-to-assemble SasserProgram."""
+        """Verify CFG/alignment/BSSY, allocate physical registers, and lower to SasserProgram."""
+        verify_vreg_program(self)
         cap = self.max_regs if max_regs is None else max_regs
         report = allocate_registers(self, max_regs=cap)
         self.last_allocation = report
@@ -2116,6 +2119,7 @@ class VRegProgram:
             params=list(self.params),
             user_smem_bytes=self.user_smem_bytes,
             required_block_dim=self.required_block_dim,
+            launch_contract=self.launch_contract,
         )
 
         # Reconstruct labels at exact instruction positions

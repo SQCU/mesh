@@ -309,6 +309,11 @@ class Sm120KernelCache:
             raise ValueError(
                 f"Kernel {assembled.name!r} requires block={assembled.required_block_dim}, got {block}"
             )
+        if assembled.launch_contract is not None:
+            assembled.launch_contract.validate_launch(
+                block_dim=block,
+                smem_bytes=int(smem_bytes),
+            )
         # Keep the target device context current across lookup, stream query, AND launch!
         with torch.cuda.device(device_index):
             loaded = self.get_or_load(assembled, device_index)

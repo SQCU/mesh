@@ -823,13 +823,19 @@ def lower_flow_schedule_to_sm120_graph_ops(
     else:
         eff_arena_plan = arena_plan
         existing_ids = {s.slab_id for s in eff_arena_plan.slab_slots}
-        covered_lts = [lt for lt in slab_lifetimes if lt.slab_id in existing_ids]
-        is_safe, _errs = verify_wave_slab_safety(
+        missing_ids = [lt.slab_id for lt in slab_lifetimes if lt.slab_id not in existing_ids]
+        if missing_ids:
+            raise RuntimeError(
+                f"Wave slab safety check failed: arena_plan missing slabs {missing_ids}"
+            )
+        is_safe, errs = verify_wave_slab_safety(
             eff_arena_plan,
             (),
-            covered_lts,
+            slab_lifetimes,
             retire_guard_waves=1,
         )
+        if not is_safe:
+            raise RuntimeError(f"Wave slab safety check failed: {'; '.join(errs)}")
 
     slab_idx_by_id: dict[str, int] = {
         s.slab_id: int(s.physical_slab_idx) for s in eff_arena_plan.slab_slots

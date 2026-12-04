@@ -2920,6 +2920,28 @@ def pass_schedule_fabric_tile_transfers(
         concurrent_collectives=len({e.hop_parent_id or e.edge_id for e in remote_edges}),
     )
     verify_fabric_tile_schedule(sched)
+    # Also verify strict linear token creation/consumption balance (no leaks or double-awaits)
+    lin_ops: list[CollectiveOp] = []
+    for fop in sched.ops:
+        ft = fop.token
+        lin_ops.append(
+            CollectiveOp(
+                "publish_tile" if fop.kind == "tile_publish" else "await_collective",
+                CollectiveStageToken(
+                    token_id=ft.token_id,
+                    group_name=fop.edge.hop_parent_id or fop.edge.edge_id,
+                    tile_id=ft.chunk_id,
+                    slot_id=ft.slot_id,
+                    wire_codec=fop.edge.wire_codec,
+                    alg_class=ALG_C0_COMM,
+                    red_op=RED_SUM_F32,
+                    wire_bytes=ft.wire_bytes,
+                    interval_lo=ft.row_lo,
+                    interval_hi=ft.row_hi,
+                ),
+            )
+        )
+    verify_linear_collective_tokens(lin_ops)
     return sched
 
 
@@ -5830,6 +5852,7 @@ def pass_schedule_async_collectives(
                 overlapped_with_compute=(len(fsched.ops) > 2),
             )
         )
+    verify_linear_collective_tokens(ops)
     max_chunks = max((nc for _, nc in fsched.chunk_counts), default=1)
     return replace(
         prog,

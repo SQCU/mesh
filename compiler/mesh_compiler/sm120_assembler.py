@@ -26,6 +26,7 @@ from .sm120_isa import (
     insn_nop,
     insn_self_bra,
 )
+from .vreg_verifier import KernelLaunchContract, verify_sasser_hazards
 
 _MAX_CBANK_SIZE = 0x10000
 _MAX_SM120_REGS = 255
@@ -127,6 +128,7 @@ class AssembledCubin:
     exit_offsets: tuple[int, ...]
     listing: tuple[str, ...]
     required_block_dim: tuple[int, int, int] | None = None
+    launch_contract: KernelLaunchContract | None = None
 
 
 class ScoreboardScheduler:
@@ -366,6 +368,7 @@ class SasserProgram:
     params: list[KernelParam]
     user_smem_bytes: int = 0
     required_block_dim: tuple[int, int, int] | None = None
+    launch_contract: KernelLaunchContract | None = None
     _insns: list[EncodedInsn] = field(default_factory=list)
     _labels: dict[str, int] = field(default_factory=dict)
 
@@ -421,9 +424,10 @@ class SasserProgram:
                 "(must end with unconditional EXIT or BRA)"
             )
 
-        # Schedule scoreboard barriers and stalls
+        # Schedule scoreboard barriers and stalls, then statically verify zero RAW/WAW/WAR hazards
         scheduler = ScoreboardScheduler()
         scheduled = scheduler.schedule(list(self._insns), join_indices)
+        verify_sasser_hazards(scheduled, labels=self._labels, name=self.name)
 
         # Resolve relative branch & BSSY displacements (each insn is 16 bytes)
         exit_offsets: list[int] = []
@@ -489,6 +493,13 @@ class SasserProgram:
             exit_offsets=exit_offsets,
         )
 
+        eff_contract = self.launch_contract or KernelLaunchContract(
+            kernel_name=self.name,
+            required_block_dim=self.required_block_dim,
+            min_smem_bytes=0,
+            min_ptr_align_bytes=16,
+        )
+
         return AssembledCubin(
             name=self.name,
             cubin=cubin,
@@ -501,6 +512,7 @@ class SasserProgram:
             exit_offsets=tuple(exit_offsets),
             listing=tuple(listing),
             required_block_dim=self.required_block_dim,
+            launch_contract=eff_contract,
         )
 
 
