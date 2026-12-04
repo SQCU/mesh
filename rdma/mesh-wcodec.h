@@ -5645,7 +5645,8 @@ inline void mg_wcodec_pub_arrive(
   if (tid == 0u) {
     const uint n_strips = pub_cfg[0];
     const uint arrivals = pub_cfg[1];
-    const uint s_idx = (n_strips > 1u) ? strip_idx : 0u;
+    const uint rows_per_strip = max(1u, pub_cfg[3]);
+    const uint s_idx = (n_strips > 1u) ? (strip_idx / rows_per_strip) : 0u;
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, static_cast<thread_scope>(3));
     if (atomic_fetch_add_explicit(pub_done + s_idx, 1u, memory_order_relaxed) == arrivals - 1u) {
       atomic_store_explicit(pub_done + s_idx, 0u, memory_order_relaxed);
@@ -5662,7 +5663,10 @@ inline void mg_wcodec_pub_arrive(
 }
 
 inline int8_t mg_lut_reg_lookup(uint idx, uint w0, uint w1, uint w2, uint w3, const threadgroup int8_t* sm_lut) {
-  (void)w0; (void)w1; (void)w2; (void)w3;
+  (void)w1; (void)w2; (void)w3;
+  if (FC_LUT_BITS <= 2u) {
+    return int8_t((w0 >> ((idx & 3u) << 3u)) & 0xFFu);
+  }
   const uint mask = (FC_LUT_BITS <= 6u) ? ((1u << FC_LUT_BITS) - 1u) : 63u;
   return sm_lut[idx & mask];
 }
@@ -6082,8 +6086,9 @@ void mg_wcodec_stream_lut_i8_nax_16_ks2(
   sm_lut[tid] = (tid < lut_n) ? w_lut[tid] : int8_t(0);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+  const uint lw0 = (FC_LUT_BITS <= 2u) ? reinterpret_cast<const device uint*>(w_lut)[0] : 0u;
   auto lut_lookup = [&](uint idx) -> int8_t {
-    return mg_lut_reg_lookup(idx, 0u, 0u, 0u, 0u, sm_lut);
+    return mg_lut_reg_lookup(idx, lw0, 0u, 0u, 0u, sm_lut);
   };
 
   const int s_rows = int(M - row_tg);

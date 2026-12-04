@@ -8433,12 +8433,13 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                     c.active_db_seq = ep;
                     const bool write_send = (zc_page == MESH_PAGE_NONE);
                     if (write_send) send_buf = crossing_send_buf(g, c, g_slot, send_off);
-                    const bool use_strips = (c.strip_count > 1u && c.strip_count == grid_x);
+                    const bool use_strips = (c.strip_count > 1u && (grid_x % c.strip_count) == 0u);
                     const uint32_t n_strips = use_strips ? c.strip_count : 1u;
+                    const uint32_t rows_per_strip = use_strips ? (grid_x / c.strip_count) : 1u;
                     pub_cfg_words[0] = n_strips;
-                    pub_cfg_words[1] = use_strips ? grid_y : (grid_x * grid_y);
+                    pub_cfg_words[1] = use_strips ? (rows_per_strip * grid_y) : (grid_x * grid_y);
                     pub_cfg_words[2] = write_send ? 1u : 0u;
-                    pub_cfg_words[3] = 0x8000u;
+                    pub_cfg_words[3] = rows_per_strip;
                     uint32_t cur_w = 4u + n_strips * 2u;
                     for (uint32_t s = 0; s < n_strips; ++s) {
                       DirectPushBatch dbatch = use_strips
@@ -14081,24 +14082,30 @@ int mesh_graph_compile(mesh_graph_t *g) {
         std::unordered_set<uint32_t> pinned_set(g->static_pinned_pages.begin(), g->static_pinned_pages.end());
         const uint32_t me = static_cast<uint32_t>(g->rank);
         const uint32_t nr = static_cast<uint32_t>(g->world_size);
+        const uint32_t max_ring_pushes = std::max<uint32_t>(1u, g->gpu_ring_slots / 4u);
+        uint32_t total_ring_pushes = 0u;
         for (size_t ci = 0; ci < g->crossings.size(); ++ci) {
           auto &c = g->crossings[ci];
           const bool zc_ok = (!c_needs_tx_slab[ci] && !c_zc_tx_conflict[ci] && c_zc_tx_page[ci] != MESH_PAGE_NONE && g->page_table_owns_mesh0);
           const bool slab_ok = (c_needs_tx_slab[ci] && c.src_base_page != MESH_PAGE_NONE);
           const bool is_hier_phase = (nr > 2u && c.peer_mask != 0u && static_cast<uint32_t>(__builtin_popcount(c.peer_mask)) < (nr - 1u));
           // Detect whether a StreamLutCode / ATOM_ZERO WCODEC_LINEAR_PUBLISH op targets this crossing
-          // so we can build per-row-strip streaming static descriptors matching its exact grid_x!
+          // and pick super-strip count <= 4 bounded by gpu_ring_slots / 4 across the entire graph!
           uint32_t desired_strips = 0u;
           for (const auto &op : g->ops) {
             if (op.kind == MG_OP_WCODEC_LINEAR_PUBLISH && op.u[7] == ci) {
               const MgCodecDesc cd = mg_codec_desc_decode(op.u[3], op.u[6]);
               if (cd.atom == MG_ATOM_ZERO || cd.atom == MG_ATOM_STREAM_LUT_I8) {
                 const uint32_t op_m = op.u[0];
-                const uint32_t tsz_op = (op_m <= 64u && op.u[2] >= 256u) ? 32u : 64u;
+                const uint32_t tsz_op = (op_m <= 16u && op.u[2] >= 128u) ? 16u : ((op_m <= 64u && op.u[2] >= 256u) ? 32u : 64u);
                 const uint32_t gx = (op_m + tsz_op - 1u) / tsz_op;
-                if (gx >= 2u && gx <= CrossingSlot::kMaxRowStrips &&
-                    (c.pages_per_frame % gx) == 0u && ((c.pages_per_frame / gx) % 8u) == 0u) {
-                  desired_strips = gx;
+                for (uint32_t cand : {4u, 2u}) {
+                  if (cand <= gx && (gx % cand) == 0u &&
+                      (c.pages_per_frame % cand) == 0u && ((c.pages_per_frame / cand) % 8u) == 0u &&
+                      (total_ring_pushes + cand) <= max_ring_pushes) {
+                    desired_strips = cand;
+                    break;
+                  }
                 }
               }
             }
@@ -14225,6 +14232,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
             }
           }
           c.direct_gpu_ring = all_ok;
+          if (all_ok) total_ring_pushes += (c.strip_count > 1u ? c.strip_count : 1u);
         }
       }
     }
