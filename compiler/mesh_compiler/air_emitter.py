@@ -8038,10 +8038,11 @@ l2_nx:
   %c2_n = add nuw i32 %c2, {n_thr}
   %more2 = icmp ult i32 %c2_n, {K}
   br i1 %more2, label %l2, label %done"""
+            entry_alloca = reg_decl
             it1_phi = "  %it1 = phi i64 [ 0, %main_start ], [ %it1_n, %l1_nx ]\n" if use_reg_cache else ""
             it1_inc = "  %it1_n = add nuw i64 %it1, 1\n" if use_reg_cache else ""
             body_ir = f"""main_start:
-{reg_decl}  %base_out = mul nuw nsw i64 %row64, {K}
+  %base_out = mul nuw nsw i64 %row64, {K}
   br label %l1
 l1:
   %c1 = phi i32 [ {tid_v}, %main_start ], [ %c1_n, %l1_nx ]
@@ -8167,6 +8168,7 @@ l2_nx:
   %more2 = icmp ult i32 %j2_n, {k_q}
   br i1 %more2, label %l2, label %done"""
             reg_lo_decl = f"  %rcache_lo = alloca [{per_thr_lo} x float], align 4\n" if use_reg_cache_lo else ""
+            entry_alloca = reg_lo_decl
             it1_lo_phi = "  %it1 = phi i64 [ 0, %l1_pre ], [ %it1_n, %l1_nx ]\n" if use_reg_cache_lo else ""
             it1_lo_st = (
                 f"  %rc_p1 = getelementptr inbounds [{per_thr_lo} x float], [{per_thr_lo} x float]* %rcache_lo, i64 0, i64 %it1\n"
@@ -8176,7 +8178,7 @@ l2_nx:
             )
             it1_lo_inc = "  %it1_n = add nuw i64 %it1, 1\n" if use_reg_cache_lo else ""
             body_ir = f"""main_start:
-{reg_lo_decl}  %base_hi = mul nuw nsw i64 %row64, {k_bf16}
+  %base_hi = mul nuw nsw i64 %row64, {k_bf16}
   %base_lo = mul nuw nsw i64 %row64, {lo_stride}
   br label %l0
 l0:
@@ -8233,7 +8235,7 @@ l2_pre:
         ir = f"""
 {sm_decl}define void @{name}({params_s}) local_unnamed_addr #0 {{
 entry:
-  %oob = icmp uge i32 %group, {rows}
+{entry_alloca}  %oob = icmp uge i32 %group, {rows}
   br i1 %oob, label %done, label %body
 body:
   %row64 = zext i32 %group to i64

@@ -66,6 +66,8 @@ _BLOCKED_COMPUTE_OPS: frozenset[str] = frozenset({
     "aten.softmax",
     "aten._log_softmax",
     "aten.log_softmax",
+    "aten.argmax",
+    "aten.multinomial",
     "aten.native_layer_norm",
     "aten.layer_norm",
     "aten.rms_norm",
@@ -470,17 +472,34 @@ def install_numpy_tensor_guard() -> bool:
         return True
 
 
+_THREAD_GUARD_LOCAL = threading.local()
+
+
 def install_eager_pytorch_guard() -> bool:
     """Arm the global EagerPyTorchGuardMode (idempotent; called automatically on `import mesh_compiler`)."""
     global _GUARD_INSTALLED, _GUARD_MODE
     with _GUARD_LOCK:
         if _GUARD_INSTALLED:
+            ensure_thread_eager_guard()
             return False
         mode = EagerPyTorchGuardMode()
         mode.__enter__()
         _GUARD_MODE = mode
+        _THREAD_GUARD_LOCAL.armed = True
+        _THREAD_GUARD_LOCAL.mode = mode
         _GUARD_INSTALLED = True
         return True
+
+
+def ensure_thread_eager_guard() -> bool:
+    """Arm `EagerPyTorchGuardMode` on the current thread (TorchDispatchMode is thread-local)."""
+    if getattr(_THREAD_GUARD_LOCAL, "armed", False):
+        return False
+    mode = EagerPyTorchGuardMode()
+    mode.__enter__()
+    _THREAD_GUARD_LOCAL.armed = True
+    _THREAD_GUARD_LOCAL.mode = mode
+    return True
 
 
 def eager_guard_status() -> dict[str, Any]:

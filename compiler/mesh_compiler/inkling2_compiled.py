@@ -171,11 +171,13 @@ class _CompiledAttention(nn.Module):
         is_local: bool,
         world_size: int = 1,
         attn_replicated: bool = False,
+        use_gpu_tau: bool = True,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.is_local = is_local
         self.world_size = world_size
+        self.use_gpu_tau = bool(use_gpu_tau)
         self.attn_replicated = bool(attn_replicated) or (world_size == 1)
         attn_ws = 1 if self.attn_replicated else world_size
         self.n_q_local = cfg.num_attention_heads // attn_ws
@@ -296,7 +298,7 @@ class _CompiledAttention(nn.Module):
 
         tau_n_floor = 0.0
         tau_alpha = 0.0
-        if not self.is_local and self.cfg.log_scaling_n_floor is not None:
+        if not self.is_local and self.use_gpu_tau and self.cfg.log_scaling_n_floor is not None:
             tau_eff = slot_mapping
             tau_n_floor = float(self.cfg.log_scaling_n_floor)
             tau_alpha = float(self.cfg.log_scaling_alpha)
@@ -357,8 +359,8 @@ class _CompiledAttention(nn.Module):
             out = torch.ops.mesh.all_reduce_sum(out)
         if return_agcache:
             if return_aux:
-                return out, k_out, v_out, k_raw, v_raw, q_out, r_out, sinks, attn_g
-            return out, q_out, r_out, sinks, attn_g
+                return out, k_out, v_out, k_raw, v_raw, q_out, r_out, sinks, gate, attn_g
+            return out, q_out, r_out, sinks, gate, attn_g
         if return_aux:
             return out, k_out, v_out, k_raw, v_raw
         return out
@@ -490,12 +492,15 @@ class _CompiledDecoderLayer(nn.Module):
         world_size: int = 1,
         tail_mxfp8_repack: StorageCodec | None = None,
         attn_replicated: bool = False,
+        use_gpu_tau: bool = True,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
         self.is_local = layer_id in set(cfg.local_layer_ids)
         self.is_loop_core = is_loop_core
-        self.attn = _CompiledAttention(cfg, self.is_local, world_size=world_size, attn_replicated=attn_replicated)
+        self.attn = _CompiledAttention(
+            cfg, self.is_local, world_size=world_size, attn_replicated=attn_replicated, use_gpu_tau=use_gpu_tau
+        )
         num_in = 1 if self.is_local else 3
         self.attn_norm_weight = nn.Parameter(
             torch.ones(num_in, cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
@@ -545,11 +550,13 @@ class Inkling2CompiledStep(nn.Module):
         verify_in_cb: bool = False,
         lm_head_bs_dims: tuple[int, int, int] | None = None,
         swa_split_kv: bool = False,
+        use_gpu_tau: bool = True,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.world_size = world_size
         self.rank = rank
+        self.use_gpu_tau = bool(use_gpu_tau)
         self.last_token_only = last_token_only
         self.tail_mxfp8_repack = tail_mxfp8_repack
         self.tap_visits = tuple(int(v) for v in tap_visits)
@@ -593,7 +600,7 @@ class Inkling2CompiledStep(nn.Module):
         self.layers = nn.ModuleList(
             _CompiledDecoderLayer(
                 cfg, i, i in core, world_size=world_size, tail_mxfp8_repack=tail_mxfp8_repack,
-                attn_replicated=self.layer_1push[i],
+                attn_replicated=self.layer_1push[i], use_gpu_tau=self.use_gpu_tau,
             )
             for i in range(cfg.num_hidden_layers)
         )
@@ -743,6 +750,7 @@ class Inkling2CompiledStep(nn.Module):
         ag_qs: list[torch.Tensor] = []
         ag_rs: list[torch.Tensor] = []
         ag_sinks: list[torch.Tensor] = []
+        ag_gates: list[torch.Tensor] = []
         ag_attn_gs: list[torch.Tensor] = []
 
         for visit_idx, (lid, pass_idx) in enumerate(self.cfg.visits):
@@ -844,7 +852,7 @@ class Inkling2CompiledStep(nn.Module):
             )
             if need_agcache:
                 if need_attn_aux:
-                    attn_raw, k_out_v, v_out_v, k_raw_v, v_raw_v, q_out_v, r_out_v, sinks_v, attn_g_v = attn_res_v
+                    attn_raw, k_out_v, v_out_v, k_raw_v, v_raw_v, q_out_v, r_out_v, sinks_v, gate_v, attn_g_v = attn_res_v
                     if visit_idx == self.kv_share_visit:
                         kv_share_k = k_out_v
                         kv_share_v = v_out_v
@@ -853,11 +861,12 @@ class Inkling2CompiledStep(nn.Module):
                         v_sconv_ins.append(v_raw_v)
                         attn_sconv_ins.append(attn_raw)
                 else:
-                    attn_raw, q_out_v, r_out_v, sinks_v, attn_g_v = attn_res_v
+                    attn_raw, q_out_v, r_out_v, sinks_v, gate_v, attn_g_v = attn_res_v
                 if self.return_agcache_qrs:
                     ag_qs.append(q_out_v)
                     ag_rs.append(r_out_v)
                     ag_sinks.append(sinks_v)
+                    ag_gates.append(gate_v)
                 if self.return_attn_g:
                     ag_attn_gs.append(attn_g_v)
             elif need_attn_aux:
@@ -981,6 +990,7 @@ class Inkling2CompiledStep(nn.Module):
             outs.append(torch.cat(ag_qs, dim=0))
             outs.append(torch.cat(ag_rs, dim=0))
             outs.append(torch.cat(ag_sinks, dim=0))
+            outs.append(torch.cat(ag_gates, dim=0))
         if self.return_attn_g:
             outs.append(torch.cat(ag_attn_gs, dim=0))
         return tuple(outs)
@@ -1939,6 +1949,7 @@ def compile_inkling2_buckets(
     attn_replicated: bool | str | list[bool] | tuple[bool, ...] = False,
     weight_stream_source: int | None = None,
     verify_in_cb: bool = True,
+    use_gpu_tau: bool = True,
 ) -> dict[str, Any]:
     """Build & compile zero-copy-shared Metal 4 buckets (`decode`, `prefill`, optional `verify`)."""
     from .push_mode_solver import HardwareProfile, inkling2_attn_specs, solve_bucket_push_plan
@@ -2130,6 +2141,7 @@ def compile_inkling2_buckets(
                 attn_replicated=layer_1push,
                 lm_head_bs_dims=lm_head_bs_dims,
                 swa_split_kv=swa_split_kv,
+                use_gpu_tau=use_gpu_tau,
             ).eval()
         loaded = 0
     else:
@@ -2145,6 +2157,7 @@ def compile_inkling2_buckets(
             attn_replicated=layer_1push,
             lm_head_bs_dims=lm_head_bs_dims,
             swa_split_kv=swa_split_kv,
+            use_gpu_tau=use_gpu_tau,
         ).eval()
         loaded = 0
         if ws_client is not None:
@@ -2374,6 +2387,7 @@ def compile_inkling2_buckets(
                 verify_in_cb=use_verify_in_cb,
                 lm_head_bs_dims=lm_head_bs_dims,
                 swa_split_kv=swa_split_kv,
+                use_gpu_tau=use_gpu_tau,
             ).eval()
         first_ver_cg: CompiledFXMetal | None = None
         # Compile largest verify bucket FIRST so all smaller verify buckets share ONE MG_BUF_PAGETABLE!
@@ -2604,7 +2618,7 @@ def compile_inkling2_buckets(
         "sconv_commit_buckets": sconv_commit_buckets,
         "page_table_owner": page_table_owner,
         "verify_in_cb": use_verify_in_cb,
-        "gpu_tau": True,
+        "gpu_tau": bool(use_gpu_tau),
         "batch_decode_buckets": batch_decode_buckets,
         "batch_decode_family": batch_decode_family,
         "batch_sizes": eff_batch_sizes,
@@ -2712,6 +2726,7 @@ def compile_inkling2_probe_step(
             attn_replicated=layer_1push,
             lm_head_bs_dims=lm_head_bs_dims,
             swa_split_kv=swa_split_kv,
+            use_gpu_tau=False,
         ).eval()
 
     base_meta = (
@@ -2782,6 +2797,37 @@ def compute_tau(cfg: Inkling2CompiledConfig, positions: list[int]) -> torch.Tens
     return torch.tensor(vals, dtype=torch.float32)
 
 
+def _local_slots_for_positions(bundle: dict[str, Any], positions: list[int]) -> list[int]:
+    ps = int(bundle.get("page_size", 16))
+    mlp = int(bundle.get("max_local_pages", 0))
+    if mlp > 0:
+        cap = mlp * ps
+        return [int(p) % cap for p in positions]
+    return [int(p) for p in positions]
+
+
+def _max_safe_local_step(bundle: dict[str, Any]) -> int | None:
+    cg_dec = bundle.get("decode")
+    has_local = bool(bundle.get("swa_split_kv", False)) or (
+        cg_dec is not None and "local_slot_mapping" in getattr(cg_dec, "_state_meta", {})
+    )
+    if not has_local:
+        return None
+    ps = int(bundle.get("page_size", 16))
+    mlp = int(bundle.get("max_local_pages", 0))
+    cfg = bundle["config"]
+    win = int(getattr(cfg, "sliding_window_size", None) or getattr(cfg, "sliding_window", 0) or 0)
+    if mlp > 0 and win > 0:
+        local_cap = mlp * ps
+        if local_cap < win:
+            raise ValueError(
+                f"Split-KV local ring capacity ({local_cap} = {mlp}*{ps}) "
+                f"is smaller than sliding_window_size ({win})"
+            )
+        return max(1, local_cap - win)
+    return None
+
+
 def run_inkling2_step(
     bundle: dict[str, Any],
     token_ids: list[int],
@@ -2793,6 +2839,7 @@ def run_inkling2_step(
     prefill_family: CompiledShapeFamily | None = bundle.get("prefill_family")
     cg_dec: CompiledFXMetal = bundle["decode"]
     p_chunk = int(bundle.get("prefill_chunk", 1))
+    max_safe = _max_safe_local_step(bundle)
     pos = int(start_pos)
     idx = 0
     total_ms = 0.0
@@ -2801,13 +2848,18 @@ def run_inkling2_step(
     gpu_tau = bool(bundle.get("gpu_tau", False))
     while idx < len(token_ids):
         rem = len(token_ids) - idx
-        if prefill_family is not None and rem > 1:
-            step_len = min(rem, prefill_family.max_size)
+        fam_cap = min(prefill_family.max_size, max_safe) if (prefill_family is not None and max_safe is not None) else (prefill_family.max_size if prefill_family is not None else 1)
+        if prefill_family is not None and rem > 1 and fam_cap > 1:
+            step_len = min(rem, fam_cap)
             cg_p = prefill_family.for_size(step_len)
             chunk = token_ids[idx : idx + step_len]
             positions = list(range(pos, pos + step_len))
             cg_p.state_view("tok").copy_(torch.tensor(chunk, dtype=torch.int32))
             cg_p.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
+            if "local_slot_mapping" in cg_p._state_meta:
+                cg_p.state_view("local_slot_mapping").copy_(
+                    torch.tensor(_local_slots_for_positions(bundle, positions), dtype=torch.int64)
+                )
             cg_p.state_view("seq_lens").fill_(pos + step_len)
             if not gpu_tau and "tau" in cg_p._state_meta:
                 cg_p.state_view("tau").copy_(compute_tau(cfg, positions))
@@ -2817,11 +2869,15 @@ def run_inkling2_step(
             last_logits = ov0 if ov0.dtype == torch.int32 else ov0[0, : cfg.vocab_size]
             pos += step_len
             idx += step_len
-        elif cg_pre is not None and p_chunk > 1 and rem >= p_chunk:
+        elif cg_pre is not None and p_chunk > 1 and rem >= p_chunk and (max_safe is None or p_chunk <= max_safe):
             chunk = token_ids[idx : idx + p_chunk]
             positions = list(range(pos, pos + p_chunk))
             cg_pre.state_view("tok").copy_(torch.tensor(chunk, dtype=torch.int32))
             cg_pre.state_view("slot_mapping").copy_(torch.tensor(positions, dtype=torch.int64))
+            if "local_slot_mapping" in cg_pre._state_meta:
+                cg_pre.state_view("local_slot_mapping").copy_(
+                    torch.tensor(_local_slots_for_positions(bundle, positions), dtype=torch.int64)
+                )
             cg_pre.state_view("seq_lens").fill_(pos + p_chunk)
             if not gpu_tau and "tau" in cg_pre._state_meta:
                 cg_pre.state_view("tau").copy_(compute_tau(cfg, positions))
@@ -2835,6 +2891,8 @@ def run_inkling2_step(
             tok_i = int(token_ids[idx])
             cg_dec.state_view("tok").fill_(tok_i)
             cg_dec.state_view("slot_mapping").fill_(pos)
+            if "local_slot_mapping" in cg_dec._state_meta:
+                cg_dec.state_view("local_slot_mapping").fill_(_local_slots_for_positions(bundle, [pos])[0])
             cg_dec.state_view("seq_lens").fill_(pos + 1)
             if not gpu_tau and "tau" in cg_dec._state_meta:
                 cg_dec.state_view("tau").copy_(compute_tau(cfg, [pos]))
@@ -3326,22 +3384,31 @@ if __name__ == "__main__":
     t_compile = time.perf_counter() - t0
     print(f"[rank {args.rank}/{args.world_size}] compiled in {t_compile:.2f}s (stats={bundle['decode'].stats})", flush=True)
 
-    prompt_ids = tok.encode(args.prompt)
-    reset_inkling2_state(bundle)
-    lg0, ms_pre = run_inkling2_step(bundle, prompt_ids, start_pos=0)
-    gen_ids = [int(lg0.argmax().item())]
-    pos = len(prompt_ids)
-    times = []
-    for _ in range(max(0, args.max_tokens - 1)):
-        lg, ms = run_inkling2_step(bundle, [gen_ids[-1]], start_pos=pos)
-        times.append(ms)
-        gen_ids.append(int(lg.argmax().item()))
-        pos += 1
-    med_ms = sorted(times)[len(times) // 2] if times else 0.0
-    if args.rank == 0:
-        print(f"[rank 0] prefill({len(prompt_ids)} toks)={ms_pre:.2f} ms, decode_median={med_ms:.2f} ms/tok ({1000.0 / max(med_ms, 1e-6):.2f} tok/s)", flush=True)
-        print(f"[rank 0] text={tok.decode(gen_ids)!r}", flush=True)
-    if bundle.get("prefill") is not None:
-        bundle["prefill"].close()
-    bundle["decode"].close()
+    from .agcache_compiled import CompiledLogitsStatsSampler
+
+    cli_sampler = CompiledLogitsStatsSampler(
+        vocab_size=int(bundle["config"].vocab_size),
+        comm_prefix="inkling2_cli_sampler",
+    )
+    try:
+        prompt_ids = tok.encode(args.prompt)
+        reset_inkling2_state(bundle)
+        lg0, ms_pre = run_inkling2_step(bundle, prompt_ids, start_pos=0)
+        gen_ids = [int(cli_sampler.sample_one(lg0, 0.0)[0])]
+        pos = len(prompt_ids)
+        times = []
+        for _ in range(max(0, args.max_tokens - 1)):
+            lg, ms = run_inkling2_step(bundle, [gen_ids[-1]], start_pos=pos)
+            times.append(ms)
+            gen_ids.append(int(cli_sampler.sample_one(lg, 0.0)[0]))
+            pos += 1
+        med_ms = sorted(times)[len(times) // 2] if times else 0.0
+        if args.rank == 0:
+            print(f"[rank 0] prefill({len(prompt_ids)} toks)={ms_pre:.2f} ms, decode_median={med_ms:.2f} ms/tok ({1000.0 / max(med_ms, 1e-6):.2f} tok/s)", flush=True)
+            print(f"[rank 0] text={tok.decode(gen_ids)!r}", flush=True)
+    finally:
+        cli_sampler.close()
+        if bundle.get("prefill") is not None:
+            bundle["prefill"].close()
+        bundle["decode"].close()
 

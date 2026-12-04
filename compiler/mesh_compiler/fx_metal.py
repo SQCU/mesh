@@ -119,6 +119,9 @@ from .numerics_ir import (
     MG_OP_INKLING2_SPLIT_ATTN_BWD_Q,
     MG_OP_INKLING2_SPLIT_ATTN_BWD_KV,
     MG_OP_VOCAB_BOLTZMANN_SAMPLE,
+    MG_OP_LOGITS_STATS_SAMPLE,
+    MG_OP_PAGED_TOPP_AGCACHE,
+    MG_OP_GRAPH_SINKHORN_COMPARE,
     MG_OP_GATE_UP_ACT,
     MG_OP_HEAD_NORM_ROPE,
     MG_OP_INKLING2_QKVR_PREP,
@@ -2311,6 +2314,161 @@ def _(grad_e, embed_w, cur_ids, edit_mask, allowed_vocab, final_h, unembed_w, ls
         torch.empty((t_len,), dtype=torch.float32, device=final_h.device),
         torch.empty((t_len,), dtype=torch.float32, device=final_h.device),
     )
+
+
+@torch.library.custom_op("mesh::logits_stats_sample", mutates_args=())
+def _mesh_logits_stats_sample(
+    logits: torch.Tensor,
+    temps: torch.Tensor,
+    target_ids: torch.Tensor,
+    seeds: torch.Tensor,
+    vocab_size: int,
+    top_k: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::logits_stats_sample is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_logits_stats_sample.register_fake
+def _(logits, temps, target_ids, seeds, vocab_size, top_k=0):
+    b_len = int(logits.shape[0])
+    k_eff = max(1, int(top_k))
+    return (
+        torch.empty((b_len,), dtype=torch.int32, device=logits.device),
+        torch.empty((b_len, 4), dtype=torch.float32, device=logits.device),
+        torch.empty((b_len, k_eff), dtype=torch.int32, device=logits.device),
+        torch.empty((b_len, k_eff), dtype=torch.float32, device=logits.device),
+    )
+
+
+@torch.library.custom_op("mesh::paged_topp_agcache_pass1", mutates_args=())
+def _mesh_paged_topp_agcache_pass1(
+    q_in: torch.Tensor,
+    r_in: torch.Tensor,
+    s_in: torch.Tensor,
+    kv_pool_v: torch.Tensor,
+    page_codecs: torch.Tensor,
+    page_offsets: torch.Tensor,
+    block_table: torch.Tensor,
+    rel_proj: torch.Tensor,
+    q_positions: torch.Tensor,
+    rt_cfg: Optional[torch.Tensor],
+    n_kv_heads: int,
+    page_size: int,
+    k_start: int,
+    n_vis: int,
+    prefix_len: int,
+    sliding_window: int,
+    flags: int,
+    scale: float,
+    top_p: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::paged_topp_agcache_pass1 is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_paged_topp_agcache_pass1.register_fake
+def _(
+    q_in, r_in, s_in, kv_pool_v, page_codecs, page_offsets, block_table, rel_proj, q_positions,
+    rt_cfg, n_kv_heads, page_size, k_start, n_vis, prefix_len, sliding_window, flags, scale, top_p,
+):
+    q_len, h_q = int(q_in.shape[0]), int(q_in.shape[1])
+    return (
+        torch.empty((q_len, h_q, 4), dtype=torch.float32, device=q_in.device),
+        torch.empty((q_len, h_q), dtype=torch.float32, device=q_in.device),
+        torch.empty((q_len, h_q), dtype=torch.int32, device=q_in.device),
+        torch.empty((q_len, h_q, int(n_vis)), dtype=torch.float32, device=q_in.device),
+    )
+
+
+@torch.library.custom_op("mesh::paged_topp_agcache_pass2", mutates_args=())
+def _mesh_paged_topp_agcache_pass2(
+    ag_probs: torch.Tensor,
+    ag_tau: torch.Tensor,
+    ag_row_ptr: torch.Tensor,
+    gate_in: torch.Tensor,
+    kv_pool_v: torch.Tensor,
+    page_codecs: torch.Tensor,
+    page_offsets: torch.Tensor,
+    block_table: torch.Tensor,
+    rt_cfg: Optional[torch.Tensor],
+    n_kv_heads: int,
+    page_size: int,
+    k_start: int,
+    prefix_len: int,
+    flags: int,
+    e_cap: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::paged_topp_agcache_pass2 is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_paged_topp_agcache_pass2.register_fake
+def _(
+    ag_probs, ag_tau, ag_row_ptr, gate_in, kv_pool_v, page_codecs, page_offsets, block_table,
+    rt_cfg, n_kv_heads, page_size, k_start, prefix_len, flags, e_cap,
+):
+    q_len, h_q, d_dim = int(gate_in.shape[0]), int(gate_in.shape[1]), int(gate_in.shape[2])
+    ec = max(1, int(e_cap))
+    return (
+        torch.empty((ec,), dtype=torch.int32, device=gate_in.device),
+        torch.empty((ec,), dtype=torch.float32, device=gate_in.device),
+        torch.empty((q_len, h_q, 5, d_dim), dtype=torch.float16, device=gate_in.device),
+        torch.empty((q_len, h_q, 4), dtype=torch.float32, device=gate_in.device),
+    )
+
+
+@torch.library.custom_op("mesh::graph_sinkhorn_compare", mutates_args=())
+def _mesh_graph_sinkhorn_compare(
+    feat_a: torch.Tensor,
+    mass_a: torch.Tensor,
+    feat_b: torch.Tensor,
+    mass_b: torch.Tensor,
+    n_iters: int = 200,
+    eps_scale: float = 0.05,
+    min_eps: float = 1e-4,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::graph_sinkhorn_compare is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_graph_sinkhorn_compare.register_fake
+def _(feat_a, mass_a, feat_b, mass_b, n_iters=200, eps_scale=0.05, min_eps=1e-4):
+    c_ch, n_a = int(feat_a.shape[0]), int(feat_a.shape[1])
+    n_b = int(feat_b.shape[1])
+    return (
+        torch.empty((c_ch, 8), dtype=torch.float32, device=feat_a.device),
+        torch.empty((c_ch, n_a), dtype=torch.float32, device=feat_a.device),
+        torch.empty((c_ch, n_b), dtype=torch.float32, device=feat_a.device),
+    )
+
+
+@torch.library.custom_op("mesh::graph_wl_prop", mutates_args=())
+def _mesh_graph_wl_prop(
+    cur_q: torch.Tensor,
+    cur_k: torch.Tensor,
+    row_ptr: torch.Tensor,
+    key_idx: torch.Tensor,
+    edge_mass: torch.Tensor,
+    k_lo: int,
+    k_hi: int,
+    alpha: float = 0.5,
+) -> torch.Tensor:
+    raise RuntimeError("mesh::graph_wl_prop is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_graph_wl_prop.register_fake
+def _(cur_q, cur_k, row_ptr, key_idx, edge_mass, k_lo, k_hi, alpha=0.5):
+    return torch.empty(cur_q.shape, dtype=torch.float32, device=cur_q.device)
+
+
+@torch.library.custom_op("mesh::tensor_parity_check", mutates_args=())
+def _mesh_tensor_parity_check(
+    a: torch.Tensor,
+    b: torch.Tensor,
+) -> torch.Tensor:
+    raise RuntimeError("mesh::tensor_parity_check is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_tensor_parity_check.register_fake
+def _(a, b):
+    return torch.empty((4,), dtype=torch.float32, device=a.device)
 
 
 # ---- Factorized Speculative Draft & Weight-Grad Custom Ops (AOT-only, zero eager PyTorch!) ----
@@ -5936,6 +6094,229 @@ def _lower_fx_to_ir_internal(
             ))
             continue
 
+        if _is_op(node, "mesh::logits_stats_sample"):
+            (lg_n, tp_n, tg_n, sd_n, v_sz) = node.args[:5]
+            top_k_i = int(node.args[5]) if len(node.args) > 5 else int(node.kwargs.get("top_k", 0))
+            lg_sh, lg_dt = _node_shape_dtype(lg_n)
+            B_i, V_stride = int(lg_sh[0]), int(lg_sh[1])
+            v_sz_i = int(v_sz)
+            if v_sz_i <= 0 or v_sz_i > V_stride:
+                raise ValueError(f"mesh::logits_stats_sample vocab_size ({v_sz_i}) must satisfy 0 < vocab_size <= V_stride ({V_stride})")
+            if top_k_i < 0 or top_k_i > min(64, v_sz_i):
+                raise ValueError(f"mesh::logits_stats_sample top_k ({top_k_i}) must be in [0, min(64, {v_sz_i})]")
+            mg_dt = MG_DTYPE_F32 if lg_dt == MG_DTYPE_F32 else MG_DTYPE_BF16
+            outs_g = [None, None, None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 4:
+                        outs_g[gi] = uu
+            k_eff = max(1, top_k_i)
+            def_specs = [
+                ((B_i,), MG_DTYPE_I32, 4),
+                ((B_i, 4), MG_DTYPE_F32, 4),
+                ((B_i, k_eff), MG_DTYPE_I32, 4),
+                ((B_i, k_eff), MG_DTYPE_F32, 4),
+            ]
+            out_names = []
+            for gi in range(4):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_LOGITS_STATS_SAMPLE, mg_dt,
+                inputs=[resolve(lg_n), resolve(tp_n), resolve(tg_n), resolve(sd_n)],
+                outputs=out_names,
+                u=[B_i, int(v_sz), V_stride, top_k_i, 0, 0, 0, 0],
+                f=[0.0, 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::paged_topp_agcache_pass1"):
+            (q_n, r_n, s_n, pool_n, pc_n, po_n, bt_n, rp_n, qp_n, rt_n,
+             h_kv, p_sz, k_st, n_vis, pref_l, sw, flg, sc, tp) = node.args[:19]
+            q_sh = _node_shape_dtype(q_n)[0]
+            r_sh = _node_shape_dtype(r_n)[0]
+            rp_sh = _node_shape_dtype(rp_n)[0]
+            Q_i, H_q, D_i = int(q_sh[0]), int(q_sh[1]), int(q_sh[2])
+            d_rel_i = int(r_sh[2])
+            rel_ext_i = int(rp_sh[1])
+            outs_g = [None, None, None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 4:
+                        outs_g[gi] = uu
+            def_specs = [
+                ((Q_i, H_q, 4), MG_DTYPE_F32, 4),
+                ((Q_i, H_q), MG_DTYPE_F32, 4),
+                ((Q_i, H_q), MG_DTYPE_I32, 4),
+                ((Q_i, H_q, int(n_vis)), MG_DTYPE_F32, 4),
+            ]
+            out_names = []
+            for gi in range(4):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            u0 = (Q_i & 0xFFFF) | ((H_q & 0xFFFF) << 16)
+            u1 = (int(h_kv) & 0xFFFF) | ((d_rel_i & 0xFFFF) << 16)
+            u2 = (rel_ext_i & 0xFFFF) | ((int(sw) & 0xFFFF) << 16)
+            u7 = (int(flg) & 0xFF) | ((int(p_sz) & 0xFF) << 8)
+            ops.append(IRNode(
+                MG_OP_PAGED_TOPP_AGCACHE, MG_DTYPE_F32,
+                inputs=[
+                    resolve(q_n), resolve(r_n), resolve(s_n),
+                    resolve(pool_n), resolve(pc_n), resolve(po_n),
+                    resolve(bt_n), resolve(rp_n), resolve(qp_n),
+                    resolve_opt(rt_n),
+                ],
+                outputs=out_names,
+                u=[u0, u1, u2, D_i, int(k_st), int(n_vis), int(pref_l), u7],
+                f=[float(sc), float(tp), 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::paged_topp_agcache_pass2"):
+            (pr_n, tau_n, rpt_n, gat_n, pool_n, pc_n, po_n, bt_n, rt_n,
+             h_kv, p_sz, k_st, pref_l, flg, e_cap) = node.args[:15]
+            pr_sh = _node_shape_dtype(pr_n)[0]
+            gat_sh = _node_shape_dtype(gat_n)[0]
+            Q_i, H_q, D_i = int(gat_sh[0]), int(gat_sh[1]), int(gat_sh[2])
+            n_vis_i = int(pr_sh[2])
+            ec_i = max(1, int(e_cap))
+            outs_g = [None, None, None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 4:
+                        outs_g[gi] = uu
+            def_specs = [
+                ((ec_i,), MG_DTYPE_I32, 4),
+                ((ec_i,), MG_DTYPE_F32, 4),
+                ((Q_i, H_q, 5, D_i), MG_DTYPE_F16, 2),
+                ((Q_i, H_q, 4), MG_DTYPE_F32, 4),
+            ]
+            out_names = []
+            for gi in range(4):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            u0 = (Q_i & 0xFFFF) | ((H_q & 0xFFFF) << 16)
+            u1 = (int(h_kv) & 0xFFFF)
+            u7 = (int(flg) & 0xFF) | ((int(p_sz) & 0xFF) << 8) | (1 << 24)
+            ops.append(IRNode(
+                MG_OP_PAGED_TOPP_AGCACHE, MG_DTYPE_F32,
+                inputs=[
+                    resolve(pr_n), resolve(tau_n), resolve(rpt_n), resolve(gat_n),
+                    resolve(pool_n), resolve(pc_n), resolve(po_n), resolve(bt_n),
+                    resolve_opt(rt_n),
+                ],
+                outputs=out_names,
+                u=[u0, u1, 0, D_i, int(k_st), n_vis_i, int(pref_l), u7],
+                f=[0.0, 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::graph_sinkhorn_compare"):
+            (fa_n, ma_n, fb_n, mb_n) = node.args[:4]
+            n_it = int(node.args[4]) if len(node.args) > 4 else int(node.kwargs.get("n_iters", 200))
+            eps_sc = float(node.args[5]) if len(node.args) > 5 else float(node.kwargs.get("eps_scale", 0.05))
+            min_ep = float(node.args[6]) if len(node.args) > 6 else float(node.kwargs.get("min_eps", 1e-4))
+            fa_sh, fa_dt = _node_shape_dtype(fa_n)
+            fb_sh, fb_dt = _node_shape_dtype(fb_n)
+            C_i, Na_i, D_i = int(fa_sh[0]), int(fa_sh[1]), int(fa_sh[2])
+            Nb_i = int(fb_sh[1])
+            mg_dt = MG_DTYPE_F16 if fa_dt == MG_DTYPE_F16 else (MG_DTYPE_BF16 if fa_dt == MG_DTYPE_BF16 else MG_DTYPE_F32)
+            fa_code = 1 if fa_dt == MG_DTYPE_F16 else (2 if fa_dt == MG_DTYPE_BF16 else 0)
+            fb_code = 1 if fb_dt == MG_DTYPE_F16 else (2 if fb_dt == MG_DTYPE_BF16 else 0)
+            dt_packed = fa_code | (fb_code << 2) | 0x10
+            outs_g = [None, None, None]
+            for uu in list(node.users):
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 3:
+                        outs_g[gi] = uu
+            def_specs = [
+                ((C_i, 8), MG_DTYPE_F32, 4),
+                ((C_i, Na_i), MG_DTYPE_F32, 4),
+                ((C_i, Nb_i), MG_DTYPE_F32, 4),
+            ]
+            out_names = []
+            for gi in range(3):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_GRAPH_SINKHORN_COMPARE, mg_dt,
+                inputs=[resolve(fa_n), resolve(ma_n), resolve(fb_n), resolve(mb_n)],
+                outputs=out_names,
+                u=[C_i, Na_i, Nb_i, D_i, n_it, dt_packed, 0, 0],
+                f=[eps_sc, min_ep, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::graph_wl_prop"):
+            (cq_n, ck_n, rp_n, ki_n, ms_n, k_lo, k_hi) = node.args[:7]
+            alpha_f = float(node.args[7]) if len(node.args) > 7 else float(node.kwargs.get("alpha", 0.5))
+            cq_sh, cq_dt = _node_shape_dtype(cq_n)
+            ck_sh, ck_dt = _node_shape_dtype(ck_n)
+            C_i, Nq_i, D_i = int(cq_sh[0]), int(cq_sh[1]), int(cq_sh[2])
+            Nk_i = int(ck_sh[1])
+            mg_dt = MG_DTYPE_F16 if cq_dt == MG_DTYPE_F16 else (MG_DTYPE_BF16 if cq_dt == MG_DTYPE_BF16 else MG_DTYPE_F32)
+            cq_code = 1 if cq_dt == MG_DTYPE_F16 else (2 if cq_dt == MG_DTYPE_BF16 else 0)
+            ck_code = 1 if ck_dt == MG_DTYPE_F16 else (2 if ck_dt == MG_DTYPE_BF16 else 0)
+            wl_dt_packed = cq_code | (ck_code << 2) | 0x10
+            ensure_val(node)
+            ops.append(IRNode(
+                MG_OP_GRAPH_SINKHORN_COMPARE, mg_dt,
+                inputs=[resolve(cq_n), resolve(ck_n), resolve(rp_n), resolve(ki_n), resolve(ms_n)],
+                outputs=[node.name],
+                u=[C_i, Nq_i, Nk_i, D_i, int(k_lo), int(k_hi), wl_dt_packed, 1],
+                f=[alpha_f, 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::tensor_parity_check"):
+            a_n, b_n = node.args[0], node.args[1]
+            a_sh, a_dt = _node_shape_dtype(a_n)
+            _b_sh, b_dt = _node_shape_dtype(b_n)
+            n_el = math.prod(int(x) for x in a_sh)
+            a_code = 1 if a_dt == MG_DTYPE_F16 else (2 if a_dt == MG_DTYPE_BF16 else 0)
+            b_code = 1 if b_dt == MG_DTYPE_F16 else (2 if b_dt == MG_DTYPE_BF16 else 0)
+            ensure_val(node)
+            ops.append(IRNode(
+                MG_OP_GRAPH_SINKHORN_COMPARE, MG_DTYPE_F32,
+                inputs=[resolve(a_n), resolve(b_n)],
+                outputs=[node.name],
+                u=[n_el, a_code, b_code, 0, 0, 0, 0, 2],
+                f=[0.0, 0.0, 0.0, 0.0],
+            ))
+            continue
+
         # ---- Factorized Speculative Draft & Weight-Grad Lowerings ----
         if _is_op(node, "mesh::linear_dw"):
             dy_n, x_n = node.args[0], node.args[1]
@@ -7293,18 +7674,17 @@ def _emit_compiled_metal_from_ir(
                 mutated_vals.add(_o)
     folded_weight_packs = 0
     if ops and hasattr(lib, "mesh_graph_buffer_ptr"):
-        import numpy as _np
         from .numerics_ir import MG_OP_AIR_KERNEL
 
-        def _alloc_weight_buf(arr: Any) -> int:
-            arr_c = _np.ascontiguousarray(arr)
-            nb = int(arr_c.nbytes)
+        def _alloc_weight_buf(t: torch.Tensor) -> int:
+            t_c = t.contiguous()
+            nb = int(t_c.numel() * t_c.element_size())
             bid = lib.mesh_graph_add_buffer(handle, max(nb, 4), MG_BUF_WEIGHT, None, -1, 0)
             if bid < 0:
                 raise RuntimeError(f"mesh_graph_add_buffer(folded weight, {nb}B) failed with rc={bid}")
             dptr = lib.mesh_graph_buffer_ptr(handle, bid)
             if dptr and nb:
-                C.memmove(dptr, C.c_void_p(arr_c.ctypes.data), nb)
+                C.memmove(dptr, C.c_void_p(t_c.data_ptr()), nb)
             return bid
 
         # First fold static MG_OP_TRANSPOSE on immutable weights (e.g. trans_b=False [K, N] -> [N, K])
@@ -7328,15 +7708,18 @@ def _emit_compiled_metal_from_ir(
                     src_ptr = lib.mesh_graph_buffer_ptr(handle, src_v.buf_id)
                     a_d, b_d = int(_op.u[0]), int(_op.u[1])
                     if src_ptr and src_v.nbytes >= a_d * b_d * 2:
-                        raw_t = _np.ctypeslib.as_array((C.c_uint16 * (a_d * b_d)).from_address(src_ptr)).reshape(a_d, b_d)
-                        trans_arr = _np.ascontiguousarray(raw_t.T)
+                        raw_t = torch.frombuffer(
+                            (C.c_uint8 * (a_d * b_d * 2)).from_address(src_ptr),
+                            dtype=torch.uint16,
+                        ).view(a_d, b_d)
+                        trans_arr = raw_t.t().contiguous()
                         ov = vals[_op.outputs[0]]
                         ov.buf_id = _alloc_weight_buf(trans_arr)
                         ov.buf_kind = MG_BUF_WEIGHT
                         ov.is_persistent = True
                         ov.domain = DataDomain.WEIGHT
-                        ov.nbytes = int(trans_arr.nbytes)
-                        weight_bytes += int(trans_arr.nbytes)
+                        ov.nbytes = int(trans_arr.numel() * trans_arr.element_size())
+                        weight_bytes += ov.nbytes
                         mutated_vals.discard(_op.outputs[0])
                         continue
             pre_ops.append(_op)
@@ -7353,13 +7736,13 @@ def _emit_compiled_metal_from_ir(
                 _pbuf = _ps.get("perm_buf")
                 _pidx = _ps.get("perm_indices")
                 if _pbuf and _pidx and _pbuf in vals and vals[_pbuf].buf_id < 0:
-                    parr = _np.asarray(_pidx, dtype=_np.int32)
+                    parr = torch.tensor(_pidx, dtype=torch.int32)
                     pv = vals[_pbuf]
                     pv.buf_id = _alloc_weight_buf(parr)
                     pv.buf_kind = MG_BUF_WEIGHT
                     pv.is_persistent = True
-                    pv.nbytes = int(parr.nbytes)
-                    weight_bytes += int(parr.nbytes)
+                    pv.nbytes = int(parr.numel() * parr.element_size())
+                    weight_bytes += pv.nbytes
 
         folded_ops: list[IRNode] = []
         for _op in ops:
@@ -7387,60 +7770,56 @@ def _emit_compiled_metal_from_ir(
                     k_raw = int(pk.get("K_raw", k_p))
                     perm_idx = pk.get("perm_indices") or ()
                     if src_ptr and rows_p > 0 and k_p > 0 and src_v.nbytes >= rows_p * k_raw * 2:
-                        raw_src = _np.ctypeslib.as_array(
-                            (C.c_uint16 * (rows_p * k_raw)).from_address(src_ptr)
-                        ).reshape(rows_p, k_raw)
+                        raw_src = torch.frombuffer(
+                            (C.c_uint8 * (rows_p * k_raw * 2)).from_address(src_ptr),
+                            dtype=torch.uint16,
+                        ).view(rows_p, k_raw)
                         if perm_idx and len(perm_idx) == k_raw:
-                            raw_src = raw_src[:, _np.asarray(perm_idx, dtype=_np.intp)]
+                            raw_src = raw_src[:, torch.tensor(perm_idx, dtype=torch.int64)]
                         if k_raw < k_p:
-                            raw_u16 = _np.zeros((rows_p, k_p), dtype=_np.uint16)
-                            raw_u16[:, :k_raw] = raw_src
+                            raw_u16 = torch.zeros((rows_p, k_p), dtype=torch.uint16)
+                            raw_u16[:, :k_raw].copy_(raw_src)
                         else:
                             raw_u16 = raw_src
-                        w_f32 = (raw_u16.astype(_np.uint32) << 16).view(_np.float32)
+                        w_f32 = (raw_u16.to(torch.int32) << 16).view(torch.float32)
                         if pk["kind"] == "pack_mixed_stratum" and len(_op.outputs) == 3:
                             k_bf = int(pk["k_bf16"])
                             qb = int(pk.get("q_bits", 8))
-                            hi_u16 = _np.ascontiguousarray(raw_u16[:, :k_bf])
+                            hi_u16 = raw_u16[:, :k_bf].contiguous()
                             lo_f = w_f32[:, k_bf:]
                             qmax = 7.0 if qb == 4 else 127.0
-                            amax = _np.maximum(_np.max(_np.abs(lo_f), axis=1), 1.0e-8).astype(_np.float32)
-                            sc_f = (amax / qmax).astype(_np.float32)
-                            inv_sc = (1.0 / sc_f)[:, None]
-                            q_i8 = _np.clip(_np.rint(lo_f * inv_sc), -qmax, qmax).astype(_np.int8)
+                            amax = lo_f.abs().amax(dim=1).clamp(min=1.0e-8).to(torch.float32)
+                            sc_f = (amax / qmax).to(torch.float32)
+                            inv_sc = (1.0 / sc_f).unsqueeze(1)
+                            q_i8 = torch.round(lo_f * inv_sc).clamp(-qmax, qmax).to(torch.int8)
                             if qb == 4:
-                                q_u8 = q_i8.view(_np.uint8)
-                                lo_arr = _np.ascontiguousarray(
-                                    (q_u8[:, 0::2] & _np.uint8(0x0F))
-                                    | ((q_u8[:, 1::2] & _np.uint8(0x0F)) << _np.uint8(4))
-                                )
+                                q_u8 = q_i8.view(torch.uint8)
+                                lo_arr = ((q_u8[:, 0::2] & 0x0F) | ((q_u8[:, 1::2] & 0x0F) << 4)).contiguous()
                             else:
-                                lo_arr = _np.ascontiguousarray(q_i8)
+                                lo_arr = q_i8.contiguous()
                             for out_nm, arr in zip(_op.outputs, (hi_u16, lo_arr, sc_f)):
                                 ov = vals[out_nm]
                                 ov.buf_id = _alloc_weight_buf(arr)
                                 ov.buf_kind = MG_BUF_WEIGHT
                                 ov.is_persistent = True
                                 ov.domain = DataDomain.WEIGHT
-                                ov.nbytes = int(arr.nbytes)
-                                weight_bytes += int(arr.nbytes)
+                                ov.nbytes = int(arr.numel() * arr.element_size())
+                                weight_bytes += ov.nbytes
                             folded_weight_packs += 1
                             continue
                         if pk["kind"] == "quant_row_i8" and len(_op.outputs) == 2:
-                            amax = _np.maximum(_np.max(_np.abs(w_f32), axis=1), 1.0e-8).astype(_np.float32)
-                            sc_f = (amax / 127.0).astype(_np.float32)
-                            inv_sc = (1.0 / sc_f)[:, None]
-                            q_i8 = _np.ascontiguousarray(
-                                _np.clip(_np.rint(w_f32 * inv_sc), -127.0, 127.0).astype(_np.int8)
-                            )
+                            amax = w_f32.abs().amax(dim=1).clamp(min=1.0e-8).to(torch.float32)
+                            sc_f = (amax / 127.0).to(torch.float32)
+                            inv_sc = (1.0 / sc_f).unsqueeze(1)
+                            q_i8 = torch.round(w_f32 * inv_sc).clamp(-127.0, 127.0).to(torch.int8).contiguous()
                             for out_nm, arr in zip(_op.outputs, (q_i8, sc_f)):
                                 ov = vals[out_nm]
                                 ov.buf_id = _alloc_weight_buf(arr)
                                 ov.buf_kind = MG_BUF_WEIGHT
                                 ov.is_persistent = True
                                 ov.domain = DataDomain.WEIGHT
-                                ov.nbytes = int(arr.nbytes)
-                                weight_bytes += int(arr.nbytes)
+                                ov.nbytes = int(arr.numel() * arr.element_size())
+                                weight_bytes += ov.nbytes
                             folded_weight_packs += 1
                             continue
             folded_ops.append(_op)

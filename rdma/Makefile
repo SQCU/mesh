@@ -66,7 +66,7 @@ NCCL_API = ncclMemAlloc ncclMemFree ncclGetVersion ncclGetUniqueId ncclCommInitR
 .build/mesh-gpu-ring.o: mesh-gpu-ring.c mesh-switched.h $(MESH_H) Makefile
 	mkdir -p .build
 	cc -O3 $(WARN) -fPIC -c mesh-gpu-ring.c -o $@
-.build/libmesh-graph.dylib: mesh-graph.mm mesh-graph.h mesh-simdt.h mesh-simdt-bwd.h mesh-opt.h mesh-graphflow.h mesh-wcodec.h mesh-kvcodec.h mesh-inkling2-bwd.h mesh-sme2.h mesh-as4-ane.h $(MESH_H) .build/mesh-sme2.o .build/mesh-as4-ane.o .build/mesh-gpu-ring.o .build/libmesh.dylib Makefile
+.build/libmesh-graph.dylib: mesh-graph.mm mesh-graph.h mesh-simdt.h mesh-simdt-bwd.h mesh-opt.h mesh-graphflow.h mesh-wcodec.h mesh-kvcodec.h mesh-agcache.h mesh-inkling2-bwd.h mesh-sme2.h mesh-as4-ane.h $(MESH_H) .build/mesh-sme2.o .build/mesh-as4-ane.o .build/mesh-gpu-ring.o .build/libmesh.dylib Makefile
 	mkdir -p .build
 	clang++ -O3 -std=c++20 -fobjc-arc -shared -fPIC -Wl,-install_name,@rpath/libmesh-graph.dylib -o $@ mesh-graph.mm .build/mesh-sme2.o .build/mesh-as4-ane.o .build/mesh-gpu-ring.o -L.build -lmesh -Wl,-rpath,@loader_path \
 	  -framework Metal -framework MetalPerformanceShaders -framework Foundation -framework IOSurface

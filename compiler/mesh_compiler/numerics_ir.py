@@ -158,14 +158,19 @@ MG_OP_LM_HEAD_TOPK_CE_BWD = 117
 MG_OP_DRAFT_GATHER_GQA_BWD_CTX = 118
 MG_OP_OPT_ADAMW = 119
 
-# Split Primal/Adjoint KV-Cache & On-Policy Boltzmann Vocab Sampling ops (120..123)
+# Split Primal/Adjoint KV-Cache & On-Policy Boltzmann Vocab Sampling ops (120..124, 126..127)
 MG_OP_INKLING2_SPLIT_ATTN_FWD = 120
 MG_OP_INKLING2_SPLIT_ATTN_BWD_Q = 121
 MG_OP_INKLING2_SPLIT_ATTN_BWD_KV = 122
 MG_OP_VOCAB_BOLTZMANN_SAMPLE = 123
+MG_OP_LOGITS_STATS_SAMPLE = 124
 
 # Muon Newton-Schulz / Polar Express orthogonalization optimizer op (125; unambiguous, avoids 120 collision)
 MG_OP_OPT_MUON_NS = 125
+
+# Compiled Metal 4 literal top-p AG-cache & resident Sinkhorn/WL graph-comparison ops (126..127)
+MG_OP_PAGED_TOPP_AGCACHE = 126
+MG_OP_GRAPH_SINKHORN_COMPARE = 127
 
 MG_DRAFT_MASK_PARALLEL = 0
 MG_DRAFT_MASK_CAUSAL = 1
@@ -5212,7 +5217,7 @@ class PassPlanAirLowering:
                                         "nsg_per_row": 8,
                                     },
                                 )
-                            if rows_p <= 320 and k_p >= 512 and (k_p % 512) == 0:
+                            if 512 <= k_p <= 4096 and (k_p % 512) == 0:
                                 return AirOpPlan(
                                     kernel=f"air_qrow_i8_{rows_p}x{k_p}_s4",
                                     grid=(rows_p, 1, 1),

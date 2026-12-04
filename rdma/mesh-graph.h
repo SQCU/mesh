@@ -171,7 +171,10 @@ enum mesh_graph_op_kind {
   MG_OP_INKLING2_SPLIT_ATTN_FWD    = 120, /* split prefix-KV / suffix-QKV causal rel-bias GQA + optional AG & o_prem */
   MG_OP_INKLING2_SPLIT_ATTN_BWD_Q  = 121, /* atomic-free split-KV Q-parallel bwd (+ d_ag_eff & d_o_prem) */
   MG_OP_INKLING2_SPLIT_ATTN_BWD_KV = 122, /* atomic-free split-KV bwd -> dK_p(accum), dV_p(accum), dK_s, dV_s */
-  MG_OP_VOCAB_BOLTZMANN_SAMPLE     = 123  /* single-pass SRAM Gumbel-max on-policy / GWG Boltzmann vocab sampler */
+  MG_OP_VOCAB_BOLTZMANN_SAMPLE     = 123, /* single-pass SRAM Gumbel-max on-policy / GWG Boltzmann vocab sampler */
+  MG_OP_LOGITS_STATS_SAMPLE        = 124, /* compiled Metal 4 lse/entropy/surprisal/Philox-sample/top-k over live logits */
+  MG_OP_PAGED_TOPP_AGCACHE         = 126, /* compiled Metal 4 exact paged KV decode + literal top-p CSR + cut readouts */
+  MG_OP_GRAPH_SINKHORN_COMPARE     = 127  /* compiled Metal 4 exact L2 + log-domain Sinkhorn divergence + CSR WL prop */
 };
 
 #define MG_OP_AIR_KERNEL 128u /* op-agnostic compiler-synthesized AIR kernel (in[0..7], out[0..3], f[0..3]) */
