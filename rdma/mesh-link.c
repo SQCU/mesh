@@ -409,8 +409,12 @@ static void switch_sends(struct link *l,uint32_t served,const uint64_t *line){
               wk++;
             }
             if(wk)request[wk-1].send_flags=IBV_SEND_SIGNALED;
+            atomic_fetch_add_explicit(&sw->cable[l->index].queued,(uint64_t)(2u+wk*8u)*MESH_PAGE_BYTES,memory_order_relaxed);
             atomic_store_explicit(&x0->posted,first0+1u,memory_order_release);
-            if(!sends_post(l,j0,&req0,1u,first0))return;
+            if(!sends_post(l,j0,&req0,1u,first0)){
+              atomic_fetch_sub_explicit(&sw->cable[l->index].queued,(uint64_t)(wk*8u)*MESH_PAGE_BYTES,memory_order_relaxed);
+              return;
+            }
             atomic_store_explicit(&x1->posted,first1+wk,memory_order_release);
             if(!sends_post(l,j1,request,wk,first1))return;
             MESH_SWITCH_COUNT(sw,l->index,groups,1);
@@ -839,7 +843,7 @@ static int link_receive(struct link *l,uint32_t served,const uint64_t *line){
           l->relay_bulk_dp[tp]=mesh_page_alloc_run(M,2u,poller_seed(l));
           if(l->relay_bulk_dp[tp]==MESH_PAGE_NONE){mesh_page_release_run(M,h,8u);MESH_SWITCH_COUNT(sw,l->index,lost,8);continue;}
           struct mesh_wire_desc *rd=mesh_desc_at(M,l->relay_bulk_dp[tp]);
-          rd->origin_node=d->origin_node;rd->from_node=M->node;
+          rd->origin_node=d->origin_node;rd->from_node=M->node;rd->e[254].bytes=0u;
           l->relay_bulk_n[tp]=0;l->relay_bulk_wrs[tp]=0;
         }
         struct mesh_wire_desc *rd=mesh_desc_at(M,l->relay_bulk_dp[tp]);
@@ -1061,7 +1065,7 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
             bulk_dp[tp]=mesh_page_alloc_run(M,2u,poller_seed(l));
             if(bulk_dp[tp]==MESH_PAGE_NONE){mesh_page_release_run(M,s,8u);MESH_SWITCH_COUNT(sw,l->index,lost,8);continue;}
             struct mesh_wire_desc *bd=mesh_desc_at(M,bulk_dp[tp]);
-            bd->origin_node=M->node;bd->from_node=M->node;
+            bd->origin_node=M->node;bd->from_node=M->node;bd->e[254].bytes=0u;
             bulk_n[tp]=0;bulk_wrs[tp]=0;
           }
           struct mesh_wire_desc *bd=mesh_desc_at(M,bulk_dp[tp]);
