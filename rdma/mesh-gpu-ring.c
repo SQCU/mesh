@@ -515,9 +515,8 @@ int mesh_switch_query_link_summary(struct mesh_ctx *ctx,const uint32_t *dst_node
         peer_extra_h=0u;
       }else{
         peer_mh_bw=dir_bw;
-        peer_mp_bw=dir_bw+sum_relay_bw;
-        peer_extra_h=(sum_relay_bw>0.0)?1u:0u;
-        if(sum_relay_bw>0.0)used_port_mask|=relay_mask;
+        peer_mp_bw=dir_bw;
+        peer_extra_h=0u;
       }
     }else{
       n_relayed++;
