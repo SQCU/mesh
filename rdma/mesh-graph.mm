@@ -13671,7 +13671,8 @@ int mesh_graph_compile(mesh_graph_t *g) {
           const bool slab_ok = (c_needs_tx_slab[ci] && c.src_base_page != MESH_PAGE_NONE);
           const bool is_hier_phase = (nr > 2u && c.peer_mask != 0u && static_cast<uint32_t>(__builtin_popcount(c.peer_mask)) < (nr - 1u));
           if (!gather_wire(c.wire_mode) || c.ep_crossing || c.is_argmax || c.ep_reduce ||
-              c.prio > 0u || c.pacing_bulk8 > 0u || (!is_hier_phase && c.pages_per_frame >= 2048u) ||
+              c.prio > 0u || c.pacing_bulk8 > 0u ||
+              (!is_hier_phase && c.wire_mode == MG_WIRE_GATHER && c.pages_per_frame >= 512u) ||
               (!zc_ok && !slab_ok)) continue;
           bool all_ok = true;
           const uint32_t ppf = c.pages_per_frame;
