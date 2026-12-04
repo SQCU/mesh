@@ -4107,6 +4107,9 @@ struct mesh_graph {
   NSUInteger table_bias = 0;
   id<MTLBuffer> arena_buf = nil;
   NSUInteger arena_bias = 0;
+  id<MTLBuffer> tx_slab_buf = nil;
+  NSUInteger tx_slab_bias = 0;
+  uint32_t tx_slab_base_page = 0;
   id<MTLBuffer> db_buf = nil;
   Doorbell *db = nullptr;
   int gpu_ring_id = -1;
@@ -5004,6 +5007,17 @@ static inline uint16_t crossing_epoch(const mesh_graph *g, uint32_t cid) {
   return static_cast<uint16_t>(0x8000u | seq);
 }
 
+static inline id<MTLBuffer> crossing_send_buf(const mesh_graph *g, const CrossingSlot &c, uint32_t g_slot,
+                                              NSUInteger &out_off) {
+  const uint32_t pg = c.src_base_page + g_slot * c.pages_per_frame * c.tx_frames;
+  if (g->tx_slab_buf != nil && pg >= g->tx_slab_base_page) {
+    out_off = g->tx_slab_bias + static_cast<NSUInteger>(pg - g->tx_slab_base_page) * MESH_PAGE_BYTES;
+    return g->tx_slab_buf;
+  }
+  out_off = g->arena_bias + static_cast<NSUInteger>(pg) * MESH_PAGE_BYTES;
+  return g->arena_buf;
+}
+
 static inline void encode_gpu_direct_push(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
                                           uint32_t rslot, uint64_t tok) {
   const uint64_t args[2] = {rslot, tok};
@@ -5061,7 +5075,9 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
   }
 
   const bool inline_pub = do_pub && !is_packed && (zc_by_page == MESH_PAGE_NONE);
-  const NSUInteger send_off = inline_pub ? (g->arena_bias + static_cast<NSUInteger>(c->src_base_page + g_slot * c->pages_per_frame) * MESH_PAGE_BYTES) : 0;
+  id<MTLBuffer> send_buf = g->arena_buf;
+  NSUInteger send_off = 0;
+  if (inline_pub) send_buf = crossing_send_buf(g, *c, g_slot, send_off);
   const NSUInteger done_off = inline_pub ? (static_cast<NSUInteger>(op.u[3] & 63u) * 64u) : 0;
 
   if (op.dtype == MG_DTYPE_BF16) {
@@ -5127,7 +5143,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
         [enc setBuffer:by.mtl offset:by.off atIndex:2];
         if (inline_pub) {
-          [enc setBuffer:g->arena_buf offset:send_off atIndex:3];
+          [enc setBuffer:send_buf offset:send_off atIndex:3];
           [enc setBuffer:g->db_buf offset:0 atIndex:4];
           [enc setBuffer:g->counter_buf offset:done_off atIndex:5];
           const uint32_t dims[6] = {N, K, db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), wmode};
@@ -5160,7 +5176,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       const int dims[5] = {static_cast<int>(K), static_cast<int>(N), static_cast<int>(M), static_cast<int>(K), static_cast<int>(K)};
       [enc setBytes:dims length:sizeof(dims) atIndex:4];
       if (inline_pub) {
-        [enc setBuffer:g->arena_buf offset:send_off atIndex:5];
+        [enc setBuffer:send_buf offset:send_off atIndex:5];
         [enc setBuffer:g->db_buf offset:0 atIndex:6];
         [enc setBuffer:g->counter_buf offset:done_off atIndex:7];
         const uint32_t pcfg[4] = {db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), wmode};
@@ -5226,7 +5242,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       [enc setBuffer:by.mtl offset:by.off atIndex:3];
       [enc setBytes:params length:sizeof(params) atIndex:4];
       if (inline_pub) {
-        [enc setBuffer:g->arena_buf offset:send_off atIndex:5];
+        [enc setBuffer:send_buf offset:send_off atIndex:5];
         [enc setBuffer:g->db_buf offset:0 atIndex:6];
         [enc setBuffer:g->counter_buf offset:done_off atIndex:7];
         const uint32_t pcfg[4] = {db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), wmode};
@@ -5261,7 +5277,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
     id<MTLComputePipelineState> ppub = get_pso(g, g->lib_core, op.dtype == MG_DTYPE_F32 ? "mg_write_pub_f32" : "mg_write_pub_bf16");
     [enc setComputePipelineState:ppub];
     [enc setBuffer:by.mtl offset:by.off atIndex:0];
-    [enc setBuffer:g->arena_buf offset:send_off atIndex:1];
+    [enc setBuffer:send_buf offset:send_off atIndex:1];
     [enc setBuffer:g->db_buf offset:0 atIndex:2];
     [enc setBuffer:g->counter_buf offset:done_off atIndex:3];
     const uint32_t pcfg[5] = {M * N, db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32),
@@ -5309,7 +5325,8 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
     else encode_doorbell_pub(g, enc, db_slot, seq);
     return;
   }
-  const NSUInteger send_off = g->arena_bias + static_cast<NSUInteger>(c.src_base_page + g_slot * c.pages_per_frame) * MESH_PAGE_BYTES;
+  NSUInteger send_off = 0;
+  id<MTLBuffer> send_buf = crossing_send_buf(g, c, g_slot, send_off);
   const NSUInteger done_off = static_cast<NSUInteger>(cid & 255u) * 64u;
   id<MTLBuffer> push_buf = use_direct_ring ? g->gpu_ring_buf : g->db_buf;
   const NSUInteger push_off = use_direct_ring ? g->gpu_ring_bias : 0;
@@ -5321,7 +5338,7 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
     const uint32_t n_pgs = c.pages_per_frame;
     [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_had8_pub_bf16")];
     [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
-    [enc setBuffer:g->arena_buf offset:send_off atIndex:1];
+    [enc setBuffer:send_buf offset:send_off atIndex:1];
     [enc setBuffer:push_buf offset:push_off atIndex:2];
     [enc setBuffer:g->counter_buf offset:done_off atIndex:3];
     const uint32_t cfg[5] = {n_blks, push_slot, static_cast<uint32_t>(push_val), static_cast<uint32_t>(push_val >> 32),
@@ -5331,7 +5348,7 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
   } else {
     [enc setComputePipelineState:get_pso(g, g->lib_core, dtype == MG_DTYPE_F32 ? "mg_write_pub_f32" : "mg_write_pub_bf16")];
     [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
-    [enc setBuffer:g->arena_buf offset:send_off atIndex:1];
+    [enc setBuffer:send_buf offset:send_off atIndex:1];
     [enc setBuffer:push_buf offset:push_off atIndex:2];
     [enc setBuffer:g->counter_buf offset:done_off atIndex:3];
     const uint32_t cfg[5] = {c.n_elems, push_slot, static_cast<uint32_t>(push_val), static_cast<uint32_t>(push_val >> 32),
@@ -13494,6 +13511,15 @@ int mesh_graph_compile(mesh_graph_t *g) {
         void *tx_base = nullptr;
         if (mesh_alloc_contiguous(&g->ctx, total_tx_pages, nullptr, &tx_base) != 0) return -1;
         uint32_t p_cur = mesh0_page_index(&g->ctx, tx_base);
+        const uintptr_t tx_addr = reinterpret_cast<uintptr_t>(tx_base);
+        const uintptr_t tx_aln = tx_addr & ~static_cast<uintptr_t>(16383u);
+        const size_t tx_bytes = ((static_cast<size_t>(total_tx_pages) * MESH_PAGE_BYTES + (tx_addr - tx_aln) + 16383u) & ~static_cast<size_t>(16383u));
+        g->tx_slab_base_page = p_cur;
+        g->tx_slab_bias = static_cast<NSUInteger>(tx_addr - tx_aln);
+        g->tx_slab_buf = [g->dev newBufferWithBytesNoCopy:reinterpret_cast<void *>(tx_aln)
+                                                  length:tx_bytes
+                                                 options:MTLResourceStorageModeShared
+                                             deallocator:nil];
         for (auto &s : slabs) {
           if (s.total_src_pages > 0u) {
             s.src_base_page = p_cur;
