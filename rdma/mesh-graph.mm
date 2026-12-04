@@ -578,6 +578,7 @@ kernel void mg_nvfp4_gather_sum_qi8(const device ulong *table [[buffer(0)]], con
   const uint pg1 = (blk0 + bpr - 1u) / 113u;
   const uint npg = pg1 - pg0 + 1u;
   threadgroup uint tg_phys[32];
+  threadgroup bfloat2 tg_row[4096];
   if (i < ranks * npg) {
     const uint r = i / npg;
     const uint po = i % npg;
@@ -585,10 +586,9 @@ kernel void mg_nvfp4_gather_sum_qi8(const device ulong *table [[buffer(0)]], con
     tg_phys[r * 4u + po] = active ? mesh_poll_land(table, land[lbase + r * ppf + pg0 + po], 0u) : 0xffffffffu;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  mesh_sys_fence();
-  float2 vals[16];
+  if (i == 0u) mesh_sys_fence();
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   float am = 0.0f;
-  uint n_it = 0u;
   for (uint b = sg; b < bpr; b += 8u) {
     const uint blk = blk0 + b;
     const uint pg = blk / 113u;
@@ -603,7 +603,7 @@ kernel void mg_nvfp4_gather_sum_qi8(const device ulong *table [[buffer(0)]], con
     }
     const uint pair = blk * 32u + lane;
     const float2 res = (skip_own ? float2(0.0f) : float2(own[pair])) + sum;
-    vals[n_it++] = res;
+    tg_row[b * 32u + lane] = bfloat2(res);
     am = max(am, max(fabs(res.x), fabs(res.y)));
   }
   am = simd_max(am);
@@ -614,9 +614,8 @@ kernel void mg_nvfp4_gather_sum_qi8(const device ulong *table [[buffer(0)]], con
   const float sc = max(ram, 1.0e-8f) * (1.0f / 127.0f);
   const float inv_s = 1.0f / sc;
   if (i == 0u) out_scale[row] = sc;
-  uint ki = 0u;
   for (uint b = sg; b < bpr; b += 8u) {
-    const float2 res = vals[ki++];
+    const float2 res = float2(tg_row[b * 32u + lane]);
     const uint pair = (blk0 + b) * 32u + lane;
     out_i8[pair] = char2(clamp(rint(res * inv_s), -127.0f, 127.0f));
   }
@@ -646,6 +645,7 @@ kernel void mg_had6_gather_sum_qi8(const device ulong *table [[buffer(0)]], cons
   const uint pg1 = (blk0 + bpr - 1u) / 78u;
   const uint npg = pg1 - pg0 + 1u;
   threadgroup uint tg_phys[32];
+  threadgroup bfloat2 tg_row[4096];
   if (i < ranks * npg) {
     const uint r = i / npg;
     const uint po = i % npg;
@@ -653,10 +653,9 @@ kernel void mg_had6_gather_sum_qi8(const device ulong *table [[buffer(0)]], cons
     tg_phys[r * 4u + po] = active ? mesh_poll_land(table, land[lbase + r * ppf + pg0 + po], 0u) : 0xffffffffu;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  mesh_sys_fence();
-  float2 vals[16];
+  if (i == 0u) mesh_sys_fence();
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   float am = 0.0f;
-  uint n_it = 0u;
   for (uint b = sg; b < bpr; b += 8u) {
     const uint blk = blk0 + b;
     const uint pg = blk / 78u;
@@ -673,7 +672,7 @@ kernel void mg_had6_gather_sum_qi8(const device ulong *table [[buffer(0)]], cons
     fwht64_simd_pair(a, bv, lane);
     const uint pair = blk * 32u + lane;
     const float2 res = (skip_own ? float2(0.0f) : float2(own[pair])) + float2(a, bv);
-    vals[n_it++] = res;
+    tg_row[b * 32u + lane] = bfloat2(res);
     am = max(am, max(fabs(res.x), fabs(res.y)));
   }
   am = simd_max(am);
@@ -684,9 +683,8 @@ kernel void mg_had6_gather_sum_qi8(const device ulong *table [[buffer(0)]], cons
   const float sc = max(ram, 1.0e-8f) * (1.0f / 127.0f);
   const float inv_s = 1.0f / sc;
   if (i == 0u) out_scale[row] = sc;
-  uint ki = 0u;
   for (uint b = sg; b < bpr; b += 8u) {
-    const float2 res = vals[ki++];
+    const float2 res = float2(tg_row[b * 32u + lane]);
     const uint pair = (blk0 + b) * 32u + lane;
     out_i8[pair] = char2(clamp(rint(res * inv_s), -127.0f, 127.0f));
   }
@@ -4189,14 +4187,14 @@ static int mesh0_allgather(mesh_graph *g, const void *sendbuf, void *recvbuf, si
   return 0;
 }
 
-static void submit_db(mesh_graph *g, const Doorbell &d) {
-  if (g->world_size <= 1) return;
+static bool submit_db_range(mesh_graph *g, const Doorbell &d, uint32_t p_start, uint32_t p_end) {
+  if (g->world_size <= 1) return true;
   const uint32_t me = static_cast<uint32_t>(g->rank);
   const uint32_t nr = static_cast<uint32_t>(g->world_size);
   if (d.kind == DB_RING_WEIGHT) {
-    if (d.cid >= g->ring_weights.size()) return;
+    if (d.cid >= g->ring_weights.size()) return true;
     const RingWeightSlot &rw = g->ring_weights[d.cid];
-    if (me != rw.donor_rank || rw.donor_rank == rw.dst_rank) return;
+    if (me != rw.donor_rank || rw.donor_rank == rw.dst_rank) return true;
     static thread_local std::vector<struct mesh_xfer> rw_xfers;
     rw_xfers.clear();
     const uint32_t ppf = rw.pages_per_frame;
@@ -4205,7 +4203,8 @@ static void submit_db(mesh_graph *g, const Doorbell &d) {
                               : (rw.src_base_page + d.g_slot * ppf);
     const uint32_t dst_node = g->nodes[rw.dst_rank];
     const uint32_t *dland = rw.land[rw.dst_rank].data() + static_cast<size_t>(d.g_slot) * ppf;
-    for (uint32_t p = 0; p < ppf; ++p) {
+    const uint32_t pe = std::min<uint32_t>(ppf, p_end);
+    for (uint32_t p = p_start; p < pe; ++p) {
       rw_xfers.push_back(mesh_xfer{
           .src_page = src0 + p,
           .bytes = (p + 1u == ppf) ? rw.last_page_bytes : MESH_PAGE_BYTES,
@@ -4214,12 +4213,13 @@ static void submit_db(mesh_graph *g, const Doorbell &d) {
       });
     }
     if (!rw_xfers.empty()) mesh_write(&g->ctx, rw_xfers.data(), static_cast<uint32_t>(rw_xfers.size()));
-    return;
+    return pe >= ppf;
   }
   const CrossingSlot &c = g->crossings[d.cid];
   static thread_local std::vector<struct mesh_red_xfer> rxfers;
   static thread_local std::vector<struct mesh_xfer> xfers;
   const uint32_t ppf = d.n_pages;
+  const uint32_t pe = std::min<uint32_t>(ppf, p_end);
   const uint32_t src0 = (d.src_page_override != MESH_PAGE_NONE)
                             ? d.src_page_override
                             : (c.src_base_page + d.g_slot * ppf * c.tx_frames);
@@ -4227,79 +4227,74 @@ static void submit_db(mesh_graph *g, const Doorbell &d) {
   if (d.kind == DB_REDUCE) {
     rxfers.clear();
     const size_t idx_off = static_cast<size_t>(d.g_slot) * ppf;
-    for (uint32_t r = 0; r < nr; r++) {
-      if (r == me) continue;
-      if (c.peer_mask != 0u && ((c.peer_mask >> r) & 1u) == 0u) continue;
-      const uint32_t dst_node = g->nodes[r];
-      const uint32_t *dland = c.land[r].data() + idx_off;
-      for (uint32_t p = 0; p < ppf; p++) {
-        rxfers.push_back(mesh_red_xfer{
-            .src_page = src0 + (c.tx_frames > 1 ? r * ppf : 0u) + p,
-            .bytes = (p + 1u == ppf) ? d.last_bytes : MESH_PAGE_BYTES,
-            .dst_node = dst_node,
-            .dst_index = dland[p],
-            .op = static_cast<uint8_t>(d.red_op),
-            .pad = 0,
-            .tag = MESH_TAG_WEIGHT(1),
-        });
-      }
-    }
-    if (!rxfers.empty()) mesh_reduce_write(&g->ctx, rxfers.data(), static_cast<uint32_t>(rxfers.size()));
-  } else if (d.kind == DB_GATHER) {
-    // Chunk-major (8-page bulk8 runs outer, peers inner) for Steiner multicast dedup in mesh-link.c,
-    // honoring compiled FabricTileTransferSchedule route_edges & pairwise peer_mask!
-    xfers.clear();
-    const size_t frame_off = static_cast<size_t>(d.g_slot) * nr * ppf + static_cast<size_t>(me) * ppf;
-    if (!c.route_edges.empty()) {
-      for (const auto &re : c.route_edges) {
-        if (re.dst_rank >= nr || re.dst_rank == me) continue;
-        const uint32_t dst_node = g->nodes[re.dst_rank];
-        const uint32_t *dland = c.land[re.dst_rank].data() + frame_off;
-        const uint32_t p_end = std::min<uint32_t>(ppf, re.page_start + re.page_count);
-        for (uint32_t p = re.page_start; p < p_end; ++p) {
-          xfers.push_back(mesh_xfer{
-              .src_page = src0 + (c.tx_frames > 1 ? re.dst_rank * ppf : 0u) + p,
+    for (uint32_t p0 = p_start; p0 < pe; p0 += 8u) {
+      const uint32_t p1 = std::min<uint32_t>(pe, p0 + 8u);
+      for (uint32_t r = 0; r < nr; r++) {
+        if (r == me) continue;
+        if (c.peer_mask != 0u && ((c.peer_mask >> r) & 1u) == 0u) continue;
+        const uint32_t dst_node = g->nodes[r];
+        const uint32_t *dland = c.land[r].data() + idx_off;
+        for (uint32_t p = p0; p < p1; p++) {
+          rxfers.push_back(mesh_red_xfer{
+              .src_page = src0 + (c.tx_frames > 1 ? r * ppf : 0u) + p,
               .bytes = (p + 1u == ppf) ? d.last_bytes : MESH_PAGE_BYTES,
               .dst_node = dst_node,
               .dst_index = dland[p],
+              .op = static_cast<uint8_t>(d.red_op),
+              .pad = 0,
+              .tag = MESH_TAG_WEIGHT(1),
           });
         }
       }
-    } else {
-      uint32_t p = 0;
-      for (; p + 8u <= ppf; p += 8u) {
-        for (uint32_t r = 0; r < nr; r++) {
-          if (r == me) continue;
-          if (c.peer_mask != 0u && ((c.peer_mask >> r) & 1u) == 0u) continue;
-          const uint32_t dst_node = g->nodes[r];
-          const uint32_t *dland = c.land[r].data() + frame_off + p;
-          for (uint32_t k = 0; k < 8u; k++) {
+    }
+    if (!rxfers.empty()) mesh_reduce_write(&g->ctx, rxfers.data(), static_cast<uint32_t>(rxfers.size()));
+    return pe >= ppf;
+  } else if (d.kind == DB_GATHER) {
+    // Chunk-major (8-page bulk8 runs outer, peers inner) for Steiner multicast dedup in mesh-link.c,
+    // honoring compiled FabricTileTransferSchedule route_edges, pairwise peer_mask, and mid-frame pacing!
+    xfers.clear();
+    const size_t frame_off = static_cast<size_t>(d.g_slot) * nr * ppf + static_cast<size_t>(me) * ppf;
+    if (!c.route_edges.empty()) {
+      for (uint32_t p0 = p_start; p0 < pe; p0 += 8u) {
+        const uint32_t p1 = std::min<uint32_t>(pe, p0 + 8u);
+        for (const auto &re : c.route_edges) {
+          if (re.dst_rank >= nr || re.dst_rank == me) continue;
+          const uint32_t rs = std::max<uint32_t>(p0, re.page_start);
+          const uint32_t re_end = std::min<uint32_t>(p1, std::min<uint32_t>(ppf, re.page_start + re.page_count));
+          if (rs >= re_end) continue;
+          const uint32_t dst_node = g->nodes[re.dst_rank];
+          const uint32_t *dland = c.land[re.dst_rank].data() + frame_off;
+          for (uint32_t p = rs; p < re_end; ++p) {
             xfers.push_back(mesh_xfer{
-                .src_page = src0 + (c.tx_frames > 1 ? r * ppf : 0u) + p + k,
-                .bytes = (p + k + 1u == ppf) ? d.last_bytes : MESH_PAGE_BYTES,
+                .src_page = src0 + (c.tx_frames > 1 ? re.dst_rank * ppf : 0u) + p,
+                .bytes = (p + 1u == ppf) ? d.last_bytes : MESH_PAGE_BYTES,
                 .dst_node = dst_node,
-                .dst_index = dland[k],
+                .dst_index = dland[p],
             });
           }
         }
       }
-      for (; p < ppf; p++) {
-        const uint32_t nb = (p + 1u == ppf) ? d.last_bytes : MESH_PAGE_BYTES;
+    } else {
+      for (uint32_t p0 = p_start; p0 < pe; p0 += 8u) {
+        const uint32_t p1 = std::min<uint32_t>(pe, p0 + 8u);
         for (uint32_t r = 0; r < nr; r++) {
           if (r == me) continue;
           if (c.peer_mask != 0u && ((c.peer_mask >> r) & 1u) == 0u) continue;
           const uint32_t dst_node = g->nodes[r];
           const uint32_t *dland = c.land[r].data() + frame_off;
-          xfers.push_back(mesh_xfer{
-              .src_page = src0 + (c.tx_frames > 1 ? r * ppf : 0u) + p,
-              .bytes = nb,
-              .dst_node = dst_node,
-              .dst_index = dland[p],
-          });
+          for (uint32_t p = p0; p < p1; ++p) {
+            xfers.push_back(mesh_xfer{
+                .src_page = src0 + (c.tx_frames > 1 ? r * ppf : 0u) + p,
+                .bytes = (p + 1u == ppf) ? d.last_bytes : MESH_PAGE_BYTES,
+                .dst_node = dst_node,
+                .dst_index = dland[p],
+            });
+          }
         }
       }
     }
     if (!xfers.empty()) mesh_write(&g->ctx, xfers.data(), static_cast<uint32_t>(xfers.size()));
+    return pe >= ppf;
   } else if (d.kind == DB_ARGMAX) {
     struct mesh_xfer axfers[kMaxRanks];
     uint32_t nx = 0;
@@ -4313,7 +4308,9 @@ static void submit_db(mesh_graph *g, const Doorbell &d) {
       };
     }
     if (nx) mesh_write(&g->ctx, axfers, nx);
+    return true;
   }
+  return true;
 }
 
 static void retire_db(mesh_graph *g, const Doorbell &d) {
@@ -4335,36 +4332,18 @@ static void retire_db(mesh_graph *g, const Doorbell &d) {
 
 static bool submit_db_step(mesh_graph *g, Doorbell &d) {
   if (g->world_size <= 1) return true;
-  const uint32_t me = static_cast<uint32_t>(g->rank);
-  if (d.kind == DB_RING_WEIGHT) {
-    if (d.cid >= g->ring_weights.size()) return true;
-    const RingWeightSlot &rw = g->ring_weights[d.cid];
-    if (me != rw.donor_rank || rw.donor_rank == rw.dst_rank) return true;
-    static thread_local std::vector<struct mesh_xfer> rw_xfers;
-    rw_xfers.clear();
-    const uint32_t ppf = rw.pages_per_frame;
-    const uint32_t src0 = (d.src_page_override != MESH_PAGE_NONE)
-                              ? d.src_page_override
-                              : (rw.src_base_page + d.g_slot * ppf);
-    const uint32_t dst_node = g->nodes[rw.dst_rank];
-    const uint32_t *dland = rw.land[rw.dst_rank].data() + static_cast<size_t>(d.g_slot) * ppf;
-    const uint32_t p_start = d.pages_sent;
-    const uint32_t burst = (d.pacing_bulk8 > 0u && d.prio >= 2u) ? (static_cast<uint32_t>(d.pacing_bulk8) * 8u) : ppf;
-    const uint32_t p_end = std::min<uint32_t>(ppf, p_start + burst);
-    for (uint32_t p = p_start; p < p_end; ++p) {
-      rw_xfers.push_back(mesh_xfer{
-          .src_page = src0 + p,
-          .bytes = (p + 1u == ppf) ? rw.last_page_bytes : MESH_PAGE_BYTES,
-          .dst_node = dst_node,
-          .dst_index = dland[p],
-      });
-    }
-    if (!rw_xfers.empty()) mesh_write(&g->ctx, rw_xfers.data(), static_cast<uint32_t>(rw_xfers.size()));
-    d.pages_sent = p_end;
-    return p_end >= ppf;
-  }
-  submit_db(g, d);
-  return true;
+  const uint32_t ppf = (d.kind == DB_RING_WEIGHT && d.cid < g->ring_weights.size())
+                           ? g->ring_weights[d.cid].pages_per_frame
+                           : d.n_pages;
+  const uint32_t p_start = d.pages_sent;
+  // Mid-frame bulk8 preemption for ANY slack-positive doorbell (prio >= 1 crossings OR prio >= 2 ring prefetches)
+  const uint32_t burst = (d.pacing_bulk8 > 0u && d.prio >= 1u)
+                             ? (static_cast<uint32_t>(d.pacing_bulk8) * 8u)
+                             : ppf;
+  const uint32_t p_end = std::min<uint32_t>(ppf, p_start + burst);
+  const bool done = submit_db_range(g, d, p_start, p_end);
+  d.pages_sent = done ? ppf : p_end;
+  return done;
 }
 
 static void worker_fn(mesh_graph *g) {
@@ -4390,25 +4369,46 @@ static void worker_fn(mesh_graph *g) {
       g->ret_head.store(rhead, std::memory_order_release);
     }
 
-    // 2. Coflow Priority + Varys SEBF + Preemptive Bulk8 Arbitration:
-    //    Always select the highest-priority (lowest prio), smallest remaining page count ready
-    //    doorbell in [phead, phead + kLookahead). Background prefetches (prio >= 2, pacing_bulk8 > 0)
-    //    yield after pacing_bulk8 * 8 pages so zero-slack TP coflows preempt within <= 1 bulk8 burst!
+    // 2. True Coflow-Level Priority + Varys SEBF + Mid-Frame Preemptive Bulk8 Arbitration:
+    //    Fast path: in-order critical TP doorbell (prio == 0, coflow_id == 0) at phead dispatches in O(1).
+    //    General path: aggregate remaining pages per coflow_id across [phead, phead + kLookahead), then
+    //    pick the ready doorbell minimizing (prio, coflow_rem_pages, single_rem_pages). Any slack-positive
+    //    doorbell (prio >= 1, pacing_bulk8 > 0) yields after pacing_bulk8 * 8 pages so critical TP preempts!
     const uint64_t p_lim = std::min<uint64_t>(enc_seq, phead + kLookahead);
     uint64_t best_s = UINT64_MAX;
-    uint32_t best_prio = UINT32_MAX;
-    uint32_t best_rem = UINT32_MAX;
-    for (uint64_t ps = phead; ps < p_lim; ++ps) {
-      Doorbell &pd = g->db[ps & kDbRingMask];
-      if ((pd.state_flags & 1u) != 0u) continue;
-      if (pd.pub_seq.load(std::memory_order_acquire) != ps + 1) continue;
-      const uint32_t pr = pd.prio;
-      const uint32_t rem = (pd.n_pages > pd.pages_sent) ? (pd.n_pages - pd.pages_sent) : 0u;
-      if (pr < best_prio || (pr == best_prio && rem < best_rem)) {
-        best_prio = pr;
-        best_rem = rem;
-        best_s = ps;
-        if (pr == 0u && ps == phead) break; // fast path: in-order critical TP doorbell!
+    if (phead < p_lim) {
+      Doorbell &hd = g->db[phead & kDbRingMask];
+      if ((hd.state_flags & 1u) == 0u && hd.prio == 0u && hd.coflow_id == 0u &&
+          hd.pub_seq.load(std::memory_order_acquire) == phead + 1) {
+        best_s = phead;
+      } else {
+        uint32_t cf_rem[256] = {};
+        for (uint64_t ps = phead; ps < p_lim; ++ps) {
+          const Doorbell &pd = g->db[ps & kDbRingMask];
+          if ((pd.state_flags & 1u) != 0u) continue;
+          if (pd.coflow_id != 0u) {
+            const uint32_t rem = (pd.n_pages > pd.pages_sent) ? (pd.n_pages - pd.pages_sent) : 0u;
+            cf_rem[pd.coflow_id] += rem;
+          }
+        }
+        uint32_t best_prio = UINT32_MAX;
+        uint32_t best_cf_rem = UINT32_MAX;
+        uint32_t best_rem = UINT32_MAX;
+        for (uint64_t ps = phead; ps < p_lim; ++ps) {
+          const Doorbell &pd = g->db[ps & kDbRingMask];
+          if ((pd.state_flags & 1u) != 0u) continue;
+          if (pd.pub_seq.load(std::memory_order_acquire) != ps + 1) continue;
+          const uint32_t pr = pd.prio;
+          const uint32_t rem = (pd.n_pages > pd.pages_sent) ? (pd.n_pages - pd.pages_sent) : 0u;
+          const uint32_t cfr = (pd.coflow_id != 0u) ? cf_rem[pd.coflow_id] : rem;
+          if (pr < best_prio ||
+              (pr == best_prio && (cfr < best_cf_rem || (cfr == best_cf_rem && rem < best_rem)))) {
+            best_prio = pr;
+            best_cf_rem = cfr;
+            best_rem = rem;
+            best_s = ps;
+          }
+        }
       }
     }
     if (best_s != UINT64_MAX) {

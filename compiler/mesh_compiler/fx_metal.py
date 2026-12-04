@@ -3955,6 +3955,7 @@ class CompiledFXMetal:
         horiz_packed_meta: dict[tuple[str, ...], tuple[int, int, int]] | None = None,
         page_table_plan: UnifiedPageTablePlan | None = None,
         fabric_collective_schedules: tuple[dict[str, Any], ...] = (),
+        coflow_schedule_plan: Any = None,
     ):
         self._lib = lib
         self._handle = handle
@@ -3965,6 +3966,7 @@ class CompiledFXMetal:
         self._horiz_packed_meta = horiz_packed_meta or {}
         self.page_table_plan = page_table_plan
         self.fabric_collective_schedules = tuple(fabric_collective_schedules)
+        self.coflow_schedule_plan = coflow_schedule_plan
 
     def state_view(self, name: str) -> torch.Tensor:
         """Access-by-view: zero-copy torch.Tensor view directly over the shared Metal state buffer."""
@@ -7588,7 +7590,7 @@ def _emit_compiled_metal_from_ir(
                         _r = vals[_r].alias_of
                     _vw_c1[_r] = max(_vw_c1.get(_r, -1), _w)
 
-        _c1_buckets: dict[tuple[int, int, int, int, int], list[int]] = {}
+        _c1_buckets: dict[tuple[int, int, int, int, int, str], list[int]] = {}
         for _oi, _n in enumerate(ops):
             if (
                 _n.kind == MG_OP_ALLREDUCE
@@ -7606,17 +7608,29 @@ def _emit_compiled_metal_from_ir(
                 _yv = vals.get(_ynm)
                 if (
                     _xv is not None and _yv is not None
-                    and not _xv.is_persistent and _xv.alias_of is None and _xv.buf_id < 0
+                    and not _xv.is_persistent and _xv.buf_id < 0
                     and not _yv.is_persistent and _yv.alias_of is None and _yv.buf_id < 0
                     and _cc_c1.get(_xnm, 0) == 1
-                    and _xnm in _prod_of_c1
                 ):
+                    if _xv.alias_of is None and _xnm in _prod_of_c1:
+                        _mode_tag = ""
+                    elif (
+                        _xv.alias_of is not None
+                        and _xv.alias_of in vals
+                        and not vals[_xv.alias_of].is_persistent
+                        and vals[_xv.alias_of].alias_of is None
+                        and _xv.alias_of in _prod_of_c1
+                    ):
+                        _mode_tag = f"view:{_xv.alias_of}"
+                    else:
+                        continue
                     _key = (
                         _ow_c1[_oi],
                         int(_n.mg_dtype),
                         int(_n.crossing_spec[2]),
                         int(_n.attrs.get("crossing_peer_mask", 0)),
                         int(_n.u[2]),
+                        _mode_tag,
                     )
                     _c1_buckets.setdefault(_key, []).append(_oi)
 
@@ -7624,42 +7638,87 @@ def _emit_compiled_metal_from_ir(
         _c1_insert_after: dict[int, list[IRNode]] = {}
         _c1_seq = 0
         _c1_coalesced = 0
-        for (_w_k, _dt_k, _wm_k, _pm_k, _dim_k), _grp_ois in _c1_buckets.items():
+        for (_w_k, _dt_k, _wm_k, _pm_k, _dim_k, _mode_tag), _grp_ois in _c1_buckets.items():
             if len(_grp_ois) < 2:
                 continue
-            # Ensure all producers are distinct and topologically precede every consumer of every coalesced output
-            _prods = [_prod_of_c1[ops[oi].inputs[0]] for oi in _grp_ois]
-            if len(set(_prods)) != len(_prods):
-                continue
-            _max_prod = max(_prods)
-            _min_cons = min(_first_cons_c1.get(ops[oi].outputs[0], len(ops)) for oi in _grp_ois)
-            if _max_prod >= _min_cons:
-                continue
-            _c1_seq += 1
             _esz_k = int(ops[_grp_ois[0]].crossing_spec[1])
-            _tot_rows = sum(int(ops[oi].u[1]) for oi in _grp_ois)
-            _tot_bytes = _tot_rows * _dim_k * _esz_k
-            _tx_cat_nm = f"__cf_tx_{_c1_seq}"
-            _yo_cat_nm = f"__cf_yo_{_c1_seq}"
-            vals[_tx_cat_nm] = IRValue(_tx_cat_nm, (_tot_rows, _dim_k), _dt_k, _tot_bytes, buf_kind=MG_BUF_TRANSIENT)
-            vals[_yo_cat_nm] = IRValue(_yo_cat_nm, (_tot_rows, _dim_k), _dt_k, _tot_bytes, buf_kind=MG_BUF_TRANSIENT)
-            _row_off = 0
-            for _oi in _grp_ois:
-                _nd_m = ops[_oi]
-                _mr = int(_nd_m.u[1])
-                _boff = _row_off * _dim_k * _esz_k
-                _xnm = _nd_m.inputs[0]
-                _ynm = _nd_m.outputs[0]
-                # Redirect producer's output buffer into a zero-copy view of _tx_cat_nm
-                vals[_xnm].buf_kind = MG_BUF_VIEW
-                vals[_xnm].alias_of = _tx_cat_nm
-                vals[_xnm].alias_byte_off = _boff
-                # Redirect AllReduce's output buffer into a zero-copy view of _yo_cat_nm
-                vals[_ynm].buf_kind = MG_BUF_VIEW
-                vals[_ynm].alias_of = _yo_cat_nm
-                vals[_ynm].alias_byte_off = _boff
-                _row_off += _mr
-                _c1_skip.add(_oi)
+            _min_cons = min(_first_cons_c1.get(ops[oi].outputs[0], len(ops)) for oi in _grp_ois)
+            if _mode_tag.startswith("view:"):
+                _parent_nm = _mode_tag[5:]
+                _max_prod = _prod_of_c1[_parent_nm]
+                if _max_prod >= _min_cons:
+                    continue
+                # Sort by byte offset and verify exact contiguity inside the shared horizontal-GEMM parent buffer
+                _grp_sorted = sorted(_grp_ois, key=lambda oi: int(vals[ops[oi].inputs[0]].alias_byte_off))
+                _base_off = int(vals[ops[_grp_sorted[0]].inputs[0]].alias_byte_off)
+                _cur_off = _base_off
+                _contig = True
+                for _oi in _grp_sorted:
+                    _xv_m = vals[ops[_oi].inputs[0]]
+                    _mb = int(ops[_oi].u[1]) * _dim_k * _esz_k
+                    if int(_xv_m.alias_byte_off) != _cur_off or int(_xv_m.nbytes) != _mb:
+                        _contig = False
+                        break
+                    _cur_off += _mb
+                if not _contig:
+                    continue
+                _grp_ois = _grp_sorted
+                _c1_seq += 1
+                _tot_rows = sum(int(ops[oi].u[1]) for oi in _grp_ois)
+                _tot_bytes = _tot_rows * _dim_k * _esz_k
+                if _base_off == 0 and _tot_bytes == int(vals[_parent_nm].nbytes):
+                    _tx_cat_nm = _parent_nm
+                else:
+                    _tx_cat_nm = f"__cf_txv_{_c1_seq}"
+                    vals[_tx_cat_nm] = IRValue(
+                        _tx_cat_nm, (_tot_rows, _dim_k), _dt_k, _tot_bytes,
+                        buf_kind=MG_BUF_VIEW, alias_of=_parent_nm, alias_byte_off=_base_off,
+                    )
+                _yo_cat_nm = f"__cf_yo_{_c1_seq}"
+                vals[_yo_cat_nm] = IRValue(_yo_cat_nm, (_tot_rows, _dim_k), _dt_k, _tot_bytes, buf_kind=MG_BUF_TRANSIENT)
+                _row_off = 0
+                for _oi in _grp_ois:
+                    _nd_m = ops[_oi]
+                    _mr = int(_nd_m.u[1])
+                    _boff = _row_off * _dim_k * _esz_k
+                    _ynm = _nd_m.outputs[0]
+                    vals[_ynm].buf_kind = MG_BUF_VIEW
+                    vals[_ynm].alias_of = _yo_cat_nm
+                    vals[_ynm].alias_byte_off = _boff
+                    _row_off += _mr
+                    _c1_skip.add(_oi)
+            else:
+                # Ensure all producers are distinct and topologically precede every consumer of every coalesced output
+                _prods = [_prod_of_c1[ops[oi].inputs[0]] for oi in _grp_ois]
+                if len(set(_prods)) != len(_prods):
+                    continue
+                _max_prod = max(_prods)
+                if _max_prod >= _min_cons:
+                    continue
+                _c1_seq += 1
+                _tot_rows = sum(int(ops[oi].u[1]) for oi in _grp_ois)
+                _tot_bytes = _tot_rows * _dim_k * _esz_k
+                _tx_cat_nm = f"__cf_tx_{_c1_seq}"
+                _yo_cat_nm = f"__cf_yo_{_c1_seq}"
+                vals[_tx_cat_nm] = IRValue(_tx_cat_nm, (_tot_rows, _dim_k), _dt_k, _tot_bytes, buf_kind=MG_BUF_TRANSIENT)
+                vals[_yo_cat_nm] = IRValue(_yo_cat_nm, (_tot_rows, _dim_k), _dt_k, _tot_bytes, buf_kind=MG_BUF_TRANSIENT)
+                _row_off = 0
+                for _oi in _grp_ois:
+                    _nd_m = ops[_oi]
+                    _mr = int(_nd_m.u[1])
+                    _boff = _row_off * _dim_k * _esz_k
+                    _xnm = _nd_m.inputs[0]
+                    _ynm = _nd_m.outputs[0]
+                    # Redirect producer's output buffer into a zero-copy view of _tx_cat_nm
+                    vals[_xnm].buf_kind = MG_BUF_VIEW
+                    vals[_xnm].alias_of = _tx_cat_nm
+                    vals[_xnm].alias_byte_off = _boff
+                    # Redirect AllReduce's output buffer into a zero-copy view of _yo_cat_nm
+                    vals[_ynm].buf_kind = MG_BUF_VIEW
+                    vals[_ynm].alias_of = _yo_cat_nm
+                    vals[_ynm].alias_byte_off = _boff
+                    _row_off += _mr
+                    _c1_skip.add(_oi)
             _first_nd = ops[_grp_ois[0]]
             _cf_attrs = {}
             for _ak in ("crossing_peer_mask", "coflow_id", "coflow_priority", "coflow_pacing_bulk8", "fabric_collective_schedule"):
@@ -7712,10 +7771,15 @@ def _emit_compiled_metal_from_ir(
             for i in range(4)
         ]
         _matchings = [((0, 1), (2, 3)), ((0, 2), (1, 3)), ((0, 3), (1, 2))]
-        _best_m = max(
-            _matchings,
-            key=lambda m: (_pair_w[m[0][0]][m[0][1]] + _pair_w[m[1][0]][m[1][1]], min(_pair_w[m[0][0]][m[0][1]], _pair_w[m[1][0]][m[1][1]])),
-        )
+        _cf_plan_h4 = ir_graph.metadata.get("coflow_schedule_plan")
+        _rp_h4 = getattr(_cf_plan_h4, "rank_permutation", ()) if _cf_plan_h4 is not None else ()
+        if len(_rp_h4) == 4 and len(set(_rp_h4)) == 4:
+            _best_m = ((int(_rp_h4[0]), int(_rp_h4[1])), (int(_rp_h4[2]), int(_rp_h4[3])))
+        else:
+            _best_m = max(
+                _matchings,
+                key=lambda m: (_pair_w[m[0][0]][m[0][1]] + _pair_w[m[1][0]][m[1][1]], min(_pair_w[m[0][0]][m[0][1]], _pair_w[m[1][0]][m[1][1]])),
+            )
         _worst_m = min(
             _matchings,
             key=lambda m: (_pair_w[m[0][0]][m[0][1]] + _pair_w[m[1][0]][m[1][1]]),
@@ -7848,17 +7912,6 @@ def _emit_compiled_metal_from_ir(
                     and _a0.outputs[0] not in _out_set_fq
                     and _cc_fq.get(_a0.outputs[0], 0) == 1
                     and int(_a0.u[2]) <= 8192 and (int(_a0.u[2]) % 64) == 0
-                    and (
-                        int(_a0.u[1]) < 256
-                        or os.environ.get("MESH_STREAM_ALLREDUCE", "1") == "0"
-                        or (
-                            int(_a0.u[1]) >= 1024
-                            and (
-                                (_a0.crossing_spec is not None and int(_a0.crossing_spec[2]) == MG_WIRE_GATHER)
-                                or ((_a0.crossing_spec is None or int(_a0.crossing_spec[2]) < 0) and wm_str == "gather")
-                            )
-                        )
-                    )
                     and _p1.kind == _MG_AIR_FQ
                     and "pack_domain" in _p1.attrs
                     and _p1.attrs["pack_domain"].get("kind") == "quant_row_i8"
@@ -7969,6 +8022,7 @@ def _emit_compiled_metal_from_ir(
 
                     _cf_plan = ir_graph.metadata.get("coflow_schedule_plan")
                     _cut_bw = float(getattr(_cf_plan, "effective_cut_bw_gbs", 20.0)) if _cf_plan is not None else 20.0
+                    _cut_eff = float(getattr(_cf_plan, "cut_efficiency", 0.88)) if _cf_plan is not None else 0.88
                     _wratio = (
                         0.5625 if (_wm_hint == MG_WIRE_NVFP4_PK or (_wm_hint < 0 and wm_str == "nvfp4_pk")) else (
                             0.8125 if (_wm_hint == MG_WIRE_HAD6_PK or (_wm_hint < 0 and wm_str == "had6_pk")) else (
@@ -7983,6 +8037,7 @@ def _emit_compiled_metal_from_ir(
                         wire_ratio=_wratio,
                         is_packed_wire=_is_packed_wm,
                         cut_bw_gbs=_cut_bw,
+                        cut_efficiency=_cut_eff,
                     )
                 Mc = M_tot // C_chunks
                 _ar_is_qi8 = (
@@ -8508,6 +8563,7 @@ def _emit_compiled_metal_from_ir(
         horiz_packed_meta=horiz_packed_meta,
         page_table_plan=pt_plan,
         fabric_collective_schedules=tuple(fabric_schedules),
+        coflow_schedule_plan=ir_graph.metadata.get("coflow_schedule_plan"),
     )
 
 

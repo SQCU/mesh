@@ -2760,6 +2760,42 @@ class CoflowSchedulePlan:
     coalesced_groups: tuple[tuple[int, ...], ...]
     est_total_cct_us: float
     est_exposed_comm_us: float
+    cut_efficiency: float = 0.88
+
+
+def solve_fabric_cut_efficiency(
+    fabric: InterconnectFabric,
+    participants: Sequence[Placement],
+    rank_perm: tuple[int, ...] | None = None,
+) -> float:
+    """Derive bidirectional RDMA cut efficiency directly from link asymmetry and relay reliance.
+
+    Clean symmetric direct 2-node cables sustain ~0.90 of effective RDMA bandwidth; asymmetric
+    multi-node cuts with missing direct edges or 2-hop relay hops incur Steiner fanout & incast
+    contention down to ~0.72.
+    """
+    n = len(participants)
+    if n <= 1:
+        return 1.0
+    p_nodes = [int(p.node_id) for p in participants]
+    direct_bw: dict[tuple[int, int], float] = {}
+    for lk in fabric.links:
+        k = (int(lk.src_node), int(lk.dst_node))
+        direct_bw[k] = direct_bw.get(k, 0.0) + float(lk.effective_bw_gbs("rdma"))
+    if n == 2:
+        has_direct = direct_bw.get((p_nodes[0], p_nodes[1]), 0.0) > 0.0
+        return 0.90 if has_direct else 0.72
+    perm = rank_perm if (rank_perm is not None and len(rank_perm) == n) else tuple(range(n))
+    half = n // 2
+    left = [p_nodes[i] for i in perm[:half]]
+    right = [p_nodes[i] for i in perm[half:]]
+    pair_bws = [direct_bw.get((u, v), 0.0) for u in left for v in right]
+    max_pb = max(pair_bws, default=0.0)
+    min_pb = min(pair_bws, default=0.0)
+    if max_pb <= 0.0:
+        return 0.72
+    sym_ratio = min_pb / max_pb  # 1.0 on uniform full-mesh, 0.0 when any bisection edge is missing
+    return round(0.72 + 0.16 * sym_ratio, 4)
 
 
 def solve_fabric_rank_permutation(
@@ -2835,6 +2871,7 @@ def solve_dependent_flow_chunks(
     wire_ratio: float,
     is_packed_wire: bool,
     cut_bw_gbs: float,
+    cut_efficiency: float = 0.88,
     hop_latency_us: float = 7.0,
     peak_tops: float = 165.0,
 ) -> int:
@@ -2854,8 +2891,8 @@ def solve_dependent_flow_chunks(
     cut_mult = 1.0 if world_size == 2 else (2.0 if world_size == 4 else float(world_size - 1) / max(1.0, world_size / 2.0))
     # Per-chunk command/doorbell dispatch overhead on GPU
     chunk_oh_us = 6.0 if is_packed_wire else 4.5
-    # Fabric links already report effective RDMA throughput; apply a 0.88 bidirectional contention factor
-    bw_b_per_us = max(1.0, float(cut_bw_gbs) * 0.88 * 1e3)
+    # Apply topology-derived bidirectional contention factor (0.90 clean direct TP2, ~0.72 asymmetric TP4 cut)
+    bw_b_per_us = max(1.0, float(cut_bw_gbs) * max(0.5, min(1.0, float(cut_efficiency))) * 1e3)
 
     best_c = 1
     best_us = float("inf")
@@ -2915,6 +2952,7 @@ def solve_coflow_and_dependent_flows(
       5. Joint compute+comm dependent-flow chunk count C for every streamable TP AllReduce.
     """
     rank_perm, cut_bw_gbs = solve_fabric_rank_permutation(fabric, participants)
+    cut_eff = solve_fabric_cut_efficiency(fabric, participants, rank_perm)
     if not flow_nodes:
         return CoflowSchedulePlan(
             fabric_id=fabric.fabric_id,
@@ -2925,6 +2963,7 @@ def solve_coflow_and_dependent_flows(
             coalesced_groups=(),
             est_total_cct_us=0.0,
             est_exposed_comm_us=0.0,
+            cut_efficiency=cut_eff,
         )
 
     bw_b_per_us = max(1.0, cut_bw_gbs * 1e3)
@@ -3012,6 +3051,7 @@ def solve_coflow_and_dependent_flows(
                 wire_ratio=m0.wire_ratio,
                 is_packed_wire=m0.is_packed_wire,
                 cut_bw_gbs=cut_bw_gbs,
+                cut_efficiency=cut_eff,
                 hop_latency_us=min_lat_us,
             )
 
@@ -3050,6 +3090,7 @@ def solve_coflow_and_dependent_flows(
         coalesced_groups=tuple(coalesced),
         est_total_cct_us=round(total_cct, 3),
         est_exposed_comm_us=round(exposed, 3),
+        cut_efficiency=cut_eff,
     )
 
 
