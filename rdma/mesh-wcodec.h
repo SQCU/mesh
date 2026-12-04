@@ -5632,6 +5632,34 @@ void mg_wcodec_i8_nax_fc_64(
 //   - b=4:   4x uint32 registers (lut_w0..w3) -> 2-level select + shift (0 SRAM reads)!
 //   - b=6:   64-byte threadgroup int8_t sm_lut[64] (1 cacheline)!
 constant uint FC_LUT_BITS [[function_constant(10)]];
+constant uint FC_FUSED_PUB [[function_constant(11)]];
+
+inline void mg_wcodec_pub_arrive(
+    device ulong* pub_ring,
+    device atomic_uint* pub_done,
+    constant uint* pub_cfg,
+    uint strip_idx,
+    uint tid) {
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, static_cast<thread_scope>(3));
+  threadgroup_barrier(mem_flags::mem_device);
+  if (tid == 0u) {
+    const uint n_strips = pub_cfg[0];
+    const uint arrivals = pub_cfg[1];
+    const uint s_idx = (n_strips > 1u) ? strip_idx : 0u;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, static_cast<thread_scope>(3));
+    if (atomic_fetch_add_explicit(pub_done + s_idx, 1u, memory_order_relaxed) == arrivals - 1u) {
+      atomic_store_explicit(pub_done + s_idx, 0u, memory_order_relaxed);
+      const uint base_i = pub_cfg[4u + s_idx * 2u];
+      const uint cnt = pub_cfg[5u + s_idx * 2u];
+      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, static_cast<thread_scope>(3));
+      for (uint k = 0u; k < cnt; ++k) {
+        const ulong tok = ulong(pub_cfg[base_i + k * 3u + 1u]) | (ulong(pub_cfg[base_i + k * 3u + 2u]) << 32);
+        ((volatile coherent(system) device ulong*)pub_ring)[ulong(pub_cfg[base_i + k * 3u])] = tok;
+      }
+      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, static_cast<thread_scope>(3));
+    }
+  }
+}
 
 inline int8_t mg_lut_reg_lookup(uint idx, uint w0, uint w1, uint w2, uint w3, const threadgroup int8_t* sm_lut) {
   (void)w0; (void)w1; (void)w2; (void)w3;
@@ -5648,6 +5676,10 @@ void mg_wcodec_stream_lut_i8_nax_64(
     const device int8_t* w_lut [[buffer(4)]],
     device uchar* Y [[buffer(5)]],
     constant MgWcodecGemmParams& p [[buffer(6)]],
+    device uchar* pub_send [[buffer(7), function_constant(FC_FUSED_PUB)]],
+    device ulong* pub_ring [[buffer(8), function_constant(FC_FUSED_PUB)]],
+    device atomic_uint* pub_done [[buffer(9), function_constant(FC_FUSED_PUB)]],
+    constant uint* pub_cfg [[buffer(10), function_constant(FC_FUSED_PUB)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -5662,10 +5694,15 @@ void mg_wcodec_stream_lut_i8_nax_64(
       const uint r_glob = row_tg + (idx >> 6u);
       const uint c_glob = col_tg + (idx & 63u);
       if (r_glob < M && c_glob < N) {
-        mg_apply_out_epilogue(
-            Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
-            0.0f, p.accum_out, p.softcap, p.out_dtype);
+        const ulong out_off = ulong(r_glob) * ulong(N) + ulong(c_glob);
+        mg_apply_out_epilogue(Y, out_off, 0.0f, p.accum_out, p.softcap, p.out_dtype);
+        if (FC_FUSED_PUB != 0u && pub_cfg[2] != 0u) {
+          ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(0.0f);
+        }
       }
+    }
+    if (FC_FUSED_PUB != 0u) {
+      mg_wcodec_pub_arrive(pub_ring, pub_done, pub_cfg, group.x, tid);
     }
     return;
   }
@@ -5801,12 +5838,17 @@ void mg_wcodec_stream_lut_i8_nax_64(
         uint c_glob = col_tg + c_loc;
         if (r_glob < M && c_glob < N) {
           float v = float(acc_i[i]) * sm_sx[r_loc] * sm_sw[c_loc];
-          mg_apply_out_epilogue(
-              Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
-              v, p.accum_out, p.softcap, p.out_dtype);
+          const ulong out_off = ulong(r_glob) * ulong(N) + ulong(c_glob);
+          mg_apply_out_epilogue(Y, out_off, v, p.accum_out, p.softcap, p.out_dtype);
+          if (FC_FUSED_PUB != 0u && pub_cfg[2] != 0u) {
+            ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(v);
+          }
         }
       }
     }
+  }
+  if (FC_FUSED_PUB != 0u) {
+    mg_wcodec_pub_arrive(pub_ring, pub_done, pub_cfg, group.x, tid);
   }
 }
 
@@ -5822,6 +5864,10 @@ void mg_wcodec_stream_lut_i8_nax_32_ks4(
     const device int8_t* w_lut [[buffer(4)]],
     device uchar* Y [[buffer(5)]],
     constant MgWcodecGemmParams& p [[buffer(6)]],
+    device uchar* pub_send [[buffer(7), function_constant(FC_FUSED_PUB)]],
+    device ulong* pub_ring [[buffer(8), function_constant(FC_FUSED_PUB)]],
+    device atomic_uint* pub_done [[buffer(9), function_constant(FC_FUSED_PUB)]],
+    constant uint* pub_cfg [[buffer(10), function_constant(FC_FUSED_PUB)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -5836,10 +5882,15 @@ void mg_wcodec_stream_lut_i8_nax_32_ks4(
       const uint r_glob = row_tg + (idx >> 5u);
       const uint c_glob = col_tg + (idx & 31u);
       if (r_glob < M && c_glob < N) {
-        mg_apply_out_epilogue(
-            Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
-            0.0f, p.accum_out, p.softcap, p.out_dtype);
+        const ulong out_off = ulong(r_glob) * ulong(N) + ulong(c_glob);
+        mg_apply_out_epilogue(Y, out_off, 0.0f, p.accum_out, p.softcap, p.out_dtype);
+        if (FC_FUSED_PUB != 0u && pub_cfg[2] != 0u) {
+          ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(0.0f);
+        }
       }
+    }
+    if (FC_FUSED_PUB != 0u) {
+      mg_wcodec_pub_arrive(pub_ring, pub_done, pub_cfg, group.x, tid);
     }
     return;
   }
@@ -5963,10 +6014,15 @@ void mg_wcodec_stream_lut_i8_nax_32_ks4(
     if (r_glob < M && c_glob < N) {
       const int32_t sum_i = sm_red[0][idx] + sm_red[1][idx] + sm_red[2][idx] + sm_red[3][idx];
       const float v = float(sum_i) * sm_sx[r_loc] * sm_sw[c_loc];
-      mg_apply_out_epilogue(
-          Y, ulong(r_glob) * ulong(N) + ulong(c_glob),
-          v, p.accum_out, p.softcap, p.out_dtype);
+      const ulong out_off = ulong(r_glob) * ulong(N) + ulong(c_glob);
+      mg_apply_out_epilogue(Y, out_off, v, p.accum_out, p.softcap, p.out_dtype);
+      if (FC_FUSED_PUB != 0u && pub_cfg[2] != 0u) {
+        ((volatile coherent(system) device bfloat*)pub_send)[out_off] = bfloat(v);
+      }
     }
+  }
+  if (FC_FUSED_PUB != 0u) {
+    mg_wcodec_pub_arrive(pub_ring, pub_done, pub_cfg, group.x, tid);
   }
 }
 )MSL";

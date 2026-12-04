@@ -204,6 +204,11 @@ struct CrossingSlot {
   uint32_t direct_port_heads[kGenSlots][8] = {};
   uint32_t direct_tail_head[kGenSlots] = {MESH_PAGE_NONE, MESH_PAGE_NONE, MESH_PAGE_NONE, MESH_PAGE_NONE};
   uint32_t static_src_page[kGenSlots] = {MESH_PAGE_NONE, MESH_PAGE_NONE, MESH_PAGE_NONE, MESH_PAGE_NONE};
+  static constexpr uint32_t kMaxRowStrips = 16u;
+  uint32_t strip_count = 0;
+  uint32_t strip_pages = 0;
+  uint32_t strip_port_heads[kGenSlots][kMaxRowStrips][8] = {};
+  uint32_t strip_tail_head[kGenSlots][kMaxRowStrips] = {};
 };
 
 struct RingWeightSlot {
@@ -5077,6 +5082,29 @@ static inline DirectPushBatch build_direct_push_batch(mesh_graph *g, const Cross
   return b;
 }
 
+static inline DirectPushBatch build_direct_push_batch_strip(mesh_graph *g, const CrossingSlot &c, uint32_t g_slot,
+                                                            uint32_t strip_idx, uint16_t ep) {
+  DirectPushBatch b{};
+  const uint32_t mask = g->gpu_ring_slots - 1u;
+  const uint32_t np = std::min<uint32_t>(g->direct_num_ports, 8u);
+  for (uint32_t p = 0; p < np; ++p) {
+    const uint32_t dp = c.strip_port_heads[g_slot][strip_idx][p];
+    if (dp == MESH_PAGE_NONE) continue;
+    const uint32_t rslot = static_cast<uint32_t>((g->direct_port_prod[p]++) & mask);
+    b.off[b.count] = g->direct_port_u64_off[p] + rslot;
+    b.tok[b.count] = (static_cast<uint64_t>(ep) << 32) | static_cast<uint64_t>(dp + 1u);
+    b.count++;
+  }
+  const uint32_t tq = c.strip_tail_head[g_slot][strip_idx];
+  if (tq != MESH_PAGE_NONE && b.count < 9u) {
+    const uint32_t rslot = static_cast<uint32_t>((g->gpu_ring_prod++) & mask);
+    b.off[b.count] = g->gpu_ring_u64_off + rslot;
+    b.tok[b.count] = (static_cast<uint64_t>(ep) << 32) | static_cast<uint64_t>(tq + 1u);
+    b.count++;
+  }
+  return b;
+}
+
 static inline void encode_gpu_direct_push_batch(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
                                                 const DirectPushBatch &b) {
   if (b.count == 0u) return;
@@ -8379,8 +8407,58 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                   ? 0u
                   : ((((op.u[6] >> 22u) & 0x7u) != 0u) ? ((op.u[6] >> 22u) & 0x7u) : 2u);
               const bool use_ks4_32 = (M <= 64u && (K >= 256u));
+              const uint32_t tsz_l = use_ks4_32 ? 32u : 64u;
+              const uint32_t grid_x = (M + tsz_l - 1u) / tsz_l;
+              const uint32_t grid_y = (N + tsz_l - 1u) / tsz_l;
+
+              // Check if we can fuse zero-copy / coherent multi-port direct_rings publish (with optional row-strip streaming!).
+              bool fused_pub = false;
+              uint32_t pub_cfg_words[4 + CrossingSlot::kMaxRowStrips * (2 + 9 * 3)] = {};
+              uint32_t pub_cfg_len = 0;
+              id<MTLBuffer> send_buf = by.mtl;
+              NSUInteger send_off = by.off;
+              if (do_pub && !is_packed && g->gpu_ring_id >= 0) {
+                CrossingSlot &c = g->crossings[cid];
+                const bool widen = (c.wire_mode == MG_WIRE_F32 && op.dtype == MG_DTYPE_BF16);
+                if (!widen && c.direct_gpu_ring) {
+                  const uint32_t zc_page = buf_mesh0_page_at(g, by.mtl, by.off, static_cast<uint64_t>(c.n_elems) * c.esize);
+                  const uint32_t src_page = (zc_page != MESH_PAGE_NONE)
+                      ? zc_page
+                      : ((c.src_base_page != MESH_PAGE_NONE) ? (c.src_base_page + g_slot * c.pages_per_frame * c.tx_frames) : MESH_PAGE_NONE);
+                  if (c.static_src_page[g_slot] == src_page) {
+                    const uint16_t ep = crossing_epoch(g, cid);
+                    c.active_db_slot = 0xffffffffu;
+                    c.active_db_seq = ep;
+                    const bool write_send = (zc_page == MESH_PAGE_NONE);
+                    if (write_send) send_buf = crossing_send_buf(g, c, g_slot, send_off);
+                    const bool use_strips = (c.strip_count > 1u && c.strip_count == grid_x);
+                    const uint32_t n_strips = use_strips ? c.strip_count : 1u;
+                    pub_cfg_words[0] = n_strips;
+                    pub_cfg_words[1] = use_strips ? grid_y : (grid_x * grid_y);
+                    pub_cfg_words[2] = write_send ? 1u : 0u;
+                    pub_cfg_words[3] = 0x8000u;
+                    uint32_t cur_w = 4u + n_strips * 2u;
+                    for (uint32_t s = 0; s < n_strips; ++s) {
+                      DirectPushBatch dbatch = use_strips
+                          ? build_direct_push_batch_strip(g, c, g_slot, s, ep)
+                          : build_direct_push_batch(g, c, g_slot, ep);
+                      pub_cfg_words[4u + s * 2u] = cur_w;
+                      pub_cfg_words[5u + s * 2u] = dbatch.count;
+                      for (uint32_t k = 0; k < dbatch.count; ++k) {
+                        pub_cfg_words[cur_w++] = dbatch.off[k];
+                        pub_cfg_words[cur_w++] = static_cast<uint32_t>(dbatch.tok[k]);
+                        pub_cfg_words[cur_w++] = static_cast<uint32_t>(dbatch.tok[k] >> 32);
+                      }
+                    }
+                    pub_cfg_len = cur_w;
+                    fused_pub = true;
+                  }
+                }
+              }
+
+              const uint32_t fpub_fc = fused_pub ? 1u : 0u;
               const char* kbase = use_ks4_32 ? "mg_wcodec_stream_lut_i8_nax_32_ks4" : "mg_wcodec_stream_lut_i8_nax_64";
-              std::string key = std::string(kbase) + "_b" + std::to_string(b_bits);
+              std::string key = std::string(kbase) + "_b" + std::to_string(b_bits) + "_p" + std::to_string(fpub_fc);
               id<MTLComputePipelineState> lut_pso = nil;
               auto it_p = g->psos.find(key);
               if (it_p != g->psos.end()) {
@@ -8388,6 +8466,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               } else {
                 MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
                 [fcv setConstantValue:&b_bits type:MTLDataTypeUInt atIndex:10];
+                [fcv setConstantValue:&fpub_fc type:MTLDataTypeUInt atIndex:11];
                 NSError* ferr = nil;
                 id<MTLFunction> fn = [g->lib_wcodec newFunctionWithName:[NSString stringWithUTF8String:kbase]
                                                          constantValues:fcv error:&ferr];
@@ -8413,10 +8492,16 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               [enc setBuffer:blut.mtl offset:blut.off atIndex:4];
               [enc setBuffer:by.mtl offset:by.off atIndex:5];
               [enc setBytes:&gp length:sizeof(gp) atIndex:6];
-              const uint32_t tsz_l = use_ks4_32 ? 32u : 64u;
-              [enc dispatchThreadgroups:MTLSizeMake((M + tsz_l - 1u) / tsz_l, (N + tsz_l - 1u) / tsz_l, 1)
+              if (fused_pub) {
+                const NSUInteger done_off = static_cast<NSUInteger>(cid & 63u) * 64u;
+                [enc setBuffer:send_buf offset:send_off atIndex:7];
+                [enc setBuffer:g->gpu_ring_buf offset:g->gpu_ring_bias atIndex:8];
+                [enc setBuffer:g->counter_buf offset:done_off atIndex:9];
+                [enc setBytes:pub_cfg_words length:static_cast<NSUInteger>(pub_cfg_len) * sizeof(uint32_t) atIndex:10];
+              }
+              [enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, 1)
                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-              if (do_pub && !is_packed) {
+              if (do_pub && !is_packed && !fused_pub) {
                 if (concurrent) emit_buf_barrier(enc, by.mtl);
                 encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
               }
@@ -13997,9 +14082,26 @@ int mesh_graph_compile(mesh_graph_t *g) {
           const bool zc_ok = (!c_needs_tx_slab[ci] && !c_zc_tx_conflict[ci] && c_zc_tx_page[ci] != MESH_PAGE_NONE && g->page_table_owns_mesh0);
           const bool slab_ok = (c_needs_tx_slab[ci] && c.src_base_page != MESH_PAGE_NONE);
           const bool is_hier_phase = (nr > 2u && c.peer_mask != 0u && static_cast<uint32_t>(__builtin_popcount(c.peer_mask)) < (nr - 1u));
+          // Detect whether a StreamLutCode / ATOM_ZERO WCODEC_LINEAR_PUBLISH op targets this crossing
+          // so we can build per-row-strip streaming static descriptors matching its exact grid_x!
+          uint32_t desired_strips = 0u;
+          for (const auto &op : g->ops) {
+            if (op.kind == MG_OP_WCODEC_LINEAR_PUBLISH && op.u[7] == ci) {
+              const MgCodecDesc cd = mg_codec_desc_decode(op.u[3], op.u[6]);
+              if (cd.atom == MG_ATOM_ZERO || cd.atom == MG_ATOM_STREAM_LUT_I8) {
+                const uint32_t op_m = op.u[0];
+                const uint32_t tsz_op = (op_m <= 64u && op.u[2] >= 256u) ? 32u : 64u;
+                const uint32_t gx = (op_m + tsz_op - 1u) / tsz_op;
+                if (gx >= 2u && gx <= CrossingSlot::kMaxRowStrips &&
+                    (c.pages_per_frame % gx) == 0u && ((c.pages_per_frame / gx) % 8u) == 0u) {
+                  desired_strips = gx;
+                }
+              }
+            }
+          }
           if (!gather_wire(c.wire_mode) || c.ep_crossing || c.is_argmax || c.ep_reduce ||
               c.prio > 0u || c.pacing_bulk8 > 0u ||
-              (!is_hier_phase && c.wire_mode == MG_WIRE_GATHER && c.pages_per_frame >= 512u) ||
+              (desired_strips == 0u && !is_hier_phase && c.wire_mode == MG_WIRE_GATHER && c.pages_per_frame >= 512u) ||
               (!zc_ok && !slab_ok)) continue;
           bool all_ok = true;
           const uint32_t ppf = c.pages_per_frame;
@@ -14068,6 +14170,55 @@ int mesh_graph_compile(mesh_graph_t *g) {
             for (uint32_t p = 0; p < 8u; ++p) c.direct_port_heads[g_slot][p] = pheads[p];
             c.direct_tail_head[g_slot] = thead;
             c.static_src_page[g_slot] = src0;
+            // Build per-row-strip streaming static descriptor chains when desired_strips >= 2!
+            if (desired_strips >= 2u) {
+              const uint32_t sp = ppf / desired_strips;
+              bool strips_ok = true;
+              for (uint32_t s = 0; s < desired_strips; ++s) {
+                const uint32_t p_lo = s * sp;
+                const uint32_t p_hi = p_lo + sp;
+                std::vector<struct mesh_xfer> sxfers;
+                sxfers.reserve(static_cast<size_t>(sp) * (nr - 1u));
+                for (uint32_t p0 = p_lo; p0 < p_hi; p0 += 8u) {
+                  const uint32_t p1 = std::min<uint32_t>(p_hi, p0 + 8u);
+                  for (uint32_t r = 0; r < nr; ++r) {
+                    if (r == me) continue;
+                    if (c.peer_mask != 0u && ((c.peer_mask >> r) & 1u) == 0u) continue;
+                    const uint32_t dst_node = g->nodes[r];
+                    const uint32_t *dland = c.land[r].data() + frame_off;
+                    for (uint32_t p = p0; p < p1; ++p) {
+                      sxfers.push_back(mesh_xfer{
+                          .src_page = src0 + (c.tx_frames > 1 ? r * ppf : 0u) + p,
+                          .bytes = (p + 1u == ppf) ? c.last_page_bytes : MESH_PAGE_BYTES,
+                          .dst_node = dst_node,
+                          .dst_index = dland[p],
+                      });
+                    }
+                  }
+                }
+                const uint32_t smax_d = static_cast<uint32_t>((sxfers.size() + 239u) / 240u) * 2u + 16u;
+                std::vector<uint32_t> sdpages(smax_d, MESH_PAGE_NONE);
+                uint32_t snd = 0;
+                uint32_t spheads[8];
+                for (uint32_t p = 0; p < 8u; ++p) spheads[p] = MESH_PAGE_NONE;
+                uint32_t sthead = MESH_PAGE_NONE;
+                if (mesh_static_direct_build(&g->ctx, sxfers.data(), static_cast<uint32_t>(sxfers.size()),
+                                             spheads, g->direct_num_ports, &sthead,
+                                             sdpages.data(), smax_d, &snd) != 0 || snd == 0u) {
+                  strips_ok = false;
+                  break;
+                }
+                for (uint32_t k = 0; k < snd; ++k) g->static_desc_pages.push_back(sdpages[k]);
+                for (uint32_t p = 0; p < 8u; ++p) c.strip_port_heads[g_slot][s][p] = spheads[p];
+                c.strip_tail_head[g_slot][s] = sthead;
+              }
+              if (strips_ok) {
+                c.strip_count = desired_strips;
+                c.strip_pages = sp;
+              } else {
+                c.strip_count = 0u;
+              }
+            }
           }
           c.direct_gpu_ring = all_ok;
         }
