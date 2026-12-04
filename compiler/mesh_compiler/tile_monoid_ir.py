@@ -441,6 +441,7 @@ class WireCodecSpec:
 
 WIRE_CODEC_RAW_U8 = WireCodecSpec("raw_u8", RED_SUM_F32, 8.0, "id")
 WIRE_CODEC_BF16 = WireCodecSpec("bf16", RED_SUM_F32, 16.0, "id")
+WIRE_CODEC_HAD8 = WireCodecSpec("had8", RED_SUM_HAD_I8, 8.5, "fwht64")
 WIRE_CODEC_HAD6_PK = WireCodecSpec("had6_pk", RED_SUM_HAD_I6, 6.5, "fwht64")
 WIRE_CODEC_HAD8_GATHER = WireCodecSpec("had8_gather", RED_SUM_HAD_I8, 8.5, "fwht64")
 
@@ -2622,7 +2623,12 @@ def _evaluate_candidate_plan(
             raw_tf = alu_tf if (exec_mode == "gemv" or sop.mma_spec is None) else node.mma_tflops(sop.hw_operand)
             if exec_mode == "gemv" and sop.rhs_atom != TensorAtom.BF16:
                 raw_tf = raw_tf / 2.5
-            eff_tf = max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff
+            smem_rf_eff = (
+                min(1.0, float(bm * bn) / max(1.0, float(bm + bn) * 48.0))
+                if (exec_mode == "mma" and cu.usable_sram_bytes >= 64 * 1024 and sop.rhs_atom == TensorAtom.NVFP4_E2M1)
+                else 1.0
+            )
+            eff_tf = max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff * smem_rf_eff
             t_s = (flops_s / (eff_tf * 1e12)) * 1e6
             if sop.rhs_atom == TensorAtom.INT4_SYM and exec_mode == "mma":
                 t_unpack = (prog.batch * n_eff * ks * 1.5 / (alu_tf * 1e12)) * 1e6
@@ -2740,6 +2746,7 @@ def pass_select_pareto_tile_plans(
             (64, 128, 64, 3, 4),
             (128, 64, 64, 3, 4),
             (64, 256, 64, 4, 8),
+            (128, 128, 64, 2, 8),
             (128, 128, 64, 3, 8),
             (128, 128, 128, 3, 8),
         )
