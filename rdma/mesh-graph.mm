@@ -3463,10 +3463,13 @@ struct mesh_graph {
   id<MTLBuffer> wcodec_scratch = nil;
   size_t wcodec_scratch_bytes = 0;
   id<MTLBuffer> page_table_buf = nil;
+  NSUInteger page_table_off = 0;
   uint64_t page_table_bytes = 0;
   uint32_t page_table_page_bytes = 4096;
   bool page_table_is_mesh0 = false;
+  bool page_table_owns_mesh0 = false;
   uint32_t page_table_mesh0_base = 0;
+  uint32_t page_table_mesh0_pages = 0;
   uint64_t transient_raw_bytes = 0;
   uint64_t transient_peak_bytes = 0;
   uint64_t bound_transient_gen = 0;
@@ -4197,18 +4200,10 @@ static uint32_t alloc_db(mesh_graph *g, uint32_t kind, uint32_t cid, uint32_t g_
 }
 
 static inline uint32_t buf_mesh0_page_at(const mesh_graph *g, id<MTLBuffer> mtl, uint64_t off, uint64_t nbytes) {
-  if (!g || !g->attached || !mtl || nbytes == 0u) return MESH_PAGE_NONE;
-  if (g->page_table_is_mesh0 && mtl == g->page_table_buf &&
-      (off % MESH_PAGE_BYTES) == 0u &&
-      (off + nbytes) <= g->page_table_bytes) {
-    return g->page_table_mesh0_base + static_cast<uint32_t>(off / MESH_PAGE_BYTES);
-  }
-  if (g->arena_buf && mtl == g->arena_buf && off >= g->arena_bias &&
-      ((off - g->arena_bias) % MESH_PAGE_BYTES) == 0u &&
-      (off + nbytes) <= [g->arena_buf length]) {
-    return static_cast<uint32_t>((off - g->arena_bias) / MESH_PAGE_BYTES);
-  }
-  return MESH_PAGE_NONE;
+  if (!g || !g->attached || !g->arena_buf || mtl != g->arena_buf || nbytes == 0u) return MESH_PAGE_NONE;
+  if (off < g->arena_bias || ((off - g->arena_bias) % MESH_PAGE_BYTES) != 0u) return MESH_PAGE_NONE;
+  if ((off + nbytes) > [g->arena_buf length]) return MESH_PAGE_NONE;
+  return static_cast<uint32_t>((off - g->arena_bias) / MESH_PAGE_BYTES);
 }
 
 static inline void encode_doorbell_pub(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
@@ -4255,8 +4250,9 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
     c->active_db_seq = seq;
   }
 
-  const NSUInteger send_off = do_pub ? (g->arena_bias + static_cast<NSUInteger>(c->src_base_page + g_slot * c->pages_per_frame) * MESH_PAGE_BYTES) : 0;
-  const NSUInteger done_off = do_pub ? (static_cast<NSUInteger>(op.u[3] & 63u) * 64u) : 0;
+  const bool inline_pub = do_pub && !is_packed && (zc_by_page == MESH_PAGE_NONE);
+  const NSUInteger send_off = inline_pub ? (g->arena_bias + static_cast<NSUInteger>(c->src_base_page + g_slot * c->pages_per_frame) * MESH_PAGE_BYTES) : 0;
+  const NSUInteger done_off = inline_pub ? (static_cast<NSUInteger>(op.u[3] & 63u) * 64u) : 0;
 
   if (op.dtype == MG_DTYPE_BF16) {
     if ((!do_pub || zc_by_page != MESH_PAGE_NONE) && g->lib_air && M >= 32u && (K % 64u == 0u)) {
@@ -4310,7 +4306,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
     }
     // 1. M=1,2: M5-Ultra tuned tiled_rows (gemv_rows / gemv_publish)
     if (M <= 2 && K % 32 == 0) {
-      const char *kbase = (do_pub && !is_packed) ? "gemv_publish" : "gemv_rows";
+      const char *kbase = inline_pub ? "gemv_publish" : "gemv_rows";
       const Launch l = launch_for(static_cast<uint32_t>(g->world_size), kbase, N, K);
       const uint32_t rows_per_tg = (l.sg / l.s) * l.rows;
       if (N % rows_per_tg == 0 && K % (l.s * l.vec) == 0) {
@@ -4319,7 +4315,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
         [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
         [enc setBuffer:by.mtl offset:by.off atIndex:2];
-        if (do_pub && !is_packed) {
+        if (inline_pub) {
           [enc setBuffer:g->arena_buf offset:send_off atIndex:3];
           [enc setBuffer:g->db_buf offset:0 atIndex:4];
           [enc setBuffer:g->counter_buf offset:done_off atIndex:5];
@@ -4330,6 +4326,10 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
           [enc setBytes:dims length:sizeof(dims) atIndex:3];
         }
         [enc dispatchThreadgroups:MTLSizeMake(N / rows_per_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * l.sg, 1, 1)];
+        if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
+          if (concurrent) emit_buf_barrier(enc, by.mtl);
+          encode_doorbell_pub(g, enc, db_slot, seq);
+        }
         return;
       }
     }
@@ -4338,7 +4338,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       const int passes = static_cast<int>((M + 7) / 8);
       const int nv = static_cast<int>((M + passes - 1) / passes);
       const int kl = (passes == 1) ? 32 : 16;
-      const std::string kn = std::string((do_pub && !is_packed) ? "gemm_publish_wide_" : "gemm_rows_wide_") +
+      const std::string kn = std::string(inline_pub ? "gemm_publish_wide_" : "gemm_rows_wide_") +
                              std::to_string(nv) + "_" + std::to_string(kl);
       id<MTLComputePipelineState> pso = get_pso(g, g->lib_gemm, kn);
       [enc setComputePipelineState:pso];
@@ -4347,7 +4347,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       [enc setBuffer:by.mtl offset:by.off atIndex:3];
       const int dims[5] = {static_cast<int>(K), static_cast<int>(N), static_cast<int>(M), static_cast<int>(K), static_cast<int>(K)};
       [enc setBytes:dims length:sizeof(dims) atIndex:4];
-      if (do_pub && !is_packed) {
+      if (inline_pub) {
         [enc setBuffer:g->arena_buf offset:send_off atIndex:5];
         [enc setBuffer:g->db_buf offset:0 atIndex:6];
         [enc setBuffer:g->counter_buf offset:done_off atIndex:7];
@@ -4357,10 +4357,13 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       const int rows_per_tg = (32 / kl) * (kl / 8);
       [enc dispatchThreadgroups:MTLSizeMake(passes, (static_cast<int>(N) + rows_per_tg - 1) / rows_per_tg, 1)
           threadsPerThreadgroup:MTLSizeMake(32 * (kl / 8), 1, 1)];
+      if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
+        if (concurrent) emit_buf_barrier(enc, by.mtl);
+        encode_doorbell_pub(g, enc, db_slot, seq);
+      }
       return;
     }
     // 3. M>=16, N%32==0, K%64==0: Metal 4 MPP NAX tensor ops (zero-copy /mesh0 page table unlocks fast 64x64 NAX!).
-    const bool inline_pub = do_pub && !is_packed && (zc_by_page == MESH_PAGE_NONE);
     const bool nax_m_ok = (!inline_pub) ? (M >= 16) : (M == 16 || (M >= 32 && M % 32 == 0));
     if (nax_m_ok && N % 32 == 0 && K % 64 == 0) {
       if (!inline_pub && M >= 128 && M % 64 == 0 && N >= 64 && N % 64 == 0) {
@@ -4435,6 +4438,10 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
   [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
   if (do_pub && !is_packed) {
     if (concurrent) emit_buf_barrier(enc, by.mtl);
+    if (zc_by_page != MESH_PAGE_NONE) {
+      encode_doorbell_pub(g, enc, db_slot, seq);
+      return;
+    }
     id<MTLComputePipelineState> ppub = get_pso(g, g->lib_core, op.dtype == MG_DTYPE_F32 ? "mg_write_pub_f32" : "mg_write_pub_bf16");
     [enc setComputePipelineState:ppub];
     [enc setBuffer:by.mtl offset:by.off atIndex:0];
@@ -7059,7 +7066,11 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           const uint32_t sg_tg = (sg_hint_global == 1u || sg_hint_global == 2u || sg_hint_global == 4u)
                                ? sg_hint_global : ((N <= 8192u) ? 2u : 4u);
           const uint32_t rows_tg = use_32l ? sg_tg : (sg_tg * 2u);
-          if (do_pub && !is_packed) {
+          const uint32_t zc_w_page =
+              (do_pub && !is_packed && c->wire_mode != MG_WIRE_F32)
+                  ? buf_mesh0_page_at(g, by.mtl, by.off, static_cast<uint64_t>(M) * N * 2u)
+                  : MESH_PAGE_NONE;
+          if (do_pub && !is_packed && zc_w_page == MESH_PAGE_NONE) {
             uint64_t seq = 0;
             const uint32_t kind = (c->wire_mode == MG_WIRE_GATHER) ? DB_GATHER : DB_REDUCE;
             const uint32_t db_slot = alloc_db(g, kind, cid, g_slot, c->pages_per_frame, c->last_page_bytes, c->red_op, seq);
@@ -7094,6 +7105,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBytes:&gp length:sizeof(gp) atIndex:5];
           [enc dispatchThreadgroups:MTLSizeMake((N + rows_tg - 1u) / rows_tg, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(sg_tg * 32u, 1, 1)];
+          if (do_pub && !is_packed) {
+            if (concurrent) emit_buf_barrier(enc, by.mtl);
+            encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
+          }
           break;
         }
 
@@ -7949,8 +7964,12 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            // Stage 4: L2-resident weighted combine + optional fused /mesh0 publish!
-            const bool fuse_pub = do_pub && !is_packed;
+            // Stage 4: L2-resident weighted combine + zero-copy /mesh0 publish
+            const uint32_t zc_moe_page =
+                (do_pub && !is_packed && c->wire_mode != MG_WIRE_F32)
+                    ? buf_mesh0_page_at(g, by.mtl, by.off, static_cast<uint64_t>(M) * D * 2u)
+                    : MESH_PAGE_NONE;
+            const bool fuse_pub = do_pub && !is_packed && (zc_moe_page == MESH_PAGE_NONE);
             uint32_t db_slot = 0u, wmode = 3u;
             uint64_t seq = 0u;
             NSUInteger send_off = 0u, done_off = 0u;
@@ -7974,6 +7993,10 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBytes:rcfg length:sizeof(rcfg) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, M, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (do_pub && !is_packed && zc_moe_page != MESH_PAGE_NONE) {
+              if (concurrent) emit_buf_barrier(enc, by.mtl);
+              encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
+            }
             break;
           }
 
@@ -7995,8 +8018,13 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
           if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-          // Stage 3: 16-lane sub-warp down_combine (+ optional fused /mesh0 publish!)
-          const bool can_fuse_pub = do_pub && !is_packed && (codec == MG_CODEC_NVFP4 || codec == MG_CODEC_MXFP8);
+          // Stage 3: 16-lane sub-warp down_combine (+ zero-copy /mesh0 publish)
+          const uint32_t zc_dn_page =
+              (do_pub && !is_packed && c->wire_mode != MG_WIRE_F32)
+                  ? buf_mesh0_page_at(g, by.mtl, by.off, static_cast<uint64_t>(M) * D * 2u)
+                  : MESH_PAGE_NONE;
+          const bool can_fuse_pub =
+              do_pub && !is_packed && (zc_dn_page == MESH_PAGE_NONE) && (codec == MG_CODEC_NVFP4 || codec == MG_CODEC_MXFP8);
           if (can_fuse_pub) {
             uint64_t seq = 0;
             const uint32_t kind = (c->wire_mode == MG_WIRE_GATHER) ? DB_GATHER : DB_REDUCE;
@@ -11493,24 +11521,9 @@ mesh_graph_t *mesh_graph_create(int world_size, int rank, const char *comm_id, i
     g->lib_draft = sc.lib_draft;
     g->lib_air = sc.lib_air;
 
-    if (g->world_size > 1) {
-      if (mesh_attach(&g->ctx) != 0) {
-        fprintf(stderr, "mesh-graph: mesh_attach(/mesh0) failed\n");
-        delete g;
-        return nullptr;
-      }
+    if (mesh_attach(&g->ctx) == 0) {
       g->attached = true;
       g->my_node = hdr_node(g->ctx.M);
-      uint32_t boot_timeout_ms = 120000u;
-      if (const char *env_to = getenv("MESH_BOOTSTRAP_TIMEOUT_MS")) {
-        const long v = strtol(env_to, nullptr, 10);
-        if (v >= 1000 && v <= 600000) boot_timeout_ms = static_cast<uint32_t>(v);
-      }
-      if (mesh0_bootstrap_join(g, comm_id, boot_timeout_ms) != 0) {
-        fprintf(stderr, "mesh-graph: /mesh0 bootstrap failed\n");
-        mesh_graph_destroy(g);
-        return nullptr;
-      }
       const uintptr_t t_addr = reinterpret_cast<uintptr_t>(g->ctx.M) + static_cast<uintptr_t>(hdr_table_off(g->ctx.M));
       const uintptr_t t_aln = t_addr & ~static_cast<uintptr_t>(16383u);
       const size_t t_bytes = ((static_cast<size_t>(hdr_entries(g->ctx.M)) * 8u + (t_addr - t_aln) + 16383u) & ~static_cast<size_t>(16383u));
@@ -11529,7 +11542,22 @@ mesh_graph_t *mesh_graph_create(int world_size, int rank, const char *comm_id, i
                                               length:d_bytes
                                              options:MTLResourceStorageModeShared
                                          deallocator:nil];
-
+    } else if (g->world_size > 1) {
+      fprintf(stderr, "mesh-graph: mesh_attach(/mesh0) failed\n");
+      delete g;
+      return nullptr;
+    }
+    if (g->world_size > 1) {
+      uint32_t boot_timeout_ms = 120000u;
+      if (const char *env_to = getenv("MESH_BOOTSTRAP_TIMEOUT_MS")) {
+        const long v = strtol(env_to, nullptr, 10);
+        if (v >= 1000 && v <= 600000) boot_timeout_ms = static_cast<uint32_t>(v);
+      }
+      if (mesh0_bootstrap_join(g, comm_id, boot_timeout_ms) != 0) {
+        fprintf(stderr, "mesh-graph: /mesh0 bootstrap failed\n");
+        mesh_graph_destroy(g);
+        return nullptr;
+      }
       g->db_buf = [g->dev newBufferWithLength:kDbRingSize * sizeof(Doorbell) options:MTLResourceStorageModeShared];
       g->db = static_cast<Doorbell *>([g->db_buf contents]);
       memset(g->db, 0, kDbRingSize * sizeof(Doorbell));
@@ -11560,23 +11588,11 @@ int mesh_graph_add_buffer(mesh_graph_t *g, uint64_t nbytes, int kind,
       b.off = p.off + static_cast<NSUInteger>(parent_off);
       b.host_ptr = p.host_ptr ? (static_cast<uint8_t *>(p.host_ptr) + parent_off) : nullptr;
     } else if (kind == MG_BUF_PAGETABLE) {
-      if (g->page_table_buf && nbytes <= g->page_table_bytes) {
-        b.mtl = g->page_table_buf;
-        b.off = 0;
-        b.host_ptr = [b.mtl contents];
-        b.pinned = true;
-      } else {
-        const size_t pg = std::max<size_t>(g->page_table_page_bytes, 4096u);
-        const size_t alloc_bytes = ((std::max<size_t>(static_cast<size_t>(nbytes), pg) + pg - 1u) / pg) * pg;
-        b.mtl = [g->dev newBufferWithLength:alloc_bytes options:MTLResourceStorageModeShared];
-        if (!b.mtl) return -ENOMEM;
-        memset([b.mtl contents], 0, alloc_bytes);
-        b.off = 0;
-        b.host_ptr = [b.mtl contents];
-        b.pinned = true;
-        g->page_table_buf = b.mtl;
-        g->page_table_bytes = alloc_bytes;
-      }
+      if (!g->page_table_buf || nbytes > g->page_table_bytes) return -EINVAL;
+      b.mtl = g->page_table_buf;
+      b.off = g->page_table_off;
+      b.host_ptr = static_cast<uint8_t *>([b.mtl contents]) + b.off;
+      b.pinned = true;
     } else if (kind == MG_BUF_TRANSIENT) {
       /* Deferred allocation: liveness-colored & aliased into shared transient arena during mesh_graph_compile! */
       b.mtl = nil;
@@ -11622,13 +11638,20 @@ int mesh_graph_import_buffer(mesh_graph_t *g, mesh_graph_t *src_graph, int src_b
 }
 
 int mesh_graph_set_page_table_pool(mesh_graph_t *g, uint64_t total_pages,
-                                   uint32_t page_bytes, int use_mesh0_rdma) {
+                                   uint32_t page_bytes) {
   if (!g || total_pages == 0u) return -EINVAL;
   @autoreleasepool {
     const uint32_t pb = (page_bytes >= 4096u) ? page_bytes : 4096u;
     const uint64_t total_bytes = total_pages * static_cast<uint64_t>(pb);
     g->page_table_page_bytes = pb;
-    if ((use_mesh0_rdma || g->world_size > 1) && g->attached && g->arena_buf) {
+    if (g->attached && g->page_table_owns_mesh0 && g->page_table_mesh0_pages > 0u) {
+      for (uint32_t k = 0; k < g->page_table_mesh0_pages; ++k) {
+        mesh_release(&g->ctx, g->page_table_mesh0_base + k);
+      }
+      g->page_table_owns_mesh0 = false;
+      g->page_table_mesh0_pages = 0u;
+    }
+    if (g->attached && g->arena_buf) {
       const uint32_t m0_pages = static_cast<uint32_t>((total_bytes + MESH_PAGE_BYTES - 1u) / MESH_PAGE_BYTES);
       void *base_ptr = nullptr;
       if (mesh_alloc_contiguous(&g->ctx, m0_pages, nullptr, &base_ptr) == 0 && base_ptr) {
@@ -11636,18 +11659,17 @@ int mesh_graph_set_page_table_pool(mesh_graph_t *g, uint64_t total_pages,
         const uintptr_t a_addr = reinterpret_cast<uintptr_t>([g->arena_buf contents]);
         if (p_addr >= a_addr && (p_addr + total_bytes) <= (a_addr + [g->arena_buf length])) {
           g->page_table_is_mesh0 = true;
+          g->page_table_owns_mesh0 = true;
           g->page_table_mesh0_base = mesh0_page_index(&g->ctx, base_ptr);
-          g->page_table_buf = [g->dev newBufferWithBytesNoCopy:base_ptr
-                                                       length:static_cast<NSUInteger>(total_bytes)
-                                                      options:MTLResourceStorageModeShared
-                                                  deallocator:nil];
-          if (g->page_table_buf) {
-            g->page_table_bytes = total_bytes;
-            return mesh_graph_add_buffer(g, total_bytes, MG_BUF_PAGETABLE, nullptr, -1, 0);
-          }
+          g->page_table_mesh0_pages = m0_pages;
+          g->page_table_buf = g->arena_buf;
+          g->page_table_off = static_cast<NSUInteger>(p_addr - a_addr);
+          g->page_table_bytes = total_bytes;
+          return mesh_graph_add_buffer(g, total_bytes, MG_BUF_PAGETABLE, nullptr, -1, 0);
         }
+        for (uint32_t k = 0; k < m0_pages; ++k) mesh_release(&g->ctx, mesh0_page_index(&g->ctx, base_ptr) + k);
       }
-      fprintf(stderr, "mesh-graph: /mesh0 contiguous page-table allocation failed (%u pages) on world_size=%d\n",
+      fprintf(stderr, "mesh-graph: /mesh0 contiguous page-table allocation failed (%u pages, world_size=%d)\n",
               m0_pages, g->world_size);
       return -ENOMEM;
     }
@@ -11656,8 +11678,11 @@ int mesh_graph_set_page_table_pool(mesh_graph_t *g, uint64_t total_pages,
     g->page_table_buf = [g->dev newBufferWithLength:alloc_bytes options:MTLResourceStorageModeShared];
     if (!g->page_table_buf) return -ENOMEM;
     memset([g->page_table_buf contents], 0, alloc_bytes);
+    g->page_table_off = 0;
     g->page_table_bytes = alloc_bytes;
     g->page_table_is_mesh0 = false;
+    g->page_table_owns_mesh0 = false;
+    g->page_table_mesh0_pages = 0u;
     return mesh_graph_add_buffer(g, alloc_bytes, MG_BUF_PAGETABLE, nullptr, -1, 0);
   }
 }
@@ -11674,10 +11699,13 @@ int mesh_graph_import_page_table_pool(mesh_graph_t *g, mesh_graph_t *src_graph) 
   if (!g || !src_graph || !src_graph->page_table_buf || src_graph->page_table_bytes == 0u) return -EINVAL;
   @autoreleasepool {
     g->page_table_buf = src_graph->page_table_buf;
+    g->page_table_off = src_graph->page_table_off;
     g->page_table_bytes = src_graph->page_table_bytes;
     g->page_table_page_bytes = src_graph->page_table_page_bytes;
     g->page_table_is_mesh0 = src_graph->page_table_is_mesh0;
+    g->page_table_owns_mesh0 = false;
     g->page_table_mesh0_base = src_graph->page_table_mesh0_base;
+    g->page_table_mesh0_pages = src_graph->page_table_mesh0_pages;
     return mesh_graph_add_buffer(g, g->page_table_bytes, MG_BUF_PAGETABLE, nullptr, -1, 0);
   }
 }
@@ -12261,6 +12289,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
       const size_t nc = g->crossings.size();
       std::vector<uint32_t> c_first_w(nc, UINT32_MAX), c_last_w(nc, 0u);
       std::vector<bool> c_needs_tx_slab(nc, false);
+      std::vector<bool> c_seen_tx(nc, false);
       for (size_t ci = 0; ci < nc; ++ci) {
         const auto &c = g->crossings[ci];
         c_needs_tx_slab[ci] = packed_wire(c.wire_mode) || c.ep_crossing || c.is_argmax || (c.wire_mode == MG_WIRE_F32);
@@ -12281,14 +12310,22 @@ int mesh_graph_compile(mesh_graph_t *g) {
         if (cid < nc) {
           if (w < c_first_w[cid]) c_first_w[cid] = w;
           if (w > c_last_w[cid]) c_last_w[cid] = w;
-          if (!c_needs_tx_slab[cid] && tx_buf_id >= 0 && static_cast<size_t>(tx_buf_id) < g->bufs.size()) {
-            const BufSlot &tb = g->bufs[static_cast<size_t>(tx_buf_id)];
-            const auto &c = g->crossings[cid];
-            if (buf_mesh0_page_at(g, tb.mtl, tb.off, static_cast<uint64_t>(c.n_elems) * c.esize) == MESH_PAGE_NONE) {
+          if (!c_needs_tx_slab[cid]) {
+            if (tx_buf_id >= 0 && static_cast<size_t>(tx_buf_id) < g->bufs.size()) {
+              const BufSlot &tb = g->bufs[static_cast<size_t>(tx_buf_id)];
+              const auto &c = g->crossings[cid];
+              c_seen_tx[cid] = true;
+              if (buf_mesh0_page_at(g, tb.mtl, tb.off, static_cast<uint64_t>(c.n_elems) * c.esize) == MESH_PAGE_NONE) {
+                c_needs_tx_slab[cid] = true;
+              }
+            } else {
               c_needs_tx_slab[cid] = true;
             }
           }
         }
+      }
+      for (size_t ci = 0; ci < nc; ++ci) {
+        if (!c_seen_tx[ci]) c_needs_tx_slab[ci] = true;
       }
       // Extend each crossing's liveness to the next causal crossing wave so peer RDMA completes
       // strictly before any physical TX/landing slab is reused.
@@ -12420,12 +12457,33 @@ int mesh_graph_compile(mesh_graph_t *g) {
     if (g->world_size > 1 && g->attached && !g->ring_weights.empty()) {
       for (const char *name : {"mg_ring_weight_send", "mg_ring_weight_land", "mg_ep_doorbell"})
         if (!get_pso(g, g->lib_core, name)) return -EIO;
+      const size_t nrw = g->ring_weights.size();
+      std::vector<bool> rw_needs_tx_slab(nrw, false);
+      std::vector<bool> rw_seen_tx(nrw, false);
+      for (const auto &op : g->ops) {
+        if (op.kind != MG_OP_WEIGHT_RING_FETCH || op.u[4] == 0u || op.u[3] >= nrw) continue;
+        const size_t ri = op.u[3];
+        const auto &rw = g->ring_weights[ri];
+        if (op.in[0] >= 0 && static_cast<size_t>(op.in[0]) < g->bufs.size()) {
+          const BufSlot &bsrc = g->bufs[static_cast<size_t>(op.in[0])];
+          rw_seen_tx[ri] = true;
+          if (buf_mesh0_page_at(g, bsrc.mtl, bsrc.off, rw.nbytes) == MESH_PAGE_NONE) {
+            rw_needs_tx_slab[ri] = true;
+          }
+        } else {
+          rw_needs_tx_slab[ri] = true;
+        }
+      }
+      for (size_t ri = 0; ri < nrw; ++ri) {
+        if (!rw_seen_tx[ri]) rw_needs_tx_slab[ri] = true;
+      }
       uint32_t my_tx_pages = 0;
       uint32_t total_land_idx = 0;
       const uint32_t me = static_cast<uint32_t>(g->rank);
-      for (auto &rw : g->ring_weights) {
+      for (size_t ri = 0; ri < nrw; ++ri) {
+        auto &rw = g->ring_weights[ri];
         if (rw.donor_rank == rw.dst_rank) continue;
-        if (me == rw.donor_rank) my_tx_pages += kGenSlots * rw.pages_per_frame;
+        if (me == rw.donor_rank && rw_needs_tx_slab[ri]) my_tx_pages += kGenSlots * rw.pages_per_frame;
         total_land_idx += kGenSlots * rw.pages_per_frame;
       }
       uint32_t tx_cur = MESH_PAGE_NONE;
@@ -12441,10 +12499,11 @@ int mesh_graph_compile(mesh_graph_t *g) {
         std::vector<uint32_t> gathered(static_cast<size_t>(g->world_size) * total_land_idx, 0);
         if (mesh0_allgather(g, my_land.data(), gathered.data(), total_land_idx * sizeof(uint32_t)) != 0) return -1;
         uint32_t l_off = 0;
-        for (auto &rw : g->ring_weights) {
+        for (size_t ri = 0; ri < nrw; ++ri) {
+          auto &rw = g->ring_weights[ri];
           if (rw.donor_rank == rw.dst_rank) continue;
           const uint32_t cnt = kGenSlots * rw.pages_per_frame;
-          if (me == rw.donor_rank) {
+          if (me == rw.donor_rank && rw_needs_tx_slab[ri]) {
             rw.src_base_page = tx_cur;
             tx_cur += cnt;
           }
@@ -12969,6 +13028,14 @@ void mesh_graph_destroy(mesh_graph_t *g) {
             mesh_free_indices(&g->ctx, uniq_land.data(), static_cast<uint32_t>(uniq_land.size()));
           }
         }
+      }
+      if (g->page_table_owns_mesh0 && g->page_table_mesh0_pages > 0u) {
+        for (uint32_t k = 0; k < g->page_table_mesh0_pages; ++k) {
+          const uint32_t pg = g->page_table_mesh0_base + k;
+          if (released_pages.insert(pg).second) mesh_release(&g->ctx, pg);
+        }
+        g->page_table_owns_mesh0 = false;
+        g->page_table_mesh0_pages = 0u;
       }
       mesh_detach(&g->ctx);
       g->attached = false;

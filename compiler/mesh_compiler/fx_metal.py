@@ -3991,7 +3991,6 @@ def _lower_fx_to_ir_internal(
     hardware: str = "m5_ultra",
     node_arch: Any = None,
     enable_ir_passes: bool = True,
-    enable_transient_heap: bool = True,
     enable_auto_residual_carry: bool = False,
     kv_policy: MixedKVPolicy | None = None,
     min_snr_db: float = 28.0,
@@ -6957,7 +6956,6 @@ def _lower_fx_to_ir_internal(
                 reg = AS5_M5_ULTRA_REGISTRY
         run_numerics_ir_pipeline(
             ir_graph,
-            enable_transient_heap=enable_transient_heap,
             min_snr_db=min_snr_db,
             tp_size=max(1, int(world_size)),
             tp_rank=int(rank),
@@ -6978,7 +6976,6 @@ def lower_fx_to_mesh_ir(
     max_decode_steps: int = 128,
     hardware: str = "m5_ultra",
     node_arch: Any = None,
-    enable_transient_heap: bool = True,
     enable_auto_residual_carry: bool = False,
     kv_policy: MixedKVPolicy | None = None,
     min_snr_db: float = 28.0,
@@ -6997,7 +6994,6 @@ def lower_fx_to_mesh_ir(
         hardware=hardware,
         node_arch=node_arch,
         enable_ir_passes=True,
-        enable_transient_heap=enable_transient_heap,
         enable_auto_residual_carry=enable_auto_residual_carry,
         kv_policy=kv_policy,
         min_snr_db=min_snr_db,
@@ -7021,9 +7017,7 @@ def _emit_compiled_metal_from_ir(
     *,
     world_size: int = 1,
     wm_str: str = "auto",
-    unified_page_table: bool = True,
     page_table_page_bytes: int = 4096,
-    use_mesh0_page_table: bool | None = None,
     ring_transfers: tuple[RingWeightTransfer, ...] = (),
     shared_page_table_from: CompiledFXMetal | None = None,
     absorb_kv_buffers: tuple[str, ...] = (),
@@ -7411,7 +7405,6 @@ def _emit_compiled_metal_from_ir(
 
     used_shared_pt = False
     pt_base_bytes = 0
-    del unified_page_table  # Unified single page table is mandatory; no fallback arena exists.
     pt_plan = solve_unified_page_table(
         ir_graph,
         page_bytes=int(page_table_page_bytes),
@@ -7440,13 +7433,10 @@ def _emit_compiled_metal_from_ir(
         else:
             pt_base_bytes = 0
             extra_pages = (max(0, int(page_table_reserve_bytes)) + pb - 1) // pb
-            # Single DMA path: multi-node unified page table ALWAYS lives in /mesh0 RDMA memory (no private fallback).
-            eff_use_mesh0 = (world_size > 1) or bool(use_mesh0_page_table)
             pt_bid = lib.mesh_graph_set_page_table_pool(
                 handle,
                 int(pt_plan.total_pages) + extra_pages,
                 pb,
-                1 if eff_use_mesh0 else 0,
             )
         if pt_bid < 0:
             lib.mesh_graph_destroy(handle)
@@ -7700,12 +7690,9 @@ def compile_fx_to_metal(
     lib_path: str | pathlib.Path | None = None,
     hardware: str | None = None,
     node_arch: Any = None,
-    enable_transient_heap: bool = True,
     enable_auto_residual_carry: bool = False,
     kv_policy: MixedKVPolicy | None = None,
-    unified_page_table: bool = True,
     page_table_page_bytes: int = 4096,
-    use_mesh0_page_table: bool | None = None,
     ring_transfers: tuple[RingWeightTransfer, ...] = (),
     shared_page_table_from: CompiledFXMetal | None = None,
     absorb_kv_buffers: tuple[str, ...] = (),
@@ -7766,7 +7753,6 @@ def compile_fx_to_metal(
         hardware=hardware,
         node_arch=node_arch,
         enable_ir_passes=True,
-        enable_transient_heap=enable_transient_heap,
         enable_auto_residual_carry=enable_auto_residual_carry,
         kv_policy=kv_policy,
         min_snr_db=min_snr_db,
@@ -7788,9 +7774,7 @@ def compile_fx_to_metal(
         horiz_packed_meta,
         world_size=world_size,
         wm_str=wm_str,
-        unified_page_table=unified_page_table,
         page_table_page_bytes=page_table_page_bytes,
-        use_mesh0_page_table=use_mesh0_page_table,
         ring_transfers=ring_transfers,
         shared_page_table_from=shared_page_table_from,
         absorb_kv_buffers=absorb_kv_buffers,

@@ -221,7 +221,7 @@ int           mesh_graph_add_buffer(mesh_graph_t *g, uint64_t nbytes, int kind,
                                     const void *init_data, int parent_buf, uint64_t parent_off);
 int           mesh_graph_import_buffer(mesh_graph_t *g, mesh_graph_t *src_graph, int src_buf_id);
 int           mesh_graph_set_page_table_pool(mesh_graph_t *g, uint64_t total_pages,
-                                             uint32_t page_bytes, int use_mesh0_rdma);
+                                             uint32_t page_bytes);
 int           mesh_graph_import_page_table_pool(mesh_graph_t *g, mesh_graph_t *src_graph);
 uint64_t      mesh_graph_page_table_bytes(mesh_graph_t *g);
 int           mesh_graph_page_table_is_mesh0(mesh_graph_t *g);

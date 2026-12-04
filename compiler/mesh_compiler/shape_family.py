@@ -133,11 +133,8 @@ class CompiledShapeFamily:
         wm_int: int,
         lib_path: str | pathlib.Path | None,
         hardware: str,
-        enable_transient_heap: bool,
         kv_policy: MixedKVPolicy | None,
-        unified_page_table: bool,
         page_table_page_bytes: int,
-        use_mesh0_page_table: bool,
         ring_transfers: tuple[RingWeightTransfer, ...],
         shared_page_table_from: CompiledFXMetal | None,
         absorb_kv_buffers: tuple[str, ...],
@@ -160,11 +157,8 @@ class CompiledShapeFamily:
         self._wm_int = int(wm_int)
         self._lib_path = lib_path
         self._hardware = str(hardware)
-        self._enable_transient_heap = bool(enable_transient_heap)
         self._kv_policy = kv_policy
-        self._unified_page_table = bool(unified_page_table)
         self._page_table_page_bytes = int(page_table_page_bytes)
-        self._use_mesh0_page_table = bool(use_mesh0_page_table)
         self._ring_transfers = tuple(ring_transfers)
         self._absorb_kv_buffers = tuple(absorb_kv_buffers)
 
@@ -243,7 +237,6 @@ class CompiledShapeFamily:
         reg = AS5_HARDWARE_REGISTRIES.get(self._hardware, AS5_M5_ULTRA_REGISTRY)
         run_numerics_ir_pipeline(
             ir_graph,
-            enable_transient_heap=self._enable_transient_heap,
             tp_size=max(1, self._world_size),
             tp_rank=self._rank,
             registry=reg,
@@ -317,9 +310,7 @@ class CompiledShapeFamily:
             horiz_packed_meta,
             world_size=self._world_size,
             wm_str=self._wm_str,
-            unified_page_table=self._unified_page_table,
             page_table_page_bytes=self._page_table_page_bytes,
-            use_mesh0_page_table=self._use_mesh0_page_table,
             ring_transfers=self._ring_transfers,
             shared_page_table_from=self.page_table_owner,
             absorb_kv_buffers=self._absorb_kv_buffers,
@@ -351,11 +342,8 @@ def compile_symbolic_shape_family(
     wire_mode: str | None = None,
     lib_path: str | pathlib.Path | None = None,
     hardware: str = "m5_ultra",
-    enable_transient_heap: bool = True,
     kv_policy: MixedKVPolicy | None = None,
-    unified_page_table: bool = True,
     page_table_page_bytes: int = 4096,
-    use_mesh0_page_table: bool = False,
     ring_transfers: tuple[RingWeightTransfer, ...] = (),
     shared_page_table_from: CompiledFXMetal | None = None,
     absorb_kv_buffers: tuple[str, ...] = (),
@@ -391,7 +379,6 @@ def compile_symbolic_shape_family(
         handle=None,
         hardware=hardware,
         enable_ir_passes=False,
-        enable_transient_heap=enable_transient_heap,
         kv_policy=kv_policy,
     )
     ir2, outs2, amap2, sm2, _, _, fx_cnt2, hpm2 = _lower_fx_to_ir_internal(
@@ -404,7 +391,6 @@ def compile_symbolic_shape_family(
         handle=None,
         hardware=hardware,
         enable_ir_passes=False,
-        enable_transient_heap=enable_transient_heap,
         kv_policy=kv_policy,
     )
 
@@ -535,11 +521,8 @@ def compile_symbolic_shape_family(
         wm_int=wm_int,
         lib_path=lib_path,
         hardware=hardware,
-        enable_transient_heap=enable_transient_heap,
         kv_policy=kv_policy,
-        unified_page_table=unified_page_table,
         page_table_page_bytes=page_table_page_bytes,
-        use_mesh0_page_table=use_mesh0_page_table,
         ring_transfers=ring_transfers,
         shared_page_table_from=shared_page_table_from,
         absorb_kv_buffers=absorb_kv_buffers,

@@ -6941,7 +6941,6 @@ def _resolve_node_arch_for_schedule(
 def run_numerics_ir_pipeline(
     graph: MeshIRGraph,
     *,
-    enable_transient_heap: bool = True,
     kurtosis_threshold: float = 12.0,
     min_snr_db: float = 28.0,
     tp_size: int = 1,
@@ -6986,8 +6985,7 @@ def run_numerics_ir_pipeline(
     # Transform 2 (Late): Structural Typed-Domain Verification before backend codegen
     PassVerifyTypedDomains().run(graph)
 
-    if enable_transient_heap:
-        PassHoistTransientBuffers().run(graph)
+    PassHoistTransientBuffers().run(graph)
     PassBuildPartialOrderAndEffects().run(graph)
     return graph
 
