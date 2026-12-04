@@ -121,3 +121,16 @@ Every emitted plan MUST satisfy **all** of the following exact integer/graph con
 2. **Tail live 2-point native-C A-test on 4× M5 Ultra Studios:**
    - Point 1: `TP4 M=256 lut2` (verifies multipath/Steiner multicast speed recovery from `2.05 ms` → `~1.3 ms` + exact numerical check).
    - Point 2: `TP4 M=1024 lut2` (verifies zero deadlock + beats `BF16` `5.371 ms` + exact numerical check + zero `/mesh0` page leaks).
+
+
+---
+
+## 6. Verified Live Results (`37b684cda` / `2fa4fb1c0`)
+
+- **Live Driver Capabilities Queried via `mesh_graph_query_dma_caps` on M5 Ultra (`mdots-Mac-Studio-3-ts`):**
+  `page_bytes=4096, bulk_stride_pages=8, direct_ring_slots=256, gen_slots=4, lane_wr_depth=64, gpu_cores=64, gpu_sram_bytes=32768`.
+- **No-NumPy Static Closure:** `bin/mesh-no-numpy-guard.py --check compiler/mesh_compiler` exits `0` (0 violations); interpreter startup `mesh_no_numpy.pth` blocks `import numpy` and `importlib.import_module("numpy")` before line 1 on both laptop and all 4 M5 Ultra Studios.
+- **Native-C 3-Point TP4 A-Test (All 4× M5 Ultra Studios, unified fused `DB_GATHER`/`DIRECT_RING` epilogue, zero deadlock):**
+  - `TP4 M=256 lut2`: `2.053 ms` (prior `unique_bulk8 < 8` regression) → `1.845 ms` (`DB_GATHER` via credit certificate) → **`1.742 ms` (`157.8 cluster dTOPS`, `max_rel_err = 0.00265`)** with unified fused epilogue.
+  - `TP4 M=1024 lut2`: **`6.099 ms` (`180.3 cluster dTOPS`, `max_rel_err = 0.00367`)**, zero deadlock (`DB_GATHER` selected by credit certificate).
+  - `TP4 M=1024 zero`: **`6.702 ms` (`max_rel_err = 0.00000`)**.

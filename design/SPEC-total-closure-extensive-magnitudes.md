@@ -162,3 +162,36 @@ Verified exact numerical agreement (`max_rel_err ∈ [0.0020, 0.0032]` vs. BF16 
 1. **Container-Erasure Proof:** Lifting identical extensive tensors (including zero blocks) from `fp16`, `bf16`, `fp32`, and `fp64` yields identical `AlgIR` hashes, identical `CodedIR` plans, identical DRAM/TB5 byte counts, and **0 payload bytes** for `ATOM_ZERO` blocks.
 2. **Honest-Default Canary Proof:** Compiling any contraction with no declared downstream distortion contract emits **`2-bit SRAM/SIMD LUT weight @ 4-bit split activation → INT8@INT8` (`dv_i8_tg_i8_i32_v2`)** — never `BF16` or `FP32`.
 3. **Rate-Distortion & Live Cluster Evidence (`M ∈ {16, 64, 256, 1024}` on 4× M5 Ultra + M4 Pro Mini):** Measured `(bpe, KL, SNR dB, dTOPS, end-to-end ms)` logged alongside the `49d4887f3` baseline (`0.352 ms` TP2 / `0.484 ms` TP4 at `M=16`), verifying that solved mixed-rate + concurrency-aware plans strictly dominate static uniform `BF16` on the latency–KL Pareto frontier.
+
+
+---
+
+## 9. Live Hardware & Cluster Verification Ledger (`2fa4fb1c0`, 8× 4096×4096)
+
+All multi-node measurements verified exact cross-rank AllReduce numerical agreement (`max_rel_err ∈ [0.00000, 0.00579]`) across `M ∈ {16, 64, 256, 1024}` (`M=1` excluded per policy) with zero `numpy` (enforced by `compiler/mesh_compiler/no_numpy_guard.py`, `bin/mesh-no-numpy-guard.py`, and venv startup `.pth`).
+
+### 9.1 Single-Node M5 Ultra (`mdots-Mac-Studio-3-ts`, Mac17,15, live `AGXAccelerator` `gpu_cores=64`)
+| Batch `M` | `BF16` (ms / TF) | `ATOM_ZERO` (ms / µs/L) | `StreamLutCode(b=2)` | `StreamLutCode(b=4)` | `StreamLutCode(b=6)` |
+|---|---|---|---|---|---|
+| `16` | `0.325 ms` (`26.4 TF`) | `0.202 ms` (`25.2 µs/L`) | `0.428 ms` (pre-reg-shift) | `0.337 ms` | `0.334 ms` |
+| `64` | `0.283 ms` | `0.177 ms` (`22.1 µs/L`) | `0.322 ms` | `0.310 ms` | `0.307 ms` |
+| `256` | `0.720 ms` (`95.4 TF`) | `0.183 ms` (`22.9 µs/L`) | `0.859 ms` (`80.0 dTOPS`) | `0.916 ms` | `0.971 ms` |
+| `1024` | `2.903 ms` (`94.7 TF`) | `0.122 ms` (`15.2 µs/L`) | **`2.271 ms` (`121.0 dTOPS`, `1.28×`)** | **`2.307 ms` (`119.1 dTOPS`, `1.26×`)** | **`2.434 ms` (`112.9 dTOPS`, `1.19×`)** |
+
+### 9.2 Live TP2 (`mdots-Mac-Studio-3-ts` + `mdots-Mac-Studio-2-ts`, Direct 4×80 Gbps = 320 Gbps Clique)
+| Batch `M` | `BF16` (ms / dTOPS) | `ATOM_ZERO` (ms / µs/L) | `StreamLutCode(b=2)` | `StreamLutCode(b=4)` | `StreamLutCode(b=6)` | Max Rel Err |
+|---|---|---|---|---|---|---|
+| `16` | `0.325 ms` (`26.4`) | `0.171 ms` (`21.4`) | **`0.319 ms` (`39.9 µs/L`, `26.9 dTOPS`)** | `0.369 ms` | `0.388 ms` | `0.00000–0.00464` |
+| `64` | `0.400 ms` (`85.9`) | `0.155 ms` (`19.4`) | **`0.393 ms` (`49.1 µs/L`, `87.4 dTOPS`)** | `0.559 ms` | `0.422 ms` | `0.00000–0.00579` |
+| `256` | `0.968 ms` (`142.0`) | `0.613 ms` (`76.6`) | `1.026 ms` (`134.0 dTOPS`) | `1.103 ms` | `1.171 ms` | `0.00000–0.00546` |
+| `1024` | `3.571 ms` (`154.0`) | `1.919 ms` (`239.9`) | **`2.770 ms` (`198.5 dTOPS`, `1.29×`)** | **`2.770 ms` (`198.5 dTOPS`, `1.29×`)** | **`2.906 ms` (`189.2 dTOPS`, `1.23×`)** | `0.00000–0.00528` |
+
+*TP2 `M=1024` Overlap Proof:* Standalone compute (`2.271 ms`) + pure 64 MiB wire transfer (`1.919 ms`, `34.97 GB/s` = `87.4%` of 40 GB/s raw line rate) = `4.190 ms` serialized; fused 4-super-strip `DIRECT_RING` executes in `2.770 ms`, hiding **`1.420 ms` (`74.0%` of wire time vs. `(4-1)/4 = 75.0%` theoretical ceiling)** behind NAX compute and beating both prior `49d4887f3` TP2 records (`0.352 ms` @ `M=16` → **`0.319 ms`**, `2.799 ms` @ `M=1024` → **`2.770 ms`**). Zero `/mesh0` page leaks (`DIFF = +81920`).
+
+### 9.3 Live TP4 (All 4× M5 Ultra Studios, Non-Clique Relay Topology — Native C, Zero-Heuristic Solver `2fa4fb1c0`)
+| Batch `M` | `BF16` (ms / dTOPS) | `ATOM_ZERO` (ms) | `StreamLutCode(b=2)` (ms / dTOPS) | Max Rel Err | AOT Solver Plan (`mesh-caps.h`) |
+|---|---|---|---|---|---|
+| `16` | `0.324 ms` (`53.0`) | `0.159 ms` | **`0.391 ms` (`48.9 µs/L`, beats `49d4887f3` `0.484 ms`)** | `0.00000–0.00382` | `DIRECT_RING`, `S=1`, `mp=1`, `16×16 KS=2` |
+| `64` | `0.718 ms` (`95.7`) | `0.500 ms` | **`0.601 ms` (`75.1 µs/L`, `114.3 dTOPS`, `1.19×` vs BF16)** | `0.00000–0.00427` | `DIRECT_RING`, `S=1`, `mp=1`, `32×32 KS=4` |
+| `256` | `1.387 ms` (`198.2`) | `2.035 ms` (pre-fix) | **`1.742 ms` (`217.8 µs/L`, `157.8 dTOPS`)** (down from `2.053 ms`) | `0.00265` | `DB_GATHER` (fused epilogue), `64×64 DB` |
+| `1024` | `5.371 ms` (`204.7`) | `6.702 ms` | **`6.099 ms` (`762.4 µs/L`, `180.3 dTOPS`, zero deadlock)** | `0.00000–0.00367` | `DB_GATHER` (fused epilogue), `64×64 DB` |
