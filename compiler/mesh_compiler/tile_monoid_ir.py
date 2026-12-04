@@ -2968,9 +2968,12 @@ def _evaluate_candidate_plan(
     )
     alu_tf = max(0.1, node.alu_f32_tflops)
     cap_tgs = max(1, node.total_cus * active_tgs)
-    pipe_eff = min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92
+    apple_nax = (exec_mode == "mma" and cu.usable_sram_bytes < 64 * 1024)
+    pipe_eff = 0.92 if apple_nax else (min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92)
     intra_tg_ks4 = (
-        prog.kind == "gemm"
+        mon.alg_class == ALG_C0_COMM
+        and mon.combine_kind == "sum"
+        and has_contracts
         and exec_mode == "mma"
         and bm == 32
         and bn == 32
@@ -3046,11 +3049,12 @@ def _evaluate_candidate_plan(
             raw_tf = alu_tf if (exec_mode == "gemv" or sop.mma_spec is None) else node.mma_tflops(sop.hw_operand)
             if exec_mode == "gemv" and sop.rhs_atom != TensorAtom.BF16:
                 raw_tf = raw_tf / 2.5
-            smem_rf_eff = (
-                min(1.0, float(bm * bn) / max(1.0, float(bm + bn) * 48.0))
-                if (exec_mode == "mma" and cu.usable_sram_bytes >= 64 * 1024 and sop.rhs_atom == TensorAtom.NVFP4_E2M1)
-                else 1.0
-            )
+            if apple_nax:
+                smem_rf_eff = min(1.0, 0.72 + 0.28 * (float(bm * bn) / max(1.0, float(bm + bn) * 42.6667)))
+            elif exec_mode == "mma" and cu.usable_sram_bytes >= 64 * 1024 and sop.rhs_atom == TensorAtom.NVFP4_E2M1:
+                smem_rf_eff = min(1.0, float(bm * bn) / max(1.0, float(bm + bn) * 48.0))
+            else:
+                smem_rf_eff = 1.0
             eff_tf = max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff * smem_rf_eff
             t_s = (flops_s / (eff_tf * 1e12)) * 1e6
             if sop.rhs_atom == TensorAtom.INT4_SYM and exec_mode == "mma":

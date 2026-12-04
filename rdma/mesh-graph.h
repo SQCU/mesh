@@ -229,6 +229,10 @@ void         *mesh_graph_buffer_ptr(mesh_graph_t *g, int buf_id);
 
 int           mesh_graph_add_crossing(mesh_graph_t *g, uint32_t n_elems, uint32_t esize,
                                       int wire_mode, int is_argmax);
+int           mesh_graph_set_crossing_route(mesh_graph_t *g, int cid, uint32_t peer_mask,
+                                            const uint32_t *dst_ranks, const uint32_t *relay_nodes,
+                                            const uint32_t *page_starts, const uint32_t *page_counts,
+                                            uint32_t n_edges);
 int           mesh_graph_add_ring_weight_slot(mesh_graph_t *g, uint32_t donor_rank,
                                               uint32_t dst_rank, uint32_t nbytes);
 uint32_t      mesh_graph_crossing_pages(mesh_graph_t *g, uint32_t *out_raw_pages);

@@ -2608,6 +2608,306 @@ entry:
 """
         return self._register(AirKernelSpec(name, kind, 256), ir)
 
+    def add_elementwise_scalar(
+        self, name: str, ew_op: int, n_elems: int, *, is_f32: bool = False
+    ) -> AirKernelSpec:
+        kind = "ew_f32" if is_f32 else "ew_bf16"
+        if name in self._seen:
+            return AirKernelSpec(name, kind, 256)
+        if ew_op not in (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15):
+            raise ValueError(f"Unsupported direct-AIR ew_op={ew_op}")
+        uses_b = ew_op in (0, 1, 3, 13)
+        ty = "float" if is_f32 else "bfloat"
+        al = 4 if is_f32 else 2
+
+        def _expr(a: str, b: str) -> Tuple[str, str]:
+            if ew_op == 0: return f"  %r = fadd fast float {a}, {b}", "%r"
+            if ew_op == 1: return f"  %r = fmul fast float {a}, {b}", "%r"
+            if ew_op == 2: return f"  %r = fmul fast float {a}, %f0", "%r"
+            if ew_op == 3: return f"  %s = fadd fast float {a}, {b}\n  %r = fmul fast float %s, %f0", "%r"
+            if ew_op == 4:
+                return (
+                    f"  %x2 = fmul fast float {a}, {a}\n"
+                    f"  %x3 = fmul fast float %x2, {a}\n"
+                    f"  %c = fmul fast float %x3, {_f32_llvm_hex(0.044715)}\n"
+                    f"  %in = fadd fast float {a}, %c\n"
+                    f"  %k = fmul fast float %in, {_f32_llvm_hex(0.7978845608)}\n"
+                    f"  %th = call fast float @air.fast_tanh.f32(float %k) #11\n"
+                    f"  %p1 = fadd fast float %th, 1.000000e+00\n"
+                    f"  %hx = fmul fast float {a}, 5.000000e-01\n"
+                    f"  %r = fmul fast float %hx, %p1"
+                ), "%r"
+            if ew_op == 5:
+                return (
+                    f"  %nx = fneg fast float {a}\n"
+                    f"  %ex = call fast float @air.fast_exp.f32(float %nx) #11\n"
+                    f"  %dn = fadd fast float %ex, 1.000000e+00\n"
+                    f"  %r = fdiv fast float {a}, %dn"
+                ), "%r"
+            if ew_op == 6: return f"  %r = call fast float @air.fast_fmax.f32(float {a}, float 0.000000e+00) #11", "%r"
+            if ew_op == 7: return "", a
+            if ew_op == 10: return f"  %r = call fast float @air.fast_tanh.f32(float {a}) #11", "%r"
+            if ew_op == 11:
+                return (
+                    f"  %d = fdiv fast float {a}, %f0\n"
+                    f"  %th = call fast float @air.fast_tanh.f32(float %d) #11\n"
+                    f"  %r = fmul fast float %th, %f0"
+                ), "%r"
+            if ew_op == 12:
+                return (
+                    f"  %nx = fneg fast float {a}\n"
+                    f"  %ex = call fast float @air.fast_exp.f32(float %nx) #11\n"
+                    f"  %dn = fadd fast float %ex, 1.000000e+00\n"
+                    f"  %r = fdiv fast float 1.000000e+00, %dn"
+                ), "%r"
+            if ew_op == 13: return f"  %r = fsub fast float {a}, {b}", "%r"
+            if ew_op == 14: return f"  %r = fadd fast float {a}, %f0", "%r"
+            return f"  %r = fsub fast float %f0, {a}", "%r"
+
+        ld_a = (
+            f"  %ap = getelementptr inbounds float, float addrspace(1)* %A, i64 %gid64\n  %af = load float, float addrspace(1)* %ap, align 4"
+            if is_f32
+            else f"  %ap = getelementptr inbounds bfloat, bfloat addrspace(1)* %A, i64 %gid64\n  %ab = load bfloat, bfloat addrspace(1)* %ap, align 2\n  %af = fpext bfloat %ab to float"
+        )
+        ld_b = ""
+        if uses_b:
+            ld_b = (
+                f"  %bp = getelementptr inbounds float, float addrspace(1)* %B, i64 %gid64\n  %bf = load float, float addrspace(1)* %bp, align 4"
+                if is_f32
+                else f"  %bp = getelementptr inbounds bfloat, bfloat addrspace(1)* %B, i64 %gid64\n  %bb = load bfloat, bfloat addrspace(1)* %bp, align 2\n  %bf = fpext bfloat %bb to float"
+            )
+        expr_ir, rv = _expr("%af", "%bf" if uses_b else "0.000000e+00")
+        st_o = (
+            f"  %op = getelementptr inbounds float, float addrspace(1)* %O, i64 %gid64\n  store float {rv}, float addrspace(1)* %op, align 4"
+            if is_f32
+            else f"  %ob = fptrunc float {rv} to bfloat\n  %op = getelementptr inbounds bfloat, bfloat addrspace(1)* %O, i64 %gid64\n  store bfloat %ob, bfloat addrspace(1)* %op, align 2"
+        )
+        ir = f"""
+define void @{name}({ty} addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %A, {ty} addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %B, {ty} addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %O, float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %F0, i32 noundef %gid) local_unnamed_addr #0 {{
+entry:
+  %oob = icmp uge i32 %gid, {n_elems}
+  br i1 %oob, label %done, label %body
+body:
+  %f0 = load float, float addrspace(2)* %F0, align 4
+  %gid64 = zext i32 %gid to i64
+{ld_a}
+{ld_b}
+{expr_ir}
+{st_o}
+  br label %done
+done:
+  ret void
+}}
+"""
+        return self._register(AirKernelSpec(name, kind, 256), ir)
+
+    def add_concat_2d_scalar(self, name: str, K0: int, K1: int, *, is_f32: bool = False) -> AirKernelSpec:
+        ty = "float" if is_f32 else "bfloat"
+        al = 4 if is_f32 else 2
+        dyn_args = (("buf_r", ty, "A"), ("buf_r", ty, "B"), ("buf_w", ty, "O"), ("gid_u2", "", "gid"))
+        if name in self._seen:
+            return AirKernelSpec(name, "air_dyn", 256, dyn_args)
+        kt = K0 + K1
+        ir = f"""
+define void @{name}({ty} addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %A, {ty} addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %B, {ty} addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %O, <2 x i32> noundef %gid) local_unnamed_addr #0 {{
+entry:
+  %col = extractelement <2 x i32> %gid, i64 0
+  %row = extractelement <2 x i32> %gid, i64 1
+  %row64 = zext i32 %row to i64
+  %col64 = zext i32 %col to i64
+  %is_a = icmp ult i32 %col, {K0}
+  br i1 %is_a, label %from_a, label %from_b
+from_a:
+  %ar = mul nuw i64 %row64, {K0}
+  %ai = add nuw i64 %ar, %col64
+  %ap = getelementptr inbounds {ty}, {ty} addrspace(1)* %A, i64 %ai
+  %va = load {ty}, {ty} addrspace(1)* %ap, align {al}
+  br label %st
+from_b:
+  %bc = sub nuw i32 %col, {K0}
+  %bc64 = zext i32 %bc to i64
+  %br0 = mul nuw i64 %row64, {K1}
+  %bi = add nuw i64 %br0, %bc64
+  %bp = getelementptr inbounds {ty}, {ty} addrspace(1)* %B, i64 %bi
+  %vb = load {ty}, {ty} addrspace(1)* %bp, align {al}
+  br label %st
+st:
+  %v = phi {ty} [ %va, %from_a ], [ %vb, %from_b ]
+  %or0 = mul nuw i64 %row64, {kt}
+  %oi = add nuw i64 %or0, %col64
+  %op = getelementptr inbounds {ty}, {ty} addrspace(1)* %O, i64 %oi
+  store {ty} %v, {ty} addrspace(1)* %op, align {al}
+  ret void
+}}
+"""
+        return self._register(AirKernelSpec(name, "air_dyn", 256, dyn_args), ir)
+
+    def add_embedding_scalar(self, name: str, D: int, *, is_f32: bool = False) -> AirKernelSpec:
+        ty = "float" if is_f32 else "bfloat"
+        al = 4 if is_f32 else 2
+        dyn_args = (("buf_r", "i32", "T"), ("buf_r", ty, "W"), ("buf_w", ty, "O"), ("const_f32", "float", "SC"), ("gid_u2", "", "gid"))
+        if name in self._seen:
+            return AirKernelSpec(name, "air_dyn", 256, dyn_args)
+        conv_op = (
+            "  %of = fmul fast float %wb, %sc"
+            if is_f32
+            else "  %wf = fpext bfloat %wb to float\n  %of0 = fmul fast float %wf, %sc\n  %of = fptrunc float %of0 to bfloat"
+        )
+        ir = f"""
+define void @{name}(i32 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %T, {ty} addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %W, {ty} addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %O, float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %SC, <2 x i32> noundef %gid) local_unnamed_addr #0 {{
+entry:
+  %col = extractelement <2 x i32> %gid, i64 0
+  %row = extractelement <2 x i32> %gid, i64 1
+  %row64 = zext i32 %row to i64
+  %col64 = zext i32 %col to i64
+  %tp = getelementptr inbounds i32, i32 addrspace(1)* %T, i64 %row64
+  %tok = load i32, i32 addrspace(1)* %tp, align 4
+  %tok64 = zext i32 %tok to i64
+  %sc = load float, float addrspace(2)* %SC, align 4
+  %wr = mul nuw i64 %tok64, {D}
+  %wi = add nuw i64 %wr, %col64
+  %wp = getelementptr inbounds {ty}, {ty} addrspace(1)* %W, i64 %wi
+  %wb = load {ty}, {ty} addrspace(1)* %wp, align {al}
+{conv_op}
+  %or0 = mul nuw i64 %row64, {D}
+  %oi = add nuw i64 %or0, %col64
+  %op = getelementptr inbounds {ty}, {ty} addrspace(1)* %O, i64 %oi
+  store {ty} %of, {ty} addrspace(1)* %op, align {al}
+  ret void
+}}
+"""
+        return self._register(AirKernelSpec(name, "air_dyn", 256, dyn_args), ir)
+
+    def add_rmsnorm_general(
+        self, name: str, K: int, *, has_res: bool = False, has_w: bool = True, is_f32: bool = False
+    ) -> AirKernelSpec:
+        ty = "float" if is_f32 else "bfloat"
+        al = 4 if is_f32 else 2
+        nsg = 8 if K >= 512 else (4 if K >= 128 else 1)
+        nthr = nsg * 32
+        dyn_args_l: List[Tuple[str, str, str]] = [("buf_r", ty, "X")]
+        if has_res:
+            dyn_args_l.append(("buf_r", ty, "RES"))
+        if has_w:
+            dyn_args_l.append(("buf_r", ty, "W"))
+        dyn_args_l.append(("buf_w", ty, "Y"))
+        dyn_args_l.extend([("const_f32", "float", "EPS"), ("tid", "", "tid"), ("group_u1", "", "group")])
+        dyn_args = tuple(dyn_args_l)
+        if name in self._seen:
+            return AirKernelSpec(name, "air_dyn", nthr, dyn_args)
+        sm_nm = f"@sm_rgen_{name}"
+        inv_k_hex = _f32_llvm_hex(1.0 / max(1, K))
+        params = [f'{ty} addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %X']
+        if has_res:
+            params.append(f'{ty} addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %RES')
+        if has_w:
+            params.append(f'{ty} addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %W')
+        params.append(f'{ty} addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %Y')
+        params.append('float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %EPS')
+        params.extend(["i32 noundef %tid", "i32 noundef %group"])
+        ld_x = (
+            "  %px = getelementptr inbounds float, float addrspace(1)* %X, i64 %idx\n  %xf = load float, float addrspace(1)* %px, align 4"
+            if is_f32
+            else "  %px = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %idx\n  %xb = load bfloat, bfloat addrspace(1)* %px, align 2\n  %xf = fpext bfloat %xb to float"
+        )
+        ld_res = ""
+        v_nm = "%xf"
+        if has_res:
+            ld_res = (
+                "  %pr = getelementptr inbounds float, float addrspace(1)* %RES, i64 %idx\n  %rf = load float, float addrspace(1)* %pr, align 4\n  %vf = fadd fast float %xf, %rf"
+                if is_f32
+                else "  %pr = getelementptr inbounds bfloat, bfloat addrspace(1)* %RES, i64 %idx\n  %rb = load bfloat, bfloat addrspace(1)* %pr, align 2\n  %rf = fpext bfloat %rb to float\n  %vf = fadd fast float %xf, %rf"
+            )
+            v_nm = "%vf"
+        ld_x2 = ld_x.replace("%px", "%px2").replace("%xf", "%xf2").replace("%xb", "%xb2").replace("%idx", "%idx2")
+        ld_res2 = ld_res.replace("%pr", "%pr2").replace("%rf", "%rf2").replace("%rb", "%rb2").replace("%vf", "%vf2").replace("%xf", "%xf2").replace("%idx", "%idx2")
+        v2_nm = "%vf2" if has_res else "%xf2"
+        w_mul = ""
+        out_f = "%rn"
+        if has_w:
+            w_mul = (
+                "  %pw = getelementptr inbounds float, float addrspace(1)* %W, i64 %c2_64\n  %wf = load float, float addrspace(1)* %pw, align 4\n  %rw = fmul fast float %rn, %wf"
+                if is_f32
+                else "  %pw = getelementptr inbounds bfloat, bfloat addrspace(1)* %W, i64 %c2_64\n  %wb = load bfloat, bfloat addrspace(1)* %pw, align 2\n  %wf = fpext bfloat %wb to float\n  %rw = fmul fast float %rn, %wf"
+            )
+            out_f = "%rw"
+        st_y = (
+            f"  %py = getelementptr inbounds float, float addrspace(1)* %Y, i64 %idx2\n  store float {out_f}, float addrspace(1)* %py, align 4"
+            if is_f32
+            else f"  %yb = fptrunc float {out_f} to bfloat\n  %py = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %idx2\n  store bfloat %yb, bfloat addrspace(1)* %py, align 2"
+        )
+        red_ir = (
+            "  %tot = call fast float @air.simd_sum.f32(float %ss) #15"
+            if nsg == 1
+            else f"""  %sgv = call fast float @air.simd_sum.f32(float %ss) #15
+  %l0 = icmp eq i32 %lane, 0
+  br i1 %l0, label %st_sm, label %sy_sm
+st_sm:
+  %sg64 = zext i32 %sg to i64
+  %psm = getelementptr inbounds [{nsg} x float], [{nsg} x float] addrspace(3)* {sm_nm}, i64 0, i64 %sg64
+  store float %sgv, float addrspace(3)* %psm, align 4
+  br label %sy_sm
+sy_sm:
+  call void @air.wg.barrier(i32 2, i32 1) #15
+  %in_s = icmp ult i32 %lane, {nsg}
+  %li = select i1 %in_s, i32 %lane, i32 0
+  %li64 = zext i32 %li to i64
+  %psm2 = getelementptr inbounds [{nsg} x float], [{nsg} x float] addrspace(3)* {sm_nm}, i64 0, i64 %li64
+  %vsm = load float, float addrspace(3)* %psm2, align 4
+  %vin = select i1 %in_s, float %vsm, float 0.000000e+00
+  %tot = call fast float @air.simd_sum.f32(float %vin) #15"""
+        )
+        sm_decl = f"{sm_nm} = internal unnamed_addr addrspace(3) global [{nsg} x float] undef, align 16\n" if nsg > 1 else ""
+        p2_pred = "%sy_sm" if nsg > 1 else "%red"
+        ir = f"""
+{sm_decl}define void @{name}({", ".join(params)}) local_unnamed_addr #0 {{
+entry:
+  %eps = load float, float addrspace(2)* %EPS, align 4
+  %row64 = zext i32 %group to i64
+  %base = mul nuw nsw i64 %row64, {K}
+  %lane = and i32 %tid, 31
+  %sg = lshr i32 %tid, 5
+  br label %l1
+l1:
+  %c = phi i32 [ %tid, %entry ], [ %c_n, %l1_b ]
+  %ss = phi float [ 0.000000e+00, %entry ], [ %ss_n, %l1_b ]
+  %in1 = icmp ult i32 %c, {K}
+  br i1 %in1, label %l1_b, label %red
+l1_b:
+  %c64 = zext i32 %c to i64
+  %idx = add nuw nsw i64 %base, %c64
+{ld_x}
+{ld_res}
+  %v2 = fmul fast float {v_nm}, {v_nm}
+  %ss_n = fadd fast float %ss, %v2
+  %c_n = add nuw i32 %c, {nthr}
+  br label %l1
+red:
+{red_ir}
+  %mn = fmul fast float %tot, {inv_k_hex}
+  %me = fadd fast float %mn, %eps
+  %inv_r = call fast float @air.fast_rsqrt.f32(float %me) #11
+  br label %l2
+l2:
+  %c2 = phi i32 [ %tid, {p2_pred} ], [ %c2_n, %l2_b ]
+  %in2 = icmp ult i32 %c2, {K}
+  br i1 %in2, label %l2_b, label %done
+l2_b:
+  %c2_64 = zext i32 %c2 to i64
+  %idx2 = add nuw nsw i64 %base, %c2_64
+{ld_x2}
+{ld_res2}
+  %rn = fmul fast float {v2_nm}, %inv_r
+{w_mul}
+{st_y}
+  %c2_n = add nuw i32 %c2, {nthr}
+  br label %l2
+done:
+  ret void
+}}
+"""
+        return self._register(AirKernelSpec(name, "air_dyn", nthr, dyn_args), ir)
+
     # ------------------------------------------------------------------
     # 11. Vectorized 2D BF16 Concat (MG_OP_CONCAT)
     # ------------------------------------------------------------------
@@ -8413,10 +8713,21 @@ def lower_mesh_ir_to_air(
             mb.add_rot_x_bf16(kernel_name, spec["K"], walsh_row=spec["walsh_row"])
         elif sk == "ew":
             mb.add_elementwise(spec["ew_op"], is_f32=spec["is_f32"])
+        elif sk == "ew_scalar":
+            mb.add_elementwise_scalar(kernel_name, spec["ew_op"], spec["n_elems"], is_f32=spec["is_f32"])
         elif sk == "concat_2d_bf16":
             mb.add_concat_2d_bf16(spec["d0"], spec["d1"])
+        elif sk == "concat_2d_scalar":
+            mb.add_concat_2d_scalar(kernel_name, spec["d0"], spec["d1"], is_f32=spec["is_f32"])
         elif sk == "embedding_bf16":
             mb.add_embedding_bf16(kernel_name, spec["D"])
+        elif sk == "embedding_scalar":
+            mb.add_embedding_scalar(kernel_name, spec["D"], is_f32=spec["is_f32"])
+        elif sk == "rmsnorm_general":
+            mb.add_rmsnorm_general(
+                kernel_name, spec["K"],
+                has_res=spec.get("has_res", False), has_w=spec.get("has_w", True), is_f32=spec.get("is_f32", False),
+            )
         elif sk == "gate_up_slice_bf16":
             mb.add_gate_up_slice_bf16(kernel_name, spec["N"], spec["n_off"], spec["act_kind"])
         elif sk == "strided_contract_bf16":

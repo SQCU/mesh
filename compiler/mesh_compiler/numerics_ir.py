@@ -5198,7 +5198,7 @@ class PassPlanAirLowering:
                     act_k = int(ps.get("act_kind", 1))
                     if _mode_k == "raw" and not has_perm and k_raw == k_p:
                         if pk == "quant_row_i8":
-                            if rows_p <= 16 and k_p >= 1024 and (k_p % 1024) == 0:
+                            if rows_p <= 128 and k_p >= 1024 and (k_p % 1024) == 0:
                                 return AirOpPlan(
                                     kernel=f"air_qrow_i8_{rows_p}x{k_p}_s8",
                                     grid=(rows_p, 1, 1),
@@ -5212,7 +5212,21 @@ class PassPlanAirLowering:
                                         "nsg_per_row": 8,
                                     },
                                 )
-                            rows_per_tg = 4 if (k_p >= 512 and rows_p >= 4) else 1
+                            if rows_p <= 320 and k_p >= 512 and (k_p % 512) == 0:
+                                return AirOpPlan(
+                                    kernel=f"air_qrow_i8_{rows_p}x{k_p}_s4",
+                                    grid=(rows_p, 1, 1),
+                                    tg=(128, 1, 1),
+                                    abi_tag=int(AirAbiTag.GENERIC_AIR),
+                                    emitter_spec={
+                                        "kind": "quant_row_i8",
+                                        "rows": rows_p,
+                                        "K": k_p,
+                                        "rows_per_tg": 1,
+                                        "nsg_per_row": 4,
+                                    },
+                                )
+                            rows_per_tg = 4 if (k_p >= 512 and rows_p > 320) else 1
                             return AirOpPlan(
                                 kernel=f"air_qrow_i8_{rows_p}x{k_p}_r{rows_per_tg}",
                                 grid=((rows_p + rows_per_tg - 1) // rows_per_tg, 1, 1),
@@ -5307,9 +5321,15 @@ class PassPlanAirLowering:
                 assert plan is not None
                 exec_mode = str(plan.exec_mode)
                 split_k = int(prog.fold.split_factor)
-                bm_mma = max(32, min(int(plan.bm), 64))
+                allow_128 = bool(cap.has_feature("allow_128x64_tile")) if cap is not None else False
+                max_bm = 128 if allow_128 else 64
+                bm_mma = max(32, min(int(plan.bm), max_bm))
                 bn_mma = max(32, min(int(plan.bn), 64))
-                nsg_mma = max(1, (bm_mma // 32) * (bn_mma // 32))
+                if bm_mma == 128 and bn_mma == 64:
+                    nsg_mma = 4
+                else:
+                    bm_mma = min(bm_mma, 64)
+                    nsg_mma = max(1, (bm_mma // 32) * (bn_mma // 32))
 
                 if flav == "mixed_strata":
                     if len(nd.inputs) != 6 or int(c.total_batch) != 1:
@@ -5368,7 +5388,10 @@ class PassPlanAirLowering:
                                 "scale": sc_val,
                             },
                         )
-                    bm_mx, bn_mx, nsg_mx = (32, 64, 2) if (bm_mma == 64 and bn_mma == 32) else (bm_mma, bn_mma, nsg_mma)
+                    bm_mx, bn_mx, nsg_mx = (
+                        (64, 64, 4) if bm_mma == 128
+                        else ((32, 64, 2) if (bm_mma == 64 and bn_mma == 32) else (bm_mma, bn_mma, nsg_mma))
+                    )
                     sig = _hl.blake2b(
                         f"mx:{c.M}x{c.N}x{k_bf16}+{k_q}:q{q_bits}:{bm_mx}x{bn_mx}:{nsg_mx}:{sc_val}".encode("utf-8"),
                         digest_size=6,
@@ -5964,6 +5987,17 @@ class PassPlanAirLowering:
                         kernel=kn, grid=(rows, 1, 1), tg=(n_sg * 32, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_BF16),
                         emitter_spec={"kind": "rmsnorm_bf16", "K": dim, "fwht": False, "walsh_row": 0},
                     )
+            if (fwht_flags & 3) == 0 and not has_out1 and nd.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F32) and rows > 0 and dim > 0:
+                is_f32 = (nd.mg_dtype == MG_DTYPE_F32)
+                nsg_g = 8 if dim >= 512 else (4 if dim >= 128 else 1)
+                kn = f"air_rmsnorm_gen_{'f32' if is_f32 else 'bf16'}_{dim}_r{int(has_res)}_w{int(has_w1)}"
+                return AirOpPlan(
+                    kernel=kn, grid=(rows, 1, 1), tg=(nsg_g * 32, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_BF16),
+                    emitter_spec={
+                        "kind": "rmsnorm_general", "K": dim,
+                        "has_res": has_res, "has_w": has_w1, "is_f32": is_f32,
+                    },
+                )
             return None
 
         # ---- 4. BLOCK_SPLIT_PACK (SwiGLU+FWHT+INT8, RotQuantI8, RotBF16) ----
@@ -6006,21 +6040,27 @@ class PassPlanAirLowering:
                 )
             return None
 
-        # ---- 5. ELEMENTWISE ----
+        # ---- 5. ELEMENTWISE (ALL sizes including non-4 multiples lowered to AIR) ----
         if k == MG_OP_ELEMENTWISE:
             n_el = int(nd.u[0])
             ew_op = int(nd.u[1])
-            if (n_el % 4) == 0 and ew_op in (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15) and nd.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F32) and n_el > 0:
+            if ew_op in (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15) and nd.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F32) and n_el > 0:
                 is_f32 = (nd.mg_dtype == MG_DTYPE_F32)
-                kn = air_ew_name(ew_op, is_f32=is_f32)
-                n_vec = n_el // 4
+                if (n_el % 4) == 0:
+                    kn = air_ew_name(ew_op, is_f32=is_f32)
+                    n_vec = n_el // 4
+                    return AirOpPlan(
+                        kernel=kn, grid=(n_vec, 1, 1), tg=(min(256, n_vec), 1, 1), abi_tag=int(AirAbiTag.EW),
+                        emitter_spec={"kind": "ew", "ew_op": ew_op, "is_f32": is_f32, "n_elems": n_el},
+                    )
+                kn = f"{air_ew_name(ew_op, is_f32=is_f32)}_s{n_el}"
                 return AirOpPlan(
-                    kernel=kn, grid=(n_vec, 1, 1), tg=(min(256, n_vec), 1, 1), abi_tag=int(AirAbiTag.EW),
-                    emitter_spec={"kind": "ew", "ew_op": ew_op, "is_f32": is_f32, "n_elems": n_el},
+                    kernel=kn, grid=(n_el, 1, 1), tg=(min(256, n_el), 1, 1), abi_tag=int(AirAbiTag.EW),
+                    emitter_spec={"kind": "ew_scalar", "ew_op": ew_op, "is_f32": is_f32, "n_elems": n_el},
                 )
             return None
 
-        # ---- 6. CONCAT ----
+        # ---- 6. CONCAT (ALL dims and BF16/F32 lowered to AIR) ----
         if k == MG_OP_CONCAT:
             rows, d0, d1 = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
             if nd.mg_dtype == MG_DTYPE_BF16 and (d0 % 2) == 0 and (d1 % 2) == 0 and rows > 0:
@@ -6030,9 +6070,17 @@ class PassPlanAirLowering:
                     kernel=kn, grid=(d_tot2, rows, 1), tg=(min(256, d_tot2), 1, 1), abi_tag=int(AirAbiTag.CONCAT),
                     emitter_spec={"kind": "concat_2d_bf16", "d0": d0, "d1": d1},
                 )
+            if nd.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F32) and rows > 0 and d0 > 0 and d1 > 0:
+                is_f32 = (nd.mg_dtype == MG_DTYPE_F32)
+                dtot = d0 + d1
+                kn = f"air_concat_s_{'f32' if is_f32 else 'bf16'}_{d0}_{d1}"
+                return AirOpPlan(
+                    kernel=kn, grid=(dtot, rows, 1), tg=(min(256, dtot), 1, 1), abi_tag=int(AirAbiTag.CONCAT),
+                    emitter_spec={"kind": "concat_2d_scalar", "d0": d0, "d1": d1, "is_f32": is_f32},
+                )
             return None
 
-        # ---- 7. EMBEDDING ----
+        # ---- 7. EMBEDDING (ALL dims and BF16/F32 lowered to AIR) ----
         if k == MG_OP_EMBEDDING:
             B, D = int(nd.u[0]), int(nd.u[1])
             if nd.mg_dtype == MG_DTYPE_BF16 and (D % 4) == 0 and B > 0 and D > 0:
@@ -6041,6 +6089,13 @@ class PassPlanAirLowering:
                 return AirOpPlan(
                     kernel=kn, grid=(d4, B, 1), tg=(min(256, d4), 1, 1), abi_tag=int(AirAbiTag.EMBEDDING),
                     emitter_spec={"kind": "embedding_bf16", "D": D},
+                )
+            if nd.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F32) and B > 0 and D > 0:
+                is_f32 = (nd.mg_dtype == MG_DTYPE_F32)
+                kn = f"air_embed_s_{'f32' if is_f32 else 'bf16'}_{D}"
+                return AirOpPlan(
+                    kernel=kn, grid=(D, B, 1), tg=(min(256, D), 1, 1), abi_tag=int(AirAbiTag.EMBEDDING),
+                    emitter_spec={"kind": "embedding_scalar", "D": D, "is_f32": is_f32},
                 )
             return None
 

@@ -7395,6 +7395,225 @@ def _emit_compiled_metal_from_ir(
                     }
                     tv.nbytes = aligned_nbytes
 
+    # 3c. Row-Tile Streaming Overlap Pass (world_size > 1):
+    #     Decomposes large row-parallel [pack ->] AIR GEMM -> AllReduce chains into C=4 staggered
+    #     zero-copy row chunks with split PUBLISH_ONLY / AWAIT_REDUCE_ONLY ops so chunk c's TB5 RDMA
+    #     overlaps directly with chunk c+1's AIR NAX GEMM and next-layer chunk c-1's quant/GEMM!
+    if world_size > 1 and os.environ.get("MESH_STREAM_ALLREDUCE", "1") != "0":
+        from dataclasses import replace as _dc_replace
+        from .numerics_ir import MG_OP_AIR_KERNEL as _MG_AIR_ST
+
+        consumer_counts: dict[str, int] = {}
+        for _n in ops:
+            for _inp in _n.inputs:
+                if _inp is not None:
+                    consumer_counts[_inp] = consumer_counts.get(_inp, 0) + 1
+
+        st_nodes: list[IRNode] = []
+        st_seq = 0
+        st_rewrites = 0
+        idx_i = 0
+        n_ops = len(ops)
+        while idx_i < n_ops:
+            matched = False
+            # Pattern A: pack_domain(quant_row_i8) -> contract(GEMM) -> MG_OP_ALLREDUCE
+            # Pattern B: contract(GEMM) -> MG_OP_ALLREDUCE
+            nd_pack: IRNode | None = None
+            nd_mm: IRNode | None = None
+            nd_ar: IRNode | None = None
+            advance = 1
+            if idx_i + 2 < n_ops:
+                p0, p1, p2 = ops[idx_i], ops[idx_i + 1], ops[idx_i + 2]
+                if (
+                    p0.kind == _MG_AIR_ST
+                    and "pack_domain" in p0.attrs
+                    and p0.attrs["pack_domain"].get("kind") == "quant_row_i8"
+                    and not p0.attrs["pack_domain"].get("perm_buf")
+                    and len(p0.inputs) >= 1 and p0.inputs[0] is not None
+                    and len(p0.outputs) >= 2 and p0.outputs[0] is not None and p0.outputs[1] is not None
+                    and p1.kind == _MG_AIR_ST
+                    and "contract" in p1.attrs
+                    and len(p1.inputs) >= 4
+                    and p1.inputs[0] == p0.outputs[0]
+                    and p1.inputs[2] == p0.outputs[1]
+                    and consumer_counts.get(p0.outputs[0], 0) == 1
+                    and consumer_counts.get(p0.outputs[1], 0) == 1
+                    and p2.kind == MG_OP_ALLREDUCE
+                    and int(p2.u[3]) == 0
+                    and int(p2.u[4]) == 0
+                    and p2.inputs and p2.inputs[0] == p1.outputs[0]
+                    and consumer_counts.get(p1.outputs[0], 0) == 1
+                ):
+                    nd_pack, nd_mm, nd_ar, advance = p0, p1, p2, 3
+            if nd_mm is None and idx_i + 1 < n_ops:
+                p1, p2 = ops[idx_i], ops[idx_i + 1]
+                if (
+                    p1.kind == _MG_AIR_ST
+                    and "contract" in p1.attrs
+                    and len(p1.inputs) >= 2 and p1.inputs[0] is not None
+                    and p2.kind == MG_OP_ALLREDUCE
+                    and int(p2.u[3]) == 0
+                    and int(p2.u[4]) == 0
+                    and p2.inputs and p2.inputs[0] == p1.outputs[0]
+                    and consumer_counts.get(p1.outputs[0], 0) == 1
+                ):
+                    nd_mm, nd_ar, advance = p1, p2, 2
+
+            if nd_mm is not None and nd_ar is not None:
+                c_mm = nd_mm.attrs["contract"]
+                M_tot = int(c_mm.M)
+                N_tot = int(c_mm.N)
+                K_tot = int(c_mm.K)
+                C_chunks = 4 if (M_tot >= 256 and (M_tot % 4) == 0) else 1
+                Mc = M_tot // C_chunks
+                if (
+                    C_chunks > 1
+                    and int(c_mm.total_batch) == 1
+                    and bool(c_mm.trans_b)
+                    and not bool(c_mm.trans_a)
+                    and (Mc >= 64)
+                    and ((Mc * N_tot * 2) % 4096) == 0
+                    and ((Mc * K_tot * 2) % 64) == 0
+                    and nd_ar.crossing_spec is not None
+                    and len(nd_ar.outputs) >= 1 and nd_ar.outputs[0] is not None
+                ):
+                    st_seq += 1
+                    _, esz_ar, wm_ar, is_arg_ar = nd_ar.crossing_spec
+                    y_out_nm = nd_ar.outputs[0]
+                    y_out_v = vals[y_out_nm]
+                    x_src_nm = nd_pack.inputs[0] if nd_pack is not None else nd_mm.inputs[0]
+                    x_src_v = vals[x_src_nm]
+                    x_esize = _dtype_itemsize(x_src_v.mg_dtype)
+                    y_esize = _dtype_itemsize(y_out_v.mg_dtype)
+
+                    pack_chunk_ops: list[IRNode] = []
+                    mm_chunk_ops: list[IRNode] = []
+                    pub_chunk_ops: list[IRNode] = []
+                    wait_chunk_ops: list[IRNode] = []
+                    for ci in range(C_chunks):
+                        tag = f"__st{st_seq}_c{ci}"
+                        x_c_nm = f"{x_src_nm}{tag}_x"
+                        vals[x_c_nm] = IRValue(
+                            name=x_c_nm,
+                            shape=(Mc, K_tot),
+                            mg_dtype=x_src_v.mg_dtype,
+                            nbytes=Mc * K_tot * x_esize,
+                            buf_kind=MG_BUF_VIEW,
+                            alias_of=x_src_nm,
+                            alias_byte_off=ci * Mc * K_tot * x_esize,
+                        )
+                        y_loc_nm = f"{nd_mm.outputs[0]}{tag}_yl"
+                        vals[y_loc_nm] = IRValue(
+                            name=y_loc_nm,
+                            shape=(Mc, N_tot),
+                            mg_dtype=y_out_v.mg_dtype,
+                            nbytes=Mc * N_tot * y_esize,
+                            buf_kind=MG_BUF_TRANSIENT,
+                        )
+                        y_out_c_nm = f"{y_out_nm}{tag}_yo"
+                        vals[y_out_c_nm] = IRValue(
+                            name=y_out_c_nm,
+                            shape=(Mc, N_tot),
+                            mg_dtype=y_out_v.mg_dtype,
+                            nbytes=Mc * N_tot * y_esize,
+                            buf_kind=MG_BUF_VIEW,
+                            alias_of=y_out_nm,
+                            alias_byte_off=ci * Mc * N_tot * y_esize,
+                        )
+                        mm_inputs = list(nd_mm.inputs)
+                        if nd_pack is not None:
+                            xi8_c_nm = f"{nd_pack.outputs[0]}{tag}_xi8"
+                            sx_c_nm = f"{nd_pack.outputs[1]}{tag}_sx"
+                            vals[xi8_c_nm] = IRValue(
+                                name=xi8_c_nm,
+                                shape=(Mc, K_tot),
+                                mg_dtype=vals[nd_pack.outputs[0]].mg_dtype,
+                                nbytes=Mc * K_tot,
+                                buf_kind=MG_BUF_TRANSIENT,
+                            )
+                            vals[sx_c_nm] = IRValue(
+                                name=sx_c_nm,
+                                shape=(Mc,),
+                                mg_dtype=MG_DTYPE_F32,
+                                nbytes=Mc * 4,
+                                buf_kind=MG_BUF_TRANSIENT,
+                            )
+                            pk_spec = dict(nd_pack.attrs["pack_domain"])
+                            pk_spec["rows"] = Mc
+                            pack_chunk_ops.append(
+                                IRNode(
+                                    _MG_AIR_ST,
+                                    nd_pack.mg_dtype,
+                                    inputs=[x_c_nm] + list(nd_pack.inputs[1:]),
+                                    outputs=[xi8_c_nm, sx_c_nm],
+                                    u=list(nd_pack.u),
+                                    f=list(nd_pack.f),
+                                    attrs={"pack_domain": pk_spec},
+                                )
+                            )
+                            mm_inputs[0] = xi8_c_nm
+                            mm_inputs[2] = sx_c_nm
+                        else:
+                            mm_inputs[0] = x_c_nm
+
+                        c_sub = _dc_replace(c_mm, M=Mc)
+                        mm_u = list(nd_mm.u)
+                        mm_u[5] = ((st_seq & 0xFFFF) << 8) | ci
+                        mm_chunk_ops.append(
+                            IRNode(
+                                _MG_AIR_ST,
+                                nd_mm.mg_dtype,
+                                inputs=mm_inputs,
+                                outputs=[y_loc_nm],
+                                u=mm_u,
+                                f=list(nd_mm.f),
+                                attrs={"contract": c_sub},
+                            )
+                        )
+                        pub_attrs = {}
+                        if "fabric_collective_schedule" in nd_ar.attrs:
+                            pub_attrs["fabric_collective_schedule"] = nd_ar.attrs["fabric_collective_schedule"]
+                        pub_nd = IRNode(
+                            MG_OP_ALLREDUCE,
+                            nd_ar.mg_dtype,
+                            inputs=[y_loc_nm],
+                            outputs=[],
+                            u=[0, Mc, N_tot, 0, 1, 0, 0, 0],
+                            f=list(nd_ar.f),
+                            crossing_spec=(Mc * N_tot, int(esz_ar), int(wm_ar), int(is_arg_ar)),
+                            attrs=pub_attrs,
+                        )
+                        wait_nd = IRNode(
+                            MG_OP_ALLREDUCE,
+                            nd_ar.mg_dtype,
+                            inputs=[y_loc_nm],
+                            outputs=[y_out_c_nm],
+                            u=[0, Mc, N_tot, 1, 2, 0, 0, 0],
+                            f=list(nd_ar.f),
+                            crossing_spec=None,
+                            attrs={"shared_crossing_node": pub_nd},
+                        )
+                        pub_chunk_ops.append(pub_nd)
+                        wait_chunk_ops.append(wait_nd)
+
+                    # Emit in pipelined order: packs -> staggered (mm_0, pub_0, mm_1, wait_0, pub_1, ...)
+                    st_nodes.extend(pack_chunk_ops)
+                    for ci in range(C_chunks):
+                        st_nodes.append(mm_chunk_ops[ci])
+                        st_nodes.append(pub_chunk_ops[ci])
+                        if ci > 0:
+                            st_nodes.append(wait_chunk_ops[ci - 1])
+                    st_nodes.append(wait_chunk_ops[C_chunks - 1])
+                    st_rewrites += 1
+                    matched = True
+            if not matched:
+                st_nodes.append(ops[idx_i])
+            idx_i += advance
+        if st_rewrites:
+            ir_graph.nodes = st_nodes
+            ops = ir_graph.nodes
+            ir_graph.metadata["stream_allreduce_rewrites"] = st_rewrites
+
     # 4. Unified Single Page-Table Packing Solver (ONLY allocation path; legacy MG_BUF_ARENA & MG_BUF_TRANSIENT eradicated)
     transient_count = 0
     transient_raw_bytes = 0
@@ -7471,6 +7690,7 @@ def _emit_compiled_metal_from_ir(
     # 5. Allocate flat-DMA crossings & emit flat C MeshGraphOpStruct tape!
     crossing_count = 0
     last_cid = -1
+    crossing_id_by_node: dict[int, int] = {}
     boundary_masks: list[dict[str, Any]] = []
     annotated_matmuls = 0
     cancelled_pad_slices = 0
@@ -7493,7 +7713,22 @@ def _emit_compiled_metal_from_ir(
                 lib.mesh_graph_destroy(handle)
                 raise RuntimeError(f"mesh_graph_add_crossing failed with rc={cid}")
             last_cid = cid
+            crossing_id_by_node[id(op)] = cid
             crossing_count += 1
+            # Lower compiled FabricTileTransferSchedule / peer_mask into C CrossingSlot!
+            peer_mask = int(op.attrs.get("crossing_peer_mask", 0))
+            fsched = op.attrs.get("fabric_collective_schedule")
+            if peer_mask != 0 or (isinstance(fsched, dict) and fsched.get("route_edges")):
+                redges = list(fsched.get("route_edges", ())) if isinstance(fsched, dict) else []
+                if redges:
+                    n_e = len(redges)
+                    dst_a = (C.c_uint32 * n_e)(*(int(e["dst_rank"]) for e in redges))
+                    rel_a = (C.c_uint32 * n_e)(*(int(e.get("relay_node", 0)) for e in redges))
+                    ps_a = (C.c_uint32 * n_e)(*(int(e["page_start"]) for e in redges))
+                    pc_a = (C.c_uint32 * n_e)(*(int(e["page_count"]) for e in redges))
+                    lib.mesh_graph_set_crossing_route(handle, cid, peer_mask, dst_a, rel_a, ps_a, pc_a, n_e)
+                else:
+                    lib.mesh_graph_set_crossing_route(handle, cid, peer_mask, None, None, None, None, 0)
             if op.kind == MG_OP_LINEAR_PUBLISH:
                 op.u[3] = cid
             elif op.kind == MG_OP_WCODEC_LINEAR_PUBLISH:
@@ -7505,7 +7740,8 @@ def _emit_compiled_metal_from_ir(
             elif op.kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_ROUTER_SUBSPACE_ALLREDUCE):
                 op.u[0] = cid
         elif op.kind in (MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_ALLREDUCE) and op.crossing_spec is None and world_size > 1:
-            op.u[0] = last_cid
+            sh_node = op.attrs.get("shared_crossing_node")
+            op.u[0] = crossing_id_by_node[id(sh_node)] if (sh_node is not None and id(sh_node) in crossing_id_by_node) else last_cid
         elif op.kind == MG_OP_WEIGHT_RING_FETCH and world_size > 1:
             rt = op.attrs.get("ring_transfer")
             if rt is not None and int(rt.donor_rank) != int(rt.dst_rank):

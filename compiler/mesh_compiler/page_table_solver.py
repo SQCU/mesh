@@ -587,7 +587,8 @@ def solve_unified_page_table(
     for oi, nd in enumerate(graph.nodes):
         if nd.kind not in _CROSSING_OPS and nd.crossing_spec is None:
             continue
-        crossing_op_waves.append((oi, op_waves[oi]))
+        if not (nd.kind == MG_OP_ALLREDUCE and len(nd.u) > 4 and int(nd.u[4]) == 1):
+            crossing_op_waves.append((oi, op_waves[oi]))
         if nd.kind in (MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_MOE_GROUPED_WCODEC_PUBLISH):
             if nd.outputs and nd.outputs[0] is not None:
                 crossing_dma_roots.add(_root_alias(nd.outputs[0]))
