@@ -68,6 +68,324 @@ _CAST_METHODS = frozenset({"half", "bfloat16", "float", "double"})
 
 _MANUAL_CODEC_KWARGS = frozenset({"weight_codec", "mtp_codec", "kv_codec", "act_codec"})
 
+_TYPED_BITWIDTH_ATTRS = frozenset(
+    {
+        "float16",
+        "half",
+        "bfloat16",
+        "float32",
+        "float64",
+        "double",
+        "float8_e4m3fn",
+        "float8_e5m2",
+        "float8_e4m3fnuz",
+        "float8_e5m2fnuz",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+    }
+)
+
+_FORBIDDEN_DEREF_CALLS = frozenset(
+    {
+        "frombuffer",
+        "unpack",
+        "unpack_from",
+        "pack",
+        "pack_into",
+        "memoryview",
+        "tobytes",
+        "numpy",
+    }
+)
+
+_FORBIDDEN_NPZ_NAMES = frozenset(
+    {
+        "savez",
+        "savez_compressed",
+        "encode_npz_bytes",
+        "decode_npz_bytes",
+        "parse_npz_bytes",
+        "save_rcache_agcache_npz",
+        "load_rcache_agcache_npz",
+    }
+)
+
+
+def _source_has_tensors(tree: ast.AST) -> bool:
+    """Return True if the AST imports or manipulates tensors / cachesets / mesh_compiler."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top in ("torch", "safetensors", "mesh_compiler") or "mesh_compiler" in alias.name:
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            mod = (node.module or "").split(".")[0]
+            if mod in ("torch", "safetensors", "mesh_compiler") or "mesh_compiler" in (node.module or ""):
+                return True
+        elif isinstance(node, ast.Name) and node.id in ("Tensor", "torch", "mesh_compiler", "safetensors"):
+            return True
+        elif isinstance(node, ast.Attribute) and node.attr in (
+            "state_view",
+            "output_views",
+            "cacheset_store",
+            "from_numpy",
+            "Tensor",
+        ):
+            return True
+    return False
+
+
+def lint_npz_and_numpy_tensor_namespaces(
+    source: str,
+    filename: str = "<string>",
+    *,
+    forbid_typed_deref: bool = False,
+    fail_on_findings: bool = False,
+) -> list[DtypeLintFinding]:
+    """Faulting AST linter enforcing:
+      1. Zero `.npz` / `savez` / `np.load` methods or formats anywhere.
+      2. Zero `numpy` imports in any namespace where tensors exist (or anywhere under `forbid_typed_deref`).
+      3. Zero CPU `bfloat16` staging (`cpu` + `bfloat16`).
+      4. Under `forbid_typed_deref=True` (e.g. `sillytavern-fork`), zero dereferencing to
+         floating-point types or typed integers of known bit width (`float32`, `uint16`, `frombuffer`, etc.).
+    """
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError:
+        return []
+
+    lines = source.splitlines()
+
+    def _snip(lineno: int) -> str:
+        if 1 <= lineno <= len(lines):
+            return lines[lineno - 1].strip()
+        return ""
+
+    has_tensors = _source_has_tensors(tree)
+    numpy_aliases: set[str] = set()
+    findings: list[DtypeLintFinding] = []
+
+    for node in ast.walk(tree):
+        # Track & fault numpy imports
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "numpy" or alias.name.startswith("numpy."):
+                    numpy_aliases.add(alias.asname or alias.name.split(".")[0])
+                    if has_tensors or forbid_typed_deref:
+                        findings.append(
+                            DtypeLintFinding(
+                                filename=filename,
+                                line=node.lineno,
+                                col=node.col_offset,
+                                kind="forbidden_numpy_in_tensor_namespace",
+                                snippet=_snip(node.lineno),
+                                message=(
+                                    f"Forbidden `import {alias.name}` in a tensor namespace: "
+                                    "numpy cannot coexist with tensors under meshlib. Write tensor "
+                                    "operations in PyTorch source DSL and compile via `mesh_compiler`."
+                                ),
+                            )
+                        )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "numpy" or mod.startswith("numpy."):
+                for alias in node.names:
+                    numpy_aliases.add(alias.asname or alias.name)
+                if has_tensors or forbid_typed_deref:
+                    findings.append(
+                        DtypeLintFinding(
+                            filename=filename,
+                            line=node.lineno,
+                            col=node.col_offset,
+                            kind="forbidden_numpy_in_tensor_namespace",
+                            snippet=_snip(node.lineno),
+                            message=(
+                                f"Forbidden `from {mod} import ...` in a tensor namespace: "
+                                "numpy cannot coexist with tensors under meshlib."
+                            ),
+                        )
+                    )
+        # Forbidden npz function definitions
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            low_name = node.name.lower()
+            if "npz" in low_name or low_name in _FORBIDDEN_NPZ_NAMES:
+                findings.append(
+                    DtypeLintFinding(
+                        filename=filename,
+                        line=node.lineno,
+                        col=node.col_offset,
+                        kind="forbidden_npz",
+                        snippet=_snip(node.lineno),
+                        message=f"Forbidden `.npz` method definition `{node.name}`: npz serialization is prohibited.",
+                    )
+                )
+        # Forbidden npz / numpy.load / CPU bf16 / typed-bitwidth calls
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
+                low_attr = attr.lower()
+                if "npz" in low_attr or attr in _FORBIDDEN_NPZ_NAMES:
+                    findings.append(
+                        DtypeLintFinding(
+                            filename=filename,
+                            line=node.lineno,
+                            col=node.col_offset,
+                            kind="forbidden_npz",
+                            snippet=_snip(node.lineno),
+                            message=f"Forbidden `.npz` call `.{attr}(...)`: npz methods are prohibited.",
+                        )
+                    )
+                elif attr == "load" and isinstance(node.func.value, ast.Name) and node.func.value.id in (numpy_aliases | {"np", "numpy"}):
+                    findings.append(
+                        DtypeLintFinding(
+                            filename=filename,
+                            line=node.lineno,
+                            col=node.col_offset,
+                            kind="forbidden_npz",
+                            snippet=_snip(node.lineno),
+                            message="Forbidden `np.load(...)` call: numpy/npz deserialization is prohibited.",
+                        )
+                    )
+                elif forbid_typed_deref and attr in _FORBIDDEN_DEREF_CALLS:
+                    findings.append(
+                        DtypeLintFinding(
+                            filename=filename,
+                            line=node.lineno,
+                            col=node.col_offset,
+                            kind="forbidden_typed_numeric_deref",
+                            snippet=_snip(node.lineno),
+                            message=(
+                                f"Forbidden binary/numeric dereference `.{attr}(...)` in stfork: "
+                                "never dereference tensors into typed floats/integers or host numpy buffers."
+                            ),
+                        )
+                    )
+                # Detect `.cpu().to(torch.bfloat16)` or `.to(device='cpu', dtype=torch.bfloat16)`
+                if attr == "to":
+                    snip_l = _snip(node.lineno)
+                    if "bfloat16" in snip_l and ("cpu" in snip_l or ".cpu()" in snip_l):
+                        findings.append(
+                            DtypeLintFinding(
+                                filename=filename,
+                                line=node.lineno,
+                                col=node.col_offset,
+                                kind="forbidden_cpu_bf16",
+                                snippet=snip_l,
+                                message=(
+                                    "Forbidden CPU BF16 staging (`cpu` + `bfloat16`): "
+                                    "there is no CPU BF16 on Apple Silicon; keep tensors in compiled meshlib buffers."
+                                ),
+                            )
+                        )
+            elif isinstance(node.func, ast.Name):
+                low_fn = node.func.id.lower()
+                if "npz" in low_fn or node.func.id in _FORBIDDEN_NPZ_NAMES:
+                    findings.append(
+                        DtypeLintFinding(
+                            filename=filename,
+                            line=node.lineno,
+                            col=node.col_offset,
+                            kind="forbidden_npz",
+                            snippet=_snip(node.lineno),
+                            message=f"Forbidden `.npz` call `{node.func.id}(...)`: npz methods are prohibited.",
+                        )
+                    )
+                elif forbid_typed_deref and node.func.id in _FORBIDDEN_DEREF_CALLS:
+                    findings.append(
+                        DtypeLintFinding(
+                            filename=filename,
+                            line=node.lineno,
+                            col=node.col_offset,
+                            kind="forbidden_typed_numeric_deref",
+                            snippet=_snip(node.lineno),
+                            message=f"Forbidden binary/numeric dereference `{node.func.id}(...)` in stfork.",
+                        )
+                    )
+        # Forbidden `.npz` string format literals (e.g. "npz", "format=npz", ".npz")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            sv = node.value.strip().lower()
+            if sv == "npz" or ".npz" in sv or "format=npz" in sv:
+                # Skip docstrings / comments? Only check non-docstring string constants
+                findings.append(
+                    DtypeLintFinding(
+                        filename=filename,
+                        line=node.lineno,
+                        col=node.col_offset,
+                        kind="forbidden_npz",
+                        snippet=_snip(node.lineno),
+                        message=f"Forbidden `.npz` format literal {node.value!r}: npz serialization is prohibited.",
+                    )
+                )
+        # Under forbid_typed_deref, forbid referencing any float/int type of known bit width
+        elif forbid_typed_deref and isinstance(node, ast.Attribute) and node.attr in _TYPED_BITWIDTH_ATTRS:
+            if isinstance(node.value, ast.Name) and node.value.id in ({"torch", "np", "numpy", "t"} | numpy_aliases):
+                findings.append(
+                    DtypeLintFinding(
+                        filename=filename,
+                        line=node.lineno,
+                        col=node.col_offset,
+                        kind="forbidden_typed_numeric_deref",
+                        snippet=_snip(node.lineno),
+                        message=(
+                            f"Forbidden typed bit-width reference `{node.value.id}.{node.attr}` in stfork: "
+                            "either it is already a number handled by the compiler or you are not allowed to dereference it."
+                        ),
+                    )
+                )
+
+    findings.sort(key=lambda f: (f.line, f.col, f.kind))
+    if fail_on_findings and findings:
+        raise DtypeLintError(
+            f"Found {len(findings)} forbidden npz/numpy/typed-deref violation(s) in {filename}",
+            findings,
+        )
+    return findings
+
+
+def lint_npz_and_numpy_paths(
+    paths: Iterable[str | Path],
+    *,
+    include_internal: bool = False,
+    forbid_typed_deref: bool = False,
+    fail_on_findings: bool = True,
+) -> list[DtypeLintFinding]:
+    """Walk files/directories and fault on any `.npz`, `numpy`-in-tensor-namespace, CPU-bf16, or typed-deref violation."""
+    out: list[DtypeLintFinding] = []
+    for raw in paths:
+        p = Path(raw)
+        files = [p] if p.is_file() else sorted(p.rglob("*.py"))
+        for fp in files:
+            if not include_internal and "mesh_compiler" in fp.parts:
+                continue
+            if ".venv" in fp.parts or "node_modules" in fp.parts or "__pycache__" in fp.parts:
+                continue
+            try:
+                src = fp.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            out.extend(
+                lint_npz_and_numpy_tensor_namespaces(
+                    src,
+                    str(fp),
+                    forbid_typed_deref=forbid_typed_deref,
+                    fail_on_findings=False,
+                )
+            )
+    out.sort(key=lambda f: (f.filename, f.line, f.col))
+    if fail_on_findings and out:
+        raise DtypeLintError(
+            f"Found {len(out)} forbidden npz/numpy/typed-deref violation(s)",
+            out,
+        )
+    return out
+
 
 def _imports_mesh_compiler(tree: ast.AST) -> bool:
     for node in ast.walk(tree):
@@ -595,12 +913,29 @@ def _main(argv: list[str] | None = None) -> int:
         help="Run native + IR non-library f16 linter across .cu/.cuh/.h/.mm/.metal/.py files.",
     )
     ap.add_argument(
+        "--npz-guard",
+        action="store_true",
+        help="Run faulting npz + numpy-in-tensor-namespace + CPU-bf16 linter.",
+    )
+    ap.add_argument(
+        "--forbid-typed-deref",
+        action="store_true",
+        help="With --npz-guard, also fault on any typed float or bit-width integer dereference (stfork rule).",
+    )
+    ap.add_argument(
         "--strict",
         action="store_true",
         help="Exit with code 1 if any findings are reported.",
     )
     args = ap.parse_args(argv)
-    if args.native:
+    if args.npz_guard:
+        findings = lint_npz_and_numpy_paths(
+            args.paths,
+            include_internal=args.include_internal,
+            forbid_typed_deref=args.forbid_typed_deref,
+            fail_on_findings=False,
+        )
+    elif args.native:
         findings = lint_native_and_ir_dtypes(args.paths, strict=True)
     else:
         findings = lint_paths(
@@ -612,7 +947,7 @@ def _main(argv: list[str] | None = None) -> int:
             print(f"    {f.snippet}")
     if not findings:
         print("mesh_compiler.dtype_lint: OK (0 dtype violations found)")
-    return 1 if (args.strict and findings) else 0
+    return 1 if ((args.strict or args.npz_guard) and findings) else 0
 
 
 if __name__ == "__main__":
