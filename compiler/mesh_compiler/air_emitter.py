@@ -2975,8 +2975,7 @@ l1_b:
   %c64 = zext i32 %c to i64
   %idx = add nuw nsw i64 %base, %c64
 {ld_x}
-{ld_res}
-  %v2 = fmul fast float {v_nm}, {v_nm}
+  %v2 = fmul fast float %xf, %xf
   %ss_n = fadd fast float %ss, %v2
   %c_n = add nuw i32 %c, {nthr}
   br label %l1
