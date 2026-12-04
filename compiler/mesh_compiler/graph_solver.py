@@ -390,19 +390,7 @@ def _sizes(n, choice, mesh, regime, quality, gathered_batch, resident_ep_axes):
     if n.op_kind == Op.ATTENTION_BLOCK:
         spec = a["attention_spec"]
         if hw is None:
-            rate = mesh.peak_tflops_for(ExecCodomain.MPP_F16)
-            axis = mesh.axes[0]
-            hw = HardwareProfile(
-                "sm120",
-                mesh.hbm_bw_gBps,
-                rate,
-                rate,
-                rate,
-                axis.latency_us,
-                axis.bw_gBps,
-                weight_bw_eff=1,
-                kv_bw_eff=1,
-            )
+            hw = HardwareProfile.from_node_arch(mesh.rank_node_arch(0))
         kv_share = tp_share if spec.n_kv_heads % tp == 0 else 1.0
         # Each sequence reads its own KV history. M is the number of query rows.
         weights, kv, us, full_weights = _attention_cost(

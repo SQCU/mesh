@@ -452,13 +452,14 @@ inline float2 ep_nvfp4_decode(const device uchar *src, uint lane) {
 }
 kernel void mg_nvfp4_gather_sum(const device ulong *table [[buffer(0)]], const device uchar *arena [[buffer(1)]],
                                 const device uint *land [[buffer(2)]], const device bfloat2 *own [[buffer(3)]],
-                                device bfloat2 *out [[buffer(4)]], constant uint4 &cfg [[buffer(5)]],
+                                device bfloat2 *out [[buffer(4)]], constant uint *cfg [[buffer(5)]],
+                                device ulong *db [[buffer(6)]], device atomic_uint *rdone [[buffer(7)]],
                                 uint block [[threadgroup_position_in_grid]],
                                 uint lane [[thread_index_in_simdgroup]]) {
   float2 sum = 0.0f;
-  for (uint rank = 0; rank < cfg.x; ++rank) {
-    if (rank == cfg.y) continue;
-    uint index = land[cfg.w + rank * cfg.z + block / 113u];
+  for (uint rank = 0; rank < cfg[0]; ++rank) {
+    if (rank == cfg[1]) continue;
+    uint index = land[cfg[3] + rank * cfg[2] + block / 113u];
     uint phys = simd_broadcast_first(lane == 0 ? mesh_poll_land(table, index, 0) : 0u);
     if (phys != 0xffffffffu) {
       const device uchar *packet = arena + ulong(phys) * 4096ul + (block % 113u) * 36u;
@@ -467,16 +468,25 @@ kernel void mg_nvfp4_gather_sum(const device ulong *table [[buffer(0)]], const d
   }
   uint pair = block * 32u + lane;
   out[pair] = bfloat2(float2(own[pair]) + sum);
+  simdgroup_barrier(mem_flags::mem_device);
+  if (lane == 0u) {
+    mesh_sys_fence();
+    if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == cfg[4] - 1u) {
+      atomic_store_explicit(rdone, 0u, memory_order_relaxed);
+      mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+    }
+  }
 }
 kernel void mg_had6_gather_sum(const device ulong *table [[buffer(0)]], const device uchar *arena [[buffer(1)]],
                                const device uint *land [[buffer(2)]], const device bfloat2 *own [[buffer(3)]],
-                               device bfloat2 *out [[buffer(4)]], constant uint4 &cfg [[buffer(5)]],
+                               device bfloat2 *out [[buffer(4)]], constant uint *cfg [[buffer(5)]],
+                               device ulong *db [[buffer(6)]], device atomic_uint *rdone [[buffer(7)]],
                                uint block [[threadgroup_position_in_grid]],
                                uint lane [[thread_index_in_simdgroup]]) {
   float2 coeff = 0.0f;
-  for (uint rank = 0; rank < cfg.x; ++rank) {
-    if (rank == cfg.y) continue;
-    uint index = land[cfg.w + rank * cfg.z + block / 78u];
+  for (uint rank = 0; rank < cfg[0]; ++rank) {
+    if (rank == cfg[1]) continue;
+    uint index = land[cfg[3] + rank * cfg[2] + block / 78u];
     uint phys = simd_broadcast_first(lane == 0 ? mesh_poll_land(table, index, 0) : 0u);
     if (phys != 0xffffffffu) {
       const device uchar *packet = arena + ulong(phys) * 4096ul + (block % 78u) * 52u;
@@ -487,6 +497,14 @@ kernel void mg_had6_gather_sum(const device ulong *table [[buffer(0)]], const de
   fwht64_simd_pair(a, b, lane);
   uint pair = block * 32u + lane;
   out[pair] = bfloat2(float2(own[pair]) + float2(a, b));
+  simdgroup_barrier(mem_flags::mem_device);
+  if (lane == 0u) {
+    mesh_sys_fence();
+    if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == cfg[4] - 1u) {
+      atomic_store_explicit(rdone, 0u, memory_order_relaxed);
+      mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+    }
+  }
 }
 kernel void mg_crossing_retire(device ulong *db [[buffer(0)]], constant ulong2 &args [[buffer(1)]]) {
   mesh_ring_ret(db, uint(args.x), args.y);
@@ -4364,7 +4382,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
   [enc setBytes:u length:sizeof(u) atIndex:3];
   [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
   if (do_pub && !is_packed) {
-    if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (concurrent) emit_buf_barrier(enc, by.mtl);
     id<MTLComputePipelineState> ppub = get_pso(g, g->lib_core, op.dtype == MG_DTYPE_F32 ? "mg_write_pub_f32" : "mg_write_pub_bf16");
     [enc setComputePipelineState:ppub];
     [enc setBuffer:by.mtl offset:by.off atIndex:0];
@@ -4491,7 +4509,7 @@ static void encode_ep(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const mes
     [enc setBytes:&cfg length:sizeof(cfg) atIndex:2];
     [enc dispatchThreads:MTLSizeMake(NSUInteger(cfg.pages) * (MESH_PAGE_BYTES / 2), c.tx_frames, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    emit_buf_barrier(enc, g->arena_buf);
     bell(0);
     return;
   }
@@ -5009,13 +5027,17 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         bool has_net = (g->world_size > 1);
         CrossingSlot *c = has_net ? &g->crossings[cid] : nullptr;
         bool is_packed = has_net && packed_wire(c->wire_mode);
+        const NSUInteger rdone_off = 4096u + static_cast<NSUInteger>(cid & 63u) * 64u;
         if (has_net && (!published || is_packed)) {
           encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
-          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
         if (has_net && (c->wire_mode == MG_WIRE_HAD6_PK || c->wire_mode == MG_WIRE_NVFP4_PK)) {
-          const uint32_t args[] = {uint32_t(g->world_size), uint32_t(g->rank),
-                                   c->pages_per_frame, g_slot*c->land_per_gen};
+          const uint32_t total_blocks = c->n_elems / 64u;
+          const uint32_t args[8] = {
+              uint32_t(g->world_size), uint32_t(g->rank), c->pages_per_frame, g_slot * c->land_per_gen,
+              total_blocks, c->active_db_slot, static_cast<uint32_t>(c->active_db_seq),
+              static_cast<uint32_t>(c->active_db_seq >> 32),
+          };
           const char *kname = (c->wire_mode == MG_WIRE_NVFP4_PK) ? "mg_nvfp4_gather_sum" : "mg_had6_gather_sum";
           [enc setComputePipelineState:get_pso(g, g->lib_core, kname)];
           [enc setBuffer:g->table_buf offset:g->table_bias atIndex:0];
@@ -5024,14 +5046,11 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBuffer:by.mtl offset:by.off atIndex:3];
           [enc setBuffer:(is_allred ? bh.mtl : c->decoded_sum) offset:(is_allred ? bh.off : 0) atIndex:4];
           [enc setBytes:args length:sizeof(args) atIndex:5];
-          [enc dispatchThreadgroups:MTLSizeMake(c->n_elems/64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-          const uint64_t retire[] = {c->active_db_slot, c->active_db_seq};
-          [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_crossing_retire")];
-          [enc setBuffer:g->db_buf offset:0 atIndex:0];
-          [enc setBytes:retire length:sizeof(retire) atIndex:1];
-          [enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+          [enc setBuffer:g->db_buf offset:0 atIndex:6];
+          [enc setBuffer:g->counter_buf offset:rdone_off atIndex:7];
+          [enc dispatchThreadgroups:MTLSizeMake(total_blocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
           if (is_allred) break;
+          if (concurrent) emit_buf_barrier(enc, c->decoded_sum);
           by.mtl = c->decoded_sum;
           by.off = 0;
           has_net = is_packed = false;
@@ -5045,7 +5064,6 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                                   dim, twice, 0u, wmode, ppf, lbase, dbs, static_cast<uint32_t>(seq),
                                   static_cast<uint32_t>(seq >> 32), flags};
         const float eps = op.f[0];
-        const NSUInteger rdone_off = 4096u + static_cast<NSUInteger>(cid & 63u) * 64u;
         if (is_packed) {
           // For HAD8 + sconv: sum into bh (or scratch), then run mg_sconv_update if is_sconv
           uint32_t hcfg[13];
@@ -5068,7 +5086,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           const uint32_t had8_sgs = std::min<uint32_t>(dim / 64u, 32u);
           [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(had8_sgs * 32u, 1, 1)];
           if (is_sconv) {
-            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (concurrent) emit_buf_barrier(enc, bh.mtl);
             MgSconvDesc sd{};
             sd.B = 1u; sd.T = rows; sd.C = dim; sd.H_dyn = dim;
             sd.flags = 0u; sd.inv_norm = (eps > 0.0f) ? eps : 0.0f;
@@ -5105,7 +5123,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           const NSUInteger width = (((dim + rpt - 1u) / rpt + 31u) / 32u) * 32u;
           [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
           if (is_sconv && !fused_sconv_1tok) {
-            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (concurrent) emit_buf_barrier(enc, bh.mtl);
             MgSconvDesc sd{};
             sd.B = 1u; sd.T = rows; sd.C = dim; sd.H_dyn = dim;
             sd.flags = 0u; sd.inv_norm = (eps > 0.0f) ? eps : 0.0f;
@@ -7485,7 +7503,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBuffer:had_scr offset:had_off atIndex:8];
             [enc setBytes:&bp length:sizeof(bp) atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (concurrent) emit_buf_barrier(enc, had_scr);
             x_buf = had_scr;
             x_off = had_off;
             use_f16_x = true;
@@ -7503,7 +7521,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
         if (do_pub && !is_packed) {
-          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+          if (concurrent) emit_buf_barrier(enc, by.mtl);
           encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
         }
         break;
@@ -7957,7 +7975,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc dispatchThreadgroups:MTLSizeMake(is_sub8 ? ((D + 7u) / 8u) : ((D + 3u) / 4u), M, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             if (do_pub && !is_packed) {
-              if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+              if (concurrent) emit_buf_barrier(enc, by.mtl);
               encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
             }
           }

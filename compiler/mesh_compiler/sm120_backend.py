@@ -1602,6 +1602,29 @@ class SM120CollectiveBinding:
     pipeline_tiles: int
     est_exposed_comm_us: float
     collective_schedule: tuple[Any, ...]
+    fabric_schedule: Any = None
+
+
+def _sm120_tile_codec_id(codec_name: str) -> int:
+    nm = str(codec_name).strip().lower()
+    if nm == "had6_pk":
+        return 3
+    if nm in ("had8", "had8_gather"):
+        return 2
+    if nm == "raw_u8":
+        return 0
+    return 1
+
+
+def _sm120_tile_monoid_id(monoid_kind: str) -> int:
+    mk = str(monoid_kind).strip().lower()
+    if mk == "overwrite":
+        return 0
+    if mk == "online_softmax":
+        return 2
+    if mk == "affine_scan":
+        return 3
+    return 1
 
 
 def _resolve_sm120_collective_symbols(alg_class: int, wire_codec_name: str) -> tuple[str, str]:
@@ -1639,6 +1662,8 @@ class CompiledSM120MeshGraph:
         rank: int = 0,
         wire_codec: str = "had6_pk",
         collective_transport: Any = None,
+        fabric: Any = None,
+        participants: Sequence[Any] | None = None,
         workspace: Optional[SM120DraftWorkspaceManager] = None,
     ) -> None:
         from .fx_metal import lower_fx_to_mesh_ir
@@ -1653,6 +1678,8 @@ class CompiledSM120MeshGraph:
         self.rank = int(rank)
         self.wire_codec_name = str(wire_codec)
         self.collective_transport = collective_transport
+        self.fabric = fabric
+        self.participants = tuple(participants) if participants is not None else None
         self.collective_bindings: tuple[SM120CollectiveBinding, ...] = ()
         self.total_exposed_comm_us: float = 0.0
         self.workspace = workspace or SM120DraftWorkspaceManager("compiled_sm120_mesh_graph")
@@ -1813,6 +1840,7 @@ class CompiledSM120MeshGraph:
             WIRE_CODEC_HAD6_PK,
             WIRE_CODEC_HAD8_GATHER,
             ClusterCollectiveSpec,
+            build_ws1_ws2_fabric,
             compile_tile_monoid_program,
             lift_contract_to_tile_ir,
         )
@@ -1827,11 +1855,14 @@ class CompiledSM120MeshGraph:
 
         wc_name = str(attrs.get("wire_codec", self.wire_codec_name)).strip().lower()
         wire_codec = WIRE_CODEC_HAD8_GATHER if wc_name == "had8_gather" else WIRE_CODEC_HAD6_PK
+        eff_fabric = self.fabric
+        if eff_fabric is None and self.world_size > 2:
+            eff_fabric = build_ws1_ws2_fabric()
         spec = ClusterCollectiveSpec(
             world_size=self.world_size,
             rank=self.rank,
             group_name=str(attrs.get("group_name", f"sm120_{kind}_ws{self.world_size}")),
-            transport=str(attrs.get("transport", "pcie_p2p")),
+            transport=str(attrs.get("transport", "pcie_p2p" if eff_fabric is None else "ws1_ws2_2d_dual_rail")),
             alg_op=alg_op,
             wire_codec=wire_codec,
             link_bw_gbs=float(attrs.get("link_bw_gbs", 56.0)),
@@ -1844,6 +1875,8 @@ class CompiledSM120MeshGraph:
             lift_contract_to_tile_ir(ec),
             RTX_5090_NODE,
             collective=spec,
+            fabric=eff_fabric,
+            participants=self.participants,
         )
         push_sym, wait_sym = _resolve_sm120_collective_symbols(alg_op.alg_class, wire_codec.name)
         return SM120CollectiveBinding(
@@ -1861,6 +1894,7 @@ class CompiledSM120MeshGraph:
             pipeline_tiles=int(prog.collective_spec.pipeline_tiles if prog.collective_spec else 1),
             est_exposed_comm_us=float(prog.est_exposed_comm_us),
             collective_schedule=prog.collective_schedule,
+            fabric_schedule=prog.fabric_schedule,
         )
 
     def _fold_static_weight_packs(self) -> None:
@@ -2301,20 +2335,58 @@ class CompiledSM120MeshGraph:
                 ar_cols = max(1, int(nd.u[2]))
                 in_sid = _ensure_slot(nd.inputs[0])
                 out_sid = _ensure_slot(nd.outputs[0])
-                descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=1 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0, in_slots=[in_sid], out_slots=[out_sid], u=[ar_rows * ar_cols, SM120_EW_COPY, 0, 0]))
                 if self.world_size > 1:
-                    collective_bindings.append(
-                        self._elaborate_collective_binding(
-                            op_index=len(descs) - 1,
-                            kind="cp_softmax" if int(attrs.get("alg_class", 0)) == 2 else "allreduce",
-                            rows=ar_rows,
-                            cols=ar_cols,
-                            k_dim=ar_cols,
-                            slot_in=in_sid,
-                            slot_out=out_sid,
-                            attrs=attrs,
-                        )
+                    binding = self._elaborate_collective_binding(
+                        op_index=len(descs),
+                        kind="cp_softmax" if int(attrs.get("alg_class", 0)) == 2 else "allreduce",
+                        rows=ar_rows,
+                        cols=ar_cols,
+                        k_dim=ar_cols,
+                        slot_in=in_sid,
+                        slot_out=out_sid,
+                        attrs=attrs,
                     )
+                    collective_bindings.append(binding)
+                    fsched = binding.fabric_schedule
+                    if fsched is not None and (self.collective_transport is not None or bool(attrs.get("emit_tile_transfer_ops", False))):
+                        # Lower verified FabricTileTransferSchedule directly into native SM120 TILE_PUBLISH / TILE_AWAIT_FOLD ops!
+                        peer_slot = _ensure_slot(attrs.get("peer_slot_name")) if attrs.get("peer_slot_name") else out_sid
+                        flag_slot = _ensure_slot(attrs.get("flag_slot_name")) if attrs.get("flag_slot_name") else -1
+                        seq_slot = _ensure_slot(attrs.get("seq_slot_name")) if attrs.get("seq_slot_name") else -1
+                        done_slot = _ensure_slot(attrs.get("done_slot_name")) if attrs.get("done_slot_name") else -1
+                        for fop in fsched.ops:
+                            tok = fop.token
+                            edge = fop.edge
+                            wc_id = _sm120_tile_codec_id(edge.wire_codec.name)
+                            vc_id = int(tok.vc.vc_id) & 0xFF
+                            chunk_rows = max(1, int(tok.row_hi - tok.row_lo))
+                            if fop.kind == "tile_publish":
+                                flags = (wc_id & 0xF) | (0 << 4) | (vc_id << 8)
+                                descs.append(
+                                    _make_op_desc(
+                                        SM120_GRAPH_OP_TILE_PUBLISH,
+                                        flags=flags,
+                                        in_slots=[in_sid, -1, -1, seq_slot, done_slot, -1, -1, -1],
+                                        out_slots=[out_sid, peer_slot, flag_slot, -1],
+                                        u=[chunk_rows, ar_cols, ar_rows, int(edge.aux_bytes_per_row), int(tok.row_lo), int(tok.slot_id)],
+                                    )
+                                )
+                            else:
+                                mon_id = _sm120_tile_monoid_id(edge.monoid_kind)
+                                flags = (wc_id & 0xF) | (0 << 4) | ((mon_id & 0xF) << 8) | (vc_id << 12)
+                                descs.append(
+                                    _make_op_desc(
+                                        SM120_GRAPH_OP_TILE_AWAIT_FOLD,
+                                        flags=flags,
+                                        in_slots=[in_sid, peer_slot, -1, -1, -1, flag_slot, seq_slot, -1],
+                                        out_slots=[out_sid, -1, -1, -1],
+                                        u=[chunk_rows, ar_cols, int(tok.row_lo), int(tok.slot_id)],
+                                    )
+                                )
+                    elif in_sid != out_sid:
+                        descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=1 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0, in_slots=[in_sid], out_slots=[out_sid], u=[ar_rows * ar_cols, SM120_EW_COPY, 0, 0]))
+                elif in_sid != out_sid:
+                    descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=1 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0, in_slots=[in_sid], out_slots=[out_sid], u=[ar_rows * ar_cols, SM120_EW_COPY, 0, 0]))
 
             elif kind == MG_OP_DRAFT_GATHER_GQA_FWD:
                 nb, blk, h_q, h_kv, d, k_ctx = (int(nd.u[k]) for k in range(6))

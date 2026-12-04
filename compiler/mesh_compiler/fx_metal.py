@@ -3656,6 +3656,130 @@ class FXCompileStats:
     air_kernels_compiled: int = 0
     air_ops_covered: int = 0
     air_compile_ms: float = 0.0
+    est_exposed_comm_us: float = 0.0
+    fabric_relay_edges: int = 0
+
+
+def _resolve_metal_interconnect_fabric(
+    world_size: int,
+    fabric: Any = None,
+    participants: Sequence[Any] | None = None,
+) -> tuple[Any, tuple[Any, ...]]:
+    """Resolve live ``InterconnectFabric`` (from ``mesh-stat --json``) + participant placements."""
+    from .tile_monoid_ir import InterconnectFabric, Placement, build_tb5_fabric
+
+    ws = max(1, int(world_size))
+    if ws <= 1:
+        return None, ()
+    eff_fab = fabric
+    if eff_fab is None:
+        import shutil
+        import subprocess
+
+        stat_bin = shutil.which("mesh-stat") or (
+            str(pathlib.Path.home() / "mesh" / "bin" / "mesh-stat")
+            if (pathlib.Path.home() / "mesh" / "bin" / "mesh-stat").exists()
+            else ("/usr/local/bin/mesh-stat" if pathlib.Path("/usr/local/bin/mesh-stat").exists() else None)
+        )
+        if stat_bin is not None:
+            try:
+                proc = subprocess.run([stat_bin, "--json"], capture_output=True, text=True, timeout=2.0)
+                if proc.returncode == 0 and proc.stdout.strip():
+                    eff_fab = InterconnectFabric.from_mesh_stat(json.loads(proc.stdout))
+            except Exception:
+                eff_fab = None
+    if eff_fab is None:
+        edges = [
+            (a, b, 8.7, 15.0)
+            for a in range(ws)
+            for b in range(ws)
+            if a != b
+        ]
+        eff_fab = build_tb5_fabric(edges, fabric_id=f"tb5_default_ws{ws}")
+
+    if participants is not None:
+        eff_parts = tuple(participants)
+    else:
+        nodes = sorted({lk.src_node for lk in eff_fab.links} | {lk.dst_node for lk in eff_fab.links})
+        if len(nodes) > ws:
+            deg = {n: sum(1 for lk in eff_fab.links if lk.src_node == n) for n in nodes}
+            nodes = sorted(sorted(nodes, key=lambda n: (-deg[n], n))[:ws])
+        eff_parts = tuple(Placement(int(n), 0, f"node_{n}") for n in nodes[:ws])
+    return eff_fab, eff_parts
+
+
+def _schedule_mesh_ir_fabric_collectives(
+    ir_graph: MeshIRGraph,
+    world_size: int,
+    *,
+    fabric: Any = None,
+    participants: Sequence[Any] | None = None,
+) -> tuple[list[dict[str, Any]], float, int]:
+    """Run unified ``InterconnectFabric`` max-flow + cut-through scheduling across every multi-node collective in ``ir_graph``."""
+    if int(world_size) <= 1:
+        return [], 0.0, 0
+    from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL
+    from .metal_ep_rdma import schedule_metal_fabric_transfers
+    from .tile_monoid_ir import pass_decompose_hierarchical_collective
+
+    eff_fab, eff_parts = _resolve_metal_interconnect_fabric(world_size, fabric=fabric, participants=participants)
+    if eff_fab is None or len(eff_parts) <= 1:
+        return [], 0.0, 0
+    part_node_ids = {p.node_id for p in eff_parts}
+    schedules: list[dict[str, Any]] = []
+    total_exposed_us = 0.0
+    total_relay_edges = 0
+    _COLL_KINDS = {
+        MG_OP_ALLREDUCE,
+        MG_OP_CROSSING_SUM_NORM,
+        MG_OP_CROSSING_SUM_SCONV,
+        MG_OP_HIER_SOFTMAX_REDUCE,
+    }
+    for op_idx, op in enumerate(ir_graph.nodes):
+        if op.kind not in _COLL_KINDS:
+            continue
+        if op.kind == MG_OP_HIER_SOFTMAX_REDUCE:
+            rows = max(1, int(op.u[0]))
+            cols = max(1, int(op.u[1]))
+            alg = ALG_C1_LIFTED
+            monoid = "online_softmax"
+            aux_bpr = 8
+        else:
+            rows = max(1, int(op.u[1]))
+            cols = max(1, int(op.u[2]))
+            alg = int(op.attrs.get("alg_class", ALG_C0_COMM))
+            monoid = "online_softmax" if alg == ALG_C1_LIFTED else ("affine_scan" if alg == ALG_C2_INTERVAL else "add")
+            aux_bpr = 8 if alg == ALG_C1_LIFTED else 0
+        edges = pass_decompose_hierarchical_collective(
+            f"metal_op{op_idx}",
+            eff_parts,
+            num_rows=rows,
+            row_elems=cols,
+            monoid_kind=monoid,
+            alg_class=alg,
+            fabric=eff_fab,
+            aux_bytes_per_row=aux_bpr,
+            broadcast_result=True,
+        )
+        msched = schedule_metal_fabric_transfers(edges, eff_fab, world_size=int(world_size))
+        relay_cnt = sum(1 for e in edges if e.src.node_id not in part_node_ids or e.dst.node_id not in part_node_ids)
+        total_exposed_us += float(msched.est_exposed_comm_us)
+        total_relay_edges += relay_cnt
+        rec = {
+            "op_idx": op_idx,
+            "op_kind": int(op.kind),
+            "rows": rows,
+            "cols": cols,
+            "alg_class": alg,
+            "fabric_id": eff_fab.fabric_id,
+            "relay_edges": relay_cnt,
+            "stream_edges": sum(1 for e in edges if e.stream_depends_on),
+            "metal_schedule": msched,
+        }
+        op.attrs["fabric_collective_schedule"] = msched
+        schedules.append(rec)
+    ir_graph.metadata["fabric_collective_schedules"] = schedules
+    return schedules, round(total_exposed_us, 3), total_relay_edges
 
 
 class CompiledFXMetal:
@@ -3671,6 +3795,7 @@ class CompiledFXMetal:
         stats: FXCompileStats,
         horiz_packed_meta: dict[tuple[str, ...], tuple[int, int, int]] | None = None,
         page_table_plan: UnifiedPageTablePlan | None = None,
+        fabric_collective_schedules: tuple[dict[str, Any], ...] = (),
     ):
         self._lib = lib
         self._handle = handle
@@ -3680,6 +3805,7 @@ class CompiledFXMetal:
         self.stats = stats
         self._horiz_packed_meta = horiz_packed_meta or {}
         self.page_table_plan = page_table_plan
+        self.fabric_collective_schedules = tuple(fabric_collective_schedules)
 
     def state_view(self, name: str) -> torch.Tensor:
         """Access-by-view: zero-copy torch.Tensor view directly over the shared Metal state buffer."""
@@ -6837,6 +6963,8 @@ def lower_fx_to_mesh_ir(
     enable_auto_residual_carry: bool = False,
     kv_policy: MixedKVPolicy | None = None,
     min_snr_db: float = 28.0,
+    fabric: Any = None,
+    participants: Sequence[Any] | None = None,
 ) -> MeshIRGraph:
     """Lower a torch.export.ExportedProgram into an optimized MeshIRGraph without needing Metal runtime."""
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
@@ -6855,6 +6983,8 @@ def lower_fx_to_mesh_ir(
         kv_policy=kv_policy,
         min_snr_db=min_snr_db,
     )
+    if world_size > 1:
+        _schedule_mesh_ir_fabric_collectives(ir_graph, world_size, fabric=fabric, participants=participants)
     return ir_graph
 
 
@@ -6882,8 +7012,13 @@ def _emit_compiled_metal_from_ir(
     concurrent_with: tuple[CompiledFXMetal, ...] = (),
     lowering_backend: str | None = None,
     min_snr_db: float = 28.0,
+    fabric: Any = None,
+    participants: Sequence[Any] | None = None,
 ) -> CompiledFXMetal:
     """Emit a native Metal command-buffer graph (`CompiledFXMetal`) from an optimized `MeshIRGraph`."""
+    fabric_schedules, est_exposed_comm_us, fabric_relay_edges = _schedule_mesh_ir_fabric_collectives(
+        ir_graph, world_size, fabric=fabric, participants=participants
+    )
     vals = ir_graph.values
     ops = ir_graph.nodes
 
@@ -7513,6 +7648,8 @@ def _emit_compiled_metal_from_ir(
         air_kernels_compiled=len(air_artifact.kernels) if air_artifact is not None else 0,
         air_ops_covered=air_artifact.ops_covered if air_artifact is not None else 0,
         air_compile_ms=air_artifact.compile_ms if air_artifact is not None else 0.0,
+        est_exposed_comm_us=est_exposed_comm_us,
+        fabric_relay_edges=fabric_relay_edges,
     )
     return CompiledFXMetal(
         lib,
@@ -7523,6 +7660,7 @@ def _emit_compiled_metal_from_ir(
         stats,
         horiz_packed_meta=horiz_packed_meta,
         page_table_plan=pt_plan,
+        fabric_collective_schedules=tuple(fabric_schedules),
     )
 
 
@@ -7554,6 +7692,8 @@ def compile_fx_to_metal(
     concurrent_with: tuple[CompiledFXMetal, ...] = (),
     lowering_backend: str | None = None,
     min_snr_db: float = 28.0,
+    fabric: Any = None,
+    participants: Sequence[Any] | None = None,
 ) -> CompiledFXMetal:
     """Compile a torch.export.ExportedProgram end-to-end into ONE single native Metal command buffer."""
     if hardware is None and node_arch is None:
@@ -7636,6 +7776,8 @@ def compile_fx_to_metal(
         page_table_reserve_bytes=page_table_reserve_bytes,
         concurrent_with=concurrent_with,
         lowering_backend=lowering_backend,
+        fabric=fabric,
+        participants=participants,
     )
 
 

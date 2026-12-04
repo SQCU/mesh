@@ -28,7 +28,6 @@ from .algebra import (
     RED_ONLINE_SOFTMAX_F32,
     RED_SUM_F32,
 )
-from .codec import M5_CODEC_TABLE, codec_time_us
 from .codec_registry import (
     CODEC_DEFINITIONS,
     IDENTITY_BASIS,
@@ -250,10 +249,19 @@ class DeviceMesh:
         is_cuda = any(self.rank_node_arch(r).backend == "cuda_sm120" for r in range(self.world_size))
         links: list[InterconnectLink] = []
         if self.topology is not None and self.topology.links:
-            node_index = {nid: idx for idx, nid in enumerate(self.topology.nodes)}
+            all_nodes: list[Any] = list(self.topology.nodes)
+            seen_nodes = set(all_nodes)
+            for dl in self.topology.links:
+                if dl.src not in seen_nodes:
+                    all_nodes.append(dl.src)
+                    seen_nodes.add(dl.src)
+                if dl.dst not in seen_nodes:
+                    all_nodes.append(dl.dst)
+                    seen_nodes.add(dl.dst)
+            node_index = {nid: idx for idx, nid in enumerate(all_nodes)}
             for i, dl in enumerate(self.topology.links):
-                u = node_index.get(dl.src, int(dl.src) if isinstance(dl.src, int) else 0)
-                v = node_index.get(dl.dst, int(dl.dst) if isinstance(dl.dst, int) else 0)
+                u = node_index[dl.src]
+                v = node_index[dl.dst]
                 bw = max(0.05, float(dl.rate_gbs))
                 lat = max(0.1, float(dl.latency_us))
                 if is_cuda and bw >= 35.0:
@@ -286,6 +294,11 @@ class DeviceMesh:
             for r in range(self.world_size)
         )
         return InterconnectFabric(fabric_id, tuple(links), shares)
+
+    @cached_property
+    def interconnect_fabric(self) -> Any:
+        """Cached ``InterconnectFabric`` view of this mesh (preserves parallel cables + relay switches)."""
+        return self.to_interconnect_fabric()
 
     def _rank_groups(self, axes):
         groups = {}
@@ -663,7 +676,8 @@ class ReshardMorphism:
         return cdef.avg_bpe_payload / 16.0  # relative to BF16 (16 bpe)
 
     def estimate_comm_us(self, mesh: DeviceMesh, logical_bytes: float) -> float:
-        """Estimate communication latency in microseconds across mesh axes."""
+        """Estimate communication latency in microseconds via ``InterconnectFabric`` max-flow & ``NodeArch``."""
+        node_bw_gbs = max(1.0, float(mesh.rank_node_arch(0).total_dram_bw_gbs))
         if self.kind in (
             CollectiveKind.LOCAL_SLICE,
             CollectiveKind.CODEC_TRANSCODE,
@@ -671,23 +685,84 @@ class ReshardMorphism:
         ):
             if self.kind == CollectiveKind.LOCAL_SLICE:
                 return 0.0
-            # Local register/SMEM codec or FWHT cost (~1.4 TB/s on SM120)
-            hw = mesh.hardware_profile
-            bw = hw.mem_bw_gbs if hw else mesh.hbm_bw_gBps
-            return 1.0 + (logical_bytes / (bw * 0.78 * 1e3))
+            return 1.0 + (logical_bytes / (node_bw_gbs * 0.78 * 1e3))
 
         if not self.axes:
             return 0.0
 
-        # Order axes fastest-first (intra-node before inter-node) for hierarchical
-        # reduction!
+        # Unified InterconnectFabric pricing (exact max-flow + KKT water-filling + switch relays + cut-through)
+        if (
+            mesh.topology is not None
+            and mesh.topology.links
+            and self.kind
+            in (
+                CollectiveKind.ALL_REDUCE,
+                CollectiveKind.REDUCE_SCATTER,
+                CollectiveKind.ALL_GATHER,
+                CollectiveKind.HIER_SOFTMAX_REDUCE,
+            )
+        ):
+            from .tile_monoid_ir import (
+                Placement as TilePlacement,
+                WIRE_CODEC_BF16,
+                WIRE_CODEC_HAD6_PK,
+                WIRE_CODEC_HAD8,
+                pass_decompose_hierarchical_collective,
+                pass_schedule_fabric_tile_transfers,
+            )
+
+            fab = mesh.interconnect_fabric
+            if fab.links:
+                groups = list(mesh._rank_groups(self.axes))
+                row_elems = 4096 if logical_bytes >= 8192 else max(64, int(logical_bytes // 2))
+                num_rows = max(1, int(round(logical_bytes / max(1.0, 2.0 * row_elems))))
+                if self.kind == CollectiveKind.HIER_SOFTMAX_REDUCE:
+                    monoid_kind, eff_alg, aux_bpr = "online_softmax", ALG_C1_LIFTED, 8
+                elif self.alg_class == ALG_C2_INTERVAL:
+                    monoid_kind, eff_alg, aux_bpr = "affine_scan", ALG_C2_INTERVAL, 0
+                elif self.kind == CollectiveKind.ALL_GATHER:
+                    monoid_kind, eff_alg, aux_bpr = "overwrite", ALG_C0_COMM, 0
+                else:
+                    monoid_kind, eff_alg, aux_bpr = "add", ALG_C0_COMM, 0
+                bcast = self.kind in (
+                    CollectiveKind.ALL_REDUCE,
+                    CollectiveKind.ALL_GATHER,
+                    CollectiveKind.HIER_SOFTMAX_REDUCE,
+                )
+                wc_override = (
+                    WIRE_CODEC_HAD6_PK
+                    if self.wire_codec == "had_int6_pk"
+                    else (WIRE_CODEC_HAD8 if self.wire_codec == "had_int8" else (WIRE_CODEC_BF16 if self.wire_codec == "bf16" else None))
+                )
+                worst_us = 0.0
+                for grp in groups:
+                    if len(grp) <= 1:
+                        continue
+                    parts = tuple(TilePlacement(int(r), 0, f"r{r}") for r in grp)
+                    edges = pass_decompose_hierarchical_collective(
+                        f"reshard_{self.kind.value}",
+                        parts,
+                        num_rows=num_rows,
+                        row_elems=row_elems,
+                        monoid_kind=monoid_kind,
+                        alg_class=eff_alg,
+                        fabric=fab,
+                        aux_bytes_per_row=aux_bpr,
+                        broadcast_result=bcast,
+                    )
+                    if wc_override is not None:
+                        edges = tuple(replace(e, wire_codec=wc_override) for e in edges)
+                    sched = pass_schedule_fabric_tile_transfers(edges, fab)
+                    worst_us = max(worst_us, float(sched.est_makespan_us))
+                if worst_us > 0.0:
+                    codec_us = 0.0 if self.wire_codec == "bf16" else (1.5 + logical_bytes / (node_bw_gbs * 0.78 * 1e3))
+                    return worst_us + codec_us
+
         ordered_axes = sorted(
             (mesh.communication_axes[a] for a in self.axes), key=lambda ax: -ax.bw_gBps
         )
         rho = self.wire_ratio()
         total_us = 0.0
-
-        # Peer destinations partition by their furthest differing mesh axis.
         group_size = mesh.group_size(self.axes)
         inner_size = 1
         for ax in ordered_axes:
@@ -696,68 +771,38 @@ class ReshardMorphism:
                 continue
             frac = (p - 1) / p
             if self.kind == CollectiveKind.ALL_REDUCE:
-                # p=2 direct P2P or Rabenseifner RS+AG (2*(p-1)/p)
                 rounds = 1 if p == 2 else 2 * math.ceil(math.log2(p))
                 wire_b = logical_bytes * rho * (1.0 if p == 2 else 2.0 * frac)
                 codec_us = (
-                    0.0 if self.wire_codec == "bf16" else (2.0 + logical_bytes / 1.4e6)
+                    0.0 if self.wire_codec == "bf16" else (1.5 + logical_bytes / (node_bw_gbs * 0.78 * 1e3))
                 )
-                total_us += (
-                    ax.latency_us * rounds + wire_b / (ax.bw_gBps * 1e3) + codec_us
-                )
-            elif (
-                self.kind == CollectiveKind.REDUCE_SCATTER
-                or self.kind == CollectiveKind.ALL_GATHER
-            ):
+                total_us += ax.latency_us * rounds + wire_b / (ax.bw_gBps * 1e3) + codec_us
+            elif self.kind in (CollectiveKind.REDUCE_SCATTER, CollectiveKind.ALL_GATHER):
                 rounds = max(1, math.ceil(math.log2(p)))
                 wire_b = logical_bytes * rho * frac
                 total_us += ax.latency_us * rounds + wire_b / (ax.bw_gBps * 1e3)
             elif self.kind == CollectiveKind.HIER_SOFTMAX_REDUCE:
-                # Lifted ALG_C1_LIFTED tree reduction of (o, m, l): log2(p) hops
                 rounds = max(1, math.ceil(math.log2(p)))
-                wire_b = (
-                    logical_bytes * (rho + 0.015) * frac
-                )  # +1.5% for FP32 (m, l) scalars
+                wire_b = logical_bytes * (rho + 0.015) * frac
                 codec_us = (
                     0.0
                     if self.wire_codec == "bf16"
-                    else (2.5 + logical_bytes * frac / 1.4e6)
+                    else (2.0 + logical_bytes * frac / (node_bw_gbs * 0.78 * 1e3))
                 )
-                total_us += (
-                    (ax.latency_us + 1.5) * rounds
-                    + wire_b / (ax.bw_gBps * 1e3)
-                    + codec_us
-                )
+                total_us += (ax.latency_us + 1.5) * rounds + wire_b / (ax.bw_gBps * 1e3) + codec_us
             elif self.kind in (
                 CollectiveKind.ALL_TO_ALL_DISPATCH,
                 CollectiveKind.ALL_TO_ALL_COMBINE,
             ):
-                # Sparse top-k routed tokens across EP ranks
                 peers = min(self.top_k, group_size - 1)
                 axis_peers = peers * inner_size * (p - 1) / (group_size - 1)
                 wire_b = logical_bytes * rho * axis_peers
-                if ax.domain == "tb5_rdma" and self.wire_codec in (
-                    "bf16",
-                    "had_int8",
-                    "had_int6_pk",
-                ):
-                    codec = next(c for c in M5_CODEC_TABLE if c.name == self.wire_codec)
-                    total_us += codec_time_us(
-                        codec,
-                        math.ceil(logical_bytes * axis_peers),
-                        ax.bw_gBps * 8,
-                        rtt_us=ax.latency_us,
-                    )
-                    inner_size *= p
-                    continue
                 codec_us = (
                     0.0
                     if self.wire_codec in ("bf16", "nvfp4_wire_v1")
-                    else (2.5 + logical_bytes * axis_peers / 1.4e6)
+                    else (2.0 + logical_bytes * axis_peers / (node_bw_gbs * 0.78 * 1e3))
                 )
-                total_us += (
-                    (ax.latency_us * 1.2) + wire_b / (ax.bw_gBps * 1e3) + codec_us
-                )
+                total_us += (ax.latency_us * 1.2) + wire_b / (ax.bw_gBps * 1e3) + codec_us
             else:
                 raise PlacementTypeError(f"Unsupported CollectiveKind {self.kind}")
             inner_size *= p
