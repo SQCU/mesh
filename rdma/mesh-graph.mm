@@ -13670,7 +13670,8 @@ int mesh_graph_compile(mesh_graph_t *g) {
           const bool zc_ok = (!c_needs_tx_slab[ci] && !c_zc_tx_conflict[ci] && c_zc_tx_page[ci] != MESH_PAGE_NONE && g->page_table_owns_mesh0);
           const bool slab_ok = (c_needs_tx_slab[ci] && c.src_base_page != MESH_PAGE_NONE);
           if (!gather_wire(c.wire_mode) || c.ep_crossing || c.is_argmax || c.ep_reduce ||
-              c.prio > 0u || c.pacing_bulk8 > 0u || (!zc_ok && !slab_ok)) continue;
+              c.prio > 0u || c.pacing_bulk8 > 0u || (c.peer_mask == 0u && c.pages_per_frame >= 2048u) ||
+              (!zc_ok && !slab_ok)) continue;
           bool all_ok = true;
           const uint32_t ppf = c.pages_per_frame;
           for (uint32_t g_slot = 0; g_slot < kGenSlots; ++g_slot) {
