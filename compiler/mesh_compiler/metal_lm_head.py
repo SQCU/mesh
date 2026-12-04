@@ -20,6 +20,7 @@ onto Apple Silicon Metal 4 (``libmesh-graph.dylib`` / ``fx_metal.py``):
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import math
 import pathlib
@@ -352,9 +353,10 @@ def pack_metal_block_split_lm_head(
     packed_bytes = 0
     for buf in buffers:
         packed_bytes += int(buf.nbytes)
-        raw = buf.view(torch.uint8).flatten()
+        raw = buf.view(torch.uint8).flatten().contiguous()
         for sl in raw.split(4 * 1024 * 1024):
-            digest.update(memoryview(sl.numpy()))
+            if sl.numel():
+                digest.update((ctypes.c_ubyte * sl.numel()).from_address(sl.data_ptr()))
 
     avg_bpe = 8.0 * packed_bytes / (n * k)
     if avg_bpe >= 8.0:

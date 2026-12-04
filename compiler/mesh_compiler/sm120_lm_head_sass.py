@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import math
 from collections.abc import Callable
@@ -240,7 +241,9 @@ def pack_lm_head_block_split(
         packed_bytes += buffer.nbytes
         raw = buffer.view(torch.uint8).flatten()
         for chunk in raw.split(4 * 1024 * 1024):
-            digest.update(memoryview(chunk.cpu().numpy()))
+            c_cpu = chunk.cpu().contiguous()
+            if c_cpu.numel():
+                digest.update((ctypes.c_ubyte * c_cpu.numel()).from_address(c_cpu.data_ptr()))
 
     return PackedLMHead(
         *buffers,

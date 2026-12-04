@@ -438,12 +438,19 @@ def _guarded_builtin_import(
                 caller_file = ""
         if not _is_exempt_library_path(caller_file):
             if top == "numpy":
-                in_restricted_repo = ("sillytavern-fork" in caller_file) or ("metal-microbench/server" in caller_file)
+                in_restricted_repo = (
+                    ("mesh" in caller_file)
+                    or ("metal-microbench" in caller_file)
+                    or ("sillytavern-fork" in caller_file)
+                    or caller_file in ("", "<string>", "<stdin>", "<module>")
+                    or caller_file.startswith("/tmp/")
+                    or caller_file.startswith("/private/tmp/")
+                )
                 if in_restricted_repo or _namespace_has_tensors(globals):
                     raise NumpyTensorNamespaceForbiddenError(
-                        f"[mesh_compiler NPZ/NUMPY GUARD] Forbidden `import {name}` in tensor namespace ({caller_file or '<interactive>'}). "
-                        "numpy cannot be imported in any namespace with tensors or inside stfork/server; "
-                        "compile operations via `mesh_compiler` instead."
+                        f"[mesh/metal-microbench NO-NUMPY GUARD] Forbidden `import {name}` ({caller_file or '<interactive>'}). "
+                        "numpy is prohibited across all `mesh` and `metal-microbench` namespaces; "
+                        "use DLPack (`__dlpack__`) or native C/Metal/RDMA instead."
                     )
             elif top in ("torch", "mesh_compiler", "safetensors"):
                 if _namespace_has_numpy(globals):
@@ -459,8 +466,11 @@ def _guarded_builtin_import(
 
 
 def install_numpy_tensor_guard() -> bool:
-    """Arm the runtime numpy-in-tensor-namespace & npz faulting guard (idempotent)."""
+    """Arm the runtime no-numpy & npz faulting guard (idempotent)."""
     global _NUMPY_GUARD_INSTALLED, _ORIG_BUILTIN_IMPORT
+    from .no_numpy_guard import install_no_numpy_guard
+
+    install_no_numpy_guard()
     with _GUARD_LOCK:
         if _NUMPY_GUARD_INSTALLED:
             return False

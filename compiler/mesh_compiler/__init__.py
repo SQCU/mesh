@@ -274,7 +274,16 @@ from .eager_guard import (
     request_letter_by_letter_assent,
 )
 
-# Arm the eager-PyTorch and numpy/npz namespace interlocks immediately when `mesh_compiler` is imported.
+from .no_numpy_guard import (
+    NumpyForbiddenError,
+    install_no_numpy_guard,
+    lint_no_numpy_paths,
+    lint_no_numpy_source,
+    lint_shell_command_no_numpy,
+)
+
+# Arm the eager-PyTorch and global no-numpy/npz interlocks immediately when `mesh_compiler` is imported.
+install_no_numpy_guard()
 install_eager_pytorch_guard()
 install_numpy_tensor_guard()
 
@@ -319,7 +328,12 @@ __all__ = [
     "DtypeLintError",
     "EagerPyTorchForbiddenError",
     "EagerPyTorchGuardMode",
+    "NumpyForbiddenError",
     "NumpyTensorNamespaceForbiddenError",
+    "install_no_numpy_guard",
+    "lint_no_numpy_paths",
+    "lint_no_numpy_source",
+    "lint_shell_command_no_numpy",
     "allow_compiler_frontend",
     "assert_no_numpy_in_tensor_namespace",
     "eager_guard_status",

@@ -173,45 +173,43 @@ def lint_npz_and_numpy_tensor_namespaces(
     findings: list[DtypeLintFinding] = []
 
     for node in ast.walk(tree):
-        # Track & fault numpy imports
+        # Track & unconditionally fault all numpy imports across mesh & metal-microbench
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "numpy" or alias.name.startswith("numpy."):
                     numpy_aliases.add(alias.asname or alias.name.split(".")[0])
-                    if has_tensors or forbid_typed_deref:
-                        findings.append(
-                            DtypeLintFinding(
-                                filename=filename,
-                                line=node.lineno,
-                                col=node.col_offset,
-                                kind="forbidden_numpy_in_tensor_namespace",
-                                snippet=_snip(node.lineno),
-                                message=(
-                                    f"Forbidden `import {alias.name}` in a tensor namespace: "
-                                    "numpy cannot coexist with tensors under meshlib. Write tensor "
-                                    "operations in PyTorch source DSL and compile via `mesh_compiler`."
-                                ),
-                            )
-                        )
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if mod == "numpy" or mod.startswith("numpy."):
-                for alias in node.names:
-                    numpy_aliases.add(alias.asname or alias.name)
-                if has_tensors or forbid_typed_deref:
                     findings.append(
                         DtypeLintFinding(
                             filename=filename,
                             line=node.lineno,
                             col=node.col_offset,
-                            kind="forbidden_numpy_in_tensor_namespace",
+                            kind="forbidden_numpy_import",
                             snippet=_snip(node.lineno),
                             message=(
-                                f"Forbidden `from {mod} import ...` in a tensor namespace: "
-                                "numpy cannot coexist with tensors under meshlib."
+                                f"Forbidden `import {alias.name}`: numpy is a host dynamic-allocation DSL "
+                                "prohibited across all `mesh` and `metal-microbench` namespaces. "
+                                "Use DLPack (`__dlpack__`) for cross-language tensor exchange or native C/Metal/RDMA."
                             ),
                         )
                     )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "numpy" or mod.startswith("numpy."):
+                for alias in node.names:
+                    numpy_aliases.add(alias.asname or alias.name)
+                findings.append(
+                    DtypeLintFinding(
+                        filename=filename,
+                        line=node.lineno,
+                        col=node.col_offset,
+                        kind="forbidden_numpy_import",
+                        snippet=_snip(node.lineno),
+                        message=(
+                            f"Forbidden `from {mod} import ...`: numpy is prohibited across all "
+                            "`mesh` and `metal-microbench` namespaces. Use DLPack or native C/Metal/RDMA."
+                        ),
+                    )
+                )
         # Forbidden npz function definitions
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             low_name = node.name.lower()
