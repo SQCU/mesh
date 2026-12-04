@@ -602,9 +602,12 @@ _M6_NAX_CU = ComputeUnitArch(
     alu_int_ops_per_cycle=336.0,
     sfu_ops_per_cycle=64.0,
     mma_units=(
-        MmaUnitSpec(HwOperand.F16, 16, 16, 8, 843.75),
-        MmaUnitSpec(HwOperand.BF16, 16, 16, 8, 843.75),
-        MmaUnitSpec(HwOperand.I8, 16, 16, 16, 1437.5),
+        # Measured live 2026-12-04 on m6v3 (Mac18,5, applegpu_g18g, 12 CUs @ 1.62 GHz):
+        #   BF16/FP16 peak = 20.04 TFLOP/s (1.670 TFLOP/s/CU -> 1030.86 ops/cycle/CU)
+        #   INT8 NAX (nax_i8_2x) ~= 34.15 TOPS (2.846 TOPS/CU -> 1756.7 ops/cycle/CU)
+        MmaUnitSpec(HwOperand.F16, 16, 16, 8, 1030.86),
+        MmaUnitSpec(HwOperand.BF16, 16, 16, 8, 1030.86),
+        MmaUnitSpec(HwOperand.I8, 16, 16, 16, 1756.7),
     ),
 )
 

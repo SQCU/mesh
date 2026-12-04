@@ -55,10 +55,58 @@ Implemented in [`compiler/mesh_compiler/hardware_model.py`](../compiler/mesh_com
    - Degraded + `en0` (`m6v2`, `m6v4`): **`0.0758`**
    - Degraded without `en0` (`m6v1`): **`0.0756`**
 
-## 4. Darwin/XNU Kernel Pareto Frontier & EL1 XNU-Linked Unikernel (`mesh-uk.kext`)
+## 4. Live M6 Single-Node Roofline & Tri-Engine Ridgeline (`m6v3`, 2026-12-04)
 
-On `Mac18,5` (`Permissive Security` + `Kext Signing: disabled` + `Kernel CTRR: Disabled`), an `AuxKC` kext is statically prelinked in EL1 against `com.apple.kernel`, `IOThunderboltFamily`, `AppleThunderboltNHIType7`, `AppleGen3DART`, and `IOGPUFamily` — using XNU as a library OS while preserving SSH/APFS/Tailscale/Metal reachability:
+Measured directly on `m6v3` (`Mac18,5`, `applegpu_g18g`, 12 GPU cores, `1` SME2, `16` ANE, 16 GiB RAM):
 
-- **Small (`64 B – 16 KiB`):** Direct EL1 `AppleThunderboltNHIType7` TX/RX ring + `MTLSharedEvent` completion callback eliminates `mesh-flow` userspace polling and `IORDMAFamily` framing (`~13 µs → ~2.4–4 µs` RTT, `doorbell_alpha_us: 1.2 → 0.25 µs`).
-- **Medium (`16 KiB – 512 KiB`):** Static `AppleGen3DART` mappings + deep `512`-entry NHI rings eliminate `lane_wr_depth=64`, `max_qp=11`, the `tbt_post_recv` 32-bit SGE wrap bug, and the `deallocPD ↔ IOServiceTerminateThread` gate deadlock ([RDMA-KERNEL-RECOVERY.md](RDMA-KERNEL-RECOVERY.md)).
-- **Large (`≥ 512 KiB`):** Zero-copy GPU-direct `MTLBuffer` DART pinning avoids `2×` DRAM amplification (`14–28 GB/s` saved out of `142 GB/s` M6 DRAM across 3 full-duplex 40G ports).
+| Engine / Subsystem | Measured Peak | Shared Memory / Cache | Ridge Point `I_ridge` | Notes |
+|---|---:|---:|---:|---|
+| **GPU DRAM Copy (R+W)** | **`137.4 GB/s`** (`32–256 MiB`) | Read `142–148 GB/s`; AIR `i8` `121 GB/s` (`85%`) | — | `1–2 MiB` L2/SLC copy hits **`177.5 GB/s`** |
+| **GPU BF16 / FP16 MMA (12 CUs)** | **`20.04 TFLOP/s`** (`1.670 TFLOP/s/CU`) | `142 GB/s` DRAM | **`141.1 F/B`** (`M_ridge ≈ 141`) | `+24%` higher per-CU MMA than M5 (`1.35 TFLOP/s/CU`); hits `17.85 TFLOP/s` (`89%`) at `M=256` |
+| **GPU W8A8 NAX (`nax_i8_2x`)** | **`~34.15 TOPS`** (`2.846 TOPS/CU`) | `121 GB/s` eff. DRAM | **`282.2 OP/B`** (`M_ridge ≈ 141`) | Direct-AIR streams `121 GB/s` vs MLX `W8A16` `51 GB/s` (`2.37×` faster at `M=1`) |
+| **CPU SME2 (`1` unit)** | **`2.25 TFLOP/s` FP32** (`~4.5` BF16 / `~9.0` I8) | `142 GB/s` shared DRAM | — | `+22.5%` on top of M6's 12-core GPU |
+| **ANE (`16` cores)** | **`~38.0 TOPS` W8A8** (`~19` FP16) | `142 GB/s` shared DRAM | — | `~1.1×` of the entire 12-core M6 GPU; tri-engine `I8 ≈ 81.2 TOPS` (`M_ridge ≈ 286`) |
+
+**Key M6 architectural ratio:**
+- **Fabric-to-DRAM balance:** `3 × 4.72 = 14.16 GB/s` uni (`28.3 GB/s` bidir) vs `142 GB/s` DRAM = **`10 : 1`** (tighter than M5 Ultra's `13.3 : 1`), meaning M6 scales cleanly to high TP **if** latency (`α`) and bounce-copy DRAM amplification (`2×` = `14–28 GB/s` stolen from `142 GB/s`) are eliminated.
+- **ALU-to-DRAM balance:** Only 12 GPU cores of unpack ALU (`47 ops/B` vs `65 ops/B` on M5 Max), explaining why sub-8-bit bit-unpack stalls earlier on M6 (`50 GB/s` at `4.4 bpe` vs `121 GB/s` at `8 bpe`).
+
+## 5. Darwin/XNU Kernel Pareto Frontier & `snwy` EL1 XNU-Linked Unikernel (`mesh-uk.kext`)
+
+### Verified KDK `26B131` EL1 Call Surface (No `AppleThunderboltRDMA` Required!)
+Inspecting `AppleThunderboltRDMA.kext` undefined imports (`nm -u`) from `KDK_27.2.1_26B131.dmg` proves that **`com.apple.iokit.IOThunderboltFamily` (already linked inside the stock M6 `BootKC`)** directly exports every primitive required by an EL1 XNU-linked unikernel (`AuxKC` `mesh-uk.kext`) without `AppleThunderboltRDMA.kext`, `IORDMAFamily.kext`, or `RDMAEnabler.kext`:
+- `IOThunderboltTransmitQueue::withController(IOThunderboltController*)` (direct NHI TX DMA ring)
+- `IOThunderboltReceiveQueue::withController(IOThunderboltController*)` (direct NHI RX DMA ring)
+- `IOThunderboltPath::withController(IOThunderboltController*)` + `setSourceInitialCredits` / `setDestinationInitialCredits`
+- `IOThunderboltProtocolListener::withController(IOThunderboltController*)` + `IOThunderboltXDomainLink`
+- `IODMACommand::withSpecification(..., IOMapper*, ...)` + `IOMemoryDescriptor::withAddressRange(..., task*)` (static 64-bit `AppleGen3DART` IOVA pinning)
+- `IOThunderboltDispatchQueue::withGate(IOThunderboltCommandGate*)` (EL1 completion ISR)
+
+Because `m6v3`, `m6v5`–`m6v12` already have `Permissive Security` + `Kext Signing: disabled` + `Kernel CTRR: Disabled`, an `AuxKC` EL1 module prelinked against XNU uses XNU as a library OS (keeping SSH/APFS/Tailscale/Metal alive per `AGENTS.md`), bypasses `max_qp=11`, `lane_wr_depth=64`, the `tbt_post_recv` 32-bit SGE wrap bug, and the `deallocPD ↔ IOServiceTerminateThread` gate deadlock ([RDMA-KERNEL-RECOVERY.md](RDMA-KERNEL-RECOVERY.md)), eliminates the `mesh-flow` daemon hop + `/mesh0` `2 GiB` staging arena (`+15.7%` GPU working set on 16 GiB RAM: `12.71 → 14.71 GiB`), and connects `IOGPU` `MTLSharedEvent` completions directly to NHI TX/RX rings in EL1 (`α: 6.5 → 1.2 µs`, `doorbell: 1.2 → 0.25 µs`).
+
+### Effect on M6 Ridgeline Across Tensor Parallelism Scales (`TP = 1, 2, 4, 6, 9, 12`)
+
+1 Transformer layer (`D=4096, FFN=11008`, W8A8 NAX, `INT8` wire, 2 AllReduces/layer) on the live 12-node M6 3-regular physical graph:
+
+| Batch `M` (Crossing) | `TP` | `TB4_IP` (`µs`, eff) | `RDMA_BRIDGE` (`µs`, eff) | `SNWY_EL1_9` (`µs`, eff) | `SNWY_EL1_12` (`µs`, eff) | `EL1_12` vs `RDMA` | `EL1_12` vs `IP` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`M=1`** (`4 KiB`) | 2 | 1363 (62%) | 907 (93%) | 861 (98%) | **861 (98%)** | 1.05× | 1.58× |
+| | 4 | 891 (47%) | 489 (86%) | 443 (95%) | **443 (95%)** | 1.10× | 2.01× |
+| | 9 | 987 (19%) | 310 (60%) | **221 (85%)** | **221 (85%)** | **1.40×** | **4.46×** |
+| | 12 | 753 (19%) | 584 (24%) | 561 (25%) | **169 (83%)** | **3.46×** | **4.46×** |
+| **`M=16`** (`64 KiB`) | 4 | 934 (45%) | 502 (84%) | 456 (93%) | **456 (93%)** | 1.10× | 2.05× |
+| | 9 | 1086 (17%) | 338 (56%) | **249 (75%)** | **249 (75%)** | **1.36×** | **4.36×** |
+| | 12 | 793 (18%) | 610 (23%) | 587 (24%) | **181 (78%)** | **3.38×** | **4.38×** |
+| **`M=64`** (`256 KiB`) | 4 | 1073 (39%) | 544 (78%) | 497 (85%) | **497 (85%)** | 1.09× | 2.16× |
+| | 9 | 1403 (13%) | 565 (33%) | 473 (40%) | 473 (40%) | 1.19× | 2.96× |
+| | 12 | 920 (15%) | 694 (20%) | 670 (21%) | **219 (64%)** | **3.16×** | **4.19×** |
+| **`M=256`** (`1 MiB`) | 4 | 1871 (41%) | 1017 (75%) | 969 (79%) | **969 (79%)** | 1.05× | 1.93× |
+| | 12 | 1485 (17%) | 1212 (21%) | 1186 (21%) | **701 (36%)** | **1.73×** | **2.12×** |
+| **`M=1024`** (`4 MiB`) | 4 | 6237 (49%) | 3857 (79%) | 3804 (80%) | **3804 (80%)** | 1.01× | 1.64× |
+| | 12 | 4159 (24%) | 3587 (28%) | 3552 (29%) | **2746 (37%)** | **1.31×** | **1.51×** |
+
+### Takeaways by Regime
+1. **`TP = 2, 4`:** Already high efficiency (`75–93%`) under `RDMA_BRIDGE`; `snwy EL1` adds a clean **`+5–10%`** at small `M` (pushing `TP=4` to `93–95%` efficiency) and frees `2 GiB`/node of RAM.
+2. **`TP = 6, 9` (the 9-node Permissive RDMA subgraph):** At `M ≤ 16`, `snwy EL1` cuts userspace `mesh-flow` multi-hop tax for a **`1.36×–1.40×`** speedup over `RDMA_BRIDGE` (`85%` efficiency at `TP=9, M=1`!). At `M ≥ 64`, `TP=9` becomes bisection-limited (`10` edges, 7 degree-2 nodes → `9.4 GB/s` bisection).
+3. **`TP = 12` (full 3-regular 18-cable graph):** Restores `2.5×` bisection bandwidth (`23.6–28.3 GB/s`), making `TP=12` strictly faster than every smaller `TP` across **all `M = 1..1024`** once all 12 nodes run `snwy EL1` (**`83%` efficiency at `M=1`**, **`78%` at `M=16`**, **`64%` at `M=64`**, **`3.16×–3.46×`** faster than degraded-straggler `RDMA_BRIDGE`!). At `M ≥ 256`, pairing `snwy EL1` (`lane_wr_depth=512`) with wire compression (`LUT2b/4b` / `HAD_INT4`, `2×–4×` fewer wire bytes) lifts `TP=12` efficiency from `37%` toward `70–80%`.
+
