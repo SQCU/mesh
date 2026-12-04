@@ -2,7 +2,8 @@
 # Instead of eagerly inlining P duplicated rank subgraphs and P^2 bespoke transfer chains per strategy,
 # every parallel layer is represented ONCE as a ParallelCall(body, shard_spec, edge) over the callgraph IR,
 # and lowered parametrically into (local_ir, PhaseStrategy, ReduceDeclaration) for any rank.
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 import math
 
 import torch
@@ -16,6 +17,7 @@ from .algebra import (
     RED_ONLINE_SOFTMAX_F32,
     RED_SUM_F32,
     complete_tag,
+    is_linear_coalescable_sum,
     leaf_tag,
     red_alg,
 )
@@ -67,13 +69,31 @@ class CollectiveEdge:
     """Algebraic collective annotation on an outgoing Callgraph edge.
     op == RED_NONE -> no reduction (either local passthrough if kind == 'none', or AllGather/P2P if kind == 'allgather').
     op != RED_NONE -> in-switch algebraic page morphism (C0 SUM/MAX/MIN, C1 ONLINE_SOFTMAX, C2 AFFINE_SCAN)."""
-    kind: str                  # 'none' | 'allgather' | 'reduce_scatter' | 'allreduce'
+    kind: str                  # 'none' | 'allgather' | 'reduce_scatter' | 'allreduce' | 'broadcast' | 'all_to_all' | 'p2p' | 'affine_scan' | 'online_softmax'
     op: int = RED_NONE
     reduce_axis: int | None = None
     output_shard_axis: int | None = None
     bytes_per_shard: int = 0
     tiles: int = 1
     codec_policy: CodecPolicy | None = None
+    scan_direction: str = "forward"   # 'forward' | 'reverse' (for C2 affine scan)
+    scan_gain_mode: str = "scalar"    # 'scalar' | 'diag' (for C2 affine scan)
+    src_rank: int | None = None       # used for 'p2p'
+    dst_rank: int | None = None       # used for 'p2p'
+    root_rank: int | None = None      # used for 'broadcast' <-> rooted 'allreduce'
+
+
+@dataclass(frozen=True)
+class ParallelStage:
+    """One typed stage in a parallel schedule carrying input/output sharding and a ``CollectiveEdge``."""
+    name: str
+    edge: CollectiveEdge
+    in_shard: ShardSpec = field(default_factory=lambda: ShardSpec(None))
+    out_shard: ShardSpec = field(default_factory=lambda: ShardSpec(None))
+    kernel: str = "stage"
+    shape: tuple[int, ...] = ()
+    phase_time_s: float = 0.0
+    body: object = None
 
 
 @dataclass(frozen=True)
@@ -313,3 +333,139 @@ def fuse_callgraph_edges(calls: tuple[ParallelCall, ...]) -> list[ParallelCall]:
                 body=cur.body,
             )
     return out
+
+
+# ---------------------------------------------------------------------------
+# First-Class Collective & Parallel-Schedule Adjoint Functor
+# ---------------------------------------------------------------------------
+
+
+def adjoint_collective_edge(edge: CollectiveEdge) -> CollectiveEdge:
+    """Exact algebraic VJP / adjoint functor on a ``CollectiveEdge``.
+
+    Adjoint dualities:
+      - ``none`` -> ``none``
+      - ``allgather <-> reduce_scatter(RED_SUM_F32)``
+      - ``broadcast(root) <-> allreduce(RED_SUM_F32, root)``
+      - ``allreduce(C0_SUM) <-> allreduce(C0_SUM)`` (self-adjoint)
+      - ``all_to_all <-> all_to_all`` (self-adjoint transpose)
+      - ``p2p(src -> dst) <-> p2p(dst -> src)``
+      - ``affine_scan`` / ``ALG_C2_INTERVAL`` forward <-> reverse-time adjoint (preserving ``scan_gain_mode``)
+      - ``online_softmax`` / ``RED_ONLINE_SOFTMAX_F32`` forward -> ``c0_sum`` (``allreduce(RED_SUM_F32)``) backward
+    """
+    kind = edge.kind.lower()
+
+    if kind == "none":
+        return edge
+
+    # C2 associative affine scan: forward <-> reverse-time adjoint
+    if (
+        kind == "affine_scan"
+        or edge.op == RED_AFFINE_SCAN_F32
+        or red_alg(edge.op) == ALG_C2_INTERVAL
+    ):
+        flipped_dir = "reverse" if edge.scan_direction == "forward" else "forward"
+        return replace(
+            edge,
+            op=edge.op if edge.op != RED_NONE else RED_AFFINE_SCAN_F32,
+            scan_direction=flipped_dir,
+            scan_gain_mode=edge.scan_gain_mode,
+        )
+
+    # C1 lifted online softmax: forward -> C0 sum backward accumulation
+    if kind == "online_softmax" or edge.op == RED_ONLINE_SOFTMAX_F32:
+        return replace(
+            edge,
+            kind="allreduce",
+            op=RED_SUM_F32,
+        )
+
+    if kind == "allgather":
+        eff_op = edge.op if is_linear_coalescable_sum(edge.op) else RED_SUM_F32
+        return replace(
+            edge,
+            kind="reduce_scatter",
+            op=eff_op,
+            reduce_axis=edge.output_shard_axis,
+            output_shard_axis=edge.reduce_axis,
+        )
+
+    if kind == "reduce_scatter":
+        if edge.op != RED_NONE and not is_linear_coalescable_sum(edge.op):
+            raise ValueError(
+                f"Cannot form linear adjoint of non-sum reduce_scatter op={edge.op:#x}"
+            )
+        return replace(
+            edge,
+            kind="allgather",
+            op=RED_NONE,
+            reduce_axis=edge.output_shard_axis,
+            output_shard_axis=edge.reduce_axis,
+        )
+
+    if kind == "broadcast":
+        eff_root = 0 if edge.root_rank is None else edge.root_rank
+        return replace(
+            edge,
+            kind="allreduce",
+            op=RED_SUM_F32,
+            root_rank=eff_root,
+        )
+
+    if kind == "allreduce":
+        if edge.root_rank is not None:
+            return replace(
+                edge,
+                kind="broadcast",
+                op=RED_NONE,
+                root_rank=edge.root_rank,
+            )
+        if edge.op != RED_NONE and not is_linear_coalescable_sum(edge.op):
+            raise ValueError(
+                f"Cannot form linear self-adjoint of non-sum allreduce op={edge.op:#x}"
+            )
+        return replace(
+            edge,
+            kind="allreduce",
+            op=edge.op if edge.op != RED_NONE else RED_SUM_F32,
+        )
+
+    if kind == "all_to_all":
+        return edge
+
+    if kind == "p2p":
+        return replace(edge, src_rank=edge.dst_rank, dst_rank=edge.src_rank)
+
+    raise ValueError(f"Unsupported CollectiveEdge kind for adjoint: {edge.kind!r}")
+
+
+def adjoint_parallel_stage(
+    stage: ParallelStage | ParallelCall,
+) -> ParallelStage | ParallelCall:
+    """Apply exact collective & sharding adjoint to a ``ParallelStage`` or ``ParallelCall``."""
+    return replace(
+        stage,
+        in_shard=stage.out_shard,
+        out_shard=stage.in_shard,
+        edge=adjoint_collective_edge(stage.edge),
+    )
+
+
+def adjoint_parallel_schedule(
+    stages: Sequence[ParallelStage | ParallelCall] | CallgraphProgram,
+) -> tuple[ParallelStage | ParallelCall, ...] | CallgraphProgram:
+    """Contravariant adjoint functor on a parallel stage schedule or ``CallgraphProgram``.
+
+    Reverses stage execution order and maps every stage through ``adjoint_parallel_stage``.
+    Guarantees strict involution ``adjoint(adjoint(s)) == tuple(s)`` for all linear and C2 schedules.
+    """
+    if isinstance(stages, CallgraphProgram):
+        adj_calls = [adjoint_parallel_stage(c) for c in reversed(stages.calls)]
+        return CallgraphProgram(
+            adj_calls,  # type: ignore[arg-type]
+            stages.topo,
+            stages.ranks,
+            rank_speeds=stages.rank_speeds,
+            map_serial=stages.map_serial,
+        )
+    return tuple(adjoint_parallel_stage(s) for s in reversed(stages))

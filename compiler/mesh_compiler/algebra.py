@@ -46,7 +46,27 @@ RED_MIN_BF16 = red_op(ALG_C0_COMM, 11)
 RED_SUM_HAD_I8 = red_op(ALG_C0_COMM, 12)
 RED_SUM_HAD_I6 = red_op(ALG_C0_COMM, 13)
 RED_ONLINE_SOFTMAX_F32 = red_op(ALG_C1_LIFTED, 1)
+RED_WELFORD_F32 = red_op(ALG_C1_LIFTED, 2)
+RED_ONLINE_LSE_F32 = red_op(ALG_C1_LIFTED, 3)
+RED_GUMBEL_MAX_F32 = red_op(ALG_C1_LIFTED, 4)
 RED_AFFINE_SCAN_F32 = red_op(ALG_C2_INTERVAL, 1)
+
+LINEAR_SUM_OPS = frozenset(
+    {
+        RED_SUM_F32,
+        RED_SUM_F16,
+        RED_SUM_BF16,
+        RED_SUM_I32,
+        RED_SUM_I64,
+        RED_SUM_HAD_I8,
+        RED_SUM_HAD_I6,
+    }
+)
+
+
+def is_linear_coalescable_sum(op: int) -> bool:
+    """Return True iff ``op`` is an ALG_C0_COMM linear-coalescable sum op."""
+    return red_alg(op) == ALG_C0_COMM and op in LINEAR_SUM_OPS
 
 
 @dataclass(frozen=True)
@@ -76,10 +96,21 @@ REGISTRY = {
     RED_ONLINE_SOFTMAX_F32: AlgebraicOp(
         "online_softmax_f32", RED_ONLINE_SOFTMAX_F32, ALG_C1_LIFTED, torch.float32, (-math.inf, 0.0, 0.0), 1.0
     ),
+    RED_WELFORD_F32: AlgebraicOp(
+        "welford_f32", RED_WELFORD_F32, ALG_C1_LIFTED, torch.float32, (0.0, 0.0, 0.0), 1.0
+    ),
+    RED_ONLINE_LSE_F32: AlgebraicOp(
+        "online_lse_f32", RED_ONLINE_LSE_F32, ALG_C1_LIFTED, torch.float32, (-math.inf, 0.0), 1.0
+    ),
+    RED_GUMBEL_MAX_F32: AlgebraicOp(
+        "gumbel_max_f32", RED_GUMBEL_MAX_F32, ALG_C1_LIFTED, torch.float32, (-math.inf, -1.0, -math.inf), 1.0
+    ),
     RED_AFFINE_SCAN_F32: AlgebraicOp(
         "affine_scan_f32", RED_AFFINE_SCAN_F32, ALG_C2_INTERVAL, torch.float32, (1.0, 0.0), 1.0
     ),
 }
+
+ALGEBRAIC_OPS = REGISTRY
 
 
 def op_for_aten(target, dtype: torch.dtype) -> int | None:
@@ -120,8 +151,122 @@ def complete_tag(op: int, count: int) -> int:
     return tag_interval(0, count) if red_alg(op) == ALG_C2_INTERVAL else tag_weight(count)
 
 
-def apply_reference(op: int, parts: list[Tensor]) -> Tensor:
+def _as_affine_pair(item: Tensor | tuple[Tensor, Tensor]) -> tuple[Tensor, Tensor, bool]:
+    """Normalize an affine scan element into ``(a, b, is_tuple)``."""
+    if isinstance(item, tuple):
+        if len(item) != 2:
+            raise ValueError(f"affine scan tuple must have length 2, got {len(item)}")
+        return item[0], item[1], True
+    flat = item.reshape(-1, 2)
+    return flat[:, 0], flat[:, 1], False
+
+
+def affine_compose(
+    left: Tensor | tuple[Tensor, Tensor],
+    right: Tensor | tuple[Tensor, Tensor],
+    *,
+    direction: str = "forward",
+) -> Tensor | tuple[Tensor, Tensor]:
+    """Exact associative affine monoid product for scalar-gain or diagonal-gain ``(a, b)``.
+
+    Args:
+        left: Earlier-time element ``(a_L, b_L)`` or stacked ``(..., 2)`` tensor.
+        right: Later-time element ``(a_R, b_R)`` or stacked ``(..., 2)`` tensor.
+        direction: ``"forward"`` computes ``right o left = (a_R * a_L, a_R * b_L + b_R)``;
+            ``"reverse"`` computes ``left o right = (a_L * a_R, a_L * b_R + b_L)``.
+    """
+    if direction not in ("forward", "reverse"):
+        raise ValueError(f"direction must be 'forward' or 'reverse', got {direction!r}")
+    a_l, b_l, is_tup_l = _as_affine_pair(left)
+    a_r, b_r, is_tup_r = _as_affine_pair(right)
+    if direction == "forward":
+        a_out = a_r * a_l
+        b_out = a_r * b_l + b_r
+    else:
+        a_out = a_l * a_r
+        b_out = a_l * b_r + b_l
+    if is_tup_l or is_tup_r:
+        return (a_out, b_out)
+    assert isinstance(left, Tensor)
+    return torch.stack((a_out, b_out), dim=-1).reshape_as(left)
+
+
+def apply_affine_scan_reference(
+    parts: list[Tensor | tuple[Tensor, Tensor]] | tuple[Tensor | tuple[Tensor, Tensor], ...],
+    *,
+    direction: str = "forward",
+    inclusive: bool = True,
+    return_all: bool = False,
+):
+    """Exact reference for ``RED_AFFINE_SCAN_F32`` over scalar-gain or diagonal-gain ``(a, b)``.
+
+    Supports both ``"forward"`` (left-to-right ``f_{N-1} o ... o f_0``) and ``"reverse"``
+    (right-to-left adjoint ``f_0 o ... o f_{N-1}``) scan directions, and optionally returns
+    the full inclusive or exclusive prefix/suffix scan sequence when ``return_all=True``.
+    """
+    if direction not in ("forward", "reverse"):
+        raise ValueError(f"direction must be 'forward' or 'reverse', got {direction!r}")
+    n = len(parts)
+    if n == 0:
+        raise ValueError("apply_affine_scan_reference requires at least one part")
+
+    def _identity_like(sample: Tensor | tuple[Tensor, Tensor]):
+        a0, b0, is_tup = _as_affine_pair(sample)
+        id_a = torch.ones_like(a0)
+        id_b = torch.zeros_like(b0)
+        if is_tup:
+            return (id_a, id_b)
+        assert isinstance(sample, Tensor)
+        return torch.stack((id_a, id_b), dim=-1).reshape_as(sample)
+
+    if not return_all:
+        if n == 1:
+            p0 = parts[0]
+            return (p0[0].clone(), p0[1].clone()) if isinstance(p0, tuple) else p0.clone()
+        if direction == "forward":
+            acc = parts[0]
+            for p in parts[1:]:
+                acc = affine_compose(acc, p, direction="forward")
+            return acc
+        acc = parts[-1]
+        for p in reversed(parts[:-1]):
+            acc = affine_compose(p, acc, direction="reverse")
+        return acc
+
+    out: list = [None] * n
+    if direction == "forward":
+        if inclusive:
+            acc = parts[0]
+            out[0] = (acc[0].clone(), acc[1].clone()) if isinstance(acc, tuple) else acc.clone()
+            for i in range(1, n):
+                acc = affine_compose(acc, parts[i], direction="forward")
+                out[i] = acc
+        else:
+            acc = _identity_like(parts[0])
+            out[0] = acc
+            for i in range(1, n):
+                acc = affine_compose(acc, parts[i - 1], direction="forward")
+                out[i] = acc
+    else:
+        if inclusive:
+            acc = parts[-1]
+            out[-1] = (acc[0].clone(), acc[1].clone()) if isinstance(acc, tuple) else acc.clone()
+            for i in range(n - 2, -1, -1):
+                acc = affine_compose(parts[i], acc, direction="reverse")
+                out[i] = acc
+        else:
+            acc = _identity_like(parts[-1])
+            out[-1] = acc
+            for i in range(n - 2, -1, -1):
+                acc = affine_compose(parts[i + 1], acc, direction="reverse")
+                out[i] = acc
+    return out
+
+
+def apply_reference(op: int, parts: list[Tensor | tuple[Tensor, Tensor]]):
     """Reference semantics of algebraic page morphism over ordered list of shard tensors."""
+    if op == RED_AFFINE_SCAN_F32:
+        return apply_affine_scan_reference(parts, direction="forward", return_all=False)
     if len(parts) == 1:
         return parts[0]
     if op in (RED_SUM_F32, RED_SUM_I32, RED_SUM_I64):
@@ -145,26 +290,101 @@ def apply_reference(op: int, parts: list[Tensor]) -> Tensor:
             out = torch.minimum(out, p)
         return out
     if op == RED_ONLINE_SOFTMAX_F32:
-        # Last dim is 128 floats: [m, l, o_0..o_125]
-        acc = parts[0].reshape(-1, 128).clone()
+        # Last dim is 128 floats (or general >=2 when ndim >= 2): [m, l, o_0..]
+        row_w = parts[0].shape[-1] if (parts[0].ndim >= 2 and parts[0].shape[-1] >= 2) else 128
+        acc = parts[0].reshape(-1, row_w).clone()
         for p in parts[1:]:
-            b = p.reshape(-1, 128)
+            b = p.reshape(-1, row_w)
             m = torch.maximum(acc[:, 0:1], b[:, 0:1])
-            ea = torch.exp(acc[:, 0:1] - m)
-            eb = torch.exp(b[:, 0:1] - m)
+            finite = torch.isfinite(m)
+            ea = torch.where(
+                finite,
+                torch.exp(torch.where(finite, acc[:, 0:1] - m, torch.zeros_like(m))),
+                torch.zeros_like(m),
+            )
+            eb = torch.where(
+                finite,
+                torch.exp(torch.where(finite, b[:, 0:1] - m, torch.zeros_like(m))),
+                torch.zeros_like(m),
+            )
             acc[:, 0:1] = m
             acc[:, 1:] = acc[:, 1:] * ea + b[:, 1:] * eb
         return acc.reshape_as(parts[0])
-    if op == RED_AFFINE_SCAN_F32:
-        # Pairs (a, b) composing f_{N-1} o ... o f_0
-        acc = parts[0].reshape(-1, 2).clone()
+    if op == RED_WELFORD_F32:
+        # Chan's parallel Welford monoid: last dim is 3 floats [count, mean, m2]
+        orig_dtype = parts[0].dtype
+        acc = parts[0].reshape(-1, 3).to(torch.float64).clone()
         for p in parts[1:]:
-            r = p.reshape(-1, 2)
-            a_new = r[:, 0] * acc[:, 0]
-            b_new = r[:, 0] * acc[:, 1] + r[:, 1]
-            acc[:, 0] = a_new
-            acc[:, 1] = b_new
-        return acc.reshape_as(parts[0])
+            b = p.reshape(-1, 3).to(torch.float64)
+            n_a, mu_a, m2_a = acc[:, 0], acc[:, 1], acc[:, 2]
+            n_b, mu_b, m2_b = b[:, 0], b[:, 1], b[:, 2]
+            n = n_a + n_b
+            safe_n = torch.where(n > 0.0, n, torch.ones_like(n))
+            delta = mu_b - mu_a
+            mu = torch.where(
+                n <= 0.0,
+                torch.zeros_like(mu_a),
+                torch.where(
+                    n_a <= 0.0,
+                    mu_b,
+                    torch.where(n_b <= 0.0, mu_a, mu_a + delta * (n_b / safe_n)),
+                ),
+            )
+            m2 = torch.where(
+                n <= 0.0,
+                torch.zeros_like(m2_a),
+                torch.where(
+                    n_a <= 0.0,
+                    m2_b,
+                    torch.where(
+                        n_b <= 0.0,
+                        m2_a,
+                        m2_a + m2_b + (delta * delta) * (n_a * n_b / safe_n),
+                    ),
+                ),
+            )
+            acc = torch.stack((n, mu, m2), dim=-1)
+        return acc.to(orig_dtype).reshape_as(parts[0])
+    if op == RED_ONLINE_LSE_F32:
+        # Online log-sum-exp monoid: last dim is 2 floats [max, sum_exp]
+        orig_dtype = parts[0].dtype
+        acc = parts[0].reshape(-1, 2).to(torch.float64).clone()
+        for p in parts[1:]:
+            b = p.reshape(-1, 2).to(torch.float64)
+            m_a, l_a = acc[:, 0], acc[:, 1]
+            m_b, l_b = b[:, 0], b[:, 1]
+            m = torch.maximum(m_a, m_b)
+            finite = torch.isfinite(m)
+            ea = torch.where(
+                finite,
+                torch.exp(torch.where(finite, m_a - m, torch.zeros_like(m))),
+                torch.zeros_like(m),
+            )
+            eb = torch.where(
+                finite,
+                torch.exp(torch.where(finite, m_b - m, torch.zeros_like(m))),
+                torch.zeros_like(m),
+            )
+            l = l_a * ea + l_b * eb
+            acc = torch.stack((m, l), dim=-1)
+        return acc.to(orig_dtype).reshape_as(parts[0])
+    if op == RED_GUMBEL_MAX_F32:
+        # Split Boltzmann / Gumbel-max sampling monoid: last dim is 3 floats [key_max, win_id, lse]
+        orig_dtype = parts[0].dtype
+        acc = parts[0].reshape(-1, 3).to(torch.float64).clone()
+        for p in parts[1:]:
+            b = p.reshape(-1, 3).to(torch.float64)
+            k_a, w_a, lse_a = acc[:, 0], acc[:, 1], acc[:, 2]
+            k_b, w_b, lse_b = b[:, 0], b[:, 1], b[:, 2]
+            tie_take_b = (k_b == k_a) & (
+                (w_a < 0.0) | ((w_b >= 0.0) & (w_b < w_a))
+            )
+            take_b = (k_b > k_a) | tie_take_b
+            k_out = torch.where(take_b, k_b, k_a)
+            w_out = torch.where(take_b, w_b, w_a)
+            lse_out = torch.logaddexp(lse_a, lse_b)
+            acc = torch.stack((k_out, w_out, lse_out), dim=-1)
+        return acc.to(orig_dtype).reshape_as(parts[0])
     raise ValueError(f"unsupported algebraic op {op:#x}")
 
 

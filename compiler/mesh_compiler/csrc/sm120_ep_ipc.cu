@@ -577,11 +577,27 @@ enum Sm120TileMonoidOp : int32_t {
     SM120_TILE_MONOID_C0_ADD = 1,
     SM120_TILE_MONOID_C1_ONLINE_SOFTMAX = 2,
     SM120_TILE_MONOID_C2_AFFINE_SCAN = 3,
+    SM120_TILE_MONOID_C0_MAX = 4,         // Elementwise fmaxf fold (non-linear; forces skip_fwht=false)
+    SM120_TILE_MONOID_C0_MIN = 5,         // Elementwise fminf fold (non-linear; forces skip_fwht=false)
+    SM120_TILE_MONOID_C1_WELFORD = 6,     // Chan parallel Welford combine over aux[row*3 + {0:count, 1:mean, 2:m2}]
+    SM120_TILE_MONOID_C1_ONLINE_LSE = 7,  // Log-sum-exp in aux[row] (+ argmax payload pass-through)
 };
 
+// Aux buffer FP32 layouts (lockstep with Metal 4 rdma/mesh-tile-transfer.h):
+//   - C1_ONLINE_SOFTMAX: aux[row]                 (1 float/row: LSE in log2 or ln via FLAG_LSE_BASE_E)
+//   - C1_ONLINE_LSE:     aux[row]                 (1 float/row: LSE; payload selects argmax side if local_src != nullptr)
+//   - C1_WELFORD:        aux[row*3 + {0,1,2}]     (3 floats/row: [count, mean, m2]; payload count-weighted convex merge
+//                                                  (n_a/n)*local + (n_b/n)*peer if local_src != nullptr, else peer pass-through)
+//   - C2_AFFINE_SCAN:
+//       * FLAG_C2_DIAG_GAIN == 0: aux[row]                   (1 float/row scalar gain a)
+//       * FLAG_C2_DIAG_GAIN != 0: aux[row*row_elems + col]   (per-channel diagonal gain a; forces skip_fwht=false)
+//       * FLAG_C2_LOCAL_LEFT == 0: peer (+) local = (a_p * a_l, a_p * b_l + b_p)
+//       * FLAG_C2_LOCAL_LEFT != 0: local (+) peer = (a_l * a_p, a_l * b_p + b_l)
 enum Sm120TileFlags : int32_t {
-    SM120_TILE_FLAG_LSE_BASE_E = 1 << 0,  // C1 online softmax LSE in natural log (else log2)
-    SM120_TILE_FLAG_SKIP_FWHT = 1 << 1,   // Basis-preserving Hadamard-domain publish/fold
+    SM120_TILE_FLAG_LSE_BASE_E = 1 << 0,     // C1 online softmax / LSE in natural log (else log2)
+    SM120_TILE_FLAG_SKIP_FWHT = 1 << 1,      // Basis-preserving Hadamard-domain publish/fold
+    SM120_TILE_FLAG_C2_LOCAL_LEFT = 1 << 2,  // C2_AFFINE_SCAN: local (+) peer = (a_l * a_p, a_l * b_p + b_l)
+    SM120_TILE_FLAG_C2_DIAG_GAIN = 1 << 3,   // C2_AFFINE_SCAN: per-channel diagonal gain aux[row*row_elems + col] (forces skip_fwht=false)
 };
 
 struct Sm120TilePublishDesc {
@@ -682,6 +698,71 @@ __device__ __forceinline__ void cp_softmax_compute_weights(
         wb_norm = 0.0f;
         merged_lse = neg_inf_f32();
     }
+}
+
+__device__ __forceinline__ void online_lse_combine(
+    float raw_a,
+    float raw_b,
+    int32_t is_lse_base_on_e,
+    float& merged_lse,
+    bool& pick_peer) {
+    constexpr float kLn2 = 0.69314718055994530942f;
+    constexpr float kLog2E = 1.44269504088896340736f;
+
+    const bool valid_a = is_finite_f32(raw_a);
+    const bool valid_b = is_finite_f32(raw_b);
+    if (!valid_a && !valid_b) {
+        merged_lse = neg_inf_f32();
+        pick_peer = false;
+        return;
+    }
+    if (valid_a && !valid_b) {
+        merged_lse = raw_a;
+        pick_peer = false;
+        return;
+    }
+    if (!valid_a && valid_b) {
+        merged_lse = raw_b;
+        pick_peer = true;
+        return;
+    }
+    const float la = (is_lse_base_on_e != 0) ? raw_a : (raw_a * kLn2);
+    const float lb = (is_lse_base_on_e != 0) ? raw_b : (raw_b * kLn2);
+    const float m = fmaxf(la, lb);
+    const float diff = fabsf(la - lb);
+    const float lse_e = m + log1pf(expf(-diff));
+    merged_lse = (is_lse_base_on_e != 0) ? lse_e : (lse_e * kLog2E);
+    pick_peer = (lb > la);
+}
+
+__device__ __forceinline__ void welford_chan_combine(
+    float na, float ma, float m2a,
+    float nb, float mb, float m2b,
+    float& n_out, float& m_out, float& m2_out,
+    float& wa_out, float& wb_out) {
+    const float n = na + nb;
+    if (n <= 0.0f) {
+        n_out = 0.0f; m_out = 0.0f; m2_out = 0.0f;
+        wa_out = 0.0f; wb_out = 0.0f;
+        return;
+    }
+    if (na <= 0.0f) {
+        n_out = nb; m_out = mb; m2_out = m2b;
+        wa_out = 0.0f; wb_out = 1.0f;
+        return;
+    }
+    if (nb <= 0.0f) {
+        n_out = na; m_out = ma; m2_out = m2a;
+        wa_out = 1.0f; wb_out = 0.0f;
+        return;
+    }
+    const float inv_n = 1.0f / n;
+    const float delta = mb - ma;
+    n_out = n;
+    m_out = ma + delta * (nb * inv_n);
+    m2_out = m2a + m2b + (delta * delta) * ((na * inv_n) * nb);
+    wa_out = na * inv_n;
+    wb_out = nb * inv_n;
 }
 
 __device__ __forceinline__ void encode_had8_warp_block(
@@ -1035,13 +1116,16 @@ __global__ void sm120_tile_publish_had_kernel(Sm120TilePublishDesc d) {
                 }
                 if (src_row >= 0 &&
                     (IndexMode != SM120_TILE_IDX_GATHER || src_row < d.src_row_limit)) {
+                    const bool skip_fwht =
+                        ((d.flags & SM120_TILE_FLAG_SKIP_FWHT) != 0) &&
+                        ((d.flags & SM120_TILE_FLAG_C2_DIAG_GAIN) == 0);
                     Trait::encode(
                         src_bf16 + src_row * d.row_elems,
                         d.row_elems,
                         col0,
                         lane,
                         smem_tile + warp_in_cta * Trait::kBlockBytes,
-                        (d.flags & SM120_TILE_FLAG_SKIP_FWHT) != 0);
+                        skip_fwht);
                 }
             }
             __syncthreads();
@@ -1114,7 +1198,16 @@ __global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
             if (dst_row >= 0) {
                 __nv_bfloat16* out_row = output + dst_row * d.row_elems;
 
-                const bool skip_fwht = (d.flags & SM120_TILE_FLAG_SKIP_FWHT) != 0;
+                const bool diag_gain =
+                    (MonoidOp == SM120_TILE_MONOID_C2_AFFINE_SCAN) &&
+                    ((d.flags & SM120_TILE_FLAG_C2_DIAG_GAIN) != 0);
+                // Non-linear ops (C0_MAX, C0_MIN) and per-channel diagonal gain (H D_a H^T != D_a)
+                // do not commute with FWHT; enforce skip_fwht = false.
+                const bool skip_fwht =
+                    ((d.flags & SM120_TILE_FLAG_SKIP_FWHT) != 0) &&
+                    !diag_gain &&
+                    (MonoidOp != SM120_TILE_MONOID_C0_MAX) &&
+                    (MonoidOp != SM120_TILE_MONOID_C0_MIN);
                 if constexpr (MonoidOp == SM120_TILE_MONOID_OVERWRITE) {
                     float a = 0.0f, b = 0.0f;
                     Trait::decode(src_blk, lane, a, b, skip_fwht);
@@ -1128,10 +1221,44 @@ __global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
                             : (local_src != nullptr ? (local_src + row * d.row_elems)
                                                     : nullptr);
                     store_bf16_add_pair(out_row, base_row, d.row_elems, col0, a, b);
+                } else if constexpr (MonoidOp == SM120_TILE_MONOID_C0_MAX) {
+                    float pa = 0.0f, pb = 0.0f;
+                    Trait::decode(src_blk, lane, pa, pb, false);
+                    const __nv_bfloat16* base_row =
+                        (IndexMode == SM120_TILE_IDX_SCATTER)
+                            ? out_row
+                            : (local_src != nullptr ? (local_src + row * d.row_elems)
+                                                    : nullptr);
+                    float ra = pa, rb = pb;
+                    if (base_row != nullptr) {
+                        float la = pa, lb = pb;
+                        load_bf16_pair(base_row, d.row_elems, col0, la, lb);
+                        ra = fmaxf(la, pa);
+                        rb = fmaxf(lb, pb);
+                    }
+                    store_bf16_add_pair(out_row, nullptr, d.row_elems, col0, ra, rb);
+                } else if constexpr (MonoidOp == SM120_TILE_MONOID_C0_MIN) {
+                    float pa = 0.0f, pb = 0.0f;
+                    Trait::decode(src_blk, lane, pa, pb, false);
+                    const __nv_bfloat16* base_row =
+                        (IndexMode == SM120_TILE_IDX_SCATTER)
+                            ? out_row
+                            : (local_src != nullptr ? (local_src + row * d.row_elems)
+                                                    : nullptr);
+                    float ra = pa, rb = pb;
+                    if (base_row != nullptr) {
+                        float la = pa, lb = pb;
+                        load_bf16_pair(base_row, d.row_elems, col0, la, lb);
+                        ra = fminf(la, pa);
+                        rb = fminf(lb, pb);
+                    }
+                    store_bf16_add_pair(out_row, nullptr, d.row_elems, col0, ra, rb);
                 } else if constexpr (MonoidOp == SM120_TILE_MONOID_C1_ONLINE_SOFTMAX) {
+                    const float la_aux = (local_aux != nullptr) ? local_aux[row] : neg_inf_f32();
+                    const float lb_aux = (peer_aux != nullptr) ? peer_aux[row] : neg_inf_f32();
                     float wa = 0.0f, wb = 0.0f, merged_lse = neg_inf_f32();
                     cp_softmax_compute_weights(
-                        local_aux[row], peer_aux[row], d.flags & 1, wa, wb, merged_lse);
+                        la_aux, lb_aux, d.flags & SM120_TILE_FLAG_LSE_BASE_E, wa, wb, merged_lse);
                     if (out_aux != nullptr && blk_in_row == 0 && lane == 0U) {
                         out_aux[dst_row] = merged_lse;
                     }
@@ -1147,14 +1274,56 @@ __global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
                     const float ra = (wa > 0.0f ? wa * oa_a : 0.0f) + (wb > 0.0f ? wb * ob_a : 0.0f);
                     const float rb = (wa > 0.0f ? wa * oa_b : 0.0f) + (wb > 0.0f ? wb * ob_b : 0.0f);
                     store_bf16_add_pair(out_row, nullptr, d.row_elems, col0, ra, rb);
+                } else if constexpr (MonoidOp == SM120_TILE_MONOID_C1_WELFORD) {
+                    const int64_t aoff = row * 3LL;
+                    const float na  = (local_aux != nullptr) ? local_aux[aoff + 0LL] : 0.0f;
+                    const float ma  = (local_aux != nullptr) ? local_aux[aoff + 1LL] : 0.0f;
+                    const float m2a = (local_aux != nullptr) ? local_aux[aoff + 2LL] : 0.0f;
+                    const float nb  = (peer_aux != nullptr)  ? peer_aux[aoff + 0LL]  : 0.0f;
+                    const float mb  = (peer_aux != nullptr)  ? peer_aux[aoff + 1LL]  : 0.0f;
+                    const float m2b = (peer_aux != nullptr)  ? peer_aux[aoff + 2LL]  : 0.0f;
+                    float n_out = 0.0f, m_out = 0.0f, m2_out = 0.0f, wa = 0.0f, wb = 0.0f;
+                    welford_chan_combine(na, ma, m2a, nb, mb, m2b, n_out, m_out, m2_out, wa, wb);
+                    if (out_aux != nullptr && blk_in_row == 0 && lane == 0U) {
+                        const int64_t ooff = dst_row * 3LL;
+                        out_aux[ooff + 0LL] = n_out;
+                        out_aux[ooff + 1LL] = m_out;
+                        out_aux[ooff + 2LL] = m2_out;
+                    }
+                    float pa = 0.0f, pb = 0.0f;
+                    Trait::decode(src_blk, lane, pa, pb, skip_fwht);
+                    float ra = pa, rb = pb;
+                    if (local_src != nullptr) {
+                        float la = 0.0f, lb = 0.0f;
+                        load_bf16_pair(
+                            local_src + row * d.row_elems, d.row_elems, col0, la, lb);
+                        ra = wa * la + wb * pa;
+                        rb = wa * lb + wb * pb;
+                    }
+                    store_bf16_add_pair(out_row, nullptr, d.row_elems, col0, ra, rb);
+                } else if constexpr (MonoidOp == SM120_TILE_MONOID_C1_ONLINE_LSE) {
+                    const float la_aux = (local_aux != nullptr) ? local_aux[row] : neg_inf_f32();
+                    const float lb_aux = (peer_aux != nullptr) ? peer_aux[row] : neg_inf_f32();
+                    float merged_lse = neg_inf_f32();
+                    bool pick_peer = false;
+                    online_lse_combine(
+                        la_aux, lb_aux, d.flags & SM120_TILE_FLAG_LSE_BASE_E, merged_lse, pick_peer);
+                    if (out_aux != nullptr && blk_in_row == 0 && lane == 0U) {
+                        out_aux[dst_row] = merged_lse;
+                    }
+                    float ra = 0.0f, rb = 0.0f;
+                    if (local_src == nullptr || pick_peer) {
+                        Trait::decode(src_blk, lane, ra, rb, skip_fwht);
+                    } else {
+                        load_bf16_pair(
+                            local_src + row * d.row_elems, d.row_elems, col0, ra, rb);
+                    }
+                    store_bf16_add_pair(out_row, nullptr, d.row_elems, col0, ra, rb);
                 } else if constexpr (MonoidOp == SM120_TILE_MONOID_C2_AFFINE_SCAN) {
                     // Associative non-commutative affine scan:
-                    // (a_peer, b_peer) (+) (a_loc, b_loc) = (a_peer * a_loc, a_peer * b_loc + b_peer)
-                    const float a_loc = (local_aux != nullptr) ? local_aux[row] : 1.0f;
-                    const float a_peer = (peer_aux != nullptr) ? peer_aux[row] : 1.0f;
-                    if (out_aux != nullptr && blk_in_row == 0 && lane == 0U) {
-                        out_aux[dst_row] = a_peer * a_loc;
-                    }
+                    //   FLAG_C2_LOCAL_LEFT == 0: peer (+) local = (a_p * a_l, a_p * b_l + b_p)
+                    //   FLAG_C2_LOCAL_LEFT != 0: local (+) peer = (a_l * a_p, a_l * b_p + b_l)
+                    const bool local_left = (d.flags & SM120_TILE_FLAG_C2_LOCAL_LEFT) != 0;
                     float bp_a = 0.0f, bp_b = 0.0f;
                     Trait::decode(src_blk, lane, bp_a, bp_b, skip_fwht);
                     float bl_a = 0.0f, bl_b = 0.0f;
@@ -1162,13 +1331,38 @@ __global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
                         load_bf16_pair(
                             local_src + row * d.row_elems, d.row_elems, col0, bl_a, bl_b);
                     }
-                    store_bf16_add_pair(
-                        out_row,
-                        nullptr,
-                        d.row_elems,
-                        col0,
-                        fmaf(a_peer, bl_a, bp_a),
-                        fmaf(a_peer, bl_b, bp_b));
+                    if (diag_gain) {
+                        const int64_t a_row_off = row * d.row_elems;
+                        const int64_t o_row_off = dst_row * d.row_elems;
+                        const float al_a = (local_aux != nullptr && col0 < d.row_elems)
+                                               ? local_aux[a_row_off + col0] : 1.0f;
+                        const float al_b = (local_aux != nullptr && col0 + 1LL < d.row_elems)
+                                               ? local_aux[a_row_off + col0 + 1LL] : 1.0f;
+                        const float ap_a = (peer_aux != nullptr && col0 < d.row_elems)
+                                               ? peer_aux[a_row_off + col0] : 1.0f;
+                        const float ap_b = (peer_aux != nullptr && col0 + 1LL < d.row_elems)
+                                               ? peer_aux[a_row_off + col0 + 1LL] : 1.0f;
+                        if (out_aux != nullptr) {
+                            if (col0 < d.row_elems) {
+                                out_aux[o_row_off + col0] = local_left ? (al_a * ap_a) : (ap_a * al_a);
+                            }
+                            if (col0 + 1LL < d.row_elems) {
+                                out_aux[o_row_off + col0 + 1LL] = local_left ? (al_b * ap_b) : (ap_b * al_b);
+                            }
+                        }
+                        const float ra = local_left ? fmaf(al_a, bp_a, bl_a) : fmaf(ap_a, bl_a, bp_a);
+                        const float rb = local_left ? fmaf(al_b, bp_b, bl_b) : fmaf(ap_b, bl_b, bp_b);
+                        store_bf16_add_pair(out_row, nullptr, d.row_elems, col0, ra, rb);
+                    } else {
+                        const float a_loc = (local_aux != nullptr) ? local_aux[row] : 1.0f;
+                        const float a_peer = (peer_aux != nullptr) ? peer_aux[row] : 1.0f;
+                        if (out_aux != nullptr && blk_in_row == 0 && lane == 0U) {
+                            out_aux[dst_row] = local_left ? (a_loc * a_peer) : (a_peer * a_loc);
+                        }
+                        const float ra = local_left ? fmaf(a_loc, bp_a, bl_a) : fmaf(a_peer, bl_a, bp_a);
+                        const float rb = local_left ? fmaf(a_loc, bp_b, bl_b) : fmaf(a_peer, bl_b, bp_b);
+                        store_bf16_add_pair(out_row, nullptr, d.row_elems, col0, ra, rb);
+                    }
                 }
             }
         }
@@ -1277,33 +1471,116 @@ __global__ void sm120_tile_fold_bf16_kernel(Sm120TileAwaitFoldDesc d) {
                     row_out[c] = bf16_add(row_a[c], row_b[c]);
                 }
             }
+        } else if constexpr (MonoidOp == SM120_TILE_MONOID_C0_MAX) {
+            const __nv_bfloat16* row_a =
+                (IndexMode == SM120_TILE_IDX_SCATTER)
+                    ? row_out
+                    : (local_src != nullptr ? (local_src + r * d.row_elems) : nullptr);
+            for (int64_t c = static_cast<int64_t>(threadIdx.x); c < d.row_elems;
+                 c += static_cast<int64_t>(blockDim.x)) {
+                const float pb = __bfloat162float(row_b[c]);
+                const float res = (row_a != nullptr) ? fmaxf(__bfloat162float(row_a[c]), pb) : pb;
+                row_out[c] = __float2bfloat16_rn(res);
+            }
+        } else if constexpr (MonoidOp == SM120_TILE_MONOID_C0_MIN) {
+            const __nv_bfloat16* row_a =
+                (IndexMode == SM120_TILE_IDX_SCATTER)
+                    ? row_out
+                    : (local_src != nullptr ? (local_src + r * d.row_elems) : nullptr);
+            for (int64_t c = static_cast<int64_t>(threadIdx.x); c < d.row_elems;
+                 c += static_cast<int64_t>(blockDim.x)) {
+                const float pb = __bfloat162float(row_b[c]);
+                const float res = (row_a != nullptr) ? fminf(__bfloat162float(row_a[c]), pb) : pb;
+                row_out[c] = __float2bfloat16_rn(res);
+            }
         } else if constexpr (MonoidOp == SM120_TILE_MONOID_C1_ONLINE_SOFTMAX) {
+            const float la_aux = (local_aux != nullptr) ? local_aux[r] : neg_inf_f32();
+            const float lb_aux = (peer_aux != nullptr) ? peer_aux[r] : neg_inf_f32();
             float wa = 0.0f, wb = 0.0f, merged_lse = neg_inf_f32();
             cp_softmax_compute_weights(
-                local_aux[r], peer_aux[r], d.flags & 1, wa, wb, merged_lse);
+                la_aux, lb_aux, d.flags & SM120_TILE_FLAG_LSE_BASE_E, wa, wb, merged_lse);
             if (out_aux != nullptr && threadIdx.x == 0) {
                 out_aux[dst_row] = merged_lse;
             }
-            const __nv_bfloat16* row_a = local_src + r * d.row_elems;
+            const __nv_bfloat16* row_a = (local_src != nullptr) ? (local_src + r * d.row_elems) : nullptr;
             for (int64_t c = static_cast<int64_t>(threadIdx.x); c < d.row_elems;
                  c += static_cast<int64_t>(blockDim.x)) {
                 float res = 0.0f;
-                if (wa > 0.0f) res += wa * __bfloat162float(row_a[c]);
+                if (wa > 0.0f && row_a != nullptr) res += wa * __bfloat162float(row_a[c]);
                 if (wb > 0.0f) res += wb * __bfloat162float(row_b[c]);
                 row_out[c] = __float2bfloat16_rn(res);
             }
-        } else if constexpr (MonoidOp == SM120_TILE_MONOID_C2_AFFINE_SCAN) {
-            const float a_loc = (local_aux != nullptr) ? local_aux[r] : 1.0f;
-            const float a_peer = (peer_aux != nullptr) ? peer_aux[r] : 1.0f;
+        } else if constexpr (MonoidOp == SM120_TILE_MONOID_C1_WELFORD) {
+            const int64_t aoff = r * 3LL;
+            const float na  = (local_aux != nullptr) ? local_aux[aoff + 0LL] : 0.0f;
+            const float ma  = (local_aux != nullptr) ? local_aux[aoff + 1LL] : 0.0f;
+            const float m2a = (local_aux != nullptr) ? local_aux[aoff + 2LL] : 0.0f;
+            const float nb  = (peer_aux != nullptr)  ? peer_aux[aoff + 0LL]  : 0.0f;
+            const float mb  = (peer_aux != nullptr)  ? peer_aux[aoff + 1LL]  : 0.0f;
+            const float m2b = (peer_aux != nullptr)  ? peer_aux[aoff + 2LL]  : 0.0f;
+            float n_out = 0.0f, m_out = 0.0f, m2_out = 0.0f, wa = 0.0f, wb = 0.0f;
+            welford_chan_combine(na, ma, m2a, nb, mb, m2b, n_out, m_out, m2_out, wa, wb);
             if (out_aux != nullptr && threadIdx.x == 0) {
-                out_aux[dst_row] = a_peer * a_loc;
+                const int64_t ooff = dst_row * 3LL;
+                out_aux[ooff + 0LL] = n_out;
+                out_aux[ooff + 1LL] = m_out;
+                out_aux[ooff + 2LL] = m2_out;
             }
-            const __nv_bfloat16* row_a = local_src + r * d.row_elems;
+            const __nv_bfloat16* row_a = (local_src != nullptr) ? (local_src + r * d.row_elems) : nullptr;
             for (int64_t c = static_cast<int64_t>(threadIdx.x); c < d.row_elems;
                  c += static_cast<int64_t>(blockDim.x)) {
-                const float bl = (local_src != nullptr) ? __bfloat162float(row_a[c]) : 0.0f;
-                const float bp = __bfloat162float(row_b[c]);
-                row_out[c] = __float2bfloat16_rn(fmaf(a_peer, bl, bp));
+                const float pb = __bfloat162float(row_b[c]);
+                const float res = (row_a != nullptr) ? (wa * __bfloat162float(row_a[c]) + wb * pb) : pb;
+                row_out[c] = __float2bfloat16_rn(res);
+            }
+        } else if constexpr (MonoidOp == SM120_TILE_MONOID_C1_ONLINE_LSE) {
+            const float la_aux = (local_aux != nullptr) ? local_aux[r] : neg_inf_f32();
+            const float lb_aux = (peer_aux != nullptr) ? peer_aux[r] : neg_inf_f32();
+            float merged_lse = neg_inf_f32();
+            bool pick_peer = false;
+            online_lse_combine(
+                la_aux, lb_aux, d.flags & SM120_TILE_FLAG_LSE_BASE_E, merged_lse, pick_peer);
+            if (out_aux != nullptr && threadIdx.x == 0) {
+                out_aux[dst_row] = merged_lse;
+            }
+            const __nv_bfloat16* chosen_row =
+                (local_src == nullptr || pick_peer) ? row_b : (local_src + r * d.row_elems);
+            for (int64_t c = static_cast<int64_t>(threadIdx.x); c < d.row_elems;
+                 c += static_cast<int64_t>(blockDim.x)) {
+                row_out[c] = chosen_row[c];
+            }
+        } else if constexpr (MonoidOp == SM120_TILE_MONOID_C2_AFFINE_SCAN) {
+            const bool local_left = (d.flags & SM120_TILE_FLAG_C2_LOCAL_LEFT) != 0;
+            const bool diag_gain = (d.flags & SM120_TILE_FLAG_C2_DIAG_GAIN) != 0;
+            const __nv_bfloat16* row_a = (local_src != nullptr) ? (local_src + r * d.row_elems) : nullptr;
+            if (diag_gain) {
+                const int64_t a_row_off = r * d.row_elems;
+                const int64_t o_row_off = dst_row * d.row_elems;
+                for (int64_t c = static_cast<int64_t>(threadIdx.x); c < d.row_elems;
+                     c += static_cast<int64_t>(blockDim.x)) {
+                    const float al = (local_aux != nullptr) ? local_aux[a_row_off + c] : 1.0f;
+                    const float ap = (peer_aux != nullptr) ? peer_aux[a_row_off + c] : 1.0f;
+                    if (out_aux != nullptr) {
+                        out_aux[o_row_off + c] = local_left ? (al * ap) : (ap * al);
+                    }
+                    const float bl = (row_a != nullptr) ? __bfloat162float(row_a[c]) : 0.0f;
+                    const float bp = __bfloat162float(row_b[c]);
+                    row_out[c] = __float2bfloat16_rn(
+                        local_left ? fmaf(al, bp, bl) : fmaf(ap, bl, bp));
+                }
+            } else {
+                const float a_loc = (local_aux != nullptr) ? local_aux[r] : 1.0f;
+                const float a_peer = (peer_aux != nullptr) ? peer_aux[r] : 1.0f;
+                if (out_aux != nullptr && threadIdx.x == 0) {
+                    out_aux[dst_row] = local_left ? (a_loc * a_peer) : (a_peer * a_loc);
+                }
+                for (int64_t c = static_cast<int64_t>(threadIdx.x); c < d.row_elems;
+                     c += static_cast<int64_t>(blockDim.x)) {
+                    const float bl = (row_a != nullptr) ? __bfloat162float(row_a[c]) : 0.0f;
+                    const float bp = __bfloat162float(row_b[c]);
+                    row_out[c] = __float2bfloat16_rn(
+                        local_left ? fmaf(a_loc, bp, bl) : fmaf(a_peer, bl, bp));
+                }
             }
         }
     }
@@ -1441,6 +1718,22 @@ __host__ __forceinline__ cudaError_t dispatch_fold_had_monoid(
             sm120_tile_fold_had_kernel<Codec, IndexMode, SM120_TILE_MONOID_C2_AFFINE_SCAN>
                 <<<grid, kBlockThreads, 0, stream>>>(d);
             return cudaGetLastError();
+        case SM120_TILE_MONOID_C0_MAX:
+            sm120_tile_fold_had_kernel<Codec, IndexMode, SM120_TILE_MONOID_C0_MAX>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        case SM120_TILE_MONOID_C0_MIN:
+            sm120_tile_fold_had_kernel<Codec, IndexMode, SM120_TILE_MONOID_C0_MIN>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        case SM120_TILE_MONOID_C1_WELFORD:
+            sm120_tile_fold_had_kernel<Codec, IndexMode, SM120_TILE_MONOID_C1_WELFORD>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        case SM120_TILE_MONOID_C1_ONLINE_LSE:
+            sm120_tile_fold_had_kernel<Codec, IndexMode, SM120_TILE_MONOID_C1_ONLINE_LSE>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
         default:
             return cudaErrorInvalidValue;
     }
@@ -1464,6 +1757,22 @@ __host__ __forceinline__ cudaError_t dispatch_fold_bf16_monoid(
             return cudaGetLastError();
         case SM120_TILE_MONOID_C2_AFFINE_SCAN:
             sm120_tile_fold_bf16_kernel<IndexMode, SM120_TILE_MONOID_C2_AFFINE_SCAN>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        case SM120_TILE_MONOID_C0_MAX:
+            sm120_tile_fold_bf16_kernel<IndexMode, SM120_TILE_MONOID_C0_MAX>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        case SM120_TILE_MONOID_C0_MIN:
+            sm120_tile_fold_bf16_kernel<IndexMode, SM120_TILE_MONOID_C0_MIN>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        case SM120_TILE_MONOID_C1_WELFORD:
+            sm120_tile_fold_bf16_kernel<IndexMode, SM120_TILE_MONOID_C1_WELFORD>
+                <<<grid, kBlockThreads, 0, stream>>>(d);
+            return cudaGetLastError();
+        case SM120_TILE_MONOID_C1_ONLINE_LSE:
+            sm120_tile_fold_bf16_kernel<IndexMode, SM120_TILE_MONOID_C1_ONLINE_LSE>
                 <<<grid, kBlockThreads, 0, stream>>>(d);
             return cudaGetLastError();
         default:

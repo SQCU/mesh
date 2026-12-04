@@ -666,14 +666,28 @@ class Sm120TileAwaitFoldDesc(ctypes.Structure):
 
 SM120_TILE_CODEC_RAW_U8, SM120_TILE_CODEC_BF16, SM120_TILE_CODEC_HAD8, SM120_TILE_CODEC_HAD6_PK = 0, 1, 2, 3
 SM120_TILE_IDX_CONTIG, SM120_TILE_IDX_GATHER, SM120_TILE_IDX_SCATTER = 0, 1, 2
-SM120_TILE_MONOID_OVERWRITE, SM120_TILE_MONOID_C0_ADD, SM120_TILE_MONOID_C1_ONLINE_SOFTMAX, SM120_TILE_MONOID_C2_AFFINE_SCAN = 0, 1, 2, 3
-SM120_TILE_FLAG_LSE_BASE_E, SM120_TILE_FLAG_SKIP_FWHT = 1, 2
+SM120_TILE_MONOID_OVERWRITE = 0
+SM120_TILE_MONOID_C0_ADD = 1
+SM120_TILE_MONOID_C1_ONLINE_SOFTMAX = 2
+SM120_TILE_MONOID_C2_AFFINE_SCAN = 3
+SM120_TILE_MONOID_C0_MAX = 4
+SM120_TILE_MONOID_C0_MIN = 5
+SM120_TILE_MONOID_C1_WELFORD = 6
+SM120_TILE_MONOID_C1_ONLINE_LSE = 7
+
+SM120_TILE_FLAG_LSE_BASE_E = 1 << 0
+SM120_TILE_FLAG_SKIP_FWHT = 1 << 1
+SM120_TILE_FLAG_C2_LOCAL_LEFT = 1 << 2
+SM120_TILE_FLAG_C2_DIAG_GAIN = 1 << 3
 
 
-def _wire_codec_to_tile_enum(codec: str) -> int:
-    if codec == "had_int8":
+def _wire_codec_to_tile_enum(codec: str | int) -> int:
+    if isinstance(codec, int) and not isinstance(codec, bool):
+        return int(codec)
+    norm = _normalize_wire_codec(str(codec))
+    if norm == "had_int8":
         return SM120_TILE_CODEC_HAD8
-    if codec == "had_int6_pk":
+    if norm == "had_int6_pk":
         return SM120_TILE_CODEC_HAD6_PK
     return SM120_TILE_CODEC_BF16
 
@@ -3530,6 +3544,172 @@ def _check_cuda_rc(rc: int, name: str) -> None:
         raise RuntimeError(f"{name} failed with cudaError={int(rc)}")
 
 
+def launch_sm120_tile_publish(
+    src: torch.Tensor,
+    peer_dst: torch.Tensor,
+    *,
+    local_dst: torch.Tensor | None = None,
+    wire_codec: str | int = "bf16",
+    index_mode: int = SM120_TILE_IDX_CONTIG,
+    row_indices: torch.Tensor | None = None,
+    dev_row_count: torch.Tensor | None = None,
+    peer_count_dst: torch.Tensor | None = None,
+    src_row_limit: int | None = None,
+    aux_src: torch.Tensor | None = None,
+    aux_local_dst: torch.Tensor | None = None,
+    aux_peer_dst: torch.Tensor | None = None,
+    vc_id: int = 0,
+    skip_fwht: bool = False,
+    c2_diag_gain: bool = False,
+    flags: int = 0,
+    dev_seq: torch.Tensor | None = None,
+    dev_done: torch.Tensor | None = None,
+    peer_flag: torch.Tensor | None = None,
+    stream: torch.cuda.Stream | None = None,
+    lib_path: str | Path | None = None,
+) -> None:
+    """Launch ``sm120_tile_publish`` for BF16/HAD8/HAD6_PK with optional FP32 aux."""
+    lib = load_sm120_ep_ipc_lib(lib_path)
+    num_rows = int(src.shape[0])
+    row_elems = int(src.shape[-1]) if src.ndim >= 2 else int(src.numel() // max(1, num_rows))
+    eff_flags = int(flags)
+    if c2_diag_gain:
+        eff_flags |= SM120_TILE_FLAG_C2_DIAG_GAIN
+    if skip_fwht and not (eff_flags & SM120_TILE_FLAG_C2_DIAG_GAIN):
+        eff_flags |= SM120_TILE_FLAG_SKIP_FWHT
+    elif eff_flags & SM120_TILE_FLAG_C2_DIAG_GAIN:
+        eff_flags &= ~SM120_TILE_FLAG_SKIP_FWHT
+
+    pub = Sm120TilePublishDesc()
+    pub.src = ctypes.c_void_p(int(src.data_ptr()))
+    pub.local_dst = ctypes.c_void_p(int(local_dst.data_ptr())) if local_dst is not None else ctypes.c_void_p(0)
+    pub.peer_dst = ctypes.c_void_p(int(peer_dst.data_ptr()))
+    pub.num_rows = num_rows
+    pub.row_elems = row_elems
+    pub.wire_codec = _wire_codec_to_tile_enum(wire_codec)
+    pub.index_mode = int(index_mode)
+    if row_indices is not None:
+        pub.row_indices = ctypes.c_void_p(int(row_indices.data_ptr()))
+    if dev_row_count is not None:
+        pub.dev_row_count = ctypes.c_void_p(int(dev_row_count.data_ptr()))
+    if peer_count_dst is not None:
+        pub.peer_count_dst = ctypes.c_void_p(int(peer_count_dst.data_ptr()))
+    pub.src_row_limit = num_rows if src_row_limit is None else int(src_row_limit)
+    if aux_src is not None:
+        pub.num_aux = 1
+        pub.aux_src[0] = ctypes.c_void_p(int(aux_src.data_ptr()))
+        if aux_local_dst is not None:
+            pub.aux_local_dst[0] = ctypes.c_void_p(int(aux_local_dst.data_ptr()))
+        if aux_peer_dst is not None:
+            pub.aux_peer_dst[0] = ctypes.c_void_p(int(aux_peer_dst.data_ptr()))
+        pub.aux_row_bytes[0] = (
+            int(aux_src.numel() // max(1, num_rows)) * aux_src.element_size()
+            if int(index_mode) == SM120_TILE_IDX_GATHER
+            else int(aux_src.numel()) * aux_src.element_size()
+        )
+    pub.vc_id = int(vc_id)
+    pub.flags = eff_flags
+    if dev_seq is not None:
+        pub.dev_seq = ctypes.c_void_p(int(dev_seq.data_ptr()))
+    if dev_done is not None:
+        pub.dev_done = ctypes.c_void_p(int(dev_done.data_ptr()))
+    if peer_flag is not None:
+        pub.peer_flag = ctypes.c_void_p(int(peer_flag.data_ptr()))
+    st_ptr = ctypes.c_void_p(
+        int(stream.cuda_stream if stream is not None else torch.cuda.current_stream(src.device).cuda_stream)
+    )
+    _check_cuda_rc(lib.sm120_tile_publish(ctypes.byref(pub), st_ptr), "sm120_tile_publish")
+
+
+def launch_sm120_tile_await_fold(
+    out: torch.Tensor,
+    peer_src: torch.Tensor,
+    *,
+    local_src: torch.Tensor | None = None,
+    local_aux: torch.Tensor | None = None,
+    peer_aux: torch.Tensor | None = None,
+    out_aux: torch.Tensor | None = None,
+    row_indices: torch.Tensor | None = None,
+    num_rows: int | None = None,
+    row_elems: int | None = None,
+    wire_codec: str | int = "bf16",
+    index_mode: int = SM120_TILE_IDX_CONTIG,
+    monoid_op: int = SM120_TILE_MONOID_C0_ADD,
+    lse_base_e: bool = False,
+    skip_fwht: bool = False,
+    c2_local_left: bool = False,
+    c2_diag_gain: bool = False,
+    flags: int = 0,
+    vc_id: int = 0,
+    local_flag: torch.Tensor | None = None,
+    dev_seq: torch.Tensor | None = None,
+    stream: torch.cuda.Stream | None = None,
+    lib_path: str | Path | None = None,
+) -> None:
+    """Launch ``sm120_tile_await_fold`` for all 8 monoid ops & ordered/diag C2 flags.
+
+    Monoid ops & FP32 aux layouts (lockstep with Metal 4 ``rdma/mesh-tile-transfer.h``):
+      - ``0 OVERWRITE``, ``1 C0_ADD``, ``4 C0_MAX``, ``5 C0_MIN``: no aux required
+      - ``2 C1_ONLINE_SOFTMAX``: ``aux[row]`` (LSE in log2 or ln via ``lse_base_e``)
+      - ``3 C2_AFFINE_SCAN``: scalar ``aux[row]`` or diagonal ``aux[row, col]``
+        (``c2_diag_gain=True``; enforces ``skip_fwht=False``). ``c2_local_left=False`` computes
+        ``peer (+) local = (a_p*a_l, a_p*b_l + b_p)``; ``True`` computes
+        ``local (+) peer = (a_l*a_p, a_l*b_p + b_l)``.
+      - ``6 C1_WELFORD``: ``aux[row, 3] = [count, mean, m2]`` (Chan parallel combine);
+        payload merges via ``(n_a/n)*local + (n_b/n)*peer`` when ``local_src`` is provided.
+      - ``7 C1_ONLINE_LSE``: ``aux[row]`` merged via ``max(la,lb) + log(1 + exp(-|la-lb|))``
+        (ln or log2 via ``lse_base_e``); payload selects argmax side if ``local_src`` is provided.
+    """
+    lib = load_sm120_ep_ipc_lib(lib_path)
+    ref = local_src if local_src is not None else out
+    eff_rows = int(ref.shape[0]) if num_rows is None else int(num_rows)
+    eff_cols = (
+        int(ref.shape[-1]) if ref.ndim >= 2 else int(ref.numel() // max(1, eff_rows))
+    ) if row_elems is None else int(row_elems)
+    eff_flags = int(flags)
+    if lse_base_e:
+        eff_flags |= SM120_TILE_FLAG_LSE_BASE_E
+    if skip_fwht:
+        eff_flags |= SM120_TILE_FLAG_SKIP_FWHT
+    if c2_local_left:
+        eff_flags |= SM120_TILE_FLAG_C2_LOCAL_LEFT
+    if c2_diag_gain:
+        eff_flags |= SM120_TILE_FLAG_C2_DIAG_GAIN
+    if (eff_flags & SM120_TILE_FLAG_C2_DIAG_GAIN) or int(monoid_op) in (
+        SM120_TILE_MONOID_C0_MAX,
+        SM120_TILE_MONOID_C0_MIN,
+    ):
+        eff_flags &= ~SM120_TILE_FLAG_SKIP_FWHT
+
+    fold = Sm120TileAwaitFoldDesc()
+    fold.out = ctypes.c_void_p(int(out.data_ptr()))
+    fold.local_src = ctypes.c_void_p(int(local_src.data_ptr())) if local_src is not None else ctypes.c_void_p(0)
+    fold.peer_src = ctypes.c_void_p(int(peer_src.data_ptr()))
+    if local_aux is not None:
+        fold.local_aux = ctypes.c_void_p(int(local_aux.data_ptr()))
+    if peer_aux is not None:
+        fold.peer_aux = ctypes.c_void_p(int(peer_aux.data_ptr()))
+    if out_aux is not None:
+        fold.out_aux = ctypes.c_void_p(int(out_aux.data_ptr()))
+    if row_indices is not None:
+        fold.row_indices = ctypes.c_void_p(int(row_indices.data_ptr()))
+    fold.num_rows = eff_rows
+    fold.row_elems = eff_cols
+    fold.wire_codec = _wire_codec_to_tile_enum(wire_codec)
+    fold.index_mode = int(index_mode)
+    fold.monoid_op = int(monoid_op)
+    fold.flags = eff_flags
+    fold.vc_id = int(vc_id)
+    if local_flag is not None:
+        fold.local_flag = ctypes.c_void_p(int(local_flag.data_ptr()))
+    if dev_seq is not None:
+        fold.dev_seq = ctypes.c_void_p(int(dev_seq.data_ptr()))
+    st_ptr = ctypes.c_void_p(
+        int(stream.cuda_stream if stream is not None else torch.cuda.current_stream(out.device).cuda_stream)
+    )
+    _check_cuda_rc(lib.sm120_tile_await_fold(ctypes.byref(fold), st_ptr), "sm120_tile_await_fold")
+
+
 def launch_sm120_fwht64_antithetic_pack(
     src: torch.Tensor,
     dst: torch.Tensor,
@@ -3741,6 +3921,7 @@ class Sm120NicRailTransport:
         wire_codec: str = "had_int6_pk",
         local_aux: torch.Tensor | None = None,
         skip_fwht: bool = False,
+        c2_diag_gain: bool = False,
         stream: torch.cuda.Stream | None = None,
     ) -> int:
         """Async non-blocking publish of ``local_src`` (+ optional FP32 aux) onto NIC rail(s)."""
@@ -3773,7 +3954,10 @@ class Sm120NicRailTransport:
             pub.aux_peer_dst[0] = ctypes.c_void_p(int(ptrs.tx_buf) + aux_off)
             pub.aux_row_bytes[0] = aux_bytes
         pub.vc_id = int(vc_id)
-        pub.flags = 2 if skip_fwht else 0
+        pub_flags = (SM120_TILE_FLAG_C2_DIAG_GAIN if c2_diag_gain else 0)
+        if skip_fwht and not c2_diag_gain:
+            pub_flags |= SM120_TILE_FLAG_SKIP_FWHT
+        pub.flags = pub_flags
         pub.dev_seq = ctypes.c_void_p(int(ptrs.tx_seq_dev))
         pub.dev_done = ctypes.c_void_p(int(ptrs.tx_done_dev))
         pub.peer_flag = ctypes.c_void_p(int(ptrs.tx_doorbell_base))
@@ -3795,6 +3979,8 @@ class Sm120NicRailTransport:
         out_aux: torch.Tensor | None = None,
         flags: int = 1,
         skip_fwht: bool = False,
+        c2_local_left: bool = False,
+        c2_diag_gain: bool = False,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Await peer NIC arrival on ``vc_id`` and fold into ``out`` (+ optional ``out_aux``)."""
@@ -3808,6 +3994,16 @@ class Sm120NicRailTransport:
         main_wire = num_rows * _wire_row_bytes(row_elems, wire_codec)
         aux_off = _align_up(main_wire, 16)
         aux_bytes = int(local_aux.numel() * local_aux.element_size()) if local_aux is not None else 0
+
+        eff_flags = int(flags)
+        if skip_fwht:
+            eff_flags |= SM120_TILE_FLAG_SKIP_FWHT
+        if c2_local_left:
+            eff_flags |= SM120_TILE_FLAG_C2_LOCAL_LEFT
+        if c2_diag_gain:
+            eff_flags |= SM120_TILE_FLAG_C2_DIAG_GAIN
+        if eff_flags & SM120_TILE_FLAG_C2_DIAG_GAIN:
+            eff_flags &= ~SM120_TILE_FLAG_SKIP_FWHT
 
         fold = Sm120TileAwaitFoldDesc()
         fold.out = ctypes.c_void_p(int(out.data_ptr()))
@@ -3823,7 +4019,7 @@ class Sm120NicRailTransport:
         fold.wire_codec = codec_id
         fold.index_mode = SM120_TILE_IDX_CONTIG
         fold.monoid_op = int(monoid_op)
-        fold.flags = int(flags) | (2 if skip_fwht else 0)
+        fold.flags = eff_flags
         fold.vc_id = int(vc_id)
         fold.local_flag = ctypes.c_void_p(int(ptrs.rx_doorbell_base))
         fold.dev_seq = ctypes.c_void_p(int(ptrs.rx_seq_dev))
@@ -3844,6 +4040,8 @@ class Sm120NicRailTransport:
         out_aux: torch.Tensor | None = None,
         flags: int = 1,
         skip_fwht: bool = False,
+        c2_local_left: bool = False,
+        c2_diag_gain: bool = False,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Publish ``local_src`` (+ optional FP32 aux) across NIC rail(s) and fold peer into ``out``."""
@@ -3853,6 +4051,7 @@ class Sm120NicRailTransport:
             wire_codec=wire_codec,
             local_aux=local_aux,
             skip_fwht=skip_fwht,
+            c2_diag_gain=c2_diag_gain,
             stream=stream,
         )
         self.await_fold(
@@ -3865,6 +4064,8 @@ class Sm120NicRailTransport:
             out_aux=out_aux,
             flags=flags,
             skip_fwht=skip_fwht,
+            c2_local_left=c2_local_left,
+            c2_diag_gain=c2_diag_gain,
             stream=stream,
         )
 
@@ -3880,6 +4081,25 @@ __all__ = [
     "DEFAULT_NVFP4_DISPATCH_MIN_M_POST",
     "EpIpcPlanError",
     "MeshIpcP2pEpAll2AllManager",
+    "SM120_TILE_CODEC_BF16",
+    "SM120_TILE_CODEC_HAD6_PK",
+    "SM120_TILE_CODEC_HAD8",
+    "SM120_TILE_CODEC_RAW_U8",
+    "SM120_TILE_FLAG_C2_DIAG_GAIN",
+    "SM120_TILE_FLAG_C2_LOCAL_LEFT",
+    "SM120_TILE_FLAG_LSE_BASE_E",
+    "SM120_TILE_FLAG_SKIP_FWHT",
+    "SM120_TILE_IDX_CONTIG",
+    "SM120_TILE_IDX_GATHER",
+    "SM120_TILE_IDX_SCATTER",
+    "SM120_TILE_MONOID_C0_ADD",
+    "SM120_TILE_MONOID_C0_MAX",
+    "SM120_TILE_MONOID_C0_MIN",
+    "SM120_TILE_MONOID_C1_ONLINE_LSE",
+    "SM120_TILE_MONOID_C1_ONLINE_SOFTMAX",
+    "SM120_TILE_MONOID_C1_WELFORD",
+    "SM120_TILE_MONOID_C2_AFFINE_SCAN",
+    "SM120_TILE_MONOID_OVERWRITE",
     "Sm120NicRailTransport",
     "Sm120NicRailVcPtrs",
     "Sm120TileAwaitFoldDesc",
@@ -3897,5 +4117,7 @@ __all__ = [
     "launch_sm120_recurrent_carry_step",
     "launch_sm120_router_subspace_encode",
     "launch_sm120_sel2_had_encode",
+    "launch_sm120_tile_await_fold",
+    "launch_sm120_tile_publish",
     "load_sm120_ep_ipc_lib",
 ]

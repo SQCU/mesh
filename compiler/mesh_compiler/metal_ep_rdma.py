@@ -3033,8 +3033,178 @@ class MgTileAwaitFoldDesc(ctypes.Structure):
 
 MG_TILE_CODEC_BF16, MG_TILE_CODEC_HAD8, MG_TILE_CODEC_HAD6_PK = 1, 2, 3
 MG_TILE_IDX_CONTIG, MG_TILE_IDX_GATHER, MG_TILE_IDX_SCATTER = 0, 1, 2
-MG_TILE_MONOID_OVERWRITE, MG_TILE_MONOID_C0_ADD, MG_TILE_MONOID_C1_ONLINE_SOFTMAX, MG_TILE_MONOID_C2_AFFINE_SCAN = 0, 1, 2, 3
-MG_TILE_FLAG_LSE_BASE_E, MG_TILE_FLAG_SKIP_FWHT = 1, 2
+MG_TILE_MONOID_OVERWRITE = 0
+MG_TILE_MONOID_C0_ADD = 1
+MG_TILE_MONOID_C1_ONLINE_SOFTMAX = 2
+MG_TILE_MONOID_C2_AFFINE_SCAN = 3
+MG_TILE_MONOID_C0_MAX = 4
+MG_TILE_MONOID_C0_MIN = 5
+MG_TILE_MONOID_C1_WELFORD = 6
+MG_TILE_MONOID_C1_ONLINE_LSE = 7
+
+MG_TILE_FLAG_LSE_BASE_E = 1 << 0
+MG_TILE_FLAG_SKIP_FWHT = 1 << 1
+MG_TILE_FLAG_C2_LOCAL_LEFT = 1 << 2
+MG_TILE_FLAG_C2_DIAG_GAIN = 1 << 3
+MG_TILE_FLAG_AUX_WELFORD3 = 1 << 4
+MG_TILE_FLAG_SPIN_WAIT = 1 << 16
+
+_METAL_TILE_CODEC_MAP: dict[str | int, int] = {
+    "bf16": MG_TILE_CODEC_BF16,
+    "had_int8": MG_TILE_CODEC_HAD8,
+    "had_int8_wire_v1": MG_TILE_CODEC_HAD8,
+    "had_int6_pk": MG_TILE_CODEC_HAD6_PK,
+    "had_int6_wire_v1": MG_TILE_CODEC_HAD6_PK,
+    MG_TILE_CODEC_BF16: MG_TILE_CODEC_BF16,
+    MG_TILE_CODEC_HAD8: MG_TILE_CODEC_HAD8,
+    MG_TILE_CODEC_HAD6_PK: MG_TILE_CODEC_HAD6_PK,
+}
+
+
+def _resolve_metal_tile_codec(wire_codec: str | int) -> int:
+    if wire_codec not in _METAL_TILE_CODEC_MAP:
+        raise MetalEpRdmaPlanError(f"Unsupported Metal tile wire_codec={wire_codec!r}")
+    return _METAL_TILE_CODEC_MAP[wire_codec]
+
+
+def metal_tile_wire_bytes(num_rows: int, row_elems: int, wire_codec: str | int) -> int:
+    """Return encoded wire buffer byte size for Metal tile publish/fold."""
+    codec_id = _resolve_metal_tile_codec(wire_codec)
+    if codec_id == MG_TILE_CODEC_BF16:
+        return int(num_rows) * int(row_elems) * 2
+    n_blks = int(num_rows) * ((int(row_elems) + 63) // 64)
+    return n_blks * (68 if codec_id == MG_TILE_CODEC_HAD8 else 52)
+
+
+def make_metal_tile_publish_desc(
+    src: torch.Tensor,
+    peer_wire: torch.Tensor,
+    *,
+    wire_codec: str | int = MG_TILE_CODEC_BF16,
+    index_mode: int = MG_TILE_IDX_CONTIG,
+    aux_src: torch.Tensor | None = None,
+    aux_peer: torch.Tensor | None = None,
+    row_indices: torch.Tensor | None = None,
+    num_rows: int | None = None,
+    vc_id: int = 0,
+    ring_slot: int = 0,
+    seq_val: int = 1,
+    skip_fwht: bool = False,
+    c2_diag_gain: bool = False,
+    welford_aux: bool = False,
+    flags: int = 0,
+) -> MgTilePublishDesc:
+    """Build an ``MgTilePublishDesc`` for ``MetalTileTransferRuntime.run_batch``.
+
+    Aux FP32 layouts (lockstep with SM120 CUDA):
+      - Scalar C1/C2: ``[num_rows]`` (1 float/row)
+      - ``C1_WELFORD``: ``[num_rows, 3]`` (3 floats/row: ``[count, mean, m2]``; pass ``welford_aux=True``)
+      - ``C2_AFFINE_SCAN`` with ``c2_diag_gain=True``: ``[num_rows, row_elems]`` (forces ``skip_fwht=False``)
+    """
+    eff_rows = int(src.shape[0]) if num_rows is None else int(num_rows)
+    row_elems = int(src.shape[-1]) if src.ndim >= 2 else int(src.numel() // max(1, eff_rows))
+    eff_flags = int(flags)
+    if c2_diag_gain:
+        eff_flags |= MG_TILE_FLAG_C2_DIAG_GAIN
+    if welford_aux:
+        eff_flags |= MG_TILE_FLAG_AUX_WELFORD3
+    if skip_fwht and not (eff_flags & MG_TILE_FLAG_C2_DIAG_GAIN):
+        eff_flags |= MG_TILE_FLAG_SKIP_FWHT
+    elif eff_flags & MG_TILE_FLAG_C2_DIAG_GAIN:
+        eff_flags &= ~MG_TILE_FLAG_SKIP_FWHT
+
+    return MgTilePublishDesc(
+        src=ctypes.c_void_p(int(src.data_ptr())),
+        peer_wire=ctypes.c_void_p(int(peer_wire.data_ptr())),
+        aux_src=ctypes.c_void_p(int(aux_src.data_ptr())) if aux_src is not None else ctypes.c_void_p(0),
+        aux_peer=ctypes.c_void_p(int(aux_peer.data_ptr())) if aux_peer is not None else ctypes.c_void_p(0),
+        row_indices=ctypes.c_void_p(int(row_indices.data_ptr())) if row_indices is not None else ctypes.c_void_p(0),
+        num_rows=eff_rows,
+        row_elems=row_elems,
+        wire_codec=_resolve_metal_tile_codec(wire_codec),
+        index_mode=int(index_mode),
+        vc_id=int(vc_id),
+        ring_slot=int(ring_slot),
+        seq_val=int(seq_val),
+        flags=eff_flags,
+    )
+
+
+def make_metal_tile_await_fold_desc(
+    out: torch.Tensor,
+    peer_wire: torch.Tensor,
+    *,
+    local_src: torch.Tensor | None = None,
+    local_aux: torch.Tensor | None = None,
+    peer_aux: torch.Tensor | None = None,
+    out_aux: torch.Tensor | None = None,
+    row_indices: torch.Tensor | None = None,
+    num_rows: int | None = None,
+    row_elems: int | None = None,
+    wire_codec: str | int = MG_TILE_CODEC_BF16,
+    index_mode: int = MG_TILE_IDX_CONTIG,
+    monoid_op: int = MG_TILE_MONOID_C0_ADD,
+    vc_id: int = 0,
+    ring_slot: int = 0,
+    seq_val: int = 1,
+    lse_base_e: bool = False,
+    skip_fwht: bool = False,
+    c2_local_left: bool = False,
+    c2_diag_gain: bool = False,
+    flags: int = 0,
+) -> MgTileAwaitFoldDesc:
+    """Build an ``MgTileAwaitFoldDesc`` supporting all 8 monoid ops & ordered/diag C2 flags.
+
+    Monoid ops & aux layouts (lockstep with SM120 CUDA):
+      - ``0 OVERWRITE``, ``1 C0_ADD``, ``4 C0_MAX``, ``5 C0_MIN``: no aux required
+      - ``2 C1_ONLINE_SOFTMAX``: FP32 ``aux[row]`` (LSE in log2 or ln via ``lse_base_e``)
+      - ``3 C2_AFFINE_SCAN``: FP32 scalar ``aux[row]`` or diagonal ``aux[row, col]``
+        (``c2_diag_gain=True``; forces ``skip_fwht=False``). ``c2_local_left=False`` computes
+        ``peer (+) local = (a_p*a_l, a_p*b_l + b_p)``; ``True`` computes
+        ``local (+) peer = (a_l*a_p, a_l*b_p + b_l)``.
+      - ``6 C1_WELFORD``: FP32 ``aux[row, 3] = [count, mean, m2]`` (Chan parallel combine);
+        payload merges via ``(n_a/n)*local + (n_b/n)*peer`` when ``local_src`` is provided.
+      - ``7 C1_ONLINE_LSE``: FP32 ``aux[row]`` merged via ``max(la,lb) + log(1 + exp(-|la-lb|))``
+        (natural-log or log2 via ``lse_base_e``); payload selects argmax side if ``local_src`` is provided.
+    """
+    ref = local_src if local_src is not None else out
+    eff_rows = int(ref.shape[0]) if num_rows is None else int(num_rows)
+    eff_cols = (
+        int(ref.shape[-1]) if ref.ndim >= 2 else int(ref.numel() // max(1, eff_rows))
+    ) if row_elems is None else int(row_elems)
+    eff_flags = int(flags)
+    if lse_base_e:
+        eff_flags |= MG_TILE_FLAG_LSE_BASE_E
+    if skip_fwht:
+        eff_flags |= MG_TILE_FLAG_SKIP_FWHT
+    if c2_local_left:
+        eff_flags |= MG_TILE_FLAG_C2_LOCAL_LEFT
+    if c2_diag_gain:
+        eff_flags |= MG_TILE_FLAG_C2_DIAG_GAIN
+    if (eff_flags & MG_TILE_FLAG_C2_DIAG_GAIN) or int(monoid_op) in (
+        MG_TILE_MONOID_C0_MAX,
+        MG_TILE_MONOID_C0_MIN,
+    ):
+        eff_flags &= ~MG_TILE_FLAG_SKIP_FWHT
+
+    return MgTileAwaitFoldDesc(
+        out=ctypes.c_void_p(int(out.data_ptr())),
+        local_src=ctypes.c_void_p(int(local_src.data_ptr())) if local_src is not None else ctypes.c_void_p(0),
+        peer_wire=ctypes.c_void_p(int(peer_wire.data_ptr())),
+        local_aux=ctypes.c_void_p(int(local_aux.data_ptr())) if local_aux is not None else ctypes.c_void_p(0),
+        peer_aux=ctypes.c_void_p(int(peer_aux.data_ptr())) if peer_aux is not None else ctypes.c_void_p(0),
+        out_aux=ctypes.c_void_p(int(out_aux.data_ptr())) if out_aux is not None else ctypes.c_void_p(0),
+        row_indices=ctypes.c_void_p(int(row_indices.data_ptr())) if row_indices is not None else ctypes.c_void_p(0),
+        num_rows=eff_rows,
+        row_elems=eff_cols,
+        wire_codec=_resolve_metal_tile_codec(wire_codec),
+        index_mode=int(index_mode),
+        monoid_op=int(monoid_op),
+        vc_id=int(vc_id),
+        ring_slot=int(ring_slot),
+        seq_val=int(seq_val),
+        flags=eff_flags,
+    )
 
 
 def load_metal_tile_transfer_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:
@@ -3098,6 +3268,72 @@ class MetalTileTransferRuntime:
         if rc != 0:
             raise MetalEpRdmaPlanError(f"mg_tile_run_batch failed with rc={rc}")
         return float(us.value)
+
+    def publish_and_fold(
+        self,
+        peer_src: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        local_src: torch.Tensor | None = None,
+        local_aux: torch.Tensor | None = None,
+        peer_aux_src: torch.Tensor | None = None,
+        out_aux: torch.Tensor | None = None,
+        wire_codec: str | int = MG_TILE_CODEC_BF16,
+        monoid_op: int = MG_TILE_MONOID_C0_ADD,
+        lse_base_e: bool = False,
+        skip_fwht: bool = False,
+        c2_local_left: bool = False,
+        c2_diag_gain: bool = False,
+        vc_id: int = 0,
+        ring_slot: int = 0,
+        seq_val: int = 1,
+    ) -> float:
+        """Convenience single-batch publish(peer_src) -> await_fold(local, peer) on CPU/unified tensors."""
+        peer_src_c = peer_src.to(torch.bfloat16).contiguous()
+        num_rows = int(peer_src_c.shape[0])
+        row_elems = int(peer_src_c.shape[-1])
+        wire_buf = torch.empty(
+            (metal_tile_wire_bytes(num_rows, row_elems, wire_codec),),
+            dtype=torch.uint8,
+        )
+        peer_aux_wire = (
+            torch.empty_like(peer_aux_src.contiguous())
+            if peer_aux_src is not None
+            else None
+        )
+        pub = make_metal_tile_publish_desc(
+            peer_src_c,
+            wire_buf,
+            wire_codec=wire_codec,
+            aux_src=peer_aux_src.contiguous() if peer_aux_src is not None else None,
+            aux_peer=peer_aux_wire,
+            vc_id=vc_id,
+            ring_slot=ring_slot,
+            seq_val=seq_val,
+            skip_fwht=skip_fwht,
+            c2_diag_gain=c2_diag_gain,
+            welford_aux=(int(monoid_op) == MG_TILE_MONOID_C1_WELFORD),
+        )
+        fold = make_metal_tile_await_fold_desc(
+            out,
+            wire_buf,
+            local_src=local_src.contiguous() if local_src is not None else None,
+            local_aux=local_aux.contiguous() if local_aux is not None else None,
+            peer_aux=peer_aux_wire,
+            out_aux=out_aux,
+            num_rows=num_rows,
+            row_elems=row_elems,
+            wire_codec=wire_codec,
+            monoid_op=monoid_op,
+            vc_id=vc_id,
+            ring_slot=ring_slot,
+            seq_val=seq_val,
+            lse_base_e=lse_base_e,
+            skip_fwht=skip_fwht,
+            c2_local_left=c2_local_left,
+            c2_diag_gain=c2_diag_gain,
+        )
+        return self.run_batch([pub], [fold])
 
     def destroy(self) -> None:
         if getattr(self, "_ctx", None):
@@ -3167,11 +3403,21 @@ __all__ = [
     "MG_TILE_CODEC_BF16",
     "MG_TILE_CODEC_HAD6_PK",
     "MG_TILE_CODEC_HAD8",
+    "MG_TILE_FLAG_AUX_WELFORD3",
+    "MG_TILE_FLAG_C2_DIAG_GAIN",
+    "MG_TILE_FLAG_C2_LOCAL_LEFT",
+    "MG_TILE_FLAG_LSE_BASE_E",
+    "MG_TILE_FLAG_SKIP_FWHT",
+    "MG_TILE_FLAG_SPIN_WAIT",
     "MG_TILE_IDX_CONTIG",
     "MG_TILE_IDX_GATHER",
     "MG_TILE_IDX_SCATTER",
     "MG_TILE_MONOID_C0_ADD",
+    "MG_TILE_MONOID_C0_MAX",
+    "MG_TILE_MONOID_C0_MIN",
+    "MG_TILE_MONOID_C1_ONLINE_LSE",
     "MG_TILE_MONOID_C1_ONLINE_SOFTMAX",
+    "MG_TILE_MONOID_C1_WELFORD",
     "MG_TILE_MONOID_C2_AFFINE_SCAN",
     "MG_TILE_MONOID_OVERWRITE",
     "MG_WIRE_NVFP4_PK",
@@ -3210,6 +3456,9 @@ __all__ = [
     "get_metal_wire_codec_spec",
     "load_metal_graph_lib",
     "load_metal_tile_transfer_lib",
+    "make_metal_tile_await_fold_desc",
+    "make_metal_tile_publish_desc",
+    "metal_tile_wire_bytes",
     "schedule_metal_fabric_transfers",
     "schedule_metal_tile_transfers",
     "verify_metal_bundle_attestation",

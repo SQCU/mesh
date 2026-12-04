@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Unified 2-Primitive Metal 4 Tile-Transfer Engine (Apple M5 Max / Ultra).
 // Single-command-buffer concurrent multi-VC dispatch for:
-//   {BF16, HAD8, HAD6_PK} x {CONTIG, GATHER, SCATTER} x {OVERWRITE, C0_ADD, C1_ONLINE_SOFTMAX, C2_AFFINE_SCAN}
+//   {BF16, HAD8, HAD6_PK} x {CONTIG, GATHER, SCATTER} x
+//   {OVERWRITE, C0_ADD, C1_ONLINE_SOFTMAX, C2_AFFINE_SCAN, C0_MAX, C0_MIN, C1_WELFORD, C1_ONLINE_LSE}
 //
 // Build:
 //   clang++ -O3 -std=c++20 -fobjc-arc -shared -fPIC mesh-tile-transfer.mm \
@@ -10,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "mesh-fwht-traits.h"
 #include "mesh-tile-transfer.h"
 
 #include <atomic>
@@ -20,9 +22,6 @@
 namespace {
 
 static const char* kTileTransferMsl = R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-
 constant uint CODEC_BF16    = 1u;
 constant uint CODEC_HAD8    = 2u;
 constant uint CODEC_HAD6_PK = 3u;
@@ -35,6 +34,16 @@ constant uint MONOID_OVERWRITE         = 0u;
 constant uint MONOID_C0_ADD            = 1u;
 constant uint MONOID_C1_ONLINE_SOFTMAX = 2u;
 constant uint MONOID_C2_AFFINE_SCAN    = 3u;
+constant uint MONOID_C0_MAX            = 4u;
+constant uint MONOID_C0_MIN            = 5u;
+constant uint MONOID_C1_WELFORD        = 6u;
+constant uint MONOID_C1_ONLINE_LSE     = 7u;
+
+constant uint FLAG_LSE_BASE_E    = 1u << 0;
+constant uint FLAG_SKIP_FWHT     = 1u << 1;
+constant uint FLAG_C2_LOCAL_LEFT = 1u << 2;
+constant uint FLAG_C2_DIAG_GAIN  = 1u << 3;
+constant uint FLAG_SPIN_WAIT     = 1u << 16;
 
 struct PublishParams {
     uint num_rows;
@@ -42,6 +51,7 @@ struct PublishParams {
     uint wire_codec;
     uint index_mode;
     uint has_aux;
+    uint aux_elems_per_row;
     uint vc_slot_idx;
     uint seq_val;
     uint flags;
@@ -54,27 +64,13 @@ struct FoldParams {
     uint index_mode;
     uint monoid_op;
     uint has_local;
-    uint has_aux;
+    uint has_local_aux;
+    uint has_peer_aux;
     uint has_out_aux;
     uint vc_slot_idx;
     uint seq_val;
     uint flags;
 };
-
-inline void fwht64_simd_pair(thread float& a, thread float& b, uint lane) {
-    float s = a + b;
-    float d = a - b;
-    a = s; b = d;
-    for (uint off = 1u; off < 32u; off <<= 1u) {
-        float oa = simd_shuffle_xor(a, ushort(off));
-        float ob = simd_shuffle_xor(b, ushort(off));
-        bool hi = (lane & off) != 0u;
-        a = hi ? (oa - a) : (a + oa);
-        b = hi ? (ob - b) : (b + ob);
-    }
-    a *= 0.125f;
-    b *= 0.125f;
-}
 
 inline void cp_softmax_weights(float la_in, float lb_in, uint base_e,
                                thread float& wa, thread float& wb, thread float& mlse) {
@@ -97,6 +93,55 @@ inline void cp_softmax_weights(float la_in, float lb_in, uint base_e,
     mlse = base_e ? lse_e : (lse_e * kLog2E);
 }
 
+inline void online_lse_combine(float la_in, float lb_in, uint base_e,
+                               thread float& mlse, thread bool& pick_peer) {
+    bool va = isfinite(la_in);
+    bool vb = isfinite(lb_in);
+    if (!va && !vb) { mlse = -INFINITY; pick_peer = false; return; }
+    if (va && !vb)  { mlse = la_in; pick_peer = false; return; }
+    if (!va && vb)  { mlse = lb_in; pick_peer = true; return; }
+    constexpr float kLn2 = 0.6931471805599453f;
+    constexpr float kLog2E = 1.4426950408889634f;
+    float la = base_e ? la_in : (la_in * kLn2);
+    float lb = base_e ? lb_in : (lb_in * kLn2);
+    float m = max(la, lb);
+    float diff = fabs(la - lb);
+    float t = exp(-diff);
+    float log1p_t = (t < 1e-4f) ? (t * (1.0f - 0.5f * t)) : log(1.0f + t);
+    float lse_e = m + log1p_t;
+    mlse = base_e ? lse_e : (lse_e * kLog2E);
+    pick_peer = (lb > la);
+}
+
+inline void welford_chan_combine(float na, float ma, float m2a,
+                                 float nb, float mb, float m2b,
+                                 thread float& n_out, thread float& m_out, thread float& m2_out,
+                                 thread float& wa_out, thread float& wb_out) {
+    float n = na + nb;
+    if (n <= 0.0f) {
+        n_out = 0.0f; m_out = 0.0f; m2_out = 0.0f;
+        wa_out = 0.0f; wb_out = 0.0f;
+        return;
+    }
+    if (na <= 0.0f) {
+        n_out = nb; m_out = mb; m2_out = m2b;
+        wa_out = 0.0f; wb_out = 1.0f;
+        return;
+    }
+    if (nb <= 0.0f) {
+        n_out = na; m_out = ma; m2_out = m2a;
+        wa_out = 1.0f; wb_out = 0.0f;
+        return;
+    }
+    float inv_n = 1.0f / n;
+    float delta = mb - ma;
+    n_out = n;
+    m_out = ma + delta * (nb * inv_n);
+    m2_out = m2a + m2b + (delta * delta) * ((na * inv_n) * nb);
+    wa_out = na * inv_n;
+    wb_out = nb * inv_n;
+}
+
 // Kernel 1: Orthogonal Tile Publish (1 simdgroup = 32 lanes per 64-element FWHT block)
 kernel void mg_tile_publish(
     device const bfloat* src       [[buffer(0)]],
@@ -116,8 +161,25 @@ kernel void mg_tile_publish(
     uint src_row = (p.index_mode == IDX_GATHER) ? uint(row_idx[row]) : row;
     uint col0 = blk_in_row * 64u + lane * 2u;
 
-    if (p.has_aux != 0u && blk_in_row == 0u && lane == 0u) {
-        aux_peer[row] = aux_src[src_row];
+    if (p.has_aux != 0u) {
+        if (p.aux_elems_per_row == 1u) {
+            if (blk_in_row == 0u && lane == 0u) {
+                aux_peer[row] = aux_src[src_row];
+            }
+        } else if (p.aux_elems_per_row == 3u) {
+            if (blk_in_row == 0u && lane < 3u) {
+                aux_peer[ulong(row) * 3ul + lane] = aux_src[ulong(src_row) * 3ul + lane];
+            }
+        } else {
+            if (col0 < p.row_elems) {
+                aux_peer[ulong(row) * p.row_elems + col0] =
+                    aux_src[ulong(src_row) * p.row_elems + col0];
+            }
+            if (col0 + 1u < p.row_elems) {
+                aux_peer[ulong(row) * p.row_elems + col0 + 1u] =
+                    aux_src[ulong(src_row) * p.row_elems + col0 + 1u];
+            }
+        }
     }
 
     device const bfloat* srow = src + ulong(src_row) * p.row_elems;
@@ -129,51 +191,17 @@ kernel void mg_tile_publish(
         if (col0 < p.row_elems) drow[col0] = bfloat(a);
         if (col0 + 1u < p.row_elems) drow[col0 + 1u] = bfloat(b);
     } else {
-        if ((p.flags & 2u) == 0u) {
-            fwht64_simd_pair(a, b, lane);
-        }
-        float amax = simd_max(max(fabs(a), fabs(b)));
+        // Diagonal gain does not commute with FWHT (H D_a H^T != D_a); force skip_fwht = false.
+        bool skip_fwht = ((p.flags & FLAG_SKIP_FWHT) != 0u) &&
+                         ((p.flags & FLAG_C2_DIAG_GAIN) == 0u);
         uint blocks_per_row = (p.row_elems + 63u) / 64u;
         ulong blk_idx = ulong(row) * blocks_per_row + blk_in_row;
         if (p.wire_codec == CODEC_HAD8) {
-            device uchar* dst_blk = peer_wire + blk_idx * 68ul;
-            half sc_h = half(amax > 0.0f ? min(amax * (1.0f / 127.0f), 65504.0f) : 0.0f);
-            float sc_f = float(sc_h);
-            float inv_s = sc_f > 0.0f ? (1.0f / sc_f) : 0.0f;
-            int qa = clamp(int(rint(a * inv_s)), -127, 127);
-            int qb = clamp(int(rint(b * inv_s)), -127, 127);
-            dst_blk[lane * 2u] = uchar(char(qa));
-            dst_blk[lane * 2u + 1u] = uchar(char(qb));
-            if (lane == 0u) {
-                *reinterpret_cast<device half*>(dst_blk + 64u) = sc_h;
-            }
+            Had8WireCodec::pack_tile(peer_wire + blk_idx * Had8WireCodec::kBlkBytes,
+                                     a, b, lane, skip_fwht);
         } else {
-            // HAD6_PK: 52 bytes/block (12 uint32 packed 6-bit words + 4B scale)
-            device uchar* dst_blk = peer_wire + blk_idx * 52ul;
-            half sc_h = half(amax > 0.0f ? min(amax * (1.0f / 31.0f), 65504.0f) : 0.0f);
-            float sc_f = float(sc_h);
-            float inv_s = sc_f > 0.0f ? (1.0f / sc_f) : 0.0f;
-            int qa = clamp(int(rint(a * inv_s)), -31, 31);
-            int qb = clamp(int(rint(b * inv_s)), -31, 31);
-            uint u12 = (uint(qa + 31) & 63u) | ((uint(qb + 31) & 63u) << 6u);
-            uint g = lane >> 3u;
-            uint sub = lane & 7u;
-            uint b0 = g << 3u;
-            uint v0 = simd_shuffle(u12, ushort(b0 + 0u));
-            uint v1 = simd_shuffle(u12, ushort(b0 + 1u));
-            uint v2 = simd_shuffle(u12, ushort(b0 + 2u));
-            uint v3 = simd_shuffle(u12, ushort(b0 + 3u));
-            uint v4 = simd_shuffle(u12, ushort(b0 + 4u));
-            uint v5 = simd_shuffle(u12, ushort(b0 + 5u));
-            uint v6 = simd_shuffle(u12, ushort(b0 + 6u));
-            uint v7 = simd_shuffle(u12, ushort(b0 + 7u));
-            device uint* words = reinterpret_cast<device uint*>(dst_blk);
-            if (sub == 0u) words[g * 3u + 0u] = v0 | (v1 << 12u) | ((v2 & 0xFFu) << 24u);
-            else if (sub == 1u) words[g * 3u + 1u] = (v2 >> 8u) | (v3 << 4u) | (v4 << 16u) | ((v5 & 0xFu) << 28u);
-            else if (sub == 2u) words[g * 3u + 2u] = (v5 >> 4u) | (v6 << 8u) | (v7 << 20u);
-            if (lane == 0u) {
-                *reinterpret_cast<device half*>(dst_blk + 48u) = sc_h;
-            }
+            Had6WireCodec::pack_tile(peer_wire + blk_idx * Had6WireCodec::kBlkBytes,
+                                     a, b, lane, skip_fwht);
         }
     }
 
@@ -200,7 +228,7 @@ kernel void mg_tile_await_fold(
     uint blk_in_row = gid.x;
     uint row = gid.y;
     if (row >= p.num_rows) return;
-    if ((p.flags & 4u) != 0u) {
+    if ((p.flags & FLAG_SPIN_WAIT) != 0u) {
         uint ready = 0u;
         if (lane == 0u) {
             for (uint spin = 0u; spin < 4500000u; ++spin) {
@@ -217,6 +245,15 @@ kernel void mg_tile_await_fold(
     uint dst_row = (p.index_mode == IDX_SCATTER) ? uint(row_idx[row]) : row;
     uint col0 = blk_in_row * 64u + lane * 2u;
 
+    // Non-linear ops (C0_MAX, C0_MIN) and per-channel diagonal gain (H D_a H^T != D_a)
+    // do not commute with FWHT; enforce skip_fwht = false.
+    bool diag_gain = (p.monoid_op == MONOID_C2_AFFINE_SCAN) &&
+                     ((p.flags & FLAG_C2_DIAG_GAIN) != 0u);
+    bool skip_fwht = ((p.flags & FLAG_SKIP_FWHT) != 0u) &&
+                     !diag_gain &&
+                     (p.monoid_op != MONOID_C0_MAX) &&
+                     (p.monoid_op != MONOID_C0_MIN);
+
     // 1. Decode peer wire tile
     float pa = 0.0f, pb = 0.0f;
     if (p.wire_codec == CODEC_BF16) {
@@ -227,33 +264,11 @@ kernel void mg_tile_await_fold(
         uint blocks_per_row = (p.row_elems + 63u) / 64u;
         ulong blk_idx = ulong(row) * blocks_per_row + blk_in_row;
         if (p.wire_codec == CODEC_HAD8) {
-            device const uchar* src_blk = peer_wire + blk_idx * 68ul;
-            float sc = float(*reinterpret_cast<device const half*>(src_blk + 64u));
-            pa = float(char(src_blk[lane * 2u])) * sc;
-            pb = float(char(src_blk[lane * 2u + 1u])) * sc;
+            Had8WireCodec::unpack_tile(peer_wire + blk_idx * Had8WireCodec::kBlkBytes,
+                                       lane, pa, pb, skip_fwht);
         } else {
-            device const uchar* src_blk = peer_wire + blk_idx * 52ul;
-            float sc = float(*reinterpret_cast<device const half*>(src_blk + 48u));
-            device const uint* words = reinterpret_cast<device const uint*>(src_blk);
-            uint g = lane >> 3u;
-            uint sub = lane & 7u;
-            uint w0 = words[g * 3u + 0u];
-            uint w1 = words[g * 3u + 1u];
-            uint w2 = words[g * 3u + 2u];
-            uint u12 = 0u;
-            if (sub == 0u) u12 = w0 & 0xFFFu;
-            else if (sub == 1u) u12 = (w0 >> 12u) & 0xFFFu;
-            else if (sub == 2u) u12 = ((w0 >> 24u) & 0xFFu) | ((w1 & 0xFu) << 8u);
-            else if (sub == 3u) u12 = (w1 >> 4u) & 0xFFFu;
-            else if (sub == 4u) u12 = (w1 >> 16u) & 0xFFFu;
-            else if (sub == 5u) u12 = ((w1 >> 28u) & 0xFu) | ((w2 & 0xFFu) << 4u);
-            else if (sub == 6u) u12 = (w2 >> 8u) & 0xFFFu;
-            else u12 = (w2 >> 20u) & 0xFFFu;
-            pa = float(int(u12 & 63u) - 31) * sc;
-            pb = float(int((u12 >> 6u) & 63u) - 31) * sc;
-        }
-        if ((p.flags & 2u) == 0u) {
-            fwht64_simd_pair(pa, pb, lane);
+            Had6WireCodec::unpack_tile(peer_wire + blk_idx * Had6WireCodec::kBlkBytes,
+                                       lane, pa, pb, skip_fwht);
         }
     }
 
@@ -261,35 +276,126 @@ kernel void mg_tile_await_fold(
     device bfloat* orow = out + ulong(dst_row) * p.row_elems;
     float ra = pa, rb = pb;
     if (p.monoid_op == MONOID_C0_ADD) {
-        device const bfloat* lrow = (p.index_mode == IDX_SCATTER)
-            ? orow
-            : (local_src + ulong(row) * p.row_elems);
-        float la = (col0 < p.row_elems) ? float(lrow[col0]) : 0.0f;
-        float lb = (col0 + 1u < p.row_elems) ? float(lrow[col0 + 1u]) : 0.0f;
-        ra = la + pa;
-        rb = lb + pb;
+        if (p.index_mode == IDX_SCATTER || p.has_local != 0u) {
+            device const bfloat* lrow = (p.index_mode == IDX_SCATTER)
+                ? orow
+                : (local_src + ulong(row) * p.row_elems);
+            float la = (col0 < p.row_elems) ? float(lrow[col0]) : 0.0f;
+            float lb = (col0 + 1u < p.row_elems) ? float(lrow[col0 + 1u]) : 0.0f;
+            ra = la + pa;
+            rb = lb + pb;
+        }
+    } else if (p.monoid_op == MONOID_C0_MAX) {
+        if (p.index_mode == IDX_SCATTER || p.has_local != 0u) {
+            device const bfloat* lrow = (p.index_mode == IDX_SCATTER)
+                ? orow
+                : (local_src + ulong(row) * p.row_elems);
+            float la = (col0 < p.row_elems) ? float(lrow[col0]) : pa;
+            float lb = (col0 + 1u < p.row_elems) ? float(lrow[col0 + 1u]) : pb;
+            ra = fmax(la, pa);
+            rb = fmax(lb, pb);
+        }
+    } else if (p.monoid_op == MONOID_C0_MIN) {
+        if (p.index_mode == IDX_SCATTER || p.has_local != 0u) {
+            device const bfloat* lrow = (p.index_mode == IDX_SCATTER)
+                ? orow
+                : (local_src + ulong(row) * p.row_elems);
+            float la = (col0 < p.row_elems) ? float(lrow[col0]) : pa;
+            float lb = (col0 + 1u < p.row_elems) ? float(lrow[col0 + 1u]) : pb;
+            ra = fmin(la, pa);
+            rb = fmin(lb, pb);
+        }
     } else if (p.monoid_op == MONOID_C1_ONLINE_SOFTMAX) {
+        float la_aux = (p.has_local_aux != 0u) ? local_aux[row] : -INFINITY;
+        float lb_aux = (p.has_peer_aux != 0u) ? peer_aux[row] : -INFINITY;
         float wa = 0.0f, wb = 0.0f, mlse = -INFINITY;
-        cp_softmax_weights(local_aux[row], peer_aux[row], p.flags & 1u, wa, wb, mlse);
+        cp_softmax_weights(la_aux, lb_aux, p.flags & FLAG_LSE_BASE_E, wa, wb, mlse);
         if (p.has_out_aux != 0u && blk_in_row == 0u && lane == 0u) {
             out_aux[dst_row] = mlse;
         }
         device const bfloat* lrow = local_src + ulong(row) * p.row_elems;
-        float la = (wa > 0.0f && col0 < p.row_elems) ? float(lrow[col0]) : 0.0f;
-        float lb = (wa > 0.0f && col0 + 1u < p.row_elems) ? float(lrow[col0 + 1u]) : 0.0f;
+        float la = (p.has_local != 0u && wa > 0.0f && col0 < p.row_elems) ? float(lrow[col0]) : 0.0f;
+        float lb = (p.has_local != 0u && wa > 0.0f && col0 + 1u < p.row_elems) ? float(lrow[col0 + 1u]) : 0.0f;
         ra = (wa > 0.0f ? wa * la : 0.0f) + (wb > 0.0f ? wb * pa : 0.0f);
         rb = (wa > 0.0f ? wa * lb : 0.0f) + (wb > 0.0f ? wb * pb : 0.0f);
-    } else if (p.monoid_op == MONOID_C2_AFFINE_SCAN) {
-        float a_loc = (p.has_aux != 0u) ? local_aux[row] : 1.0f;
-        float a_peer = (p.has_aux != 0u) ? peer_aux[row] : 1.0f;
+    } else if (p.monoid_op == MONOID_C1_WELFORD) {
+        ulong aoff = ulong(row) * 3ul;
+        float na  = (p.has_local_aux != 0u) ? local_aux[aoff + 0ul] : 0.0f;
+        float ma  = (p.has_local_aux != 0u) ? local_aux[aoff + 1ul] : 0.0f;
+        float m2a = (p.has_local_aux != 0u) ? local_aux[aoff + 2ul] : 0.0f;
+        float nb  = (p.has_peer_aux  != 0u) ? peer_aux[aoff + 0ul]  : 0.0f;
+        float mb  = (p.has_peer_aux  != 0u) ? peer_aux[aoff + 1ul]  : 0.0f;
+        float m2b = (p.has_peer_aux  != 0u) ? peer_aux[aoff + 2ul]  : 0.0f;
+        float n_out = 0.0f, m_out = 0.0f, m2_out = 0.0f, wa = 0.0f, wb = 0.0f;
+        welford_chan_combine(na, ma, m2a, nb, mb, m2b, n_out, m_out, m2_out, wa, wb);
         if (p.has_out_aux != 0u && blk_in_row == 0u && lane == 0u) {
-            out_aux[dst_row] = a_peer * a_loc;
+            ulong ooff = ulong(dst_row) * 3ul;
+            out_aux[ooff + 0ul] = n_out;
+            out_aux[ooff + 1ul] = m_out;
+            out_aux[ooff + 2ul] = m2_out;
         }
+        if (p.has_local != 0u) {
+            device const bfloat* lrow = local_src + ulong(row) * p.row_elems;
+            float la = (col0 < p.row_elems) ? float(lrow[col0]) : 0.0f;
+            float lb = (col0 + 1u < p.row_elems) ? float(lrow[col0 + 1u]) : 0.0f;
+            ra = wa * la + wb * pa;
+            rb = wa * lb + wb * pb;
+        }
+    } else if (p.monoid_op == MONOID_C1_ONLINE_LSE) {
+        float la_aux = (p.has_local_aux != 0u) ? local_aux[row] : -INFINITY;
+        float lb_aux = (p.has_peer_aux  != 0u) ? peer_aux[row]  : -INFINITY;
+        float mlse = -INFINITY;
+        bool pick_peer = false;
+        online_lse_combine(la_aux, lb_aux, p.flags & FLAG_LSE_BASE_E, mlse, pick_peer);
+        if (p.has_out_aux != 0u && blk_in_row == 0u && lane == 0u) {
+            out_aux[dst_row] = mlse;
+        }
+        if (p.has_local != 0u && !pick_peer) {
+            device const bfloat* lrow = local_src + ulong(row) * p.row_elems;
+            ra = (col0 < p.row_elems) ? float(lrow[col0]) : 0.0f;
+            rb = (col0 + 1u < p.row_elems) ? float(lrow[col0 + 1u]) : 0.0f;
+        }
+    } else if (p.monoid_op == MONOID_C2_AFFINE_SCAN) {
+        bool local_left = (p.flags & FLAG_C2_LOCAL_LEFT) != 0u;
         device const bfloat* lrow = local_src + ulong(row) * p.row_elems;
         float bl_a = (p.has_local != 0u && col0 < p.row_elems) ? float(lrow[col0]) : 0.0f;
         float bl_b = (p.has_local != 0u && col0 + 1u < p.row_elems) ? float(lrow[col0 + 1u]) : 0.0f;
-        ra = fma(a_peer, bl_a, pa);
-        rb = fma(a_peer, bl_b, pb);
+        if (diag_gain) {
+            ulong a_row_off = ulong(row) * p.row_elems;
+            ulong o_row_off = ulong(dst_row) * p.row_elems;
+            float al_a = (p.has_local_aux != 0u && col0 < p.row_elems) ? local_aux[a_row_off + col0] : 1.0f;
+            float al_b = (p.has_local_aux != 0u && col0 + 1u < p.row_elems) ? local_aux[a_row_off + col0 + 1u] : 1.0f;
+            float ap_a = (p.has_peer_aux  != 0u && col0 < p.row_elems) ? peer_aux[a_row_off + col0] : 1.0f;
+            float ap_b = (p.has_peer_aux  != 0u && col0 + 1u < p.row_elems) ? peer_aux[a_row_off + col0 + 1u] : 1.0f;
+            if (p.has_out_aux != 0u) {
+                if (col0 < p.row_elems) {
+                    out_aux[o_row_off + col0] = local_left ? (al_a * ap_a) : (ap_a * al_a);
+                }
+                if (col0 + 1u < p.row_elems) {
+                    out_aux[o_row_off + col0 + 1u] = local_left ? (al_b * ap_b) : (ap_b * al_b);
+                }
+            }
+            if (local_left) {
+                ra = fma(al_a, pa, bl_a);
+                rb = fma(al_b, pb, bl_b);
+            } else {
+                ra = fma(ap_a, bl_a, pa);
+                rb = fma(ap_b, bl_b, pb);
+            }
+        } else {
+            float a_loc  = (p.has_local_aux != 0u) ? local_aux[row] : 1.0f;
+            float a_peer = (p.has_peer_aux  != 0u) ? peer_aux[row]  : 1.0f;
+            if (p.has_out_aux != 0u && blk_in_row == 0u && lane == 0u) {
+                out_aux[dst_row] = local_left ? (a_loc * a_peer) : (a_peer * a_loc);
+            }
+            if (local_left) {
+                ra = fma(a_loc, pa, bl_a);
+                rb = fma(a_loc, pb, bl_b);
+            } else {
+                ra = fma(a_peer, bl_a, pa);
+                rb = fma(a_peer, bl_b, pb);
+            }
+        }
     }
 
     if (col0 < p.row_elems) orow[col0] = bfloat(ra);
@@ -303,6 +409,7 @@ struct PublishParamsHost {
     uint32_t wire_codec;
     uint32_t index_mode;
     uint32_t has_aux;
+    uint32_t aux_elems_per_row;
     uint32_t vc_slot_idx;
     uint32_t seq_val;
     uint32_t flags;
@@ -315,7 +422,8 @@ struct FoldParamsHost {
     uint32_t index_mode;
     uint32_t monoid_op;
     uint32_t has_local;
-    uint32_t has_aux;
+    uint32_t has_local_aux;
+    uint32_t has_peer_aux;
     uint32_t has_out_aux;
     uint32_t vc_slot_idx;
     uint32_t seq_val;
@@ -350,6 +458,31 @@ static size_t wire_bytes_for(uint32_t num_rows, uint32_t row_elems, uint32_t cod
     return blks * (codec == MG_TILE_CODEC_HAD8 ? 68ul : 52ul);
 }
 
+static uint32_t fold_aux_elems_per_row(const MgTileAwaitFoldDesc& d) {
+    if (d.monoid_op == MG_TILE_MONOID_C1_WELFORD) return 3u;
+    if (d.monoid_op == MG_TILE_MONOID_C2_AFFINE_SCAN &&
+        (d.flags & MG_TILE_FLAG_C2_DIAG_GAIN) != 0u) {
+        return d.row_elems;
+    }
+    return 1u;
+}
+
+static uint32_t publish_aux_elems_per_row(
+    const MgTilePublishDesc& d,
+    const MgTileAwaitFoldDesc* folds,
+    uint32_t num_folds) {
+    if ((d.flags & MG_TILE_FLAG_C2_DIAG_GAIN) != 0u) return d.row_elems;
+    if ((d.flags & MG_TILE_FLAG_AUX_WELFORD3) != 0u) return 3u;
+    if (d.aux_peer && folds) {
+        for (uint32_t j = 0; j < num_folds; ++j) {
+            if (folds[j].peer_aux == d.aux_peer) {
+                return fold_aux_elems_per_row(folds[j]);
+            }
+        }
+    }
+    return 1u;
+}
+
 }  // namespace
 
 extern "C" {
@@ -360,7 +493,8 @@ void* mg_tile_ctx_create(uint32_t max_vcs, uint32_t ring_slots) {
         if (!dev) return nullptr;
         NSError* err = nil;
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-        id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kTileTransferMsl]
+        NSString* msl_src = [NSString stringWithFormat:@"%s\n%s", kMeshFwhtTraitsMSL, kTileTransferMsl];
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl_src
                                                options:opts
                                                  error:&err];
         if (!lib) {
@@ -406,12 +540,6 @@ int mg_tile_run_batch(
     if (!raw) return -1;
     auto* ctx = reinterpret_cast<MgTileCtx*>(raw);
     @autoreleasepool {
-        struct CopyBack {
-            id<MTLBuffer> buf;
-            void* dst;
-            size_t nbytes;
-        };
-        std::vector<CopyBack> copybacks;
         std::vector<id<MTLBuffer>> keep_alive;
 
         // Deduplicate shared wire/aux host pointers within the batch so publish -> fold sees GPU writes directly!
@@ -439,28 +567,34 @@ int mg_tile_run_batch(
         for (uint32_t i = 0; i < num_pubs; ++i) {
             const auto& d = pubs[i];
             if (d.num_rows == 0 || d.row_elems == 0) continue;
-            const size_t src_b = size_t(d.num_rows) * d.row_elems * 2ul;
             const size_t wire_b = wire_bytes_for(d.num_rows, d.row_elems, d.wire_codec);
-            const size_t aux_b = size_t(d.num_rows) * 4ul;
-            // For GATHER, src may have > num_rows rows; compute upper bound from row_indices
-            size_t eff_src_b = src_b;
+            const uint32_t aux_stride = publish_aux_elems_per_row(d, folds, num_folds);
+            const size_t idx_b = size_t(d.num_rows) * 4ul;
+
+            // For GATHER, src/aux_src may have > num_rows rows; compute upper bound from row_indices
+            size_t eff_src_rows = d.num_rows;
             if (d.index_mode == MG_TILE_IDX_GATHER && d.row_indices) {
                 const int32_t* idx = reinterpret_cast<const int32_t*>(d.row_indices);
                 int32_t max_r = 0;
                 for (uint32_t r = 0; r < d.num_rows; ++r) {
                     if (idx[r] > max_r) max_r = idx[r];
                 }
-                eff_src_b = size_t(max_r + 1) * d.row_elems * 2ul;
+                eff_src_rows = size_t(max_r + 1);
             }
+            const size_t eff_src_b = eff_src_rows * d.row_elems * 2ul;
+            const size_t aux_src_b = eff_src_rows * aux_stride * 4ul;
+            const size_t aux_peer_b = size_t(d.num_rows) * aux_stride * 4ul;
+
             id<MTLBuffer> b_src = get_or_map(const_cast<void*>(d.src), eff_src_b, false);
             id<MTLBuffer> b_wire = get_or_map(d.peer_wire, wire_b, true);
-            id<MTLBuffer> b_aux_s = get_or_map(const_cast<void*>(d.aux_src), d.aux_src ? aux_b : 0, false);
-            id<MTLBuffer> b_aux_p = get_or_map(d.aux_peer, d.aux_peer ? aux_b : 0, true);
-            id<MTLBuffer> b_idx = get_or_map(const_cast<void*>(d.row_indices), d.row_indices ? aux_b : 0, false);
+            id<MTLBuffer> b_aux_s = get_or_map(const_cast<void*>(d.aux_src), d.aux_src ? aux_src_b : 0, false);
+            id<MTLBuffer> b_aux_p = get_or_map(d.aux_peer, d.aux_peer ? aux_peer_b : 0, true);
+            id<MTLBuffer> b_idx = get_or_map(const_cast<void*>(d.row_indices), d.row_indices ? idx_b : 0, false);
 
             PublishParamsHost hp{
                 d.num_rows, d.row_elems, d.wire_codec, d.index_mode,
                 (d.aux_src && d.aux_peer) ? 1u : 0u,
+                aux_stride,
                 d.vc_id * ctx->ring_slots + (d.ring_slot % ctx->ring_slots),
                 d.seq_val, d.flags
             };
@@ -496,8 +630,10 @@ int mg_tile_run_batch(
             const size_t out_b = out_rows * row_b;
             const size_t loc_b = size_t(d.num_rows) * row_b;
             const size_t wire_b = wire_bytes_for(d.num_rows, d.row_elems, d.wire_codec);
-            const size_t aux_b = size_t(d.num_rows) * 4ul;
-            const size_t out_aux_b = out_rows * 4ul;
+            const size_t aux_stride = size_t(fold_aux_elems_per_row(d));
+            const size_t aux_b = size_t(d.num_rows) * aux_stride * 4ul;
+            const size_t out_aux_b = out_rows * aux_stride * 4ul;
+            const size_t idx_b = size_t(d.num_rows) * 4ul;
 
             id<MTLBuffer> b_out = get_or_map(d.out, out_b, true);
             id<MTLBuffer> b_loc = get_or_map(const_cast<void*>(d.local_src), d.local_src ? loc_b : 0, false);
@@ -505,12 +641,13 @@ int mg_tile_run_batch(
             id<MTLBuffer> b_laux = get_or_map(const_cast<void*>(d.local_aux), d.local_aux ? aux_b : 0, false);
             id<MTLBuffer> b_paux = get_or_map(const_cast<void*>(d.peer_aux), d.peer_aux ? aux_b : 0, false);
             id<MTLBuffer> b_oaux = get_or_map(d.out_aux, d.out_aux ? out_aux_b : 0, true);
-            id<MTLBuffer> b_idx = get_or_map(const_cast<void*>(d.row_indices), d.row_indices ? aux_b : 0, false);
+            id<MTLBuffer> b_idx = get_or_map(const_cast<void*>(d.row_indices), d.row_indices ? idx_b : 0, false);
 
             FoldParamsHost hp{
                 d.num_rows, d.row_elems, d.wire_codec, d.index_mode, d.monoid_op,
                 d.local_src ? 1u : 0u,
-                (d.local_aux && d.peer_aux) ? 1u : 0u,
+                d.local_aux ? 1u : 0u,
+                d.peer_aux ? 1u : 0u,
                 d.out_aux ? 1u : 0u,
                 d.vc_id * ctx->ring_slots + (d.ring_slot % ctx->ring_slots),
                 d.seq_val, d.flags

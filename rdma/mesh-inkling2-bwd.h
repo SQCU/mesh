@@ -169,6 +169,10 @@ inline float i2_tanh_safe(float x) {
   return tanh(clamp(x, -18.0f, 18.0f));
 }
 
+inline float i2_sigmoid(float x) {
+  return 1.0f / (1.0f + exp(-x));
+}
+
 inline float i2_tg_sum(float v, uint lane, uint sg, uint n_sg, threadgroup float* sm) {
   float s = simd_sum(v);
   if (lane == 0u) sm[sg] = s;
@@ -627,6 +631,43 @@ inline void i2_nvfp4_decode16(uint2 pk, float sc, thread float4& f0, thread floa
 // 5. MG_OP_INKLING2_QKVR_PREP_BWD: exact backward of Q/R scaled L2-clip, K L2-clip, V RMSNorm
 // Grid: (T * stride_t, 1, 1), TG: (128, 1, 1)
 // ============================================================================
+inline void i2_l2_clip_bwd(
+    const device bfloat* x_in,
+    const device bfloat* dy_out,
+    const device bfloat* sc,
+    device bfloat* dx_in,
+    uint dim,
+    float clip_thresh,
+    float eps,
+    float tau_t,
+    bool has_scale,
+    uint tid,
+    uint lane,
+    uint sg,
+    threadgroup float* sm) {
+  float ss = 0.0f, dot_gu = 0.0f;
+  for (uint d = tid; d < dim; d += 128u) {
+    float s_d = has_scale ? float(sc[d]) : 1.0f;
+    float u = float(x_in[d]) * s_d;
+    float dy = float(dy_out[d]) * tau_t;
+    ss += u * u;
+    dot_gu += dy * u;
+  }
+  float norm = sqrt(i2_tg_sum(ss, lane, sg, 4u, sm));
+  float ratio = clip_thresh / (norm + eps);
+  float dgu = i2_tg_sum(dot_gu, lane, sg, 4u, sm);
+  bool clipped = (ratio < 1.0f);
+  float inv_n = clipped ? (ratio / max(norm * (norm + eps), 1e-12f)) : 0.0f;
+  float mult = clipped ? ratio : 1.0f;
+  for (uint d = tid; d < dim; d += 128u) {
+    float s_d = has_scale ? float(sc[d]) : 1.0f;
+    float u = float(x_in[d]) * s_d;
+    float dy = float(dy_out[d]) * tau_t;
+    float du = dy * mult - (clipped ? (u * dgu * inv_n) : 0.0f);
+    dx_in[d] = bfloat(has_scale ? (du * s_d) : du);
+  }
+}
+
 [[kernel]] void mg_i2_qkvr_prep_bwd(
     const device bfloat* q_in    [[buffer(0)]],
     const device bfloat* k_in    [[buffer(1)]],
@@ -655,61 +696,24 @@ inline void i2_nvfp4_decode16(uint2 pk, float sc, thread float4& f0, thread floa
   threadgroup float sm[16];
   float tau_t = (c.has_tau != 0u) ? tau[t] : 1.0f;
 
-  // Q head: u = q_in * q_scale, y = u * min(T / (||u|| + eps), 1) * tau_t
   if (idx < c.n_q_heads) {
     uint h = idx;
     ulong base = (ulong(t) * c.n_q_heads + h) * c.head_dim;
-    const device bfloat* sc = q_scale + ulong(h) * c.head_dim;
-    float ss = 0.0f, dot_gu = 0.0f;
-    for (uint d = tid; d < c.head_dim; d += 128u) {
-      float u = float(q_in[base + d]) * float(sc[d]);
-      float dy = float(dQ_out[base + d]) * tau_t;
-      ss += u * u;
-      dot_gu += dy * u;
-    }
-    float norm = sqrt(i2_tg_sum(ss, lane, sg, 4u, sm));
-    float ratio = c.qk_clip_thresh / (norm + c.eps);
-    float dgu = i2_tg_sum(dot_gu, lane, sg, 4u, sm);
-    bool clipped = (ratio < 1.0f);
-    float inv_n = clipped ? (ratio / max(norm * (norm + c.eps), 1e-12f)) : 0.0f;
-    float mult = clipped ? ratio : 1.0f;
-    for (uint d = tid; d < c.head_dim; d += 128u) {
-      float s_d = float(sc[d]);
-      float u = float(q_in[base + d]) * s_d;
-      float dy = float(dQ_out[base + d]) * tau_t;
-      float du = dy * mult - (clipped ? (u * dgu * inv_n) : 0.0f);
-      dQ_in[base + d] = bfloat(du * s_d);
-    }
+    i2_l2_clip_bwd(q_in + base, dQ_out + base, q_scale + ulong(h) * c.head_dim,
+                   dQ_in + base, c.head_dim, c.qk_clip_thresh, c.eps, tau_t, true,
+                   tid, lane, sg, sm);
     return;
   }
   idx -= c.n_q_heads;
-  // K head: L2-clip without scale
   if (idx < c.n_kv_heads) {
     uint h = idx;
     ulong base = (ulong(t) * c.n_kv_heads + h) * c.head_dim;
-    float ss = 0.0f, dot_gu = 0.0f;
-    for (uint d = tid; d < c.head_dim; d += 128u) {
-      float u = float(k_in[base + d]);
-      float dy = float(dK_out[base + d]);
-      ss += u * u;
-      dot_gu += dy * u;
-    }
-    float norm = sqrt(i2_tg_sum(ss, lane, sg, 4u, sm));
-    float ratio = c.qk_clip_thresh / (norm + c.eps);
-    float dgu = i2_tg_sum(dot_gu, lane, sg, 4u, sm);
-    bool clipped = (ratio < 1.0f);
-    float inv_n = clipped ? (ratio / max(norm * (norm + c.eps), 1e-12f)) : 0.0f;
-    float mult = clipped ? ratio : 1.0f;
-    for (uint d = tid; d < c.head_dim; d += 128u) {
-      float u = float(k_in[base + d]);
-      float dy = float(dK_out[base + d]);
-      float du = dy * mult - (clipped ? (u * dgu * inv_n) : 0.0f);
-      dK_in[base + d] = bfloat(du);
-    }
+    i2_l2_clip_bwd(k_in + base, dK_out + base, nullptr,
+                   dK_in + base, c.head_dim, c.qk_clip_thresh, c.eps, 1.0f, false,
+                   tid, lane, sg, sm);
     return;
   }
   idx -= c.n_kv_heads;
-  // V head: weightless RMSNorm
   if (idx < c.n_kv_heads) {
     uint h = idx;
     ulong base = (ulong(t) * c.n_kv_heads + h) * c.head_dim;
@@ -728,38 +732,70 @@ inline void i2_nvfp4_decode16(uint2 pk, float sc, thread float4& f0, thread floa
     return;
   }
   idx -= c.n_kv_heads;
-  // R head: scaled L2-clip (+ tau)
   if (c.d_rel > 0u && idx < c.n_q_heads) {
     uint h = idx;
     ulong base = (ulong(t) * c.n_q_heads + h) * c.d_rel;
-    const device bfloat* sc = r_scale + ulong(h) * c.d_rel;
-    float ss = 0.0f, dot_gu = 0.0f;
-    for (uint d = tid; d < c.d_rel; d += 128u) {
-      float u = float(r_in[base + d]) * float(sc[d]);
-      float dy = float(dR_out[base + d]) * tau_t;
-      ss += u * u;
-      dot_gu += dy * u;
-    }
-    float norm = sqrt(i2_tg_sum(ss, lane, sg, 4u, sm));
-    float ratio = c.rel_clip_thresh / (norm + c.eps);
-    float dgu = i2_tg_sum(dot_gu, lane, sg, 4u, sm);
-    bool clipped = (ratio < 1.0f);
-    float inv_n = clipped ? (ratio / max(norm * (norm + c.eps), 1e-12f)) : 0.0f;
-    float mult = clipped ? ratio : 1.0f;
-    for (uint d = tid; d < c.d_rel; d += 128u) {
-      float s_d = float(sc[d]);
-      float u = float(r_in[base + d]) * s_d;
-      float dy = float(dR_out[base + d]) * tau_t;
-      float du = dy * mult - (clipped ? (u * dgu * inv_n) : 0.0f);
-      dR_in[base + d] = bfloat(du * s_d);
-    }
+    i2_l2_clip_bwd(r_in + base, dR_out + base, r_scale + ulong(h) * c.d_rel,
+                   dR_in + base, c.d_rel, c.rel_clip_thresh, c.eps, tau_t, true,
+                   tid, lane, sg, sm);
   }
 }
 
 // ============================================================================
-// 6. MG_OP_INKLING2_DENSE_ATTN_FWD & BWD (causal relative-bias GQA + gate + sink + AG-graph grad!)
+// 6. Shared Attention Helpers + MG_OP_INKLING2_DENSE_ATTN_FWD & BWD
 // Forward grid: (T * H_q, 1, 1), TG: (128, 1, 1) -> D=128 (1 dim per thread!)
 // ============================================================================
+inline uint i2_attn_s_start(uint t_abs, uint is_local, uint sliding_window) {
+  return (is_local != 0u && t_abs >= sliding_window) ? (t_abs + 1u - sliding_window) : 0u;
+}
+
+inline float i2_attn_score(
+    float q_d, float k_d, float scale,
+    const device bfloat* rel_table, ulong rbase, uint dist, uint rel_extent,
+    uint lane, uint sg, threadgroup float* sm) {
+  float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * scale;
+  float rb = (dist < rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
+  return qk + rb;
+}
+
+inline float2 i2_attn_online_step(
+    float sc, float v_d,
+    thread float& m_max, thread float& l_sum, thread float& o_d) {
+  float m_new = max(m_max, sc);
+  float alpha = exp(m_max - m_new);
+  float w_s = exp(sc - m_new);
+  l_sum = l_sum * alpha + w_s;
+  o_d = o_d * alpha + w_s * v_d;
+  m_max = m_new;
+  return float2(alpha, w_s);
+}
+
+inline void i2_attn_load_split_kv(
+    const device bfloat* K_p, const device bfloat* V_p,
+    const device bfloat* K_s, const device bfloat* V_s,
+    uint s, uint eff_P, uint H_kv, uint hkv, uint D, uint tid,
+    thread float& k_d, thread float& v_d) {
+  bool is_p = (s < eff_P);
+  ulong kvb = (ulong(is_p ? s : (s - eff_P)) * H_kv + hkv) * D;
+  k_d = (tid < D) ? float(is_p ? K_p[kvb + tid] : K_s[kvb + tid]) : 0.0f;
+  v_d = (tid < D) ? float(is_p ? V_p[kvb + tid] : V_s[kvb + tid]) : 0.0f;
+}
+
+inline float i2_attn_bwd_dscore(
+    float w_s, float d_out_d, float v_d, float dw_ag, float D_dot, float d_lms,
+    uint lane, uint sg, threadgroup float* sm) {
+  float dw_out = i2_tg_sum(d_out_d * v_d, lane, sg, 4u, sm);
+  return w_s * (dw_out + dw_ag - D_dot + d_lms);
+}
+
+inline void i2_attn_sink_d_terms(
+    float d_sg_from_out, float d_sg_from_ag, float sg_val, bool has_dag,
+    thread float& D_dot, thread float& d_lms) {
+  float d_sg = d_sg_from_out + d_sg_from_ag;
+  D_dot = d_sg_from_out * sg_val + (has_dag ? (d_sg_from_ag * sg_val) : 0.0f);
+  d_lms = d_sg * sg_val * (1.0f - sg_val);
+}
+
 [[kernel]] void mg_i2_dense_attn_fwd(
     const device bfloat* Q         [[buffer(0)]], // [T, H_q, D]
     const device bfloat* K         [[buffer(1)]], // [T, H_kv, D]
@@ -778,59 +814,40 @@ inline void i2_nvfp4_decode16(uint2 pk, float sc, thread float4& f0, thread floa
   uint t = tgid / p.H_q;
   uint h = tgid % p.H_q;
   if (t >= p.T) return;
-  uint gqa = p.H_q / p.H_kv;
-  uint hkv = h / gqa;
+  uint hkv = h / (p.H_q / p.H_kv);
   threadgroup float sm[16];
 
   ulong qbase = (ulong(t) * p.H_q + h) * p.D;
   float q_d = (tid < p.D) ? float(Q[qbase + tid]) : 0.0f;
   ulong rbase = (ulong(t) * p.H_q + h) * p.rel_extent;
-  uint s_start = (p.is_local != 0u && t >= p.sliding_window) ? (t + 1u - p.sliding_window) : 0u;
+  uint s_start = i2_attn_s_start(t, p.is_local, p.sliding_window);
 
-  // Online softmax over causal keys s in [s_start, t]
-  float m_max = -1e30f;
-  float l_sum = 0.0f;
-  float o_d = 0.0f;
+  float m_max = -1e30f, l_sum = 0.0f, o_d = 0.0f;
   for (uint s = s_start; s <= t; ++s) {
     ulong kvbase = (ulong(s) * p.H_kv + hkv) * p.D;
-    float prod = (tid < p.D) ? (q_d * float(K[kvbase + tid])) : 0.0f;
-    float qk = i2_tg_sum(prod, lane, sg, 4u, sm) * p.scale;
-    uint dist = t - s;
-    float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
-    float sc = qk + rb;
-    float m_new = max(m_max, sc);
-    float alpha = exp(m_max - m_new);
-    float w_s = exp(sc - m_new);
-    l_sum = l_sum * alpha + w_s;
+    float k_d = (tid < p.D) ? float(K[kvbase + tid]) : 0.0f;
     float v_d = (tid < p.D) ? float(V[kvbase + tid]) : 0.0f;
-    o_d = o_d * alpha + w_s * v_d;
-    m_max = m_new;
+    float sc = i2_attn_score(q_d, k_d, p.scale, rel_table, rbase, t - s, p.rel_extent, lane, sg, sm);
+    i2_attn_online_step(sc, v_d, m_max, l_sum, o_d);
   }
   float lse = m_max + log(max(l_sum, 1e-20f));
   if (tid == 0u) lse_out[ulong(t) * p.H_q + h] = lse;
 
-  float sink_v = float(sinks[ulong(t) * p.H_q + h]);
-  float sg_val = 1.0f / (1.0f + exp(-(lse - sink_v)));
+  float sg_val = i2_sigmoid(lse - float(sinks[ulong(t) * p.H_q + h]));
   if (tid < p.D) {
     float out_d = o_d / max(l_sum, 1e-20f);
-    float g_d = 1.0f / (1.0f + exp(-float(gate[qbase + tid])));
-    gated_out[qbase + tid] = bfloat(out_d * g_d * sg_val);
+    gated_out[qbase + tid] = bfloat(out_d * i2_sigmoid(float(gate[qbase + tid])) * sg_val);
   }
   if ((p.flags & 1u) != 0u) {
     ulong ag_row = (ulong(h) * p.T + t) * p.T;
     for (uint s = tid; s < p.T; s += 128u) {
-      if (s < s_start || s > t) {
-        ag_eff_w[ag_row + s] = bfloat(0.0f);
-      }
+      if (s < s_start || s > t) ag_eff_w[ag_row + s] = bfloat(0.0f);
     }
-    // Recompute exact scores for [s_start..t] to write eff_w = softmax(sc) * sg_val
     for (uint s = s_start; s <= t; ++s) {
       ulong kvbase = (ulong(s) * p.H_kv + hkv) * p.D;
-      float prod = (tid < p.D) ? (q_d * float(K[kvbase + tid])) : 0.0f;
-      float qk = i2_tg_sum(prod, lane, sg, 4u, sm) * p.scale;
-      uint dist = t - s;
-      float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
-      if (tid == 0u) ag_eff_w[ag_row + s] = bfloat(exp(qk + rb - lse) * sg_val);
+      float k_d = (tid < p.D) ? float(K[kvbase + tid]) : 0.0f;
+      float sc = i2_attn_score(q_d, k_d, p.scale, rel_table, rbase, t - s, p.rel_extent, lane, sg, sm);
+      if (tid == 0u) ag_eff_w[ag_row + s] = bfloat(exp(sc - lse) * sg_val);
     }
   }
 }
@@ -859,8 +876,7 @@ inline void i2_nvfp4_decode16(uint2 pk, float sc, thread float4& f0, thread floa
   uint t = tgid / p.H_q;
   uint h = tgid % p.H_q;
   if (t >= p.T) return;
-  uint gqa = p.H_q / p.H_kv;
-  uint hkv = h / gqa;
+  uint hkv = h / (p.H_q / p.H_kv);
   bool has_dag = (p.flags & 1u) != 0u;
   threadgroup float sm[16];
 
@@ -868,65 +884,50 @@ inline void i2_nvfp4_decode16(uint2 pk, float sc, thread float4& f0, thread floa
   ulong rbase = (ulong(t) * p.H_q + h) * p.rel_extent;
   float q_d = (tid < p.D) ? float(Q[qbase + tid]) : 0.0f;
   float lse = lse_in[ulong(t) * p.H_q + h];
-  float sink_v = float(sinks[ulong(t) * p.H_q + h]);
-  float sg_val = 1.0f / (1.0f + exp(-(lse - sink_v)));
-  float g_raw = (tid < p.D) ? float(gate[qbase + tid]) : 0.0f;
-  float sig_g = 1.0f / (1.0f + exp(-g_raw));
+  float sg_val = i2_sigmoid(lse - float(sinks[ulong(t) * p.H_q + h]));
+  float sig_g = (tid < p.D) ? i2_sigmoid(float(gate[qbase + tid])) : 0.0f;
   float dg_out = (tid < p.D) ? float(d_gated[qbase + tid]) : 0.0f;
-  uint s_start = (p.is_local != 0u && t >= p.sliding_window) ? (t + 1u - p.sliding_window) : 0u;
+  uint s_start = i2_attn_s_start(t, p.is_local, p.sliding_window);
 
-  // Zero d_rel_table row
   for (uint e = tid; e < p.rel_extent; e += 128u) d_rel_table[rbase + e] = bfloat(0.0f);
 
-  // Pass 1: recompute out_d = sum_s w_s * v_s AND sum_s w_s * d_ag_eff[s]
-  float out_d = 0.0f;
-  float d_sg_from_ag = 0.0f;
+  float out_d = 0.0f, d_sg_from_ag = 0.0f;
   ulong ag_row = (ulong(h) * p.T + t) * p.T;
   for (uint s = s_start; s <= t; ++s) {
     ulong kvbase = (ulong(s) * p.H_kv + hkv) * p.D;
-    float prod = (tid < p.D) ? (q_d * float(K[kvbase + tid])) : 0.0f;
-    float qk = i2_tg_sum(prod, lane, sg, 4u, sm) * p.scale;
-    uint dist = t - s;
-    float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
-    float w_s = exp(qk + rb - lse);
+    float k_d = (tid < p.D) ? float(K[kvbase + tid]) : 0.0f;
     float v_d = (tid < p.D) ? float(V[kvbase + tid]) : 0.0f;
+    float w_s = exp(i2_attn_score(q_d, k_d, p.scale, rel_table, rbase, t - s, p.rel_extent, lane, sg, sm) - lse);
     out_d += w_s * v_d;
     if (has_dag && tid == 0u) d_sg_from_ag += w_s * float(d_ag_eff[ag_row + s]);
   }
 
-  // Gate & sink_gate gradients: gated = out * sig_g * sg_val
   float d_out_d = dg_out * sig_g * sg_val;
   if (tid < p.D) {
     d_gate[qbase + tid] = bfloat(dg_out * out_d * sg_val * sig_g * (1.0f - sig_g));
   }
   float d_sg_from_out = i2_tg_sum((tid < p.D) ? (dg_out * out_d * sig_g) : 0.0f, lane, sg, 4u, sm);
-  if (tid == 0u) sm[9] = d_sg_from_out + d_sg_from_ag;
+  if (tid == 0u) {
+    float D_dot_0, d_lms_0;
+    i2_attn_sink_d_terms(d_sg_from_out, d_sg_from_ag, sg_val, has_dag, D_dot_0, d_lms_0);
+    sm[9] = d_lms_0;
+    sm[10] = D_dot_0;
+    d_sinks[ulong(t) * p.H_q + h] = bfloat(-d_lms_0);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float d_sg = sm[9];
-  float d_lse_minus_sink = d_sg * sg_val * (1.0f - sg_val);
-  if (tid == 0u) d_sinks[ulong(t) * p.H_q + h] = bfloat(-d_lse_minus_sink);
-
-  // Softmax backward constant D_dot = sum_s w_s * (d_w_s_out + d_w_s_ag)
-  // Note: sum_s w_s * (d_out . v_s) = d_out . out, and sum_s w_s * (d_ag_eff * sg_val) = d_sg_from_ag * sg_val!
-  float d_dot_out = i2_tg_sum((tid < p.D) ? (d_out_d * out_d) : 0.0f, lane, sg, 4u, sm);
-  if (tid == 0u) sm[10] = d_dot_out + (has_dag ? (d_sg_from_ag * sg_val) : 0.0f);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float d_lse_minus_sink = sm[9];
   float D_dot = sm[10];
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Pass 2: d_score[s] = w_s * (d_w[s] - D_dot + d_lse_minus_sink) -> accumulate dQ and write d_rel_table!
   float dq_d = 0.0f;
   for (uint s = s_start; s <= t; ++s) {
     ulong kvbase = (ulong(s) * p.H_kv + hkv) * p.D;
     float k_d = (tid < p.D) ? float(K[kvbase + tid]) : 0.0f;
     float v_d = (tid < p.D) ? float(V[kvbase + tid]) : 0.0f;
-    float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * p.scale;
-    float dw_out = i2_tg_sum(d_out_d * v_d, lane, sg, 4u, sm);
     uint dist = t - s;
-    float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
-    float w_s = exp(qk + rb - lse);
+    float w_s = exp(i2_attn_score(q_d, k_d, p.scale, rel_table, rbase, dist, p.rel_extent, lane, sg, sm) - lse);
     float dw_ag = has_dag ? (float(d_ag_eff[ag_row + s]) * sg_val) : 0.0f;
-    float d_sc = w_s * (dw_out + dw_ag - D_dot + d_lse_minus_sink);
+    float d_sc = i2_attn_bwd_dscore(w_s, d_out_d, v_d, dw_ag, D_dot, d_lse_minus_sink, lane, sg, sm);
     dq_d += d_sc * p.scale * k_d;
     if (tid == 0u && dist < p.rel_extent) d_rel_table[rbase + dist] = bfloat(d_sc);
   }
@@ -973,31 +974,23 @@ inline void i2_nvfp4_decode16(uint2 pk, float sc, thread float4& f0, thread floa
       ulong rbase = (ulong(t) * p.H_q + h) * p.rel_extent;
       float q_d = (tid < p.D) ? float(Q[qbase + tid]) : 0.0f;
       float lse = lse_in[ulong(t) * p.H_q + h];
-      float sink_v = float(sinks[ulong(t) * p.H_q + h]);
-      float sg_val = 1.0f / (1.0f + exp(-(lse - sink_v)));
-      float g_raw = (tid < p.D) ? float(gate[qbase + tid]) : 0.0f;
-      float sig_g = 1.0f / (1.0f + exp(-g_raw));
+      float sg_val = i2_sigmoid(lse - float(sinks[ulong(t) * p.H_q + h]));
+      float sig_g = (tid < p.D) ? i2_sigmoid(float(gate[qbase + tid])) : 0.0f;
       float dg_out = (tid < p.D) ? float(d_gated[qbase + tid]) : 0.0f;
       float gf_d = (tid < p.D) ? float(gated_fwd[qbase + tid]) : 0.0f;
 
-      // Exact identity: dg_out * gated_fwd = (dg_out * sig_g * sg_val) * out_d = d_out_d * out_d!
-      // And d_sg_from_out = (dg_out . gated_fwd) / sg_val!
       float d_dot_out = i2_tg_sum((tid < p.D) ? (dg_out * gf_d) : 0.0f, lane, sg, 4u, sm);
       float d_out_d = dg_out * sig_g * sg_val;
       float d_sg_from_ag = 0.0f;
       if (has_dag) {
-        // Need sum_{s'} w_{t,s'} * d_ag_eff[t,s'] only when AG loss is active on this visit
-        // Compute via quick pass over valid s' (only triggered on the 4 AG visits!)
-        uint ss0 = (p.is_local != 0u && t >= p.sliding_window) ? (t + 1u - p.sliding_window) : 0u;
+        uint ss0 = i2_attn_s_start(t, p.is_local, p.sliding_window);
         ulong ag_row = (ulong(h) * p.T + t) * p.T;
         for (uint sp = ss0; sp <= t; ++sp) {
           float dag_sp = float(d_ag_eff[ag_row + sp]);
           if (dag_sp == 0.0f) continue;
-          ulong kvb2 = (ulong(sp) * p.H_kv + hkv) * p.D;
-          float qk2 = i2_tg_sum((tid < p.D) ? (q_d * float(K[kvb2 + tid])) : 0.0f, lane, sg, 4u, sm) * p.scale;
-          uint d2 = t - sp;
-          float rb2 = (d2 < p.rel_extent) ? float(rel_table[rbase + d2]) : 0.0f;
-          if (tid == 0u) d_sg_from_ag += exp(qk2 + rb2 - lse) * dag_sp;
+          float k2 = (tid < p.D) ? float(K[(ulong(sp) * p.H_kv + hkv) * p.D + tid]) : 0.0f;
+          float sc2 = i2_attn_score(q_d, k2, p.scale, rel_table, rbase, t - sp, p.rel_extent, lane, sg, sm);
+          if (tid == 0u) d_sg_from_ag += exp(sc2 - lse) * dag_sp;
         }
         if (tid == 0u) sm[9] = d_sg_from_ag;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1009,13 +1002,9 @@ inline void i2_nvfp4_decode16(uint2 pk, float sc, thread float4& f0, thread floa
       float d_lse_minus_sink = d_sg * sg_val * (1.0f - sg_val);
       float D_dot = d_dot_out + (has_dag ? (d_sg_from_ag * sg_val) : 0.0f);
 
-      float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * p.scale;
-      uint dist = t - s;
-      float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
-      float w_s = exp(qk + rb - lse);
-      float dw_out = i2_tg_sum(d_out_d * v_d, lane, sg, 4u, sm);
+      float w_s = exp(i2_attn_score(q_d, k_d, p.scale, rel_table, rbase, t - s, p.rel_extent, lane, sg, sm) - lse);
       float dw_ag = has_dag ? (float(d_ag_eff[(ulong(h) * p.T + t) * p.T + s]) * sg_val) : 0.0f;
-      float d_sc = w_s * (dw_out + dw_ag - D_dot + d_lse_minus_sink);
+      float d_sc = i2_attn_bwd_dscore(w_s, d_out_d, v_d, dw_ag, D_dot, d_lse_minus_sink, lane, sg, sm);
       dk_d += d_sc * p.scale * q_d;
       dv_d += w_s * d_out_d;
     }
@@ -1101,248 +1090,70 @@ inline void i2_nvfp4_decode16(uint2 pk, float sc, thread float4& f0, thread floa
   }
 }
 
-// Stage 2 (NVFP4): d_mid_act[gslot, j] = sum_d dY[tok, d] * W2[e, d, j]
-// Grid: ((inter_dim + 63)/64, E, 1), TG: (64, 1, 1) -> 1 thread per j in 64-col tile!
-[[kernel]] void mg_i2_moe_bwd_w2_nt_nvfp4(
-    const device bfloat* dY          [[buffer(0)]],
-    const device uint*   active_meta [[buffer(1)]],
-    const device uint*   active_exp  [[buffer(2)]],
-    const device uint*   active_off  [[buffer(3)]],
-    const device uint*   active_pk   [[buffer(4)]],
-    const device uchar*  w2_data     [[buffer(5)]],
-    const device uchar*  w2_scale    [[buffer(6)]],
-    const device float*  w2_meta     [[buffer(7)]],
-    device bfloat*       d_mid_act   [[buffer(8)]], // [M * top_k, inter_dim]
-    constant MgMoeBwdGemmDesc& p     [[buffer(9)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint2 group [[threadgroup_position_in_grid]]) {
-  uint ai = group.y;
-  if (ai >= active_meta[0]) return;
-  uint e = active_exp[ai];
-  uint s0 = active_off[ai];
-  uint cnt = active_off[ai + 1u] - s0;
-  uint j0 = group.x * 64u;
-  uint j = j0 + tid;
-  bool valid = (j < p.inter_dim);
-
-  float rsc = ((p.flags & 2u) != 0u) ? (1.0f / 64.0f)
-            : (((p.flags & 1u) != 0u) ? w2_meta[ulong(e) * (p.expert_w_meta_stride >> 2u)] : 1.0f);
-  ulong n_blk16 = ulong(p.inter_dim >> 4u);
-  const device uint2* w_base = reinterpret_cast<const device uint2*>(w2_data + ulong(e) * p.expert_w_data_stride);
-  const device uchar* s_base = w2_scale + ulong(e) * p.expert_w_scale_stride;
-  uint blk_j = j >> 4u;
-  uint sub_j = j & 15u;
-
-  threadgroup uint sm_tok[16];
-  threadgroup uint sm_gs[16];
-  for (uint c0 = 0u; c0 < cnt; c0 += 16u) {
-    uint nc = min(16u, cnt - c0);
-    if (tid < nc) {
-      uint pk = active_pk[s0 + c0 + tid];
-      sm_tok[tid] = pk >> 16u;
-      sm_gs[tid] = pk & 0xFFFFu;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (valid) {
-      float acc[16];
-      for (uint c = 0u; c < 16u; ++c) acc[c] = 0.0f;
-
-      for (uint d = 0u; d < p.D; ++d) {
-        uint2 pk_w = w_base[ulong(d) * n_blk16 + blk_j];
-        float sc = i2_e4m3_decode(s_base[ulong(d) * n_blk16 + blk_j]);
-        uint word = (sub_j < 8u) ? pk_w.x : pk_w.y;
-        uint nib = (word >> ((sub_j & 7u) * 4u)) & 15u;
-        float w_dj = I2_FP4_LUT[nib] * sc;
-        for (uint c = 0u; c < nc; ++c) {
-          acc[c] = fma(float(dY[ulong(sm_tok[c]) * p.D + d]), w_dj, acc[c]);
-        }
-      }
-      for (uint c = 0u; c < nc; ++c) {
-        d_mid_act[ulong(sm_gs[c]) * p.inter_dim + j] = bfloat(acc[c] * rsc);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+// Orthogonal weight-codec traits for resident NVFP4 & MXFP8 MoE backward kernels.
+struct MgI2BwdNvfp4Trait {
+  static inline float row_scale(const device float* w_meta, uint e, uint flags, ulong meta_stride) {
+    return ((flags & 2u) != 0u) ? (1.0f / 64.0f)
+         : (((flags & 1u) != 0u) ? w_meta[ulong(e) * (meta_stride >> 2u)] : 1.0f);
   }
-}
-
-// Stage 2 (MXFP8): d_mid_act[gslot, j] = sum_d dY[tok, d] * W2[e, d, j]
-[[kernel]] void mg_i2_moe_bwd_w2_nt_mxfp8(
-    const device bfloat* dY          [[buffer(0)]],
-    const device uint*   active_meta [[buffer(1)]],
-    const device uint*   active_exp  [[buffer(2)]],
-    const device uint*   active_off  [[buffer(3)]],
-    const device uint*   active_pk   [[buffer(4)]],
-    const device uchar*  w2_data     [[buffer(5)]],
-    const device uchar*  w2_scale    [[buffer(6)]],
-    device bfloat*       d_mid_act   [[buffer(7)]],
-    constant MgMoeBwdGemmDesc& p     [[buffer(8)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint2 group [[threadgroup_position_in_grid]]) {
-  uint ai = group.y;
-  if (ai >= active_meta[0]) return;
-  uint e = active_exp[ai];
-  uint s0 = active_off[ai];
-  uint cnt = active_off[ai + 1u] - s0;
-  uint j = group.x * 64u + tid;
-  bool valid = (j < p.inter_dim);
-
-  const device uchar* w_base = w2_data + ulong(e) * p.expert_w_data_stride;
-  const device uchar* s_base = w2_scale + ulong(e) * p.expert_w_scale_stride;
-  ulong row_s = ulong(p.inter_dim >> 5u);
-  uint blk_s = j >> 5u;
-
-  threadgroup uint sm_tok[16];
-  threadgroup uint sm_gs[16];
-  for (uint c0 = 0u; c0 < cnt; c0 += 16u) {
-    uint nc = min(16u, cnt - c0);
-    if (tid < nc) {
-      uint pk = active_pk[s0 + c0 + tid];
-      sm_tok[tid] = pk >> 16u;
-      sm_gs[tid] = pk & 0xFFFFu;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (valid) {
-      float acc[16];
-      for (uint c = 0u; c < 16u; ++c) acc[c] = 0.0f;
-      for (uint d = 0u; d < p.D; ++d) {
-        float w_dj = i2_e4m3_decode(w_base[ulong(d) * p.inter_dim + j]) * i2_e8m0_decode(s_base[ulong(d) * row_s + blk_s]);
-        for (uint c = 0u; c < nc; ++c) {
-          acc[c] = fma(float(dY[ulong(sm_tok[c]) * p.D + d]), w_dj, acc[c]);
-        }
-      }
-      for (uint c = 0u; c < nc; ++c) {
-        d_mid_act[ulong(sm_gs[c]) * p.inter_dim + j] = bfloat(acc[c]);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  static inline float load_elem(
+      const device uchar* w_base, const device uchar* s_base,
+      uint row, uint col, uint row_cols) {
+    ulong n_blk16 = ulong(row_cols >> 4u);
+    uint blk = col >> 4u;
+    uint sub = col & 15u;
+    const device uint2* wb = reinterpret_cast<const device uint2*>(w_base);
+    uint2 pk_w = wb[ulong(row) * n_blk16 + blk];
+    float sc = i2_e4m3_decode(s_base[ulong(row) * n_blk16 + blk]);
+    uint word = (sub < 8u) ? pk_w.x : pk_w.y;
+    uint nib = (word >> ((sub & 7u) * 4u)) & 15u;
+    return I2_FP4_LUT[nib] * sc;
   }
-}
-
-// Stage 3 (NVFP4): recompute (gate, up) + analytical SwiGLU bwd -> d_gu[gslot, 2*inter] & atomic d_tw[gslot]
-// Grid: ((inter_dim + 7)/8, E, 1), TG: (128, 1, 1) (matches mg_moe_grouped_nvfp4_gate_up_swiglu!)
-[[kernel]] void mg_i2_moe_bwd_gu_swiglu_nvfp4(
-    const device bfloat* X           [[buffer(0)]],
-    const device bfloat* d_mid_act   [[buffer(1)]], // [M * top_k, inter]
-    const device float*  tw          [[buffer(2)]], // [M * top_k]
-    const device uint*   active_meta [[buffer(3)]],
-    const device uint*   active_exp  [[buffer(4)]],
-    const device uint*   active_off  [[buffer(5)]],
-    const device uint*   active_pk   [[buffer(6)]],
-    const device uchar*  w13_data    [[buffer(7)]],
-    const device uchar*  w13_scale   [[buffer(8)]],
-    const device float*  w13_meta    [[buffer(9)]],
-    device bfloat*       d_gu_out    [[buffer(10)]], // [M * top_k, 2 * inter] (split: 0..N-1 gate, N..2N-1 up)
-    device atomic_float* d_tw_out    [[buffer(11)]], // [M * top_k] (zeroed prior)
-    constant MgMoeBwdGemmDesc& p     [[buffer(12)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint2 group [[threadgroup_position_in_grid]]) {
-  uint ai = group.y;
-  if (ai >= active_meta[0]) return;
-  uint e = active_exp[ai];
-  uint s0 = active_off[ai];
-  uint cnt = active_off[ai + 1u] - s0;
-  uint sub = lane >> 4u;
-  uint kl = lane & 15u;
-  uint n = group.x * 8u + sg * 2u + sub;
-  if (n >= p.inter_dim) return;
-
-  float rsc = ((p.flags & 2u) != 0u) ? (1.0f / 64.0f)
-            : (((p.flags & 1u) != 0u) ? w13_meta[ulong(e) * (p.expert_w_meta_stride >> 2u)] : 1.0f);
-  ulong n_blk16 = ulong(p.D >> 4u);
-  const device uint2* w_base = reinterpret_cast<const device uint2*>(w13_data + ulong(e) * p.expert_w_data_stride);
-  const device uchar* s_base = w13_scale + ulong(e) * p.expert_w_scale_stride;
-  const device uint2* wg_row = w_base + ulong(n) * n_blk16;
-  const device uchar* sg_row = s_base + ulong(n) * n_blk16;
-  const device uint2* wu_row = w_base + ulong(p.inter_dim + n) * n_blk16;
-  const device uchar* su_row = s_base + ulong(p.inter_dim + n) * n_blk16;
-
-  for (uint c = 0u; c < cnt; ++c) {
-    uint pk = active_pk[s0 + c];
-    uint tok = pk >> 16u;
-    uint gs = pk & 0xFFFFu;
-    const device vec<bfloat, 4>* xp = reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(tok) * p.D);
-    float ag = 0.0f, au = 0.0f;
+  static inline void dot_gate_up(
+      const device uchar* w_base, const device uchar* s_base,
+      uint n, uint inter_dim, uint D,
+      const device vec<bfloat, 4>* xp, uint kl,
+      thread float& ag, thread float& au) {
+    ulong n_blk16 = ulong(D >> 4u);
+    const device uint2* wb = reinterpret_cast<const device uint2*>(w_base);
+    const device uint2* wg_row = wb + ulong(n) * n_blk16;
+    const device uchar* sg_row = s_base + ulong(n) * n_blk16;
+    const device uint2* wu_row = wb + ulong(inter_dim + n) * n_blk16;
+    const device uchar* su_row = s_base + ulong(inter_dim + n) * n_blk16;
     for (uint blk = kl; blk < uint(n_blk16); blk += 16u) {
       uint b4 = blk << 2u;
       float4 f0, f1, f2, f3;
       i2_nvfp4_decode16(wg_row[blk], i2_e4m3_decode(sg_row[blk]), f0, f1, f2, f3);
-      ag += dot(f0, float4(xp[b4])) + dot(f1, float4(xp[b4 + 1u])) + dot(f2, float4(xp[b4 + 2u])) + dot(f3, float4(xp[b4 + 3u]));
+      ag += dot(f0, float4(xp[b4])) + dot(f1, float4(xp[b4 + 1u]))
+          + dot(f2, float4(xp[b4 + 2u])) + dot(f3, float4(xp[b4 + 3u]));
       i2_nvfp4_decode16(wu_row[blk], i2_e4m3_decode(su_row[blk]), f0, f1, f2, f3);
-      au += dot(f0, float4(xp[b4])) + dot(f1, float4(xp[b4 + 1u])) + dot(f2, float4(xp[b4 + 2u])) + dot(f3, float4(xp[b4 + 3u]));
-    }
-    // 16-lane sub-simd reduction
-    ag += simd_shuffle_xor(ag, 8u); ag += simd_shuffle_xor(ag, 4u);
-    ag += simd_shuffle_xor(ag, 2u); ag += simd_shuffle_xor(ag, 1u);
-    au += simd_shuffle_xor(au, 8u); au += simd_shuffle_xor(au, 4u);
-    au += simd_shuffle_xor(au, 2u); au += simd_shuffle_xor(au, 1u);
-    if (kl == 0u) {
-      float g = ag * rsc;
-      float u = au * rsc;
-      float sig_g = 1.0f / (1.0f + exp(-g));
-      float tg = (p.gate_softcap > 0.0f) ? i2_tanh_safe(g / p.gate_softcap) : g;
-      float fg = (p.gate_softcap > 0.0f) ? (p.gate_softcap * tg) : g;
-      float f_val = fg * sig_g;
-      float df_dg = ((p.gate_softcap > 0.0f) ? (1.0f - tg * tg) : 1.0f) * sig_g + fg * sig_g * (1.0f - sig_g);
-      float tu = (p.up_softcap > 0.0f) ? i2_tanh_safe(u / p.up_softcap) : u;
-      float u_val = (p.up_softcap > 0.0f) ? (p.up_softcap * tu) : u;
-      float du_du = (p.up_softcap > 0.0f) ? (1.0f - tu * tu) : 1.0f;
-
-      float dm = float(d_mid_act[ulong(gs) * p.inter_dim + n]);
-      float w_g = tw[gs];
-      atomic_fetch_add_explicit(&d_tw_out[gs], dm * (f_val * u_val), memory_order_relaxed);
-      float dm_w = dm * w_g;
-      ulong gbase = ulong(gs) * ulong(2u * p.inter_dim);
-      d_gu_out[gbase + n] = bfloat(dm_w * u_val * df_dg);
-      d_gu_out[gbase + p.inter_dim + n] = bfloat(dm_w * f_val * du_du);
+      au += dot(f0, float4(xp[b4])) + dot(f1, float4(xp[b4 + 1u]))
+          + dot(f2, float4(xp[b4 + 2u])) + dot(f3, float4(xp[b4 + 3u]));
     }
   }
-}
+};
 
-// Stage 3 (MXFP8)
-[[kernel]] void mg_i2_moe_bwd_gu_swiglu_mxfp8(
-    const device bfloat* X           [[buffer(0)]],
-    const device bfloat* d_mid_act   [[buffer(1)]],
-    const device float*  tw          [[buffer(2)]],
-    const device uint*   active_meta [[buffer(3)]],
-    const device uint*   active_exp  [[buffer(4)]],
-    const device uint*   active_off  [[buffer(5)]],
-    const device uint*   active_pk   [[buffer(6)]],
-    const device uchar*  w13_data    [[buffer(7)]],
-    const device uchar*  w13_scale   [[buffer(8)]],
-    device bfloat*       d_gu_out    [[buffer(9)]],
-    device atomic_float* d_tw_out    [[buffer(10)]],
-    constant MgMoeBwdGemmDesc& p     [[buffer(11)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint2 group [[threadgroup_position_in_grid]]) {
-  uint ai = group.y;
-  if (ai >= active_meta[0]) return;
-  uint e = active_exp[ai];
-  uint s0 = active_off[ai];
-  uint cnt = active_off[ai + 1u] - s0;
-  uint sub = lane >> 4u;
-  uint kl = lane & 15u;
-  uint n = group.x * 8u + sg * 2u + sub;
-  if (n >= p.inter_dim) return;
-
-  uint D4 = p.D >> 2u;
-  ulong row_s = ulong(p.D >> 5u);
-  const device uchar4* w_base = reinterpret_cast<const device uchar4*>(w13_data + ulong(e) * p.expert_w_data_stride);
-  const device uchar*  s_base = w13_scale + ulong(e) * p.expert_w_scale_stride;
-  const device uchar4* wg_row = w_base + ulong(n) * D4;
-  const device uchar*  sg_row = s_base + ulong(n) * row_s;
-  const device uchar4* wu_row = w_base + ulong(p.inter_dim + n) * D4;
-  const device uchar*  su_row = s_base + ulong(p.inter_dim + n) * row_s;
-
-  for (uint c = 0u; c < cnt; ++c) {
-    uint pk = active_pk[s0 + c];
-    uint tok = pk >> 16u;
-    uint gs = pk & 0xFFFFu;
-    const device vec<bfloat, 4>* xp = reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(tok) * p.D);
-    float ag = 0.0f, au = 0.0f;
+struct MgI2BwdMxfp8Trait {
+  static inline float row_scale(const device float*, uint, uint, ulong) { return 1.0f; }
+  static inline float load_elem(
+      const device uchar* w_base, const device uchar* s_base,
+      uint row, uint col, uint row_cols) {
+    ulong row_s = ulong(row_cols >> 5u);
+    return i2_e4m3_decode(w_base[ulong(row) * row_cols + col])
+         * i2_e8m0_decode(s_base[ulong(row) * row_s + (col >> 5u)]);
+  }
+  static inline void dot_gate_up(
+      const device uchar* w_base, const device uchar* s_base,
+      uint n, uint inter_dim, uint D,
+      const device vec<bfloat, 4>* xp, uint kl,
+      thread float& ag, thread float& au) {
+    uint D4 = D >> 2u;
+    ulong row_s = ulong(D >> 5u);
+    const device uchar4* wb = reinterpret_cast<const device uchar4*>(w_base);
+    const device uchar4* wg_row = wb + ulong(n) * D4;
+    const device uchar*  sg_row = s_base + ulong(n) * row_s;
+    const device uchar4* wu_row = wb + ulong(inter_dim + n) * D4;
+    const device uchar*  su_row = s_base + ulong(inter_dim + n) * row_s;
     for (uint i4 = kl; i4 < D4; i4 += 16u) {
       uchar4 wgw = wg_row[i4], wuw = wu_row[i4];
       float sgs = i2_e8m0_decode(sg_row[i4 >> 3u]);
@@ -1353,13 +1164,113 @@ inline void i2_nvfp4_decode16(uint2 pk, float sc, thread float4& f0, thread floa
       ag += dot(fg4, xv);
       au += dot(fu4, xv);
     }
+  }
+};
+
+// Shared NT-GEMM core for Stage 2 (w2_nt: INDEX_BY_TOK=true) & Stage 4 (w13_nt: INDEX_BY_TOK=false)
+template <typename Codec, bool INDEX_BY_TOK>
+inline void mg_i2_moe_bwd_nt_core(
+    const device bfloat* in_mat,
+    const device uint*   active_meta,
+    const device uint*   active_exp,
+    const device uint*   active_off,
+    const device uint*   active_pk,
+    const device uchar*  w_data,
+    const device uchar*  w_scale,
+    const device float*  w_meta,
+    device bfloat*       out_mat,
+    constant MgMoeBwdGemmDesc& p,
+    threadgroup uint*    sm_in_row,
+    threadgroup uint*    sm_gs,
+    uint tid,
+    uint2 group) {
+  uint ai = group.y;
+  if (ai >= active_meta[0]) return;
+  uint e = active_exp[ai];
+  uint s0 = active_off[ai];
+  uint cnt = active_off[ai + 1u] - s0;
+  uint in_cols  = INDEX_BY_TOK ? p.D : (2u * p.inter_dim);
+  uint out_cols = INDEX_BY_TOK ? p.inter_dim : p.D;
+  uint col = group.x * 64u + tid;
+  bool valid = (col < out_cols);
+
+  float rsc = Codec::row_scale(w_meta, e, p.flags, p.expert_w_meta_stride);
+  const device uchar* w_base = w_data + ulong(e) * p.expert_w_data_stride;
+  const device uchar* s_base = w_scale + ulong(e) * p.expert_w_scale_stride;
+
+  for (uint c0 = 0u; c0 < cnt; c0 += 16u) {
+    uint nc = min(16u, cnt - c0);
+    if (tid < nc) {
+      uint pk = active_pk[s0 + c0 + tid];
+      sm_gs[tid] = pk & 0xFFFFu;
+      sm_in_row[tid] = INDEX_BY_TOK ? (pk >> 16u) : (pk & 0xFFFFu);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (valid) {
+      float acc[16];
+      for (uint c = 0u; c < 16u; ++c) acc[c] = 0.0f;
+      for (uint r = 0u; r < in_cols; ++r) {
+        float w_rc = Codec::load_elem(w_base, s_base, r, col, out_cols);
+        for (uint c = 0u; c < nc; ++c) {
+          acc[c] = fma(float(in_mat[ulong(sm_in_row[c]) * in_cols + r]), w_rc, acc[c]);
+        }
+      }
+      for (uint c = 0u; c < nc; ++c) {
+        out_mat[ulong(sm_gs[c]) * out_cols + col] = bfloat(acc[c] * rsc);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// Shared Stage 3 core: recompute (gate, up) + analytical SwiGLU bwd -> d_gu & atomic d_tw
+template <typename Codec>
+inline void mg_i2_moe_bwd_gu_swiglu_core(
+    const device bfloat* X,
+    const device bfloat* d_mid_act,
+    const device float*  tw,
+    const device uint*   active_meta,
+    const device uint*   active_exp,
+    const device uint*   active_off,
+    const device uint*   active_pk,
+    const device uchar*  w13_data,
+    const device uchar*  w13_scale,
+    const device float*  w13_meta,
+    device bfloat*       d_gu_out,
+    device atomic_float* d_tw_out,
+    constant MgMoeBwdGemmDesc& p,
+    uint lane,
+    uint sg,
+    uint2 group) {
+  uint ai = group.y;
+  if (ai >= active_meta[0]) return;
+  uint e = active_exp[ai];
+  uint s0 = active_off[ai];
+  uint cnt = active_off[ai + 1u] - s0;
+  uint sub = lane >> 4u;
+  uint kl = lane & 15u;
+  uint n = group.x * 8u + sg * 2u + sub;
+  if (n >= p.inter_dim) return;
+
+  float rsc = Codec::row_scale(w13_meta, e, p.flags, p.expert_w_meta_stride);
+  const device uchar* w_base = w13_data + ulong(e) * p.expert_w_data_stride;
+  const device uchar* s_base = w13_scale + ulong(e) * p.expert_w_scale_stride;
+
+  for (uint c = 0u; c < cnt; ++c) {
+    uint pk = active_pk[s0 + c];
+    uint tok = pk >> 16u;
+    uint gs = pk & 0xFFFFu;
+    const device vec<bfloat, 4>* xp = reinterpret_cast<const device vec<bfloat, 4>*>(X + ulong(tok) * p.D);
+    float ag = 0.0f, au = 0.0f;
+    Codec::dot_gate_up(w_base, s_base, n, p.inter_dim, p.D, xp, kl, ag, au);
     ag += simd_shuffle_xor(ag, 8u); ag += simd_shuffle_xor(ag, 4u);
     ag += simd_shuffle_xor(ag, 2u); ag += simd_shuffle_xor(ag, 1u);
     au += simd_shuffle_xor(au, 8u); au += simd_shuffle_xor(au, 4u);
     au += simd_shuffle_xor(au, 2u); au += simd_shuffle_xor(au, 1u);
     if (kl == 0u) {
-      float g = ag, u = au;
-      float sig_g = 1.0f / (1.0f + exp(-g));
+      float g = ag * rsc;
+      float u = au * rsc;
+      float sig_g = i2_sigmoid(g);
       float tg = (p.gate_softcap > 0.0f) ? i2_tanh_safe(g / p.gate_softcap) : g;
       float fg = (p.gate_softcap > 0.0f) ? (p.gate_softcap * tg) : g;
       float f_val = fg * sig_g;
@@ -1379,112 +1290,112 @@ inline void i2_nvfp4_decode16(uint2 pk, float sc, thread float4& f0, thread floa
   }
 }
 
-// Stage 4 (NVFP4): dX_slot[gslot, k] = sum_{n<2*inter} d_gu[gslot, n] * W13[e, n, k]
-// Grid: ((D + 63)/64, E, 1), TG: (64, 1, 1)
-[[kernel]] void mg_i2_moe_bwd_w13_nt_nvfp4(
-    const device bfloat* d_gu        [[buffer(0)]],
-    const device uint*   active_meta [[buffer(1)]],
-    const device uint*   active_exp  [[buffer(2)]],
-    const device uint*   active_off  [[buffer(3)]],
-    const device uint*   active_pk   [[buffer(4)]],
-    const device uchar*  w13_data    [[buffer(5)]],
-    const device uchar*  w13_scale   [[buffer(6)]],
-    const device float*  w13_meta    [[buffer(7)]],
-    device bfloat*       dX_slot     [[buffer(8)]], // [M * top_k, D]
-    constant MgMoeBwdGemmDesc& p     [[buffer(9)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint2 group [[threadgroup_position_in_grid]]) {
-  uint ai = group.y;
-  if (ai >= active_meta[0]) return;
-  uint e = active_exp[ai];
-  uint s0 = active_off[ai];
-  uint cnt = active_off[ai + 1u] - s0;
-  uint k = group.x * 64u + tid;
-  bool valid = (k < p.D);
-
-  float rsc = ((p.flags & 2u) != 0u) ? (1.0f / 64.0f)
-            : (((p.flags & 1u) != 0u) ? w13_meta[ulong(e) * (p.expert_w_meta_stride >> 2u)] : 1.0f);
-  ulong n_blk16 = ulong(p.D >> 4u);
-  const device uint2* w_base = reinterpret_cast<const device uint2*>(w13_data + ulong(e) * p.expert_w_data_stride);
-  const device uchar* s_base = w13_scale + ulong(e) * p.expert_w_scale_stride;
-  uint blk_k = k >> 4u;
-  uint sub_k = k & 15u;
-  uint N2 = 2u * p.inter_dim;
-
-  threadgroup uint sm_gs[16];
-  for (uint c0 = 0u; c0 < cnt; c0 += 16u) {
-    uint nc = min(16u, cnt - c0);
-    if (tid < nc) sm_gs[tid] = active_pk[s0 + c0 + tid] & 0xFFFFu;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (valid) {
-      float acc[16];
-      for (uint c = 0u; c < 16u; ++c) acc[c] = 0.0f;
-      for (uint n = 0u; n < N2; ++n) {
-        uint2 pk_w = w_base[ulong(n) * n_blk16 + blk_k];
-        float sc = i2_e4m3_decode(s_base[ulong(n) * n_blk16 + blk_k]);
-        uint word = (sub_k < 8u) ? pk_w.x : pk_w.y;
-        uint nib = (word >> ((sub_k & 7u) * 4u)) & 15u;
-        float w_nk = I2_FP4_LUT[nib] * sc;
-        for (uint c = 0u; c < nc; ++c) {
-          acc[c] = fma(float(d_gu[ulong(sm_gs[c]) * N2 + n]), w_nk, acc[c]);
-        }
-      }
-      for (uint c = 0u; c < nc; ++c) {
-        dX_slot[ulong(sm_gs[c]) * p.D + k] = bfloat(acc[c] * rsc);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+// Stage 2 template: d_mid_act[gslot, j] = sum_d dY[tok, d] * W2[e, d, j]
+template <typename Codec>
+[[kernel]] void mg_i2_moe_bwd_w2_nt_t(
+    const device bfloat* dY [[buffer(0)]], const device uint* active_meta [[buffer(1)]],
+    const device uint* active_exp [[buffer(2)]], const device uint* active_off [[buffer(3)]],
+    const device uint* active_pk [[buffer(4)]], const device uchar* w2_data [[buffer(5)]],
+    const device uchar* w2_scale [[buffer(6)]], const device float* w2_meta [[buffer(7)]],
+    device bfloat* d_mid_act [[buffer(8)]], constant MgMoeBwdGemmDesc& p [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
+  threadgroup uint sm_in_row[16], sm_gs[16];
+  mg_i2_moe_bwd_nt_core<Codec, true>(dY, active_meta, active_exp, active_off, active_pk,
+      w2_data, w2_scale, w2_meta, d_mid_act, p, sm_in_row, sm_gs, tid, group);
 }
 
-// Stage 4 (MXFP8)
-[[kernel]] void mg_i2_moe_bwd_w13_nt_mxfp8(
-    const device bfloat* d_gu        [[buffer(0)]],
-    const device uint*   active_meta [[buffer(1)]],
-    const device uint*   active_exp  [[buffer(2)]],
-    const device uint*   active_off  [[buffer(3)]],
-    const device uint*   active_pk   [[buffer(4)]],
-    const device uchar*  w13_data    [[buffer(5)]],
-    const device uchar*  w13_scale   [[buffer(6)]],
-    device bfloat*       dX_slot     [[buffer(7)]],
-    constant MgMoeBwdGemmDesc& p     [[buffer(8)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint2 group [[threadgroup_position_in_grid]]) {
-  uint ai = group.y;
-  if (ai >= active_meta[0]) return;
-  uint e = active_exp[ai];
-  uint s0 = active_off[ai];
-  uint cnt = active_off[ai + 1u] - s0;
-  uint k = group.x * 64u + tid;
-  bool valid = (k < p.D);
-
-  const device uchar* w_base = w13_data + ulong(e) * p.expert_w_data_stride;
-  const device uchar* s_base = w13_scale + ulong(e) * p.expert_w_scale_stride;
-  ulong row_s = ulong(p.D >> 5u);
-  uint blk_s = k >> 5u;
-  uint N2 = 2u * p.inter_dim;
-
-  threadgroup uint sm_gs[16];
-  for (uint c0 = 0u; c0 < cnt; c0 += 16u) {
-    uint nc = min(16u, cnt - c0);
-    if (tid < nc) sm_gs[tid] = active_pk[s0 + c0 + tid] & 0xFFFFu;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (valid) {
-      float acc[16];
-      for (uint c = 0u; c < 16u; ++c) acc[c] = 0.0f;
-      for (uint n = 0u; n < N2; ++n) {
-        float w_nk = i2_e4m3_decode(w_base[ulong(n) * p.D + k]) * i2_e8m0_decode(s_base[ulong(n) * row_s + blk_s]);
-        for (uint c = 0u; c < nc; ++c) {
-          acc[c] = fma(float(d_gu[ulong(sm_gs[c]) * N2 + n]), w_nk, acc[c]);
-        }
-      }
-      for (uint c = 0u; c < nc; ++c) {
-        dX_slot[ulong(sm_gs[c]) * p.D + k] = bfloat(acc[c]);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+template <typename Codec>
+[[kernel]] void mg_i2_moe_bwd_w2_nt_t(
+    const device bfloat* dY [[buffer(0)]], const device uint* active_meta [[buffer(1)]],
+    const device uint* active_exp [[buffer(2)]], const device uint* active_off [[buffer(3)]],
+    const device uint* active_pk [[buffer(4)]], const device uchar* w2_data [[buffer(5)]],
+    const device uchar* w2_scale [[buffer(6)]], device bfloat* d_mid_act [[buffer(7)]],
+    constant MgMoeBwdGemmDesc& p [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
+  threadgroup uint sm_in_row[16], sm_gs[16];
+  mg_i2_moe_bwd_nt_core<Codec, true>(dY, active_meta, active_exp, active_off, active_pk,
+      w2_data, w2_scale, nullptr, d_mid_act, p, sm_in_row, sm_gs, tid, group);
 }
+
+// Stage 3 template: recompute (gate, up) + analytical SwiGLU bwd
+template <typename Codec>
+[[kernel]] void mg_i2_moe_bwd_gu_swiglu_t(
+    const device bfloat* X [[buffer(0)]], const device bfloat* d_mid_act [[buffer(1)]],
+    const device float* tw [[buffer(2)]], const device uint* active_meta [[buffer(3)]],
+    const device uint* active_exp [[buffer(4)]], const device uint* active_off [[buffer(5)]],
+    const device uint* active_pk [[buffer(6)]], const device uchar* w13_data [[buffer(7)]],
+    const device uchar* w13_scale [[buffer(8)]], const device float* w13_meta [[buffer(9)]],
+    device bfloat* d_gu_out [[buffer(10)]], device atomic_float* d_tw_out [[buffer(11)]],
+    constant MgMoeBwdGemmDesc& p [[buffer(12)]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
+  (void)tid;
+  mg_i2_moe_bwd_gu_swiglu_core<Codec>(X, d_mid_act, tw, active_meta, active_exp, active_off, active_pk,
+      w13_data, w13_scale, w13_meta, d_gu_out, d_tw_out, p, lane, sg, group);
+}
+
+template <typename Codec>
+[[kernel]] void mg_i2_moe_bwd_gu_swiglu_t(
+    const device bfloat* X [[buffer(0)]], const device bfloat* d_mid_act [[buffer(1)]],
+    const device float* tw [[buffer(2)]], const device uint* active_meta [[buffer(3)]],
+    const device uint* active_exp [[buffer(4)]], const device uint* active_off [[buffer(5)]],
+    const device uint* active_pk [[buffer(6)]], const device uchar* w13_data [[buffer(7)]],
+    const device uchar* w13_scale [[buffer(8)]], device bfloat* d_gu_out [[buffer(9)]],
+    device atomic_float* d_tw_out [[buffer(10)]], constant MgMoeBwdGemmDesc& p [[buffer(11)]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
+  (void)tid;
+  mg_i2_moe_bwd_gu_swiglu_core<Codec>(X, d_mid_act, tw, active_meta, active_exp, active_off, active_pk,
+      w13_data, w13_scale, nullptr, d_gu_out, d_tw_out, p, lane, sg, group);
+}
+
+// Stage 4 template: dX_slot[gslot, k] = sum_{n<2*inter} d_gu[gslot, n] * W13[e, n, k]
+template <typename Codec>
+[[kernel]] void mg_i2_moe_bwd_w13_nt_t(
+    const device bfloat* d_gu [[buffer(0)]], const device uint* active_meta [[buffer(1)]],
+    const device uint* active_exp [[buffer(2)]], const device uint* active_off [[buffer(3)]],
+    const device uint* active_pk [[buffer(4)]], const device uchar* w13_data [[buffer(5)]],
+    const device uchar* w13_scale [[buffer(6)]], const device float* w13_meta [[buffer(7)]],
+    device bfloat* dX_slot [[buffer(8)]], constant MgMoeBwdGemmDesc& p [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
+  threadgroup uint sm_in_row[16], sm_gs[16];
+  mg_i2_moe_bwd_nt_core<Codec, false>(d_gu, active_meta, active_exp, active_off, active_pk,
+      w13_data, w13_scale, w13_meta, dX_slot, p, sm_in_row, sm_gs, tid, group);
+}
+
+template <typename Codec>
+[[kernel]] void mg_i2_moe_bwd_w13_nt_t(
+    const device bfloat* d_gu [[buffer(0)]], const device uint* active_meta [[buffer(1)]],
+    const device uint* active_exp [[buffer(2)]], const device uint* active_off [[buffer(3)]],
+    const device uint* active_pk [[buffer(4)]], const device uchar* w13_data [[buffer(5)]],
+    const device uchar* w13_scale [[buffer(6)]], device bfloat* dX_slot [[buffer(7)]],
+    constant MgMoeBwdGemmDesc& p [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
+  threadgroup uint sm_in_row[16], sm_gs[16];
+  mg_i2_moe_bwd_nt_core<Codec, false>(d_gu, active_meta, active_exp, active_off, active_pk,
+      w13_data, w13_scale, nullptr, dX_slot, p, sm_in_row, sm_gs, tid, group);
+}
+
+template [[host_name("mg_i2_moe_bwd_w2_nt_nvfp4")]] [[kernel]] void mg_i2_moe_bwd_w2_nt_t<MgI2BwdNvfp4Trait>(
+    const device bfloat*, const device uint*, const device uint*, const device uint*, const device uint*,
+    const device uchar*, const device uchar*, const device float*, device bfloat*, constant MgMoeBwdGemmDesc&, uint, uint2);
+template [[host_name("mg_i2_moe_bwd_w2_nt_mxfp8")]] [[kernel]] void mg_i2_moe_bwd_w2_nt_t<MgI2BwdMxfp8Trait>(
+    const device bfloat*, const device uint*, const device uint*, const device uint*, const device uint*,
+    const device uchar*, const device uchar*, device bfloat*, constant MgMoeBwdGemmDesc&, uint, uint2);
+template [[host_name("mg_i2_moe_bwd_gu_swiglu_nvfp4")]] [[kernel]] void mg_i2_moe_bwd_gu_swiglu_t<MgI2BwdNvfp4Trait>(
+    const device bfloat*, const device bfloat*, const device float*, const device uint*, const device uint*,
+    const device uint*, const device uint*, const device uchar*, const device uchar*, const device float*,
+    device bfloat*, device atomic_float*, constant MgMoeBwdGemmDesc&, uint, uint, uint, uint2);
+template [[host_name("mg_i2_moe_bwd_gu_swiglu_mxfp8")]] [[kernel]] void mg_i2_moe_bwd_gu_swiglu_t<MgI2BwdMxfp8Trait>(
+    const device bfloat*, const device bfloat*, const device float*, const device uint*, const device uint*,
+    const device uint*, const device uint*, const device uchar*, const device uchar*,
+    device bfloat*, device atomic_float*, constant MgMoeBwdGemmDesc&, uint, uint, uint, uint2);
+template [[host_name("mg_i2_moe_bwd_w13_nt_nvfp4")]] [[kernel]] void mg_i2_moe_bwd_w13_nt_t<MgI2BwdNvfp4Trait>(
+    const device bfloat*, const device uint*, const device uint*, const device uint*, const device uint*,
+    const device uchar*, const device uchar*, const device float*, device bfloat*, constant MgMoeBwdGemmDesc&, uint, uint2);
+template [[host_name("mg_i2_moe_bwd_w13_nt_mxfp8")]] [[kernel]] void mg_i2_moe_bwd_w13_nt_t<MgI2BwdMxfp8Trait>(
+    const device bfloat*, const device uint*, const device uint*, const device uint*, const device uint*,
+    const device uchar*, const device uchar*, device bfloat*, constant MgMoeBwdGemmDesc&, uint, uint2);
 
 // Stage 5a: Reduce dX_slot[m*top_k + k, d] -> dX[m, d] (+= if accum)
 // Grid: ((D + 255)/256, M, 1), TG: (256, 1, 1)
@@ -1799,6 +1710,32 @@ struct MgI2SplitAttnDesc {
   float scale;
 };
 
+// Shared Pass-1 helper for split_attn_bwd_q and split_attn_bwd_kv_prep
+inline void i2_split_attn_bwd_pass1(
+    float q_d, float lse, float sg_val, float sig_g, float dg_out, float dop_out,
+    const device bfloat* K_p, const device bfloat* V_p,
+    const device bfloat* K_s, const device bfloat* V_s,
+    const device bfloat* rel_table, const device bfloat* d_ag_eff,
+    uint s_start, uint t_abs, uint t_s, uint h, uint hkv, uint c0, uint c1,
+    bool has_dag, bool has_dop, ulong rbase, constant MgI2SplitAttnDesc& p,
+    uint tid, uint lane, uint sg, threadgroup float* sm,
+    thread float& out_d, thread float& out_prem_d, thread float& d_sg_from_out, thread float& d_sg_from_ag) {
+  out_d = 0.0f;
+  out_prem_d = 0.0f;
+  d_sg_from_ag = 0.0f;
+  ulong ag_row = (ulong(h) * p.S + t_s) * (p.P + p.S);
+  for (uint s = s_start; s <= t_abs; ++s) {
+    float k_d, v_d;
+    i2_attn_load_split_kv(K_p, V_p, K_s, V_s, s, p.P, p.H_kv, hkv, p.D, tid, k_d, v_d);
+    float w_s = exp(i2_attn_score(q_d, k_d, p.scale, rel_table, rbase, t_abs - s, p.rel_extent, lane, sg, sm) - lse);
+    out_d += w_s * v_d;
+    if (has_dop && s >= c0 && s < c1) out_prem_d += w_s * v_d;
+    if (has_dag && tid == 0u) d_sg_from_ag += w_s * float(d_ag_eff[ag_row + s]);
+  }
+  float g_term = dg_out * out_d + (has_dop ? (dop_out * out_prem_d) : 0.0f);
+  d_sg_from_out = i2_tg_sum((tid < p.D) ? (g_term * sig_g) : 0.0f, lane, sg, 4u, sm);
+}
+
 [[kernel]] void mg_i2_split_attn_fwd(
     const device bfloat* Q_s       [[buffer(0)]], // [S, H_q, D]
     device bfloat*       K_p       [[buffer(1)]], // [P, H_kv, D] (written at cur_pos if flags&8)
@@ -1833,7 +1770,6 @@ struct MgI2SplitAttnDesc {
   bool write_op = (p.flags & 2u) != 0u;
   threadgroup float sm[16];
 
-  // In S==1 decode mode, scatter-write K_s[0], V_s[0] into K_p[eff_P], V_p[eff_P] once per KV head (zero race!)
   if (decode_mode && t_s == 0u && (h % gqa) == 0u && eff_P < p.P && tid < p.D) {
     ulong dst_kv = (ulong(eff_P) * p.H_kv + hkv) * p.D + tid;
     ulong src_kv = ulong(hkv) * p.D + tid;
@@ -1844,46 +1780,24 @@ struct MgI2SplitAttnDesc {
   ulong qbase = (ulong(t_s) * p.H_q + h) * p.D;
   ulong rbase = (ulong(t_s) * p.H_q + h) * p.rel_extent;
   float q_d = (tid < p.D) ? float(Q_s[qbase + tid]) : 0.0f;
-  uint s_start = (p.is_local != 0u && t_abs >= p.sliding_window) ? (t_abs + 1u - p.sliding_window) : 0u;
+  uint s_start = i2_attn_s_start(t_abs, p.is_local, p.sliding_window);
 
-  float m_max = -1e30f;
-  float l_sum = 0.0f;
-  float o_d = 0.0f;
-  float op_d = 0.0f;
+  float m_max = -1e30f, l_sum = 0.0f, o_d = 0.0f, op_d = 0.0f;
   for (uint s = s_start; s <= t_abs; ++s) {
     float k_d, v_d;
-    if (s < eff_P) {
-      ulong kvb = (ulong(s) * p.H_kv + hkv) * p.D;
-      k_d = (tid < p.D) ? float(K_p[kvb + tid]) : 0.0f;
-      v_d = (tid < p.D) ? float(V_p[kvb + tid]) : 0.0f;
-    } else {
-      ulong kvb = (ulong(s - eff_P) * p.H_kv + hkv) * p.D;
-      k_d = (tid < p.D) ? float(K_s[kvb + tid]) : 0.0f;
-      v_d = (tid < p.D) ? float(V_s[kvb + tid]) : 0.0f;
-    }
-    float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * p.scale;
-    uint dist = t_abs - s;
-    float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
-    float sc = qk + rb;
-    float m_new = max(m_max, sc);
-    float alpha = exp(m_max - m_new);
-    float w_s = exp(sc - m_new);
-    l_sum = l_sum * alpha + w_s;
-    o_d = o_d * alpha + w_s * v_d;
+    i2_attn_load_split_kv(K_p, V_p, K_s, V_s, s, eff_P, p.H_kv, hkv, p.D, tid, k_d, v_d);
+    float sc = i2_attn_score(q_d, k_d, p.scale, rel_table, rbase, t_abs - s, p.rel_extent, lane, sg, sm);
+    float2 aw = i2_attn_online_step(sc, v_d, m_max, l_sum, o_d);
     if (write_op) {
-      op_d = op_d * alpha + ((s >= c0 && s < c1) ? (w_s * v_d) : 0.0f);
+      op_d = op_d * aw.x + ((s >= c0 && s < c1) ? (aw.y * v_d) : 0.0f);
     }
-    m_max = m_new;
   }
   float lse = m_max + log(max(l_sum, 1e-20f));
   if (tid == 0u) lse_out[ulong(t_s) * p.H_q + h] = lse;
 
-  float sink_v = float(sinks[ulong(t_s) * p.H_q + h]);
-  float sg_val = 1.0f / (1.0f + exp(-(lse - sink_v)));
+  float sg_val = i2_sigmoid(lse - float(sinks[ulong(t_s) * p.H_q + h]));
   if (tid < p.D) {
-    float inv_l = 1.0f / max(l_sum, 1e-20f);
-    float g_d = 1.0f / (1.0f + exp(-float(gate[qbase + tid])));
-    float mult = inv_l * g_d * sg_val;
+    float mult = (1.0f / max(l_sum, 1e-20f)) * i2_sigmoid(float(gate[qbase + tid])) * sg_val;
     gated_out[qbase + tid] = bfloat(o_d * mult);
     if (write_op) o_prem_out[qbase + tid] = bfloat(op_d * mult);
   }
@@ -1893,16 +1807,10 @@ struct MgI2SplitAttnDesc {
       if (s < s_start || s > t_abs) ag_eff_w[ag_row + s] = bfloat(0.0f);
     }
     for (uint s = s_start; s <= t_abs; ++s) {
-      float k_d;
-      if (s < eff_P) {
-        k_d = (tid < p.D) ? float(K_p[(ulong(s) * p.H_kv + hkv) * p.D + tid]) : 0.0f;
-      } else {
-        k_d = (tid < p.D) ? float(K_s[(ulong(s - eff_P) * p.H_kv + hkv) * p.D + tid]) : 0.0f;
-      }
-      float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * p.scale;
-      uint dist = t_abs - s;
-      float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
-      if (tid == 0u) ag_eff_w[ag_row + s] = bfloat(exp(qk + rb - lse) * sg_val);
+      float k_d, v_d_unused;
+      i2_attn_load_split_kv(K_p, V_p, K_s, V_s, s, eff_P, p.H_kv, hkv, p.D, tid, k_d, v_d_unused);
+      float sc = i2_attn_score(q_d, k_d, p.scale, rel_table, rbase, t_abs - s, p.rel_extent, lane, sg, sm);
+      if (tid == 0u) ag_eff_w[ag_row + s] = bfloat(exp(sc - lse) * sg_val);
     }
   }
 }
@@ -1932,8 +1840,7 @@ struct MgI2SplitAttnDesc {
   uint t_s = tgid / p.H_q;
   uint h = tgid % p.H_q;
   if (t_s >= p.S) return;
-  uint gqa = p.H_q / p.H_kv;
-  uint hkv = h / gqa;
+  uint hkv = h / (p.H_q / p.H_kv);
   uint L = p.P + p.S;
   uint t_abs = p.P + t_s;
   uint c0 = p.c_start;
@@ -1946,77 +1853,46 @@ struct MgI2SplitAttnDesc {
   ulong rbase = (ulong(t_s) * p.H_q + h) * p.rel_extent;
   float q_d = (tid < p.D) ? float(Q_s[qbase + tid]) : 0.0f;
   float lse = lse_in[ulong(t_s) * p.H_q + h];
-  float sink_v = float(sinks[ulong(t_s) * p.H_q + h]);
-  float sg_val = 1.0f / (1.0f + exp(-(lse - sink_v)));
-  float sig_g = (tid < p.D) ? (1.0f / (1.0f + exp(-float(gate[qbase + tid])))) : 0.0f;
+  float sg_val = i2_sigmoid(lse - float(sinks[ulong(t_s) * p.H_q + h]));
+  float sig_g = (tid < p.D) ? i2_sigmoid(float(gate[qbase + tid])) : 0.0f;
   float dg_out = (tid < p.D) ? float(d_gated[qbase + tid]) : 0.0f;
   float dop_out = (has_dop && tid < p.D) ? float(d_o_prem[qbase + tid]) : 0.0f;
-  uint s_start = (p.is_local != 0u && t_abs >= p.sliding_window) ? (t_abs + 1u - p.sliding_window) : 0u;
+  uint s_start = i2_attn_s_start(t_abs, p.is_local, p.sliding_window);
 
   for (uint e = tid; e < p.rel_extent; e += 128u) d_rel_table[rbase + e] = bfloat(0.0f);
 
-  float out_d = 0.0f;
-  float out_prem_d = 0.0f;
-  float d_sg_from_ag = 0.0f;
-  ulong ag_row = (ulong(h) * p.S + t_s) * L;
-  for (uint s = s_start; s <= t_abs; ++s) {
-    float k_d, v_d;
-    if (s < p.P) {
-      ulong kvb = (ulong(s) * p.H_kv + hkv) * p.D;
-      k_d = (tid < p.D) ? float(K_p[kvb + tid]) : 0.0f;
-      v_d = (tid < p.D) ? float(V_p[kvb + tid]) : 0.0f;
-    } else {
-      ulong kvb = (ulong(s - p.P) * p.H_kv + hkv) * p.D;
-      k_d = (tid < p.D) ? float(K_s[kvb + tid]) : 0.0f;
-      v_d = (tid < p.D) ? float(V_s[kvb + tid]) : 0.0f;
-    }
-    float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * p.scale;
-    uint dist = t_abs - s;
-    float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
-    float w_s = exp(qk + rb - lse);
-    out_d += w_s * v_d;
-    if (has_dop && s >= c0 && s < c1) out_prem_d += w_s * v_d;
-    if (has_dag && tid == 0u) d_sg_from_ag += w_s * float(d_ag_eff[ag_row + s]);
-  }
+  float out_d, out_prem_d, d_sg_from_out, d_sg_from_ag;
+  i2_split_attn_bwd_pass1(q_d, lse, sg_val, sig_g, dg_out, dop_out,
+      K_p, V_p, K_s, V_s, rel_table, d_ag_eff,
+      s_start, t_abs, t_s, h, hkv, c0, c1, has_dag, has_dop, rbase, p,
+      tid, lane, sg, sm, out_d, out_prem_d, d_sg_from_out, d_sg_from_ag);
 
   float d_out_whole = dg_out * sig_g * sg_val;
   float d_out_prem  = dop_out * sig_g * sg_val;
   float g_term = dg_out * out_d + (has_dop ? (dop_out * out_prem_d) : 0.0f);
-  if (tid < p.D) {
-    d_gate[qbase + tid] = bfloat(g_term * sg_val * sig_g * (1.0f - sig_g));
-  }
-  float d_sg_from_out = i2_tg_sum((tid < p.D) ? (g_term * sig_g) : 0.0f, lane, sg, 4u, sm);
+  if (tid < p.D) d_gate[qbase + tid] = bfloat(g_term * sg_val * sig_g * (1.0f - sig_g));
   if (tid == 0u) {
-    sm[9] = d_sg_from_out + d_sg_from_ag;
-    sm[10] = d_sg_from_out * sg_val + (has_dag ? (d_sg_from_ag * sg_val) : 0.0f);
+    float D_dot_0, d_lms_0;
+    i2_attn_sink_d_terms(d_sg_from_out, d_sg_from_ag, sg_val, has_dag, D_dot_0, d_lms_0);
+    sm[9] = d_lms_0;
+    sm[10] = D_dot_0;
+    d_sinks[ulong(t_s) * p.H_q + h] = bfloat(-d_lms_0);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float d_sg = sm[9];
+  float d_lse_minus_sink = sm[9];
   float D_dot = sm[10];
-  float d_lse_minus_sink = d_sg * sg_val * (1.0f - sg_val);
-  if (tid == 0u) d_sinks[ulong(t_s) * p.H_q + h] = bfloat(-d_lse_minus_sink);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   float dq_d = 0.0f;
+  ulong ag_row = (ulong(h) * p.S + t_s) * L;
   for (uint s = s_start; s <= t_abs; ++s) {
     float k_d, v_d;
-    if (s < p.P) {
-      ulong kvb = (ulong(s) * p.H_kv + hkv) * p.D;
-      k_d = (tid < p.D) ? float(K_p[kvb + tid]) : 0.0f;
-      v_d = (tid < p.D) ? float(V_p[kvb + tid]) : 0.0f;
-    } else {
-      ulong kvb = (ulong(s - p.P) * p.H_kv + hkv) * p.D;
-      k_d = (tid < p.D) ? float(K_s[kvb + tid]) : 0.0f;
-      v_d = (tid < p.D) ? float(V_s[kvb + tid]) : 0.0f;
-    }
-    float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * p.scale;
-    float d_out_s = d_out_whole + ((has_dop && s >= c0 && s < c1) ? d_out_prem : 0.0f);
-    float dw_out = i2_tg_sum(d_out_s * v_d, lane, sg, 4u, sm);
+    i2_attn_load_split_kv(K_p, V_p, K_s, V_s, s, p.P, p.H_kv, hkv, p.D, tid, k_d, v_d);
     uint dist = t_abs - s;
-    float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
-    float w_s = exp(qk + rb - lse);
+    float w_s = exp(i2_attn_score(q_d, k_d, p.scale, rel_table, rbase, dist, p.rel_extent, lane, sg, sm) - lse);
+    float d_out_s = d_out_whole + ((has_dop && s >= c0 && s < c1) ? d_out_prem : 0.0f);
     float dw_ag = has_dag ? (float(d_ag_eff[ag_row + s]) * sg_val) : 0.0f;
-    float d_sc = w_s * (dw_out + dw_ag - D_dot + d_lse_minus_sink);
+    float d_sc = i2_attn_bwd_dscore(w_s, d_out_s, v_d, dw_ag, D_dot, d_lse_minus_sink, lane, sg, sm);
     dq_d += d_sc * p.scale * k_d;
     if (tid == 0u && dist < p.rel_extent) d_rel_table[rbase + dist] = bfloat(d_sc);
   }
@@ -2046,9 +1922,7 @@ struct MgI2SplitAttnDesc {
   uint t_s = tgid / p.H_q;
   uint h = tgid % p.H_q;
   if (t_s >= p.S) return;
-  uint gqa = p.H_q / p.H_kv;
-  uint hkv = h / gqa;
-  uint L = p.P + p.S;
+  uint hkv = h / (p.H_q / p.H_kv);
   uint t_abs = p.P + t_s;
   uint c0 = p.c_start;
   uint c1 = (p.c_end > 0u && p.c_end <= p.P) ? p.c_end : p.P;
@@ -2060,42 +1934,20 @@ struct MgI2SplitAttnDesc {
   ulong rbase = (ulong(t_s) * p.H_q + h) * p.rel_extent;
   float q_d = (tid < p.D) ? float(Q_s[qbase + tid]) : 0.0f;
   float lse = lse_in[ulong(t_s) * p.H_q + h];
-  float sink_v = float(sinks[ulong(t_s) * p.H_q + h]);
-  float sg_val = 1.0f / (1.0f + exp(-(lse - sink_v)));
-  float sig_g = (tid < p.D) ? (1.0f / (1.0f + exp(-float(gate[qbase + tid])))) : 0.0f;
+  float sg_val = i2_sigmoid(lse - float(sinks[ulong(t_s) * p.H_q + h]));
+  float sig_g = (tid < p.D) ? i2_sigmoid(float(gate[qbase + tid])) : 0.0f;
   float dg_out = (tid < p.D) ? float(d_gated[qbase + tid]) : 0.0f;
   float dop_out = (has_dop && tid < p.D) ? float(d_o_prem[qbase + tid]) : 0.0f;
-  uint s_start = (p.is_local != 0u && t_abs >= p.sliding_window) ? (t_abs + 1u - p.sliding_window) : 0u;
+  uint s_start = i2_attn_s_start(t_abs, p.is_local, p.sliding_window);
 
-  float out_d = 0.0f;
-  float out_prem_d = 0.0f;
-  float d_sg_from_ag = 0.0f;
-  ulong ag_row = (ulong(h) * p.S + t_s) * L;
-  for (uint s = s_start; s <= t_abs; ++s) {
-    float k_d, v_d;
-    if (s < p.P) {
-      ulong kvb = (ulong(s) * p.H_kv + hkv) * p.D;
-      k_d = (tid < p.D) ? float(K_p[kvb + tid]) : 0.0f;
-      v_d = (tid < p.D) ? float(V_p[kvb + tid]) : 0.0f;
-    } else {
-      ulong kvb = (ulong(s - p.P) * p.H_kv + hkv) * p.D;
-      k_d = (tid < p.D) ? float(K_s[kvb + tid]) : 0.0f;
-      v_d = (tid < p.D) ? float(V_s[kvb + tid]) : 0.0f;
-    }
-    float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * p.scale;
-    uint dist = t_abs - s;
-    float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
-    float w_s = exp(qk + rb - lse);
-    out_d += w_s * v_d;
-    if (has_dop && s >= c0 && s < c1) out_prem_d += w_s * v_d;
-    if (has_dag && tid == 0u) d_sg_from_ag += w_s * float(d_ag_eff[ag_row + s]);
-  }
-  float g_term = dg_out * out_d + (has_dop ? (dop_out * out_prem_d) : 0.0f);
-  float d_sg_from_out = i2_tg_sum((tid < p.D) ? (g_term * sig_g) : 0.0f, lane, sg, 4u, sm);
+  float out_d, out_prem_d, d_sg_from_out, d_sg_from_ag;
+  i2_split_attn_bwd_pass1(q_d, lse, sg_val, sig_g, dg_out, dop_out,
+      K_p, V_p, K_s, V_s, rel_table, d_ag_eff,
+      s_start, t_abs, t_s, h, hkv, c0, c1, has_dag, has_dop, rbase, p,
+      tid, lane, sg, sm, out_d, out_prem_d, d_sg_from_out, d_sg_from_ag);
   if (tid == 0u) {
-    float d_sg = d_sg_from_out + d_sg_from_ag;
-    float D_dot = d_sg_from_out * sg_val + (has_dag ? (d_sg_from_ag * sg_val) : 0.0f);
-    float d_lms = d_sg * sg_val * (1.0f - sg_val);
+    float D_dot, d_lms;
+    i2_attn_sink_d_terms(d_sg_from_out, d_sg_from_ag, sg_val, has_dag, D_dot, d_lms);
     ulong idx = (ulong(t_s) * p.H_q + h) * 2ul;
     prep_out[idx + 0u] = D_dot;
     prep_out[idx + 1u] = d_lms;
@@ -2142,15 +1994,14 @@ struct MgI2SplitAttnDesc {
 
   bool is_pref = (s < p.P);
   ulong kvb = (ulong(is_pref ? s : (s - p.P)) * p.H_kv + hkv) * p.D;
-  float k_d = (tid < p.D) ? float(is_pref ? K_p[kvb + tid] : K_s[kvb + tid]) : 0.0f;
-  float v_d = (tid < p.D) ? float(is_pref ? V_p[kvb + tid] : V_s[kvb + tid]) : 0.0f;
+  float k_d, v_d;
+  i2_attn_load_split_kv(K_p, V_p, K_s, V_s, s, p.P, p.H_kv, hkv, p.D, tid, k_d, v_d);
 
   uint t_s_start = is_pref ? 0u : (s - p.P);
   uint t_abs_end = (p.is_local != 0u) ? min(L, s + p.sliding_window) : L;
   uint t_s_end = (t_abs_end > p.P) ? (t_abs_end - p.P) : 0u;
 
-  float dk_d = 0.0f;
-  float dv_d = 0.0f;
+  float dk_d = 0.0f, dv_d = 0.0f;
   for (uint gh = 0u; gh < gqa; ++gh) {
     uint h = hkv * gqa + gh;
     for (uint t_s = t_s_start; t_s < t_s_end; ++t_s) {
@@ -2159,9 +2010,8 @@ struct MgI2SplitAttnDesc {
       ulong rbase = (ulong(t_s) * p.H_q + h) * p.rel_extent;
       float q_d = (tid < p.D) ? float(Q_s[qbase + tid]) : 0.0f;
       float lse = lse_in[ulong(t_s) * p.H_q + h];
-      float sink_v = float(sinks[ulong(t_s) * p.H_q + h]);
-      float sg_val = 1.0f / (1.0f + exp(-(lse - sink_v)));
-      float sig_g = (tid < p.D) ? (1.0f / (1.0f + exp(-float(gate[qbase + tid])))) : 0.0f;
+      float sg_val = i2_sigmoid(lse - float(sinks[ulong(t_s) * p.H_q + h]));
+      float sig_g = (tid < p.D) ? i2_sigmoid(float(gate[qbase + tid])) : 0.0f;
       float dg_out = (tid < p.D) ? float(d_gated[qbase + tid]) : 0.0f;
       float dop_out = (in_prem && tid < p.D) ? float(d_o_prem[qbase + tid]) : 0.0f;
       float d_out_s = (dg_out + dop_out) * sig_g * sg_val;
@@ -2170,13 +2020,9 @@ struct MgI2SplitAttnDesc {
       float D_dot = prep_in[pidx + 0u];
       float d_lms = prep_in[pidx + 1u];
 
-      float qk = i2_tg_sum(q_d * k_d, lane, sg, 4u, sm) * p.scale;
-      uint dist = t_abs - s;
-      float rb = (dist < p.rel_extent) ? float(rel_table[rbase + dist]) : 0.0f;
-      float w_s = exp(qk + rb - lse);
-      float dw_out = i2_tg_sum(d_out_s * v_d, lane, sg, 4u, sm);
+      float w_s = exp(i2_attn_score(q_d, k_d, p.scale, rel_table, rbase, t_abs - s, p.rel_extent, lane, sg, sm) - lse);
       float dw_ag = has_dag ? (float(d_ag_eff[(ulong(h) * p.S + t_s) * L + s]) * sg_val) : 0.0f;
-      float d_sc = w_s * (dw_out + dw_ag - D_dot + d_lms);
+      float d_sc = i2_attn_bwd_dscore(w_s, d_out_s, v_d, dw_ag, D_dot, d_lms, lane, sg, sm);
       dk_d += d_sc * p.scale * q_d;
       dv_d += w_s * d_out_s;
     }
@@ -2218,6 +2064,104 @@ static inline float i2_gumbel_from_key(ulong key) {
   return -log(-log(u));
 }
 
+struct I2BoltzmannAgg {
+  float g_max, g_sum, g_gumb, g_sc, g_lp, g_cur;
+  int   g_id;
+};
+
+inline I2BoltzmannAgg i2_vocab_boltzmann_scan_range(
+    const device bfloat* grad_e, const device bfloat* embed_w,
+    const device uchar* allowed_vocab, const device bfloat* final_h,
+    const device bfloat* unembed_w, const device float* lse_prev,
+    const device uint* seed_buf, constant MgVocabBoltzmannDesc& p,
+    uint t, int cur_id, uint v0, uint v1,
+    threadgroup float* sm_g, threadgroup float* sm_h,
+    threadgroup float* sm_red, threadgroup float* sm_pack, threadgroup int* sm_id,
+    uint tid, uint lane, uint sg) {
+  bool has_grad = ((p.flags & 1u) != 0u) && (p.beta != 0.0f);
+  bool prev_shift = (p.flags & 2u) != 0u;
+  bool has_lse = (p.flags & 4u) != 0u;
+  uint h_t = (prev_shift && t > 0u) ? (t - 1u) : t;
+  threadgroup float* sm_max  = sm_pack + 0u;
+  threadgroup float* sm_sum  = sm_pack + 8u;
+  threadgroup float* sm_gumb = sm_pack + 16u;
+  threadgroup float* sm_sc   = sm_pack + 24u;
+  threadgroup float* sm_lp   = sm_pack + 32u;
+  threadgroup float* sm_cur  = sm_pack + 40u;
+
+  float base_dot = 0.0f;
+  for (uint d = tid; d < p.D; d += 256u) {
+    sm_h[d] = float(final_h[ulong(h_t) * p.D + d]);
+    if (has_grad) {
+      float g = float(grad_e[ulong(t) * p.D + d]);
+      sm_g[d] = g;
+      if (cur_id >= 0 && uint(cur_id) < p.V) {
+        base_dot += g * float(embed_w[ulong(cur_id) * p.D + d]);
+      }
+    }
+  }
+  float g_dot_ecur = has_grad ? i2_tg_sum(base_dot, lane, sg, 8u, sm_red) : 0.0f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float lse_p = has_lse ? lse_prev[h_t] : 0.0f;
+  ulong seed_base = ((ulong(seed_buf[0]) << 32) | ulong(seed_buf[1])) ^ (ulong(t + 1u) * 0x517cc1b727220a95ul);
+  const uint D4 = p.D >> 2u;
+  const threadgroup float4* g4 = reinterpret_cast<const threadgroup float4*>(sm_g);
+  const threadgroup float4* h4 = reinterpret_cast<const threadgroup float4*>(sm_h);
+
+  float loc_max = -1e30f, loc_sum = 0.0f, best_gumb = -1e30f, best_sc = -1e30f, best_lp = -1e30f, cur_sc = -1e30f;
+  int best_id = cur_id;
+
+  for (uint v = v0 + sg; v < v1; v += 8u) {
+    if (allowed_vocab[v] == 0u) continue;
+    const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(unembed_w + ulong(v) * p.D);
+    float hacc = 0.0f;
+    for (uint d4 = lane; d4 < D4; d4 += 32u) hacc += dot(h4[d4], float4(w4[d4]));
+    float raw_lg = simd_sum(hacc);
+    float g_dot_ev = 0.0f;
+    if (has_grad) {
+      const device vec<bfloat, 4>* e4 = reinterpret_cast<const device vec<bfloat, 4>*>(embed_w + ulong(v) * p.D);
+      float gacc = 0.0f;
+      for (uint d4 = lane; d4 < D4; d4 += 32u) gacc += dot(g4[d4], float4(e4[d4]));
+      g_dot_ev = simd_sum(gacc);
+    }
+    if (lane == 0u) {
+      float lg = (p.softcap > 0.0f) ? (p.softcap * i2_tanh_safe(raw_lg / p.softcap)) : raw_lg;
+      float lp_v = lg - lse_p;
+      float tilt = has_grad ? (-0.5f * p.beta * (g_dot_ev - g_dot_ecur)) : 0.0f;
+      if (has_grad && p.grad_clip > 0.0f) tilt = clamp(tilt, -p.grad_clip, p.grad_clip);
+      float sc = lp_v * p.inv_temp_prior + tilt;
+      if (int(v) == cur_id) cur_sc = sc;
+      float mn = max(loc_max, sc);
+      loc_sum = loc_sum * exp(loc_max - mn) + exp(sc - mn);
+      loc_max = mn;
+      float gumb = sc + i2_gumbel_from_key(seed_base ^ (ulong(v) * 0x9e3779b97f4a7c15ul));
+      if (gumb > best_gumb) {
+        best_gumb = gumb; best_sc = sc; best_lp = lp_v; best_id = int(v);
+      }
+    }
+  }
+  if (lane == 0u) {
+    sm_max[sg] = loc_max; sm_sum[sg] = loc_sum; sm_gumb[sg] = best_gumb;
+    sm_sc[sg] = best_sc;  sm_lp[sg] = best_lp;  sm_id[sg] = best_id; sm_cur[sg] = cur_sc;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  I2BoltzmannAgg out = {-1e30f, 0.0f, -1e30f, -1e30f, -1e30f, -1e30f, cur_id};
+  if (tid == 0u) {
+    for (uint s = 0u; s < 8u; ++s) {
+      out.g_max = max(out.g_max, sm_max[s]);
+      if (sm_gumb[s] > out.g_gumb) {
+        out.g_gumb = sm_gumb[s]; out.g_sc = sm_sc[s]; out.g_lp = sm_lp[s]; out.g_id = sm_id[s];
+      }
+      if (sm_cur[s] > out.g_cur) out.g_cur = sm_cur[s];
+    }
+    for (uint s = 0u; s < 8u; ++s) {
+      if (sm_max[s] > -1e20f) out.g_sum += sm_sum[s] * exp(sm_max[s] - out.g_max);
+    }
+  }
+  return out;
+}
+
 [[kernel]] void mg_i2_vocab_boltzmann_sample(
     const device bfloat* grad_e        [[buffer(0)]], // [T, D] (opt if flags&1 == 0)
     const device bfloat* embed_w       [[buffer(1)]], // [V, D] (opt if flags&1 == 0)
@@ -2248,128 +2192,19 @@ static inline float i2_gumbel_from_key(ulong key) {
     }
     return;
   }
-
-  bool has_grad = ((p.flags & 1u) != 0u) && (p.beta != 0.0f);
-  bool prev_shift = (p.flags & 2u) != 0u;
-  bool has_lse = (p.flags & 4u) != 0u;
-  uint h_t = (prev_shift && t > 0u) ? (t - 1u) : t;
-
-  threadgroup float sm_g[2304];
-  threadgroup float sm_h[2304];
-  threadgroup float sm_red[16];
-  threadgroup float sm_max[8];
-  threadgroup float sm_sum[8];
-  threadgroup float sm_gumb[8];
-  threadgroup float sm_sc[8];
-  threadgroup float sm_lp[8];
-  threadgroup int   sm_id[8];
-  threadgroup float sm_cur[8];
-
-  float base_dot = 0.0f;
-  for (uint d = tid; d < p.D; d += 256u) {
-    sm_h[d] = float(final_h[ulong(h_t) * p.D + d]);
-    if (has_grad) {
-      float g = float(grad_e[ulong(t) * p.D + d]);
-      sm_g[d] = g;
-      if (cur_id >= 0 && uint(cur_id) < p.V) {
-        base_dot += g * float(embed_w[ulong(cur_id) * p.D + d]);
-      }
-    }
-  }
-  float g_dot_ecur = has_grad ? i2_tg_sum(base_dot, lane, sg, 8u, sm_red) : 0.0f;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  float lse_p = has_lse ? lse_prev[h_t] : 0.0f;
-  ulong seed_base = (ulong(seed_buf[0]) << 32) | ulong(seed_buf[1]);
-  seed_base ^= ulong(t + 1u) * 0x517cc1b727220a95ul;
-
-  const uint D4 = p.D >> 2u;
-  const threadgroup float4* g4 = reinterpret_cast<const threadgroup float4*>(sm_g);
-  const threadgroup float4* h4 = reinterpret_cast<const threadgroup float4*>(sm_h);
-
-  float loc_max = -1e30f;
-  float loc_sum = 0.0f;
-  float best_gumb = -1e30f;
-  float best_sc = -1e30f;
-  float best_lp = -1e30f;
-  int   best_id = cur_id;
-  float cur_sc = -1e30f;
-
-  for (uint v = sg; v < p.V; v += 8u) {
-    if (allowed_vocab[v] == 0u) continue;
-    const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(unembed_w + ulong(v) * p.D);
-    float hacc = 0.0f;
-    for (uint d4 = lane; d4 < D4; d4 += 32u) {
-      hacc += dot(h4[d4], float4(w4[d4]));
-    }
-    float raw_lg = simd_sum(hacc);
-    float g_dot_ev = 0.0f;
-    if (has_grad) {
-      const device vec<bfloat, 4>* e4 = reinterpret_cast<const device vec<bfloat, 4>*>(embed_w + ulong(v) * p.D);
-      float gacc = 0.0f;
-      for (uint d4 = lane; d4 < D4; d4 += 32u) {
-        gacc += dot(g4[d4], float4(e4[d4]));
-      }
-      g_dot_ev = simd_sum(gacc);
-    }
-    if (lane == 0u) {
-      float lg = (p.softcap > 0.0f) ? (p.softcap * i2_tanh_safe(raw_lg / p.softcap)) : raw_lg;
-      float lp_v = lg - lse_p;
-      float tilt = has_grad ? (-0.5f * p.beta * (g_dot_ev - g_dot_ecur)) : 0.0f;
-      if (has_grad && p.grad_clip > 0.0f) {
-        tilt = clamp(tilt, -p.grad_clip, p.grad_clip);
-      }
-      float sc = lp_v * p.inv_temp_prior + tilt;
-      if (int(v) == cur_id) cur_sc = sc;
-      float mn = max(loc_max, sc);
-      loc_sum = loc_sum * exp(loc_max - mn) + exp(sc - mn);
-      loc_max = mn;
-      float gumb = sc + i2_gumbel_from_key(seed_base ^ (ulong(v) * 0x9e3779b97f4a7c15ul));
-      if (gumb > best_gumb) {
-        best_gumb = gumb;
-        best_sc = sc;
-        best_lp = lp_v;
-        best_id = int(v);
-      }
-    }
-  }
-  if (lane == 0u) {
-    sm_max[sg] = loc_max;
-    sm_sum[sg] = loc_sum;
-    sm_gumb[sg] = best_gumb;
-    sm_sc[sg] = best_sc;
-    sm_lp[sg] = best_lp;
-    sm_id[sg] = best_id;
-    sm_cur[sg] = cur_sc;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float sm_g[2304], sm_h[2304], sm_red[16], sm_pack[48];
+  threadgroup int sm_id[8];
+  I2BoltzmannAgg agg = i2_vocab_boltzmann_scan_range(
+      grad_e, embed_w, allowed_vocab, final_h, unembed_w, lse_prev, seed_buf,
+      p, t, cur_id, 0u, p.V, sm_g, sm_h, sm_red, sm_pack, sm_id, tid, lane, sg);
   if (tid == 0u) {
-    float g_max = -1e30f;
-    float g_gumb = -1e30f;
-    float g_sc = -1e30f;
-    float g_lp = -1e30f;
-    int   g_id = cur_id;
-    float g_cur = -1e30f;
-    for (uint s = 0u; s < 8u; ++s) {
-      g_max = max(g_max, sm_max[s]);
-      if (sm_gumb[s] > g_gumb) {
-        g_gumb = sm_gumb[s];
-        g_sc = sm_sc[s];
-        g_lp = sm_lp[s];
-        g_id = sm_id[s];
-      }
-      if (sm_cur[s] > g_cur) g_cur = sm_cur[s];
-    }
-    float g_sum = 0.0f;
-    for (uint s = 0u; s < 8u; ++s) {
-      if (sm_max[s] > -1e20f) g_sum += sm_sum[s] * exp(sm_max[s] - g_max);
-    }
-    float logZ = g_max + log(max(g_sum, 1e-20f));
-    prop_tok_out[t] = g_id;
-    prop_logq_out[t] = g_sc - logZ;
-    cur_logq_out[t] = (g_cur > -1e20f) ? (g_cur - logZ) : -1e30f;
-    // If no precomputed lse_prev and pure prior (has_grad==0, inv_temp_prior==1), logZ IS exact lse!
-    prop_logp_out[t] = (!has_lse && !has_grad && abs(p.inv_temp_prior - 1.0f) < 1e-6f) ? (g_lp - logZ) : g_lp;
+    bool has_grad = ((p.flags & 1u) != 0u) && (p.beta != 0.0f);
+    bool has_lse = (p.flags & 4u) != 0u;
+    float logZ = agg.g_max + log(max(agg.g_sum, 1e-20f));
+    prop_tok_out[t] = agg.g_id;
+    prop_logq_out[t] = agg.g_sc - logZ;
+    cur_logq_out[t] = (agg.g_cur > -1e20f) ? (agg.g_cur - logZ) : -1e30f;
+    prop_logp_out[t] = (!has_lse && !has_grad && abs(p.inv_temp_prior - 1.0f) < 1e-6f) ? (agg.g_lp - logZ) : agg.g_lp;
   }
 }
 
@@ -2398,135 +2233,29 @@ static inline float i2_gumbel_from_key(ulong key) {
   int cur_id = cur_ids[t];
   if (edit_mask[t] == 0u) {
     if (tid == 0u) {
-      part_out[pbase + 0u] = -1e30f;
-      part_out[pbase + 1u] = 0.0f;
-      part_out[pbase + 2u] = -1e30f;
-      part_out[pbase + 3u] = -1e30f;
-      part_out[pbase + 4u] = 0.0f;
-      part_out[pbase + 5u] = as_type<float>(cur_id);
-      part_out[pbase + 6u] = -1e30f;
-      part_out[pbase + 7u] = 0.0f;
+      part_out[pbase + 0u] = -1e30f; part_out[pbase + 1u] = 0.0f;
+      part_out[pbase + 2u] = -1e30f; part_out[pbase + 3u] = -1e30f;
+      part_out[pbase + 4u] = 0.0f;   part_out[pbase + 5u] = as_type<float>(cur_id);
+      part_out[pbase + 6u] = -1e30f; part_out[pbase + 7u] = 0.0f;
     }
     return;
   }
-
-  bool has_grad = ((p.flags & 1u) != 0u) && (p.beta != 0.0f);
-  bool prev_shift = (p.flags & 2u) != 0u;
-  bool has_lse = (p.flags & 4u) != 0u;
-  uint h_t = (prev_shift && t > 0u) ? (t - 1u) : t;
-
-  threadgroup float sm_g[2304];
-  threadgroup float sm_h[2304];
-  threadgroup float sm_red[16];
-  threadgroup float sm_max[8];
-  threadgroup float sm_sum[8];
-  threadgroup float sm_gumb[8];
-  threadgroup float sm_sc[8];
-  threadgroup float sm_lp[8];
-  threadgroup int   sm_id[8];
-  threadgroup float sm_cur[8];
-
-  float base_dot = 0.0f;
-  for (uint d = tid; d < p.D; d += 256u) {
-    sm_h[d] = float(final_h[ulong(h_t) * p.D + d]);
-    if (has_grad) {
-      float g = float(grad_e[ulong(t) * p.D + d]);
-      sm_g[d] = g;
-      if (cur_id >= 0 && uint(cur_id) < p.V) {
-        base_dot += g * float(embed_w[ulong(cur_id) * p.D + d]);
-      }
-    }
-  }
-  float g_dot_ecur = has_grad ? i2_tg_sum(base_dot, lane, sg, 8u, sm_red) : 0.0f;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  float lse_p = has_lse ? lse_prev[h_t] : 0.0f;
-  ulong seed_base = (ulong(seed_buf[0]) << 32) | ulong(seed_buf[1]);
-  seed_base ^= ulong(t + 1u) * 0x517cc1b727220a95ul;
-
-  const uint D4 = p.D >> 2u;
-  const threadgroup float4* g4 = reinterpret_cast<const threadgroup float4*>(sm_g);
-  const threadgroup float4* h4 = reinterpret_cast<const threadgroup float4*>(sm_h);
-
   uint v_per = (p.V + p.n_chunks - 1u) / p.n_chunks;
   uint v0 = ch * v_per;
   uint v1 = min(p.V, v0 + v_per);
-
-  float loc_max = -1e30f;
-  float loc_sum = 0.0f;
-  float best_gumb = -1e30f;
-  float best_sc = -1e30f;
-  float best_lp = -1e30f;
-  int   best_id = cur_id;
-  float cur_sc = -1e30f;
-
-  for (uint v = v0 + sg; v < v1; v += 8u) {
-    if (allowed_vocab[v] == 0u) continue;
-    const device vec<bfloat, 4>* w4 = reinterpret_cast<const device vec<bfloat, 4>*>(unembed_w + ulong(v) * p.D);
-    float hacc = 0.0f;
-    for (uint d4 = lane; d4 < D4; d4 += 32u) {
-      hacc += dot(h4[d4], float4(w4[d4]));
-    }
-    float raw_lg = simd_sum(hacc);
-    float g_dot_ev = 0.0f;
-    if (has_grad) {
-      const device vec<bfloat, 4>* e4 = reinterpret_cast<const device vec<bfloat, 4>*>(embed_w + ulong(v) * p.D);
-      float gacc = 0.0f;
-      for (uint d4 = lane; d4 < D4; d4 += 32u) {
-        gacc += dot(g4[d4], float4(e4[d4]));
-      }
-      g_dot_ev = simd_sum(gacc);
-    }
-    if (lane == 0u) {
-      float lg = (p.softcap > 0.0f) ? (p.softcap * i2_tanh_safe(raw_lg / p.softcap)) : raw_lg;
-      float lp_v = lg - lse_p;
-      float tilt = has_grad ? (-0.5f * p.beta * (g_dot_ev - g_dot_ecur)) : 0.0f;
-      if (has_grad && p.grad_clip > 0.0f) {
-        tilt = clamp(tilt, -p.grad_clip, p.grad_clip);
-      }
-      float sc = lp_v * p.inv_temp_prior + tilt;
-      if (int(v) == cur_id) cur_sc = sc;
-      float mn = max(loc_max, sc);
-      loc_sum = loc_sum * exp(loc_max - mn) + exp(sc - mn);
-      loc_max = mn;
-      float gumb = sc + i2_gumbel_from_key(seed_base ^ (ulong(v) * 0x9e3779b97f4a7c15ul));
-      if (gumb > best_gumb) {
-        best_gumb = gumb;
-        best_sc = sc;
-        best_lp = lp_v;
-        best_id = int(v);
-      }
-    }
-  }
-  if (lane == 0u) {
-    sm_max[sg] = loc_max;
-    sm_sum[sg] = loc_sum;
-    sm_gumb[sg] = best_gumb;
-    sm_sc[sg] = best_sc;
-    sm_lp[sg] = best_lp;
-    sm_id[sg] = best_id;
-    sm_cur[sg] = cur_sc;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float sm_g[2304], sm_h[2304], sm_red[16], sm_pack[48];
+  threadgroup int sm_id[8];
+  I2BoltzmannAgg agg = i2_vocab_boltzmann_scan_range(
+      grad_e, embed_w, allowed_vocab, final_h, unembed_w, lse_prev, seed_buf,
+      p, t, cur_id, v0, v1, sm_g, sm_h, sm_red, sm_pack, sm_id, tid, lane, sg);
   if (tid == 0u) {
-    float g_max = -1e30f, g_gumb = -1e30f, g_sc = -1e30f, g_lp = -1e30f, g_cur = -1e30f;
-    int g_id = cur_id;
-    for (uint s = 0u; s < 8u; ++s) {
-      g_max = max(g_max, sm_max[s]);
-      if (sm_gumb[s] > g_gumb) { g_gumb = sm_gumb[s]; g_sc = sm_sc[s]; g_lp = sm_lp[s]; g_id = sm_id[s]; }
-      if (sm_cur[s] > g_cur) g_cur = sm_cur[s];
-    }
-    float g_sum = 0.0f;
-    for (uint s = 0u; s < 8u; ++s) {
-      if (sm_max[s] > -1e20f) g_sum += sm_sum[s] * exp(sm_max[s] - g_max);
-    }
-    part_out[pbase + 0u] = g_max;
-    part_out[pbase + 1u] = g_sum;
-    part_out[pbase + 2u] = g_gumb;
-    part_out[pbase + 3u] = g_sc;
-    part_out[pbase + 4u] = g_lp;
-    part_out[pbase + 5u] = as_type<float>(g_id);
-    part_out[pbase + 6u] = g_cur;
+    part_out[pbase + 0u] = agg.g_max;
+    part_out[pbase + 1u] = agg.g_sum;
+    part_out[pbase + 2u] = agg.g_gumb;
+    part_out[pbase + 3u] = agg.g_sc;
+    part_out[pbase + 4u] = agg.g_lp;
+    part_out[pbase + 5u] = as_type<float>(agg.g_id);
+    part_out[pbase + 6u] = agg.g_cur;
     part_out[pbase + 7u] = 0.0f;
   }
 }

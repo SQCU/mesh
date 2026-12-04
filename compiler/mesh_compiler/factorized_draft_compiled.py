@@ -36,6 +36,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .adjoint_tape import _AdjointTape
 from .fx_metal import CompiledFXMetal, compile_fx_to_metal
 from .numerics_ir import (
     MG_DRAFT_MASK_BLOCK_RECURRENT,
@@ -121,31 +122,6 @@ class FactorizedDraftConfig:
     @property
     def need_ctx_grad(self) -> bool:
         return self.kv_source in ("own_draft", "hybrid")
-
-
-class _AdjointTape:
-    """Reverse-mode adjoint accumulator keyed by FX tensor identity."""
-
-    def __init__(self) -> None:
-        self._grads: dict[int, list[torch.Tensor]] = {}
-
-    def add(self, tensor: torch.Tensor, grad: torch.Tensor) -> None:
-        key = id(tensor)
-        if key not in self._grads:
-            self._grads[key] = [grad]
-        else:
-            self._grads[key].append(grad)
-
-    def has(self, tensor: torch.Tensor) -> bool:
-        return id(tensor) in self._grads
-
-    def pop(self, tensor: torch.Tensor) -> torch.Tensor:
-        key = id(tensor)
-        parts = self._grads.pop(key)
-        acc = parts[0]
-        for g in parts[1:]:
-            acc = acc + g
-        return acc
 
 
 class _FactorizedDraftLayer(nn.Module):

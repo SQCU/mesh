@@ -31,12 +31,27 @@ certificates for every rewrite applied:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+import math
+from typing import Any
 
 from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, RED_SUM_F32
+from .codec_algebra import (
+    ATOM_WIRE_BF16,
+    CodecExpr,
+    OrthoWrap,
+    WireCodecExpr,
+    can_absorb_ortho_into_weight,
+    effective_bpe,
+    evaluate_operator_moments,
+    is_homomorphic_for_monoid,
+    is_ortho_invariant_op,
+)
 from .codec_registry import (
     CODEC_DEFINITIONS,
     IDENTITY_BASIS,
+    RAD_FWHT64_BASIS,
     EquivalenceWitness,
     KVViewMode,
 )
@@ -434,9 +449,133 @@ def run_weak_bisim_rewrites(
 
 
 # ============================================================================
-# E-Graph Equality Saturation (Willsey et al. 2021, egg) over Algebraic &
-# Weak-Bisimulation Identities (wire bytes + spurious barrier minimization)
+# E-Graph Equality Saturation (Willsey et al. 2021, egg) over Algebraic,
+# Orthogonal/Hadamard, Adjoint/Contravariant & Fabric-Codec Identities
 # ============================================================================
+
+DEFAULT_EGRAPH_RULE_GROUPS: frozenset[str] = frozenset(
+    {"weak_bisim", "collective_monoid", "ortho_hadamard", "adjoint"}
+)
+
+_ADJOINT_OP_MAP: dict[str, str] = {
+    "fwht64": "fwht64",
+    "fwht": "fwht",
+    "ifwht64": "ifwht64",
+    "inv_fwht": "inv_fwht",
+    "allgather": "reducescatter_sum",
+    "reducescatter_sum": "allgather",
+    "broadcast": "allreduce_sum",
+    "allreduce_sum": "allreduce_sum",
+    "allreduce": "allreduce",
+    "alltoall": "alltoall_t",
+    "alltoall_t": "alltoall",
+    "affine_scan_fwd": "affine_scan_rev",
+    "affine_scan_rev": "affine_scan_fwd",
+    "online_softmax_cp": "c0_sum_dq_rs_dkv",
+}
+
+_REV_ADJOINT_1ARY_MAP: dict[str, str] = {
+    "reducescatter_sum": "allgather",
+    "allgather": "reducescatter_sum",
+    "allreduce_sum": "allreduce_sum",
+    "alltoall_t": "alltoall",
+    "alltoall": "alltoall_t",
+    "affine_scan_rev": "affine_scan_fwd",
+    "affine_scan_fwd": "affine_scan_rev",
+    "fwht64": "fwht64",
+}
+
+_FWHT_OPS: frozenset[str] = frozenset({"fwht64", "ifwht64", "fwht", "inv_fwht"})
+_COLLECTIVE_OPS: frozenset[str] = frozenset(
+    {
+        "allreduce_sum",
+        "allreduce",
+        "reducescatter_sum",
+        "reducescatter",
+        "allgather",
+        "broadcast",
+        "alltoall",
+        "alltoall_t",
+        "ep_dispatch",
+        "affine_scan_fwd",
+        "affine_scan_rev",
+        "online_softmax_cp",
+        "c0_sum_dq_rs_dkv",
+    }
+)
+_QUANT_CODEC_OPS: frozenset[str] = frozenset(
+    {"quant", "quant_nvfp4", "codec", "wire_encode", "wire_codec"}
+)
+
+
+def adjoint_op(op_name: str) -> str | None:
+    """Return the exact algebraic adjoint operator name, or ``None`` if unknown."""
+    return _ADJOINT_OP_MAP.get(str(op_name).strip().lower())
+
+
+def _payload_to_dict(payload: Any) -> dict[str, Any]:
+    """Safely convert an ENode payload (tuple-of-pairs, dict, or scalar/str) into a dict."""
+    if not payload:
+        return {}
+    if isinstance(payload, dict):
+        return dict(payload)
+    if isinstance(payload, (tuple, list)):
+        out: dict[str, Any] = {}
+        for item in payload:
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str):
+                out[item[0]] = item[1]
+        return out
+    if isinstance(payload, str):
+        return {"axis": payload, "value": payload}
+    return {}
+
+
+def _same_collective_group(
+    p1: Any,
+    p2: Any,
+) -> bool:
+    """True when two collective payloads target the same axis/group."""
+    if p1 == p2:
+        return True
+    d1, d2 = _payload_to_dict(p1), _payload_to_dict(p2)
+    keys = ("axis", "axes", "group", "group_name")
+    if any(k in d1 or k in d2 for k in keys):
+        return all(d1.get(k) == d2.get(k) for k in keys)
+    return False
+
+
+def _fold_monoid_is_fwht_homomorphic(fold_nd: ENode) -> tuple[bool, str]:
+    """Check ``fold_monoid`` against ``codec_algebra.is_homomorphic_for_monoid``."""
+    pdict = _payload_to_dict(fold_nd.payload)
+    monoid_kind = str(
+        pdict.get("monoid_kind", pdict.get("monoid", pdict.get("kind", "c0_add")))
+    )
+    if "block_scalar_gain" in pdict:
+        block_scalar_gain = bool(pdict["block_scalar_gain"])
+    elif "scalar_gain" in pdict:
+        block_scalar_gain = bool(pdict["scalar_gain"])
+    elif str(pdict.get("gain_kind", "")).strip().lower() in (
+        "diagonal",
+        "per_channel",
+        "vector",
+    ):
+        block_scalar_gain = False
+    else:
+        block_scalar_gain = True
+
+    raw_expr = pdict.get("codec_expr")
+    if isinstance(raw_expr, (OrthoWrap, WireCodecExpr)):
+        ortho_expr: CodecExpr = raw_expr
+    elif raw_expr is not None:
+        ortho_expr = OrthoWrap(RAD_FWHT64_BASIS, raw_expr)  # type: ignore[arg-type]
+    else:
+        ortho_expr = OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16)
+    ok = is_homomorphic_for_monoid(
+        ortho_expr, monoid_kind, block_scalar_gain=block_scalar_gain
+    )
+    return ok, monoid_kind
+
+
 @dataclass(frozen=True)
 class ENode:
     op: str
@@ -444,14 +583,304 @@ class ENode:
     payload: tuple[tuple[str, object], ...] = ()
 
 
+@dataclass(frozen=True)
+class ExtractedExpr:
+    """Recursively extracted optimal expression tree from a saturated ``EGraph``."""
+
+    op: str
+    children: tuple[ExtractedExpr, ...] = ()
+    payload: tuple[tuple[str, object], ...] = ()
+    eclass_id: int = -1
+    node_cost: float = 0.0
+    total_cost: float = 0.0
+
+    def pretty(self) -> str:
+        attrs = [f"{k}={v}" for k, v in self.payload]
+        args = [c.pretty() for c in self.children] + attrs
+        if not args:
+            return self.op
+        return f"{self.op}({', '.join(args)})"
+
+    def contains_op(self, op_name: str) -> bool:
+        if self.op == op_name:
+            return True
+        return any(c.contains_op(op_name) for c in self.children)
+
+
+@dataclass(frozen=True)
+class FabricCodecCostModel:
+    """Multi-objective physical fabric + codec + Lyapunov/KL cost model for ``EGraph``.
+
+    Prices collectives using real link bandwidth and hop latency from an
+    ``InterconnectFabric`` (``tile_monoid_ir``) or ``DeviceMesh`` (``placement_ir``),
+    scales wire traffic by ``effective_bpe(expr) / 16.0``, adds local compute/transform
+    costs from node memory bandwidth, and adds analytical KL distortion penalty from
+    ``evaluate_operator_moments(expr).analytical_kl(...)``. Any codec violating
+    ``lyapunov_stable()`` or ``max_kl_budget`` receives ``math.inf`` cost.
+    """
+
+    fabric: Any = None
+    logical_bytes: float = 1024.0 * 1024.0
+    codec_exprs: Mapping[str, CodecExpr] = field(default_factory=dict)
+    max_kl_budget: float | None = None
+    require_lyapunov_stable: bool = True
+    max_lyapunov_shift: float = 0.015
+    depth_L: int = 3
+    temperature: float = 0.7
+    kl_penalty_weight: float = 100.0
+    default_bw_gbs: float = 29.5
+    default_alpha_us: float = 1.5
+    default_dram_bw_gbs: float = 800.0
+    default_launch_us: float = 1.0
+    default_world_size: int = 2
+
+    def _fabric_link_stats(
+        self, fab: Any
+    ) -> tuple[float, float, int]:
+        links = getattr(fab, "links", ()) or ()
+        if not links:
+            return (self.default_bw_gbs, self.default_alpha_us, self.default_world_size)
+        inter = [lk for lk in links if not getattr(lk, "is_intra_node", False)]
+        active = inter if inter else list(links)
+        pair_bw: dict[tuple[int, ...], float] = {}
+        pair_lat: dict[tuple[int, ...], float] = {}
+        nodes: set[int] = set()
+        for lk in active:
+            src_n = int(getattr(lk, "src_node", 0))
+            dst_n = int(getattr(lk, "dst_node", 0))
+            nodes.add(src_n)
+            nodes.add(dst_n)
+            if inter:
+                key: tuple[int, ...] = (src_n, dst_n)
+            else:
+                key = (
+                    src_n,
+                    int(getattr(lk, "src_device", 0)),
+                    dst_n,
+                    int(getattr(lk, "dst_device", 0)),
+                )
+            bw_fn = getattr(lk, "effective_bw_gbs", None)
+            bw = float(bw_fn()) if callable(bw_fn) else float(getattr(lk, "bandwidth_gbs", self.default_bw_gbs))
+            if not getattr(lk, "full_duplex", True):
+                bw *= 0.5
+            lat = float(getattr(lk, "latency_us", self.default_alpha_us))
+            pair_bw[key] = pair_bw.get(key, 0.0) + max(0.05, bw)
+            pair_lat[key] = min(pair_lat.get(key, math.inf), max(0.0, lat))
+        node_shares = getattr(fab, "node_shares", ()) or ()
+        world = max(2, len(node_shares)) if node_shares else max(2, len(nodes))
+        bw_gbs = min(pair_bw.values()) if pair_bw else self.default_bw_gbs
+        alpha_us = max(pair_lat.values()) if pair_lat else self.default_alpha_us
+        return (max(0.05, bw_gbs), max(0.0, alpha_us), world)
+
+    def fabric_params(
+        self, axis: str | None = None
+    ) -> tuple[float, float, int, float, float]:
+        """Return ``(link_bw_gbs, alpha_us, world_size, dram_bw_gbs, launch_us)``."""
+        if isinstance(self.fabric, DeviceMesh):
+            narch = self.fabric.rank_node_arch(0)
+            dram_bw = max(1.0, float(narch.total_dram_bw_gbs))
+            launch_us = float(narch.launch_alpha_us)
+            if axis is not None and axis in self.fabric.communication_axes:
+                ax = self.fabric.communication_axes[axis]
+                return (
+                    max(0.05, float(ax.bw_gBps)),
+                    max(0.0, float(ax.latency_us)),
+                    max(1, int(ax.size)),
+                    dram_bw,
+                    launch_us,
+                )
+            bw, alpha, _ = self._fabric_link_stats(self.fabric.interconnect_fabric)
+            return (bw, alpha, max(1, int(self.fabric.world_size)), dram_bw, launch_us)
+        if self.fabric is not None and hasattr(self.fabric, "links"):
+            bw, alpha, world = self._fabric_link_stats(self.fabric)
+            return (bw, alpha, world, self.default_dram_bw_gbs, self.default_launch_us)
+        return (
+            self.default_bw_gbs,
+            self.default_alpha_us,
+            self.default_world_size,
+            self.default_dram_bw_gbs,
+            self.default_launch_us,
+        )
+
+    def evaluate_codec(self, expr: CodecExpr) -> tuple[float, float, bool]:
+        """Return ``(effective_bpe, analytical_kl, is_feasible)`` for ``expr``."""
+        mom = evaluate_operator_moments(expr)
+        kl = mom.analytical_kl(depth_L=self.depth_L, temperature=self.temperature)
+        stable = mom.lyapunov_stable(self.max_lyapunov_shift)
+        feasible = (not self.require_lyapunov_stable or stable) and (
+            self.max_kl_budget is None or kl <= float(self.max_kl_budget)
+        )
+        return (effective_bpe(expr), kl, feasible)
+
+    def _codec_from_payload(self, payload: Any) -> CodecExpr | None:
+        if not payload:
+            return None
+        pdict = _payload_to_dict(payload)
+        direct = pdict.get("codec_expr")
+        if direct is not None and not isinstance(direct, str):
+            return direct  # type: ignore[return-value]
+        for key_name in ("codec", "wire_codec"):
+            name = pdict.get(key_name)
+            if isinstance(name, str) and name in self.codec_exprs:
+                return self.codec_exprs[name]
+        return None
+
+    def resolve_codec_expr(
+        self,
+        nd: ENode,
+        child_nodes: Sequence[ENode] = (),
+    ) -> tuple[CodecExpr | None, bool]:
+        """Resolve ``(codec_expr, inherited_from_child)`` for ``nd``."""
+        explicit = self._codec_from_payload(nd.payload)
+        if explicit is not None:
+            return (explicit, False)
+        if nd.op in self.codec_exprs:
+            return (self.codec_exprs[nd.op], False)
+        if nd.op == "quant_nvfp4" and "nvfp4" in self.codec_exprs:
+            return (self.codec_exprs["nvfp4"], False)
+        if nd.op in _COLLECTIVE_OPS:
+            for cnd in child_nodes:
+                if cnd.op in _QUANT_CODEC_OPS:
+                    ce, _ = self.resolve_codec_expr(cnd)
+                    if ce is not None:
+                        return (ce, True)
+            for fallback_key in ("default", "wire"):
+                if fallback_key in self.codec_exprs:
+                    return (self.codec_exprs[fallback_key], False)
+        return (None, False)
+
+    def node_cost(
+        self,
+        nd: ENode,
+        child_nodes: Sequence[ENode] = (),
+    ) -> float:
+        """Compute local physical latency + distortion cost (us) for a single ``ENode``."""
+        pdict = _payload_to_dict(nd.payload)
+        axis = pdict.get("axis") if isinstance(pdict.get("axis"), str) else None
+        n_bytes = float(pdict.get("logical_bytes", self.logical_bytes))
+        bw_gbs, alpha_us, world_size, dram_bw_gbs, launch_us = self.fabric_params(axis=axis)
+        p = max(1, world_size)
+        ring_factor = float(p - 1) / float(p) if p > 1 else 0.0
+
+        op = nd.op
+        codec_expr, inherited = self.resolve_codec_expr(nd, child_nodes=child_nodes)
+        bpe = 16.0
+        kl_pen = 0.0
+        if codec_expr is not None:
+            bpe, kl_val, feasible = self.evaluate_codec(codec_expr)
+            if not feasible:
+                return math.inf
+            if not inherited:
+                kl_pen = self.kl_penalty_weight * kl_val
+            if self.fabric is None and isinstance(codec_expr, WireCodecExpr):
+                bw_gbs = max(0.05, float(codec_expr.link_gbs))
+                alpha_us = max(0.0, float(codec_expr.latency_us))
+        elif op == "quant_nvfp4":
+            bpe = 4.5
+        elif op in _COLLECTIVE_OPS and any(c.op == "quant_nvfp4" for c in child_nodes):
+            bpe = 4.5
+
+        wire_bytes = n_bytes * (bpe / 16.0)
+        dram_us_2x = launch_us + (2.0 * n_bytes / (dram_bw_gbs * 1e9)) * 1e6
+
+        if op in ("allreduce_sum", "allreduce"):
+            steps = 2.0 * max(1, p - 1)
+            comm_us = steps * alpha_us + (2.0 * ring_factor * wire_bytes / (bw_gbs * 1e9)) * 1e6
+            enc_dec_us = 0.0 if (bpe >= 16.0 or inherited) else dram_us_2x
+            return comm_us + enc_dec_us + kl_pen
+
+        if op in ("reducescatter_sum", "reducescatter", "allgather", "alltoall", "alltoall_t", "ep_dispatch"):
+            steps = float(max(1, p - 1))
+            comm_us = steps * alpha_us + (ring_factor * wire_bytes / (bw_gbs * 1e9)) * 1e6
+            enc_dec_us = 0.0 if (bpe >= 16.0 or inherited) else dram_us_2x
+            return comm_us + enc_dec_us + kl_pen
+
+        if op == "broadcast":
+            steps = float(max(1, math.ceil(math.log2(max(2, p)))))
+            comm_us = steps * alpha_us + (wire_bytes / (bw_gbs * 1e9)) * 1e6
+            enc_dec_us = 0.0 if (bpe >= 16.0 or inherited) else dram_us_2x
+            return comm_us + enc_dec_us + kl_pen
+
+        if op in ("affine_scan_fwd", "affine_scan_rev"):
+            steps = float(2 * max(1, math.ceil(math.log2(max(2, p)))))
+            comm_us = steps * alpha_us + (ring_factor * wire_bytes / (bw_gbs * 1e9)) * 1e6
+            return comm_us + kl_pen
+
+        if op in ("online_softmax_cp", "c0_sum_dq_rs_dkv"):
+            steps = float(max(1, p - 1))
+            comm_us = steps * alpha_us + (ring_factor * wire_bytes / (bw_gbs * 1e9)) * 1e6
+            return comm_us + kl_pen
+
+        if op in _QUANT_CODEC_OPS:
+            rw_bytes = n_bytes + wire_bytes
+            return launch_us + (rw_bytes / (dram_bw_gbs * 1e9)) * 1e6 + kl_pen
+
+        if op in _FWHT_OPS:
+            return dram_us_2x
+
+        if op == "absorb_fwht64":
+            # Offline AOT weight transform: negligible runtime cost compared to online activation FWHT.
+            return 0.05
+
+        if op == "fold_monoid":
+            return launch_us + (3.0 * n_bytes / (dram_bw_gbs * 1e9)) * 1e6 + kl_pen
+
+        if op == "seq_barrier":
+            return max(20.0, 4.0 * alpha_us)
+
+        if op == "par":
+            return 0.1
+
+        if op == "adjoint":
+            # Leaf cotangent adjoint(x) has negligible handle cost; unlowered symbolic
+            # adjoint(op(...)) carries a high penalty so extraction lowers adjoints to leaves.
+            if child_nodes and all(
+                not c.children
+                and c.op not in _COLLECTIVE_OPS
+                and c.op not in _FWHT_OPS
+                and c.op not in _QUANT_CODEC_OPS
+                and c.op not in ("compose", "adjoint", "fold_monoid", "linear", "matmul")
+                for c in child_nodes
+            ):
+                return 0.1
+            return 500.0 + alpha_us
+
+        if op == "compose":
+            return 0.05
+
+        if op == "softcap":
+            # Post-AllGather softcap runs on replicated full tensor (p x shard); pre-AllGather runs shard-local.
+            if any(c.op == "allgather" for c in child_nodes) and p > 1:
+                return launch_us + (2.0 * n_bytes * float(p) / (dram_bw_gbs * 1e9)) * 1e6
+            return dram_us_2x
+
+        if op in (
+            "add",
+            "rms_norm",
+            "l2_norm",
+            "grad_norm_sq",
+            "dot",
+            "dot_qk",
+            "softmax_qk",
+            "linear",
+            "matmul",
+        ):
+            return dram_us_2x
+
+        if not nd.children:
+            return 0.0
+        return launch_us
+
+
 class EGraph:
-    """Compact hash-consed e-graph with congruence closure and cost-guided extraction."""
+    """Compact hash-consed e-graph with congruence closure and multi-objective extraction."""
 
     def __init__(self) -> None:
         self._parent: list[int] = []
         self._classes: dict[int, list[ENode]] = {}
         self._hashcons: dict[ENode, int] = {}
         self._witnesses: list[EquivalenceWitness] = []
+        self._witness_eclasses: list[tuple[int, EquivalenceWitness]] = []
 
     def find(self, eid: int) -> int:
         while self._parent[eid] != eid:
@@ -481,9 +910,11 @@ class EGraph:
         self._parent[rb] = ra
         self._classes[ra].extend(self._classes.pop(rb))
         if rule:
-            self._witnesses.append(
-                EquivalenceWitness(kind="weak_bisim", rule=rule, achieved_snr_db=100.0, eps_kl=0.0)
+            w = EquivalenceWitness(
+                kind="weak_bisim", rule=rule, achieved_snr_db=100.0, eps_kl=0.0
             )
+            self._witnesses.append(w)
+            self._witness_eclasses.append((ra, w))
         return ra
 
     def rebuild(self) -> None:
@@ -515,8 +946,65 @@ class EGraph:
                     self.union(a, b)
                     changed = True
 
-    def saturate_weak_bisim(self, *, max_iters: int = 8) -> int:
-        """Saturate algebraic monoid, orthogonal cancellation, quant commutation & tau-barrier rules."""
+    def _class_contains_op(self, eid: int, op: str) -> bool:
+        return any(n.op == op for n in self._classes.get(self.find(eid), ()))
+
+    def _class_contains_adjoint_of(self, eid: int, op: str) -> bool:
+        for n in self._classes.get(self.find(eid), ()):
+            if n.op == "adjoint" and len(n.children) == 1:
+                if self._class_contains_op(n.children[0], op):
+                    return True
+        return False
+
+    def _class_contains_adjointable_unary(self, eid: int) -> bool:
+        for n in self._classes.get(self.find(eid), ()):
+            if len(n.children) == 1 and adjoint_op(n.op) is not None:
+                return True
+        return False
+
+    def _collect_adjoint_spines(
+        self,
+        eid: int,
+        *,
+        max_depth: int = 6,
+        visited: frozenset[int] = frozenset(),
+    ) -> list[tuple[list[tuple[str, tuple[tuple[str, object], ...]]], int]]:
+        """Collect maximal unary adjointable operator spines ``[(op, payload), ...]`` down to base e-class."""
+        cid = self.find(eid)
+        if cid in visited or max_depth <= 0:
+            return []
+        nxt_visited = visited | {cid}
+        results: list[tuple[list[tuple[str, tuple[tuple[str, object], ...]]], int]] = []
+        for nd in self._classes.get(cid, ()):
+            if len(nd.children) == 1 and adjoint_op(nd.op) is not None:
+                sub = self._collect_adjoint_spines(
+                    nd.children[0], max_depth=max_depth - 1, visited=nxt_visited
+                )
+                if sub:
+                    for spine, base_eid in sub:
+                        results.append(([(nd.op, nd.payload), *spine], base_eid))
+                else:
+                    results.append(([(nd.op, nd.payload)], nd.children[0]))
+        return results
+
+    def saturate_weak_bisim(
+        self,
+        *,
+        max_iters: int = 8,
+        rule_groups: set[str] | frozenset[str] | Sequence[str] | None = None,
+        max_nodes: int = 10000,
+    ) -> int:
+        """Saturate algebraic, collective/monoid, orthogonal/Hadamard, and adjoint rules."""
+        groups = (
+            DEFAULT_EGRAPH_RULE_GROUPS
+            if rule_groups is None
+            else frozenset(str(g) for g in rule_groups)
+        )
+        en_weak = "weak_bisim" in groups
+        en_coll = "collective_monoid" in groups
+        en_ortho = "ortho_hadamard" in groups
+        en_adj = "adjoint" in groups
+
         iters = 0
         for iters in range(1, max_iters + 1):
             pending: list[tuple[int, ENode, str]] = []
@@ -524,39 +1012,370 @@ class EGraph:
                 if self.find(cid) != cid:
                     continue
                 for nd in list(self._classes[cid]):
-                    # 1. Orthogonal cancellation: H^-1(H(x)) == x
-                    if nd.op == "inv_fwht" and len(nd.children) == 1:
-                        for cnd in self._classes.get(self.find(nd.children[0]), ()):
-                            if cnd.op == "fwht" and len(cnd.children) == 1:
-                                pending.append((cid, ENode("id", (cnd.children[0],)), "egraph:cancel_fwht"))
-                    # 2. Linear AllReduce distributivity (ALG_C0_COMM): Add(AR(a), AR(b)) == AR(Add(a, b))
-                    if nd.op == "add" and len(nd.children) == 2:
-                        la = [n for n in self._classes.get(self.find(nd.children[0]), ()) if n.op == "allreduce"]
-                        lb = [n for n in self._classes.get(self.find(nd.children[1]), ()) if n.op == "allreduce"]
-                        for na in la:
-                            for nb in lb:
-                                if na.payload == nb.payload and len(na.children) == 1 and len(nb.children) == 1:
-                                    s_id = self.add(ENode("add", (na.children[0], nb.children[0])))
-                                    pending.append((cid, ENode("allreduce", (s_id,), na.payload), "egraph:coalesce_ar"))
-                    # 3. Elementwise-Gather commutation: SoftCap(Gather(x)) == Gather(SoftCap(x))
-                    if nd.op == "softcap" and len(nd.children) == 1:
-                        for cnd in self._classes.get(self.find(nd.children[0]), ()):
-                            if cnd.op == "allgather" and len(cnd.children) == 1:
-                                sc_id = self.add(ENode("softcap", (cnd.children[0],), nd.payload))
-                                pending.append((cid, ENode("allgather", (sc_id,), cnd.payload), "egraph:commute_softcap"))
-                    # 4. Row-local Quant-Dispatch commutation: Quant(Dispatch(x)) == Dispatch(Quant(x))
-                    if nd.op == "quant_nvfp4" and len(nd.children) == 1:
-                        for cnd in self._classes.get(self.find(nd.children[0]), ()):
-                            if cnd.op == "ep_dispatch" and len(cnd.children) == 1:
-                                q_id = self.add(ENode("quant_nvfp4", (cnd.children[0],), nd.payload))
-                                pending.append((cid, ENode("ep_dispatch", (q_id,), cnd.payload), "egraph:commute_quant"))
-                    # 5. Weak-bisim tau-barrier elimination: SeqBarrier(a, b, disjoint=True) == Par(a, b)
-                    if nd.op == "seq_barrier" and len(nd.children) == 2:
-                        pdict = dict(nd.payload)
-                        if pdict.get("disjoint_extents") is True:
-                            pending.append((cid, ENode("par", nd.children), "egraph:elim_spurious_barrier"))
+                    # ---- Group 0: Core weak_bisim rules ----
+                    if en_weak:
+                        # 1. Orthogonal cancellation: inv_fwht(fwht(x)) == x
+                        if nd.op == "inv_fwht" and len(nd.children) == 1:
+                            for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                if cnd.op == "fwht" and len(cnd.children) == 1:
+                                    pending.append(
+                                        (cid, ENode("id", (cnd.children[0],)), "egraph:cancel_fwht")
+                                    )
+                        if nd.op == "fwht" and len(nd.children) == 1:
+                            for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                if cnd.op == "inv_fwht" and len(cnd.children) == 1:
+                                    pending.append(
+                                        (cid, ENode("id", (cnd.children[0],)), "egraph:cancel_fwht")
+                                    )
+                        # 2. Linear AllReduce distributivity (ALG_C0_COMM): Add(AR(a), AR(b)) == AR(Add(a, b))
+                        if nd.op == "add" and len(nd.children) == 2:
+                            la = [
+                                n
+                                for n in self._classes.get(self.find(nd.children[0]), ())
+                                if n.op == "allreduce" and len(n.children) == 1
+                            ]
+                            lb = [
+                                n
+                                for n in self._classes.get(self.find(nd.children[1]), ())
+                                if n.op == "allreduce" and len(n.children) == 1
+                            ]
+                            for na in la:
+                                for nb in lb:
+                                    if na.payload == nb.payload:
+                                        s_id = self.add(ENode("add", (na.children[0], nb.children[0])))
+                                        pending.append(
+                                            (cid, ENode("allreduce", (s_id,), na.payload), "egraph:coalesce_ar")
+                                        )
+                        # 3. Elementwise-Gather commutation: SoftCap(Gather(x)) == Gather(SoftCap(x))
+                        if nd.op == "softcap" and len(nd.children) == 1:
+                            for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                if cnd.op == "allgather" and len(cnd.children) == 1:
+                                    sc_id = self.add(ENode("softcap", (cnd.children[0],), nd.payload))
+                                    pending.append(
+                                        (cid, ENode("allgather", (sc_id,), cnd.payload), "egraph:commute_softcap")
+                                    )
+                        # 4. Row-local Quant-Dispatch commutation: Quant(Dispatch(x)) == Dispatch(Quant(x))
+                        if nd.op == "quant_nvfp4" and len(nd.children) == 1:
+                            for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                if cnd.op == "ep_dispatch" and len(cnd.children) == 1:
+                                    q_id = self.add(ENode("quant_nvfp4", (cnd.children[0],), nd.payload))
+                                    pending.append(
+                                        (cid, ENode("ep_dispatch", (q_id,), cnd.payload), "egraph:commute_quant")
+                                    )
+                        # 5. Weak-bisim tau-barrier elimination: SeqBarrier(a, b, disjoint=True) == Par(a, b)
+                        if nd.op == "seq_barrier" and len(nd.children) == 2:
+                            pdict = _payload_to_dict(nd.payload)
+                            if pdict.get("disjoint_extents") is True:
+                                pending.append(
+                                    (cid, ENode("par", nd.children), "egraph:elim_spurious_barrier")
+                                )
+
+                    # ---- Group 1: Collective & Monoid Algebra ----
+                    if en_coll:
+                        # Linearity of C0 reductions:
+                        #   allreduce_sum(add(x, y)) <-> add(allreduce_sum(x), allreduce_sum(y))
+                        if nd.op == "allreduce_sum" and len(nd.children) == 1:
+                            for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                if cnd.op == "add" and len(cnd.children) == 2:
+                                    ar_a = self.add(ENode("allreduce_sum", (cnd.children[0],), nd.payload))
+                                    ar_b = self.add(ENode("allreduce_sum", (cnd.children[1],), nd.payload))
+                                    pending.append(
+                                        (cid, ENode("add", (ar_a, ar_b), cnd.payload), "egraph:distribute_ar_sum")
+                                    )
+                        if nd.op == "add" and len(nd.children) == 2:
+                            la_s = [
+                                n
+                                for n in self._classes.get(self.find(nd.children[0]), ())
+                                if n.op == "allreduce_sum" and len(n.children) == 1
+                            ]
+                            lb_s = [
+                                n
+                                for n in self._classes.get(self.find(nd.children[1]), ())
+                                if n.op == "allreduce_sum" and len(n.children) == 1
+                            ]
+                            for na in la_s:
+                                for nb in lb_s:
+                                    if na.payload == nb.payload:
+                                        s_id = self.add(
+                                            ENode("add", (na.children[0], nb.children[0]), nd.payload)
+                                        )
+                                        pending.append(
+                                            (
+                                                cid,
+                                                ENode("allreduce_sum", (s_id,), na.payload),
+                                                "egraph:coalesce_ar_sum",
+                                            )
+                                        )
+
+                        # Factorization: allreduce_sum(x) <-> allgather(reducescatter_sum(x))
+                        if nd.op == "allreduce_sum" and len(nd.children) == 1:
+                            rs_id = self.add(ENode("reducescatter_sum", nd.children, nd.payload))
+                            pending.append(
+                                (cid, ENode("allgather", (rs_id,), nd.payload), "egraph:factor_ar_to_ag_rs")
+                            )
+                        if nd.op == "allgather" and len(nd.children) == 1:
+                            for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                if (
+                                    cnd.op == "reducescatter_sum"
+                                    and len(cnd.children) == 1
+                                    and _same_collective_group(nd.payload, cnd.payload)
+                                    and nd.payload == cnd.payload
+                                ):
+                                    pending.append(
+                                        (
+                                            cid,
+                                            ENode("allreduce_sum", cnd.children, nd.payload),
+                                            "egraph:fuse_ag_rs_to_ar",
+                                        )
+                                    )
+
+                        # Cancellation: reducescatter_sum(allgather(x)) -> x (same axis/group)
+                        if nd.op == "reducescatter_sum" and len(nd.children) == 1:
+                            for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                if (
+                                    cnd.op == "allgather"
+                                    and len(cnd.children) == 1
+                                    and _same_collective_group(nd.payload, cnd.payload)
+                                ):
+                                    pending.append(
+                                        (cid, ENode("id", (cnd.children[0],)), "egraph:cancel_rs_ag")
+                                    )
+
+                        # Elementwise commutation:
+                        #   allgather(softcap(x)) <-> softcap(allgather(x))
+                        #   allgather(quant(x))   <-> quant(allgather(x))
+                        if nd.op == "allgather" and len(nd.children) == 1:
+                            for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                if cnd.op == "softcap" and len(cnd.children) == 1:
+                                    ag_id = self.add(ENode("allgather", (cnd.children[0],), nd.payload))
+                                    pending.append(
+                                        (cid, ENode("softcap", (ag_id,), cnd.payload), "egraph:commute_ag_softcap")
+                                    )
+                                if cnd.op in ("quant", "quant_nvfp4") and len(cnd.children) == 1:
+                                    ag_id = self.add(ENode("allgather", (cnd.children[0],), nd.payload))
+                                    pending.append(
+                                        (cid, ENode(cnd.op, (ag_id,), cnd.payload), "egraph:commute_ag_quant")
+                                    )
+                        if nd.op in ("quant", "quant_nvfp4") and len(nd.children) == 1:
+                            for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                if cnd.op == "allgather" and len(cnd.children) == 1:
+                                    q_id = self.add(ENode(nd.op, (cnd.children[0],), nd.payload))
+                                    pending.append(
+                                        (cid, ENode("allgather", (q_id,), cnd.payload), "egraph:commute_quant_ag")
+                                    )
+
+                    # ---- Group 2: Orthogonal Basis & Hadamard Homomorphism ----
+                    if en_ortho:
+                        # Involution: fwht64(fwht64(x)) -> x, ifwht64(fwht64(x)) -> x, etc.
+                        if nd.op in ("fwht64", "ifwht64") and len(nd.children) == 1:
+                            for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                if (
+                                    cnd.op in ("fwht64", "ifwht64")
+                                    and len(cnd.children) == 1
+                                    and nd.payload == cnd.payload
+                                ):
+                                    pending.append(
+                                        (cid, ENode("id", (cnd.children[0],)), "egraph:fwht64_involution")
+                                    )
+                        # Weight absorption involution: absorb_fwht64(absorb_fwht64(W)) -> W
+                        if nd.op == "absorb_fwht64" and len(nd.children) == 1:
+                            for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                if cnd.op == "absorb_fwht64" and len(cnd.children) == 1 and nd.payload == cnd.payload:
+                                    pending.append(
+                                        (cid, ENode("id", (cnd.children[0],)), "egraph:absorb_fwht64_involution")
+                                    )
+
+                        # Inner-product / norm invariance (guarded by is_ortho_invariant_op)
+                        if is_ortho_invariant_op(nd.op):
+                            if len(nd.children) == 1:
+                                for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                    if cnd.op in _FWHT_OPS and len(cnd.children) == 1:
+                                        pending.append(
+                                            (
+                                                cid,
+                                                ENode(nd.op, (cnd.children[0],), nd.payload),
+                                                f"egraph:ortho_invariant:{nd.op}",
+                                            )
+                                        )
+                            elif len(nd.children) == 2:
+                                ca_list = [
+                                    n
+                                    for n in self._classes.get(self.find(nd.children[0]), ())
+                                    if n.op in _FWHT_OPS and len(n.children) == 1
+                                ]
+                                cb_list = [
+                                    n
+                                    for n in self._classes.get(self.find(nd.children[1]), ())
+                                    if n.op in _FWHT_OPS and len(n.children) == 1
+                                ]
+                                for ca in ca_list:
+                                    for cb in cb_list:
+                                        if ca.op == cb.op and ca.payload == cb.payload:
+                                            pending.append(
+                                                (
+                                                    cid,
+                                                    ENode(nd.op, (ca.children[0], cb.children[0]), nd.payload),
+                                                    f"egraph:ortho_invariant:{nd.op}",
+                                                )
+                                            )
+
+                        # Weight absorption: linear(W, x) <-> linear(absorb_fwht64(W), fwht64(x))
+                        if can_absorb_ortho_into_weight(nd.op) and len(nd.children) == 2:
+                            w_cid, x_cid = self.find(nd.children[0]), self.find(nd.children[1])
+                            w_abs_nodes = [
+                                n
+                                for n in self._classes.get(w_cid, ())
+                                if n.op == "absorb_fwht64" and len(n.children) == 1
+                            ]
+                            x_rot_nodes = [
+                                n
+                                for n in self._classes.get(x_cid, ())
+                                if n.op in ("fwht64", "ifwht64") and len(n.children) == 1
+                            ]
+                            # Backward: linear(absorb_fwht64(W), fwht64(x)) -> linear(W, x)
+                            for wn in w_abs_nodes:
+                                for xn in x_rot_nodes:
+                                    if wn.payload == xn.payload:
+                                        pending.append(
+                                            (
+                                                cid,
+                                                ENode(nd.op, (wn.children[0], xn.children[0]), nd.payload),
+                                                f"egraph:unabsorb_fwht64:{nd.op}",
+                                            )
+                                        )
+                            # Forward: linear(W, x) -> linear(absorb_fwht64(W), fwht64(x))
+                            # Guard against re-introducing on an already absorbed+rotated pair.
+                            if not (w_abs_nodes and x_rot_nodes):
+                                w_abs = self.add(ENode("absorb_fwht64", (w_cid,)))
+                                x_rot = self.add(ENode("fwht64", (x_cid,)))
+                                pending.append(
+                                    (
+                                        cid,
+                                        ENode(nd.op, (w_abs, x_rot), nd.payload),
+                                        f"egraph:absorb_fwht64:{nd.op}",
+                                    )
+                                )
+
+                        # Homomorphic transfer cancellation:
+                        #   ifwht64(fold_monoid(fwht64(x), fwht64(y))) -> fold_monoid(x, y)
+                        # Guarded strictly by codec_algebra.is_homomorphic_for_monoid!
+                        if nd.op in ("ifwht64", "fwht64", "inv_fwht") and len(nd.children) == 1:
+                            for fnd in self._classes.get(self.find(nd.children[0]), ()):
+                                if fnd.op == "fold_monoid" and len(fnd.children) >= 1:
+                                    ok, mk = _fold_monoid_is_fwht_homomorphic(fnd)
+                                    if not ok:
+                                        continue
+                                    unwrapped: list[int] = []
+                                    all_wrapped = True
+                                    for fc in fnd.children:
+                                        found_inner = None
+                                        for cnd in self._classes.get(self.find(fc), ()):
+                                            if (
+                                                cnd.op in ("fwht64", "ifwht64", "fwht")
+                                                and len(cnd.children) == 1
+                                                and (cnd.payload == nd.payload or not cnd.payload)
+                                            ):
+                                                found_inner = cnd.children[0]
+                                                break
+                                        if found_inner is None:
+                                            all_wrapped = False
+                                            break
+                                        unwrapped.append(found_inner)
+                                    if all_wrapped:
+                                        pending.append(
+                                            (
+                                                cid,
+                                                ENode("fold_monoid", tuple(unwrapped), fnd.payload),
+                                                f"egraph:homomorphic_fwht_cancel:{mk}",
+                                            )
+                                        )
+
+                    # ---- Group 3: Adjoint / Contravariant Functor Laws ----
+                    if en_adj:
+                        if nd.op == "adjoint" and len(nd.children) == 1:
+                            child_nodes = list(self._classes.get(self.find(nd.children[0]), ()))
+                            has_inner_adjoint = False
+                            for cnd in child_nodes:
+                                if cnd.op == "adjoint" and len(cnd.children) == 1:
+                                    has_inner_adjoint = True
+                                    pending.append(
+                                        (cid, ENode("id", (cnd.children[0],)), "egraph:adjoint_involution")
+                                    )
+                            # Only push adjoint inward when inner class is not already an adjoint
+                            # (prevents non-injective broadcast->allreduce_sum from polluting double-adjoint).
+                            if not has_inner_adjoint:
+                                for cnd in child_nodes:
+                                    if cnd.op == "compose" and len(cnd.children) >= 2:
+                                        rev_adj = tuple(
+                                            self.add(ENode("adjoint", (c,)))
+                                            for c in reversed(cnd.children)
+                                        )
+                                        pending.append(
+                                            (
+                                                cid,
+                                                ENode("compose", rev_adj, cnd.payload),
+                                                "egraph:adjoint_contravariant",
+                                            )
+                                        )
+                                    dual = adjoint_op(cnd.op)
+                                    if dual is not None and len(cnd.children) == 0:
+                                        pending.append(
+                                            (
+                                                cid,
+                                                ENode(dual, (), cnd.payload),
+                                                f"egraph:adjoint_{cnd.op}_to_{dual}",
+                                            )
+                                        )
+                                # Contravariant unary chain lowering:
+                                #   adjoint(f_1(f_2(...(f_k(x))...))) -> f_k^T(...(f_2^T(f_1^T(adjoint(x))))...)
+                                for spine, base_eid in self._collect_adjoint_spines(nd.children[0]):
+                                    if not spine:
+                                        continue
+                                    cur_eid = self.add(ENode("adjoint", (base_eid,)))
+                                    # Innermost dual applied first is f_1^T, outermost is f_k^T (contravariant!)
+                                    for op_i, pay_i in spine[:-1]:
+                                        d_i = adjoint_op(op_i)
+                                        assert d_i is not None
+                                        cur_eid = self.add(ENode(d_i, (cur_eid,), pay_i))
+                                    outer_op, outer_pay = spine[-1]
+                                    outer_dual = adjoint_op(outer_op)
+                                    assert outer_dual is not None
+                                    rule_tag = (
+                                        f"egraph:adjoint_{outer_op}_to_{outer_dual}"
+                                        if len(spine) == 1
+                                        else "egraph:adjoint_contravariant_chain"
+                                    )
+                                    pending.append(
+                                        (cid, ENode(outer_dual, (cur_eid,), outer_pay), rule_tag)
+                                    )
+
+                        # Bidirectional reverse collective dualities on base inputs:
+                        #   dual(adjoint(x)) -> adjoint(orig(x)) when x is not itself a unary adjointable op
+                        if nd.op in _REV_ADJOINT_1ARY_MAP and len(nd.children) == 1:
+                            if not (
+                                nd.op == "allreduce_sum"
+                                and self._class_contains_adjoint_of(cid, "broadcast")
+                            ):
+                                orig_op = _REV_ADJOINT_1ARY_MAP[nd.op]
+                                for cnd in self._classes.get(self.find(nd.children[0]), ()):
+                                    if (
+                                        cnd.op == "adjoint"
+                                        and len(cnd.children) == 1
+                                        and not self._class_contains_adjointable_unary(cnd.children[0])
+                                    ):
+                                        fwd = self.add(ENode(orig_op, (cnd.children[0],), nd.payload))
+                                        pending.append(
+                                            (
+                                                cid,
+                                                ENode("adjoint", (fwd,)),
+                                                f"egraph:adjoint_pull_{nd.op}_to_{orig_op}",
+                                            )
+                                        )
+
             before = len(self._hashcons) + len(self._witnesses)
             for cid, rhs, rule in pending:
+                if len(self._hashcons) >= max_nodes:
+                    break
                 if rhs.op == "id" and len(rhs.children) == 1:
                     self.union(cid, rhs.children[0], rule=rule)
                 else:
@@ -573,15 +1392,23 @@ class EGraph:
             def cost_fn(nd: ENode) -> float:
                 base = {
                     "allreduce": 100.0,
+                    "allreduce_sum": 100.0,
                     "allgather": 60.0,
+                    "reducescatter_sum": 60.0,
                     "ep_dispatch": 80.0,
                     "seq_barrier": 50.0,
                     "par": 0.5,
                     "fwht": 12.0,
                     "inv_fwht": 12.0,
+                    "fwht64": 12.0,
+                    "ifwht64": 12.0,
+                    "absorb_fwht64": 0.1,
+                    "quant": 8.0,
                     "quant_nvfp4": 8.0,
                     "softcap": 4.0,
                     "add": 2.0,
+                    "adjoint": 500.0,
+                    "compose": 0.1,
                 }.get(nd.op, 1.0)
                 if nd.op == "ep_dispatch":
                     # Quantized dispatch moves 3.556x fewer bytes over wire
@@ -605,6 +1432,84 @@ class EGraph:
             if not changed:
                 break
         return best[self.find(root_eid)]
+
+    def extract_with_model(
+        self,
+        root_eid: int,
+        cost_model: FabricCodecCostModel,
+    ) -> tuple[float, ExtractedExpr, tuple[EquivalenceWitness, ...]]:
+        """Recursively extract ``(best_cost, best_expr_tree, applied_witnesses)`` using ``FabricCodecCostModel``."""
+        # Map canonical e-class id -> (total_cost, enode, local_node_cost, tree_depth)
+        best: dict[int, tuple[float, ENode, float, int]] = {}
+        max_rounds = max(4, len(self._classes) + 4)
+
+        for _ in range(max_rounds):
+            changed = False
+            for cid, nodes in self._classes.items():
+                if self.find(cid) != cid:
+                    continue
+                for nd in nodes:
+                    cids = tuple(self.find(c) for c in nd.children)
+                    if any(c == cid for c in cids):
+                        continue
+                    if not all(c in best for c in cids):
+                        continue
+                    child_nodes = tuple(best[c][1] for c in cids)
+                    n_cost = float(cost_model.node_cost(nd, child_nodes=child_nodes))
+                    c_tot = n_cost + sum(best[c][0] for c in cids)
+                    depth = 1 + max((best[c][3] for c in cids), default=0)
+                    prev = best.get(cid)
+                    if prev is None or c_tot < prev[0] or (
+                        c_tot == prev[0] and depth < prev[3]
+                    ):
+                        best[cid] = (c_tot, nd, n_cost, depth)
+                        changed = True
+            if not changed:
+                break
+
+        root_cid = self.find(root_eid)
+        if root_cid not in best:
+            # Fallback for purely cyclic graphs without leaf grounding
+            fallback_nd = self._classes[root_cid][0]
+            best[root_cid] = (math.inf, fallback_nd, math.inf, 1)
+
+        visited_eclasses: set[int] = set()
+
+        def _build_tree(eid: int, stack: frozenset[int]) -> ExtractedExpr:
+            cid = self.find(eid)
+            visited_eclasses.add(cid)
+            tot, nd, n_cost, _ = best[cid]
+            if cid in stack:
+                return ExtractedExpr(
+                    op=nd.op,
+                    children=(),
+                    payload=nd.payload,
+                    eclass_id=cid,
+                    node_cost=n_cost,
+                    total_cost=tot,
+                )
+            nxt_stack = stack | {cid}
+            kids = tuple(_build_tree(c, nxt_stack) for c in nd.children)
+            return ExtractedExpr(
+                op=nd.op,
+                children=kids,
+                payload=nd.payload,
+                eclass_id=cid,
+                node_cost=n_cost,
+                total_cost=tot,
+            )
+
+        tree = _build_tree(root_cid, frozenset())
+        best_cost = best[root_cid][0]
+
+        seen_w: set[EquivalenceWitness] = set()
+        applied: list[EquivalenceWitness] = []
+        for w_eid, w in self._witness_eclasses:
+            if self.find(w_eid) in visited_eclasses and w not in seen_w:
+                seen_w.add(w)
+                applied.append(w)
+
+        return (best_cost, tree, tuple(applied))
 
     @property
     def witnesses(self) -> tuple[EquivalenceWitness, ...]:

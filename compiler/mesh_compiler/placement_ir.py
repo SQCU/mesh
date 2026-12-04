@@ -12,7 +12,7 @@ Implements Sections 2 & 3 of ``design/SPEC-aot-placement-collective-bisimulation
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import cached_property
@@ -24,9 +24,20 @@ from .algebra import (
     ALG_C1_LIFTED,
     ALG_C2_INTERVAL,
     ALG_NONE,
+    RED_AFFINE_SCAN_F32,
+    RED_GUMBEL_MAX_F32,
+    RED_MAX_BF16,
+    RED_MAX_F16,
+    RED_MAX_F32,
+    RED_MIN_BF16,
+    RED_MIN_F16,
+    RED_MIN_F32,
     RED_NONE,
+    RED_ONLINE_LSE_F32,
     RED_ONLINE_SOFTMAX_F32,
     RED_SUM_F32,
+    RED_WELFORD_F32,
+    is_linear_coalescable_sum,
 )
 from .codec_registry import (
     CODEC_DEFINITIONS,
@@ -574,11 +585,25 @@ class ReductionState:
         return ReductionState(ALG_NONE, RED_NONE, ())
 
     @staticmethod
-    def partial_sum(*axes: str) -> ReductionState:
+    def partial_sum(*axes: str, red_op: int = RED_SUM_F32) -> ReductionState:
         clean = tuple(a for a in axes if a)
         if not clean:
             return ReductionState.concrete()
-        return ReductionState(ALG_C0_COMM, RED_SUM_F32, clean)
+        return ReductionState(ALG_C0_COMM, red_op, clean)
+
+    @staticmethod
+    def partial_max(*axes: str, red_op: int = RED_MAX_F32) -> ReductionState:
+        clean = tuple(a for a in axes if a)
+        if not clean:
+            return ReductionState.concrete()
+        return ReductionState(ALG_C0_COMM, red_op, clean)
+
+    @staticmethod
+    def partial_min(*axes: str, red_op: int = RED_MIN_F32) -> ReductionState:
+        clean = tuple(a for a in axes if a)
+        if not clean:
+            return ReductionState.concrete()
+        return ReductionState(ALG_C0_COMM, red_op, clean)
 
     @staticmethod
     def partial_online_softmax(*axes: str) -> ReductionState:
@@ -586,6 +611,34 @@ class ReductionState:
         if not clean:
             return ReductionState.concrete()
         return ReductionState(ALG_C1_LIFTED, RED_ONLINE_SOFTMAX_F32, clean)
+
+    @staticmethod
+    def partial_welford(*axes: str) -> ReductionState:
+        clean = tuple(a for a in axes if a)
+        if not clean:
+            return ReductionState.concrete()
+        return ReductionState(ALG_C1_LIFTED, RED_WELFORD_F32, clean)
+
+    @staticmethod
+    def partial_online_lse(*axes: str) -> ReductionState:
+        clean = tuple(a for a in axes if a)
+        if not clean:
+            return ReductionState.concrete()
+        return ReductionState(ALG_C1_LIFTED, RED_ONLINE_LSE_F32, clean)
+
+    @staticmethod
+    def partial_gumbel_max(*axes: str) -> ReductionState:
+        clean = tuple(a for a in axes if a)
+        if not clean:
+            return ReductionState.concrete()
+        return ReductionState(ALG_C1_LIFTED, RED_GUMBEL_MAX_F32, clean)
+
+    @staticmethod
+    def partial_affine_scan(*axes: str) -> ReductionState:
+        clean = tuple(a for a in axes if a)
+        if not clean:
+            return ReductionState.concrete()
+        return ReductionState(ALG_C2_INTERVAL, RED_AFFINE_SCAN_F32, clean)
 
     @property
     def is_partial(self) -> bool:
@@ -648,6 +701,10 @@ class CollectiveKind(str, Enum):
     ALL_GATHER = "all_gather"
     ALL_REDUCE = "all_reduce"
     REDUCE_SCATTER = "reduce_scatter"
+    BROADCAST = "broadcast"
+    ALL_TO_ALL = "all_to_all"
+    P2P = "p2p"
+    AFFINE_SCAN = "affine_scan"
     HIER_SOFTMAX_REDUCE = "hier_softmax_reduce"
     ALL_TO_ALL_DISPATCH = "all_to_all_dispatch"
     ALL_TO_ALL_COMBINE = "all_to_all_combine"
@@ -668,12 +725,62 @@ class ReshardMorphism:
 
     token_axes: tuple[str, ...] = ()
     red_op: int = RED_NONE
+    scan_direction: str = "forward"   # "forward" | "reverse" (for ALG_C2_INTERVAL)
+    scan_gain_mode: str = "scalar"    # "scalar" | "diag" (for ALG_C2_INTERVAL)
+    src_rank: int | None = None       # used for P2P
+    dst_rank: int | None = None       # used for P2P
+    root_rank: int | None = None      # used for BROADCAST <-> rooted ALL_REDUCE
 
     def wire_ratio(self) -> float:
         cdef = CODEC_DEFINITIONS.get(self.wire_codec)
         if cdef is None:
             raise PlacementTypeError(f"Unknown wire_codec {self.wire_codec!r}")
         return cdef.avg_bpe_payload / 16.0  # relative to BF16 (16 bpe)
+
+    def aux_bytes_per_row(self, row_elems: int) -> int:
+        """Exact per-row auxiliary state bytes required on the wire for lifted/interval monoids."""
+        if self.red_op == RED_WELFORD_F32:
+            return 12
+        if self.red_op == RED_GUMBEL_MAX_F32:
+            return 12
+        if (
+            self.red_op in (RED_ONLINE_SOFTMAX_F32, RED_ONLINE_LSE_F32)
+            or self.kind == CollectiveKind.HIER_SOFTMAX_REDUCE
+        ):
+            return 8
+        if (
+            self.alg_class == ALG_C2_INTERVAL
+            or self.red_op == RED_AFFINE_SCAN_F32
+            or self.kind == CollectiveKind.AFFINE_SCAN
+        ):
+            return int(row_elems) * 4 if self.scan_gain_mode == "diag" else 4
+        return 0
+
+    def _tile_monoid_kind_and_alg(self) -> tuple[str, int]:
+        if self.red_op == RED_WELFORD_F32:
+            return "welford", ALG_C1_LIFTED
+        if self.red_op == RED_ONLINE_LSE_F32:
+            return "online_lse", ALG_C1_LIFTED
+        if self.red_op == RED_GUMBEL_MAX_F32:
+            return "gumbel_max", ALG_C1_LIFTED
+        if (
+            self.kind == CollectiveKind.HIER_SOFTMAX_REDUCE
+            or self.red_op == RED_ONLINE_SOFTMAX_F32
+        ):
+            return "online_softmax", ALG_C1_LIFTED
+        if (
+            self.alg_class == ALG_C2_INTERVAL
+            or self.red_op == RED_AFFINE_SCAN_F32
+            or self.kind == CollectiveKind.AFFINE_SCAN
+        ):
+            return "affine_scan", ALG_C2_INTERVAL
+        if self.red_op in (RED_MAX_F32, RED_MAX_F16, RED_MAX_BF16):
+            return "max", ALG_C0_COMM
+        if self.red_op in (RED_MIN_F32, RED_MIN_F16, RED_MIN_BF16):
+            return "min", ALG_C0_COMM
+        if self.kind in (CollectiveKind.ALL_GATHER, CollectiveKind.BROADCAST, CollectiveKind.P2P):
+            return "overwrite", ALG_C0_COMM
+        return "add", ALG_C0_COMM
 
     def estimate_comm_us(self, mesh: DeviceMesh, logical_bytes: float) -> float:
         """Estimate communication latency in microseconds via ``InterconnectFabric`` max-flow & ``NodeArch``."""
@@ -700,6 +807,8 @@ class ReshardMorphism:
                 CollectiveKind.REDUCE_SCATTER,
                 CollectiveKind.ALL_GATHER,
                 CollectiveKind.HIER_SOFTMAX_REDUCE,
+                CollectiveKind.AFFINE_SCAN,
+                CollectiveKind.BROADCAST,
             )
         ):
             from .tile_monoid_ir import (
@@ -716,18 +825,14 @@ class ReshardMorphism:
                 groups = list(mesh._rank_groups(self.axes))
                 row_elems = 4096 if logical_bytes >= 8192 else max(64, int(logical_bytes // 2))
                 num_rows = max(1, int(round(logical_bytes / max(1.0, 2.0 * row_elems))))
-                if self.kind == CollectiveKind.HIER_SOFTMAX_REDUCE:
-                    monoid_kind, eff_alg, aux_bpr = "online_softmax", ALG_C1_LIFTED, 8
-                elif self.alg_class == ALG_C2_INTERVAL:
-                    monoid_kind, eff_alg, aux_bpr = "affine_scan", ALG_C2_INTERVAL, 0
-                elif self.kind == CollectiveKind.ALL_GATHER:
-                    monoid_kind, eff_alg, aux_bpr = "overwrite", ALG_C0_COMM, 0
-                else:
-                    monoid_kind, eff_alg, aux_bpr = "add", ALG_C0_COMM, 0
+                monoid_kind, eff_alg = self._tile_monoid_kind_and_alg()
+                aux_bpr = self.aux_bytes_per_row(row_elems)
                 bcast = self.kind in (
                     CollectiveKind.ALL_REDUCE,
                     CollectiveKind.ALL_GATHER,
                     CollectiveKind.HIER_SOFTMAX_REDUCE,
+                    CollectiveKind.AFFINE_SCAN,
+                    CollectiveKind.BROADCAST,
                 )
                 wc_override = (
                     WIRE_CODEC_HAD6_PK
@@ -770,17 +875,27 @@ class ReshardMorphism:
             if p <= 1:
                 continue
             frac = (p - 1) / p
-            if self.kind == CollectiveKind.ALL_REDUCE:
+            if self.kind in (CollectiveKind.ALL_REDUCE, CollectiveKind.AFFINE_SCAN):
                 rounds = 1 if p == 2 else 2 * math.ceil(math.log2(p))
                 wire_b = logical_bytes * rho * (1.0 if p == 2 else 2.0 * frac)
                 codec_us = (
                     0.0 if self.wire_codec == "bf16" else (1.5 + logical_bytes / (node_bw_gbs * 0.78 * 1e3))
                 )
                 total_us += ax.latency_us * rounds + wire_b / (ax.bw_gBps * 1e3) + codec_us
-            elif self.kind in (CollectiveKind.REDUCE_SCATTER, CollectiveKind.ALL_GATHER):
+            elif self.kind in (
+                CollectiveKind.REDUCE_SCATTER,
+                CollectiveKind.ALL_GATHER,
+                CollectiveKind.BROADCAST,
+            ):
                 rounds = max(1, math.ceil(math.log2(p)))
                 wire_b = logical_bytes * rho * frac
                 total_us += ax.latency_us * rounds + wire_b / (ax.bw_gBps * 1e3)
+            elif self.kind == CollectiveKind.P2P:
+                wire_b = logical_bytes * rho
+                total_us += ax.latency_us + wire_b / (ax.bw_gBps * 1e3)
+            elif self.kind == CollectiveKind.ALL_TO_ALL:
+                wire_b = logical_bytes * rho * frac
+                total_us += ax.latency_us + wire_b / (ax.bw_gBps * 1e3)
             elif self.kind == CollectiveKind.HIER_SOFTMAX_REDUCE:
                 rounds = max(1, math.ceil(math.log2(p)))
                 wire_b = logical_bytes * (rho + 0.015) * frac
@@ -885,9 +1000,14 @@ def derive_reshard_path(
                     )
                 )
         elif src.reduction.alg_class == ALG_C1_LIFTED:
+            c1_kind = (
+                CollectiveKind.HIER_SOFTMAX_REDUCE
+                if src.reduction.red_op == RED_ONLINE_SOFTMAX_F32
+                else CollectiveKind.ALL_REDUCE
+            )
             path.append(
                 ReshardMorphism(
-                    CollectiveKind.HIER_SOFTMAX_REDUCE,
+                    c1_kind,
                     axes=to_reduce,
                     alg_class=ALG_C1_LIFTED,
                     red_op=src.reduction.red_op,
@@ -1030,14 +1150,14 @@ def type_check_graph(
             red = node.out_type.reduction
             if (
                 not red.is_partial
-                or red.red_op != RED_SUM_F32
+                or not is_linear_coalescable_sum(red.red_op)
                 or red.alg_class != ALG_C0_COMM
                 or node.attrs.get("axes") != red.pending_axes
                 or node.in_types
                 != (replace(node.out_type, reduction=ReductionState.concrete()),)
             ):
                 raise PlacementTypeError(
-                    "Rank-zero injection requires a replicated SUM operand"
+                    "Rank-zero injection requires a replicated linear-coalescable C0 SUM operand"
                 )
 
         # Enforce algebraic contract on non-linear operators!
@@ -1085,3 +1205,205 @@ def type_check_graph(
         env[node.output] = node.out_type
 
     return edge_morphisms
+
+
+# ---------------------------------------------------------------------------
+# First-Class Collective & Monoid Adjoint Functor
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CollectivePlan:
+    """Ordered sequence of typed collective morphisms (forward or adjoint)."""
+
+    name: str
+    ops: tuple[ReshardMorphism, ...]
+    metadata: tuple[tuple[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class AdjointCollectiveDecomposition:
+    """Multi-op VJP decomposition for non-linear lifted collectives (e.g. C1 online softmax).
+
+    Forward ``C1_ONLINE_SOFTMAX`` decomposes in reverse mode into:
+      - ``ALL_REDUCE(C0_SUM)`` on ``dQ``
+      - reverse ``REDUCE_SCATTER(C0_SUM)`` on ``dK, dV``
+    """
+
+    forward_op: ReshardMorphism
+    ops: tuple[ReshardMorphism, ...]
+    grad_roles: tuple[str, ...] = ("dQ", "dK_dV")
+
+    def to_plan(self, name: str = "adjoint_decomposition") -> CollectivePlan:
+        return CollectivePlan(
+            name=name,
+            ops=self.ops,
+            metadata=(
+                ("forward_op", self.forward_op),
+                ("grad_roles", self.grad_roles),
+            ),
+        )
+
+
+def adjoint_collective_op(
+    op: ReshardMorphism,
+) -> ReshardMorphism | AdjointCollectiveDecomposition:
+    """Exact algebraic VJP / linear-adjoint functor on a single ``ReshardMorphism``.
+
+    Adjoint dualities:
+      - ``ALL_GATHER <-> REDUCE_SCATTER(C0_SUM)``
+      - ``BROADCAST(root) <-> ALL_REDUCE(C0_SUM, root)``
+      - ``ALL_REDUCE(C0_SUM) <-> ALL_REDUCE(C0_SUM)`` (self-adjoint)
+      - ``ALL_TO_ALL <-> ALL_TO_ALL`` and ``ALL_TO_ALL_DISPATCH <-> ALL_TO_ALL_COMBINE``
+      - ``P2P(src -> dst) <-> P2P(dst -> src)``
+      - ``C1_ONLINE_SOFTMAX`` -> ``ALL_REDUCE(C0_SUM)`` on ``dQ`` + ``REDUCE_SCATTER(C0_SUM)`` on ``dK, dV``
+      - ``C2_AFFINE_SCAN`` forward <-> reverse-time adjoint (preserving scalar vs diagonal gain)
+      - ``BASIS_TRANSFORM`` -> ``BASIS_TRANSFORM`` (self-adjoint involution ``H^T = H = H^{-1}``)
+    """
+    kind = op.kind
+
+    # C2 non-commutative associative affine scan: forward <-> reverse-time adjoint
+    if (
+        kind == CollectiveKind.AFFINE_SCAN
+        or op.alg_class == ALG_C2_INTERVAL
+        or op.red_op == RED_AFFINE_SCAN_F32
+    ):
+        flipped_dir = "reverse" if op.scan_direction == "forward" else "forward"
+        return replace(
+            op,
+            alg_class=ALG_C2_INTERVAL,
+            red_op=op.red_op if op.red_op != RED_NONE else RED_AFFINE_SCAN_F32,
+            scan_direction=flipped_dir,
+            scan_gain_mode=op.scan_gain_mode,
+        )
+
+    # C1 lifted online softmax: VJP decomposes into C0 sum AllReduce(dQ) + ReduceScatter(dK, dV)
+    if (
+        kind == CollectiveKind.HIER_SOFTMAX_REDUCE
+        or op.red_op == RED_ONLINE_SOFTMAX_F32
+    ):
+        dq_op = ReshardMorphism(
+            kind=CollectiveKind.ALL_REDUCE,
+            axes=op.axes,
+            dim=op.dim,
+            alg_class=ALG_C0_COMM,
+            wire_codec=op.wire_codec,
+            red_op=RED_SUM_F32,
+        )
+        dkv_op = ReshardMorphism(
+            kind=CollectiveKind.REDUCE_SCATTER,
+            axes=op.axes,
+            dim=op.dim,
+            alg_class=ALG_C0_COMM,
+            wire_codec=op.wire_codec,
+            red_op=RED_SUM_F32,
+        )
+        return AdjointCollectiveDecomposition(
+            forward_op=op,
+            ops=(dq_op, dkv_op),
+            grad_roles=("dQ", "dK_dV"),
+        )
+
+    if kind == CollectiveKind.ALL_GATHER:
+        eff_op = op.red_op if is_linear_coalescable_sum(op.red_op) else RED_SUM_F32
+        return replace(
+            op,
+            kind=CollectiveKind.REDUCE_SCATTER,
+            alg_class=ALG_C0_COMM,
+            red_op=eff_op,
+        )
+
+    if kind == CollectiveKind.REDUCE_SCATTER:
+        if op.red_op != RED_NONE and not is_linear_coalescable_sum(op.red_op):
+            raise PlacementTypeError(
+                f"Cannot form linear adjoint of non-sum REDUCE_SCATTER red_op={op.red_op:#x}"
+            )
+        return replace(
+            op,
+            kind=CollectiveKind.ALL_GATHER,
+            alg_class=ALG_NONE,
+            red_op=RED_NONE,
+        )
+
+    if kind == CollectiveKind.BROADCAST:
+        eff_root = 0 if op.root_rank is None else op.root_rank
+        return replace(
+            op,
+            kind=CollectiveKind.ALL_REDUCE,
+            alg_class=ALG_C0_COMM,
+            red_op=RED_SUM_F32,
+            root_rank=eff_root,
+        )
+
+    if kind == CollectiveKind.ALL_REDUCE:
+        if op.root_rank is not None:
+            return replace(
+                op,
+                kind=CollectiveKind.BROADCAST,
+                alg_class=ALG_NONE,
+                red_op=RED_NONE,
+                root_rank=op.root_rank,
+            )
+        if op.red_op != RED_NONE and not is_linear_coalescable_sum(op.red_op):
+            raise PlacementTypeError(
+                f"Cannot form linear self-adjoint of non-sum ALL_REDUCE red_op={op.red_op:#x}"
+            )
+        return replace(
+            op,
+            kind=CollectiveKind.ALL_REDUCE,
+            alg_class=ALG_C0_COMM,
+            red_op=op.red_op if op.red_op != RED_NONE else RED_SUM_F32,
+        )
+
+    if kind == CollectiveKind.ALL_TO_ALL:
+        return op
+
+    if kind == CollectiveKind.ALL_TO_ALL_DISPATCH:
+        return replace(op, kind=CollectiveKind.ALL_TO_ALL_COMBINE)
+
+    if kind == CollectiveKind.ALL_TO_ALL_COMBINE:
+        return replace(op, kind=CollectiveKind.ALL_TO_ALL_DISPATCH)
+
+    if kind == CollectiveKind.P2P:
+        return replace(op, src_rank=op.dst_rank, dst_rank=op.src_rank)
+
+    if kind in (CollectiveKind.BASIS_TRANSFORM, CollectiveKind.CODEC_TRANSCODE):
+        return op
+
+    if kind == CollectiveKind.LOCAL_SLICE:
+        return replace(op, kind=CollectiveKind.ALL_GATHER, alg_class=ALG_NONE, red_op=RED_NONE)
+
+    raise PlacementTypeError(f"Unsupported CollectiveKind for adjoint: {kind}")
+
+
+def adjoint_collective_plan(
+    plan: CollectivePlan | Sequence[ReshardMorphism],
+) -> CollectivePlan:
+    """Apply the contravariant adjoint functor to a ``CollectivePlan`` (or op sequence).
+
+    Reverses operation order ``(F_k o ... o F_1)^* = F_1^* o ... o F_k^*`` and maps each
+    collective through ``adjoint_collective_op``. Guarantees ``adjoint(adjoint(p)) == p``
+    for all involutive plans (linear collectives + C2 affine scans).
+    """
+    if isinstance(plan, CollectivePlan):
+        name = plan.name
+        ops = plan.ops
+        base_meta = list(plan.metadata)
+    else:
+        name = "collective_plan"
+        ops = tuple(plan)
+        base_meta = []
+
+    adj_ops: list[ReshardMorphism] = []
+    decomps: list[AdjointCollectiveDecomposition] = []
+    for op in reversed(ops):
+        res = adjoint_collective_op(op)
+        if isinstance(res, AdjointCollectiveDecomposition):
+            adj_ops.extend(res.ops)
+            decomps.append(res)
+        else:
+            adj_ops.append(res)
+
+    if decomps:
+        base_meta.append(("decompositions", tuple(decomps)))
+    return CollectivePlan(name=name, ops=tuple(adj_ops), metadata=tuple(base_meta))

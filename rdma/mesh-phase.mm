@@ -24,6 +24,8 @@
 #include <unistd.h>
 #include <vector>
 
+#include "mesh-fwht-traits.h"
+
 extern "C" {
 #include "mesh-call.h"
 #include "mesh-codec.h"
@@ -99,9 +101,6 @@ struct mesh_phase_group {
 };
 
 static const char *kPhaseMSL = R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-
 /* C1 wire-packed FlashAttention tile: writes 128 floats [m, l, o_0..o_125] per query row directly into /mesh0.
    Uses Apple Silicon hardware simd_sum (4 simdgroups x 32 = 128 threads/row) for high-occupancy M5 Ultra execution. */
 kernel void flash_c1_packed(
@@ -176,100 +175,8 @@ kernel void affine_scan_c2_packed(
 }
 
 /* ---- Ticket G3: GF(2)^6 FWHT-64 Hadamard-domain & Kalomaze-27b wire codecs directly over /mesh0 pages ---- */
-inline void fwht64_simd_pair(thread float &a, thread float &b, uint lane) {
-  float s = a + b, d = a - b;
-  a = s; b = d;
-  #pragma unroll
-  for (uint mask = 1u; mask <= 16u; mask <<= 1u) {
-    float oa = simd_shuffle_xor(a, mask);
-    float ob = simd_shuffle_xor(b, mask);
-    bool hi = (lane & mask) != 0u;
-    a = hi ? (oa - a) : (a + oa);
-    b = hi ? (ob - b) : (b + ob);
-  }
-  a *= 0.125f;
-  b *= 0.125f;
-}
-
-/* Page-self-contained wire codecs parameterized as orthogonal MSL traits:
-   Codec (Had8: 60 blks/page x 68B | Had6: 78 blks/page x 52B) x ElemT (float | half) x Addressing (wire | ind).
-   Matches structs mesh_had_i8_blk & mesh_had_i6_blk in rdma/mesh-codec.h & rdma/mesh-reduce.h. */
-struct Had8WireCodec {
-  static constexpr constant uint kBlksPerPage = 60u;
-  static constexpr constant ulong kBlkBytes = 68ul;
-  static inline void pack(device uchar *dst, float a, float b, uint lane) {
-    const bool upper = (lane >= 16u);
-    const float ab = max(fabs(a), fabs(b));
-    const float amax_lo = simd_max(upper ? 0.0f : ab);
-    const float amax_hi = simd_max(upper ? ab : 0.0f);
-    const half sh_lo = (amax_lo > 0.0f) ? half(max(amax_lo * (1.0f / 127.0f), 6.103515625e-5f)) : half(0.0f);
-    const half sh_hi = (amax_hi > 0.0f) ? half(max(amax_hi * (1.0f / 127.0f), 6.103515625e-5f)) : half(0.0f);
-    const float sc = float(upper ? sh_hi : sh_lo);
-    const float inv_s = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    if (lane == 0u) {
-      device half *ds = (device half *)dst;
-      ds[0] = sh_lo;
-      ds[1] = sh_hi;
-    }
-    device char *dq = (device char *)(dst + 4ul);
-    dq[lane * 2u]      = char(clamp(int(rint(a * inv_s)), -127, 127));
-    dq[lane * 2u + 1u] = char(clamp(int(rint(b * inv_s)), -127, 127));
-  }
-  static inline void unpack(device const uchar *src, uint lane, thread float &a, thread float &b) {
-    device const half *ds = (device const half *)src;
-    device const char *sq = (device const char *)(src + 4ul);
-    const float sc = float(ds[lane >= 16u ? 1u : 0u]);
-    a = float(sq[lane * 2u]) * sc;
-    b = float(sq[lane * 2u + 1u]) * sc;
-  }
-};
-
-struct Had6WireCodec {
-  static constexpr constant uint kBlksPerPage = 78u;
-  static constexpr constant ulong kBlkBytes = 52ul;
-  static inline void pack(device uchar *dst, float a, float b, uint lane) {
-    const float amax = simd_max(max(fabs(a), fabs(b)));
-    const float sc = (amax > 0.0f) ? (amax * (1.0f / 31.0f)) : 0.0f;
-    const float inv_s = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    const uint ua = uint(clamp(int(rint(a * inv_s)), -31, 31) + 31);
-    const uint ub = uint(clamp(int(rint(b * inv_s)), -31, 31) + 31);
-    const uint u12 = (ua & 63u) | ((ub & 63u) << 6u);
-    const uint g = lane >> 3u, sub = lane & 7u, b0 = g << 3u;
-    const uint v0 = simd_shuffle(u12, ushort(b0 + 0u));
-    const uint v1 = simd_shuffle(u12, ushort(b0 + 1u));
-    const uint v2 = simd_shuffle(u12, ushort(b0 + 2u));
-    const uint v3 = simd_shuffle(u12, ushort(b0 + 3u));
-    const uint v4 = simd_shuffle(u12, ushort(b0 + 4u));
-    const uint v5 = simd_shuffle(u12, ushort(b0 + 5u));
-    const uint v6 = simd_shuffle(u12, ushort(b0 + 6u));
-    const uint v7 = simd_shuffle(u12, ushort(b0 + 7u));
-    if (lane == 0u) *(device float *)dst = sc;
-    device uint *dw = (device uint *)(dst + 4ul);
-    if (sub == 0u)      dw[g * 3u + 0u] = v0 | (v1 << 12u) | ((v2 & 0xFFu) << 24u);
-    else if (sub == 1u) dw[g * 3u + 1u] = (v2 >> 8u) | (v3 << 4u) | (v4 << 16u) | ((v5 & 0xFu) << 28u);
-    else if (sub == 2u) dw[g * 3u + 2u] = (v5 >> 4u) | (v6 << 8u) | (v7 << 20u);
-  }
-  static inline void unpack(device const uchar *src, uint lane, thread float &a, thread float &b) {
-    const float sc = *(device const float *)src;
-    device const uint *sw = (device const uint *)(src + 4ul);
-    const uint g = lane >> 3u, sub = lane & 7u;
-    const uint w0 = sw[g * 3u + 0u], w1 = sw[g * 3u + 1u], w2 = sw[g * 3u + 2u];
-    uint u12 = 0u;
-    switch (sub) {
-      case 0u: u12 = w0 & 0xFFFu; break;
-      case 1u: u12 = (w0 >> 12u) & 0xFFFu; break;
-      case 2u: u12 = (w0 >> 24u) | ((w1 & 0xFu) << 8u); break;
-      case 3u: u12 = (w1 >> 4u) & 0xFFFu; break;
-      case 4u: u12 = (w1 >> 16u) & 0xFFFu; break;
-      case 5u: u12 = (w1 >> 28u) | ((w2 & 0xFFu) << 4u); break;
-      case 6u: u12 = (w2 >> 8u) & 0xFFFu; break;
-      default: u12 = (w2 >> 20u) & 0xFFFu; break;
-    }
-    a = float(int(u12 & 63u) - 31) * sc;
-    b = float(int((u12 >> 6u) & 63u) - 31) * sc;
-  }
-};
-
+/* fwht64_simd_pair, Had8WireCodec (60 blks/page x 68B), and Had6WireCodec (78 blks/page x 52B)
+   are prepended from canonical shared rdma/mesh-fwht-traits.h (kMeshFwhtTraitsMSL). */
 template <typename Codec, typename T>
 kernel void fwht64_wire_pack_t(
     device const T *x           [[buffer(0)]],
@@ -284,7 +191,6 @@ kernel void fwht64_wire_pack_t(
   const ulong base = ulong(blk) * 64ul;
   float a = float(x[base + lane * 2u]);
   float b = float(x[base + lane * 2u + 1u]);
-  fwht64_simd_pair(a, b, lane);
   const ulong dst_off = ulong(blk / Codec::kBlksPerPage) * 4096ul + ulong(blk % Codec::kBlksPerPage) * Codec::kBlkBytes;
   Codec::pack(wire + dst_off, a, b, lane);
 }
@@ -303,7 +209,6 @@ kernel void fwht64_wire_unpack_t(
   const ulong src_off = ulong(blk / Codec::kBlksPerPage) * 4096ul + ulong(blk % Codec::kBlksPerPage) * Codec::kBlkBytes;
   float a, b;
   Codec::unpack(wire + src_off, lane, a, b);
-  fwht64_simd_pair(a, b, lane);
   const ulong base = ulong(blk) * 64ul;
   y[base + lane * 2u]      = T(a);
   y[base + lane * 2u + 1u] = T(b);
@@ -410,7 +315,6 @@ kernel void fwht64_wire_unpack_ind_t(
   const ulong src_off = page_offs[blk / Codec::kBlksPerPage] + ulong(blk % Codec::kBlksPerPage) * Codec::kBlkBytes;
   float a, b;
   Codec::unpack(arena + src_off, lane, a, b);
-  fwht64_simd_pair(a, b, lane);
   const ulong base = ulong(blk) * 64ul;
   y[base + lane * 2u]      = T(a);
   y[base + lane * 2u + 1u] = T(b);
@@ -612,7 +516,7 @@ struct mesh_phase_group *mesh_phase_open(int rank, int ranks, const char *master
   }
 
   NSError *err = nil;
-  NSString *src = [NSString stringWithUTF8String:kPhaseMSL];
+  NSString *src = [NSString stringWithFormat:@"%s\n%s", kMeshFwhtTraitsMSL, kPhaseMSL];
   id<MTLLibrary> lib = [g->dev newLibraryWithSource:src options:nil error:&err];
   if (!lib) {
     fprintf(stderr, "mesh_phase MSL compile error: %s\n", err.localizedDescription.UTF8String);

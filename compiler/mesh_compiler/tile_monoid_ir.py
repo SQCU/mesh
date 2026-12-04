@@ -25,10 +25,13 @@ from .algebra import (
     ALG_C1_LIFTED,
     ALG_C2_INTERVAL,
     RED_AFFINE_SCAN_F32,
+    RED_GUMBEL_MAX_F32,
+    RED_ONLINE_LSE_F32,
     RED_ONLINE_SOFTMAX_F32,
     RED_SUM_F32,
     RED_SUM_HAD_I6,
     RED_SUM_HAD_I8,
+    RED_WELFORD_F32,
     REGISTRY as ALGEBRA_REGISTRY,
     AlgebraicOp,
 )
@@ -155,9 +158,12 @@ class MonoidSpec:
     """First-class associative monoid backed by ``algebra.py`` (C0 / C1 / C2)."""
 
     alg_op: AlgebraicOp
-    combine_kind: str  # "sum" | "online_softmax" | "online_lse" | "affine_scan"
+    combine_kind: str  # "sum" | "online_softmax" | "online_lse" | "welford" | "gumbel_max" | "affine_scan"
     carrier_names: tuple[str, ...]
     carrier_shapes: tuple[tuple[int, ...], ...]
+    aux_bytes_per_row: int = 0
+    is_block_scalar_gain: bool = True
+    requires_rescaling: bool = False
 
     @property
     def alg_class(self) -> int:
@@ -186,6 +192,9 @@ def sum_monoid(m: int, n: int) -> MonoidSpec:
         combine_kind="sum",
         carrier_names=("acc",),
         carrier_shapes=((m, n),),
+        aux_bytes_per_row=0,
+        is_block_scalar_gain=True,
+        requires_rescaling=False,
     )
 
 
@@ -195,24 +204,58 @@ def online_softmax_monoid(m: int, dv: int) -> MonoidSpec:
         combine_kind="online_softmax",
         carrier_names=("row_max", "row_sum", "acc_o"),
         carrier_shapes=((m,), (m,), (m, dv)),
+        aux_bytes_per_row=8,
+        is_block_scalar_gain=True,
+        requires_rescaling=True,
     )
 
 
 def online_lse_monoid(m: int) -> MonoidSpec:
     return MonoidSpec(
-        alg_op=ALGEBRA_REGISTRY[RED_ONLINE_SOFTMAX_F32],
+        alg_op=ALGEBRA_REGISTRY[RED_ONLINE_LSE_F32],
         combine_kind="online_lse",
-        carrier_names=("row_max", "row_sum", "target_logit"),
-        carrier_shapes=((m,), (m,), (m,)),
+        carrier_names=("row_max", "row_sum"),
+        carrier_shapes=((m,), (m,)),
+        aux_bytes_per_row=8,
+        is_block_scalar_gain=True,
+        requires_rescaling=True,
     )
 
 
-def affine_scan_monoid(d: int) -> MonoidSpec:
+def welford_monoid(m: int) -> MonoidSpec:
+    return MonoidSpec(
+        alg_op=ALGEBRA_REGISTRY[RED_WELFORD_F32],
+        combine_kind="welford",
+        carrier_names=("count", "mean", "m2"),
+        carrier_shapes=((m,), (m,), (m,)),
+        aux_bytes_per_row=12,
+        is_block_scalar_gain=True,
+        requires_rescaling=False,
+    )
+
+
+def gumbel_max_monoid(m: int) -> MonoidSpec:
+    return MonoidSpec(
+        alg_op=ALGEBRA_REGISTRY[RED_GUMBEL_MAX_F32],
+        combine_kind="gumbel_max",
+        carrier_names=("key_max", "win_id", "lse"),
+        carrier_shapes=((m,), (m,), (m,)),
+        aux_bytes_per_row=12,
+        is_block_scalar_gain=True,
+        requires_rescaling=False,
+    )
+
+
+def affine_scan_monoid(d: int, *, is_block_scalar_gain: bool = True) -> MonoidSpec:
+    scalar = bool(is_block_scalar_gain)
     return MonoidSpec(
         alg_op=ALGEBRA_REGISTRY[RED_AFFINE_SCAN_F32],
         combine_kind="affine_scan",
         carrier_names=("decay", "state"),
-        carrier_shapes=((d,), (d,)),
+        carrier_shapes=((1,) if scalar else (d,), (d,)),
+        aux_bytes_per_row=4 if scalar else int(d) * 4,
+        is_block_scalar_gain=scalar,
+        requires_rescaling=False,
     )
 
 
@@ -739,6 +782,15 @@ class TileTransferEdge:
     dst_basis: str = "identity"     # Consumer basis: "identity" | "had64"
     skip_encode_fwht: bool = False  # True when src_basis == "had64" cancels publish FWHT64
     skip_decode_fwht: bool = False  # True when dst_basis == "had64" folds in Hadamard domain
+    is_block_scalar_gain: bool = True   # True iff C2 affine scan gain `a` is block-scalar (H(a*x) = a*H(x))
+    scan_direction: str = "forward"     # "forward" | "reverse" (for C2 associative prefix/suffix scan)
+    operand_order: str = "peer_left"    # "peer_left" (forward) | "local_left" (reverse adjoint)
+    interval: tuple[int, int] | None = None  # Explicit [lo, hi) rank/tile interval for ALG_C2_INTERVAL
+    scan_gain_mode: str = "scalar"      # "scalar" | "diag" (per-channel diagonal gain D_a)
+
+    @property
+    def effective_scalar_gain(self) -> bool:
+        return bool(self.is_block_scalar_gain and self.scan_gain_mode != "diag")
 
     @property
     def is_local_fusable(self) -> bool:
@@ -774,14 +826,55 @@ class TileTransferEdge:
         x = TileOpExpr("index_map", (("side", "dst"), ("kind", self.dst_index_map.kind.value)), child=x)
         return TileOpExpr(
             "monoid_fold",
-            (("kind", self.monoid_kind), ("alg_class", self.alg_class), ("basis", self.dst_basis)),
+            (
+                ("kind", self.monoid_kind),
+                ("alg_class", self.alg_class),
+                ("basis", self.dst_basis),
+                ("scan_direction", self.scan_direction),
+                ("operand_order", self.operand_order),
+            ),
             child=x,
         )
 
 
-_HAD64_HOMOMORPHIC_MONOIDS = frozenset(
-    {"overwrite", "c0_add", "sum", "add", "c1_online_softmax", "online_softmax", "c2_affine_scan", "affine_scan"}
+_ALWAYS_HAD64_HOMOMORPHIC_MONOIDS = frozenset(
+    {"overwrite", "c0_add", "c0_sum", "sum", "add", "c1_online_softmax", "online_softmax"}
 )
+_C2_AFFINE_SCAN_MONOIDS = frozenset({"c2_affine_scan", "affine_scan"})
+_HAD64_HOMOMORPHIC_MONOIDS = _ALWAYS_HAD64_HOMOMORPHIC_MONOIDS | _C2_AFFINE_SCAN_MONOIDS
+
+# Endpoints invariant under self-adjoint orthogonal involution H^T = H = H^{-1}:
+#   - rms_norm / l2_norm: ||Hx||_2 == ||x||_2
+#   - dot_qk: <Hq, Hk> = q^T H^T H k = <q, k>
+#   - weight_absorbed_linear: (W H^T)(Hx) = W x
+ORTHO_INVARIANT_ENDPOINTS = frozenset(
+    {"rms_norm", "l2_norm", "dot_qk", "weight_absorbed_linear"}
+)
+
+
+def _resolve_ortho_basis(raw_basis: str, endpoint_kind: Optional[str] = None) -> str:
+    """Resolve basis tag, recognizing ortho-invariant endpoints via H^T = H = H^{-1}."""
+    if endpoint_kind and endpoint_kind.lower() in ORTHO_INVARIANT_ENDPOINTS:
+        return "had64"
+    if raw_basis.lower() in ORTHO_INVARIANT_ENDPOINTS:
+        return "had64"
+    return raw_basis
+
+
+def _edge_is_had64_homomorphic(edge: TileTransferEdge) -> bool:
+    """Exact soundness check for folding ``edge`` directly in the FWHT64 orthogonal basis.
+
+    For ``c2_affine_scan``, ``H(a * x + b) = a * H(x) + H(b)`` holds ONLY when the gain ``a``
+    is block-scalar (``edge.is_block_scalar_gain and edge.scan_gain_mode != 'diag'``).
+    For per-channel diagonal gain ``D_a``, ``H D_a H^T != D_a`` so Hadamard-domain folding
+    is strictly refused.
+    """
+    mk = edge.monoid_kind.lower()
+    if mk in _ALWAYS_HAD64_HOMOMORPHIC_MONOIDS:
+        return True
+    if mk in _C2_AFFINE_SCAN_MONOIDS or edge.alg_class == ALG_C2_INTERVAL:
+        return edge.effective_scalar_gain
+    return False
 
 
 def pass_cancel_ortho_basis_transfers(
@@ -789,36 +882,456 @@ def pass_cancel_ortho_basis_transfers(
     *,
     producer_bases: Optional[dict[str, str]] = None,
     consumer_bases: Optional[dict[str, str]] = None,
+    producer_endpoints: Optional[dict[str, str]] = None,
+    consumer_endpoints: Optional[dict[str, str]] = None,
 ) -> tuple[TileTransferEdge, ...]:
-    """Exploit the exact FWHT64 linear monoid homomorphism ``H(a (+) b) = H(a) (+) H(b)``.
+    """Exploit the exact FWHT64 orthogonal involution ``H^T = H = H^{-1}`` and monoid homomorphisms.
 
-    Because ``H = FWHT64`` is orthogonal and linear, it commutes with all three algebraic
-    monoid classes (C0 add, C1 online softmax weighted combination, C2 affine scan) and
-    preserves L2 norms (``||Hx||_2 == ||x||_2``). When a producer or consumer already
-    operates in ``had64`` basis over a ``fwht64`` wire codec, we cancel the redundant
-    encode and/or decode FWHT64 transforms completely (zero extra rotation + zero
-    round-trip quantization loss).
+    Soundness rules:
+      1. C0 linear sum / overwrite and C1 online softmax (scalar row rescaling) commute with H.
+      2. C2 affine scan commutes with H ONLY when ``is_block_scalar_gain`` is True and
+         ``scan_gain_mode != 'diag'``; diagonal-gain C2 strictly refuses Hadamard-domain fold
+         because ``H D_a H^T != D_a``.
+      3. Ortho-invariant endpoints (``rms_norm``, ``l2_norm``, ``dot_qk``, ``weight_absorbed_linear``)
+         admit ``had64`` basis directly via ``H^T H = I``.
+      4. Upstream non-homomorphic downgrades to ``identity`` propagate through ``depends_on`` /
+         ``stream_depends_on`` so downstream edges never assume stale ``had64`` input.
     """
     pb = producer_bases or {}
     cb = consumer_bases or {}
+    pe = producer_endpoints or {}
+    ce = consumer_endpoints or {}
+    resolved_dst_basis: dict[str, str] = {}
     out: list[TileTransferEdge] = []
     for e in edges:
-        s_basis = pb.get(e.edge_id, pb.get(e.hop_parent_id, e.src_basis))
-        d_basis = cb.get(e.edge_id, cb.get(e.hop_parent_id, e.dst_basis))
+        explicit_src = (
+            e.edge_id in pb
+            or e.hop_parent_id in pb
+            or e.edge_id in pe
+            or e.hop_parent_id in pe
+        )
+        raw_s = pb.get(e.edge_id, pb.get(e.hop_parent_id, e.src_basis))
+        raw_d = cb.get(e.edge_id, cb.get(e.hop_parent_id, e.dst_basis))
+        p_ep = pe.get(e.edge_id, pe.get(e.hop_parent_id))
+        c_ep = ce.get(e.edge_id, ce.get(e.hop_parent_id))
+
+        s_basis = _resolve_ortho_basis(raw_s, p_ep)
+        d_basis = _resolve_ortho_basis(raw_d, c_ep)
+
+        # Propagate upstream basis downgrade when producer was forced back to identity
+        upstream_ids = e.depends_on + e.stream_depends_on
+        if not explicit_src and upstream_ids:
+            upstream_bases = [resolved_dst_basis[u] for u in upstream_ids if u in resolved_dst_basis]
+            if upstream_bases and any(b != "had64" for b in upstream_bases):
+                s_basis = "identity"
+
         uses_fwht = (e.wire_codec.basis == "fwht64")
-        homomorphic = (e.monoid_kind.lower() in _HAD64_HOMOMORPHIC_MONOIDS)
-        skip_enc = bool(e.skip_encode_fwht or (uses_fwht and s_basis == "had64"))
-        skip_dec = bool(e.skip_decode_fwht or (uses_fwht and homomorphic and d_basis == "had64"))
+        homomorphic = _edge_is_had64_homomorphic(e)
+        skip_enc = bool(uses_fwht and (e.skip_encode_fwht or s_basis == "had64"))
+        if homomorphic:
+            skip_dec = bool(uses_fwht and (e.skip_decode_fwht or d_basis == "had64"))
+            eff_d_basis = d_basis
+        else:
+            # Strictly refuse Hadamard-domain fold on non-homomorphic monoids (e.g. diag-gain C2)
+            skip_dec = False
+            eff_d_basis = "identity"
+
+        resolved_dst_basis[e.edge_id] = eff_d_basis
         out.append(
             replace(
                 e,
                 src_basis=s_basis,
-                dst_basis=d_basis,
+                dst_basis=eff_d_basis,
                 skip_encode_fwht=skip_enc,
                 skip_decode_fwht=skip_dec,
             )
         )
     return tuple(out)
+
+
+@dataclass(frozen=True)
+class TileTransferGraph:
+    """DAG of typed ``TileTransferEdge``s with rank participants and algebraic scan metadata."""
+
+    graph_id: str
+    edges: tuple[TileTransferEdge, ...]
+    participants: tuple[Placement, ...] = ()
+    alg_class: int = ALG_C0_COMM
+    monoid_kind: str = "overwrite"
+    scan_direction: str = "forward"
+    scan_gain_mode: str = "scalar"
+    metadata: tuple[tuple[str, Any], ...] = ()
+
+    @property
+    def num_ranks(self) -> int:
+        return len(self.participants)
+
+    def edges_by_tier(self) -> dict[int, tuple[TileTransferEdge, ...]]:
+        buckets: dict[int, list[TileTransferEdge]] = {}
+        for e in self.edges:
+            buckets.setdefault(e.tier, []).append(e)
+        return {t: tuple(es) for t, es in sorted(buckets.items())}
+
+
+def pass_schedule_prefix_scan_c2(
+    ranks: int | Sequence[int] | Sequence[Placement],
+    *,
+    num_rows: int = 1,
+    row_elems: int = 64,
+    direction: str = "forward",
+    gain_mode: str = "scalar",
+    fabric: Optional[InterconnectFabric] = None,
+    wire_codec: WireCodecSpec = WIRE_CODEC_BF16,
+    collective_id: str = "c2_prefix_scan",
+) -> TileTransferGraph:
+    """Generate an exact associative exclusive prefix/suffix scan ``TileTransferGraph`` for ``ALG_C2_INTERVAL``.
+
+    Uses shifted Hillis-Steele recursive doubling in ``ceil(log2(P))`` rounds so:
+      - ``direction == "forward"`` (``operand_order == "peer_left"``): every rank ``r`` receives
+        the exact contiguous exclusive prefix ``[0, r)`` (with rank ``0`` receiving identity).
+      - ``direction == "reverse"`` (``operand_order == "local_left"``): every rank ``r`` receives
+        the exact contiguous exclusive suffix ``(r, P) = [r + 1, P)`` (with rank ``P - 1`` receiving identity).
+
+    Every edge carries an explicit contiguous ``interval=(lo, hi)``, causal ``depends_on`` barriers,
+    exact ``aux_bytes_per_row`` (4B for scalar gain, ``row_elems * 4`` for diagonal gain), and
+    sound ``is_block_scalar_gain`` metadata.
+    """
+    if direction not in ("forward", "reverse"):
+        raise ValueError(f"direction must be 'forward' or 'reverse', got {direction!r}")
+    if gain_mode not in ("scalar", "diag"):
+        raise ValueError(f"gain_mode must be 'scalar' or 'diag', got {gain_mode!r}")
+
+    if isinstance(ranks, int):
+        parts = tuple(Placement(node_id=r, device_id=0, space=MemorySpace.HBM) for r in range(ranks))
+    else:
+        raw_list = list(ranks)
+        if not raw_list:
+            parts = ()
+        elif isinstance(raw_list[0], Placement):
+            parts = tuple(raw_list)  # type: ignore[arg-type]
+        else:
+            parts = tuple(Placement(node_id=int(r), device_id=0, space=MemorySpace.HBM) for r in raw_list)
+
+    p = len(parts)
+    is_scalar = (gain_mode == "scalar")
+    aux_bpr = 4 if is_scalar else int(row_elems) * 4
+    op_order = "peer_left" if direction == "forward" else "local_left"
+
+    if p <= 1:
+        return TileTransferGraph(
+            graph_id=f"{collective_id}_{direction}_{gain_mode}_p{p}",
+            edges=(),
+            participants=parts,
+            alg_class=ALG_C2_INTERVAL,
+            monoid_kind="c2_affine_scan",
+            scan_direction=direction,
+            scan_gain_mode=gain_mode,
+            metadata=(("rounds", 0), ("operand_order", op_order)),
+        )
+
+    num_rounds = math.ceil(math.log2(p))
+    edges: list[TileTransferEdge] = []
+    edge_order: dict[str, int] = {}
+    # Track most recent incoming edge at each rank from earlier rounds for strict causal ordering
+    recv_edges_at: list[list[str]] = [[] for _ in range(p)]
+
+    for rnd in range(num_rounds):
+        stride = 1 << rnd
+        round_recvs: list[tuple[int, str]] = []
+        if direction == "forward":
+            # Rank src sends its inclusive prefix I_src = [max(0, src + 1 - stride), src + 1) to dst = src + stride
+            for src_idx in range(p - stride):
+                dst_idx = src_idx + stride
+                lo = max(0, src_idx + 1 - stride)
+                hi = src_idx + 1
+                src_p = parts[src_idx]
+                dst_p = parts[dst_idx]
+                deps = tuple(
+                    sorted(
+                        set(recv_edges_at[src_idx]) | set(recv_edges_at[dst_idx]),
+                        key=edge_order.__getitem__,
+                    )
+                )
+                lk_id = ""
+                mech = None
+                sync = None
+                if fabric is not None:
+                    lk = fabric.fastest_link(src_p, dst_p)
+                    if lk is None and src_p.node_id != dst_p.node_id:
+                        try:
+                            lk = fabric.shortest_node_path(src_p.node_id, dst_p.node_id)[0]
+                        except LinearTypestateError:
+                            lk = None
+                    if lk is not None:
+                        lk_id = lk.link_id
+                        mech = lk.preferred_mechanism
+                        sync = lk.sync_domain
+                eid = f"{collective_id}_fwd_r{rnd}_p{src_idx}_to_p{dst_idx}_iv{lo}_{hi}"
+                edge_order[eid] = len(edges)
+                edges.append(
+                    TileTransferEdge(
+                        edge_id=eid,
+                        src=src_p,
+                        dst=dst_p,
+                        num_rows=int(num_rows),
+                        row_elems=int(row_elems),
+                        wire_codec=wire_codec,
+                        monoid_kind="c2_affine_scan",
+                        alg_class=ALG_C2_INTERVAL,
+                        aux_bytes_per_row=aux_bpr,
+                        transfer_mechanism=mech,
+                        sync_domain=sync,
+                        link_id=lk_id,
+                        tier=rnd,
+                        depends_on=deps,
+                        hop_parent_id=collective_id,
+                        is_block_scalar_gain=is_scalar,
+                        scan_direction="forward",
+                        operand_order="peer_left",
+                        interval=(lo, hi),
+                        scan_gain_mode=gain_mode,
+                    )
+                )
+                round_recvs.append((dst_idx, eid))
+        else:
+            # Reverse-time adjoint suffix scan:
+            # Rank src = dst + stride sends its inclusive suffix I_src = [src, min(p, src + stride)) to dst
+            for dst_idx in range(p - stride):
+                src_idx = dst_idx + stride
+                lo = src_idx
+                hi = min(p, src_idx + stride)
+                src_p = parts[src_idx]
+                dst_p = parts[dst_idx]
+                deps = tuple(
+                    sorted(
+                        set(recv_edges_at[src_idx]) | set(recv_edges_at[dst_idx]),
+                        key=edge_order.__getitem__,
+                    )
+                )
+                lk_id = ""
+                mech = None
+                sync = None
+                if fabric is not None:
+                    lk = fabric.fastest_link(src_p, dst_p)
+                    if lk is None and src_p.node_id != dst_p.node_id:
+                        try:
+                            lk = fabric.shortest_node_path(src_p.node_id, dst_p.node_id)[0]
+                        except LinearTypestateError:
+                            lk = None
+                    if lk is not None:
+                        lk_id = lk.link_id
+                        mech = lk.preferred_mechanism
+                        sync = lk.sync_domain
+                eid = f"{collective_id}_rev_r{rnd}_p{src_idx}_to_p{dst_idx}_iv{lo}_{hi}"
+                edge_order[eid] = len(edges)
+                edges.append(
+                    TileTransferEdge(
+                        edge_id=eid,
+                        src=src_p,
+                        dst=dst_p,
+                        num_rows=int(num_rows),
+                        row_elems=int(row_elems),
+                        wire_codec=wire_codec,
+                        monoid_kind="c2_affine_scan",
+                        alg_class=ALG_C2_INTERVAL,
+                        aux_bytes_per_row=aux_bpr,
+                        transfer_mechanism=mech,
+                        sync_domain=sync,
+                        link_id=lk_id,
+                        tier=rnd,
+                        depends_on=deps,
+                        hop_parent_id=collective_id,
+                        is_block_scalar_gain=is_scalar,
+                        scan_direction="reverse",
+                        operand_order="local_left",
+                        interval=(lo, hi),
+                        scan_gain_mode=gain_mode,
+                    )
+                )
+                round_recvs.append((dst_idx, eid))
+
+        for dst_idx, eid in round_recvs:
+            recv_edges_at[dst_idx].append(eid)
+
+    return TileTransferGraph(
+        graph_id=f"{collective_id}_{direction}_{gain_mode}_p{p}",
+        edges=tuple(edges),
+        participants=parts,
+        alg_class=ALG_C2_INTERVAL,
+        monoid_kind="c2_affine_scan",
+        scan_direction=direction,
+        scan_gain_mode=gain_mode,
+        metadata=(("rounds", num_rounds), ("operand_order", op_order)),
+    )
+
+
+def _adjoint_index_map(imap: TileIndexMap) -> TileIndexMap:
+    if imap.kind == TileIndexMapKind.GATHER:
+        return replace(imap, kind=TileIndexMapKind.SCATTER)
+    if imap.kind == TileIndexMapKind.SCATTER:
+        return replace(imap, kind=TileIndexMapKind.GATHER)
+    return imap
+
+
+def adjoint_tile_transfer_edge(
+    edge: TileTransferEdge,
+) -> TileTransferEdge | tuple[TileTransferEdge, TileTransferEdge]:
+    """Exact algebraic adjoint functor on a single ``TileTransferEdge``.
+
+    - Reverses ``src <-> dst``, ``src_index_map <-> dst_index_map`` (with ``GATHER <-> SCATTER``),
+      and preserves Hadamard basis via self-adjoint involution ``H^T = H = H^{-1}``
+      (``src_basis <-> dst_basis``, ``skip_encode_fwht <-> skip_decode_fwht``).
+    - Flips ``C2_AFFINE_SCAN`` ``scan_direction`` (``"forward" <-> "reverse"``) and
+      ``operand_order`` (``"peer_left" <-> "local_left"``), preserving scalar vs diagonal gain.
+    - Maps ``C1_ONLINE_SOFTMAX`` forward -> pair of ``C0_ADD`` backward edges ``(dQ, dK_dV)``.
+    - Guarantees ``adjoint(adjoint(e)) == e`` for all involutive transfers and ``C2`` scans.
+    """
+    mk = edge.monoid_kind.lower()
+    adj_src_imap = _adjoint_index_map(edge.dst_index_map)
+    adj_dst_imap = _adjoint_index_map(edge.src_index_map)
+
+    if mk in ("c1_online_softmax", "online_softmax"):
+        dq_edge = replace(
+            edge,
+            edge_id=f"{edge.edge_id}_bwd_dq",
+            src=edge.dst,
+            dst=edge.src,
+            src_index_map=adj_src_imap,
+            dst_index_map=adj_dst_imap,
+            monoid_kind="c0_add",
+            alg_class=ALG_C0_COMM,
+            aux_bytes_per_row=0,
+            src_basis=edge.dst_basis,
+            dst_basis=edge.src_basis,
+            skip_encode_fwht=edge.skip_decode_fwht,
+            skip_decode_fwht=edge.skip_encode_fwht,
+            hop_parent_id=edge.hop_parent_id or edge.edge_id,
+        )
+        dkv_edge = replace(
+            edge,
+            edge_id=f"{edge.edge_id}_bwd_dkv",
+            src=edge.dst,
+            dst=edge.src,
+            src_index_map=adj_src_imap,
+            dst_index_map=adj_dst_imap,
+            monoid_kind="c0_add",
+            alg_class=ALG_C0_COMM,
+            aux_bytes_per_row=0,
+            src_basis=edge.dst_basis,
+            dst_basis=edge.src_basis,
+            skip_encode_fwht=edge.skip_decode_fwht,
+            skip_decode_fwht=edge.skip_encode_fwht,
+            hop_parent_id=edge.hop_parent_id or edge.edge_id,
+        )
+        return (dq_edge, dkv_edge)
+
+    if mk in _C2_AFFINE_SCAN_MONOIDS or edge.alg_class == ALG_C2_INTERVAL:
+        new_dir = "reverse" if edge.scan_direction == "forward" else "forward"
+        new_order = "local_left" if edge.operand_order == "peer_left" else "peer_left"
+        return replace(
+            edge,
+            src=edge.dst,
+            dst=edge.src,
+            src_index_map=adj_src_imap,
+            dst_index_map=adj_dst_imap,
+            src_basis=edge.dst_basis,
+            dst_basis=edge.src_basis,
+            skip_encode_fwht=edge.skip_decode_fwht,
+            skip_decode_fwht=edge.skip_encode_fwht,
+            scan_direction=new_dir,
+            operand_order=new_order,
+            scan_gain_mode=edge.scan_gain_mode,
+            is_block_scalar_gain=edge.is_block_scalar_gain,
+        )
+
+    return replace(
+        edge,
+        src=edge.dst,
+        dst=edge.src,
+        src_index_map=adj_src_imap,
+        dst_index_map=adj_dst_imap,
+        src_basis=edge.dst_basis,
+        dst_basis=edge.src_basis,
+        skip_encode_fwht=edge.skip_decode_fwht,
+        skip_decode_fwht=edge.skip_encode_fwht,
+    )
+
+
+def adjoint_tile_transfer_graph(graph: TileTransferGraph) -> TileTransferGraph:
+    """Contravariant adjoint functor on a ``TileTransferGraph``.
+
+    Reverses edge order, DAG dependencies (``depends_on`` & ``stream_depends_on``),
+    tier indices, and applies ``adjoint_tile_transfer_edge`` to every edge.
+    Guarantees strict involution ``adjoint(adjoint(g)) == g`` for all linear and ``C2`` graphs.
+    """
+    if not graph.edges:
+        new_dir = (
+            ("reverse" if graph.scan_direction == "forward" else "forward")
+            if graph.alg_class == ALG_C2_INTERVAL
+            else graph.scan_direction
+        )
+        return replace(graph, scan_direction=new_dir)
+
+    tiers = [e.tier for e in graph.edges]
+    min_tier, max_tier = min(tiers), max(tiers)
+
+    # First expand each edge through adjoint_tile_transfer_edge and map old_id -> new_ids
+    expanded_by_old: dict[str, tuple[TileTransferEdge, ...]] = {}
+    for e in graph.edges:
+        res = adjoint_tile_transfer_edge(e)
+        expanded_by_old[e.edge_id] = res if isinstance(res, tuple) else (res,)
+
+    # Reverse causal DAG dependencies iterating in reversed edge order so double-adjoint
+    # restores the exact original dependency tuple order!
+    rev_deps: dict[str, list[str]] = {e.edge_id: [] for e in graph.edges}
+    rev_sdeps: dict[str, list[str]] = {e.edge_id: [] for e in graph.edges}
+    for e in reversed(graph.edges):
+        e_new_ids = tuple(ne.edge_id for ne in expanded_by_old[e.edge_id])
+        for dep_id in e.depends_on:
+            if dep_id in rev_deps:
+                rev_deps[dep_id].extend(e_new_ids)
+        for sdep_id in e.stream_depends_on:
+            if sdep_id in rev_sdeps:
+                rev_sdeps[sdep_id].extend(e_new_ids)
+
+    adj_edges: list[TileTransferEdge] = []
+    for e in reversed(graph.edges):
+        adj_tier = (max_tier + min_tier) - e.tier
+        new_deps = tuple(rev_deps.get(e.edge_id, ()))
+        new_sdeps = tuple(rev_sdeps.get(e.edge_id, ()))
+        for ne in expanded_by_old[e.edge_id]:
+            adj_edges.append(
+                replace(
+                    ne,
+                    tier=adj_tier,
+                    depends_on=new_deps,
+                    stream_depends_on=new_sdeps,
+                )
+            )
+
+    if graph.monoid_kind.lower() in ("c1_online_softmax", "online_softmax"):
+        new_monoid = "c0_add"
+        new_alg = ALG_C0_COMM
+        new_dir = graph.scan_direction
+    elif graph.alg_class == ALG_C2_INTERVAL or graph.monoid_kind.lower() in _C2_AFFINE_SCAN_MONOIDS:
+        new_monoid = graph.monoid_kind
+        new_alg = ALG_C2_INTERVAL
+        new_dir = "reverse" if graph.scan_direction == "forward" else "forward"
+    else:
+        new_monoid = graph.monoid_kind
+        new_alg = graph.alg_class
+        new_dir = graph.scan_direction
+
+    return TileTransferGraph(
+        graph_id=graph.graph_id,
+        edges=tuple(adj_edges),
+        participants=graph.participants,
+        alg_class=new_alg,
+        monoid_kind=new_monoid,
+        scan_direction=new_dir,
+        scan_gain_mode=graph.scan_gain_mode,
+        metadata=graph.metadata,
+    )
 
 
 @dataclass(frozen=True)
@@ -2281,6 +2794,11 @@ class TileMonoidProgram:
     arch_name: str = ""
     metadata: tuple[tuple[str, Any], ...] = ()
 
+    @property
+    def monoid(self) -> MonoidSpec:
+        """First-class associative monoid specification governing this program's fold."""
+        return self.fold.monoid
+
 
 # ---------------------------------------------------------------------------
 # 5. Direct Lifters from MeshIR / contract_ir Contracts into TileMonoidProgram
@@ -2578,6 +3096,137 @@ def lift_chunked_lse_to_tile_ir(
     )
 
 
+def lift_affine_scan_to_tile_ir(
+    batch: int,
+    seq_len: int,
+    d_state: int,
+    *,
+    is_block_scalar_gain: bool = True,
+    direction: str = "forward",
+    atom: TensorAtom = TensorAtom.BF16,
+    fp_contract: FpContract = FpContract.FMA_FUSED,
+    name: str | None = None,
+) -> TileMonoidProgram:
+    """Lift a linear-recurrence / SSM associative affine scan into a ``TileMonoidProgram`` (``ALG_C2_INTERVAL``)."""
+    if direction not in ("forward", "reverse"):
+        raise ValueError(f"direction must be 'forward' or 'reverse', got {direction!r}")
+    B = max(1, int(batch))
+    L = max(1, int(seq_len))
+    D = max(1, int(d_state))
+    a_cols = 1 if is_block_scalar_gain else D
+    a_dom = MixedTensorDomain.uniform(a_cols, TensorAtom.FP32)
+    b_dom = MixedTensorDomain.uniform(D, atom)
+    y_dom = MixedTensorDomain.uniform(D, atom)
+
+    tA = TensorType("A_decay", (B, L, a_cols), a_dom, _row_major_layout((B, L, a_cols), TensorAtom.FP32))
+    tB = TensorType("B_input", (B, L, D), b_dom, _row_major_layout((B, L, D), atom))
+    tY = TensorType("Y_state", (B, L, D), y_dom, _row_major_layout((B, L, D), atom))
+
+    step = MapCoordNode(
+        name="affine_step",
+        src_name="B_input",
+        coord_vars=("t_idx", "d_idx"),
+        expr_kind="affine_step",
+        params=(
+            ("direction", direction),
+            ("is_block_scalar_gain", bool(is_block_scalar_gain)),
+            ("gain_mode", "scalar" if is_block_scalar_gain else "diag"),
+        ),
+        guard=AffineGuard.bounds(L),
+        fp_contract=fp_contract,
+    )
+    fold = MonoidFoldNode(
+        name="seq_scan_fold",
+        axis="t_blk",
+        domain_extent=L,
+        tile_size=min(64, max(1, L)),
+        monoid=affine_scan_monoid(D, is_block_scalar_gain=is_block_scalar_gain),
+        body=(step,),
+    )
+    ep = EpilogueNode(
+        name="scan_readout",
+        inputs=("decay", "state"),
+        expr_kind="scan_readout",
+        params=(("direction", direction), ("is_block_scalar_gain", bool(is_block_scalar_gain))),
+        out_type=tY,
+    )
+    return TileMonoidProgram(
+        name=name or f"affine_scan_b{B}_l{L}_d{D}_{'scalar' if is_block_scalar_gain else 'diag'}",
+        kind="affine_scan",
+        batch=B,
+        m=L,
+        n=D,
+        k=L,
+        inputs=(tA, tB),
+        fold=fold,
+        epilogue=ep,
+        metadata=(
+            ("D_state", D),
+            ("is_block_scalar_gain", bool(is_block_scalar_gain)),
+            ("scan_gain_mode", "scalar" if is_block_scalar_gain else "diag"),
+            ("scan_direction", direction),
+        ),
+    )
+
+
+def lift_welford_to_tile_ir(
+    batch: int,
+    m: int,
+    k: int,
+    *,
+    eps: float = 1e-5,
+    atom: TensorAtom = TensorAtom.BF16,
+    fp_contract: FpContract = FpContract.FMA_FUSED,
+    name: str | None = None,
+) -> TileMonoidProgram:
+    """Lift Chan's parallel Welford online mean/variance reduction into a ``TileMonoidProgram`` (``ALG_C1_LIFTED``)."""
+    B = max(1, int(batch))
+    M = max(1, int(m))
+    K = max(1, int(k))
+    x_dom = MixedTensorDomain.uniform(K, atom)
+    out_dom = MixedTensorDomain.uniform(K, atom)
+
+    tX = TensorType("X", (B, M, K), x_dom, _row_major_layout((B, M, K), atom))
+    tOut = TensorType("Y_norm", (B, M, K), out_dom, _row_major_layout((B, M, K), atom))
+
+    mom = MapCoordNode(
+        name="welford_chunk_stats",
+        src_name="X",
+        coord_vars=("row_idx", "k_idx"),
+        expr_kind="welford_stats",
+        params=(("eps", float(eps)),),
+        guard=AffineGuard.bounds(K),
+        fp_contract=fp_contract,
+    )
+    fold = MonoidFoldNode(
+        name="welford_k_fold",
+        axis="k_blk",
+        domain_extent=K,
+        tile_size=min(64, max(1, K)),
+        monoid=welford_monoid(M),
+        body=(mom,),
+    )
+    ep = EpilogueNode(
+        name="welford_ep",
+        inputs=("count", "mean", "m2"),
+        expr_kind="welford_norm",
+        params=(("eps", float(eps)),),
+        out_type=tOut,
+    )
+    return TileMonoidProgram(
+        name=name or f"welford_b{B}_m{M}_k{K}",
+        kind="welford",
+        batch=B,
+        m=M,
+        n=K,
+        k=K,
+        inputs=(tX,),
+        fold=fold,
+        epilogue=ep,
+        metadata=(("eps", float(eps)), ("K", K)),
+    )
+
+
 # ---------------------------------------------------------------------------
 # 6. Six Pure IR -> IR Type-Elaboration & Algebraic Rewrite Passes
 # ---------------------------------------------------------------------------
@@ -2642,7 +3291,8 @@ def _solve_monoid_split_factor(
 ) -> int:
     """Closed-form occupancy-driven split factor for ANY associative monoid (C0 / C1 / C2),
     including causal/windowed C1 folds (empty tiles pruned by PassSplitAffineDomains)."""
-    if not prog.fold.monoid.is_associative:
+    mon = prog.monoid
+    if not mon.is_associative:
         return 1
     meta = dict(prog.metadata)
     if meta.get("sym_upper_mirror", False) or meta.get("save_lse", False):
@@ -2652,17 +3302,18 @@ def _solve_monoid_split_factor(
     num_cus = max(1, int(node.total_cus))
     target_tgs = num_cus * max(1, min(2, int(cu.max_resident_tgs_per_cu)))
 
-    if prog.kind == "streaming_softmax":
+    domain_len = prog.fold.domain_extent
+    min_chunk = max(256, bk * 4)
+    if mon.combine_kind == "online_softmax" and mon.requires_rescaling:
         base_tgs = prog.batch * math.ceil(prog.m / max(1, bm))
-        domain_len = prog.fold.domain_extent
         if int(meta.get("window_size", 0)) > 0:
             domain_len = min(domain_len, int(meta["window_size"]))
-        min_chunk = max(256, bk * 4)
         max_splits = min(16, max(1, domain_len // min_chunk))
-    elif prog.kind == "gemm":
+    elif mon.alg_class == ALG_C0_COMM and mon.combine_kind == "sum":
         base_tgs = prog.batch * math.ceil(prog.m / max(1, bm)) * math.ceil(prog.n / max(1, bn))
-        domain_len = prog.fold.domain_extent
-        min_chunk = max(256, bk * 4)
+        max_splits = min(16, max(1, domain_len // min_chunk))
+    elif mon.alg_class in (ALG_C1_LIFTED, ALG_C2_INTERVAL):
+        base_tgs = prog.batch * math.ceil(prog.m / max(1, bm))
         max_splits = min(16, max(1, domain_len // min_chunk))
     else:
         return 1
@@ -2848,9 +3499,10 @@ def pass_elaborate_uniformity_and_lifetimes(
         async_ops.append(AsyncOp("await_token", tok, uses_hw_oob_zero=hw_oob))
     verify_linear_tokens(async_ops)
 
-    # Disjoint physical storage aliasing proof
+    # Disjoint physical storage aliasing proof driven by prog.monoid properties
+    mon = prog.monoid
     aliases: list[AliasSlice] = []
-    if prog.kind == "streaming_softmax":
+    if mon.requires_rescaling and mon.combine_kind == "online_softmax":
         # Register alias: acc_s (FP32) dies when rP (quantized/BF16) is born
         s_bytes = max(256, (bm * bk * 4) // max(1, cu.warp_size))
         aliases.append(AliasSlice("reg", "acc_s_f32", 0, s_bytes, live_start=0, live_end=2))
@@ -2861,6 +3513,14 @@ def pass_elaborate_uniformity_and_lifetimes(
             q_bytes = bm * int(dict(prog.metadata).get("D_k", 128)) * 2
             aliases.append(AliasSlice("sram", "sQ_prologue", 0, q_bytes, live_start=0, live_end=1))
             aliases.append(AliasSlice("sram", "sK_ring0", 0, q_bytes, live_start=1, live_end=5))
+    elif mon.alg_class == ALG_C2_INTERVAL:
+        state_bytes = max(256, (bm * max(4, mon.aux_bytes_per_row) + bm * bn * 4) // max(1, cu.warp_size))
+        aliases.append(AliasSlice("reg", "scan_carrier_f32", 0, state_bytes, live_start=0, live_end=3))
+        aliases.append(AliasSlice("reg", "scan_readout", 0, max(128, state_bytes // 2), live_start=3, live_end=4))
+    elif mon.alg_class == ALG_C1_LIFTED:
+        aux_bytes = max(256, bm * max(8, mon.aux_bytes_per_row))
+        aliases.append(AliasSlice("reg", f"{mon.combine_kind}_stats_f32", 0, aux_bytes, live_start=0, live_end=3))
+        aliases.append(AliasSlice("reg", "epilogue_out", 0, max(128, aux_bytes // 2), live_start=3, live_end=4))
     else:
         acc_bytes = max(256, (bm * bn * 4) // max(1, cu.warp_size * (plan.num_subgroups if plan else 4)))
         aliases.append(AliasSlice("reg", "acc_f32", 0, acc_bytes, live_start=0, live_end=3))
@@ -2898,35 +3558,53 @@ def _evaluate_candidate_plan(
     if threads > cu.max_threads_per_tg or threads <= 0:
         return None
 
+    mon = prog.monoid
     contract_nodes = [n for n in prog.fold.body if isinstance(n, ContractNode)]
+    has_contracts = len(contract_nodes) > 0
+    is_rescaling_attn = (
+        mon.requires_rescaling
+        and mon.combine_kind == "online_softmax"
+        and len(prog.inputs) >= 3
+    )
     stratum_ops: tuple[StratumMmaOp, ...] = (
         contract_nodes[0].stratum_ops if (contract_nodes and contract_nodes[0].stratum_ops) else ()
     )
-    if exec_mode == "mma":
+    if exec_mode == "mma" and has_contracts:
         native_mmas = [sop.mma_spec for sop in stratum_ops if sop.mma_spec is not None]
         ref_mma = native_mmas[0] if native_mmas else cu.mma_for(HwOperand.BF16)
         if ref_mma is None or bm < ref_mma.tile_m or bn < ref_mma.tile_n:
             return None
 
-    if prog.kind == "streaming_softmax":
+    if is_rescaling_attn:
         meta = dict(prog.metadata)
         dk = int(meta.get("D_k", 128))
         dv = int(meta.get("D_v", 128))
         q_bpe = _domain_avg_bpe(prog.inputs[0].domain)
         k_bpe = _domain_avg_bpe(prog.inputs[1].domain)
         v_bpe = _domain_avg_bpe(prog.inputs[2].domain)
+        aux_row = max(16, mon.aux_bytes_per_row * 2)
         if cu.usable_sram_bytes < 64 * 1024:
-            sram_bytes = bm * bk * 6 + bm * 16 + 256
+            sram_bytes = bm * bk * 6 + bm * aux_row + 256
         else:
             q_sram = 0 if q_in_regs else int(math.ceil(bm * dk * q_bpe))
             kv_sram = int(math.ceil(stages * bk * (dk * k_bpe + dv * v_bpe)))
-            red_sram = bm * 16 + stages * 8
+            red_sram = bm * aux_row + stages * 8
             sram_bytes = q_sram + kv_sram + red_sram
         o_regs = math.ceil((bm * dv) / threads)
         s_regs = math.ceil((bm * bk) / threads)
         q_regs = math.ceil((bm * dk * q_bpe / 4.0) / threads) if q_in_regs else 0
         est_regs = min(cu.max_regs_per_thread + 64, o_regs + s_regs + q_regs + 40)
         row_bytes_for_swz = max(32, int(math.ceil(dk * k_bpe)))
+    elif not has_contracts:
+        in_bpe_sum = sum(_domain_avg_bpe(inp.domain) for inp in prog.inputs) or 2.0
+        sram_bytes = int(
+            math.ceil(stages * bm * min(bk, 64) * in_bpe_sum)
+            + bm * max(16, mon.aux_bytes_per_row)
+            + stages * 8
+        )
+        carrier_regs = math.ceil((bm * max(4, mon.aux_bytes_per_row) / 4.0) / threads)
+        est_regs = min(cu.max_regs_per_thread + 32, max(24, carrier_regs + 32))
+        row_bytes_for_swz = max(32, int(math.ceil(min(bk, 64) * in_bpe_sum)))
     elif exec_mode == "gemv":
         sram_bytes = max(256, num_subgroups * 64)
         # Model per-lane accumulators + activation/weight unpack registers accurately (Apple9 M=16 m_tile=8 spills)
@@ -2934,7 +3612,7 @@ def _evaluate_candidate_plan(
         row_bytes_for_swz = 64
     else:
         a_bpe = _domain_avg_bpe(prog.inputs[0].domain)
-        b_bpe = _domain_avg_bpe(prog.inputs[1].domain)
+        b_bpe = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else a_bpe
         if cu.usable_sram_bytes < 64 * 1024:
             sram_bytes = int(math.ceil(stages * bn * min(bk, 64) + (bm + bn) * 4))
         else:
@@ -2971,7 +3649,9 @@ def _evaluate_candidate_plan(
     apple_nax = (exec_mode == "mma" and cu.usable_sram_bytes < 64 * 1024)
     pipe_eff = 0.92 if apple_nax else (min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92)
     intra_tg_ks4 = (
-        prog.kind == "gemm"
+        mon.alg_class == ALG_C0_COMM
+        and mon.combine_kind == "sum"
+        and has_contracts
         and exec_mode == "mma"
         and bm == 32
         and bn == 32
@@ -2983,7 +3663,7 @@ def _evaluate_candidate_plan(
     if intra_tg_ks4:
         split_factor = 4
 
-    if prog.kind == "streaming_softmax":
+    if is_rescaling_attn or not has_contracts:
         total_tgs = prog.batch * math.ceil(prog.m / bm) * split_factor
     else:
         total_tgs = prog.batch * math.ceil(prog.m / bm) * math.ceil(prog.n / bn) * (1 if intra_tg_ks4 else split_factor)
@@ -3000,7 +3680,7 @@ def _evaluate_candidate_plan(
     actual_warps = actual_tgs_per_cu * num_subgroups
     occ_eff = min(1.0, 0.50 + 0.50 * min(1.0, actual_warps / max(4.0, cu.max_warps_per_cu * 0.25)))
 
-    if prog.kind == "streaming_softmax":
+    if is_rescaling_attn:
         meta = dict(prog.metadata)
         dk = int(meta.get("D_k", 128))
         dv = int(meta.get("D_v", 128))
@@ -3023,6 +3703,16 @@ def _evaluate_candidate_plan(
         bytes_tile = bm * dk * q_bpe + bk * dk * k_bpe + bk * dv * v_bpe
         ai = (2.0 * bm * bk * (dk + dv)) / max(1.0, bytes_tile)
         total_bytes = prog.batch * (prog.m * dk * q_bpe + prog.k * dk * k_bpe + prog.k * dv * v_bpe + prog.m * dv * 2.0)
+    elif not has_contracts:
+        ops_per_elem = 6.0 if mon.alg_class == ALG_C2_INTERVAL else 5.0
+        flops_tot = ops_per_elem * prog.batch * prog.m * prog.n
+        eff_tf = max(0.1, alu_tf) * pipe_eff * occ_eff * wave_eff
+        t_comp_us = (flops_tot / (eff_tf * 1e12)) * 1e6
+        in_bpe_sum = sum(_domain_avg_bpe(inp.domain) for inp in prog.inputs) or 2.0
+        out_bpe = _domain_avg_bpe(prog.epilogue.out_type.domain) if prog.epilogue.out_type is not None else 2.0
+        bytes_per_row = prog.n * (in_bpe_sum + out_bpe) + mon.aux_bytes_per_row
+        total_bytes = float(prog.batch * prog.m) * bytes_per_row
+        ai = (ops_per_elem * prog.n) / max(1.0, bytes_per_row)
     else:
         m_eff = prog.m if exec_mode == "gemv" else (math.ceil(prog.m / bm) * bm)
         n_eff = prog.n if exec_mode == "gemv" else (math.ceil(prog.n / bn) * bn)
@@ -3060,7 +3750,7 @@ def _evaluate_candidate_plan(
                 t_s = max(t_s, t_unpack)
             t_comp_us += t_s
         a_bpe = _domain_avg_bpe(prog.inputs[0].domain)
-        b_bpe = _domain_avg_bpe(prog.inputs[1].domain)
+        b_bpe = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else a_bpe
         ai = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * a_bpe + bn * bk * b_bpe)
         total_bytes = total_ab_bytes + prog.batch * prog.m * prog.n * 2.0
 
@@ -3119,11 +3809,18 @@ def pass_select_pareto_tile_plans(
     max_frontier: int = 6,
     measure_fn: Callable[[ParetoTilePlan], float] | None = None,
 ) -> TileMonoidProgram:
-    """Pass 2: Reflectively generate & prune GEMV + MMA tile ways strictly from ComputeUnitArch."""
+    """Pass 2: Reflectively generate & prune GEMV + MMA + vector/scan tile ways strictly from ComputeUnitArch."""
     cu = node.primary_cu
+    mon = prog.monoid
+    has_contracts = any(isinstance(n, ContractNode) for n in prog.fold.body)
+    is_rescaling_attn = (
+        mon.requires_rescaling
+        and mon.combine_kind == "online_softmax"
+        and len(prog.inputs) >= 3
+    )
     candidates: list[ParetoTilePlan] = []
 
-    if prog.kind == "streaming_softmax":
+    if is_rescaling_attn:
         dk = int(dict(prog.metadata).get("D_k", 128))
         dv = int(dict(prog.metadata).get("D_v", 128))
         bqs = (32, 64, 128)
@@ -3141,8 +3838,22 @@ def pass_select_pareto_tile_plans(
                             )
                             if p is not None:
                                 candidates.append(p)
+    elif not has_contracts:
+        # Vector / scan / lifted-stats monoid folds (e.g. welford, affine_scan, gumbel_max)
+        for bm in (16, 32, 64):
+            for bk in (32, 64, 128):
+                if bk > max(64, prog.k):
+                    continue
+                for stages in (1, 2):
+                    for nsg in (2, 4, 8):
+                        p = _evaluate_candidate_plan(
+                            prog, node, bm=bm, bn=min(64, max(1, prog.n)), bk=bk,
+                            stages=stages, num_subgroups=nsg, q_in_regs=False, exec_mode="vector",
+                        )
+                        if p is not None:
+                            candidates.append(p)
     else:
-        if prog.kind == "gemm" and prog.batch == 1 and prog.m <= 64:
+        if mon.alg_class == ALG_C0_COMM and mon.combine_kind == "sum" and prog.batch == 1 and prog.m <= 64:
             gemv_nsg = 8 if cu.usable_sram_bytes >= 64 * 1024 else 4
             for m_tile in sorted({min(prog.m, 4), min(prog.m, 8)}):
                 for bn_g in ((8,) if cu.usable_sram_bytes >= 64 * 1024 else (4, 8)):
@@ -3197,7 +3908,7 @@ def pass_select_pareto_tile_plans(
         mma = cu.mma_units[0]
         fallback_p = _evaluate_candidate_plan(
             prog, node, bm=max(32, mma.tile_m), bn=max(32, mma.tile_n), bk=32,
-            stages=2, num_subgroups=4, q_in_regs=False, exec_mode="mma",
+            stages=2, num_subgroups=4, q_in_regs=False, exec_mode="mma" if has_contracts else "vector",
         )
         if fallback_p is not None:
             candidates.append(fallback_p)
@@ -3269,16 +3980,28 @@ def pass_schedule_async_collectives(
         raise LinearTypestateError(f"Unsupported collective algebraic class: {alg_class}")
 
     ws = int(spec.world_size)
-    monoid_kind = (
-        "online_softmax"
-        if alg_class == ALG_C1_LIFTED
-        else ("affine_scan" if alg_class == ALG_C2_INTERVAL else "add")
-    )
-    aux_bpr = 8 if prog.kind == "streaming_softmax" else 0
+    mon = prog.monoid
     plan = prog.selected_plan
     compute_us = plan.est_us if plan is not None else 50.0
     total_rows = max(1, int(prog.batch * prog.m))
     row_elems = max(1, int(prog.n))
+
+    if int(spec.alg_op.op) == int(mon.alg_op.op):
+        monoid_kind = mon.combine_kind
+        aux_bpr = int(mon.aux_bytes_per_row)
+    elif int(spec.alg_op.op) == RED_WELFORD_F32:
+        monoid_kind, aux_bpr = "welford", 12
+    elif int(spec.alg_op.op) == RED_GUMBEL_MAX_F32:
+        monoid_kind, aux_bpr = "gumbel_max", 12
+    elif int(spec.alg_op.op) == RED_ONLINE_LSE_F32:
+        monoid_kind, aux_bpr = "online_lse", 8
+    elif int(spec.alg_op.op) == RED_ONLINE_SOFTMAX_F32 or alg_class == ALG_C1_LIFTED:
+        monoid_kind, aux_bpr = "online_softmax", 8
+    elif alg_class == ALG_C2_INTERVAL or int(spec.alg_op.op) == RED_AFFINE_SCAN_F32:
+        monoid_kind = "affine_scan"
+        aux_bpr = 4 if mon.is_block_scalar_gain else row_elems * 4
+    else:
+        monoid_kind, aux_bpr = "add", 0
 
     if fabric is None:
         mech = (
@@ -3412,6 +4135,77 @@ def compile_tile_monoid_program(
     p = pass_elaborate_uniformity_and_lifetimes(p, node)
     p = pass_schedule_async_collectives(p, node, collective=collective, fabric=fabric, participants=participants)
     return p
+
+
+def _flip_direction_params(params: tuple[tuple[str, Any], ...]) -> tuple[tuple[str, Any], ...]:
+    out: list[tuple[str, Any]] = []
+    for k, v in params:
+        if k in ("direction", "scan_direction") and v in ("forward", "reverse"):
+            out.append((k, "reverse" if v == "forward" else "forward"))
+        else:
+            out.append((k, v))
+    return tuple(out)
+
+
+def adjoint_tile_monoid_program(prog: TileMonoidProgram) -> TileMonoidProgram:
+    """First-class adjoint functor on a ``TileMonoidProgram``.
+
+    - ``C2_AFFINE_SCAN``: flips ``scan_direction`` (``"forward" <-> "reverse"``) across
+      fold body, epilogue, and metadata while preserving ``is_block_scalar_gain`` /
+      ``scan_gain_mode`` (exact involution ``adjoint(adjoint(p)) == p``).
+    - ``C1_ONLINE_SOFTMAX``: maps forward ``C1`` fold & collective into ``C0_ADD``
+      backward ``dQ`` / ``dK, dV`` accumulation.
+    - ``C0_COMM`` linear sum programs: self-adjoint involution (``adjoint(adjoint(p)) == p``).
+    """
+    mon = prog.monoid
+    if mon.alg_class == ALG_C2_INTERVAL or mon.combine_kind == "affine_scan":
+        new_body = tuple(
+            replace(node, params=_flip_direction_params(node.params))
+            if isinstance(node, MapCoordNode)
+            else node
+            for node in prog.fold.body
+        )
+        new_fold = replace(prog.fold, body=new_body)
+        new_ep = replace(prog.epilogue, params=_flip_direction_params(prog.epilogue.params))
+        meta_list = list(_flip_direction_params(prog.metadata))
+        if not any(k == "scan_direction" for k, _ in meta_list):
+            meta_list.append(("scan_direction", "reverse"))
+        return replace(
+            prog,
+            fold=new_fold,
+            epilogue=new_ep,
+            metadata=tuple(meta_list),
+        )
+
+    if mon.combine_kind == "online_softmax":
+        new_fold = replace(
+            prog.fold,
+            monoid=sum_monoid(prog.m, prog.n),
+        )
+        new_ep = replace(
+            prog.epilogue,
+            inputs=("acc_dq", "acc_dk", "acc_dv"),
+            expr_kind="softmax_bwd_dq_dkv",
+        )
+        new_coll = (
+            replace(prog.collective_spec, alg_op=ALGEBRA_REGISTRY[RED_SUM_F32])
+            if prog.collective_spec is not None
+            else None
+        )
+        meta_dict = dict(prog.metadata)
+        meta_dict["adjoint_of"] = "c1_online_softmax"
+        meta_dict["grad_roles"] = ("dQ", "dK_dV")
+        return replace(
+            prog,
+            kind="softmax_bwd_c0",
+            fold=new_fold,
+            epilogue=new_ep,
+            collective_spec=new_coll,
+            metadata=tuple(meta_dict.items()),
+        )
+
+    # C0 linear reductions (and general self-adjoint linear folds)
+    return prog
 
 
 # ---------------------------------------------------------------------------

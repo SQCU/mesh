@@ -430,6 +430,44 @@ inline float huber_grad(float diff, float beta) {
   }
 }
 
+inline void mp_norm_bwd_row_simd(
+    const device bfloat* xr,
+    const device bfloat* dyr,
+    device bfloat* dxr,
+    uint D,
+    float eps,
+    bool accum,
+    uint lane) {
+  float rx[8], rdy[8];
+  const uint n_el = min(8u, (D + 31u) / 32u);
+  float ss = 0.0f;
+  for (uint i = 0; i < n_el; i++) {
+    const uint c = lane + i * 32u;
+    float vx = (c < D) ? float(xr[c]) : 0.0f;
+    float vg = (c < D) ? float(dyr[c]) : 0.0f;
+    rx[i] = vx; rdy[i] = vg;
+    ss += vx * vx;
+  }
+  const float inv = rsqrt(simd_sum(ss) / float(D) + eps);
+  float dot_yg = 0.0f;
+  for (uint i = 0; i < n_el; i++) dot_yg += rdy[i] * (rx[i] * inv);
+  const float mean_yg = simd_sum(dot_yg) / float(D);
+  for (uint i = 0; i < n_el; i++) {
+    const uint c = lane + i * 32u;
+    if (c < D) {
+      float g = inv * (rdy[i] - mean_yg * (rx[i] * inv));
+      dxr[c] = accum ? bfloat(float(dxr[c]) + g) : bfloat(g);
+    }
+  }
+}
+
+inline float tg_mp_norm_bwd_elem(
+    float dy, float y, float inv, uint D,
+    uint lane, uint sg, uint n_sg, threadgroup float* scratch) {
+  const float mean_yg = tg_sum_bwd(dy * y, lane, sg, n_sg, scratch) / float(D);
+  return inv * (dy - mean_yg * y);
+}
+
 // ---- 3. MG_OP_PLAN_SLICE_NORM_BWD ----
 // Merges d_p_h[E*N, D], d_c_h[E*J, D], d_t_h[E*K, D] and runs mp_norm_bwd(x_final) -> d_x[E*M_ent, D]
 [[kernel]] void mg_plan_slice_norm_bwd(
@@ -458,27 +496,7 @@ inline float huber_grad(float diff, float beta) {
   const device bfloat* src = (m < N) ? (d_ph + (ulong(e) * N + m) * D)
                            : ((m < N + J) ? (d_ch + (ulong(e) * J + (m - N)) * D)
                                           : (d_th + (ulong(e) * K + (m - N - J)) * D));
-  const device bfloat* xr = x + ulong(row) * D;
-  device bfloat* dxr = d_x + ulong(row) * D;
-
-  float rx[8], rdy[8];
-  const uint n_el = min(8u, (D + 31u) / 32u);
-  float ss = 0.0f;
-  for (uint i = 0; i < n_el; i++) {
-    const uint c = lane + i * 32u;
-    float vx = (c < D) ? float(xr[c]) : 0.0f;
-    float vg = (c < D) ? float(src[c]) : 0.0f;
-    rx[i] = vx; rdy[i] = vg;
-    ss += vx * vx;
-  }
-  const float inv = rsqrt(simd_sum(ss) / float(D) + eps);
-  float dot_yg = 0.0f;
-  for (uint i = 0; i < n_el; i++) dot_yg += rdy[i] * (rx[i] * inv);
-  const float mean_yg = simd_sum(dot_yg) / float(D);
-  for (uint i = 0; i < n_el; i++) {
-    const uint c = lane + i * 32u;
-    if (c < D) dxr[c] = bfloat(inv * (rdy[i] - mean_yg * (rx[i] * inv)));
-  }
+  mp_norm_bwd_row_simd(x + ulong(row) * D, src, d_x + ulong(row) * D, D, eps, false, lane);
 }
 
 // ---- 4. MG_OP_MP_NORM_BWD (1 simdgroup = 32 threads per row, 4 rows/TG) ----
@@ -501,30 +519,7 @@ inline float huber_grad(float diff, float beta) {
     return;
   }
   const float eps = max(f[0], 1e-4f);
-  const device bfloat* xr = x + ulong(row) * D;
-  const device bfloat* dyr = dy + ulong(row) * D;
-  device bfloat* dxr = dx + ulong(row) * D;
-  float rx[8], rdy[8];
-  const uint n_el = min(8u, (D + 31u) / 32u);
-  float ss = 0.0f;
-  for (uint i = 0; i < n_el; i++) {
-    const uint c = lane + i * 32u;
-    float vx = (c < D) ? float(xr[c]) : 0.0f;
-    float vg = (c < D) ? float(dyr[c]) : 0.0f;
-    rx[i] = vx; rdy[i] = vg;
-    ss += vx * vx;
-  }
-  const float inv = rsqrt(simd_sum(ss) / float(D) + eps);
-  float dot_yg = 0.0f;
-  for (uint i = 0; i < n_el; i++) dot_yg += rdy[i] * (rx[i] * inv);
-  const float mean_yg = simd_sum(dot_yg) / float(D);
-  for (uint i = 0; i < n_el; i++) {
-    const uint c = lane + i * 32u;
-    if (c < D) {
-      float g = inv * (rdy[i] - mean_yg * (rx[i] * inv));
-      dxr[c] = accum ? bfloat(float(dxr[c]) + g) : bfloat(g);
-    }
-  }
+  mp_norm_bwd_row_simd(x + ulong(row) * D, dy + ulong(row) * D, dx + ulong(row) * D, D, eps, accum != 0u, lane);
 }
 
 // ---- 5. MG_OP_MP_LERP_BWD (1 simdgroup = 32 threads per row, 4 rows/TG) ----
@@ -627,35 +622,7 @@ inline float huber_grad(float diff, float beta) {
   }
 }
 
-// ---- 6. MG_OP_MP_SWIGLU_BWD ----
-[[kernel]] void mg_mp_swiglu_bwd(
-    const device bfloat* gu [[buffer(0)]],
-    const device bfloat* d_hid [[buffer(1)]],
-    device bfloat* d_gu [[buffer(2)]],
-    constant uint* u [[buffer(3)]],  // [rows, H, rows_pad]
-    constant float* f [[buffer(4)]], // [inv_silu_scale]
-    uint2 gid [[thread_position_in_grid]]) {
-  const uint rows = u[0], H = u[1], rows_pad = u[2];
-  const uint col = gid.x, row = gid.y;
-  if (col >= H || row >= rows_pad) return;
-  const ulong base = ulong(row) * (2ul * H);
-  if (row >= rows) {
-    d_gu[base + col] = bfloat(0.0f);
-    d_gu[base + H + col] = bfloat(0.0f);
-    return;
-  }
-  const float inv_sc = f[0];
-  const float g = float(gu[base + col]);
-  const float up = float(gu[base + H + col]);
-  const float dh = float(d_hid[ulong(row) * H + col]);
-  const float sig = 1.0f / (1.0f + exp(-g));
-  const float ms = (g * sig) * inv_sc;
-  const float d_g = dh * up * inv_sc * sig * (1.0f + g * (1.0f - sig));
-  const float d_u = dh * ms;
-  d_gu[base + col] = bfloat(d_g);
-  d_gu[base + H + col] = bfloat(d_u);
-}
-
+// ---- 6. MG_OP_MP_SWIGLU_BWD (plain BF16 + fused Rademacher-FWHT-64 INT8 via trait templates) ----
 inline float bwd_rad_sign64(uint idx) {
   constexpr ulong MASK = 0x965a3c69a5c3695aul;
   return ((MASK >> (idx & 63u)) & 1ul) ? 1.0f : -1.0f;
@@ -676,8 +643,57 @@ inline void bwd_fwht64_pair(thread float& a, thread float& b, uint lane) {
   b *= 0.125f;
 }
 
+struct MgMpSwigluLoadBf16Trait {
+  static inline void load_and_eval(
+      const device bfloat* gu, const device bfloat* d_hid,
+      ulong base, ulong hbase, uint H, uint col, float inv_sc,
+      thread float& d_g, thread float& d_u) {
+    const float g = float(gu[base + col]);
+    const float up = float(gu[base + H + col]);
+    const float dh = float(d_hid[hbase + col]);
+    const float sig = 1.0f / (1.0f + exp(-g));
+    d_g = dh * up * inv_sc * sig * (1.0f + g * (1.0f - sig));
+    d_u = dh * (g * sig) * inv_sc;
+  }
+};
+
+struct MgMpSwigluLoadBf16RoundTrait {
+  static inline void load_and_eval(
+      const device bfloat* gu, const device bfloat* d_hid,
+      ulong base, ulong hbase, uint H, uint col, float inv_sc,
+      thread float& d_g, thread float& d_u) {
+    MgMpSwigluLoadBf16Trait::load_and_eval(gu, d_hid, base, hbase, H, col, inv_sc, d_g, d_u);
+    d_g = float(bfloat(d_g));
+    d_u = float(bfloat(d_u));
+  }
+};
+
+template <typename LoadTrait>
+[[kernel]] void mg_mp_swiglu_bwd_t(
+    const device bfloat* gu [[buffer(0)]],
+    const device bfloat* d_hid [[buffer(1)]],
+    device bfloat* d_gu [[buffer(2)]],
+    constant uint* u [[buffer(3)]],  // [rows, H, rows_pad]
+    constant float* f [[buffer(4)]], // [inv_silu_scale]
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint rows = u[0], H = u[1], rows_pad = u[2];
+  const uint col = gid.x, row = gid.y;
+  if (col >= H || row >= rows_pad) return;
+  const ulong base = ulong(row) * (2ul * H);
+  if (row >= rows) {
+    d_gu[base + col] = bfloat(0.0f);
+    d_gu[base + H + col] = bfloat(0.0f);
+    return;
+  }
+  float d_g, d_u;
+  LoadTrait::load_and_eval(gu, d_hid, base, ulong(row) * H, H, col, f[0], d_g, d_u);
+  d_gu[base + col] = bfloat(d_g);
+  d_gu[base + H + col] = bfloat(d_u);
+}
+
 // Fused mp_swiglu_bwd + Rademacher-FWHT-64 + per-row dynamic int8_t pack (1 TG = 128 th per row, H <= 1024, H%64==0)
-[[kernel]] void mg_mp_swiglu_bwd_i8(
+template <typename LoadTrait>
+[[kernel]] void mg_mp_swiglu_bwd_t(
     const device bfloat* gu [[buffer(0)]],
     const device bfloat* d_hid [[buffer(1)]],
     device bfloat* d_gu [[buffer(2)]],
@@ -715,13 +731,9 @@ inline void bwd_fwht64_pair(thread float& a, thread float& b, uint lane) {
   uint ri = 0u;
   for (uint blk = sg; blk < n_blk; blk += 4u, ri++) {
     const uint c0 = blk * 64u + lane * 2u;
-    const float g0 = float(gu[base + c0]), up0 = float(gu[base + H + c0]), dh0 = float(d_hid[hbase + c0]);
-    const float g1 = float(gu[base + c0 + 1u]), up1 = float(gu[base + H + c0 + 1u]), dh1 = float(d_hid[hbase + c0 + 1u]);
-    const float sig0 = 1.0f / (1.0f + exp(-g0)), sig1 = 1.0f / (1.0f + exp(-g1));
-    float dg0 = float(bfloat(dh0 * up0 * inv_sc * sig0 * (1.0f + g0 * (1.0f - sig0))));
-    float dg1 = float(bfloat(dh1 * up1 * inv_sc * sig1 * (1.0f + g1 * (1.0f - sig1))));
-    float du0 = float(bfloat(dh0 * (g0 * sig0) * inv_sc));
-    float du1 = float(bfloat(dh1 * (g1 * sig1) * inv_sc));
+    float dg0, du0, dg1, du1;
+    LoadTrait::load_and_eval(gu, d_hid, base, hbase, H, c0, inv_sc, dg0, du0);
+    LoadTrait::load_and_eval(gu, d_hid, base, hbase, H, c0 + 1u, inv_sc, dg1, du1);
     d_gu[base + c0] = bfloat(dg0);
     d_gu[base + c0 + 1u] = bfloat(dg1);
     d_gu[base + H + c0] = bfloat(du0);
@@ -750,6 +762,12 @@ inline void bwd_fwht64_pair(thread float& a, thread float& b, uint lane) {
         char(clamp(int(rint(rub[ri] * inv_s)), -127, 127)));
   }
 }
+
+template [[host_name("mg_mp_swiglu_bwd")]] [[kernel]] void mg_mp_swiglu_bwd_t<MgMpSwigluLoadBf16Trait>(
+    const device bfloat*, const device bfloat*, device bfloat*, constant uint*, constant float*, uint2);
+template [[host_name("mg_mp_swiglu_bwd_i8")]] [[kernel]] void mg_mp_swiglu_bwd_t<MgMpSwigluLoadBf16RoundTrait>(
+    const device bfloat*, const device bfloat*, device bfloat*, device int8_t*, device float*,
+    constant uint*, constant float*, uint, uint, uint, uint);
 
 // ---- 7. MG_OP_CGT_BCAST_MERGE_BWD ----
 // 1 TG per env e, 256 threads.
@@ -824,18 +842,14 @@ inline void bwd_fwht64_pair(thread float& a, thread float& b, uint lane) {
     const float inv_sm = rsqrt(tg_sum_bwd(sm * sm, lane, sg, 8u, tg_red) / float(D) + eps_n);
     const float y_sm = sm * inv_sm;
     const float dy = (tid < D) ? float(d_gram_in[(ulong(e) * M_ent + m) * D + tid]) : 0.0f;
-    const float mean_yg = tg_sum_bwd(dy * y_sm, lane, sg, 8u, tg_red) / float(D);
-    const float d_sm = inv_sm * (dy - mean_yg * y_sm);
+    const float d_sm = tg_mp_norm_bwd_elem(dy, y_sm, inv_sm, D, lane, sg, 8u, tg_red);
 
     // Backprop to global_raw[m]
-    const float mean_gg = tg_sum_bwd(d_sm * gv, lane, sg, 8u, tg_red) / float(D);
-    if (tid < D) {
-      d_global_raw[(ulong(e) * M_ent + m) * D + tid] = bfloat(inv_gv * (d_sm - mean_gg * gv));
-    }
+    const float d_gr = tg_mp_norm_bwd_elem(d_sm, gv, inv_gv, D, lane, sg, 8u, tg_red);
+    if (tid < D) d_global_raw[(ulong(e) * M_ent + m) * D + tid] = bfloat(d_gr);
 
     // Backprop to team_vals -> tb[match_k] or tg
-    const float mean_tg = tg_sum_bwd(d_sm * tv, lane, sg, 8u, tg_red) / float(D);
-    const float d_tv_raw = inv_tv * (d_sm - mean_tg * tv);
+    const float d_tv_raw = tg_mp_norm_bwd_elem(d_sm, tv, inv_tv, D, lane, sg, 8u, tg_red);
     if (tid < D) {
       if (match_k >= 0) d_tb_sh[uint(match_k) * D + tid] += d_tv_raw;
       else d_tg_acc += d_tv_raw;
@@ -847,8 +861,7 @@ inline void bwd_fwht64_pair(thread float& a, thread float& b, uint lane) {
   {
     const float inv_g = tg_inv_sh;
     const float y_g = (tid < D) ? (mean_tb_sh[tid] * inv_g) : 0.0f;
-    const float mean_yg = tg_sum_bwd(d_tg_acc * y_g, lane, sg, 8u, tg_red) / float(D);
-    const float d_mean = inv_g * (d_tg_acc - mean_yg * y_g) / float(max(1u, K));
+    const float d_mean = tg_mp_norm_bwd_elem(d_tg_acc, y_g, inv_g, D, lane, sg, 8u, tg_red) / float(max(1u, K));
     if (tid < D) {
       for (uint k = 0; k < K; k++) d_tb_sh[k * D + tid] += d_mean;
     }
@@ -860,10 +873,8 @@ inline void bwd_fwht64_pair(thread float& a, thread float& b, uint lane) {
     const float inv_b = tb_inv[k];
     const float y_b = (tid < D) ? (float(tb_raw[(ulong(e) * K + k) * D + tid]) * inv_b) : 0.0f;
     const float dtb = (tid < D) ? d_tb_sh[k * D + tid] : 0.0f;
-    const float mean_yg = tg_sum_bwd(dtb * y_b, lane, sg, 8u, tg_red) / float(D);
-    if (tid < D) {
-      d_tb_raw[(ulong(e) * K + k) * D + tid] = bfloat(inv_b * (dtb - mean_yg * y_b));
-    }
+    const float d_tb = tg_mp_norm_bwd_elem(dtb, y_b, inv_b, D, lane, sg, 8u, tg_red);
+    if (tid < D) d_tb_raw[(ulong(e) * K + k) * D + tid] = bfloat(d_tb);
   }
 }
 
@@ -932,8 +943,8 @@ inline void bwd_fwht64_pair(thread float& a, thread float& b, uint lane) {
     const float inv_o = rsqrt(tg_sum_bwd(acc * acc, lane, sg, 8u, tg_red) / float(D) + eps_n);
     const float yo = acc * inv_o;
     const float dy = (tid < D) ? float(d_tmixed[(ulong(e) * K + k1) * D + tid]) : 0.0f;
-    const float myg = tg_sum_bwd(dy * yo, lane, sg, 8u, tg_red) / float(D);
-    if (tid < D) d_mv_sh[k1 * D + tid] = bfloat(inv_o * (dy - myg * yo));
+    const float d_mv = tg_mp_norm_bwd_elem(dy, yo, inv_o, D, lane, sg, 8u, tg_red);
+    if (tid < D) d_mv_sh[k1 * D + tid] = bfloat(d_mv);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -959,8 +970,8 @@ inline void bwd_fwht64_pair(thread float& a, thread float& b, uint lane) {
     }
     const float iv = v_inv[k2];
     const float yv = (tid < D) ? (float(vt_raw[(ulong(e) * K + k2) * D + tid]) * iv) : 0.0f;
-    const float myg = tg_sum_bwd(dv * yv, lane, sg, 8u, tg_red) / float(D);
-    if (tid < D) d_vt_raw[(ulong(e) * K + k2) * D + tid] = bfloat(iv * (dv - myg * yv));
+    const float d_vr = tg_mp_norm_bwd_elem(dv, yv, iv, D, lane, sg, 8u, tg_red);
+    if (tid < D) d_vt_raw[(ulong(e) * K + k2) * D + tid] = bfloat(d_vr);
   }
 
   // d_qt_raw[k1] & d_kt_raw[k2]
@@ -969,20 +980,18 @@ inline void bwd_fwht64_pair(thread float& a, thread float& b, uint lane) {
     if (tid < R) {
       for (uint k2 = 0; k2 < K; k2++) dq += d_gram[k1 * K + k2] * float(k_sh[k2 * R + tid]);
     }
-    const float iq = q_inv[k1];
     const float yq = (tid < R) ? float(q_sh[k1 * R + tid]) : 0.0f;
-    const float myg = tg_sum_bwd(dq * yq, lane, sg, 8u, tg_red) / float(R);
-    if (tid < R) d_qt_raw[(ulong(e) * K + k1) * R + tid] = bfloat(iq * (dq - myg * yq));
+    const float d_qr = tg_mp_norm_bwd_elem(dq, yq, q_inv[k1], R, lane, sg, 8u, tg_red);
+    if (tid < R) d_qt_raw[(ulong(e) * K + k1) * R + tid] = bfloat(d_qr);
   }
   for (uint k2 = 0; k2 < K; k2++) {
     float dk = 0.0f;
     if (tid < R) {
       for (uint k1 = 0; k1 < K; k1++) dk += d_gram[k1 * K + k2] * float(q_sh[k1 * R + tid]);
     }
-    const float ik = k_inv[k2];
     const float yk = (tid < R) ? float(k_sh[k2 * R + tid]) : 0.0f;
-    const float myg = tg_sum_bwd(dk * yk, lane, sg, 8u, tg_red) / float(R);
-    if (tid < R) d_kt_raw[(ulong(e) * K + k2) * R + tid] = bfloat(ik * (dk - myg * yk));
+    const float d_kr = tg_mp_norm_bwd_elem(dk, yk, k_inv[k2], R, lane, sg, 8u, tg_red);
+    if (tid < R) d_kt_raw[(ulong(e) * K + k2) * R + tid] = bfloat(d_kr);
   }
 }
 
@@ -1062,8 +1071,7 @@ inline void bwd_fwht64_pair(thread float& a, thread float& b, uint lane) {
     const float inv_h = rsqrt(tg_sum_bwd(h * h, lane, sg, 8u, tg_red) / float(D) + eps_n);
     const float yh = h * inv_h;
     const float dy = (tid < D) ? float(d_t_in[(ulong(e) * K + k) * D + tid]) : 0.0f;
-    const float myg = tg_sum_bwd(dy * yh, lane, sg, 8u, tg_red) / float(D);
-    const float dh = inv_h * (dy - myg * yh);
+    const float dh = tg_mp_norm_bwd_elem(dy, yh, inv_h, D, lane, sg, 8u, tg_red);
 
     // Accumulate d_xn for team token N+J+k
     if (tid < D) {
@@ -1074,9 +1082,9 @@ inline void bwd_fwht64_pair(thread float& a, thread float& b, uint lane) {
     if (tid == 0u) d_bp_sum += dt_k * bp * (1.0f - bp);
 
     // Backprop through mp_norm(tp_raw) -> d_tp_raw_sh[k]
-    const float d_tp = bp * inv_s * dh;
-    const float mtp = tg_sum_bwd((tid < D) ? (d_tp * (q_reg * inv_tp)) : 0.0f, lane, sg, 8u, tg_red) / float(D);
-    if (tid < D) d_tp_raw_sh[k * D + tid] = inv_tp * (d_tp - mtp * (q_reg * inv_tp));
+    const float d_tp = (tid < D) ? (bp * inv_s * dh) : 0.0f;
+    const float d_tpr = tg_mp_norm_bwd_elem(d_tp, q_reg * inv_tp, inv_tp, D, lane, sg, 8u, tg_red);
+    if (tid < D) d_tp_raw_sh[k * D + tid] = d_tpr;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0u && d_bp_sum != 0.0f) atomic_add_f32(&sc_grads[sg_idx], d_bp_sum);

@@ -25,7 +25,7 @@ our empirically calibrated FP32-referenced distortion laws (never assuming dense
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, IntEnum
 import math
 from typing import Any, Sequence
@@ -175,10 +175,12 @@ class CodecAtom:
     exec_codomain: ExecCodomain
     is_orthogonal_friendly: bool = True
     rounding: RoundingMode = RoundingMode.RTN
+    is_adjoint: bool = False
 
     def label(self) -> str:
         suf = "/ldlq" if self.rounding == RoundingMode.LDLQ_HESSIAN else ""
-        return f"{self.kind.value}{suf}"
+        adj = "^T" if self.is_adjoint else ""
+        return f"{self.kind.value}{suf}{adj}"
 
     def with_rounding(self, mode: RoundingMode) -> CodecAtom:
         return CodecAtom(
@@ -189,6 +191,7 @@ class CodecAtom:
             exec_codomain=self.exec_codomain,
             is_orthogonal_friendly=self.is_orthogonal_friendly,
             rounding=mode,
+            is_adjoint=self.is_adjoint,
         )
 
     def codec_structure(self) -> CodecStructure:
@@ -315,11 +318,13 @@ class OrthoWrap:
 
     basis: OrthoBasis
     inner: CodecExpr
+    is_transposed: bool = False
 
     def label(self) -> str:
         if self.basis == IDENTITY_BASIS:
             return self.inner.label()
-        return f"FWHT64({self.inner.label()})"
+        t_suf = "^T" if self.is_transposed else ""
+        return f"FWHT64{t_suf}({self.inner.label()})"
 
 
 @dataclass(frozen=True)
@@ -366,10 +371,12 @@ class BlockSplitSum:
     strata: tuple[BlockStratum, ...]
     perm_indices: tuple[int, ...] = ()
     k_total: int = 0
+    is_adjoint: bool = False
 
     def label(self) -> str:
         parts = [f"{s.name}:{s.width}@{s.codec.label()}" for s in self.strata if s.width > 0]
-        return "BlockSplit(" + " ⊕ ".join(parts) + ")"
+        adj = "^T" if self.is_adjoint else ""
+        return f"BlockSplit{adj}(" + " ⊕ ".join(parts) + ")"
 
 
 @dataclass(frozen=True)
@@ -380,9 +387,11 @@ class SubspaceSplitSum:
     k_total: int
     subspace: CodecExpr
     complement: CodecExpr
+    is_adjoint: bool = False
 
     def label(self) -> str:
-        return f"Subspace(r={self.rank_r}@{self.subspace.label()} ⊕ {self.complement.label()})"
+        adj = "^T" if self.is_adjoint else ""
+        return f"Subspace{adj}(r={self.rank_r}@{self.subspace.label()} ⊕ {self.complement.label()})"
 
 
 @dataclass(frozen=True)
@@ -401,12 +410,14 @@ class ResidualCode:
     n_total: int = 0
     k_total: int = 0
     mmse_gauge: bool = True
+    is_adjoint: bool = False
 
     def label(self) -> str:
         g = "MMSE·" if self.mmse_gauge else ""
+        adj = "^T" if self.is_adjoint else ""
         if self.rank_r > 0:
-            return f"{g}Residual({self.base.label()} ⊕ LR[r={self.rank_r}@{self.residual.label()}])"
-        return f"{g}Residual({self.base.label()} ⊕ {self.residual.label()})"
+            return f"{g}Residual{adj}({self.base.label()} ⊕ LR[r={self.rank_r}@{self.residual.label()}])"
+        return f"{g}Residual{adj}({self.base.label()} ⊕ {self.residual.label()})"
 
 
 @dataclass(frozen=True)
@@ -428,10 +439,12 @@ class RecurrentCarryCodec:
     carry: CodecExpr
     decay_aware: bool = True
     block_size: int = 64
+    is_adjoint: bool = False
 
     def label(self) -> str:
         mode = "DecayΣΔ" if self.decay_aware else "ΣΔ"
-        return f"{mode}({self.base.label()} × carry:{self.carry.label()})"
+        adj = "^T" if self.is_adjoint else ""
+        return f"{mode}{adj}({self.base.label()} × carry:{self.carry.label()})"
 
 
 @dataclass(frozen=True)
@@ -460,6 +473,7 @@ class KVCacheCodec:
     kv_storage_factor: float | None = None
     window_len: int = 0
     basis_hoisted_qk: bool = True
+    is_adjoint: bool = False
 
     @property
     def effective_seq_len(self) -> int:
@@ -489,7 +503,8 @@ class KVCacheCodec:
             tag = f"SW[{self.effective_seq_len}]·"
         else:
             tag = "KV·"
-        return f"{tag}(hot[{self.hot_window}]:{self.hot.label()} | cold:{self.cold.label()})"
+        adj = "^T" if self.is_adjoint else ""
+        return f"{tag}{adj}(hot[{self.hot_window}]:{self.hot.label()} | cold:{self.cold.label()})"
 
 
 @dataclass(frozen=True)
@@ -507,11 +522,13 @@ class WireCodecExpr:
     pipelined: bool = True
     in_switch_reduce: bool = False
     error_feedback: bool = False
+    is_adjoint: bool = False
 
     def label(self) -> str:
         ef = "+EF" if self.error_feedback else ""
         sw = "+SW" if self.in_switch_reduce else ""
-        return f"Wire({self.payload.label()}{ef}{sw}@{self.link_gbs:.1f}GB/s)"
+        adj = "^T" if self.is_adjoint else ""
+        return f"Wire{adj}({self.payload.label()}{ef}{sw}@{self.link_gbs:.1f}GB/s)"
 
 
 CodecExpr = (
@@ -1852,6 +1869,294 @@ def resolve_target_node(target: str | NodeArch) -> NodeArch:
     return get_node_arch(_TARGET_ALIASES.get(key, key))
 
 
+# ---- Adjoint & Monoid Homomorphism Algebra over CodecExpr ----
+
+_OVERWRITE_MONOIDS: frozenset[str] = frozenset({"overwrite"})
+_LINEAR_SCALAR_MONOIDS: frozenset[str] = frozenset(
+    {
+        "overwrite",
+        "c0_add",
+        "c0_sum",
+        "sum",
+        "add",
+        "c1_online_softmax",
+        "online_softmax",
+        "c1_online_lse",
+        "online_lse",
+        "c1_welford",
+        "welford",
+    }
+)
+_AFFINE_SCAN_MONOIDS: frozenset[str] = frozenset({"c2_affine_scan", "affine_scan"})
+_ELEMENTWISE_NONLINEAR_MONOIDS: frozenset[str] = frozenset(
+    {"c0_max", "max", "c0_min", "min", "c0_prod", "prod", "mul"}
+)
+_ALL_KNOWN_MONOIDS: frozenset[str] = (
+    _LINEAR_SCALAR_MONOIDS | _AFFINE_SCAN_MONOIDS | _ELEMENTWISE_NONLINEAR_MONOIDS
+)
+
+_ORTHO_INVARIANT_OPS: frozenset[str] = frozenset(
+    {
+        "rms_norm",
+        "rmsnorm",
+        "l2_norm",
+        "l2norm",
+        "dot",
+        "dot_qk",
+        "qk_dot",
+        "softmax_qk",
+        "qk_softmax",
+        "grad_norm_sq",
+        "norm_sq",
+        "cosine_sim",
+    }
+)
+
+_WEIGHT_ABSORBABLE_OPS: frozenset[str] = frozenset(
+    {
+        "linear",
+        "matmul",
+        "gemm",
+        "gemv",
+        "bmm",
+        "mm",
+        "wcodec_linear",
+        "moe_linear",
+        "grouped_gemm",
+    }
+)
+
+
+def adjoint_codec_expr(expr: CodecExpr) -> CodecExpr:
+    """Compute the exact algebraic adjoint (dual/transpose) of any ``CodecExpr``.
+
+    Preserves exact involution ``adjoint_codec_expr(adjoint_codec_expr(e)) == e``:
+      - ``OrthoWrap`` with Hadamard / identity basis exploits self-adjointness ``H^T = H``
+        (basis stays untransposed; adjoint propagates into ``inner``). Non-symmetric
+        orthogonal bases (e.g. ``ROTATION``, ``PERM``, ``ROPE``) toggle ``is_transposed``.
+      - ``DiagonalGauge`` exploits diagonal self-adjointness ``D^T = D`` and propagates
+        directly into ``inner``.
+      - ``ResidualCode`` swaps ``(n_total, k_total)`` for low-rank factors ``(U_r V_r^T)^T = V_r U_r^T``.
+      - ``BlockSplitSum``, ``SubspaceSplitSum``, ``SparseOutlierSplit``,
+        ``RecurrentCarryCodec``, ``KVCacheCodec``, ``WireCodecExpr``, and ``CodecAtom``
+        recursively propagate dual/transpose metadata without mutating frozen dataclasses.
+    """
+    if isinstance(expr, CodecAtom):
+        return replace(expr, is_adjoint=not expr.is_adjoint)
+    if isinstance(expr, DiagonalGauge):
+        return DiagonalGauge(
+            inner=adjoint_codec_expr(expr.inner),
+            alpha=expr.alpha,
+            folded_into_norm=expr.folded_into_norm,
+        )
+    if isinstance(expr, OrthoWrap):
+        is_self_adjoint = (
+            expr.basis == IDENTITY_BASIS
+            or expr.basis.is_hadamard
+            or expr.basis.kind == OrthoKind.NONE
+        )
+        return OrthoWrap(
+            basis=expr.basis,
+            inner=adjoint_codec_expr(expr.inner),
+            is_transposed=expr.is_transposed if is_self_adjoint else (not expr.is_transposed),
+        )
+    if isinstance(expr, SparseOutlierSplit):
+        return SparseOutlierSplit(
+            k_outliers=expr.k_outliers,
+            block_size=expr.block_size,
+            outlier=adjoint_codec_expr(expr.outlier),
+            bulk=adjoint_codec_expr(expr.bulk),
+            meta_bits_per_block=expr.meta_bits_per_block,
+        )
+    if isinstance(expr, BlockSplitSum):
+        return BlockSplitSum(
+            strata=tuple(
+                BlockStratum(s.name, s.width, adjoint_codec_expr(s.codec))
+                for s in expr.strata
+            ),
+            perm_indices=expr.perm_indices,
+            k_total=expr.k_total,
+            is_adjoint=not expr.is_adjoint,
+        )
+    if isinstance(expr, SubspaceSplitSum):
+        return SubspaceSplitSum(
+            rank_r=expr.rank_r,
+            k_total=expr.k_total,
+            subspace=adjoint_codec_expr(expr.subspace),
+            complement=adjoint_codec_expr(expr.complement),
+            is_adjoint=not expr.is_adjoint,
+        )
+    if isinstance(expr, ResidualCode):
+        return ResidualCode(
+            base=adjoint_codec_expr(expr.base),
+            residual=adjoint_codec_expr(expr.residual),
+            rank_r=expr.rank_r,
+            n_total=expr.k_total,
+            k_total=expr.n_total,
+            mmse_gauge=expr.mmse_gauge,
+            is_adjoint=not expr.is_adjoint,
+        )
+    if isinstance(expr, RecurrentCarryCodec):
+        return RecurrentCarryCodec(
+            base=adjoint_codec_expr(expr.base),
+            carry=adjoint_codec_expr(expr.carry),
+            decay_aware=expr.decay_aware,
+            block_size=expr.block_size,
+            is_adjoint=not expr.is_adjoint,
+        )
+    if isinstance(expr, KVCacheCodec):
+        return replace(
+            expr,
+            hot=adjoint_codec_expr(expr.hot),
+            cold=adjoint_codec_expr(expr.cold),
+            is_adjoint=not expr.is_adjoint,
+        )
+    if isinstance(expr, WireCodecExpr):
+        return replace(
+            expr,
+            payload=adjoint_codec_expr(expr.payload),
+            is_adjoint=not expr.is_adjoint,
+        )
+    raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
+
+
+def is_homomorphic_for_monoid(
+    expr: CodecExpr,
+    monoid_kind: str,
+    *,
+    block_scalar_gain: bool = True,
+) -> bool:
+    """Canonical decision procedure for whether ``expr`` commutes with a monoid combine.
+
+    Supports ``overwrite``, ``c0_add``/``sum``, ``c1_online_softmax``, ``c1_welford``,
+    ``c1_online_lse``, and ``c2_affine_scan``. Fail-closed (returns ``False``) for
+    unknown monoids and elementwise nonlinearities under orthogonal bases:
+      - ``OrthoWrap`` (``fwht64`` / Hadamard / orthogonal rotation):
+        - ``True`` for ``overwrite``, ``c0_add``/``sum``, ``c1_online_softmax``,
+          ``c1_online_lse``, ``c1_welford``, and ``c2_affine_scan`` **only** when
+          ``block_scalar_gain=True`` (``False`` for diagonal per-channel gain ``D_a``
+          since ``H D_a H^T != D_a``).
+        - ``False`` for elementwise nonlinear ``c0_max``/``c0_min``/``c0_prod``.
+    """
+    mk = str(monoid_kind).strip().lower()
+    if mk not in _ALL_KNOWN_MONOIDS:
+        return False
+
+    if isinstance(expr, WireCodecExpr):
+        return is_homomorphic_for_monoid(
+            expr.payload, mk, block_scalar_gain=block_scalar_gain
+        )
+    if isinstance(expr, CodecAtom):
+        if mk in _OVERWRITE_MONOIDS:
+            return True
+        if mk in _ELEMENTWISE_NONLINEAR_MONOIDS:
+            # Vector-quantized RVQ_27B mixes coordinates across elements; scalar atoms preserve order.
+            return expr.kind != AtomKind.RVQ_27B
+        return True
+    if isinstance(expr, OrthoWrap):
+        if expr.basis == IDENTITY_BASIS or expr.basis.kind == OrthoKind.NONE:
+            return is_homomorphic_for_monoid(
+                expr.inner, mk, block_scalar_gain=block_scalar_gain
+            )
+        if expr.basis.kind == OrthoKind.PERM:
+            return is_homomorphic_for_monoid(
+                expr.inner, mk, block_scalar_gain=block_scalar_gain
+            )
+        if expr.basis.kind in (
+            OrthoKind.RADEMACHER_FWHT,
+            OrthoKind.PLAIN_FWHT,
+            OrthoKind.ROTATION,
+        ):
+            if mk in _ELEMENTWISE_NONLINEAR_MONOIDS:
+                return False
+            if mk in _AFFINE_SCAN_MONOIDS:
+                if not block_scalar_gain:
+                    return False
+                return is_homomorphic_for_monoid(
+                    expr.inner, mk, block_scalar_gain=block_scalar_gain
+                )
+            if mk in _LINEAR_SCALAR_MONOIDS:
+                return is_homomorphic_for_monoid(
+                    expr.inner, mk, block_scalar_gain=block_scalar_gain
+                )
+            return False
+        # Position-dependent RoPE or non-square RouterProj only commute with overwrite / same-pos sum.
+        if mk in _OVERWRITE_MONOIDS or mk in {"c0_add", "c0_sum", "sum", "add"}:
+            return is_homomorphic_for_monoid(
+                expr.inner, mk, block_scalar_gain=block_scalar_gain
+            )
+        return False
+    if isinstance(expr, DiagonalGauge):
+        if mk in {"c1_welford", "welford"} and expr.alpha != 0.0:
+            return False
+        if mk in _ELEMENTWISE_NONLINEAR_MONOIDS and mk in {"c0_prod", "prod", "mul"}:
+            return False
+        return is_homomorphic_for_monoid(
+            expr.inner, mk, block_scalar_gain=block_scalar_gain
+        )
+    if isinstance(expr, SparseOutlierSplit):
+        if mk in _ELEMENTWISE_NONLINEAR_MONOIDS:
+            return False
+        return is_homomorphic_for_monoid(
+            expr.outlier, mk, block_scalar_gain=block_scalar_gain
+        ) and is_homomorphic_for_monoid(
+            expr.bulk, mk, block_scalar_gain=block_scalar_gain
+        )
+    if isinstance(expr, BlockSplitSum):
+        active = [s for s in expr.strata if s.width > 0]
+        if not active:
+            return True
+        return all(
+            is_homomorphic_for_monoid(s.codec, mk, block_scalar_gain=block_scalar_gain)
+            for s in active
+        )
+    if isinstance(expr, SubspaceSplitSum):
+        if mk in _ELEMENTWISE_NONLINEAR_MONOIDS:
+            return False
+        if mk in _AFFINE_SCAN_MONOIDS and not block_scalar_gain:
+            return False
+        return is_homomorphic_for_monoid(
+            expr.subspace, mk, block_scalar_gain=block_scalar_gain
+        ) and is_homomorphic_for_monoid(
+            expr.complement, mk, block_scalar_gain=block_scalar_gain
+        )
+    if isinstance(expr, ResidualCode):
+        if mk in _ELEMENTWISE_NONLINEAR_MONOIDS:
+            return False
+        if mk in _AFFINE_SCAN_MONOIDS and expr.rank_r > 0 and not block_scalar_gain:
+            return False
+        return is_homomorphic_for_monoid(
+            expr.base, mk, block_scalar_gain=block_scalar_gain
+        ) and is_homomorphic_for_monoid(
+            expr.residual, mk, block_scalar_gain=block_scalar_gain
+        )
+    if isinstance(expr, RecurrentCarryCodec):
+        if mk in _ELEMENTWISE_NONLINEAR_MONOIDS:
+            return False
+        return is_homomorphic_for_monoid(
+            expr.base, mk, block_scalar_gain=block_scalar_gain
+        ) and is_homomorphic_for_monoid(
+            expr.carry, mk, block_scalar_gain=block_scalar_gain
+        )
+    if isinstance(expr, KVCacheCodec):
+        return is_homomorphic_for_monoid(
+            expr.hot, mk, block_scalar_gain=block_scalar_gain
+        ) and is_homomorphic_for_monoid(
+            expr.cold, mk, block_scalar_gain=block_scalar_gain
+        )
+    return False
+
+
+def is_ortho_invariant_op(op_name: str) -> bool:
+    """Return ``True`` if ``op_name`` is invariant under orthogonal basis rotation ``H``."""
+    return str(op_name).strip().lower() in _ORTHO_INVARIANT_OPS
+
+
+def can_absorb_ortho_into_weight(op_name: str) -> bool:
+    """Return ``True`` if ``op_name`` supports weight absorption ``W x = (W H^T)(H x)``."""
+    return str(op_name).strip().lower() in _WEIGHT_ABSORBABLE_OPS
+
+
 __all__ = [
     "ATOM_FP32",
     "ATOM_FP4_E2M1",
@@ -1885,10 +2190,14 @@ __all__ = [
     "SubspaceSplitSum",
     "TensorMoments",
     "WireCodecExpr",
+    "adjoint_codec_expr",
     "antithetic_fwht64_basis",
+    "can_absorb_ortho_into_weight",
     "effective_bpe",
     "evaluate_codec_expr",
     "evaluate_operator_moments",
+    "is_homomorphic_for_monoid",
+    "is_ortho_invariant_op",
     "lower_atom_to_storage_codec",
     "lower_expr_to_descriptor",
     "measure_tensor_moments",
