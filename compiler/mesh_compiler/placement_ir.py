@@ -92,6 +92,7 @@ class DeviceMesh:
     hardware_profile: HardwareProfile | None = None
     rank_shares: tuple[float, ...] | None = None
     node_archs: tuple[NodeArch, ...] | None = None
+    tight_subgroups: tuple[tuple[Any, ...], ...] = ()
 
     def __post_init__(self):
         if self.rank_shares is not None and (
@@ -193,7 +194,22 @@ class DeviceMesh:
         elif shares is not None:
             share_tuple = tuple(float(s) for s in shares)
         else:
-            share_tuple = None
+            # Auto-derive bandwidth-proportional shares on heterogeneous/asymmetric clusters
+            # instead of silently throttling every fast node to min(bw).
+            per_node_bw = []
+            for idx, nid in enumerate(ids):
+                out_bw = sum(
+                    float(lk.rate_gbs)
+                    for lk in cluster.topology.links
+                    if lk.src == nid
+                )
+                eff = min(float(archs[idx].total_dram_bw_gbs), out_bw) if out_bw > 0.0 else float(archs[idx].total_dram_bw_gbs)
+                per_node_bw.append(max(eff, 0.1))
+            if len(set(round(x, 2) for x in per_node_bw)) > 1:
+                tot = sum(per_node_bw)
+                share_tuple = tuple(round(x / tot, 6) for x in per_node_bw)
+            else:
+                share_tuple = None
 
         min_vram = int(min(a.total_dram_bytes for a in archs) * vram_utilization)
         min_bw = min(a.total_dram_bw_gbs for a in archs)
@@ -215,7 +231,61 @@ class DeviceMesh:
             hardware_profile=HardwareProfile.from_node_arch(archs[0]),
             rank_shares=share_tuple,
             node_archs=archs,
+            tight_subgroups=tuple(tuple(g) for g in tight),
         )
+
+    def to_interconnect_fabric(self, fabric_id: str = "mesh_fabric") -> Any:
+        """Lower this ``DeviceMesh`` + asymmetric ``TopologyGraph`` into ``InterconnectFabric``.
+
+        Preserves every directed link, parallel multi-rail bandwidth, non-uniform subgroup
+        structure, and per-rank hardware shares without collapsing to ``min(bw)``.
+        """
+        from .tile_monoid_ir import (
+            InterconnectFabric,
+            InterconnectLink,
+            SyncDomain,
+            TransferMechanism,
+        )
+
+        is_cuda = any(self.rank_node_arch(r).backend == "cuda_sm120" for r in range(self.world_size))
+        links: list[InterconnectLink] = []
+        if self.topology is not None and self.topology.links:
+            node_index = {nid: idx for idx, nid in enumerate(self.topology.nodes)}
+            for i, dl in enumerate(self.topology.links):
+                u = node_index.get(dl.src, int(dl.src) if isinstance(dl.src, int) else 0)
+                v = node_index.get(dl.dst, int(dl.dst) if isinstance(dl.dst, int) else 0)
+                bw = max(0.05, float(dl.rate_gbs))
+                lat = max(0.1, float(dl.latency_us))
+                if is_cuda and bw >= 35.0:
+                    transport, mech, sync = "pcie_p2p", TransferMechanism.POSTED_P2P_WRITE, SyncDomain.SYS_RELEASE_ACQUIRE
+                    read_bw = bw * 0.40
+                elif is_cuda:
+                    transport, mech, sync = "eth_rail", TransferMechanism.HOST_PINNED_SOCKET_RAIL, SyncDomain.HOST_PINNED_DOORBELL
+                    read_bw = bw * 0.50
+                else:
+                    transport, mech, sync = "tb5_rdma", TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT
+                    read_bw = bw * 0.40
+                links.append(
+                    InterconnectLink(
+                        link_id=f"{fabric_id}_e{i}_n{u}_to_n{v}",
+                        transport=transport,
+                        bandwidth_gbs=bw,
+                        latency_us=lat,
+                        full_duplex=True,
+                        num_virtual_channels=8,
+                        src_node=u,
+                        dst_node=v,
+                        write_bw_gbs=bw,
+                        read_bw_gbs=read_bw,
+                        preferred_mechanism=mech,
+                        sync_domain=sync,
+                    )
+                )
+        shares = tuple(
+            (r, float(self.rank_shares[r]) if self.rank_shares is not None else (1.0 / max(1, self.world_size)))
+            for r in range(self.world_size)
+        )
+        return InterconnectFabric(fabric_id, tuple(links), shares)
 
     def _rank_groups(self, axes):
         groups = {}

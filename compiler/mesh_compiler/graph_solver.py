@@ -878,7 +878,14 @@ def _advance(prev, block, output, live_after, effect_names):
         for i, v in enumerate(n.inputs):
             end = max(floor, live[v][2], clocks.get(("write", v), 0.0))
             for axes, engine, ms, owner in block.edge_costs[v, f"{n.name}:in{i}"]:
-                comm = CollectiveEffect(kind="collective", group_name=_axis_group(axes))
+                # Disjoint logical collective channels use independent VirtualChannels
+                # on the same rank group (eliminating false head-of-line serialization).
+                vc_group = (
+                    f"{_axis_group(axes)}#vc:{owner}"
+                    if owner
+                    else _axis_group(axes)
+                )
+                comm = CollectiveEffect(kind="collective", group_name=vc_group)
                 start = max(
                     end,
                     _communicator_ready(clocks, comm),

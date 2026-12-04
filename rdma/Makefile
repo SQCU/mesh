@@ -70,6 +70,9 @@ NCCL_API = ncclMemAlloc ncclMemFree ncclGetVersion ncclGetUniqueId ncclCommInitR
 .build/libmesh-weight-stream.dylib: mesh-weight-stream.c mesh-weight-stream.h $(MESH_H) .build/libmesh.dylib Makefile
 	mkdir -p .build
 	cc -O3 $(WARN) -dynamiclib -Wl,-install_name,@rpath/libmesh-weight-stream.dylib -o $@ mesh-weight-stream.c $(LIBMESH) -lpthread
+.build/libmesh-tile-transfer.dylib: mesh-tile-transfer.mm mesh-tile-transfer.h Makefile
+	mkdir -p .build
+	clang++ -O3 -std=c++20 -fobjc-arc -shared -fPIC -Wl,-install_name,@rpath/libmesh-tile-transfer.dylib -o $@ mesh-tile-transfer.mm -framework Metal -framework Foundation
 # design/transport.md: each built image whose bytes differ from the installed one's copied beside it and renamed into
 # place, in IMAGES' order, and the bridge's binary anew wherever libmesh changed; a running process keeps the files it
 # mapped, and the bridge runs a new binary once stopped by SIGTERM (bin/mesh-user.sh; design/transport.md section 9)

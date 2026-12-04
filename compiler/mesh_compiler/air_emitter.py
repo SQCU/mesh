@@ -8092,182 +8092,104 @@ define linkonce_odr hidden i64 @mesh_tensor_size() local_unnamed_addr #2 {{
 }}
 """
 
-        # Signature & metadata table per kernel kind
-        sig_table: Dict[str, Tuple[str, str]] = {
-            "gemm_i8": (
-                "void (i8 addrspace(1)*, i8 addrspace(1)*, float addrspace(1)*, float addrspace(1)*, bfloat addrspace(1)*, i32, <2 x i32>)*",
-                "!110",
-            ),
-            "gemm_i8_sc": (
-                "void (i8 addrspace(1)*, i8 addrspace(1)*, float addrspace(1)*, float addrspace(1)*, bfloat addrspace(1)*, float addrspace(2)*, i32, <2 x i32>)*",
-                "!121",
-            ),
-            "gemm_bf16": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, <2 x i32>)*",
-                "!111",
-            ),
-            "gemm_bf16_sc": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, float addrspace(2)*, <2 x i32>)*",
-                "!122",
-            ),
-            "gemm_bf16_ks4": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, i32, <2 x i32>)*",
-                "!123",
-            ),
-            "gemm_bf16_ks4_sc": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, float addrspace(2)*, i32, <2 x i32>)*",
-                "!124",
-            ),
-            "gemm_bf16_db64": (
-                "void (bfloat addrspace(1)*, i8 addrspace(1)*, half addrspace(1)*, bfloat addrspace(1)*, i32, <2 x i32>)*",
-                "!112",
-            ),
-            "gemm_bf16_db64_sc": (
-                "void (bfloat addrspace(1)*, i8 addrspace(1)*, half addrspace(1)*, bfloat addrspace(1)*, float addrspace(2)*, i32, <2 x i32>)*",
-                "!125",
-            ),
-            "gemm_bf16_db64_sp": (
-                "void (bfloat addrspace(1)*, i8 addrspace(1)*, half addrspace(1)*, bfloat addrspace(1)*, i8 addrspace(1)*, i32, <2 x i32>)*",
-                "!129",
-            ),
-            "sel2_bf16": (
-                "void (bfloat addrspace(1)*, i8 addrspace(1)*, bfloat addrspace(1)*, i32, <2 x i32>)*",
-                "!126",
-            ),
-            "sel2_i8": (
-                "void (i8 addrspace(1)*, float addrspace(1)*, i8 addrspace(1)*, bfloat addrspace(1)*, i32, <2 x i32>)*",
-                "!127",
-            ),
-            "embed_bf16": (
-                "void (i32 addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, float addrspace(2)*, <2 x i32>)*",
-                "!128",
-            ),
-            "rms_qi8": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, i8 addrspace(1)*, float addrspace(1)*, float addrspace(2)*, i32, i32, i32)*",
-                "!113",
-            ),
-            "rms_bf16": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, float addrspace(2)*, i32, i32, i32)*",
-                "!114",
-            ),
-            "rot_qi8": (
-                "void (bfloat addrspace(1)*, i8 addrspace(1)*, float addrspace(1)*, i32, i32, i32)*",
-                "!115",
-            ),
-            "rot_bf16": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, i32, i32, <2 x i32>)*",
-                "!116",
-            ),
-            "swiglu_qi8": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, i8 addrspace(1)*, float addrspace(1)*, i32, i32, i32)*",
-                "!117",
-            ),
-            "ew_bf16": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, float addrspace(2)*, i32)*",
-                "!118",
-            ),
-            "ew_f32": (
-                "void (float addrspace(1)*, float addrspace(1)*, float addrspace(1)*, float addrspace(2)*, i32)*",
-                "!119",
-            ),
-            "concat_bf16": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, <2 x i32>)*",
-                "!120",
-            ),
-            "air_3b_u3": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, <3 x i32>)*",
-                "!130",
-            ),
-            "air_4b_u3": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, <3 x i32>)*",
-                "!131",
-            ),
-            "air_4b_tid_u3": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, i32, <3 x i32>)*",
-                "!132",
-            ),
-            "air_5b_lse_tid_u3": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, bfloat addrspace(1)*, float addrspace(1)*, i32, <3 x i32>)*",
-                "!133",
-            ),
-            "air_6b_qattn_tid_u3": (
-                "void (i8 addrspace(1)*, i8 addrspace(1)*, bfloat addrspace(1)*, float addrspace(1)*, float addrspace(1)*, bfloat addrspace(1)*, i32, <3 x i32>)*",
-                "!134",
-            ),
-            "air_7b_mixed_u3": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)*, float addrspace(1)*, float addrspace(1)*, bfloat addrspace(1)*, <3 x i32>)*",
-                "!135",
-            ),
-            "air_7b_mixed_tid_u3": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)*, float addrspace(1)*, float addrspace(1)*, bfloat addrspace(1)*, i32, <3 x i32>)*",
-                "!137",
-            ),
-            "air_4b_pmix": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, i8 addrspace(1)*, float addrspace(1)*, i32, i32)*",
-                "!136",
-            ),
-            "air_2b_tid_u1": (
-                "void (bfloat addrspace(1)*, bfloat addrspace(1)*, i32, i32)*",
-                "!138",
-            ),
-            "air_7b_qattn_skv_tid_u3": (
-                "void (i8 addrspace(1)*, i8 addrspace(1)*, bfloat addrspace(1)*, float addrspace(1)*, float addrspace(1)*, float addrspace(1)*, float addrspace(1)*, i32, <3 x i32>)*",
-                "!139",
-            ),
-            "air_3b_skv_red_tid_u2": (
-                "void (float addrspace(1)*, float addrspace(1)*, bfloat addrspace(1)*, i32, <2 x i32>)*",
-                "!140",
-            ),
-        }
-
+        # Programmatic AIR kernel signature & metadata synthesizer (replaces 31 hand-numbered !110..!295 blocks).
+        # Each arg entry is (kind, llvm_ty_or_key, arg_name):
+        #   buf_r / buf_w / buf_rw: addrspace(1) device buffer; const_f32: addrspace(2) 4B constant buffer;
+        #   lane / sg / tid / group_u1 / group_u2 / group_u3 / gid_u1 / gid_u2: Metal system-value inputs.
         _TY_META = {
             "bfloat": (2, "bfloat"),
+            "half": (2, "half"),
             "float": (4, "float"),
             "i32": (4, "int"),
             "i8": (1, "char"),
+            "u8": (1, "uchar"),
         }
+        _SYS_META = {
+            "lane": ("i32", "air.thread_index_in_simdgroup", "uint"),
+            "sg": ("i32", "air.simdgroup_index_in_threadgroup", "uint"),
+            "tid": ("i32", "air.thread_index_in_threadgroup", "uint"),
+            "group_u1": ("i32", "air.threadgroup_position_in_grid", "uint"),
+            "group_u2": ("<2 x i32>", "air.threadgroup_position_in_grid", "uint2"),
+            "group_u3": ("<3 x i32>", "air.threadgroup_position_in_grid", "uint3"),
+            "gid_u1": ("i32", "air.thread_position_in_grid", "uint"),
+            "gid_u2": ("<2 x i32>", "air.thread_position_in_grid", "uint2"),
+        }
+        _KERNEL_ARG_SCHEMAS: Dict[str, Tuple[Tuple[str, str, str], ...]] = {
+            "gemm_i8": (("buf_r", "i8", "X"), ("buf_r", "u8", "W"), ("buf_r", "float", "SX"), ("buf_r", "float", "SW"), ("buf_rw", "bfloat", "Y"), ("tid", "", "tid"), ("group_u2", "", "group")),
+            "gemm_i8_sc": (("buf_r", "i8", "X"), ("buf_r", "u8", "W"), ("buf_r", "float", "SX"), ("buf_r", "float", "SW"), ("buf_rw", "bfloat", "Y"), ("const_f32", "float", "SC"), ("tid", "", "tid"), ("group_u2", "", "group")),
+            "gemm_bf16": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_rw", "bfloat", "Y"), ("group_u2", "", "group")),
+            "gemm_bf16_sc": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_rw", "bfloat", "Y"), ("const_f32", "float", "SC"), ("group_u2", "", "group")),
+            "gemm_bf16_ks4": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_rw", "bfloat", "Y"), ("tid", "", "tid"), ("group_u2", "", "group")),
+            "gemm_bf16_ks4_sc": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_rw", "bfloat", "Y"), ("const_f32", "float", "SC"), ("tid", "", "tid"), ("group_u2", "", "group")),
+            "gemm_bf16_db64": (("buf_r", "bfloat", "X"), ("buf_r", "u8", "W"), ("buf_r", "half", "SW"), ("buf_rw", "bfloat", "Y"), ("tid", "", "tid"), ("group_u2", "", "group")),
+            "gemm_bf16_db64_sc": (("buf_r", "bfloat", "X"), ("buf_r", "u8", "W"), ("buf_r", "half", "SW"), ("buf_rw", "bfloat", "Y"), ("const_f32", "float", "SC"), ("tid", "", "tid"), ("group_u2", "", "group")),
+            "gemm_bf16_db64_sp": (("buf_r", "bfloat", "X"), ("buf_r", "u8", "W"), ("buf_r", "half", "SW"), ("buf_rw", "bfloat", "Y"), ("buf_r", "u8", "WM"), ("tid", "", "tid"), ("group_u2", "", "group")),
+            "sel2_bf16": (("buf_r", "bfloat", "X"), ("buf_r", "u8", "W"), ("buf_rw", "bfloat", "Y"), ("tid", "", "tid"), ("group_u2", "", "group")),
+            "sel2_i8": (("buf_r", "i8", "X"), ("buf_r", "float", "SX"), ("buf_r", "u8", "WM"), ("buf_rw", "bfloat", "Y"), ("tid", "", "tid"), ("group_u2", "", "group")),
+            "embed_bf16": (("buf_r", "i32", "T"), ("buf_r", "bfloat", "W"), ("buf_w", "bfloat", "O"), ("const_f32", "float", "EPS"), ("gid_u2", "", "gid")),
+            "rms_qi8": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_w", "i8", "Y"), ("buf_w", "float", "SX"), ("const_f32", "float", "EPS"), ("lane", "", "lane"), ("sg", "", "sg"), ("group_u1", "", "group")),
+            "rms_bf16": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_rw", "bfloat", "Y"), ("const_f32", "float", "EPS"), ("lane", "", "lane"), ("sg", "", "sg"), ("group_u1", "", "group")),
+            "rot_qi8": (("buf_r", "bfloat", "X"), ("buf_w", "i8", "Y"), ("buf_w", "float", "SX"), ("lane", "", "lane"), ("sg", "", "sg"), ("group_u1", "", "group")),
+            "rot_bf16": (("buf_r", "bfloat", "X"), ("buf_w", "bfloat", "Y"), ("lane", "", "lane"), ("sg", "", "sg"), ("group_u2", "", "group")),
+            "swiglu_qi8": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_w", "i8", "Y"), ("buf_w", "float", "SX"), ("lane", "", "lane"), ("sg", "", "sg"), ("group_u1", "", "group")),
+            "ew_bf16": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_w", "bfloat", "O"), ("const_f32", "float", "EPS"), ("gid_u1", "", "gid")),
+            "ew_f32": (("buf_r", "float", "A"), ("buf_r", "float", "B"), ("buf_w", "float", "O"), ("const_f32", "float", "EPS"), ("gid_u1", "", "gid")),
+            "concat_bf16": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_w", "bfloat", "O"), ("gid_u2", "", "gid")),
+            "air_3b_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_rw", "bfloat", "Y"), ("group_u3", "", "group")),
+            "air_4b_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "bfloat", "B2"), ("buf_rw", "bfloat", "O"), ("group_u3", "", "group")),
+            "air_4b_tid_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "bfloat", "B2"), ("buf_rw", "bfloat", "O"), ("tid", "", "tid"), ("group_u3", "", "group")),
+            "air_5b_lse_tid_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "bfloat", "B2"), ("buf_rw", "bfloat", "O"), ("buf_w", "float", "LSE"), ("tid", "", "tid"), ("group_u3", "", "group")),
+            "air_6b_qattn_tid_u3": (("buf_r", "i8", "Q"), ("buf_r", "i8", "K"), ("buf_r", "bfloat", "B2"), ("buf_r", "float", "sQ"), ("buf_r", "float", "sK"), ("buf_rw", "bfloat", "O"), ("tid", "", "tid"), ("group_u3", "", "group")),
+            "air_7b_mixed_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "i8", "A_lo"), ("buf_r", "i8", "B_lo"), ("buf_r", "float", "sA"), ("buf_r", "float", "sB"), ("buf_rw", "bfloat", "O"), ("group_u3", "", "group")),
+            "air_7b_mixed_tid_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "i8", "A_lo"), ("buf_r", "i8", "B_lo"), ("buf_r", "float", "sA"), ("buf_r", "float", "sB"), ("buf_rw", "bfloat", "O"), ("tid", "", "tid"), ("group_u3", "", "group")),
+            "air_4b_pmix": (("buf_r", "bfloat", "X"), ("buf_w", "bfloat", "X_hi"), ("buf_w", "i8", "X_lo"), ("buf_w", "float", "SX"), ("lane", "", "lane"), ("group_u1", "", "group")),
+            "air_2b_tid_u1": (("buf_r", "bfloat", "X"), ("buf_w", "bfloat", "X_hi"), ("tid", "", "tid"), ("group_u1", "", "group")),
+            "air_7b_qattn_skv_tid_u3": (("buf_r", "i8", "Q"), ("buf_r", "i8", "K"), ("buf_r", "bfloat", "B2"), ("buf_r", "float", "sQ"), ("buf_r", "float", "sK"), ("buf_w", "float", "O"), ("buf_w", "float", "LSE"), ("tid", "", "tid"), ("group_u3", "", "group")),
+            "air_3b_skv_red_tid_u2": (("buf_r", "float", "A"), ("buf_r", "float", "B"), ("buf_w", "bfloat", "O"), ("tid", "", "tid"), ("group_u2", "", "group")),
+        }
+
         k_meta_ids: List[str] = []
         k_meta_defs: List[str] = []
+        schema_cache: Dict[Tuple[Tuple[str, str, str], ...], Tuple[str, str]] = {}
         mid = 400
         for sp in self._specs:
-            if sp.kind == "air_dyn":
+            args_schema = tuple(sp.dyn_args) if sp.kind == "air_dyn" else _KERNEL_ARG_SCHEMAS[sp.kind]
+            cached_md = schema_cache.get(args_schema)
+            if cached_md is None:
                 sig_parts: List[str] = []
                 arg_ids: List[str] = []
                 buf_loc = 0
-                for a_idx, (ak, aty, anm) in enumerate(sp.dyn_args):
+                for a_idx, (ak, aty, anm) in enumerate(args_schema):
                     aid = mid
                     mid += 1
                     arg_ids.append(f"!{aid}")
                     if ak in ("buf_r", "buf_w", "buf_rw"):
                         sz, mty = _TY_META[aty]
+                        ir_ty = "i8" if aty == "u8" else aty
                         acc = "air.read" if ak == "buf_r" else ("air.read_write" if ak == "buf_rw" else "air.write")
-                        sig_parts.append(f"{aty} addrspace(1)*")
+                        sig_parts.append(f"{ir_ty} addrspace(1)*")
                         k_meta_defs.append(
                             f'!{aid} = !{{i32 {a_idx}, !"air.buffer", !"air.location_index", i32 {buf_loc}, i32 1, !"{acc}", !"air.address_space", i32 1, !"air.arg_type_size", i32 {sz}, !"air.arg_type_align_size", i32 {sz}, !"air.arg_type_name", !"{mty}", !"air.arg_name", !"{anm}"}}'
                         )
                         buf_loc += 1
-                    elif ak == "lane":
-                        sig_parts.append("i32")
-                        k_meta_defs.append(f'!{aid} = !{{i32 {a_idx}, !"air.thread_index_in_simdgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"{anm}"}}')
-                    elif ak == "tid":
-                        sig_parts.append("i32")
-                        k_meta_defs.append(f'!{aid} = !{{i32 {a_idx}, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"{anm}"}}')
-                    elif ak == "group_u1":
-                        sig_parts.append("i32")
-                        k_meta_defs.append(f'!{aid} = !{{i32 {a_idx}, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"{anm}"}}')
-                    elif ak == "group_u2":
-                        sig_parts.append("<2 x i32>")
-                        k_meta_defs.append(f'!{aid} = !{{i32 {a_idx}, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"{anm}"}}')
-                    elif ak == "group_u3":
-                        sig_parts.append("<3 x i32>")
-                        k_meta_defs.append(f'!{aid} = !{{i32 {a_idx}, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"{anm}"}}')
+                    elif ak == "const_f32":
+                        sig_parts.append("float addrspace(2)*")
+                        k_meta_defs.append(
+                            f'!{aid} = !{{i32 {a_idx}, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 {buf_loc}, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"{anm}"}}'
+                        )
+                        buf_loc += 1
+                    else:
+                        ir_ty, air_attr, mty = _SYS_META[ak]
+                        sig_parts.append(ir_ty)
+                        k_meta_defs.append(
+                            f'!{aid} = !{{i32 {a_idx}, !"{air_attr}", !"air.arg_type_name", !"{mty}", !"air.arg_name", !"{anm}"}}'
+                        )
                 arg_list_id = mid
                 mid += 1
                 k_meta_defs.append(f'!{arg_list_id} = !{{{", ".join(arg_ids)}}}')
-                sig = f"void ({', '.join(sig_parts)})*"
-                arg_md = f"!{arg_list_id}"
-            else:
-                sig, arg_md = sig_table[sp.kind]
+                cached_md = (f"void ({', '.join(sig_parts)})*", f"!{arg_list_id}")
+                schema_cache[args_schema] = cached_md
+            sig, arg_md = cached_md
             k_meta_ids.append(f"!{mid}")
             k_meta_defs.append(f"!{mid} = !{{{sig} @{sp.name}, !10, {arg_md}, !{mid+1}}}")
             k_meta_defs.append(f"!{mid+1} = !{{!\"air.max_work_group_size\", i32 {sp.max_wg_size}}}")
@@ -8315,155 +8237,6 @@ attributes #18 = {{ convergent nounwind willreturn writeonly }}
 !99 = distinct !{{!99, !100, !101}}
 !100 = !{{!"llvm.loop.mustprogress"}}
 !101 = !{{!"llvm.loop.unroll.full"}}
-
-; Arg metadata blocks
-!110 = !{{!200, !201, !202, !203, !204, !205, !206}}
-!200 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"X"}}
-!201 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"W"}}
-!202 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"SX"}}
-!203 = !{{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"SW"}}
-!204 = !{{i32 4, !"air.buffer", !"air.location_index", i32 4, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"Y"}}
-!205 = !{{i32 5, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
-!206 = !{{i32 6, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"group"}}
-
-!111 = !{{!210, !211, !212, !213}}
-!210 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"X"}}
-!211 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"W"}}
-!212 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"Y"}}
-!213 = !{{i32 3, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"group"}}
-
-!112 = !{{!210, !201, !214, !215, !216, !217}}
-!214 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"SW"}}
-!215 = !{{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"Y"}}
-!216 = !{{i32 4, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
-!217 = !{{i32 5, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"group"}}
-
-!113 = !{{!210, !211, !220, !221, !222, !223, !224, !225}}
-!220 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"Y"}}
-!221 = !{{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"SX"}}
-!222 = !{{i32 4, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 4, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"EPS"}}
-!223 = !{{i32 5, !"air.thread_index_in_simdgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"lane"}}
-!224 = !{{i32 6, !"air.simdgroup_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"sg"}}
-!225 = !{{i32 7, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"group"}}
-
-!114 = !{{!210, !211, !212, !226, !227, !228, !229}}
-!226 = !{{i32 3, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"EPS"}}
-!227 = !{{i32 4, !"air.thread_index_in_simdgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"lane"}}
-!228 = !{{i32 5, !"air.simdgroup_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"sg"}}
-!229 = !{{i32 6, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"group"}}
-
-!115 = !{{!210, !230, !231, !232, !233, !234}}
-!230 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"Y"}}
-!231 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"SX"}}
-!232 = !{{i32 3, !"air.thread_index_in_simdgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"lane"}}
-!233 = !{{i32 4, !"air.simdgroup_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"sg"}}
-!234 = !{{i32 5, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"group"}}
-
-!116 = !{{!210, !235, !236, !237, !238}}
-!235 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"Y"}}
-!236 = !{{i32 2, !"air.thread_index_in_simdgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"lane"}}
-!237 = !{{i32 3, !"air.simdgroup_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"sg"}}
-!238 = !{{i32 4, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"group"}}
-
-!117 = !{{!210, !211, !220, !221, !227, !228, !229}}
-
-!118 = !{{!210, !211, !240, !226, !241}}
-!240 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"O"}}
-!241 = !{{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}}
-
-!119 = !{{!242, !243, !244, !226, !241}}
-!242 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"A"}}
-!243 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"B"}}
-!244 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"O"}}
-
-!120 = !{{!210, !211, !240, !245}}
-!245 = !{{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}}
-
-!121 = !{{!200, !201, !202, !203, !204, !250, !251, !252}}
-!250 = !{{i32 5, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 5, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"SC"}}
-!251 = !{{i32 6, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
-!252 = !{{i32 7, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"group"}}
-
-!122 = !{{!210, !211, !212, !226, !253}}
-!253 = !{{i32 4, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"group"}}
-
-!123 = !{{!210, !211, !212, !254, !255}}
-!254 = !{{i32 3, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
-!255 = !{{i32 4, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"group"}}
-
-!124 = !{{!210, !211, !212, !226, !216, !217}}
-
-!125 = !{{!210, !201, !214, !215, !222, !205, !206}}
-
-!126 = !{{!210, !201, !212, !254, !255}}
-
-!127 = !{{!200, !256, !257, !215, !216, !217}}
-!256 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"SX"}}
-!257 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"WM"}}
-
-!128 = !{{!258, !211, !240, !226, !259}}
-!258 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"T"}}
-!259 = !{{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}}
-
-!129 = !{{!210, !201, !214, !215, !260, !205, !206}}
-!260 = !{{i32 4, !"air.buffer", !"air.location_index", i32 4, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"WM"}}
-
-!130 = !{{!210, !211, !212, !261}}
-!261 = !{{i32 3, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"group"}}
-
-!131 = !{{!210, !211, !262, !263, !264}}
-!262 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"B2"}}
-!263 = !{{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"O"}}
-!264 = !{{i32 4, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"group"}}
-
-!132 = !{{!210, !211, !262, !263, !265, !266}}
-!265 = !{{i32 4, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
-!266 = !{{i32 5, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"group"}}
-
-!133 = !{{!210, !211, !262, !263, !267, !268, !269}}
-!267 = !{{i32 4, !"air.buffer", !"air.location_index", i32 4, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"LSE"}}
-!268 = !{{i32 5, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
-!269 = !{{i32 6, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"group"}}
-
-!134 = !{{!270, !271, !262, !272, !273, !274, !275, !276}}
-!270 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"Q"}}
-!271 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"K"}}
-!272 = !{{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"sQ"}}
-!273 = !{{i32 4, !"air.buffer", !"air.location_index", i32 4, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"sK"}}
-!274 = !{{i32 5, !"air.buffer", !"air.location_index", i32 5, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"O"}}
-!275 = !{{i32 6, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
-!276 = !{{i32 7, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"group"}}
-
-!135 = !{{!210, !211, !277, !278, !279, !280, !281, !282}}
-!277 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"A_lo"}}
-!278 = !{{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"B_lo"}}
-!279 = !{{i32 4, !"air.buffer", !"air.location_index", i32 4, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"sA"}}
-!280 = !{{i32 5, !"air.buffer", !"air.location_index", i32 5, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"sB"}}
-!281 = !{{i32 6, !"air.buffer", !"air.location_index", i32 6, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"O"}}
-!282 = !{{i32 7, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"group"}}
-
-!136 = !{{!210, !283, !284, !285, !286, !287}}
-!283 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"X_hi"}}
-!284 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"X_lo"}}
-!285 = !{{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"SX"}}
-!286 = !{{i32 4, !"air.thread_index_in_simdgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"lane"}}
-!287 = !{{i32 5, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"group"}}
-
-!137 = !{{!210, !211, !277, !278, !279, !280, !281, !288, !289}}
-!288 = !{{i32 7, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
-!289 = !{{i32 8, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"group"}}
-
-!138 = !{{!210, !283, !290, !291}}
-!290 = !{{i32 2, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
-!291 = !{{i32 3, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"group"}}
-
-!139 = !{{!270, !271, !262, !272, !273, !292, !293, !294, !295}}
-!292 = !{{i32 5, !"air.buffer", !"air.location_index", i32 5, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"O"}}
-!293 = !{{i32 6, !"air.buffer", !"air.location_index", i32 6, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"LSE"}}
-!294 = !{{i32 7, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
-!295 = !{{i32 8, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"group"}}
-
-!140 = !{{!242, !243, !240, !254, !255}}
 """ + "\n".join(k_meta_defs) + "\n"
 
         bodies = "".join(self._bodies)

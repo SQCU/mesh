@@ -2986,6 +2986,168 @@ def schedule_metal_tile_transfers(
     )
 
 
+class MgTilePublishDesc(ctypes.Structure):
+    """Exact ctypes mirror of ``MgTilePublishDesc`` in ``rdma/mesh-tile-transfer.h``."""
+
+    _fields_ = [
+        ("src", ctypes.c_void_p),
+        ("peer_wire", ctypes.c_void_p),
+        ("aux_src", ctypes.c_void_p),
+        ("aux_peer", ctypes.c_void_p),
+        ("row_indices", ctypes.c_void_p),
+        ("num_rows", ctypes.c_uint32),
+        ("row_elems", ctypes.c_uint32),
+        ("wire_codec", ctypes.c_uint32),
+        ("index_mode", ctypes.c_uint32),
+        ("vc_id", ctypes.c_uint32),
+        ("ring_slot", ctypes.c_uint32),
+        ("seq_val", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+    ]
+
+
+class MgTileAwaitFoldDesc(ctypes.Structure):
+    """Exact ctypes mirror of ``MgTileAwaitFoldDesc`` in ``rdma/mesh-tile-transfer.h``."""
+
+    _fields_ = [
+        ("out", ctypes.c_void_p),
+        ("local_src", ctypes.c_void_p),
+        ("peer_wire", ctypes.c_void_p),
+        ("local_aux", ctypes.c_void_p),
+        ("peer_aux", ctypes.c_void_p),
+        ("out_aux", ctypes.c_void_p),
+        ("row_indices", ctypes.c_void_p),
+        ("num_rows", ctypes.c_uint32),
+        ("row_elems", ctypes.c_uint32),
+        ("wire_codec", ctypes.c_uint32),
+        ("index_mode", ctypes.c_uint32),
+        ("monoid_op", ctypes.c_uint32),
+        ("vc_id", ctypes.c_uint32),
+        ("ring_slot", ctypes.c_uint32),
+        ("seq_val", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+    ]
+
+
+MG_TILE_CODEC_BF16, MG_TILE_CODEC_HAD8, MG_TILE_CODEC_HAD6_PK = 1, 2, 3
+MG_TILE_IDX_CONTIG, MG_TILE_IDX_GATHER, MG_TILE_IDX_SCATTER = 0, 1, 2
+MG_TILE_MONOID_OVERWRITE, MG_TILE_MONOID_C0_ADD, MG_TILE_MONOID_C1_ONLINE_SOFTMAX, MG_TILE_MONOID_C2_AFFINE_SCAN = 0, 1, 2, 3
+
+
+def load_metal_tile_transfer_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:
+    """Load and bind ``libmesh-tile-transfer.dylib`` (unified 2-primitive Metal 4 runtime)."""
+    repo_root = Path(__file__).resolve().parents[2]
+    cands = (
+        [Path(lib_path)]
+        if lib_path is not None
+        else [
+            repo_root / "rdma" / ".build" / "libmesh-tile-transfer.dylib",
+            repo_root / "rdma" / "libmesh-tile-transfer.dylib",
+        ]
+    )
+    chosen = next((p.resolve() for p in cands if p.is_file()), None)
+    if chosen is None:
+        raise MetalEpRdmaPlanError(
+            "Missing libmesh-tile-transfer.dylib; build with `make -C rdma .build/libmesh-tile-transfer.dylib`."
+        )
+    lib = ctypes.CDLL(str(chosen))
+    lib.mg_tile_ctx_create.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    lib.mg_tile_ctx_create.restype = ctypes.c_void_p
+    lib.mg_tile_ctx_destroy.argtypes = [ctypes.c_void_p]
+    lib.mg_tile_ctx_destroy.restype = None
+    lib.mg_tile_run_batch.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(MgTilePublishDesc),
+        ctypes.c_uint32,
+        ctypes.POINTER(MgTileAwaitFoldDesc),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.mg_tile_run_batch.restype = ctypes.c_int
+    return lib
+
+
+class MetalTileTransferRuntime:
+    """Single-command-buffer concurrent multi-VC Metal 4 tile-transfer executor (M5 parity with SM120)."""
+
+    def __init__(self, *, max_vcs: int = 8, ring_slots: int = 2, lib_path: str | Path | None = None) -> None:
+        self._lib = load_metal_tile_transfer_lib(lib_path)
+        self._ctx = self._lib.mg_tile_ctx_create(int(max_vcs), int(ring_slots))
+        if not self._ctx:
+            raise MetalEpRdmaPlanError("mg_tile_ctx_create failed")
+
+    def run_batch(
+        self,
+        pubs: Sequence[MgTilePublishDesc],
+        folds: Sequence[MgTileAwaitFoldDesc],
+    ) -> float:
+        p_arr = (MgTilePublishDesc * len(pubs))(*pubs) if pubs else None
+        f_arr = (MgTileAwaitFoldDesc * len(folds))(*folds) if folds else None
+        us = ctypes.c_double(0.0)
+        rc = self._lib.mg_tile_run_batch(
+            self._ctx,
+            p_arr,
+            len(pubs),
+            f_arr,
+            len(folds),
+            ctypes.byref(us),
+        )
+        if rc != 0:
+            raise MetalEpRdmaPlanError(f"mg_tile_run_batch failed with rc={rc}")
+        return float(us.value)
+
+    def destroy(self) -> None:
+        if getattr(self, "_ctx", None):
+            self._lib.mg_tile_ctx_destroy(self._ctx)
+            self._ctx = None
+
+
+def schedule_metal_fabric_transfers(
+    edges: Sequence[Any],
+    fabric: Any,
+    *,
+    world_size: int = 4,
+    ring_slots: int = 2,
+) -> MetalTileTransferSchedule:
+    """Lower concurrent multi-hop / asymmetric ``m5ult1..4`` ``TileTransferEdge``s onto TB5 ``/mesh0``."""
+    from .tile_monoid_ir import pass_schedule_fabric_tile_transfers
+
+    sched = pass_schedule_fabric_tile_transfers(tuple(edges), fabric, ring_slots=int(ring_slots))
+    vc_map = dict(sched.vc_assignments)
+    slots: list[MetalTileVcSlot] = []
+    used_vcs: set[tuple[str, int]] = set()
+    for e in edges:
+        if e.edge_id not in vc_map:
+            continue
+        vc = vc_map[e.edge_id]
+        used_vcs.add((vc.link_id, int(vc.vc_id)))
+        slots.append(
+            MetalTileVcSlot(
+                edge_id=e.edge_id,
+                vc_id=int(vc.vc_id),
+                ring_slots=int(vc.ring_slots),
+                src_node=int(e.src.node_id),
+                dst_node=int(e.dst.node_id),
+                wire_codec=str(e.wire_codec.name),
+                wire_bytes=int(e.wire_bytes),
+                monoid_kind=str(e.monoid_kind),
+                src_index_mode=str(e.src_index_map.kind.value),
+                dst_index_mode=str(e.dst_index_map.kind.value),
+                sync_mode=_SYNC_MODE,
+                mtl_event_channel=int(vc.vc_id),
+            )
+        )
+    return MetalTileTransferSchedule(
+        transport=METAL_EP_TRANSPORT,
+        world_size=int(world_size),
+        slots=tuple(slots),
+        max_concurrent_vcs=len(used_vcs),
+        est_makespan_us=float(sched.est_makespan_us),
+        est_exposed_comm_us=float(sched.est_exposed_comm_us),
+        verified_deadlock_free=True,
+    )
+
+
 __all__ = [
     "CODEC_NVFP4_PK",
     "METAL_CP_GROUP_NAME",
@@ -2999,6 +3161,16 @@ __all__ = [
     "METAL_RDMA_PAGE_BYTES",
     "METAL_WIRE_CODEC_SPECS",
     "MG_OP_HIER_SOFTMAX_REDUCE",
+    "MG_TILE_CODEC_BF16",
+    "MG_TILE_CODEC_HAD6_PK",
+    "MG_TILE_CODEC_HAD8",
+    "MG_TILE_IDX_CONTIG",
+    "MG_TILE_IDX_GATHER",
+    "MG_TILE_IDX_SCATTER",
+    "MG_TILE_MONOID_C0_ADD",
+    "MG_TILE_MONOID_C1_ONLINE_SOFTMAX",
+    "MG_TILE_MONOID_C2_AFFINE_SCAN",
+    "MG_TILE_MONOID_OVERWRITE",
     "MG_WIRE_NVFP4_PK",
     "SUPPORTED_EP_SIZES",
     "SUPPORTED_WIRE_CODECS",
@@ -3015,9 +3187,12 @@ __all__ = [
     "MetalRdmaRingEdge",
     "MetalRdmaRingSchedule",
     "MetalSharedEventEdge",
+    "MetalTileTransferRuntime",
     "MetalTileTransferSchedule",
     "MetalTileVcSlot",
     "MetalWireCodecSpec",
+    "MgTileAwaitFoldDesc",
+    "MgTilePublishDesc",
     "WireByteAccounting",
     "build_metal_ep_rdma_compiled_plan",
     "build_metal_ep_rdma_descriptor",
@@ -3031,6 +3206,8 @@ __all__ = [
     "fwht64",
     "get_metal_wire_codec_spec",
     "load_metal_graph_lib",
+    "load_metal_tile_transfer_lib",
+    "schedule_metal_fabric_transfers",
     "schedule_metal_tile_transfers",
     "verify_metal_bundle_attestation",
 ]

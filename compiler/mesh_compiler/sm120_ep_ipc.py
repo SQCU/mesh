@@ -584,9 +584,16 @@ def _bind_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
 
     # Orthogonal 2-primitive tile-transport API + AS5 <-> SM120 parity kernels
     c_u32 = ctypes.c_uint32
+    c_u64 = ctypes.c_uint64
     _optional_sigs = {
         "sm120_tile_publish": [c_vp, c_vp],
         "sm120_tile_await_fold": [c_vp, c_vp],
+        "sm120_nic_rail_create": [
+            ctypes.c_int, c_u64, ctypes.c_int, c_vp, c_vp, c_vp, c_vp, c_u32, c_vp
+        ],
+        "sm120_nic_rail_get_vc_ptrs": [c_vp, ctypes.c_int, c_vp],
+        "sm120_nic_rail_set_vc_bytes": [c_vp, ctypes.c_int, c_u64],
+        "sm120_nic_rail_destroy": [c_vp],
         "sm120_fwht64_antithetic_pack_bf16": [c_vp, c_vp, c_i64, c_i64, c_u32, c_vp],
         "sm120_sel2_had_int4_encode": [c_vp, c_vp, c_vp, c_vp, c_i64, c_i64, c_u32, c_vp],
         "sm120_sel2_had_int6_encode": [c_vp, c_vp, c_vp, c_vp, c_i64, c_i64, c_u32, c_vp],
@@ -3647,12 +3654,220 @@ def launch_sm120_recurrent_carry_step(
     )
 
 
+class Sm120NicRailVcPtrs(ctypes.Structure):
+    """Device-accessible pinned-ring pointers for one cross-node NIC VirtualChannel."""
+
+    _fields_ = [
+        ("tx_buf", ctypes.c_void_p),
+        ("rx_buf", ctypes.c_void_p),
+        ("tx_doorbell_base", ctypes.c_void_p),
+        ("rx_doorbell_base", ctypes.c_void_p),
+        ("tx_seq_dev", ctypes.c_void_p),
+        ("tx_done_dev", ctypes.c_void_p),
+        ("rx_seq_dev", ctypes.c_void_p),
+        ("slot_bytes", ctypes.c_uint64),
+    ]
+
+
+class Sm120NicRailTransport:
+    """Cross-node multi-rail pinned-ring NIC transport for ``sm120_tile_publish`` / ``sm120_tile_await_fold``.
+
+    Executes the EXACT SAME CUDA wire-codec + monoid-fold kernels as intra-node PCIe5 P2P
+    across 1..4 TCP_NODELAY rails (e.g. ws-1 <-> ws-2 40G thunderbolt0 + 10G enp12s0).
+    """
+
+    def __init__(
+        self,
+        rails: Sequence[tuple[str, int, str, int, bool]],
+        *,
+        num_vcs: int = 4,
+        slot_bytes: int = 2 * 1024 * 1024,
+        lib_path: str | Path | None = None,
+    ) -> None:
+        self._lib = load_sm120_ep_ipc_lib(lib_path)
+        self.num_vcs = int(num_vcs)
+        self.num_rails = len(rails)
+        if self.num_rails <= 0 or self.num_rails > 4:
+            raise EpIpcPlanError(f"Expected 1..4 NIC rails, got {self.num_rails}")
+        lip_arr = (ctypes.c_char_p * self.num_rails)(*[r[0].encode("utf-8") for r in rails])
+        lp_arr = (ctypes.c_int * self.num_rails)(*[int(r[1]) for r in rails])
+        pip_arr = (ctypes.c_char_p * self.num_rails)(*[r[2].encode("utf-8") for r in rails])
+        pp_arr = (ctypes.c_int * self.num_rails)(*[int(r[3]) for r in rails])
+        srv_mask = 0
+        for i, r in enumerate(rails):
+            if r[4]:
+                srv_mask |= 1 << i
+        handle = ctypes.c_void_p(0)
+        rc = self._lib.sm120_nic_rail_create(
+            self.num_vcs,
+            int(slot_bytes),
+            self.num_rails,
+            lip_arr,
+            lp_arr,
+            pip_arr,
+            pp_arr,
+            srv_mask,
+            ctypes.byref(handle),
+        )
+        _check_cuda_rc(rc, "sm120_nic_rail_create")
+        self._handle = handle
+        self._vc_ptrs: list[Sm120NicRailVcPtrs] = []
+        for vc in range(self.num_vcs):
+            ptrs = Sm120NicRailVcPtrs()
+            _check_cuda_rc(
+                self._lib.sm120_nic_rail_get_vc_ptrs(self._handle, vc, ctypes.byref(ptrs)),
+                f"sm120_nic_rail_get_vc_ptrs(vc={vc})",
+            )
+            self._vc_ptrs.append(ptrs)
+
+    def vc_ptrs(self, vc_id: int) -> Sm120NicRailVcPtrs:
+        return self._vc_ptrs[int(vc_id)]
+
+    def publish(
+        self,
+        local_src: torch.Tensor,
+        *,
+        vc_id: int = 0,
+        wire_codec: str = "had_int6_pk",
+        local_aux: torch.Tensor | None = None,
+        stream: torch.cuda.Stream | None = None,
+    ) -> int:
+        """Async non-blocking publish of ``local_src`` (+ optional FP32 aux) onto NIC rail(s)."""
+        ptrs = self._vc_ptrs[int(vc_id)]
+        st_ptr = ctypes.c_void_p(
+            int(stream.cuda_stream if stream is not None else torch.cuda.current_stream(local_src.device).cuda_stream)
+        )
+        num_rows = int(local_src.shape[0])
+        row_elems = int(local_src.numel() // max(1, num_rows))
+        codec_id = _wire_codec_to_tile_enum(wire_codec)
+        main_wire = num_rows * _wire_row_bytes(row_elems, wire_codec)
+        aux_off = _align_up(main_wire, 16)
+        aux_bytes = int(local_aux.numel() * local_aux.element_size()) if local_aux is not None else 0
+        total_frame = aux_off + aux_bytes if aux_bytes > 0 else main_wire
+        _check_cuda_rc(
+            self._lib.sm120_nic_rail_set_vc_bytes(self._handle, int(vc_id), int(total_frame)),
+            "sm120_nic_rail_set_vc_bytes",
+        )
+
+        pub = Sm120TilePublishDesc()
+        pub.src = ctypes.c_void_p(int(local_src.data_ptr()))
+        pub.peer_dst = ctypes.c_void_p(int(ptrs.tx_buf))
+        pub.num_rows = num_rows
+        pub.row_elems = row_elems
+        pub.wire_codec = codec_id
+        pub.index_mode = SM120_TILE_IDX_CONTIG
+        if local_aux is not None and aux_bytes > 0:
+            pub.num_aux = 1
+            pub.aux_src[0] = ctypes.c_void_p(int(local_aux.data_ptr()))
+            pub.aux_peer_dst[0] = ctypes.c_void_p(int(ptrs.tx_buf) + aux_off)
+            pub.aux_row_bytes[0] = aux_bytes
+        pub.vc_id = int(vc_id)
+        pub.dev_seq = ctypes.c_void_p(int(ptrs.tx_seq_dev))
+        pub.dev_done = ctypes.c_void_p(int(ptrs.tx_done_dev))
+        pub.peer_flag = ctypes.c_void_p(int(ptrs.tx_doorbell_base))
+        _check_cuda_rc(
+            self._lib.sm120_tile_publish(ctypes.byref(pub), st_ptr),
+            f"sm120_tile_publish(nic_rail,vc={vc_id})",
+        )
+        return aux_off
+
+    def await_fold(
+        self,
+        local_src: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        vc_id: int = 0,
+        wire_codec: str = "had_int6_pk",
+        monoid_op: int = SM120_TILE_MONOID_C0_ADD,
+        local_aux: torch.Tensor | None = None,
+        out_aux: torch.Tensor | None = None,
+        flags: int = 1,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Await peer NIC arrival on ``vc_id`` and fold into ``out`` (+ optional ``out_aux``)."""
+        ptrs = self._vc_ptrs[int(vc_id)]
+        st_ptr = ctypes.c_void_p(
+            int(stream.cuda_stream if stream is not None else torch.cuda.current_stream(local_src.device).cuda_stream)
+        )
+        num_rows = int(local_src.shape[0])
+        row_elems = int(local_src.numel() // max(1, num_rows))
+        codec_id = _wire_codec_to_tile_enum(wire_codec)
+        main_wire = num_rows * _wire_row_bytes(row_elems, wire_codec)
+        aux_off = _align_up(main_wire, 16)
+        aux_bytes = int(local_aux.numel() * local_aux.element_size()) if local_aux is not None else 0
+
+        fold = Sm120TileAwaitFoldDesc()
+        fold.out = ctypes.c_void_p(int(out.data_ptr()))
+        fold.local_src = ctypes.c_void_p(int(local_src.data_ptr()))
+        fold.peer_src = ctypes.c_void_p(int(ptrs.rx_buf))
+        if local_aux is not None and aux_bytes > 0:
+            fold.local_aux = ctypes.c_void_p(int(local_aux.data_ptr()))
+            fold.peer_aux = ctypes.c_void_p(int(ptrs.rx_buf) + aux_off)
+        if out_aux is not None:
+            fold.out_aux = ctypes.c_void_p(int(out_aux.data_ptr()))
+        fold.num_rows = num_rows
+        fold.row_elems = row_elems
+        fold.wire_codec = codec_id
+        fold.index_mode = SM120_TILE_IDX_CONTIG
+        fold.monoid_op = int(monoid_op)
+        fold.flags = int(flags)
+        fold.vc_id = int(vc_id)
+        fold.local_flag = ctypes.c_void_p(int(ptrs.rx_doorbell_base))
+        fold.dev_seq = ctypes.c_void_p(int(ptrs.rx_seq_dev))
+        _check_cuda_rc(
+            self._lib.sm120_tile_await_fold(ctypes.byref(fold), st_ptr),
+            f"sm120_tile_await_fold(nic_rail,vc={vc_id})",
+        )
+
+    def exchange_fold(
+        self,
+        local_src: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        vc_id: int = 0,
+        wire_codec: str = "had_int6_pk",
+        monoid_op: int = SM120_TILE_MONOID_C0_ADD,
+        local_aux: torch.Tensor | None = None,
+        out_aux: torch.Tensor | None = None,
+        flags: int = 1,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Publish ``local_src`` (+ optional FP32 aux) across NIC rail(s) and fold peer into ``out``."""
+        self.publish(
+            local_src,
+            vc_id=vc_id,
+            wire_codec=wire_codec,
+            local_aux=local_aux,
+            stream=stream,
+        )
+        self.await_fold(
+            local_src,
+            out,
+            vc_id=vc_id,
+            wire_codec=wire_codec,
+            monoid_op=monoid_op,
+            local_aux=local_aux,
+            out_aux=out_aux,
+            flags=flags,
+            stream=stream,
+        )
+
+    def destroy(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.sm120_nic_rail_destroy(self._handle)
+            self._handle = ctypes.c_void_p(0)
+
+
 __all__ = [
     "DEFAULT_DISPATCH_HAD6_MIN_M",
     "DEFAULT_MIN_COMPRESS_BYTES",
     "DEFAULT_NVFP4_DISPATCH_MIN_M_POST",
     "EpIpcPlanError",
     "MeshIpcP2pEpAll2AllManager",
+    "Sm120NicRailTransport",
+    "Sm120NicRailVcPtrs",
+    "Sm120TileAwaitFoldDesc",
+    "Sm120TilePublishDesc",
     "build_all2all_manager",
     "build_ep_ipc_compiled_plan",
     "build_moe_prepare_finalize",

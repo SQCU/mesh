@@ -731,7 +731,9 @@ class TileTransferEdge:
     sync_domain: Optional[SyncDomain] = None
     link_id: str = ""               # Explicit physical link binding (empty = fabric-routed)
     tier: int = 0                   # Hierarchical stage (0=intra-node, 1=inter-node/hop1, 2=hop2/bcast)
-    depends_on: tuple[str, ...] = ()  # Causal predecessor edge_ids (for multi-hop / 2D trees)
+    depends_on: tuple[str, ...] = ()         # Full-edge causal barrier predecessors
+    stream_depends_on: tuple[str, ...] = ()  # Cut-through per-chunk streaming predecessors (chunk c awaits chunk c)
+    row_offset: int = 0             # Logical row slice start offset for multi-path striping
     hop_parent_id: str = ""         # Logical collective provenance across hops/rails
 
     @property
@@ -1051,6 +1053,124 @@ class InterconnectFabric:
                 return float(sh)
         return 1.0
 
+    @classmethod
+    def from_mesh_stat(
+        cls,
+        stat: Mapping[str, Any],
+        *,
+        cable_bw_gbs: float = 8.7,
+        hop_latency_us: float = 15.0,
+        fabric_id: str = "live_mesh_stat_tb5",
+        num_virtual_channels: int = 8,
+    ) -> "InterconnectFabric":
+        """Build an exact ``InterconnectFabric`` directly from live ``mesh-stat`` JSON.
+
+        Preserves every parallel physical cable (e.g. 4x/3x/2x/1x TB5 trunks) AND every
+        non-compute relay/switch node (e.g. M4 Pro Mini) with zero min(bw) collapse.
+        """
+        m = stat.get("map") or {}
+        raw_links = m.get("links") or ()
+        links: list[InterconnectLink] = []
+        for i, entry in enumerate(raw_links):
+            u, v = int(entry[0]), int(entry[1])
+            bps = float(entry[2]) if len(entry) > 2 else 80e9
+            bw = max(0.5, cable_bw_gbs * (bps / 80e9))
+            for s, d in ((u, v), (v, u)):
+                links.append(
+                    InterconnectLink(
+                        link_id=f"tb5_c{i}_n{s}_to_n{d}",
+                        transport="tb5_rdma",
+                        bandwidth_gbs=bw,
+                        latency_us=float(hop_latency_us),
+                        full_duplex=True,
+                        num_virtual_channels=int(num_virtual_channels),
+                        src_node=s,
+                        dst_node=d,
+                        write_bw_gbs=bw,
+                        read_bw_gbs=bw * 0.4,
+                        preferred_mechanism=TransferMechanism.TB5_MESH0_RDMA_WRITE,
+                        sync_domain=SyncDomain.MTL_SHARED_EVENT,
+                    )
+                )
+        return cls(fabric_id=fabric_id, links=tuple(links))
+
+    def max_flow_paths(
+        self,
+        src_nodes: Sequence[int],
+        dst_nodes: Sequence[int],
+        *,
+        max_hops: int = 4,
+        forbidden_nodes: frozenset[int] = frozenset(),
+    ) -> tuple[tuple[tuple[InterconnectLink, ...], float], ...]:
+        """Exact shortest-augmenting-path (Edmonds-Karp) flow decomposition over the FULL fabric.
+
+        Routes across ALL parallel cables AND non-participant switch/relay nodes (e.g. M4 Pro Mini)
+        to saturate true graph min-cut bisection rather than bottlenecking on one spanning tree.
+        Returns ``((hop_links, flow_bw_gbs), ...)`` ordered by hop count then bandwidth.
+        """
+        src_set = {int(n) for n in src_nodes}
+        dst_set = {int(n) for n in dst_nodes}
+        if not src_set or not dst_set or (src_set & dst_set):
+            return ()
+
+        # Residual capacity per directed physical link index (one-way per link_id)
+        inter_links = [lk for lk in self.links if not lk.is_intra_node]
+        cap = [float(lk.effective_bw_gbs()) for lk in inter_links]
+        adj: dict[int, list[int]] = {}
+        for idx, lk in enumerate(inter_links):
+            adj.setdefault(lk.src_node, []).append(idx)
+
+        results: list[tuple[tuple[InterconnectLink, ...], float]] = []
+        while True:
+            # BFS for shortest-hop augmenting path from any node in src_set to any node in dst_set
+            # (breaking ties by highest link residual capacity)
+            queue: list[tuple[int, int]] = [(s, 0) for s in sorted(src_set)]
+            parent: dict[int, tuple[int, int]] = {}  # node -> (prev_node, link_idx)
+            visited: set[int] = set(src_set)
+            found_dst: Optional[int] = None
+            head = 0
+            while head < len(queue):
+                u, depth = queue[head]
+                head += 1
+                if depth >= max_hops:
+                    continue
+                cand_idxs = sorted(adj.get(u, ()), key=lambda idx: (-cap[idx], inter_links[idx].latency_us))
+                for idx in cand_idxs:
+                    if cap[idx] <= 1e-6:
+                        continue
+                    v = inter_links[idx].dst_node
+                    if v in forbidden_nodes and v not in dst_set:
+                        continue
+                    if v in visited:
+                        continue
+                    visited.add(v)
+                    parent[v] = (u, idx)
+                    if v in dst_set:
+                        found_dst = v
+                        break
+                    queue.append((v, depth + 1))
+                if found_dst is not None:
+                    break
+            if found_dst is None:
+                break
+
+            path_idxs: list[int] = []
+            cur = found_dst
+            bottleneck = float("inf")
+            while cur not in src_set:
+                pu, lidx = parent[cur]
+                path_idxs.append(lidx)
+                if cap[lidx] < bottleneck:
+                    bottleneck = cap[lidx]
+                cur = pu
+            path_idxs.reverse()
+            for lidx in path_idxs:
+                cap[lidx] -= bottleneck
+            results.append((tuple(inter_links[i] for i in path_idxs), bottleneck))
+
+        results.sort(key=lambda item: (len(item[0]), -item[1]))
+        return tuple(results)
+
 
 def build_ws1_ws2_fabric(
     *,
@@ -1188,13 +1308,16 @@ def pass_decompose_hierarchical_collective(
     broadcast_result: bool = True,
     root_node: Optional[int] = None,
 ) -> tuple[TileTransferEdge, ...]:
-    """IR->IR pass: decompose an N-device collective over ANY 2D or non-uniform multi-hop fabric.
+    """IR->IR pass: decompose an N-device collective over ANY 2D, asymmetric, or switched multi-hop fabric.
 
     Unifies:
       - 2D hierarchical ``ws-1 <-> ws-2`` (intra-node PCIe5 fold -> dual-rail inter-node fold -> intra-node bcast)
-      - Non-uniform / asymmetric multi-hop ``m5ult1..4`` TB5 ``/mesh0`` spanning-tree in-network reduction
-        with per-edge codec assignment (BF16 on fast direct links, HAD6_PK on bottleneck/relay hops)
-      - Preserves ``ALG_C2_INTERVAL`` contiguous ordering along every hop.
+      - Asymmetric multi-cable & switch-relayed TB5 ``/mesh0`` collectives (e.g. 4x M5 Ultra + M4 Pro switch):
+          * Exact Edmonds-Karp max-flow path decomposition across ALL cables AND non-participant relay nodes
+          * Emits EVERY hop through intermediate switch/relay nodes (zero KeyError / zero dropped hops)
+          * Cut-through per-chunk streaming (``stream_depends_on``) across multi-hop relay chains
+          * Weighted 2-level hierarchical RS -> max-flow cut exchange -> AG for N >= 3 C0/C1 collectives
+          * Preserves strict ``ALG_C2_INTERVAL`` contiguous ordering along every hop.
     """
     if len(participants) <= 1 or num_rows <= 0 or row_elems <= 0:
         return ()
@@ -1207,6 +1330,9 @@ def pass_decompose_hierarchical_collective(
     leaders: dict[int, Placement] = {nid: by_node[nid][0] for nid in node_ids}
     edges: list[TileTransferEdge] = []
     intra_done_by_node: dict[int, list[str]] = {nid: [] for nid in node_ids}
+
+    def _place(nid: int) -> Placement:
+        return leaders.get(nid, Placement(int(nid), 0, "switch_relay"))
 
     # --- Tier 0: Intra-node reduction into each node's leader (posted P2P writes) ---
     for nid in node_ids:
@@ -1238,155 +1364,7 @@ def pass_decompose_hierarchical_collective(
             )
             intra_done_by_node[nid].append(eid)
 
-    if len(node_ids) == 1:
-        # Pure intra-node collective (broadcast back if requested)
-        nid = node_ids[0]
-        leader = leaders[nid]
-        if broadcast_result:
-            for peer in by_node[nid][1:]:
-                lk = fabric.fastest_link(leader, peer)
-                if lk is None:
-                    continue
-                edges.append(
-                    TileTransferEdge(
-                        edge_id=f"{collective_id}_t2_bcast_n{nid}_g{leader.device_id}_to_g{peer.device_id}",
-                        src=leader,
-                        dst=peer,
-                        num_rows=num_rows,
-                        row_elems=row_elems,
-                        wire_codec=_select_edge_codec(lk, num_rows, row_elems, is_relay_or_bottleneck=False),
-                        monoid_kind="overwrite",
-                        alg_class=ALG_C0_COMM,
-                        aux_bytes_per_row=aux_bytes_per_row,
-                        transfer_mechanism=lk.preferred_mechanism,
-                        sync_domain=lk.sync_domain,
-                        link_id=lk.link_id,
-                        tier=2,
-                        depends_on=tuple(intra_done_by_node[nid]),
-                        hop_parent_id=collective_id,
-                    )
-                )
-        return tuple(edges)
-
-    # --- Tier 1: Inter-node multi-rail / multi-hop reduction tree ---
-    # Pick root with highest aggregate outbound+inbound BW (or explicit root_node)
-    def _node_bw(nid: int) -> float:
-        return sum(lk.effective_bw_gbs() for lk in fabric.links if not lk.is_intra_node and (lk.src_node == nid or lk.dst_node == nid))
-
-    eff_root = root_node if (root_node is not None and root_node in by_node) else max(node_ids, key=_node_bw)
-
-    # Build shortest-path reduction tree into eff_root; relay nodes fold in-flight!
-    # Map (u -> v) tree hops and accumulate causal deps per node
-    tree_parent: dict[int, tuple[int, tuple[InterconnectLink, ...]]] = {}
-    hop_depth: dict[int, int] = {eff_root: 0}
-    for nid in node_ids:
-        if nid == eff_root:
-            continue
-        path = fabric.shortest_node_path(nid, eff_root, payload_bytes=num_rows * row_elems * 2)
-        hop_depth[nid] = len(path)
-        first_hop = path[0]
-        # Collect ALL parallel rails along this first hop (e.g. tb0_40g + eth_10g on ws-1 <-> ws-2!)
-        rails = tuple(
-            lk for lk in fabric.links
-            if not lk.is_intra_node and lk.src_node == first_hop.src_node and lk.dst_node == first_hop.dst_node
-        )
-        tree_parent[nid] = (first_hop.dst_node, rails or (first_hop,))
-
-    # Emit bottom-up (deepest leaves first -> relay folds before forwarding!)
-    node_ready_deps: dict[int, list[str]] = {nid: list(intra_done_by_node[nid]) for nid in node_ids}
-    inter_reduce_edges: list[str] = []
-    ordered_senders = sorted((n for n in node_ids if n != eff_root), key=lambda n: -hop_depth.get(n, 1))
-    for step_idx, src_n in enumerate(ordered_senders):
-        dst_n, rails = tree_parent[src_n]
-        tot_bw = sum(r.effective_bw_gbs() for r in rails)
-        is_relay = any(p_dst == src_n for p_dst, _ in tree_parent.values())
-        tier_val = 1 + (max(hop_depth.values()) - hop_depth[src_n])
-        # For ALG_C2_INTERVAL or single-rail, keep contiguous; for C0/C1 multi-rail, stripe rows proportionally to rail BW!
-        use_rails = (rails[0],) if (len(rails) == 1 or alg_class == ALG_C2_INTERVAL or num_rows < len(rails)) else rails
-        rem_rows = num_rows
-        for ri, r_lk in enumerate(use_rails):
-            if ri + 1 == len(use_rails):
-                r_rows = rem_rows
-            else:
-                r_rows = max(1, int(round(num_rows * (r_lk.effective_bw_gbs() / max(1e-6, tot_bw)))))
-                r_rows = min(r_rows, rem_rows - (len(use_rails) - ri - 1))
-            rem_rows -= r_rows
-            if r_rows <= 0:
-                continue
-            eid = f"{collective_id}_t{tier_val}_n{src_n}_to_n{dst_n}_r{ri}"
-            codec = _select_edge_codec(
-                r_lk, r_rows, row_elems, is_relay_or_bottleneck=(is_relay or r_lk.effective_bw_gbs() <= 12.0)
-            )
-            edges.append(
-                TileTransferEdge(
-                    edge_id=eid,
-                    src=leaders[src_n],
-                    dst=leaders[dst_n],
-                    num_rows=r_rows,
-                    row_elems=row_elems,
-                    wire_codec=codec,
-                    monoid_kind=monoid_kind,
-                    alg_class=alg_class,
-                    aux_bytes_per_row=aux_bytes_per_row,
-                    compute_overlap_us=compute_overlap_us if step_idx == 0 else 0.0,
-                    transfer_mechanism=r_lk.preferred_mechanism,
-                    sync_domain=r_lk.sync_domain,
-                    link_id=r_lk.link_id,
-                    tier=tier_val,
-                    depends_on=tuple(node_ready_deps[src_n]),
-                    hop_parent_id=collective_id,
-                )
-            )
-            node_ready_deps[dst_n].append(eid)
-            inter_reduce_edges.append(eid)
-
-    # --- Tier 2+: Broadcast reduced result back down spanning tree & intra-node ---
-    if broadcast_result:
-        bcast_tier_base = (max((e.tier for e in edges), default=1)) + 1
-        bcast_ready: dict[int, list[str]] = {eff_root: list(node_ready_deps[eff_root])}
-        for dst_n in sorted((n for n in node_ids if n != eff_root), key=lambda n: hop_depth.get(n, 1)):
-            parent_n, _ = tree_parent[dst_n]
-            rev_rails = tuple(
-                lk for lk in fabric.links
-                if not lk.is_intra_node and lk.src_node == parent_n and lk.dst_node == dst_n
-            )
-            if not rev_rails:
-                rev_rails = (fabric.shortest_node_path(parent_n, dst_n, num_rows * row_elems * 2)[0],)
-            tot_bw = sum(r.effective_bw_gbs() for r in rev_rails)
-            use_rails = (rev_rails[0],) if (len(rev_rails) == 1 or num_rows < len(rev_rails)) else rev_rails
-            rem_rows = num_rows
-            b_ids: list[str] = []
-            for ri, r_lk in enumerate(use_rails):
-                r_rows = rem_rows if ri + 1 == len(use_rails) else max(1, int(round(num_rows * (r_lk.effective_bw_gbs() / max(1e-6, tot_bw)))))
-                r_rows = min(r_rows, rem_rows)
-                rem_rows -= r_rows
-                if r_rows <= 0:
-                    continue
-                eid = f"{collective_id}_bcast_n{parent_n}_to_n{dst_n}_r{ri}"
-                edges.append(
-                    TileTransferEdge(
-                        edge_id=eid,
-                        src=leaders[parent_n],
-                        dst=leaders[dst_n],
-                        num_rows=r_rows,
-                        row_elems=row_elems,
-                        wire_codec=_select_edge_codec(r_lk, r_rows, row_elems, is_relay_or_bottleneck=(r_lk.effective_bw_gbs() <= 12.0)),
-                        monoid_kind="overwrite",
-                        alg_class=ALG_C0_COMM,
-                        aux_bytes_per_row=aux_bytes_per_row,
-                        transfer_mechanism=r_lk.preferred_mechanism,
-                        sync_domain=r_lk.sync_domain,
-                        link_id=r_lk.link_id,
-                        tier=bcast_tier_base + hop_depth[dst_n] - 1,
-                        depends_on=tuple(bcast_ready.get(parent_n, inter_reduce_edges)),
-                        hop_parent_id=collective_id,
-                    )
-                )
-                b_ids.append(eid)
-            bcast_ready[dst_n] = b_ids
-
-        # Intra-node broadcast from each node's leader to its local peers
-        intra_bcast_tier = (max((e.tier for e in edges), default=bcast_tier_base)) + 1
+    def _emit_intra_bcast(bcast_ready: dict[int, list[str]], base_tier: int) -> None:
         for nid in node_ids:
             leader = leaders[nid]
             for peer in by_node[nid][1:]:
@@ -1407,11 +1385,339 @@ def pass_decompose_hierarchical_collective(
                         transfer_mechanism=lk.preferred_mechanism,
                         sync_domain=lk.sync_domain,
                         link_id=lk.link_id,
-                        tier=intra_bcast_tier,
+                        tier=base_tier,
                         depends_on=tuple(bcast_ready.get(nid, ())),
                         hop_parent_id=collective_id,
                     )
                 )
+
+    if len(node_ids) == 1:
+        if broadcast_result:
+            _emit_intra_bcast(intra_done_by_node, 2)
+        return tuple(edges)
+
+    def _emit_multihop_chain(
+        prefix: str,
+        path: tuple[InterconnectLink, ...],
+        r_rows: int,
+        r_off: int,
+        *,
+        final_monoid: str,
+        final_alg: int,
+        tier_base: int,
+        init_depends_on: tuple[str, ...],
+        overlap_us: float = 0.0,
+        stream_chunks: int = 0,
+    ) -> str:
+        """Emit EVERY hop of a (possibly relay-switched) path with cut-through per-chunk streaming."""
+        n_hops = len(path)
+        eff_chunks = stream_chunks
+        if eff_chunks <= 0 and n_hops > 1 and r_rows >= 4:
+            eff_chunks = min(8, max(2, r_rows // 16))
+        prev_eid = ""
+        for hi, lk in enumerate(path):
+            is_last = (hi + 1 == n_hops)
+            eid = f"{prefix}_h{hi}_n{lk.src_node}_to_n{lk.dst_node}"
+            is_relay_hop = (not is_last) or (lk.src_node not in leaders) or (lk.dst_node not in leaders)
+            codec = _select_edge_codec(
+                lk, r_rows, row_elems, is_relay_or_bottleneck=(is_relay_hop or lk.effective_bw_gbs() <= 12.0)
+            )
+            edges.append(
+                TileTransferEdge(
+                    edge_id=eid,
+                    src=_place(lk.src_node),
+                    dst=_place(lk.dst_node),
+                    num_rows=r_rows,
+                    row_elems=row_elems,
+                    wire_codec=codec,
+                    monoid_kind=final_monoid if is_last else "overwrite",
+                    alg_class=final_alg if is_last else ALG_C0_COMM,
+                    aux_bytes_per_row=aux_bytes_per_row,
+                    compute_overlap_us=overlap_us if hi == 0 else 0.0,
+                    preferred_chunks=eff_chunks,
+                    transfer_mechanism=lk.preferred_mechanism,
+                    sync_domain=lk.sync_domain,
+                    link_id=lk.link_id,
+                    tier=tier_base + hi,
+                    depends_on=init_depends_on if hi == 0 else (),
+                    stream_depends_on=(prev_eid,) if hi > 0 else (),
+                    row_offset=r_off,
+                    hop_parent_id=collective_id,
+                )
+            )
+            prev_eid = eid
+        return prev_eid
+
+    def _waterfill_rows_by_lat_bw(
+        paths_bw: Sequence[tuple[tuple[InterconnectLink, ...], float]],
+        total_rows: int,
+    ) -> list[tuple[tuple[InterconnectLink, ...], int, int]]:
+        """Exact KKT minimax water-filling over heterogeneous multi-hop paths (latency + bandwidth).
+
+        Minimizes ``max_p (alpha_p + w_p / B_p)`` subject to ``sum_p w_p = W, w_p >= 0``.
+        Slow multi-hop relay paths automatically receive 0 rows when ``T* <= alpha_p`` and
+        smoothly carry optimal load as payload ``W`` grows past ``alpha_p``.
+        """
+        if not paths_bw or total_rows <= 0:
+            return []
+        scored: list[tuple[float, float, tuple[InterconnectLink, ...]]] = []
+        for pth, bw_gbs in paths_bw:
+            alpha_us = sum(float(lk.latency_us) for lk in pth)
+            is_relay = len(pth) > 1 or any(lk.src_node not in leaders or lk.dst_node not in leaders for lk in pth)
+            codec = _select_edge_codec(pth[0], max(1, total_rows // max(1, len(paths_bw))), row_elems, is_relay_or_bottleneck=is_relay)
+            b_per_row = max(1.0, row_elems * codec.bytes_per_elem + aux_bytes_per_row)
+            rows_per_us = max(1e-6, (bw_gbs * 1e3) / b_per_row)
+            scored.append((alpha_us, rows_per_us, pth))
+        scored.sort(key=lambda item: (item[0], -item[1]))
+
+        best_m = 0
+        best_T = float("inf")
+        sum_b = 0.0
+        sum_ab = 0.0
+        for m, (alpha_m, b_m, _pth) in enumerate(scored):
+            sum_b += b_m
+            sum_ab += alpha_m * b_m
+            T_m = (float(total_rows) + sum_ab) / sum_b
+            if T_m > alpha_m and T_m < best_T:
+                best_T = T_m
+                best_m = m
+
+        active = scored[: best_m + 1]
+        weights = [max(0.0, b_i * (best_T - alpha_i)) for alpha_i, b_i, _ in active]
+        nz = [(pth, w) for (_, _, pth), w in zip(active, weights) if w > 1e-6]
+        if not nz:
+            return [(scored[0][2], total_rows, 0)]
+        nz = nz[: max(1, min(len(nz), total_rows))]
+        tot_w = sum(w for _, w in nz)
+        out: list[tuple[tuple[InterconnectLink, ...], int, int]] = []
+        rem = total_rows
+        off = 0
+        for i, (pth, w) in enumerate(nz):
+            if i + 1 == len(nz):
+                cnt = rem
+            else:
+                cnt = max(1, int(round(total_rows * (w / max(1e-9, tot_w)))))
+                cnt = min(cnt, rem - (len(nz) - i - 1))
+            if cnt > 0:
+                out.append((pth, cnt, off))
+                rem -= cnt
+                off += cnt
+        return out
+
+    # --- Fast Exact Multi-Path Max-Flow Decomposition for C0/C1 ---
+    # Case A: 2-node collective (TP2) -> full-duplex water-filled max-flow (ALL cables + switch relays!)
+    if len(node_ids) == 2 and alg_class != ALG_C2_INTERVAL:
+        n0, n1 = node_ids[0], node_ids[1]
+        p01 = fabric.max_flow_paths((n0,), (n1,))
+        p10 = fabric.max_flow_paths((n1,), (n0,))
+        if p01 and p10:
+            done_n0: list[str] = list(intra_done_by_node[n0])
+            done_n1: list[str] = list(intra_done_by_node[n1])
+            if broadcast_result:
+                # Full-duplex symmetric exchange: n0->n1 AND n1->n0 concurrently across water-filled paths!
+                for pi, (pth, cnt, off) in enumerate(_waterfill_rows_by_lat_bw(p01, num_rows)):
+                    last_e = _emit_multihop_chain(
+                        f"{collective_id}_tp2_f01_p{pi}", pth, cnt, off,
+                        final_monoid=monoid_kind, final_alg=alg_class, tier_base=1,
+                        init_depends_on=tuple(intra_done_by_node[n0]), overlap_us=compute_overlap_us,
+                    )
+                    done_n1.append(last_e)
+                for pi, (pth, cnt, off) in enumerate(_waterfill_rows_by_lat_bw(p10, num_rows)):
+                    last_e = _emit_multihop_chain(
+                        f"{collective_id}_tp2_f10_p{pi}", pth, cnt, off,
+                        final_monoid=monoid_kind, final_alg=alg_class, tier_base=1,
+                        init_depends_on=tuple(intra_done_by_node[n1]), overlap_us=compute_overlap_us,
+                    )
+                    done_n0.append(last_e)
+                _emit_intra_bcast({n0: done_n0, n1: done_n1}, max((e.tier for e in edges), default=1) + 1)
+            else:
+                eff_r = root_node if (root_node in (n0, n1)) else n1
+                src_n = n0 if eff_r == n1 else n1
+                pths = p01 if eff_r == n1 else p10
+                for pi, (pth, cnt, off) in enumerate(_waterfill_rows_by_lat_bw(pths, num_rows)):
+                    _emit_multihop_chain(
+                        f"{collective_id}_tp2_red_p{pi}", pth, cnt, off,
+                        final_monoid=monoid_kind, final_alg=alg_class, tier_base=1,
+                        init_depends_on=tuple(intra_done_by_node[src_n]), overlap_us=compute_overlap_us,
+                    )
+            return tuple(edges)
+
+    # Case B: Even N == 4 participants (e.g. TP4 on 4x M5 Ultra + M4 Pro switch) ->
+    # 2-level weighted hierarchical: tight-pair RS -> endpoint-matched max-flow cut exchange -> tight-pair AG.
+    if len(node_ids) == 4 and alg_class != ALG_C2_INTERVAL and broadcast_result and num_rows >= 4:
+        def _pair_bw(u: int, v: int) -> float:
+            return sum(
+                lk.effective_bw_gbs()
+                for lk in fabric.links
+                if not lk.is_intra_node and lk.src_node == u and lk.dst_node == v
+            )
+
+        best_split = None
+        best_intra = -1.0
+        a0 = node_ids[0]
+        for idx_p in range(1, 4):
+            b0 = node_ids[idx_p]
+            rem = [n for n in node_ids if n not in (a0, b0)]
+            score = min(_pair_bw(a0, b0), _pair_bw(rem[0], rem[1])) * 100.0 + (_pair_bw(a0, b0) + _pair_bw(rem[0], rem[1]))
+            if score > best_intra:
+                best_intra = score
+                best_split = ((a0, b0), (rem[0], rem[1]))
+        assert best_split is not None
+        (s0a, s0b), (s1a, s1b) = best_split
+        s0_set, s1_set = (s0a, s0b), (s1a, s1b)
+        cut_01 = fabric.max_flow_paths(s0_set, s1_set)
+        if cut_01 and _pair_bw(s0a, s0b) > 0.0 and _pair_bw(s1a, s1b) > 0.0:
+            slices_01 = _waterfill_rows_by_lat_bw(cut_01, num_rows)
+            used_rev_links: set[str] = set()
+
+            def _reverse_path(pth: tuple[InterconnectLink, ...]) -> tuple[InterconnectLink, ...]:
+                rev_hops: list[InterconnectLink] = []
+                for lk in reversed(pth):
+                    cands = [
+                        rlk for rlk in fabric.links
+                        if not rlk.is_intra_node and rlk.src_node == lk.dst_node and rlk.dst_node == lk.src_node
+                        and rlk.link_id not in used_rev_links
+                    ]
+                    if not cands:
+                        cands = [
+                            rlk for rlk in fabric.links
+                            if not rlk.is_intra_node and rlk.src_node == lk.dst_node and rlk.dst_node == lk.src_node
+                        ]
+                    if not cands:
+                        return fabric.shortest_node_path(pth[-1].dst_node, pth[0].src_node, payload_bytes=num_rows * row_elems * 2)
+                    cands.sort(key=lambda rlk: (-rlk.effective_bw_gbs(), rlk.latency_us))
+                    chosen = cands[0]
+                    used_rev_links.add(chosen.link_id)
+                    rev_hops.append(chosen)
+                return tuple(rev_hops)
+
+            paired_slices = [(pth, _reverse_path(pth), cnt, off) for pth, cnt, off in slices_01]
+
+            # Stage 1: Intra-pair weighted Reduce-Scatter onto exact matched endpoints (u in S0, v in S1)!
+            s1_ready: dict[tuple[int, int, int], list[str]] = {}
+            s0_by_node: dict[int, list[tuple[int, int]]] = {s0a: [], s0b: []}
+            s1_by_node: dict[int, list[tuple[int, int]]] = {s1a: [], s1b: []}
+            for p_fwd, _p_rev, cnt, off in paired_slices:
+                s0_by_node[p_fwd[0].src_node].append((cnt, off))
+                s1_by_node[p_fwd[-1].dst_node].append((cnt, off))
+
+            for pair_idx, (u, v, by_end) in enumerate(((s0a, s0b, s0_by_node), (s1a, s1b, s1_by_node))):
+                p_vu = fabric.max_flow_paths((v,), (u,), max_hops=1)
+                p_uv = fabric.max_flow_paths((u,), (v,), max_hops=1)
+                for si, (cnt, off) in enumerate(by_end[u]):
+                    deps: list[str] = list(intra_done_by_node[u])
+                    for ri, (pth, rcnt, roff) in enumerate(_waterfill_rows_by_lat_bw(p_vu, cnt)):
+                        deps.append(
+                            _emit_multihop_chain(
+                                f"{collective_id}_s1_p{pair_idx}_v{v}_to_u{u}_s{si}_r{ri}",
+                                pth, rcnt, off + roff,
+                                final_monoid=monoid_kind, final_alg=alg_class, tier_base=1,
+                                init_depends_on=tuple(intra_done_by_node[v]), overlap_us=compute_overlap_us,
+                            )
+                        )
+                    s1_ready[(u, off, cnt)] = deps
+                for si, (cnt, off) in enumerate(by_end[v]):
+                    deps = list(intra_done_by_node[v])
+                    for ri, (pth, rcnt, roff) in enumerate(_waterfill_rows_by_lat_bw(p_uv, cnt)):
+                        deps.append(
+                            _emit_multihop_chain(
+                                f"{collective_id}_s1_p{pair_idx}_u{u}_to_v{v}_s{si}_r{ri}",
+                                pth, rcnt, off + roff,
+                                final_monoid=monoid_kind, final_alg=alg_class, tier_base=1,
+                                init_depends_on=tuple(intra_done_by_node[u]), overlap_us=compute_overlap_us,
+                            )
+                        )
+                    s1_ready[(v, off, cnt)] = deps
+
+            # Stage 2: Full-duplex endpoint-matched cut exchange across ALL direct + M4P switch paths!
+            s2_tier = max((e.tier for e in edges), default=1) + 1
+            s2_done_by_node_slice: dict[int, list[tuple[int, int, str]]] = {n: [] for n in node_ids}
+            for pi, (p_fwd, p_rev, cnt, off) in enumerate(paired_slices):
+                u_n = p_fwd[0].src_node
+                v_n = p_fwd[-1].dst_node
+                e_fwd = _emit_multihop_chain(
+                    f"{collective_id}_s2_c01_p{pi}",
+                    p_fwd, cnt, off,
+                    final_monoid=monoid_kind, final_alg=alg_class, tier_base=s2_tier,
+                    init_depends_on=tuple(s1_ready.get((u_n, off, cnt), intra_done_by_node[u_n])),
+                )
+                s2_done_by_node_slice[v_n].append((cnt, off, e_fwd))
+                e_rev = _emit_multihop_chain(
+                    f"{collective_id}_s2_c10_p{pi}",
+                    p_rev, cnt, off,
+                    final_monoid=monoid_kind, final_alg=alg_class, tier_base=s2_tier,
+                    init_depends_on=tuple(s1_ready.get((v_n, off, cnt), intra_done_by_node[v_n])),
+                )
+                s2_done_by_node_slice[u_n].append((cnt, off, e_rev))
+
+            # Stage 3: Intra-pair AllGather of completed cut slices back across the 4c/3c trunks!
+            s3_tier = max((e.tier for e in edges), default=s2_tier) + 1
+            bcast_ready: dict[int, list[str]] = {n: [] for n in node_ids}
+            for pair_idx, (u, v) in enumerate(((s0a, s0b), (s1a, s1b))):
+                p_uv = fabric.max_flow_paths((u,), (v,), max_hops=1)
+                p_vu = fabric.max_flow_paths((v,), (u,), max_hops=1)
+                for si, (cnt, off, dep_e) in enumerate(s2_done_by_node_slice[u]):
+                    bcast_ready[u].append(dep_e)
+                    for ri, (pth, rcnt, roff) in enumerate(_waterfill_rows_by_lat_bw(p_uv, cnt)):
+                        bcast_ready[v].append(
+                            _emit_multihop_chain(
+                                f"{collective_id}_s3_p{pair_idx}_u{u}_to_v{v}_s{si}_r{ri}",
+                                pth, rcnt, off + roff,
+                                final_monoid="overwrite", final_alg=ALG_C0_COMM, tier_base=s3_tier,
+                                init_depends_on=(dep_e,),
+                            )
+                        )
+                for si, (cnt, off, dep_e) in enumerate(s2_done_by_node_slice[v]):
+                    bcast_ready[v].append(dep_e)
+                    for ri, (pth, rcnt, roff) in enumerate(_waterfill_rows_by_lat_bw(p_vu, cnt)):
+                        bcast_ready[u].append(
+                            _emit_multihop_chain(
+                                f"{collective_id}_s3_p{pair_idx}_v{v}_to_u{u}_s{si}_r{ri}",
+                                pth, rcnt, off + roff,
+                                final_monoid="overwrite", final_alg=ALG_C0_COMM, tier_base=s3_tier,
+                                init_depends_on=(dep_e,),
+                            )
+                        )
+            _emit_intra_bcast(bcast_ready, max((e.tier for e in edges), default=s3_tier) + 1)
+            return tuple(edges)
+
+    # --- General N-node Multi-Hop Fallback (preserves ALG_C2_INTERVAL & handles arbitrary relay nodes!) ---
+    def _node_bw(nid: int) -> float:
+        return sum(lk.effective_bw_gbs() for lk in fabric.links if not lk.is_intra_node and (lk.src_node == nid or lk.dst_node == nid))
+
+    eff_root = root_node if (root_node is not None and root_node in by_node) else max(node_ids, key=_node_bw)
+    paths_to_root: dict[int, tuple[InterconnectLink, ...]] = {}
+    for nid in node_ids:
+        if nid != eff_root:
+            paths_to_root[nid] = fabric.shortest_node_path(nid, eff_root, payload_bytes=num_rows * row_elems * 2)
+
+    node_ready_deps: dict[int, list[str]] = {nid: list(intra_done_by_node[nid]) for nid in node_ids}
+    ordered_senders = sorted((n for n in node_ids if n != eff_root), key=lambda n: -len(paths_to_root[n]))
+    for step_idx, src_n in enumerate(ordered_senders):
+        pth = paths_to_root[src_n]
+        # Emit ALL hops along the path (routing cleanly through any non-participant switch node!)
+        last_e = _emit_multihop_chain(
+            f"{collective_id}_tree_n{src_n}_to_r{eff_root}",
+            pth, num_rows, 0,
+            final_monoid=monoid_kind, final_alg=alg_class, tier_base=1,
+            init_depends_on=tuple(node_ready_deps[src_n]),
+            overlap_us=compute_overlap_us if step_idx == 0 else 0.0,
+        )
+        node_ready_deps[eff_root].append(last_e)
+
+    if broadcast_result:
+        bcast_tier_base = max((e.tier for e in edges), default=1) + 1
+        bcast_ready = {eff_root: list(node_ready_deps[eff_root])}
+        for dst_n in sorted((n for n in node_ids if n != eff_root), key=lambda n: len(paths_to_root[n])):
+            rev_pth = fabric.shortest_node_path(eff_root, dst_n, payload_bytes=num_rows * row_elems * 2)
+            last_e = _emit_multihop_chain(
+                f"{collective_id}_bcast_r{eff_root}_to_n{dst_n}",
+                rev_pth, num_rows, 0,
+                final_monoid="overwrite", final_alg=ALG_C0_COMM, tier_base=bcast_tier_base,
+                init_depends_on=tuple(bcast_ready[eff_root]),
+            )
+            bcast_ready[dst_n] = [last_e]
+        _emit_intra_bcast(bcast_ready, max((e.tier for e in edges), default=bcast_tier_base) + 1)
 
     return tuple(edges)
 
@@ -1500,6 +1806,7 @@ def verify_fabric_tile_schedule(schedule: FabricTileTransferSchedule) -> None:
     c2_intervals: dict[str, list[tuple[int, int]]] = {}
     edge_remaining_chunks: dict[str, int] = dict(schedule.chunk_counts)
     completed_edges: set[str] = set()
+    completed_chunks: set[tuple[str, int]] = set()
 
     for op in schedule.ops:
         tok = op.token
@@ -1508,7 +1815,13 @@ def verify_fabric_tile_schedule(schedule: FabricTileTransferSchedule) -> None:
             for dep in op.edge.depends_on:
                 if dep not in completed_edges:
                     raise LinearTypestateError(
-                        f"Causal hazard: publishing {op.edge.edge_id!r} before dependency {dep!r} finished awaiting"
+                        f"Causal hazard: publishing {op.edge.edge_id!r} before barrier dependency {dep!r} finished awaiting"
+                    )
+            for sdep in op.edge.stream_depends_on:
+                if (sdep, tok.chunk_id) not in completed_chunks:
+                    raise LinearTypestateError(
+                        f"Cut-through stream hazard: publishing {op.edge.edge_id!r} chunk {tok.chunk_id} "
+                        f"before upstream {sdep!r} chunk {tok.chunk_id} finished awaiting"
                     )
             if tok.token_id in in_flight or tok.token_id in consumed:
                 raise LinearTypestateError(f"Duplicate tile_publish token: {tok.token_id!r}")
@@ -1523,6 +1836,7 @@ def verify_fabric_tile_schedule(schedule: FabricTileTransferSchedule) -> None:
             del in_flight[tok.token_id]
             in_flight_per_vc[vc_key].discard(tok.slot_id)
             consumed.add(tok.token_id)
+            completed_chunks.add((tok.edge_id, tok.chunk_id))
             if tok.alg_class == ALG_C2_INTERVAL:
                 c2_intervals.setdefault(tok.edge_id, []).append((tok.row_lo, tok.row_hi))
             rem = edge_remaining_chunks.get(tok.edge_id, 1) - 1
@@ -1568,12 +1882,34 @@ def pass_schedule_fabric_tile_transfers(
     edge_tokens: dict[str, tuple[TileTransferEdge, VirtualChannel, list[TileTransferToken]]] = {}
     edge_cost_us: dict[str, float] = {}
 
+    # Align chunk counts along every cut-through stream_depends_on chain so chunk c feeds chunk c!
+    by_eid = {e.edge_id: e for e in remote_edges}
+    resolved_chunks: dict[str, int] = {}
     for edge in remote_edges:
         lk = fabric.link_by_id(edge.link_id) if edge.link_id else fabric.fastest_link(edge.src, edge.dst)
         if lk is None:
             path = fabric.shortest_node_path(edge.src.node_id, edge.dst.node_id, edge.wire_bytes)
             lk = path[0]
         edge_link[edge.edge_id] = lk
+        nc, exposed_us = solve_joint_wave_chunk_count(
+            edge, lk, ring_slots=max(1, int(ring_slots)), staging_vram_cap_bytes=staging_vram_cap_bytes
+        )
+        resolved_chunks[edge.edge_id] = nc
+        edge_cost_us[edge.edge_id] = exposed_us
+
+    # Propagate upstream chunk count along cut-through chains
+    changed = True
+    while changed:
+        changed = False
+        for edge in remote_edges:
+            for sdep in edge.stream_depends_on:
+                if sdep in resolved_chunks and resolved_chunks[edge.edge_id] != resolved_chunks[sdep]:
+                    resolved_chunks[edge.edge_id] = min(edge.num_rows, resolved_chunks[sdep])
+                    resolved_chunks[sdep] = resolved_chunks[edge.edge_id]
+                    changed = True
+
+    for edge in remote_edges:
+        lk = edge_link[edge.edge_id]
         vc_id = vc_next_per_link.get(lk.link_id, 0)
         if vc_id >= lk.num_virtual_channels:
             raise LinearTypestateError(
@@ -1583,10 +1919,7 @@ def pass_schedule_fabric_tile_transfers(
         vc = VirtualChannel(lk.link_id, vc_id, max(1, int(ring_slots)))
         vc_assignments.append((edge.edge_id, vc))
 
-        n_chunks, exposed_us = solve_joint_wave_chunk_count(
-            edge, lk, ring_slots=vc.ring_slots, staging_vram_cap_bytes=staging_vram_cap_bytes
-        )
-        edge_cost_us[edge.edge_id] = exposed_us
+        n_chunks = max(1, resolved_chunks[edge.edge_id])
         span = max(1, math.ceil(edge.num_rows / n_chunks))
         toks: list[TileTransferToken] = []
         for c in range(n_chunks):
@@ -1603,8 +1936,8 @@ def pass_schedule_fabric_tile_transfers(
                     vc=vc,
                     chunk_id=c,
                     slot_id=c % vc.ring_slots,
-                    row_lo=lo,
-                    row_hi=hi,
+                    row_lo=edge.row_offset + lo,
+                    row_hi=edge.row_offset + hi,
                     wire_bytes=c_bytes,
                     alg_class=int(edge.alg_class),
                     monoid_kind=edge.monoid_kind,
@@ -1613,53 +1946,87 @@ def pass_schedule_fabric_tile_transfers(
         chunk_counts.append((edge.edge_id, len(toks)))
         edge_tokens[edge.edge_id] = (edge, vc, toks)
 
-    # Topological wave scheduling by causal tier (within each wave, interleave across VCs & disjoint links!)
-    remaining = {e.edge_id: e for e in remote_edges}
-    completed: set[str] = set()
+    # Cut-through chunk-granular topological scheduler:
+    # A (edge, chunk) is ready as soon as all edge.depends_on edges are complete AND all
+    # edge.stream_depends_on upstream (dep, chunk) pairs have awaited!
+    total_chunks_by_edge = {eid: len(toks) for eid, (_, _, toks) in edge_tokens.items()}
+    next_pub_chunk: dict[str, int] = {e.edge_id: 0 for e in remote_edges}
+    pending_by_edge: dict[str, list[tuple[TileTransferEdge, TileTransferToken]]] = {e.edge_id: [] for e in remote_edges}
+    completed_chunks: set[tuple[str, int]] = set()
+    completed_edges: set[str] = set()
     ops: list[TileTransferOp] = []
     link_clock_us: dict[str, float] = {}
+    chunk_finish_us: dict[tuple[str, int], float] = {}
     edge_finish_us: dict[str, float] = {}
 
-    while remaining:
-        ready_ids = sorted(
-            (eid for eid, e in remaining.items() if all(d in completed for d in e.depends_on)),
-            key=lambda eid: (remaining[eid].tier, eid),
-        )
-        if not ready_ids:
-            raise LinearTypestateError(f"Cycle in TileTransferEdge dependencies: {sorted(remaining.keys())}")
+    def _chunk_wire_us(edge: TileTransferEdge, tok: TileTransferToken, lk: InterconnectLink) -> float:
+        bw_b_per_us = max(1e-3, lk.effective_bw_gbs(edge.transfer_mechanism) * 1e3)
+        return tok.wire_bytes / bw_b_per_us
 
-        # Interleave chunks across all currently-ready edges (parallel across disjoint links & VCs!)
-        wave_entries = [edge_tokens[eid] for eid in ready_ids]
-        max_c = max((len(t) for _, _, t in wave_entries), default=0)
-        pending: list[list[tuple[TileTransferEdge, TileTransferToken]]] = [[] for _ in wave_entries]
-        for c in range(max_c):
-            for i, (edge, vc, toks) in enumerate(wave_entries):
-                if c < len(toks):
-                    if len(pending[i]) >= vc.ring_slots:
-                        old_e, old_t = pending[i].pop(0)
-                        ops.append(TileTransferOp("tile_await_fold", old_t, old_e))
-                    ops.append(TileTransferOp("tile_publish", toks[c], edge))
-                    pending[i].append((edge, toks[c]))
-        while any(pending):
-            for i in range(len(wave_entries)):
-                if pending[i]:
-                    old_e, old_t = pending[i].pop(0)
-                    ops.append(TileTransferOp("tile_await_fold", old_t, old_e))
+    total_ops_target = sum(total_chunks_by_edge.values())
+    done_chunks_total = 0
+    ordered_eids = sorted(by_eid.keys(), key=lambda eid: (by_eid[eid].tier, eid))
 
-        # Advance per-link clocks respecting causal predecessor finish times
-        for eid in ready_ids:
-            e = remaining.pop(eid)
+    while done_chunks_total < total_ops_target:
+        progressed = False
+        # 1. Publish every ready chunk across all disjoint links & cut-through pipelines
+        for eid in ordered_eids:
+            c = next_pub_chunk[eid]
+            edge, vc, toks = edge_tokens[eid]
+            if c >= len(toks):
+                continue
+            if not all(d in completed_edges for d in edge.depends_on):
+                continue
+            if not all((sd, c) in completed_chunks for sd in edge.stream_depends_on):
+                continue
+            if len(pending_by_edge[eid]) >= vc.ring_slots:
+                old_e, old_t = pending_by_edge[eid].pop(0)
+                ops.append(TileTransferOp("tile_await_fold", old_t, old_e))
+                completed_chunks.add((eid, old_t.chunk_id))
+                done_chunks_total += 1
+                if all((eid, k) in completed_chunks for k in range(len(toks))):
+                    completed_edges.add(eid)
+            tok = toks[c]
             lk = edge_link[eid]
-            dep_ready = max((edge_finish_us.get(d, 0.0) for d in e.depends_on), default=0.0)
-            start_t = max(dep_ready, link_clock_us.get(lk.link_id, 0.0))
-            dur = edge_cost_us[eid]
-            fin = start_t + dur
-            link_clock_us[lk.link_id] = fin
-            edge_finish_us[eid] = fin
-            completed.add(eid)
+            dep_t = max((edge_finish_us.get(d, 0.0) for d in edge.depends_on), default=0.0)
+            sdep_t = max((chunk_finish_us.get((sd, c), 0.0) for sd in edge.stream_depends_on), default=0.0)
+            # First chunk pays hop latency; subsequent chunks stream back-to-back on the link!
+            lat_add = lk.latency_us if c == 0 else max(0.8, 0.15 * lk.latency_us)
+            start_t = max(dep_t, sdep_t, link_clock_us.get(lk.link_id, 0.0))
+            wire_t = _chunk_wire_us(edge, tok, lk)
+            fin_t = start_t + lat_add + wire_t
+            link_clock_us[lk.link_id] = start_t + wire_t + (0.0 if c == 0 else max(0.8, 0.15 * lk.latency_us))
+            chunk_finish_us[(eid, c)] = fin_t
+            edge_finish_us[eid] = max(edge_finish_us.get(eid, 0.0), fin_t)
+            ops.append(TileTransferOp("tile_publish", tok, edge))
+            pending_by_edge[eid].append((edge, tok))
+            next_pub_chunk[eid] = c + 1
+            progressed = True
 
-    makespan = max(edge_finish_us.values(), default=0.0)
-    raw_makespan = max(link_clock_us.values(), default=0.0)
+        # 2. Drain oldest in-flight chunk from edges that unblock downstream cut-through hops (or when stalled)
+        if not progressed or any(pending_by_edge[eid] for eid in ordered_eids):
+            drained = False
+            for eid in ordered_eids:
+                if pending_by_edge[eid]:
+                    old_e, old_t = pending_by_edge[eid].pop(0)
+                    ops.append(TileTransferOp("tile_await_fold", old_t, old_e))
+                    completed_chunks.add((eid, old_t.chunk_id))
+                    done_chunks_total += 1
+                    if all((eid, k) in completed_chunks for k in range(total_chunks_by_edge[eid])):
+                        completed_edges.add(eid)
+                    drained = True
+            if not progressed and not drained:
+                raise LinearTypestateError(
+                    f"Cycle or deadlock in TileTransferEdge dependencies: "
+                    f"{[e for e in ordered_eids if e not in completed_edges]}"
+                )
+
+    raw_makespan = max(edge_finish_us.values(), default=0.0)
+    max_overlap = max((e.compute_overlap_us for e in remote_edges), default=0.0)
+    exposed_comm = max(
+        min((edge_link[e.edge_id].latency_us for e in remote_edges), default=0.0),
+        raw_makespan - max_overlap,
+    ) if max_overlap > 0.0 else raw_makespan
     sched = FabricTileTransferSchedule(
         fabric=fabric,
         vc_assignments=tuple(vc_assignments),
@@ -1667,7 +2034,7 @@ def pass_schedule_fabric_tile_transfers(
         ops=tuple(ops),
         per_link_busy_us=tuple(sorted((k, round(v, 3)) for k, v in link_clock_us.items())),
         est_makespan_us=round(raw_makespan, 3),
-        est_exposed_comm_us=round(makespan, 3),
+        est_exposed_comm_us=round(exposed_comm, 3),
         concurrent_collectives=len({e.hop_parent_id or e.edge_id for e in remote_edges}),
     )
     verify_fabric_tile_schedule(sched)
@@ -1855,6 +2222,7 @@ class TileMonoidProgram:
     selected_plan: ParetoTilePlan | None = None
     collective_spec: ClusterCollectiveSpec | None = None
     collective_schedule: tuple[CollectiveOp, ...] = ()
+    fabric_schedule: FabricTileTransferSchedule | None = None
     est_exposed_comm_us: float = 0.0
     arch_name: str = ""
     metadata: tuple[tuple[str, Any], ...] = ()
@@ -2507,7 +2875,8 @@ def _evaluate_candidate_plan(
         row_bytes_for_swz = max(32, int(math.ceil(dk * k_bpe)))
     elif exec_mode == "gemv":
         sram_bytes = max(256, num_subgroups * 64)
-        est_regs = min(cu.max_regs_per_thread, max(24, bm * 4 + 24))
+        # Model per-lane accumulators + activation/weight unpack registers accurately (Apple9 M=16 m_tile=8 spills)
+        est_regs = min(cu.max_regs_per_thread + 32, max(24, bm * 12 + 32))
         row_bytes_for_swz = 64
     else:
         a_bpe = _domain_avg_bpe(prog.inputs[0].domain)
@@ -2819,93 +3188,153 @@ def pass_schedule_async_collectives(
     prog: TileMonoidProgram,
     node: NodeArch,
     collective: ClusterCollectiveSpec | None = None,
+    fabric: InterconnectFabric | None = None,
+    participants: Sequence[Placement] | None = None,
 ) -> TileMonoidProgram:
-    """Pass 7 (Level-2 Hierarchy): Schedule & verify tile-pipelined async network collectives.
+    """Pass 7 (Level-2 Hierarchy): Schedule & verify tile-pipelined async collectives via ONE unified engine.
 
-    Unifies intra-SM TMA staging (L0), intra-node Split-K/KV (L1), and inter-node/GPU
-    async collectives (L2) under one linear typestate calculus over ALG_C0/C1/C2 + WireCodecSpec.
+    Delegates directly to ``pass_decompose_hierarchical_collective`` + ``pass_schedule_fabric_tile_transfers``
+    over ``InterconnectFabric`` (supporting asymmetric TB5 trunks, M4 Pro switch relays, and 2D PCIe5/socket rails),
+    storing the verified ``FabricTileTransferSchedule`` on ``prog.fabric_schedule`` and projecting
+    ``prog.collective_schedule`` mechanically from its linear ``TileTransferOp`` stream.
     """
     spec = collective or prog.collective_spec
     if spec is None or int(spec.world_size) <= 1:
-        return replace(prog, collective_spec=spec, collective_schedule=(), est_exposed_comm_us=0.0)
+        return replace(
+            prog,
+            collective_spec=spec,
+            collective_schedule=(),
+            fabric_schedule=None,
+            est_exposed_comm_us=0.0,
+        )
 
     alg_class = int(spec.alg_op.alg_class)
     if alg_class not in (ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL):
         raise LinearTypestateError(f"Unsupported collective algebraic class: {alg_class}")
 
-    # Compute total logical output elements transferred per rank under WireCodecSpec
-    if prog.kind == "streaming_softmax":
-        # ALG_C1_LIFTED: (O[B, Q, D_v] over wire_codec) + (m, l) FP32 stats [B, Q, 2]
-        out_elems = prog.batch * prog.m * prog.n
-        lifted_stat_bytes = prog.batch * prog.m * 8
-    else:
-        out_elems = prog.batch * prog.m * prog.n
-        lifted_stat_bytes = 0
-
-    total_wire_bytes = int(math.ceil(out_elems * spec.wire_codec.bytes_per_elem)) + lifted_stat_bytes
+    ws = int(spec.world_size)
+    monoid_kind = (
+        "online_softmax"
+        if alg_class == ALG_C1_LIFTED
+        else ("affine_scan" if alg_class == ALG_C2_INTERVAL else "add")
+    )
+    aux_bpr = 8 if prog.kind == "streaming_softmax" else 0
     plan = prog.selected_plan
     compute_us = plan.est_us if plan is not None else 50.0
+    total_rows = max(1, int(prog.batch * prog.m))
+    row_elems = max(1, int(prog.n))
 
-    # Solve optimal tile-pipeline depth P so network publish overlaps compute tiles:
-    # Comm per tile = link_latency_us + (wire_bytes / P) / link_bw_gbs.
-    # For ALG_C2_INTERVAL, chunks are contiguous ordered intervals [lo, hi).
-    if spec.pipeline_tiles > 0:
-        n_tiles = max(1, int(spec.pipeline_tiles))
-    else:
-        max_tiles = max(1, min(8, math.ceil(prog.m / max(1, plan.bm if plan else 64))))
-        best_p, best_exp = 1, float("inf")
-        for p in (1, 2, 4, 8):
-            if p > max_tiles:
-                break
-            chunk_b = total_wire_bytes / p
-            comm_per_chunk_us = spec.link_latency_us + (chunk_b / max(1.0, spec.link_bw_gbs * 1e9)) * 1e6
-            comp_per_chunk_us = compute_us / p
-            # Steady-state exposed comm = last chunk comm + max(0, (p-1)*(comm - comp))
-            exposed = comm_per_chunk_us + max(0.0, (p - 1) * (comm_per_chunk_us - comp_per_chunk_us))
-            if exposed < best_exp:
-                best_exp = exposed
-                best_p = p
-        n_tiles = best_p
-
-    chunk_bytes = max(64, math.ceil(total_wire_bytes / n_tiles))
-    comm_per_chunk_us = spec.link_latency_us + (chunk_bytes / max(1.0, spec.link_bw_gbs * 1e9)) * 1e6
-    comp_per_chunk_us = compute_us / n_tiles
-    exposed_comm_us = round(
-        comm_per_chunk_us + max(0.0, (n_tiles - 1) * (comm_per_chunk_us - comp_per_chunk_us)),
-        3,
-    )
-
-    # Build linear CollectiveStageToken ring: publish tiles 0..n_tiles-1 (overlapped with compute),
-    # await linearly in exact order (and exact contiguous intervals for ALG_C2_INTERVAL).
-    ops: list[CollectiveOp] = []
-    tokens: list[CollectiveStageToken] = []
-    span = max(1, math.ceil(prog.m / n_tiles))
-    for t in range(n_tiles):
-        lo = t * span
-        hi = min(prog.m, (t + 1) * span) if t + 1 < n_tiles else prog.m
-        tok = CollectiveStageToken(
-            token_id=f"{spec.group_name}_r{spec.rank}_t{t}",
-            group_name=spec.group_name,
-            tile_id=t,
-            slot_id=t & 1,  # double-buffered ping-pong P2P/RDMA slots
-            wire_codec=spec.wire_codec,
-            alg_class=alg_class,
-            red_op=int(spec.alg_op.op),
-            wire_bytes=chunk_bytes,
-            interval_lo=lo,
-            interval_hi=hi,
+    if fabric is None:
+        mech = (
+            TransferMechanism.POSTED_P2P_WRITE
+            if spec.transport == "pcie_p2p"
+            else TransferMechanism.TB5_MESH0_RDMA_WRITE
         )
-        tokens.append(tok)
-        ops.append(CollectiveOp("publish_tile", tok, overlapped_with_compute=(n_tiles > 1)))
-    for tok in tokens:
-        ops.append(CollectiveOp("await_collective", tok, overlapped_with_compute=(n_tiles > 1)))
+        sync = (
+            SyncDomain.SYS_RELEASE_ACQUIRE
+            if spec.transport == "pcie_p2p"
+            else SyncDomain.MTL_SHARED_EVENT
+        )
+        links: list[InterconnectLink] = []
+        if spec.transport == "pcie_p2p":
+            for a in range(ws):
+                for b in range(ws):
+                    if a == b:
+                        continue
+                    links.append(
+                        InterconnectLink(
+                            link_id=f"{spec.group_name}_g{a}_g{b}",
+                            transport=spec.transport,
+                            bandwidth_gbs=float(spec.link_bw_gbs),
+                            latency_us=float(spec.link_latency_us),
+                            src_node=0,
+                            dst_node=0,
+                            src_device=a,
+                            dst_device=b,
+                            write_bw_gbs=float(spec.link_bw_gbs),
+                            read_bw_gbs=float(spec.link_bw_gbs) * 0.4,
+                            preferred_mechanism=mech,
+                            sync_domain=sync,
+                        )
+                    )
+            eff_parts = tuple(Placement(0, r, f"gpu_{r}") for r in range(ws))
+        else:
+            for a in range(ws):
+                for b in range(ws):
+                    if a == b:
+                        continue
+                    links.append(
+                        InterconnectLink(
+                            link_id=f"{spec.group_name}_n{a}_n{b}",
+                            transport=spec.transport,
+                            bandwidth_gbs=float(spec.link_bw_gbs),
+                            latency_us=float(spec.link_latency_us),
+                            src_node=a,
+                            dst_node=b,
+                            write_bw_gbs=float(spec.link_bw_gbs),
+                            read_bw_gbs=float(spec.link_bw_gbs) * 0.4,
+                            preferred_mechanism=mech,
+                            sync_domain=sync,
+                        )
+                    )
+            eff_parts = tuple(Placement(r, 0, f"node_{r}") for r in range(ws))
+        eff_fabric = InterconnectFabric(f"{spec.group_name}_{spec.transport}", tuple(links))
+    else:
+        eff_fabric = fabric
+        if participants is not None:
+            eff_parts = tuple(participants)
+        else:
+            nodes = sorted({lk.src_node for lk in eff_fabric.links} | {lk.dst_node for lk in eff_fabric.links})
+            if len(nodes) >= ws:
+                eff_parts = tuple(Placement(n, 0, f"node_{n}") for n in nodes[:ws])
+            else:
+                eff_parts = tuple(Placement(nodes[0] if nodes else 0, r, f"gpu_{r}") for r in range(ws))
 
-    verify_linear_collective_tokens(ops)
+    edges = pass_decompose_hierarchical_collective(
+        spec.group_name,
+        eff_parts,
+        num_rows=total_rows,
+        row_elems=row_elems,
+        monoid_kind=monoid_kind,
+        alg_class=alg_class,
+        fabric=eff_fabric,
+        aux_bytes_per_row=aux_bpr,
+        compute_overlap_us=compute_us,
+        broadcast_result=True,
+    )
+    if spec.pipeline_tiles > 0:
+        edges = tuple(replace(e, preferred_chunks=int(spec.pipeline_tiles)) for e in edges)
+    fsched = pass_schedule_fabric_tile_transfers(edges, eff_fabric)
+
+    ops: list[CollectiveOp] = []
+    for fop in fsched.ops:
+        ft = fop.token
+        ctok = CollectiveStageToken(
+            token_id=ft.token_id,
+            group_name=spec.group_name,
+            tile_id=ft.chunk_id,
+            slot_id=ft.slot_id,
+            wire_codec=fop.edge.wire_codec,
+            alg_class=ft.alg_class,
+            red_op=int(spec.alg_op.op),
+            wire_bytes=ft.wire_bytes,
+            interval_lo=ft.row_lo,
+            interval_hi=ft.row_hi,
+        )
+        ops.append(
+            CollectiveOp(
+                "publish_tile" if fop.kind == "tile_publish" else "await_collective",
+                ctok,
+                overlapped_with_compute=(len(fsched.ops) > 2),
+            )
+        )
+    max_chunks = max((nc for _, nc in fsched.chunk_counts), default=1)
     return replace(
         prog,
-        collective_spec=replace(spec, pipeline_tiles=n_tiles),
+        collective_spec=replace(spec, pipeline_tiles=max_chunks),
         collective_schedule=tuple(ops),
-        est_exposed_comm_us=exposed_comm_us,
+        fabric_schedule=fsched,
+        est_exposed_comm_us=fsched.est_exposed_comm_us,
     )
 
 
@@ -2915,6 +3344,8 @@ def compile_tile_monoid_program(
     *,
     measure_fn: Callable[[ParetoTilePlan], float] | None = None,
     collective: ClusterCollectiveSpec | None = None,
+    fabric: InterconnectFabric | None = None,
+    participants: Sequence[Placement] | None = None,
 ) -> TileMonoidProgram:
     """Run all pure IR->IR elaboration passes in canonical non-clobbering order
     (L0 Multi-Stratum -> L1 Pareto Tile + Monoid Split -> Affine -> Swizzle -> Uniformity/Lifetimes -> L2 Collective)."""
@@ -2923,7 +3354,7 @@ def compile_tile_monoid_program(
     p = pass_split_affine_domains(p, node)
     p = pass_solve_sram_swizzle(p, node)
     p = pass_elaborate_uniformity_and_lifetimes(p, node)
-    p = pass_schedule_async_collectives(p, node, collective=collective)
+    p = pass_schedule_async_collectives(p, node, collective=collective, fabric=fabric, participants=participants)
     return p
 
 

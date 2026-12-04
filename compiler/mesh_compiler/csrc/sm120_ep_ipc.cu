@@ -8,9 +8,20 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -2246,6 +2257,341 @@ int sm120_recurrent_carry_step_bf16_i8(
         reinterpret_cast<__half*>(out_carry_sc),
         M, D, flags);
     return static_cast<int>(cudaGetLastError());
+}
+
+}  // extern "C"
+
+// ============================================================================
+// Cross-Node Multi-Rail Zero-Copy Pinned-Ring NIC Transport (ws-1 <-> ws-2)
+//   Feeds the EXACT SAME sm120_tile_publish / sm120_tile_await_fold primitives!
+//   GPU writes wire tiles + st.release.sys(tx_doorbell[vc]) into pinned host
+//   memory; C++ rail threads send/recv over 1..4 TCP_NODELAY rails (e.g.
+//   thunderbolt0 40G + enp12s0 10G) and release rx_doorbell[vc] for GPU fold.
+// ============================================================================
+namespace {
+
+constexpr int kNicMaxVcs = 8;
+constexpr int kNicMaxRails = 4;
+
+struct NicRailFrameHdr {
+    uint32_t vc_id;
+    uint32_t seq;
+    uint64_t payload_bytes;
+};
+
+struct Sm120NicRailVcPtrs {
+    void* tx_buf;
+    void* rx_buf;
+    void* tx_doorbell_base;
+    void* rx_doorbell_base;
+    void* tx_seq_dev;
+    void* tx_done_dev;
+    void* rx_seq_dev;
+    uint64_t slot_bytes;
+};
+
+static bool send_all_fd(int fd, const void* buf, size_t n) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
+    while (n > 0) {
+        ssize_t w = ::send(fd, p, n, MSG_NOSIGNAL);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return false;
+        }
+        p += static_cast<size_t>(w);
+        n -= static_cast<size_t>(w);
+    }
+    return true;
+}
+
+static bool recv_all_fd(int fd, void* buf, size_t n) {
+    uint8_t* p = reinterpret_cast<uint8_t*>(buf);
+    while (n > 0) {
+        ssize_t r = ::recv(fd, p, n, MSG_WAITALL);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            return false;
+        }
+        p += static_cast<size_t>(r);
+        n -= static_cast<size_t>(r);
+    }
+    return true;
+}
+
+static void tune_rail_socket(int fd) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    int buf_sz = 8 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+}
+
+static int connect_one_rail(
+    const char* local_ip, int local_port,
+    const char* peer_ip, int peer_port,
+    bool is_server) {
+    if (is_server) {
+        int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (lfd < 0) return -1;
+        int one = 1;
+        setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(local_port));
+        addr.sin_addr.s_addr = (local_ip && local_ip[0]) ? inet_addr(local_ip) : htonl(INADDR_ANY);
+        if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::listen(lfd, 4) != 0) {
+            ::close(lfd);
+            return -1;
+        }
+        int cfd = ::accept(lfd, nullptr, nullptr);
+        ::close(lfd);
+        if (cfd >= 0) tune_rail_socket(cfd);
+        return cfd;
+    }
+    // Client connect with short retry loop for peer server startup
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        if (local_ip && local_ip[0]) {
+            sockaddr_in laddr{};
+            laddr.sin_family = AF_INET;
+            laddr.sin_port = 0;
+            laddr.sin_addr.s_addr = inet_addr(local_ip);
+            (void)::bind(fd, reinterpret_cast<sockaddr*>(&laddr), sizeof(laddr));
+        }
+        sockaddr_in paddr{};
+        paddr.sin_family = AF_INET;
+        paddr.sin_port = htons(static_cast<uint16_t>(peer_port));
+        paddr.sin_addr.s_addr = inet_addr(peer_ip);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&paddr), sizeof(paddr)) == 0) {
+            tune_rail_socket(fd);
+            return fd;
+        }
+        ::close(fd);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return -1;
+}
+
+struct Sm120NicRailCtx {
+    int num_vcs = 0;
+    uint64_t slot_bytes = 0;
+    int num_rails = 0;
+    int rail_fds[kNicMaxRails] = {-1, -1, -1, -1};
+
+    // Pinned host-mapped buffers (GPU writes tx_ring & tx_doorbell; GPU reads rx_ring & rx_doorbell)
+    uint8_t* tx_ring_h = nullptr;
+    uint8_t* rx_ring_h = nullptr;
+    uint32_t* tx_db_h = nullptr;
+    uint32_t* rx_db_h = nullptr;
+    void* tx_ring_d = nullptr;
+    void* rx_ring_d = nullptr;
+    void* tx_db_d = nullptr;
+    void* rx_db_d = nullptr;
+
+    // Device-side sequence/done arrays (100% CUDA-Graph capturable)
+    uint32_t* tx_seq_dev = nullptr;
+    uint32_t* tx_done_dev = nullptr;
+    uint32_t* rx_seq_dev = nullptr;
+
+    std::atomic<uint64_t> vc_tx_bytes[kNicMaxVcs];
+    uint32_t tx_seen[kNicMaxVcs] = {};
+    std::atomic<bool> stop{false};
+    std::thread tx_threads[kNicMaxRails];
+    std::thread rx_threads[kNicMaxRails];
+};
+
+static void nic_rail_tx_loop(Sm120NicRailCtx* ctx, int rail_idx) {
+    const int fd = ctx->rail_fds[rail_idx];
+    while (!ctx->stop.load(std::memory_order_relaxed)) {
+        bool sent_any = false;
+        for (int vc = rail_idx; vc < ctx->num_vcs; vc += ctx->num_rails) {
+            const uint32_t cur = __atomic_load_n(&ctx->tx_db_h[vc], __ATOMIC_ACQUIRE);
+            if (cur > ctx->tx_seen[vc]) {
+                const uint64_t nbytes = ctx->vc_tx_bytes[vc].load(std::memory_order_acquire);
+                const uint64_t clamped = (nbytes <= ctx->slot_bytes) ? nbytes : ctx->slot_bytes;
+                NicRailFrameHdr hdr{static_cast<uint32_t>(vc), cur, clamped};
+                if (!send_all_fd(fd, &hdr, sizeof(hdr))) return;
+                if (clamped > 0 && !send_all_fd(fd, ctx->tx_ring_h + static_cast<size_t>(vc) * ctx->slot_bytes, clamped)) {
+                    return;
+                }
+                ctx->tx_seen[vc] = cur;
+                sent_any = true;
+            }
+        }
+        if (!sent_any) {
+            std::this_thread::yield();
+        }
+    }
+}
+
+static void nic_rail_rx_loop(Sm120NicRailCtx* ctx, int rail_idx) {
+    const int fd = ctx->rail_fds[rail_idx];
+    while (!ctx->stop.load(std::memory_order_relaxed)) {
+        NicRailFrameHdr hdr{};
+        if (!recv_all_fd(fd, &hdr, sizeof(hdr))) return;
+        if (hdr.vc_id >= static_cast<uint32_t>(ctx->num_vcs) || hdr.payload_bytes > ctx->slot_bytes) {
+            return;
+        }
+        if (hdr.payload_bytes > 0) {
+            if (!recv_all_fd(fd, ctx->rx_ring_h + static_cast<size_t>(hdr.vc_id) * ctx->slot_bytes, hdr.payload_bytes)) {
+                return;
+            }
+        }
+        __atomic_store_n(&ctx->rx_db_h[hdr.vc_id], hdr.seq, __ATOMIC_RELEASE);
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+int sm120_nic_rail_create(
+    int num_vcs,
+    uint64_t slot_bytes,
+    int num_rails,
+    const char* const* local_ips,
+    const int* local_ports,
+    const char* const* peer_ips,
+    const int* peer_ports,
+    uint32_t is_server_mask,
+    void** out_handle) {
+    if (out_handle == nullptr || num_vcs <= 0 || num_vcs > kNicMaxVcs ||
+        num_rails <= 0 || num_rails > kNicMaxRails || slot_bytes == 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    auto* ctx = new Sm120NicRailCtx();
+    ctx->num_vcs = num_vcs;
+    ctx->slot_bytes = (slot_bytes + 255ULL) & ~255ULL;
+    ctx->num_rails = num_rails;
+    for (int v = 0; v < kNicMaxVcs; ++v) {
+        ctx->vc_tx_bytes[v].store(0ULL, std::memory_order_relaxed);
+    }
+
+    const size_t ring_bytes = static_cast<size_t>(num_vcs) * ctx->slot_bytes;
+    const size_t db_bytes = static_cast<size_t>(kNicMaxVcs) * sizeof(uint32_t);
+    cudaError_t err = cudaHostAlloc(&ctx->tx_ring_h, ring_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (err == cudaSuccess) err = cudaHostAlloc(&ctx->rx_ring_h, ring_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (err == cudaSuccess) err = cudaHostAlloc(&ctx->tx_db_h, db_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (err == cudaSuccess) err = cudaHostAlloc(&ctx->rx_db_h, db_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (err == cudaSuccess) {
+        std::memset(ctx->tx_db_h, 0, db_bytes);
+        std::memset(ctx->rx_db_h, 0, db_bytes);
+        err = cudaHostGetDevicePointer(&ctx->tx_ring_d, ctx->tx_ring_h, 0);
+    }
+    if (err == cudaSuccess) err = cudaHostGetDevicePointer(&ctx->rx_ring_d, ctx->rx_ring_h, 0);
+    if (err == cudaSuccess) err = cudaHostGetDevicePointer(&ctx->tx_db_d, ctx->tx_db_h, 0);
+    if (err == cudaSuccess) err = cudaHostGetDevicePointer(&ctx->rx_db_d, ctx->rx_db_h, 0);
+    if (err == cudaSuccess) err = cudaMalloc(&ctx->tx_seq_dev, db_bytes);
+    if (err == cudaSuccess) err = cudaMalloc(&ctx->tx_done_dev, db_bytes);
+    if (err == cudaSuccess) err = cudaMalloc(&ctx->rx_seq_dev, db_bytes);
+    if (err == cudaSuccess) {
+        cudaMemset(ctx->tx_seq_dev, 0, db_bytes);
+        cudaMemset(ctx->tx_done_dev, 0, db_bytes);
+        cudaMemset(ctx->rx_seq_dev, 0, db_bytes);
+    }
+    if (err != cudaSuccess) {
+        if (ctx->tx_ring_h) cudaFreeHost(ctx->tx_ring_h);
+        if (ctx->rx_ring_h) cudaFreeHost(ctx->rx_ring_h);
+        if (ctx->tx_db_h) cudaFreeHost(ctx->tx_db_h);
+        if (ctx->rx_db_h) cudaFreeHost(ctx->rx_db_h);
+        if (ctx->tx_seq_dev) cudaFree(ctx->tx_seq_dev);
+        if (ctx->tx_done_dev) cudaFree(ctx->tx_done_dev);
+        if (ctx->rx_seq_dev) cudaFree(ctx->rx_seq_dev);
+        delete ctx;
+        return static_cast<int>(err);
+    }
+
+    // Connect all rails in parallel (avoids deadlock when server/client masks are mixed)
+    std::vector<std::thread> conn_threads;
+    for (int r = 0; r < num_rails; ++r) {
+        conn_threads.emplace_back([&, r]() {
+            const char* lip = (local_ips && local_ips[r]) ? local_ips[r] : "";
+            const int lp = local_ports ? local_ports[r] : 0;
+            const char* pip = (peer_ips && peer_ips[r]) ? peer_ips[r] : "127.0.0.1";
+            const int pp = peer_ports ? peer_ports[r] : 0;
+            const bool is_srv = ((is_server_mask >> r) & 1U) != 0U;
+            ctx->rail_fds[r] = connect_one_rail(lip, lp, pip, pp, is_srv);
+        });
+    }
+    for (auto& t : conn_threads) t.join();
+    bool all_ok = true;
+    for (int r = 0; r < num_rails; ++r) {
+        if (ctx->rail_fds[r] < 0) all_ok = false;
+    }
+    if (!all_ok) {
+        for (int r = 0; r < num_rails; ++r) {
+            if (ctx->rail_fds[r] >= 0) ::close(ctx->rail_fds[r]);
+        }
+        cudaFreeHost(ctx->tx_ring_h);
+        cudaFreeHost(ctx->rx_ring_h);
+        cudaFreeHost(ctx->tx_db_h);
+        cudaFreeHost(ctx->rx_db_h);
+        cudaFree(ctx->tx_seq_dev);
+        cudaFree(ctx->tx_done_dev);
+        cudaFree(ctx->rx_seq_dev);
+        delete ctx;
+        return static_cast<int>(cudaErrorOperatingSystem);
+    }
+
+    for (int r = 0; r < num_rails; ++r) {
+        ctx->tx_threads[r] = std::thread(nic_rail_tx_loop, ctx, r);
+        ctx->rx_threads[r] = std::thread(nic_rail_rx_loop, ctx, r);
+    }
+    *out_handle = ctx;
+    return static_cast<int>(cudaSuccess);
+}
+
+int sm120_nic_rail_get_vc_ptrs(void* handle, int vc_id, void* out_ptrs) {
+    if (handle == nullptr || out_ptrs == nullptr) return static_cast<int>(cudaErrorInvalidValue);
+    auto* ctx = reinterpret_cast<Sm120NicRailCtx*>(handle);
+    if (vc_id < 0 || vc_id >= ctx->num_vcs) return static_cast<int>(cudaErrorInvalidValue);
+    auto* out = reinterpret_cast<Sm120NicRailVcPtrs*>(out_ptrs);
+    out->tx_buf = reinterpret_cast<uint8_t*>(ctx->tx_ring_d) + static_cast<size_t>(vc_id) * ctx->slot_bytes;
+    out->rx_buf = reinterpret_cast<uint8_t*>(ctx->rx_ring_d) + static_cast<size_t>(vc_id) * ctx->slot_bytes;
+    out->tx_doorbell_base = ctx->tx_db_d;
+    out->rx_doorbell_base = ctx->rx_db_d;
+    out->tx_seq_dev = ctx->tx_seq_dev;
+    out->tx_done_dev = ctx->tx_done_dev;
+    out->rx_seq_dev = ctx->tx_seq_dev;
+    out->slot_bytes = ctx->slot_bytes;
+    return static_cast<int>(cudaSuccess);
+}
+
+int sm120_nic_rail_set_vc_bytes(void* handle, int vc_id, uint64_t payload_bytes) {
+    if (handle == nullptr) return static_cast<int>(cudaErrorInvalidValue);
+    auto* ctx = reinterpret_cast<Sm120NicRailCtx*>(handle);
+    if (vc_id < 0 || vc_id >= ctx->num_vcs || payload_bytes > ctx->slot_bytes) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    ctx->vc_tx_bytes[vc_id].store(payload_bytes, std::memory_order_release);
+    return static_cast<int>(cudaSuccess);
+}
+
+int sm120_nic_rail_destroy(void* handle) {
+    if (handle == nullptr) return static_cast<int>(cudaSuccess);
+    auto* ctx = reinterpret_cast<Sm120NicRailCtx*>(handle);
+    ctx->stop.store(true, std::memory_order_release);
+    for (int r = 0; r < ctx->num_rails; ++r) {
+        if (ctx->rail_fds[r] >= 0) {
+            ::shutdown(ctx->rail_fds[r], SHUT_RDWR);
+        }
+    }
+    for (int r = 0; r < ctx->num_rails; ++r) {
+        if (ctx->tx_threads[r].joinable()) ctx->tx_threads[r].join();
+        if (ctx->rx_threads[r].joinable()) ctx->rx_threads[r].join();
+        if (ctx->rail_fds[r] >= 0) ::close(ctx->rail_fds[r]);
+    }
+    if (ctx->tx_ring_h) cudaFreeHost(ctx->tx_ring_h);
+    if (ctx->rx_ring_h) cudaFreeHost(ctx->rx_ring_h);
+    if (ctx->tx_db_h) cudaFreeHost(ctx->tx_db_h);
+    if (ctx->rx_db_h) cudaFreeHost(ctx->rx_db_h);
+    if (ctx->tx_seq_dev) cudaFree(ctx->tx_seq_dev);
+    if (ctx->tx_done_dev) cudaFree(ctx->tx_done_dev);
+    if (ctx->rx_seq_dev) cudaFree(ctx->rx_seq_dev);
+    delete ctx;
+    return static_cast<int>(cudaSuccess);
 }
 
 }  // extern "C"
