@@ -1219,6 +1219,43 @@ static inline int mesh_caps_color_crossing_tx_slabs(
   return 0;
 }
 
+static inline struct mesh_dma_caps mesh_dma_caps_m6_tb4_rdma(uint32_t gen_slots) {
+  struct mesh_dma_caps c;
+  c.page_bytes         = 4096u;
+  c.bulk_stride_pages  = 8u;
+  c.direct_ring_slots  = 256u;
+  c.gpu_ring_slots     = 256u;
+  c.gen_slots          = gen_slots ? gen_slots : 4u;
+  c.desc_flush_entries = 240u;
+  c.max_wrs_per_desc   = 24u;
+  c.lane_wr_depth      = 64u;
+  c.max_row_strips     = 16u;
+  c.hop_alpha_us       = 3.0f;
+  c.doorbell_alpha_us  = 1.2f;
+  c.db_gather_alpha_us = 8.0f;
+  c.gpu_cores          = 12u;
+  c.gpu_sram_bytes     = 32768u;
+  return c;
+}
+
+static inline struct mesh_dma_caps mesh_dma_caps_m6_tb4_ip(uint32_t gen_slots) {
+  struct mesh_dma_caps c = mesh_dma_caps_m6_tb4_rdma(gen_slots);
+  c.lane_wr_depth      = 256u;
+  c.hop_alpha_us       = 44.3f;
+  c.doorbell_alpha_us  = 12.0f;
+  c.db_gather_alpha_us = 48.0f;
+  return c;
+}
+
+static inline struct mesh_dma_caps mesh_dma_caps_m6_nhi_el1(uint32_t gen_slots) {
+  struct mesh_dma_caps c = mesh_dma_caps_m6_tb4_rdma(gen_slots);
+  c.lane_wr_depth      = 512u;
+  c.hop_alpha_us       = 1.2f;
+  c.doorbell_alpha_us  = 0.25f;
+  c.db_gather_alpha_us = 2.0f;
+  return c;
+}
+
 struct mesh_ctx;
 int mesh_switch_query_link_summary(struct mesh_ctx *ctx, const uint32_t *dst_nodes, uint32_t n_dst,
                                    struct mesh_link_summary *out);

@@ -581,10 +581,62 @@ RTX_5090_NODE = NodeArch(
     max_grid_dims=(0x7FFFFFFF, 65535, 65535),
 )
 
+_M6_NAX_CU = ComputeUnitArch(
+    reg_file_bytes=256 * 1024,
+    max_regs_per_thread=256,
+    reg_alloc_granularity=8,
+    sram_bytes=32 * 1024,
+    reserved_sram_bytes=0,
+    sram_banks=32,
+    sram_bank_width_bytes=4,
+    sram_bw_bytes_per_cycle=128.0,
+    l1_bytes=32 * 1024,
+    cacheline_bytes=128,
+    sector_bytes=64,
+    warp_size=32,
+    warp_schedulers=4,
+    max_warps_per_cu=48,
+    max_threads_per_tg=1024,
+    max_resident_tgs_per_cu=24,
+    alu_f32_ops_per_cycle=336.0,
+    alu_int_ops_per_cycle=336.0,
+    sfu_ops_per_cycle=64.0,
+    mma_units=(
+        MmaUnitSpec(HwOperand.F16, 16, 16, 8, 843.75),
+        MmaUnitSpec(HwOperand.BF16, 16, 16, 8, 843.75),
+        MmaUnitSpec(HwOperand.I8, 16, 16, 16, 1437.5),
+    ),
+)
+
+M6_NODE = NodeArch(
+    sku_id="apple_m6",
+    backend="as5_metal4",
+    dies=(
+        DieArch(
+            cu=_M6_NAX_CU,
+            cus_per_die=12,
+            subdivisions=2,
+            l2_partitions=2,
+            l2_bytes=16 * 1024 * 1024,
+            l2_bw_gbs=600.0,
+            coherence_line_bytes=128,
+            dram_bytes=16 * 1024**3,
+            dram_bw_gbs=142.0,
+            clock_ghz=1.62,
+            memory_model="unified_zero_copy",
+            host_dma_bw_gbs=142.0,
+        ),
+    ),
+    launch_alpha_us=2.2,
+    mem_bw_efficiency=0.85,
+)
+
 NODE_REGISTRY: dict[str, NodeArch] = {
     "m4_pro": M4_PRO_NODE,
     "m5_max": M5_MAX_NODE,
     "m5_ultra": M5_ULTRA_NODE,
+    "apple_m6": M6_NODE,
+    "m6": M6_NODE,
     "sm120_rtx5090": RTX_5090_NODE,
     "rtx5090": RTX_5090_NODE,
     "as5_metal4": M5_ULTRA_NODE,
@@ -2326,6 +2378,627 @@ def solve_graph_transport_plan(
     return tuple(chosen)
 
 
+@dataclass(frozen=True)
+class TransportProfile:
+    """Declarative capability profile for one physical or kernel transport driver."""
+
+    name: str
+    kind: str
+    rate_gbs: float
+    latency_us: float
+    doorbell_alpha_us: float = 1.2
+    lane_wr_depth: int = 64
+    max_qp: int = 11
+    max_wr_bytes: int = 4190208
+    zero_copy: bool = True
+    gpu_ring: bool = True
+    cpu_dram_amplification: float = 1.0
+
+    @classmethod
+    def from_dict(cls, name: str, data: Mapping[str, Any]) -> TransportProfile:
+        return cls(
+            name=str(name),
+            kind=str(data.get("kind", "point_to_point")),
+            rate_gbs=float(data["rate_gbs"]),
+            latency_us=float(data["latency_us"]),
+            doorbell_alpha_us=float(data.get("doorbell_alpha_us", 1.2)),
+            lane_wr_depth=int(data.get("lane_wr_depth", 64)),
+            max_qp=int(data.get("max_qp", 0)),
+            max_wr_bytes=int(data.get("max_wr_bytes", 1048576)),
+            zero_copy=bool(data.get("zero_copy", False)),
+            gpu_ring=bool(data.get("gpu_ring", False)),
+            cpu_dram_amplification=float(data.get("cpu_dram_amplification", 1.0)),
+        )
+
+
+@dataclass(frozen=True)
+class TransportEdgeCap:
+    """One directed physical point-to-point transport edge with explicit driver capability."""
+
+    src: str
+    dst: str
+    transport: str
+    rate_gbs: float
+    latency_us: float
+    dram_amplification: float = 1.0
+
+
+@dataclass(frozen=True)
+class SwitchedDomainCap:
+    """Non-uniform port-capacitated switched Ethernet / L2 fabric domain.
+
+    Modeled exactly as a virtual switch node ``switch_id`` with per-member
+    ingress/egress port capacity ``port_rate_gbs`` and one-way transit ``latency_us``.
+    """
+
+    switch_id: str
+    transport: str
+    port_rate_gbs: float
+    latency_us: float
+    members: tuple[str, ...]
+    dram_amplification: float = 2.0
+
+
+@dataclass(frozen=True)
+class MultiTransportFlowPlan:
+    """Primal-dual certified multi-transport cut flow solution at message size ``msg_bytes``."""
+
+    msg_bytes: int
+    sources: tuple[str, ...]
+    sinks: tuple[str, ...]
+    makespan_us: float
+    effective_bw_gbs: float
+    bytes_by_transport: tuple[tuple[str, float], ...]
+    rate_by_transport_gbs: tuple[tuple[str, float], ...]
+    dual_cut_nodes: tuple[str, ...]
+    dual_cut_capacity_bytes: float
+    duality_gap_bytes: float
+    switch_utilized: bool
+    certificate_ok: bool
+
+
+@dataclass(frozen=True)
+class HeterogeneousStratumPlan:
+    """AOT-solved multi-transport stratum assignment for a partially degraded fleet."""
+
+    msg_bytes: int
+    fast_rdma_nodes: tuple[str, ...]
+    degraded_nodes: tuple[str, ...]
+    rdma_ring_allreduce_us: float
+    all12_tb4_only_makespan_us: float
+    all12_with_switch_makespan_us: float
+    switch_speedup_pct: float
+    degraded_cut_tb4_only_us: float
+    degraded_cut_with_switch_us: float
+    degraded_cut_switch_gain_gbs: float
+    recommended_mode: str  # "split_tp_rdma_pp_degraded" | "joint_12node_multitransport"
+    node_compute_shares: tuple[tuple[str, float], ...]
+    flow_certificate_ok: bool
+
+
+@dataclass(frozen=True)
+class HeterogeneousFabricGraph:
+    """Declarative heterogeneous multi-transport cluster loaded from a capability file."""
+
+    fleet_id: str
+    nodes: tuple[tuple[str, NodeArch], ...]
+    node_meta: Mapping[str, Mapping[str, Any]]
+    transport_profiles: Mapping[str, TransportProfile]
+    p2p_edges: tuple[TransportEdgeCap, ...]
+    switched_domains: tuple[SwitchedDomainCap, ...]
+
+    @classmethod
+    def from_capability_file(
+        cls,
+        path: str,
+        *,
+        rdma_active: bool = True,
+        include_switches: bool = True,
+    ) -> HeterogeneousFabricGraph:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        profiles = {
+            k: TransportProfile.from_dict(k, v)
+            for k, v in raw["transport_profiles"].items()
+        }
+        node_entries: list[tuple[str, NodeArch]] = []
+        meta_map: dict[str, dict[str, Any]] = {}
+        for nd in raw["nodes"]:
+            nid = str(nd["id"])
+            sku = str(nd.get("sku", "apple_m6"))
+            node_entries.append((nid, get_node_arch(sku)))
+            meta_map[nid] = dict(nd)
+
+        edges: list[TransportEdgeCap] = []
+        for e in raw["tb4_physical_edges"]:
+            u, v = str(e["u"]), str(e["v"])
+            tr_name = (
+                "tb4_rdma"
+                if (rdma_active and bool(e.get("rdma_eligible", False)))
+                else "tb4_ip_mtu9000"
+            )
+            prof = profiles[tr_name]
+            edges.append(
+                TransportEdgeCap(
+                    src=u,
+                    dst=v,
+                    transport=tr_name,
+                    rate_gbs=prof.rate_gbs,
+                    latency_us=prof.latency_us,
+                    dram_amplification=prof.cpu_dram_amplification,
+                )
+            )
+            edges.append(
+                TransportEdgeCap(
+                    src=v,
+                    dst=u,
+                    transport=tr_name,
+                    rate_gbs=prof.rate_gbs,
+                    latency_us=prof.latency_us,
+                    dram_amplification=prof.cpu_dram_amplification,
+                )
+            )
+
+        switches: list[SwitchedDomainCap] = []
+        if include_switches:
+            for sw in raw.get("switched_domains", ()):
+                tr_name = str(sw["transport"])
+                prof = profiles[tr_name]
+                switches.append(
+                    SwitchedDomainCap(
+                        switch_id=str(sw["id"]),
+                        transport=tr_name,
+                        port_rate_gbs=float(sw.get("port_rate_gbs", prof.rate_gbs)),
+                        latency_us=float(sw.get("latency_us", prof.latency_us)),
+                        members=tuple(str(m) for m in sw["members"]),
+                        dram_amplification=prof.cpu_dram_amplification,
+                    )
+                )
+
+        return cls(
+            fleet_id=str(raw.get("fleet_id", "heterogeneous-fabric")),
+            nodes=tuple(node_entries),
+            node_meta=meta_map,
+            transport_profiles=profiles,
+            p2p_edges=tuple(edges),
+            switched_domains=tuple(switches),
+        )
+
+    @property
+    def node_ids(self) -> tuple[str, ...]:
+        return tuple(nid for nid, _ in self.nodes)
+
+    def rdma_nodes(self) -> tuple[str, ...]:
+        return tuple(
+            nid for nid in self.node_ids if bool(self.node_meta[nid].get("rdma_capable", False))
+        )
+
+    def degraded_nodes(self) -> tuple[str, ...]:
+        return tuple(
+            nid for nid in self.node_ids if not bool(self.node_meta[nid].get("rdma_capable", False))
+        )
+
+    def to_topology_graph(
+        self,
+        subset: Sequence[str] | None = None,
+        *,
+        allowed_transports: Sequence[str] | None = None,
+    ) -> TopologyGraph:
+        ids = tuple(self.node_ids if subset is None else subset)
+        id_set = set(ids)
+        allow = set(allowed_transports) if allowed_transports is not None else None
+        links: list[DirectedLink] = []
+        for e in self.p2p_edges:
+            if e.src in id_set and e.dst in id_set:
+                if allow is None or e.transport in allow:
+                    links.append(DirectedLink(e.src, e.dst, 1, e.rate_gbs, e.latency_us))
+        return TopologyGraph(ids, links)
+
+
+def _edmonds_karp_bytes(
+    vertices: Sequence[str],
+    arcs: Sequence[tuple[str, str, float, str]],
+    sources: Sequence[str],
+    sinks: Sequence[str],
+) -> tuple[float, dict[str, float], tuple[str, ...], float]:
+    """Exact Edmonds-Karp max-flow + dual min-cut certificate over multi-transport arcs.
+
+    Returns ``(total_flow, flow_by_transport, reachable_cut_S, dual_cut_cap)``.
+    """
+    from collections import deque
+
+    S_NODE, T_NODE = "__SUPER_S__", "__SUPER_T__"
+    adj: dict[str, list[list[Any]]] = {v: [] for v in vertices}
+    adj[S_NODE] = []
+    adj[T_NODE] = []
+
+    def add_arc(u: str, v: str, cap: float, tag: str) -> None:
+        if cap <= 0.0:
+            return
+        fwd = [v, cap, len(adj[v]), tag, cap]
+        rev = [u, 0.0, len(adj[u]), "", 0.0]
+        adj[u].append(fwd)
+        adj[v].append(rev)
+
+    inf_cap = sum(max(0.0, c) for _, _, c, _ in arcs) + 1.0
+    for s in sources:
+        if s in adj:
+            add_arc(S_NODE, s, inf_cap, "")
+    for t in sinks:
+        if t in adj:
+            add_arc(t, T_NODE, inf_cap, "")
+    for u, v, cap, tag in arcs:
+        if u in adj and v in adj and cap > 0.0:
+            add_arc(u, v, cap, tag)
+
+    total_flow = 0.0
+    while True:
+        parent: dict[str, tuple[str, int] | None] = {S_NODE: None}
+        q = deque([S_NODE])
+        while q and T_NODE not in parent:
+            u = q.popleft()
+            for idx, edge in enumerate(adj[u]):
+                v, rem_cap = edge[0], edge[1]
+                if v not in parent and rem_cap > 1e-9:
+                    parent[v] = (u, idx)
+                    q.append(v)
+        if T_NODE not in parent:
+            break
+        aug = math.inf
+        cur = T_NODE
+        while cur != S_NODE:
+            prev, idx = parent[cur]  # type: ignore[misc]
+            aug = min(aug, adj[prev][idx][1])
+            cur = prev
+        cur = T_NODE
+        while cur != S_NODE:
+            prev, idx = parent[cur]  # type: ignore[misc]
+            e_fwd = adj[prev][idx]
+            e_rev = adj[cur][e_fwd[2]]
+            e_fwd[1] -= aug
+            e_rev[1] += aug
+            cur = prev
+        total_flow += aug
+
+    # Residual reachability from S_NODE yields the exact dual min-cut (S*, T*).
+    vis: set[str] = {S_NODE}
+    q = deque([S_NODE])
+    while q:
+        u = q.popleft()
+        for edge in adj[u]:
+            if edge[1] > 1e-9 and edge[0] not in vis:
+                vis.add(edge[0])
+                q.append(edge[0])
+
+    dual_cut_cap = 0.0
+    flow_by_tr: dict[str, float] = {}
+    for u in vis:
+        for edge in adj[u]:
+            v, rem_cap, _rev, tag, orig_cap = edge
+            if orig_cap > 0.0 and v not in vis:
+                dual_cut_cap += orig_cap
+                if tag:
+                    used = max(0.0, orig_cap - rem_cap)
+                    flow_by_tr[tag] = flow_by_tr.get(tag, 0.0) + used
+
+    cut_nodes = tuple(sorted(n for n in vis if n not in (S_NODE, T_NODE)))
+    return total_flow, flow_by_tr, cut_nodes, dual_cut_cap
+
+
+def solve_multitransport_flow_lp(
+    fabric: HeterogeneousFabricGraph,
+    sources: Sequence[str],
+    sinks: Sequence[str],
+    msg_bytes: int,
+    *,
+    include_switches: bool = True,
+) -> MultiTransportFlowPlan:
+    """Exact latency-coupled multi-transport makespan LP over ``HeterogeneousFabricGraph``.
+
+    Solves ``min T`` subject to ``MaxFlow_G(e -> c_e * max(0, T - alpha_e)) >= msg_bytes``
+    where ``G`` explicitly models both dedicated point-to-point links (``TB4_RDMA``,
+    degraded ``TB4_IP``) and port-capacitated switched Ethernet domains (``u -> sw -> v``).
+    Returns both the primal transport split and the dual saturated min-cut certificate.
+    """
+    src_t = tuple(sources)
+    dst_t = tuple(sinks)
+    b_req = float(max(0, int(msg_bytes)))
+    if not src_t or not dst_t or b_req <= 0.0:
+        return MultiTransportFlowPlan(
+            msg_bytes=int(msg_bytes),
+            sources=src_t,
+            sinks=dst_t,
+            makespan_us=0.0,
+            effective_bw_gbs=math.inf,
+            bytes_by_transport=(),
+            rate_by_transport_gbs=(),
+            dual_cut_nodes=src_t,
+            dual_cut_capacity_bytes=0.0,
+            duality_gap_bytes=0.0,
+            switch_utilized=False,
+            certificate_ok=True,
+        )
+
+    switches = fabric.switched_domains if include_switches else ()
+    vertices = list(fabric.node_ids) + [sw.switch_id for sw in switches]
+
+    def build_arcs(t_us: float) -> list[tuple[str, str, float, str]]:
+        arcs: list[tuple[str, str, float, str]] = []
+        for e in fabric.p2p_edges:
+            avail_us = max(0.0, t_us - e.latency_us)
+            if avail_us > 0.0:
+                # rate_gbs * 1e3 = bytes/us
+                cap_bytes = e.rate_gbs * 1e3 * avail_us
+                arcs.append((e.src, e.dst, cap_bytes, e.transport))
+        for sw in switches:
+            avail_us = max(0.0, t_us - sw.latency_us)
+            if avail_us > 0.0:
+                cap_bytes = sw.port_rate_gbs * 1e3 * avail_us
+                for m in sw.members:
+                    arcs.append((m, sw.switch_id, cap_bytes, sw.transport))
+                    arcs.append((sw.switch_id, m, cap_bytes, sw.transport))
+        return arcs
+
+    # Establish strict upper bound T_hi where F(T_hi) >= msg_bytes.
+    all_lats = [e.latency_us for e in fabric.p2p_edges] + [sw.latency_us for sw in switches]
+    lo = min(all_lats) if all_lats else 0.0
+    hi = max(all_lats) + 1.0 if all_lats else 1.0
+    while True:
+        f_hi, _, _, _ = _edmonds_karp_bytes(vertices, build_arcs(hi), src_t, dst_t)
+        if f_hi >= b_req:
+            break
+        hi *= 2.0
+        if hi > 1e11:
+            return MultiTransportFlowPlan(
+                msg_bytes=int(msg_bytes),
+                sources=src_t,
+                sinks=dst_t,
+                makespan_us=math.inf,
+                effective_bw_gbs=0.0,
+                bytes_by_transport=(),
+                rate_by_transport_gbs=(),
+                dual_cut_nodes=src_t,
+                dual_cut_capacity_bytes=0.0,
+                duality_gap_bytes=math.inf,
+                switch_utilized=False,
+                certificate_ok=False,
+            )
+
+    # Exact monotone bisection to 1e-9 us precision on concave F(T).
+    for _ in range(72):
+        mid = 0.5 * (lo + hi)
+        f_mid, _, _, _ = _edmonds_karp_bytes(vertices, build_arcs(mid), src_t, dst_t)
+        if f_mid >= b_req:
+            hi = mid
+        else:
+            lo = mid
+
+    t_star = hi
+    f_star, by_tr, cut_nodes, dual_cap = _edmonds_karp_bytes(
+        vertices, build_arcs(t_star), src_t, dst_t
+    )
+    # Normalize slight floating excess (f_star >= b_req within 1e-7) back to exact b_req
+    scale = (b_req / f_star) if f_star > 0.0 else 0.0
+    bytes_tr = tuple(
+        sorted((k, round(v * scale, 2)) for k, v in by_tr.items() if v * scale > 1e-3)
+    )
+    rates_tr = tuple(
+        sorted(
+            (k, round((v * scale) / max(t_star * 1e3, 1e-9), 4))
+            for k, v in by_tr.items()
+            if v * scale > 1e-3
+        )
+    )
+    sw_transports = {sw.transport for sw in switches}
+    sw_used = any(k in sw_transports and v > 1.0 for k, v in bytes_tr)
+    gap = abs(f_star - dual_cap)
+    cert_ok = (f_star + 1e-3 >= b_req) and (gap <= max(1.0, 1e-6 * max(f_star, 1.0)))
+    return MultiTransportFlowPlan(
+        msg_bytes=int(msg_bytes),
+        sources=src_t,
+        sinks=dst_t,
+        makespan_us=round(t_star, 4),
+        effective_bw_gbs=round(b_req / max(t_star * 1e3, 1e-9), 4),
+        bytes_by_transport=bytes_tr,
+        rate_by_transport_gbs=rates_tr,
+        dual_cut_nodes=cut_nodes,
+        dual_cut_capacity_bytes=round(dual_cap, 2),
+        duality_gap_bytes=round(gap, 6),
+        switch_utilized=sw_used,
+        certificate_ok=cert_ok,
+    )
+
+
+def solve_heterogeneous_stratum_partition(
+    fabric: HeterogeneousFabricGraph,
+    msg_bytes: int,
+    *,
+    local_compute_us: float = 0.0,
+) -> HeterogeneousStratumPlan:
+    """Exact polytopic evaluation of a partially degraded multi-transport fleet.
+
+    Evaluates:
+      1. Pure-RDMA fast subgraph (e.g., 9-node M6 Hamiltonian ring) makespan,
+      2. Full 12-node degraded-cut makespan (degraded nodes vs RDMA nodes) WITH vs
+         WITHOUT non-uniform switched Ethernet (``en0``),
+      3. Worst balanced bisection cut across all 12 nodes WITH vs WITHOUT ``en0``,
+      4. Effective-capacity + DRAM-amplification weighted compute shares across all 12 nodes.
+    """
+    fast_nodes = fabric.rdma_nodes()
+    deg_nodes = fabric.degraded_nodes()
+    all_nodes = fabric.node_ids
+    n_all = len(all_nodes)
+
+    # 1. Pure-RDMA subgraph ring AllReduce makespan:
+    #    Ring of k nodes moves 2 * (k-1)/k * msg_bytes across bottleneck RDMA edge + 2*(k-1)*alpha.
+    k_fast = len(fast_nodes)
+    rdma_prof = fabric.transport_profiles["tb4_rdma"]
+    if k_fast > 1:
+        rdma_topo = fabric.to_topology_graph(fast_nodes, allowed_transports=("tb4_rdma",))
+        bn_rdma = rdma_topo.bottleneck_rate_gbs(fast_nodes)
+        rdma_ar_us = (
+            2.0 * (k_fast - 1) * rdma_prof.latency_us
+            + (2.0 * (k_fast - 1) / k_fast) * float(msg_bytes) / max(bn_rdma * 1e3, 1e-9)
+        )
+    else:
+        rdma_ar_us = 0.0
+
+    # 2. Degraded-vs-RDMA cut LP (exact primal-dual makespan with vs without en0 switch).
+    if deg_nodes and fast_nodes:
+        cut_no_sw = solve_multitransport_flow_lp(
+            fabric, deg_nodes, fast_nodes, msg_bytes, include_switches=False
+        )
+        cut_with_sw = solve_multitransport_flow_lp(
+            fabric, deg_nodes, fast_nodes, msg_bytes, include_switches=True
+        )
+    else:
+        cut_no_sw = solve_multitransport_flow_lp(
+            fabric, all_nodes[: n_all // 2], all_nodes[n_all // 2 :], msg_bytes, include_switches=False
+        )
+        cut_with_sw = solve_multitransport_flow_lp(
+            fabric, all_nodes[: n_all // 2], all_nodes[n_all // 2 :], msg_bytes, include_switches=True
+        )
+
+    # 3. Exact AllReduce makespan across ALL 12 nodes:
+    #    Every node u in V (including each degraded node) MUST egress its shard AND
+    #    receive the reduced shard (factor 2 * (N-1)/N * msg_bytes), and every cut
+    #    (degraded-vs-fast, worst balanced bisection) must satisfy capacity + latency.
+    half = n_all // 2
+    fixed = all_nodes[0]
+    rest = all_nodes[1:]
+    worst_cut_pair: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+    min_ss_cap = math.inf
+    ss_arcs_no_sw = [(e.src, e.dst, e.rate_gbs, e.transport) for e in fabric.p2p_edges]
+    for comb in combinations(rest, half - 1):
+        left = (fixed, *comb)
+        left_set = set(left)
+        right = tuple(x for x in all_nodes if x not in left_set)
+        cap, _, _, _ = _edmonds_karp_bytes(list(all_nodes), ss_arcs_no_sw, left, right)
+        if cap < min_ss_cap:
+            min_ss_cap = cap
+            worst_cut_pair = (left, right)
+
+    assert worst_cut_pair is not None
+    # Exact AllReduce cut volume across (L, R): 2 * |L|*|R|/N * msg_bytes (reduce-scatter + all-gather).
+    bis_bytes = max(1, int(round((2.0 * half * (n_all - half) / max(1, n_all)) * float(msg_bytes))))
+    bis_no_sw = solve_multitransport_flow_lp(
+        fabric, worst_cut_pair[0], worst_cut_pair[1], bis_bytes, include_switches=False
+    )
+    bis_with_sw = solve_multitransport_flow_lp(
+        fabric, worst_cut_pair[0], worst_cut_pair[1], bis_bytes, include_switches=True
+    )
+
+    # Degraded-vs-RDMA cut (exact AllReduce crossing volume = 2 * |deg|*|fast|/N * msg_bytes).
+    deg_cut_bytes = (
+        max(1, int(round((2.0 * len(deg_nodes) * len(fast_nodes) / max(1, n_all)) * float(msg_bytes))))
+        if (deg_nodes and fast_nodes)
+        else bis_bytes
+    )
+    deg_ar_no_sw = (
+        solve_multitransport_flow_lp(fabric, deg_nodes, fast_nodes, deg_cut_bytes, include_switches=False)
+        if (deg_nodes and fast_nodes)
+        else bis_no_sw
+    )
+    deg_ar_with_sw = (
+        solve_multitransport_flow_lp(fabric, deg_nodes, fast_nodes, deg_cut_bytes, include_switches=True)
+        if (deg_nodes and fast_nodes)
+        else bis_with_sw
+    )
+
+    # Per-node egress/ingress constraint (2 phases: reduce-scatter + all-gather, each (N-1)/N * B).
+    node_phase_bytes = max(1, int(round(((n_all - 1) / max(1, n_all)) * float(msg_bytes))))
+    max_node_no_sw_us = 0.0
+    max_node_with_sw_us = 0.0
+    node_certs_ok = True
+    for u in all_nodes:
+        others = tuple(v for v in all_nodes if v != u)
+        pn = solve_multitransport_flow_lp(fabric, (u,), others, node_phase_bytes, include_switches=False)
+        ps = solve_multitransport_flow_lp(fabric, (u,), others, node_phase_bytes, include_switches=True)
+        node_certs_ok = node_certs_ok and pn.certificate_ok and ps.certificate_ok
+        # 2x for reduce-scatter + all-gather across node u's incident links
+        max_node_no_sw_us = max(max_node_no_sw_us, 2.0 * pn.makespan_us)
+        max_node_with_sw_us = max(max_node_with_sw_us, 2.0 * ps.makespan_us)
+
+    # Multi-hop diameter latency floor (at least 2*diam_lat for scatter+gather across graph).
+    worst_no_sw_us = max(bis_no_sw.makespan_us, deg_ar_no_sw.makespan_us, max_node_no_sw_us)
+    worst_with_sw_us = max(bis_with_sw.makespan_us, deg_ar_with_sw.makespan_us, max_node_with_sw_us)
+
+    # Also evaluate exact 1-hop acyclic direct-ring makespan on the 9-node RDMA subgraph
+    # (beats flat ring latency at small B!).
+    from .topology import solve_acyclic_direct_phases
+
+    if k_fast > 1:
+        sched_fast = solve_acyclic_direct_phases(rdma_topo, fast_nodes, msg_bytes=int(msg_bytes))
+        if sched_fast.covers_all_pairs and math.isfinite(sched_fast.est_reduce_us):
+            rdma_ar_us = min(rdma_ar_us, float(sched_fast.est_reduce_us))
+
+    sw_gain_gbs = max(0.0, cut_with_sw.effective_bw_gbs - cut_no_sw.effective_bw_gbs)
+    sw_speedup_pct = (
+        100.0 * (worst_no_sw_us - worst_with_sw_us) / max(worst_no_sw_us, 1e-9)
+        if worst_no_sw_us > 0.0
+        else 0.0
+    )
+
+    # 4. Optimal stratum choice (pure objective comparison, zero magic byte thresholds):
+    #    Compare work-rate (throughput per step across active nodes):
+    #    joint 12-node step time vs 9-node RDMA-only step time scaled by 12/9 compute ratio.
+    t_joint_12 = float(local_compute_us) + worst_with_sw_us
+    t_rdma_9_scaled = (float(n_all) / max(1.0, float(k_fast))) * (
+        float(local_compute_us) + rdma_ar_us
+    )
+    rec_mode = (
+        "joint_12node_multitransport"
+        if t_joint_12 <= t_rdma_9_scaled
+        else "split_tp_rdma_pp_degraded"
+    )
+
+    # 5. Effective per-node compute shares combining DRAM BW, socket-copy DRAM tax, and egress cap.
+    raw_weights: list[tuple[str, float]] = []
+    for nid, arch in fabric.nodes:
+        out_edges = [e for e in fabric.p2p_edges if e.src == nid]
+        egress = sum(e.rate_gbs for e in out_edges)
+        avg_amp = (
+            sum(e.rate_gbs * e.dram_amplification for e in out_edges) / max(egress, 1e-9)
+            if out_edges
+            else 1.0
+        )
+        for sw in fabric.switched_domains:
+            if nid in sw.members:
+                egress += sw.port_rate_gbs
+        # Net DRAM available for compute after full-duplex wire amplification tax:
+        eff_dram = max(1.0, arch.total_dram_bw_gbs * arch.mem_bw_efficiency - 2.0 * egress * (avg_amp - 1.0))
+        # Latency-attenuated egress weight at msg_bytes:
+        min_lat = min((e.latency_us for e in out_edges), default=1.0)
+        eff_egress = float(msg_bytes) / max(
+            min_lat * 1e3 + float(msg_bytes) / max(egress, 1e-9), 1e-9
+        )
+        raw_weights.append((nid, math.sqrt(eff_dram * max(eff_egress, 1e-6))))
+    tot_w = sum(w for _, w in raw_weights) or 1.0
+    shares = tuple((nid, round(w / tot_w, 5)) for nid, w in raw_weights)
+
+    return HeterogeneousStratumPlan(
+        msg_bytes=int(msg_bytes),
+        fast_rdma_nodes=fast_nodes,
+        degraded_nodes=deg_nodes,
+        rdma_ring_allreduce_us=round(rdma_ar_us, 4),
+        all12_tb4_only_makespan_us=round(worst_no_sw_us, 4),
+        all12_with_switch_makespan_us=round(worst_with_sw_us, 4),
+        switch_speedup_pct=round(sw_speedup_pct, 4),
+        degraded_cut_tb4_only_us=cut_no_sw.makespan_us,
+        degraded_cut_with_switch_us=cut_with_sw.makespan_us,
+        degraded_cut_switch_gain_gbs=round(sw_gain_gbs, 4),
+        recommended_mode=rec_mode,
+        node_compute_shares=shares,
+        flow_certificate_ok=(
+            cut_no_sw.certificate_ok
+            and cut_with_sw.certificate_ok
+            and bis_no_sw.certificate_ok
+            and bis_with_sw.certificate_ok
+            and node_certs_ok
+        ),
+    )
+
+
 __all__ = [
     "ClusterGraph",
     "CodecStructure",
@@ -2336,15 +3009,20 @@ __all__ = [
     "CutCommCost",
     "DieArch",
     "DmaDriverCaps",
+    "HeterogeneousFabricGraph",
+    "HeterogeneousStratumPlan",
     "HwOperand",
     "LocalKernelCost",
     "M4_PRO_NODE",
     "M5_MAX_NODE",
     "M5_ULTRA_NODE",
+    "M6_NODE",
     "MmaUnitSpec",
+    "MultiTransportFlowPlan",
     "NODE_REGISTRY",
     "NodeArch",
     "RTX_5090_NODE",
+    "SwitchedDomainCap",
     "TILE_PLAN_16X16_KS2",
     "TILE_PLAN_32X32_KS4",
     "TILE_PLAN_64X64_DB",
@@ -2352,6 +3030,8 @@ __all__ = [
     "TRANSPORT_DIRECT_RING",
     "TilePlan",
     "TilingFeasibility",
+    "TransportEdgeCap",
+    "TransportProfile",
     "calibrate_node_arch_from_points",
     "derive_active_die_bw",
     "derive_codec_bw",
@@ -2367,7 +3047,9 @@ __all__ = [
     "rebalance_cluster_from_observations",
     "register_node_arch",
     "solve_graph_transport_plan",
+    "solve_heterogeneous_stratum_partition",
     "solve_multipath_flow",
+    "solve_multitransport_flow_lp",
     "solve_tile_plan",
     "verify_crossing_plan",
 ]

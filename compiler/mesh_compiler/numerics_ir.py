@@ -56,6 +56,7 @@ from .hardware_model import (
     M4_PRO_NODE,
     M5_MAX_NODE,
     M5_ULTRA_NODE,
+    M6_NODE,
     NODE_REGISTRY,
     NodeArch,
     RTX_5090_NODE,
@@ -7362,7 +7363,9 @@ def _node_arch_from_air_cap(cap: Any) -> NodeArch:
     sil = str(getattr(cap, "apple_silicon_capability", "") or getattr(cap, "key", "")).lower()
     if "m5_ultra" in sil:
         base = M5_ULTRA_NODE
-    elif "m5" in sil or "m6" in sil:
+    elif "m6" in sil:
+        base = M6_NODE
+    elif "m5" in sil:
         base = M5_MAX_NODE
     elif "m4" in sil or int(getattr(cap, "abi_version", 2)) < 2:
         base = M4_PRO_NODE
