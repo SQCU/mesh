@@ -59,6 +59,14 @@ struct mesh_switch_counters {
 
 enum child_state { CHILD_STARTED, CHILD_DEVICE_OPEN, CHILD_LANES_MADE, CHILD_SERVING, CHILD_LEAVING };
 
+#define MESH_GPU_RINGS 8u
+#define MESH_GPU_RING_SLOTS 256u
+struct mesh_gpu_ring {
+  _Alignas(64) _Atomic uint64_t owner;
+  _Alignas(64) _Atomic uint64_t cons;
+  _Alignas(64) _Atomic uint64_t slots[MESH_GPU_RING_SLOTS];
+};
+
 _Static_assert(2*MESH_LINK_STREAMS<=8,"a port's plan a byte of its line");
 struct mesh_switch {
   uint32_t magic,padding;
@@ -72,6 +80,7 @@ struct mesh_switch {
   struct mesh_switch_lane lane[MESH_SWITCH_LANES];
   struct mesh_switch_counters counters[MESH_SWITCH_LOGS];
   struct mesh_c2_bucket c2_stash[MESH_C2_BUCKETS];
+  struct mesh_gpu_ring gpu_rings[MESH_GPU_RINGS];
 };
 _Static_assert(sizeof(struct mesh_switch)<=MESH_SWITCH_BYTES,"switch fits in MESH_SWITCH_BYTES");
 _Static_assert(sizeof(((struct mesh_switch *)0)->port)==64,"port lines one cache line");

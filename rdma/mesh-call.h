@@ -97,6 +97,13 @@ int mesh_entry_red(struct mesh_ctx *ctx, uint32_t index, struct mesh_entry_info 
 void *mesh_page_ptr(struct mesh_ctx *ctx, uint32_t page);
 uint32_t mesh_nodes_reached(struct hdr *M, struct mesh_reach *out, uint32_t room);
 
+int mesh_gpu_ring_acquire(struct mesh_ctx *ctx, int *out_ring_id, void **out_slots, uint32_t *out_num_slots);
+void mesh_gpu_ring_release(struct mesh_ctx *ctx, int ring_id, uint64_t prod);
+uint32_t mesh_static_desc_build(struct mesh_ctx *ctx, const struct mesh_xfer *xfers, uint32_t count,
+                                uint32_t *out_desc_pages, uint32_t max_desc_pages, uint32_t *out_desc_count);
+void mesh_static_desc_free(struct mesh_ctx *ctx, const uint32_t *desc_pages, uint32_t desc_count,
+                           const uint32_t *pinned_src_pages, uint32_t pinned_count);
+
 #ifdef __cplusplus
 }
 #endif

@@ -198,6 +198,9 @@ struct CrossingSlot {
   id<MTLBuffer> land_buf = nil;
   uint32_t active_db_slot = 0;
   uint64_t active_db_seq = 0;
+  bool direct_gpu_ring = false;
+  uint32_t static_desc_head[kGenSlots] = {MESH_PAGE_NONE, MESH_PAGE_NONE, MESH_PAGE_NONE, MESH_PAGE_NONE};
+  uint32_t static_src_page[kGenSlots] = {MESH_PAGE_NONE, MESH_PAGE_NONE, MESH_PAGE_NONE, MESH_PAGE_NONE};
 };
 
 struct RingWeightSlot {
@@ -327,7 +330,8 @@ inline uint mesh_poll_land(const device ulong* W, uint idx, uint want_tag) {
     ulong w = *wp;
     uint lo = uint(w & 0xfffffffful);
     uint tag = uint(w >> 48);
-    if (lo != 0u && lo != 0xffffffffu && (want_tag == 0u || tag >= want_tag)) {
+    const bool ok = (want_tag & 0x8000u) ? (tag == want_tag) : (want_tag == 0u || tag >= want_tag);
+    if (lo != 0u && lo != 0xffffffffu && ok) {
       mesh_sys_fence();
       return lo - 1u;
     }
@@ -489,12 +493,14 @@ kernel void mg_nvfp4_gather_sum(const device ulong *table [[buffer(0)]], const d
                                 uint lane [[thread_index_in_simdgroup]],
                                 uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint ranks = cfg[0], me = cfg[1], ppf = cfg[2], lbase = cfg[3], total_blocks = cfg[4], pmask_raw = cfg[8];
+  const bool no_retire = (cfg[5] == 0xffffffffu);
+  const uint want_ep = no_retire ? cfg[6] : 0u;
   const bool skip_own = (pmask_raw & 0x80000000u) != 0u;
   const uint pmask = pmask_raw & 0x7fffffffu;
   threadgroup uint tg_phys[8];
   if (i < ranks) {
     const bool active = (i != me) && (pmask == 0u || ((pmask >> i) & 1u) != 0u);
-    tg_phys[i] = active ? mesh_poll_land(table, land[lbase + i * ppf + pg], 0u) : 0xffffffffu;
+    tg_phys[i] = active ? mesh_poll_land(table, land[lbase + i * ppf + pg], want_ep) : 0xffffffffu;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint blk0 = pg * 113u;
@@ -511,11 +517,13 @@ kernel void mg_nvfp4_gather_sum(const device ulong *table [[buffer(0)]], const d
     const uint pair = block * 32u + lane;
     out[pair] = bfloat2((skip_own ? float2(0.0f) : float2(own[pair])) + sum);
   }
-  threadgroup_barrier(mem_flags::mem_device);
-  if (i == 0u) {
-    if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == ppf - 1u) {
-      atomic_store_explicit(rdone, 0u, memory_order_relaxed);
-      mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+  if (!no_retire) {
+    threadgroup_barrier(mem_flags::mem_device);
+    if (i == 0u) {
+      if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == ppf - 1u) {
+        atomic_store_explicit(rdone, 0u, memory_order_relaxed);
+        mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+      }
     }
   }
 }
@@ -528,12 +536,14 @@ kernel void mg_had6_gather_sum(const device ulong *table [[buffer(0)]], const de
                                uint lane [[thread_index_in_simdgroup]],
                                uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint ranks = cfg[0], me = cfg[1], ppf = cfg[2], lbase = cfg[3], total_blocks = cfg[4], pmask_raw = cfg[8];
+  const bool no_retire = (cfg[5] == 0xffffffffu);
+  const uint want_ep = no_retire ? cfg[6] : 0u;
   const bool skip_own = (pmask_raw & 0x80000000u) != 0u;
   const uint pmask = pmask_raw & 0x7fffffffu;
   threadgroup uint tg_phys[8];
   if (i < ranks) {
     const bool active = (i != me) && (pmask == 0u || ((pmask >> i) & 1u) != 0u);
-    tg_phys[i] = active ? mesh_poll_land(table, land[lbase + i * ppf + pg], 0u) : 0xffffffffu;
+    tg_phys[i] = active ? mesh_poll_land(table, land[lbase + i * ppf + pg], want_ep) : 0xffffffffu;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint blk0 = pg * 78u;
@@ -552,11 +562,13 @@ kernel void mg_had6_gather_sum(const device ulong *table [[buffer(0)]], const de
     const uint pair = block * 32u + lane;
     out[pair] = bfloat2((skip_own ? float2(0.0f) : float2(own[pair])) + float2(a, b));
   }
-  threadgroup_barrier(mem_flags::mem_device);
-  if (i == 0u) {
-    if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == ppf - 1u) {
-      atomic_store_explicit(rdone, 0u, memory_order_relaxed);
-      mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+  if (!no_retire) {
+    threadgroup_barrier(mem_flags::mem_device);
+    if (i == 0u) {
+      if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == ppf - 1u) {
+        atomic_store_explicit(rdone, 0u, memory_order_relaxed);
+        mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+      }
     }
   }
 }
@@ -570,6 +582,8 @@ kernel void mg_nvfp4_gather_sum_qi8(const device ulong *table [[buffer(0)]], con
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint ranks = cfg[0], me = cfg[1], ppf = cfg[2], lbase = cfg[3], rows = cfg[4];
+  const bool no_retire = (cfg[5] == 0xffffffffu);
+  const uint want_ep = no_retire ? cfg[6] : 0u;
   const uint pmask_raw = cfg[8], bpr = cfg[9];
   const bool skip_own = (pmask_raw & 0x80000000u) != 0u;
   const uint pmask = pmask_raw & 0x7fffffffu;
@@ -583,7 +597,7 @@ kernel void mg_nvfp4_gather_sum_qi8(const device ulong *table [[buffer(0)]], con
     const uint r = i / npg;
     const uint po = i % npg;
     const bool active = (r != me) && (pmask == 0u || ((pmask >> r) & 1u) != 0u);
-    tg_phys[r * 4u + po] = active ? mesh_poll_land(table, land[lbase + r * ppf + pg0 + po], 0u) : 0xffffffffu;
+    tg_phys[r * 4u + po] = active ? mesh_poll_land(table, land[lbase + r * ppf + pg0 + po], want_ep) : 0xffffffffu;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (i == 0u) mesh_sys_fence();
@@ -619,11 +633,13 @@ kernel void mg_nvfp4_gather_sum_qi8(const device ulong *table [[buffer(0)]], con
     const uint pair = (blk0 + b) * 32u + lane;
     out_i8[pair] = char2(clamp(rint(res * inv_s), -127.0f, 127.0f));
   }
-  threadgroup_barrier(mem_flags::mem_device);
-  if (i == 0u) {
-    if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u) {
-      atomic_store_explicit(rdone, 0u, memory_order_relaxed);
-      mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+  if (!no_retire) {
+    threadgroup_barrier(mem_flags::mem_device);
+    if (i == 0u) {
+      if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u) {
+        atomic_store_explicit(rdone, 0u, memory_order_relaxed);
+        mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+      }
     }
   }
 }
@@ -637,6 +653,8 @@ kernel void mg_had6_gather_sum_qi8(const device ulong *table [[buffer(0)]], cons
                                    uint lane [[thread_index_in_simdgroup]],
                                    uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint ranks = cfg[0], me = cfg[1], ppf = cfg[2], lbase = cfg[3], rows = cfg[4];
+  const bool no_retire = (cfg[5] == 0xffffffffu);
+  const uint want_ep = no_retire ? cfg[6] : 0u;
   const uint pmask_raw = cfg[8], bpr = cfg[9];
   const bool skip_own = (pmask_raw & 0x80000000u) != 0u;
   const uint pmask = pmask_raw & 0x7fffffffu;
@@ -650,7 +668,7 @@ kernel void mg_had6_gather_sum_qi8(const device ulong *table [[buffer(0)]], cons
     const uint r = i / npg;
     const uint po = i % npg;
     const bool active = (r != me) && (pmask == 0u || ((pmask >> r) & 1u) != 0u);
-    tg_phys[r * 4u + po] = active ? mesh_poll_land(table, land[lbase + r * ppf + pg0 + po], 0u) : 0xffffffffu;
+    tg_phys[r * 4u + po] = active ? mesh_poll_land(table, land[lbase + r * ppf + pg0 + po], want_ep) : 0xffffffffu;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (i == 0u) mesh_sys_fence();
@@ -688,11 +706,13 @@ kernel void mg_had6_gather_sum_qi8(const device ulong *table [[buffer(0)]], cons
     const uint pair = (blk0 + b) * 32u + lane;
     out_i8[pair] = char2(clamp(rint(res * inv_s), -127.0f, 127.0f));
   }
-  threadgroup_barrier(mem_flags::mem_device);
-  if (i == 0u) {
-    if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u) {
-      atomic_store_explicit(rdone, 0u, memory_order_relaxed);
-      mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+  if (!no_retire) {
+    threadgroup_barrier(mem_flags::mem_device);
+    if (i == 0u) {
+      if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u) {
+        atomic_store_explicit(rdone, 0u, memory_order_relaxed);
+        mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+      }
     }
   }
 }
@@ -708,6 +728,8 @@ kernel void mg_nvfp4_gather_res_norm(const device ulong *table [[buffer(0)]], co
                                      uint lane [[thread_index_in_simdgroup]],
                                      uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint ranks = cfg[0], me = cfg[1], ppf = cfg[2], lbase = cfg[3], rows = cfg[4];
+  const bool no_retire = (cfg[5] == 0xffffffffu);
+  const uint want_ep = no_retire ? cfg[6] : 0u;
   const uint pmask_raw = cfg[8], bpr = cfg[9], rn_flags = cfg[10];
   const bool skip_own = (pmask_raw & 0x80000000u) != 0u;
   const uint pmask = pmask_raw & 0x7fffffffu;
@@ -724,7 +746,7 @@ kernel void mg_nvfp4_gather_res_norm(const device ulong *table [[buffer(0)]], co
     const uint r = i / npg;
     const uint po = i % npg;
     const bool active = (r != me) && (pmask == 0u || ((pmask >> r) & 1u) != 0u);
-    tg_phys[r * 4u + po] = active ? mesh_poll_land(table, land[lbase + r * ppf + pg0 + po], 0u) : 0xffffffffu;
+    tg_phys[r * 4u + po] = active ? mesh_poll_land(table, land[lbase + r * ppf + pg0 + po], want_ep) : 0xffffffffu;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (i == 0u) mesh_sys_fence();
@@ -791,11 +813,13 @@ kernel void mg_nvfp4_gather_res_norm(const device ulong *table [[buffer(0)]], co
       }
     }
   }
-  threadgroup_barrier(mem_flags::mem_device);
-  if (i == 0u) {
-    if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u) {
-      atomic_store_explicit(rdone, 0u, memory_order_relaxed);
-      mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+  if (!no_retire) {
+    threadgroup_barrier(mem_flags::mem_device);
+    if (i == 0u) {
+      if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u) {
+        atomic_store_explicit(rdone, 0u, memory_order_relaxed);
+        mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+      }
     }
   }
 }
@@ -811,6 +835,8 @@ kernel void mg_had6_gather_res_norm(const device ulong *table [[buffer(0)]], con
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint ranks = cfg[0], me = cfg[1], ppf = cfg[2], lbase = cfg[3], rows = cfg[4];
+  const bool no_retire = (cfg[5] == 0xffffffffu);
+  const uint want_ep = no_retire ? cfg[6] : 0u;
   const uint pmask_raw = cfg[8], bpr = cfg[9], rn_flags = cfg[10];
   const bool skip_own = (pmask_raw & 0x80000000u) != 0u;
   const uint pmask = pmask_raw & 0x7fffffffu;
@@ -827,7 +853,7 @@ kernel void mg_had6_gather_res_norm(const device ulong *table [[buffer(0)]], con
     const uint r = i / npg;
     const uint po = i % npg;
     const bool active = (r != me) && (pmask == 0u || ((pmask >> r) & 1u) != 0u);
-    tg_phys[r * 4u + po] = active ? mesh_poll_land(table, land[lbase + r * ppf + pg0 + po], 0u) : 0xffffffffu;
+    tg_phys[r * 4u + po] = active ? mesh_poll_land(table, land[lbase + r * ppf + pg0 + po], want_ep) : 0xffffffffu;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (i == 0u) mesh_sys_fence();
@@ -896,11 +922,13 @@ kernel void mg_had6_gather_res_norm(const device ulong *table [[buffer(0)]], con
       }
     }
   }
-  threadgroup_barrier(mem_flags::mem_device);
-  if (i == 0u) {
-    if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u) {
-      atomic_store_explicit(rdone, 0u, memory_order_relaxed);
-      mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+  if (!no_retire) {
+    threadgroup_barrier(mem_flags::mem_device);
+    if (i == 0u) {
+      if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u) {
+        atomic_store_explicit(rdone, 0u, memory_order_relaxed);
+        mesh_ring_ret(db, cfg[5], ulong(cfg[6]) | (ulong(cfg[7]) << 32));
+      }
     }
   }
 }
@@ -916,6 +944,8 @@ kernel void mg_gather_res_norm_bf16(const device ulong *table [[buffer(0)]], con
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint ranks = cfg[0], me = cfg[1], ppf = cfg[2], lbase = cfg[3], rows = cfg[4];
+  const bool no_retire = (cfg[5] == 0xffffffffu);
+  const uint want_ep = no_retire ? cfg[6] : 0u;
   const uint pmask_raw = cfg[8], bpr = cfg[9], rn_flags = cfg[10];
   const bool skip_own = (pmask_raw & 0x80000000u) != 0u;
   const uint pmask = pmask_raw & 0x7fffffffu;
@@ -936,7 +966,7 @@ kernel void mg_gather_res_norm_bf16(const device ulong *table [[buffer(0)]], con
       const uint r = idx / npg;
       const uint po = idx % npg;
       const bool active = (r != me) && (pmask == 0u || ((pmask >> r) & 1u) != 0u);
-      tg_phys[r * 8u + po] = active ? mesh_poll_land(table, land[lbase + r * ppf + pg0 + po], 0u) : 0xffffffffu;
+      tg_phys[r * 8u + po] = active ? mesh_poll_land(table, land[lbase + r * ppf + pg0 + po], want_ep) : 0xffffffffu;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (i == 0u) mesh_sys_fence();
@@ -1005,7 +1035,7 @@ kernel void mg_gather_res_norm_bf16(const device ulong *table [[buffer(0)]], con
       }
     }
   }
-  if (do_wait) {
+  if (do_wait && !no_retire) {
     threadgroup_barrier(mem_flags::mem_device);
     if (i == 0u) {
       if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u) {
@@ -1017,6 +1047,11 @@ kernel void mg_gather_res_norm_bf16(const device ulong *table [[buffer(0)]], con
 }
 kernel void mg_crossing_retire(device ulong *db [[buffer(0)]], constant ulong2 &args [[buffer(1)]]) {
   mesh_ring_ret(db, uint(args.x), args.y);
+}
+kernel void mg_gpu_direct_push(device ulong *ring_slots [[buffer(0)]], constant ulong2 &args [[buffer(1)]]) {
+  mesh_sys_fence();
+  ((volatile coherent(system) device ulong *)ring_slots)[args.x] = args.y;
+  mesh_sys_fence();
 }
 // The rank offsets bind row ownership for this bucket. Router metadata follows
 // the activation in each dispatch row, so a single doorbell publishes all three operands.
@@ -1469,7 +1504,9 @@ template <typename T>
     device ulong* db [[buffer(2)]], device atomic_uint* done [[buffer(3)]],
     constant uint* cfg [[buffer(4)]], // n, db_slot, seq_lo, seq_hi, widen_f32
     uint k [[thread_position_in_grid]], uint i [[thread_index_in_threadgroup]], uint groups [[threadgroups_per_grid]]) {
-  const uint n = cfg[0], widen = cfg[4];
+  const uint n = cfg[0], widen_raw = cfg[4];
+  const bool direct_push = (widen_raw & 0x8000u) != 0u;
+  const uint widen = widen_raw & 0x7fffu;
   if (widen) {
     const uint base = k * 4u;
     if (base < n) {
@@ -1491,7 +1528,12 @@ template <typename T>
   if (i == 0 && last) {
     atomic_store_explicit(done, 0u, memory_order_relaxed);
     ulong seq = ulong(cfg[2]) | (ulong(cfg[3]) << 32);
-    mesh_ring_pub(db, cfg[1], seq);
+    if (direct_push) {
+      ((volatile coherent(system) device ulong*)db)[ulong(cfg[1])] = seq;
+      mesh_sys_fence();
+    } else {
+      mesh_ring_pub(db, cfg[1], seq);
+    }
   }
 }
 template [[host_name("mg_write_pub_bf16")]] [[kernel]] void mg_write_pub<bfloat>(device const bfloat*, device uchar*, device ulong*, device atomic_uint*, constant uint*, uint, uint, uint);
@@ -1499,11 +1541,13 @@ template [[host_name("mg_write_pub_f32")]] [[kernel]] void mg_write_pub<float>(d
 
 [[kernel]] void mg_had8_pub_bf16(device const bfloat* x [[buffer(0)]], device uchar* send [[buffer(1)]],
     device ulong* db [[buffer(2)]], device atomic_uint* done [[buffer(3)]],
-    constant uint* cfg [[buffer(4)]], // n_blks, db_slot, seq_lo, seq_hi, wire_mode
+    constant uint* cfg [[buffer(4)]], // n_blks, db_slot, seq_lo, seq_hi, wire_mode(|0x8000=direct)
     uint pg [[threadgroup_position_in_grid]], uint groups [[threadgroups_per_grid]],
     uint i [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint n_blks = cfg[0];
-  const uint wmode = cfg[4];
+  const uint wmode_raw = cfg[4];
+  const bool direct_push = (wmode_raw & 0x8000u) != 0u;
+  const uint wmode = wmode_raw & 0x7fffu;
   const uint bpp = (wmode == 7u) ? 113u : ((wmode == 6u) ? 78u : 60u);
   const uint bsz = (wmode == 7u) ? 36u : ((wmode == 6u) ? 52u : 68u);
   const uint blk0 = pg * bpp;
@@ -1541,7 +1585,12 @@ template [[host_name("mg_write_pub_f32")]] [[kernel]] void mg_write_pub<float>(d
     if (atomic_fetch_add_explicit(done, 1u, memory_order_relaxed) == groups - 1u) {
       atomic_store_explicit(done, 0u, memory_order_relaxed);
       ulong seq = ulong(cfg[2]) | (ulong(cfg[3]) << 32);
-      mesh_ring_pub(db, cfg[1], seq);
+      if (direct_push) {
+        ((volatile coherent(system) device ulong*)db)[ulong(cfg[1])] = seq;
+        mesh_sys_fence();
+      } else {
+        mesh_ring_pub(db, cfg[1], seq);
+      }
     }
   }
 }
@@ -1559,6 +1608,8 @@ template <typename T, uint READS = 4>
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint ranks = cfg[1], me = cfg[2], dim = cfg[3], twice = cfg[4], scaled = cfg[5];
   const uint wmode = cfg[6], ppf = cfg[7], lbase = cfg[8], flags = cfg[12];
+  const bool no_retire = (cfg[9] == 0xffffffffu);
+  const uint want_ep = no_retire ? cfg[10] : 0u;
   const bool has_res = (flags & 1u) != 0u;
   const bool has_w1 = (flags & 2u) != 0u;
   const bool pure_sum = (flags & 4u) != 0u;
@@ -1594,7 +1645,7 @@ template <typename T, uint READS = 4>
         const uint q = idx / npg;
         const uint po = idx % npg;
         const bool active = (q != me) && (pmask == 0u || ((pmask >> q) & 1u) != 0u);
-        tg_phys[q * 8u + po] = active ? mesh_poll_land(W, land_idx[lbase + q * ppf + pg0 + po], 0u) : 0xffffffffu;
+        tg_phys[q * 8u + po] = active ? mesh_poll_land(W, land_idx[lbase + q * ppf + pg0 + po], want_ep) : 0xffffffffu;
       }
     } else {
       if (i < npg) tg_phys[i] = mesh_poll_land(W, land_idx[lbase + pg0 + i], ranks - 1u);
@@ -1832,7 +1883,7 @@ template <typename T, uint READS = 4>
     }
   }
 
-  if (do_wait) {
+  if (do_wait && !no_retire) {
     threadgroup_barrier(mem_flags::mem_device);
     if (i == 0) {
       if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u) {
@@ -1858,6 +1909,8 @@ template [[host_name("mg_sum_norm_f32_w8")]] [[kernel]] void mg_sum_norm<float, 
     uint i [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]], uint rows [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint ranks = cfg[1], me = cfg[2], dim = cfg[3], twice = cfg[4], wmode = cfg[6], ppf = cfg[7], lbase = cfg[8], flags = cfg[12];
+  const bool no_retire = (cfg[9] == 0xffffffffu);
+  const uint want_ep = no_retire ? cfg[10] : 0u;
   const bool has_res = (flags & 1u) != 0u;
   const bool has_w1 = (flags & 2u) != 0u;
   const bool pure_sum = (flags & 4u) != 0u;
@@ -1880,7 +1933,7 @@ template [[host_name("mg_sum_norm_f32_w8")]] [[kernel]] void mg_sum_norm<float, 
       for (uint idx = i; idx < total_polls; idx += n_sgs * 32u) {
         const uint q = idx / npg;
         const uint po = idx % npg;
-        tg_phys[q * 8u + po] = (q == me) ? 0xffffffffu : mesh_poll_land(W, land_idx[lbase + q * ppf + pg0 + po], 0u);
+        tg_phys[q * 8u + po] = (q == me) ? 0xffffffffu : mesh_poll_land(W, land_idx[lbase + q * ppf + pg0 + po], want_ep);
       }
     } else {
       for (uint idx = i; idx < npg; idx += n_sgs * 32u) {
@@ -2009,7 +2062,7 @@ template [[host_name("mg_sum_norm_f32_w8")]] [[kernel]] void mg_sum_norm<float, 
     }
   }
 
-  if (do_wait) {
+  if (do_wait && !no_retire) {
     threadgroup_barrier(mem_flags::mem_device);
     if (i == 0) {
       if (atomic_fetch_add_explicit(rdone, 1u, memory_order_relaxed) == rows - 1u) {
@@ -4056,6 +4109,13 @@ struct mesh_graph {
   NSUInteger arena_bias = 0;
   id<MTLBuffer> db_buf = nil;
   Doorbell *db = nullptr;
+  int gpu_ring_id = -1;
+  id<MTLBuffer> gpu_ring_buf = nil;
+  NSUInteger gpu_ring_bias = 0;
+  uint32_t gpu_ring_slots = 0;
+  uint64_t gpu_ring_prod = 0;
+  std::vector<uint32_t> static_desc_pages;
+  std::vector<uint32_t> static_pinned_pages;
   id<MTLBuffer> counter_buf = nil; // [0..4095]: pub_done, [4096..8191]: ret_done, [8192..16383]: moe_route_done
   id<MTLBuffer> ctrl_scratch = nil; // 16 slots x 32KB = 512KB for concurrent fused loop controllers
 
@@ -4938,6 +4998,21 @@ static inline void encode_doorbell_pub(mesh_graph *g, id<MTLComputeCommandEncode
   [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
 }
 
+static inline uint16_t crossing_epoch(const mesh_graph *g, uint32_t cid) {
+  const uint32_t nc = std::max<uint32_t>(1u, static_cast<uint32_t>(g->crossings.size()));
+  const uint32_t seq = static_cast<uint32_t>((g->step_gen * static_cast<uint64_t>(nc) + cid) & 0x7FFFu);
+  return static_cast<uint16_t>(0x8000u | seq);
+}
+
+static inline void encode_gpu_direct_push(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
+                                          uint32_t rslot, uint64_t tok) {
+  const uint64_t args[2] = {rslot, tok};
+  [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_gpu_direct_push")];
+  [enc setBuffer:g->gpu_ring_buf offset:g->gpu_ring_bias atIndex:0];
+  [enc setBytes:args length:sizeof(args) atIndex:1];
+  [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+}
+
 static inline void emit_buf_barrier(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> b) {
   if (b) {
     id<MTLResource> r = b;
@@ -4963,11 +5038,26 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
                                   ? buf_mesh0_page_at(g, by.mtl, by.off, uint64_t(M) * N * (op.dtype == MG_DTYPE_F32 ? 4u : 2u))
                                   : MESH_PAGE_NONE;
 
+  uint32_t direct_rslot = 0;
+  uint64_t direct_tok = 0;
+  const bool use_direct_ring = do_pub && !is_packed && (zc_by_page != MESH_PAGE_NONE) &&
+                               g->gpu_ring_id >= 0 && c->direct_gpu_ring &&
+                               c->static_desc_head[g_slot] != MESH_PAGE_NONE &&
+                               c->static_src_page[g_slot] == zc_by_page;
+
   if (do_pub && !is_packed) {
-    const uint32_t kind = (c->wire_mode == MG_WIRE_GATHER) ? DB_GATHER : DB_REDUCE;
-    db_slot = alloc_db(g, kind, op.u[3], g_slot, c->pages_per_frame, c->last_page_bytes, c->red_op, seq, false, zc_by_page);
-    c->active_db_slot = db_slot;
-    c->active_db_seq = seq;
+    if (use_direct_ring) {
+      const uint16_t ep = crossing_epoch(g, op.u[3]);
+      c->active_db_slot = 0xffffffffu;
+      c->active_db_seq = ep;
+      direct_rslot = static_cast<uint32_t>((g->gpu_ring_prod++) & (g->gpu_ring_slots - 1u));
+      direct_tok = (static_cast<uint64_t>(ep) << 32) | static_cast<uint64_t>(c->static_desc_head[g_slot] + 1u);
+    } else {
+      const uint32_t kind = (c->wire_mode == MG_WIRE_GATHER) ? DB_GATHER : DB_REDUCE;
+      db_slot = alloc_db(g, kind, op.u[3], g_slot, c->pages_per_frame, c->last_page_bytes, c->red_op, seq, false, zc_by_page);
+      c->active_db_slot = db_slot;
+      c->active_db_seq = seq;
+    }
   }
 
   const bool inline_pub = do_pub && !is_packed && (zc_by_page == MESH_PAGE_NONE);
@@ -5005,7 +5095,8 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
                 threadsPerThreadgroup:MTLSizeMake(cands[ci].ntg, 1, 1)];
             if (do_pub && zc_by_page != MESH_PAGE_NONE) {
               if (concurrent) emit_buf_barrier(enc, by.mtl);
-              encode_doorbell_pub(g, enc, db_slot, seq);
+              if (use_direct_ring) encode_gpu_direct_push(g, enc, direct_rslot, direct_tok);
+              else encode_doorbell_pub(g, enc, db_slot, seq);
             }
             return;
           }
@@ -5048,7 +5139,8 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         [enc dispatchThreadgroups:MTLSizeMake(N / rows_per_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * l.sg, 1, 1)];
         if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
           if (concurrent) emit_buf_barrier(enc, by.mtl);
-          encode_doorbell_pub(g, enc, db_slot, seq);
+          if (use_direct_ring) encode_gpu_direct_push(g, enc, direct_rslot, direct_tok);
+          else encode_doorbell_pub(g, enc, db_slot, seq);
         }
         return;
       }
@@ -5079,7 +5171,8 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
           threadsPerThreadgroup:MTLSizeMake(32 * (kl / 8), 1, 1)];
       if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
         if (concurrent) emit_buf_barrier(enc, by.mtl);
-        encode_doorbell_pub(g, enc, db_slot, seq);
+        if (use_direct_ring) encode_gpu_direct_push(g, enc, direct_rslot, direct_tok);
+        else encode_doorbell_pub(g, enc, db_slot, seq);
       }
       return;
     }
@@ -5101,7 +5194,8 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         [enc dispatchThreadgroups:MTLSizeMake(tm * tn, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
           if (concurrent) emit_buf_barrier(enc, by.mtl);
-          encode_doorbell_pub(g, enc, db_slot, seq);
+          if (use_direct_ring) encode_gpu_direct_push(g, enc, direct_rslot, direct_tok);
+          else encode_doorbell_pub(g, enc, db_slot, seq);
         }
         return;
       }
@@ -5141,7 +5235,8 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       [enc dispatchThreadgroups:MTLSizeMake(tm * tn, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * sm * ks, 1, 1)];
       if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
         if (concurrent) emit_buf_barrier(enc, by.mtl);
-        encode_doorbell_pub(g, enc, db_slot, seq);
+        if (use_direct_ring) encode_gpu_direct_push(g, enc, direct_rslot, direct_tok);
+        else encode_doorbell_pub(g, enc, db_slot, seq);
       }
       return;
     }
@@ -5159,7 +5254,8 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
   if (do_pub && !is_packed) {
     if (concurrent) emit_buf_barrier(enc, by.mtl);
     if (zc_by_page != MESH_PAGE_NONE) {
-      encode_doorbell_pub(g, enc, db_slot, seq);
+      if (use_direct_ring) encode_gpu_direct_push(g, enc, direct_rslot, direct_tok);
+      else encode_doorbell_pub(g, enc, db_slot, seq);
       return;
     }
     id<MTLComputePipelineState> ppub = get_pso(g, g->lib_core, op.dtype == MG_DTYPE_F32 ? "mg_write_pub_f32" : "mg_write_pub_bf16");
@@ -5185,36 +5281,61 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
   const uint32_t zc_page = can_zc
                                ? buf_mesh0_page_at(g, bx.mtl, bx.off, static_cast<uint64_t>(c.n_elems) * c.esize)
                                : MESH_PAGE_NONE;
+  const uint32_t src_page_for_slot =
+      (zc_page != MESH_PAGE_NONE)
+          ? zc_page
+          : ((c.src_base_page != MESH_PAGE_NONE) ? (c.src_base_page + g_slot * c.pages_per_frame * c.tx_frames) : MESH_PAGE_NONE);
+  const bool use_direct_ring = (g->gpu_ring_id >= 0) && c.direct_gpu_ring &&
+                               c.static_desc_head[g_slot] != MESH_PAGE_NONE &&
+                               c.static_src_page[g_slot] == src_page_for_slot;
+  uint32_t db_slot = 0;
   uint64_t seq = 0;
-  const uint32_t db_slot = alloc_db(g, is_gather ? DB_GATHER : DB_REDUCE, cid, g_slot,
-                                    c.pages_per_frame, c.last_page_bytes, c.red_op, seq, false, zc_page);
-  c.active_db_slot = db_slot;
-  c.active_db_seq = seq;
+  uint32_t direct_rslot = 0;
+  uint64_t direct_tok = 0;
+  if (use_direct_ring) {
+    const uint16_t ep = crossing_epoch(g, cid);
+    c.active_db_slot = 0xffffffffu;
+    c.active_db_seq = ep;
+    direct_rslot = static_cast<uint32_t>((g->gpu_ring_prod++) & (g->gpu_ring_slots - 1u));
+    direct_tok = (static_cast<uint64_t>(ep) << 32) | static_cast<uint64_t>(c.static_desc_head[g_slot] + 1u);
+  } else {
+    db_slot = alloc_db(g, is_gather ? DB_GATHER : DB_REDUCE, cid, g_slot,
+                       c.pages_per_frame, c.last_page_bytes, c.red_op, seq, false, zc_page);
+    c.active_db_slot = db_slot;
+    c.active_db_seq = seq;
+  }
   if (zc_page != MESH_PAGE_NONE) {
-    encode_doorbell_pub(g, enc, db_slot, seq);
+    if (use_direct_ring) encode_gpu_direct_push(g, enc, direct_rslot, direct_tok);
+    else encode_doorbell_pub(g, enc, db_slot, seq);
     return;
   }
   const NSUInteger send_off = g->arena_bias + static_cast<NSUInteger>(c.src_base_page + g_slot * c.pages_per_frame) * MESH_PAGE_BYTES;
   const NSUInteger done_off = static_cast<NSUInteger>(cid & 255u) * 64u;
+  id<MTLBuffer> push_buf = use_direct_ring ? g->gpu_ring_buf : g->db_buf;
+  const NSUInteger push_off = use_direct_ring ? g->gpu_ring_bias : 0;
+  const uint32_t push_slot = use_direct_ring ? direct_rslot : db_slot;
+  const uint64_t push_val = use_direct_ring ? direct_tok : seq;
+  const uint32_t direct_bit = use_direct_ring ? 0x8000u : 0u;
   if (packed_wire(c.wire_mode)) {
     const uint32_t n_blks = c.n_elems / 64u;
     const uint32_t n_pgs = c.pages_per_frame;
     [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_had8_pub_bf16")];
     [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
     [enc setBuffer:g->arena_buf offset:send_off atIndex:1];
-    [enc setBuffer:g->db_buf offset:0 atIndex:2];
+    [enc setBuffer:push_buf offset:push_off atIndex:2];
     [enc setBuffer:g->counter_buf offset:done_off atIndex:3];
-    const uint32_t cfg[5] = {n_blks, db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), static_cast<uint32_t>(c.wire_mode)};
+    const uint32_t cfg[5] = {n_blks, push_slot, static_cast<uint32_t>(push_val), static_cast<uint32_t>(push_val >> 32),
+                             static_cast<uint32_t>(c.wire_mode) | direct_bit};
     [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(n_pgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   } else {
     [enc setComputePipelineState:get_pso(g, g->lib_core, dtype == MG_DTYPE_F32 ? "mg_write_pub_f32" : "mg_write_pub_bf16")];
     [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
     [enc setBuffer:g->arena_buf offset:send_off atIndex:1];
-    [enc setBuffer:g->db_buf offset:0 atIndex:2];
+    [enc setBuffer:push_buf offset:push_off atIndex:2];
     [enc setBuffer:g->counter_buf offset:done_off atIndex:3];
-    const uint32_t cfg[5] = {c.n_elems, db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32),
-                             widen ? 1u : 0u};
+    const uint32_t cfg[5] = {c.n_elems, push_slot, static_cast<uint32_t>(push_val), static_cast<uint32_t>(push_val >> 32),
+                             (widen ? 1u : 0u) | direct_bit};
     [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
     const NSUInteger n4 = c.n_elems / 4u;
     [enc dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(n4, 256), 1, 1)];
@@ -12423,6 +12544,26 @@ mesh_graph_t *mesh_graph_create(int world_size, int rank, const char *comm_id, i
       g->db_buf = [g->dev newBufferWithLength:kDbRingSize * sizeof(Doorbell) options:MTLResourceStorageModeShared];
       g->db = static_cast<Doorbell *>([g->db_buf contents]);
       memset(g->db, 0, kDbRingSize * sizeof(Doorbell));
+      const char *gd_env = getenv("MESH_GPU_DIRECT_RING");
+      if (!gd_env || gd_env[0] != '0') {
+        void *gr_slots = nullptr;
+        uint32_t gr_num = 0;
+        if (mesh_gpu_ring_acquire(&g->ctx, &g->gpu_ring_id, &gr_slots, &gr_num) == 0 && gr_slots && gr_num > 0u) {
+          const uintptr_t r_addr = reinterpret_cast<uintptr_t>(gr_slots);
+          const uintptr_t r_aln = r_addr & ~static_cast<uintptr_t>(16383u);
+          const size_t r_bytes = ((static_cast<size_t>(gr_num) * sizeof(uint64_t) + (r_addr - r_aln) + 16383u) & ~static_cast<size_t>(16383u));
+          g->gpu_ring_bias = static_cast<NSUInteger>(r_addr - r_aln);
+          g->gpu_ring_slots = gr_num;
+          g->gpu_ring_buf = [g->dev newBufferWithBytesNoCopy:reinterpret_cast<void *>(r_aln)
+                                                     length:r_bytes
+                                                    options:MTLResourceStorageModeShared
+                                                deallocator:nil];
+          if (!g->gpu_ring_buf) {
+            mesh_gpu_ring_release(&g->ctx, g->gpu_ring_id, 0u);
+            g->gpu_ring_id = -1;
+          }
+        }
+      }
       g->stop_worker.store(false);
       g->worker = std::thread(worker_fn, g);
     }
@@ -13208,6 +13349,8 @@ int mesh_graph_compile(mesh_graph_t *g) {
       std::vector<uint32_t> c_first_w(nc, UINT32_MAX), c_last_w(nc, 0u);
       std::vector<bool> c_needs_tx_slab(nc, false);
       std::vector<bool> c_seen_tx(nc, false);
+      std::vector<uint32_t> c_zc_tx_page(nc, MESH_PAGE_NONE);
+      std::vector<bool> c_zc_tx_conflict(nc, false);
       for (size_t ci = 0; ci < nc; ++ci) {
         const auto &c = g->crossings[ci];
         c_needs_tx_slab[ci] = packed_wire(c.wire_mode) || c.ep_crossing || c.is_argmax || (c.wire_mode == MG_WIRE_F32);
@@ -13217,24 +13360,34 @@ int mesh_graph_compile(mesh_graph_t *g) {
         const uint32_t w = (oi < g->op_wave.size()) ? g->op_wave[oi] : static_cast<uint32_t>(oi);
         uint32_t cid = UINT32_MAX;
         int tx_buf_id = -1;
-        if (op.kind == MG_OP_LINEAR_PUBLISH) { cid = op.u[3]; tx_buf_id = op.out[0]; }
-        else if (op.kind == MG_OP_WCODEC_LINEAR_PUBLISH) { cid = op.u[7]; tx_buf_id = op.out[0]; }
-        else if (op.kind == MG_OP_MOE_GROUPED_WCODEC_PUBLISH) { cid = op.u[5]; tx_buf_id = op.out[0]; }
+        bool is_pub_op = false;
+        if (op.kind == MG_OP_LINEAR_PUBLISH) { cid = op.u[3]; tx_buf_id = op.out[0]; is_pub_op = true; }
+        else if (op.kind == MG_OP_WCODEC_LINEAR_PUBLISH) { cid = op.u[7]; tx_buf_id = op.out[0]; is_pub_op = true; }
+        else if (op.kind == MG_OP_MOE_GROUPED_WCODEC_PUBLISH) { cid = op.u[5]; tx_buf_id = op.out[0]; is_pub_op = true; }
         else if (op.kind == MG_OP_VOCAB_ARGMAX) cid = op.u[3];
         else if (op.kind == MG_OP_HIER_SOFTMAX_REDUCE) cid = op.u[5];
         else if (op.kind == MG_OP_ALLREDUCE || op.kind == MG_OP_CROSSING_SUM_NORM ||
                  op.kind == MG_OP_CROSSING_SUM_SCONV || op.kind == MG_OP_ROUTER_SUBSPACE_ALLREDUCE ||
-                 ep_opcode(op.kind)) { cid = op.u[0]; tx_buf_id = op.in[0]; }
+                 ep_opcode(op.kind)) {
+          cid = op.u[0];
+          tx_buf_id = op.in[0];
+          is_pub_op = (op.kind == MG_OP_CROSSING_SUM_SCONV) || (op.u[4] != 2u);
+        }
         if (cid < nc) {
           if (w < c_first_w[cid]) c_first_w[cid] = w;
           if (w > c_last_w[cid]) c_last_w[cid] = w;
-          if (!c_needs_tx_slab[cid]) {
+          if (!c_needs_tx_slab[cid] && is_pub_op) {
             if (tx_buf_id >= 0 && static_cast<size_t>(tx_buf_id) < g->bufs.size()) {
               const BufSlot &tb = g->bufs[static_cast<size_t>(tx_buf_id)];
               const auto &c = g->crossings[cid];
               c_seen_tx[cid] = true;
-              if (buf_mesh0_page_at(g, tb.mtl, tb.off, static_cast<uint64_t>(c.n_elems) * c.esize) == MESH_PAGE_NONE) {
+              const uint32_t zp = buf_mesh0_page_at(g, tb.mtl, tb.off, static_cast<uint64_t>(c.n_elems) * c.esize);
+              if (zp == MESH_PAGE_NONE) {
                 c_needs_tx_slab[cid] = true;
+              } else if (c_zc_tx_page[cid] == MESH_PAGE_NONE) {
+                c_zc_tx_page[cid] = zp;
+              } else if (c_zc_tx_page[cid] != zp) {
+                c_zc_tx_conflict[cid] = true;
               }
             } else {
               c_needs_tx_slab[cid] = true;
@@ -13375,6 +13528,79 @@ int mesh_graph_compile(mesh_graph_t *g) {
         for (int r = 0; r < g->world_size; r++) {
           const uint32_t *base = gathered.data() + static_cast<size_t>(r) * total_land_idx + s.land_off;
           c.land[r].assign(base, base + cnt);
+        }
+      }
+      if (g->gpu_ring_id >= 0) {
+        std::unordered_set<uint32_t> pinned_set(g->static_pinned_pages.begin(), g->static_pinned_pages.end());
+        const uint32_t me = static_cast<uint32_t>(g->rank);
+        const uint32_t nr = static_cast<uint32_t>(g->world_size);
+        for (size_t ci = 0; ci < g->crossings.size(); ++ci) {
+          auto &c = g->crossings[ci];
+          const bool zc_ok = (!c_needs_tx_slab[ci] && !c_zc_tx_conflict[ci] && c_zc_tx_page[ci] != MESH_PAGE_NONE && g->page_table_owns_mesh0);
+          const bool slab_ok = (c_needs_tx_slab[ci] && c.src_base_page != MESH_PAGE_NONE);
+          if (!gather_wire(c.wire_mode) || c.ep_crossing || c.is_argmax || c.ep_reduce ||
+              c.prio > 0u || c.pacing_bulk8 > 0u || (!zc_ok && !slab_ok)) continue;
+          bool all_ok = true;
+          const uint32_t ppf = c.pages_per_frame;
+          for (uint32_t g_slot = 0; g_slot < kGenSlots; ++g_slot) {
+            const uint32_t src0 = zc_ok ? c_zc_tx_page[ci] : (c.src_base_page + g_slot * ppf * c.tx_frames);
+            const size_t frame_off = static_cast<size_t>(g_slot) * nr * ppf + static_cast<size_t>(me) * ppf;
+            std::vector<struct mesh_xfer> xfers;
+            xfers.reserve(static_cast<size_t>(ppf) * (nr - 1u));
+            if (!c.route_edges.empty()) {
+              for (uint32_t p0 = 0; p0 < ppf; p0 += 8u) {
+                const uint32_t p1 = std::min<uint32_t>(ppf, p0 + 8u);
+                for (const auto &re : c.route_edges) {
+                  if (re.dst_rank >= nr || re.dst_rank == me) continue;
+                  const uint32_t rs = std::max<uint32_t>(p0, re.page_start);
+                  const uint32_t re_end = std::min<uint32_t>(p1, std::min<uint32_t>(ppf, re.page_start + re.page_count));
+                  if (rs >= re_end) continue;
+                  const uint32_t dst_node = g->nodes[re.dst_rank];
+                  const uint32_t *dland = c.land[re.dst_rank].data() + frame_off;
+                  for (uint32_t p = rs; p < re_end; ++p) {
+                    xfers.push_back(mesh_xfer{
+                        .src_page = src0 + (c.tx_frames > 1 ? re.dst_rank * ppf : 0u) + p,
+                        .bytes = (p + 1u == ppf) ? c.last_page_bytes : MESH_PAGE_BYTES,
+                        .dst_node = dst_node,
+                        .dst_index = dland[p],
+                    });
+                  }
+                }
+              }
+            } else {
+              for (uint32_t p0 = 0; p0 < ppf; p0 += 8u) {
+                const uint32_t p1 = std::min<uint32_t>(ppf, p0 + 8u);
+                for (uint32_t r = 0; r < nr; ++r) {
+                  if (r == me) continue;
+                  if (c.peer_mask != 0u && ((c.peer_mask >> r) & 1u) == 0u) continue;
+                  const uint32_t dst_node = g->nodes[r];
+                  const uint32_t *dland = c.land[r].data() + frame_off;
+                  for (uint32_t p = p0; p < p1; ++p) {
+                    xfers.push_back(mesh_xfer{
+                        .src_page = src0 + (c.tx_frames > 1 ? r * ppf : 0u) + p,
+                        .bytes = (p + 1u == ppf) ? c.last_page_bytes : MESH_PAGE_BYTES,
+                        .dst_node = dst_node,
+                        .dst_index = dland[p],
+                    });
+                  }
+                }
+              }
+            }
+            if (xfers.empty()) { all_ok = false; break; }
+            const uint32_t max_d = static_cast<uint32_t>((xfers.size() + 239u) / 240u) + 2u;
+            std::vector<uint32_t> dpages(max_d, MESH_PAGE_NONE);
+            uint32_t nd = 0;
+            const uint32_t head_q = mesh_static_desc_build(&g->ctx, xfers.data(), static_cast<uint32_t>(xfers.size()),
+                                                           dpages.data(), max_d, &nd);
+            if (head_q == MESH_PAGE_NONE || nd == 0u) { all_ok = false; break; }
+            for (uint32_t k = 0; k < nd; ++k) g->static_desc_pages.push_back(dpages[k]);
+            for (const auto &x : xfers) {
+              if (pinned_set.insert(x.src_page).second) g->static_pinned_pages.push_back(x.src_page);
+            }
+            c.static_desc_head[g_slot] = head_q;
+            c.static_src_page[g_slot] = src0;
+          }
+          c.direct_gpu_ring = all_ok;
         }
       }
     }
@@ -13912,6 +14138,17 @@ void mesh_graph_destroy(mesh_graph_t *g) {
       g->worker.join();
     }
     if (g->attached) {
+      if (g->gpu_ring_id >= 0) {
+        mesh_gpu_ring_release(&g->ctx, g->gpu_ring_id, g->gpu_ring_prod);
+        g->gpu_ring_id = -1;
+        g->gpu_ring_buf = nil;
+      }
+      if (!g->static_desc_pages.empty() || !g->static_pinned_pages.empty()) {
+        mesh_static_desc_free(&g->ctx, g->static_desc_pages.data(), static_cast<uint32_t>(g->static_desc_pages.size()),
+                              g->static_pinned_pages.data(), static_cast<uint32_t>(g->static_pinned_pages.size()));
+        g->static_desc_pages.clear();
+        g->static_pinned_pages.clear();
+      }
       std::unordered_set<uint32_t> released_pages;
       std::unordered_set<uint32_t> released_land;
       for (auto &c : g->crossings) {

@@ -36,13 +36,15 @@
 
 #define MESH_TABLE_EMPTY UINT32_MAX
 #define MESH_REF_CONTIG (UINT32_C(1)<<31)
-#define MESH_REF_MASK (MESH_REF_CONTIG-1u)
+#define MESH_REF_STATIC (UINT32_C(1)<<30)
+#define MESH_REF_MASK (MESH_REF_STATIC-1u)
 #define MESH_WIRE_BATCH 255u
 #define MESH_DESC_FLUSH 240u
 #define MESH_WIRE_INLINE 2u
 #define MESH_WIRE_BULK8 4u
 #define MESH_WIRE_REDUCE 8u
 #define MESH_WIRE_SKIP 16u
+#define MESH_WIRE_EPOCH 32u
 #define MESH_TAIL_MAX 16u
 #define MESH_TAIL_SLOT1_MAX (MESH_PAGE_BYTES-(16u+MESH_TAIL_MAX*16u+MESH_TAIL_MAX*4u))
 #define MESH_TAIL_BULK_DESC 0xFFFFFFFFu
@@ -290,6 +292,7 @@ static inline int mesh_page_hold(struct hdr *m,uint32_t p){
   if(p>=mesh_flat_pages(m))return 0;
   _Atomic uint32_t *u=mesh_refs(m)+p;
   uint32_t v=atomic_load_explicit(u,memory_order_relaxed);
+  if(v&MESH_REF_STATIC)return 1;
   for(;;){
     if((v&MESH_REF_MASK)==0)return 0;
     if(atomic_compare_exchange_weak_explicit(u,&v,v+1u,memory_order_relaxed,memory_order_relaxed))return 1;
@@ -300,6 +303,7 @@ static inline void mesh_page_release(struct hdr *m,uint32_t p){
   if(p>=mesh_flat_pages(m))return;
   _Atomic uint32_t *u=mesh_refs(m)+p;
   uint32_t v=atomic_load_explicit(u,memory_order_relaxed);
+  if(v&MESH_REF_STATIC)return;
   for(;;){
     const uint32_t c=v&MESH_REF_MASK;
     if(c==0)return;
@@ -312,6 +316,16 @@ static inline void mesh_page_release(struct hdr *m,uint32_t p){
       return;
     }
   }
+}
+
+static inline void mesh_page_pin_static(struct hdr *m,uint32_t p){
+  if(p>=mesh_flat_pages(m))return;
+  atomic_fetch_or_explicit(mesh_refs(m)+p,MESH_REF_STATIC,memory_order_acq_rel);
+}
+
+static inline void mesh_page_unpin_static(struct hdr *m,uint32_t p){
+  if(p>=mesh_flat_pages(m))return;
+  atomic_fetch_and_explicit(mesh_refs(m)+p,~MESH_REF_STATIC,memory_order_acq_rel);
 }
 
 static inline uint32_t mesh_page_alloc_batch(struct hdr *m,uint32_t *out,uint32_t max_n,uint32_t seed){
@@ -372,6 +386,7 @@ static inline void mesh_page_release_run(struct hdr *m,uint32_t base,uint32_t k)
     if(p>=pages)break;
     _Atomic uint32_t *u=refs+p;
     uint32_t v=atomic_load_explicit(u,memory_order_relaxed);
+    if(v&MESH_REF_STATIC)continue;
     for(;;){
       const uint32_t c=v&MESH_REF_MASK;
       if(c==0)break;
@@ -583,10 +598,14 @@ static inline uint64_t mesh_table_load(struct hdr *m,uint32_t index){
   return atomic_load_explicit(&mesh_table(m)[index],memory_order_acquire);
 }
 
-static inline void mesh_table_land(struct hdr *m,uint32_t index,uint32_t page,uint32_t bytes){
-  const uint64_t old=atomic_exchange_explicit(&mesh_table(m)[index&(MESH_TABLE-1u)],mesh_word_pack(page,bytes),memory_order_acq_rel);
+static inline void mesh_table_land_tag(struct hdr *m,uint32_t index,uint32_t page,uint32_t bytes,uint16_t tag){
+  const uint64_t old=atomic_exchange_explicit(&mesh_table(m)[index&(MESH_TABLE-1u)],mesh_word_pack_red(page,bytes,tag),memory_order_acq_rel);
   const uint32_t old_p=mesh_word_page(old);
   if(old_p!=MESH_PAGE_NONE)mesh_page_release(m,old_p);
+}
+
+static inline void mesh_table_land(struct hdr *m,uint32_t index,uint32_t page,uint32_t bytes){
+  mesh_table_land_tag(m,index,page,bytes,0u);
 }
 
 static inline uint32_t mesh_idx_alloc_batch(struct hdr *m,uint32_t *out,uint32_t max_n,uint32_t seed){

@@ -420,10 +420,11 @@ static void switch_sends(struct link *l,uint32_t served,const uint64_t *line){
           x1->flight[(first1+w)%MESH_SWITCH_FLIGHT]=(struct mesh_switch_entry){now_at,sp,0};
           span[w]=dma_span(l,(struct mesh_dma_span){mesh_page_offset(M,sp),(uint64_t)8u*MESH_PAGE_BYTES});
           request[w]=(struct ibv_send_wr){.wr_id=((uint64_t)j1<<48)|((first1+w)&((UINT64_C(1)<<48)-1)),.sg_list=span+w,.num_sge=1,
-                                          .opcode=IBV_WR_SEND,.send_flags=IBV_SEND_SIGNALED};
+                                          .opcode=IBV_WR_SEND,.send_flags=0};
           if(w)request[w-1].next=request+w;
           w++;
         }
+        if(w)request[w-1].send_flags=IBV_SEND_SIGNALED;
         atomic_store_explicit(&x0->posted,first0+1u,memory_order_release);
         if(!sends_post(l,j0,&req0,1u,first0)){
           for(uint32_t k=0;k<w;k++){
@@ -525,19 +526,29 @@ static int link_send(struct link *l,uint32_t served){
     const uint64_t fbytes=(uint64_t)f*MESH_PAGE_BYTES;
     struct lane_state *state=l->lane+j;
     struct mesh_switch_lane *x=sw->lane+switch_lane(l->index,j);
-    const struct mesh_switch_entry *e=x->flight+done[i].wr_id%MESH_SWITCH_FLIGHT;
-    const uint32_t page=e->page;const uint64_t posted=e->at,completed=atomic_load_explicit(&x->completed,memory_order_relaxed)+1;
+    const uint64_t cur_c=atomic_load_explicit(&x->completed,memory_order_relaxed);
+    const uint64_t seq_lo=done[i].wr_id&((UINT64_C(1)<<48)-1);
+    const uint64_t cur_lo=cur_c&((UINT64_C(1)<<48)-1);
+    uint64_t done_cnt=(seq_lo>=cur_lo)?(seq_lo-cur_lo+1u):1u;
+    if(!done_cnt || done_cnt>MESH_SWITCH_FLIGHT)done_cnt=1u;
+    const uint64_t completed=cur_c+done_cnt;
     atomic_store_explicit(&x->completed,completed,memory_order_relaxed);
-    const uint64_t start=posted>state->last?posted:state->last;
-    mesh_switch_sent(sw,switch_lane(l->index,j),fbytes,posted,start,at);
-    bytes+=fbytes;first=MIN(first,posted);
-    if(outstanding==1 && posted>=l->completed_at){alone=1;alone_posted=posted;}
-    mesh_page_release_run(M,page,f);
-    MESH_SWITCH_COUNT(sw,l->index,sent,1);MESH_SWITCH_COUNT(sw,l->index,send_ns,at-posted);
-    state->last=at;
+    uint64_t tot_ns=0;
+    for(uint64_t k=0;k<done_cnt;k++){
+      const struct mesh_switch_entry *e=x->flight+(cur_c+k)%MESH_SWITCH_FLIGHT;
+      const uint32_t page=e->page;const uint64_t posted=e->at;
+      const uint64_t start=posted>state->last?posted:state->last;
+      mesh_switch_sent(sw,switch_lane(l->index,j),fbytes,posted,start,at);
+      bytes+=fbytes;first=MIN(first,posted);
+      if(outstanding==1 && done_cnt==1u && posted>=l->completed_at){alone=1;alone_posted=posted;}
+      mesh_page_release_run(M,page,f);
+      tot_ns+=at-posted;
+      state->last=at;
+    }
+    MESH_SWITCH_COUNT(sw,l->index,sent,done_cnt);MESH_SWITCH_COUNT(sw,l->index,send_ns,tot_ns);
     struct mesh_lanes *record=lanes_of(l,j/2);
-    atomic_store_explicit(&record->send_ns,atomic_load_explicit(&record->send_ns,memory_order_relaxed)+(at-posted),memory_order_relaxed);
-    atomic_store_explicit(&record->sends,atomic_load_explicit(&record->sends,memory_order_relaxed)+1,memory_order_relaxed);
+    atomic_store_explicit(&record->send_ns,atomic_load_explicit(&record->send_ns,memory_order_relaxed)+tot_ns,memory_order_relaxed);
+    atomic_store_explicit(&record->sends,atomic_load_explicit(&record->sends,memory_order_relaxed)+done_cnt,memory_order_relaxed);
     atomic_store_explicit(&record->posts[0].done[j&1],completed,memory_order_relaxed);
   }
   if(!bytes)return count;
@@ -626,6 +637,7 @@ static int link_receive(struct link *l,uint32_t served,const uint64_t *line){
         const uint32_t b=ent.bytes<=MESH_PAGE_BYTES?ent.bytes:MESH_PAGE_BYTES;
         if(ent.dst_node==M->node){
           if(rops[k])mesh_table_reduce_land(M,sw->c2_stash,ent.dst_index,hp,b,rops[k],rtags[k]);
+          else if(ent.flags&MESH_WIRE_EPOCH)mesh_table_land_tag(M,ent.dst_index,hp,b,rtags[k]);
           else mesh_table_land(M,ent.dst_index,hp,b);
           MESH_SWITCH_COUNT(sw,l->index,set,1);
           continue;
@@ -687,7 +699,7 @@ static int link_receive(struct link *l,uint32_t served,const uint64_t *line){
         struct mesh_wire_tail *rt=mesh_tail_at(M,relay_inl_dp[tp]);
         const uint32_t idx=relay_inl_n[tp]++;
         rt->e[idx]=(struct mesh_wire_entry){.dst_node=ent.dst_node,.dst_index=ent.dst_index,.bytes=(uint16_t)b,
-                                            .flags=(uint8_t)(MESH_WIRE_INLINE|(rops[k]?MESH_WIRE_REDUCE:0u)),
+                                            .flags=(uint8_t)(MESH_WIRE_INLINE|(rops[k]?MESH_WIRE_REDUCE:(ent.flags&MESH_WIRE_EPOCH))),
                                             .hops=(uint8_t)(ent.hops+1u),.src_page=sl};
         rt->red_op[idx]=rops[k];
         rt->red_tag[idx]=rtags[k];
@@ -722,11 +734,13 @@ static int link_receive(struct link *l,uint32_t served,const uint64_t *line){
       const struct mesh_wire_entry *ge=d->e+pos+g*8u;
       if(ge[0].dst_node==M->node){
         const int is_red=(ge[0].flags&MESH_WIRE_REDUCE)!=0;
+        const int is_ep=!is_red && ((ge[0].flags&MESH_WIRE_EPOCH)!=0);
         const uint8_t rop=is_red?ge[1u].flags:0u;
-        const uint16_t rtag=is_red?(uint16_t)(ge[2u].flags|((uint16_t)ge[3u].flags<<8)):0u;
+        const uint16_t rtag=(is_red||is_ep)?(uint16_t)(ge[2u].flags|((uint16_t)ge[3u].flags<<8)):0u;
         for(uint32_t k=0;k<8u;k++){
           const uint32_t b=ge[k].bytes<=MESH_PAGE_BYTES?ge[k].bytes:MESH_PAGE_BYTES;
           if(is_red)mesh_table_reduce_land(M,sw->c2_stash,ge[k].dst_index,h+k,b,rop,rtag);
+          else if(is_ep)mesh_table_land_tag(M,ge[k].dst_index,h+k,b,rtag);
           else mesh_table_land(M,ge[k].dst_index,h+k,b);
         }
         MESH_SWITCH_COUNT(sw,l->index,set,8);
@@ -759,7 +773,8 @@ static int link_receive(struct link *l,uint32_t served,const uint64_t *line){
         }
         struct mesh_wire_desc *rd=mesh_desc_at(M,l->relay_bulk_dp[tp]);
         const int is_red=(ge[0].flags&MESH_WIRE_REDUCE)!=0;
-        uint8_t fl=(uint8_t)(MESH_WIRE_BULK8|(is_red?MESH_WIRE_REDUCE:0u));
+        const int is_ep=!is_red && ((ge[0].flags&MESH_WIRE_EPOCH)!=0);
+        uint8_t fl=(uint8_t)(MESH_WIRE_BULK8|(is_red?MESH_WIRE_REDUCE:(is_ep?MESH_WIRE_EPOCH:0u)));
         if(l->relay_bulk_n[tp]>=8u && rd->e[l->relay_bulk_n[tp]-8u].src_page==h){
           fl|=MESH_WIRE_SAME_DATA;
           mesh_page_release_run(M,h,8u);
@@ -768,7 +783,7 @@ static int link_receive(struct link *l,uint32_t served,const uint64_t *line){
         }
         for(uint32_t k=0;k<8u;k++){
           const uint32_t b=ge[k].bytes<=MESH_PAGE_BYTES?ge[k].bytes:MESH_PAGE_BYTES;
-          const uint8_t kf=(k==0u)?fl:(is_red && k<4u?ge[k].flags:0u);
+          const uint8_t kf=(k==0u)?fl:((is_red||is_ep) && k<4u?ge[k].flags:0u);
           rd->e[l->relay_bulk_n[tp]+k]=(struct mesh_wire_entry){
             .dst_node=ge[k].dst_node,.dst_index=ge[k].dst_index,.bytes=(uint16_t)b,
             .flags=kf,.hops=(uint8_t)(ge[k].hops+1u),.src_page=h+k
@@ -809,10 +824,40 @@ static inline int is_bulk8_run(const struct mesh_wire_entry *e,uint32_t pages){
 }
 
 static uint32_t switch_takes(struct link *l,const uint64_t *line){
-  if(!atomic_load_explicit(mesh_pending_head(M),memory_order_relaxed))return 0;
-  uint32_t head=mesh_llist_reverse(M,mesh_llist_del_all(M,mesh_pending_head(M)));
-  if(!head)return 0;
   struct mesh_switch *sw=switch_of();
+  const uint32_t pending_peek=atomic_load_explicit(mesh_pending_head(M),memory_order_relaxed)?1u:0u;
+  uint32_t gpu_mask=0;
+  for(uint32_t r=0;r<MESH_GPU_RINGS;r++){
+    struct mesh_gpu_ring *gr=sw->gpu_rings+r;
+    const uint64_t ow=atomic_load_explicit(&gr->owner,memory_order_acquire);
+    if(!ow || ow==UINT64_MAX)continue;
+    const uint64_t h=atomic_load_explicit(&gr->cons,memory_order_relaxed);
+    if(atomic_load_explicit(&gr->slots[h&(MESH_GPU_RING_SLOTS-1u)],memory_order_relaxed))gpu_mask|=1u<<r;
+  }
+  if(!pending_peek && !gpu_mask)return 0;
+  uint32_t chain_heads[MESH_GPU_RING_SLOTS+1u];
+  uint16_t chain_epochs[MESH_GPU_RING_SLOTS+1u];
+  uint32_t n_chains=0;
+  for(uint32_t m=gpu_mask;m && n_chains<MESH_GPU_RING_SLOTS;m&=m-1u){
+    const uint32_t r=(uint32_t)__builtin_ctz(m);
+    struct mesh_gpu_ring *gr=sw->gpu_rings+r;
+    while(n_chains<MESH_GPU_RING_SLOTS){
+      uint64_t h=atomic_load_explicit(&gr->cons,memory_order_acquire);
+      const uint32_t sl=(uint32_t)(h&(MESH_GPU_RING_SLOTS-1u));
+      const uint64_t tok=atomic_load_explicit(&gr->slots[sl],memory_order_acquire);
+      if(!tok)break;
+      if(atomic_compare_exchange_strong_explicit(&gr->cons,&h,h+1u,memory_order_acq_rel,memory_order_relaxed)){
+        atomic_store_explicit(&gr->slots[sl],0u,memory_order_release);
+        const uint32_t hd=(uint32_t)tok;
+        if(hd){chain_heads[n_chains]=hd;chain_epochs[n_chains]=(uint16_t)(tok>>32);n_chains++;}
+      }
+    }
+  }
+  if(pending_peek){
+    const uint32_t hd=mesh_llist_reverse(M,mesh_llist_del_all(M,mesh_pending_head(M)));
+    if(hd){chain_heads[n_chains]=hd;chain_epochs[n_chains]=0u;n_chains++;}
+  }
+  if(!n_chains)return 0;
   const struct mesh_switch_view *v=sw->view+mesh_switch_published(&sw->view_version);
   uint64_t now_tk=0;
   struct mesh_switch_terms terms[MESH_PORTS];
@@ -825,15 +870,20 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
   }
   uint32_t taken=0;
   const uint32_t pages=mesh_flat_pages(M);
-  while(head){
-    const uint32_t q=head-1u;
-    if(q>=pages)break;
-    head=atomic_load_explicit(&mesh_desc_at(M,q)->next,memory_order_relaxed);
-    struct mesh_wire_desc *d=mesh_desc_at(M,q);
-    const uint32_t cnt=d->count<MESH_WIRE_BATCH?d->count:MESH_WIRE_BATCH;
-    if(!cnt){mesh_page_release(M,q);continue;}
-    const uint8_t red_op=(d->e[0].flags&MESH_WIRE_REDUCE)?d->e[254].flags:0u;
-    const uint16_t red_tag=red_op?d->e[254].bytes:0u;
+  for(uint32_t ci=0;ci<n_chains;ci++){
+    uint32_t head=chain_heads[ci];
+    const uint16_t wire_epoch=chain_epochs[ci];
+    while(head){
+      const uint32_t q=head-1u;
+      if(q>=pages)break;
+      head=atomic_load_explicit(&mesh_desc_at(M,q)->next,memory_order_relaxed);
+      struct mesh_wire_desc *d=mesh_desc_at(M,q);
+      const uint32_t cnt=d->count<MESH_WIRE_BATCH?d->count:MESH_WIRE_BATCH;
+      if(!cnt){mesh_page_release(M,q);continue;}
+      const uint8_t red_op=(d->e[0].flags&MESH_WIRE_REDUCE)?d->e[254].flags:0u;
+      const uint16_t red_tag=red_op?d->e[254].bytes:0u;
+      const uint16_t eff_tag=red_op?red_tag:wire_epoch;
+      const uint8_t ep_flag=(!red_op && wire_epoch)?MESH_WIRE_EPOCH:0u;
     taken+=cnt;
     MESH_SWITCH_COUNT(sw,l->index,taken,cnt);
 
@@ -883,10 +933,10 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
           const uint32_t idx=fn[tp]++;
           it->e[idx]=(struct mesh_wire_entry){
             .dst_node=d->e[i].dst_node,.dst_index=d->e[i].dst_index,.bytes=d->e[i].bytes,
-            .flags=(uint8_t)(MESH_WIRE_INLINE|(red_op?MESH_WIRE_REDUCE:0u)),.hops=0,.src_page=sl
+            .flags=(uint8_t)(MESH_WIRE_INLINE|(red_op?MESH_WIRE_REDUCE:ep_flag)),.hops=0,.src_page=sl
           };
           it->red_op[idx]=red_op;
-          it->red_tag[idx]=red_tag;
+          it->red_tag[idx]=eff_tag;
         }
         if(ok){
           for(uint32_t i=0;i<cnt;i++){
@@ -938,7 +988,7 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
             bulk_n[tp]=0;bulk_wrs[tp]=0;
           }
           struct mesh_wire_desc *bd=mesh_desc_at(M,bulk_dp[tp]);
-          uint8_t fl=(uint8_t)(MESH_WIRE_BULK8|(red_op?MESH_WIRE_REDUCE:0u));
+          uint8_t fl=(uint8_t)(MESH_WIRE_BULK8|(red_op?MESH_WIRE_REDUCE:ep_flag));
           if(!red_op && bulk_n[tp]>=8u && bd->e[bulk_n[tp]-8u].src_page==s){
             fl|=MESH_WIRE_SAME_DATA;
             mesh_page_release_run(M,s,8u);
@@ -949,8 +999,8 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
             uint8_t kf=0u;
             if(k==0u)kf=fl;
             else if(red_op && k==1u)kf=red_op;
-            else if(red_op && k==2u)kf=(uint8_t)(red_tag&0xffu);
-            else if(red_op && k==3u)kf=(uint8_t)(red_tag>>8);
+            else if((red_op || ep_flag) && k==2u)kf=(uint8_t)(eff_tag&0xffu);
+            else if((red_op || ep_flag) && k==3u)kf=(uint8_t)(eff_tag>>8);
             bd->e[bulk_n[tp]+k]=(struct mesh_wire_entry){
               .dst_node=ge[k].dst_node,.dst_index=ge[k].dst_index,.bytes=ge[k].bytes,
               .flags=kf,.hops=0,.src_page=s+k
@@ -1017,14 +1067,15 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
         struct mesh_wire_tail *ot=mesh_tail_at(M,inl_dp[tp]);
         const uint32_t idx=inl_n[tp]++;
         ot->e[idx]=(struct mesh_wire_entry){.dst_node=ent.dst_node,.dst_index=ent.dst_index,.bytes=ent.bytes,
-                                            .flags=(uint8_t)(MESH_WIRE_INLINE|(red_op?MESH_WIRE_REDUCE:0u)),.hops=0,.src_page=sl};
+                                            .flags=(uint8_t)(MESH_WIRE_INLINE|(red_op?MESH_WIRE_REDUCE:ep_flag)),.hops=0,.src_page=sl};
         ot->red_op[idx]=red_op;
-        ot->red_tag[idx]=red_tag;
+        ot->red_tag[idx]=eff_tag;
         MESH_SWITCH_COUNT(sw,l->index,forwards,1);
       }
       i+=g;
     }
     mesh_page_release(M,q);
+    }
   }
   for(uint32_t tp=0;tp<MESH_PORTS;tp++){
     if(bulk_dp[tp]!=MESH_PAGE_NONE){
