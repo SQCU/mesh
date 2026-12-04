@@ -5987,15 +5987,17 @@ class PassPlanAirLowering:
                         kernel=kn, grid=(rows, 1, 1), tg=(n_sg * 32, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_BF16),
                         emitter_spec={"kind": "rmsnorm_bf16", "K": dim, "fwht": False, "walsh_row": 0},
                     )
-            if (fwht_flags & 3) == 0 and not has_out1 and nd.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F32) and rows > 0 and dim > 0:
+            has_in3 = len(nd.inputs) > 3 and nd.inputs[3] is not None
+            has_in4 = len(nd.inputs) > 4 and nd.inputs[4] is not None
+            if (fwht_flags & 3) == 0 and not has_in3 and not has_in4 and nd.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F32) and rows > 0 and dim > 0:
                 is_f32 = (nd.mg_dtype == MG_DTYPE_F32)
                 nsg_g = 8 if dim >= 512 else (4 if dim >= 128 else 1)
-                kn = f"air_rmsnorm_gen_{'f32' if is_f32 else 'bf16'}_{dim}_r{int(has_res)}_w{int(has_w1)}"
+                kn = f"air_rmsnorm_gen_{'f32' if is_f32 else 'bf16'}_{dim}_r{int(has_res)}_w{int(has_w1)}_o{int(has_out1)}"
                 return AirOpPlan(
                     kernel=kn, grid=(rows, 1, 1), tg=(nsg_g * 32, 1, 1), abi_tag=int(AirAbiTag.RMSNORM_BF16),
                     emitter_spec={
                         "kind": "rmsnorm_general", "K": dim,
-                        "has_res": has_res, "has_w": has_w1, "is_f32": is_f32,
+                        "has_res": has_res, "has_w": has_w1, "has_out1": has_out1, "is_f32": is_f32,
                     },
                 )
             return None

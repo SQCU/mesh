@@ -471,7 +471,9 @@ kernel void mg_nvfp4_gather_sum(const device ulong *table [[buffer(0)]], const d
                                 uint i [[thread_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]],
                                 uint sg [[simdgroup_index_in_threadgroup]]) {
-  const uint ranks = cfg[0], me = cfg[1], ppf = cfg[2], lbase = cfg[3], total_blocks = cfg[4], pmask = cfg[8];
+  const uint ranks = cfg[0], me = cfg[1], ppf = cfg[2], lbase = cfg[3], total_blocks = cfg[4], pmask_raw = cfg[8];
+  const bool skip_own = (pmask_raw & 0x80000000u) != 0u;
+  const uint pmask = pmask_raw & 0x7fffffffu;
   threadgroup uint tg_phys[8];
   if (i < ranks) {
     const bool active = (i != me) && (pmask == 0u || ((pmask >> i) & 1u) != 0u);
@@ -491,7 +493,7 @@ kernel void mg_nvfp4_gather_sum(const device ulong *table [[buffer(0)]], const d
       }
     }
     const uint pair = block * 32u + lane;
-    out[pair] = bfloat2(float2(own[pair]) + sum);
+    out[pair] = bfloat2((skip_own ? float2(0.0f) : float2(own[pair])) + sum);
   }
   threadgroup_barrier(mem_flags::mem_device);
   if (i == 0u) {
@@ -509,7 +511,9 @@ kernel void mg_had6_gather_sum(const device ulong *table [[buffer(0)]], const de
                                uint i [[thread_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]],
                                uint sg [[simdgroup_index_in_threadgroup]]) {
-  const uint ranks = cfg[0], me = cfg[1], ppf = cfg[2], lbase = cfg[3], total_blocks = cfg[4], pmask = cfg[8];
+  const uint ranks = cfg[0], me = cfg[1], ppf = cfg[2], lbase = cfg[3], total_blocks = cfg[4], pmask_raw = cfg[8];
+  const bool skip_own = (pmask_raw & 0x80000000u) != 0u;
+  const uint pmask = pmask_raw & 0x7fffffffu;
   threadgroup uint tg_phys[8];
   if (i < ranks) {
     const bool active = (i != me) && (pmask == 0u || ((pmask >> i) & 1u) != 0u);
@@ -531,7 +535,7 @@ kernel void mg_had6_gather_sum(const device ulong *table [[buffer(0)]], const de
     float a = coeff.x, b = coeff.y;
     fwht64_simd_pair(a, b, lane);
     const uint pair = block * 32u + lane;
-    out[pair] = bfloat2(float2(own[pair]) + float2(a, b));
+    out[pair] = bfloat2((skip_own ? float2(0.0f) : float2(own[pair])) + float2(a, b));
   }
   threadgroup_barrier(mem_flags::mem_device);
   if (i == 0u) {
@@ -1089,6 +1093,7 @@ template <typename T, uint READS = 4>
   const bool has_res = (flags & 1u) != 0u;
   const bool has_w1 = (flags & 2u) != 0u;
   const bool pure_sum = (flags & 4u) != 0u;
+  const bool skip_own = (flags & 16u) != 0u;
   const bool do_wait = (ranks > 1u);
   const T by = scaled ? scalar[0] : T(1.0f);
   const ulong base = ulong(row) * dim;
@@ -1139,11 +1144,13 @@ template <typename T, uint READS = 4>
         const uint in_pg = uint(boff & 4095u);
         for (uint q = 0; q < ranks; q++) {
           if (q == me) {
-            for (uint e = 0; e < 4u; e++) s[c + e] += mine[c + e];
+            if (!skip_own) {
+              for (uint e = 0; e < 4u; e++) s[c + e] += mine[c + e];
+            }
           } else {
             const uint phys = tg_phys[q * 8u + po];
             if (phys != 0xffffffffu) {
-              const vec<T, 4> got = as_type<vec<T, 4>>(((const device V *)(arena + ulong(phys) * 4096ul + in_pg))[0]);
+              const vec<T, 4> got = as_type<vec<T, 4>>(((const coherent(system) device V *)(arena + ulong(phys) * 4096ul + in_pg))[0]);
               for (uint e = 0; e < 4u; e++) s[c + e] += float(got[e]);
             }
           }
@@ -1156,7 +1163,7 @@ template <typename T, uint READS = 4>
         const uint po = uint(boff >> 12) - pg0;
         const uint in_pg = uint(boff & 4095u);
         const uint phys = tg_phys[po];
-        for (uint e = 0; e < 4u; e++) s[c + e] = mine[c + e];
+        for (uint e = 0; e < 4u; e++) s[c + e] = skip_own ? 0.0f : mine[c + e];
         if (phys != 0xffffffffu) {
           const float4 got = as_type<float4>(mesh_sys_read<uint4>(arena + ulong(phys) * 4096ul + in_pg, 0));
           for (uint e = 0; e < 4u; e++) s[c + e] += got[e];
@@ -1169,7 +1176,7 @@ template <typename T, uint READS = 4>
         const uint po = uint(boff >> 12) - pg0;
         const uint in_pg = uint(boff & 4095u);
         const uint phys = tg_phys[po];
-        for (uint e = 0; e < 4u; e++) s[c + e] = mine[c + e];
+        for (uint e = 0; e < 4u; e++) s[c + e] = skip_own ? 0.0f : mine[c + e];
         if (phys != 0xffffffffu) {
           const vec<T, 4> got = as_type<vec<T, 4>>(mesh_sys_read<V>(arena + ulong(phys) * 4096ul + in_pg, 0));
           for (uint e = 0; e < 4u; e++) s[c + e] += float(got[e]);
@@ -1269,6 +1276,7 @@ template [[host_name("mg_sum_norm_f32_w8")]] [[kernel]] void mg_sum_norm<float, 
   const bool has_res = (flags & 1u) != 0u;
   const bool has_w1 = (flags & 2u) != 0u;
   const bool pure_sum = (flags & 4u) != 0u;
+  const bool skip_own = (flags & 16u) != 0u;
   const bool do_wait = (ranks > 1u);
   const uint bpr = dim / 64u;
   const uint n_sgs = min(bpr, 32u);
@@ -4922,6 +4930,10 @@ static bool try_encode_op_air_plan(mesh_graph *g, id<MTLComputeCommandEncoder> e
         [enc setBuffer:bw.mtl offset:bw.off atIndex:bidx++];
       }
       [enc setBuffer:bo0.mtl offset:bo0.off atIndex:bidx++];
+      if (op.out[1] >= 0) {
+        const BufSlot &bo1 = g->bufs[op.out[1]];
+        [enc setBuffer:bo1.mtl offset:bo1.off atIndex:bidx++];
+      }
       [enc setBytes:&eps length:sizeof(eps) atIndex:bidx++];
       [enc dispatchThreadgroups:MTLSizeMake(plan.gx, plan.gy, plan.gz)
           threadsPerThreadgroup:MTLSizeMake(plan.tx, plan.ty, plan.tz)];
@@ -5145,12 +5157,15 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const bool is_sconv = (op.kind == MG_OP_CROSSING_SUM_SCONV);
         const uint32_t cid = op.u[0];
         const uint32_t rows = op.u[1], dim = op.u[2];
-        const uint32_t published = op.u[3];
+        const uint32_t published = op.u[3] & 1u;
+        const uint32_t skip_own = (is_allred && (op.u[3] & 2u) != 0u) ? 1u : 0u;
         const uint32_t twice = (!is_sconv && op.out[1] >= 0 && op.in[3] >= 0) ? 1u : 0u;
         const bool fused_sconv_1tok = is_sconv && (rows == 1u) && (op.dtype == MG_DTYPE_BF16);
         const uint32_t flags = fused_sconv_1tok ? 8u
-                             : (is_allred || is_sconv ? 4u : ((op.in[1] >= 0 ? 1u : 0u) | (op.in[2] >= 0 ? 2u : 0u)));
-        BufSlot by = g->bufs[op.in[0]];
+                             : (is_allred ? (4u | (skip_own ? 16u : 0u))
+                                          : (is_sconv ? 4u : ((op.in[1] >= 0 ? 1u : 0u) | (op.in[2] >= 0 ? 2u : 0u))));
+        const BufSlot btx = g->bufs[op.in[0]];
+        BufSlot by = (is_allred && op.in[1] >= 0) ? g->bufs[op.in[1]] : btx;
         const BufSlot &bh = (op.out[0] >= 0) ? g->bufs[op.out[0]] : by;
         const BufSlot &bn = (is_sconv ? g->bufs[op.out[1]] : (twice ? g->bufs[op.out[1]] : bh));
         const BufSlot &bres = (op.in[1] >= 0 ? g->bufs[op.in[1]] : by);
@@ -5163,18 +5178,18 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const uint32_t split_phase = is_allred ? op.u[4] : 0u; // 0=full, 1=publish_only, 2=await_reduce_only
         const NSUInteger rdone_off = 16384u + static_cast<NSUInteger>(cid & 255u) * 64u;
         if (has_net && split_phase == 1u) {
-          encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
+          encode_publish_only(g, enc, btx, cid, g_slot, op.dtype);
           break;
         }
         if (has_net && split_phase == 0u && (!published || is_packed)) {
-          encode_publish_only(g, enc, by, cid, g_slot, op.dtype);
+          encode_publish_only(g, enc, btx, cid, g_slot, op.dtype);
         }
         if (has_net && (c->wire_mode == MG_WIRE_HAD6_PK || c->wire_mode == MG_WIRE_NVFP4_PK)) {
           const uint32_t total_blocks = c->n_elems / 64u;
           const uint32_t args[9] = {
               uint32_t(g->world_size), uint32_t(g->rank), c->pages_per_frame, g_slot * c->land_per_gen,
               total_blocks, c->active_db_slot, static_cast<uint32_t>(c->active_db_seq),
-              static_cast<uint32_t>(c->active_db_seq >> 32), c->peer_mask,
+              static_cast<uint32_t>(c->active_db_seq >> 32), c->peer_mask | (skip_own ? 0x80000000u : 0u),
           };
           const char *kname = (c->wire_mode == MG_WIRE_NVFP4_PK) ? "mg_nvfp4_gather_sum" : "mg_had6_gather_sum";
           [enc setComputePipelineState:get_pso(g, g->lib_core, kname)];

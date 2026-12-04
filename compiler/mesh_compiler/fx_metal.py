@@ -3729,6 +3729,8 @@ def _schedule_mesh_ir_fabric_collectives(
     eff_fab, eff_parts = _resolve_metal_interconnect_fabric(world_size, fabric=fabric, participants=participants)
     if eff_fab is None or len(eff_parts) <= 1:
         return [], 0.0, 0
+    ir_graph.metadata["resolved_fabric"] = eff_fab
+    ir_graph.metadata["fabric_participants"] = eff_parts
     part_node_ids = {p.node_id for p in eff_parts}
     schedules: list[dict[str, Any]] = []
     total_exposed_us = 0.0
@@ -7016,6 +7018,7 @@ def _emit_compiled_metal_from_ir(
     horiz_packed_meta: dict[tuple[str, ...], tuple[int, int, int]],
     *,
     world_size: int = 1,
+    rank: int = 0,
     wm_str: str = "auto",
     page_table_page_bytes: int = 4096,
     ring_transfers: tuple[RingWeightTransfer, ...] = (),
@@ -7395,6 +7398,139 @@ def _emit_compiled_metal_from_ir(
                     }
                     tv.nbytes = aligned_nbytes
 
+    # 3b2. 3-Phase Hierarchical Pairwise TP4 Collective Lowering (world_size == 4 on asymmetric fabric):
+    #      Automatically derives optimal intra-pair (heavy 4/3-cable links) & cut-partner (2-cable || 1-cable + Mini relay)
+    #      matchings directly from the live InterconnectFabric, decomposing each full-size AllReduce(M x N) into:
+    #        Phase 1 (Reduce-Scatter, M/2): intra-pair heavy links (tx=other_half, own=my_half)
+    #        Phase 2 (Cut Exchange,   M/2): disjoint cut partners (A<->C 2-cable || D<->(direct+Mini)<->B 2-path)
+    #        Phase 3 (AllGather Swap, M/2): intra-pair heavy links (skip_own=1, pure remote write to other_half)
+    #      Cuts bottleneck min-cut traffic by 4.0x vs flat all-to-all with zero extra copies.
+    _tp4_fab = ir_graph.metadata.get("resolved_fabric")
+    if (
+        world_size == 4
+        and os.environ.get("MESH_TP4_HIER", "1") != "0"
+        and _tp4_fab is not None
+        and len(ir_graph.metadata.get("fabric_participants", ())) == 4
+    ):
+        _p_nodes = [int(p.node_id) for p in ir_graph.metadata["fabric_participants"]]
+        _direct_bw: dict[tuple[int, int], float] = {}
+        for _lk in _tp4_fab.links:
+            _k2 = (int(_lk.src_node), int(_lk.dst_node))
+            _direct_bw[_k2] = _direct_bw.get(_k2, 0.0) + float(_lk.bw_gb_s)
+        _pair_w = [
+            [_direct_bw.get((_p_nodes[i], _p_nodes[j]), 0.0) for j in range(4)]
+            for i in range(4)
+        ]
+        _matchings = [((0, 1), (2, 3)), ((0, 2), (1, 3)), ((0, 3), (1, 2))]
+        _best_m = max(
+            _matchings,
+            key=lambda m: (_pair_w[m[0][0]][m[0][1]] + _pair_w[m[1][0]][m[1][1]], min(_pair_w[m[0][0]][m[0][1]], _pair_w[m[1][0]][m[1][1]])),
+        )
+        _worst_m = min(
+            _matchings,
+            key=lambda m: (_pair_w[m[0][0]][m[0][1]] + _pair_w[m[1][0]][m[1][1]]),
+        )
+        _heavy_sum = _pair_w[_best_m[0][0]][_best_m[0][1]] + _pair_w[_best_m[1][0]][_best_m[1][1]]
+        _worst_sum = _pair_w[_worst_m[0][0]][_worst_m[0][1]] + _pair_w[_worst_m[1][0]][_worst_m[1][1]]
+        if _heavy_sum > _worst_sum:
+            (p0a, p0b), (p1a, p1b) = _best_m
+            # Pick cut partner orientation maximizing direct + 2-hop relay bandwidth across the cut
+            _relays = [
+                int(nd_id)
+                for nd_id in sorted({int(lk.src_node) for lk in _tp4_fab.links})
+                if int(nd_id) not in _p_nodes
+            ]
+            def _cut_cap(u_r: int, v_r: int) -> float:
+                nu, nv = _p_nodes[u_r], _p_nodes[v_r]
+                cap_c = _direct_bw.get((nu, nv), 0.0)
+                for rn in _relays:
+                    cap_c += min(_direct_bw.get((nu, rn), 0.0), _direct_bw.get((rn, nv), 0.0))
+                return cap_c
+            _ori_a = min(_cut_cap(p0a, p1a), _cut_cap(p0b, p1b)) * 1000.0 + (_cut_cap(p0a, p1a) + _cut_cap(p0b, p1b))
+            _ori_b = min(_cut_cap(p0a, p1b), _cut_cap(p0b, p1a)) * 1000.0 + (_cut_cap(p0a, p1b) + _cut_cap(p0b, p1a))
+            if _ori_b > _ori_a:
+                p1a, p1b = p1b, p1a
+            # Top-half owners: p0a <-> p1a ; Bot-half owners: p0b <-> p1b
+            _intra_peer = {p0a: p0b, p0b: p0a, p1a: p1b, p1b: p1a}
+            _cut_peer = {p0a: p1a, p1a: p0a, p0b: p1b, p1b: p0b}
+            _owns_top = rank in (p0a, p1a)
+            _my_intra = _intra_peer[rank]
+            _my_cut = _cut_peer[rank]
+            _intra_mask = (1 << rank) | (1 << _my_intra)
+            _cut_mask = (1 << rank) | (1 << _my_cut)
+
+            h4_nodes: list[IRNode] = []
+            h4_seq = 0
+            h4_rewrites = 0
+            for _nd in ops:
+                if (
+                    _nd.kind == MG_OP_ALLREDUCE
+                    and int(_nd.u[3]) == 0
+                    and int(_nd.u[4]) == 0
+                    and _nd.crossing_spec is not None
+                    and len(_nd.inputs) >= 1 and _nd.inputs[0] is not None
+                    and len(_nd.outputs) >= 1 and _nd.outputs[0] is not None
+                ):
+                    rows_4, dim_4 = int(_nd.u[1]), int(_nd.u[2])
+                    _, esz_4, wm_4, is_arg_4 = _nd.crossing_spec
+                    mh = rows_4 // 2
+                    if (
+                        rows_4 >= 2
+                        and (rows_4 % 2) == 0
+                        and ((mh * dim_4 * esz_4) % 4096) == 0
+                        and ((mh * dim_4) % 64) == 0
+                    ):
+                        h4_seq += 1
+                        x_nm = _nd.inputs[0]
+                        y_nm = _nd.outputs[0]
+                        xv = vals[x_nm]
+                        yv = vals[y_nm]
+                        half_bytes = mh * dim_4 * esz_4
+                        xt_nm = f"{x_nm}__h4_{h4_seq}_top"
+                        xb_nm = f"{x_nm}__h4_{h4_seq}_bot"
+                        yt_nm = f"{y_nm}__h4_{h4_seq}_top"
+                        yb_nm = f"{y_nm}__h4_{h4_seq}_bot"
+                        tmp_nm = f"{y_nm}__h4_{h4_seq}_tmp"
+                        vals[xt_nm] = IRValue(xt_nm, (mh, dim_4), xv.mg_dtype, half_bytes, buf_kind=MG_BUF_VIEW, alias_of=x_nm, alias_byte_off=0)
+                        vals[xb_nm] = IRValue(xb_nm, (mh, dim_4), xv.mg_dtype, half_bytes, buf_kind=MG_BUF_VIEW, alias_of=x_nm, alias_byte_off=half_bytes)
+                        vals[yt_nm] = IRValue(yt_nm, (mh, dim_4), yv.mg_dtype, half_bytes, buf_kind=MG_BUF_VIEW, alias_of=y_nm, alias_byte_off=0)
+                        vals[yb_nm] = IRValue(yb_nm, (mh, dim_4), yv.mg_dtype, half_bytes, buf_kind=MG_BUF_VIEW, alias_of=y_nm, alias_byte_off=half_bytes)
+                        vals[tmp_nm] = IRValue(tmp_nm, (mh, dim_4), yv.mg_dtype, half_bytes, buf_kind=MG_BUF_TRANSIENT)
+                        my_x, oth_x = (xt_nm, xb_nm) if _owns_top else (xb_nm, xt_nm)
+                        my_y, oth_y = (yt_nm, yb_nm) if _owns_top else (yb_nm, yt_nm)
+                        cs_half = (mh * dim_4, int(esz_4), int(wm_4), int(is_arg_4))
+                        # Phase 1: Reduce-Scatter over heavy intra-pair (tx=other_half, own=my_half -> tmp)
+                        h4_nodes.append(IRNode(
+                            MG_OP_ALLREDUCE, _nd.mg_dtype,
+                            inputs=[oth_x, my_x], outputs=[tmp_nm],
+                            u=[0, mh, dim_4, 0, 0, 0, 0, 0], f=list(_nd.f),
+                            crossing_spec=cs_half,
+                            attrs={"crossing_peer_mask": _intra_mask},
+                        ))
+                        # Phase 2: Disjoint Cut Exchange over 2-cable A<->C || 2-path D<->(direct+Mini)<->B
+                        h4_nodes.append(IRNode(
+                            MG_OP_ALLREDUCE, _nd.mg_dtype,
+                            inputs=[tmp_nm], outputs=[my_y],
+                            u=[0, mh, dim_4, 0, 0, 0, 0, 0], f=list(_nd.f),
+                            crossing_spec=cs_half,
+                            attrs={"crossing_peer_mask": _cut_mask},
+                        ))
+                        # Phase 3: AllGather Swap over heavy intra-pair (tx=my_y, skip_own=2 -> oth_y)
+                        h4_nodes.append(IRNode(
+                            MG_OP_ALLREDUCE, _nd.mg_dtype,
+                            inputs=[my_y], outputs=[oth_y],
+                            u=[0, mh, dim_4, 2, 0, 0, 0, 0], f=list(_nd.f),
+                            crossing_spec=cs_half,
+                            attrs={"crossing_peer_mask": _intra_mask},
+                        ))
+                        h4_rewrites += 1
+                        continue
+                h4_nodes.append(_nd)
+            if h4_rewrites:
+                ir_graph.nodes = h4_nodes
+                ops = ir_graph.nodes
+                ir_graph.metadata["tp4_hier_rewrites"] = h4_rewrites
+
     # 3c. Row-Tile Streaming Overlap Pass (world_size > 1):
     #     Decomposes large row-parallel [pack ->] AIR GEMM -> AllReduce chains into C=4 staggered
     #     zero-copy row chunks with split PUBLISH_ONLY / AWAIT_REDUCE_ONLY ops so chunk c's TB5 RDMA
@@ -7466,11 +7602,16 @@ def _emit_compiled_metal_from_ir(
                 N_tot = int(c_mm.N)
                 K_tot = int(c_mm.K)
                 _env_c = os.environ.get("MESH_STREAM_CHUNKS", "").strip()
+                _wm_hint = int(nd_ar.crossing_spec[2]) if nd_ar.crossing_spec is not None else -1
+                _is_packed_wm = (
+                    _wm_hint in (MG_WIRE_HAD8, MG_WIRE_HAD8_GATHER, MG_WIRE_HAD6_PK, MG_WIRE_NVFP4_PK)
+                    or (_wm_hint < 0 and wm_str in ("had8", "had8_gather", "had6_pk", "nvfp4_pk"))
+                )
                 if _env_c.isdigit() and int(_env_c) in (2, 4):
                     C_chunks = int(_env_c) if (M_tot >= int(_env_c) * 64 and (M_tot % int(_env_c)) == 0) else 1
-                elif M_tot >= 512 and (M_tot % 2) == 0:
+                elif _is_packed_wm and M_tot >= 256 and (M_tot % 2) == 0:
                     C_chunks = 2
-                elif M_tot >= 256 and (M_tot % 4) == 0:
+                elif (not _is_packed_wm) and M_tot >= 256 and (M_tot % 4) == 0:
                     C_chunks = 4
                 else:
                     C_chunks = 1
@@ -8039,6 +8180,7 @@ def compile_fx_to_metal(
         fx_node_count,
         horiz_packed_meta,
         world_size=world_size,
+        rank=rank,
         wm_str=wm_str,
         page_table_page_bytes=page_table_page_bytes,
         ring_transfers=ring_transfers,

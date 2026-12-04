@@ -2643,8 +2643,14 @@ entry:
                     f"  %th = call fast float @air.fast_tanh.f32(float %k) #11\n"
                     f"  %p1 = fadd fast float %th, 1.000000e+00\n"
                     f"  %hx = fmul fast float {a}, 5.000000e-01\n"
-                    f"  %r = fmul fast float %hx, %p1"
-                ), "%r"
+                    f"  %g = fmul fast float %hx, %p1"
+                )
+                if ew_op == 8:
+                    return (
+                        gelu_ir
+                        + f"\n  %gb = fptrunc float %g to bfloat\n  %gf = fpext bfloat %gb to float\n  %r = fmul fast float %gf, {b}"
+                    ), "%r"
+                return gelu_ir, "%g"
             if ew_op == 5:
                 return (
                     f"  %nx = fneg fast float {a}\n"
@@ -2801,7 +2807,14 @@ entry:
         return self._register(AirKernelSpec(name, "air_dyn", 256, dyn_args), ir)
 
     def add_rmsnorm_general(
-        self, name: str, K: int, *, has_res: bool = False, has_w: bool = True, is_f32: bool = False
+        self,
+        name: str,
+        K: int,
+        *,
+        has_res: bool = False,
+        has_w: bool = True,
+        has_out1: bool = False,
+        is_f32: bool = False,
     ) -> AirKernelSpec:
         ty = "float" if is_f32 else "bfloat"
         al = 4 if is_f32 else 2
@@ -2812,6 +2825,8 @@ entry:
             dyn_args_l.append(("buf_r", ty, "RES"))
         if has_w:
             dyn_args_l.append(("buf_r", ty, "W"))
+        if has_out1:
+            dyn_args_l.append(("buf_w", ty, "H"))
         dyn_args_l.append(("buf_w", ty, "Y"))
         dyn_args_l.extend([("const_f32", "float", "EPS"), ("tid", "", "tid"), ("group_u1", "", "group")])
         dyn_args = tuple(dyn_args_l)
@@ -2824,6 +2839,8 @@ entry:
             params.append(f'{ty} addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %RES')
         if has_w:
             params.append(f'{ty} addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %W')
+        if has_out1:
+            params.append(f'{ty} addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %H')
         params.append(f'{ty} addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %Y')
         params.append('float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %EPS')
         params.extend(["i32 noundef %tid", "i32 noundef %group"])
@@ -2853,7 +2870,14 @@ entry:
                 else "  %pw = getelementptr inbounds bfloat, bfloat addrspace(1)* %W, i64 %c2_64\n  %wb = load bfloat, bfloat addrspace(1)* %pw, align 2\n  %wf = fpext bfloat %wb to float\n  %rw = fmul fast float %rn, %wf"
             )
             out_f = "%rw"
-        st_y = (
+        st_h = ""
+        if has_out1:
+            st_h = (
+                f"  %ph = getelementptr inbounds float, float addrspace(1)* %H, i64 %idx2\n  store float {v2_nm}, float addrspace(1)* %ph, align 4\n"
+                if is_f32
+                else f"  %hb = fptrunc float {v2_nm} to bfloat\n  %ph = getelementptr inbounds bfloat, bfloat addrspace(1)* %H, i64 %idx2\n  store bfloat %hb, bfloat addrspace(1)* %ph, align 2\n"
+            )
+        st_y = st_h + (
             f"  %py = getelementptr inbounds float, float addrspace(1)* %Y, i64 %idx2\n  store float {out_f}, float addrspace(1)* %py, align 4"
             if is_f32
             else f"  %yb = fptrunc float {out_f} to bfloat\n  %py = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %idx2\n  store bfloat %yb, bfloat addrspace(1)* %py, align 2"
@@ -8756,7 +8780,10 @@ def lower_mesh_ir_to_air(
         elif sk == "rmsnorm_general":
             mb.add_rmsnorm_general(
                 kernel_name, spec["K"],
-                has_res=spec.get("has_res", False), has_w=spec.get("has_w", True), is_f32=spec.get("is_f32", False),
+                has_res=spec.get("has_res", False),
+                has_w=spec.get("has_w", True),
+                has_out1=spec.get("has_out1", False),
+                is_f32=spec.get("is_f32", False),
             )
         elif sk == "gate_up_slice_bf16":
             mb.add_gate_up_slice_bf16(kernel_name, spec["N"], spec["n_off"], spec["act_kind"])
