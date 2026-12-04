@@ -233,8 +233,12 @@ int           mesh_graph_set_crossing_route(mesh_graph_t *g, int cid, uint32_t p
                                             const uint32_t *dst_ranks, const uint32_t *relay_nodes,
                                             const uint32_t *page_starts, const uint32_t *page_counts,
                                             uint32_t n_edges);
+int           mesh_graph_set_crossing_qos(mesh_graph_t *g, int cid, uint32_t coflow_id,
+                                          uint32_t prio, uint32_t pacing_bulk8);
 int           mesh_graph_add_ring_weight_slot(mesh_graph_t *g, uint32_t donor_rank,
                                               uint32_t dst_rank, uint32_t nbytes);
+int           mesh_graph_set_ring_weight_qos(mesh_graph_t *g, int rw_id, uint32_t coflow_id,
+                                             uint32_t prio, uint32_t pacing_bulk8);
 uint32_t      mesh_graph_crossing_pages(mesh_graph_t *g, uint32_t *out_raw_pages);
 int           mesh_graph_is_supported_op(uint32_t kind);
 int           mesh_graph_validate_op(const struct mesh_graph_op *op);

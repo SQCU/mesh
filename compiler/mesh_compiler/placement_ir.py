@@ -839,13 +839,13 @@ class ReshardMorphism:
                     if self.wire_codec == "had_int6_pk"
                     else (WIRE_CODEC_HAD8 if self.wire_codec == "had_int8" else (WIRE_CODEC_BF16 if self.wire_codec == "bf16" else None))
                 )
-                worst_us = 0.0
-                for grp in groups:
+                all_group_edges: list[Any] = []
+                for g_idx, grp in enumerate(groups):
                     if len(grp) <= 1:
                         continue
                     parts = tuple(TilePlacement(int(r), 0, f"r{r}") for r in grp)
                     edges = pass_decompose_hierarchical_collective(
-                        f"reshard_{self.kind.value}",
+                        f"reshard_{self.kind.value}_g{g_idx}",
                         parts,
                         num_rows=num_rows,
                         row_elems=row_elems,
@@ -857,8 +857,13 @@ class ReshardMorphism:
                     )
                     if wc_override is not None:
                         edges = tuple(replace(e, wire_codec=wc_override) for e in edges)
-                    sched = pass_schedule_fabric_tile_transfers(edges, fab)
-                    worst_us = max(worst_us, float(sched.est_makespan_us))
+                    all_group_edges.extend(edges)
+                worst_us = 0.0
+                if all_group_edges:
+                    # Co-schedule ALL concurrent rank groups on the SAME shared InterconnectFabric
+                    # so cross-group link/relay contention yields true Coflow Completion Time (CCT)!
+                    sched = pass_schedule_fabric_tile_transfers(all_group_edges, fab)
+                    worst_us = float(sched.est_makespan_us)
                 if worst_us > 0.0:
                     codec_us = 0.0 if self.wire_codec == "bf16" else (1.5 + logical_bytes / (node_bw_gbs * 0.78 * 1e3))
                     return worst_us + codec_us

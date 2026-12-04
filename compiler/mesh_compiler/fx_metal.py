@@ -3724,7 +3724,11 @@ def _schedule_mesh_ir_fabric_collectives(
         return [], 0.0, 0
     from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL
     from .metal_ep_rdma import schedule_metal_fabric_transfers
-    from .tile_monoid_ir import pass_decompose_hierarchical_collective
+    from .tile_monoid_ir import (
+        CoflowNodeSpec,
+        pass_decompose_hierarchical_collective,
+        solve_coflow_and_dependent_flows,
+    )
 
     eff_fab, eff_parts = _resolve_metal_interconnect_fabric(world_size, fabric=fabric, participants=participants)
     if eff_fab is None or len(eff_parts) <= 1:
@@ -3741,6 +3745,155 @@ def _schedule_mesh_ir_fabric_collectives(
         MG_OP_CROSSING_SUM_SCONV,
         MG_OP_HIER_SOFTMAX_REDUCE,
     }
+    _FLOW_KINDS = _COLL_KINDS | {
+        MG_OP_EP_RDMA_DISPATCH,
+        MG_OP_EP_RDMA_COMBINE,
+        MG_OP_WEIGHT_RING_FETCH,
+    }
+    # Compute joint compute+comm wave graph & predecessor edges for global coflow vs. dependent-flow solving
+    _vals = ir_graph.values
+    def _root_of(nm: str) -> str:
+        cur = nm
+        seen: set[str] = set()
+        while cur in _vals and _vals[cur].alias_of is not None and cur not in seen:
+            seen.add(cur)
+            cur = _vals[cur].alias_of
+        return cur
+    _val_prod_w: dict[str, int] = {}
+    _val_prod_flow: dict[str, int] = {}
+    _op_wave: list[int] = [0] * len(ir_graph.nodes)
+    _op_flow_preds: dict[int, set[int]] = {}
+    _op_comp_before: dict[int, float] = {}
+    for oi, nd in enumerate(ir_graph.nodes):
+        w = 0
+        fpreds: set[int] = set()
+        cb_us = 0.0
+        for inp in nd.inputs:
+            if inp is None:
+                continue
+            rt = _root_of(inp)
+            if rt in _val_prod_w:
+                w = max(w, _val_prod_w[rt] + 1)
+            if rt in _val_prod_flow:
+                fpreds.add(_val_prod_flow[rt])
+        _op_wave[oi] = w
+        _op_flow_preds[oi] = fpreds
+        # Approximate preceding compute duration (GEMM FLOPs) for DAG critical-path slack
+        if nd.kind in _FLOW_KINDS:
+            cb_us = 0.0
+            for inp in nd.inputs:
+                if inp is None:
+                    continue
+                tv_i = _vals.get(inp)
+                if tv_i is not None and len(tv_i.shape) >= 2:
+                    m_i = max(1, math.prod(int(d) for d in tv_i.shape[:-1]))
+                    n_i = max(1, int(tv_i.shape[-1]))
+                    cb_us = max(cb_us, (2.0 * m_i * n_i * n_i) / (150.0 * 1e12) * 1e6)
+            _op_comp_before[oi] = cb_us
+        for out_nm in nd.outputs:
+            if out_nm is None:
+                continue
+            rt = _root_of(out_nm)
+            _val_prod_w[rt] = max(_val_prod_w.get(rt, -1), w)
+            if nd.kind in _FLOW_KINDS:
+                _val_prod_flow[rt] = oi
+            elif fpreds:
+                _val_prod_flow[rt] = max(fpreds)
+
+    flow_specs: list[CoflowNodeSpec] = []
+    for op_idx, op in enumerate(ir_graph.nodes):
+        if op.kind in _FLOW_KINDS:
+            if op.kind == MG_OP_WEIGHT_RING_FETCH:
+                rt = op.attrs.get("ring_transfer")
+                wb = int(rt.nbytes) if rt is not None else (
+                    int(_vals[op.outputs[0]].nbytes) if (op.outputs and op.outputs[0] in _vals) else 65536
+                )
+                flow_specs.append(
+                    CoflowNodeSpec(
+                        op_idx=op_idx,
+                        wave=_op_wave[op_idx],
+                        kind="ring_weight",
+                        rows=1,
+                        cols=wb // 2,
+                        wire_bytes=wb,
+                        wire_ratio=1.0,
+                        peer_mask=0,
+                        compute_us_before=0.0,
+                        compute_us_after=0.0,
+                        dep_pred_ops=tuple(sorted(_op_flow_preds.get(op_idx, ()))),
+                        is_prefetch=True,
+                        can_stream_rows=False,
+                        is_packed_wire=False,
+                    )
+                )
+            elif op.kind in (MG_OP_EP_RDMA_DISPATCH, MG_OP_EP_RDMA_COMBINE):
+                rows_e = max(1, int(op.u[1]))
+                cols_e = max(1, int(op.u[2]))
+                wm_e = int(op.u[4])
+                wr_e = 0.5625 if wm_e == MG_WIRE_NVFP4_PK else (0.8125 if wm_e == MG_WIRE_HAD6_PK else 2.0)
+                flow_specs.append(
+                    CoflowNodeSpec(
+                        op_idx=op_idx,
+                        wave=_op_wave[op_idx],
+                        kind="ep",
+                        rows=rows_e,
+                        cols=cols_e,
+                        wire_bytes=int(rows_e * cols_e * wr_e),
+                        wire_ratio=wr_e,
+                        peer_mask=int(op.attrs.get("crossing_peer_mask", 0)),
+                        compute_us_before=_op_comp_before.get(op_idx, 0.0),
+                        compute_us_after=0.0,
+                        dep_pred_ops=tuple(sorted(_op_flow_preds.get(op_idx, ()))),
+                        is_prefetch=False,
+                        can_stream_rows=False,
+                        is_packed_wire=wm_e in (MG_WIRE_HAD8, MG_WIRE_HAD8_GATHER, MG_WIRE_HAD6_PK, MG_WIRE_NVFP4_PK),
+                    )
+                )
+            else:
+                rows_c = max(1, int(op.u[0] if op.kind == MG_OP_HIER_SOFTMAX_REDUCE else op.u[1]))
+                cols_c = max(1, int(op.u[1] if op.kind == MG_OP_HIER_SOFTMAX_REDUCE else op.u[2]))
+                wm_c = int(op.crossing_spec[2]) if op.crossing_spec is not None else MG_WIRE_GATHER
+                wr_c = (
+                    0.5625 if wm_c == MG_WIRE_NVFP4_PK else (
+                        0.8125 if wm_c == MG_WIRE_HAD6_PK else (
+                            1.0625 if wm_c in (MG_WIRE_HAD8, MG_WIRE_HAD8_GATHER) else 2.0
+                        )
+                    )
+                )
+                is_pk_c = wm_c in (MG_WIRE_HAD8, MG_WIRE_HAD8_GATHER, MG_WIRE_HAD6_PK, MG_WIRE_NVFP4_PK)
+                flow_specs.append(
+                    CoflowNodeSpec(
+                        op_idx=op_idx,
+                        wave=_op_wave[op_idx],
+                        kind="cp_softmax" if op.kind == MG_OP_HIER_SOFTMAX_REDUCE else "allreduce",
+                        rows=rows_c,
+                        cols=cols_c,
+                        wire_bytes=int(rows_c * cols_c * wr_c),
+                        wire_ratio=wr_c,
+                        peer_mask=int(op.attrs.get("crossing_peer_mask", 0)),
+                        compute_us_before=_op_comp_before.get(op_idx, 0.0),
+                        compute_us_after=0.0,
+                        dep_pred_ops=tuple(sorted(_op_flow_preds.get(op_idx, ()))),
+                        is_prefetch=False,
+                        can_stream_rows=(op.kind == MG_OP_ALLREDUCE),
+                        is_packed_wire=is_pk_c,
+                    )
+                )
+
+    cf_plan = solve_coflow_and_dependent_flows(
+        flow_specs, eff_fab, eff_parts, world_size=int(world_size)
+    )
+    ir_graph.metadata["coflow_schedule_plan"] = cf_plan
+    _cf_by_id = {cf.coflow_id: cf for cf in cf_plan.coflows}
+    for oi, cf_id in cf_plan.op_to_coflow:
+        cf = _cf_by_id[cf_id]
+        nd_cf = ir_graph.nodes[oi]
+        nd_cf.attrs["coflow_id"] = int(cf.coflow_id)
+        nd_cf.attrs["coflow_priority"] = int(cf.priority)
+        nd_cf.attrs["coflow_pacing_bulk8"] = int(cf.pacing_bulk8_cap)
+        if cf.recommended_chunks > 1:
+            nd_cf.attrs["dependent_flow_chunks"] = int(cf.recommended_chunks)
+
     for op_idx, op in enumerate(ir_graph.nodes):
         if op.kind not in _COLL_KINDS:
             continue
@@ -7398,6 +7551,141 @@ def _emit_compiled_metal_from_ir(
                     }
                     tv.nbytes = aligned_nbytes
 
+    # 3b1. Same-Wave Coflow Coalescing Pass (world_size > 1):
+    #      Detects >= 2 independent same-wave MG_OP_ALLREDUCE ops with identical (dtype, wire, peer_mask, dim)
+    #      produced by disjoint parallel ops and coalesces them into ONE single crossing (1 doorbell,
+    #      1 Steiner multicast tree, 1 mesh_ring_ret, zero extra copies via destination-passing MG_BUF_VIEWs!).
+    if world_size > 1 and os.environ.get("MESH_COALESCE_COFLOWS", "1") != "0" and len(ops) >= 2:
+        _cc_c1: dict[str, int] = {}
+        _prod_of_c1: dict[str, int] = {}
+        _first_cons_c1: dict[str, int] = {}
+        for _oi, _n in enumerate(ops):
+            for _inp in _n.inputs:
+                if _inp is not None:
+                    _cc_c1[_inp] = _cc_c1.get(_inp, 0) + 1
+                    if _inp not in _first_cons_c1:
+                        _first_cons_c1[_inp] = _oi
+            for _out in _n.outputs:
+                if _out is not None:
+                    _prod_of_c1[_out] = _oi
+        # Compute simple wave per op to identify truly concurrent independent AllReduces
+        _vw_c1: dict[str, int] = {}
+        _ow_c1: list[int] = [0] * len(ops)
+        for _oi, _n in enumerate(ops):
+            _w = 0
+            for _inp in _n.inputs:
+                if _inp is not None:
+                    _r = _inp
+                    while _r in vals and vals[_r].alias_of is not None:
+                        _r = vals[_r].alias_of
+                    if _r in _vw_c1:
+                        _w = max(_w, _vw_c1[_r] + 1)
+            _ow_c1[_oi] = _w
+            for _out in _n.outputs:
+                if _out is not None:
+                    _r = _out
+                    while _r in vals and vals[_r].alias_of is not None:
+                        _r = vals[_r].alias_of
+                    _vw_c1[_r] = max(_vw_c1.get(_r, -1), _w)
+
+        _c1_buckets: dict[tuple[int, int, int, int, int], list[int]] = {}
+        for _oi, _n in enumerate(ops):
+            if (
+                _n.kind == MG_OP_ALLREDUCE
+                and int(_n.u[3]) == 0
+                and int(_n.u[4]) == 0
+                and _n.crossing_spec is not None
+                and len(_n.inputs) == 1 and _n.inputs[0] is not None
+                and len(_n.outputs) == 1 and _n.outputs[0] is not None
+            ):
+                _xnm = _n.inputs[0]
+                _ynm = _n.outputs[0]
+                _xv = vals.get(_xnm)
+                _yv = vals.get(_ynm)
+                if (
+                    _xv is not None and _yv is not None
+                    and not _xv.is_persistent and _xv.alias_of is None and _xv.buf_id < 0
+                    and not _yv.is_persistent and _yv.alias_of is None and _yv.buf_id < 0
+                    and _cc_c1.get(_xnm, 0) == 1
+                    and _xnm in _prod_of_c1
+                ):
+                    _key = (
+                        _ow_c1[_oi],
+                        int(_n.mg_dtype),
+                        int(_n.crossing_spec[2]),
+                        int(_n.attrs.get("crossing_peer_mask", 0)),
+                        int(_n.u[2]),
+                    )
+                    _c1_buckets.setdefault(_key, []).append(_oi)
+
+        _c1_skip: set[int] = set()
+        _c1_insert_after: dict[int, list[IRNode]] = {}
+        _c1_seq = 0
+        _c1_coalesced = 0
+        for (_w_k, _dt_k, _wm_k, _pm_k, _dim_k), _grp_ois in _c1_buckets.items():
+            if len(_grp_ois) < 2:
+                continue
+            # Ensure all producers are distinct and topologically precede every consumer of every coalesced output
+            _prods = [_prod_of_c1[ops[oi].inputs[0]] for oi in _grp_ois]
+            if len(set(_prods)) != len(_prods):
+                continue
+            _max_prod = max(_prods)
+            _min_cons = min(_first_cons_c1.get(ops[oi].outputs[0], len(ops)) for oi in _grp_ois)
+            if _max_prod >= _min_cons:
+                continue
+            _c1_seq += 1
+            _esz_k = int(ops[_grp_ois[0]].crossing_spec[1])
+            _tot_rows = sum(int(ops[oi].u[1]) for oi in _grp_ois)
+            _tot_bytes = _tot_rows * _dim_k * _esz_k
+            _tx_cat_nm = f"__cf_tx_{_c1_seq}"
+            _yo_cat_nm = f"__cf_yo_{_c1_seq}"
+            vals[_tx_cat_nm] = IRValue(_tx_cat_nm, (_tot_rows, _dim_k), _dt_k, _tot_bytes, buf_kind=MG_BUF_TRANSIENT)
+            vals[_yo_cat_nm] = IRValue(_yo_cat_nm, (_tot_rows, _dim_k), _dt_k, _tot_bytes, buf_kind=MG_BUF_TRANSIENT)
+            _row_off = 0
+            for _oi in _grp_ois:
+                _nd_m = ops[_oi]
+                _mr = int(_nd_m.u[1])
+                _boff = _row_off * _dim_k * _esz_k
+                _xnm = _nd_m.inputs[0]
+                _ynm = _nd_m.outputs[0]
+                # Redirect producer's output buffer into a zero-copy view of _tx_cat_nm
+                vals[_xnm].buf_kind = MG_BUF_VIEW
+                vals[_xnm].alias_of = _tx_cat_nm
+                vals[_xnm].alias_byte_off = _boff
+                # Redirect AllReduce's output buffer into a zero-copy view of _yo_cat_nm
+                vals[_ynm].buf_kind = MG_BUF_VIEW
+                vals[_ynm].alias_of = _yo_cat_nm
+                vals[_ynm].alias_byte_off = _boff
+                _row_off += _mr
+                _c1_skip.add(_oi)
+            _first_nd = ops[_grp_ois[0]]
+            _cf_attrs = {}
+            for _ak in ("crossing_peer_mask", "coflow_id", "coflow_priority", "coflow_pacing_bulk8", "fabric_collective_schedule"):
+                if _ak in _first_nd.attrs:
+                    _cf_attrs[_ak] = _first_nd.attrs[_ak]
+            _cf_attrs["coalesced_coflow_count"] = len(_grp_ois)
+            _c1_insert_after.setdefault(_max_prod, []).append(IRNode(
+                MG_OP_ALLREDUCE,
+                _dt_k,
+                inputs=[_tx_cat_nm],
+                outputs=[_yo_cat_nm],
+                u=[0, _tot_rows, _dim_k, 0, 0, 0, 0, 0],
+                f=list(_first_nd.f),
+                crossing_spec=(_tot_rows * _dim_k, _esz_k, _wm_k, 0),
+                attrs=_cf_attrs,
+            ))
+            _c1_coalesced += len(_grp_ois) - 1
+        if _c1_coalesced:
+            _new_ops_c1: list[IRNode] = []
+            for _oi, _n in enumerate(ops):
+                if _oi not in _c1_skip:
+                    _new_ops_c1.append(_n)
+                if _oi in _c1_insert_after:
+                    _new_ops_c1.extend(_c1_insert_after[_oi])
+            ir_graph.nodes = _new_ops_c1
+            ops = ir_graph.nodes
+            ir_graph.metadata["coalesced_coflows"] = _c1_coalesced
+
     # 3b2. 3-Phase Hierarchical Pairwise TP4 Collective Lowering (world_size == 4 on asymmetric fabric):
     #      Automatically derives optimal intra-pair (heavy 4/3-cable links) & cut-partner (2-cable || 1-cable + Mini relay)
     #      matchings directly from the live InterconnectFabric, decomposing each full-size AllReduce(M x N) into:
@@ -7673,12 +7961,27 @@ def _emit_compiled_metal_from_ir(
                 )
                 if _env_c.isdigit() and int(_env_c) in (2, 4):
                     C_chunks = int(_env_c) if (M_tot >= int(_env_c) * 64 and (M_tot % int(_env_c)) == 0) else 1
-                elif _is_packed_wm and M_tot >= 256 and (M_tot % 2) == 0:
-                    C_chunks = 2
-                elif (not _is_packed_wm) and M_tot >= 256 and (M_tot % 4) == 0:
-                    C_chunks = 4
                 else:
-                    C_chunks = 1
+                    # Query the joint compute+comm dependent-flow chunk solver (TileMonoidIR) directly!
+                    from .tile_monoid_ir import solve_dependent_flow_chunks as _solve_df_chunks
+
+                    _cf_plan = ir_graph.metadata.get("coflow_schedule_plan")
+                    _cut_bw = float(getattr(_cf_plan, "effective_cut_bw_gbs", 20.0)) if _cf_plan is not None else 20.0
+                    _wratio = (
+                        0.5625 if (_wm_hint == MG_WIRE_NVFP4_PK or (_wm_hint < 0 and wm_str == "nvfp4_pk")) else (
+                            0.8125 if (_wm_hint == MG_WIRE_HAD6_PK or (_wm_hint < 0 and wm_str == "had6_pk")) else (
+                                1.0625 if _is_packed_wm else 2.0
+                            )
+                        )
+                    )
+                    C_chunks = _solve_df_chunks(
+                        M_tot,
+                        N_tot,
+                        world_size=int(world_size),
+                        wire_ratio=_wratio,
+                        is_packed_wire=_is_packed_wm,
+                        cut_bw_gbs=_cut_bw,
+                    )
                 Mc = M_tot // C_chunks
                 _ar_is_qi8 = (
                     len(nd_ar.outputs) >= 3
@@ -7835,8 +8138,9 @@ def _emit_compiled_metal_from_ir(
                             )
                         )
                         pub_attrs = {}
-                        if "fabric_collective_schedule" in nd_ar.attrs:
-                            pub_attrs["fabric_collective_schedule"] = nd_ar.attrs["fabric_collective_schedule"]
+                        for _ak in ("fabric_collective_schedule", "coflow_id", "coflow_priority", "coflow_pacing_bulk8"):
+                            if _ak in nd_ar.attrs:
+                                pub_attrs[_ak] = nd_ar.attrs[_ak]
                         pub_nd = IRNode(
                             MG_OP_ALLREDUCE,
                             nd_ar.mg_dtype,
@@ -8000,7 +8304,7 @@ def _emit_compiled_metal_from_ir(
             last_cid = cid
             crossing_id_by_node[id(op)] = cid
             crossing_count += 1
-            # Lower compiled FabricTileTransferSchedule / peer_mask into C CrossingSlot!
+            # Lower compiled FabricTileTransferSchedule / peer_mask & Coflow QoS into C CrossingSlot!
             peer_mask = int(op.attrs.get("crossing_peer_mask", 0))
             fsched = op.attrs.get("fabric_collective_schedule")
             if peer_mask != 0 or (isinstance(fsched, dict) and fsched.get("route_edges")):
@@ -8014,6 +8318,11 @@ def _emit_compiled_metal_from_ir(
                     lib.mesh_graph_set_crossing_route(handle, cid, peer_mask, dst_a, rel_a, ps_a, pc_a, n_e)
                 else:
                     lib.mesh_graph_set_crossing_route(handle, cid, peer_mask, None, None, None, None, 0)
+            cf_id = int(op.attrs.get("coflow_id", 0))
+            cf_prio = int(op.attrs.get("coflow_priority", 0))
+            cf_pace = int(op.attrs.get("coflow_pacing_bulk8", 0))
+            if cf_id != 0 or cf_prio != 0 or cf_pace != 0:
+                lib.mesh_graph_set_crossing_qos(handle, cid, cf_id, cf_prio, cf_pace)
             if op.kind == MG_OP_LINEAR_PUBLISH:
                 op.u[3] = cid
             elif op.kind == MG_OP_WCODEC_LINEAR_PUBLISH:
@@ -8039,6 +8348,10 @@ def _emit_compiled_metal_from_ir(
                     raise RuntimeError(f"mesh_graph_add_ring_weight_slot failed with rc={rw_id}")
                 op.u[3] = rw_id
                 op.u[4] = 1
+                rw_cf_id = int(op.attrs.get("coflow_id", 0))
+                rw_prio = int(op.attrs.get("coflow_priority", 2))
+                rw_pace = int(op.attrs.get("coflow_pacing_bulk8", 1 if crossing_count > 0 else 0))
+                lib.mesh_graph_set_ring_weight_qos(handle, rw_id, rw_cf_id, rw_prio, rw_pace)
 
         st = MeshGraphOpStruct()
         st.kind = op.kind

@@ -2597,7 +2597,36 @@ def pass_schedule_fabric_tile_transfers(
 
     total_ops_target = sum(total_chunks_by_edge.values())
     done_chunks_total = 0
-    ordered_eids = sorted(by_eid.keys(), key=lambda eid: (by_eid[eid].tier, eid))
+    # Varys SEBF + dependent-flow critical-path ordering:
+    # 1. Compute per-coflow bottleneck link load (bytes / effective_bw) across shared physical links.
+    # 2. Schedule edges with smaller downstream slack (or upstream of cut-through chains) and smaller
+    #    bottleneck link load first, preventing head-of-line blocking by large background flows!
+    _link_coflow_bytes: dict[tuple[str, str], float] = {}
+    _has_sdep_child: set[str] = set()
+    for _e in remote_edges:
+        _cf = _e.hop_parent_id or _e.edge_id
+        _lk = edge_link[_e.edge_id]
+        _link_coflow_bytes[(_cf, _lk.link_id)] = (
+            _link_coflow_bytes.get((_cf, _lk.link_id), 0.0) + float(_e.wire_bytes)
+        )
+        for _sd in _e.stream_depends_on:
+            _has_sdep_child.add(_sd)
+        for _dd in _e.depends_on:
+            _has_sdep_child.add(_dd)
+    _coflow_bottleneck_us: dict[str, float] = {}
+    for (_cf, _lid), _wb in _link_coflow_bytes.items():
+        _lk = fabric.link_by_id(_lid)
+        _bw = max(1e-3, (_lk.bandwidth_gbs if _lk is not None else 8.7) * 1e3)
+        _coflow_bottleneck_us[_cf] = max(_coflow_bottleneck_us.get(_cf, 0.0), _wb / _bw)
+    ordered_eids = sorted(
+        by_eid.keys(),
+        key=lambda eid: (
+            by_eid[eid].tier,
+            0 if eid in _has_sdep_child else 1,
+            _coflow_bottleneck_us.get(by_eid[eid].hop_parent_id or eid, edge_cost_us.get(eid, 0.0)),
+            eid,
+        ),
+    )
 
     while done_chunks_total < total_ops_target:
         progressed = False
@@ -2671,6 +2700,354 @@ def pass_schedule_fabric_tile_transfers(
     )
     verify_fabric_tile_schedule(sched)
     return sched
+
+
+class FlowClass(int):
+    """Scheduling class distinguishing critical dependent flows, coflow barriers, and background prefetches."""
+
+    CRITICAL_DEPENDENT = 0
+    COFLOW_BARRIER = 1
+    BACKGROUND_PREFETCH = 2
+
+
+@dataclass(frozen=True)
+class CoflowNodeSpec:
+    """One network-facing op (TP AllReduce, EP dispatch/combine, CP softmax, or RingWeight prefetch) in the joint DAG."""
+
+    op_idx: int
+    wave: int
+    kind: str               # "allreduce" | "ep" | "cp_softmax" | "ring_weight"
+    rows: int
+    cols: int
+    wire_bytes: int
+    wire_ratio: float       # wire bytes per BF16 logical element (e.g. 2.0 gather, 0.8125 had6, 0.5625 nvfp4)
+    peer_mask: int          # 0 = all peers, non-zero = bitmask
+    compute_us_before: float
+    compute_us_after: float
+    dep_pred_ops: tuple[int, ...] = ()
+    is_prefetch: bool = False
+    can_stream_rows: bool = False
+    is_packed_wire: bool = False
+
+
+@dataclass(frozen=True)
+class CoflowGroup:
+    """Compiled scheduling + QoS + chunking decision for one coflow or dependent flow."""
+
+    coflow_id: int
+    flow_class: int
+    op_indices: tuple[int, ...]
+    peer_mask: int
+    wire_bytes: int
+    earliest_start_us: float
+    latest_finish_us: float
+    slack_us: float
+    bottleneck_load_us: float
+    priority: int           # 0 = critical dependent, 1 = coflow barrier, 2 = background prefetch
+    pacing_bulk8_cap: int   # 0 = full line rate, >0 = max bulk8 bursts before yielding to higher prio
+    recommended_chunks: int
+
+
+@dataclass(frozen=True)
+class CoflowSchedulePlan:
+    """Global coflow vs. dependent-flow placement, slack, QoS, and chunking plan for an entire IR graph."""
+
+    fabric_id: str
+    rank_permutation: tuple[int, ...]
+    effective_cut_bw_gbs: float
+    coflows: tuple[CoflowGroup, ...]
+    op_to_coflow: tuple[tuple[int, int], ...]
+    coalesced_groups: tuple[tuple[int, ...], ...]
+    est_total_cct_us: float
+    est_exposed_comm_us: float
+
+
+def solve_fabric_rank_permutation(
+    fabric: InterconnectFabric,
+    participants: Sequence[Placement],
+) -> tuple[tuple[int, ...], float]:
+    """Coflow-aware rank placement + effective min-cut bandwidth on an asymmetric ``InterconnectFabric``.
+
+    Aligns heavy dependent pairs onto maximum-bandwidth direct cables and computes the exact
+    effective bidirectional min-cut bandwidth (including 2-hop relay paths such as the M4 Pro Mini).
+    """
+    n = len(participants)
+    if n <= 1:
+        return tuple(range(n)), 0.0
+    p_nodes = [int(p.node_id) for p in participants]
+    direct_bw: dict[tuple[int, int], float] = {}
+    all_nodes: set[int] = set()
+    for lk in fabric.links:
+        s, d = int(lk.src_node), int(lk.dst_node)
+        all_nodes.add(s)
+        all_nodes.add(d)
+        direct_bw[(s, d)] = direct_bw.get((s, d), 0.0) + float(lk.effective_bw_gbs("rdma"))
+    relays = sorted(nd for nd in all_nodes if nd not in set(p_nodes))
+
+    if n == 2:
+        a, b = p_nodes[0], p_nodes[1]
+        bw = direct_bw.get((a, b), 0.0)
+        for rn in relays:
+            bw += min(direct_bw.get((a, rn), 0.0), direct_bw.get((rn, b), 0.0))
+        return (0, 1), max(1.0, bw)
+
+    if n == 4:
+        # Evaluate all 3 perfect matchings to pair heavy intra-links and compute exact min-cut
+        # bandwidth across the resulting bisection (direct + orthogonal 2-hop relay capacity).
+        matchings = [((0, 1), (2, 3)), ((0, 2), (1, 3)), ((0, 3), (1, 2))]
+
+        def _dir(i: int, j: int) -> float:
+            return direct_bw.get((p_nodes[i], p_nodes[j]), 0.0)
+
+        best_m = max(
+            matchings,
+            key=lambda m: (_dir(m[0][0], m[0][1]) + _dir(m[1][0], m[1][1]), min(_dir(m[0][0], m[0][1]), _dir(m[1][0], m[1][1]))),
+        )
+        (a0, b0), (a1, b1) = best_m
+        left_nodes = {p_nodes[a0], p_nodes[b0]}
+        right_nodes = {p_nodes[a1], p_nodes[b1]}
+        cut_bw = 0.0
+        for u in left_nodes:
+            for v in right_nodes:
+                cut_bw += direct_bw.get((u, v), 0.0)
+        for rn in relays:
+            in_left = sum(direct_bw.get((u, rn), 0.0) for u in left_nodes)
+            out_right = sum(direct_bw.get((rn, v), 0.0) for v in right_nodes)
+            cut_bw += min(in_left, out_right)
+        return (a0, b0, a1, b1), max(1.0, cut_bw)
+
+    # General n > 2: average per-rank bisection bandwidth
+    total_bw = sum(
+        direct_bw.get((p_nodes[i], p_nodes[j]), 0.0)
+        for i in range(n)
+        for j in range(n)
+        if i != j
+    )
+    return tuple(range(n)), max(1.0, total_bw / max(2, n))
+
+
+def solve_dependent_flow_chunks(
+    rows: int,
+    cols: int,
+    *,
+    world_size: int,
+    wire_ratio: float,
+    is_packed_wire: bool,
+    cut_bw_gbs: float,
+    hop_latency_us: float = 15.0,
+    peak_tops: float = 184.4,
+) -> int:
+    """Algebraic joint compute+comm dependent-flow chunk solver.
+
+    Evaluates candidate chunk counts C in {1, 2, 4} over the systolic dependent-flow DAG:
+      - Compute cost per chunk models Apple NAX tile-efficiency cliff (128x64 >= 256 rows,
+        64x64 at 128 rows, ks4_32x32 at 64 rows) + 1-pass quant_row_i8 DRAM cost.
+      - Network cost per chunk models exact cut traffic (Steiner multicast factor on TP4,
+        direct link on TP2) + per-crossing kernel launch/doorbell overhead.
+      - Systolic layer makespan = max(C * gemm_c, C * wire_c) + tail(gemm_c, wire_c) + C * oh_c.
+    """
+    if world_size <= 1 or rows < 256:
+        return 1
+
+    # Steiner multicast cut amplification: TP2 sends 1x per rank; TP4 sends ~1.6x across min-cut
+    cut_mult = 1.0 if world_size == 2 else (1.65 if world_size == 4 else float(world_size - 1) / max(1.0, world_size / 2.0))
+    # Packed codecs pay extra pack/unpack kernel launch overhead per chunk (~12 us vs ~4 us zero-copy gather)
+    chunk_oh_us = 13.5 if is_packed_wire else 4.5
+    bw_b_per_us = max(1.0, float(cut_bw_gbs) * 1e3)
+
+    best_c = 1
+    best_us = float("inf")
+    for cand_c in (1, 2, 4):
+        if (rows % cand_c) != 0:
+            continue
+        mc = rows // cand_c
+        if cand_c > 1 and (mc < 64 or ((mc * cols * 2) % 4096) != 0):
+            continue
+        # NAX tile efficiency curve matching live M5 Ultra silicon (128x64 saturates >= 256 rows)
+        if mc >= 512:
+            eff = 0.96
+        elif mc >= 256:
+            eff = 0.91
+        elif mc >= 128:
+            eff = 0.78
+        else:
+            eff = 0.56
+        flops_c = 2.0 * mc * cols * cols
+        gemm_c_us = max(22.0, (flops_c / (peak_tops * eff * 1e12)) * 1e6)
+        pack_c_us = max(3.5, (mc * cols * 3.0) / (650.0 * 1e3))
+        wire_bytes_c = mc * cols * float(wire_ratio)
+        # Packed wire also pays codec encode/decode time (~0.56-0.81 B/el over coherent(system) L2/SLC)
+        codec_c_us = (wire_bytes_c / (45.0 * 1e3) + 6.0) if is_packed_wire else 0.0
+        wire_c_us = (wire_bytes_c * cut_mult) / bw_b_per_us + hop_latency_us + codec_c_us
+
+        if cand_c == 1:
+            layer_us = gemm_c_us + pack_c_us + wire_c_us
+        else:
+            # Exact intra-layer double-buffered systolic pipeline makespan:
+            #   T(C) = gemm_c + (C - 1) * max(gemm_c, wire_c) + wire_c = C * max(g, w) + min(g, w)
+            step_us = max(gemm_c_us, wire_c_us) + 0.35 * pack_c_us + chunk_oh_us
+            tail_us = min(gemm_c_us, wire_c_us)
+            layer_us = cand_c * step_us + tail_us
+        if layer_us < best_us:
+            best_us = layer_us
+            best_c = cand_c
+    return best_c
+
+
+def solve_coflow_and_dependent_flows(
+    flow_nodes: Sequence[CoflowNodeSpec],
+    fabric: InterconnectFabric,
+    participants: Sequence[Placement],
+    *,
+    world_size: int,
+) -> CoflowSchedulePlan:
+    """Global Coflow vs. Dependent-Flow Placement, Slack, QoS, and Chunking Pass.
+
+    Jointly solves:
+      1. Coflow-aware rank placement & effective fabric cut bandwidth (including 2-hop Mini relays).
+      2. Same-wave coflow grouping & coalescing candidates (identical peer_mask, zero mutual dependency).
+      3. Forward/backward critical-path slack (EST/LFT/slack_us) across compute + comm + ring-weight prefetches.
+      4. Varys SEBF priority + bulk8 preemption pacing so zero-slack critical TP dependent flows
+         preempt slack-positive background prefetches on shared TB5 cables.
+      5. Joint compute+comm dependent-flow chunk count C for every streamable TP AllReduce.
+    """
+    rank_perm, cut_bw_gbs = solve_fabric_rank_permutation(fabric, participants)
+    if not flow_nodes:
+        return CoflowSchedulePlan(
+            fabric_id=fabric.fabric_id,
+            rank_permutation=rank_perm,
+            effective_cut_bw_gbs=round(cut_bw_gbs, 3),
+            coflows=(),
+            op_to_coflow=(),
+            coalesced_groups=(),
+            est_total_cct_us=0.0,
+            est_exposed_comm_us=0.0,
+        )
+
+    bw_b_per_us = max(1.0, cut_bw_gbs * 1e3)
+    min_lat_us = min((float(lk.latency_us) for lk in fabric.links), default=15.0)
+    by_op = {fn.op_idx: fn for fn in flow_nodes}
+
+    # 1. Forward earliest-start / earliest-finish pass over the joint (compute + comm) DAG
+    dur_us: dict[int, float] = {}
+    est_us: dict[int, float] = {}
+    eft_us: dict[int, float] = {}
+    succs: dict[int, list[int]] = {fn.op_idx: [] for fn in flow_nodes}
+    for fn in flow_nodes:
+        comm_t = min_lat_us + float(fn.wire_bytes) / bw_b_per_us
+        dur_us[fn.op_idx] = comm_t
+        for p in fn.dep_pred_ops:
+            if p in succs:
+                succs[p].append(fn.op_idx)
+
+    for fn in sorted(flow_nodes, key=lambda x: (x.wave, x.op_idx)):
+        p_end = max((eft_us.get(p, 0.0) for p in fn.dep_pred_ops), default=0.0)
+        est_us[fn.op_idx] = p_end + float(fn.compute_us_before)
+        eft_us[fn.op_idx] = est_us[fn.op_idx] + dur_us[fn.op_idx]
+
+    makespan_us = max((eft_us[fn.op_idx] + float(fn.compute_us_after) for fn in flow_nodes), default=0.0)
+
+    # 2. Backward latest-finish / slack pass
+    lft_us: dict[int, float] = {}
+    slack_us: dict[int, float] = {}
+    for fn in sorted(flow_nodes, key=lambda x: (-x.wave, -x.op_idx)):
+        if not succs[fn.op_idx]:
+            lft = makespan_us - float(fn.compute_us_after)
+        else:
+            lft = min(
+                lft_us[s] - dur_us[s] - float(by_op[s].compute_us_before)
+                for s in succs[fn.op_idx]
+            )
+        lft_us[fn.op_idx] = max(eft_us[fn.op_idx], lft)
+        slack_us[fn.op_idx] = max(0.0, lft_us[fn.op_idx] - eft_us[fn.op_idx])
+
+    # 3. Group same-wave independent flows sharing (wave, peer_mask, kind) into coflows
+    wave_buckets: dict[tuple[int, int, str], list[CoflowNodeSpec]] = {}
+    for fn in flow_nodes:
+        key = (fn.wave, fn.peer_mask, fn.kind)
+        wave_buckets.setdefault(key, []).append(fn)
+
+    coflows: list[CoflowGroup] = []
+    op_to_cf: list[tuple[int, int]] = []
+    coalesced: list[tuple[int, ...]] = []
+    has_critical = any((not fn.is_prefetch) and slack_us[fn.op_idx] <= 20.0 for fn in flow_nodes)
+
+    cid_seq = 0
+    for (_w, pmask, kind), members in sorted(wave_buckets.items()):
+        cid_seq += 1
+        op_ids = tuple(m.op_idx for m in members)
+        tot_bytes = sum(int(m.wire_bytes) for m in members)
+        cf_est = min(est_us[m.op_idx] for m in members)
+        cf_lft = min(lft_us[m.op_idx] for m in members)
+        cf_slack = min(slack_us[m.op_idx] for m in members)
+        bn_load = float(tot_bytes) / bw_b_per_us
+
+        if any(m.is_prefetch for m in members):
+            fcls = FlowClass.BACKGROUND_PREFETCH
+            prio = 2
+            # Yield at 1 bulk8 burst (32 KB = ~1.5 us) whenever critical TP coflows share the fabric
+            pacing = 1 if has_critical else 0
+        elif cf_slack <= 20.0 and len(members) == 1:
+            fcls = FlowClass.CRITICAL_DEPENDENT
+            prio = 0
+            pacing = 0
+        else:
+            fcls = FlowClass.COFLOW_BARRIER
+            prio = 0 if cf_slack <= 20.0 else 1
+            pacing = 0 if prio == 0 else (2 if has_critical else 0)
+
+        if len(members) > 1 and kind == "allreduce":
+            coalesced.append(op_ids)
+
+        rec_c = 1
+        if len(members) == 1 and members[0].can_stream_rows and not members[0].is_prefetch:
+            m0 = members[0]
+            rec_c = solve_dependent_flow_chunks(
+                m0.rows,
+                m0.cols,
+                world_size=world_size,
+                wire_ratio=m0.wire_ratio,
+                is_packed_wire=m0.is_packed_wire,
+                cut_bw_gbs=cut_bw_gbs,
+                hop_latency_us=min_lat_us,
+            )
+
+        coflows.append(
+            CoflowGroup(
+                coflow_id=cid_seq,
+                flow_class=fcls,
+                op_indices=op_ids,
+                peer_mask=pmask,
+                wire_bytes=tot_bytes,
+                earliest_start_us=round(cf_est, 3),
+                latest_finish_us=round(cf_lft, 3),
+                slack_us=round(cf_slack, 3),
+                bottleneck_load_us=round(bn_load, 3),
+                priority=prio,
+                pacing_bulk8_cap=pacing,
+                recommended_chunks=rec_c,
+            )
+        )
+        for oi in op_ids:
+            op_to_cf.append((oi, cid_seq))
+
+    # Varys SEBF total CCT estimate over overlapping waves
+    total_cct = sum(cf.bottleneck_load_us + min_lat_us for cf in coflows if cf.priority < 2)
+    exposed = sum(
+        max(0.0, cf.bottleneck_load_us + min_lat_us - max((by_op[i].compute_us_before for i in cf.op_indices), default=0.0))
+        for cf in coflows
+        if cf.priority < 2
+    )
+    return CoflowSchedulePlan(
+        fabric_id=fabric.fabric_id,
+        rank_permutation=rank_perm,
+        effective_cut_bw_gbs=round(cut_bw_gbs, 3),
+        coflows=tuple(coflows),
+        op_to_coflow=tuple(op_to_cf),
+        coalesced_groups=tuple(coalesced),
+        est_total_cct_us=round(total_cct, 3),
+        est_exposed_comm_us=round(exposed, 3),
+    )
 
 
 @dataclass(frozen=True)

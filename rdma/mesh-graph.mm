@@ -69,7 +69,12 @@ struct alignas(64) Doorbell {
   uint32_t red_op;
   uint32_t concurrent_engine;
   uint32_t src_page_override;
-  uint32_t pad[4];
+  uint8_t  prio;          // 0=critical TP dependent, 1=coflow barrier, 2=background prefetch
+  uint8_t  coflow_id;
+  uint16_t pacing_bulk8;  // 0=unlimited, >0=max bulk8 bursts per worker turn before yielding
+  uint32_t pages_sent;    // incremental page cursor for preemptible background flows
+  uint32_t state_flags;   // bit 0 = pub_done, bit 1 = ret_done
+  uint32_t pad0;
 };
 static_assert(sizeof(Doorbell) == 64, "Doorbell cache line");
 
@@ -183,6 +188,9 @@ struct CrossingSlot {
   bool ep_reduce = false;
   uint32_t peer_mask = 0;  // 0 = all peers != me; non-zero = bitmask of active ranks for hierarchical TP phases
   std::vector<CrossingRouteEdge> route_edges;
+  uint8_t prio = 0;
+  uint8_t coflow_id = 0;
+  uint16_t pacing_bulk8 = 0;
   id<MTLBuffer> decoded_sum = nil;
   id<MTLSharedEvent> ready = nil;
   uint32_t land_per_gen = 0; // pages_per_frame (reduce) or world*pages_per_frame (gather) or world (argmax)
@@ -199,6 +207,9 @@ struct RingWeightSlot {
   uint32_t pages_per_frame = 1;
   uint32_t last_page_bytes = 4096;
   uint32_t src_base_page = MESH_PAGE_NONE;
+  uint8_t prio = 2;        // default: background prefetch yields at bulk8 boundaries to critical TP coflows
+  uint8_t coflow_id = 0;
+  uint16_t pacing_bulk8 = 1;
   std::vector<uint32_t> land[kMaxRanks];
   id<MTLBuffer> land_buf = nil;
   uint32_t active_db_slot = 0;
@@ -4322,50 +4333,105 @@ static void retire_db(mesh_graph *g, const Doorbell &d) {
   mesh_clear_indices(&g->ctx, c.land[me].data() + off, c.land_per_gen);
 }
 
+static bool submit_db_step(mesh_graph *g, Doorbell &d) {
+  if (g->world_size <= 1) return true;
+  const uint32_t me = static_cast<uint32_t>(g->rank);
+  if (d.kind == DB_RING_WEIGHT) {
+    if (d.cid >= g->ring_weights.size()) return true;
+    const RingWeightSlot &rw = g->ring_weights[d.cid];
+    if (me != rw.donor_rank || rw.donor_rank == rw.dst_rank) return true;
+    static thread_local std::vector<struct mesh_xfer> rw_xfers;
+    rw_xfers.clear();
+    const uint32_t ppf = rw.pages_per_frame;
+    const uint32_t src0 = (d.src_page_override != MESH_PAGE_NONE)
+                              ? d.src_page_override
+                              : (rw.src_base_page + d.g_slot * ppf);
+    const uint32_t dst_node = g->nodes[rw.dst_rank];
+    const uint32_t *dland = rw.land[rw.dst_rank].data() + static_cast<size_t>(d.g_slot) * ppf;
+    const uint32_t p_start = d.pages_sent;
+    const uint32_t burst = (d.pacing_bulk8 > 0u && d.prio >= 2u) ? (static_cast<uint32_t>(d.pacing_bulk8) * 8u) : ppf;
+    const uint32_t p_end = std::min<uint32_t>(ppf, p_start + burst);
+    for (uint32_t p = p_start; p < p_end; ++p) {
+      rw_xfers.push_back(mesh_xfer{
+          .src_page = src0 + p,
+          .bytes = (p + 1u == ppf) ? rw.last_page_bytes : MESH_PAGE_BYTES,
+          .dst_node = dst_node,
+          .dst_index = dland[p],
+      });
+    }
+    if (!rw_xfers.empty()) mesh_write(&g->ctx, rw_xfers.data(), static_cast<uint32_t>(rw_xfers.size()));
+    d.pages_sent = p_end;
+    return p_end >= ppf;
+  }
+  submit_db(g, d);
+  return true;
+}
+
 static void worker_fn(mesh_graph *g) {
   uint64_t phead = 0, rhead = 0, event_head = 0;
   uint32_t next_page = 0;
+  constexpr uint64_t kLookahead = 32ull;
   while (!g->stop_worker.load(std::memory_order_acquire)) {
     bool did = false;
-    // Drain retirements BEFORE publications so retire_db(c_k) strictly happens-before
-    // submit_db(c_{k+1}), making ring-packed crossing slabs mathematically race-free!
-    for (;;) {
-      Doorbell &rd = g->db[rhead & kDbRingMask];
-      if (rd.ret_seq.load(std::memory_order_acquire) == rhead + 1) {
+    const uint64_t enc_seq = g->db_encode_seq.load(std::memory_order_acquire);
+    // 1. Drain ALL ready retirements in lookahead window BEFORE any publication
+    //    (preserves strict retire_db < submit_db slab safety even with out-of-order priority!).
+    const uint64_t r_lim = std::min<uint64_t>(enc_seq, rhead + kLookahead);
+    for (uint64_t rs = rhead; rs < r_lim; ++rs) {
+      Doorbell &rd = g->db[rs & kDbRingMask];
+      if ((rd.state_flags & 2u) == 0u && rd.ret_seq.load(std::memory_order_acquire) == rs + 1) {
         retire_db(g, rd);
-        rhead++;
-        g->ret_head.store(rhead, std::memory_order_release);
+        rd.state_flags |= 2u;
         did = true;
-      } else {
-        break;
       }
     }
-    for (;;) {
-      while (g->db[rhead & kDbRingMask].ret_seq.load(std::memory_order_acquire) == rhead + 1) {
-        retire_db(g, g->db[rhead & kDbRingMask]);
-        rhead++;
-        g->ret_head.store(rhead, std::memory_order_release);
-        did = true;
+    while (rhead < enc_seq && (g->db[rhead & kDbRingMask].state_flags & 2u) != 0u) {
+      rhead++;
+      g->ret_head.store(rhead, std::memory_order_release);
+    }
+
+    // 2. Coflow Priority + Varys SEBF + Preemptive Bulk8 Arbitration:
+    //    Always select the highest-priority (lowest prio), smallest remaining page count ready
+    //    doorbell in [phead, phead + kLookahead). Background prefetches (prio >= 2, pacing_bulk8 > 0)
+    //    yield after pacing_bulk8 * 8 pages so zero-slack TP coflows preempt within <= 1 bulk8 burst!
+    const uint64_t p_lim = std::min<uint64_t>(enc_seq, phead + kLookahead);
+    uint64_t best_s = UINT64_MAX;
+    uint32_t best_prio = UINT32_MAX;
+    uint32_t best_rem = UINT32_MAX;
+    for (uint64_t ps = phead; ps < p_lim; ++ps) {
+      Doorbell &pd = g->db[ps & kDbRingMask];
+      if ((pd.state_flags & 1u) != 0u) continue;
+      if (pd.pub_seq.load(std::memory_order_acquire) != ps + 1) continue;
+      const uint32_t pr = pd.prio;
+      const uint32_t rem = (pd.n_pages > pd.pages_sent) ? (pd.n_pages - pd.pages_sent) : 0u;
+      if (pr < best_prio || (pr == best_prio && rem < best_rem)) {
+        best_prio = pr;
+        best_rem = rem;
+        best_s = ps;
+        if (pr == 0u && ps == phead) break; // fast path: in-order critical TP doorbell!
       }
-      Doorbell &pd = g->db[phead & kDbRingMask];
-      if (pd.pub_seq.load(std::memory_order_acquire) == phead + 1) {
-        submit_db(g, pd);
+    }
+    if (best_s != UINT64_MAX) {
+      Doorbell &pd = g->db[best_s & kDbRingMask];
+      if (submit_db_step(g, pd)) {
+        pd.state_flags |= 1u;
         if (pd.kind == DB_RING_WEIGHT && pd.cid < g->ring_weights.size() &&
             static_cast<uint32_t>(g->rank) != g->ring_weights[pd.cid].dst_rank) {
-          pd.ret_seq.store(phead + 1, std::memory_order_release);
+          pd.ret_seq.store(best_s + 1, std::memory_order_release);
         }
+      }
+      while (phead < enc_seq && (g->db[phead & kDbRingMask].state_flags & 1u) != 0u) {
         phead++;
         g->pub_head.store(phead, std::memory_order_release);
-        did = true;
-      } else {
-        break;
       }
+      did = true;
     }
     // Progress pending receives alongside publication and retirement. No GPU
     // compute thread is occupied waiting for its concurrent RDMA branch.
-    while (event_head < phead) {
+    while (event_head < enc_seq) {
       const Doorbell &d = g->db[event_head & kDbRingMask];
       if (d.concurrent_engine) {
+        if ((d.state_flags & 1u) == 0u) break;
         const CrossingSlot &c = g->crossings[d.cid];
         const uint32_t *land = c.land[g->rank].data() + d.g_slot * c.land_per_gen;
         for (; next_page < c.land_per_gen; ++next_page) {
@@ -4400,7 +4466,7 @@ static void worker_fn(mesh_graph *g) {
 static uint32_t alloc_db(mesh_graph *g, uint32_t kind, uint32_t cid, uint32_t g_slot,
                          uint32_t n_pages, uint32_t last_bytes, uint8_t red_op, uint64_t &out_seq,
                          bool concurrent_engine = false, uint32_t src_page_override = MESH_PAGE_NONE) {
-  const uint64_t seq = g->db_encode_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+  const uint64_t seq = g->db_encode_seq.load(std::memory_order_relaxed) + 1;
   while (seq - g->ret_head.load(std::memory_order_acquire) >= kDbRingSize - 4) usleep(10);
   const uint32_t slot = static_cast<uint32_t>((seq - 1) & kDbRingMask);
   Doorbell &d = g->db[slot];
@@ -4408,13 +4474,30 @@ static uint32_t alloc_db(mesh_graph *g, uint32_t kind, uint32_t cid, uint32_t g_
   d.ret_seq.store(0, std::memory_order_relaxed);
   d.concurrent_engine = concurrent_engine;
   d.src_page_override = src_page_override;
+  d.prio = 0;
+  d.coflow_id = 0;
+  d.pacing_bulk8 = 0;
+  d.pages_sent = 0;
+  d.state_flags = 0;
+  d.pad0 = 0;
+  if (kind == DB_RING_WEIGHT) {
+    if (cid < g->ring_weights.size()) {
+      d.prio = g->ring_weights[cid].prio;
+      d.coflow_id = g->ring_weights[cid].coflow_id;
+      d.pacing_bulk8 = g->ring_weights[cid].pacing_bulk8;
+    }
+  } else if (cid < g->crossings.size()) {
+    d.prio = g->crossings[cid].prio;
+    d.coflow_id = g->crossings[cid].coflow_id;
+    d.pacing_bulk8 = g->crossings[cid].pacing_bulk8;
+  }
   d.kind = kind;
   d.cid = cid;
   d.g_slot = g_slot;
   d.n_pages = n_pages;
   d.last_bytes = last_bytes;
   d.red_op = red_op;
-  std::atomic_thread_fence(std::memory_order_release);
+  g->db_encode_seq.store(seq, std::memory_order_release);
   out_seq = seq;
   g->active_until_ns.store(now_ns() + 25000000ull, std::memory_order_release);
   {
@@ -12033,6 +12116,16 @@ int mesh_graph_import_page_table_pool(mesh_graph_t *g, mesh_graph_t *src_graph) 
   }
 }
 
+int mesh_graph_set_crossing_qos(mesh_graph_t *g, int cid, uint32_t coflow_id,
+                                uint32_t prio, uint32_t pacing_bulk8) {
+  if (!g || cid < 0 || static_cast<size_t>(cid) >= g->crossings.size()) return -EINVAL;
+  CrossingSlot &c = g->crossings[static_cast<size_t>(cid)];
+  c.coflow_id = static_cast<uint8_t>(coflow_id & 0xFFu);
+  c.prio = static_cast<uint8_t>(prio & 0xFFu);
+  c.pacing_bulk8 = static_cast<uint16_t>(pacing_bulk8 & 0xFFFFu);
+  return 0;
+}
+
 int mesh_graph_add_ring_weight_slot(mesh_graph_t *g, uint32_t donor_rank,
                                     uint32_t dst_rank, uint32_t nbytes) {
   if (!g || nbytes == 0u) return -EINVAL;
@@ -12046,6 +12139,16 @@ int mesh_graph_add_ring_weight_slot(mesh_graph_t *g, uint32_t donor_rank,
   const int id = static_cast<int>(g->ring_weights.size());
   g->ring_weights.push_back(std::move(rw));
   return id;
+}
+
+int mesh_graph_set_ring_weight_qos(mesh_graph_t *g, int rw_id, uint32_t coflow_id,
+                                   uint32_t prio, uint32_t pacing_bulk8) {
+  if (!g || rw_id < 0 || static_cast<size_t>(rw_id) >= g->ring_weights.size()) return -EINVAL;
+  RingWeightSlot &rw = g->ring_weights[static_cast<size_t>(rw_id)];
+  rw.coflow_id = static_cast<uint8_t>(coflow_id & 0xFFu);
+  rw.prio = static_cast<uint8_t>(prio & 0xFFu);
+  rw.pacing_bulk8 = static_cast<uint16_t>(pacing_bulk8 & 0xFFFFu);
+  return 0;
 }
 
 uint32_t mesh_graph_crossing_pages(mesh_graph_t *g, uint32_t *out_raw_pages) {
