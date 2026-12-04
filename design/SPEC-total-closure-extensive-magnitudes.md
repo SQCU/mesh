@@ -1,0 +1,145 @@
+# SPEC: Total Algebraic Closure Over Extensive Magnitudes & Bit-Width-Independent Codecs
+
+**Status:** Active Specification (2026-12-04)  
+**Companion specs:** [SPEC-aot-placement-collective-bisimulation.md](SPEC-aot-placement-collective-bisimulation.md), [SPEC-flat-page-dma-bridge.md](SPEC-flat-page-dma-bridge.md), [why-not-llamacpp-why-not-gguf.md](why-not-llamacpp-why-not-gguf.md), [data-model.md](data-model.md)
+
+---
+
+## 1. Motivation: Real Numbers vs. Extensive Magnitudes
+
+Finite machines cannot compute, index, or represent arbitrary real numbers $x \in \mathbb{R}$. Treating tensors inside a compiler as pointwise approximations of $\mathbb{R}$ (`bf16`, `fp16`, `fp32`, `fp64`, `fp128`, `fp(2^84)`) causes two compounding architectural failures:
+
+1. **Syntactic container waste:** Under IEEE pointwise containers, the value `0.000000...` (or any coordinate below the program's output-distortion floor) consumes 2 B, 4 B, 16 B, 128 B, or $2^{81}$ B of DRAM and TB5 bandwidth solely because of the syntactic container type attached by a frontend.
+2. **Silent regression via unsealed defaults:** Because lowerings and IR structs carry C-style dtype enums with silent defaults (`TensorAtom.BF16`, `MG_WIRE_GATHER`, `torch.bfloat16`), work on any layer of the compiler repeatedly bypasses the Pareto-superior codec algebra (`codec_algebra.py`, `codec_optimizer.py`, `rdma/mesh-wcodec.h`) and silently falls back to dense `BF16` — masking the bypass behind acceptable accuracy while burning 2–8× DRAM/RDMA latency.
+
+### Real Number vs. Extensive Magnitude
+
+| Property | Real number ($x \in \mathbb{R}$) | Extensive magnitude in a linear-algebraic program |
+|---|---|---|
+| **Origin** | Arbitrary uncountable point (Cauchy sequence / Dedekind cut). | Constructible value emitted by a finite circuit (polynomials / bilinear contractions, constructible roots $1/\sqrt{\cdot}$, constructible $\operatorname{logsumexp}$, piecewise gates) over finite discrete inputs and parameters. |
+| **Operational meaning** | Intensive / pointwise relative error in isolation. | **Extensive / aggregate-relative:** meaningful only relative to the inner product, norm, residual, logit margin, or gradient step it contributes to. |
+| **Transfer cost of `0.000...`** | Fixed worst-case container width ($2\text{ B} \dots 2^{81}\text{ B}$). | **0 payload bytes** (support/block header only), independent of whether the frontend nominal type is `fp16`, `fp128`, or `fp(2^84)`. |
+| **Precision governing law** | Uniform mantissa width across exponent range. | **Rate-distortion vs. overlapped makespan**, grounded in measured statistical evidence (KL divergence / SNR per bpe) and finite discrete machine capacities (address/page geometry, DRAM/TB5 bytes/s, integer/NAX discrete TOPS). |
+| **Role of "dtype"** | Frontend syntactic property propagated through IR and matched in lowerings. | **Not a semantic property.** Purely a solved physical serialization alphabet chosen jointly with the concurrency schedule. |
+
+---
+
+## 2. Formal PLT Closure Contract (Total Closure, Not Linting)
+
+Syntactic linting is a negative filter that is trivially subverted (escape comments, parallel scripts, or alternate C-ABI entry points that never import the solver). This specification requires **total closure** — a positive structural property enforced by the IR types, sealed constructors, and C-ABI themselves.
+
+### 2.1 Phase-Indexed IR & Reynolds Parametricity
+The compiler IR is split into three non-interchangeable phase-indexed types:
+
+```
+Host Tensors (any container: fp16..fp2^84)
+  ──[ io_boundary.lift (Container Erasure) ]──► AlgIR[Unencoded]
+  ──[ ∀R. algebra / bisim / ortho / placement / graph_solver ]──► ScheduledAlgIR[Unencoded]
+  ──[ codec_optimizer.solve_representations (SOLE _SEAL_TOKEN) ]──► CodedIR[SealedCodec]
+        ▲                                                                   │
+        └───────────── Fixed-Point Re-Schedule (2-3 iterations) ────────────┘
+  ──[ codec_micro_ir -> tile_air_lowering / sm120 / mesh-graph ]──► Executable Binary / RDMA Plan
+```
+
+- **`AlgIR[Unencoded]`:** Every SSA value is `MagnitudeValue(shape, lineage, monoid_class, moments, sensitivity)`. `Unencoded` is uninhabited by any scalar or wire format — **zero `dtype` field, zero `TensorAtom`, zero `MG_DTYPE_*`, zero `MG_WIRE_*`**.
+- **Parametricity (`∀R. AlgIR[R] → AlgIR[R]`):** All algebraic rewrites, orthogonal absorptions, resharding/placement passes, and schedule/coflow solvers are parametrically polymorphic in `R`. By Reynolds' Abstraction Theorem, they cannot inspect, branch on, or synthesize a physical representation.
+- **Zero implicit `BF16`/`FP32` defaults:** Every `= TensorAtom.BF16`, `= MG_WIRE_GATHER`, `= torch.bfloat16`, and `= torch.float32` default in IR and lowering constructors is deleted.
+
+### 2.2 Container Erasure & Measure-Zero Axioms (The `0.000...` Law)
+1. **Input-Container Erasure:** For any extensive tensor $X$ lifted from nominal host containers $C_1, C_2 \in \{\text{fp16}, \text{bf16}, \text{fp32}, \text{fp64}, \text{fp128}, \text{exact rational}\}$ agreeing within the distortion floor $\tau(\varepsilon)$:
+   $$\mathsf{lift}(X_{C_1}) \equiv \mathsf{lift}(X_{C_2}) \in \mathsf{AlgIR}[\mathsf{Unencoded}]$$
+   yielding byte-identical IR hashes, solved `CodecExpr` plans, DRAM bytes, and wire bytes.
+2. **Measure-Zero / `NullSupport` Closure (`ATOM_ZERO`):** Any tile, block, or channel with extensive energy $\le \tau(\varepsilon)$ (including all-zero `0.000...`) lowers to `ATOM_ZERO` (`NullSupport`), emitting **0 payload bytes** on DRAM and TB5.
+
+### 2.3 Bit-Width-Independent $\mathbb{F}_2^6$ SRAM/SIMD-LUT + `INT8@INT8` NAX Family
+Hardware measurements on M5 Ultra establish two load-bearing physical facts:
+1. **Scale-factoring into `INT8@INT8` NAX (`why-not-llamacpp-why-not-gguf.md` §2):** Applying $\mathbb{F}_2^6$ Walsh-Hadamard (`FWHT-64`) flattens heavy-tailed outliers so row scales factor completely outside the inner $K$-loop, unlocking full-K `mode::multiply_accumulate` `INT8@INT8` NAX (`dv_i8_dv_i8_i32_v2` / `dv_i8_tg_i8_i32_v2`) at **`122.6–138.8 dTOPS`** vs. **`31.29 dTOPS`** when flushing FP32 per 64-element block.
+2. **No dynamic thread-private register arrays on Apple MSL (`metal-microbench/docs/kernel_zoo_outcome_report.md` L96):** Data-dependent indexing into a private register array (`tbl[byte & 0xF]`) spills to DRAM-backed local memory. Fast streaming LUT decode on Apple Silicon MUST place codebooks in **threadgroup SRAM (`threadgroup int8_t`)** or **SIMD-lane registers accessed via `simd_shuffle`** — never thread-private dynamic arrays.
+
+Therefore, LUT / VQ / lattice / entropy coding MUST be factored **independently of bit-width** as one parametric codec family in `codec_algebra` + `codec_micro_ir`:
+- **`StreamLutCode(bits_per_index=b, group_dim=d, stages=s, codebook_codomain=INT8, basis=GF2_FWHT64)`** composed with `SparseOutlierSplit`, `BlockSplitSum`, optional `LatticeCoset` (E8/D8), and optional `MealyRans` streaming entropy coding.
+- Any bit-width $b \in \{1, 2, 3, 4, 6\}$ decodes from threadgroup SRAM / `simd_shuffle` directly into **`int8` (`tg_i8`)** and feeds **`dv_i8_tg_i8_i32_v2` (`INT8@INT8` NAX)** with the $\mathbb{F}_2^6$ row scale applied outside $K$.
+
+### 2.4 Bottom-of-Lattice Honest Default (`2@4 SRAM-LUT → INT@INT`)
+Internal compiler code has **no authority** to invent high-rate precision without negotiating distortion against downstream numerics-users. Whenever any contraction or edge enters representation elaboration without a declared distortion contract:
+- **Weight default:** `SparseOutlierSplit + BlockSplitSum(StreamLutCode(b=2, codomain=INT8, basis=GF2_FWHT64))` — **2-bit/weight SRAM/SIMD LUT** (high offline encode effort, minimal streaming decode latency; fitted 4-entry `int8` codebook per group, or pure dyadic `{0, ×1/2, ×1, ×2}` multiplicative algebra when uncalibrated).
+- **Activation default:** `SparseOutlierSplit + BlockSplitSum(ATOM_INT4)` — **4-bit/activation split-block codec**.
+- **Hardware execution lowering:** Because no GPU has native `2@4` tensor cores, `codec_micro_ir` mechanically recasts `2@4` onto **`INT × INT → INT32` discrete integer matmul** (`dv_i8_tg_i8_i32_v2` / `dv_i8_dv_i4_i32_v2` on Apple AIR, `mma.sync.i8` on SM120), applying block/outlier scales only outside the inner K-loop.
+- **Role as honest default & canary:** Never pretends to hand uncomputable reals (`bf16@bf16` / `fp32@fp32` / `fp64@fp64`) to unnegotiated code; immediately exposes any bypassed solver path in end-to-end quality and bandwidth profiles.
+
+### 2.5 Sealed Capability & Single-Track C-ABI
+- **`CodedIR` is sealed:** Constructible exclusively via a module-private `_SEAL_TOKEN` owned by `codec_optimizer.solve_representations()`. Every backend (`tile_air_lowering`, `air_emitter`, `sm120_backend`, `mesh-graph` backend) accepts **only** `CodedIR`.
+- **Single-track C-ABI (`rdma/mesh-graph.h`):** Collapse dual-track opcodes (`MG_OP_LINEAR` vs. `MG_OP_WCODEC_LINEAR`; `MG_WIRE_GATHER` vs. `MG_WIRE_HAD6_PK`/`NVFP4_PK`) into **one** codec-parameterized contraction op and **one** codec-parameterized crossing op. Dense unrotated `BF16` ceases to exist as a privileged fast-lane opcode; it can only be emitted when the solver selects its degenerate `CodecDescriptor` on the RD-latency frontier.
+
+### 2.6 Fixed-Point Solver–Schedule Closure (Latency-Concealing Concurrency)
+Couple `graph_solver` / `cluster_solver` and `codec_optimizer` via a 2–3 iteration dual-price fixed point:
+1. **Schedule pass (`graph_solver._overlap` + `cluster_solver`):** Computes overlapped makespan $T_{\text{makespan}}$, per-edge critical-path shadow price $\lambda_e = -\partial T_{\text{makespan}} / \partial \text{bytes}_e$ ($\lambda_e = 0$ on latency-hidden slack edges up to slack $s_e$), and concurrent unit contention (ALU unpack vs. NAX/INT MMA vs. DRAM vs. per-cable TB5 DMA).
+2. **Global RD allocation (`codec_optimizer`):** Minimizes $\sum_e \lambda_e \cdot \text{bytes}_e(c_e) + \text{decode\_excess}_e(c_e)$ s.t. $\sum_e \alpha_e D_e(c_e) \le \varepsilon_{\text{program}}$ and $\text{bytes}_e(c_e) \le \text{slack\_cap}(s_e)$ across **all domains jointly** (weights, activations, KV, row-strip collectives, residuals). Slack edges absorb free higher rate ($D_e \to 0$ at $\Delta T = 0$), releasing distortion budget $\varepsilon$ so critical-path DRAM/wire bottlenecks compress harder.
+3. **Fixed point:** Feed solved `(bytes_e, decode_cycles_e, mma_unit_e)` back into `graph_solver` until critical path and makespan converge.
+
+---
+
+## 3. Live Codebase Closure Hole Audit (Baseline Commit `49d4887f3`)
+
+### 3.1 Compiler & Runtime Leakage Matrix
+
+| Module | Observed Closure Breach | Exact Locations | Closure Action |
+|---|---|---|---|
+| `compiler/mesh_compiler/algebra.py` | Bakes `Monoid × C_Dtype` (`RED_SUM_BF16`, `RED_MAX_F16`, `AlgebraicOp.dtype: torch.dtype`); 34 raw dtype sites. | L35–90 | Remove `dtype` from `AlgebraicOp`; pure monoids only (`SUM`, `MAX`, `MIN`, `ONLINE_SOFTMAX`, `ONLINE_LSE`, `WELFORD`, `AFFINE_SCAN`, `MATRIX_SCAN`). |
+| `compiler/mesh_compiler/contract_ir.py` | Parallel `TensorAtom(BF16=0)` enum with silent `atom=TensorAtom.BF16` defaults on `StratumSpec` & `MixedTensorDomain.uniform`; mixes algebra with physical `buf_slot`/`scale_slot`. | L22–76 | Split pure `AlgebraicContract` (zero atoms/slots) from sealed `PhysicalStratum` derived solely from `CodecExpr`; delete `TensorAtom` defaults. |
+| `compiler/mesh_compiler/codec_algebra.py` | Has `LUT4_16`, `RVQ_27B`, `SparseOutlierSplit`, `BlockSplitSum`, `OrthoWrap`, `DiagonalGauge`, `ResidualCode`, `WireCodecExpr` — missing `ATOM_ZERO` (`NullSupport`), bit-width-parametric `StreamLutCode(b, d, s, INT8)`, and `ExecCodomain.INT_MMA`. | L149–304, L1104–1161 | Add `ATOM_ZERO`, `StreamLutCode` (covering $b \in \{1,2,3,4,6\}$, lattice coset, optional Mealy-rANS), `ExecCodomain.INT_MMA`, and canonical `2@4 → INT@INT` default pair. |
+| `compiler/mesh_compiler/codec_micro_ir.py` | Emits MSL/CUDA/AIR/PTX, but always dequantizes to `f32`; no `ATOM_ZERO`, no bit-width-parametric SRAM/SIMD `int8` LUT, and no `INT@INT` inner-loop dot/MMA path. | L85–165, L248–350 | Add `ATOM_ZERO` elision, `StreamLutCode → tg_i8 / simd_shuffle i8`, and `INT@INT → i32` accumulation + exterior scale epilogue across AIR, MSL, and PTX/CUDA. |
+| `compiler/mesh_compiler/codec_registry.py` | `StorageCodec.LUT4_16` & `RVQ_27B` hard-pinned to 4b / 27B and `BF16`/`F16`/`FP8` unpack only (`HwOperand.I8` omitted). | L481–493, L881–937 | Register `HwOperand.I8` (`INT8@INT8` NAX) unpack costs for `StreamLutCode(b)` across $b \in \{1,2,3,4,6\}$, plus `ATOM_ZERO` and lattice/rANS wrappers. |
+| `compiler/mesh_compiler/tile_monoid_ir.py` | Imports `RED_*_F32` and `TensorAtom`; `TensorType` carries `primary_atom` rather than opaque `R`. | L23–55 | Parameterize `TileMonoidProgram[R]` over opaque `R`. |
+| `compiler/mesh_compiler/tile_air_lowering.py` | Imports `codec_micro_ir` at L41, yet L1225–1857 still hand-dispatch on `TensorAtom` with `else TensorAtom.BF16`; no `INT@INT` contraction or fused `direct_rings` RDMA epilogue. | L130–135, L1225–1857 | Require `CodedIR`; route 100% of loads/unpacks/packs through `codec_micro_ir`; emit `dv_i8_tg_i8_i32_v2` for `StreamLutCode(b)` / `2@4` and fused `direct_rings` publish. |
+| `compiler/mesh_compiler/graph_solver.py` & `cluster_solver.py` | Hardcode local codec subsets (`_kv_codecs`, `_default_wire_codec_exprs`); do not export per-edge `(shadow_price, slack, contention)` from `_overlap` to `codec_optimizer`. | `graph_solver.py`: L269, L1029; `cluster_solver.py`: L1330 | Export `EdgeTimingDual(edge_id, shadow_price_us_per_byte, slack_us, contended_units)`; delete hardcoded local codec subsets. |
+| `compiler/mesh_compiler/codec_optimizer.py` | Runs `optimize_network_codecs` in isolation on static `cost_objective="byte_time"`; not the sole sealed `AlgIR → CodedIR` constructor. | L101–177, L652 | Make `solve_representations(scheduled_alg_ir, duals, budget, arch) -> CodedIR` the sole `_SEAL_TOKEN` producer; default uncontracted edges to `2@4 → INT@INT`. |
+| `compiler/mesh_compiler/fx_metal.py` & model forks | 345 raw dtype sites in `fx_metal.py`, 251 in `inkling2_draft.py`, 132 in `inkling2_compiled.py`, 97 in `metal_ep_rdma.py`; `optimize_network_codecs` is only an opt-in outer wrapper (L9450–9544). | `fx_metal.py`: L61–181, L9450–9544 | Split into `io_boundary.lift -> AlgIR[Unencoded]` + dumb `emit_metal_graph(CodedIR)`; delete inline dtype switches, string wire maps, and bypass entry points. |
+| `rdma/mesh-graph.h`, `rdma/mesh-wcodec.h`, `rdma/mesh-graph.mm` | Dual-track C-ABI (`MG_OP_LINEAR` vs. `MG_OP_WCODEC_LINEAR`; `MG_WIRE_GATHER` vs. `MG_WIRE_HAD6_PK`/`NVFP4_PK`). `MG_CODEC_RVQ_27B` has 0 dispatches in `mesh-graph.mm`; `MG_EXEC_ADC_LUT` is never dispatched. | `mesh-graph.h`: L25–56; `mesh-wcodec.h`: L15–140, L1354–1591 | Unify contraction and crossing opcodes under `mg_codec_desc` (including `StreamLutCode(b) → tg_i8 → INT8@INT8 NAX` and `ATOM_ZERO`); wire direct-ring RDMA uniformly across all codecs. |
+
+### 3.2 Orphaned Streaming-Codec Shaders in `rdma/shaders/`
+These kernels already exist in the repository but have **zero** compiler/runtime wiring (except a partial copy of `dual_rvq` in `rdma/mesh-phase.mm:227`):
+
+| Shader | Capability Already Implemented | Current Wiring | Target Role Under Closure |
+|---|---|---|---|
+| `rdma/shaders/aot_lattice_vq_kernels.metal` | E8/D8 lattice quantize/dequantize (`int8_t` + `uint8_t` coset). | Unwired (0 callers). | `LatticeCoset` instance of bit-width-independent `INT8` streaming codec family. |
+| `rdma/shaders/dual_rvq_kernels.metal` | Multi-stage RVQ + threadgroup SRAM ADC LUT (`tg_adc`, `tg0..tg3`). | Unwired in `mesh-graph.mm` / `compiler/`. | Multi-stage `StreamLutCode(stages>1, codomain=INT8)` feeding `INT8@INT8` NAX / ADC path. |
+| `rdma/shaders/mealy_rans_kernels.metal` & `rans_entropy_kernels.metal` | 32-lane warp-parallel streaming rANS with dyadic `ALPHA_LUT[8]` predictor. | Unwired (0 callers). | Optional `MealyRans` entropy-coding wrapper on bandwidth-bound DRAM/wire strata. |
+| `rdma/shaders/had_int8_kernels.metal` | $\mathbb{F}_2^6$ `FWHT-64` + per-row `INT8@INT8` NAX (`had_int8_per_row_gemm_64x64_mpp`). | Partially duplicated into `mesh-wcodec.h` & `air_emitter.py`. | Unified target execution engine (`dv_i8_tg_i8_i32_v2`) for all `StreamLutCode(b)` bit-widths. |
+
+---
+
+## 4. Total Lowering Coverage Matrix (`CodecExpr × TileMonoidOp → AIR / RDMA`)
+
+Every `HOLE` below must be `CLOSED` before deleting legacy template-matching forks:
+
+| `CodecExpr` / Stratum | `Contract` (GEMM/GEMV) | `OnlineMonoid` (Norm/Attn/LSE) | `Scan` (SSM/Recurrent) | `Crossing` (TB5 Direct-Ring) |
+|---|---|---|---|---|
+| `ATOM_ZERO` (`NullSupport`, 0 B) | **HOLE** (block-skip) | **HOLE** (identity pass) | **HOLE** (identity pass) | **HOLE** (0-byte wire elision) |
+| `StreamLutCode(b=2, INT8, FWHT64)` + `SparseOutlierSplit` (`2@4 → INT@INT` default) | **HOLE** (SRAM/SIMD LUT → `tg_i8` → `dv_i8_tg_i8_i32_v2`) | **HOLE** (scale epilogue) | **HOLE** (`INT` carry) | **HOLE** (packed 2b/4b direct-ring) |
+| `StreamLutCode(b∈{3,4,6}, INT8, FWHT64)` / `RVQ` / `LatticeCoset` | **HOLE** (currently `half`/`float` only) | **HOLE** | **HOLE** | **HOLE** |
+| `ATOM_INT4` / `ATOM_FP4_E2M1` + `BlockSplitSum` | Partial (`TensorAtom` branch) | **HOLE** | Partial | Partial (`nvfp4_pk` tail via `switch_takes`) |
+| `ATOM_INT6` / `ATOM_INT8` / `ATOM_FP8_E4M3` | Partial (`TensorAtom` branch) | Partial | Partial | Partial (`had6_pk` / `had8g`) |
+| `OrthoWrap(FWHT64)` + `DiagonalGauge` | Partial (MSL/AIR split) | Partial | Partial | Partial |
+| `ResidualCode` (Low-Rank + MMSE) | **HOLE** (Python fork only) | N/A | N/A | **HOLE** |
+| `MealyRans` entropy wrapper | **HOLE** (unwired shader) | N/A | N/A | **HOLE** |
+
+---
+
+## 5. Phased Execution Plan & Quantitative Closure Criteria
+
+1. **Stage 1 — Bit-Width-Independent `StreamLutCode → INT8@INT8` + `ATOM_ZERO` + `2@4 → INT@INT` Default:**
+   - Implement `ATOM_ZERO` (`NullSupport`), `StreamLutCode(bits_per_index, group_dim, stages, codebook_codomain=INT8, basis=GF2_FWHT64)` (with `LatticeCoset` & `MealyRans` hooks), `ExecCodomain.INT_MMA`, and the canonical `2@4 → INT@INT` default pair in `codec_algebra.py`, `codec_registry.py`, and `codec_micro_ir.py` (emitting threadgroup/SIMD `int8` LUT decode → `dv_i8_tg_i8_i32_v2` in AIR & MSL).
+2. **Stage 2 — Phase-Indexed IR & Sealed `CodedIR` Boundary:**
+   - Strip `dtype` from `algebra.py` and `contract_ir.py`; delete all `= TensorAtom.BF16` / `= MG_WIRE_GATHER` defaults.
+   - Introduce `AlgIR[Unencoded]` (with Container-Erasure lift at `io_boundary`) and module-sealed `CodedIR[_SEAL_TOKEN]`.
+3. **Stage 3 — Fixed-Point Schedule–Codec Solver Coupling:**
+   - Export `EdgeTimingDual(shadow_price_us_per_byte, slack_us, contended_units)` from `graph_solver.py` / `cluster_solver.py` into `codec_optimizer.py` and run the 2–3 iteration fixed-point solve as the sole producer of `CodedIR` (defaulting any uncontracted edge to `2@4 → INT@INT`).
+4. **Stage 4 — Close `tile_air_lowering` & Collapse the C-ABI / `fx_metal` Monolith:**
+   - Route 100% of `tile_air_lowering.py` through `codec_micro_ir` (including `StreamLutCode(b) → INT8@INT8` and fused `direct_rings` epilogue).
+   - Collapse `rdma/mesh-graph.h` / `mesh-graph.mm` onto one codec-parameterized contraction + crossing track, then delete the inline dtype switches and bypasses in `fx_metal.py` and model forks.
+
+### Quantitative Verification Criteria (Algebraic & Operational — No Test Harness Files)
+1. **Container-Erasure Proof:** Lifting identical extensive tensors (including zero blocks) from `fp16`, `bf16`, `fp32`, and `fp64` yields identical `AlgIR` hashes, identical `CodedIR` plans, identical DRAM/TB5 byte counts, and **0 payload bytes** for `ATOM_ZERO` blocks.
+2. **Honest-Default Canary Proof:** Compiling any contraction with no declared downstream distortion contract emits **`2-bit SRAM/SIMD LUT weight @ 4-bit split activation → INT8@INT8` (`dv_i8_tg_i8_i32_v2`)** — never `BF16` or `FP32`.
+3. **Rate-Distortion & Live Cluster Evidence (`M ∈ {16, 64, 256, 1024}` on 4× M5 Ultra + M4 Pro Mini):** Measured `(bpe, KL, SNR dB, dTOPS, end-to-end ms)` logged alongside the `49d4887f3` baseline (`0.352 ms` TP2 / `0.484 ms` TP4 at `M=16`), verifying that solved mixed-rate + concurrency-aware plans strictly dominate static uniform `BF16` on the latency–KL Pareto frontier.
