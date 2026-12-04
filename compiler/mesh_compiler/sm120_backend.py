@@ -1585,7 +1585,8 @@ class SM120CollectiveBinding:
 
     Carries a statically verified linear CollectiveStageToken schedule (publish_tile ->
     await_collective) over typed wire codecs (HAD6_PK / HAD8_GATHER) mapped directly to
-    native csrc/sm120_ep_ipc.cu P2P kernels.
+    unified ``sm120_tile_publish`` / ``sm120_tile_await_fold`` primitives in
+    ``csrc/sm120_ep_ipc.cu``.
     """
 
     op_index: int
@@ -1603,6 +1604,8 @@ class SM120CollectiveBinding:
     est_exposed_comm_us: float
     collective_schedule: tuple[Any, ...]
     fabric_schedule: Any = None
+    wire_codec_id: int = 3
+    monoid_op_id: int = 1
 
 
 def _sm120_tile_codec_id(codec_name: str) -> int:
@@ -1635,15 +1638,26 @@ def _sm120_tile_monoid_id(monoid_kind: str) -> int:
     return 1
 
 
-def _resolve_sm120_collective_symbols(alg_class: int, wire_codec_name: str) -> tuple[str, str]:
-    """Map (ALG_C0/C1/C2, wire_codec) -> native csrc/sm120_ep_ipc.cu P2P symbols (no naive bf16)."""
-    from .algebra import ALG_C1_LIFTED
+def _resolve_sm120_collective_descriptor_ids(
+    alg_class: int, wire_codec_name: str
+) -> tuple[int, int]:
+    """Map (ALG_C0/C1/C2, wire_codec) -> unified (wire_codec_id, monoid_op_id) enums."""
+    from .algebra import ALG_C1_LIFTED, ALG_C2_INTERVAL
 
+    codec_id = _sm120_tile_codec_id(wire_codec_name)
     if alg_class == ALG_C1_LIFTED:
-        return ("sm120_cp_softmax_p2p_push_had6_pk", "sm120_cp_softmax_p2p_wait_merge_had6_pk")
-    if wire_codec_name == "had8_gather":
-        return ("sm120_ep_ipc_combine_push_had8", "sm120_ep_ipc_combine_wait_add_had8")
-    return ("sm120_ep_ipc_combine_push_had6_pk", "sm120_ep_ipc_combine_wait_add_had6_pk")
+        monoid_id = _sm120_tile_monoid_id("c1_online_softmax")
+    elif alg_class == ALG_C2_INTERVAL:
+        monoid_id = _sm120_tile_monoid_id("c2_affine_scan")
+    else:
+        monoid_id = _sm120_tile_monoid_id("c0_add")
+    return (codec_id, monoid_id)
+
+
+def _resolve_sm120_collective_symbols(alg_class: int, wire_codec_name: str) -> tuple[str, str]:
+    """Map (ALG_C0/C1/C2, wire_codec) -> unified csrc/sm120_ep_ipc.cu tile-transport symbols."""
+    _resolve_sm120_collective_descriptor_ids(alg_class, wire_codec_name)
+    return ("sm120_tile_publish", "sm120_tile_await_fold")
 
 
 class CompiledSM120MeshGraph:
@@ -1887,6 +1901,7 @@ class CompiledSM120MeshGraph:
             participants=self.participants,
         )
         push_sym, wait_sym = _resolve_sm120_collective_symbols(alg_op.alg_class, wire_codec.name)
+        codec_id, monoid_id = _resolve_sm120_collective_descriptor_ids(alg_op.alg_class, wire_codec.name)
         return SM120CollectiveBinding(
             op_index=int(op_index),
             kind=kind,
@@ -1903,6 +1918,8 @@ class CompiledSM120MeshGraph:
             est_exposed_comm_us=float(prog.est_exposed_comm_us),
             collective_schedule=prog.collective_schedule,
             fabric_schedule=prog.fabric_schedule,
+            wire_codec_id=codec_id,
+            monoid_op_id=monoid_id,
         )
 
     def _fold_static_weight_packs(self) -> None:

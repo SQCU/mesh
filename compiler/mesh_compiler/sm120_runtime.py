@@ -3346,3 +3346,662 @@ def wcodec_blk64_linear(
 @wcodec_blk64_linear.register_fake
 def _(x, w_data, w_scale, w_meta, codec_id, n_out, k_in, softcap=0.0, depth_idx=0, skip_fwht=False):
     return torch.empty((*x.shape[:-1], int(n_out)), dtype=x.dtype, device=x.device)
+
+
+# =============================================================================
+# Unified SM120 Compiler Dispatcher
+#   Routes TileMonoidProgram, CodecExpr GEMV/row glue, and multi-wave flow
+#   schedules across:
+#     1. sm120_tc_jit       (large-M BF16 GEMM & online_softmax FlashAttention)
+#     2. sm120_jit_codegen  (quantized/codec ContractNode, C1_WELFORD,
+#                            C1_ONLINE_LSE, C2_AFFINE_SCAN, C2_MATRIX_SCAN,
+#                            IndirectTileDomain, transfer-fused folds)
+#     3. sm120_vreg_ir      (small-M / decode codec GEMV & row glue pipelines)
+#     4. flow_graph         (fx_cuda_sass.lower_flow_schedule_to_sm120_graph_ops
+#                            backed by wave_arena_ir.pass_allocate_wave_arena_slots)
+# =============================================================================
+
+_VREG_GEMV_ACTIVATIONS = frozenset({"", "none", "id", "identity", "silu", "relu", "tanh"})
+
+
+@dataclass(frozen=True)
+class Sm120DispatchResult:
+    """Result returned by ``Sm120UnifiedCompilerDispatcher`` routing."""
+
+    target: str  # "tc_jit" | "jit_codegen" | "vreg_ir" | "flow_graph"
+    reason: str
+    artifact: Any
+    kernel_name: str
+    flow_plan: Any | None = None
+    arena_plan: Any | None = None
+
+
+def _extract_vreg_gemv_epilogue(
+    prog: Any,
+    epilogue_ops: Any,
+) -> tuple[bool, str | None, float]:
+    """Return ``(compatible, activation, softcap)`` for ``compose_vreg_codec_gemv_cubin``."""
+    activation: str | None = None
+    softcap = 0.0
+    items: list[tuple[str, dict[str, Any]]] = []
+
+    if prog is not None and getattr(prog, "epilogue", None) is not None:
+        ekind = str(getattr(prog.epilogue, "expr_kind", "")).strip().lower()
+        eparams = dict(getattr(prog.epilogue, "params", ()))
+        if ekind == "linear_epilogue":
+            alpha = float(eparams.get("alpha", 1.0))
+            beta = float(eparams.get("beta", 0.0))
+            sym = bool(eparams.get("sym_upper_mirror", False))
+            if abs(alpha - 1.0) > 1e-6 or abs(beta) > 1e-6 or sym:
+                return False, None, 0.0
+            sc = float(eparams.get("softcap", 0.0))
+            if sc > 0.0:
+                items.append(("softcap", {"softcap": sc}))
+            act_p = str(eparams.get("act", "")).strip().lower()
+            if act_p and act_p not in ("none", "id", "identity"):
+                items.append((act_p, {}))
+        elif ekind and ekind not in ("none", "id", "identity", "linear", "store"):
+            items.append((ekind, eparams))
+
+    for op in epilogue_ops or ():
+        if isinstance(op, str):
+            k = op.strip().lower()
+            if k not in ("", "none", "id", "identity"):
+                items.append((k, {}))
+        elif isinstance(op, dict):
+            k = str(op.get("kind", "")).strip().lower()
+            items.append((k, {kk: vv for kk, vv in op.items() if kk != "kind"}))
+        elif hasattr(op, "kind"):
+            k = str(op.kind).strip().lower()
+            p = dict(getattr(op, "params", ()))
+            items.append((k, p))
+        else:
+            return False, None, 0.0
+
+    for kind, params in items:
+        if kind == "softcap":
+            val = float(params.get("softcap", params.get("cap", params.get("value", 0.0))))
+            if softcap > 0.0 and val > 0.0 and abs(val - softcap) > 1e-6:
+                return False, None, 0.0
+            softcap = max(softcap, val)
+        elif kind in _VREG_GEMV_ACTIVATIONS:
+            if kind not in ("", "none", "id", "identity"):
+                if activation is not None and activation != kind:
+                    return False, None, 0.0
+                activation = kind
+        else:
+            return False, None, 0.0
+
+    return True, activation, softcap
+
+
+class Sm120UnifiedCompilerDispatcher:
+    """First-class unified SM120 compiler router across TC-JIT, JIT-Codegen, VReg-IR, and Flow-Graph.
+
+    All compiler backends are lazily imported inside dispatch methods so this
+    module introduces zero circular dependencies and zero eager tensor work
+    (100% compatible with ``EagerPyTorchGuardMode``).
+    """
+
+    def __init__(
+        self,
+        *,
+        tc_min_m: int = 16,
+        vreg_max_m: int = 4,
+        default_tc_bm: int = 64,
+        default_tc_bn: int = 64,
+        default_tc_bk: int = 32,
+        default_tc_stages: int = 2,
+        max_aux_lanes: int = 7,
+    ) -> None:
+        if tc_min_m < 1:
+            raise ValueError(f"tc_min_m must be >= 1, got {tc_min_m}")
+        if vreg_max_m < 0:
+            raise ValueError(f"vreg_max_m must be >= 0, got {vreg_max_m}")
+        self.tc_min_m = int(tc_min_m)
+        self.vreg_max_m = int(vreg_max_m)
+        self.default_tc_bm = int(default_tc_bm)
+        self.default_tc_bn = int(default_tc_bn)
+        self.default_tc_bk = int(default_tc_bk)
+        self.default_tc_stages = int(default_tc_stages)
+        self.max_aux_lanes = max(1, min(7, int(max_aux_lanes)))
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = {
+            "tc_jit": 0,
+            "jit_codegen": 0,
+            "vreg_ir": 0,
+            "flow_graph": 0,
+        }
+
+    def _record(self, target: str) -> None:
+        with self._lock:
+            self._counts[target] = self._counts.get(target, 0) + 1
+
+    @property
+    def dispatch_counts(self) -> dict[str, int]:
+        """Return a snapshot of dispatch counts per compiler target."""
+        with self._lock:
+            return dict(self._counts)
+
+    def reset_stats(self) -> None:
+        """Reset per-target dispatch telemetry counters."""
+        with self._lock:
+            for k in self._counts:
+                self._counts[k] = 0
+
+    def classify_tile_monoid_program(
+        self,
+        prog: Any,
+        *,
+        epilogue_ops: Any = (),
+        transfer_node: Any | None = None,
+        weight_codec: Any | None = None,
+        kv_codec: Any | None = None,
+    ) -> tuple[str, str]:
+        """Classify a ``TileMonoidProgram`` into ``(target, reason)`` without compiling."""
+        from .tile_monoid_ir import ContractNode
+
+        meta = dict(getattr(prog, "metadata", ()))
+        kind = str(getattr(prog, "kind", "")).lower()
+
+        if kind == "flow_schedule" or (
+            getattr(prog, "fold", None) is None
+            and getattr(prog, "fabric_schedule", None) is not None
+        ):
+            return ("flow_graph", "multi-wave flow schedule")
+
+        if kind == "row_pipeline" or "row_stages" in meta:
+            return ("vreg_ir", "row glue pipeline")
+
+        if getattr(prog, "indirect_domain", None) is not None:
+            mode = getattr(prog.indirect_domain, "mode", "indirect")
+            return ("jit_codegen", f"IndirectTileDomain({mode})")
+
+        mon_kind = str(prog.fold.monoid.combine_kind).lower()
+        has_contract = any(isinstance(n, ContractNode) for n in prog.fold.body)
+        has_transfer = (
+            transfer_node is not None
+            or getattr(prog, "collective_spec", None) is not None
+        )
+
+        if mon_kind in ("welford", "online_lse", "affine_scan", "matrix_scan"):
+            return ("jit_codegen", f"monoid={mon_kind}")
+
+        if mon_kind == "online_softmax":
+            if kv_codec is None and not has_transfer:
+                return (
+                    "tc_jit",
+                    "ReduceNode(online_softmax) Tensor-Core FlashAttention",
+                )
+            return (
+                "jit_codegen",
+                "online_softmax with kv_codec or transfer fusion",
+            )
+
+        if mon_kind == "sum" and has_contract:
+            if weight_codec is not None:
+                vreg_ok, _act, _sc = _extract_vreg_gemv_epilogue(prog, epilogue_ops)
+                if (
+                    not has_transfer
+                    and vreg_ok
+                    and 1 <= int(prog.m) <= self.vreg_max_m
+                    and int(prog.k) > 0
+                    and (int(prog.k) % 64) == 0
+                ):
+                    return (
+                        "vreg_ir",
+                        f"small-M decode codec GEMV (M={prog.m} <= {self.vreg_max_m})",
+                    )
+                return (
+                    "jit_codegen",
+                    f"quantized/codec ContractNode (M={prog.m})",
+                )
+            if not has_transfer and int(prog.m) >= self.tc_min_m:
+                return (
+                    "tc_jit",
+                    f"large-M ContractNode GEMM (M={prog.m} >= {self.tc_min_m})",
+                )
+            return (
+                "jit_codegen",
+                f"ContractNode (M={prog.m}, transfer={has_transfer})",
+            )
+
+        return ("jit_codegen", f"C0 reduction ({mon_kind})")
+
+    def dispatch_tile_monoid_program(
+        self,
+        prog: Any,
+        *,
+        epilogue_ops: Any = (),
+        kernel_name: str | None = None,
+        transfer_node: Any | None = None,
+        weight_codec: Any | None = None,
+        kv_codec: Any | None = None,
+        skip_fwht: bool = False,
+        out_bf16: bool | None = None,
+        include_flow_plan: bool = True,
+        max_regs: int = 252,
+        **tc_kwargs: Any,
+    ) -> Sm120DispatchResult:
+        """Route a ``TileMonoidProgram`` to the optimal SM120 compiler backend."""
+        target, reason = self.classify_tile_monoid_program(
+            prog,
+            epilogue_ops=epilogue_ops,
+            transfer_node=transfer_node,
+            weight_codec=weight_codec,
+            kv_codec=kv_codec,
+        )
+
+        if target == "flow_graph":
+            return self.dispatch_flow_schedule(
+                prog.fabric_schedule,
+                max_aux_lanes=tc_kwargs.get("max_aux_lanes"),
+            )
+
+        flow_plan = None
+        arena_plan = None
+        if (
+            include_flow_plan
+            and getattr(prog, "fabric_schedule", None) is not None
+        ):
+            flow_res = self.dispatch_flow_schedule(
+                prog.fabric_schedule,
+                max_aux_lanes=tc_kwargs.get("max_aux_lanes"),
+            )
+            flow_plan = flow_res.flow_plan
+            arena_plan = flow_res.arena_plan
+
+        if target == "tc_jit":
+            from .sm120_tc_jit import (
+                lower_tc_fa_to_sm120_cuda,
+                lower_tc_gemm_to_sm120_cuda,
+            )
+
+            mon_kind = str(prog.fold.monoid.combine_kind).lower()
+            if mon_kind == "online_softmax":
+                fa_kwargs = {
+                    k: v
+                    for k, v in tc_kwargs.items()
+                    if k
+                    in (
+                        "bq",
+                        "bkv",
+                        "head_dim",
+                        "causal",
+                        "softcap",
+                        "window_size",
+                        "scale",
+                        "causal_diag",
+                        "save_lse",
+                    )
+                }
+                src = lower_tc_fa_to_sm120_cuda(
+                    prog,
+                    epilogue_ops=epilogue_ops,
+                    kernel_name=kernel_name,
+                    **fa_kwargs,
+                )
+            else:
+                src = lower_tc_gemm_to_sm120_cuda(
+                    prog,
+                    bm=int(tc_kwargs.get("bm", self.default_tc_bm)),
+                    bn=int(tc_kwargs.get("bn", self.default_tc_bn)),
+                    bk=int(tc_kwargs.get("bk", self.default_tc_bk)),
+                    stages=int(tc_kwargs.get("stages", self.default_tc_stages)),
+                    epilogue_ops=epilogue_ops,
+                    out_bf16=out_bf16,
+                    kernel_name=kernel_name,
+                )
+            self._record("tc_jit")
+            return Sm120DispatchResult(
+                target="tc_jit",
+                reason=reason,
+                artifact=src,
+                kernel_name=src.kernel_name,
+                flow_plan=flow_plan,
+                arena_plan=arena_plan,
+            )
+
+        if target == "vreg_ir":
+            from .sm120_vreg_ir import (
+                compose_vreg_codec_gemv_cubin,
+                compose_vreg_row_pipeline,
+            )
+
+            meta = dict(getattr(prog, "metadata", ()))
+            if "row_stages" in meta or str(getattr(prog, "kind", "")).lower() == "row_pipeline":
+                stages = tuple(meta.get("row_stages", ()))
+                emit_res_out = meta.get("emit_res_out", None)
+                kname = kernel_name or f"sass_vreg_row_{getattr(prog, 'name', 'pipe')}"
+                cubin = compose_vreg_row_pipeline(
+                    kname,
+                    stages,
+                    emit_res_out=emit_res_out,
+                    max_regs=max_regs,
+                )
+            else:
+                assert weight_codec is not None
+                _ok, act, sc = _extract_vreg_gemv_epilogue(prog, epilogue_ops)
+                kname = kernel_name or f"sass_vreg_gemv_{getattr(prog, 'name', 'codec')}"
+                cubin = compose_vreg_codec_gemv_cubin(
+                    kname,
+                    weight_codec,
+                    activation=act,
+                    skip_fwht=skip_fwht,
+                    softcap=sc,
+                    max_regs=max_regs,
+                )
+            self._record("vreg_ir")
+            return Sm120DispatchResult(
+                target="vreg_ir",
+                reason=reason,
+                artifact=cubin,
+                kernel_name=cubin.name,
+                flow_plan=flow_plan,
+                arena_plan=arena_plan,
+            )
+
+        from .sm120_jit_codegen import lower_tile_monoid_to_sm120_cuda
+
+        src = lower_tile_monoid_to_sm120_cuda(
+            prog,
+            epilogue_ops=epilogue_ops,
+            kernel_name=kernel_name,
+            transfer_node=transfer_node,
+            weight_codec=weight_codec,
+            kv_codec=kv_codec,
+            skip_fwht=skip_fwht,
+        )
+        self._record("jit_codegen")
+        return Sm120DispatchResult(
+            target="jit_codegen",
+            reason=reason,
+            artifact=src,
+            kernel_name=src.kernel_name,
+            flow_plan=flow_plan,
+            arena_plan=arena_plan,
+        )
+
+    def dispatch_codec_gemv(
+        self,
+        weight_codec: Any,
+        *,
+        name: str | None = None,
+        m: int = 1,
+        n: int = 0,
+        k: int = 0,
+        activation: str | None = None,
+        skip_fwht: bool = False,
+        softcap: float = 0.0,
+        epilogue_ops: Any = (),
+        max_regs: int = 252,
+    ) -> Sm120DispatchResult:
+        """Dispatch a codec-encoded GEMV/GEMM to ``sm120_vreg_ir`` (small-M) or ``sm120_jit_codegen`` (large-M)."""
+        act_norm = (activation or "").strip().lower()
+        eff_epilogues: list[Any] = list(epilogue_ops or ())
+        if softcap > 0.0:
+            eff_epilogues.append({"kind": "softcap", "softcap": float(softcap)})
+        if act_norm and act_norm not in ("none", "id", "identity"):
+            eff_epilogues.append(act_norm)
+
+        vreg_ok, vreg_act, vreg_sc = _extract_vreg_gemv_epilogue(None, eff_epilogues)
+        k_ok = (int(k) == 0) or (int(k) > 0 and (int(k) % 64) == 0)
+
+        if vreg_ok and k_ok and 1 <= int(m) <= self.vreg_max_m:
+            from .sm120_vreg_ir import compose_vreg_codec_gemv_cubin
+
+            if name is None:
+                sig = f"{weight_codec!r}|{vreg_act or ''}|{int(skip_fwht)}|{vreg_sc:.6g}"
+                digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
+                name = f"sass_vreg_codec_gemv_{digest}"
+            cubin = compose_vreg_codec_gemv_cubin(
+                name,
+                weight_codec,
+                activation=vreg_act,
+                skip_fwht=skip_fwht,
+                softcap=vreg_sc,
+                max_regs=max_regs,
+            )
+            self._record("vreg_ir")
+            return Sm120DispatchResult(
+                target="vreg_ir",
+                reason=f"small-M decode codec GEMV (M={m} <= {self.vreg_max_m})",
+                artifact=cubin,
+                kernel_name=cubin.name,
+            )
+
+        from .contract_ir import TensorContract
+        from .tile_monoid_ir import lift_contract_to_tile_ir
+
+        eff_n = int(n) if int(n) > 0 else 256
+        eff_k = int(k) if int(k) > 0 else 256
+        tc = TensorContract(
+            a_shape=(int(m), eff_k),
+            b_shape=(eff_n, eff_k),
+            out_shape=(int(m), eff_n),
+            batch_dims=(),
+            batch_strides_a=(),
+            batch_strides_b=(),
+            batch_strides_o=(),
+            M=int(m),
+            N=eff_n,
+            K=eff_k,
+            stride_a_m=eff_k,
+            stride_a_k=1,
+            stride_b_k=1,
+            stride_b_n=eff_k,
+            stride_o_m=eff_n,
+            stride_o_n=1,
+            trans_a=False,
+            trans_b=True,
+        )
+        prog = lift_contract_to_tile_ir(tc)
+        return self.dispatch_tile_monoid_program(
+            prog,
+            epilogue_ops=eff_epilogues,
+            kernel_name=name,
+            weight_codec=weight_codec,
+            skip_fwht=skip_fwht,
+        )
+
+    def dispatch_row_pipeline(
+        self,
+        name: str,
+        stages: Any,
+        *,
+        emit_res_out: bool | None = None,
+        max_regs: int = 252,
+    ) -> Sm120DispatchResult:
+        """Dispatch an arbitrary BF16 row glue pipeline directly onto ``sm120_vreg_ir``."""
+        from .sm120_vreg_ir import compose_vreg_row_pipeline
+
+        cubin = compose_vreg_row_pipeline(
+            name,
+            tuple(stages),
+            emit_res_out=emit_res_out,
+            max_regs=max_regs,
+        )
+        self._record("vreg_ir")
+        return Sm120DispatchResult(
+            target="vreg_ir",
+            reason=f"VReg row glue pipeline ({', '.join(stages)})",
+            artifact=cubin,
+            kernel_name=cubin.name,
+        )
+
+    def dispatch_flow_schedule(
+        self,
+        schedule: Any,
+        *,
+        buffer_lifetimes: Any = (),
+        arena_plan: Any | None = None,
+        slot_map: dict[Any, int] | None = None,
+        max_aux_lanes: int | None = None,
+        retire_guard_waves: int = 1,
+        max_activation_bytes: int | None = None,
+    ) -> Sm120DispatchResult:
+        """Lower a multi-wave coflow / dependent-flow schedule into SM120 graph ops + wave arena."""
+        from .fx_cuda_sass import (
+            _normalize_flow_schedule_units,
+            lower_flow_schedule_to_sm120_graph_ops,
+        )
+        from .wave_arena_ir import (
+            WaveSlabLifetime,
+            pass_allocate_wave_arena_slots,
+        )
+
+        eff_lanes = (
+            self.max_aux_lanes
+            if max_aux_lanes is None
+            else max(1, min(7, int(max_aux_lanes)))
+        )
+
+        eff_arena_plan = arena_plan
+        if eff_arena_plan is None and (
+            buffer_lifetimes
+            or int(retire_guard_waves) != 1
+            or max_activation_bytes is not None
+        ):
+            units = _normalize_flow_schedule_units(schedule)
+            slab_lifetimes = [
+                WaveSlabLifetime(
+                    slab_id=u.slab_id,
+                    size_bytes=max(64, int(u.wire_bytes)),
+                    publish_wave=int(u.wave),
+                    max_peer_retire_wave=int(u.wave)
+                    + (2 if (u.is_nic or u.peer_mask != 0) else 1),
+                    vc_id=int(u.vc_id),
+                    peer_mask=int(u.peer_mask),
+                )
+                for u in units
+            ]
+            eff_arena_plan = pass_allocate_wave_arena_slots(
+                tuple(buffer_lifetimes),
+                slab_lifetimes,
+                retire_guard_waves=int(retire_guard_waves),
+                max_activation_bytes=max_activation_bytes,
+            )
+
+        plan = lower_flow_schedule_to_sm120_graph_ops(
+            schedule,
+            arena_plan=eff_arena_plan,
+            slot_map=slot_map,
+            max_aux_lanes=eff_lanes,
+        )
+        self._record("flow_graph")
+        return Sm120DispatchResult(
+            target="flow_graph",
+            reason=(
+                f"multi-wave flow schedule (waves={plan.num_waves}, "
+                f"intra={plan.num_intra_ops}, nic={plan.num_nic_ops}, "
+                f"joins={plan.num_stream_joins}, slab_safe={plan.slab_safety_verified})"
+            ),
+            artifact=plan,
+            kernel_name=f"sm120_flow_graph_w{plan.num_waves}",
+            flow_plan=plan,
+            arena_plan=plan.arena_plan,
+        )
+
+
+_DEFAULT_UNIFIED_DISPATCHER = Sm120UnifiedCompilerDispatcher()
+
+
+def get_default_unified_dispatcher() -> Sm120UnifiedCompilerDispatcher:
+    """Return the process-wide default ``Sm120UnifiedCompilerDispatcher``."""
+    return _DEFAULT_UNIFIED_DISPATCHER
+
+
+def dispatch_tile_monoid_program(
+    prog: Any,
+    *,
+    epilogue_ops: Any = (),
+    kernel_name: str | None = None,
+    transfer_node: Any | None = None,
+    weight_codec: Any | None = None,
+    kv_codec: Any | None = None,
+    skip_fwht: bool = False,
+    out_bf16: bool | None = None,
+    include_flow_plan: bool = True,
+    max_regs: int = 252,
+    **tc_kwargs: Any,
+) -> Sm120DispatchResult:
+    """Convenience wrapper around ``get_default_unified_dispatcher().dispatch_tile_monoid_program``."""
+    return _DEFAULT_UNIFIED_DISPATCHER.dispatch_tile_monoid_program(
+        prog,
+        epilogue_ops=epilogue_ops,
+        kernel_name=kernel_name,
+        transfer_node=transfer_node,
+        weight_codec=weight_codec,
+        kv_codec=kv_codec,
+        skip_fwht=skip_fwht,
+        out_bf16=out_bf16,
+        include_flow_plan=include_flow_plan,
+        max_regs=max_regs,
+        **tc_kwargs,
+    )
+
+
+def dispatch_flow_schedule(
+    schedule: Any,
+    *,
+    buffer_lifetimes: Any = (),
+    arena_plan: Any | None = None,
+    slot_map: dict[Any, int] | None = None,
+    max_aux_lanes: int | None = None,
+    retire_guard_waves: int = 1,
+    max_activation_bytes: int | None = None,
+) -> Sm120DispatchResult:
+    """Convenience wrapper around ``get_default_unified_dispatcher().dispatch_flow_schedule``."""
+    return _DEFAULT_UNIFIED_DISPATCHER.dispatch_flow_schedule(
+        schedule,
+        buffer_lifetimes=buffer_lifetimes,
+        arena_plan=arena_plan,
+        slot_map=slot_map,
+        max_aux_lanes=max_aux_lanes,
+        retire_guard_waves=retire_guard_waves,
+        max_activation_bytes=max_activation_bytes,
+    )
+
+
+def dispatch_codec_gemv(
+    weight_codec: Any,
+    *,
+    name: str | None = None,
+    m: int = 1,
+    n: int = 0,
+    k: int = 0,
+    activation: str | None = None,
+    skip_fwht: bool = False,
+    softcap: float = 0.0,
+    epilogue_ops: Any = (),
+    max_regs: int = 252,
+) -> Sm120DispatchResult:
+    """Convenience wrapper around ``get_default_unified_dispatcher().dispatch_codec_gemv``."""
+    return _DEFAULT_UNIFIED_DISPATCHER.dispatch_codec_gemv(
+        weight_codec,
+        name=name,
+        m=m,
+        n=n,
+        k=k,
+        activation=activation,
+        skip_fwht=skip_fwht,
+        softcap=softcap,
+        epilogue_ops=epilogue_ops,
+        max_regs=max_regs,
+    )
+
+
+def dispatch_row_pipeline(
+    name: str,
+    stages: Any,
+    *,
+    emit_res_out: bool | None = None,
+    max_regs: int = 252,
+) -> Sm120DispatchResult:
+    """Convenience wrapper around ``get_default_unified_dispatcher().dispatch_row_pipeline``."""
+    return _DEFAULT_UNIFIED_DISPATCHER.dispatch_row_pipeline(
+        name,
+        stages,
+        emit_res_out=emit_res_out,
+        max_regs=max_regs,
+    )

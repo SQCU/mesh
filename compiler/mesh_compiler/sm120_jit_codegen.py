@@ -169,6 +169,7 @@ typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
 typedef int int32_t;
 typedef long long int64_t;
+typedef unsigned long long uintptr_t;
 #else
 #include <stdint.h>
 #endif
@@ -206,6 +207,27 @@ __device__ __forceinline__ uint16_t f32_to_bf16_rn(float x) {
     }
     uint32_t bias = 0x00007FFFU + ((u >> 16U) & 1U);
     return static_cast<uint16_t>((u + bias) >> 16U);
+}
+"""
+
+_BF16_ATOMIC_ADD_HELPER = """\
+__device__ __forceinline__ void atomicAdd_bf16(uint16_t* addr, float val) {
+    const uintptr_t byte_addr = reinterpret_cast<uintptr_t>(addr);
+    uint32_t* base = reinterpret_cast<uint32_t*>(byte_addr & ~3ULL);
+    const bool is_hi = (byte_addr & 2ULL) != 0ULL;
+    uint32_t old_u = *base;
+    uint32_t assumed;
+    do {
+        assumed = old_u;
+        const uint16_t cur_b = is_hi
+            ? static_cast<uint16_t>(assumed >> 16U)
+            : static_cast<uint16_t>(assumed & 0xFFFFU);
+        const uint16_t new_b = f32_to_bf16_rn(bf16_to_f32(cur_b) + val);
+        const uint32_t new_u = is_hi
+            ? ((assumed & 0x0000FFFFU) | (static_cast<uint32_t>(new_b) << 16U))
+            : ((assumed & 0xFFFF0000U) | static_cast<uint32_t>(new_b));
+        old_u = atomicCAS(base, assumed, new_u);
+    } while (assumed != old_u);
 }
 """
 
@@ -2022,6 +2044,807 @@ def _emit_c2_matrix_scan_kernel(
     )
 
 
+# ---------------------------------------------------------------------------
+# First-Class IndirectTileDomain Lowering (grouped_moe, paged_kv, ragged_ep)
+# ---------------------------------------------------------------------------
+
+
+def _emit_indirect_grouped_moe_kernel(
+    prog: TileMonoidProgram,
+    ep_ops: tuple[EpilogueOp, ...],
+    kernel_name: str,
+    transfer_mode: str,
+    *,
+    weight_micro: CodecMicroProgram | None = None,
+) -> Sm120JitKernelSource:
+    """Lower ``IndirectTileDomain(mode='grouped_moe')`` into ragged grouped MoE GEMM/GEMV.
+
+    Supports BOTH raw BF16/FP32 weights AND ``CodecMicroIR`` weights (NVFP4 / MXFP8 /
+    Had8 / BlockSplitSum / any ``CodecExpr``), plus fused SwiGLU / GeGLU / SiLU / GeLU
+    epilogues and backward scatter-add when ``indirect_domain.direction == 'backward'``.
+    """
+    ind = prog.indirect_domain
+    assert ind is not None and ind.mode == "grouped_moe"
+    is_bwd = str(ind.direction).lower() == "backward"
+
+    c_node = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
+    act_node = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
+    meta = dict(prog.metadata)
+    ep_pd = dict(prog.epilogue.params)
+    act_pd = dict(act_node.params) if act_node is not None else {}
+
+    activation = str(
+        ep_pd.get("activation", act_pd.get("activation", meta.get("activation", "none")))
+    ).strip().lower()
+    if is_bwd:
+        is_gated = False
+        activation = "none"
+    else:
+        is_gated = activation in ("swiglu", "geglu")
+
+    x_bf16 = _atom_is_bf16(
+        c_node.lhs.primary_atom
+        if c_node is not None
+        else (prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16)
+    )
+    w_bf16 = _atom_is_bf16(
+        c_node.rhs.primary_atom
+        if c_node is not None
+        else (prog.inputs[1].primary_atom if len(prog.inputs) > 1 else TensorAtom.BF16)
+    )
+    o_atom = (
+        prog.epilogue.out_type.primary_atom
+        if prog.epilogue.out_type is not None
+        else (TensorAtom.FP32 if is_bwd else TensorAtom.BF16)
+    )
+    o_bf16 = _atom_is_bf16(o_atom)
+    need_bf16 = x_bf16 or o_bf16 or (w_bf16 and weight_micro is None)
+    fp_contract = c_node.fp_contract if c_node is not None else FpContract.FMA_FUSED
+
+    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
+    ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
+        "val",
+        scalar_eps,
+        col_expr="col",
+        out_idx_expr="out_idx",
+        res_is_bf16=o_bf16,
+        indent="        ",
+    )
+    tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
+
+    x_ty = _c_elem_type(x_bf16)
+    w_ty = _c_elem_type(w_bf16)
+    o_ty = _c_elem_type(o_bf16)
+
+    helpers: list[str] = [_NVRTC_TYPE_PRELUDE, _WARP_SUM_HELPER]
+    if weight_micro is not None:
+        helpers.append(_NVRTC_FP16_HELPERS)
+    if need_bf16:
+        helpers.append(_BF16_HELPERS)
+    if is_bwd and o_bf16:
+        helpers.append(_BF16_ATOMIC_ADD_HELPER)
+    if transfer_mode != "none":
+        helpers.append(_TRANSFER_SYS_HELPERS)
+
+    feats: list[str] = [
+        "indirect:grouped_moe",
+        f"direction:{'backward' if is_bwd else 'forward'}",
+        f"act:{activation}",
+        f"fp:{fp_contract.value}",
+    ]
+
+    if weight_micro is not None:
+        codec_fn_name = f"{kernel_name}_decode_w"
+        helpers.append(emit_codec_cuda(weight_micro, codec_fn_name))
+        codec_params, gate_call_args = _cuda_codec_params_and_call_args(
+            weight_micro, "W_", "blk_idx_gate", "static_cast<int64_t>(kb)"
+        )
+        _, up_call_args = _cuda_codec_params_and_call_args(
+            weight_micro, "W_", "blk_idx_up", "static_cast<int64_t>(kb)"
+        )
+        params: list[tuple[str, str, str]] = [
+            (f"const {x_ty}* __restrict__ X", "X", "ptr"),
+            *codec_params,
+            ("const int32_t* __restrict__ expert_offsets", "expert_offsets", "ptr"),
+            ("const int32_t* __restrict__ token_indices", "token_indices", "ptr"),
+            (f"{o_ty}* __restrict__ O", "O", "ptr"),
+            ("int32_t num_experts", "num_experts", "i32"),
+            ("int32_t K", "K", "i32"),
+            ("int32_t N_out", "N_out", "i32"),
+        ]
+        feats.extend(
+            [
+                "grouped_moe_codec_micro_ir",
+                f"codec_bpe:{weight_micro.effective_bpe:.3f}",
+            ]
+        )
+        gate_call_str = ", ".join([*gate_call_args, "lane", "wg_a", "wg_b"])
+        up_call_str = ", ".join([*up_call_args, "lane", "wu_a", "wu_b"])
+        w_rows_expr = "(static_cast<int64_t>(N_out) * 2LL)" if is_gated else "static_cast<int64_t>(N_out)"
+        dot_lines: list[str] = [
+            "    const int32_t n_blocks = K >> 6;",
+            f"    const int64_t w_exp_rows = static_cast<int64_t>(e) * {w_rows_expr};",
+            "    const int64_t w_gate_blk_base = (w_exp_rows + col) * n_blocks;",
+            *(
+                ["    const int64_t w_up_blk_base = (w_exp_rows + col + N_out) * n_blocks;"]
+                if is_gated
+                else []
+            ),
+            "    float acc_gate = 0.0f;",
+            *(["    float acc_up = 0.0f;"] if is_gated else []),
+            "    for (int32_t kb = 0; kb < n_blocks; ++kb) {",
+            "        const int32_t k0 = (kb << 6) + static_cast<int32_t>(lane << 1);",
+            f"        const float xa = {_load_expr('x_row[k0]', x_bf16)};",
+            f"        const float xb = {_load_expr('x_row[k0 + 1]', x_bf16)};",
+            "        const int64_t blk_idx_gate = w_gate_blk_base + kb;",
+            "        float wg_a = 0.0f, wg_b = 0.0f;",
+            f"        {codec_fn_name}({gate_call_str});",
+            f"        acc_gate = {_fma_expr('xa', 'wg_a', 'acc_gate', fp_contract)};",
+            f"        acc_gate = {_fma_expr('xb', 'wg_b', 'acc_gate', fp_contract)};",
+            *(
+                [
+                    "        const int64_t blk_idx_up = w_up_blk_base + kb;",
+                    "        float wu_a = 0.0f, wu_b = 0.0f;",
+                    f"        {codec_fn_name}({up_call_str});",
+                    f"        acc_up = {_fma_expr('xa', 'wu_a', 'acc_up', fp_contract)};",
+                    f"        acc_up = {_fma_expr('xb', 'wu_b', 'acc_up', fp_contract)};",
+                ]
+                if is_gated
+                else []
+            ),
+            "    }",
+        ]
+    else:
+        params = [
+            (f"const {x_ty}* __restrict__ X", "X", "ptr"),
+            (f"const {w_ty}* __restrict__ W", "W", "ptr"),
+            ("const int32_t* __restrict__ expert_offsets", "expert_offsets", "ptr"),
+            ("const int32_t* __restrict__ token_indices", "token_indices", "ptr"),
+            (f"{o_ty}* __restrict__ O", "O", "ptr"),
+            ("int32_t num_experts", "num_experts", "i32"),
+            ("int32_t K", "K", "i32"),
+            ("int32_t N_out", "N_out", "i32"),
+        ]
+        w_rows_expr = "(static_cast<int64_t>(N_out) * 2LL)" if is_gated else "static_cast<int64_t>(N_out)"
+        dot_lines = [
+            f"    const int64_t w_exp_rows = static_cast<int64_t>(e) * {w_rows_expr};",
+            f"    const {w_ty}* w_gate = W + (w_exp_rows + col) * K;",
+            *(
+                [f"    const {w_ty}* w_up = W + (w_exp_rows + col + N_out) * K;"]
+                if is_gated
+                else []
+            ),
+            "    float acc_gate = 0.0f;",
+            *(["    float acc_up = 0.0f;"] if is_gated else []),
+            "    for (int32_t k = static_cast<int32_t>(lane); k < K; k += 32) {",
+            f"        const float xv = {_load_expr('x_row[k]', x_bf16)};",
+            f"        acc_gate = {_fma_expr('xv', _load_expr('w_gate[k]', w_bf16), 'acc_gate', fp_contract)};",
+            *(
+                [f"        acc_up = {_fma_expr('xv', _load_expr('w_up[k]', w_bf16), 'acc_up', fp_contract)};"]
+                if is_gated
+                else []
+            ),
+            "    }",
+        ]
+
+    params.extend(ep_params)
+    params.extend(tx_params)
+    sig_params = ",\n    ".join(p[0] for p in params)
+
+    # Activation combine on lane 0 (ZERO dead branches!)
+    if activation == "swiglu":
+        act_lines = [
+            "        const float gate_act = acc_gate / (1.0f + expf(-acc_gate));",
+            "        float val = gate_act * acc_up;",
+        ]
+    elif activation == "geglu":
+        act_lines = [
+            "        const float gate_act = 0.5f * acc_gate * (1.0f + tanhf(0.7978845608f * (acc_gate + 0.044715f * acc_gate * acc_gate * acc_gate)));",
+            "        float val = gate_act * acc_up;",
+        ]
+    elif activation == "silu":
+        act_lines = ["        float val = acc_gate / (1.0f + expf(-acc_gate));"]
+    elif activation == "gelu":
+        act_lines = [
+            "        float val = 0.5f * acc_gate * (1.0f + tanhf(0.7978845608f * (acc_gate + 0.044715f * acc_gate * acc_gate * acc_gate)));"
+        ]
+    elif activation == "relu":
+        act_lines = ["        float val = fmaxf(acc_gate, 0.0f);"]
+    else:
+        act_lines = ["        float val = acc_gate;"]
+
+    if is_bwd:
+        x_row_expr = "X + static_cast<int64_t>(slot) * K"
+        out_idx_expr = "static_cast<int64_t>(tok_id) * N_out + col"
+        store_stmt = (
+            "        atomicAdd_bf16(&O[out_idx], val);"
+            if o_bf16
+            else "        atomicAdd(&O[out_idx], val);"
+        )
+    else:
+        x_row_expr = "X + static_cast<int64_t>(tok_id) * K"
+        out_idx_expr = "static_cast<int64_t>(slot) * N_out + col"
+        store_stmt = f"        O[out_idx] = {_store_expr('val', o_bf16)};"
+
+    body_lines = [
+        f'extern "C" __global__ void {kernel_name}(',
+        f"    {sig_params}) {{",
+        "    const int32_t col = static_cast<int32_t>(blockIdx.x);",
+        "    const int32_t local_t = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(blockDim.y) + static_cast<int32_t>(threadIdx.y);",
+        "    const int32_t e = static_cast<int32_t>(blockIdx.z);",
+        "    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);",
+        "    if (e >= num_experts || col >= N_out) return;",
+        "    const int32_t start = expert_offsets[e];",
+        "    const int32_t end = expert_offsets[e + 1];",
+        "    const int32_t slot = start + local_t;",
+        "    if (slot >= end) return;",
+        "    const int32_t tok_id = (token_indices != nullptr) ? token_indices[slot] : slot;",
+        f"    const {x_ty}* x_row = {x_row_expr};",
+        *dot_lines,
+        "    acc_gate = warp_reduce_sum(acc_gate);",
+        *(["    acc_up = warp_reduce_sum(acc_up);"] if is_gated else []),
+        "    if (lane == 0U) {",
+        f"        const int64_t out_idx = {out_idx_expr};",
+        "        (void)out_idx;",
+        *act_lines,
+        *ep_stmts,
+        store_stmt,
+        "    }",
+        *tx_tail,
+        "}",
+    ]
+    cuda_source = "\n".join(helpers + body_lines) + "\n"
+    sha = hashlib.sha256(cuda_source.encode("utf-8")).hexdigest()
+    return Sm120JitKernelSource(
+        kernel_name=kernel_name,
+        cuda_source=cuda_source,
+        source_sha256=sha,
+        program_kind=prog.kind,
+        monoid_kind=prog.monoid.combine_kind,
+        epilogue_ops=ep_ops,
+        param_names=tuple(p[1] for p in params),
+        param_ctypes=tuple(p[2] for p in params),
+        default_block=(32, 4, 1),
+        smem_bytes=0,
+        features=tuple(feats + ep_feats + tx_feats),
+        transfer_emit_mode=transfer_mode,
+    )
+
+
+def _emit_indirect_paged_kv_kernel(
+    prog: TileMonoidProgram,
+    ep_ops: tuple[EpilogueOp, ...],
+    kernel_name: str,
+    transfer_mode: str,
+    *,
+    kv_micro: CodecMicroProgram | None = None,
+) -> Sm120JitKernelSource:
+    """Lower ``IndirectTileDomain(mode='paged_kv')`` into Paged FlashAttention (SIMT).
+
+    Indexes ``block_tables[batch_seqs, max_pages]`` + ``seq_lens[batch_seqs]`` with
+    exact online softmax, causal/window/softcap guards, GQA/MHA head mapping, and
+    optional ``kv_codec`` (e.g. INT8 / NVFP4 / MXFP8 / Had8) via ``CodecMicroIR``.
+
+    Physical KV cache layout: ``[num_blocks, num_kv_heads, page_size, head_dim]``.
+    """
+    ind = prog.indirect_domain
+    assert ind is not None and ind.mode == "paged_kv"
+    meta = dict(prog.metadata)
+    ep_pd = dict(prog.epilogue.params)
+
+    dk = int(meta.get("D_k", prog.inputs[0].shape[-1] if prog.inputs else 64))
+    dv = int(meta.get("D_v", prog.n))
+    page_size = max(1, int(ind.page_size))
+    num_q_heads = max(1, int(meta.get("num_q_heads", 1)))
+    num_kv_heads = max(1, int(meta.get("num_kv_heads", num_q_heads)))
+    if num_q_heads % num_kv_heads != 0:
+        raise ValueError(
+            f"num_q_heads ({num_q_heads}) must be divisible by num_kv_heads ({num_kv_heads})"
+        )
+    gqa_ratio = num_q_heads // num_kv_heads
+
+    if kv_micro is not None and (dk <= 0 or (dk % 64) != 0 or dv <= 0 or (dv % 64) != 0):
+        raise ValueError(
+            f"Codec-fused paged_kv requires D_k and D_v multiples of 64, got D_k={dk}, D_v={dv}"
+        )
+
+    q_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if len(prog.inputs) > 0 else TensorAtom.FP32)
+    k_bf16 = _atom_is_bf16(prog.inputs[1].primary_atom if len(prog.inputs) > 1 else TensorAtom.FP32)
+    v_bf16 = _atom_is_bf16(prog.inputs[2].primary_atom if len(prog.inputs) > 2 else TensorAtom.FP32)
+    o_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32
+    o_bf16 = _atom_is_bf16(o_atom)
+    need_bf16 = q_bf16 or o_bf16 or ((k_bf16 or v_bf16) and kv_micro is None)
+
+    score_node = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
+    sm_params = dict(score_node.params) if score_node is not None else {}
+    scale = float(sm_params.get("scale", 1.0 / math.sqrt(max(1, dk))))
+    softcap = float(sm_params.get("softcap", meta.get("softcap", 0.0)))
+    has_causal, _, window_size = (
+        _extract_guard_bounds(score_node.guard)
+        if score_node is not None
+        else (bool(meta.get("causal", True)), 1, int(meta.get("window_size", 0)))
+    )
+    if "causal" in sm_params:
+        has_causal = bool(sm_params["causal"])
+    if "window_size" in sm_params:
+        window_size = int(sm_params["window_size"])
+    save_lse = bool(ep_pd.get("save_lse", meta.get("save_lse", False)))
+    fp_contract = score_node.fp_contract if score_node is not None else FpContract.FMA_FUSED
+
+    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
+    tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
+
+    q_ty = _c_elem_type(q_bf16)
+    k_ty = _c_elem_type(k_bf16)
+    v_ty = _c_elem_type(v_bf16)
+    o_ty = _c_elem_type(o_bf16)
+
+    feats: list[str] = [
+        "indirect:paged_kv",
+        f"page_size={page_size}",
+        f"gqa={num_q_heads}:{num_kv_heads}",
+        f"dk={dk}",
+        f"dv={dv}",
+    ]
+    bound_stmts: list[str] = [
+        "    int32_t k_start = 0;",
+        "    int32_t k_end = kv_len;",
+    ]
+    if has_causal:
+        bound_stmts.extend(
+            [
+                "    const int32_t dyn_diag = (kv_len >= Q_len) ? (kv_len - Q_len + 1) : 1;",
+                "    const int32_t c_end = q_idx + dyn_diag;",
+                "    if (c_end < k_end) k_end = c_end;",
+            ]
+        )
+        feats.append("causal")
+    if window_size > 0:
+        bound_stmts.extend(
+            [
+                f"    const int32_t w_lo = q_idx - {window_size - 1};",
+                "    if (w_lo > k_start) k_start = w_lo;",
+            ]
+        )
+        if not has_causal:
+            bound_stmts.extend(
+                [
+                    f"    const int32_t w_hi = q_idx + {window_size};",
+                    "    if (w_hi < k_end) k_end = w_hi;",
+                ]
+            )
+        feats.append(f"window({window_size})")
+
+    score_mod_lines: list[str] = []
+    if scale != 1.0:
+        score_mod_lines.append(f"        s *= {_fmt_f32(scale)};")
+        feats.append(f"scale({scale:g})")
+    if softcap > 0.0:
+        score_mod_lines.append(
+            f"        s = {_fmt_f32(softcap)} * tanhf(s * {_fmt_f32(1.0 / softcap)});"
+        )
+        feats.append(f"softcap({softcap:g})")
+
+    lse_store_lines: list[str] = []
+    if save_lse:
+        feats.append("save_lse")
+        lse_store_lines = [
+            "    if (lane == 0U && LSE != nullptr) {",
+            "        LSE[static_cast<int64_t>(b_flat) * Q_len + q_idx] = (l_i > 0.0f) ? (m_i + logf(l_i)) : -__uint_as_float(0x7F800000U);",
+            "    }",
+        ]
+
+    if kv_micro is not None:
+        dk_blks = dk // 64
+        dv_blks = dv // 64
+        ep_stmts_a, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
+            "out_a",
+            scalar_eps,
+            col_expr="d0",
+            out_idx_expr="out_idx0",
+            res_is_bf16=o_bf16,
+            indent="        ",
+        )
+        ep_stmts_b, _, _ = _emit_scalar_epilogue_stmts(
+            "out_b",
+            scalar_eps,
+            col_expr="d1",
+            out_idx_expr="out_idx1",
+            res_is_bf16=o_bf16,
+            indent="        ",
+        )
+        k_params, k_call_args = _cuda_codec_params_and_call_args(
+            kv_micro, "K_", "k_blk_idx", "static_cast<int64_t>(kb)"
+        )
+        v_params, v_call_args = _cuda_codec_params_and_call_args(
+            kv_micro, "V_", "v_blk_idx", "static_cast<int64_t>(vb)"
+        )
+        params: list[tuple[str, str, str]] = [
+            (f"const {q_ty}* __restrict__ Q", "Q", "ptr"),
+            *k_params,
+            *v_params,
+            ("const int32_t* __restrict__ block_tables", "block_tables", "ptr"),
+            ("const int32_t* __restrict__ seq_lens", "seq_lens", "ptr"),
+            (f"{o_ty}* __restrict__ O", "O", "ptr"),
+        ]
+        if save_lse:
+            params.append(("float* __restrict__ LSE", "LSE", "ptr"))
+        params.extend(
+            [
+                ("int32_t batch_seqs", "batch_seqs", "i32"),
+                ("int32_t Q_len", "Q_len", "i32"),
+                ("int32_t max_pages", "max_pages", "i32"),
+            ]
+        )
+        params.extend(ep_params)
+        params.extend(tx_params)
+
+        codec_fn_name = f"{kernel_name}_decode_kv"
+        helpers: list[str] = [_NVRTC_TYPE_PRELUDE, _NVRTC_FP16_HELPERS, _WARP_SUM_HELPER]
+        if need_bf16:
+            helpers.append(_BF16_HELPERS)
+        if transfer_mode != "none":
+            helpers.append(_TRANSFER_SYS_HELPERS)
+        helpers.append(emit_codec_cuda(kv_micro, codec_fn_name))
+
+        feats.extend(["paged_kv_codec_micro_ir", f"kv_codec_bpe:{kv_micro.effective_bpe:.3f}"])
+        sig_params = ",\n    ".join(p[0] for p in params)
+        k_call_str = ", ".join([*k_call_args, "lane", "ka", "kb_val"])
+        v_call_str = ", ".join([*v_call_args, "lane", "va", "vb_val"])
+        body_lines = [
+            f'extern "C" __global__ void {kernel_name}(',
+            f"    {sig_params}) {{",
+            f"    constexpr int32_t DK = {dk};",
+            f"    constexpr int32_t DV = {dv};",
+            f"    constexpr int32_t DK_BLKS = {dk_blks};",
+            f"    constexpr int32_t DV_BLKS = {dv_blks};",
+            f"    constexpr int32_t PAGE_SIZE = {page_size};",
+            f"    constexpr int32_t NUM_Q_HEADS = {num_q_heads};",
+            f"    constexpr int32_t NUM_KV_HEADS = {num_kv_heads};",
+            f"    constexpr int32_t GQA_RATIO = {gqa_ratio};",
+            "    const int32_t q_idx = static_cast<int32_t>(blockIdx.x);",
+            "    const int32_t b_flat = static_cast<int32_t>(blockIdx.y);",
+            "    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);",
+            "    const int32_t b_seq = b_flat / NUM_Q_HEADS;",
+            "    const int32_t h_q = b_flat - b_seq * NUM_Q_HEADS;",
+            "    const int32_t h_kv = h_q / GQA_RATIO;",
+            "    if (b_seq >= batch_seqs || q_idx >= Q_len) return;",
+            "    const int32_t kv_len = seq_lens[b_seq];",
+            "    const int32_t* bt = block_tables + static_cast<int64_t>(b_seq) * max_pages;",
+            f"    const {q_ty}* q_ptr = Q + (static_cast<int64_t>(b_flat) * Q_len + q_idx) * DK;",
+            "    float q_a[DK_BLKS];",
+            "    float q_b[DK_BLKS];",
+            "    #pragma unroll",
+            "    for (int32_t kb = 0; kb < DK_BLKS; ++kb) {",
+            "        const int32_t d0 = (kb << 6) + static_cast<int32_t>(lane << 1);",
+            f"        q_a[kb] = {_load_expr('q_ptr[d0]', q_bf16)};",
+            f"        q_b[kb] = {_load_expr('q_ptr[d0 + 1]', q_bf16)};",
+            "    }",
+            "    float acc_o_a[DV_BLKS];",
+            "    float acc_o_b[DV_BLKS];",
+            "    #pragma unroll",
+            "    for (int32_t vb = 0; vb < DV_BLKS; ++vb) { acc_o_a[vb] = 0.0f; acc_o_b[vb] = 0.0f; }",
+            "    float m_i = -__uint_as_float(0x7F800000U);",
+            "    float l_i = 0.0f;",
+            *bound_stmts,
+            "    for (int32_t k_idx = k_start; k_idx < k_end; ++k_idx) {",
+            "        const int32_t page_idx = k_idx / PAGE_SIZE;",
+            "        const int32_t page_off = k_idx - page_idx * PAGE_SIZE;",
+            "        const int32_t phys_blk = bt[page_idx];",
+            "        const int64_t phys_row = (static_cast<int64_t>(phys_blk) * NUM_KV_HEADS + h_kv) * PAGE_SIZE + page_off;",
+            "        const int64_t k_row_blk = phys_row * DK_BLKS;",
+            "        float dot = 0.0f;",
+            "        #pragma unroll",
+            "        for (int32_t kb = 0; kb < DK_BLKS; ++kb) {",
+            "            const int64_t k_blk_idx = k_row_blk + kb;",
+            "            float ka = 0.0f, kb_val = 0.0f;",
+            f"            {codec_fn_name}({k_call_str});",
+            f"            dot = {_fma_expr('q_a[kb]', 'ka', 'dot', fp_contract)};",
+            f"            dot = {_fma_expr('q_b[kb]', 'kb_val', 'dot', fp_contract)};",
+            "        }",
+            "        float s = warp_reduce_sum(dot);",
+            *score_mod_lines,
+            "        const float m_new = fmaxf(m_i, s);",
+            "        const float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;",
+            "        const float p = expf(s - m_new);",
+            "        l_i = l_i * alpha + p;",
+            "        m_i = m_new;",
+            "        const int64_t v_row_blk = phys_row * DV_BLKS;",
+            "        #pragma unroll",
+            "        for (int32_t vb = 0; vb < DV_BLKS; ++vb) {",
+            "            const int64_t v_blk_idx = v_row_blk + vb;",
+            "            float va = 0.0f, vb_val = 0.0f;",
+            f"            {codec_fn_name}({v_call_str});",
+            "            acc_o_a[vb] = fmaf(p, va, acc_o_a[vb] * alpha);",
+            "            acc_o_b[vb] = fmaf(p, vb_val, acc_o_b[vb] * alpha);",
+            "        }",
+            "    }",
+            "    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;",
+            "    const int64_t o_row_off = (static_cast<int64_t>(b_flat) * Q_len + q_idx) * DV;",
+            "    #pragma unroll",
+            "    for (int32_t vb = 0; vb < DV_BLKS; ++vb) {",
+            "        const int32_t d0 = (vb << 6) + static_cast<int32_t>(lane << 1);",
+            "        const int32_t d1 = d0 + 1;",
+            "        float out_a = acc_o_a[vb] * inv_l;",
+            "        float out_b = acc_o_b[vb] * inv_l;",
+            "        const int64_t out_idx0 = o_row_off + d0;",
+            "        const int64_t out_idx1 = o_row_off + d1;",
+            "        (void)out_idx0; (void)out_idx1;",
+            *ep_stmts_a,
+            *ep_stmts_b,
+            f"        O[out_idx0] = {_store_expr('out_a', o_bf16)};",
+            f"        O[out_idx1] = {_store_expr('out_b', o_bf16)};",
+            "    }",
+            *lse_store_lines,
+            *tx_tail,
+            "}",
+        ]
+    else:
+        dk_per_lane = max(1, (dk + 31) // 32)
+        dv_per_lane = max(1, (dv + 31) // 32)
+        ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
+            "out_val",
+            scalar_eps,
+            col_expr="d",
+            out_idx_expr="out_idx",
+            res_is_bf16=o_bf16,
+            indent="            ",
+        )
+        params = [
+            (f"const {q_ty}* __restrict__ Q", "Q", "ptr"),
+            (f"const {k_ty}* __restrict__ K_cache", "K_cache", "ptr"),
+            (f"const {v_ty}* __restrict__ V_cache", "V_cache", "ptr"),
+            ("const int32_t* __restrict__ block_tables", "block_tables", "ptr"),
+            ("const int32_t* __restrict__ seq_lens", "seq_lens", "ptr"),
+            (f"{o_ty}* __restrict__ O", "O", "ptr"),
+        ]
+        if save_lse:
+            params.append(("float* __restrict__ LSE", "LSE", "ptr"))
+        params.extend(
+            [
+                ("int32_t batch_seqs", "batch_seqs", "i32"),
+                ("int32_t Q_len", "Q_len", "i32"),
+                ("int32_t max_pages", "max_pages", "i32"),
+            ]
+        )
+        params.extend(ep_params)
+        params.extend(tx_params)
+
+        helpers = [_NVRTC_TYPE_PRELUDE, _WARP_SUM_HELPER]
+        if need_bf16:
+            helpers.append(_BF16_HELPERS)
+        if transfer_mode != "none":
+            helpers.append(_TRANSFER_SYS_HELPERS)
+
+        sig_params = ",\n    ".join(p[0] for p in params)
+        body_lines = [
+            f'extern "C" __global__ void {kernel_name}(',
+            f"    {sig_params}) {{",
+            f"    constexpr int32_t DK = {dk};",
+            f"    constexpr int32_t DV = {dv};",
+            f"    constexpr int32_t DK_PER_LANE = {dk_per_lane};",
+            f"    constexpr int32_t DV_PER_LANE = {dv_per_lane};",
+            f"    constexpr int32_t PAGE_SIZE = {page_size};",
+            f"    constexpr int32_t NUM_Q_HEADS = {num_q_heads};",
+            f"    constexpr int32_t NUM_KV_HEADS = {num_kv_heads};",
+            f"    constexpr int32_t GQA_RATIO = {gqa_ratio};",
+            "    const int32_t q_idx = static_cast<int32_t>(blockIdx.x);",
+            "    const int32_t b_flat = static_cast<int32_t>(blockIdx.y);",
+            "    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);",
+            "    const int32_t b_seq = b_flat / NUM_Q_HEADS;",
+            "    const int32_t h_q = b_flat - b_seq * NUM_Q_HEADS;",
+            "    const int32_t h_kv = h_q / GQA_RATIO;",
+            "    if (b_seq >= batch_seqs || q_idx >= Q_len) return;",
+            "    const int32_t kv_len = seq_lens[b_seq];",
+            "    const int32_t* bt = block_tables + static_cast<int64_t>(b_seq) * max_pages;",
+            f"    const {q_ty}* q_ptr = Q + (static_cast<int64_t>(b_flat) * Q_len + q_idx) * DK;",
+            "    float q_reg[DK_PER_LANE];",
+            "    #pragma unroll",
+            "    for (int32_t i = 0; i < DK_PER_LANE; ++i) {",
+            "        const int32_t d = static_cast<int32_t>(lane) + i * 32;",
+            f"        q_reg[i] = (d < DK) ? {_load_expr('q_ptr[d]', q_bf16)} : 0.0f;",
+            "    }",
+            "    float acc_o[DV_PER_LANE];",
+            "    #pragma unroll",
+            "    for (int32_t i = 0; i < DV_PER_LANE; ++i) acc_o[i] = 0.0f;",
+            "    float m_i = -__uint_as_float(0x7F800000U);",
+            "    float l_i = 0.0f;",
+            *bound_stmts,
+            "    for (int32_t k_idx = k_start; k_idx < k_end; ++k_idx) {",
+            "        const int32_t page_idx = k_idx / PAGE_SIZE;",
+            "        const int32_t page_off = k_idx - page_idx * PAGE_SIZE;",
+            "        const int32_t phys_blk = bt[page_idx];",
+            "        const int64_t phys_row = (static_cast<int64_t>(phys_blk) * NUM_KV_HEADS + h_kv) * PAGE_SIZE + page_off;",
+            f"        const {k_ty}* k_ptr = K_cache + phys_row * DK;",
+            "        float dot = 0.0f;",
+            "        #pragma unroll",
+            "        for (int32_t i = 0; i < DK_PER_LANE; ++i) {",
+            "            const int32_t d = static_cast<int32_t>(lane) + i * 32;",
+            "            if (d < DK) {",
+            f"                dot = {_fma_expr('q_reg[i]', _load_expr('k_ptr[d]', k_bf16), 'dot', fp_contract)};",
+            "            }",
+            "        }",
+            "        float s = warp_reduce_sum(dot);",
+            *score_mod_lines,
+            "        const float m_new = fmaxf(m_i, s);",
+            "        const float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;",
+            "        const float p = expf(s - m_new);",
+            "        l_i = l_i * alpha + p;",
+            "        m_i = m_new;",
+            f"        const {v_ty}* v_ptr = V_cache + phys_row * DV;",
+            "        #pragma unroll",
+            "        for (int32_t i = 0; i < DV_PER_LANE; ++i) {",
+            "            const int32_t d = static_cast<int32_t>(lane) + i * 32;",
+            "            if (d < DV) {",
+            f"                acc_o[i] = fmaf(p, {_load_expr('v_ptr[d]', v_bf16)}, acc_o[i] * alpha);",
+            "            }",
+            "        }",
+            "    }",
+            "    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;",
+            "    const int64_t o_row_off = (static_cast<int64_t>(b_flat) * Q_len + q_idx) * DV;",
+            "    #pragma unroll",
+            "    for (int32_t i = 0; i < DV_PER_LANE; ++i) {",
+            "        const int32_t d = static_cast<int32_t>(lane) + i * 32;",
+            "        if (d < DV) {",
+            "            float out_val = acc_o[i] * inv_l;",
+            "            const int64_t out_idx = o_row_off + d;",
+            "            (void)out_idx;",
+            *ep_stmts,
+            f"            O[out_idx] = {_store_expr('out_val', o_bf16)};",
+            "        }",
+            "    }",
+            *lse_store_lines,
+            *tx_tail,
+            "}",
+        ]
+
+    cuda_source = "\n".join(helpers + body_lines) + "\n"
+    sha = hashlib.sha256(cuda_source.encode("utf-8")).hexdigest()
+    return Sm120JitKernelSource(
+        kernel_name=kernel_name,
+        cuda_source=cuda_source,
+        source_sha256=sha,
+        program_kind=prog.kind,
+        monoid_kind="online_softmax",
+        epilogue_ops=ep_ops,
+        param_names=tuple(p[1] for p in params),
+        param_ctypes=tuple(p[2] for p in params),
+        default_block=(32, 1, 1),
+        smem_bytes=0,
+        features=tuple(feats + ep_feats + tx_feats),
+        transfer_emit_mode=transfer_mode,
+    )
+
+
+def _emit_indirect_ragged_ep_kernel(
+    prog: TileMonoidProgram,
+    ep_ops: tuple[EpilogueOp, ...],
+    kernel_name: str,
+    transfer_mode: str,
+) -> Sm120JitKernelSource:
+    """Lower ``IndirectTileDomain(mode='ragged_ep')`` into dispatch (gather) or combine (weighted scatter-add)."""
+    ind = prog.indirect_domain
+    assert ind is not None and ind.mode == "ragged_ep"
+    direction = str(ind.direction).strip().lower()
+    if direction not in ("dispatch", "combine"):
+        raise ValueError(f"Unsupported ragged_ep direction: {direction!r}")
+    is_dispatch = direction == "dispatch"
+
+    in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
+    o_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else in_atom
+    in_bf16 = _atom_is_bf16(in_atom)
+    o_bf16 = _atom_is_bf16(o_atom)
+    need_bf16 = in_bf16 or o_bf16
+
+    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
+    ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
+        "val",
+        scalar_eps,
+        col_expr="h",
+        out_idx_expr="out_idx",
+        res_is_bf16=o_bf16,
+        indent="    ",
+    )
+    tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
+
+    in_ty = _c_elem_type(in_bf16)
+    o_ty = _c_elem_type(o_bf16)
+
+    helpers: list[str] = [_NVRTC_TYPE_PRELUDE]
+    if need_bf16:
+        helpers.append(_BF16_HELPERS)
+    if (not is_dispatch) and o_bf16:
+        helpers.append(_BF16_ATOMIC_ADD_HELPER)
+    if transfer_mode != "none":
+        helpers.append(_TRANSFER_SYS_HELPERS)
+
+    if is_dispatch:
+        params: list[tuple[str, str, str]] = [
+            (f"const {in_ty}* __restrict__ X_in", "X_in", "ptr"),
+            ("const int32_t* __restrict__ gather_indices", "gather_indices", "ptr"),
+            ("const int32_t* __restrict__ rank_offsets", "rank_offsets", "ptr"),
+            (f"{o_ty}* __restrict__ X_out", "X_out", "ptr"),
+            ("int32_t num_ranks", "num_ranks", "i32"),
+            ("int32_t total_routed", "total_routed", "i32"),
+            ("int32_t H", "H", "i32"),
+        ]
+        params.extend(ep_params)
+        params.extend(tx_params)
+        sig_params = ",\n    ".join(p[0] for p in params)
+        body_lines = [
+            f'extern "C" __global__ void {kernel_name}(',
+            f"    {sig_params}) {{",
+            "    const int32_t h = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);",
+            "    const int32_t slot = static_cast<int32_t>(blockIdx.y);",
+            "    const int32_t eff_total = (rank_offsets != nullptr && num_ranks > 0) ? rank_offsets[num_ranks] : total_routed;",
+            "    if (slot >= eff_total || h >= H) return;",
+            "    const int32_t tok_id = gather_indices[slot];",
+            "    const int64_t in_idx = static_cast<int64_t>(tok_id) * H + h;",
+            "    const int64_t out_idx = static_cast<int64_t>(slot) * H + h;",
+            "    (void)out_idx;",
+            f"    float val = {_load_expr('X_in[in_idx]', in_bf16)};",
+            *ep_stmts,
+            f"    X_out[out_idx] = {_store_expr('val', o_bf16)};",
+            *tx_tail,
+            "}",
+        ]
+        feats = ["indirect:ragged_ep", "ep:dispatch_gather"]
+    else:
+        params = [
+            (f"const {in_ty}* __restrict__ X_in", "X_in", "ptr"),
+            ("const int32_t* __restrict__ scatter_indices", "scatter_indices", "ptr"),
+            ("const float* __restrict__ weights", "weights", "ptr"),
+            ("const int32_t* __restrict__ rank_offsets", "rank_offsets", "ptr"),
+            (f"{o_ty}* __restrict__ X_out", "X_out", "ptr"),
+            ("int32_t num_ranks", "num_ranks", "i32"),
+            ("int32_t total_routed", "total_routed", "i32"),
+            ("int32_t H", "H", "i32"),
+        ]
+        params.extend(ep_params)
+        params.extend(tx_params)
+        sig_params = ",\n    ".join(p[0] for p in params)
+        scatter_stmt = (
+            "    atomicAdd_bf16(&X_out[out_idx], val);"
+            if o_bf16
+            else "    atomicAdd(&X_out[out_idx], val);"
+        )
+        body_lines = [
+            f'extern "C" __global__ void {kernel_name}(',
+            f"    {sig_params}) {{",
+            "    const int32_t h = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);",
+            "    const int32_t slot = static_cast<int32_t>(blockIdx.y);",
+            "    const int32_t eff_total = (rank_offsets != nullptr && num_ranks > 0) ? rank_offsets[num_ranks] : total_routed;",
+            "    if (slot >= eff_total || h >= H) return;",
+            "    const int32_t tok_id = scatter_indices[slot];",
+            "    const float w = (weights != nullptr) ? weights[slot] : 1.0f;",
+            "    const int64_t in_idx = static_cast<int64_t>(slot) * H + h;",
+            "    const int64_t out_idx = static_cast<int64_t>(tok_id) * H + h;",
+            f"    float val = {_load_expr('X_in[in_idx]', in_bf16)} * w;",
+            *ep_stmts,
+            scatter_stmt,
+            *tx_tail,
+            "}",
+        ]
+        feats = ["indirect:ragged_ep", "ep:combine_weighted_scatter_add"]
+
+    cuda_source = "\n".join(helpers + body_lines) + "\n"
+    sha = hashlib.sha256(cuda_source.encode("utf-8")).hexdigest()
+    return Sm120JitKernelSource(
+        kernel_name=kernel_name,
+        cuda_source=cuda_source,
+        source_sha256=sha,
+        program_kind=prog.kind,
+        monoid_kind=prog.monoid.combine_kind,
+        epilogue_ops=ep_ops,
+        param_names=tuple(p[1] for p in params),
+        param_ctypes=tuple(p[2] for p in params),
+        default_block=(128, 1, 1),
+        smem_bytes=0,
+        features=tuple(feats + ep_feats + tx_feats),
+        transfer_emit_mode=transfer_mode,
+    )
+
+
 def lower_tile_monoid_to_sm120_cuda(
     prog: TileMonoidProgram,
     *,
@@ -2035,7 +2858,8 @@ def lower_tile_monoid_to_sm120_cuda(
     """Lower a ``TileMonoidProgram`` AST into a single minimal specialized SM120 CUDA kernel.
 
     Emits ZERO AOT template Cartesian products and ZERO dead runtime branches: only
-    the exact contraction, monoid combine, coordinate guards, transfer fences,
+    the exact contraction, monoid combine, coordinate guards, ``IndirectTileDomain``
+    ragged indexing (``grouped_moe``, ``paged_kv``, ``ragged_ep``), transfer fences,
     spliced ``CodecMicroIR`` decode pipelines, and composed epilogue ops present
     in ``prog`` + ``epilogue_ops`` appear in the output.
     """
@@ -2060,14 +2884,28 @@ def lower_tile_monoid_to_sm120_cuda(
     _st_pd = dict(_step_nd.params) if _step_nd is not None else {}
     _dir = str(_st_pd.get("direction", _meta.get("scan_direction", _meta.get("direction", "forward")))).lower()
     dir_sig = "_rev" if _dir == "reverse" else ""
+    ind = prog.indirect_domain
+    ind_sig = f"_{ind.mode}_{ind.direction}" if ind is not None else ""
     codec_sig = ""
     if weight_micro is not None:
         codec_sig += f"_wc{int(round(weight_micro.effective_bpe * 100))}"
     if kv_micro is not None:
         codec_sig += f"_kvc{int(round(kv_micro.effective_bpe * 100))}"
     kname = _sanitize_ident(
-        kernel_name or f"sm120_jit_{prog.name}_{mon_kind}{dir_sig}{codec_sig}_{ep_sig}"
+        kernel_name or f"sm120_jit_{prog.name}_{mon_kind}{ind_sig}{dir_sig}{codec_sig}_{ep_sig}"
     )
+
+    if ind is not None:
+        if ind.mode == "grouped_moe":
+            return _emit_indirect_grouped_moe_kernel(
+                prog, eff_eps, kname, tx_mode, weight_micro=weight_micro
+            )
+        if ind.mode == "paged_kv" and mon_kind == "online_softmax":
+            return _emit_indirect_paged_kv_kernel(
+                prog, eff_eps, kname, tx_mode, kv_micro=kv_micro
+            )
+        if ind.mode == "ragged_ep":
+            return _emit_indirect_ragged_ep_kernel(prog, eff_eps, kname, tx_mode)
 
     if mon_kind == "online_softmax":
         return _emit_c1_online_softmax_kernel(

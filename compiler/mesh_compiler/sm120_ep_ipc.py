@@ -372,162 +372,14 @@ def _bind_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
     c_i64 = ctypes.c_int64
     c_rc = ctypes.c_int
 
-    lib.sm120_ep_ipc_copy_u8.argtypes = [c_vp, c_vp, c_vp, c_i64, c_vp]
-    lib.sm120_ep_ipc_copy_u8.restype = c_rc
+    # Canonical 2-primitive orthogonal tile-transport C API
+    lib.sm120_tile_publish.argtypes = [c_vp, c_vp]
+    lib.sm120_tile_publish.restype = c_rc
 
-    lib.sm120_ep_ipc_push_u8.argtypes = [
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_ep_ipc_push_u8.restype = c_rc
+    lib.sm120_tile_await_fold.argtypes = [c_vp, c_vp]
+    lib.sm120_tile_await_fold.restype = c_rc
 
-    lib.sm120_ep_ipc_dispatch_push_4.argtypes = [
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_ep_ipc_dispatch_push_4.restype = c_rc
-
-    lib.sm120_ep_ipc_dispatch_gather_push_4.argtypes = [
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_ep_ipc_dispatch_gather_push_4.restype = c_rc
-
-    lib.sm120_ep_ipc_wait_and_bump.argtypes = [c_vp, c_vp, c_vp]
-    lib.sm120_ep_ipc_wait_and_bump.restype = c_rc
-
-    lib.sm120_ep_ipc_combine_push_bf16.argtypes = [
-        c_vp,
-        c_vp,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_ep_ipc_combine_push_bf16.restype = c_rc
-
-    lib.sm120_ep_ipc_combine_add_bf16.argtypes = [c_vp, c_vp, c_vp, c_i64, c_vp]
-    lib.sm120_ep_ipc_combine_add_bf16.restype = c_rc
-
-    lib.sm120_ep_ipc_combine_push_had8.argtypes = [
-        c_vp,
-        c_vp,
-        c_i64,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_ep_ipc_combine_push_had8.restype = c_rc
-
-    lib.sm120_ep_ipc_combine_wait_add_had8.argtypes = [
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_ep_ipc_combine_wait_add_had8.restype = c_rc
-
-    lib.sm120_ep_ipc_combine_wait_scatter_add_had8.argtypes = [
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_ep_ipc_combine_wait_scatter_add_had8.restype = c_rc
-
-    lib.sm120_ep_ipc_combine_push_had6_pk.argtypes = [
-        c_vp,
-        c_vp,
-        c_i64,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_ep_ipc_combine_push_had6_pk.restype = c_rc
-
-    lib.sm120_ep_ipc_combine_wait_add_had6_pk.argtypes = [
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_ep_ipc_combine_wait_add_had6_pk.restype = c_rc
-
-    lib.sm120_ep_ipc_combine_wait_scatter_add_had6_pk.argtypes = [
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_ep_ipc_combine_wait_scatter_add_had6_pk.restype = c_rc
-
+    # Non-wrapper compaction utility kernel & low-level raw helpers
     lib.sm120_ep_ipc_compact_peer_mask.argtypes = [
         c_vp,
         c_vp,
@@ -541,59 +393,22 @@ def _bind_lib_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.sm120_ep_ipc_compact_peer_mask.restype = c_rc
 
-    lib.sm120_ep_ipc_scatter_add_bf16.argtypes = [
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_i64,
-        c_vp,
-    ]
-    lib.sm120_ep_ipc_scatter_add_bf16.restype = c_rc
-
-    lib.sm120_ep_ipc_dispatch_push_had6_pk.argtypes = [
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_vp,
-        c_i64,
-        c_i64,
-        c_i64,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_ep_ipc_dispatch_push_had6_pk.restype = c_rc
-
-    lib.sm120_ep_ipc_dispatch_wait_decode_had6_pk.argtypes = [
-        c_vp,
-        c_vp,
-        c_i64,
-        c_i64,
-        c_vp,
-        c_vp,
-        c_vp,
-    ]
-    lib.sm120_ep_ipc_dispatch_wait_decode_had6_pk.restype = c_rc
-
-    # Orthogonal 2-primitive tile-transport API + AS5 <-> SM120 parity kernels
+    # Optional utility helpers, NIC rail transport, and AS5 <-> SM120 parity kernels
     c_u32 = ctypes.c_uint32
     c_u64 = ctypes.c_uint64
     _optional_sigs = {
-        "sm120_tile_publish": [c_vp, c_vp],
-        "sm120_tile_await_fold": [c_vp, c_vp],
+        "sm120_ep_ipc_copy_u8": [c_vp, c_vp, c_vp, c_i64, c_vp],
+        "sm120_ep_ipc_push_u8": [c_vp, c_vp, c_vp, c_i64, c_vp, c_vp, c_vp, c_vp],
+        "sm120_ep_ipc_wait_and_bump": [c_vp, c_vp, c_vp],
+        "sm120_ep_ipc_scatter_add_bf16": [c_vp, c_vp, c_vp, c_i64, c_i64, c_vp],
         "sm120_nic_rail_create": [
             ctypes.c_int, c_u64, ctypes.c_int, c_vp, c_vp, c_vp, c_vp, c_u32, c_vp
         ],
         "sm120_nic_rail_get_vc_ptrs": [c_vp, ctypes.c_int, c_vp],
         "sm120_nic_rail_set_vc_bytes": [c_vp, ctypes.c_int, c_u64],
         "sm120_nic_rail_bind_vc_rail": [c_vp, ctypes.c_int, ctypes.c_int],
+        "sm120_nic_rail_publish_graph_op": [c_vp, c_vp],
+        "sm120_nic_rail_await_fold_graph_op": [c_vp, c_vp],
         "sm120_nic_rail_destroy": [c_vp],
         "sm120_fwht64_antithetic_pack_bf16": [c_vp, c_vp, c_i64, c_i64, c_u32, c_vp],
         "sm120_sel2_had_int4_encode": [c_vp, c_vp, c_vp, c_vp, c_i64, c_i64, c_u32, c_vp],
@@ -1714,14 +1529,19 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
                     local_dst = (
                         0 if peer_only else self._local_dispatch_ptr + write_off
                     )
-                    rc = self._lib.sm120_ep_ipc_copy_u8(
-                        ctypes.c_void_p(int(tensor.data_ptr())),
-                        ctypes.c_void_p(local_dst),
-                        ctypes.c_void_p(self._peer_dispatch_ptr + write_off),
-                        ctypes.c_int64(write_bytes),
-                        stream,
+                    head_pub = Sm120TilePublishDesc()
+                    head_pub.src = ctypes.c_void_p(int(tensor.data_ptr()))
+                    head_pub.local_dst = ctypes.c_void_p(local_dst)
+                    head_pub.peer_dst = ctypes.c_void_p(
+                        self._peer_dispatch_ptr + write_off
                     )
-                    _check_cuda_rc(rc, "sm120_ep_ipc_copy_u8")
+                    head_pub.num_rows = 1
+                    head_pub.row_elems = write_bytes
+                    head_pub.wire_codec = SM120_TILE_CODEC_RAW_U8
+                    head_pub.index_mode = SM120_TILE_IDX_CONTIG
+                    head_pub.vc_id = self.vc_id
+                    rc = self._lib.sm120_tile_publish(ctypes.byref(head_pub), stream)
+                    _check_cuda_rc(rc, "sm120_tile_publish(dispatch_raw_head)")
 
         tail_segs = segments[-4:]
         pub = Sm120TilePublishDesc()
@@ -2035,22 +1855,25 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
             return
         assert self._lib is not None
         stream = self._cuda_stream_ptr()
-        rc = self._lib.sm120_ep_ipc_combine_push_bf16(
-            ctypes.c_void_p(0),
-            ctypes.c_void_p(self._peer_combine_ptr),
-            ctypes.c_int64(0),
-            ctypes.c_void_p(self._dev_combine_seq_ptr),
-            ctypes.c_void_p(self._dev_combine_done_ptr),
-            ctypes.c_void_p(self._peer_combine_flag_ptr),
-            stream,
-        )
-        _check_cuda_rc(rc, "sm120_ep_ipc_combine_push_bf16(retire)")
-        rc = self._lib.sm120_ep_ipc_wait_and_bump(
-            ctypes.c_void_p(self._local_combine_flag_ptr),
-            ctypes.c_void_p(self._dev_combine_seq_ptr),
-            stream,
-        )
-        _check_cuda_rc(rc, "sm120_ep_ipc_wait_and_bump(combine_retire)")
+        pub = Sm120TilePublishDesc()
+        pub.peer_dst = ctypes.c_void_p(self._peer_combine_ptr)
+        pub.num_rows = 1
+        pub.row_elems = 0
+        pub.wire_codec = SM120_TILE_CODEC_RAW_U8
+        pub.index_mode = SM120_TILE_IDX_CONTIG
+        pub.vc_id = self.vc_id
+        pub.dev_seq = ctypes.c_void_p(self._dev_combine_seq_ptr)
+        pub.dev_done = ctypes.c_void_p(self._dev_combine_done_ptr)
+        pub.peer_flag = ctypes.c_void_p(self._peer_combine_flag_ptr)
+        rc = self._lib.sm120_tile_publish(ctypes.byref(pub), stream)
+        _check_cuda_rc(rc, "sm120_tile_publish(combine_retire)")
+
+        wait = Sm120TileAwaitFoldDesc()
+        wait.vc_id = self.vc_id
+        wait.local_flag = ctypes.c_void_p(self._local_combine_flag_ptr)
+        wait.dev_seq = ctypes.c_void_p(self._dev_combine_seq_ptr)
+        rc = self._lib.sm120_tile_await_fold(ctypes.byref(wait), stream)
+        _check_cuda_rc(rc, "sm120_tile_await_fold(combine_retire_wait)")
 
     def _gather_segments_strip_mined(
         self,
