@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Canonical SM120 CUDA device primitives for associative reductions and
-// ALG_C1_LIFTED monoids (online LSE, online softmax, unnormalized (m, l),
-// and Chan parallel Welford).
+// Canonical SM120 CUDA device primitives for associative reductions,
+// ALG_C1_LIFTED / ALG_C2_INTERVAL monoids (online LSE, online softmax,
+// unnormalized (m, l), Chan parallel Welford, affine scan), FWHT-64, and
+// BF16 / FP8 / NVFP4 pack/conversion helpers.
 
 #pragma once
 
@@ -50,6 +51,18 @@ __device__ __forceinline__ float sm120_warp_reduce_max(float v) {
         v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
     }
     return v;
+}
+
+__device__ __forceinline__ void sm120_warp_argmax_pair(float& mv, unsigned int& mi) {
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, mv, mask);
+        const unsigned int oi = __shfl_xor_sync(0xffffffffu, mi, mask);
+        if (ov > mv || (ov == mv && oi < mi)) {
+            mv = ov;
+            mi = oi;
+        }
+    }
 }
 
 // CTA-wide sum reduction broadcast to all threads. Caller provides smem with
@@ -212,8 +225,29 @@ __device__ __forceinline__ float sm120_ml_to_lse(float m, float l) {
     return m + logf(fmaxf(l, 1e-12f));
 }
 
+__device__ __forceinline__ float sm120_online_lse_base2_to_ln(float m_log2, float l) {
+    return m_log2 * kSm120Ln2 + logf(fmaxf(l, 1.0e-12f));
+}
+
+// Online-LSE combine that also returns whether operand b strictly wins argmax.
+__device__ __forceinline__ void sm120_online_lse_combine_with_pick(
+    float la, float lb, bool base_e, float& merged_lse, bool& pick_b) {
+    const bool valid_a = sm120_is_finite_f32(la);
+    const bool valid_b = sm120_is_finite_f32(lb);
+    merged_lse = sm120_online_lse_combine(la, lb, base_e);
+    if (!valid_a && !valid_b) {
+        pick_b = false;
+    } else if (valid_a && !valid_b) {
+        pick_b = false;
+    } else if (!valid_a && valid_b) {
+        pick_b = true;
+    } else {
+        pick_b = (lb > la);
+    }
+}
+
 // ============================================================================
-// Chan Parallel Welford Monoid (n, mean, M2)
+// Chan Parallel Welford Monoid (n, mean, M2) & ALG_C2_INTERVAL Affine Scan
 // ============================================================================
 
 __device__ __forceinline__ void sm120_welford_combine(
@@ -244,4 +278,99 @@ __device__ __forceinline__ void sm120_welford_combine(
     n_out = n;
     m_out = fmaf(delta, nb * inv_n, ma);
     m2_out = fmaf(delta * delta, (na * inv_n) * nb, m2a + m2b);
+}
+
+__device__ __forceinline__ void sm120_welford_combine_weights(
+    float na, float ma, float m2a,
+    float nb, float mb, float m2b,
+    float& n_out, float& m_out, float& m2_out,
+    float& wa_out, float& wb_out) {
+    sm120_welford_combine(na, ma, m2a, nb, mb, m2b, n_out, m_out, m2_out);
+    if (n_out <= 0.0f) {
+        wa_out = 0.0f;
+        wb_out = 0.0f;
+    } else if (na <= 0.0f) {
+        wa_out = 0.0f;
+        wb_out = 1.0f;
+    } else if (nb <= 0.0f) {
+        wa_out = 1.0f;
+        wb_out = 0.0f;
+    } else {
+        const float inv_n = 1.0f / n_out;
+        wa_out = na * inv_n;
+        wb_out = nb * inv_n;
+    }
+}
+
+// Associative non-commutative C2 affine scan combine:
+//   local_left == false: peer (+) local = (a_peer * a_loc, a_peer * b_loc + b_peer)
+//   local_left == true:  local (+) peer = (a_loc * a_peer, a_loc * b_peer + b_loc)
+__device__ __forceinline__ void sm120_affine_scan_combine(
+    float a_loc, float b_loc,
+    float a_peer, float b_peer,
+    bool local_left,
+    float& a_out, float& b_out) {
+    a_out = local_left ? (a_loc * a_peer) : (a_peer * a_loc);
+    b_out = local_left ? fmaf(a_loc, b_peer, b_loc) : fmaf(a_peer, b_loc, b_peer);
+}
+
+// ============================================================================
+// Orthonormal Block-64 Walsh-Hadamard Transform (FWHT-64) + Rademacher-Walsh
+// ============================================================================
+
+static constexpr uint64_t kSm120RadSignMask64 = 0xD2C7A5B961E348F1ULL;
+
+__device__ __forceinline__ float sm120_rad_walsh_sign64(
+    unsigned int j, uint32_t walsh_row) {
+    const unsigned int idx = j & 63U;
+    const unsigned int base_bit =
+        static_cast<unsigned int>((kSm120RadSignMask64 >> idx) & 1ULL);
+    const unsigned int walsh_bit =
+        static_cast<unsigned int>(__popc(walsh_row & idx) & 1);
+    return ((base_bit ^ walsh_bit) != 0U) ? 1.0f : -1.0f;
+}
+
+__device__ __forceinline__ void sm120_fwht64_warp_pair(
+    float& a, float& b, unsigned int lane) {
+    const float s = a + b;
+    const float d = a - b;
+    a = s;
+    b = d;
+    #pragma unroll
+    for (unsigned int mask = 1U; mask <= 16U; mask <<= 1U) {
+        const float oa = __shfl_xor_sync(0xFFFFFFFFU, a, static_cast<int>(mask));
+        const float ob = __shfl_xor_sync(0xFFFFFFFFU, b, static_cast<int>(mask));
+        const bool hi = (lane & mask) != 0U;
+        a = hi ? (oa - a) : (a + oa);
+        b = hi ? (ob - b) : (b + ob);
+    }
+    a *= 0.125f;
+    b *= 0.125f;
+}
+
+// ============================================================================
+// BF16 / FP8 E4M3 / NVFP4 E2M1 Pack & Conversion Primitives (Zero FP16 Compute)
+// ============================================================================
+
+__device__ __forceinline__ uint32_t sm120_pack_bf16x2(float a, float b) {
+    uint32_t out;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;\n" : "=r"(out) : "f"(a), "f"(b));
+    return out;
+}
+
+__device__ __forceinline__ uint16_t sm120_pack_e4m3x2(float a, float b) {
+    uint16_t out;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(out) : "f"(a), "f"(b));
+    return out;
+}
+
+__device__ __forceinline__ int32_t sm120_e2m1x4_to_i8x4(uint32_t u) {
+    const uint32_t sel = u & 0x7777u;
+    const uint32_t pos = __byte_perm(0x03020100u, 0x0C080604u, sel);
+    const uint32_t neg = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, sel);
+    const uint32_t s =
+        ((u & 0x0008u) >> 3) | ((u & 0x0080u) << 1) |
+        ((u & 0x0800u) << 5) | ((u & 0x8000u) << 9);
+    const uint32_t mask = s * 0xFFu;
+    return static_cast<int32_t>((pos & ~mask) | (neg & mask));
 }

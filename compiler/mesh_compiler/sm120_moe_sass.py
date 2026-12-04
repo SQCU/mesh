@@ -82,58 +82,8 @@ from .numerics_ir import (
     IRValue,
     MeshIRGraph,
 )
-from .sm120_assembler import AssembledCubin, KernelParam, SasserProgram
-from .sm120_isa import (
-    PT,
-    RZ,
-    SM120_DESC_CBANK_OFFSET,
-    SM120_RESERVED_SMEM_BYTES,
-    CmpOp,
-    MemWidth,
-    SpecialReg,
-    insn_bar_sync,
-    insn_bra,
-    insn_bssy,
-    insn_bsync,
-    insn_exit,
-    insn_f2fp_bf16_pack,
-    insn_f2fp_f16_e2m1,
-    insn_f2fp_f16_e4m3,
-    insn_fadd,
-    insn_ffma,
-    insn_fmnmx,
-    insn_fmul,
-    insn_fmul_imm,
-    insn_fsel,
-    insn_hadd2_f32_cvt,
-    insn_iadd64_imm,
-    insn_iadd_imm,
-    insn_iadd_reg,
-    insn_imad_imm,
-    insn_imad_reg,
-    insn_imad_wide_u32_imm,
-    insn_imad_wide_u32_reg,
-    insn_isetp_u32_imm,
-    insn_isetp_u32_reg,
-    insn_ldc,
-    insn_ldcu,
-    insn_ldg_e,
-    insn_lds_reg,
-    insn_lea_ur,
-    insn_lop3_and_imm,
-    insn_mov_imm,
-    insn_mov_reg,
-    insn_mufu_tanh,
-    insn_prmt_imm,
-    insn_s2r,
-    insn_s2ur,
-    insn_shf_r_u32,
-    insn_shfl_bfly,
-    insn_stg_e,
-    insn_sts_reg,
-    insn_ulea,
-    insn_umov_imm,
-)
+from .sm120_assembler import AssembledCubin, KernelParam
+from .sm120_isa import CmpOp, MemWidth, SpecialReg
 from .sm120_vreg_ir import (
     VREG_THREADS_PER_CTA,
     VRZ,
@@ -141,6 +91,8 @@ from .sm120_vreg_ir import (
     VReg,
     VRegBundle,
     VRegProgram,
+    VUReg,
+    VURegBundle,
     lower_codec_micro_ir_to_vreg,
     stage_warp_reduce_sum,
 )
@@ -204,64 +156,10 @@ def _normalize_moe_activation(activation: str) -> str:
     return activation
 
 
-def _emit_gated_activation(
-    prog: SasserProgram,
-    r_gate: int,
-    r_up: int,
-    r_out: int,
-    r_tmp: int,
-    activation: str,
-) -> None:
-    """Emit ``act(r_gate) * r_up`` into ``r_out`` using scratch register ``r_tmp``.
-
-    Args:
-        prog: Target SM120 SASS program builder.
-        r_gate: FP32 register holding gate pre-activation.
-        r_up: FP32 register holding up projection.
-        r_out: Output FP32 scratch register (must not alias ``r_gate`` or ``r_up``).
-        r_tmp: Secondary FP32 scratch register (distinct from ``r_out``,
-            ``r_gate``, and ``r_up``).
-        activation: One of ``("gelu_tanh", "silu", "relu2")``.
-
-    Raises:
-        ValueError: If ``activation`` is unsupported or registers alias.
-    """
-    act = _normalize_moe_activation(activation)
-    if r_out == r_tmp or r_out in (r_gate, r_up) or r_tmp in (r_gate, r_up):
-        raise ValueError(
-            f"Scratch registers (r_out={r_out}, r_tmp={r_tmp}) must be distinct "
-            f"from inputs (r_gate={r_gate}, r_up={r_up})"
-        )
-    if act == "gelu_tanh":
-        prog.emit(insn_fmul(r_out, r_gate, r_gate))
-        prog.emit(insn_fmul(r_out, r_out, r_gate))
-        prog.emit(insn_mov_imm(r_tmp, _F32_GELU_C0))
-        prog.emit(insn_ffma(r_out, r_out, r_tmp, r_gate))
-        prog.emit(insn_fmul_imm(r_out, r_out, _F32_GELU_C1))
-        prog.emit(insn_mufu_tanh(r_out, r_out))
-        prog.emit(insn_mov_imm(r_tmp, _F32_ONE))
-        prog.emit(insn_fadd(r_out, r_out, r_tmp))
-        prog.emit(insn_fmul_imm(r_tmp, r_gate, _F32_HALF))
-        prog.emit(insn_fmul(r_out, r_tmp, r_out))
-        prog.emit(insn_fmul(r_out, r_out, r_up))
-    elif act == "silu":
-        prog.emit(insn_fmul_imm(r_out, r_gate, _F32_HALF))
-        prog.emit(insn_mufu_tanh(r_out, r_out))
-        prog.emit(insn_mov_imm(r_tmp, _F32_ONE))
-        prog.emit(insn_fadd(r_out, r_out, r_tmp))
-        prog.emit(insn_fmul_imm(r_tmp, r_gate, _F32_HALF))
-        prog.emit(insn_fmul(r_out, r_tmp, r_out))
-        prog.emit(insn_fmul(r_out, r_out, r_up))
-    else:  # relu2: max(gate, 0.0)^2 * up
-        prog.emit(insn_fmnmx(r_out, r_gate, RZ, is_max=True))
-        prog.emit(insn_fmul(r_out, r_out, r_out))
-        prog.emit(insn_fmul(r_out, r_out, r_up))
-
-
 def _apply_gated_activation_ref(
     gate: torch.Tensor, up: torch.Tensor, activation: str
 ) -> torch.Tensor:
-    """Reference FP32 gated activation matching ``_emit_gated_activation``."""
+    """Reference FP32 gated activation matching ``_emit_gated_activation_vreg``."""
     act = _normalize_moe_activation(activation)
     if act == "gelu_tanh":
         return torch.nn.functional.gelu(gate, approximate="tanh") * up
@@ -273,76 +171,6 @@ def _apply_gated_activation_ref(
 def moe_sass_smem_bytes(dim: int) -> int:
     """Dynamic SMEM bytes for caching a single BF16 activation vector of length dim."""
     return ((dim + 63) // 64) * 128
-
-
-from .sm120_kernels import _emit_warp_reduce_sum
-
-
-def _emit_cutlass_sf_row_offset(
-    prog: SasserProgram,
-    r_row: int,
-    r_num_k_tiles: int,
-    r_out: int,
-    r_tmp: int,
-) -> None:
-    """Compute CUTLASS 128x4 swizzled scale byte offset for row r_row (blk=0).
-
-    row_sf_off = (m_tile * num_k_tiles) * 512 + r_sub * 16 + r_blk * 4
-    where m_tile = row >> 7, r_sub = row & 31, r_blk = (row & 127) >> 5.
-    """
-    prog.emit(insn_shf_r_u32(r_out, r_row, 7))
-    prog.emit(insn_imad_reg(r_out, r_out, r_num_k_tiles, RZ))
-    prog.emit(insn_imad_imm(r_out, r_out, 512, RZ))
-    prog.emit(insn_lop3_and_imm(r_tmp, r_row, 31))
-    prog.emit(insn_imad_imm(r_out, r_tmp, 16, r_out))
-    prog.emit(insn_lop3_and_imm(r_tmp, r_row, 127))
-    prog.emit(insn_shf_r_u32(r_tmp, r_tmp, 5))
-    prog.emit(insn_imad_imm(r_out, r_tmp, 4, r_out))
-
-
-def _emit_unpack_fp4_8_scaled_and_dot(
-    prog: SasserProgram,
-    r_w_word: int,
-    r_sf_word: int,
-    r_x_base: int,  # 4 consecutive regs holding 8 BF16s from LDS.128
-    r_acc: int,
-    r_t0: int,
-    r_t1: int,
-    r_scale: int,
-    r_w0: int,  # scratch 8 regs for unpacked weights? No, unpack 2 at a time -> 4 regs!
-    r_w1: int,
-    r_x0: int,
-    r_x1: int,
-    p_hi_h: int,
-    p_hi_b: int,
-) -> None:
-    """Decode 1 UE4M3 scale + 8 E2M1 weights and dot with 8 BF16s in r_x_base..+3."""
-    # Extract this lane's UE4M3 scale -> FP32 in r_scale
-    prog.emit(insn_f2fp_f16_e4m3(r_t0, r_sf_word, hi_half=False))
-    prog.emit(insn_f2fp_f16_e4m3(r_t1, r_sf_word, hi_half=True))
-    prog.emit(insn_fsel(r_t0, r_t1, r_t0, p_hi_h))
-    prog.emit(insn_hadd2_f32_cvt(r_t1, r_t0, hi_half=False))
-    prog.emit(insn_hadd2_f32_cvt(r_scale, r_t0, hi_half=True))
-    prog.emit(insn_fsel(r_scale, r_scale, r_t1, p_hi_b))
-
-    # Accumulate 8 E2M1 * X into a local sub-dot? Even faster: scale each pair or
-    # accumulate unscaled 8-elem dot into r_t1 and do ONE FFMA(acc, subdot, scale, acc)!
-    # WAIT: all 8 E2M1 weights in this lane share the EXACT SAME subblock scale r_scale!
-    # Accumulating into r_t1 first saves 7 FMULs per 8 weights!
-    prog.emit(insn_mov_imm(r_t1, 0))
-    for byte_idx in range(4):
-        if byte_idx == 0:
-            prog.emit(insn_f2fp_f16_e2m1(r_t0, r_w_word))
-        else:
-            prog.emit(insn_shf_r_u32(r_w0, r_w_word, byte_idx * 8))
-            prog.emit(insn_f2fp_f16_e2m1(r_t0, r_w0))
-        prog.emit(insn_hadd2_f32_cvt(r_w0, r_t0, hi_half=False))
-        prog.emit(insn_hadd2_f32_cvt(r_w1, r_t0, hi_half=True))
-        prog.emit(insn_prmt_imm(r_x0, r_x_base + byte_idx, 0x1044, RZ))
-        prog.emit(insn_prmt_imm(r_x1, r_x_base + byte_idx, 0x3244, RZ))
-        prog.emit(insn_ffma(r_t1, r_x0, r_w0, r_t1))
-        prog.emit(insn_ffma(r_t1, r_x1, r_w1, r_t1))
-    prog.emit(insn_ffma(r_acc, r_t1, r_scale, r_acc))
 
 
 def _emit_gated_activation_vreg(
@@ -1072,12 +900,6 @@ _MOE_MAX_TOPK = 64
 _MOE_MAX_LOCAL_EXPERTS = 4096
 
 
-def _emit_smem_base(prog: SasserProgram) -> None:
-    prog.emit(insn_s2ur(5, SpecialReg.CGA_CTA_ID))
-    prog.emit(insn_umov_imm(4, SM120_RESERVED_SMEM_BYTES))
-    prog.emit(insn_ulea(4, 5, 4, 0x18))
-
-
 @lru_cache(maxsize=1)
 def build_moe_route_bucket_cubin() -> AssembledCubin:
     """Pack tiles in first-slot order, preserving every original slot index.
@@ -1225,102 +1047,213 @@ def build_moe_route_bucket_cubin() -> AssembledCubin:
     return prog.assemble()
 
 
-def _emit_grouped_weight_decode(prog: SasserProgram, row: int, pairs: int) -> None:
-    """Decode packed weights and one CUTLASS scale into registers shared by slots."""
-    packed, scales = 16 + 2 * row, 17 + 2 * row
-    scale, weights = 42 + row, 48 + 8 * row
-    prog.emit(
-        insn_ldg_e(
-            packed, 32 + 4 * row, 6, width=MemWidth.B32 if pairs == 4 else MemWidth.U8
-        )
+def _emit_grouped_weight_decode_vreg(
+    prog: VRegProgram,
+    v_w_cur: VRegBundle,
+    v_sf_cur: VRegBundle,
+    u_desc: VURegBundle,
+    p_hi_h: VPred,
+    p_hi_b: VPred,
+    *,
+    pairs: int,
+    tag: str,
+) -> tuple[VReg, list[tuple[VReg, VReg]]]:
+    """Decode packed NVFP4 weights and one CUTLASS UE4M3 scale into VRegs."""
+    v_packed = prog.ldg_e(
+        prog.new_vreg(f"{tag}_pk"),
+        v_w_cur,
+        u_desc,
+        width=MemWidth.B32 if pairs == 4 else MemWidth.U8,
     )
-    prog.emit(insn_ldg_e(scales, 34 + 4 * row, 6, width=MemWidth.B32))
-    prog.emit(insn_f2fp_f16_e4m3(40, scales, hi_half=False))
-    prog.emit(insn_f2fp_f16_e4m3(41, scales, hi_half=True))
-    prog.emit(insn_fsel(40, 41, 40, 3))
-    prog.emit(insn_hadd2_f32_cvt(41, 40, hi_half=False))
-    prog.emit(insn_hadd2_f32_cvt(scale, 40, hi_half=True))
-    prog.emit(insn_fsel(scale, scale, 41, 4))
+    v_sf_word = prog.ldg_e(
+        prog.new_vreg(f"{tag}_sf"), v_sf_cur, u_desc, width=MemWidth.B32
+    )
+    assert isinstance(v_packed, VReg) and isinstance(v_sf_word, VReg)
+    v_scale = _emit_extract_ue4m3_scale_vreg(
+        prog, v_sf_word, p_hi_h, p_hi_b, f"{tag}_sc"
+    )
+    weights: list[tuple[VReg, VReg]] = []
     for pair in range(pairs):
-        source = packed
-        if pair:
-            prog.emit(insn_shf_r_u32(40, packed, 8 * pair))
-            source = 40
-        prog.emit(insn_f2fp_f16_e2m1(41, source))
-        prog.emit(insn_hadd2_f32_cvt(weights + 2 * pair, 41, hi_half=False))
-        prog.emit(insn_hadd2_f32_cvt(weights + 2 * pair + 1, 41, hi_half=True))
+        v_src = (
+            v_packed
+            if pair == 0
+            else prog.shf_r_u32(
+                prog.new_vreg(f"{tag}_sh{pair}"), v_packed, 8 * pair
+            )
+        )
+        v_h2 = prog.f2fp_f16_e2m1(prog.new_vreg(f"{tag}_h2_{pair}"), v_src)
+        v_w0 = prog.hadd2_f32_cvt(
+            prog.new_vreg(f"{tag}_w0_{pair}"), v_h2, hi_half=False
+        )
+        v_w1 = prog.hadd2_f32_cvt(
+            prog.new_vreg(f"{tag}_w1_{pair}"), v_h2, hi_half=True
+        )
+        weights.append((v_w0, v_w1))
+    return v_scale, weights
 
 
-def _emit_grouped_panel_dot(prog: SasserProgram, *, fc1: bool, pairs: int) -> None:
+def _emit_grouped_panel_dot_vreg(
+    prog: VRegProgram,
+    *,
+    fc1: bool,
+    pairs: int,
+    u_desc: VURegBundle,
+    u_smem: VUReg,
+    v_lane: VReg,
+    v_tile_count: VReg,
+    v_smem_slot_stride: VReg,
+    v_panel_start: VReg,
+    v_ktile: VReg,
+    v_ktile_limit: VReg,
+    w_bases: list[VRegBundle],
+    sf_bases: list[VRegBundle],
+    v_accs: list[list[VReg]],
+) -> None:
+    """Emit physical-register-free grouped panel dot loop (4x main or 1x tail)."""
     label = f"dot_{pairs}x"
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 11, 10))
-    prog.emit(insn_bra(f"{label}_done", pred=0))
+    num_rows = 2 if fc1 else 1
+    p_skip = prog.isetp_u32_reg(
+        prog.new_pred(f"p_{label}_skip"), CmpOp.GE, v_ktile, v_ktile_limit
+    )
+    prog.bra(f"{label}_done", pred=p_skip)
 
-    # Recompute packed weight, scale and SMEM cursors for this section of the panel.
-    prog.emit(insn_shf_r_u32(13, 1, 3) if pairs == 4 else insn_mov_imm(13, 0))
-    prog.emit(insn_iadd_reg(14, 11, 13))
-    prog.emit(insn_imad_imm(13, 1, pairs, RZ))
-    prog.emit(insn_imad_imm(13, 11, 32, 13))
-    for row in range(2 if fc1 else 1):
-        prog.emit(insn_imad_wide_u32_imm(32 + 4 * row, 13, 1, 24 + 4 * row))
-        prog.emit(insn_imad_wide_u32_imm(34 + 4 * row, 14, 512, 26 + 4 * row))
-    prog.emit(insn_iadd_reg(15, 11, 8, neg_b=True))
-    prog.emit(insn_imad_imm(15, 15, 128, RZ))
-    prog.emit(insn_imad_imm(15, 1, 4 * pairs, 15))
-    prog.emit(insn_lea_ur(15, 15, 4, 0))
-    prog.emit(insn_shf_r_u32(13, 1, 1 if pairs == 4 else 3))
-    prog.emit(insn_lop3_and_imm(13, 13, 3))
-    prog.emit(insn_isetp_u32_imm(3, CmpOp.GE, 13, 2))
-    prog.emit(insn_lop3_and_imm(13, 13, 1))
-    prog.emit(insn_isetp_u32_imm(4, CmpOp.NE, 13, 0))
+    # Recompute packed weight, scale, and SMEM cursors for this section of the panel.
+    v_lane_sf_tile = (
+        prog.shf_r_u32(prog.new_vreg(f"{label}_lsft"), v_lane, 3)
+        if pairs == 4
+        else prog.mov_imm(prog.new_vreg(f"{label}_lsft"), 0)
+    )
+    v_sf_tile = prog.iadd_reg(
+        prog.new_vreg(f"{label}_sfti"), v_ktile, v_lane_sf_tile
+    )
+    v_w_off = prog.imad_imm(prog.new_vreg(f"{label}_woff0"), v_lane, pairs, VRZ)
+    v_w_off = prog.imad_imm(prog.new_vreg(f"{label}_woff1"), v_ktile, 32, v_w_off)
+
+    w_curs: list[VRegBundle] = []
+    sf_curs: list[VRegBundle] = []
+    for row in range(num_rows):
+        v_w_cur = prog.new_bundle(2, align=2, name=f"{label}_wcur_{row}")
+        prog.imad_wide_u32_imm(v_w_cur, v_w_off, 1, w_bases[row])
+        v_sf_cur = prog.new_bundle(2, align=2, name=f"{label}_sfcur_{row}")
+        prog.imad_wide_u32_imm(v_sf_cur, v_sf_tile, 512, sf_bases[row])
+        w_curs.append(v_w_cur)
+        sf_curs.append(v_sf_cur)
+
+    v_smem_cur = prog.iadd_reg(
+        prog.new_vreg(f"{label}_smem0"), v_ktile, v_panel_start, neg_b=True
+    )
+    prog.imad_imm(v_smem_cur, v_smem_cur, 128, VRZ)
+    prog.imad_imm(v_smem_cur, v_lane, 4 * pairs, v_smem_cur)
+    prog.lea_ur(v_smem_cur, v_smem_cur, u_smem, 0)
+
+    v_sb = prog.shf_r_u32(
+        prog.new_vreg(f"{label}_sb0"), v_lane, 1 if pairs == 4 else 3
+    )
+    v_sb = prog.lop3_and_imm(prog.new_vreg(f"{label}_sb1"), v_sb, 3)
+    p_hi_h = prog.isetp_u32_imm(prog.new_pred(f"p_{label}_hih"), CmpOp.GE, v_sb, 2)
+    v_sb_odd = prog.lop3_and_imm(prog.new_vreg(f"{label}_sb2"), v_sb, 1)
+    p_hi_b = prog.isetp_u32_imm(
+        prog.new_pred(f"p_{label}_hib"), CmpOp.NE, v_sb_odd, 0
+    )
 
     prog.label(label)
-    for row in range(2 if fc1 else 1):
-        _emit_grouped_weight_decode(prog, row, pairs)
-    prog.emit(insn_mov_reg(19, 15))
+    row_scales: list[VReg] = []
+    row_weights: list[list[tuple[VReg, VReg]]] = []
+    for row in range(num_rows):
+        v_sc, w_pairs = _emit_grouped_weight_decode_vreg(
+            prog,
+            w_curs[row],
+            sf_curs[row],
+            u_desc,
+            p_hi_h,
+            p_hi_b,
+            pairs=pairs,
+            tag=f"{label}_r{row}",
+        )
+        row_scales.append(v_sc)
+        row_weights.append(w_pairs)
+
+    v_slot_smem = prog.mov_reg(prog.new_vreg(f"{label}_ssmem"), v_smem_cur)
     for slot in range(_MOE_TILE_ROWS):
         if slot:
-            prog.emit(insn_isetp_u32_imm(0, CmpOp.LE, 3, slot))
-            prog.emit(insn_bra(f"{label}_advance", pred=0))
-            prog.emit(insn_iadd_reg(19, 19, 7))
-        prog.emit(
-            insn_lds_reg(20, 19, width=MemWidth.B128 if pairs == 4 else MemWidth.B32)
-        )
-        prog.emit(insn_mov_imm(44, 0))
-        if fc1:
-            prog.emit(insn_mov_imm(45, 0))
-        for pair in range(pairs):
-            prog.emit(insn_prmt_imm(46, 20 + pair, 0x1044, RZ))
-            prog.emit(insn_prmt_imm(47, 20 + pair, 0x3244, RZ))
-            for row in range(2 if fc1 else 1):
-                w, dot = 48 + 8 * row + 2 * pair, 44 + row
-                if pairs == 1:
-                    prog.emit(insn_fmul(dot, 46, w))
-                else:
-                    prog.emit(insn_ffma(dot, 46, w, dot))
-                prog.emit(insn_ffma(dot, 47, w + 1, dot))
-        for row in range(2 if fc1 else 1):
-            acc = 80 + 8 * row + slot
-            prog.emit(insn_ffma(acc, 44 + row, 42 + row, acc))
+            p_sd = prog.isetp_u32_imm(
+                prog.new_pred(f"p_{label}_sd_{slot}"), CmpOp.LE, v_tile_count, slot
+            )
+            prog.bra(f"{label}_advance", pred=p_sd)
+            prog.iadd_reg(v_slot_smem, v_slot_smem, v_smem_slot_stride)
+        if pairs == 4:
+            v_x_vec = prog.new_bundle(4, align=4, name=f"{label}_x4_{slot}")
+            prog.lds_reg(v_x_vec, v_slot_smem, width=MemWidth.B128)
+            x_regs: list[VReg] = list(v_x_vec)
+            v_dots = [
+                prog.mov_imm(prog.new_vreg(f"{label}_dot_{row}_{slot}"), 0)
+                for row in range(num_rows)
+            ]
+            for pair in range(pairs):
+                v_x0 = prog.prmt_imm(
+                    prog.new_vreg(f"{label}_x0_{slot}_{pair}"),
+                    x_regs[pair],
+                    0x1044,
+                    VRZ,
+                )
+                v_x1 = prog.prmt_imm(
+                    prog.new_vreg(f"{label}_x1_{slot}_{pair}"),
+                    x_regs[pair],
+                    0x3244,
+                    VRZ,
+                )
+                for row in range(num_rows):
+                    v_w0, v_w1 = row_weights[row][pair]
+                    prog.ffma(v_dots[row], v_x0, v_w0, v_dots[row])
+                    prog.ffma(v_dots[row], v_x1, v_w1, v_dots[row])
+            for row in range(num_rows):
+                prog.ffma(
+                    v_accs[row][slot], v_dots[row], row_scales[row], v_accs[row][slot]
+                )
+        else:
+            v_x_word = prog.lds_reg(
+                prog.new_vreg(f"{label}_x1_{slot}"), v_slot_smem, width=MemWidth.B32
+            )
+            assert isinstance(v_x_word, VReg)
+            v_x0 = prog.prmt_imm(
+                prog.new_vreg(f"{label}_x0_{slot}"), v_x_word, 0x1044, VRZ
+            )
+            v_x1 = prog.prmt_imm(
+                prog.new_vreg(f"{label}_x1_{slot}"), v_x_word, 0x3244, VRZ
+            )
+            for row in range(num_rows):
+                v_w0, v_w1 = row_weights[row][0]
+                v_dot = prog.fmul(
+                    prog.new_vreg(f"{label}_dot_{row}_{slot}"), v_x0, v_w0
+                )
+                prog.ffma(v_dot, v_x1, v_w1, v_dot)
+                prog.ffma(
+                    v_accs[row][slot], v_dot, row_scales[row], v_accs[row][slot]
+                )
+
     prog.label(f"{label}_advance")
-    for row in range(2 if fc1 else 1):
-        prog.emit(insn_iadd64_imm(32 + 4 * row, 32 + 4 * row, 32 * pairs))
-        prog.emit(insn_iadd64_imm(34 + 4 * row, 34 + 4 * row, 512 * pairs))
-    prog.emit(insn_iadd_imm(15, 15, 128 * pairs))
-    prog.emit(insn_iadd_imm(11, 11, pairs))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 11, 10))
-    prog.emit(insn_bra(label, pred=0))
+    for row in range(num_rows):
+        prog.iadd64_imm(w_curs[row], w_curs[row], 32 * pairs)
+        prog.iadd64_imm(sf_curs[row], sf_curs[row], 512 * pairs)
+    prog.iadd_imm(v_smem_cur, v_smem_cur, 128 * pairs)
+    prog.iadd_imm(v_ktile, v_ktile, pairs)
+    p_cont = prog.isetp_u32_reg(
+        prog.new_pred(f"p_{label}_cont"), CmpOp.LT, v_ktile, v_ktile_limit
+    )
+    prog.bra(label, pred=p_cont)
     prog.label(f"{label}_done")
 
 
 def _build_moe_nvfp4_grouped_cubin(
     *, fc1: bool, activation: str = "gelu_tanh"
 ) -> AssembledCubin:
+    """Assemble grouped SM120 NVFP4 MoE FC1 or FC2 cubin via ``VRegProgram``."""
     act = _normalize_moe_activation(activation)
+    num_rows = 2 if fc1 else 1
     ptrs = ["p_in", "p_out", "p_tiles", "p_num_tiles", "p_w", "p_sf"]
     if fc1:
         ptrs += ["p_alpha", "p_gscale"]
-    prog = SasserProgram(
+    prog = VRegProgram(
         name=f"sass_moe_nvfp4_grouped_fc1_{_ACT_KERNEL_SUFFIX[act]}"
         if fc1
         else "sass_moe_nvfp4_grouped_fc2",
@@ -1333,133 +1266,281 @@ def _build_moe_nvfp4_grouped_cubin(
         ],
         required_block_dim=(MOE_SASS_THREADS_PER_CTA, 1, 1),
     )
-    # R0..7: thread, lane, output row, tile count, expert, input/output dim, divisor.
-    # R8..15: panel bounds and dot cursors. R24..39: weight/scale bases and cursors.
-    # R64..79: slots and input rows; R80..95: per-slot FP32 accumulators.
-    prog.emit(insn_ldcu(6, SM120_DESC_CBANK_OFFSET, width=MemWidth.B64))
-    prog.emit(insn_s2r(16, SpecialReg.CTAID_Y))
-    prog.emit(insn_ldc(40, prog.cbank_off("p_num_tiles"), width=MemWidth.B64))
-    prog.emit(insn_ldg_e(17, 40, 6, width=MemWidth.B32))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 16, 17))
-    prog.emit(insn_exit(pred=0))
 
-    prog.emit(insn_ldc(40, prog.cbank_off("p_tiles"), width=MemWidth.B64))
-    prog.emit(insn_imad_wide_u32_imm(40, 16, 4 * _MOE_TILE_WORDS, 40))
-    prog.emit(insn_ldg_e(4, 40, 6, width=MemWidth.B32))
-    prog.emit(insn_ldg_e(3, 40, 6, width=MemWidth.B32, offset=4))
-    prog.emit(insn_ldc(7, prog.cbank_off("slot_div_magic")))
-    prog.emit(insn_isetp_u32_imm(1, CmpOp.EQ, 7, 0))
+    u_desc = prog.ensure_global_desc()
+    v_tile_id = prog.s2r(prog.new_vreg("tile_id"), SpecialReg.CTAID_Y)
+    p_num_tiles = prog.ldc_param("p_num_tiles", width=MemWidth.B64)
+    assert isinstance(p_num_tiles, VRegBundle)
+    v_num_tiles = prog.ldg_e(
+        prog.new_vreg("num_tiles"), p_num_tiles, u_desc, width=MemWidth.B32
+    )
+    assert isinstance(v_num_tiles, VReg)
+    p_oob_tile = prog.isetp_u32_reg(
+        prog.new_pred("p_oob_tile"), CmpOp.GE, v_tile_id, v_num_tiles
+    )
+    prog.exit(pred=p_oob_tile)
+
+    p_tiles = prog.ldc_param("p_tiles", width=MemWidth.B64)
+    assert isinstance(p_tiles, VRegBundle)
+    v_tile_ptr = prog.new_bundle(2, align=2, name="tile_ptr")
+    prog.imad_wide_u32_imm(v_tile_ptr, v_tile_id, 4 * _MOE_TILE_WORDS, p_tiles)
+    v_expert = prog.ldg_e(
+        prog.new_vreg("expert"), v_tile_ptr, u_desc, width=MemWidth.B32
+    )
+    v_tile_count = prog.ldg_e(
+        prog.new_vreg("tile_count"), v_tile_ptr, u_desc, width=MemWidth.B32, offset=4
+    )
+    v_div_magic = prog.ldc_param("slot_div_magic")
+    assert (
+        isinstance(v_expert, VReg)
+        and isinstance(v_tile_count, VReg)
+        and isinstance(v_div_magic, VReg)
+    )
+    p_div_zero = prog.isetp_u32_imm(
+        prog.new_pred("p_div_zero"), CmpOp.EQ, v_div_magic, 0
+    )
+
+    # Pre-initialize per-slot metadata & accumulators so every path strictly dominates uses.
+    v_slots = [
+        prog.mov_imm(prog.new_vreg(f"slot_{s}"), 0) for s in range(_MOE_TILE_ROWS)
+    ]
+    v_in_rows = (
+        [prog.mov_imm(prog.new_vreg(f"in_row_{s}"), 0) for s in range(_MOE_TILE_ROWS)]
+        if fc1
+        else v_slots
+    )
+    v_accs: list[list[VReg]] = [
+        [
+            prog.mov_imm(prog.new_vreg(f"acc_r{r}_s{s}"), 0)
+            for s in range(_MOE_TILE_ROWS)
+        ]
+        for r in range(num_rows)
+    ]
     for slot in range(_MOE_TILE_ROWS):
-        prog.emit(insn_isetp_u32_imm(0, CmpOp.LE, 3, slot))
-        prog.emit(insn_bra("slots_loaded", pred=0))
-        prog.emit(insn_ldg_e(64 + slot, 40, 6, width=MemWidth.B32, offset=8 + 4 * slot))
+        p_s_done = prog.isetp_u32_imm(
+            prog.new_pred(f"p_slot_done_{slot}"), CmpOp.LE, v_tile_count, slot
+        )
+        prog.bra("slots_loaded", pred=p_s_done)
+        prog.ldg_e(
+            v_slots[slot],
+            v_tile_ptr,
+            u_desc,
+            width=MemWidth.B32,
+            offset=8 + 4 * slot,
+        )
         if fc1:
-            prog.emit(insn_imad_wide_u32_reg(16, 64 + slot, 7, pred=1, neg=True))
-            prog.emit(insn_mov_reg(72 + slot, 17, pred=1, neg=True))
-        prog.emit(insn_mov_reg(72 + slot, 64 + slot, pred=1 if fc1 else PT))
-        prog.emit(insn_mov_imm(80 + slot, 0))
-        if fc1:
-            prog.emit(insn_mov_imm(88 + slot, 0))
+            v_prod = prog.new_bundle(2, align=2, name=f"slot_prod_{slot}")
+            prog.imad_wide_u32_reg(v_prod, v_slots[slot], v_div_magic, VRZ)
+            prog.mov_reg(v_in_rows[slot], v_prod[1])
+            prog.mov_reg(v_in_rows[slot], v_slots[slot], pred=p_div_zero)
     prog.label("slots_loaded")
 
-    _emit_smem_base(prog)
-    prog.emit(insn_s2r(0, SpecialReg.TID_X))
-    prog.emit(insn_lop3_and_imm(1, 0, 31))
-    prog.emit(insn_s2r(16, SpecialReg.CTAID_X))
-    prog.emit(insn_shf_r_u32(2, 0, 5))
-    prog.emit(insn_imad_imm(2, 16, MOE_SASS_WARPS_PER_CTA, 2))
-    prog.emit(insn_ldc(5, prog.cbank_off("in_dim")))
-    prog.emit(insn_ldc(6, prog.cbank_off("out_dim")))
+    u_smem = prog.ensure_smem_base()
+    v_tid = prog.s2r(prog.new_vreg("tid"), SpecialReg.TID_X)
+    v_lane = prog.lop3_and_imm(prog.new_vreg("lane"), v_tid, 31)
+    v_ctax = prog.s2r(prog.new_vreg("ctax"), SpecialReg.CTAID_X)
+    v_warp = prog.shf_r_u32(prog.new_vreg("warp"), v_tid, 5)
+    v_out_row = prog.imad_imm(
+        prog.new_vreg("out_row"), v_ctax, MOE_SASS_WARPS_PER_CTA, v_warp
+    )
+    v_in_dim = prog.ldc_param("in_dim")
+    v_out_dim = prog.ldc_param("out_dim")
+    assert isinstance(v_in_dim, VReg) and isinstance(v_out_dim, VReg)
 
     # Each warp owns a row, and supported dimensions have whole CTAs of rows.
-    prog.emit(insn_shf_r_u32(16, 5, 1))
-    prog.emit(insn_shf_r_u32(17, 5, 6))
-    prog.emit(insn_imad_imm(18, 6, 2 if fc1 else 1, RZ))
-    prog.emit(insn_ldc(40, prog.cbank_off("p_w"), width=MemWidth.B64))
-    prog.emit(insn_ldc(32, prog.cbank_off("p_sf"), width=MemWidth.B64))
-    prog.emit(insn_ldc(19, prog.cbank_off("sf_expert_stride")))
-    prog.emit(insn_imad_wide_u32_reg(32, 4, 19, 32))
-    for row in range(2 if fc1 else 1):
-        prog.emit(insn_iadd_reg(19, 2, 6 if row else RZ))
-        prog.emit(insn_imad_reg(20, 4, 18, 19))
-        prog.emit(insn_imad_wide_u32_reg(24 + 4 * row, 20, 16, 40))
-        _emit_cutlass_sf_row_offset(prog, 19, 17, 20, 21)
-        prog.emit(insn_imad_wide_u32_imm(26 + 4 * row, 20, 1, 32))
+    v_w_row_bytes = prog.shf_r_u32(prog.new_vreg("w_row_bytes"), v_in_dim, 1)
+    v_num_ktiles = prog.shf_r_u32(prog.new_vreg("num_ktiles"), v_in_dim, 6)
+    v_expert_rows = prog.imad_imm(
+        prog.new_vreg("expert_rows"), v_out_dim, num_rows, VRZ
+    )
+    p_w = prog.ldc_param("p_w", width=MemWidth.B64)
+    p_sf = prog.ldc_param("p_sf", width=MemWidth.B64)
+    v_sf_stride = prog.ldc_param("sf_expert_stride")
+    assert (
+        isinstance(p_w, VRegBundle)
+        and isinstance(p_sf, VRegBundle)
+        and isinstance(v_sf_stride, VReg)
+    )
+    v_sf_exp_base = prog.new_bundle(2, align=2, name="sf_exp_base")
+    prog.imad_wide_u32_reg(v_sf_exp_base, v_expert, v_sf_stride, p_sf)
 
-    prog.emit(insn_mov_imm(7, _MOE_PANEL_K))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 5, 7))
-    prog.emit(insn_mov_reg(7, 5, pred=0))
-    prog.emit(insn_imad_imm(7, 7, 2, RZ))
-    prog.emit(insn_mov_imm(8, 0))
+    w_bases: list[VRegBundle] = []
+    sf_bases: list[VRegBundle] = []
+    for row in range(num_rows):
+        v_row_in_exp = prog.iadd_reg(
+            prog.new_vreg(f"row_exp_{row}"), v_out_row, v_out_dim if row else VRZ
+        )
+        v_global_row = prog.imad_reg(
+            prog.new_vreg(f"global_row_{row}"), v_expert, v_expert_rows, v_row_in_exp
+        )
+        v_w_base = prog.new_bundle(2, align=2, name=f"w_base_{row}")
+        prog.imad_wide_u32_reg(v_w_base, v_global_row, v_w_row_bytes, p_w)
+        v_sf_off = _emit_cutlass_sf_row_offset_vreg(
+            prog, v_row_in_exp, v_num_ktiles, f"grp_r{row}"
+        )
+        v_sf_base = prog.new_bundle(2, align=2, name=f"sf_base_{row}")
+        prog.imad_wide_u32_imm(v_sf_base, v_sf_off, 1, v_sf_exp_base)
+        w_bases.append(v_w_base)
+        sf_bases.append(v_sf_base)
+
+    v_panel_k = prog.mov_imm(prog.new_vreg("panel_k"), _MOE_PANEL_K)
+    p_in_lt = prog.isetp_u32_reg(
+        prog.new_pred("p_in_lt"), CmpOp.LT, v_in_dim, v_panel_k
+    )
+    prog.mov_reg(v_panel_k, v_in_dim, pred=p_in_lt)
+    v_smem_slot_stride = prog.imad_imm(
+        prog.new_vreg("smem_slot_stride"), v_panel_k, 2, VRZ
+    )
+    v_panel_start = prog.mov_imm(prog.new_vreg("panel_start"), 0)
+
     prog.label("panel")
-    prog.emit(insn_iadd_imm(12, 8, _MOE_PANEL_K // 64))
-    prog.emit(insn_shf_r_u32(17, 5, 6))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GT, 12, 17))
-    prog.emit(insn_mov_reg(12, 17, pred=0))
-    prog.emit(insn_iadd_reg(19, 12, 8, neg_b=True))
-    prog.emit(insn_imad_imm(19, 19, 128, RZ))
-    prog.emit(insn_imad_imm(16, 0, 16, RZ))
-    prog.emit(insn_ldc(32, prog.cbank_off("p_in"), width=MemWidth.B64))
-    prog.emit(insn_imad_imm(17, 5, 2, RZ))
-    prog.emit(insn_imad_imm(18, 8, 128, 16))
-    prog.emit(insn_lea_ur(16, 16, 4, 0))
+    v_panel_end = prog.iadd_imm(
+        prog.new_vreg("panel_end"), v_panel_start, _MOE_PANEL_K // 64
+    )
+    p_clamp = prog.isetp_u32_reg(
+        prog.new_pred("p_clamp"), CmpOp.GT, v_panel_end, v_num_ktiles
+    )
+    prog.mov_reg(v_panel_end, v_num_ktiles, pred=p_clamp)
 
-    prog.emit(insn_bssy("panel_copy_reconv"))
-    prog.emit(insn_imad_imm(20, 0, 16, RZ))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 20, 19))
-    prog.emit(insn_bra("panel_copy_done", pred=0))
+    v_panel_ktiles = prog.iadd_reg(
+        prog.new_vreg("panel_ktiles"), v_panel_end, v_panel_start, neg_b=True
+    )
+    v_panel_bytes = prog.imad_imm(
+        prog.new_vreg("panel_bytes"), v_panel_ktiles, 128, VRZ
+    )
+    v_tid_off = prog.imad_imm(prog.new_vreg("tid_off"), v_tid, 16, VRZ)
+    p_in = prog.ldc_param("p_in", width=MemWidth.B64)
+    assert isinstance(p_in, VRegBundle)
+    v_in_row_bytes = prog.imad_imm(prog.new_vreg("in_row_bytes"), v_in_dim, 2, VRZ)
+    v_in_col_off = prog.imad_imm(
+        prog.new_vreg("in_col_off"), v_panel_start, 128, v_tid_off
+    )
+    v_smem_dst = prog.lea_ur(prog.new_vreg("smem_dst"), v_tid_off, u_smem, 0)
+
+    prog.bssy("panel_copy_reconv")
+    p_cp_skip = prog.isetp_u32_reg(
+        prog.new_pred("p_cp_skip"), CmpOp.GE, v_tid_off, v_panel_bytes
+    )
+    prog.bra("panel_copy_done", pred=p_cp_skip)
     for slot in range(_MOE_TILE_ROWS):
-        prog.emit(insn_isetp_u32_imm(0, CmpOp.LE, 3, slot))
-        prog.emit(insn_bra("panel_copy_done", pred=0))
-        prog.emit(insn_imad_wide_u32_reg(40, 72 + slot, 17, 32))
-        prog.emit(insn_imad_wide_u32_imm(40, 18, 1, 40))
-        prog.emit(insn_ldg_e(20, 40, 6, width=MemWidth.B128))
-        prog.emit(insn_sts_reg(16, 20, width=MemWidth.B128))
+        p_cp_slot = prog.isetp_u32_imm(
+            prog.new_pred(f"p_cp_slot_{slot}"), CmpOp.LE, v_tile_count, slot
+        )
+        prog.bra("panel_copy_done", pred=p_cp_slot)
+        v_in_addr = prog.new_bundle(2, align=2, name=f"cp_in_addr_{slot}")
+        prog.imad_wide_u32_reg(v_in_addr, v_in_rows[slot], v_in_row_bytes, p_in)
+        prog.imad_wide_u32_imm(v_in_addr, v_in_col_off, 1, v_in_addr)
+        v_ld4 = prog.new_bundle(4, align=4, name=f"cp_ld4_{slot}")
+        prog.ldg_e(v_ld4, v_in_addr, u_desc, width=MemWidth.B128)
+        prog.sts_reg(v_smem_dst, v_ld4, width=MemWidth.B128)
         if slot + 1 < _MOE_TILE_ROWS:
-            prog.emit(insn_iadd_reg(16, 16, 7))
+            prog.iadd_reg(v_smem_dst, v_smem_dst, v_smem_slot_stride)
     prog.label("panel_copy_done")
-    prog.emit(insn_bsync())
+    prog.bsync()
     prog.label("panel_copy_reconv")
-    prog.emit(insn_bar_sync(0))
+    prog.bar_sync(0)
 
-    prog.emit(insn_mov_reg(11, 8))
-    prog.emit(insn_lop3_and_imm(10, 12, 0xFFFFFFFC))
-    _emit_grouped_panel_dot(prog, fc1=fc1, pairs=4)
-    prog.emit(insn_mov_reg(10, 12))
-    _emit_grouped_panel_dot(prog, fc1=fc1, pairs=1)
-    prog.emit(insn_shf_r_u32(17, 5, 6))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 12, 17))
-    prog.emit(insn_bra("epilogue", pred=0))
-    prog.emit(insn_bar_sync(0))
-    prog.emit(insn_mov_reg(8, 12))
-    prog.emit(insn_bra("panel"))
+    v_ktile = prog.mov_reg(prog.new_vreg("ktile"), v_panel_start)
+    v_ktile_limit = prog.lop3_and_imm(
+        prog.new_vreg("ktile_limit"), v_panel_end, 0xFFFFFFFC
+    )
+    _emit_grouped_panel_dot_vreg(
+        prog,
+        fc1=fc1,
+        pairs=4,
+        u_desc=u_desc,
+        u_smem=u_smem,
+        v_lane=v_lane,
+        v_tile_count=v_tile_count,
+        v_smem_slot_stride=v_smem_slot_stride,
+        v_panel_start=v_panel_start,
+        v_ktile=v_ktile,
+        v_ktile_limit=v_ktile_limit,
+        w_bases=w_bases,
+        sf_bases=sf_bases,
+        v_accs=v_accs,
+    )
+    prog.mov_reg(v_ktile_limit, v_panel_end)
+    _emit_grouped_panel_dot_vreg(
+        prog,
+        fc1=fc1,
+        pairs=1,
+        u_desc=u_desc,
+        u_smem=u_smem,
+        v_lane=v_lane,
+        v_tile_count=v_tile_count,
+        v_smem_slot_stride=v_smem_slot_stride,
+        v_panel_start=v_panel_start,
+        v_ktile=v_ktile,
+        v_ktile_limit=v_ktile_limit,
+        w_bases=w_bases,
+        sf_bases=sf_bases,
+        v_accs=v_accs,
+    )
+    p_all_done = prog.isetp_u32_reg(
+        prog.new_pred("p_all_done"), CmpOp.GE, v_panel_end, v_num_ktiles
+    )
+    prog.bra("epilogue", pred=p_all_done)
+    prog.bar_sync(0)
+    prog.mov_reg(v_panel_start, v_panel_end)
+    prog.bra("panel")
 
     prog.label("epilogue")
-    prog.emit(insn_ldc(32, prog.cbank_off("p_out"), width=MemWidth.B64))
+    p_out = prog.ldc_param("p_out", width=MemWidth.B64)
+    assert isinstance(p_out, VRegBundle)
+    v_eff_scale: VReg | None = None
     if fc1:
-        for ptr, reg in (("p_alpha", 18), ("p_gscale", 19)):
-            prog.emit(insn_ldc(40, prog.cbank_off(ptr), width=MemWidth.B64))
-            prog.emit(insn_imad_wide_u32_imm(40, 4, 4, 40))
-            prog.emit(insn_ldg_e(reg, 40, 6, width=MemWidth.B32))
-        prog.emit(insn_fmul(19, 18, 19))
-    prog.emit(insn_isetp_u32_imm(1, CmpOp.EQ, 1, 0))
-    for slot in range(_MOE_TILE_ROWS):
-        prog.emit(insn_isetp_u32_imm(0, CmpOp.LE, 3, slot))
-        prog.emit(insn_exit(pred=0))
-        up, gate = 80 + slot, 88 + slot
-        _emit_warp_reduce_sum(prog, up, 45)
-        if fc1:
-            _emit_warp_reduce_sum(prog, gate, 45)
-            prog.emit(insn_fmul(up, up, 19))
-            prog.emit(insn_fmul(gate, gate, 19))
-            _emit_gated_activation(prog, gate, up, 45, 46, act)
-            prog.emit(insn_f2fp_bf16_pack(up, RZ, 45))
-        prog.emit(insn_imad_reg(16, 64 + slot, 6, 2))
-        prog.emit(insn_imad_wide_u32_imm(40, 16, 2 if fc1 else 4, 32))
-        prog.emit(
-            insn_stg_e(40, up, 6, width=MemWidth.U16 if fc1 else MemWidth.B32, pred=1)
+        p_alpha = prog.ldc_param("p_alpha", width=MemWidth.B64)
+        p_gscale = prog.ldc_param("p_gscale", width=MemWidth.B64)
+        assert isinstance(p_alpha, VRegBundle) and isinstance(p_gscale, VRegBundle)
+        v_alpha_addr = prog.new_bundle(2, align=2, name="alpha_addr")
+        v_gs_addr = prog.new_bundle(2, align=2, name="gs_addr")
+        prog.imad_wide_u32_imm(v_alpha_addr, v_expert, 4, p_alpha)
+        prog.imad_wide_u32_imm(v_gs_addr, v_expert, 4, p_gscale)
+        v_alpha = prog.ldg_e(
+            prog.new_vreg("alpha"), v_alpha_addr, u_desc, width=MemWidth.B32
         )
-    prog.emit(insn_exit())
+        v_gscale = prog.ldg_e(
+            prog.new_vreg("gscale"), v_gs_addr, u_desc, width=MemWidth.B32
+        )
+        assert isinstance(v_alpha, VReg) and isinstance(v_gscale, VReg)
+        v_eff_scale = prog.fmul(prog.new_vreg("eff_scale"), v_alpha, v_gscale)
+
+    p_lane0 = prog.isetp_u32_imm(prog.new_pred("p_lane0"), CmpOp.EQ, v_lane, 0)
+    for slot in range(_MOE_TILE_ROWS):
+        p_ep_done = prog.isetp_u32_imm(
+            prog.new_pred(f"p_ep_done_{slot}"), CmpOp.LE, v_tile_count, slot
+        )
+        prog.exit(pred=p_ep_done)
+        v_up = stage_warp_reduce_sum(prog, v_accs[0][slot])
+        if fc1:
+            assert v_eff_scale is not None
+            v_gate = stage_warp_reduce_sum(prog, v_accs[1][slot])
+            v_up_s = prog.fmul(prog.new_vreg(f"up_s_{slot}"), v_up, v_eff_scale)
+            v_gate_s = prog.fmul(
+                prog.new_vreg(f"gate_s_{slot}"), v_gate, v_eff_scale
+            )
+            v_act_out = _emit_gated_activation_vreg(
+                prog, v_gate_s, v_up_s, act, f"grp_s{slot}"
+            )
+            v_store_val = prog.f2fp_bf16_pack(
+                prog.new_vreg(f"bf16_{slot}"), VRZ, v_act_out
+            )
+        else:
+            v_store_val = v_up
+        v_out_idx = prog.imad_reg(
+            prog.new_vreg(f"out_idx_{slot}"), v_slots[slot], v_out_dim, v_out_row
+        )
+        v_out_addr = prog.new_bundle(2, align=2, name=f"out_addr_{slot}")
+        prog.imad_wide_u32_imm(v_out_addr, v_out_idx, 2 if fc1 else 4, p_out)
+        prog.stg_e(
+            v_out_addr,
+            v_store_val,
+            u_desc,
+            width=MemWidth.U16 if fc1 else MemWidth.B32,
+            pred=p_lane0,
+        )
+    prog.exit()
     return prog.assemble()
 
 

@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "sm120_tile_abi.h"
+#include "sm120_monoid_common.cuh"
 
 namespace {
 
@@ -173,67 +174,20 @@ __device__ __forceinline__ void copy_dual_u8_grid_strided(
     }
 }
 
-__device__ __forceinline__ void copy_smem_to_global_burst(
+__device__ __forceinline__ void copy_aligned_burst(
     uint8_t* __restrict__ dst,
-    const uint8_t* __restrict__ smem,
-    int64_t nbytes) {
-    // smem is alignas(16).
-    const int64_t tid = static_cast<int64_t>(threadIdx.x);
-    const int64_t stride = static_cast<int64_t>(blockDim.x);
-    if ((reinterpret_cast<std::uintptr_t>(dst) & 15ULL) == 0ULL) {
-        const int64_t nvec = nbytes >> 4;
-        const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(smem);
-        uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
-        for (int64_t i = tid; i < nvec; i += stride) {
-            d4[i] = s4[i];
-        }
-        int64_t tail = nvec << 4;
-        if (tail < nbytes) {
-            const int64_t nwords = (nbytes - tail) >> 2;
-            const uint32_t* __restrict__ s32 =
-                reinterpret_cast<const uint32_t*>(smem + tail);
-            uint32_t* __restrict__ d32 =
-                reinterpret_cast<uint32_t*>(dst + tail);
-            for (int64_t i = tid; i < nwords; i += stride) {
-                d32[i] = s32[i];
-            }
-            tail += nwords << 2;
-            for (int64_t i = tail + tid; i < nbytes; i += stride) {
-                dst[i] = smem[i];
-            }
-        }
-        return;
-    }
-    if ((reinterpret_cast<std::uintptr_t>(dst) & 3ULL) == 0ULL) {
-        const int64_t nwords = nbytes >> 2;
-        const uint32_t* __restrict__ s32 =
-            reinterpret_cast<const uint32_t*>(smem);
-        uint32_t* __restrict__ d32 = reinterpret_cast<uint32_t*>(dst);
-        for (int64_t i = tid; i < nwords; i += stride) {
-            d32[i] = s32[i];
-        }
-        const int64_t tail = nwords << 2;
-        for (int64_t i = tail + tid; i < nbytes; i += stride) {
-            dst[i] = smem[i];
-        }
-        return;
-    }
-    for (int64_t i = tid; i < nbytes; i += stride) {
-        dst[i] = smem[i];
-    }
-}
-
-__device__ __forceinline__ void copy_global_to_smem_burst(
-    uint8_t* __restrict__ smem,
     const uint8_t* __restrict__ src,
     int64_t nbytes) {
-    // smem is alignas(16).
+    // One side is alignas(16) SMEM, so align_mask tests the global side's alignment.
     const int64_t tid = static_cast<int64_t>(threadIdx.x);
     const int64_t stride = static_cast<int64_t>(blockDim.x);
-    if ((reinterpret_cast<std::uintptr_t>(src) & 15ULL) == 0ULL) {
+    const std::uintptr_t align_mask =
+        reinterpret_cast<std::uintptr_t>(dst) |
+        reinterpret_cast<std::uintptr_t>(src);
+    if ((align_mask & 15ULL) == 0ULL) {
         const int64_t nvec = nbytes >> 4;
         const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(src);
-        uint4* __restrict__ d4 = reinterpret_cast<uint4*>(smem);
+        uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
         for (int64_t i = tid; i < nvec; i += stride) {
             d4[i] = s4[i];
         }
@@ -243,33 +197,32 @@ __device__ __forceinline__ void copy_global_to_smem_burst(
             const uint32_t* __restrict__ s32 =
                 reinterpret_cast<const uint32_t*>(src + tail);
             uint32_t* __restrict__ d32 =
-                reinterpret_cast<uint32_t*>(smem + tail);
+                reinterpret_cast<uint32_t*>(dst + tail);
             for (int64_t i = tid; i < nwords; i += stride) {
                 d32[i] = s32[i];
             }
             tail += nwords << 2;
             for (int64_t i = tail + tid; i < nbytes; i += stride) {
-                smem[i] = src[i];
+                dst[i] = src[i];
             }
         }
         return;
     }
-    if ((reinterpret_cast<std::uintptr_t>(src) & 3ULL) == 0ULL) {
+    if ((align_mask & 3ULL) == 0ULL) {
         const int64_t nwords = nbytes >> 2;
-        const uint32_t* __restrict__ s32 =
-            reinterpret_cast<const uint32_t*>(src);
-        uint32_t* __restrict__ d32 = reinterpret_cast<uint32_t*>(smem);
+        const uint32_t* __restrict__ s32 = reinterpret_cast<const uint32_t*>(src);
+        uint32_t* __restrict__ d32 = reinterpret_cast<uint32_t*>(dst);
         for (int64_t i = tid; i < nwords; i += stride) {
             d32[i] = s32[i];
         }
         const int64_t tail = nwords << 2;
         for (int64_t i = tail + tid; i < nbytes; i += stride) {
-            smem[i] = src[i];
+            dst[i] = src[i];
         }
         return;
     }
     for (int64_t i = tid; i < nbytes; i += stride) {
-        smem[i] = src[i];
+        dst[i] = src[i];
     }
 }
 
@@ -371,35 +324,6 @@ __host__ __forceinline__ int choose_warp_grid(int64_t total_warps) {
     return static_cast<int>(blocks);
 }
 
-__device__ __forceinline__ void fwht64_warp_pair(
-    float& a, float& b, unsigned int lane) {
-    const float s = a + b;
-    const float d = a - b;
-    a = s;
-    b = d;
-#pragma unroll
-    for (unsigned int mask = 1U; mask <= 16U; mask <<= 1U) {
-        const float oa =
-            __shfl_xor_sync(0xFFFFFFFFU, a, static_cast<int>(mask));
-        const float ob =
-            __shfl_xor_sync(0xFFFFFFFFU, b, static_cast<int>(mask));
-        const bool hi = (lane & mask) != 0U;
-        a = hi ? (oa - a) : (a + oa);
-        b = hi ? (ob - b) : (b + ob);
-    }
-    a *= 0.125f;
-    b *= 0.125f;
-}
-
-__device__ __forceinline__ float warp_reduce_max(float v) {
-#pragma unroll
-    for (int mask = 16; mask >= 1; mask >>= 1) {
-        const float other = __shfl_xor_sync(0xFFFFFFFFU, v, mask);
-        v = fmaxf(v, other);
-    }
-    return v;
-}
-
 __device__ __forceinline__ uint16_t half_to_u16(__half h) {
     return static_cast<uint16_t>(__half_as_ushort(h));
 }
@@ -496,7 +420,7 @@ __device__ __forceinline__ void decode_had8_warp_block(
     a = static_cast<float>(qa) * scale_f;
     b = static_cast<float>(qb) * scale_f;
     if (!skip_fwht) {
-        fwht64_warp_pair(a, b, lane);
+        sm120_fwht64_warp_pair(a, b, lane);
     }
 }
 
@@ -550,16 +474,16 @@ __device__ __forceinline__ void decode_had6_pk_warp_block(
     b = static_cast<float>(static_cast<int32_t>((u12 >> 6U) & 63U) - 31) *
         scale_f;
     if (!skip_fwht) {
-        fwht64_warp_pair(a, b, lane);
+        sm120_fwht64_warp_pair(a, b, lane);
     }
 }
 
 // ============================================================================
 // Orthogonal Composable Tile-Transport Primitives:
 //   Fold(MonoidOp, Decode(WireCodec, IndexMap(Transport(VC, Encode(WireCodec, IndexMap(src))))))
-// Canonical enums & POD descriptors (Sm120TileWireCodec, Sm120TileIndexMode,
-// Sm120TileMonoidOp, Sm120TileFlags, Sm120TilePublishDesc, Sm120TileAwaitFoldDesc)
-// are defined solely in "sm120_tile_abi.h" (generated from abi_schema.py).
+// Canonical enums & POD descriptors are in "sm120_tile_abi.h"; monoid combiners
+// (online-softmax, online-LSE, Chan Welford, C2 affine-scan, FWHT-64) are in
+// "sm120_monoid_common.cuh".
 //
 // Aux buffer FP32 layouts (lockstep with Metal 4 rdma/mesh-tile-transfer.h):
 //   - C1_ONLINE_SOFTMAX: aux[row]                 (1 float/row: LSE in log2 or ln via FLAG_LSE_BASE_E)
@@ -573,126 +497,27 @@ __device__ __forceinline__ void decode_had6_pk_warp_block(
 //       * FLAG_C2_LOCAL_LEFT != 0: local (+) peer = (a_l * a_p, a_l * b_p + b_l)
 // ============================================================================
 
-__device__ __forceinline__ bool is_finite_f32(float x) {
-    return (__float_as_uint(x) & 0x7F800000U) != 0x7F800000U;
-}
-
-__device__ __forceinline__ float neg_inf_f32() {
-    return __uint_as_float(0xFF800000U);
-}
-
-__device__ __forceinline__ void cp_softmax_compute_weights(
-    float raw_a,
-    float raw_b,
-    int32_t is_lse_base_on_e,
-    float& wa_norm,
-    float& wb_norm,
-    float& merged_lse) {
-    constexpr float kLn2 = 0.69314718055994530942f;
-    constexpr float kLog2E = 1.44269504088896340736f;
-
-    const bool valid_a = is_finite_f32(raw_a);
-    const bool valid_b = is_finite_f32(raw_b);
-    if (!valid_a && !valid_b) {
-        wa_norm = 0.0f;
-        wb_norm = 0.0f;
-        merged_lse = neg_inf_f32();
-        return;
+__device__ __forceinline__ void pack_had6_u12_warp(
+    uint32_t* words, uint32_t u12, unsigned int lane) {
+    const unsigned int g = lane >> 3U;
+    const unsigned int sub = lane & 7U;
+    const int b0 = static_cast<int>(g << 3U);
+    const uint32_t v0 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 0);
+    const uint32_t v1 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 1);
+    const uint32_t v2 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 2);
+    const uint32_t v3 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 3);
+    const uint32_t v4 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 4);
+    const uint32_t v5 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 5);
+    const uint32_t v6 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 6);
+    const uint32_t v7 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 7);
+    if (sub == 0U) {
+        words[g * 3U + 0U] = v0 | (v1 << 12U) | ((v2 & 0xFFU) << 24U);
+    } else if (sub == 1U) {
+        words[g * 3U + 1U] =
+            (v2 >> 8U) | (v3 << 4U) | (v4 << 16U) | ((v5 & 0xFU) << 28U);
+    } else if (sub == 2U) {
+        words[g * 3U + 2U] = (v5 >> 4U) | (v6 << 8U) | (v7 << 20U);
     }
-    if (valid_a && !valid_b) {
-        wa_norm = 1.0f;
-        wb_norm = 0.0f;
-        merged_lse = raw_a;
-        return;
-    }
-    if (!valid_a && valid_b) {
-        wa_norm = 0.0f;
-        wb_norm = 1.0f;
-        merged_lse = raw_b;
-        return;
-    }
-    const float la = (is_lse_base_on_e != 0) ? raw_a : (raw_a * kLn2);
-    const float lb = (is_lse_base_on_e != 0) ? raw_b : (raw_b * kLn2);
-    const float m = fmaxf(la, lb);
-    const float wa = expf(la - m);
-    const float wb = expf(lb - m);
-    const float denom = wa + wb;
-    if (denom > 0.0f) {
-        const float inv_d = 1.0f / denom;
-        wa_norm = wa * inv_d;
-        wb_norm = wb * inv_d;
-        const float lse_e = m + logf(denom);
-        merged_lse = (is_lse_base_on_e != 0) ? lse_e : (lse_e * kLog2E);
-    } else {
-        wa_norm = 0.0f;
-        wb_norm = 0.0f;
-        merged_lse = neg_inf_f32();
-    }
-}
-
-__device__ __forceinline__ void online_lse_combine(
-    float raw_a,
-    float raw_b,
-    int32_t is_lse_base_on_e,
-    float& merged_lse,
-    bool& pick_peer) {
-    constexpr float kLn2 = 0.69314718055994530942f;
-    constexpr float kLog2E = 1.44269504088896340736f;
-
-    const bool valid_a = is_finite_f32(raw_a);
-    const bool valid_b = is_finite_f32(raw_b);
-    if (!valid_a && !valid_b) {
-        merged_lse = neg_inf_f32();
-        pick_peer = false;
-        return;
-    }
-    if (valid_a && !valid_b) {
-        merged_lse = raw_a;
-        pick_peer = false;
-        return;
-    }
-    if (!valid_a && valid_b) {
-        merged_lse = raw_b;
-        pick_peer = true;
-        return;
-    }
-    const float la = (is_lse_base_on_e != 0) ? raw_a : (raw_a * kLn2);
-    const float lb = (is_lse_base_on_e != 0) ? raw_b : (raw_b * kLn2);
-    const float m = fmaxf(la, lb);
-    const float diff = fabsf(la - lb);
-    const float lse_e = m + log1pf(expf(-diff));
-    merged_lse = (is_lse_base_on_e != 0) ? lse_e : (lse_e * kLog2E);
-    pick_peer = (lb > la);
-}
-
-__device__ __forceinline__ void welford_chan_combine(
-    float na, float ma, float m2a,
-    float nb, float mb, float m2b,
-    float& n_out, float& m_out, float& m2_out,
-    float& wa_out, float& wb_out) {
-    const float n = na + nb;
-    if (n <= 0.0f) {
-        n_out = 0.0f; m_out = 0.0f; m2_out = 0.0f;
-        wa_out = 0.0f; wb_out = 0.0f;
-        return;
-    }
-    if (na <= 0.0f) {
-        n_out = nb; m_out = mb; m2_out = m2b;
-        wa_out = 0.0f; wb_out = 1.0f;
-        return;
-    }
-    if (nb <= 0.0f) {
-        n_out = na; m_out = ma; m2_out = m2a;
-        wa_out = 1.0f; wb_out = 0.0f;
-        return;
-    }
-    const float inv_n = 1.0f / n;
-    const float delta = mb - ma;
-    n_out = n;
-    m_out = ma + delta * (nb * inv_n);
-    m2_out = m2a + m2b + (delta * delta) * ((na * inv_n) * nb);
-    wa_out = na * inv_n;
-    wb_out = nb * inv_n;
 }
 
 __device__ __forceinline__ void encode_had8_warp_block(
@@ -705,10 +530,10 @@ __device__ __forceinline__ void encode_had8_warp_block(
     float a = 0.0f, b = 0.0f;
     load_bf16_pair(row_ptr, row_elems, col0, a, b);
     if (!skip_fwht) {
-        fwht64_warp_pair(a, b, lane);
+        sm120_fwht64_warp_pair(a, b, lane);
     }
 
-    const float amax = warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
+    const float amax = sm120_warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
     const float raw_scale =
         (amax > 0.0f) ? fminf(amax * (1.0f / 127.0f), 65504.0f) : 0.0f;
     const __half scale_h = __float2half_rn(raw_scale);
@@ -742,17 +567,13 @@ __device__ __forceinline__ void encode_had6_pk_warp_block(
     unsigned int lane,
     uint8_t* __restrict__ dst_blk,
     bool skip_fwht = false) {
-    const unsigned int g = lane >> 3U;
-    const unsigned int sub = lane & 7U;
-    const int b0 = static_cast<int>(g << 3U);
-
     float a = 0.0f, b = 0.0f;
     load_bf16_pair(row_ptr, row_elems, col0, a, b);
     if (!skip_fwht) {
-        fwht64_warp_pair(a, b, lane);
+        sm120_fwht64_warp_pair(a, b, lane);
     }
 
-    const float amax = warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
+    const float amax = sm120_warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
     const float raw_scale =
         (amax > 0.0f) ? fminf(amax * (1.0f / 31.0f), 65504.0f) : 0.0f;
     const __half scale_h = __float2half_rn(raw_scale);
@@ -767,24 +588,7 @@ __device__ __forceinline__ void encode_had6_pk_warp_block(
     const uint32_t ub = static_cast<uint32_t>(qb + 31);
     const uint32_t u12 = (ua & 63U) | ((ub & 63U) << 6U);
 
-    const uint32_t v0 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 0);
-    const uint32_t v1 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 1);
-    const uint32_t v2 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 2);
-    const uint32_t v3 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 3);
-    const uint32_t v4 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 4);
-    const uint32_t v5 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 5);
-    const uint32_t v6 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 6);
-    const uint32_t v7 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 7);
-
-    uint32_t* words = reinterpret_cast<uint32_t*>(dst_blk);
-    if (sub == 0U) {
-        words[g * 3U + 0U] = v0 | (v1 << 12U) | ((v2 & 0xFFU) << 24U);
-    } else if (sub == 1U) {
-        words[g * 3U + 1U] =
-            (v2 >> 8U) | (v3 << 4U) | (v4 << 16U) | ((v5 & 0xFU) << 28U);
-    } else if (sub == 2U) {
-        words[g * 3U + 2U] = (v5 >> 4U) | (v6 << 8U) | (v7 << 20U);
-    }
+    pack_had6_u12_warp(reinterpret_cast<uint32_t*>(dst_blk), u12, lane);
     if (lane == 0U) {
         *reinterpret_cast<uint32_t*>(dst_blk + 48) =
             static_cast<uint32_t>(half_to_u16(scale_h));
@@ -1056,7 +860,7 @@ __global__ void sm120_tile_publish_had_kernel(Sm120TilePublishDesc d) {
                 }
             }
             __syncthreads();
-            copy_smem_to_global_burst(
+            copy_aligned_burst(
                 peer_wire + tile_blk0 * Trait::kBlockBytes,
                 smem_tile,
                 tile_blocks * Trait::kBlockBytes);
@@ -1121,7 +925,7 @@ __global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
         const int64_t rem = total_blocks - tile_blk0;
         const int64_t tile_blocks = (rem < 8LL) ? rem : 8LL;
 
-        copy_global_to_smem_burst(
+        copy_aligned_burst(
             smem_tile,
             peer_wire + tile_blk0 * Trait::kBlockBytes,
             tile_blocks * Trait::kBlockBytes);
@@ -1195,10 +999,10 @@ __global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
                         break;
                     }
                     case SM120_TILE_MONOID_C1_ONLINE_SOFTMAX: {
-                        const float la_aux = (local_aux != nullptr) ? local_aux[row] : neg_inf_f32();
-                        const float lb_aux = (peer_aux != nullptr) ? peer_aux[row] : neg_inf_f32();
-                        float wa = 0.0f, wb = 0.0f, merged_lse = neg_inf_f32();
-                        cp_softmax_compute_weights(la_aux, lb_aux, lse_base_e, wa, wb, merged_lse);
+                        const float la_aux = (local_aux != nullptr) ? local_aux[row] : sm120_neg_inf_f32();
+                        const float lb_aux = (peer_aux != nullptr) ? peer_aux[row] : sm120_neg_inf_f32();
+                        float wa = 0.0f, wb = 0.0f, merged_lse = sm120_neg_inf_f32();
+                        sm120_online_softmax_weights(la_aux, lb_aux, lse_base_e != 0, wa, wb, merged_lse);
                         if (out_aux != nullptr && blk_in_row == 0 && lane == 0U) {
                             out_aux[dst_row] = merged_lse;
                         }
@@ -1225,7 +1029,7 @@ __global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
                         const float mb  = (peer_aux != nullptr)  ? peer_aux[aoff + 1LL]  : 0.0f;
                         const float m2b = (peer_aux != nullptr)  ? peer_aux[aoff + 2LL]  : 0.0f;
                         float n_out = 0.0f, m_out = 0.0f, m2_out = 0.0f, wa = 0.0f, wb = 0.0f;
-                        welford_chan_combine(na, ma, m2a, nb, mb, m2b, n_out, m_out, m2_out, wa, wb);
+                        sm120_welford_combine_weights(na, ma, m2a, nb, mb, m2b, n_out, m_out, m2_out, wa, wb);
                         if (out_aux != nullptr && blk_in_row == 0 && lane == 0U) {
                             const int64_t ooff = dst_row * 3LL;
                             out_aux[ooff + 0LL] = n_out;
@@ -1246,11 +1050,11 @@ __global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
                         break;
                     }
                     case SM120_TILE_MONOID_C1_ONLINE_LSE: {
-                        const float la_aux = (local_aux != nullptr) ? local_aux[row] : neg_inf_f32();
-                        const float lb_aux = (peer_aux != nullptr) ? peer_aux[row] : neg_inf_f32();
-                        float merged_lse = neg_inf_f32();
+                        const float la_aux = (local_aux != nullptr) ? local_aux[row] : sm120_neg_inf_f32();
+                        const float lb_aux = (peer_aux != nullptr) ? peer_aux[row] : sm120_neg_inf_f32();
+                        float merged_lse = sm120_neg_inf_f32();
                         bool pick_peer = false;
-                        online_lse_combine(la_aux, lb_aux, lse_base_e, merged_lse, pick_peer);
+                        sm120_online_lse_combine_with_pick(la_aux, lb_aux, lse_base_e != 0, merged_lse, pick_peer);
                         if (out_aux != nullptr && blk_in_row == 0 && lane == 0U) {
                             out_aux[dst_row] = merged_lse;
                         }
@@ -1265,9 +1069,6 @@ __global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
                         break;
                     }
                     case SM120_TILE_MONOID_C2_AFFINE_SCAN: {
-                        // Associative non-commutative affine scan:
-                        //   FLAG_C2_LOCAL_LEFT == 0: peer (+) local = (a_p * a_l, a_p * b_l + b_p)
-                        //   FLAG_C2_LOCAL_LEFT != 0: local (+) peer = (a_l * a_p, a_l * b_p + b_l)
                         float bp_a = 0.0f, bp_b = 0.0f;
                         Trait::decode(src_blk, lane, bp_a, bp_b, skip_fwht);
                         float bl_a = 0.0f, bl_b = 0.0f;
@@ -1275,6 +1076,7 @@ __global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
                             load_bf16_pair(
                                 local_src + row * d.row_elems, d.row_elems, col0, bl_a, bl_b);
                         }
+                        float ao_a = 1.0f, ao_b = 1.0f, ra = 0.0f, rb = 0.0f;
                         if (diag_gain) {
                             const int64_t a_row_off = row * d.row_elems;
                             const int64_t o_row_off = dst_row * d.row_elems;
@@ -1286,27 +1088,22 @@ __global__ void sm120_tile_fold_had_kernel(Sm120TileAwaitFoldDesc d) {
                                                    ? peer_aux[a_row_off + col0] : 1.0f;
                             const float ap_b = (peer_aux != nullptr && col0 + 1LL < d.row_elems)
                                                    ? peer_aux[a_row_off + col0 + 1LL] : 1.0f;
+                            sm120_affine_scan_combine(al_a, bl_a, ap_a, bp_a, local_left, ao_a, ra);
+                            sm120_affine_scan_combine(al_b, bl_b, ap_b, bp_b, local_left, ao_b, rb);
                             if (out_aux != nullptr) {
-                                if (col0 < d.row_elems) {
-                                    out_aux[o_row_off + col0] = local_left ? (al_a * ap_a) : (ap_a * al_a);
-                                }
-                                if (col0 + 1LL < d.row_elems) {
-                                    out_aux[o_row_off + col0 + 1LL] = local_left ? (al_b * ap_b) : (ap_b * al_b);
-                                }
+                                if (col0 < d.row_elems) out_aux[o_row_off + col0] = ao_a;
+                                if (col0 + 1LL < d.row_elems) out_aux[o_row_off + col0 + 1LL] = ao_b;
                             }
-                            const float ra = local_left ? fmaf(al_a, bp_a, bl_a) : fmaf(ap_a, bl_a, bp_a);
-                            const float rb = local_left ? fmaf(al_b, bp_b, bl_b) : fmaf(ap_b, bl_b, bp_b);
-                            store_bf16_add_pair(out_row, nullptr, d.row_elems, col0, ra, rb);
                         } else {
                             const float a_loc = (local_aux != nullptr) ? local_aux[row] : 1.0f;
                             const float a_peer = (peer_aux != nullptr) ? peer_aux[row] : 1.0f;
+                            sm120_affine_scan_combine(a_loc, bl_a, a_peer, bp_a, local_left, ao_a, ra);
+                            sm120_affine_scan_combine(a_loc, bl_b, a_peer, bp_b, local_left, ao_b, rb);
                             if (out_aux != nullptr && blk_in_row == 0 && lane == 0U) {
-                                out_aux[dst_row] = local_left ? (a_loc * a_peer) : (a_peer * a_loc);
+                                out_aux[dst_row] = ao_a;
                             }
-                            const float ra = local_left ? fmaf(a_loc, bp_a, bl_a) : fmaf(a_peer, bl_a, bp_a);
-                            const float rb = local_left ? fmaf(a_loc, bp_b, bl_b) : fmaf(a_peer, bl_b, bp_b);
-                            store_bf16_add_pair(out_row, nullptr, d.row_elems, col0, ra, rb);
                         }
+                        store_bf16_add_pair(out_row, nullptr, d.row_elems, col0, ra, rb);
                         break;
                     }
                     default:
@@ -1464,10 +1261,10 @@ __global__ void sm120_tile_fold_bf16_kernel(Sm120TileAwaitFoldDesc d) {
                 break;
             }
             case SM120_TILE_MONOID_C1_ONLINE_SOFTMAX: {
-                const float la_aux = (local_aux != nullptr) ? local_aux[r] : neg_inf_f32();
-                const float lb_aux = (peer_aux != nullptr) ? peer_aux[r] : neg_inf_f32();
-                float wa = 0.0f, wb = 0.0f, merged_lse = neg_inf_f32();
-                cp_softmax_compute_weights(la_aux, lb_aux, lse_base_e, wa, wb, merged_lse);
+                const float la_aux = (local_aux != nullptr) ? local_aux[r] : sm120_neg_inf_f32();
+                const float lb_aux = (peer_aux != nullptr) ? peer_aux[r] : sm120_neg_inf_f32();
+                float wa = 0.0f, wb = 0.0f, merged_lse = sm120_neg_inf_f32();
+                sm120_online_softmax_weights(la_aux, lb_aux, lse_base_e != 0, wa, wb, merged_lse);
                 if (out_aux != nullptr && threadIdx.x == 0) {
                     out_aux[dst_row] = merged_lse;
                 }
@@ -1491,7 +1288,7 @@ __global__ void sm120_tile_fold_bf16_kernel(Sm120TileAwaitFoldDesc d) {
                 const float mb  = (peer_aux != nullptr)  ? peer_aux[aoff + 1LL]  : 0.0f;
                 const float m2b = (peer_aux != nullptr)  ? peer_aux[aoff + 2LL]  : 0.0f;
                 float n_out = 0.0f, m_out = 0.0f, m2_out = 0.0f, wa = 0.0f, wb = 0.0f;
-                welford_chan_combine(na, ma, m2a, nb, mb, m2b, n_out, m_out, m2_out, wa, wb);
+                sm120_welford_combine_weights(na, ma, m2a, nb, mb, m2b, n_out, m_out, m2_out, wa, wb);
                 if (out_aux != nullptr && threadIdx.x == 0) {
                     const int64_t ooff = dst_row * 3LL;
                     out_aux[ooff + 0LL] = n_out;
@@ -1510,11 +1307,11 @@ __global__ void sm120_tile_fold_bf16_kernel(Sm120TileAwaitFoldDesc d) {
                 break;
             }
             case SM120_TILE_MONOID_C1_ONLINE_LSE: {
-                const float la_aux = (local_aux != nullptr) ? local_aux[r] : neg_inf_f32();
-                const float lb_aux = (peer_aux != nullptr) ? peer_aux[r] : neg_inf_f32();
-                float merged_lse = neg_inf_f32();
+                const float la_aux = (local_aux != nullptr) ? local_aux[r] : sm120_neg_inf_f32();
+                const float lb_aux = (peer_aux != nullptr) ? peer_aux[r] : sm120_neg_inf_f32();
+                float merged_lse = sm120_neg_inf_f32();
                 bool pick_peer = false;
-                online_lse_combine(la_aux, lb_aux, lse_base_e, merged_lse, pick_peer);
+                sm120_online_lse_combine_with_pick(la_aux, lb_aux, lse_base_e != 0, merged_lse, pick_peer);
                 if (out_aux != nullptr && threadIdx.x == 0) {
                     out_aux[dst_row] = merged_lse;
                 }
@@ -1536,13 +1333,12 @@ __global__ void sm120_tile_fold_bf16_kernel(Sm120TileAwaitFoldDesc d) {
                          c += static_cast<int64_t>(blockDim.x)) {
                         const float al = (local_aux != nullptr) ? local_aux[a_row_off + c] : 1.0f;
                         const float ap = (peer_aux != nullptr) ? peer_aux[a_row_off + c] : 1.0f;
-                        if (out_aux != nullptr) {
-                            out_aux[o_row_off + c] = local_left ? (al * ap) : (ap * al);
-                        }
                         const float bl = (row_a != nullptr) ? __bfloat162float(row_a[c]) : 0.0f;
                         const float bp = __bfloat162float(row_b[c]);
-                        row_out[c] = __float2bfloat16_rn(
-                            local_left ? fmaf(al, bp, bl) : fmaf(ap, bl, bp));
+                        float ao = 1.0f, bo = 0.0f;
+                        sm120_affine_scan_combine(al, bl, ap, bp, local_left, ao, bo);
+                        if (out_aux != nullptr) out_aux[o_row_off + c] = ao;
+                        row_out[c] = __float2bfloat16_rn(bo);
                     }
                 } else {
                     const float a_loc = (local_aux != nullptr) ? local_aux[r] : 1.0f;
@@ -1554,8 +1350,9 @@ __global__ void sm120_tile_fold_bf16_kernel(Sm120TileAwaitFoldDesc d) {
                          c += static_cast<int64_t>(blockDim.x)) {
                         const float bl = (row_a != nullptr) ? __bfloat162float(row_a[c]) : 0.0f;
                         const float bp = __bfloat162float(row_b[c]);
-                        row_out[c] = __float2bfloat16_rn(
-                            local_left ? fmaf(a_loc, bp, bl) : fmaf(a_peer, bl, bp));
+                        float ao_u = 1.0f, bo = 0.0f;
+                        sm120_affine_scan_combine(a_loc, bl, a_peer, bp, local_left, ao_u, bo);
+                        row_out[c] = __float2bfloat16_rn(bo);
                     }
                 }
                 break;
@@ -1861,26 +1658,6 @@ int sm120_ep_ipc_scatter_add_bf16(
 //   - bf16 x i8_blk64 decay-aware Sigma-Delta recurrent carry step
 // ============================================================================
 
-constexpr uint64_t kRadSignMask64 = 0xD2C7A5B961E348F1ULL;
-
-__device__ __forceinline__ float rad_walsh_sign64(unsigned int j, uint32_t walsh_row) {
-    const unsigned int base_bit = static_cast<unsigned int>((kRadSignMask64 >> j) & 1ULL);
-    const unsigned int walsh_bit = static_cast<unsigned int>(__popc(walsh_row & j) & 1);
-    return ((base_bit ^ walsh_bit) != 0U) ? 1.0f : -1.0f;
-}
-
-__device__ __forceinline__ void warp_argmax_pair(float& mv, unsigned int& mi) {
-#pragma unroll
-    for (int mask = 16; mask >= 1; mask >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFU, mv, mask);
-        const unsigned int oi = __shfl_xor_sync(0xFFFFFFFFU, mi, mask);
-        if (ov > mv || (ov == mv && oi < mi)) {
-            mv = ov;
-            mi = oi;
-        }
-    }
-}
-
 __global__ void sm120_fwht64_antithetic_pack_bf16_kernel(
     const __nv_bfloat16* __restrict__ src,
     __nv_bfloat16* __restrict__ dst,
@@ -1895,9 +1672,9 @@ __global__ void sm120_fwht64_antithetic_pack_bf16_kernel(
     if (col0 >= K) return;
     float a = 0.0f, b = 0.0f;
     load_bf16_pair(src + row * K, K, col0, a, b);
-    a *= rad_walsh_sign64(lane * 2U, walsh_row & 63U);
-    b *= rad_walsh_sign64(lane * 2U + 1U, walsh_row & 63U);
-    fwht64_warp_pair(a, b, lane);
+    a *= sm120_rad_walsh_sign64(lane * 2U, walsh_row);
+    b *= sm120_rad_walsh_sign64(lane * 2U + 1U, walsh_row);
+    sm120_fwht64_warp_pair(a, b, lane);
     dst[row * K + col0] = __float2bfloat16_rn(a);
     if (col0 + 1LL < K) {
         dst[row * K + col0 + 1LL] = __float2bfloat16_rn(b);
@@ -1924,15 +1701,15 @@ __global__ void sm120_sel2_had_encode_kernel(
     const int64_t col0 = kb * 64LL + static_cast<int64_t>(lane) * 2LL;
     float a = 0.0f, b = 0.0f;
     load_bf16_pair(w_src + row * K, K, col0, a, b);
-    a *= rad_walsh_sign64(lane * 2U, walsh_row & 63U);
-    b *= rad_walsh_sign64(lane * 2U + 1U, walsh_row & 63U);
-    fwht64_warp_pair(a, b, lane);
+    a *= sm120_rad_walsh_sign64(lane * 2U, walsh_row);
+    b *= sm120_rad_walsh_sign64(lane * 2U + 1U, walsh_row);
+    sm120_fwht64_warp_pair(a, b, lane);
 
     const unsigned int ia = lane * 2U;
     const unsigned int ib = ia + 1U;
     float mv0 = (fabsf(a) >= fabsf(b)) ? fabsf(a) : fabsf(b);
     unsigned int mi0 = (fabsf(a) >= fabsf(b)) ? ia : ib;
-    warp_argmax_pair(mv0, mi0);
+    sm120_warp_argmax_pair(mv0, mi0);
     const unsigned int idx0 = mi0;
     const float v0_loc = (ia == idx0) ? a : ((ib == idx0) ? b : 0.0f);
     const float val0 = __shfl_sync(0xFFFFFFFFU, v0_loc, static_cast<int>(idx0 >> 1U));
@@ -1941,7 +1718,7 @@ __global__ void sm120_sel2_had_encode_kernel(
 
     float mv1 = (fabsf(a) >= fabsf(b)) ? fabsf(a) : fabsf(b);
     unsigned int mi1 = (fabsf(a) >= fabsf(b)) ? ia : ib;
-    warp_argmax_pair(mv1, mi1);
+    sm120_warp_argmax_pair(mv1, mi1);
     const unsigned int idx1 = mi1;
     const float v1_loc = (ia == idx1) ? a : ((ib == idx1) ? b : 0.0f);
     const float val1 = __shfl_sync(0xFFFFFFFFU, v1_loc, static_cast<int>(idx1 >> 1U));
@@ -1961,7 +1738,7 @@ __global__ void sm120_sel2_had_encode_kernel(
     }
 
     const float qmax = (BITS == 4) ? 7.0f : 31.0f;
-    const float amax = warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
+    const float amax = sm120_warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
     const __half sc_h = __float2half_rn(fmaxf(amax, 1e-8f) / qmax);
     const float sc = fmaxf(__half2float(sc_h), 1e-8f);
     const float inv_s = 1.0f / sc;
@@ -1981,21 +1758,7 @@ __global__ void sm120_sel2_had_encode_kernel(
         qb = (qb < -31 ? -31 : (qb > 31 ? 31 : qb)) + 31;
         const uint32_t u12 = (static_cast<uint32_t>(qa) & 63U) |
                              ((static_cast<uint32_t>(qb) & 63U) << 6U);
-        const unsigned int g = lane >> 3U;
-        const unsigned int sub = lane & 7U;
-        const int b0 = static_cast<int>(g << 3U);
-        const uint32_t v0 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 0);
-        const uint32_t v1 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 1);
-        const uint32_t v2 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 2);
-        const uint32_t v3 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 3);
-        const uint32_t v4 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 4);
-        const uint32_t v5 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 5);
-        const uint32_t v6 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 6);
-        const uint32_t v7 = __shfl_sync(0xFFFFFFFFU, u12, b0 + 7);
-        uint32_t* words = reinterpret_cast<uint32_t*>(w_data + blk * 48LL);
-        if (sub == 0U) words[g * 3U + 0U] = v0 | (v1 << 12U) | ((v2 & 0xFFU) << 24U);
-        else if (sub == 1U) words[g * 3U + 1U] = (v2 >> 8U) | (v3 << 4U) | (v4 << 16U) | ((v5 & 0xFU) << 28U);
-        else if (sub == 2U) words[g * 3U + 2U] = (v5 >> 4U) | (v6 << 8U) | (v7 << 20U);
+        pack_had6_u12_warp(reinterpret_cast<uint32_t*>(w_data + blk * 48LL), u12, lane);
     }
 }
 
@@ -2018,12 +1781,12 @@ __global__ void sm120_router_subspace_encode_kernel(
     const int64_t col0 = kb * 64LL + static_cast<int64_t>(lane) * 2LL;
     float a = 0.0f, b = 0.0f;
     load_bf16_pair(src + row * K, K, col0, a, b);
-    a *= rad_walsh_sign64(lane * 2U, 0U);
-    b *= rad_walsh_sign64(lane * 2U + 1U, 0U);
-    fwht64_warp_pair(a, b, lane);
+    a *= sm120_rad_walsh_sign64(lane * 2U, 0U);
+    b *= sm120_rad_walsh_sign64(lane * 2U + 1U, 0U);
+    sm120_fwht64_warp_pair(a, b, lane);
 
     constexpr int kQMax = (1 << (BITS - 1)) - 1;
-    const float amax = warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
+    const float amax = sm120_warp_reduce_max(fmaxf(fabsf(a), fabsf(b)));
     const __half sc_h = __float2half_rn(fmaxf(amax, 1e-8f) / static_cast<float>(kQMax));
     const float sc = fmaxf(__half2float(sc_h), 1e-8f);
     const float inv_s = 1.0f / sc;
@@ -2088,10 +1851,7 @@ __global__ void sm120_lut4_16_gemv_bf16_kernel(
             acc = fmaf(w0, __bfloat162float(x_row[col]), acc);
             acc = fmaf(w1, __bfloat162float(x_row[col + 1LL]), acc);
         }
-#pragma unroll
-        for (int mask = 16; mask >= 1; mask >>= 1) {
-            acc += __shfl_xor_sync(0xFFFFFFFFU, acc, mask);
-        }
+        acc = sm120_warp_reduce_sum(acc);
         if (lane == 0U) Y[m * N + n] = __float2bfloat16_rn(acc);
     }
 }
@@ -2137,10 +1897,8 @@ __global__ void sm120_recurrent_carry_step_bf16_i8_kernel(
         rem = s - __bfloat162float(qb);
     }
 
-    float wmax = warp_reduce_max(fabsf(rem));
-    if ((tid & 31U) == 0U) sm_max[tid >> 5U] = wmax;
-    __syncthreads();
-    const float sc = fmaxf(fmaxf(sm_max[0], sm_max[1]) / 127.0f, 1e-12f);
+    const float bmax = sm120_block_reduce_max<64>(fabsf(rem), sm_max);
+    const float sc = fmaxf(bmax / 127.0f, 1e-12f);
     if (valid) {
         const uint64_t idx = static_cast<uint64_t>(row) * D + col;
         int q = __float2int_rn(rem / sc);
@@ -2433,6 +2191,27 @@ static inline int64_t sm120_nic_resolve_aux_row_bytes(
     }
 }
 
+static inline void free_nic_rail_buffers(Sm120NicRailCtx* ctx) {
+    if (ctx->tx_ring_h) cudaFreeHost(ctx->tx_ring_h);
+    if (ctx->rx_ring_h) cudaFreeHost(ctx->rx_ring_h);
+    if (ctx->tx_db_h) cudaFreeHost(ctx->tx_db_h);
+    if (ctx->rx_db_h) cudaFreeHost(ctx->rx_db_h);
+    if (ctx->tx_frame_bytes_h) cudaFreeHost(ctx->tx_frame_bytes_h);
+    if (ctx->tx_seq_dev) cudaFree(ctx->tx_seq_dev);
+    if (ctx->tx_done_dev) cudaFree(ctx->tx_done_dev);
+    if (ctx->rx_seq_dev) cudaFree(ctx->rx_seq_dev);
+}
+
+static inline int32_t sanitize_tile_flags(int32_t flags, int32_t monoid_op) {
+    int32_t out = flags & 0xF;
+    if ((out & SM120_TILE_FLAG_C2_DIAG_GAIN) != 0 ||
+        monoid_op == SM120_TILE_MONOID_C0_MAX ||
+        monoid_op == SM120_TILE_MONOID_C0_MIN) {
+        out &= ~SM120_TILE_FLAG_SKIP_FWHT;
+    }
+    return out;
+}
+
 static void nic_rail_tx_loop(Sm120NicRailCtx* ctx, int rail_idx) {
     const int fd = ctx->rail_fds[rail_idx];
     while (!ctx->stop.load(std::memory_order_relaxed)) {
@@ -2537,14 +2316,7 @@ int sm120_nic_rail_create(
         cudaMemset(ctx->rx_seq_dev, 0, db_bytes);
     }
     if (err != cudaSuccess) {
-        if (ctx->tx_ring_h) cudaFreeHost(ctx->tx_ring_h);
-        if (ctx->rx_ring_h) cudaFreeHost(ctx->rx_ring_h);
-        if (ctx->tx_db_h) cudaFreeHost(ctx->tx_db_h);
-        if (ctx->rx_db_h) cudaFreeHost(ctx->rx_db_h);
-        if (ctx->tx_frame_bytes_h) cudaFreeHost(ctx->tx_frame_bytes_h);
-        if (ctx->tx_seq_dev) cudaFree(ctx->tx_seq_dev);
-        if (ctx->tx_done_dev) cudaFree(ctx->tx_done_dev);
-        if (ctx->rx_seq_dev) cudaFree(ctx->rx_seq_dev);
+        free_nic_rail_buffers(ctx);
         delete ctx;
         return static_cast<int>(err);
     }
@@ -2570,14 +2342,7 @@ int sm120_nic_rail_create(
         for (int r = 0; r < num_rails; ++r) {
             if (ctx->rail_fds[r] >= 0) ::close(ctx->rail_fds[r]);
         }
-        cudaFreeHost(ctx->tx_ring_h);
-        cudaFreeHost(ctx->rx_ring_h);
-        cudaFreeHost(ctx->tx_db_h);
-        cudaFreeHost(ctx->rx_db_h);
-        cudaFreeHost(ctx->tx_frame_bytes_h);
-        cudaFree(ctx->tx_seq_dev);
-        cudaFree(ctx->tx_done_dev);
-        cudaFree(ctx->rx_seq_dev);
+        free_nic_rail_buffers(ctx);
         delete ctx;
         return static_cast<int>(cudaErrorOperatingSystem);
     }
@@ -2698,14 +2463,8 @@ int sm120_nic_rail_publish_graph_op(const Sm120NicRailGraphOpDesc* desc, void* s
         pub.aux_row_bytes[0] =
             (desc->index_mode == SM120_TILE_IDX_GATHER) ? per_row_aux : total_aux;
     }
-    int32_t pub_flags = desc->flags & 0xF;
-    if ((pub_flags & SM120_TILE_FLAG_C2_DIAG_GAIN) != 0 ||
-        desc->monoid_op == SM120_TILE_MONOID_C0_MAX ||
-        desc->monoid_op == SM120_TILE_MONOID_C0_MIN) {
-        pub_flags &= ~SM120_TILE_FLAG_SKIP_FWHT;
-    }
     pub.vc_id = desc->vc_id;
-    pub.flags = pub_flags;
+    pub.flags = sanitize_tile_flags(desc->flags, desc->monoid_op);
     pub.dev_seq = ctx->tx_seq_dev;
     pub.dev_done = ctx->tx_done_dev;
     pub.peer_flag = ctx->tx_db_d;
@@ -2760,13 +2519,7 @@ int sm120_nic_rail_await_fold_graph_op(const Sm120NicRailGraphOpDesc* desc, void
     fold.wire_codec = desc->wire_codec;
     fold.index_mode = desc->index_mode;
     fold.monoid_op = desc->monoid_op;
-    int32_t fold_flags = desc->flags & 0xF;
-    if ((fold_flags & SM120_TILE_FLAG_C2_DIAG_GAIN) != 0 ||
-        desc->monoid_op == SM120_TILE_MONOID_C0_MAX ||
-        desc->monoid_op == SM120_TILE_MONOID_C0_MIN) {
-        fold_flags &= ~SM120_TILE_FLAG_SKIP_FWHT;
-    }
-    fold.flags = fold_flags;
+    fold.flags = sanitize_tile_flags(desc->flags, desc->monoid_op);
     fold.vc_id = desc->vc_id;
     fold.local_flag = ctx->rx_db_d;
     fold.dev_seq = ctx->tx_seq_dev;
@@ -2787,14 +2540,7 @@ int sm120_nic_rail_destroy(void* handle) {
         if (ctx->rx_threads[r].joinable()) ctx->rx_threads[r].join();
         if (ctx->rail_fds[r] >= 0) ::close(ctx->rail_fds[r]);
     }
-    if (ctx->tx_ring_h) cudaFreeHost(ctx->tx_ring_h);
-    if (ctx->rx_ring_h) cudaFreeHost(ctx->rx_ring_h);
-    if (ctx->tx_db_h) cudaFreeHost(ctx->tx_db_h);
-    if (ctx->rx_db_h) cudaFreeHost(ctx->rx_db_h);
-    if (ctx->tx_frame_bytes_h) cudaFreeHost(ctx->tx_frame_bytes_h);
-    if (ctx->tx_seq_dev) cudaFree(ctx->tx_seq_dev);
-    if (ctx->tx_done_dev) cudaFree(ctx->tx_done_dev);
-    if (ctx->rx_seq_dev) cudaFree(ctx->rx_seq_dev);
+    free_nic_rail_buffers(ctx);
     delete ctx;
     return static_cast<int>(cudaSuccess);
 }
