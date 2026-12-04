@@ -6040,24 +6040,36 @@ class PassPlanAirLowering:
                 )
             return None
 
-        # ---- 5. ELEMENTWISE (ALL sizes including non-4 multiples lowered to AIR) ----
+        # ---- 5. ELEMENTWISE (ALL 16 subops 0..15 & ALL sizes lowered to AIR) ----
         if k == MG_OP_ELEMENTWISE:
             n_el = int(nd.u[0])
             ew_op = int(nd.u[1])
-            if ew_op in (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15) and nd.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F32) and n_el > 0:
+            if 0 <= ew_op <= 15 and nd.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F32) and n_el > 0:
                 is_f32 = (nd.mg_dtype == MG_DTYPE_F32)
-                if (n_el % 4) == 0:
+                if ew_op == 8:
+                    ew_dim, ew_stride, ew_layer = int(nd.u[2]), int(nd.u[3]), int(nd.u[4])
+                    if ew_dim > 0:
+                        kn = f"air_ew_mulslice_{'f32' if is_f32 else 'bf16'}_{n_el}_{ew_dim}_{ew_stride}_{ew_layer}"
+                        return AirOpPlan(
+                            kernel=kn, grid=(n_el, 1, 1), tg=(min(256, n_el), 1, 1), abi_tag=int(AirAbiTag.EW),
+                            emitter_spec={
+                                "kind": "ew_scalar", "ew_op": ew_op, "is_f32": is_f32, "n_elems": n_el,
+                                "dim": ew_dim, "stride": ew_stride, "layer": ew_layer,
+                            },
+                        )
+                elif (n_el % 4) == 0:
                     kn = air_ew_name(ew_op, is_f32=is_f32)
                     n_vec = n_el // 4
                     return AirOpPlan(
                         kernel=kn, grid=(n_vec, 1, 1), tg=(min(256, n_vec), 1, 1), abi_tag=int(AirAbiTag.EW),
                         emitter_spec={"kind": "ew", "ew_op": ew_op, "is_f32": is_f32, "n_elems": n_el},
                     )
-                kn = f"{air_ew_name(ew_op, is_f32=is_f32)}_s{n_el}"
-                return AirOpPlan(
-                    kernel=kn, grid=(n_el, 1, 1), tg=(min(256, n_el), 1, 1), abi_tag=int(AirAbiTag.EW),
-                    emitter_spec={"kind": "ew_scalar", "ew_op": ew_op, "is_f32": is_f32, "n_elems": n_el},
-                )
+                else:
+                    kn = f"{air_ew_name(ew_op, is_f32=is_f32)}_s{n_el}"
+                    return AirOpPlan(
+                        kernel=kn, grid=(n_el, 1, 1), tg=(min(256, n_el), 1, 1), abi_tag=int(AirAbiTag.EW),
+                        emitter_spec={"kind": "ew_scalar", "ew_op": ew_op, "is_f32": is_f32, "n_elems": n_el},
+                    )
             return None
 
         # ---- 6. CONCAT (ALL dims and BF16/F32 lowered to AIR) ----

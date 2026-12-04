@@ -7412,6 +7412,7 @@ def _emit_compiled_metal_from_ir(
         st_nodes: list[IRNode] = []
         st_seq = 0
         st_rewrites = 0
+        pending_tail_wait: tuple[int, int, str, IRNode] | None = None
         idx_i = 0
         n_ops = len(ops)
         while idx_i < n_ops:
@@ -7464,7 +7465,15 @@ def _emit_compiled_metal_from_ir(
                 M_tot = int(c_mm.M)
                 N_tot = int(c_mm.N)
                 K_tot = int(c_mm.K)
-                C_chunks = 4 if (M_tot >= 256 and (M_tot % 4) == 0) else 1
+                _env_c = os.environ.get("MESH_STREAM_CHUNKS", "").strip()
+                if _env_c.isdigit() and int(_env_c) in (2, 4):
+                    C_chunks = int(_env_c) if (M_tot >= int(_env_c) * 64 and (M_tot % int(_env_c)) == 0) else 1
+                elif M_tot >= 512 and (M_tot % 2) == 0:
+                    C_chunks = 2
+                elif M_tot >= 256 and (M_tot % 4) == 0:
+                    C_chunks = 4
+                else:
+                    C_chunks = 1
                 Mc = M_tot // C_chunks
                 if (
                     C_chunks > 1
@@ -7596,19 +7605,40 @@ def _emit_compiled_metal_from_ir(
                         pub_chunk_ops.append(pub_nd)
                         wait_chunk_ops.append(wait_nd)
 
-                    # Emit in pipelined order: packs -> staggered (mm_0, pub_0, mm_1, wait_0, pub_1, ...)
-                    st_nodes.extend(pack_chunk_ops)
+                    # Emit in double-buffered systolic order:
+                    # Wave 2k:   PUB(chunk A) [prio 0] || PACK(chunk B) [prio 1]
+                    # Wave 2k+1: GEMM(chunk B) [prio 1] || WAIT(chunk A) [prio 2]
+                    if pending_tail_wait is not None:
+                        p_seq, p_C, p_yout, p_wait = pending_tail_wait
+                        if pack_chunk_ops and x_src_nm == p_yout:
+                            pack_chunk_ops[0].u[5] = ((p_seq & 0xFFFF) << 8) | p_C
+                            p_wait.u[5] = ((p_seq & 0xFFFF) << 8) | (p_C + 1)
+                            st_nodes.append(pack_chunk_ops[0])
+                            st_nodes.append(p_wait)
+                            st_nodes.extend(pack_chunk_ops[1:])
+                        else:
+                            st_nodes.append(p_wait)
+                            st_nodes.extend(pack_chunk_ops)
+                        pending_tail_wait = None
+                    else:
+                        st_nodes.extend(pack_chunk_ops)
                     for ci in range(C_chunks):
                         st_nodes.append(mm_chunk_ops[ci])
                         st_nodes.append(pub_chunk_ops[ci])
                         if ci > 0:
                             st_nodes.append(wait_chunk_ops[ci - 1])
-                    st_nodes.append(wait_chunk_ops[C_chunks - 1])
+                    pending_tail_wait = (st_seq, C_chunks, y_out_nm, wait_chunk_ops[C_chunks - 1])
                     st_rewrites += 1
                     matched = True
             if not matched:
+                if pending_tail_wait is not None:
+                    st_nodes.append(pending_tail_wait[3])
+                    pending_tail_wait = None
                 st_nodes.append(ops[idx_i])
             idx_i += advance
+        if pending_tail_wait is not None:
+            st_nodes.append(pending_tail_wait[3])
+            pending_tail_wait = None
         if st_rewrites:
             ir_graph.nodes = st_nodes
             ops = ir_graph.nodes

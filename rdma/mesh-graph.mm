@@ -10899,6 +10899,27 @@ static void build_concurrent_waves(mesh_graph *g) {
   for (size_t oi = 0; oi < nops; oi++) {
     g->waves[g->op_wave[oi]].push_back(static_cast<uint32_t>(oi));
   }
+  auto wave_op_prio = [&](uint32_t oi) -> int {
+    const auto &op = g->ops[oi];
+    if ((op.kind == MG_OP_ALLREDUCE && op.u[4] == 1u) ||
+        op.kind == MG_OP_LINEAR_PUBLISH ||
+        op.kind == MG_OP_WCODEC_LINEAR_PUBLISH ||
+        op.kind == MG_OP_MOE_GROUPED_WCODEC_PUBLISH) {
+      return 0;
+    }
+    if (op.kind == MG_OP_ALLREDUCE && op.u[4] == 2u) {
+      return 2;
+    }
+    return 1;
+  };
+  for (size_t wi = 0; wi < nwaves; wi++) {
+    auto &wops = g->waves[wi];
+    if (wops.size() > 1u) {
+      std::stable_sort(wops.begin(), wops.end(), [&](uint32_t a, uint32_t b) {
+        return wave_op_prio(a) < wave_op_prio(b);
+      });
+    }
+  }
   for (size_t wi = 1; wi < nwaves; wi++) {
     auto &wb = g->wave_bar_bufs[wi];
     uint8_t fl = 0u;

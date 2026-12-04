@@ -2497,10 +2497,10 @@ exit:
         # Supported direct-AIR MG_EW_* opcodes (0..7, 10..15):
         # 0:ADD, 1:MUL, 2:SCALE, 3:ADD_SCALE, 4:GELU, 5:SILU, 6:RELU, 7:COPY,
         # 10:TANH, 11:SOFTCAP, 12:SIGMOID, 13:SUB, 14:ADD_CONST, 15:RSUB_CONST
-        if ew_op not in (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15):
+        if ew_op not in (0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15):
             raise ValueError(f"Unsupported direct-AIR ew_op={ew_op}")
 
-        uses_b = ew_op in (0, 1, 3, 13)
+        uses_b = ew_op in (0, 1, 3, 9, 13)
         ty = "float" if is_f32 else "bfloat"
         vec_align = 16 if is_f32 else 8
 
@@ -2512,7 +2512,7 @@ exit:
                 return f"  %{p}_r = fmul fast float {a}, {b}", f"%{p}_r"
             if ew_op == 2:
                 return f"  %{p}_r = fmul fast float {a}, %f0", f"%{p}_r"
-            if ew_op == 3:
+            if ew_op in (3, 9):
                 return f"  %{p}_s = fadd fast float {a}, {b}\n  %{p}_r = fmul fast float %{p}_s, %f0", f"%{p}_r"
             if ew_op == 4:  # gelu_approx: 0.5*x*(1 + tanh(0.79788456*(x + 0.044715*x^3)))
                 return (
@@ -2609,14 +2609,22 @@ entry:
         return self._register(AirKernelSpec(name, kind, 256), ir)
 
     def add_elementwise_scalar(
-        self, name: str, ew_op: int, n_elems: int, *, is_f32: bool = False
+        self,
+        name: str,
+        ew_op: int,
+        n_elems: int,
+        *,
+        is_f32: bool = False,
+        dim: int = 0,
+        stride: int = 0,
+        layer: int = 0,
     ) -> AirKernelSpec:
         kind = "ew_f32" if is_f32 else "ew_bf16"
         if name in self._seen:
             return AirKernelSpec(name, kind, 256)
-        if ew_op not in (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15):
+        if not (0 <= ew_op <= 15):
             raise ValueError(f"Unsupported direct-AIR ew_op={ew_op}")
-        uses_b = ew_op in (0, 1, 3, 13)
+        uses_b = ew_op in (0, 1, 3, 8, 9, 13)
         ty = "float" if is_f32 else "bfloat"
         al = 4 if is_f32 else 2
 
@@ -2624,9 +2632,9 @@ entry:
             if ew_op == 0: return f"  %r = fadd fast float {a}, {b}", "%r"
             if ew_op == 1: return f"  %r = fmul fast float {a}, {b}", "%r"
             if ew_op == 2: return f"  %r = fmul fast float {a}, %f0", "%r"
-            if ew_op == 3: return f"  %s = fadd fast float {a}, {b}\n  %r = fmul fast float %s, %f0", "%r"
-            if ew_op == 4:
-                return (
+            if ew_op in (3, 9): return f"  %s = fadd fast float {a}, {b}\n  %r = fmul fast float %s, %f0", "%r"
+            if ew_op in (4, 8):
+                gelu_ir = (
                     f"  %x2 = fmul fast float {a}, {a}\n"
                     f"  %x3 = fmul fast float %x2, {a}\n"
                     f"  %c = fmul fast float %x3, {_f32_llvm_hex(0.044715)}\n"
@@ -2671,11 +2679,25 @@ entry:
         )
         ld_b = ""
         if uses_b:
-            ld_b = (
-                f"  %bp = getelementptr inbounds float, float addrspace(1)* %B, i64 %gid64\n  %bf = load float, float addrspace(1)* %bp, align 4"
-                if is_f32
-                else f"  %bp = getelementptr inbounds bfloat, bfloat addrspace(1)* %B, i64 %gid64\n  %bb = load bfloat, bfloat addrspace(1)* %bp, align 2\n  %bf = fpext bfloat %bb to float"
-            )
+            if ew_op == 8:
+                ld_b_idx = (
+                    f"  %row64 = udiv i64 %gid64, {dim}\n"
+                    f"  %col64 = urem i64 %gid64, {dim}\n"
+                    f"  %rs64 = mul nuw i64 %row64, {stride}\n"
+                    f"  %bidx = add nuw i64 %rs64, %col64\n"
+                    f"  %bidx2 = add nuw i64 %bidx, {layer * dim}\n"
+                )
+                ld_b = ld_b_idx + (
+                    "  %bp = getelementptr inbounds float, float addrspace(1)* %B, i64 %bidx2\n  %bf = load float, float addrspace(1)* %bp, align 4"
+                    if is_f32
+                    else "  %bp = getelementptr inbounds bfloat, bfloat addrspace(1)* %B, i64 %bidx2\n  %bb = load bfloat, bfloat addrspace(1)* %bp, align 2\n  %bf = fpext bfloat %bb to float"
+                )
+            else:
+                ld_b = (
+                    f"  %bp = getelementptr inbounds float, float addrspace(1)* %B, i64 %gid64\n  %bf = load float, float addrspace(1)* %bp, align 4"
+                    if is_f32
+                    else f"  %bp = getelementptr inbounds bfloat, bfloat addrspace(1)* %B, i64 %gid64\n  %bb = load bfloat, bfloat addrspace(1)* %bp, align 2\n  %bf = fpext bfloat %bb to float"
+                )
         expr_ir, rv = _expr("%af", "%bf" if uses_b else "0.000000e+00")
         st_o = (
             f"  %op = getelementptr inbounds float, float addrspace(1)* %O, i64 %gid64\n  store float {rv}, float addrspace(1)* %op, align 4"
@@ -8714,7 +8736,15 @@ def lower_mesh_ir_to_air(
         elif sk == "ew":
             mb.add_elementwise(spec["ew_op"], is_f32=spec["is_f32"])
         elif sk == "ew_scalar":
-            mb.add_elementwise_scalar(kernel_name, spec["ew_op"], spec["n_elems"], is_f32=spec["is_f32"])
+            mb.add_elementwise_scalar(
+                kernel_name,
+                spec["ew_op"],
+                spec["n_elems"],
+                is_f32=spec["is_f32"],
+                dim=spec.get("dim", 0),
+                stride=spec.get("stride", 0),
+                layer=spec.get("layer", 0),
+            )
         elif sk == "concat_2d_bf16":
             mb.add_concat_2d_bf16(spec["d0"], spec["d1"])
         elif sk == "concat_2d_scalar":
