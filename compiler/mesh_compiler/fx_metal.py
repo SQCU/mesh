@@ -7440,7 +7440,8 @@ def _emit_compiled_metal_from_ir(
         else:
             pt_base_bytes = 0
             extra_pages = (max(0, int(page_table_reserve_bytes)) + pb - 1) // pb
-            eff_use_mesh0 = (world_size > 1) if use_mesh0_page_table is None else bool(use_mesh0_page_table)
+            # Single DMA path: multi-node unified page table ALWAYS lives in /mesh0 RDMA memory (no private fallback).
+            eff_use_mesh0 = (world_size > 1) or bool(use_mesh0_page_table)
             pt_bid = lib.mesh_graph_set_page_table_pool(
                 handle,
                 int(pt_plan.total_pages) + extra_pages,

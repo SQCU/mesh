@@ -604,6 +604,10 @@ def solve_unified_page_table(
 
     # Extend each CROSSING_DMA root's liveness to the wave of the next causal crossing (proving all
     # remote peers have completed the previous crossing and our RDMA NIC finished reading TX pages).
+    # The final crossing wraps cyclically into Wave 0..first_crossing_wave of the next step so
+    # zero-copy /mesh0 page-table DMA is provably race-free across pipelined multi-step runs!
+    first_crossing_wave = min((cw for _coi, cw in crossing_op_waves), default=0)
+    cyclic_wrap_roots: set[str] = set()
     for r in crossing_dma_roots:
         if r not in last_w:
             continue
@@ -616,6 +620,7 @@ def solve_unified_page_table(
         else:
             last_w[r] = max(cur_lw, max(0, num_waves - 1))
             last_op[r] = max(cur_lo, max(0, len(graph.nodes) - 1))
+            cyclic_wrap_roots.add(r)
 
     # Peak concurrent crossings in any single wave (replaces blind kCrossingRing=8 heuristic)
     wave_cross_counts: dict[int, int] = {}
@@ -664,11 +669,16 @@ def solve_unified_page_table(
 
     for nm, acls, nb, pg_cnt, fw, lw, fo, lo, _ in pack_items:
         busy: list[tuple[int, int]] = []
+        nm_wraps = nm in cyclic_wrap_roots
         for p in placed:
             # Physical pages may only be reused when BOTH wave order AND sequential op-index order
             # are strictly disjoint in the same direction (sound in both sequential & concurrent wave modes,
             # and prevents mesh-graph.mm's sequential hazard builder from introducing false RAW clobbers).
             disjoint = (p.last_wave < fw and p.last_op < fo) or (lw < p.first_wave and lo < p.first_op)
+            if disjoint and nm_wraps and p.first_wave <= first_crossing_wave:
+                disjoint = False
+            if disjoint and (p.name in cyclic_wrap_roots) and fw <= first_crossing_wave:
+                disjoint = False
             if not disjoint:
                 busy.append((p.page_start, p.page_start + p.page_count))
         busy.sort()
