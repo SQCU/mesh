@@ -188,6 +188,7 @@ def _bind_metal_graph_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
         ("mesh_graph_set_page_table_pool", [c_vp, c_u64, c_u32, c_int], c_int),
         ("mesh_graph_import_page_table_pool", [c_vp, c_vp], c_int),
         ("mesh_graph_page_table_bytes", [c_vp], c_u64),
+        ("mesh_graph_page_table_is_mesh0", [c_vp], c_int),
         ("mesh_graph_buffer_ptr", [c_vp, c_int], c_vp),
         ("mesh_graph_add_crossing", [c_vp, c_u32, c_u32, c_int, c_int], c_int),
         ("mesh_graph_add_ring_weight_slot", [c_vp, c_u32, c_u32, c_u32], c_int),
@@ -3032,6 +3033,7 @@ class MgTileAwaitFoldDesc(ctypes.Structure):
 MG_TILE_CODEC_BF16, MG_TILE_CODEC_HAD8, MG_TILE_CODEC_HAD6_PK = 1, 2, 3
 MG_TILE_IDX_CONTIG, MG_TILE_IDX_GATHER, MG_TILE_IDX_SCATTER = 0, 1, 2
 MG_TILE_MONOID_OVERWRITE, MG_TILE_MONOID_C0_ADD, MG_TILE_MONOID_C1_ONLINE_SOFTMAX, MG_TILE_MONOID_C2_AFFINE_SCAN = 0, 1, 2, 3
+MG_TILE_FLAG_LSE_BASE_E, MG_TILE_FLAG_SKIP_FWHT = 1, 2
 
 
 def load_metal_tile_transfer_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:

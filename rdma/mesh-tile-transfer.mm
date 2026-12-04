@@ -129,7 +129,9 @@ kernel void mg_tile_publish(
         if (col0 < p.row_elems) drow[col0] = bfloat(a);
         if (col0 + 1u < p.row_elems) drow[col0 + 1u] = bfloat(b);
     } else {
-        fwht64_simd_pair(a, b, lane);
+        if ((p.flags & 2u) == 0u) {
+            fwht64_simd_pair(a, b, lane);
+        }
         float amax = simd_max(max(fabs(a), fabs(b)));
         uint blocks_per_row = (p.row_elems + 63u) / 64u;
         ulong blk_idx = ulong(row) * blocks_per_row + blk_in_row;
@@ -176,6 +178,7 @@ kernel void mg_tile_publish(
     }
 
     if (blk_in_row == 0u && row == 0u && lane == 0u) {
+        threadgroup_barrier(mem_flags::mem_device);
         atomic_store_explicit(&vc_flags[p.vc_slot_idx], p.seq_val, memory_order_relaxed);
     }
 }
@@ -197,7 +200,19 @@ kernel void mg_tile_await_fold(
     uint blk_in_row = gid.x;
     uint row = gid.y;
     if (row >= p.num_rows) return;
-    (void)vc_flags;
+    if ((p.flags & 4u) != 0u) {
+        uint ready = 0u;
+        if (lane == 0u) {
+            for (uint spin = 0u; spin < 4500000u; ++spin) {
+                if (atomic_load_explicit(&vc_flags[p.vc_slot_idx], memory_order_relaxed) >= p.seq_val) {
+                    ready = 1u;
+                    break;
+                }
+            }
+        }
+        (void)simd_broadcast_first(ready);
+        simdgroup_barrier(mem_flags::mem_device);
+    }
 
     uint dst_row = (p.index_mode == IDX_SCATTER) ? uint(row_idx[row]) : row;
     uint col0 = blk_in_row * 64u + lane * 2u;
@@ -237,7 +252,9 @@ kernel void mg_tile_await_fold(
             pa = float(int(u12 & 63u) - 31) * sc;
             pb = float(int((u12 >> 6u) & 63u) - 31) * sc;
         }
-        fwht64_simd_pair(pa, pb, lane);
+        if ((p.flags & 2u) == 0u) {
+            fwht64_simd_pair(pa, pb, lane);
+        }
     }
 
     // 2. Apply Monoid Fold

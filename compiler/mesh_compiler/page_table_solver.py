@@ -22,11 +22,18 @@ from .numerics_ir import (
     MG_BUF_PAGETABLE,
     MG_BUF_VIEW,
     MG_DTYPE_U32,
+    MG_OP_ALLREDUCE,
+    MG_OP_CROSSING_SUM_NORM,
+    MG_OP_CROSSING_SUM_SCONV,
     MG_OP_CTRL_UP_GATE_NORM,
     MG_OP_DRAFT_GATHER_GQA_BWD,
     MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
     MG_OP_DRAFT_GATHER_GQA_FWD,
+    MG_OP_EP_RDMA_COMBINE,
+    MG_OP_EP_RDMA_DISPATCH,
+    MG_OP_HIER_SOFTMAX_REDUCE,
     MG_OP_KV_SDPA_DECODE,
+    MG_OP_LINEAR_PUBLISH,
     MG_OP_LM_HEAD_TOPK_CE_BWD,
     MG_OP_MARKOV_CHAIN,
     MG_OP_MOE_GROUPED_WCODEC,
@@ -101,6 +108,8 @@ class UnifiedPageTablePlan:
     ring_transfers: tuple[RingWeightTransfer, ...] = ()
     scratch_bindings: dict[int, str] = field(default_factory=dict)  # op_idx -> scratch value name
     num_waves: int = 0
+    crossing_dma_entries: int = 0
+    crossing_peak_concurrent: int = 0
 
     @property
     def reuse_ratio(self) -> float:
@@ -333,7 +342,8 @@ def solve_ring_weight_pingpong(
     rank_used: dict[int, int] = {r: fixed.get(r, 0) + total_w_bytes for r in ranks}
     transfers_by_rank: dict[int, list[RingWeightTransfer]] = {r: [] for r in ranks}
 
-    # Precompute pairwise effective directed bandwidth (direct 0-hop link rate, else bottleneck max_flow)
+    # Precompute pairwise effective directed bandwidth using exact max-flow over ALL
+    # parallel cables AND intermediate switch/relay nodes (e.g. M4 Pro Mini).
     pair_bw: dict[tuple[int, int], float] = {}
     for src_r in ranks:
         u = rank_to_node[src_r]
@@ -341,12 +351,12 @@ def solve_ring_weight_pingpong(
             if src_r == dst_r:
                 continue
             v = rank_to_node[dst_r]
-            lk = topology.adj.get(u, {}).get(v)
-            if lk is not None:
-                pair_bw[(src_r, dst_r)] = lk.rate_gbs
+            flow = topology.max_flow([u], [v])
+            if math.isfinite(flow) and flow > 0.0:
+                pair_bw[(src_r, dst_r)] = flow
             else:
-                flow = topology.max_flow([u], [v])
-                pair_bw[(src_r, dst_r)] = flow if math.isfinite(flow) and flow > 0.0 else 0.0
+                lk = topology.adj.get(u, {}).get(v)
+                pair_bw[(src_r, dst_r)] = lk.rate_gbs if lk is not None else 0.0
 
     # Round-robin across over-budget ranks so complementary ping-pong splits odd/even layers
     # cleanly across high-bandwidth 0-hop pairs (e.g. C holds even layers, D holds odd layers).
@@ -558,9 +568,65 @@ def solve_unified_page_table(
             if r not in last_op or oi > last_op[r]:
                 last_op[r] = oi
 
-    # 4. Collect all packable root allocations (activations, op scratch, ring-pingpong weights)
+    # 3b. Identify CROSSING_DMA buffers (zero-copy /mesh0 TX sources & EP rings) and extend their
+    #     liveness through the next round-trip crossing wave so RDMA sends never race with page reuse.
+    _CROSSING_OPS = {
+        MG_OP_LINEAR_PUBLISH,
+        MG_OP_WCODEC_LINEAR_PUBLISH,
+        MG_OP_MOE_GROUPED_WCODEC_PUBLISH,
+        MG_OP_ALLREDUCE,
+        MG_OP_CROSSING_SUM_NORM,
+        MG_OP_CROSSING_SUM_SCONV,
+        MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
+        MG_OP_EP_RDMA_DISPATCH,
+        MG_OP_EP_RDMA_COMBINE,
+        MG_OP_HIER_SOFTMAX_REDUCE,
+    }
+    crossing_dma_roots: set[str] = set()
+    crossing_op_waves: list[tuple[int, int]] = []  # (op_idx, wave)
+    for oi, nd in enumerate(graph.nodes):
+        if nd.kind not in _CROSSING_OPS and nd.crossing_spec is None:
+            continue
+        crossing_op_waves.append((oi, op_waves[oi]))
+        if nd.kind in (MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_MOE_GROUPED_WCODEC_PUBLISH):
+            if nd.outputs and nd.outputs[0] is not None:
+                crossing_dma_roots.add(_root_alias(nd.outputs[0]))
+        elif nd.kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_ROUTER_SUBSPACE_ALLREDUCE):
+            if nd.inputs and nd.inputs[0] is not None:
+                crossing_dma_roots.add(_root_alias(nd.inputs[0]))
+        elif nd.kind in (MG_OP_EP_RDMA_DISPATCH, MG_OP_EP_RDMA_COMBINE):
+            if len(nd.inputs) > 3 and nd.inputs[3] is not None:
+                crossing_dma_roots.add(_root_alias(nd.inputs[3]))
+        elif nd.kind == MG_OP_HIER_SOFTMAX_REDUCE:
+            for k in (0, 2, 4):
+                if k < len(nd.inputs) and nd.inputs[k] is not None:
+                    crossing_dma_roots.add(_root_alias(nd.inputs[k]))
+
+    # Extend each CROSSING_DMA root's liveness to the wave of the next causal crossing (proving all
+    # remote peers have completed the previous crossing and our RDMA NIC finished reading TX pages).
+    for r in crossing_dma_roots:
+        if r not in last_w:
+            continue
+        cur_lw = last_w[r]
+        cur_lo = last_op[r]
+        next_c = next(((coi, cw) for coi, cw in crossing_op_waves if cw > cur_lw), None)
+        if next_c is not None:
+            last_w[r] = max(cur_lw, next_c[1])
+            last_op[r] = max(cur_lo, next_c[0])
+        else:
+            last_w[r] = max(cur_lw, max(0, num_waves - 1))
+            last_op[r] = max(cur_lo, max(0, len(graph.nodes) - 1))
+
+    # Peak concurrent crossings in any single wave (replaces blind kCrossingRing=8 heuristic)
+    wave_cross_counts: dict[int, int] = {}
+    for _coi, cw in crossing_op_waves:
+        wave_cross_counts[cw] = wave_cross_counts.get(cw, 0) + 1
+    crossing_peak_concurrent = max(wave_cross_counts.values(), default=0)
+
+    # 4. Collect all packable root allocations (activations, op scratch, crossing DMA, ring-pingpong weights)
     pack_items: list[tuple[str, AllocClass, int, int, int, int, int, int, int]] = []
     raw_bytes = 0
+    crossing_dma_count = 0
     for nm, tv in vals.items():
         if tv.is_persistent or tv.alias_of is not None or tv.buf_id >= 0:
             continue
@@ -574,6 +640,11 @@ def solve_unified_page_table(
             acls = AllocClass.WEIGHT_RING_PINGPONG
             donor_r = rt.donor_rank
             pf_op = rt.prefetch_op
+        elif nm in crossing_dma_roots:
+            acls = AllocClass.CROSSING_DMA
+            crossing_dma_count += 1
+            donor_r = -1
+            pf_op = -1
         elif nm.startswith("__pt_scratch_op_"):
             acls = AllocClass.OP_SCRATCH
             donor_r = -1
@@ -667,13 +738,15 @@ def solve_unified_page_table(
         ring_transfers=tuple(ring_transfers),
         scratch_bindings=scratch_bindings,
         num_waves=num_waves,
+        crossing_dma_entries=crossing_dma_count,
+        crossing_peak_concurrent=crossing_peak_concurrent,
     )
     plan.validate()
     graph.pass_log.append(
         f"UnifiedPageTableSolver(entries={len(entries)}, pages={total_pages}, "
         f"peak_mb={plan.total_bytes / 1e6:.2f}, raw_mb={raw_bytes / 1e6:.2f}, "
         f"reuse={plan.reuse_ratio:.2f}x, scratch_ops={len(scratch_bindings)}, "
-        f"ring_weights={len(ring_transfers)}, kv_absorbed={len(absorb_kv_buffers)})"
+        f"crossing_dma={crossing_dma_count}, ring_weights={len(ring_transfers)}, kv_absorbed={len(absorb_kv_buffers)})"
     )
     return plan
 
@@ -694,22 +767,31 @@ def plan_polyhedral_cross_step_schedule(
     draft_plan: UnifiedPageTablePlan,
     *,
     topology: TopologyGraph | None = None,
+    fabric: Any = None,
     layer_compute_ms: float = 0.35,
     ring_transfers: tuple[RingWeightTransfer, ...] = (),
 ) -> PolyhedralCrossStepSchedule:
     """Compute exact disjoint page-table partitions for concurrent verify(t) || draft_ctx(t-1)/draft_blk(t)
-    and exact bandwidth-derived affine prefetch lead distances for ring-pingponged weights."""
+    and exact max-flow bandwidth-derived affine prefetch lead distances for ring-pingponged weights."""
     v_pages = int(verify_plan.total_pages)
     d_pages = int(draft_plan.total_pages)
     lead_map: dict[str, int] = {}
     for rt in ring_transfers:
-        bw_gbps = 38.0
-        if topology is not None:
-            for lk in topology.links:
-                if lk.src == rt.donor_rank and lk.dst == rt.dst_rank:
-                    bw_gbps = max(1.0, float(lk.bw_gbps))
-                    break
-        xfer_ms = (float(rt.nbytes) / (bw_gbps * 1e9)) * 1000.0
+        bw_gbs = max(1.0, float(rt.link_rate_gbs)) if rt.link_rate_gbs > 0.0 else 34.8
+        if fabric is not None:
+            paths = fabric.max_flow_paths((int(rt.donor_rank),), (int(rt.dst_rank),))
+            if paths:
+                bw_gbs = max(1.0, sum(bw for _, bw in paths))
+        elif topology is not None:
+            flow = topology.max_flow([rt.donor_rank], [rt.dst_rank])
+            if math.isfinite(flow) and flow > 0.0:
+                bw_gbs = max(1.0, float(flow))
+            else:
+                for lk in topology.links:
+                    if lk.src == rt.donor_rank and lk.dst == rt.dst_rank:
+                        bw_gbs = max(1.0, float(lk.rate_gbs))
+                        break
+        xfer_ms = (float(rt.nbytes) / (bw_gbs * 1e9)) * 1000.0
         lead_layers = max(1, int(math.ceil(xfer_ms / max(layer_compute_ms, 0.05))))
         lead_map[rt.weight_name] = lead_layers
     return PolyhedralCrossStepSchedule(

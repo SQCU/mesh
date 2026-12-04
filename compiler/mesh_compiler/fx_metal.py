@@ -3658,6 +3658,8 @@ class FXCompileStats:
     air_compile_ms: float = 0.0
     est_exposed_comm_us: float = 0.0
     fabric_relay_edges: int = 0
+    crossing_dma_entries: int = 0
+    page_table_is_mesh0: bool = False
 
 
 def _resolve_metal_interconnect_fabric(
@@ -7004,7 +7006,7 @@ def _emit_compiled_metal_from_ir(
     wm_str: str = "auto",
     unified_page_table: bool = True,
     page_table_page_bytes: int = 4096,
-    use_mesh0_page_table: bool = False,
+    use_mesh0_page_table: bool | None = None,
     ring_transfers: tuple[RingWeightTransfer, ...] = (),
     shared_page_table_from: CompiledFXMetal | None = None,
     absorb_kv_buffers: tuple[str, ...] = (),
@@ -7421,11 +7423,12 @@ def _emit_compiled_metal_from_ir(
         else:
             pt_base_bytes = 0
             extra_pages = (max(0, int(page_table_reserve_bytes)) + pb - 1) // pb
+            eff_use_mesh0 = (world_size > 1) if use_mesh0_page_table is None else bool(use_mesh0_page_table)
             pt_bid = lib.mesh_graph_set_page_table_pool(
                 handle,
                 int(pt_plan.total_pages) + extra_pages,
                 pb,
-                1 if use_mesh0_page_table else 0,
+                1 if eff_use_mesh0 else 0,
             )
         if pt_bid < 0:
             lib.mesh_graph_destroy(handle)
@@ -7650,6 +7653,8 @@ def _emit_compiled_metal_from_ir(
         air_compile_ms=air_artifact.compile_ms if air_artifact is not None else 0.0,
         est_exposed_comm_us=est_exposed_comm_us,
         fabric_relay_edges=fabric_relay_edges,
+        crossing_dma_entries=pt_plan.crossing_dma_entries if pt_plan is not None else 0,
+        page_table_is_mesh0=bool(getattr(lib, "mesh_graph_page_table_is_mesh0", lambda _h: 0)(handle)),
     )
     return CompiledFXMetal(
         lib,
@@ -7684,7 +7689,7 @@ def compile_fx_to_metal(
     kv_policy: MixedKVPolicy | None = None,
     unified_page_table: bool = True,
     page_table_page_bytes: int = 4096,
-    use_mesh0_page_table: bool = False,
+    use_mesh0_page_table: bool | None = None,
     ring_transfers: tuple[RingWeightTransfer, ...] = (),
     shared_page_table_from: CompiledFXMetal | None = None,
     absorb_kv_buffers: tuple[str, ...] = (),

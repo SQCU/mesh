@@ -68,7 +68,8 @@ struct alignas(64) Doorbell {
   uint32_t last_bytes;
   uint32_t red_op;
   uint32_t concurrent_engine;
-  uint32_t pad[5];
+  uint32_t src_page_override;
+  uint32_t pad[4];
 };
 static_assert(sizeof(Doorbell) == 64, "Doorbell cache line");
 
@@ -3466,6 +3467,7 @@ struct mesh_graph {
   uint32_t page_table_page_bytes = 4096;
   bool page_table_is_mesh0 = false;
   uint32_t page_table_mesh0_base = 0;
+  bool zero_copy_tx_safe = false;
   uint64_t transient_raw_bytes = 0;
   uint64_t transient_peak_bytes = 0;
   uint64_t bound_transient_gen = 0;
@@ -3981,7 +3983,9 @@ static void submit_db(mesh_graph *g, const Doorbell &d) {
     static thread_local std::vector<struct mesh_xfer> rw_xfers;
     rw_xfers.clear();
     const uint32_t ppf = rw.pages_per_frame;
-    const uint32_t src0 = rw.src_base_page + d.g_slot * ppf;
+    const uint32_t src0 = (d.src_page_override != MESH_PAGE_NONE)
+                              ? d.src_page_override
+                              : (rw.src_base_page + d.g_slot * ppf);
     const uint32_t dst_node = g->nodes[rw.dst_rank];
     const uint32_t *dland = rw.land[rw.dst_rank].data() + static_cast<size_t>(d.g_slot) * ppf;
     for (uint32_t p = 0; p < ppf; ++p) {
@@ -3999,7 +4003,9 @@ static void submit_db(mesh_graph *g, const Doorbell &d) {
   static thread_local std::vector<struct mesh_red_xfer> rxfers;
   static thread_local std::vector<struct mesh_xfer> xfers;
   const uint32_t ppf = d.n_pages;
-  const uint32_t src0 = c.src_base_page + d.g_slot * ppf * c.tx_frames;
+  const uint32_t src0 = (d.src_page_override != MESH_PAGE_NONE)
+                            ? d.src_page_override
+                            : (c.src_base_page + d.g_slot * ppf * c.tx_frames);
 
   if (d.kind == DB_REDUCE) {
     rxfers.clear();
@@ -4165,7 +4171,8 @@ static void worker_fn(mesh_graph *g) {
 }
 
 static uint32_t alloc_db(mesh_graph *g, uint32_t kind, uint32_t cid, uint32_t g_slot,
-                         uint32_t n_pages, uint32_t last_bytes, uint8_t red_op, uint64_t &out_seq, bool concurrent_engine = false) {
+                         uint32_t n_pages, uint32_t last_bytes, uint8_t red_op, uint64_t &out_seq,
+                         bool concurrent_engine = false, uint32_t src_page_override = MESH_PAGE_NONE) {
   const uint64_t seq = g->db_encode_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
   while (seq - g->ret_head.load(std::memory_order_acquire) >= kDbRingSize - 4) usleep(10);
   const uint32_t slot = static_cast<uint32_t>((seq - 1) & kDbRingMask);
@@ -4173,6 +4180,7 @@ static uint32_t alloc_db(mesh_graph *g, uint32_t kind, uint32_t cid, uint32_t g_
   d.pub_seq.store(0, std::memory_order_relaxed);
   d.ret_seq.store(0, std::memory_order_relaxed);
   d.concurrent_engine = concurrent_engine;
+  d.src_page_override = src_page_override;
   d.kind = kind;
   d.cid = cid;
   d.g_slot = g_slot;
@@ -4187,6 +4195,33 @@ static uint32_t alloc_db(mesh_graph *g, uint32_t kind, uint32_t cid, uint32_t g_
   }
   g->worker_cv.notify_one();
   return slot;
+}
+
+static inline uint32_t buf_mesh0_page_at(const mesh_graph *g, id<MTLBuffer> mtl, uint64_t off, uint64_t nbytes) {
+  if (!g || !g->attached || !mtl || nbytes == 0u) return MESH_PAGE_NONE;
+  if (g->page_table_is_mesh0 && mtl == g->page_table_buf &&
+      (off % MESH_PAGE_BYTES) == 0u &&
+      (off + nbytes) <= g->page_table_bytes) {
+    return g->page_table_mesh0_base + static_cast<uint32_t>(off / MESH_PAGE_BYTES);
+  }
+  if (g->arena_buf && mtl == g->arena_buf && off >= g->arena_bias &&
+      ((off - g->arena_bias) % MESH_PAGE_BYTES) == 0u &&
+      (off + nbytes) <= [g->arena_buf length]) {
+    return static_cast<uint32_t>((off - g->arena_bias) / MESH_PAGE_BYTES);
+  }
+  return MESH_PAGE_NONE;
+}
+
+static inline void encode_doorbell_pub(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
+                                       uint32_t db_slot, uint64_t seq) {
+  const uint64_t args[2] = {db_slot, seq};
+  const uint32_t retire = 0u;
+  [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ep_doorbell")];
+  [enc setBuffer:g->db_buf offset:0 atIndex:0];
+  [enc setBytes:args length:sizeof(args) atIndex:1];
+  [enc setBytes:&retire length:sizeof(retire) atIndex:2];
+  [enc setBuffer:g->counter_buf offset:0 atIndex:3];
+  [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
 }
 
 static inline void emit_buf_barrier(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> b) {
@@ -4208,10 +4243,15 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
   uint64_t seq = 0;
   const bool is_packed = do_pub && packed_wire(c->wire_mode);
   const uint32_t wmode = do_pub ? (is_packed ? 3u : static_cast<uint32_t>(c->wire_mode)) : 3u;
+  const bool zc_lin_pub = do_pub && !is_packed && g->zero_copy_tx_safe &&
+                          !(c->wire_mode == MG_WIRE_F32 && op.dtype == MG_DTYPE_BF16);
+  const uint32_t zc_by_page = zc_lin_pub
+                                  ? buf_mesh0_page_at(g, by.mtl, by.off, uint64_t(M) * N * (op.dtype == MG_DTYPE_F32 ? 4u : 2u))
+                                  : MESH_PAGE_NONE;
 
   if (do_pub && !is_packed) {
     const uint32_t kind = (c->wire_mode == MG_WIRE_GATHER) ? DB_GATHER : DB_REDUCE;
-    db_slot = alloc_db(g, kind, op.u[3], g_slot, c->pages_per_frame, c->last_page_bytes, c->red_op, seq);
+    db_slot = alloc_db(g, kind, op.u[3], g_slot, c->pages_per_frame, c->last_page_bytes, c->red_op, seq, false, zc_by_page);
     c->active_db_slot = db_slot;
     c->active_db_seq = seq;
   }
@@ -4220,7 +4260,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
   const NSUInteger done_off = do_pub ? (static_cast<NSUInteger>(op.u[3] & 63u) * 64u) : 0;
 
   if (op.dtype == MG_DTYPE_BF16) {
-    if (!do_pub && g->lib_air && M >= 32u && (K % 64u == 0u)) {
+    if ((!do_pub || zc_by_page != MESH_PAGE_NONE) && g->lib_air && M >= 32u && (K % 64u == 0u)) {
       struct AirCand { uint32_t bm, bn, ntg; };
       AirCand cands[4];
       const uint32_t tgs_128x64 = (M / 128u) * (N / 64u);
@@ -4248,6 +4288,10 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
             [enc setBuffer:by.mtl offset:by.off atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(M / cands[ci].bm, N / cands[ci].bn, 1)
                 threadsPerThreadgroup:MTLSizeMake(cands[ci].ntg, 1, 1)];
+            if (do_pub && zc_by_page != MESH_PAGE_NONE) {
+              if (concurrent) emit_buf_barrier(enc, by.mtl);
+              encode_doorbell_pub(g, enc, db_slot, seq);
+            }
             return;
           }
         }
@@ -4401,11 +4445,20 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
                                 uint32_t cid, uint32_t g_slot, uint32_t dtype) {
   CrossingSlot &c = g->crossings[cid];
   const bool is_gather = gather_wire(c.wire_mode);
+  const bool widen = (c.wire_mode == MG_WIRE_F32 && dtype == MG_DTYPE_BF16);
+  const bool can_zc = !packed_wire(c.wire_mode) && !widen && g->zero_copy_tx_safe;
+  const uint32_t zc_page = can_zc
+                               ? buf_mesh0_page_at(g, bx.mtl, bx.off, static_cast<uint64_t>(c.n_elems) * c.esize)
+                               : MESH_PAGE_NONE;
   uint64_t seq = 0;
   const uint32_t db_slot = alloc_db(g, is_gather ? DB_GATHER : DB_REDUCE, cid, g_slot,
-                                    c.pages_per_frame, c.last_page_bytes, c.red_op, seq);
+                                    c.pages_per_frame, c.last_page_bytes, c.red_op, seq, false, zc_page);
   c.active_db_slot = db_slot;
   c.active_db_seq = seq;
+  if (zc_page != MESH_PAGE_NONE) {
+    encode_doorbell_pub(g, enc, db_slot, seq);
+    return;
+  }
   const NSUInteger send_off = g->arena_bias + static_cast<NSUInteger>(c.src_base_page + g_slot * c.pages_per_frame) * MESH_PAGE_BYTES;
   const NSUInteger done_off = static_cast<NSUInteger>(cid & 63u) * 64u;
   if (packed_wire(c.wire_mode)) {
@@ -4426,7 +4479,7 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:g->db_buf offset:0 atIndex:2];
     [enc setBuffer:g->counter_buf offset:done_off atIndex:3];
     const uint32_t cfg[5] = {c.n_elems, db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32),
-                             (c.wire_mode == MG_WIRE_F32 && dtype == MG_DTYPE_BF16) ? 1u : 0u};
+                             widen ? 1u : 0u};
     [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
     const NSUInteger n4 = c.n_elems / 4u;
     [enc dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(n4, 256), 1, 1)];
@@ -4499,17 +4552,24 @@ static void encode_ep(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const mes
       fence();
     }
     if (ranks == 1) return;
+    const uint64_t ep_local_off = uint64_t(cfg.offsets[me]) * cfg.row_bytes;
+    const uint32_t zc_ep_page =
+        (!combine && (ep_local_off % MESH_PAGE_BYTES) == 0u)
+            ? buf_mesh0_page_at(g, ring.mtl, ring_off + ep_local_off, uint64_t(cfg.pages) * MESH_PAGE_BYTES)
+            : MESH_PAGE_NONE;
     c.active_db_slot = alloc_db(g, c.ep_reduce ? DB_REDUCE : DB_GATHER, op.u[0], slot, cfg.pages, c.last_page_bytes,
-                                c.red_op, c.active_db_seq, event_wait);
-    const NSUInteger tx =
-        g->arena_bias + (c.src_base_page + NSUInteger(slot) * cfg.pages * c.tx_frames) * MESH_PAGE_BYTES;
-    [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ep_send_pages")];
-    [enc setBuffer:ring.mtl offset:ring_off atIndex:0];
-    [enc setBuffer:g->arena_buf offset:tx atIndex:1];
-    [enc setBytes:&cfg length:sizeof(cfg) atIndex:2];
-    [enc dispatchThreads:MTLSizeMake(NSUInteger(cfg.pages) * (MESH_PAGE_BYTES / 2), c.tx_frames, 1)
-        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    emit_buf_barrier(enc, g->arena_buf);
+                                c.red_op, c.active_db_seq, event_wait, zc_ep_page);
+    if (zc_ep_page == MESH_PAGE_NONE) {
+      const NSUInteger tx =
+          g->arena_bias + (c.src_base_page + NSUInteger(slot) * cfg.pages * c.tx_frames) * MESH_PAGE_BYTES;
+      [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ep_send_pages")];
+      [enc setBuffer:ring.mtl offset:ring_off atIndex:0];
+      [enc setBuffer:g->arena_buf offset:tx atIndex:1];
+      [enc setBytes:&cfg length:sizeof(cfg) atIndex:2];
+      [enc dispatchThreads:MTLSizeMake(NSUInteger(cfg.pages) * (MESH_PAGE_BYTES / 2), c.tx_frames, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      emit_buf_barrier(enc, g->arena_buf);
+    }
     bell(0);
     return;
   }
@@ -8743,29 +8803,25 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             break;
           }
           if (me == rw.donor_rank && phase != 2u) {
+            const uint32_t zc_rw_page = buf_mesh0_page_at(g, bsrc.mtl, bsrc.off, nbytes);
             uint64_t seq = 0;
             const uint32_t db_slot = alloc_db(g, DB_RING_WEIGHT, op.u[3], g_slot,
-                                              rw.pages_per_frame, rw.last_page_bytes, 0, seq);
+                                              rw.pages_per_frame, rw.last_page_bytes, 0, seq, false, zc_rw_page);
             rw.active_db_slot = db_slot;
             rw.active_db_seq = seq;
-            const NSUInteger tx_off = g->arena_bias +
-                static_cast<NSUInteger>(rw.src_base_page + g_slot * rw.pages_per_frame) * MESH_PAGE_BYTES;
-            const uint32_t n_u16 = (nbytes + 1u) >> 1u;
-            [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ring_weight_send")];
-            [enc setBuffer:bsrc.mtl offset:bsrc.off atIndex:0];
-            [enc setBuffer:g->arena_buf offset:tx_off atIndex:1];
-            [enc setBytes:&n_u16 length:sizeof(n_u16) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(n_u16, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(n_u16, 256), 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            const uint64_t args[2] = {db_slot, seq};
-            const uint32_t retire = 0u;
-            [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ep_doorbell")];
-            [enc setBuffer:g->db_buf offset:0 atIndex:0];
-            [enc setBytes:args length:sizeof(args) atIndex:1];
-            [enc setBytes:&retire length:sizeof(retire) atIndex:2];
-            [enc setBuffer:g->counter_buf offset:0 atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            if (zc_rw_page == MESH_PAGE_NONE) {
+              const NSUInteger tx_off = g->arena_bias +
+                  static_cast<NSUInteger>(rw.src_base_page + g_slot * rw.pages_per_frame) * MESH_PAGE_BYTES;
+              const uint32_t n_u16 = (nbytes + 1u) >> 1u;
+              [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_ring_weight_send")];
+              [enc setBuffer:bsrc.mtl offset:bsrc.off atIndex:0];
+              [enc setBuffer:g->arena_buf offset:tx_off atIndex:1];
+              [enc setBytes:&n_u16 length:sizeof(n_u16) atIndex:2];
+              [enc dispatchThreads:MTLSizeMake(n_u16, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(n_u16, 256), 1, 1)];
+              emit_buf_barrier(enc, g->arena_buf);
+            }
+            encode_doorbell_pub(g, enc, db_slot, seq);
             // Keep donor's local page-table output slot valid if donor also consumes op.out[0]!
             if (nbytes > 0u && (bsrc.mtl != bdst.mtl || bsrc.off != bdst.off)) {
               const uint32_t n_u32 = (nbytes + 3u) >> 2u;
@@ -11599,6 +11655,10 @@ uint64_t mesh_graph_page_table_bytes(mesh_graph_t *g) {
   return g ? g->page_table_bytes : 0u;
 }
 
+int mesh_graph_page_table_is_mesh0(mesh_graph_t *g) {
+  return (g && g->page_table_is_mesh0) ? 1 : 0;
+}
+
 int mesh_graph_import_page_table_pool(mesh_graph_t *g, mesh_graph_t *src_graph) {
   if (!g || !src_graph || !src_graph->page_table_buf || src_graph->page_table_bytes == 0u) return -EINVAL;
   @autoreleasepool {
@@ -11834,6 +11894,7 @@ int mesh_graph_add_op(mesh_graph_t *g, const struct mesh_graph_op *op) {
       if (id < 0 || static_cast<size_t>(id) >= g->bufs.size()) return false;
       const auto &b = g->bufs[id];
       return b.nbytes >= bytes && (b.kind == MG_BUF_TRANSIENT ||
+          (b.kind == MG_BUF_VIEW && b.mtl && b.mtl.storageMode == MTLStorageModeShared) ||
           (b.kind == MG_BUF_STATE && b.pinned && b.mtl.storageMode == MTLStorageModeShared));
     };
     if (!fits(op->in[0], (combine ? rows : local)*dim*2) ||
@@ -12183,16 +12244,43 @@ int mesh_graph_compile(mesh_graph_t *g) {
     fuse_pack_i8_pass(g);
     build_concurrent_waves(g);
     if (g->world_size > 1 && !g->crossings.empty()) {
-      // Wave-interval-packed /mesh0 crossing pool: sequential crossings with matching shape
-      // share a ring of kCrossingRing physical TX + landing slabs (instead of 1 slab per layer).
-      constexpr uint32_t kCrossingRing = 8u;
-      struct PhysCrossingKey {
-        uint32_t ppf, tx_frames, land_per_gen, ep_flag, ded_id;
-        bool operator==(const PhysCrossingKey &o) const {
-          return ppf == o.ppf && tx_frames == o.tx_frames && land_per_gen == o.land_per_gen &&
-                 ep_flag == o.ep_flag && ded_id == o.ded_id;
+      // Exact wave-liveness interval coloring of /mesh0 crossing TX + landing slabs
+      // (replaces blind kCrossingRing=8 heuristic: sequential layers use 2 slabs instead of 8,
+      // while concurrent waves get exact conflict-free slabs even above 8).
+      const size_t nc = g->crossings.size();
+      std::vector<uint32_t> c_first_w(nc, UINT32_MAX), c_last_w(nc, 0u);
+      for (size_t oi = 0; oi < g->ops.size(); ++oi) {
+        const auto &op = g->ops[oi];
+        const uint32_t w = (oi < g->op_wave.size()) ? g->op_wave[oi] : static_cast<uint32_t>(oi);
+        uint32_t cid = UINT32_MAX;
+        if (op.kind == MG_OP_LINEAR_PUBLISH) cid = op.u[3];
+        else if (op.kind == MG_OP_WCODEC_LINEAR_PUBLISH) cid = op.u[7];
+        else if (op.kind == MG_OP_MOE_GROUPED_WCODEC_PUBLISH) cid = op.u[5];
+        else if (op.kind == MG_OP_VOCAB_ARGMAX) cid = op.u[3];
+        else if (op.kind == MG_OP_HIER_SOFTMAX_REDUCE) cid = op.u[5];
+        else if (op.kind == MG_OP_ALLREDUCE || op.kind == MG_OP_CROSSING_SUM_NORM ||
+                 op.kind == MG_OP_CROSSING_SUM_SCONV || op.kind == MG_OP_ROUTER_SUBSPACE_ALLREDUCE ||
+                 ep_opcode(op.kind)) cid = op.u[0];
+        if (cid < nc) {
+          if (w < c_first_w[cid]) c_first_w[cid] = w;
+          if (w > c_last_w[cid]) c_last_w[cid] = w;
         }
-      };
+      }
+      // Extend each crossing's liveness to the next causal crossing wave so peer RDMA completes
+      // strictly before any physical TX/landing slab is reused.
+      std::vector<uint32_t> sorted_cw;
+      sorted_cw.reserve(nc);
+      for (size_t ci = 0; ci < nc; ++ci) {
+        if (c_first_w[ci] == UINT32_MAX) { c_first_w[ci] = static_cast<uint32_t>(ci); c_last_w[ci] = static_cast<uint32_t>(ci); }
+        sorted_cw.push_back(c_last_w[ci]);
+      }
+      std::sort(sorted_cw.begin(), sorted_cw.end());
+      sorted_cw.erase(std::unique(sorted_cw.begin(), sorted_cw.end()), sorted_cw.end());
+      for (size_t ci = 0; ci < nc; ++ci) {
+        auto it = std::upper_bound(sorted_cw.begin(), sorted_cw.end(), c_last_w[ci]);
+        if (it != sorted_cw.end()) c_last_w[ci] = *it;
+      }
+
       struct PhysCrossingSlab {
         uint32_t total_src_pages = 0;
         uint32_t land_per_gen = 0;
@@ -12200,14 +12288,13 @@ int mesh_graph_compile(mesh_graph_t *g) {
         uint32_t land_off = 0;
         id<MTLBuffer> decoded_sum = nil;
         uint32_t max_decoded_bytes = 0;
+        std::vector<std::pair<uint32_t, uint32_t>> live_intervals;
       };
       std::vector<PhysCrossingSlab> slabs;
-      std::vector<uint32_t> crossing_to_slab(g->crossings.size(), 0u);
-      // Group sequential non-EP crossings by (ppf, tx_frames, land_per_gen) into ring of size kCrossingRing
-      std::unordered_map<uint64_t, std::vector<uint32_t>> key_ring;
-      std::unordered_map<uint64_t, uint32_t> key_cursor;
+      std::vector<uint32_t> crossing_to_slab(nc, 0u);
+      std::unordered_map<uint64_t, std::vector<uint32_t>> key_slabs;
       uint32_t raw_tx_pages = 0, raw_land_idx = 0;
-      for (size_t ci = 0; ci < g->crossings.size(); ++ci) {
+      for (size_t ci = 0; ci < nc; ++ci) {
         auto &c = g->crossings[ci];
         c.total_src_pages = kGenSlots * c.pages_per_frame * c.tx_frames;
         const bool is_gather = c.is_argmax || (gather_wire(c.wire_mode) && !c.ep_reduce);
@@ -12216,27 +12303,33 @@ int mesh_graph_compile(mesh_graph_t *g) {
         raw_land_idx += kGenSlots * c.land_per_gen;
 
         const bool packable = !c.ep_crossing && !c.is_argmax;
-        uint32_t slab_idx = 0;
+        uint32_t slab_idx = UINT32_MAX;
         if (packable) {
           const uint64_t key = (uint64_t(c.pages_per_frame) << 32) | (uint64_t(c.tx_frames) << 16) | uint64_t(c.land_per_gen);
-          auto &ring = key_ring[key];
-          uint32_t cur = key_cursor[key]++;
-          if (ring.size() < kCrossingRing) {
+          auto &cand = key_slabs[key];
+          const uint32_t fw = c_first_w[ci], lw = c_last_w[ci];
+          for (uint32_t si : cand) {
+            bool conflict = false;
+            for (const auto &iv : slabs[si].live_intervals) {
+              if (fw <= iv.second && iv.first <= lw) { conflict = true; break; }
+            }
+            if (!conflict) { slab_idx = si; break; }
+          }
+          if (slab_idx == UINT32_MAX) {
             slab_idx = static_cast<uint32_t>(slabs.size());
             PhysCrossingSlab s{};
             s.total_src_pages = c.total_src_pages;
             s.land_per_gen = c.land_per_gen;
-            slabs.push_back(s);
-            ring.push_back(slab_idx);
-          } else {
-            slab_idx = ring[cur % kCrossingRing];
+            slabs.push_back(std::move(s));
+            cand.push_back(slab_idx);
           }
+          slabs[slab_idx].live_intervals.push_back({fw, lw});
         } else {
           slab_idx = static_cast<uint32_t>(slabs.size());
           PhysCrossingSlab s{};
           s.total_src_pages = c.total_src_pages;
           s.land_per_gen = c.land_per_gen;
-          slabs.push_back(s);
+          slabs.push_back(std::move(s));
         }
         if (!c.ep_crossing && (c.wire_mode == MG_WIRE_HAD6_PK || c.wire_mode == MG_WIRE_NVFP4_PK)) {
           slabs[slab_idx].max_decoded_bytes = std::max<uint32_t>(slabs[slab_idx].max_decoded_bytes, c.n_elems * 2u);
@@ -12597,6 +12690,7 @@ double mesh_graph_run(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps,
       std::sort(step_ms.begin(), step_ms.end());
       return step_ms[step_ms.size() / 2];
     }
+    g->zero_copy_tx_safe = (n_steps == 1u);
     for (uint32_t w = 0; w < warm_steps; w++) {
       id<MTLCommandBuffer> cb = encode_step(g, 0);
       [cb commit];
@@ -12731,12 +12825,14 @@ double mesh_graph_run_fused(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_ste
   }
   @autoreleasepool {
     bind_shared_transient(g);
+    g->zero_copy_tx_safe = true;
     if (warm_steps > 0) {
       id<MTLCommandBuffer> wcb = [g->q commandBufferWithUnretainedReferences];
       id<MTLComputeCommandEncoder> wenc = g->use_concurrent
           ? [wcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
           : [wcb computeCommandEncoder];
-      for (uint32_t w = 0; w < warm_steps; w++) {
+      g->zero_copy_tx_safe = (n_steps == 1u);
+    for (uint32_t w = 0; w < warm_steps; w++) {
         if (w > 0u && g->use_concurrent) emit_wave_barrier(g, wenc, w);
         const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
         encode_ops_into(g, wcb, wenc, 0, g_slot);
