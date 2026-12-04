@@ -2849,39 +2849,32 @@ entry:
             if is_f32
             else "  %px = getelementptr inbounds bfloat, bfloat addrspace(1)* %X, i64 %idx\n  %xb = load bfloat, bfloat addrspace(1)* %px, align 2\n  %xf = fpext bfloat %xb to float"
         )
-        ld_res = ""
-        v_nm = "%xf"
-        if has_res:
-            ld_res = (
-                "  %pr = getelementptr inbounds float, float addrspace(1)* %RES, i64 %idx\n  %rf = load float, float addrspace(1)* %pr, align 4\n  %vf = fadd fast float %xf, %rf"
-                if is_f32
-                else "  %pr = getelementptr inbounds bfloat, bfloat addrspace(1)* %RES, i64 %idx\n  %rb = load bfloat, bfloat addrspace(1)* %pr, align 2\n  %rf = fpext bfloat %rb to float\n  %vf = fadd fast float %xf, %rf"
-            )
-            v_nm = "%vf"
         ld_x2 = ld_x.replace("%px", "%px2").replace("%xf", "%xf2").replace("%xb", "%xb2").replace("%idx", "%idx2")
-        ld_res2 = ld_res.replace("%pr", "%pr2").replace("%rf", "%rf2").replace("%rb", "%rb2").replace("%vf", "%vf2").replace("%xf", "%xf2").replace("%idx", "%idx2")
-        v2_nm = "%vf2" if has_res else "%xf2"
         w_mul = ""
-        out_f = "%rn"
+        nv_nm = "%rn"
         if has_w:
             w_mul = (
                 "  %pw = getelementptr inbounds float, float addrspace(1)* %W, i64 %c2_64\n  %wf = load float, float addrspace(1)* %pw, align 4\n  %rw = fmul fast float %rn, %wf"
                 if is_f32
-                else "  %pw = getelementptr inbounds bfloat, bfloat addrspace(1)* %W, i64 %c2_64\n  %wb = load bfloat, bfloat addrspace(1)* %pw, align 2\n  %wf = fpext bfloat %wb to float\n  %rw = fmul fast float %rn, %wf"
+                else "  %pw = getelementptr inbounds bfloat, bfloat addrspace(1)* %W, i64 %c2_64\n  %wb = load bfloat, bfloat addrspace(1)* %pw, align 2\n  %wf = fpext bfloat %wb to float\n  %rnb = fptrunc float %rn to bfloat\n  %rnf = fpext bfloat %rnb to float\n  %rw = fmul fast float %rnf, %wf"
             )
-            out_f = "%rw"
-        st_h = ""
-        if has_out1:
-            st_h = (
-                f"  %ph = getelementptr inbounds float, float addrspace(1)* %H, i64 %idx2\n  store float {v2_nm}, float addrspace(1)* %ph, align 4\n"
+            nv_nm = "%rw"
+        add_res = ""
+        h_nm = nv_nm
+        if has_res:
+            add_res = (
+                f"  %pr2 = getelementptr inbounds float, float addrspace(1)* %RES, i64 %idx2\n  %rf2 = load float, float addrspace(1)* %pr2, align 4\n  %hv = fadd fast float %rf2, {nv_nm}"
                 if is_f32
-                else f"  %hb = fptrunc float {v2_nm} to bfloat\n  %ph = getelementptr inbounds bfloat, bfloat addrspace(1)* %H, i64 %idx2\n  store bfloat %hb, bfloat addrspace(1)* %ph, align 2\n"
+                else f"  %nvb = fptrunc float {nv_nm} to bfloat\n  %nvf = fpext bfloat %nvb to float\n  %pr2 = getelementptr inbounds bfloat, bfloat addrspace(1)* %RES, i64 %idx2\n  %rb2 = load bfloat, bfloat addrspace(1)* %pr2, align 2\n  %rf2 = fpext bfloat %rb2 to float\n  %hv = fadd fast float %rf2, %nvf"
             )
-        st_y = st_h + (
-            f"  %py = getelementptr inbounds float, float addrspace(1)* %Y, i64 %idx2\n  store float {out_f}, float addrspace(1)* %py, align 4"
+            h_nm = "%hv"
+        h_out_ptr = "%H" if has_out1 else "%Y"
+        st_h0 = (
+            f"  %ph = getelementptr inbounds float, float addrspace(1)* {h_out_ptr}, i64 %idx2\n  store float {h_nm}, float addrspace(1)* %ph, align 4"
             if is_f32
-            else f"  %yb = fptrunc float {out_f} to bfloat\n  %py = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %idx2\n  store bfloat %yb, bfloat addrspace(1)* %py, align 2"
+            else f"  %hb = fptrunc float {h_nm} to bfloat\n  %ph = getelementptr inbounds bfloat, bfloat addrspace(1)* {h_out_ptr}, i64 %idx2\n  store bfloat %hb, bfloat addrspace(1)* %ph, align 2\n  %hf = fpext bfloat %hb to float"
         )
+        h_sq_v = h_nm if is_f32 else "%hf"
         red_ir = (
             "  %tot = call fast float @air.simd_sum.f32(float %ss) #15"
             if nsg == 1
@@ -2905,6 +2898,65 @@ sy_sm:
         )
         sm_decl = f"{sm_nm} = internal unnamed_addr addrspace(3) global [{nsg} x float] undef, align 16\n" if nsg > 1 else ""
         p2_pred = "%sy_sm" if nsg > 1 else "%red"
+        pass2_ir = ""
+        l2_exit = "%done"
+        l2_ss_phi = ""
+        l2_ss_upd = ""
+        if has_out1:
+            l2_exit = "%red2"
+            l2_ss_phi = "\n  %ss2 = phi float [ 0.000000e+00, " + p2_pred + " ], [ %ss2_n, %l2_b ]"
+            l2_ss_upd = f"\n  %h2sq = fmul fast float {h_sq_v}, {h_sq_v}\n  %ss2_n = fadd fast float %ss2, %h2sq"
+            red2_ir = (
+                "  %tot2 = call fast float @air.simd_sum.f32(float %ss2) #15"
+                if nsg == 1
+                else f"""  %sgv2 = call fast float @air.simd_sum.f32(float %ss2) #15
+  %l02 = icmp eq i32 %lane, 0
+  br i1 %l02, label %st_sm2, label %sy_sm2
+st_sm2:
+  %sg642 = zext i32 %sg to i64
+  %psm2a = getelementptr inbounds [{nsg} x float], [{nsg} x float] addrspace(3)* {sm_nm}, i64 0, i64 %sg642
+  store float %sgv2, float addrspace(3)* %psm2a, align 4
+  br label %sy_sm2
+sy_sm2:
+  call void @air.wg.barrier(i32 2, i32 1) #15
+  %in_s2 = icmp ult i32 %lane, {nsg}
+  %li2 = select i1 %in_s2, i32 %lane, i32 0
+  %li642 = zext i32 %li2 to i64
+  %psm2b = getelementptr inbounds [{nsg} x float], [{nsg} x float] addrspace(3)* {sm_nm}, i64 0, i64 %li642
+  %vsm2 = load float, float addrspace(3)* %psm2b, align 4
+  %vin2 = select i1 %in_s2, float %vsm2, float 0.000000e+00
+  %tot2 = call fast float @air.simd_sum.f32(float %vin2) #15"""
+            )
+            p3_pred = "%sy_sm2" if nsg > 1 else "%red2"
+            ld_h3 = (
+                "  %ph3 = getelementptr inbounds float, float addrspace(1)* %H, i64 %idx3\n  %hf3 = load float, float addrspace(1)* %ph3, align 4"
+                if is_f32
+                else "  %ph3 = getelementptr inbounds bfloat, bfloat addrspace(1)* %H, i64 %idx3\n  %hb3 = load bfloat, bfloat addrspace(1)* %ph3, align 2\n  %hf3 = fpext bfloat %hb3 to float"
+            )
+            st_y3 = (
+                "  %py3 = getelementptr inbounds float, float addrspace(1)* %Y, i64 %idx3\n  store float %rn3, float addrspace(1)* %py3, align 4"
+                if is_f32
+                else "  %yb3 = fptrunc float %rn3 to bfloat\n  %py3 = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %idx3\n  store bfloat %yb3, bfloat addrspace(1)* %py3, align 2"
+            )
+            pass2_ir = f"""red2:
+{red2_ir}
+  %mn2 = fmul fast float %tot2, {inv_k_hex}
+  %me2 = fadd fast float %mn2, %eps
+  %inv_r2 = call fast float @air.fast_rsqrt.f32(float %me2) #11
+  br label %l3
+l3:
+  %c3 = phi i32 [ %tid, {p3_pred} ], [ %c3_n, %l3_b ]
+  %in3 = icmp ult i32 %c3, {K}
+  br i1 %in3, label %l3_b, label %done
+l3_b:
+  %c3_64 = zext i32 %c3 to i64
+  %idx3 = add nuw nsw i64 %base, %c3_64
+{ld_h3}
+  %rn3 = fmul fast float %hf3, %inv_r2
+{st_y3}
+  %c3_n = add nuw i32 %c3, {nthr}
+  br label %l3
+"""
         ir = f"""
 {sm_decl}define void @{name}({", ".join(params)}) local_unnamed_addr #0 {{
 entry:
@@ -2935,20 +2987,20 @@ red:
   %inv_r = call fast float @air.fast_rsqrt.f32(float %me) #11
   br label %l2
 l2:
-  %c2 = phi i32 [ %tid, {p2_pred} ], [ %c2_n, %l2_b ]
+  %c2 = phi i32 [ %tid, {p2_pred} ], [ %c2_n, %l2_b ]{l2_ss_phi}
   %in2 = icmp ult i32 %c2, {K}
-  br i1 %in2, label %l2_b, label %done
+  br i1 %in2, label %l2_b, label {l2_exit}
 l2_b:
   %c2_64 = zext i32 %c2 to i64
   %idx2 = add nuw nsw i64 %base, %c2_64
 {ld_x2}
-{ld_res2}
-  %rn = fmul fast float {v2_nm}, %inv_r
+  %rn = fmul fast float %xf2, %inv_r
 {w_mul}
-{st_y}
+{add_res}
+{st_h0}{l2_ss_upd}
   %c2_n = add nuw i32 %c2, {nthr}
   br label %l2
-done:
+{pass2_ir}done:
   ret void
 }}
 """
