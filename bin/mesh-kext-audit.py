@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Static safety & ABI verifier for EL1 XNU-linked kexts (mesh-uk.kext).
 
-Enforces invariants K1-K8 from design/SPEC-mesh-uk-el1-safety.md before any
+Enforces invariants K1-K10 from design/SPEC-mesh-uk-el1-safety.md before any
 EL1 binary may be deployed to a headless M6 canary pair. Zero numpy dependency.
 """
 
@@ -100,9 +100,18 @@ def audit_source(path: Path, *, allow_el0_mmio: bool = False) -> list[str]:
         if banned in src:
             viols.append(f"K2[{path.name}]: banned blocking/panic API '{banned}' found")
 
-    if re.search(r"->\s*closeGate\s*\(", src) and re.search(r"Thunderbolt", src):
+    # Allow closeGate() ONLY when immediately bracketing completeAllCommands() on an
+    # IOThunderbolt*Queue (verified against KDK 26B131: completeAllCommands does not
+    # acquire the workloop gate internally, whereas allocate/start/stop/shutdown/deallocate do).
+    bracketed_complete_re = re.compile(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*->\s*closeGate\s*\(\s*\)\s*;\s*"
+        r"\1\s*->\s*completeAllCommands\s*\([^)]*\)\s*;\s*"
+        r"\1\s*->\s*openGate\s*\(\s*\)\s*;"
+    )
+    src_no_bracketed_cg = bracketed_complete_re.sub("", src)
+    if re.search(r"->\s*closeGate\s*\(", src_no_bracketed_cg) and re.search(r"Thunderbolt", src):
         viols.append(
-            f"K2[{path.name}]: calling closeGate() on Thunderbolt object risks IOServiceTerminateThread deadlock"
+            f"K2[{path.name}]: calling closeGate() on Thunderbolt object outside immediate completeAllCommands() bracket risks IOServiceTerminateThread deadlock"
         )
 
     # Check no terminate() or IOKit blocking call strictly between IOLockLock and IOLockUnlock.
@@ -110,7 +119,10 @@ def audit_source(path: Path, *, allow_el0_mmio: bool = False) -> list[str]:
         locked_region = m.group(1)
         if re.search(r"\bterminate\s*\(", locked_region):
             viols.append(f"K2[{path.name}]: terminate() invoked while holding IOLockLock")
-        if re.search(r"\b(IOSleep|IODelay|withController|serviceMatching|getMatchingServices)\s*\(", locked_region):
+        if re.search(
+            r"\b(IOSleep|IODelay|withController|serviceMatching|getMatchingServices|closeGate|openGate|allocate|deallocate|shutdown|completeAllCommands)\s*\(",
+            locked_region,
+        ):
             viols.append(f"K2[{path.name}]: blocking/IOKit call invoked while holding leaf IOLockLock")
 
     # K3: Every while/for loop in EL1 must carry a bounded iteration or deadline check.
@@ -211,6 +223,36 @@ def audit_source(path: Path, *, allow_el0_mmio: bool = False) -> list[str]:
             f"K9[{path.name}]: forbidden IOThunderboltController::copyMapper() (IOThunderboltMultiMapper IOVA mismatch hazard); bind a single per-ring IODARTMapper (mapper-acio*-tx-2) instead"
         )
 
+    # K10: Stage 2 NHI ring gate hygiene & teardown ordering in quiesceSession().
+    if uses_tb_queue:
+        # Every completeAllCommands() call must be strictly bracketed by closeGate()/openGate().
+        if re.search(r"->\s*completeAllCommands\s*\(", src_no_bracketed_cg):
+            viols.append(
+                f"K10[{path.name}]: completeAllCommands() called without immediate closeGate()/openGate() bracket on same queue"
+            )
+        q_bodies = extract_function_body(
+            src, r"[A-Za-z_][A-Za-z0-9_:*&\s]+::\s*quiesceSession\s*\([^)]*\)[^{;]*\{"
+        )
+        if not q_bodies:
+            viols.append(
+                f"K10[{path.name}]: IOThunderbolt*Queue used without quiesceSession() teardown path"
+            )
+        for sig, body in q_bodies:
+            ring_pos = -1
+            for tok in ("releaseRingsLockedSafe(", "->deallocate("):
+                pos = body.find(tok)
+                if pos >= 0 and (ring_pos < 0 or pos < ring_pos):
+                    ring_pos = pos
+            if ring_pos < 0:
+                viols.append(
+                    f"K10[{path.name}]: {sig} does not quiesce/deallocate IOThunderbolt*Queue rings"
+                )
+            unpin_pos = body.find("unpinBufferLockedSafe(")
+            if ring_pos >= 0 and unpin_pos >= 0 and ring_pos > unpin_pos:
+                viols.append(
+                    f"K10[{path.name}]: {sig} unpins DART buffers before quiescing/deallocating NHI rings"
+                )
+
     return viols
 
 
@@ -310,7 +352,7 @@ def main() -> int:
             print(f"  - {v}", file=sys.stderr)
         return 2
 
-    print("MESH-KEXT-AUDIT PASSED (K1-K8 verified, 0 violations)")
+    print("MESH-KEXT-AUDIT PASSED (K1-K10 verified, 0 violations)")
     return 0
 
 

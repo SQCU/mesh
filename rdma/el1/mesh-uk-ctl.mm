@@ -22,6 +22,8 @@ enum MeshUKSelector : uint32_t {
 	kMeshUKSelUnpinBuffer = 4,
 	kMeshUKSelAttachEvents = 5,
 	kMeshUKSelArmLoopback = 6,
+	kMeshUKSelRingAlloc = 7,
+	kMeshUKSelRingFree = 8,
 };
 
 static double mach_ticks_to_us(uint64_t dt) {
@@ -163,13 +165,41 @@ static int run_stage1_event_loopback(io_connect_t conn, int iters) {
 	return 0;
 }
 
+static int run_stage2_rings(io_connect_t conn, uint32_t ctrl_idx, uint32_t ring_size) {
+	uint64_t in[2] = {(uint64_t)ctrl_idx, (uint64_t)ring_size};
+	uint64_t out[4] = {0};
+	uint32_t cnt = 4;
+	kern_return_t kr = IOConnectCallScalarMethod(conn, kMeshUKSelRingAlloc, in, 2, out, &cnt);
+	if (kr != KERN_SUCCESS) {
+		fprintf(stderr, "Stage2 RING_ALLOC(ctrl=%u, size=%u) failed: 0x%x\n", ctrl_idx, ring_size, kr);
+		return 1;
+	}
+	uint16_t txHop = (uint16_t)(out[0] >> 16);
+	uint16_t rxHop = (uint16_t)(out[0] & 0xFFFFu);
+	printf("[Stage 2 NHI Ring] ctrl=%u size=%u tx_hop=%u rx_hop=%u tx_desc=%llu B rx_desc=%llu B per_ring_mapper_mask=0x%llx\n",
+	       ctrl_idx, ring_size, txHop, rxHop, out[1], out[2], out[3]);
+
+	uint64_t fout = 0;
+	uint32_t fcnt = 1;
+	kr = IOConnectCallScalarMethod(conn, kMeshUKSelRingFree, nullptr, 0, &fout, &fcnt);
+	if (kr != KERN_SUCCESS || fout != 1) {
+		fprintf(stderr, "Stage2 RING_FREE failed: 0x%x\n", kr);
+		return 1;
+	}
+	return (out[1] > 0 && out[2] > 0 && out[3] == 0x3ULL) ? 0 : 1;
+}
+
 static int run_sigkill_stress(int cycles) {
-	printf("[Stage 1 SIGKILL Stress] running %d fork+pin+event+SIGKILL clientDied() cycles...\n", cycles);
+	printf("[Stage 1+2 SIGKILL Stress] running %d fork+ring+pin+event+SIGKILL clientDied() cycles...\n", cycles);
 	for (int c = 0; c < cycles; c++) {
 		pid_t pid = fork();
 		if (pid == 0) {
 			io_connect_t conn = open_mesh_uk();
 			if (!conn) _exit(2);
+			uint64_t rin[2] = {(uint64_t)(c % 3), 32ULL};
+			uint64_t rout[4] = {0};
+			uint32_t rcnt = 4;
+			if (IOConnectCallScalarMethod(conn, kMeshUKSelRingAlloc, rin, 2, rout, &rcnt) != KERN_SUCCESS) _exit(5);
 			id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
 			id<MTLBuffer> buf = [dev newBufferWithLength:(4 * 1024 * 1024) options:MTLResourceStorageModeShared];
 			uint64_t in[3] = {(uint64_t)(uintptr_t)buf.contents, 4 * 1024 * 1024, (uint64_t)(c % 3)};
@@ -182,7 +212,6 @@ static int run_sigkill_stress(int cycles) {
 			uint64_t eout[2] = {0};
 			uint32_t ecnt = 2;
 			if (IOConnectCallScalarMethod(conn, kMeshUKSelAttachEvents, ein, 2, eout, &ecnt) != KERN_SUCCESS) _exit(4);
-			// Intentionally hold open pinned DART buffer + attached events and wait to be SIGKILL'd!
 			kill(getpid(), SIGKILL);
 			_exit(0);
 		}
@@ -225,6 +254,11 @@ int main(int argc, char **argv) {
 		}
 		if (strcmp(mode, "events") == 0 || strcmp(mode, "all") == 0) {
 			rc |= run_stage1_event_loopback(conn, 50);
+		}
+		if (strcmp(mode, "rings") == 0 || strcmp(mode, "all") == 0) {
+			for (uint32_t c = 0; c < 3; c++) {
+				rc |= run_stage2_rings(conn, c, 32);
+			}
 		}
 		uint64_t qout = 0;
 		uint32_t qcnt = 1;

@@ -40,6 +40,79 @@ public:
 	    __asm__("__ZN20IOSurfaceSharedEvent15signalCompletedEy");
 };
 
+class IOThunderboltController : public IOService {
+public:
+	// Opaque non-virtual handle; NEVER declare copyMapper() (K9).
+};
+
+class IOThunderboltTransmitQueue : public OSObject {
+public:
+	static IOThunderboltTransmitQueue *withController(IOThunderboltController *ctrl)
+	    __asm__("__ZN26IOThunderboltTransmitQueue14withControllerEP23IOThunderboltController");
+	IOReturn setRingSize(uint32_t ringSize)
+	    __asm__("__ZN26IOThunderboltTransmitQueue11setRingSizeEj");
+	IOReturn enableRawMode(bool enable)
+	    __asm__("__ZN26IOThunderboltTransmitQueue13enableRawModeEb");
+	IOReturn setPanicOnDoubleBuffer(bool enable)
+	    __asm__("__ZN26IOThunderboltTransmitQueue22setPanicOnDoubleBufferEb");
+	IOReturn allocate()
+	    __asm__("__ZN26IOThunderboltTransmitQueue8allocateEv");
+	IOReturn deallocate()
+	    __asm__("__ZN26IOThunderboltTransmitQueue10deallocateEv");
+	IOReturn start()
+	    __asm__("__ZN26IOThunderboltTransmitQueue5startEv");
+	IOReturn stop()
+	    __asm__("__ZN26IOThunderboltTransmitQueue4stopEv");
+	IOReturn shutdown()
+	    __asm__("__ZN26IOThunderboltTransmitQueue8shutdownEv");
+	void closeGate()
+	    __asm__("__ZN26IOThunderboltTransmitQueue9closeGateEv");
+	void openGate()
+	    __asm__("__ZN26IOThunderboltTransmitQueue8openGateEv");
+	void completeAllCommands(IOReturn status)
+	    __asm__("__ZN26IOThunderboltTransmitQueue19completeAllCommandsEi");
+	IOReturn getHopID(uint16_t *outHopID)
+	    __asm__("__ZN26IOThunderboltTransmitQueue8getHopIDEPt");
+	IOMapper *copyMapper() const
+	    __asm__("__ZNK26IOThunderboltTransmitQueue10copyMapperEv");
+	IOMemoryDescriptor *copyDescriptorMemory()
+	    __asm__("__ZN26IOThunderboltTransmitQueue20copyDescriptorMemoryEv");
+};
+
+class IOThunderboltReceiveQueue : public OSObject {
+public:
+	static IOThunderboltReceiveQueue *withController(IOThunderboltController *ctrl)
+	    __asm__("__ZN25IOThunderboltReceiveQueue14withControllerEP23IOThunderboltController");
+	IOReturn setRingSize(uint32_t ringSize)
+	    __asm__("__ZN25IOThunderboltReceiveQueue11setRingSizeEj");
+	IOReturn enableRawMode(bool enable)
+	    __asm__("__ZN25IOThunderboltReceiveQueue13enableRawModeEb");
+	IOReturn setPanicOnDoubleBuffer(bool enable)
+	    __asm__("__ZN25IOThunderboltReceiveQueue22setPanicOnDoubleBufferEb");
+	IOReturn allocate()
+	    __asm__("__ZN25IOThunderboltReceiveQueue8allocateEv");
+	IOReturn deallocate()
+	    __asm__("__ZN25IOThunderboltReceiveQueue10deallocateEv");
+	IOReturn start()
+	    __asm__("__ZN25IOThunderboltReceiveQueue5startEv");
+	IOReturn stop()
+	    __asm__("__ZN25IOThunderboltReceiveQueue4stopEv");
+	IOReturn shutdown()
+	    __asm__("__ZN25IOThunderboltReceiveQueue8shutdownEv");
+	void closeGate()
+	    __asm__("__ZN25IOThunderboltReceiveQueue9closeGateEv");
+	void openGate()
+	    __asm__("__ZN25IOThunderboltReceiveQueue8openGateEv");
+	void completeAllCommands(IOReturn status)
+	    __asm__("__ZN25IOThunderboltReceiveQueue19completeAllCommandsEi");
+	IOReturn getHopID(uint16_t *outHopID)
+	    __asm__("__ZN25IOThunderboltReceiveQueue8getHopIDEPt");
+	IOMapper *copyMapper() const
+	    __asm__("__ZNK25IOThunderboltReceiveQueue10copyMapperEv");
+	IOMemoryDescriptor *copyDescriptorMemory()
+	    __asm__("__ZN25IOThunderboltReceiveQueue20copyDescriptorMemoryEv");
+};
+
 enum MeshUKState : uint32_t {
 	kMeshUKDormant = 0,
 	kMeshUKLive = 1,
@@ -54,7 +127,9 @@ enum MeshUKSelector : uint32_t {
 	kMeshUKSelUnpinBuffer = 4,
 	kMeshUKSelAttachEvents = 5,
 	kMeshUKSelArmLoopback = 6,
-	kMeshUKSelCount = 7,
+	kMeshUKSelRingAlloc = 7,
+	kMeshUKSelRingFree = 8,
+	kMeshUKSelCount = 9,
 };
 
 class MeshUKProbe : public IOService {
@@ -71,6 +146,7 @@ public:
 	uint32_t meshState() const { return fState; }
 	bool isBuildAllowed() const { return fBuildAllowed; }
 	uint32_t countThunderboltControllersBounded() const;
+	IOThunderboltController *copyThunderboltControllerBounded(uint32_t targetIdx) const;
 	IOMapper *copyRingDartMapperBounded(uint32_t targetIdx) const;
 	void transitionState(MeshUKState next);
 
@@ -96,6 +172,7 @@ public:
 	                        void *reference) APPLE_KEXT_OVERRIDE;
 
 private:
+	void releaseRingsLockedSafe();
 	void unpinBufferLockedSafe();
 	void detachEventsLockedSafe();
 	void quiesceSession();
@@ -117,6 +194,10 @@ private:
 	                              IOExternalMethodArguments *args);
 	static IOReturn sArmLoopback(MeshUKProbeUserClient *target, void *ref,
 	                             IOExternalMethodArguments *args);
+	static IOReturn sRingAlloc(MeshUKProbeUserClient *target, void *ref,
+	                           IOExternalMethodArguments *args);
+	static IOReturn sRingFree(MeshUKProbeUserClient *target, void *ref,
+	                          IOExternalMethodArguments *args);
 
 	static const IOExternalMethodDispatch sMethods[kMeshUKSelCount];
 
@@ -124,6 +205,14 @@ private:
 	task_t fTask {nullptr};
 	IOLock *fSessionLock {nullptr};
 	bool fQuiesced {false};
+
+	// Stage 2 raw-mode NHI TX/RX ring state (strictly torn down BEFORE DART unmap in quiesceSession / clientDied).
+	IOThunderboltController *fRingCtrl {nullptr};
+	IOThunderboltTransmitQueue *fTxQueue {nullptr};
+	IOThunderboltReceiveQueue *fRxQueue {nullptr};
+	uint16_t fTxHopID {0};
+	uint16_t fRxHopID {0};
+	uint32_t fRingSize {0};
 
 	// Stage 1 DART-pinned buffer state (strictly released in quiesceSession / clientDied).
 	IOMemoryDescriptor *fPinnedMD {nullptr};
@@ -213,6 +302,42 @@ uint32_t MeshUKProbe::countThunderboltControllersBounded() const {
 	}
 	OSSafeReleaseNULL(it);
 	return count;
+}
+
+IOThunderboltController *MeshUKProbe::copyThunderboltControllerBounded(uint32_t targetIdx) const {
+	if (!fBuildAllowed) {
+		return nullptr;
+	}
+	OSDictionary *matching = IOService::serviceMatching("IOThunderboltController");
+	if (!matching) {
+		return nullptr;
+	}
+	OSIterator *it = IOService::getMatchingServices(matching);
+	OSSafeReleaseNULL(matching);
+	if (!it) {
+		return nullptr;
+	}
+	IOThunderboltController *found = nullptr;
+	uint32_t idx = 0u;
+	uint32_t iter = 0u;
+	while (iter < MESH_UK_MAX_ITER) {
+		OSObject *obj = it->getNextObject();
+		if (!obj) {
+			break;
+		}
+		if (idx == targetIdx) {
+			IOService *svc = OSDynamicCast(IOService, obj);
+			if (svc) {
+				svc->retain();
+				found = reinterpret_cast<IOThunderboltController *>(svc);
+			}
+			break;
+		}
+		idx++;
+		iter++;
+	}
+	OSSafeReleaseNULL(it);
+	return found;
 }
 
 IOMapper *MeshUKProbe::copyRingDartMapperBounded(uint32_t targetIdx) const {
@@ -307,6 +432,8 @@ const IOExternalMethodDispatch MeshUKProbeUserClient::sMethods[kMeshUKSelCount] 
 	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sUnpinBuffer, 0, 0, 1, 0 },
 	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sAttachEvents, 2, 0, 2, 0 },
 	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sArmLoopback, 2, 0, 2, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sRingAlloc, 2, 0, 4, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sRingFree, 0, 0, 1, 0 },
 };
 
 bool MeshUKProbeUserClient::initWithTask(task_t owningTask, void *securityToken, uint32_t type,
@@ -326,6 +453,48 @@ bool MeshUKProbeUserClient::start(IOService *provider) {
 	}
 	fProvider->transitionState(kMeshUKLive);
 	return true;
+}
+
+void MeshUKProbeUserClient::releaseRingsLockedSafe() {
+	IOThunderboltTransmitQueue *txq = nullptr;
+	IOThunderboltReceiveQueue *rxq = nullptr;
+	IOThunderboltController *ctrl = nullptr;
+
+	if (fSessionLock) {
+		IOLockLock(fSessionLock);
+		txq = fTxQueue;
+		rxq = fRxQueue;
+		ctrl = fRingCtrl;
+		fTxQueue = nullptr;
+		fRxQueue = nullptr;
+		fRingCtrl = nullptr;
+		fTxHopID = 0;
+		fRxHopID = 0;
+		fRingSize = 0;
+		IOLockUnlock(fSessionLock);
+	}
+	// Strict K4 NHI teardown order: stop -> closeGate+completeAllCommands+openGate -> shutdown -> deallocate -> release.
+	if (txq) {
+		txq->stop();
+		txq->closeGate();
+		txq->completeAllCommands(kIOReturnAborted);
+		txq->openGate();
+		txq->shutdown();
+		txq->deallocate();
+		txq->release();
+	}
+	if (rxq) {
+		rxq->stop();
+		rxq->closeGate();
+		rxq->completeAllCommands(kIOReturnAborted);
+		rxq->openGate();
+		rxq->shutdown();
+		rxq->deallocate();
+		rxq->release();
+	}
+	if (ctrl) {
+		ctrl->release();
+	}
 }
 
 void MeshUKProbeUserClient::unpinBufferLockedSafe() {
@@ -395,6 +564,8 @@ void MeshUKProbeUserClient::quiesceSession() {
 	if (fProvider) {
 		fProvider->transitionState(kMeshUKDraining);
 	}
+	// K4: quiesce & deallocate NHI rings BEFORE unmapping DART buffers or releasing events.
+	releaseRingsLockedSafe();
 	detachEventsLockedSafe();
 	unpinBufferLockedSafe();
 	if (fProvider) {
@@ -692,6 +863,140 @@ IOReturn MeshUKProbeUserClient::sArmLoopback(MeshUKProbeUserClient *target, void
 	return kr;
 }
 
+IOReturn MeshUKProbeUserClient::sRingAlloc(MeshUKProbeUserClient *target, void *ref,
+                                           IOExternalMethodArguments *args) {
+	if (!target || !target->fProvider || !args) {
+		return kIOReturnBadArgument;
+	}
+	const uint32_t ctrlIdx = static_cast<uint32_t>(args->scalarInput[0]);
+	const uint32_t ringSize = static_cast<uint32_t>(args->scalarInput[1]);
+	if (ctrlIdx >= 4u || ringSize < 8u || ringSize > 256u || (ringSize & (ringSize - 1u)) != 0u) {
+		return kIOReturnBadArgument;
+	}
+	target->releaseRingsLockedSafe();
+
+	IOThunderboltController *ctrl = target->fProvider->copyThunderboltControllerBounded(ctrlIdx);
+	if (!ctrl) {
+		return kIOReturnNoDevice;
+	}
+	IOThunderboltTransmitQueue *txq = IOThunderboltTransmitQueue::withController(ctrl);
+	IOThunderboltReceiveQueue *rxq = IOThunderboltReceiveQueue::withController(ctrl);
+	if (!txq || !rxq) {
+		OSSafeReleaseNULL(txq);
+		OSSafeReleaseNULL(rxq);
+		ctrl->release();
+		return kIOReturnNoMemory;
+	}
+
+	// K4: mandatory setPanicOnDoubleBuffer(false) before allocate/start.
+	txq->setPanicOnDoubleBuffer(false);
+	rxq->setPanicOnDoubleBuffer(false);
+	txq->setRingSize(ringSize);
+	rxq->setRingSize(ringSize);
+	txq->enableRawMode(true);
+	rxq->enableRawMode(true);
+
+	IOReturn kr = txq->allocate();
+	if (kr != kIOReturnSuccess) {
+		txq->release();
+		rxq->release();
+		ctrl->release();
+		return kr;
+	}
+	kr = rxq->allocate();
+	if (kr != kIOReturnSuccess) {
+		txq->shutdown();
+		txq->deallocate();
+		txq->release();
+		rxq->release();
+		ctrl->release();
+		return kr;
+	}
+
+	uint16_t txHop = 0, rxHop = 0;
+	txq->getHopID(&txHop);
+	rxq->getHopID(&rxHop);
+
+	uint64_t txDescBytes = 0, rxDescBytes = 0;
+	IOMemoryDescriptor *txDesc = txq->copyDescriptorMemory();
+	if (txDesc) {
+		txDescBytes = txDesc->getLength();
+		txDesc->release();
+	}
+	IOMemoryDescriptor *rxDesc = rxq->copyDescriptorMemory();
+	if (rxDesc) {
+		rxDescBytes = rxDesc->getLength();
+		rxDesc->release();
+	}
+
+	// Verify per-ring mapper isolation (not IOThunderboltMultiMapper).
+	uint64_t mapperFlags = 0;
+	IOMapper *txMap = txq->copyMapper();
+	if (txMap) {
+		const char *cn = txMap->getMetaClass() ? txMap->getMetaClass()->getClassName() : "";
+		if (cn && strcmp(cn, "IOThunderboltMultiMapper") != 0) {
+			mapperFlags |= 1ULL;
+		}
+		txMap->release();
+	}
+	IOMapper *rxMap = rxq->copyMapper();
+	if (rxMap) {
+		const char *cn = rxMap->getMetaClass() ? rxMap->getMetaClass()->getClassName() : "";
+		if (cn && strcmp(cn, "IOThunderboltMultiMapper") != 0) {
+			mapperFlags |= 2ULL;
+		}
+		rxMap->release();
+	}
+
+	bool quiesced = false;
+	IOLockLock(target->fSessionLock);
+	quiesced = target->fQuiesced;
+	if (!quiesced) {
+		target->fRingCtrl = ctrl;
+		target->fTxQueue = txq;
+		target->fRxQueue = rxq;
+		target->fTxHopID = txHop;
+		target->fRxHopID = rxHop;
+		target->fRingSize = ringSize;
+	}
+	IOLockUnlock(target->fSessionLock);
+
+	if (quiesced) {
+		txq->stop();
+		txq->closeGate();
+		txq->completeAllCommands(kIOReturnAborted);
+		txq->openGate();
+		txq->shutdown();
+		txq->deallocate();
+		txq->release();
+		rxq->stop();
+		rxq->closeGate();
+		rxq->completeAllCommands(kIOReturnAborted);
+		rxq->openGate();
+		rxq->shutdown();
+		rxq->deallocate();
+		rxq->release();
+		ctrl->release();
+		return kIOReturnAborted;
+	}
+
+	args->scalarOutput[0] = (static_cast<uint64_t>(txHop) << 16) | static_cast<uint64_t>(rxHop);
+	args->scalarOutput[1] = txDescBytes;
+	args->scalarOutput[2] = rxDescBytes;
+	args->scalarOutput[3] = mapperFlags;
+	return kIOReturnSuccess;
+}
+
+IOReturn MeshUKProbeUserClient::sRingFree(MeshUKProbeUserClient *target, void *ref,
+                                          IOExternalMethodArguments *args) {
+	if (!target || !args) {
+		return kIOReturnBadArgument;
+	}
+	target->releaseRingsLockedSafe();
+	args->scalarOutput[0] = 1ULL;
+	return kIOReturnSuccess;
+}
+
 extern "C" {
 #include <mach/mach_types.h>
 
@@ -699,7 +1004,7 @@ extern kern_return_t _start(kmod_info_t *ki, void *data);
 extern kern_return_t _stop(kmod_info_t *ki, void *data);
 
 __attribute__((visibility("default")))
-KMOD_EXPLICIT_DECL(io.mesh.MeshUKProbe, "0.2.0", _start, _stop)
+KMOD_EXPLICIT_DECL(io.mesh.MeshUKProbe, "0.3.0", _start, _stop)
 
 __private_extern__ kmod_start_func_t *_realmain = 0;
 __private_extern__ kmod_stop_func_t *_antimain = 0;
