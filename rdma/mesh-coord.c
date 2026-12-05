@@ -392,7 +392,8 @@ int mesh_coord_bcast_i32(struct mesh_coord *c, int32_t *vals, int count, uint32_
 			const uint32_t pay_bytes = (uint32_t)(offsetof(struct coord_bc_msg, vals) + (size_t)nv * sizeof(int32_t));
 			int rc = coord_send_1page_multi(c->ctx, dst_nodes, dst_idxs, n_dst, &msg, pay_bytes);
 			if (rc != 0) return rc;
-			if (n_chunks > 1u) {
+			const bool need_ack = (n_chunks > 1u) || ((seq & 3u) == 0u);
+			if (need_ack) {
 				bool got_ack[MESH_COORD_MAX_RANKS];
 				memset(got_ack, 0, sizeof(got_ack));
 				got_ack[0] = true;
@@ -421,6 +422,7 @@ int mesh_coord_bcast_i32(struct mesh_coord *c, int32_t *vals, int count, uint32_
 				}
 			}
 		} else {
+			const bool need_ack = (n_chunks > 1u) || ((seq & 3u) == 0u);
 			uint32_t spins = 0;
 			for (;;) {
 				struct mesh_entry_info ei;
@@ -435,7 +437,7 @@ int mesh_coord_bcast_i32(struct mesh_coord *c, int32_t *vals, int count, uint32_
 					    bm->chunk_idx == ch &&
 					    bm->n_vals == nv) {
 						memcpy(vals + off, bm->vals, (size_t)nv * sizeof(int32_t));
-						if (n_chunks > 1u) {
+						if (need_ack) {
 							struct coord_ack_msg ack;
 							ack.magic = MESH_COORD_MAGIC_ACK;
 							ack.seq = seq;
