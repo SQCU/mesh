@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -3885,8 +3885,45 @@ from .sm120_jit_codegen import (  # noqa: E402
     Sm120JitCache,
     Sm120JitKernelSource,
     get_default_sm120_jit_cache,
-    lower_tile_monoid_to_sm120_cuda,
+    normalize_epilogue_ops,
 )
+
+
+def _fold_simt_overrides(
+    prog: Any,
+    *,
+    epilogue_ops: tuple[Any, ...] = (),
+    kernel_name: str | None = None,
+    transfer_node: Any | None = None,
+) -> Any:
+    updates: dict[str, Any] = {}
+    if kernel_name:
+        updates["name"] = kernel_name
+    if (
+        transfer_node is not None
+        and prog.collective_spec is None
+        and not prog.collective_schedule
+        and prog.fabric_schedule is None
+    ):
+        updates["collective_schedule"] = (transfer_node,)
+    if epilogue_ops and getattr(prog, "epilogue", None) is not None:
+        ep_params = dict(prog.epilogue.params)
+        for op in normalize_epilogue_ops(epilogue_ops):
+            pd = op.param_dict()
+            if op.kind == "scale":
+                ep_params["alpha"] = float(pd.get("alpha", pd.get("value", 1.0)))
+            elif op.kind == "residual_add":
+                ep_params["beta"] = float(pd.get("beta", pd.get("value", 1.0)))
+            elif op.kind == "softcap":
+                ep_params["softcap"] = float(pd.get("cap", pd.get("softcap", pd.get("value", 0.0))))
+            elif op.kind in ("silu", "gelu", "relu"):
+                ep_params["act"] = op.kind
+        updates["epilogue"] = replace(
+            prog.epilogue,
+            expr_kind="linear_epilogue" if prog.epilogue.expr_kind == "linear_epilogue" else prog.epilogue.expr_kind,
+            params=tuple(sorted(ep_params.items())),
+        )
+    return replace(prog, **updates) if updates else prog
 
 
 def lower_custom_tile_monoid_fold(
@@ -3896,13 +3933,46 @@ def lower_custom_tile_monoid_fold(
     kernel_name: str | None = None,
     transfer_node: Any | None = None,
 ) -> Sm120JitKernelSource:
-    """Lower a custom ``TileMonoidProgram`` fold/epilogue into a specialized SM120 kernel."""
-    return lower_tile_monoid_to_sm120_cuda(
+    """Lower a custom ``TileMonoidProgram`` fold/epilogue via ``solver_dispatch``."""
+    from .hardware_model import RTX_5090_NODE
+    from .solver_dispatch import EMITTERS
+    from .tile_monoid_ir import (
+        LoweringISA,
+        ParetoTilePlan,
+        pass_select_pareto_tile_plans,
+    )
+
+    eff_prog = _fold_simt_overrides(
         prog,
         epilogue_ops=epilogue_ops,
         kernel_name=kernel_name,
         transfer_node=transfer_node,
     )
+    solved = pass_select_pareto_tile_plans(eff_prog, RTX_5090_NODE)
+    plan = solved.selected_plan or ParetoTilePlan(
+        way_tag="sm120_simt_jit",
+        bm=16,
+        bn=16,
+        bk=16,
+        stages=1,
+        num_subgroups=4,
+        split_factor=1,
+        q_in_regs=False,
+        swizzle_bits=0,
+        swizzle_base=0,
+        swizzle_shift=0,
+        sram_bytes=0,
+        est_regs_per_thread=64,
+        active_tgs_per_cu=1,
+        total_tgs=1,
+        arithmetic_intensity=1.0,
+        est_us=1.0,
+        uses_hw_oob_zero=False,
+        exec_mode="vector",
+        lowering_isa=LoweringISA.SM120_SIMT_JIT,
+    )
+    art = EMITTERS[LoweringISA.SM120_SIMT_JIT](solved, plan, RTX_5090_NODE)
+    return art.cuda_sources[0]
 
 
 def compile_custom_tile_monoid_fold(
@@ -3979,5 +4049,4 @@ __all__ = [
     "launch_sm120_tile_publish",
     "load_sm120_ep_ipc_lib",
     "lower_custom_tile_monoid_fold",
-    "lower_tile_monoid_to_sm120_cuda",
 ]

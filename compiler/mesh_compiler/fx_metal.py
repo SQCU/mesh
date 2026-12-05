@@ -4188,6 +4188,7 @@ class CompiledFXMetal:
         fabric_collective_schedules: tuple[dict[str, Any], ...] = (),
         coflow_schedule_plan: Any = None,
         graph_lowering_plan: Any = None,
+        solved_tile_graph: Any = None,
     ):
         self._lib = lib
         self._handle = handle
@@ -4200,6 +4201,7 @@ class CompiledFXMetal:
         self.fabric_collective_schedules = tuple(fabric_collective_schedules)
         self.coflow_schedule_plan = coflow_schedule_plan
         self.graph_lowering_plan = graph_lowering_plan
+        self.solved_tile_graph = solved_tile_graph
 
     def state_view(self, name: str) -> torch.Tensor:
         """Access-by-view: zero-copy torch.Tensor view directly over the shared Metal state buffer."""
@@ -7569,20 +7571,22 @@ def solve_metal_graph_lowering_plan(
     *,
     candidate_states: Sequence[Any] | None = None,
 ) -> Any:
-    """Solve graph-level ``(Basis, Gauge, Codec)`` seam DP for ``ir_graph`` on Apple Silicon.
-
-    Delegates to ``graph_lowering_dp.solve_graph_lowering_plan`` and records both the
-    solved ``GraphLoweringPlan`` and its JSON-serializable summary on ``ir_graph.metadata``.
-    """
-    from .graph_lowering_dp import solve_graph_lowering_plan
+    """Solve graph-level ``(Basis, Gauge, Codec)`` seam DP and ``SolvedTileGraph`` on Apple Silicon."""
+    from .fx_lower import lift_mesh_ir_to_tile_graph
+    from .graph_lowering_dp import compile_to_solved_tile_graph
 
     eff_node = _resolve_metal_node_arch(node_arch)
-    plan = solve_graph_lowering_plan(
+    tile_graph = lift_mesh_ir_to_tile_graph(ir_graph)
+    solved = compile_to_solved_tile_graph(
         ir_graph,
         eff_node,
         candidate_states=candidate_states,
     )
+    plan = solved.dp_plan
     summary = plan.to_summary_dict()
+    ir_graph.metadata["tile_graph"] = tile_graph
+    ir_graph.metadata["solved_tile_graph"] = solved
+    ir_graph.metadata["solved_tile_graph_summary"] = solved.to_summary_dict()
     ir_graph.metadata["graph_lowering_plan"] = plan
     ir_graph.metadata["graph_lowering_plan_summary"] = summary
     for idx, ir_node in enumerate(ir_graph.nodes):
@@ -7599,6 +7603,34 @@ def solve_metal_graph_lowering_plan(
             if choice.plan is not None:
                 ir_node.attrs["solver_plan"] = choice.plan
     return plan
+
+
+def compile_solved_tile_graph_to_metal(
+    ir_graph_or_solved: Any,
+    node_arch: str | NodeArch | None = None,
+    *,
+    candidate_states: Sequence[Any] | None = None,
+) -> Any:
+    """Thin consumer: lift/solve if needed and lower every op through ``solver_dispatch.lower_solved_tile_graph``."""
+    from .fx_lower import lift_mesh_ir_to_tile_graph
+    from .graph_lowering_dp import SolvedTileGraph, compile_to_solved_tile_graph
+    from .solver_dispatch import lower_solved_tile_graph
+
+    eff_node = _resolve_metal_node_arch(node_arch)
+    if isinstance(ir_graph_or_solved, SolvedTileGraph):
+        solved = ir_graph_or_solved
+    else:
+        lift_mesh_ir_to_tile_graph(ir_graph_or_solved)
+        solved = compile_to_solved_tile_graph(
+            ir_graph_or_solved,
+            eff_node,
+            candidate_states=candidate_states,
+        )
+        meta = getattr(ir_graph_or_solved, "metadata", None)
+        if isinstance(meta, dict):
+            meta["solved_tile_graph"] = solved
+            meta["solved_tile_graph_summary"] = solved.to_summary_dict()
+    return lower_solved_tile_graph(solved, eff_node)
 
 
 def lower_tile_program_via_solver(
@@ -9458,6 +9490,7 @@ def _emit_compiled_metal_from_ir(
         fabric_collective_schedules=tuple(fabric_schedules),
         coflow_schedule_plan=ir_graph.metadata.get("coflow_schedule_plan"),
         graph_lowering_plan=ir_graph.metadata.get("graph_lowering_plan"),
+        solved_tile_graph=ir_graph.metadata.get("solved_tile_graph"),
     )
 
 

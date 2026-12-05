@@ -1555,6 +1555,138 @@ def lift_welford_to_tile_ir(
     )
 
 
+_CODOMAIN_TO_ATOM: dict[str, TensorAtom] = {
+    "bf16": TensorAtom.BF16, "f32": TensorAtom.FP32, "fp32": TensorAtom.FP32,
+    "fp8": TensorAtom.FP8_E4M3, "fp8_e4m3": TensorAtom.FP8_E4M3,
+    "i8": TensorAtom.INT8_SYM, "int8": TensorAtom.INT8_SYM,
+    "i4": TensorAtom.INT4_SYM, "int4": TensorAtom.INT4_SYM,
+    "fp4": TensorAtom.NVFP4_E2M1, "nvfp4": TensorAtom.NVFP4_E2M1,
+}
+_BINARY_POINTWISE_OPS = frozenset({"add", "sub", "mul", "swiglu", "geglu", "add_scale", "res_scale", "mul_slice"})
+_NONLIN_POINTWISE_OPS = frozenset({"silu", "gelu", "swiglu", "geglu", "sigmoid", "tanh", "softcap"})
+_SIMT_TILE_KINDS = frozenset({"rms_norm", "pointwise", "rope", "repr_convert"})
+
+
+def _overwrite_monoid(m: int, n: int) -> MonoidSpec:
+    return MonoidSpec(ALGEBRA_REGISTRY[RED_SUM_F32], "overwrite", ("out",), ((m, n),), 0, True, False)
+
+
+def _uniform_tensor(name: str, shape: tuple[int, ...], atom: TensorAtom, basis: str = "id") -> TensorType:
+    return TensorType(name, shape, MixedTensorDomain.uniform(shape[-1], atom, basis=basis), _row_major_layout(shape, atom))
+
+
+def lift_rms_norm_to_tile_ir(
+    rows: int,
+    dim: int,
+    eps: float = 1e-6,
+    *,
+    gemma_offset: bool = False,
+    in_atom: TensorAtom = TensorAtom.BF16,
+    out_atom: TensorAtom = TensorAtom.BF16,
+    epilogue_ops: tuple[EpilogueNode, ...] = (),
+    name: str | None = None,
+) -> TileMonoidProgram:
+    """Lift RMSNorm into a tile-in/tile-out ``TileMonoidProgram`` (``C0_ADD`` sum-of-squares fold)."""
+    R, D = max(1, int(rows)), max(1, int(dim))
+    in_a, out_a, ep_ops = validate_library_compute_atom(in_atom), validate_library_compute_atom(out_atom), tuple(epilogue_ops)
+    tX, tW, tOut = _uniform_tensor("X", (1, R, D), in_a), _uniform_tensor("W", (D,), in_a), _uniform_tensor("Y", (1, R, D), out_a)
+    ep_kinds = tuple(e.expr_kind for e in ep_ops)
+    sq_map = MapCoordNode("rms_norm_sq", "X", ("row_idx", "k_idx"), "rms_norm", (("eps", float(eps)), ("gemma_offset", bool(gemma_offset))), AffineGuard.bounds(D))
+    fold = MonoidFoldNode("rms_sum_sq_fold", "k_blk", D, min(64, D), sum_monoid(R, 1), (sq_map,))
+    ep = EpilogueNode("rms_norm_ep", ("acc", "X", "W"), "rms_norm_scale", (("eps", float(eps)), ("gemma_offset", bool(gemma_offset)), ("epilogue_ops", ep_ops), ("epilogue_op_kinds", ep_kinds)), tOut)
+    return TileMonoidProgram(
+        name=name or f"rms_norm_r{R}_d{D}", kind="rms_norm", batch=1, m=R, n=D, k=D, inputs=(tX, tW), fold=fold, epilogue=ep,
+        metadata=(("map_kind", "rms_norm"), ("eps", float(eps)), ("gemma_offset", bool(gemma_offset)), ("dim", D), ("epilogue_ops", ep_ops), ("epilogue_op_kinds", ep_kinds)),
+    )
+
+
+def lift_pointwise_to_tile_ir(
+    numel: int,
+    op_kind: str = "add",
+    *,
+    rows: int = 1,
+    cols: int | None = None,
+    in_atom: TensorAtom = TensorAtom.BF16,
+    out_atom: TensorAtom = TensorAtom.BF16,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    epilogue_ops: tuple[EpilogueNode, ...] = (),
+    name: str | None = None,
+) -> TileMonoidProgram:
+    """Lift a 0-reduction map-only pointwise op into a ``TileMonoidProgram``."""
+    op = str(op_kind).strip().lower() or "add"
+    R, C = max(1, int(rows)), max(1, int(cols) if cols is not None else int(numel))
+    in_a, out_a, ep_ops = validate_library_compute_atom(in_atom), validate_library_compute_atom(out_atom), tuple(epilogue_ops)
+    tX, tOut = _uniform_tensor("X", (1, R, C), in_a), _uniform_tensor("Z", (1, R, C), out_a)
+    inputs: tuple[TensorType, ...] = (tX, _uniform_tensor("Y", (1, R, C), in_a)) if op in _BINARY_POINTWISE_OPS else (tX,)
+    pw_map = MapCoordNode(f"pointwise_{op}", "X", ("row_idx", "col_idx"), op, (("op_kind", op), ("alpha", float(alpha)), ("beta", float(beta))), AffineGuard.bounds(C))
+    fold = MonoidFoldNode("pointwise_map", "elem_blk", 1, 1, _overwrite_monoid(R, C), (pw_map,))
+    ep = EpilogueNode("pointwise_ep", ("out",), "pointwise_epilogue", (("op_kind", op), ("alpha", float(alpha)), ("beta", float(beta)), ("epilogue_ops", ep_ops), ("epilogue_op_kinds", tuple(e.expr_kind for e in ep_ops))), tOut)
+    return TileMonoidProgram(
+        name=name or f"pointwise_{op}_r{R}_c{C}", kind="pointwise", batch=1, m=R, n=C, k=1, inputs=inputs, fold=fold, epilogue=ep,
+        metadata=(("op_kind", op), ("numel", max(1, int(numel))), ("alpha", float(alpha)), ("beta", float(beta)), ("epilogue_ops", ep_ops)),
+    )
+
+
+def lift_rope_to_tile_ir(
+    rows: int,
+    num_heads: int,
+    head_dim: int,
+    *,
+    inverse: bool = False,
+    atom: TensorAtom = TensorAtom.BF16,
+    name: str | None = None,
+) -> TileMonoidProgram:
+    """Lift SO(2) pairwise rotary position embedding over ``(rows * num_heads, head_dim)``."""
+    R, H, D = max(1, int(rows)), max(1, int(num_heads)), max(1, int(head_dim))
+    M, half_d, a = R * H, max(1, D // 2), validate_library_compute_atom(atom)
+    tX, tOut = _uniform_tensor("X", (1, M, D), a), _uniform_tensor("Y", (1, M, D), a)
+    tCos, tSin = _uniform_tensor("cos", (R, half_d), TensorAtom.FP32), _uniform_tensor("sin", (R, half_d), TensorAtom.FP32)
+    sign = -1.0 if inverse else 1.0
+    rope_map = MapCoordNode("rope_so2", "X", ("row_head_idx", "pair_idx"), "rope", (("rows", R), ("num_heads", H), ("head_dim", D), ("inverse", bool(inverse)), ("sign", sign)), AffineGuard.bounds(D))
+    fold = MonoidFoldNode("rope_map", "pair_blk", 1, 1, _overwrite_monoid(M, D), (rope_map,))
+    ep = EpilogueNode("rope_ep", ("out",), "rope_epilogue", (("inverse", bool(inverse)), ("head_dim", D)), tOut)
+    return TileMonoidProgram(
+        name=name or f"rope_{'inv_' if inverse else ''}r{R}_h{H}_d{D}", kind="rope",
+        batch=1, m=M, n=D, k=1, inputs=(tX, tCos, tSin), fold=fold, epilogue=ep,
+        metadata=(("rows", R), ("num_heads", H), ("head_dim", D), ("inverse", bool(inverse)), ("rope_sign", sign)),
+    )
+
+
+def lift_repr_convert_to_tile_ir(
+    rows: int,
+    cols: int,
+    *,
+    src_basis: str = "identity",
+    dst_basis: str = "identity",
+    src_codomain: str = "bf16",
+    dst_codomain: str = "bf16",
+    src_gauge: str = "unit",
+    dst_gauge: str = "unit",
+    name: str | None = None,
+) -> TileMonoidProgram:
+    """Lift explicit basis/codomain/gauge tile conversion into a ``TileMonoidProgram``."""
+    R, C = max(1, int(rows)), max(1, int(cols))
+    sb, db = str(src_basis).strip().lower(), str(dst_basis).strip().lower()
+    sc, dc = str(src_codomain).strip().lower(), str(dst_codomain).strip().lower()
+    sg, dg = str(src_gauge).strip().lower(), str(dst_gauge).strip().lower()
+    src_a, dst_a = _CODOMAIN_TO_ATOM.get(sc, TensorAtom.BF16), _CODOMAIN_TO_ATOM.get(dc, TensorAtom.BF16)
+    needs_fwht, needs_gauge, needs_quant = (sb != db) and ("fwht" in sb or "fwht" in db), sg != dg, src_a != dst_a
+    tX, tOut = _uniform_tensor("X", (1, R, C), src_a, sb), _uniform_tensor("Y", (1, R, C), dst_a, db)
+    meta = (
+        ("src_basis", sb), ("dst_basis", db), ("src_codomain", sc), ("dst_codomain", dc),
+        ("src_gauge", sg), ("dst_gauge", dg),
+        ("needs_fwht", needs_fwht), ("needs_gauge", needs_gauge), ("needs_quant", needs_quant),
+    )
+    conv_map = MapCoordNode("repr_convert_map", "X", ("row_idx", "col_idx"), "repr_convert", meta, AffineGuard.bounds(C))
+    fold = MonoidFoldNode("repr_convert_fold", "tile_blk", 1, 1, _overwrite_monoid(R, C), (conv_map,))
+    ep = EpilogueNode("repr_convert_ep", ("out",), "repr_convert_epilogue", (("dst_basis", db), ("dst_codomain", dc), ("dst_gauge", dg)), tOut)
+    return TileMonoidProgram(
+        name=name or f"repr_convert_{sb}_{sc}_to_{db}_{dc}_r{R}_c{C}", kind="repr_convert",
+        batch=1, m=R, n=C, k=1, inputs=(tX,), fold=fold, epilogue=ep, metadata=meta,
+    )
+
+
 def lift_grouped_moe_to_tile_ir(
     num_tokens: int,
     hidden_dim: int,
@@ -2818,6 +2950,7 @@ def _evaluate_candidate_plan(
         and mon.alg_class == ALG_C2_INTERVAL
         and mon.combine_kind == "affine_scan"
     )
+    is_simt_tile_op = (not has_contracts) and (prog.kind in _SIMT_TILE_KINDS)
     stratum_ops: tuple[StratumMmaOp, ...] = (
         contract_nodes[0].stratum_ops if (contract_nodes and contract_nodes[0].stratum_ops) else ()
     )
@@ -2863,6 +2996,11 @@ def _evaluate_candidate_plan(
         # Streaming chunked C2 affine scan holds state purely in registers (zero TGEMM SRAM!)
         sram_bytes = lut_sram_bytes
         est_regs = 24
+        row_bytes_for_swz = 64
+    elif is_simt_tile_op:
+        needs_fwht = bool(dict(prog.metadata).get("needs_fwht", False))
+        sram_bytes = (num_subgroups * 16 if prog.kind == "rms_norm" else (threads * 4 if needs_fwht else 0)) + lut_sram_bytes
+        est_regs = 32 if (prog.kind == "rms_norm" or needs_fwht) else 24
         row_bytes_for_swz = 64
     elif not has_contracts:
         in_bpe_sum = sum(_domain_avg_bpe(inp.domain) for inp in prog.inputs) or 2.0
@@ -2998,6 +3136,14 @@ def _evaluate_candidate_plan(
         # C2 affine scan parallelizes across (batch, ceil(D / tg_threads), split_l)
         tg_d = threads
         total_tgs = prog.batch * math.ceil(max(1, prog.n) / tg_d) * split_factor
+    elif is_simt_tile_op:
+        tot_elems = prog.batch * prog.m * prog.n
+        if prog.kind == "rms_norm":
+            total_tgs = prog.batch * math.ceil(prog.m / max(1, bm))
+        elif prog.kind == "rope":
+            total_tgs = max(prog.batch * math.ceil(prog.m / max(1, bm)), math.ceil(tot_elems / max(1, threads * 2)))
+        else:
+            total_tgs = math.ceil(tot_elems / max(64, threads * 4))
     elif is_rescaling_attn or not has_contracts:
         total_tgs = prog.batch * math.ceil(prog.m / bm) * split_factor
     else:
@@ -3090,6 +3236,26 @@ def _evaluate_candidate_plan(
         t_dep_floor_us = (float(l_chunk) * 6.0) / (clk_ghz * 1e3)
         lat_hide_warps = max(8.0, cu.max_warps_per_cu * 0.50)
         occ_eff = min(1.0, actual_warps / lat_hide_warps)
+        ai = flops_tot / max(1.0, total_bytes)
+    elif is_simt_tile_op:
+        meta = dict(prog.metadata)
+        if prog.kind in ("rms_norm", "rope"):
+            ops_per_elem = 6.0
+        elif prog.kind == "repr_convert":
+            ops_per_elem = 8.0 if meta.get("needs_fwht", False) else 3.0
+        else:
+            ops_per_elem = 4.0 if str(meta.get("op_kind", "")) in _NONLIN_POINTWISE_OPS else 2.0
+        flops_tot = ops_per_elem * prog.batch * prog.m * prog.n
+        eff_tf = max(0.1, alu_tf) * pipe_eff * occ_eff * wave_eff
+        t_comp_us = (flops_tot / (eff_tf * 1e12)) * 1e6
+        in_bytes = sum(math.prod(max(1, int(d)) for d in inp.shape) * _domain_avg_bpe(inp.domain) for inp in prog.inputs)
+        out_t = prog.epilogue.out_type
+        out_bytes = (
+            math.prod(max(1, int(d)) for d in out_t.shape) * _domain_avg_bpe(out_t.domain)
+            if out_t is not None
+            else float(prog.batch * prog.m * prog.n) * 2.0
+        )
+        total_bytes = float(in_bytes + out_bytes)
         ai = flops_tot / max(1.0, total_bytes)
     elif not has_contracts:
         ops_per_elem = 5.0
@@ -3369,16 +3535,21 @@ def pass_select_pareto_tile_plans(
             if p is not None:
                 candidates.append(p)
     elif not has_contracts:
-        for bm in (16, 32, 64):
-            for bk in (32, 64, 128):
-                if bk > max(64, prog.k):
+        is_simt_tile_op = prog.kind in _SIMT_TILE_KINDS
+        bm_grid = (1, 4, 16) if prog.kind in ("rms_norm", "rope") else (16, 32, 64)
+        bk_grid = (min(64, max(1, prog.k)),) if is_simt_tile_op else (32, 64, 128)
+        st_grid = (1,) if is_simt_tile_op else (1, 2)
+        for bm in bm_grid:
+            for bk in bk_grid:
+                if (not is_simt_tile_op) and bk > max(64, prog.k):
                     continue
-                for stages in (1, 2):
+                for stages in st_grid:
                     for nsg in (2, 4, 8):
                         isa_v = LoweringISA.APPLE_AIR_SIMT if is_apple else LoweringISA.SM120_SIMT_JIT
                         p = _evaluate_candidate_plan(
                             prog, node, bm=bm, bn=min(64, max(1, prog.n)), bk=bk,
                             stages=stages, num_subgroups=nsg, q_in_regs=False,
+                            split_override=1 if is_simt_tile_op else None,
                             exec_mode="vector", lowering_isa=isa_v,
                             codec_profile=codec_profile,
                         )

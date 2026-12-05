@@ -1442,8 +1442,9 @@ def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
     )
     checks += 5
 
-    # Graph-level (Basis, Gauge, Codec) seam DP verification across M5 Max & RTX 5090
-    from .graph_lowering_dp import solve_graph_lowering_plan
+    # Graph-level (Basis, Gauge, Codec) seam DP + SolvedTileGraph + thin lower_solved_tile_graph
+    from .fx_lower import lift_mesh_ir_to_tile_graph
+    from .graph_lowering_dp import compile_to_solved_tile_graph, solve_graph_lowering_plan
     from .numerics_ir import (
         IRNode,
         IRValue,
@@ -1454,6 +1455,7 @@ def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
         MG_OP_RMS_NORM,
         MeshIRGraph,
     )
+    from .solver_dispatch import lower_solved_tile_graph
 
     dp_vals = {
         "x": IRValue("x", (64, 1024), MG_DTYPE_BF16, 64 * 1024 * 2),
@@ -1466,15 +1468,25 @@ def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
         "out": IRValue("out", (64, 1024), MG_DTYPE_BF16, 64 * 1024 * 2),
     }
     dp_nodes = [
-        IRNode(MG_OP_RMS_NORM, MG_DTYPE_BF16, ["x", "nw"], ["h0"], u=[64, 1024, 0, 0, 0, 0, 0, 0], f=[1e-6, 0.0, 0.0, 0.0]),
+        IRNode(MG_OP_RMS_NORM, MG_DTYPE_BF16, ["x", None, "nw"], ["h0"], u=[64, 1024, 0, 0, 0, 0, 0, 0], f=[1e-6, 0.0, 0.0, 0.0]),
         IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["h0", "w1"], ["h1"], u=[64, 1024, 1024, 0, 0, 0, 0, 0]),
         IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["h1", "w2"], ["h2"], u=[64, 1024, 1024, 0, 0, 0, 0, 0]),
         IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, ["h2", "x"], ["out"], u=[64 * 1024, 0, 0, 0, 0, 0, 0, 0]),
     ]
     dp_graph = MeshIRGraph(nodes=dp_nodes, values=dp_vals)
+    tg = lift_mesh_ir_to_tile_graph(dp_graph)
+    assert tg.lifted_count == 4 and tg.fallback_count == 0
+    checks += 1
     for dp_node in (M5_MAX_NODE, RTX_5090_NODE):
         dp_plan = solve_graph_lowering_plan(dp_graph, dp_node)
         assert len(dp_plan.choices) == 4 and dp_plan.total_est_us > 0.0
+        solved_tg = compile_to_solved_tile_graph(dp_graph, dp_node)
+        assert len(solved_tg.ops) >= 4 and solved_tg.total_arena_bytes > 0
+        if dp_node is RTX_5090_NODE:
+            lowered_tg = lower_solved_tile_graph(solved_tg, dp_node)
+            assert len(lowered_tg.artifacts) == len(solved_tg.ops)
+            for _oid, _art in lowered_tg.artifacts:
+                assert len(_art.launch_contracts) >= 1
         checks += 1
 
     return OracleSuiteResult(

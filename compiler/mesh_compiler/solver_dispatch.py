@@ -15,13 +15,14 @@ geometry, or split factor, and zero imperative numeric threshold branches
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import inspect
 import math
 from typing import Any, Callable
 
-from .basis_gauge_types import type_check_program
+from .basis_gauge_types import UnitGauge, type_check_program
 from .contract_ir import TensorAtom
+from .graph_lowering_dp import EdgeReprState, SolvedTileGraph, SolvedTileOp
 from .hardware_model import NodeArch
 from .tile_monoid_ir import (
     ContractNode,
@@ -30,6 +31,7 @@ from .tile_monoid_ir import (
     ParetoTilePlan,
     TileMonoidProgram,
     _extract_mixed_stratum_dims,
+    lift_repr_convert_to_tile_ir,
     pass_select_pareto_tile_plans,
     pass_split_reduction_axis,
 )
@@ -766,9 +768,108 @@ def solve_and_lower(
     return EMITTERS[plan.lowering_isa](solved, plan, node)
 
 
+@dataclass(frozen=True)
+class LoweredSolvedGraph:
+    """Total lowered dispatch bundle produced from a ``SolvedTileGraph``."""
+
+    node_sku: str
+    solved_graph: Any
+    artifacts: tuple[tuple[str, LoweredDispatchArtifact], ...]
+    total_est_us: float
+    total_arena_bytes: int
+    fused_seam_count: int
+    materialized_seam_count: int
+
+
+def _edge_basis_name(state: EdgeReprState) -> str:
+    if state.is_fwht64:
+        return "fwht64"
+    if state.is_rope:
+        return "rope"
+    return "identity"
+
+
+def _edge_gauge_name(state: EdgeReprState) -> str:
+    return "unit" if isinstance(state.gauge, UnitGauge) else "diag"
+
+
+def _resolve_op_tile_program(op: SolvedTileOp, solved: SolvedTileGraph) -> TileMonoidProgram:
+    prog: TileMonoidProgram | None = op.tile_program
+    if prog is None and (op.is_inserted_seam or op.op_kind == "repr_convert"):
+        edge_name = op.in_edges[0] if op.in_edges else (op.out_edges[0] if op.out_edges else "")
+        edge = solved.edges.get(edge_name)
+        if edge is not None and len(edge.shape) >= 2:
+            rows = max(1, int(math.prod(edge.shape[:-1])))
+            cols = max(1, int(edge.shape[-1]))
+        elif edge is not None and len(edge.shape) == 1:
+            rows, cols = 1, max(1, int(edge.shape[0]))
+        elif edge is not None:
+            rows, cols = 1, max(1, int(edge.num_elems))
+        else:
+            rows, cols = 1, 1
+        src_st = op.seam_src_state if op.seam_src_state is not None else op.in_state
+        dst_st = op.seam_dst_state if op.seam_dst_state is not None else op.out_state
+        prog = lift_repr_convert_to_tile_ir(
+            rows,
+            cols,
+            src_basis=_edge_basis_name(src_st),
+            dst_basis=_edge_basis_name(dst_st),
+            src_codomain=src_st.exec_codomain,
+            dst_codomain=dst_st.exec_codomain,
+            src_gauge=_edge_gauge_name(src_st),
+            dst_gauge=_edge_gauge_name(dst_st),
+            name=op.op_id,
+        )
+    elif prog is None and op.orig_ir_node is not None:
+        from .fx_lower import lift_ir_node_to_tile_program
+
+        _, lifted = lift_ir_node_to_tile_program(op.orig_ir_node, solved.edges)
+        if isinstance(lifted, TileMonoidProgram):
+            prog = lifted
+    if prog is None:
+        raise ValueError(
+            f"SolvedTileOp {op.op_id!r} (kind={op.op_kind!r}) has no TileMonoidProgram and cannot be lifted"
+        )
+    if op.fused_epilogue_ops and not dict(prog.metadata).get("epilogue_op_kinds"):
+        new_meta = tuple((k, v) for k, v in prog.metadata if k != "epilogue_op_kinds") + (
+            ("epilogue_op_kinds", op.fused_epilogue_ops),
+        )
+        prog = replace(prog, metadata=new_meta)
+    return prog
+
+
+def lower_solved_tile_graph(
+    solved: SolvedTileGraph,
+    node: NodeArch,
+    *,
+    measure_fn: Callable[[Any], float] | None = None,
+) -> LoweredSolvedGraph:
+    """Totally lower every op in ``solved.ops`` in topological order strictly via ``EMITTERS``."""
+    lowered: list[tuple[str, LoweredDispatchArtifact]] = []
+    for op in solved.ops:
+        prog = _resolve_op_tile_program(op, solved)
+        if op.plan is not None:
+            type_check_program(prog, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec)
+            art = EMITTERS[op.lowering_isa](prog, op.plan, node)
+        else:
+            art = solve_and_lower(prog, node, measure_fn=measure_fn)
+        lowered.append((op.op_id, art))
+    return LoweredSolvedGraph(
+        node_sku=node.sku_id,
+        solved_graph=solved,
+        artifacts=tuple(lowered),
+        total_est_us=float(solved.dp_plan.total_est_us),
+        total_arena_bytes=int(solved.total_arena_bytes),
+        fused_seam_count=int(solved.fused_seam_count),
+        materialized_seam_count=int(solved.materialized_seam_count),
+    )
+
+
 __all__ = [
     "EMITTERS",
     "EmitterFn",
     "LoweredDispatchArtifact",
+    "LoweredSolvedGraph",
+    "lower_solved_tile_graph",
     "solve_and_lower",
 ]

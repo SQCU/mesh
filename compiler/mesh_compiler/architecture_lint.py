@@ -149,16 +149,11 @@ CORE_IR_BACKEND_IMPORTS_BASELINE: dict[str, int] = {
     "numerics_ir.py": 1,
 }
 
-DIRECT_EMITTER_BYPASS_BASELINE: dict[str, int] = {
-    "sm120_ep_ipc.py": 1,
-    "sm120_runtime.py": 3,
-}
+DIRECT_EMITTER_BYPASS_BASELINE: dict[str, int] = {}
 
 SM120_EAGER_FALLBACK_BASELINE: dict[str, int] = {
-    "sm120_backend.py": 1,
     "sm120_cp_softmax.py": 3,
     "sm120_moe_sass.py": 2,
-    "sm120_runtime.py": 5,
 }
 
 CODEC_UNWRAP_LOOP_BASELINE: dict[str, int] = {}

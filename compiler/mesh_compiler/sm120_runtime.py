@@ -17,7 +17,7 @@ import math
 import struct
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any
 
@@ -644,6 +644,76 @@ def _(
     )
 
 
+_SOLVED_GEMM_CACHE: dict[tuple[Any, ...], Any] = {}
+_SOLVED_GEMM_LOCK = threading.Lock()
+
+
+def _run_sm120_solved_gemm(
+    a: torch.Tensor, b: torch.Tensor | None, *, n: int, k: int,
+    out: torch.Tensor | None = None, residual: torch.Tensor | None = None,
+    softcap: float = 0.0, weight_codec: Any = None,
+    codec_buffers: Mapping[str, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Execute a compiled SM120 BF16 or CodecExpr GEMM via ``solver_dispatch.solve_and_lower``."""
+    from .contract_ir import EpilogueSpec, MixedTensorDomain, TensorAtom, TensorContract
+    from .hardware_model import RTX_5090_NODE
+    from .sm120_jit_codegen import get_default_sm120_jit_cache
+    from .sm120_tc_jit import get_default_sm120_tc_jit_cache
+    from .solver_dispatch import solve_and_lower
+    from .tile_monoid_ir import LoweringISA, lift_contract_to_tile_ir
+
+    m, ni, ki, cap = int(a.shape[0]), int(n), int(k), float(softcap)
+    dev_idx, has_res = int(a.device.index or 0), residual is not None
+    cache_key = (m, ni, ki, has_res, cap, weight_codec)
+    with _SOLVED_GEMM_LOCK:
+        art = _SOLVED_GEMM_CACHE.get(cache_key)
+        if art is None:
+            dom = MixedTensorDomain.uniform(ki, TensorAtom.BF16)
+            ec = TensorContract.from_matmul(
+                (m, ki), (ni, ki), trans_b=True,
+                epilogue=EpilogueSpec(scale=1.0, scale_b=1.0 if has_res else 0.0, softcap=cap),
+                a_domain=dom, b_domain=dom,
+            )
+            prog = lift_contract_to_tile_ir(ec, out_domain=MixedTensorDomain.uniform(ni, TensorAtom.BF16))
+            if weight_codec is not None:
+                prog = replace(prog, weight_codec=weight_codec)
+            art = _SOLVED_GEMM_CACHE[cache_key] = solve_and_lower(prog, RTX_5090_NODE)
+
+    out_y = out if out is not None else torch.empty((m, ni), dtype=torch.bfloat16, device=a.device)
+    stream_ptr = int(torch.cuda.current_stream(dev_idx).cuda_stream)
+    vals: dict[str, Any] = {"A": a, "O": out_y, "batch": 1, "M": m, "N": ni, "K": ki}
+    if b is not None:
+        vals["B"] = b
+    if residual is not None:
+        vals["residual"] = residual
+    if codec_buffers:
+        vals.update(codec_buffers)
+
+    if art.isa is LoweringISA.SM120_TC_JIT_SPLITK:
+        s1, s2 = art.cuda_sources
+        tc_c = get_default_sm120_tc_jit_cache()
+        ck1, ck2 = tc_c.get_or_compile(s1, device=dev_idx), tc_c.get_or_compile(s2, device=dev_idx)
+        tc1 = dict(s1.tile_config)
+        bm, bn, sk = int(tc1["bm"]), int(tc1["bn"]), int(tc1["split_k"])
+        vals["Partial"] = torch.empty((sk, m, ni), dtype=torch.float32, device=a.device)
+        ck1.launch(((ni + bn - 1) // bn, (m + bm - 1) // bm, sk), [vals[p] for p in s1.param_names], stream=stream_ptr)
+        ck2.launch(((m * ni + 255) // 256, 1, 1), [vals[p] for p in s2.param_names], stream=stream_ptr)
+    elif art.isa is LoweringISA.SM120_TC_JIT_UNSPLIT:
+        s1 = art.cuda_sources[0]
+        ck1 = get_default_sm120_tc_jit_cache().get_or_compile(s1, device=dev_idx)
+        tc1 = dict(s1.tile_config)
+        bm, bn = int(tc1["bm"]), int(tc1["bn"])
+        ck1.launch(((ni + bn - 1) // bn, (m + bm - 1) // bm, 1), [vals[p] for p in s1.param_names], stream=stream_ptr)
+    elif art.isa is LoweringISA.SM120_SIMT_JIT:
+        s1 = art.cuda_sources[0]
+        ck1 = get_default_sm120_jit_cache().get_or_compile(s1, device=dev_idx)
+        tx, ty = max(1, int(s1.default_block[0])), max(1, int(s1.default_block[1]))
+        ck1.launch(((ni + tx - 1) // tx, (m + ty - 1) // ty, 1), [vals[p] for p in s1.param_names], stream=stream_ptr)
+    else:
+        raise KernelLaunchContractError(f"Unsupported SM120 solved GEMM ISA {art.isa!r} for M={m}, N={ni}, K={ki}")
+    return out_y
+
+
 @torch.library.custom_op("vllm_sasser::skinny_gemv_bf16", mutates_args=())
 def skinny_gemv_bf16(
     x: torch.Tensor,
@@ -707,14 +777,23 @@ def skinny_gemv_bf16(
         )
         return out_y.reshape(out_shape)
 
-    if x.is_cuda and x.dtype == weight.dtype == torch.bfloat16:
-        return torch.nn.functional.linear(x.reshape(m, k), weight).reshape(out_shape)
+    if is_sm120_cuda_device(x.device):
+        if (
+            weight.device != x.device
+            or x.dtype != torch.bfloat16
+            or weight.dtype != torch.bfloat16
+        ):
+            raise KernelLaunchContractError(
+                "SM120 skinny_gemv_bf16 requires same-device SM120 CUDA BF16 tensors; "
+                "refusing silent eager PyTorch fallback."
+            )
+        x2 = x.reshape(m, k) if x.is_contiguous() else x.contiguous().reshape(m, k)
+        w2 = weight if weight.is_contiguous() else weight.contiguous()
+        return _run_sm120_solved_gemm(x2, w2, n=n, k=k).reshape(out_shape)
 
-    return (
-        torch.nn.functional.linear(x.reshape(m, k).float(), weight.float())
-        .to(x.dtype)
-        .contiguous()
-        .reshape(out_shape)
+    raise KernelLaunchContractError(
+        f"SM120 skinny_gemv_bf16 requires SM120 CUDA BF16 tensors (got {x.device}, {x.dtype}); "
+        "refusing silent eager PyTorch fallback."
     )
 
 
@@ -1272,10 +1351,14 @@ def _run_block_split_tc(
 
     if k_hp:
         hp = scratch["hp"].view(torch.bfloat16).view(m, k_hp)
-        if k_fp4 or k_mid:
-            torch.addmm(y, hp, w_hp.t(), out=y)
-        else:
-            torch.mm(hp, w_hp.t(), out=y)
+        _run_sm120_solved_gemm(
+            hp,
+            w_hp,
+            n=n,
+            k=k_hp,
+            out=y,
+            residual=y if (k_fp4 or k_mid) else None,
+        )
     if bias.numel():
         y.add_(bias.view(n))
     if softcap:
@@ -2734,7 +2817,9 @@ DONE:
 """
 
 
-def emit_sm120_codec_descriptor_gemv_ptx(desc: Any) -> tuple[str, str]:
+def emit_sm120_codec_descriptor_gemv_ptx(
+    desc: Any, *, softcap: float = 0.0
+) -> tuple[str, str]:
     """Compositional SM120 PTX 8.7 emitter parameterized directly by ``CodecDescriptor``.
 
     Generates branchless, specialized ``sm_120a`` PTX for ANY composition of
@@ -2745,6 +2830,17 @@ def emit_sm120_codec_descriptor_gemv_ptx(desc: Any) -> tuple[str, str]:
 
     cd = desc if isinstance(desc, CodecDescriptor) else CodecDescriptor.from_legacy(desc)
     entry = f"sm120_blk64_{cd.pack_u32():08x}"
+    cap = float(softcap)
+    softcap_stage = ""
+    if cap > 0.0:
+        cap_hex = f"{struct.unpack('>I', struct.pack('>f', cap))[0]:08x}"
+        inv_hex = f"{struct.unpack('>I', struct.pack('>f', 1.0 / cap))[0]:08x}"
+        entry = f"{entry}_sc{cap_hex}"
+        softcap_stage = (
+            f"    mul.f32 %f10, %f10, 0f{inv_hex};\n"
+            "    tanh.approx.f32 %f10, %f10;\n"
+            f"    mul.f32 %f10, %f10, 0f{cap_hex};\n"
+        )
     has_lut = cd.lut_kind == LutKind.LUT16_F32
     hdr_b = cd.meta_header_bytes()
     val_b = cd.sparse_val_bytes
@@ -2999,7 +3095,7 @@ K_DONE:
     shfl.sync.bfly.b32 %f6, %f10, 1,  31, 0xffffffff; add.f32 %f10, %f10, %f6;
     setp.eq.u32 %p6, %r1, 0;
     @!%p6 bra DONE;
-    cvt.rn.bf16.f32 %h3, %f10;
+{softcap_stage}    cvt.rn.bf16.f32 %h3, %f10;
     mul.wide.u32 %rd13, %r11, %r6;
     cvt.u64.u32 %rd11, %r4;
     add.u64 %rd13, %rd13, %rd11;
@@ -3176,56 +3272,60 @@ def wcodec_blk64_linear(
     skip_fwht: bool = False,
 ) -> torch.Tensor:
     """SM120 compositional Block-64 WCodec linear for ANY ``CodecDescriptor`` (Atom x Basis x SparseK)."""
-    from .codec_algebra import AtomId, CodecDescriptor
-    from .fx_metal import _apply_softcap, _dequant_wcodec_2d
+    from .codec_algebra import (
+        ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_INT6, ATOM_INT8, ATOM_LUT4_16, ATOM_WIRE_BF16,
+        AtomId, CodecDescriptor,
+    )
 
     cd = CodecDescriptor.from_legacy(int(codec_id), depth_idx=int(depth_idx) & 63)
-    orig_shape = x.shape
-    m_rows = int(x.numel() // max(1, int(k_in)))
-
-    _ptx_atoms = (
-        AtomId.BF16,
-        AtomId.INT4_SYM,
-        AtomId.INT4_ASYM_ZP,
-        AtomId.LUT4_16,
-        AtomId.INT6_SYM,
-        AtomId.INT8_SYM,
-    )
-    if is_sm120_cuda_device(x.device) and float(softcap) == 0.0 and cd.atom in _ptx_atoms:
-        if not (x.dtype == torch.bfloat16 and x.is_contiguous() and w_scale is not None and m_rows >= 1):
-            raise KernelLaunchContractError(
-                "SM120 wcodec_blk64_linear requires contiguous BF16 input, non-null w_scale, "
-                "and M >= 1; refusing silent eager CUDA fallback."
-            )
-        need_rot = cd.is_rotated and not skip_fwht
-        x_eff = fwht64_antithetic_pack_bf16(x, int(cd.walsh_row) & 63) if need_rot else x
-        ptx_src, entry_name = emit_sm120_codec_descriptor_gemv_ptx(cd)
-        out = torch.empty((*orig_shape[:-1], int(n_out)), dtype=torch.bfloat16, device=x.device)
-        stream_ptr = int(torch.cuda.current_stream(x.device.index).cuda_stream)
-        _PTX_KERNEL_CACHE.launch(
-            ptx_src,
-            entry_name,
-            int(x.device.index),
-            grid=((int(n_out) + 3) // 4, m_rows, 1),
-            block=(128, 1, 1),
-            param_ctypes=("ptr", "ptr", "ptr", "ptr", "ptr", "u32", "u32", "u32"),
-            args=(x_eff, w_data, w_scale, w_meta if w_meta is not None else 0, out, m_rows, int(n_out), int(k_in)),
-            stream_ptr=stream_ptr,
-            contract=_PTX_WCODEC_GEMV_CONTRACT,
-            ptr_addrs={"x": x_eff.data_ptr(), "out": out.data_ptr()},
-            shape_dims={"K": int(k_in)},
+    orig_shape, m_rows, cap = x.shape, int(x.numel() // max(1, int(k_in))), float(softcap)
+    if cd.atom == AtomId.ZERO:
+        return torch.zeros((*orig_shape[:-1], int(n_out)), dtype=x.dtype, device=x.device)
+    if not (is_sm120_cuda_device(x.device) and x.dtype == torch.bfloat16 and x.is_contiguous() and m_rows >= 1):
+        raise KernelLaunchContractError(
+            f"SM120 wcodec_blk64_linear requires contiguous SM120 CUDA BF16 input (got {x.device}, {x.dtype}); "
+            "refusing silent eager PyTorch fallback."
         )
-        return out
+    x_eff = fwht64_antithetic_pack_bf16(x, int(cd.walsh_row) & 63) if (cd.is_rotated and not skip_fwht) else x
 
-    # CPU / non-SM120 reference (or unsupported atom/softcap)
-    if skip_fwht and cd.is_rotated:
-        from .codec_optimizer import fwht64_antithetic_torch
-        x_unrot = fwht64_antithetic_torch(x, depth_idx=int(cd.walsh_row) & 63, inverse=True)
-    else:
-        x_unrot = x.float()
-    w_f = _dequant_wcodec_2d(w_data, w_scale, w_meta, int(codec_id), int(n_out), int(k_in), depth_idx=int(cd.walsh_row))
-    y = torch.nn.functional.linear(x_unrot, w_f)
-    return _apply_softcap(y, float(softcap)).to(x.dtype)
+    _tc_map = {
+        AtomId.FP4_E2M1: ATOM_FP4_E2M1, AtomId.FP8_E4M3: ATOM_FP8_E4M3,
+        AtomId.INT6_SYM: ATOM_INT6, AtomId.INT8_SYM: ATOM_INT8,
+        AtomId.LUT4_16: ATOM_LUT4_16, AtomId.BF16: ATOM_WIRE_BF16,
+    }
+    if cd.sparse_k == 0 and (int(k_in) % 64) == 0 and cd.atom in _tc_map and (cd.atom in (AtomId.FP4_E2M1, AtomId.FP8_E4M3) or m_rows >= 16):
+        cbufs: dict[str, torch.Tensor] = {"W_data": w_data}
+        if cd.atom in (AtomId.LUT4_16, AtomId.FP4_E2M1):
+            if w_scale is None or w_meta is None:
+                raise KernelLaunchContractError(f"SM120 {cd.atom.name} codec requires non-null w_scale and w_meta.")
+            cbufs["W_scale"] = w_scale
+            cbufs["W_lut" if cd.atom == AtomId.LUT4_16 else "W_gscale"] = w_meta
+        elif cd.atom != AtomId.BF16:
+            if w_scale is None:
+                raise KernelLaunchContractError(f"SM120 {cd.atom.name} codec requires non-null w_scale.")
+            cbufs["W_scale"] = w_scale
+        return _run_sm120_solved_gemm(
+            x_eff.reshape(m_rows, int(k_in)), None, n=int(n_out), k=int(k_in),
+            softcap=cap, weight_codec=_tc_map[cd.atom], codec_buffers=cbufs,
+        ).reshape((*orig_shape[:-1], int(n_out)))
+
+    _ptx_atoms = (AtomId.BF16, AtomId.INT4_SYM, AtomId.INT4_ASYM_ZP, AtomId.LUT4_16, AtomId.INT6_SYM, AtomId.INT8_SYM)
+    if cd.atom not in _ptx_atoms or (cd.atom != AtomId.BF16 and w_scale is None):
+        raise KernelLaunchContractError(
+            f"SM120 wcodec_blk64_linear has no compiled kernel for atom={cd.atom.name}; refusing silent eager fallback."
+        )
+    ptx_src, entry_name = emit_sm120_codec_descriptor_gemv_ptx(cd, softcap=cap)
+    out = torch.empty((*orig_shape[:-1], int(n_out)), dtype=torch.bfloat16, device=x.device)
+    _PTX_KERNEL_CACHE.launch(
+        ptx_src, entry_name, int(x.device.index),
+        grid=((int(n_out) + 3) // 4, m_rows, 1), block=(128, 1, 1),
+        param_ctypes=("ptr", "ptr", "ptr", "ptr", "ptr", "u32", "u32", "u32"),
+        args=(x_eff, w_data, w_scale if w_scale is not None else 0, w_meta if w_meta is not None else 0, out, m_rows, int(n_out), int(k_in)),
+        stream_ptr=int(torch.cuda.current_stream(x.device.index).cuda_stream),
+        contract=_PTX_WCODEC_GEMV_CONTRACT,
+        ptr_addrs={"x": x_eff.data_ptr(), "out": out.data_ptr()}, shape_dims={"K": int(k_in)},
+    )
+    return out
 
 
 @wcodec_blk64_linear.register_fake
@@ -3247,6 +3347,87 @@ def _(x, w_data, w_scale, w_meta, codec_id, n_out, k_in, softcap=0.0, depth_idx=
 # =============================================================================
 
 _VREG_GEMV_ACTIVATIONS = frozenset({"", "none", "id", "identity", "silu", "relu", "tanh"})
+
+
+def _lower_via_solver_dispatch(
+    prog: Any, target_isa: Any, *, epilogue_ops: Any = (), kernel_name: str | None = None,
+    transfer_node: Any | None = None, weight_codec: Any | None = None, kv_codec: Any | None = None,
+    out_bf16: bool | None = None, tc_kwargs: Mapping[str, Any] | None = None,
+) -> Any:
+    """Fold overrides onto ``prog`` and lower strictly through ``solver_dispatch.EMITTERS``."""
+    from .contract_ir import MixedTensorDomain, TensorAtom
+    from .hardware_model import RTX_5090_NODE
+    from .sm120_jit_codegen import normalize_epilogue_ops
+    from .solver_dispatch import EMITTERS
+    from .tile_monoid_ir import LoweringISA, MapCoordNode, ParetoTilePlan, pass_select_pareto_tile_plans
+
+    kw, upd = tc_kwargs or {}, {}
+    if kernel_name:
+        upd["name"] = kernel_name
+    if weight_codec is not None and getattr(prog, "weight_codec", None) is None:
+        upd["weight_codec"] = weight_codec
+    if kv_codec is not None and getattr(prog, "kv_codec", None) is None:
+        upd["kv_codec"] = kv_codec
+    if transfer_node is not None and prog.collective_spec is None and not prog.collective_schedule and prog.fabric_schedule is None:
+        upd["collective_schedule"] = (transfer_node,)
+
+    orig_meta = dict(getattr(prog, "metadata", ()))
+    meta = dict(orig_meta)
+    for sk, dk in (("head_dim", "D_k"), ("causal", "causal"), ("softcap", "softcap"), ("window_size", "window_size"), ("save_lse", "save_lse")):
+        if kw.get(sk) is not None:
+            meta[dk] = kw[sk]
+    if meta != orig_meta:
+        upd["metadata"] = tuple(sorted(meta.items()))
+
+    fa_sc = {k: kw[k] for k in ("causal", "causal_diag", "window_size", "softcap", "scale") if kw.get(k) is not None}
+    if fa_sc and getattr(prog, "fold", None) is not None:
+        body, hit = [], False
+        for nd in prog.fold.body:
+            if isinstance(nd, MapCoordNode) and not hit:
+                body.append(replace(nd, params=tuple(sorted({**dict(nd.params), **fa_sc}.items()))))
+                hit = True
+            else:
+                body.append(nd)
+        if hit:
+            upd["fold"] = replace(prog.fold, body=tuple(body))
+
+    ep = getattr(prog, "epilogue", None)
+    if ep is not None:
+        ep_p = dict(ep.params)
+        for op in normalize_epilogue_ops(epilogue_ops or ()):
+            pd = op.param_dict()
+            if op.kind == "scale":
+                ep_p["alpha"] = float(pd.get("alpha", pd.get("value", 1.0)))
+            elif op.kind == "residual_add":
+                ep_p["beta"] = float(pd.get("beta", pd.get("value", 1.0)))
+            elif op.kind == "softcap":
+                ep_p["softcap"] = float(pd.get("cap", pd.get("softcap", pd.get("value", 0.0))))
+            elif op.kind in ("silu", "gelu", "relu"):
+                ep_p["act"] = op.kind
+        if kw.get("save_lse") is not None:
+            ep_p["save_lse"] = bool(kw["save_lse"])
+        ep_u: dict[str, Any] = {}
+        if ep_p != dict(ep.params):
+            ep_u["params"] = tuple(sorted(ep_p.items()))
+        if out_bf16 is not None and ep.out_type is not None:
+            ep_u["out_type"] = replace(ep.out_type, domain=MixedTensorDomain.uniform(int(prog.n), TensorAtom.BF16 if out_bf16 else TensorAtom.FP32))
+        if ep_u:
+            upd["epilogue"] = replace(ep, **ep_u)
+
+    solved = pass_select_pareto_tile_plans(replace(prog, **upd) if upd else prog, RTX_5090_NODE)
+    plan = solved.selected_plan or ParetoTilePlan(
+        way_tag=str(target_isa.value), bm=64, bn=64, bk=64, stages=2, num_subgroups=4,
+        split_factor=1, q_in_regs=False, swizzle_bits=0, swizzle_base=0, swizzle_shift=0,
+        sram_bytes=0, est_regs_per_thread=64, active_tgs_per_cu=1, total_tgs=1,
+        arithmetic_intensity=1.0, est_us=1.0, uses_hw_oob_zero=False,
+        exec_mode="vector" if target_isa is LoweringISA.SM120_SIMT_JIT else "mma", lowering_isa=target_isa,
+    )
+    p_upd: dict[str, Any] = {"lowering_isa": target_isa}
+    if target_isa is LoweringISA.SM120_TC_FA:
+        p_upd.update(bm=int(kw.get("bq", 64)), bk=int(kw.get("bkv", 64)))
+    elif target_isa is LoweringISA.SM120_TC_JIT_UNSPLIT:
+        p_upd.update({k_nm: int(kw[k_nm]) for k_nm in ("bm", "bn", "bk", "stages") if kw.get(k_nm) is not None})
+    return EMITTERS[target_isa](solved, replace(plan, **p_upd), RTX_5090_NODE).cuda_sources[0]
 
 
 @dataclass(frozen=True)
@@ -3498,54 +3679,30 @@ class Sm120UnifiedCompilerDispatcher:
             arena_plan = flow_res.arena_plan
 
         if target == "tc_jit":
-            from .sm120_tc_jit import (
-                lower_tc_fa_to_sm120_cuda,
-                lower_tc_gemm_to_sm120_cuda,
-            )
+            from .tile_monoid_ir import LoweringISA
 
             mon_kind = str(prog.fold.monoid.combine_kind).lower()
             if mon_kind == "online_softmax":
-                fa_kwargs = {
-                    k: v
-                    for k, v in tc_kwargs.items()
-                    if k
-                    in (
-                        "bq",
-                        "bkv",
-                        "head_dim",
-                        "causal",
-                        "softcap",
-                        "window_size",
-                        "scale",
-                        "causal_diag",
-                        "save_lse",
-                    )
-                }
-                src = lower_tc_fa_to_sm120_cuda(
-                    prog,
-                    epilogue_ops=epilogue_ops,
-                    kernel_name=kernel_name,
-                    **fa_kwargs,
+                src = _lower_via_solver_dispatch(
+                    prog, LoweringISA.SM120_TC_FA, epilogue_ops=epilogue_ops,
+                    kernel_name=kernel_name, tc_kwargs=tc_kwargs,
                 )
             else:
-                src = lower_tc_gemm_to_sm120_cuda(
-                    prog,
-                    bm=int(tc_kwargs.get("bm", self.default_tc_bm)),
-                    bn=int(tc_kwargs.get("bn", self.default_tc_bn)),
-                    bk=int(tc_kwargs.get("bk", self.default_tc_bk)),
-                    stages=int(tc_kwargs.get("stages", self.default_tc_stages)),
-                    epilogue_ops=epilogue_ops,
-                    out_bf16=out_bf16,
-                    kernel_name=kernel_name,
+                gemm_kw = {
+                    "bm": int(tc_kwargs.get("bm", self.default_tc_bm)),
+                    "bn": int(tc_kwargs.get("bn", self.default_tc_bn)),
+                    "bk": int(tc_kwargs.get("bk", self.default_tc_bk)),
+                    "stages": int(tc_kwargs.get("stages", self.default_tc_stages)),
+                }
+                src = _lower_via_solver_dispatch(
+                    prog, LoweringISA.SM120_TC_JIT_UNSPLIT, epilogue_ops=epilogue_ops,
+                    kernel_name=kernel_name, weight_codec=weight_codec, out_bf16=out_bf16,
+                    tc_kwargs=gemm_kw,
                 )
             self._record("tc_jit")
             return Sm120DispatchResult(
-                target="tc_jit",
-                reason=reason,
-                artifact=src,
-                kernel_name=src.kernel_name,
-                flow_plan=flow_plan,
-                arena_plan=arena_plan,
+                target="tc_jit", reason=reason, artifact=src,
+                kernel_name=src.kernel_name, flow_plan=flow_plan, arena_plan=arena_plan,
             )
 
         if target == "vreg_ir":
@@ -3587,25 +3744,19 @@ class Sm120UnifiedCompilerDispatcher:
                 arena_plan=arena_plan,
             )
 
-        from .sm120_jit_codegen import lower_tile_monoid_to_sm120_cuda
+        from .tile_monoid_ir import LoweringISA
 
-        src = lower_tile_monoid_to_sm120_cuda(
-            prog,
-            epilogue_ops=epilogue_ops,
-            kernel_name=kernel_name,
-            transfer_node=transfer_node,
-            weight_codec=weight_codec,
-            kv_codec=kv_codec,
-            skip_fwht=skip_fwht,
+        mon_kind = str(prog.fold.monoid.combine_kind).lower()
+        use_tc_codec = weight_codec is not None and mon_kind == "sum" and transfer_node is None and getattr(prog, "indirect_domain", None) is None
+        src = _lower_via_solver_dispatch(
+            prog, LoweringISA.SM120_TC_JIT_UNSPLIT if use_tc_codec else LoweringISA.SM120_SIMT_JIT,
+            epilogue_ops=epilogue_ops, kernel_name=kernel_name, transfer_node=transfer_node,
+            weight_codec=weight_codec, kv_codec=kv_codec, out_bf16=out_bf16,
         )
         self._record("jit_codegen")
         return Sm120DispatchResult(
-            target="jit_codegen",
-            reason=reason,
-            artifact=src,
-            kernel_name=src.kernel_name,
-            flow_plan=flow_plan,
-            arena_plan=arena_plan,
+            target="jit_codegen", reason=reason, artifact=src,
+            kernel_name=src.kernel_name, flow_plan=flow_plan, arena_plan=arena_plan,
         )
 
     def dispatch_codec_gemv(

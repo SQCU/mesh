@@ -109,6 +109,12 @@ from .tile_monoid_ir import (
     pass_select_pareto_tile_plans,
     sum_monoid,
 )
+from .wave_arena_ir import (
+    BufferLifetime,
+    WaveArenaPlan,
+    pass_allocate_wave_arena_slots,
+    verify_wave_slab_safety,
+)
 
 
 # ============================================================================
@@ -1651,6 +1657,812 @@ def solve_graph_lowering_plan(
     )
 
 
+# ============================================================================
+# 5. SolvedTileGraph IR, Seam Rewriting Pass, and WaveArenaIR Allocation
+# ============================================================================
+
+_QUANT_FP8_KEYS: frozenset[str] = frozenset({"fp8", "fp8_e4m3", "mxfp8", "had_fp8"})
+_QUANT_I8_KEYS: frozenset[str] = frozenset({"i8", "int8", "mpp_i8", "had_int8"})
+_QUANT_FP4_KEYS: frozenset[str] = frozenset({"fp4", "nvfp4", "nvfp4_e2m1", "i4", "int4", "had_int4"})
+_QUANT_I6_KEYS: frozenset[str] = frozenset({"i6", "int6", "had_int6"})
+_BF16_KEYS: frozenset[str] = frozenset({"bf16", "f16", "fp16", "mpp_f16", "had_bf16"})
+_F32_KEYS: frozenset[str] = frozenset({"f32", "fp32"})
+
+
+def _align_up_256(nbytes: int) -> int:
+    if nbytes <= 0:
+        return 0
+    return ((int(nbytes) + 255) // 256) * 256
+
+
+def _codomain_key(state: EdgeReprState) -> str:
+    cod = state.exec_codomain.strip().lower()
+    if cod in _CODOMAIN_BPE or cod in _BF16_KEYS:
+        return cod
+    return state.codec_label.strip().lower()
+
+
+def _compute_edge_nbytes(num_elems: int, state: EdgeReprState) -> int:
+    """Compute exact byte footprint for an edge in ``state``.
+
+    Packed representations shrink arena memory directly:
+      - ``fp8`` / ``i8``: 1 B/elem + block-64 FP32 scale slab ``(n // 64) * 4``,
+        aligned to 256 B.
+      - ``fp4`` / ``i4``: ``(n + 1) // 2`` + block-64 FP32 scale slab,
+        aligned to 256 B.
+      - ``i6``: ``(n * 3 + 3) // 4`` + block-64 FP32 scale slab, aligned to 256 B.
+      - ``bf16`` / ``f16``: 2 B/elem.
+      - ``f32``: 4 B/elem.
+    """
+    n = max(0, int(num_elems))
+    if n == 0:
+        return 0
+    key = _codomain_key(state)
+    if key in _F32_KEYS:
+        return n * 4
+    if key in _BF16_KEYS:
+        return n * 2
+    if key in _QUANT_FP8_KEYS or key in _QUANT_I8_KEYS:
+        scale_slab = (n // 64) * 4
+        return _align_up_256(n + scale_slab)
+    if key in _QUANT_FP4_KEYS:
+        payload = (n + 1) // 2
+        scale_slab = (n // 64) * 4
+        return _align_up_256(payload + scale_slab)
+    if key in _QUANT_I6_KEYS:
+        payload = (n * 3 + 3) // 4
+        scale_slab = (n // 64) * 4
+        return _align_up_256(payload + scale_slab)
+    return max(1, int(math.ceil(float(n) * state.bytes_per_elem)))
+
+
+def _is_quantized_key(key: str) -> bool:
+    return (
+        key in _QUANT_FP8_KEYS
+        or key in _QUANT_I8_KEYS
+        or key in _QUANT_FP4_KEYS
+        or key in _QUANT_I6_KEYS
+    )
+
+
+def _epilogue_ops_for_transition(
+    src_state: EdgeReprState,
+    dst_state: EdgeReprState,
+) -> tuple[str, ...]:
+    """Return concrete ordered micro-ops realizing ``src_state -> dst_state``."""
+    if src_state == dst_state:
+        return ()
+
+    ops: list[str] = []
+    src_key = _codomain_key(src_state)
+    dst_key = _codomain_key(dst_state)
+    src_is_quant = _is_quantized_key(src_key)
+    dst_is_quant = _is_quantized_key(dst_key)
+    basis_changed = src_state.basis != dst_state.basis
+    gauge_changed = src_state.gauge != dst_state.gauge
+
+    # 1. Dequantize quantized source before any basis/gauge transform or widening.
+    if src_is_quant and (
+        not dst_is_quant or src_key != dst_key or basis_changed or gauge_changed
+    ):
+        if dst_key in _F32_KEYS and not basis_changed and not gauge_changed:
+            ops.append("dequant_f32")
+        else:
+            ops.append("dequant_bf16")
+
+    # 2. Gauge transition (UnitGauge <-> DiagGauge / DiagInvGauge).
+    if gauge_changed:
+        src_is_unit = isinstance(src_state.gauge, UnitGauge)
+        dst_is_unit = isinstance(dst_state.gauge, UnitGauge)
+        if src_is_unit and not dst_is_unit:
+            ops.append("diag_scale")
+        elif not src_is_unit and dst_is_unit:
+            ops.append("diag_unscale")
+        else:
+            ops.append("diag_unscale")
+            ops.append("diag_scale")
+
+    # 3. Basis rotation (Identity <-> FWHT64).
+    if basis_changed:
+        if src_state.is_identity_basis and dst_state.is_fwht64:
+            ops.append("fwht64")
+        elif src_state.is_fwht64 and dst_state.is_identity_basis:
+            ops.append("ifwht64")
+        else:
+            ops.append("basis_cast")
+
+    # 4. Target quantization or floating-point width cast.
+    if dst_is_quant and (
+        not src_is_quant or src_key != dst_key or basis_changed or gauge_changed
+    ):
+        if dst_key in _QUANT_FP8_KEYS:
+            ops.append("quant_fp8")
+        elif dst_key in _QUANT_I8_KEYS:
+            ops.append("quant_i8")
+        elif dst_key in _QUANT_FP4_KEYS:
+            ops.append("quant_fp4")
+        else:
+            ops.append("quant_i6")
+    elif not src_is_quant and not dst_is_quant and src_key != dst_key:
+        if dst_key in _BF16_KEYS:
+            ops.append("cast_bf16")
+        elif dst_key in _F32_KEYS:
+            ops.append("cast_f32")
+
+    return tuple(ops)
+
+
+def _seam_convert_isa(node: NodeArch) -> LoweringISA:
+    """Select SIMT lowering ISA for an inserted ``repr_convert`` op from ``NodeArch``."""
+    if node.primary_cu.usable_sram_bytes < 64 * 1024:
+        return LoweringISA.APPLE_AIR_SIMT
+    return LoweringISA.SM120_SIMT_JIT
+
+
+def _producer_native_output_state(
+    spec: _NodeSpec,
+    in_state: EdgeReprState,
+) -> EdgeReprState:
+    """Return the pre-epilogue native register output state of producer ``spec``."""
+    if spec.op_kind in ("rms_norm", "welford", "layer_norm"):
+        if spec.scalar_norm_weight:
+            return EdgeReprState(
+                basis=in_state.basis,
+                gauge=UNIT_GAUGE_TYPE,
+                exec_codomain="bf16",
+                codec_label="had_bf16" if in_state.is_fwht64 else "bf16",
+            )
+        return STD_BF16_STATE
+    if spec.op_kind in ("attention", "streaming_softmax", "online_softmax"):
+        return EdgeReprState(
+            basis=in_state.basis,
+            gauge=UNIT_GAUGE_TYPE,
+            exec_codomain="bf16",
+            codec_label="had_bf16" if in_state.is_fwht64 else "bf16",
+        )
+    if spec.op_kind in (
+        "swiglu",
+        "geglu",
+        "gate_up_act",
+        "dual_contract_act",
+        "linear",
+        "gemm",
+        "wcodec_linear",
+        "moe",
+    ):
+        return STD_BF16_STATE
+    return in_state
+
+
+@dataclass(frozen=True)
+class SolvedTileEdge:
+    """Solved tensor edge with concrete representation state and static arena offset."""
+
+    name: str
+    shape: tuple[int, ...]
+    num_elems: int
+    state: EdgeReprState
+    nbytes: int
+    arena_offset_bytes: int
+    is_input: bool
+    is_output: bool
+    is_weight: bool
+    producer_op_id: str | None
+
+
+@dataclass(frozen=True)
+class SolvedTileOp:
+    """Solved graph op with explicit ISA, representation states, and fused epilogue."""
+
+    op_id: str
+    op_kind: str
+    tile_program: TileMonoidProgram | None
+    in_edges: tuple[str, ...]
+    out_edges: tuple[str, ...]
+    in_state: EdgeReprState
+    out_state: EdgeReprState
+    lowering_isa: LoweringISA
+    plan: ParetoTilePlan | None
+    fused_epilogue_ops: tuple[str, ...] = ()
+    is_inserted_seam: bool = False
+    seam_src_state: EdgeReprState | None = None
+    seam_dst_state: EdgeReprState | None = None
+    est_us: float = 0.0
+    orig_ir_node: Any = None
+    attrs: tuple[tuple[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class SolvedTileGraph:
+    """Fully rewritten, seam-closed, arena-allocated graph ready for thin lowering."""
+
+    node_sku: str
+    ops: tuple[SolvedTileOp, ...]
+    edges: dict[str, SolvedTileEdge]
+    input_edges: tuple[str, ...]
+    output_edges: tuple[str, ...]
+    weight_edges: tuple[str, ...]
+    arena_plan: WaveArenaPlan
+    total_arena_bytes: int
+    dp_plan: GraphLoweringPlan
+    fused_seam_count: int
+    materialized_seam_count: int
+    eliminated_seam_bytes: int
+    eliminated_seam_us: float
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable summary of ops, edges, seams, and arena packing."""
+        return {
+            "node_sku": self.node_sku,
+            "num_ops": len(self.ops),
+            "num_inserted_seams": sum(1 for op in self.ops if op.is_inserted_seam),
+            "num_edges": len(self.edges),
+            "num_inputs": len(self.input_edges),
+            "num_outputs": len(self.output_edges),
+            "num_weights": len(self.weight_edges),
+            "total_arena_bytes": int(self.total_arena_bytes),
+            "unaliased_activation_bytes": int(self.arena_plan.unaliased_activation_bytes),
+            "arena_compression_ratio": round(self.arena_plan.compression_ratio, 4),
+            "fused_seam_count": int(self.fused_seam_count),
+            "materialized_seam_count": int(self.materialized_seam_count),
+            "eliminated_seam_bytes": int(self.eliminated_seam_bytes),
+            "eliminated_seam_us": round(self.eliminated_seam_us, 4),
+            "total_est_us": round(self.dp_plan.total_est_us, 4),
+            "ops": [
+                {
+                    "op_id": op.op_id,
+                    "op_kind": op.op_kind,
+                    "isa": op.lowering_isa.value,
+                    "in_edges": list(op.in_edges),
+                    "out_edges": list(op.out_edges),
+                    "in_state": op.in_state.pretty(),
+                    "out_state": op.out_state.pretty(),
+                    "fused_epilogue_ops": list(op.fused_epilogue_ops),
+                    "is_inserted_seam": op.is_inserted_seam,
+                    "est_us": round(op.est_us, 4),
+                }
+                for op in self.ops
+            ],
+            "edges": {
+                name: {
+                    "shape": list(edge.shape),
+                    "num_elems": int(edge.num_elems),
+                    "state": edge.state.pretty(),
+                    "nbytes": int(edge.nbytes),
+                    "arena_offset_bytes": int(edge.arena_offset_bytes),
+                    "is_input": edge.is_input,
+                    "is_output": edge.is_output,
+                    "is_weight": edge.is_weight,
+                    "producer_op_id": edge.producer_op_id,
+                }
+                for name, edge in self.edges.items()
+            },
+        }
+
+
+def _is_weight_value(val: IRValue | None) -> bool:
+    return val is not None and (
+        val.domain == DataDomain.WEIGHT or val.buf_kind == MG_BUF_WEIGHT
+    )
+
+
+def _infer_edge_shape_and_elems(
+    name: str,
+    values: Mapping[str, IRValue],
+    fallback_spec: _NodeSpec | None = None,
+) -> tuple[tuple[int, ...], int]:
+    val = values.get(name)
+    if val is not None:
+        shape = tuple(int(d) for d in val.shape)
+        elems = _value_elems(val)
+        if elems <= 0 and shape:
+            elems = int(math.prod(max(1, d) for d in shape))
+        return shape, elems
+    if fallback_spec is not None:
+        shape = (
+            (fallback_spec.batch, fallback_spec.m, fallback_spec.n)
+            if fallback_spec.batch > 1
+            else (fallback_spec.m, fallback_spec.n)
+        )
+        return shape, max(0, int(fallback_spec.out_elems))
+    return (), 0
+
+
+def _state_tag(state: EdgeReprState) -> str:
+    basis_tag = "fwht64" if state.is_fwht64 else ("rope" if state.is_rope else "id")
+    gauge_tag = "u" if isinstance(state.gauge, UnitGauge) else "d"
+    cod_tag = _codomain_key(state)
+    return f"{basis_tag}_{gauge_tag}_{cod_tag}"
+
+
+def compile_to_solved_tile_graph(
+    ir_graph: MeshIRGraph,
+    node: NodeArch,
+    *,
+    candidate_states: Sequence[EdgeReprState] | None = None,
+    input_names: Sequence[str] | None = None,
+    output_names: Sequence[str] | None = None,
+    memory_budget_bytes: int | None = None,
+) -> SolvedTileGraph:
+    """Compile a ``MeshIRGraph`` into a seam-rewritten, arena-allocated ``SolvedTileGraph``.
+
+    Executes 4 deterministic passes:
+      1. Exact ``(Basis, Gauge, Codec)`` frontier DP via ``solve_graph_lowering_plan``.
+      2. Explicit seam rewriting: attaches ``fused_epilogue_ops`` on fused producers
+         (shrinking edge byte footprints) and inserts explicit ``repr_convert`` ops
+         on non-fused/fan-out/external mismatches, rewiring consumer ``in_edges``.
+      3. Exact liveness analysis + ``WaveArenaIR`` static offset allocation via
+         ``pass_allocate_wave_arena_slots``.
+      4. Fail-closed verification of state-matching and non-overlapping arena offsets.
+    """
+    # Step 1: Solve graph-level (Basis, Gauge, Codec) DP
+    dp_plan = solve_graph_lowering_plan(
+        ir_graph,
+        node,
+        candidate_states=candidate_states,
+    )
+
+    if not ir_graph.nodes:
+        empty_arena = pass_allocate_wave_arena_slots(
+            (),
+            max_activation_bytes=memory_budget_bytes,
+        )
+        return SolvedTileGraph(
+            node_sku=node.sku_id,
+            ops=(),
+            edges={},
+            input_edges=(),
+            output_edges=(),
+            weight_edges=(),
+            arena_plan=empty_arena,
+            total_arena_bytes=0,
+            dp_plan=dp_plan,
+            fused_seam_count=0,
+            materialized_seam_count=0,
+            eliminated_seam_bytes=0,
+            eliminated_seam_us=0.0,
+        )
+
+    specs: list[_NodeSpec] = [
+        _infer_node_spec(i, nd, ir_graph.values) for i, nd in enumerate(ir_graph.nodes)
+    ]
+    topo_order, data_edges = _extract_dataflow_dag(ir_graph, specs)
+    out_edges_by_src: dict[int, list[_DataEdge]] = {i: [] for i in range(len(specs))}
+    for de in data_edges:
+        out_edges_by_src[de.src_idx].append(de)
+
+    # Index DP seam records by (src_node_id, dst_node_id)
+    seam_by_pair: dict[tuple[str, str], SeamTransition] = {}
+    for seam_tr in dp_plan.seams:
+        seam_by_pair[(seam_tr.src_node, seam_tr.dst_node)] = seam_tr
+
+    # Precompute effective producer output states and fused epilogue ops
+    eff_out_state_by_idx: dict[int, EdgeReprState] = {}
+    epilogue_ops_by_idx: dict[int, tuple[str, ...]] = {}
+    est_us_by_idx: dict[int, float] = {}
+
+    for u in topo_order:
+        sp = specs[u]
+        ch = dp_plan.choices[sp.node_id]
+        eff_out = ch.output_state
+        est_u = ch.node_est_us
+        native_out = _producer_native_output_state(sp, ch.input_state)
+
+        # Check for single-consumer edge-level fused seam where producer emitted STD_BF16
+        # and DP marked the seam fused into the consumer's target state.
+        out_des = out_edges_by_src[u]
+        if len(out_des) == 1:
+            de0 = out_des[0]
+            dst_sp = specs[de0.dst_idx]
+            dst_ch = dp_plan.choices[dst_sp.node_id]
+            seam_rec = seam_by_pair.get((ch.node_id, dst_ch.node_id))
+            if (
+                seam_rec is not None
+                and seam_rec.fused
+                and seam_rec.src_state != seam_rec.dst_state
+            ):
+                eff_out = seam_rec.dst_state
+                est_u = round(est_u + seam_rec.transition_us, 4)
+
+        ep_ops: tuple[str, ...] = ()
+        if ch.fused_boundary_pack or eff_out != ch.output_state:
+            ep_ops = _epilogue_ops_for_transition(native_out, eff_out)
+        elif sp.producer_supports_fused_epilogue and eff_out != native_out:
+            ep_ops = _epilogue_ops_for_transition(native_out, eff_out)
+
+        eff_out_state_by_idx[u] = eff_out
+        epilogue_ops_by_idx[u] = ep_ops
+        est_us_by_idx[u] = est_u
+
+    # Step 2: Walk nodes in topological order and explicitly rewrite every seam
+    convert_isa = _seam_convert_isa(node)
+    edge_state: dict[str, EdgeReprState] = {}
+    edge_shape: dict[str, tuple[int, ...]] = {}
+    edge_elems: dict[str, int] = {}
+    edge_producer: dict[str, str | None] = {}
+    edge_producer_us: dict[str, float] = {}
+    edge_is_weight: dict[str, bool] = {}
+
+    # Seed known external values (weights and unproduced graph inputs)
+    produced_names_ir: set[str] = {
+        out for nd in ir_graph.nodes for out in nd.outputs if out is not None
+    }
+    for v_name, ir_val in ir_graph.values.items():
+        w_flag = _is_weight_value(ir_val)
+        if w_flag or v_name not in produced_names_ir:
+            shp, nel = _infer_edge_shape_and_elems(v_name, ir_graph.values)
+            edge_shape[v_name] = shp
+            edge_elems[v_name] = nel
+            edge_state[v_name] = _infer_external_value_state(ir_val)
+            edge_producer[v_name] = None
+            edge_producer_us[v_name] = 0.0
+            edge_is_weight[v_name] = w_flag
+
+    # Track offline-absorbed weight states for non-wcodec single-state weights
+    weight_consumer_states: dict[str, set[EdgeReprState]] = {}
+    weight_consumer_kinds: dict[str, set[str]] = {}
+    for u in topo_order:
+        ir_nd = ir_graph.nodes[u]
+        sp = specs[u]
+        ch = dp_plan.choices[sp.node_id]
+        for inp in ir_nd.inputs:
+            if inp is None:
+                continue
+            val = ir_graph.values.get(inp)
+            if _is_weight_value(val):
+                weight_consumer_states.setdefault(inp, set()).add(ch.input_state)
+                weight_consumer_kinds.setdefault(inp, set()).add(sp.op_kind)
+
+    for w_name, st_set in weight_consumer_states.items():
+        val = ir_graph.values.get(w_name)
+        kinds = weight_consumer_kinds.get(w_name, set())
+        if (
+            val is not None
+            and len(st_set) == 1
+            and "wcodec_linear" not in kinds
+            and val.storage_codec in (StorageCodec.BF16, StorageCodec.STREAM_LUT_I8)
+        ):
+            edge_state[w_name] = next(iter(st_set))
+
+    final_ops: list[SolvedTileOp] = []
+    # Deduplicate explicit repr_convert ops per (src_edge_name, dst_state)
+    converted_edge_cache: dict[tuple[str, EdgeReprState], str] = {}
+    seam_counter = 0
+
+    for u in topo_order:
+        sp = specs[u]
+        ir_nd = ir_graph.nodes[u]
+        ch = dp_plan.choices[sp.node_id]
+        eff_out = eff_out_state_by_idx[u]
+        ep_ops = epilogue_ops_by_idx[u]
+
+        rewired_in_edges: list[str] = []
+        for inp in ir_nd.inputs:
+            if inp is None:
+                continue
+            val = ir_graph.values.get(inp)
+            if _is_weight_value(val):
+                if inp not in edge_state:
+                    shp, nel = _infer_edge_shape_and_elems(inp, ir_graph.values)
+                    edge_shape[inp] = shp
+                    edge_elems[inp] = nel
+                    edge_state[inp] = ch.input_state
+                    edge_producer[inp] = None
+                    edge_producer_us[inp] = 0.0
+                    edge_is_weight[inp] = True
+                rewired_in_edges.append(inp)
+                continue
+
+            if inp not in edge_state:
+                shp, nel = _infer_edge_shape_and_elems(inp, ir_graph.values, sp)
+                edge_shape[inp] = shp
+                edge_elems[inp] = nel
+                edge_state[inp] = (
+                    _infer_external_value_state(val) if val is not None else STD_BF16_STATE
+                )
+                edge_producer[inp] = None
+                edge_producer_us[inp] = 0.0
+                edge_is_weight[inp] = False
+
+            cur_state = edge_state[inp]
+            target_state = ch.input_state
+
+            if cur_state == target_state:
+                rewired_in_edges.append(inp)
+                continue
+
+            # Non-fused / fan-out / external representation mismatch: insert explicit repr_convert!
+            conv_key = (inp, target_state)
+            conv_edge = converted_edge_cache.get(conv_key)
+            if conv_edge is None:
+                conv_op_id = f"seam_{seam_counter}_{inp}"
+                conv_edge = f"{inp}__seam_{seam_counter}_{_state_tag(target_state)}"
+                seam_counter += 1
+
+                conv_elems = edge_elems.get(inp, sp.out_elems)
+                conv_shape = edge_shape.get(inp, ())
+                seam_us, _is_fused, seam_reason = estimate_seam_transition_us(
+                    cur_state,
+                    target_state,
+                    conv_elems,
+                    node,
+                    producer_supports_fused_epilogue=False,
+                    consumer_op_kind=sp.op_kind,
+                    consumer_gain_mode=sp.gain_mode,
+                    consumer_monoid_kind=sp.monoid_kind,
+                    consumer_scalar_norm_weight=sp.scalar_norm_weight,
+                )
+                conv_ep_ops = _epilogue_ops_for_transition(cur_state, target_state)
+                conv_op = SolvedTileOp(
+                    op_id=conv_op_id,
+                    op_kind="repr_convert",
+                    tile_program=None,
+                    in_edges=(inp,),
+                    out_edges=(conv_edge,),
+                    in_state=cur_state,
+                    out_state=target_state,
+                    lowering_isa=convert_isa,
+                    plan=None,
+                    fused_epilogue_ops=conv_ep_ops,
+                    is_inserted_seam=True,
+                    seam_src_state=cur_state,
+                    seam_dst_state=target_state,
+                    est_us=seam_us,
+                    orig_ir_node=None,
+                    attrs=(
+                        ("epilogue_ops", conv_ep_ops),
+                        ("reason", seam_reason),
+                        ("source_edge", inp),
+                    ),
+                )
+                final_ops.append(conv_op)
+                converted_edge_cache[conv_key] = conv_edge
+                edge_shape[conv_edge] = conv_shape
+                edge_elems[conv_edge] = conv_elems
+                edge_state[conv_edge] = target_state
+                edge_producer[conv_edge] = conv_op_id
+                edge_producer_us[conv_edge] = seam_us
+                edge_is_weight[conv_edge] = False
+
+            rewired_in_edges.append(conv_edge)
+
+        out_edge_names = tuple(o for o in ir_nd.outputs if o is not None)
+        for out_name in out_edge_names:
+            shp, nel = _infer_edge_shape_and_elems(out_name, ir_graph.values, sp)
+            edge_shape[out_name] = shp
+            edge_elems[out_name] = nel
+            edge_state[out_name] = eff_out
+            edge_producer[out_name] = sp.node_id
+            edge_producer_us[out_name] = est_us_by_idx[u]
+            edge_is_weight[out_name] = False
+
+        tp_obj: TileMonoidProgram | None = sp.attached_program
+        if tp_obj is None:
+            tp_obj = _build_tile_program_for_node(sp, ch.input_state, eff_out)
+
+        op_attrs = tuple(sorted((str(k), v) for k, v in ir_nd.attrs.items()))
+        final_ops.append(
+            SolvedTileOp(
+                op_id=sp.node_id,
+                op_kind=sp.op_kind,
+                tile_program=tp_obj,
+                in_edges=tuple(rewired_in_edges),
+                out_edges=out_edge_names,
+                in_state=ch.input_state,
+                out_state=eff_out,
+                lowering_isa=ch.isa,
+                plan=ch.plan,
+                fused_epilogue_ops=ep_ops,
+                is_inserted_seam=False,
+                seam_src_state=None,
+                seam_dst_state=None,
+                est_us=est_us_by_idx[u],
+                orig_ir_node=ir_nd,
+                attrs=op_attrs,
+            )
+        )
+
+    # Step 3: Classify IO/weights/intermediates, compute exact liveness, allocate WaveArenaIR
+    consumed_edges: set[str] = set()
+    produced_edges: set[str] = set()
+    first_write_step: dict[str, int] = {}
+    last_read_step: dict[str, int] = {}
+    referenced_order: list[str] = []
+    seen_ref: set[str] = set()
+
+    def _track_ref(name: str) -> None:
+        if name not in seen_ref:
+            seen_ref.add(name)
+            referenced_order.append(name)
+
+    for step_idx, op in enumerate(final_ops):
+        for e_in in op.in_edges:
+            _track_ref(e_in)
+            consumed_edges.add(e_in)
+            prev_r = last_read_step.get(e_in)
+            if prev_r is None or step_idx > prev_r:
+                last_read_step[e_in] = step_idx
+        for e_out in op.out_edges:
+            _track_ref(e_out)
+            produced_edges.add(e_out)
+            if e_out not in first_write_step:
+                first_write_step[e_out] = step_idx
+
+    weight_edge_list: list[str] = []
+    input_edge_list: list[str] = []
+    output_edge_list: list[str] = []
+    input_set: set[str] = set()
+    output_set: set[str] = set()
+    weight_set: set[str] = set()
+
+    for name in referenced_order:
+        if edge_is_weight.get(name, False):
+            weight_edge_list.append(name)
+            weight_set.add(name)
+
+    # Inputs: explicit input_names (in caller order) plus any unproduced non-weight edge
+    if input_names is not None:
+        for name in input_names:
+            if name in edge_state and name not in weight_set and name not in input_set:
+                _track_ref(name)
+                input_edge_list.append(name)
+                input_set.add(name)
+    for name in referenced_order:
+        if (
+            name not in weight_set
+            and name not in produced_edges
+            and name not in input_set
+        ):
+            input_edge_list.append(name)
+            input_set.add(name)
+
+    # Outputs: explicit output_names (in caller order) or all unconsumed produced edges
+    if output_names is not None:
+        for name in output_names:
+            if name in edge_state and name not in weight_set and name not in output_set:
+                _track_ref(name)
+                output_edge_list.append(name)
+                output_set.add(name)
+    else:
+        for name in referenced_order:
+            if (
+                name in produced_edges
+                and name not in consumed_edges
+                and name not in weight_set
+                and name not in output_set
+            ):
+                output_edge_list.append(name)
+                output_set.add(name)
+
+    # Compute exact packed byte size per edge and build BufferLifetimes for intermediates
+    edge_nbytes_map: dict[str, int] = {}
+    lifetimes: list[BufferLifetime] = []
+    intermediate_names: list[str] = []
+
+    for name in referenced_order:
+        st = edge_state[name]
+        nel = edge_elems.get(name, 0)
+        val = ir_graph.values.get(name)
+        if name in weight_set and val is not None and val.nbytes > 0:
+            # Preserve exact weight-only codec storage size when explicit wcodec
+            if val.storage_codec not in (StorageCodec.BF16, StorageCodec.STREAM_LUT_I8):
+                nbytes = int(val.nbytes)
+            else:
+                nbytes = _compute_edge_nbytes(nel, st)
+        else:
+            nbytes = _compute_edge_nbytes(nel, st)
+        edge_nbytes_map[name] = nbytes
+
+        if name not in input_set and name not in output_set and name not in weight_set:
+            def_s = first_write_step[name]
+            use_s = max(def_s, last_read_step.get(name, def_s))
+            intermediate_names.append(name)
+            lifetimes.append(
+                BufferLifetime(
+                    buf_id=name,
+                    size_bytes=nbytes,
+                    def_step=def_s,
+                    last_use_step=use_s,
+                    align_bytes=256,
+                    pinned=False,
+                    remat_cost_us=edge_producer_us.get(name, 0.0),
+                )
+            )
+
+    arena_plan = pass_allocate_wave_arena_slots(
+        lifetimes,
+        max_activation_bytes=memory_budget_bytes,
+    )
+
+    # Step 4: Verify fail-closed invariants (arena safety + state equality)
+    is_safe, violations = verify_wave_slab_safety(arena_plan, lifetimes)
+    if not is_safe:
+        raise RuntimeError(
+            "SolvedTileGraph WaveArenaIR verification failed: " + "; ".join(violations)
+        )
+
+    checkpoint_set = set(arena_plan.checkpoint_ids)
+    final_edges: dict[str, SolvedTileEdge] = {}
+    for name in referenced_order:
+        is_in = name in input_set
+        is_out = name in output_set
+        is_w = name in weight_set
+        if is_in or is_out or is_w:
+            arena_off = -1
+        else:
+            slot = arena_plan.slot_for_buffer(name)
+            if slot is None:
+                if name in checkpoint_set:
+                    arena_off = -1
+                else:
+                    raise RuntimeError(
+                        f"SolvedTileGraph invariant violation: intermediate edge {name!r} "
+                        "has no WaveArenaIR slot assignment"
+                    )
+            else:
+                arena_off = int(slot.byte_offset)
+                if arena_off < 0:
+                    raise RuntimeError(
+                        f"SolvedTileGraph invariant violation: intermediate edge {name!r} "
+                        f"received negative arena_offset_bytes={arena_off}"
+                    )
+        final_edges[name] = SolvedTileEdge(
+            name=name,
+            shape=edge_shape.get(name, ()),
+            num_elems=edge_elems.get(name, 0),
+            state=edge_state[name],
+            nbytes=edge_nbytes_map[name],
+            arena_offset_bytes=arena_off,
+            is_input=is_in,
+            is_output=is_out,
+            is_weight=is_w,
+            producer_op_id=edge_producer.get(name),
+        )
+
+    for op in final_ops:
+        for e_name in op.in_edges:
+            if e_name not in final_edges:
+                raise RuntimeError(
+                    f"SolvedTileGraph invariant violation: op {op.op_id!r} references "
+                    f"unknown input edge {e_name!r}"
+                )
+            edge = final_edges[e_name]
+            if edge.is_weight:
+                continue
+            if edge.state != op.in_state:
+                raise RuntimeError(
+                    f"SolvedTileGraph representation mismatch at op {op.op_id!r} "
+                    f"({op.op_kind}): input edge {e_name!r} has state {edge.state.pretty()} "
+                    f"!= op.in_state {op.in_state.pretty()}"
+                )
+
+    for name in intermediate_names:
+        if name not in checkpoint_set and final_edges[name].arena_offset_bytes < 0:
+            raise RuntimeError(
+                f"SolvedTileGraph invariant violation: intermediate edge {name!r} "
+                "must have arena_offset_bytes >= 0"
+            )
+
+    fused_seam_count = sum(1 for s in dp_plan.seams if s.fused)
+    materialized_seam_count = sum(1 for op in final_ops if op.is_inserted_seam)
+
+    return SolvedTileGraph(
+        node_sku=node.sku_id,
+        ops=tuple(final_ops),
+        edges=final_edges,
+        input_edges=tuple(input_edge_list),
+        output_edges=tuple(output_edge_list),
+        weight_edges=tuple(weight_edge_list),
+        arena_plan=arena_plan,
+        total_arena_bytes=int(arena_plan.peak_activation_bytes),
+        dp_plan=dp_plan,
+        fused_seam_count=fused_seam_count,
+        materialized_seam_count=materialized_seam_count,
+        eliminated_seam_bytes=int(dp_plan.eliminated_seam_bytes),
+        eliminated_seam_us=float(dp_plan.eliminated_seam_us),
+    )
+
+
 __all__ = [
     "EdgeReprState",
     "GraphLoweringPlan",
@@ -1662,7 +2474,11 @@ __all__ = [
     "STD_FP8_STATE",
     "STD_I8_STATE",
     "SeamTransition",
+    "SolvedTileEdge",
+    "SolvedTileGraph",
+    "SolvedTileOp",
     "check_op_state_legality",
+    "compile_to_solved_tile_graph",
     "default_candidate_states_for_node",
     "estimate_seam_transition_us",
     "solve_graph_lowering_plan",
