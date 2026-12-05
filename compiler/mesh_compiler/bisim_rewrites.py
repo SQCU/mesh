@@ -740,9 +740,9 @@ class FabricCodecCostModel:
     depth_L: int = 3
     temperature: float = 0.7
     kl_penalty_weight: float = 100.0
-    default_bw_gbs: float = 29.5
-    default_alpha_us: float = 1.5
-    default_dram_bw_gbs: float = 800.0
+    default_bw_gbs: float = 4.74
+    default_alpha_us: float = 2.90
+    default_dram_bw_gbs: float = 142.0
     default_launch_us: float = 1.0
     default_world_size: int = 2
 
@@ -979,7 +979,7 @@ class FabricCodecCostModel:
             return local_us + kl_pen
 
         if op == "seq_barrier":
-            return max(20.0, 4.0 * alpha_us)
+            return max(2.0 * alpha_us, 4.0 * alpha_us)
 
         if op == "par":
             return 0.1

@@ -452,7 +452,7 @@ def rows(ragged, speeds):
 
 # Ticket T4: Topology-aware cut/Steiner/coalescing communication cost model for R7 heterogeneous share derivation.
 def topology_comm_cost(topo, kind: str, bytes_per_rank: float, ranks, *, in_switch: bool = True,
-                       alpha_us: float = 15.0) -> float:
+                       alpha_us: float | None = None) -> float:
     """Predict collective time (seconds) over physical TopologyGraph using min-cut / Steiner / coalescing physics.
       - allgather: Steiner multicast arborescence crosses bisection once per source shard (wire/log ~ 1.25).
       - reducescatter (in_switch=True): algebraic C0/C1/C2 coalescing is exact dual of Steiner (1 crossing per dest).
@@ -462,12 +462,24 @@ def topology_comm_cost(topo, kind: str, bytes_per_rank: float, ranks, *, in_swit
     n = len(ranks)
     if n <= 1 or bytes_per_rank <= 0:
         return 0.0
+    if alpha_us is None:
+        rset = set(ranks)
+        lats = [
+            float(getattr(lk, "latency_us", 0.0))
+            for lk in (getattr(topo, "links", ()) or ())
+            if getattr(lk, "src", None) in rset and getattr(lk, "dst", None) in rset and float(getattr(lk, "latency_us", 0.0)) > 0.0
+        ]
+        if lats:
+            alpha_us = sum(lats) / len(lats)
+        else:
+            from .hardware_model import DmaDriverCaps
+            alpha_us = float(DmaDriverCaps.from_live_mesh0().hop_alpha_us)
     bisect_gbs, _, _ = topo.bisection_capacity(ranks)
     min_egress_gbs = min(topo.egress_capacity(r) for r in ranks)
     d_avg = topo.avg_distance(ranks)
     half = n // 2
     s_gb = bytes_per_rank / 1e9
-    alpha = alpha_us * 1e-6
+    alpha = float(alpha_us) * 1e-6
 
     if kind == "allgather":
         # Each of `half` nodes on side S broadcasts its shard across bisection ONCE (Steiner amp ~1.25)

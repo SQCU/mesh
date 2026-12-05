@@ -1425,6 +1425,32 @@ IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
         cudagraph_safe=False,
         cost=derive_profile_cost("m4_pro", "had_int8_w66b64_v1", operand=HwOperand.BF16, link_gbps=80.0),
     ),
+    "m6_metal_msl_v1": ImplementationProfile(
+        recipe_id="m6_metal_msl_v1",
+        target="m6",
+        backend_kind="metal_msl",
+        scope=KernelScope.LINEAR_GEMM,
+        admitted_pairs=(
+            ("bf16", ExecCodomain.MPP_F16),
+            ("bf16", ExecCodomain.SIMD_GEMV),
+            ("had_int4_w34b64_v1", ExecCodomain.MPP_I8),
+            ("had_int4_w34b64_v1", ExecCodomain.SIMD_GEMV),
+            ("sel2_had_int4_w40b64_v1", ExecCodomain.MPP_F16),
+            ("sel2_had_int4_w40b64_v1", ExecCodomain.SIMD_GEMV),
+            ("had_int6_w50b64_v1", ExecCodomain.MPP_I8),
+            ("had_int6_w50b64_v1", ExecCodomain.SIMD_GEMV),
+            ("had_int8_w66b64_v1", ExecCodomain.MPP_I8),
+            ("had_int8_w66b64_v1", ExecCodomain.SIMD_GEMV),
+            ("nvfp4_w_v1", ExecCodomain.MPP_F16),
+            ("mxfp8_w_v1", ExecCodomain.MPP_F16),
+            ("lut_27b_w_v1", ExecCodomain.MPP_F16),
+        ),
+        accepted_input_dtypes=("fp32", "bf16", "fp16"),
+        m_range=(1, 65536),
+        supports_softcap=True,
+        cudagraph_safe=False,
+        cost=derive_profile_cost("m6", "had_int8_w66b64_v1", operand=HwOperand.BF16, link_gbps=37.9),
+    ),
 }
 
 

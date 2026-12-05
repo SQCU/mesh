@@ -126,11 +126,18 @@ class FlatBridge:
         n = int(self.lib.mesh_nodes_reached(self.ctx.M, buf, 32))
         return [(int(buf[i].node), float(buf[i].bandwidth) / 8e9) for i in range(n)]
 
+    def live_dma_caps(self):
+        """Read live DmaDriverCaps directly from the attached /mesh0 bridge."""
+        from .hardware_model import DmaDriverCaps
+        return DmaDriverCaps.from_live_mesh0()
+
     def live_topology(self):
         """Construct the exact live multi-hop physical TopologyGraph directly from /mesh0 (mesh_map).
-        Aggregates parallel cables per directed (u -> v) edge into GB/s rates; zero hardcoded topology."""
+        Aggregates parallel cables per directed (u -> v) edge into GB/s rates and live hop latency."""
         from .topology import DirectedLink, TopologyGraph
         serial = self.map_serial()
+        caps = self.live_dma_caps()
+        lat_us = max(0.1, float(caps.hop_alpha_us))
         if hasattr(self.lib, "mesh_map"):
             max_n, max_l = 64, 512
             nodes_arr = (C.c_uint32 * max_n)()
@@ -144,18 +151,18 @@ class FlatBridge:
                 for k in range(int(lmap.links)):
                     u = node_ids[int(links_arr[k][0])]
                     v = node_ids[int(links_arr[k][1])]
-                    # mesh_map reports cable bandwidth in bits/sec; convert to GB/s (default 10 GB/s if 0)
-                    gbs = float(bw_arr[k]) / 8e9 if bw_arr[k] else 10.0
+                    # mesh_map reports physical cable bandwidth in bits/sec; apply 0.948 payload factor -> GB/s
+                    gbs = (float(bw_arr[k]) / 8e9) * 0.948 if bw_arr[k] else 4.74
                     for a, b in ((u, v), (v, u)):
                         c_b = pair_agg.setdefault((a, b), [0, 0.0])
                         c_b[0] += 1
                         c_b[1] += gbs
-                dlinks = [DirectedLink(u, v, c, r, 1.5) for (u, v), (c, r) in sorted(pair_agg.items())]
+                dlinks = [DirectedLink(u, v, c, r, lat_us) for (u, v), (c, r) in sorted(pair_agg.items())]
                 return serial, TopologyGraph(node_ids, dlinks)
         # Fallback to direct reached links if mesh_map symbol is unavailable
         rlist = self.reached()
         node_ids = tuple(sorted({self.node, *(nid for nid, _ in rlist)}))
-        dlinks = [DirectedLink(self.node, dst, 1, bw if bw > 0 else 10.0, 1.5) for dst, bw in rlist if dst != self.node]
+        dlinks = [DirectedLink(self.node, dst, 1, (bw * 0.948) if bw > 0 else 4.74, lat_us) for dst, bw in rlist if dst != self.node]
         return serial, TopologyGraph(node_ids, dlinks)
 
     def arena_view(self) -> tuple[int, int, torch.Tensor]:

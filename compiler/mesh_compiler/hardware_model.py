@@ -27,6 +27,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from itertools import combinations
+from pathlib import Path
 from typing import Any
 
 from .topology import DirectedLink, TopologyGraph
@@ -1658,15 +1659,77 @@ class DmaDriverCaps:
     gen_slots: int = 4
     desc_flush_entries: int = 240
     max_wrs_per_desc: int = 24
-    lane_wr_depth: int = 64
+    lane_wr_depth: int = 254
     max_row_strips: int = 16
-    hop_alpha_us: float = 3.5
-    doorbell_alpha_us: float = 1.2
-    db_gather_alpha_us: float = 8.0
+    hop_alpha_us: float = 2.90
+    doorbell_alpha_us: float = 0.015
+    db_gather_alpha_us: float = 2.0
+
+    @classmethod
+    def from_mesh_stat(cls, stat: Mapping[str, Any]) -> DmaDriverCaps:
+        dc = stat.get("dma_caps")
+        if isinstance(dc, Mapping) and dc:
+            return cls.from_dict(dc)
+        peers = stat.get("peers") or ()
+        if isinstance(peers, Sequence) and peers:
+            nhi_peers = [p for p in peers if isinstance(p, Mapping) and p.get("transport") == "direct-nhi"]
+            all_nhi = bool(nhi_peers) and len(nhi_peers) == len(peers)
+            depths = [int(p.get("lane_wr_depth", 0)) for p in peers if isinstance(p, Mapping) and int(p.get("lane_wr_depth", 0)) > 0]
+            hops = [float(p.get("hop_alpha_us", 0.0)) for p in peers if isinstance(p, Mapping) and float(p.get("hop_alpha_us", 0.0)) > 0.05]
+            posts = [float(p.get("post_alpha_us", 0.0)) for p in peers if isinstance(p, Mapping) and float(p.get("post_alpha_us", 0.0)) > 0.001]
+            return cls(
+                lane_wr_depth=min(depths) if depths else (254 if all_nhi else 64),
+                hop_alpha_us=max(hops) if hops else (2.90 if all_nhi else 4.92),
+                doorbell_alpha_us=max(posts) if posts else (0.015 if all_nhi else 1.2),
+                db_gather_alpha_us=2.0 if all_nhi else 8.0,
+            )
+        return cls()
+
+    @classmethod
+    def from_transport_profile(cls, prof: TransportProfile) -> DmaDriverCaps:
+        return cls(
+            lane_wr_depth=max(1, int(prof.lane_wr_depth)),
+            hop_alpha_us=max(0.05, float(prof.latency_us)),
+            doorbell_alpha_us=max(0.001, float(prof.doorbell_alpha_us)),
+            db_gather_alpha_us=max(0.5, float(prof.latency_us) * 0.7 if prof.zero_copy else float(prof.latency_us) + 4.0),
+        )
+
+    @classmethod
+    def from_live_mesh0(cls, *, force_refresh: bool = False) -> DmaDriverCaps:
+        global _LIVE_DMA_CAPS_CACHE
+        import time as _time
+        now_t = _time.monotonic()
+        if not force_refresh and _LIVE_DMA_CAPS_CACHE is not None:
+            cached_t, cached_caps = _LIVE_DMA_CAPS_CACHE
+            if (now_t - cached_t) < 2.0:
+                return cached_caps
+        import shutil as _shutil
+        import subprocess as _subprocess
+        repo_root = Path(__file__).resolve().parents[2]
+        candidates = [
+            _shutil.which("mesh-stat"),
+            str(repo_root / "rdma" / ".build" / "mesh-stat"),
+            str(repo_root / "rdma" / "mesh-stat"),
+            str(Path.home() / "mesh" / "bin" / "mesh-stat"),
+            "/usr/local/bin/mesh-stat",
+        ]
+        stat_bin = next((c for c in candidates if c and Path(c).exists()), None)
+        caps = cls()
+        if stat_bin is not None:
+            try:
+                proc = _subprocess.run([stat_bin], capture_output=True, text=True, timeout=0.5)
+                if proc.returncode == 0 and proc.stdout.strip():
+                    data = json.loads(proc.stdout)
+                    if isinstance(data, Mapping) and data.get("up"):
+                        caps = cls.from_mesh_stat(data)
+            except Exception:
+                pass
+        _LIVE_DMA_CAPS_CACHE = (now_t, caps)
+        return caps
 
     @classmethod
     def default_mesh0(cls) -> DmaDriverCaps:
-        return cls()
+        return cls.from_live_mesh0()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1687,19 +1750,22 @@ class DmaDriverCaps:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DmaDriverCaps:
         return cls(
-            page_bytes=int(data.get("page_bytes", 16384)),
+            page_bytes=int(data.get("page_bytes", 4096)),
             bulk_stride_pages=int(data.get("bulk_stride_pages", 8)),
             direct_ring_slots=int(data.get("direct_ring_slots", 256)),
             gpu_ring_slots=int(data.get("gpu_ring_slots", 256)),
-            gen_slots=int(data.get("gen_slots", 2)),
+            gen_slots=int(data.get("gen_slots", 4)),
             desc_flush_entries=int(data.get("desc_flush_entries", 240)),
             max_wrs_per_desc=int(data.get("max_wrs_per_desc", 24)),
-            lane_wr_depth=int(data.get("lane_wr_depth", 64)),
+            lane_wr_depth=int(data.get("lane_wr_depth", 254)),
             max_row_strips=int(data.get("max_row_strips", 16)),
-            hop_alpha_us=float(data.get("hop_alpha_us", 3.5)),
-            doorbell_alpha_us=float(data.get("doorbell_alpha_us", 1.2)),
-            db_gather_alpha_us=float(data.get("db_gather_alpha_us", 8.0)),
+            hop_alpha_us=float(data.get("hop_alpha_us", 2.90)),
+            doorbell_alpha_us=float(data.get("doorbell_alpha_us", 0.015)),
+            db_gather_alpha_us=float(data.get("db_gather_alpha_us", 2.0)),
         )
+
+
+_LIVE_DMA_CAPS_CACHE: tuple[float, DmaDriverCaps] | None = None
 
 
 @dataclass(frozen=True)
@@ -2389,10 +2455,10 @@ class TransportProfile:
     kind: str
     rate_gbs: float
     latency_us: float
-    doorbell_alpha_us: float = 1.2
-    lane_wr_depth: int = 64
-    max_qp: int = 11
-    max_wr_bytes: int = 4190208
+    doorbell_alpha_us: float = 0.015
+    lane_wr_depth: int = 254
+    max_qp: int = 9
+    max_wr_bytes: int = 33554432
     zero_copy: bool = True
     gpu_ring: bool = True
     cpu_dram_amplification: float = 1.0
@@ -2404,8 +2470,8 @@ class TransportProfile:
             kind=str(data.get("kind", "point_to_point")),
             rate_gbs=float(data["rate_gbs"]),
             latency_us=float(data["latency_us"]),
-            doorbell_alpha_us=float(data.get("doorbell_alpha_us", 1.2)),
-            lane_wr_depth=int(data.get("lane_wr_depth", 64)),
+            doorbell_alpha_us=float(data.get("doorbell_alpha_us", 0.015)),
+            lane_wr_depth=int(data.get("lane_wr_depth", 254)),
             max_qp=int(data.get("max_qp", 0)),
             max_wr_bytes=int(data.get("max_wr_bytes", 1048576)),
             zero_copy=bool(data.get("zero_copy", False)),

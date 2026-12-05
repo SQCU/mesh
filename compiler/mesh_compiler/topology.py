@@ -683,14 +683,17 @@ def solve_acyclic_direct_phases(
     covers_all = all(k == full_mask for k in known)
     k_phases = len(phases)
 
-    page_bytes = int(getattr(dma_caps, "page_bytes", 4096)) if dma_caps is not None else 4096
-    bulk_stride = int(getattr(dma_caps, "bulk_stride_pages", 8)) if dma_caps is not None else 8
-    direct_ring_slots = int(getattr(dma_caps, "direct_ring_slots", 256)) if dma_caps is not None else 256
-    gen_slots = int(getattr(dma_caps, "gen_slots", 4)) if dma_caps is not None else 4
-    max_row_strips = int(getattr(dma_caps, "max_row_strips", 16)) if dma_caps is not None else 16
-    hop_alpha_us = float(getattr(dma_caps, "hop_alpha_us", 3.5)) if dma_caps is not None else 3.5
-    doorbell_alpha_us = float(getattr(dma_caps, "doorbell_alpha_us", 1.2)) if dma_caps is not None else 1.2
-    db_gather_alpha_us = float(getattr(dma_caps, "db_gather_alpha_us", 8.0)) if dma_caps is not None else 8.0
+    if dma_caps is None:
+        from .hardware_model import DmaDriverCaps
+        dma_caps = DmaDriverCaps.from_live_mesh0()
+    page_bytes = int(getattr(dma_caps, "page_bytes", 4096))
+    bulk_stride = int(getattr(dma_caps, "bulk_stride_pages", 8))
+    direct_ring_slots = int(getattr(dma_caps, "direct_ring_slots", 256))
+    gen_slots = int(getattr(dma_caps, "gen_slots", 4))
+    max_row_strips = int(getattr(dma_caps, "max_row_strips", 16))
+    hop_alpha_us = float(getattr(dma_caps, "hop_alpha_us", 2.90))
+    doorbell_alpha_us = float(getattr(dma_caps, "doorbell_alpha_us", 0.015))
+    db_gather_alpha_us = float(getattr(dma_caps, "db_gather_alpha_us", 2.0))
 
     flat_us = _flat_db_gather_makespan_us(
         topology,

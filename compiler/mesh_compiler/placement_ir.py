@@ -285,11 +285,11 @@ class DeviceMesh:
                     transport, mech, sync = "pcie_p2p", TransferMechanism.POSTED_P2P_WRITE, SyncDomain.SYS_RELEASE_ACQUIRE
                     read_bw = bw * 0.40
                 elif is_cuda:
-                    transport, mech, sync = "eth_rail", TransferMechanism.HOST_PINNED_SOCKET_RAIL, SyncDomain.HOST_PINNED_DOORBELL
-                    read_bw = bw * 0.50
+                    transport, mech, sync = "mesh0_one_sided_write", TransferMechanism.POSTED_P2P_WRITE, SyncDomain.SYS_RELEASE_ACQUIRE
+                    read_bw = bw
                 else:
-                    transport, mech, sync = "tb5_rdma", TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT
-                    read_bw = bw * 0.40
+                    transport, mech, sync = "mesh0_one_sided_write", TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT
+                    read_bw = bw
                 links.append(
                     InterconnectLink(
                         link_id=f"{fabric_id}_e{i}_n{u}_to_n{v}",

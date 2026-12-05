@@ -378,8 +378,8 @@ PCIE5_X16_P2P_LINK = InterconnectLink(
     sync_domain=SyncDomain.SYS_RELEASE_ACQUIRE,
 )
 TB5_MESH0_RDMA_LINK = InterconnectLink(
-    "tb5_mesh0_0", "tb5_rdma", 10.0, 4.0, True, 8,
-    write_bw_gbs=10.0, read_bw_gbs=4.0,
+    "mesh0_one_sided_0", "mesh0_one_sided_write", 4.74, 2.90, True, 8,
+    write_bw_gbs=4.74, read_bw_gbs=4.74,
     preferred_mechanism=TransferMechanism.TB5_MESH0_RDMA_WRITE,
     sync_domain=SyncDomain.MTL_SHARED_EVENT,
 )
@@ -1255,6 +1255,7 @@ class InterconnectFabric:
     fabric_id: str
     links: tuple[InterconnectLink, ...]
     node_shares: tuple[tuple[int, float], ...] = ()
+    dma_caps: Optional[DmaDriverCaps] = None
 
     def link_by_id(self, link_id: str) -> Optional[InterconnectLink]:
         for lk in self.links:
@@ -1332,41 +1333,67 @@ class InterconnectFabric:
         cls,
         stat: Mapping[str, Any],
         *,
-        cable_bw_gbs: float = 8.7,
-        hop_latency_us: float = 15.0,
-        fabric_id: str = "live_mesh_stat_tb5",
+        cable_bw_gbs: Optional[float] = None,
+        hop_latency_us: Optional[float] = None,
+        fabric_id: str = "live_mesh_stat",
         num_virtual_channels: int = 8,
     ) -> "InterconnectFabric":
         """Build an exact ``InterconnectFabric`` directly from live ``mesh-stat`` JSON.
 
-        Preserves every parallel physical cable (e.g. 4x/3x/2x/1x TB5 trunks) AND every
-        non-compute relay/switch node (e.g. M4 Pro Mini) with zero min(bw) collapse.
+        Transduces per-peer live measured ``rate_gbs``, ``hop_alpha_us``, ``post_alpha_us``,
+        and ``dma_caps`` directly from ``/mesh0`` with zero hardcoded TB5/15us distortion.
         """
+        caps = DmaDriverCaps.from_mesh_stat(stat)
+        local_node = int(stat.get("node", 0))
+        peer_obs: dict[tuple[int, int], tuple[float, float]] = {}
+        for pr in (stat.get("peers") or ()):
+            if not isinstance(pr, Mapping):
+                continue
+            pnode = int(pr.get("node", 0))
+            if pnode <= 0:
+                continue
+            r_obs = float(pr.get("rate_gbs", 0.0))
+            h_obs = float(pr.get("hop_alpha_us", 0.0))
+            peer_obs[(local_node, pnode)] = (r_obs, h_obs)
+            peer_obs[(pnode, local_node)] = (r_obs, h_obs)
+
+        eff_default_lat = (
+            float(hop_latency_us)
+            if hop_latency_us is not None
+            else float(caps.hop_alpha_us)
+        )
         m = stat.get("map") or {}
         raw_links = m.get("links") or ()
         links: list[InterconnectLink] = []
         for i, entry in enumerate(raw_links):
             u, v = int(entry[0]), int(entry[1])
-            bps = float(entry[2]) if len(entry) > 2 else 80e9
-            bw = max(0.5, cable_bw_gbs * (bps / 80e9))
+            bps = float(entry[2]) if (len(entry) > 2 and entry[2] is not None) else 40e9
+            obs_r, obs_h = peer_obs.get((u, v), (0.0, 0.0))
+            if cable_bw_gbs is not None:
+                bw = max(0.05, float(cable_bw_gbs) * (bps / 40e9))
+            elif obs_r > 0.05:
+                bw = obs_r
+            else:
+                bw = max(0.05, (bps / 8e9) * 0.948)
+            lat = obs_h if obs_h > 0.05 else eff_default_lat
             for s, d in ((u, v), (v, u)):
                 links.append(
                     InterconnectLink(
-                        link_id=f"tb5_c{i}_n{s}_to_n{d}",
-                        transport="tb5_rdma",
+                        link_id=f"mesh0_c{i}_n{s}_to_n{d}",
+                        transport="mesh0_one_sided_write",
                         bandwidth_gbs=bw,
-                        latency_us=float(hop_latency_us),
+                        latency_us=lat,
                         full_duplex=True,
                         num_virtual_channels=int(num_virtual_channels),
                         src_node=s,
                         dst_node=d,
                         write_bw_gbs=bw,
-                        read_bw_gbs=bw * 0.4,
+                        read_bw_gbs=bw,
                         preferred_mechanism=TransferMechanism.TB5_MESH0_RDMA_WRITE,
                         sync_domain=SyncDomain.MTL_SHARED_EVENT,
                     )
                 )
-        return cls(fabric_id=fabric_id, links=tuple(links))
+        return cls(fabric_id=fabric_id, links=tuple(links), dma_caps=caps)
 
     def max_flow_paths(
         self,
@@ -2430,12 +2457,17 @@ def pass_schedule_fabric_tile_transfers(
             lk = edge_link[eid]
             dep_t = max((edge_finish_us.get(d, 0.0) for d in edge.depends_on), default=0.0)
             sdep_t = max((chunk_finish_us.get((sd, c), 0.0) for sd in edge.stream_depends_on), default=0.0)
-            # First chunk pays hop latency; subsequent chunks stream back-to-back on the link!
-            lat_add = lk.latency_us if c == 0 else max(0.8, 0.15 * lk.latency_us)
+            # First chunk pays hop latency; subsequent chunks pay only measured doorbell/post overhead!
+            eff_db_us = float(
+                getattr(fabric.dma_caps, "doorbell_alpha_us", 0.015)
+                if getattr(fabric, "dma_caps", None) is not None
+                else DmaDriverCaps.from_live_mesh0().doorbell_alpha_us
+            )
+            lat_add = lk.latency_us if c == 0 else max(0.01, eff_db_us)
             start_t = max(dep_t, sdep_t, link_clock_us.get(lk.link_id, 0.0))
             wire_t = _chunk_wire_us(edge, tok, lk)
             fin_t = start_t + lat_add + wire_t
-            link_clock_us[lk.link_id] = start_t + wire_t + (0.0 if c == 0 else max(0.8, 0.15 * lk.latency_us))
+            link_clock_us[lk.link_id] = start_t + wire_t + (0.0 if c == 0 else max(0.01, eff_db_us))
             chunk_finish_us[(eid, c)] = fin_t
             edge_finish_us[eid] = max(edge_finish_us.get(eid, 0.0), fin_t)
             ops.append(TileTransferOp("tile_publish", tok, edge))
@@ -2852,7 +2884,7 @@ def solve_dependent_flow_chunks(
     is_packed_wire: bool,
     cut_bw_gbs: float,
     cut_efficiency: float = 0.88,
-    hop_latency_us: float = 7.0,
+    hop_latency_us: Optional[float] = None,
     peak_tops: Optional[float] = None,
     node: str | NodeArch | None = None,
     dma_caps: Optional[DmaDriverCaps] = None,
@@ -2867,7 +2899,8 @@ def solve_dependent_flow_chunks(
         return 1
 
     eff_node = get_node_arch(node) if node is not None else M5_ULTRA_NODE
-    eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.default_mesh0()
+    eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
+    eff_hop_us = float(hop_latency_us) if hop_latency_us is not None else float(eff_caps.hop_alpha_us)
     page_bytes = max(1, int(eff_caps.page_bytes))
     max_chunks = max(1, min(int(eff_caps.gen_slots), int(eff_caps.max_row_strips), int(rows)))
 
@@ -2892,7 +2925,7 @@ def solve_dependent_flow_chunks(
                     peak_tops=peak_tops,
                 )
                 wire_bytes_c = mc * cols * float(wire_ratio)
-                nic_c_us = (wire_bytes_c * cut_mult) / bw_b_per_us + hop_latency_us
+                nic_c_us = (wire_bytes_c * cut_mult) / bw_b_per_us + eff_hop_us
 
                 if cand_c == 1:
                     layer_us = gpu_c_us + nic_c_us
@@ -2914,7 +2947,7 @@ def solve_tp4_hierarchical_plan(
     fabric: InterconnectFabric,
     participants: Sequence[Placement],
     rank_perm: tuple[int, ...] | None = None,
-    hop_latency_us: float = 7.0,
+    hop_latency_us: Optional[float] = None,
     peak_tops: Optional[float] = None,
     node: str | NodeArch | None = None,
     dma_caps: Optional[DmaDriverCaps] = None,
@@ -2930,7 +2963,14 @@ def solve_tp4_hierarchical_plan(
     if len(participants) != 4:
         return False, 1, (0, 1, 2, 3)
     eff_node = get_node_arch(node) if node is not None else M5_ULTRA_NODE
-    eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.default_mesh0()
+    eff_caps = dma_caps if dma_caps is not None else (
+        fabric.dma_caps if getattr(fabric, "dma_caps", None) is not None else DmaDriverCaps.from_live_mesh0()
+    )
+    eff_hop_us = (
+        float(hop_latency_us)
+        if hop_latency_us is not None
+        else min((float(lk.latency_us) for lk in fabric.links), default=float(eff_caps.hop_alpha_us))
+    )
     page_bytes = max(1, int(eff_caps.page_bytes))
     fwht_quantum = max(1, int(eff_node.fwht_quantum))
     max_chunks = max(1, min(int(eff_caps.gen_slots), int(eff_caps.max_row_strips)))
@@ -2977,7 +3017,7 @@ def solve_tp4_hierarchical_plan(
     cut_eff = solve_fabric_cut_efficiency(fabric, participants, (p0a, p0b, p1a, p1b))
     flat_c = solve_dependent_flow_chunks(
         rows, cols, world_size=4, wire_ratio=wire_ratio, is_packed_wire=is_packed_wire,
-        cut_bw_gbs=cut_bw_flat, cut_efficiency=cut_eff, hop_latency_us=hop_latency_us,
+        cut_bw_gbs=cut_bw_flat, cut_efficiency=cut_eff, hop_latency_us=eff_hop_us,
         peak_tops=peak_tops, node=eff_node, dma_caps=eff_caps,
     )
     mc_f = rows // flat_c
@@ -2990,7 +3030,7 @@ def solve_tp4_hierarchical_plan(
         multi_chunk=(flat_c > 1),
         peak_tops=peak_tops,
     )
-    n_f = (mc_f * cols * float(wire_ratio) * 2.0) / max(1.0, cut_bw_flat * cut_eff * 1e3) + hop_latency_us
+    n_f = (mc_f * cols * float(wire_ratio) * 2.0) / max(1.0, cut_bw_flat * cut_eff * 1e3) + eff_hop_us
     flat_us = (g_f + n_f) if flat_c == 1 else (flat_c * max(g_f, n_f) + min(g_f, n_f))
 
     # Evaluate 4-stage diagonal pipelined hierarchical TP4 over powers of 2 in [2, max_chunks]
@@ -3018,8 +3058,8 @@ def solve_tp4_hierarchical_plan(
                     peak_tops=peak_tops,
                 )
                 half_bytes = mh * cols * float(wire_ratio)
-                p1_c = half_bytes / max(1.0, intra_bw * 0.88 * 1e3) + hop_latency_us + phase_oh_us
-                p2_c = half_bytes / max(1.0, cut_pair_bw * 0.85 * 1e3) + hop_latency_us + phase_oh_us
+                p1_c = half_bytes / max(1.0, intra_bw * 0.88 * 1e3) + eff_hop_us + phase_oh_us
+                p2_c = half_bytes / max(1.0, cut_pair_bw * 0.85 * 1e3) + eff_hop_us + phase_oh_us
                 p3_c = p1_c
                 steady = max(g_c, p1_c + p3_c, p2_c)
                 hier_us = g_c + p1_c + (cand_c - 1) * steady + p2_c + p3_c
@@ -3081,7 +3121,7 @@ def solve_coflow_and_dependent_flows(
         )
 
     bw_b_per_us = max(1.0, cut_bw_gbs * 1e3)
-    min_lat_us = min((float(lk.latency_us) for lk in fabric.links), default=15.0)
+    min_lat_us = min((float(lk.latency_us) for lk in fabric.links), default=float(eff_caps.hop_alpha_us))
     by_op = {fn.op_idx: fn for fn in flow_nodes}
 
     # 1. Forward earliest-start / earliest-finish pass over the joint (compute + comm) DAG

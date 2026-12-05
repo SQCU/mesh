@@ -20,6 +20,17 @@
       "cpu_gflops": 3488.27664,
       "memory_gbs": 238,
       "fabric_gbs": 8.7
+    },
+    "Mac18,5": {
+      "chip": "Apple M6",
+      "gpu_cores": 12,
+      "gpu_fp32_gflops": 10020,
+      "gpu_bf16_gflops": 20040,
+      "cpu_gflops": 2250,
+      "memory_gbs": 142.0,
+      "fabric_gbs": 4.74,
+      "fabric_fdx_gbs": 8.94,
+      "fabric_latency_us": 2.90
     }
   }
 }

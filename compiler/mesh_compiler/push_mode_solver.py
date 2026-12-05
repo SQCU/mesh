@@ -48,10 +48,19 @@ class HardwareProfile:
         cls,
         target: str | NodeArch,
         *,
-        crossing_base_us: float = 16.0,
-        wire_bw_gbs: float = 16.0,
+        crossing_base_us: float | None = None,
+        wire_bw_gbs: float = 4.74,
+        dma_caps: Any = None,
     ) -> HardwareProfile:
+        from .hardware_model import DmaDriverCaps
+
         node = get_node_arch(target)
+        eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
+        eff_base_us = (
+            float(crossing_base_us)
+            if crossing_base_us is not None
+            else float(eff_caps.hop_alpha_us) + float(eff_caps.doorbell_alpha_us)
+        )
         bf16_tf = node.mma_tflops(HwOperand.BF16) or node.alu_f32_tflops
         fp4_tf = node.mma_tflops(HwOperand.FP4) or (0.35 * bf16_tf)
         sdpa_tf = 0.25 * bf16_tf
@@ -61,7 +70,7 @@ class HardwareProfile:
             peak_tflops=round(bf16_tf, 2),
             nvfp4_tflops=round(fp4_tf, 2),
             sdpa_tflops=round(sdpa_tf, 2),
-            crossing_base_us=crossing_base_us,
+            crossing_base_us=eff_base_us,
             wire_bw_gbs=wire_bw_gbs,
             weight_bw_eff=node.mem_bw_efficiency * 0.78,
             kv_bw_eff=node.mem_bw_efficiency * 0.82,
@@ -69,16 +78,20 @@ class HardwareProfile:
         )
 
     @classmethod
-    def m5_ultra(cls) -> HardwareProfile:
-        return cls.from_node_arch("m5_ultra", crossing_base_us=16.0, wire_bw_gbs=16.0)
+    def m6_mini(cls, *, dma_caps: Any = None) -> HardwareProfile:
+        return cls.from_node_arch("m6", wire_bw_gbs=4.74, dma_caps=dma_caps)
 
     @classmethod
-    def m5_max(cls) -> HardwareProfile:
-        return cls.from_node_arch("m5_max", crossing_base_us=16.0, wire_bw_gbs=10.0)
+    def m5_ultra(cls, *, dma_caps: Any = None) -> HardwareProfile:
+        return cls.from_node_arch("m5_ultra", wire_bw_gbs=16.0, dma_caps=dma_caps)
 
     @classmethod
-    def m4_pro(cls) -> HardwareProfile:
-        return cls.from_node_arch("m4_pro", crossing_base_us=16.0, wire_bw_gbs=9.0)
+    def m5_max(cls, *, dma_caps: Any = None) -> HardwareProfile:
+        return cls.from_node_arch("m5_max", wire_bw_gbs=9.48, dma_caps=dma_caps)
+
+    @classmethod
+    def m4_pro(cls, *, dma_caps: Any = None) -> HardwareProfile:
+        return cls.from_node_arch("m4_pro", wire_bw_gbs=9.48, dma_caps=dma_caps)
 
 
 M5_ULTRA = HardwareProfile.m5_ultra()

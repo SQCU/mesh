@@ -218,6 +218,8 @@ def select_codec_route(
     base_op: int = RED_NONE,
     table: tuple[CodecSpec, ...] | None = None,
     node: str | NodeArch | None = None,
+    rtt_us: float | None = None,
+    doorbell_alpha_us: float | None = None,
 ) -> CodecRouteDecision:
     """Pure O(K) lower-envelope codec selector matching rdma/mesh-codec.h bit-for-bit."""
     if policy.mode not in ("sync", "async"):
@@ -226,11 +228,20 @@ def select_codec_route(
     eff_table = (
         table
         if table is not None
-        else build_wire_codec_table(node if node is not None else "m5_max")
+        else build_wire_codec_table(node if node is not None else "m6")
     )
     by_id = {c.codec_id: c for c in eff_table}
+    if rtt_us is None or doorbell_alpha_us is None:
+        from .hardware_model import DmaDriverCaps
+        live_caps = DmaDriverCaps.from_live_mesh0()
+        eff_rtt_us = float(rtt_us) if rtt_us is not None else float(live_caps.hop_alpha_us) * 2.0
+        eff_db_us = float(doorbell_alpha_us) if doorbell_alpha_us is not None else float(live_caps.doorbell_alpha_us)
+    else:
+        eff_rtt_us = float(rtt_us)
+        eff_db_us = float(doorbell_alpha_us)
+
     link_Bps = max(link_gbps, 1.0) * 1e9 / 8.0
-    raw_us = (float(nbytes_bf16) / link_Bps) * 1e6
+    raw_us = eff_rtt_us + (float(nbytes_bf16) / link_Bps) * 1e6
     early_sensitive = (
         policy.layer_idx is not None
         and policy.n_layers is not None
@@ -245,18 +256,23 @@ def select_codec_route(
             return spec.in_switch_op
         return base_op
 
+    def _solve_chunks(spec: CodecSpec, is_pipelined: bool) -> int:
+        if not is_pipelined or spec.codec_id == CODEC_BF16 or nbytes_bf16 < 32768:
+            return 1
+        wire_b = spec.hdr_bytes_fixed + float(nbytes_bf16) * (spec.bpe_inf / 16.0)
+        t_wire = (wire_b / link_Bps) * 1e6
+        # Pipeline into 4 chunks whenever overlap gain exceeds 3x per-chunk doorbell cost
+        return 4 if (t_wire * 0.5 > max(0.05, eff_db_us) * 3.0 and (nbytes_bf16 // 4) >= 4096) else 1
+
     if policy.force_codec is not None:
         spec = by_id[policy.force_codec]
         pipelined = policy.mode == "async"
-        chunks = 4 if (pipelined and nbytes_bf16 >= 524288 and spec.codec_id != CODEC_BF16) else 1
-        t = codec_time_us(spec, nbytes_bf16, link_gbps, slack_us if pipelined else 0.0, pipelined, policy.require_in_switch_reduce)
+        chunks = _solve_chunks(spec, pipelined)
+        t = codec_time_us(spec, nbytes_bf16, link_gbps, slack_us if pipelined else 0.0, pipelined, policy.require_in_switch_reduce, rtt_us=eff_rtt_us)
         return CodecRouteDecision(
             spec.codec_id, spec.name, policy.mode, spec.bpe_inf, spec.bpe_inf / 16.0,
             chunks, policy.preserve_bos and spec.codec_id != CODEC_BF16, round(t, 3), _resolve_op(spec),
         )
-
-    if nbytes_bf16 <= 16384:
-        return CodecRouteDecision(CODEC_BF16, "bf16", policy.mode, 16.0, 1.0, 1, False, round(raw_us, 3), base_op)
 
     if policy.workload == WORKLOAD_ACT and early_sensitive and policy.max_kl <= 0.015 and not policy.allow_error_feedback:
         return CodecRouteDecision(CODEC_BF16, "bf16", policy.mode, 16.0, 1.0, 1, False, round(raw_us, 3), base_op)
@@ -275,12 +291,12 @@ def select_codec_route(
         kl = (spec.kl_act if policy.workload == WORKLOAD_ACT else spec.kl_kv) * kl_scale
         if not policy.allow_error_feedback and kl > policy.max_kl:
             continue
-        t = codec_time_us(spec, nbytes_bf16, link_gbps, eff_slack, pipelined, policy.require_in_switch_reduce)
+        t = codec_time_us(spec, nbytes_bf16, link_gbps, eff_slack, pipelined, policy.require_in_switch_reduce, rtt_us=eff_rtt_us)
         if t < best_t:
             best_t = t
             best = spec
 
-    chunks = 4 if (pipelined and nbytes_bf16 >= 524288 and best.codec_id != CODEC_BF16) else 1
+    chunks = _solve_chunks(best, pipelined)
     return CodecRouteDecision(
         best.codec_id,
         best.name,
