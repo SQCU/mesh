@@ -6,65 +6,45 @@
 <meta name="color-scheme" content="light dark">
 <title>Mesh Node Provisioning Manifest</title>
 <style>
-  :root { --bg:#0b0f17; --panel:#111827; --border:#243045; --text:#e5ecf6; --muted:#8b9bb4; --accent:#38bdf8; --warn:#f59e0b; --ok:#22c55e; --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace; --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif; }
+  :root { --bg:#0b0f17; --panel:#111827; --border:#243045; --text:#e5ecf6; --muted:#8b9bb4; --accent:#38bdf8; --ok:#22c55e; --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace; --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif; }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--text); font-family:var(--sans); font-size:14px; line-height:1.55; }
   main { max-width:960px; margin:0 auto; padding:36px 22px 72px; }
   h1 { margin:0 0 8px; font-size:28px; letter-spacing:-0.02em; }
   h2 { margin:28px 0 8px; font-size:17px; border-bottom:1px solid var(--border); padding-bottom:6px; }
   p { margin:0 0 10px; color:#cbd5e1; }
-  .banner { background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.45); border-left:4px solid var(--warn); border-radius:6px; padding:12px 14px; margin:16px 0 22px; }
-  .banner strong { color:#fde68a; }
+  .banner { background:rgba(34,197,94,0.10); border:1px solid rgba(34,197,94,0.4); border-left:4px solid var(--ok); border-radius:6px; padding:12px 14px; margin:16px 0 22px; }
   pre { background:#070b12; border:1px solid var(--border); border-radius:6px; padding:12px 14px; overflow-x:auto; font-family:var(--mono); font-size:12.5px; line-height:1.5; color:#e2e8f0; margin:8px 0 14px; }
   code { font-family:var(--mono); font-size:0.9em; background:#161f30; padding:1px 5px; border-radius:4px; }
-  ol, ul { margin:6px 0 12px; padding-left:22px; color:#cbd5e1; }
-  li { margin-bottom:5px; }
   .tag { display:inline-block; font-family:var(--mono); font-size:11px; padding:1px 6px; border-radius:4px; margin-left:6px; vertical-align:middle; }
   .t-phys { background:rgba(239,68,68,0.16); color:#fca5a5; border:1px solid rgba(239,68,68,0.4); }
-  .t-run { background:rgba(34,197,94,0.16); color:#86efac; border:1px solid rgba(34,197,94,0.4); }
+  .t-ssh { background:rgba(56,189,248,0.14); color:#7dd3fc; border:1px solid rgba(56,189,248,0.35); }
 </style>
 </head>
 <body>
 <main>
   <h1>Mesh Node Provisioning &amp; Standup Manifest</h1>
-  <p>Canonical files in repository root: <code>PROVISIONING-MANIFEST.md</code> and <code>bootstrap.sh</code>. Zero optional steps, zero node types. Do not rack any machine until <code>bootstrap.sh</code> prints <code>RESULT: ALL PASSED — SAFE TO RACK</code>.</p>
+  <p>Canonical files: <code>PROVISIONING-MANIFEST.md</code> and <code>bootstrap.sh</code>. Anything that can run from another node is excluded from the desk critical path.</p>
 
   <div class="banner">
-    <strong>Exactly 4 mandatory steps:</strong> 3 physical Apple vendor gates (Setup Assistant, 1TR RecoveryOS, System Settings TCC) + 1 unified script (<code>bootstrap.sh</code>).
+    <strong>Desk critical path (authorization only, ~2–3 min once forever):</strong> Setup Assistant → 1TR (3 commands) → 1 switch (Screen Sharing ON) → <code>curl ... bootstrap.sh | sudo bash</code> (~2 s, zero builds) → <code>AUTH GATE: 6/6 PASSED — UNPLUG &amp; RACK NOW</code>.
   </div>
 
-  <h2>Step 1 — Setup Assistant <span class="tag t-phys">PHYSICAL</span></h2>
-  <ul>
-    <li>Skip Apple Account / iCloud / Find My (<strong>Activation Lock = Disabled</strong>).</li>
-    <li>Create local admin <code>&lt;ADMIN_USER&gt;</code>. Leave <strong>FileVault = OFF</strong>.</li>
-  </ul>
-
-  <h2>Step 2 — One-Time RecoveryOS (1TR) <span class="tag t-phys">PHYSICAL · HOLD POWER</span></h2>
-  <p>Hold Power → Options → Continue → Utilities → Terminal. Run all four commands, verify all four, then reboot:</p>
+  <h2>Part A — Desk Authorization Critical Path <span class="tag t-phys">PHYSICAL · ONCE FOREVER</span></h2>
+  <p><strong>1. Setup Assistant:</strong> local admin <code>&lt;ADMIN_USER&gt;</code>, <strong>FileVault = OFF</strong>, skip Apple ID / Find My (<strong>Activation Lock = Disabled</strong>).</p>
+  <p><strong>2. RecoveryOS 1TR</strong> (hold Power → Options → Continue → Utilities → Terminal):</p>
 <pre>bputil -k -c -a
-csrutil enable --without kext --without fs --without debug
 spctl kext-consent disable
 rdma_ctl enable
-
-bputil -d | grep -E "Security Mode|3rd Party Kexts|Kernel CTRR|smb0|smb1|smb2|sip2"
-csrutil status
-spctl kext-consent status
-rdma_ctl status
 reboot</pre>
-
-  <h2>Step 3 — System Settings TCC Grants <span class="tag t-phys">PHYSICAL · LOCAL DESKTOP</span></h2>
-  <ol>
-    <li><strong>System Settings → General → Sharing → Remote Login</strong> → ON → <code>(i)</code> → <strong>Allow full disk access for remote users = ON</strong>.</li>
-    <li><strong>System Settings → General → Sharing → Screen Sharing</strong> → ON (toggle OFF→ON if already ON) → <code>(i)</code> → Allow access for All users / <code>&lt;ADMIN_USER&gt;</code>.</li>
-  </ol>
-
-  <h2>Step 4 — Unified Bootstrap Script &amp; 25-Point Hard Gate <span class="tag t-run">ONE SCRIPT</span></h2>
-  <p>On the desk Terminal (opens sshd first, fetches branch tarball, runs <code>install.sh</code>, auto-login, checkout, build, zero-NumPy venv, MTU 9000, kexts, and 25-point gate):</p>
+  <p><strong>3. Screen Sharing TCC (1 switch):</strong> <strong>System Settings → General → Sharing → Screen Sharing → ON</strong> (OFF→ON if already ON).</p>
+  <p><strong>4. Open SSH + sudo + verify 6/6 Authorization Gate (~2 s, last physical keystroke):</strong></p>
 <pre>curl -fsSL https://raw.githubusercontent.com/SQCU/mesh/main/bootstrap.sh | sudo bash</pre>
-  <p>From the controller Mac (pushes <code>networks.conf</code>, <code>tailscale.key</code>, Xcode, M6 kexts, runs <code>bootstrap.sh</code> + bridge service, prints UUID/serial/Tailscale IP):</p>
-<pre>./bootstrap.sh --remote &lt;ADMIN_USER&gt;@&lt;NODE_ADDR&gt; --bridge-config ~/mesh/etc/bridge/&lt;NODE_CONFIG&gt;.toml</pre>
-  <p>Reboot once if M6 RDMA kexts were newly loaded; on macOS 27+ click <strong>Allow</strong> for <code>mesh-heartbeat</code> Local Network access on console, then verify exit code <code>0</code>:</p>
-<pre>ssh &lt;NODE&gt; '~/mesh/bootstrap.sh --check'</pre>
+  <p>Wait for <code>AUTH GATE: 6/6 PASSED — UNPLUG &amp; RACK NOW</code>, then unplug HDMI + keyboard and rack.</p>
+
+  <h2>Part B — Remote Convergence (After Racking) <span class="tag t-ssh">FROM ANOTHER NODE OVER SSH</span></h2>
+<pre>./bootstrap.sh --converge &lt;ADMIN_USER&gt;@&lt;NODE_ADDR&gt; --bridge-config ~/mesh/etc/bridge/&lt;NODE_CONFIG&gt;.toml</pre>
+  <p>Runs everything remotely: <code>networks.conf</code>, <code>tailscale.key</code>, <code>install.sh</code>, Xcode + MetalToolchain, M6 TB4 RDMA kexts + <code>kmutil load</code>, <code>rdma</code> build, <code>~/.venv-mesh-uv</code> + <code>mesh_no_numpy.pth</code>, TB MTU 9000, <code>io.mesh.bridge</code>, identity readout, and full verification (<code>./bootstrap.sh --check</code>).</p>
 </main>
 </body>
 </html>

@@ -39,11 +39,11 @@ writes it on a schedule.
 
 ## Provisioning & standup
 
-The complete, verbatim, zero-omission standup procedure (3 physical Apple vendor gates + 1 unified script [`bootstrap.sh`](bootstrap.sh) + 25-point pre-rack gate; zero optional steps) lives in:
+The complete, verbatim, zero-omission standup procedure (minimal desk authorization path + remote convergence via [`bootstrap.sh`](bootstrap.sh); zero optional steps) lives in:
 
 **[PROVISIONING-MANIFEST.md](PROVISIONING-MANIFEST.md)**
 
-Do not follow partial or paraphrased instructions elsewhere. Every node converges from `main` or a named branch (`MESH_BRANCH`), never a commit hash ([THREAT-MODEL.md](THREAT-MODEL.md)). Gitignored credentials (`networks.conf`, `tailscale.key`) and the historical incident log (`NODE-STANDUPS.md`, gitignored per the operator's 2026-10-22 instruction) are pushed over SSH by `./bootstrap.sh --remote <NODE>`.
+Do not follow partial or paraphrased instructions elsewhere. Every node converges from `main` or a named branch (`MESH_BRANCH`), never a commit hash ([THREAT-MODEL.md](THREAT-MODEL.md)). Gitignored credentials (`networks.conf`, `tailscale.key`) and the historical incident log (`NODE-STANDUPS.md`, gitignored per the operator's 2026-10-22 instruction) are pushed over SSH by `./bootstrap.sh --converge <NODE>`.
 
 ## What provisioning does that looks wrong
 
@@ -99,7 +99,7 @@ code can bootloop a system indefinitely". `io.mesh.update` (a fetch and rerun of
 reaches a node when someone reaches the node and reruns its bootstrap, which takes the recorded branch's newest commit:
 
 ```
-R=$(cat /usr/local/mesh/repo) B=$(cat /usr/local/mesh/branch); curl -fsSL https://raw.githubusercontent.com/$R/$B/bootstrap.sh | sudo MESH_REPO=$R MESH_BRANCH=$B bash
+R=$(cat /usr/local/mesh/repo) B=$(cat /usr/local/mesh/branch); curl -fsSL https://raw.githubusercontent.com/$R/$B/bootstrap.sh | sudo MESH_REPO=$R MESH_BRANCH=$B bash -s -- --converge
 ```
 
 Each run installs the files that changed and loads each daemon that is not loaded; a loaded daemon is left running,
@@ -210,7 +210,7 @@ keyboard. `networks.conf` (gitignored — it holds live credentials) seeds every
 
 ## Adding a machine to the fabric
 
-Execute [PROVISIONING-MANIFEST.md](PROVISIONING-MANIFEST.md) Steps 1–4 verbatim (`bootstrap.sh`), then cable any free Thunderbolt port to any existing node (position does not matter and nothing records it). From either end:
+Execute [PROVISIONING-MANIFEST.md](PROVISIONING-MANIFEST.md) Part A (desk authorization) and Part B (`./bootstrap.sh --converge <NODE>`), then cable any free Thunderbolt port to any existing node (position does not matter and nothing records it). From either end:
 
 ```
 mesh-status                     # rdma_enX PORT_ACTIVE, io.mesh.* all loaded
@@ -221,12 +221,12 @@ What each reading shows, in order:
 
 | reading | shows | otherwise |
 |---|---|---|
-| `rdma_ctl status` = enabled | the Recovery visit happened | a physical 1TR visit ([PROVISIONING-MANIFEST.md §Step 2](PROVISIONING-MANIFEST.md#step-2--one-time-recoveryos-1tr-physical-hold-power-button)) |
-| some `rdma_enX` is `PORT_ACTIVE` | a cable is in, both ends RDMA-enabled | the cable, missing M6 kexts (`bootstrap.sh`), or far end never ran `rdma_ctl enable` |
+| `rdma_ctl status` = enabled | the Recovery visit happened | a physical 1TR visit ([PROVISIONING-MANIFEST.md §Part A](PROVISIONING-MANIFEST.md#part-a--desk-hands-on-critical-path-authorization-only-once-forever)) |
+| some `rdma_enX` is `PORT_ACTIVE` | a cable is in, both ends RDMA-enabled | the cable, missing M6 kexts (`./bootstrap.sh --converge`), or far end never ran `rdma_ctl enable` |
 | `ifconfig <port>` has an `fe80::` address | `mesh-fabric-init` ran | its log is `/usr/local/mesh/log/fabric.log` |
 | the peer appears in `mesh-peers` | its bridge's record reached this one, or its beacon announced it | the logs are `~/Library/Logs/io.mesh.bridge.log` and `/usr/local/mesh/log/router.log` |
 
-A node that passes `bootstrap.sh --check` ([PROVISIONING-MANIFEST.md §Step 4](PROVISIONING-MANIFEST.md#step-4--run-bootstrapsh-everything-else-collapsed-into-one-script)) and answers `mesh-peers` is administrable and workloadable.
+A node that passes `bootstrap.sh --check` ([PROVISIONING-MANIFEST.md](PROVISIONING-MANIFEST.md)) and answers `mesh-peers` is administrable and workloadable.
 
 ## Is anything missing?
 
@@ -325,8 +325,8 @@ the node's uplink.
 
 | path | what |
 |---|---|
-| `PROVISIONING-MANIFEST.md` | **Canonical 4-step verbatim node standup manifest (zero optional steps).** Replaces all earlier bring-up writeups. |
-| `bootstrap.sh` | **Unified node bootstrap, standup, and 25-point pre-rack verification script** (`curl ... bootstrap.sh \| sudo bash` on desk, `./bootstrap.sh --remote <NODE>` from controller, `./bootstrap.sh --check` standalone gate). Opens sshd first, fetches branch tarball, runs `install.sh`, auto-login, Xcode/Metal, native build, zero-NumPy venv, MTU 9000, M6 kexts, bridge, and hard gate. |
+| `PROVISIONING-MANIFEST.md` | **Canonical standup manifest (minimal desk authorization + remote convergence; zero optional steps).** Replaces all earlier bring-up writeups. |
+| `bootstrap.sh` | **Unified authorization & convergence script:** `curl ... bootstrap.sh \| sudo bash` (~2 s desk auth + 6/6 gate), `./bootstrap.sh --converge <NODE>` (full remote OS/toolchain/RDMA/venv/bridge convergence), `./bootstrap.sh --check` (standalone verification). |
 | `install.sh` | base OS provisioning/convergence invoked by `bootstrap.sh` (or run standalone). Idempotent — re-running is the drift fix, and nothing reruns it. Each run sets the power policy, the firewall, sshd, screen sharing (+ verifies real TCC `tccstate`), and NTP, runs the networks, fabric and tailnet inits and the health report, loads every unloaded `io.mesh.*` system daemon (one whose userspace provider runs excepted) and the admin user's LaunchAgents that declare the Background session type (into user/<uid>), and starts the beacon, telemetry and the observer where they are not running. It deletes `io.mesh.update`, `io.mesh.keeper`, `io.mesh.cartlane.learner` and `io.mesh.cartlane.viewer` where they remain, the update's bootout last since that job may be the run's own parent. It runs with root's home: macOS `sudo` keeps the caller's `HOME`, so the first hand-run install on the M5 Ultra Studio (2026-10-21) left uv's cache, Pythons and receipt root-owned in the admin's home, and the admin's own build (`mesh-user.sh`) could not open them. |
 | `enable-autologin.sh` | boot into a GUI session so session-bound workloads survive a reboot. |
 | `CLAUDE.md` | where to start: `design/rubric-actionable.md`, then `THREAT-MODEL.md` and `INDEX.md`. |
@@ -362,7 +362,7 @@ watch cannot end (a thread inside a kernel call) leaves the heartbeat to launchd
 
 ## Toolchains
 
-Headless Command Line Tools (`infiniband/verbs.h`, `librdma.tbd` via `bin/mesh-devtools-init.sh`), Xcode + `MetalToolchain` copy (`xcrun --kill-cache`), native builds, and `~/.venv-mesh-uv` + `mesh_no_numpy.pth` are all executed automatically by [`bootstrap.sh`](bootstrap.sh) ([PROVISIONING-MANIFEST.md §Step 4](PROVISIONING-MANIFEST.md#step-4--run-bootstrapsh-everything-else-collapsed-into-one-script)). Per-node historical versions and incidents are recorded in the gitignored `NODE-STANDUPS.md`.
+Headless Command Line Tools (`infiniband/verbs.h`, `librdma.tbd` via `bin/mesh-devtools-init.sh`), Xcode + `MetalToolchain` copy (`xcrun --kill-cache`), native builds, and `~/.venv-mesh-uv` + `mesh_no_numpy.pth` are converged remotely by [`./bootstrap.sh --converge <NODE>`](bootstrap.sh) ([PROVISIONING-MANIFEST.md §Part B](PROVISIONING-MANIFEST.md#part-b--remote-convergence-from-any-other-node-over-ssh-after-racking)). Per-node historical versions and incidents are recorded in the gitignored `NODE-STANDUPS.md`.
 
 ## Routing
 

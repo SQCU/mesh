@@ -135,26 +135,23 @@ State them as facts, never as refusals, and never let one block the rest of a ru
 The complete verbatim standup sequence and verification gate live in
 `PROVISIONING-MANIFEST.md` — do not duplicate or paraphrase it elsewhere:
 
-- **One-time RecoveryOS (`1TR`, physical power-button hold):** `bputil -k -c -a`,
-  `csrutil enable --without kext --without fs --without debug`,
+- **One-time RecoveryOS (`1TR`, physical power-button hold):** `bputil -k -c -a`
+  (Permissive Security, 3rd-party kexts ON, CTRR OFF, SIP Kext Signing OFF),
   `spctl kext-consent disable`, and `rdma_ctl enable` (exit 77 under booted macOS).
-  Run all four in one physical 1TR visit per machine, forever. Verify and report;
+  Run all three in one physical 1TR visit per machine, forever. Verify and report;
   never pretend to remediate.
 - **Screen Sharing TCC (`kTCCServiceScreenCapture` + `kTCCServicePostEvent` for
   `com.apple.screensharing.agent`):** `launchctl` and ARD `kickstart` bind TCP `:5900`
   and set `naprivs`, but cannot grant `ScreenCapture` or `PostEvent` on macOS 12.1+/15/26.
-  Must be toggled ON in System Settings on the local console and verified with
+  Must be toggled ON once in System Settings on the local console and verified with
   `/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Support/tccstate`
-  (`screenCapture=true`, `postEvent=true`). `install.sh` checks `tccstate` and fails
-  loudly if either is false.
-- **Remote Login Full Disk Access (`kTCCServiceSystemPolicyAllFiles` for
-  `/usr/libexec/sshd-keygen-wrapper`):** `systemsetup -setremotelogin` needs Full Disk
-  Access, which cannot be granted headlessly. Use `launchctl bootstrap` for `sshd`
-  reachability (needs only root), and toggle "Allow full disk access for remote users"
-  in System Settings while at the desk (Step 3 of `PROVISIONING-MANIFEST.md`).
+  (`screenCapture=true`, `postEvent=true`). `install.sh` and `bootstrap.sh` check
+  `tccstate` and fail loudly if either is false.
+- **`systemsetup -setremotelogin`:** requires Full Disk Access; do not use it or
+  require `sshd` FDA. `bootstrap.sh` uses `launchctl bootstrap`, which needs only root.
 - **Local Network privacy on macOS 27+:** `io.mesh.bridge` (`mesh-heartbeat`)
-  multicast hellos (`ff02::1`) fail with `EHOSTUNREACH` until approved in System
-  Settings → Privacy & Security → Local Network on console/VNC.
+  multicast hellos (`ff02::1`) fail with `EHOSTUNREACH` until approved over VNC/console
+  in System Settings → Privacy & Security → Local Network.
 
 ## Idle-node restart authorization
 

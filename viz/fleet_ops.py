@@ -237,23 +237,17 @@ print(json.dumps(out))
 """
 
 RECOVERY_1TR_RUNBOOK = [
-    "# Canonical source: PROVISIONING-MANIFEST.md (Step 2 + Step 3 + bootstrap.sh)",
-    "# STEP 2 — 1TR (hold Power button -> Options -> Continue -> Utilities -> Terminal):",
+    "# Canonical source: PROVISIONING-MANIFEST.md (Desk authorization only — ~2-3 min once forever)",
+    "# 1. 1TR (hold Power button -> Options -> Continue -> Utilities -> Terminal):",
     "bputil -k -c -a",
-    "csrutil enable --without kext --without fs --without debug",
     "spctl kext-consent disable",
     "rdma_ctl enable",
-    "# Verify all 4 inside 1TR BEFORE rebooting:",
-    "bputil -d | grep -E 'Security Mode|3rd Party Kexts|Kernel CTRR|smb2|sip2'",
-    "csrutil status",
-    "spctl kext-consent status",
-    "rdma_ctl status",
     "reboot",
-    "# STEP 3 — On local desktop (System Settings -> General -> Sharing):",
-    "#   1. Remote Login ON -> (i) -> Allow full disk access for remote users ON",
-    "#   2. Screen Sharing OFF->ON -> (i) -> Allow access for All users / admin",
-    "# STEP 4 — Run unified bootstrap + 25-point gate:",
+    "# 2. Local desktop (1 switch): System Settings -> General -> Sharing -> Screen Sharing -> ON",
+    "# 3. Last physical keystroke (~2 s, zero builds; prints AUTH GATE: 6/6 PASSED -> unplug & rack):",
     "curl -fsSL https://raw.githubusercontent.com/SQCU/mesh/main/bootstrap.sh | sudo bash",
+    "# 4. Everything else runs remotely from controller after racking:",
+    "# ./bootstrap.sh --converge <ADMIN_USER>@<NODE_ADDR> --bridge-config ~/mesh/etc/bridge/<CONFIG>.toml",
 ]
 
 
