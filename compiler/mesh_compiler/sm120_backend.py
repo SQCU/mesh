@@ -2343,13 +2343,23 @@ class CompiledSM120MeshGraph:
         from .solver_dispatch import EMITTERS, solve_and_lower
         from .tile_monoid_ir import LoweringISA, TileMonoidProgram, lift_affine_scan_to_tile_ir, lift_contract_to_tile_ir, type_check_program
 
+        def _contract_is_std_contig(ec: Any) -> bool:
+            m_i, n_i, k_i = int(ec.M), int(ec.N), int(ec.K)
+            a_ok = (m_i <= 1 or int(ec.stride_a_m) == (1 if ec.trans_a else k_i)) and (k_i <= 1 or int(ec.stride_a_k) == (m_i if ec.trans_a else 1))
+            b_ok = (n_i <= 1 or int(ec.stride_b_n) == (k_i if ec.trans_b else 1)) and (k_i <= 1 or int(ec.stride_b_k) == (1 if ec.trans_b else n_i))
+            o_ok = (m_i <= 1 or int(ec.stride_o_m) == n_i) and (n_i <= 1 or int(ec.stride_o_n) == 1)
+            bat_ok = int(ec.total_batch) <= 1 or ((not ec.batch_strides_a or int(ec.batch_strides_a[-1]) == m_i * k_i) and (not ec.batch_strides_b or int(ec.batch_strides_b[-1]) == n_i * k_i))
+            return a_ok and b_ok and o_ok and bat_ok
+
         def _emit_solver_c0_linear(
             idx: int, nd: Any, *, batch: int, M: int, N: int, K: int, a_nm: str, b_nm: str | None, out_nm: str,
             c_nm: str | None = None, alpha: float = 1.0, beta: float = 0.0, softcap: float = 0.0, act_str: str = "",
-            weight_codec: Any = None, out_bf16: bool = True, act_codomain: str = "bf16", sop: Any = None,
+            weight_codec: Any = None, out_bf16: bool = True, act_codomain: str = "bf16",
+            trans_a: bool = False, trans_b: bool = True, sop: Any = None,
         ) -> None:
             act_cod = str(act_codomain).strip().lower()
-            a_atom = TensorAtom.FP8_E4M3 if act_cod in ("fp8", "fp8_e4m3") else (TensorAtom.INT8_SYM if act_cod in ("i8", "int8") else TensorAtom.BF16)
+            a_atom = TensorAtom.FP8_E4M3 if act_cod in ("fp8", "fp8_e4m3") else (TensorAtom.INT8_SYM if act_cod in ("i8", "int8") else (TensorAtom.FP32 if act_cod in ("f32", "fp32") else TensorAtom.BF16))
+            b_atom = TensorAtom.FP32 if (weight_codec is None and b_nm is not None and self._val_is_f32(b_nm)) else TensorAtom.BF16
             out_atom = TensorAtom.BF16 if out_bf16 else TensorAtom.FP32
             eff_beta, eff_act = (float(beta) if (c_nm is not None and beta != 0.0) else 0.0), str(act_str).strip().lower()
             sop_tp = sop.tile_program if sop is not None else None
@@ -2358,8 +2368,10 @@ class CompiledSM120MeshGraph:
             if (
                 pc is not None and getattr(pc, "kind", "") in ("gemm", "contract")
                 and (int(pc.batch), int(pc.m), int(pc.n), int(pc.k)) == (batch, M, N, K)
+                and bool(dict(pc.metadata).get("trans_a", False)) == bool(trans_a)
+                and bool(dict(pc.metadata).get("trans_b", True)) == bool(trans_b)
                 and len(pc.inputs) >= 2 and pc.inputs[0].primary_atom == a_atom
-                and (weight_codec is not None or pc.inputs[1].primary_atom == TensorAtom.BF16)
+                and (weight_codec is not None or pc.inputs[1].primary_atom == b_atom)
                 and pc.epilogue.out_type is not None and pc.epilogue.out_type.primary_atom == out_atom
                 and (pc.weight_codec == weight_codec or (weight_codec is not None and pc.weight_codec is None))
             ):
@@ -2368,11 +2380,15 @@ class CompiledSM120MeshGraph:
                     prog = _dc_replace(pc, weight_codec=weight_codec) if (weight_codec is not None and pc.weight_codec is None) else pc
                     reused_sop_tp = pc is sop_tp
             if prog is None:
-                a_sh, b_sh = ((batch, M, K), (batch, N, K)) if batch > 1 else ((M, K), (N, K))
-                ec_lin = TensorContract.from_matmul(
-                    a_sh, b_sh, trans_b=True,
-                    epilogue=EpilogueSpec(act=act_str, softcap=float(softcap), scale=float(alpha), scale_b=eff_beta),
-                    a_domain=MixedTensorDomain.uniform(K, a_atom), b_domain=MixedTensorDomain.uniform(K, TensorAtom.BF16),
+                a_sh = ((batch, K, M) if trans_a else (batch, M, K)) if batch > 1 else ((K, M) if trans_a else (M, K))
+                b_sh = ((batch, N, K) if trans_b else (batch, K, N)) if batch > 1 else ((N, K) if trans_b else (K, N))
+                ec_lin = _dc_replace(
+                    TensorContract.from_matmul(
+                        a_sh, b_sh, trans_a=trans_a, trans_b=trans_b,
+                        epilogue=EpilogueSpec(act=act_str, softcap=float(softcap), scale=float(alpha), scale_b=eff_beta),
+                        a_domain=MixedTensorDomain.uniform(K, a_atom), b_domain=MixedTensorDomain.uniform(K, b_atom),
+                    ),
+                    trans_a=trans_a, trans_b=trans_b,
                 )
                 prog = lift_contract_to_tile_ir(ec_lin, out_domain=MixedTensorDomain.uniform(N, out_atom))
                 if weight_codec is not None and prog.weight_codec is None:
@@ -2818,9 +2834,9 @@ class CompiledSM120MeshGraph:
                     beta = 1.0
                 wc_expr = attrs.get("weight_codec")
                 has_codec_expr = isinstance(wc_expr, CodecExpr)
-                can_solver_tc = not ec.trans_a and ec.trans_b and sym == 0 and lda == int(ec.K) and ldb == int(ec.K) and ldo == int(ec.N)
+                can_solver_tc = sym == 0 and _contract_is_std_contig(ec) and (not has_codec_expr or (not ec.trans_a and ec.trans_b))
                 if can_solver_tc:
-                    _emit_solver_c0_linear(idx, nd, batch=max(1, int(ec.total_batch)), M=int(ec.M), N=int(ec.N), K=int(ec.K), a_nm=nd.inputs[0], b_nm=None if has_codec_expr else nd.inputs[1], out_nm=nd.outputs[0], c_nm=c_nm if not has_codec_expr else None, alpha=alpha, beta=beta, softcap=float(ec.epilogue.softcap), act_str=str(ec.epilogue.act).strip().lower(), weight_codec=wc_expr if has_codec_expr else None, out_bf16=not self._val_is_f32(nd.outputs[0]), act_codomain=str(sop.in_state.exec_codomain).lower() if sop is not None else "bf16", sop=sop)
+                    _emit_solver_c0_linear(idx, nd, batch=max(1, int(ec.total_batch)), M=int(ec.M), N=int(ec.N), K=int(ec.K), a_nm=nd.inputs[0], b_nm=None if has_codec_expr else nd.inputs[1], out_nm=nd.outputs[0], c_nm=c_nm if not has_codec_expr else None, alpha=alpha, beta=beta, softcap=float(ec.epilogue.softcap), act_str=str(ec.epilogue.act).strip().lower(), weight_codec=wc_expr if has_codec_expr else None, out_bf16=not self._val_is_f32(nd.outputs[0]), act_codomain=str(sop.in_state.exec_codomain).lower() if sop is not None else ("f32" if self._val_is_f32(nd.inputs[0]) else "bf16"), trans_a=bool(ec.trans_a), trans_b=bool(ec.trans_b), sop=sop)
                 else:
                     flags = (1 if ec.trans_a else 0) | ((1 if ec.trans_b else 0) << 1) | (sym << 2) | (act_k << 4)
                     if int(ec.total_batch) > 1:
@@ -2829,22 +2845,6 @@ class CompiledSM120MeshGraph:
                         aux_i64.extend([int(ec.batch_strides_a[-1]) if ec.batch_strides_a else 0, int(ec.batch_strides_b[-1]) if ec.batch_strides_b else 0, bo, bo])
                         flags |= (1 << 9) | (aoff << 12)
                     descs.append(_make_op_desc(SM120_GRAPH_OP_CONTRACT, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(c_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(ec.total_batch), int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldo, ldo], f=[alpha, beta, float(ec.epilogue.softcap), 0.0]))
-            return True
-
-        def _aot_linear_grad(idx: int, nd: Any, _sop: Any = None) -> bool:
-            kind, attrs = int(nd.kind), nd.attrs
-            if kind not in (MG_OP_LINEAR_DX, MG_OP_LINEAR_DW):
-                return False
-            if kind == MG_OP_LINEAR_DW and int(nd.mg_dtype) == MG_DTYPE_F32:
-                raise UnsupportedMeshIROpError(f"Node #{idx} MG_OP_LINEAR_DW with FP32 output is not supported by BF16 GEMM schedule")
-            M, N, K = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
-            c_nm = nd.inputs[2] if len(nd.inputs) > 2 else None
-            c_val = vals.get(c_nm) if c_nm is not None else None
-            has_1d_bias = c_val is not None and len(c_val.shape) == 1 and int(c_val.shape[0]) == N
-            ta, tb = (1 if kind == MG_OP_LINEAR_DW else 0), 0
-            act_k, softcap = int(attrs.get("act_kind", 0)), float(attrs.get("softcap", nd.f[0] if nd.f else 0.0))
-            flags = ta | (tb << 1) | (act_k << 4) | ((1 << 8) if has_1d_bias else 0)
-            descs.append(_make_op_desc(SM120_GRAPH_OP_CONTRACT, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(c_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=[1, M, N, K, M if ta else K, N, N, N], f=[1.0, 0.0 if (c_nm is None or has_1d_bias) else 1.0, softcap, 0.0]))
             return True
 
         def _aot_rms_norm(_idx: int, nd: Any, _sop: Any = None) -> bool:
@@ -2889,8 +2889,8 @@ class CompiledSM120MeshGraph:
             "zero_f32": _aot_zero_f32, "draft_gather_gqa_fwd": _aot_draft_gather_gqa,
             "lm_head_topk_ce_bwd": _aot_lm_head_topk_ce_bwd, "opt_adamw": _aot_opt_adamw,
             "opt_muon_ns": _aot_opt_muon_ns, "transfer": _aot_transfer, "allreduce": _aot_transfer,
-            "contract_aot": _aot_contract, "contract": _aot_contract, "linear_dx": _aot_linear_grad,
-            "linear_dw": _aot_linear_grad, "crossing_sum_norm": _aot_rms_norm, "elementwise_nonlin": _aot_elementwise,
+            "contract_aot": _aot_contract, "contract": _aot_contract,
+            "crossing_sum_norm": _aot_rms_norm, "elementwise_nonlin": _aot_elementwise,
         }
 
         def _emit_solved_op(idx: int, sop: Any) -> None:
@@ -2951,34 +2951,43 @@ class CompiledSM120MeshGraph:
                     return
                 if orig_nd is not None and int(orig_nd.kind) == MG_OP_HEAD_NORM_ROPE and _aot_head_norm_rope(idx, orig_nd, sop):
                     return
-            if okind in ("linear", "wcodec_linear", "gemm"):
+            if okind in ("linear", "wcodec_linear", "gemm", "linear_dx", "linear_dw"):
                 wc, ec_s = op_attrs.get("weight_codec"), op_attrs.get("contract")
                 if ec_s is not None:
                     ad_s, bd_s = ec_s.a_domain, ec_s.b_domain
                     flav_s = ad_s.mma_flavor(bd_s) if (ad_s is not None and bd_s is not None) else "16@16_bf16"
-                    lda_s, ldb_s = int(ec_s.stride_a_k if ec_s.trans_a else ec_s.stride_a_m), int(ec_s.stride_b_n if ec_s.trans_b else ec_s.stride_b_k)
-                    if flav_s in ("mixed_strata", "4@4_nvfp4", "8@8_fp8") or (ec_s.compute_atom == TensorAtom.FP8_E4M3 and len(sop.in_edges) >= 4) or ec_s.trans_a or not ec_s.trans_b or ec_s.sym_upper_mirror or ec_s.epilogue.sym_upper_mirror or lda_s != int(ec_s.K) or ldb_s != int(ec_s.K) or int(ec_s.stride_o_m) != int(ec_s.N):
+                    if flav_s in ("mixed_strata", "4@4_nvfp4", "8@8_fp8") or (ec_s.compute_atom == TensorAtom.FP8_E4M3 and len(sop.in_edges) >= 4) or ec_s.sym_upper_mirror or ec_s.epilogue.sym_upper_mirror or not _contract_is_std_contig(ec_s):
                         if orig_nd is not None and _aot_contract(idx, orig_nd, sop):
                             return
                         raise UnsupportedMeshIROpError(f"SolvedTileOp #{idx} ({sop.op_id}, {okind}) AOT contract has no IRNode")
                 has_wc = isinstance(wc, CodecExpr)
                 if orig_nd is not None and int(orig_nd.kind) == MG_OP_WCODEC_LINEAR and not has_wc:
                     raise UnsupportedMeshIROpError(f"Node #{idx} MG_OP_WCODEC_LINEAR requires a CodecExpr in attrs['weight_codec']")
+                ta_l, tb_l = (False, False) if okind == "linear_dx" else ((True, False) if okind == "linear_dw" else ((bool(ec_s.trans_a), bool(ec_s.trans_b)) if ec_s is not None else (False, True)))
                 ae, oe = solved.edges[sop.in_edges[0]], solved.edges[sop.out_edges[0]]
                 B_l = max(1, int(ec_s.total_batch) if ec_s is not None else (int(tp.batch) if tp is not None else 1))
-                M_l = int(ec_s.M) if ec_s is not None else (int(tp.m) if tp is not None else (math.prod(ae.shape[:-1]) if len(ae.shape) >= 2 else 1))
-                N_l = int(ec_s.N) if ec_s is not None else (int(tp.n) if tp is not None else (oe.shape[-1] if oe.shape else 1))
-                K_l = int(ec_s.K) if ec_s is not None else (int(tp.k) if tp is not None else (ae.shape[-1] if ae.shape else 1))
+                if ec_s is not None:
+                    M_l, N_l, K_l = int(ec_s.M), int(ec_s.N), int(ec_s.K)
+                elif tp is not None:
+                    M_l, N_l, K_l = int(tp.m), int(tp.n), int(tp.k)
+                elif okind in ("linear_dx", "linear_dw") and orig_nd is not None and len(orig_nd.u) >= 3 and int(orig_nd.u[0]) > 0:
+                    M_l, N_l, K_l = int(orig_nd.u[0]), int(orig_nd.u[1]), int(orig_nd.u[2])
+                else:
+                    M_l = math.prod(ae.shape[:-1]) if len(ae.shape) >= 2 else 1
+                    N_l = oe.shape[-1] if oe.shape else 1
+                    K_l = ae.shape[-1] if ae.shape else 1
                 c_nm = (ec_s.accum_src if (ec_s is not None and ec_s.accum_src) else (sop.in_edges[2] if len(sop.in_edges) > 2 else None)) if not has_wc else None
                 c_val = vals.get(c_nm) if c_nm is not None else None
                 has_1d_bias = c_val is not None and len(c_val.shape) == 1 and int(c_val.shape[0]) == N_l
                 beta_l = float(ec_s.scale_b) if (ec_s is not None and c_nm is not None) else (0.0 if (c_nm is None or has_1d_bias) else 1.0)
                 if ec_s is not None and beta_l == 0.0 and ec_s.epilogue.accum_out and c_nm is not None:
                     beta_l = 1.0
+                if okind == "linear_dw" and c_nm is None and orig_nd is not None and len(orig_nd.u) > 3 and int(orig_nd.u[3]) != 0:
+                    c_nm, beta_l = sop.out_edges[0], 1.0
                 act_s = str(ec_s.epilogue.act).strip().lower() if ec_s is not None else _ACT_ID_TO_STR.get(int(op_attrs.get("act_kind", 0)), "")
                 cap_l = float(ec_s.epilogue.softcap) if ec_s is not None else float(op_attrs.get("softcap", orig_nd.f[0] if (orig_nd is not None and orig_nd.f) else 0.0))
                 nd_p = orig_nd if orig_nd is not None else type("_ND", (), {"attrs": op_attrs, "inputs": list(sop.in_edges), "outputs": list(sop.out_edges)})()
-                _emit_solver_c0_linear(idx, nd_p, batch=B_l, M=M_l, N=N_l, K=K_l, a_nm=sop.in_edges[0], b_nm=None if has_wc else sop.in_edges[1], out_nm=sop.out_edges[0], c_nm=c_nm, alpha=float(ec_s.scale_a * ec_s.epilogue.scale) if ec_s is not None else 1.0, beta=beta_l, softcap=cap_l, act_str=act_s, weight_codec=wc if has_wc else None, out_bf16=(str(sop.out_state.exec_codomain).lower() not in ("f32", "fp32")), act_codomain=str(sop.in_state.exec_codomain).lower(), sop=sop)
+                _emit_solver_c0_linear(idx, nd_p, batch=B_l, M=M_l, N=N_l, K=K_l, a_nm=sop.in_edges[0], b_nm=None if has_wc else sop.in_edges[1], out_nm=sop.out_edges[0], c_nm=c_nm, alpha=float(ec_s.scale_a * ec_s.epilogue.scale) if ec_s is not None else 1.0, beta=beta_l, softcap=cap_l, act_str=act_s, weight_codec=wc if has_wc else None, out_bf16=(str(sop.out_state.exec_codomain).lower() not in ("f32", "fp32")), act_codomain=str(sop.in_state.exec_codomain).lower(), trans_a=ta_l, trans_b=tb_l, sop=sop)
                 if orig_nd is not None and int(orig_nd.kind) == MG_OP_LINEAR_PUBLISH and self.world_size > 1:
                     out_sid = _ensure_slot(sop.out_edges[0])
                     collective_bindings.append(self._elaborate_collective_binding(op_index=len(descs) - 1, kind="linear_publish", rows=M_l, cols=N_l, k_dim=K_l, slot_in=out_sid, slot_out=out_sid, attrs=orig_nd.attrs))

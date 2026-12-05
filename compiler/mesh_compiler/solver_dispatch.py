@@ -15,6 +15,7 @@ geometry, or split factor, and zero imperative numeric threshold branches
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 import math
 from typing import Any, Callable
@@ -34,6 +35,135 @@ from .tile_monoid_ir import (
     pass_split_reduction_axis,
 )
 from .vreg_verifier import KernelLaunchContract
+
+
+@dataclass(frozen=True)
+class IndirectGridSpec:
+    """GPU-driven indirect threadgroup dispatch specification (zero host readback).
+
+    Targets Metal ``MTLDispatchThreadgroupsIndirectArguments`` (3 x ``uint32``:
+    ``{gx, gy, gz}``, 4-byte aligned offset) and CUDA indirect / conditional grid
+    dispatch for ragged MoE, adaptive-K, depth-loop, and predicated ops.
+    """
+
+    indirect_edge: str
+    offset_bytes: int = 0
+    max_grid: tuple[int, int, int] = (1, 1, 1)
+    predicate_edge: str | None = None
+    ragged_offsets_edge: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.indirect_edge, str) or not self.indirect_edge.strip():
+            raise ValueError(
+                f"IndirectGridSpec.indirect_edge must be a non-empty string, got {self.indirect_edge!r}"
+            )
+        if (
+            isinstance(self.offset_bytes, bool)
+            or not isinstance(self.offset_bytes, int)
+            or self.offset_bytes < 0
+            or (self.offset_bytes % 4) != 0
+        ):
+            raise ValueError(
+                f"IndirectGridSpec.offset_bytes must be a non-negative 4-byte-aligned int, got {self.offset_bytes!r}"
+            )
+        if len(self.max_grid) != 3 or any(
+            isinstance(d, bool) or not isinstance(d, int) or d < 1 for d in self.max_grid
+        ):
+            raise ValueError(
+                f"IndirectGridSpec.max_grid must be a 3-tuple of positive ints, got {self.max_grid!r}"
+            )
+        if self.predicate_edge is not None and not self.predicate_edge.strip():
+            raise ValueError("IndirectGridSpec.predicate_edge must be None or non-empty")
+        if self.ragged_offsets_edge is not None and not self.ragged_offsets_edge.strip():
+            raise ValueError("IndirectGridSpec.ragged_offsets_edge must be None or non-empty")
+
+
+def _coerce_attrs_dict(
+    op_attrs: Mapping[str, Any] | Sequence[tuple[str, Any]] | None,
+) -> dict[str, Any]:
+    if op_attrs is None:
+        return {}
+    if isinstance(op_attrs, Mapping):
+        return {str(k): v for k, v in op_attrs.items()}
+    return {str(k): v for k, v in op_attrs}
+
+
+def _parse_grid_triple(raw: Any, default: tuple[int, int, int]) -> tuple[int, int, int]:
+    if raw is None:
+        return default
+    if isinstance(raw, (tuple, list)) and len(raw) == 3:
+        vals = tuple(int(x) for x in raw)
+        if all(v >= 1 for v in vals):
+            return (vals[0], vals[1], vals[2])
+    raise ValueError(f"Expected 3-tuple of positive ints for max_grid, got {raw!r}")
+
+
+def extract_indirect_grid_spec(
+    op_attrs: Mapping[str, Any] | Sequence[tuple[str, Any]] | None,
+    tile_program: TileMonoidProgram | None = None,
+) -> IndirectGridSpec | None:
+    """Extract an ``IndirectGridSpec`` from op attributes and/or ``tile_program.indirect_domain``."""
+    attrs = _coerce_attrs_dict(op_attrs)
+    existing = attrs.get("indirect_grid_spec")
+    if isinstance(existing, IndirectGridSpec):
+        return existing
+
+    meta: dict[str, Any] = (
+        {str(k): v for k, v in tile_program.metadata}
+        if tile_program is not None and tile_program.metadata
+        else {}
+    )
+    meta_existing = meta.get("indirect_grid_spec")
+    if isinstance(meta_existing, IndirectGridSpec):
+        return meta_existing
+
+    raw_ind = (
+        attrs.get("indirect_grid_edge")
+        or attrs.get("indirect_edge")
+        or meta.get("indirect_grid_edge")
+        or meta.get("indirect_edge")
+    )
+    raw_rag = attrs.get("ragged_offsets_edge") or meta.get("ragged_offsets_edge")
+    raw_pred = attrs.get("predicate_edge") or meta.get("predicate_edge")
+    raw_off = attrs.get(
+        "indirect_offset_bytes",
+        attrs.get("offset_bytes", meta.get("indirect_offset_bytes", 0)),
+    )
+    raw_max = (
+        attrs.get("indirect_max_grid")
+        or attrs.get("max_grid")
+        or meta.get("indirect_max_grid")
+    )
+
+    default_max: tuple[int, int, int] = (1, 1, 1)
+    ind_dom = tile_program.indirect_domain if tile_program is not None else None
+    if ind_dom is not None:
+        if not raw_rag and ind_dom.ragged_extent.offsets_buf:
+            raw_rag = ind_dom.ragged_extent.offsets_buf
+        if not raw_ind and ind_dom.ragged_extent.counts_buf:
+            raw_ind = ind_dom.ragged_extent.counts_buf
+        g_cnt = max(1, int(ind_dom.group_count))
+        max_ext = max(1, int(ind_dom.ragged_extent.max_extent)) if ind_dom.ragged_extent.max_extent > 0 else 1
+        default_max = (g_cnt, max_ext, 1)
+
+    if not raw_ind:
+        return None
+
+    indirect_edge = str(raw_ind).strip()
+    if not indirect_edge:
+        return None
+    pred_edge = str(raw_pred).strip() if raw_pred is not None and str(raw_pred).strip() else None
+    rag_edge = str(raw_rag).strip() if raw_rag is not None and str(raw_rag).strip() else None
+    offset_bytes = int(raw_off) if raw_off is not None else 0
+    max_grid = _parse_grid_triple(raw_max, default_max)
+
+    return IndirectGridSpec(
+        indirect_edge=indirect_edge,
+        offset_bytes=offset_bytes,
+        max_grid=max_grid,
+        predicate_edge=pred_edge,
+        ragged_offsets_edge=rag_edge,
+    )
 
 
 @dataclass(frozen=True)
@@ -901,8 +1031,10 @@ def lower_solved_tile_graph(
 __all__ = [
     "EMITTERS",
     "EmitterFn",
+    "IndirectGridSpec",
     "LoweredDispatchArtifact",
     "LoweredSolvedGraph",
+    "extract_indirect_grid_spec",
     "lower_solved_tile_graph",
     "solve_and_lower",
 ]

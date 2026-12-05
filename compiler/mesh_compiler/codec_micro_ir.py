@@ -154,7 +154,7 @@ class CombineStrataOp:
 
     out: str
     sources: tuple[str, ...]
-    op: str = "add"  # "add" | "select"
+    op: str = "add"  # "add" | "fma" | "select"
     stratum_ranges: tuple[tuple[int, int], ...] = ()
     selector: str | None = None
     kind: str = "generic"
@@ -163,6 +163,8 @@ class CombineStrataOp:
     sparse_val_buf: str | None = None
     sparse_i8_codomain: bool = False
     saturate_i8: bool = False
+    residual_rank: int = 0
+    residual_scale_buf: str | None = None
 
 
 @dataclass(frozen=True)
@@ -638,109 +640,24 @@ class _LowerBuilder:
                 )
             )
             cur = dq_v
-        elif expr.stages > 1:
-            stage_vals: list[str] = []
-            for st in range(expr.stages):
-                spfx = f"{pfx}s{st}_"
-                data_name = f"{spfx}data"
-                self.add_input(
-                    BufferSpec(
-                        name=data_name,
-                        dtype=buf_dtype,
-                        role="payload",
-                        block_bytes=block_bytes,
-                    )
-                )
-                raw_v = self.next_ssa(f"bits_s{st}")
-                self.ops.append(
-                    LoadBitsOp(
-                        out=raw_v,
-                        buf_name=data_name,
-                        bitwidth=b,
-                        packing=packing,
-                        block_size=expr.block_size,
-                        signed=False,
-                        stratum=spfx.rstrip("_"),
-                    )
-                )
-                lut_buf = f"{spfx}lut"
-                self.add_input(
-                    BufferSpec(
-                        name=lut_buf,
-                        dtype="i8" if is_i8 else "f32",
-                        role="lut",
-                        block_bytes=expr.lut_entries * (1 if is_i8 else 4),
-                    )
-                )
-                dq_v = self.next_ssa(f"deq_s{st}")
-                self.ops.append(
-                    DequantAtomOp(
-                        out=dq_v,
-                        src=raw_v,
-                        atom_kind="LUT_I8" if is_i8 else "LUT16",
-                        lut_buf=lut_buf,
-                        bias=0,
-                        lut_entries=expr.lut_entries,
-                        output_codomain="i8" if is_i8 else "f32",
-                        rvq_stages=expr.stages,
-                    )
-                )
-                stage_vals.append(dq_v)
-            rvq_v = self.next_ssa("rvq")
-            self.ops.append(
-                CombineStrataOp(
-                    out=rvq_v,
-                    sources=tuple(stage_vals),
-                    op="add",
-                    kind="dual_rvq" if expr.stages == 2 else "rvq",
-                    saturate_i8=is_i8,
-                )
-            )
-            cur = rvq_v
         else:
-            data_name = f"{pfx}data"
-            self.add_input(
-                BufferSpec(
-                    name=data_name,
-                    dtype=buf_dtype,
-                    role="payload",
-                    block_bytes=block_bytes,
-                )
-            )
-            raw_v = self.next_ssa("bits")
-            self.ops.append(
-                LoadBitsOp(
-                    out=raw_v,
-                    buf_name=data_name,
-                    bitwidth=b,
-                    packing=packing,
-                    block_size=expr.block_size,
-                    signed=False,
-                    stratum=pfx.rstrip("_"),
-                )
-            )
-            lut_buf = f"{pfx}lut"
-            self.add_input(
-                BufferSpec(
-                    name=lut_buf,
-                    dtype="i8" if is_i8 else "f32",
-                    role="lut",
-                    block_bytes=expr.lut_entries * (1 if is_i8 else 4),
-                )
-            )
-            dq_v = self.next_ssa("deq")
-            self.ops.append(
-                DequantAtomOp(
-                    out=dq_v,
-                    src=raw_v,
-                    atom_kind="LUT_I8" if is_i8 else "LUT16",
-                    lut_buf=lut_buf,
-                    bias=0,
-                    lut_entries=expr.lut_entries,
-                    output_codomain="i8" if is_i8 else "f32",
-                )
-            )
-            cur = dq_v
+            stage_vals: list[str] = []
+            multi = expr.stages > 1
+            for st in range(expr.stages):
+                spfx = f"{pfx}s{st}_" if multi else pfx
+                data_name, lut_buf = f"{spfx}data", f"{spfx}lut"
+                self.add_input(BufferSpec(name=data_name, dtype=buf_dtype, role="payload", block_bytes=block_bytes))
+                raw_v = self.next_ssa(f"bits_s{st}" if multi else "bits")
+                self.ops.append(LoadBitsOp(out=raw_v, buf_name=data_name, bitwidth=b, packing=packing, block_size=expr.block_size, signed=False, stratum=spfx.rstrip("_")))
+                self.add_input(BufferSpec(name=lut_buf, dtype="i8" if is_i8 else "f32", role="lut", block_bytes=expr.lut_entries * (1 if is_i8 else 4)))
+                dq_v = self.next_ssa(f"deq_s{st}" if multi else "deq")
+                self.ops.append(DequantAtomOp(out=dq_v, src=raw_v, atom_kind="LUT_I8" if is_i8 else "LUT16", lut_buf=lut_buf, bias=0, lut_entries=expr.lut_entries, output_codomain="i8" if is_i8 else "f32", rvq_stages=expr.stages))
+                stage_vals.append(dq_v)
+            if multi:
+                cur = self.next_ssa("rvq")
+                self.ops.append(CombineStrataOp(out=cur, sources=tuple(stage_vals), op="add", kind="dual_rvq" if expr.stages == 2 else "rvq", saturate_i8=is_i8))
+            else:
+                cur = stage_vals[0]
 
         if expr.lattice_coset in ("e8", "d8", "d4"):
             lat = expr.lattice_coset
@@ -964,12 +881,20 @@ class _LowerBuilder:
             v_base = self.lower_decode(expr.base, f"{pfx}base_")
             v_res = self.lower_decode(expr.residual, f"{pfx}res_")
             sum_v = self.next_ssa("resadd")
+            res_scale_buf: str | None = None
+            if expr.rank_r > 0:
+                res_scale_buf = f"{pfx}res_scale"
+                self.add_input(
+                    BufferSpec(name=res_scale_buf, dtype="f32", role="global_scale", block_bytes=4)
+                )
             self.ops.append(
                 CombineStrataOp(
                     out=sum_v,
                     sources=(v_base, v_res),
-                    op="add",
+                    op="fma" if res_scale_buf is not None else "add",
                     kind="residual",
+                    residual_rank=int(expr.rank_r),
+                    residual_scale_buf=res_scale_buf,
                 )
             )
             if expr.mmse_gauge:
@@ -1002,86 +927,27 @@ class _LowerBuilder:
                 isinstance(expr.outlier, CodecAtom)
                 and expr.outlier.kind == AtomKind.INT8
                 and expr.k_outliers > 0
-                and isinstance(expr.bulk, StreamLutCode)
+                and (isinstance(expr.bulk, StreamLutCode) or _contains_stream_lut(expr.bulk))
             ):
-                v_bulk = self._lower_stream_lut_decode(expr.bulk, f"{pfx}bulk_", apply_scale=False)
-                sp_idx_buf = f"{pfx}sp_idx"
-                sp_val_buf = f"{pfx}sp_val"
-                self.add_input(
-                    BufferSpec(
-                        name=sp_idx_buf,
-                        dtype="u8",
-                        role="sparse_idx",
-                        block_bytes=int(expr.k_outliers),
-                    )
+                v_bulk = (
+                    self._lower_stream_lut_decode(expr.bulk, f"{pfx}bulk_", apply_scale=False)
+                    if isinstance(expr.bulk, StreamLutCode)
+                    else self.lower_decode(expr.bulk, f"{pfx}bulk_")
                 )
-                self.add_input(
-                    BufferSpec(
-                        name=sp_val_buf,
-                        dtype="i8",
-                        role="sparse_val",
-                        block_bytes=int(expr.k_outliers),
-                    )
-                )
+                sp_idx_buf, sp_val_buf = f"{pfx}sp_idx", f"{pfx}sp_val"
+                self.add_input(BufferSpec(name=sp_idx_buf, dtype="u8", role="sparse_idx", block_bytes=int(expr.k_outliers)))
+                self.add_input(BufferSpec(name=sp_val_buf, dtype="i8", role="sparse_val", block_bytes=int(expr.k_outliers)))
                 self.fc_sparse_outlier = int(expr.k_outliers)
                 self.add_metal4_helper("mg_wcodec_sparse_outlier_dot_i8")
                 sp_v = self.next_ssa("sparse")
                 self.ops.append(
                     CombineStrataOp(
-                        out=sp_v,
-                        sources=(v_bulk,),
-                        op="add",
-                        kind="sparse_outlier",
-                        sparse_k=int(expr.k_outliers),
-                        sparse_idx_buf=sp_idx_buf,
-                        sparse_val_buf=sp_val_buf,
-                        sparse_i8_codomain=True,
-                        saturate_i8=True,
+                        out=sp_v, sources=(v_bulk,), op="add", kind="sparse_outlier",
+                        sparse_k=int(expr.k_outliers), sparse_idx_buf=sp_idx_buf,
+                        sparse_val_buf=sp_val_buf, sparse_i8_codomain=True, saturate_i8=True,
                     )
                 )
-                return self._emit_stream_lut_scale(expr.bulk, sp_v, f"{pfx}bulk_")
-            if (
-                isinstance(expr.outlier, CodecAtom)
-                and expr.outlier.kind == AtomKind.INT8
-                and expr.k_outliers > 0
-                and _contains_stream_lut(expr.bulk)
-            ):
-                v_bulk = self.lower_decode(expr.bulk, f"{pfx}bulk_")
-                sp_idx_buf = f"{pfx}sp_idx"
-                sp_val_buf = f"{pfx}sp_val"
-                self.add_input(
-                    BufferSpec(
-                        name=sp_idx_buf,
-                        dtype="u8",
-                        role="sparse_idx",
-                        block_bytes=int(expr.k_outliers),
-                    )
-                )
-                self.add_input(
-                    BufferSpec(
-                        name=sp_val_buf,
-                        dtype="i8",
-                        role="sparse_val",
-                        block_bytes=int(expr.k_outliers),
-                    )
-                )
-                self.fc_sparse_outlier = int(expr.k_outliers)
-                self.add_metal4_helper("mg_wcodec_sparse_outlier_dot_i8")
-                sp_v = self.next_ssa("sparse")
-                self.ops.append(
-                    CombineStrataOp(
-                        out=sp_v,
-                        sources=(v_bulk,),
-                        op="add",
-                        kind="sparse_outlier",
-                        sparse_k=int(expr.k_outliers),
-                        sparse_idx_buf=sp_idx_buf,
-                        sparse_val_buf=sp_val_buf,
-                        sparse_i8_codomain=True,
-                        saturate_i8=True,
-                    )
-                )
-                return sp_v
+                return self._emit_stream_lut_scale(expr.bulk, sp_v, f"{pfx}bulk_") if isinstance(expr.bulk, StreamLutCode) else sp_v
             v_bulk = self.lower_decode(expr.bulk, f"{pfx}bulk_")
             v_out = self.lower_decode(expr.outlier, f"{pfx}out_")
             out_v = self.next_ssa("sparse")
@@ -1175,44 +1041,24 @@ class _LowerBuilder:
             b = int(expr.bits_per_index)
             packing = {1: "packed_b1", 2: "packed_b2", 3: "packed_b3", 4: "nibble", 6: "packed6_3w8l"}[b]
             buf_dtype = "u32" if b == 6 else "u8"
-            out_buf = f"{pfx}data"
-            self.add_output(
-                BufferSpec(
-                    name=out_buf,
-                    dtype=buf_dtype,
-                    role="output",
-                    block_bytes=(64 * b) // 8,
-                    read_only=False,
-                )
-            )
-            scale_buf = None
-            scale_fmt = "none"
-            if expr.scale_fmt == ScaleFmt.BLK64_FP16:
-                scale_buf = f"{pfx}scale"
-                scale_fmt = "fp16"
-                self.add_output(
-                    BufferSpec(
-                        name=scale_buf,
-                        dtype="f16",
-                        role="scale",
-                        block_bytes=2,
-                        read_only=False,
+            block_bytes = (64 * b) // 8
+            stage_pfxs = [f"{pfx}s{st}_" for st in range(expr.stages)] if expr.stages > 1 else [pfx]
+            q_out = src
+            for spfx in stage_pfxs:
+                out_buf = f"{spfx}data"
+                self.add_output(BufferSpec(name=out_buf, dtype=buf_dtype, role="output", block_bytes=block_bytes, read_only=False))
+                scale_buf = f"{pfx}scale" if (expr.scale_fmt == ScaleFmt.BLK64_FP16 and spfx == stage_pfxs[-1]) else None
+                scale_fmt = "fp16" if scale_buf is not None else "none"
+                if scale_buf is not None:
+                    self.add_output(BufferSpec(name=scale_buf, dtype="f16", role="scale", block_bytes=2, read_only=False))
+                q_out = self.next_ssa("qenc")
+                self.ops.append(
+                    QuantEncodeOp(
+                        out=q_out, src=src, out_buf=out_buf, scale_buf=scale_buf,
+                        atom_kind="LUT_I8" if expr.codebook_codomain == "int8" else "LUT16",
+                        scale_fmt=scale_fmt, bitwidth=b, packing=packing, block_size=expr.block_size,
                     )
                 )
-            q_out = self.next_ssa("qenc")
-            self.ops.append(
-                QuantEncodeOp(
-                    out=q_out,
-                    src=src,
-                    out_buf=out_buf,
-                    scale_buf=scale_buf,
-                    atom_kind="LUT_I8" if expr.codebook_codomain == "int8" else "LUT16",
-                    scale_fmt=scale_fmt,
-                    bitwidth=b,
-                    packing=packing,
-                    block_size=expr.block_size,
-                )
-            )
             return q_out
 
         if isinstance(expr, CodecAtom):
@@ -1599,8 +1445,9 @@ def emit_codec_msl(prog: CodecMicroProgram, fn_name: str) -> str:
                     lines.append(f"    const float {db} = float({op.out}_q1);")
             elif op.atom_kind == "LUT16":
                 assert op.lut_buf is not None
-                lines.append(f"    const float {da} = {op.lut_buf}[{sa} & 15u];")
-                lines.append(f"    const float {db} = {op.lut_buf}[{sb} & 15u];")
+                mask = max(1, int(op.lut_entries) - 1)
+                lines.append(f"    const float {da} = {op.lut_buf}[{sa} & {mask}u];")
+                lines.append(f"    const float {db} = {op.lut_buf}[{sb} & {mask}u];")
             else:
                 raise ValueError(f"Unsupported atom_kind: {op.atom_kind!r}")
 
@@ -1685,6 +1532,16 @@ def emit_codec_msl(prog: CodecMicroProgram, fn_name: str) -> str:
                 s0, s1 = op.sources
                 lines.append(f"    const float {da} = ({op.selector} != 0u) ? {s0}_a : {s1}_a;")
                 lines.append(f"    const float {db} = ({op.selector} != 0u) ? {s0}_b : {s1}_b;")
+            elif op.op == "fma":
+                assert len(op.sources) == 2
+                s0, s1 = op.sources
+                if op.residual_scale_buf is not None:
+                    lines.append(f"    const float {op.out}_rs = {op.residual_scale_buf}[0];")
+                    lines.append(f"    const float {da} = fma({op.out}_rs, {s1}_a, {s0}_a);")
+                    lines.append(f"    const float {db} = fma({op.out}_rs, {s1}_b, {s0}_b);")
+                else:
+                    lines.append(f"    const float {da} = {s0}_a + {s1}_a;")
+                    lines.append(f"    const float {db} = {s0}_b + {s1}_b;")
             elif op.op == "add":
                 if op.sparse_idx_buf is not None and op.sparse_val_buf is not None and op.sparse_k > 0:
                     s0 = op.sources[0]
@@ -2102,8 +1959,9 @@ def emit_codec_cuda(prog: CodecMicroProgram, fn_name: str) -> str:
                     lines.append(f"    const float {db} = static_cast<float>({op.out}_q1);")
             elif op.atom_kind == "LUT16":
                 assert op.lut_buf is not None
-                lines.append(f"    const float {da} = {op.lut_buf}[{sa} & 15u];")
-                lines.append(f"    const float {db} = {op.lut_buf}[{sb} & 15u];")
+                mask = max(1, int(op.lut_entries) - 1)
+                lines.append(f"    const float {da} = {op.lut_buf}[{sa} & {mask}u];")
+                lines.append(f"    const float {db} = {op.lut_buf}[{sb} & {mask}u];")
             else:
                 raise ValueError(f"Unsupported atom_kind: {op.atom_kind!r}")
 
@@ -2178,6 +2036,16 @@ def emit_codec_cuda(prog: CodecMicroProgram, fn_name: str) -> str:
                 s0, s1 = op.sources
                 lines.append(f"    const float {da} = ({op.selector} != 0u) ? {s0}_a : {s1}_a;")
                 lines.append(f"    const float {db} = ({op.selector} != 0u) ? {s0}_b : {s1}_b;")
+            elif op.op == "fma":
+                assert len(op.sources) == 2
+                s0, s1 = op.sources
+                if op.residual_scale_buf is not None:
+                    lines.append(f"    const float {op.out}_rs = {op.residual_scale_buf}[0];")
+                    lines.append(f"    const float {da} = fmaf({op.out}_rs, {s1}_a, {s0}_a);")
+                    lines.append(f"    const float {db} = fmaf({op.out}_rs, {s1}_b, {s0}_b);")
+                else:
+                    lines.append(f"    const float {da} = {s0}_a + {s1}_a;")
+                    lines.append(f"    const float {db} = {s0}_b + {s1}_b;")
             elif op.op == "add":
                 if op.sparse_idx_buf is not None and op.sparse_val_buf is not None and op.sparse_k > 0:
                     s0 = op.sources[0]
@@ -2660,8 +2528,9 @@ def emit_codec_air_ssa(prog: CodecMicroProgram, prefix: str = "c") -> str:
                     lines.append(f"  {db} = sitofp i32 %{op_p}_q1 to float")
             elif op.atom_kind == "LUT16":
                 assert op.lut_buf is not None
-                lines.append(f"  %{op_p}_i0 = and i32 {sa}, 15")
-                lines.append(f"  %{op_p}_i1 = and i32 {sb}, 15")
+                mask = max(1, int(op.lut_entries) - 1)
+                lines.append(f"  %{op_p}_i0 = and i32 {sa}, {mask}")
+                lines.append(f"  %{op_p}_i1 = and i32 {sb}, {mask}")
                 lines.append(f"  %{op_p}_i0_64 = zext i32 %{op_p}_i0 to i64")
                 lines.append(f"  %{op_p}_i1_64 = zext i32 %{op_p}_i1 to i64")
                 lines.append(f"  %{op_p}_lp0 = getelementptr inbounds float, float addrspace(1)* %{op.lut_buf}, i64 %{op_p}_i0_64")
@@ -2794,6 +2663,18 @@ def emit_codec_air_ssa(prog: CodecMicroProgram, prefix: str = "c") -> str:
                 lines.append(f"  %{op_p}_cond = icmp ne i32 %{op.selector}, 0")
                 lines.append(f"  {da} = select i1 %{op_p}_cond, float {s0a}, float {s1a}")
                 lines.append(f"  {db} = select i1 %{op_p}_cond, float {s0b}, float {s1b}")
+            elif op.op == "fma":
+                assert len(op.sources) == 2
+                (s0a, s0b), (s1a, s1b) = ssa_map[op.sources[0]], ssa_map[op.sources[1]]
+                if op.residual_scale_buf is not None:
+                    lines.append(f"  %{op_p}_rs = load float, float addrspace(1)* %{op.residual_scale_buf}, align 4")
+                    lines.append(f"  %{op_p}_pa = fmul fast float %{op_p}_rs, {s1a}")
+                    lines.append(f"  %{op_p}_pb = fmul fast float %{op_p}_rs, {s1b}")
+                    lines.append(f"  {da} = fadd fast float {s0a}, %{op_p}_pa")
+                    lines.append(f"  {db} = fadd fast float {s0b}, %{op_p}_pb")
+                else:
+                    lines.append(f"  {da} = fadd fast float {s0a}, {s1a}")
+                    lines.append(f"  {db} = fadd fast float {s0b}, {s1b}")
             elif op.op == "add":
                 if op.sparse_idx_buf is not None and op.sparse_val_buf is not None and op.sparse_k > 0:
                     lines.append(f"  ; Metal 4 FC_SPARSE_OUTLIER={op.sparse_k} epilogue: mg_wcodec_sparse_outlier_dot_i8")
@@ -3549,13 +3430,14 @@ def emit_codec_ptx(
             elif op.atom_kind == "LUT16":
                 assert op.lut_buf is not None
                 base = buf_regs[op.lut_buf]
+                mask = max(1, int(op.lut_entries) - 1)
                 i0, i1 = reg.alloc("u32"), reg.alloc("u32")
                 o0, o1 = reg.alloc("u64"), reg.alloc("u64")
                 a0, a1 = reg.alloc("u64"), reg.alloc("u64")
                 da, db = reg.alloc("f32"), reg.alloc("f32")
                 body.extend([
-                    f"    and.b32 {i0}, {sa}, 15;",
-                    f"    and.b32 {i1}, {sb}, 15;",
+                    f"    and.b32 {i0}, {sa}, {mask};",
+                    f"    and.b32 {i1}, {sb}, {mask};",
                     f"    mul.wide.u32 {o0}, {i0}, 4;",
                     f"    mul.wide.u32 {o1}, {i1}, 4;",
                     f"    add.u64 {a0}, {base}, {o0};",
@@ -3747,6 +3629,20 @@ def emit_codec_ptx(
                     f"    selp.f32 {da}, {s0a}, {s1a}, {psel};",
                     f"    selp.f32 {db}, {s0b}, {s1b}, {psel};",
                 ])
+                ssa[op.out] = (da, db)
+            elif op.op == "fma":
+                assert len(op.sources) == 2
+                (s0a, s0b), (s1a, s1b) = ssa[op.sources[0]], ssa[op.sources[1]]
+                da, db = reg.alloc("f32"), reg.alloc("f32")
+                if op.residual_scale_buf is not None:
+                    rs = reg.alloc("f32")
+                    body.extend([
+                        f"    ld.global.f32 {rs}, [{buf_regs[op.residual_scale_buf]}];",
+                        f"    fma.rn.f32 {da}, {rs}, {s1a}, {s0a};",
+                        f"    fma.rn.f32 {db}, {rs}, {s1b}, {s0b};",
+                    ])
+                else:
+                    body.extend([f"    add.f32 {da}, {s0a}, {s1a};", f"    add.f32 {db}, {s0b}, {s1b};"])
                 ssa[op.out] = (da, db)
             elif op.op == "add":
                 if op.sparse_idx_buf is not None and op.sparse_val_buf is not None and op.sparse_k > 0:
@@ -4061,6 +3957,9 @@ def emit_codec_msl_i8(prog: CodecMicroProgram, fn_name: str) -> str:
             elif op.packing == "byte":
                 lines.append(f"    const uint {va} = uint({op.buf_name}[lane * 2u]);")
                 lines.append(f"    const uint {vb} = uint({op.buf_name}[lane * 2u + 1u]);")
+            elif op.packing in ("u16", "u32"):
+                lines.append(f"    const uint {va} = uint({op.buf_name}[lane * 2u]);")
+                lines.append(f"    const uint {vb} = uint({op.buf_name}[lane * 2u + 1u]);")
             else:
                 raise ValueError(f"emit_codec_msl_i8 unsupported packing: {op.packing!r}")
             ssa_map[op.out] = (va, vb)
@@ -4129,6 +4028,16 @@ def emit_codec_msl_i8(prog: CodecMicroProgram, fn_name: str) -> str:
             elif op.atom_kind == "INT4":
                 lines.append(f"    const char {da} = char((int({sa} & 15u) - (({sa} & 8u) ? 16 : 0)) << 4);")
                 lines.append(f"    const char {db} = char((int({sb} & 15u) - (({sb} & 8u) ? 16 : 0)) << 4);")
+            elif op.atom_kind == "LUT16":
+                assert op.lut_buf is not None
+                mask = max(1, int(op.lut_entries) - 1)
+                lines.append(f"    const char {da} = char(clamp(int(rint({op.lut_buf}[{sa} & {mask}u])), -127, 127));")
+                lines.append(f"    const char {db} = char(clamp(int(rint({op.lut_buf}[{sb} & {mask}u])), -127, 127));")
+            elif op.atom_kind in ("BF16", "FP16", "FP32"):
+                f_a = f"as_type<float>({sa} << 16u)" if op.atom_kind == "BF16" else (f"float(as_type<half>(ushort({sa})))" if op.atom_kind == "FP16" else f"as_type<float>({sa})")
+                f_b = f"as_type<float>({sb} << 16u)" if op.atom_kind == "BF16" else (f"float(as_type<half>(ushort({sb})))" if op.atom_kind == "FP16" else f"as_type<float>({sb})")
+                lines.append(f"    const char {da} = char(clamp(int(rint({f_a})), -127, 127));")
+                lines.append(f"    const char {db} = char(clamp(int(rint({f_b})), -127, 127));")
             else:
                 raise ValueError(f"emit_codec_msl_i8 unsupported atom_kind: {op.atom_kind!r}")
             ssa_map[op.out] = (da, db)
@@ -4174,7 +4083,7 @@ def emit_codec_msl_i8(prog: CodecMicroProgram, fn_name: str) -> str:
                 lines.append("    }")
                 lines.append(f"    const char {da} = char(clamp({op.out}_acc_a, -127, 127));")
                 lines.append(f"    const char {db} = char(clamp({op.out}_acc_b, -127, 127));")
-            elif op.op == "add":
+            elif op.op in ("add", "fma"):
                 if op.stratum_ranges and len(op.stratum_ranges) == len(op.sources):
                     lines.append(f"    const uint {op.out}_j0 = lane * 2u;")
                     lines.append(f"    const uint {op.out}_j1 = lane * 2u + 1u;")
@@ -4312,6 +4221,18 @@ def emit_codec_air_ssa_i8(prog: CodecMicroProgram, prefix: str = "ci8") -> str:
                 lines.append(f"  %{op_p}_b1 = load i8, i8 addrspace(1)* %{op_p}_p1, align 1")
                 lines.append(f"  {va} = zext i8 %{op_p}_b0 to i32")
                 lines.append(f"  {vb} = zext i8 %{op_p}_b1 to i32")
+            elif op.packing == "u16":
+                lines.append(f"  %{op_p}_p0 = getelementptr inbounds i16, i16 addrspace(1)* %{op.buf_name}, i64 %{p}_lane2_64")
+                lines.append(f"  %{op_p}_p1 = getelementptr inbounds i16, i16 addrspace(1)* %{op.buf_name}, i64 %{p}_lane2_1_64")
+                lines.append(f"  %{op_p}_w0 = load i16, i16 addrspace(1)* %{op_p}_p0, align 2")
+                lines.append(f"  %{op_p}_w1 = load i16, i16 addrspace(1)* %{op_p}_p1, align 2")
+                lines.append(f"  {va} = zext i16 %{op_p}_w0 to i32")
+                lines.append(f"  {vb} = zext i16 %{op_p}_w1 to i32")
+            elif op.packing == "u32":
+                lines.append(f"  %{op_p}_p0 = getelementptr inbounds i32, i32 addrspace(1)* %{op.buf_name}, i64 %{p}_lane2_64")
+                lines.append(f"  %{op_p}_p1 = getelementptr inbounds i32, i32 addrspace(1)* %{op.buf_name}, i64 %{p}_lane2_1_64")
+                lines.append(f"  {va} = load i32, i32 addrspace(1)* %{op_p}_p0, align 4")
+                lines.append(f"  {vb} = load i32, i32 addrspace(1)* %{op_p}_p1, align 4")
             else:
                 lines.append(f"  {va} = add i32 0, 0")
                 lines.append(f"  {vb} = add i32 0, 0")
@@ -4433,6 +4354,23 @@ def emit_codec_air_ssa_i8(prog: CodecMicroProgram, prefix: str = "ci8") -> str:
                 lines.append(f"  %{op_p}_sx1 = ashr i32 %{op_p}_sh1, 24")
                 lines.append(f"  {da} = trunc i32 %{op_p}_sx0 to i8")
                 lines.append(f"  {db} = trunc i32 %{op_p}_sx1 to i8")
+            elif op.atom_kind == "LUT16":
+                assert op.lut_buf is not None
+                mask = max(1, int(op.lut_entries) - 1)
+                lines.append(f"  %{op_p}_i0 = and i32 {sa}, {mask}")
+                lines.append(f"  %{op_p}_i1 = and i32 {sb}, {mask}")
+                lines.append(f"  %{op_p}_i0_64 = zext i32 %{op_p}_i0 to i64")
+                lines.append(f"  %{op_p}_i1_64 = zext i32 %{op_p}_i1 to i64")
+                lines.append(f"  %{op_p}_lp0 = getelementptr inbounds float, float addrspace(1)* %{op.lut_buf}, i64 %{op_p}_i0_64")
+                lines.append(f"  %{op_p}_lp1 = getelementptr inbounds float, float addrspace(1)* %{op.lut_buf}, i64 %{op_p}_i1_64")
+                lines.append(f"  %{op_p}_f0 = load float, float addrspace(1)* %{op_p}_lp0, align 4")
+                lines.append(f"  %{op_p}_f1 = load float, float addrspace(1)* %{op_p}_lp1, align 4")
+                lines.append(f"  %{op_p}_q0 = fptosi float %{op_p}_f0 to i32")
+                lines.append(f"  %{op_p}_q1 = fptosi float %{op_p}_f1 to i32")
+                lines.append(f"  %{op_p}_c0 = call i32 @air.clamp.s.i32(i32 %{op_p}_q0, i32 -127, i32 127)")
+                lines.append(f"  %{op_p}_c1 = call i32 @air.clamp.s.i32(i32 %{op_p}_q1, i32 -127, i32 127)")
+                lines.append(f"  {da} = trunc i32 %{op_p}_c0 to i8")
+                lines.append(f"  {db} = trunc i32 %{op_p}_c1 to i8")
             else:
                 lines.append(f"  {da} = trunc i32 {sa} to i8")
                 lines.append(f"  {db} = trunc i32 {sb} to i8")
@@ -4476,7 +4414,7 @@ def emit_codec_air_ssa_i8(prog: CodecMicroProgram, prefix: str = "ci8") -> str:
                 lines.append(f"  %{op_p}_cl_b = call i32 @air.clamp.s.i32(i32 {cur_b}, i32 -127, i32 127)")
                 lines.append(f"  {da} = trunc i32 %{op_p}_cl_a to i8")
                 lines.append(f"  {db} = trunc i32 %{op_p}_cl_b to i8")
-            elif op.op == "add":
+            elif op.op in ("add", "fma"):
                 if op.kind == "dual_rvq":
                     lines.append("  ; Metal 4 RVQ2 kernel: mg_wcodec_stream_lut_rvq2_i8_nax_64 / mg_wcodec_dual_rvq_unpack_i8")
                 ext_pairs: list[tuple[str, str]] = []
@@ -4521,6 +4459,173 @@ def emit_codec_air_ssa_i8(prog: CodecMicroProgram, prefix: str = "ci8") -> str:
     return "\n".join(lines) + "\n"
 
 
+@dataclass(frozen=True)
+class StreamLutScaleEpilogueSpec:
+    """Exterior scale/shift & carry micro-IR ops for composing ``StreamLutCode`` with OnlineMonoid & C2 scans."""
+
+    has_stream_lut: bool
+    bits_per_index: int
+    stages: int
+    codebook_codomain: str
+    scale_fmt: str
+    global_scale_mode: str
+    block_size: int
+    shift_bits: int
+    factor_outside_k: bool
+    needs_fwht64_epilogue: bool
+    has_mmse_gain: bool
+    has_sparse_outlier: bool
+    sparse_k: int
+    lattice_coset: str | None
+    entropy_wrap: str | None
+    online_monoid_scale_ops: tuple[CodecMicroOp, ...]
+    c2_scan_carry_ops: tuple[CodecMicroOp, ...]
+    inputs: tuple[BufferSpec, ...]
+
+
+def emit_stream_lut_scale_epilogue_spec(
+    codec_expr: CodecExpr,
+    *,
+    prefix: str = "",
+) -> StreamLutScaleEpilogueSpec:
+    """Return exact exterior scale-factor / shift micro-IR ops for OnlineMonoid & C2 scan carries."""
+    sl: StreamLutCode | None = None
+    atom_leaf: CodecAtom | None = None
+    needs_fwht = False
+    has_diag = False
+    diag_alpha = 0.5
+    has_mmse = False
+    sparse_k = 0
+    cur: CodecExpr = codec_expr
+    for _ in range(16):
+        if isinstance(cur, WireCodecExpr):
+            cur = cur.payload
+        elif isinstance(cur, OrthoWrap):
+            needs_fwht = needs_fwht or (cur.basis != IDENTITY_BASIS and bool(cur.basis.is_hadamard))
+            cur = cur.inner
+        elif isinstance(cur, DiagonalGauge):
+            has_diag = has_diag or (not cur.folded_into_norm)
+            diag_alpha = float(cur.alpha)
+            cur = cur.inner
+        elif isinstance(cur, SparseOutlierSplit):
+            sparse_k = max(sparse_k, int(cur.k_outliers))
+            cur = cur.bulk
+        elif isinstance(cur, ResidualCode):
+            has_mmse = has_mmse or bool(cur.mmse_gauge)
+            cur = cur.base
+        elif isinstance(cur, RecurrentCarryCodec):
+            cur = cur.base
+        elif isinstance(cur, BlockSplitSum):
+            active = [s for s in cur.strata if s.width > 0]
+            sl_match = next((s.codec for s in active if _contains_stream_lut(s.codec)), None)
+            if sl_match is not None:
+                cur = sl_match
+            elif active:
+                cur = active[0].codec
+            else:
+                break
+        elif isinstance(cur, StreamLutCode):
+            sl = cur
+            break
+        elif isinstance(cur, CodecAtom):
+            atom_leaf = cur
+            break
+        else:
+            break
+
+    in_specs: list[BufferSpec] = []
+    seen: set[str] = set()
+
+    def _add_in(sp: BufferSpec) -> None:
+        if sp.name not in seen:
+            seen.add(sp.name)
+            in_specs.append(sp)
+
+    scale_buf: str | None = None
+    row_scale_buf: str | None = None
+    scale_fmt = "none"
+    global_mode = "none"
+    block_size = sl.block_size if sl is not None else 64
+    shift_bits = 0
+    if sl is not None:
+        if sl.scale_fmt == ScaleFmt.PER_ROW_FP32:
+            row_scale_buf = f"{prefix}rscale"
+            global_mode = "row_f32"
+            _add_in(BufferSpec(name=row_scale_buf, dtype="f32", role="global_scale", block_bytes=4))
+        elif sl.scale_fmt == ScaleFmt.BLK64_FP16:
+            scale_buf = f"{prefix}scale"
+            scale_fmt = "fp16"
+            _add_in(BufferSpec(name=scale_buf, dtype="f16", role="scale", block_bytes=2))
+    elif atom_leaf is not None and atom_leaf.kind in _ATOM_PHYSICAL_SPEC:
+        sp_meta = _ATOM_PHYSICAL_SPEC[atom_leaf.kind]
+        scale_fmt = str(sp_meta["scale_fmt"])
+        global_mode = str(sp_meta["global_scale_mode"])
+        block_size = int(sp_meta["scale_block_size"])
+        shift_bits = 4 if atom_leaf.kind == AtomKind.INT4 else (1 if atom_leaf.kind == AtomKind.INT6 else 0)
+        if scale_fmt != "none":
+            scale_buf = f"{prefix}scale"
+            _add_in(BufferSpec(name=scale_buf, dtype=str(sp_meta["scale_dtype"]), role="scale", block_bytes=int(sp_meta["scale_block_bytes"])))
+        if global_mode != "none":
+            row_scale_buf = f"{prefix}gscale"
+            _add_in(BufferSpec(name=row_scale_buf, dtype="f32", role="global_scale", block_bytes=4))
+
+    def _build_exterior(src_name: str, tag: str) -> list[CodecMicroOp]:
+        ops_out: list[CodecMicroOp] = []
+        v = src_name
+        sc_out = f"{prefix}{tag}_sc"
+        ops_out.append(ScaleApplyOp(out=sc_out, src=v, scale_buf=scale_buf, scale_fmt=scale_fmt, block_size=block_size, row_scale_buf=row_scale_buf, global_scale_mode=global_mode))
+        v = sc_out
+        if has_diag:
+            dbuf = f"{prefix}diag"
+            _add_in(BufferSpec(name=dbuf, dtype="f32", role="diag", block_bytes=256))
+            d_out = f"{prefix}{tag}_diag"
+            ops_out.append(DiagonalGaugeOp(out=d_out, src=v, diag_buf=dbuf, inverse=True, alpha=diag_alpha, folded_into_norm=False))
+            v = d_out
+        if has_mmse:
+            mbuf = f"{prefix}mmse_gain"
+            _add_in(BufferSpec(name=mbuf, dtype="f32", role="global_scale", block_bytes=4))
+            m_out = f"{prefix}{tag}_mmse"
+            ops_out.append(ScaleApplyOp(out=m_out, src=v, scale_buf=None, scale_fmt="none", block_size=64, row_scale_buf=mbuf, global_scale_mode="global_f32"))
+        return ops_out
+
+    monoid_ops = _build_exterior("acc_raw", "om")
+    carry_ops = _build_exterior("carry_raw", "c2")
+    if sl is not None:
+        b = int(sl.bits_per_index)
+        packing = {1: "packed_b1", 2: "packed_b2", 3: "packed_b3", 4: "nibble", 6: "packed6_3w8l"}[b]
+        carry_ops.append(
+            QuantEncodeOp(
+                out=f"{prefix}c2_pack", src=carry_ops[-1].out, out_buf=f"{prefix}carry_out",
+                scale_buf=scale_buf, atom_kind="LUT_I8" if sl.codebook_codomain == "int8" else "LUT16",
+                scale_fmt=scale_fmt, bitwidth=b, packing=packing, block_size=block_size,
+                row_scale_buf=row_scale_buf, global_scale_mode=global_mode,
+            )
+        )
+    return StreamLutScaleEpilogueSpec(
+        has_stream_lut=sl is not None,
+        bits_per_index=int(sl.bits_per_index) if sl is not None else 0,
+        stages=int(sl.stages) if sl is not None else 1,
+        codebook_codomain=sl.codebook_codomain if sl is not None else "f32",
+        scale_fmt=scale_fmt,
+        global_scale_mode=global_mode,
+        block_size=block_size,
+        shift_bits=shift_bits,
+        factor_outside_k=bool(sl is not None and sl.scale_fmt == ScaleFmt.PER_ROW_FP32),
+        needs_fwht64_epilogue=needs_fwht,
+        has_mmse_gain=has_mmse,
+        has_sparse_outlier=sparse_k > 0,
+        sparse_k=sparse_k,
+        lattice_coset=sl.lattice_coset if sl is not None else None,
+        entropy_wrap=sl.entropy_wrap if sl is not None else None,
+        online_monoid_scale_ops=tuple(monoid_ops),
+        c2_scan_carry_ops=tuple(carry_ops),
+        inputs=tuple(in_specs),
+    )
+
+
+lower_codec_expr_to_micro_ir = lower_codec_expr
+
+
 __all__ = [
     "BufferSpec",
     "CodecMicroOp",
@@ -4532,11 +4637,14 @@ __all__ = [
     "OrthoTransformOp",
     "QuantEncodeOp",
     "ScaleApplyOp",
+    "StreamLutScaleEpilogueSpec",
     "emit_codec_air_ssa",
     "emit_codec_air_ssa_i8",
     "emit_codec_cuda",
     "emit_codec_msl",
     "emit_codec_msl_i8",
     "emit_codec_ptx",
+    "emit_stream_lut_scale_epilogue_spec",
     "lower_codec_expr",
+    "lower_codec_expr_to_micro_ir",
 ]

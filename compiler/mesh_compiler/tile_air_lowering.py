@@ -199,6 +199,23 @@ def _unpack_3d_strides(layout: LayoutMorphism | None, d0: int, d1: int, d2: int)
     return (st[-3] if len(st) >= 3 else d0, st[-2] if len(st) >= 2 else d1, st[-1])
 
 
+def _resolve_ab_strides(
+    prog: TileMonoidProgram, cn: ContractNode, M: int, N: int, K: int
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Resolve ``(sa_b, sa_m, sa_k), (sb_b, sb_n, sb_k)`` honoring ``trans_a``/``trans_b`` & layouts."""
+    meta = dict(prog.metadata)
+    ta, tb = bool(meta.get("trans_a", False)), bool(meta.get("trans_b", True))
+    la = cn.lhs.layout or (prog.inputs[0].layout if prog.inputs else None)
+    lb = cn.rhs.layout or (prog.inputs[1].layout if len(prog.inputs) > 1 else None)
+    sa = _unpack_3d_strides(la, M * K, 1 if ta else K, M if ta else 1)
+    sb = _unpack_3d_strides(lb, N * K, K if tb else 1, 1 if tb else N)
+    if ta and M > 1 and K > 1 and sa[1] == K and sa[2] == 1:
+        sa = (sa[0], 1, M)
+    if (not tb) and N > 1 and K > 1 and sb[1] == K and sb[2] == 1:
+        sb = (sb[0], 1, N)
+    return sa, sb
+
+
 def _layout_offset_elems(layout: LayoutMorphism | None) -> int:
     if layout is None:
         return 0
@@ -1580,7 +1597,7 @@ def _lower_c0_contract_codec_kernel(
     a_atom, o_atom = cn.lhs.primary_atom, _out_atom(prog)
     _, a_dty, _ = _atom_llvm_ty(a_atom)
     _, o_dty, _ = _atom_llvm_ty(o_atom)
-    sa_b, sa_m, sa_k = _unpack_3d_strides(cn.lhs.layout, M * K, K, 1)
+    (sa_b, sa_m, sa_k), _ = _resolve_ab_strides(prog, cn, M, N, K)
     o_st = _unpack_3d_strides(prog.epilogue.out_type.layout if prog.epilogue.out_type else None, M * N, N, 1)
 
     dyn_args = _c0_epilogue_dyn_args(
@@ -1632,7 +1649,7 @@ def _lower_c0_multi_stratum_contract_kernel(
     a_atom, o_atom = cn.lhs.primary_atom, _out_atom(prog)
     _, a_dty, _ = _atom_llvm_ty(a_atom)
     _, o_dty, _ = _atom_llvm_ty(o_atom)
-    sa_b, sa_m, sa_k = _unpack_3d_strides(cn.lhs.layout, M * K, K, 1)
+    (sa_b, sa_m, sa_k), _ = _resolve_ab_strides(prog, cn, M, N, K)
     o_st = _unpack_3d_strides(prog.epilogue.out_type.layout if prog.epilogue.out_type else None, M * N, N, 1)
     a_off_elems = _layout_offset_elems(cn.lhs.layout)
     o_off_elems = _layout_offset_elems(prog.epilogue.out_type.layout if prog.epilogue.out_type else None)
@@ -1798,8 +1815,7 @@ def _lower_c0_contract_kernel(
     _, b_dty, _ = _atom_llvm_ty(b_atom)
     _, o_dty, _ = _atom_llvm_ty(o_atom)
 
-    sa_b, sa_m, sa_k = _unpack_3d_strides(cn.lhs.layout, M * K, K, 1)
-    sb_b, sb_n, sb_k = _unpack_3d_strides(cn.rhs.layout, N * K, K, 1)
+    (sa_b, sa_m, sa_k), (sb_b, sb_n, sb_k) = _resolve_ab_strides(prog, cn, M, N, K)
     o_st = _unpack_3d_strides(prog.epilogue.out_type.layout if prog.epilogue.out_type else None, M * N, N, 1)
     a_off, b_off = _layout_offset_elems(cn.lhs.layout), _layout_offset_elems(cn.rhs.layout)
     o_off = _layout_offset_elems(prog.epilogue.out_type.layout if prog.epilogue.out_type else None)
@@ -3108,8 +3124,7 @@ def _lower_c0_contract_sg8x8_kernel(
     _, a_dty, a_al = _atom_llvm_ty(a_atom)
     _, b_dty, b_al = _atom_llvm_ty(b_atom)
     _, o_dty, o_al = _atom_llvm_ty(o_atom)
-    sa_b, sa_m, sa_k = _unpack_3d_strides(cn.lhs.layout, M * K, K, 1)
-    sb_b, sb_n, sb_k = _unpack_3d_strides(cn.rhs.layout, N * K, K, 1)
+    (sa_b, sa_m, sa_k), (sb_b, sb_n, sb_k) = _resolve_ab_strides(prog, cn, M, N, K)
     so_b, so_m, so_n = _unpack_3d_strides(prog.epilogue.out_type.layout if prog.epilogue.out_type else None, M * N, N, 1)
 
     BM, BN, BK, nsg = _select_sg8x8_gemm_tile(
@@ -3149,9 +3164,9 @@ def _lower_c0_contract_sg8x8_kernel(
     em.emit(f"  %sg_n0 = shl nuw i32 %sg_c, {_log2_pow2(tn)}")
     em.emit(f"  %sg_a_base = mul nuw i64 {em.zext32('%sg_m0', 'sgm64')}, {LD}")
     em.emit(f"  %sg_b_base = mul nuw i64 {em.zext32('%sg_n0', 'sgn64')}, {LD}")
-    boff_a = em.linear_offset_i64([("%gz", sa_b)], "ba")
-    boff_b = em.linear_offset_i64([("%gz", sb_b)], "bb")
-    boff_o = em.linear_offset_i64([("%gz", so_b)], "bo")
+    boff_a = em.i64_add_const(em.linear_offset_i64([("%gz", sa_b)], "ba"), _layout_offset_elems(cn.lhs.layout), "bao")
+    boff_b = em.i64_add_const(em.linear_offset_i64([("%gz", sb_b)], "bb"), _layout_offset_elems(cn.rhs.layout), "bbo")
+    boff_o = em.i64_add_const(em.linear_offset_i64([("%gz", so_b)], "bo"), _layout_offset_elems(prog.epilogue.out_type.layout if prog.epilogue.out_type else None), "boo")
 
     init_c = [em.sg8x8_init_zero(f"c0_{mi}_{ni}") for mi in range(mr) for ni in range(nr)]
     kloop, ksync, epilogue = em.lbl("kloop"), em.lbl("k_sync"), em.lbl("epilogue")
@@ -3834,7 +3849,7 @@ def _lower_split_c0_stage1_kernel(
     B, M, N, K = int(prog.batch), int(cn.m), int(cn.n), int(cn.k)
     splits = max(1, int(meta.get("split_factor", prog.fold.split_factor)))
     a_atom, b_atom = cn.lhs.primary_atom, cn.rhs.primary_atom
-    sa_b, sa_m, sa_k = _unpack_3d_strides(cn.lhs.layout, M * K, K, 1)
+    (sa_b, sa_m, sa_k), (sb_b, sb_n, sb_k) = _resolve_ab_strides(prog, cn, M, N, K)
 
     if weight_micro is not None:
         if K <= 0 or (K % 64) != 0:
@@ -3895,7 +3910,6 @@ def _lower_split_c0_stage1_kernel(
         return em.finish_kernel(dyn_args, ret_blk)
 
     chunk = max(1, int(meta.get("split_chunk", math.ceil(K / splits))))
-    sb_b, sb_n, sb_k = _unpack_3d_strides(cn.rhs.layout, N * K, K, 1)
     dyn_args = (
         ("buf_r", _atom_llvm_ty(a_atom)[1], "A"),
         ("buf_r", _atom_llvm_ty(b_atom)[1], "B"),

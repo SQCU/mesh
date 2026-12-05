@@ -17,6 +17,7 @@ Pure Python stdlib only (zero ``torch`` / ``numpy`` imports).
 from __future__ import annotations
 
 import argparse
+import ast
 import ctypes
 import re
 import sys
@@ -1652,6 +1653,275 @@ def generate_abi_headers(*, repo_root: str | Path | None = None) -> dict[str, Pa
 
 
 # ============================================================================
+# 4b. Canonical MG_OP_* C/Python Parity Registry & Header Generator (#15, #28)
+# ============================================================================
+
+MG_OP_MACRO_DOMAINS: tuple[str, ...] = (
+    "cgt",
+    "flow_jet",
+    "dpp",
+    "mhc",
+    "mp",
+    "nav",
+    "plan",
+    "simdt",
+    "opt",
+    "codec",
+)
+
+_MG_OP_IDENT_RE: re.Pattern[str] = re.compile(r"^MG_OP_[A-Z0-9_]+$")
+_MG_OP_C_ENUM_RE: re.Pattern[str] = re.compile(r"\b(MG_OP_[A-Z0-9_]+)\s*=\s*(\d+)\b")
+_MG_OP_C_DEFINE_RE: re.Pattern[str] = re.compile(
+    r"^\s*#\s*define\s+(MG_OP_[A-Z0-9_]+)\s+(\d+)[uUlL]*\b",
+    re.MULTILINE,
+)
+
+
+def _strip_c_comments(text: str) -> str:
+    no_block = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    return re.sub(r"//[^\n]*", "", no_block)
+
+
+def _parse_c_mg_ops(header_text: str) -> dict[str, int]:
+    cleaned = _strip_c_comments(header_text)
+    ops: dict[str, int] = {}
+    for pat in (_MG_OP_C_ENUM_RE, _MG_OP_C_DEFINE_RE):
+        for match in pat.finditer(cleaned):
+            name = match.group(1)
+            val = int(match.group(2))
+            prev = ops.get(name)
+            if prev is not None and prev != val:
+                raise ValueError(
+                    f"Conflicting C definitions for {name}: {prev} vs {val}"
+                )
+            ops[name] = val
+    return ops
+
+
+def _parse_py_mg_ops(py_text: str) -> dict[str, int]:
+    tree = ast.parse(py_text)
+    ops: dict[str, int] = {}
+    for stmt in tree.body:
+        target_name: str | None = None
+        val_node: ast.expr | None = None
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            target_name = stmt.targets[0].id
+            val_node = stmt.value
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+        ):
+            target_name = stmt.target.id
+            val_node = stmt.value
+        if (
+            target_name is not None
+            and target_name.startswith("MG_OP_")
+            and isinstance(val_node, ast.Constant)
+            and isinstance(val_node.value, int)
+            and not isinstance(val_node.value, bool)
+        ):
+            ops[target_name] = int(val_node.value)
+    return ops
+
+
+def _classify_mg_op_domain(op_name: str) -> str:
+    if op_name.startswith("MG_OP_CGT_"):
+        return "cgt"
+    if op_name.startswith("MG_OP_FLOW_"):
+        return "flow_jet"
+    if op_name.startswith("MG_OP_DPP_"):
+        return "dpp"
+    if op_name.startswith("MG_OP_MHC_"):
+        return "mhc"
+    if op_name.startswith("MG_OP_MP_"):
+        return "mp"
+    if op_name.startswith(
+        (
+            "MG_OP_NAV_",
+            "MG_OP_GRAPH_PRENORM",
+            "MG_OP_GRAPH_EMBED_",
+            "MG_OP_GRAPH_SLICE_",
+        )
+    ):
+        return "nav"
+    if op_name.startswith(("MG_OP_PLAN_", "MG_OP_BILINEAR_")):
+        return "plan"
+    if op_name.startswith("MG_OP_SIMDT_"):
+        return "simdt"
+    if op_name.startswith("MG_OP_OPT_") or op_name == "MG_OP_UNIT_W_BWD":
+        return "opt"
+    if op_name.startswith(
+        (
+            "MG_OP_FWHT_",
+            "MG_OP_LINEAR_I8",
+            "MG_OP_WCODEC_",
+            "MG_OP_BLOCK_SPLIT_",
+            "MG_OP_ACT_WIRE_",
+            "MG_OP_WIRE_TO_",
+            "MG_OP_KV_COMPRESSED_",
+            "MG_OP_QUANT_",
+        )
+    ):
+        return "codec"
+    return "other"
+
+
+@dataclass(frozen=True)
+class MgOpParityReport:
+    """Machine-readable C (``rdma/mesh-graph.h``) vs Python (``numerics_ir.py``) ``MG_OP_*`` parity audit."""
+
+    c_op_count: int
+    py_op_count: int
+    shared_ops: dict[str, int]
+    value_mismatches: dict[str, tuple[int, int]]
+    c_only_macro_ops: dict[str, tuple[tuple[str, int], ...]]
+    py_only_ops: dict[str, int]
+
+    @property
+    def c_only_count(self) -> int:
+        return sum(len(items) for items in self.c_only_macro_ops.values())
+
+    @property
+    def py_only_count(self) -> int:
+        return len(self.py_only_ops)
+
+    @property
+    def is_value_consistent(self) -> bool:
+        return len(self.value_mismatches) == 0
+
+    @property
+    def is_fully_converged(self) -> bool:
+        return (
+            len(self.value_mismatches) == 0
+            and self.c_only_count == 0
+            and self.py_only_count == 0
+        )
+
+    def family_counts(self) -> dict[str, int]:
+        return {fam: len(items) for fam, items in self.c_only_macro_ops.items()}
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "c_op_count": self.c_op_count,
+            "py_op_count": self.py_op_count,
+            "shared_count": len(self.shared_ops),
+            "value_mismatch_count": len(self.value_mismatches),
+            "c_only_count": self.c_only_count,
+            "py_only_count": self.py_only_count,
+            "c_only_by_family": self.family_counts(),
+            "py_only_ops": dict(self.py_only_ops),
+            "is_value_consistent": self.is_value_consistent,
+            "is_fully_converged": self.is_fully_converged,
+        }
+
+
+def audit_mg_op_c_python_parity(
+    repo_root: str | Path | None = None,
+) -> MgOpParityReport:
+    """Audit ``MG_OP_*`` opcode parity between ``rdma/mesh-graph.h`` and ``numerics_ir.py``."""
+    root = Path(repo_root) if repo_root is not None else _default_repo_root()
+    header_path = root / "rdma" / "mesh-graph.h"
+    numerics_path = root / "compiler" / "mesh_compiler" / "numerics_ir.py"
+    if not header_path.is_file():
+        raise FileNotFoundError(f"Missing C opcode header: {header_path}")
+    if not numerics_path.is_file():
+        raise FileNotFoundError(f"Missing Python opcode module: {numerics_path}")
+
+    c_ops = _parse_c_mg_ops(header_path.read_text(encoding="utf-8"))
+    py_ops = _parse_py_mg_ops(numerics_path.read_text(encoding="utf-8"))
+
+    shared_keys = sorted(set(c_ops) & set(py_ops))
+    shared_ops: dict[str, int] = {}
+    value_mismatches: dict[str, tuple[int, int]] = {}
+    for key in shared_keys:
+        c_val = c_ops[key]
+        py_val = py_ops[key]
+        if c_val == py_val:
+            shared_ops[key] = c_val
+        else:
+            value_mismatches[key] = (c_val, py_val)
+
+    c_only_buckets: dict[str, list[tuple[str, int]]] = {
+        fam: [] for fam in MG_OP_MACRO_DOMAINS
+    }
+    other_bucket: list[tuple[str, int]] = []
+    for key in sorted(set(c_ops) - set(py_ops), key=lambda k: (c_ops[k], k)):
+        fam = _classify_mg_op_domain(key)
+        if fam in c_only_buckets:
+            c_only_buckets[fam].append((key, c_ops[key]))
+        else:
+            other_bucket.append((key, c_ops[key]))
+
+    c_only_macro_ops: dict[str, tuple[tuple[str, int], ...]] = {
+        fam: tuple(items) for fam, items in c_only_buckets.items() if items
+    }
+    if other_bucket:
+        c_only_macro_ops["other"] = tuple(other_bucket)
+
+    py_only_ops: dict[str, int] = {
+        key: py_ops[key]
+        for key in sorted(set(py_ops) - set(c_ops), key=lambda k: (py_ops[k], k))
+    }
+
+    return MgOpParityReport(
+        c_op_count=len(c_ops),
+        py_op_count=len(py_ops),
+        shared_ops=shared_ops,
+        value_mismatches=value_mismatches,
+        c_only_macro_ops=c_only_macro_ops,
+        py_only_ops=py_only_ops,
+    )
+
+
+def emit_mg_op_enum_c_header(
+    ops: Mapping[str, int],
+    *,
+    enum_name: str = "mesh_graph_op_kind",
+) -> str:
+    """Deterministically render a C/C++ ``enum`` header for canonical ``MG_OP_*`` opcodes."""
+    if not enum_name or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", enum_name):
+        raise ValueError(f"Invalid C enum name: {enum_name!r}")
+
+    seen_values: dict[int, str] = {}
+    validated: list[tuple[str, int]] = []
+    for raw_name, raw_val in ops.items():
+        if not isinstance(raw_name, str) or _MG_OP_IDENT_RE.fullmatch(raw_name) is None:
+            raise ValueError(f"Invalid MG_OP_* identifier: {raw_name!r}")
+        if isinstance(raw_val, bool) or not isinstance(raw_val, int) or raw_val < 0:
+            raise ValueError(
+                f"Opcode {raw_name!r} must have a non-negative int value, got {raw_val!r}"
+            )
+        prev = seen_values.get(raw_val)
+        if prev is not None and prev != raw_name:
+            raise ValueError(
+                f"Duplicate MG_OP_* value {raw_val}: {prev!r} vs {raw_name!r}"
+            )
+        seen_values[raw_val] = raw_name
+        validated.append((raw_name, raw_val))
+
+    ordered = sorted(validated, key=lambda item: (item[1], item[0]))
+    pad = max((len(name) for name, _ in ordered), default=0)
+    lines: list[str] = [
+        _GENERATED_BANNER.rstrip("\n"),
+        "#pragma once",
+        "",
+        "#include <stdint.h>",
+        "",
+        f"enum {enum_name} {{",
+    ]
+    for idx, (name, val) in enumerate(ordered):
+        comma = "," if idx + 1 < len(ordered) else ""
+        lines.append(f"    {name.ljust(pad)} = {val}{comma}")
+    lines.append("};")
+    return "\n".join(lines) + "\n"
+
+
+# ============================================================================
 # 5. Sub-100ms Cross-Language ABI Drift Verifier
 # ============================================================================
 
@@ -1920,6 +2190,32 @@ def verify_cross_language_abi(
                 )
         checked.append(f"{rel_py} delegates ABI definitions to .abi_schema")
 
+    # 7. MG_OP_* C/Python parity & value-mismatch verification (#15, #28)
+    try:
+        mg_report = audit_mg_op_c_python_parity(root)
+    except (FileNotFoundError, ValueError) as exc:
+        errors.append(f"MG_OP_* parity audit failed: {exc}")
+    else:
+        for op_name, (c_val, py_val) in mg_report.value_mismatches.items():
+            errors.append(
+                f"MG_OP_* value mismatch for {op_name}: "
+                f"rdma/mesh-graph.h={c_val} != numerics_ir.py={py_val}"
+            )
+        if mg_report.shared_ops:
+            rendered_enum = emit_mg_op_enum_c_header(mg_report.shared_ops)
+            for op_name in mg_report.shared_ops:
+                if op_name not in rendered_enum:
+                    errors.append(
+                        f"emit_mg_op_enum_c_header omitted shared opcode {op_name}"
+                    )
+                    break
+        checked.append(
+            f"MG_OP_* C/Python parity ({len(mg_report.shared_ops)} shared exact, "
+            f"{len(mg_report.value_mismatches)} mismatches; burn-down: "
+            f"{mg_report.c_only_count} C-only/{len(mg_report.c_only_macro_ops)} families, "
+            f"{mg_report.py_only_count} Py-only)"
+        )
+
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return AbiVerificationReport(
         ok=(len(errors) == 0),
@@ -1988,6 +2284,7 @@ __all__ = [
     "FractionalRoPEGeometry",
     "MESH_TILE_QUANTUM",
     "METAL_HEADER_STRUCT_SPECS",
+    "MG_OP_MACRO_DOMAINS",
     "MG_TILE_AWAIT_FOLD_DESC_SPEC",
     "MG_TILE_CODEC_BF16",
     "MG_TILE_CODEC_HAD6_PK",
@@ -2011,6 +2308,7 @@ __all__ = [
     "MG_TILE_MONOID_OVERWRITE",
     "MG_TILE_PUBLISH_DESC_SPEC",
     "MatmulTileFactorization",
+    "MgOpParityReport",
     "MgTileAwaitFoldDesc",
     "MgTilePublishDesc",
     "NON_FWHT_MONOID_OPS",
@@ -2123,7 +2421,9 @@ __all__ = [
     "TileMonoidOp",
     "TileWireCodec",
     "align_up_bytes",
+    "audit_mg_op_c_python_parity",
     "build_ctypes_structure",
+    "emit_mg_op_enum_c_header",
     "emit_tail_scale_offset_c_expr",
     "fractional_rope_geometry",
     "generate_abi_headers",

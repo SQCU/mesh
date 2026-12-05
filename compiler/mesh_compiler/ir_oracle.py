@@ -878,6 +878,616 @@ def check_egraph_rewrite_soundness_oracle() -> OracleSuiteResult:
     )
 
 
+def _verify_tile_graph_ad_vjp_laws() -> int:
+    """Pure-Python executable VJP law checks for ``tile_graph_ad.differentiate_mesh_ir_graph``."""
+    from .bisim_rewrites import canonicalize_graph_via_egraph
+    from .codec_algebra import ATOM_INT6, OrthoWrap
+    from .codec_registry import RAD_FWHT64_BASIS
+    from .fabric_flow_ir import Placement, TileTransferEdge
+    from .graph_lowering_dp import compile_to_solved_tile_graph
+    from .hardware_model import RTX_5090_NODE
+    from .numerics_ir import (
+        IRNode,
+        IRValue,
+        MG_BUF_WEIGHT,
+        MG_DTYPE_BF16,
+        MG_DTYPE_F32,
+        MG_EW_ADD,
+        MG_EW_SILU,
+        MG_OP_ALLREDUCE,
+        MG_OP_CONCAT,
+        MG_OP_CROSSING_SUM_NORM,
+        MG_OP_ELEMENTWISE,
+        MG_OP_GATE_UP_ACT,
+        MG_OP_LINEAR,
+        MG_OP_LINEAR_DW,
+        MG_OP_LINEAR_DX,
+        MG_OP_LINEAR_PUBLISH,
+        MG_OP_RMS_NORM,
+        MG_OP_RMS_NORM_BWD,
+        MG_OP_TRANSPOSE,
+        MeshIRGraph,
+    )
+    from .tile_graph_ad import differentiate_mesh_ir_graph
+
+    def _dot(a: Sequence[float], b: Sequence[float]) -> float:
+        return sum(x * y for x, y in zip(a, b))
+
+    def _silu(x: float) -> float:
+        s = 1.0 / (1.0 + math.exp(-x))
+        return x * s
+
+    def _silu_deriv(x: float) -> float:
+        s = 1.0 / (1.0 + math.exp(-x))
+        return s * (1.0 + x * (1.0 - s))
+
+    def _gelu(x: float) -> float:
+        return 0.5 * x * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+    def _gelu_deriv(x: float) -> float:
+        inv_s2 = 1.0 / math.sqrt(2.0)
+        cdf = 0.5 * (1.0 + math.erf(x * inv_s2))
+        pdf = math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+        return cdf + x * pdf
+
+    def _eval_graph(
+        graph: MeshIRGraph,
+        inputs: Mapping[str, list[float]],
+    ) -> dict[str, list[float]]:
+        env: dict[str, list[float]] = {k: list(v) for k, v in inputs.items()}
+        vals = graph.values
+
+        def _sh(nm: str) -> tuple[int, ...]:
+            return tuple(int(d) for d in vals[nm].shape)
+
+        for nd in graph.nodes:
+            k = int(nd.kind)
+            op_kind = str(nd.attrs.get("op_kind", "")).strip().lower()
+            inps = [nm for nm in nd.inputs if nm is not None]
+            outs = [nm for nm in nd.outputs if nm is not None]
+            if not outs:
+                continue
+
+            if "bias_add" in nd.attrs or op_kind == "bias_add":
+                x_v, b_v = env[inps[0]], env[inps[1]]
+                x_sh = _sh(inps[0])
+                cols = x_sh[-1]
+                rows = math.prod(x_sh[:-1]) if len(x_sh) >= 2 else 1
+                out_v = [0.0] * (rows * cols)
+                for r in range(rows):
+                    base = r * cols
+                    for c in range(cols):
+                        out_v[base + c] = x_v[base + c] + b_v[c]
+                env[outs[0]] = out_v
+            elif k == MG_OP_LINEAR:
+                x_v, w_v = env[inps[0]], env[inps[1]]
+                m_d, n_d, k_d = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
+                b_v_opt = env[inps[2]] if len(inps) >= 3 else None
+                out_v = [0.0] * (m_d * n_d)
+                for i in range(m_d):
+                    for j in range(n_d):
+                        acc = 0.0
+                        xb, wb = i * k_d, j * k_d
+                        for t in range(k_d):
+                            acc += x_v[xb + t] * w_v[wb + t]
+                        if b_v_opt is not None:
+                            acc += b_v_opt[j]
+                        out_v[i * n_d + j] = acc
+                env[outs[0]] = out_v
+            elif k == MG_OP_LINEAR_DX:
+                a_v, b_v = env[inps[0]], env[inps[1]]
+                m_o, n_o, k_r = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
+                out_v = [0.0] * (m_o * n_o)
+                for i in range(m_o):
+                    for j in range(n_o):
+                        acc = 0.0
+                        ab = i * k_r
+                        for t in range(k_r):
+                            acc += a_v[ab + t] * b_v[t * n_o + j]
+                        out_v[i * n_o + j] = acc
+                env[outs[0]] = out_v
+            elif k == MG_OP_LINEAR_DW:
+                a_v, b_v = env[inps[0]], env[inps[1]]
+                m_o, n_o, k_r = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
+                out_v = [0.0] * (m_o * n_o)
+                for i in range(m_o):
+                    for j in range(n_o):
+                        acc = 0.0
+                        for t in range(k_r):
+                            acc += a_v[t * m_o + i] * b_v[t * n_o + j]
+                        out_v[i * n_o + j] = acc
+                env[outs[0]] = out_v
+            elif k == MG_OP_GATE_UP_ACT:
+                x_v, wg_v, wu_v = env[inps[0]], env[inps[1]], env[inps[2]]
+                m_d, n_d, k_d, act_c = int(nd.u[0]), int(nd.u[1]), int(nd.u[2]), int(nd.u[3])
+                act_s = str(nd.attrs.get("act_kind", "silu" if act_c == 1 else "gelu")).lower()
+                act_fn = _gelu if act_s in ("gelu", "geglu") else _silu
+                out_v = [0.0] * (m_d * n_d)
+                for i in range(m_d):
+                    xb = i * k_d
+                    for j in range(n_d):
+                        wb = j * k_d
+                        gv = sum(x_v[xb + t] * wg_v[wb + t] for t in range(k_d))
+                        uv = sum(x_v[xb + t] * wu_v[wb + t] for t in range(k_d))
+                        out_v[i * n_d + j] = act_fn(gv) * uv
+                env[outs[0]] = out_v
+            elif k == MG_OP_RMS_NORM:
+                x_nm = nd.inputs[0]
+                assert x_nm is not None
+                w_nm = nd.inputs[2] if len(nd.inputs) >= 3 else (nd.inputs[1] if len(nd.inputs) == 2 else None)
+                x_v = env[x_nm]
+                rows, dim = int(nd.u[0]), int(nd.u[1])
+                eps = float(nd.f[0]) if nd.f and nd.f[0] != 0.0 else float(nd.attrs.get("eps", 1e-6))
+                w_v = env[w_nm] if w_nm is not None else [1.0] * dim
+                out_v = [0.0] * (rows * dim)
+                for r in range(rows):
+                    base = r * dim
+                    msq = sum(x_v[base + c] ** 2 for c in range(dim)) / float(dim)
+                    rstd = 1.0 / math.sqrt(msq + eps)
+                    for c in range(dim):
+                        out_v[base + c] = x_v[base + c] * rstd * w_v[c]
+                env[outs[0]] = out_v
+            elif k == MG_OP_RMS_NORM_BWD:
+                dy_v, x_v = env[inps[0]], env[inps[1]]
+                rows, dim = int(nd.u[0]), int(nd.u[1])
+                eps = float(nd.f[0]) if nd.f and nd.f[0] != 0.0 else float(nd.attrs.get("eps", 1e-6))
+                w_v = env[inps[2]] if len(inps) >= 3 else [1.0] * dim
+                dx_v = [0.0] * (rows * dim)
+                dw_v = [0.0] * dim
+                for r in range(rows):
+                    base = r * dim
+                    msq = sum(x_v[base + c] ** 2 for c in range(dim)) / float(dim)
+                    rstd = 1.0 / math.sqrt(msq + eps)
+                    dot_t = sum(dy_v[base + c] * w_v[c] * x_v[base + c] for c in range(dim)) / float(dim)
+                    rstd3 = rstd * rstd * rstd
+                    for c in range(dim):
+                        dx_v[base + c] = dy_v[base + c] * w_v[c] * rstd - x_v[base + c] * dot_t * rstd3
+                        dw_v[c] += dy_v[base + c] * x_v[base + c] * rstd
+                env[outs[0]] = dx_v
+                if len(outs) >= 2:
+                    env[outs[1]] = dw_v
+            elif k == MG_OP_TRANSPOSE:
+                x_v = env[inps[0]]
+                a_d, b_d = int(nd.u[0]), int(nd.u[1])
+                c_tail = max(1, int(nd.u[2])) if len(nd.u) > 2 else 1
+                out_v = [0.0] * (a_d * b_d * c_tail)
+                for i in range(a_d):
+                    for j in range(b_d):
+                        for t in range(c_tail):
+                            out_v[(j * a_d + i) * c_tail + t] = x_v[(i * b_d + j) * c_tail + t]
+                env[outs[0]] = out_v
+            elif k == MG_OP_CONCAT:
+                out_sh = _sh(outs[0])
+                cdim = int(nd.attrs.get("dim", len(out_sh) - 1))
+                if cdim < 0:
+                    cdim += len(out_sh)
+                outer = math.prod(out_sh[:cdim]) if cdim > 0 else 1
+                inner = math.prod(out_sh[cdim + 1 :]) if cdim + 1 < len(out_sh) else 1
+                out_v = []
+                for o_i in range(outer):
+                    for inp_nm in inps:
+                        sz_ax = _sh(inp_nm)[cdim]
+                        chunk = sz_ax * inner
+                        start = o_i * chunk
+                        out_v.extend(env[inp_nm][start : start + chunk])
+                env[outs[0]] = out_v
+            elif k == MG_OP_ELEMENTWISE:
+                if op_kind == "bias_bwd":
+                    dy_v = env[inps[0]]
+                    cols = int(nd.u[0])
+                    rows = int(nd.attrs.get("reduce_rows", nd.u[2] if len(nd.u) > 2 else len(dy_v) // max(1, cols)))
+                    db_v = [0.0] * cols
+                    for r in range(rows):
+                        base = r * cols
+                        for c in range(cols):
+                            db_v[c] += dy_v[base + c]
+                    env[outs[0]] = db_v
+                elif op_kind == "slice":
+                    dy_v = env[inps[0]]
+                    in_sh = _sh(inps[0])
+                    sdim = int(nd.attrs["slice_dim"])
+                    soff = int(nd.attrs["slice_offset"])
+                    ssz = int(nd.attrs["slice_size"])
+                    outer = math.prod(in_sh[:sdim]) if sdim > 0 else 1
+                    inner = math.prod(in_sh[sdim + 1 :]) if sdim + 1 < len(in_sh) else 1
+                    full_stride = in_sh[sdim] * inner
+                    out_v = []
+                    for o_i in range(outer):
+                        base = o_i * full_stride + soff * inner
+                        out_v.extend(dy_v[base : base + ssz * inner])
+                    env[outs[0]] = out_v
+                elif op_kind == "add" or (not op_kind and int(nd.u[1]) == MG_EW_ADD):
+                    env[outs[0]] = [a + b for a, b in zip(env[inps[0]], env[inps[1]])]
+                elif op_kind == "mul":
+                    env[outs[0]] = [a * b for a, b in zip(env[inps[0]], env[inps[1]])]
+                elif op_kind == "silu" or (not op_kind and int(nd.u[1]) == MG_EW_SILU):
+                    env[outs[0]] = [_silu(x) for x in env[inps[0]]]
+                elif op_kind == "silu_bwd":
+                    env[outs[0]] = [g * _silu_deriv(x) for g, x in zip(env[inps[0]], env[inps[1]])]
+                elif op_kind == "gelu":
+                    env[outs[0]] = [_gelu(x) for x in env[inps[0]]]
+                elif op_kind == "gelu_bwd":
+                    env[outs[0]] = [g * _gelu_deriv(x) for g, x in zip(env[inps[0]], env[inps[1]])]
+                elif op_kind == "scale":
+                    alpha = float(nd.f[0]) if nd.f else 1.0
+                    env[outs[0]] = [alpha * x for x in env[inps[0]]]
+                else:
+                    raise AssertionError(f"Unhandled elementwise op in oracle eval: {op_kind!r}")
+            else:
+                raise AssertionError(f"Unhandled IRNode kind={k} op_kind={op_kind!r} in oracle eval")
+        return env
+
+    def _eval_collective_ranks(
+        ck: str,
+        ranks: list[list[float]],
+        *,
+        src_rank: int = 0,
+        dst_rank: int = 1,
+    ) -> list[list[float]]:
+        ws = len(ranks)
+        if ck == "all_reduce":
+            n = len(ranks[0])
+            tot = [sum(ranks[r][i] for r in range(ws)) for i in range(n)]
+            return [list(tot) for _ in range(ws)]
+        if ck == "all_gather":
+            cat: list[float] = []
+            for r in range(ws):
+                cat.extend(ranks[r])
+            return [list(cat) for _ in range(ws)]
+        if ck == "reduce_scatter":
+            n = len(ranks[0])
+            shard = n // ws
+            tot = [sum(ranks[r][i] for r in range(ws)) for i in range(n)]
+            return [tot[r * shard : (r + 1) * shard] for r in range(ws)]
+        if ck == "all_to_all":
+            n = len(ranks[0])
+            chunk = n // ws
+            out_ranks: list[list[float]] = []
+            for r in range(ws):
+                vec: list[float] = []
+                for s in range(ws):
+                    vec.extend(ranks[s][r * chunk : (r + 1) * chunk])
+                out_ranks.append(vec)
+            return out_ranks
+        if ck == "p2p":
+            n = len(ranks[0])
+            out_ranks = [[0.0] * n for _ in range(ws)]
+            out_ranks[dst_rank] = list(ranks[src_rank])
+            return out_ranks
+        raise AssertionError(f"Unknown collective kind {ck!r}")
+
+    def _ranks_dot(a: list[list[float]], b: list[list[float]]) -> float:
+        return sum(_dot(ra, rb) for ra, rb in zip(a, b))
+
+    checks = 0
+    eps_fd = 1e-6
+
+    # (A) RMSNorm + 2xLinear + ResidualAdd joint forward+backward graph (dX, dW0, dW1, dWn)
+    m_a, k_a, h_a = 3, 6, 4
+    g_a_vals = {
+        "x": IRValue("x", (m_a, k_a), MG_DTYPE_F32, m_a * k_a * 4),
+        "wn": IRValue("wn", (k_a,), MG_DTYPE_F32, k_a * 4, buf_kind=MG_BUF_WEIGHT),
+        "w0": IRValue("w0", (h_a, k_a), MG_DTYPE_F32, h_a * k_a * 4, buf_kind=MG_BUF_WEIGHT),
+        "w1": IRValue("w1", (k_a, h_a), MG_DTYPE_F32, k_a * h_a * 4, buf_kind=MG_BUF_WEIGHT),
+        "xn": IRValue("xn", (m_a, k_a), MG_DTYPE_F32, m_a * k_a * 4),
+        "h0": IRValue("h0", (m_a, h_a), MG_DTYPE_F32, m_a * h_a * 4),
+        "h1": IRValue("h1", (m_a, k_a), MG_DTYPE_F32, m_a * k_a * 4),
+        "y": IRValue("y", (m_a, k_a), MG_DTYPE_F32, m_a * k_a * 4),
+    }
+    g_a_nodes = [
+        IRNode(MG_OP_RMS_NORM, MG_DTYPE_F32, ["x", None, "wn"], ["xn"], u=[m_a, k_a, 0, 0, 0, 0, 0, 0], f=[1e-5, 0.0, 0.0, 0.0]),
+        IRNode(MG_OP_LINEAR, MG_DTYPE_F32, ["xn", "w0"], ["h0"], u=[m_a, h_a, k_a, 0, 0, 0, 0, 0]),
+        IRNode(MG_OP_LINEAR, MG_DTYPE_F32, ["h0", "w1"], ["h1"], u=[m_a, k_a, h_a, 0, 0, 0, 0, 0]),
+        IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_F32, ["h1", "x"], ["y"], u=[m_a * k_a, MG_EW_ADD, 0, 0, 0, 0, 0, 0], attrs={"op_kind": "add"}),
+    ]
+    g_a = MeshIRGraph(nodes=g_a_nodes, values=g_a_vals)
+    res_a = differentiate_mesh_ir_graph(g_a, output_names=["y"])
+    for key in ("x", "wn", "w0", "w1"):
+        assert key in res_a.input_grads, f"Missing grad for {key}"
+    env_a_in = {
+        "x": _det_vec(m_a * k_a, 101),
+        "wn": _det_vec(k_a, 102, positive=True),
+        "w0": _det_vec(h_a * k_a, 103),
+        "w1": _det_vec(k_a * h_a, 104),
+        res_a.cotangent_inputs[0]: _det_vec(m_a * k_a, 105),
+    }
+    out_a = _eval_graph(res_a.fwd_bwd_graph, env_a_in)
+    dy_a = env_a_in[res_a.cotangent_inputs[0]]
+    for idx_k, key in enumerate(("x", "wn", "w0", "w1")):
+        v_dir = _det_vec(len(env_a_in[key]), 110 + idx_k)
+        p_in = {**env_a_in, key: [a + eps_fd * b for a, b in zip(env_a_in[key], v_dir)]}
+        m_in = {**env_a_in, key: [a - eps_fd * b for a, b in zip(env_a_in[key], v_dir)]}
+        yp = _eval_graph(g_a, p_in)["y"]
+        ym = _eval_graph(g_a, m_in)["y"]
+        fd_dir = _dot([(a - b) / (2.0 * eps_fd) for a, b in zip(yp, ym)], dy_a)
+        vjp_dir = _dot(out_a[res_a.input_grads[key]], v_dir)
+        assert abs(fd_dir - vjp_dir) / max(1.0, abs(fd_dir), abs(vjp_dir)) < 1e-6, (
+            f"tile_graph_ad RMSNorm+2xLinear+ResAdd FD mismatch for {key}: fd={fd_dir} vjp={vjp_dir}"
+        )
+        checks += 1
+
+    # (B) TransferNode adjoints via fabric_flow_ir.adjoint_tile_transfer_edge
+    had_expr = OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)
+    transfer_cases: tuple[tuple[str, str, tuple[int, int], tuple[int, int]], ...] = (
+        ("all_reduce", "all_reduce", (2, 8), (2, 8)),
+        ("all_gather", "reduce_scatter", (2, 8), (4, 8)),
+        ("reduce_scatter", "all_gather", (4, 8), (2, 8)),
+        ("all_to_all", "all_to_all", (4, 8), (4, 8)),
+        ("p2p", "p2p", (2, 8), (2, 8)),
+    )
+    for t_idx, (fwd_ck, exp_adj_ck, x_sh, y_sh) in enumerate(transfer_cases):
+        t_vals = {
+            "x": IRValue("x", x_sh, MG_DTYPE_BF16, math.prod(x_sh) * 2),
+            "y": IRValue("y", y_sh, MG_DTYPE_BF16, math.prod(y_sh) * 2),
+        }
+        t_node = IRNode(
+            MG_OP_ALLREDUCE,
+            MG_DTYPE_BF16,
+            ["x"],
+            ["y"],
+            u=[math.prod(x_sh), x_sh[0], x_sh[1], 0, 0, 0, 0, 0],
+            attrs={
+                "collective": True,
+                "collective_kind": fwd_ck,
+                "world_size": 2,
+                "wire_codec": "had6_pk",
+                "wire_codec_expr": had_expr,
+                "src_rank": 0,
+                "dst_rank": 1,
+                "egraph_wire_hadamard_legal": True,
+            },
+        )
+        t_res = differentiate_mesh_ir_graph(MeshIRGraph(nodes=[t_node], values=t_vals), output_names=["y"])
+        bwd_xfers = [nd for nd in t_res.fwd_bwd_graph.nodes if nd.attrs.get("ad_phase") == "bwd"]
+        assert len(bwd_xfers) == 1
+        bx = bwd_xfers[0]
+        assert bx.attrs.get("adjoint_of_transfer") is True
+        assert bx.attrs.get("collective") is True
+        assert bx.attrs.get("collective_kind") == exp_adj_ck
+        assert bx.attrs.get("wire_codec_expr") == had_expr
+        assert bx.attrs.get("egraph_wire_hadamard_legal") is True
+        adj_edge = bx.attrs.get("transfer_edge")
+        assert isinstance(adj_edge, TileTransferEdge)
+        assert adj_edge.src == Placement(0, 1) and adj_edge.dst == Placement(0, 0)
+        # First-class lowering & e-graph treatment for emitted backward TransferNode
+        canonicalize_graph_via_egraph(t_res.fwd_bwd_graph)
+        solved_t = compile_to_solved_tile_graph(t_res.fwd_bwd_graph, RTX_5090_NODE)
+        assert sum(1 for op in solved_t.ops if op.op_kind == "transfer") >= 2
+        # Executable Hilbert-space inner-product adjoint law across 2 ranks
+        x_ranks = [_det_vec(math.prod(x_sh), 200 + t_idx * 10 + r) for r in range(2)]
+        y_ranks = [_det_vec(math.prod(y_sh), 250 + t_idx * 10 + r) for r in range(2)]
+        tx = _eval_collective_ranks(fwd_ck, x_ranks, src_rank=0, dst_rank=1)
+        t_adj_y = _eval_collective_ranks(
+            exp_adj_ck,
+            y_ranks,
+            src_rank=int(bx.attrs["src_rank"]),
+            dst_rank=int(bx.attrs["dst_rank"]),
+        )
+        lhs_t = _ranks_dot(tx, y_ranks)
+        rhs_t = _ranks_dot(x_ranks, t_adj_y)
+        assert abs(lhs_t - rhs_t) < 1e-11, f"TransferNode adjoint IP failed for {fwd_ck}->{exp_adj_ck}: {lhs_t} vs {rhs_t}"
+        checks += 1
+
+    # Also verify MG_OP_LINEAR_PUBLISH and MG_OP_CROSSING_SUM_NORM compose compute VJP + TransferNode
+    lp_vals = {
+        "x": IRValue("x", (2, 8), MG_DTYPE_BF16, 32),
+        "w": IRValue("w", (8, 8), MG_DTYPE_BF16, 128, buf_kind=MG_BUF_WEIGHT),
+        "y": IRValue("y", (2, 8), MG_DTYPE_BF16, 32),
+    }
+    lp_node = IRNode(
+        MG_OP_LINEAR_PUBLISH,
+        MG_DTYPE_BF16,
+        ["x", "w"],
+        ["y"],
+        u=[2, 8, 8, 0, 0, 0, 0, 0],
+        attrs={"world_size": 2, "wire_codec": "had6_pk", "wire_codec_expr": had_expr},
+    )
+    lp_res = differentiate_mesh_ir_graph(MeshIRGraph(nodes=[lp_node], values=lp_vals), output_names=["y"])
+    lp_bwd = [nd for nd in lp_res.fwd_bwd_graph.nodes if nd.attrs.get("ad_phase") == "bwd"]
+    assert any(nd.attrs.get("adjoint_of_transfer") is True and nd.attrs.get("collective") is True for nd in lp_bwd)
+    assert any(int(nd.kind) == MG_OP_LINEAR_DX for nd in lp_bwd)
+    assert any(int(nd.kind) == MG_OP_LINEAR_DW for nd in lp_bwd)
+    csn_vals = {
+        "x": IRValue("x", (2, 8), MG_DTYPE_BF16, 32),
+        "w": IRValue("w", (8,), MG_DTYPE_BF16, 16, buf_kind=MG_BUF_WEIGHT),
+        "y": IRValue("y", (2, 8), MG_DTYPE_BF16, 32),
+    }
+    csn_node = IRNode(
+        MG_OP_CROSSING_SUM_NORM,
+        MG_DTYPE_BF16,
+        ["x", None, "w"],
+        ["y"],
+        u=[0, 2, 8, 0, 0, 0, 0, 0],
+        f=[1e-6, 0.0, 0.0, 0.0],
+        attrs={"world_size": 2, "wire_codec": "had6_pk", "wire_codec_expr": had_expr},
+    )
+    csn_res = differentiate_mesh_ir_graph(MeshIRGraph(nodes=[csn_node], values=csn_vals), output_names=["y"])
+    csn_bwd = [nd for nd in csn_res.fwd_bwd_graph.nodes if nd.attrs.get("ad_phase") == "bwd"]
+    assert any(int(nd.kind) == MG_OP_RMS_NORM_BWD for nd in csn_bwd)
+    assert any(nd.attrs.get("adjoint_of_transfer") is True and nd.attrs.get("collective") is True for nd in csn_bwd)
+    checks += 2
+
+    # (C) bias_add / transpose / concat / MG_OP_GATE_UP_ACT / double-backward VJPs
+    # C1. bias_add: Y[m, n] = X[m, n] + b[n]
+    ba_vals = {
+        "x": IRValue("x", (3, 5), MG_DTYPE_F32, 60),
+        "b": IRValue("b", (5,), MG_DTYPE_F32, 20, buf_kind=MG_BUF_WEIGHT),
+        "y": IRValue("y", (3, 5), MG_DTYPE_F32, 60),
+    }
+    ba_g = MeshIRGraph(
+        nodes=[IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_F32, ["x", "b"], ["y"], attrs={"op_kind": "bias_add", "bias_add": {"rows": 3, "cols": 5}})],
+        values=ba_vals,
+    )
+    ba_res = differentiate_mesh_ir_graph(ba_g, output_names=["y"])
+    ba_in = {"x": _det_vec(15, 301), "b": _det_vec(5, 302), ba_res.cotangent_inputs[0]: _det_vec(15, 303)}
+    ba_out = _eval_graph(ba_res.fwd_bwd_graph, ba_in)
+    ba_lhs = _dot(ba_out["y"], ba_in[ba_res.cotangent_inputs[0]])
+    ba_rhs = _dot(ba_in["x"], ba_out[ba_res.input_grads["x"]]) + _dot(ba_in["b"], ba_out[ba_res.input_grads["b"]])
+    assert abs(ba_lhs - ba_rhs) < 1e-11, f"bias_add adjoint IP failed: {ba_lhs} vs {ba_rhs}"
+    checks += 1
+
+    # C2. MG_OP_TRANSPOSE: Y = transpose(X) -> dX = transpose(dY)
+    tr_vals = {
+        "x": IRValue("x", (3, 5), MG_DTYPE_F32, 60),
+        "y": IRValue("y", (5, 3), MG_DTYPE_F32, 60),
+    }
+    tr_g = MeshIRGraph(
+        nodes=[IRNode(MG_OP_TRANSPOSE, MG_DTYPE_F32, ["x"], ["y"], u=[3, 5, 1, 4, 0, 0, 0, 0])],
+        values=tr_vals,
+    )
+    tr_res = differentiate_mesh_ir_graph(tr_g, output_names=["y"])
+    tr_in = {"x": _det_vec(15, 311), tr_res.cotangent_inputs[0]: _det_vec(15, 312)}
+    tr_out = _eval_graph(tr_res.fwd_bwd_graph, tr_in)
+    tr_lhs = _dot(tr_out["y"], tr_in[tr_res.cotangent_inputs[0]])
+    tr_rhs = _dot(tr_in["x"], tr_out[tr_res.input_grads["x"]])
+    assert abs(tr_lhs - tr_rhs) < 1e-11, f"transpose adjoint IP failed: {tr_lhs} vs {tr_rhs}"
+    checks += 1
+
+    # C3. MG_OP_CONCAT: Y = concat([x0, x1], dim=-1) -> split/slice cotangents
+    cat_vals = {
+        "x0": IRValue("x0", (3, 4), MG_DTYPE_F32, 48),
+        "x1": IRValue("x1", (3, 6), MG_DTYPE_F32, 72),
+        "y": IRValue("y", (3, 10), MG_DTYPE_F32, 120),
+    }
+    cat_g = MeshIRGraph(
+        nodes=[IRNode(MG_OP_CONCAT, MG_DTYPE_F32, ["x0", "x1"], ["y"], u=[3, 4, 6, 0, 0, 0, 0, 0], attrs={"dim": 1})],
+        values=cat_vals,
+    )
+    cat_res = differentiate_mesh_ir_graph(cat_g, output_names=["y"])
+    cat_in = {"x0": _det_vec(12, 321), "x1": _det_vec(18, 322), cat_res.cotangent_inputs[0]: _det_vec(30, 323)}
+    cat_out = _eval_graph(cat_res.fwd_bwd_graph, cat_in)
+    cat_lhs = _dot(cat_out["y"], cat_in[cat_res.cotangent_inputs[0]])
+    cat_rhs = _dot(cat_in["x0"], cat_out[cat_res.input_grads["x0"]]) + _dot(cat_in["x1"], cat_out[cat_res.input_grads["x1"]])
+    assert abs(cat_lhs - cat_rhs) < 1e-11, f"concat adjoint IP failed: {cat_lhs} vs {cat_rhs}"
+    checks += 1
+
+    # C4. MG_OP_GATE_UP_ACT (SwiGLU & GeGLU) FD VJP check
+    for act_code, act_name in ((1, "silu"), (0, "gelu")):
+        gu_vals = {
+            "x": IRValue("x", (3, 4), MG_DTYPE_F32, 48),
+            "wg": IRValue("wg", (5, 4), MG_DTYPE_F32, 80, buf_kind=MG_BUF_WEIGHT),
+            "wu": IRValue("wu", (5, 4), MG_DTYPE_F32, 80, buf_kind=MG_BUF_WEIGHT),
+            "y": IRValue("y", (3, 5), MG_DTYPE_F32, 60),
+        }
+        gu_g = MeshIRGraph(
+            nodes=[IRNode(MG_OP_GATE_UP_ACT, MG_DTYPE_F32, ["x", "wg", "wu"], ["y"], u=[3, 5, 4, act_code, 0, 0, 0, 0], attrs={"act_kind": act_name})],
+            values=gu_vals,
+        )
+        gu_res = differentiate_mesh_ir_graph(gu_g, output_names=["y"])
+        gu_in = {
+            "x": _det_vec(12, 331 + act_code),
+            "wg": _det_vec(20, 332 + act_code),
+            "wu": _det_vec(20, 333 + act_code),
+            gu_res.cotangent_inputs[0]: _det_vec(15, 334 + act_code),
+        }
+        gu_out = _eval_graph(gu_res.fwd_bwd_graph, gu_in)
+        dy_gu = gu_in[gu_res.cotangent_inputs[0]]
+        for p_idx, key in enumerate(("x", "wg", "wu")):
+            vd = _det_vec(len(gu_in[key]), 340 + act_code * 10 + p_idx)
+            yp = _eval_graph(gu_g, {**gu_in, key: [a + eps_fd * b for a, b in zip(gu_in[key], vd)]})["y"]
+            ym = _eval_graph(gu_g, {**gu_in, key: [a - eps_fd * b for a, b in zip(gu_in[key], vd)]})["y"]
+            fd_v = _dot([(a - b) / (2.0 * eps_fd) for a, b in zip(yp, ym)], dy_gu)
+            vjp_v = _dot(gu_out[gu_res.input_grads[key]], vd)
+            assert abs(fd_v - vjp_v) / max(1.0, abs(fd_v), abs(vjp_v)) < 1e-6, (
+                f"MG_OP_GATE_UP_ACT({act_name}) FD mismatch for {key}: fd={fd_v} vjp={vjp_v}"
+            )
+        checks += 1
+
+    # C5. Double-backward (2nd-order VJP) on MG_OP_LINEAR_DX and MG_OP_LINEAR_DW
+    dx2_vals = {
+        "dy": IRValue("dy", (3, 5), MG_DTYPE_F32, 60),
+        "w": IRValue("w", (5, 4), MG_DTYPE_F32, 80, buf_kind=MG_BUF_WEIGHT),
+        "dx": IRValue("dx", (3, 4), MG_DTYPE_F32, 48),
+    }
+    dx2_g = MeshIRGraph(
+        nodes=[IRNode(MG_OP_LINEAR_DX, MG_DTYPE_F32, ["dy", "w"], ["dx"], u=[3, 4, 5, 0, 0, 0, 0, 0])],
+        values=dx2_vals,
+    )
+    dx2_res = differentiate_mesh_ir_graph(dx2_g, output_names=["dx"])
+    dx2_in = {"dy": _det_vec(15, 361), "w": _det_vec(20, 362), dx2_res.cotangent_inputs[0]: _det_vec(12, 363)}
+    dx2_out = _eval_graph(dx2_res.fwd_bwd_graph, dx2_in)
+    dx2_lhs = _dot(dx2_out["dx"], dx2_in[dx2_res.cotangent_inputs[0]])
+    dx2_rhs_a = _dot(dx2_in["dy"], dx2_out[dx2_res.input_grads["dy"]])
+    dx2_rhs_b = _dot(dx2_in["w"], dx2_out[dx2_res.input_grads["w"]])
+    assert abs(dx2_lhs - dx2_rhs_a) < 1e-11 and abs(dx2_lhs - dx2_rhs_b) < 1e-11, (
+        f"LINEAR_DX 2nd-order bilinear adjoint failed: lhs={dx2_lhs} rhs_a={dx2_rhs_a} rhs_b={dx2_rhs_b}"
+    )
+
+    dw2_vals = {
+        "dy": IRValue("dy", (3, 5), MG_DTYPE_F32, 60),
+        "x": IRValue("x", (3, 4), MG_DTYPE_F32, 48),
+        "dw": IRValue("dw", (5, 4), MG_DTYPE_F32, 80),
+    }
+    dw2_g = MeshIRGraph(
+        nodes=[IRNode(MG_OP_LINEAR_DW, MG_DTYPE_F32, ["dy", "x"], ["dw"], u=[5, 4, 3, 0, 0, 0, 0, 0])],
+        values=dw2_vals,
+    )
+    dw2_res = differentiate_mesh_ir_graph(dw2_g, output_names=["dw"])
+    dw2_in = {"dy": _det_vec(15, 371), "x": _det_vec(12, 372), dw2_res.cotangent_inputs[0]: _det_vec(20, 373)}
+    dw2_out = _eval_graph(dw2_res.fwd_bwd_graph, dw2_in)
+    dw2_lhs = _dot(dw2_out["dw"], dw2_in[dw2_res.cotangent_inputs[0]])
+    dw2_rhs_a = _dot(dw2_in["dy"], dw2_out[dw2_res.input_grads["dy"]])
+    dw2_rhs_b = _dot(dw2_in["x"], dw2_out[dw2_res.input_grads["x"]])
+    assert abs(dw2_lhs - dw2_rhs_a) < 1e-11 and abs(dw2_lhs - dw2_rhs_b) < 1e-11, (
+        f"LINEAR_DW 2nd-order bilinear adjoint failed: lhs={dw2_lhs} rhs_a={dw2_rhs_a} rhs_b={dw2_rhs_b}"
+    )
+    checks += 2
+
+    # (D) Checkpoint rematerialization under tight memory_budget_bytes
+    rm_m, rm_d = 4, 8
+    rm_nb = rm_m * rm_d * 4
+    rm_vals = {
+        "x": IRValue("x", (rm_m, rm_d), MG_DTYPE_F32, rm_nb),
+        "wn": IRValue("wn", (rm_d,), MG_DTYPE_F32, rm_d * 4, buf_kind=MG_BUF_WEIGHT),
+        "w0": IRValue("w0", (rm_d, rm_d), MG_DTYPE_F32, rm_d * rm_d * 4, buf_kind=MG_BUF_WEIGHT),
+        "w1": IRValue("w1", (rm_d, rm_d), MG_DTYPE_F32, rm_d * rm_d * 4, buf_kind=MG_BUF_WEIGHT),
+        "h0": IRValue("h0", (rm_m, rm_d), MG_DTYPE_F32, rm_nb),
+        "h1": IRValue("h1", (rm_m, rm_d), MG_DTYPE_F32, rm_nb),
+        "h2": IRValue("h2", (rm_m, rm_d), MG_DTYPE_F32, rm_nb),
+        "h3": IRValue("h3", (rm_m, rm_d), MG_DTYPE_F32, rm_nb),
+        "y": IRValue("y", (rm_m, rm_d), MG_DTYPE_F32, rm_nb),
+    }
+    rm_nodes = [
+        IRNode(MG_OP_RMS_NORM, MG_DTYPE_F32, ["x", None, "wn"], ["h0"], u=[rm_m, rm_d, 0, 0, 0, 0, 0, 0], f=[1e-5, 0.0, 0.0, 0.0]),
+        IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_F32, ["h0"], ["h1"], u=[rm_m * rm_d, MG_EW_SILU, 0, 0, 0, 0, 0, 0], attrs={"op_kind": "silu"}),
+        IRNode(MG_OP_LINEAR, MG_DTYPE_F32, ["h1", "w0"], ["h2"], u=[rm_m, rm_d, rm_d, 0, 0, 0, 0, 0]),
+        IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_F32, ["h2"], ["h3"], u=[rm_m * rm_d, MG_EW_SILU, 0, 0, 0, 0, 0, 0], attrs={"op_kind": "silu"}),
+        IRNode(MG_OP_LINEAR, MG_DTYPE_F32, ["h3", "w1"], ["y"], u=[rm_m, rm_d, rm_d, 0, 0, 0, 0, 0]),
+    ]
+    rm_g = MeshIRGraph(nodes=rm_nodes, values=rm_vals)
+    res_base = differentiate_mesh_ir_graph(rm_g, output_names=["y"])
+    res_remat = differentiate_mesh_ir_graph(
+        rm_g,
+        output_names=["y"],
+        node_arch=RTX_5090_NODE,
+        memory_budget_bytes=256,
+    )
+    assert res_remat.remat_node_count >= 1 and len(res_remat.remat_values) >= 1, (
+        f"Expected WaveArenaIR checkpoint rematerialization under tight budget, got {res_remat.to_summary_dict()}"
+    )
+    remat_nodes = [nd for nd in res_remat.fwd_bwd_graph.nodes if nd.attrs.get("ad_phase") == "remat"]
+    assert len(remat_nodes) == res_remat.remat_node_count
+    rm_in = {
+        "x": _det_vec(rm_m * rm_d, 401),
+        "wn": _det_vec(rm_d, 402, positive=True),
+        "w0": _det_vec(rm_d * rm_d, 403),
+        "w1": _det_vec(rm_d * rm_d, 404),
+        res_base.cotangent_inputs[0]: _det_vec(rm_m * rm_d, 405),
+    }
+    base_out = _eval_graph(res_base.fwd_bwd_graph, rm_in)
+    remat_out = _eval_graph(res_remat.fwd_bwd_graph, rm_in)
+    for key in ("x", "wn", "w0", "w1"):
+        g_b = base_out[res_base.input_grads[key]]
+        g_r = remat_out[res_remat.input_grads[key]]
+        max_diff = max(abs(a - b) for a, b in zip(g_b, g_r))
+        assert max_diff < 1e-12, f"Rematerialized grad mismatch for {key}: max_diff={max_diff}"
+    solved_remat = compile_to_solved_tile_graph(res_remat.fwd_bwd_graph, RTX_5090_NODE)
+    assert len(solved_remat.ops) >= len(res_remat.fwd_bwd_graph.nodes)
+    checks += 2
+
+    return checks
+
+
 def check_adjoint_and_vjp_oracle() -> OracleSuiteResult:
     t0 = time.perf_counter()
     import torch
@@ -1122,12 +1732,19 @@ def check_adjoint_and_vjp_oracle() -> OracleSuiteResult:
         raise AssertionError(f"Unverified @register_vjp rules in adjoint_tape: {sorted(missing)}")
     checks += len(covered)
 
+    # 3. Pure-Python executable VJP laws for tile_graph_ad.differentiate_mesh_ir_graph
+    ad_graph_checks = _verify_tile_graph_ad_vjp_laws()
+    checks += ad_graph_checks
+
     return OracleSuiteResult(
         name="4_adjoint_and_vjp_laws",
         ok=True,
         checks=checks,
         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-        detail=f"{len(covered)}/{len(all_reg)} @register_vjp rules + 9 functor involutions verified",
+        detail=(
+            f"{len(covered)}/{len(all_reg)} @register_vjp rules + 9 functor involutions "
+            f"+ {ad_graph_checks} tile_graph_ad VJP/transfer/remat laws verified"
+        ),
     )
 
 

@@ -22,10 +22,30 @@ import math
 from typing import Any
 
 from .algebra import RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY
+from .codec_algebra import (
+    CodecExpr,
+    infer_wire_codec_expr,
+)
 from .codec_registry import DataDomain, StorageCodec
 from .contract_ir import MixedTensorDomain, TensorAtom, TensorContract
+from .fabric_flow_ir import (
+    Placement,
+    TileIndexMap,
+    TileIndexMapKind,
+    TileTransferEdge,
+    TileTransferGraph,
+    WIRE_CODEC_BF16,
+    WIRE_CODEC_HAD6_PK,
+    WIRE_CODEC_HAD8,
+    WIRE_CODEC_HAD8_GATHER,
+    WIRE_CODEC_RAW_U8,
+    WireCodecSpec,
+    adjoint_tile_transfer_edge,
+    adjoint_tile_transfer_graph,
+)
 from .graph_lowering_dp import compile_to_solved_tile_graph
 from .hardware_model import NodeArch
+from . import numerics_ir as _numerics_ir
 from .numerics_ir import (
     IRNode,
     IRValue,
@@ -51,10 +71,12 @@ from .numerics_ir import (
     MG_EW_TANH,
     MG_OP_ACT_WIRE_CODEC,
     MG_OP_ALLREDUCE,
+    MG_OP_CONCAT,
     MG_OP_CROSSING_SUM_NORM,
     MG_OP_ELEMENTWISE,
     MG_OP_EP_RDMA_COMBINE,
     MG_OP_EP_RDMA_DISPATCH,
+    MG_OP_GATE_UP_ACT,
     MG_OP_HEAD_NORM_ROPE,
     MG_OP_LINEAR,
     MG_OP_LINEAR_DW,
@@ -65,6 +87,7 @@ from .numerics_ir import (
     MG_OP_RMS_NORM,
     MG_OP_RMS_NORM_BWD,
     MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
+    MG_OP_TRANSPOSE,
     MG_OP_WCODEC_LINEAR,
     MG_OP_WCODEC_LINEAR_PUBLISH,
     MG_OP_WIRE_TO_WCODEC_ACT,
@@ -162,16 +185,28 @@ _TRANSFER_KIND_ALIASES: dict[str, str] = {
     "bcast": "broadcast",
     "p2p": "p2p",
     "send_recv": "p2p",
+    "recv_send": "p2p",
 }
 
-_COLLECTIVE_ADJOINT: dict[str, str] = {
-    "all_reduce": "all_reduce",
-    "all_gather": "reduce_scatter",
-    "reduce_scatter": "all_gather",
-    "all_to_all": "all_to_all",
-    "broadcast": "all_reduce",
-    "p2p": "p2p",
+_WIRE_CODEC_SPEC_BY_NAME: dict[str, WireCodecSpec] = {
+    "bf16": WIRE_CODEC_BF16,
+    "fp16": WIRE_CODEC_BF16,
+    "f16": WIRE_CODEC_BF16,
+    "had6_pk": WIRE_CODEC_HAD6_PK,
+    "had_int6_pk": WIRE_CODEC_HAD6_PK,
+    "had6": WIRE_CODEC_HAD6_PK,
+    "had8": WIRE_CODEC_HAD8,
+    "had_int8": WIRE_CODEC_HAD8,
+    "had8_gather": WIRE_CODEC_HAD8_GATHER,
+    "raw_u8": WIRE_CODEC_RAW_U8,
 }
+
+_PUBLISH_LINEAR_KINDS: frozenset[int] = frozenset(
+    {
+        MG_OP_LINEAR_PUBLISH,
+        MG_OP_WCODEC_LINEAR_PUBLISH,
+    }
+)
 
 _LINEAR_KINDS: frozenset[int] = frozenset(
     {
@@ -200,8 +235,42 @@ _TRANSFER_KINDS: frozenset[int] = frozenset(
 )
 
 _RECOMPUTABLE_FAMILIES: frozenset[str] = frozenset(
-    {"elementwise", "rope", "rms_norm", "repr_convert"}
+    {"elementwise", "bias_add", "transpose", "concat", "gated_act", "rope", "rms_norm", "repr_convert"}
 )
+
+
+def _bias_add_op_id() -> int:
+    raw = getattr(_numerics_ir, "MG_OP_BIAS_ADD", -1)
+    return int(raw) if isinstance(raw, int) else -1
+
+
+def _has_crossing_transfer(node: IRNode) -> bool:
+    """True iff ``MG_OP_CROSSING_SUM_NORM`` carries an inter-rank collective sum."""
+    if int(node.kind) != MG_OP_CROSSING_SUM_NORM:
+        return False
+    attrs = node.attrs
+    if node.crossing_spec is not None:
+        return True
+    if bool(attrs.get("transfer_edge") or attrs.get("collective") or attrs.get("collective_kind")):
+        return True
+    if "world_size" in attrs or "tp_size" in attrs:
+        return int(attrs.get("world_size", attrs.get("tp_size", 1)) or 1) > 1
+    return True
+
+
+def _has_publish_transfer(node: IRNode) -> bool:
+    """True iff a linear node performs an inter-rank publish collective after projection."""
+    attrs = node.attrs
+    is_pub = int(node.kind) in _PUBLISH_LINEAR_KINDS or bool(attrs.get("publish"))
+    if not is_pub:
+        return False
+    if node.crossing_spec is not None:
+        return True
+    if bool(attrs.get("transfer_edge") or attrs.get("collective") or attrs.get("collective_kind")):
+        return True
+    if "world_size" in attrs or "tp_size" in attrs:
+        return int(attrs.get("world_size", attrs.get("tp_size", 1)) or 1) > 1
+    return True
 
 
 def _mg_dtype_to_atom(mg_dtype: int) -> TensorAtom:
@@ -368,7 +437,26 @@ def _classify_node_family(node: IRNode) -> str:
     op_kind = str(attrs.get("op_kind", "")).strip().lower()
     tp = attrs.get("tile_program")
     tp_kind = str(tp.kind).strip().lower() if isinstance(tp, TileMonoidProgram) else ""
+    tp_meta = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) else {}
     kind = int(node.kind)
+
+    # Double-backward linear contractions (MG_OP_LINEAR_DX / MG_OP_LINEAR_DW)
+    if kind == MG_OP_LINEAR_DX or op_kind == "linear_dx":
+        return "linear_dx"
+    if kind == MG_OP_LINEAR_DW or op_kind == "linear_dw":
+        return "linear_dw"
+
+    # Fused dual-contraction gated MLP (MG_OP_GATE_UP_ACT)
+    if kind == MG_OP_GATE_UP_ACT or "dual_contract_act" in attrs or op_kind == "gate_up_act":
+        return "gate_up_act"
+
+    # Linear / LinearPublish / TensorContract (checked before transfer so publish composes both!)
+    if isinstance(attrs.get("contract"), TensorContract) or kind in _LINEAR_KINDS or op_kind in ("linear", "gemm", "wcodec_linear", "linear_publish"):
+        return "linear"
+
+    # CrossingSumNorm (composes RMSNorm + inter-rank transfer adjoint)
+    if kind == MG_OP_CROSSING_SUM_NORM:
+        return "rms_norm"
 
     # Collective / transfer
     if (
@@ -377,20 +465,30 @@ def _classify_node_family(node: IRNode) -> str:
         or op_kind in _TRANSFER_KIND_ALIASES
         or op_kind == "transfer"
         or tp_kind == "transfer"
-        or (
-            kind == MG_OP_CROSSING_SUM_NORM
-            and (
-                int(attrs.get("world_size", attrs.get("tp_size", 1)) or 1) > 1
-                or node.crossing_spec is not None
-            )
-        )
     ):
         return "transfer"
 
-    # Linear / TensorContract
-    if isinstance(attrs.get("contract"), TensorContract) or kind in _LINEAR_KINDS or op_kind in ("linear", "gemm", "wcodec_linear"):
-        if kind not in (MG_OP_LINEAR_DX, MG_OP_LINEAR_DW) and op_kind not in ("linear_dx", "linear_dw"):
-            return "linear"
+    # Bias add (MG_OP_BIAS_ADD / attrs['bias_add'] / op_kind == 'bias_add')
+    bias_op_id = _bias_add_op_id()
+    if (
+        (bias_op_id >= 0 and kind == bias_op_id)
+        or "bias_add" in attrs
+        or op_kind == "bias_add"
+        or (tp_kind == "pointwise" and str(tp_meta.get("op_kind", "")).strip().lower() == "bias_add")
+    ):
+        return "bias_add"
+
+    # Transpose (MG_OP_TRANSPOSE)
+    if kind == MG_OP_TRANSPOSE or op_kind == "transpose":
+        return "transpose"
+
+    # Concat (MG_OP_CONCAT)
+    if kind == MG_OP_CONCAT or op_kind == "concat":
+        return "concat"
+
+    # Standalone 2-input gated activations (swiglu / geglu)
+    if op_kind in ("swiglu", "geglu"):
+        return "gated_act"
 
     # C2 affine scan
     if (
@@ -415,7 +513,7 @@ def _classify_node_family(node: IRNode) -> str:
         return "repr_convert"
 
     # RMSNorm
-    if kind in (MG_OP_RMS_NORM, MG_OP_CROSSING_SUM_NORM) or op_kind == "rms_norm" or tp_kind == "rms_norm":
+    if kind == MG_OP_RMS_NORM or op_kind == "rms_norm" or tp_kind == "rms_norm":
         return "rms_norm"
 
     # Elementwise / pointwise
@@ -431,6 +529,7 @@ def _is_recomputable_pure_node(node: IRNode) -> bool:
         node.effects.mutates
         or node.effects.collective is not None
         or node.effects.fence_scope != "NONE"
+        or _has_crossing_transfer(node)
     ):
         return False
     return _classify_node_family(node) in _RECOMPUTABLE_FAMILIES
@@ -737,6 +836,8 @@ def _extract_affine_scan_params(
 def _extract_transfer_params(
     node: IRNode,
     values: Mapping[str, IRValue],
+    *,
+    default_ck: str = "",
 ) -> tuple[str, int, str, bool, int, int]:
     attrs = node.attrs
     tp = attrs.get("tile_program")
@@ -752,7 +853,15 @@ def _extract_transfer_params(
     ck = _TRANSFER_KIND_ALIASES.get(str(raw_ck or "").strip().lower(), "")
     if not ck:
         kind = int(node.kind)
-        if kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_ROUTER_SUBSPACE_ALLREDUCE):
+        if default_ck:
+            ck = _TRANSFER_KIND_ALIASES.get(default_ck.strip().lower(), default_ck)
+        elif kind in (
+            MG_OP_ALLREDUCE,
+            MG_OP_CROSSING_SUM_NORM,
+            MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
+            MG_OP_LINEAR_PUBLISH,
+            MG_OP_WCODEC_LINEAR_PUBLISH,
+        ):
             ck = "all_reduce"
         elif kind == MG_OP_EP_RDMA_DISPATCH:
             ck = "all_to_all"
@@ -763,7 +872,10 @@ def _extract_transfer_params(
 
     ws = max(1, int(attrs.get("world_size", attrs.get("tp_size", tp_meta.get("world_size", 2))) or 2))
     wc = str(attrs.get("wire_codec", tp_meta.get("wire_codec", "bf16"))).strip().lower() or "bf16"
-    is_lin = bool(tp_meta.get("is_linear_homomorphic", attrs.get("egraph_wire_hadamard_legal", True)))
+    monoid_kind = str(attrs.get("monoid_kind", attrs.get("monoid", "c0_add"))).strip().lower()
+    is_reduce = ck in ("all_reduce", "reduce_scatter")
+    monoid_lin = (monoid_kind in ("c0_add", "c0_sum", "sum", "add", "overwrite")) if is_reduce else True
+    is_lin = bool(tp_meta.get("is_linear_homomorphic", attrs.get("egraph_wire_hadamard_legal", monoid_lin))) and monoid_lin
 
     in0 = next((nm for nm in node.inputs if nm is not None), None)
     out0 = next((nm for nm in node.outputs if nm is not None), None)
@@ -772,6 +884,136 @@ def _extract_transfer_params(
     )
     _, rows, cols = _shape_rows_cols(sh, _node_u(node, 0, 1))
     return ck, ws, wc, is_lin, rows, cols
+
+
+def _derive_adjoint_transfer_edge(
+    fwd_node: IRNode,
+    ck: str,
+    ws: int,
+    wc: str,
+    is_lin: bool,
+    rows: int,
+    cols: int,
+) -> tuple[str, TileTransferEdge, CodecExpr, bool, TileTransferGraph | None]:
+    """Compose ``fabric_flow_ir.adjoint_tile_transfer_edge`` to derive the exact transfer adjoint.
+
+    Returns ``(adj_collective_kind, adj_edge, adj_wire_codec_expr, adj_hadamard_legal, adj_graph)``.
+    """
+    attrs = fwd_node.attrs
+    raw_wc_expr = attrs.get("wire_codec_expr")
+    explicit_edge = attrs.get("transfer_edge")
+
+    if isinstance(explicit_edge, TileTransferEdge):
+        fwd_edge = explicit_edge
+        base_expr: CodecExpr = (
+            raw_wc_expr
+            if isinstance(raw_wc_expr, CodecExpr)
+            else fwd_edge.wire_codec.to_codec_expr()
+        )
+    else:
+        if isinstance(raw_wc_expr, CodecExpr):
+            base_expr = raw_wc_expr
+            wire_spec = WireCodecSpec.from_codec_expr(raw_wc_expr, name=wc)
+        else:
+            wire_spec = _WIRE_CODEC_SPEC_BY_NAME.get(wc, WIRE_CODEC_BF16)
+            if wc not in _WIRE_CODEC_SPEC_BY_NAME:
+                inferred = infer_wire_codec_expr(wc, -1.0, "fwht64" if "had" in wc else "identity")
+                wire_spec = WireCodecSpec.from_codec_expr(inferred, name=wc)
+            base_expr = wire_spec.to_codec_expr()
+
+        if ck == "all_reduce":
+            src_imap = TileIndexMap(TileIndexMapKind.CONTIGUOUS)
+            dst_imap = TileIndexMap(TileIndexMapKind.CONTIGUOUS)
+            monoid_kind = str(attrs.get("monoid_kind", "c0_add")).strip().lower()
+        elif ck == "all_gather":
+            src_imap = TileIndexMap(TileIndexMapKind.CONTIGUOUS)
+            dst_imap = TileIndexMap(TileIndexMapKind.GATHER)
+            monoid_kind = "overwrite"
+        elif ck == "reduce_scatter":
+            src_imap = TileIndexMap(TileIndexMapKind.SCATTER)
+            dst_imap = TileIndexMap(TileIndexMapKind.CONTIGUOUS)
+            monoid_kind = str(attrs.get("monoid_kind", "c0_add")).strip().lower()
+        elif ck == "all_to_all":
+            src_imap = TileIndexMap(TileIndexMapKind.GATHER)
+            dst_imap = TileIndexMap(TileIndexMapKind.SCATTER)
+            monoid_kind = "overwrite"
+        else:  # broadcast or p2p
+            src_imap = TileIndexMap(TileIndexMapKind.CONTIGUOUS)
+            dst_imap = TileIndexMap(TileIndexMapKind.CONTIGUOUS)
+            monoid_kind = "overwrite"
+
+        is_had_wire = (
+            ("had" in wc)
+            or wire_spec.is_orthogonal
+            or bool(attrs.get("egraph_wire_hadamard_legal", False))
+        )
+        src_basis = str(attrs.get("src_basis", "had64" if (is_had_wire and is_lin) else "id"))
+        dst_basis = str(attrs.get("dst_basis", "had64" if (is_had_wire and is_lin) else "id"))
+        skip_enc = bool(attrs.get("skip_encode_fwht", src_basis == "had64" and wire_spec.is_orthogonal and is_lin))
+        skip_dec = bool(attrs.get("skip_decode_fwht", dst_basis == "had64" and wire_spec.is_orthogonal and is_lin))
+        src_rank = int(attrs.get("src_rank", 0))
+        dst_rank = int(attrs.get("dst_rank", 1 if ws > 1 else 0))
+        edge_id = str(attrs.get("node_id", f"xfer_{ck}"))
+
+        fwd_edge = TileTransferEdge(
+            edge_id=f"{edge_id}_edge",
+            src=Placement(0, src_rank),
+            dst=Placement(0, dst_rank),
+            num_rows=rows,
+            row_elems=cols,
+            wire_codec=wire_spec,
+            monoid_kind=monoid_kind,
+            src_index_map=src_imap,
+            dst_index_map=dst_imap,
+            src_basis=src_basis,
+            dst_basis=dst_basis,
+            skip_encode_fwht=skip_enc,
+            skip_decode_fwht=skip_dec,
+        )
+
+    adj_raw = adjoint_tile_transfer_edge(fwd_edge)
+    adj_edge: TileTransferEdge = adj_raw[0] if isinstance(adj_raw, tuple) else adj_raw
+
+    si = adj_edge.src_index_map.kind
+    di = adj_edge.dst_index_map.kind
+    if si == TileIndexMapKind.SCATTER and di == TileIndexMapKind.CONTIGUOUS:
+        adj_ck = "reduce_scatter"
+    elif si == TileIndexMapKind.CONTIGUOUS and di == TileIndexMapKind.GATHER:
+        adj_ck = "all_gather"
+    elif si == TileIndexMapKind.GATHER and di == TileIndexMapKind.SCATTER:
+        adj_ck = "all_to_all"
+    elif ck in ("all_reduce", "broadcast") or adj_edge.monoid_kind.lower() in (
+        "c0_add",
+        "c0_sum",
+        "sum",
+        "add",
+    ):
+        adj_ck = "all_reduce"
+    else:
+        adj_ck = "p2p"
+
+    adj_wc_expr = (
+        base_expr
+        if isinstance(raw_wc_expr, CodecExpr)
+        else adj_edge.wire_codec.to_codec_expr()
+    )
+    adj_had_legal = bool(
+        is_lin
+        and (
+            adj_edge.wire_codec.is_orthogonal
+            or adj_edge.src_basis == "had64"
+            or adj_edge.dst_basis == "had64"
+            or bool(attrs.get("egraph_wire_hadamard_legal", False))
+        )
+    )
+
+    raw_graph = attrs.get("transfer_graph")
+    adj_graph = (
+        adjoint_tile_transfer_graph(raw_graph)
+        if isinstance(raw_graph, TileTransferGraph)
+        else None
+    )
+    return adj_ck, adj_edge, adj_wc_expr, adj_had_legal, adj_graph
 
 
 def _extract_rms_norm_params(
@@ -904,6 +1146,20 @@ class _ReverseModeEmitter:
         fam = _classify_node_family(fwd_node)
         if fam == "linear":
             self._emit_linear_vjp(fwd_node)
+        elif fam == "linear_dx":
+            self._emit_linear_dx_vjp(fwd_node)
+        elif fam == "linear_dw":
+            self._emit_linear_dw_vjp(fwd_node)
+        elif fam == "gate_up_act":
+            self._emit_gate_up_act_vjp(fwd_node)
+        elif fam == "gated_act":
+            self._emit_gated_act_vjp(fwd_node)
+        elif fam == "bias_add":
+            self._emit_bias_add_vjp(fwd_node)
+        elif fam == "transpose":
+            self._emit_transpose_vjp(fwd_node)
+        elif fam == "concat":
+            self._emit_concat_vjp(fwd_node)
         elif fam == "elementwise":
             self._emit_elementwise_vjp(fwd_node)
         elif fam == "rope":
@@ -917,7 +1173,118 @@ class _ReverseModeEmitter:
         elif fam == "rms_norm":
             self._emit_rms_norm_vjp(fwd_node)
 
-    # ---- 1. Linear: Y = X @ W^T (M, N, K) ----
+    def _emit_contract_bwd_node(
+        self,
+        *,
+        kind: int,
+        op_kind: str,
+        lhs_nm: str,
+        rhs_nm: str,
+        out_base: str,
+        template_nm: str | None,
+        a_shape: tuple[int, int],
+        b_shape: tuple[int, int],
+        out_shape: tuple[int, int],
+        u_dims: tuple[int, int, int],
+        trans_a: bool,
+        trans_b: bool,
+        fallback_dtype: int,
+        stem: str,
+    ) -> str:
+        """Emit a lifted backward contraction (``MG_OP_LINEAR`` / ``LINEAR_DX`` / ``LINEAR_DW``)."""
+        out_nm = self.register_grad_value(
+            out_base,
+            template_nm,
+            fallback_shape=out_shape,
+            fallback_dtype=fallback_dtype,
+        )
+        lhs_val = self.values.get(lhs_nm)
+        in_dt = lhs_val.mg_dtype if lhs_val is not None else fallback_dtype
+        in_atom = _mg_dtype_to_atom(in_dt)
+        out_dt = self.values[out_nm].mg_dtype
+        out_atom = _mg_dtype_to_atom(out_dt)
+        k_reduce = max(1, int(u_dims[2]))
+        n_out = max(1, int(u_dims[1]))
+        ec = TensorContract.from_matmul(
+            a_shape,
+            b_shape,
+            trans_a=trans_a,
+            trans_b=trans_b,
+            a_domain=MixedTensorDomain.uniform(k_reduce, in_atom),
+            b_domain=MixedTensorDomain.uniform(k_reduce, in_atom),
+        )
+        ec = dc_replace(ec, trans_a=trans_a, trans_b=trans_b)
+        tp = lift_contract_to_tile_ir(
+            ec,
+            out_domain=MixedTensorDomain.uniform(n_out, out_atom),
+        )
+        nid = self.fresh_node_id(stem)
+        self.bwd_nodes.append(
+            IRNode(
+                kind=kind,
+                mg_dtype=out_dt,
+                inputs=[lhs_nm, rhs_nm],
+                outputs=[out_nm],
+                u=[int(u_dims[0]), int(u_dims[1]), int(u_dims[2]), 0, 0, 0, 0, 0],
+                attrs={
+                    "ad_phase": "bwd",
+                    "op_kind": op_kind,
+                    "node_id": nid,
+                    "contract": ec,
+                    "tile_program": tp,
+                },
+            )
+        )
+        return out_nm
+
+    def _emit_bias_reduce_bwd_node(
+        self,
+        *,
+        dy_nm: str,
+        b_nm: str,
+        rows: int,
+        cols: int,
+        fallback_dtype: int,
+    ) -> str:
+        """Emit row-sum bias gradient ``db = sum_rows(dY)``."""
+        db_nm = self.register_grad_value(
+            f"d_{b_nm}",
+            b_nm,
+            fallback_shape=(cols,),
+            fallback_dtype=fallback_dtype,
+        )
+        dy_val = self.values.get(dy_nm)
+        dy_atom = _mg_dtype_to_atom(dy_val.mg_dtype if dy_val is not None else fallback_dtype)
+        db_atom = _mg_dtype_to_atom(self.values[db_nm].mg_dtype)
+        db_tp = lift_pointwise_to_tile_ir(
+            cols,
+            "bias_bwd",
+            rows=1,
+            cols=cols,
+            in_atom=dy_atom,
+            out_atom=db_atom,
+        )
+        nid_db = self.fresh_node_id(f"bias_bwd_{b_nm}")
+        self.bwd_nodes.append(
+            IRNode(
+                kind=MG_OP_ELEMENTWISE,
+                mg_dtype=self.values[db_nm].mg_dtype,
+                inputs=[dy_nm],
+                outputs=[db_nm],
+                u=[cols, MG_EW_ADD, rows, 0, 0, 0, 0, 0],
+                attrs={
+                    "ad_phase": "bwd",
+                    "op_kind": "bias_bwd",
+                    "reduce_rows": rows,
+                    "cols": cols,
+                    "node_id": nid_db,
+                    "tile_program": db_tp,
+                },
+            )
+        )
+        return db_nm
+
+    # ---- 1. Linear & LinearPublish: Y = Publish?(X @ W^T + b?) (M, N, K) ----
     def _emit_linear_vjp(self, fwd_node: IRNode) -> None:
         out_nm = next((o for o in fwd_node.outputs if o is not None and o in self.cot), None)
         if out_nm is None:
@@ -951,124 +1318,628 @@ class _ReverseModeEmitter:
             k_dim = max(1, _node_u(fwd_node, 2) or (int(x_sh[-1]) if x_sh else (int(w_sh[1]) if len(w_sh) >= 2 else 1)))
 
         dy_dt = dy_val.mg_dtype if dy_val is not None else int(fwd_node.mg_dtype)
-        dy_atom = _mg_dtype_to_atom(dy_dt)
+
+        # Compose publish transfer adjoint BEFORE local dX / dW when op publishes across ranks
+        eff_dy_nm = dy_nm
+        if _has_publish_transfer(fwd_node):
+            eff_dy_nm = self._emit_transfer_bwd_node(
+                fwd_node=fwd_node,
+                in_grad_nm=dy_nm,
+                template_nm=out_nm,
+                out_base=f"d_{out_nm}_pub",
+                stem_suffix=f"publish_{out_nm}",
+                default_ck="all_reduce",
+                shape_override=(m_dim, n_dim),
+            )
 
         # dX = dY @ W  ->  (M, N) @ (N, K) = (M, K), trans_a=False, trans_b=False
         if x_nm is not None and x_nm in self.needs_grad and w_nm is not None:
-            dx_nm = self.register_grad_value(
-                f"d_{x_nm}",
-                x_nm,
-                fallback_shape=(m_dim, k_dim),
-                fallback_dtype=dy_dt,
-            )
-            dx_atom = _mg_dtype_to_atom(self.values[dx_nm].mg_dtype)
-            dx_ec = TensorContract.from_matmul(
-                (m_dim, n_dim),
-                (n_dim, k_dim),
+            dx_nm = self._emit_contract_bwd_node(
+                kind=MG_OP_LINEAR_DX,
+                op_kind="linear_dx",
+                lhs_nm=eff_dy_nm,
+                rhs_nm=w_nm,
+                out_base=f"d_{x_nm}",
+                template_nm=x_nm,
+                a_shape=(m_dim, n_dim),
+                b_shape=(n_dim, k_dim),
+                out_shape=(m_dim, k_dim),
+                u_dims=(m_dim, k_dim, n_dim),
                 trans_a=False,
                 trans_b=False,
-                a_domain=MixedTensorDomain.uniform(n_dim, dy_atom),
-                b_domain=MixedTensorDomain.uniform(n_dim, dy_atom),
-            )
-            dx_ec = dc_replace(dx_ec, trans_a=False, trans_b=False)
-            dx_tp = lift_contract_to_tile_ir(
-                dx_ec,
-                out_domain=MixedTensorDomain.uniform(k_dim, dx_atom),
-            )
-            nid_dx = self.fresh_node_id(f"linear_dx_{x_nm}")
-            self.bwd_nodes.append(
-                IRNode(
-                    kind=MG_OP_LINEAR_DX,
-                    mg_dtype=self.values[dx_nm].mg_dtype,
-                    inputs=[dy_nm, w_nm],
-                    outputs=[dx_nm],
-                    u=[m_dim, k_dim, n_dim, 0, 0, 0, 0, 0],
-                    attrs={
-                        "ad_phase": "bwd",
-                        "op_kind": "linear_dx",
-                        "node_id": nid_dx,
-                        "contract": dx_ec,
-                        "tile_program": dx_tp,
-                    },
-                )
+                fallback_dtype=dy_dt,
+                stem=f"linear_dx_{x_nm}",
             )
             self.accum_cot(x_nm, dx_nm)
 
         # dW = dY^T @ X  ->  (N, M) @ (M, K) = (N, K), trans_a=True, trans_b=False
         if w_nm is not None and w_nm in self.needs_grad and x_nm is not None:
-            dw_nm = self.register_grad_value(
-                f"d_{w_nm}",
-                w_nm,
-                fallback_shape=(n_dim, k_dim),
-                fallback_dtype=dy_dt,
-            )
-            dw_atom = _mg_dtype_to_atom(self.values[dw_nm].mg_dtype)
-            dw_ec = TensorContract.from_matmul(
-                (m_dim, n_dim),
-                (m_dim, k_dim),
+            dw_nm = self._emit_contract_bwd_node(
+                kind=MG_OP_LINEAR_DW,
+                op_kind="linear_dw",
+                lhs_nm=eff_dy_nm,
+                rhs_nm=x_nm,
+                out_base=f"d_{w_nm}",
+                template_nm=w_nm,
+                a_shape=(m_dim, n_dim),
+                b_shape=(m_dim, k_dim),
+                out_shape=(n_dim, k_dim),
+                u_dims=(n_dim, k_dim, m_dim),
                 trans_a=True,
                 trans_b=False,
-                a_domain=MixedTensorDomain.uniform(m_dim, dy_atom),
-                b_domain=MixedTensorDomain.uniform(m_dim, dy_atom),
-            )
-            dw_ec = dc_replace(dw_ec, trans_a=True, trans_b=False)
-            dw_tp = lift_contract_to_tile_ir(
-                dw_ec,
-                out_domain=MixedTensorDomain.uniform(k_dim, dw_atom),
-            )
-            nid_dw = self.fresh_node_id(f"linear_dw_{w_nm}")
-            self.bwd_nodes.append(
-                IRNode(
-                    kind=MG_OP_LINEAR_DW,
-                    mg_dtype=self.values[dw_nm].mg_dtype,
-                    inputs=[dy_nm, x_nm],
-                    outputs=[dw_nm],
-                    u=[n_dim, k_dim, m_dim, 0, 0, 0, 0, 0],
-                    attrs={
-                        "ad_phase": "bwd",
-                        "op_kind": "linear_dw",
-                        "node_id": nid_dw,
-                        "contract": dw_ec,
-                        "tile_program": dw_tp,
-                    },
-                )
+                fallback_dtype=dy_dt,
+                stem=f"linear_dw_{w_nm}",
             )
             self.accum_cot(w_nm, dw_nm)
 
         # Optional bias gradient db = sum_m(dY)
         if b_nm is not None and b_nm in self.needs_grad:
-            db_nm = self.register_grad_value(
-                f"d_{b_nm}",
-                b_nm,
-                fallback_shape=(n_dim,),
+            db_nm = self._emit_bias_reduce_bwd_node(
+                dy_nm=eff_dy_nm,
+                b_nm=b_nm,
+                rows=m_dim,
+                cols=n_dim,
                 fallback_dtype=dy_dt,
             )
-            db_atom = _mg_dtype_to_atom(self.values[db_nm].mg_dtype)
-            db_tp = lift_pointwise_to_tile_ir(
-                n_dim,
-                "bias_bwd",
-                rows=1,
-                cols=n_dim,
-                in_atom=dy_atom,
-                out_atom=db_atom,
+            self.accum_cot(b_nm, db_nm)
+
+    # ---- 1b. Double-Backward (2nd-Order VJP) for MG_OP_LINEAR_DX: Z = A @ B ----
+    def _emit_linear_dx_vjp(self, fwd_node: IRNode) -> None:
+        out_nm = next((o for o in fwd_node.outputs if o is not None and o in self.cot), None)
+        if out_nm is None:
+            return
+        dz_nm = self.cot[out_nm]
+        a_nm = fwd_node.inputs[0] if len(fwd_node.inputs) > 0 else None
+        b_nm = fwd_node.inputs[1] if len(fwd_node.inputs) > 1 else None
+        if a_nm is None or b_nm is None:
+            return
+
+        a_val = self.values.get(a_nm)
+        b_val = self.values.get(b_nm)
+        z_val = self.values.get(out_nm)
+        dz_val = self.values.get(dz_nm)
+        a_sh = a_val.shape if a_val is not None else ()
+        b_sh = b_val.shape if b_val is not None else ()
+        z_sh = z_val.shape if z_val is not None else ()
+
+        # Z:(M_o, N_o) = A:(M_o, K_r) @ B:(K_r, N_o), u = [M_o, N_o, K_r]
+        m_o = max(1, _node_u(fwd_node, 0) or (int(math.prod(a_sh[:-1])) if len(a_sh) >= 2 else 1))
+        n_o = max(1, _node_u(fwd_node, 1) or (int(b_sh[-1]) if len(b_sh) >= 2 else (int(z_sh[-1]) if z_sh else 1)))
+        k_r = max(1, _node_u(fwd_node, 2) or (int(a_sh[-1]) if a_sh else (int(b_sh[0]) if len(b_sh) >= 2 else 1)))
+        dz_dt = dz_val.mg_dtype if dz_val is not None else int(fwd_node.mg_dtype)
+
+        # dA = dZ @ B^T  ->  (M_o, N_o) @ (K_r, N_o)^T = (M_o, K_r) via MG_OP_LINEAR
+        if a_nm in self.needs_grad:
+            da_nm = self._emit_contract_bwd_node(
+                kind=MG_OP_LINEAR,
+                op_kind="linear",
+                lhs_nm=dz_nm,
+                rhs_nm=b_nm,
+                out_base=f"d_{a_nm}",
+                template_nm=a_nm,
+                a_shape=(m_o, n_o),
+                b_shape=(k_r, n_o),
+                out_shape=(m_o, k_r),
+                u_dims=(m_o, k_r, n_o),
+                trans_a=False,
+                trans_b=True,
+                fallback_dtype=dz_dt,
+                stem=f"linear_dx_da_{a_nm}",
             )
-            nid_db = self.fresh_node_id(f"bias_bwd_{b_nm}")
-            self.bwd_nodes.append(
-                IRNode(
-                    kind=MG_OP_ELEMENTWISE,
-                    mg_dtype=self.values[db_nm].mg_dtype,
-                    inputs=[dy_nm],
-                    outputs=[db_nm],
-                    u=[n_dim, MG_EW_ADD, m_dim, 0, 0, 0, 0, 0],
-                    attrs={
-                        "ad_phase": "bwd",
-                        "op_kind": "bias_bwd",
-                        "node_id": nid_db,
-                        "tile_program": db_tp,
-                    },
-                )
+            self.accum_cot(a_nm, da_nm)
+
+        # dB = A^T @ dZ  ->  (M_o, K_r)^T @ (M_o, N_o) = (K_r, N_o) via MG_OP_LINEAR_DW
+        if b_nm in self.needs_grad:
+            db_nm = self._emit_contract_bwd_node(
+                kind=MG_OP_LINEAR_DW,
+                op_kind="linear_dw",
+                lhs_nm=a_nm,
+                rhs_nm=dz_nm,
+                out_base=f"d_{b_nm}",
+                template_nm=b_nm,
+                a_shape=(m_o, k_r),
+                b_shape=(m_o, n_o),
+                out_shape=(k_r, n_o),
+                u_dims=(k_r, n_o, m_o),
+                trans_a=True,
+                trans_b=False,
+                fallback_dtype=dz_dt,
+                stem=f"linear_dx_db_{b_nm}",
             )
             self.accum_cot(b_nm, db_nm)
+
+    # ---- 1c. Double-Backward (2nd-Order VJP) for MG_OP_LINEAR_DW: Z = A^T @ B ----
+    def _emit_linear_dw_vjp(self, fwd_node: IRNode) -> None:
+        out_nm = next((o for o in fwd_node.outputs if o is not None and o in self.cot), None)
+        if out_nm is None:
+            return
+        dz_nm = self.cot[out_nm]
+        a_nm = fwd_node.inputs[0] if len(fwd_node.inputs) > 0 else None
+        b_nm = fwd_node.inputs[1] if len(fwd_node.inputs) > 1 else None
+        if a_nm is None or b_nm is None:
+            return
+
+        a_val = self.values.get(a_nm)
+        b_val = self.values.get(b_nm)
+        z_val = self.values.get(out_nm)
+        dz_val = self.values.get(dz_nm)
+        a_sh = a_val.shape if a_val is not None else ()
+        b_sh = b_val.shape if b_val is not None else ()
+        z_sh = z_val.shape if z_val is not None else ()
+
+        # Z:(M_o, N_o) = A:(K_r, M_o)^T @ B:(K_r, N_o), u = [M_o, N_o, K_r]
+        m_o = max(1, _node_u(fwd_node, 0) or (int(a_sh[-1]) if len(a_sh) >= 2 else (int(z_sh[0]) if z_sh else 1)))
+        n_o = max(1, _node_u(fwd_node, 1) or (int(b_sh[-1]) if len(b_sh) >= 2 else (int(z_sh[-1]) if z_sh else 1)))
+        k_r = max(1, _node_u(fwd_node, 2) or (int(math.prod(a_sh[:-1])) if len(a_sh) >= 2 else 1))
+        dz_dt = dz_val.mg_dtype if dz_val is not None else int(fwd_node.mg_dtype)
+
+        # dA = B @ dZ^T  ->  (K_r, N_o) @ (M_o, N_o)^T = (K_r, M_o) via MG_OP_LINEAR
+        if a_nm in self.needs_grad:
+            da_nm = self._emit_contract_bwd_node(
+                kind=MG_OP_LINEAR,
+                op_kind="linear",
+                lhs_nm=b_nm,
+                rhs_nm=dz_nm,
+                out_base=f"d_{a_nm}",
+                template_nm=a_nm,
+                a_shape=(k_r, n_o),
+                b_shape=(m_o, n_o),
+                out_shape=(k_r, m_o),
+                u_dims=(k_r, m_o, n_o),
+                trans_a=False,
+                trans_b=True,
+                fallback_dtype=dz_dt,
+                stem=f"linear_dw_da_{a_nm}",
+            )
+            self.accum_cot(a_nm, da_nm)
+
+        # dB = A @ dZ  ->  (K_r, M_o) @ (M_o, N_o) = (K_r, N_o) via MG_OP_LINEAR_DX
+        if b_nm in self.needs_grad:
+            db_nm = self._emit_contract_bwd_node(
+                kind=MG_OP_LINEAR_DX,
+                op_kind="linear_dx",
+                lhs_nm=a_nm,
+                rhs_nm=dz_nm,
+                out_base=f"d_{b_nm}",
+                template_nm=b_nm,
+                a_shape=(k_r, m_o),
+                b_shape=(m_o, n_o),
+                out_shape=(k_r, n_o),
+                u_dims=(k_r, n_o, m_o),
+                trans_a=False,
+                trans_b=False,
+                fallback_dtype=dz_dt,
+                stem=f"linear_dw_db_{b_nm}",
+            )
+            self.accum_cot(b_nm, db_nm)
+
+    # ---- 1d. Fused MG_OP_GATE_UP_ACT (SwiGLU / GeGLU) & Standalone Gated Activations ----
+    def _emit_gated_act_pair_bwd(
+        self,
+        *,
+        dy_nm: str,
+        gate_nm: str,
+        up_nm: str,
+        act_name: str,
+        need_gate: bool,
+        need_up: bool,
+    ) -> tuple[str | None, str | None]:
+        """Decompose VJP of ``Y = act(G) * U`` into lifted pointwise ops ``(dG, dU)``."""
+        is_gelu = act_name in ("gelu", "geglu")
+        unary_name = "gelu" if is_gelu else "silu"
+        unary_ew = MG_EW_GELU if is_gelu else MG_EW_SILU
+
+        du_nm: str | None = None
+        if need_up:
+            act_g_nm = self._emit_pointwise_bwd_node(
+                inputs=[gate_nm],
+                out_base=f"{gate_nm}_{unary_name}",
+                template_nm=gate_nm,
+                ew_sub=unary_ew,
+                op_name=unary_name,
+            )
+            du_nm = self._emit_pointwise_bwd_node(
+                inputs=[dy_nm, act_g_nm],
+                out_base=f"d_{up_nm}_glu",
+                template_nm=up_nm,
+                ew_sub=MG_EW_MUL,
+                op_name="mul",
+            )
+
+        dg_nm: str | None = None
+        if need_gate:
+            d_act_g_nm = self._emit_pointwise_bwd_node(
+                inputs=[dy_nm, up_nm],
+                out_base=f"d_{gate_nm}_act",
+                template_nm=gate_nm,
+                ew_sub=MG_EW_MUL,
+                op_name="mul",
+            )
+            dg_nm = self._emit_pointwise_bwd_node(
+                inputs=[d_act_g_nm, gate_nm],
+                out_base=f"d_{gate_nm}_{unary_name}",
+                template_nm=gate_nm,
+                ew_sub=MG_EW_MUL,
+                op_name=f"{unary_name}_bwd",
+                extra_attrs={"bwd_of": unary_name},
+            )
+        return dg_nm, du_nm
+
+    def _emit_gated_act_vjp(self, fwd_node: IRNode) -> None:
+        out_nm = next((o for o in fwd_node.outputs if o is not None and o in self.cot), None)
+        if out_nm is None:
+            return
+        dy_nm = self.cot[out_nm]
+        inps = [x for x in fwd_node.inputs if x is not None]
+        if len(inps) < 2:
+            return
+        gate_nm, up_nm = inps[0], inps[1]
+        need_g = gate_nm in self.needs_grad
+        need_u = up_nm in self.needs_grad
+        if not need_g and not need_u:
+            return
+        act_raw = str(fwd_node.attrs.get("act_kind", fwd_node.attrs.get("op_kind", "swiglu"))).strip().lower()
+        dg_nm, du_nm = self._emit_gated_act_pair_bwd(
+            dy_nm=dy_nm,
+            gate_nm=gate_nm,
+            up_nm=up_nm,
+            act_name=act_raw,
+            need_gate=need_g,
+            need_up=need_u,
+        )
+        if dg_nm is not None:
+            self.accum_cot(gate_nm, dg_nm)
+        if du_nm is not None:
+            self.accum_cot(up_nm, du_nm)
+
+    def _emit_gate_up_act_vjp(self, fwd_node: IRNode) -> None:
+        """Exact VJP for fused ``MG_OP_GATE_UP_ACT``: ``Y = act(X @ W_g^T) * (X @ W_u^T)``."""
+        out_nm = next((o for o in fwd_node.outputs if o is not None and o in self.cot), None)
+        if out_nm is None:
+            return
+        dy_nm = self.cot[out_nm]
+        x_nm = fwd_node.inputs[0] if len(fwd_node.inputs) > 0 else None
+        wg_nm = fwd_node.inputs[1] if len(fwd_node.inputs) > 1 else None
+        wu_nm = fwd_node.inputs[2] if len(fwd_node.inputs) > 2 else None
+        if x_nm is None or wg_nm is None or wu_nm is None:
+            return
+
+        need_x = x_nm in self.needs_grad
+        need_wg = wg_nm in self.needs_grad
+        need_wu = wu_nm in self.needs_grad
+        if not (need_x or need_wg or need_wu):
+            return
+
+        x_val = self.values.get(x_nm)
+        wg_val = self.values.get(wg_nm)
+        y_val = self.values.get(out_nm)
+        dy_val = self.values.get(dy_nm)
+        x_sh = x_val.shape if x_val is not None else ()
+        wg_sh = wg_val.shape if wg_val is not None else ()
+        y_sh = y_val.shape if y_val is not None else ()
+
+        m_dim = max(1, _node_u(fwd_node, 0) or (int(math.prod(x_sh[:-1])) if len(x_sh) >= 2 else 1))
+        n_dim = max(1, _node_u(fwd_node, 1) or (int(wg_sh[0]) if len(wg_sh) >= 2 else (int(y_sh[-1]) if y_sh else 1)))
+        k_dim = max(1, _node_u(fwd_node, 2) or (int(x_sh[-1]) if x_sh else (int(wg_sh[1]) if len(wg_sh) >= 2 else 1)))
+        act_code = _node_u(fwd_node, 3, 1)
+        act_raw = str(fwd_node.attrs.get("act_kind", "silu" if act_code == 1 else "gelu")).strip().lower()
+        dy_dt = dy_val.mg_dtype if dy_val is not None else int(fwd_node.mg_dtype)
+
+        # Recompute G = X @ W_g^T and U = X @ W_u^T in bwd so the fused op is self-contained
+        gate_nm = self._emit_contract_bwd_node(
+            kind=MG_OP_LINEAR,
+            op_kind="linear",
+            lhs_nm=x_nm,
+            rhs_nm=wg_nm,
+            out_base=f"{out_nm}_gate_recomp",
+            template_nm=out_nm,
+            a_shape=(m_dim, k_dim),
+            b_shape=(n_dim, k_dim),
+            out_shape=(m_dim, n_dim),
+            u_dims=(m_dim, n_dim, k_dim),
+            trans_a=False,
+            trans_b=True,
+            fallback_dtype=dy_dt,
+            stem=f"gate_recomp_{out_nm}",
+        )
+        up_nm = self._emit_contract_bwd_node(
+            kind=MG_OP_LINEAR,
+            op_kind="linear",
+            lhs_nm=x_nm,
+            rhs_nm=wu_nm,
+            out_base=f"{out_nm}_up_recomp",
+            template_nm=out_nm,
+            a_shape=(m_dim, k_dim),
+            b_shape=(n_dim, k_dim),
+            out_shape=(m_dim, n_dim),
+            u_dims=(m_dim, n_dim, k_dim),
+            trans_a=False,
+            trans_b=True,
+            fallback_dtype=dy_dt,
+            stem=f"up_recomp_{out_nm}",
+        )
+
+        need_dg = need_x or need_wg
+        need_du = need_x or need_wu
+        dg_nm, du_nm = self._emit_gated_act_pair_bwd(
+            dy_nm=dy_nm,
+            gate_nm=gate_nm,
+            up_nm=up_nm,
+            act_name=act_raw,
+            need_gate=need_dg,
+            need_up=need_du,
+        )
+
+        if dg_nm is not None:
+            if need_x:
+                dxg_nm = self._emit_contract_bwd_node(
+                    kind=MG_OP_LINEAR_DX,
+                    op_kind="linear_dx",
+                    lhs_nm=dg_nm,
+                    rhs_nm=wg_nm,
+                    out_base=f"d_{x_nm}_gate",
+                    template_nm=x_nm,
+                    a_shape=(m_dim, n_dim),
+                    b_shape=(n_dim, k_dim),
+                    out_shape=(m_dim, k_dim),
+                    u_dims=(m_dim, k_dim, n_dim),
+                    trans_a=False,
+                    trans_b=False,
+                    fallback_dtype=dy_dt,
+                    stem=f"gate_dx_{x_nm}",
+                )
+                self.accum_cot(x_nm, dxg_nm)
+            if need_wg:
+                dwg_nm = self._emit_contract_bwd_node(
+                    kind=MG_OP_LINEAR_DW,
+                    op_kind="linear_dw",
+                    lhs_nm=dg_nm,
+                    rhs_nm=x_nm,
+                    out_base=f"d_{wg_nm}",
+                    template_nm=wg_nm,
+                    a_shape=(m_dim, n_dim),
+                    b_shape=(m_dim, k_dim),
+                    out_shape=(n_dim, k_dim),
+                    u_dims=(n_dim, k_dim, m_dim),
+                    trans_a=True,
+                    trans_b=False,
+                    fallback_dtype=dy_dt,
+                    stem=f"gate_dw_{wg_nm}",
+                )
+                self.accum_cot(wg_nm, dwg_nm)
+
+        if du_nm is not None:
+            if need_x:
+                dxu_nm = self._emit_contract_bwd_node(
+                    kind=MG_OP_LINEAR_DX,
+                    op_kind="linear_dx",
+                    lhs_nm=du_nm,
+                    rhs_nm=wu_nm,
+                    out_base=f"d_{x_nm}_up",
+                    template_nm=x_nm,
+                    a_shape=(m_dim, n_dim),
+                    b_shape=(n_dim, k_dim),
+                    out_shape=(m_dim, k_dim),
+                    u_dims=(m_dim, k_dim, n_dim),
+                    trans_a=False,
+                    trans_b=False,
+                    fallback_dtype=dy_dt,
+                    stem=f"up_dx_{x_nm}",
+                )
+                self.accum_cot(x_nm, dxu_nm)
+            if need_wu:
+                dwu_nm = self._emit_contract_bwd_node(
+                    kind=MG_OP_LINEAR_DW,
+                    op_kind="linear_dw",
+                    lhs_nm=du_nm,
+                    rhs_nm=x_nm,
+                    out_base=f"d_{wu_nm}",
+                    template_nm=wu_nm,
+                    a_shape=(m_dim, n_dim),
+                    b_shape=(m_dim, k_dim),
+                    out_shape=(n_dim, k_dim),
+                    u_dims=(n_dim, k_dim, m_dim),
+                    trans_a=True,
+                    trans_b=False,
+                    fallback_dtype=dy_dt,
+                    stem=f"up_dw_{wu_nm}",
+                )
+                self.accum_cot(wu_nm, dwu_nm)
+
+    # ---- 1e. Bias Add: Y[m, n] = X[m, n] + b[n] ----
+    def _emit_bias_add_vjp(self, fwd_node: IRNode) -> None:
+        out_nm = next((o for o in fwd_node.outputs if o is not None and o in self.cot), None)
+        if out_nm is None:
+            return
+        dy_nm = self.cot[out_nm]
+        inps = [x for x in fwd_node.inputs if x is not None]
+        if not inps:
+            return
+        x_nm = inps[0]
+        b_nm = inps[1] if len(inps) > 1 else None
+
+        if x_nm in self.needs_grad:
+            self.accum_cot(x_nm, dy_nm)
+
+        if b_nm is not None and b_nm in self.needs_grad:
+            ba = fwd_node.attrs.get("bias_add")
+            dy_val = self.values.get(dy_nm)
+            y_val = self.values.get(out_nm)
+            ref_sh = (dy_val.shape if dy_val is not None else ()) or (y_val.shape if y_val is not None else ())
+            _, sh_rows, sh_cols = _shape_rows_cols(ref_sh, 1)
+            if isinstance(ba, Mapping):
+                rows = max(1, int(ba.get("rows", sh_rows) or sh_rows))
+                cols = max(1, int(ba.get("cols", sh_cols) or sh_cols))
+            else:
+                rows = max(1, _node_u(fwd_node, 0) or sh_rows)
+                cols = max(1, _node_u(fwd_node, 1) or sh_cols)
+            dy_dt = dy_val.mg_dtype if dy_val is not None else int(fwd_node.mg_dtype)
+            db_nm = self._emit_bias_reduce_bwd_node(
+                dy_nm=dy_nm,
+                b_nm=b_nm,
+                rows=rows,
+                cols=cols,
+                fallback_dtype=dy_dt,
+            )
+            self.accum_cot(b_nm, db_nm)
+
+    # ---- 1f. Transpose: Y = transpose(X) -> dX = transpose(dY) ----
+    def _emit_transpose_vjp(self, fwd_node: IRNode) -> None:
+        out_nm = next((o for o in fwd_node.outputs if o is not None and o in self.cot), None)
+        if out_nm is None:
+            return
+        dy_nm = self.cot[out_nm]
+        x_nm = next((nm for nm in fwd_node.inputs if nm is not None), None)
+        if x_nm is None or x_nm not in self.needs_grad:
+            return
+
+        x_val = self.values.get(x_nm)
+        dy_val = self.values.get(dy_nm)
+        x_sh = x_val.shape if x_val is not None else ()
+        dy_sh = dy_val.shape if dy_val is not None else ()
+        dx_nm = self.register_grad_value(
+            f"d_{x_nm}",
+            x_nm,
+            fallback_shape=tuple(reversed(dy_sh)) if len(dy_sh) == 2 else x_sh,
+            fallback_dtype=dy_val.mg_dtype if dy_val is not None else int(fwd_node.mg_dtype),
+        )
+        dx_val = self.values[dx_nm]
+        a_dim = _node_u(fwd_node, 0) or (int(x_sh[0]) if len(x_sh) >= 2 else 1)
+        b_dim = _node_u(fwd_node, 1) or (int(x_sh[1]) if len(x_sh) >= 2 else 1)
+        c_tail = _node_u(fwd_node, 2, 1) or (int(math.prod(x_sh[2:])) if len(x_sh) > 2 else 1)
+        eb = _node_u(fwd_node, 3) or _dtype_elem_bytes(dx_val.mg_dtype)
+        u4 = _node_u(fwd_node, 4, 0)
+
+        # Adjoint of [A, B, C_tail] -> [B, A, C_tail] is [B, A, C_tail] -> [A, B, C_tail]
+        numel, rows, cols = _shape_rows_cols(dx_val.shape, max(1, a_dim * b_dim * c_tail))
+        atom = _mg_dtype_to_atom(dx_val.mg_dtype)
+        prog = lift_pointwise_to_tile_ir(
+            numel,
+            "transpose",
+            rows=rows,
+            cols=cols,
+            in_atom=atom,
+            out_atom=atom,
+        )
+        bwd_attrs: dict[str, Any] = {
+            "ad_phase": "bwd",
+            "op_kind": "transpose",
+            "node_id": self.fresh_node_id(f"transpose_bwd_{x_nm}"),
+            "tile_program": prog,
+        }
+        raw_perm = fwd_node.attrs.get("perm")
+        if isinstance(raw_perm, (tuple, list)) and raw_perm:
+            inv_perm = [0] * len(raw_perm)
+            for i_p, p_idx in enumerate(raw_perm):
+                inv_perm[int(p_idx)] = i_p
+            bwd_attrs["perm"] = tuple(inv_perm)
+        if "dim0" in fwd_node.attrs and "dim1" in fwd_node.attrs:
+            bwd_attrs["dim0"] = int(fwd_node.attrs["dim0"])
+            bwd_attrs["dim1"] = int(fwd_node.attrs["dim1"])
+
+        self.bwd_nodes.append(
+            IRNode(
+                kind=MG_OP_TRANSPOSE,
+                mg_dtype=dx_val.mg_dtype,
+                inputs=[dy_nm],
+                outputs=[dx_nm],
+                u=[b_dim, a_dim, c_tail, eb, u4, 0, 0, 0],
+                attrs=bwd_attrs,
+            )
+        )
+        self.accum_cot(x_nm, dx_nm)
+
+    # ---- 1g. Concat: Y = concat([X_0, ..., X_{k-1}], dim) -> slice cotangents ----
+    def _emit_concat_vjp(self, fwd_node: IRNode) -> None:
+        out_nm = next((o for o in fwd_node.outputs if o is not None and o in self.cot), None)
+        if out_nm is None:
+            return
+        dy_nm = self.cot[out_nm]
+        inps = [nm for nm in fwd_node.inputs if nm is not None]
+        if not inps:
+            return
+
+        out_val = self.values.get(out_nm)
+        dy_val = self.values.get(dy_nm)
+        out_sh = (out_val.shape if out_val is not None else ()) or (dy_val.shape if dy_val is not None else ())
+        ndim = len(out_sh)
+
+        if "dim" in fwd_node.attrs or "concat_dim" in fwd_node.attrs:
+            raw_dim = int(fwd_node.attrs.get("dim", fwd_node.attrs.get("concat_dim", -1)))
+            concat_dim = (raw_dim + ndim) if (raw_dim < 0 and ndim > 0) else max(0, raw_dim)
+        elif ndim > 0 and all(nm in self.values and len(self.values[nm].shape) == ndim for nm in inps):
+            inferred_dim = ndim - 1
+            for ax in range(ndim):
+                if (
+                    sum(int(self.values[nm].shape[ax]) for nm in inps) == int(out_sh[ax])
+                    and all(
+                        all(int(self.values[nm].shape[j]) == int(out_sh[j]) for j in range(ndim) if j != ax)
+                        for nm in inps
+                    )
+                ):
+                    inferred_dim = ax
+                    break
+            concat_dim = inferred_dim
+        else:
+            concat_dim = max(0, ndim - 1)
+
+        offset = 0
+        for idx_inp, inp_nm in enumerate(inps):
+            inp_val = self.values.get(inp_nm)
+            if inp_val is not None and concat_dim < len(inp_val.shape):
+                sz = int(inp_val.shape[concat_dim])
+            elif idx_inp in (0, 1) and _node_u(fwd_node, 1 + idx_inp) > 0:
+                sz = _node_u(fwd_node, 1 + idx_inp)
+            else:
+                sz = 1
+
+            if inp_nm in self.needs_grad:
+                dx_nm = self.register_grad_value(
+                    f"d_{inp_nm}_slice",
+                    inp_nm,
+                    fallback_shape=inp_val.shape if inp_val is not None else out_sh,
+                    fallback_dtype=dy_val.mg_dtype if dy_val is not None else int(fwd_node.mg_dtype),
+                )
+                dx_val = self.values[dx_nm]
+                numel, rows, cols = _shape_rows_cols(dx_val.shape, max(1, sz))
+                atom = _mg_dtype_to_atom(dx_val.mg_dtype)
+                prog = lift_pointwise_to_tile_ir(
+                    numel,
+                    "slice",
+                    rows=rows,
+                    cols=cols,
+                    in_atom=atom,
+                    out_atom=atom,
+                )
+                nid = self.fresh_node_id(f"concat_slice_{inp_nm}")
+                self.bwd_nodes.append(
+                    IRNode(
+                        kind=MG_OP_ELEMENTWISE,
+                        mg_dtype=dx_val.mg_dtype,
+                        inputs=[dy_nm],
+                        outputs=[dx_nm],
+                        u=[numel, MG_EW_COPY, offset, sz, concat_dim, 0, 0, 0],
+                        attrs={
+                            "ad_phase": "bwd",
+                            "op_kind": "slice",
+                            "bwd_of": "concat",
+                            "concat_dim": concat_dim,
+                            "slice_dim": concat_dim,
+                            "slice_offset": offset,
+                            "slice_size": sz,
+                            "tile_slice_op": {
+                                "dim": concat_dim,
+                                "offset": offset,
+                                "size": sz,
+                            },
+                            "node_id": nid,
+                            "tile_program": prog,
+                        },
+                    )
+                )
+                self.accum_cot(inp_nm, dx_nm)
+
+            offset += sz
 
     # ---- 2. Elementwise / Pointwise ----
     def _emit_pointwise_bwd_node(
@@ -1413,19 +2284,35 @@ class _ReverseModeEmitter:
             )
             self.accum_cot(a_nm, da_nm)
 
-    # ---- 6. Collective / Transfer Adjoints ----
-    def _emit_transfer_vjp(self, fwd_node: IRNode) -> None:
-        out_nm = next((o for o in fwd_node.outputs if o is not None and o in self.cot), None)
-        if out_nm is None:
-            return
-        dy_nm = self.cot[out_nm]
-        x_nm = next((nm for nm in fwd_node.inputs if nm is not None), None)
-        if x_nm is None or x_nm not in self.needs_grad:
-            return
+    # ---- 6. Collective / Transfer Adjoints (via fabric_flow_ir.adjoint_tile_transfer_edge) ----
+    def _emit_transfer_bwd_node(
+        self,
+        *,
+        fwd_node: IRNode,
+        in_grad_nm: str,
+        template_nm: str,
+        out_base: str,
+        stem_suffix: str,
+        default_ck: str = "",
+        shape_override: tuple[int, int] | None = None,
+    ) -> str:
+        """Emit a first-class backward ``TransferNode`` derived via ``adjoint_tile_transfer_edge``."""
+        ck, ws, wc, is_lin, rows, cols = _extract_transfer_params(
+            fwd_node, self.values, default_ck=default_ck
+        )
+        if shape_override is not None:
+            rows = max(1, int(shape_override[0]))
+            cols = max(1, int(shape_override[1]))
 
-        ck, ws, wc, is_lin, rows, cols = _extract_transfer_params(fwd_node, self.values)
-        adj_ck = _COLLECTIVE_ADJOINT.get(ck, "all_reduce")
-        dx_nm = self.register_grad_value(f"d_{x_nm}", x_nm)
+        adj_ck, adj_edge, adj_wc_expr, adj_had_legal, adj_graph = _derive_adjoint_transfer_edge(
+            fwd_node, ck, ws, wc, is_lin, rows, cols
+        )
+        dx_nm = self.register_grad_value(
+            out_base,
+            template_nm,
+            fallback_shape=(rows, cols),
+            fallback_dtype=int(fwd_node.mg_dtype),
+        )
         dx_dt = self.values[dx_nm].mg_dtype
         atom = _mg_dtype_to_atom(dx_dt)
         prog = _build_transfer_tile_program(
@@ -1438,31 +2325,66 @@ class _ReverseModeEmitter:
             in_atom=atom,
             out_atom=atom,
         )
-        bwd_kind = MG_OP_ALLREDUCE if adj_ck == "all_reduce" else int(fwd_node.kind)
-        nid = self.fresh_node_id(f"transfer_{adj_ck}_{x_nm}")
+        bwd_kind = (
+            MG_OP_ALLREDUCE
+            if adj_ck == "all_reduce" or int(fwd_node.kind) not in _TRANSFER_KINDS
+            else int(fwd_node.kind)
+        )
+        nid = self.fresh_node_id(f"transfer_{adj_ck}_{stem_suffix}")
+        bwd_attrs: dict[str, Any] = {
+            "ad_phase": "bwd",
+            "op_kind": "transfer",
+            "node_id": nid,
+            "adjoint_of_transfer": True,
+            "collective": True,
+            "collective_kind": adj_ck,
+            "fwd_collective_kind": ck,
+            "world_size": ws,
+            "wire_codec": wc,
+            "wire_codec_expr": adj_wc_expr,
+            "transfer_edge": adj_edge,
+            "src_rank": int(adj_edge.src.device_id),
+            "dst_rank": int(adj_edge.dst.device_id),
+            "src_basis": adj_edge.src_basis,
+            "dst_basis": adj_edge.dst_basis,
+            "skip_encode_fwht": adj_edge.skip_encode_fwht,
+            "skip_decode_fwht": adj_edge.skip_decode_fwht,
+            "egraph_wire_hadamard_legal": adj_had_legal,
+            "tile_program": prog,
+        }
+        if adj_graph is not None:
+            bwd_attrs["transfer_graph"] = adj_graph
         self.bwd_nodes.append(
             IRNode(
                 kind=bwd_kind,
                 mg_dtype=dx_dt,
-                inputs=[dy_nm],
+                inputs=[in_grad_nm],
                 outputs=[dx_nm],
                 u=[rows * cols, rows, cols, 0, 0, 0, 0, 0],
-                attrs={
-                    "ad_phase": "bwd",
-                    "op_kind": "transfer",
-                    "node_id": nid,
-                    "collective": adj_ck,
-                    "collective_kind": adj_ck,
-                    "world_size": ws,
-                    "wire_codec": wc,
-                    "egraph_wire_hadamard_legal": is_lin,
-                    "tile_program": prog,
-                },
+                attrs=bwd_attrs,
             )
+        )
+        return dx_nm
+
+    def _emit_transfer_vjp(self, fwd_node: IRNode) -> None:
+        out_nm = next((o for o in fwd_node.outputs if o is not None and o in self.cot), None)
+        if out_nm is None:
+            return
+        dy_nm = self.cot[out_nm]
+        x_nm = next((nm for nm in fwd_node.inputs if nm is not None), None)
+        if x_nm is None or x_nm not in self.needs_grad:
+            return
+
+        dx_nm = self._emit_transfer_bwd_node(
+            fwd_node=fwd_node,
+            in_grad_nm=dy_nm,
+            template_nm=x_nm,
+            out_base=f"d_{x_nm}",
+            stem_suffix=x_nm,
         )
         self.accum_cot(x_nm, dx_nm)
 
-    # ---- 7. RMSNorm: Y = X * rstd * W ----
+    # ---- 7. RMSNorm & CrossingSumNorm: Y = RMSNorm(Transfer?(X), W) ----
     def _emit_rms_norm_vjp(self, fwd_node: IRNode) -> None:
         out_nm = next((o for o in fwd_node.outputs if o is not None and o in self.cot), None)
         if out_nm is None:
@@ -1487,8 +2409,9 @@ class _ReverseModeEmitter:
             return
 
         rows, dim, eps, gemma_offset = _extract_rms_norm_params(fwd_node, self.values)
+        is_crossing = _has_crossing_transfer(fwd_node)
         dx_nm = self.register_grad_value(
-            f"d_{x_nm}",
+            f"d_{x_nm}_norm" if is_crossing else f"d_{x_nm}",
             x_nm,
             fallback_shape=(rows, dim),
             fallback_dtype=int(fwd_node.mg_dtype),
@@ -1543,10 +2466,24 @@ class _ReverseModeEmitter:
                 },
             )
         )
+
+        # Compose inter-rank crossing transfer adjoint AFTER RMSNorm backward
+        eff_dx_nm = dx_nm
+        if is_crossing and need_x:
+            eff_dx_nm = self._emit_transfer_bwd_node(
+                fwd_node=fwd_node,
+                in_grad_nm=dx_nm,
+                template_nm=x_nm,
+                out_base=f"d_{x_nm}",
+                stem_suffix=f"crossing_{x_nm}",
+                default_ck="all_reduce",
+                shape_override=(rows, dim),
+            )
+
         if x_nm in self.needs_grad:
-            self.accum_cot(x_nm, dx_nm)
+            self.accum_cot(x_nm, eff_dx_nm)
         if res_nm is not None and res_nm in self.needs_grad:
-            self.accum_cot(res_nm, dx_nm)
+            self.accum_cot(res_nm, eff_dx_nm)
         if need_w and w_nm is not None and dw_nm is not None:
             self.accum_cot(w_nm, dw_nm)
 

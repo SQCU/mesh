@@ -340,15 +340,22 @@ class GraphLoweringPlan:
 # 2. Algebraic Legality & Closed-Form Seam Transition Cost Model
 # ============================================================================
 
+_LINEAR_C0_OPS: frozenset[str] = frozenset({
+    "linear", "gemm", "wcodec_linear", "moe", "gate_up_act", "dual_contract_act",
+    "linear_dx", "linear_dw",
+})
+
+_ATTN_OPS: frozenset[str] = frozenset({"attention", "streaming_softmax", "online_softmax"})
+
 _EPILOGUE_CAPABLE_OPS: frozenset[str] = frozenset({
     "rms_norm", "welford", "layer_norm", "swiglu", "geglu", "gate_up_act",
-    "dual_contract_act", "linear", "gemm", "wcodec_linear", "moe", "attention",
-    "streaming_softmax",
+    "dual_contract_act", "linear", "gemm", "wcodec_linear", "moe", "linear_dx",
+    "linear_dw", "attention", "streaming_softmax",
 })
 
 _NONLINEAR_COORD_OPS: frozenset[str] = frozenset({
     "swiglu", "geglu", "silu", "gelu", "relu", "tanh", "sigmoid", "softcap",
-    "mul", "elementwise_nonlin",
+    "mul", "elementwise_nonlin", "bias_add",
 })
 
 _C2_SCAN_OPS: frozenset[str] = frozenset(
@@ -356,20 +363,33 @@ _C2_SCAN_OPS: frozenset[str] = frozenset(
 )
 
 _POINTWISE_LIFT_OPS: frozenset[str] = frozenset({
-    "elementwise", "pointwise", "add", "c0_add", "residual_add",
+    "elementwise", "pointwise", "add", "c0_add", "residual_add", "bias_add",
     "sub", "mul", "silu", "gelu", "relu", "scale", "add_scale",
-    "res_scale", "tanh", "sigmoid", "softcap", "copy", "cast",
+    "res_scale", "tanh", "sigmoid", "softcap", "copy", "cast", "zero_f32",
     "swiglu", "geglu",
 })
 
 _AOT_PASSTHROUGH_OPS: frozenset[str] = frozenset({
-    "pack_domain", "bias_add", "embedding", "gather_rows", "transpose",
-    "concat", "zero_f32", "allreduce", "crossing_sum_norm", "crossing_sum_sconv",
+    "pack_domain", "embedding", "gather_rows", "transpose",
+    "concat", "allreduce", "crossing_sum_norm", "crossing_sum_sconv",
     "ep_rdma_dispatch", "ep_rdma_combine", "hier_softmax_reduce",
     "router_subspace_allreduce", "weight_ring_fetch", "head_norm_rope",
-    "linear_dx", "linear_dw", "draft_gather_gqa_fwd", "lm_head_topk_ce_bwd",
+    "draft_gather_gqa_fwd", "lm_head_topk_ce_bwd",
     "opt_adamw", "opt_muon_ns", "contract_aot",
 })
+
+_MG_OP_KIND_MAP: dict[int, str] = {
+    MG_OP_LINEAR_DX: "linear_dx", MG_OP_LINEAR_DW: "linear_dw",
+    MG_OP_EMBEDDING: "embedding", MG_OP_GATHER_ROWS: "gather_rows",
+    MG_OP_TRANSPOSE: "transpose", MG_OP_CONCAT: "concat", MG_OP_ZERO_F32: "zero_f32",
+    MG_OP_ALLREDUCE: "transfer", MG_OP_ROUTER_SUBSPACE_ALLREDUCE: "transfer",
+    MG_OP_EP_RDMA_DISPATCH: "transfer", MG_OP_EP_RDMA_COMBINE: "transfer",
+    MG_OP_HIER_SOFTMAX_REDUCE: "transfer", MG_OP_WEIGHT_RING_FETCH: "transfer",
+    MG_OP_CROSSING_SUM_NORM: "crossing_sum_norm", MG_OP_CROSSING_SUM_SCONV: "crossing_sum_sconv",
+    MG_OP_HEAD_NORM_ROPE: "head_norm_rope", MG_OP_DRAFT_GATHER_GQA_FWD: "draft_gather_gqa_fwd",
+    MG_OP_LM_HEAD_TOPK_CE_BWD: "lm_head_topk_ce_bwd",
+    MG_OP_OPT_ADAMW: "opt_adamw", MG_OP_OPT_MUON_NS: "opt_muon_ns",
+}
 
 _EW_SUB_TO_KIND: dict[int, str] = {
     0: "add", 1: "mul", 2: "scale", 3: "add_scale", 4: "gelu", 5: "silu",
@@ -469,14 +489,7 @@ def check_op_state_legality(
             )
         return frame
 
-    if kind in (
-        "linear",
-        "gemm",
-        "wcodec_linear",
-        "moe",
-        "gate_up_act",
-        "dual_contract_act",
-    ):
+    if kind in _LINEAR_C0_OPS:
         if isinstance(frame.basis, RopeBasis):
             raise BasisGaugeTypeError(
                 f"{kind} cannot absorb position-dependent {frame.basis.pretty()} into static weights",
@@ -701,39 +714,33 @@ def _value_elems(val: IRValue | None) -> int:
 def _contract_is_aot_only(ir_node: IRNode, ec: TensorContract) -> bool:
     ad, bd = ec.a_domain, ec.b_domain
     flav = ad.mma_flavor(bd) if (ad is not None and bd is not None) else "16@16_bf16"
-    if flav in ("mixed_strata", "4@4_nvfp4", "8@8_fp8"):
-        return True
-    if ec.compute_atom == TensorAtom.FP8_E4M3 and len(ir_node.inputs) >= 4:
-        return True
-    lda = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m)
-    ldb = int(ec.stride_b_n if ec.trans_b else ec.stride_b_k)
-    ldo = int(ec.stride_o_m)
-    sym = bool(ec.sym_upper_mirror or ec.epilogue.sym_upper_mirror)
-    if (
-        ec.trans_a
-        or not ec.trans_b
-        or sym
-        or lda != int(ec.K)
-        or ldb != int(ec.K)
-        or ldo != int(ec.N)
+    if flav in ("mixed_strata", "4@4_nvfp4", "8@8_fp8") or (
+        ec.compute_atom == TensorAtom.FP8_E4M3 and len(ir_node.inputs) >= 4
     ):
         return True
-    return False
+    sym = bool(ec.sym_upper_mirror or ec.epilogue.sym_upper_mirror)
+    m_i, n_i, k_i = int(ec.M), int(ec.N), int(ec.K)
+    a_ok = (m_i <= 1 or int(ec.stride_a_m) == (1 if ec.trans_a else k_i)) and (
+        k_i <= 1 or int(ec.stride_a_k) == (m_i if ec.trans_a else 1)
+    )
+    b_ok = (n_i <= 1 or int(ec.stride_b_n) == (k_i if ec.trans_b else 1)) and (
+        k_i <= 1 or int(ec.stride_b_k) == (1 if ec.trans_b else n_i)
+    )
+    o_ok = (m_i <= 1 or int(ec.stride_o_m) == n_i) and (n_i <= 1 or int(ec.stride_o_n) == 1)
+    b_ok_batch = int(ec.total_batch) <= 1 or (
+        (not ec.batch_strides_a or int(ec.batch_strides_a[-1]) == m_i * k_i)
+        and (not ec.batch_strides_b or int(ec.batch_strides_b[-1]) == n_i * k_i)
+    )
+    return sym or not (a_ok and b_ok and o_ok and b_ok_batch)
 
 
 def _infer_op_kind(ir_node: IRNode) -> str:
     explicit = ir_node.attrs.get("op_kind")
     if isinstance(explicit, str) and explicit.strip():
         return explicit.strip().lower()
-
     if ir_node.attrs.get("collective") or ir_node.attrs.get("transfer_edge"):
         return "transfer"
-
-    if (
-        "pack_domain" in ir_node.attrs
-        or "rmsnorm_pack_domain" in ir_node.attrs
-        or "act_mul_pack_domain" in ir_node.attrs
-    ):
+    if any(k in ir_node.attrs for k in ("pack_domain", "rmsnorm_pack_domain", "act_mul_pack_domain")):
         return "pack_domain"
     if "bias_add" in ir_node.attrs:
         return "bias_add"
@@ -753,52 +760,16 @@ def _infer_op_kind(ir_node: IRNode) -> str:
         return "c2_affine_scan"
     if "matrix_scan" in ir_node.attrs:
         return "c2_matrix_scan"
+    k = int(ir_node.kind)
+    if k in (MG_OP_LINEAR_DX, MG_OP_LINEAR_DW):
+        return _MG_OP_KIND_MAP[k]
     if "contract" in ir_node.attrs:
         ec = ir_node.attrs["contract"]
         if isinstance(ec, TensorContract) and _contract_is_aot_only(ir_node, ec):
             return "contract_aot"
-        if ir_node.attrs.get("weight_codec") is not None:
-            return "wcodec_linear"
-        return "linear"
-
-    k = int(ir_node.kind)
-    if k == MG_OP_LINEAR_DX:
-        return "linear_dx"
-    if k == MG_OP_LINEAR_DW:
-        return "linear_dw"
-    if k == MG_OP_EMBEDDING:
-        return "embedding"
-    if k == MG_OP_GATHER_ROWS:
-        return "gather_rows"
-    if k == MG_OP_TRANSPOSE:
-        return "transpose"
-    if k == MG_OP_CONCAT:
-        return "concat"
-    if k == MG_OP_ZERO_F32:
-        return "zero_f32"
-    if k in (
-        MG_OP_ALLREDUCE,
-        MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
-        MG_OP_EP_RDMA_DISPATCH,
-        MG_OP_EP_RDMA_COMBINE,
-        MG_OP_HIER_SOFTMAX_REDUCE,
-        MG_OP_WEIGHT_RING_FETCH,
-    ):
-        return "transfer"
-    if k == MG_OP_CROSSING_SUM_NORM:
-        return "crossing_sum_norm"
-    if k == MG_OP_CROSSING_SUM_SCONV:
-        return "crossing_sum_sconv"
-    if k == MG_OP_HEAD_NORM_ROPE:
-        return "head_norm_rope"
-    if k == MG_OP_DRAFT_GATHER_GQA_FWD:
-        return "draft_gather_gqa_fwd"
-    if k == MG_OP_LM_HEAD_TOPK_CE_BWD:
-        return "lm_head_topk_ce_bwd"
-    if k == MG_OP_OPT_ADAMW:
-        return "opt_adamw"
-    if k == MG_OP_OPT_MUON_NS:
-        return "opt_muon_ns"
+        return "wcodec_linear" if ir_node.attrs.get("weight_codec") is not None else "linear"
+    if k in _MG_OP_KIND_MAP:
+        return _MG_OP_KIND_MAP[k]
 
     if "tile_program" in ir_node.attrs:
         tp = ir_node.attrs["tile_program"]
@@ -1120,6 +1091,19 @@ def _infer_node_spec(
             kv_len = kv_len or m_dim or 512
             n_dim = d_v
             k_dim = kv_len
+        elif op_kind in ("linear_dx", "linear_dw"):
+            if len(ir_node.u) >= 3 and int(ir_node.u[0]) > 0 and int(ir_node.u[1]) > 0 and int(ir_node.u[2]) > 0:
+                m_dim, n_dim, k_dim = int(ir_node.u[0]), int(ir_node.u[1]), int(ir_node.u[2])
+            elif op_kind == "linear_dw":
+                if len(out_shape) >= 2:
+                    m_dim, n_dim = m_dim or int(out_shape[-2]), n_dim or int(out_shape[-1])
+                if len(in_shape) >= 2:
+                    k_dim, m_dim = k_dim or int(math.prod(in_shape[:-1])), m_dim or int(in_shape[-1])
+            else:
+                if len(in_shape) >= 2:
+                    m_dim, k_dim = m_dim or int(math.prod(in_shape[:-1])), k_dim or int(in_shape[-1])
+                if len(out_shape) >= 2:
+                    n_dim = n_dim or int(out_shape[-1])
         else:
             if len(in_shape) >= 2:
                 if len(in_shape) >= 3 and op_kind not in ("linear", "gemm", "wcodec_linear", "moe"):
@@ -1162,7 +1146,7 @@ def _infer_node_spec(
     scalar_norm = bool(ir_node.attrs.get("scalar_norm_weight", False))
     w_is_had, w_is_fp8, w_is_i8, w_is_wcodec, w_is_f32, w_is_zero, weight_codec = (
         _inspect_weight_repr(ir_node, values, ec_obj)
-        if op_kind in ("linear", "gemm", "wcodec_linear", "moe", "gate_up_act", "dual_contract_act")
+        if op_kind in _LINEAR_C0_OPS
         else (False, False, False, False, False, False, None)
     )
     in_is_f32 = bool(
@@ -1327,10 +1311,14 @@ def _can_reuse_attached_program(
     tp_kind = str(tp.kind).strip().lower()
     tp_meta = dict(tp.metadata)
     tp_fam = str(tp_meta.get("op_family", "")).strip().lower()
-    if kind in ("linear", "gemm", "wcodec_linear", "moe", "gate_up_act", "dual_contract_act"):
+    if kind in _LINEAR_C0_OPS:
         if tp_kind not in ("gemm", "grouped_moe", "contract") and tp_fam not in ("gemm", "gate_up_act", "moe"):
             return False
-    elif kind in ("attention", "streaming_softmax", "online_softmax"):
+        if kind == "linear_dx" and (bool(tp_meta.get("trans_a", False)) or bool(tp_meta.get("trans_b", True))):
+            return False
+        if kind == "linear_dw" and (not bool(tp_meta.get("trans_a", False)) or bool(tp_meta.get("trans_b", True))):
+            return False
+    elif kind in _ATTN_OPS:
         if tp_kind not in ("streaming_softmax", "paged_attention") and tp_fam != "attention":
             return False
     elif kind in _C2_SCAN_OPS:
@@ -1364,10 +1352,7 @@ def _can_reuse_attached_program(
     tp_ep = tuple(str(e).strip().lower() for e in tp_meta.get("epilogue_op_kinds", ()) if str(e).strip())
     if (kind == "rms_norm" or want_ep) and tp_ep != want_ep:
         return False
-    check_basis = kind in (
-        "linear", "gemm", "wcodec_linear", "moe", "gate_up_act", "dual_contract_act",
-        "attention", "streaming_softmax", "online_softmax",
-    )
+    check_basis = kind in _LINEAR_C0_OPS or kind in _ATTN_OPS
     want_in_b = "fwht64" if in_state.is_fwht64 else "id"
     want_out_b = "fwht64" if out_state.is_fwht64 else "id"
     if tp.inputs:
@@ -1401,13 +1386,24 @@ def _build_tile_program_for_node(
     kind = spec.op_kind
     attrs = spec.ir_node.attrs if spec.ir_node is not None else {}
 
-    if kind in ("linear", "gemm", "wcodec_linear", "moe", "gate_up_act", "dual_contract_act"):
+    if kind in _LINEAR_C0_OPS:
         in_b = "fwht64" if in_state.is_fwht64 else "id"
         a_dom = MixedTensorDomain.uniform(spec.k, in_atom, basis=in_b)
         out_dom = MixedTensorDomain.uniform(spec.n, out_atom, basis="fwht64" if out_state.is_fwht64 else "id")
-        a_shape = (spec.batch, spec.m, spec.k) if spec.batch > 1 else (spec.m, spec.k)
-        b_shape = (spec.batch, spec.n, spec.k) if spec.batch > 1 else (spec.n, spec.k)
-        ec = TensorContract.from_matmul(a_shape, b_shape, trans_b=True, a_domain=a_dom, b_domain=a_dom)
+        if kind == "linear_dx":
+            ta, tb = False, False
+        elif kind == "linear_dw":
+            ta, tb = True, False
+        elif spec.attached_contract is not None:
+            ta, tb = bool(spec.attached_contract.trans_a), bool(spec.attached_contract.trans_b)
+        else:
+            ta, tb = False, True
+        a_shape = ((spec.batch, spec.k, spec.m) if ta else (spec.batch, spec.m, spec.k)) if spec.batch > 1 else ((spec.k, spec.m) if ta else (spec.m, spec.k))
+        b_shape = ((spec.batch, spec.n, spec.k) if tb else (spec.batch, spec.k, spec.n)) if spec.batch > 1 else ((spec.n, spec.k) if tb else (spec.k, spec.n))
+        ec = dc_replace(
+            TensorContract.from_matmul(a_shape, b_shape, trans_a=ta, trans_b=tb, a_domain=a_dom, b_domain=a_dom),
+            trans_a=ta, trans_b=tb,
+        )
         prog = lift_contract_to_tile_ir(ec, out_domain=out_dom)
         return dc_replace(prog, weight_codec=spec.weight_codec) if spec.weight_codec is not None else prog
 
@@ -1471,7 +1467,10 @@ def _build_tile_program_for_node(
         return lift_rope_to_tile_ir(rows_r, nh_r, hd_r, inverse=inv_r, atom=in_atom, name=spec.node_id)
 
     if kind in _POINTWISE_LIFT_OPS:
-        pw_op = "add" if kind in ("elementwise", "pointwise", "c0_add", "residual_add") else kind
+        pw_op = (
+            "add" if kind in ("elementwise", "pointwise", "c0_add", "residual_add", "bias_add")
+            else ("copy" if kind == "zero_f32" else kind)
+        )
         r_pw, c_pw = max(1, spec.batch * spec.m), max(1, spec.n)
         f_v = spec.ir_node.f if spec.ir_node is not None else ()
         alpha = float(f_v[0]) if len(f_v) > 0 else float(attrs.get("alpha", 1.0))
@@ -1554,17 +1553,7 @@ def _evaluate_node_choice(
     # Adjust output store bandwidth delta relative to the baseline output width
     # priced inside tile_monoid_ir._evaluate_candidate_plan.
     out_bw_delta_us = 0.0
-    if spec.op_kind in (
-        "linear",
-        "gemm",
-        "wcodec_linear",
-        "moe",
-        "gate_up_act",
-        "dual_contract_act",
-        "attention",
-        "streaming_softmax",
-        "online_softmax",
-    ):
+    if spec.op_kind in _LINEAR_C0_OPS or spec.op_kind in _ATTN_OPS:
         out_bw_delta_us = (
             float(spec.out_elems) * (out_state.bytes_per_elem - 2.0)
         ) / eff_bw
@@ -1586,7 +1575,7 @@ def _evaluate_node_choice(
         if out_state.basis != native_basis or out_state.bytes_per_elem < 2.0:
             fused_pack = True
             epilogue_us = 0.08 * out_bf16_read_us
-    elif spec.op_kind in ("linear", "gemm", "wcodec_linear", "moe"):
+    elif spec.op_kind in ("linear", "gemm", "wcodec_linear", "moe", "linear_dx", "linear_dw"):
         # Left/right Hadamard can be absorbed offline into W (H W H^T); online
         # register quantization (FP32 accum -> I8/FP8) costs ~0.04 * dram_out_us.
         if out_state.bytes_per_elem < 2.0 or out_state.is_fwht64:
@@ -1675,7 +1664,7 @@ def _node_legal_input_states(
         ]
         return id_flt if id_flt else [STD_BF16_STATE]
 
-    if kind in ("linear", "gemm", "wcodec_linear", "moe", "gate_up_act", "dual_contract_act"):
+    if kind in _LINEAR_C0_OPS:
         if spec.w_is_had:
             had_states = [st for st in legal_in if st.is_fwht64]
             if spec.w_is_fp8:
@@ -1779,14 +1768,7 @@ def _feasible_output_states(
         if in_state.is_fwht64 and _codomain_key(in_state) in _BF16_KEYS:
             return (in_state,)
         return (STD_BF16_STATE,)
-    if enforce_weight_basis and spec.op_kind in (
-        "linear",
-        "gemm",
-        "wcodec_linear",
-        "moe",
-        "gate_up_act",
-        "dual_contract_act",
-    ):
+    if enforce_weight_basis and spec.op_kind in _LINEAR_C0_OPS:
         if spec.out_is_f32:
             return (STD_F32_STATE,)
         if spec.w_is_had:
@@ -2142,18 +2124,7 @@ def solve_graph_lowering_plan(
                         src_sp.producer_supports_fused_epilogue
                         and len(out_edges_by_src[e.src_idx]) == 1
                         and src_st == STD_BF16_STATE
-                        and not (
-                            enforce_weight_basis
-                            and src_sp.op_kind
-                            in (
-                                "linear",
-                                "gemm",
-                                "wcodec_linear",
-                                "moe",
-                                "gate_up_act",
-                                "dual_contract_act",
-                            )
-                        )
+                        and not (enforce_weight_basis and src_sp.op_kind in _LINEAR_C0_OPS)
                     )
                     t_seam, _is_fused, _reason = estimate_seam_transition_us(
                         src_st,
@@ -2238,18 +2209,7 @@ def solve_graph_lowering_plan(
             src_sp.producer_supports_fused_epilogue
             and len(out_edges_by_src[e.src_idx]) == 1
             and src_ch.output_state == STD_BF16_STATE
-            and not (
-                enforce_weight_basis
-                and src_sp.op_kind
-                in (
-                    "linear",
-                    "gemm",
-                    "wcodec_linear",
-                    "moe",
-                    "gate_up_act",
-                    "dual_contract_act",
-                )
-            )
+            and not (enforce_weight_basis and src_sp.op_kind in _LINEAR_C0_OPS)
         )
         t_seam, is_fused, reason = estimate_seam_transition_us(
             src_ch.output_state,
@@ -2525,17 +2485,8 @@ def _producer_native_output_state(
             exec_codomain="bf16",
             codec_label="had_bf16" if in_state.is_fwht64 else "bf16",
         )
-    if spec.op_kind in (
-        "swiglu",
-        "geglu",
-        "gate_up_act",
-        "dual_contract_act",
-        "linear",
-        "gemm",
-        "wcodec_linear",
-        "moe",
-    ):
-        return STD_BF16_STATE
+    if spec.op_kind in ("swiglu", "geglu") or spec.op_kind in _LINEAR_C0_OPS:
+        return STD_F32_STATE if spec.out_is_f32 else STD_BF16_STATE
     return in_state
 
 

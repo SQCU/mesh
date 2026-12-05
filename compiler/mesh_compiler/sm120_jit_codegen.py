@@ -2751,8 +2751,11 @@ def lower_tile_monoid_to_sm120_cuda(
         codec_sig += f"_wc{int(round(weight_micro.effective_bpe * 100))}"
     if kv_micro is not None:
         codec_sig += f"_kvc{int(round(kv_micro.effective_bpe * 100))}"
+    _raw_meta = dict(prog.metadata)
+    _ta, _tb = bool(_raw_meta.get("trans_a", False)), bool(_raw_meta.get("trans_b", True))
+    trans_sig = f"_ta{int(_ta)}_tb{int(_tb)}" if (_ta, _tb) != (False, True) else ""
     kname = _sanitize_ident(
-        kernel_name or f"sm120_jit_{prog.name}_{mon_kind}{ind_sig}{dir_sig}{codec_sig}_{ep_sig}"
+        kernel_name or f"sm120_jit_{prog.name}_{mon_kind}{ind_sig}{dir_sig}{trans_sig}{codec_sig}_{ep_sig}"
     )
 
     if ind is not None:

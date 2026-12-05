@@ -26,7 +26,7 @@ Key guarantees:
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 import platform
@@ -39,13 +39,30 @@ import torch.nn.functional as F
 
 from . import adjoint_tape as _adjoint_tape
 from .adjoint_tape import _AdjointTape, build_adjoint_fx_graph
+from .codec_registry import DataDomain, StorageCodec
 from .eager_guard import allow_compiler_frontend as _allow_frontend
 from .fx_metal import CompiledFXMetal, compile_fx_to_metal
+from .graph_lowering_dp import SolvedTileGraph, compile_to_solved_tile_graph
+from .hardware_model import NodeArch
 from .numerics_ir import (
+    IRNode,
+    IRValue,
+    MG_BUF_ARENA,
+    MG_BUF_WEIGHT,
     MG_DRAFT_MASK_BLOCK_RECURRENT,
     MG_DRAFT_MASK_CAUSAL,
     MG_DRAFT_MASK_PARALLEL,
+    MG_DTYPE_BF16,
+    MG_EW_ADD,
+    MG_OP_ALLREDUCE,
+    MG_OP_ELEMENTWISE,
+    MG_OP_GATE_UP_ACT,
+    MG_OP_LINEAR,
+    MG_OP_QUANT_MATERIALIZE,
+    MG_OP_RMS_NORM,
+    MeshIRGraph,
 )
+from .tile_graph_ad import DifferentiatedGraphResult, differentiate_mesh_ir_graph
 
 
 VALID_TOPOLOGIES: frozenset[str] = frozenset({
@@ -362,6 +379,291 @@ def build_factorized_draft_auto_adjoint_graph(
     )
 
 
+@dataclass(frozen=True)
+class FactorizedDraftTileGraphADResult:
+    """Result of differentiating the factorized draft residual stack via ``tile_graph_ad``.
+
+    Bridge from ``factorized_draft_compiled`` to the unified symbolic ``MeshIRGraph`` AD
+    engine (``tile_graph_ad.differentiate_mesh_ir_graph``) and whole-graph lowering DP
+    (``compile_to_solved_tile_graph``), with zero PyTorch FX tracing or ``_AdjointTape``.
+
+    Remaining ``_AdjointTape`` coupling (preserved for 100% compatibility until Wave D/F):
+      - ``FactorizedDraftFwdBwdStep.forward`` FX-traces custom ops
+        (``draft_gather_gqa_fwd/bwd/bwd_ctx``, ``lm_head_topk_ce_bwd``, ``opt_adamw_step``)
+        into a single AOT ``torch.export`` program using ``_AdjointTape`` cotangent tracking.
+      - ``build_factorized_draft_auto_adjoint_graph`` returns an ``fx.GraphModule`` for
+        FX-level callers via ``adjoint_tape.build_adjoint_fx_graph``.
+    """
+
+    cfg: FactorizedDraftConfig
+    fwd_graph: MeshIRGraph
+    ad_result: DifferentiatedGraphResult
+    solved_graph: SolvedTileGraph | None = None
+
+
+def build_factorized_draft_residual_mesh_ir(
+    cfg: FactorizedDraftConfig,
+    *,
+    use_fwht64: bool | None = None,
+    world_size: int = 1,
+    wire_codec: str = "had6_pk",
+) -> MeshIRGraph:
+    """Construct the pure-forward ``MeshIRGraph`` for ``FactorizedDraftResidualForward``."""
+    eff_fwht = (cfg.hidden_size % 64 == 0) if use_fwht64 is None else bool(use_fwht64)
+    if eff_fwht and (cfg.hidden_size % 64) != 0:
+        raise ValueError(
+            f"use_fwht64=True requires hidden_size divisible by 64, got {cfg.hidden_size}"
+        )
+
+    n_tok = cfg.total_tokens
+    d = cfg.hidden_size
+    q_dim = cfg.num_heads * cfg.head_dim
+    inter = cfg.intermediate_size
+    eps = float(cfg.rms_norm_eps)
+    ws = max(1, int(world_size))
+
+    values: dict[str, IRValue] = {}
+    nodes: list[IRNode] = []
+
+    def _act(name: str, shape: tuple[int, ...]) -> str:
+        values[name] = IRValue(
+            name=name,
+            shape=shape,
+            mg_dtype=MG_DTYPE_BF16,
+            nbytes=math.prod(shape) * 2,
+            buf_kind=MG_BUF_ARENA,
+            is_persistent=False,
+            domain=DataDomain.RESIDUAL_ACT,
+            storage_codec=StorageCodec.BF16,
+        )
+        return name
+
+    def _wgt(name: str, shape: tuple[int, ...]) -> str:
+        values[name] = IRValue(
+            name=name,
+            shape=shape,
+            mg_dtype=MG_DTYPE_BF16,
+            nbytes=math.prod(shape) * 2,
+            buf_kind=MG_BUF_WEIGHT,
+            is_persistent=True,
+            domain=DataDomain.WEIGHT,
+            storage_codec=StorageCodec.BF16,
+        )
+        return name
+
+    cur = _act("x", (n_tok, d))
+    for lid in range(cfg.num_layers):
+        p = f"l{lid}"
+        attn_nw = _wgt(f"{p}_attn_norm_w", (d,))
+        wq = _wgt(f"{p}_wq", (q_dim, d))
+        wo = _wgt(f"{p}_wo", (d, q_dim))
+        mlp_nw = _wgt(f"{p}_mlp_norm_w", (d,))
+        w_gate = _wgt(f"{p}_w_gate", (inter, d))
+        w_up = _wgt(f"{p}_w_up", (inter, d))
+        w_down = _wgt(f"{p}_w_down", (d, inter))
+
+        h_norm = _act(f"{p}_h_norm", (n_tok, d))
+        q = _act(f"{p}_q", (n_tok, q_dim))
+        attn_proj = _act(f"{p}_attn_proj", (n_tok, d))
+        x_post_attn = _act(f"{p}_x_post_attn", (n_tok, d))
+
+        nodes.append(
+            IRNode(
+                kind=MG_OP_RMS_NORM,
+                mg_dtype=MG_DTYPE_BF16,
+                inputs=[cur, None, attn_nw],
+                outputs=[h_norm],
+                u=[n_tok, d, 0, 0, 0, 0, 0, 0],
+                f=[eps, 0.0, 0.0, 0.0],
+                attrs={"node_id": f"{p}_attn_norm", "eps": eps},
+            )
+        )
+        nodes.append(
+            IRNode(
+                kind=MG_OP_LINEAR,
+                mg_dtype=MG_DTYPE_BF16,
+                inputs=[h_norm, wq],
+                outputs=[q],
+                u=[n_tok, q_dim, d, 0, 0, 0, 0, 0],
+                attrs={"node_id": f"{p}_wq_proj"},
+            )
+        )
+        nodes.append(
+            IRNode(
+                kind=MG_OP_LINEAR,
+                mg_dtype=MG_DTYPE_BF16,
+                inputs=[q, wo],
+                outputs=[attn_proj],
+                u=[n_tok, d, q_dim, 0, 0, 0, 0, 0],
+                attrs={"node_id": f"{p}_wo_proj"},
+            )
+        )
+        nodes.append(
+            IRNode(
+                kind=MG_OP_ELEMENTWISE,
+                mg_dtype=MG_DTYPE_BF16,
+                inputs=[cur, attn_proj],
+                outputs=[x_post_attn],
+                u=[n_tok * d, MG_EW_ADD, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": f"{p}_attn_res", "op_kind": "add"},
+            )
+        )
+
+        m_norm = _act(f"{p}_m_norm", (n_tok, d))
+        mid = _act(f"{p}_mid", (n_tok, inter))
+        mlp_out = _act(f"{p}_mlp_out", (n_tok, d))
+
+        nodes.append(
+            IRNode(
+                kind=MG_OP_RMS_NORM,
+                mg_dtype=MG_DTYPE_BF16,
+                inputs=[x_post_attn, None, mlp_nw],
+                outputs=[m_norm],
+                u=[n_tok, d, 0, 0, 0, 0, 0, 0],
+                f=[eps, 0.0, 0.0, 0.0],
+                attrs={"node_id": f"{p}_mlp_norm", "eps": eps},
+            )
+        )
+        nodes.append(
+            IRNode(
+                kind=MG_OP_GATE_UP_ACT,
+                mg_dtype=MG_DTYPE_BF16,
+                inputs=[m_norm, w_gate, w_up],
+                outputs=[mid],
+                u=[n_tok, inter, d, 1, 0, 0, 0, 0],
+                attrs={"node_id": f"{p}_swiglu", "act_kind": "silu"},
+            )
+        )
+        nodes.append(
+            IRNode(
+                kind=MG_OP_LINEAR,
+                mg_dtype=MG_DTYPE_BF16,
+                inputs=[mid, w_down],
+                outputs=[mlp_out],
+                u=[n_tok, d, inter, 0, 0, 0, 0, 0],
+                attrs={"node_id": f"{p}_wdown_proj"},
+            )
+        )
+
+        mlp_branch = mlp_out
+        if eff_fwht:
+            mlp_had = _act(f"{p}_mlp_fwht", (n_tok, d))
+            nodes.append(
+                IRNode(
+                    kind=MG_OP_QUANT_MATERIALIZE,
+                    mg_dtype=MG_DTYPE_BF16,
+                    inputs=[mlp_branch],
+                    outputs=[mlp_had],
+                    u=[n_tok, d, 0, 0, 0, 0, 0, 0],
+                    attrs={
+                        "node_id": f"{p}_fwht64",
+                        "op_kind": "repr_convert",
+                        "rows": n_tok,
+                        "cols": d,
+                        "src_basis": "identity",
+                        "dst_basis": "fwht64",
+                        "src_codomain": "bf16",
+                        "dst_codomain": "bf16",
+                    },
+                )
+            )
+            mlp_branch = mlp_had
+
+        if ws > 1:
+            mlp_ar = _act(f"{p}_mlp_allreduce", (n_tok, d))
+            nodes.append(
+                IRNode(
+                    kind=MG_OP_ALLREDUCE,
+                    mg_dtype=MG_DTYPE_BF16,
+                    inputs=[mlp_branch],
+                    outputs=[mlp_ar],
+                    u=[n_tok * d, n_tok, d, 0, 0, 0, 0, 0],
+                    attrs={
+                        "node_id": f"{p}_tp_allreduce",
+                        "collective": True,
+                        "collective_kind": "all_reduce",
+                        "world_size": ws,
+                        "wire_codec": wire_codec,
+                        "egraph_wire_hadamard_legal": True,
+                    },
+                )
+            )
+            mlp_branch = mlp_ar
+
+        layer_out = _act(f"{p}_out", (n_tok, d))
+        nodes.append(
+            IRNode(
+                kind=MG_OP_ELEMENTWISE,
+                mg_dtype=MG_DTYPE_BF16,
+                inputs=[x_post_attn, mlp_branch],
+                outputs=[layer_out],
+                u=[n_tok * d, MG_EW_ADD, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": f"{p}_mlp_res", "op_kind": "add"},
+            )
+        )
+        cur = layer_out
+
+    final_nw = _wgt("final_norm_w", (d,))
+    h_final = _act("h_final", (n_tok, d))
+    nodes.append(
+        IRNode(
+            kind=MG_OP_RMS_NORM,
+            mg_dtype=MG_DTYPE_BF16,
+            inputs=[cur, None, final_nw],
+            outputs=[h_final],
+            u=[n_tok, d, 0, 0, 0, 0, 0, 0],
+            f=[eps, 0.0, 0.0, 0.0],
+            attrs={"node_id": "final_norm", "eps": eps},
+        )
+    )
+    return MeshIRGraph(
+        nodes=nodes,
+        values=values,
+        pass_log=["factorized_draft_compiled:build_residual_mesh_ir"],
+        metadata={"topology": cfg.topology, "num_layers": cfg.num_layers, "world_size": ws},
+    )
+
+
+def compile_via_tile_graph_ad(
+    cfg_or_mod: FactorizedDraftConfig | FactorizedDraftFwdBwdStep,
+    *,
+    use_fwht64: bool | None = None,
+    node_arch: NodeArch | None = None,
+    memory_budget_bytes: int | None = None,
+    wrt_inputs: Sequence[str] | None = None,
+    world_size: int = 1,
+    wire_codec: str = "had6_pk",
+) -> FactorizedDraftTileGraphADResult:
+    """Differentiate & optionally lower the factorized draft residual stack via ``tile_graph_ad``."""
+    cfg = cfg_or_mod.cfg if isinstance(cfg_or_mod, FactorizedDraftFwdBwdStep) else cfg_or_mod
+    fwd_graph = build_factorized_draft_residual_mesh_ir(
+        cfg,
+        use_fwht64=use_fwht64,
+        world_size=world_size,
+        wire_codec=wire_codec,
+    )
+    ad_result = differentiate_mesh_ir_graph(
+        fwd_graph,
+        wrt_inputs=wrt_inputs,
+        output_names=["h_final"],
+        node_arch=node_arch,
+        memory_budget_bytes=memory_budget_bytes,
+    )
+    solved_graph: SolvedTileGraph | None = None
+    if node_arch is not None:
+        solved_graph = compile_to_solved_tile_graph(
+            ad_result.fwd_bwd_graph,
+            node_arch,
+            memory_budget_bytes=memory_budget_bytes,
+        )
+    return FactorizedDraftTileGraphADResult(
+        cfg=cfg,
+        fwd_graph=fwd_graph,
+        ad_result=ad_result,
+        solved_graph=solved_graph,
+    )
+
+
 class FactorizedDraftFwdBwdStep(nn.Module):
     """Exportable fixed-shape factorized draft forward (+ optional `_AdjointTape` / auto-adjoint bwd & fused AdamW)."""
 
@@ -467,6 +769,27 @@ class FactorizedDraftFwdBwdStep(nn.Module):
             placement_map=placement_map,
             codec_map=codec_map,
             custom_vjps=custom_vjps,
+        )
+
+    def compile_via_tile_graph_ad(
+        self,
+        *,
+        use_fwht64: bool | None = None,
+        node_arch: NodeArch | None = None,
+        memory_budget_bytes: int | None = None,
+        wrt_inputs: Sequence[str] | None = None,
+        world_size: int = 1,
+        wire_codec: str = "had6_pk",
+    ) -> FactorizedDraftTileGraphADResult:
+        """Differentiate & optionally lower this module's residual stack via ``tile_graph_ad``."""
+        return compile_via_tile_graph_ad(
+            self,
+            use_fwht64=use_fwht64,
+            node_arch=node_arch,
+            memory_budget_bytes=memory_budget_bytes,
+            wrt_inputs=wrt_inputs,
+            world_size=world_size,
+            wire_codec=wire_codec,
         )
 
     def _apply_precomputed_dw_and_step(

@@ -1801,6 +1801,64 @@ def lift_ir_node_to_tile_program(
     return (f"op_{kind}", None)
 
 
+_INDIRECT_GRID_ATTR_KEYS: tuple[str, ...] = (
+    "indirect_grid_edge",
+    "indirect_offset_bytes",
+    "indirect_max_grid",
+    "predicate_edge",
+    "ragged_offsets_edge",
+)
+
+
+def _propagate_indirect_grid_attrs(
+    node_attrs: dict[str, Any],
+    raw_attrs: Any,
+    prog: TileMonoidProgram | None,
+) -> None:
+    """Propagate ``IndirectGridSpec``-compatible edge/offset metadata onto ``TileGraphNode``."""
+    spec_obj = node_attrs.get("indirect_grid_spec")
+    if spec_obj is not None:
+        ind_e = getattr(spec_obj, "indirect_edge", None)
+        if isinstance(ind_e, str) and ind_e.strip():
+            node_attrs.setdefault("indirect_grid_edge", ind_e.strip())
+        rag_e = getattr(spec_obj, "ragged_offsets_edge", None)
+        if isinstance(rag_e, str) and rag_e.strip():
+            node_attrs.setdefault("ragged_offsets_edge", rag_e.strip())
+        pred_e = getattr(spec_obj, "predicate_edge", None)
+        if isinstance(pred_e, str) and pred_e.strip():
+            node_attrs.setdefault("predicate_edge", pred_e.strip())
+        off_b = getattr(spec_obj, "offset_bytes", None)
+        if isinstance(off_b, int) and not isinstance(off_b, bool):
+            node_attrs.setdefault("indirect_offset_bytes", off_b)
+        max_g = getattr(spec_obj, "max_grid", None)
+        if isinstance(max_g, (tuple, list)) and len(max_g) == 3:
+            node_attrs.setdefault("indirect_max_grid", tuple(int(d) for d in max_g))
+
+    raw_alias = node_attrs.get("indirect_edge")
+    if isinstance(raw_alias, str) and raw_alias.strip():
+        node_attrs.setdefault("indirect_grid_edge", raw_alias.strip())
+
+    if prog is not None:
+        tp_meta = dict(prog.metadata) if prog.metadata else {}
+        meta_alias = tp_meta.get("indirect_edge")
+        if isinstance(meta_alias, str) and meta_alias.strip():
+            node_attrs.setdefault("indirect_grid_edge", meta_alias.strip())
+        for mk in _INDIRECT_GRID_ATTR_KEYS:
+            val = tp_meta.get(mk)
+            if val is not None and (not isinstance(val, str) or val.strip()):
+                node_attrs.setdefault(mk, val)
+        ind_dom = prog.indirect_domain
+        if ind_dom is not None and ind_dom.ragged_extent.offsets_buf:
+            node_attrs.setdefault(
+                "ragged_offsets_edge", str(ind_dom.ragged_extent.offsets_buf)
+            )
+
+    if isinstance(raw_attrs, dict):
+        for mk in _INDIRECT_GRID_ATTR_KEYS:
+            if mk in node_attrs:
+                raw_attrs.setdefault(mk, node_attrs[mk])
+
+
 def lift_mesh_ir_to_tile_graph(ir_graph: Any) -> TileGraph:
     """Lift a full ``MeshIRGraph`` into a hardware-free ``TileGraph``.
 
@@ -1866,6 +1924,7 @@ def lift_mesh_ir_to_tile_graph(ir_graph: Any) -> TileGraph:
                 for mk in ("collective_kind", "wire_codec", "world_size", "is_linear_homomorphic"):
                     if mk in tp_meta:
                         node_attrs.setdefault(mk, tp_meta[mk])
+        _propagate_indirect_grid_attrs(node_attrs, raw_attrs, prog)
 
         raw_id = attrs.get("node_id") or attrs.get("fx_node") or attrs.get("name")
         node_id = str(raw_id) if raw_id else f"n{idx}_{op_family}"

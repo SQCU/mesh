@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from typing import Any, Iterator
 
@@ -35,9 +35,11 @@ from .graph_lowering_dp import (
 )
 from .hardware_model import M5_MAX_NODE, NodeArch
 from .solver_dispatch import (
+    IndirectGridSpec,
     LoweredDispatchArtifact,
     LoweredSolvedGraph,
     _resolve_op_tile_program,
+    extract_indirect_grid_spec,
     lower_solved_tile_graph,
 )
 from .tile_monoid_ir import LoweringISA, TileMonoidProgram
@@ -61,6 +63,21 @@ class MTLSize(ctypes.Structure):
         ("height", ctypes.c_uint64),
         ("depth", ctypes.c_uint64),
     )
+
+
+class MTLDispatchThreadgroupsIndirectArguments(ctypes.Structure):
+    """Metal ``MTLDispatchThreadgroupsIndirectArguments`` (3 x ``uint32`` = 12 bytes)."""
+
+    _fields_ = (
+        ("threadgroups_per_grid_x", ctypes.c_uint32),
+        ("threadgroups_per_grid_y", ctypes.c_uint32),
+        ("threadgroups_per_grid_z", ctypes.c_uint32),
+    )
+
+
+_MTL_INDIRECT_DISPATCH_ARGS_BYTES = ctypes.sizeof(
+    MTLDispatchThreadgroupsIndirectArguments
+)
 
 
 class _ObjCRuntime:
@@ -160,6 +177,14 @@ class _ObjCRuntime:
         )(self._msg_addr)
         self.msg_void_size_size = ctypes.CFUNCTYPE(
             None, ctypes.c_void_p, ctypes.c_void_p, MTLSize, MTLSize
+        )(self._msg_addr)
+        self.msg_void_ptr_u64_size = ctypes.CFUNCTYPE(
+            None,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            MTLSize,
         )(self._msg_addr)
         self.msg_void_blit_copy = ctypes.CFUNCTYPE(
             None,
@@ -468,6 +493,61 @@ class MetalCommandEncoder:
             t_sz,
         )
 
+    def dispatch_indirect(
+        self,
+        pipeline: MetalPipeline,
+        buffers: Sequence[
+            tuple[int, MetalBuffer, int] | tuple[MetalBuffer, int] | MetalBuffer
+        ],
+        indirect_buf: MetalBuffer,
+        indirect_offset_bytes: int,
+        threads_per_tg: tuple[int, int, int],
+        *,
+        const_bindings: Sequence[tuple[int, bytes]] = (),
+    ) -> None:
+        """Bind pipeline/buffers and dispatch GPU-driven indirect threadgroups (zero host readback).
+
+        Reads ``MTLDispatchThreadgroupsIndirectArguments`` (3 x ``uint32``: ``{gx, gy, gz}``)
+        at ``indirect_buf + indirect_offset_bytes`` directly on the GPU.
+        """
+        off = int(indirect_offset_bytes)
+        if off < 0 or (off % 4) != 0:
+            raise ValueError(
+                f"indirect_offset_bytes must be a non-negative multiple of 4, got {off}"
+            )
+        if off + _MTL_INDIRECT_DISPATCH_ARGS_BYTES > indirect_buf.nbytes:
+            raise ValueError(
+                f"indirect_offset_bytes range [{off}, {off + _MTL_INDIRECT_DISPATCH_ARGS_BYTES}) "
+                f"exceeds indirect_buf.nbytes={indirect_buf.nbytes}"
+            )
+        self.set_pipeline(pipeline)
+        for pos, entry in enumerate(buffers):
+            if isinstance(entry, MetalBuffer):
+                self.set_buffer(entry, 0, pos)
+            elif len(entry) == 2:
+                buf_2, buf_off_2 = entry
+                self.set_buffer(buf_2, buf_off_2, pos)
+            else:
+                idx_3, buf_3, buf_off_3 = entry
+                self.set_buffer(buf_3, buf_off_3, idx_3)
+        for idx, raw in const_bindings:
+            self.set_bytes(raw, idx)
+        enc = self._ensure_compute()
+        t_sz = MTLSize(
+            max(1, int(threads_per_tg[0])),
+            max(1, int(threads_per_tg[1])),
+            max(1, int(threads_per_tg[2])),
+        )
+        self._rt.msg_void_ptr_u64_size(
+            enc,
+            self._rt.sel(
+                b"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"
+            ),
+            indirect_buf.handle,
+            off,
+            t_sz,
+        )
+
     def blit_copy(
         self,
         src: MetalBuffer,
@@ -770,6 +850,8 @@ class _MetalKernelDispatch:
     threadgroup: tuple[int, int, int]
     buffer_bindings: tuple[tuple[int, MetalBuffer, int], ...]
     const_bindings: tuple[tuple[int, bytes], ...] = ()
+    indirect_buffer: MetalBuffer | None = None
+    indirect_offset_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -1606,7 +1688,43 @@ class CompiledMetalSolvedGraph:
             )
             self._pipelines.extend(pso_map.values())
             prog = _resolve_op_tile_program(op, solved)
-            dispatches.extend(builder(op, art, prog, pso_map, ctx))
+            op_dispatches = builder(op, art, prog, pso_map, ctx)
+            ind_spec: IndirectGridSpec | None = extract_indirect_grid_spec(op.attrs, prog)
+            if ind_spec is not None and op_dispatches:
+                ind_binding = ctx.edge_bindings.get(
+                    ind_spec.indirect_edge
+                ) or ctx.scratch_bindings.get(ind_spec.indirect_edge)
+                if ind_binding is not None:
+                    ind_off = int(ind_binding.offset) + int(ind_spec.offset_bytes)
+                    if (
+                        ind_off < 0
+                        or (ind_off % 4) != 0
+                        or ind_off + _MTL_INDIRECT_DISPATCH_ARGS_BYTES > ind_binding.buf.nbytes
+                    ):
+                        raise ValueError(
+                            f"Op {op.op_id!r} indirect dispatch range "
+                            f"[{ind_off}, {ind_off + _MTL_INDIRECT_DISPATCH_ARGS_BYTES}) "
+                            f"invalid for edge {ind_spec.indirect_edge!r} (nbytes={ind_binding.buf.nbytes})"
+                        )
+                    op_dispatches[0] = replace(
+                        op_dispatches[0],
+                        indirect_buffer=ind_binding.buf,
+                        indirect_offset_bytes=ind_off,
+                    )
+                else:
+                    op_attr_keys = {str(k) for k, _ in op.attrs}
+                    meta_keys = {str(k) for k, _ in prog.metadata}
+                    explicit_keys = {
+                        "indirect_grid_spec",
+                        "indirect_grid_edge",
+                        "indirect_edge",
+                    }
+                    if op_attr_keys & explicit_keys or meta_keys & explicit_keys:
+                        raise KeyError(
+                            f"Unbound indirect grid edge {ind_spec.indirect_edge!r} "
+                            f"for op {op.op_id!r}"
+                        )
+            dispatches.extend(op_dispatches)
         self._dispatches = tuple(dispatches)
 
     @property
@@ -1669,12 +1787,22 @@ class CompiledMetalSolvedGraph:
 
         enc = self.device.new_command_encoder()
         for d in self._dispatches:
-            enc.set_pipeline(d.pipeline)
-            for idx, buf, off in d.buffer_bindings:
-                enc.set_buffer(buf, off, idx)
-            for idx, raw in d.const_bindings:
-                enc.set_bytes(raw, idx)
-            enc.dispatch(d.grid, d.threadgroup)
+            if d.indirect_buffer is not None:
+                enc.dispatch_indirect(
+                    d.pipeline,
+                    d.buffer_bindings,
+                    d.indirect_buffer,
+                    d.indirect_offset_bytes,
+                    d.threadgroup,
+                    const_bindings=d.const_bindings,
+                )
+            else:
+                enc.set_pipeline(d.pipeline)
+                for idx, buf, off in d.buffer_bindings:
+                    enc.set_buffer(buf, off, idx)
+                for idx, raw in d.const_bindings:
+                    enc.set_bytes(raw, idx)
+                enc.dispatch(d.grid, d.threadgroup)
         for wb in self._writebacks:
             enc.blit_copy(
                 wb.src_buf, wb.src_offset, wb.dst_buf, wb.dst_offset, wb.size
@@ -1725,6 +1853,7 @@ class CompiledMetalSolvedGraph:
 
 __all__ = [
     "CompiledMetalSolvedGraph",
+    "MTLDispatchThreadgroupsIndirectArguments",
     "MTLSize",
     "MetalBuffer",
     "MetalCommandEncoder",

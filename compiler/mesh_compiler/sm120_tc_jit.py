@@ -398,6 +398,40 @@ def _emit_tc_load_tile_fn(
     ]
 
 
+def _resolve_trans_flags(prog: TileMonoidProgram | None) -> tuple[bool, bool]:
+    if prog is None:
+        return False, True
+    meta = dict(prog.metadata)
+    return bool(meta.get("trans_a", False)), bool(meta.get("trans_b", True))
+
+
+def _emit_load_tile_strided_smem(
+    fn_name: str, swz_fn: str, *, elem_bytes: int, bk_v4: int, threads: int
+) -> list[str]:
+    """Emit strided (transposed K-major) global->XOR-swizzled SMEM tile loader."""
+    elem_ty, epv = ("uint16_t" if elem_bytes == 2 else "uint8_t"), 16 // elem_bytes
+    return [
+        f"__device__ __forceinline__ void {fn_name}(",
+        f"    u128_t* __restrict__ smem, const {elem_ty}* __restrict__ src,",
+        "    int32_t max_rows, int32_t K, int32_t r0, int32_t k0, int tid, int rows) {",
+        f"    constexpr int BK_V4 = {bk_v4}; constexpr int THREADS = {threads};",
+        "    const int total_v4 = rows * BK_V4;",
+        "    #pragma unroll",
+        "    for (int idx = tid; idx < total_v4; idx += THREADS) {",
+        "        const int r = idx / BK_V4; const int c16 = idx - r * BK_V4;",
+        f"        const int32_t rg = r0 + r; const int32_t kg = k0 + c16 * {epv};",
+        f"        u128_t* dst = &smem[r * BK_V4 + {swz_fn}(r, c16)];",
+        "        if (rg >= max_rows || kg >= K) { *dst = u128_t{0U, 0U, 0U, 0U}; } else {",
+        f"            alignas(16) {elem_ty} tmp[{epv}];",
+        f"            #pragma unroll\n            for (int u = 0; u < {epv}; ++u)",
+        "                tmp[u] = (kg + u < K) ? src[static_cast<int64_t>(kg + u) * max_rows + rg] : 0U;",
+        "            *dst = *reinterpret_cast<const u128_t*>(tmp);",
+        "        }",
+        "    }",
+        "}",
+    ]
+
+
 def _emit_tc_load_quant_a_fn(
     fn_name: str,
     swz_fn: str,
@@ -627,6 +661,8 @@ def _emit_tc_gemm_kloop(
     kt_start_prefix: str = "",
     codec_decode_fn: str | None = None,
     a_load_fn: str | None = None,
+    load_a_fn: str | None = None,
+    load_b_fn: str | None = None,
     per_block_scale: bool = False,
     indent: str = "    ",
 ) -> list[str]:
@@ -636,6 +672,8 @@ def _emit_tc_gemm_kloop(
     kb_nxt_expr = f"({kt_start_prefix}next_kt)" if kt_start_prefix else "next_kt"
     k_st_expr = f"{kb_st_expr} * {bk_expr}"
     k_nxt_expr = f"{kb_nxt_expr} * {bk_expr}"
+    eff_load_a = load_a_fn or load_fn
+    eff_load_b = load_b_fn or load_fn
 
     def _a_load_line(smem_expr: str, k_expr: str, ind: str) -> str:
         if a_load_fn is not None:
@@ -643,13 +681,13 @@ def _emit_tc_gemm_kloop(
                 f"{ind}{a_load_fn}({smem_expr}, A, A_scales, a_batch_off, "
                 f"a_total_scale_blks, M, {k_var}, m0, {k_expr}, tid, BM);"
             )
-        return f"{ind}{load_fn}({smem_expr}, {a_ptr}, M, {k_var}, m0, {k_expr}, tid, BM);"
+        return f"{ind}{eff_load_a}({smem_expr}, {a_ptr}, M, {k_var}, m0, {k_expr}, tid, BM);"
 
     prologue_b = (
         [f"{indent}        {codec_decode_fn}({sb_all} + st * {stage_b_v4}, {kb_st_expr});"]
         if codec_decode_fn is not None
         else [
-            f"{indent}        {load_fn}({sb_all} + st * {stage_b_v4}, {b_ptr}, N, {k_var}, n0, {k_st_expr}, tid, BN);"
+            f"{indent}        {eff_load_b}({sb_all} + st * {stage_b_v4}, {b_ptr}, N, {k_var}, n0, {k_st_expr}, tid, BN);"
         ]
     )
     prologue = [
@@ -675,7 +713,7 @@ def _emit_tc_gemm_kloop(
             []
             if codec_decode_fn is not None
             else [
-                f"{ind2}    {load_fn}({sb_all} + nxt_st * {stage_b_v4}, {b_ptr}, N, {k_var}, n0, {k_nxt_expr}, tid, BN);"
+                f"{ind2}    {eff_load_b}({sb_all} + nxt_st * {stage_b_v4}, {b_ptr}, N, {k_var}, n0, {k_nxt_expr}, tid, BN);"
             ]
         ),
         f"{ind2}    cp_async_commit();",
@@ -864,6 +902,8 @@ def _emit_tc_gemm_kernel(
     per_block_scale: bool = False,
     partial_store: bool = False,
     extra_smem_bytes: int = 0,
+    trans_a: bool = False,
+    trans_b: bool = True,
 ) -> Sm120TcKernelSource:
     """Composable single-stratum SM120 TC-GEMM kernel assembler."""
     warps_m, warps_n, _total_warps, threads, warp_m16, warp_n16 = _tc_gemm_warp_layout(bm, bn)
@@ -885,6 +925,12 @@ def _emit_tc_gemm_kernel(
         if a_load_fn is not None
         else []
     )
+    strided_fn = f"{load_fn_name}_strided" if (trans_a or not trans_b) else None
+    strided_lines = (
+        _emit_load_tile_strided_smem(strided_fn, swz_fn_name, elem_bytes=elem_bytes, bk_v4=bk_v4, threads=threads)
+        if strided_fn is not None
+        else []
+    )
 
     body_lines = [
         _TC_NVRTC_PRELUDE,
@@ -894,6 +940,7 @@ def _emit_tc_gemm_kernel(
         *_emit_tc_load_tile_fn(
             load_fn_name, swz_fn_name, elem_bytes=elem_bytes, bk_v4=bk_v4, threads=threads
         ),
+        *strided_lines,
         *a_load_lines,
         f'extern "C" __global__ void __launch_bounds__({threads})',
         f"{kname}(",
@@ -936,6 +983,8 @@ def _emit_tc_gemm_kernel(
             kt_start_prefix=kt_start_prefix,
             codec_decode_fn=codec_decode_fn,
             a_load_fn=a_load_fn,
+            load_a_fn=strided_fn if trans_a else load_fn_name,
+            load_b_fn=strided_fn if (not trans_b and codec_decode_fn is None) else load_fn_name,
             per_block_scale=per_block_scale,
         ),
         *_emit_tc_gemm_store_epilogue(
@@ -964,6 +1013,49 @@ def _emit_tc_gemm_kernel(
         smem_bytes=smem_bytes,
         features=tuple(final_feats),
     )
+
+
+def _setup_tc_b_operand(
+    *,
+    a_param: tuple[str, str, str],
+    out_param: tuple[str, str, str],
+    extra_params: Sequence[tuple[str, str, str]],
+    weight_micro: CodecMicroProgram | None,
+    decode_fn_name: str,
+    swz_fn: str,
+    total_warps: int,
+    threads: int,
+    extra_helpers: list[str],
+    setup_lines: list[str],
+) -> tuple[list[tuple[str, str, str]], str | None, str | None, int, list[str]]:
+    dim_params = [
+        out_param,
+        ("int32_t batch", "batch", "i32"),
+        ("int32_t M", "M", "i32"),
+        ("int32_t N", "N", "i32"),
+        ("int32_t K", "K", "i32"),
+        *extra_params,
+    ]
+    if weight_micro is not None:
+        lut_lines, lut_overrides, lut_smem_bytes, lut_feats = _plan_sm120_cta_lut_preload(
+            weight_micro, "W_", smem_base_expr="smem_raw + STAGES * (STAGE_A_V4 + STAGE_B_V4)", threads=threads
+        )
+        codec_params, codec_call_args = _tc_codec_params_and_call_args(
+            weight_micro, "W_", "blk_idx", "static_cast<int64_t>(kb)", ptr_overrides=lut_overrides
+        )
+        extra_helpers.extend([_TC_NVRTC_FP16_HELPERS, emit_codec_cuda(weight_micro, decode_fn_name)])
+        codec_call_str = ", ".join([*codec_call_args, "static_cast<uint32_t>(lane)", "wa", "wb"])
+        setup_lines.append("    const int32_t n_blocks = K >> 6;")
+        setup_lines.extend(lut_lines)
+        setup_lines.extend(
+            _emit_tc_codec_decode_b_lambda(
+                "decode_b_tile", total_warps=total_warps, bk_v4_expr="BK_V4", swz_fn=swz_fn,
+                n_blocks_var="n_blocks", codec_fn_name=decode_fn_name, codec_call_str=codec_call_str,
+            )
+        )
+        return [a_param, *codec_params, *dim_params], None, "decode_b_tile", lut_smem_bytes, lut_feats
+    setup_lines.append("    const uint16_t* B_b = B + static_cast<int64_t>(b) * N * K;")
+    return [a_param, ("const uint16_t* __restrict__ B", "B", "ptr"), *dim_params], "B_b", None, 0, []
 
 
 def lower_tc_gemm_to_sm120_cuda(
@@ -1012,6 +1104,9 @@ def lower_tc_gemm_to_sm120_cuda(
             )
     eff_out_bf16 = _resolve_out_bf16(prog, out_bf16)
     eff_act = _resolve_act_codomain(prog, act_codomain)
+    trans_a, trans_b = _resolve_trans_flags(prog)
+    if (trans_a and eff_act != "bf16") or (not trans_b and weight_micro is not None):
+        raise ValueError(f"Strided trans_a={trans_a}/trans_b={trans_b} requires BF16 operand without codec/quant")
     a_param, a_setup, extra_helpers, act_sig, act_feats = _tc_act_stage_spec(eff_act)
     eff_eps = _collect_prog_epilogues(prog, epilogue_ops)
     ep_fn_lines, ep_params, ep_feats, ep_call_suffix = _emit_epilogue_fn(
@@ -1020,6 +1115,7 @@ def lower_tc_gemm_to_sm120_cuda(
     warps_m, warps_n, total_warps, threads, _, _ = _tc_gemm_warp_layout(bm, bn)
 
     ep_sig = "_".join(op.kind for op in eff_eps) if eff_eps else "id"
+    trans_sig = f"_ta{int(trans_a)}_tb{int(trans_b)}" if (trans_a, trans_b) != (False, True) else ""
     codec_sig = (
         f"_wc{int(round(weight_micro.effective_bpe * 100))}"
         if weight_micro is not None
@@ -1028,73 +1124,20 @@ def lower_tc_gemm_to_sm120_cuda(
     base_name = prog.name if prog is not None else "gemm"
     kname = _sanitize_ident(
         kernel_name
-        or f"sm120_tc_gemm_{base_name}_{bm}x{bn}x{eff_bk}_s{stages}{act_sig}{codec_sig}_{ep_sig}"
+        or f"sm120_tc_gemm_{base_name}_{bm}x{bn}x{eff_bk}_s{stages}{act_sig}{trans_sig}{codec_sig}_{ep_sig}"
     )
 
     o_ty = "uint16_t" if eff_out_bf16 else "float"
-    lut_smem_bytes = 0
-    lut_feats: list[str] = []
     setup_lines: list[str] = [
         *a_setup,
         "    const int64_t o_batch = static_cast<int64_t>(b) * M * N;",
         "    const int32_t num_k_tiles = (K + BK - 1) / BK;",
     ]
-    if weight_micro is not None:
-        lut_lines, lut_overrides, lut_smem_bytes, lut_feats = _plan_sm120_cta_lut_preload(
-            weight_micro,
-            "W_",
-            smem_base_expr="smem_raw + STAGES * (STAGE_A_V4 + STAGE_B_V4)",
-            threads=threads,
-        )
-        codec_params, codec_call_args = _tc_codec_params_and_call_args(
-            weight_micro,
-            "W_",
-            "blk_idx",
-            "static_cast<int64_t>(kb)",
-            ptr_overrides=lut_overrides,
-        )
-        codec_fn_name = f"{kname}_decode_w"
-        extra_helpers.extend([_TC_NVRTC_FP16_HELPERS, emit_codec_cuda(weight_micro, codec_fn_name)])
-        codec_call_str = ", ".join([*codec_call_args, "static_cast<uint32_t>(lane)", "wa", "wb"])
-        params: list[tuple[str, str, str]] = [
-            a_param,
-            *codec_params,
-            (f"{o_ty}* __restrict__ O", "O", "ptr"),
-            ("int32_t batch", "batch", "i32"),
-            ("int32_t M", "M", "i32"),
-            ("int32_t N", "N", "i32"),
-            ("int32_t K", "K", "i32"),
-            *ep_params,
-        ]
-        setup_lines.append("    const int32_t n_blocks = K >> 6;")
-        setup_lines.extend(lut_lines)
-        setup_lines.extend(
-            _emit_tc_codec_decode_b_lambda(
-                "decode_b_tile",
-                total_warps=total_warps,
-                bk_v4_expr="BK_V4",
-                swz_fn="tc_gemm_swz",
-                n_blocks_var="n_blocks",
-                codec_fn_name=codec_fn_name,
-                codec_call_str=codec_call_str,
-            )
-        )
-        b_ptr: str | None = None
-        codec_decode_fn: str | None = "decode_b_tile"
-    else:
-        params = [
-            a_param,
-            ("const uint16_t* __restrict__ B", "B", "ptr"),
-            (f"{o_ty}* __restrict__ O", "O", "ptr"),
-            ("int32_t batch", "batch", "i32"),
-            ("int32_t M", "M", "i32"),
-            ("int32_t N", "N", "i32"),
-            ("int32_t K", "K", "i32"),
-            *ep_params,
-        ]
-        setup_lines.append("    const uint16_t* B_b = B + static_cast<int64_t>(b) * N * K;")
-        b_ptr = "B_b"
-        codec_decode_fn = None
+    params, b_ptr, codec_decode_fn, lut_smem_bytes, lut_feats = _setup_tc_b_operand(
+        a_param=a_param, out_param=(f"{o_ty}* __restrict__ O", "O", "ptr"), extra_params=ep_params,
+        weight_micro=weight_micro, decode_fn_name=f"{kname}_decode_w", swz_fn="tc_gemm_swz",
+        total_warps=total_warps, threads=threads, extra_helpers=extra_helpers, setup_lines=setup_lines,
+    )
 
     feat_list = [
         "mma.sync.m16n8k16.bf16",
@@ -1148,6 +1191,8 @@ def lower_tc_gemm_to_sm120_cuda(
         codec_decode_fn=codec_decode_fn,
         act_codomain=eff_act,
         extra_smem_bytes=lut_smem_bytes,
+        trans_a=trans_a,
+        trans_b=trans_b,
     )
 
 
@@ -1311,6 +1356,9 @@ def lower_tc_splitk_gemm_to_sm120_cuda(
         type_check_program(prog, skip_fwht=skip_fwht, weight_codec=weight_codec)
     eff_out_bf16 = _resolve_out_bf16(prog, out_bf16)
     eff_act = _resolve_act_codomain(prog, act_codomain)
+    trans_a, trans_b = _resolve_trans_flags(prog)
+    if (trans_a and eff_act != "bf16") or (not trans_b and weight_micro is not None):
+        raise ValueError(f"Strided trans_a={trans_a}/trans_b={trans_b} requires BF16 operand without codec/quant")
     a_param, a_setup, s1_extra_helpers, act_sig, act_feats = _tc_act_stage_spec(eff_act)
     eff_eps = _collect_prog_epilogues(prog, epilogue_ops)
     ep_fn_lines, ep_params, ep_feats, ep_call_suffix = _emit_epilogue_fn(
@@ -1319,6 +1367,7 @@ def lower_tc_splitk_gemm_to_sm120_cuda(
     warps_m, warps_n, total_warps, threads, _, _ = _tc_gemm_warp_layout(bm, bn)
 
     ep_sig = "_".join(op.kind for op in eff_eps) if eff_eps else "id"
+    trans_sig = f"_ta{int(trans_a)}_tb{int(trans_b)}" if (trans_a, trans_b) != (False, True) else ""
     codec_sig = (
         f"_wc{int(round(weight_micro.effective_bpe * 100))}"
         if weight_micro is not None
@@ -1327,13 +1376,11 @@ def lower_tc_splitk_gemm_to_sm120_cuda(
     base_name = prog.name if prog is not None else "gemm"
     kbase = _sanitize_ident(
         kernel_name
-        or f"sm120_tc_splitk{eff_sk}_{base_name}_{bm}x{bn}x{eff_bk}_s{stages}{act_sig}{codec_sig}_{ep_sig}"
+        or f"sm120_tc_splitk{eff_sk}_{base_name}_{bm}x{bn}x{eff_bk}_s{stages}{act_sig}{trans_sig}{codec_sig}_{ep_sig}"
     )
     s1_name = _sanitize_ident(f"{kbase}_s1_partial")
     s2_name = _sanitize_ident(f"{kbase}_s2_reduce")
 
-    lut_smem_bytes = 0
-    lut_feats: list[str] = []
     s1_setup_lines: list[str] = [
         *a_setup,
         "    const int64_t p_base = (static_cast<int64_t>(b) * SPLIT_K + sp) * M * N;",
@@ -1344,60 +1391,11 @@ def lower_tc_splitk_gemm_to_sm120_cuda(
         "    if (kt_end > total_k_tiles) kt_end = total_k_tiles;",
         "    const int32_t slice_tiles = (kt_end > kt_start) ? (kt_end - kt_start) : 0;",
     ]
-    if weight_micro is not None:
-        lut_lines, lut_overrides, lut_smem_bytes, lut_feats = _plan_sm120_cta_lut_preload(
-            weight_micro,
-            "W_",
-            smem_base_expr="smem_raw + STAGES * (STAGE_A_V4 + STAGE_B_V4)",
-            threads=threads,
-        )
-        codec_params, codec_call_args = _tc_codec_params_and_call_args(
-            weight_micro,
-            "W_",
-            "blk_idx",
-            "static_cast<int64_t>(kb)",
-            ptr_overrides=lut_overrides,
-        )
-        codec_fn_name = f"{s1_name}_decode_w"
-        s1_extra_helpers.extend([_TC_NVRTC_FP16_HELPERS, emit_codec_cuda(weight_micro, codec_fn_name)])
-        codec_call_str = ", ".join([*codec_call_args, "static_cast<uint32_t>(lane)", "wa", "wb"])
-        s1_params: list[tuple[str, str, str]] = [
-            a_param,
-            *codec_params,
-            ("float* __restrict__ Partial", "Partial", "ptr"),
-            ("int32_t batch", "batch", "i32"),
-            ("int32_t M", "M", "i32"),
-            ("int32_t N", "N", "i32"),
-            ("int32_t K", "K", "i32"),
-        ]
-        s1_setup_lines.append("    const int32_t n_blocks = K >> 6;")
-        s1_setup_lines.extend(lut_lines)
-        s1_setup_lines.extend(
-            _emit_tc_codec_decode_b_lambda(
-                "decode_b_tile",
-                total_warps=total_warps,
-                bk_v4_expr="BK_V4",
-                swz_fn="tc_sk_swz",
-                n_blocks_var="n_blocks",
-                codec_fn_name=codec_fn_name,
-                codec_call_str=codec_call_str,
-            )
-        )
-        s1_b_ptr: str | None = None
-        s1_codec_decode_fn: str | None = "decode_b_tile"
-    else:
-        s1_params = [
-            a_param,
-            ("const uint16_t* __restrict__ B", "B", "ptr"),
-            ("float* __restrict__ Partial", "Partial", "ptr"),
-            ("int32_t batch", "batch", "i32"),
-            ("int32_t M", "M", "i32"),
-            ("int32_t N", "N", "i32"),
-            ("int32_t K", "K", "i32"),
-        ]
-        s1_setup_lines.append("    const uint16_t* B_b = B + static_cast<int64_t>(b) * N * K;")
-        s1_b_ptr = "B_b"
-        s1_codec_decode_fn = None
+    s1_params, s1_b_ptr, s1_codec_decode_fn, lut_smem_bytes, lut_feats = _setup_tc_b_operand(
+        a_param=a_param, out_param=("float* __restrict__ Partial", "Partial", "ptr"), extra_params=(),
+        weight_micro=weight_micro, decode_fn_name=f"{s1_name}_decode_w", swz_fn="tc_sk_swz",
+        total_warps=total_warps, threads=threads, extra_helpers=s1_extra_helpers, setup_lines=s1_setup_lines,
+    )
 
     s1_features = [
         "mma.sync.m16n8k16.bf16",
@@ -1457,6 +1455,8 @@ def lower_tc_splitk_gemm_to_sm120_cuda(
         kt_start_prefix="kt_start + ",
         partial_store=True,
         extra_smem_bytes=lut_smem_bytes,
+        trans_a=trans_a,
+        trans_b=trans_b,
     )
 
     o_ty = "uint16_t" if eff_out_bf16 else "float"

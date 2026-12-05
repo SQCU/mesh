@@ -133,18 +133,18 @@ flowchart TD
 | **#2** | 4 overlapping codec layers (`codec`, `codec_registry`, `codec_algebra`, `WireCodecSpec`) + C mirrors | Type Authority | `A2` | `[x]` Wave A |
 | **#3** | Unsynthesized `magnitude_ir` × `basis_gauge_types` × `ortho_weight_absorb` × `bisim_rewrites` | Type Authority | `A4` | `[x]` Wave A |
 | **#4** | Two parallel tile-geometry algebras (`tile_algebra.py` vs `tile_monoid_ir` + `TileIndexMap`) | Type Authority | `A3` | `[x]` Wave A |
-| **#5** | Unclosed `SPEC-total-closure` §3.2 orphaned shaders & §4 coverage holes | Type Authority | `A4`, `C2` | `[~]` A4 done (`C2` open) |
+| **#5** | Unclosed `SPEC-total-closure` §3.2 orphaned shaders & §4 coverage holes | Type Authority | `A4`, `C2` | `[x]` Wave A+C (`codec_micro_ir` closed; orphan shader cleanup in `F3`) |
 | **#6** | Half-migrated container erasure (`algebra.py` dual APIs, raw dtype sites in `fx_metal`/runners) | Type Authority | `A1`, `F2` | `[~]` A1 done (`F2` open) |
 | **#7** | Two disjoint whole-graph solvers (`graph_lowering_dp` vs `graph_solver`/`cluster_solver`/`placement_ir`) | Solvers | `B2` | `[x]` Wave B |
 | **#8** | 4 disjoint page-table/memory/capacity allocators (`wave_arena_ir`, `page_table_solver`, `vram_capacity`, `rdma/allocate.py`) | Solvers | `B1` | `[x]` Wave B (dir-safe; `page_table_solver` cutover in `F3`) |
-| **#9** | 3 AD engines (`tile_graph_ad`, `adjoint_tape`, `fabric_flow_ir`) + 3 hand-authored BWD engines | Solvers | `C3` | `[ ]` |
+| **#9** | 3 AD engines (`tile_graph_ad`, `adjoint_tape`, `fabric_flow_ir`) + 3 hand-authored BWD engines | Solvers | `C3` | `[x]` Wave C (`transfer`+extended VJPs unified; `adjoint_tape` deletion in `F2`) |
 | **#10** | 3 FX lifters (`fx_lower`, `fx_cuda_sass`, `fx_metal`) + `numerics_ir` rewrites + `fx_einsum_desugar` split | Solvers | `D1` | `[ ]` |
 | **#11** | Entry-A (`FXSubgraph`) vs Entry-B (`CompiledOpPlan`) stalled (`whole_model_lift.py` 0 importers) | Solvers | `F1` | `[ ]` |
 | **#12** | Symbolic `shape_family.py` unwired from `SolvedTileGraph` & SM120 | Solvers | `B3` | `[x]` Wave B |
 | **#13** | Orphaned `sm120_pareto_registry.py` duplicating polytope selector & `DataDomain` | Solvers | `B3` | `[x]` Wave B (deleted) |
-| **#14** | 17 `_AOT_PASSTHROUGH_OPS` in `graph_lowering_dp` (22 `_AOT_OP_HANDLERS` in `sm120_backend`) | Op Coverage | `C1`, `C2` | `[ ]` |
-| **#15** | 47 C-only `MG_OP_*` ops in `rdma/mesh-graph.h` (`125` C vs `79` Py) + `MG_OP_OPT_MUON_NS` Py-only | Op Coverage | `C5` | `[ ]` |
-| **#16** | Static-graph vs data-dependent control flow (`adaptive_k`, `moe_rel_ops`, `depth_loop_rel_ops`, `saguaro`, `pool_transaction_graph`) | Op Coverage | `C4` | `[ ]` |
+| **#14** | 17 `_AOT_PASSTHROUGH_OPS` in `graph_lowering_dp` (22 `_AOT_OP_HANDLERS` in `sm120_backend`) | Op Coverage | `C1`, `C2` | `[~]` Wave C (`linear_dx`/`linear_dw`/`bias_add`/`zero_f32` lifted; remaining in `D2`/`D3`) |
+| **#15** | 47 C-only `MG_OP_*` ops in `rdma/mesh-graph.h` (`125` C vs `79` Py) + `MG_OP_OPT_MUON_NS` Py-only | Op Coverage | `C5` | `[~]` Wave C (`abi_schema` parity tracker live; C-macro burn-down in `D`/`F`) |
+| **#16** | Static-graph vs data-dependent control flow (`adaptive_k`, `moe_rel_ops`, `depth_loop_rel_ops`, `saguaro`, `pool_transaction_graph`) | Op Coverage | `C4` | `[x]` Wave C (`IndirectGridSpec` + live Metal `dispatch_indirect`) |
 | **#17** | Remaining work-ticket T1–T5 shims (`sm120_draft_backend.py`, dual `fx_metal` entrypoints) | Op Coverage | `F2` | `[ ]` |
 | **#18** | 4 overlapping Apple Silicon Metal execution/codegen stacks (`metal_solved_exec`, `fx_metal`+`air_emitter`, `mesh-graph.mm`, `torch-mesh`) | Backends | `D1`, `F3` | `[ ]` |
 | **#19** | 4 overlapping SM120 codegen/kernel stacks (`tc_jit`+`jit_codegen`, 6 `*_sass.py`, `csrc/*.cu`, `sm120_runtime`) | Backends | `D2` | `[ ]` |
@@ -156,7 +156,7 @@ flowchart TD
 | **#25** | 5 disjoint synchronization, hazard & memory-ordering models | Transport | `E2` | `[ ]` |
 | **#26** | 6 disjoint memory-layout, alignment, stride & swizzle systems | Transport | `A3` | `[x]` Wave A |
 | **#27** | Fragmented FFI (`21` modules `dlopen`ing `11` libs) + `25` `subprocess` calls across `7` modules | Infrastructure | `E3` | `[ ]` |
-| **#28** | Partial `abi_schema.py` coverage (`mesh-graph.h`, `mesh-caps.h`, `mesh-wcodec.h`, `mesh-kvcodec.h` manual) | Transport | `C5` | `[ ]` |
+| **#28** | Partial `abi_schema.py` coverage (`mesh-graph.h`, `mesh-caps.h`, `mesh-wcodec.h`, `mesh-kvcodec.h` manual) | Transport | `C5` | `[x]` Wave C (`MG_OP_*` C/Py parity + generator wired in `abi_schema.py`) |
 | **#29** | `rdma/` Python utilities (`8,529 LoC`: `allocate.py`, `mesh_nodes.py`, `whole.py`, `torch-mesh/`) duplicating `mesh_compiler` | Infrastructure | `E4` | `[ ]` |
 | **#30** | 12+ hidden `os.environ` control-plane overrides bypassing the parametric solver | Policy | `E4` | `[ ]` |
 | **#31** | 5 separate numeric-soundness & error-budget models + `dtype_lint.py` outside `architecture_lint.py` | Policy | `B4` | `[x]` Wave B |
