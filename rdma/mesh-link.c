@@ -98,6 +98,7 @@ static inline struct mesh_lanes *lanes_of(const struct link *l,uint32_t s){ retu
 /* the SGE of an exact byte span of the region (a page's frames: within one registration extent, the pool's carve) */
 _Static_assert(MESH_DMA_EXTENT==MESH_EXTENT,"span validation matches registration geometry");
 static inline struct ibv_sge dma_span(const struct link *l,struct mesh_dma_span span){
+  if(l->direct_nhi)return (struct ibv_sge){0};
   const uint64_t at=span.offset-M->data_off;
   return (struct ibv_sge){.addr=(uintptr_t)l->device.wire+at,.length=(uint32_t)span.bytes,
     .lkey=l->device.extent_mrs[at/MESH_EXTENT]->lkey};
@@ -275,21 +276,37 @@ static int receives_post(struct link *l,uint32_t j,const uint32_t *page,uint32_t
   struct mesh_switch *sw=switch_of();
   struct mesh_switch_lane *x=sw->lane+switch_lane(l->index,j);
   struct lane_state *state=l->lane+j;
-  const struct mesh_queue *queue=l->provider.queues+j;
   const uint32_t f=mesh_switch_lane_frames(j);
   const uint64_t fbytes=(uint64_t)f*MESH_PAGE_BYTES;
   const uint64_t first=atomic_load_explicit(&x->rx_posted,memory_order_relaxed);
-  struct ibv_recv_wr request[RECEIVE_BATCH];struct ibv_sge span[RECEIVE_BATCH];
-  for(uint32_t k=0;k<n;k++){
-    const uint64_t at=first+k;
-    x->rx_ring[at%MESH_SWITCH_FLIGHT]=page[k];
-    span[k]=dma_span(l,(struct mesh_dma_span){mesh_page_offset(M,page[k]),fbytes});
-    request[k]=(struct ibv_recv_wr){.wr_id=((uint64_t)j<<48)|(at&((UINT64_C(1)<<48)-1)),.sg_list=span+k,.num_sge=1};
-    if(k)request[k-1].next=request+k;
+  uint32_t made=0;
+  int error=0;
+  if(l->direct_nhi){
+    struct mesh_nhi_chan *ch=&l->nhi[j];
+    for(uint32_t k=0;k<n;k++){
+      const uint32_t inflight=(uint32_t)(((uint16_t)(ch->rx_prod-ch->rx_cons))&ch->mask);
+      if(inflight+f>=ch->ring_size || (l->nhi_rx_t[j]-l->nhi_rx_h[j])>=MESH_NHI_WR_RING){error=ENOBUFS;break;}
+      const uint64_t at=first+k;
+      x->rx_ring[at%MESH_SWITCH_FLIGHT]=page[k];
+      mesh_nhi_post_rx_off(ch,(uint64_t)page[k]*MESH_PAGE_BYTES,f);
+      l->nhi_rx_wr[j][l->nhi_rx_t[j]++&(MESH_NHI_WR_RING-1u)]=((uint64_t)j<<48)|(at&((UINT64_C(1)<<48)-1));
+      made++;
+    }
+    if(made)mesh_nhi_ring_rx(ch);
+  }else{
+    const struct mesh_queue *queue=l->provider.queues+j;
+    struct ibv_recv_wr request[RECEIVE_BATCH];struct ibv_sge span[RECEIVE_BATCH];
+    for(uint32_t k=0;k<n;k++){
+      const uint64_t at=first+k;
+      x->rx_ring[at%MESH_SWITCH_FLIGHT]=page[k];
+      span[k]=dma_span(l,(struct mesh_dma_span){mesh_page_offset(M,page[k]),fbytes});
+      request[k]=(struct ibv_recv_wr){.wr_id=((uint64_t)j<<48)|(at&((UINT64_C(1)<<48)-1)),.sg_list=span+k,.num_sge=1};
+      if(k)request[k-1].next=request+k;
+    }
+    struct ibv_recv_wr *bad=NULL;
+    error=queue->receive(queue->pair,request,&bad);
+    made=error?(bad>=request && bad<request+n?(uint32_t)(bad-request):0):n;
   }
-  struct ibv_recv_wr *bad=NULL;
-  const int error=queue->receive(queue->pair,request,&bad);
-  const uint32_t made=error?(bad>=request && bad<request+n?(uint32_t)(bad-request):0):n;
   atomic_store_explicit(&x->rx_posted,first+made,memory_order_release);
   for(uint32_t k=made;k<n;k++)mesh_page_release_run(M,page[k],f);
   state->posted+=made;
@@ -323,14 +340,28 @@ static void switch_receives(struct link *l,uint32_t j){
 static int sends_post(struct link *l,uint32_t j,struct ibv_send_wr *request,uint32_t n,uint64_t first){
   struct mesh_switch *sw=switch_of();
   struct mesh_switch_lane *x=sw->lane+switch_lane(l->index,j);
-  const struct mesh_queue *queue=l->provider.queues+j;
   const uint32_t f=mesh_switch_lane_frames(j);
   const uint64_t fbytes=(uint64_t)f*MESH_PAGE_BYTES;
-  struct ibv_send_wr *bad=NULL;
   const uint64_t posting=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-  const int error=queue->send(queue->pair,request,&bad);
+  uint32_t made=0;
+  int error=0;
+  if(l->direct_nhi){
+    struct mesh_nhi_chan *ch=&l->nhi[j];
+    for(uint32_t k=0;k<n;k++){
+      if(mesh_nhi_tx_inflight(ch)+f>=ch->ring_size || (l->nhi_tx_t[j]-l->nhi_tx_h[j])>=MESH_NHI_WR_RING){error=ENOBUFS;break;}
+      const uint32_t pg=x->flight[(first+k)%MESH_SWITCH_FLIGHT].page;
+      mesh_nhi_post_tx_off(ch,(uint64_t)pg*MESH_PAGE_BYTES,(uint32_t)fbytes);
+      l->nhi_tx_wr[j][l->nhi_tx_t[j]++&(MESH_NHI_WR_RING-1u)]=((uint64_t)j<<48)|((first+k)&((UINT64_C(1)<<48)-1));
+      made++;
+    }
+    if(made)mesh_nhi_ring_tx(ch);
+  }else{
+    const struct mesh_queue *queue=l->provider.queues+j;
+    struct ibv_send_wr *bad=NULL;
+    error=queue->send(queue->pair,request,&bad);
+    made=error?(bad>=request && bad<request+n?(uint32_t)(bad-request):0):n;
+  }
   const uint64_t posted=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-  const uint32_t made=error?(bad>=request && bad<request+n?(uint32_t)(bad-request):0):n;
   if(made<n)atomic_store_explicit(&x->posted,first+made,memory_order_relaxed);
   atomic_store_explicit(&lanes_of(l,j/2)->posts[0].posted[j&1],first+made,memory_order_relaxed);
   MESH_SWITCH_COUNT(sw,l->index,post_call_ns,posted-posting);
@@ -580,10 +611,60 @@ static void switch_sends(struct link *l,uint32_t served,const uint64_t *line){
   }
 }
 
+static int nhi_poll_tx(struct link *l,uint32_t served,struct ibv_wc *done,int cap){
+  int count=0;
+  for(uint32_t j=0;j<MESH_NHI_MAX_LANES && count<cap;j++){
+    if(!(served>>j&1u))continue;
+    struct mesh_nhi_chan *ch=&l->nhi[j];
+    const uint32_t f=mesh_switch_lane_frames(j);
+    while(count<cap && l->nhi_tx_h[j]!=l->nhi_tx_t[j]){
+      const uint16_t last=(uint16_t)((ch->tx_cons+f-1u)&ch->mask);
+      const uint32_t c=__atomic_load_n(&ch->tx_ring[last].ctrl,__ATOMIC_RELAXED);
+      if((c&MESH_NHI_CTRL_DD)==0u)break;
+      __asm__ volatile("dmb ishld" ::: "memory");
+      uint32_t err=0;
+      for(uint32_t q=0;q<f;q++){
+        const uint16_t idx=(uint16_t)((ch->tx_cons+q)&ch->mask);
+        if(ch->tx_ring[idx].err!=0u)err=ch->tx_ring[idx].err;
+      }
+      ch->tx_cons=(uint16_t)((ch->tx_cons+f)&ch->mask);
+      const uint64_t wid=l->nhi_tx_wr[j][l->nhi_tx_h[j]++&(MESH_NHI_WR_RING-1u)];
+      done[count++]=(struct ibv_wc){.wr_id=wid,.status=err?IBV_WC_GENERAL_ERR:IBV_WC_SUCCESS,.qp_num=l->qpn[j]};
+    }
+  }
+  return count;
+}
+
+static int nhi_poll_rx(struct link *l,uint32_t served,struct ibv_wc *done,int cap){
+  int count=0;
+  for(uint32_t j=0;j<MESH_NHI_MAX_LANES && count<cap;j++){
+    if(!(served>>j&1u))continue;
+    struct mesh_nhi_chan *ch=&l->nhi[j];
+    const uint32_t f=mesh_switch_lane_frames(j);
+    const uint32_t expect_bytes=f*MESH_PAGE_BYTES;
+    while(count<cap && l->nhi_rx_h[j]!=l->nhi_rx_t[j]){
+      const uint16_t last=(uint16_t)((ch->rx_cons+f-1u)&ch->mask);
+      const uint32_t c=__atomic_load_n(&ch->rx_ring[last].ctrl,__ATOMIC_RELAXED);
+      if((c&MESH_NHI_CTRL_DD)==0u)break;
+      uint32_t rb=0,re=0;
+      mesh_nhi_wait_rx_dd(ch,f,0.01,&rb,&re);
+      const uint64_t wid=l->nhi_rx_wr[j][l->nhi_rx_h[j]++&(MESH_NHI_WR_RING-1u)];
+      done[count++]=(struct ibv_wc){
+        .wr_id=wid,
+        .status=(re!=0u || rb!=expect_bytes)?IBV_WC_GENERAL_ERR:IBV_WC_SUCCESS,
+        .byte_len=rb,
+        .qp_num=l->qpn[j],
+      };
+    }
+  }
+  return count;
+}
+
 static int link_send(struct link *l,uint32_t served){
   struct mesh_switch *sw=switch_of();
   struct ibv_wc done[RECEIVE_BATCH];
-  const int count=l->provider.poll(l->provider.sent,RECEIVE_BATCH,done);
+  const int count=l->direct_nhi?nhi_poll_tx(l,served,done,RECEIVE_BATCH)
+                               :l->provider.poll(l->provider.sent,RECEIVE_BATCH,done);
   if(count<0){link_failed(l,EIO,2);return 0;}
   if(!count)return 0;
   const uint64_t at=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -642,7 +723,8 @@ static inline void relay_bulk_flush_port(struct link *l,struct mesh_switch *sw,u
 static int link_receive(struct link *l,uint32_t served,const uint64_t *line){
   struct mesh_switch *sw=switch_of();
   struct ibv_wc done[RECEIVE_BATCH];
-  const int count=l->provider.poll(l->provider.completion,RECEIVE_BATCH,done);
+  const int count=l->direct_nhi?nhi_poll_rx(l,served,done,RECEIVE_BATCH)
+                               :l->provider.poll(l->provider.completion,RECEIVE_BATCH,done);
   if(count<0){link_failed(l,EIO,3);return 0;}
   if(!count){
     for(uint32_t tp=0;tp<MESH_PORTS;tp++)relay_bulk_flush_port(l,sw,tp);
@@ -1330,7 +1412,23 @@ static int link_lapsed(const struct link *l){
   iokit_heard();
   return mesh_port_state(atomic_load(&switch_of()->port[l->index]))==CHILD_LEAVING?ECANCELED:0;
 }
+static void nhi_close_all(struct link *l){
+  for(uint32_t k=0;k<MESH_NHI_MAX_LANES;k++)mesh_nhi_close(&l->nhi[k]);
+}
 static int link_make(struct link *l){
+  if(l->direct_nhi){
+    int error=0;
+    for(uint32_t k=0;k<MESH_LINK_LANES;k++)l->qpn[k]=UINT32_MAX;
+    for(uint32_t k=0;k<MESH_NHI_MAX_LANES && !error;k++){
+      if(!(l->plan>>k&1u))continue;
+      if(mesh_nhi_alloc(&l->nhi[k],l->nhi_ctrl,1024u,MESH_NHI_FLAGS_FC_DEFER)!=0){error=EIO;break;}
+      l->qpn[k]=0x4e484900u|k;
+    }
+    if(!error)error=link_lapsed(l);
+    if(error){nhi_close_all(l);return error;}
+    l->share=(struct frames){1008u};
+    return 0;
+  }
   struct mesh_verbs *p=&l->provider;
   struct ibv_port_attr attributes;
   int error=0;
@@ -1358,6 +1456,36 @@ static uint64_t stream_wire(const struct link *l,const struct child_message *hea
   return h?h:1;
 }
 static int link_connect(struct link *l,const struct child_message *heard){
+  if(l->direct_nhi){
+    const uint32_t plan=l->plan;
+    const int lower=(M->node<l->peer);
+    int error=0;
+    for(uint32_t k=0;k<MESH_NHI_MAX_LANES && !error;k++){
+      if(!(plan>>k&1u))continue;
+      const uint16_t tx_hop=(uint16_t)(lower?(8u+2u*k):(9u+2u*k));
+      const uint16_t rx_hop=(uint16_t)(lower?(9u+2u*k):(8u+2u*k));
+      if(mesh_nhi_path_phase(&l->nhi[k],l->nhi_port,tx_hop,rx_hop,0ULL,1u)!=0)error=EIO;
+    }
+    if(!error)error=link_lapsed(l);
+    if(!error)usleep(300000);
+    for(uint32_t k=0;k<MESH_NHI_MAX_LANES && !error;k++){
+      if(!(plan>>k&1u))continue;
+      const uint16_t tx_hop=(uint16_t)(lower?(8u+2u*k):(9u+2u*k));
+      const uint16_t rx_hop=(uint16_t)(lower?(9u+2u*k):(8u+2u*k));
+      if(mesh_nhi_path_phase(&l->nhi[k],l->nhi_port,tx_hop,rx_hop,0ULL,2u)!=0 ||
+         mesh_nhi_start_map(&l->nhi[k])!=0 ||
+         mesh_nhi_pin_arena(&l->nhi[k],wire.data,(uint64_t)wire.length)!=0){
+        error=EIO;
+      }
+      l->nhi_tx_h[k]=l->nhi_tx_t[k]=0;
+      l->nhi_rx_h[k]=l->nhi_rx_t[k]=0;
+    }
+    if(!error)error=link_lapsed(l);
+    if(error){nhi_close_all(l);return error;}
+    for(uint32_t k=0;k<MESH_LINK_LANES;k++)if(plan>>k&1u)lane_reset(l,k);
+    for(uint32_t s=0;s<plan_streams(plan);s++)l->wire[s]=stream_wire(l,heard,s);
+    return 0;
+  }
   struct mesh_verbs *p=&l->provider;
   const uint32_t plan=l->plan;
   int error=0;
@@ -1435,6 +1563,10 @@ static void link_tell(struct port *port){
    SENDs it has outstanding at most) its queues' share of its send capacity, over its frames, the in-flight ring's size
    at most: each SEND on the lane covers its frames, so a post past the depth would pass the queue's capacity */
 static void lane_reset(struct link *l,uint32_t k){
+  if(l->direct_nhi){
+    l->lane[k]=(struct lane_state){.frame_capacity=l->share.n,.depth=MIN(l->share.n/mesh_switch_lane_frames(k),(uint64_t)MESH_SWITCH_FLIGHT)};
+    return;
+  }
   const struct frames room=frames_min(l->share,(struct frames){l->provider.queues[k].receive_capacity}),
                       sends=frames_min((struct frames){l->provider.queues[k].send_capacity},(struct frames){MAX(l->share.n,1)});
   l->lane[k]=(struct lane_state){.frame_capacity=room.n,.depth=MIN(sends.n/mesh_switch_lane_frames(k),(uint64_t)MESH_SWITCH_FLIGHT)};
@@ -1544,7 +1676,7 @@ static void port_greet(struct port *port){
     port_step(port,PORT_GONE,errno?errno:EIO,NULL);return;
   }
   port_watch(port,EVFILT_READ);
-  port_say(port,(struct message){.kind=HELLO,.count=port->budget},NULL,0);
+  port_say(port,(struct message){.kind=HELLO,.count=port->budget,.unused={port->nhi_cap,0,0}},NULL,0);
 }
 /* design/transport.md: the port a link-local peer reached, by its interface; none for a scope of 0 (no
    interface: a LAN address, or the index of an interface that no longer exists) */
@@ -2070,37 +2202,35 @@ static void port_opening(struct port *port){
 static void port_make(struct port *port){
   if(now<port->quiet_at){port->due=port->quiet_at;return;}
   port_move(port,PORT_MAKING,now+MESH_PLATFORM_NS,0);
-  const int error=child_send(port,(struct child_message){.kind=CHILD_MAKE,.lanes=port->plan});
+  const int error=child_send(port,(struct child_message){.kind=CHILD_MAKE,.lanes=port->plan,.node=port->peer,
+                                                         .padding=(uint16_t)(port->use_nhi?MESH_HELLO_CAP_DIRECT_NHI:0u)});
   if(error && port->state==PORT_MAKING)lanes_failed(port,"made",error);
 }
-/* MADE's: the child asked to connect its lanes to the peer's (CHILD_CONNECT: the peer's lanes as its LINK told them, its
-   address as its LINK did, its node and the link's bandwidth; CONNECTING, bound MESH_PLATFORM_NS) once the peer's LINK
-   is in and the port's quiet window has ended, else at its end */
 static void port_connect(struct port *port){
   if(!port->lanes_heard){port->due=0;return;}
   if(now<port->quiet_at){port->due=port->quiet_at;return;}
   port_move(port,PORT_CONNECTING,now+MESH_PLATFORM_NS,0);
-  struct child_message said={.kind=CHILD_CONNECT,.lanes=port->plan,.node=port->peer,.lid=port->heard.lid,.bandwidth=port->bandwidth};
+  struct child_message said={.kind=CHILD_CONNECT,.lanes=port->plan,.node=port->peer,.lid=port->heard.lid,
+                             .padding=(uint16_t)(port->use_nhi?MESH_HELLO_CAP_DIRECT_NHI:0u),.bandwidth=port->bandwidth};
   memcpy(said.peer,port->lanes,sizeof said.peer);memcpy(said.gid,port->heard.gid,16);
   const int error=child_send(port,said);
   if(error && port->state==PORT_CONNECTING)lanes_failed(port,"connected",error);
 }
-/* GREETING's: the peer's HELLO (one of another wire version is let be: mesh.h MESH_VERSION) names the peer (the node it
-   states, whatever node's hello this end dialed) and pairs the link, its plan the fewer queue pairs of the two ends'
-   (design/HETEROGENEOUS-LINKS.md), the peer told none of the records yet (mesh-records.c records_forget), then sent
-   this node's record (link_set) and the rest of the map's it lacks once the link is up (PORT_CONNECTED); a lane's
-   frames are the same constants at both ends (mesh-switched.h mesh_switch_lane_frames) */
 static void port_paired(struct port *port,const struct message *heard){
   if(heard->kind!=HELLO || heard->version!=MESH_VERSION)return;
   port->peer=heard->node;port->peer_port=heard->port;port->heard=*heard;
   records_forget(port);
-  port->plan=link_plan(MIN(port->budget,heard->count));port->lanes_heard=0;
+  port->use_nhi=(port->nhi_cap & heard->unused[0] & MESH_HELLO_CAP_DIRECT_NHI)?1u:0u;
+  uint32_t eff_budget=MIN(port->budget,heard->count);
+  if(port->use_nhi && eff_budget>MESH_NHI_MAX_LANES)eff_budget=MESH_NHI_MAX_LANES;
+  port->plan=link_plan(eff_budget);port->lanes_heard=0;
   struct mesh_link_info *link=&mesh_links(M)[port->index];
   atomic_store_explicit(&link->bandwidth,port->bandwidth,memory_order_relaxed);
   atomic_fetch_add_explicit(&link->pairings,1,memory_order_relaxed);
-  say("link %u (%s): paired with node %u (queue pairs for the link: this port's %u, its %u; plan %#x, %u lanes, %u stream%s)\n",
+  say("link %u (%s): paired with node %u (queue pairs for the link: this port's %u, its %u; plan %#x, %u lanes, %u stream%s, transport=%s)\n",
       port->index,port->name,port->peer,port->budget,heard->count,port->plan,
-      plan_lanes(port->plan),plan_streams(port->plan),plan_streams(port->plan)==1?"":"s");
+      plan_lanes(port->plan),plan_streams(port->plan),plan_streams(port->plan)==1?"":"s",
+      port->use_nhi?"direct-nhi":"ibv");
   port_move(port,PORT_PAIRED,0,0);
   if(port->state==PORT_PAIRED)port_make(port);
 }
@@ -2144,6 +2274,7 @@ static void open_answered(struct port *port,const struct child_message *heard){
     return;
   }
   port->lid=heard->lid;memcpy(port->gid,heard->gid,16);port->bandwidth=heard->bandwidth;port->budget=heard->lanes;
+  port->nhi_cap=heard->padding;port->use_nhi=0;
   port->refusals=0;
   port_move(port,PORT_OPEN,now,0);
 }
@@ -2441,6 +2572,7 @@ static void end_step(struct link *l,enum end_event event,uint64_t until){
     polling=0;
     return;
   case END_DUE:
+    if(l->direct_nhi)nhi_close_all(l);
     exit(0);
   }
 }
@@ -2472,10 +2604,15 @@ static int32_t child_refused(const struct link *l,uint32_t fits){
 static struct child_message device_open(struct link *l){
   struct child_message said={.kind=CHILD_OPENED,.result=child_refused(l,1u<<CHILD_STARTED|1u<<CHILD_DEVICE_OPEN)};
   int refused=0;
+  uint32_t nctrl=0,nport=1u;
+  const int nhi_ok=(mesh_nhi_probe(l->name,(uint64_t)wire.length,&nctrl,&nport)==0);
+  if(nhi_ok){l->nhi_ctrl=nctrl;l->nhi_port=nport;}
   if(!said.result)said.result=device_up(&l->device,&wire,&refused);
+  const int nhi_only=(said.result!=0 && said.result!=ENETDOWN && nhi_ok);
+  if(nhi_only){said.result=0;refused=0;}
   if(!said.result)said.result=link_lapsed(l);
-  if(!said.result)said.result=device_gid(&l->device,l->name);
-  if(!said.result && !l->device.gid_matched){
+  if(!said.result && !nhi_only)said.result=device_gid(&l->device,l->name);
+  if(!said.result && !nhi_only && !l->device.gid_matched){
     const uint8_t *g=l->device.gid.raw;
     say("link %u (%s): no GID of %s is a link-local address %s has; GID[%u] %02x%02x:%02x%02x:%02x%02x:%02x%02x:"
         "%02x%02x:%02x%02x:%02x%02x:%02x%02x used\n",l->index,l->name,l->device.name,l->name,l->device.gid_index,
@@ -2485,26 +2622,37 @@ static struct child_message device_open(struct link *l){
     said.result=ECANCELED;
   said.refused=refused;
   if(!said.result){
-    l->lid=l->device.port.lid;memcpy(l->gid,&l->device.gid,16);
-    said.lid=l->lid;memcpy(said.gid,l->gid,16);said.bandwidth=port_bandwidth(&l->device.port);
-    said.lanes=l->device.max_pairs;
+    if(nhi_only){
+      l->lid=1;
+      memset(l->gid,0,16);
+      memcpy(l->gid,&M->node,4);memcpy(l->gid+4,&l->index,4);memcpy(l->gid+8,&M->boot,8);
+      said.bandwidth=UINT64_C(40000000000);
+      said.lanes=MESH_NHI_MAX_LANES;
+    }else{
+      l->lid=l->device.port.lid;memcpy(l->gid,&l->device.gid,16);
+      said.bandwidth=port_bandwidth(&l->device.port);
+      said.lanes=l->device.max_pairs;
+    }
+    said.lid=l->lid;memcpy(said.gid,l->gid,16);
+    said.padding=(uint16_t)(nhi_ok?MESH_HELLO_CAP_DIRECT_NHI:0u);
+    if(nhi_ok)say("link %u (%s): Direct-NHI EL0 capability ready (ctrl=%u port=%u arena=%zu B)\n",
+                  l->index,l->name,l->nhi_ctrl,l->nhi_port,wire.length);
   }
   return said;
 }
-/* the lanes of the plan the command names made (CHILD_MAKE, from DEVICE_OPEN: link_make), the line moved to
-   LANES_MADE; the answer each lane's queue pair number, the first sequence number, each lane's share and the port's
-   address.  A make that fails ends the child (END_SELF: its line leaving, its end a loss's, as its parent's answer to
-   the failure asks): a queue pair it made is released at its exit, never made again or reused */
 static struct child_message lanes_make(struct link *l,const struct child_message *heard){
   struct child_message said={.kind=CHILD_MADE,.result=child_refused(l,1u<<CHILD_DEVICE_OPEN)};
   if(said.result)return said;
   l->plan=heard->lanes;
+  l->peer=heard->node;
+  l->direct_nhi=(heard->padding&MESH_HELLO_CAP_DIRECT_NHI)?1u:0u;
   said.result=link_make(l);
   if(!said.result && !mesh_port_move(switch_of(),l->index,1u<<CHILD_DEVICE_OPEN,CHILD_LANES_MADE,0,0))said.result=ECANCELED;
   if(said.result){end_step(l,END_SELF,0);return said;}
-  for(uint32_t k=0;k<MESH_LINK_LANES;k++)said.qpn[k]=l->plan>>k&1?l->provider.queues[k].pair->qp_num:UINT32_MAX;
-  said.psn=l->provider.psn;said.share=(uint32_t)l->share.n;
-  l->lid=l->device.port.lid;memcpy(l->gid,&l->device.gid,16);
+  for(uint32_t k=0;k<MESH_LINK_LANES;k++)
+    said.qpn[k]=l->plan>>k&1?(l->direct_nhi?l->qpn[k]:l->provider.queues[k].pair->qp_num):UINT32_MAX;
+  said.psn=l->direct_nhi?0u:l->provider.psn;said.share=(uint32_t)l->share.n;
+  if(!l->direct_nhi){l->lid=l->device.port.lid;memcpy(l->gid,&l->device.gid,16);}
   said.lid=l->lid;memcpy(said.gid,l->gid,16);
   return said;
 }

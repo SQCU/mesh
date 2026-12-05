@@ -32,6 +32,8 @@ _Static_assert(sizeof(struct mesh_nhi_desc) == 16, "NHI descriptor must be 16 by
 
 #define MESH_NHI_FLAGS_FC_DEFER   0x1Au
 #define MESH_NHI_FLAGS_NFC_DEFER  0x18u
+#define MESH_NHI_MAX_PIN_BYTES    (256ULL * 1024ULL * 1024ULL)
+#define MESH_NHI_MAX_LANES        4u
 
 struct mesh_nhi_config {
 	uint32_t ctrl_idx;     /* 99 = auto-select active RDMA TB4 cable controller */
@@ -68,6 +70,14 @@ struct mesh_nhi_chan {
 	uint64_t rx_iova_base;
 };
 
+int mesh_nhi_probe(const char *ifname, uint64_t arena_bytes,
+                   uint32_t *out_ctrl_idx, uint32_t *out_port_num);
+int mesh_nhi_alloc(struct mesh_nhi_chan *ch, uint32_t ctrl_idx,
+                   uint32_t ring_size, uint64_t ring_flags);
+int mesh_nhi_path_phase(struct mesh_nhi_chan *ch, uint32_t port_num,
+                        uint16_t wire_tx_hop, uint16_t wire_rx_hop,
+                        uint64_t path_cfg, uint32_t phase);
+int mesh_nhi_start_map(struct mesh_nhi_chan *ch);
 int mesh_nhi_open(struct mesh_nhi_chan *ch, const struct mesh_nhi_config *cfg);
 int mesh_nhi_pin_arena(struct mesh_nhi_chan *ch, void *arena_va, uint64_t arena_bytes);
 void mesh_nhi_close(struct mesh_nhi_chan *ch);

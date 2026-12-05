@@ -13,10 +13,10 @@ all: $(IMAGES:%=.build/%) .build/mesh-install-state
 # the bridge and mesh-stat read the region through libmesh: beside them once installed, and at ../rdma from $MESH_ROOT/bin
 LIBMESH = -L.build -lmesh -Wl,-rpath,@loader_path -Wl,-rpath,@loader_path/../rdma
 # design/transport.md: the bridge, mesh-link.c and mesh-records.c over mesh-bridge.h
-.build/mesh-flow: mesh-link.c mesh-records.c mesh-bridge.h mesh-verbs.h mesh-observe.h mesh-switched.h $(MESH_H) \
-  .build/libmesh.dylib Makefile
+.build/mesh-flow: mesh-link.c mesh-records.c mesh-bridge.h mesh-verbs.h mesh-observe.h mesh-switched.h \
+  el1/mesh-direct-nhi.c el1/mesh-direct-nhi.h $(MESH_H) .build/libmesh.dylib Makefile
 	mkdir -p .build
-	cc $(CPPFLAGS) -O2 $(WARN) -o $@ mesh-link.c mesh-records.c $(LIBMESH) -lrdma -framework CoreFoundation -framework IOKit -framework Accelerate
+	cc $(CPPFLAGS) -O2 $(WARN) -o $@ mesh-link.c mesh-records.c el1/mesh-direct-nhi.c $(LIBMESH) -lrdma -framework CoreFoundation -framework IOKit -framework Accelerate
 	codesign --force --sign "$(MESH_CODESIGN_IDENTITY)" --identifier io.mesh.bridge $@ || codesign --force --sign - --identifier io.mesh.bridge $@
 # design/transport.md section 2: the heartbeat, the job launchd keeps alive, which opens and closes the bridge
 .build/mesh-heartbeat: mesh-heartbeat.c mesh-observe.h $(MESH_H) Makefile

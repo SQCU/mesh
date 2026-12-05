@@ -7,6 +7,7 @@
 #include "mesh-verbs.h"
 #include "mesh-observe.h"
 #include "mesh-switched.h"
+#include "el1/mesh-direct-nhi.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <sys/event.h>
 #include <sys/ioctl.h>
@@ -92,6 +93,8 @@ _Static_assert(offsetof(struct message,port)==36 && offsetof(struct message,vers
    version; past that HELLO the stream is misframed, and lost (EPROTO) at the next message its sender sends.  A
    shorter datagram ends hello_heard's turn */
 #define XMAGIC (0x4d595048u+131u+(1u<<12))
+#define MESH_HELLO_CAP_DIRECT_NHI 1u
+#define MESH_NHI_WR_RING 2048u
 /* design/transport.md section 14, "A process a port": a port child's link, the child's alone (its parent's side of the
    port is struct port): its port (`index`, the parent's, by which its lane records, switch lanes, line and rings are
    the region's), its device (`device`, the provider's rdma_<interface>, and its interface's `name`) and the device's
@@ -134,6 +137,12 @@ struct link {
   uint32_t relay_bulk_dp[MESH_PORTS],relay_bulk_n[MESH_PORTS],relay_bulk_wrs[MESH_PORTS];
   struct red_slot red_ht[RED_HT_SIZE];
   uint32_t red_ht_live,red_ht_tomb;
+  uint32_t direct_nhi,nhi_ctrl,nhi_port;
+  struct mesh_nhi_chan nhi[MESH_NHI_MAX_LANES];
+  uint64_t nhi_tx_wr[MESH_NHI_MAX_LANES][MESH_NHI_WR_RING];
+  uint64_t nhi_rx_wr[MESH_NHI_MAX_LANES][MESH_NHI_WR_RING];
+  uint32_t nhi_tx_h[MESH_NHI_MAX_LANES],nhi_tx_t[MESH_NHI_MAX_LANES];
+  uint32_t nhi_rx_h[MESH_NHI_MAX_LANES],nhi_rx_t[MESH_NHI_MAX_LANES];
 };
 /* design/transport.md section 14, "A process a port": the messages between the bridge's parent and a port's child on
    their socket pair (a stream, AF_UNIX having no SOCK_SEQPACKET here: each a whole struct child_message), each
@@ -227,6 +236,7 @@ struct port {
   uint64_t due;
   char device[32],name[IFNAMSIZ];
   uint32_t index,interface,family,unit,budget,refusals,wanted,peer,peer_port,plan,psn,share,lanes_heard,writing;
+  uint32_t nhi_cap,use_nhi;
   uint32_t qpn[MESH_LINK_LANES],lanes[MESH_LINK_LANES][2];
   uint64_t quiet_at,retry_at,bandwidth;
   uint16_t lid;

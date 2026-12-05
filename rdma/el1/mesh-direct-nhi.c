@@ -1,5 +1,6 @@
 #include "mesh-direct-nhi.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
 #include <pthread.h>
@@ -9,6 +10,7 @@
 #include <unistd.h>
 
 enum {
+	kNHISelStatus    = 0,
 	kNHISelQuiesce   = 2,
 	kNHISelRingAlloc = 7,
 	kNHISelPathOpen  = 9,
@@ -23,94 +25,186 @@ void mesh_nhi_promote_pcore(void) {
 	                  (thread_policy_t)&prec, THREAD_PRECEDENCE_POLICY_COUNT);
 }
 
-int mesh_nhi_open(struct mesh_nhi_chan *ch, const struct mesh_nhi_config *cfg) {
-	if (!ch || !cfg) return -1;
-	memset(ch, 0, sizeof(*ch));
-
-	const uint32_t ring_size = cfg->ring_size ? cfg->ring_size : 256u;
-	if (ring_size < 32u || ring_size > 4096u || (ring_size & (ring_size - 1u)) != 0u) {
-		return -2;
+int mesh_nhi_probe(const char *ifname, uint64_t arena_bytes,
+                   uint32_t *out_ctrl_idx, uint32_t *out_port_num) {
+	if (!ifname || !ifname[0] || arena_bytes == 0 || arena_bytes > MESH_NHI_MAX_PIN_BYTES) {
+		return -1;
 	}
+	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("MeshUKProbe"));
+	if (!svc) return -2;
+	io_connect_t conn = IO_OBJECT_NULL;
+	kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+	IOObjectRelease(svc);
+	if (kr != KERN_SUCCESS) return -3;
+	uint64_t st[4] = { 0 };
+	uint32_t sc = 4;
+	kr = IOConnectCallScalarMethod(conn, kNHISelStatus, NULL, 0, st, &sc);
+	IOServiceClose(conn);
+	if (kr != KERN_SUCCESS || st[1] != 1ULL) return -4;
+
+	char rdma_name[64];
+	snprintf(rdma_name, sizeof(rdma_name), "rdma_%s", ifname);
+
+	io_iterator_t it = IO_OBJECT_NULL;
+	kr = IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOThunderboltController"), &it);
+	if (kr != KERN_SUCCESS || !it) return -5;
+
+	uint32_t idx = 0;
+	int found = 0;
+	uint32_t port_num = 1u;
+	io_object_t ctrl;
+	while ((ctrl = IOIteratorNext(it)) != IO_OBJECT_NULL) {
+		io_iterator_t sub = IO_OBJECT_NULL;
+		if (IORegistryEntryCreateIterator(ctrl, kIOServicePlane, kIORegistryIterateRecursively, &sub) == KERN_SUCCESS && sub) {
+			io_object_t child;
+			int matched_if = 0;
+			uint32_t peer_port = 0;
+			while ((child = IOIteratorNext(sub)) != IO_OBJECT_NULL) {
+				io_name_t cname;
+				if (IORegistryEntryGetName(child, cname) == KERN_SUCCESS) {
+					if (strcmp(cname, ifname) == 0 || strcmp(cname, rdma_name) == 0) {
+						matched_if = 1;
+					}
+				}
+				if (!matched_if) {
+					CFTypeRef bsd = IORegistryEntryCreateCFProperty(child, CFSTR("BSD Name"), kCFAllocatorDefault, 0);
+					if (bsd) {
+						if (CFGetTypeID(bsd) == CFStringGetTypeID()) {
+							char buf[64];
+							if (CFStringGetCString((CFStringRef)bsd, buf, sizeof(buf), kCFStringEncodingUTF8) &&
+							    strcmp(buf, ifname) == 0) {
+								matched_if = 1;
+							}
+						}
+						CFRelease(bsd);
+					}
+				}
+				if (peer_port == 0 && IOObjectConformsTo(child, "AppleThunderboltRDMAPeerInterface")) {
+					io_registry_entry_t cur = child;
+					IOObjectRetain(cur);
+					for (int hops = 0; hops < 6 && cur; hops++) {
+						if (IOObjectConformsTo(cur, "IOThunderboltPort")) {
+							CFTypeRef pn = IORegistryEntryCreateCFProperty(cur, CFSTR("Port Number"), kCFAllocatorDefault, 0);
+							if (pn) {
+								if (CFGetTypeID(pn) == CFNumberGetTypeID()) {
+									int32_t v = 0;
+									if (CFNumberGetValue((CFNumberRef)pn, kCFNumberSInt32Type, &v) && v >= 1 && v <= 16) {
+										peer_port = (uint32_t)v;
+									}
+								}
+								CFRelease(pn);
+							}
+							break;
+						}
+						io_registry_entry_t par = IO_OBJECT_NULL;
+						kern_return_t pkr = IORegistryEntryGetParentEntry(cur, kIOServicePlane, &par);
+						IOObjectRelease(cur);
+						cur = (pkr == KERN_SUCCESS) ? par : IO_OBJECT_NULL;
+					}
+					if (cur) IOObjectRelease(cur);
+				}
+				IOObjectRelease(child);
+			}
+			IOObjectRelease(sub);
+			if (matched_if) {
+				found = 1;
+				if (peer_port >= 1u && peer_port <= 16u) port_num = peer_port;
+				IOObjectRelease(ctrl);
+				break;
+			}
+		}
+		IOObjectRelease(ctrl);
+		idx++;
+	}
+	IOObjectRelease(it);
+	if (!found) return -6;
+	if (out_ctrl_idx) *out_ctrl_idx = idx;
+	if (out_port_num) *out_port_num = port_num;
+	return 0;
+}
+
+int mesh_nhi_alloc(struct mesh_nhi_chan *ch, uint32_t ctrl_idx,
+                   uint32_t ring_size, uint64_t ring_flags) {
+	if (!ch) return -1;
+	memset(ch, 0, sizeof(*ch));
+	if (ring_size == 0) ring_size = 256u;
+	if (ring_size < 32u || ring_size > 4096u || (ring_size & (ring_size - 1u)) != 0u) return -2;
 
 	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("MeshUKProbe"));
-	if (!svc) {
-		fprintf(stderr, "mesh_nhi_open: MeshUKProbe service not found\n");
-		return -3;
-	}
+	if (!svc) return -3;
 	kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &ch->conn);
 	IOObjectRelease(svc);
 	if (kr != KERN_SUCCESS) {
-		fprintf(stderr, "mesh_nhi_open: IOServiceOpen failed: 0x%x\n", kr);
 		ch->conn = IO_OBJECT_NULL;
 		return -4;
 	}
-
-	const uint64_t rflags = cfg->ring_flags ? cfg->ring_flags : MESH_NHI_FLAGS_FC_DEFER;
-	uint64_t rin[4] = { cfg->ctrl_idx, ring_size, rflags, 4096ULL };
+	const uint64_t rflags = ring_flags ? ring_flags : MESH_NHI_FLAGS_FC_DEFER;
+	uint64_t rin[4] = { ctrl_idx, ring_size, rflags, 4096ULL };
 	uint64_t rout[4] = { 0 };
 	uint32_t rcnt = 4;
 	kr = IOConnectCallScalarMethod(ch->conn, kNHISelRingAlloc, rin, 4, rout, &rcnt);
 	if (kr != KERN_SUCCESS) {
-		fprintf(stderr, "mesh_nhi_open: RING_ALLOC failed: 0x%x\n", kr);
 		mesh_nhi_close(ch);
 		return -5;
 	}
+	ch->ring_size = ring_size;
+	ch->mask = (uint16_t)(ring_size - 1u);
 	ch->local_tx_hop = (uint16_t)(rout[0] >> 16);
 	ch->local_rx_hop = (uint16_t)(rout[0] & 0xFFFFu);
+	return 0;
+}
 
-	const uint32_t phase_us = cfg->phase_us ? cfg->phase_us : 400000u;
-	uint64_t pin1[4] = { cfg->port_num, cfg->wire_tx_hop, cfg->wire_rx_hop, cfg->path_cfg | (1ULL << 48) };
-	uint64_t pout1[4] = { 0 };
-	uint32_t pc1 = 4;
-	kr = IOConnectCallScalarMethod(ch->conn, kNHISelPathOpen, pin1, 4, pout1, &pc1);
-	if (kr != KERN_SUCCESS) {
-		fprintf(stderr, "mesh_nhi_open: PATH_OPEN(TX) failed: 0x%x st=0x%llx\n", kr, pout1[2]);
-		mesh_nhi_close(ch);
-		return -6;
-	}
-	ch->tx_credits = (uint32_t)(pout1[1] >> 16);
+int mesh_nhi_path_phase(struct mesh_nhi_chan *ch, uint32_t port_num,
+                        uint16_t wire_tx_hop, uint16_t wire_rx_hop,
+                        uint64_t path_cfg, uint32_t phase) {
+	if (!ch || !ch->conn || (phase != 1u && phase != 2u)) return -1;
+	uint64_t pin[4] = { port_num, wire_tx_hop, wire_rx_hop, path_cfg | ((uint64_t)phase << 48) };
+	uint64_t pout[4] = { 0 };
+	uint32_t pc = 4;
+	kern_return_t kr = IOConnectCallScalarMethod(ch->conn, kNHISelPathOpen, pin, 4, pout, &pc);
+	if (kr != KERN_SUCCESS) return -6;
+	if (phase == 1u) ch->tx_credits = (uint32_t)(pout[1] >> 16);
+	else ch->rx_credits = (uint32_t)(pout[1] & 0xFFFFu);
+	return 0;
+}
 
-	usleep(phase_us);
-
-	uint64_t pin2[4] = { cfg->port_num, cfg->wire_tx_hop, cfg->wire_rx_hop, cfg->path_cfg | (2ULL << 48) };
-	uint64_t pout2[4] = { 0 };
-	uint32_t pc2 = 4;
-	kr = IOConnectCallScalarMethod(ch->conn, kNHISelPathOpen, pin2, 4, pout2, &pc2);
-	if (kr != KERN_SUCCESS) {
-		fprintf(stderr, "mesh_nhi_open: PATH_OPEN(RX) failed: 0x%x st=0x%llx\n", kr, pout2[3]);
-		mesh_nhi_close(ch);
-		return -7;
-	}
-	ch->rx_credits = (uint32_t)(pout2[1] & 0xFFFFu);
-
+int mesh_nhi_start_map(struct mesh_nhi_chan *ch) {
+	if (!ch || !ch->conn || ch->ring_size == 0) return -1;
 	uint64_t sout[4] = { 0 };
 	uint32_t scnt = 4;
-	kr = IOConnectCallScalarMethod(ch->conn, kNHISelRingStart, NULL, 0, sout, &scnt);
-	if (kr != KERN_SUCCESS || sout[0] < (uint64_t)ring_size * 16ULL || sout[1] < (uint64_t)ring_size * 16ULL ||
-	    sout[2] < 12ULL || sout[3] < 12ULL) {
-		fprintf(stderr, "mesh_nhi_open: RING_START failed: 0x%x\n", kr);
-		mesh_nhi_close(ch);
+	kern_return_t kr = IOConnectCallScalarMethod(ch->conn, kNHISelRingStart, NULL, 0, sout, &scnt);
+	if (kr != KERN_SUCCESS || sout[0] < (uint64_t)ch->ring_size * 16ULL ||
+	    sout[1] < (uint64_t)ch->ring_size * 16ULL || sout[2] < 12ULL || sout[3] < 12ULL) {
 		return -8;
 	}
-
 	for (uint32_t t = 0; t < 4u; t++) {
 		IOOptionBits mopt = kIOMapAnywhere | ((t == 1u || t == 3u) ? kIOMapInhibitCache : 0u);
 		kr = IOConnectMapMemory64(ch->conn, t, mach_task_self(), &ch->map_addr[t], &ch->map_sz[t], mopt);
 		if (kr != KERN_SUCCESS || ch->map_addr[t] == 0) {
-			fprintf(stderr, "mesh_nhi_open: IOConnectMapMemory64(type=%u) failed: 0x%x\n", t, kr);
-			mesh_nhi_close(ch);
 			return -9;
 		}
 	}
-
 	ch->tx_ring = (volatile struct mesh_nhi_desc *)(uintptr_t)ch->map_addr[0];
 	ch->tx_mmio = (volatile uint32_t *)(uintptr_t)ch->map_addr[1];
 	ch->rx_ring = (volatile struct mesh_nhi_desc *)(uintptr_t)ch->map_addr[2];
 	ch->rx_mmio = (volatile uint32_t *)(uintptr_t)ch->map_addr[3];
-	ch->ring_size = ring_size;
-	ch->mask = (uint16_t)(ring_size - 1u);
 	ch->tx_prod = ch->tx_cons = (uint16_t)(ch->tx_mmio[2] >> 16);
 	ch->rx_prod = ch->rx_cons = (uint16_t)(ch->rx_mmio[2] & 0xFFFFu);
+	return 0;
+}
+
+int mesh_nhi_open(struct mesh_nhi_chan *ch, const struct mesh_nhi_config *cfg) {
+	if (!ch || !cfg) return -1;
+	int rc = mesh_nhi_alloc(ch, cfg->ctrl_idx, cfg->ring_size ? cfg->ring_size : 256u,
+	                        cfg->ring_flags ? cfg->ring_flags : MESH_NHI_FLAGS_FC_DEFER);
+	if (rc != 0) return rc;
+	rc = mesh_nhi_path_phase(ch, cfg->port_num, cfg->wire_tx_hop, cfg->wire_rx_hop, cfg->path_cfg, 1u);
+	if (rc != 0) { mesh_nhi_close(ch); return rc; }
+	usleep(cfg->phase_us ? cfg->phase_us : 400000u);
+	rc = mesh_nhi_path_phase(ch, cfg->port_num, cfg->wire_tx_hop, cfg->wire_rx_hop, cfg->path_cfg, 2u);
+	if (rc != 0) { mesh_nhi_close(ch); return rc; }
+	rc = mesh_nhi_start_map(ch);
+	if (rc != 0) { mesh_nhi_close(ch); return rc; }
 	return 0;
 }
 
