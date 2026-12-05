@@ -443,6 +443,8 @@ private:
 	volatile SInt32 fRxPathActDone {0};
 	volatile SInt32 fTxPathDeactDone {0};
 	volatile SInt32 fRxPathDeactDone {0};
+	volatile SInt32 fTxPathCancel {0};
+	volatile SInt32 fRxPathCancel {0};
 	volatile IOReturn fTxPathStatus {kIOReturnNotReady};
 	volatile IOReturn fRxPathStatus {kIOReturnNotReady};
 
@@ -723,7 +725,14 @@ bool MeshUKProbeUserClient::initWithTask(task_t owningTask, void *securityToken,
 	}
 	fTask = owningTask;
 	fSessionLock = IOLockAlloc();
-	return fSessionLock != nullptr;
+	if (!fSessionLock) {
+		return false;
+	}
+	// Activate XNU IOUserClient default rwlock on `this` (is_io_service_open_extended checks uc->getProperty, not provider).
+	setProperty("IOUserClientDefaultLocking", kOSBooleanTrue);
+	setProperty("IOUserClientDefaultLockingSetProperties", kOSBooleanTrue);
+	setProperty("IOUserClientDefaultLockingSingleThreadExternalMethod", kOSBooleanTrue);
+	return true;
 }
 
 bool MeshUKProbeUserClient::start(IOService *provider) {
@@ -1196,12 +1205,45 @@ void MeshUKProbeUserClient::sOnPathActivate(void *target, void *param, IOReturn 
 	if (!self) {
 		return;
 	}
-	if (param == nullptr) {
-		self->fTxPathStatus = status;
-		OSIncrementAtomic(&self->fTxPathActDone);
+	bool cancelled = false;
+	if (self->fSessionLock) {
+		IOLockLock(self->fSessionLock);
+		if (param == nullptr) {
+			self->fTxPathStatus = status;
+			self->fTxPathActDone = 1;
+			cancelled = (self->fTxPathCancel != 0);
+		} else {
+			self->fRxPathStatus = status;
+			self->fRxPathActDone = 1;
+			cancelled = (self->fRxPathCancel != 0);
+		}
+		IOLockUnlock(self->fSessionLock);
 	} else {
-		self->fRxPathStatus = status;
-		OSIncrementAtomic(&self->fRxPathActDone);
+		if (param == nullptr) {
+			self->fTxPathStatus = status;
+			OSIncrementAtomic(&self->fTxPathActDone);
+		} else {
+			self->fRxPathStatus = status;
+			OSIncrementAtomic(&self->fRxPathActDone);
+		}
+	}
+	if (cancelled) {
+		IOThunderboltPath *p = static_cast<IOThunderboltPath *>(obj);
+		if (p) {
+			if (status == kIOReturnSuccess) {
+				self->retain();
+				if (p->deactivate(false) != kIOReturnSuccess) {
+					p->setDeactivationCompletion({nullptr, nullptr, nullptr});
+					p->deallocate();
+					p->release();
+					self->release();
+				}
+			} else {
+				p->setDeactivationCompletion({nullptr, nullptr, nullptr});
+				p->deallocate();
+				p->release();
+			}
+		}
 	}
 	self->release();
 }
@@ -1899,10 +1941,14 @@ IOReturn MeshUKProbeUserClient::sPathOpen(MeshUKProbeUserClient *target, void *r
 		}
 	}
 
+	IOLockLock(target->fSessionLock);
 	target->fTxPathActDone = txp ? 0 : 1;
 	target->fRxPathActDone = rxp ? 0 : 1;
+	target->fTxPathCancel = 0;
+	target->fRxPathCancel = 0;
 	target->fTxPathStatus = txp ? kIOReturnNotReady : kIOReturnSuccess;
 	target->fRxPathStatus = rxp ? kIOReturnNotReady : kIOReturnSuccess;
+	IOLockUnlock(target->fSessionLock);
 
 	if (txp) {
 		target->retain();
@@ -1925,12 +1971,34 @@ IOReturn MeshUKProbeUserClient::sPathOpen(MeshUKProbeUserClient *target, void *r
 		if (kr != kIOReturnSuccess) {
 			target->release();
 			if (txp) {
-				target->retain();
-				if (txp->deactivate(false) != kIOReturnSuccess) {
-					txp->setDeactivationCompletion({nullptr, nullptr, nullptr});
-					txp->deallocate();
-					txp->release();
-					target->release();
+				uint32_t aWait = 0;
+				while (target->fTxPathActDone == 0 && aWait < 50u) {
+					IOSleep(10);
+					aWait++;
+				}
+				bool handedOff = false;
+				IOLockLock(target->fSessionLock);
+				if (target->fTxPathActDone == 0) {
+					target->fTxPathCancel = 1;
+					handedOff = true;
+				}
+				IOLockUnlock(target->fSessionLock);
+				if (!handedOff) {
+					target->fTxPathDeactDone = 0;
+					target->retain();
+					if (txp->deactivate(false) != kIOReturnSuccess) {
+						txp->setDeactivationCompletion({nullptr, nullptr, nullptr});
+						txp->deallocate();
+						txp->release();
+						target->release();
+						target->fTxPathDeactDone = 1;
+					} else {
+						uint32_t dWait = 0;
+						while (target->fTxPathDeactDone == 0 && dWait < 50u) {
+							IOSleep(10);
+							dWait++;
+						}
+					}
 				}
 			}
 			rxp->deallocate();
@@ -1950,35 +2018,41 @@ IOReturn MeshUKProbeUserClient::sPathOpen(MeshUKProbeUserClient *target, void *r
 	const uint16_t allocRxSrc = rxp ? rxp->getAllocatedSourceHopID() : 0u;
 	const uint32_t txCr = txp ? txp->getInitialCreditsForPathTableIndex(0) : 0u;
 	const uint32_t rxCr = rxp ? rxp->getInitialCreditsForPathTableIndex(0) : 0u;
-	const IOReturn txSt = target->fTxPathStatus;
-	const IOReturn rxSt = target->fRxPathStatus;
 
 	bool quiesced = false;
+	bool txHandedOff = false;
+	bool rxHandedOff = false;
+	IOReturn txSt = kIOReturnSuccess;
+	IOReturn rxSt = kIOReturnSuccess;
 	IOLockLock(target->fSessionLock);
 	quiesced = target->fQuiesced;
+	txSt = target->fTxPathStatus;
+	rxSt = target->fRxPathStatus;
 	if (!quiesced && txSt == kIOReturnSuccess && rxSt == kIOReturnSuccess) {
 		if (txp) target->fTxPath = txp;
 		if (rxp) target->fRxPath = rxp;
+	} else {
+		if (txp && target->fTxPathActDone == 0) {
+			target->fTxPathCancel = 1;
+			txHandedOff = true;
+		}
+		if (rxp && target->fRxPathActDone == 0) {
+			target->fRxPathCancel = 1;
+			rxHandedOff = true;
+		}
 	}
 	IOLockUnlock(target->fSessionLock);
 
 	ctrl->release();
 
 	if (quiesced || txSt != kIOReturnSuccess || rxSt != kIOReturnSuccess) {
-		if (txp) {
-			uint32_t aWait = 0;
-			while (target->fTxPathActDone == 0 && aWait < 50u) {
-				IOSleep(10);
-				aWait++;
-			}
+		if (txp && !txHandedOff) {
 			target->fTxPathDeactDone = 0;
 			target->retain();
 			if (txp->deactivate(false) != kIOReturnSuccess) {
-				if (target->fTxPathActDone != 0) {
-					txp->setDeactivationCompletion({nullptr, nullptr, nullptr});
-					txp->deallocate();
-					txp->release();
-				}
+				txp->setDeactivationCompletion({nullptr, nullptr, nullptr});
+				txp->deallocate();
+				txp->release();
 				target->release();
 				target->fTxPathDeactDone = 1;
 			} else {
@@ -1989,20 +2063,13 @@ IOReturn MeshUKProbeUserClient::sPathOpen(MeshUKProbeUserClient *target, void *r
 				}
 			}
 		}
-		if (rxp) {
-			uint32_t aWait = 0;
-			while (target->fRxPathActDone == 0 && aWait < 50u) {
-				IOSleep(10);
-				aWait++;
-			}
+		if (rxp && !rxHandedOff) {
 			target->fRxPathDeactDone = 0;
 			target->retain();
 			if (rxp->deactivate(false) != kIOReturnSuccess) {
-				if (target->fRxPathActDone != 0) {
-					rxp->setDeactivationCompletion({nullptr, nullptr, nullptr});
-					rxp->deallocate();
-					rxp->release();
-				}
+				rxp->setDeactivationCompletion({nullptr, nullptr, nullptr});
+				rxp->deallocate();
+				rxp->release();
 				target->release();
 				target->fRxPathDeactDone = 1;
 			} else {
