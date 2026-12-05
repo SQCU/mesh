@@ -52,6 +52,7 @@
   .card .v { font-size: 24px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
   .c-READY .v { color: var(--green); }
   .c-NEEDS_VNC_ALLOW .v { color: var(--amber); }
+  .c-NEEDS_LOCAL_CONSOLE .v { color: #f472b6; }
   .c-NEEDS_SSH_SYNC .v { color: var(--blue); }
   .c-NEEDS_1TR_PHYSICAL .v { color: var(--red); }
   .c-OFFLINE .v { color: var(--gray); }
@@ -80,6 +81,7 @@
   }
   .b-READY { background: rgba(34,197,94,0.16); color: #86efac; border: 1px solid rgba(34,197,94,0.35); }
   .b-NEEDS_VNC_ALLOW { background: rgba(245,158,11,0.16); color: #fcd34d; border: 1px solid rgba(245,158,11,0.4); }
+  .b-NEEDS_LOCAL_CONSOLE { background: rgba(244,114,182,0.16); color: #f9a8d4; border: 1px solid rgba(244,114,182,0.4); }
   .b-NEEDS_SSH_SYNC { background: rgba(96,165,250,0.16); color: #93c5fd; border: 1px solid rgba(96,165,250,0.4); }
   .b-NEEDS_1TR_PHYSICAL { background: rgba(239,68,68,0.16); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
   .b-OFFLINE { background: rgba(100,116,139,0.2); color: #cbd5e1; border: 1px solid rgba(100,116,139,0.4); }
@@ -131,6 +133,7 @@
     <div class="toolbar-group">
       <strong style="font-size:12px;margin-right:4px;">Select:</strong>
       <span class="pill" onclick="selectByState('NEEDS_VNC_ALLOW')">Needs VNC Allow</span>
+      <span class="pill" onclick="selectByState('NEEDS_LOCAL_CONSOLE')">Needs Console (TCC)</span>
       <span class="pill" onclick="selectByState('NEEDS_SSH_SYNC')">Needs SSH Sync</span>
       <span class="pill" onclick="selectByState('NEEDS_1TR_PHYSICAL')">Needs 1TR</span>
       <span class="pill" onclick="selectByPool('m6')">All M6 (12)</span>
@@ -312,6 +315,7 @@ function renderAll() {
     ["ALL", "Total Fleet", STATE.nodes.length],
     ["READY", "Ready", c.READY || 0],
     ["NEEDS_VNC_ALLOW", "Needs VNC Allow", c.NEEDS_VNC_ALLOW || 0],
+    ["NEEDS_LOCAL_CONSOLE", "Needs Console (TCC)", c.NEEDS_LOCAL_CONSOLE || 0],
     ["NEEDS_SSH_SYNC", "Needs SSH Sync", c.NEEDS_SSH_SYNC || 0],
     ["NEEDS_1TR_PHYSICAL", "Needs 1TR (Rack)", c.NEEDS_1TR_PHYSICAL || 0],
     ["OFFLINE", "Offline", c.OFFLINE || 0],
@@ -362,8 +366,16 @@ function renderAll() {
       kextHtml = `<div class="chips">${kChips.join("")}</div>`;
 
       const gitMatch = STATE.local_head && p.git_head === STATE.local_head;
+      const vncChip = (!p.vnc_listening || !p.ard_configured)
+        ? chip(false, "VNC/ARD-miss")
+        : (p.vnc_tcc_permitted === true
+            ? chip(true, "VNC:OK")
+            : (p.vnc_tcc_permitted === false
+                ? chip(false, "VNC:TCC-BLOCKED")
+                : chip(false, "VNC:5900(?)", true)));
       fabHtml = `<div class="chips">
-        ${chip(p.vnc_listening && p.ard_configured, (p.vnc_listening && p.ard_configured) ? "VNC+ARD" : "VNC/ARD-miss")}
+        ${vncChip}
+        ${p.sshd_fda ? chip(true, "sshd:FDA") : dim("sshd:no-FDA")}
         ${p.autologin_user ? chip(true, "autologin:" + p.autologin_user) : dim("autologin:off")}
         ${chip(p.beacon_running && p.telemetry_running, (p.beacon_running && p.telemetry_running) ? "beac+tel" : "daemons-miss")}
         ${p.tb_ifaces_total ? chip(p.tb_ifaces_mtu9000 === p.tb_ifaces_total, `TB:${p.tb_ifaces_active}/${p.tb_ifaces_total} MTU9k:${p.tb_ifaces_mtu9000}`) : dim("TB:0")}

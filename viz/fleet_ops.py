@@ -140,12 +140,42 @@ for ln in ks_out.splitlines():
         loaded[m.group(1)] = m.group(2)
 out["kexts_loaded"] = loaded
 
-# Screen Sharing (VNC TCP 5900) + ARD + Auto-login + install.sh daemons
+# Screen Sharing (VNC TCP 5900) + ARD + Real TCC ScreenCapture/PostEvent check
 _, lc_ss, _ = run(["launchctl", "print", "system/com.apple.screensharing"])
 out["screensharing_enabled"] = ("state = running" in lc_ss) or ("state = active" in lc_ss) or ("com.apple.screensharing" in lc_ss and "not disabled" in lc_ss)
 rc_lsof, lsof_out, _ = run(["sudo", "-n", "lsof", "-nP", "-iTCP:5900", "-sTCP:LISTEN"])
 out["vnc_listening"] = (rc_lsof == 0 and ":5900" in lsof_out) or out["screensharing_enabled"]
 out["ard_configured"] = pathlib.Path("/Library/Application Support/Apple/Remote Desktop/RemoteManagement.launchd").exists()
+rc_tcc, tcc_out, tcc_err = run([
+    "sudo", "-n", "sqlite3", "/Library/Application Support/com.apple.TCC/TCC.db",
+    "SELECT service||':'||auth_value FROM access WHERE client='com.apple.screensharing.agent';"
+])
+if rc_tcc == 0 and "authorization denied" not in (tcc_out + tcc_err).lower():
+    out["sshd_fda"] = True
+    out["vnc_tcc_post_event"] = "kTCCServicePostEvent:2" in tcc_out
+    out["vnc_tcc_screen_capture"] = "kTCCServiceScreenCapture:2" in tcc_out
+    out["vnc_tcc_permitted"] = bool(out["vnc_tcc_post_event"] and out["vnc_tcc_screen_capture"])
+else:
+    out["sshd_fda"] = False
+    _, lg_out, _ = run([
+        "sudo", "-n", "log", "show", "--last", "24h",
+        "--predicate", 'process == "screensharingd" AND eventMessage CONTAINS "SSDaemon_Checkin"',
+        "--style", "compact"
+    ], timeout=8)
+    m_ci = None
+    for ln in reversed(lg_out.splitlines()):
+        m = re.search(r"postEventFlag (\d) screenCaptureFlag (\d)", ln)
+        if m:
+            m_ci = m
+            break
+    if m_ci:
+        out["vnc_tcc_post_event"] = m_ci.group(1) == "1"
+        out["vnc_tcc_screen_capture"] = m_ci.group(2) == "1"
+        out["vnc_tcc_permitted"] = bool(out["vnc_tcc_post_event"] and out["vnc_tcc_screen_capture"])
+    else:
+        out["vnc_tcc_post_event"] = None
+        out["vnc_tcc_screen_capture"] = None
+        out["vnc_tcc_permitted"] = None
 _, al_out, _ = run(["defaults", "read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser"])
 out["autologin_user"] = al_out if (al_out and "does not exist" not in al_out.lower()) else ""
 _, beac_out, _ = run(["launchctl", "print", "system/io.mesh.beacon"])
@@ -315,10 +345,12 @@ def classify_node(
 
     interventions: list[str] = []
     needs_1tr = False
+    needs_local_console = False
     needs_vnc = False
     needs_ssh = False
 
     is_ctrl = pool == "ctrl"
+    vnc_tcc = probe.get("vnc_tcc_permitted")
     sec = probe.get("security_mode", "Unknown")
     sip_off = bool(probe.get("sip_kext_signing_off"))
     ctrr_off = bool(probe.get("ctrr_disabled"))
@@ -354,27 +386,44 @@ def classify_node(
         else:
             unloaded = [k for k in expected_m6 if k not in loaded]
             if unloaded:
-                needs_vnc = True
-                interventions.append(
-                    f"VNC ({vnc_url}): Open System Settings -> Privacy & Security -> Allow kexts -> Restart"
-                )
+                if vnc_tcc is False:
+                    needs_local_console = True
+                    interventions.append(
+                        "Local HDMI/KVM (VNC TCC blocked: postEvent=0 screenCapture=0): toggle Screen Sharing OFF->ON in System Settings AND click Allow for staged RDMA kexts -> Restart"
+                    )
+                else:
+                    needs_vnc = True
+                    interventions.append(
+                        f"VNC ({vnc_url}): Open System Settings -> Privacy & Security -> Allow kexts -> Restart"
+                    )
             elif not probe.get("ibv_devices"):
-                needs_vnc = True
+                if vnc_tcc is False:
+                    needs_local_console = True
+                else:
+                    needs_vnc = True
                 interventions.append("Check RDMA verbs devices (kexts loaded but ibv_devices empty)")
 
     # Check if MeshUKProbe staged version differs from loaded version
     uk_id = roster.get("optional_el1_kext", "io.mesh.MeshUKProbe")
     if uk_id in staged and staged.get(uk_id) != loaded.get(uk_id):
-        needs_vnc = True
-        interventions.append(
-            f"VNC ({vnc_url}): Approve MeshUKProbe v{staged[uk_id]} (loaded: {loaded.get(uk_id, 'none')}) -> Restart"
-        )
+        if vnc_tcc is False:
+            needs_local_console = True
+            interventions.append(
+                f"Local HDMI/KVM (VNC TCC blocked): Approve MeshUKProbe v{staged[uk_id]} (loaded: {loaded.get(uk_id, 'none')}) -> Restart"
+            )
+        else:
+            needs_vnc = True
+            interventions.append(
+                f"VNC ({vnc_url}): Approve MeshUKProbe v{staged[uk_id]} (loaded: {loaded.get(uk_id, 'none')}) -> Restart"
+            )
 
     # Accessibility & fabric checks (all non-controller nodes)
     if not is_ctrl:
         if not probe.get("vnc_listening") or not probe.get("ard_configured"):
             needs_ssh = True
             interventions.append("SSH: Enable Screen Sharing (TCP 5900) + ARD kickstart")
+        elif vnc_tcc is False and not needs_local_console:
+            interventions.append("Note: VNC :5900 listening but TCC postEvent=0/screenCapture=0 (toggle Screen Sharing on local console if VNC needed)")
         if not probe.get("beacon_running") or not probe.get("telemetry_running"):
             needs_ssh = True
             interventions.append("SSH: Run install.sh (beacon/telemetry missing)")
@@ -395,6 +444,8 @@ def classify_node(
 
     if needs_1tr:
         state = "NEEDS_1TR_PHYSICAL"
+    elif needs_local_console:
+        state = "NEEDS_LOCAL_CONSOLE"
     elif needs_vnc:
         state = "NEEDS_VNC_ALLOW"
     elif needs_ssh:
