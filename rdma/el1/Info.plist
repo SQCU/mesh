@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>MeshUKProbe</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.mesh.MeshUKProbe</string>
+	<key>CFBundlePackageType</key>
+	<string>KEXT</string>
+	<key>CFBundleVersion</key>
+	<string>0.1.0</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>MeshUKProbe</key>
+		<dict>
+			<key>IOClass</key>
+			<string>MeshUKProbe</string>
+			<key>IOMatchCategory</key>
+			<string>MeshUKProbe</string>
+			<key>IOProviderClass</key>
+			<string>IOResources</string>
+			<key>IOUserClientClass</key>
+			<string>MeshUKProbeUserClient</string>
+		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.iokit.IOSurface</key>
+		<string>1.0</string>
+		<key>com.apple.iokit.IOThunderboltFamily</key>
+		<string>9.3.3</string>
+		<key>com.apple.kpi.iokit</key>
+		<string>11.0</string>
+		<key>com.apple.kpi.libkern</key>
+		<string>11.0</string>
+		<key>com.apple.kpi.mach</key>
+		<string>11.0</string>
+	</dict>
+</dict>
+</plist>
