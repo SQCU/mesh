@@ -85,7 +85,8 @@ from .vram_capacity import (
 )
 
 if TYPE_CHECKING:
-    from .graph_solver import AdjointSchedulePlan, EGraphOptimizedCommPlan
+    from .graph_solver import AdjointSchedulePlan, EGraphOptimizedCommPlan, JointSolvedPlan
+    from .magnitude_ir import AlgIR
 
 
 @dataclass(frozen=True)
@@ -674,6 +675,53 @@ class ClusterPlan:
             expected = self.global_edges if is_gl else self.sliding_edges
             if tuple((u, v, ms) for (u, v), ms in edges.items() if ms) != expected:
                 raise NoFeasiblePlanError("Collectives differ from the rewritten graph")
+
+    def to_solved_tile_graph(
+        self,
+        alg_ir: AlgIR[Any],
+        *,
+        rank: int = 0,
+        max_total_kl: float | None = None,
+        max_iters: int = 3,
+        enforce_weight_basis: bool = True,
+        cluster: ClusterGraph | None = None,
+        memory_budget_bytes: int | None = None,
+        run_egraph: bool = True,
+    ) -> JointSolvedPlan:
+        """Lower ``alg_ir`` for ``rank`` via the coupled dual-price ``SolvedTileGraph`` solver."""
+        from .graph_solver import solve_joint_cluster_and_tile_graph
+
+        if rank < 0 or rank >= self.mesh.world_size:
+            raise ValueError(
+                f"rank {rank} out of range for mesh world_size={self.mesh.world_size}"
+            )
+        node_arch = self.mesh.rank_node_arch(rank)
+        eff_kl = (
+            float(max_total_kl)
+            if max_total_kl is not None
+            else float(self.quality_report.max_total_kl)
+        )
+        comm_axes = [ax for ax in self.mesh.axes if ax.size > 1]
+        eff_link_gbs = min((float(ax.bw_gBps) for ax in comm_axes), default=10.0)
+        eff_link_lat = max((float(ax.latency_us) for ax in comm_axes), default=1.5)
+        eff_cluster = (
+            cluster
+            if cluster is not None
+            else (self.mesh.to_cluster_graph() if self.mesh.world_size > 1 else None)
+        )
+        return solve_joint_cluster_and_tile_graph(
+            alg_ir,
+            node_arch,
+            max_total_kl=eff_kl,
+            max_iters=max_iters,
+            enforce_weight_basis=enforce_weight_basis,
+            link_gbs=eff_link_gbs,
+            link_latency_us=eff_link_lat,
+            cluster=eff_cluster,
+            src_rank=rank,
+            memory_budget_bytes=memory_budget_bytes,
+            run_egraph=run_egraph,
+        )
 
 
 def _estimate_regime_metrics(
@@ -1685,3 +1733,57 @@ def solve_cluster_fwd_bwd_plan(
         total_step_ms=round(fwd_step_ms + bwd_step_ms, 4),
         witnesses=all_witnesses,
     )
+
+
+def solve_cluster_to_tile_graphs(
+    plan: ClusterPlan,
+    alg_ir: AlgIR[Any] | Mapping[int, AlgIR[Any]],
+    *,
+    ranks: Sequence[int] | None = None,
+    max_total_kl: float | None = None,
+    max_iters: int = 3,
+    enforce_weight_basis: bool = True,
+    cluster: ClusterGraph | None = None,
+    memory_budget_bytes: int | None = None,
+    run_egraph: bool = True,
+) -> dict[int, JointSolvedPlan]:
+    """Emit per-rank ``JointSolvedPlan``s (and ``SolvedTileGraph``s) for a ``ClusterPlan``.
+
+    Reuses identical solutions across homogeneous ranks sharing the same ``NodeArch.sku_id``
+    and ``AlgIR`` digest when topology link characteristics are uniform.
+    """
+    target_ranks = (
+        tuple(int(r) for r in ranks)
+        if ranks is not None
+        else tuple(range(plan.mesh.world_size))
+    )
+    eff_cluster = (
+        cluster
+        if cluster is not None
+        else (plan.mesh.to_cluster_graph() if plan.mesh.world_size > 1 else None)
+    )
+    can_dedup = (eff_cluster is None) or (not plan.mesh.is_heterogeneous and plan.mesh.topology is None)
+
+    out: dict[int, JointSolvedPlan] = {}
+    memo: dict[tuple[str, str], JointSolvedPlan] = {}
+    for r in target_ranks:
+        rank_alg = alg_ir[r] if isinstance(alg_ir, Mapping) else alg_ir
+        arch = plan.mesh.rank_node_arch(r)
+        key = (arch.sku_id, rank_alg.structural_hash())
+        if can_dedup and key in memo:
+            out[r] = memo[key]
+            continue
+        solved = plan.to_solved_tile_graph(
+            rank_alg,
+            rank=r,
+            max_total_kl=max_total_kl,
+            max_iters=max_iters,
+            enforce_weight_basis=enforce_weight_basis,
+            cluster=eff_cluster,
+            memory_budget_bytes=memory_budget_bytes,
+            run_egraph=run_egraph,
+        )
+        out[r] = solved
+        if can_dedup:
+            memo[key] = solved
+    return out

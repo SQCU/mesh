@@ -1977,6 +1977,7 @@ def solve_representations(
     target: str | NodeArch = M5_ULTRA_NODE,
     *,
     max_total_kl: float | None = None,
+    timing_duals: Mapping[str, Any] | None = None,
     temperature: float = 0.7,
     max_fixed_point_iters: int = 3,
     link_gbs: float = 10.0,
@@ -2018,6 +2019,9 @@ def solve_representations(
 
     node = resolve_target_node(target)
     depth_L = max(1, len(alg_ir.nodes))
+    supplied_duals: dict[str, EdgeTimingDual] = dict(alg_ir.timing_duals)
+    if timing_duals is not None:
+        supplied_duals.update(timing_duals)
 
     # Map each value/crossing edge to its geometry and optional distortion contract.
     edge_meta: dict[str, dict[str, Any]] = {}
@@ -2193,7 +2197,7 @@ def solve_representations(
             edge_bytes[eid] = 0.0
             continue
 
-        pool = _candidate_pool(meta, alg_ir.timing_duals.get(eid))
+        pool = _candidate_pool(meta, supplied_duals.get(eid))
         if meta["contract"] is None and max_total_kl is None:
             # Honest bottom-of-lattice default (2-bit SRAM-LUT weight w/ outlier+block split
             # @ 4-bit split-block activation -> INT@INT).
@@ -2270,10 +2274,14 @@ def solve_representations(
             link_gbs=link_gbs,
             link_latency_us=link_latency_us,
         )
-        # Preserve explicit pre-supplied timing duals if AlgIR has no nodes.
-        if not duals and alg_ir.timing_duals:
-            duals = dict(alg_ir.timing_duals)
+        # Preserve explicit pre-supplied timing duals on iter 0 (or when AlgIR has no nodes).
+        if not duals and supplied_duals:
+            duals = dict(supplied_duals)
             makespan_us = max(edge_us.values(), default=0.0)
+        elif it == 0 and timing_duals:
+            merged_duals = dict(duals)
+            merged_duals.update(timing_duals)
+            duals = merged_duals
 
         changed = False
         # Step A: Slack edges get FREE extra rate up to their slack cap (D_e -> 0 at ΔT = 0!).
@@ -2391,9 +2399,9 @@ def solve_representations(
         link_gbs=link_gbs,
         link_latency_us=link_latency_us,
     )
-    if not final_duals and alg_ir.timing_duals:
+    if not final_duals and supplied_duals:
         final_makespan = max(edge_us.values(), default=0.0)
-        final_duals = dict(alg_ir.timing_duals)
+        final_duals = dict(supplied_duals)
     for eid, rep in list(reps.items()):
         fd = final_duals.get(eid)
         if fd is not None:

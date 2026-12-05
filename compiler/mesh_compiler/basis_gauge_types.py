@@ -24,6 +24,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
+import math
+import sys
 from typing import Any, Literal, TypedDict, assert_never
 
 
@@ -1045,6 +1047,200 @@ def type_check_codec_micro_program(micro: Any) -> AlgebraicFrame:
     return frame
 
 
+# ============================================================================
+# 7. Composable Numeric-Soundness ErrorBudget & ErrorCertificate Monoid
+# ============================================================================
+
+
+class WitnessTier(str, Enum):
+    """Closed total-ordered hierarchy of numeric-soundness proof witnesses.
+
+    Strict total order from strongest to weakest:
+      ``EXACT > WEAK_BISIM > RATE_DISTORTION > EMPIRICAL``.
+    """
+
+    EXACT = "exact"
+    WEAK_BISIM = "weak_bisim"
+    RATE_DISTORTION = "rate_distortion"
+    EMPIRICAL = "empirical"
+
+
+def _witness_tier_rank(tier: WitnessTier) -> int:
+    """Return strength rank in ``[0, 3]`` (higher is strictly stronger)."""
+    if tier is WitnessTier.EMPIRICAL:
+        return 0
+    if tier is WitnessTier.RATE_DISTORTION:
+        return 1
+    if tier is WitnessTier.WEAK_BISIM:
+        return 2
+    if tier is WitnessTier.EXACT:
+        return 3
+    assert_never(tier)
+
+
+def worst_tier(a: WitnessTier, b: WitnessTier) -> WitnessTier:
+    """Return the weaker (less rigorous) of two ``WitnessTier`` witnesses."""
+    return a if _witness_tier_rank(a) <= _witness_tier_rank(b) else b
+
+
+@dataclass(frozen=True)
+class ErrorBudget:
+    """Fail-closed numeric-soundness budget across solver and rewrite passes."""
+
+    max_total_kl: float = 0.05
+    max_rel_rmse: float = 0.02
+    min_witness_tier: WitnessTier = WitnessTier.RATE_DISTORTION
+    min_acc_bits: int = 32
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.max_total_kl) or self.max_total_kl < 0.0:
+            raise ValueError(
+                f"ErrorBudget.max_total_kl must be finite and >= 0.0, "
+                f"got {self.max_total_kl!r}"
+            )
+        if not math.isfinite(self.max_rel_rmse) or self.max_rel_rmse < 0.0:
+            raise ValueError(
+                f"ErrorBudget.max_rel_rmse must be finite and >= 0.0, "
+                f"got {self.max_rel_rmse!r}"
+            )
+        if type(self.min_witness_tier) is not WitnessTier:
+            raise ValueError(
+                f"ErrorBudget.min_witness_tier must be a WitnessTier, "
+                f"got {self.min_witness_tier!r}"
+            )
+        if type(self.min_acc_bits) is bool or self.min_acc_bits < 1:
+            raise ValueError(
+                f"ErrorBudget.min_acc_bits must be an int >= 1, "
+                f"got {self.min_acc_bits!r}"
+            )
+
+
+@dataclass(frozen=True)
+class ErrorCertificate:
+    """Algebraic monoid element certifying composed numeric approximation error.
+
+    ``(ErrorCertificate, compose, ErrorCertificate.identity())`` forms a monoid:
+      - ``kl_divergence`` composes additively (conservative chain-rule upper bound).
+      - ``rel_rmse_bound`` composes additively via the triangle inequality
+        ``||e_1 + e_2||_2 <= ||e_1||_2 + ||e_2||_2``, which remains unconditionally
+        sound even when stage errors are correlated (unlike ``math.hypot``).
+      - ``witness_tier`` composes via ``worst_tier`` (weakest proof tier in chain).
+      - ``min_acc_bits`` composes via ``min`` (narrowest accumulator width in chain).
+      - ``sources`` concatenates provenance tags in composition order.
+    """
+
+    kl_divergence: float = 0.0
+    rel_rmse_bound: float = 0.0
+    witness_tier: WitnessTier = WitnessTier.EXACT
+    min_acc_bits: int = 32
+    sources: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.kl_divergence) or self.kl_divergence < 0.0:
+            raise ValueError(
+                f"ErrorCertificate.kl_divergence must be finite and >= 0.0, "
+                f"got {self.kl_divergence!r}"
+            )
+        if not math.isfinite(self.rel_rmse_bound) or self.rel_rmse_bound < 0.0:
+            raise ValueError(
+                f"ErrorCertificate.rel_rmse_bound must be finite and >= 0.0, "
+                f"got {self.rel_rmse_bound!r}"
+            )
+        if type(self.witness_tier) is not WitnessTier:
+            raise ValueError(
+                f"ErrorCertificate.witness_tier must be a WitnessTier, "
+                f"got {self.witness_tier!r}"
+            )
+        if type(self.min_acc_bits) is bool or self.min_acc_bits < 1:
+            raise ValueError(
+                f"ErrorCertificate.min_acc_bits must be an int >= 1, "
+                f"got {self.min_acc_bits!r}"
+            )
+
+    @classmethod
+    def identity(cls) -> ErrorCertificate:
+        """Return the exact monoid identity element.
+
+        Uses ``min_acc_bits=sys.maxsize`` (top element of ``(int, min)``) so
+        ``c.compose(id) == c == id.compose(c)`` holds for every accumulator width,
+        including FP64 (``min_acc_bits=64``).
+        """
+        return cls(
+            kl_divergence=0.0,
+            rel_rmse_bound=0.0,
+            witness_tier=WitnessTier.EXACT,
+            min_acc_bits=sys.maxsize,
+            sources=(),
+        )
+
+    def compose(self, other: ErrorCertificate) -> ErrorCertificate:
+        """Compose two error certificates via the conservative soundness monoid.
+
+        Uses additive ``rel_rmse_bound`` composition by the triangle inequality
+        (``||e_1 + e_2||_2 <= ||e_1||_2 + ||e_2||_2``), ensuring soundness even
+        under correlated stage errors without assuming independence.
+        """
+        return ErrorCertificate(
+            kl_divergence=self.kl_divergence + other.kl_divergence,
+            rel_rmse_bound=self.rel_rmse_bound + other.rel_rmse_bound,
+            witness_tier=worst_tier(self.witness_tier, other.witness_tier),
+            min_acc_bits=min(self.min_acc_bits, other.min_acc_bits),
+            sources=self.sources + other.sources,
+        )
+
+    def _budget_breaches(self, budget: ErrorBudget) -> list[str]:
+        breaches: list[str] = []
+        if self.kl_divergence > budget.max_total_kl:
+            breaches.append(
+                f"kl_divergence={self.kl_divergence:.6g} > "
+                f"max_total_kl={budget.max_total_kl:.6g}"
+            )
+        if self.rel_rmse_bound > budget.max_rel_rmse:
+            breaches.append(
+                f"rel_rmse_bound={self.rel_rmse_bound:.6g} > "
+                f"max_rel_rmse={budget.max_rel_rmse:.6g}"
+            )
+        if _witness_tier_rank(self.witness_tier) < _witness_tier_rank(
+            budget.min_witness_tier
+        ):
+            breaches.append(
+                f"witness_tier={self.witness_tier.value!r} < "
+                f"min_witness_tier={budget.min_witness_tier.value!r}"
+            )
+        if self.min_acc_bits < budget.min_acc_bits:
+            breaches.append(
+                f"min_acc_bits={self.min_acc_bits} < "
+                f"budget.min_acc_bits={budget.min_acc_bits}"
+            )
+        return breaches
+
+    def is_within_budget(self, budget: ErrorBudget) -> bool:
+        """Return ``True`` iff every certificate component satisfies ``budget``."""
+        return (
+            self.kl_divergence <= budget.max_total_kl
+            and self.rel_rmse_bound <= budget.max_rel_rmse
+            and _witness_tier_rank(self.witness_tier)
+            >= _witness_tier_rank(budget.min_witness_tier)
+            and self.min_acc_bits >= budget.min_acc_bits
+        )
+
+    def verify_within_budget(
+        self,
+        budget: ErrorBudget,
+        *,
+        context: str = "",
+    ) -> None:
+        """Fail-closed check raising ``ValueError`` for any breached component."""
+        breaches = self._budget_breaches(budget)
+        if breaches:
+            prefix = f"{context}: " if context else ""
+            src_note = f" (sources={self.sources!r})" if self.sources else ""
+            raise ValueError(
+                f"{prefix}ErrorCertificate breached ErrorBudget: "
+                f"{'; '.join(breaches)}{src_note}"
+            )
+
+
 __all__ = [
     "AlgebraicFrame",
     "BasisGaugeCheckReport",
@@ -1055,6 +1251,8 @@ __all__ = [
     "DiagInvGauge",
     "DiagonalGaugePayload",
     "ENodePayload",
+    "ErrorBudget",
+    "ErrorCertificate",
     "FWHT64_BASIS_TYPE",
     "FWHT64_FRAME",
     "FoldMonoidPayload",
@@ -1076,6 +1274,7 @@ __all__ = [
     "TypedTensor",
     "UNIT_GAUGE_TYPE",
     "UnitGauge",
+    "WitnessTier",
     "adjoint_basis",
     "check_add",
     "check_c0_order_monoid",
@@ -1097,4 +1296,5 @@ __all__ = [
     "parse_tile_monoid_metadata",
     "type_check_codec_micro_program",
     "type_check_program",
+    "worst_tier",
 ]

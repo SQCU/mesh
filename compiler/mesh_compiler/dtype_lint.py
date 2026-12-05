@@ -17,7 +17,6 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 import io
-import os
 from pathlib import Path
 import re
 import sys
@@ -410,15 +409,22 @@ def lint_python_source(
     filename: str = "<string>",
     *,
     strict: bool = False,
+    require_mesh_compiler_import: bool = True,
 ) -> list[DtypeLintFinding]:
-    """Statically lint Python source that imports `mesh_compiler` for hand-tuned dtype casts."""
+    """Statically lint Python source for hand-tuned dtype casts.
+
+    When ``require_mesh_compiler_import`` is ``True`` (the default for external
+    user code), AST hand-cast checks run only if the module imports
+    ``mesh_compiler``. Pass ``require_mesh_compiler_import=False`` to lint
+    internal ``mesh_compiler`` modules that use relative imports.
+    """
     try:
         tree = ast.parse(source, filename=filename)
     except SyntaxError:
         return []
     imports_mc = _imports_mesh_compiler(tree)
     findings: list[DtypeLintFinding] = []
-    if not imports_mc:
+    if require_mesh_compiler_import and not imports_mc:
         if strict:
             findings.extend(lint_native_or_ir_source(source, filename, strict=True))
         return findings
@@ -845,8 +851,6 @@ def lint_fx_manual_dtype_casts(
     `mesh_compiler` solves storage/execution dtypes jointly from distortion & roofline
     constraints and may elide or override manual Python dtype casts during lowering.
     """
-    if os.environ.get("MESH_NO_DTYPE_LINT", "0") == "1" and not strict:
-        return 0
     graph = getattr(exported_program, "graph", None)
     if graph is None:
         return 0
@@ -883,8 +887,7 @@ def lint_fx_manual_dtype_casts(
             "Do not hand-tune dtype casts in Python when targeting mesh_compiler: the closed-form "
             "distortion/roofline solver (`select_as5_codec` / `solve_as5_block_split`) owns storage "
             "and native execution codomains and may elide or override manual Python dtype casts. "
-            "Declare `min_snr_db` / `max_kl` / `WorkloadContract` instead "
-            "(silence with MESH_NO_DTYPE_LINT=1)."
+            "Declare `min_snr_db` / `max_kl` / `ErrorBudget` / `WorkloadContract` instead."
         )
         if strict:
             raise DtypeLintError(msg)

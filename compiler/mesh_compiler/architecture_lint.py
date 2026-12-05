@@ -2,7 +2,7 @@
 """Architectural Regression Linter for ``mesh_compiler`` and ``rdma/``.
 
 Pure-Python stdlib static & dispatch-closure verifier (zero ``numpy``, zero
-``torch``, zero ``subprocess``) enforcing 17 architectural invariants split
+``torch``, zero ``subprocess``) enforcing 18 architectural invariants split
 into two tiers:
 
 - **Tier 1 (``hard_zero``)**: zero-tolerance architectural invariants
@@ -14,7 +14,8 @@ into two tiers:
   zero direct emitter bypasses, zero manual ``CodecExpr`` unwrap loops,
   no opt-in solver shadow flags, zero SM120 eager PyTorch compute
   fallbacks, no silent broad ``except`` handlers in pure solver and
-  transducer core modules, and zero duplicate top-level public class names).
+  transducer core modules, zero duplicate top-level public class names,
+  and dtype hygiene in pure solver and transducer core modules).
 - **Tier 2 (``ratchet``)**: monotonic shrinking per-file ceilings (core-IR
   backend imports and monolith LoC caps).
 
@@ -37,6 +38,8 @@ import re
 import sys
 import time
 from typing import Any
+
+from .dtype_lint import lint_native_or_ir_source, lint_python_source
 
 # ============================================================================
 # Public Constants, Allowlists, and Ratchet Baselines
@@ -256,7 +259,7 @@ class RuleReport:
 
 @dataclass(frozen=True)
 class ArchitectureLintReport:
-    """Aggregate report across all 17 architectural regression gates."""
+    """Aggregate report across all 18 architectural regression gates."""
 
     ok: bool
     rules: tuple[RuleReport, ...]
@@ -549,7 +552,7 @@ def _evaluate_ratchet(
 
 
 # ============================================================================
-# Tier 1 — Hard-Zero Gates (Rules 1-15)
+# Tier 1 — Hard-Zero Gates (Rules 1-16)
 # ============================================================================
 
 
@@ -1727,8 +1730,70 @@ def _check_zero_duplicate_core_class_names(
     )
 
 
+def _check_dtype_hygiene_in_solvers(
+    modules: Sequence[_ModuleEntry],
+) -> RuleReport:
+    rule = "dtype_hygiene_in_solvers"
+    violations: list[LintViolation] = []
+    by_name: dict[str, _ModuleEntry] = {m.name: m for m in modules}
+
+    for fname in SOLVER_CORE_NO_SILENT_EXCEPT_MODULES:
+        mod = by_name.get(fname)
+        if mod is None:
+            violations.append(
+                LintViolation(
+                    rule=rule,
+                    tier=TIER_HARD_ZERO,
+                    path=f"compiler/mesh_compiler/{fname}",
+                    lineno=0,
+                    message="expected SOLVER_CORE_NO_SILENT_EXCEPT_MODULES file is missing",
+                )
+            )
+            continue
+        findings = lint_python_source(
+            mod.source,
+            mod.rel_path,
+            strict=False,
+            require_mesh_compiler_import=False,
+        )
+        findings.extend(
+            lint_native_or_ir_source(
+                mod.source,
+                mod.rel_path,
+                strict=False,
+            )
+        )
+        seen: set[tuple[int, int, str]] = set()
+        for f in sorted(findings, key=lambda item: (item.line, item.col, item.kind)):
+            key = (f.line, f.col, f.kind)
+            if key in seen:
+                continue
+            seen.add(key)
+            violations.append(
+                LintViolation(
+                    rule=rule,
+                    tier=TIER_HARD_ZERO,
+                    path=mod.rel_path,
+                    lineno=f.line,
+                    message=f"[{f.kind}] {f.message}",
+                )
+            )
+
+    return RuleReport(
+        rule=rule,
+        tier=TIER_HARD_ZERO,
+        ok=len(violations) == 0,
+        checked=len(SOLVER_CORE_NO_SILENT_EXCEPT_MODULES),
+        violations=tuple(violations),
+        detail=(
+            "0 hand-tuned dtype casts or uncertified f16 compute bypasses across "
+            f"{len(SOLVER_CORE_NO_SILENT_EXCEPT_MODULES)} core solver/transducer modules"
+        ),
+    )
+
+
 # ============================================================================
-# Tier 2 — Monotonic Ratchet Gates (Rules 16-17)
+# Tier 2 — Monotonic Ratchet Gates (Rules 17-18)
 # ============================================================================
 
 
@@ -1908,13 +1973,13 @@ def run_architecture_lint(
     strict_ratchets: bool = False,
     check_dispatch_closure: bool = True,
 ) -> ArchitectureLintReport:
-    """Run all 17 architectural regression rules and return a frozen report."""
+    """Run all 18 architectural regression rules and return a frozen report."""
     t0 = time.perf_counter()
     root = (repo_root or default_repo_root()).resolve()
     modules = _load_python_modules(root)
 
     rules: tuple[RuleReport, ...] = (
-        # Tier 1: Hard-Zero Gates (15 rules)
+        # Tier 1: Hard-Zero Gates (16 rules)
         _check_zero_numpy_imports(modules),
         _check_zero_raw_sasser_cubins(modules),
         _check_single_fx_lifter(modules),
@@ -1933,6 +1998,7 @@ def run_architecture_lint(
         _check_zero_sm120_eager_fallbacks(modules),
         _check_no_silent_except_in_solvers(modules),
         _check_zero_duplicate_core_class_names(modules),
+        _check_dtype_hygiene_in_solvers(modules),
         # Tier 2: Monotonic Ratchet Gates (2 rules)
         _check_core_ir_backend_imports_ratchet(
             modules,

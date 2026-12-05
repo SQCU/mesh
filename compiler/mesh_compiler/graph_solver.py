@@ -21,7 +21,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from itertools import product
 from math import ceil, isfinite, prod
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from .bisim_rewrites import (
     EGraph,
@@ -80,6 +80,10 @@ from .placement_ir import (
 from .push_mode_solver import HardwareProfile, _attention_cost
 from .tile_monoid_ir import TileTransferGraph, adjoint_tile_transfer_graph
 from .vram_capacity import WorkloadRegime, ipc_peer_workspace
+
+if TYPE_CHECKING:
+    from .graph_lowering_dp import SolvedTileGraph
+    from .magnitude_ir import AlgIR, CodedIR, EdgeTimingDual
 
 Strata = tuple[tuple[str, int, TypedLayerGraph], ...]
 Edges = dict[tuple[str, str], tuple[ReshardMorphism, ...]]
@@ -2038,3 +2042,338 @@ def solve_crossing_transports_for_dag(
             crossing_plans[key] = plan
 
     return tile_plans, crossing_plans
+
+
+@dataclass(frozen=True)
+class JointSolvedPlan:
+    """Coupled dual-price fixed-point solution spanning ``AlgIR -> CodedIR -> SolvedTileGraph``."""
+
+    coded_ir: CodedIR
+    solved_tile_graph: SolvedTileGraph
+    timing_duals: dict[str, EdgeTimingDual]
+    converged_iters: int
+    predicted_makespan_us: float
+    solved_tile_us: float
+    converged: bool = True
+    makespan_history_us: tuple[float, ...] = ()
+
+
+def _seed_initial_alg_timings(
+    alg_ir: AlgIR[Any],
+    node_arch: NodeArch,
+    *,
+    dram_bw_gbs: float,
+    link_gbs: float,
+    link_latency_us: float,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Estimate initial per-edge latencies (us) and byte counts directly from ``AlgIR``."""
+    from .codec_registry import DataDomain
+    from .magnitude_ir import AlgContractNode, AlgCrossingNode, AlgOnlineMonoidNode
+
+    eff_dram_bps = max(dram_bw_gbs * 1e9, 1.0)
+    eff_link_bps = max(link_gbs * 1e9, 1.0)
+    edge_us: dict[str, float] = {}
+    edge_bytes: dict[str, float] = {}
+
+    for vid, mv in alg_ir.values.items():
+        if mv.is_measure_zero:
+            edge_bytes[vid] = 0.0
+            edge_us[vid] = 0.0
+            continue
+        bpe = 4.0 if mv.domain == DataDomain.WEIGHT else 16.0
+        nbytes = float(mv.numel) * (bpe / 8.0)
+        edge_bytes[vid] = nbytes
+        edge_us[vid] = (nbytes / eff_dram_bps) * 1e6
+
+    for nd in alg_ir.nodes:
+        if isinstance(nd, AlgContractNode):
+            rhs_val = alg_ir.values.get(nd.rhs)
+            if rhs_val is not None and rhs_val.is_measure_zero:
+                edge_bytes[nd.rhs] = 0.0
+                edge_us[nd.rhs] = 0.0
+                edge_us[nd.node_id] = 0.0
+                continue
+            w_bytes = edge_bytes.get(nd.rhs, float(nd.n * nd.k) * 0.5)
+            bpe_w = (w_bytes * 8.0) / float(max(1, nd.n * nd.k))
+            tp = solve_tile_plan(node_arch, nd.m, nd.n, nd.k, bpe=bpe_w)
+            edge_bytes[nd.rhs] = w_bytes
+            edge_us[nd.rhs] = float(tp.est_us)
+            edge_us[nd.node_id] = float(tp.est_us)
+        elif isinstance(nd, AlgOnlineMonoidNode):
+            out_bytes = edge_bytes.get(nd.out, float(max(1, nd.reduce_extent)) * 2.0)
+            edge_bytes.setdefault(nd.out, out_bytes)
+            op_us = (out_bytes / eff_dram_bps) * 1e6
+            edge_us[nd.node_id] = op_us
+            edge_us[nd.out] = max(edge_us.get(nd.out, 0.0), op_us)
+        elif isinstance(nd, AlgCrossingNode):
+            src_val = alg_ir.values.get(nd.src)
+            if src_val is not None and src_val.is_measure_zero:
+                edge_bytes[nd.node_id] = 0.0
+                edge_us[nd.node_id] = 0.0
+            else:
+                c_bytes = float(max(0, nd.num_elems)) * 2.0
+                c_us = link_latency_us + (c_bytes / eff_link_bps) * 1e6
+                edge_bytes[nd.node_id] = c_bytes
+                edge_us[nd.node_id] = c_us
+
+    return edge_us, edge_bytes
+
+
+def _extract_solved_tile_timings(
+    alg_ir: AlgIR[Any],
+    coded_ir: CodedIR,
+    solved_tg: SolvedTileGraph,
+    *,
+    dram_bw_gbs: float,
+    link_gbs: float,
+    link_latency_us: float,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Project lowered ``SolvedTileGraph`` edge byte counts and op latencies back onto ``AlgIR``."""
+    from .magnitude_ir import AlgContractNode, AlgCrossingNode, AlgOnlineMonoidNode
+
+    eff_dram_bps = max(dram_bw_gbs * 1e9, 1.0)
+    eff_link_bps = max(link_gbs * 1e9, 1.0)
+
+    edge_bytes: dict[str, float] = {}
+    for eid, st_edge in solved_tg.edges.items():
+        edge_bytes[eid] = float(st_edge.nbytes)
+    for eid, rep in coded_ir.representations.items():
+        if rep.is_measure_zero:
+            edge_bytes[eid] = 0.0
+        elif eid not in edge_bytes:
+            mv = alg_ir.values.get(eid)
+            numel = mv.numel if mv is not None else 0
+            edge_bytes[eid] = float(numel) * (float(rep.effective_bpe) / 8.0)
+
+    seam_us_by_out: dict[str, float] = {}
+    seam_us_by_in: dict[str, float] = {}
+    for op in solved_tg.ops:
+        if op.is_inserted_seam:
+            for out_e in op.out_edges:
+                seam_us_by_out[out_e] = float(op.est_us)
+            for in_e in op.in_edges:
+                seam_us_by_in[in_e] = max(seam_us_by_in.get(in_e, 0.0), float(op.est_us))
+
+    op_us_by_id: dict[str, float] = {}
+    op_us_by_out: dict[str, float] = {}
+    for op in solved_tg.ops:
+        if op.is_inserted_seam:
+            continue
+        in_seam_us = sum(seam_us_by_out.get(ie, 0.0) for ie in op.in_edges)
+        tot_us = float(op.est_us) + in_seam_us
+        op_us_by_id[op.op_id] = tot_us
+        for out_e in op.out_edges:
+            op_us_by_out[out_e] = max(op_us_by_out.get(out_e, 0.0), tot_us)
+
+    edge_us: dict[str, float] = {}
+    for eid, nbytes in edge_bytes.items():
+        edge_rep = coded_ir.representations.get(eid)
+        if edge_rep is not None and edge_rep.is_measure_zero:
+            edge_us[eid] = 0.0
+        else:
+            edge_us[eid] = (nbytes / eff_dram_bps) * 1e6 + seam_us_by_in.get(eid, 0.0)
+
+    crossing_plans = getattr(coded_ir, "crossing_plans", None) or {}
+    for nd in alg_ir.nodes:
+        if isinstance(nd, AlgContractNode):
+            rep_w = coded_ir.representations.get(nd.rhs)
+            w_is_zero = (rep_w is not None and rep_w.is_measure_zero) or (
+                edge_bytes.get(nd.rhs, 0.0) == 0.0
+                and nd.rhs in alg_ir.values
+                and alg_ir.values[nd.rhs].is_measure_zero
+            )
+            if w_is_zero:
+                edge_bytes[nd.rhs] = 0.0
+                edge_us[nd.rhs] = 0.0
+                edge_us[nd.node_id] = 0.0
+            else:
+                op_us = op_us_by_id.get(nd.node_id, op_us_by_out.get(nd.out, 0.0))
+                edge_us[nd.node_id] = op_us
+                edge_us[nd.rhs] = max(edge_us.get(nd.rhs, 0.0), op_us)
+        elif isinstance(nd, AlgOnlineMonoidNode):
+            op_us = op_us_by_id.get(nd.node_id, op_us_by_out.get(nd.out, 0.0))
+            edge_us[nd.node_id] = op_us
+            edge_us[nd.out] = max(edge_us.get(nd.out, 0.0), op_us)
+        elif isinstance(nd, AlgCrossingNode):
+            rep_c = coded_ir.representations.get(nd.node_id)
+            if rep_c is not None and rep_c.is_measure_zero:
+                edge_bytes[nd.node_id] = 0.0
+                edge_us[nd.node_id] = 0.0
+            else:
+                bpe_c = float(rep_c.effective_bpe) if rep_c is not None else 16.0
+                c_bytes = float(max(0, nd.num_elems)) * (bpe_c / 8.0)
+                edge_bytes[nd.node_id] = c_bytes
+                c_plan = crossing_plans.get(nd.node_id)
+                c_us = link_latency_us + (c_bytes / eff_link_bps) * 1e6
+                if c_plan is not None and hasattr(c_plan, "est_us"):
+                    c_us = max(c_us, float(c_plan.est_us))
+                if nd.node_id in op_us_by_id:
+                    c_us = max(c_us, op_us_by_id[nd.node_id])
+                edge_us[nd.node_id] = c_us
+
+    return edge_us, edge_bytes
+
+
+def _summarize_timing_duals(
+    duals: Mapping[str, EdgeTimingDual],
+) -> dict[str, dict[str, Any]]:
+    return {
+        eid: {
+            "shadow_price_us_per_byte": round(float(d.shadow_price_us_per_byte), 12),
+            "slack_us": round(float(d.slack_us), 6),
+            "contended_units": tuple(d.contended_units),
+            "is_critical": bool(d.is_critical),
+        }
+        for eid, d in duals.items()
+    }
+
+
+def solve_joint_cluster_and_tile_graph(
+    alg_ir: AlgIR[Any],
+    node_arch: NodeArch,
+    *,
+    max_total_kl: float | None = 0.05,
+    max_iters: int = 3,
+    enforce_weight_basis: bool = True,
+    temperature: float = 0.7,
+    link_gbs: float = 10.0,
+    link_latency_us: float | None = 1.5,
+    cluster: ClusterGraph | None = None,
+    dma_caps: DmaDriverCaps | None = None,
+    src_rank: Any = 0,
+    memory_budget_bytes: int | None = None,
+    run_egraph: bool = True,
+    input_names: Sequence[str] | None = None,
+    output_names: Sequence[str] | None = None,
+    convergence_tol_us: float = 1e-3,
+) -> JointSolvedPlan:
+    """Couple dual-price timing extraction, codec allocation, and ``SolvedTileGraph`` lowering.
+
+    Iterates up to ``max_iters`` rounds of:
+      1. ``extract_edge_timing_duals`` on ``alg_ir`` (or pre-supplied ``alg_ir.timing_duals``),
+      2. ``codec_optimizer.solve_representations(alg_ir, target=node_arch, timing_duals=..., ...)``,
+      3. ``graph_lowering_dp.compile_coded_ir_to_solved_tile_graph(coded_ir, node_arch, ...)``,
+      4. Feedback of lowered tile-level edge byte sizes and op/seam latencies into a timing-dual
+         refresh pass until critical-path makespan, critical edge set, and codec choices converge.
+    """
+    from .codec_optimizer import solve_representations
+    from .graph_lowering_dp import compile_coded_ir_to_solved_tile_graph
+
+    dram_bw_gbs = max(node_arch.total_dram_bw_gbs * node_arch.mem_bw_efficiency, 1e-6)
+    eff_link_lat_us = (
+        float(link_latency_us)
+        if link_latency_us is not None
+        else float((dma_caps if dma_caps is not None else DmaDriverCaps.default_mesh0()).hop_alpha_us)
+    )
+
+    if alg_ir.timing_duals:
+        cur_duals: dict[str, EdgeTimingDual] = dict(alg_ir.timing_duals)
+        prev_makespan_us = 0.0
+    else:
+        init_us, init_bytes = _seed_initial_alg_timings(
+            alg_ir,
+            node_arch,
+            dram_bw_gbs=dram_bw_gbs,
+            link_gbs=link_gbs,
+            link_latency_us=eff_link_lat_us,
+        )
+        prev_makespan_us, cur_duals = extract_edge_timing_duals(
+            alg_ir,
+            init_us,
+            init_bytes,
+            dram_bw_gbs=dram_bw_gbs,
+            link_gbs=link_gbs,
+            link_latency_us=eff_link_lat_us,
+        )
+
+    n_iters = max(1, int(max_iters))
+    coded_ir: CodedIR | None = None
+    solved_tg: SolvedTileGraph | None = None
+    makespan_history: list[float] = []
+    prev_codec_sig: tuple[tuple[str, str], ...] | None = None
+    prev_crit_sig: tuple[str, ...] | None = None
+    final_makespan_us = prev_makespan_us
+    converged = len(alg_ir.nodes) == 0
+    iters_run = 0
+
+    for it in range(1, n_iters + 1):
+        iters_run = it
+        coded_ir = solve_representations(
+            alg_ir,
+            target=node_arch,
+            timing_duals=cur_duals if cur_duals else None,
+            max_total_kl=max_total_kl,
+            temperature=temperature,
+            max_fixed_point_iters=1,
+            link_gbs=link_gbs,
+            link_latency_us=eff_link_lat_us,
+            cluster=cluster,
+            dma_caps=dma_caps,
+            src_rank=src_rank,
+        )
+        assert coded_ir is not None
+        solved_tg = compile_coded_ir_to_solved_tile_graph(
+            coded_ir,
+            node_arch,
+            input_names=input_names,
+            output_names=output_names,
+            memory_budget_bytes=memory_budget_bytes,
+            enforce_weight_basis=enforce_weight_basis,
+            run_egraph=run_egraph,
+            timing_duals=cur_duals if cur_duals else None,
+        )
+        tile_us, tile_bytes = _extract_solved_tile_timings(
+            alg_ir,
+            coded_ir,
+            solved_tg,
+            dram_bw_gbs=dram_bw_gbs,
+            link_gbs=link_gbs,
+            link_latency_us=eff_link_lat_us,
+        )
+        new_makespan_us, new_duals = extract_edge_timing_duals(
+            alg_ir,
+            tile_us,
+            tile_bytes,
+            dram_bw_gbs=dram_bw_gbs,
+            link_gbs=link_gbs,
+            link_latency_us=eff_link_lat_us,
+        )
+        if not new_duals and cur_duals:
+            new_duals = dict(cur_duals)
+            new_makespan_us = max(tile_us.values(), default=0.0)
+
+        makespan_history.append(float(new_makespan_us))
+        codec_sig = tuple((eid, repr(rep.codec)) for eid, rep in sorted(coded_ir.representations.items()))
+        crit_sig = tuple(sorted(eid for eid, d in new_duals.items() if d.is_critical))
+
+        cur_duals = new_duals
+        final_makespan_us = float(new_makespan_us)
+
+        if (
+            it >= 2
+            and codec_sig == prev_codec_sig
+            and crit_sig == prev_crit_sig
+            and abs(final_makespan_us - prev_makespan_us) <= float(convergence_tol_us)
+        ):
+            converged = True
+            break
+
+        prev_codec_sig = codec_sig
+        prev_crit_sig = crit_sig
+        prev_makespan_us = final_makespan_us
+
+    assert coded_ir is not None and solved_tg is not None
+    final_stg = replace(
+        solved_tg,
+        timing_duals_summary=_summarize_timing_duals(cur_duals) if cur_duals else None,
+    )
+    return JointSolvedPlan(
+        coded_ir=coded_ir,
+        solved_tile_graph=final_stg,
+        timing_duals=dict(cur_duals),
+        converged_iters=iters_run,
+        predicted_makespan_us=final_makespan_us,
+        solved_tile_us=float(final_stg.dp_plan.total_est_us),
+        converged=converged,
+        makespan_history_us=tuple(makespan_history),
+    )

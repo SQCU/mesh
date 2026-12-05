@@ -17,10 +17,11 @@ graphs for ANY exact `s in [1 .. max_size]` in ~5-15 ms with:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 import math
 import pathlib
-from typing import Any, Callable
+from typing import Any, cast
 
 import torch
 
@@ -33,6 +34,13 @@ from .fx_metal import (
     _lower_fx_to_ir_internal,
     load_libmesh_graph,
 )
+from .graph_lowering_dp import (
+    EdgeReprState,
+    SolvedTileGraph,
+    compile_to_solved_tile_graph,
+)
+from .hardware_model import NodeArch
+from .magnitude_ir import CodedIR
 from .numerics_ir import (
     MG_BUF_STATE,
     MG_BUF_VIEW,
@@ -44,6 +52,18 @@ from .numerics_ir import (
     run_numerics_ir_pipeline,
 )
 from .page_table_solver import RingWeightTransfer
+from .wave_arena_ir import PersistentStatePort
+
+_LowerFXToIRResult = tuple[
+    MeshIRGraph,
+    list[Any],
+    dict[str, str],
+    dict[str, tuple[int, tuple[int, ...], torch.dtype]],
+    list[torch.Tensor],
+    int,
+    int,
+    dict[tuple[str, ...], tuple[int, int, int]],
+]
 
 
 @dataclass(frozen=True)
@@ -319,13 +339,18 @@ class CompiledShapeFamily:
         return cg
 
     def close(self) -> None:
-        for cg in list(self._cache.values()):
-            try:
-                cg.close()
-            except Exception:
-                pass
+        cached = list(self._cache.values())
         self._cache.clear()
         self.page_table_owner = None
+        first_err: OSError | RuntimeError | None = None
+        for cg in cached:
+            try:
+                cg.close()
+            except (OSError, RuntimeError) as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
 
 
 def compile_symbolic_shape_family(
@@ -369,29 +394,35 @@ def compile_symbolic_shape_family(
     ep1 = torch.export.export(mod, make_sample_inputs(s1))
     ep2 = torch.export.export(mod, make_sample_inputs(s2))
 
-    ir1, outs1, amap1, sm1, _, wb1, fx_cnt1, hpm1 = _lower_fx_to_ir_internal(
-        ep1,
-        world_size=world_size,
-        rank=rank,
-        wm_int=wm_int,
-        shared_buffers=shared_buffers,
-        lib=None,
-        handle=None,
-        hardware=hardware,
-        enable_ir_passes=False,
-        kv_policy=kv_policy,
+    ir1, outs1, amap1, sm1, _, wb1, fx_cnt1, hpm1 = cast(
+        _LowerFXToIRResult,
+        _lower_fx_to_ir_internal(
+            ep1,
+            world_size=world_size,
+            rank=rank,
+            wm_int=wm_int,
+            shared_buffers=shared_buffers,
+            lib=None,
+            handle=0,
+            hardware=hardware,
+            enable_ir_passes=False,
+            kv_policy=kv_policy,
+        ),
     )
-    ir2, outs2, amap2, sm2, _, _, fx_cnt2, hpm2 = _lower_fx_to_ir_internal(
-        ep2,
-        world_size=world_size,
-        rank=rank,
-        wm_int=wm_int,
-        shared_buffers=shared_buffers,
-        lib=None,
-        handle=None,
-        hardware=hardware,
-        enable_ir_passes=False,
-        kv_policy=kv_policy,
+    ir2, outs2, amap2, sm2, _, _, fx_cnt2, hpm2 = cast(
+        _LowerFXToIRResult,
+        _lower_fx_to_ir_internal(
+            ep2,
+            world_size=world_size,
+            rank=rank,
+            wm_int=wm_int,
+            shared_buffers=shared_buffers,
+            lib=None,
+            handle=0,
+            hardware=hardware,
+            enable_ir_passes=False,
+            kv_policy=kv_policy,
+        ),
     )
 
     # Fail-closed structural isomorphism checks
@@ -527,3 +558,264 @@ def compile_symbolic_shape_family(
         shared_page_table_from=shared_page_table_from,
         absorb_kv_buffers=absorb_kv_buffers,
     )
+
+
+# ============================================================================
+# ShapeFamily-Parameterized SolvedTileGraph Compilation (Issue #12)
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class ShapeBucketSpec:
+    """Piecewise shape-family bucket upper bound ``(max_m, max_seq_len, extra_dims)``."""
+
+    bucket_id: str
+    max_m: int
+    max_seq_len: int = 0
+    extra_dims: tuple[tuple[str, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.bucket_id or not self.bucket_id.strip():
+            raise ValueError("ShapeBucketSpec.bucket_id must be a non-empty string")
+        if int(self.max_m) <= 0:
+            raise ValueError(
+                f"ShapeBucketSpec({self.bucket_id!r}): max_m must be > 0, got {self.max_m}"
+            )
+        if int(self.max_seq_len) < 0:
+            raise ValueError(
+                f"ShapeBucketSpec({self.bucket_id!r}): max_seq_len must be >= 0, "
+                f"got {self.max_seq_len}"
+            )
+        seen_dims: set[str] = set()
+        for dim_name, dim_val in self.extra_dims:
+            if not dim_name or not dim_name.strip():
+                raise ValueError(
+                    f"ShapeBucketSpec({self.bucket_id!r}): extra_dims name must be non-empty"
+                )
+            if dim_name in seen_dims:
+                raise ValueError(
+                    f"ShapeBucketSpec({self.bucket_id!r}): duplicate extra_dim {dim_name!r}"
+                )
+            seen_dims.add(dim_name)
+            if int(dim_val) < 0:
+                raise ValueError(
+                    f"ShapeBucketSpec({self.bucket_id!r}): extra_dim {dim_name!r} "
+                    f"must be >= 0, got {dim_val}"
+                )
+
+    def covers(self, m: int, seq_len: int = 0) -> bool:
+        """Return True iff this bucket covers ``(m, seq_len)``."""
+        return m > 0 and seq_len >= 0 and m <= self.max_m and seq_len <= self.max_seq_len
+
+
+def _bucket_peak_scratch_bytes(sg: SolvedTileGraph) -> int:
+    """Compute peak concurrent intra-op scratch bytes across op steps in ``sg``."""
+    by_step: dict[int, int] = {}
+    for sp in sg.scratch_specs:
+        by_step[sp.op_step] = by_step.get(sp.op_step, 0) + int(sp.aligned_size_bytes)
+    return max(by_step.values(), default=0)
+
+
+@dataclass(frozen=True)
+class SolvedShapeFamilyBundle:
+    """Piecewise shape-family bundle of pre-solved ``SolvedTileGraph``s sharing one arena."""
+
+    node_sku: str
+    buckets: tuple[ShapeBucketSpec, ...]
+    solved_graphs: dict[str, SolvedTileGraph]
+    max_arena_bytes: int
+    shared_scratch_high_water_bytes: int
+    bucket_isa_summary: dict[str, tuple[str, ...]]
+
+    def __post_init__(self) -> None:
+        if not self.buckets:
+            raise ValueError("SolvedShapeFamilyBundle.buckets must be non-empty")
+        for b in self.buckets:
+            if b.bucket_id not in self.solved_graphs:
+                raise ValueError(
+                    f"SolvedShapeFamilyBundle: missing SolvedTileGraph for bucket {b.bucket_id!r}"
+                )
+        if self.max_arena_bytes < 0:
+            raise ValueError(
+                f"SolvedShapeFamilyBundle.max_arena_bytes must be >= 0, got {self.max_arena_bytes}"
+            )
+        if self.shared_scratch_high_water_bytes < 0:
+            raise ValueError(
+                "SolvedShapeFamilyBundle.shared_scratch_high_water_bytes must be >= 0, "
+                f"got {self.shared_scratch_high_water_bytes}"
+            )
+
+    def select_bucket(
+        self,
+        m: int,
+        seq_len: int = 0,
+    ) -> tuple[ShapeBucketSpec, SolvedTileGraph]:
+        """Select the smallest compiled bucket covering ``(m, seq_len)`` (fail-closed)."""
+        mi = int(m)
+        si = int(seq_len)
+        if mi <= 0:
+            raise ValueError(
+                f"SolvedShapeFamilyBundle({self.node_sku}): m must be > 0, got {mi}"
+            )
+        if si < 0:
+            raise ValueError(
+                f"SolvedShapeFamilyBundle({self.node_sku}): seq_len must be >= 0, got {si}"
+            )
+        for bucket in self.buckets:
+            if bucket.covers(mi, si):
+                return bucket, self.solved_graphs[bucket.bucket_id]
+        max_m = max(b.max_m for b in self.buckets)
+        max_s = max(b.max_seq_len for b in self.buckets)
+        raise ValueError(
+            f"SolvedShapeFamilyBundle({self.node_sku}): requested (m={mi}, seq_len={si}) "
+            f"exceeds all compiled buckets (max_m={max_m}, max_seq_len={max_s}, "
+            f"buckets={[b.bucket_id for b in self.buckets]})"
+        )
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable summary of all compiled buckets and shared arena."""
+        return {
+            "node_sku": self.node_sku,
+            "num_buckets": len(self.buckets),
+            "max_arena_bytes": int(self.max_arena_bytes),
+            "shared_scratch_high_water_bytes": int(self.shared_scratch_high_water_bytes),
+            "buckets": [
+                {
+                    "bucket_id": b.bucket_id,
+                    "max_m": int(b.max_m),
+                    "max_seq_len": int(b.max_seq_len),
+                    "extra_dims": [[k, int(v)] for k, v in b.extra_dims],
+                    "total_arena_bytes": int(self.solved_graphs[b.bucket_id].total_arena_bytes),
+                    "num_ops": len(self.solved_graphs[b.bucket_id].ops),
+                    "total_est_us": round(
+                        float(self.solved_graphs[b.bucket_id].dp_plan.total_est_us), 4
+                    ),
+                    "isas": list(self.bucket_isa_summary.get(b.bucket_id, ())),
+                }
+                for b in self.buckets
+            ],
+            "bucket_isa_summary": {
+                bid: list(isas) for bid, isas in self.bucket_isa_summary.items()
+            },
+        }
+
+
+def compile_shape_family_to_solved_tile_graphs(
+    ir_graph_builder: Callable[[ShapeBucketSpec], MeshIRGraph | CodedIR],
+    buckets: Sequence[ShapeBucketSpec],
+    node_arch: NodeArch,
+    *,
+    enforce_weight_basis: bool = True,
+    candidate_states: Sequence[EdgeReprState] | None = None,
+    input_names: Sequence[str] | None = None,
+    output_names: Sequence[str] | None = None,
+    memory_budget_bytes: int | None = None,
+    run_egraph: bool = True,
+    state_pairs: Sequence[tuple[str, str]] = (),
+    persistent_ports: Sequence[PersistentStatePort] = (),
+    pinned_edge_states: Mapping[str, EdgeReprState] | None = None,
+) -> SolvedShapeFamilyBundle:
+    """Compile a validated piecewise shape family into a single-arena ``SolvedShapeFamilyBundle``.
+
+    Args:
+        ir_graph_builder: Builder returning a ``MeshIRGraph`` or sealed ``CodedIR``
+            for each ``ShapeBucketSpec``.
+        buckets: Non-empty sequence of ``ShapeBucketSpec`` strictly sorted and
+            distinct by ``(max_m, max_seq_len)`` with unique ``bucket_id``s.
+        node_arch: Target ``NodeArch`` for joint seam DP and tile polytope solving.
+        enforce_weight_basis: Forwarded to ``compile_to_solved_tile_graph``.
+        candidate_states: Optional candidate ``EdgeReprState`` set for seam DP.
+        input_names: Optional explicit graph input edge names.
+        output_names: Optional explicit graph output edge names.
+        memory_budget_bytes: Optional unified arena memory budget per bucket.
+        run_egraph: Whether to run E-graph canonicalization before seam DP.
+        state_pairs: Optional ``(in_edge, out_edge)`` persistent state pairs.
+        persistent_ports: Optional explicit ``PersistentStatePort`` descriptors.
+        pinned_edge_states: Optional edge-name to pinned ``EdgeReprState`` mapping.
+
+    Returns:
+        A ``SolvedShapeFamilyBundle`` holding one ``SolvedTileGraph`` per bucket
+        and the unified single-page-table arena high-water mark covering every bucket.
+
+    Raises:
+        ValueError: If ``buckets`` is empty, has duplicate IDs, or is not strictly
+            sorted and distinct by ``(max_m, max_seq_len)``.
+    """
+    bucket_tuple = tuple(buckets)
+    if not bucket_tuple:
+        raise ValueError(
+            "compile_shape_family_to_solved_tile_graphs: buckets must be non-empty"
+        )
+
+    seen_ids: set[str] = set()
+    prev_key: tuple[int, int] | None = None
+    prev_id: str | None = None
+    for b in bucket_tuple:
+        if not isinstance(b, ShapeBucketSpec):
+            raise TypeError(
+                "compile_shape_family_to_solved_tile_graphs: expected ShapeBucketSpec, "
+                f"got {type(b).__name__}"
+            )
+        if b.bucket_id in seen_ids:
+            raise ValueError(
+                f"compile_shape_family_to_solved_tile_graphs: duplicate bucket_id {b.bucket_id!r}"
+            )
+        seen_ids.add(b.bucket_id)
+        key = (b.max_m, b.max_seq_len)
+        if prev_key is not None and key <= prev_key:
+            raise ValueError(
+                "compile_shape_family_to_solved_tile_graphs: buckets must be strictly sorted "
+                f"and distinct by (max_m, max_seq_len); bucket {b.bucket_id!r} with {key} "
+                f"follows {prev_id!r} with {prev_key}"
+            )
+        prev_key = key
+        prev_id = b.bucket_id
+
+    solved_graphs: dict[str, SolvedTileGraph] = {}
+    bucket_isa_summary: dict[str, tuple[str, ...]] = {}
+    max_arena_bytes = 0
+    shared_scratch_high_water_bytes = 0
+
+    for b in bucket_tuple:
+        ir_graph = ir_graph_builder(b)
+        sg = compile_to_solved_tile_graph(
+            ir_graph,
+            node_arch,
+            candidate_states=candidate_states,
+            input_names=input_names,
+            output_names=output_names,
+            memory_budget_bytes=memory_budget_bytes,
+            enforce_weight_basis=enforce_weight_basis,
+            run_egraph=run_egraph,
+            state_pairs=state_pairs,
+            persistent_ports=persistent_ports,
+            pinned_edge_states=pinned_edge_states,
+        )
+        solved_graphs[b.bucket_id] = sg
+        bucket_isa_summary[b.bucket_id] = tuple(
+            sorted({op.lowering_isa.value for op in sg.ops})
+        )
+        if int(sg.total_arena_bytes) > max_arena_bytes:
+            max_arena_bytes = int(sg.total_arena_bytes)
+        bucket_scratch = _bucket_peak_scratch_bytes(sg)
+        if bucket_scratch > shared_scratch_high_water_bytes:
+            shared_scratch_high_water_bytes = bucket_scratch
+
+    return SolvedShapeFamilyBundle(
+        node_sku=node_arch.sku_id,
+        buckets=bucket_tuple,
+        solved_graphs=solved_graphs,
+        max_arena_bytes=max_arena_bytes,
+        shared_scratch_high_water_bytes=shared_scratch_high_water_bytes,
+        bucket_isa_summary=bucket_isa_summary,
+    )
+
+
+__all__ = [
+    "CompiledShapeFamily",
+    "ShapeBucketSpec",
+    "SolvedShapeFamilyBundle",
+    "SymAffine",
+    "compile_shape_family_to_solved_tile_graphs",
+    "compile_symbolic_shape_family",
+]

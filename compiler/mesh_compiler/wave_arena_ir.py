@@ -15,8 +15,10 @@ Pure-Python compiler pass (ZERO ``numpy`` or runtime dependencies) unifying:
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .tile_monoid_ir import (
@@ -1229,21 +1231,913 @@ def pack_cooperative_page_table(
     )
 
 
+# ============================================================================
+# Coupled Node VRAM Capacity Budget, Ring Ping-Pong & Cross-Step Page Windows
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class VramFootprintBreakdown:
+    """Coupled per-node HBM / unified-memory footprint decomposition.
+
+    Every bucket is orthogonal and non-overlapping so ``total_bytes`` is the
+    exact sum of static weights, detached head, hybrid paged-KV cache,
+    persistent state ports, cooperative workspace arena (transient activations,
+    crossing slabs, and ring ping-pong slabs), and fixed runtime overhead.
+    """
+
+    static_weight_bytes: int = 0
+    kv_cache_bytes: int = 0
+    persistent_state_bytes: int = 0
+    workspace_arena_bytes: int = 0
+    detached_head_bytes: int = 0
+    fixed_runtime_bytes: int = 0
+
+    def __post_init__(self) -> None:
+        for field_name, val in (
+            ("static_weight_bytes", self.static_weight_bytes),
+            ("kv_cache_bytes", self.kv_cache_bytes),
+            ("persistent_state_bytes", self.persistent_state_bytes),
+            ("workspace_arena_bytes", self.workspace_arena_bytes),
+            ("detached_head_bytes", self.detached_head_bytes),
+            ("fixed_runtime_bytes", self.fixed_runtime_bytes),
+        ):
+            if int(val) < 0:
+                raise ValueError(
+                    f"VramFootprintBreakdown.{field_name} must be >= 0, got {val}"
+                )
+
+    @property
+    def non_kv_bytes(self) -> int:
+        return (
+            int(self.static_weight_bytes)
+            + int(self.detached_head_bytes)
+            + int(self.persistent_state_bytes)
+            + int(self.workspace_arena_bytes)
+            + int(self.fixed_runtime_bytes)
+        )
+
+    @property
+    def total_bytes(self) -> int:
+        return self.non_kv_bytes + int(self.kv_cache_bytes)
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "static_weight_bytes": int(self.static_weight_bytes),
+            "detached_head_bytes": int(self.detached_head_bytes),
+            "kv_cache_bytes": int(self.kv_cache_bytes),
+            "persistent_state_bytes": int(self.persistent_state_bytes),
+            "workspace_arena_bytes": int(self.workspace_arena_bytes),
+            "fixed_runtime_bytes": int(self.fixed_runtime_bytes),
+            "non_kv_bytes": self.non_kv_bytes,
+            "total_bytes": self.total_bytes,
+        }
+
+
+@dataclass(frozen=True)
+class VramCapacityEnvelope:
+    """Capacity check result comparing a ``VramFootprintBreakdown`` to a node ceiling."""
+
+    memory_budget_bytes: int
+    footprint: VramFootprintBreakdown
+    fits: bool
+    headroom_bytes: int
+    kv_available_bytes: int
+    utilization_ratio: float
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "memory_budget_bytes": int(self.memory_budget_bytes),
+            "fits": bool(self.fits),
+            "headroom_bytes": int(self.headroom_bytes),
+            "kv_available_bytes": int(self.kv_available_bytes),
+            "utilization_ratio": round(float(self.utilization_ratio), 4),
+            "footprint": self.footprint.to_summary_dict(),
+        }
+
+
+def compute_coupled_vram_footprint(
+    *,
+    static_weight_bytes: int = 0,
+    kv_cache_bytes: int = 0,
+    persistent_state_bytes: int = 0,
+    workspace_arena_bytes: int = 0,
+    detached_head_bytes: int = 0,
+    fixed_runtime_bytes: int = 0,
+) -> VramFootprintBreakdown:
+    """Build a validated coupled per-node VRAM footprint breakdown."""
+    return VramFootprintBreakdown(
+        static_weight_bytes=int(static_weight_bytes),
+        kv_cache_bytes=int(kv_cache_bytes),
+        persistent_state_bytes=int(persistent_state_bytes),
+        workspace_arena_bytes=int(workspace_arena_bytes),
+        detached_head_bytes=int(detached_head_bytes),
+        fixed_runtime_bytes=int(fixed_runtime_bytes),
+    )
+
+
+def check_vram_capacity_budget(
+    footprint: VramFootprintBreakdown,
+    memory_budget_bytes: int,
+    *,
+    fail_closed: bool = False,
+) -> VramCapacityEnvelope:
+    """Verify a coupled node VRAM footprint against ``memory_budget_bytes``.
+
+    Args:
+        footprint: Coupled per-node VRAM footprint breakdown.
+        memory_budget_bytes: Node HBM or unified memory ceiling in bytes.
+        fail_closed: When ``True``, raises ``ValueError`` if ``footprint.total_bytes``
+            exceeds ``memory_budget_bytes``.
+
+    Returns:
+        A ``VramCapacityEnvelope`` summarizing feasibility, headroom, and remaining
+        KV-cache budget.
+
+    Raises:
+        ValueError: If ``memory_budget_bytes < 0``, or if ``fail_closed=True`` and
+            the footprint exceeds ``memory_budget_bytes``.
+    """
+    budget = int(memory_budget_bytes)
+    if budget < 0:
+        raise ValueError(
+            f"memory_budget_bytes must be >= 0, got {memory_budget_bytes}"
+        )
+    total = footprint.total_bytes
+    headroom = budget - total
+    kv_avail = max(0, budget - footprint.non_kv_bytes)
+    fits = total <= budget
+    if budget > 0:
+        util = float(total) / float(budget)
+    else:
+        util = 0.0 if total == 0 else float("inf")
+
+    envelope = VramCapacityEnvelope(
+        memory_budget_bytes=budget,
+        footprint=footprint,
+        fits=fits,
+        headroom_bytes=headroom,
+        kv_available_bytes=kv_avail,
+        utilization_ratio=util,
+    )
+    if fail_closed and not fits:
+        deficit = total - budget
+        raise ValueError(
+            f"Coupled VRAM capacity budget exceeded by {deficit} bytes "
+            f"(total={total} > budget={budget}; "
+            f"weights={footprint.static_weight_bytes}, "
+            f"detached_head={footprint.detached_head_bytes}, "
+            f"kv_cache={footprint.kv_cache_bytes}, "
+            f"persistent_state={footprint.persistent_state_bytes}, "
+            f"workspace_arena={footprint.workspace_arena_bytes}, "
+            f"fixed_runtime={footprint.fixed_runtime_bytes})"
+        )
+    return envelope
+
+
+@dataclass(frozen=True)
+class RingPingPongTransfer:
+    """Scheduled ring weight fetch mapped onto one of two ping-pong slabs."""
+
+    weight_id: str
+    dst_rank: int
+    donor_rank: int
+    slab_bank: int
+    size_bytes: int
+    prefetch_step: int
+    first_use_step: int
+    last_use_step: int
+    link_rate_gbs: float
+    transfer_us: float
+    hidden_compute_us: float
+    exposed_us: float
+
+    def __post_init__(self) -> None:
+        if not self.weight_id:
+            raise ValueError("RingPingPongTransfer.weight_id must be non-empty")
+        if self.slab_bank not in (0, 1):
+            raise ValueError(
+                f"RingPingPongTransfer.slab_bank must be 0 or 1, got {self.slab_bank}"
+            )
+        if int(self.size_bytes) < 0:
+            raise ValueError(
+                f"RingPingPongTransfer.size_bytes must be >= 0, got {self.size_bytes}"
+            )
+        if int(self.last_use_step) < int(self.first_use_step):
+            raise ValueError(
+                f"RingPingPongTransfer {self.weight_id!r}: last_use_step "
+                f"({self.last_use_step}) < first_use_step ({self.first_use_step})"
+            )
+
+
+@dataclass(frozen=True)
+class RingPingPongPlan:
+    """Double-buffered ring weight plan expressed as 2 slabs on the node page table."""
+
+    slab_ids: tuple[str, ...]
+    slab_size_bytes: int
+    num_slabs: int
+    total_slab_bytes: int
+    align_bytes: int
+    slab_lifetimes: tuple[BufferLifetime, ...]
+    transfer_wave_slabs: tuple[WaveSlabLifetime, ...]
+    transfers: tuple[RingPingPongTransfer, ...]
+    slab_offsets: dict[str, int]
+    total_evicted_weight_bytes: int
+    total_transfer_us: float
+    total_hidden_compute_us: float
+    total_exposed_us: float
+    prefetch_lead_steps: dict[str, int]
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "slab_ids": list(self.slab_ids),
+            "slab_size_bytes": int(self.slab_size_bytes),
+            "num_slabs": int(self.num_slabs),
+            "total_slab_bytes": int(self.total_slab_bytes),
+            "align_bytes": int(self.align_bytes),
+            "transfer_count": len(self.transfers),
+            "slab_offsets": dict(self.slab_offsets),
+            "total_evicted_weight_bytes": int(self.total_evicted_weight_bytes),
+            "total_transfer_us": round(float(self.total_transfer_us), 3),
+            "total_hidden_compute_us": round(float(self.total_hidden_compute_us), 3),
+            "total_exposed_us": round(float(self.total_exposed_us), 3),
+            "prefetch_lead_steps": dict(self.prefetch_lead_steps),
+        }
+
+
+def solve_ring_pingpong_plan(
+    weight_lifetimes: Sequence[BufferLifetime] = (),
+    *,
+    ring_weight_slab_bytes: int = 0,
+    phase_start: int = 0,
+    phase_end: int = 0,
+    align_bytes: int = 256,
+    pair_bandwidth_gbs: Mapping[tuple[int, int], float] | None = None,
+    rank_budget_bytes: Mapping[int, int] | None = None,
+    fixed_overhead_bytes: Mapping[int, int] | None = None,
+    target_rank: int = 0,
+    compute_us_by_weight: Mapping[str, float] | None = None,
+    layer_compute_us: float = 350.0,
+    prefetch_lead_steps: int = 2,
+    slab_id_prefix: str = "__ring_pingpong_slab",
+) -> RingPingPongPlan:
+    """Solve asymmetric-topology ring weight offloading & 2-slab double-buffering.
+
+    Expresses ring weight double-buffering directly as two pinned ``BufferLifetime``
+    ping-pong slabs (bank 0 and bank 1) and per-fetch ``WaveSlabLifetime`` entries
+    that pack onto the exact same unified node page table (zero separate arena).
+
+    Args:
+        weight_lifetimes: Layer weight ``BufferLifetime`` schedules on the node timeline.
+        ring_weight_slab_bytes: Explicit minimum single-slab size for ring double-buffering.
+        phase_start: Start step of the enclosing node schedule.
+        phase_end: End step of the enclosing node schedule.
+        align_bytes: Required byte alignment for each ping-pong slab.
+        pair_bandwidth_gbs: Optional directed pairwise link rates ``(src_rank, dst_rank) -> GB/s``.
+        rank_budget_bytes: Optional per-rank memory ceilings triggering complementary
+            alternating eviction across over-budget ranks.
+        fixed_overhead_bytes: Optional per-rank fixed non-weight memory usage.
+        target_rank: Logical rank for which the returned ``RingPingPongPlan`` is emitted.
+        compute_us_by_weight: Optional compute hiding window (microseconds) per ``buf_id``.
+        layer_compute_us: Default per-layer compute window (microseconds) used to derive
+            affine prefetch lead distances and hidden transfer time.
+        prefetch_lead_steps: Minimum step lead ahead of ``def_step`` to issue prefetches.
+        slab_id_prefix: Identifier prefix for the two ping-pong page-table slabs.
+
+    Returns:
+        A verified ``RingPingPongPlan`` ready for unified node page-table placement.
+    """
+    align = int(align_bytes)
+    if align < 1:
+        raise ValueError(f"align_bytes must be >= 1, got {align_bytes}")
+    min_slab_b = int(ring_weight_slab_bytes)
+    if min_slab_b < 0:
+        raise ValueError(
+            f"ring_weight_slab_bytes must be >= 0, got {ring_weight_slab_bytes}"
+        )
+    p_start = int(phase_start)
+    p_end = max(p_start, int(phase_end))
+    if p_start < 0:
+        raise ValueError(f"phase_start must be >= 0, got {phase_start}")
+    lead_floor = max(1, int(prefetch_lead_steps))
+    layer_us = max(1.0, float(layer_compute_us))
+
+    weights = list(weight_lifetimes)
+    seen_w: set[str] = set()
+    for w in weights:
+        if w.buf_id in seen_w:
+            raise ValueError(f"Duplicate weight BufferLifetime buf_id: {w.buf_id!r}")
+        seen_w.add(w.buf_id)
+        p_end = max(p_end, int(w.last_use_step))
+
+    comp_map = compute_us_by_weight or {}
+    bw_map = pair_bandwidth_gbs or {}
+    t_rank = int(target_rank)
+
+    # Candidate transfer records: (BufferLifetime, dst_rank, donor_rank, bw_gbs, comp_us)
+    selected_raw: list[tuple[BufferLifetime, int, int, float, float]] = []
+
+    if weights and rank_budget_bytes is not None:
+        rank_set: set[int] = {int(r) for r in rank_budget_bytes}
+        rank_set.add(t_rank)
+        for src_r, dst_r in bw_map:
+            rank_set.add(int(src_r))
+            rank_set.add(int(dst_r))
+        ranks = sorted(rank_set)
+        fixed_map = fixed_overhead_bytes or {}
+        total_w_bytes = sum(int(w.size_bytes) for w in weights)
+        resident: dict[str, set[int]] = {w.buf_id: set(ranks) for w in weights}
+        rank_used: dict[int, int] = {
+            r: int(fixed_map.get(r, 0)) + total_w_bytes for r in ranks
+        }
+        budgets: dict[int, int] = {
+            r: int(rank_budget_bytes.get(r, 1 << 62)) for r in ranks
+        }
+
+        if any(rank_used[r] > budgets[r] for r in ranks):
+            for _round in range(len(ranks)):
+                if all(rank_used[r] <= budgets[r] for r in ranks):
+                    break
+                evicted_any = False
+                for w_idx, w in enumerate(weights):
+                    ordered_ranks = sorted(
+                        ranks,
+                        key=lambda r: (
+                            rank_used[r] - budgets[r],
+                            1 if ((r + w_idx) % 2 == 0) else 0,
+                        ),
+                        reverse=True,
+                    )
+                    for dst_r in ordered_ranks:
+                        if rank_used[dst_r] <= budgets[dst_r]:
+                            continue
+                        if dst_r not in resident[w.buf_id]:
+                            continue
+                        donors = [
+                            d
+                            for d in resident[w.buf_id]
+                            if d != dst_r and float(bw_map.get((d, dst_r), 0.0)) > 0.0
+                        ]
+                        if not donors:
+                            continue
+                        donor = max(
+                            donors,
+                            key=lambda d: (
+                                float(bw_map[(d, dst_r)]),
+                                budgets[d] - rank_used[d],
+                            ),
+                        )
+                        bw_gbs = float(bw_map[(donor, dst_r)])
+                        comp_us = float(
+                            comp_map.get(
+                                w.buf_id,
+                                w.remat_cost_us if w.remat_cost_us > 0.0 else layer_us,
+                            )
+                        )
+                        resident[w.buf_id].remove(dst_r)
+                        rank_used[dst_r] -= int(w.size_bytes)
+                        if dst_r == t_rank:
+                            selected_raw.append((w, dst_r, donor, bw_gbs, comp_us))
+                        evicted_any = True
+                        break
+                if not evicted_any:
+                    break
+    elif weights and min_slab_b > 0:
+        # Single-node ring weight streaming over the supplied weight lifetimes.
+        inbound_bws = [
+            (int(src_r), float(rate))
+            for (src_r, dst_r), rate in bw_map.items()
+            if int(dst_r) == t_rank and float(rate) > 0.0
+        ]
+        default_donor, default_bw = (
+            max(inbound_bws, key=lambda item: item[1]) if inbound_bws else (-1, 32.0)
+        )
+        for w in weights:
+            comp_us = float(
+                comp_map.get(
+                    w.buf_id,
+                    w.remat_cost_us if w.remat_cost_us > 0.0 else layer_us,
+                )
+            )
+            selected_raw.append((w, t_rank, default_donor, default_bw, comp_us))
+
+    # Schedule selected transfers onto 2 alternating ping-pong banks with zero bank races.
+    selected_raw.sort(
+        key=lambda item: (
+            int(item[0].def_step),
+            int(item[0].last_use_step),
+            item[0].buf_id,
+        )
+    )
+    bank_free_at: list[int] = [p_start, p_start]
+    transfers: list[RingPingPongTransfer] = []
+    wave_slabs: list[WaveSlabLifetime] = []
+    lead_by_weight: dict[str, int] = {}
+
+    for w, dst_r, donor_r, bw_gbs, comp_us in selected_raw:
+        eff_bw = max(1e-6, float(bw_gbs))
+        xfer_us = (float(w.size_bytes) / (eff_bw * 1e9)) * 1e6
+        hidden_us = min(xfer_us, max(0.0, comp_us))
+        exposed_us = max(0.0, xfer_us - max(0.0, comp_us))
+        derived_lead = max(lead_floor, math.ceil(xfer_us / layer_us))
+        lead_by_weight[w.buf_id] = derived_lead
+
+        bank = 0 if bank_free_at[0] <= bank_free_at[1] else 1
+        ideal_prefetch = max(p_start, int(w.def_step) - derived_lead)
+        prefetch_step = max(ideal_prefetch, bank_free_at[bank])
+        # Never publish strictly after last_use_step; preserve valid WaveSlabLifetime.
+        if prefetch_step > int(w.last_use_step):
+            prefetch_step = int(w.def_step)
+        bank_free_at[bank] = int(w.last_use_step) + 1
+
+        transfers.append(
+            RingPingPongTransfer(
+                weight_id=w.buf_id,
+                dst_rank=dst_r,
+                donor_rank=donor_r,
+                slab_bank=bank,
+                size_bytes=int(w.size_bytes),
+                prefetch_step=prefetch_step,
+                first_use_step=int(w.def_step),
+                last_use_step=int(w.last_use_step),
+                link_rate_gbs=eff_bw,
+                transfer_us=xfer_us,
+                hidden_compute_us=hidden_us,
+                exposed_us=exposed_us,
+            )
+        )
+        pmask = (
+            (1 << (donor_r & 31)) | (1 << (dst_r & 31))
+            if donor_r >= 0 and donor_r != dst_r
+            else 0
+        )
+        wave_slabs.append(
+            WaveSlabLifetime(
+                slab_id=f"{slab_id_prefix}_xfer_{w.buf_id}",
+                size_bytes=max(64, int(w.size_bytes)),
+                publish_wave=prefetch_step,
+                max_peer_retire_wave=int(w.last_use_step),
+                vc_id=bank,
+                peer_mask=pmask,
+            )
+        )
+
+    max_xfer_bytes = max((t.size_bytes for t in transfers), default=0)
+    raw_slab_size = max(min_slab_b, max_xfer_bytes)
+    if raw_slab_size <= 0:
+        return RingPingPongPlan(
+            slab_ids=(),
+            slab_size_bytes=0,
+            num_slabs=0,
+            total_slab_bytes=0,
+            align_bytes=align,
+            slab_lifetimes=(),
+            transfer_wave_slabs=(),
+            transfers=(),
+            slab_offsets={},
+            total_evicted_weight_bytes=0,
+            total_transfer_us=0.0,
+            total_hidden_compute_us=0.0,
+            total_exposed_us=0.0,
+            prefetch_lead_steps={},
+        )
+
+    slab_size = _align_up(raw_slab_size, align)
+    slab_ids = (f"{slab_id_prefix}_0", f"{slab_id_prefix}_1")
+    slab_lifetimes = tuple(
+        BufferLifetime(
+            buf_id=sid,
+            size_bytes=slab_size,
+            def_step=p_start,
+            last_use_step=p_end,
+            align_bytes=align,
+            pinned=True,
+            is_checkpoint=False,
+            remat_cost_us=0.0,
+        )
+        for sid in slab_ids
+    )
+    return RingPingPongPlan(
+        slab_ids=slab_ids,
+        slab_size_bytes=slab_size,
+        num_slabs=2,
+        total_slab_bytes=2 * slab_size,
+        align_bytes=align,
+        slab_lifetimes=slab_lifetimes,
+        transfer_wave_slabs=tuple(wave_slabs),
+        transfers=tuple(transfers),
+        slab_offsets={},
+        total_evicted_weight_bytes=sum(t.size_bytes for t in transfers),
+        total_transfer_us=sum(t.transfer_us for t in transfers),
+        total_hidden_compute_us=sum(t.hidden_compute_us for t in transfers),
+        total_exposed_us=sum(t.exposed_us for t in transfers),
+        prefetch_lead_steps=lead_by_weight,
+    )
+
+
+@dataclass(frozen=True)
+class CrossStepPageWindow:
+    """Polyhedral cross-step page-range window for one program on the unified page table."""
+
+    program_id: str
+    step_offset: int
+    phase_start: int
+    phase_end: int
+    byte_start: int
+    byte_end: int
+    page_start: int
+    page_count: int
+    overlaps_concurrent_programs: tuple[str, ...]
+    ring_prefetch_lead_steps: dict[str, int]
+    persistent_port_ids: tuple[str, ...]
+
+    @property
+    def page_end(self) -> int:
+        return int(self.page_start) + int(self.page_count)
+
+    @property
+    def byte_span(self) -> int:
+        return max(0, int(self.byte_end) - int(self.byte_start))
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "program_id": self.program_id,
+            "step_offset": int(self.step_offset),
+            "phase_start": int(self.phase_start),
+            "phase_end": int(self.phase_end),
+            "byte_start": int(self.byte_start),
+            "byte_end": int(self.byte_end),
+            "page_start": int(self.page_start),
+            "page_count": int(self.page_count),
+            "overlaps_concurrent_programs": list(self.overlaps_concurrent_programs),
+            "ring_prefetch_lead_steps": dict(self.ring_prefetch_lead_steps),
+            "persistent_port_ids": list(self.persistent_port_ids),
+        }
+
+
+def plan_cross_step_page_windows(
+    programs: Sequence[ProgramPageTableEntry],
+    page_table: CooperativePageTablePlan,
+    *,
+    step_offsets: Mapping[str, int] | None = None,
+    ring_pingpong_plan: RingPingPongPlan | None = None,
+    pair_bandwidth_gbs: Mapping[tuple[int, int], float] | None = None,
+    layer_compute_us: float = 350.0,
+) -> tuple[CrossStepPageWindow, ...]:
+    """Derive cross-step page windows and affine ring prefetch leads over a page table.
+
+    Verifies fail-closed that any two programs overlapping on the global phase timeline
+    occupy strictly disjoint byte ranges inside ``page_table`` while sequential phases
+    freely share the same physical pages.
+    """
+    page_sz = max(1, int(page_table.page_bytes))
+    offsets_map = step_offsets or {}
+    bw_map = pair_bandwidth_gbs or {}
+    layer_us = max(1.0, float(layer_compute_us))
+
+    # Build per-program placed buffer byte ranges for fail-closed concurrency checks.
+    prog_ranges: dict[str, list[tuple[str, int, int]]] = {}
+    for prog in programs:
+        buf_offs = page_table.program_buffer_offsets.get(prog.program_id, {})
+        ranges: list[tuple[str, int, int]] = []
+        for b in prog.buffer_lifetimes:
+            if b.buf_id in buf_offs:
+                off = int(buf_offs[b.buf_id])
+                sz = int(b.aligned_size_bytes)
+                if sz > 0:
+                    ranges.append((b.buf_id, off, sz))
+        prog_ranges[prog.program_id] = ranges
+
+    # Verify concurrent programs never collide on transient byte ranges.
+    prog_list = list(programs)
+    for i in range(len(prog_list)):
+        pa = prog_list[i]
+        for j in range(i + 1, len(prog_list)):
+            pb = prog_list[j]
+            if not _steps_overlap(pa.phase_start, pa.phase_end, pb.phase_start, pb.phase_end):
+                continue
+            for bid_a, off_a, sz_a in prog_ranges[pa.program_id]:
+                ba = next(b for b in pa.buffer_lifetimes if b.buf_id == bid_a)
+                sa = int(pa.phase_start) + int(ba.def_step)
+                ea = int(pa.phase_start) + int(ba.last_use_step)
+                for bid_b, off_b, sz_b in prog_ranges[pb.program_id]:
+                    bb = next(b for b in pb.buffer_lifetimes if b.buf_id == bid_b)
+                    sb = int(pb.phase_start) + int(bb.def_step)
+                    eb = int(pb.phase_start) + int(bb.last_use_step)
+                    if _steps_overlap(sa, ea, sb, eb) and _ranges_overlap(
+                        off_a, sz_a, off_b, sz_b
+                    ):
+                        raise RuntimeError(
+                            f"CrossStepPageWindow overlap between {pa.program_id}::{bid_a} "
+                            f"and {pb.program_id}::{bid_b}"
+                        )
+
+    windows: list[CrossStepPageWindow] = []
+    for prog in prog_list:
+        ranges = prog_ranges[prog.program_id]
+        if ranges:
+            b_start = min(off for _, off, _ in ranges)
+            b_end = max(off + sz for _, off, sz in ranges)
+            p_start = b_start // page_sz
+            p_end = (b_end + page_sz - 1) // page_sz
+            p_count = max(0, p_end - p_start)
+        else:
+            b_start = int(page_table.persistent_bytes)
+            b_end = b_start
+            p_start = b_start // page_sz
+            p_count = 0
+
+        concurrent = tuple(
+            other.program_id
+            for other in prog_list
+            if other.program_id != prog.program_id
+            and _steps_overlap(
+                prog.phase_start, prog.phase_end, other.phase_start, other.phase_end
+            )
+        )
+
+        lead_map: dict[str, int] = {}
+        if ring_pingpong_plan is not None:
+            for tr in ring_pingpong_plan.transfers:
+                if _steps_overlap(
+                    prog.phase_start, prog.phase_end, tr.first_use_step, tr.last_use_step
+                ):
+                    bw_gbs = float(
+                        bw_map.get((tr.donor_rank, tr.dst_rank), tr.link_rate_gbs)
+                    )
+                    eff_bw = max(1e-6, bw_gbs)
+                    xfer_us = (float(tr.size_bytes) / (eff_bw * 1e9)) * 1e6
+                    lead_map[tr.weight_id] = max(1, math.ceil(xfer_us / layer_us))
+
+        windows.append(
+            CrossStepPageWindow(
+                program_id=prog.program_id,
+                step_offset=int(offsets_map.get(prog.program_id, 0)),
+                phase_start=int(prog.phase_start),
+                phase_end=int(prog.phase_end),
+                byte_start=b_start,
+                byte_end=b_end,
+                page_start=p_start,
+                page_count=p_count,
+                overlaps_concurrent_programs=concurrent,
+                ring_prefetch_lead_steps=lead_map,
+                persistent_port_ids=tuple(p.port_id for p in prog.persistent_ports),
+            )
+        )
+    return tuple(windows)
+
+
+@dataclass(frozen=True)
+class NodePageTablePlan:
+    """Unified single-node page-table, ring ping-pong, cross-step & VRAM capacity plan."""
+
+    page_table: CooperativePageTablePlan
+    ring_pingpong_plan: RingPingPongPlan
+    cross_step_windows: tuple[CrossStepPageWindow, ...]
+    vram_footprint: VramFootprintBreakdown
+    capacity_envelope: VramCapacityEnvelope | None
+    total_page_table_bytes: int
+    slab_offsets: dict[str, int]
+    align_bytes: int
+
+    @property
+    def fits_memory_budget(self) -> bool:
+        return True if self.capacity_envelope is None else self.capacity_envelope.fits
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "page_table": self.page_table.to_summary_dict(),
+            "ring_pingpong_plan": self.ring_pingpong_plan.to_summary_dict(),
+            "cross_step_windows": [w.to_summary_dict() for w in self.cross_step_windows],
+            "vram_footprint": self.vram_footprint.to_summary_dict(),
+            "capacity_envelope": (
+                self.capacity_envelope.to_summary_dict()
+                if self.capacity_envelope is not None
+                else None
+            ),
+            "total_page_table_bytes": int(self.total_page_table_bytes),
+            "slab_offsets": dict(self.slab_offsets),
+            "align_bytes": int(self.align_bytes),
+            "fits_memory_budget": self.fits_memory_budget,
+        }
+
+
+def pack_node_page_table(
+    programs: Sequence[ProgramPageTableEntry],
+    *,
+    memory_budget_bytes: int | None = None,
+    weight_bytes: int = 0,
+    kv_cache_bytes: int = 0,
+    ring_weight_slab_bytes: int = 0,
+    align: int = 256,
+    page_bytes: int = 4096,
+    retire_guard_waves: int = 1,
+    detached_head_bytes: int = 0,
+    fixed_runtime_bytes: int = 0,
+    ring_weight_lifetimes: Sequence[BufferLifetime] = (),
+    pair_bandwidth_gbs: Mapping[tuple[int, int], float] | None = None,
+    rank_budget_bytes: Mapping[int, int] | None = None,
+    target_rank: int = 0,
+    step_offsets: Mapping[str, int] | None = None,
+    layer_compute_us: float = 350.0,
+    allow_remat: bool = False,
+) -> NodePageTablePlan:
+    """Pack a node's unified page table with ring ping-pong slabs and coupled VRAM check.
+
+    Composes:
+      1. ``pack_cooperative_page_table`` across all cooperating ``programs`` (shared
+         persistent state ports + cooperatively aliased transient buffers + crossing slabs).
+      2. Optional 2-slab ring weight ping-pong double-buffering placed directly onto the
+         same unified page table (zero separate closed arena).
+      3. Polyhedral ``CrossStepPageWindow`` derivation across program phases.
+      4. Coupled VRAM capacity verification against ``memory_budget_bytes`` (fail-closed:
+         raises ``ValueError`` if the coupled node footprint exceeds ``memory_budget_bytes``).
+    """
+    align_i = int(align)
+    if align_i < 1:
+        raise ValueError(f"align must be >= 1, got {align}")
+    page_sz = int(page_bytes)
+    if page_sz < 256:
+        raise ValueError(f"page_bytes must be >= 256, got {page_bytes}")
+
+    weight_b = int(weight_bytes)
+    kv_b = int(kv_cache_bytes)
+    ring_slab_b = int(ring_weight_slab_bytes)
+    detached_b = int(detached_head_bytes)
+    fixed_b = int(fixed_runtime_bytes)
+    for name, val in (
+        ("weight_bytes", weight_b),
+        ("kv_cache_bytes", kv_b),
+        ("ring_weight_slab_bytes", ring_slab_b),
+        ("detached_head_bytes", detached_b),
+        ("fixed_runtime_bytes", fixed_b),
+    ):
+        if val < 0:
+            raise ValueError(f"{name} must be >= 0, got {val}")
+    if memory_budget_bytes is not None and int(memory_budget_bytes) < 0:
+        raise ValueError(
+            f"memory_budget_bytes must be >= 0, got {memory_budget_bytes}"
+        )
+
+    prog_list = list(programs)
+    global_phase_start = (
+        min(int(p.phase_start) for p in prog_list) if prog_list else 0
+    )
+    global_phase_end = max(int(p.phase_end) for p in prog_list) if prog_list else 0
+
+    raw_ring_plan = solve_ring_pingpong_plan(
+        ring_weight_lifetimes,
+        ring_weight_slab_bytes=ring_slab_b,
+        phase_start=global_phase_start,
+        phase_end=global_phase_end,
+        align_bytes=align_i,
+        pair_bandwidth_gbs=pair_bandwidth_gbs,
+        rank_budget_bytes=rank_budget_bytes,
+        target_rank=target_rank,
+        layer_compute_us=layer_compute_us,
+    )
+
+    effective_weight_b = max(0, weight_b - raw_ring_plan.total_evicted_weight_bytes)
+
+    remat_cap: int | None = None
+    if allow_remat and memory_budget_bytes is not None:
+        ring_reserve = (
+            _align_up(raw_ring_plan.total_slab_bytes, page_sz)
+            if raw_ring_plan.num_slabs > 0
+            else 0
+        )
+        non_coop = effective_weight_b + detached_b + kv_b + fixed_b + ring_reserve
+        remat_cap = max(0, int(memory_budget_bytes) - non_coop)
+
+    coop_plan = pack_cooperative_page_table(
+        prog_list,
+        page_bytes=page_sz,
+        max_total_bytes=remat_cap,
+        retire_guard_waves=retire_guard_waves,
+    )
+
+    # Place the 2 ring ping-pong slabs onto the EXACT SAME unified node page table.
+    ring_slab_offsets: dict[str, int] = {}
+    if raw_ring_plan.num_slabs > 0:
+        cursor = _align_up(coop_plan.total_page_table_bytes, align_i)
+        for sid in raw_ring_plan.slab_ids:
+            off = _align_up(cursor, align_i)
+            ring_slab_offsets[sid] = off
+            cursor = off + raw_ring_plan.slab_size_bytes
+        total_node_pt_bytes = _align_up(cursor, page_sz)
+
+        # Fail-closed verification that the 2 ring slabs are aligned, in-bounds, and disjoint.
+        placed_ring_ranges: list[tuple[str, int, int]] = []
+        for sid in raw_ring_plan.slab_ids:
+            r_off = ring_slab_offsets[sid]
+            r_sz = raw_ring_plan.slab_size_bytes
+            if (r_off % align_i) != 0:
+                raise RuntimeError(
+                    f"Ring ping-pong slab {sid!r} offset {r_off} not aligned to {align_i}"
+                )
+            if r_off < coop_plan.total_page_table_bytes or r_off + r_sz > total_node_pt_bytes:
+                raise RuntimeError(
+                    f"Ring ping-pong slab {sid!r} [{r_off}, {r_off + r_sz}) outside "
+                    f"[{coop_plan.total_page_table_bytes}, {total_node_pt_bytes})"
+                )
+            for other_id, o_off, o_sz in placed_ring_ranges:
+                if _ranges_overlap(r_off, r_sz, o_off, o_sz):
+                    raise RuntimeError(
+                        f"Ring ping-pong slab overlap between {sid!r} and {other_id!r}"
+                    )
+            placed_ring_ranges.append((sid, r_off, r_sz))
+
+        placed_ring_plan = RingPingPongPlan(
+            slab_ids=raw_ring_plan.slab_ids,
+            slab_size_bytes=raw_ring_plan.slab_size_bytes,
+            num_slabs=raw_ring_plan.num_slabs,
+            total_slab_bytes=raw_ring_plan.total_slab_bytes,
+            align_bytes=raw_ring_plan.align_bytes,
+            slab_lifetimes=raw_ring_plan.slab_lifetimes,
+            transfer_wave_slabs=raw_ring_plan.transfer_wave_slabs,
+            transfers=raw_ring_plan.transfers,
+            slab_offsets=ring_slab_offsets,
+            total_evicted_weight_bytes=raw_ring_plan.total_evicted_weight_bytes,
+            total_transfer_us=raw_ring_plan.total_transfer_us,
+            total_hidden_compute_us=raw_ring_plan.total_hidden_compute_us,
+            total_exposed_us=raw_ring_plan.total_exposed_us,
+            prefetch_lead_steps=raw_ring_plan.prefetch_lead_steps,
+        )
+    else:
+        total_node_pt_bytes = coop_plan.total_page_table_bytes
+        placed_ring_plan = raw_ring_plan
+
+    unified_slab_offsets: dict[str, int] = dict(coop_plan.slab_offsets)
+    unified_slab_offsets.update(ring_slab_offsets)
+
+    persistent_state_b = int(coop_plan.persistent_bytes)
+    workspace_arena_b = max(0, int(total_node_pt_bytes) - persistent_state_b)
+    footprint = compute_coupled_vram_footprint(
+        static_weight_bytes=effective_weight_b,
+        detached_head_bytes=detached_b,
+        kv_cache_bytes=kv_b,
+        persistent_state_bytes=persistent_state_b,
+        workspace_arena_bytes=workspace_arena_b,
+        fixed_runtime_bytes=fixed_b,
+    )
+    envelope: VramCapacityEnvelope | None = (
+        check_vram_capacity_budget(
+            footprint,
+            int(memory_budget_bytes),
+            fail_closed=True,
+        )
+        if memory_budget_bytes is not None
+        else None
+    )
+
+    cross_step_windows = plan_cross_step_page_windows(
+        prog_list,
+        coop_plan,
+        step_offsets=step_offsets,
+        ring_pingpong_plan=placed_ring_plan,
+        pair_bandwidth_gbs=pair_bandwidth_gbs,
+        layer_compute_us=layer_compute_us,
+    )
+
+    return NodePageTablePlan(
+        page_table=coop_plan,
+        ring_pingpong_plan=placed_ring_plan,
+        cross_step_windows=cross_step_windows,
+        vram_footprint=footprint,
+        capacity_envelope=envelope,
+        total_page_table_bytes=total_node_pt_bytes,
+        slab_offsets=unified_slab_offsets,
+        align_bytes=align_i,
+    )
+
+
 __all__ = [
     "ArenaSlotAssignment",
     "BufferLifetime",
     "CooperativePageTablePlan",
+    "CrossStepPageWindow",
+    "NodePageTablePlan",
     "OpScratchSpec",
     "PersistentStatePort",
     "ProgramPageTableEntry",
+    "RingPingPongPlan",
+    "RingPingPongTransfer",
+    "VramCapacityEnvelope",
+    "VramFootprintBreakdown",
     "WaveArenaPlan",
     "WaveSlabLifetime",
     "WaveSlabSlotAssignment",
+    "check_vram_capacity_budget",
+    "compute_coupled_vram_footprint",
     "extract_slab_lifetimes_from_fabric_schedule",
     "extract_slab_lifetimes_from_transfer_graph",
     "infer_op_scratch_specs",
     "pack_cooperative_page_table",
+    "pack_node_page_table",
     "pass_allocate_wave_arena_slots",
+    "plan_cross_step_page_windows",
     "scratch_specs_to_lifetimes",
+    "solve_ring_pingpong_plan",
     "verify_wave_slab_safety",
 ]

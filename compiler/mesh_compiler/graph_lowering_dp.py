@@ -71,6 +71,7 @@ from .contract_ir import (
 from .hardware_model import HwOperand, NodeArch
 from .magnitude_ir import (
     CodedIR,
+    EdgeTimingDual,
     _decompose_codec_for_lowering,
     _is_zero_codec_expr,
     coded_ir_to_mesh_ir_graph,
@@ -2545,6 +2546,7 @@ class SolvedTileGraph:
     persistent_state_ports: tuple[PersistentStatePort, ...] = ()
     egraph_report: Any = None
     extensive_digest: str | None = None
+    timing_duals_summary: dict[str, dict[str, Any]] | None = None
 
     def to_page_table_entry(
         self,
@@ -2584,6 +2586,7 @@ class SolvedTileGraph:
                 else None
             ),
             "extensive_digest": self.extensive_digest,
+            "timing_duals_summary": self.timing_duals_summary,
             "fused_seam_count": int(self.fused_seam_count),
             "materialized_seam_count": int(self.materialized_seam_count),
             "eliminated_seam_bytes": int(self.eliminated_seam_bytes),
@@ -2734,6 +2737,7 @@ def compile_to_solved_tile_graph(
     persistent_ports: Sequence[PersistentStatePort] = (),
     pinned_edge_states: Mapping[str, EdgeReprState] | None = None,
     extensive_digest: str | None = None,
+    timing_duals_summary: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> SolvedTileGraph:
     """Compile a ``MeshIRGraph`` or sealed ``CodedIR`` into a ``SolvedTileGraph``."""
     if not isinstance(ir_graph, MeshIRGraph):
@@ -2750,6 +2754,10 @@ def compile_to_solved_tile_graph(
             state_pairs=state_pairs,
             persistent_ports=persistent_ports,
         )
+
+    eff_duals_summary: dict[str, dict[str, Any]] | None = (
+        {k: dict(v) for k, v in timing_duals_summary.items()} if timing_duals_summary is not None else None
+    )
 
     eff_digest = extensive_digest
     if eff_digest is None:
@@ -2801,6 +2809,7 @@ def compile_to_solved_tile_graph(
             persistent_state_ports=tuple(empty_ports),
             egraph_report=egraph_report,
             extensive_digest=eff_digest,
+            timing_duals_summary=eff_duals_summary,
         )
 
     specs: list[_NodeSpec] = [
@@ -3384,6 +3393,7 @@ def compile_to_solved_tile_graph(
         persistent_state_ports=tuple(resolved_ports),
         egraph_report=egraph_report,
         extensive_digest=eff_digest,
+        timing_duals_summary=eff_duals_summary,
     )
 
 
@@ -3399,6 +3409,7 @@ def compile_coded_ir_to_solved_tile_graph(
     run_egraph: bool = True,
     state_pairs: Sequence[tuple[str, str]] = (),
     persistent_ports: Sequence[PersistentStatePort] = (),
+    timing_duals: Mapping[str, EdgeTimingDual] | None = None,
 ) -> SolvedTileGraph:
     """Strictly sealed ``CodedIR -> SolvedTileGraph`` lowering boundary.
 
@@ -3421,6 +3432,16 @@ def compile_coded_ir_to_solved_tile_graph(
         s for s in dict.fromkeys(pinned.values()) if s != STD_ZERO_STATE and s not in base_cands
     )
     eff_cands = (*base_cands, *extra_cands)
+    duals_src = timing_duals if timing_duals is not None else (cir.alg_ir.timing_duals or None)
+    duals_summary: dict[str, dict[str, Any]] | None = {
+        eid: {
+            "shadow_price_us_per_byte": round(float(d.shadow_price_us_per_byte), 12),
+            "slack_us": round(float(d.slack_us), 6),
+            "contended_units": tuple(d.contended_units),
+            "is_critical": bool(d.is_critical),
+        }
+        for eid, d in duals_src.items()
+    } if duals_src else None
     return compile_to_solved_tile_graph(
         mesh_graph,
         node_arch,
@@ -3434,6 +3455,7 @@ def compile_coded_ir_to_solved_tile_graph(
         persistent_ports=persistent_ports,
         pinned_edge_states=pinned,
         extensive_digest=cir.alg_ir.structural_hash(),
+        timing_duals_summary=duals_summary,
     )
 
 

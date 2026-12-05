@@ -135,13 +135,13 @@ flowchart TD
 | **#4** | Two parallel tile-geometry algebras (`tile_algebra.py` vs `tile_monoid_ir` + `TileIndexMap`) | Type Authority | `A3` | `[x]` Wave A |
 | **#5** | Unclosed `SPEC-total-closure` §3.2 orphaned shaders & §4 coverage holes | Type Authority | `A4`, `C2` | `[~]` A4 done (`C2` open) |
 | **#6** | Half-migrated container erasure (`algebra.py` dual APIs, raw dtype sites in `fx_metal`/runners) | Type Authority | `A1`, `F2` | `[~]` A1 done (`F2` open) |
-| **#7** | Two disjoint whole-graph solvers (`graph_lowering_dp` vs `graph_solver`/`cluster_solver`/`placement_ir`) | Solvers | `B2` | `[ ]` |
-| **#8** | 4 disjoint page-table/memory/capacity allocators (`wave_arena_ir`, `page_table_solver`, `vram_capacity`, `rdma/allocate.py`) | Solvers | `B1` | `[ ]` |
+| **#7** | Two disjoint whole-graph solvers (`graph_lowering_dp` vs `graph_solver`/`cluster_solver`/`placement_ir`) | Solvers | `B2` | `[x]` Wave B |
+| **#8** | 4 disjoint page-table/memory/capacity allocators (`wave_arena_ir`, `page_table_solver`, `vram_capacity`, `rdma/allocate.py`) | Solvers | `B1` | `[x]` Wave B (dir-safe; `page_table_solver` cutover in `F3`) |
 | **#9** | 3 AD engines (`tile_graph_ad`, `adjoint_tape`, `fabric_flow_ir`) + 3 hand-authored BWD engines | Solvers | `C3` | `[ ]` |
 | **#10** | 3 FX lifters (`fx_lower`, `fx_cuda_sass`, `fx_metal`) + `numerics_ir` rewrites + `fx_einsum_desugar` split | Solvers | `D1` | `[ ]` |
 | **#11** | Entry-A (`FXSubgraph`) vs Entry-B (`CompiledOpPlan`) stalled (`whole_model_lift.py` 0 importers) | Solvers | `F1` | `[ ]` |
-| **#12** | Symbolic `shape_family.py` unwired from `SolvedTileGraph` & SM120 | Solvers | `B3` | `[ ]` |
-| **#13** | Orphaned `sm120_pareto_registry.py` duplicating polytope selector & `DataDomain` | Solvers | `B3` | `[ ]` |
+| **#12** | Symbolic `shape_family.py` unwired from `SolvedTileGraph` & SM120 | Solvers | `B3` | `[x]` Wave B |
+| **#13** | Orphaned `sm120_pareto_registry.py` duplicating polytope selector & `DataDomain` | Solvers | `B3` | `[x]` Wave B (deleted) |
 | **#14** | 17 `_AOT_PASSTHROUGH_OPS` in `graph_lowering_dp` (22 `_AOT_OP_HANDLERS` in `sm120_backend`) | Op Coverage | `C1`, `C2` | `[ ]` |
 | **#15** | 47 C-only `MG_OP_*` ops in `rdma/mesh-graph.h` (`125` C vs `79` Py) + `MG_OP_OPT_MUON_NS` Py-only | Op Coverage | `C5` | `[ ]` |
 | **#16** | Static-graph vs data-dependent control flow (`adaptive_k`, `moe_rel_ops`, `depth_loop_rel_ops`, `saguaro`, `pool_transaction_graph`) | Op Coverage | `C4` | `[ ]` |
@@ -159,7 +159,7 @@ flowchart TD
 | **#28** | Partial `abi_schema.py` coverage (`mesh-graph.h`, `mesh-caps.h`, `mesh-wcodec.h`, `mesh-kvcodec.h` manual) | Transport | `C5` | `[ ]` |
 | **#29** | `rdma/` Python utilities (`8,529 LoC`: `allocate.py`, `mesh_nodes.py`, `whole.py`, `torch-mesh/`) duplicating `mesh_compiler` | Infrastructure | `E4` | `[ ]` |
 | **#30** | 12+ hidden `os.environ` control-plane overrides bypassing the parametric solver | Policy | `E4` | `[ ]` |
-| **#31** | 5 separate numeric-soundness & error-budget models + `dtype_lint.py` outside `architecture_lint.py` | Policy | `B4` | `[ ]` |
+| **#31** | 5 separate numeric-soundness & error-budget models + `dtype_lint.py` outside `architecture_lint.py` | Policy | `B4` | `[x]` Wave B |
 | **#32** | 12+ separate compilation, cubin, metallib, library & spec caches | Infrastructure | `E3` | `[ ]` |
 | **#33** | Strict `mypy` only 17/86 files; open Tier-2 ratchets; broad `except Exception:` in `air_target`/`agcache`/`fx_metal` | Verification | `F4` | `[ ]` |
 | **#34** | Verification chasm (`3` pytest files for `263k LoC`) & `26` zero/single-importer orphan modules (`~31k LoC`) | Verification | `F3`, `F4` | `[ ]` |

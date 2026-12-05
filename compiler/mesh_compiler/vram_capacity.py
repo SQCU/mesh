@@ -19,6 +19,10 @@ from typing import Any
 from .codec_registry import CODEC_DEFINITIONS, MemScope
 from .compiled_plan import ScopedWorkspacePlan, WorkspaceSlotSpec
 from .placement_ir import DeviceMesh, PlacementTypeError
+from .wave_arena_ir import (
+    check_vram_capacity_budget,
+    compute_coupled_vram_footprint,
+)
 
 
 def _cfg_get(
@@ -580,22 +584,13 @@ def compute_vram_breakdown(
             top_k=model.moe_topk,
         )
         ep_overhead = workspace.total_bytes
-    fixed_b = (
-        ep_overhead
-        + model.activation_peak_bytes
-        + model.cudagraph_pool_bytes
-        + tp1_cg_extra
-        + tenancy.workspace_bytes
-        + model.runtime_headroom_bytes
+    workspace_arena_b = (
+        ep_overhead + model.activation_peak_bytes + tenancy.workspace_bytes
     )
-
-    kv_avail_b = max(
-        0, mesh.vram_bytes_per_rank - weights_b - detached_head_b - fixed_b
+    fixed_runtime_b = (
+        model.cudagraph_pool_bytes + tp1_cg_extra + model.runtime_headroom_bytes
     )
-    # Note: a DP replica spans (cp_size) ranks along sequence axis -> total replica KV
-    # capacity
-    # is kv_avail_b / kv_b_per_tok_rank tokens!
-    max_kv_toks = int(kv_avail_b // max(1.0, kv_b_per_tok_rank))
+    fixed_b = workspace_arena_b + fixed_runtime_b
 
     # 4. Active KV tokens required by ``regime`` on each DP replica
     shared_len = int(regime.ctx_len * max(0.0, min(1.0, regime.shared_prefix_frac)))
@@ -612,8 +607,28 @@ def compute_vram_breakdown(
     ) * gl_bytes
     active_bytes = shared_bytes + bs_per_replica * per_seq_bytes
     kv_req_b = (active_bytes + tenancy.cp_size - 1) // tenancy.cp_size
-    total_used_b = weights_b + detached_head_b + fixed_b + kv_req_b
-    fits = total_used_b <= mesh.vram_bytes_per_rank
+
+    # Delegate coupled (weight + KV + workspace + fixed runtime) footprint and
+    # capacity-feasibility verification to the canonical ``wave_arena_ir`` solver.
+    coupled_footprint = compute_coupled_vram_footprint(
+        static_weight_bytes=weights_b,
+        detached_head_bytes=detached_head_b,
+        kv_cache_bytes=kv_req_b,
+        persistent_state_bytes=0,
+        workspace_arena_bytes=workspace_arena_b,
+        fixed_runtime_bytes=fixed_runtime_b,
+    )
+    capacity_env = check_vram_capacity_budget(
+        coupled_footprint,
+        mesh.vram_bytes_per_rank,
+        fail_closed=False,
+    )
+    kv_avail_b = capacity_env.kv_available_bytes
+    # Note: a DP replica spans (cp_size) ranks along sequence axis -> total replica KV
+    # capacity is kv_avail_b / kv_b_per_tok_rank tokens!
+    max_kv_toks = int(kv_avail_b // max(1.0, kv_b_per_tok_rank))
+    total_used_b = capacity_env.footprint.total_bytes
+    fits = capacity_env.fits
     max_conc = max(0, kv_avail_b * tenancy.cp_size - shared_bytes) / max(
         1, per_seq_bytes
     )
