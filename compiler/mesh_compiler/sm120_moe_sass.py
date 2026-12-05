@@ -162,10 +162,20 @@ def _apply_gated_activation_ref(
     """Reference FP32 gated activation matching ``_emit_gated_activation_vreg``."""
     act = _normalize_moe_activation(activation)
     if act == "gelu_tanh":
-        return torch.nn.functional.gelu(gate, approximate="tanh") * up
+        return (
+            0.5
+            * gate
+            * (
+                1.0
+                + torch.tanh(
+                    0.7978845608028654 * (gate + 0.044715 * gate * gate * gate)
+                )
+            )
+            * up
+        )
     if act == "silu":
-        return torch.nn.functional.silu(gate) * up
-    return torch.nn.functional.relu(gate).square() * up
+        return gate * torch.sigmoid(gate) * up
+    return gate.clamp_min(0.0).square() * up
 
 
 def moe_sass_smem_bytes(dim: int) -> int:

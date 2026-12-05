@@ -2931,7 +2931,24 @@ def solve_heterogeneous_stratum_partition(
     from .topology import solve_acyclic_direct_phases
 
     if k_fast > 1:
-        sched_fast = solve_acyclic_direct_phases(rdma_topo, fast_nodes, msg_bytes=int(msg_bytes))
+        idx_of: dict[object, int] = {nid: i for i, nid in enumerate(fast_nodes)}
+        rdma_int_topo = TopologyGraph(
+            range(k_fast),
+            [
+                DirectedLink(
+                    idx_of[lk.src],
+                    idx_of[lk.dst],
+                    lk.cables,
+                    lk.rate_gbs,
+                    lk.latency_us,
+                )
+                for lk in rdma_topo.links
+                if lk.src in idx_of and lk.dst in idx_of
+            ],
+        )
+        sched_fast = solve_acyclic_direct_phases(
+            rdma_int_topo, tuple(range(k_fast)), msg_bytes=int(msg_bytes)
+        )
         if sched_fast.covers_all_pairs and math.isfinite(sched_fast.est_reduce_us):
             rdma_ar_us = min(rdma_ar_us, float(sched_fast.est_reduce_us))
 

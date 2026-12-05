@@ -539,6 +539,17 @@ def _is_fp8_contract(prog: TileMonoidProgram) -> bool:
     return a_atom is TensorAtom.FP8_E4M3 and b_atom is TensorAtom.FP8_E4M3
 
 
+def _prog_act_codomain(prog: TileMonoidProgram) -> str:
+    if not prog.inputs:
+        return "bf16"
+    a_atom = prog.inputs[0].primary_atom
+    if a_atom is TensorAtom.FP8_E4M3:
+        return "fp8"
+    if a_atom is TensorAtom.INT8_SYM:
+        return "i8"
+    return "bf16"
+
+
 def _emit_sm120_tc_jit_unsplit(
     prog: TileMonoidProgram,
     plan: ParetoTilePlan,
@@ -560,6 +571,7 @@ def _emit_sm120_tc_jit_unsplit(
             bk=bk,
             stages=stages,
             weight_codec=prog.weight_codec,
+            act_codomain=_prog_act_codomain(prog),
         )
     kc = src.launch_contract
     assert kc is not None
@@ -593,6 +605,7 @@ def _emit_sm120_tc_jit_splitk(
         "bn": bn,
         "bk": 64 if prog.weight_codec is not None else 32,
         "stages": stages,
+        "act_codomain": _prog_act_codomain(prog),
     }
     if (
         prog.weight_codec is not None

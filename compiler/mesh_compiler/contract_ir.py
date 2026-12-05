@@ -172,11 +172,11 @@ class MixedTensorDomain:
         from .codec_algebra import (
             ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT8,
             ATOM_WIRE_BF16, ATOM_ZERO, DEFAULT_MINIMAL_WEIGHT_CODEC,
-            BlockSplitSum, BlockStratum, OrthoWrap, StreamLutCode,
+            BlockSplitSum, BlockStratum, CodecExpr, OrthoWrap, StreamLutCode,
         )
         from .codec_registry import RAD_FWHT64_BASIS
 
-        atom_map = {
+        atom_map: dict[TensorAtom, CodecExpr] = {
             TensorAtom.BF16: ATOM_WIRE_BF16,
             TensorAtom.FP8_E4M3: ATOM_FP8_E4M3,
             TensorAtom.INT8_SYM: ATOM_INT8,
@@ -662,7 +662,7 @@ def solve_optimal_gemm_domains(
     k_raw = int(K)
     k_pad = ((k_raw + 63) // 64) * 64 if k_raw > 0 else 64
     has_real = channel_norms is not None and len(channel_norms) == k_raw
-    if has_real:
+    if channel_norms is not None and has_real:
         raw_e = [float(v) * float(v) for v in channel_norms] + [0.0] * (k_pad - k_raw)
     else:
         raw_e = [1.0] * k_raw + [0.0] * (k_pad - k_raw)
@@ -794,7 +794,11 @@ def solve_optimal_attention_domains(
     node = _resolve_node_arch(target, abi_version, node_arch)
     dk, dv = int(sc.D_k), int(sc.D_v)
     has_real = channel_norms is not None and len(channel_norms) == dk
-    raw_e = [float(v) * float(v) for v in channel_norms] if has_real else [1.0] * dk
+    raw_e = (
+        [float(v) * float(v) for v in channel_norms]
+        if (channel_norms is not None and has_real)
+        else [1.0] * dk
+    )
     d_bf_k = MixedTensorDomain.uniform(dk, TensorAtom.BF16)
     d_bf_v = MixedTensorDomain.uniform(dv, TensorAtom.BF16)
     bf_us = max(_estimate_attention_us(node, sc, d_bf_k, d_bf_k, d_bf_v), 1e-6)

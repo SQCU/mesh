@@ -1642,7 +1642,9 @@ def lower_expr_to_descriptor(expr: CodecExpr) -> CodecDescriptor | None:
                 d_rec = recover_walsh_row64(xor_mask)
                 if d_rec is not None:
                     walsh_row = d_rec
-            elif cur.basis.kind == OrthoKind.RHT:
+            elif cur.basis.kind == OrthoKind.PLAIN_FWHT:
+                basis = BasisKind.FWHT64
+            elif cur.basis.kind == OrthoKind.ROTATION:
                 basis = BasisKind.RHT64
             cur = cur.inner
         elif isinstance(cur, SparseOutlierSplit):
@@ -2346,7 +2348,7 @@ def is_homomorphic_for_monoid(
         ) and is_homomorphic_for_monoid(
             expr.cold, mk, block_scalar_gain=block_scalar_gain
         )
-    return False
+    raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
 
 def is_ortho_invariant_op(op_name: str) -> bool:

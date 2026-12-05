@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 
 from .abi_schema import (
     SM120_TILE_IDX_CONTIG,
@@ -320,13 +319,15 @@ def compute_cp_chunk_partials(
             None if causal_masks is None else causal_masks[idx],
             batch=batch, num_heads=num_heads, s_q=s_q, s_k=s_k, device=q.device,
         )
-        scores = torch.where(allowed, torch.matmul(q_f, k_exp.transpose(-2, -1)) * scale + bias, -math.inf)
+        qk = (q_f.unsqueeze(-2) * k_exp.unsqueeze(-3)).sum(dim=-1)
+        scores = torch.where(allowed, qk * scale + bias, -math.inf)
         m_r = scores.amax(dim=-1)
         has_any = torch.isfinite(m_r)
         exp_s = torch.where(allowed & has_any.unsqueeze(-1), torch.exp(scores - torch.where(has_any, m_r, 0.0).unsqueeze(-1)), 0.0)
         l_r = exp_s.sum(dim=-1)
         has_mass = has_any & (l_r > 0.0)
-        o_r = torch.where(has_mass.unsqueeze(-1), torch.matmul(exp_s, v_exp) / l_r.clamp_min(1e-30).unsqueeze(-1), 0.0)
+        pv = (exp_s.unsqueeze(-1) * v_exp.unsqueeze(-3)).sum(dim=-2)
+        o_r = torch.where(has_mass.unsqueeze(-1), pv / l_r.clamp_min(1e-30).unsqueeze(-1), 0.0)
         partials.append((torch.where(has_mass, m_r, -math.inf), torch.where(has_mass, l_r, 0.0), o_r))
     return partials
 
@@ -352,19 +353,17 @@ def cp_attention_reference_and_reduce(
         ]
         allowed_full, bias_full = torch.cat([a for a, _ in norm], dim=-1), torch.cat([b for _, b in norm], dim=-1)
         any_valid = allowed_full.any(dim=-1, keepdim=True)
-        if all(causal_masks[i] is None or causal_masks[i].dtype == torch.bool for i in non_empty):  # type: ignore[union-attr]
-            attn_mask: torch.Tensor | None = allowed_full.clone()
-            attn_mask[..., :1] = attn_mask[..., :1] | (~any_valid)
-        else:
-            attn_mask = bias_full.clone()
-            attn_mask[..., :1] = torch.where(any_valid, attn_mask[..., :1], 0.0)
+        full_mask: torch.Tensor | None = (
+            allowed_full
+            if all(causal_masks[i] is None or causal_masks[i].dtype == torch.bool for i in non_empty)  # type: ignore[union-attr]
+            else bias_full
+        )
     else:
-        any_valid, attn_mask = torch.ones((batch, num_heads, s_q, 1), dtype=torch.bool, device=q.device), None
+        any_valid, full_mask = torch.ones((batch, num_heads, s_q, 1), dtype=torch.bool, device=q.device), None
 
-    ref = F.scaled_dot_product_attention(
-        q.float(), k_full.float(), v_full.float(),
-        attn_mask=attn_mask, is_causal=False, enable_gqa=(int(k_full.shape[-3]) != num_heads),
-    ).to(q.dtype)
+    ref = compute_cp_chunk_partials(
+        q, [k_full], [v_full], None if full_mask is None else [full_mask]
+    )[0][2].to(q.dtype)
     return cp_out, torch.where(any_valid, ref, torch.zeros_like(ref))
 
 

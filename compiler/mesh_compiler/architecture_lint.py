@@ -163,11 +163,6 @@ CORE_IR_BACKEND_IMPORTS_BASELINE: dict[str, int] = {
     "numerics_ir.py": 1,
 }
 
-SM120_EAGER_FALLBACK_BASELINE: dict[str, int] = {
-    "sm120_cp_softmax.py": 3,
-    "sm120_moe_sass.py": 2,
-}
-
 MONOLITH_LOC_DEFAULT_CEILING: int = 3500
 MONOLITH_LOC_SLACK_MARGIN: int = 300
 MONOLITH_LOC_BASELINES: dict[str, int] = {
@@ -1456,22 +1451,16 @@ def _check_core_ir_backend_imports_ratchet(
     )
 
 
-def _check_sm120_eager_fallback_ratchet(
+def _check_zero_sm120_eager_fallbacks(
     modules: Sequence[_ModuleEntry],
-    *,
-    strict_ratchets: bool,
 ) -> RuleReport:
-    rule = "sm120_runtime_eager_fallback_ratchet"
+    rule = "zero_sm120_eager_fallbacks"
     sm120_mods = [m for m in modules if m.name.startswith("sm120_")]
-    counts: dict[str, int] = {}
-    hits: dict[str, list[tuple[int, str]]] = {}
-    rel_paths: dict[str, str] = {}
+    violations: list[LintViolation] = []
 
     for mod in sm120_mods:
-        rel_paths[mod.name] = mod.rel_path
         if _EAGER_TORCH_PREFILTER_RE.search(mod.source) is None:
             continue
-        file_hits: list[tuple[int, str]] = []
         for node in ast.walk(mod.tree):
             if not isinstance(node, ast.Call) or not isinstance(
                 node.func, ast.Attribute
@@ -1485,25 +1474,24 @@ def _check_sm120_eager_fallback_ratchet(
                 or chain.startswith("F.")
                 or chain.startswith("nn.functional.")
             ):
-                file_hits.append((node.lineno, chain))
-        if file_hits:
-            file_hits.sort()
-            counts[mod.name] = len(file_hits)
-            hits[mod.name] = file_hits
+                violations.append(
+                    LintViolation(
+                        rule=rule,
+                        tier=TIER_HARD_ZERO,
+                        path=mod.rel_path,
+                        lineno=node.lineno,
+                        message=f"Forbidden eager PyTorch compute call '{chain}' in SM120 module",
+                    )
+                )
 
-    return _evaluate_ratchet(
+    violations.sort(key=lambda v: (v.path, v.lineno, v.message))
+    return RuleReport(
         rule=rule,
-        baseline=SM120_EAGER_FALLBACK_BASELINE,
-        counts=counts,
-        per_file_hits=hits,
-        rel_paths=rel_paths,
+        tier=TIER_HARD_ZERO,
+        ok=not violations,
         checked=len(sm120_mods),
-        strict_ratchets=strict_ratchets,
-        detail=(
-            f"eager PyTorch compute ops in sm120_*.py "
-            f"(observed={sum(counts.values())}, "
-            f"ceiling={sum(SM120_EAGER_FALLBACK_BASELINE.values())})"
-        ),
+        violations=tuple(violations),
+        detail="0 eager PyTorch compute ops across all sm120_*.py modules",
     )
 
 
@@ -1591,7 +1579,7 @@ def run_architecture_lint(
     modules = _load_python_modules(root)
 
     rules: tuple[RuleReport, ...] = (
-        # Tier 1: Hard-Zero Gates (11 rules)
+        # Tier 1: Hard-Zero Gates (12 rules)
         _check_zero_numpy_imports(modules),
         _check_zero_raw_sasser_cubins(modules),
         _check_single_fx_lifter(modules),
@@ -1606,12 +1594,9 @@ def run_architecture_lint(
         _check_zero_direct_emitter_bypasses(modules),
         _check_zero_codec_unwrap_loops(modules),
         _check_no_opt_in_solver_flags(modules),
-        # Tier 2: Monotonic Ratchet Gates (3 rules)
+        _check_zero_sm120_eager_fallbacks(modules),
+        # Tier 2: Monotonic Ratchet Gates (2 rules)
         _check_core_ir_backend_imports_ratchet(
-            modules,
-            strict_ratchets=strict_ratchets,
-        ),
-        _check_sm120_eager_fallback_ratchet(
             modules,
             strict_ratchets=strict_ratchets,
         ),
@@ -1695,7 +1680,6 @@ __all__ = [
     "SKU_MAGIC_ALLOWLIST",
     "SKU_MAGIC_COMPARE_STRINGS",
     "SKU_MAGIC_FLOATS",
-    "SM120_EAGER_FALLBACK_BASELINE",
     "TIER_HARD_ZERO",
     "TIER_RATCHET",
     "TMP_PATH_ALLOWLIST",

@@ -2295,13 +2295,20 @@ class CompiledSM120MeshGraph:
             act_str: str = "",
             weight_codec: Any = None,
             out_bf16: bool = True,
+            act_codomain: str = "bf16",
         ) -> None:
             from .contract_ir import EpilogueSpec
             from .hardware_model import RTX_5090_NODE
             from .solver_dispatch import solve_and_lower
             from .tile_monoid_ir import LoweringISA, lift_contract_to_tile_ir
 
-            a_dom = MixedTensorDomain.uniform(K, TensorAtom.BF16)
+            act_cod = str(act_codomain).strip().lower()
+            a_atom = (
+                TensorAtom.FP8_E4M3
+                if act_cod in ("fp8", "fp8_e4m3")
+                else (TensorAtom.INT8_SYM if act_cod in ("i8", "int8") else TensorAtom.BF16)
+            )
+            a_dom = MixedTensorDomain.uniform(K, a_atom)
             b_dom = MixedTensorDomain.uniform(K, TensorAtom.BF16)
             a_sh = (batch, M, K) if batch > 1 else (M, K)
             b_sh = (batch, N, K) if batch > 1 else (N, K)
@@ -2319,7 +2326,11 @@ class CompiledSM120MeshGraph:
                 b_domain=b_dom,
             )
             prog_raw = nd.attrs.get("tile_program")
-            if prog_raw is not None and getattr(prog_raw, "kind", "") == "contract":
+            if (
+                prog_raw is not None
+                and getattr(prog_raw, "kind", "") == "contract"
+                and (not prog_raw.inputs or prog_raw.inputs[0].primary_atom == a_atom)
+            ):
                 prog = prog_raw
             else:
                 out_dom = MixedTensorDomain.uniform(
@@ -2541,6 +2552,193 @@ class CompiledSM120MeshGraph:
         _ACT_ID_TO_STR: dict[int, str] = {0: "", 1: "silu", 2: "gelu", 3: "relu"}
         _SOLVED_PW_KINDS = frozenset({"elementwise", "pointwise", "add", "sub", "mul", "add_scale", "res_scale", "silu", "gelu", "swiglu", "geglu", "relu", "sigmoid", "tanh", "softcap", "scale", "cast", "copy"})
 
+        def _aot_bias_add(_idx: int, nd: Any) -> bool:
+            ba = nd.attrs["bias_add"]
+            r_b, c_b = int(ba["rows"]), int(ba["cols"])
+            descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=0, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1])], out_slots=[_ensure_slot(nd.outputs[0])], u=[r_b * c_b, SM120_EW_ADD, c_b, 0]))
+            return True
+
+        def _aot_pack_domain(idx: int, nd: Any) -> bool:
+            attrs = nd.attrs
+            if "pack_domain" in attrs:
+                ps, in0, in1, in_perm, p_flags, p_eps = attrs["pack_domain"], nd.inputs[0], None, (nd.inputs[1] if len(nd.inputs) > 1 else None), 0, 0.0
+            elif "rmsnorm_pack_domain" in attrs:
+                ps = attrs["rmsnorm_pack_domain"]
+                in0, in1, in_perm = nd.inputs[0], (nd.inputs[1] if len(nd.inputs) > 1 else None), (nd.inputs[2] if len(nd.inputs) > 2 else None)
+                p_flags, p_eps = 1 | (4 if int(ps.get("add_one", 0)) else 0) | (8 if bool(ps.get("w_is_f32", False)) else 0), float(ps.get("eps", 1e-6))
+            elif "act_mul_pack_domain" in attrs:
+                ps = attrs["act_mul_pack_domain"]
+                in0, in1, in_perm = nd.inputs[0], (nd.inputs[1] if len(nd.inputs) > 1 else None), (nd.inputs[2] if len(nd.inputs) > 2 else None)
+                p_flags, p_eps = 2 | (4 if int(ps.get("act_kind", 1)) == 1 else 0), 0.0
+            else:
+                return False
+            if (pk := ps["kind"]) not in _PACK_DOMAIN_CODE:
+                raise UnsupportedMeshIROpError(f"Node #{idx} unsupported SM120 pack_domain kind={pk!r}")
+            descs.append(_make_op_desc(SM120_GRAPH_OP_PACK_DOMAIN, flags=p_flags, in_slots=[_ensure_slot(in0), _ensure_slot(in1), _ensure_slot(in_perm)], out_slots=[_ensure_slot(o) for o in nd.outputs], u=[_PACK_DOMAIN_CODE[pk], int(ps["rows"]), int(ps["K"]), int(ps.get("k_bf16", 0)), int(ps.get("batch", 1)), int(ps.get("seq_len", 0)), int(ps.get("K_raw", ps["K"]))], f=[p_eps]))
+            return True
+
+        def _aot_attention(idx: int, nd: Any) -> bool:
+            if "streaming_softmax" not in nd.attrs:
+                return False
+            sc: StreamingSoftmaxContract = nd.attrs["streaming_softmax"]
+            if sc.index_gather is not None:
+                ig = sc.index_gather
+                if len(nd.inputs) < 7 or any(nd.inputs[k] is None for k in range(7)):
+                    raise UnsupportedMeshIROpError(f"Node #{idx} streaming_softmax index_gather requires 7 inputs, got {len(nd.inputs)}")
+                q_v, kd_v, ci_v = vals.get(nd.inputs[0] or ""), vals.get(nd.inputs[3] or ""), vals.get(nd.inputs[5] or "")
+                if q_v is None or kd_v is None or ci_v is None:
+                    raise UnsupportedMeshIROpError(f"Node #{idx} missing shapes for gather-GQA")
+                nb, k_ctx = int(ci_v.shape[0]), int(ci_v.shape[1]) if len(ci_v.shape) >= 2 else 0
+                tot_tok, h_q, d, h_kv = int(q_v.shape[0]), int(q_v.shape[1]), int(q_v.shape[2]), int(kd_v.shape[1])
+                has_fb = len(nd.inputs) > 7 and nd.inputs[7] is not None
+                u7 = (int(ig.topology_id) & 3) | (4 if has_fb else 0) | ((max(1, int(ig.sub_block_size)) & 0xFF) << 8)
+                _emit_gather_gqa(idx, nd, nb, tot_tok // max(1, nb), h_q, h_kv, d, k_ctx, int(ig.k_base), u7, float(sc.scale))
+                return True
+            if int(sc.D_k) not in (64, 128, 256) or int(sc.D_v) != int(sc.D_k):
+                raise UnsupportedMeshIROpError(f"Node #{idx} FA4 requires D_k==D_v in {{64,128,256}}, got ({sc.D_k}, {sc.D_v})")
+            qd, kd, vd = sc.q_domain, sc.k_domain, sc.v_domain
+            if qd is None or kd is None or vd is None:
+                raise TypeError(f"Node #{idx} untyped streaming_softmax reached SM120 lowering")
+            flav = qd.mma_flavor(kd)
+            if flav == "8@8_fp8" and vd.is_uniform and vd.primary_atom == TensorAtom.FP8_E4M3:
+                flav = "8@8_fp8_full"
+            self._needs_fa4 = True
+            causal = 1 if sc.causal else 0
+            if flav == "8@8_fp8_full":
+                descs.append(_make_op_desc(SM120_GRAPH_OP_FA4_TYPED, flags=causal | (1 << 4), in_slots=[_ensure_slot(nd.inputs[k]) for k in range(6)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.total_batch), 0, int(sc.causal_diag), 0, 0], f=[float(sc.scale), 0.0]))
+            elif flav in ("8@8_fp8", "8@8_i8"):
+                aoff = _append_fa4_aux_strides(aux_i64, sc, packed_qk=True)
+                descs.append(_make_op_desc(SM120_GRAPH_OP_FA4_TYPED, flags=causal | ((2 if flav == "8@8_fp8" else 3) << 4), in_slots=[_ensure_slot(nd.inputs[k]) for k in range(5)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.total_batch), 0, int(sc.causal_diag), 0, aoff], f=[float(sc.scale), 0.0]))
+            elif flav in ("4@4_nvfp4", "mixed_strata"):
+                d_bf16 = sum(int(s.col_extent) for s in qd.strata if s.atom == TensorAtom.BF16)
+                descs.append(_make_op_desc(SM120_GRAPH_OP_FA4_TYPED, flags=causal | (4 << 4), in_slots=[_ensure_slot(nd.inputs[k]) for k in range(7)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(sc.Q_len), int(sc.KV_len), int(sc.D_v), int(sc.total_batch), d_bf16, int(sc.causal_diag), int(sc.D_k) - d_bf16, 0], f=[float(sc.scale), 0.0]))
+            else:
+                aoff = _append_fa4_aux_strides(aux_i64, sc, packed_qk=False)
+                descs.append(_make_op_desc(SM120_GRAPH_OP_FA4_BF16, flags=causal, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(3)], out_slots=[_ensure_slot(nd.outputs[0]), _ensure_slot(nd.outputs[1]) if len(nd.outputs) > 1 else -1], u=[int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.total_batch), int(sc.window_size), int(sc.causal_diag), 0, aoff], f=[float(sc.scale), float(sc.softcap)]))
+            return True
+
+        def _aot_gate_up_act(idx: int, nd: Any) -> bool:
+            if "dual_contract_act" in nd.attrs:
+                du: DualContractionActSpec = nd.attrs["dual_contract_act"]
+                M, N, K, act_gemm = int(du.M), int(du.N), int(du.K), (1 if int(du.act_kind) == 1 else 2)
+                tbg, tbu = (1 if du.trans_b_g else 0), (1 if du.trans_b_u else 0)
+                ldx, ldg, ldu, flags = int(du.stride_x_m), int(du.stride_wg_n if tbg else du.stride_wg_k), int(du.stride_wu_n if tbu else du.stride_wu_k), tbg | (tbu << 1)
+            elif int(nd.kind) == MG_OP_GATE_UP_ACT:
+                M, N, K, act_gemm, ldx, ldg, ldu, flags = int(nd.u[0]), int(nd.u[1]), int(nd.u[2]), (1 if int(nd.u[3]) == 1 else 2), int(nd.u[2]), int(nd.u[2]), int(nd.u[2]), 3
+            else:
+                return False
+            up_scr_slot = _ensure_slot(nd.outputs[1]) if (len(nd.outputs) > 1 and nd.outputs[1] is not None) else _alloc_arena_scratch_slot(f"__gate_up_scr_{idx}", M * N * 2)
+            descs.append(_make_op_desc(SM120_GRAPH_OP_GATE_UP_ACT, flags=flags, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(3)], out_slots=[_ensure_slot(nd.outputs[0]), up_scr_slot], u=[M, N, K, act_gemm, ldx, ldg, ldu, 0]))
+            return True
+
+        def _aot_head_norm_rope(_idx: int, nd: Any) -> bool:
+            if bool(nd.attrs.get("standalone_rope", False)):
+                cs_f32 = 1 if self._val_is_f32(nd.inputs[1] if len(nd.inputs) > 1 else None) else 0
+                descs.append(_make_op_desc(SM120_GRAPH_OP_HEAD_NORM_ROPE, flags=1 | (cs_f32 << 1), in_slots=[_ensure_slot(nd.inputs[k] if k < len(nd.inputs) else None) for k in range(4)], out_slots=[_ensure_slot(nd.outputs[0])], u=list(nd.u[:8]), f=list(nd.f[:4])))
+            else:
+                pos_i64 = 1 if self._val_is_i64(nd.inputs[3] if len(nd.inputs) > 3 else None) else 0
+                descs.append(_make_op_desc(SM120_GRAPH_OP_HEAD_NORM_ROPE, flags=(pos_i64 << 2), in_slots=[_ensure_slot(nd.inputs[k] if k < len(nd.inputs) else None) for k in range(5)], out_slots=[_ensure_slot(nd.outputs[k] if k < len(nd.outputs) else None) for k in range(3)], u=list(nd.u[:8]), f=list(nd.f[:4])))
+            return True
+
+        def _aot_embedding(_idx: int, nd: Any) -> bool:
+            idx_nm, w_nm = nd.inputs[0], nd.inputs[1]
+            B, D = int(nd.u[0]), int(nd.u[1])
+            V = int(nd.u[2]) if int(nd.u[2]) > 0 else (int(vals[w_nm].shape[0]) if (w_nm and w_nm in vals) else 0)
+            scale = float(nd.f[0]) if nd.f and float(nd.f[0]) != 0.0 else 1.0
+            descs.append(_make_op_desc(SM120_GRAPH_OP_EMBEDDING, flags=(1 if self._val_is_i64(idx_nm) else 0) | (2 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0), in_slots=[_ensure_slot(idx_nm), _ensure_slot(w_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=[B, D, V], f=[scale]))
+            return True
+
+        def _aot_gather_rows(_idx: int, nd: Any) -> bool:
+            tbl_nm, idx_nm = nd.inputs[0], nd.inputs[1]
+            descs.append(_make_op_desc(SM120_GRAPH_OP_GATHER_ROWS, flags=(1 if self._val_is_i64(idx_nm) else 0) | (2 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0), in_slots=[_ensure_slot(tbl_nm), _ensure_slot(idx_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=list(nd.u[:4])))
+            return True
+
+        def _aot_concat(_idx: int, nd: Any) -> bool:
+            descs.append(_make_op_desc(SM120_GRAPH_OP_CONCAT, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1])], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(nd.u[0]), int(nd.u[1]), int(nd.u[2]), _mg_dtype_itemsize(int(nd.mg_dtype))]))
+            return True
+
+        def _aot_transpose(_idx: int, nd: Any) -> bool:
+            eb = int(nd.u[3]) if int(nd.u[3]) > 0 else _mg_dtype_itemsize(int(nd.mg_dtype))
+            descs.append(_make_op_desc(SM120_GRAPH_OP_TRANSPOSE, in_slots=[_ensure_slot(nd.inputs[0])], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(nd.u[0]), int(nd.u[1]), max(1, int(nd.u[2])), eb, int(nd.u[4]) if int(nd.u[4]) > 0 else 1]))
+            return True
+
+        def _aot_zero_f32(_idx: int, nd: Any) -> bool:
+            descs.append(_make_op_desc(SM120_GRAPH_OP_ZERO_F32, out_slots=[_ensure_slot(nd.outputs[0])], u=[int(nd.u[0]), _mg_dtype_itemsize(int(nd.mg_dtype))]))
+            return True
+
+        def _aot_draft_gather_gqa(idx: int, nd: Any) -> bool:
+            nb, blk, h_q, h_kv, d, k_ctx = (int(nd.u[k]) for k in range(6))
+            _emit_gather_gqa(idx, nd, nb, blk, h_q, h_kv, d, k_ctx, int(nd.attrs.get("k_base", 0)), int(nd.u[7]), float(nd.f[0]) if nd.f and float(nd.f[0]) > 0.0 else (d**-0.5))
+            return True
+
+        def _aot_lm_head_topk_ce_bwd(_idx: int, nd: Any) -> bool:
+            nonlocal max_scratch
+            if "chunked_online_lse" in nd.attrs:
+                lc: ChunkedOnlineLSEContract = nd.attrs["chunked_online_lse"]
+                validate_library_compute_atom(lc.compute_atom)
+                N, D, V, K_top, softcap = int(lc.N), int(lc.D), int(lc.V), int(lc.K_top), float(lc.softcap)
+            else:
+                N, D, V, K_top, softcap = int(nd.u[0]), int(nd.u[1]), int(nd.u[2]), int(nd.u[3]), float(nd.attrs.get("softcap", nd.f[0] if nd.f else 30.0))
+            max_scratch = max(max_scratch, estimate_lm_head_topk_ce_scratch_bytes(N, D, V))
+            descs.append(_make_op_desc(SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD, flags=1 if self._val_is_i64(nd.inputs[2] if len(nd.inputs) > 2 else None) else 0, in_slots=[_ensure_slot(nd.inputs[k] if k < len(nd.inputs) else None) for k in range(5)], out_slots=[_ensure_slot(nd.outputs[k] if k < len(nd.outputs) else None) for k in range(3)], u=[N, D, V, K_top], f=[softcap]))
+            return True
+
+        def _aot_opt_adamw(_idx: int, nd: Any) -> bool:
+            attrs = nd.attrs
+            if "state_update" in attrs:
+                su: StateUpdateContract = attrs["state_update"]
+                validate_library_compute_atom(su.compute_atom)
+                validate_library_compute_atom(su.moments_atom)
+                numel, mom_bf16, zero_g = int(su.numel), (1 if su.moments_atom == TensorAtom.BF16 else 0), (1 if su.zero_grad_after else 0)
+                fp_vals = [float(su.max_grad_norm), float(su.lr), float(su.beta1), float(su.beta2), float(su.eps), float(su.weight_decay), 1.0, 1.0]
+            else:
+                numel, mom_bf16, zero_g = int(nd.u[0]), (0 if self._val_is_f32(nd.inputs[2] if len(nd.inputs) > 2 else None) else 1), (1 if attrs.get("zero_grad_after", False) else 0)
+                fp_vals = [float(attrs.get("max_grad_norm", 0.0)), float(attrs.get("lr", 1e-4)), float(nd.f[0]) if len(nd.f) > 0 and nd.f[0] != 0.0 else float(attrs.get("beta1", 0.9)), float(nd.f[1]) if len(nd.f) > 1 and nd.f[1] != 0.0 else float(attrs.get("beta2", 0.95)), float(nd.f[2]) if len(nd.f) > 2 and nd.f[2] != 0.0 else float(attrs.get("eps", 1e-8)), float(nd.f[3]) if len(nd.f) > 3 else float(attrs.get("weight_decay", 0.01)), float(attrs.get("bc1_inv", 1.0)), float(attrs.get("bc2_inv", 1.0))]
+            foff = len(aux_f32)
+            aux_f32.extend(fp_vals)
+            descs.append(_make_op_desc(SM120_GRAPH_OP_OPT_ADAMW, in_slots=[_ensure_slot(nd.inputs[k] if k < len(nd.inputs) else None) for k in range(5)], out_slots=[_ensure_slot(nd.outputs[k] if k < len(nd.outputs) else None) for k in range(3)], u=[numel, mom_bf16, zero_g, 0, foff]))
+            return True
+
+        def _aot_opt_muon_ns(_idx: int, nd: Any) -> bool:
+            nonlocal max_scratch
+            attrs = nd.attrs
+            if "state_update" in attrs:
+                su_m: StateUpdateContract = attrs["state_update"]
+                validate_library_compute_atom(su_m.compute_atom)
+                rows, cols, steps = int(su_m.rows), int(su_m.cols), int(su_m.ns_steps)
+                nest, zero_g, use_fp8 = (1 if su_m.nesterov else 0), (1 if su_m.zero_grad_after else 0), (1 if su_m.compute_atom == TensorAtom.FP8_E4M3 else 0)
+                fp_vals = [float(su_m.lr), float(su_m.momentum), float(su_m.weight_decay), float(su_m.rms_scale), float(su_m.max_grad_norm), float(su_m.eps)]
+            else:
+                p_v = vals.get(nd.inputs[0] or "")
+                rows = int(p_v.shape[0]) if (p_v is not None and len(p_v.shape) >= 2) else int(nd.u[0])
+                cols = int(p_v.shape[1]) if (p_v is not None and len(p_v.shape) >= 2) else int(nd.u[1])
+                steps, nest, zero_g = int(attrs.get("steps", 3)), (1 if attrs.get("nesterov", True) else 0), (1 if attrs.get("zero_grad_after", False) else 0)
+                use_fp8 = 1 if (attrs.get("compute_dtype") == "FP8_E4M3" or attrs.get("use_fp8", False)) else 0
+                fp_vals = [float(attrs.get("lr", 0.02)), float(attrs.get("momentum", 0.95)), float(attrs.get("weight_decay", 0.01)), float(attrs.get("rms_scale", 0.0)), float(attrs.get("max_grad_norm", 0.0)), float(attrs.get("eps", 1e-7))]
+            is_polar_only = len(nd.inputs) < 3 or nd.inputs[2] is None
+            max_scratch = max(max_scratch, estimate_muon_ns_scratch_bytes(rows, cols))
+            foff = len(aux_f32)
+            aux_f32.extend(fp_vals)
+            descs.append(_make_op_desc(SM120_GRAPH_OP_OPT_MUON_NS, flags=1 if is_polar_only else 0, in_slots=[_ensure_slot(nd.inputs[k] if k < len(nd.inputs) else None) for k in range(4)], out_slots=[_ensure_slot(nd.outputs[0]) if nd.outputs else -1], u=[rows, cols, steps, nest, zero_g, use_fp8, foff], f=[fp_vals[5]]))
+            return True
+
+        _AOT_OP_HANDLERS: dict[str, Callable[[int, Any], bool]] = {
+            "bias_add": _aot_bias_add,
+            "pack_domain": _aot_pack_domain,
+            "attention": _aot_attention,
+            "gate_up_act": _aot_gate_up_act,
+            "head_norm_rope": _aot_head_norm_rope,
+            "embedding": _aot_embedding,
+            "gather_rows": _aot_gather_rows,
+            "concat": _aot_concat,
+            "transpose": _aot_transpose,
+            "zero_f32": _aot_zero_f32,
+            "draft_gather_gqa_fwd": _aot_draft_gather_gqa,
+            "lm_head_topk_ce_bwd": _aot_lm_head_topk_ce_bwd,
+            "opt_adamw": _aot_opt_adamw,
+            "opt_muon_ns": _aot_opt_muon_ns,
+        }
+
         def _try_emit_solved_op(idx: int, sop: Any) -> bool:
             from .basis_gauge_types import UnitGauge
             from .hardware_model import RTX_5090_NODE
@@ -2575,12 +2773,24 @@ class CompiledSM120MeshGraph:
                 xe = solved.edges[sop.in_edges[0]]
                 rows = int(tp.m) if (tp is not None and tp.kind == "rms_norm") else (math.prod(xe.shape[:-1]) if len(xe.shape) >= 2 else 1)
                 dim = int(tp.n) if (tp is not None and tp.kind == "rms_norm") else (xe.shape[-1] if xe.shape else max(1, int(xe.num_elems)))
-                ep_nodes = tuple(EpilogueNode(f"ep_{i}", ("Y",), ek) for i, ek in enumerate(sop.fused_epilogue_ops))
-                if tp is not None and tp.kind == "rms_norm" and not ep_nodes and tp.epilogue.out_type is not None and tp.epilogue.out_type.primary_atom == sop.out_state.tensor_atom:
+                ep_kinds = tuple(str(ek).strip().lower() for ek in sop.fused_epilogue_ops if str(ek).strip())
+                out_cod = str(sop.out_state.exec_codomain).strip().lower()
+                if "quant_i8" in ep_kinds or out_cod in ("i8", "int8"):
+                    out_atom = TensorAtom.INT8_SYM
+                    if "quant_i8" not in ep_kinds:
+                        ep_kinds = (*ep_kinds, "quant_i8")
+                elif "quant_fp8" in ep_kinds or out_cod in ("fp8", "fp8_e4m3", "mxfp8"):
+                    out_atom = TensorAtom.FP8_E4M3
+                    if "quant_fp8" not in ep_kinds:
+                        ep_kinds = (*ep_kinds, "quant_fp8")
+                else:
+                    out_atom = sop.out_state.tensor_atom
+                ep_nodes = tuple(EpilogueNode(f"ep_{i}", ("Y",), ek) for i, ek in enumerate(ep_kinds))
+                if tp is not None and tp.kind == "rms_norm" and not ep_nodes and tp.epilogue.out_type is not None and tp.epilogue.out_type.primary_atom == out_atom:
                     prog = tp
                 else:
                     eps = float(orig_nd.f[0]) if (orig_nd is not None and orig_nd.f and float(orig_nd.f[0]) > 0.0) else float(op_attrs.get("eps", 1e-6))
-                    prog = lift_rms_norm_to_tile_ir(rows, dim, eps=eps, gemma_offset=bool(op_attrs.get("gemma_offset", False)), in_atom=sop.in_state.tensor_atom, out_atom=sop.out_state.tensor_atom, epilogue_ops=ep_nodes)
+                    prog = lift_rms_norm_to_tile_ir(rows, dim, eps=eps, gemma_offset=bool(op_attrs.get("gemma_offset", False)), in_atom=sop.in_state.tensor_atom, out_atom=out_atom, epilogue_ops=ep_nodes)
                 art = solve_and_lower(prog, RTX_5090_NODE)
                 solver_artifacts.append(art)
                 in_m = {"X": _ensure_slot(sop.in_edges[0]), **({"W": _ensure_slot(sop.in_edges[1])} if len(sop.in_edges) > 1 else {})}
@@ -2636,12 +2846,14 @@ class CompiledSM120MeshGraph:
                 act_s = str(ec_s.epilogue.act).strip().lower() if ec_s is not None else _ACT_ID_TO_STR.get(int(op_attrs.get("act_kind", 0)), "")
                 cap_l = float(ec_s.epilogue.softcap) if ec_s is not None else float(op_attrs.get("softcap", orig_nd.f[0] if (orig_nd is not None and orig_nd.f) else 0.0))
                 nd_p = orig_nd if orig_nd is not None else type("_ND", (), {"attrs": op_attrs, "inputs": list(sop.in_edges), "outputs": list(sop.out_edges)})()
-                _emit_solver_c0_linear(idx, nd_p, batch=B_l, M=M_l, N=N_l, K=K_l, a_nm=sop.in_edges[0], b_nm=None if has_wc else sop.in_edges[1], out_nm=sop.out_edges[0], c_nm=c_nm, alpha=float(ec_s.scale_a * ec_s.epilogue.scale) if ec_s is not None else 1.0, beta=float(ec_s.scale_b) if (ec_s is not None and c_nm is not None) else (1.0 if c_nm is not None else 0.0), softcap=cap_l, act_str=act_s, weight_codec=wc if has_wc else None, out_bf16=(str(sop.out_state.exec_codomain).lower() not in ("f32", "fp32")))
+                _emit_solver_c0_linear(idx, nd_p, batch=B_l, M=M_l, N=N_l, K=K_l, a_nm=sop.in_edges[0], b_nm=None if has_wc else sop.in_edges[1], out_nm=sop.out_edges[0], c_nm=c_nm, alpha=float(ec_s.scale_a * ec_s.epilogue.scale) if ec_s is not None else 1.0, beta=float(ec_s.scale_b) if (ec_s is not None and c_nm is not None) else (1.0 if c_nm is not None else 0.0), softcap=cap_l, act_str=act_s, weight_codec=wc if has_wc else None, out_bf16=(str(sop.out_state.exec_codomain).lower() not in ("f32", "fp32")), act_codomain=str(sop.in_state.exec_codomain).lower())
                 return True
-            if okind in ("affine_scan", "c2_affine_scan", "c2_scalar", "c2_diag"):
+            if okind in ("affine_scan", "c2_affine_scan", "c2_scalar", "c2_diag") or "affine_scan" in op_attrs or getattr(getattr(getattr(tp, "fold", None), "monoid", None), "combine_kind", None) == "affine_scan":
                 nd_p = orig_nd if orig_nd is not None else type("_ND", (), {"attrs": {**op_attrs, **({"tile_program": tp} if tp is not None else {})}, "inputs": list(sop.in_edges), "outputs": list(sop.out_edges), "u": []})()
                 _emit_solver_c2_affine_scan(idx, nd_p)
                 return True
+            if orig_nd is not None and (aot_fn := _AOT_OP_HANDLERS.get(okind)) is not None:
+                return bool(aot_fn(idx, orig_nd))
             return False
 
         for idx, item in enumerate(solved.ops):
@@ -2651,110 +2863,10 @@ class CompiledSM120MeshGraph:
                 raise UnsupportedMeshIROpError(f"SolvedTileOp #{idx} ({item.op_id}, {item.op_kind}) has no fallback IRNode")
             nd = item.orig_ir_node
             attrs, kind = nd.attrs, int(nd.kind)
-            tp_nd = attrs.get("tile_program")
-            is_c2_affine = (
-                "affine_scan" in attrs
-                or (
-                    tp_nd is not None
-                    and getattr(getattr(getattr(tp_nd, "fold", None), "monoid", None), "combine_kind", None)
-                    == "affine_scan"
-                )
-            )
             wc_expr = attrs.get("weight_codec")
             has_codec_expr = isinstance(wc_expr, CodecExpr)
 
-            if is_c2_affine:
-                _emit_solver_c2_affine_scan(idx, nd)
-
-            elif "bias_add" in attrs:
-                ba = attrs["bias_add"]
-                r_b, c_b = int(ba["rows"]), int(ba["cols"])
-                descs.append(_make_op_desc(
-                    SM120_GRAPH_OP_ELEMENTWISE, flags=0,
-                    in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1])],
-                    out_slots=[_ensure_slot(nd.outputs[0])],
-                    u=[r_b * c_b, SM120_EW_ADD, c_b, 0],
-                ))
-
-            elif "pack_domain" in attrs or "rmsnorm_pack_domain" in attrs or "act_mul_pack_domain" in attrs:
-                if "pack_domain" in attrs:
-                    ps, p_mode = attrs["pack_domain"], 0
-                    in0, in1, in_perm = nd.inputs[0], None, (nd.inputs[1] if len(nd.inputs) > 1 else None)
-                    p_flags, p_eps = 0, 0.0
-                elif "rmsnorm_pack_domain" in attrs:
-                    ps, p_mode = attrs["rmsnorm_pack_domain"], 1
-                    in0 = nd.inputs[0]
-                    in1 = nd.inputs[1] if len(nd.inputs) > 1 else None
-                    in_perm = nd.inputs[2] if len(nd.inputs) > 2 else None
-                    p_flags = 1 | (4 if int(ps.get("add_one", 0)) else 0) | (8 if bool(ps.get("w_is_f32", False)) else 0)
-                    p_eps = float(ps.get("eps", 1e-6))
-                else:
-                    ps, p_mode = attrs["act_mul_pack_domain"], 2
-                    in0 = nd.inputs[0]
-                    in1 = nd.inputs[1] if len(nd.inputs) > 1 else None
-                    in_perm = nd.inputs[2] if len(nd.inputs) > 2 else None
-                    p_flags = 2 | (4 if int(ps.get("act_kind", 1)) == 1 else 0)
-                    p_eps = 0.0
-                if (pk := ps["kind"]) not in _PACK_DOMAIN_CODE:
-                    raise UnsupportedMeshIROpError(f"Node #{idx} unsupported SM120 pack_domain kind={pk!r}")
-                descs.append(_make_op_desc(
-                    SM120_GRAPH_OP_PACK_DOMAIN, flags=p_flags,
-                    in_slots=[_ensure_slot(in0), _ensure_slot(in1), _ensure_slot(in_perm)],
-                    out_slots=[_ensure_slot(o) for o in nd.outputs],
-                    u=[_PACK_DOMAIN_CODE[pk], int(ps["rows"]), int(ps["K"]), int(ps.get("k_bf16", 0)), int(ps.get("batch", 1)), int(ps.get("seq_len", 0)), int(ps.get("K_raw", ps["K"]))],
-                    f=[p_eps],
-                ))
-
-            elif "streaming_softmax" in attrs:
-                sc: StreamingSoftmaxContract = attrs["streaming_softmax"]
-                if sc.index_gather is not None:
-                    ig = sc.index_gather
-                    if len(nd.inputs) < 7 or any(nd.inputs[k] is None for k in range(7)):
-                        raise UnsupportedMeshIROpError(f"Node #{idx} streaming_softmax index_gather requires 7 inputs, got {len(nd.inputs)}")
-                    q_v, kd_v, ci_v = vals.get(nd.inputs[0] or ""), vals.get(nd.inputs[3] or ""), vals.get(nd.inputs[5] or "")
-                    if q_v is None or kd_v is None or ci_v is None:
-                        raise UnsupportedMeshIROpError(f"Node #{idx} missing shapes for gather-GQA")
-                    nb, k_ctx = int(ci_v.shape[0]), int(ci_v.shape[1]) if len(ci_v.shape) >= 2 else 0
-                    tot_tok, h_q, d, h_kv = int(q_v.shape[0]), int(q_v.shape[1]), int(q_v.shape[2]), int(kd_v.shape[1])
-                    has_fb = len(nd.inputs) > 7 and nd.inputs[7] is not None
-                    u7 = (int(ig.topology_id) & 3) | (4 if has_fb else 0) | ((max(1, int(ig.sub_block_size)) & 0xFF) << 8)
-                    _emit_gather_gqa(idx, nd, nb, tot_tok // max(1, nb), h_q, h_kv, d, k_ctx, int(ig.k_base), u7, float(sc.scale))
-                else:
-                    if int(sc.D_k) not in (64, 128, 256) or int(sc.D_v) != int(sc.D_k):
-                        raise UnsupportedMeshIROpError(f"Node #{idx} FA4 requires D_k==D_v in {{64,128,256}}, got ({sc.D_k}, {sc.D_v})")
-                    qd, kd, vd = sc.q_domain, sc.k_domain, sc.v_domain
-                    if qd is None or kd is None or vd is None:
-                        raise TypeError(f"Node #{idx} untyped streaming_softmax reached SM120 lowering")
-                    flav = qd.mma_flavor(kd)
-                    if flav == "8@8_fp8" and vd.is_uniform and vd.primary_atom == TensorAtom.FP8_E4M3:
-                        flav = "8@8_fp8_full"
-                    self._needs_fa4 = True
-                    causal = 1 if sc.causal else 0
-                    if flav == "8@8_fp8_full":
-                        descs.append(_make_op_desc(SM120_GRAPH_OP_FA4_TYPED, flags=causal | (1 << 4), in_slots=[_ensure_slot(nd.inputs[k]) for k in range(6)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.total_batch), 0, int(sc.causal_diag), 0, 0], f=[float(sc.scale), 0.0]))
-                    elif flav in ("8@8_fp8", "8@8_i8"):
-                        aoff = _append_fa4_aux_strides(aux_i64, sc, packed_qk=True)
-                        descs.append(_make_op_desc(SM120_GRAPH_OP_FA4_TYPED, flags=causal | ((2 if flav == "8@8_fp8" else 3) << 4), in_slots=[_ensure_slot(nd.inputs[k]) for k in range(5)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.total_batch), 0, int(sc.causal_diag), 0, aoff], f=[float(sc.scale), 0.0]))
-                    elif flav in ("4@4_nvfp4", "mixed_strata"):
-                        d_bf16 = sum(int(s.col_extent) for s in qd.strata if s.atom == TensorAtom.BF16)
-                        descs.append(_make_op_desc(SM120_GRAPH_OP_FA4_TYPED, flags=causal | (4 << 4), in_slots=[_ensure_slot(nd.inputs[k]) for k in range(7)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(sc.Q_len), int(sc.KV_len), int(sc.D_v), int(sc.total_batch), d_bf16, int(sc.causal_diag), int(sc.D_k) - d_bf16, 0], f=[float(sc.scale), 0.0]))
-                    else:
-                        aoff = _append_fa4_aux_strides(aux_i64, sc, packed_qk=False)
-                        descs.append(_make_op_desc(SM120_GRAPH_OP_FA4_BF16, flags=causal, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(3)], out_slots=[_ensure_slot(nd.outputs[0]), _ensure_slot(nd.outputs[1]) if len(nd.outputs) > 1 else -1], u=[int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.total_batch), int(sc.window_size), int(sc.causal_diag), 0, aoff], f=[float(sc.scale), float(sc.softcap)]))
-
-            elif "dual_contract_act" in attrs or kind == MG_OP_GATE_UP_ACT:
-                if "dual_contract_act" in attrs:
-                    du: DualContractionActSpec = attrs["dual_contract_act"]
-                    M, N, K, act_gemm = int(du.M), int(du.N), int(du.K), (1 if int(du.act_kind) == 1 else 2)
-                    tbg, tbu = (1 if du.trans_b_g else 0), (1 if du.trans_b_u else 0)
-                    ldx, ldg, ldu = int(du.stride_x_m), int(du.stride_wg_n if tbg else du.stride_wg_k), int(du.stride_wu_n if tbu else du.stride_wu_k)
-                    flags = tbg | (tbu << 1)
-                else:
-                    M, N, K, act_gemm, ldx, ldg, ldu, flags = int(nd.u[0]), int(nd.u[1]), int(nd.u[2]), (1 if int(nd.u[3]) == 1 else 2), int(nd.u[2]), int(nd.u[2]), int(nd.u[2]), 3
-                up_scr_slot = _ensure_slot(nd.outputs[1]) if (len(nd.outputs) > 1 and nd.outputs[1] is not None) else _alloc_arena_scratch_slot(f"__gate_up_scr_{idx}", M * N * 2)
-                descs.append(_make_op_desc(SM120_GRAPH_OP_GATE_UP_ACT, flags=flags, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(3)], out_slots=[_ensure_slot(nd.outputs[0]), up_scr_slot], u=[M, N, K, act_gemm, ldx, ldg, ldu, 0]))
-
-            elif "contract" in attrs:
+            if "contract" in attrs:
                 ec: TensorContract = attrs["contract"]
                 atom = validate_library_compute_atom(ec.compute_atom)
                 ad, bd = ec.a_domain, ec.b_domain
@@ -2790,33 +2902,9 @@ class CompiledSM120MeshGraph:
                     beta = float(ec.scale_b) if c_nm is not None else 0.0
                     if beta == 0.0 and ec.epilogue.accum_out and c_nm is not None:
                         beta = 1.0
-                    can_solver_tc = (
-                        not ec.trans_a
-                        and ec.trans_b
-                        and sym == 0
-                        and lda == int(ec.K)
-                        and ldb == int(ec.K)
-                        and ldo == int(ec.N)
-                    )
+                    can_solver_tc = not ec.trans_a and ec.trans_b and sym == 0 and lda == int(ec.K) and ldb == int(ec.K) and ldo == int(ec.N)
                     if can_solver_tc:
-                        _emit_solver_c0_linear(
-                            idx,
-                            nd,
-                            batch=max(1, int(ec.total_batch)),
-                            M=int(ec.M),
-                            N=int(ec.N),
-                            K=int(ec.K),
-                            a_nm=nd.inputs[0],
-                            b_nm=None if has_codec_expr else nd.inputs[1],
-                            out_nm=nd.outputs[0],
-                            c_nm=c_nm if not has_codec_expr else None,
-                            alpha=alpha,
-                            beta=beta,
-                            softcap=float(ec.epilogue.softcap),
-                            act_str=str(ec.epilogue.act).strip().lower(),
-                            weight_codec=wc_expr if has_codec_expr else None,
-                            out_bf16=not self._val_is_f32(nd.outputs[0]),
-                        )
+                        _emit_solver_c0_linear(idx, nd, batch=max(1, int(ec.total_batch)), M=int(ec.M), N=int(ec.N), K=int(ec.K), a_nm=nd.inputs[0], b_nm=None if has_codec_expr else nd.inputs[1], out_nm=nd.outputs[0], c_nm=c_nm if not has_codec_expr else None, alpha=alpha, beta=beta, softcap=float(ec.epilogue.softcap), act_str=str(ec.epilogue.act).strip().lower(), weight_codec=wc_expr if has_codec_expr else None, out_bf16=not self._val_is_f32(nd.outputs[0]), act_codomain=str(item.in_state.exec_codomain).lower())
                     else:
                         flags = (1 if ec.trans_a else 0) | ((1 if ec.trans_b else 0) << 1) | (sym << 2) | (act_k << 4)
                         if int(ec.total_batch) > 1:
@@ -2837,44 +2925,14 @@ class CompiledSM120MeshGraph:
                 act_k, softcap = int(attrs.get("act_kind", 0)), float(attrs.get("softcap", nd.f[0] if nd.f else 0.0))
                 out_sid = _ensure_slot(nd.outputs[0])
                 if has_codec_expr or (kind in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH) and ta == 0 and tb == 1):
-                    _emit_solver_c0_linear(
-                        idx,
-                        nd,
-                        batch=1,
-                        M=M,
-                        N=N,
-                        K=K,
-                        a_nm=nd.inputs[0],
-                        b_nm=None if has_codec_expr else nd.inputs[1],
-                        out_nm=nd.outputs[0],
-                        c_nm=c_nm,
-                        alpha=1.0,
-                        beta=0.0 if (c_nm is None or has_1d_bias) else 1.0,
-                        softcap=softcap,
-                        act_str=_ACT_ID_TO_STR.get(act_k, ""),
-                        weight_codec=wc_expr if has_codec_expr else None,
-                        out_bf16=not self._val_is_f32(nd.outputs[0]),
-                    )
+                    _emit_solver_c0_linear(idx, nd, batch=1, M=M, N=N, K=K, a_nm=nd.inputs[0], b_nm=None if has_codec_expr else nd.inputs[1], out_nm=nd.outputs[0], c_nm=c_nm, alpha=1.0, beta=0.0 if (c_nm is None or has_1d_bias) else 1.0, softcap=softcap, act_str=_ACT_ID_TO_STR.get(act_k, ""), weight_codec=wc_expr if has_codec_expr else None, out_bf16=not self._val_is_f32(nd.outputs[0]), act_codomain=str(item.in_state.exec_codomain).lower())
                 elif kind == MG_OP_WCODEC_LINEAR:
-                    raise UnsupportedMeshIROpError(
-                        f"Node #{idx} MG_OP_WCODEC_LINEAR requires a CodecExpr in attrs['weight_codec']"
-                    )
+                    raise UnsupportedMeshIROpError(f"Node #{idx} MG_OP_WCODEC_LINEAR requires a CodecExpr in attrs['weight_codec']")
                 else:
                     flags = ta | (tb << 1) | (act_k << 4) | ((1 << 8) if has_1d_bias else 0)
                     descs.append(_make_op_desc(SM120_GRAPH_OP_LINEAR if kind in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH) else SM120_GRAPH_OP_CONTRACT, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(c_nm)], out_slots=[out_sid], u=[1, M, N, K, M if ta else K, K if tb else N, N, N], f=[1.0, 0.0 if (c_nm is None or has_1d_bias) else 1.0, softcap, 0.0]))
                 if kind == MG_OP_LINEAR_PUBLISH and self.world_size > 1:
-                    collective_bindings.append(
-                        self._elaborate_collective_binding(
-                            op_index=len(descs) - 1,
-                            kind="linear_publish",
-                            rows=M,
-                            cols=N,
-                            k_dim=K,
-                            slot_in=out_sid,
-                            slot_out=out_sid,
-                            attrs=attrs,
-                        )
-                    )
+                    collective_bindings.append(self._elaborate_collective_binding(op_index=len(descs) - 1, kind="linear_publish", rows=M, cols=N, k_dim=K, slot_in=out_sid, slot_out=out_sid, attrs=attrs))
 
             elif kind in (MG_OP_RMS_NORM, MG_OP_CROSSING_SUM_NORM):
                 if kind == MG_OP_CROSSING_SUM_NORM:
@@ -2886,30 +2944,10 @@ class CompiledSM120MeshGraph:
                     x_nm, res_nm, w1_nm, scal_nm, w2_nm = (nd.inputs[k] if k < len(nd.inputs) else None for k in range(5))
                 eps = float(nd.f[0]) if nd.f and float(nd.f[0]) > 0.0 else 1e-6
                 flags = (1 if attrs.get("gemma_offset", False) else 0) | (2 if attrs.get("pre_add_residual", False) else 0) | (4 if self._val_is_f32(w1_nm) else 0) | (8 if self._val_is_f32(w2_nm) else 0) | (16 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0) | (32 if self._val_is_f32(scal_nm) else 0)
-                in_s0 = _ensure_slot(x_nm)
-                out_s0 = _ensure_slot(nd.outputs[0])
+                in_s0, out_s0 = _ensure_slot(x_nm), _ensure_slot(nd.outputs[0])
                 descs.append(_make_op_desc(SM120_GRAPH_OP_CROSSING_SUM_NORM if kind == MG_OP_CROSSING_SUM_NORM else SM120_GRAPH_OP_RMS_NORM, flags=flags, in_slots=[in_s0, _ensure_slot(res_nm), _ensure_slot(w1_nm), _ensure_slot(scal_nm), _ensure_slot(w2_nm)], out_slots=[out_s0, _ensure_slot(nd.outputs[1]) if len(nd.outputs) > 1 else -1], u=[rows, dim], f=[eps]))
                 if kind == MG_OP_CROSSING_SUM_NORM and self.world_size > 1:
-                    collective_bindings.append(
-                        self._elaborate_collective_binding(
-                            op_index=len(descs) - 1,
-                            kind="crossing_sum_norm",
-                            rows=rows,
-                            cols=dim,
-                            k_dim=dim,
-                            slot_in=in_s0,
-                            slot_out=out_s0,
-                            attrs=attrs,
-                        )
-                    )
-
-            elif kind == MG_OP_HEAD_NORM_ROPE:
-                if bool(attrs.get("standalone_rope", False)):
-                    cs_f32 = 1 if self._val_is_f32(nd.inputs[1] if len(nd.inputs) > 1 else None) else 0
-                    descs.append(_make_op_desc(SM120_GRAPH_OP_HEAD_NORM_ROPE, flags=1 | (cs_f32 << 1), in_slots=[_ensure_slot(nd.inputs[k] if k < len(nd.inputs) else None) for k in range(4)], out_slots=[_ensure_slot(nd.outputs[0])], u=list(nd.u[:8]), f=list(nd.f[:4])))
-                else:
-                    pos_i64 = 1 if self._val_is_i64(nd.inputs[3] if len(nd.inputs) > 3 else None) else 0
-                    descs.append(_make_op_desc(SM120_GRAPH_OP_HEAD_NORM_ROPE, flags=(pos_i64 << 2), in_slots=[_ensure_slot(nd.inputs[k] if k < len(nd.inputs) else None) for k in range(5)], out_slots=[_ensure_slot(nd.outputs[k] if k < len(nd.outputs) else None) for k in range(3)], u=list(nd.u[:8]), f=list(nd.f[:4])))
+                    collective_bindings.append(self._elaborate_collective_binding(op_index=len(descs) - 1, kind="crossing_sum_norm", rows=rows, cols=dim, k_dim=dim, slot_in=in_s0, slot_out=out_s0, attrs=attrs))
 
             elif kind == MG_OP_ELEMENTWISE:
                 numel, sub, u2, u3 = int(nd.u[0]), int(nd.u[1]), int(nd.u[2]), int(nd.u[3])
@@ -2923,148 +2961,31 @@ class CompiledSM120MeshGraph:
                 flags = (1 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0) | (2 if self._val_is_f32(b_nm) else 0) | (4 if tile_slice else 0) | (8 if tile_pad else 0)
                 descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(b_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=[numel, sub, u2, u3], f=list(nd.f[:4])))
 
-            elif kind == MG_OP_EMBEDDING:
-                idx_nm, w_nm = nd.inputs[0], nd.inputs[1]
-                B, D = int(nd.u[0]), int(nd.u[1])
-                V = int(nd.u[2]) if int(nd.u[2]) > 0 else (int(vals[w_nm].shape[0]) if (w_nm and w_nm in vals) else 0)
-                scale = float(nd.f[0]) if nd.f and float(nd.f[0]) != 0.0 else 1.0
-                descs.append(_make_op_desc(SM120_GRAPH_OP_EMBEDDING, flags=(1 if self._val_is_i64(idx_nm) else 0) | (2 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0), in_slots=[_ensure_slot(idx_nm), _ensure_slot(w_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=[B, D, V], f=[scale]))
-
-            elif kind == MG_OP_GATHER_ROWS:
-                tbl_nm, idx_nm = nd.inputs[0], nd.inputs[1]
-                descs.append(_make_op_desc(SM120_GRAPH_OP_GATHER_ROWS, flags=(1 if self._val_is_i64(idx_nm) else 0) | (2 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0), in_slots=[_ensure_slot(tbl_nm), _ensure_slot(idx_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=list(nd.u[:4])))
-
-            elif kind == MG_OP_CONCAT:
-                descs.append(_make_op_desc(SM120_GRAPH_OP_CONCAT, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1])], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(nd.u[0]), int(nd.u[1]), int(nd.u[2]), _mg_dtype_itemsize(int(nd.mg_dtype))]))
-
-            elif kind == MG_OP_TRANSPOSE:
-                eb = int(nd.u[3]) if int(nd.u[3]) > 0 else _mg_dtype_itemsize(int(nd.mg_dtype))
-                descs.append(_make_op_desc(SM120_GRAPH_OP_TRANSPOSE, in_slots=[_ensure_slot(nd.inputs[0])], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(nd.u[0]), int(nd.u[1]), max(1, int(nd.u[2])), eb, int(nd.u[4]) if int(nd.u[4]) > 0 else 1]))
-
-            elif kind == MG_OP_ZERO_F32:
-                descs.append(_make_op_desc(SM120_GRAPH_OP_ZERO_F32, out_slots=[_ensure_slot(nd.outputs[0])], u=[int(nd.u[0]), _mg_dtype_itemsize(int(nd.mg_dtype))]))
-
             elif kind == MG_OP_ALLREDUCE:
-                ar_rows = max(1, int(nd.u[1]))
-                ar_cols = max(1, int(nd.u[2]))
-                in_sid = _ensure_slot(nd.inputs[0])
-                out_sid = _ensure_slot(nd.outputs[0])
+                ar_rows, ar_cols = max(1, int(nd.u[1])), max(1, int(nd.u[2]))
+                in_sid, out_sid = _ensure_slot(nd.inputs[0]), _ensure_slot(nd.outputs[0])
                 if self.world_size > 1:
-                    binding = self._elaborate_collective_binding(
-                        op_index=len(descs),
-                        kind="cp_softmax" if int(attrs.get("alg_class", 0)) == 2 else "allreduce",
-                        rows=ar_rows,
-                        cols=ar_cols,
-                        k_dim=ar_cols,
-                        slot_in=in_sid,
-                        slot_out=out_sid,
-                        attrs=attrs,
-                    )
+                    binding = self._elaborate_collective_binding(op_index=len(descs), kind="cp_softmax" if int(attrs.get("alg_class", 0)) == 2 else "allreduce", rows=ar_rows, cols=ar_cols, k_dim=ar_cols, slot_in=in_sid, slot_out=out_sid, attrs=attrs)
                     collective_bindings.append(binding)
                     fsched = binding.fabric_schedule
                     if fsched is not None and (self.collective_transport is not None or bool(attrs.get("emit_tile_transfer_ops", False))):
-                        # Lower verified FabricTileTransferSchedule directly into native SM120 TILE_PUBLISH / TILE_AWAIT_FOLD ops!
                         peer_slot = _ensure_slot(attrs.get("peer_slot_name")) if attrs.get("peer_slot_name") else out_sid
                         flag_slot = _ensure_slot(attrs.get("flag_slot_name")) if attrs.get("flag_slot_name") else -1
                         seq_slot = _ensure_slot(attrs.get("seq_slot_name")) if attrs.get("seq_slot_name") else -1
                         done_slot = _ensure_slot(attrs.get("done_slot_name")) if attrs.get("done_slot_name") else -1
                         for fop in fsched.ops:
-                            tok = fop.token
-                            edge = fop.edge
-                            wc_id = _sm120_tile_codec_id(edge.wire_codec.name)
-                            vc_id = int(tok.vc.vc_id) & 0xFF
-                            chunk_rows = max(1, int(tok.row_hi - tok.row_lo))
+                            tok, edge = fop.token, fop.edge
+                            wc_id, vc_id, chunk_rows = _sm120_tile_codec_id(edge.wire_codec.name), int(tok.vc.vc_id) & 0xFF, max(1, int(tok.row_hi - tok.row_lo))
                             if fop.kind == "tile_publish":
-                                flags = pack_sm120_tile_publish_op_flags(
-                                    wire_codec=wc_id,
-                                    index_mode=SM120_TILE_IDX_CONTIG,
-                                    vc_id=vc_id,
-                                )
-                                descs.append(
-                                    _make_op_desc(
-                                        SM120_GRAPH_OP_TILE_PUBLISH,
-                                        flags=flags,
-                                        in_slots=[in_sid, -1, -1, seq_slot, done_slot, -1, -1, -1],
-                                        out_slots=[out_sid, peer_slot, flag_slot, -1],
-                                        u=[chunk_rows, ar_cols, ar_rows, int(edge.aux_bytes_per_row), int(tok.row_lo), int(tok.slot_id)],
-                                    )
-                                )
+                                flags = pack_sm120_tile_publish_op_flags(wire_codec=wc_id, index_mode=SM120_TILE_IDX_CONTIG, vc_id=vc_id)
+                                descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_PUBLISH, flags=flags, in_slots=[in_sid, -1, -1, seq_slot, done_slot, -1, -1, -1], out_slots=[out_sid, peer_slot, flag_slot, -1], u=[chunk_rows, ar_cols, ar_rows, int(edge.aux_bytes_per_row), int(tok.row_lo), int(tok.slot_id)]))
                             else:
-                                mon_id = _sm120_tile_monoid_id(edge.monoid_kind)
-                                flags = pack_sm120_tile_fold_op_flags(
-                                    wire_codec=wc_id,
-                                    index_mode=SM120_TILE_IDX_CONTIG,
-                                    monoid_op=mon_id,
-                                    vc_id=vc_id,
-                                )
-                                descs.append(
-                                    _make_op_desc(
-                                        SM120_GRAPH_OP_TILE_AWAIT_FOLD,
-                                        flags=flags,
-                                        in_slots=[in_sid, peer_slot, -1, -1, -1, flag_slot, seq_slot, -1],
-                                        out_slots=[out_sid, -1, -1, -1],
-                                        u=[chunk_rows, ar_cols, int(tok.row_lo), int(tok.slot_id)],
-                                    )
-                                )
+                                flags = pack_sm120_tile_fold_op_flags(wire_codec=wc_id, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=_sm120_tile_monoid_id(edge.monoid_kind), vc_id=vc_id)
+                                descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=flags, in_slots=[in_sid, peer_slot, -1, -1, -1, flag_slot, seq_slot, -1], out_slots=[out_sid, -1, -1, -1], u=[chunk_rows, ar_cols, int(tok.row_lo), int(tok.slot_id)]))
                     elif in_sid != out_sid:
                         descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=1 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0, in_slots=[in_sid], out_slots=[out_sid], u=[ar_rows * ar_cols, SM120_EW_COPY, 0, 0]))
                 elif in_sid != out_sid:
                     descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=1 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0, in_slots=[in_sid], out_slots=[out_sid], u=[ar_rows * ar_cols, SM120_EW_COPY, 0, 0]))
-
-            elif kind == MG_OP_DRAFT_GATHER_GQA_FWD:
-                nb, blk, h_q, h_kv, d, k_ctx = (int(nd.u[k]) for k in range(6))
-                _emit_gather_gqa(idx, nd, nb, blk, h_q, h_kv, d, k_ctx, int(attrs.get("k_base", 0)), int(nd.u[7]), float(nd.f[0]) if nd.f and float(nd.f[0]) > 0.0 else (d**-0.5))
-
-            elif kind == MG_OP_LM_HEAD_TOPK_CE_BWD or "chunked_online_lse" in attrs:
-                if "chunked_online_lse" in attrs:
-                    lc: ChunkedOnlineLSEContract = attrs["chunked_online_lse"]
-                    validate_library_compute_atom(lc.compute_atom)
-                    N, D, V, K_top, softcap = int(lc.N), int(lc.D), int(lc.V), int(lc.K_top), float(lc.softcap)
-                else:
-                    N, D, V, K_top, softcap = int(nd.u[0]), int(nd.u[1]), int(nd.u[2]), int(nd.u[3]), float(attrs.get("softcap", nd.f[0] if nd.f else 30.0))
-                max_scratch = max(max_scratch, estimate_lm_head_topk_ce_scratch_bytes(N, D, V))
-                descs.append(_make_op_desc(SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD, flags=1 if self._val_is_i64(nd.inputs[2] if len(nd.inputs) > 2 else None) else 0, in_slots=[_ensure_slot(nd.inputs[k] if k < len(nd.inputs) else None) for k in range(5)], out_slots=[_ensure_slot(nd.outputs[k] if k < len(nd.outputs) else None) for k in range(3)], u=[N, D, V, K_top], f=[softcap]))
-
-            elif kind == MG_OP_OPT_ADAMW or ("state_update" in attrs and attrs["state_update"].op_kind == "adamw"):
-                if "state_update" in attrs:
-                    su: StateUpdateContract = attrs["state_update"]
-                    validate_library_compute_atom(su.compute_atom)
-                    validate_library_compute_atom(su.moments_atom)
-                    numel, mom_bf16, zero_g = int(su.numel), (1 if su.moments_atom == TensorAtom.BF16 else 0), (1 if su.zero_grad_after else 0)
-                    fp_vals = [float(su.max_grad_norm), float(su.lr), float(su.beta1), float(su.beta2), float(su.eps), float(su.weight_decay), 1.0, 1.0]
-                else:
-                    numel, mom_bf16, zero_g = int(nd.u[0]), (0 if self._val_is_f32(nd.inputs[2] if len(nd.inputs) > 2 else None) else 1), (1 if attrs.get("zero_grad_after", False) else 0)
-                    fp_vals = [
-                        float(attrs.get("max_grad_norm", 0.0)), float(attrs.get("lr", 1e-4)),
-                        float(nd.f[0]) if len(nd.f) > 0 and nd.f[0] != 0.0 else float(attrs.get("beta1", 0.9)),
-                        float(nd.f[1]) if len(nd.f) > 1 and nd.f[1] != 0.0 else float(attrs.get("beta2", 0.95)),
-                        float(nd.f[2]) if len(nd.f) > 2 and nd.f[2] != 0.0 else float(attrs.get("eps", 1e-8)),
-                        float(nd.f[3]) if len(nd.f) > 3 else float(attrs.get("weight_decay", 0.01)),
-                        float(attrs.get("bc1_inv", 1.0)), float(attrs.get("bc2_inv", 1.0)),
-                    ]
-                foff = len(aux_f32)
-                aux_f32.extend(fp_vals)
-                descs.append(_make_op_desc(SM120_GRAPH_OP_OPT_ADAMW, in_slots=[_ensure_slot(nd.inputs[k] if k < len(nd.inputs) else None) for k in range(5)], out_slots=[_ensure_slot(nd.outputs[k] if k < len(nd.outputs) else None) for k in range(3)], u=[numel, mom_bf16, zero_g, 0, foff]))
-
-            elif kind == MG_OP_OPT_MUON_NS or ("state_update" in attrs and attrs["state_update"].op_kind in ("muon_ns", "muon_mom_prep")):
-                if "state_update" in attrs:
-                    su_m: StateUpdateContract = attrs["state_update"]
-                    validate_library_compute_atom(su_m.compute_atom)
-                    rows, cols, steps = int(su_m.rows), int(su_m.cols), int(su_m.ns_steps)
-                    nest, zero_g, use_fp8 = (1 if su_m.nesterov else 0), (1 if su_m.zero_grad_after else 0), (1 if su_m.compute_atom == TensorAtom.FP8_E4M3 else 0)
-                    fp_vals = [float(su_m.lr), float(su_m.momentum), float(su_m.weight_decay), float(su_m.rms_scale), float(su_m.max_grad_norm), float(su_m.eps)]
-                else:
-                    p_v = vals.get(nd.inputs[0] or "")
-                    rows = int(p_v.shape[0]) if (p_v is not None and len(p_v.shape) >= 2) else int(nd.u[0])
-                    cols = int(p_v.shape[1]) if (p_v is not None and len(p_v.shape) >= 2) else int(nd.u[1])
-                    steps, nest, zero_g = int(attrs.get("steps", 3)), (1 if attrs.get("nesterov", True) else 0), (1 if attrs.get("zero_grad_after", False) else 0)
-                    use_fp8 = 1 if (attrs.get("compute_dtype") == "FP8_E4M3" or attrs.get("use_fp8", False)) else 0
-                    fp_vals = [float(attrs.get("lr", 0.02)), float(attrs.get("momentum", 0.95)), float(attrs.get("weight_decay", 0.01)), float(attrs.get("rms_scale", 0.0)), float(attrs.get("max_grad_norm", 0.0)), float(attrs.get("eps", 1e-7))]
-                is_polar_only = len(nd.inputs) < 3 or nd.inputs[2] is None
-                max_scratch = max(max_scratch, estimate_muon_ns_scratch_bytes(rows, cols))
-                foff = len(aux_f32)
-                aux_f32.extend(fp_vals)
-                descs.append(_make_op_desc(SM120_GRAPH_OP_OPT_MUON_NS, flags=1 if is_polar_only else 0, in_slots=[_ensure_slot(nd.inputs[k] if k < len(nd.inputs) else None) for k in range(4)], out_slots=[_ensure_slot(nd.outputs[0]) if nd.outputs else -1], u=[rows, cols, steps, nest, zero_g, use_fp8, foff], f=[fp_vals[5]]))
 
             else:
                 raise UnsupportedMeshIROpError(f"Cannot lower MeshIRGraph node #{idx} (kind={nd.kind}, attrs={sorted(attrs.keys())}) to native SM120 Sm120OpDesc: zero fallbacks allowed.")
