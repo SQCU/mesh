@@ -9007,7 +9007,7 @@ spin_fence:
 
 spin_step:
   %sp_next = add nuw i32 %sp, 1
-  %sp_more = icmp ult i32 %sp_next, 4500000
+  %sp_more = icmp ult i32 %sp_next, 33554432
   br i1 %sp_more, label %spin_hdr, label %poll_skip
 
 spin_hit:
@@ -9456,7 +9456,7 @@ spin_fence:
 
 spin_step:
   %sp_next = add nuw i32 %sp, 1
-  %sp_more = icmp ult i32 %sp_next, 4500000
+  %sp_more = icmp ult i32 %sp_next, 33554432
   br i1 %sp_more, label %spin_hdr, label %poll_skip
 
 spin_hit:

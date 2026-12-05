@@ -570,7 +570,13 @@ static uint32_t switch_sends(struct link *l,uint32_t served,const uint64_t *line
             if(!w){cur=atomic_load_explicit(&d->next,memory_order_relaxed);continue;}
             const uint64_t out0=atomic_load_explicit(&x0->posted,memory_order_relaxed)-atomic_load_explicit(&x0->completed,memory_order_relaxed);
             const uint64_t out1=atomic_load_explicit(&x1->posted,memory_order_relaxed)-atomic_load_explicit(&x1->completed,memory_order_relaxed);
-            if(out0+1u>l->lane[j0].depth || out1+w>l->lane[j1].depth){
+            int nhi_full=0;
+            if(is_nhi){
+              struct mesh_nhi_chan *ch0=&l->nhi[j0],*ch1=&l->nhi[j1];
+              nhi_full=(mesh_nhi_tx_inflight(ch0)+2u>=ch0->ring_size || (l->nhi_tx_t[j0]-l->nhi_tx_h[j0])+1u>MESH_NHI_WR_RING ||
+                        mesh_nhi_tx_inflight(ch1)+w*8u>=ch1->ring_size || (l->nhi_tx_t[j1]-l->nhi_tx_h[j1])+w>MESH_NHI_WR_RING);
+            }
+            if(out0+1u>l->lane[j0].depth || out1+w>l->lane[j1].depth || nhi_full){
               atomic_store_explicit(&dr->slots[sl],((uint64_t)wire_epoch<<32)|(uint64_t)cur,memory_order_release);
               posted_all=0u;
               break;
@@ -662,6 +668,11 @@ static uint32_t switch_sends(struct link *l,uint32_t served,const uint64_t *line
         const uint64_t out0=atomic_load_explicit(&x0->posted,memory_order_relaxed)-atomic_load_explicit(&x0->completed,memory_order_relaxed);
         const uint64_t out1=atomic_load_explicit(&x1->posted,memory_order_relaxed)-atomic_load_explicit(&x1->completed,memory_order_relaxed);
         if(out0+1u>l->lane[j0].depth || out1+data_wrs>l->lane[j1].depth)break;
+        if(l->direct_nhi){
+          struct mesh_nhi_chan *ch0=&l->nhi[j0],*ch1=&l->nhi[j1];
+          if(mesh_nhi_tx_inflight(ch0)+2u>=ch0->ring_size || (l->nhi_tx_t[j0]-l->nhi_tx_h[j0])+1u>MESH_NHI_WR_RING ||
+             mesh_nhi_tx_inflight(ch1)+data_wrs*8u>=ch1->ring_size || (l->nhi_tx_t[j1]-l->nhi_tx_h[j1])+data_wrs>MESH_NHI_WR_RING)break;
+        }
         /* Keep excess REDUCE backlog in software tx_head so colliding chunks coalesce before hitting the NIC SQ. */
         int has_red=0;
         const uint32_t raw_cnt=d->count<MESH_WIRE_BATCH?d->count:MESH_WIRE_BATCH;

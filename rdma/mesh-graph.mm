@@ -16165,6 +16165,14 @@ double mesh_graph_run(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_steps,
       std::sort(step_ms.begin(), step_ms.end());
       return step_ms[step_ms.size() / 2];
     }
+    if (warm_steps > 0 && g->world_size > 1) {
+      const int brc = mesh_graph_barrier(g);
+      if (brc != 0) {
+        fprintf(stderr, "mesh-graph: /mesh0 pre-warm barrier failed in mesh_graph_run (rank=%d rc=%d)\n", g->rank, brc);
+        if (out_wall_ms) *out_wall_ms = -1.0;
+        return -1.0;
+      }
+    }
     for (uint32_t w = 0; w < warm_steps; w++) {
       id<MTLCommandBuffer> cb = encode_step(g, 0);
       [cb commit];
@@ -16300,18 +16308,32 @@ double mesh_graph_run_fused(mesh_graph_t *g, uint32_t n_steps, uint32_t warm_ste
   @autoreleasepool {
     bind_shared_transient(g);
     if (warm_steps > 0) {
+      if (g->world_size > 1) {
+        const int brc = mesh_graph_barrier(g);
+        if (brc != 0) {
+          if (out_wall_ms) *out_wall_ms = -1.0;
+          return -1.0;
+        }
+      }
       id<MTLCommandBuffer> wcb = [g->q commandBufferWithUnretainedReferences];
       id<MTLComputeCommandEncoder> wenc = g->use_concurrent
           ? [wcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
           : [wcb computeCommandEncoder];
       for (uint32_t w = 0; w < warm_steps; w++) {
-        if (w > 0u && g->use_concurrent) emit_wave_barrier(g, wenc, w);
+        if (w > 0u && g->use_concurrent) [wenc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         const uint32_t g_slot = static_cast<uint32_t>((g->step_gen++) % kGenSlots);
         encode_ops_into(g, wcb, wenc, 0, g_slot);
       }
       [wenc endEncoding];
       [wcb commit];
       [wcb waitUntilCompleted];
+    }
+    if (g->world_size > 1) {
+      const int brc = mesh_graph_barrier(g);
+      if (brc != 0) {
+        if (out_wall_ms) *out_wall_ms = -1.0;
+        return -1.0;
+      }
     }
     const uint64_t t0 = now_ns();
     id<MTLCommandBuffer> cb = [g->q commandBufferWithUnretainedReferences];
