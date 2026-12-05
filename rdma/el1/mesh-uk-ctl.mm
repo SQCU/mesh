@@ -338,8 +338,11 @@ static int run_stage3_wire(bool is_ping, bool gpu_mode, uint32_t ctrl_idx, uint3
 					bad++;
 					break;
 				}
-				if (!wait_rx_count((uint64_t)(i + 1), 10.0)) {
-					fprintf(stderr, "PONG timeout waiting rx iter=%d\n", i);
+				if (!wait_rx_count((uint64_t)(i + 1), 5.0)) {
+					uint64_t st[4] = {0};
+					poll_wire(st);
+					fprintf(stderr, "PONG timeout waiting rx iter=%d (tx_done=%llu rx_done=%llu last_rx_bytes=%llu last_rx_st=0x%llx)\n",
+					        i, st[0], st[1], st[2], st[3]);
 					bad++;
 					break;
 				}
@@ -381,8 +384,11 @@ static int run_stage3_wire(bool is_ping, bool gpu_mode, uint32_t ctrl_idx, uint3
 					bad++;
 					break;
 				}
-				if (!wait_rx_count((uint64_t)(i + 1), 5.0)) {
-					fprintf(stderr, "PING timeout waiting rx iter=%d\n", i);
+				if (!wait_rx_count((uint64_t)(i + 1), 3.0)) {
+					uint64_t st[4] = {0};
+					poll_wire(st);
+					fprintf(stderr, "PING timeout waiting rx iter=%d (tx_done=%llu rx_done=%llu last_rx_bytes=%llu last_rx_st=0x%llx)\n",
+					        i, st[0], st[1], st[2], st[3]);
 					bad++;
 					break;
 				}
@@ -501,6 +507,11 @@ int main(int argc, char **argv) {
 			bool gpu_mode = (strcmp(mode, "gpu-ping") == 0 || strcmp(mode, "gpu-pong") == 0);
 			return run_stage3_wire(is_ping, gpu_mode, ctrl, port, tx_hop, rx_hop, bytes, iters);
 		}
+		if (strcmp(mode, "all") == 0) {
+			// Run SIGKILL fork() stress BEFORE initializing Metal in the parent process!
+			int sk_rc = run_sigkill_stress(100);
+			if (sk_rc != 0) return sk_rc;
+		}
 		io_connect_t conn = open_mesh_uk();
 		if (!conn) return 1;
 		int rc = 0;
@@ -524,9 +535,6 @@ int main(int argc, char **argv) {
 		uint32_t qcnt = 1;
 		IOConnectCallScalarMethod(conn, kMeshUKSelQuiesce, nullptr, 0, &qout, &qcnt);
 		IOServiceClose(conn);
-		if (rc == 0 && strcmp(mode, "all") == 0) {
-			rc |= run_sigkill_stress(100);
-		}
 		return rc;
 	}
 }
