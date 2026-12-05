@@ -7,11 +7,7 @@ other projects, such as a game bot, and old dated records; they are not listed h
 
 ## Start here
 
-- [PROVISIONING-MANIFEST.md](PROVISIONING-MANIFEST.md): **the single canonical provisioning & standup manifest.**
-  Contains every literal operation required to bring up, verify, and rack any Apple Silicon mesh node (Setup Assistant,
-  1TR RecoveryOS, local-console Screen Sharing TCC & `sshd` FDA, `bootstrap.sh` → `install.sh`, auto-login, credentials,
-  toolchains, M6 TB4 RDMA kexts, macOS 27+ Local Network privacy, and the hard pre-rack verification gate). Replaces
-  all earlier bring-up writeups.
+- [PROVISIONING-MANIFEST.md](PROVISIONING-MANIFEST.md) + [standup.sh](standup.sh): **the single canonical 4-step standup manifest and unified provisioning script (zero optional steps).** Collapses all booted-macOS standup operations and the 25-point pre-rack verification gate into `standup.sh` (`--remote`, `--check`, or direct desk `curl ... | sudo bash`). Replaces all earlier bring-up writeups.
 - [design/rubric-actionable.md](design/rubric-actionable.md): the short form of the rubrics. It gives the review
   procedure, what crosses each interface between mesh, collective and data code, and one line for each dimension of
   rubrics M, C and D, with that dimension's line in design/rubrics.md.

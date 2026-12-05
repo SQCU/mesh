@@ -16,8 +16,12 @@ id "$USER_NAME" >/dev/null 2>&1 || USER_NAME=$(dscl . -read /Groups/admin GroupM
 [ "$(fdesetup status)" = "FileVault is Off." ] \
   || echo "warning: FileVault is on, this machine will still demand a keyboard at boot"
 
-printf 'password for %s (not echoed): ' "$USER_NAME"
-stty -echo; IFS= read -r PW; stty echo; printf '\n'
+if [ -n "${MESH_AUTOLOGIN_PW:-}" ]; then
+  PW="$MESH_AUTOLOGIN_PW"
+else
+  printf 'password for %s (not echoed): ' "$USER_NAME" >/dev/tty
+  stty -echo </dev/tty; IFS= read -r PW </dev/tty; stty echo </dev/tty; printf '\n' >/dev/tty
+fi
 
 dscl . -authonly "$USER_NAME" "$PW" >/dev/null 2>&1 || {
   echo "password validation failed for $USER_NAME, nothing written"

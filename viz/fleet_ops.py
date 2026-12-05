@@ -237,8 +237,8 @@ print(json.dumps(out))
 """
 
 RECOVERY_1TR_RUNBOOK = [
-    "# Canonical source: PROVISIONING-MANIFEST.md (Phase 1 + Phase 2)",
-    "# PHASE 1 — 1TR (hold Power button -> Options -> Continue -> Utilities -> Terminal):",
+    "# Canonical source: PROVISIONING-MANIFEST.md (Step 2 + Step 3 + standup.sh)",
+    "# STEP 2 — 1TR (hold Power button -> Options -> Continue -> Utilities -> Terminal):",
     "bputil -k -c -a",
     "csrutil enable --without kext --without fs --without debug",
     "spctl kext-consent disable",
@@ -249,11 +249,11 @@ RECOVERY_1TR_RUNBOOK = [
     "spctl kext-consent status",
     "rdma_ctl status",
     "reboot",
-    "# PHASE 2 — On local desktop (System Settings -> General -> Sharing):",
+    "# STEP 3 — On local desktop (System Settings -> General -> Sharing):",
     "#   1. Remote Login ON -> (i) -> Allow full disk access for remote users ON",
     "#   2. Screen Sharing OFF->ON -> (i) -> Allow access for All users / admin",
-    "# Verify TCC BEFORE unplugging HDMI/keyboard (BOTH keys MUST be <true/>):",
-    "sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Support/tccstate",
+    "# STEP 4 — Run unified standup + 25-point gate:",
+    "curl -fsSL https://raw.githubusercontent.com/SQCU/mesh/main/standup.sh | sudo bash",
 ]
 
 

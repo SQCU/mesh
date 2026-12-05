@@ -151,7 +151,7 @@ The complete verbatim standup sequence and verification gate live in
   `/usr/libexec/sshd-keygen-wrapper`):** `systemsetup -setremotelogin` needs Full Disk
   Access, which cannot be granted headlessly. Use `launchctl bootstrap` for `sshd`
   reachability (needs only root), and toggle "Allow full disk access for remote users"
-  in System Settings while at the desk (Phase 2.1 of `PROVISIONING-MANIFEST.md`).
+  in System Settings while at the desk (Step 3 of `PROVISIONING-MANIFEST.md`).
 - **Local Network privacy on macOS 27+:** `io.mesh.bridge` (`mesh-heartbeat`)
   multicast hellos (`ff02::1`) fail with `EHOSTUNREACH` until approved in System
   Settings → Privacy & Security → Local Network on console/VNC.

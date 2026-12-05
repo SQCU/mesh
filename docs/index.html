@@ -9,7 +9,7 @@
   :root { --bg:#0b0f17; --panel:#111827; --border:#243045; --text:#e5ecf6; --muted:#8b9bb4; --accent:#38bdf8; --warn:#f59e0b; --ok:#22c55e; --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace; --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif; }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--text); font-family:var(--sans); font-size:14px; line-height:1.55; }
-  main { max-width:980px; margin:0 auto; padding:36px 22px 72px; }
+  main { max-width:960px; margin:0 auto; padding:36px 22px 72px; }
   h1 { margin:0 0 8px; font-size:28px; letter-spacing:-0.02em; }
   h2 { margin:28px 0 8px; font-size:17px; border-bottom:1px solid var(--border); padding-bottom:6px; }
   p { margin:0 0 10px; color:#cbd5e1; }
@@ -21,90 +21,50 @@
   li { margin-bottom:5px; }
   .tag { display:inline-block; font-family:var(--mono); font-size:11px; padding:1px 6px; border-radius:4px; margin-left:6px; vertical-align:middle; }
   .t-phys { background:rgba(239,68,68,0.16); color:#fca5a5; border:1px solid rgba(239,68,68,0.4); }
-  .t-ssh { background:rgba(56,189,248,0.14); color:#7dd3fc; border:1px solid rgba(56,189,248,0.35); }
-  .t-m6 { background:rgba(245,158,11,0.16); color:#fcd34d; border:1px solid rgba(245,158,11,0.4); }
-  .t-gate { background:rgba(34,197,94,0.16); color:#86efac; border:1px solid rgba(34,197,94,0.4); }
+  .t-run { background:rgba(34,197,94,0.16); color:#86efac; border:1px solid rgba(34,197,94,0.4); }
 </style>
 </head>
 <body>
 <main>
   <h1>Mesh Node Provisioning &amp; Standup Manifest</h1>
-  <p>Canonical source file in repository root: <code>PROVISIONING-MANIFEST.md</code>. This page mirrors its exact phase order and supersedes the deprecated August 2026 bring-up notes. Do not rack any node until Phase 9 passes with 0 failures.</p>
+  <p>Canonical files in repository root: <code>PROVISIONING-MANIFEST.md</code> and <code>standup.sh</code>. Zero optional steps, zero node types. Do not rack any machine until <code>standup.sh</code> prints <code>RESULT: ALL PASSED — SAFE TO RACK</code>.</p>
 
   <div class="banner">
-    <strong>Why this replaced the earlier bring-up page:</strong> macOS 12.1+/15/26 <code>kickstart</code> binds TCP <code>:5900</code> but <em>cannot</em> grant TCC <code>ScreenCapture</code> or <code>PostEvent</code> to <code>com.apple.screensharing.agent</code>, and 1TR must set <code>bputil -k -c -a</code>, <code>csrutil</code>, <code>spctl kext-consent disable</code>, and <code>rdma_ctl enable</code> together. Always verify with <code>tccstate</code> and the Phase 9 gate before unplugging HDMI/keyboard.
+    <strong>Exactly 4 mandatory steps:</strong> 3 physical Apple vendor gates (Setup Assistant, 1TR RecoveryOS, System Settings TCC) + 1 unified script (<code>standup.sh</code>).
   </div>
 
-  <h2>Phase 0 — Setup Assistant <span class="tag t-phys">PHYSICAL</span></h2>
+  <h2>Step 1 — Setup Assistant <span class="tag t-phys">PHYSICAL</span></h2>
   <ul>
-    <li>Skip Apple Account / iCloud / Find My (Activation Lock = <strong>Disabled</strong>).</li>
+    <li>Skip Apple Account / iCloud / Find My (<strong>Activation Lock = Disabled</strong>).</li>
     <li>Create local admin <code>&lt;ADMIN_USER&gt;</code>. Leave <strong>FileVault = OFF</strong>.</li>
-    <li>Confirm <code>fdesetup status</code> = <code>FileVault is Off.</code></li>
   </ul>
 
-  <h2>Phase 1 — One-Time RecoveryOS (1TR) <span class="tag t-phys">PHYSICAL · HOLD POWER</span></h2>
-  <p>Hold Power → Options → Continue → Utilities → Terminal. Run all four commands and verify before <code>reboot</code>:</p>
+  <h2>Step 2 — One-Time RecoveryOS (1TR) <span class="tag t-phys">PHYSICAL · HOLD POWER</span></h2>
+  <p>Hold Power → Options → Continue → Utilities → Terminal. Run all four commands, verify all four, then reboot:</p>
 <pre>bputil -k -c -a
 csrutil enable --without kext --without fs --without debug
 spctl kext-consent disable
 rdma_ctl enable
 
-# Verify all four BEFORE rebooting:
-bputil -d | grep -E "Security Mode|3rd Party Kexts|Kernel CTRR|smb2|sip2"
+bputil -d | grep -E "Security Mode|3rd Party Kexts|Kernel CTRR|smb0|smb1|smb2|sip2"
 csrutil status
 spctl kext-consent status
 rdma_ctl status
 reboot</pre>
 
-  <h2>Phase 2 — Local Console TCC Grants <span class="tag t-phys">PHYSICAL · SYSTEM SETTINGS</span></h2>
+  <h2>Step 3 — System Settings TCC Grants <span class="tag t-phys">PHYSICAL · LOCAL DESKTOP</span></h2>
   <ol>
     <li><strong>System Settings → General → Sharing → Remote Login</strong> → ON → <code>(i)</code> → <strong>Allow full disk access for remote users = ON</strong>.</li>
     <li><strong>System Settings → General → Sharing → Screen Sharing</strong> → ON (toggle OFF→ON if already ON) → <code>(i)</code> → Allow access for All users / <code>&lt;ADMIN_USER&gt;</code>.</li>
   </ol>
-<pre># Hard gate — BOTH keys MUST print &lt;true/&gt; before proceeding:
-sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Support/tccstate
-sudo sqlite3 '/Library/Application Support/com.apple.TCC/TCC.db' \
-  "SELECT service, client, auth_value FROM access WHERE client IN ('/usr/libexec/sshd-keygen-wrapper', 'com.apple.screensharing.agent');"</pre>
 
-  <h2>Phase 3 — Base Provisioning (bootstrap.sh → install.sh) <span class="tag t-phys">DESK TERMINAL</span></h2>
-<pre>curl -fsSL https://raw.githubusercontent.com/SQCU/mesh/main/bootstrap.sh | sudo bash</pre>
-  <p>Confirm <code>0 reported failures</code> and <code>OK screensharing TCC (screenCapture+postEvent)</code>. Never ignore a red <code>FAIL screensharing TCC blocked</code> line.</p>
-
-  <h2>Phase 4 — Auto-Login (Optional / Session-Bound Workloads) <span class="tag t-phys">DESK TERMINAL</span></h2>
-<pre>sudo /usr/local/src/mesh/current/enable-autologin.sh "&lt;ADMIN_USER&gt;"</pre>
-
-  <h2>Phase 5 — Credentials, Tailnet, &amp; Roster <span class="tag t-ssh">SSH FROM CONTROLLER</span></h2>
-<pre>for f in networks.conf tailscale.key; do
-  ssh "$NODE" "sudo sh -c 'umask 077; cat &gt; /usr/local/mesh/$f'" &lt; "$f"
-done
-ssh "$NODE" 'sudo /usr/local/mesh/bin/mesh-networks.sh &amp;&amp; sudo /usr/local/mesh/bin/mesh-tailscale-init.sh'</pre>
-  <p>Add the node to <code>~/.ssh/config</code>, <code>etc/fleet-ops-roster.json</code>, and <code>etc/mesh-nodes.json</code> (keyed by <code>IOPlatformUUID</code>).</p>
-
-  <h2>Phase 6 — Checkout, Xcode/MetalToolchain, Native Build, &amp; Zero-NumPy Venv <span class="tag t-ssh">SSH</span></h2>
-<pre>ssh "$NODE" 'git clone -b main https://github.com/SQCU/mesh.git ~/mesh'
-ditto -c --keepParent /Applications/Xcode-26.4.1.app - | ssh "$NODE" 'sudo ditto -x - /Applications'
-ssh "$NODE" '
-  DEV=/Applications/Xcode-26.4.1.app/Contents/Developer
-  sudo DEVELOPER_DIR="$DEV" xcodebuild -license accept
-  sudo DEVELOPER_DIR="$DEV" xcodebuild -runFirstLaunch
-  sudo DEVELOPER_DIR="$DEV" xcodebuild -downloadComponent MetalToolchain
-  xcrun --kill-cache &amp;&amp; sudo xcrun --kill-cache
-  make -C ~/mesh/rdma all install &amp;&amp; make -C ~/mesh/rdma graph
-'</pre>
-  <p>Realize <code>~/.venv-mesh-uv</code> + <code>mesh_no_numpy.pth</code> and set TB-IP ports to MTU 9000 per <code>PROVISIONING-MANIFEST.md §Phase 6</code>.</p>
-
-  <h2>Phase 7 — M6 (Mac18,5) TB4 RDMA Kexts <span class="tag t-m6">M6 ONLY</span></h2>
-<pre>ssh m6v3 'tar -C /Library/Extensions -cf - IORDMAFamily.kext AppleThunderboltRDMA.kext RDMAEnabler.kext' \
-  | ssh "$NODE" 'sudo tar -C /Library/Extensions -xf - &amp;&amp; sudo chown -R root:wheel /Library/Extensions/IORDMAFamily.kext /Library/Extensions/AppleThunderboltRDMA.kext /Library/Extensions/RDMAEnabler.kext'
-ssh "$NODE" 'sudo kmutil load -p /Library/Extensions/IORDMAFamily.kext -p /Library/Extensions/AppleThunderboltRDMA.kext -p /Library/Extensions/RDMAEnabler.kext'
-# Reboot after AuxKC build/approval, then confirm 3 kexts in kextstat + 3 devices in ibv_devices.</pre>
-
-  <h2>Phase 8 — Bridge Service &amp; macOS 27+ Local Network Privacy <span class="tag t-ssh">SSH + CONSOLE ON macOS 27+</span></h2>
-<pre>ssh "$NODE" '~/mesh/bin/mesh-user.sh ~/mesh/etc/bridge/&lt;NODE_CONFIG&gt;.toml ~/mesh'</pre>
-  <p>On macOS 27+, approve <strong>System Settings → Privacy &amp; Security → Local Network → mesh-heartbeat = ON</strong> (never <code>launchctl bootout gui/&lt;uid&gt;</code> while the prompt is open), then <code>launchctl kill SIGHUP "user/$(id -u)/io.mesh.bridge"</code>.</p>
-
-  <h2>Phase 9 — Pre-Rack Hard Verification Gate <span class="tag t-gate">REQUIRED BEFORE RACKING</span></h2>
-  <p>Run the complete Python verification script in <code>PROVISIONING-MANIFEST.md §Phase 9</code> (0 failures required) and verify the node reads <code>READY</code> + <code>VNC:OK</code> + <code>sshd:FDA</code> + expected <code>verbs</code> count on <code>http://localhost:8790/</code> (<code>viz/fleet_ops.py</code>).</p>
+  <h2>Step 4 — Unified Standup Script &amp; 25-Point Hard Gate <span class="tag t-run">ONE SCRIPT</span></h2>
+  <p>On the desk Terminal (runs <code>bootstrap.sh</code> → <code>install.sh</code>, auto-login, checkout, build, zero-NumPy venv, MTU 9000, kexts, and 25-point gate):</p>
+<pre>curl -fsSL https://raw.githubusercontent.com/SQCU/mesh/main/standup.sh | sudo bash</pre>
+  <p>From the controller Mac (pushes <code>networks.conf</code>, <code>tailscale.key</code>, Xcode, M6 kexts, runs <code>standup.sh</code> + bridge service, prints UUID/serial/Tailscale IP):</p>
+<pre>./standup.sh --remote &lt;ADMIN_USER&gt;@&lt;NODE_ADDR&gt; --bridge-config ~/mesh/etc/bridge/&lt;NODE_CONFIG&gt;.toml</pre>
+  <p>Reboot once if M6 RDMA kexts were newly loaded; on macOS 27+ click <strong>Allow</strong> for <code>mesh-heartbeat</code> Local Network access on console, then verify exit code <code>0</code>:</p>
+<pre>ssh &lt;NODE&gt; '~/mesh/standup.sh --check'</pre>
 </main>
 </body>
 </html>
