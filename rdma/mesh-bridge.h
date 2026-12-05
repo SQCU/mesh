@@ -137,7 +137,8 @@ struct link {
   uint32_t relay_bulk_dp[MESH_PORTS],relay_bulk_n[MESH_PORTS],relay_bulk_wrs[MESH_PORTS];
   struct red_slot red_ht[RED_HT_SIZE];
   uint32_t red_ht_live,red_ht_tomb;
-  uint32_t direct_nhi,nhi_ctrl,nhi_port;
+  uint32_t direct_nhi,nhi_port;
+  uint64_t nhi_ctrl;
   struct mesh_nhi_chan nhi[MESH_NHI_MAX_LANES];
   uint64_t nhi_tx_wr[MESH_NHI_MAX_LANES][MESH_NHI_WR_RING];
   uint64_t nhi_rx_wr[MESH_NHI_MAX_LANES][MESH_NHI_WR_RING];

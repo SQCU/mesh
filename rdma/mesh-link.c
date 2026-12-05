@@ -1290,6 +1290,7 @@ static void child_trigger(uint64_t which){
 static void *port_progress(void *argument){
   struct link *l=argument;
   pthread_setname_np("mesh.rdma");
+  if(l->direct_nhi)mesh_nhi_promote_pcore();
   /* fault_heard's handler on a stack of its own */
   stack_t alternate={.ss_sp=malloc(SIGSTKSZ),.ss_size=SIGSTKSZ};
   if(alternate.ss_sp)sigaltstack(&alternate,NULL);
@@ -2604,8 +2605,9 @@ static int32_t child_refused(const struct link *l,uint32_t fits){
 static struct child_message device_open(struct link *l){
   struct child_message said={.kind=CHILD_OPENED,.result=child_refused(l,1u<<CHILD_STARTED|1u<<CHILD_DEVICE_OPEN)};
   int refused=0;
-  uint32_t nctrl=0,nport=1u;
-  const int nhi_ok=(mesh_nhi_probe(l->name,(uint64_t)wire.length,&nctrl,&nport)==0);
+  uint64_t nctrl=0;uint32_t nport=1u;
+  struct mesh_nhi_caps ncaps={0};
+  const int nhi_ok=(mesh_nhi_probe(l->name,(uint64_t)wire.length,&nctrl,&nport,&ncaps)==0);
   if(nhi_ok){l->nhi_ctrl=nctrl;l->nhi_port=nport;}
   if(!said.result)said.result=device_up(&l->device,&wire,&refused);
   const int nhi_only=(said.result!=0 && said.result!=ENETDOWN && nhi_ok);
@@ -2635,8 +2637,10 @@ static struct child_message device_open(struct link *l){
     }
     said.lid=l->lid;memcpy(said.gid,l->gid,16);
     said.padding=(uint16_t)(nhi_ok?MESH_HELLO_CAP_DIRECT_NHI:0u);
-    if(nhi_ok)say("link %u (%s): Direct-NHI EL0 capability ready (ctrl=%u port=%u arena=%zu B)\n",
-                  l->index,l->name,l->nhi_ctrl,l->nhi_port,wire.length);
+    if(nhi_ok)say("link %u (%s): Direct-NHI EL0 v%u.%u.%u ready (ctrl=%#llx port=%u arena=%zu B max=%llu MiB)\n",
+                  l->index,l->name,ncaps.ver_major,ncaps.ver_minor,ncaps.ver_patch,
+                  (unsigned long long)l->nhi_ctrl,l->nhi_port,wire.length,
+                  (unsigned long long)(((uint64_t)ncaps.max_extents*ncaps.max_extent_bytes)>>20));
   }
   return said;
 }

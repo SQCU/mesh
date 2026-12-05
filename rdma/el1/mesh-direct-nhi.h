@@ -32,15 +32,31 @@ _Static_assert(sizeof(struct mesh_nhi_desc) == 16, "NHI descriptor must be 16 by
 
 #define MESH_NHI_FLAGS_FC_DEFER   0x1Au
 #define MESH_NHI_FLAGS_NFC_DEFER  0x18u
+#define MESH_NHI_MAX_EXTENTS      32u
 #define MESH_NHI_MAX_PIN_BYTES    (256ULL * 1024ULL * 1024ULL)
 #define MESH_NHI_MAX_LANES        2u
 #define MESH_NHI_BASE_HOP         12u
 
+#define MESH_NHI_FEAT_DIRECT_NHI  (1ULL << 0)
+#define MESH_NHI_FEAT_MULTI_EXT   (1ULL << 1)
+#define MESH_NHI_FEAT_REGID_CTRL  (1ULL << 2)
+#define MESH_NHI_FEAT_EXT_HOPS    (1ULL << 3)
+#define MESH_NHI_FEAT_ARENA_UNPIN (1ULL << 4)
+
+struct mesh_nhi_caps {
+	uint16_t ver_major;
+	uint16_t ver_minor;
+	uint16_t ver_patch;
+	uint32_t max_extents;
+	uint64_t max_extent_bytes;
+	uint64_t features;
+};
+
 struct mesh_nhi_config {
-	uint32_t ctrl_idx;     /* 99 = auto-select active RDMA TB4 cable controller */
+	uint64_t ctrl_idx;     /* 0..3, 99 = auto RDMA peer ctrl, or 64-bit IORegistryEntryID */
 	uint32_t port_num;     /* TB4 cable port (1 on M6 Mini) */
-	uint16_t wire_tx_hop;  /* 8..15 */
-	uint16_t wire_rx_hop;  /* 8..15 */
+	uint16_t wire_tx_hop;  /* 8..63 (v0.7.0) or 8..15 (v0.6.0) */
+	uint16_t wire_rx_hop;  /* 8..63 (v0.7.0) or 8..15 (v0.6.0) */
 	uint32_t ring_size;    /* power-of-2: 32..4096 */
 	uint64_t ring_flags;   /* 0x1A = FC+direct+deferStart; 0x18 = NFC+direct+deferStart */
 	uint64_t path_cfg;     /* 0 = AppleThunderboltRDMA TB4 defaults */
@@ -69,11 +85,19 @@ struct mesh_nhi_chan {
 	uint64_t arena_bytes;
 	uint64_t tx_iova_base;
 	uint64_t rx_iova_base;
+	uint64_t tx_iova[MESH_NHI_MAX_EXTENTS];
+	uint64_t rx_iova[MESH_NHI_MAX_EXTENTS];
+	uint32_t num_extents;
+	uint32_t ext_shift;
+	uint64_t ext_mask;
+	uint64_t extent_bytes;
 };
 
+int mesh_nhi_query_caps(io_connect_t conn, struct mesh_nhi_caps *out_caps);
 int mesh_nhi_probe(const char *ifname, uint64_t arena_bytes,
-                   uint32_t *out_ctrl_idx, uint32_t *out_port_num);
-int mesh_nhi_alloc(struct mesh_nhi_chan *ch, uint32_t ctrl_idx,
+                   uint64_t *out_ctrl_sel, uint32_t *out_port_num,
+                   struct mesh_nhi_caps *out_caps);
+int mesh_nhi_alloc(struct mesh_nhi_chan *ch, uint64_t ctrl_sel,
                    uint32_t ring_size, uint64_t ring_flags);
 int mesh_nhi_path_phase(struct mesh_nhi_chan *ch, uint32_t port_num,
                         uint16_t wire_tx_hop, uint16_t wire_rx_hop,
@@ -83,6 +107,14 @@ int mesh_nhi_open(struct mesh_nhi_chan *ch, const struct mesh_nhi_config *cfg);
 int mesh_nhi_pin_arena(struct mesh_nhi_chan *ch, void *arena_va, uint64_t arena_bytes);
 void mesh_nhi_close(struct mesh_nhi_chan *ch);
 void mesh_nhi_promote_pcore(void);
+
+static inline uint64_t mesh_nhi_tx_iova(const struct mesh_nhi_chan *ch, uint64_t off) {
+	return ch->tx_iova[off >> ch->ext_shift] + (off & ch->ext_mask);
+}
+
+static inline uint64_t mesh_nhi_rx_iova(const struct mesh_nhi_chan *ch, uint64_t off) {
+	return ch->rx_iova[off >> ch->ext_shift] + (off & ch->ext_mask);
+}
 
 static inline double mesh_nhi_ticks_to_us(uint64_t dt) {
 	static mach_timebase_info_data_t tb = {0, 0};
@@ -127,13 +159,13 @@ static inline bool mesh_nhi_wait_tx_space(struct mesh_nhi_chan *ch, uint32_t nee
 static inline void mesh_nhi_post_rx_off(struct mesh_nhi_chan *ch, uint64_t arena_off, uint32_t n_frags) {
 	const uint16_t m = ch->mask;
 	uint16_t p = ch->rx_prod;
-	uint64_t iova = ch->rx_iova_base + arena_off;
+	uint64_t off = arena_off;
 	for (uint32_t f = 0; f < n_frags; f++) {
 		volatile struct mesh_nhi_desc *d = &ch->rx_ring[p];
-		d->iova = iova;
+		d->iova = mesh_nhi_rx_iova(ch, off);
 		d->ctrl = MESH_NHI_CTRL_RS;
 		d->err = 0u;
-		iova += 4096ULL;
+		off += 4096ULL;
 		p = (uint16_t)((p + 1u) & m);
 	}
 	ch->rx_prod = p;
@@ -148,19 +180,19 @@ static inline void mesh_nhi_ring_rx(struct mesh_nhi_chan *ch) {
 static inline void mesh_nhi_post_tx_off(struct mesh_nhi_chan *ch, uint64_t arena_off, uint32_t len) {
 	const uint16_t m = ch->mask;
 	uint16_t p = ch->tx_prod;
-	uint64_t iova = ch->tx_iova_base + arena_off;
+	uint64_t off = arena_off;
 	uint32_t rem = len;
 	while (rem > 4096u) {
 		volatile struct mesh_nhi_desc *d = &ch->tx_ring[p];
-		d->iova = iova;
+		d->iova = mesh_nhi_tx_iova(ch, off);
 		d->ctrl = MESH_NHI_CTRL_RS | MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF2;
 		d->err = 0u;
-		iova += 4096ULL;
+		off += 4096ULL;
 		rem -= 4096u;
 		p = (uint16_t)((p + 1u) & m);
 	}
 	volatile struct mesh_nhi_desc *d = &ch->tx_ring[p];
-	d->iova = iova;
+	d->iova = mesh_nhi_tx_iova(ch, off);
 	d->ctrl = MESH_NHI_CTRL_RS | MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF3 | (rem & 0xFFFu);
 	d->err = 0u;
 	ch->tx_prod = (uint16_t)((p + 1u) & m);

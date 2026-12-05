@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -34,6 +35,9 @@ enum MeshUKSelector : uint32_t {
 	kMeshUKSelWirePoll = 13,
 	kMeshUKSelArenaPin = 14,
 	kMeshUKSelRingStart = 15,
+	kMeshUKSelArenaPinExtent = 16,
+	kMeshUKSelCaps = 17,
+	kMeshUKSelArenaUnpin = 18,
 };
 
 struct nhi_desc {
@@ -677,6 +681,62 @@ static int run_direct_sigkill_stress(int cycles) {
 	IOServiceClose(conn);
 	printf("[Stage 4 Direct-NHI SIGKILL Stress] %d/%d cycles PASSED (post-stress pinned_bytes=%llu)\n",
 	       cycles, cycles, out[3]);
+	return (out[3] == 0) ? 0 : 1;
+}
+
+static int run_direct_sigkill_2g_stress(int cycles) {
+	const uint64_t arena_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+	uint64_t ctrl_sel = 0;
+	uint32_t port_num = 1u;
+	struct mesh_nhi_caps caps = {};
+	int prc = mesh_nhi_probe("en2", arena_bytes, &ctrl_sel, &port_num, &caps);
+	if (prc != 0) {
+		fprintf(stderr, "[Direct-NHI 2G SIGKILL] mesh_nhi_probe(en2, 2GiB) failed rc=%d\n", prc);
+		return 1;
+	}
+	printf("[Direct-NHI 2G SIGKILL] v%u.%u.%u ctrl=0x%llx port=%u max=%ux%lluMiB feat=0x%llx; running %d cycles...\n",
+	       caps.ver_major, caps.ver_minor, caps.ver_patch, (unsigned long long)ctrl_sel, port_num,
+	       caps.max_extents, (unsigned long long)(caps.max_extent_bytes >> 20), (unsigned long long)caps.features,
+	       cycles);
+	for (int c = 0; c < cycles; c++) {
+		pid_t pid = fork();
+		if (pid == 0) {
+			void *buf = mmap(nullptr, (size_t)arena_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+			if (buf == MAP_FAILED) _exit(2);
+			// Touch first & last page of each 256 MiB slice so pages are backed before DART pinning.
+			for (uint64_t off = 0; off < arena_bytes; off += (256ULL << 20)) {
+				((volatile uint8_t *)buf)[off] = (uint8_t)(c & 0xFF);
+				((volatile uint8_t *)buf)[off + (256ULL << 20) - 4096ULL] = (uint8_t)(c & 0xFF);
+			}
+			struct mesh_nhi_chan ch;
+			if (mesh_nhi_alloc(&ch, ctrl_sel, 256u, MESH_NHI_FLAGS_FC_DEFER) != 0) _exit(3);
+			if (mesh_nhi_start_map(&ch) != 0) _exit(4);
+			if (mesh_nhi_pin_arena(&ch, buf, arena_bytes) != 0) _exit(5);
+			if (c == 0) {
+				printf("[Direct-NHI 2G SIGKILL] cycle 0 pinned: num_extents=%u extent=%lluMiB shift=%u tx0=0x%llx tx_last=0x%llx\n",
+				       ch.num_extents, (unsigned long long)(ch.extent_bytes >> 20), ch.ext_shift,
+				       (unsigned long long)ch.tx_iova[0], (unsigned long long)ch.tx_iova[ch.num_extents - 1u]);
+				fflush(stdout);
+			}
+			kill(getpid(), SIGKILL);
+			_exit(0);
+		}
+		int status = 0;
+		waitpid(pid, &status, 0);
+		if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+			fprintf(stderr, "Direct-NHI 2G SIGKILL cycle %d unexpected status=0x%x (exit=%d)\n",
+			        c, status, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+			return 1;
+		}
+	}
+	io_connect_t conn = open_mesh_uk();
+	if (!conn) return 1;
+	uint64_t out[4] = {0};
+	uint32_t cnt = 4;
+	IOConnectCallScalarMethod(conn, kMeshUKSelStatus, nullptr, 0, out, &cnt);
+	IOServiceClose(conn);
+	printf("[Direct-NHI 2G SIGKILL] %d/%d cycles PASSED (post-stress pinned_bytes=%llu)\n",
+	       cycles, cycles, (unsigned long long)out[3]);
 	return (out[3] == 0) ? 0 : 1;
 }
 
@@ -1696,6 +1756,27 @@ int main(int argc, char **argv) {
 		if (strcmp(mode, "direct-sigkill") == 0) {
 			int cycles = (argc >= 3) ? atoi(argv[2]) : 100;
 			return run_direct_sigkill_stress(cycles);
+		}
+		if (strcmp(mode, "direct-sigkill-2g") == 0) {
+			int cycles = (argc >= 3) ? atoi(argv[2]) : 20;
+			return run_direct_sigkill_2g_stress(cycles);
+		}
+		if (strcmp(mode, "caps") == 0) {
+			io_connect_t c = open_mesh_uk();
+			if (!c) return 1;
+			struct mesh_nhi_caps caps = {};
+			mesh_nhi_query_caps(c, &caps);
+			uint64_t st[4] = {0};
+			uint32_t sc = 4;
+			IOConnectCallScalarMethod(c, kMeshUKSelStatus, nullptr, 0, st, &sc);
+			IOServiceClose(c);
+			printf("[MeshUKProbe CAPS] v%u.%u.%u max_extents=%u max_extent=%lluMiB total_max=%lluGiB features=0x%llx state=%llu allowed=%llu pinned=%llu\n",
+			       caps.ver_major, caps.ver_minor, caps.ver_patch, caps.max_extents,
+			       (unsigned long long)(caps.max_extent_bytes >> 20),
+			       (unsigned long long)(((uint64_t)caps.max_extents * caps.max_extent_bytes) >> 30),
+			       (unsigned long long)caps.features, (unsigned long long)st[0], (unsigned long long)st[1],
+			       (unsigned long long)st[3]);
+			return 0;
 		}
 		if (strcmp(mode, "direct-fast-ping") == 0 || strcmp(mode, "direct-fast-pong") == 0) {
 			uint32_t ctrl = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 99u;

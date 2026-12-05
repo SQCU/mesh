@@ -10,24 +10,53 @@
 #include <unistd.h>
 
 enum {
-	kNHISelStatus    = 0,
-	kNHISelQuiesce   = 2,
-	kNHISelRingAlloc = 7,
-	kNHISelPathOpen  = 9,
-	kNHISelArenaPin  = 14,
-	kNHISelRingStart = 15,
+	kNHISelStatus         = 0,
+	kNHISelQuiesce        = 2,
+	kNHISelRingAlloc      = 7,
+	kNHISelPathOpen       = 9,
+	kNHISelArenaPin       = 14,
+	kNHISelRingStart      = 15,
+	kNHISelArenaPinExtent = 16,
+	kNHISelCaps           = 17,
+	kNHISelArenaUnpin     = 18,
 };
+
+int mesh_nhi_query_caps(io_connect_t conn, struct mesh_nhi_caps *out_caps) {
+	if (!conn || !out_caps) return -1;
+	memset(out_caps, 0, sizeof(*out_caps));
+	uint64_t cout[4] = { 0 };
+	uint32_t ccnt = 4;
+	kern_return_t kr = IOConnectCallScalarMethod(conn, kNHISelCaps, NULL, 0, cout, &ccnt);
+	if (kr == KERN_SUCCESS && ccnt == 4) {
+		out_caps->ver_major = (uint16_t)((cout[0] >> 32) & 0xFFFFu);
+		out_caps->ver_minor = (uint16_t)((cout[0] >> 16) & 0xFFFFu);
+		out_caps->ver_patch = (uint16_t)(cout[0] & 0xFFFFu);
+		out_caps->max_extents = (uint32_t)(cout[1] > MESH_NHI_MAX_EXTENTS ? MESH_NHI_MAX_EXTENTS : cout[1]);
+		out_caps->max_extent_bytes = cout[2];
+		out_caps->features = cout[3];
+		return 0;
+	}
+	/* Fallback for MeshUKProbe v0.6.0 (single 256 MiB extent, index-based ctrl). */
+	out_caps->ver_major = 0;
+	out_caps->ver_minor = 6;
+	out_caps->ver_patch = 0;
+	out_caps->max_extents = 1u;
+	out_caps->max_extent_bytes = MESH_NHI_MAX_PIN_BYTES;
+	out_caps->features = MESH_NHI_FEAT_DIRECT_NHI;
+	return 0;
+}
 
 void mesh_nhi_promote_pcore(void) {
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 	thread_precedence_policy_data_t prec = { 63 };
-	thread_policy_set(mach_thread_self(), THREAD_PRECEDENCE_POLICY,
+	thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_PRECEDENCE_POLICY,
 	                  (thread_policy_t)&prec, THREAD_PRECEDENCE_POLICY_COUNT);
 }
 
 int mesh_nhi_probe(const char *ifname, uint64_t arena_bytes,
-                   uint32_t *out_ctrl_idx, uint32_t *out_port_num) {
-	if (!ifname || !ifname[0] || arena_bytes == 0 || arena_bytes > MESH_NHI_MAX_PIN_BYTES) {
+                   uint64_t *out_ctrl_sel, uint32_t *out_port_num,
+                   struct mesh_nhi_caps *out_caps) {
+	if (!ifname || !ifname[0] || arena_bytes == 0) {
 		return -1;
 	}
 	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("MeshUKProbe"));
@@ -39,8 +68,18 @@ int mesh_nhi_probe(const char *ifname, uint64_t arena_bytes,
 	uint64_t st[4] = { 0 };
 	uint32_t sc = 4;
 	kr = IOConnectCallScalarMethod(conn, kNHISelStatus, NULL, 0, st, &sc);
+	struct mesh_nhi_caps caps;
+	if (kr == KERN_SUCCESS) {
+		mesh_nhi_query_caps(conn, &caps);
+	}
 	IOServiceClose(conn);
 	if (kr != KERN_SUCCESS || st[1] != 1ULL) return -4;
+
+	if (caps.max_extents == 0 || caps.max_extent_bytes == 0 ||
+	    (caps.max_extent_bytes <= UINT64_MAX / caps.max_extents &&
+	     arena_bytes > (uint64_t)caps.max_extents * caps.max_extent_bytes)) {
+		return -7;
+	}
 
 	char rdma_name[64];
 	snprintf(rdma_name, sizeof(rdma_name), "rdma_%s", ifname);
@@ -51,6 +90,7 @@ int mesh_nhi_probe(const char *ifname, uint64_t arena_bytes,
 
 	uint32_t idx = 0;
 	int found = 0;
+	uint64_t ctrl_sel = 0;
 	uint32_t port_num = 1u;
 	io_object_t ctrl;
 	while ((ctrl = IOIteratorNext(it)) != IO_OBJECT_NULL) {
@@ -108,6 +148,13 @@ int mesh_nhi_probe(const char *ifname, uint64_t arena_bytes,
 			IOObjectRelease(sub);
 			if (matched_if) {
 				found = 1;
+				ctrl_sel = (uint64_t)idx;
+				if (caps.features & MESH_NHI_FEAT_REGID_CTRL) {
+					uint64_t reg_id = 0;
+					if (IORegistryEntryGetRegistryEntryID(ctrl, &reg_id) == KERN_SUCCESS && reg_id >= 0x100000000ULL) {
+						ctrl_sel = reg_id;
+					}
+				}
 				if (peer_port >= 1u && peer_port <= 16u) port_num = peer_port;
 				IOObjectRelease(ctrl);
 				break;
@@ -118,12 +165,13 @@ int mesh_nhi_probe(const char *ifname, uint64_t arena_bytes,
 	}
 	IOObjectRelease(it);
 	if (!found) return -6;
-	if (out_ctrl_idx) *out_ctrl_idx = idx;
+	if (out_ctrl_sel) *out_ctrl_sel = ctrl_sel;
 	if (out_port_num) *out_port_num = port_num;
+	if (out_caps) *out_caps = caps;
 	return 0;
 }
 
-int mesh_nhi_alloc(struct mesh_nhi_chan *ch, uint32_t ctrl_idx,
+int mesh_nhi_alloc(struct mesh_nhi_chan *ch, uint64_t ctrl_sel,
                    uint32_t ring_size, uint64_t ring_flags) {
 	if (!ch) return -1;
 	memset(ch, 0, sizeof(*ch));
@@ -139,7 +187,7 @@ int mesh_nhi_alloc(struct mesh_nhi_chan *ch, uint32_t ctrl_idx,
 		return -4;
 	}
 	const uint64_t rflags = ring_flags ? ring_flags : MESH_NHI_FLAGS_FC_DEFER;
-	uint64_t rin[4] = { ctrl_idx, ring_size, rflags, 4096ULL };
+	uint64_t rin[4] = { ctrl_sel, ring_size, rflags, 4096ULL };
 	uint64_t rout[4] = { 0 };
 	uint32_t rcnt = 4;
 	kr = IOConnectCallScalarMethod(ch->conn, kNHISelRingAlloc, rin, 4, rout, &rcnt);
@@ -214,6 +262,70 @@ int mesh_nhi_open(struct mesh_nhi_chan *ch, const struct mesh_nhi_config *cfg) {
 
 int mesh_nhi_pin_arena(struct mesh_nhi_chan *ch, void *arena_va, uint64_t arena_bytes) {
 	if (!ch || !ch->conn || !arena_va || arena_bytes == 0) return -1;
+	struct mesh_nhi_caps caps;
+	mesh_nhi_query_caps(ch->conn, &caps);
+
+	if (caps.features & MESH_NHI_FEAT_MULTI_EXT) {
+		uint64_t ext_sz = 1ULL << 30;
+		const uint64_t min_ext = (caps.max_extent_bytes < (64ULL << 20)) ? (16ULL << 10) : (64ULL << 20);
+		while (ext_sz > caps.max_extent_bytes && ext_sz > min_ext) {
+			ext_sz >>= 1;
+		}
+		const uint32_t max_slots = (caps.max_extents < MESH_NHI_MAX_EXTENTS) ? caps.max_extents : MESH_NHI_MAX_EXTENTS;
+		while (ext_sz >= min_ext) {
+			const uint64_t n_ext = 1ULL + (arena_bytes - 1ULL) / ext_sz;
+			if (n_ext == 0 || n_ext > max_slots) {
+				fprintf(stderr, "mesh_nhi_pin_arena(%llu B) exceeds %u x %llu B extent cap\n",
+				        arena_bytes, max_slots, ext_sz);
+				return -2;
+			}
+			uint64_t tx_iova[MESH_NHI_MAX_EXTENTS] = { 0 };
+			uint64_t rx_iova[MESH_NHI_MAX_EXTENTS] = { 0 };
+			kern_return_t kr = KERN_SUCCESS;
+			for (uint32_t s = 0; s < (uint32_t)n_ext; s++) {
+				const uint64_t off = (uint64_t)s * ext_sz;
+				const uint64_t chunk = (arena_bytes - off > ext_sz) ? ext_sz : (arena_bytes - off);
+				uint64_t ein[3] = { (uint64_t)s, (uint64_t)(uintptr_t)arena_va + off, chunk };
+				uint64_t eout[4] = { 0 };
+				uint32_t ecnt = 4;
+				kr = IOConnectCallScalarMethod(ch->conn, kNHISelArenaPinExtent, ein, 3, eout, &ecnt);
+				if (kr != KERN_SUCCESS) break;
+				tx_iova[s] = eout[0];
+				rx_iova[s] = eout[1];
+			}
+			if (kr == KERN_SUCCESS) {
+				ch->arena_cpu = arena_va;
+				ch->arena_bytes = arena_bytes;
+				ch->num_extents = (uint32_t)n_ext;
+				ch->extent_bytes = ext_sz;
+				ch->ext_shift = (uint32_t)__builtin_ctzll(ext_sz);
+				ch->ext_mask = ext_sz - 1ULL;
+				memcpy(ch->tx_iova, tx_iova, sizeof(tx_iova));
+				memcpy(ch->rx_iova, rx_iova, sizeof(rx_iova));
+				ch->tx_iova_base = tx_iova[0];
+				ch->rx_iova_base = rx_iova[0];
+				return 0;
+			}
+			uint64_t uout = 0;
+			uint32_t ucnt = 1;
+			IOConnectCallScalarMethod(ch->conn, kNHISelArenaUnpin, NULL, 0, &uout, &ucnt);
+			ch->arena_cpu = NULL;
+			ch->arena_bytes = 0;
+			ch->num_extents = 0;
+			ch->tx_iova_base = 0;
+			ch->rx_iova_base = 0;
+			memset(ch->tx_iova, 0, sizeof(ch->tx_iova));
+			memset(ch->rx_iova, 0, sizeof(ch->rx_iova));
+			if (kr == kIOReturnNotAligned && ext_sz > min_ext) {
+				ext_sz >>= 1;
+				continue;
+			}
+			fprintf(stderr, "mesh_nhi_pin_arena(%llu B, ext=%llu B) failed: 0x%x\n", arena_bytes, ext_sz, kr);
+			return -2;
+		}
+		return -2;
+	}
+
 	uint64_t ain[2] = { (uint64_t)(uintptr_t)arena_va, arena_bytes };
 	uint64_t aout[4] = { 0 };
 	uint32_t acnt = 4;
@@ -224,6 +336,12 @@ int mesh_nhi_pin_arena(struct mesh_nhi_chan *ch, void *arena_va, uint64_t arena_
 	}
 	ch->arena_cpu = arena_va;
 	ch->arena_bytes = aout[3];
+	ch->num_extents = 1u;
+	ch->extent_bytes = 1ULL << 30;
+	ch->ext_shift = 30u;
+	ch->ext_mask = (1ULL << 30) - 1ULL;
+	ch->tx_iova[0] = aout[0];
+	ch->rx_iova[0] = aout[1];
 	ch->tx_iova_base = aout[0];
 	ch->rx_iova_base = aout[1];
 	return 0;
