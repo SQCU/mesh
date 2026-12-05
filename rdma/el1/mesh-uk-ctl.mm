@@ -24,6 +24,11 @@ enum MeshUKSelector : uint32_t {
 	kMeshUKSelArmLoopback = 6,
 	kMeshUKSelRingAlloc = 7,
 	kMeshUKSelRingFree = 8,
+	kMeshUKSelPathOpen = 9,
+	kMeshUKSelWirePrep = 10,
+	kMeshUKSelWirePostRx = 11,
+	kMeshUKSelWireSendTx = 12,
+	kMeshUKSelWirePoll = 13,
 };
 
 static double mach_ticks_to_us(uint64_t dt) {
@@ -234,12 +239,267 @@ static int run_sigkill_stress(int cycles) {
 	return (out[3] == 0) ? 0 : 1;
 }
 
+static int run_stage3_wire(bool is_ping, bool gpu_mode, uint32_t ctrl_idx, uint32_t port_num,
+                           uint32_t wire_tx_hop, uint32_t wire_rx_hop, uint32_t pkt_bytes, int iters) {
+	io_connect_t conn = open_mesh_uk();
+	if (!conn) return 1;
+
+	uint64_t rin[2] = {ctrl_idx, 32ULL};
+	uint64_t rout[4] = {0};
+	uint32_t rcnt = 4;
+	kern_return_t kr = IOConnectCallScalarMethod(conn, kMeshUKSelRingAlloc, rin, 2, rout, &rcnt);
+	if (kr != KERN_SUCCESS) {
+		fprintf(stderr, "Stage3 RING_ALLOC failed: 0x%x\n", kr);
+		IOServiceClose(conn);
+		return 1;
+	}
+	printf("[Stage 3] RING_ALLOC ctrl=%u tx_hop=%llu rx_hop=%llu tx_desc=%llu B rx_desc=%llu B mapper=0x%llx\n",
+	       ctrl_idx, rout[0] >> 16, rout[0] & 0xFFFFu, rout[1], rout[2], rout[3]);
+
+	uint64_t pin_args[3] = {port_num, wire_tx_hop, wire_rx_hop};
+	uint64_t pout[4] = {0};
+	uint32_t pcnt = 4;
+	kr = IOConnectCallScalarMethod(conn, kMeshUKSelPathOpen, pin_args, 3, pout, &pcnt);
+	printf("[Stage 3] PATH_OPEN port=%u wire_tx=%u wire_rx=%u -> kr=0x%x alloc_tx_dst=%llu alloc_rx_src=%llu tx_st=0x%llx rx_st=0x%llx\n",
+	       port_num, wire_tx_hop, wire_rx_hop, kr, pout[0], pout[1], pout[2], pout[3]);
+	fflush(stdout);
+	if (kr != KERN_SUCCESS) {
+		IOServiceClose(conn);
+		return 1;
+	}
+
+	id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+	id<MTLCommandQueue> cq = [dev newCommandQueue];
+	const uint64_t buf_bytes = 64ULL * 1024ULL;
+	id<MTLBuffer> txBuf = [dev newBufferWithLength:buf_bytes options:MTLResourceStorageModeShared];
+	id<MTLBuffer> rxBuf = [dev newBufferWithLength:buf_bytes options:MTLResourceStorageModeShared];
+	memset(txBuf.contents, 0, buf_bytes);
+	memset(rxBuf.contents, 0, buf_bytes);
+
+	uint64_t win[3] = {(uint64_t)(uintptr_t)txBuf.contents, (uint64_t)(uintptr_t)rxBuf.contents, buf_bytes};
+	uint64_t wout[2] = {0};
+	uint32_t wcnt = 2;
+	kr = IOConnectCallScalarMethod(conn, kMeshUKSelWirePrep, win, 3, wout, &wcnt);
+	if (kr != KERN_SUCCESS) {
+		fprintf(stderr, "Stage3 WIRE_PREP failed: 0x%x\n", kr);
+		IOServiceClose(conn);
+		return 1;
+	}
+
+	id<MTLSharedEvent> txEv = nil;
+	id<MTLSharedEvent> rxEv = nil;
+	if (gpu_mode) {
+		txEv = [dev newSharedEvent];
+		rxEv = [dev newSharedEvent];
+		uint64_t ein[2] = {(uint64_t)shared_event_port(txEv), (uint64_t)shared_event_port(rxEv)};
+		uint64_t eout[2] = {0};
+		uint32_t ecnt = 2;
+		kr = IOConnectCallScalarMethod(conn, kMeshUKSelAttachEvents, ein, 2, eout, &ecnt);
+		if (kr != KERN_SUCCESS) {
+			fprintf(stderr, "Stage3 ATTACH_EVENTS failed: 0x%x\n", kr);
+			IOServiceClose(conn);
+			return 1;
+		}
+	}
+
+	auto post_rx = [&](uint64_t sig_val) -> kern_return_t {
+		uint64_t rxin[3] = {0ULL, pkt_bytes, sig_val};
+		uint64_t rxout[4] = {0};
+		uint32_t rxcnt = 4;
+		return IOConnectCallScalarMethod(conn, kMeshUKSelWirePostRx, rxin, 3, rxout, &rxcnt);
+	};
+	auto poll_wire = [&](uint64_t out4[4]) -> kern_return_t {
+		uint32_t c = 4;
+		return IOConnectCallScalarMethod(conn, kMeshUKSelWirePoll, nullptr, 0, out4, &c);
+	};
+	auto wait_rx_count = [&](uint64_t target_rx, double timeout_s) -> bool {
+		uint64_t t0 = mach_absolute_time();
+		uint64_t st[4] = {0};
+		while (true) {
+			poll_wire(st);
+			if (st[1] >= target_rx) return true;
+			if (mach_ticks_to_us(mach_absolute_time() - t0) > timeout_s * 1e6) return false;
+		}
+	};
+
+	uint32_t *txW = (uint32_t *)txBuf.contents;
+	uint32_t *rxW = (uint32_t *)rxBuf.contents;
+	const uint32_t nWords = pkt_bytes / 4u;
+	int bad = 0;
+
+	if (!gpu_mode) {
+		if (!is_ping) {
+			printf("[Stage 3 PONG] ready (bytes=%u iters=%d)\n", pkt_bytes, iters);
+			fflush(stdout);
+			for (int i = 0; i < iters; i++) {
+				kr = post_rx(0);
+				if (kr != KERN_SUCCESS) {
+					fprintf(stderr, "PONG post_rx iter=%d failed: 0x%x\n", i, kr);
+					bad++;
+					break;
+				}
+				if (!wait_rx_count((uint64_t)(i + 1), 10.0)) {
+					fprintf(stderr, "PONG timeout waiting rx iter=%d\n", i);
+					bad++;
+					break;
+				}
+				memcpy(txW, rxW, pkt_bytes);
+				txW[0] ^= 0x5A5A0000u;
+				uint64_t txin[3] = {0ULL, pkt_bytes, 1ULL};
+				uint64_t txout[4] = {0};
+				uint32_t txcnt = 4;
+				kr = IOConnectCallScalarMethod(conn, kMeshUKSelWireSendTx, txin, 3, txout, &txcnt);
+				if (kr != KERN_SUCCESS) {
+					fprintf(stderr, "PONG send_tx iter=%d failed: 0x%x\n", i, kr);
+					bad++;
+					break;
+				}
+			}
+			printf("[Stage 3 PONG] done iters=%d bad=%d\n", iters, bad);
+		} else {
+			double sum_us = 0.0, min_us = 1e9, max_us = 0.0;
+			int warmup = (iters > 10) ? 5 : 0;
+			int measured = 0;
+			for (int i = 0; i < iters; i++) {
+				for (uint32_t w = 0; w < nWords; w++) {
+					txW[w] = 0xA5000000u ^ ((uint32_t)i << 12) ^ w;
+				}
+				rxW[0] = 0;
+				kr = post_rx(0);
+				if (kr != KERN_SUCCESS) {
+					fprintf(stderr, "PING post_rx iter=%d failed: 0x%x\n", i, kr);
+					bad++;
+					break;
+				}
+				uint64_t t0 = mach_absolute_time();
+				uint64_t txin[3] = {0ULL, pkt_bytes, 0ULL};
+				uint64_t txout[4] = {0};
+				uint32_t txcnt = 4;
+				kr = IOConnectCallScalarMethod(conn, kMeshUKSelWireSendTx, txin, 3, txout, &txcnt);
+				if (kr != KERN_SUCCESS) {
+					fprintf(stderr, "PING send_tx iter=%d failed: 0x%x\n", i, kr);
+					bad++;
+					break;
+				}
+				if (!wait_rx_count((uint64_t)(i + 1), 5.0)) {
+					fprintf(stderr, "PING timeout waiting rx iter=%d\n", i);
+					bad++;
+					break;
+				}
+				double us = mach_ticks_to_us(mach_absolute_time() - t0);
+				uint32_t exp0 = (0xA5000000u ^ ((uint32_t)i << 12)) ^ 0x5A5A0000u;
+				uint32_t expLast = 0xA5000000u ^ ((uint32_t)i << 12) ^ (nWords - 1u);
+				if (rxW[0] != exp0 || rxW[nWords - 1u] != expLast) {
+					fprintf(stderr, "PING mismatch iter=%d got0=0x%x exp0=0x%x gotLast=0x%x expLast=0x%x\n",
+					        i, rxW[0], exp0, rxW[nWords - 1u], expLast);
+					bad++;
+					break;
+				}
+				if (i >= warmup) {
+					sum_us += us;
+					if (us < min_us) min_us = us;
+					if (us > max_us) max_us = us;
+					measured++;
+				}
+			}
+			double mean_us = measured > 0 ? sum_us / measured : 0.0;
+			double gbps = mean_us > 0.0 ? ((double)pkt_bytes * 2.0 * 8.0) / (mean_us * 1000.0) : 0.0;
+			printf("[Stage 3 EL1 Wire PING] bytes=%u iters=%d bad=%d rtt_mean=%.2f us rtt_min=%.2f us rtt_max=%.2f us bw=%.2f Gb/s\n",
+			       pkt_bytes, measured, bad, mean_us, min_us, max_us, gbps);
+		}
+	} else {
+		// GPU-driven doorbell mode: GPU signal -> EL1 TX submit -> TB4 Wire -> Remote EL1 RX -> Remote GPU wakeup!
+		if (!is_ping) {
+			printf("[Stage 3 GPU-PONG] ready (bytes=%u iters=%d)\n", pkt_bytes, iters);
+			fflush(stdout);
+			for (int i = 1; i <= iters; i++) {
+				txW[0] = 0xB6000000u ^ (uint32_t)i;
+				txW[nWords - 1u] = 0xC7000000u ^ (uint32_t)i;
+				kr = post_rx((uint64_t)i);
+				uint64_t dbin[3] = {(uint64_t)i, pkt_bytes, 2ULL};
+				uint64_t dbout[4] = {0};
+				uint32_t dbcnt = 4;
+				kr |= IOConnectCallScalarMethod(conn, kMeshUKSelWireSendTx, dbin, 3, dbout, &dbcnt);
+				if (kr != KERN_SUCCESS) {
+					fprintf(stderr, "GPU-PONG arm iter=%d failed: 0x%x\n", i, kr);
+					bad++;
+					break;
+				}
+				id<MTLCommandBuffer> cb = [cq commandBuffer];
+				[cb encodeWaitForEvent:rxEv value:(uint64_t)i];
+				[cb encodeSignalEvent:txEv value:(uint64_t)i];
+				[cb commit];
+				[cb waitUntilCompleted];
+			}
+			printf("[Stage 3 GPU-PONG] done iters=%d bad=%d\n", iters, bad);
+		} else {
+			double sum_us = 0.0, min_us = 1e9, max_us = 0.0;
+			int warmup = (iters > 10) ? 5 : 0;
+			int measured = 0;
+			for (int i = 1; i <= iters; i++) {
+				txW[0] = 0xA5000000u ^ (uint32_t)i;
+				rxW[0] = 0;
+				kr = post_rx((uint64_t)i);
+				uint64_t dbin[3] = {(uint64_t)i, pkt_bytes, 2ULL};
+				uint64_t dbout[4] = {0};
+				uint32_t dbcnt = 4;
+				kr |= IOConnectCallScalarMethod(conn, kMeshUKSelWireSendTx, dbin, 3, dbout, &dbcnt);
+				if (kr != KERN_SUCCESS) {
+					fprintf(stderr, "GPU-PING arm iter=%d failed: 0x%x\n", i, kr);
+					bad++;
+					break;
+				}
+				id<MTLCommandBuffer> cb = [cq commandBuffer];
+				[cb encodeSignalEvent:txEv value:(uint64_t)i];
+				[cb encodeWaitForEvent:rxEv value:(uint64_t)i];
+				uint64_t t0 = mach_absolute_time();
+				[cb commit];
+				[cb waitUntilCompleted];
+				double us = mach_ticks_to_us(mach_absolute_time() - t0);
+				if (rxW[0] != (0xB6000000u ^ (uint32_t)i)) {
+					fprintf(stderr, "GPU-PING mismatch iter=%d got=0x%x exp=0x%x\n",
+					        i, rxW[0], 0xB6000000u ^ (uint32_t)i);
+					bad++;
+					break;
+				}
+				if (i > warmup) {
+					sum_us += us;
+					if (us < min_us) min_us = us;
+					if (us > max_us) max_us = us;
+					measured++;
+				}
+			}
+			double mean_us = measured > 0 ? sum_us / measured : 0.0;
+			printf("[Stage 3 GPU-to-GPU EL1 Doorbell RTT] bytes=%u iters=%d bad=%d rtt_mean=%.2f us rtt_min=%.2f us rtt_max=%.2f us\n",
+			       pkt_bytes, measured, bad, mean_us, min_us, max_us);
+		}
+	}
+
+	uint64_t qout = 0;
+	uint32_t qcnt = 1;
+	IOConnectCallScalarMethod(conn, kMeshUKSelQuiesce, nullptr, 0, &qout, &qcnt);
+	IOServiceClose(conn);
+	return bad == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		const char *mode = (argc >= 2) ? argv[1] : "all";
 		if (strcmp(mode, "sigkill") == 0) {
 			int cycles = (argc >= 3) ? atoi(argv[2]) : 100;
 			return run_sigkill_stress(cycles);
+		}
+		if (strcmp(mode, "wire-ping") == 0 || strcmp(mode, "wire-pong") == 0 ||
+		    strcmp(mode, "gpu-ping") == 0 || strcmp(mode, "gpu-pong") == 0) {
+			uint32_t ctrl = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 0u;
+			uint32_t port = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 1u;
+			uint32_t tx_hop = (argc >= 5) ? (uint32_t)atoi(argv[4]) : 12u;
+			uint32_t rx_hop = (argc >= 6) ? (uint32_t)atoi(argv[5]) : 13u;
+			uint32_t bytes = (argc >= 7) ? (uint32_t)atoi(argv[6]) : 4096u;
+			int iters = (argc >= 8) ? atoi(argv[7]) : 50;
+			bool is_ping = (strcmp(mode, "wire-ping") == 0 || strcmp(mode, "gpu-ping") == 0);
+			bool gpu_mode = (strcmp(mode, "gpu-ping") == 0 || strcmp(mode, "gpu-pong") == 0);
+			return run_stage3_wire(is_ping, gpu_mode, ctrl, port, tx_hop, rx_hop, bytes, iters);
 		}
 		io_connect_t conn = open_mesh_uk();
 		if (!conn) return 1;
