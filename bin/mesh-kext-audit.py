@@ -188,12 +188,21 @@ def audit_source(path: Path, *, allow_el0_mmio: bool = False) -> list[str]:
                 f"K6[{path.name}]: missing OS build allowlist check (osversion / checkAllowedOSBuild) in IOService"
             )
 
-    # K7: Any IOUserClient subclass MUST override clientDied() for SIGKILL-safe teardown.
+    # K7: Any IOUserClient subclass MUST override clientDied() for SIGKILL-safe teardown,
+    # and if it registers async IOSurfaceSharedEvent callbacks it MUST free locks in free(), not stop().
     if re.search(r"public\s+IOUserClient\b", src):
         if not re.search(r"\bclientDied\s*\(", src):
             viols.append(
                 f"K7[{path.name}]: IOUserClient subclass missing clientDied() override for SIGKILL-safe quiesce"
             )
+        if "notifyListener(" in src:
+            for sig, body in extract_function_body(
+                src, r"[A-Za-z_][A-Za-z0-9_:*&\s]+UserClient::\s*stop\s*\([^)]*\)[^{;]*\{"
+            ):
+                if "IOLockFree(" in body:
+                    viols.append(
+                        f"K7[{path.name}]: UserClient frees IOLock in stop() while using async notifyListener(); free lock in free() instead"
+                    )
 
     return viols
 

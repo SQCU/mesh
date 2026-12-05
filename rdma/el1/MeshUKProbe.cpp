@@ -1,23 +1,46 @@
+#include <IOKit/IODMACommand.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMapper.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOWorkLoop.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
-#include <libkern/version.h>
 #include <mach/mach_time.h>
 
 #define MESH_UK_LOG(fmt, ...) IOLog("MeshUKProbe: " fmt "\n", ##__VA_ARGS__)
 #define MESH_UK_ALLOWED_BUILD "26B131"
 #define MESH_UK_MAX_ITER 64u
+#define MESH_UK_MAX_PIN_BYTES (64ULL * 1024ULL * 1024ULL)
 
 // Opaque non-virtual direct-symbol declarations (K5: ZERO virtual methods on private Apple classes).
-class IOSurfaceSharedEvent {
+// Every symbol below is verified verbatim against KDK 26B131 arm64e exports via bin/mesh-kext-audit.py.
+class IOThunderboltController : public IOService {
 public:
-	static IOSurfaceSharedEvent *retainFromTask(task_t owningTask, uint32_t handle)
+	IOMapper *copyMapper()
+	    __asm__("__ZN23IOThunderboltController10copyMapperEv");
+};
+
+class IOSurfaceSharedEventListener : public OSObject {
+public:
+	static IOSurfaceSharedEventListener *listenerWithWorkLoop(IOWorkLoop *workLoop)
+	    __asm__("__ZN28IOSurfaceSharedEventListener20listenerWithWorkLoopEP10IOWorkLoop");
+};
+
+class IOSurfaceSharedEvent : public OSObject {
+public:
+	typedef void (*NotifyAction)(OSObject *target, IOSurfaceSharedEvent *event,
+	                             uint64_t value, uint64_t options);
+
+	static IOSurfaceSharedEvent *retainFromTask(task_t owningTask, uint32_t portName)
 	    __asm__("__ZN20IOSurfaceSharedEvent14retainFromTaskEP4taskj");
+	IOReturn notifyListener(IOSurfaceSharedEventListener *listener, uint64_t value,
+	                        uint64_t options, OSObject *target, NotifyAction action)
+	    __asm__("__ZN20IOSurfaceSharedEvent14notifyListenerEP28IOSurfaceSharedEventListeneryyP8OSObjectPFvS3_PS_yyE");
 	void signalCompleted(uint64_t value)
 	    __asm__("__ZN20IOSurfaceSharedEvent15signalCompletedEy");
 };
@@ -32,7 +55,11 @@ enum MeshUKSelector : uint32_t {
 	kMeshUKSelStatus = 0,
 	kMeshUKSelCountControllers = 1,
 	kMeshUKSelQuiesce = 2,
-	kMeshUKSelCount = 3,
+	kMeshUKSelPinBuffer = 3,
+	kMeshUKSelUnpinBuffer = 4,
+	kMeshUKSelAttachEvents = 5,
+	kMeshUKSelArmLoopback = 6,
+	kMeshUKSelCount = 7,
 };
 
 class MeshUKProbe : public IOService {
@@ -41,6 +68,7 @@ class MeshUKProbe : public IOService {
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+	void free() APPLE_KEXT_OVERRIDE;
 	IOReturn newUserClient(task_t owningTask, void *securityID, uint32_t type,
 	                       OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
 
@@ -48,6 +76,7 @@ public:
 	uint32_t meshState() const { return fState; }
 	bool isBuildAllowed() const { return fBuildAllowed; }
 	uint32_t countThunderboltControllersBounded() const;
+	IOThunderboltController *copyControllerAtIndexBounded(uint32_t targetIdx) const;
 	void transitionState(MeshUKState next);
 
 private:
@@ -64,6 +93,7 @@ public:
 	                  OSDictionary *properties) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+	void free() APPLE_KEXT_OVERRIDE;
 	IOReturn clientClose() APPLE_KEXT_OVERRIDE;
 	IOReturn clientDied() APPLE_KEXT_OVERRIDE;
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
@@ -71,13 +101,27 @@ public:
 	                        void *reference) APPLE_KEXT_OVERRIDE;
 
 private:
+	void unpinBufferLockedSafe();
+	void detachEventsLockedSafe();
 	void quiesceSession();
+
+	static void sOnTxEventSignaled(OSObject *target, IOSurfaceSharedEvent *event,
+	                               uint64_t value, uint64_t replyValue);
+
 	static IOReturn sStatus(MeshUKProbeUserClient *target, void *ref,
 	                        IOExternalMethodArguments *args);
 	static IOReturn sCountControllers(MeshUKProbeUserClient *target, void *ref,
 	                                  IOExternalMethodArguments *args);
 	static IOReturn sQuiesce(MeshUKProbeUserClient *target, void *ref,
 	                         IOExternalMethodArguments *args);
+	static IOReturn sPinBuffer(MeshUKProbeUserClient *target, void *ref,
+	                           IOExternalMethodArguments *args);
+	static IOReturn sUnpinBuffer(MeshUKProbeUserClient *target, void *ref,
+	                             IOExternalMethodArguments *args);
+	static IOReturn sAttachEvents(MeshUKProbeUserClient *target, void *ref,
+	                              IOExternalMethodArguments *args);
+	static IOReturn sArmLoopback(MeshUKProbeUserClient *target, void *ref,
+	                             IOExternalMethodArguments *args);
 
 	static const IOExternalMethodDispatch sMethods[kMeshUKSelCount];
 
@@ -85,14 +129,35 @@ private:
 	task_t fTask {nullptr};
 	IOLock *fSessionLock {nullptr};
 	bool fQuiesced {false};
+
+	// Stage 1 DART-pinned buffer state (strictly released in quiesceSession / clientDied).
+	IOMemoryDescriptor *fPinnedMD {nullptr};
+	IODMACommand *fPinnedDMA {nullptr};
+	IOMapper *fPinnedMapper {nullptr};
+	uint64_t fPinnedBytes {0};
+
+	// Stage 1 private IOWorkLoop + MTLSharedEvent (IOSurfaceSharedEvent) loopback state.
+	IOWorkLoop *fWorkLoop {nullptr};
+	IOSurfaceSharedEventListener *fEvListener {nullptr};
+	IOSurfaceSharedEvent *fTxEvent {nullptr};
+	IOSurfaceSharedEvent *fRxEvent {nullptr};
+	volatile uint64_t fCallbacksFired {0};
+	volatile uint64_t fLastCallbackMachTime {0};
 };
 
 OSDefineMetaClassAndStructors(MeshUKProbe, IOService)
 OSDefineMetaClassAndStructors(MeshUKProbeUserClient, IOUserClient)
 
 bool MeshUKProbe::checkAllowedOSBuild() const {
-	// osversion is the kernel build string (e.g. "26B131") exported by com.apple.kpi.libkern.
-	return strncmp(osversion, MESH_UK_ALLOWED_BUILD, sizeof(MESH_UK_ALLOWED_BUILD) - 1) == 0;
+	IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
+	if (!root) {
+		return false;
+	}
+	OSObject *prop = root->copyProperty("OS Build Version");
+	OSString *str = OSDynamicCast(OSString, prop);
+	const bool ok = (str != nullptr) && str->isEqualTo(MESH_UK_ALLOWED_BUILD);
+	OSSafeReleaseNULL(prop);
+	return ok;
 }
 
 void MeshUKProbe::transitionState(MeshUKState next) {
@@ -114,7 +179,7 @@ bool MeshUKProbe::start(IOService *provider) {
 	}
 	fState = kMeshUKDormant;
 	fBuildAllowed = checkAllowedOSBuild();
-	MESH_UK_LOG("dormant start (osversion=%s allowed=%d)", osversion, fBuildAllowed ? 1 : 0);
+	MESH_UK_LOG("dormant start (expected=%s allowed=%d)", MESH_UK_ALLOWED_BUILD, fBuildAllowed ? 1 : 0);
 	registerService();
 	return true;
 }
@@ -155,6 +220,40 @@ uint32_t MeshUKProbe::countThunderboltControllersBounded() const {
 	return count;
 }
 
+IOThunderboltController *MeshUKProbe::copyControllerAtIndexBounded(uint32_t targetIdx) const {
+	if (!fBuildAllowed || targetIdx >= MESH_UK_MAX_ITER) {
+		return nullptr;
+	}
+	OSDictionary *matching = IOService::serviceMatching("IOThunderboltController");
+	if (!matching) {
+		return nullptr;
+	}
+	OSIterator *it = IOService::getMatchingServices(matching);
+	OSSafeReleaseNULL(matching);
+	if (!it) {
+		return nullptr;
+	}
+	IOThunderboltController *found = nullptr;
+	uint32_t iter = 0u;
+	while (iter < MESH_UK_MAX_ITER) {
+		OSObject *obj = it->getNextObject();
+		if (!obj) {
+			break;
+		}
+		if (iter == targetIdx) {
+			IOService *svc = OSDynamicCast(IOService, obj);
+			if (svc) {
+				svc->retain();
+				found = reinterpret_cast<IOThunderboltController *>(svc);
+			}
+			break;
+		}
+		iter++;
+	}
+	OSSafeReleaseNULL(it);
+	return found;
+}
+
 IOReturn MeshUKProbe::newUserClient(task_t owningTask, void *securityID, uint32_t type,
                                     OSDictionary *properties, IOUserClient **handler) {
 	if (!handler) {
@@ -188,9 +287,13 @@ IOReturn MeshUKProbe::newUserClient(task_t owningTask, void *securityID, uint32_
 }
 
 const IOExternalMethodDispatch MeshUKProbeUserClient::sMethods[kMeshUKSelCount] = {
-	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sStatus, 0, 0, 2, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sStatus, 0, 0, 4, 0 },
 	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sCountControllers, 0, 0, 1, 0 },
 	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sQuiesce, 0, 0, 1, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sPinBuffer, 3, 0, 4, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sUnpinBuffer, 0, 0, 1, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sAttachEvents, 2, 0, 2, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sArmLoopback, 2, 0, 2, 0 },
 };
 
 bool MeshUKProbeUserClient::initWithTask(task_t owningTask, void *securityToken, uint32_t type,
@@ -212,6 +315,60 @@ bool MeshUKProbeUserClient::start(IOService *provider) {
 	return true;
 }
 
+void MeshUKProbeUserClient::unpinBufferLockedSafe() {
+	IODMACommand *dma = nullptr;
+	IOMemoryDescriptor *md = nullptr;
+	IOMapper *mapper = nullptr;
+
+	if (fSessionLock) {
+		IOLockLock(fSessionLock);
+		dma = fPinnedDMA;
+		md = fPinnedMD;
+		mapper = fPinnedMapper;
+		fPinnedDMA = nullptr;
+		fPinnedMD = nullptr;
+		fPinnedMapper = nullptr;
+		fPinnedBytes = 0;
+		IOLockUnlock(fSessionLock);
+	}
+	// Strict DART teardown order (K4): clearMemoryDescriptor -> complete -> release.
+	if (dma) {
+		dma->clearMemoryDescriptor();
+		dma->release();
+	}
+	if (md) {
+		md->complete(kIODirectionInOut);
+		md->release();
+	}
+	if (mapper) {
+		mapper->release();
+	}
+}
+
+void MeshUKProbeUserClient::detachEventsLockedSafe() {
+	IOSurfaceSharedEvent *tx = nullptr;
+	IOSurfaceSharedEvent *rx = nullptr;
+	IOSurfaceSharedEventListener *listener = nullptr;
+	IOWorkLoop *wl = nullptr;
+
+	if (fSessionLock) {
+		IOLockLock(fSessionLock);
+		tx = fTxEvent;
+		rx = fRxEvent;
+		listener = fEvListener;
+		wl = fWorkLoop;
+		fTxEvent = nullptr;
+		fRxEvent = nullptr;
+		fEvListener = nullptr;
+		fWorkLoop = nullptr;
+		IOLockUnlock(fSessionLock);
+	}
+	OSSafeReleaseNULL(tx);
+	OSSafeReleaseNULL(rx);
+	OSSafeReleaseNULL(listener);
+	OSSafeReleaseNULL(wl);
+}
+
 void MeshUKProbeUserClient::quiesceSession() {
 	if (fSessionLock) {
 		IOLockLock(fSessionLock);
@@ -224,19 +381,27 @@ void MeshUKProbeUserClient::quiesceSession() {
 	}
 	if (fProvider) {
 		fProvider->transitionState(kMeshUKDraining);
-		// Stage 0 owns no hardware rings or DART descriptors yet; return cleanly to dormant.
+	}
+	detachEventsLockedSafe();
+	unpinBufferLockedSafe();
+	if (fProvider) {
 		fProvider->transitionState(kMeshUKDormant);
 	}
 }
 
 void MeshUKProbeUserClient::stop(IOService *provider) {
 	quiesceSession();
+	fProvider = nullptr;
+	IOUserClient::stop(provider);
+}
+
+void MeshUKProbeUserClient::free() {
+	quiesceSession();
 	if (fSessionLock) {
 		IOLockFree(fSessionLock);
 		fSessionLock = nullptr;
 	}
-	fProvider = nullptr;
-	IOUserClient::stop(provider);
+	IOUserClient::free();
 }
 
 IOReturn MeshUKProbeUserClient::clientClose() {
@@ -261,6 +426,29 @@ IOReturn MeshUKProbeUserClient::externalMethod(uint32_t selector, IOExternalMeth
 	                                    this, nullptr);
 }
 
+void MeshUKProbeUserClient::sOnTxEventSignaled(OSObject *target, IOSurfaceSharedEvent *event,
+                                               uint64_t value, uint64_t replyValue) {
+	MeshUKProbeUserClient *self = OSDynamicCast(MeshUKProbeUserClient, target);
+	if (!self || !self->fSessionLock) {
+		return;
+	}
+	IOSurfaceSharedEvent *rx = nullptr;
+	IOLockLock(self->fSessionLock);
+	if (!self->fQuiesced && self->fRxEvent) {
+		rx = self->fRxEvent;
+		rx->retain();
+	}
+	IOLockUnlock(self->fSessionLock);
+	if (!rx) {
+		return;
+	}
+	self->fLastCallbackMachTime = mach_absolute_time();
+	OSIncrementAtomic64(reinterpret_cast<volatile SInt64 *>(&self->fCallbacksFired));
+	// Direct non-virtual EL1 GPU wakeup — ZERO userspace involvement!
+	rx->signalCompleted(replyValue);
+	rx->release();
+}
+
 IOReturn MeshUKProbeUserClient::sStatus(MeshUKProbeUserClient *target, void *ref,
                                         IOExternalMethodArguments *args) {
 	if (!target || !target->fProvider || !args) {
@@ -268,6 +456,8 @@ IOReturn MeshUKProbeUserClient::sStatus(MeshUKProbeUserClient *target, void *ref
 	}
 	args->scalarOutput[0] = target->fProvider->meshState();
 	args->scalarOutput[1] = target->fProvider->isBuildAllowed() ? 1ULL : 0ULL;
+	args->scalarOutput[2] = target->fCallbacksFired;
+	args->scalarOutput[3] = target->fPinnedBytes;
 	return kIOReturnSuccess;
 }
 
@@ -290,6 +480,208 @@ IOReturn MeshUKProbeUserClient::sQuiesce(MeshUKProbeUserClient *target, void *re
 	return kIOReturnSuccess;
 }
 
+IOReturn MeshUKProbeUserClient::sPinBuffer(MeshUKProbeUserClient *target, void *ref,
+                                           IOExternalMethodArguments *args) {
+	if (!target || !target->fProvider || !target->fTask || !args) {
+		return kIOReturnBadArgument;
+	}
+	const uint64_t va = args->scalarInput[0];
+	const uint64_t len = args->scalarInput[1];
+	const uint32_t ctrlIdx = static_cast<uint32_t>(args->scalarInput[2]);
+	if (va == 0 || len == 0 || len > MESH_UK_MAX_PIN_BYTES || (va & 0xFFFULL) != 0 || (len & 0xFFFULL) != 0) {
+		return kIOReturnBadArgument;
+	}
+	target->unpinBufferLockedSafe();
+
+	IOThunderboltController *ctrl = target->fProvider->copyControllerAtIndexBounded(ctrlIdx);
+	if (!ctrl) {
+		return kIOReturnNotFound;
+	}
+	IOMapper *mapper = ctrl->copyMapper();
+	ctrl->release();
+	if (!mapper) {
+		return kIOReturnNoDevice;
+	}
+
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
+	    static_cast<mach_vm_address_t>(va), static_cast<mach_vm_size_t>(len),
+	    kIODirectionInOut, target->fTask);
+	if (!md) {
+		mapper->release();
+		return kIOReturnNoMemory;
+	}
+	IOReturn kr = md->prepare(kIODirectionInOut);
+	if (kr != kIOReturnSuccess) {
+		md->release();
+		mapper->release();
+		return kr;
+	}
+
+	IODMACommand *dma = IODMACommand::withSpecification(
+	    IODMACommand::OutputHost64, 64, 0, IODMACommand::kMapped, 0, 1, mapper, nullptr);
+	if (!dma) {
+		md->complete(kIODirectionInOut);
+		md->release();
+		mapper->release();
+		return kIOReturnNoMemory;
+	}
+	kr = dma->setMemoryDescriptor(md, true);
+	if (kr != kIOReturnSuccess) {
+		dma->release();
+		md->complete(kIODirectionInOut);
+		md->release();
+		mapper->release();
+		return kr;
+	}
+
+	UInt64 offset = 0;
+	uint64_t firstIOVA = 0;
+	uint64_t firstLen = 0;
+	uint64_t totalMapped = 0;
+	uint32_t nSegs = 0;
+	uint32_t iter = 0;
+	while (offset < len && iter < MESH_UK_MAX_ITER) {
+		IODMACommand::Segment64 seg = {0, 0};
+		UInt32 numSeg = 1;
+		kr = dma->gen64IOVMSegments(&offset, &seg, &numSeg);
+		if (kr != kIOReturnSuccess || numSeg == 0) {
+			break;
+		}
+		if (nSegs == 0) {
+			firstIOVA = seg.fIOVMAddr;
+			firstLen = seg.fLength;
+		}
+		totalMapped += seg.fLength;
+		nSegs++;
+		iter++;
+	}
+
+	bool quiesced = false;
+	IOLockLock(target->fSessionLock);
+	quiesced = target->fQuiesced;
+	if (!quiesced) {
+		target->fPinnedMD = md;
+		target->fPinnedDMA = dma;
+		target->fPinnedMapper = mapper;
+		target->fPinnedBytes = totalMapped;
+	}
+	IOLockUnlock(target->fSessionLock);
+
+	if (quiesced) {
+		dma->clearMemoryDescriptor();
+		dma->release();
+		md->complete(kIODirectionInOut);
+		md->release();
+		mapper->release();
+		return kIOReturnAborted;
+	}
+
+	args->scalarOutput[0] = nSegs;
+	args->scalarOutput[1] = firstIOVA;
+	args->scalarOutput[2] = firstLen;
+	args->scalarOutput[3] = totalMapped;
+	return kIOReturnSuccess;
+}
+
+IOReturn MeshUKProbeUserClient::sUnpinBuffer(MeshUKProbeUserClient *target, void *ref,
+                                             IOExternalMethodArguments *args) {
+	if (!target || !args) {
+		return kIOReturnBadArgument;
+	}
+	target->unpinBufferLockedSafe();
+	args->scalarOutput[0] = 1ULL;
+	return kIOReturnSuccess;
+}
+
+IOReturn MeshUKProbeUserClient::sAttachEvents(MeshUKProbeUserClient *target, void *ref,
+                                              IOExternalMethodArguments *args) {
+	if (!target || !target->fTask || !args) {
+		return kIOReturnBadArgument;
+	}
+	const uint32_t txPort = static_cast<uint32_t>(args->scalarInput[0]);
+	const uint32_t rxPort = static_cast<uint32_t>(args->scalarInput[1]);
+	if (txPort == 0 || rxPort == 0) {
+		return kIOReturnBadArgument;
+	}
+	target->detachEventsLockedSafe();
+
+	IOWorkLoop *wl = IOWorkLoop::workLoop();
+	if (!wl) {
+		return kIOReturnNoMemory;
+	}
+	IOSurfaceSharedEventListener *listener = IOSurfaceSharedEventListener::listenerWithWorkLoop(wl);
+	if (!listener) {
+		wl->release();
+		return kIOReturnNoMemory;
+	}
+	IOSurfaceSharedEvent *tx = IOSurfaceSharedEvent::retainFromTask(target->fTask, txPort);
+	IOSurfaceSharedEvent *rx = IOSurfaceSharedEvent::retainFromTask(target->fTask, rxPort);
+	if (!tx || !rx) {
+		OSSafeReleaseNULL(tx);
+		OSSafeReleaseNULL(rx);
+		listener->release();
+		wl->release();
+		return kIOReturnNotFound;
+	}
+
+	bool quiesced = false;
+	IOLockLock(target->fSessionLock);
+	quiesced = target->fQuiesced;
+	if (!quiesced) {
+		target->fWorkLoop = wl;
+		target->fEvListener = listener;
+		target->fTxEvent = tx;
+		target->fRxEvent = rx;
+	}
+	IOLockUnlock(target->fSessionLock);
+
+	if (quiesced) {
+		tx->release();
+		rx->release();
+		listener->release();
+		wl->release();
+		return kIOReturnAborted;
+	}
+
+	args->scalarOutput[0] = 1ULL;
+	args->scalarOutput[1] = 1ULL;
+	return kIOReturnSuccess;
+}
+
+IOReturn MeshUKProbeUserClient::sArmLoopback(MeshUKProbeUserClient *target, void *ref,
+                                             IOExternalMethodArguments *args) {
+	if (!target || !args) {
+		return kIOReturnBadArgument;
+	}
+	const uint64_t targetVal = args->scalarInput[0];
+	const uint64_t replyVal = args->scalarInput[1];
+
+	IOSurfaceSharedEvent *tx = nullptr;
+	IOSurfaceSharedEventListener *listener = nullptr;
+	IOLockLock(target->fSessionLock);
+	if (!target->fQuiesced && target->fTxEvent && target->fEvListener) {
+		tx = target->fTxEvent;
+		listener = target->fEvListener;
+		tx->retain();
+		listener->retain();
+	}
+	IOLockUnlock(target->fSessionLock);
+
+	if (!tx || !listener) {
+		OSSafeReleaseNULL(tx);
+		OSSafeReleaseNULL(listener);
+		return kIOReturnNotReady;
+	}
+	IOReturn kr = tx->notifyListener(listener, targetVal, replyVal, target,
+	                                 &MeshUKProbeUserClient::sOnTxEventSignaled);
+	tx->release();
+	listener->release();
+
+	args->scalarOutput[0] = (kr == kIOReturnSuccess) ? 1ULL : 0ULL;
+	args->scalarOutput[1] = target->fCallbacksFired;
+	return kr;
+}
+
 extern "C" {
 #include <mach/mach_types.h>
 
@@ -297,7 +689,7 @@ extern kern_return_t _start(kmod_info_t *ki, void *data);
 extern kern_return_t _stop(kmod_info_t *ki, void *data);
 
 __attribute__((visibility("default")))
-KMOD_EXPLICIT_DECL(io.mesh.MeshUKProbe, "0.1.0", _start, _stop)
+KMOD_EXPLICIT_DECL(io.mesh.MeshUKProbe, "0.2.0", _start, _stop)
 
 __private_extern__ kmod_start_func_t *_realmain = 0;
 __private_extern__ kmod_stop_func_t *_antimain = 0;
