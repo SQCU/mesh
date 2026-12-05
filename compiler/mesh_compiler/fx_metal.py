@@ -9550,8 +9550,18 @@ def _emit_compiled_metal_from_ir(
                 if _env_c.isdigit() and int(_env_c) in (2, 4):
                     _req_c = min(int(_env_c), _max_c_caps)
                     C_chunks = _req_c if (M_tot >= _req_c * _eff_fwht_q and (M_tot % _req_c) == 0) else 1
+                elif (
+                    lowering_backend == "air"
+                    and _eff_wm_st == MG_WIRE_GATHER
+                    and not _is_packed_wm
+                    and int(_eff_dma_caps.max_row_strips) >= 2
+                ):
+                    # Fused GENERIC_AIR_PUB (abi=23) pipelines row strips directly onto DIRECT_RING
+                    # inside a single crossing (100% rank-invariant topology + zero separate pub kernel).
+                    C_chunks = 1
                 else:
-                    # Query the joint compute+comm dependent-flow chunk solver (TileMonoidIR) directly!
+                    # Query the joint compute+comm dependent-flow chunk solver (TileMonoidIR) using
+                    # rank-invariant consensus_caps() so all ranks emit identical crossing topologies!
                     from .tile_monoid_ir import solve_dependent_flow_chunks as _solve_df_chunks
 
                     _cf_plan = ir_graph.metadata.get("coflow_schedule_plan")
@@ -9566,7 +9576,7 @@ def _emit_compiled_metal_from_ir(
                         cut_bw_gbs=_cut_bw,
                         cut_efficiency=_cut_eff,
                         node=_eff_emit_node,
-                        dma_caps=_eff_dma_caps,
+                        dma_caps=_eff_dma_caps.consensus_caps(),
                     )
                 C_chunks = max(1, min(C_chunks, _max_c_caps))
                 Mc = M_tot // C_chunks

@@ -3028,9 +3028,9 @@ def solve_tp4_hierarchical_plan(
     if len(participants) != 4:
         return False, 1, (0, 1, 2, 3)
     eff_node = get_node_arch(node) if node is not None else M5_ULTRA_NODE
-    eff_caps = dma_caps if dma_caps is not None else (
+    eff_caps = (dma_caps if dma_caps is not None else (
         fabric.dma_caps if getattr(fabric, "dma_caps", None) is not None else DmaDriverCaps.from_live_mesh0()
-    )
+    )).consensus_caps()
     eff_hop_us = (
         float(hop_latency_us)
         if hop_latency_us is not None
