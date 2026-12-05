@@ -11,7 +11,6 @@ import json
 import math
 import os
 from pathlib import Path
-import socket
 import struct
 import threading
 import time
@@ -5649,74 +5648,68 @@ class AsyncOnlineDFly2Trainer:
 
 
 class DistributedSpecCoord:
-    """Minimal low-latency TCP broadcast (IPv4/IPv6) for TP>1 speculative verify coordination."""
+    """Zero-TCP /mesh0 one-sided paged-write broadcast for TP>1 speculative verify coordination."""
+
+    _lib_cache: _C.CDLL | None = None
+
+    @classmethod
+    def _load_libmesh(cls) -> _C.CDLL:
+        if cls._lib_cache is not None:
+            return cls._lib_cache
+        repo_root = Path(__file__).resolve().parents[2]
+        candidates = (
+            repo_root / "rdma" / "libmesh.dylib",
+            repo_root / "rdma" / ".build" / "libmesh.dylib",
+            Path("/usr/local/mesh/lib/libmesh.dylib"),
+        )
+        for p in candidates:
+            if p.exists():
+                lib = _C.CDLL(str(p))
+                lib.mesh_coord_open.argtypes = [_C.c_void_p, _C.c_int, _C.c_int, _C.c_char_p, _C.c_uint32]
+                lib.mesh_coord_open.restype = _C.c_void_p
+                lib.mesh_coord_bcast_i32.argtypes = [_C.c_void_p, _C.POINTER(_C.c_int32), _C.c_int, _C.c_uint32]
+                lib.mesh_coord_bcast_i32.restype = _C.c_int
+                lib.mesh_coord_close.argtypes = [_C.c_void_p]
+                lib.mesh_coord_close.restype = None
+                cls._lib_cache = lib
+                return lib
+        raise FileNotFoundError("libmesh.dylib not found for /mesh0 DistributedSpecCoord")
 
     def __init__(self, rank: int, world_size: int, host: str, port: int) -> None:
         self.rank = rank
         self.world_size = world_size
-        self._peers: list[socket.socket] = []
-        self._sock: socket.socket | None = None
+        self._lib: _C.CDLL | None = None
+        self._handle: int = 0
         if world_size <= 1:
             return
-        af = socket.AF_INET6 if ":" in host else socket.AF_INET
-        if rank == 0:
-            srv = socket.socket(af, socket.SOCK_STREAM)
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind((host, port))
-            srv.listen(world_size)
-            try:
-                for _ in range(world_size - 1):
-                    conn, _ = srv.accept()
-                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    self._peers.append(conn)
-            finally:
-                srv.close()
-        else:
-            deadline = time.monotonic() + 180.0
-            while True:
-                s = socket.socket(af, socket.SOCK_STREAM)
-                try:
-                    s.connect((host, port))
-                    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    self._sock = s
-                    break
-                except OSError:
-                    s.close()
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.05)
-
-    def _recv_exact(self, s: socket.socket, n: int) -> bytes:
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = s.recv(n - len(buf))
-            if not chunk:
-                raise EOFError("DistributedSpecCoord peer closed")
-            buf.extend(chunk)
-        return bytes(buf)
+        self._lib = self._load_libmesh()
+        comm_id = f"spec:{host}:{port}".encode("utf-8")
+        h = self._lib.mesh_coord_open(None, int(rank), int(world_size), comm_id, 180000)
+        if not h:
+            raise OSError(f"mesh_coord_open(rank={rank}, world={world_size}, {comm_id!r}) failed over /mesh0")
+        self._handle = int(h)
 
     def bcast_ints(self, vals: list[int] | None, count: int) -> list[int]:
         if self.world_size <= 1:
             assert vals is not None
             return vals
-        fmt = f"!{count}i"
-        sz = struct.calcsize(fmt)
+        if count <= 0:
+            return []
+        assert self._lib is not None and self._handle
+        arr = (_C.c_int32 * count)()
         if self.rank == 0:
             assert vals is not None and len(vals) == count
-            pkt = struct.pack(fmt, *vals)
-            for p in self._peers:
-                p.sendall(pkt)
-            return vals
-        assert self._sock is not None
-        return list(struct.unpack(fmt, self._recv_exact(self._sock, sz)))
+            for i in range(count):
+                arr[i] = int(vals[i])
+        rc = int(self._lib.mesh_coord_bcast_i32(self._handle, arr, int(count), 60000))
+        if rc != 0:
+            raise OSError(f"mesh_coord_bcast_i32(rank={self.rank}, count={count}) failed: rc={rc}")
+        return [int(arr[i]) for i in range(count)]
 
     def close(self) -> None:
-        for p in self._peers:
-            p.close()
-        self._peers.clear()
-        if self._sock is not None:
-            self._sock.close()
-            self._sock = None
+        if self._lib is not None and self._handle:
+            self._lib.mesh_coord_close(self._handle)
+            self._handle = 0
 
 
 class _MeshSpecBucketDesc(_C.Structure):

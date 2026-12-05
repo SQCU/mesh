@@ -6,7 +6,7 @@ MESH_CODESIGN_IDENTITY ?= Mesh Bridge
 # one's deprecation must not leave a node's bridge unbuilt)
 WARN = -Wall -Wextra -Werror -Wno-error=deprecated-declarations
 # the region's headers every image includes (mesh.h includes the other two)
-MESH_H = mesh.h mesh-view.h mesh-call.h mesh-codec.h mesh-reduce.h
+MESH_H = mesh.h mesh-view.h mesh-call.h mesh-codec.h mesh-reduce.h mesh-coord.h
 # the routing policy's headers the bridge includes (mesh-switched.h includes route/route.h, which includes split.h)
 ROUTE_H = route/route.h route/split.h
 all: $(IMAGES:%=.build/%) .build/mesh-install-state
@@ -37,9 +37,9 @@ LIBMESH = -L.build -lmesh -Wl,-rpath,@loader_path -Wl,-rpath,@loader_path/../rdm
 	mkdir -p .build
 	cc -O2 $(WARN) -o $@ mesh-install-state.c
 # libmesh: the region's open, client slots, page table calls, arena leases and fabric view
-.build/libmesh.dylib: mesh-dataflow.c mesh-call.c mesh-collective.c $(MESH_H) Makefile
+.build/libmesh.dylib: mesh-dataflow.c mesh-call.c mesh-collective.c mesh-coord.c $(MESH_H) Makefile
 	mkdir -p .build
-	cc -O2 $(WARN) -dynamiclib -Wl,-install_name,@rpath/libmesh.dylib -o $@ mesh-dataflow.c mesh-call.c mesh-collective.c
+	cc -O2 $(WARN) -dynamiclib -Wl,-install_name,@rpath/libmesh.dylib -o $@ mesh-dataflow.c mesh-call.c mesh-collective.c mesh-coord.c
 # NCCL's API (nccl.h) over libmesh's page table; every function also under its pncclX profiling name, as NCCL exports
 # both
 NCCL_API = ncclMemAlloc ncclMemFree ncclGetVersion ncclGetUniqueId ncclCommInitRank ncclCommDestroy ncclCommAbort \

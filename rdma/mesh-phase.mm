@@ -7,20 +7,16 @@
      kind=1 (C1 MESH_RED_ONLINE_SOFTMAX_F32) : MSL FlashAttention tile -> [m,l,o_0..o_125] in /mesh0
      kind=2 (C2 MESH_RED_AFFINE_SCAN_F32)    : MSL Block Affine Scan  -> (A,b) pairs in /mesh0
      kind=3 (BLIND C0 baseline)              : MPS -> plain mesh_write + host NEON sum
-   Includes zero-NCCL TCP bootstrap for one-time landing-index exchange at bridge.prepare(). */
+   Includes zero-TCP /mesh0 one-sided paged-write bootstrap for landing-index exchange & barriers. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
-#include <arpa/inet.h>
 #include <arm_neon.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
 
@@ -29,6 +25,7 @@
 extern "C" {
 #include "mesh-call.h"
 #include "mesh-codec.h"
+#include "mesh-coord.h"
 }
 
 static double now_us(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC) * 1e-3; }
@@ -44,32 +41,10 @@ static void neonsum(float *d, const float *s, size_t n) {
   for (; i < n; i++) d[i] += s[i];
 }
 
-/* ---- Zero-NCCL TCP bootstrap (replaces NCCL for one-time W[dst_idx] exchange & barriers) ---- */
-static int send_all(int fd, const void *buf, size_t n) {
-  const unsigned char *p = (const unsigned char *)buf;
-  while (n) {
-    ssize_t k = send(fd, p, n, 0);
-    if (k <= 0) return -1;
-    p += k; n -= (size_t)k;
-  }
-  return 0;
-}
-
-static int recv_all(int fd, void *buf, size_t n) {
-  unsigned char *p = (unsigned char *)buf;
-  while (n) {
-    ssize_t k = recv(fd, p, n, 0);
-    if (k <= 0) return -1;
-    p += k; n -= (size_t)k;
-  }
-  return 0;
-}
-
 struct mesh_phase_group {
   int rank;
   int ranks;
-  int listen_fd;
-  int peer_fd[8]; /* on rank 0: fd for each peer 1..ranks-1; on rank > 0: peer_fd[0] is master */
+  struct mesh_coord *coord;
   uint32_t my_node;
   uint32_t nodes[8];
   uint32_t bar_src_page;
@@ -389,19 +364,7 @@ struct mesh_phase_result {
 };
 
 static int group_allgather(struct mesh_phase_group *g, const void *sendbuf, void *recvbuf, size_t nbytes) {
-  if (g->rank == 0) {
-    memcpy(recvbuf, sendbuf, nbytes);
-    for (int r = 1; r < g->ranks; r++) {
-      if (recv_all(g->peer_fd[r], (unsigned char *)recvbuf + (size_t)r * nbytes, nbytes)) return -1;
-    }
-    for (int r = 1; r < g->ranks; r++) {
-      if (send_all(g->peer_fd[r], recvbuf, (size_t)g->ranks * nbytes)) return -1;
-    }
-  } else {
-    if (send_all(g->peer_fd[0], sendbuf, nbytes)) return -1;
-    if (recv_all(g->peer_fd[0], recvbuf, (size_t)g->ranks * nbytes)) return -1;
-  }
-  return 0;
+  return mesh_coord_allgather(g->coord, sendbuf, recvbuf, nbytes, 30000u);
 }
 
 /* Pure TB5 RDMA barrier (~10 us, zero Tailscale TCP, zero NCCL!): reduces 4 B SUM_I32 into W[bar_idx[sl]] */
@@ -427,17 +390,15 @@ struct mesh_phase_group *mesh_phase_open(int rank, int ranks, const char *master
   memset(&g->ctx, 0, sizeof(g->ctx));
   g->rank = rank;
   g->ranks = ranks;
-  g->listen_fd = -1;
+  g->coord = NULL;
   g->bar_src_page = MESH_PAGE_NONE;
   g->bar_idx[0] = g->bar_idx[1] = UINT32_MAX;
-  for (int i = 0; i < 8; i++) g->peer_fd[i] = -1;
   int have_bar_idx = 0;
 
   auto cleanup = [&]() -> struct mesh_phase_group * {
     if (have_bar_idx) mesh_free_indices(&g->ctx, g->bar_idx, 2u);
     if (g->bar_src_page != MESH_PAGE_NONE) mesh_release(&g->ctx, g->bar_src_page);
-    for (int i = 0; i < 8; i++) if (g->peer_fd[i] >= 0) close(g->peer_fd[i]);
-    if (g->listen_fd >= 0) close(g->listen_fd);
+    if (g->coord) mesh_coord_close(g->coord);
     if (g->ctx.M) mesh_detach(&g->ctx);
     delete g;
     return NULL;
@@ -446,49 +407,11 @@ struct mesh_phase_group *mesh_phase_open(int rank, int ranks, const char *master
   if (mesh_attach(&g->ctx)) return cleanup();
   g->my_node = *(const uint32_t *)((const unsigned char *)g->ctx.M + 20);
 
-  if (rank == 0) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return cleanup();
-    int yes = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons((uint16_t)port);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) || listen(fd, 16)) {
-      close(fd); return cleanup();
-    }
-    g->listen_fd = fd;
-    for (int i = 1; i < ranks; i++) {
-      int cfd = accept(fd, NULL, NULL);
-      if (cfd < 0) return cleanup();
-      setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
-      int peer_r = -1;
-      if (recv_all(cfd, &peer_r, sizeof(peer_r)) || peer_r <= 0 || peer_r >= ranks) {
-        close(cfd); return cleanup();
-      }
-      g->peer_fd[peer_r] = cfd;
-    }
-  } else {
-    struct sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    inet_pton(AF_INET, master_ip, &addr.sin_addr);
-    int cfd = -1;
-    for (int attempt = 0; attempt < 200; attempt++) {
-      cfd = socket(AF_INET, SOCK_STREAM, 0);
-      if (connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) == 0) break;
-      close(cfd); cfd = -1;
-      usleep(25000);
-    }
-    if (cfd < 0) return cleanup();
-    int yes = 1;
-    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
-    if (send_all(cfd, &rank, sizeof(rank))) { close(cfd); return cleanup(); }
-    g->peer_fd[0] = cfd;
-  }
-
-  if (group_allgather(g, &g->my_node, g->nodes, sizeof(uint32_t))) return cleanup();
+  char cid[128];
+  snprintf(cid, sizeof(cid), "phase:%s:%d", (master_ip && *master_ip) ? master_ip : "mesh0", port);
+  g->coord = mesh_coord_open(&g->ctx, rank, ranks, cid, 30000u);
+  if (!g->coord) return cleanup();
+  for (int r = 0; r < ranks; r++) g->nodes[r] = mesh_coord_node(g->coord, r);
   /* Allocate 1 pinned source page + 2 landing indices for pure-RDMA barriers (~10 us, zero TCP in hot loop) */
   void *bar_base = NULL;
   if (mesh_alloc_contiguous(&g->ctx, 1u, NULL, &bar_base)) return cleanup();
@@ -546,8 +469,7 @@ void mesh_phase_close(struct mesh_phase_group *g) {
   if (!g) return;
   mesh_free_indices(&g->ctx, g->bar_idx, 2u);
   mesh_release(&g->ctx, g->bar_src_page);
-  for (int i = 0; i < 8; i++) if (g->peer_fd[i] >= 0) close(g->peer_fd[i]);
-  if (g->listen_fd >= 0) close(g->listen_fd);
+  if (g->coord) mesh_coord_close(g->coord);
   mesh_detach(&g->ctx);
   delete g;
 }
