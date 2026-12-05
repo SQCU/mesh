@@ -5275,6 +5275,8 @@ class AirAbiTag(IntEnum):
     GATE_UP_SLICE = 18
     GENERIC_AIR = 20
     CROSSING_ALLREDUCE = 21
+    CROSSING_SUM_NORM = 22
+    GENERIC_AIR_PUB = 23
 
 
 class AirWeightTransform(IntEnum):
@@ -5358,6 +5360,59 @@ class PassPlanAirLowering:
                 graph.metadata.pop("as4_fused_reducers", None)
         else:
             graph.metadata.pop("as4_fused_reducers", None)
+
+        # Fuse one-sided /mesh0 publish directly into AIR64 contraction epilogues (GENERIC_AIR_PUB):
+        _PUB_CAPABLE_KINDS = {
+            "gemv_i8_row_air",
+            "gemv_bf16_row_air",
+            "gemm_i8_ks4",
+            "gemm_bf16_ks4",
+            "gemm_i8_fullk",
+            "gemm_bf16_fullk",
+            "strided_contract_f32",
+        }
+        _out_to_crossing: dict[str, IRNode] = {}
+        for nd_c in graph.nodes:
+            if (
+                int(nd_c.kind) in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM)
+                and nd_c.inputs
+                and nd_c.inputs[0] is not None
+                and int(nd_c.u[4]) != 1
+                and (int(nd_c.u[3]) & 1) == 0
+                and nd_c.crossing_spec is not None
+            ):
+                wm_c = int(nd_c.crossing_spec[2]) if len(nd_c.crossing_spec) >= 3 else -1
+                if wm_c in (-1, 2, 5):
+                    _out_to_crossing[nd_c.inputs[0]] = nd_c
+        if _out_to_crossing:
+            for nd_p in graph.nodes:
+                if int(nd_p.kind) != MG_OP_AIR_KERNEL or not nd_p.outputs or nd_p.outputs[0] is None:
+                    continue
+                if nd_p.outputs[0] not in _out_to_crossing:
+                    continue
+                pl = nd_p.attrs.get("air_plan")
+                if pl is None or int(pl.abi_tag) != int(AirAbiTag.GENERIC_AIR):
+                    continue
+                es = pl.emitter_spec or {}
+                sk = es.get("kind", "")
+                if sk not in _PUB_CAPABLE_KINDS or es.get("accum_out", False):
+                    continue
+                is_gemv_pub = sk in ("gemv_i8_row_air", "gemv_bf16_row_air")
+                new_es = dict(es)
+                new_es["pub_mode"] = True
+                nd_p.attrs["air_plan"] = AirOpPlan(
+                    kernel=f"{pl.kernel}_pub",
+                    grid=pl.grid,
+                    tg=pl.tg,
+                    abi_tag=int(AirAbiTag.GENERIC_AIR_PUB),
+                    weight_transform=pl.weight_transform,
+                    post_kernel=pl.post_kernel,
+                    post_grid=pl.post_grid,
+                    post_tg=pl.post_tg,
+                    post_abi_tag=(1 if is_gemv_pub else 0),
+                    emitter_spec=new_es,
+                    post_emitter_spec=pl.post_emitter_spec,
+                )
 
         graph.pass_log.append(f"PassPlanAirLowering(cap={cap.key},planned={planned}/{len(graph.nodes)})")
         return planned
@@ -6504,7 +6559,7 @@ class PassPlanAirLowering:
                 )
             return None
 
-        # ---- 8. One-sided /mesh0 ALLREDUCE (native AIR64 poll-and-sum for BF16/F16/F32) ----
+        # ---- 8. One-sided /mesh0 ALLREDUCE & CROSSING_SUM_NORM (native AIR64) ----
         if k == MG_OP_ALLREDUCE:
             rows, dim = int(nd.u[1]), int(nd.u[2])
             split_phase = int(nd.u[4])
@@ -6528,6 +6583,40 @@ class PassPlanAirLowering:
                     tg=(256, 1, 1),
                     abi_tag=int(AirAbiTag.CROSSING_ALLREDUCE),
                     emitter_spec={"kind": "crossing_allreduce_sum", "dtype": dt_tag},
+                )
+            return None
+
+        if k == MG_OP_CROSSING_SUM_NORM:
+            rows, dim = int(nd.u[1]), int(nd.u[2])
+            flags_u3 = int(nd.u[3])
+            split_phase = int(nd.u[4])
+            pre_norm = (flags_u3 & 4) != 0
+            has_res = (len(nd.inputs) > 1 and nd.inputs[1] is not None)
+            has_w2 = (len(nd.inputs) > 3 and nd.inputs[3] is not None)
+            emit_qi8 = (len(nd.outputs) >= 3 and nd.outputs[1] is not None and nd.outputs[2] is not None)
+            wm = int(nd.crossing_spec[2]) if nd.crossing_spec is not None and len(nd.crossing_spec) >= 3 else -1
+            if (
+                pre_norm
+                and rows > 0 and dim > 0 and dim <= 8192 and (dim % 64) == 0
+                and split_phase != 1
+                and nd.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F32)
+                and wm in (-1, 2, 5)
+            ):
+                dt_tag = "f32" if nd.mg_dtype == MG_DTYPE_F32 else "bf16"
+                kn = f"air_csn_{dt_tag}_d{dim}_r{int(has_res)}_n{int(has_w2)}_q{int(emit_qi8)}"
+                return AirOpPlan(
+                    kernel=kn,
+                    grid=(rows, 1, 1),
+                    tg=(256, 1, 1),
+                    abi_tag=int(AirAbiTag.CROSSING_SUM_NORM),
+                    emitter_spec={
+                        "kind": "crossing_sum_norm",
+                        "dim": dim,
+                        "dtype": dt_tag,
+                        "has_res": has_res,
+                        "has_norm": has_w2,
+                        "emit_qi8": emit_qi8,
+                    },
                 )
             return None
 

@@ -1927,6 +1927,7 @@ def solve_crossing_transports_for_dag(
 
     tile_plans: dict[str, TilePlan] = {}
     producer_tile: dict[str, tuple[int, TilePlan]] = {}
+    air_contract_producers: set[str] = set()
     crossing_keys: list[str] = []
     crossing_specs: list[CrossingSpec] = []
 
@@ -2058,6 +2059,8 @@ def solve_crossing_transports_for_dag(
                     for out_nm in getattr(nd, "outputs", ()):
                         if out_nm is not None:
                             producer_tile[out_nm] = (c_m, tp)
+                            if c_m >= 64:
+                                air_contract_producers.add(out_nm)
             cspec = getattr(nd, "crossing_spec", None)
             if cspec is not None or kind_v in _IMPLICIT_CROSSING_OPS:
                 if cspec is not None:
@@ -2108,6 +2111,10 @@ def solve_crossing_transports_for_dag(
                 ls = _fallback_link_summary(peers_override=peers_from_mask)
                 allow_dir = True
                 allow_str = kind_v in _STRIP_ELIGIBLE_OPS
+                if not allow_str and kind_v in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM):
+                    nd_ins = getattr(nd, "inputs", ())
+                    if nd_ins and nd_ins[0] in air_contract_producers:
+                        allow_str = True
                 crossing_keys.append(op_key)
                 crossing_specs.append(
                     CrossingSpec(

@@ -4742,6 +4742,8 @@ struct AirOpDispatchPlan {
   uint32_t pgx = 0, pgy = 0, pgz = 0;
   uint32_t ptx = 0, pty = 0, ptz = 0;
   uint32_t post_abi_tag = 0;
+  uint32_t pub_cid = UINT32_MAX;
+  uint32_t pub_row_is_y = 0u;
 };
 
 struct mesh_graph {
@@ -6766,6 +6768,156 @@ static bool try_encode_op_air_plan(mesh_graph *g, id<MTLComputeCommandEncoder> e
       [enc setBuffer:g->counter_buf offset:rdone_off atIndex:6];
       [enc setBytes:cfg length:sizeof(cfg) atIndex:7];
       [enc dispatchThreadgroups:MTLSizeMake(ppf, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      return true;
+    }
+    case 22u:  // CROSSING_SUM_NORM (native AIR64 one-sided /mesh0 poll + sum + residual + RMSNorm [+ QI8])
+    {
+      if (op.kind != MG_OP_CROSSING_SUM_NORM || op.in[0] < 0) return false;
+      const uint32_t cid = op.u[0];
+      const uint32_t rows = op.u[1], dim = op.u[2];
+      const bool published = ((op.u[3] & 1u) != 0u);
+      const bool pre_norm = ((op.u[3] & 4u) != 0u);
+      const uint32_t split_phase = op.u[4];
+      if (!pre_norm || split_phase == 1u) return false;
+      const bool has_net = (g->world_size > 1 && cid < g->crossings.size());
+      CrossingSlot *c = has_net ? &g->crossings[cid] : nullptr;
+      if (has_net && c->wire_mode != MG_WIRE_GATHER) return false;
+      const BufSlot btx = g->bufs[op.in[0]];
+      const BufSlot by = btx;
+      const BufSlot &bres = (op.in[1] >= 0) ? g->bufs[op.in[1]] : by;
+      const BufSlot &bw2 = (op.in[3] >= 0) ? g->bufs[op.in[3]] : by;
+      const BufSlot &bh = (op.out[0] >= 0) ? g->bufs[op.out[0]] : by;
+      const BufSlot &bn = (op.out[1] >= 0) ? g->bufs[op.out[1]] : bh;
+      const BufSlot &bscal = (op.out[2] >= 0) ? g->bufs[op.out[2]] : bh;
+      if (has_net && split_phase == 0u && !published) {
+        encode_publish_only(g, enc, btx, cid, g_slot, op.dtype);
+        if (concurrent && c->active_db_slot != 0xffffffffu) emit_buf_barrier(enc, g->db_buf);
+      }
+      const uint32_t ppf = has_net ? c->pages_per_frame : 1u;
+      const uint32_t lbase = has_net ? (g_slot * c->land_per_gen) : 0u;
+      const uint32_t dbs = has_net ? c->active_db_slot : 0xffffffffu;
+      const uint64_t seq = has_net ? c->active_db_seq : 0u;
+      const uint32_t want_ep = (has_net && dbs == 0xffffffffu) ? static_cast<uint32_t>(seq & 0xffffu) : 0u;
+      const uint32_t pmask_flags = has_net ? (c->peer_mask & 0xffu) : 0u;
+      const uint32_t cfg[10] = {
+          has_net ? static_cast<uint32_t>(g->world_size) : 1u, static_cast<uint32_t>(g->rank),
+          ppf, lbase, rows, dbs, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32),
+          pmask_flags, want_ep,
+      };
+      const float eps = op.f[0];
+      const NSUInteger rdone_off = 262144u + static_cast<NSUInteger>(cid & 255u) * 64u;
+      [enc setComputePipelineState:pso];
+      [enc setBuffer:(has_net ? g->table_buf : by.mtl) offset:(has_net ? g->table_bias : 0) atIndex:0];
+      [enc setBuffer:(has_net ? g->arena_buf : by.mtl) offset:(has_net ? g->arena_bias : 0) atIndex:1];
+      [enc setBuffer:(has_net ? c->land_buf : by.mtl) offset:0 atIndex:2];
+      [enc setBuffer:by.mtl offset:by.off atIndex:3];
+      [enc setBuffer:bres.mtl offset:bres.off atIndex:4];
+      [enc setBuffer:bw2.mtl offset:bw2.off atIndex:5];
+      [enc setBuffer:bh.mtl offset:bh.off atIndex:6];
+      [enc setBuffer:bn.mtl offset:bn.off atIndex:7];
+      [enc setBuffer:bscal.mtl offset:bscal.off atIndex:8];
+      [enc setBuffer:(has_net ? g->db_buf : by.mtl) offset:0 atIndex:9];
+      [enc setBuffer:(has_net ? g->counter_buf : by.mtl) offset:(has_net ? rdone_off : 0) atIndex:10];
+      [enc setBytes:cfg length:sizeof(cfg) atIndex:11];
+      [enc setBytes:&eps length:sizeof(eps) atIndex:12];
+      [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      return true;
+    }
+    case 23u:  // GENERIC_AIR_PUB (fused system_coherent output + strip-aware /mesh0 DIRECT_RING publish!)
+    {
+      if (op.out[0] < 0) return false;
+      const BufSlot &bo0 = g->bufs[op.out[0]];
+      const bool has_pub = (g->world_size > 1 && plan.pub_cid < g->crossings.size());
+      uint32_t pub_cfg_words[4 + CrossingSlot::kMaxRowStrips * (2 + 9 * 3)] = {};
+      uint32_t pub_cfg_len = 4u;
+      id<MTLBuffer> pub_ring_buf = (g->gpu_ring_buf != nil) ? g->gpu_ring_buf : g->db_buf;
+      NSUInteger pub_ring_off = (g->gpu_ring_buf != nil) ? g->gpu_ring_bias : 0;
+      NSUInteger pub_done_off = 0;
+      bool fallback_pub = false;
+      if (has_pub) {
+        CrossingSlot &c = g->crossings[plan.pub_cid];
+        pub_done_off = static_cast<NSUInteger>(plan.pub_cid & 255u) * 1024u;
+        const uint32_t zc_page = buf_mesh0_page_at(g, bo0.mtl, bo0.off, static_cast<uint64_t>(c.n_elems) * c.esize);
+        const bool use_direct = (zc_page != MESH_PAGE_NONE) && (g->gpu_ring_id >= 0) &&
+                                c.direct_gpu_ring && c.static_src_page[g_slot] == zc_page;
+        if (use_direct) {
+          const uint16_t ep = crossing_epoch(g, plan.pub_cid);
+          c.active_db_slot = 0xffffffffu;
+          c.active_db_seq = ep;
+          const uint32_t row_grid = plan.pub_row_is_y ? plan.gy : plan.gx;
+          const uint32_t col_grid = plan.pub_row_is_y ? plan.gx : plan.gy;
+          const bool use_strips = (c.strip_count > 1u && row_grid >= c.strip_count && (row_grid % c.strip_count) == 0u);
+          const uint32_t n_strips = use_strips ? c.strip_count : 1u;
+          const uint32_t rps = use_strips ? (row_grid / n_strips) : row_grid;
+          pub_cfg_words[0] = n_strips;
+          pub_cfg_words[1] = rps * col_grid * std::max<uint32_t>(1u, plan.gz);
+          pub_cfg_words[2] = rps;
+          pub_cfg_words[3] = 0u;
+          uint32_t cur_w = 4u + n_strips * 2u;
+          for (uint32_t s = 0; s < n_strips; ++s) {
+            DirectPushBatch dbatch = use_strips
+                ? build_direct_push_batch_strip(g, c, g_slot, s, ep)
+                : build_direct_push_batch(g, c, g_slot, ep);
+            pub_cfg_words[4u + s * 2u] = cur_w;
+            pub_cfg_words[5u + s * 2u] = dbatch.count;
+            for (uint32_t k = 0; k < dbatch.count; ++k) {
+              pub_cfg_words[cur_w++] = dbatch.off[k];
+              pub_cfg_words[cur_w++] = static_cast<uint32_t>(dbatch.tok[k]);
+              pub_cfg_words[cur_w++] = static_cast<uint32_t>(dbatch.tok[k] >> 32);
+            }
+          }
+          pub_cfg_len = cur_w;
+          pub_ring_buf = g->gpu_ring_buf;
+          pub_ring_off = g->gpu_ring_bias;
+        } else if (zc_page != MESH_PAGE_NONE && g->db_buf != nil) {
+          uint64_t seq = 0;
+          const uint32_t kind = gather_wire(c.wire_mode) ? DB_GATHER : DB_REDUCE;
+          const uint32_t db_slot = alloc_db(g, kind, plan.pub_cid, g_slot, c.pages_per_frame, c.last_page_bytes,
+                                            c.red_op, seq, false, zc_page);
+          c.active_db_slot = db_slot;
+          c.active_db_seq = seq;
+          pub_ring_buf = g->db_buf;
+          pub_ring_off = 0;
+          pub_cfg_words[0] = 1u;
+          pub_cfg_words[1] = plan.gx * plan.gy * std::max<uint32_t>(1u, plan.gz);
+          pub_cfg_words[2] = 1u;
+          pub_cfg_words[3] = 0u;
+          pub_cfg_words[4] = 6u;
+          pub_cfg_words[5] = 1u;
+          pub_cfg_words[6] = db_slot * 8u;
+          pub_cfg_words[7] = static_cast<uint32_t>(seq);
+          pub_cfg_words[8] = static_cast<uint32_t>(seq >> 32);
+          pub_cfg_len = 9u;
+        } else {
+          fallback_pub = true;
+        }
+      }
+      [enc setComputePipelineState:pso];
+      NSUInteger bidx = 0;
+      for (int i = 0; i < 8; i++) {
+        if (op.in[i] >= 0) {
+          const BufSlot &bi = g->bufs[op.in[i]];
+          [enc setBuffer:bi.mtl offset:bi.off atIndex:bidx++];
+        }
+      }
+      for (int i = 0; i < 4; i++) {
+        if (op.out[i] >= 0) {
+          const BufSlot &bo = g->bufs[op.out[i]];
+          [enc setBuffer:bo.mtl offset:bo.off atIndex:bidx++];
+        }
+      }
+      if (op.u[6] > 0u && op.u[6] <= 4u) {
+        [enc setBytes:op.f length:(static_cast<NSUInteger>(op.u[6]) * sizeof(float)) atIndex:bidx++];
+      }
+      [enc setBuffer:(pub_ring_buf != nil ? pub_ring_buf : bo0.mtl) offset:(pub_ring_buf != nil ? pub_ring_off : 0) atIndex:bidx++];
+      [enc setBuffer:(g->counter_buf != nil ? g->counter_buf : bo0.mtl) offset:(g->counter_buf != nil ? pub_done_off : 0) atIndex:bidx++];
+      [enc setBytes:pub_cfg_words length:(static_cast<NSUInteger>(pub_cfg_len) * sizeof(uint32_t)) atIndex:bidx++];
+      [enc dispatchThreadgroups:MTLSizeMake(plan.gx, plan.gy, plan.gz)
+          threadsPerThreadgroup:MTLSizeMake(plan.tx, plan.ty, plan.tz)];
+      if (fallback_pub) {
+        if (concurrent) emit_buf_barrier(enc, bo0.mtl);
+        encode_publish_only(g, enc, bo0, plan.pub_cid, g_slot, op.dtype);
+      }
       return true;
     }
     default:
@@ -13249,9 +13401,17 @@ static void op_get_rw_buffers(const mesh_graph *g, const mesh_graph_op &op, OpRW
         if (op.out[1] >= 0) op_add_r(g, rw, op.out[1]);
       }
       break;
-    case MG_OP_AIR_KERNEL:
+    case MG_OP_AIR_KERNEL: {
       if (op.u[5] != 0u && op.out[0] >= 0) op_add_r(g, rw, op.out[0]);
+      const ptrdiff_t _di = (g && !g->ops.empty()) ? (&op - g->ops.data()) : -1;
+      if (_di >= 0 && static_cast<size_t>(_di) < g->ops.size()) {
+        auto _it = g->air_op_plans.find(static_cast<uint32_t>(_di));
+        if (_it != g->air_op_plans.end() && _it->second.abi_tag == 23u && _it->second.pub_cid != UINT32_MAX) {
+          rw.has_crossing = true;
+        }
+      }
       break;
+    }
     default:
       break;
   }
@@ -15116,6 +15276,26 @@ int mesh_graph_compile(mesh_graph_t *g) {
       g->sdpa_scratch_bytes = max_sdpa;
     }
     fuse_pack_i8_pass(g);
+    if (g->world_size > 1 && !g->air_op_plans.empty()) {
+      for (auto &kv : g->air_op_plans) {
+        const uint32_t oi = kv.first;
+        AirOpDispatchPlan &pl = kv.second;
+        if (pl.abi_tag != 23u || oi >= g->ops.size()) continue;
+        const auto &op_p = g->ops[oi];
+        if (op_p.kind != MG_OP_AIR_KERNEL || op_p.out[0] < 0) continue;
+        for (size_t cj = oi + 1; cj < g->ops.size(); ++cj) {
+          auto &op_c = g->ops[cj];
+          if ((op_c.kind == MG_OP_ALLREDUCE || op_c.kind == MG_OP_CROSSING_SUM_NORM) &&
+              op_c.in[0] == op_p.out[0] && (op_c.u[3] & 1u) == 0u && op_c.u[4] != 1u &&
+              op_c.u[0] < g->crossings.size() && g->crossings[op_c.u[0]].wire_mode == MG_WIRE_GATHER) {
+            pl.pub_cid = op_c.u[0];
+            pl.pub_row_is_y = (pl.post_abi_tag & 1u);
+            op_c.u[3] |= 1u;
+            break;
+          }
+        }
+      }
+    }
     build_concurrent_waves(g);
     struct mesh_dma_caps dma_caps{};
     mesh_graph_query_dma_caps(g, &dma_caps);
@@ -15158,6 +15338,14 @@ int mesh_graph_compile(mesh_graph_t *g) {
         int tx_buf_id = -1;
         bool is_pub_op = false;
         if (op.kind == MG_OP_LINEAR_PUBLISH) { cid = op.u[3]; tx_buf_id = op.out[0]; is_pub_op = true; }
+        else if (op.kind == MG_OP_AIR_KERNEL) {
+          auto it_ap = g->air_op_plans.find(static_cast<uint32_t>(oi));
+          if (it_ap != g->air_op_plans.end() && it_ap->second.abi_tag == 23u && it_ap->second.pub_cid < nc) {
+            cid = it_ap->second.pub_cid;
+            tx_buf_id = op.out[0];
+            is_pub_op = true;
+          }
+        }
         else if (op.kind == MG_OP_WCODEC_LINEAR_PUBLISH) { cid = op.u[7]; tx_buf_id = op.out[0]; is_pub_op = true; }
         else if (op.kind == MG_OP_MOE_GROUPED_WCODEC_PUBLISH) { cid = op.u[5]; tx_buf_id = op.out[0]; is_pub_op = true; }
         else if (op.kind == MG_OP_VOCAB_ARGMAX) cid = op.u[3];
@@ -15398,6 +15586,18 @@ int mesh_graph_compile(mesh_graph_t *g) {
                 sp.grid_x = (op.u[0] + tsz_op - 1u) / tsz_op;
                 sp.compute_us = op_compute_us[oi];
                 break;
+              }
+            }
+            if (op.kind == MG_OP_AIR_KERNEL) {
+              auto it_ap = g->air_op_plans.find(static_cast<uint32_t>(oi));
+              if (it_ap != g->air_op_plans.end() && it_ap->second.abi_tag == 23u && it_ap->second.pub_cid == ci) {
+                const uint32_t rgrid = it_ap->second.pub_row_is_y ? it_ap->second.gy : it_ap->second.gx;
+                if (rgrid >= 2u) {
+                  sp.can_strip = 1u;
+                  sp.grid_x = rgrid;
+                  sp.compute_us = op_compute_us[oi];
+                  break;
+                }
               }
             }
           }
