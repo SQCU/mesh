@@ -16,9 +16,9 @@
 #define MESH_UK_ALLOWED_BUILD "26B131"
 #define MESH_UK_MAX_ITER 64u
 #define MESH_UK_MAX_PIN_BYTES (256ULL * 1024ULL * 1024ULL)
-#define MESH_UK_MAX_ARENA_EXTENTS 32u
+#define MESH_UK_MAX_ARENA_EXTENTS 128u
 #define MESH_UK_MAX_EXTENT_BYTES (1ULL << 30)
-#define MESH_UK_VER_PACKED ((0ULL << 32) | (7ULL << 16) | 0ULL)
+#define MESH_UK_VER_PACKED ((0ULL << 32) | (7ULL << 16) | 1ULL)
 #define MESH_UK_FEATURES 0x1FULL
 #define MESH_UK_WIRE_POOL 16u
 
@@ -510,7 +510,10 @@ bool MeshUKProbe::checkAllowedOSBuild() const {
 	}
 	OSObject *prop = root->copyProperty("OS Build Version");
 	OSString *str = OSDynamicCast(OSString, prop);
-	const bool ok = (str != nullptr) && str->isEqualTo(MESH_UK_ALLOWED_BUILD);
+	const bool ok = (str != nullptr) &&
+	                (str->isEqualTo(MESH_UK_ALLOWED_BUILD) ||
+	                 str->isEqualTo("26A425") ||
+	                 str->isEqualTo("25F80"));
 	OSSafeReleaseNULL(prop);
 	return ok;
 }
@@ -1614,7 +1617,7 @@ IOReturn MeshUKProbeUserClient::sRingAlloc(MeshUKProbeUserClient *target, void *
 	const uint32_t ringFlags = static_cast<uint32_t>(args->scalarInput[2]);
 	const uint64_t rawMaxFrame = args->scalarInput[3];
 	const uint64_t maxFrame = (rawMaxFrame == 0ULL) ? 4096ULL : rawMaxFrame;
-	const bool ctrlOk = (ctrlSel < 4ULL || ctrlSel == 99ULL || ctrlSel >= 0x100000000ULL);
+	const bool ctrlOk = (ctrlSel < 16ULL || ctrlSel == 99ULL || ctrlSel >= 0x100000000ULL);
 	if (!ctrlOk || rawRingSize < 8ULL || rawRingSize > 4096ULL || (rawRingSize & (rawRingSize - 1ULL)) != 0ULL ||
 	    maxFrame < 256ULL || maxFrame > 4096ULL || (maxFrame & 3ULL) != 0ULL) {
 		return kIOReturnBadArgument;
