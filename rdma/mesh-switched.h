@@ -41,7 +41,14 @@ struct mesh_switch_view {
   uint8_t reach[1u<<MESH_SWITCH_N][MESH_SWITCH_N];
 };
 
-struct mesh_switch_cable { _Alignas(64) _Atomic uint64_t queued; _Atomic float rate,page; };
+#define MESH_CABLE_DIRECT_NHI 1u
+struct mesh_switch_cable {
+  _Alignas(64) _Atomic uint64_t queued;
+  _Atomic float rate,page;
+  _Atomic uint32_t transport_flags,lane_wr_depth;
+  _Atomic float hop_alpha_us,post_alpha_us;
+};
+_Static_assert(sizeof(struct mesh_switch_cable)==64,"mesh_switch_cable");
 struct mesh_switch_bp { _Atomic uint64_t at_ns; _Atomic uint32_t wait_ns; uint32_t pad; };
 
 struct mesh_switch_entry { uint64_t at; uint32_t page,unused; };

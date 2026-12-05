@@ -198,9 +198,56 @@ static inline void mesh_nhi_post_tx_off(struct mesh_nhi_chan *ch, uint64_t arena
 	ch->tx_prod = (uint16_t)((p + 1u) & m);
 }
 
+static inline void mesh_nhi_post_tx_2frag(struct mesh_nhi_chan *ch,
+                                          uint64_t off0, uint32_t len0,
+                                          uint64_t off1, uint32_t len1) {
+	const uint16_t m = ch->mask;
+	const uint16_t p0 = ch->tx_prod;
+	const uint16_t p1 = (uint16_t)((p0 + 1u) & m);
+	volatile struct mesh_nhi_desc *d0 = &ch->tx_ring[p0];
+	d0->iova = mesh_nhi_tx_iova(ch, off0);
+	d0->ctrl = MESH_NHI_CTRL_RS | MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF2 | (len0 & 0xFFFu);
+	d0->err = 0u;
+	volatile struct mesh_nhi_desc *d1 = &ch->tx_ring[p1];
+	d1->iova = mesh_nhi_tx_iova(ch, off1);
+	d1->ctrl = MESH_NHI_CTRL_RS | MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF3 | (len1 & 0xFFFu);
+	d1->err = 0u;
+	ch->tx_prod = (uint16_t)((p0 + 2u) & m);
+}
+
 static inline void mesh_nhi_ring_tx(struct mesh_nhi_chan *ch) {
 	__asm__ volatile("dmb ishst" ::: "memory");
 	ch->tx_mmio[2] = ((uint32_t)ch->tx_prod << 16);
+}
+
+static inline bool mesh_nhi_poll_rx_2frag(struct mesh_nhi_chan *ch,
+                                          uint32_t *out_len0, uint32_t *out_len1,
+                                          uint32_t *out_err) {
+	const uint16_t m = ch->mask;
+	const uint16_t i0 = ch->rx_cons;
+	const uint16_t i1 = (uint16_t)((i0 + 1u) & m);
+	const uint32_t c1 = __atomic_load_n(&ch->rx_ring[i1].ctrl, __ATOMIC_RELAXED);
+	if ((c1 & MESH_NHI_CTRL_DD) == 0u) return false;
+	__asm__ volatile("dmb ishld" ::: "memory");
+	const uint32_t c0 = ch->rx_ring[i0].ctrl;
+	const uint32_t e0 = ch->rx_ring[i0].err;
+	const uint32_t e1 = ch->rx_ring[i1].err;
+	const uint32_t l0 = (c0 & 0xFFFu) ? (c0 & 0xFFFu) : 4096u;
+	const uint32_t l1 = (c1 & 0xFFFu) ? (c1 & 0xFFFu) : 4096u;
+	uint32_t bad = 0u;
+	if (__builtin_expect(e0 != 0u || (c0 & (MESH_NHI_CTRL_CRC_ERR | MESH_NHI_CTRL_RS)) != 0u ||
+	                     (c0 & 0xF000u) == MESH_NHI_CTRL_EOF3, 0)) {
+		bad = e0 ? e0 : (c0 | 0x80000000u);
+	}
+	if (__builtin_expect(e1 != 0u || (c1 & (MESH_NHI_CTRL_CRC_ERR | MESH_NHI_CTRL_RS)) != 0u ||
+	                     (c1 & 0xF000u) != MESH_NHI_CTRL_EOF3, 0)) {
+		bad = e1 ? e1 : (c1 | 0x80000000u);
+	}
+	ch->rx_cons = (uint16_t)((i0 + 2u) & m);
+	if (out_len0) *out_len0 = l0;
+	if (out_len1) *out_len1 = l1;
+	if (out_err) *out_err = bad;
+	return true;
 }
 
 /* Tight-spin wait for RX descriptor DD completion (zero yield overhead on P-core). */

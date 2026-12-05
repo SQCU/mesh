@@ -23,8 +23,8 @@ LIBMESH = -L.build -lmesh -Wl,-rpath,@loader_path -Wl,-rpath,@loader_path/../rdm
 	mkdir -p .build
 	cc -O2 $(WARN) -o $@ mesh-heartbeat.c
 	codesign --force --sign "$(MESH_CODESIGN_IDENTITY)" --identifier io.mesh.bridge $@ || codesign --force --sign - --identifier io.mesh.bridge $@
-.build/mesh-stat: mesh-stat.c mesh-observe.h $(MESH_H) .build/libmesh.dylib Makefile
-	cc -O2 $(WARN) -o $@ mesh-stat.c $(LIBMESH)
+.build/mesh-stat: mesh-stat.c mesh-observe.h mesh-switched.h mesh-caps.h $(MESH_H) .build/mesh-gpu-ring.o .build/libmesh.dylib Makefile
+	cc -O2 $(WARN) -o $@ mesh-stat.c .build/mesh-gpu-ring.o $(LIBMESH)
 # the switch's counters, lanes and view read from the region, one JSON line
 .build/mesh-switch-stat: mesh-switch-stat.c mesh-switched.h $(MESH_H) Makefile
 	mkdir -p .build
@@ -63,7 +63,7 @@ NCCL_API = ncclMemAlloc ncclMemFree ncclGetVersion ncclGetUniqueId ncclCommInitR
 .build/mesh-as4-ane.o: mesh-as4-ane.mm mesh-as4-ane.h Makefile
 	mkdir -p .build
 	clang++ -O3 -std=c++20 -fobjc-arc -fPIC -c mesh-as4-ane.mm -o $@
-.build/mesh-gpu-ring.o: mesh-gpu-ring.c mesh-switched.h $(MESH_H) Makefile
+.build/mesh-gpu-ring.o: mesh-gpu-ring.c mesh-switched.h mesh-caps.h $(MESH_H) Makefile
 	mkdir -p .build
 	cc -O3 $(WARN) -fPIC -c mesh-gpu-ring.c -o $@
 .build/libmesh-graph.dylib: mesh-graph.mm mesh-graph.h mesh-simdt.h mesh-simdt-bwd.h mesh-opt.h mesh-graphflow.h mesh-wcodec.h mesh-kvcodec.h mesh-agcache.h mesh-inkling2-bwd.h mesh-sme2.h mesh-as4-ane.h $(MESH_H) .build/mesh-sme2.o .build/mesh-as4-ane.o .build/mesh-gpu-ring.o .build/libmesh.dylib Makefile

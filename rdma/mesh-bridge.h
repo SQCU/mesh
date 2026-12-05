@@ -94,7 +94,7 @@ _Static_assert(offsetof(struct message,port)==36 && offsetof(struct message,vers
    shorter datagram ends hello_heard's turn */
 #define XMAGIC (0x4d595048u+131u+(1u<<12))
 #define MESH_HELLO_CAP_DIRECT_NHI 1u
-#define MESH_NHI_WR_RING 2048u
+#define MESH_NHI_WR_RING 4096u
 /* design/transport.md section 14, "A process a port": a port child's link, the child's alone (its parent's side of the
    port is struct port): its port (`index`, the parent's, by which its lane records, switch lanes, line and rings are
    the region's), its device (`device`, the provider's rdma_<interface>, and its interface's `name`) and the device's

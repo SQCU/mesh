@@ -376,7 +376,6 @@ int mesh_static_direct_build(struct mesh_ctx *ctx,const struct mesh_xfer *xfers,
 void mesh_switch_query_dma_caps(struct mesh_ctx *ctx,uint32_t gen_slots,uint32_t max_row_strips,
                                 uint32_t gpu_cores,uint32_t gpu_sram_bytes,
                                 struct mesh_dma_caps *out){
-  (void)ctx;
   if(!out)return;
   out->page_bytes=MESH_PAGE_BYTES;
   out->bulk_stride_pages=8u;
@@ -387,11 +386,43 @@ void mesh_switch_query_dma_caps(struct mesh_ctx *ctx,uint32_t gen_slots,uint32_t
   out->max_wrs_per_desc=24u;
   out->lane_wr_depth=MESH_SWITCH_FLIGHT/(2u*MESH_LINK_STREAMS*8u);
   out->max_row_strips=max_row_strips?max_row_strips:16u;
-  out->hop_alpha_us=3.5f;
-  out->doorbell_alpha_us=1.2f;
-  out->db_gather_alpha_us=8.0f;
-  out->gpu_cores=gpu_cores?gpu_cores:40u;
+  out->hop_alpha_us=2.90f;
+  out->doorbell_alpha_us=0.015f;
+  out->db_gather_alpha_us=2.0f;
+  out->gpu_cores=gpu_cores?gpu_cores:12u;
   out->gpu_sram_bytes=gpu_sram_bytes?gpu_sram_bytes:32768u;
+
+  struct hdr *m=ctx?ctx->M:NULL;
+  if(!m)return;
+  struct mesh_switch *sw=mesh_switch_of(m);
+  uint64_t line[MESH_PORTS];
+  mesh_switch_ports_read(sw,line);
+
+  uint32_t n_serving=0u,n_nhi=0u,min_depth=UINT32_MAX;
+  float max_hop_us=0.0f,max_post_us=0.0f;
+  for(uint32_t p=0u;p<MESH_PORTS;p++){
+    if(mesh_port_state(line[p])!=CHILD_SERVING)continue;
+    n_serving++;
+    const struct mesh_switch_cable *cb=sw->cable+p;
+    const uint32_t tf=atomic_load_explicit(&cb->transport_flags,memory_order_acquire);
+    if(tf&MESH_CABLE_DIRECT_NHI)n_nhi++;
+    const uint32_t d=atomic_load_explicit(&cb->lane_wr_depth,memory_order_acquire);
+    if(d>0u && d<min_depth)min_depth=d;
+    const float h=atomic_load_explicit(&cb->hop_alpha_us,memory_order_relaxed);
+    if(h>max_hop_us)max_hop_us=h;
+    const float po=atomic_load_explicit(&cb->post_alpha_us,memory_order_relaxed);
+    if(po>max_post_us)max_post_us=po;
+  }
+  if(n_serving>0u){
+    const int all_nhi=(n_nhi==n_serving);
+    if(min_depth<UINT32_MAX)out->lane_wr_depth=min_depth;
+    else if(all_nhi)out->lane_wr_depth=254u;
+    if(max_hop_us>0.05f)out->hop_alpha_us=max_hop_us;
+    else out->hop_alpha_us=all_nhi?2.90f:4.92f;
+    if(max_post_us>0.001f)out->doorbell_alpha_us=max_post_us;
+    else out->doorbell_alpha_us=all_nhi?0.015f:1.2f;
+    out->db_gather_alpha_us=all_nhi?2.0f:8.0f;
+  }
 }
 
 int mesh_switch_query_link_summary(struct mesh_ctx *ctx,const uint32_t *dst_nodes,uint32_t n_dst,
@@ -418,6 +449,7 @@ int mesh_switch_query_link_summary(struct mesh_ctx *ctx,const uint32_t *dst_node
   if(!n_peers)return 0;
 
   double port_rate[MESH_PORTS];
+  double nominal_fallback=4.74;
   for(uint32_t p=0u;p<MESH_PORTS;p++){
     port_rate[p]=0.0;
     if(mesh_port_state(line[p])!=CHILD_SERVING)continue;
@@ -425,7 +457,10 @@ int mesh_switch_query_link_summary(struct mesh_ctx *ctx,const uint32_t *dst_node
     const struct mesh_switch_link *k=mesh_switch_link_of((struct mesh_switch_view *)v,v->self,peer);
     const double nominal=(k && k->rate>0.0)?(k->rate/(double)(k->cables?k->cables:1u)):0.0;
     const double measured=(double)atomic_load_explicit(&sw->cable[p].rate,memory_order_relaxed);
-    port_rate[p]=measured>0.0?measured:(nominal>0.0?nominal:8.5);
+    const uint64_t l_bps=atomic_load_explicit(&mesh_lanes_at(m,p*MESH_LINK_STREAMS)->bandwidth,memory_order_relaxed);
+    const double link_gbs=(l_bps>0u)?((double)l_bps/8e9*0.948):0.0;
+    port_rate[p]=measured>0.0?measured:(nominal>0.0?nominal:(link_gbs>0.0?link_gbs:4.74));
+    if(port_rate[p]>0.0)nominal_fallback=port_rate[p];
   }
 
   const uint32_t v_nodes_raw=__atomic_load_n(&v->nodes,__ATOMIC_RELAXED);
@@ -492,7 +527,7 @@ int mesh_switch_query_link_summary(struct mesh_ctx *ctx,const uint32_t *dst_node
       double bw_them_fwd=0.0,bw_them_rev=0.0;
       for(uint32_t l=0u;l<v->links && l<MESH_SWITCH_LINKS;l++){
         const struct mesh_switch_link *lk=v->link+l;
-        const double lrate=(lk->rate>0.0)?lk->rate:(8.5*(double)(lk->cables?lk->cables:1u));
+        const double lrate=(lk->rate>0.0)?lk->rate:(nominal_fallback*(double)(lk->cables?lk->cables:1u));
         if(lk->from==nb && lk->to==dn)bw_them_fwd+=lrate;
         else if(lk->to==nb && lk->from==dn)bw_them_rev+=lrate;
       }
@@ -505,7 +540,7 @@ int mesh_switch_query_link_summary(struct mesh_ctx *ctx,const uint32_t *dst_node
     }
 
     uint32_t peer_hops=1u,peer_extra_h=0u;
-    double peer_mh_bw=8.5,peer_mp_bw=8.5;
+    double peer_mh_bw=nominal_fallback,peer_mp_bw=nominal_fallback;
     if(n_dir>0u){
       n_direct++;
       peer_hops=1u;
@@ -522,7 +557,7 @@ int mesh_switch_query_link_summary(struct mesh_ctx *ctx,const uint32_t *dst_node
       n_relayed++;
       const uint32_t di=mesh_switch_index(v,dn);
       peer_hops=(di<v_n && hop_dist[di]<UINT32_MAX && hop_dist[di]>=2u)?hop_dist[di]:2u;
-      peer_mh_bw=(best_relay_bw>0.0)?best_relay_bw:8.5;
+      peer_mh_bw=(best_relay_bw>0.0)?best_relay_bw:nominal_fallback;
       peer_mp_bw=(sum_relay_bw>0.0)?sum_relay_bw:peer_mh_bw;
       peer_extra_h=0u;
       used_port_mask|=relay_mask;
@@ -537,7 +572,7 @@ int mesh_switch_query_link_summary(struct mesh_ctx *ctx,const uint32_t *dst_node
   out->n_direct_peers=n_direct;
   out->n_relayed_peers=n_relayed;
   out->max_hop=max_hop?max_hop:1u;
-  out->min_hop_bw_gbs=(float)(isfinite(min_mh_bw)?min_mh_bw:8.5);
+  out->min_hop_bw_gbs=(float)(isfinite(min_mh_bw)?min_mh_bw:nominal_fallback);
   out->multipath_bw_gbs=(float)(isfinite(min_mp_bw)?min_mp_bw:out->min_hop_bw_gbs);
   out->extra_mp_hops=extra_mp_hops;
   out->active_direct_ports=(uint32_t)__builtin_popcount(used_port_mask);

@@ -516,7 +516,7 @@ static inline float mesh_caps_wire_us(const struct mesh_dma_caps *caps,
   const float bytes = (float)pages * (float)(caps->page_bytes ? caps->page_bytes : 4096u);
   const float h_min = (float)(link->max_hop ? link->max_hop : 1u);
   const float hop_alpha = caps->hop_alpha_us;
-  const float bw_mh = (link->min_hop_bw_gbs > 0.05f) ? link->min_hop_bw_gbs : 8.5f;
+  const float bw_mh = (link->min_hop_bw_gbs > 0.05f) ? link->min_hop_bw_gbs : 4.74f;
   const float bw_mp = (link->multipath_bw_gbs > 0.05f) ? link->multipath_bw_gbs : bw_mh;
   if (multipath != 0u) {
     return (h_min + (float)link->extra_mp_hops) * hop_alpha + bytes / (bw_mp * 1000.0f);
@@ -1249,9 +1249,9 @@ static inline struct mesh_dma_caps mesh_dma_caps_m6_tb4_ip(uint32_t gen_slots) {
 
 static inline struct mesh_dma_caps mesh_dma_caps_m6_nhi_el1(uint32_t gen_slots) {
   struct mesh_dma_caps c = mesh_dma_caps_m6_tb4_rdma(gen_slots);
-  c.lane_wr_depth      = 512u;
-  c.hop_alpha_us       = 1.2f;
-  c.doorbell_alpha_us  = 0.25f;
+  c.lane_wr_depth      = 254u;
+  c.hop_alpha_us       = 2.90f;
+  c.doorbell_alpha_us  = 0.015f;
   c.db_gather_alpha_us = 2.0f;
   return c;
 }
