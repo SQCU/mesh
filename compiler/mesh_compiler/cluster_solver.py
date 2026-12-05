@@ -196,14 +196,13 @@ class RuntimeCapabilityMatrix:
         if mesh.group_size(assign.ep_axes) == 1:
             return ("none",)
         if (
-            self.allow_metal_rdma_ep
-            and set(assign.ep_axes).issubset(assign.dp_axes)
-            and all(mesh.axis(a).domain == "tb5_rdma" for a in assign.ep_axes)
+            set(assign.ep_axes).issubset(assign.dp_axes)
+            and all(mesh.axis(a).domain in ("tb5_rdma", "mesh0_one_sided_write") for a in assign.ep_axes)
         ):
             from .metal_ep_rdma import SUPPORTED_EP_SIZES
 
             if mesh.group_size(assign.ep_axes) in SUPPORTED_EP_SIZES:
-                return ("ag_rs_bf16", "metal_rdma_ep")
+                return ("metal_rdma_ep",)
         if (
             self.allow_mesh_ipc_p2p
             and set(assign.ep_axes).issubset(assign.dp_axes)
@@ -212,8 +211,8 @@ class RuntimeCapabilityMatrix:
                 for a in assign.ep_axes
             )
         ):
-            return ("ag_rs_bf16", "mesh_ipc_p2p")
-        return ("ag_rs_bf16",)
+            return ("mesh_ipc_p2p",)
+        return ("metal_rdma_ep",) if all(mesh.axis(a).domain in ("tb5_rdma", "mesh0_one_sided_write") for a in assign.ep_axes) else ("ag_rs_bf16",)
 
     def admits_wire(self, backend: str, wire: str) -> bool:
         codec = CODEC_DEFINITIONS.get(wire)

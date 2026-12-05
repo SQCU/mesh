@@ -1746,9 +1746,9 @@ def extract_edge_timing_duals(
     edge_durations_us: dict[str, float],
     edge_bytes: dict[str, float],
     *,
-    dram_bw_gbs: float = 819.0,
-    link_gbs: float = 10.0,
-    link_latency_us: float = 1.5,
+    dram_bw_gbs: float = 142.0,
+    link_gbs: float = 4.74,
+    link_latency_us: float | None = None,
 ) -> tuple[float, dict[str, Any]]:
     """Compute exact ASAP/ALAP critical-path makespan and per-edge timing duals for ``AlgIR``.
 
@@ -1760,6 +1760,11 @@ def extract_edge_timing_duals(
     """
     from .magnitude_ir import AlgContractNode, AlgCrossingNode, AlgOnlineMonoidNode, EdgeTimingDual
 
+    eff_link_lat_us = (
+        float(link_latency_us)
+        if link_latency_us is not None
+        else float(DmaDriverCaps.from_live_mesh0().hop_alpha_us)
+    )
     nodes = list(alg_ir.nodes)
     if not nodes:
         return 0.0, {}
@@ -1854,7 +1859,7 @@ def extract_edge_timing_duals(
                     slack_us=tot_slack,
                     contended_units=unit,
                     link_gbs=link_gbs if is_comm else 0.0,
-                    link_latency_us=link_latency_us if is_comm else 0.0,
+                    link_latency_us=eff_link_lat_us if is_comm else 0.0,
                     is_critical=is_crit,
                 )
 
@@ -1869,8 +1874,8 @@ def solve_crossing_transports_for_dag(
     dma_caps: DmaDriverCaps | None = None,
     src_rank: Any = 0,
     world_size: int | None = None,
-    link_gbs: float = 10.0,
-    link_latency_us: float = 1.5,
+    link_gbs: float = 4.74,
+    link_latency_us: float | None = None,
     edge_bytes: Mapping[str, float] | None = None,
     edge_durations_us: Mapping[str, float] | None = None,
     default_bpe: float = 2.0,
@@ -1882,7 +1887,9 @@ def solve_crossing_transports_for_dag(
     """
     from .magnitude_ir import AlgContractNode, AlgCrossingNode
 
-    caps = dma_caps if dma_caps is not None else DmaDriverCaps.default_mesh0()
+    caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
+    if link_latency_us is None:
+        link_latency_us = float(caps.hop_alpha_us)
     eb_map = edge_bytes or {}
     ed_map = edge_durations_us or {}
     nodes = list(getattr(dag, "nodes", ()))
