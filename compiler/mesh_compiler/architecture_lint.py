@@ -2,17 +2,19 @@
 """Architectural Regression Linter for ``mesh_compiler`` and ``rdma/``.
 
 Pure-Python stdlib static & dispatch-closure verifier (zero ``numpy``, zero
-``torch``, zero ``subprocess``) enforcing 13 architectural invariants split
+``torch``, zero ``subprocess``) enforcing 14 architectural invariants split
 into two tiers:
 
 - **Tier 1 (``hard_zero``)**: zero-tolerance architectural invariants
   (no ``numpy`` imports, no raw ``SasserProgram`` cubins outside
   ``sm120_vreg_ir.py``, single FX lifter, no hardcoded SKU/bandwidth magic
   outside ``hardware_model.py``, no ``/tmp`` paths, C/Python ``MG_OP_*`` ABI
-  parity, hardware-free core IR modules, and closed ``LoweringISA`` dispatch).
+  parity, hardware-free core IR modules, closed ``LoweringISA`` dispatch,
+  zero direct emitter bypasses, zero manual ``CodecExpr`` unwrap loops, and
+  no opt-in solver shadow flags).
 - **Tier 2 (``ratchet``)**: monotonic shrinking per-file ceilings (core-IR
-  backend imports, direct emitter bypasses, SM120 eager PyTorch compute
-  fallbacks, manual ``CodecExpr`` unwrap loops, and monolith LoC caps).
+  backend imports, SM120 eager PyTorch compute fallbacks, and monolith LoC
+  caps).
 
 Run standalone from the repository root::
 
@@ -144,19 +146,27 @@ CODEC_UNWRAP_ALLOWLIST: frozenset[str] = frozenset(
     {"codec_algebra.py", "codec_micro_ir.py", "codec_optimizer.py"}
 )
 
+FORBIDDEN_OPT_IN_SOLVER_FLAGS: frozenset[str] = frozenset(
+    {
+        "use_solved_tile_graph",
+        "use_solver_dispatch",
+        "enable_graph_lowering_dp",
+    }
+)
+
+OPT_IN_SOLVER_FLAG_ALLOWLIST: frozenset[str] = frozenset(
+    {"architecture_lint.py", "ir_oracle.py"}
+)
+
 # Tier 2 monotonic ratchet ceilings (filename -> max allowed count; unlisted = 0).
 CORE_IR_BACKEND_IMPORTS_BASELINE: dict[str, int] = {
     "numerics_ir.py": 1,
 }
 
-DIRECT_EMITTER_BYPASS_BASELINE: dict[str, int] = {}
-
 SM120_EAGER_FALLBACK_BASELINE: dict[str, int] = {
     "sm120_cp_softmax.py": 3,
     "sm120_moe_sass.py": 2,
 }
-
-CODEC_UNWRAP_LOOP_BASELINE: dict[str, int] = {}
 
 MONOLITH_LOC_DEFAULT_CEILING: int = 3500
 MONOLITH_LOC_SLACK_MARGIN: int = 300
@@ -226,7 +236,7 @@ class RuleReport:
 
 @dataclass(frozen=True)
 class ArchitectureLintReport:
-    """Aggregate report across all 13 architectural regression gates."""
+    """Aggregate report across all 14 architectural regression gates."""
 
     ok: bool
     rules: tuple[RuleReport, ...]
@@ -516,7 +526,7 @@ def _evaluate_ratchet(
 
 
 # ============================================================================
-# Tier 1 — Hard-Zero Gates (Rules 1-8)
+# Tier 1 — Hard-Zero Gates (Rules 1-11)
 # ============================================================================
 
 
@@ -1194,8 +1204,201 @@ def _check_closed_lowering_isa_dispatch(
     )
 
 
+def _check_zero_direct_emitter_bypasses(
+    modules: Sequence[_ModuleEntry],
+) -> RuleReport:
+    rule = "zero_direct_emitter_bypasses"
+    violations: list[LintViolation] = []
+    checked = 0
+
+    for mod in modules:
+        if mod.name in DIRECT_EMITTER_ALLOWLIST:
+            continue
+        checked += 1
+        if (
+            "to_sm120_cuda" not in mod.source
+            and "air_metallib" not in mod.source
+        ):
+            continue
+        if _DIRECT_EMITTER_PREFILTER_RE.search(mod.source) is None:
+            continue
+        file_hits: list[tuple[int, str]] = []
+        for node in ast.walk(mod.tree):
+            if not isinstance(node, ast.Call):
+                continue
+            callee: str | None = None
+            if isinstance(node.func, ast.Name):
+                callee = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                callee = node.func.attr
+            if callee is not None and callee in DIRECT_EMITTER_FUNCTIONS:
+                file_hits.append((node.lineno, callee))
+        for lineno, callee in sorted(file_hits):
+            violations.append(
+                LintViolation(
+                    rule=rule,
+                    tier=TIER_HARD_ZERO,
+                    path=mod.rel_path,
+                    lineno=lineno,
+                    message=(
+                        f"direct emitter bypass '{callee}(...)' outside "
+                        "solver_dispatch.py"
+                    ),
+                )
+            )
+
+    return RuleReport(
+        rule=rule,
+        tier=TIER_HARD_ZERO,
+        ok=len(violations) == 0,
+        checked=checked,
+        violations=tuple(violations),
+        detail="0 direct emitter bypasses outside solver_dispatch.py",
+    )
+
+
+def _check_zero_codec_unwrap_loops(
+    modules: Sequence[_ModuleEntry],
+) -> RuleReport:
+    rule = "zero_codec_unwrap_loops"
+    violations: list[LintViolation] = []
+    checked = 0
+    unwrap_pair = frozenset({"DiagonalGauge", "OrthoWrap"})
+
+    for mod in modules:
+        if mod.name in CODEC_UNWRAP_ALLOWLIST:
+            continue
+        checked += 1
+        if (
+            "while " not in mod.source
+            or "isinstance" not in mod.source
+            or "DiagonalGauge" not in mod.source
+            or "OrthoWrap" not in mod.source
+            or _CODEC_UNWRAP_PREFILTER_RE.search(mod.source) is None
+        ):
+            continue
+        hit_lines: list[int] = []
+        for node in ast.walk(mod.tree):
+            if not isinstance(node, ast.While):
+                continue
+            for sub in ast.walk(node.test):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Name)
+                    and sub.func.id == "isinstance"
+                    and len(sub.args) >= 2
+                ):
+                    if unwrap_pair <= _collect_type_names(sub.args[1]):
+                        hit_lines.append(node.lineno)
+                        break
+        for lineno in sorted(hit_lines):
+            violations.append(
+                LintViolation(
+                    rule=rule,
+                    tier=TIER_HARD_ZERO,
+                    path=mod.rel_path,
+                    lineno=lineno,
+                    message=(
+                        "manual while isinstance(..., (DiagonalGauge, OrthoWrap)) "
+                        "unwrap loop outside codec core"
+                    ),
+                )
+            )
+
+    return RuleReport(
+        rule=rule,
+        tier=TIER_HARD_ZERO,
+        ok=len(violations) == 0,
+        checked=checked,
+        violations=tuple(violations),
+        detail="0 manual DiagonalGauge/OrthoWrap unwrap loops outside codec core",
+    )
+
+
+def _check_no_opt_in_solver_flags(
+    modules: Sequence[_ModuleEntry],
+) -> RuleReport:
+    rule = "no_opt_in_solver_flags"
+    violations: list[LintViolation] = []
+    checked = 0
+
+    for mod in modules:
+        if mod.name in OPT_IN_SOLVER_FLAG_ALLOWLIST:
+            continue
+        checked += 1
+        if not any(flag in mod.source for flag in FORBIDDEN_OPT_IN_SOLVER_FLAGS):
+            continue
+        doc_ids = mod.docstring_node_ids
+        seen: set[tuple[int, str]] = set()
+        file_hits: list[tuple[int, str, str]] = []
+        for node in ast.walk(mod.tree):
+            flag_name: str | None = None
+            kind: str = ""
+            lineno: int = 0
+            if isinstance(node, ast.arg) and node.arg in FORBIDDEN_OPT_IN_SOLVER_FLAGS:
+                flag_name = node.arg
+                kind = "parameter"
+                lineno = node.lineno
+            elif (
+                isinstance(node, ast.keyword)
+                and node.arg is not None
+                and node.arg in FORBIDDEN_OPT_IN_SOLVER_FLAGS
+            ):
+                flag_name = node.arg
+                kind = "keyword argument"
+                lineno = node.lineno
+            elif (
+                isinstance(node, ast.Attribute)
+                and node.attr in FORBIDDEN_OPT_IN_SOLVER_FLAGS
+            ):
+                flag_name = node.attr
+                kind = "attribute"
+                lineno = node.lineno
+            elif isinstance(node, ast.Name) and node.id in FORBIDDEN_OPT_IN_SOLVER_FLAGS:
+                flag_name = node.id
+                kind = "identifier"
+                lineno = node.lineno
+            elif (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and id(node) not in doc_ids
+                and node.value in FORBIDDEN_OPT_IN_SOLVER_FLAGS
+            ):
+                flag_name = node.value
+                kind = "string flag"
+                lineno = node.lineno
+            if flag_name is not None and (lineno, flag_name) not in seen:
+                seen.add((lineno, flag_name))
+                file_hits.append((lineno, flag_name, kind))
+        for lineno, flag_name, kind in sorted(file_hits):
+            violations.append(
+                LintViolation(
+                    rule=rule,
+                    tier=TIER_HARD_ZERO,
+                    path=mod.rel_path,
+                    lineno=lineno,
+                    message=(
+                        f"forbidden opt-in solver shadow flag {kind} {flag_name!r}; "
+                        "SolvedTileGraph and solver_dispatch must be unconditional"
+                    ),
+                )
+            )
+
+    return RuleReport(
+        rule=rule,
+        tier=TIER_HARD_ZERO,
+        ok=len(violations) == 0,
+        checked=checked,
+        violations=tuple(violations),
+        detail=(
+            "0 opt-in solver shadow flags "
+            f"({', '.join(sorted(FORBIDDEN_OPT_IN_SOLVER_FLAGS))})"
+        ),
+    )
+
+
 # ============================================================================
-# Tier 2 — Monotonic Ratchet Gates (Rules 9-13)
+# Tier 2 — Monotonic Ratchet Gates (Rules 12-14)
 # ============================================================================
 
 
@@ -1253,61 +1456,6 @@ def _check_core_ir_backend_imports_ratchet(
     )
 
 
-def _check_direct_emitter_bypass_ratchet(
-    modules: Sequence[_ModuleEntry],
-    *,
-    strict_ratchets: bool,
-) -> RuleReport:
-    rule = "direct_emitter_bypass_ratchet"
-    counts: dict[str, int] = {}
-    hits: dict[str, list[tuple[int, str]]] = {}
-    rel_paths: dict[str, str] = {}
-    checked = 0
-
-    for mod in modules:
-        if mod.name in DIRECT_EMITTER_ALLOWLIST:
-            continue
-        checked += 1
-        rel_paths[mod.name] = mod.rel_path
-        if (
-            "to_sm120_cuda" not in mod.source
-            and "air_metallib" not in mod.source
-        ):
-            continue
-        if _DIRECT_EMITTER_PREFILTER_RE.search(mod.source) is None:
-            continue
-        file_hits: list[tuple[int, str]] = []
-        for node in ast.walk(mod.tree):
-            if not isinstance(node, ast.Call):
-                continue
-            callee: str | None = None
-            if isinstance(node.func, ast.Name):
-                callee = node.func.id
-            elif isinstance(node.func, ast.Attribute):
-                callee = node.func.attr
-            if callee is not None and callee in DIRECT_EMITTER_FUNCTIONS:
-                file_hits.append((node.lineno, callee))
-        if file_hits:
-            file_hits.sort()
-            counts[mod.name] = len(file_hits)
-            hits[mod.name] = file_hits
-
-    return _evaluate_ratchet(
-        rule=rule,
-        baseline=DIRECT_EMITTER_BYPASS_BASELINE,
-        counts=counts,
-        per_file_hits=hits,
-        rel_paths=rel_paths,
-        checked=checked,
-        strict_ratchets=strict_ratchets,
-        detail=(
-            f"direct emitter bypasses outside solver_dispatch "
-            f"(observed={sum(counts.values())}, "
-            f"ceiling={sum(DIRECT_EMITTER_BYPASS_BASELINE.values())})"
-        ),
-    )
-
-
 def _check_sm120_eager_fallback_ratchet(
     modules: Sequence[_ModuleEntry],
     *,
@@ -1355,68 +1503,6 @@ def _check_sm120_eager_fallback_ratchet(
             f"eager PyTorch compute ops in sm120_*.py "
             f"(observed={sum(counts.values())}, "
             f"ceiling={sum(SM120_EAGER_FALLBACK_BASELINE.values())})"
-        ),
-    )
-
-
-def _check_codec_unwrap_loop_ratchet(
-    modules: Sequence[_ModuleEntry],
-    *,
-    strict_ratchets: bool,
-) -> RuleReport:
-    rule = "codec_unwrap_loop_ratchet"
-    counts: dict[str, int] = {}
-    hits: dict[str, list[tuple[int, str]]] = {}
-    rel_paths: dict[str, str] = {}
-    checked = 0
-    unwrap_pair = frozenset({"DiagonalGauge", "OrthoWrap"})
-
-    for mod in modules:
-        if mod.name in CODEC_UNWRAP_ALLOWLIST:
-            continue
-        checked += 1
-        rel_paths[mod.name] = mod.rel_path
-        if (
-            "while " not in mod.source
-            or "isinstance" not in mod.source
-            or "DiagonalGauge" not in mod.source
-            or "OrthoWrap" not in mod.source
-            or _CODEC_UNWRAP_PREFILTER_RE.search(mod.source) is None
-        ):
-            continue
-        file_hits: list[tuple[int, str]] = []
-        for node in ast.walk(mod.tree):
-            if not isinstance(node, ast.While):
-                continue
-            for sub in ast.walk(node.test):
-                if (
-                    isinstance(sub, ast.Call)
-                    and isinstance(sub.func, ast.Name)
-                    and sub.func.id == "isinstance"
-                    and len(sub.args) >= 2
-                ):
-                    if unwrap_pair <= _collect_type_names(sub.args[1]):
-                        file_hits.append(
-                            (node.lineno, "while isinstance(..., (DiagonalGauge, OrthoWrap))")
-                        )
-                        break
-        if file_hits:
-            file_hits.sort()
-            counts[mod.name] = len(file_hits)
-            hits[mod.name] = file_hits
-
-    return _evaluate_ratchet(
-        rule=rule,
-        baseline=CODEC_UNWRAP_LOOP_BASELINE,
-        counts=counts,
-        per_file_hits=hits,
-        rel_paths=rel_paths,
-        checked=checked,
-        strict_ratchets=strict_ratchets,
-        detail=(
-            f"manual DiagonalGauge/OrthoWrap unwrap loops "
-            f"(observed={sum(counts.values())}, "
-            f"ceiling={sum(CODEC_UNWRAP_LOOP_BASELINE.values())})"
         ),
     )
 
@@ -1499,13 +1585,13 @@ def run_architecture_lint(
     strict_ratchets: bool = False,
     check_dispatch_closure: bool = True,
 ) -> ArchitectureLintReport:
-    """Run all 13 architectural regression rules and return a frozen report."""
+    """Run all 14 architectural regression rules and return a frozen report."""
     t0 = time.perf_counter()
     root = (repo_root or default_repo_root()).resolve()
     modules = _load_python_modules(root)
 
     rules: tuple[RuleReport, ...] = (
-        # Tier 1: Hard-Zero Gates
+        # Tier 1: Hard-Zero Gates (11 rules)
         _check_zero_numpy_imports(modules),
         _check_zero_raw_sasser_cubins(modules),
         _check_single_fx_lifter(modules),
@@ -1517,20 +1603,15 @@ def run_architecture_lint(
             modules,
             check_dispatch_closure=check_dispatch_closure,
         ),
-        # Tier 2: Monotonic Ratchet Gates
+        _check_zero_direct_emitter_bypasses(modules),
+        _check_zero_codec_unwrap_loops(modules),
+        _check_no_opt_in_solver_flags(modules),
+        # Tier 2: Monotonic Ratchet Gates (3 rules)
         _check_core_ir_backend_imports_ratchet(
             modules,
             strict_ratchets=strict_ratchets,
         ),
-        _check_direct_emitter_bypass_ratchet(
-            modules,
-            strict_ratchets=strict_ratchets,
-        ),
         _check_sm120_eager_fallback_ratchet(
-            modules,
-            strict_ratchets=strict_ratchets,
-        ),
-        _check_codec_unwrap_loop_ratchet(
             modules,
             strict_ratchets=strict_ratchets,
         ),
@@ -1594,19 +1675,19 @@ __all__ = [
     "BACKEND_MODULE_EXACT",
     "BACKEND_MODULE_PREFIXES",
     "CODEC_UNWRAP_ALLOWLIST",
-    "CODEC_UNWRAP_LOOP_BASELINE",
     "CORE_HW_FREE_MODULES",
     "CORE_IR_BACKEND_IMPORTS_BASELINE",
     "CSRC_SOURCE_EXTENSIONS",
     "DIRECT_EMITTER_ALLOWLIST",
-    "DIRECT_EMITTER_BYPASS_BASELINE",
     "DIRECT_EMITTER_FUNCTIONS",
     "EAGER_TORCH_COMPUTE_OPS",
+    "FORBIDDEN_OPT_IN_SOLVER_FLAGS",
     "LintViolation",
     "MG_OP_DEF_ALLOWLIST",
     "MONOLITH_LOC_BASELINES",
     "MONOLITH_LOC_DEFAULT_CEILING",
     "MONOLITH_LOC_SLACK_MARGIN",
+    "OPT_IN_SOLVER_FLAG_ALLOWLIST",
     "RAW_SASSER_ALLOWLIST",
     "RDMA_SOURCE_EXTENSIONS",
     "RuleReport",

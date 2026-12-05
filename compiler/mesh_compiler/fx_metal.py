@@ -7666,7 +7666,6 @@ def lower_fx_to_mesh_ir(
     fabric: Any = None,
     participants: Sequence[Any] | None = None,
     coded_ir: Any = None,
-    enable_graph_lowering_dp: bool = False,
 ) -> MeshIRGraph:
     """Lower a torch.export.ExportedProgram into an optimized MeshIRGraph without needing Metal runtime."""
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
@@ -7688,8 +7687,7 @@ def lower_fx_to_mesh_ir(
     )
     if world_size > 1:
         _schedule_mesh_ir_fabric_collectives(ir_graph, world_size, fabric=fabric, participants=participants)
-    if enable_graph_lowering_dp:
-        solve_metal_graph_lowering_plan(ir_graph, node_arch=node_arch or hardware)
+    solve_metal_graph_lowering_plan(ir_graph, node_arch=node_arch or hardware)
     return ir_graph
 
 
@@ -9522,7 +9520,6 @@ def compile_fx_to_metal(
     fabric: Any = None,
     participants: Sequence[Any] | None = None,
     coded_ir: Any = None,
-    enable_graph_lowering_dp: bool = False,
 ) -> CompiledFXMetal:
     """Compile a torch.export.ExportedProgram end-to-end into ONE single native Metal command buffer."""
     if hardware is None and node_arch is None:
@@ -9580,8 +9577,7 @@ def compile_fx_to_metal(
         allow_air_casts=(lowering_backend != "msl"),
         coded_ir=coded_ir,
     )
-    if enable_graph_lowering_dp:
-        solve_metal_graph_lowering_plan(ir_graph, node_arch=node_arch or hardware)
+    solve_metal_graph_lowering_plan(ir_graph, node_arch=node_arch or hardware)
     output_specs = [
         (on.name, on.name, torch.int32 if on.meta["val"].dtype == torch.int64 else on.meta["val"].dtype)
         for on in output_nodes

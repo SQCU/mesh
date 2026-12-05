@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import inspect
 import math
 import random
 import struct
@@ -1488,6 +1489,13 @@ def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
             for _oid, _art in lowered_tg.artifacts:
                 assert len(_art.launch_contracts) >= 1
         checks += 1
+
+    # Unconditional SolvedTileGraph signature proof: no opt-in Metal shadow flags
+    from .fx_metal import compile_fx_to_metal, lower_fx_to_mesh_ir
+
+    assert "enable_graph_lowering_dp" not in inspect.signature(lower_fx_to_mesh_ir).parameters
+    assert "enable_graph_lowering_dp" not in inspect.signature(compile_fx_to_metal).parameters
+    checks += 2
 
     return OracleSuiteResult(
         name="7_multi_isa_solver_dispatch",

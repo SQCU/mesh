@@ -1763,8 +1763,6 @@ class CompiledSM120MeshGraph:
         *,
         min_snr_db: float = 28.0,
         use_cuda_graph: bool = False,
-        use_solver_dispatch: bool = False,
-        use_solved_tile_graph: bool = False,
         sample_inputs: Sequence[torch.Tensor] | None = None,
         input_names: Sequence[str] | None = None,
         output_names: Sequence[str] | None = None,
@@ -1787,8 +1785,6 @@ class CompiledSM120MeshGraph:
         )
 
         self.min_snr_db, self.use_cuda_graph, self.world_size = float(min_snr_db), bool(use_cuda_graph), int(world_size)
-        self.use_solved_tile_graph = bool(use_solved_tile_graph)
-        self.use_solver_dispatch = bool(use_solver_dispatch or use_solved_tile_graph)
         self.solved_tile_graph: Any = None
         self.rank = int(rank)
         self.wire_codec_name = str(wire_codec)
@@ -1829,10 +1825,11 @@ class CompiledSM120MeshGraph:
                 ec_cur = nd.attrs.get("contract")
                 is_codec_lin = isinstance(nd.attrs.get("weight_codec"), CodecExpr)
                 is_solver_lin = (
-                    (self.use_solver_dispatch or bool(nd.attrs.get("use_solver_dispatch") or nd.attrs.get("solver_dispatch")))
-                    and (
-                        int(nd.kind) in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR)
-                        or (ec_cur is not None and ec_cur.compute_atom == TensorAtom.BF16)
+                    int(nd.kind) in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR)
+                    or (
+                        ec_cur is not None
+                        and ec_cur.compute_atom == TensorAtom.BF16
+                        and (ec_cur.a_domain is None or ec_cur.a_domain.primary_atom == TensorAtom.BF16)
                     )
                 )
                 if is_codec_lin or is_solver_lin:
@@ -1931,15 +1928,19 @@ class CompiledSM120MeshGraph:
         self._io_param_slots: list[tuple[int, str]] = []
         self._io_output_specs: list[tuple[int, str, tuple[int, ...], torch.dtype]] = []
 
-        if self.use_solved_tile_graph:
-            from .fx_lower import lift_mesh_ir_to_tile_graph
-            from .graph_lowering_dp import STD_BF16_STATE, compile_to_solved_tile_graph
-            from .hardware_model import RTX_5090_NODE
-            lift_mesh_ir_to_tile_graph(self.ir_graph)
-            solved = compile_to_solved_tile_graph(self.ir_graph, RTX_5090_NODE, candidate_states=(STD_BF16_STATE,), input_names=self.user_ph_names, output_names=self.out_names)
-            self._compile_ir_to_native_schedule(solved=solved)
-        else:
-            self._compile_ir_to_native_schedule()
+        from .fx_lower import lift_mesh_ir_to_tile_graph
+        from .graph_lowering_dp import compile_to_solved_tile_graph
+        from .hardware_model import RTX_5090_NODE
+
+        self._fold_static_weight_packs()
+        lift_mesh_ir_to_tile_graph(self.ir_graph)
+        solved = compile_to_solved_tile_graph(
+            self.ir_graph,
+            RTX_5090_NODE,
+            input_names=self.user_ph_names,
+            output_names=self.out_names,
+        )
+        self._compile_ir_to_native_schedule(solved)
         self.fused_ops = self.num_ops = len(self.op_descs)
 
     @classmethod
@@ -1951,7 +1952,6 @@ class CompiledSM120MeshGraph:
         from .numerics_ir import MeshIRGraph
         obj = cls.__new__(cls)
         obj.min_snr_db, obj.use_cuda_graph, obj.world_size = 28.0, bool(use_cuda_graph), 1
-        obj.use_solved_tile_graph = obj.use_solver_dispatch = True
         obj.solved_tile_graph, obj.rank, obj.wire_codec_name = solved, 0, "had6_pk"
         obj.collective_transport = obj.fabric = obj.participants = None
         obj.collective_bindings, obj.solver_artifacts, obj.total_exposed_comm_us = (), (), 0.0
@@ -1967,7 +1967,7 @@ class CompiledSM120MeshGraph:
         obj.aux_i64, obj.aux_f32, obj._needs_fa4 = (), (), False
         obj.num_io = obj.num_slots = obj.arena_bytes = obj.scratch_bytes = 0
         obj._io_param_slots, obj._io_output_specs = [], []
-        obj._compile_ir_to_native_schedule(solved=solved)
+        obj._compile_ir_to_native_schedule(solved)
         obj.fused_ops = obj.num_ops = len(obj.op_descs)
         return obj
 
@@ -2166,12 +2166,9 @@ class CompiledSM120MeshGraph:
                     kept.append(nd)
         self.ir_graph.nodes = kept
 
-    def _compile_ir_to_native_schedule(self, solved: Any = None) -> None:
-        if solved is None:
-            self._fold_static_weight_packs()
-        else:
-            self.solved_tile_graph = solved
-        vals, nodes = self.ir_graph.values, self.ir_graph.nodes
+    def _compile_ir_to_native_schedule(self, solved: Any) -> None:
+        self.solved_tile_graph = solved
+        vals = self.ir_graph.values
         slot_of: dict[str, int] = {}
         slot_names: list[str] = []
         slot_bytes: list[int] = []
@@ -2179,7 +2176,7 @@ class CompiledSM120MeshGraph:
         slot_alias_offset: list[int] = []
 
         def _val_nbytes(nm: str) -> int:
-            if solved is not None and (se := solved.edges.get(nm)) is not None and int(se.nbytes) > 0:
+            if (se := solved.edges.get(nm)) is not None and int(se.nbytes) > 0:
                 return int(se.nbytes)
             v = vals.get(nm)
             if v is not None and int(v.nbytes) > 0:
@@ -2196,102 +2193,29 @@ class CompiledSM120MeshGraph:
             slot_alias_offset.append(int(alias_off))
             return sid
 
-        trailing_copies: list[tuple[str, int, int, bool]] = []
-        if solved is not None:
-            _cod_dt = {"f32": torch.float32, "fp32": torch.float32, "i8": torch.int8, "int8": torch.int8, "fp8": torch.uint8, "fp8_e4m3": torch.uint8, "mxfp8": torch.uint8}
-            for nm in self.user_ph_names:
-                _add_slot(nm, _val_nbytes(nm))
-            self._io_param_slots = []
-            for nm in (*solved.weight_edges, *self.param_tensors.keys()):
-                if nm in self.param_tensors and nm in solved.edges and nm not in slot_of:
-                    self._io_param_slots.append((_add_slot(nm, _val_nbytes(nm)), nm))
-            self._io_output_specs = []
-            for out_nm in self.out_names:
-                se = solved.edges.get(out_nm)
-                out_sh = tuple(int(x) for x in se.shape) if se is not None else ()
-                out_dt = self._fx_val_dtypes.get(out_nm) or (_cod_dt.get(str(se.state.exec_codomain).lower(), torch.bfloat16) if se is not None else torch.bfloat16)
-                sid = slot_of[out_nm] if out_nm in slot_of else _add_slot(out_nm, _val_nbytes(out_nm))
-                self._io_output_specs.append((sid, out_nm, out_sh, out_dt))
-            self.num_io = len(slot_names)
-            arena_root = _add_slot("__wave_arena_slab", int(solved.total_arena_bytes)) if int(solved.total_arena_bytes) > 0 else -1
-            for nm, se in solved.edges.items():
-                if nm not in slot_of:
-                    if arena_root >= 0 and int(se.arena_offset_bytes) >= 0:
-                        _add_slot(nm, int(se.nbytes), alias_base=arena_root, alias_off=int(se.arena_offset_bytes))
-                    else:
-                        _add_slot(nm, int(se.nbytes))
-        else:
-            for nm in self.user_ph_names:
-                _add_slot(nm, _val_nbytes(nm))
-
-            referenced: set[str] = set()
-            for nd in nodes:
-                for nm in (*nd.inputs, *nd.outputs):
-                    if nm is not None:
-                        referenced.add(nm)
-                        referenced.add(self._resolve_alias_chain(nm)[0])
-            for nm in self.out_names:
-                referenced.add(nm)
-                referenced.add(self._resolve_alias_chain(nm)[0])
-
-            self._io_param_slots = []
-            for nm in self.param_tensors:
-                if nm in referenced and nm not in slot_of:
-                    self._io_param_slots.append((_add_slot(nm, _val_nbytes(nm)), nm))
-
-            self._io_output_specs = []
-            for out_idx, out_nm in enumerate(self.out_names):
-                ov = vals.get(out_nm)
-                out_sh = tuple(int(x) for x in ov.shape) if ov is not None else ()
-                out_dt = self._fx_val_dtypes.get(out_nm) or (_mg_dtype_to_torch(int(ov.mg_dtype)) if ov is not None else torch.bfloat16)
-                root_nm, root_off = self._resolve_alias_chain(out_nm)
-                rv = vals.get(root_nm)
-                same_size = ov is None or rv is None or int(ov.nbytes) == int(rv.nbytes)
-                if root_off == 0 and same_size and root_nm not in slot_of:
-                    sid = _add_slot(root_nm, _val_nbytes(root_nm))
-                    if out_nm != root_nm:
-                        slot_of[out_nm] = sid
-                elif out_nm not in slot_of and root_nm == out_nm:
-                    sid = _add_slot(out_nm, _val_nbytes(out_nm))
-                elif root_nm in slot_of and root_off == 0 and same_size:
-                    sid = slot_of[root_nm]
+        _cod_dt = {"f32": torch.float32, "fp32": torch.float32, "i32": torch.int32, "u32": torch.int32, "i8": torch.int8, "int8": torch.int8, "fp8": torch.uint8, "fp8_e4m3": torch.uint8, "mxfp8": torch.uint8}
+        for nm in self.user_ph_names:
+            _add_slot(nm, _val_nbytes(nm))
+        self._io_param_slots = []
+        for nm in (*solved.weight_edges, *self.param_tensors.keys()):
+            if nm in self.param_tensors and nm in solved.edges and nm not in slot_of:
+                self._io_param_slots.append((_add_slot(nm, _val_nbytes(nm)), nm))
+        self._io_output_specs = []
+        for out_nm in self.out_names:
+            se = solved.edges.get(out_nm)
+            ov = vals.get(out_nm)
+            out_sh = tuple(int(x) for x in se.shape) if (se is not None and se.shape) else (tuple(int(x) for x in ov.shape) if ov is not None else ())
+            out_dt = self._fx_val_dtypes.get(out_nm) or (_cod_dt.get(str(se.state.exec_codomain).lower(), torch.bfloat16) if se is not None else (_mg_dtype_to_torch(int(ov.mg_dtype)) if ov is not None else torch.bfloat16))
+            sid = slot_of[out_nm] if out_nm in slot_of else _add_slot(out_nm, _val_nbytes(out_nm))
+            self._io_output_specs.append((sid, out_nm, out_sh, out_dt))
+        self.num_io = len(slot_names)
+        arena_root = _add_slot("__wave_arena_slab", int(solved.total_arena_bytes)) if int(solved.total_arena_bytes) > 0 else -1
+        for nm, se in solved.edges.items():
+            if nm not in slot_of:
+                if arena_root >= 0 and int(se.arena_offset_bytes) >= 0:
+                    _add_slot(nm, int(se.nbytes), alias_base=arena_root, alias_off=int(se.arena_offset_bytes))
                 else:
-                    sid = _add_slot(f"__sm120_out_{out_idx}_{out_nm}", _val_nbytes(out_nm))
-                    trailing_copies.append((out_nm, sid, math.prod(out_sh) if out_sh else 1, out_dt == torch.float32))
-                self._io_output_specs.append((sid, out_nm, out_sh, out_dt))
-
-            self.num_io = len(slot_names)
-
-            # 2. Linear-scan liveness arena coloring for non-IO intermediate roots
-            first_def: dict[str, int] = {}
-            last_use: dict[str, int] = {}
-            for op_idx, nd in enumerate(nodes):
-                for nm in (*nd.outputs, *nd.inputs):
-                    if nm is not None:
-                        rn, _ = self._resolve_alias_chain(nm)
-                        if rn not in slot_of:
-                            first_def.setdefault(rn, op_idx)
-                            last_use[rn] = max(last_use.get(rn, op_idx), op_idx)
-            for src_nm, _, _, _ in trailing_copies:
-                rn, _ = self._resolve_alias_chain(src_nm)
-                if rn not in slot_of:
-                    last_use[rn] = len(nodes)
-
-            active_phys: list[tuple[int, int]] = []
-            free_phys: list[int] = []
-            for rn, fd in sorted(first_def.items(), key=lambda kv: kv[1]):
-                still_live: list[tuple[int, int]] = []
-                for lu, psid in active_phys:
-                    (free_phys.append(psid) if lu < fd else still_live.append((lu, psid)))
-                active_phys = still_live
-                nb = _val_nbytes(rn)
-                if free_phys:
-                    psid = free_phys.pop()
-                    slot_bytes[psid] = max(slot_bytes[psid], nb)
-                    _add_slot(rn, nb, alias_base=psid, alias_off=0)
-                else:
-                    psid = _add_slot(rn, nb)
-                active_phys.append((last_use.get(rn, fd), psid))
+                    _add_slot(nm, int(se.nbytes))
 
         def _ensure_slot(nm: Optional[str]) -> int:
             if nm is None:
@@ -2615,7 +2539,7 @@ class CompiledSM120MeshGraph:
 
         from .codec_algebra import CodecExpr
         _ACT_ID_TO_STR: dict[int, str] = {0: "", 1: "silu", 2: "gelu", 3: "relu"}
-        _SOLVED_PW_KINDS = frozenset({"elementwise", "elementwise_nonlin", "pointwise", "add", "sub", "mul", "silu", "gelu", "swiglu", "geglu", "relu", "scale", "cast"})
+        _SOLVED_PW_KINDS = frozenset({"elementwise", "pointwise", "add", "sub", "mul", "add_scale", "res_scale", "silu", "gelu", "swiglu", "geglu", "relu", "sigmoid", "tanh", "softcap", "scale", "cast", "copy"})
 
         def _try_emit_solved_op(idx: int, sop: Any) -> bool:
             from .basis_gauge_types import UnitGauge
@@ -2646,6 +2570,8 @@ class CompiledSM120MeshGraph:
             if okind == "rms_norm":
                 if orig_nd is not None and len(orig_nd.inputs) >= 2 and orig_nd.inputs[1] is not None and not solved.edges[orig_nd.inputs[1]].is_weight:
                     return False
+                if len(sop.in_edges) > 1 and self._val_is_f32(sop.in_edges[1]) and not self._val_is_f32(sop.in_edges[0]):
+                    return False
                 xe = solved.edges[sop.in_edges[0]]
                 rows = int(tp.m) if (tp is not None and tp.kind == "rms_norm") else (math.prod(xe.shape[:-1]) if len(xe.shape) >= 2 else 1)
                 dim = int(tp.n) if (tp is not None and tp.kind == "rms_norm") else (xe.shape[-1] if xe.shape else max(1, int(xe.num_elems)))
@@ -2661,10 +2587,17 @@ class CompiledSM120MeshGraph:
                 _emit_named_cu_func(art.cuda_sources[0], grid=(rows, 1, 1), in_slot_by_name=in_m, out_slot_by_name={"O": _ensure_slot(sop.out_edges[0])}, scalar_by_name={"rows": rows, "dim": dim}, shape_dims={"rows": rows, "dim": dim})
                 return True
             if (okind in _SOLVED_PW_KINDS or (okind == "gate_up_act" and tp is not None and tp.kind == "pointwise")) and not sop.fused_epilogue_ops:
-                if orig_nd is not None and (any(k in orig_nd.attrs for k in ("bias_add", "tile_slice_op", "tile_pad_op")) or (len(sop.in_edges) > 1 and solved.edges[sop.in_edges[1]].num_elems != solved.edges[sop.out_edges[0]].num_elems)):
+                if orig_nd is not None and (
+                    any(k in orig_nd.attrs for k in ("bias_add", "tile_slice_op", "tile_pad_op"))
+                    or (len(sop.in_edges) > 1 and solved.edges[sop.in_edges[1]].num_elems != solved.edges[sop.out_edges[0]].num_elems)
+                    or (len(sop.in_edges) > 1 and self._val_is_f32(sop.in_edges[0]) != self._val_is_f32(sop.in_edges[1]))
+                ):
+                    return False
+                tp_pw_ok = tp is not None and tp.kind == "pointwise" and str(dict(tp.metadata).get("op_kind", "")).strip().lower() in _SOLVED_PW_KINDS
+                if tp is not None and tp.kind == "pointwise" and not tp_pw_ok:
                     return False
                 numel = max(1, int(solved.edges[sop.out_edges[0]].num_elems))
-                prog = tp if (tp is not None and tp.kind == "pointwise") else lift_pointwise_to_tile_ir(numel, "add" if okind == "elementwise" else okind, in_atom=sop.in_state.tensor_atom, out_atom=sop.out_state.tensor_atom)
+                prog = tp if tp_pw_ok else lift_pointwise_to_tile_ir(numel, "add" if okind == "elementwise" else okind, in_atom=sop.in_state.tensor_atom, out_atom=sop.out_state.tensor_atom)
                 art = solve_and_lower(prog, RTX_5090_NODE)
                 solver_artifacts.append(art)
                 s1 = art.cuda_sources[0]
@@ -2683,6 +2616,17 @@ class CompiledSM120MeshGraph:
                 return True
             if okind in ("linear", "wcodec_linear", "gemm"):
                 wc, ec_s = op_attrs.get("weight_codec"), op_attrs.get("contract")
+                if orig_nd is not None and int(orig_nd.kind) == MG_OP_LINEAR_PUBLISH and self.world_size > 1:
+                    return False
+                if ec_s is not None:
+                    ad_s, bd_s = ec_s.a_domain, ec_s.b_domain
+                    flav_s = ad_s.mma_flavor(bd_s) if (ad_s is not None and bd_s is not None) else "16@16_bf16"
+                    if flav_s in ("mixed_strata", "4@4_nvfp4", "8@8_fp8") or (ec_s.compute_atom == TensorAtom.FP8_E4M3 and len(sop.in_edges) >= 4):
+                        return False
+                    lda_s = int(ec_s.stride_a_k if ec_s.trans_a else ec_s.stride_a_m)
+                    ldb_s = int(ec_s.stride_b_n if ec_s.trans_b else ec_s.stride_b_k)
+                    if ec_s.trans_a or not ec_s.trans_b or ec_s.sym_upper_mirror or ec_s.epilogue.sym_upper_mirror or lda_s != int(ec_s.K) or ldb_s != int(ec_s.K) or int(ec_s.stride_o_m) != int(ec_s.N):
+                        return False
                 has_wc, ae, oe = isinstance(wc, CodecExpr), solved.edges[sop.in_edges[0]], solved.edges[sop.out_edges[0]]
                 B_l = max(1, int(ec_s.total_batch) if ec_s is not None else (int(tp.batch) if tp is not None else 1))
                 M_l = int(ec_s.M) if ec_s is not None else (int(tp.m) if tp is not None else (math.prod(ae.shape[:-1]) if len(ae.shape) >= 2 else 1))
@@ -2700,15 +2644,12 @@ class CompiledSM120MeshGraph:
                 return True
             return False
 
-        for idx, item in enumerate(solved.ops if solved is not None else nodes):
-            if solved is not None:
-                if _try_emit_solved_op(idx, item):
-                    continue
-                if item.orig_ir_node is None:
-                    raise UnsupportedMeshIROpError(f"SolvedTileOp #{idx} ({item.op_id}, {item.op_kind}) has no fallback IRNode")
-                nd = item.orig_ir_node
-            else:
-                nd = item
+        for idx, item in enumerate(solved.ops):
+            if _try_emit_solved_op(idx, item):
+                continue
+            if item.orig_ir_node is None:
+                raise UnsupportedMeshIROpError(f"SolvedTileOp #{idx} ({item.op_id}, {item.op_kind}) has no fallback IRNode")
+            nd = item.orig_ir_node
             attrs, kind = nd.attrs, int(nd.kind)
             tp_nd = attrs.get("tile_program")
             is_c2_affine = (
@@ -2721,11 +2662,6 @@ class CompiledSM120MeshGraph:
             )
             wc_expr = attrs.get("weight_codec")
             has_codec_expr = isinstance(wc_expr, CodecExpr)
-            want_solver = bool(
-                self.use_solver_dispatch
-                or attrs.get("use_solver_dispatch")
-                or attrs.get("solver_dispatch")
-            )
 
             if is_c2_affine:
                 _emit_solver_c2_affine_scan(idx, nd)
@@ -2862,7 +2798,7 @@ class CompiledSM120MeshGraph:
                         and ldb == int(ec.K)
                         and ldo == int(ec.N)
                     )
-                    if (has_codec_expr or want_solver) and can_solver_tc:
+                    if can_solver_tc:
                         _emit_solver_c0_linear(
                             idx,
                             nd,
@@ -2900,7 +2836,7 @@ class CompiledSM120MeshGraph:
                 ta, tb = (1 if kind == MG_OP_LINEAR_DW else 0), (0 if kind in (MG_OP_LINEAR_DX, MG_OP_LINEAR_DW) else 1)
                 act_k, softcap = int(attrs.get("act_kind", 0)), float(attrs.get("softcap", nd.f[0] if nd.f else 0.0))
                 out_sid = _ensure_slot(nd.outputs[0])
-                if has_codec_expr or (want_solver and kind in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH) and ta == 0 and tb == 1):
+                if has_codec_expr or (kind in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH) and ta == 0 and tb == 1):
                     _emit_solver_c0_linear(
                         idx,
                         nd,
@@ -3132,9 +3068,6 @@ class CompiledSM120MeshGraph:
 
             else:
                 raise UnsupportedMeshIROpError(f"Cannot lower MeshIRGraph node #{idx} (kind={nd.kind}, attrs={sorted(attrs.keys())}) to native SM120 Sm120OpDesc: zero fallbacks allowed.")
-
-        for src_nm, dst_sid, numel, is_f32 in trailing_copies:
-            descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=1 if is_f32 else 0, in_slots=[_ensure_slot(src_nm)], out_slots=[dst_sid], u=[numel, SM120_EW_COPY, 0, 0]))
 
         self.op_descs = tuple(descs)
         self.collective_bindings = tuple(collective_bindings)
