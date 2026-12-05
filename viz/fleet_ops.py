@@ -140,11 +140,18 @@ for ln in ks_out.splitlines():
         loaded[m.group(1)] = m.group(2)
 out["kexts_loaded"] = loaded
 
-# Screen Sharing (VNC TCP 5900)
+# Screen Sharing (VNC TCP 5900) + ARD + Auto-login + install.sh daemons
 _, lc_ss, _ = run(["launchctl", "print", "system/com.apple.screensharing"])
 out["screensharing_enabled"] = ("state = running" in lc_ss) or ("state = active" in lc_ss) or ("com.apple.screensharing" in lc_ss and "not disabled" in lc_ss)
 rc_lsof, lsof_out, _ = run(["sudo", "-n", "lsof", "-nP", "-iTCP:5900", "-sTCP:LISTEN"])
 out["vnc_listening"] = (rc_lsof == 0 and ":5900" in lsof_out) or out["screensharing_enabled"]
+out["ard_configured"] = pathlib.Path("/Library/Application Support/Apple/Remote Desktop/RemoteManagement.launchd").exists()
+_, al_out, _ = run(["defaults", "read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser"])
+out["autologin_user"] = al_out if (al_out and "does not exist" not in al_out.lower()) else ""
+_, beac_out, _ = run(["launchctl", "print", "system/io.mesh.beacon"])
+out["beacon_running"] = "state = running" in beac_out
+_, tel_out, _ = run(["launchctl", "print", "system/io.mesh.telemetry"])
+out["telemetry_running"] = "state = running" in tel_out
 
 # TB-IP MTU 9000 + bridge0 check
 _, if_out, _ = run(["ifconfig"])
@@ -365,9 +372,12 @@ def classify_node(
 
     # Accessibility & fabric checks (all non-controller nodes)
     if not is_ctrl:
-        if not probe.get("vnc_listening"):
+        if not probe.get("vnc_listening") or not probe.get("ard_configured"):
             needs_ssh = True
-            interventions.append("SSH: Enable Screen Sharing (TCP 5900)")
+            interventions.append("SSH: Enable Screen Sharing (TCP 5900) + ARD kickstart")
+        if not probe.get("beacon_running") or not probe.get("telemetry_running"):
+            needs_ssh = True
+            interventions.append("SSH: Run install.sh (beacon/telemetry missing)")
         if probe.get("has_bridge0"):
             needs_ssh = True
             interventions.append("SSH: Destroy stray bridge0 broadcast-storm loop")
@@ -532,14 +542,22 @@ def execute_action_on_node(action: str, spec: dict[str, Any], vnc_host: str) -> 
             "set -e; "
             "sudo launchctl enable system/com.apple.screensharing 2>/dev/null || true; "
             "sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true; "
+            "KS=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart; "
+            "sudo \"$KS\" -activate -configure -allowAccessFor -specifiedUsers >/dev/null 2>&1 || true; "
+            "sudo \"$KS\" -configure -users \"$(whoami)\" -access -on -privs -all >/dev/null 2>&1 || true; "
             "if ifconfig bridge0 >/dev/null 2>&1; then sudo ifconfig bridge0 destroy || true; fi; "
             "for dev in $(networksetup -listallhardwareports | awk '/Thunderbolt/{f=1} /Bridge/{f=0} f && /Device:/{print $2; f=0}'); do "
             "  sudo ifconfig \"$dev\" up mtu 9000 || true; "
             "done; "
-            "echo 'ScreenSharing + TB-IP MTU 9000 applied'"
+            "echo 'ScreenSharing + ARD + TB-IP MTU 9000 applied'"
         )
         rc, out, err = run_ssh_cmd(ssh, script, timeout=45)
         return {"id": nid, "ok": rc == 0, "rc": rc, "out": out[-1000:], "err": err[-600:], "ms": int((time.time() - t0) * 1000)}
+
+    if action == "run_install_sh":
+        script = "set -e; cd ~/mesh && sudo ./install.sh 2>&1 | tail -n 30"
+        rc, out, err = run_ssh_cmd(ssh, script, timeout=180)
+        return {"id": nid, "ok": rc == 0, "rc": rc, "out": out[-1400:], "err": err[-600:], "ms": int((time.time() - t0) * 1000)}
 
     if action == "queue_kmutil_load":
         script = (

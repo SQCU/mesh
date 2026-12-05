@@ -140,7 +140,8 @@
     <div class="toolbar-group">
       <button class="warn" onclick="runBatchAction('open_vnc', true)" title="Opens macOS Screen Sharing for selected nodes (max 4 at once)">Open VNC (Batch)</button>
       <button class="primary" onclick="runBatchAction('sync_rebuild')">Sync main + Rebuild</button>
-      <button onclick="runBatchAction('enable_accessibility')">Enable VNC + MTU 9000</button>
+      <button onclick="runBatchAction('enable_accessibility')">Enable VNC+ARD + MTU 9000</button>
+      <button onclick="runBatchAction('run_install_sh')">Run install.sh</button>
       <button onclick="runBatchAction('queue_kmutil_load')">Queue kmutil load</button>
       <button class="ok" onclick="runBatchAction('verify_mesh_uk')">Verify EL1 Probe</button>
       <button class="danger" onclick="runBatchAction('graceful_reboot_idle')">Graceful Reboot Idle</button>
@@ -362,7 +363,9 @@ function renderAll() {
 
       const gitMatch = STATE.local_head && p.git_head === STATE.local_head;
       fabHtml = `<div class="chips">
-        ${chip(p.vnc_listening, p.vnc_listening ? "VNC:5900" : "VNC:OFF")}
+        ${chip(p.vnc_listening && p.ard_configured, (p.vnc_listening && p.ard_configured) ? "VNC+ARD" : "VNC/ARD-miss")}
+        ${p.autologin_user ? chip(true, "autologin:" + p.autologin_user) : dim("autologin:off")}
+        ${chip(p.beacon_running && p.telemetry_running, (p.beacon_running && p.telemetry_running) ? "beac+tel" : "daemons-miss")}
         ${p.tb_ifaces_total ? chip(p.tb_ifaces_mtu9000 === p.tb_ifaces_total, `TB:${p.tb_ifaces_active}/${p.tb_ifaces_total} MTU9k:${p.tb_ifaces_mtu9000}`) : dim("TB:0")}
         ${p.has_bridge0 ? chip(false, "bridge0:LOOP") : chip(true, "no-bridge0")}
         ${p.git_head ? chip(gitMatch, "git:" + p.git_head + (p.git_dirty ? "*" : ""), !gitMatch) : dim("no-git")}
