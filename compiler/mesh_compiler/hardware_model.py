@@ -1356,6 +1356,7 @@ def derive_cut_comm_cost(
     pipelined: bool = False,
     shares: Mapping[Any, float] | None = None,
     basis_hoisted: bool = False,
+    dma_caps: DmaDriverCaps | None = None,
 ) -> CutCommCost:
     """Evaluate collective communication cost on the true induced subgraph ``G|_subgroup``.
 
@@ -1396,10 +1397,20 @@ def derive_cut_comm_cost(
         + bf16_bytes * (wire_codec.bpe_payload / 16.0)
     ) * vol_factor
 
+    eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
     bottleneck_gbs = sub_graph.topology.bottleneck_rate_gbs(sub)
     diam_us = sub_graph.subgroup_diameter_us(sub)
+    hop_us = max(diam_us, float(eff_caps.hop_alpha_us))
+    page_b = max(1, int(eff_caps.page_bytes))
+    n_pages = max(1, int(math.ceil(wire_bytes / float(page_b))))
+    bulk_pushes = max(
+        1,
+        (n_pages + max(1, int(eff_caps.bulk_stride_pages)) - 1)
+        // max(1, int(eff_caps.bulk_stride_pages)),
+    )
+    db_us = float(1 + bulk_pushes) * float(eff_caps.doorbell_alpha_us)
     max_launch_us = max(cluster.node_arch(u).launch_alpha_us for u in sub)
-    latency_us = max_launch_us + diam_us
+    latency_us = max_launch_us + hop_us + db_us
     wire_us = (wire_bytes / (max(bottleneck_gbs, 1e-6) * 1e9)) * 1e6
 
     enc_rates: list[float] = []
@@ -1654,7 +1665,7 @@ class DmaDriverCaps:
 
     page_bytes: int = 4096
     bulk_stride_pages: int = 8
-    direct_ring_slots: int = 256
+    direct_ring_slots: int = 1024
     gpu_ring_slots: int = 256
     gen_slots: int = 4
     desc_flush_entries: int = 240
@@ -1752,7 +1763,7 @@ class DmaDriverCaps:
         return cls(
             page_bytes=int(data.get("page_bytes", 4096)),
             bulk_stride_pages=int(data.get("bulk_stride_pages", 8)),
-            direct_ring_slots=int(data.get("direct_ring_slots", 256)),
+            direct_ring_slots=int(data.get("direct_ring_slots", 1024)),
             gpu_ring_slots=int(data.get("gpu_ring_slots", 256)),
             gen_slots=int(data.get("gen_slots", 4)),
             desc_flush_entries=int(data.get("desc_flush_entries", 240)),
@@ -2246,7 +2257,7 @@ def verify_crossing_plan(
     2. Per-crossing send-lane credit & acyclic relay certificate.
     3. Per-crossing exact ``grid_x``, ``pages_per_frame``, and ``bulk_stride`` divisibility.
     """
-    eff_caps = caps if caps is not None else DmaDriverCaps.default_mesh0()
+    eff_caps = caps if caps is not None else DmaDriverCaps.from_live_mesh0()
     plan_list = (plans,) if isinstance(plans, CrossingTransportPlan) else tuple(plans)
     spec_raw = (
         (crossings_spec,)
@@ -2301,7 +2312,7 @@ def solve_graph_transport_plan(
     to all 3 formal certificates (ring-slot conservation, send-lane credit acyclicity,
     and exact tile/Bulk8 divisibility).
     """
-    eff_caps = caps if caps is not None else DmaDriverCaps.default_mesh0()
+    eff_caps = caps if caps is not None else DmaDriverCaps.from_live_mesh0()
     specs = tuple(_coerce_crossing_spec(s, idx) for idx, s in enumerate(crossings_spec))
     if not specs:
         return ()
@@ -2400,35 +2411,48 @@ def solve_graph_transport_plan(
         menus.append(opts)
 
     # Exact 1D Knapsack DP over r in [0, r_budget].
+    # Lexicographic objective (n_db_fallbacks, total_est_us) prefers TRANSPORT_DIRECT_RING
+    # unilaterally on /mesh0 whenever certificate-valid and within ring-slot capacity.
     n_cross = len(specs)
-    dp: list[float] = [math.inf] * (r_budget + 1)
-    dp[0] = 0.0
+    dp_fb: list[int] = [n_cross + 1] * (r_budget + 1)
+    dp_us: list[float] = [math.inf] * (r_budget + 1)
+    dp_fb[0] = 0
+    dp_us[0] = 0.0
     back: list[list[tuple[int, CrossingTransportPlan] | None]] = []
 
     for i in range(n_cross):
-        ndp: list[float] = [math.inf] * (r_budget + 1)
+        ndp_fb: list[int] = [n_cross + 1] * (r_budget + 1)
+        ndp_us: list[float] = [math.inf] * (r_budget + 1)
         b_row: list[tuple[int, CrossingTransportPlan] | None] = [None] * (r_budget + 1)
         opts = menus[i]
         for r_prev in range(r_budget + 1):
-            base_cost = dp[r_prev]
+            base_cost = dp_us[r_prev]
             if not math.isfinite(base_cost):
                 continue
+            base_fb = dp_fb[r_prev]
             for cost_r, est_us, pl in opts:
                 r_new = r_prev + cost_r
                 if r_new > r_budget:
                     continue
+                cand_fb = base_fb + (1 if pl.transport_mode == TRANSPORT_DB_GATHER else 0)
                 cand_cost = base_cost + est_us
-                if cand_cost < ndp[r_new] - 1e-9:
-                    ndp[r_new] = cand_cost
+                if cand_fb < ndp_fb[r_new] or (
+                    cand_fb == ndp_fb[r_new] and cand_cost < ndp_us[r_new] - 1e-9
+                ):
+                    ndp_fb[r_new] = cand_fb
+                    ndp_us[r_new] = cand_cost
                     b_row[r_new] = (r_prev, pl)
-        dp = ndp
+        dp_fb = ndp_fb
+        dp_us = ndp_us
         back.append(b_row)
 
     best_r = 0
+    best_fb = n_cross + 1
     best_total = math.inf
     for r in range(r_budget + 1):
-        if dp[r] < best_total - 1e-9:
-            best_total = dp[r]
+        if dp_fb[r] < best_fb or (dp_fb[r] == best_fb and dp_us[r] < best_total - 1e-9):
+            best_fb = dp_fb[r]
+            best_total = dp_us[r]
             best_r = r
 
     chosen: list[CrossingTransportPlan] = []

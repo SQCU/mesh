@@ -1172,7 +1172,7 @@ def pass_schedule_concurrent_tile_transfers(
             f"but hardware provides only {link.num_virtual_channels}"
         )
 
-    eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.default_mesh0()
+    eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
     page_bytes = max(1, int(eff_caps.page_bytes))
     crossing_specs = tuple(
         CrossingSpec(
@@ -1750,6 +1750,7 @@ def pass_decompose_hierarchical_collective(
     compute_overlap_us: float = 0.0,
     broadcast_result: bool = True,
     root_node: Optional[int] = None,
+    dma_caps: Optional[DmaDriverCaps] = None,
 ) -> tuple[TileTransferEdge, ...]:
     """IR->IR pass: decompose an N-device collective over ANY 2D, asymmetric, or switched multi-hop fabric.
 
@@ -1856,7 +1857,15 @@ def pass_decompose_hierarchical_collective(
         n_hops = len(path)
         eff_chunks = stream_chunks
         if eff_chunks <= 0 and n_hops > 1 and r_rows > 1:
-            caps_mh = DmaDriverCaps.default_mesh0()
+            caps_mh = (
+                dma_caps
+                if isinstance(dma_caps, DmaDriverCaps)
+                else (
+                    fabric.dma_caps
+                    if getattr(fabric, "dma_caps", None) is not None
+                    else DmaDriverCaps.from_live_mesh0()
+                )
+            )
             max_mh_c = min(int(caps_mh.max_row_strips), int(r_rows))
             hop_codecs = tuple(
                 _select_edge_codec(
@@ -2206,6 +2215,7 @@ def solve_joint_wave_chunk_count(
     *,
     ring_slots: int = 2,
     staging_vram_cap_bytes: int = 64 * 1024 * 1024,
+    dma_caps: Optional[DmaDriverCaps] = None,
 ) -> tuple[int, float]:
     """Joint Pareto solver for tile-chunk count ``n_chunks`` vs compute-wave overlap & link alpha/beta.
 
@@ -2220,7 +2230,7 @@ def solve_joint_wave_chunk_count(
         raw_us = link.latency_us + (edge.wire_bytes / max(1.0, bw * 1e9)) * 1e6
         return nc, max(link.latency_us, raw_us - edge.compute_overlap_us)
 
-    eff_caps = DmaDriverCaps.default_mesh0()
+    eff_caps = dma_caps if isinstance(dma_caps, DmaDriverCaps) else DmaDriverCaps.from_live_mesh0()
     bw_bytes_per_us = max(1e-3, link.effective_bw_gbs(edge.transfer_mechanism) * 1e3)
     wire_us = edge.wire_bytes / bw_bytes_per_us
     comp_us = max(0.0, float(edge.compute_overlap_us))
@@ -2341,6 +2351,7 @@ def pass_schedule_fabric_tile_transfers(
     *,
     ring_slots: int = 2,
     staging_vram_cap_bytes: int = 64 * 1024 * 1024,
+    dma_caps: Optional[DmaDriverCaps] = None,
 ) -> FabricTileTransferSchedule:
     """IR->IR pass: co-schedule concurrent multi-hop, multi-rail, multi-VC collectives on ``fabric``.
 
@@ -2361,6 +2372,15 @@ def pass_schedule_fabric_tile_transfers(
     edge_tokens: dict[str, tuple[TileTransferEdge, VirtualChannel, list[TileTransferToken]]] = {}
     edge_cost_us: dict[str, float] = {}
 
+    eff_caps_f = (
+        dma_caps
+        if isinstance(dma_caps, DmaDriverCaps)
+        else (
+            fabric.dma_caps
+            if getattr(fabric, "dma_caps", None) is not None
+            else DmaDriverCaps.from_live_mesh0()
+        )
+    )
     # Align chunk counts along every cut-through stream_depends_on chain so chunk c feeds chunk c!
     by_eid = {e.edge_id: e for e in remote_edges}
     resolved_chunks: dict[str, int] = {}
@@ -2371,7 +2391,11 @@ def pass_schedule_fabric_tile_transfers(
             lk = path[0]
         edge_link[edge.edge_id] = lk
         nc, exposed_us = solve_joint_wave_chunk_count(
-            edge, lk, ring_slots=max(1, int(ring_slots)), staging_vram_cap_bytes=staging_vram_cap_bytes
+            edge,
+            lk,
+            ring_slots=max(1, int(ring_slots)),
+            staging_vram_cap_bytes=staging_vram_cap_bytes,
+            dma_caps=eff_caps_f,
         )
         resolved_chunks[edge.edge_id] = nc
         edge_cost_us[edge.edge_id] = exposed_us
@@ -3121,6 +3145,7 @@ def solve_coflow_and_dependent_flows(
     *,
     world_size: int,
     dma_caps: Any = None,
+    node: str | NodeArch | None = None,
 ) -> CoflowSchedulePlan:
     """Global Coflow vs. Dependent-Flow Placement, Slack, QoS, and Chunking Pass.
 
@@ -3133,7 +3158,15 @@ def solve_coflow_and_dependent_flows(
          preempt slack-positive background prefetches on shared TB5 cables.
       6. Joint compute+comm dependent-flow chunk count C for every streamable TP AllReduce.
     """
-    eff_caps = dma_caps if isinstance(dma_caps, DmaDriverCaps) else DmaDriverCaps.default_mesh0()
+    eff_caps = (
+        dma_caps
+        if isinstance(dma_caps, DmaDriverCaps)
+        else (
+            fabric.dma_caps
+            if getattr(fabric, "dma_caps", None) is not None
+            else DmaDriverCaps.from_live_mesh0()
+        )
+    )
     rank_perm, cut_bw_gbs = solve_fabric_rank_permutation(fabric, participants)
     cut_eff = solve_fabric_cut_efficiency(fabric, participants, rank_perm)
     ref_msg_bytes = max((int(fn.wire_bytes) for fn in flow_nodes if not fn.is_prefetch), default=8 * 1024 * 1024)
@@ -3142,7 +3175,7 @@ def solve_coflow_and_dependent_flows(
             fabric,
             participants,
             msg_bytes=max(int(eff_caps.page_bytes), ref_msg_bytes),
-            dma_caps=dma_caps,
+            dma_caps=eff_caps,
         )
         if len(participants) >= 2
         else None
@@ -3249,6 +3282,7 @@ def solve_coflow_and_dependent_flows(
                 cut_bw_gbs=cut_bw_gbs,
                 cut_efficiency=cut_eff,
                 hop_latency_us=min_lat_us,
+                node=node,
                 dma_caps=eff_caps,
             )
 

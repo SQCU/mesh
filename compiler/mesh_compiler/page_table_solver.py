@@ -42,6 +42,7 @@ from .numerics_ir import (
     MG_OP_PAGED_MIXED_ATTENTION,
     MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
     MG_OP_STOCHASTIC_SAMPLE_VERIFY,
+    MG_OP_VOCAB_ARGMAX,
     MG_OP_WCODEC_LINEAR,
     MG_OP_WCODEC_LINEAR_PUBLISH,
     MG_OP_WEIGHT_RING_FETCH,
@@ -49,6 +50,7 @@ from .numerics_ir import (
     IRValue,
     MeshIRGraph,
 )
+from .hardware_model import DmaDriverCaps
 from .topology import TopologyGraph
 
 
@@ -308,6 +310,7 @@ def solve_ring_weight_pingpong(
     ram_budget_bytes: dict[int, int],
     fixed_overhead_bytes: dict[int, int] | None = None,
     prefetch_lead_ops: int = 2,
+    dma_caps: DmaDriverCaps | None = None,
 ) -> dict[int, list[RingWeightTransfer]]:
     """Asymmetric-bandwidth ring weight offload & complementary ping-pong solver.
 
@@ -333,6 +336,9 @@ def solve_ring_weight_pingpong(
         resident peer donor over the ring network (supporting complementary ping-pong across
         high-bandwidth 0-hop pairs like C<->D or A<->B).
     """
+    eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
+    page_b = max(1, int(eff_caps.page_bytes))
+    bulk_p = max(1, int(eff_caps.bulk_stride_pages))
     ranks = sorted(rank_to_node.keys())
     fixed = fixed_overhead_bytes or {r: 0 for r in ranks}
     total_w_bytes = sum(nb for _, nb, _, _, _ in weight_schedule)
@@ -393,7 +399,13 @@ def solve_ring_weight_pingpong(
                     key=lambda d: (pair_bw[(d, dst_r)], ram_budget_bytes.get(d, 0) - rank_used[d]),
                 )
                 bw_gbs = pair_bw[(donor, dst_r)]
-                xfer_us = (nb / (bw_gbs * 1e9)) * 1e6
+                n_pages = max(1, (nb + page_b - 1) // page_b)
+                bulk_pushes = max(1, (n_pages + bulk_p - 1) // bulk_p)
+                xfer_us = (
+                    float(eff_caps.hop_alpha_us)
+                    + float(1 + bulk_pushes) * float(eff_caps.doorbell_alpha_us)
+                    + (nb / (bw_gbs * 1e9)) * 1e6
+                )
                 exposed_us = max(0.0, xfer_us - comp_us)
                 resident[wn].remove(dst_r)
                 rank_used[dst_r] -= nb
@@ -423,10 +435,11 @@ def solve_ring_weight_pingpong(
 def solve_unified_page_table(
     graph: MeshIRGraph,
     *,
-    page_bytes: int = 4096,
+    page_bytes: int | None = None,
     pack_op_scratch: bool = True,
     ring_transfers: tuple[RingWeightTransfer, ...] = (),
     absorb_kv_buffers: tuple[str, ...] = (),
+    dma_caps: DmaDriverCaps | None = None,
 ) -> UnifiedPageTablePlan:
     """Pack ALL non-persistent activations, per-op scratch, and ring-offloaded weights into
     ONE single unified page table using Best-Fit Decreasing wave-interval coloring.
@@ -439,6 +452,9 @@ def solve_unified_page_table(
       - Records exact ``(page_start, page_count, byte_offset)`` in the returned plan and
         validates zero overlap across all co-live waves (fail-closed).
     """
+    eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
+    page_bytes = int(page_bytes) if (page_bytes is not None and int(page_bytes) > 0) else max(1, int(eff_caps.page_bytes))
+    eff_gen_slots = max(1, int(eff_caps.gen_slots))
     vals = graph.values
 
     # 1. Inject MG_OP_WEIGHT_RING_FETCH ops for any ring-pingponged weights BEFORE wave analysis
@@ -581,6 +597,7 @@ def solve_unified_page_table(
         MG_OP_EP_RDMA_DISPATCH,
         MG_OP_EP_RDMA_COMBINE,
         MG_OP_HIER_SOFTMAX_REDUCE,
+        MG_OP_VOCAB_ARGMAX,
     }
     crossing_dma_roots: set[str] = set()
     extended_horizon_roots: set[str] = set()
@@ -611,9 +628,14 @@ def solve_unified_page_table(
             for k in (0, 2, 4):
                 if k < len(nd.inputs) and nd.inputs[k] is not None:
                     crossing_dma_roots.add(_root_alias(nd.inputs[k]))
+        elif nd.kind == MG_OP_VOCAB_ARGMAX:
+            if len(nd.outputs) > 2 and nd.outputs[2] is not None:
+                crossing_dma_roots.add(_root_alias(nd.outputs[2]))
+            elif nd.inputs and nd.inputs[0] is not None:
+                crossing_dma_roots.add(_root_alias(nd.inputs[0]))
 
-    # Extend each CROSSING_DMA root's liveness to the wave of the next causal crossing (proving all
-    # remote peers have completed the previous crossing and our RDMA NIC finished reading TX pages).
+    # Extend each CROSSING_DMA root's liveness to the causal sync wave (1 crossing wave for global
+    # all-to-all; gen_slots distinct crossing waves for pairwise peer_mask or split async PUB/WAIT phases).
     # The final crossing wraps cyclically into Wave 0..first_crossing_wave of the next step so
     # zero-copy /mesh0 page-table DMA is provably race-free across pipelined multi-step runs!
     first_crossing_wave = min((cw for _coi, cw in crossing_op_waves), default=0)
@@ -623,7 +645,7 @@ def solve_unified_page_table(
             continue
         cur_lw = last_w[r]
         cur_lo = last_op[r]
-        need_h = 4 if r in extended_horizon_roots else 1
+        need_h = eff_gen_slots if r in extended_horizon_roots else 1
         seen_w: list[tuple[int, int]] = []
         for coi, cw in crossing_op_waves:
             if cw > cur_lw and (not seen_w or cw > seen_w[-1][1]):
@@ -795,31 +817,71 @@ def plan_polyhedral_cross_step_schedule(
     *,
     topology: TopologyGraph | None = None,
     fabric: Any = None,
-    layer_compute_ms: float = 0.35,
+    layer_compute_ms: float | None = None,
     ring_transfers: tuple[RingWeightTransfer, ...] = (),
+    dma_caps: DmaDriverCaps | None = None,
 ) -> PolyhedralCrossStepSchedule:
     """Compute exact disjoint page-table partitions for concurrent verify(t) || draft_ctx(t-1)/draft_blk(t)
     and exact max-flow bandwidth-derived affine prefetch lead distances for ring-pingponged weights."""
+    eff_caps = (
+        dma_caps
+        if dma_caps is not None
+        else (getattr(fabric, "dma_caps", None) if fabric is not None else None)
+        or DmaDriverCaps.from_live_mesh0()
+    )
+    page_b = max(1, int(eff_caps.page_bytes))
+    bulk_p = max(1, int(eff_caps.bulk_stride_pages))
     v_pages = int(verify_plan.total_pages)
     d_pages = int(draft_plan.total_pages)
     lead_map: dict[str, int] = {}
+    fallback_bw = 4.74
+    if fabric is not None and getattr(fabric, "links", None):
+        link_bws = [float(lk.effective_bw_gbs()) for lk in fabric.links if float(lk.effective_bw_gbs()) > 0.0]
+        if link_bws:
+            fallback_bw = min(link_bws)
+    elif topology is not None and getattr(topology, "links", None):
+        link_bws = [float(lk.rate_gbs) for lk in topology.links if float(lk.rate_gbs) > 0.0]
+        if link_bws:
+            fallback_bw = min(link_bws)
+    pos_comp_us = [float(rt.hidden_compute_us) for rt in ring_transfers if float(rt.hidden_compute_us) > 0.0]
+    default_layer_ms = (
+        (sum(pos_comp_us) / float(len(pos_comp_us))) / 1000.0
+        if pos_comp_us
+        else max(0.05, float(eff_caps.hop_alpha_us) * 0.02)
+    )
     for rt in ring_transfers:
-        bw_gbs = max(1.0, float(rt.link_rate_gbs)) if rt.link_rate_gbs > 0.0 else 34.8
+        bw_gbs = max(0.1, float(rt.link_rate_gbs)) if float(rt.link_rate_gbs) > 0.0 else fallback_bw
         if fabric is not None:
             paths = fabric.max_flow_paths((int(rt.donor_rank),), (int(rt.dst_rank),))
             if paths:
-                bw_gbs = max(1.0, sum(bw for _, bw in paths))
+                bw_gbs = max(0.1, sum(bw for _, bw in paths))
         elif topology is not None:
             flow = topology.max_flow([rt.donor_rank], [rt.dst_rank])
             if math.isfinite(flow) and flow > 0.0:
-                bw_gbs = max(1.0, float(flow))
+                bw_gbs = max(0.1, float(flow))
             else:
                 for lk in topology.links:
                     if lk.src == rt.donor_rank and lk.dst == rt.dst_rank:
-                        bw_gbs = max(1.0, float(lk.rate_gbs))
+                        bw_gbs = max(0.1, float(lk.rate_gbs))
                         break
-        xfer_ms = (float(rt.nbytes) / (bw_gbs * 1e9)) * 1000.0
-        lead_layers = max(1, int(math.ceil(xfer_ms / max(layer_compute_ms, 0.05))))
+        n_pages = max(1, (int(rt.nbytes) + page_b - 1) // page_b)
+        bulk_pushes = max(1, (n_pages + bulk_p - 1) // bulk_p)
+        xfer_us = (
+            float(eff_caps.hop_alpha_us)
+            + float(1 + bulk_pushes) * float(eff_caps.doorbell_alpha_us)
+            + (float(rt.nbytes) / (bw_gbs * 1e9)) * 1e6
+        )
+        xfer_ms = xfer_us / 1000.0
+        eff_layer_ms = (
+            float(layer_compute_ms)
+            if (layer_compute_ms is not None and float(layer_compute_ms) > 0.0)
+            else (
+                float(rt.hidden_compute_us) / 1000.0
+                if float(rt.hidden_compute_us) > 0.0
+                else default_layer_ms
+            )
+        )
+        lead_layers = max(1, int(math.ceil(xfer_ms / max(eff_layer_ms, 0.01))))
         lead_map[rt.weight_name] = lead_layers
     return PolyhedralCrossStepSchedule(
         verify_page_range=(0, v_pages),

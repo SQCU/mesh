@@ -51,12 +51,17 @@ from .cluster_solver import RuntimeCapabilityMatrix
 from .codec_registry import STORAGE_CODEC_STRUCTURES
 from .hardware_model import (
     ClusterGraph,
+    CrossingLinkSummary,
+    CrossingSpec,
     DmaDriverCaps,
+    HwOperand,
     M5_ULTRA_NODE,
     NodeArch,
     TilePlan,
     derive_gemv_mma_crossover_m,
+    extract_link_summary_from_cluster,
     get_node_arch,
+    solve_graph_transport_plan,
     solve_tile_plan,
 )
 from .topology import DirectedLink, TopologyGraph
@@ -157,6 +162,7 @@ from .numerics_ir import (
     MG_OP_LOGITS_STATS_SAMPLE,
     MG_OP_PAGED_TOPP_AGCACHE,
     MG_OP_GRAPH_SINKHORN_COMPARE,
+    MG_OP_UNIFORM_PORT_STATS,
     MG_OP_GATE_UP_ACT,
     MG_OP_HEAD_NORM_ROPE,
     MG_OP_INKLING2_QKVR_PREP,
@@ -215,6 +221,47 @@ WIRE_MODE_MAP = {
     "nvfp4": MG_WIRE_NVFP4_PK,
     "auto": MG_WIRE_AUTO,
 }
+
+
+def _resolve_effective_wire_mode(
+    raw_wm: int,
+    n_elems: int,
+    esize: int,
+    is_argmax: int = 0,
+    *,
+    default_wm_str: str = "auto",
+    page_bytes: int = 4096,
+) -> int:
+    """Resolve ``MG_WIRE_AUTO`` (5) or negative sentinels to the concrete wire mode matching ``rdma/mesh-graph.mm``."""
+    if is_argmax:
+        return MG_WIRE_GATHER
+    wm = int(raw_wm)
+    if wm < 0:
+        wm = int(WIRE_MODE_MAP.get(default_wm_str, MG_WIRE_AUTO))
+    if wm == MG_WIRE_AUTO:
+        pb = max(1, int(page_bytes))
+        wm = (
+            MG_WIRE_HAD8_GATHER
+            if (int(esize) == 2 and (int(n_elems) % 64) == 0 and int(n_elems) * int(esize) > 2 * pb)
+            else MG_WIRE_GATHER
+        )
+    if wm in (MG_WIRE_HAD8, MG_WIRE_HAD8_GATHER) and (int(esize) != 2 or (int(n_elems) % 64) != 0):
+        wm = MG_WIRE_GATHER
+    return wm
+
+
+def _wire_mode_ratio_and_packed(eff_wm: int) -> tuple[float, bool]:
+    """Return ``(wire_bytes_per_elem, is_packed_wire)`` for a concrete resolved wire mode."""
+    wm = int(eff_wm)
+    if wm == MG_WIRE_NVFP4_PK:
+        return 0.5625, True
+    if wm == MG_WIRE_HAD6_PK:
+        return 0.8125, True
+    if wm in (MG_WIRE_HAD8, MG_WIRE_HAD8_GATHER):
+        return 1.0625, True
+    if wm == MG_WIRE_F32:
+        return 4.0, False
+    return 2.0, False
 
 
 # ---- Custom PyTorch Ops (exportable via torch.export.export AND executable eagerly in PyTorch!) ----
@@ -2510,6 +2557,217 @@ def _(a, b):
     return torch.empty((4,), dtype=torch.float32, device=a.device)
 
 
+# ---- Streamed Zero-Copy All-Port Statistics & Structure Induction Ops (Opcode 129) ----
+@torch.library.custom_op("mesh::port_norm_and_diag", mutates_args=())
+def _mesh_port_norm_and_diag(
+    k_c: torch.Tensor,
+    k_inter: torch.Tensor,
+    diag_e: torch.Tensor,
+    trace_kc: torch.Tensor,
+    top_p: float = 0.9,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::port_norm_and_diag is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_port_norm_and_diag.register_fake
+def _(k_c, k_inter, diag_e, trace_kc, top_p=0.9):
+    c = int(k_c.shape[0])
+    n2 = math.prod(int(x) for x in k_c.shape[1:])
+    return (
+        torch.empty((c, n2), dtype=torch.float32, device=k_c.device),
+        torch.empty((c, n2), dtype=torch.float32, device=k_c.device),
+        torch.empty((c, 10), dtype=torch.float32, device=k_c.device),
+    )
+
+
+@torch.library.custom_op("mesh::port_tile_induce", mutates_args=())
+def _mesh_port_tile_induce(
+    k_hat_all: torch.Tensor,
+    k_hat_inter: torch.Tensor,
+    port_base: torch.Tensor,
+    visits: torch.Tensor,
+    k_nbr: int = 8,
+    max_visit: int = 48,
+    tile_m: int = 256,
+    min_frob_sq: float = 1e-9,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::port_tile_induce is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_port_tile_induce.register_fake
+def _(k_hat_all, k_hat_inter, port_base, visits, k_nbr=8, max_visit=48, tile_m=256, min_frob_sq=1e-9):
+    m = int(k_hat_all.shape[0])
+    kn = int(k_nbr)
+    return (
+        torch.empty((m, 10), dtype=torch.float32, device=k_hat_all.device),
+        torch.empty((m, 3, kn), dtype=torch.int32, device=k_hat_all.device),
+        torch.empty((m, 3, kn), dtype=torch.float32, device=k_hat_all.device),
+    )
+
+
+@torch.library.custom_op("mesh::port_mutual_knn_cc", mutates_args=())
+def _mesh_port_mutual_knn_cc(
+    topk_idx: torch.Tensor,
+    topk_val: torch.Tensor,
+    port_base: torch.Tensor,
+    knn_k: int = 4,
+    min_mutual_cka: float = 0.65,
+    min_frob_sq: float = 1e-9,
+    n_iters: int = 24,
+) -> torch.Tensor:
+    raise RuntimeError("mesh::port_mutual_knn_cc is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_port_mutual_knn_cc.register_fake
+def _(topk_idx, topk_val, port_base, knn_k=4, min_mutual_cka=0.65, min_frob_sq=1e-9, n_iters=24):
+    return torch.empty((int(topk_idx.shape[0]),), dtype=torch.int32, device=topk_idx.device)
+
+
+@torch.library.custom_op("mesh::port_cross_pool_tile", mutates_args=())
+def _mesh_port_cross_pool_tile(
+    k_hat_pools: torch.Tensor,
+    eff_rank_pools: torch.Tensor,
+    visits: torch.Tensor,
+    k_out: int = 4,
+    tile_m: int = 128,
+    min_eff_rank: float = 2.0,
+    min_range: float = 0.05,
+    min_inv_cka: float = 0.50,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::port_cross_pool_tile is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_port_cross_pool_tile.register_fake
+def _(k_hat_pools, eff_rank_pools, visits, k_out=4, tile_m=128, min_eff_rank=2.0, min_range=0.05, min_inv_cka=0.50):
+    p = int(k_hat_pools.shape[0])
+    m = int(k_hat_pools.shape[1])
+    ko = int(k_out)
+    return (
+        torch.empty((p, p), dtype=torch.float32, device=k_hat_pools.device),
+        torch.empty((m, 3, ko), dtype=torch.int32, device=k_hat_pools.device),
+        torch.empty((m, 3, ko), dtype=torch.float32, device=k_hat_pools.device),
+    )
+
+
+@torch.library.custom_op("mesh::depth_softmax_probs", mutates_args=())
+def _mesh_depth_softmax_probs(rel_logits: torch.Tensor) -> torch.Tensor:
+    raise RuntimeError("mesh::depth_softmax_probs is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_depth_softmax_probs.register_fake
+def _(rel_logits):
+    return torch.empty(rel_logits.shape, dtype=torch.float32, device=rel_logits.device)
+
+
+@torch.library.custom_op("mesh::moe_topk_select", mutates_args=())
+def _mesh_moe_topk_select(
+    router_logits: torch.Tensor,
+    gate_bias: torch.Tensor,
+    top_k: int = 8,
+    route_scale: float = 8.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::moe_topk_select is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_moe_topk_select.register_fake
+def _(router_logits, gate_bias, top_k=8, route_scale=8.0):
+    b, s, e = int(router_logits.shape[0]), int(router_logits.shape[1]), int(router_logits.shape[2])
+    k = int(top_k)
+    return (
+        torch.empty((b, s, k), dtype=torch.int32, device=router_logits.device),
+        torch.empty((b, s, k), dtype=torch.float32, device=router_logits.device),
+        torch.empty((b, s, k), dtype=torch.float32, device=router_logits.device),
+        torch.empty((e,), dtype=torch.int32, device=router_logits.device),
+    )
+
+
+@torch.library.custom_op("mesh::port_gather_edge_cka", mutates_args=())
+def _mesh_port_gather_edge_cka(
+    k_hat_pools: torch.Tensor,
+    edge_pairs: torch.Tensor,
+) -> torch.Tensor:
+    raise RuntimeError("mesh::port_gather_edge_cka is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_port_gather_edge_cka.register_fake
+def _(k_hat_pools, edge_pairs):
+    p = int(k_hat_pools.shape[0])
+    e_sel = int(edge_pairs.shape[0])
+    return torch.empty((p, e_sel), dtype=torch.float32, device=k_hat_pools.device)
+
+
+@torch.library.custom_op("mesh::kv_head_splice", mutates_args=())
+def _mesh_kv_head_splice(
+    kv_base: torch.Tensor,
+    kv_donor: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    raise RuntimeError("mesh::kv_head_splice is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_kv_head_splice.register_fake
+def _(kv_base, kv_donor, mask):
+    return torch.empty(kv_base.shape, dtype=kv_base.dtype, device=kv_base.device)
+
+
+@torch.library.custom_op("mesh::eval_obj_discrepancy", mutates_args=())
+def _mesh_eval_obj_discrepancy(
+    k_hat: torch.Tensor,
+    edge_pairs: torch.Tensor,
+    edge_targets: torch.Tensor,
+    edge_weights: torch.Tensor,
+    port_base: torch.Tensor,
+    port_targets: torch.Tensor,
+    lambda_rank: float = 0.25,
+    lambda_inter: float = 0.25,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::eval_obj_discrepancy is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_eval_obj_discrepancy.register_fake
+def _(k_hat, edge_pairs, edge_targets, edge_weights, port_base, port_targets, lambda_rank=0.25, lambda_inter=0.25):
+    e_obj = int(edge_pairs.shape[0])
+    return (
+        torch.empty((e_obj,), dtype=torch.float32, device=k_hat.device),
+        torch.empty((6,), dtype=torch.float32, device=k_hat.device),
+    )
+
+
+@torch.library.custom_op("mesh::spd_prep_ridge", mutates_args=())
+def _mesh_spd_prep_ridge(
+    sigma_bg: torch.Tensor,
+    ridge_frac: float = 0.25,
+    min_eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::spd_prep_ridge is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_spd_prep_ridge.register_fake
+def _(sigma_bg, ridge_frac=0.25, min_eps=1e-6):
+    return (
+        torch.empty(sigma_bg.shape, dtype=torch.float32, device=sigma_bg.device),
+        torch.empty(sigma_bg.shape, dtype=torch.float32, device=sigma_bg.device),
+    )
+
+
+@torch.library.custom_op("mesh::rel_cov_compare", mutates_args=())
+def _mesh_rel_cov_compare(
+    r_cand: torch.Tensor,
+    r_targ: torch.Tensor,
+    weights: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    raise RuntimeError("mesh::rel_cov_compare is AOT-only; lower via compile_fx_to_metal!")
+
+
+@_mesh_rel_cov_compare.register_fake
+def _(r_cand, r_targ, weights):
+    c = int(r_cand.shape[0])
+    return (
+        torch.empty((c, 4), dtype=torch.float32, device=r_cand.device),
+        torch.empty((6,), dtype=torch.float32, device=r_cand.device),
+    )
+
+
 # ---- Factorized Speculative Draft & Weight-Grad Custom Ops (AOT-only, zero eager PyTorch!) ----
 @torch.library.custom_op("mesh::linear_dw", mutates_args=())
 def _mesh_linear_dw(
@@ -3027,13 +3285,24 @@ def _cluster_graph_from_interconnect_fabric(
     )
     if len(all_ids) <= 1:
         return None
+    eff_caps = getattr(eff_fab, "dma_caps", None) or DmaDriverCaps.from_live_mesh0()
     agg: dict[tuple[int, int], tuple[int, float, float]] = {}
     for lk in eff_fab.links:
         u, v = int(lk.src_node), int(lk.dst_node)
         if u == v:
             continue
-        bw = float(getattr(lk, "bw_gbs", getattr(lk, "rate_gbs", 10.0)))
-        lat = float(getattr(lk, "latency_us", 1.5))
+        eff_bw_fn = getattr(lk, "effective_bw_gbs", None)
+        if callable(eff_bw_fn):
+            bw = float(eff_bw_fn())
+        else:
+            bw = float(
+                getattr(
+                    lk,
+                    "bandwidth_gbs",
+                    getattr(lk, "bw_gbs", getattr(lk, "rate_gbs", 4.74)),
+                )
+            )
+        lat = float(getattr(lk, "latency_us", eff_caps.hop_alpha_us))
         cables = max(1, int(getattr(lk, "cables", 1)))
         prev = agg.get((u, v))
         if prev is None:
@@ -3046,6 +3315,66 @@ def _cluster_graph_from_interconnect_fabric(
     ]
     topo = TopologyGraph(all_ids, dlinks)
     return ClusterGraph(tuple((nid, node_arch) for nid in all_ids), topo)
+
+
+def _solve_and_set_crossing_transport(
+    lib: Any,
+    graph_handle: Any,
+    cid: int,
+    n_elems: int,
+    esize: int,
+    *,
+    world_size: int,
+    topology: Any = None,
+    dma_caps: DmaDriverCaps | None = None,
+    allow_strips: bool = False,
+    grid_x: int = 1,
+    compute_us: float = 0.0,
+) -> Any:
+    """Solve certified transport plan for a single crossing and pin it via ``mesh_graph_set_crossing_transport``."""
+    eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
+    n_bytes = max(1, int(n_elems)) * max(1, int(esize))
+    ppf = max(1, int(math.ceil(float(n_bytes) / float(max(1, int(eff_caps.page_bytes))))))
+    ws = max(2, int(world_size))
+    ls: CrossingLinkSummary
+    if isinstance(topology, TopologyGraph) and len(topology.nodes) > 1:
+        cg = ClusterGraph(tuple((nid, M5_ULTRA_NODE) for nid in topology.nodes), topology)
+        ls = extract_link_summary_from_cluster(cg, topology.nodes[0], topology.nodes)
+    else:
+        n_p = max(1, ws - 1)
+        ls = CrossingLinkSummary(
+            src_rank=0,
+            peer_ranks=tuple(range(1, ws)),
+            n_peers=n_p,
+            min_hop=1,
+            max_hop=1 if n_p <= 1 else 2,
+            n_relayed_peers=0 if n_p <= 1 else max(1, n_p - 1),
+            n_direct_ports=1,
+            min_hop_bw_gbs=4.74,
+            mp_bw_gbs=4.74,
+            extra_mp_hops=0,
+            db_gather_bw_gbs=4.74,
+        )
+    spec_c = CrossingSpec(
+        crossing_id=int(cid),
+        pages_per_frame=ppf,
+        grid_x=max(1, int(grid_x)),
+        compute_us=max(0.0, float(compute_us)),
+        link_summary=ls,
+        allow_direct_ring=True,
+        allow_strips=bool(allow_strips),
+    )
+    plans = solve_graph_transport_plan((spec_c,), eff_caps)
+    plan = plans[0]
+    if _bind_optional_crossing_transport(lib):
+        lib.mesh_graph_set_crossing_transport(
+            graph_handle,
+            int(cid),
+            int(plan.transport_mode),
+            int(plan.strip_count),
+            int(plan.multipath),
+        )
+    return plan
 
 
 def load_libmesh_graph(path: str | pathlib.Path | None = None) -> C.CDLL:
@@ -3212,6 +3541,7 @@ def lower_metal_ep_rdma_plan_to_graph(
         allocate(name, (spec.max_tokens * width, MG_BUF_STATE, None, -1, 0))
 
     concurrent = any(e.kind == "concurrent_fork" for e in spec.shared_events)
+    ep_caps = DmaDriverCaps.from_live_mesh0()
     ops = []
     for crossing in (spec.dispatch_crossing, spec.combine_crossing):
         dispatch = crossing.phase == "dispatch"
@@ -3219,6 +3549,17 @@ def lower_metal_ep_rdma_plan_to_graph(
             emit_local_experts(graph_handle, ids)
         args = crossing.as_mesh_graph_add_crossing_args()
         cid = checked(lib.mesh_graph_add_crossing(graph_handle, *args), "add_crossing")
+        _solve_and_set_crossing_transport(
+            lib,
+            graph_handle,
+            cid,
+            int(args[0]),
+            int(args[1]),
+            world_size=max(2, int(spec.ep_size)),
+            topology=topology,
+            dma_caps=ep_caps,
+            allow_strips=False,
+        )
         st = MeshGraphOpStruct()
         st.kind = MG_OP_EP_RDMA_DISPATCH if dispatch else MG_OP_EP_RDMA_COMBINE
         st.dtype = MG_DTYPE_BF16
@@ -3339,6 +3680,17 @@ def lower_metal_hier_softmax_to_graph(
                 0,
             ),
             "add_crossing(hier_softmax)",
+        )
+        _solve_and_set_crossing_transport(
+            lib,
+            graph_handle,
+            cid,
+            int(spec.rows * width),
+            2,
+            world_size=int(world_size),
+            topology=topology,
+            dma_caps=DmaDriverCaps.from_live_mesh0(),
+            allow_strips=False,
         )
 
     concurrent = 1 if spec.concurrent else 0
@@ -3911,26 +4263,35 @@ def _resolve_metal_interconnect_fabric(
         import shutil
         import subprocess
 
-        stat_bin = shutil.which("mesh-stat") or (
-            str(pathlib.Path.home() / "mesh" / "bin" / "mesh-stat")
-            if (pathlib.Path.home() / "mesh" / "bin" / "mesh-stat").exists()
-            else ("/usr/local/bin/mesh-stat" if pathlib.Path("/usr/local/bin/mesh-stat").exists() else None)
-        )
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        stat_candidates = [
+            shutil.which("mesh-stat"),
+            str(repo_root / "rdma" / ".build" / "mesh-stat"),
+            str(repo_root / "rdma" / "mesh-stat"),
+            str(pathlib.Path.home() / "mesh" / "bin" / "mesh-stat"),
+            "/usr/local/bin/mesh-stat",
+        ]
+        stat_bin = next((c for c in stat_candidates if c and pathlib.Path(c).exists()), None)
         if stat_bin is not None:
             try:
-                proc = subprocess.run([stat_bin, "--json"], capture_output=True, text=True, timeout=2.0)
+                proc = subprocess.run([stat_bin], capture_output=True, text=True, timeout=2.0)
                 if proc.returncode == 0 and proc.stdout.strip():
-                    eff_fab = InterconnectFabric.from_mesh_stat(json.loads(proc.stdout))
+                    stat_json = json.loads(proc.stdout)
+                    if stat_json.get("up"):
+                        eff_fab = InterconnectFabric.from_mesh_stat(stat_json)
             except Exception:
                 eff_fab = None
     if eff_fab is None:
+        from .hardware_model import DmaDriverCaps
+
+        live_caps = DmaDriverCaps.from_live_mesh0()
         edges = [
-            (a, b, 8.7, 15.0)
+            (a, b, 4.74, float(live_caps.hop_alpha_us))
             for a in range(ws)
             for b in range(ws)
             if a != b
         ]
-        eff_fab = build_tb5_fabric(edges, fabric_id=f"tb5_default_ws{ws}")
+        eff_fab = build_tb5_fabric(edges, fabric_id=f"mesh0_default_ws{ws}")
 
     if participants is not None:
         eff_parts = tuple(participants)
@@ -3964,8 +4325,13 @@ def _schedule_mesh_ir_fabric_collectives(
     eff_fab, eff_parts = _resolve_metal_interconnect_fabric(world_size, fabric=fabric, participants=participants)
     if eff_fab is None or len(eff_parts) <= 1:
         return [], 0.0, 0
+    eff_node_fab = _resolve_node_arch_safe(ir_graph.metadata.get("node_arch"), "m5_ultra")
+    eff_caps_fab = getattr(eff_fab, "dma_caps", None) or DmaDriverCaps.from_live_mesh0()
     ir_graph.metadata["resolved_fabric"] = eff_fab
     ir_graph.metadata["fabric_participants"] = eff_parts
+    _cg_fab = _cluster_graph_from_interconnect_fabric(eff_fab, eff_parts, eff_node_fab)
+    if _cg_fab is not None:
+        ir_graph.metadata["cluster_graph"] = _cg_fab
     part_node_ids = {p.node_id for p in eff_parts}
     schedules: list[dict[str, Any]] = []
     total_exposed_us = 0.0
@@ -3975,12 +4341,21 @@ def _schedule_mesh_ir_fabric_collectives(
         MG_OP_CROSSING_SUM_NORM,
         MG_OP_CROSSING_SUM_SCONV,
         MG_OP_HIER_SOFTMAX_REDUCE,
+        MG_OP_VOCAB_ARGMAX,
+        MG_OP_LINEAR_PUBLISH,
+        MG_OP_WCODEC_LINEAR_PUBLISH,
+        MG_OP_MOE_GROUPED_WCODEC_PUBLISH,
+        MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
     }
     _FLOW_KINDS = _COLL_KINDS | {
         MG_OP_EP_RDMA_DISPATCH,
         MG_OP_EP_RDMA_COMBINE,
         MG_OP_WEIGHT_RING_FETCH,
     }
+    _bf16_flops_s = max(
+        1e12,
+        float(eff_node_fab.mma_tflops(HwOperand.BF16) or eff_node_fab.alu_f32_tflops) * 1e12,
+    )
     # Compute joint compute+comm wave graph & predecessor edges for global coflow vs. dependent-flow solving
     _vals = ir_graph.values
     def _root_of(nm: str) -> str:
@@ -4019,7 +4394,7 @@ def _schedule_mesh_ir_fabric_collectives(
                 if tv_i is not None and len(tv_i.shape) >= 2:
                     m_i = max(1, math.prod(int(d) for d in tv_i.shape[:-1]))
                     n_i = max(1, int(tv_i.shape[-1]))
-                    cb_us = max(cb_us, (2.0 * m_i * n_i * n_i) / (150.0 * 1e12) * 1e6)
+                    cb_us = max(cb_us, (2.0 * m_i * n_i * n_i) / _bf16_flops_s * 1e6)
             _op_comp_before[oi] = cb_us
         for out_nm in nd.outputs:
             if out_nm is None:
@@ -4081,22 +4456,37 @@ def _schedule_mesh_ir_fabric_collectives(
                     )
                 )
             else:
-                rows_c = max(1, int(op.u[0] if op.kind == MG_OP_HIER_SOFTMAX_REDUCE else op.u[1]))
-                cols_c = max(1, int(op.u[1] if op.kind == MG_OP_HIER_SOFTMAX_REDUCE else op.u[2]))
-                wm_c = int(op.crossing_spec[2]) if op.crossing_spec is not None else MG_WIRE_GATHER
-                wr_c = (
-                    0.5625 if wm_c == MG_WIRE_NVFP4_PK else (
-                        0.8125 if wm_c == MG_WIRE_HAD6_PK else (
-                            1.0625 if wm_c in (MG_WIRE_HAD8, MG_WIRE_HAD8_GATHER) else 2.0
-                        )
+                if op.kind == MG_OP_HIER_SOFTMAX_REDUCE:
+                    rows_c = max(1, int(op.u[0]))
+                    cols_c = max(1, int(op.u[1]))
+                elif op.kind == MG_OP_VOCAB_ARGMAX:
+                    rows_c = max(1, int(op.u[0]))
+                    cols_c = 4
+                elif op.kind in (MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_MOE_GROUPED_WCODEC_PUBLISH):
+                    rows_c = max(1, int(op.u[0]))
+                    cols_c = max(1, int(op.u[1]))
+                else:
+                    rows_c = max(1, int(op.u[1]))
+                    cols_c = max(1, int(op.u[2]))
+                if op.crossing_spec is not None:
+                    n_el_c, esz_c, raw_wm_c, is_arg_c = op.crossing_spec
+                    wm_c = _resolve_effective_wire_mode(
+                        int(raw_wm_c),
+                        int(n_el_c),
+                        int(esz_c),
+                        int(is_arg_c),
+                        page_bytes=int(eff_caps_fab.page_bytes),
                     )
-                )
-                is_pk_c = wm_c in (MG_WIRE_HAD8, MG_WIRE_HAD8_GATHER, MG_WIRE_HAD6_PK, MG_WIRE_NVFP4_PK)
+                else:
+                    wm_c = MG_WIRE_GATHER
+                wr_c, is_pk_c = _wire_mode_ratio_and_packed(wm_c)
                 flow_specs.append(
                     CoflowNodeSpec(
                         op_idx=op_idx,
                         wave=_op_wave[op_idx],
-                        kind="cp_softmax" if op.kind == MG_OP_HIER_SOFTMAX_REDUCE else "allreduce",
+                        kind="cp_softmax" if op.kind == MG_OP_HIER_SOFTMAX_REDUCE else (
+                            "argmax" if op.kind == MG_OP_VOCAB_ARGMAX else "allreduce"
+                        ),
                         rows=rows_c,
                         cols=cols_c,
                         wire_bytes=int(rows_c * cols_c * wr_c),
@@ -4112,7 +4502,12 @@ def _schedule_mesh_ir_fabric_collectives(
                 )
 
     cf_plan = solve_coflow_and_dependent_flows(
-        flow_specs, eff_fab, eff_parts, world_size=int(world_size)
+        flow_specs,
+        eff_fab,
+        eff_parts,
+        world_size=int(world_size),
+        dma_caps=eff_caps_fab,
+        node=eff_node_fab,
     )
     ir_graph.metadata["coflow_schedule_plan"] = cf_plan
     _cf_by_id = {cf.coflow_id: cf for cf in cf_plan.coflows}
@@ -4134,6 +4529,18 @@ def _schedule_mesh_ir_fabric_collectives(
             alg = ALG_C1_LIFTED
             monoid = "online_softmax"
             aux_bpr = 8
+        elif op.kind == MG_OP_VOCAB_ARGMAX:
+            rows = max(1, int(op.u[0]))
+            cols = 4
+            alg = ALG_C0_COMM
+            monoid = "max"
+            aux_bpr = 0
+        elif op.kind in (MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_MOE_GROUPED_WCODEC_PUBLISH):
+            rows = max(1, int(op.u[0]))
+            cols = max(1, int(op.u[1]))
+            alg = int(op.attrs.get("alg_class", ALG_C0_COMM))
+            monoid = "add"
+            aux_bpr = 0
         else:
             rows = max(1, int(op.u[1]))
             cols = max(1, int(op.u[2]))
@@ -4150,6 +4557,7 @@ def _schedule_mesh_ir_fabric_collectives(
             fabric=eff_fab,
             aux_bytes_per_row=aux_bpr,
             broadcast_result=True,
+            dma_caps=eff_caps_fab,
         )
         msched = schedule_metal_fabric_transfers(edges, eff_fab, world_size=int(world_size))
         relay_cnt = sum(1 for e in edges if e.src.node_id not in part_node_ids or e.dst.node_id not in part_node_ids)
@@ -4763,6 +5171,25 @@ def _lower_fx_to_ir_internal(
                     crossing_spec=crossing_spec,
                 ))
         elif (
+            rn1 is not None
+            and rn1[1] is not None
+            and u2 is not None
+            and u1 not in output_nodes
+        ):
+            # Standalone AllReduce -> RMSNorm(w1) without residual add (works on ALL wire modes).
+            _, w1_n, eps1 = rn1
+            consumed.add(u2)
+            ensure_val(u2)
+            ops.append(IRNode(
+                MG_OP_CROSSING_SUM_NORM, yv.mg_dtype,
+                inputs=[prod_name, None, resolve(w1_n), None],
+                outputs=[u2.name, None, None],
+                u=[0, M, N, int(published), 0, 0, 0, 0],
+                f=[float(eps1), 0.0, 0.0, 0.0],
+                attrs={"wire_mode": wm_int},
+                crossing_spec=crossing_spec,
+            ))
+        elif (
             u2 is not None
             and _is_op(u2, "mesh::sconv_update")
             and u1 not in output_nodes
@@ -4784,15 +5211,50 @@ def _lower_fx_to_ir_internal(
                 crossing_spec=crossing_spec,
             ))
         else:
+            # Multi-consumer safety: if u1 has multiple consumers (or is a graph output) and one
+            # consumer is RMSNorm(u1, w2), fuse the primary RMSNorm via pre_norm=1 while STILL
+            # emitting the summed u1 buffer at outputs[0] whenever the wire kernel supports pre_norm!
+            _eff_wm_tail = _resolve_effective_wire_mode(
+                int(crossing_spec[2]) if crossing_spec is not None else int(wm_int),
+                M * N,
+                _dtype_itemsize(yv.mg_dtype),
+                0,
+            )
+            _mc_rn_node = None
+            _mc_rn_w = None
+            _mc_rn_eps = 1e-6
+            if _eff_wm_tail not in (MG_WIRE_HAD8, MG_WIRE_HAD8_GATHER):
+                for _uu in list(u1.users):
+                    if _uu in consumed:
+                        continue
+                    _rn_mc = _resolve_rms_norm_weight(_uu)
+                    if _rn_mc is not None and _rn_mc[1] is not None:
+                        _mc_rn_node = _uu
+                        _mc_rn_w = _rn_mc[1]
+                        _mc_rn_eps = float(_rn_mc[2])
+                        break
             ensure_val(u1)
-            ops.append(IRNode(
-                MG_OP_ALLREDUCE, yv.mg_dtype,
-                inputs=[prod_name, None, None, None],
-                outputs=[u1.name, None],
-                u=[0, M, N, int(published), 0, 0, 0, 0],
-                attrs={"wire_mode": wm_int},
-                crossing_spec=crossing_spec,
-            ))
+            if _mc_rn_node is not None and _mc_rn_w is not None:
+                consumed.add(_mc_rn_node)
+                ensure_val(_mc_rn_node)
+                ops.append(IRNode(
+                    MG_OP_CROSSING_SUM_NORM, yv.mg_dtype,
+                    inputs=[prod_name, None, None, resolve(_mc_rn_w)],
+                    outputs=[u1.name, _mc_rn_node.name, None],
+                    u=[0, M, N, int(published) | 4, 0, 0, 0, 0],
+                    f=[_mc_rn_eps, 0.0, 0.0, 0.0],
+                    attrs={"wire_mode": wm_int},
+                    crossing_spec=crossing_spec,
+                ))
+            else:
+                ops.append(IRNode(
+                    MG_OP_ALLREDUCE, yv.mg_dtype,
+                    inputs=[prod_name, None, None, None],
+                    outputs=[u1.name, None],
+                    u=[0, M, N, int(published), 0, 0, 0, 0],
+                    attrs={"wire_mode": wm_int},
+                    crossing_spec=crossing_spec,
+                ))
 
     for idx, node in enumerate(nodes):
         if node.op in ("placeholder", "output") or node in consumed:
@@ -5318,7 +5780,21 @@ def _lower_fx_to_ir_internal(
                 u=[M, rank_r, K, int(StorageCodec.BF16), int(ExecCodomain.SIMD_GEMV), 0, vr_f32, 0],
                 f=[0.0, 0.0, 0.0, 0.0],
             ))
-            # 3. Accumulate residual y += z_r @ U_r^T (accum_out=1, softcap epilogue)
+            # 3. Accumulate residual y += z_r @ U_r^T (accum_out=1, softcap epilogue, optional AllReduce publish!)
+            u1_b4b = _single_user_chain(node)
+            if world_size > 1 and u1_b4b is not None and _is_op(u1_b4b, "mesh::all_reduce_sum", "c10d_functional::all_reduce"):
+                consumed.add(u1_b4b)
+                cid_spec_b4b = (M * N, _dtype_itemsize(yv.mg_dtype), wm_int, 0)
+                ops.append(IRNode(
+                    MG_OP_WCODEC_LINEAR_PUBLISH, yv.mg_dtype,
+                    inputs=[zr_name, resolve(ur_n), None, None, node.name],
+                    outputs=[node.name],
+                    u=[M, N, rank_r, int(StorageCodec.BF16), int(ExecCodomain.SIMD_GEMV), 1, ur_f32, 0],
+                    f=[softcap, 0.0, 0.0, 0.0],
+                    crossing_spec=cid_spec_b4b,
+                ))
+                _emit_crossing_tail(node.name, yv, M, N, u1_b4b)
+                continue
             ops.append(IRNode(
                 MG_OP_WCODEC_LINEAR, yv.mg_dtype,
                 inputs=[zr_name, resolve(ur_n), None, None, node.name],
@@ -5399,6 +5875,8 @@ def _lower_fx_to_ir_internal(
                 predicted_us=0.0,
                 predicted_snr_db=30.0,
             )
+            u1_bs = _single_user_chain(node)
+            fuse_bs_ar = u1_bs is not None and _is_op(u1_bs, "mesh::all_reduce_sum", "c10d_functional::all_reduce")
             ops.append(IRNode(
                 MG_OP_WCODEC_LINEAR, yv.mg_dtype,
                 inputs=[resolve(x_n), resolve_opt(wb_n), resolve_opt(sb_n)],
@@ -5408,6 +5886,7 @@ def _lower_fx_to_ir_internal(
                 attrs={
                     "block_split": True,
                     "block_split_plan": plan,
+                    "block_split_fuse_publish": bool(fuse_bs_ar and world_size > 1),
                     "antithetic_depth_idx": depth_idx & 63,
                     "perm_buf": resolve_opt(perm_n),
                     "w_bulk_buf": resolve_opt(wb_n),
@@ -5420,6 +5899,11 @@ def _lower_fx_to_ir_internal(
                     "s_hp_buf": None,
                 },
             ))
+            if fuse_bs_ar:
+                assert u1_bs is not None
+                consumed.add(u1_bs)
+                cid_spec_bs = (M * N, _dtype_itemsize(yv.mg_dtype), wm_int, 0) if world_size > 1 else None
+                _emit_crossing_tail(node.name, yv, M, N, u1_bs, published=0, crossing_spec=cid_spec_bs)
             continue
 
         # ---- Pattern B5: Routed MoE Grouped Weight-Codec FFN ----
@@ -5430,6 +5914,21 @@ def _lower_fx_to_ir_internal(
             D = yv.shape[-1]
             n_experts = vals[resolve(rw_n)].shape[0]
             inter_dim = vals[resolve(wgu_n)].shape[1] // 2
+            u1_m = _single_user_chain(node)
+            if world_size > 1 and u1_m is not None and _is_op(u1_m, "mesh::all_reduce_sum", "c10d_functional::all_reduce"):
+                consumed.add(u1_m)
+                cid_spec_m = (M * D, _dtype_itemsize(yv.mg_dtype), wm_int, 0)
+                ops.append(IRNode(
+                    MG_OP_MOE_GROUPED_WCODEC_PUBLISH, yv.mg_dtype,
+                    inputs=[resolve(x_n), resolve(rw_n), resolve(wgu_n), resolve_opt(sgu_n), resolve(wd_n), resolve_opt(sd_n), resolve_opt(rb_n)],
+                    outputs=[node.name],
+                    u=[M, D, n_experts, int(top_k), int(codec_id), 0, 1 if rb_n is not None else 0, inter_dim],
+                    f=[0.0, float(route_scale), float(g_cap), float(u_cap)],
+                    crossing_spec=cid_spec_m,
+                    attrs={"codec": StorageCodec(int(codec_id)), "router_bias_buf": resolve_opt(rb_n)},
+                ))
+                _emit_crossing_tail(node.name, yv, M, D, u1_m)
+                continue
             ops.append(IRNode(
                 MG_OP_MOE_GROUPED_WCODEC, yv.mg_dtype,
                 inputs=[resolve(x_n), resolve(rw_n), resolve(wgu_n), resolve_opt(sgu_n), resolve(wd_n), resolve_opt(sd_n), resolve_opt(rb_n)],
@@ -6327,6 +6826,326 @@ def _lower_fx_to_ir_internal(
                 inputs=[resolve(a_n), resolve(b_n)],
                 outputs=[node.name],
                 u=[n_el, a_code, b_code, 0, 0, 0, 0, 2],
+                f=[0.0, 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        # ---- Streamed Zero-Copy All-Port Statistics & Structure Induction Lowerings (Opcode 129) ----
+        if _is_op(node, "mesh::port_norm_and_diag"):
+            kc_n, ki_n, de_n, tr_n = node.args[:4]
+            top_p_f = float(node.args[4]) if len(node.args) > 4 else float(node.kwargs.get("top_p", 0.9))
+            kc_sh, _ = _node_shape_dtype(kc_n)
+            de_sh, _ = _node_shape_dtype(de_n)
+            C_i = int(kc_sh[0])
+            N_i = int(de_sh[1])
+            N2_i = math.prod(int(x) for x in kc_sh[1:])
+            outs_g = [None, None, None]
+            for uu in node.users:
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 3:
+                        outs_g[gi] = uu
+            def_specs = [
+                ((C_i, N2_i), MG_DTYPE_F32, 4),
+                ((C_i, N2_i), MG_DTYPE_F32, 4),
+                ((C_i, 10), MG_DTYPE_F32, 4),
+            ]
+            out_names = []
+            for gi in range(3):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_UNIFORM_PORT_STATS, MG_DTYPE_F32,
+                inputs=[resolve(kc_n), resolve(ki_n), resolve(de_n), resolve(tr_n)],
+                outputs=out_names,
+                u=[C_i, N_i, N2_i, 0, 0, 0, 0, 0],
+                f=[top_p_f, 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::port_tile_induce"):
+            ha_n, hi_n, pb_n, vi_n = node.args[:4]
+            kn_i = int(node.args[4]) if len(node.args) > 4 else int(node.kwargs.get("k_nbr", 8))
+            mv_i = int(node.args[5]) if len(node.args) > 5 else int(node.kwargs.get("max_visit", 48))
+            tm_i = int(node.args[6]) if len(node.args) > 6 else int(node.kwargs.get("tile_m", 256))
+            mf_f = float(node.args[7]) if len(node.args) > 7 else float(node.kwargs.get("min_frob_sq", 1e-9))
+            ha_sh, _ = _node_shape_dtype(ha_n)
+            M_i, N2_i = int(ha_sh[0]), int(ha_sh[1])
+            outs_g = [None, None, None]
+            for uu in node.users:
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 3:
+                        outs_g[gi] = uu
+            def_specs = [
+                ((M_i, 10), MG_DTYPE_F32, 4),
+                ((M_i, 3, kn_i), MG_DTYPE_I32, 4),
+                ((M_i, 3, kn_i), MG_DTYPE_F32, 4),
+            ]
+            out_names = []
+            for gi in range(3):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_UNIFORM_PORT_STATS, MG_DTYPE_F32,
+                inputs=[resolve(ha_n), resolve(hi_n), resolve(pb_n), resolve(vi_n)],
+                outputs=out_names,
+                u=[M_i, N2_i, kn_i, mv_i & 0xFFFFFFFF, tm_i, 0, 0, 1],
+                f=[mf_f, 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::port_mutual_knn_cc"):
+            ti_n, tv_n, pb_n = node.args[:3]
+            kk_i = int(node.args[3]) if len(node.args) > 3 else int(node.kwargs.get("knn_k", 4))
+            mc_f = float(node.args[4]) if len(node.args) > 4 else float(node.kwargs.get("min_mutual_cka", 0.65))
+            mf_f = float(node.args[5]) if len(node.args) > 5 else float(node.kwargs.get("min_frob_sq", 1e-9))
+            ni_i = int(node.args[6]) if len(node.args) > 6 else int(node.kwargs.get("n_iters", 24))
+            ti_sh, _ = _node_shape_dtype(ti_n)
+            M_i, K_nbr_i = int(ti_sh[0]), int(ti_sh[2])
+            ensure_val(node)
+            ops.append(IRNode(
+                MG_OP_UNIFORM_PORT_STATS, MG_DTYPE_I32,
+                inputs=[resolve(ti_n), resolve(tv_n), resolve(pb_n)],
+                outputs=[node.name],
+                u=[M_i, K_nbr_i, kk_i, ni_i, 0, 0, 0, 2],
+                f=[mc_f, mf_f, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::port_cross_pool_tile"):
+            kh_n, er_n, vi_n = node.args[:3]
+            ko_i = int(node.args[3]) if len(node.args) > 3 else int(node.kwargs.get("k_out", 4))
+            tm_i = int(node.args[4]) if len(node.args) > 4 else int(node.kwargs.get("tile_m", 128))
+            mer_f = float(node.args[5]) if len(node.args) > 5 else float(node.kwargs.get("min_eff_rank", 2.0))
+            mrg_f = float(node.args[6]) if len(node.args) > 6 else float(node.kwargs.get("min_range", 0.05))
+            miv_f = float(node.args[7]) if len(node.args) > 7 else float(node.kwargs.get("min_inv_cka", 0.50))
+            kh_sh, _ = _node_shape_dtype(kh_n)
+            P_i, M_i, N2_i = int(kh_sh[0]), int(kh_sh[1]), int(kh_sh[2])
+            outs_g = [None, None, None]
+            for uu in node.users:
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 3:
+                        outs_g[gi] = uu
+            def_specs = [
+                ((P_i, P_i), MG_DTYPE_F32, 4),
+                ((M_i, 3, ko_i), MG_DTYPE_I32, 4),
+                ((M_i, 3, ko_i), MG_DTYPE_F32, 4),
+            ]
+            out_names = []
+            for gi in range(3):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_UNIFORM_PORT_STATS, MG_DTYPE_F32,
+                inputs=[resolve(kh_n), resolve(er_n), resolve(vi_n)],
+                outputs=out_names,
+                u=[P_i, M_i, N2_i, ko_i, tm_i, 0, 0, 3],
+                f=[mer_f, mrg_f, miv_f, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::depth_softmax_probs"):
+            rl_n = node.args[0]
+            rl_sh, _ = _node_shape_dtype(rl_n)
+            B_i, Q_i, Nb_i, S_i = int(rl_sh[0]), int(rl_sh[1]), int(rl_sh[2]), int(rl_sh[3])
+            ensure_val(node)
+            ops.append(IRNode(
+                MG_OP_UNIFORM_PORT_STATS, MG_DTYPE_F32,
+                inputs=[resolve(rl_n)],
+                outputs=[node.name],
+                u=[B_i, Q_i, Nb_i, S_i, 0, 0, 0, 4],
+                f=[0.0, 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::moe_topk_select"):
+            rl_n, gb_n = node.args[0], node.args[1]
+            tk_i = int(node.args[2]) if len(node.args) > 2 else int(node.kwargs.get("top_k", 8))
+            rs_f = float(node.args[3]) if len(node.args) > 3 else float(node.kwargs.get("route_scale", 8.0))
+            rl_sh, _ = _node_shape_dtype(rl_n)
+            _, gb_dt = _node_shape_dtype(gb_n)
+            B_i, S_i, E_i = int(rl_sh[0]), int(rl_sh[1]), int(rl_sh[2])
+            bias_bf16 = 1 if gb_dt == MG_DTYPE_BF16 else 0
+            outs_g = [None, None, None, None]
+            for uu in node.users:
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 4:
+                        outs_g[gi] = uu
+            def_specs = [
+                ((B_i, S_i, tk_i), MG_DTYPE_I32, 4),
+                ((B_i, S_i, tk_i), MG_DTYPE_F32, 4),
+                ((B_i, S_i, tk_i), MG_DTYPE_F32, 4),
+                ((E_i,), MG_DTYPE_I32, 4),
+            ]
+            out_names = []
+            for gi in range(4):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_UNIFORM_PORT_STATS, MG_DTYPE_F32,
+                inputs=[resolve(rl_n), resolve(gb_n)],
+                outputs=out_names,
+                u=[B_i * S_i, E_i, tk_i, bias_bf16, 0, 0, 0, 5],
+                f=[rs_f, 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::port_gather_edge_cka"):
+            kh_n, ep_n = node.args[0], node.args[1]
+            kh_sh, _ = _node_shape_dtype(kh_n)
+            ep_sh, _ = _node_shape_dtype(ep_n)
+            P_i, M_i, N2_i = int(kh_sh[0]), int(kh_sh[1]), int(kh_sh[2])
+            Es_i = int(ep_sh[0])
+            ensure_val(node)
+            ops.append(IRNode(
+                MG_OP_UNIFORM_PORT_STATS, MG_DTYPE_F32,
+                inputs=[resolve(kh_n), resolve(ep_n)],
+                outputs=[node.name],
+                u=[P_i, M_i, N2_i, Es_i, 0, 0, 0, 6],
+                f=[0.0, 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::kv_head_splice"):
+            kb_n, kd_n, mk_n = node.args[:3]
+            kb_sh, kb_dt = _node_shape_dtype(kb_n)
+            V_i, P_i, Hk_i, Dh_i = int(kb_sh[0]), int(kb_sh[1]), int(kb_sh[2]), int(kb_sh[3])
+            ensure_val(node)
+            ops.append(IRNode(
+                MG_OP_UNIFORM_PORT_STATS, kb_dt,
+                inputs=[resolve(kb_n), resolve(kd_n), resolve(mk_n)],
+                outputs=[node.name],
+                u=[V_i, P_i, Hk_i, Dh_i, 0, 0, 0, 7],
+                f=[0.0, 0.0, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::eval_obj_discrepancy"):
+            kh_n, ep_n, et_n, ew_n, pb_n, pt_n = node.args[:6]
+            lr_f = float(node.args[6]) if len(node.args) > 6 else float(node.kwargs.get("lambda_rank", 0.25))
+            li_f = float(node.args[7]) if len(node.args) > 7 else float(node.kwargs.get("lambda_inter", 0.25))
+            kh_sh, _ = _node_shape_dtype(kh_n)
+            ep_sh, _ = _node_shape_dtype(ep_n)
+            M_i, N2_i, Eo_i = int(kh_sh[0]), int(kh_sh[1]), int(ep_sh[0])
+            outs_g = [None, None]
+            for uu in node.users:
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 2:
+                        outs_g[gi] = uu
+            def_specs = [((Eo_i,), MG_DTYPE_F32, 4), ((6,), MG_DTYPE_F32, 4)]
+            out_names = []
+            for gi in range(2):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_UNIFORM_PORT_STATS, MG_DTYPE_F32,
+                inputs=[resolve(kh_n), resolve(ep_n), resolve(et_n), resolve(ew_n), resolve(pb_n), resolve(pt_n)],
+                outputs=out_names,
+                u=[M_i, N2_i, Eo_i, 0, 0, 0, 0, 8],
+                f=[lr_f, li_f, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::spd_prep_ridge"):
+            sb_n = node.args[0]
+            rf_f = float(node.args[1]) if len(node.args) > 1 else float(node.kwargs.get("ridge_frac", 0.25))
+            me_f = float(node.args[2]) if len(node.args) > 2 else float(node.kwargs.get("min_eps", 1e-6))
+            sb_sh, _ = _node_shape_dtype(sb_n)
+            C_i, d_i = int(sb_sh[0]), int(sb_sh[1])
+            outs_g = [None, None]
+            for uu in node.users:
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 2:
+                        outs_g[gi] = uu
+            def_specs = [((C_i, d_i, d_i), MG_DTYPE_F32, 4), ((C_i, d_i, d_i), MG_DTYPE_F32, 4)]
+            out_names = []
+            for gi in range(2):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_UNIFORM_PORT_STATS, MG_DTYPE_F32,
+                inputs=[resolve(sb_n)],
+                outputs=out_names,
+                u=[C_i, d_i, 0, 0, 0, 0, 0, 9],
+                f=[rf_f, me_f, 0.0, 0.0],
+            ))
+            continue
+
+        if _is_op(node, "mesh::rel_cov_compare"):
+            rc_n, rt_n, wt_n = node.args[:3]
+            rc_sh, _ = _node_shape_dtype(rc_n)
+            C_i = int(rc_sh[0])
+            dd_i = math.prod(int(x) for x in rc_sh[1:])
+            outs_g = [None, None]
+            for uu in node.users:
+                if uu.op == "call_function" and "getitem" in _target_name(uu.target):
+                    gi = int(uu.args[1])
+                    if 0 <= gi < 2:
+                        outs_g[gi] = uu
+            def_specs = [((C_i, 4), MG_DTYPE_F32, 4), ((6,), MG_DTYPE_F32, 4)]
+            out_names = []
+            for gi in range(2):
+                if outs_g[gi] is not None:
+                    consumed.add(outs_g[gi])
+                    ensure_val(outs_g[gi])
+                    out_names.append(outs_g[gi].name)
+                else:
+                    nm = f"{node.name}__o{gi}"
+                    sh, dt, es = def_specs[gi]
+                    vals[nm] = IRValue(nm, sh, dt, math.prod(sh) * es)
+                    out_names.append(nm)
+            ops.append(IRNode(
+                MG_OP_UNIFORM_PORT_STATS, MG_DTYPE_F32,
+                inputs=[resolve(rc_n), resolve(rt_n), resolve(wt_n)],
+                outputs=out_names,
+                u=[C_i, dd_i, 0, 0, 0, 0, 0, 10],
                 f=[0.0, 0.0, 0.0, 0.0],
             ))
             continue
@@ -7291,6 +8110,13 @@ def _lower_fx_to_ir_internal(
                     u=[0] * 8,
                     attrs={"contract": contract},
                 ))
+                u1_mm = _single_user_chain(node)
+                if u1_mm is not None and _is_op(u1_mm, "mesh::all_reduce_sum", "c10d_functional::all_reduce"):
+                    consumed.add(u1_mm)
+                    m_mm = math.prod(ov.shape[:-1]) if len(ov.shape) >= 2 else 1
+                    n_mm = int(ov.shape[-1])
+                    cid_mm = (m_mm * n_mm, _dtype_itemsize(ov.mg_dtype), wm_int, 0) if world_size > 1 else None
+                    _emit_crossing_tail(node.name, ov, m_mm, n_mm, u1_mm, published=0, crossing_spec=cid_mm)
                 continue
 
         if _is_op(node, "aten::softmax", "aten::_softmax"):
@@ -7543,6 +8369,30 @@ def _lower_fx_to_ir_internal(
             enable_auto_residual_carry=enable_auto_residual_carry,
             allow_air_kernels=allow_air_casts,
         )
+        # Promote final BlockSplit MG_OP_WCODEC_LINEAR tier -> MG_OP_WCODEC_LINEAR_PUBLISH when
+        # directly feeding a crossing tail (preserves PassAutoBlockSplitLinear expansion while
+        # fusing the final tier into direct /mesh0 publish!).
+        if world_size > 1:
+            _ir_ops = ir_graph.nodes
+            for _bi in range(len(_ir_ops) - 1):
+                _prod = _ir_ops[_bi]
+                _tail = _ir_ops[_bi + 1]
+                if (
+                    _prod.kind == MG_OP_WCODEC_LINEAR
+                    and _prod.crossing_spec is None
+                    and _prod.outputs
+                    and _prod.outputs[0] is not None
+                    and _tail.kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV)
+                    and _tail.crossing_spec is not None
+                    and _tail.inputs
+                    and _tail.inputs[0] == _prod.outputs[0]
+                    and (int(_tail.u[3]) & 1) == 0
+                    and (int(_tail.u[4]) == 0)
+                ):
+                    _prod.kind = MG_OP_WCODEC_LINEAR_PUBLISH
+                    _prod.crossing_spec = _tail.crossing_spec
+                    _tail.crossing_spec = None
+                    _tail.u[3] = int(_tail.u[3]) | 1
 
     return ir_graph, output_nodes, alias_map, state_meta, kept_weights, weight_bytes, len(nodes), horiz_packed_meta
 
@@ -7570,17 +8420,28 @@ def solve_metal_graph_lowering_plan(
     node_arch: str | NodeArch | None = None,
     *,
     candidate_states: Sequence[Any] | None = None,
+    cluster: ClusterGraph | None = None,
+    dma_caps: DmaDriverCaps | None = None,
 ) -> Any:
     """Solve graph-level ``(Basis, Gauge, Codec)`` seam DP and ``SolvedTileGraph`` on Apple Silicon."""
     from .fx_lower import lift_mesh_ir_to_tile_graph
     from .graph_lowering_dp import compile_to_solved_tile_graph
 
     eff_node = _resolve_metal_node_arch(node_arch)
+    eff_cluster = cluster if cluster is not None else ir_graph.metadata.get("cluster_graph")
+    eff_caps = (
+        dma_caps
+        if dma_caps is not None
+        else getattr(ir_graph.metadata.get("resolved_fabric"), "dma_caps", None)
+        or DmaDriverCaps.from_live_mesh0()
+    )
     tile_graph = lift_mesh_ir_to_tile_graph(ir_graph)
     solved = compile_to_solved_tile_graph(
         ir_graph,
         eff_node,
         candidate_states=candidate_states,
+        cluster=eff_cluster,
+        dma_caps=eff_caps,
     )
     plan = solved.dp_plan
     summary = plan.to_summary_dict()
@@ -8326,7 +9187,11 @@ def _emit_compiled_metal_from_ir(
     #      pipelined disjoint-cable hierarchical streaming in Step 3c whenever cut-bandwidth savings
     #      beat flat Steiner streaming (e.g. M >= 512 lossless BF16 gather on asymmetric 4-3-2-1-0+Mini).
     #      Explicit MESH_TP4_HIER="1" also lowers standalone non-GEMM AllReduces in Step 3b2.
+    _eff_emit_node = _resolve_node_arch_safe(ir_graph.metadata.get("node_arch"), "m5_ultra")
     _tp4_fab = ir_graph.metadata.get("resolved_fabric")
+    _eff_dma_caps = getattr(_tp4_fab, "dma_caps", None) or DmaDriverCaps.from_live_mesh0()
+    _eff_page_bytes = max(1, int(_eff_dma_caps.page_bytes))
+    _eff_fwht_q = max(1, int(_eff_emit_node.fwht_quantum))
     _tp4_hier_env = os.environ.get("MESH_TP4_HIER", "auto").strip().lower()
     _tp4_hier_oriented: tuple[int, int, int, int] | None = None
     _tp4_hier_op_chunks: dict[int, int] = {}
@@ -8348,17 +9213,21 @@ def _emit_compiled_metal_from_ir(
                 and int(_nd_h4.u[4]) == 0
                 and _nd_h4.crossing_spec is not None
             ):
-                _wm_h4 = int(_nd_h4.crossing_spec[2])
-                _is_pk_h4 = _wm_h4 in (MG_WIRE_HAD8, MG_WIRE_HAD8_GATHER, MG_WIRE_HAD6_PK, MG_WIRE_NVFP4_PK) or (
-                    _wm_h4 < 0 and wm_str in ("had8", "had8_gather", "had6_pk", "nvfp4_pk")
+                _nel_h4, _esz_h4, _raw_wm_h4, _arg_h4 = _nd_h4.crossing_spec
+                _wm_h4 = _resolve_effective_wire_mode(
+                    int(_raw_wm_h4),
+                    int(_nel_h4),
+                    int(_esz_h4),
+                    int(_arg_h4),
+                    default_wm_str=wm_str,
+                    page_bytes=_eff_page_bytes,
                 )
-                _wr_h4 = 0.5625 if (_wm_h4 == MG_WIRE_NVFP4_PK or (_wm_h4 < 0 and wm_str == "nvfp4_pk")) else (
-                    0.8125 if (_wm_h4 == MG_WIRE_HAD6_PK or (_wm_h4 < 0 and wm_str == "had6_pk")) else (1.0625 if _is_pk_h4 else 2.0)
-                )
+                _wr_h4, _is_pk_h4 = _wire_mode_ratio_and_packed(_wm_h4)
                 _use_h4, _ch_h4, _ori_h4 = _solve_tp4_hier(
                     int(_nd_h4.u[1]), int(_nd_h4.u[2]),
                     wire_ratio=_wr_h4, is_packed_wire=_is_pk_h4,
                     fabric=_tp4_fab, participants=_tp4_parts, rank_perm=_rp_h4,
+                    node=_eff_emit_node, dma_caps=_eff_dma_caps,
                 )
                 _tp4_hier_oriented = _ori_h4
                 if _use_h4 and _ch_h4 >= 2:
@@ -8446,8 +9315,8 @@ def _emit_compiled_metal_from_ir(
                     if (
                         rows_4 >= 2
                         and (rows_4 % 2) == 0
-                        and ((mh * dim_4 * esz_4) % 4096) == 0
-                        and ((mh * dim_4) % 64) == 0
+                        and ((mh * dim_4 * esz_4) % _eff_page_bytes) == 0
+                        and ((mh * dim_4) % _eff_fwht_q) == 0
                     ):
                         h4_seq += 1
                         x_nm = _nd.inputs[0]
@@ -8558,13 +9427,22 @@ def _emit_compiled_metal_from_ir(
                 or int(_p1.attrs["pack_domain"].get("K", 0)) != int(_a0.u[2])
             ):
                 continue
-            if not (
-                (_a0.crossing_spec is None or int(_a0.crossing_spec[2]) in (-1, MG_WIRE_GATHER, MG_WIRE_HAD6_PK, MG_WIRE_NVFP4_PK))
-                and not (
-                    (_a0.crossing_spec is None or int(_a0.crossing_spec[2]) < 0)
-                    and wm_str not in ("gather", "had6_pk", "nvfp4_pk")
-                )
-            ):
+            if _a0.crossing_spec is not None:
+                _nel_fq, _esz_fq, _raw_wm_fq, _arg_fq = _a0.crossing_spec
+            else:
+                _nel_fq = int(_a0.u[1]) * int(_a0.u[2])
+                _esz_fq = _dtype_itemsize(_a0.mg_dtype)
+                _raw_wm_fq = int(_a0.attrs.get("wire_mode", -1))
+                _arg_fq = 0
+            _eff_wm_fq = _resolve_effective_wire_mode(
+                int(_raw_wm_fq),
+                int(_nel_fq),
+                int(_esz_fq),
+                int(_arg_fq),
+                default_wm_str=wm_str,
+                page_bytes=_eff_page_bytes,
+            )
+            if _eff_wm_fq not in (MG_WIRE_BF16, MG_WIRE_GATHER, MG_WIRE_HAD6_PK, MG_WIRE_NVFP4_PK):
                 continue
             if _is_ar_fq:
                 _a0.outputs = [None, _p1.outputs[0], _p1.outputs[1]]
@@ -8651,13 +9529,27 @@ def _emit_compiled_metal_from_ir(
                 N_tot = int(c_mm.N)
                 K_tot = int(c_mm.K)
                 _env_c = os.environ.get("MESH_STREAM_CHUNKS", "").strip()
-                _wm_hint = int(nd_ar.crossing_spec[2]) if nd_ar.crossing_spec is not None else -1
-                _is_packed_wm = (
-                    _wm_hint in (MG_WIRE_HAD8, MG_WIRE_HAD8_GATHER, MG_WIRE_HAD6_PK, MG_WIRE_NVFP4_PK)
-                    or (_wm_hint < 0 and wm_str in ("had8", "had8_gather", "had6_pk", "nvfp4_pk"))
+                if nd_ar.crossing_spec is not None:
+                    _nel_st, _esz_st, _raw_wm_st, _arg_st = nd_ar.crossing_spec
+                else:
+                    _nel_st = M_tot * N_tot
+                    _esz_st = _dtype_itemsize(nd_ar.mg_dtype)
+                    _raw_wm_st = int(nd_ar.attrs.get("wire_mode", -1))
+                    _arg_st = 0
+                _esz_st_i = max(1, int(_esz_st))
+                _eff_wm_st = _resolve_effective_wire_mode(
+                    int(_raw_wm_st),
+                    int(_nel_st),
+                    _esz_st_i,
+                    int(_arg_st),
+                    default_wm_str=wm_str,
+                    page_bytes=_eff_page_bytes,
                 )
+                _wratio, _is_packed_wm = _wire_mode_ratio_and_packed(_eff_wm_st)
+                _max_c_caps = max(1, min(int(_eff_dma_caps.gen_slots), int(_eff_dma_caps.max_row_strips)))
                 if _env_c.isdigit() and int(_env_c) in (2, 4):
-                    C_chunks = int(_env_c) if (M_tot >= int(_env_c) * 64 and (M_tot % int(_env_c)) == 0) else 1
+                    _req_c = min(int(_env_c), _max_c_caps)
+                    C_chunks = _req_c if (M_tot >= _req_c * _eff_fwht_q and (M_tot % _req_c) == 0) else 1
                 else:
                     # Query the joint compute+comm dependent-flow chunk solver (TileMonoidIR) directly!
                     from .tile_monoid_ir import solve_dependent_flow_chunks as _solve_df_chunks
@@ -8665,13 +9557,6 @@ def _emit_compiled_metal_from_ir(
                     _cf_plan = ir_graph.metadata.get("coflow_schedule_plan")
                     _cut_bw = float(getattr(_cf_plan, "effective_cut_bw_gbs", 20.0)) if _cf_plan is not None else 20.0
                     _cut_eff = float(getattr(_cf_plan, "cut_efficiency", 0.88)) if _cf_plan is not None else 0.88
-                    _wratio = (
-                        0.5625 if (_wm_hint == MG_WIRE_NVFP4_PK or (_wm_hint < 0 and wm_str == "nvfp4_pk")) else (
-                            0.8125 if (_wm_hint == MG_WIRE_HAD6_PK or (_wm_hint < 0 and wm_str == "had6_pk")) else (
-                                1.0625 if _is_packed_wm else 2.0
-                            )
-                        )
-                    )
                     C_chunks = _solve_df_chunks(
                         M_tot,
                         N_tot,
@@ -8680,14 +9565,24 @@ def _emit_compiled_metal_from_ir(
                         is_packed_wire=_is_packed_wm,
                         cut_bw_gbs=_cut_bw,
                         cut_efficiency=_cut_eff,
+                        node=_eff_emit_node,
+                        dma_caps=_eff_dma_caps,
                     )
+                C_chunks = max(1, min(C_chunks, _max_c_caps))
                 Mc = M_tot // C_chunks
+                _tp_st = solve_tile_plan(_eff_emit_node, max(1, Mc), N_tot, K_tot)
+                _min_mc_tile = max(1, int(_tp_st.tile_m))
+                _min_mc_page = max(1, (_eff_page_bytes + max(1, N_tot * _esz_st_i) - 1) // max(1, N_tot * _esz_st_i))
+                _min_mc_floor = max(_min_mc_tile, _min_mc_page)
                 _hier_pipe_c = int(nd_ar.attrs.get("tp4_hier_pipe_chunks", 0)) if (
                     world_size == 4 and nd_ar.kind == MG_OP_ALLREDUCE and _tp4_hier_oriented is not None
                 ) else 0
                 if _hier_pipe_c >= 2 and (M_tot % (_hier_pipe_c * 2)) == 0:
-                    C_chunks = _hier_pipe_c
+                    C_chunks = min(_hier_pipe_c, _max_c_caps)
                     Mc = M_tot // C_chunks
+                    _tp_st = solve_tile_plan(_eff_emit_node, max(1, Mc), N_tot, K_tot)
+                    _min_mc_tile = max(1, int(_tp_st.tile_m))
+                    _min_mc_floor = max(_min_mc_tile, _min_mc_page)
                 _is_csn_st = (nd_ar.kind == MG_OP_CROSSING_SUM_NORM)
                 _ar_is_qi8 = (
                     len(nd_ar.outputs) >= 3
@@ -8702,10 +9597,10 @@ def _emit_compiled_metal_from_ir(
                     and int(c_mm.total_batch) == 1
                     and bool(c_mm.trans_b)
                     and not bool(c_mm.trans_a)
-                    and (Mc >= 128)
-                    and ((Mc // 2) * N_tot * 2 % 4096) == 0
-                    and ((Mc // 2) * N_tot % 64) == 0
-                    and ((Mc * K_tot) % 64) == 0
+                    and ((Mc // 2) >= _min_mc_floor)
+                    and (((Mc // 2) * N_tot * _esz_st_i) % _eff_page_bytes) == 0
+                    and (((Mc // 2) * N_tot) % _eff_fwht_q) == 0
+                    and ((Mc * K_tot) % _eff_fwht_q) == 0
                     and nd_ar.crossing_spec is not None
                 ):
                     # 4-Stage Diagonal Pipelined Disjoint-Cable Hierarchical TP4:
@@ -8841,9 +9736,9 @@ def _emit_compiled_metal_from_ir(
                     and int(c_mm.total_batch) == 1
                     and bool(c_mm.trans_b)
                     and not bool(c_mm.trans_a)
-                    and (Mc >= 64)
-                    and ((Mc * N_tot * 2) % 4096) == 0
-                    and ((Mc * K_tot) % 64) == 0
+                    and (Mc >= _min_mc_floor)
+                    and ((Mc * N_tot * _esz_st_i) % _eff_page_bytes) == 0
+                    and ((Mc * K_tot) % _eff_fwht_q) == 0
                     and nd_ar.crossing_spec is not None
                     and (_ar_has_bf16 or _ar_is_qi8)
                 ):
@@ -9141,10 +10036,11 @@ def _emit_compiled_metal_from_ir(
     pt_base_bytes = 0
     pt_plan = solve_unified_page_table(
         ir_graph,
-        page_bytes=int(page_table_page_bytes),
+        page_bytes=int(page_table_page_bytes) if int(page_table_page_bytes) > 0 else _eff_page_bytes,
         pack_op_scratch=True,
         ring_transfers=ring_transfers,
         absorb_kv_buffers=absorb_kv_buffers,
+        dma_caps=_eff_dma_caps,
     )
     ops = ir_graph.nodes
     if pt_plan.total_pages > 0:
@@ -9203,12 +10099,13 @@ def _emit_compiled_metal_from_ir(
         _ensure_alias_buf(nm)
 
     # 5. Allocate flat-DMA crossings & emit flat C MeshGraphOpStruct tape!
-    _eff_emit_node = _resolve_node_arch_safe(ir_graph.metadata.get("node_arch"), "m5_ultra")
     _has_transport_api = _bind_optional_crossing_transport(lib)
     if world_size > 1:
         _eff_fab_m = ir_graph.metadata.get("resolved_fabric")
         _eff_parts_m = ir_graph.metadata.get("fabric_participants", ())
-        _eff_cluster = _cluster_graph_from_interconnect_fabric(_eff_fab_m, _eff_parts_m, _eff_emit_node)
+        _eff_cluster = ir_graph.metadata.get("cluster_graph") or _cluster_graph_from_interconnect_fabric(
+            _eff_fab_m, _eff_parts_m, _eff_emit_node
+        )
         _src_node_id: Any = int(rank)
         if _eff_parts_m and 0 <= int(rank) < len(_eff_parts_m):
             _src_node_id = int(_eff_parts_m[int(rank)].node_id)
@@ -9216,7 +10113,7 @@ def _emit_compiled_metal_from_ir(
             ir_graph,
             cluster=_eff_cluster,
             node_arch=_eff_emit_node,
-            dma_caps=DmaDriverCaps.default_mesh0(),
+            dma_caps=_eff_dma_caps,
             src_rank=_src_node_id,
             world_size=int(world_size),
         )
@@ -9291,7 +10188,16 @@ def _emit_compiled_metal_from_ir(
                 op.u[5] = cid
             elif op.kind == MG_OP_VOCAB_ARGMAX:
                 op.u[3] = cid
-            elif op.kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_ROUTER_SUBSPACE_ALLREDUCE):
+            elif op.kind == MG_OP_HIER_SOFTMAX_REDUCE:
+                op.u[5] = cid
+            elif op.kind in (
+                MG_OP_ALLREDUCE,
+                MG_OP_CROSSING_SUM_NORM,
+                MG_OP_CROSSING_SUM_SCONV,
+                MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
+                MG_OP_EP_RDMA_DISPATCH,
+                MG_OP_EP_RDMA_COMBINE,
+            ):
                 op.u[0] = cid
         elif op.kind in (MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_ALLREDUCE) and op.crossing_spec is None and world_size > 1:
             sh_node = op.attrs.get("shared_crossing_node")
@@ -9919,8 +10825,8 @@ def compile_algebraic_to_metal(
     target: str | NodeArch = M5_ULTRA_NODE,
     max_total_kl: float | None = None,
     temperature: float = 0.7,
-    link_gbs: float = 10.0,
-    link_latency_us: float = 1.5,
+    link_gbs: float | None = None,
+    link_latency_us: float | None = None,
     cluster: ClusterGraph | None = None,
     dma_caps: DmaDriverCaps | None = None,
     src_rank: Any = 0,
@@ -9929,15 +10835,39 @@ def compile_algebraic_to_metal(
     from .codec_optimizer import solve_representations
     from .tile_air_lowering import lower_coded_ir_to_air
 
+    eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
+    if link_latency_us is not None:
+        eff_lat = float(link_latency_us)
+    elif cluster is not None and cluster.world_size > 1:
+        eff_lat = max(
+            float(cluster.subgroup_diameter_us(cluster.node_ids)),
+            float(eff_caps.hop_alpha_us),
+        )
+    else:
+        eff_lat = float(eff_caps.hop_alpha_us)
+    if link_gbs is not None:
+        eff_bw = float(link_gbs)
+    elif cluster is not None and cluster.world_size > 1:
+        eff_bw = max(0.1, float(cluster.topology.bottleneck_rate_gbs(cluster.node_ids)))
+    else:
+        eff_fab_c, _ = _resolve_metal_interconnect_fabric(2)
+        eff_bw = (
+            min(
+                (float(lk.effective_bw_gbs()) for lk in eff_fab_c.links),
+                default=4.74,
+            )
+            if (eff_fab_c is not None and getattr(eff_fab_c, "links", None))
+            else 4.74
+        )
     coded_ir = solve_representations(
         alg_ir,
         target=target,
         max_total_kl=max_total_kl,
         temperature=temperature,
-        link_gbs=link_gbs,
-        link_latency_us=link_latency_us,
+        link_gbs=eff_bw,
+        link_latency_us=eff_lat,
         cluster=cluster,
-        dma_caps=dma_caps,
+        dma_caps=eff_caps,
         src_rank=src_rank,
     )
     air_plan = lower_coded_ir_to_air(coded_ir)

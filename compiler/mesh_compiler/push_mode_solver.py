@@ -23,6 +23,7 @@ from .codec import CodecPolicy, select_codec_route
 from .codec_registry import CODEC_DEFINITIONS
 from .hardware_model import (
     ClusterGraph,
+    DmaDriverCaps,
     HwOperand,
     NodeArch,
     derive_cut_comm_cost,
@@ -42,6 +43,7 @@ class HardwareProfile:
     weight_bw_eff: float = 0.65
     kv_bw_eff: float = 0.70
     node_arch: NodeArch | None = None
+    hop_alpha_us: float | None = None
 
     @classmethod
     def from_node_arch(
@@ -52,8 +54,6 @@ class HardwareProfile:
         wire_bw_gbs: float = 4.74,
         dma_caps: Any = None,
     ) -> HardwareProfile:
-        from .hardware_model import DmaDriverCaps
-
         node = get_node_arch(target)
         eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
         eff_base_us = (
@@ -75,6 +75,7 @@ class HardwareProfile:
             weight_bw_eff=node.mem_bw_efficiency * 0.78,
             kv_bw_eff=node.mem_bw_efficiency * 0.82,
             node_arch=node,
+            hop_alpha_us=float(eff_caps.hop_alpha_us),
         )
 
     @classmethod
@@ -94,7 +95,10 @@ class HardwareProfile:
         return cls.from_node_arch("m4_pro", wire_bw_gbs=9.48, dma_caps=dma_caps)
 
 
-M5_ULTRA = HardwareProfile.m5_ultra()
+def __getattr__(name: str) -> Any:
+    if name == "M5_ULTRA":
+        return HardwareProfile.m5_ultra()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True)
@@ -184,8 +188,12 @@ def _crossing_us(M: int, d_model: int, world_size: int, hw: HardwareProfile) -> 
             M * d_model * (bf16_struct.bpe_payload / 8.0)
         )
         transfer_us = wire_bytes / (max(hw.wire_bw_gbs, 1e-6) * 1e3)
-    # Ring/tree fan-out adds 1.5 us per doubling beyond two ranks.
-    hop_us = 1.5 * max(0, (world_size - 1).bit_length() - 1)
+    eff_hop_us = (
+        float(hw.hop_alpha_us)
+        if hw.hop_alpha_us is not None
+        else float(DmaDriverCaps.from_live_mesh0().hop_alpha_us)
+    )
+    hop_us = eff_hop_us * max(0, (world_size - 1).bit_length() - 1)
     return hw.crossing_base_us + hop_us + transfer_us
 
 
@@ -225,10 +233,11 @@ def _attention_cost(
         if spec.has_kv
         else 0
     )
+    launch_us = float(_resolve_hw_node_arch(hw).launch_alpha_us)
     return (
         weights,
         kv_storage,
-        projection + sdpa + (4.0 if M <= 4 else 2.0),
+        projection + sdpa + launch_us * (2.0 if M <= 4 else 1.0),
         full_weights,
     )
 
@@ -282,7 +291,8 @@ def solve_layer_push_mode_graph(
     seq_len: int,
     shares: Mapping[Any, float] | None = None,
     wire_codec_id: str = "bf16",
-    crossing_base_us: float = 16.0,
+    crossing_base_us: float | None = None,
+    dma_caps: DmaDriverCaps | None = None,
 ) -> LayerPushDecision:
     """Graph- and heterogeneity-aware 1-push vs 2-push decision over ``ClusterGraph``.
 
@@ -301,6 +311,8 @@ def solve_layer_push_mode_graph(
         spec.n_kv_heads % world_size == 0
     )
 
+    eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
+
     if shares is None:
         norm_shares = {u: 1.0 / world_size for u in sub}
     else:
@@ -312,7 +324,11 @@ def solve_layer_push_mode_graph(
             spec,
             M,
             seq_len,
-            HardwareProfile.from_node_arch(cluster.node_arch(u), crossing_base_us=crossing_base_us),
+            HardwareProfile.from_node_arch(
+                cluster.node_arch(u),
+                crossing_base_us=crossing_base_us,
+                dma_caps=eff_caps,
+            ),
             1.0,
             1.0,
         )[2]
@@ -323,7 +339,11 @@ def solve_layer_push_mode_graph(
             spec,
             M,
             seq_len,
-            HardwareProfile.from_node_arch(cluster.node_arch(u), crossing_base_us=crossing_base_us),
+            HardwareProfile.from_node_arch(
+                cluster.node_arch(u),
+                crossing_base_us=crossing_base_us,
+                dma_caps=eff_caps,
+            ),
             norm_shares[u],
             norm_shares[u] if kv_shardable else 1.0,
         )[2]
@@ -337,8 +357,14 @@ def solve_layer_push_mode_graph(
         wire_struct,
         op_kind="allreduce",
         shares=norm_shares,
+        dma_caps=eff_caps,
     )
-    t_2push = t_2push_local + crossing_base_us + comm.time_us
+    extra_base_us = (
+        max(0.0, float(crossing_base_us) - float(comm.latency_us))
+        if crossing_base_us is not None
+        else 0.0
+    )
+    t_2push = t_2push_local + comm.time_us + extra_base_us
     use_1p = t_1push <= t_2push
     return LayerPushDecision(
         layer_idx=spec.layer_idx,
@@ -415,7 +441,7 @@ def solve_bucket_push_plan_via_graph_solver(
     world_size: int,
     M: int,
     seq_len: int,
-    hw: HardwareProfile = M5_ULTRA,
+    hw: HardwareProfile | None = None,
     *,
     tp_splits=None,
     bucket_name="bucket",
@@ -428,6 +454,8 @@ def solve_bucket_push_plan_via_graph_solver(
     from .graph_solver import solve_ir_graph
     from .placement_ir import DeviceMesh
     from .vram_capacity import WorkloadRegime
+
+    hw = hw or HardwareProfile.m5_ultra()
 
     mesh = DeviceMesh.m5_ultra_cluster(
         world_size,

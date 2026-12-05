@@ -1890,6 +1890,39 @@ def solve_crossing_transports_for_dag(
     ``numerics_ir.MeshIRGraph`` (``IRNode`` with ``crossing_spec``).
     """
     from .magnitude_ir import AlgContractNode, AlgCrossingNode
+    from .numerics_ir import (
+        MG_OP_AIR_KERNEL,
+        MG_OP_ALLREDUCE,
+        MG_OP_CROSSING_SUM_NORM,
+        MG_OP_CROSSING_SUM_SCONV,
+        MG_OP_EP_RDMA_COMBINE,
+        MG_OP_EP_RDMA_DISPATCH,
+        MG_OP_HIER_SOFTMAX_REDUCE,
+        MG_OP_LINEAR,
+        MG_OP_LINEAR_PUBLISH,
+        MG_OP_MOE_GROUPED_WCODEC,
+        MG_OP_MOE_GROUPED_WCODEC_PUBLISH,
+        MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
+        MG_OP_WCODEC_LINEAR,
+        MG_OP_WCODEC_LINEAR_PUBLISH,
+        MG_OP_WEIGHT_RING_FETCH,
+    )
+
+    _STRIP_ELIGIBLE_OPS = {
+        MG_OP_LINEAR_PUBLISH,
+        MG_OP_WCODEC_LINEAR_PUBLISH,
+        MG_OP_MOE_GROUPED_WCODEC_PUBLISH,
+        MG_OP_ALLREDUCE,
+        MG_OP_CROSSING_SUM_NORM,
+        MG_OP_CROSSING_SUM_SCONV,
+        MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
+    }
+    _IMPLICIT_CROSSING_OPS = {
+        MG_OP_EP_RDMA_DISPATCH,
+        MG_OP_EP_RDMA_COMBINE,
+        MG_OP_HIER_SOFTMAX_REDUCE,
+        MG_OP_WEIGHT_RING_FETCH,
+    }
 
     caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
     if link_latency_us is None:
@@ -1975,12 +2008,12 @@ def solve_crossing_transports_for_dag(
             op_key = f"op_{idx}"
             u = nd.u
             attrs = getattr(nd, "attrs", {}) or {}
-            # Linear / WCodecLinear compute nodes
-            if len(u) >= 3 and int(u[0]) > 0 and int(u[1]) > 0 and int(u[2]) > 0:
-                kind_v = int(nd.kind)
-                if kind_v in (2, 3, 67, 68):  # LINEAR, LINEAR_PUBLISH, WCODEC_LINEAR, WCODEC_LINEAR_PUBLISH
-                    bpe_u = default_bpe
-                    if len(u) >= 7:
+            kind_v = int(nd.kind)
+            # Linear / WCodecLinear / MoE / AIR contraction compute nodes
+            if kind_v in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+                if len(u) >= 3 and int(u[0]) > 0 and int(u[1]) > 0 and int(u[2]) > 0:
+                    bpe_u = default_bpe * 8.0 if default_bpe <= 4.0 else default_bpe
+                    if kind_v in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH) and len(u) >= 7:
                         b_bits = (int(u[6]) >> 22) & 0x7
                         if b_bits > 0:
                             bpe_u = float(b_bits)
@@ -1991,14 +2024,69 @@ def solve_crossing_transports_for_dag(
                     for out_nm in getattr(nd, "outputs", ()):
                         if out_nm is not None:
                             producer_tile[out_nm] = (int(u[0]), tp)
+            elif kind_v in (MG_OP_MOE_GROUPED_WCODEC, MG_OP_MOE_GROUPED_WCODEC_PUBLISH):
+                if len(u) >= 8 and int(u[0]) > 0 and int(u[1]) > 0 and int(u[7]) > 0:
+                    tp = attrs.get("tile_plan")
+                    if not isinstance(tp, TilePlan):
+                        tp = solve_tile_plan(node_arch, int(u[0]), int(u[1]), int(u[7]), bpe=default_bpe * 8.0 if default_bpe <= 4.0 else default_bpe)
+                    tile_plans[op_key] = tp
+                    for out_nm in getattr(nd, "outputs", ()):
+                        if out_nm is not None:
+                            producer_tile[out_nm] = (int(u[0]), tp)
+            elif kind_v == MG_OP_AIR_KERNEL and "contract" in attrs:
+                contract = attrs.get("contract")
+                if (
+                    contract is not None
+                    and hasattr(contract, "M")
+                    and hasattr(contract, "N")
+                    and hasattr(contract, "K")
+                ):
+                    c_m = max(1, int(getattr(contract, "total_batch", 1)) * int(contract.M))
+                    c_n = max(1, int(contract.N))
+                    c_k = max(1, int(contract.K))
+                    bpe_c = 16.0
+                    b_dom = getattr(contract, "b_domain", None)
+                    if b_dom is not None and callable(getattr(b_dom, "effective_bits_per_elem", None)):
+                        try:
+                            bpe_c = max(1.0, float(b_dom.effective_bits_per_elem()))
+                        except Exception:
+                            bpe_c = 16.0
+                    else:
+                        c_atom = getattr(contract, "compute_atom", None)
+                        if c_atom is not None and hasattr(c_atom, "bits"):
+                            bpe_c = max(1.0, float(c_atom.bits))
+                        elif int(getattr(nd, "mg_dtype", 0)) == 2:
+                            bpe_c = 32.0
+                    tp = attrs.get("tile_plan")
+                    if not isinstance(tp, TilePlan):
+                        tp = solve_tile_plan(node_arch, c_m, c_n, c_k, bpe=bpe_c)
+                    tile_plans[op_key] = tp
+                    for out_nm in getattr(nd, "outputs", ()):
+                        if out_nm is not None:
+                            producer_tile[out_nm] = (c_m, tp)
             cspec = getattr(nd, "crossing_spec", None)
-            if cspec is not None:
-                n_el, esz, _wm, is_arg = cspec
-                n_bytes = max(1, int(n_el)) * max(1, int(esz))
+            if cspec is not None or kind_v in _IMPLICIT_CROSSING_OPS:
+                if cspec is not None:
+                    n_el, esz, _wm, _is_arg = cspec
+                    n_bytes = max(1, int(n_el)) * max(1, int(esz))
+                elif kind_v in (MG_OP_EP_RDMA_DISPATCH, MG_OP_EP_RDMA_COMBINE):
+                    rows_e = max(1, int(u[1])) if len(u) > 1 else 1
+                    cols_e = max(1, int(u[2])) if len(u) > 2 else 1
+                    n_bytes = rows_e * cols_e * 2
+                elif kind_v == MG_OP_HIER_SOFTMAX_REDUCE:
+                    rows_h = max(1, int(u[0])) if len(u) > 0 else 1
+                    cols_h = max(1, int(u[1])) if len(u) > 1 else 1
+                    n_bytes = rows_h * cols_h * 2
+                else:
+                    rt = attrs.get("ring_transfer")
+                    if rt is not None and getattr(rt, "nbytes", 0) > 0:
+                        n_bytes = int(rt.nbytes)
+                    else:
+                        n_bytes = max(1, int(u[1]) if len(u) > 1 else 1) * int(caps.page_bytes)
                 ppf = max(1, ceil(float(n_bytes) / float(caps.page_bytes)))
                 tp_cur = tile_plans.get(op_key)
                 if tp_cur is not None:
-                    m_val = int(u[0])
+                    m_val = int(u[0]) if len(u) > 0 and int(u[0]) > 0 else 1
                     gx = max(1, (m_val + tp_cur.tile_m - 1) // tp_cur.tile_m)
                     c_us = tp_cur.est_us
                 else:
@@ -2018,9 +2106,14 @@ def solve_crossing_transports_for_dag(
                         for r in range(len(cluster.node_ids))
                         if (pmask >> r) & 1
                     ]
+                elif kind_v == MG_OP_WEIGHT_RING_FETCH and cluster is not None:
+                    rt = attrs.get("ring_transfer")
+                    donor = int(rt.donor_rank) if rt is not None else (int(u[0]) if len(u) > 0 else -1)
+                    if 0 <= donor < len(cluster.node_ids) and cluster.node_ids[donor] != src_rank:
+                        peers_from_mask = [src_rank, cluster.node_ids[donor]]
                 ls = _fallback_link_summary(peers_override=peers_from_mask)
-                allow_dir = not bool(is_arg)
-                allow_str = allow_dir and (int(nd.kind) == 68)
+                allow_dir = True
+                allow_str = kind_v in _STRIP_ELIGIBLE_OPS
                 crossing_keys.append(op_key)
                 crossing_specs.append(
                     CrossingSpec(
@@ -2263,7 +2356,7 @@ def solve_joint_cluster_and_tile_graph(
     eff_link_lat_us = (
         float(link_latency_us)
         if link_latency_us is not None
-        else float((dma_caps if dma_caps is not None else DmaDriverCaps.default_mesh0()).hop_alpha_us)
+        else float((dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()).hop_alpha_us)
     )
 
     if alg_ir.timing_duals:

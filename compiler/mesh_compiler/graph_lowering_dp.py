@@ -68,7 +68,7 @@ from .contract_ir import (
     TensorContract,
     row_major_strides,
 )
-from .hardware_model import HwOperand, NodeArch
+from .hardware_model import ClusterGraph, DmaDriverCaps, HwOperand, NodeArch
 from .magnitude_ir import (
     CodedIR,
     EdgeTimingDual,
@@ -85,12 +85,16 @@ from .numerics_ir import (
     MG_OP_ALLREDUCE,
     MG_OP_CONCAT,
     MG_OP_CROSSING_SUM_NORM,
+    MG_OP_CROSSING_SUM_SCONV,
     MG_OP_DRAFT_GATHER_GQA_FWD,
     MG_OP_ELEMENTWISE,
     MG_OP_EMBEDDING,
+    MG_OP_EP_RDMA_COMBINE,
+    MG_OP_EP_RDMA_DISPATCH,
     MG_OP_GATE_UP_ACT,
     MG_OP_GATHER_ROWS,
     MG_OP_HEAD_NORM_ROPE,
+    MG_OP_HIER_SOFTMAX_REDUCE,
     MG_OP_INKLING2_DENSE_ATTN_FWD,
     MG_OP_INKLING2_SPLIT_ATTN_FWD,
     MG_OP_KV_SDPA_DECODE,
@@ -101,16 +105,19 @@ from .numerics_ir import (
     MG_OP_LM_HEAD_TOPK_CE_BWD,
     MG_OP_LOOP_GATE_NORM,
     MG_OP_MOE_GROUPED_WCODEC,
+    MG_OP_MOE_GROUPED_WCODEC_PUBLISH,
     MG_OP_MP_NORM,
     MG_OP_OPT_ADAMW,
     MG_OP_OPT_MUON_NS,
     MG_OP_PAGED_MIXED_ATTENTION,
     MG_OP_RECURRENT_CARRY_STEP,
     MG_OP_RMS_NORM,
+    MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
     MG_OP_TRANSPOSE,
     MG_OP_VOCAB_ARGMAX,
     MG_OP_WCODEC_LINEAR,
     MG_OP_WCODEC_LINEAR_PUBLISH,
+    MG_OP_WEIGHT_RING_FETCH,
     MG_OP_ZERO_F32,
     MeshIRGraph,
 )
@@ -357,7 +364,9 @@ _POINTWISE_LIFT_OPS: frozenset[str] = frozenset({
 
 _AOT_PASSTHROUGH_OPS: frozenset[str] = frozenset({
     "pack_domain", "bias_add", "embedding", "gather_rows", "transpose",
-    "concat", "zero_f32", "allreduce", "crossing_sum_norm", "head_norm_rope",
+    "concat", "zero_f32", "allreduce", "crossing_sum_norm", "crossing_sum_sconv",
+    "ep_rdma_dispatch", "ep_rdma_combine", "hier_softmax_reduce",
+    "router_subspace_allreduce", "weight_ring_fetch", "head_norm_rope",
     "linear_dx", "linear_dw", "draft_gather_gqa_fwd", "lm_head_topk_ce_bwd",
     "opt_adamw", "opt_muon_ns", "contract_aot",
 })
@@ -767,10 +776,19 @@ def _infer_op_kind(ir_node: IRNode) -> str:
         return "concat"
     if k == MG_OP_ZERO_F32:
         return "zero_f32"
-    if k == MG_OP_ALLREDUCE:
+    if k in (
+        MG_OP_ALLREDUCE,
+        MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
+        MG_OP_EP_RDMA_DISPATCH,
+        MG_OP_EP_RDMA_COMBINE,
+        MG_OP_HIER_SOFTMAX_REDUCE,
+        MG_OP_WEIGHT_RING_FETCH,
+    ):
         return "transfer"
     if k == MG_OP_CROSSING_SUM_NORM:
         return "crossing_sum_norm"
+    if k == MG_OP_CROSSING_SUM_SCONV:
+        return "crossing_sum_sconv"
     if k == MG_OP_HEAD_NORM_ROPE:
         return "head_norm_rope"
     if k == MG_OP_DRAFT_GATHER_GQA_FWD:
@@ -814,7 +832,7 @@ def _infer_op_kind(ir_node: IRNode) -> str:
         if ir_node.attrs.get("weight_codec") is not None:
             return "wcodec_linear"
         return "linear"
-    if k == MG_OP_MOE_GROUPED_WCODEC:
+    if k in (MG_OP_MOE_GROUPED_WCODEC, MG_OP_MOE_GROUPED_WCODEC_PUBLISH):
         return "moe"
     if k in (MG_OP_RMS_NORM, MG_OP_MP_NORM, MG_OP_LOOP_GATE_NORM):
         return "rms_norm"
@@ -1478,19 +1496,37 @@ def _evaluate_node_choice(
     out_state: EdgeReprState,
     node: NodeArch,
     plan_cache: dict[tuple[int, TensorAtom, TensorAtom], ParetoTilePlan],
+    *,
+    cluster: ClusterGraph | None = None,
+    dma_caps: DmaDriverCaps | None = None,
 ) -> tuple[OpNodeLoweringChoice, float]:
     """Evaluate exact node latency and fused epilogue pack cost for ``(in_state, out_state)``."""
     if spec.op_kind == "transfer":
-        if node.inter_die_links:
+        eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
+        if cluster is not None and cluster.world_size > 1:
+            link_bw_gbs = max(0.1, float(cluster.topology.bottleneck_rate_gbs(cluster.node_ids)))
+            link_lat_us = max(
+                float(cluster.subgroup_diameter_us(cluster.node_ids)),
+                float(eff_caps.hop_alpha_us),
+            )
+        elif node.inter_die_links:
             link_bw_gbs = min(max(0.1, float(lk.rate_gbs)) for lk in node.inter_die_links) * float(node.inter_die_bw_efficiency)
             link_lat_us = max(float(lk.latency_us) for lk in node.inter_die_links)
         else:
-            link_bw_gbs = max(1.0, min(32.0, float(node.total_dram_bw_gbs) * 0.05))
-            link_lat_us = float(node.launch_alpha_us)
+            link_bw_gbs = 4.74
+            link_lat_us = float(eff_caps.hop_alpha_us)
         wire_bytes = float(max(1, spec.out_elems)) * in_state.bytes_per_elem
         if spec.wire_hadamard_legal and in_state.is_fwht64 and in_state.bytes_per_elem >= 2.0:
             wire_bytes *= 0.5
-        xfer_us = round(max(float(node.launch_alpha_us), link_lat_us + wire_bytes / (link_bw_gbs * 1e3)), 4)
+        page_b = max(1, int(eff_caps.page_bytes))
+        n_pages = max(1, int(math.ceil(wire_bytes / float(page_b))))
+        bulk_p = max(1, int(eff_caps.bulk_stride_pages))
+        bulk_pushes = max(1, (n_pages + bulk_p - 1) // bulk_p)
+        db_us = float(1 + bulk_pushes) * float(eff_caps.doorbell_alpha_us)
+        xfer_us = round(
+            max(float(node.launch_alpha_us), link_lat_us + db_us + wire_bytes / (link_bw_gbs * 1e3)),
+            4,
+        )
         return (
             OpNodeLoweringChoice(
                 node_id=spec.node_id,
@@ -1898,6 +1934,8 @@ def solve_graph_lowering_plan(
     enforce_weight_basis: bool = True,
     output_names: Sequence[str] | None = None,
     pinned_edge_states: Mapping[str, EdgeReprState] | None = None,
+    cluster: ClusterGraph | None = None,
+    dma_caps: DmaDriverCaps | None = None,
 ) -> GraphLoweringPlan:
     """Solve exact graph-level ``(Basis, Gauge, Codec)`` seam DP over ``ir_graph``.
 
@@ -1959,6 +1997,13 @@ def solve_graph_lowering_plan(
             last_consumer_pos[u] = -1
 
     # 1. Precompute feasible (s_in, s_out) choices per node via Phase-1 legality + Pareto solver
+    eff_cluster = cluster if cluster is not None else ir_graph.metadata.get("cluster_graph")
+    eff_dma_caps = (
+        dma_caps
+        if dma_caps is not None
+        else getattr(ir_graph.metadata.get("resolved_fabric"), "dma_caps", None)
+        or DmaDriverCaps.from_live_mesh0()
+    )
     plan_cache: dict[tuple[int, TensorAtom, TensorAtom], ParetoTilePlan] = {}
     node_options: dict[int, list[tuple[OpNodeLoweringChoice, float]]] = {}
 
@@ -1986,7 +2031,17 @@ def solve_graph_lowering_plan(
                 enforce_weight_basis=enforce_weight_basis,
                 pinned_out=p_out,
             ):
-                opts.append(_evaluate_node_choice(sp, s_in, s_out, node, plan_cache))
+                opts.append(
+                    _evaluate_node_choice(
+                        sp,
+                        s_in,
+                        s_out,
+                        node,
+                        plan_cache,
+                        cluster=eff_cluster,
+                        dma_caps=eff_dma_caps,
+                    )
+                )
         node_options[u] = opts
 
     # Map external graph-input states for entry nodes (nodes with no internal predecessors)
@@ -2738,6 +2793,8 @@ def compile_to_solved_tile_graph(
     pinned_edge_states: Mapping[str, EdgeReprState] | None = None,
     extensive_digest: str | None = None,
     timing_duals_summary: Mapping[str, Mapping[str, Any]] | None = None,
+    cluster: ClusterGraph | None = None,
+    dma_caps: DmaDriverCaps | None = None,
 ) -> SolvedTileGraph:
     """Compile a ``MeshIRGraph`` or sealed ``CodedIR`` into a ``SolvedTileGraph``."""
     if not isinstance(ir_graph, MeshIRGraph):
@@ -2777,6 +2834,8 @@ def compile_to_solved_tile_graph(
         enforce_weight_basis=enforce_weight_basis,
         output_names=output_names,
         pinned_edge_states=pinned_edge_states,
+        cluster=cluster,
+        dma_caps=dma_caps,
     )
 
     if not ir_graph.nodes:
