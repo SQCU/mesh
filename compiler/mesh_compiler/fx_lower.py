@@ -25,6 +25,7 @@ import torch.fx as fx
 from torch.export.graph_signature import InputKind
 
 from . import numerics_ir as _numerics_ir
+from .algebra import RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY
 from .codec_registry import DataDomain, ExecCodomain, StorageCodec
 from .contract_ir import (
     EpilogueSpec,
@@ -60,8 +61,11 @@ from .numerics_ir import (
     MG_EW_SUB,
     MG_EW_TANH,
     MG_OP_ACT_WIRE_CODEC,
+    MG_OP_ALLREDUCE,
     MG_OP_CROSSING_SUM_NORM,
     MG_OP_ELEMENTWISE,
+    MG_OP_EP_RDMA_COMBINE,
+    MG_OP_EP_RDMA_DISPATCH,
     MG_OP_GATE_UP_ACT,
     MG_OP_HEAD_NORM_ROPE,
     MG_OP_INKLING2_DENSE_ATTN_FWD,
@@ -73,9 +77,17 @@ from .numerics_ir import (
     MG_OP_QUANT_MATERIALIZE,
     MG_OP_RECURRENT_CARRY_STEP,
     MG_OP_RMS_NORM,
+    MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
     MG_OP_WCODEC_LINEAR,
     MG_OP_WCODEC_LINEAR_PUBLISH,
     MG_OP_WIRE_TO_WCODEC_ACT,
+    MG_WIRE_AUTO,
+    MG_WIRE_BF16,
+    MG_WIRE_F32,
+    MG_WIRE_GATHER,
+    MG_WIRE_HAD6_PK,
+    MG_WIRE_HAD8,
+    MG_WIRE_HAD8_GATHER,
     IRNode,
     IRValue,
     MeshIRGraph,
@@ -83,7 +95,13 @@ from .numerics_ir import (
     run_numerics_ir_pipeline,
 )
 from .tile_monoid_ir import (
+    AffineGuard,
     EpilogueNode,
+    LayoutMorphism,
+    MapCoordNode,
+    MonoidFoldNode,
+    MonoidSpec,
+    TensorType,
     TileMonoidProgram,
     lift_affine_scan_to_tile_ir,
     lift_contract_to_tile_ir,
@@ -94,6 +112,7 @@ from .tile_monoid_ir import (
     lift_rms_norm_to_tile_ir,
     lift_rope_to_tile_ir,
     lift_streaming_softmax_to_tile_ir,
+    sum_monoid,
 )
 
 FX_OP_OPAQUE_USE: int = 1004
@@ -1357,15 +1376,87 @@ def _make_streaming_softmax_contract(
     )
 
 
+_TRANSFER_KIND_ALIASES: dict[str, str] = {
+    "all_reduce": "all_reduce", "allreduce": "all_reduce", "allreduce_sum": "all_reduce",
+    "reduce_scatter": "reduce_scatter", "reducescatter": "reduce_scatter", "reducescatter_sum": "reduce_scatter",
+    "all_gather": "all_gather", "allgather": "all_gather",
+    "all_to_all": "all_to_all", "alltoall": "all_to_all", "all2all": "all_to_all", "ep_dispatch": "all_to_all",
+    "ep_combine": "reduce_scatter", "p2p": "p2p", "send": "p2p", "recv": "p2p",
+}
+_MG_WIRE_CODEC_NAMES: dict[int, str] = {
+    MG_WIRE_BF16: "bf16", MG_WIRE_F32: "bf16", MG_WIRE_GATHER: "bf16",
+    MG_WIRE_HAD8: "had6_pk", MG_WIRE_HAD8_GATHER: "had6_pk", MG_WIRE_AUTO: "had6_pk", MG_WIRE_HAD6_PK: "had6_pk",
+}
+_WIRE_CODEC_ALIASES: dict[str, str] = {
+    "had6_pk": "had6_pk", "had_int6_pk": "had6_pk", "had6": "had6_pk", "had_int8": "had6_pk", "had8": "had6_pk",
+    "nvfp4_pk": "nvfp4_pk", "nvfp4": "nvfp4_pk", "fp4": "nvfp4_pk", "bf16": "bf16", "fp16": "bf16", "f16": "bf16",
+}
+
+
+def _lift_transfer_node_to_tile_ir(
+    node: Any, attrs: Mapping[str, Any], values: Mapping[str, Any],
+    kind: int, mg_dt: int, in0: str | None, out0: str | None, op_kind_attr: str,
+) -> TileMonoidProgram:
+    raw_ck = (
+        attrs.get("collective_kind")
+        or (attrs.get("collective") if isinstance(attrs.get("collective"), str) else None)
+        or (attrs.get("transfer_edge") if isinstance(attrs.get("transfer_edge"), str) else None)
+        or op_kind_attr
+    )
+    collective_kind = _TRANSFER_KIND_ALIASES.get(str(raw_ck or "").strip().lower(), "")
+    if not collective_kind:
+        if kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_ROUTER_SUBSPACE_ALLREDUCE):
+            collective_kind = "all_reduce"
+        elif kind == MG_OP_EP_RDMA_DISPATCH:
+            collective_kind = "all_to_all"
+        elif kind == MG_OP_EP_RDMA_COMBINE:
+            collective_kind = "reduce_scatter"
+        else:
+            collective_kind = "p2p"
+
+    raw_wc = attrs.get("wire_codec", attrs.get("wire_mode"))
+    if isinstance(raw_wc, int) and not isinstance(raw_wc, bool):
+        wire_codec = _MG_WIRE_CODEC_NAMES.get(raw_wc, "bf16")
+    elif isinstance(raw_wc, str) and raw_wc.strip():
+        wire_codec = _WIRE_CODEC_ALIASES.get(raw_wc.strip().lower(), raw_wc.strip().lower())
+    else:
+        wire_codec = "had6_pk" if attrs.get("egraph_wire_hadamard_legal") is True else "bf16"
+
+    default_ws = 2 if kind in (MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_EP_RDMA_DISPATCH, MG_OP_EP_RDMA_COMBINE) else 1
+    world_size = max(1, int(attrs.get("world_size", attrs.get("tp_size", default_ws)) or default_ws))
+    monoid_kind = str(attrs.get("monoid_kind", attrs.get("monoid", "c0_add"))).strip().lower()
+    is_reduce = collective_kind in ("all_reduce", "reduce_scatter")
+    is_linear_homomorphic = (monoid_kind in ("c0_add", "sum", "add", "c0_sum")) if is_reduce else True
+
+    sh = _val_shape(in0, values) or _val_shape(out0, values)
+    R = max(1, (math.prod(sh[:-1]) if len(sh) >= 2 else (_node_u(node, 1) or _node_u(node, 0) or 1)))
+    C = max(1, (sh[-1] if sh else (_node_u(node, 2) or _node_u(node, 1) or 1)))
+    in_a, out_a = _val_atom(in0, values, mg_dt), _mg_dtype_to_atom(mg_dt)
+    basis_tag = "fwht64" if "had" in wire_codec else "id"
+    tX = TensorType("X", (1, R, C), MixedTensorDomain.uniform(C, in_a, basis=basis_tag), LayoutMorphism((1, R, C), (R * C, C, 1), 4 if in_a == TensorAtom.FP32 else 2))
+    tOut = TensorType("Y", (1, R, C), MixedTensorDomain.uniform(C, out_a, basis=basis_tag), LayoutMorphism((1, R, C), (R * C, C, 1), 4 if out_a == TensorAtom.FP32 else 2))
+    meta = (("op_family", "transfer"), ("collective_kind", collective_kind), ("wire_codec", wire_codec), ("world_size", world_size), ("is_linear_homomorphic", is_linear_homomorphic))
+    monoid = sum_monoid(R, C) if is_reduce else MonoidSpec(ALGEBRA_REGISTRY[RED_SUM_F32], "overwrite", ("out",), ((R, C),), 0, True, False)
+    xfer_map = MapCoordNode(f"transfer_{collective_kind}", "X", ("row_idx", "col_idx"), "transfer", meta, AffineGuard.bounds(C))
+    fold = MonoidFoldNode(f"transfer_{collective_kind}_fold", "rank_blk", world_size if is_reduce else 1, 1, monoid, (xfer_map,))
+    ep = EpilogueNode(f"transfer_{collective_kind}_ep", ("acc",) if is_reduce else ("out",), "transfer_epilogue", meta, tOut)
+    return TileMonoidProgram(
+        name=f"transfer_{collective_kind}_w{world_size}_r{R}_c{C}", kind="transfer", batch=1,
+        m=R, n=C, k=world_size if is_reduce else 1, inputs=(tX,), fold=fold, epilogue=ep, metadata=meta,
+    )
+
+
 def lift_ir_node_to_tile_program(
     node: Any,
     values: Mapping[str, Any],
 ) -> tuple[str, TileMonoidProgram | None]:
     """Deterministically lift one ``MeshIRGraph`` ``IRNode`` into a typed ``TileMonoidProgram``."""
-    attrs: dict[str, Any] = getattr(node, "attrs", None) or {}
+    raw_attrs = getattr(node, "attrs", None)
+    attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
     existing = attrs.get("tile_program")
     if isinstance(existing, TileMonoidProgram):
-        return (existing.kind or "tile_program", existing)
+        fam = attrs.get("tile_op_family") or dict(existing.metadata).get("op_family") or existing.kind or "tile_program"
+        return (str(fam), existing)
 
     kind = int(getattr(node, "kind", -1))
     mg_dt = int(getattr(node, "mg_dtype", MG_DTYPE_BF16))
@@ -1434,6 +1525,19 @@ def lift_ir_node_to_tile_program(
             metadata=prog.metadata + (("dual_contract_act", True), ("gate_up_n", N), ("act_kind", act_name)),
         )
         return ("gate_up_act", prog)
+
+    # 2b. Collective / Transfer ops (MG_OP_ALLREDUCE, transfer_edge, collective, multi-rank CROSSING_SUM_NORM)
+    coll_world = int(attrs.get("world_size", attrs.get("tp_size", 1)) or 1)
+    has_coll_attrs = bool(attrs.get("transfer_edge") or attrs.get("collective") or attrs.get("collective_kind"))
+    if (
+        kind in (MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_EP_RDMA_DISPATCH, MG_OP_EP_RDMA_COMBINE)
+        or has_coll_attrs
+        or op_kind_attr in _TRANSFER_KIND_ALIASES
+        or op_kind_attr == "transfer"
+        or (kind == MG_OP_CROSSING_SUM_NORM and (coll_world > 1 or has_coll_attrs or getattr(node, "crossing_spec", None) is not None))
+    ):
+        prog = _lift_transfer_node_to_tile_ir(node, attrs, values, kind, mg_dt, in0, out0, op_kind_attr)
+        return ("transfer", prog)
 
     # 3. RMSNorm (MG_OP_RMS_NORM / MG_OP_CROSSING_SUM_NORM)
     if kind in (MG_OP_RMS_NORM, MG_OP_CROSSING_SUM_NORM) or op_kind_attr == "rms_norm":
@@ -1687,7 +1791,8 @@ def lift_mesh_ir_to_tile_graph(ir_graph: Any) -> TileGraph:
     fallback_count = 0
 
     for idx, ir_node in enumerate(raw_nodes):
-        attrs: dict[str, Any] = getattr(ir_node, "attrs", None) or {}
+        raw_attrs = getattr(ir_node, "attrs", None)
+        attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
         inps = tuple(nm for nm in (getattr(ir_node, "inputs", ()) or ()) if nm is not None)
         outs = tuple(nm for nm in (getattr(ir_node, "outputs", ()) or ()) if nm is not None)
         if attrs.get("is_graph_output") and not outs:
@@ -1696,13 +1801,30 @@ def lift_mesh_ir_to_tile_graph(ir_graph: Any) -> TileGraph:
                     explicit_outputs.append(nm)
             continue
 
-        op_family, prog = lift_ir_node_to_tile_program(ir_node, raw_values)
-        if prog is not None:
+        existing_tp = attrs.get("tile_program")
+        if isinstance(existing_tp, TileMonoidProgram):
+            prog: TileMonoidProgram | None = existing_tp
+            tp_meta = dict(existing_tp.metadata)
+            op_family = str(attrs.get("tile_op_family") or tp_meta.get("op_family") or existing_tp.kind or "tile_program")
             lifted_count += 1
-            if isinstance(getattr(ir_node, "attrs", None), dict):
-                ir_node.attrs.setdefault("tile_program", prog)
         else:
-            fallback_count += 1
+            op_family, prog = lift_ir_node_to_tile_program(ir_node, raw_values)
+            if prog is not None:
+                lifted_count += 1
+                if isinstance(raw_attrs, dict):
+                    raw_attrs["tile_program"] = prog
+                    raw_attrs.setdefault("tile_op_family", op_family)
+            else:
+                fallback_count += 1
+
+        node_attrs = dict(attrs)
+        if prog is not None:
+            node_attrs["tile_program"] = prog
+            if op_family == "transfer":
+                tp_meta = dict(prog.metadata)
+                for mk in ("collective_kind", "wire_codec", "world_size", "is_linear_homomorphic"):
+                    if mk in tp_meta:
+                        node_attrs.setdefault(mk, tp_meta[mk])
 
         raw_id = attrs.get("node_id") or attrs.get("fx_node") or attrs.get("name")
         node_id = str(raw_id) if raw_id else f"n{idx}_{op_family}"
@@ -1714,7 +1836,7 @@ def lift_mesh_ir_to_tile_graph(ir_graph: Any) -> TileGraph:
                 inputs=inps,
                 outputs=outs,
                 orig_ir_node=ir_node,
-                attrs=dict(attrs),
+                attrs=node_attrs,
             )
         )
         produced.update(outs)

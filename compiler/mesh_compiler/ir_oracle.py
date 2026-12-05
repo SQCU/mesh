@@ -1497,6 +1497,54 @@ def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
     assert "enable_graph_lowering_dp" not in inspect.signature(compile_fx_to_metal).parameters
     checks += 2
 
+    # Wave 1 invariants: unified WaveArenaIR Split-K scratch aliasing + FWHT64-preserving transfer collective
+    from .numerics_ir import MG_OP_ALLREDUCE
+
+    sk_vals = {
+        "x": IRValue("x", (64, 4096), MG_DTYPE_BF16, 64 * 4096 * 2),
+        "w0": IRValue("w0", (4096, 4096), MG_DTYPE_BF16, 4096 * 4096 * 2, buf_kind=MG_BUF_WEIGHT),
+        "w1": IRValue("w1", (4096, 4096), MG_DTYPE_BF16, 4096 * 4096 * 2, buf_kind=MG_BUF_WEIGHT),
+        "w2": IRValue("w2", (4096, 4096), MG_DTYPE_BF16, 4096 * 4096 * 2, buf_kind=MG_BUF_WEIGHT),
+        "h0": IRValue("h0", (64, 4096), MG_DTYPE_BF16, 64 * 4096 * 2),
+        "h1": IRValue("h1", (64, 4096), MG_DTYPE_BF16, 64 * 4096 * 2),
+        "out": IRValue("out", (64, 4096), MG_DTYPE_BF16, 64 * 4096 * 2),
+    }
+    sk_nodes = [
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["x", "w0"], ["h0"], u=[64, 4096, 4096, 0, 0, 0, 0, 0]),
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["h0", "w1"], ["h1"], u=[64, 4096, 4096, 0, 0, 0, 0, 0]),
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["h1", "w2"], ["out"], u=[64, 4096, 4096, 0, 0, 0, 0, 0]),
+    ]
+    sk_graph = MeshIRGraph(nodes=sk_nodes, values=sk_vals)
+    lift_mesh_ir_to_tile_graph(sk_graph)
+    solved_sk = compile_to_solved_tile_graph(sk_graph, RTX_5090_NODE, input_names=["x"], output_names=["out"])
+    assert (
+        len(solved_sk.scratch_specs) == 3
+        and len(solved_sk.buffer_lifetimes) >= 5
+        and solved_sk.total_arena_bytes < 2 * 4 * 1024 * 1024
+    ), f"Split-K scratch did not alias in WaveArenaIR: total={solved_sk.total_arena_bytes}"
+    tr_vals = {
+        "x": IRValue("x", (64, 1024), MG_DTYPE_BF16, 64 * 1024 * 2),
+        "nw": IRValue("nw", (1024,), MG_DTYPE_BF16, 1024 * 2, buf_kind=MG_BUF_WEIGHT),
+        "w0": IRValue("w0", (1024, 1024), MG_DTYPE_BF16, 1024 * 1024 * 2, buf_kind=MG_BUF_WEIGHT, in_hadamard_basis=True, basis=RAD_FWHT64_BASIS),
+        "w1": IRValue("w1", (1024, 1024), MG_DTYPE_BF16, 1024 * 1024 * 2, buf_kind=MG_BUF_WEIGHT, in_hadamard_basis=True, basis=RAD_FWHT64_BASIS),
+        "h0": IRValue("h0", (64, 1024), MG_DTYPE_BF16, 64 * 1024 * 2),
+        "h1": IRValue("h1", (64, 1024), MG_DTYPE_BF16, 64 * 1024 * 2),
+        "h2": IRValue("h2", (64, 1024), MG_DTYPE_BF16, 64 * 1024 * 2),
+        "out": IRValue("out", (64, 1024), MG_DTYPE_BF16, 64 * 1024 * 2),
+    }
+    tr_nodes = [
+        IRNode(MG_OP_RMS_NORM, MG_DTYPE_BF16, ["x", None, "nw"], ["h0"], u=[64, 1024, 0, 0, 0, 0, 0, 0], f=[1e-6, 0.0, 0.0, 0.0]),
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["h0", "w0"], ["h1"], u=[64, 1024, 1024, 0, 0, 0, 0, 0]),
+        IRNode(MG_OP_ALLREDUCE, MG_DTYPE_BF16, ["h1"], ["h2"], u=[64 * 1024, 0, 0, 0, 0, 0, 0, 0], attrs={"collective": "all_reduce", "world_size": 2}),
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["h2", "w1"], ["out"], u=[64, 1024, 1024, 0, 0, 0, 0, 0]),
+    ]
+    tr_graph = MeshIRGraph(nodes=tr_nodes, values=tr_vals)
+    assert lift_mesh_ir_to_tile_graph(tr_graph).fallback_count == 0
+    solved_tr = compile_to_solved_tile_graph(tr_graph, RTX_5090_NODE, input_names=["x"], output_names=["out"])
+    ar_ops = [op for op in solved_tr.ops if op.op_kind == "transfer"]
+    assert len(ar_ops) == 1 and ar_ops[0].in_state.is_fwht64 and ar_ops[0].out_state.is_fwht64
+    checks += 2
+
     return OracleSuiteResult(
         name="7_multi_isa_solver_dispatch",
         ok=True,

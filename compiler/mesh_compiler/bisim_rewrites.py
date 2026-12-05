@@ -2765,3 +2765,216 @@ def decide_quant_commutation_via_egraph(
         round(float(commuted_us), 4) if math.isfinite(commuted_us) else commuted_us,
         round(float(uncommuted_us), 4) if math.isfinite(uncommuted_us) else uncommuted_us,
     )
+
+
+@dataclass(frozen=True)
+class EGraphCanonicalizationReport:
+    """Summary report emitted by ``canonicalize_graph_via_egraph``."""
+
+    cancelled_ortho_pairs: tuple[tuple[str, str], ...]
+    shared_norm_gauge_groups: tuple[tuple[str, tuple[str, ...]], ...]
+    collective_commutation_decisions: tuple[tuple[str, bool, str], ...]
+    nodes_removed: int
+    rewrites_applied: int
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "cancelled_ortho_pairs": [list(p) for p in self.cancelled_ortho_pairs],
+            "shared_norm_gauge_groups": [{"norm_node_id": nid, "consumers": list(cs)} for nid, cs in self.shared_norm_gauge_groups],
+            "collective_commutation_decisions": [{"node_id": nid, "stays_in_hadamard_on_wire": bool(s), "reason": r} for nid, s, r in self.collective_commutation_decisions],
+            "nodes_removed": int(self.nodes_removed),
+            "rewrites_applied": int(self.rewrites_applied),
+        }
+
+
+_COLL_KIND_ALIASES: dict[str, str] = {
+    "allreduce": "all_reduce", "allreduce_sum": "all_reduce", "all_reduce": "all_reduce",
+    "reducescatter": "reduce_scatter", "reducescatter_sum": "reduce_scatter", "reduce_scatter": "reduce_scatter",
+    "allgather": "all_gather", "all_gather": "all_gather", "ep_combine": "reduce_scatter",
+    "alltoall": "all_to_all", "all2all": "all_to_all", "all_to_all": "all_to_all", "ep_dispatch": "all_to_all", "p2p": "p2p",
+}
+
+
+def _ir_node_id(node: Any, idx: int) -> str:
+    attrs = getattr(node, "attrs", None)
+    raw = (attrs.get("node_id") or attrs.get("fx_node") or attrs.get("name")) if isinstance(attrs, Mapping) else None
+    return str(raw) if raw else f"n{idx}"
+
+
+def _norm_basis_tag(raw: Any) -> str:
+    s = str(raw or "identity").strip().lower()
+    return "identity" if s in ("", "id", "identity", "canonical") else ("fwht64" if ("fwht" in s or "hadamard" in s) else s)
+
+
+def _extract_repr_convert_spec(node: Any, repr_kinds: frozenset[int]) -> tuple[str, str, str, str, str, str] | None:
+    attrs = getattr(node, "attrs", None)
+    adict: Mapping[str, Any] = attrs if isinstance(attrs, Mapping) else {}
+    op_kind, tp = str(adict.get("op_kind", "")).strip().lower(), adict.get("tile_program")
+    tp_kind = str(getattr(tp, "kind", "")).strip().lower() if tp is not None else ""
+    if not (int(getattr(node, "kind", -1)) in repr_kinds or op_kind in ("repr_convert", "fwht64", "ifwht64", "fwht", "inv_fwht") or tp_kind == "repr_convert"):
+        return None
+    tp_meta = dict(getattr(tp, "metadata", ())) if tp is not None else {}
+    g = lambda k, d: str(adict.get(k, tp_meta.get(k, d))).strip().lower()
+    if any(k in adict or k in tp_meta for k in ("src_basis", "dst_basis")):
+        sb, db = _norm_basis_tag(g("src_basis", "identity")), _norm_basis_tag(g("dst_basis", "identity"))
+    elif op_kind in ("fwht64", "fwht"):
+        sb, db = "identity", "fwht64"
+    elif op_kind in ("ifwht64", "inv_fwht"):
+        sb, db = "fwht64", "identity"
+    else:
+        return None
+    return (sb, db, g("src_codomain", "bf16"), g("dst_codomain", "bf16"), g("src_gauge", "unit"), g("dst_gauge", "unit"))
+
+
+def _egraph_proves_fwht_involution(sb_a: str, db_a: str, sb_b: str, db_b: str) -> bool:
+    if sb_a == db_a or db_a != sb_b or db_b != sb_a or {sb_a, db_a} != {"identity", "fwht64"}:
+        return False
+    eg = EGraph()
+    x_id = eg.add(ENode("x"))
+    b_id = eg.add(ENode("ifwht64" if db_b == "identity" else "fwht64", (eg.add(ENode("fwht64" if db_a == "fwht64" else "ifwht64", (x_id,))),)))
+    eg.saturate_weak_bisim(max_iters=2, rule_groups={"ortho_hadamard"})
+    return eg.find(b_id) == eg.find(x_id)
+
+
+def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport:
+    """Pure, hardware-free graph-level algebraic canonicalization via ``EGraph``."""
+    from .numerics_ir import (
+        MG_OP_ACT_WIRE_CODEC, MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_EP_RDMA_COMBINE,
+        MG_OP_EP_RDMA_DISPATCH, MG_OP_GATE_UP_ACT, MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH,
+        MG_OP_MOE_GROUPED_WCODEC, MG_OP_QUANT_MATERIALIZE, MG_OP_RMS_NORM,
+        MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_WIRE_TO_WCODEC_ACT,
+    )
+
+    nodes: list[Any] = list(getattr(ir_graph, "nodes", ()) or ())
+    values, meta = getattr(ir_graph, "values", None), getattr(ir_graph, "metadata", None)
+    val_map: Mapping[str, Any] = values if isinstance(values, Mapping) else {}
+    meta_dict: dict[str, Any] = meta if isinstance(meta, dict) else {}
+    repr_kinds = frozenset({MG_OP_ACT_WIRE_CODEC, MG_OP_WIRE_TO_WCODEC_ACT, MG_OP_QUANT_MATERIALIZE})
+    linear_kinds = frozenset({MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_GATE_UP_ACT, MG_OP_MOE_GROUPED_WCODEC})
+    coll_kinds = frozenset({MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_EP_RDMA_DISPATCH, MG_OP_EP_RDMA_COMBINE})
+
+    # Rule A: Involutive Ortho Cancellation (H · H = I)
+    cancelled_pairs: list[tuple[str, str]] = []
+    nodes_removed = rewrites_applied = 0
+    dead_values: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        prod = {nm: i for i, nd in enumerate(nodes) for nm in (getattr(nd, "outputs", ()) or ()) if nm is not None}
+        uses: dict[str, int] = {}
+        for nd in nodes:
+            for nm in getattr(nd, "inputs", ()) or ():
+                if nm is not None:
+                    uses[nm] = uses.get(nm, 0) + 1
+        for idx_b, nd_b in enumerate(nodes):
+            spec_b = _extract_repr_convert_spec(nd_b, repr_kinds)
+            inps_b, outs_b = getattr(nd_b, "inputs", ()) or (), getattr(nd_b, "outputs", ()) or ()
+            if spec_b is None or not inps_b or not outs_b or inps_b[0] is None or outs_b[0] is None:
+                continue
+            mid_val, out_b = inps_b[0], outs_b[0]
+            idx_a = prod.get(mid_val)
+            if idx_a is None or idx_a == idx_b or uses.get(mid_val, 0) != 1 or any(v in val_map and bool(getattr(val_map[v], "is_persistent", False)) for v in (mid_val, out_b)):
+                continue
+            nd_a = nodes[idx_a]
+            spec_a, inps_a = _extract_repr_convert_spec(nd_a, repr_kinds), getattr(nd_a, "inputs", ()) or ()
+            if spec_a is None or not inps_a or inps_a[0] is None:
+                continue
+            sb_a, db_a, sc_a, dc_a, sg_a, dg_a = spec_a
+            sb_b, db_b, sc_b, dc_b, sg_b, dg_b = spec_b
+            if not (sc_a == dc_a == sc_b == dc_b and sg_a == dg_a == sg_b == dg_b and _egraph_proves_fwht_involution(sb_a, db_a, sb_b, db_b)):
+                continue
+            in_a, id_a, id_b = inps_a[0], _ir_node_id(nd_a, idx_a), _ir_node_id(nd_b, idx_b)
+            for idx_c, nd_c in enumerate(nodes):
+                if idx_c in (idx_a, idx_b):
+                    continue
+                c_inps = getattr(nd_c, "inputs", None)
+                if isinstance(c_inps, list):
+                    c_inps[:] = [in_a if nm == out_b else nm for nm in c_inps]
+                elif isinstance(c_inps, tuple) and out_b in c_inps:
+                    nd_c.inputs = tuple(in_a if nm == out_b else nm for nm in c_inps)
+            nodes = [nd for i, nd in enumerate(nodes) if i not in (idx_a, idx_b)]
+            dead_values.update((mid_val, out_b))
+            cancelled_pairs.append((id_a, id_b))
+            nodes_removed += 2
+            rewrites_applied += 1
+            changed = True
+            break
+
+    if nodes_removed > 0:
+        orig_nodes = getattr(ir_graph, "nodes", None)
+        if isinstance(orig_nodes, list):
+            orig_nodes[:] = nodes
+        else:
+            ir_graph.nodes = nodes
+        if isinstance(values, dict) and dead_values:
+            live = {nm for nd in nodes for nm in (*(getattr(nd, "inputs", ()) or ()), *(getattr(nd, "outputs", ()) or ())) if nm is not None}
+            for dv in dead_values - live:
+                values.pop(dv, None)
+
+    # Rule B: Shared-Norm DiagonalGauge Group Discovery
+    shared_groups: list[tuple[str, tuple[str, ...]]] = []
+    node_ids = [_ir_node_id(nd, i) for i, nd in enumerate(nodes)]
+    for idx, nd in enumerate(nodes):
+        attrs = getattr(nd, "attrs", None)
+        adict: Mapping[str, Any] = attrs if isinstance(attrs, Mapping) else {}
+        outs = getattr(nd, "outputs", ()) or ()
+        if (int(getattr(nd, "kind", -1)) != MG_OP_RMS_NORM and str(adict.get("op_kind", "")).strip().lower() != "rms_norm") or not outs or outs[0] is None:
+            continue
+        norm_out = outs[0]
+        consumers = [
+            node_ids[ci] for ci, cn in enumerate(nodes)
+            if ci != idx and norm_out in (getattr(cn, "inputs", ()) or ()) and (
+                int(getattr(cn, "kind", -1)) in linear_kinds or "contract" in (getattr(cn, "attrs", None) or {})
+                or str((getattr(cn, "attrs", None) or {}).get("op_kind", "")).strip().lower() in ("linear", "wcodec_linear", "gemm", "contract")
+            )
+        ]
+        if len(consumers) >= 2:
+            c_tuple = tuple(consumers)
+            shared_groups.append((node_ids[idx], c_tuple))
+            if isinstance(attrs, dict):
+                attrs["egraph_shared_gauge_group"] = c_tuple
+            rewrites_applied += 1
+
+    # Rule C: Collective FWHT64 Wire Commutation
+    comm_decisions: list[tuple[str, bool, str]] = []
+    for idx, nd in enumerate(nodes):
+        attrs = getattr(nd, "attrs", None)
+        adict = attrs if isinstance(attrs, Mapping) else {}
+        kind, op_kind = int(getattr(nd, "kind", -1)), str(adict.get("op_kind", "")).strip().lower()
+        if not (kind in coll_kinds or adict.get("collective") or adict.get("transfer_edge") or op_kind in _COLL_KIND_ALIASES or op_kind == "transfer"):
+            continue
+        raw_ck = adict.get("collective_kind") or (adict.get("collective") if isinstance(adict.get("collective"), str) else None) or (adict.get("transfer_edge") if isinstance(adict.get("transfer_edge"), str) else None) or op_kind
+        ckind = _COLL_KIND_ALIASES.get(str(raw_ck or "").strip().lower(), "") or (
+            "all_reduce" if kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_ROUTER_SUBSPACE_ALLREDUCE)
+            else ("all_to_all" if kind == MG_OP_EP_RDMA_DISPATCH else ("reduce_scatter" if kind == MG_OP_EP_RDMA_COMBINE else "p2p"))
+        )
+        monoid_kind = str(adict.get("monoid_kind", adict.get("monoid", "c0_add"))).strip().lower()
+        homomorphic = True if ckind in ("all_gather", "all_to_all", "p2p") else _fold_monoid_is_fwht_homomorphic(ENode("fold_monoid", (), (("monoid_kind", monoid_kind),)))[0]
+        if not homomorphic:
+            stays, reason = False, f"{ckind}_non_homomorphic_monoid:{monoid_kind}"
+        else:
+            in0, u = (getattr(nd, "inputs", ()) or (None,))[0], getattr(nd, "u", ()) or ()
+            sh = tuple(int(d) for d in getattr(val_map.get(in0), "shape", ()) or ()) if in0 else ()
+            num_tok = math.prod(sh[:-1]) if len(sh) >= 2 else (int(u[1]) if len(u) > 1 and u[1] else 1)
+            hid_dim = sh[-1] if sh else (int(u[2]) if len(u) > 2 and u[2] else 64)
+            wire_expr = adict.get("wire_codec_expr") if isinstance(adict.get("wire_codec_expr"), CodecExpr) else OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)
+            should_comm, comm_us, uncomm_us = decide_quant_commutation_via_egraph(
+                num_tokens=max(1, int(num_tok)), hidden_dim=max(1, int(hid_dim)), top_k=max(1, int(adict.get("top_k", 1))),
+                fabric_or_mesh=adict.get("fabric") or meta_dict.get("fabric") or meta_dict.get("mesh"),
+                codec_expr=wire_expr, max_kl_budget=adict.get("max_kl_budget", meta_dict.get("max_kl_budget")),
+            )
+            stays = bool(should_comm)
+            reason = f"{ckind}_hadamard_homomorphic({monoid_kind};comm={comm_us}us<base={uncomm_us}us)" if stays else f"{ckind}_wire_rejected({monoid_kind};comm={comm_us}us,base={uncomm_us}us)"
+        if isinstance(attrs, dict):
+            attrs["egraph_wire_hadamard_legal"] = stays
+        comm_decisions.append((node_ids[idx], stays, reason))
+        if stays:
+            rewrites_applied += 1
+
+    report = EGraphCanonicalizationReport(tuple(cancelled_pairs), tuple(shared_groups), tuple(comm_decisions), nodes_removed, rewrites_applied)
+    if isinstance(meta, dict):
+        meta["egraph_canonicalization"] = report.to_summary_dict()
+    pass_log = getattr(ir_graph, "pass_log", None)
+    if rewrites_applied > 0 and isinstance(pass_log, list):
+        pass_log.append(f"egraph_canonicalize(ortho_pairs={len(cancelled_pairs)},shared_norms={len(shared_groups)},wire_had={sum(1 for _, s, _ in comm_decisions if s)})")
+    return report

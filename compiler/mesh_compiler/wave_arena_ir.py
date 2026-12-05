@@ -69,6 +69,31 @@ class BufferLifetime:
 
 
 @dataclass(frozen=True)
+class OpScratchSpec:
+    """Intra-op multi-stage scratch buffer requirement live only during ``op_step``."""
+
+    scratch_id: str
+    op_step: int
+    size_bytes: int
+    purpose: str
+    align_bytes: int = 256
+
+    def __post_init__(self) -> None:
+        if not self.scratch_id:
+            raise ValueError("OpScratchSpec.scratch_id must be non-empty")
+        if int(self.op_step) < 0:
+            raise ValueError(f"OpScratchSpec.op_step must be >= 0, got {self.op_step}")
+        if int(self.size_bytes) < 0:
+            raise ValueError(f"OpScratchSpec.size_bytes must be >= 0, got {self.size_bytes}")
+        if int(self.align_bytes) < 1:
+            raise ValueError(f"OpScratchSpec.align_bytes must be >= 1, got {self.align_bytes}")
+
+    @property
+    def aligned_size_bytes(self) -> int:
+        return _align_up(self.size_bytes, self.align_bytes)
+
+
+@dataclass(frozen=True)
 class WaveSlabLifetime:
     """RDMA/IPC crossing-slab lifetime spanning ``[publish_wave, max_peer_retire_wave]``."""
 
@@ -786,14 +811,144 @@ def extract_slab_lifetimes_from_fabric_schedule(
     return out
 
 
+def infer_op_scratch_specs(
+    op_step: int,
+    op_id: str,
+    lowering_isa_value: str,
+    *,
+    batch: int = 1,
+    m: int = 0,
+    n: int = 0,
+    d_state: int = 0,
+    head_dim: int = 0,
+    q_len: int = 0,
+    split_factor: int = 1,
+    needs_gate_up_scratch: bool = False,
+    needs_fa4_lse_scratch: bool = False,
+    align_bytes: int = 256,
+) -> tuple[OpScratchSpec, ...]:
+    """Infer intra-op multi-stage scratch buffer specs for a scheduled op."""
+    isa = lowering_isa_value.strip().lower()
+    b = max(1, int(batch))
+    sf = max(1, int(split_factor))
+    step = int(op_step)
+    m_i = int(m)
+    n_i = int(n)
+    d_i = int(d_state)
+    hd_i = int(head_dim)
+    q_i = int(q_len)
+    align = int(align_bytes)
+
+    specs: list[OpScratchSpec] = []
+    if isa == "sm120_tc_jit_splitk" and sf > 1 and m_i > 0 and n_i > 0:
+        specs.append(
+            OpScratchSpec(
+                scratch_id=f"__scratch_{op_id}_splitk_partial",
+                op_step=step,
+                size_bytes=b * sf * m_i * n_i * 4,
+                purpose="splitk_partial",
+                align_bytes=align,
+            )
+        )
+    if isa in ("sm120_c2_chunked", "apple_air_c2_chunked") and sf > 1 and d_i > 0:
+        chunk_bytes = b * sf * d_i * 4
+        specs.append(
+            OpScratchSpec(
+                scratch_id=f"__scratch_{op_id}_c2_chunk_a",
+                op_step=step,
+                size_bytes=chunk_bytes,
+                purpose="c2_chunk_a",
+                align_bytes=align,
+            )
+        )
+        specs.append(
+            OpScratchSpec(
+                scratch_id=f"__scratch_{op_id}_c2_chunk_b",
+                op_step=step,
+                size_bytes=chunk_bytes,
+                purpose="c2_chunk_b",
+                align_bytes=align,
+            )
+        )
+    if isa == "sm120_tc_splitkv_fa" and sf > 1 and q_i > 0 and hd_i > 0:
+        specs.append(
+            OpScratchSpec(
+                scratch_id=f"__scratch_{op_id}_splitkv_partial",
+                op_step=step,
+                size_bytes=b * sf * q_i * hd_i * 4,
+                purpose="splitkv_partial",
+                align_bytes=align,
+            )
+        )
+        specs.append(
+            OpScratchSpec(
+                scratch_id=f"__scratch_{op_id}_splitkv_lse",
+                op_step=step,
+                size_bytes=b * sf * q_i * 4,
+                purpose="splitkv_lse",
+                align_bytes=align,
+            )
+        )
+    if needs_gate_up_scratch and m_i > 0 and n_i > 0:
+        specs.append(
+            OpScratchSpec(
+                scratch_id=f"__scratch_{op_id}_gate_up",
+                op_step=step,
+                size_bytes=b * m_i * n_i * 2,
+                purpose="gate_up_scratch",
+                align_bytes=align,
+            )
+        )
+    if needs_fa4_lse_scratch and q_i > 0:
+        specs.append(
+            OpScratchSpec(
+                scratch_id=f"__scratch_{op_id}_fa4_lse",
+                op_step=step,
+                size_bytes=b * q_i * 4,
+                purpose="fa4_lse",
+                align_bytes=align,
+            )
+        )
+    return tuple(specs)
+
+
+def scratch_specs_to_lifetimes(
+    specs: Sequence[OpScratchSpec],
+) -> tuple[BufferLifetime, ...]:
+    """Convert intra-op ``OpScratchSpec`` entries to pinned ``BufferLifetime``s.
+
+    Each non-empty scratch buffer spans only ``[op_step, op_step]`` with
+    ``pinned=True`` so remat budgeting never evicts intra-op scratch while
+    ``_allocate_compute_buffers`` still aliases scratch across non-overlapping
+    steps.
+    """
+    return tuple(
+        BufferLifetime(
+            buf_id=spec.scratch_id,
+            size_bytes=spec.size_bytes,
+            def_step=spec.op_step,
+            last_use_step=spec.op_step,
+            align_bytes=spec.align_bytes,
+            pinned=True,
+            is_checkpoint=False,
+            remat_cost_us=0.0,
+        )
+        for spec in specs
+        if spec.size_bytes > 0
+    )
+
+
 __all__ = [
     "ArenaSlotAssignment",
     "BufferLifetime",
+    "OpScratchSpec",
     "WaveArenaPlan",
     "WaveSlabLifetime",
     "WaveSlabSlotAssignment",
     "extract_slab_lifetimes_from_fabric_schedule",
     "extract_slab_lifetimes_from_transfer_graph",
+    "infer_op_scratch_specs",
     "pass_allocate_wave_arena_slots",
+    "scratch_specs_to_lifetimes",
     "verify_wave_slab_safety",
 ]

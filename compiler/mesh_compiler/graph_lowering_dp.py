@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace as dc_replace
+from dataclasses import dataclass, field, replace as dc_replace
 import math
 from typing import Any
 
@@ -58,6 +58,7 @@ from .basis_gauge_types import (
     check_rms_norm,
     parse_scan_gain_mode,
 )
+from .bisim_rewrites import canonicalize_graph_via_egraph
 from .codec_registry import RAD_FWHT64_BASIS, DataDomain, StorageCodec
 from .contract_ir import (
     MixedTensorDomain,
@@ -125,8 +126,11 @@ from .tile_monoid_ir import (
 )
 from .wave_arena_ir import (
     BufferLifetime,
+    OpScratchSpec,
     WaveArenaPlan,
+    infer_op_scratch_specs,
     pass_allocate_wave_arena_slots,
+    scratch_specs_to_lifetimes,
     verify_wave_slab_safety,
 )
 
@@ -467,6 +471,7 @@ def check_op_state_legality(
     gain_mode: ScanGainMode = ScanGainMode.SCALAR,
     monoid_kind: MonoidKind | None = None,
     scalar_norm_weight: bool = False,
+    wire_hadamard_legal: bool = True,
 ) -> AlgebraicFrame:
     """Fail-closed Phase-1 ``Basis x Gauge`` legality check for an op consuming ``state``."""
     kind = op_kind.strip().lower()
@@ -561,6 +566,23 @@ def check_op_state_legality(
             )
         return frame
 
+    if kind == "transfer":
+        if isinstance(frame.basis, RopeBasis):
+            raise BasisGaugeTypeError(
+                f"transfer cannot carry position-dependent {frame.basis.pretty()} on wire",
+                op=kind,
+                expected="basis in {Identity, FWHT64}" if wire_hadamard_legal else "Identity",
+                actual=frame.pretty(),
+            )
+        if not wire_hadamard_legal and not frame.is_identity_basis:
+            raise BasisGaugeTypeError(
+                f"transfer marked non-homomorphic requires Identity basis, got {frame.pretty()}",
+                op=kind,
+                expected="(Identity, Unit)",
+                actual=frame.pretty(),
+            )
+        return check_add(frame, frame, op_name=kind)
+
     if kind in ("add", "c0_add", "residual_add", "elementwise", "copy"):
         return check_add(frame, frame, op_name=kind)
 
@@ -623,6 +645,7 @@ def estimate_seam_transition_us(
     consumer_gain_mode: ScanGainMode = ScanGainMode.SCALAR,
     consumer_monoid_kind: MonoidKind | None = None,
     consumer_scalar_norm_weight: bool = False,
+    consumer_wire_hadamard_legal: bool = True,
 ) -> tuple[float, bool, str]:
     """Closed-form latency and fusion classification for a tensor seam transition.
 
@@ -656,6 +679,7 @@ def estimate_seam_transition_us(
             gain_mode=consumer_gain_mode,
             monoid_kind=consumer_monoid_kind,
             scalar_norm_weight=consumer_scalar_norm_weight,
+            wire_hadamard_legal=consumer_wire_hadamard_legal,
         )
 
     if src_state == dst_state:
@@ -730,6 +754,7 @@ class _NodeSpec:
     in_is_f32: bool = False
     out_is_f32: bool = False
     is_aot_passthrough: bool = False
+    wire_hadamard_legal: bool = True
 
 
 @dataclass(frozen=True)
@@ -779,6 +804,9 @@ def _infer_op_kind(ir_node: IRNode) -> str:
     if isinstance(explicit, str) and explicit.strip():
         return explicit.strip().lower()
 
+    if ir_node.attrs.get("collective") or ir_node.attrs.get("transfer_edge"):
+        return "transfer"
+
     if (
         "pack_domain" in ir_node.attrs
         or "rmsnorm_pack_domain" in ir_node.attrs
@@ -827,7 +855,7 @@ def _infer_op_kind(ir_node: IRNode) -> str:
     if k == MG_OP_ZERO_F32:
         return "zero_f32"
     if k == MG_OP_ALLREDUCE:
-        return "allreduce"
+        return "transfer"
     if k == MG_OP_CROSSING_SUM_NORM:
         return "crossing_sum_norm"
     if k == MG_OP_HEAD_NORM_ROPE:
@@ -844,6 +872,9 @@ def _infer_op_kind(ir_node: IRNode) -> str:
     if "tile_program" in ir_node.attrs:
         tp = ir_node.attrs["tile_program"]
         tp_kind = str(getattr(tp, "kind", "")).strip().lower()
+        tp_meta = dict(getattr(tp, "metadata", ()))
+        if tp_kind == "transfer" or str(tp_meta.get("op_family", "")).strip().lower() == "transfer":
+            return "transfer"
         if tp_kind == "streaming_softmax":
             return "attention"
         if tp_kind == "affine_scan":
@@ -1177,6 +1208,14 @@ def _infer_node_spec(
         (first_out is not None and int(first_out.mg_dtype) == 2)
         or (first_out is None and int(ir_node.mg_dtype) == 2)
     )
+    if "egraph_wire_hadamard_legal" in ir_node.attrs:
+        wire_had_legal = bool(ir_node.attrs["egraph_wire_hadamard_legal"])
+    else:
+        raw_mk_str = str(ir_node.attrs.get("monoid_kind", ir_node.attrs.get("monoid", ""))).strip().lower()
+        wire_had_legal = not (
+            monoid_kind in (MonoidKind.C0_MAX, MonoidKind.C0_MIN)
+            or raw_mk_str in ("c0_max", "c0_min", "max", "min")
+        )
 
     return _NodeSpec(
         idx=idx,
@@ -1207,6 +1246,7 @@ def _infer_node_spec(
         in_is_f32=in_is_f32,
         out_is_f32=out_is_f32,
         is_aot_passthrough=is_aot,
+        wire_hadamard_legal=wire_had_legal,
     )
 
 
@@ -1288,12 +1328,67 @@ def _build_vector_tile_program(
     )
 
 
+def _can_reuse_attached_program(
+    spec: _NodeSpec,
+    in_state: EdgeReprState,
+    out_state: EdgeReprState,
+) -> bool:
+    """True when ``spec.attached_program`` matches op family, codomain, basis, and weight codec."""
+    tp = spec.attached_program
+    if tp is None:
+        return False
+    kind = spec.op_kind
+    tp_kind = str(tp.kind).strip().lower()
+    tp_fam = str(dict(tp.metadata).get("op_family", "")).strip().lower()
+    if kind in ("linear", "gemm", "wcodec_linear", "moe", "gate_up_act", "dual_contract_act"):
+        if tp_kind not in ("gemm", "grouped_moe", "contract") and tp_fam not in ("gemm", "gate_up_act", "moe"):
+            return False
+    elif kind in ("attention", "streaming_softmax", "online_softmax"):
+        if tp_kind not in ("streaming_softmax", "paged_attention") and tp_fam != "attention":
+            return False
+    elif kind in ("c2_affine_scan", "affine_scan", "c2_diag", "c2_scalar"):
+        if tp_kind != "affine_scan" or bool(tp.monoid.is_block_scalar_gain) != (spec.gain_mode is ScanGainMode.SCALAR):
+            return False
+    elif kind in ("c2_matrix_scan", "matrix_scan"):
+        if tp_kind != "matrix_scan":
+            return False
+    elif kind in ("rms_norm", "welford", "layer_norm"):
+        if tp_kind not in ("rms_norm", "welford") and tp_fam != "rms_norm":
+            return False
+    elif kind == "transfer":
+        if tp_kind != "transfer" and tp_fam != "transfer":
+            return False
+    if tp.weight_codec != spec.weight_codec:
+        return False
+    check_basis = kind in (
+        "linear", "gemm", "wcodec_linear", "moe", "gate_up_act", "dual_contract_act",
+        "attention", "streaming_softmax", "online_softmax",
+    )
+    want_in_b = "fwht64" if in_state.is_fwht64 else "id"
+    want_out_b = "fwht64" if out_state.is_fwht64 else "id"
+    if tp.inputs:
+        in_dom = tp.inputs[0].domain
+        if in_dom.primary_atom != in_state.tensor_atom:
+            return False
+        if check_basis and not all(getattr(s, "basis", "id") == want_in_b for s in in_dom.strata):
+            return False
+    if tp.epilogue.out_type is not None:
+        out_dom = tp.epilogue.out_type.domain
+        if out_dom.primary_atom != out_state.tensor_atom:
+            return False
+        if check_basis and not all(getattr(s, "basis", "id") == want_out_b for s in out_dom.strata):
+            return False
+    return True
+
+
 def _build_tile_program_for_node(
     spec: _NodeSpec,
     in_state: EdgeReprState,
     out_state: EdgeReprState,
 ) -> TileMonoidProgram:
     """Lift a ``_NodeSpec`` at candidate ``(in_state, out_state)`` into a ``TileMonoidProgram``."""
+    if spec.attached_program is not None and _can_reuse_attached_program(spec, in_state, out_state):
+        return spec.attached_program
     in_atom = in_state.tensor_atom
     out_atom = out_state.tensor_atom
     kind = spec.op_kind
@@ -1443,6 +1538,31 @@ def _evaluate_node_choice(
     plan_cache: dict[tuple[int, TensorAtom, TensorAtom], ParetoTilePlan],
 ) -> tuple[OpNodeLoweringChoice, float]:
     """Evaluate exact node latency and fused epilogue pack cost for ``(in_state, out_state)``."""
+    if spec.op_kind == "transfer":
+        if node.inter_die_links:
+            link_bw_gbs = min(max(0.1, float(lk.rate_gbs)) for lk in node.inter_die_links) * float(node.inter_die_bw_efficiency)
+            link_lat_us = max(float(lk.latency_us) for lk in node.inter_die_links)
+        else:
+            link_bw_gbs = max(1.0, min(32.0, float(node.total_dram_bw_gbs) * 0.05))
+            link_lat_us = float(node.launch_alpha_us)
+        wire_bytes = float(max(1, spec.out_elems)) * in_state.bytes_per_elem
+        if spec.wire_hadamard_legal and in_state.is_fwht64 and in_state.bytes_per_elem >= 2.0:
+            wire_bytes *= 0.5
+        xfer_us = round(max(float(node.launch_alpha_us), link_lat_us + wire_bytes / (link_bw_gbs * 1e3)), 4)
+        return (
+            OpNodeLoweringChoice(
+                node_id=spec.node_id,
+                op_kind=spec.op_kind,
+                input_state=in_state,
+                output_state=out_state,
+                plan=None,
+                isa=_seam_convert_isa(node),
+                node_est_us=xfer_us,
+                fused_boundary_pack=False,
+            ),
+            0.0,
+        )
+
     cache_key = (spec.idx, in_state.tensor_atom, out_state.tensor_atom)
     plan = plan_cache.get(cache_key)
     if plan is None:
@@ -1538,6 +1658,7 @@ def _node_legal_input_states(
                 gain_mode=spec.gain_mode,
                 monoid_kind=spec.monoid_kind,
                 scalar_norm_weight=spec.scalar_norm_weight,
+                wire_hadamard_legal=spec.wire_hadamard_legal,
             )
             legal_in.append(st)
         except BasisGaugeTypeError as exc:
@@ -1666,6 +1787,8 @@ def _feasible_output_states(
     enforce_weight_basis: bool = True,
 ) -> tuple[EdgeReprState, ...]:
     """Return feasible output states producible by ``spec`` given ``in_state``."""
+    if spec.op_kind == "transfer":
+        return (in_state,)
     if spec.is_aot_passthrough:
         return (STD_F32_STATE,) if spec.out_is_f32 else (STD_BF16_STATE,)
     if enforce_weight_basis and spec.op_kind in (
@@ -1676,7 +1799,20 @@ def _feasible_output_states(
         "gate_up_act",
         "dual_contract_act",
     ):
-        return (STD_F32_STATE,) if spec.out_is_f32 else (STD_BF16_STATE,)
+        if spec.out_is_f32:
+            return (STD_F32_STATE,)
+        if spec.w_is_had:
+            had_outs = [STD_BF16_STATE]
+            for st in candidates:
+                if (
+                    st.is_fwht64
+                    and isinstance(st.gauge, UnitGauge)
+                    and (_codomain_key(st) in _BF16_KEYS or st == in_state)
+                    and st not in had_outs
+                ):
+                    had_outs.append(st)
+            return tuple(had_outs)
+        return (STD_BF16_STATE,)
     if spec.producer_supports_fused_epilogue:
         out = [
             s
@@ -1958,6 +2094,7 @@ def solve_graph_lowering_plan(
                         consumer_gain_mode=sp_u.gain_mode,
                         consumer_monoid_kind=sp_u.monoid_kind,
                         consumer_scalar_norm_weight=sp_u.scalar_norm_weight,
+                        consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal,
                     )
                     seam_sum += t_ext
                 for e in inc_edges:
@@ -1993,6 +2130,7 @@ def solve_graph_lowering_plan(
                         consumer_gain_mode=sp_u.gain_mode,
                         consumer_monoid_kind=sp_u.monoid_kind,
                         consumer_scalar_norm_weight=sp_u.scalar_norm_weight,
+                        consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal,
                     )
                     seam_sum += t_seam
                 if ext_out is not None:
@@ -2088,6 +2226,7 @@ def solve_graph_lowering_plan(
             consumer_gain_mode=dst_sp.gain_mode,
             consumer_monoid_kind=dst_sp.monoid_kind,
             consumer_scalar_norm_weight=dst_sp.scalar_norm_weight,
+            consumer_wire_hadamard_legal=dst_sp.wire_hadamard_legal,
         )
         seam_records.append(
             SeamTransition(
@@ -2170,6 +2309,7 @@ def solve_graph_lowering_plan(
             consumer_gain_mode=sp_e.gain_mode,
             consumer_monoid_kind=sp_e.monoid_kind,
             consumer_scalar_norm_weight=sp_e.scalar_norm_weight,
+            consumer_wire_hadamard_legal=sp_e.wire_hadamard_legal,
         )
         total_ext_us += t_ext
 
@@ -2399,6 +2539,7 @@ class SolvedTileOp:
     est_us: float = 0.0
     orig_ir_node: Any = None
     attrs: tuple[tuple[str, Any], ...] = ()
+    scratch_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -2418,6 +2559,10 @@ class SolvedTileGraph:
     materialized_seam_count: int
     eliminated_seam_bytes: int
     eliminated_seam_us: float
+    scratch_specs: tuple[OpScratchSpec, ...] = ()
+    scratch_offsets: dict[str, int] = field(default_factory=dict)
+    buffer_lifetimes: tuple[BufferLifetime, ...] = ()
+    egraph_report: Any = None
 
     def to_summary_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable summary of ops, edges, seams, and arena packing."""
@@ -2432,6 +2577,14 @@ class SolvedTileGraph:
             "total_arena_bytes": int(self.total_arena_bytes),
             "unaliased_activation_bytes": int(self.arena_plan.unaliased_activation_bytes),
             "arena_compression_ratio": round(self.arena_plan.compression_ratio, 4),
+            "scratch_count": len(self.scratch_specs),
+            "scratch_unaliased_bytes": sum(sp.aligned_size_bytes for sp in self.scratch_specs),
+            "buffer_lifetime_count": len(self.buffer_lifetimes),
+            "egraph_canonicalization": (
+                self.egraph_report.to_summary_dict()
+                if self.egraph_report is not None
+                else None
+            ),
             "fused_seam_count": int(self.fused_seam_count),
             "materialized_seam_count": int(self.materialized_seam_count),
             "eliminated_seam_bytes": int(self.eliminated_seam_bytes),
@@ -2447,6 +2600,7 @@ class SolvedTileGraph:
                     "in_state": op.in_state.pretty(),
                     "out_state": op.out_state.pretty(),
                     "fused_epilogue_ops": list(op.fused_epilogue_ops),
+                    "scratch_ids": list(op.scratch_ids),
                     "is_inserted_seam": op.is_inserted_seam,
                     "est_us": round(op.est_us, 4),
                 }
@@ -2504,6 +2658,69 @@ def _state_tag(state: EdgeReprState) -> str:
     return f"{basis_tag}_{gauge_tag}_{cod_tag}"
 
 
+def _infer_solved_op_scratch_specs(
+    op_step: int,
+    sop: SolvedTileOp,
+    edge_shape: Mapping[str, tuple[int, ...]],
+) -> tuple[OpScratchSpec, ...]:
+    """Derive intra-op multi-stage ``OpScratchSpec``s for one scheduled ``SolvedTileOp``."""
+    tp = sop.tile_program
+    batch, m_dim, n_dim, d_state, head_dim, q_len = 1, 0, 0, 0, 0, 0
+    if tp is not None:
+        batch = max(1, int(tp.batch))
+        m_dim = max(0, int(tp.m))
+        tp_meta = dict(tp.metadata)
+        n_dim = max(0, int(tp_meta.get("gate_up_n", tp.n)) if sop.op_kind == "gate_up_act" else int(tp.n))
+        if tp.kind in ("affine_scan", "matrix_scan"):
+            d_state = max(0, int(tp.n))
+        if tp.kind == "streaming_softmax" or sop.op_kind in (
+            "attention", "streaming_softmax", "online_softmax", "draft_gather_gqa_fwd"
+        ):
+            q_len = max(0, int(tp.m))
+            head_dim = max(0, int(tp_meta.get("D_v", tp_meta.get("D_k", tp.n))))
+
+    out_sh = edge_shape.get(sop.out_edges[0], ()) if sop.out_edges else ()
+    in_sh = edge_shape.get(sop.in_edges[0], ()) if sop.in_edges else ()
+    if m_dim <= 0 or n_dim <= 0:
+        if len(out_sh) >= 3:
+            if tp is None:
+                batch = max(1, int(math.prod(out_sh[:-2])))
+            m_dim = m_dim or int(out_sh[-2])
+            n_dim = n_dim or int(out_sh[-1])
+        elif len(out_sh) == 2:
+            m_dim = m_dim or int(out_sh[0])
+            n_dim = n_dim or int(out_sh[1])
+        elif len(in_sh) >= 2:
+            m_dim = m_dim or int(math.prod(in_sh[:-1]))
+            n_dim = n_dim or int(in_sh[-1])
+    if sop.op_kind == "draft_gather_gqa_fwd" and len(out_sh) >= 3:
+        batch = max(1, int(math.prod(out_sh[:-2])))
+        q_len = int(out_sh[-2])
+        head_dim = int(out_sh[-1])
+    if d_state <= 0:
+        d_state = n_dim
+    if q_len <= 0:
+        q_len = m_dim
+    if head_dim <= 0:
+        head_dim = n_dim
+
+    split_factor = int(sop.plan.split_factor) if sop.plan is not None else 1
+    return infer_op_scratch_specs(
+        op_step,
+        sop.op_id,
+        sop.lowering_isa.value,
+        batch=batch,
+        m=m_dim,
+        n=n_dim,
+        d_state=d_state,
+        head_dim=head_dim,
+        q_len=q_len,
+        split_factor=split_factor,
+        needs_gate_up_scratch=(sop.op_kind == "gate_up_act" and len(sop.out_edges) < 2),
+        needs_fa4_lse_scratch=(sop.op_kind == "draft_gather_gqa_fwd" and len(sop.out_edges) < 2),
+    )
+
+
 def compile_to_solved_tile_graph(
     ir_graph: MeshIRGraph,
     node: NodeArch,
@@ -2513,18 +2730,24 @@ def compile_to_solved_tile_graph(
     output_names: Sequence[str] | None = None,
     memory_budget_bytes: int | None = None,
     enforce_weight_basis: bool = True,
+    run_egraph: bool = True,
 ) -> SolvedTileGraph:
     """Compile a ``MeshIRGraph`` into a seam-rewritten, arena-allocated ``SolvedTileGraph``.
 
-    Executes 4 deterministic passes:
+    Executes 5 deterministic passes:
+      0. Optional E-Graph algebraic canonicalization via ``canonicalize_graph_via_egraph``.
       1. Exact ``(Basis, Gauge, Codec)`` frontier DP via ``solve_graph_lowering_plan``.
       2. Explicit seam rewriting: attaches ``fused_epilogue_ops`` on fused producers
          (shrinking edge byte footprints) and inserts explicit ``repr_convert`` ops
          on non-fused/fan-out/external mismatches, rewiring consumer ``in_edges``.
-      3. Exact liveness analysis + ``WaveArenaIR`` static offset allocation via
-         ``pass_allocate_wave_arena_slots``.
+      3. Exact liveness + intra-op scratch analysis & ``WaveArenaIR`` static offset
+         allocation via ``pass_allocate_wave_arena_slots``.
       4. Fail-closed verification of state-matching and non-overlapping arena offsets.
     """
+    egraph_report: Any = None
+    if run_egraph and ir_graph.nodes:
+        egraph_report = canonicalize_graph_via_egraph(ir_graph)
+
     # Step 1: Solve graph-level (Basis, Gauge, Codec) DP
     dp_plan = solve_graph_lowering_plan(
         ir_graph,
@@ -2553,6 +2776,7 @@ def compile_to_solved_tile_graph(
             materialized_seam_count=0,
             eliminated_seam_bytes=0,
             eliminated_seam_us=0.0,
+            egraph_report=egraph_report,
         )
 
     specs: list[_NodeSpec] = [
@@ -2735,6 +2959,7 @@ def compile_to_solved_tile_graph(
                     consumer_gain_mode=sp.gain_mode,
                     consumer_monoid_kind=sp.monoid_kind,
                     consumer_scalar_norm_weight=sp.scalar_norm_weight,
+                    consumer_wire_hadamard_legal=sp.wire_hadamard_legal,
                 )
                 conv_ep_ops = _epilogue_ops_for_transition(cur_state, target_state)
                 conv_op = SolvedTileOp(
@@ -2785,9 +3010,9 @@ def compile_to_solved_tile_graph(
             edge_producer_us[out_name] = est_us_by_idx[u]
             edge_is_weight[out_name] = False
 
-        tp_obj: TileMonoidProgram | None = sp.attached_program
-        if tp_obj is None:
-            tp_obj = _build_tile_program_for_node(sp, ch.input_state, eff_out)
+        tp_obj: TileMonoidProgram | None = _build_tile_program_for_node(
+            sp, ch.input_state, eff_out
+        )
 
         op_attrs = tuple(sorted((str(k), v) for k, v in ir_nd.attrs.items()))
         final_ops.append(
@@ -2927,17 +3152,36 @@ def compile_to_solved_tile_graph(
                 )
             )
 
+    all_scratch_specs: list[OpScratchSpec] = []
+    for op_step, sop in enumerate(final_ops):
+        op_specs = _infer_solved_op_scratch_specs(op_step, sop, edge_shape)
+        if op_specs:
+            all_scratch_specs.extend(op_specs)
+            final_ops[op_step] = dc_replace(
+                sop, scratch_ids=tuple(sp.scratch_id for sp in op_specs)
+            )
+
+    all_lifetimes: tuple[BufferLifetime, ...] = (
+        tuple(lifetimes) + scratch_specs_to_lifetimes(all_scratch_specs)
+    )
     arena_plan = pass_allocate_wave_arena_slots(
-        lifetimes,
+        all_lifetimes,
         max_activation_bytes=memory_budget_bytes,
     )
 
     # Step 4: Verify fail-closed invariants (arena safety + state equality)
-    is_safe, violations = verify_wave_slab_safety(arena_plan, lifetimes)
+    is_safe, violations = verify_wave_slab_safety(arena_plan, all_lifetimes)
     if not is_safe:
         raise RuntimeError(
             "SolvedTileGraph WaveArenaIR verification failed: " + "; ".join(violations)
         )
+
+    slot_by_id = {s.buf_id: s for s in arena_plan.buffer_slots}
+    scratch_offsets: dict[str, int] = {
+        sp.scratch_id: int(slot_by_id[sp.scratch_id].byte_offset)
+        for sp in all_scratch_specs
+        if sp.scratch_id in slot_by_id
+    }
 
     checkpoint_set = set(arena_plan.checkpoint_ids)
     final_edges: dict[str, SolvedTileEdge] = {}
@@ -3020,6 +3264,10 @@ def compile_to_solved_tile_graph(
         materialized_seam_count=materialized_seam_count,
         eliminated_seam_bytes=int(dp_plan.eliminated_seam_bytes),
         eliminated_seam_us=float(dp_plan.eliminated_seam_us),
+        scratch_specs=tuple(all_scratch_specs),
+        scratch_offsets=scratch_offsets,
+        buffer_lifetimes=all_lifetimes,
+        egraph_report=egraph_report,
     )
 
 
