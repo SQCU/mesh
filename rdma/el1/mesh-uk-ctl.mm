@@ -413,15 +413,16 @@ static int run_stage3_wire(const char *mode_name, uint32_t ctrl_idx, uint32_t po
 		       st[0], iters, bad, us, gbps);
 	} else if (!gpu_mode) {
 		if (!is_ping) {
+			// Pre-post 16 RX slots before ready so fast peer packets never hit an empty RX ring!
+			const uint32_t pre = (iters < 16) ? (uint32_t)iters : 16u;
+			for (uint32_t s = 0; s < pre; s++) {
+				kr = post_rx(s, (uint64_t)s * 4096ULL, 0);
+				if (kr != KERN_SUCCESS) { fprintf(stderr, "PONG pre post_rx %u failed: 0x%x\n", s, kr); bad++; break; }
+			}
 			printf("[Stage 3 PONG] ready (bytes=%u iters=%d)\n", pkt_bytes, iters);
 			fflush(stdout);
-			for (int i = 0; i < iters; i++) {
-				kr = post_rx(0, 0, 0);
-				if (kr != KERN_SUCCESS) {
-					fprintf(stderr, "PONG post_rx iter=%d failed: 0x%x\n", i, kr);
-					bad++;
-					break;
-				}
+			uint64_t posted = pre;
+			for (int i = 0; i < iters && !bad; i++) {
 				if (!wait_rx_count((uint64_t)(i + 1), 5.0)) {
 					uint64_t st[4] = {0};
 					poll_wire(st);
@@ -430,14 +431,31 @@ static int run_stage3_wire(const char *mode_name, uint32_t ctrl_idx, uint32_t po
 					bad++;
 					break;
 				}
-				memcpy(txW, rxW, pkt_bytes);
-				txW[0] ^= 0x5A5A0000u;
-				kr = send_tx(0, 0, 1ULL);
+				const uint32_t slot = (uint32_t)(i % 16);
+				uint32_t *rxS = rxW + slot * 1024u;
+				uint32_t *txS = txW + slot * 1024u;
+				memcpy(txS, rxS, pkt_bytes);
+				txS[0] ^= 0x5A5A0000u;
+				// Re-arm RX slot BEFORE sending reply if more iterations remain.
+				if (posted < (uint64_t)iters) {
+					uint32_t ns = (uint32_t)(posted % 16);
+					kr = post_rx(ns, (uint64_t)ns * 4096ULL, 0);
+					if (kr != KERN_SUCCESS) { bad++; break; }
+					posted++;
+				}
+				kr = send_tx(slot, (uint64_t)slot * 4096ULL, 0ULL);
 				if (kr != KERN_SUCCESS) {
 					fprintf(stderr, "PONG send_tx iter=%d failed: 0x%x\n", i, kr);
 					bad++;
 					break;
 				}
+			}
+			// Wait for final TX completion before quiesce.
+			uint64_t t_end = mach_absolute_time();
+			uint64_t st[4] = {0};
+			while (!bad && mach_ticks_to_us(mach_absolute_time() - t_end) < 2e6) {
+				poll_wire(st);
+				if (st[0] >= (uint64_t)iters) break;
 			}
 			printf("[Stage 3 PONG] done iters=%d bad=%d\n", iters, bad);
 		} else {
@@ -445,18 +463,21 @@ static int run_stage3_wire(const char *mode_name, uint32_t ctrl_idx, uint32_t po
 			int warmup = (iters > 10) ? 5 : 0;
 			int measured = 0;
 			for (int i = 0; i < iters; i++) {
+				const uint32_t slot = (uint32_t)(i % 16);
+				uint32_t *txS = txW + slot * 1024u;
+				uint32_t *rxS = rxW + slot * 1024u;
 				for (uint32_t w = 0; w < nWords; w++) {
-					txW[w] = 0xA5000000u ^ ((uint32_t)i << 12) ^ w;
+					txS[w] = 0xA5000000u ^ ((uint32_t)i << 12) ^ w;
 				}
-				rxW[0] = 0;
-				kr = post_rx(0, 0, 0);
+				rxS[0] = 0;
+				kr = post_rx(slot, (uint64_t)slot * 4096ULL, 0);
 				if (kr != KERN_SUCCESS) {
 					fprintf(stderr, "PING post_rx iter=%d failed: 0x%x\n", i, kr);
 					bad++;
 					break;
 				}
 				uint64_t t0 = mach_absolute_time();
-				kr = send_tx(0, 0, 0ULL);
+				kr = send_tx(slot, (uint64_t)slot * 4096ULL, 0ULL);
 				if (kr != KERN_SUCCESS) {
 					fprintf(stderr, "PING send_tx iter=%d failed: 0x%x\n", i, kr);
 					bad++;
@@ -473,9 +494,9 @@ static int run_stage3_wire(const char *mode_name, uint32_t ctrl_idx, uint32_t po
 				double us = mach_ticks_to_us(mach_absolute_time() - t0);
 				uint32_t exp0 = (0xA5000000u ^ ((uint32_t)i << 12)) ^ 0x5A5A0000u;
 				uint32_t expLast = 0xA5000000u ^ ((uint32_t)i << 12) ^ (nWords - 1u);
-				if (rxW[0] != exp0 || rxW[nWords - 1u] != expLast) {
+				if (rxS[0] != exp0 || rxS[nWords - 1u] != expLast) {
 					fprintf(stderr, "PING mismatch iter=%d got0=0x%x exp0=0x%x gotLast=0x%x expLast=0x%x\n",
-					        i, rxW[0], exp0, rxW[nWords - 1u], expLast);
+					        i, rxS[0], exp0, rxS[nWords - 1u], expLast);
 					bad++;
 					break;
 				}
@@ -494,34 +515,50 @@ static int run_stage3_wire(const char *mode_name, uint32_t ctrl_idx, uint32_t po
 	} else {
 		// GPU-driven doorbell mode: GPU signal -> EL1 TX submit -> TB4 Wire -> Remote EL1 RX -> Remote GPU wakeup!
 		if (!is_ping) {
+			// Pre-arm 16 RX slots with event values 1..16 and 16 GPU TX doorbells before ready!
+			const uint32_t pre = (iters < 16) ? (uint32_t)iters : 16u;
+			for (uint32_t k = 1; k <= pre; k++) {
+				uint32_t slot = (k - 1u) % 16u;
+				uint32_t *txS = txW + slot * 1024u;
+				txS[0] = 0xB6000000u ^ k;
+				txS[nWords - 1u] = 0xC7000000u ^ k;
+				kr |= post_rx(slot, (uint64_t)slot * 4096ULL, (uint64_t)k);
+				kr |= send_tx(slot, (uint64_t)k, 2ULL);
+			}
 			printf("[Stage 3 GPU-PONG] ready (bytes=%u iters=%d)\n", pkt_bytes, iters);
 			fflush(stdout);
-			for (int i = 1; i <= iters; i++) {
-				txW[0] = 0xB6000000u ^ (uint32_t)i;
-				txW[nWords - 1u] = 0xC7000000u ^ (uint32_t)i;
-				kr = post_rx(0, 0, (uint64_t)i);
-				kr |= send_tx(0, (uint64_t)i, 2ULL);
-				if (kr != KERN_SUCCESS) {
-					fprintf(stderr, "GPU-PONG arm iter=%d failed: 0x%x\n", i, kr);
-					bad++;
-					break;
-				}
+			uint32_t next_arm = pre + 1u;
+			for (int i = 1; i <= iters && !bad; i++) {
 				id<MTLCommandBuffer> cb = [cq commandBuffer];
 				[cb encodeWaitForEvent:rxEv value:(uint64_t)i];
 				[cb encodeSignalEvent:txEv value:(uint64_t)i];
 				[cb commit];
 				[cb waitUntilCompleted];
+				if (next_arm <= (uint32_t)iters) {
+					uint32_t slot = (next_arm - 1u) % 16u;
+					uint32_t *txS = txW + slot * 1024u;
+					txS[0] = 0xB6000000u ^ next_arm;
+					txS[nWords - 1u] = 0xC7000000u ^ next_arm;
+					kr = post_rx(slot, (uint64_t)slot * 4096ULL, (uint64_t)next_arm);
+					kr |= send_tx(slot, (uint64_t)next_arm, 2ULL);
+					if (kr != KERN_SUCCESS) { bad++; break; }
+					next_arm++;
+				}
 			}
+			usleep(50000);
 			printf("[Stage 3 GPU-PONG] done iters=%d bad=%d\n", iters, bad);
 		} else {
 			double sum_us = 0.0, min_us = 1e9, max_us = 0.0;
 			int warmup = (iters > 10) ? 5 : 0;
 			int measured = 0;
 			for (int i = 1; i <= iters; i++) {
-				txW[0] = 0xA5000000u ^ (uint32_t)i;
-				rxW[0] = 0;
-				kr = post_rx(0, 0, (uint64_t)i);
-				kr |= send_tx(0, (uint64_t)i, 2ULL);
+				uint32_t slot = (uint32_t)((i - 1) % 16);
+				uint32_t *txS = txW + slot * 1024u;
+				uint32_t *rxS = rxW + slot * 1024u;
+				txS[0] = 0xA5000000u ^ (uint32_t)i;
+				rxS[0] = 0;
+				kr = post_rx(slot, (uint64_t)slot * 4096ULL, (uint64_t)i);
+				kr |= send_tx(slot, (uint64_t)i, 2ULL);
 				if (kr != KERN_SUCCESS) {
 					fprintf(stderr, "GPU-PING arm iter=%d failed: 0x%x\n", i, kr);
 					bad++;
@@ -534,9 +571,9 @@ static int run_stage3_wire(const char *mode_name, uint32_t ctrl_idx, uint32_t po
 				[cb commit];
 				[cb waitUntilCompleted];
 				double us = mach_ticks_to_us(mach_absolute_time() - t0);
-				if (rxW[0] != (0xB6000000u ^ (uint32_t)i)) {
+				if (rxS[0] != (0xB6000000u ^ (uint32_t)i)) {
 					fprintf(stderr, "GPU-PING mismatch iter=%d got=0x%x exp=0x%x\n",
-					        i, rxW[0], 0xB6000000u ^ (uint32_t)i);
+					        i, rxS[0], 0xB6000000u ^ (uint32_t)i);
 					bad++;
 					break;
 				}
