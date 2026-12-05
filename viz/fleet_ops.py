@@ -237,17 +237,23 @@ print(json.dumps(out))
 """
 
 RECOVERY_1TR_RUNBOOK = [
-    "# Boot target Mac into 1TR (hold Power button -> Options -> Utilities -> Terminal)",
-    "# 1. Lower boot policy to Permissive + enable 3p kexts + disable CTRR:",
+    "# Canonical source: PROVISIONING-MANIFEST.md (Phase 1 + Phase 2)",
+    "# PHASE 1 — 1TR (hold Power button -> Options -> Continue -> Utilities -> Terminal):",
     "bputil -k -c -a",
-    "# 2. Disable SIP Kext Signing (and debug/fs if developing EL1):",
     "csrutil enable --without kext --without fs --without debug",
-    "# 3. Disable per-kext User Consent prompts permanently on this volume:",
     "spctl kext-consent disable",
-    "# 4. Enable Thunderbolt RDMA subsystem (one-time per machine, forever):",
     "rdma_ctl enable",
-    "# 5. Reboot into macOS:",
+    "# Verify all 4 inside 1TR BEFORE rebooting:",
+    "bputil -d | grep -E 'Security Mode|3rd Party Kexts|Kernel CTRR|smb2|sip2'",
+    "csrutil status",
+    "spctl kext-consent status",
+    "rdma_ctl status",
     "reboot",
+    "# PHASE 2 — On local desktop (System Settings -> General -> Sharing):",
+    "#   1. Remote Login ON -> (i) -> Allow full disk access for remote users ON",
+    "#   2. Screen Sharing OFF->ON -> (i) -> Allow access for All users / admin",
+    "# Verify TCC BEFORE unplugging HDMI/keyboard (BOTH keys MUST be <true/>):",
+    "sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Support/tccstate",
 ]
 
 

@@ -131,14 +131,30 @@ node access). They do not govern the RDMA collective or TP code.
 
 ## Things that genuinely cannot be automated
 
-State them as facts, never as refusals, and never let one block the rest of a run:
+State them as facts, never as refusals, and never let one block the rest of a run.
+The complete verbatim standup sequence and verification gate live in
+`PROVISIONING-MANIFEST.md` — do not duplicate or paraphrase it elsewhere:
 
-- `rdma_ctl enable` is Recovery-OS-only (exit 77 under a booted system). One
-  physical 1TR visit per machine, forever. Verify and report; never pretend to
-  remediate.
-- `systemsetup -setremotelogin` needs Full Disk Access, which cannot be granted
-  headlessly. Use `launchctl bootstrap`, which needs only root. Never let a TCC gate
-  become the reason a node has no SSH.
+- **One-time RecoveryOS (`1TR`, physical power-button hold):** `bputil -k -c -a`,
+  `csrutil enable --without kext --without fs --without debug`,
+  `spctl kext-consent disable`, and `rdma_ctl enable` (exit 77 under booted macOS).
+  Run all four in one physical 1TR visit per machine, forever. Verify and report;
+  never pretend to remediate.
+- **Screen Sharing TCC (`kTCCServiceScreenCapture` + `kTCCServicePostEvent` for
+  `com.apple.screensharing.agent`):** `launchctl` and ARD `kickstart` bind TCP `:5900`
+  and set `naprivs`, but cannot grant `ScreenCapture` or `PostEvent` on macOS 12.1+/15/26.
+  Must be toggled ON in System Settings on the local console and verified with
+  `/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Support/tccstate`
+  (`screenCapture=true`, `postEvent=true`). `install.sh` checks `tccstate` and fails
+  loudly if either is false.
+- **Remote Login Full Disk Access (`kTCCServiceSystemPolicyAllFiles` for
+  `/usr/libexec/sshd-keygen-wrapper`):** `systemsetup -setremotelogin` needs Full Disk
+  Access, which cannot be granted headlessly. Use `launchctl bootstrap` for `sshd`
+  reachability (needs only root), and toggle "Allow full disk access for remote users"
+  in System Settings while at the desk (Phase 2.1 of `PROVISIONING-MANIFEST.md`).
+- **Local Network privacy on macOS 27+:** `io.mesh.bridge` (`mesh-heartbeat`)
+  multicast hellos (`ff02::1`) fail with `EHOSTUNREACH` until approved in System
+  Settings → Privacy & Security → Local Network on console/VNC.
 
 ## Idle-node restart authorization
 

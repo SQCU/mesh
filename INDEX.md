@@ -7,6 +7,11 @@ other projects, such as a game bot, and old dated records; they are not listed h
 
 ## Start here
 
+- [PROVISIONING-MANIFEST.md](PROVISIONING-MANIFEST.md): **the single canonical provisioning & standup manifest.**
+  Contains every literal operation required to bring up, verify, and rack any Apple Silicon mesh node (Setup Assistant,
+  1TR RecoveryOS, local-console Screen Sharing TCC & `sshd` FDA, `bootstrap.sh` → `install.sh`, auto-login, credentials,
+  toolchains, M6 TB4 RDMA kexts, macOS 27+ Local Network privacy, and the hard pre-rack verification gate). Replaces
+  all earlier bring-up writeups.
 - [design/rubric-actionable.md](design/rubric-actionable.md): the short form of the rubrics. It gives the review
   procedure, what crosses each interface between mesh, collective and data code, and one line for each dimension of
   rubrics M, C and D, with that dimension's line in design/rubrics.md.
@@ -114,9 +119,11 @@ other projects, such as a game bot, and old dated records; they are not listed h
 - [design/ACCESS-TOPOLOGY-SPEC.md](design/ACCESS-TOPOLOGY-SPEC.md): how every node gets the same list of known
   networks (the gitignored `networks.conf`, applied by `bin/mesh-networks.sh`). It treats reachability as a graph of
   Wi-Fi, wired, tailnet, Thunderbolt and point-to-point edges, not one preferred address.
-- [README.md](README.md): provisioning a fabric of Macs: the one step that takes a physical visit (`rdma_ctl enable`
-  in Recovery OS), bringing up and adding a node, the Thunderbolt fabric's addressing and routing, the repository's
-  layout, and how a node's installed branch is read and a new bridge installed.
+- [PROVISIONING-MANIFEST.md](PROVISIONING-MANIFEST.md): the single canonical, verbatim node provisioning and pre-rack
+  verification manifest for all Apple Silicon nodes (M4/M5 TB5 and M6 TB4).
+- [README.md](README.md): fabric architecture, Thunderbolt bridge teardown and addressing/routing rationale, repository
+  layout, branch-based convergence, and bridge deployment overview (defers all standup commands to
+  [PROVISIONING-MANIFEST.md](PROVISIONING-MANIFEST.md)).
 - [design/claims/ACCESSIBILITY.md](design/claims/ACCESSIBILITY.md): the implementation surfaces behind the
   operator's statements on access (THREAT-MODEL.md): the installers, the network inventory, the bridge's registration
   across pairings, the bridge threads' wait while a link serves nothing, and installation that keeps loaded jobs.

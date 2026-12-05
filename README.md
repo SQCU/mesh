@@ -37,78 +37,13 @@ time the disk enters that state. Each condition worth attention is a `warn=` lin
 node-info carries its numbers and `health_warnings`; the report is as of its `health_updated` line, since nothing
 writes it on a schedule.
 
-## The one step that cannot be automated
+## Provisioning & standup
 
-`rdma_ctl enable` only runs from Recovery OS:
+The complete, verbatim, zero-omission standup procedure for every Apple Silicon node (Setup Assistant, one-time 1TR RecoveryOS commands, local-console Screen Sharing TCC & `sshd` Full Disk Access grants, `bootstrap.sh` → `install.sh`, auto-login, gitignored credentials, Xcode/MetalToolchain, native build + zero-NumPy venv, M6 TB4 RDMA kexts, macOS 27+ Local Network grant, and the mandatory pre-rack verification gate) lives in one file:
 
-```
-$ sudo rdma_ctl enable
-rdma_ctl: This tool needs to be executed from Recovery OS.    exit=77
-```
+**[PROVISIONING-MANIFEST.md](PROVISIONING-MANIFEST.md)**
 
-Entering 1TR requires physically holding the power button, which is a deliberate
-Apple anti-tampering property — no MDM, script, or remote console can do it. It is
-the one step of a node's provisioning that takes a physical visit; every other step
-runs remotely.
-
-## Bringing up a new node
-
-Hands-on, once, ~5 minutes:
-
-1. **Setup Assistant** creates the admin account, with FileVault off (with it on,
-   every boot waits at a keyboard) and Activation Lock disabled.
-2. **Recovery**: power held → Terminal → `rdma_ctl enable` → reboot. This writes
-   `rdma-enable=1` to NVRAM, which then persists.
-3. **Bootstrap**, in Terminal:
-
-   ```
-   curl -fsSL https://raw.githubusercontent.com/SQCU/mesh/main/bootstrap.sh | sudo bash
-   ```
-
-   This opens sshd *first*, then fetches and runs `install.sh`; port 22 answers
-   from then on.
-
-Everything after that is remote: `ssh node.local` and a rerun of `sudo install.sh`.
-
-The two gitignored credential files, `networks.conf` (every known Wi-Fi network) and `tailscale.key` (a reusable,
-pre-approved Tailscale auth key, not ephemeral), are not in the fetched tarball. They reach a node from a machine that
-holds them, once:
-
-```
-for f in networks.conf tailscale.key; do ssh node.local "sudo sh -c 'umask 077; cat > /usr/local/mesh/$f'" < $f; done
-```
-
-Then `ssh node.local 'sudo /usr/local/mesh/bin/mesh-networks.sh; sudo /usr/local/mesh/bin/mesh-tailscale-init.sh'` (or a
-rerun of `install.sh`) adds the networks and joins the tailnet labeled with the node's hardware serial number, not a
-host name (the operator, 2026-10-21: "we never rely on something like a localhostname as a name or identifier for
-something which we are programming"). A node's key expires unless its expiry is disabled in the Tailscale admin console
-or it joined with a tagged key, whose nodes do not expire; a node whose key expired logs in again.
-
-**Gitignored documents.** Git carries everything a node converges to except two kinds of document, which reach a node
-over ssh from a peer that holds them, when the node joins the mesh and to every node again when one changes (a network
-added, a key replaced, a standup recorded):
-- credentials (`networks.conf`, `tailscale.key`), because the repository is public;
-- `NODE-STANDUPS.md` at the checkout's root, the record of which macOS and toolchains each node had and what went
-  wrong at its standup (`ssh <node> 'cat > mesh/NODE-STANDUPS.md' < NODE-STANDUPS.md`). The operator, 2026-10-22: it
-  is gitignored for "preventing agents from treating the happenstance of os versions as permanent or part of the
-  repo's versioning".
-
-Build products are gitignored too; each node builds its own.
-
-**Nodes of your own.** The roster every node trusts is `keys/authorized_keys` (public keys, each labeled
-`owner:machine`). A fork of this repository with its owner's public key appended bootstraps its owner's nodes:
-
-```
-curl -fsSL https://raw.githubusercontent.com/<you>/mesh/main/bootstrap.sh | sudo MESH_REPO=<you>/mesh bash
-```
-
-A node remembers the repository and branch it was bootstrapped from (`/usr/local/mesh/repo`, `/usr/local/mesh/branch`)
-and converges from them when someone reruns its bootstrap (below); the bridge and the library are built by hand
-(`rdma/NCCL.md` "Build and run").
-
-`bootstrap.sh` opens sshd *before* it fetches anything, so a node whose later steps
-fail is still reachable. `MESH_BRANCH` selects a branch other than `main` (Which
-definition a node is running, below).
+Do not follow partial or paraphrased instructions elsewhere. Every node converges from `main` or a named branch (`MESH_BRANCH`), never a commit hash ([THREAT-MODEL.md](THREAT-MODEL.md)). Gitignored credentials (`networks.conf`, `tailscale.key`) and the historical incident log (`NODE-STANDUPS.md`, gitignored per the operator's 2026-10-22 instruction) are transferred over SSH per [PROVISIONING-MANIFEST.md §Phase 5](PROVISIONING-MANIFEST.md#phase-5--gitignored-credentials-tailnet-join--fleet-registration-from-controller).
 
 ## What provisioning does that looks wrong
 
@@ -275,8 +210,7 @@ keyboard. `networks.conf` (gitignored — it holds live credentials) seeds every
 
 ## Adding a machine to the fabric
 
-Steps 1-3 above, and a cable to any free Thunderbolt port on any existing node;
-position does not matter and nothing records it. From either end:
+Execute [PROVISIONING-MANIFEST.md](PROVISIONING-MANIFEST.md) Phases 0–9 verbatim, then cable any free Thunderbolt port to any existing node (position does not matter and nothing records it). From either end:
 
 ```
 mesh-status                     # rdma_enX PORT_ACTIVE, io.mesh.* all loaded
@@ -287,12 +221,12 @@ What each reading shows, in order:
 
 | reading | shows | otherwise |
 |---|---|---|
-| `rdma_ctl status` = enabled | the Recovery visit happened | a physical 1TR visit; nothing remote enables it |
-| some `rdma_enX` is `PORT_ACTIVE` | a cable is in, both ends RDMA-enabled | the cable, or the far end never had `rdma_ctl enable` |
+| `rdma_ctl status` = enabled | the Recovery visit happened | a physical 1TR visit ([PROVISIONING-MANIFEST.md §Phase 1](PROVISIONING-MANIFEST.md#phase-1--one-time-recoveryos-1tr-physical-hold-power-button)) |
+| some `rdma_enX` is `PORT_ACTIVE` | a cable is in, both ends RDMA-enabled | the cable, missing M6 kexts (Phase 7), or far end never ran `rdma_ctl enable` |
 | `ifconfig <port>` has an `fe80::` address | `mesh-fabric-init` ran | its log is `/usr/local/mesh/log/fabric.log` |
 | the peer appears in `mesh-peers` | its bridge's record reached this one, or its beacon announced it | the logs are `~/Library/Logs/io.mesh.bridge.log` and `/usr/local/mesh/log/router.log` |
 
-A node that answers `mesh-peers` is administrable and workloadable.
+A node that passes [PROVISIONING-MANIFEST.md §Phase 9](PROVISIONING-MANIFEST.md#phase-9--hard-pre-rack-verification-gate-must-pass-100-before-racking) and answers `mesh-peers` is administrable and workloadable.
 
 ## Is anything missing?
 
@@ -391,7 +325,8 @@ the node's uplink.
 
 | path | what |
 |---|---|
-| `install.sh` | provision/converge a node, run by hand. Idempotent — re-running is the drift fix, and nothing reruns it. Each run sets the power policy, the firewall, sshd, screen sharing and NTP, runs the networks, fabric and tailnet inits and the health report, loads every unloaded `io.mesh.*` system daemon (one whose userspace provider runs excepted) and the admin user's LaunchAgents that declare the Background session type (into user/<uid>), and starts the beacon, telemetry and the observer where they are not running. It deletes `io.mesh.update`, `io.mesh.keeper`, `io.mesh.cartlane.learner` and `io.mesh.cartlane.viewer` where they remain, the update's bootout last since that job may be the run's own parent. It runs with root's home: macOS `sudo` keeps the caller's `HOME`, so the first hand-run install on the M5 Ultra Studio (2026-10-21) left uv's cache, Pythons and receipt root-owned in the admin's home, and the admin's own build (`mesh-user.sh`) could not open them. |
+| `PROVISIONING-MANIFEST.md` | **Canonical verbatim node standup, pre-rack verification gate, and remediation manifest.** Replaces all earlier bring-up writeups. |
+| `install.sh` | provision/converge a node, run by hand. Idempotent — re-running is the drift fix, and nothing reruns it. Each run sets the power policy, the firewall, sshd, screen sharing (+ verifies real TCC `tccstate`), and NTP, runs the networks, fabric and tailnet inits and the health report, loads every unloaded `io.mesh.*` system daemon (one whose userspace provider runs excepted) and the admin user's LaunchAgents that declare the Background session type (into user/<uid>), and starts the beacon, telemetry and the observer where they are not running. It deletes `io.mesh.update`, `io.mesh.keeper`, `io.mesh.cartlane.learner` and `io.mesh.cartlane.viewer` where they remain, the update's bootout last since that job may be the run's own parent. It runs with root's home: macOS `sudo` keeps the caller's `HOME`, so the first hand-run install on the M5 Ultra Studio (2026-10-21) left uv's cache, Pythons and receipt root-owned in the admin's home, and the admin's own build (`mesh-user.sh`) could not open them. |
 | `bootstrap.sh` | one-shot entry for the physical visit. Opens sshd, then runs `install.sh`. |
 | `enable-autologin.sh` | boot into a GUI session so session-bound workloads survive a reboot. |
 | `CLAUDE.md` | where to start: `design/rubric-actionable.md`, then `THREAT-MODEL.md` and `INDEX.md`. |
@@ -418,40 +353,16 @@ watch cannot end (a thread inside a kernel call) leaves the heartbeat to launchd
 | `bin/mesh-fabric-init.sh` | tear down the Thunderbolt bridge, address each fabric port, enable IPv6 forwarding; write each port's link and RDMA peer to `/var/run/mesh-fabric`; a port whose cable link is up with no RDMA peer is logged and held, never brought down (design/rubrics.md M3). Idempotent; run at boot (`io.mesh.fabric`) and by each run of `install.sh`. |
 | `bin/mesh-rdma-init.sh` | boot-time fabric record: RDMA enablement and each device's link, as boot found them. Verify-only by necessity. |
 | `keys/authorized_keys` | the pubkey roster every node trusts. Public keys only. |
-| `viz/` | the whole-fabric observer (`io.mesh.observer`, :8787) and its page: the nodes in its bridge's records, each sampled every `period_s` of its configuration document (`etc/observer.json`, installed as the node's where it has none; no default in code). |
-| `docs/` | the bring-up writeup. `./serve.sh` to read it locally. |
+| `viz/` | the whole-fabric observer (`io.mesh.observer`, :8787) and the human-in-the-loop Fleet Ops control plane (`viz/fleet_ops.py`, :8790, WebAuthn Touch ID gated). |
+| `docs/` | static docs served by `./serve.sh` (`docs/index.html` mirrors [PROVISIONING-MANIFEST.md](PROVISIONING-MANIFEST.md)). |
 | `rdma/` substrate | the node's bridge and what it publishes: `mesh.h`, `mesh-link.c`, `mesh-observe.h` and `mesh-bridge.h` (the bridge), `mesh-heartbeat.c` (its heartbeat), `mesh-dataflow.c`, `mesh-call.c` and `mesh-call.h` (the page table's client calls: `mesh_pages`, `mesh_write`, `mesh_invalidate`, `mesh_entry`), `mesh-disk.h`, `mesh_disk.py`, `mesh-stat.c`, `mesh.py`, `peers.py`, `mesh_c_build.py`, `mesh-coreml.m`, and torch-mesh's `_stream.mm` (torch's tensors as the library's host operands) |
 | `rdma/` collectives | NCCL's API over the substrate: `nccl.h` and `nccl-mesh.c` (its communicators, groups and calls, blocking on host memory), `mesh_mpi.py`, `allocate.py`, and torch-mesh's `backend.py`, `partition.py`, `evidence.py`, `engines.py`, `attention.py` and its kernels (`streamed.metal`, `attention.metal`, `argmax.metal`, `speculate.metal`, `drafter.metal`) |
 | `rdma/mesh-view.h` | the substrate's read side (`mesh_reached`, `mesh_region`, `mesh_map`, `mesh_nodes_health`, defined in `mesh-dataflow.c` and `mesh-collective.c`), which `mesh-call.h` includes |
 | consumers | everything that calls them: metal-microbench, `xonotic/`, `rdma/workload.py` and `xonwire.def` |
 
-## The toolchain, installed headlessly
+## Toolchains
 
-`infiniband/verbs.h` and `librdma.tbd`, which TN3205's RDMA programs build against,
-ship only in the Command Line Tools. So `mesh-devtools-init` installs CLT on every
-node, not just ones that compile the router.
-
-CLT installs headlessly. The trap is only the *implicit* path — invoking bare `cc`
-with no toolchain opens the GUI installer. The explicit path never does:
-
-```
-sudo touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
-softwareupdate -l          # now lists "Command Line Tools for Xcode <version>"
-sudo softwareupdate -i "Command Line Tools for Xcode <version>" --verbose
-sudo rm /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
-```
-
-The marker file is load-bearing, not folklore: without it `softwareupdate -l` lists
-**zero** Command Line Tools labels; with it, two. `mesh-devtools-init` does this and
-is idempotent — it exits immediately when `verbs.h` is already resolvable.
-
-No image `rdma/Makefile` builds needs the Metal compiler: torch-mesh's kernels are compiled from their source by the
-Metal framework at run time. Which toolchains and macOS each node has, and what broke while setting them up, is in
-`NODE-STANDUPS.md` (gitignored; "Gitignored documents go to peers directly", above).
-
-Nothing else in the stack needs a toolchain either. `uv` is a prebuilt binary linking
-only system frameworks, and `uv python list` offers prebuilt CPython, so Python is
-available on a virgin node with no compiler at all.
+Headless Command Line Tools installation (`infiniband/verbs.h`, `librdma.tbd` via `/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress` + `softwareupdate -i` in `bin/mesh-devtools-init.sh`), Xcode + `MetalToolchain` copy (`xcrun --kill-cache`), native builds, and the user `~/.venv-mesh-uv` + zero-NumPy guard are specified verbatim in [PROVISIONING-MANIFEST.md §Phase 3 & §Phase 6](PROVISIONING-MANIFEST.md#phase-6--user-checkout-xcodemetal-toolchain-native-build--zero-numpy-venv). Per-node historical versions and incidents are recorded in the gitignored `NODE-STANDUPS.md`.
 
 ## Routing
 
