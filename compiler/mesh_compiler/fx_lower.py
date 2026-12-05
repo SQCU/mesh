@@ -673,10 +673,7 @@ def pack_stream_lut_tile_plan_u6(
     if cid_i & CODEC_DESC_MAGIC:
         cdesc = CodecDescriptor.unpack_u32(cid_i)
     else:
-        try:
-            cdesc = CodecDescriptor.from_legacy(cid_i, depth_idx)
-        except Exception:
-            return int(u6), None
+        cdesc = CodecDescriptor.from_legacy(cid_i, depth_idx)
     if cdesc.atom not in (AtomId.STREAM_LUT_I8, AtomId.ZERO):
         return int(u6), None
     b_bits = 0.0 if cdesc.atom == AtomId.ZERO else float(((int(u6) >> 22) & 0x7) or 2)

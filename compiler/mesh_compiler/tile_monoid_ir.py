@@ -2920,9 +2920,10 @@ def _evaluate_candidate_plan(
     stages: int,
     num_subgroups: int,
     q_in_regs: bool,
+    *,
     split_override: int | None = None,
     exec_mode: str = "mma",
-    lowering_isa: LoweringISA | None = None,
+    lowering_isa: LoweringISA,
     codec_profile: tuple[float, int, float, str] | None = None,
 ) -> ParetoTilePlan | None:
     """Reflective ComputeUnitArch resource & multi-stratum roofline evaluator for one candidate way.
@@ -3072,44 +3073,6 @@ def _evaluate_candidate_plan(
     )
     alu_tf = max(0.1, node.alu_f32_tflops)
     cap_tgs = max(1, node.total_cus * active_tgs)
-
-    # Resolve concrete LoweringISA when caller did not specify one explicitly
-    if lowering_isa is None:
-        if is_rescaling_attn:
-            if is_apple:
-                if _is_apple_nax_attn_eligible(prog, node):
-                    lowering_isa = LoweringISA.APPLE_AIR_NAX_ATTN
-                else:
-                    lowering_isa = LoweringISA.APPLE_AIR_SPLIT_REDUCE if split_factor > 1 else LoweringISA.APPLE_AIR_SG8X8
-            else:
-                lowering_isa = LoweringISA.SM120_TC_SPLITKV_FA if split_factor > 1 else LoweringISA.SM120_TC_FA
-        elif is_c2_affine_scan:
-            if is_apple:
-                lowering_isa = LoweringISA.APPLE_AIR_C2_CHUNKED if split_factor > 1 else LoweringISA.APPLE_AIR_SIMT
-            else:
-                lowering_isa = LoweringISA.SM120_C2_CHUNKED if split_factor > 1 else LoweringISA.SM120_SIMT_JIT
-        elif not has_contracts:
-            if is_apple:
-                lowering_isa = LoweringISA.APPLE_AIR_SPLIT_REDUCE if split_factor > 1 else LoweringISA.APPLE_AIR_SIMT
-            else:
-                lowering_isa = LoweringISA.SM120_SIMT_JIT
-        elif exec_mode == "gemv":
-            lowering_isa = LoweringISA.APPLE_AIR_SIMT if is_apple else LoweringISA.SM120_SIMT_JIT
-        elif is_apple:
-            if prog.weight_codec is not None:
-                lowering_isa = LoweringISA.APPLE_AIR_NAX_CODEC
-            elif _is_apple_nax_mixed_stratum_eligible(prog, node):
-                lowering_isa = LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM
-            elif _is_nax_contract_eligible(prog, node) and bm == 32 and bn == 32 and num_subgroups == 4 and prog.k >= 256 and (prog.k % 64) == 0:
-                lowering_isa = LoweringISA.APPLE_AIR_NAX_KS4
-            elif _is_nax_contract_eligible(prog, node) and split_factor == 1:
-                lowering_isa = LoweringISA.APPLE_AIR_NAX_FULLK
-            elif split_factor > 1:
-                lowering_isa = LoweringISA.APPLE_AIR_SPLIT_REDUCE
-            else:
-                lowering_isa = LoweringISA.APPLE_AIR_SG8X8
-        else:
-            lowering_isa = LoweringISA.SM120_TC_JIT_SPLITK if split_factor > 1 else LoweringISA.SM120_TC_JIT_UNSPLIT
 
     apple_nax = lowering_isa in (
         LoweringISA.APPLE_AIR_NAX_FULLK,
@@ -3469,7 +3432,7 @@ def pass_select_pareto_tile_plans(
         bkvs = (32, 64, 128) if is_apple else (32, 64)
         if prog.indirect_domain is not None and prog.indirect_domain.mode == "paged_kv":
             ps = max(1, int(prog.indirect_domain.page_size))
-            aligned_bkvs = tuple(b for b in bkvs if (b % ps) == 0)
+            aligned_bkvs = tuple(b for b in bkvs if (b % ps) == 0 or (ps % b) == 0)
             if aligned_bkvs:
                 bkvs = aligned_bkvs
             elif ps >= 16:
@@ -3503,7 +3466,7 @@ def pass_select_pareto_tile_plans(
             for bkv in bkvs:
                 if bkv > max(64, prog.k):
                     continue
-                for stages in (2, 3):
+                for stages in ((2, 3) if is_apple else (1, 2, 3)):
                     for nsg in (4, 8):
                         for q_reg in (False, True):
                             for sp_k in (1, 2, 4, 8):
@@ -3685,22 +3648,12 @@ def pass_select_pareto_tile_plans(
                         candidates.append(p)
 
     if not candidates:
-        mma = cu.mma_units[0]
-        fb_bm = 64 if (not is_apple and (has_contracts or is_rescaling_attn)) else max(32, mma.tile_m)
-        fb_bn = 64 if (not is_apple and has_contracts) else max(32, mma.tile_n)
-        fb_bk = 64 if (not is_apple and has_contracts and (prog.weight_codec is not None or is_fp8_gemm)) else 32
-        fb_grid = ((2, 4),) if (not is_apple and has_contracts) else ((2, 4), (1, 1))
-        for st_fb, nsg_fb in fb_grid:
-            fallback_p = _evaluate_candidate_plan(
-                prog, node, bm=fb_bm, bn=fb_bn, bk=fb_bk,
-                stages=st_fb, num_subgroups=nsg_fb, q_in_regs=False,
-                split_override=1,
-                exec_mode="mma" if has_contracts else "vector",
-                codec_profile=codec_profile,
-            )
-            if fallback_p is not None:
-                candidates.append(fallback_p)
-                break
+        raise ValueError(
+            f"No feasible typed ParetoTilePlan found for TileMonoidProgram "
+            f"{prog.name!r} (kind={prog.kind!r}, m={prog.m}, n={prog.n}, k={prog.k}) "
+            f"on node {node.sku_id!r} (usable_sram_bytes={cu.usable_sram_bytes}, "
+            f"max_regs_per_thread={cu.max_regs_per_thread})"
+        )
 
     candidates.sort(key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))
     frontier: list[ParetoTilePlan] = []

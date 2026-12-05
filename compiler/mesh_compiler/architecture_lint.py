@@ -2,19 +2,21 @@
 """Architectural Regression Linter for ``mesh_compiler`` and ``rdma/``.
 
 Pure-Python stdlib static & dispatch-closure verifier (zero ``numpy``, zero
-``torch``, zero ``subprocess``) enforcing 14 architectural invariants split
+``torch``, zero ``subprocess``) enforcing 16 architectural invariants split
 into two tiers:
 
 - **Tier 1 (``hard_zero``)**: zero-tolerance architectural invariants
   (no ``numpy`` imports, no raw ``SasserProgram`` cubins outside
   ``sm120_vreg_ir.py``, single FX lifter, no hardcoded SKU/bandwidth magic
-  outside ``hardware_model.py``, no ``/tmp`` paths, C/Python ``MG_OP_*`` ABI
+  outside ``hardware_model.py``, no hardcoded SM-count magic outside
+  ``hardware_model.py``, no ``/tmp`` paths, C/Python ``MG_OP_*`` ABI
   parity, hardware-free core IR modules, closed ``LoweringISA`` dispatch,
-  zero direct emitter bypasses, zero manual ``CodecExpr`` unwrap loops, and
-  no opt-in solver shadow flags).
+  zero direct emitter bypasses, zero manual ``CodecExpr`` unwrap loops,
+  no opt-in solver shadow flags, zero SM120 eager PyTorch compute
+  fallbacks, and no silent broad ``except`` handlers in pure solver and
+  transducer core modules).
 - **Tier 2 (``ratchet``)**: monotonic shrinking per-file ceilings (core-IR
-  backend imports, SM120 eager PyTorch compute fallbacks, and monolith LoC
-  caps).
+  backend imports and monolith LoC caps).
 
 Run standalone from the repository root::
 
@@ -75,6 +77,28 @@ SKU_MAGIC_FLOATS: frozenset[float] = frozenset({1792.0, 546.0})
 SKU_MAGIC_COMPARE_STRINGS: frozenset[str] = frozenset(
     {"rtx_5090", "sm120_rtx5090"}
 )
+
+SM_COUNT_MAGIC_INTS: frozenset[int] = frozenset({170, 340})
+
+SM_COUNT_MAGIC_ALLOWLIST: frozenset[str] = frozenset(
+    {"hardware_model.py", "ir_oracle.py", "architecture_lint.py"}
+)
+
+SOLVER_CORE_NO_SILENT_EXCEPT_MODULES: tuple[str, ...] = (
+    "tile_monoid_ir.py",
+    "graph_lowering_dp.py",
+    "wave_arena_ir.py",
+    "solver_dispatch.py",
+    "metal_solved_exec.py",
+    "tile_graph_ad.py",
+    "bisim_rewrites.py",
+    "fx_lower.py",
+    "codec_algebra.py",
+    "contract_ir.py",
+    "hardware_model.py",
+)
+
+BROAD_EXCEPTION_NAMES: frozenset[str] = frozenset({"Exception", "BaseException"})
 
 TMP_PATH_ALLOWLIST: frozenset[str] = frozenset(
     {"eager_guard.py", "no_numpy_guard.py", "architecture_lint.py"}
@@ -232,7 +256,7 @@ class RuleReport:
 
 @dataclass(frozen=True)
 class ArchitectureLintReport:
-    """Aggregate report across all 14 architectural regression gates."""
+    """Aggregate report across all 16 architectural regression gates."""
 
     ok: bool
     rules: tuple[RuleReport, ...]
@@ -370,6 +394,9 @@ _SKU_MAGIC_PREFILTER_RE: re.Pattern[str] = re.compile(
     r"\bsku_id\s*(?:==|\bin\b)|(?:==|\bin\b)\s*[\w.]*sku_id\b|"
     r"(?:==|!=)\s*[\"'](?:rtx_5090|sm120_rtx5090)[\"']|"
     r"[\"'](?:rtx_5090|sm120_rtx5090)[\"']\s*(?:==|!=))"
+)
+_SM_COUNT_MAGIC_PREFILTER_RE: re.Pattern[str] = re.compile(
+    r"(?<![0-9a-fA-FxX_])(?:170|340)(?![0-9a-fA-F_])"
 )
 _TOP_LEVEL_MG_OP_PREFILTER_RE: re.Pattern[str] = re.compile(
     r"^(?:MG_OP_|SM120_GRAPH_OP_)[A-Z0-9_]*\s*(?::[^=\n]+)?=\s*[+-]?\d+",
@@ -522,7 +549,7 @@ def _evaluate_ratchet(
 
 
 # ============================================================================
-# Tier 1 — Hard-Zero Gates (Rules 1-11)
+# Tier 1 — Hard-Zero Gates (Rules 1-14)
 # ============================================================================
 
 
@@ -764,6 +791,93 @@ def _check_no_sku_magic(modules: Sequence[_ModuleEntry]) -> RuleReport:
         checked=checked,
         violations=tuple(violations),
         detail="0 hardcoded SKU/BW magic checks outside hardware_model.py",
+    )
+
+
+def _extract_decimal_sm_magic_ints(
+    expr: ast.expr,
+    source: str,
+) -> list[tuple[int, int]]:
+    if (
+        isinstance(expr, ast.Constant)
+        and type(expr.value) is int
+        and expr.value in SM_COUNT_MAGIC_INTS
+    ):
+        seg = ast.get_source_segment(source, expr)
+        if seg is not None and seg.replace("_", "") not in {"170", "340"}:
+            return []
+        return [(expr.lineno, expr.value)]
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
+        return _extract_decimal_sm_magic_ints(expr.operand, source)
+    if isinstance(expr, ast.BinOp) and isinstance(
+        expr.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Div)
+    ):
+        return _extract_decimal_sm_magic_ints(
+            expr.left, source
+        ) + _extract_decimal_sm_magic_ints(expr.right, source)
+    return []
+
+
+def _check_no_sm_count_magic(modules: Sequence[_ModuleEntry]) -> RuleReport:
+    rule = "no_sm_count_magic_outside_hardware_model"
+    violations: list[LintViolation] = []
+    checked = 0
+    for mod in modules:
+        if (
+            mod.name in SM_COUNT_MAGIC_ALLOWLIST
+            or mod.name.startswith("test_")
+            or mod.name.endswith("_test.py")
+        ):
+            continue
+        checked += 1
+        src = mod.source
+        if "170" not in src and "340" not in src:
+            continue
+        if _SM_COUNT_MAGIC_PREFILTER_RE.search(src) is None:
+            continue
+        seen: set[tuple[int, int]] = set()
+        file_hits: list[tuple[int, int, str]] = []
+        for node in ast.walk(mod.tree):
+            if isinstance(node, ast.Compare):
+                operands: list[ast.expr] = [node.left, *node.comparators]
+                for idx, op in enumerate(node.ops):
+                    if not isinstance(op, (ast.GtE, ast.LtE, ast.Gt, ast.Lt, ast.Eq)):
+                        continue
+                    for side in (operands[idx], operands[idx + 1]):
+                        for lineno, val in _extract_decimal_sm_magic_ints(side, src):
+                            if (lineno, val) not in seen:
+                                seen.add((lineno, val))
+                                file_hits.append((lineno, val, "numeric comparison"))
+            elif isinstance(node, ast.BinOp) and isinstance(
+                node.op, (ast.FloorDiv, ast.Div)
+            ):
+                for side in (node.left, node.right):
+                    for lineno, val in _extract_decimal_sm_magic_ints(side, src):
+                        if (lineno, val) not in seen:
+                            seen.add((lineno, val))
+                            file_hits.append(
+                                (lineno, val, "division/ceiling expression")
+                            )
+        for lineno, val, ctx in sorted(file_hits):
+            violations.append(
+                LintViolation(
+                    rule=rule,
+                    tier=TIER_HARD_ZERO,
+                    path=mod.rel_path,
+                    lineno=lineno,
+                    message=(
+                        f"hardcoded RTX 5090 SM-count literal {val} in {ctx} "
+                        "outside hardware_model.py"
+                    ),
+                )
+            )
+    return RuleReport(
+        rule=rule,
+        tier=TIER_HARD_ZERO,
+        ok=len(violations) == 0,
+        checked=checked,
+        violations=tuple(violations),
+        detail="0 hardcoded RTX 5090 SM-count literals (170/340) outside hardware_model.py",
     )
 
 
@@ -1393,8 +1507,177 @@ def _check_no_opt_in_solver_flags(
     )
 
 
+def _broad_except_label(exc_type: ast.expr | None) -> str | None:
+    if exc_type is None:
+        return "bare except:"
+    if isinstance(exc_type, ast.Name) and exc_type.id in BROAD_EXCEPTION_NAMES:
+        return f"except {exc_type.id}"
+    if isinstance(exc_type, ast.Attribute) and exc_type.attr in BROAD_EXCEPTION_NAMES:
+        return f"except {exc_type.attr}"
+    if isinstance(exc_type, ast.Tuple):
+        for elt in exc_type.elts:
+            label = _broad_except_label(elt)
+            if label is not None:
+                return label
+    return None
+
+
+def _analyze_stmt_flow(stmt: ast.stmt, loop_depth: int) -> tuple[bool, bool]:
+    """Return ``(can_fallthrough, can_escape_without_raise)`` for ``stmt``."""
+    if isinstance(stmt, ast.Raise):
+        return (False, False)
+    if isinstance(stmt, ast.Return):
+        return (False, True)
+    if isinstance(stmt, (ast.Break, ast.Continue)):
+        return (False, loop_depth == 0)
+    if isinstance(stmt, ast.If):
+        then_ft, then_esc = _analyze_block_flow(stmt.body, loop_depth)
+        else_ft, else_esc = (
+            _analyze_block_flow(stmt.orelse, loop_depth)
+            if stmt.orelse
+            else (True, False)
+        )
+        return (then_ft or else_ft, then_esc or else_esc)
+    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+        _, body_esc = _analyze_block_flow(stmt.body, loop_depth + 1)
+        _, else_esc = _analyze_block_flow(stmt.orelse, loop_depth)
+        return (True, body_esc or else_esc)
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return _analyze_block_flow(stmt.body, loop_depth)
+    if isinstance(stmt, (ast.Try, ast.TryStar)):
+        try_ft, try_esc = _analyze_block_flow(stmt.body, loop_depth)
+        if stmt.orelse:
+            else_ft, else_esc = _analyze_block_flow(stmt.orelse, loop_depth)
+            normal_ft = try_ft and else_ft
+            normal_esc = try_esc or (try_ft and else_esc)
+        else:
+            normal_ft = try_ft
+            normal_esc = try_esc
+        pre_ft = normal_ft
+        pre_esc = normal_esc
+        for handler in stmt.handlers:
+            h_ft, h_esc = _analyze_block_flow(handler.body, loop_depth)
+            pre_ft = pre_ft or h_ft
+            pre_esc = pre_esc or h_esc
+        if stmt.finalbody:
+            fin_ft, fin_esc = _analyze_block_flow(stmt.finalbody, loop_depth)
+            if not fin_ft:
+                return (False, fin_esc)
+            return (pre_ft, pre_esc or fin_esc)
+        return (pre_ft, pre_esc)
+    if isinstance(stmt, ast.Match):
+        has_wildcard = False
+        any_ft = False
+        any_esc = False
+        for case in stmt.cases:
+            if (
+                case.guard is None
+                and isinstance(case.pattern, ast.MatchAs)
+                and case.pattern.pattern is None
+            ):
+                has_wildcard = True
+            c_ft, c_esc = _analyze_block_flow(case.body, loop_depth)
+            any_ft = any_ft or c_ft
+            any_esc = any_esc or c_esc
+        return ((not has_wildcard) or any_ft, any_esc)
+    return (True, False)
+
+
+def _analyze_block_flow(
+    stmts: Sequence[ast.stmt],
+    loop_depth: int,
+) -> tuple[bool, bool]:
+    can_escape = False
+    for stmt in stmts:
+        fallthrough, stmt_escape = _analyze_stmt_flow(stmt, loop_depth)
+        can_escape = can_escape or stmt_escape
+        if not fallthrough:
+            return (False, can_escape)
+    return (True, can_escape)
+
+
+def _handler_always_raises(body: Sequence[ast.stmt]) -> bool:
+    can_fallthrough, can_escape = _analyze_block_flow(body, loop_depth=0)
+    return (not can_fallthrough) and (not can_escape)
+
+
+def _visit_for_silent_excepts(
+    node: ast.AST,
+    enclosing_fn: str | None,
+    hits: list[tuple[int, str]],
+) -> None:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for stmt in node.body:
+            _visit_for_silent_excepts(stmt, node.name, hits)
+        return
+    if isinstance(node, ast.ExceptHandler):
+        broad_label = _broad_except_label(node.type)
+        if (
+            broad_label is not None
+            and enclosing_fn != "__del__"
+            and not _handler_always_raises(node.body)
+        ):
+            hits.append((node.lineno, broad_label))
+        for stmt in node.body:
+            _visit_for_silent_excepts(stmt, enclosing_fn, hits)
+        return
+    for child in ast.iter_child_nodes(node):
+        _visit_for_silent_excepts(child, enclosing_fn, hits)
+
+
+def _check_no_silent_except_in_solvers(
+    modules: Sequence[_ModuleEntry],
+) -> RuleReport:
+    rule = "no_silent_except_in_solvers"
+    violations: list[LintViolation] = []
+    by_name: dict[str, _ModuleEntry] = {m.name: m for m in modules}
+
+    for fname in SOLVER_CORE_NO_SILENT_EXCEPT_MODULES:
+        mod = by_name.get(fname)
+        if mod is None:
+            violations.append(
+                LintViolation(
+                    rule=rule,
+                    tier=TIER_HARD_ZERO,
+                    path=f"compiler/mesh_compiler/{fname}",
+                    lineno=0,
+                    message="expected SOLVER_CORE_NO_SILENT_EXCEPT_MODULES file is missing",
+                )
+            )
+            continue
+        if "except" not in mod.source:
+            continue
+        file_hits: list[tuple[int, str]] = []
+        _visit_for_silent_excepts(mod.tree, None, file_hits)
+        for lineno, label in sorted(file_hits):
+            violations.append(
+                LintViolation(
+                    rule=rule,
+                    tier=TIER_HARD_ZERO,
+                    path=mod.rel_path,
+                    lineno=lineno,
+                    message=(
+                        f"silent broad '{label}' handler in solver/transducer core "
+                        "(catch a specific exception or re-raise on every path)"
+                    ),
+                )
+            )
+
+    return RuleReport(
+        rule=rule,
+        tier=TIER_HARD_ZERO,
+        ok=len(violations) == 0,
+        checked=len(SOLVER_CORE_NO_SILENT_EXCEPT_MODULES),
+        violations=tuple(violations),
+        detail=(
+            "0 silent broad except handlers across "
+            f"{len(SOLVER_CORE_NO_SILENT_EXCEPT_MODULES)} core solver/transducer modules"
+        ),
+    )
+
+
 # ============================================================================
-# Tier 2 — Monotonic Ratchet Gates (Rules 12-14)
+# Tier 2 — Monotonic Ratchet Gates (Rules 15-16)
 # ============================================================================
 
 
@@ -1574,17 +1857,18 @@ def run_architecture_lint(
     strict_ratchets: bool = False,
     check_dispatch_closure: bool = True,
 ) -> ArchitectureLintReport:
-    """Run all 14 architectural regression rules and return a frozen report."""
+    """Run all 16 architectural regression rules and return a frozen report."""
     t0 = time.perf_counter()
     root = (repo_root or default_repo_root()).resolve()
     modules = _load_python_modules(root)
 
     rules: tuple[RuleReport, ...] = (
-        # Tier 1: Hard-Zero Gates (12 rules)
+        # Tier 1: Hard-Zero Gates (14 rules)
         _check_zero_numpy_imports(modules),
         _check_zero_raw_sasser_cubins(modules),
         _check_single_fx_lifter(modules),
         _check_no_sku_magic(modules),
+        _check_no_sm_count_magic(modules),
         _check_no_tmp_paths(modules, root),
         _check_mg_op_abi_parity(modules, root),
         _check_core_ir_no_torch_or_subprocess(modules),
@@ -1596,6 +1880,7 @@ def run_architecture_lint(
         _check_zero_codec_unwrap_loops(modules),
         _check_no_opt_in_solver_flags(modules),
         _check_zero_sm120_eager_fallbacks(modules),
+        _check_no_silent_except_in_solvers(modules),
         # Tier 2: Monotonic Ratchet Gates (2 rules)
         _check_core_ir_backend_imports_ratchet(
             modules,
@@ -1660,6 +1945,7 @@ __all__ = [
     "ArchitectureLintReport",
     "BACKEND_MODULE_EXACT",
     "BACKEND_MODULE_PREFIXES",
+    "BROAD_EXCEPTION_NAMES",
     "CODEC_UNWRAP_ALLOWLIST",
     "CORE_HW_FREE_MODULES",
     "CORE_IR_BACKEND_IMPORTS_BASELINE",
@@ -1681,6 +1967,9 @@ __all__ = [
     "SKU_MAGIC_ALLOWLIST",
     "SKU_MAGIC_COMPARE_STRINGS",
     "SKU_MAGIC_FLOATS",
+    "SM_COUNT_MAGIC_ALLOWLIST",
+    "SM_COUNT_MAGIC_INTS",
+    "SOLVER_CORE_NO_SILENT_EXCEPT_MODULES",
     "TIER_HARD_ZERO",
     "TIER_RATCHET",
     "TMP_PATH_ALLOWLIST",

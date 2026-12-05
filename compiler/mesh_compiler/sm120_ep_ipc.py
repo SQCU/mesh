@@ -2529,10 +2529,16 @@ class MeshIpcP2pEpAll2AllManager(_VllmAll2AllManagerBase):  # type: ignore[misc]
         is_profiling = False
         if self._backend == "cuda":
             try:
-                from vllm.forward_context import get_forward_context
+                from vllm.forward_context import (
+                    get_forward_context,
+                    is_forward_context_available,
+                )
 
-                is_profiling = get_forward_context().attn_metadata is None
-            except Exception:
+                is_profiling = (
+                    is_forward_context_available()
+                    and get_forward_context().attn_metadata is None
+                )
+            except (ImportError, RuntimeError, AttributeError, LookupError):
                 is_profiling = False
         if self._should_compact(
             topk_ids,

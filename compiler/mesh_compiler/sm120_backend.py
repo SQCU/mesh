@@ -397,7 +397,7 @@ def is_sm120_ops_backend_available(device: Any = None) -> bool:
             return False
         load_sm120_ops_lib(auto_compile=True)
         return True
-    except Exception:
+    except (OSError, RuntimeError, ImportError):
         return False
 
 
@@ -587,70 +587,48 @@ def _extract_tile_plan_fields(tp: Any, plan: Any = None) -> tuple[int, int, int,
     )
 
 
+def _splitk_occupancy_scratch(out_f32: int, base: int, max_k: int, max_sk: int, *, is_gemv: bool, node_arch: Any = None) -> int:
+    if node_arch is None:
+        from .hardware_model import RTX_5090_NODE
+        node_arch = RTX_5090_NODE
+    num_cus, scratch_cap = max(1, int(node_arch.total_cus)), int(node_arch.total_l2_bytes) // 3
+    if max_k <= 1 or scratch_cap < out_f32 * 2:
+        return 0
+    sat_ctas, target_ctas = (2 * num_cus, 2 * num_cus) if is_gemv else (num_cus, (num_cus * 3 + 1) // 2)
+    if base >= sat_ctas:
+        return 0
+    eff_sk = min(max_sk, scratch_cap // out_f32, max_k, (target_ctas + base - 1) // base)
+    return _align_up(eff_sk * out_f32) if eff_sk > 1 else 0
+
+
 def _estimate_mixed_nvfp4_splitk_scratch(
-    m: int, n: int, k_bf16: int, k_fp4: int, bm: int, bn: int, sk: int, is_gemv: bool,
+    m: int, n: int, k_bf16: int, k_fp4: int, bm: int, bn: int, sk: int, is_gemv: bool, *, node_arch: Any = None,
 ) -> int:
     if m <= 0 or n <= 0 or (k_bf16 <= 0 and k_fp4 <= 0):
         return 0
     out_f32 = m * n * 4
-    if is_gemv or (m <= 16 and bm <= 16):
-        base = (n + 7) // 8
-        max_k = max(1, (k_fp4 + 1023) // 1024, (k_bf16 + 255) // 256)
-        if base >= 340 or max_k <= 1:
-            return 0
-        eff_sk = min(16, max_k, sk if sk > 1 else (340 + base - 1) // base)
-        return _align_up(eff_sk * out_f32) if eff_sk > 1 else 0
-    max_k = max(1, (k_fp4 + 127) // 128, (k_bf16 + 31) // 32)
+    max_k = max(1, (k_fp4 + 1023) // 1024, (k_bf16 + 255) // 256) if is_gemv else max(1, (k_fp4 + 127) // 128, (k_bf16 + 31) // 32)
     if sk > 1:
-        eff_sk = min(sk, max_k)
+        eff_sk = min(16 if is_gemv else sk, sk, max_k)
         return _align_up(eff_sk * out_f32) if eff_sk > 1 else 0
-    if (k_fp4 + k_bf16) < 512 or max_k <= 1 or (32 << 20) < out_f32 * 2:
-        return 0
-    if bm > 0 and bn > 0:
-        tb_m, tb_n = (128, 128) if (bm >= 128 and bn >= 128) else ((64, 128) if bn >= 128 else (64, 64))
-    else:
-        c128 = ((m + 127) // 128) * ((n + 127) // 128)
-        c64_128 = ((m + 63) // 64) * ((n + 127) // 128)
-        tb_m, tb_n = (128, 128) if (m >= 512 and n >= 512 and c128 >= 170) else ((64, 128) if (n >= 128 and (c64_128 >= 32 or (m >= 64 and n >= 512))) else (64, 64))
-    base = ((m + tb_m - 1) // tb_m) * ((n + tb_n - 1) // tb_n)
-    if base >= 170:
-        return 0
-    eff_sk = min(8, (32 << 20) // out_f32, max_k, (256 + base - 1) // base)
-    return _align_up(eff_sk * out_f32) if eff_sk > 1 else 0
+    tb_m, tb_n = (bm if bm > 0 else 64), (bn if bn > 0 else 64)
+    base = (n + 7) // 8 if is_gemv else ((m + tb_m - 1) // tb_m) * ((n + tb_n - 1) // tb_n)
+    return _splitk_occupancy_scratch(out_f32, base, max_k, 16 if is_gemv else 8, is_gemv=is_gemv, node_arch=node_arch)
 
 
 def _estimate_fp8_splitk_scratch(
-    m: int, n: int, k: int, sym: int, way_hint: int, sk_hint: int, has_hint: bool, is_gemv: bool,
+    m: int, n: int, k: int, sym: int, bm: int, bn: int, bk: int, sk: int, is_gemv: bool, *, node_arch: Any = None,
 ) -> int:
     if sym or m <= 0 or n <= 0 or k <= 0:
         return 0
-    out_f32 = m * n * 4
-    bk_way = 512 if (is_gemv or way_hint == 6) else (128 if (has_hint and way_hint == 3) else 64)
-    if (has_hint or is_gemv) and sk_hint > 1:
-        eff_sk = min(sk_hint, max(1, (k + bk_way - 1) // bk_way))
+    out_f32, eff_bk = m * n * 4, 512 if is_gemv else (bk if bk > 0 else 64)
+    max_k = max(1, (k + eff_bk - 1) // eff_bk)
+    if sk > 1:
+        eff_sk = min(sk, max_k)
         return _align_up(eff_sk * out_f32) if eff_sk > 1 else 0
-    if is_gemv or m <= 16:
-        base = (n + 7) // 8
-        if base >= 340 or k < 1024 or (32 << 20) < out_f32 * 2:
-            return 0
-        eff_sk = min(16, (32 << 20) // out_f32, max(1, (k + 511) // 512), (340 + base - 1) // base)
-        return _align_up(eff_sk * out_f32) if eff_sk > 1 else 0
-    if k < 512 or (32 << 20) < out_f32 * 2:
-        return 0
-    c128 = ((m + 127) // 128) * ((n + 127) // 128)
-    c64_128 = ((m + 63) // 64) * ((n + 127) // 128)
-    c128_64 = ((m + 127) // 128) * ((n + 63) // 64)
-    c64 = ((m + 63) // 64) * ((n + 63) // 64)
-    if has_hint and 0 <= way_hint <= 5:
-        base = (c64, c128_64, c64_128, c128, ((m + 63) // 64) * ((n + 255) // 256), c128)[way_hint]
-    else:
-        if (m >= 512 and n >= 512 and c128 >= 170) or (c64_128 >= 170 and n >= m) or (c128_64 >= 170 and m > n):
-            return 0
-        base = c64_128 if (n >= m and c64_128 >= 32) else (c128_64 if (m > n and c128_64 >= 32) else c64)
-    if base >= 170:
-        return 0
-    eff_sk = min(8, (32 << 20) // out_f32, max(1, (k + bk_way - 1) // bk_way), (256 + base - 1) // base)
-    return _align_up(eff_sk * out_f32) if eff_sk > 1 else 0
+    tb_m, tb_n = (bm if bm > 0 else 64), (bn if bn > 0 else 64)
+    base = (n + 7) // 8 if is_gemv else ((m + tb_m - 1) // tb_m) * ((n + tb_n - 1) // tb_n)
+    return _splitk_occupancy_scratch(out_f32, base, max_k, 16 if is_gemv else 8, is_gemv=is_gemv, node_arch=node_arch)
 
 
 POLAR_EXPRESS_COEFFS_3: tuple[tuple[float, float, float], ...] = (
@@ -2359,16 +2337,17 @@ class CompiledSM120MeshGraph:
                 )
             )
 
+        from .codec_algebra import CodecExpr
+        from .contract_ir import EpilogueSpec
+        from .hardware_model import RTX_5090_NODE
+        from .solver_dispatch import EMITTERS, solve_and_lower
+        from .tile_monoid_ir import LoweringISA, TileMonoidProgram, lift_affine_scan_to_tile_ir, lift_contract_to_tile_ir, type_check_program
+
         def _emit_solver_c0_linear(
             idx: int, nd: Any, *, batch: int, M: int, N: int, K: int, a_nm: str, b_nm: str | None, out_nm: str,
             c_nm: str | None = None, alpha: float = 1.0, beta: float = 0.0, softcap: float = 0.0, act_str: str = "",
             weight_codec: Any = None, out_bf16: bool = True, act_codomain: str = "bf16", sop: Any = None,
         ) -> None:
-            from .contract_ir import EpilogueSpec
-            from .hardware_model import RTX_5090_NODE
-            from .solver_dispatch import EMITTERS, solve_and_lower
-            from .tile_monoid_ir import LoweringISA, lift_contract_to_tile_ir, type_check_program
-
             act_cod = str(act_codomain).strip().lower()
             a_atom = TensorAtom.FP8_E4M3 if act_cod in ("fp8", "fp8_e4m3") else (TensorAtom.INT8_SYM if act_cod in ("i8", "int8") else TensorAtom.BF16)
             out_atom = TensorAtom.BF16 if out_bf16 else TensorAtom.FP32
@@ -2502,10 +2481,6 @@ class CompiledSM120MeshGraph:
                 )
 
         def _emit_solver_c2_affine_scan(idx: int, nd: Any, sop: Any = None) -> None:
-            from .hardware_model import RTX_5090_NODE
-            from .solver_dispatch import EMITTERS, solve_and_lower
-            from .tile_monoid_ir import LoweringISA, TileMonoidProgram, lift_affine_scan_to_tile_ir, type_check_program
-
             attrs_nd = nd.attrs
             sop_tp = sop.tile_program if sop is not None else None
             tp = sop_tp if sop_tp is not None else attrs_nd.get("tile_program")
@@ -2595,7 +2570,6 @@ class CompiledSM120MeshGraph:
                 u=[nb, blk, h_q, h_kv, d, k_ctx, k_base, u7], f=[scale],
             ))
 
-        from .codec_algebra import CodecExpr
         _ACT_ID_TO_STR: dict[int, str] = {0: "", 1: "silu", 2: "gelu", 3: "relu"}
         _SOLVED_PW_KINDS = frozenset({"elementwise", "pointwise", "add", "sub", "mul", "add_scale", "res_scale", "silu", "gelu", "swiglu", "geglu", "relu", "sigmoid", "tanh", "softcap", "scale", "cast", "copy"})
 
@@ -2801,28 +2775,125 @@ class CompiledSM120MeshGraph:
                 descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=1 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0, in_slots=[in_sid], out_slots=[out_sid], u=[ar_rows * ar_cols, SM120_EW_COPY, 0, 0]))
             return True
 
+        def _aot_contract(idx: int, nd: Any, sop: Any = None) -> bool:
+            nonlocal max_scratch
+            attrs = nd.attrs
+            if "contract" not in attrs:
+                return False
+            ec: TensorContract = attrs["contract"]
+            atom = validate_library_compute_atom(ec.compute_atom)
+            ad, bd = ec.a_domain, ec.b_domain
+            flav = ad.mma_flavor(bd) if (ad is not None and bd is not None) else "16@16_bf16"
+            alpha, act_k = float(ec.scale_a) * float(ec.epilogue.scale), _ACT_KIND_MAP.get(str(ec.epilogue.act).strip().lower(), 0)
+            plan = sop.plan if sop is not None else None
+            if flav in ("mixed_strata", "4@4_nvfp4"):
+                if len(nd.inputs) != 6:
+                    raise TypeError(f"Node #{idx} contract({flav}) requires 6 typed inputs, got {len(nd.inputs)}")
+                k_bf16 = sum(int(s.col_extent) for s in ad.strata if s.atom == TensorAtom.BF16)
+                k_fp4 = int(ec.K) - k_bf16
+                bm, bn, _bk, stages, sk, exec_mode = _extract_tile_plan_fields(attrs.get("tile_program") or getattr(ec, "tile_program", None), plan)
+                is_gemv = exec_mode == "gemv"
+                mix_flags = (act_k & 0xF) | (0x80 if is_gemv else 0)
+                max_scratch = max(max_scratch, _estimate_mixed_nvfp4_splitk_scratch(int(ec.M), int(ec.N), k_bf16, k_fp4, bm, bn, sk, is_gemv, node_arch=RTX_5090_NODE))
+                self._needs_fa4 = True
+                descs.append(_make_op_desc(SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4, flags=mix_flags, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(6)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(ec.M), int(ec.N), k_bf16, k_fp4, bm, bn, sk, stages], f=[alpha, float(ec.epilogue.softcap)]))
+            elif flav == "8@8_fp8" or (atom == TensorAtom.FP8_E4M3 and len(nd.inputs) >= 4):
+                lda, ldb, ldo = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m), int(ec.stride_b_n if ec.trans_b else ec.stride_b_k), int(ec.stride_o_m)
+                sym = 1 if (ec.sym_upper_mirror or ec.epilogue.sym_upper_mirror) else 0
+                c_fp8 = nd.inputs[4] if len(nd.inputs) > 4 else None
+                beta = float(ec.scale_b) if c_fp8 is not None else 0.0
+                bm, bn, bk, _st, sk_hint, exec_mode = _extract_tile_plan_fields(attrs.get("tile_program") or getattr(ec, "tile_program", None), plan)
+                is_gemv = (sym == 0) and (exec_mode == "gemv")
+                way_hint = 6 if is_gemv else _FP8_TMA_WAY_MAP.get((bm, bn, bk), 0 if (exec_mode == "mma" and bm > 0 and bn > 0) else 7)
+                has_hint = is_gemv or (0 <= way_hint <= 5)
+                fp8_flags = (sym << 2) | ((act_k & 0xF) << 4) | ((1 << 8) if has_hint else 0) | ((way_hint & 0xF) << 9) | ((1 << 13) if is_gemv else 0)
+                max_scratch = max(max_scratch, _estimate_fp8_splitk_scratch(int(ec.M), int(ec.N), int(ec.K), sym, bm, bn, bk, sk_hint, is_gemv, node_arch=RTX_5090_NODE))
+                descs.append(_make_op_desc(SM120_GRAPH_OP_CONTRACT_FP8, flags=fp8_flags, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(4)] + [_ensure_slot(c_fp8)], out_slots=[_ensure_slot(nd.outputs[0])], u=[1, int(ec.M), int(ec.N), int(ec.K), lda, ldb, sk_hint if (has_hint or is_gemv) else ldo, ldo], f=[alpha, beta, float(ec.epilogue.softcap), 0.0]))
+            else:
+                lda, ldb, ldo = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m), int(ec.stride_b_n if ec.trans_b else ec.stride_b_k), int(ec.stride_o_m)
+                c_nm = ec.accum_src if ec.accum_src else (nd.inputs[2] if len(nd.inputs) > 2 else None)
+                sym = 1 if (ec.sym_upper_mirror or ec.epilogue.sym_upper_mirror) else 0
+                beta = float(ec.scale_b) if c_nm is not None else 0.0
+                if beta == 0.0 and ec.epilogue.accum_out and c_nm is not None:
+                    beta = 1.0
+                wc_expr = attrs.get("weight_codec")
+                has_codec_expr = isinstance(wc_expr, CodecExpr)
+                can_solver_tc = not ec.trans_a and ec.trans_b and sym == 0 and lda == int(ec.K) and ldb == int(ec.K) and ldo == int(ec.N)
+                if can_solver_tc:
+                    _emit_solver_c0_linear(idx, nd, batch=max(1, int(ec.total_batch)), M=int(ec.M), N=int(ec.N), K=int(ec.K), a_nm=nd.inputs[0], b_nm=None if has_codec_expr else nd.inputs[1], out_nm=nd.outputs[0], c_nm=c_nm if not has_codec_expr else None, alpha=alpha, beta=beta, softcap=float(ec.epilogue.softcap), act_str=str(ec.epilogue.act).strip().lower(), weight_codec=wc_expr if has_codec_expr else None, out_bf16=not self._val_is_f32(nd.outputs[0]), act_codomain=str(sop.in_state.exec_codomain).lower() if sop is not None else "bf16", sop=sop)
+                else:
+                    flags = (1 if ec.trans_a else 0) | ((1 if ec.trans_b else 0) << 1) | (sym << 2) | (act_k << 4)
+                    if int(ec.total_batch) > 1:
+                        aoff = len(aux_i64)
+                        bo = int(ec.batch_strides_o[-1]) if ec.batch_strides_o else 0
+                        aux_i64.extend([int(ec.batch_strides_a[-1]) if ec.batch_strides_a else 0, int(ec.batch_strides_b[-1]) if ec.batch_strides_b else 0, bo, bo])
+                        flags |= (1 << 9) | (aoff << 12)
+                    descs.append(_make_op_desc(SM120_GRAPH_OP_CONTRACT, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(c_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(ec.total_batch), int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldo, ldo], f=[alpha, beta, float(ec.epilogue.softcap), 0.0]))
+            return True
+
+        def _aot_linear_grad(idx: int, nd: Any, _sop: Any = None) -> bool:
+            kind, attrs = int(nd.kind), nd.attrs
+            if kind not in (MG_OP_LINEAR_DX, MG_OP_LINEAR_DW):
+                return False
+            if kind == MG_OP_LINEAR_DW and int(nd.mg_dtype) == MG_DTYPE_F32:
+                raise UnsupportedMeshIROpError(f"Node #{idx} MG_OP_LINEAR_DW with FP32 output is not supported by BF16 GEMM schedule")
+            M, N, K = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
+            c_nm = nd.inputs[2] if len(nd.inputs) > 2 else None
+            c_val = vals.get(c_nm) if c_nm is not None else None
+            has_1d_bias = c_val is not None and len(c_val.shape) == 1 and int(c_val.shape[0]) == N
+            ta, tb = (1 if kind == MG_OP_LINEAR_DW else 0), 0
+            act_k, softcap = int(attrs.get("act_kind", 0)), float(attrs.get("softcap", nd.f[0] if nd.f else 0.0))
+            flags = ta | (tb << 1) | (act_k << 4) | ((1 << 8) if has_1d_bias else 0)
+            descs.append(_make_op_desc(SM120_GRAPH_OP_CONTRACT, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(c_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=[1, M, N, K, M if ta else K, N, N, N], f=[1.0, 0.0 if (c_nm is None or has_1d_bias) else 1.0, softcap, 0.0]))
+            return True
+
+        def _aot_rms_norm(_idx: int, nd: Any, _sop: Any = None) -> bool:
+            kind, attrs = int(nd.kind), nd.attrs
+            if kind not in (MG_OP_RMS_NORM, MG_OP_CROSSING_SUM_NORM):
+                return False
+            if kind == MG_OP_CROSSING_SUM_NORM:
+                rows, dim = int(nd.u[1]), int(nd.u[2])
+                x_nm, res_nm, w1_nm = (nd.inputs[k] if k < len(nd.inputs) else None for k in (0, 1, 2))
+                scal_nm, w2_nm = None, (nd.inputs[3] if len(nd.inputs) > 3 else None)
+            else:
+                rows, dim = int(nd.u[0]), int(nd.u[1])
+                x_nm, res_nm, w1_nm, scal_nm, w2_nm = (nd.inputs[k] if k < len(nd.inputs) else None for k in range(5))
+            eps = float(nd.f[0]) if nd.f and float(nd.f[0]) > 0.0 else 1e-6
+            flags = (1 if attrs.get("gemma_offset", False) else 0) | (2 if attrs.get("pre_add_residual", False) else 0) | (4 if self._val_is_f32(w1_nm) else 0) | (8 if self._val_is_f32(w2_nm) else 0) | (16 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0) | (32 if self._val_is_f32(scal_nm) else 0)
+            in_s0, out_s0 = _ensure_slot(x_nm), _ensure_slot(nd.outputs[0])
+            descs.append(_make_op_desc(SM120_GRAPH_OP_CROSSING_SUM_NORM if kind == MG_OP_CROSSING_SUM_NORM else SM120_GRAPH_OP_RMS_NORM, flags=flags, in_slots=[in_s0, _ensure_slot(res_nm), _ensure_slot(w1_nm), _ensure_slot(scal_nm), _ensure_slot(w2_nm)], out_slots=[out_s0, _ensure_slot(nd.outputs[1]) if len(nd.outputs) > 1 else -1], u=[rows, dim], f=[eps]))
+            if kind == MG_OP_CROSSING_SUM_NORM and self.world_size > 1:
+                collective_bindings.append(self._elaborate_collective_binding(op_index=len(descs) - 1, kind="crossing_sum_norm", rows=rows, cols=dim, k_dim=dim, slot_in=in_s0, slot_out=out_s0, attrs=attrs))
+            return True
+
+        def _aot_elementwise(idx: int, nd: Any, _sop: Any = None) -> bool:
+            if int(nd.kind) != MG_OP_ELEMENTWISE:
+                return False
+            attrs = nd.attrs
+            numel, sub, u2, u3 = int(nd.u[0]), int(nd.u[1]), int(nd.u[2]), int(nd.u[3])
+            if sub < 0 or sub > SM120_EW_CAST_F32_BF16:
+                raise UnsupportedMeshIROpError(f"Node #{idx} unsupported elementwise sub_op={sub}")
+            b_nm = nd.inputs[1] if len(nd.inputs) > 1 else None
+            tile_slice, tile_pad = bool(attrs.get("tile_slice_op", False)), bool(attrs.get("tile_pad_op", False))
+            if not tile_slice and not tile_pad and b_nm is not None and b_nm in vals and u2 == 0:
+                if (b_numel := math.prod(int(d) for d in vals[b_nm].shape)) != numel:
+                    u2 = b_numel
+            flags = (1 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0) | (2 if self._val_is_f32(b_nm) else 0) | (4 if tile_slice else 0) | (8 if tile_pad else 0)
+            descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(b_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=[numel, sub, u2, u3], f=list(nd.f[:4])))
+            return True
+
         _AOT_OP_HANDLERS: dict[str, Callable[[int, Any, Any], bool]] = {
-            "bias_add": _aot_bias_add,
-            "pack_domain": _aot_pack_domain,
-            "attention": _aot_attention,
-            "gate_up_act": _aot_gate_up_act,
-            "head_norm_rope": _aot_head_norm_rope,
-            "embedding": _aot_embedding,
-            "gather_rows": _aot_gather_rows,
-            "concat": _aot_concat,
-            "transpose": _aot_transpose,
-            "zero_f32": _aot_zero_f32,
-            "draft_gather_gqa_fwd": _aot_draft_gather_gqa,
-            "lm_head_topk_ce_bwd": _aot_lm_head_topk_ce_bwd,
-            "opt_adamw": _aot_opt_adamw,
-            "opt_muon_ns": _aot_opt_muon_ns,
-            "transfer": _aot_transfer,
+            "bias_add": _aot_bias_add, "pack_domain": _aot_pack_domain, "attention": _aot_attention,
+            "gate_up_act": _aot_gate_up_act, "head_norm_rope": _aot_head_norm_rope, "embedding": _aot_embedding,
+            "gather_rows": _aot_gather_rows, "concat": _aot_concat, "transpose": _aot_transpose,
+            "zero_f32": _aot_zero_f32, "draft_gather_gqa_fwd": _aot_draft_gather_gqa,
+            "lm_head_topk_ce_bwd": _aot_lm_head_topk_ce_bwd, "opt_adamw": _aot_opt_adamw,
+            "opt_muon_ns": _aot_opt_muon_ns, "transfer": _aot_transfer, "allreduce": _aot_transfer,
+            "contract_aot": _aot_contract, "contract": _aot_contract, "linear_dx": _aot_linear_grad,
+            "linear_dw": _aot_linear_grad, "crossing_sum_norm": _aot_rms_norm, "elementwise_nonlin": _aot_elementwise,
         }
 
-        def _try_emit_solved_op(idx: int, sop: Any) -> bool:
-            from .hardware_model import RTX_5090_NODE
-            from .solver_dispatch import EMITTERS, solve_and_lower
-            from .tile_monoid_ir import type_check_program
+        def _emit_solved_op(idx: int, sop: Any) -> None:
             okind, orig_nd, tp, op_attrs = str(sop.op_kind), sop.orig_ir_node, sop.tile_program, dict(sop.attrs)
 
             def _emit_tp(prog: Any) -> Any:
@@ -2839,189 +2910,91 @@ class CompiledSM120MeshGraph:
                 art = _emit_tp(tp)
                 solver_artifacts.append(art)
                 _emit_named_cu_func(art.cuda_sources[0], grid=(rows, max(1, ((cols + 63) // 64 + 3) // 4), 1), in_slot_by_name={"X": _ensure_slot(sop.in_edges[0])}, out_slot_by_name={"O": _ensure_slot(sop.out_edges[0])}, scalar_by_name={"rows": rows, "cols": cols}, shape_dims={"rows": rows, "cols": cols})
-                return True
+                return
             if okind == "rms_norm":
-                if orig_nd is not None and len(orig_nd.inputs) >= 2 and orig_nd.inputs[1] is not None and not solved.edges[orig_nd.inputs[1]].is_weight:
-                    return False
-                if len(sop.in_edges) > 1 and self._val_is_f32(sop.in_edges[1]) and not self._val_is_f32(sop.in_edges[0]):
-                    return False
-                if tp is None:
-                    raise ValueError(f"SolvedTileOp #{idx} ({sop.op_id}) rms_norm requires pre-lifted tile_program")
-                if tp.kind != "rms_norm":
-                    return False
-                rows, dim = int(tp.m), int(tp.n)
-                art = _emit_tp(tp)
-                solver_artifacts.append(art)
-                in_m = {"X": _ensure_slot(sop.in_edges[0]), **({"W": _ensure_slot(sop.in_edges[1])} if len(sop.in_edges) > 1 else {})}
-                _emit_named_cu_func(art.cuda_sources[0], grid=(rows, 1, 1), in_slot_by_name=in_m, out_slot_by_name={"O": _ensure_slot(sop.out_edges[0])}, scalar_by_name={"rows": rows, "dim": dim}, shape_dims={"rows": rows, "dim": dim})
-                return True
-            if (okind in _SOLVED_PW_KINDS or (okind == "gate_up_act" and tp is not None and tp.kind == "pointwise")) and not sop.fused_epilogue_ops:
-                if orig_nd is not None and (
-                    any(k in orig_nd.attrs for k in ("bias_add", "tile_slice_op", "tile_pad_op"))
-                    or (len(sop.in_edges) > 1 and solved.edges[sop.in_edges[1]].num_elems != solved.edges[sop.out_edges[0]].num_elems)
-                    or (len(sop.in_edges) > 1 and self._val_is_f32(sop.in_edges[0]) != self._val_is_f32(sop.in_edges[1]))
-                ):
-                    return False
-                if tp is None or tp.kind != "pointwise" or str(dict(tp.metadata).get("op_kind", "")).strip().lower() not in _SOLVED_PW_KINDS:
-                    return False
-                numel = max(1, int(solved.edges[sop.out_edges[0]].num_elems))
-                art = _emit_tp(tp)
-                solver_artifacts.append(art)
-                s1 = art.cuda_sources[0]
-                bx = max(1, int(s1.default_block[0]))
-                in_m = {"A": _ensure_slot(sop.in_edges[0]), **({"B": _ensure_slot(sop.in_edges[1])} if "B" in s1.param_names and len(sop.in_edges) > 1 else {})}
-                _emit_named_cu_func(s1, grid=((numel + bx - 1) // bx, 1, 1), in_slot_by_name=in_m, out_slot_by_name={"O": _ensure_slot(sop.out_edges[0])}, scalar_by_name={"numel": numel}, shape_dims={"numel": numel})
-                return True
-            if okind == "rope" and not sop.fused_epilogue_ops and len(sop.in_edges) >= 3:
-                if tp is None or tp.kind != "rope":
-                    return False
-                r_tot, hd = int(tp.m), int(tp.n)
-                art = _emit_tp(tp)
-                solver_artifacts.append(art)
-                _emit_named_cu_func(art.cuda_sources[0], grid=(r_tot, 1, 1), in_slot_by_name={"X": _ensure_slot(sop.in_edges[0]), "cos": _ensure_slot(sop.in_edges[1]), "sin": _ensure_slot(sop.in_edges[2])}, out_slot_by_name={"O": _ensure_slot(sop.out_edges[0])}, scalar_by_name={"rows": r_tot, "head_dim": hd}, shape_dims={"rows": r_tot, "head_dim": hd})
-                return True
+                can_solver_rms = (
+                    not (orig_nd is not None and len(orig_nd.inputs) >= 2 and orig_nd.inputs[1] is not None and not solved.edges[orig_nd.inputs[1]].is_weight)
+                    and not (len(sop.in_edges) > 1 and self._val_is_f32(sop.in_edges[1]) and not self._val_is_f32(sop.in_edges[0]))
+                )
+                if can_solver_rms:
+                    if tp is None:
+                        raise ValueError(f"SolvedTileOp #{idx} ({sop.op_id}) rms_norm requires pre-lifted tile_program")
+                    if tp.kind == "rms_norm":
+                        rows, dim, art = int(tp.m), int(tp.n), _emit_tp(tp)
+                        solver_artifacts.append(art)
+                        in_m = {"X": _ensure_slot(sop.in_edges[0]), **({"W": _ensure_slot(sop.in_edges[1])} if len(sop.in_edges) > 1 else {})}
+                        _emit_named_cu_func(art.cuda_sources[0], grid=(rows, 1, 1), in_slot_by_name=in_m, out_slot_by_name={"O": _ensure_slot(sop.out_edges[0])}, scalar_by_name={"rows": rows, "dim": dim}, shape_dims={"rows": rows, "dim": dim})
+                        return
+                if orig_nd is not None and _aot_rms_norm(idx, orig_nd, sop):
+                    return
+            if okind in _SOLVED_PW_KINDS or (okind == "gate_up_act" and tp is not None and tp.kind == "pointwise"):
+                can_solver_pw = (
+                    not sop.fused_epilogue_ops and tp is not None and tp.kind == "pointwise"
+                    and str(dict(tp.metadata).get("op_kind", "")).strip().lower() in _SOLVED_PW_KINDS
+                    and not (orig_nd is not None and (any(k in orig_nd.attrs for k in ("bias_add", "tile_slice_op", "tile_pad_op")) or (len(sop.in_edges) > 1 and solved.edges[sop.in_edges[1]].num_elems != solved.edges[sop.out_edges[0]].num_elems) or (len(sop.in_edges) > 1 and self._val_is_f32(sop.in_edges[0]) != self._val_is_f32(sop.in_edges[1]))))
+                )
+                if can_solver_pw:
+                    numel, art = max(1, int(solved.edges[sop.out_edges[0]].num_elems)), _emit_tp(tp)
+                    solver_artifacts.append(art)
+                    s1 = art.cuda_sources[0]
+                    bx = max(1, int(s1.default_block[0]))
+                    in_m = {"A": _ensure_slot(sop.in_edges[0]), **({"B": _ensure_slot(sop.in_edges[1])} if "B" in s1.param_names and len(sop.in_edges) > 1 else {})}
+                    _emit_named_cu_func(s1, grid=((numel + bx - 1) // bx, 1, 1), in_slot_by_name=in_m, out_slot_by_name={"O": _ensure_slot(sop.out_edges[0])}, scalar_by_name={"numel": numel}, shape_dims={"numel": numel})
+                    return
+                if okind != "gate_up_act" and orig_nd is not None and (("bias_add" in orig_nd.attrs and _aot_bias_add(idx, orig_nd, sop)) or _aot_elementwise(idx, orig_nd, sop)):
+                    return
+            if okind == "rope":
+                if not sop.fused_epilogue_ops and len(sop.in_edges) >= 3 and tp is not None and tp.kind == "rope":
+                    r_tot, hd, art = int(tp.m), int(tp.n), _emit_tp(tp)
+                    solver_artifacts.append(art)
+                    _emit_named_cu_func(art.cuda_sources[0], grid=(r_tot, 1, 1), in_slot_by_name={"X": _ensure_slot(sop.in_edges[0]), "cos": _ensure_slot(sop.in_edges[1]), "sin": _ensure_slot(sop.in_edges[2])}, out_slot_by_name={"O": _ensure_slot(sop.out_edges[0])}, scalar_by_name={"rows": r_tot, "head_dim": hd}, shape_dims={"rows": r_tot, "head_dim": hd})
+                    return
+                if orig_nd is not None and int(orig_nd.kind) == MG_OP_HEAD_NORM_ROPE and _aot_head_norm_rope(idx, orig_nd, sop):
+                    return
             if okind in ("linear", "wcodec_linear", "gemm"):
                 wc, ec_s = op_attrs.get("weight_codec"), op_attrs.get("contract")
-                if orig_nd is not None and int(orig_nd.kind) == MG_OP_LINEAR_PUBLISH and self.world_size > 1:
-                    return False
                 if ec_s is not None:
                     ad_s, bd_s = ec_s.a_domain, ec_s.b_domain
                     flav_s = ad_s.mma_flavor(bd_s) if (ad_s is not None and bd_s is not None) else "16@16_bf16"
-                    if flav_s in ("mixed_strata", "4@4_nvfp4", "8@8_fp8") or (ec_s.compute_atom == TensorAtom.FP8_E4M3 and len(sop.in_edges) >= 4):
-                        return False
-                    lda_s = int(ec_s.stride_a_k if ec_s.trans_a else ec_s.stride_a_m)
-                    ldb_s = int(ec_s.stride_b_n if ec_s.trans_b else ec_s.stride_b_k)
-                    if ec_s.trans_a or not ec_s.trans_b or ec_s.sym_upper_mirror or ec_s.epilogue.sym_upper_mirror or lda_s != int(ec_s.K) or ldb_s != int(ec_s.K) or int(ec_s.stride_o_m) != int(ec_s.N):
-                        return False
-                has_wc, ae, oe = isinstance(wc, CodecExpr), solved.edges[sop.in_edges[0]], solved.edges[sop.out_edges[0]]
+                    lda_s, ldb_s = int(ec_s.stride_a_k if ec_s.trans_a else ec_s.stride_a_m), int(ec_s.stride_b_n if ec_s.trans_b else ec_s.stride_b_k)
+                    if flav_s in ("mixed_strata", "4@4_nvfp4", "8@8_fp8") or (ec_s.compute_atom == TensorAtom.FP8_E4M3 and len(sop.in_edges) >= 4) or ec_s.trans_a or not ec_s.trans_b or ec_s.sym_upper_mirror or ec_s.epilogue.sym_upper_mirror or lda_s != int(ec_s.K) or ldb_s != int(ec_s.K) or int(ec_s.stride_o_m) != int(ec_s.N):
+                        if orig_nd is not None and _aot_contract(idx, orig_nd, sop):
+                            return
+                        raise UnsupportedMeshIROpError(f"SolvedTileOp #{idx} ({sop.op_id}, {okind}) AOT contract has no IRNode")
+                has_wc = isinstance(wc, CodecExpr)
+                if orig_nd is not None and int(orig_nd.kind) == MG_OP_WCODEC_LINEAR and not has_wc:
+                    raise UnsupportedMeshIROpError(f"Node #{idx} MG_OP_WCODEC_LINEAR requires a CodecExpr in attrs['weight_codec']")
+                ae, oe = solved.edges[sop.in_edges[0]], solved.edges[sop.out_edges[0]]
                 B_l = max(1, int(ec_s.total_batch) if ec_s is not None else (int(tp.batch) if tp is not None else 1))
                 M_l = int(ec_s.M) if ec_s is not None else (int(tp.m) if tp is not None else (math.prod(ae.shape[:-1]) if len(ae.shape) >= 2 else 1))
                 N_l = int(ec_s.N) if ec_s is not None else (int(tp.n) if tp is not None else (oe.shape[-1] if oe.shape else 1))
                 K_l = int(ec_s.K) if ec_s is not None else (int(tp.k) if tp is not None else (ae.shape[-1] if ae.shape else 1))
-                c_nm = sop.in_edges[2] if (not has_wc and len(sop.in_edges) > 2) else None
+                c_nm = (ec_s.accum_src if (ec_s is not None and ec_s.accum_src) else (sop.in_edges[2] if len(sop.in_edges) > 2 else None)) if not has_wc else None
+                c_val = vals.get(c_nm) if c_nm is not None else None
+                has_1d_bias = c_val is not None and len(c_val.shape) == 1 and int(c_val.shape[0]) == N_l
+                beta_l = float(ec_s.scale_b) if (ec_s is not None and c_nm is not None) else (0.0 if (c_nm is None or has_1d_bias) else 1.0)
+                if ec_s is not None and beta_l == 0.0 and ec_s.epilogue.accum_out and c_nm is not None:
+                    beta_l = 1.0
                 act_s = str(ec_s.epilogue.act).strip().lower() if ec_s is not None else _ACT_ID_TO_STR.get(int(op_attrs.get("act_kind", 0)), "")
                 cap_l = float(ec_s.epilogue.softcap) if ec_s is not None else float(op_attrs.get("softcap", orig_nd.f[0] if (orig_nd is not None and orig_nd.f) else 0.0))
                 nd_p = orig_nd if orig_nd is not None else type("_ND", (), {"attrs": op_attrs, "inputs": list(sop.in_edges), "outputs": list(sop.out_edges)})()
-                _emit_solver_c0_linear(idx, nd_p, batch=B_l, M=M_l, N=N_l, K=K_l, a_nm=sop.in_edges[0], b_nm=None if has_wc else sop.in_edges[1], out_nm=sop.out_edges[0], c_nm=c_nm, alpha=float(ec_s.scale_a * ec_s.epilogue.scale) if ec_s is not None else 1.0, beta=float(ec_s.scale_b) if (ec_s is not None and c_nm is not None) else (1.0 if c_nm is not None else 0.0), softcap=cap_l, act_str=act_s, weight_codec=wc if has_wc else None, out_bf16=(str(sop.out_state.exec_codomain).lower() not in ("f32", "fp32")), act_codomain=str(sop.in_state.exec_codomain).lower(), sop=sop)
-                return True
+                _emit_solver_c0_linear(idx, nd_p, batch=B_l, M=M_l, N=N_l, K=K_l, a_nm=sop.in_edges[0], b_nm=None if has_wc else sop.in_edges[1], out_nm=sop.out_edges[0], c_nm=c_nm, alpha=float(ec_s.scale_a * ec_s.epilogue.scale) if ec_s is not None else 1.0, beta=beta_l, softcap=cap_l, act_str=act_s, weight_codec=wc if has_wc else None, out_bf16=(str(sop.out_state.exec_codomain).lower() not in ("f32", "fp32")), act_codomain=str(sop.in_state.exec_codomain).lower(), sop=sop)
+                if orig_nd is not None and int(orig_nd.kind) == MG_OP_LINEAR_PUBLISH and self.world_size > 1:
+                    out_sid = _ensure_slot(sop.out_edges[0])
+                    collective_bindings.append(self._elaborate_collective_binding(op_index=len(descs) - 1, kind="linear_publish", rows=M_l, cols=N_l, k_dim=K_l, slot_in=out_sid, slot_out=out_sid, attrs=orig_nd.attrs))
+                return
             if okind in ("affine_scan", "c2_affine_scan", "c2_scalar", "c2_diag") or "affine_scan" in op_attrs or getattr(getattr(getattr(tp, "fold", None), "monoid", None), "combine_kind", None) == "affine_scan":
                 nd_p = orig_nd if orig_nd is not None else type("_ND", (), {"attrs": {**op_attrs, **({"tile_program": tp} if tp is not None else {})}, "inputs": list(sop.in_edges), "outputs": list(sop.out_edges), "u": []})()
                 _emit_solver_c2_affine_scan(idx, nd_p, sop=sop)
-                return True
-            if orig_nd is not None and (aot_fn := _AOT_OP_HANDLERS.get(okind)) is not None:
-                return bool(aot_fn(idx, orig_nd, sop))
-            return False
+                return
+            if orig_nd is not None and (aot_fn := _AOT_OP_HANDLERS.get(okind)) is not None and aot_fn(idx, orig_nd, sop):
+                return
+            if orig_nd is None:
+                raise UnsupportedMeshIROpError(f"SolvedTileOp #{idx} ({sop.op_id}, {okind}) has no handler or IRNode")
+            raise UnsupportedMeshIROpError(f"Cannot lower SolvedTileOp #{idx} ({sop.op_id}, op_kind={okind!r}, kind={orig_nd.kind}, attrs={sorted(orig_nd.attrs.keys())}) to native SM120 Sm120OpDesc: zero fallbacks allowed.")
 
         for idx, item in enumerate(solved.ops):
-            if _try_emit_solved_op(idx, item):
-                continue
-            if item.orig_ir_node is None:
-                raise UnsupportedMeshIROpError(f"SolvedTileOp #{idx} ({item.op_id}, {item.op_kind}) has no fallback IRNode")
-            nd = item.orig_ir_node
-            attrs, kind = nd.attrs, int(nd.kind)
-            wc_expr = attrs.get("weight_codec")
-            has_codec_expr = isinstance(wc_expr, CodecExpr)
-
-            if "contract" in attrs:
-                ec: TensorContract = attrs["contract"]
-                atom = validate_library_compute_atom(ec.compute_atom)
-                ad, bd = ec.a_domain, ec.b_domain
-                flav = ad.mma_flavor(bd) if (ad is not None and bd is not None) else "16@16_bf16"
-                alpha, act_k = float(ec.scale_a) * float(ec.epilogue.scale), _ACT_KIND_MAP.get(str(ec.epilogue.act).strip().lower(), 0)
-                if flav in ("mixed_strata", "4@4_nvfp4"):
-                    if len(nd.inputs) != 6:
-                        raise TypeError(f"Node #{idx} contract({flav}) requires 6 typed inputs, got {len(nd.inputs)}")
-                    k_bf16 = sum(int(s.col_extent) for s in ad.strata if s.atom == TensorAtom.BF16)
-                    k_fp4 = int(ec.K) - k_bf16
-                    bm, bn, _bk, stages, sk, exec_mode = _extract_tile_plan_fields(attrs.get("tile_program") or getattr(ec, "tile_program", None), item.plan)
-                    is_gemv = exec_mode == "gemv"
-                    mix_flags = (act_k & 0xF) | (0x80 if is_gemv else 0)
-                    max_scratch = max(max_scratch, _estimate_mixed_nvfp4_splitk_scratch(int(ec.M), int(ec.N), k_bf16, k_fp4, bm, bn, sk, is_gemv))
-                    self._needs_fa4 = True
-                    descs.append(_make_op_desc(SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4, flags=mix_flags, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(6)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(ec.M), int(ec.N), k_bf16, k_fp4, bm, bn, sk, stages], f=[alpha, float(ec.epilogue.softcap)]))
-                elif flav == "8@8_fp8" or (atom == TensorAtom.FP8_E4M3 and len(nd.inputs) >= 4):
-                    lda, ldb, ldo = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m), int(ec.stride_b_n if ec.trans_b else ec.stride_b_k), int(ec.stride_o_m)
-                    sym = 1 if (ec.sym_upper_mirror or ec.epilogue.sym_upper_mirror) else 0
-                    c_fp8 = nd.inputs[4] if len(nd.inputs) > 4 else None
-                    beta = float(ec.scale_b) if c_fp8 is not None else 0.0
-                    bm, bn, bk, _st, sk_hint, exec_mode = _extract_tile_plan_fields(attrs.get("tile_program") or getattr(ec, "tile_program", None), item.plan)
-                    is_gemv = (sym == 0) and (exec_mode == "gemv")
-                    way_hint = 6 if is_gemv else _FP8_TMA_WAY_MAP.get((bm, bn, bk), 0 if (exec_mode == "mma" and bm > 0 and bn > 0) else 7)
-                    has_hint = is_gemv or (0 <= way_hint <= 5)
-                    fp8_flags = (sym << 2) | ((act_k & 0xF) << 4) | ((1 << 8) if has_hint else 0) | ((way_hint & 0xF) << 9) | ((1 << 13) if is_gemv else 0)
-                    max_scratch = max(max_scratch, _estimate_fp8_splitk_scratch(int(ec.M), int(ec.N), int(ec.K), sym, way_hint, sk_hint, has_hint, is_gemv))
-                    descs.append(_make_op_desc(SM120_GRAPH_OP_CONTRACT_FP8, flags=fp8_flags, in_slots=[_ensure_slot(nd.inputs[k]) for k in range(4)] + [_ensure_slot(c_fp8)], out_slots=[_ensure_slot(nd.outputs[0])], u=[1, int(ec.M), int(ec.N), int(ec.K), lda, ldb, sk_hint if (has_hint or is_gemv) else ldo, ldo], f=[alpha, beta, float(ec.epilogue.softcap), 0.0]))
-                else:
-                    lda, ldb, ldo = int(ec.stride_a_k if ec.trans_a else ec.stride_a_m), int(ec.stride_b_n if ec.trans_b else ec.stride_b_k), int(ec.stride_o_m)
-                    c_nm = ec.accum_src if ec.accum_src else (nd.inputs[2] if len(nd.inputs) > 2 else None)
-                    sym = 1 if (ec.sym_upper_mirror or ec.epilogue.sym_upper_mirror) else 0
-                    beta = float(ec.scale_b) if c_nm is not None else 0.0
-                    if beta == 0.0 and ec.epilogue.accum_out and c_nm is not None:
-                        beta = 1.0
-                    can_solver_tc = not ec.trans_a and ec.trans_b and sym == 0 and lda == int(ec.K) and ldb == int(ec.K) and ldo == int(ec.N)
-                    if can_solver_tc:
-                        _emit_solver_c0_linear(idx, nd, batch=max(1, int(ec.total_batch)), M=int(ec.M), N=int(ec.N), K=int(ec.K), a_nm=nd.inputs[0], b_nm=None if has_codec_expr else nd.inputs[1], out_nm=nd.outputs[0], c_nm=c_nm if not has_codec_expr else None, alpha=alpha, beta=beta, softcap=float(ec.epilogue.softcap), act_str=str(ec.epilogue.act).strip().lower(), weight_codec=wc_expr if has_codec_expr else None, out_bf16=not self._val_is_f32(nd.outputs[0]), act_codomain=str(item.in_state.exec_codomain).lower(), sop=item)
-                    else:
-                        flags = (1 if ec.trans_a else 0) | ((1 if ec.trans_b else 0) << 1) | (sym << 2) | (act_k << 4)
-                        if int(ec.total_batch) > 1:
-                            aoff = len(aux_i64)
-                            bo = int(ec.batch_strides_o[-1]) if ec.batch_strides_o else 0
-                            aux_i64.extend([int(ec.batch_strides_a[-1]) if ec.batch_strides_a else 0, int(ec.batch_strides_b[-1]) if ec.batch_strides_b else 0, bo, bo])
-                            flags |= (1 << 9) | (aoff << 12)
-                        descs.append(_make_op_desc(SM120_GRAPH_OP_CONTRACT, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(c_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=[int(ec.total_batch), int(ec.M), int(ec.N), int(ec.K), lda, ldb, ldo, ldo], f=[alpha, beta, float(ec.epilogue.softcap), 0.0]))
-
-            elif kind in (MG_OP_LINEAR, MG_OP_LINEAR_DX, MG_OP_LINEAR_DW, MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR):
-                if kind == MG_OP_LINEAR_DW and int(nd.mg_dtype) == MG_DTYPE_F32:
-                    raise UnsupportedMeshIROpError(f"Node #{idx} MG_OP_LINEAR_DW with FP32 output is not supported by BF16 GEMM schedule")
-                M, N, K = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
-                c_nm = nd.inputs[2] if (not has_codec_expr and len(nd.inputs) > 2) else None
-                c_val = vals.get(c_nm) if c_nm is not None else None
-                has_1d_bias = c_val is not None and len(c_val.shape) == 1 and int(c_val.shape[0]) == N
-                ta, tb = (1 if kind == MG_OP_LINEAR_DW else 0), (0 if kind in (MG_OP_LINEAR_DX, MG_OP_LINEAR_DW) else 1)
-                act_k, softcap = int(attrs.get("act_kind", 0)), float(attrs.get("softcap", nd.f[0] if nd.f else 0.0))
-                out_sid = _ensure_slot(nd.outputs[0])
-                if has_codec_expr or (kind in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH) and ta == 0 and tb == 1):
-                    _emit_solver_c0_linear(idx, nd, batch=1, M=M, N=N, K=K, a_nm=nd.inputs[0], b_nm=None if has_codec_expr else nd.inputs[1], out_nm=nd.outputs[0], c_nm=c_nm, alpha=1.0, beta=0.0 if (c_nm is None or has_1d_bias) else 1.0, softcap=softcap, act_str=_ACT_ID_TO_STR.get(act_k, ""), weight_codec=wc_expr if has_codec_expr else None, out_bf16=not self._val_is_f32(nd.outputs[0]), act_codomain=str(item.in_state.exec_codomain).lower(), sop=item)
-                elif kind == MG_OP_WCODEC_LINEAR:
-                    raise UnsupportedMeshIROpError(f"Node #{idx} MG_OP_WCODEC_LINEAR requires a CodecExpr in attrs['weight_codec']")
-                else:
-                    flags = ta | (tb << 1) | (act_k << 4) | ((1 << 8) if has_1d_bias else 0)
-                    descs.append(_make_op_desc(SM120_GRAPH_OP_LINEAR if kind in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH) else SM120_GRAPH_OP_CONTRACT, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(c_nm)], out_slots=[out_sid], u=[1, M, N, K, M if ta else K, K if tb else N, N, N], f=[1.0, 0.0 if (c_nm is None or has_1d_bias) else 1.0, softcap, 0.0]))
-                if kind == MG_OP_LINEAR_PUBLISH and self.world_size > 1:
-                    collective_bindings.append(self._elaborate_collective_binding(op_index=len(descs) - 1, kind="linear_publish", rows=M, cols=N, k_dim=K, slot_in=out_sid, slot_out=out_sid, attrs=attrs))
-
-            elif kind in (MG_OP_RMS_NORM, MG_OP_CROSSING_SUM_NORM):
-                if kind == MG_OP_CROSSING_SUM_NORM:
-                    rows, dim = int(nd.u[1]), int(nd.u[2])
-                    x_nm, res_nm, w1_nm = (nd.inputs[k] if k < len(nd.inputs) else None for k in (0, 1, 2))
-                    scal_nm, w2_nm = None, (nd.inputs[3] if len(nd.inputs) > 3 else None)
-                else:
-                    rows, dim = int(nd.u[0]), int(nd.u[1])
-                    x_nm, res_nm, w1_nm, scal_nm, w2_nm = (nd.inputs[k] if k < len(nd.inputs) else None for k in range(5))
-                eps = float(nd.f[0]) if nd.f and float(nd.f[0]) > 0.0 else 1e-6
-                flags = (1 if attrs.get("gemma_offset", False) else 0) | (2 if attrs.get("pre_add_residual", False) else 0) | (4 if self._val_is_f32(w1_nm) else 0) | (8 if self._val_is_f32(w2_nm) else 0) | (16 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0) | (32 if self._val_is_f32(scal_nm) else 0)
-                in_s0, out_s0 = _ensure_slot(x_nm), _ensure_slot(nd.outputs[0])
-                descs.append(_make_op_desc(SM120_GRAPH_OP_CROSSING_SUM_NORM if kind == MG_OP_CROSSING_SUM_NORM else SM120_GRAPH_OP_RMS_NORM, flags=flags, in_slots=[in_s0, _ensure_slot(res_nm), _ensure_slot(w1_nm), _ensure_slot(scal_nm), _ensure_slot(w2_nm)], out_slots=[out_s0, _ensure_slot(nd.outputs[1]) if len(nd.outputs) > 1 else -1], u=[rows, dim], f=[eps]))
-                if kind == MG_OP_CROSSING_SUM_NORM and self.world_size > 1:
-                    collective_bindings.append(self._elaborate_collective_binding(op_index=len(descs) - 1, kind="crossing_sum_norm", rows=rows, cols=dim, k_dim=dim, slot_in=in_s0, slot_out=out_s0, attrs=attrs))
-
-            elif kind == MG_OP_ELEMENTWISE:
-                numel, sub, u2, u3 = int(nd.u[0]), int(nd.u[1]), int(nd.u[2]), int(nd.u[3])
-                if sub < 0 or sub > SM120_EW_CAST_F32_BF16:
-                    raise UnsupportedMeshIROpError(f"Node #{idx} unsupported elementwise sub_op={sub}")
-                b_nm = nd.inputs[1] if len(nd.inputs) > 1 else None
-                tile_slice, tile_pad = bool(attrs.get("tile_slice_op", False)), bool(attrs.get("tile_pad_op", False))
-                if not tile_slice and not tile_pad and b_nm is not None and b_nm in vals and u2 == 0:
-                    if (b_numel := math.prod(int(d) for d in vals[b_nm].shape)) != numel:
-                        u2 = b_numel
-                flags = (1 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0) | (2 if self._val_is_f32(b_nm) else 0) | (4 if tile_slice else 0) | (8 if tile_pad else 0)
-                descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=flags, in_slots=[_ensure_slot(nd.inputs[0]), _ensure_slot(b_nm)], out_slots=[_ensure_slot(nd.outputs[0])], u=[numel, sub, u2, u3], f=list(nd.f[:4])))
-
-            elif kind == MG_OP_ALLREDUCE:
-                _aot_transfer(idx, nd, item)
-
-            else:
-                raise UnsupportedMeshIROpError(f"Cannot lower MeshIRGraph node #{idx} (kind={nd.kind}, attrs={sorted(attrs.keys())}) to native SM120 Sm120OpDesc: zero fallbacks allowed.")
+            _emit_solved_op(idx, item)
 
         for src_nm, dst_nm in writeback_pairs:
             se_wb = solved.edges.get(src_nm) or solved.edges.get(dst_nm)

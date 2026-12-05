@@ -484,89 +484,11 @@ def _clone_mesh_ir_graph(ir_graph: MeshIRGraph) -> MeshIRGraph:
     )
 
 
-def _lift_forward_graph_fallback(ir_graph: MeshIRGraph) -> None:
-    """Pure-Python fallback lifter when ``fx_lower`` is unavailable."""
-    values = ir_graph.values
-    for node in ir_graph.nodes:
-        if isinstance(node.attrs.get("tile_program"), TileMonoidProgram):
-            continue
-        fam = _classify_node_family(node)
-        in0 = next((nm for nm in node.inputs if nm is not None), None)
-        out0 = next((nm for nm in node.outputs if nm is not None), None)
-        in_val = values.get(in0) if in0 is not None else None
-        out_val = values.get(out0) if out0 is not None else None
-        in_atom = _mg_dtype_to_atom(in_val.mg_dtype if in_val is not None else node.mg_dtype)
-        out_atom = _mg_dtype_to_atom(out_val.mg_dtype if out_val is not None else node.mg_dtype)
-        prog: TileMonoidProgram | None = None
-
-        if fam == "linear":
-            ec_attr = node.attrs.get("contract")
-            if isinstance(ec_attr, TensorContract):
-                prog = lift_contract_to_tile_ir(ec_attr)
-            else:
-                x_sh = in_val.shape if in_val is not None else ()
-                w_nm = node.inputs[1] if len(node.inputs) > 1 else None
-                w_val = values.get(w_nm) if w_nm is not None else None
-                w_sh = w_val.shape if w_val is not None else ()
-                o_sh = out_val.shape if out_val is not None else ()
-                m_dim = _node_u(node, 0) or (int(math.prod(x_sh[:-1])) if len(x_sh) >= 2 else 1)
-                n_dim = _node_u(node, 1) or (int(w_sh[0]) if len(w_sh) >= 2 else (int(o_sh[-1]) if o_sh else 1))
-                k_dim = _node_u(node, 2) or (int(x_sh[-1]) if x_sh else (int(w_sh[1]) if len(w_sh) >= 2 else 1))
-                ec = TensorContract.from_matmul(
-                    (m_dim, k_dim),
-                    (n_dim, k_dim),
-                    trans_b=True,
-                    a_domain=MixedTensorDomain.uniform(k_dim, in_atom),
-                    b_domain=MixedTensorDomain.uniform(k_dim, in_atom),
-                )
-                prog = lift_contract_to_tile_ir(ec, out_domain=MixedTensorDomain.uniform(n_dim, out_atom))
-        elif fam == "elementwise":
-            sh = out_val.shape if out_val is not None else (in_val.shape if in_val is not None else ())
-            numel, rows, cols = _shape_rows_cols(sh, _node_u(node, 0, 1))
-            ew_name = _resolve_elementwise_op_name(node)
-            alpha = _node_f(node, 0, 1.0)
-            if alpha == 0.0 and ew_name not in ("scale", "add_scale", "res_scale"):
-                alpha = 1.0
-            prog = lift_pointwise_to_tile_ir(
-                numel, ew_name, rows=rows, cols=cols, in_atom=in_atom, out_atom=out_atom, alpha=alpha
-            )
-        elif fam == "rope":
-            rows, num_heads, head_dim, inv = _extract_rope_params(node, values)
-            prog = lift_rope_to_tile_ir(rows, num_heads, head_dim, inverse=inv, atom=in_atom)
-        elif fam == "repr_convert":
-            r, c, sb, db, sc, dc, sg, dg = _extract_repr_convert_params(node, values)
-            prog = lift_repr_convert_to_tile_ir(
-                r, c, src_basis=sb, dst_basis=db, src_codomain=sc, dst_codomain=dc, src_gauge=sg, dst_gauge=dg
-            )
-        elif fam == "affine_scan":
-            b_sz, l_sz, d_sz, is_sc, direction = _extract_affine_scan_params(node, values)
-            prog = lift_affine_scan_to_tile_ir(
-                b_sz, l_sz, d_sz, is_block_scalar_gain=is_sc, direction=direction, atom=in_atom
-            )
-        elif fam == "transfer":
-            ck, ws, wc, is_lin, rows, cols = _extract_transfer_params(node, values)
-            prog = _build_transfer_tile_program(
-                ck, rows, cols, world_size=ws, wire_codec=wc, is_linear_homomorphic=is_lin, in_atom=in_atom, out_atom=out_atom
-            )
-        elif fam == "rms_norm":
-            rows, dim, eps, gemma_offset = _extract_rms_norm_params(node, values)
-            prog = lift_rms_norm_to_tile_ir(
-                rows, dim, eps=eps, gemma_offset=gemma_offset, in_atom=in_atom, out_atom=out_atom
-            )
-
-        if prog is not None:
-            node.attrs["tile_program"] = prog
-            node.attrs.setdefault("tile_op_family", fam)
-
-
 def _lift_cloned_forward_graph(cloned: MeshIRGraph) -> None:
     """Lift cloned forward ``MeshIRGraph`` nodes to ``TileMonoidProgram``s."""
-    try:
-        from .fx_lower import lift_mesh_ir_to_tile_graph
+    from .fx_lower import lift_mesh_ir_to_tile_graph
 
-        lift_mesh_ir_to_tile_graph(cloned)
-    except ImportError:
-        _lift_forward_graph_fallback(cloned)
+    lift_mesh_ir_to_tile_graph(cloned)
 
 
 def _topological_node_order(ir_graph: MeshIRGraph) -> list[int]:

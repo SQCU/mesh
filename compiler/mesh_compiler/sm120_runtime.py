@@ -735,66 +735,31 @@ def skinny_gemv_bf16(
     if k == 0:
         return torch.zeros(out_shape, dtype=x.dtype, device=x.device)
 
-    if (
-        1 <= m <= 4
-        and not (m == 4 and (128 < n < 512 or n > 4096))
-        and is_sm120_cuda_device(x.device)
-        and (k % 8) == 0
-        and _is_raw_bf16_launchable(x, expected_device=x.device)
-        and _is_raw_bf16_launchable(weight, expected_device=x.device)
-    ):
-        x2 = x.reshape(m, k)
-        out_y = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
-        if m == 1 and n <= 512 and k >= 512:
-            _KERNEL_CACHE.launch(
-                build_skinny_gemv_bf16_m1_coop_cubin(),
-                x.device.index,
-                grid=(n, 1, 1),
-                block=(128, 1, 1),
-                param_values={
-                    "p_x": x2.data_ptr(),
-                    "p_w": weight.data_ptr(),
-                    "p_y": out_y.data_ptr(),
-                    "k_vecs": k // 8,
-                    "k_bytes": k * 2,
-                },
-            )
-            return out_y.reshape(out_shape)
-        grid_x = (n + 3) // 4
-        _KERNEL_CACHE.launch(
-            build_skinny_gemv_bf16_cubin(m),
-            x.device.index,
-            grid=(grid_x, 1, 1),
-            block=(128, 1, 1),
-            param_values={
-                "p_x": x2.data_ptr(),
-                "p_w": weight.data_ptr(),
-                "p_y": out_y.data_ptr(),
-                "n_out": n,
-                "k_vecs": k // 8,
-                "k_bytes": k * 2,
-            },
+    if not is_sm120_cuda_device(x.device):
+        raise KernelLaunchContractError(
+            f"SM120 skinny_gemv_bf16 requires SM120 CUDA BF16 tensors (got {x.device}, {x.dtype}); "
+            "refusing silent eager PyTorch fallback."
         )
-        return out_y.reshape(out_shape)
-
-    if is_sm120_cuda_device(x.device):
-        if (
-            weight.device != x.device
-            or x.dtype != torch.bfloat16
-            or weight.dtype != torch.bfloat16
-        ):
-            raise KernelLaunchContractError(
-                "SM120 skinny_gemv_bf16 requires same-device SM120 CUDA BF16 tensors; "
-                "refusing silent eager PyTorch fallback."
-            )
-        x2 = x.reshape(m, k) if x.is_contiguous() else x.contiguous().reshape(m, k)
-        w2 = weight if weight.is_contiguous() else weight.contiguous()
-        return _run_sm120_solved_gemm(x2, w2, n=n, k=k).reshape(out_shape)
-
-    raise KernelLaunchContractError(
-        f"SM120 skinny_gemv_bf16 requires SM120 CUDA BF16 tensors (got {x.device}, {x.dtype}); "
-        "refusing silent eager PyTorch fallback."
-    )
+    if (
+        weight.device != x.device
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+    ):
+        raise KernelLaunchContractError(
+            "SM120 skinny_gemv_bf16 requires same-device SM120 CUDA BF16 tensors; "
+            "refusing silent eager PyTorch fallback."
+        )
+    if x.is_neg():
+        x = x.resolve_neg()
+    if x.is_conj():
+        x = x.resolve_conj()
+    if weight.is_neg():
+        weight = weight.resolve_neg()
+    if weight.is_conj():
+        weight = weight.resolve_conj()
+    x2 = x.reshape(m, k) if x.is_contiguous() else x.contiguous().reshape(m, k)
+    w2 = weight if weight.is_contiguous() else weight.contiguous()
+    return _run_sm120_solved_gemm(x2, w2, n=n, k=k).reshape(out_shape)
 
 
 @skinny_gemv_bf16.register_fake
@@ -2386,9 +2351,17 @@ def _maybe_get_dual_p2p_workspace(
         or getattr(ca, "disabled", True)
         or getattr(group, "world_size", 0) != 2
         or not is_sm120_cuda_device(dev)
+        or not callable(getattr(ca, "create_shared_buffer", None))
+        or getattr(ca, "rank", None) not in (0, 1)
     ):
         group._sm120_sasser_dual_p2p_ws = False
         return None
+    dev_idx = torch.cuda.current_device() if dev.index is None else int(dev.index)
+    if torch.cuda.device_count() == 2 and dev_idx in (0, 1):
+        peer_dev = 1 - dev_idx
+        if not torch.cuda.can_device_access_peer(dev_idx, peer_dev):
+            group._sm120_sasser_dual_p2p_ws = False
+            return None
     try:
         pg = getattr(group, "cpu_group", None) or getattr(ca, "group", None)
         slot_bytes = max(int(payload_bytes), 8 * 1024 * 1024)
@@ -2414,7 +2387,7 @@ def _maybe_get_dual_p2p_workspace(
             torch.distributed.barrier(group=pg)
         ws = _DualP2PGroupWorkspace(
             rank=rank,
-            dev_idx=int(dev.index),
+            dev_idx=dev_idx,
             slot_bytes=slot_bytes,
             local_gen=local_gen,
             flags_ptrs=[int(p) for p in flags_ptrs],
@@ -2423,7 +2396,7 @@ def _maybe_get_dual_p2p_workspace(
         )
         group._sm120_sasser_dual_p2p_ws = ws
         return ws
-    except Exception as exc:
+    except (RuntimeError, OSError) as exc:
         import warnings
 
         warnings.warn(

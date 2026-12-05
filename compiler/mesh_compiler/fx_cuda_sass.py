@@ -1326,7 +1326,7 @@ def _can_safely_fuse_at_norm(
         try:
             if not bool(add_val.is_contiguous()):
                 return False
-        except Exception:
+        except (RuntimeError, TypeError):
             return False
     if any(order[inp] >= norm_idx for inp in fused_inputs):
         return False
