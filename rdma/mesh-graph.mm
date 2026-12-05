@@ -2970,9 +2970,11 @@ inline void best_reduce(thread float& v, thread uint& at, uint lane, uint sg, ui
     constant uint* g [[buffer(8)]], // rows, ranks, me, lbase, db_slot, seq_lo, seq_hi, update_inplace
     uint i [[thread_index_in_threadgroup]], uint b [[thread_position_in_grid]]) {
   const uint rows = g[0], ranks = g[1], me = g[2], lbase = g[3], upd = g[7];
+  const bool no_retire = (g[4] == 0xffffffffu);
+  const uint want_ep = no_retire ? g[5] : 0u;
   threadgroup uint phys[8];
   if (i < ranks) {
-    phys[i] = (i == me) ? 0xffffffffu : mesh_poll_land_nofence(W, arg_land[lbase + i], 0u);
+    phys[i] = (i == me) ? 0xffffffffu : mesh_poll_land_nofence(W, arg_land[lbase + i], want_ep);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (i == 0u) mesh_sys_fence();
@@ -2994,10 +2996,12 @@ inline void best_reduce(thread float& v, thread uint& at, uint lane, uint sg, ui
       if (b == 0u) pos_buf[0] += 1;
     }
   }
-  threadgroup_barrier(mem_flags::mem_device);
-  if (i == 0) {
-    ulong seq = ulong(g[5]) | (ulong(g[6]) << 32);
-    mesh_ring_ret(db, g[4], seq);
+  if (!no_retire) {
+    threadgroup_barrier(mem_flags::mem_device);
+    if (i == 0) {
+      ulong seq = ulong(g[5]) | (ulong(g[6]) << 32);
+      mesh_ring_ret(db, g[4], seq);
+    }
   }
 }
 
@@ -7568,7 +7572,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         [enc setBuffer:bpart.mtl offset:bpart.off atIndex:1];
         [enc setBytes:&V length:sizeof(V) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(P, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (concurrent) emit_buf_barrier(enc, bpart.mtl);
 
         // 2. row_argmax_pick (+ write to /mesh0 if world_size > 1, else finish directly!)
         uint32_t db_slot = 0;
@@ -7576,9 +7580,20 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         CrossingSlot *c = has_net ? &g->crossings[cid] : nullptr;
         NSUInteger send_off = 0;
         id<MTLBuffer> send_buf = blbest.mtl;
+        DirectPushBatch direct_batch{};
+        bool use_direct_arg = false;
         if (has_net) {
-          db_slot = alloc_db(g, DB_ARGMAX, cid, g_slot, 1u, B * 8u, 0u, seq);
           send_buf = crossing_send_buf(g, *c, g_slot, send_off);
+          const uint32_t src_pg = crossing_tx_src_page(*c, g_slot);
+          use_direct_arg = (g->gpu_ring_id >= 0 && c->direct_gpu_ring && c->static_src_page[g_slot] == src_pg);
+          if (use_direct_arg) {
+            const uint16_t ep = crossing_epoch(g, cid);
+            db_slot = 0xffffffffu;
+            seq = ep;
+            direct_batch = build_direct_push_batch(g, *c, g_slot, ep);
+          } else {
+            db_slot = alloc_db(g, DB_ARGMAX, cid, g_slot, 1u, B * 8u, 0u, seq);
+          }
         }
         const uint32_t gp[8] = {P, offset, B, static_cast<uint32_t>(g->world_size), db_slot,
                                 static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), upd};
@@ -7595,14 +7610,21 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(pth, 1, 1)];
 
         if (has_net) {
-          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-          // 3. Ring doorbell once all B threadgroups of mg_argmax_pick_pub finished
-          const uint32_t rg[3] = {db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32)};
-          [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_argmax_ring_pub")];
-          [enc setBuffer:g->db_buf offset:0 atIndex:0];
-          [enc setBytes:rg length:sizeof(rg) atIndex:1];
-          [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+          if (concurrent) {
+            emit_buf_barrier(enc, send_buf);
+            emit_buf_barrier(enc, blbest.mtl);
+          }
+          // 3. Ring direct port slot (zero CPU doorbell) or legacy db_buf once all B threadgroups finished
+          if (use_direct_arg) {
+            encode_gpu_direct_push_batch(g, enc, direct_batch);
+          } else {
+            const uint32_t rg[3] = {db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32)};
+            [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_argmax_ring_pub")];
+            [enc setBuffer:g->db_buf offset:0 atIndex:0];
+            [enc setBytes:rg length:sizeof(rg) atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            if (concurrent) emit_buf_barrier(enc, g->db_buf);
+          }
 
           // 4. Await all peers' argmax pages + pick global winner + update tok_buf/pos_buf on GPU + retire!
           const uint32_t ag[8] = {B, static_cast<uint32_t>(g->world_size), static_cast<uint32_t>(g->rank),
@@ -10028,7 +10050,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBytes:&rp length:sizeof(rp) atIndex:7];
             [enc setBytes:&D length:sizeof(D) atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(E / 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (concurrent) emit_buf_barrier(enc, scr);
           } else {
             // Stage 0: high-occupancy vectorized router GEMV/GEMM
             bool did_fast_rtr = false;
@@ -10072,7 +10094,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               [enc setBytes:ru length:sizeof(ru) atIndex:3];
               [enc dispatchThreadgroups:MTLSizeMake((E + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (concurrent) emit_buf_barrier(enc, scr);
 
             if (use_grouped_smallm) {
               // Stage 1: 8-warp parallel top-k + O(1) unique-expert CSR grouping!
@@ -10087,7 +10109,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               [enc setBuffer:scr offset:off_stok atIndex:7];  // active_packed[0..total_slots-1]
               [enc setBytes:&rp length:sizeof(rp) atIndex:8];
               [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-              if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+              if (concurrent) emit_buf_barrier(enc, scr);
             } else {
               // Stage 1: fast top-k only (ZERO dead compaction/prefix-sum/indirect-args!)
               [enc setComputePipelineState:get_pso(g, g->lib_wcodec, "mg_moe_route_topk_fast")];
@@ -10097,7 +10119,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               [enc setBuffer:scr offset:off_tw atIndex:3];
               [enc setBytes:&rp length:sizeof(rp) atIndex:4];
               [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-              if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+              if (concurrent) emit_buf_barrier(enc, scr);
             }
           }
 
@@ -10141,7 +10163,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBytes:&mp0 length:sizeof(mp0) atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake((inter_dim + 7u) / 8u, total_slots, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (concurrent) emit_buf_barrier(enc, scr);
 
             // Stage 3: Expert-grouped down projection -> off_exp_out (1x DRAM weight read per unique expert!)
             const char *dn_fn = (codec == MG_CODEC_NVFP4) ? "mg_moe_grouped_nvfp4_down"
@@ -10159,7 +10181,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             [enc setBytes:&mp1 length:sizeof(mp1) atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake((D + 7u) / 8u, total_slots, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (concurrent) emit_buf_barrier(enc, scr);
 
             // Stage 4: L2-resident weighted combine + zero-copy /mesh0 publish
             const uint32_t zc_moe_page =
@@ -10240,7 +10262,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           const uint32_t gu_rptg = (codec == MG_CODEC_NVFP4 || codec == MG_CODEC_MXFP8) ? 8u : 4u;
           [enc dispatchThreadgroups:MTLSizeMake((inter_dim + gu_rptg - 1u) / gu_rptg, top_k, M)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+          if (concurrent) emit_buf_barrier(enc, scr);
 
           // Stage 3: 16-lane sub-warp down_combine (+ zero-copy /mesh0 publish)
           const uint32_t zc_dn_page =
@@ -12804,7 +12826,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
           [enc setBytes:&d length:sizeof(d) atIndex:3];
           [enc dispatchThreadgroups:MTLSizeMake(std::max<uint32_t>(1u, d.C), 1, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-          if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+          if (concurrent) emit_buf_barrier(enc, bp.mtl);
           [enc setComputePipelineState:get_pso(g, g->lib_kvcodec, "mg_rel_cov_compare_reduce")];
           [enc setBuffer:bp.mtl offset:bp.off atIndex:0];
           [enc setBuffer:bw.mtl offset:bw.off atIndex:1];
@@ -13748,21 +13770,36 @@ static void plan_transient_aliasing(mesh_graph *g) {
       if (first_r[b] < 0) first_r[b] = ord;
       if (first_u[b] < 0 || t < first_u[b]) first_u[b] = t;
       if (t > last_u[b]) last_u[b] = t;
-      if (rw.has_crossing) touches_x[b] = 1;
     }
     for (int i = 0; i < rw.nw; i++) {
       const int b = rw.w[i];
       if (first_w[b] < 0) first_w[b] = ord;
       if (first_u[b] < 0 || t < first_u[b]) first_u[b] = t;
       if (t > last_u[b]) last_u[b] = t;
-      if (rw.has_crossing) touches_x[b] = 1;
     }
     for (int i = 0; i < rw.naw; i++) {
       const int b = rw.aw[i];
       if (first_w[b] < 0) first_w[b] = ord;
       if (first_u[b] < 0 || t < first_u[b]) first_u[b] = t;
       if (t > last_u[b]) last_u[b] = t;
-      if (rw.has_crossing) touches_x[b] = 1;
+    }
+    if (rw.has_crossing) {
+      const auto &op = g->ops[oi];
+      if (op.kind == MG_OP_LINEAR_PUBLISH || op.kind == MG_OP_WCODEC_LINEAR_PUBLISH ||
+          op.kind == MG_OP_MOE_GROUPED_WCODEC_PUBLISH || op.kind == MG_OP_AIR_KERNEL) {
+        if (op.out[0] >= 0) touches_x[op.out[0]] = 1;
+      } else if (op.kind == MG_OP_ALLREDUCE || op.kind == MG_OP_CROSSING_SUM_NORM ||
+                 op.kind == MG_OP_CROSSING_SUM_SCONV || op.kind == MG_OP_ROUTER_SUBSPACE_ALLREDUCE) {
+        if (op.in[0] >= 0) touches_x[op.in[0]] = 1;
+      } else if (ep_opcode(op.kind)) {
+        if (op.in[0] >= 0) touches_x[op.in[0]] = 1;
+        if (op.in[3] >= 0) touches_x[op.in[3]] = 1;
+        if (op.in[4] >= 0) touches_x[op.in[4]] = 1;
+      } else {
+        for (int i = 0; i < rw.nr; i++) touches_x[rw.r[i]] = 1;
+        for (int i = 0; i < rw.nw; i++) touches_x[rw.w[i]] = 1;
+        for (int i = 0; i < rw.naw; i++) touches_x[rw.aw[i]] = 1;
+      }
     }
   }
   for (const auto &kv : g->as4_fused_reducers) {
@@ -15573,8 +15610,8 @@ int mesh_graph_compile(mesh_graph_t *g) {
           mesh_switch_query_link_summary(&g->ctx, dst_nodes, n_dst, &sp.link);
           const bool zc_ok = (!c_needs_tx_slab[ci] && !c_zc_tx_conflict[ci] && c_zc_tx_page[ci] != MESH_PAGE_NONE && g->page_table_is_mesh0);
           const bool slab_ok = (c_needs_tx_slab[ci] && c.src_base_page != MESH_PAGE_NONE);
-          sp.can_direct_ring = (g->gpu_ring_id >= 0 && gather_wire(c.wire_mode) && !c.ep_crossing &&
-                                !c.is_argmax && !c.ep_reduce && c.prio == 0u && c.pacing_bulk8 == 0u &&
+          sp.can_direct_ring = (g->gpu_ring_id >= 0 && (gather_wire(c.wire_mode) || c.is_argmax) && !c.ep_crossing &&
+                                !c.ep_reduce && c.prio == 0u && c.pacing_bulk8 == 0u &&
                                 (zc_ok || slab_ok) && sp.link.n_peers > 0u) ? 1u : 0u;
           for (size_t oi = 0; oi < g->ops.size(); ++oi) {
             const auto &op = g->ops[oi];
