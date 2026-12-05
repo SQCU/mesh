@@ -94,6 +94,14 @@ nc -z 127.0.0.1 5900 >/dev/null 2>&1 && ok "screensharing :5900" || bad "screens
 "$KS" -activate -configure -allowAccessFor -specifiedUsers >/dev/null 2>&1
 "$KS" -configure -users "$ADMIN_USER" -access -on -privs -all >/dev/null 2>&1 \
   && ok "ARD for $ADMIN_USER" || bad "ARD"
+TCCSTATE=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Support/tccstate
+if [ -x "$TCCSTATE" ]; then
+  tcc=$("$TCCSTATE" 2>/dev/null)
+  sc=$(printf '%s' "$tcc" | plutil -extract screenCapture raw - 2>/dev/null)
+  pe=$(printf '%s' "$tcc" | plutil -extract postEvent raw - 2>/dev/null)
+  [ "$sc" = true ] && [ "$pe" = true ] && ok "screensharing TCC (screenCapture+postEvent)" \
+    || bad "screensharing TCC blocked (screenCapture=${sc:-?} postEvent=${pe:-?}): toggle Screen Sharing OFF->ON in System Settings before racking"
+fi
 
 sec "5. Pubkey roster"
 H=$(eval echo "~$ADMIN_USER"); AK="$H/.ssh/authorized_keys"

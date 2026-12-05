@@ -150,32 +150,26 @@ rc_tcc, tcc_out, tcc_err = run([
     "sudo", "-n", "sqlite3", "/Library/Application Support/com.apple.TCC/TCC.db",
     "SELECT service||':'||auth_value FROM access WHERE client='com.apple.screensharing.agent';"
 ])
-if rc_tcc == 0 and "authorization denied" not in (tcc_out + tcc_err).lower():
-    out["sshd_fda"] = True
+out["sshd_fda"] = (rc_tcc == 0 and "authorization denied" not in (tcc_out + tcc_err).lower())
+rc_ts, ts_out, _ = run(["sudo", "-n", "/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Support/tccstate"])
+if rc_ts == 0 and "<plist" in ts_out:
+    try:
+        tpl = plistlib.loads(ts_out.encode("utf-8"))
+        out["vnc_tcc_post_event"] = bool(tpl.get("postEvent", False))
+        out["vnc_tcc_screen_capture"] = bool(tpl.get("screenCapture", False))
+        out["vnc_tcc_permitted"] = bool(out["vnc_tcc_post_event"] and out["vnc_tcc_screen_capture"])
+    except Exception:
+        out["vnc_tcc_post_event"] = None
+        out["vnc_tcc_screen_capture"] = None
+        out["vnc_tcc_permitted"] = None
+elif out["sshd_fda"]:
     out["vnc_tcc_post_event"] = "kTCCServicePostEvent:2" in tcc_out
     out["vnc_tcc_screen_capture"] = "kTCCServiceScreenCapture:2" in tcc_out
     out["vnc_tcc_permitted"] = bool(out["vnc_tcc_post_event"] and out["vnc_tcc_screen_capture"])
 else:
-    out["sshd_fda"] = False
-    _, lg_out, _ = run([
-        "sudo", "-n", "log", "show", "--last", "24h",
-        "--predicate", 'process == "screensharingd" AND eventMessage CONTAINS "SSDaemon_Checkin"',
-        "--style", "compact"
-    ], timeout=8)
-    m_ci = None
-    for ln in reversed(lg_out.splitlines()):
-        m = re.search(r"postEventFlag (\d) screenCaptureFlag (\d)", ln)
-        if m:
-            m_ci = m
-            break
-    if m_ci:
-        out["vnc_tcc_post_event"] = m_ci.group(1) == "1"
-        out["vnc_tcc_screen_capture"] = m_ci.group(2) == "1"
-        out["vnc_tcc_permitted"] = bool(out["vnc_tcc_post_event"] and out["vnc_tcc_screen_capture"])
-    else:
-        out["vnc_tcc_post_event"] = None
-        out["vnc_tcc_screen_capture"] = None
-        out["vnc_tcc_permitted"] = None
+    out["vnc_tcc_post_event"] = None
+    out["vnc_tcc_screen_capture"] = None
+    out["vnc_tcc_permitted"] = None
 _, al_out, _ = run(["defaults", "read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser"])
 out["autologin_user"] = al_out if (al_out and "does not exist" not in al_out.lower()) else ""
 _, beac_out, _ = run(["launchctl", "print", "system/io.mesh.beacon"])
