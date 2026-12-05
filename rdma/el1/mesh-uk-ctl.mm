@@ -29,7 +29,29 @@ enum MeshUKSelector : uint32_t {
 	kMeshUKSelWirePostRx = 11,
 	kMeshUKSelWireSendTx = 12,
 	kMeshUKSelWirePoll = 13,
+	kMeshUKSelArenaPin = 14,
+	kMeshUKSelRingStart = 15,
 };
+
+struct nhi_desc {
+	uint64_t iova;
+	uint32_t ctrl;
+	uint32_t err;
+};
+static_assert(sizeof(nhi_desc) == 16, "NHI descriptor must be 16 bytes");
+
+static constexpr uint32_t kNHICtrlCrcErr = (1u << 20);
+static constexpr uint32_t kNHICtrlDD     = (1u << 21);
+static constexpr uint32_t kNHICtrlRS     = (1u << 22);
+static constexpr uint32_t kNHICtrlSof1   = (1u << 16);
+static constexpr uint32_t kNHICtrlEof2   = (2u << 12);
+static constexpr uint32_t kNHICtrlEof3   = (3u << 12);
+
+static int cmp_double(const void *a, const void *b) {
+	double da = *(const double *)a;
+	double db = *(const double *)b;
+	return (da > db) - (da < db);
+}
 
 static double mach_ticks_to_us(uint64_t dt) {
 	static mach_timebase_info_data_t tb = {0, 0};
@@ -597,12 +619,643 @@ static int run_stage3_wire(const char *mode_name, uint32_t ctrl_idx, uint32_t po
 	return bad == 0 ? 0 : 1;
 }
 
+static int run_direct_sigkill_stress(int cycles) {
+	printf("[Stage 4 Direct-NHI SIGKILL Stress] running %d fork+direct-ring+mmap(0..3)+arena-pin+SIGKILL cycles...\n", cycles);
+	for (int c = 0; c < cycles; c++) {
+		pid_t pid = fork();
+		if (pid == 0) {
+			io_connect_t conn = open_mesh_uk();
+			if (!conn) _exit(2);
+			// flags=0x1A: e2eFC(2) | directMode(8) | deferStart(16)
+			uint64_t rin[4] = {(uint64_t)(c % 3), 256ULL, 0x1AULL, 4096ULL};
+			uint64_t rout[4] = {0};
+			uint32_t rcnt = 4;
+			if (IOConnectCallScalarMethod(conn, kMeshUKSelRingAlloc, rin, 4, rout, &rcnt) != KERN_SUCCESS) _exit(3);
+			uint64_t sout[4] = {0};
+			uint32_t scnt = 4;
+			if (IOConnectCallScalarMethod(conn, kMeshUKSelRingStart, nullptr, 0, sout, &scnt) != KERN_SUCCESS) _exit(4);
+			if (sout[0] != 256ULL * 16ULL || sout[1] != 256ULL * 16ULL || sout[2] < 12ULL || sout[3] < 12ULL) _exit(5);
+			for (uint32_t t = 0; t < 4u; t++) {
+				mach_vm_address_t addr = 0;
+				mach_vm_size_t sz = 0;
+				IOOptionBits mopt = kIOMapAnywhere | ((t == 1u || t == 3u) ? kIOMapInhibitCache : 0u);
+				if (IOConnectMapMemory64(conn, t, mach_task_self(), &addr, &sz, mopt) != KERN_SUCCESS || addr == 0) {
+					_exit(6 + (int)t);
+				}
+				if (t == 1u || t == 3u) {
+					volatile uint32_t *mmio = (volatile uint32_t *)(uintptr_t)addr;
+					(void)mmio[2];
+				}
+			}
+			id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+			id<MTLBuffer> arena = [dev newBufferWithLength:(4 * 1024 * 1024) options:MTLResourceStorageModeShared];
+			if (!arena) _exit(10);
+			uint64_t ain[2] = {(uint64_t)(uintptr_t)arena.contents, 4ULL * 1024ULL * 1024ULL};
+			uint64_t aout[4] = {0};
+			uint32_t acnt = 4;
+			if (IOConnectCallScalarMethod(conn, kMeshUKSelArenaPin, ain, 2, aout, &acnt) != KERN_SUCCESS) _exit(11);
+			if ((aout[2] >> 32) != 1ULL || (aout[2] & 0xFFFFFFFFULL) != 1ULL) _exit(12);
+			kill(getpid(), SIGKILL);
+			_exit(0);
+		}
+		int status = 0;
+		waitpid(pid, &status, 0);
+		if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+			fprintf(stderr, "Direct-NHI SIGKILL cycle %d unexpected status=0x%x (exit=%d)\n",
+			        c, status, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+			return 1;
+		}
+	}
+	io_connect_t conn = open_mesh_uk();
+	if (!conn) return 1;
+	uint64_t out[4] = {0};
+	uint32_t cnt = 4;
+	IOConnectCallScalarMethod(conn, kMeshUKSelStatus, nullptr, 0, out, &cnt);
+	IOServiceClose(conn);
+	printf("[Stage 4 Direct-NHI SIGKILL Stress] %d/%d cycles PASSED (post-stress pinned_bytes=%llu)\n",
+	       cycles, cycles, out[3]);
+	return (out[3] == 0) ? 0 : 1;
+}
+
+static int run_stage4_direct(const char *mode_name, uint32_t ctrl_idx, uint32_t port_num,
+                             uint32_t wire_tx_hop, uint32_t wire_rx_hop, uint32_t pkt_bytes, int iters,
+                             uint32_t ring_size, uint64_t ring_flags, uint64_t path_cfg) {
+	const bool is_ping = (strcmp(mode_name, "direct-ping") == 0);
+	const bool is_pong = (strcmp(mode_name, "direct-pong") == 0);
+	const bool is_stream_tx = (strcmp(mode_name, "direct-stream-tx") == 0);
+	const bool is_stream_rx = (strcmp(mode_name, "direct-stream-rx") == 0);
+	const bool is_fdx = (strcmp(mode_name, "direct-fdx") == 0);
+
+	if (pkt_bytes < 4u || (pkt_bytes & 3u) != 0u || pkt_bytes > 65536u ||
+	    ring_size < 32u || ring_size > 4096u || (ring_size & (ring_size - 1u)) != 0u) {
+		fprintf(stderr, "Direct-NHI invalid args: pkt_bytes=%u ring_size=%u\n", pkt_bytes, ring_size);
+		return 1;
+	}
+	const uint32_t n_frags = (pkt_bytes + 4095u) / 4096u;
+	if (n_frags >= ring_size / 2u) {
+		fprintf(stderr, "Direct-NHI ring_size=%u too small for n_frags=%u\n", ring_size, n_frags);
+		return 1;
+	}
+
+	io_connect_t conn = open_mesh_uk();
+	if (!conn) return 1;
+
+	// Step 1: Allocate direct-mode NHI queues (deferStart so paths activate BEFORE rings start, matching AppleThunderboltRDMA).
+	uint64_t rin[4] = {ctrl_idx, ring_size, ring_flags, 4096ULL};
+	uint64_t rout[4] = {0};
+	uint32_t rcnt = 4;
+	kern_return_t kr = IOConnectCallScalarMethod(conn, kMeshUKSelRingAlloc, rin, 4, rout, &rcnt);
+	if (kr != KERN_SUCCESS) {
+		fprintf(stderr, "Direct-NHI RING_ALLOC failed: 0x%x\n", kr);
+		IOServiceClose(conn);
+		return 1;
+	}
+	printf("[Direct-NHI] RING_ALLOC ctrl=%u size=%u flags=0x%llx tx_hop=%llu rx_hop=%llu mapper=0x%llx\n",
+	       ctrl_idx, ring_size, ring_flags, rout[0] >> 16, rout[0] & 0xFFFFu, rout[3]);
+
+	// Step 2: 2-phase TB4 XDomain path activation (TX first, 400ms settle, then RX).
+	{
+		uint64_t pin1[4] = {port_num, wire_tx_hop, wire_rx_hop, path_cfg | (1ULL << 48)};
+		uint64_t pout1[4] = {0};
+		uint32_t pc1 = 4;
+		kr = IOConnectCallScalarMethod(conn, kMeshUKSelPathOpen, pin1, 4, pout1, &pc1);
+		printf("[Direct-NHI] PATH_OPEN(TX) port=%u tx=%u -> kr=0x%x alloc_tx_dst=%llu tx_cr=%llu st=0x%llx\n",
+		       port_num, wire_tx_hop, kr, pout1[0] >> 16, pout1[1] >> 16, pout1[2]);
+		fflush(stdout);
+		if (kr != KERN_SUCCESS) { IOServiceClose(conn); return 1; }
+		usleep(400000);
+		uint64_t pin2[4] = {port_num, wire_tx_hop, wire_rx_hop, path_cfg | (2ULL << 48)};
+		uint64_t pout2[4] = {0};
+		uint32_t pc2 = 4;
+		kr = IOConnectCallScalarMethod(conn, kMeshUKSelPathOpen, pin2, 4, pout2, &pc2);
+		printf("[Direct-NHI] PATH_OPEN(RX) port=%u rx=%u -> kr=0x%x alloc_rx_src=%llu rx_cr=%llu st=0x%llx\n",
+		       port_num, wire_rx_hop, kr, pout2[0] & 0xFFFFu, pout2[1] & 0xFFFFu, pout2[3]);
+		fflush(stdout);
+		if (kr != KERN_SUCCESS) { IOServiceClose(conn); return 1; }
+	}
+
+	// Step 3: Start rings & capture EL0-mappable descriptor/MMIO descriptors.
+	uint64_t sout[4] = {0};
+	uint32_t scnt = 4;
+	kr = IOConnectCallScalarMethod(conn, kMeshUKSelRingStart, nullptr, 0, sout, &scnt);
+	if (kr != KERN_SUCCESS || sout[0] < (uint64_t)ring_size * 16ULL || sout[1] < (uint64_t)ring_size * 16ULL ||
+	    sout[2] < 12ULL || sout[3] < 12ULL) {
+		fprintf(stderr, "Direct-NHI RING_START failed: kr=0x%x desc=(%llu,%llu) dev=(%llu,%llu)\n",
+		        kr, sout[0], sout[1], sout[2], sout[3]);
+		IOServiceClose(conn);
+		return 1;
+	}
+	printf("[Direct-NHI] RING_START tx_desc=%llu B rx_desc=%llu B tx_dev=%llu B rx_dev=%llu B\n",
+	       sout[0], sout[1], sout[2], sout[3]);
+
+	// Step 4: Allocate 4 MiB unified-memory MTLBuffer arena and pin ONCE onto both per-ring DARTs.
+	const uint64_t arena_bytes = 4ULL * 1024ULL * 1024ULL;
+	const uint64_t rx_arena_off = 2ULL * 1024ULL * 1024ULL;
+	id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+	id<MTLBuffer> arena = [dev newBufferWithLength:arena_bytes options:MTLResourceStorageModeShared];
+	if (!arena) {
+		fprintf(stderr, "Direct-NHI MTLBuffer alloc failed\n");
+		IOServiceClose(conn);
+		return 1;
+	}
+	memset(arena.contents, 0, arena_bytes);
+	uint64_t ain[2] = {(uint64_t)(uintptr_t)arena.contents, arena_bytes};
+	uint64_t aout[4] = {0};
+	uint32_t acnt = 4;
+	kr = IOConnectCallScalarMethod(conn, kMeshUKSelArenaPin, ain, 2, aout, &acnt);
+	if (kr != KERN_SUCCESS) {
+		fprintf(stderr, "Direct-NHI ARENA_PIN failed: 0x%x\n", kr);
+		IOServiceClose(conn);
+		return 1;
+	}
+	const uint64_t tx_iova_base = aout[0];
+	const uint64_t rx_iova_base = aout[1];
+	printf("[Direct-NHI] ARENA_PIN bytes=%llu tx_iova=0x%llx rx_iova=0x%llx segs=(%llu,%llu)\n",
+	       aout[3], tx_iova_base, rx_iova_base, aout[2] >> 32, aout[2] & 0xFFFFFFFFULL);
+
+	// Step 5: Map descriptor rings & uncached MMIO doorbells directly into EL0.
+	mach_vm_address_t map_addr[4] = {0, 0, 0, 0};
+	mach_vm_size_t map_sz[4] = {0, 0, 0, 0};
+	for (uint32_t t = 0; t < 4u; t++) {
+		IOOptionBits mopt = kIOMapAnywhere | ((t == 1u || t == 3u) ? kIOMapInhibitCache : 0u);
+		kr = IOConnectMapMemory64(conn, t, mach_task_self(), &map_addr[t], &map_sz[t], mopt);
+		if (kr != KERN_SUCCESS || map_addr[t] == 0) {
+			fprintf(stderr, "Direct-NHI IOConnectMapMemory64(type=%u) failed: 0x%x\n", t, kr);
+			for (uint32_t j = 0; j < t; j++) {
+				IOConnectUnmapMemory64(conn, j, mach_task_self(), map_addr[j]);
+			}
+			IOServiceClose(conn);
+			return 1;
+		}
+	}
+
+	volatile nhi_desc *tx_ring = (volatile nhi_desc *)(uintptr_t)map_addr[0];
+	volatile uint32_t *tx_mmio = (volatile uint32_t *)(uintptr_t)map_addr[1];
+	volatile nhi_desc *rx_ring = (volatile nhi_desc *)(uintptr_t)map_addr[2];
+	volatile uint32_t *rx_mmio = (volatile uint32_t *)(uintptr_t)map_addr[3];
+
+	printf("[Direct-NHI] MMIO tx=0x%llx (%llu B) [0..3]=0x%08x 0x%08x 0x%08x 0x%08x\n",
+	       (unsigned long long)map_addr[1], (unsigned long long)map_sz[1],
+	       tx_mmio[0], tx_mmio[1], tx_mmio[2], (map_sz[1] >= 16u) ? tx_mmio[3] : 0u);
+	printf("[Direct-NHI] MMIO rx=0x%llx (%llu B) [0..3]=0x%08x 0x%08x 0x%08x 0x%08x\n",
+	       (unsigned long long)map_addr[3], (unsigned long long)map_sz[3],
+	       rx_mmio[0], rx_mmio[1], rx_mmio[2], (map_sz[3] >= 16u) ? rx_mmio[3] : 0u);
+	fflush(stdout);
+
+	// Hot-path state: power-of-2 ring mask, single-producer/single-consumer plain indices, ZERO locks/udiv/shadow tables.
+	const uint16_t mask = (uint16_t)(ring_size - 1u);
+	uint16_t tx_prod = (uint16_t)(tx_mmio[2] >> 16);
+	uint16_t tx_cons = tx_prod;
+	uint16_t rx_prod = (uint16_t)(rx_mmio[2] & 0xFFFFu);
+	uint16_t rx_cons = rx_prod;
+
+	uint8_t *arena_cpu = (uint8_t *)arena.contents;
+	const uint32_t slot_stride = n_frags * 4096u;
+	// Keep distinct slots within each 2 MiB half (power-of-2 mask, never exceeding arena capacity).
+	const uint32_t n_slots = (uint32_t)((2ULL * 1024ULL * 1024ULL) / slot_stride);
+	const uint32_t slot_mask = (n_slots >= 512u) ? 511u : ((n_slots >= 256u) ? 255u : ((n_slots >= 128u) ? 127u : ((n_slots >= 64u) ? 63u : 31u)));
+	const uint32_t max_ring_msgs = (ring_size - 16u) / n_frags;
+	const uint32_t max_safe_msgs = (max_ring_msgs < (slot_mask + 1u)) ? max_ring_msgs : (slot_mask + 1u);
+	const uint32_t n_words = pkt_bytes / 4u;
+
+	auto post_rx_msg = [&](uint32_t slot, bool ring_doorbell) {
+		uint64_t iova = rx_iova_base + rx_arena_off + (uint64_t)slot * slot_stride;
+		for (uint32_t f = 0; f < n_frags; f++) {
+			volatile nhi_desc *d = &rx_ring[rx_prod];
+			d->iova = iova + (uint64_t)f * 4096ULL;
+			d->ctrl = kNHICtrlRS;
+			d->err = 0u;
+			rx_prod = (uint16_t)((rx_prod + 1u) & mask);
+		}
+		if (ring_doorbell) {
+			__asm__ volatile("dmb ishst" ::: "memory");
+			rx_mmio[2] = (uint32_t)rx_prod;
+		}
+	};
+
+	auto post_tx_msg = [&](uint32_t slot, bool ring_doorbell) {
+		uint64_t iova = tx_iova_base + (uint64_t)slot * slot_stride;
+		uint32_t rem = pkt_bytes;
+		for (uint32_t f = 0; f < n_frags; f++) {
+			const uint32_t flen = (rem > 4096u) ? 4096u : rem;
+			const uint32_t eof = (f + 1u == n_frags) ? kNHICtrlEof3 : kNHICtrlEof2;
+			volatile nhi_desc *d = &tx_ring[tx_prod];
+			d->iova = iova + (uint64_t)f * 4096ULL;
+			d->ctrl = kNHICtrlRS | kNHICtrlSof1 | eof | (flen & 0xFFFu);
+			d->err = 0u;
+			tx_prod = (uint16_t)((tx_prod + 1u) & mask);
+			rem -= flen;
+		}
+		if (ring_doorbell) {
+			__asm__ volatile("dmb ishst" ::: "memory");
+			tx_mmio[2] = ((uint32_t)tx_prod << 16);
+		}
+	};
+
+	auto drain_tx_dd = [&]() {
+		while (tx_cons != tx_prod) {
+			uint32_t c = __atomic_load_n(&tx_ring[tx_cons].ctrl, __ATOMIC_RELAXED);
+			if ((c & kNHICtrlDD) == 0u) break;
+			tx_cons = (uint16_t)((tx_cons + 1u) & mask);
+		}
+	};
+
+	auto wait_tx_space = [&](uint32_t need, double timeout_s) -> bool {
+		drain_tx_dd();
+		if ((((uint16_t)(tx_prod - tx_cons)) & mask) + need < ring_size) {
+			return true;
+		}
+		uint64_t t_wait = mach_absolute_time();
+		while ((((uint16_t)(tx_prod - tx_cons)) & mask) + need >= ring_size) {
+			__asm__ volatile("yield" ::: "memory");
+			drain_tx_dd();
+			if (mach_ticks_to_us(mach_absolute_time() - t_wait) > timeout_s * 1e6) {
+				return false;
+			}
+		}
+		return true;
+	};
+
+	auto wait_rx_msg = [&](double timeout_s, uint32_t *out_bytes, uint32_t *out_ctrl, uint32_t *out_err) -> bool {
+		const uint16_t last_idx = (uint16_t)((rx_cons + n_frags - 1u) & mask);
+		uint32_t c = __atomic_load_n(&rx_ring[last_idx].ctrl, __ATOMIC_RELAXED);
+		if ((c & kNHICtrlDD) == 0u) {
+			uint64_t t_wait = mach_absolute_time();
+			uint32_t spins = 0;
+			while ((c & kNHICtrlDD) == 0u) {
+				__asm__ volatile("yield" ::: "memory");
+				c = __atomic_load_n(&rx_ring[last_idx].ctrl, __ATOMIC_RELAXED);
+				if ((++spins & 0x3FFFu) == 0u) {
+					if (mach_ticks_to_us(mach_absolute_time() - t_wait) > timeout_s * 1e6) {
+						if (out_ctrl) *out_ctrl = c;
+						if (out_err) *out_err = rx_ring[last_idx].err;
+						return false;
+					}
+				}
+			}
+		}
+		__asm__ volatile("dmb ishld" ::: "memory");
+		uint32_t total = 0;
+		uint32_t bad_err = 0;
+		uint32_t last_c = c;
+		for (uint32_t f = 0; f < n_frags; f++) {
+			const uint16_t idx = (uint16_t)((rx_cons + f) & mask);
+			uint32_t fc = rx_ring[idx].ctrl;
+			uint32_t fe = rx_ring[idx].err;
+			uint32_t flen = (fc & 0xFFFu) ? (fc & 0xFFFu) : 4096u;
+			const uint32_t eof_pdf = (fc & 0xF000u);
+			const bool expect_eom = (f + 1u == n_frags);
+			total += flen;
+			if (fe != 0u || (fc & (kNHICtrlCrcErr | kNHICtrlRS)) != 0u ||
+			    (expect_eom ? (eof_pdf != kNHICtrlEof3) : (eof_pdf == kNHICtrlEof3))) {
+				bad_err = fe ? fe : (fc | 0x80000000u);
+			}
+			last_c = fc;
+		}
+		rx_cons = (uint16_t)((rx_cons + n_frags) & mask);
+		if (out_bytes) *out_bytes = total;
+		if (out_ctrl) *out_ctrl = last_c;
+		if (out_err) *out_err = bad_err;
+		return true;
+	};
+
+	int bad = 0;
+
+	if (is_pong) {
+		const uint32_t half_msgs = ((ring_size / 2u) / n_frags < (slot_mask + 1u))
+		                               ? ((ring_size / 2u) / n_frags)
+		                               : (slot_mask + 1u);
+		const uint32_t pre_msgs = (half_msgs < (uint32_t)iters) ? half_msgs : (uint32_t)iters;
+		for (uint32_t m = 0; m < pre_msgs; m++) {
+			post_rx_msg(m & slot_mask, false);
+		}
+		__asm__ volatile("dmb ishst" ::: "memory");
+		rx_mmio[2] = (uint32_t)rx_prod;
+		printf("[Direct-NHI PONG] ready (bytes=%u frags=%u iters=%d pre_rx=%u)\n",
+		       pkt_bytes, n_frags, iters, pre_msgs);
+		fflush(stdout);
+
+		uint32_t posted = pre_msgs;
+		for (int i = 0; i < iters && !bad; i++) {
+			uint32_t rbytes = 0, rctrl = 0, rerr = 0;
+			if (!wait_rx_msg(5.0, &rbytes, &rctrl, &rerr)) {
+				fprintf(stderr, "Direct-NHI PONG timeout iter=%d rx_cons=%u rx_prod=%u rx_mmio2=0x%08x ctrl=0x%08x\n",
+				        i, rx_cons, rx_prod, rx_mmio[2], rctrl);
+				bad++;
+				break;
+			}
+			if (rerr != 0u || rbytes != pkt_bytes) {
+				fprintf(stderr, "Direct-NHI PONG rx err iter=%d bytes=%u/%u ctrl=0x%08x err=0x%08x\n",
+				        i, rbytes, pkt_bytes, rctrl, rerr);
+				bad++;
+				break;
+			}
+			const uint32_t slot = (uint32_t)i & slot_mask;
+			uint32_t *rxS = (uint32_t *)(arena_cpu + rx_arena_off + (uint64_t)slot * slot_stride);
+			uint32_t *txS = (uint32_t *)(arena_cpu + (uint64_t)slot * slot_stride);
+			// Stamp first + last word from received frame into reply (zero superfluous CPU copy).
+			txS[0] = rxS[0] ^ 0x5A5A0000u;
+			txS[n_words - 1u] = rxS[n_words - 1u];
+
+			if (!wait_tx_space(n_frags, 2.0)) {
+				fprintf(stderr, "Direct-NHI PONG TX ring full iter=%d\n", i);
+				bad++;
+				break;
+			}
+			post_tx_msg(slot, true);
+
+			if (posted < (uint32_t)iters) {
+				post_rx_msg(posted & slot_mask, true);
+				posted++;
+			}
+		}
+		// Drain final TX completions before teardown.
+		uint64_t t_end = mach_absolute_time();
+		while (!bad && tx_cons != tx_prod && mach_ticks_to_us(mach_absolute_time() - t_end) < 2e6) {
+			drain_tx_dd();
+		}
+		printf("[Direct-NHI PONG] done iters=%d bad=%d tx_mmio2=0x%08x rx_mmio2=0x%08x\n",
+		       iters, bad, tx_mmio[2], rx_mmio[2]);
+	} else if (is_ping) {
+		const uint32_t half_msgs = ((ring_size / 2u) / n_frags < (slot_mask + 1u))
+		                               ? ((ring_size / 2u) / n_frags)
+		                               : (slot_mask + 1u);
+		const uint32_t pre_msgs = (half_msgs < (uint32_t)iters) ? half_msgs : (uint32_t)iters;
+		for (uint32_t m = 0; m < pre_msgs; m++) {
+			post_rx_msg(m & slot_mask, false);
+		}
+		__asm__ volatile("dmb ishst" ::: "memory");
+		rx_mmio[2] = (uint32_t)rx_prod;
+		uint32_t posted = pre_msgs;
+
+		const int warmup = (iters > 20) ? 10 : 0;
+		double *samples = (double *)calloc((size_t)iters, sizeof(double));
+		int measured = 0;
+		double sum_us = 0.0;
+
+		for (int i = 0; i < iters; i++) {
+			const uint32_t slot = (uint32_t)i & slot_mask;
+			uint32_t *txS = (uint32_t *)(arena_cpu + (uint64_t)slot * slot_stride);
+			uint32_t *rxS = (uint32_t *)(arena_cpu + rx_arena_off + (uint64_t)slot * slot_stride);
+			const uint32_t w0 = 0xA5000000u ^ ((uint32_t)i << 12);
+			const uint32_t wLast = w0 ^ (n_words - 1u);
+			txS[0] = w0;
+			txS[n_words - 1u] = wLast;
+			rxS[0] = 0u;
+			rxS[n_words - 1u] = 0u;
+
+			if (!wait_tx_space(n_frags, 2.0)) {
+				fprintf(stderr, "Direct-NHI PING TX ring full iter=%d\n", i);
+				bad++;
+				break;
+			}
+			uint64_t t0 = mach_absolute_time();
+			post_tx_msg(slot, true);
+
+			uint32_t rbytes = 0, rctrl = 0, rerr = 0;
+			if (!wait_rx_msg(3.0, &rbytes, &rctrl, &rerr)) {
+				fprintf(stderr, "Direct-NHI PING timeout iter=%d tx_mmio2=0x%08x rx_mmio2=0x%08x ctrl=0x%08x\n",
+				        i, tx_mmio[2], rx_mmio[2], rctrl);
+				bad++;
+				break;
+			}
+			uint64_t t1 = mach_absolute_time();
+
+			const uint32_t exp0 = w0 ^ 0x5A5A0000u;
+			if (rerr != 0u || rbytes != pkt_bytes || rxS[0] != exp0 || rxS[n_words - 1u] != wLast) {
+				fprintf(stderr, "Direct-NHI PING mismatch iter=%d bytes=%u/%u err=0x%08x got=(0x%x,0x%x) exp=(0x%x,0x%x)\n",
+				        i, rbytes, pkt_bytes, rerr, rxS[0], rxS[n_words - 1u], exp0, wLast);
+				bad++;
+				break;
+			}
+			if (posted < (uint32_t)iters) {
+				post_rx_msg(posted & slot_mask, true);
+				posted++;
+			}
+			if (i >= warmup) {
+				double us = mach_ticks_to_us(t1 - t0);
+				samples[measured++] = us;
+				sum_us += us;
+			}
+		}
+		double mean_us = 0.0, min_us = 0.0, p50_us = 0.0, p99_us = 0.0, max_us = 0.0;
+		if (measured > 0) {
+			qsort(samples, (size_t)measured, sizeof(double), cmp_double);
+			mean_us = sum_us / (double)measured;
+			min_us = samples[0];
+			p50_us = samples[measured / 2];
+			p99_us = samples[(int)((double)(measured - 1) * 0.99)];
+			max_us = samples[measured - 1];
+		}
+		free(samples);
+		printf("[Direct-NHI EL0 PING] bytes=%u frags=%u iters=%d bad=%d rtt_mean=%.2f us rtt_p50=%.2f us rtt_p99=%.2f us rtt_min=%.2f us rtt_max=%.2f us one_way=%.2f us\n",
+		       pkt_bytes, n_frags, measured, bad, mean_us, p50_us, p99_us, min_us, max_us, p50_us * 0.5);
+	} else if (is_stream_rx) {
+		const uint32_t max_inflight_msgs = max_safe_msgs;
+		const uint32_t batch_msgs = (max_inflight_msgs >= 16u) ? 16u : 1u;
+		uint32_t posted = 0;
+		while (posted < max_inflight_msgs && posted < (uint32_t)iters) {
+			post_rx_msg(posted & slot_mask, false);
+			posted++;
+		}
+		__asm__ volatile("dmb ishst" ::: "memory");
+		rx_mmio[2] = (uint32_t)rx_prod;
+		printf("[Direct-NHI STREAM-RX] ready (bytes=%u frags=%u iters=%d inflight=%u)\n",
+		       pkt_bytes, n_frags, iters, posted);
+		fflush(stdout);
+
+		uint64_t t0 = 0;
+		uint32_t pending_repost = 0;
+		uint32_t completed = 0;
+		for (int i = 0; i < iters && !bad; i++) {
+			uint32_t rbytes = 0, rctrl = 0, rerr = 0;
+			if (!wait_rx_msg(10.0, &rbytes, &rctrl, &rerr)) {
+				fprintf(stderr, "Direct-NHI STREAM-RX timeout done=%u/%d rx_mmio2=0x%08x\n",
+				        completed, iters, rx_mmio[2]);
+				bad++;
+				break;
+			}
+			if (t0 == 0) t0 = mach_absolute_time();
+			if (rerr != 0u || rbytes != pkt_bytes) {
+				fprintf(stderr, "Direct-NHI STREAM-RX err at %d bytes=%u/%u err=0x%08x\n",
+				        i, rbytes, pkt_bytes, rerr);
+				bad++;
+				break;
+			}
+			completed++;
+			if (posted < (uint32_t)iters) {
+				post_rx_msg(posted & slot_mask, false);
+				posted++;
+				pending_repost++;
+				if (pending_repost >= batch_msgs || posted == (uint32_t)iters) {
+					__asm__ volatile("dmb ishst" ::: "memory");
+					rx_mmio[2] = (uint32_t)rx_prod;
+					pending_repost = 0;
+				}
+			}
+		}
+		double us = (t0 > 0) ? mach_ticks_to_us(mach_absolute_time() - t0) : 0.0;
+		double gbps = (us > 0.0 && completed > 1) ? ((double)(completed - 1u) * (double)pkt_bytes * 8.0) / (us * 1000.0) : 0.0;
+		printf("[Direct-NHI STREAM-RX] done=%u/%d bad=%d elapsed=%.1f us bw=%.2f Gb/s (%.2f GB/s)\n",
+		       completed, iters, bad, us, gbps, gbps / 8.0);
+	} else if (is_stream_tx) {
+		const uint32_t max_inflight_msgs = max_safe_msgs;
+		const uint32_t batch_msgs = (max_inflight_msgs >= 16u) ? 16u : 1u;
+		uint32_t *txW = (uint32_t *)arena_cpu;
+		for (uint32_t w = 0; w < (2u * 1024u * 1024u) / 4u; w += 1024u) {
+			txW[w] = 0x5A000000u ^ w;
+		}
+		uint64_t t0 = mach_absolute_time();
+		uint32_t posted = 0;
+		uint32_t completed = 0;
+		while (completed < (uint32_t)iters && !bad) {
+			uint32_t pushed = 0;
+			while (posted < (uint32_t)iters && (posted - completed) < max_inflight_msgs && pushed < batch_msgs) {
+				post_tx_msg(posted & slot_mask, false);
+				posted++;
+				pushed++;
+			}
+			if (pushed > 0) {
+				__asm__ volatile("dmb ishst" ::: "memory");
+				tx_mmio[2] = ((uint32_t)tx_prod << 16);
+			}
+			// Reclaim completed TX messages (n_frags per message).
+			while (completed < posted) {
+				const uint16_t last_idx = (uint16_t)((tx_cons + n_frags - 1u) & mask);
+				uint32_t c = __atomic_load_n(&tx_ring[last_idx].ctrl, __ATOMIC_RELAXED);
+				if ((c & kNHICtrlDD) == 0u) break;
+				tx_cons = (uint16_t)((tx_cons + n_frags) & mask);
+				completed++;
+			}
+			if (mach_ticks_to_us(mach_absolute_time() - t0) > 10e6) {
+				fprintf(stderr, "Direct-NHI STREAM-TX timeout done=%u/%d posted=%u tx_mmio2=0x%08x\n",
+				        completed, iters, posted, tx_mmio[2]);
+				bad++;
+				break;
+			}
+		}
+		double us = mach_ticks_to_us(mach_absolute_time() - t0);
+		double gbps = (us > 0.0) ? ((double)completed * (double)pkt_bytes * 8.0) / (us * 1000.0) : 0.0;
+		printf("[Direct-NHI STREAM-TX] done=%u/%d bad=%d elapsed=%.1f us bw=%.2f Gb/s (%.2f GB/s)\n",
+		       completed, iters, bad, us, gbps, gbps / 8.0);
+	} else if (is_fdx) {
+		const uint32_t max_inflight_msgs = max_safe_msgs;
+		const uint32_t batch_msgs = (max_inflight_msgs >= 16u) ? 16u : 1u;
+		uint32_t rx_posted = 0;
+		while (rx_posted < max_inflight_msgs && rx_posted < (uint32_t)iters) {
+			post_rx_msg(rx_posted & slot_mask, false);
+			rx_posted++;
+		}
+		__asm__ volatile("dmb ishst" ::: "memory");
+		rx_mmio[2] = (uint32_t)rx_prod;
+		printf("[Direct-NHI FDX] ready (bytes=%u frags=%u iters=%d inflight=%u)\n",
+		       pkt_bytes, n_frags, iters, rx_posted);
+		fflush(stdout);
+		usleep(200000); // brief settle so both peers have RX armed before simultaneous blast
+
+		uint64_t t0 = mach_absolute_time();
+		uint32_t tx_posted = 0, tx_done = 0, rx_done = 0, rx_pend = 0;
+		while ((tx_done < (uint32_t)iters || rx_done < (uint32_t)iters) && !bad) {
+			uint32_t pushed = 0;
+			while (tx_posted < (uint32_t)iters && (tx_posted - tx_done) < max_inflight_msgs && pushed < batch_msgs) {
+				post_tx_msg(tx_posted & slot_mask, false);
+				tx_posted++;
+				pushed++;
+			}
+			if (pushed > 0) {
+				__asm__ volatile("dmb ishst" ::: "memory");
+				tx_mmio[2] = ((uint32_t)tx_prod << 16);
+			}
+			while (tx_done < tx_posted) {
+				const uint16_t last_idx = (uint16_t)((tx_cons + n_frags - 1u) & mask);
+				uint32_t c = __atomic_load_n(&tx_ring[last_idx].ctrl, __ATOMIC_RELAXED);
+				if ((c & kNHICtrlDD) == 0u) break;
+				tx_cons = (uint16_t)((tx_cons + n_frags) & mask);
+				tx_done++;
+			}
+			while (rx_done < rx_posted) {
+				const uint16_t last_idx = (uint16_t)((rx_cons + n_frags - 1u) & mask);
+				uint32_t c = __atomic_load_n(&rx_ring[last_idx].ctrl, __ATOMIC_RELAXED);
+				if ((c & kNHICtrlDD) == 0u) break;
+				__asm__ volatile("dmb ishld" ::: "memory");
+				uint32_t total = 0;
+				bool frag_bad = false;
+				for (uint32_t f = 0; f < n_frags; f++) {
+					const uint16_t idx = (uint16_t)((rx_cons + f) & mask);
+					uint32_t fc = rx_ring[idx].ctrl;
+					uint32_t fe = rx_ring[idx].err;
+					uint32_t flen = (fc & 0xFFFu) ? (fc & 0xFFFu) : 4096u;
+					const uint32_t eof_pdf = (fc & 0xF000u);
+					const bool expect_eom = (f + 1u == n_frags);
+					total += flen;
+					if (fe != 0u || (fc & (kNHICtrlCrcErr | kNHICtrlRS)) != 0u ||
+					    (expect_eom ? (eof_pdf != kNHICtrlEof3) : (eof_pdf == kNHICtrlEof3))) {
+						frag_bad = true;
+					}
+				}
+				if (frag_bad || total != pkt_bytes) {
+					bad++;
+					break;
+				}
+				rx_cons = (uint16_t)((rx_cons + n_frags) & mask);
+				rx_done++;
+				if (rx_posted < (uint32_t)iters) {
+					post_rx_msg(rx_posted & slot_mask, false);
+					rx_posted++;
+					rx_pend++;
+				}
+			}
+			if (rx_pend >= batch_msgs || (rx_pend > 0 && rx_posted == (uint32_t)iters)) {
+				__asm__ volatile("dmb ishst" ::: "memory");
+				rx_mmio[2] = (uint32_t)rx_prod;
+				rx_pend = 0;
+			}
+			if (mach_ticks_to_us(mach_absolute_time() - t0) > 10e6) {
+				fprintf(stderr, "Direct-NHI FDX timeout tx=%u/%d rx=%u/%d\n", tx_done, iters, rx_done, iters);
+				bad++;
+				break;
+			}
+		}
+		double us = mach_ticks_to_us(mach_absolute_time() - t0);
+		double agg_gbps = (us > 0.0) ? ((double)(tx_done + rx_done) * (double)pkt_bytes * 8.0) / (us * 1000.0) : 0.0;
+		printf("[Direct-NHI FDX] tx=%u/%d rx=%u/%d bad=%d elapsed=%.1f us agg_bw=%.2f Gb/s (%.2f GB/s)\n",
+		       tx_done, iters, rx_done, iters, bad, us, agg_gbps, agg_gbps / 8.0);
+	}
+
+	for (uint32_t t = 0; t < 4u; t++) {
+		IOConnectUnmapMemory64(conn, t, mach_task_self(), map_addr[t]);
+	}
+	uint64_t qout = 0;
+	uint32_t qcnt = 1;
+	IOConnectCallScalarMethod(conn, kMeshUKSelQuiesce, nullptr, 0, &qout, &qcnt);
+	IOServiceClose(conn);
+	return bad == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		const char *mode = (argc >= 2) ? argv[1] : "all";
 		if (strcmp(mode, "sigkill") == 0) {
 			int cycles = (argc >= 3) ? atoi(argv[2]) : 100;
 			return run_sigkill_stress(cycles);
+		}
+		if (strcmp(mode, "direct-sigkill") == 0) {
+			int cycles = (argc >= 3) ? atoi(argv[2]) : 100;
+			return run_direct_sigkill_stress(cycles);
+		}
+		if (strcmp(mode, "direct-ping") == 0 || strcmp(mode, "direct-pong") == 0 ||
+		    strcmp(mode, "direct-stream-tx") == 0 || strcmp(mode, "direct-stream-rx") == 0 ||
+		    strcmp(mode, "direct-fdx") == 0) {
+			uint32_t ctrl = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 99u;
+			uint32_t port = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 1u;
+			uint32_t tx_hop = (argc >= 5) ? (uint32_t)atoi(argv[4]) : 12u;
+			uint32_t rx_hop = (argc >= 6) ? (uint32_t)atoi(argv[5]) : 13u;
+			uint32_t bytes = (argc >= 7) ? (uint32_t)atoi(argv[6]) : 256u;
+			int iters = (argc >= 8) ? atoi(argv[7]) : 500;
+			uint32_t ring_size = (argc >= 9) ? (uint32_t)atoi(argv[8]) : 256u;
+			uint64_t ring_flags = (argc >= 10) ? strtoull(argv[9], nullptr, 0) : 0x1AULL;
+			uint64_t path_cfg = (argc >= 11) ? strtoull(argv[10], nullptr, 0) : 0ULL;
+			return run_stage4_direct(mode, ctrl, port, tx_hop, rx_hop, bytes, iters, ring_size, ring_flags, path_cfg);
 		}
 		if (strcmp(mode, "wire-ping") == 0 || strcmp(mode, "wire-pong") == 0 ||
 		    strcmp(mode, "gpu-ping") == 0 || strcmp(mode, "gpu-pong") == 0 ||

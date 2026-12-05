@@ -171,6 +171,15 @@ def audit_source(path: Path, *, allow_el0_mmio: bool = False) -> list[str]:
         viols.append(
             f"K4[{path.name}]: mapping raw NHI device MMIO into EL0 (copyDeviceMemory + createMappingInTask) is disabled by default"
         )
+    if "copyDeviceMemory" in src and "clientMemoryForType" in src:
+        if "removeMappingForDescriptor(" not in src:
+            viols.append(
+                f"K4[{path.name}]: EL0 NHI MMIO mapping via clientMemoryForType() requires removeMappingForDescriptor() revocation before ring teardown and DART unmap"
+            )
+        if "kIOMapInhibitCache" not in src:
+            viols.append(
+                f"K4[{path.name}]: EL0 NHI MMIO mapping via copyDeviceMemory() requires kIOMapInhibitCache"
+            )
 
     # K5: No virtual method declarations on private opaque Apple classes (arm64e PAC safety).
     for cls_prefix in PRIVATE_APPLE_CLASSES:
@@ -248,10 +257,27 @@ def audit_source(path: Path, *, allow_el0_mmio: bool = False) -> list[str]:
                     f"K10[{path.name}]: {sig} does not quiesce/deallocate IOThunderbolt*Queue rings"
                 )
             unpin_pos = body.find("unpinBufferLockedSafe(")
+            arena_unpin_pos = body.find("unpinArenaLockedSafe(")
             if ring_pos >= 0 and unpin_pos >= 0 and ring_pos > unpin_pos:
                 viols.append(
                     f"K10[{path.name}]: {sig} unpins DART buffers before quiescing/deallocating NHI rings"
                 )
+            if ring_pos >= 0 and arena_unpin_pos >= 0 and ring_pos > arena_unpin_pos:
+                viols.append(
+                    f"K10[{path.name}]: {sig} unpins DART arena before quiescing/deallocating NHI rings"
+                )
+            if "copyDeviceMemory" in src and "clientMemoryForType" in src:
+                rev_pos = body.find("releaseDirectMappingsLockedSafe(")
+                if rev_pos < 0:
+                    rev_pos = body.find("removeMappingForDescriptor(")
+                if rev_pos < 0:
+                    viols.append(
+                        f"K10[{path.name}]: {sig} does not revoke EL0 ring/MMIO mappings before stopping NHI rings"
+                    )
+                elif ring_pos >= 0 and rev_pos > ring_pos:
+                    viols.append(
+                        f"K10[{path.name}]: {sig} revokes EL0 ring/MMIO mappings AFTER stopping NHI rings (must revoke first)"
+                    )
 
     return viols
 
@@ -278,7 +304,9 @@ def audit_info_plist(plist_path: Path) -> list[str]:
     return viols
 
 
-def audit_binary(macho_path: Path, reference_bins: list[Path]) -> list[str]:
+def audit_binary(
+    macho_path: Path, reference_bins: list[Path], own_classes: set[str] | None = None
+) -> list[str]:
     viols: list[str] = []
     if not macho_path.exists():
         return [f"K5[{macho_path}]: Mach-O binary does not exist"]
@@ -289,15 +317,21 @@ def audit_binary(macho_path: Path, reference_bins: list[Path]) -> list[str]:
     ).splitlines()
     undef_syms = {line.strip().split()[-1] for line in undef if line.strip()}
 
-    # Verify no forbidden blocking symbols in final linked binary.
+    # Verify no forbidden blocking symbols and no missing self-class definitions in final linked binary.
     dem_undef = subprocess.check_output(
         ["c++filt"], input="\n".join(sorted(undef_syms)), text=True
     ).splitlines()
-    for d in dem_undef:
+    for sym, d in zip(sorted(undef_syms), dem_undef):
         for banned in BANNED_SYNC_CALLS:
             tok = banned.rstrip("(")
             if tok in d:
                 viols.append(f"K2[{macho_path.name}]: linked undefined banned symbol '{d}'")
+        if own_classes:
+            for cls in own_classes:
+                if d.startswith(f"{cls}::"):
+                    viols.append(
+                        f"K5[{macho_path.name}]: undefined self-class method '{d}' ({sym}) will fail AuxKC link"
+                    )
 
     if reference_bins:
         exported: set[str] = set()
@@ -337,13 +371,18 @@ def main() -> int:
     args = ap.parse_args()
 
     violations: list[str] = []
+    own_classes: set[str] = set()
     for s in args.sources:
-        violations.extend(audit_source(Path(s), allow_el0_mmio=args.allow_el0_mmio))
+        p = Path(s)
+        violations.extend(audit_source(p, allow_el0_mmio=args.allow_el0_mmio))
+        src_clean = strip_comments(p.read_text(encoding="utf-8"))
+        for m in re.finditer(r"\bOSDeclareDefaultStructors\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", src_clean):
+            own_classes.add(m.group(1))
     if args.plist:
         violations.extend(audit_info_plist(Path(args.plist)))
     if args.binary:
         violations.extend(
-            audit_binary(Path(args.binary), [Path(r) for r in args.kdk_refs])
+            audit_binary(Path(args.binary), [Path(r) for r in args.kdk_refs], own_classes=own_classes)
         )
 
     if violations:
