@@ -2588,9 +2588,13 @@ template <typename Codec>
     if (kl == 0u) {
       const bfloat v = bfloat(y_tot);
       const ulong at = ulong(tok) * ulong(p.N) + ulong(d);
-      out[at] = v;
-      if (wmode == 1u) mg_wc_sys_write<float>(send, at, float(v));
-      else if (wmode < 3u) mg_wc_sys_write<bfloat>(send, at, v);
+      if (wmode_raw == 0x8000u) {
+        mg_wc_sys_write<bfloat>((device uchar*)out, at, v);
+      } else {
+        out[at] = v;
+        if (wmode == 1u) mg_wc_sys_write<float>(send, at, float(v));
+        else if (wmode < 3u) mg_wc_sys_write<bfloat>(send, at, v);
+      }
     }
   }
   mg_wc_epilogue_barrier_pub(db, done, pub_cfg, tid, groups.x * groups.y);
@@ -3093,9 +3097,13 @@ template [[host_name("mg_moe_grouped_mxfp8_down")]] [[kernel]] void mg_moe_group
     }
     const bfloat v = bfloat(acc);
     const ulong at = ulong(tok) * ulong(D) + ulong(d);
-    out[at] = v;
-    if (wmode == 1u) mg_wc_sys_write<float>(send, at, float(v));
-    else if (wmode < 3u) mg_wc_sys_write<bfloat>(send, at, v);
+    if (wmode_raw == 0x8000u) {
+      mg_wc_sys_write<bfloat>((device uchar*)out, at, v);
+    } else {
+      out[at] = v;
+      if (wmode == 1u) mg_wc_sys_write<float>(send, at, float(v));
+      else if (wmode < 3u) mg_wc_sys_write<bfloat>(send, at, v);
+    }
   }
   if (!direct_push && wmode >= 3u) return;
   threadgroup_barrier(mem_flags::mem_device);
@@ -3234,7 +3242,7 @@ template <uint LANES>
     uint group [[threadgroup_position_in_grid]],
     uint groups [[threadgroups_per_grid]]) {
   const uint wm_raw = pub_cfg[3];
-  const uint wm_body = (wm_raw == 0x8000u) ? 3u : (wm_raw & 0x3fffu);
+  const uint wm_body = (wm_raw == 0x8000u) ? 2u : (wm_raw & 0x3fffu);
   mg_wcodec_nvfp4_gemv_body<LANES, true>(X, w_data, w_scale, w_meta, Y, p, send, wm_body, lane, sg, sg_per_tg, group);
   mg_wc_epilogue_barrier_pub(db, done, pub_cfg, tid, groups);
 }

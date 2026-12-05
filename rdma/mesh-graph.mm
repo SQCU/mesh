@@ -434,6 +434,7 @@ inline uint mesh_poll_land_nofence(const device ulong* W, uint idx, uint want_ta
     if (lo != 0u && lo != 0xffffffffu && ok) {
       return lo - 1u;
     }
+    if ((spin & 3u) == 0u) mesh_sys_fence();
   }
   return 0xffffffffu;
 }
@@ -1559,9 +1560,13 @@ template <uint B, uint SG, uint S, uint ROWS, uint VEC, uint UNROLL>
     for (uint r = 0; r < ROWS; r++) for (uint b = 0; b < B; b++) {
       const bfloat v = bfloat(a[r][b]);
       const ulong at = ulong(b) * N + row0 + r;
-      y[at] = v;
-      if (wmode == 1u) mesh_sys_write<float>(send, at, float(v));
-      else if (wmode < 3u) mesh_sys_write<bfloat>(send, at, v);
+      if (wmode_raw == 0x8000u) {
+        mesh_sys_write<bfloat>((device uchar*)y, at, v);
+      } else {
+        y[at] = v;
+        if (wmode == 1u) mesh_sys_write<float>(send, at, float(v));
+        else if (wmode < 3u) mesh_sys_write<bfloat>(send, at, v);
+      }
     }
   }
   if (!direct_push && wmode >= 3u) return;
@@ -3763,7 +3768,9 @@ template <typename T, int vecs_per_tg, int k_lanes>
   typedef float AccT;
   constexpr int unroll = 8, num_simdgroups = k_lanes / 8;
   const int in_vec_size = dims[0], out_vec_size = dims[1], M = dims[2], matrix_ld = dims[3], vector_ld = dims[4];
-  const uint wmode = pub_cfg[3];
+  const uint wmode_raw = pub_cfg[3];
+  const bool zc_sys = (wmode_raw == 0x8000u);
+  const uint wmode = zc_sys ? 3u : (wmode_raw & 0x3fffu);
   constexpr int rows_per_simdgroup = 32 / k_lanes, rows_per_tg = rows_per_simdgroup * num_simdgroups;
   const short k_lane = simd_lid % k_lanes, sg_row = simd_lid / k_lanes;
   const int out_row = tid.y * rows_per_tg + rows_per_simdgroup * simd_gid + sg_row;
@@ -3797,9 +3804,13 @@ template <typename T, int vecs_per_tg, int k_lanes>
         if (vec0 + v < M) {
           const T y = static_cast<T>(result[v]);
           const ulong at = ulong(vec0 + v) * ulong(out_vec_size) + ulong(out_row);
-          out_vec[at] = y;
-          if (wmode == 1u) mesh_sys_write<float>(send, at, float(y));
-          else if (wmode < 3u) mesh_sys_write<T>(send, at, y);
+          if (zc_sys) {
+            mesh_sys_write<T>((device uchar*)out_vec, at, y);
+          } else {
+            out_vec[at] = y;
+            if (wmode == 1u) mesh_sys_write<float>(send, at, float(y));
+            else if (wmode < 3u) mesh_sys_write<T>(send, at, y);
+          }
         }
   }
   threadgroup bool last;
@@ -3868,7 +3879,7 @@ template <typename T, int UM, int UN, int SM, int SN, int KS>
     tensor_t tD(D, extents_t(cols, rows), strides_t{1, params->ldd});
     auto d = tD.template slice<TSN, TSM>(0, 0);
     Dout.store(d);
-    if (wmode < 3u) {
+    if (wmode < 3u || wmode == 0x8000u) {
       UNROLL_ALL for (uint16_t e = 0; e < Dacc.get_capacity(); e++) {
         auto idx = Dacc.get_multidimensional_index(e);
         const ulong at = ulong(m_off + idx[1]) * ulong(params->N) + ulong(n_off + idx[0]);
@@ -5767,6 +5778,36 @@ static inline void emit_buf_barrier(id<MTLComputeCommandEncoder> enc, id<MTLBuff
   }
 }
 
+static void encode_zc_sys_flush_push(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const BufSlot &bx,
+                                     uint32_t cid, uint32_t n_elems, uint32_t dtype, bool use_direct_ring,
+                                     const DirectPushBatch &direct_batch, uint32_t db_slot, uint64_t seq) {
+  const NSUInteger done_off = static_cast<NSUInteger>(cid & 255u) * 1024u;
+  id<MTLBuffer> push_buf = use_direct_ring ? g->gpu_ring_buf : g->db_buf;
+  const NSUInteger push_off = use_direct_ring ? g->gpu_ring_bias : 0;
+  [enc setComputePipelineState:get_pso(g, g->lib_core, dtype == MG_DTYPE_F32 ? "mg_write_pub_f32" : "mg_write_pub_bf16")];
+  [enc setBuffer:bx.mtl offset:bx.off atIndex:0];
+  [enc setBuffer:bx.mtl offset:bx.off atIndex:1];
+  [enc setBuffer:push_buf offset:push_off atIndex:2];
+  [enc setBuffer:g->counter_buf offset:done_off atIndex:3];
+  if (use_direct_ring) {
+    uint32_t cfg[5 + 9 * 3] = {};
+    cfg[0] = n_elems;
+    cfg[1] = direct_batch.count;
+    cfg[4] = 0x8000u;
+    for (uint32_t k = 0; k < direct_batch.count; ++k) {
+      cfg[5u + k * 3u] = direct_batch.off[k];
+      cfg[6u + k * 3u] = static_cast<uint32_t>(direct_batch.tok[k]);
+      cfg[7u + k * 3u] = static_cast<uint32_t>(direct_batch.tok[k] >> 32);
+    }
+    [enc setBytes:cfg length:sizeof(uint32_t) * (5u + direct_batch.count * 3u) atIndex:4];
+  } else {
+    const uint32_t cfg[5] = {n_elems, db_slot, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32), 0u};
+    [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
+  }
+  const NSUInteger n4 = std::max<NSUInteger>(1, n_elems / 4u);
+  [enc dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(n4, 256), 1, 1)];
+}
+
 static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const mesh_graph_op &op,
                                bool publish, uint32_t g_slot, bool concurrent = false) {
   const BufSlot &bx = g->bufs[op.in[0]], &bw = g->bufs[op.in[1]], &by = g->bufs[op.out[0]];
@@ -5829,8 +5870,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
                 threadsPerThreadgroup:MTLSizeMake(cands[ci].ntg, 1, 1)];
             if (do_pub && zc_by_page != MESH_PAGE_NONE) {
               if (concurrent) emit_buf_barrier(enc, by.mtl);
-              if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
-              else encode_doorbell_pub(g, enc, db_slot, seq);
+              encode_zc_sys_flush_push(g, enc, by, op.u[3], c->n_elems, op.dtype, use_direct_ring, direct_batch, db_slot, seq);
             }
             return;
           }
@@ -5907,8 +5947,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
           [enc dispatchThreadgroups:MTLSizeMake(N / rows_per_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * l.sg, 1, 1)];
           if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE && !fused_direct_gemv) {
             if (concurrent) emit_buf_barrier(enc, by.mtl);
-            if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
-            else encode_doorbell_pub(g, enc, db_slot, seq);
+            encode_zc_sys_flush_push(g, enc, by, op.u[3], c->n_elems, op.dtype, use_direct_ring, direct_batch, db_slot, seq);
           }
           return;
         }
@@ -5942,8 +5981,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
         [enc dispatchThreadgroups:MTLSizeMake(tm * tn, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE) {
           if (concurrent) emit_buf_barrier(enc, by.mtl);
-          if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
-          else encode_doorbell_pub(g, enc, db_slot, seq);
+          encode_zc_sys_flush_push(g, enc, by, op.u[3], c->n_elems, op.dtype, use_direct_ring, direct_batch, db_slot, seq);
         }
         return;
       }
@@ -6003,8 +6041,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
       [enc dispatchThreadgroups:MTLSizeMake(tm * tn, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * sm * ks, 1, 1)];
       if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE && !fused_direct_nax) {
         if (concurrent) emit_buf_barrier(enc, by.mtl);
-        if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
-        else encode_doorbell_pub(g, enc, db_slot, seq);
+        encode_zc_sys_flush_push(g, enc, by, op.u[3], c->n_elems, op.dtype, use_direct_ring, direct_batch, db_slot, seq);
       }
       return;
     }
@@ -6048,8 +6085,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
           threadsPerThreadgroup:MTLSizeMake(32 * (kl / 8), 1, 1)];
       if (do_pub && !is_packed && zc_by_page != MESH_PAGE_NONE && !fused_direct_wide) {
         if (concurrent) emit_buf_barrier(enc, by.mtl);
-        if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
-        else encode_doorbell_pub(g, enc, db_slot, seq);
+        encode_zc_sys_flush_push(g, enc, by, op.u[3], c->n_elems, op.dtype, use_direct_ring, direct_batch, db_slot, seq);
       }
       return;
     }
@@ -6067,8 +6103,7 @@ static void encode_linear_core(mesh_graph *g, id<MTLComputeCommandEncoder> enc, 
   if (do_pub && !is_packed) {
     if (concurrent) emit_buf_barrier(enc, by.mtl);
     if (zc_by_page != MESH_PAGE_NONE) {
-      if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
-      else encode_doorbell_pub(g, enc, db_slot, seq);
+      encode_zc_sys_flush_push(g, enc, by, op.u[3], c->n_elems, op.dtype, use_direct_ring, direct_batch, db_slot, seq);
       return;
     }
     id<MTLComputePipelineState> ppub = get_pso(g, g->lib_core, op.dtype == MG_DTYPE_F32 ? "mg_write_pub_f32" : "mg_write_pub_bf16");
@@ -6115,8 +6150,7 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
     c.active_db_seq = seq;
   }
   if (zc_page != MESH_PAGE_NONE) {
-    if (use_direct_ring) encode_gpu_direct_push_batch(g, enc, direct_batch);
-    else encode_doorbell_pub(g, enc, db_slot, seq);
+    encode_zc_sys_flush_push(g, enc, bx, cid, c.n_elems, dtype, use_direct_ring, direct_batch, db_slot, seq);
     return;
   }
   NSUInteger send_off = 0;
@@ -9210,7 +9244,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                     const uint32_t rows_per_strip = use_strips ? (grid_x / c.strip_count) : 1u;
                     pub_cfg_words[0] = n_strips;
                     pub_cfg_words[1] = use_strips ? (rows_per_strip * grid_y) : (grid_x * grid_y);
-                    pub_cfg_words[2] = write_send ? 1u : 0u;
+                    pub_cfg_words[2] = 1u;
                     pub_cfg_words[3] = rows_per_strip;
                     uint32_t cur_w = 4u + n_strips * 2u;
                     for (uint32_t s = 0; s < n_strips; ++s) {
@@ -9239,7 +9273,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
                     pub_ring_off = 0;
                     pub_cfg_words[0] = 1u;
                     pub_cfg_words[1] = grid_x * grid_y;
-                    pub_cfg_words[2] = write_send ? 1u : 0u;
+                    pub_cfg_words[2] = 1u;
                     pub_cfg_words[3] = 1u;
                     pub_cfg_words[4] = 6u;
                     pub_cfg_words[5] = 1u;
@@ -15368,13 +15402,18 @@ int mesh_graph_compile(mesh_graph_t *g) {
             }
           }
           specs[ci] = sp;
+          uint32_t pin_mode = c.pinned_transport_mode;
+          if (pin_mode == MG_TRANSPORT_DIRECT_RING && sp.can_direct_ring == 0u) {
+            pin_mode = MG_TRANSPORT_DB_GATHER;
+          }
           uint32_t pin_strips = c.pinned_strip_count;
-          if (pin_strips > 1u &&
-              (sp.can_strip == 0u || sp.grid_x < pin_strips || (sp.grid_x % pin_strips) != 0u)) {
+          if (pin_mode != MG_TRANSPORT_DIRECT_RING ||
+              (pin_strips > 1u &&
+               (sp.can_strip == 0u || sp.grid_x < pin_strips || (sp.grid_x % pin_strips) != 0u))) {
             pin_strips = 1u;
           }
           pinned_plans[ci] = mesh_crossing_plan{
-              .transport_mode = c.pinned_transport_mode,
+              .transport_mode = pin_mode,
               .strip_count = pin_strips,
               .multipath = c.pinned_multipath,
               .est_us = 0.0f,

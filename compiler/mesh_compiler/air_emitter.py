@@ -8757,7 +8757,7 @@ poll_prep:
   br label %spin_hdr
 
 spin_hdr:
-  %sp = phi i32 [ 0, %poll_prep ], [ %sp_next, %spin_cont ]
+  %sp = phi i32 [ 0, %poll_prep ], [ %sp_next, %spin_step ]
   %wv = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %wp) #9
   %lo = trunc i64 %wv to i32
   %w_sh = lshr i64 %wv, 48
@@ -8773,6 +8773,15 @@ spin_hdr:
   br i1 %landed, label %spin_hit, label %spin_cont
 
 spin_cont:
+  %sp_m = and i32 %sp, 3
+  %sp_f = icmp eq i32 %sp_m, 0
+  br i1 %sp_f, label %spin_fence, label %spin_step
+
+spin_fence:
+  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
+  br label %spin_step
+
+spin_step:
   %sp_next = add nuw i32 %sp, 1
   %sp_more = icmp ult i32 %sp_next, 4500000
   br i1 %sp_more, label %spin_hdr, label %poll_skip
